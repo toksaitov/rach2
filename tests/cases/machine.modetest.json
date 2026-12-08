@@ -106,7 +106,8 @@
             "firmware": "direct",
             "devices": [],
             "boot_options": [
-              "rach2.root=ext2"
+              "rach2.root=ext2",
+              "rach2.desktop=console"
             ],
             "display": "std-vga"
           },
@@ -326,7 +327,8 @@
             "firmware": "direct",
             "devices": [],
             "boot_options": [
-              "rach2.root=ext2"
+              "rach2.root=ext2",
+              "rach2.desktop=console"
             ],
             "display": "virtio-vga"
           },

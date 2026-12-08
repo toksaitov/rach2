@@ -171,6 +171,7 @@
             ],
             "boot_options": [
               "rach2.root=ext2",
+              "rach2.desktop=console",
               "rach2.wsim=1",
               "rach2.ip=none"
             ]

@@ -468,7 +468,7 @@
          "console": "serial", "qmp": true, "helper": false},
         {"machine_id": "scan",
          "qemu": {"kernel": "kernel", "initrd": null, "disks": [{"name": "wide", "bus": "nvme", "serial": "rach2big", "discard": true, "size_bytes": 4398046511104}], "cpu": "max", "processors": 1,
-                  "memory_bytes": 134217728, "firmware": "direct", "devices": [], "boot_options": ["rach2.root=ext2"]},
+                  "memory_bytes": 134217728, "firmware": "direct", "devices": [], "boot_options": ["rach2.root=ext2", "rach2.desktop=console"]},
          "console": "serial", "qmp": true, "helper": false}
       ],
       "assertions": [
@@ -549,7 +549,7 @@
          "console": "serial", "qmp": true, "helper": false},
         {"machine_id": "scan",
          "qemu": {"kernel": "kernel", "initrd": null, "disks": [{"name": "wide", "bus": "nvme", "serial": "rach2big", "discard": true, "size_bytes": 4398046511104}], "cpu": "max", "processors": 1,
-                  "memory_bytes": 134217728, "firmware": "direct", "devices": [], "boot_options": ["rach2.root=ext2"]},
+                  "memory_bytes": 134217728, "firmware": "direct", "devices": [], "boot_options": ["rach2.root=ext2", "rach2.desktop=console"]},
          "console": "serial", "qmp": true, "helper": false}
       ],
       "assertions": [

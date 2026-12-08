@@ -90,6 +90,7 @@
             "devices": [],
             "boot_options": [
               "rach2.root=ext2",
+              "rach2.desktop=console",
               "rach2.audio.loopback"
             ],
             "display": "virgl",
@@ -281,6 +282,7 @@
             "devices": [],
             "boot_options": [
               "rach2.root=ext2",
+              "rach2.desktop=console",
               "rach2.audio.loopback"
             ],
             "display": "virgl",
@@ -472,6 +474,7 @@
             "devices": [],
             "boot_options": [
               "rach2.root=ext2",
+              "rach2.desktop=console",
               "rach2.audio.loopback"
             ],
             "display": "virgl",

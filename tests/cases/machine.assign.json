@@ -133,7 +133,8 @@
               }
             ],
             "boot_options": [
-              "rach2.root=MBRID=82274701,1"
+              "rach2.root=MBRID=82274701,1",
+              "rach2.desktop=console"
             ],
             "display": "virtio-gpu",
             "machine": "q35",
@@ -372,7 +373,8 @@
               }
             ],
             "boot_options": [
-              "rach2.root=MBRID=82274701,1"
+              "rach2.root=MBRID=82274701,1",
+              "rach2.desktop=console"
             ],
             "display": "virtio-gpu",
             "machine": "q35",
@@ -611,7 +613,8 @@
               }
             ],
             "boot_options": [
-              "rach2.root=MBRID=82274701,1"
+              "rach2.root=MBRID=82274701,1",
+              "rach2.desktop=console"
             ],
             "display": "virtio-gpu",
             "machine": "q35",
@@ -850,7 +853,8 @@
               }
             ],
             "boot_options": [
-              "rach2.root=MBRID=82274701,1"
+              "rach2.root=MBRID=82274701,1",
+              "rach2.desktop=console"
             ],
             "display": "virtio-gpu",
             "machine": "q35",
@@ -1089,7 +1093,8 @@
               }
             ],
             "boot_options": [
-              "rach2.root=MBRID=82274701,1"
+              "rach2.root=MBRID=82274701,1",
+              "rach2.desktop=console"
             ],
             "display": "virtio-gpu",
             "machine": "q35",
@@ -1328,7 +1333,8 @@
               }
             ],
             "boot_options": [
-              "rach2.root=MBRID=82274701,1"
+              "rach2.root=MBRID=82274701,1",
+              "rach2.desktop=console"
             ],
             "display": "virtio-gpu",
             "machine": "q35",
@@ -1567,7 +1573,8 @@
               }
             ],
             "boot_options": [
-              "rach2.root=MBRID=82274701,1"
+              "rach2.root=MBRID=82274701,1",
+              "rach2.desktop=console"
             ],
             "display": "virtio-gpu",
             "machine": "q35",
@@ -1808,6 +1815,7 @@
             ],
             "boot_options": [
               "rach2.root=MBRID=82274701,1",
+              "rach2.desktop=console",
               "rach2.i915fake"
             ],
             "display": "virtio-gpu",
@@ -2049,6 +2057,7 @@
             ],
             "boot_options": [
               "rach2.root=MBRID=82274701,1",
+              "rach2.desktop=console",
               "rach2.i915fake"
             ],
             "display": "virtio-gpu",
@@ -2290,6 +2299,7 @@
             ],
             "boot_options": [
               "rach2.root=MBRID=82274701,1",
+              "rach2.desktop=console",
               "rach2.i915fake"
             ],
             "display": "virtio-gpu",
@@ -2531,6 +2541,7 @@
             ],
             "boot_options": [
               "rach2.root=MBRID=82274701,1",
+              "rach2.desktop=console",
               "rach2.i915fake"
             ],
             "display": "virtio-gpu",
