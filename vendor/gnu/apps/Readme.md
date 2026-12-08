@@ -68,3 +68,5 @@ The screen comes through the desktop portal's ScreenCast and PipeWire, as Zoom's
 ## Tests
 
 `tests/run zoom` boots a root with every package of this layer and starts Zoom from its desktop entry in the Xfce session ([`tests/system/suites.md`](../../../tests/system/suites.md)).
+
+`tests/run obs` boots a root with this layer's OBS alone, starts OBS from the menu of Xfce and of Sway, records the screen and a tone, and judges the file on the host (`tests/graphics/obs.py`).
