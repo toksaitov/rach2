@@ -1,0 +1,93 @@
+.Dd December 8, 2026
+.Dt UVC 4
+.Os
+.Sh NAME
+.Nm uvc
+.Nd USB Video Class camera driver
+.Sh SYNOPSIS
+.Pa /dev/videoN
+.Pp
+.Pa /sys/bus/usb/devices/B-P:C.I/uvc_discarded
+.Sh DESCRIPTION
+The
+.Nm
+driver, whose name in sysfs is
+.Ql uvcvideo
+as Linux's is, drives a USB camera of the USB Video Class, versions 1.0,
+1.1 and 1.5, as a V4L2 capture device, which
+.Xr video4linux 4
+describes.
+It takes a function whose interfaces include a VideoControl interface,
+class 14, subclass 1, with the VideoStreaming interfaces of its interface
+association, and streams from the first VideoStreaming interface that has
+an input header and a format it offers.
+The video device is below the VideoControl interface in sysfs, and its
+card name is
+.Ql UVC Camera (VVVV:PPPP) ,
+the camera's vendor and product in hex.
+.Pp
+The formats offered are YUYV and NV12, uncompressed, and Motion-JPEG, each
+with the frame sizes and intervals of its descriptors, in their order.
+A frame-based format, H.264 among them, is not offered.
+The first format and its default frame and interval are the device's mode
+until
+.Dv VIDIOC_S_FMT
+or
+.Dv VIDIOC_S_PARM
+changes it; a
+.Dv VIDIOC_TRY_FMT
+of a zero width and height answers with the format's default frame.
+.Pp
+.Dv VIDIOC_STREAMON
+probes and commits the mode.
+A camera with more than one alternate setting streams isochronously: the
+interface is put on the setting with the fewest bytes a service interval
+that carry the payload the commit names, and eight transfers of up to 32
+packets each are kept in flight.
+A camera with one setting streams on its bulk endpoint with two transfers
+in flight.
+.Dv VIDIOC_STREAMOFF
+puts the interface back on setting zero, which cancels the transfers, and
+sends a bulk camera CLEAR_FEATURE(ENDPOINT_HALT) on its endpoint, as Linux
+does.
+.Pp
+A frame's sequence number advances at each frame the camera sends, whether
+a buffer takes it or not, so a frame lost shows as a gap.
+A frame with the error bit of its payload header, a packet lost, a frame
+larger than its buffer, or an uncompressed frame of another size than the
+committed one is discarded, leaves a gap, and is counted in the
+VideoControl interface's
+.Pa uvc_discarded ,
+which reads the count in decimal and ENODEV once the camera has gone.
+.Pp
+The controls are those of brightness, contrast, saturation and gain,
+white balance temperature and its automatic mode, from the processing
+unit, and the auto exposure mode, a menu, and the absolute exposure time,
+in units of 100 microseconds, from the camera terminal, each where the
+camera's descriptors list it and its GET_INFO answers.
+A value set is clamped to the control's range and rounded to its step.
+.Pp
+When the camera is unplugged, its video device goes: a call waiting on
+the camera, a control's request among them, and every later call end
+with ENODEV.
+.Sh DIAGNOSTICS
+.Bl -tag -width Ds
+.It Ql uvc: found UVC M.N device NAME, K formats, isochronous|bulk
+The camera was taken.
+.It Ql uvc: device VVVV:PPPP: refused: reason
+The function has no stream the driver can take, or memory or a video
+device could not be had.
+.El
+.Sh SEE ALSO
+.Xr video4linux 4
+.Sh STANDARDS
+USB Device Class Definition for Video Devices, revisions 1.0, 1.1 and 1.5.
+The frame assembly, the probe's fixups and the controls' mapping follow
+Linux 6.12's
+.Pa drivers/media/usb/uvc/ .
+.Sh BUGS
+A camera whose VideoControl and VideoStreaming interfaces have no
+interface association is not taken.
+The card name has not the camera's product string.
+Still capture, the status endpoint, the clock of the payload headers and
+the controls of extension units are not served.
