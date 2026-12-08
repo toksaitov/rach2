@@ -2272,8 +2272,12 @@ $(DESKTOPS_TEST_DISK) $(CAMERA_TEST_DISK): $(OS_REAL_GNU_EXT2) $(MKMBR)
 # the Xfce session with HD Audio and the kernel's test camera: its window, its
 # PulseAudio client, its connections on the session and system buses, its
 # settings opened from its sign-in window, the test camera's frames in its
-# video settings, its settings file kept across a second session, and no
-# fault of its processes, as the cases of tests/cases/machine.zoom.json.
+# video settings, its settings file kept across a second session, its public
+# test meeting joined without an account with the camera's frames in its
+# self-view and a voice through the audio loopback in its input level and its
+# replay, and no fault of its processes, as the cases of
+# tests/cases/machine.zoom.json. The meeting's case needs a network that
+# reaches zoom.us.
 # Its root has every package of the apps layer (mk/gnu-desktops.mk), with the
 # desktops closure that has their Debian lists where that is a closure of its
 # own.
