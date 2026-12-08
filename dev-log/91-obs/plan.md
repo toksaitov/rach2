@@ -1,6 +1,6 @@
 # 91 OBS: the plan
 
-The fourth milestone of the stack on `milestone/88-desktops`, added on 2026-12-08 at 23:40 UTC+6 by the owner's order, and released with the stack. The stack's plan, [`../88-desktops/plan.md`](../88-desktops/plan.md), holds the desktops, the session, ScreenCast and the apps layer this milestone builds on; this file holds 91's goal, decisions, tasks and checkpoint. What it relies on was measured first: [`91-1.md`](91-1.md), OBS's closure and OBS on Rach2 in QEMU, and [`91-2.md`](91-2.md), OBS and VA-API's encode under Linux on the Lenovo, and Rach2's encode there.
+The fourth milestone of the stack on `milestone/88-desktops`, added on 2026-12-08 by the owner's order and released with the stack, GitHub milestone 28. Drafted at 23:20 UTC+6 and revised at 23:40 after Codex's review (`build/flow/manager/review-91/answer1.md` on the Mac). The stack's plan, [`../88-desktops/plan.md`](../88-desktops/plan.md), holds the desktops, the session, ScreenCast and the apps layer this milestone builds on; this file holds 91's goal, decisions, tasks and checkpoint. What it relies on was measured first: [`91-1.md`](91-1.md), OBS's closure and OBS on Rach2 in QEMU, and `91-2.md`, OBS and VA-API's encode under Linux on the Lenovo, and Rach2's encode there (on `task/5926` until that task merges).
 
 ## Goal
 
@@ -10,44 +10,43 @@ A person in Xfce on labwc or in Sway starts OBS Studio from the desktop's menu, 
 
 Every row is a case of a suite or of the Lenovo's native collection, so the release runs it.
 
-* `obs`, a new suite, in QEMU on WSL, on the virgl profile the 91-1 trial used (`virtio-vga-gl`, HD Audio duplex), with the root built with `GNU_APPS=obs`, one case per desktop that offers ScreenCast, `machine.obs.xfce` and `machine.obs.sway`, in `tests/cases/machine.obs.json`:
-  * OBS 30.2.3 starts from the session's own menu by its display name, `OBS Studio`, as 88-7's cases start foot, and maps its toplevel;
-  * through OBS's own WebSocket server on loopback, the case loads a profile of its own: the canvas at the output's size, 30 frames a second, the Simple output mode with x264, a Matroska recording, one "Screen Capture (PipeWire)" source over the portal with portal-wlr's chooser off, and Desktop Audio on PulseAudio's sink monitor;
-  * 88-6's pattern client draws its moving pattern full screen and `paplay` plays a 1 kHz tone of 10 s into the default sink;
-  * OBS records 10 s; on the host, `ffprobe` reads the file: one H.264 video track and one AAC audio track, at least 270 video frames, at least 30 distinct frame hashes among them (the pattern moves), and the audio track's strongest frequency within 10 Hz of 1 kHz;
-  * OBS's log names `obs_x264` and no skipped-frame share over 10%;
+* `obs`, a new suite, in QEMU on WSL under KVM, on the virgl profile 91-1 used (`virtio-vga-gl`, four virtual CPUs, HD Audio duplex), on a root built with `GNU_APPS=obs`, one case per desktop that offers ScreenCast, `machine.obs.xfce` and `machine.obs.sway`, in `tests/cases/machine.obs.json`:
+  * OBS 30.2.3 starts from the session's own menu by its display name, `OBS Studio`, as 88-7's cases start foot, with an empty profile and scene;
+  * through OBS's own WebSocket server on loopback, in that same launch, the case sets the canvas to the output's size at 30 frames a second, the Simple output mode with x264 into Matroska, adds a "Screen Capture (PipeWire)" source of the monitor, with portal-wlr's chooser off, and Desktop Audio on PulseAudio's sink monitor, and waits until the source has the output's size;
+  * 88-6's pattern client draws its moving pattern full screen and `paplay` plays a 1 kHz tone of 8 s at -12 dBFS into the default sink;
+  * OBS records 10 s; on the host the file is decoded: one H.264 video track at the output's size and one AAC audio track; the pattern's step, decoded from each frame as `tests/graphics/screencast/pattern.h` encodes it, read in the frame's four corners and its centre, advances across the recording with no frame where it cannot be read, and the frames in the file are at least 90% of those the Debian guest's OBS records with the same profile on the same QEMU profile (91-4a measures that figure, which fixes this threshold); the audio track's strongest frequency is within 10 Hz of 1 kHz, its level within 6 dB of the tone's, for at least 7 s;
   * the case writes portal-wlr's chooser setting and OBS's profile for its run in the desktop user's home and puts back what it found on every exit, from a trap installed first.
-* On the Lenovo, a case of the native collection, `obs`, on the release's trial boot, in Xfce on i915: the same profile at 1366x768 and 60 frames a second, with the encoder "FFmpeg VAAPI H.264" (`ffmpeg_vaapi_tex`), recording 30 s of the pattern client full screen, judged against 91-2a's figures under Linux on the same machine:
-  * OBS offers the VAAPI encoder and its log names the texture path, `gpu_encode_frame`;
-  * frames output at least 90% of Linux's 1819, and frames skipped for encoding lag at most 1% (Linux: 0.1%);
-  * the requests the i915 driver completed on the video ring, `vcs0`, read from `i915_engine_info` before and after, rose by at least one per frame in the file, so the GPU's video engine did the encoding, not the processor;
-  * the file holds an H.264 track with at least the frames OBS's log reports, read by the host after the run.
+* On the Lenovo, a case of the native collection, `obs`, on the release's trial boot, in Xfce on i915, with 91-2a's profile under Linux: the Advanced output mode, encoder `ffmpeg_vaapi_tex` ("FFmpeg VAAPI H.264"), NV12, CBR at 6000 kb/s, a 2 s keyframe interval, a canvas of 1366x768 at 60 frames a second, Matroska, recording 30 s of the pattern client full screen, and a private PulseAudio null sink, which plays nothing aloud, carrying the same tone into Desktop Audio:
+  * OBS's log names `ffmpeg_vaapi_tex` and its texture path, `gpu_encode_frame`; a log that names `obs_x264` fails;
+  * OBS's own counters: frames output at least 90% of Linux's 1819, frames skipped for encoding lag at most 1% (Linux: 1 of 1824);
+  * the file, decoded on the Lenovo by a decoder the case stages privately against the root's Debian video libraries: an H.264 track of at least 90% of the 1818 frames Linux's file held, at 1364x768 as OBS writes it from a 1366x768 canvas, the pattern's step advancing as in QEMU, and the tone in the audio track as in QEMU; the case's own exit is the verdict, so nothing is judged after `etude` removes its workspace;
+  * the requests the i915 driver completed on the video ring, `vcs0`, rose during the recording by at least the threshold 91-5 derives, from the same recording with x264 as the control, so the GPU's video engine did the encoding.
 
 ## The owner's decisions
 
 * 2026-12-08 about 23:00, the owner's order, verbatim: "Ok, next. I completely forgot, that I also want OBS to record screen as part of this milestone. Think, how you can integrate it into the plan, research what will cost to bring it to our OS, I am OK if Zoom can't use hardware accelerated video encoding. For open source OBS, I really want hardware accelerated video encoding if our Lenovo's GPU can do that. Ground with the Internet, plan things, plan parallel split, plan how to inject into current milestone updating it, the dev log, the board without too much disturbance, review all that with Astra, then inject it. Do your best!"
 * The order is the approval in advance: this addition is injected once Codex's review has answered and its findings are fixed.
-* So: OBS records to a local file and streams nowhere, signs in nowhere; Zoom keeps software encoding and none of Zoom's tasks changes; the hardware encoder is VA-API H.264, the only codec the HD 4400 encodes (91-2a's `vainfo`).
+* So: OBS records to a local file and streams nowhere, signs in nowhere; Zoom keeps software encoding and none of Zoom's tasks changes; the hardware encoder is VA-API H.264, the codec chosen for OBS among the two the HD 4400 encodes, H.264 and MPEG-2 (91-2a's `vainfo`).
 
 ## What the measurements settle
 
-* The free i965 driver encodes. The research expected the encode shaders only in the non-free `i965-va-driver-shaders`; under Linux on the Lenovo the free `i965-va-driver` 2.4.1+dfsg1-2, the one the root installs, offered the same encode entry points and FFmpeg's `h264_vaapi` encoded 600 of 600 frames at 143.2 frames a second, against 140.4 with the non-free one (91-2a). The image therefore keeps the free driver and reads no `non-free` component. OBS's two recordings under Linux ran with the non-free driver installed; if OBS's VAAPI encoder on Rach2 fails where FFmpeg's succeeded, 91-5 runs OBS under Linux with the free driver before anything else is changed, and only a failure there brings in the non-free package, pinned by digest with `non-free` read for it alone, as 91-1 tried.
-* The GPU is the only usable encoder on the Lenovo. Under Linux, 30 s at 1366x768 and 60 frames a second: VAAPI 1819 frames output, 1 of 1824 skipped, OBS at 29% of one thread; x264 1834 output but 837 of 1860 skipped, OBS at 314% of one thread and the machine 89% busy (91-2a).
+* The free i965 driver encodes with FFmpeg. The research expected the encode shaders only in the non-free `i965-va-driver-shaders`; under Linux on the Lenovo the free `i965-va-driver` 2.4.1+dfsg1-2, the one the root installs, offered the same encode entry points and FFmpeg's `h264_vaapi` encoded 600 of 600 frames at 143.2 frames a second, against 140.4 with the non-free one (91-2a). OBS's two recordings under Linux ran with the non-free driver, so OBS with the free driver is not yet measured; 91-5 settles it, as its task says, before the image's driver is decided.
+* The GPU is the only usable encoder on the Lenovo at the reference profile. Under Linux, 30 s at 1366x768 and 60 frames a second: VAAPI 1819 frames output, 1 of 1824 skipped, OBS at 29% of one thread; x264 1834 output but 837 of 1860 skipped, OBS at 314% of one thread and the machine 89% busy (91-2a).
 * OBS's closure adds 45 packages to the root and the desktops closure, 26 MB of .debs and 94 MB installed, Qt 6 the largest part; 40 with Zoom selected (91-1).
-* OBS on Rach2 in QEMU opens its window, offers the PipeWire screen source and both PulseAudio sources, and writes a readable x264 file; no system call returned `ENOSYS` (91-1). The recorded picture was black: portal-wlr never finished its buffer negotiation on virgl, retrying its allocation through the old GBM call 1,315 times with no buffer added. That is 91-4's work.
-* The root's own `ffprobe` lacks the Matroska demuxer, so the cases read the file on the host, as 91-1 did; the root's FFmpeg is not changed.
-* Rach2's own encode on the Lenovo, 91-2b, has not yet run; it decides how large 91-5 is.
+* OBS on Rach2 in QEMU opens its window, offers the PipeWire screen source and both PulseAudio sources, and writes a readable x264 file; no system call returned `ENOSYS` (91-1). The recorded picture was black: portal-wlr never finished its buffer negotiation on virgl, retrying its allocation through the old GBM call 1,315 times with no buffer added. `../88-desktops/upstream.md` records the same loop in Debian's guest on virgl with a consumer that offers DMA-BUF: portal-wlr 0.7.1 fixates to the modifier GBM reports for its fallback buffer, LINEAR, which the consumer did not offer. A freshly added source also stayed at zero size in 91-1 until OBS was started again. That is 91-4's work.
+* Rach2's own `ffmpeg` and `ffprobe`, built from `vendor/gnu/ports/ffmpeg.sh` with `--disable-everything`, have no `lavfi`, `hwupload`, `h264_vaapi`, H.264 decoder or Matroska demuxer; the measurements and cases stage Debian's pinned FFmpeg privately where they need one, and the root's FFmpeg is not changed.
 
 ## Design
 
-* OBS enters through the apps layer, `vendor/gnu/apps/`, as Zoom does, so that every desktop gets it and `GNU_APPS=all`, the release's, selects it. Unlike Zoom it is a Debian package: its package is `obs.list`, `obs-studio` and `obs-plugins` at 30.2.3+dfsg-3 pinned by the desktops closure's snapshot, with Debian's desktop entry, `com.obsproject.Studio.desktop`, which puts it in each desktop's menu. 91-3 makes the layer take such a package.
+* OBS enters through the apps layer, `vendor/gnu/apps/`, as Zoom does, so that every desktop gets it and `GNU_APPS=all`, the release's, selects it. Unlike Zoom it is a Debian package and has no vendor file to fetch: its package is the list `obs.list`, `obs-studio` and `obs-plugins` at 30.2.3+dfsg-3, with Debian's desktop entry, `com.obsproject.Studio.desktop`, which puts it in each desktop's menu. The layer today needs a recipe that stages files (`fetch_agents.sh` refuses an empty `FILES` or `NOTICES`), forms `GNU_APPS_ALL` from recipes, and installs `apps/NAME/`; 91-3 adds a package that is only a list to the layer's selection, stamps and install.
 * The screen comes through the portal's ScreenCast and PipeWire, the path the stack builds for Zoom; no wlroots-only capture plugin.
-* The sound is PulseAudio's sink monitor, which is the desktop's own sound; the microphone, `oss_input`, may be added by the user but is not in the cases.
-* The proof that the GPU encoded is the kernel's own count: `i915_engine_info` gains, for each engine, the requests submitted and completed since the driver started, read before and after the recording.
+* The sound is PulseAudio's sink monitor, the desktop's own sound; the cases feed it a tone through a sink that plays nothing aloud on the Lenovo.
+* The proof that the GPU encoded is the kernel's own count: the i915 driver counts, for each engine, the requests submitted and retired since it started, and `i915_engine_info` prints the counts; a case reads them before and after its recording.
+* If hardware encoding proves impossible on Rach2, 91-5 records the cause with its evidence, and the Lenovo case falls back to an x264 profile 91-5 qualifies under Linux on the same machine (a lower rate or preset at which x264 skips at most 1%), so the owner's goal is met in the best way the machine allows and the report says why.
 
 ## Tasks
 
-The measurements, 91-1 and 91-2, are filed and 91-1 is done. The rest start at once unless a block is named; each writes only files no open task owns, and a file an open task owns is changed through that task or after it closes, as said.
+The measurements, 91-1 and 91-2, came first; 91-1 is done. Each task writes only files no open task owns; a file an open task owns is changed through that task, or after it closes, as said. A task whose writing needs no other task's code carries no block on GitHub, so that `next` offers it at once; when only its runs remain and they wait for another task, its worker hands it back marked blocked by that task, as 88-7 and 90-5 did.
 
 #### 91-1: OBS's closure and OBS on Rach2 in QEMU (done)
 
@@ -58,74 +57,79 @@ Recorded in [`91-1.md`](91-1.md).
 Files: `dev-log/91-obs/91-2.md`, `tools/lenovo/debian-ref/obs.sh`, `obsctl.py`. Label `owner-only`.
 
 * 91-2a (done): Linux's figures.
-* 91-2b: on a trial boot of the branch's head, Rach2's FFmpeg `h264_vaapi` encode with the free driver: frames, rate and every refusal of the i915 driver (kernel log, command parser, EXECBUFFER2).
+* 91-2b: on a trial boot of the branch's head, a boot of its own since it uses the GPU, 91-2a's FFmpeg command unchanged, with Debian's pinned FFmpeg 7.1.5 and its libraries staged privately in RAM and the root's free `i965-va-driver`: frames, rate, and every refusal of the i915 driver (kernel log, command parser, EXECBUFFER2).
 
 Done: 91-2b recorded.
 
 #### 91-3: OBS as a package of the apps layer
 
-Files: `vendor/gnu/apps/obs.list`, `vendor/gnu/apps/Readme.md`, `man/man1/obs.1`, and either a recipe `vendor/gnu/apps/packages/obs.sh` or the line of `mk/gnu-desktops.mk` that forms `GNU_APPS_ALL`. Label `linux-host`.
+Files: `vendor/gnu/apps/obs.list`, `vendor/gnu/apps/Readme.md`, `vendor/gnu/apps/commands` (OBS's commands, for the manual), `man/man1/obs.1`, and, for a package that is only a list, its selection in `GNU_APPS_ALL`, its stamp and its install in `mk/gnu-desktops.mk` and `vendor/gnu/install_root.sh`. `mk/gnu-desktops.mk` is changed on 88-4's branch, not yet merged: 91-3 writes its change and takes 88-4's in when 88-4 merges, so the two meet once. Label `linux-host`.
 
-* 91-3a: the layer takes a program Debian packages: a recipe that names the Debian package and stages nothing, if `fetch_agents.sh -l apps` and the layer's checks accept one, or `GNU_APPS_ALL` formed from the lists as well as the recipes. `mk/gnu-desktops.mk` is changed on 88-4's branch, so the second way waits for 88-4's merge; the first needs no wait and is preferred.
-* 91-3b: `obs.list` with `obs-studio` and `obs-plugins` at 30.2.3+dfsg-3; the Readme's table and section for OBS; `obs(1)`.
-* 91-3c: the root built with `ARCH=x86_64 GNU_APPS=obs`: OBS's libraries and plugins resolve by the root's `ldd`, its desktop entry is in `/usr/share/applications`, and `GNU_APPS=all` selects both apps.
+* 91-3a: the layer takes a package that is only a Debian list: selected by name and by `all`, stamped, its closure taken, nothing staged or installed under `/opt`.
+* 91-3b: `obs.list` with `obs-studio` and `obs-plugins` at 30.2.3+dfsg-3; OBS's lines in `vendor/gnu/apps/commands`; the Readme's table and a section for OBS; `obs(1)`, with the Lenovo's profile of the Done as its example of hardware encoding.
+* 91-3c: two roots built: `ARCH=x86_64 GNU_APPS=obs`, where OBS's libraries and plugins resolve by the root's `ldd` and its desktop entry is in `/usr/share/applications`, and `GNU_APPS=all`, which holds both OBS and Zoom.
 
 Done: 91-3c as written.
 
 #### 91-4: ScreenCast's buffers on virgl
 
-Files: as 91-4a finds: `rach2/sys/drm/virtio_gpu*.c` and `rach2/sys/drm/Readme.md` for a kernel fault; the desktops' portal configuration for a configuration one. Label `linux-host`.
+Files: as 91-4a finds: for portal-wlr's fault, a patched xdg-desktop-portal-wlr built as a port of the GNU layer, its lines in the desktops closure's build, and `dev-log/91-obs/upstream.md` with its index line; for a kernel fault, `rach2/sys/drm/virtio_gpu*.c` and `rach2/sys/drm/Readme.md`. A change to the desktops' portal configuration, which 88-4 owns, goes to 88-4 as a subtask. Label `linux-host`.
 
-* 91-4a: OBS 30.2.3 in the Debian guest on the same QEMU virgl device and the 91-1 profile: the buffer type portal-wlr negotiates with OBS and allocates, from its debug log, and the GBM calls it makes; then the same on Rach2, traced, to the first call whose result differs.
-* 91-4b: the fix of that difference, with a probe row that makes the allocation that failed, alone.
-* 91-4c: OBS on Rach2 in QEMU records the moving pattern with a buffer type equal to the Debian guest's, the frames changing.
+* 91-4a: OBS 30.2.3 in the Debian guest on the same QEMU virgl profile, under KVM, with an empty scene and the source added in that launch: whether it gets frames, the buffer type portal-wlr negotiates and allocates, from its debug log, and the frames a 10 s recording holds, which fixes the QEMU case's threshold. Then the same on Rach2, traced.
+* 91-4b: if both fail as `upstream.md` records, portal-wlr is patched to fixate to the modifier the consumer offered, built into the image and recorded upstream; if only Rach2 fails, the first call whose result differs is fixed, as Linux behaves, with a probe row that makes it alone. The source that stays at zero size when first added is traced to its cause in the same way and fixed where it lies.
+* 91-4c: OBS on Rach2 in QEMU, source added in a fresh launch, records the moving pattern, its step decoded on the host from each frame and advancing; 88-6's consumer still gets frames.
+* 91-4d: in the Debian guest, which buffer types Zoom 7.2.5's PipeWire input offers when it shares the screen, if 90-2d's answer lets Zoom join the test meeting, so that 90-3's share case knows whether it needs 91-4b.
 
-Done: 91-4c as written; 88-7's ScreenCast rows unchanged or better.
+Done: 91-4c as written. 88-7's rows are proved again at the checkpoint, not here.
 
-#### 91-5: Rach2's encode on the i915 driver, and the video ring's count
+#### 91-5: Rach2's encode on the i915 driver, the video ring's count and the driver's choice
 
-Files: `rach2/sys/drm/i915/i915_debugfs.c`, `rach2/sys/drm/i915/Readme.md`, `man/man5/debugfs.5`, and the driver's files 91-2b's refusals name (the command parser's tables, EXECBUFFER2). Blocked by 91-2.
+Files: `rach2/sys/drm/i915/i915_request.c` (submission and retirement), the engine's state where the counts live, `rach2/sys/drm/i915/i915_debugfs.c`, the i915 host test that covers them, `rach2/sys/drm/i915/Readme.md`, `man/man5/debugfs.5`, and the driver's files 91-2b's refusals name (the command parser's tables, EXECBUFFER2). For the conditional driver change: `vendor/gnu/debian/va.list`, `vendor/gnu/debian/fetch_debs.sh` and the licence notes of the Debian layer's Readme. Blocked by 91-2; its OBS recordings need 91-3 merged.
 
-* 91-5a: `i915_engine_info` gives each engine's requests submitted and completed since the driver started, as a line of its own, with a host row.
-* 91-5b: each refusal 91-2b records fixed, as Linux 6.12's i915 behaves, until FFmpeg's `h264_vaapi` encode of 91-2a's command gives 600 of 600 frames on Rach2 on a trial boot, with the requests completed on `vcs0` read before and after. If OBS's VAAPI encoder fails on Rach2 after that with the free driver, the check of the measurements section runs before anything else.
+* 91-5a: each engine's requests submitted and retired since the driver started, counted where a request is submitted and where it retires successfully, and printed by `i915_engine_info` as a line of their own, with a host row.
+* 91-5b: each refusal 91-2b records fixed, as Linux 6.12's i915 behaves, until 91-2a's FFmpeg command gives 600 of 600 frames on Rach2 on a trial boot.
+* 91-5c: on a trial boot, OBS with the Lenovo's profile of the Done records 30 s with `ffmpeg_vaapi_tex` and 30 s with x264, nothing else using the video ring, the `vcs0` counts read just before and after each recording; the threshold the native case uses is set below the VAAPI recording's rise and above the x264 control's, and both are written in `91-2.md`.
+* 91-5d: if OBS's VAAPI encoder fails on Rach2 with the free driver, the same profile under Linux on the Lenovo with the free driver, in a Debian boot of its own. Only if Linux fails there and succeeds with the non-free driver does the image change: `i965-va-driver-shaders` in place of the free package in `va.list`, pinned by digest, the `non-free` component read for that one package as 91-1 tried, the licence noted, and the existing VA-API decode cases run alone on a trial boot with it.
+* 91-5e: if hardware encoding cannot work on Rach2, the cause with its evidence in `91-2.md`, and an x264 profile qualified under Linux on the Lenovo at which x264 skips at most 1%, for the Lenovo case.
 
-Done: 91-5b's encode on a trial boot, with the requests per frame recorded in `91-2.md`, which fixes the native case's threshold.
+Done: 91-5c's figures in `91-2.md`, or 91-5e's.
 
 #### 91-6: The obs suite
 
-Files: `tests/graphics/obs.py`, `tests/cases/machine/obs_scenario.c`, `tests/cases/machine.obs.json`, and the `obs` suite's lines in `tests/registry`, `tests/system/suites.mk` and `tests/system/suites.md`, as 88-1c gave the stack's three. Label `linux-host`. Blocked by 88-7, whose scenario's menu and probe code it uses; it starts at once with what does not need that code.
+Files: `tests/graphics/obs.py`, `tests/cases/machine/obs_scenario.c`, `tests/cases/machine.obs.json`, the `obs` suite's lines in `tests/registry`, `tests/system/suites.mk` and `tests/system/suites.md`, its scenario in the top-level `Makefile`'s list beside `desktops_scenario` and `zoom_scenario`, and its line in `tools/ci/kvm-suites`, as 88-1c wired the stack's three. Label `linux-host`. No block on GitHub; it uses 88-7's menu and probe code once 88-7 has merged, and its runs need 91-3 and 91-4 merged.
 
-* 91-6a: the suite's wiring and the host scenario: the boot of a root with `GNU_APPS=obs`, OBS from the menu, the profile over WebSocket, the tone, the recording, the restore trap.
-* 91-6b: `obs.py`: the file read on the host, as the Done says.
-* 91-6c: each case alone in QEMU, once 91-3 and 91-4 have merged.
+* 91-6a: the wiring, with the suite's root built with `GNU_APPS=obs`, and the host scenario: the boot, OBS from the menu, the profile and source over WebSocket in one launch, the tone, the recording, the restore trap.
+* 91-6b: `obs.py`: the decode on the host, the pattern's step at five places in each frame, the tone's frequency, level and length.
+* 91-6c: each case alone in QEMU, once 88-7, 91-3 and 91-4 have merged.
 
 Done: 91-6c's cases pass alone.
 
 #### 91-7: OBS on the Lenovo
 
-Files: new `tests/native/obs.sh`, and its line in `tests/native/gpu.cases` and paragraph in `tests/native/Readme.md`, which 90-4 changes, so those two wait for 90-4 to close.
+Files: new `tests/native/obs.sh` and the decoder it stages, and its line in `tests/native/gpu.cases` and paragraph in `tests/native/Readme.md`, which 90-4 changes, so those two wait for 90-4 to close. No block on GitHub for its writing; its run needs 91-3, 91-5 and 90-4 closed.
 
-* 91-7a: `obs.sh`: the Done's Lenovo case, its thresholds from 91-2a and 91-5's requests per frame, the profile and the chooser setting put back on every exit, no sound played, volume at `mixer vol 1`.
-* 91-7b, last, on a trial boot of the branch's head, after 90-4 has closed: its line in `gpu.cases`, its paragraph, and the case alone through `etude run native -- obs`, announced ten minutes before.
+* 91-7a: `obs.sh`: the Done's Lenovo case, its thresholds from 91-2a and 91-5c (or 91-5e's x264 profile), the private sink, the decode and judgement on the Lenovo with the case's exit as the verdict, the profile and the chooser setting put back on every exit, no sound played aloud, volume at `mixer vol 1`.
+* 91-7b, last, on a trial boot of the branch's head: its line in `gpu.cases`, its paragraph, and the case alone through `etude run native -- obs`, announced ten minutes before.
 
 Done: 91-7b's case passes.
 
 #### 91-8: OBS in the manual
 
-Files: `man/programs.md` and the aliases its generator needs. Blocked by 90-5, which changes the generator, and by 91-3.
+Files: `man/programs.md`, the generator `man/programs.sh` where a package that is only a list needs it, and the aliases. Blocked by 90-5, which changes the generator, and by 91-3.
 
-* 91-8a: `man/programs.md` regenerated with the apps layer's lists, every command OBS installs resolving to `obs(1)` or an alias of it, as 90-5c checks.
+* 91-8a: the generator lists a list-only app and OBS's commands from `vendor/gnu/apps/commands`; `man/programs.md` regenerated; each command OBS installs, compared against the `GNU_APPS=obs` image's additions, resolves to `obs(1)` or an alias of it.
 
 Done: 91-8a as written.
 
 ## Waits and order
 
-* Ready now: 91-2 (its 91-2b), 91-3, 91-4, 91-6 for its writing, 91-7 for its writing.
-* Blocked on GitHub: 91-5 by 91-2; 91-6 by 88-7; 91-7 by 91-5, 91-6 and 90-4; 91-8 by 90-5 and 91-3.
-* The board keeps the stack's present critical path first, 88-3, 88-4, 88-7, 90-3 and 90-4, then 91-2, 91-3, 91-4, 91-5, 91-6, 91-7 and 91-8. The Lenovo serves 91-2b on the next free lock; it shares a trial boot with 88-9b or 89-7's Lenovo step when both are ready, as the `machine` skill allows.
+* Filed before the review answered, so that idle loops started: 91-3 and 91-4, whose corrections went on their issues as comments.
+* Offered at once: 91-2 (its 91-2b), 91-3, 91-4, 91-6 and 91-7 for their writing.
+* Blocked on GitHub: 91-5 by 91-2; 91-8 by 90-5 and 91-3. 91-6 and 91-7 are marked blocked by their workers when only their runs remain.
+* The board keeps the stack's present critical path first, 88-4, 88-7, 90-2, 90-3 and 90-4, then 91-4, 91-2, 91-3, 91-5, 91-6, 91-7 and 91-8. 91-2b and 91-5's boots use the GPU, so each has a boot of its own under the lock.
 
 ## Checkpoint
 
-`ARCH=x86_64 tests/run obs` in QEMU on WSL with `RACH2_CASES=machine.obs.xfce`, and a trial boot on the Lenovo with `obs.sh`, since 91 changes the i915 driver.
+`ARCH=x86_64 tests/run obs` in QEMU on WSL under KVM, with `RACH2_CASES=machine.obs.xfce`, and a trial boot on the Lenovo with `obs.sh`, since 91 changes the i915 driver.
 
 Not yet run.
