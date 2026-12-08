@@ -2,6 +2,9 @@
 <!-- Xfce's default panel with Whisker Menu and PulseAudio. -->
 <channel name="xfce4-panel" version="1.0">
   <property name="configver" type="int" value="2"/>
+  <!-- An external plugin's surface stays over a window that opens full screen;
+       an internal one is part of the panel's, which labwc hides. -->
+  <property name="force-all-internal" type="bool" value="true"/>
   <property name="panels" type="array">
     <value type="int" value="1"/>
     <value type="int" value="2"/>
