@@ -7,7 +7,7 @@
 #   crysis.sh load SAVE
 #   crysis.sh shm
 #   crysis.sh check
-#   crysis.sh session ran|none
+#   crysis.sh session ran|none|other NAME
 #   crysis.sh links ROOT [PROTON]
 #   crysis.sh seal OUT [COMMAND...]
 #
@@ -85,13 +85,15 @@
 # the private /data and the sentinels.
 #
 # The load's new prefix is /data/native/crysis-compat, in the same /data. On
-# every exit the script ends the game's mounts, puts back the session's
-# weston.ini and rach2-session, which crysis.py's `prepare` writes, and leaves
-# the session as it found it: started again by SIGHUP, with the files put back,
-# when it ran, and otherwise ended by SIGUSR2, and waits for the new Weston or
-# for none. `private`, all the case makes on the root besides `out`, is the
-# fixture's: etude-guest removes it once every process of the case has ended,
-# after a pass, a failure or a kill that skips this trap alike.
+# every exit the script ends the game's mounts, puts back the kiosk's
+# configuration, which crysis.py's `prepare` writes, clears the Weston arguments
+# it gives with desktopctl weston-args, and leaves the session as it found it:
+# the kiosk started again by SIGHUP, on the file put back, when it ran; another
+# session started again by desktopctl when one ran; and otherwise ended by
+# SIGUSR2; and waits for the new session or for none. `private`, all the case
+# makes on the root besides `out`, is the fixture's: etude-guest removes it once
+# every process of the case has ended, after a pass, a failure or a kill that
+# skips this trap alike.
 #
 # Prints crysis.py's lines and `crysis-case: result: pass` or `fail: why`, and
 # exits 0 on a pass.
@@ -103,11 +105,11 @@ private=$here/private
 owner=/data/owner
 base=/data/crysis
 fresh=/data/native/crysis-compat
-ini=/etc/xdg/weston/weston.ini
+ini=/etc/rach2/weston-kiosk.ini
 session=/usr/libexec/rach2-session
 pidfile=/run/rach2-desktop.pid
 uid=1001
-bound=0 mounted=0 kept=0 failed='' found=0 proton=''
+bound=0 mounted=0 kept=0 failed='' found=0 proton='' found_session='' found_choice=''
 source_bound=0
 home=/data/home
 # The check's sentinels (sentinels_make) and the partition's writable bind
@@ -125,45 +127,58 @@ mounted_at()
         (mode == "ro" || $3 == "ext2") { ok = 1 } END { exit !ok }' /proc/mounts
 }
 
-# session_restore: have the supervisor start the session again, on the files
-# put back, when it ran, and otherwise end it, and wait, 600 tries of 0.1 s
-# at most, for a Weston other than the one that ran, or for none, so that
-# the next case does not draw in a session about to end. The end is sent
-# even with no Weston, since a start the supervisor has taken may not have
-# reached Weston yet. rach2-desktop reads a signal's flags at the start of
-# a turn of its loop and ends each turn with `sleep 1`; a turn may take ten
-# seconds to end a session and then begin a start it had already chosen.
-# The end is done once a turn begun after the signal has run whole, which
-# the second `sleep 1` seen since the signal shows, and neither Weston nor
-# the session's script is left.
+# desktop_turn: the number of the last turn rach2-desktop's loop has
+# finished, from its state file, or nothing.
+desktop_turn()
+{
+    awk '$1 == "turn" { print $2 }' /run/rach2-desktop/current 2> /dev/null
+}
+
+# session_restore: have the supervisor start the kiosk again, on the file
+# put back and with no Weston arguments, when it ran, and otherwise end the
+# session and start again the other session that ran, found_session, if
+# one did; and wait, 600 tries of 0.1 s at most, for a Weston other than
+# the one that ran, or for none, so that the next case does not draw in a
+# session about to end. The end is sent even with no Weston, since a start
+# the supervisor has taken may not have reached Weston yet. rach2-desktop
+# reads a signal's flags at the start of a turn of its loop and writes the
+# turn's number in its state file at its end; a turn may take ten seconds
+# to end a session and then begin a start it had already chosen. The end
+# is done once a turn begun after the signal has run whole, which a turn
+# number two past the one read after the signal shows, and neither Weston
+# nor the session's script is left.
 session_restore()
 {
     old=$(pgrep -x weston | tr '\n' ' ')
     [ -f "$pidfile" ] || return 1
     supervisor=$(cat "$pidfile")
     if [ "$found" = 1 ]; then
+        desktopctl weston-args > /dev/null || return 1
+        desktopctl choose kiosk > /dev/null || return 1
         kill -HUP "$supervisor" 2> /dev/null || return 1
     else
         kill -USR2 "$supervisor" 2> /dev/null || return 1
     fi
-    tries=0 turn='' turns=0
+    tries=0 turn=$(desktop_turn)
     while :; do
         now=$(pgrep -x weston | tr '\n' ' ')
         if [ "$found" = 1 ]; then
             [ -z "$now" ] || [ "$now" = "$old" ] || [ ! -S "/run/user/$uid/wayland-0" ] || return 0
         else
-            pause=$(pgrep -P "$supervisor" -fx 'sleep 1' | head -n 1)
-            if [ -n "$pause" ] && [ "$pause" != "$turn" ]; then
-                turn=$pause turns=$((turns + 1))
-            fi
+            t=$(desktop_turn)
             # A supervisor that has exited ended the session in its trap.
-            { [ "$turns" -ge 2 ] || ! kill -0 "$supervisor" 2> /dev/null; } &&
-                [ -z "$now" ] && ! pgrep -f "$session" > /dev/null && return 0
+            { { [ -n "$turn" ] && [ -n "$t" ] && [ "$t" -ge $((turn + 2)) ]; } ||
+                ! kill -0 "$supervisor" 2> /dev/null; } &&
+                [ -z "$now" ] && ! pgrep -f "$session" > /dev/null && break
         fi
         tries=$((tries + 1))
         [ "$tries" -lt 600 ] || return 1
         sleep 0.1
     done
+    [ -n "$found_session" ] || return 0
+    found_choice=$(desktopctl current | awk '$1 == "choice" { print $2 }')
+    [ "$found_session" = "$found_choice" ] || desktopctl choose "$found_session" > /dev/null || return 1
+    desktopctl start > /dev/null
 }
 
 # sentinel_fill DIR: put in DIR, a directory of the check's own, the file
@@ -243,8 +258,7 @@ cleanup()
     trap - EXIT
     sentinels_remove || failed="$failed sentinels"
     if [ "$kept" = 1 ]; then
-        cp -p "$here/weston.ini" "$ini" && cp -p "$here/rach2-session" "$session" ||
-            failed="$failed session-files"
+        cp -p "$here/weston-kiosk.ini" "$ini" || failed="$failed session-files"
         session_restore || say "session: not left as it was found" >&2
     fi
     # A process of the game's that has not yet ended may hold either mount;
@@ -700,13 +714,15 @@ if [ "${1:-}" = seal ] && [ $# -ge 2 ]; then
     exec unshare --mount --propagation private python3 -c "$seal_py" "$@"
 fi
 
-# `crysis.sh session ran|none`, for crysis-shm.sh: leave the session
-# running on the files put back, or ended, and wait for it.
-if [ "${1:-}:$#" = session:2 ]; then
-    case $2 in
-        ran) found=1 ;;
-        none) found=0 ;;
-        *) echo "usage: crysis.sh session ran|none" >&2; exit 2 ;;
+# `crysis.sh session ran|none|other NAME`, for crysis-shm.sh: leave the
+# kiosk running on the file put back, or the session ended, and session
+# NAME started again for `other`, and wait for it.
+if [ "${1:-}" = session ] && { [ $# = 2 ] || [ $# = 3 ]; }; then
+    case $2:$# in
+        ran:2) found=1 ;;
+        none:2) found=0 ;;
+        other:3) found=0 found_session=$3 ;;
+        *) echo "usage: crysis.sh session ran|none|other NAME" >&2; exit 2 ;;
     esac
     session_restore || { say "session: not left as it was found" >&2; exit 1; }
     exit 0
@@ -727,7 +743,7 @@ case ${1:-}:$# in
     flyby:2 | load:2 | shm:1 | native:1 | check:1) ;;
     *)
         echo "usage: crysis.sh flyby umu|direct | crysis.sh load SAVE | crysis.sh shm |" \
-            "crysis.sh native | crysis.sh check | crysis.sh session ran|none | crysis.sh links ROOT [PROTON] |" \
+            "crysis.sh native | crysis.sh check | crysis.sh session ran|none|other NAME | crysis.sh links ROOT [PROTON] |" \
             "crysis.sh seal OUT [COMMAND...]" >&2
         exit 2
         ;;
@@ -760,7 +776,12 @@ else
     awk '$2 == "/data" { found = 1 } END { exit found }' /proc/mounts ||
         fail "/data is mounted already"
 fi
-! pgrep -x weston > /dev/null || found=1
+if pgrep -x weston > /dev/null; then
+    found=1
+elif [ -f "$pidfile" ]; then
+    found_session=$(desktopctl current | awk '$1 == "session" && $2 != "none" { print $2 }')
+    found_choice=$(desktopctl current | awk '$1 == "choice" { print $2 }')
+fi
 
 mkdir "$private/owner"
 if [ "$ondata" = 1 ]; then
@@ -868,8 +889,7 @@ if [ "$1" = shm ]; then
         -g 0000:00:02.0 -m 8192 -o "$here/out"
 fi
 
-cp -p "$ini" weston.ini
-cp -p "$session" rach2-session
+cp -p "$ini" weston-kiosk.ini
 kept=1
 
 # prepare writes the session's files, which the namespace keeps read-only;

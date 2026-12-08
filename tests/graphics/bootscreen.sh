@@ -8,6 +8,8 @@
 # requires:
 #
 #   weston     no process named weston
+#   desktop    on a root with the desktop's supervisor, its state names no
+#              session, whatever desktop it would run
 #   console    the kernel's log names a card the console holds, and its last
 #              line of that card is not `handed to a master`, so the console
 #              has the screen and the keyboard
@@ -21,8 +23,9 @@
 #   backlight  every backlight of /sys/class/backlight has brightness and
 #              actual_brightness above 0 and bl_power 0, on
 #
-# With -l, require only no Weston and the term login. The release uses it
-# after the native cases, when the boot's card messages may have rotated out.
+# With -l, require only no Weston, no desktop session and the term login. The
+# release uses it after the native cases, when the boot's card messages may have
+# rotated out.
 #
 # A boot may answer before init has started its console session, so the
 # checks are made again, once a second, until they pass or 30 tries have
@@ -121,6 +124,12 @@ check()
     n=$(westons)
     echo "bootscreen: weston: $n running"
     [ "$n" = 0 ] || why="$n weston running"
+    if [ -f /run/rach2-desktop/current ]; then
+        desktop=$(awk '$1 == "session" { s = $2 } $1 == "state" { t = $2 }
+            END { print s (t != "" && t != "none" ? " " t : "") }' /run/rach2-desktop/current)
+        echo "bootscreen: desktop: ${desktop:-unknown}"
+        [ "$desktop" = none ] || [ -n "$why" ] || why="the desktop runs session ${desktop:-unknown}"
+    fi
 
     if [ "$login_only" = no ]; then
         held=$(console_card)

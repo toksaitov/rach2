@@ -24,9 +24,8 @@ HERE = Path(__file__).resolve().parent
 PROBES = HERE / "probes"
 ROWS = ("place", "scaled", "wineio")
 SERVICES = Path("/var/log/services")
-INI = Path("/etc/xdg/weston/weston.ini")
+INI = Path("/etc/rach2/weston-kiosk.ini")
 SUPERVISOR = Path("/run/rach2-desktop.pid")
-SESSION = Path("/usr/libexec/rach2-session")
 WORK = Path("/tmp/games-wm")
 # Where weston-screenshooter writes, through XDG_PICTURES_DIR.
 SHOTS = WORK / "shots"
@@ -119,14 +118,18 @@ def supervisor():
 
 def session(mode, debug=True):
     """
-    Have the desktop's supervisor start its session by SIGHUP unless a
+    Have the desktop's supervisor start the kiosk session by SIGHUP unless a
     compositor runs, wait for Weston to light its DRM output, give the
-    output MODE through weston.ini, start the session again and wait until
-    Weston lights the output in that mode and its Xwayland listens. Returns
-    the output's name. DEBUG enables the screenshooter and X window log.
+    output MODE through the kiosk's configuration, start the session again
+    and wait until Weston lights the output in that mode and its Xwayland
+    listens. Returns the output's name. DEBUG enables the screenshooter and
+    X window log. The kiosk and Weston's arguments last until the session's
+    stop.
     """
+    pid = supervisor()
+    subprocess.run(["desktopctl", "choose", "kiosk"], stdout=subprocess.DEVNULL, check=True)
     if not westons():
-        os.kill(supervisor(), signal.SIGHUP)
+        os.kill(pid, signal.SIGHUP)
     while True:
         text = log_from(0)
         output = re.findall(r"Output (\S+) \(crtc \d+\) video modes:\n", text)
@@ -142,11 +145,8 @@ def session(mode, debug=True):
     # screendump has no surface while virgl scans out a GL resource; the
     # window manager's scope logs what it does with each X window.
     if debug:
-        text = SESSION.read_text()
-        if "weston --debug " not in text:
-            assert text.count("weston --backend=") == 1, "rach2-session starts no weston"
-            SESSION.write_text(text.replace("weston --backend=", "weston --debug "
-                                            "--logger-scopes=log,xwm-wm-x11 --backend="))
+        subprocess.run(["desktopctl", "weston-args", "--debug", "--logger-scopes=log,xwm-wm-x11"],
+                       stdout=subprocess.DEVNULL, check=True)
     core = INI.read_text().split("\n[output]")[0].rstrip("\n")
     INI.write_text(core + "\n[output]\nname=%s\nmode=%s\n" % (output[-1], wanted))
     offset = SERVICES.stat().st_size

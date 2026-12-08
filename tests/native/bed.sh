@@ -39,32 +39,34 @@
 #
 # Before the run check.sh reads the GPU's state and the panel's pipe CRC,
 # and after it reads them again: the driver i915, the same CRC, Crocus and
-# both readbacks. check.sh ends the desktop's session; SIGHUP starts it after
-# the first check, since bed-shm.sh's rows draw in it.
+# both readbacks. check.sh ends the desktop's session; `desktopctl choose
+# kiosk` and SIGHUP start the kiosk after the first check, since
+# bed-shm.sh's rows draw in it.
 #
 # A session that is starting or ending when the script begins, some of the
-# desktop user's processes running but no Weston serving its socket, is
-# given 60 s to settle to `running` or `none`; one that does not, or a state
-# that pgrep cannot read, is refused before anything changes. An exit
-# before the first check touches no session and prints `bed: session:
-# before STATE, after STATE, untouched`.
+# desktop user's processes running but no Weston serving its socket, is given 60
+# s to settle to `running`, `other: NAME` or `none`; one that does not, or a
+# state that pgrep cannot read, is refused before anything changes. An exit
+# before the first check touches no session and prints `bed: session: before
+# STATE, after STATE, untouched`.
 #
-# From the first check on, every exit leaves the session as the script
-# found it, judged once the GPU's return has settled: udev's queue empty
-# and two turns of rach2-desktop's loop begun since, so that every card
-# event and signal before has been handled. When none ran, SIGUSR2 is sent
-# whether or not a Weston runs, since rach2-desktop may hold a session whose
-# Weston has not started or has gone and start it again on a card's event;
-# then no process of the desktop user may run. When one ran, SIGHUP starts
-# it unless it runs. rach2-desktop's lines in the services log since the
-# start are printed as `bed: desktop: LINE`, then `bed: session: before
-# STATE, after STATE, restored yes|no`, STATE `running`, `none`, `partial: N
+# From the first check on, every exit leaves the session as the script found it,
+# judged once the GPU's return has settled: udev's queue empty and two turns of
+# rach2-desktop's loop begun since, so that every card event and signal before
+# has been handled. When none ran, SIGUSR2 is sent whether or not a Weston runs,
+# since rach2-desktop may hold a session whose Weston has not started or has
+# gone and start it again on a card's event; then no process of the desktop user
+# may run. When the kiosk ran, SIGHUP starts it unless it runs; when another
+# session ran, `other: NAME`, the kiosk is ended and NAME started again with
+# desktopctl. rach2-desktop's lines in the services log since the start are
+# printed as `bed: desktop: LINE`, then `bed: session: before STATE, after
+# STATE, restored yes|no`, STATE `running`, `other: NAME`, `none`, `partial: N
 # processes` or `unknown` when pgrep failed, and a run fails that leaves a
-# session where none ran, or none where one ran, or whose restore did not
-# end within its waits. HUP, INT and TERM are ignored while the exit's
-# cleanup runs, so that a second signal cannot cut the restore short. The
-# last line is `bed: result: pass` or `fail: why`, and `pass: N skipped`
-# when bed-shm.sh skipped N tests.
+# session where none ran, or none where one ran, or whose restore did not end
+# within its waits. HUP, INT and TERM are ignored while the exit's cleanup runs,
+# so that a second signal cannot cut the restore short. The last line is `bed:
+# result: pass` or `fail: why`, and `pass: N skipped` when bed-shm.sh skipped N
+# tests.
 set -eu
 
 here=$(pwd)
@@ -117,6 +119,12 @@ cleanup()
         # what it was asked within the waits.
         case $restored:$before:$after in
             yes:running:running | yes:none:none) ;;
+            yes:other:*)
+                if [ "$after" != "$before" ]; then
+                    [ "$st" != 0 ] || result="fail: the session is not left as it was found: before $before, after $after, restored $restored"
+                    [ "$st" != 0 ] || st=1
+                fi
+                ;;
             *)
                 [ "$st" != 0 ] || result="fail: the session is not left as it was found: before $before, after $after, restored $restored"
                 [ "$st" != 0 ] || st=1
@@ -158,8 +166,8 @@ procs()
     return 2
 }
 
-# session_up: 0 when Weston serves the session's socket, 1 when it does not,
-# 2 when pgrep failed.
+# session_up: 0 when the kiosk's Weston serves the session's socket, 1 when
+# it does not, 2 when pgrep failed.
 session_up()
 {
     [ -S "$socket" ] || return 1
@@ -167,9 +175,17 @@ session_up()
     [ -n "$w" ]
 }
 
-# session_state: `running` when Weston serves the session's socket, `none`
-# when the desktop user runs nothing, `partial: N processes`, a session
-# starting or ending, and `unknown` when pgrep failed.
+# desktop_state KEY: the value of KEY in the supervisor's state file, `turn`
+# among them, or nothing when it has written none.
+desktop_state()
+{
+    awk -v k="$1" '$1 == k { print $2 }' /run/rach2-desktop/current 2> /dev/null
+}
+
+# session_state: `running` when the kiosk's Weston serves the session's
+# socket, `other: NAME` when the supervisor's session NAME serves instead,
+# `none` when the desktop user runs nothing, `partial: N processes`, a
+# session starting or ending, and `unknown` when pgrep failed.
 session_state()
 {
     up=0
@@ -177,7 +193,9 @@ session_state()
     case $up in
         0) echo running ;;
         1)
-            if ! p=$(procs -a -u "$user"); then
+            if [ "$(desktop_state state)" = serving ]; then
+                echo "other: $(desktop_state session)"
+            elif ! p=$(procs -a -u "$user"); then
                 echo unknown
             elif [ -z "$p" ]; then
                 echo none
@@ -189,24 +207,23 @@ session_state()
     esac
 }
 
-# turns: wait until rach2-desktop, process $sup, has begun two turns of its
-# loop since the call, each turn ending in a `sleep 1` child of its own;
-# the second reads every flag a signal sent before the call set, and a
-# session it stopped or started by then has stopped or started whole. 1200
-# looks of 0.1 s at most.
+# turns: wait until rach2-desktop, process $sup, has finished two turns of
+# its loop since the call, by the turn number of its state file, which it
+# writes at the end of each; the second began after the call, so it read
+# every flag a signal sent before the call set, and a session it stopped or
+# started by then has stopped or started whole. 1200 looks of 0.1 s at most.
 turns()
 {
-    last=$(procs -P "$sup" -fx 'sleep 1') || return 1
-    seen=0 tries=0
-    while [ "$seen" -lt 2 ]; do
+    last=$(desktop_state turn)
+    [ -n "$last" ] || return 1
+    tries=0
+    while :; do
+        now=$(desktop_state turn)
+        [ -z "$now" ] || [ "$now" -lt $((last + 2)) ] || return 0
         kill -0 "$sup" 2> /dev/null || return 1
         tries=$((tries + 1))
         [ "$tries" -le 1200 ] || return 1
         sleep 0.1
-        now=$(procs -P "$sup" -fx 'sleep 1') || return 1
-        if [ -n "$now" ] && [ "$now" != "$last" ]; then
-            seen=$((seen + 1)) last=$now
-        fi
     done
 }
 
@@ -221,9 +238,9 @@ settle()
     turns
 }
 
-# session_start: have the desktop's supervisor start the session, as
-# check.sh ends it, and wait for its socket, 600 tries of 0.1 s at most.
-# Fails when pgrep does.
+# session_start: have the desktop's supervisor start the kiosk, in place of
+# its saved choice until the session's stop, as check.sh ends it, and wait
+# for its socket, 600 tries of 0.1 s at most. Fails when pgrep does.
 session_start()
 {
     up=0
@@ -231,6 +248,7 @@ session_start()
     [ "$up" != 0 ] || return 0
     [ "$up" = 1 ] || return 1
     [ -f "$pidfile" ] || return 1
+    desktopctl choose kiosk > /dev/null || return 1
     kill -HUP "$(cat "$pidfile")"
     tries=0
     while :; do
@@ -263,16 +281,33 @@ session_end()
     done
 }
 
+# session_other NAME: start again session NAME, which ran before, from the
+# saved choice, or by name when the choice is another, and wait until it
+# serves, 600 tries of 0.1 s at most.
+session_other()
+{
+    if [ "$(desktop_state choice)" != "$1" ]; then
+        desktopctl choose "$1" > /dev/null || return 1
+    fi
+    desktopctl start > /dev/null || return 1
+    tries=0
+    until [ "$(session_state)" = "other: $1" ]; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 600 ] || return 1
+        sleep 0.1
+    done
+}
+
 # session_restore: once the GPU's return has settled, leave the session as
 # the script found it.
 session_restore()
 {
     settle || return 1
-    if [ "$before" = running ]; then
-        session_start
-    else
-        session_end
-    fi
+    case $before in
+        running) session_start ;;
+        other:*) session_end && session_other "${before#other: }" ;;
+        *) session_end ;;
+    esac
 }
 
 case ${1:-}:$# in
@@ -289,7 +324,7 @@ before=$(session_state)
 tries=0
 while :; do
     case $before in
-        running | none) break ;;
+        running | none | other:*) break ;;
         unknown)
             before=''
             fail "pgrep could not read the desktop session's state; nothing was changed"

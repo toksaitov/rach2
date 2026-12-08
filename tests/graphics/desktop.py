@@ -103,10 +103,12 @@ def session():
                 os.close(reopened)
     runtime = Path("/run/user/1001")
     # The supervisor starts the session on SIGHUP, not at boot; its pid
-    # file is there once the seat socket exists.
+    # file is there once the seat socket and its control socket exist. The
+    # kiosk runs in place of the saved choice until the session's stop.
     supervisor = Path("/run/rach2-desktop.pid")
     while not supervisor.exists() or not supervisor.read_text().endswith("\n"):
         time.sleep(0.1)
+    command("desktopctl", "choose", "kiosk")
     os.kill(int(supervisor.read_text()), signal.SIGHUP)
     while not (runtime / "wayland-0").is_socket():
         time.sleep(0.1)

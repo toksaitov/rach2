@@ -11,11 +11,12 @@
 # Run as root by etude-guest in the case's workspace, which holds the
 # programs the case stages:
 #
-#   drm       drmprobe on the panel's card with any desktop Weston ended
+#   drm       drmprobe on the panel's card with any desktop session ended
 #             first, so that the probe takes the card's master: every mode
 #             of the panel set, 1366x768 among them, a flip and the CRC rows,
 #             `DRMPROBE OK`
-#   weston    SIGHUP starts the desktop's session, then SIGKILL to its
+#   weston    `desktopctl choose kiosk` and SIGHUP start the desktop's
+#             kiosk session, then SIGKILL to its
 #             Weston: five seconds later no Weston runs, the session's
 #             supervisor runs and has started none, and the kernel's log has
 #             the console's return, `console: cardN: taken back from a
@@ -26,10 +27,12 @@
 #             case's own mount namespace, and its `kept` file, written by
 #             76-15c before an update of the root, read with its SHA-256
 #
-# The session is the desktop's (vendor/gnu/desktop): user `desktop`, socket
-# /run/user/1001/wayland-0, its supervisor's pid in /run/rach2-desktop.pid.
-# Every check leaves the session as it found it: running when it ran, which
-# SIGHUP brings back, and otherwise ended by SIGUSR2.
+# The session is the desktop's (vendor/gnu/desktop): user `desktop`, the
+# kiosk's socket /run/user/1001/wayland-0, its supervisor's pid in
+# /run/rach2-desktop.pid. Every check leaves the session as it found it:
+# the kiosk running when it ran, which SIGHUP brings back, another session
+# started again with desktopctl start when one ran, and otherwise none,
+# which SIGUSR2 leaves.
 # Prints `display: result: CHECK: pass` or `fail: why`, and exits 0 on a pass.
 set -eu
 
@@ -38,7 +41,7 @@ pidfile=/run/rach2-desktop.pid
 data=/dev/disk0p6
 kept_sha256=7bf019a047eae8e02b2cb3a2c6837433c8dc1ac9500b500c10e5c81061f92460
 check=${1:-}
-found=0 mounted=''
+found=0 mounted='' found_session='' found_choice=''
 
 fail()
 {
@@ -69,26 +72,43 @@ wait_for()
     done
 }
 
-no_weston() { ! pgrep -x weston > /dev/null; }
 session_up() { [ -S "$socket" ] && pgrep -x weston > /dev/null; }
 
-# session_end: have the supervisor end the desktop's session, so that a
-# program may take the card's master, and wait until no Weston runs; 1 when
-# a Weston runs that is not the desktop's or does not end.
-session_end()
+# desktop_state KEY: the value of KEY in the supervisor's state, as
+# desktopctl current prints it, or nothing when there is no supervisor.
+desktop_state()
 {
-    pgrep -x weston > /dev/null || return 0
-    [ -f "$pidfile" ] || return 1
-    kill -USR2 "$(cat "$pidfile")"
-    wait_for no_weston
+    [ -f "$pidfile" ] || return 0
+    desktopctl current 2> /dev/null | awk -v k="$1" '$1 == k { print $2 }'
 }
 
-# session_start: have the supervisor start the session and wait for its
-# socket.
+# no_session: whether no Weston is left and the supervisor, when there is
+# one that has written its state, runs no session.
+no_session()
+{
+    ! pgrep -x weston > /dev/null || return 1
+    s=$(desktop_state session)
+    [ -z "$s" ] || [ "$s" = none ]
+}
+
+# session_end: have the supervisor end whatever session it runs, so that a
+# program may take the card's master, and wait until none runs; 1 when a
+# Weston runs that is not the desktop's or the session does not end.
+session_end()
+{
+    ! no_session || return 0
+    [ -f "$pidfile" ] || return 1
+    kill -USR2 "$(cat "$pidfile")"
+    wait_for no_session
+}
+
+# session_start: have the supervisor start the kiosk, in place of its saved
+# choice until the session's stop, and wait for its socket.
 session_start()
 {
     session_up && return 0
     [ -f "$pidfile" ] || return 1
+    desktopctl choose kiosk > /dev/null || return 1
     kill -HUP "$(cat "$pidfile")"
     wait_for session_up
 }
@@ -98,12 +118,20 @@ session_restore()
 {
     if [ "$found" = 1 ]; then
         session_start
-    else
-        session_end
+        return
     fi
+    session_end || return 1
+    [ -n "$found_session" ] || return 0
+    [ "$found_session" = "$found_choice" ] || desktopctl choose "$found_session" > /dev/null || return 1
+    desktopctl start > /dev/null
 }
 
-! session_up || found=1
+if session_up; then
+    found=1
+else
+    found_session=$(desktop_state session) found_choice=$(desktop_state choice)
+    [ "$found_session" != none ] || found_session=''
+fi
 
 # new_log LAST: the kernel's lines after the line LAST, which the log, a
 # ring, may already have dropped; then every line it has.
@@ -116,7 +144,7 @@ new_log()
 case $check in
     drm)
         [ -x ./drmprobe ] || fail "no drmprobe in the workspace"
-        session_end || fail "a Weston not the desktop's holds the display, or it did not end"
+        session_end || fail "a Weston not the desktop's holds the display, or the session did not end"
         status=0
         ./drmprobe > drmprobe.out 2>&1 || status=$?
         cat drmprobe.out
