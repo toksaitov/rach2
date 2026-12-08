@@ -58,6 +58,21 @@ Links to
 with the device number in dev, its variables in uevent and a subsystem
 link to misc, through which udev finds
 .Xr udmabuf 4 .
+.It Pa /sys/class/video4linux/video Ns Ar N
+.It Pa /sys/dev/char/81: Ns Ar N
+Links to a camera's node directory, below its device's or
+.Pa /sys/devices/virtual ,
+as
+.Xr video4linux 4
+says.
+.It Pa /sys/devices/platform/vtest.0
+The test camera
+.Xr vtest 4
+on a boot with
+.Cd rach2.vtest=1 ,
+whose
+.Pa connected
+plugs it in and out.
 .It Pa /sys/bus/pci/devices/0000:BB:DD.F
 A symbolic link for each PCI function, named by its bus, device and
 function in lowercase hexadecimal, to
@@ -1657,8 +1672,8 @@ has no
 .Pa hugepages- Ns Ar N Ns Pa kB
 directories of the sizes Linux's multi-size huge pages add.
 .Pa /sys/dev/char
-lists only the DRM nodes, the event devices, udmabuf, the DisplayPort AUX
-devices, the msr devices and the I2C devices.
+lists only the DRM nodes, the event devices, udmabuf, the video devices,
+the DisplayPort AUX devices, the msr devices and the I2C devices.
 Linux's
 .Pa /sys/block
 holds a link for each disk into its device's directory, which has a
