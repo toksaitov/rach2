@@ -58,8 +58,9 @@ Every disk has 512-byte sectors: a drive or namespace of 4096-byte sectors is no
 * Hubs: USB 2 and USB 3 hubs, interface class 09. Low- and full-speed devices behind a high-speed hub go through its transaction translator.
 * Human interface devices: keyboards, mice, tablets and other devices of interface class 03, read by their report descriptors as Linux's usbhid reads them, with the boot protocol for a keyboard or mouse whose descriptor cannot be read. Touchscreens and touchpads with HID contact reports use evdev multitouch slots. Pen reports are unsupported.
 * Mass storage, as under Storage.
+* Cameras: USB Video Class devices, interface class 0E, isochronous or bulk, in YUYV, NV12 and MJPEG, as V4L2 capture devices ([media](sys/media/Readme.md), [uvc(4)](../man/man4/uvc.4)).
 
-There are no isochronous transfers, so no USB audio or video, and no class driver for any other device. [USB](sys/usb/Readme.md) has the stack.
+The xHCI carries isochronous transfers, which only the camera driver uses: there is no USB audio, and no class driver for any other device. [USB](sys/usb/Readme.md) has the stack.
 
 ## Input
 
@@ -148,7 +149,8 @@ The one real machine is a Lenovo G50-70 laptop: an Intel Core i3-4030U of four l
 | USB 3 controller | 8086:9C31 | xHCI | works, by message interrupts or on its line |
 | USB 2 controller | 8086:9C26 | none | halted, its ports routed to the xHCI |
 | USB keyboards, mice, hubs and sticks | | HID, hub, mass storage | work in every socket and behind USB 2 and USB 3 hubs |
-| The soldered USB devices, the Bluetooth radio among them | | none | refused once each at boot |
+| Lenovo EasyCamera, UVC 1.00 at USB 2 high speed | 0BDA:579A | UVC | 300 frames of 1280x720 MJPG, its default mode, at 29.996 fps against Linux's 29.999, with no gap and no frame discarded, Auto-Exposure Priority held at 0 |
+| The other soldered USB devices, the Bluetooth radio among them | | none | refused once each at boot |
 | HD Audio, with a Conexant codec 14F1:510F | 8086:9C20 | HDA | plays |
 | The processor's HDMI audio | 8086:0A0C | HDA through i915 | see the [HDMI codec](sys/audio/Readme.md#hdmi-codec) for the limits and tests |
 | Built-in keyboard | | PS/2 | on the 8042; the sessions recorded used USB input, so the records do not say how well it works |
