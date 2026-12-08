@@ -28,12 +28,14 @@
  *   consumer: buffers: dmabuf | memory
  *   consumer: frame I: type TYPE, step S | none, votes V, others O
  *   consumer: result: pass|fail: frames N, advancing A, TYPE COUNT...,
- *       negotiations N
+ *       negotiations N, seconds S, rate R
  *
  * A format line is printed when the format differs from the last one; the
  * negotiations count every format the stream was given, so a producer and a
  * consumer that never agree show as a count that grows without frames.
- * TYPE is the buffer's spa_data.type: MemPtr, MemFd or DmaBuf. A frame
+ * TYPE is the buffer's spa_data.type: MemPtr, MemFd or DmaBuf. S is the
+ * monotonic time from the first frame to the last, and R the frames after the
+ * first divided by S, the rate at which frames reached the consumer. A frame
  * advances when its step was read and is later than the last frame's. The
  * result passes when FRAMES frames came and every one advanced; the status
  * is 0 then, 1 when it fails, and 2 for a usage error. It sets no time limit
@@ -48,6 +50,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <EGL/egl.h>
@@ -139,7 +142,8 @@ static struct {
     unsigned long negotiations; /* formats the stream was given */
     int have_last;
     uint16_t last;
-    int failed; /* the stream or the portal failed */
+    struct timespec first_at, last_at; /* CLOCK_MONOTONIC at those frames */
+    int failed;                        /* the stream or the portal failed */
 } c;
 
 /** Return the name of a spa_data type, as PipeWire spells it. */
@@ -772,7 +776,9 @@ static void frame(struct pw_buffer *b)
                      4 * PATTERN_STRIDE, stride * PATTERN_STRIDE, c.format->blue_first, &r);
         read = 0;
     }
-    c.frames++;
+    clock_gettime(CLOCK_MONOTONIC, &c.last_at);
+    if (c.frames++ == 0)
+        c.first_at = c.last_at;
     if (d->type < 5)
         c.types[d->type]++;
     if (read == 0 && r.found) {
@@ -874,6 +880,7 @@ int main(int argc, char **argv)
     const char *node = NULL, *why = NULL;
     unsigned n = 0, f, i;
     int opt, fd, pass;
+    double seconds;
 
     c.limit = 60;
     while ((opt = getopt(argc, argv, "imn:r:")) != -1) {
@@ -941,12 +948,15 @@ int main(int argc, char **argv)
     pw_main_loop_run(c.loop);
 
     pass = !c.failed && c.frames >= c.limit && c.advancing == c.frames;
+    seconds = (double)(c.last_at.tv_sec - c.first_at.tv_sec) +
+              (double)(c.last_at.tv_nsec - c.first_at.tv_nsec) / 1e9;
     printf("consumer: result: %s: frames %lu, advancing %lu", pass ? "pass" : "fail", c.frames,
            c.advancing);
     for (i = 1; i < 5; i++)
         if (c.types[i])
             printf(", %s %lu", type_name(i), c.types[i]);
-    printf(", negotiations %lu\n", c.negotiations);
+    printf(", negotiations %lu, seconds %.3f, rate %.2f\n", c.negotiations, seconds,
+           seconds > 0 ? (double)(c.frames - 1) / seconds : 0.0);
     fflush(stdout);
     pw_stream_disconnect(c.stream);
     pw_stream_destroy(c.stream);
