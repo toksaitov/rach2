@@ -3,9 +3,11 @@
 # the Lenovo's recovery system as `sh -s BOOT WORDS`, the script on stdin.
 #
 # Each line of the menu on the boot partition BOOT that boots the root's
-# candidate or fallback slot gets WORDS, in place of any ramoops or
-# netconsole word it had, so that a release that runs again replaces the
-# words of the one before. No bootctl verb rewrites the menu, so the words
+# candidate or fallback slot gets WORDS, in place of any ramoops, netconsole
+# or rach2.desktop word it had, so that a release that runs again replaces
+# the words of the one before, and WORDS without rach2.desktop=console take
+# that word away, but for the entry with no desktop, `--id console`, whose
+# line keeps it. No bootctl verb rewrites the menu, so the words
 # stay on the lines that a commit and a fallback copy select. The new menu
 # is written beside the old one and put in place in the order rach2-install's
 # finish_file and publish_file use, so that a stop leaves the old menu or the
@@ -35,12 +37,16 @@ put()
             while (match($0, "[ \t]" re "([ \t]|$)"))
                 $0 = substr($0, 1, RSTART - 1) " " substr($0, RSTART + RLENGTH)
         }
+        /^menuentry[ \t]/ { console = /[ \t]--id console([ \t]|$)/ }
         /^[ \t]*(multiboot|multiboot2)[ \t]/ &&
         /[ \t]rach2\.slot=(candidate|fallback)([ \t]|$)/ {
             drop("ramoops\\.[^ \t]+")
             drop("netconsole=[^ \t]+")
+            drop("rach2\\.desktop=[^ \t]+")
             sub(/[ \t]+$/, "")
             $0 = $0 " " words
+            if (console && $0 !~ /[ \t]rach2\.desktop=console([ \t]|$)/)
+                $0 = $0 " rach2.desktop=console"
             roots++
         }
         { print }

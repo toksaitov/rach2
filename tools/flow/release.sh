@@ -242,16 +242,19 @@
 #   later, leaves the log of the boot it ended: in the next boot's
 #   /sys/fs/pstore, and, from the release's steps on the machine to its end,
 #   in STATE/netconsole.log, which a process of the release writes and which
-#   a passed release keeps beside its record.
+#   a passed release keeps beside its record. The lines also get
+#   rach2.desktop=console, so that the trial boot, whose checks and native
+#   cases expect the console, starts no desktop session (desktop(7)); the
+#   commit takes it away.
 # * trial: the machine boots the trial, its /proc/cmdline must have
 #   rach2.slot=candidate and rach2.console=term, which the install's
 #   `--console term` puts in the menu, rach2.i915 when the install was given
-#   `--i915`, the words of `lenovo boot` and a netconsole word to PORT on
-#   this computer; machine_identity.sh must find the new kernel running from
-#   the candidate slot; and tests/graphics/bootscreen.sh, run there, must
-#   find no Weston, the console holding its card with the keyboard, `term -l`
-#   as init's console session with its login started and every backlight
-#   lit. A line without one of
+#   `--i915`, the words of `lenovo boot`, rach2.desktop=console and a
+#   netconsole word to PORT on this computer; machine_identity.sh must find
+#   the new kernel running from the candidate slot; and
+#   tests/graphics/bootscreen.sh, run there, must find no Weston, the console
+#   holding its card with the keyboard, `term -l` as init's console session
+#   with its login started and every backlight lit. A line without one of
 #   these words, or a boot that fails that check, fails the step, naming
 #   what is missing, and commits nothing, so the next boot falls back to the
 #   release the machine had.
@@ -263,6 +266,9 @@
 #   Then `bootctl commit` makes the candidate the saved default and
 #   `bootctl fallback` copies it into the fallback slot. A later trial
 #   that overwrites the candidate can then fall back to this release.
+#   Last, bootwords.sh gives the lines their words again without
+#   rach2.desktop=console, so that the machine's next boot starts the
+#   desktop, as its image chose.
 # * record: /etc/rach2/release on the machine, which runs the committed
 #   candidate, is written with SHA, the milestone, the full run and the
 #   root's digest, flushed to the disk with the directories that hold it, and
@@ -1135,7 +1141,7 @@ install()
     done
     lenovo 'cat /dev/shm/install.log' >> "$state/log" 2>&1
     boot_words
-    lenovo "sh -s /dev/disk${disk}p1 '$bwords'" < "$repo/tools/flow/bootwords.sh" \
+    lenovo "sh -s /dev/disk${disk}p1 '$bwords rach2.desktop=console'" < "$repo/tools/flow/bootwords.sh" \
         > "$state/bootwords.log" 2>&1 ||
         fail install "the root's lines could not be given their words: $(tr '\n' ' ' < "$state/bootwords.log")"
     cat "$state/bootwords.log" >> "$state/log"
@@ -3529,7 +3535,7 @@ main()
         if i915 && ! printf '%s\n' "$cmdline" | tr ' ' '\n' | grep -qx 'rach2\.i915'; then
             fail trial "the trial boot's command line lacks rach2.i915: ${cmdline:-none read}"
         fi
-        for w in $(setting lenovo boot) "$(netconsole_word)*"; do
+        for w in $(setting lenovo boot) rach2.desktop=console "$(netconsole_word)*"; do
             # shellcheck disable=SC2254 # the netconsole word is a pattern
             case " $cmdline " in
                 *\ $w\ *) ;;
@@ -3580,6 +3586,13 @@ main()
         lenovo 'bootctl fallback' > "$state/fallback.log" 2>&1
         grep -q '^bootctl: fallback: .* read back' "$state/fallback.log" ||
             fail commit "bootctl fallback: $(tr '\n' ' ' < "$state/fallback.log")"
+        where || fail commit "the machine answered as another machine"
+        [ -n "$now" ] || later "the machine does not answer"
+        boot_words
+        lenovo "sh -s /dev/disk${disk}p1 '$bwords'" < "$repo/tools/flow/bootwords.sh" \
+            > "$state/desktopwords.log" 2>&1 ||
+            fail commit "the root's lines kept rach2.desktop=console: $(tr '\n' ' ' < "$state/desktopwords.log")"
+        cat "$state/desktopwords.log" >> "$state/log"
         mark commit "committed and copied to the fallback slot"
     fi
 
