@@ -1,0 +1,95 @@
+.Dd December 8, 2026
+.Dt OBS 1
+.Os
+.Sh NAME
+.Nm obs
+.Nd OBS Studio, which records the screen, windows and cameras with sound
+.Sh SYNOPSIS
+.Nm
+.Op Fl -startrecording
+.Op Fl -profile Ar name
+.Op Fl -collection Ar name
+.Op Fl -scene Ar name
+.Op Fl -minimize-to-tray
+.Op Fl -verbose
+.Sh DESCRIPTION
+.Nm
+starts OBS Studio, a graphical program that composes sources, such as
+the screen, a window, a camera or a sound device, into scenes, and
+records them to a file or streams them.
+It runs in a desktop session of
+.Xr desktop 7 ,
+from the menu entry
+.Dq OBS Studio
+or from a terminal of the session.
+.Pp
+The x86-64 GNU root has
+.Nm
+when it is built with the apps layer:
+.Ql make ARCH=x86_64 GNU_APPS=obs os-real-gnu-ext2 ,
+or
+.Ql GNU_APPS=all ,
+which the release to the installed machine uses.
+The program is Debian 13's OBS Studio 30.2.3, the packages
+.Ql obs-studio
+and
+.Ql obs-plugins
+at version 30.2.3+dfsg-3 with the libraries they depend on, Qt 6 the
+largest part.
+.Ss Screen and sound
+The source
+.Dq Screen Capture (PipeWire)
+takes the screen through the desktop portal's ScreenCast and PipeWire,
+which the session starts; the portal's backend chooses the output.
+.Dq Desktop Audio
+records what PulseAudio plays, from its sink's monitor, and
+.Dq Mic/Aux
+records its source.
+.Ss Encoders
+.Nm
+encodes H.264 with x264 on the processor, and, where the GPU has a
+video encoder that VA-API drives, with
+.Dq FFmpeg VAAPI H.264 ,
+which takes frames from the GPU's memory without copying them; on the
+installed machine's Intel HD Graphics 4400 VA-API encodes H.264 alone.
+.Xr vainfo 1
+lists what the GPU offers.
+.Ss Options
+.Bl -tag -width Ds
+.It Fl -startrecording
+start recording once the program has started
+.It Fl -profile Ar name
+use the profile
+.Ar name ,
+which holds the output's and the encoder's settings
+.It Fl -collection Ar name
+use the scene collection
+.Ar name
+.It Fl -scene Ar name
+show the scene
+.Ar name
+.It Fl -minimize-to-tray
+start minimized to the panel's tray
+.It Fl -verbose
+write more to the log
+.El
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /usr/bin/obs
+the program
+.It Pa /usr/share/applications/com.obsproject.Studio.desktop
+the menu entry
+.It Pa ~/.config/obs-studio
+the user's profiles, scene collections, settings and logs
+.El
+.Sh SEE ALSO
+.Xr ffprobe 1 ,
+.Xr pactl 1 ,
+.Xr vainfo 1 ,
+.Xr desktop 7
+.Pp
+.Lk https://obsproject.com/kb "OBS Studio's knowledge base"
+.Sh BUGS
+In QEMU on virgl the screen source records black: the portal's backend
+never finishes agreeing on buffers with
+.Nm .
