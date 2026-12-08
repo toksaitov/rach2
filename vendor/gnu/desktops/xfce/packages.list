@@ -20,6 +20,12 @@ xfdesktop4
 # xfdesktop's default backdrop, xfce-shapes.svg, and the SVG icons of the
 # panel and the menu.
 librsvg2-common
+# The full-color icons Adwaita moved to the theme AdwaitaLegacy, which
+# Adwaita's index.theme inherits: the Whisker menu's categories Accessories,
+# Internet, Settings and All Applications ask for applications-accessories,
+# applications-internet, preferences-desktop and applications-other, which
+# Adwaita 48 has in neither color nor symbolic form.
+adwaita-icon-theme-legacy
 # Portal backends and the interactive output chooser.
 slurp
 xdg-desktop-portal-gtk
