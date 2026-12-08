@@ -92,6 +92,33 @@ def group_alive(pgid):
         return True
 
 
+def in_group(pid, pgid):
+    """Return whether process `pid` is in group `pgid`."""
+    try:
+        return os.getpgid(pid) == pgid
+    except OSError:
+        return False
+
+
+def marked(mark):
+    """Return the pids of the processes whose environment has
+    RACH2_SESSION_ID=`mark`: the session's, those that left its group by
+    setsid among them, as a Linux session's cgroup holds them. A zombie's
+    environment reads empty, so it is not counted."""
+    want = ("RACH2_SESSION_ID=" + mark).encode()
+    found = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit() or int(entry) == os.getpid():
+            continue
+        try:
+            with open("/proc/%s/environ" % entry, "rb") as f:
+                if want in f.read().split(b"\0"):
+                    found.append(int(entry))
+        except OSError:
+            continue
+    return found
+
+
 class Client:
     """A connection on the control socket and the request it carries."""
 
@@ -333,9 +360,10 @@ class Supervisor:
                 log("rach2-desktop: session: %s" % e, err=True)
         return None
 
-    def environment(self, shown):
-        """Return the session's environment, as su gives a user's and with
-        the display choice `shown` in RACH2_DISPLAY_*."""
+    def environment(self, shown, gen):
+        """Return the session's environment, as su gives a user's, with the
+        display choice `shown` in RACH2_DISPLAY_* and generation `gen`'s
+        mark in RACH2_SESSION_ID."""
         env = dict(os.environ)
         for name in ("DBUS_SESSION_BUS_ADDRESS", "WAYLAND_DISPLAY", "DISPLAY", "NOTIFY_SOCKET"):
             env.pop(name, None)
@@ -350,7 +378,15 @@ class Supervisor:
             env["RACH2_WESTON_ARGS"] = self.weston_args
         else:
             env.pop("RACH2_WESTON_ARGS", None)
+        env["RACH2_SESSION_ID"] = self.mark(gen)
         return env
+
+    @staticmethod
+    def mark(gen):
+        """Return the RACH2_SESSION_ID of generation `gen`, which names this
+        supervisor too, since a restarted one numbers its generations
+        again."""
+        return "%d.%d" % (os.getpid(), gen)
 
     def start_session(self, gen=None):
         """Start the session as a process group of its own on the display
@@ -378,7 +414,7 @@ class Supervisor:
         if gen is None:
             gen = self.reserve(None)
         self.session = subprocess.Popen(
-            [SESSION, name], env=self.environment(nxt), cwd=self.account.pw_dir,
+            [SESSION, name], env=self.environment(nxt, gen), cwd=self.account.pw_dir,
             user=self.account.pw_uid, group=self.account.pw_gid,
             extra_groups=os.getgrouplist(USER, self.account.pw_gid),
             stdin=subprocess.DEVNULL, start_new_session=True)
@@ -388,22 +424,43 @@ class Supervisor:
         log("rach2-desktop: session: generation %d runs %s" % (gen, name))
 
     def stop_session(self):
-        """End the session's group and wait until none of it is left.
+        """End the session's group, and each process that carries its
+        mark, and wait until none of them is left.
 
         The compositor holds its socket's lock until it exits, so a new one
         would fail on it. CONT follows TERM, since a stopped process takes no
         TERM until it runs again; what is left after 10 seconds gets KILL.
+        A process of the mark that left the group, as ssh-agent and
+        gpg-agent do, gets TERM and CONT when it is first seen.
         """
         if not self.session:
             return
         pgid = self.session.pid
+        mark = self.mark(self.gen)
         for sig in (signal.SIGTERM, signal.SIGCONT):
             try:
                 os.killpg(pgid, sig)
             except OSError:
                 pass
         left = 100
-        while self.session.poll() is None or group_alive(pgid):
+        signalled = set()
+        while True:
+            strays = marked(mark)
+            if self.session.poll() is not None and not group_alive(pgid) and not strays:
+                break
+            for pid in strays:
+                if left == 0:
+                    sigs = (signal.SIGKILL,)
+                elif pid in signalled or in_group(pid, pgid):
+                    sigs = ()
+                else:
+                    sigs = (signal.SIGTERM, signal.SIGCONT)
+                    signalled.add(pid)
+                for sig in sigs:
+                    try:
+                        os.kill(pid, sig)
+                    except OSError:
+                        pass
             if left == 0:
                 try:
                     os.killpg(pgid, signal.SIGKILL)

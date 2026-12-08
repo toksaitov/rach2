@@ -165,6 +165,11 @@ A compositor chooses its socket and gives it to the session bus with
 .Ql dbus-update-activation-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP
 before any portal starts.
 .Pp
+.Ev RACH2_SESSION_ID
+names the session, its supervisor's pid and generation joined by a dot,
+in the environment of each of its processes that keeps the environment it
+was given.
+.Pp
 The display the supervisor chose is
 .Ev RACH2_DISPLAY_BACKEND ,
 .Ql drm
@@ -303,8 +308,13 @@ named and the arguments of
 .Ql weston-args ,
 and starts none until SIGHUP or a request.
 Of a SIGHUP and a SIGUSR2 sent close together, the later one wins.
-Ending a session sends TERM and CONT to its process group, and KILL to
-what is left after 10 seconds.
+Ending a session sends TERM and CONT to its process group, and to each
+process whose environment holds the session's
+.Ev RACH2_SESSION_ID ,
+as a program that left the group with
+.Xr setsid 2 ,
+such as ssh-agent or gpg-agent, does; KILL goes to what is left after 10
+seconds.
 The supervisor reads its signals' flags once a turn, and turns once a
 second, or at once on a signal, a request or a card's event.
 .Pp
