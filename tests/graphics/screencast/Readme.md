@@ -58,7 +58,7 @@ The consumer calls the portal's CreateSession, SelectSources of one monitor, Sta
 
 ## Building
 
-[`cc.sh`](cc.sh) compiles both programs with the guest's GCC against the packages [`deps.sh`](deps.sh) names, which `build.sh` and `debian.sh` install from the guest's snapshot for that boot alone; wayland-scanner makes the client's xdg-shell code from wayland-protocols.
+[`cc.sh`](cc.sh) compiles both programs with the guest's GCC against the packages [`deps.sh`](deps.sh) names, which `build.sh` and `debian.sh` install from the guest's snapshot for that boot alone; wayland-scanner makes the client's xdg-shell code from wayland-protocols. Rach2's GNU root has the same packages in its desktops layer ([`vendor/gnu/desktops/common.list`](../../../vendor/gnu/desktops/common.list)), where the Lenovo's native cases compile both programs with the root's GCC; since the root's pkgconf, a port, does not search Debian's multiarch directory, `cc.sh` adds `/usr/lib/x86_64-linux-gnu/pkgconfig` to `PKG_CONFIG_PATH`.
 
 ## Limits
 
