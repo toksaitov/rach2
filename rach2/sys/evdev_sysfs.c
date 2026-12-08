@@ -910,11 +910,18 @@ static int serio_dir(int port)
     return h;
 }
 
+/** /sys/bus/usb/drivers/usbhid, the directory of Linux's HID driver, which
+ * the interfaces it drives link to, made on its first use. */
+static int usbhid_dir(void)
+{
+    return dir_at(dir_at(sysfs_anchor(SYSFS_BUS_USB, 0), "drivers", NULL), "usbhid", NULL);
+}
+
 /** The directory of interface number `ifnum` of the stack's entry `index`,
  * B-P:C.I below its device, made when absent, with its files, its
- * `subsystem` link and its link in /sys/bus/usb/devices, and counted as
- * `r`'s: its handle, or -errno, -ENOENT for an entry that is not running
- * or does not drive that interface. */
+ * `subsystem` and `driver` links and its link in /sys/bus/usb/devices, and
+ * counted as `r`'s: its handle, or -errno, -ENOENT for an entry that is not
+ * running or does not drive that interface. */
 static int iface_dir(struct input_sys *r, int index, int ifnum)
 {
     static const struct sysfs_attr attrs[] = {{"bInterfaceNumber", 0444u, show_iface, NULL},
@@ -960,7 +967,8 @@ static int iface_dir(struct input_sys *r, int index, int ifnum)
         f->usb = row;
         if ((rc = add_attrs(h, attrs, 6, f, IF_NUMBER)) < 0 ||
             (rc = sysfs_add_uevent(h, show_iface, f, IF_UEVENT)) < 0 ||
-            (rc = sysfs_add_link(h, "subsystem", sysfs_anchor(SYSFS_BUS_USB, 0))) < 0) {
+            (rc = sysfs_add_link(h, "subsystem", sysfs_anchor(SYSFS_BUS_USB, 0))) < 0 ||
+            (rc = sysfs_add_link(h, "driver", usbhid_dir())) < 0) {
             sysfs_remove(h);
             return rc;
         }
@@ -1320,6 +1328,9 @@ void evdev_sysfs_sync(void)
             records[n].d = d; /* EVIOCSKEYCODE changes the keys a device has */
         }
     }
+#ifndef RACH2_HOSTTEST
+    usb_sysfs_sync();
+#endif
     /* The new devices in the order they registered, as Linux numbers them. */
     k_memset(tried, 0, sizeof(tried));
     for (;;) {
@@ -1425,10 +1436,17 @@ uint32_t evdev_proc_text(int file, char *buf, uint32_t cap)
 #ifndef RACH2_HOSTTEST
 static process_t *thread;
 
-/** Whether evdev's count of changes is no longer the one in `*arg`. */
+/** The count of the changes kinputd syncs for: evdev's and the USB
+ * stack's, each of which only grows. */
+static uint32_t changes(void)
+{
+    return evdev_changes() + usb_sysfs_changes();
+}
+
+/** Whether the count of changes is no longer the one in `*arg`. */
 static int changed(void *arg)
 {
-    return evdev_changes() != *(const uint32_t *)arg;
+    return changes() != *(const uint32_t *)arg;
 }
 
 /** The worker, kinputd: sync /sys with the devices, then sleep in an idle
@@ -1444,7 +1462,7 @@ static void sync_thread(void)
 
     arch_irq_enable();
     for (;;) {
-        seen = evdev_changes();
+        seen = changes();
         evdev_sysfs_sync();
         sched_service_point();
         (void)wq_wait_event_idle(evdev_change_queue(), changed, &seen);

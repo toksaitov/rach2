@@ -446,13 +446,18 @@ int usb_core_iso_submit(struct usb_function *function, int endpoint,
 
 /*
  * The USB devices and interfaces in sysfs (`usb_sysfs.c`): every device's
- * directory in /sys/devices/usb and its link in /sys/bus/usb/devices, with
- * `idVendor`, `idProduct`, `bcdDevice`, `serial`, `manufacturer`,
- * `product`, `busnum`, `devnum` and `speed`, and each interface's, with
- * `bInterfaceClass`, `bInterfaceSubClass`, `bInterfaceProtocol` and
- * `driver`, and their uevents. A HID interface that runs is published by
- * the input devices' publisher (`evdev_sysfs.c`), below which its event
- * devices go, and every other interface here.
+ * directory in /sys/devices/usb, with `idVendor`, `idProduct`,
+ * `bcdDevice`, `bDeviceClass`, `bDeviceSubClass`, `bDeviceProtocol`,
+ * `bConfigurationValue`, `bNumInterfaces`, `busnum`, `devnum`, `speed`,
+ * `manufacturer`, `product` and `serial`, the last three when the device
+ * has them, and its `subsystem` link; and each interface's directory,
+ * B-P:C.I, with `bInterfaceNumber`, `bAlternateSetting`,
+ * `bInterfaceClass`, `bInterfaceSubClass`, `bInterfaceProtocol`,
+ * `modalias`, its `subsystem` and `driver` links and its link in
+ * /sys/bus/usb/devices; and the add and remove uevents of each. A HID
+ * interface that runs is published by the input devices' publisher
+ * (`evdev_sysfs.c`), below which its event devices go, and every other
+ * interface here.
  *
  * The core calls the first two from the pump, where nothing of /sys can be
  * made; they count a change and wake the worker that publishes, kinputd,
@@ -472,13 +477,13 @@ void usb_sysfs_device_remove(int index);
  * with the count it last synced at. */
 uint32_t usb_sysfs_changes(void);
 
-/** Bring /sys to the devices running now, with the big lock held: when
- * `phase` is 0, withdraw the devices that have gone, with their remove
- * uevents, the interfaces' first; when it is 1, publish the new ones, with
- * their add uevents, the device's first. The input devices' sync runs
- * between the two, so that an event device goes before its USB device and
+/** Bring /sys to the devices running now, with the big lock held: withdraw
+ * each device that has gone, its interfaces' remove uevents before its
+ * own, then publish each new one, its add uevent before its interfaces'.
+ * The input devices' sync calls it between its withdrawals and its
+ * publications, so that an event device goes before its USB device and
  * comes after it. */
-void usb_sysfs_sync(int phase);
+void usb_sysfs_sync(void);
 
 /** The sysfs handle of the directory of interface `ifnum` of the device at
  * table entry `index`, the parent of a class driver's device below it, as a
