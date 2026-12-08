@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "family_id": "guest.dmabuf",
-  "summary": "udmabuf sharing, sync-file descriptors and fences with slow, concurrent and failing producers, and an ordinary user's random ioctls on every node of the display stack",
+  "summary": "udmabuf sharing, sync-file descriptors and fences with slow, concurrent and failing producers, and an ordinary user's random ioctls on every node of the display stack, and the V4L2 core's ioctls, buffers and DMA-BUF exports through the test camera vtest",
   "cases": [
     {
       "case_id": "guest.dmabuf.udmabuf",
@@ -449,6 +449,155 @@
         "plan": "none",
         "class": "boot",
         "reason": "vkms is there only on a boot whose line has rach2.vkms, and on a running machine the cards are its own GPU's, which the fuzzer must not drive"
+      }
+    },
+    {
+      "case_id": "guest.dmabuf.v4l2",
+      "behavior": "vtest, the kernel's test camera, answers the V4L2 ioctls, streams 120 frames with no gap through mapped buffers, exports a buffer that a DRM card imports, stops with buffers queued, survives a close while streaming and an unplug while one buffer is mapped and another exported",
+      "units": [
+        "v4l2probe"
+      ],
+      "domain": "guest",
+      "architectures": [
+        "i686",
+        "x86_64"
+      ],
+      "workload": {
+        "arguments": [
+          "100000",
+          "1"
+        ],
+        "inputs": {},
+        "repetitions": 1,
+        "seed": null
+      },
+      "requirements": {
+        "host_api": "c",
+        "tools": [],
+        "features": {},
+        "qemu": {
+          "kernel": "kernel",
+          "initrd": "test-image",
+          "disks": [],
+          "cpu": "max",
+          "processors": 1,
+          "memory_bytes": 268435456,
+          "firmware": "direct",
+          "devices": [
+            "virtio-net-pci"
+          ],
+          "boot_options": [
+            "rach2.vtest=1"
+          ]
+        }
+      },
+      "execution": {
+        "program": "v4l2probe",
+        "stdin": null,
+        "role": "boot",
+        "privileges": "root, which opens the node and writes vtest's connected",
+        "isolation": [],
+        "children": "none",
+        "cleanup": "the probe unmaps and closes what it made and plugs vtest in again"
+      },
+      "assertions": [
+        {
+          "assertion_id": "caps",
+          "checks": "QUERYCAP, ENUMINPUT, G_INPUT and G_PRIORITY answer as a capture device, and the node's name, dev, index and uevent in /sys name vtest and 81:N",
+          "source": "program"
+        },
+        {
+          "assertion_id": "formats",
+          "checks": "ENUM_FMT, G_FMT, TRY_FMT, S_FMT, the frame sizes, intervals and parameters give YUYV 640x480 at 30 fps, and the brightness control clamps, reads back and resets through the extended controls",
+          "source": "program"
+        },
+        {
+          "assertion_id": "stream",
+          "checks": "Eight mapped buffers give 120 frames whose sequence has no gap, each whole, carrying its own sequence in its pixels and timed after the one before",
+          "source": "program"
+        },
+        {
+          "assertion_id": "expbuf",
+          "checks": "EXPBUF refuses an unknown flag, and its DMA-BUF has the buffer's size and pages, which a DRM card imports and exports again",
+          "source": "program"
+        },
+        {
+          "assertion_id": "streamoff",
+          "checks": "STREAMOFF with buffers queued gives every buffer back, and a new STREAMON counts from sequence 0",
+          "source": "program"
+        },
+        {
+          "assertion_id": "close",
+          "checks": "A second file is refused the queue until the streaming owner closes, then takes it and streams, while the closed file's mapping keeps its frame",
+          "source": "program"
+        },
+        {
+          "assertion_id": "unplug",
+          "checks": "Unplugged while streaming, the node fails every call with ENODEV and hangs up poll, a mapped and an exported buffer keep their frames after every descriptor closes, the node leaves /dev and /sys, and vtest plugged in again makes a working node",
+          "source": "program"
+        }
+      ],
+      "branches": [],
+      "termination": {
+        "end": "exited",
+        "value": 0
+      },
+      "progress": [],
+      "bounds": {
+        "case": {
+          "floor_us": 1000000,
+          "initial_us": 300000000,
+          "ceiling_us": 900000000
+        },
+        "gap": {
+          "floor_us": 1000000,
+          "initial_us": 120000000,
+          "ceiling_us": 600000000
+        },
+        "stages": {
+          "boot": {
+            "floor_us": 1000000,
+            "initial_us": 60000000,
+            "ceiling_us": 300000000
+          }
+        }
+      },
+      "resources": {
+        "cpu_millis": 1000,
+        "cpu_ceiling_millis": 1000,
+        "memory_bytes": 536870912,
+        "disk_bytes": 0,
+        "locks": [],
+        "ports": 0,
+        "loop_devices": 0
+      },
+      "prepare": [
+        {
+          "name": "v4l2probe",
+          "node": "tests/v4l2probe",
+          "per_architecture": true
+        },
+        {
+          "name": "kernel",
+          "node": "rach2/kernel",
+          "per_architecture": true
+        },
+        {
+          "name": "etude-guest",
+          "node": "tools/etude/guest/etude-guest",
+          "per_architecture": true
+        },
+        {
+          "name": "test-image",
+          "node": "images/test.krffs",
+          "per_architecture": true
+        }
+      ],
+      "timing": [],
+      "native": {
+        "plan": "none",
+        "class": "boot",
+        "reason": "vtest is there only on a boot whose line has rach2.vtest=1, and the unplug row takes the camera away from every other program"
       }
     }
   ]
