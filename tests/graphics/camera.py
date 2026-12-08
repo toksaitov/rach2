@@ -20,6 +20,7 @@ import time
 CAPTURE = MMAP = 1
 YUYV = (640, 480, b"YUYV")
 MJPEG = (1280, 720, b"MJPG")
+PRIORITY = 0x009A0903  # V4L2_CID_EXPOSURE_AUTO_PRIORITY, exposure_dynamic_framerate
 BUFFER = struct.Struct("<5I4x2q6IQ3I4x")
 
 
@@ -237,28 +238,39 @@ def unplug(name):
 
 
 def lenovo(name, parent):
-    """Measure 300 EasyCamera frames from their V4L2 timestamps."""
+    """Measure 300 EasyCamera frames from their V4L2 timestamps.
+
+    Auto-Exposure Priority is held at 0 for the stream and put back after,
+    since with it the camera lengthens its exposure in dim light and lowers
+    its rate, which would measure the room and not the driver.
+    """
     before = discards(parent)
     with open(name, "r+b", buffering=0) as dev:
         fd = dev.fileno()
-        stream_on(fd, configure(fd, MJPEG, fps=30))
+        _, dynamic = ioctl(fd, 27, "<Ii", PRIORITY, 0)
+        ioctl(fd, 28, "<Ii", PRIORITY, 0)
         seq, stamps = [], []
         try:
-            for _ in range(300):
-                index, _, used, flags, _, sec, usec, *rest = buffer(fd, 17)
-                require(used > 0 and not flags & 0x40, "empty or errored EasyCamera buffer")
-                seq.append(rest[4])
-                stamps.append(sec * 1000000 + usec)
-                buffer(fd, 15, index)
+            stream_on(fd, configure(fd, MJPEG, fps=30))
+            try:
+                for _ in range(300):
+                    index, _, used, flags, _, sec, usec, *rest = buffer(fd, 17)
+                    require(used > 0 and not flags & 0x40, "empty or errored EasyCamera buffer")
+                    seq.append(rest[4])
+                    stamps.append(sec * 1000000 + usec)
+                    buffer(fd, 15, index)
+            finally:
+                ioctl(fd, 19, "<i", CAPTURE, direction=1)
         finally:
-            ioctl(fd, 19, "<i", CAPTURE, direction=1)
+            ioctl(fd, 28, "<Ii", PRIORITY, dynamic)
     after = discards(parent)
     require(all(b == a + 1 for a, b in zip(seq, seq[1:])), "EasyCamera sequence gap")
     require(all(b > a for a, b in zip(stamps, stamps[1:])), "nonmonotonic camera timestamps")
     elapsed = (stamps[-1] - stamps[0]) / 1000000
     rate = 299 / elapsed
     print("camera: lenovo: 1280x720 MJPG, 300 frames, sequence %d-%d, %.6f s, %.3f fps,"
-          " discards %d-%d" % (seq[0], seq[-1], elapsed, rate, before, after), flush=True)
+          " discards %d-%d, dynamic framerate %d held at 0"
+          % (seq[0], seq[-1], elapsed, rate, before, after, dynamic), flush=True)
     require(before == after, "EasyCamera discarded frames")
     require(abs(rate - 29.999) <= 0.05 * 29.999, "rate outside 5%% of Debian: %.3f" % rate)
 
