@@ -1937,6 +1937,7 @@ include mk/gnu-fstools.mk
 include mk/gnu-host-products.mk
 include mk/gnu-host-checks.mk
 include mk/gnu-agents.mk
+-include mk/gnu-desktops.mk
 include mk/gnu-image.mk
 include tests/system/suites.mk
 include tests/system/wifi/wifi.mk

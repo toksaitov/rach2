@@ -41,6 +41,35 @@ $(GNU_I386_OPTION): gnu-i386-check
 	@mkdir -p $(@D)
 	@echo "$(if $(GNU_I386_ON),1,0)" > $@.new
 	@if cmp -s $@.new $@; then rm -f $@.new; else mv $@.new $@; fi
+# The desktops (vendor/gnu/desktops/Readme.md): every root has each directory
+# of vendor/gnu/desktops and the session services' tree
+# vendor/gnu/desktop/root, with the apps layer's tree vendor/gnu/apps/root
+# when GNU_APPS names a package, and on x86-64 the games' desktop entries of
+# vendor/gnu/games/applications, which install_games.sh installs. Once
+# mk/gnu-desktops.mk defines GNU_DESKTOPS_STAMP, the desktops closure,
+# debian/desktops, is installed too, and GNU_APPS_ON names the apps.
+# GNU_DESKTOP_DEFAULT names the desktop the supervisor starts when nobody has
+# chosen one, and GNU_DESKTOP_AUTOSTART, 0 or 1, whether a boot starts it
+# when nobody has said; GNU_DESKTOP_ENV gives install_root.sh all four.
+# GNU_DESKTOP_OPTION holds the two, the apps and the list of the trees'
+# files, rewritten only when one of them changes, so that a root made with
+# other choices, or before a file of the trees was added or removed, is made
+# again.
+GNU_DESKTOP_DEFAULT ?= xfce
+GNU_DESKTOP_AUTOSTART ?= 0
+GNU_DESKTOP_FILES := $(shell find vendor/gnu/desktops vendor/gnu/desktop/root vendor/gnu/apps/root \
+                                 vendor/gnu/games/applications ! -type d 2>/dev/null | LC_ALL=C sort)
+GNU_DESKTOP_OPTION = $(IMAGES_DIR)/gnu-desktop.option
+GNU_DESKTOPS_ON = $(if $(GNU_DESKTOPS_STAMP),desktops)
+GNU_DESKTOP_ENV = GNU_DESKTOPS=$(GNU_DESKTOPS_ON) GNU_APPS="$(GNU_APPS_ON)" \
+                  GNU_DESKTOP_DEFAULT="$(GNU_DESKTOP_DEFAULT)" GNU_DESKTOP_AUTOSTART="$(GNU_DESKTOP_AUTOSTART)"
+.PHONY: gnu-desktop-check
+$(GNU_DESKTOP_OPTION): gnu-desktop-check
+	@case "$(GNU_DESKTOP_AUTOSTART)" in 0 | 1) ;; *) echo "gnu: GNU_DESKTOP_AUTOSTART=$(GNU_DESKTOP_AUTOSTART): not 0 or 1" >&2; exit 1 ;; esac
+	@mkdir -p $(@D)
+	@printf '%s\n' "default $(GNU_DESKTOP_DEFAULT)" "autostart $(GNU_DESKTOP_AUTOSTART)" "apps $(GNU_APPS_ON)" \
+	    $(GNU_DESKTOP_FILES) > $@.new
+	@if cmp -s $@.new $@; then rm -f $@.new; else mv $@.new $@; fi
 GNU_TOOLING ?= $(if $(filter Linux_x86_64,$(shell uname -s)_$(shell uname -m)),,yes)
 OS_REAL_GNU_EXT2 = $(IMAGES_DIR)/os-real-gnu.ext2
 OS_REAL_GNU_AGENTS_EXT2 = $(IMAGES_DIR)/os-real-gnu-agents.ext2
@@ -48,10 +77,10 @@ GNU_TEST_EXT2 = $(IMAGES_DIR)/gnu-test.ext2
 GNU_IMAGE_STAMPS = $(GNU_PORTS_STAMP) $(GNU_NATIVE_STAMP) $(GNU_GDB_STAMP) \
                    $(GNU_JS_STAMP) $(GNU_DEBIAN_STAMP) $(GNU_PROTON_STAMP) $(GNU_WEBGL_STAMP) \
                    $(GNU_VENUS_STAMP) $(GNU_VA_STAMP) $(GNU_GAMES_STAMP) $(if $(GNU_I386_ON),$(GNU_I386_STAMP)) \
-                   $(if $(filter x86_64,$(ARCH)),$(GNU_KVM_STAMP))
+                   $(if $(filter x86_64,$(ARCH)),$(GNU_KVM_STAMP)) $(GNU_DESKTOPS_STAMP) $(GNU_APPS_STAMP)
 # The native games' replays, which install_games.sh copies into the root.
 GNU_GAMES_REPLAYS = $(shell find vendor/gnu/games/replays -type f 2>/dev/null)
-GNU_IMAGE_DEPS = mk/gnu-image.mk $(GNU_I386_OPTION) $(DEMO_CREDS) \
+GNU_IMAGE_DEPS = mk/gnu-image.mk $(GNU_I386_OPTION) $(GNU_DESKTOP_OPTION) $(GNU_DESKTOP_FILES) $(DEMO_CREDS) \
                  tools/image/mkext2.sh vendor/gnu/install_root.sh vendor/gnu/fetch.sh \
                  $(wildcard vendor/gnu/desktop/*) $(wildcard vendor/gnu/games/*.sh) \
                  $(wildcard vendor/gnu/games/*.sha256) $(GNU_GAMES_REPLAYS) vendor/gnu/kvm/install_kvm.sh \
@@ -126,20 +155,20 @@ GNU_IGT_ON = $(GNU_BUILDER_ON)
 $(GNU_TEST_EXT2): $(GNU_IMAGE_DEPS) $(GNU_TEST_MANIFEST_DEPS) $(GNU_AGENTS_LIST) $(GNU_AGENTS_STAMPS) \
     $(GNU_SANITIZERS_STAMP) $(GNU_FSTOOLS_STAMP) tests/cases/host/fstool.c \
     $(if $(GNU_IGT_ON),$(GNU_IGT_STAMP) $(GNU_VK_GL_CTS_STAMP) $(GNU_WESTON_STAMP)) | $(GNU_IMAGE_ORDER)
-	RACH2_ARCH=$(ARCH) GNU_AGENTS="$(GNU_AGENTS_ON)" GNU_TEST_PRODUCTS=1 GNU_I386=$(GNU_I386_ON) \
+	RACH2_ARCH=$(ARCH) GNU_AGENTS="$(GNU_AGENTS_ON)" $(GNU_DESKTOP_ENV) GNU_TEST_PRODUCTS=1 GNU_I386=$(GNU_I386_ON) \
 	    GNU_IGT=$(GNU_IGT_ON) GNU_VK_GL_CTS=$(GNU_IGT_ON) GNU_WESTON=$(GNU_IGT_ON) \
 	    sh tools/image/mkext2.sh --overlay vendor/gnu/install_root.sh \
 	    $(GNU_TEST_MANIFEST) $@ 24576
 
 $(OS_REAL_GNU_EXT2): $(GNU_IMAGE_DEPS) $(GNU_ROOT_MANIFEST_DEPS) $(GNU_AGENTS_LIST) $(GNU_AGENTS_STAMPS) $(GNU_LOGINS_STAMP) \
                      $(if $(GNU_IGT_ON),$(GNU_IGT_STAMP) $(GNU_VK_GL_CTS_STAMP) $(GNU_WESTON_STAMP)) tools/image/stage_logins.sh | $(GNU_IMAGE_ORDER)
-	RACH2_ARCH=$(ARCH) GNU_AGENTS="$(GNU_AGENTS_ON)" GNU_IGT=$(GNU_IGT_ON) GNU_VK_GL_CTS=$(GNU_IGT_ON) GNU_WESTON=$(GNU_IGT_ON) \
+	RACH2_ARCH=$(ARCH) GNU_AGENTS="$(GNU_AGENTS_ON)" $(GNU_DESKTOP_ENV) GNU_IGT=$(GNU_IGT_ON) GNU_VK_GL_CTS=$(GNU_IGT_ON) GNU_WESTON=$(GNU_IGT_ON) \
 	    GNU_I386=$(GNU_I386_ON) sh tools/image/mkext2.sh \
 	    --overlay vendor/gnu/install_root.sh krffs/manifests/os-real-gnu.manifest $@ 16384
 	$(GNU_STAGE_LOGINS)
 
 $(OS_REAL_GNU_AGENTS_EXT2): $(GNU_IMAGE_DEPS) $(GNU_ROOT_MANIFEST_DEPS) $(GNU_AGENTS_ALL_LIST) $(GNU_AGENTS_ALL_STAMPS) | $(GNU_IMAGE_ORDER)
-	RACH2_ARCH=$(ARCH) GNU_AGENTS="$(GNU_AGENTS_ALL)" GNU_I386=$(GNU_I386_ON) sh tools/image/mkext2.sh \
+	RACH2_ARCH=$(ARCH) GNU_AGENTS="$(GNU_AGENTS_ALL)" $(GNU_DESKTOP_ENV) GNU_APPS= GNU_I386=$(GNU_I386_ON) sh tools/image/mkext2.sh \
 	    --overlay vendor/gnu/install_root.sh krffs/manifests/os-real-gnu.manifest $@ 16384
 
 # Each directory is a link into the step store; the archive takes what it
@@ -161,7 +190,8 @@ GNU_TOOLING_DEPS = $(filter-out $(GNU_IMAGE_STAMPS),$(GNU_IMAGE_DEPS)) \
                    $(sort $(GNU_TOOLCHAIN_SOURCES) $(GNU_PORTS_SOURCES) $(GNU_NATIVE_SOURCES) \
                           $(GNU_GDB_SOURCES) $(GNU_JS_SOURCES) $(GNU_DEBIAN_SOURCES) $(GNU_PROTON_SOURCES) \
                           $(GNU_WEBGL_SOURCES) $(GNU_VENUS_SOURCES) $(GNU_VA_SOURCES) $(GNU_GAMES_SOURCES) $(if $(GNU_I386_ON),$(GNU_I386_SOURCES)) \
-                          $(if $(filter x86_64,$(ARCH)),$(GNU_KVM_SOURCES))) \
+                          $(if $(filter x86_64,$(ARCH)),$(GNU_KVM_SOURCES)) $(GNU_DESKTOPS_SOURCES) \
+                          $(GNU_APPS_SOURCES)) \
                    $(GNU_PORTS_LINK) vendor/gnu/tooling_image.sh vendor/gnu/tooling_job.sh \
                    tools/setup/elfwrap.sh
 GNU_TOOLING_ORDER = $(GNU_IMAGE_ORDER) $(ETUDE) $(SHA256TOOL)
@@ -171,7 +201,7 @@ GNU_AGENTS_ALL_RECIPES = $(patsubst %,vendor/gnu/agents/packages/%.sh,$(GNU_AGEN
 $(GNU_TEST_EXT2): $(GNU_TOOLING_DEPS) $(GNU_TEST_MANIFEST_DEPS) $(GNU_AGENTS_LIST) $(GNU_AGENTS_RECIPES) \
     $(GNU_SANITIZER_SOURCES) $(GNU_FSTOOLS_SOURCES) tests/cases/host/fstool.c \
     $(if $(GNU_AGENTS_RECIPES),$(GNU_AGENTS_SOURCES)) | $(GNU_TOOLING_ORDER)
-	RACH2_ARCH=$(ARCH) GNU_AGENTS="$(GNU_AGENTS_ON)" GNU_LINK="$(GNU_LINK)" GNU_I386=$(GNU_I386_ON) \
+	RACH2_ARCH=$(ARCH) GNU_AGENTS="$(GNU_AGENTS_ON)" $(GNU_DESKTOP_ENV) GNU_LINK="$(GNU_LINK)" GNU_I386=$(GNU_I386_ON) \
 	    GNU_TEST_PRODUCTS=1 GNU_MANIFEST=$(GNU_TEST_MANIFEST) MUSL_CRYPT_SRC=$(MUSL_CRYPT_SRC) \
 	    sh vendor/gnu/tooling_image.sh $@ 24576
 
@@ -195,13 +225,13 @@ $(GNU_HOST_CHECKS_TAR): $(GNU_TOOLING_DEPS) $(GNU_AGENTS_LIST) $(GNU_AGENTS_RECI
 $(OS_REAL_GNU_EXT2): $(GNU_TOOLING_DEPS) $(GNU_ROOT_MANIFEST_DEPS) $(GNU_AGENTS_LIST) $(GNU_AGENTS_RECIPES) \
                      $(if $(GNU_AGENTS_RECIPES),$(GNU_AGENTS_SOURCES)) $(GNU_LOGINS_STAMP) \
                      tools/image/stage_logins.sh | $(GNU_TOOLING_ORDER)
-	RACH2_ARCH=$(ARCH) GNU_AGENTS="$(GNU_AGENTS_ON)" GNU_LINK="$(GNU_LINK)" GNU_I386=$(GNU_I386_ON) \
+	RACH2_ARCH=$(ARCH) GNU_AGENTS="$(GNU_AGENTS_ON)" $(GNU_DESKTOP_ENV) GNU_LINK="$(GNU_LINK)" GNU_I386=$(GNU_I386_ON) \
 	    MUSL_CRYPT_SRC=$(MUSL_CRYPT_SRC) sh vendor/gnu/tooling_image.sh $@ 16384
 	$(GNU_STAGE_LOGINS)
 
 $(OS_REAL_GNU_AGENTS_EXT2): $(GNU_TOOLING_DEPS) $(GNU_ROOT_MANIFEST_DEPS) $(GNU_AGENTS_ALL_LIST) $(GNU_AGENTS_ALL_RECIPES) \
                             $(GNU_AGENTS_SOURCES) | $(GNU_TOOLING_ORDER)
-	RACH2_ARCH=$(ARCH) GNU_AGENTS="$(GNU_AGENTS_ALL)" GNU_LINK="$(GNU_LINK)" GNU_I386=$(GNU_I386_ON) \
+	RACH2_ARCH=$(ARCH) GNU_AGENTS="$(GNU_AGENTS_ALL)" $(GNU_DESKTOP_ENV) GNU_APPS= GNU_LINK="$(GNU_LINK)" GNU_I386=$(GNU_I386_ON) \
 	    MUSL_CRYPT_SRC=$(MUSL_CRYPT_SRC) sh vendor/gnu/tooling_image.sh $@ 16384
 endif
 
