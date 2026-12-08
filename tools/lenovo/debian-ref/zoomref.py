@@ -6,7 +6,7 @@ differs on Debian put in its place.
     zoomref.py ZOOM_PY OUT
 
 ZOOM_PY is tests/graphics/zoom.py, OUT the directory for the evidence. Run
-as root inside zoom.sh's session, which runs the Xfce session on labwc as
+as root beside zoom.sh's session, which runs the Xfce session on labwc as
 gfx with PulseAudio playing into the null sink `probe`, whose monitor the
 remapped source `probe_mic` gives Zoom as its microphone: the silent
 counterpart of the audio loopback that carries the playback mix to the
