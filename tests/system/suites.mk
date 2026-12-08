@@ -2298,6 +2298,9 @@ build/tests/graphics/desktops.py: tests/graphics/desktops.py
 build/tests/graphics/camera.py: tests/graphics/camera.py
 	@mkdir -p $(@D)
 	cp $< $@
+build/tests/fixtures/uvcredir/frames.py build/tests/fixtures/uvcredir/uvcredir.py: build/tests/fixtures/uvcredir/%: tests/fixtures/uvcredir/%
+	@mkdir -p $(@D)
+	cp $< $@
 build/tests/graphics/zoom.py: tests/graphics/zoom.py
 	@mkdir -p $(@D)
 	cp $< $@
