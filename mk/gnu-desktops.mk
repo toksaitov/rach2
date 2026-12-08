@@ -84,11 +84,16 @@ $(GNU_OUT)/apps/%.stamp: vendor/gnu/apps/packages/%.sh $(GNU_APPS_PACKAGE_SOURCE
 # from the toolchain's sysroot; sed, bwrap, cpp and Perl, which the portal's
 # and Xfce's packages ask for, as ports; libmagic with its database, which
 # Ristretto asks for, as the port of file; and the terminfo database, Foot's
-# entries among them, as the port of ncurses. dictionaries-common is only the
-# helpers of Debian's maintainer scripts, which the image's build does not
-# run; Hunspell reads its dictionaries without them.
+# entries among them, as the port of ncurses; and the headers, link libraries
+# and pkg-config files of zlib, PCRE2, util-linux's libmount, libblkid and
+# libuuid, and pkgconf itself, which GLib's -dev packages ask for, as the
+# ports of each. dictionaries-common is only the helpers of Debian's
+# maintainer scripts, which the image's build does not run; Hunspell reads its
+# dictionaries without them.
 GNU_DESKTOPS_UNFOLLOWED = libc6-dev linux-libc-dev sed bubblewrap cpp perl \
-                          libmagic1t64 ncurses-term dictionaries-common
+                          libmagic1t64 ncurses-term dictionaries-common \
+                          zlib1g-dev libpcre2-dev libmount-dev libblkid-dev uuid-dev \
+                          pkgconf pkgconf-bin
 
 # $(call GNU_DESKTOPS_STEP,LAYER,LISTS): the closure step of LAYER over LISTS,
 # from the desktop closure's snapshot, as the video layer's.
