@@ -51,6 +51,8 @@ A recipe, `packages/NAME.sh`, is a shell fragment that [`fetch_agents.sh`](fetch
 
 It defines `package_stage DIR`, which lays the package out under `DIR` as the root has it, taking each download through `fetched NAME`. It may define `package_verify`, which checks the vendor's signature on a download, and `package_check DIR`, which runs the staged program on the build host. Both may write in `SCRATCH`, an empty directory of the package's own, which the program may take as its home.
 
+A recipe of a program that Debian packages sets `DEBIAN` to those packages instead, and may leave out `FILES`, `NOTICES` and `package_stage`: the program comes from the layer's Debian list `NAME.list`, which must pin each of `DEBIAN` at `VERSION`, and the stage holds only what `package_stage` lays out. The apps layer's OBS is such a package ([`../apps/Readme.md`](../apps/Readme.md#obs)).
+
 ### Developer tools
 
 Node's complete official archive is under `/opt/node`. Its `bin/npm` and `bin/npx` keep their relative links into `lib/node_modules/npm`, and `/usr/bin/node`, `/usr/bin/npm` and `/usr/bin/npx` link to those names. Node uses glibc and GCC's C++ and atomic runtime libraries of the GNU root. Its `LICENSE` includes the licenses of its dependencies; npm has its own `LICENSE` with Artistic-2.0 and dependency notices. The build runs Node, npm and npx's version commands with this archive's Node and a scratch home and cache. On the machine a user may set npm's global prefix to a writable directory, such as `~/.local`; the root does not configure npm for them.
