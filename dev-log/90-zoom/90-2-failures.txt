@@ -1,0 +1,133 @@
+# The failed system calls of Zoom 7.2.5 under strace -f, on Rach2 and in the
+# Debian guest, each on QEMU's 2D virtio-gpu: its start, its settings' audio
+# page and 10 minutes of its window, and in the Debian guest its video page
+# too. Grouped by call, key and errno, with only the groups one system has,
+# or has with another errno; 90-2.md reads them.
+# failures in Rach2 only (or with another errno)
+     1 access             /run/systemd/journal/socket                              ENOENT
+     1 bind               AF_UNIX ~/.config/zoom/qtsingleapp-zoom-3e9              EADDRINUSE
+     2 clone3             {flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE ENOSYS
+     1 clone3             {flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE ENOSYS
+     1 clone3             {flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE ENOSYS
+     1 fstat                                                                       EBADF
+     4 ioctl              FIONREAD                                                 ENOTTY
+     4 ioctl              SIOCETHTOOL                                              ENOTTY
+     1 ioctl              SIOCGIWESSID                                             ENOTTY         Debian gave EOPNOTSUPP
+     2 ioctl              SIOCGIWMODE                                              ENOTTY         Debian gave EOPNOTSUPP
+    15 ioctl              TCGETS2                                                  ENOTTY
+    20 ioctl              TIOCGPGRP                                                ENOTTY
+     1 landlock_create_ruleset                                                          ENOSYS
+     1 lstat              /proc/sys/kernel/yama/ptrace_scope                       ENOENT
+     4 madvise            MADV_GUARD_INSTALL                                       EPERM
+    10 openat             /dev/tty                                                 ENXIO
+     2 openat             /dev/video0                                              ENOENT
+     1 openat             /proc/PID                                                ENOENT
+     1 openat             /proc/PID/clear_refs                                     ENOENT
+     4 openat             /proc/self/maps                                          ENOENT         Debian gave EPERM,ESRCH
+     9 openat             /proc/self/smaps_rollup                                  ENOENT
+     2 openat             /proc/sys/kernel/yama/ptrace_scope                       ENOENT
+     1 openat             /proc/tty/drivers                                        ENOENT
+     1 openat             /run/user/UID/pulse/pid                                  ENOENT
+     2 openat             /sys/class/tty/tty0/active                               ENOENT
+     2 openat             /sys/devices/virtual/dmi/id/product_name                 ENOENT
+     2 openat             /sys/devices/virtual/dmi/id/sys_vendor                   ENOENT
+     1 openat             /sys/kernel/cpu_byteorder                                ENOENT
+    33 openat             environ                                                  EACCES
+     5 prctl              PR_GET_SPECULATION_CTRL                                  EINVAL
+     1 read                                                                        ERESTARTSYS    Debian gave EISDIR
+   360 readlink           /proc/PID/exe                                            ENOENT         Debian gave EACCES
+     3 readlink           /proc/self/exe                                           ENOENT         Debian gave ESRCH
+   384 readlink           /sys/devices/pci0000:00/0000:00:03.0/virtio1             EINVAL
+   192 readlink           /sys/devices/pci0000:00/0000:00:03.0/virtio1/drm         EINVAL
+    93 readlink           /sys/devices/pci0000:00/0000:00:03.0/virtio1/drm/card0   EINVAL
+    99 readlink           /sys/devices/pci0000:00/0000:00:03.0/virtio1/drm/renderD EINVAL
+     1 readlink           /var                                                     EINVAL
+     1 readlink           /var/run                                                 EINVAL
+     1 readlink           /var/run/user                                            EINVAL
+     1 readlink           /var/run/user/UID                                        EINVAL
+     1 readlink           /var/run/user/UID/pulse                                  EINVAL
+     9 sendto             AF_INET                                                  EINVAL
+     1 setsockopt         SOL_TCP,TCP_NODELAY                                      ENOPROTOOPT    Debian gave EOPNOTSUPP
+     1 stat               /proc                                                    ENOENT         Debian gave ESRCH
+     2 statx              /sys/class/power_supply                                  ENOENT
+# failures in Debian only (or with another errno)
+     6 access             /var/cache/fontconfig                                    EACCES
+     2 access             ~/.config/zoom.conf                                      EACCES
+     1 bind               AF_INET                                                  EADDRNOTAVAIL
+     6 chmod              /var/cache/fontconfig                                    EPERM
+     2 clone3             {flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE ENOSYS
+     1 clone3             {flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE ENOSYS
+     1 clone3             {flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE ENOSYS
+     1 connect            AF_UNIX /run/user/UID/pulse/cli                          ENOENT
+     2 connect            AF_UNIX /var/run/nscd/socket                             ENOENT
+     2 fcntl              F_SETLKW                                                 EBADF
+     1 ioctl              SIOCGIWESSID                                             EOPNOTSUPP     Rach2 gave ENOTTY
+     3 ioctl              SIOCGIWMODE                                              EOPNOTSUPP     Rach2 gave ENOTTY
+     4 ioctl              TCGETS                                                   ENOTTY
+     2 ioctl              VIDIOC_ENUM_FMT                                          EINVAL
+    83 ioctl              VIDIOC_ENUM_FRAMESIZES                                   EINVAL
+     1 newfstatat         /dev/ttyS                                                ENOENT
+     1 newfstatat         /dev/ttyS/64                                             ENOENT
+     1 newfstatat         /dev/ttyS64                                              ENOENT
+     1 newfstatat         /proc/PID                                                ENOENT
+     6 openat             /dev/udmabuf                                             EACCES
+   203 openat             /proc/PID/ctty                                           ENOENT
+     1 openat             /proc/PID/stat                                           ENOENT
+     4 openat             /proc/self/maps                                          ESRCH          Rach2 gave ENOENT,EPERM
+     1 openat             /sys/devices/system/cpu/cpu4/acpi_cppc/nominal_freq      ENOENT
+     1 openat             /sys/devices/system/cpu/cpu4/cpufreq/base_frequency      ENOENT
+     1 openat             /sys/devices/system/cpu/cpu4/cpufreq/bios_limit          ENOENT
+     1 openat             /sys/devices/system/cpu/cpu4/cpufreq/cpuinfo_max_freq    ENOENT
+     1 openat             /sys/devices/system/cpu/cpu4/cpufreq/scaling_cur_freq    ENOENT
+     1 openat             /sys/devices/system/cpu/cpu4/cpufreq/scaling_max_freq    ENOENT
+     1 openat             /sys/devices/system/cpu/cpu5/acpi_cppc/nominal_freq      ENOENT
+     1 openat             /sys/devices/system/cpu/cpu5/cpufreq/base_frequency      ENOENT
+     1 openat             /sys/devices/system/cpu/cpu5/cpufreq/bios_limit          ENOENT
+     1 openat             /sys/devices/system/cpu/cpu5/cpufreq/cpuinfo_max_freq    ENOENT
+     1 openat             /sys/devices/system/cpu/cpu5/cpufreq/scaling_cur_freq    ENOENT
+     1 openat             /sys/devices/system/cpu/cpu5/cpufreq/scaling_max_freq    ENOENT
+     1 openat             /sys/devices/system/cpu/cpu6/acpi_cppc/nominal_freq      ENOENT
+     1 openat             /sys/devices/system/cpu/cpu6/cpufreq/base_frequency      ENOENT
+     1 openat             /sys/devices/system/cpu/cpu6/cpufreq/bios_limit          ENOENT
+     1 openat             /sys/devices/system/cpu/cpu6/cpufreq/cpuinfo_max_freq    ENOENT
+     1 openat             /sys/devices/system/cpu/cpu6/cpufreq/scaling_cur_freq    ENOENT
+     1 openat             /sys/devices/system/cpu/cpu6/cpufreq/scaling_max_freq    ENOENT
+     1 openat             /sys/devices/system/cpu/cpu7/acpi_cppc/nominal_freq      ENOENT
+     1 openat             /sys/devices/system/cpu/cpu7/cpufreq/base_frequency      ENOENT
+     1 openat             /sys/devices/system/cpu/cpu7/cpufreq/bios_limit          ENOENT
+     1 openat             /sys/devices/system/cpu/cpu7/cpufreq/cpuinfo_max_freq    ENOENT
+     1 openat             /sys/devices/system/cpu/cpu7/cpufreq/scaling_cur_freq    ENOENT
+     1 openat             /sys/devices/system/cpu/cpu7/cpufreq/scaling_max_freq    ENOENT
+     1 openat             /sys/devices/system/cpu/cpufreq/policy4/base_frequency   ENOENT
+     1 openat             /sys/devices/system/cpu/cpufreq/policy4/bios_limit       ENOENT
+     1 openat             /sys/devices/system/cpu/cpufreq/policy4/cpuinfo_max_freq ENOENT
+     1 openat             /sys/devices/system/cpu/cpufreq/policy4/scaling_cur_freq ENOENT
+     1 openat             /sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq ENOENT
+     1 openat             /sys/devices/system/cpu/cpufreq/policy5/base_frequency   ENOENT
+     1 openat             /sys/devices/system/cpu/cpufreq/policy5/bios_limit       ENOENT
+     1 openat             /sys/devices/system/cpu/cpufreq/policy5/cpuinfo_max_freq ENOENT
+     1 openat             /sys/devices/system/cpu/cpufreq/policy5/scaling_cur_freq ENOENT
+     1 openat             /sys/devices/system/cpu/cpufreq/policy5/scaling_max_freq ENOENT
+     1 openat             /sys/devices/system/cpu/cpufreq/policy6/base_frequency   ENOENT
+     1 openat             /sys/devices/system/cpu/cpufreq/policy6/bios_limit       ENOENT
+     1 openat             /sys/devices/system/cpu/cpufreq/policy6/cpuinfo_max_freq ENOENT
+     1 openat             /sys/devices/system/cpu/cpufreq/policy6/scaling_cur_freq ENOENT
+     1 openat             /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq ENOENT
+     1 openat             /sys/devices/system/cpu/cpufreq/policy7/base_frequency   ENOENT
+     1 openat             /sys/devices/system/cpu/cpufreq/policy7/bios_limit       ENOENT
+     1 openat             /sys/devices/system/cpu/cpufreq/policy7/cpuinfo_max_freq ENOENT
+     1 openat             /sys/devices/system/cpu/cpufreq/policy7/scaling_cur_freq ENOENT
+     1 openat             /sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq ENOENT
+     3 readlink           /proc/self/exe                                           ESRCH          Rach2 gave ENOENT
+     3 readlink           /run                                                     EINVAL
+     3 readlink           /run/user                                                EINVAL
+     3 readlink           /run/user/UID                                            EINVAL
+     3 readlink           /run/user/UID/pulse                                      EINVAL
+   184 readlink           /sys/devices/pci0000:00/0000:00:03.0/drm                 EINVAL
+    92 readlink           /sys/devices/pci0000:00/0000:00:03.0/drm/card0           EINVAL
+    92 readlink           /sys/devices/pci0000:00/0000:00:03.0/drm/renderD128      EINVAL
+     2 setsockopt         SOL_SOCKET,SO_RCVBUFFORCE                                EPERM
+     1 setsockopt         SOL_TCP,TCP_NODELAY                                      EOPNOTSUPP     Rach2 gave ENOPROTOOPT
+     1 stat               /proc                                                    ESRCH          Rach2 gave ENOENT
+     2 stat               /sys/fs/cgroup/cpuset/chrome/urgent                      ESRCH          Rach2 gave ENOENT
+     2 stat               /sys/fs/cgroup/schedtune/chrome/urgent                   ESRCH          Rach2 gave ENOENT
