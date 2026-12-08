@@ -2,11 +2,15 @@
 # The device opens at 48 kHz, the rate of the kernel's mix (VCHAN_RATE), so
 # that PulseAudio converts its clients' rates in user space and the kernel
 # copies the frames through, where at PulseAudio's default of 44.1 kHz the
-# kernel's audio thread resampled every frame.
+# kernel's audio thread resampled every frame. module-always-sink adds a null
+# sink, auto_null, while no other sink exists, as Debian's default.pa does:
+# with no sink and no source, the server's default sink and source names are
+# NULL, which some clients read without a check.
 .nofail
 load-module module-oss device=/dev/dsp sink_name=oss_output source_name=oss_input mmap=0 rate=48000
 load-module module-native-protocol-unix
 set-default-sink oss_output
 set-default-source oss_input
+load-module module-always-sink
 load-module module-suspend-on-idle
 .fail
