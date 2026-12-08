@@ -235,7 +235,7 @@
       "timing": [
         {
           "kind": "injected_delay",
-          "where": "tests/cases/machine/desktops_scenario.c:272",
+          "where": "tests/cases/machine/desktops_scenario.c:280",
           "assumes": "a half-second pause spaces QMP's screen dumps while the scenario waits for the screen to settle and then for the menu to show; the result depends on what the dumps show, never on the elapsed host time",
           "uncertainty_us": null
         }
@@ -478,7 +478,7 @@
       "timing": [
         {
           "kind": "injected_delay",
-          "where": "tests/cases/machine/desktops_scenario.c:272",
+          "where": "tests/cases/machine/desktops_scenario.c:280",
           "assumes": "a half-second pause spaces QMP's screen dumps while the scenario waits for the screen to settle and then for the menu to show; the result depends on what the dumps show, never on the elapsed host time",
           "uncertainty_us": null
         }

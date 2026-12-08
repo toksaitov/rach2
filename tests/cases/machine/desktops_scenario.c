@@ -79,26 +79,34 @@ static void booted(struct net_case *u, struct net_boot *b, unsigned n)
 }
 
 /** Run the probe's subcommand `command` with `arg`, or none when it is
- * NULL, as evidence `id`, and report assertion `id`: its exit 0 with
- * `token` in its output. Give the output, which the caller frees, or NULL
- * when the assertion failed. */
-static char *probe(struct net_case *u, struct net_boot *b, const char *id, const char *command,
-                   const char *arg, const char *token)
+ * NULL, as evidence `id`. Give the output, which the caller frees, when it
+ * exited 0 with `token` in it, or NULL. */
+static char *probe_run(struct net_case *u, struct net_boot *b, const char *id, const char *command,
+                       const char *arg, const char *token)
 {
     const char *argv[] = {"/usr/bin/python3", "-I", PROBE, command, arg, NULL};
     struct net_run r;
     char *out = NULL;
-    int held;
 
     net_guest(u, b->m, argv, NULL, NULL, id, &r);
-    held = net_ok(u) && net_exited0(&r) && r.out != NULL && strstr(r.out, token) != NULL;
-    net_assert(u, id, held, "%s %s gave no \"%s\"; see %s and %s.err", PROBE, command, token, id,
-               id);
-    if (held) {
+    if (net_ok(u) && net_exited0(&r) && r.out != NULL && strstr(r.out, token) != NULL) {
         out = r.out;
         r.out = NULL;
     }
     net_run_free(&r);
+    return out;
+}
+
+/** Run the probe's subcommand as probe_run does, and report assertion `id`
+ * by its output. Give the output, which the caller frees, or NULL when the
+ * assertion failed. */
+static char *probe(struct net_case *u, struct net_boot *b, const char *id, const char *command,
+                   const char *arg, const char *token)
+{
+    char *out = probe_run(u, b, id, command, arg, token);
+
+    net_assert(u, id, out != NULL, "%s %s gave no \"%s\"; see %s and %s.err", PROBE, command, token,
+               id, id);
     return out;
 }
 
@@ -448,28 +456,40 @@ static void menu(struct net_case *u, struct net_boot *b, const struct desktop *d
 }
 
 /** Draw the client's colour full screen and judge the screen dump, as
- * assertion `draw`. */
+ * assertion `draw`. The probe's command keeps the client until the dump is
+ * taken and is then cancelled, since etude-guest ends whatever a command
+ * leaves when the command ends. */
 static void draw(struct net_case *u, struct net_boot *b)
 {
-    const char *argv[] = {"/usr/bin/python3", "-I", PROBE, "draw", NULL};
-    const char *found;
+    static const char *const argv[] = {"/usr/bin/python3", "-I", PROBE, "draw", NULL};
+    struct etude_guest_result result;
+    const char *found = NULL, *path;
+    char dump[4096] = "", *out = NULL;
     unsigned w = 0, h = 0;
-    struct net_run r;
+    int started = 0;
 
-    net_guest(u, b->m, argv, NULL, NULL, "colour", &r);
-    found = net_ok(u) && net_exited0(&r) && r.out != NULL
-                ? net_find(r.out, "desktops: result: draw: ")
-                : NULL;
-    if (found == NULL || sscanf(found, "desktops: result: draw: %ux%u", &w, &h) != 2)
+    if (net_ok(u)) {
+        started = etude_guest_start(b->m, argv, NULL, NULL) == ETUDE_OK;
+        if (!started)
+            net_fail(u, "the colour client did not start");
+    }
+    if (net_ok(u) && etude_guest_output_wait(b->m, "desktops: ready: draw") != ETUDE_OK)
+        net_fail(u, "the colour client never drew; see colour and colour.err");
+    path = net_ok(u) ? screen(u, b, "draw.ppm") : NULL;
+    if (path != NULL && strlen(path) < sizeof(dump))
+        strcpy(dump, path);
+    if (started && etude_guest_finish(b->m, 1, "colour", &result) == ETUDE_OK) {
+        path = etude_evidence(u->c, "colour");
+        out = net_file(path != NULL ? path : "");
+    }
+    if (out != NULL)
+        found = net_find(out, "desktops: result: draw: ");
+    if (dump[0] == '\0' || found == NULL ||
+        sscanf(found, "desktops: result: draw: %ux%u", &w, &h) != 2)
         net_assert(u, "draw", 0, "the client drew nothing; see colour and colour.err");
     else
-        judge_colour(u, screen(u, b, "draw.ppm"), w, h);
-    net_run_free(&r);
-    argv[3] = "undraw";
-    net_guest(u, b->m, argv, NULL, NULL, "undraw", &r);
-    if (net_ok(u) && !net_exited0(&r))
-        net_fail(u, "the colour client did not stop; see undraw.err");
-    net_run_free(&r);
+        judge_colour(u, dump, w, h);
+    free(out);
 }
 
 /** The session of desktop `d`: its start, a window's colour on the
@@ -498,11 +518,12 @@ static int session(struct net_case *u, const struct desktop *d)
     if (net_step(u, "bus") == ETUDE_OK)
         free(probe(u, &b, "bus", "bus", NULL, "desktops: result: bus: "));
     if (net_step(u, "end") == ETUDE_OK) {
-        out = probe(u, &b, "end", "end", NULL, "desktops: result: end: ");
+        out = probe_run(u, &b, "end", "end", NULL, "desktops: result: end: ");
         ended = out != NULL;
         free(out);
         net_assert(u, "sigusr2", ended && keyboard(u, &b),
-                   "the console's keyboard did not come back after SIGUSR2; see end and keyboard");
+                   "SIGUSR2 left a process of uid 1001 or the console without its card or "
+                   "keyboard; see end, end.err and keyboard");
         logout(u, &b, d);
     }
     return net_end(u);

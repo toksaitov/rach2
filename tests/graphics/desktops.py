@@ -35,6 +35,9 @@ SELF = os.path.abspath(__file__)
 UID = 1001
 # The colour the test client fills its surface with, as R, G, B.
 COLOUR = (0x1f, 0xa3, 0x5c)
+# The frames of one size the colour client draws before the scenario's
+# screen dump.
+STEADY = 10
 # What the switch case's terminal line writes desktopctl's reply to.
 SWITCH_OUT = Path("/tmp/sw.out")
 
@@ -384,8 +387,14 @@ class Wayland:
 
 def cmd_colour(socket_name):
     """As the desktop user: map a full-screen toplevel filled with COLOUR,
-    print `desktops: colour: drawn WxH` once the compositor has shown each
-    size, and run until killed."""
+    print `desktops: colour: drawn WxH` at the first frame the compositor
+    has shown of each size and `desktops: colour: steady WxH` at the
+    STEADY-th, and run until killed.
+
+    The client draws its buffer again at each frame, so that every frame
+    the compositor makes composes it anew. A compositor on llvmpipe may
+    commit a frame whose rasterization its threads have not finished, and
+    the frames after it then put the client's pixels on the screen."""
     wl = Wayland(str(RUNTIME / socket_name))
     compositor = wl.bind("wl_compositor", 4)
     shm = wl.bind("wl_shm", 1)
@@ -398,7 +407,7 @@ def cmd_colour(socket_name):
     wl.send(toplevel, 3, wl_string("rach2-colour"))  # set_app_id
     wl.send(toplevel, 11, struct.pack("=I", 0))  # set_fullscreen on any output
     wl.send(surface, 6)  # commit
-    state = {"size": (0, 0), "drawn": None, "pool": None, "buffer": None}
+    state = {"size": (0, 0), "drawn": None, "pool": None, "buffer": None, "frames": 0}
 
     def on_wm(opcode, body):
         if opcode == 0:  # ping
@@ -410,9 +419,25 @@ def cmd_colour(socket_name):
         elif opcode == 1:  # close
             sys.exit(0)
 
+    def show(size):
+        """Attach the buffer whole, ask for the next frame and commit."""
+        frame = wl.new()
+        wl.send(surface, 1, struct.pack("=Iii", state["buffer"], 0, 0))  # attach
+        wl.send(surface, 2, struct.pack("=iiii", 0, 0, size[0], size[1]))  # damage
+        wl.send(surface, 3, struct.pack("=I", frame))  # frame
+        wl.handlers[frame] = on_frame(size)
+        wl.send(surface, 6)  # commit
+
     def on_frame(size):
         def done(opcode, body):
-            say("desktops: colour: drawn %dx%d" % size)
+            if size != state["drawn"]:
+                return
+            state["frames"] += 1
+            if state["frames"] == 1:
+                say("desktops: colour: drawn %dx%d" % size)
+            elif state["frames"] == STEADY:
+                say("desktops: colour: steady %dx%d" % size)
+            show(size)
         return done
 
     def on_xdg(opcode, body):
@@ -432,16 +457,12 @@ def cmd_colour(socket_name):
         if state["buffer"] is not None:
             wl.send(state["buffer"], 0)  # wl_buffer.destroy
             wl.send(state["pool"], 1)  # wl_shm_pool.destroy
-        pool, buffer, frame = wl.new(), wl.new(), wl.new()
+        pool, buffer = wl.new(), wl.new()
         wl.send(shm, 0, struct.pack("=Ii", pool, stride * size[1]), [fd])  # create_pool
         os.close(fd)
         wl.send(pool, 0, struct.pack("=IiiiiI", buffer, 0, size[0], size[1], stride, 1))  # XRGB8888
-        wl.send(surface, 1, struct.pack("=Iii", buffer, 0, 0))  # attach
-        wl.send(surface, 2, struct.pack("=iiii", 0, 0, size[0], size[1]))  # damage
-        wl.send(surface, 3, struct.pack("=I", frame))  # frame
-        wl.handlers[frame] = on_frame(size)
-        wl.send(surface, 6)  # commit
-        state.update(pool=pool, buffer=buffer, drawn=size)
+        state.update(pool=pool, buffer=buffer, drawn=size, frames=0)
+        show(size)
 
     wl.handlers.update({wm: on_wm, toplevel: on_toplevel, xdg: on_xdg})
     while True:
@@ -495,56 +516,44 @@ def toplevels(socket_name, app_id, activated):
     return found[0]
 
 
-def colour_pid():
-    """Give the pid of the colour client cmd_draw started, or None."""
-    try:
-        return int((WORK / "colour.pid").read_text())
-    except (FileNotFoundError, ValueError):
-        return None
-
-
 def cmd_draw():
-    """Start the colour client in the session and wait until the compositor
-    has shown its full-screen surface, for the scenario's screen dump."""
+    """Start the colour client in the session, wait until the compositor has
+    shown STEADY frames of its full-screen surface at the last size it was
+    given, and keep it there until the scenario, which takes its screen dump
+    meanwhile, cancels this command."""
     state = load()
     log = WORK / "colour.log"
     with log.open("w") as out:
         client = subprocess.Popen(desktop("exec python3 -I %s colour %s" % (SELF, state["wayland"]),
                                           state),
                                   stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
-    (WORK / "colour.pid").write_text("%d\n" % client.pid)
-    while True:
-        text = log.read_text()
-        if client.poll() is not None:
-            fail("the colour client ended with status %d: %s" % (client.returncode, text[-2000:]))
-        if re.search(r"^desktops: colour: drawn ", text, re.M):
-            break
-        time.sleep(0.2)
+
+    def stop(signum, frame):
+        os.killpg(client.pid, signal.SIGTERM)
+        client.wait()
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, stop)
     # A compositor may configure the toplevel again once it is mapped, as
     # one that maps it before making it full screen does; the client then
     # draws the new size, and the scenario compares the last with the
     # screen dump's.
-    time.sleep(1)
-    sizes = re.findall(r"^desktops: colour: drawn (\d+)x(\d+)$", log.read_text(), re.M)
-    width, height = (int(n) for n in sizes[-1])
+    while True:
+        text = log.read_text()
+        if client.poll() is not None:
+            fail("the colour client ended with status %d: %s" % (client.returncode, text[-2000:]))
+        drawn = re.findall(r"^desktops: colour: drawn (\d+x\d+)$", text, re.M)
+        steady = re.findall(r"^desktops: colour: steady (\d+x\d+)$", text, re.M)
+        if drawn and steady and steady[-1] == drawn[-1]:
+            break
+        time.sleep(0.2)
+    width, height = (int(n) for n in steady[-1].split("x"))
     state["output"] = [width, height]
     keep(state)
     say("desktops: result: draw: %dx%d colour %02x%02x%02x" % ((width, height) + COLOUR))
-
-
-def cmd_undraw():
-    """Stop the colour client and wait for it."""
-    pid = colour_pid()
-    if pid is None:
-        return
-    try:
-        os.killpg(pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
-    while any(p["pgid"] == pid for p in procs() if p["state"] != "Z"):
-        time.sleep(0.1)
-    (WORK / "colour.pid").unlink()
-    say("desktops: result: undraw")
+    say("desktops: ready: draw")
+    client.wait()
+    fail("the colour client ended with status %d before the screen dump" % client.returncode)
 
 
 def cmd_menu(app_id):
@@ -582,7 +591,12 @@ def cmd_screencast():
     state = load()
     src, out = WORK / "screencast", WORK / "screencast-out"
     bin_dir = src / "bin"
-    build = subprocess.run(["sh", str(src / "cc.sh"), str(src), str(bin_dir)],
+    # The root's cc is TinyCC, which links static programs alone. The
+    # pkgconf port searches /usr/lib/pkgconfig and /usr/share/pkgconfig, the
+    # ports' directories; Debian's packages put theirs in the multiarch
+    # directory.
+    env = dict(os.environ, CC="gcc", PKG_CONFIG_PATH="/usr/lib/x86_64-linux-gnu/pkgconfig")
+    build = subprocess.run(["sh", str(src / "cc.sh"), str(src), str(bin_dir)], env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     sys.stdout.write(build.stdout)
     if build.returncode != 0:
@@ -649,6 +663,9 @@ def cmd_bus():
     PipeWire, WirePlumber and the portal have, the portal's name on that
     bus is held by the portal's process, and one session bus runs."""
     state = load()
+    # The bus starts the portal on its first call, as the ScreenCast step's
+    # would, so that this step does not depend on that one.
+    portal_interfaces(state)
     started = state.get("menu") or state["pid"]
     address = environ(started).get("DBUS_SESSION_BUS_ADDRESS") or state["bus"]
     want = bus_call(state, address, "GetId")
@@ -712,12 +729,21 @@ def cmd_start():
 
 def owned(state, name):
     """Wait until bus name `name` has an owner on the session's bus."""
+    say("desktops: waiting: %s on the session bus" % name)
+    shown = replied = None
     while True:
+        running = sorted(set(p["argv0"] or p["comm"] for p in desktop_procs()))
+        if running != shown:
+            say("desktops: waiting: %s: uid 1001 runs %s" % (name, ", ".join(running)))
+            shown = running
         run = subprocess.run(desktop("dbus-send --session --print-reply=literal --dest=org.freedesktop.DBus "
                                      "/org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:" + name,
                                      state), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         if run.returncode == 0 and run.stdout.split()[-1:] == ["true"]:
             return
+        if run.stdout.strip() != replied:
+            replied = run.stdout.strip()
+            say("desktops: waiting: %s: the bus says %s" % (name, replied))
         time.sleep(0.5)
 
 
@@ -734,6 +760,7 @@ def cmd_logout():
         run = subprocess.run(desktop(how, state), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         if run.returncode != 0:
             fail("%s: status %d: %s" % (how, run.returncode, run.stdout.strip()))
+        say("desktops: logout: %s returned" % how)
     elif name == "sway":
         ipc = RUNTIME / ("sway-ipc.%d.%d.sock" % (UID, pid))
         while not ipc.is_socket():
@@ -747,6 +774,7 @@ def cmd_logout():
     else:
         how = "SIGTERM to the compositor"
         os.kill(pid, signal.SIGTERM)
+    say("desktops: waiting: generation %d to end" % state["generation"])
     ended(state["generation"])
     wait_none("logout")
     say("desktops: result: logout: %s by %s, generation %d ended, no process of uid 1001" %
@@ -940,7 +968,7 @@ def cmd_default():
 
 
 COMMANDS = {
-    "session": cmd_session, "colour": cmd_colour, "draw": cmd_draw, "undraw": cmd_undraw,
+    "session": cmd_session, "colour": cmd_colour, "draw": cmd_draw,
     "menu": cmd_menu, "nomenu": cmd_nomenu, "screencast": cmd_screencast,
     "noscreencast": cmd_noscreencast, "bus": cmd_bus, "end": cmd_end, "logout": cmd_logout,
     "inventory": cmd_inventory, "terminal": cmd_terminal, "pair": cmd_pair, "hold": cmd_hold,
