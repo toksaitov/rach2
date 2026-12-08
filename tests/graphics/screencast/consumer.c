@@ -872,15 +872,37 @@ static void usage(void)
     exit(2);
 }
 
+/**
+ * Print the result line: the frames, their buffer types, the negotiations and
+ * the seconds from the first frame to the last with the rate over them.
+ * Returns 1 when every frame up to the limit arrived and advanced.
+ */
+static int result(void)
+{
+    int pass = !c.failed && c.frames >= c.limit && c.advancing == c.frames;
+    double seconds = (double)(c.last_at.tv_sec - c.first_at.tv_sec) +
+                     (double)(c.last_at.tv_nsec - c.first_at.tv_nsec) / 1e9;
+    unsigned i;
+
+    printf("consumer: result: %s: frames %lu, advancing %lu", pass ? "pass" : "fail", c.frames,
+           c.advancing);
+    for (i = 1; i < 5; i++)
+        if (c.types[i])
+            printf(", %s %lu", type_name(i), c.types[i]);
+    printf(", negotiations %lu, seconds %.3f, rate %.2f\n", c.negotiations, seconds,
+           seconds > 0 ? (double)(c.frames - 1) / seconds : 0.0);
+    fflush(stdout);
+    return pass;
+}
+
 int main(int argc, char **argv)
 {
     static uint8_t buf[65536];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
     const struct spa_pod *params[2 * NFORMATS];
     const char *node = NULL, *why = NULL;
-    unsigned n = 0, f, i;
+    unsigned n = 0, f;
     int opt, fd, pass;
-    double seconds;
 
     c.limit = 60;
     while ((opt = getopt(argc, argv, "imn:r:")) != -1) {
@@ -947,17 +969,7 @@ int main(int argc, char **argv)
         die("%s", "pipewire: cannot connect the stream");
     pw_main_loop_run(c.loop);
 
-    pass = !c.failed && c.frames >= c.limit && c.advancing == c.frames;
-    seconds = (double)(c.last_at.tv_sec - c.first_at.tv_sec) +
-              (double)(c.last_at.tv_nsec - c.first_at.tv_nsec) / 1e9;
-    printf("consumer: result: %s: frames %lu, advancing %lu", pass ? "pass" : "fail", c.frames,
-           c.advancing);
-    for (i = 1; i < 5; i++)
-        if (c.types[i])
-            printf(", %s %lu", type_name(i), c.types[i]);
-    printf(", negotiations %lu, seconds %.3f, rate %.2f\n", c.negotiations, seconds,
-           seconds > 0 ? (double)(c.frames - 1) / seconds : 0.0);
-    fflush(stdout);
+    pass = result();
     pw_stream_disconnect(c.stream);
     pw_stream_destroy(c.stream);
     pw_core_disconnect(c.core);
