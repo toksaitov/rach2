@@ -221,8 +221,8 @@ done
 
 # draw
 wait_for panel_up || fail "draw: xfce4-panel is not on the session bus"
-as_session "$here/bin/pattern" > "$out/pattern.log" 2>&1 &
-client=$!
+in_session "$out/pattern.log" "$here/bin/pattern"
+client=$started
 drawing() { grep -q '^pattern: drawing ' "$out/pattern.log"; }
 wait_for drawing || fail "draw: the test client drew nothing: $(tail -n 1 "$out/pattern.log")"
 drawn=$(sed -n 's/^pattern: drawing \([0-9]*x[0-9]*\) .*/\1/p' "$out/pattern.log" | tail -n 1)
