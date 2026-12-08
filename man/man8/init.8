@@ -292,10 +292,12 @@ A failed mount is reported and leaves
 .Pa /tmp
 on the root.
 .Pp
-Every build clears two levels of
+Every build clears the contents of
 .Pa /var/run
-at boot, so that a directory such as the bus's goes with what is in it,
-makes
+before services start.
+This removes nested directories and unlinks symbolic links without following
+them.
+Init then makes
 .Pa /var/run/utmp ,
 where glibc's programs keep the records of who is logged in, with only
 the record of this boot, appends that record to
@@ -725,8 +727,7 @@ while the file names one.
 .It Pa /tmp
 A tmpfs that the metal and recovery builds mount at boot.
 .It Pa /var/run
-Entries cleared at boot, with the entries of its directories, which are
-then removed; a directory deeper than that is reported if it is not empty.
+Directory for this boot's service state and login records.
 .It Pa /var/run/dbus
 The bus's directory, with its socket,
 .Pa system_bus_socket .

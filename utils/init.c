@@ -3177,73 +3177,80 @@ static int services_ended(struct services *s, pid_t reaped)
 #endif
 
 /**
- * Empty the directory `dir` of what a boot leaves there and, `depth` levels
- * down, each directory in it, which is then removed (`clear_var_run`). Only
- * an entry that is itself a directory is walked, so a link that could not
- * be unlinked is not followed out of `dir`. A directory that cannot be
- * opened, as on an image without one, is left alone.
+ * Empty directory `name` relative to `parent`, leaving the directory itself.
+ *
+ * Walk each child by its own directory descriptor and close it before its
+ * removal. The walk unlinks symbolic links and refuses to open them as
+ * directories. Return 0 on success or when the image lacks /var/run, and
+ * -1 after reporting a failure. The caller keeps ownership of `parent`.
  */
-static void clear_dir(const char *dir, int depth)
+static int clear_dir(int parent, const char *name)
 {
-    DIR *d = opendir(dir);
-    struct dirent *e;
+    int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    DIR *d = fd < 0 ? NULL : fdopendir(fd);
+    int failed = 0;
 
     if (!d) {
-        return;
+        if (parent == AT_FDCWD && fd < 0 && errno == ENOENT) {
+            return 0;
+        }
+        fprintf(stderr, "init: %s: cannot open directory: %s\n", name, strerror(errno));
+        if (fd >= 0) {
+            close(fd);
+        }
+        return -1;
     }
-    while ((e = readdir(d)) != NULL) {
-        char path[2 * NAME_MAX + 16];
-        const char *n = e->d_name;
-        struct stat st;
+    for (;;) {
+        struct dirent *e;
+        const char *n;
 
+        errno = 0;
+        e = readdir(d);
+        if (!e) {
+            if (errno != 0) {
+                fprintf(stderr, "init: %s: cannot read directory: %s\n", name, strerror(errno));
+                failed = 1;
+            }
+            break;
+        }
+        n = e->d_name;
         if (n[0] == '.' && (n[1] == '\0' || (n[1] == '.' && n[2] == '\0'))) {
             continue;
         }
-        if (strchr(n, '/')) {
-            fprintf(stderr, "init: %s: refusing a name that is not one: %s\n", dir, n);
+        if (n[0] == '\0' || strchr(n, '/')) {
+            fprintf(stderr, "init: %s: invalid entry name: %s\n", name, n);
+            failed = 1;
             continue;
         }
-        if (snprintf(path, sizeof(path), "%s/%s", dir, n) >= (int)sizeof(path)) {
-            fprintf(stderr, "init: %s: name too long to remove: %s\n", dir, n);
+        if (unlinkat(fd, n, 0) == 0) {
             continue;
         }
-        if (unlink(path) == 0) {
-            continue;
+        if (errno == EISDIR) {
+            if (clear_dir(fd, n) < 0) {
+                failed = 1;
+                continue;
+            }
+            if (unlinkat(fd, n, AT_REMOVEDIR) == 0) {
+                continue;
+            }
         }
-        if (depth > 0 && lstat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
-            clear_dir(path, depth - 1);
-        }
-        if (rmdir(path) != 0) {
-            fprintf(stderr, "init: %s: cannot remove %s\n", dir, n);
-        }
+        fprintf(stderr, "init: %s: cannot remove %s: %s\n", name, n, strerror(errno));
+        failed = 1;
     }
     closedir(d);
+    return failed ? -1 : 0;
 }
 
 /**
- * Empty /var/run.
+ * Empty /var/run before starting any children.
  *
- * What is in it describes the machine as it was running, not as it is: `ifup`
- * records there which interfaces it has configured, and a DHCP client leaves
- * its pid. On a machine whose /var/run survives a reboot, the next `ifup -a`
- * reads the last boot's record, takes the interface as already configured,
- * and takes no lease at all, while a stale pid file names a process that is
- * either gone or somebody else. Linux keeps this directory in memory for the
- * same reason. This file system has nowhere to put it that a reboot clears, so
- * init clears it, first, before anything reads it.
- *
- * It removes two levels: each entry is unlinked, and a directory is emptied
- * of its own entries the same way and removed, so that the system bus's
- * directory goes with the socket in it; a directory one level deeper that is
- * not empty is reported, not descended into. Nothing else runs while init
- * does this, so no entry changes between the unlink and the walk. A name
- * with a slash in it is skipped with a message, since a name read from a
- * damaged file system would otherwise be joined into a path outside this
- * directory, and pid 1 would delete a file elsewhere at every boot.
+ * The disk root retains interface state, pid files and the desktop's
+ * runtime trees across a reboot. Services need these records to describe
+ * the current boot. Keep /var/run itself for the new records.
  */
 static void clear_var_run(void)
 {
-    clear_dir("/var/run", 1);
+    (void)clear_dir(AT_FDCWD, "/var/run");
 }
 
 #ifdef INIT_METAL
