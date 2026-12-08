@@ -133,4 +133,4 @@ Done: 91-8a as written.
 
 `RACH2_QEMU_ACCEL=kvm ARCH=x86_64 RACH2_CASES=machine.obs.xfce tests/run obs` in QEMU on WSL, since the WSL runner sets TCG unless told, and a trial boot on the Lenovo with `obs.sh`, since 91 changes the i915 driver.
 
-Not yet run.
+The QEMU half passed at 93ac740f33, on 9 December after the Zoom checkpoint (from 03:31, UTC+6): 9 of 9 (session, menu, setup, record, restore, tracks, marks, steps, tone); `run: result: all 1 suites passed`. The Lenovo half runs in the user test's Lenovo boot (#5956).
