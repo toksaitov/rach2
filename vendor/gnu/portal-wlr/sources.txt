@@ -1,0 +1,10 @@
+# The pinned source package of the rebuilt xdg-desktop-portal-wlr: Debian
+# trixie's 0.7.1-2, the version the desktops closure installs, from the
+# snapshot of 2026-11-08 that the desktops layer's fetcher reads
+# (vendor/gnu/debian/fetch_debs.sh). Each line gives a name, version, URL and
+# SHA-256, in the format of ../sources.txt; build_portal_wlr.sh fetches and
+# checks each with ../debian/fetch_asset.sh. The digests of the archives are
+# those the .dsc lists.
+portal-wlr-dsc 0.7.1-2 https://snapshot.debian.org/archive/debian/20261108T000000Z/pool/main/x/xdg-desktop-portal-wlr/xdg-desktop-portal-wlr_0.7.1-2.dsc 9ee59758c6ae50e5c2ea0021b506b420a295ebb0d50dac49d41f3ad03f45f2ec
+portal-wlr-orig 0.7.1 https://snapshot.debian.org/archive/debian/20261108T000000Z/pool/main/x/xdg-desktop-portal-wlr/xdg-desktop-portal-wlr_0.7.1.orig.tar.xz 209a73a6973f749425596bd242e9d4064177562975ef4d535697eb6788fa252c
+portal-wlr-debian 0.7.1-2 https://snapshot.debian.org/archive/debian/20261108T000000Z/pool/main/x/xdg-desktop-portal-wlr/xdg-desktop-portal-wlr_0.7.1-2.debian.tar.xz dd26a9083ac2dc6f071e38218536966a47c62f5532323979b4d934200f517dec
