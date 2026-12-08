@@ -57,9 +57,8 @@ def find_camera(kind):
                             and card and parent.is_relative_to("/sys/devices/platform")):
                         return name, parent
                     continue
-                vid, pid, model = (("0bda", "579a", "Lenovo EasyCamera") if kind == "lenovo"
-                                   else ("1209", "0001", "Rach2 uvcredir camera"))
-                if driver == "uvcvideo" and card == model and (
+                vid, pid = ("0bda", "579a") if kind == "lenovo" else ("1209", "0001")
+                if driver == "uvcvideo" and card == "UVC Camera (%s:%s)" % (vid, pid) and (
                         parent / "bInterfaceClass").read_text().strip() == "0e":
                     if ((parent.parent / "idVendor").read_text().strip(),
                             (parent.parent / "idProduct").read_text().strip()) == (vid, pid):
@@ -113,7 +112,8 @@ def capture(name, mode, count, kind, bad=None):
             picture = raw.read_bytes()
             size = width * height * 2
             require(len(picture) == size * count, "wrong size for vtest capture")
-            values = [struct.unpack_from("<I", picture, i)[0]
+            # vtest(4): the first 32 pixels' luma, the low bit first.
+            values = [sum(1 << bit for bit in range(32) if picture[i + 2 * bit] > 128)
                       for i in range(0, len(picture), size)]
         elif fourcc == b"YUYV":
             values, _ = frames.counters("yuyv", [width, height, raw])

@@ -189,7 +189,11 @@ static void capture(struct net_boot *b, struct camera *cam)
     check(b, "pipewire");
 }
 
-/** Hold the guest's brightness transfer at the fixture, then unplug. */
+/**
+ * Hold the guest's brightness transfer at the fixture, then unplug. The
+ * driver reads a control's ranges at its first use, so the transfer the
+ * probe's VIDIOC_S_CTRL waits on is the control's GET_INFO, request 0x86.
+ */
 static void unplug(struct net_boot *b, struct camera *cam)
 {
     static const char *const argv[] = {"/bin/su", "-s", "/bin/sh",
@@ -205,8 +209,8 @@ static void unplug(struct net_boot *b, struct camera *cam)
     if (net_ok(u) && etude_guest_start(b->m, argv, NULL, NULL) == ETUDE_OK) {
         if (etude_guest_output_wait(b->m, "camera: unplug: buffers ready") != ETUDE_OK ||
             etude_service_wait_guest(cam->server, b->m,
-                                     "uvcredir: held: request 0x1 value 0x200 index 0x200", cam->at,
-                                     &cam->at) != ETUDE_OK)
+                                     "uvcredir: held: request 0x86 value 0x200 index 0x200",
+                                     cam->at, &cam->at) != ETUDE_OK)
             net_fail(u, "the brightness transfer was not held with both buffers live");
         command(u, cam, "unplug\n");
         event(u, cam, "uvcredir: unplugged");
