@@ -76,6 +76,7 @@ extern const struct usb_class_driver uvc_class_driver;
 /* The camera terminal's controls the driver maps, and the auto-exposure
  * modes, one bit each, of UVC_CT_AE_MODE_CONTROL. */
 #define UVC_CT_AE_MODE_CONTROL                0x02
+#define UVC_CT_AE_PRIORITY_CONTROL            0x03
 #define UVC_CT_EXPOSURE_TIME_ABSOLUTE_CONTROL 0x04
 #define UVC_AE_MODE_MANUAL                    0x01
 #define UVC_AE_MODE_AUTO                      0x02

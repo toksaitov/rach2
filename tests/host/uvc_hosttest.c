@@ -1040,6 +1040,7 @@ static void easycamera_modes(struct uvc_camera *cam)
 static void easycamera_controls(void)
 {
     struct v4l2_queryctrl q;
+    struct v4l2_control c;
     struct v4l2_capability cap;
     uint32_t ids[16];
     int n;
@@ -1050,11 +1051,21 @@ static void easycamera_controls(void)
         ids[n] = q.id;
         q.id |= V4L2_CTRL_FLAG_NEXT_CTRL;
     }
-    CHECK("five controls: the camera has no gain and no exposure", n == 5);
+    CHECK("six controls: the camera has no gain and of exposure only its priority", n == 6);
     CHECK("in the order of their ids",
-          n == 5 && ids[0] == V4L2_CID_BRIGHTNESS && ids[1] == V4L2_CID_CONTRAST &&
+          n == 6 && ids[0] == V4L2_CID_BRIGHTNESS && ids[1] == V4L2_CID_CONTRAST &&
               ids[2] == V4L2_CID_SATURATION && ids[3] == V4L2_CID_AUTO_WHITE_BALANCE &&
-              ids[4] == V4L2_CID_WHITE_BALANCE_TEMPERATURE);
+              ids[4] == V4L2_CID_WHITE_BALANCE_TEMPERATURE &&
+              ids[5] == V4L2_CID_EXPOSURE_AUTO_PRIORITY);
+    q.id = V4L2_CID_EXPOSURE_AUTO_PRIORITY;
+    c.id = V4L2_CID_EXPOSURE_AUTO_PRIORITY;
+    CHECK("Auto-Exposure Priority is a boolean read with neither range nor default",
+          video.ops->queryctrl(video.priv, &q) == 0 && q.type == V4L2_CTRL_TYPE_BOOLEAN &&
+              q.minimum == 0 && q.maximum == 1 && q.step == 1 && q.default_value == 0 &&
+              video.ops->g_ctrl(video.priv, &c) == 0 && c.value == 1);
+    c.value = 0;
+    CHECK("and set to hold the frame rate",
+          video.ops->s_ctrl(video.priv, &c) == 0 && cam_model.ctrl[5].cur == 0);
     q.id = V4L2_CID_WHITE_BALANCE_TEMPERATURE;
     CHECK("white balance's range is the camera's",
           video.ops->queryctrl(video.priv, &q) == 0 && q.minimum == 2800 && q.maximum == 6500 &&
@@ -1109,6 +1120,7 @@ static void row_easycamera(void)
         {2, UVC_PU_SATURATION_CONTROL, 2, 3, 0, 100, 1, 64, 0, 0},
         {2, UVC_PU_WHITE_BALANCE_TEMPERATURE_CONTROL, 2, 3, 2800, 6500, 10, 4600, 0, 0},
         {2, UVC_PU_WHITE_BALANCE_TEMPERATURE_AUTO_CONTROL, 1, 3, 0, 1, 1, 1, 0, 0},
+        {1, UVC_CT_AE_PRIORITY_CONTROL, 1, 3, 0, 0, 0, 1, 1, 0}, /* a GET_DEF read would give 1 */
     };
     struct uvc_camera *cam;
 
