@@ -42,11 +42,12 @@
     "/boot/fallback rach2.root=disk rach2.menu=stagedtwo\\nboot\\n}\\n"
 
 /* The titles of the whole menu in the order of their numbers: the stub's
- * three, then the two staged. */
+ * five, then the two staged. */
 static const char *const titles[] = {"Start Rach2",
                                      "Start Rach2 with the previous kernel",
                                      "Start the Rach2 recovery system (not yet built)",
                                      "Start Rach2 in text mode",
+                                     "Start Rach2 with no desktop",
                                      "stagedone",
                                      "stagedtwo"};
 

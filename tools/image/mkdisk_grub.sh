@@ -285,7 +285,7 @@ load_env
 # missing, truncated mid-write or wrong leaves these standing and the machine
 # still boots.
 #
-#   0 candidate   1 fallback   2 recovery   3 text
+#   0 candidate   1 fallback   2 recovery   3 text   4 console
 #
 # No line names `panic=`: the kernel's default, 30 seconds, keeps a panic's
 # report on the screen that long and then resets the machine, so that a
@@ -348,6 +348,19 @@ menuentry "Start Rach2 in text mode" --id text {
     search --no-floppy --fs-uuid --set=root RACH2_BOOT_SERIAL
     RACH2_MULTIBOOT /boot/kernel rach2.root=RACH2_CANDIDATE_ROOT rach2.boot=RACH2_BOOT_PART rach2.slot=candidate RACH2_APPEND_TOKENS RACH2_DHCP_TOKENS
     if [ "$grub_platform" = pc ]; then set gfxpayload=text; fi
+    boot
+}
+
+# The candidate's kernel with the screen left to the console: the desktop's
+# supervisor reads rach2.desktop=console and starts no session at this boot,
+# whatever the image's setting or `desktopctl enable` chose (desktop(7)); a
+# root with no desktop ignores the word, as the kernel does.
+menuentry "Start Rach2 with no desktop" --id console {
+    set recordfail=1
+    save_env recordfail
+    search --no-floppy --fs-uuid --set=root RACH2_BOOT_SERIAL
+    RACH2_MULTIBOOT /boot/kernel rach2.root=RACH2_CANDIDATE_ROOT rach2.boot=RACH2_BOOT_PART rach2.slot=candidate rach2.desktop=console RACH2_APPEND_TOKENS RACH2_DHCP_TOKENS
+    if [ "$grub_platform" = pc ]; then set gfxpayload=auto; fi
     boot
 }
 
@@ -427,10 +440,16 @@ if [ "${next_entry}" = "recovery" ]; then
     set next_entry=
     save_env next_entry
 fi
-# One boot of the text entry, which only a host that edits the block arms;
-# bootctl does not, and nothing saves it as the default.
+# One boot of the text entry or of the entry with no desktop, which only a
+# host that edits the block arms; bootctl does not, and nothing saves either
+# as the default.
 if [ "${next_entry}" = "text" ]; then
     set default=text
+    set next_entry=
+    save_env next_entry
+fi
+if [ "${next_entry}" = "console" ]; then
+    set default=console
     set next_entry=
     save_env next_entry
 fi

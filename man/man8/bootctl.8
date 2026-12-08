@@ -211,8 +211,11 @@ writes,
 Other entry names are refused.
 The menu also consumes
 .Ql next_entry=text ,
-one boot of the candidate in the VGA's text mode, which only a host that
-edits the block arms.
+one boot of the candidate in the VGA's text mode, and
+.Ql next_entry=console ,
+one boot of the candidate with no desktop
+.Pq Xr desktop 7 ,
+which only a host that edits the block arms.
 .It Cm cancel
 Remove
 .Ql next_entry
