@@ -518,10 +518,7 @@ static void buffer_fill(const struct v4l2_dev *dev, const struct v4l2_vbuf *vb,
     if (vb->state == VB_QUEUED || vb->state == VB_ACTIVE) {
         b->flags |= V4L2_BUF_FLAG_QUEUED;
     } else if (vb->state == VB_DONE) {
-        b->flags |= V4L2_BUF_FLAG_DONE;
-    }
-    if (vb->error && vb->state != VB_QUEUED && vb->state != VB_ACTIVE) {
-        b->flags |= V4L2_BUF_FLAG_ERROR;
+        b->flags |= vb->error ? V4L2_BUF_FLAG_DONE | V4L2_BUF_FLAG_ERROR : V4L2_BUF_FLAG_DONE;
     }
     if (vb->pages && vb->pages->refs > (vb->held == vb->pages ? 2u : 1u)) {
         b->flags |= V4L2_BUF_FLAG_MAPPED;
@@ -782,8 +779,8 @@ static int32_t do_buf(struct v4l2_file *f, uint32_t request, struct v4l2_buffer 
             }
         }
         if (best) {
+            buffer_fill(dev, best, b); /* DONE, as vb2 fills before dequeuing */
             best->state = VB_DEQUEUED;
-            buffer_fill(dev, best, b);
             spin_unlock_irqrestore(&v4l2_lock, flags);
             return 0;
         }
