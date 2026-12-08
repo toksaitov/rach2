@@ -2310,14 +2310,15 @@ build/tests/graphics/zoom.py: tests/graphics/zoom.py
 	@mkdir -p $(@D)
 	cp $< $@
 
-# `tests/run obs`: OBS Studio started from the menu of Xfce on labwc and of
-# Sway on virgl, set up through its own WebSocket server in that launch,
-# recording 10 s of the screen, with the pattern client's position marks full
-# screen, and a 1 kHz tone played into the default sink; the file judged on
-# the host with ffprobe, ffmpeg and NumPy: one H.264 track at the output's
-# size and one AAC track, the five marks in place and the step advancing in
-# each frame, and the tone's frequency, level and length; and the desktop
-# user's configuration put back, as the cases of tests/cases/machine.obs.json.
+# `tests/run obs`: OBS Studio started from the menu of Xfce on labwc and of Sway
+# on virgl with QEMU's GL on llvmpipe, set up through its own WebSocket server
+# in that launch, recording 10 s of the screen, with the pattern client's
+# position marks full screen, and a 1 kHz tone played into the default sink; the
+# file judged on the host with ffprobe, ffmpeg and NumPy: one H.264 track at the
+# output's size and one AAC track, the five marks in place and the step
+# advancing in each frame, and the tone's frequency, level and length; and the
+# desktop user's configuration put back, as the cases of
+# tests/cases/machine.obs.json.
 # Its root has the apps layer's OBS alone, GNU_APPS=obs, with the desktops
 # closure that has every app's list, as the zoom suite's has, and the guest
 # builds the pattern client from its sources.
