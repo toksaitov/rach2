@@ -891,6 +891,13 @@ int xhci_number(const struct xhci_ctrl *hc)
     return hc ? hc->number : -1;
 }
 
+int xhci_pci_address(int n)
+{
+    const struct xhci_ctrl *hc = xhci_controller(n);
+
+    return hc ? hc->pci.bus << 8 | hc->pci.device << 3 | hc->pci.function : -1;
+}
+
 /**
  * The capability list is the controller's, so where it leads is checked
  * rather than trusted. A next-pointer only ever moves forward, and every step

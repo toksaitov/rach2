@@ -99,6 +99,7 @@ static int procfs_fd_writable(struct fd_entry *e);
 static uint32_t sysfs_ino(int node, int key, int file);
 static int sysfs_device_key(int node, int n);
 static int sysfs_device_exists(int node, int key);
+static int sysfs_usb_pci_key(int key);
 static int sysfs_block_find(const char *name, int len, int disk);
 static int sysfs_block_devno(const char *name, int len);
 static void sysfs_block_name(int key, char *out, int cap);
@@ -1222,7 +1223,7 @@ void synth_sys_path(int node, int key, char *out, int cap)
                        : node == SYSFS_PLATFORM_LINKS ? "/sys/bus/platform/devices"
                        : node == SYSFS_BUS_USB        ? "/sys/bus/usb"
                        : node == SYSFS_USB_LINKS      ? "/sys/bus/usb/devices"
-                       : node == SYSFS_USB_DEVICE     ? "/sys/devices/usb/1-1"
+                       : node == SYSFS_USB_DEVICE     ? "/sys/devices/pci0000:00/0000:00:14.0/1-1"
                                                       : "";
 
     if (node == SYSFS_PCI_DEVICE && cap >= 32) {
@@ -5137,20 +5138,22 @@ static void input_publish_rows(void)
     in_mouse = child(child(in_iface, "input"), "input1");
     check(uevents_sent == sent + 7 && in_class > 0 && in_kbd > 0 && in_mouse > 0,
           "a sync publishes a keyboard and a mouse with seven uevents");
-    check(__builtin_strcmp(uevents + mark, "add@/devices/platform/i8042") == 0 &&
-              uevent_has(mark, 1, "DEVPATH=/devices/platform/i8042/serio0") &&
-              uevent_has(mark, 1, "SUBSYSTEM=serio") && uevent_has(mark, 1, "DRIVER=atkbd") &&
-              uevent_has(mark, 2, "DEVPATH=/devices/platform/i8042/serio0/input/input0") &&
-              uevent_has(mark, 2, "SUBSYSTEM=input") && uevent_has(mark, 2, "EV=120013") &&
-              uevent_has(mark, 2, "NAME=\"AT Translated Set 2 keyboard\"") &&
-              uevent_has(mark, 3, "DEVNAME=input/event0") &&
-              uevent_has(mark, 4, "DEVPATH=/devices/usb/1-1/1-1:1.0") &&
-              uevent_has(mark, 4, "SUBSYSTEM=usb") &&
-              uevent_has(mark, 4, "DEVTYPE=usb_interface") &&
-              uevent_has(mark, 5, "DEVPATH=/devices/usb/1-1/1-1:1.0/input/input1") &&
-              uevent_has(mark, 6, "DEVPATH=/devices/usb/1-1/1-1:1.0/input/input1/event1"),
-          "the i8042, its port, the keyboard, its event node, the USB interface, the mouse "
-          "and its event node are added in that order, each with its subsystem");
+    check(
+        __builtin_strcmp(uevents + mark, "add@/devices/platform/i8042") == 0 &&
+            uevent_has(mark, 1, "DEVPATH=/devices/platform/i8042/serio0") &&
+            uevent_has(mark, 1, "SUBSYSTEM=serio") && uevent_has(mark, 1, "DRIVER=atkbd") &&
+            uevent_has(mark, 2, "DEVPATH=/devices/platform/i8042/serio0/input/input0") &&
+            uevent_has(mark, 2, "SUBSYSTEM=input") && uevent_has(mark, 2, "EV=120013") &&
+            uevent_has(mark, 2, "NAME=\"AT Translated Set 2 keyboard\"") &&
+            uevent_has(mark, 3, "DEVNAME=input/event0") &&
+            uevent_has(mark, 4, "DEVPATH=/devices/pci0000:00/0000:00:14.0/1-1/1-1:1.0") &&
+            uevent_has(mark, 4, "SUBSYSTEM=usb") && uevent_has(mark, 4, "DEVTYPE=usb_interface") &&
+            uevent_has(mark, 5,
+                       "DEVPATH=/devices/pci0000:00/0000:00:14.0/1-1/1-1:1.0/input/input1") &&
+            uevent_has(mark, 6,
+                       "DEVPATH=/devices/pci0000:00/0000:00:14.0/1-1/1-1:1.0/input/input1/event1"),
+        "the i8042, its port, the keyboard, its event node, the USB interface, the mouse "
+        "and its event node are added in that order, each with its subsystem");
     input_link_rows();
 }
 
@@ -5163,18 +5166,19 @@ static void input_link_rows(void)
         link_reads(child(in_class, "input0"), "../../devices/platform/i8042/serio0/input/input0") &&
             link_reads(child(in_class, "event0"),
                        "../../devices/platform/i8042/serio0/input/input0/event0") &&
-            link_reads(child(in_class, "input1"), "../../devices/usb/1-1/1-1:1.0/input/input1") &&
+            link_reads(child(in_class, "input1"),
+                       "../../devices/pci0000:00/0000:00:14.0/1-1/1-1:1.0/input/input1") &&
             link_reads(child(sysfs_anchor_find(SYSFS_DEV_CHAR, 0), "13:65"),
-                       "../../devices/usb/1-1/1-1:1.0/input/input1/event1"),
+                       "../../devices/pci0000:00/0000:00:14.0/1-1/1-1:1.0/input/input1/event1"),
         "/sys/class/input links inputN and eventN, and /sys/dev/char each event node");
     check(link_reads(child(in_kbd, "device"), "../../../serio0") &&
               link_reads(child(in_kbd, "subsystem"), "../../../../../../class/input") &&
               link_reads(child(in_mouse, "device"), "../../../1-1:1.0") &&
               link_reads(child(child(in_kbd, "event0"), "device"), "../../input0") &&
               link_reads(child(in_serio, "subsystem"), "../../../../bus/serio") &&
-              link_reads(child(in_iface, "subsystem"), "../../../../bus/usb") &&
+              link_reads(child(in_iface, "subsystem"), "../../../../../bus/usb") &&
               link_reads(child(sysfs_anchor_find(SYSFS_USB_LINKS, 0), "1-1:1.0"),
-                         "../../../devices/usb/1-1/1-1:1.0") &&
+                         "../../../devices/pci0000:00/0000:00:14.0/1-1/1-1:1.0") &&
               link_reads(child(sysfs_anchor_find(SYSFS_PLATFORM_LINKS, 0), "i8042"),
                          "../../../devices/platform/i8042"),
           "each device links its parent and its subsystem, and the buses link their devices");
@@ -5216,14 +5220,15 @@ static void bus_input_rows(void)
                               "H: Handlers=event0 \n"
                               "B: PROP=0\n"
                               "B: EV=120013\n";
-    static const char mouse[] = "I: Bus=0003 Vendor=0627 Product=0001 Version=0000\n"
-                                "N: Name=\"USB HIDBP Mouse 0627:0001\"\n"
-                                "P: Phys=usb-1/input0\n"
-                                "S: Sysfs=/devices/usb/1-1/1-1:1.0/input/input1\n"
-                                "U: Uniq=\n"
-                                "H: Handlers=event1 \n"
-                                "B: PROP=1\n"
-                                "B: EV=7\n";
+    static const char mouse[] =
+        "I: Bus=0003 Vendor=0627 Product=0001 Version=0000\n"
+        "N: Name=\"USB HIDBP Mouse 0627:0001\"\n"
+        "P: Phys=usb-1/input0\n"
+        "S: Sysfs=/devices/pci0000:00/0000:00:14.0/1-1/1-1:1.0/input/input1\n"
+        "U: Uniq=\n"
+        "H: Handlers=event1 \n"
+        "B: PROP=1\n"
+        "B: EV=7\n";
     char want[2048];
 
     __builtin_snprintf(want, sizeof(want),
@@ -5330,10 +5335,12 @@ static void input_change_rows(void)
     usb_mouse_in = 0;
     evdev_sysfs_sync();
     check(uevents_sent == sent + 3 &&
-              __builtin_strcmp(uevents + mark,
-                               "remove@/devices/usb/1-1/1-1:1.0/input/input1/event1") == 0 &&
-              uevent_has(mark, 1, "DEVPATH=/devices/usb/1-1/1-1:1.0/input/input1") &&
-              uevent_has(mark, 2, "DEVPATH=/devices/usb/1-1/1-1:1.0"),
+              __builtin_strcmp(
+                  uevents + mark,
+                  "remove@/devices/pci0000:00/0000:00:14.0/1-1/1-1:1.0/input/input1/event1") == 0 &&
+              uevent_has(mark, 1,
+                         "DEVPATH=/devices/pci0000:00/0000:00:14.0/1-1/1-1:1.0/input/input1") &&
+              uevent_has(mark, 2, "DEVPATH=/devices/pci0000:00/0000:00:14.0/1-1/1-1:1.0"),
           "an unplugged mouse sends remove for its event node, itself and its interface");
     check(!child(in_class, "input1") && !child(in_class, "event1") &&
               !child(sysfs_anchor_find(SYSFS_DEV_CHAR, 0), "13:65") &&
@@ -5383,12 +5390,17 @@ static void input_change_rows(void)
     sent = uevents_sent;
     evdev_sysfs_sync();
     check(uevents_sent == sent + 5 &&
-              __builtin_strcmp(uevents + mark,
-                               "remove@/devices/usb/1-1/1-1:1.0/input/input2/event1") == 0 &&
-              uevent_has(mark, 1, "DEVPATH=/devices/usb/1-1/1-1:1.0/input/input2") &&
-              uevent_has(mark, 2, "DEVPATH=/devices/usb/1-1/1-1:1.0/input/input4/event3") &&
-              uevent_has(mark, 3, "DEVPATH=/devices/usb/1-1/1-1:1.0/input/input4") &&
-              uevent_has(mark, 4, "DEVPATH=/devices/usb/1-1/1-1:1.0"),
+              __builtin_strcmp(
+                  uevents + mark,
+                  "remove@/devices/pci0000:00/0000:00:14.0/1-1/1-1:1.0/input/input2/event1") == 0 &&
+              uevent_has(mark, 1,
+                         "DEVPATH=/devices/pci0000:00/0000:00:14.0/1-1/1-1:1.0/input/input2") &&
+              uevent_has(
+                  mark, 2,
+                  "DEVPATH=/devices/pci0000:00/0000:00:14.0/1-1/1-1:1.0/input/input4/event3") &&
+              uevent_has(mark, 3,
+                         "DEVPATH=/devices/pci0000:00/0000:00:14.0/1-1/1-1:1.0/input/input4") &&
+              uevent_has(mark, 4, "DEVPATH=/devices/pci0000:00/0000:00:14.0/1-1/1-1:1.0"),
           "unplugged, each sends remove for its event node and itself, and the interface last");
     check(!child(sysfs_anchor_find(SYSFS_USB_LINKS, 0), "1-1:1.0") && !child(in_class, "input4"),
           "and nothing of them is left");

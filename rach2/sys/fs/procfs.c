@@ -56,6 +56,7 @@
 #include "../audio/asound.h"
 #include "../speaker.h"
 #include "../usb/usb.h"
+#include "../usb/xhci.h"
 #include "../block/usbdisk.h"
 #include "../tty/pty.h"
 #include "../proc/tgroup.h"
@@ -7083,6 +7084,11 @@ int sysfs_usb_key(const struct usb_sys_row *r)
         key |= r->ports[k] << (4 * (5 - k));
     }
     return key;
+}
+
+int sysfs_usb_pci_key(int key)
+{
+    return xhci_pci_address((key >> 28) & 3);
 }
 
 /** The entry of the USB device `key` in the USB stack's table, with its row

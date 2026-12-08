@@ -22198,13 +22198,14 @@ static int synth_sys_radio_dirent(int node, int key, int n, char *name, uint64_t
 /**
  * The `n`th entry of the /sys directory `node` of the PCI or USB bus, as
  * `synth_sys_dirent` gives it: a device's uevent, and a PCI function's
- * config after it; a link for each device in the bus's `devices`, and a
- * directory for each in the directory the links lead to. 0 past the last
- * and for any other node.
+ * config after it, its `subsystem` and the directory of each USB device of
+ * the controller it is; a link for each device in the bus's `devices`, and
+ * a directory for each PCI function in /sys/devices/pci0000:00. 0 past the
+ * last and for any other node.
  */
 static int synth_sys_bus_dirent(int node, int key, int n, char *name, uint64_t *ino, uint8_t *dtype)
 {
-    int dev, links, attr;
+    int dev, links, attr, i;
 
     if (node == SYSFS_PCI_DEVICE) {
         for (attr = 0; attr < SYSFS_PCI_ATTRS; attr++) {
@@ -22216,18 +22217,29 @@ static int synth_sys_bus_dirent(int node, int key, int n, char *name, uint64_t *
                                    name, ino, dtype);
             }
         }
-        return synth_entry(n == 0 ? "subsystem" : NULL, sysfs_ino(SYSFS_BUS_PCI, 0, 2), DT_LNK,
-                           name, ino, dtype);
+        if (n-- == 0) {
+            return synth_entry("subsystem", sysfs_ino(SYSFS_BUS_PCI, 0, 2), DT_LNK, name, ino,
+                               dtype);
+        }
+        for (i = 0; (dev = sysfs_device_key(SYSFS_USB_DEVICE, i)) >= 0; i++) {
+            if (sysfs_usb_pci_key(dev) == key && n-- == 0) {
+                synth_sys_device_name(SYSFS_USB_DEVICE, dev, name, 32);
+                *ino = sysfs_ino(SYSFS_USB_DEVICE, dev, 0);
+                *dtype = DT_DIR;
+                return 1;
+            }
+        }
+        return 0;
     }
     if (node == SYSFS_USB_DEVICE) {
         return synth_entry(n == 0 ? "uevent" : NULL, sysfs_ino(node, key, 1), DT_REG, name, ino,
                            dtype);
     }
     links = node == SYSFS_PCI_LINKS || node == SYSFS_USB_LINKS;
-    if (!links && node != SYSFS_PCI_ROOT && node != SYSFS_USB_ROOT) {
+    if (!links && node != SYSFS_PCI_ROOT) {
         return 0;
     }
-    dev = node == SYSFS_PCI_LINKS || node == SYSFS_PCI_ROOT ? SYSFS_PCI_DEVICE : SYSFS_USB_DEVICE;
+    dev = node == SYSFS_USB_LINKS ? SYSFS_USB_DEVICE : SYSFS_PCI_DEVICE;
     key = sysfs_device_key(dev, n);
     if (key < 0) {
         return 0;
@@ -22242,7 +22254,8 @@ static int synth_sys_bus_dirent(int node, int key, int n, char *name, uint64_t *
  * The `n`th entry of the fixed /sys directory `node`, whose device is `key`:
  * its name, inode and type, and 1, or 0 past the last. The fixed
  * directories hold the next ones down, a bus's `devices` a link for each
- * device, the directory the links lead to a directory for each, a device's
+ * device, /sys/devices/pci0000:00 a directory for each PCI function, a
+ * controller's function one for each of its USB devices, a device's
  * directory its uevent, a processor's its `topology`, /sys/class/net its
  * interfaces and /sys/class/backlight its backlights, each with its
  * attributes.
@@ -22261,7 +22274,6 @@ static int synth_sys_fixed_dirent(int node, int key, int n, char *name, uint64_t
                  {SYSFS_BUS_PCI, "devices", SYSFS_PCI_LINKS},
                  {SYSFS_BUS_USB, "devices", SYSFS_USB_LINKS},
                  {SYSFS_DEVICES, "pci0000:00", SYSFS_PCI_ROOT},
-                 {SYSFS_DEVICES, "usb", SYSFS_USB_ROOT},
                  {SYSFS_DEVICES, "system", SYSFS_SYSTEM},
                  {SYSFS_SYSTEM, "cpu", SYSFS_CPU},
                  {SYSFS_SYSTEM, "memory", SYSFS_MEMORY},

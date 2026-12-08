@@ -76,6 +76,13 @@ int sysfs_device_exists(int node, int key)
     return 1;
 }
 
+/** The controller of USB bus 2 is the function 00:14.0, and the other buses
+ *  have none. */
+int sysfs_usb_pci_key(int key)
+{
+    return (key >> 28 & 3) == 1 ? 0x14 << 3 : -1;
+}
+
 /** The PCI key of eth0's card, 0x18 (bus 0, device 3, function 0), and -1
  *  for any other index. */
 int sysfs_net_pci_key(int index)
@@ -234,9 +241,10 @@ static int eq(const char *a, const char *b)
 
 /**
  * /sys: the fixed directories, a device's link and directory and uevent by
- * its name, and the names written back from the keys as they were read; a
- * name not of a device's form, or a hub port that four bits cannot hold, is
- * ENOENT, and a path through a uevent is ENOTDIR.
+ * its name, a USB device's directory only below its controller's PCI
+ * function, and the names and paths written back from the keys as they were
+ * read; a name not of a device's form, or a hub port that four bits cannot
+ * hold, is ENOENT, and a path through a uevent is ENOTDIR.
  */
 static void sys_tree(void)
 {
@@ -254,12 +262,22 @@ static void sys_tree(void)
     CHECK(eq(name, "0000:00:1f.2"));
     CHECK(synth_classify("sys/bus/pci/devices/0000:03:00.0/uevent", &vp) == VNODE_SYS_FILE &&
           vp.syskey == 3 << 8);
-    CHECK(synth_classify("sys/devices/usb/2-17.3.4", &vp) == VNODE_SYS_DIR &&
+    CHECK(synth_classify("sys/devices/pci0000:00/0000:00:14.0/2-17.3.4", &vp) == VNODE_SYS_DIR &&
           vp.sysent == SYSFS_USB_DEVICE && vp.syskey == (1 << 28 | 17 << 20 | 3 << 16 | 4 << 12));
     synth_sys_device_name(SYSFS_USB_DEVICE, vp.syskey, name, (int)sizeof(name));
     CHECK(eq(name, "2-17.3.4"));
     synth_sys_path(SYSFS_USB_DEVICE, vp.syskey, path, (int)sizeof(path));
-    CHECK(eq(path, "/sys/devices/usb/2-17.3.4"));
+    CHECK(eq(path, "/sys/devices/pci0000:00/0000:00:14.0/2-17.3.4"));
+    CHECK(synth_classify("sys/bus/usb/devices/2-17.3.4", &vp) == VNODE_SYS_LINK &&
+          synth_sys_readlink(&vp, path, (int)sizeof(path) - 1) == 49);
+    path[49] = '\0';
+    CHECK(eq(path, "../../../devices/pci0000:00/0000:00:14.0/2-17.3.4"));
+    CHECK(synth_classify("sys/bus/pci/devices/0000:00:14.0/2-17.3.4/uevent", &vp) ==
+              VNODE_SYS_FILE &&
+          vp.sysent == SYSFS_USB_DEVICE);
+    CHECK(synth_classify("sys/devices/pci0000:00/0000:00:1f.2/2-17.3.4", &vp) == VNODE_ENOENT);
+    CHECK(synth_classify("sys/devices/pci0000:00/0000:00:14.0/1-17", &vp) == VNODE_ENOENT);
+    CHECK(synth_classify("sys/devices/usb/2-17.3.4", &vp) == VNODE_ENOENT);
     CHECK(synth_classify("sys/bus/usb/devices/1-2", &vp) == VNODE_SYS_LINK);
     CHECK(synth_classify("sys/bus/usb/devices/1-2/uevent/x", &vp) == VNODE_ENOTDIR);
     CHECK(synth_classify("sys/bus/usb/devices/1-2.16", &vp) == VNODE_ENOENT);

@@ -605,17 +605,18 @@ const char *synth_sysvipc_name(int origin);
  * of up to five hubs below it in four bits each, as its name gives them, at
  * least 2^20.
  */
-#define SYSFS_ROOT            0  /* /sys */
-#define SYSFS_BUS             1  /* /sys/bus */
-#define SYSFS_BUS_PCI         2  /* /sys/bus/pci */
-#define SYSFS_BUS_USB         3  /* /sys/bus/usb */
-#define SYSFS_PCI_LINKS       4  /* /sys/bus/pci/devices */
-#define SYSFS_USB_LINKS       5  /* /sys/bus/usb/devices */
-#define SYSFS_DEVICES         6  /* /sys/devices */
-#define SYSFS_PCI_ROOT        7  /* /sys/devices/pci0000:00 */
-#define SYSFS_USB_ROOT        8  /* /sys/devices/usb */
+#define SYSFS_ROOT            0 /* /sys */
+#define SYSFS_BUS             1 /* /sys/bus */
+#define SYSFS_BUS_PCI         2 /* /sys/bus/pci */
+#define SYSFS_BUS_USB         3 /* /sys/bus/usb */
+#define SYSFS_PCI_LINKS       4 /* /sys/bus/pci/devices */
+#define SYSFS_USB_LINKS       5 /* /sys/bus/usb/devices */
+#define SYSFS_DEVICES         6 /* /sys/devices */
+#define SYSFS_PCI_ROOT        7 /* /sys/devices/pci0000:00 */
+/* 8 is no node: a USB device's directory lies in its controller's PCI
+ * function's, as Linux has it. */
 #define SYSFS_PCI_DEVICE      9  /* /sys/devices/pci0000:00/0000:BB:DD.F */
-#define SYSFS_USB_DEVICE      10 /* /sys/devices/usb/B-P[.P...] */
+#define SYSFS_USB_DEVICE      10 /* /sys/devices/pci0000:00/0000:BB:DD.F/B-P[.P...] */
 /* The `procfile` of a PCI function's `config`, its configuration space;
  * its uevent's is 0. The file numbers of sysfs_ino are one more, and 2 is
  * the function's link. */
@@ -811,6 +812,12 @@ struct usb_sys_row;
  * (usb/core.h's `usb_core_row`), or -1 when a port of it does not fit
  * one. */
 int sysfs_usb_key(const struct usb_sys_row *r);
+
+/** The PCI key of the controller of the USB device `key`, whose function's
+ * directory holds the device's, as Linux has a device below its host
+ * controller, so that udev's path_id gives it an ID_PATH and its by-path
+ * links; -1 when no controller has that number. */
+int sysfs_usb_pci_key(int key);
 
 /** Write the name of the device `key` of `node`, SYSFS_PCI_DEVICE or
  * SYSFS_USB_DEVICE, into `out` of `cap` bytes, NUL-terminated. */

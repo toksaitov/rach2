@@ -479,8 +479,17 @@ The directory is there with no group when no IOMMU unit translates.
 A symbolic link for each running USB device, named by its bus, the number
 of its controller from 1, and its port on the controller and on each hub
 below, to
-.Pa ../../../devices/usb/B-P[.P...] .
-.It Pa /sys/devices/usb/B-P[.P...]/uevent
+.Pa ../../../devices/pci0000:00/0000:BB:DD.F/B-P[.P...] ,
+its directory in that of its controller's PCI function.
+As on Linux, udev's
+.Ql path_id
+names a device by that PCI function and its ports, in
+.Ql ID_PATH
+and the links of
+.Pa /dev/v4l/by-path
+and
+.Pa /dev/input/by-path .
+.It Pa /sys/devices/pci0000:00/0000:BB:DD.F/B-P[.P...]/uevent
 The device's variables:
 .Ql PRODUCT ,
 its vendor, product and release in lowercase hexadecimal, separated by
@@ -491,7 +500,7 @@ and
 its bus and the controller's slot for it, three decimal digits each; and
 .Ql DEVTYPE=usb_device .
 A write of an action sends that uevent.
-.It Pa /sys/devices/usb/B-P[.P...]
+.It Pa /sys/devices/pci0000:00/0000:BB:DD.F/B-P[.P...]
 The device's
 .Pa idVendor ,
 .Pa idProduct ,
@@ -514,7 +523,7 @@ each when the device has the string; and a
 .Pa subsystem
 link to
 .Pa /sys/bus/usb .
-.It Pa /sys/devices/usb/B-P[.P...]/B-P[.P...]:C.I
+.It Pa /sys/devices/pci0000:00/0000:BB:DD.F/B-P[.P...]/B-P[.P...]:C.I
 Each interface of the device's configuration, by its configuration value
 C and its number I, linked from
 .Pa /sys/bus/usb/devices ;
@@ -1738,12 +1747,15 @@ the interface's directory itself.
 .Pa /sys/class/net/lo
 has Linux's loopback type, 772, flags, 0x9, and MTU, 65536, and no
 .Pa device .
-Where Linux nests a PCI function under the bridge it is behind, and a USB
-device under its controller's function, they are side by side here under
-.Pa pci0000:00
-and
-.Pa usb ,
-the links lead there, and the root hubs are not listed.
+Where Linux nests a PCI function under the bridge it is behind, the
+functions are side by side here under
+.Pa pci0000:00 ,
+and the links lead there.
+A USB device's directory is in its controller's function's with no root
+hub's
+.Pa usbB
+between them, a device behind a hub lies beside the hub, not in its
+directory, and the root hubs are not listed.
 A USB device's
 .Pa uevent
 leaves out the device node's numbers and name, since no node of the

@@ -1403,6 +1403,23 @@ static int synth_sys_later_path(int node, int key, char *out, int cap)
     return 1;
 }
 
+/** Append the part of the /sys path of the device `key` of `node`,
+ * SYSFS_PCI_DEVICE or SYSFS_USB_DEVICE, below /sys/devices/pci0000:00 to
+ * `out` at `*pos`, as `synth_put` appends: a PCI function's name, and a USB
+ * device's after its controller's function's, which Linux has it below. */
+static void synth_sys_device_path(int node, int key, char *out, int cap, int *pos)
+{
+    int pci = node == SYSFS_USB_DEVICE ? sysfs_usb_pci_key(key) : -1;
+
+    synth_put(out, cap, pos, "/");
+    if (pci >= 0) {
+        synth_sys_device_name(SYSFS_PCI_DEVICE, pci, out + *pos, cap - *pos);
+        synth_skip_name(out, cap, pos);
+        synth_put(out, cap, pos, "/");
+    }
+    synth_sys_device_name(node, key, out + *pos, cap - *pos);
+}
+
 void synth_sys_path(int node, int key, char *out, int cap)
 {
     static const char *const paths[] = {"/sys",
@@ -1412,8 +1429,7 @@ void synth_sys_path(int node, int key, char *out, int cap)
                                         "/sys/bus/pci/devices",
                                         "/sys/bus/usb/devices",
                                         "/sys/devices",
-                                        "/sys/devices/pci0000:00",
-                                        "/sys/devices/usb"};
+                                        "/sys/devices/pci0000:00"};
     int pos = 0;
 
     if (synth_sys_later_path(node, key, out, cap)) {
@@ -1486,13 +1502,11 @@ void synth_sys_path(int node, int key, char *out, int cap)
         return;
     }
     if (node == SYSFS_PCI_DEVICE || node == SYSFS_USB_DEVICE) {
-        synth_put(out, cap, &pos,
-                  paths[node == SYSFS_PCI_DEVICE ? SYSFS_PCI_ROOT : SYSFS_USB_ROOT]);
-        synth_put(out, cap, &pos, "/");
-        synth_sys_device_name(node, key, out + pos, cap - pos);
+        synth_put(out, cap, &pos, paths[SYSFS_PCI_ROOT]);
+        synth_sys_device_path(node, key, out, cap, &pos);
         return;
     }
-    synth_put(out, cap, &pos, node >= 0 && node <= SYSFS_USB_ROOT ? paths[node] : "/sys");
+    synth_put(out, cap, &pos, node >= 0 && node <= SYSFS_PCI_ROOT ? paths[node] : "/sys");
     out[pos] = '\0';
 }
 
@@ -1549,10 +1563,13 @@ static int sys_pci_attr_of(struct comp name)
 }
 
 /** A device's node, SYSFS_PCI_DEVICE or SYSFS_USB_DEVICE, at `c` of `n`
- * components below its parent `dir`, which is SYSFS_PCI_LINKS or
- * SYSFS_PCI_ROOT or a USB one: the link or directory, its uevent, a PCI
- * function's other files (`sysfs_pci_attr`), or its `subsystem`, a link to
- * /sys/bus/pci, which a path goes on through. */
+ * components below its parent `dir`: SYSFS_PCI_LINKS or SYSFS_PCI_ROOT for
+ * a PCI function, and SYSFS_USB_LINKS or SYSFS_PCI_DEVICE, its controller's
+ * function, for a USB device. The node is the link or directory, its
+ * uevent, a PCI function's other files (`sysfs_pci_attr`), its `subsystem`,
+ * a link to /sys/bus/pci, which a path goes on through, or the directory of
+ * a USB device of the function's controller, which Linux has below the
+ * controller, and udev's path_id reads the device's PCI path from. */
 static int synth_classify_sys_device(const struct comp *c, int n, int dir, struct vpath *vp)
 {
     static const struct comp bus_pci[2] = {{"bus", 3}, {"pci", 3}};
@@ -1587,6 +1604,8 @@ static int synth_classify_sys_device(const struct comp *c, int n, int dir, struc
         if (n == 2) {
             vp->kind = VNODE_SYS_LINK;
         }
+    } else if (pci && sys_usb_key(c[1]) >= 0 && sysfs_usb_pci_key(sys_usb_key(c[1])) == key) {
+        return synth_classify_sys_device(c + 1, n - 1, SYSFS_PCI_DEVICE, vp);
     } else {
         vp->kind = VNODE_ENOENT;
     }
@@ -1997,11 +2016,11 @@ static int synth_classify_sys_later(const struct comp *c, int n, struct vpath *v
 /**
  * Classify the components `c` of `n` below /sys among the fixed nodes: the
  * fixed directories by their names, a device by its name below a bus's
- * `devices` or below the directory of its bus under /sys/devices, and the
- * rest through the classifiers of /sys/block and /sys/dev, /sys/class,
- * /sys/power and /sys/devices/system. A name the fixed nodes do not have is
- * VNODE_ENOENT, which `synth_classify_sys_at` then looks for among the
- * entries drivers added.
+ * `devices`, a PCI function below /sys/devices/pci0000:00 and a USB device
+ * below its controller's function, and the rest through the classifiers of
+ * /sys/block and /sys/dev, /sys/class, /sys/power and /sys/devices/system.
+ * A name the fixed nodes do not have is VNODE_ENOENT, which
+ * `synth_classify_sys_at` then looks for among the entries drivers added.
  */
 static int synth_classify_sysfs_fixed(const struct comp *c, int n, struct vpath *vp)
 {
@@ -2037,12 +2056,11 @@ static int synth_classify_sysfs_fixed(const struct comp *c, int n, struct vpath 
         vp->sysent = SYSFS_DEVICES;
     } else if (comp_eq(c[0], "devices") && comp_eq(c[1], "system")) {
         return synth_classify_sys_fixed(c + 2, n - 2, SYSFS_SYSTEM, vp);
-    } else if (comp_eq(c[0], "devices") && (comp_eq(c[1], "pci0000:00") || comp_eq(c[1], "usb"))) {
-        at = comp_eq(c[1], "usb") ? SYSFS_USB_ROOT : SYSFS_PCI_ROOT;
+    } else if (comp_eq(c[0], "devices") && comp_eq(c[1], "pci0000:00")) {
         if (n == 2) {
-            vp->sysent = at;
+            vp->sysent = SYSFS_PCI_ROOT;
         } else {
-            return synth_classify_sys_device(c + 2, n - 2, at, vp);
+            return synth_classify_sys_device(c + 2, n - 2, SYSFS_PCI_ROOT, vp);
         }
     } else {
         vp->kind = VNODE_ENOENT;
