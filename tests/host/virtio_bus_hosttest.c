@@ -80,6 +80,12 @@ int sysfs_net_pci_key(int index)
     return -1;
 }
 
+int sysfs_usb_pci_key(int key)
+{
+    (void)key;
+    return -1;
+}
+
 int sysfs_net_wiphy(int index)
 {
     (void)index;

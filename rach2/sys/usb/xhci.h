@@ -57,6 +57,11 @@ struct xhci_ctrl *xhci_controller(int n);
  * `xhciN`; -1 for NULL. */
 int xhci_number(const struct xhci_ctrl *hc);
 
+/** The configuration address of the controller at place `n` of the table,
+ * as bus << 8 | device << 3 | function, the key /sys names its PCI function
+ * by; -1 past the table's end. */
+int xhci_pci_address(int n);
+
 /**
  * Take a controller whose bring-up failed out of the table, and give back
  * the tables it took.

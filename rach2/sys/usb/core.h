@@ -451,7 +451,7 @@ int usb_core_iso_submit(struct usb_function *function, int endpoint,
 
 /*
  * The USB devices and interfaces in sysfs (`usb_sysfs.c`): every device's
- * directory in /sys/devices/usb, with `idVendor`, `idProduct`,
+ * directory in its controller's PCI function's, with `idVendor`, `idProduct`,
  * `bcdDevice`, `bDeviceClass`, `bDeviceSubClass`, `bDeviceProtocol`,
  * `bConfigurationValue`, `bNumInterfaces`, `busnum`, `devnum`, `speed`,
  * `manufacturer`, `product` and `serial`, the last three when the device
