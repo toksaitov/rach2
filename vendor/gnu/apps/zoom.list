@@ -1,0 +1,44 @@
+# Zoom 7.2.5.6661's Depends, as packages/zoom.sh's deb gives them in its
+# control file, each mapped to the trixie amd64 package that satisfies it at
+# the snapshot fetch_debs.sh pins, and pinned at the version that snapshot
+# resolves, so that a moved snapshot fails here instead of changing Zoom's
+# libraries. Where Zoom names a library by its old name, the comment gives it.
+# The desktops closure takes this list when GNU_APPS selects zoom.
+#
+# libglib2.0-0, which trixie's libglib2.0-0t64 provides.
+libglib2.0-0t64=2.84.4-3~deb13u5 amd64
+libxcb-keysyms1=0.4.1-1 amd64
+libdbus-1-3=1.16.2-2 amd64
+libxcb-shape0=1.17.0-2+b1 amd64
+libxcb-randr0=1.17.0-2+b1 amd64
+libxcb-shm0=1.17.0-2+b1 amd64
+libxcb-xfixes0=1.17.0-2+b1 amd64
+libxcb-image0=0.4.0-2+b2 amd64
+libxcb-xtest0=1.17.0-2+b1 amd64
+libxcb-cursor0=0.1.5-1 amd64
+libfontconfig1=2.15.0-2.3 amd64
+libpulse0=17.0+dfsg1-2+b1 amd64
+libopengl0=1.7.0-1+b2 amd64
+libxcb-xinerama0=1.17.0-2+b1 amd64
+libxi6=2:1.8.2-1 amd64
+libsm6=2:1.2.6-1 amd64
+libxrender1=1:0.9.12-1 amd64
+libxcomposite1=1:0.4.6-1 amd64
+# trixie-security has 1.1.35-1.2+deb13u2; trixie's point release is newer.
+libxslt1.1=1.1.35-1.2+deb13u3 amd64
+# The GNU ports supply libsqlite3 and libatomic, so install_root.sh leaves
+# these two out of the root.
+libsqlite3-0=3.46.1-7+deb13u2 amd64
+libxtst6=2:1.2.5-1 amd64
+ibus=1.5.32-2 amd64
+libxkbcommon-x11-0=1.7.0-2 amd64
+desktop-file-utils=0.28-1 amd64
+# libgbm1 (>= 17.1.0~rc2).
+libgbm1=25.0.7-2+deb13u1 amd64
+libdrm2=2.4.124-2 amd64
+libxcb-icccm4=0.4.2-1 amd64
+libatomic1=14.2.0-19 amd64
+# libfreetype6 (>= 2.6).
+libfreetype6=2.13.3+dfsg-1+deb13u1 amd64
+# Its Recommends, libegl1-mesa and libgl1-mesa-glx, are names trixie does not
+# have; their successors, libegl1 and libgl1, are in the desktop closure.
