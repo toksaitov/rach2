@@ -35,8 +35,8 @@ GNU_STEP_STAMPS += $(wildcard $(GNU_OUT)/apps/*.stamp)
 # relative to vendor/gnu, of those that have one.
 GNU_APPS_DEBIAN = $(patsubst vendor/gnu/%,%,$(wildcard $(patsubst %,vendor/gnu/apps/%.list,$(1))))
 GNU_DESKTOPS_COMMON = desktops/common.list $(sort $(patsubst vendor/gnu/%,%,$(wildcard vendor/gnu/desktops/*/packages.list)))
-GNU_DESKTOPS_LISTS = $(GNU_DESKTOPS_COMMON) $(call GNU_APPS_DEBIAN,$(GNU_APPS_ON))
-GNU_DESKTOPS_ALL_LISTS = $(GNU_DESKTOPS_COMMON) $(call GNU_APPS_DEBIAN,$(GNU_APPS_ALL))
+GNU_DESKTOPS_LISTS = $(strip $(GNU_DESKTOPS_COMMON) $(call GNU_APPS_DEBIAN,$(GNU_APPS_ON)))
+GNU_DESKTOPS_ALL_LISTS = $(strip $(GNU_DESKTOPS_COMMON) $(call GNU_APPS_DEBIAN,$(GNU_APPS_ALL)))
 GNU_DESKTOPS_NAMES = $(GNU_OUT)/desktops.lists
 GNU_DESKTOPS_ALL_NAMES = $(GNU_OUT)/desktops-all.lists
 GNU_DESKTOPS_STAMP = $(GNU_OUT)/desktops.stamp
