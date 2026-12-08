@@ -36,6 +36,15 @@
 # buffer type Zoom takes from PipeWire are not checked here; they need a
 # meeting whose host allows a share.
 #
+# The meeting is joined only by the machine itself, as Linux's was: once
+# Zoom has joined, before its video starts, the case saves the screen as
+# /run/rach2-zoom/participants-joined.png and waits, 2 minutes at most, for
+# the person or agent running the step to read the meeting's participant
+# count and create /run/rach2-zoom/go, which goes on, or stop, which ends
+# Zoom at once and so leaves the meeting; during the self-view it saves
+# participants-selfview.png there and does not wait, so that the camera is
+# on no longer than the test needs. The directory goes on every exit.
+#
 # The meeting is silent, as Linux's was: the script loads into the session's
 # PulseAudio a null sink, `probe`, and its monitor remapped as the source
 # `probe_mic`, makes them the defaults, so that Zoom's ringtone, its replay
@@ -56,6 +65,9 @@ set -eu
 check=${1:-}
 tag=zoom
 conf_state='' made='' modules='' found_sink='' found_source=''
+# The participant check's directory, which only root reaches, and how long
+# the meeting waits there for an answer.
+held=/run/rach2-zoom hold=120
 
 fail()
 {
@@ -94,7 +106,7 @@ cleanup()
     probe_unload
     session_restore || echo "zoom: session: not left as it was found" >&2
     case $check in
-        meeting) rm -f "$out"/*.png ;;
+        meeting) rm -f "$out"/*.png; rm -rf "$held" ;;
         start) rm -f "$out"/preview-*.png ;;
     esac
     case $conf_state in
@@ -156,8 +168,10 @@ probe_load()
 # workspace.
 runner='
 import importlib.util
+import os
 from pathlib import Path
 import sys
+import time
 
 
 def load(name):
@@ -168,7 +182,7 @@ def load(name):
     return module
 
 
-check, out = sys.argv[1:3]
+check, out, held, hold = sys.argv[1], sys.argv[2], Path(sys.argv[3]), int(sys.argv[4])
 zoom, camera = load("zoom"), load("camera")
 try:
     zoom.CAMERA = camera.find_camera("lenovo")[0]
@@ -178,7 +192,53 @@ zoom.say("zoom: camera: %s" % zoom.CAMERA)
 zoom.OUT = Path(out)
 zoom.MONITOR = "probe.monitor"
 zoom.GUEST = "Rach2 Lenovo"
-failures = (zoom.Start(300) if check == "start" else zoom.Meeting()).run()
+
+
+class Meeting(zoom.Meeting):
+    """The meeting with the participant check: after the join, before the
+    video starts, a capture for the count and a hold for GO or STOP; during
+    the self-view a capture and no hold."""
+
+    def save(self, name):
+        image = self.desk.capture()
+        old, zoom.OUT = zoom.OUT, held
+        try:
+            image.save(name)
+        finally:
+            zoom.OUT = old
+        zoom.say("zoom: participants: %s/%s.png saved at %s" %
+                 (held, name, time.strftime("%H:%M:%S")))
+
+    def join(self):
+        joined = super().join()
+        zoom.pause(3.0)
+        self.save("participants-joined")
+        zoom.say("zoom: participants: waiting at most %d s for %s/go or %s/stop" %
+                 (hold, held, held))
+        for _ in range(hold * 2):
+            if (held / "stop").exists():
+                for pid in self.zoom.scan():
+                    try:
+                        os.kill(pid, 9)
+                    except OSError:
+                        pass
+                zoom.say("zoom: participants: stopped at %s; Zoom ended" %
+                         time.strftime("%H:%M:%S"))
+                raise zoom.Failed("stopped at the participant check")
+            if (held / "go").exists():
+                zoom.say("zoom: participants: going on at %s" % time.strftime("%H:%M:%S"))
+                return joined
+            zoom.pause(0.5)
+        raise zoom.Failed("no answer at the participant check in %d s" % hold)
+
+    def selfview(self):
+        try:
+            return super().selfview()
+        finally:
+            self.save("participants-selfview")
+
+
+failures = (zoom.Start(300) if check == "start" else Meeting()).run()
 zoom.say("zoom: result: %s: %s" % (check, "pass" if failures == 0 else "fail"))
 sys.exit(0 if failures == 0 else 1)
 '
@@ -201,9 +261,13 @@ echo "zoom: version: $(cat /opt/zoom/version.txt 2> /dev/null)"
 keep_found
 xfce_start || fail "the Xfce session did not start"
 wait_for pulse_up || fail "PulseAudio does not answer"
-[ "$check" = start ] || probe_load
+if [ "$check" = meeting ]; then
+    rm -rf "$held"
+    mkdir -m 0700 "$held"
+    probe_load
+fi
 status=0
-python3 -B -c "$runner" "$check" "$out" > zoom.out 2>&1 || status=$?
+python3 -B -c "$runner" "$check" "$out" "$held" "$hold" > zoom.out 2>&1 || status=$?
 cat zoom.out
 failed=$(sed -n 's/^zoom: failed: //p' zoom.out | head -n 1)
 [ -z "$failed" ] || fail "$failed"
