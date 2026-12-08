@@ -508,7 +508,7 @@ static uint32_t queue_add(struct v4l2_dev *dev, uint32_t count, uint32_t bytes)
 static void buffer_fill(const struct v4l2_dev *dev, const struct v4l2_vbuf *vb,
                         struct v4l2_buffer *b)
 {
-    uint32_t ns;
+    uint64_t ns;
 
     k_memset(b, 0, sizeof(*b));
     b->index = (uint32_t)(vb - dev->bufs);
@@ -524,8 +524,8 @@ static void buffer_fill(const struct v4l2_dev *dev, const struct v4l2_vbuf *vb,
         b->flags |= V4L2_BUF_FLAG_MAPPED;
     }
     b->field = V4L2_FIELD_NONE;
-    b->timestamp.tv_sec = (int64_t)tick_div(vb->timestamp_ns, 1000000000u, &ns);
-    b->timestamp.tv_usec = (int64_t)(ns / 1000u);
+    b->timestamp.tv_sec = (int64_t)tick_div64(vb->timestamp_ns, 1000000000u, &ns);
+    b->timestamp.tv_usec = (int64_t)((uint32_t)ns / 1000u);
     b->sequence = vb->sequence;
     b->memory = V4L2_MEMORY_MMAP;
     b->m.offset = vb->offset;
@@ -993,7 +993,7 @@ static int32_t ctrl_fit(const struct v4l2_queryctrl *q, int32_t *value)
         v = q->maximum;
     }
     v = q->minimum +
-        (int64_t)(tick_div((uint64_t)(v - q->minimum + step / 2), (uint32_t)step, NULL) *
+        (int64_t)(tick_div64((uint64_t)(v - q->minimum + step / 2), (uint64_t)step, NULL) *
                   (uint64_t)step);
     if (v > q->maximum) {
         v -= step;
