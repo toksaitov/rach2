@@ -1,62 +1,61 @@
 #!/bin/sh
 # zoom.sh: Zoom in the Xfce session on the Lenovo, as the native cases
-# zoom/* of gpu.cases check it on the release's trial boot: Debian's Zoom,
-# unchanged, started from the menu by keys written to the keyboard's event
-# device, and its test meeting with the machine's own camera, microphone and
-# screen.
+# zoom/* of gpu.cases check it on the release's trial boot: the rows of the
+# zoom suite's cases machine.zoom.start and machine.zoom.meeting, run by
+# that suite's probe on the machine's own panel, keyboard, camera and GPU.
 #
-#   zoom.sh start LINUX
-#   zoom.sh meeting LINUX
+#   zoom.sh start
+#   zoom.sh meeting
 #
 # Run as root by etude-guest in the case's workspace, which holds xfce.sh,
-# deskprobe.py and frame.py, on a root built with the apps layer
-# (GNU_APPS=all). LINUX, tests/graphics/ref/lenovo-desktops/linux, has what
-# Zoom's runs under Linux gave: the keys that work its windows, which are
-# the same on both systems, and the meeting's figures on this machine.
+# deskprobe.py and frame.py, and tests/graphics/zoom.py and camera.py, on a
+# root built with the apps layer (GNU_APPS=all). zoom.py acts on the
+# session as a person at the machine does: keys through the keyboard's
+# event device, the pointer through wlr-virtual-pointer, the screen through
+# wlr-screencopy. The script points its camera at the Lenovo EasyCamera,
+# which camera.py finds by its QUERYCAP names and USB parent, and runs:
 #
-#   start    window    the Whisker menu starts `Zoom Workplace` from its
-#                      desktop entry, and a window of that title appears
-#            sound     PulseAudio lists a client whose
-#                      application.process.binary is zoom
-#            buses     the session bus and the system bus each name a
-#                      connection whose process is a program of /opt/zoom
-#            settings  5 minutes after the window appeared Zoom still runs,
-#                      and the keys LINUX gives open a window titled
-#                      Settings, which the capture shows
-#            preview   when LINUX gives the keys of the settings' video
-#                      page: Zoom has the camera's node open, and two
-#                      captures a second apart differ
-#            conf      uid 1001 changes a setting in ~/.config/zoomus.conf;
-#                      after a second session and a second run of Zoom the
-#                      file still has the changed value
-#            kernel    the kernel logged no fault of a process of /opt/zoom
-#   meeting  Zoom joins its public test meeting, https://zoom.us/test, with
-#            no account, by the address and keys LINUX gives, turns its
-#            video on and shares the whole screen: Zoom has the camera's
-#            node open and the screen changes; PulseAudio has a recording
-#            stream of Zoom's that is not corked; PipeWire has an active
-#            link from portal-wlr to Zoom's node, and the type of the
-#            buffers portal-wlr made for it is the one Zoom took under
-#            Linux. It reads neither Zoom's input level nor Zoom's own
-#            share statistics. The case joins that meeting and no other,
-#            signs in to nothing and enters no credential.
+#   start    the session; Zoom started from the Whisker menu maps
+#            `Zoom Workplace`; PulseAudio lists it; the session bus and the
+#            system bus each have a connection of Zoom's; 5 minutes later a
+#            click on the sign-in window's Settings button opens Zoom's
+#            settings; their page Video & effects shows the camera's
+#            preview, changing; uid 1001 owns ~/.config/zoomus.conf, and a
+#            setting changed there survives a second session; the kernel
+#            logged no fault of Zoom's processes
+#   meeting  the session; Zoom joins its public test meeting,
+#            https://zoom.us/test, with no account, from the link that page
+#            gives; its device test shows the camera's self-view, changing;
+#            a voice played into the microphone fills Zoom's input level and
+#            Zoom plays it back; End test leaves the meeting and Zoom lets go
+#            of the camera and its recording stream; no fault of Zoom's
 #
-# The script saves ~/.config/zoomus.conf and portal-wlr's settings of the
-# desktop user before its first change and puts them back on every exit,
-# ends every process of /opt/zoom, removes what Zoom made in a home that
-# had none of it, ~/.zoom and ~/.cache/zoom, and leaves the session as it
-# found it. The meeting has the camera and the microphone live and the
-# screen shared, so its step is announced ten minutes before, as the
-# machine skill says. Each row prints `zoom: ROW: ...`; the last line is
+# Zoom under Linux on this machine passed the same rows (88-9c,
+# dev-log/88-desktops/88-9.md), with the same probe and thresholds. The test
+# meeting allows no sharing, so the share, Zoom's share statistics and the
+# buffer type Zoom takes from PipeWire are not checked here; they need a
+# meeting whose host allows a share.
+#
+# The meeting is silent, as Linux's was: the script loads into the session's
+# PulseAudio a null sink, `probe`, and its monitor remapped as the source
+# `probe_mic`, makes them the defaults, so that Zoom's ringtone, its replay
+# and the probe's voice go into the sink and reach Zoom as its microphone,
+# and puts back the defaults and unloads both on every exit. The camera is
+# live in both checks and sees the room, so the captures that can hold its
+# picture are deleted on every exit, every capture of the meeting's and the
+# preview's of start's; a step that runs either case is announced ten
+# minutes before, as the machine skill says. The script saves the desktop
+# user's ~/.config/zoomus.conf before Zoom starts and puts it back on every
+# exit, ends every process of /opt/zoom, removes what Zoom made in a home
+# that had none of it, ~/.zoom and ~/.cache/zoom, and leaves the session as
+# it found it. The probe prints `zoom: result: ROW: ...` for each row that
+# held and `zoom: failed: ROW: ...` for each that did not; the last line is
 # `zoom: result: CHECK: pass` or `fail: why`, and the status 0 on a pass.
 set -eu
 
 check=${1:-}
 tag=zoom
-# The setting the conf row changes: one Zoom writes with its defaults, and
-# whose value changes nothing the rows read.
-setting=enableMiniWindow
-conf_state='' chooser_state='' chooser_dir_made=0 made='' sampler='' portal=''
+conf_state='' made='' modules='' found_sink='' found_source=''
 
 fail()
 {
@@ -74,30 +73,33 @@ zoom_pids()
     done
 }
 
-# zoom_end: end every process of /opt/zoom.
-zoom_end()
+# probe_unload: put back the default sink and source found and unload the
+# modules probe_load loaded, while the session's PulseAudio runs.
+probe_unload()
 {
-    # shellcheck disable=SC2046 # process ids
-    end_pids $(zoom_pids)
+    [ -n "$modules" ] || return 0
+    [ -z "$found_sink" ] || as_session pactl set-default-sink "$found_sink" || :
+    [ -z "$found_source" ] || as_session pactl set-default-source "$found_source" || :
+    for module in $modules; do
+        as_session pactl unload-module "$module" || :
+    done
+    modules=''
 }
 
 # shellcheck disable=SC2329 # the exit trap runs it
 cleanup()
 {
-    [ -z "$sampler" ] || kill "$sampler" 2> /dev/null || :
-    [ -z "$portal" ] || end_pids "$portal" || :
-    zoom_end || echo "zoom: cleanup: a process of /opt/zoom is left" >&2
+    # shellcheck disable=SC2046 # process ids
+    end_pids $(zoom_pids) || echo "zoom: cleanup: a process of /opt/zoom is left" >&2
+    probe_unload
     session_restore || echo "zoom: session: not left as it was found" >&2
+    case $check in
+        meeting) rm -f "$out"/*.png ;;
+        start) rm -f "$out"/preview-*.png ;;
+    esac
     case $conf_state in
         kept) cp -p "$here/zoomus.found" "$conf" ;;
         absent) rm -f "$conf" ;;
-    esac
-    case $chooser_state in
-        kept) cp -p "$here/chooser.found" "$chooser" ;;
-        absent)
-            rm -f "$chooser"
-            [ "$chooser_dir_made" = 0 ] || rmdir "${chooser%/*}" 2> /dev/null || :
-            ;;
     esac
     for path in $made; do
         rm -rf "$path"
@@ -111,15 +113,13 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# keep_found: record the desktop user's files the case changes, so that
-# cleanup puts them back, and what of Zoom's the home lacks, so that cleanup
-# removes it.
+# keep_found: record the desktop user's settings file, so that cleanup puts
+# it back, and what of Zoom's the home lacks, so that cleanup removes it.
 keep_found()
 {
     home=$(getent passwd "$desk" | cut -d : -f 6)
     [ -d "$home" ] || fail "no home of $desk"
     conf=$home/.config/zoomus.conf
-    chooser=$home/.config/xdg-desktop-portal-wlr/config
     for path in "$home/.zoom" "$home/.cache/zoom"; do
         [ -e "$path" ] || made="$made $path"
     done
@@ -131,244 +131,82 @@ keep_found()
     fi
 }
 
-# chooser_off: turn portal-wlr's chooser off in the desktop user's own
-# settings for the meeting's share, keeping the file found for cleanup.
-chooser_off()
-{
-    if [ -e "$chooser" ]; then
-        cp -p "$chooser" "$here/chooser.found"
-        chooser_state=kept
-    else
-        [ -d "${chooser%/*}" ] || chooser_dir_made=1
-        chooser_state=absent
-    fi
-    install -d -o "$desk" -g "$desk" "$home/.config" "${chooser%/*}"
-    printf '[screencast]\nchooser_type=none\n' > "$chooser"
-    chown "$desk:$desk" "$chooser"
-}
-
-# keys_of KEY: the words of LINUX's line KEY, which deskprobe.py keys reads,
-# or nothing.
-keys_of() { awk -v k="$1" '$1 == k { $1 = ""; print; exit }' "$linux"; }
-
-# press_keys KEY: write the keys LINUX gives as KEY; 1 when it gives none.
-press_keys()
-{
-    words=$(keys_of "$1")
-    [ -n "$words" ] || return 1
-    # shellcheck disable=SC2086 # the words of a key sequence
-    press $words
-}
-
-window_up() { has_toplevel title 'Zoom Workplace'; }
-settings_up() { has_toplevel title Settings; }
 pulse_up() { [ -S "/run/user/$uid/pulse/native" ] && as_session pactl info > /dev/null 2>&1; }
-sound_client() { as_session pactl list clients 2> /dev/null | grep -q 'application.process.binary = "zoom"'; }
 
-# meeting_up: whether the compositor lists a window of Zoom's, whatever its
-# title, which a meeting changes.
-meeting_up() { toplevels 2> /dev/null | grep -qi zoom; }
-
-# recording: whether PulseAudio has a recording stream of Zoom's that is
-# not corked.
-recording()
+# probe_load: the null sink `probe` and the source `probe_mic`, its monitor
+# remapped, as the session's defaults.
+probe_load()
 {
-    as_session pactl list source-outputs 2> /dev/null | awk '
-        /^Source Output/ { corked = "" }
-        /Corked: / { corked = $2 }
-        /application.process.binary = "zoom"/ { if (corked == "no") found = 1 }
-        END { exit !found }'
+    found_sink=$(as_session pactl get-default-sink) || fail "PulseAudio gave no default sink"
+    found_source=$(as_session pactl get-default-source) || fail "PulseAudio gave no default source"
+    module=$(as_session pactl load-module module-null-sink sink_name=probe \
+        sink_properties=device.description=Probe) || fail "PulseAudio did not load the null sink"
+    modules=$module
+    module=$(as_session pactl load-module module-remap-source master=probe.monitor \
+        source_name=probe_mic source_properties=device.description=Probe_microphone) ||
+        fail "PulseAudio did not load the remapped source"
+    modules="$module $modules"
+    as_session pactl set-default-sink probe || fail "PulseAudio did not take probe as its sink"
+    as_session pactl set-default-source probe_mic || fail "PulseAudio did not take probe_mic as its source"
+    echo "zoom: sound: sink probe and source probe_mic in place of $found_sink and $found_source"
 }
 
-# linked: whether PipeWire has an active link from a node of portal-wlr's
-# to one of Zoom's; links.out keeps the nodes and links read.
-linked()
-{
-    as_session python3 "$probe" links zoom > links.out 2> /dev/null &&
-        grep -q '^link [0-9]* xdg-desktop-portal-wlr [0-9]* active$' links.out
-}
+# The probe of the zoom suite, with the Lenovo's camera, the null sink's
+# monitor, and its evidence in the desktop user's directory of the
+# workspace.
+runner='
+import importlib.util
+from pathlib import Path
+import sys
 
-# zoom_start: start Zoom from the Whisker menu and wait for its window,
-# three minutes at most, since its first start unpacks its own caches.
-zoom_start()
-{
-    ! window_up || fail "window: a Zoom window is there before the menu started one"
-    open_menu 'Zoom Workplace' || fail "window: the keys were not written"
-    wait_n 1800 window_up || fail "window: no window titled Zoom Workplace: $(toplevels 2>&1 | tr '\n' ' ')"
-}
 
-# camera_open: whether a process of /opt/zoom has a video4linux node open.
-camera_open()
-{
-    for pid in $(zoom_pids); do
-        for fd in "/proc/$pid/fd"/*; do
-            case $(readlink "$fd" 2> /dev/null) in
-                /dev/video*) return 0 ;;
-            esac
-        done
-    done
-    return 1
-}
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, name + ".py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
 
-# screen_changes NAME: two captures a second apart, and the pixels that
-# differ between them, which $changed then holds.
-screen_changes()
-{
-    capture "$out/$1-a.png" || fail "$1: no capture of the screen"
-    sleep 1
-    capture "$out/$1-b.png" || fail "$1: no capture of the screen"
-    line=$(python3 "$probe" differ "$out/$1-a.png" "$out/$1-b.png") || fail "$1: the captures were not compared"
-    changed=$(echo "$line" | awk '{ print $2 }')
-    echo "zoom: $1: $line"
-}
 
-# faults: the kernel's fault lines since the line $last that name a pid of
-# zoom.pids, the pids of /opt/zoom's processes sampled while they ran.
-faults()
-{
-    new_log "$last" | grep 'vm: fault: killing pid ' > faults.log || :
-    sort -u zoom.pids | while read -r pid; do
-        grep "killing pid $pid:" faults.log || :
-    done
-}
+check, out = sys.argv[1:3]
+zoom, camera = load("zoom"), load("camera")
+try:
+    zoom.CAMERA = camera.find_camera("lenovo")[0]
+except (OSError, ValueError) as error:
+    sys.exit("zoom: camera: %s" % error)
+zoom.say("zoom: camera: %s" % zoom.CAMERA)
+zoom.OUT = Path(out)
+zoom.MONITOR = "probe.monitor"
+zoom.GUEST = "Rach2 Lenovo"
+failures = (zoom.Start(300) if check == "start" else zoom.Meeting()).run()
+zoom.say("zoom: result: %s: %s" % (check, "pass" if failures == 0 else "fail"))
+sys.exit(0 if failures == 0 else 1)
+'
 
 case $check in
-    start | meeting) [ $# -eq 2 ] || check='' ;;
+    start | meeting) [ $# -eq 1 ] || check='' ;;
     *) check='' ;;
 esac
 [ -n "$check" ] || {
-    echo "usage: zoom.sh start|meeting LINUX" >&2
+    echo "usage: zoom.sh start|meeting" >&2
     exit 2
 }
-linux=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
-[ -r "$linux" ] || fail "no $2"
 desk_init
+for f in zoom.py camera.py; do
+    [ -r "$f" ] || fail "no $f in the workspace"
+done
 [ -x /opt/zoom/zoom ] || fail "no /opt/zoom/zoom: the root was built without the apps layer"
 echo "zoom: version: $(cat /opt/zoom/version.txt 2> /dev/null)"
+[ -z "$(zoom_pids)" ] || fail "a process of /opt/zoom runs before the case"
 keep_found
-last=$(dmesg | tail -n 1)
-: > zoom.pids
-# The pids of Zoom's processes, each 5 s, for the kernel row: a process
-# that faulted is gone when the log is read.
-(while :; do zoom_pids >> zoom.pids; sleep 5; done) &
-sampler=$!
-
-if [ "$check" = meeting ]; then
-    url=$(linux_figure zoom-meeting-address)
-    linux_type=$(linux_figure zoom-buffer-type)
-    [ -n "$url" ] && [ -n "$linux_type" ] ||
-        fail "zoom-meeting-address or zoom-buffer-type is not recorded in $2 yet"
-    for step in join video share leave; do
-        [ -n "$(keys_of "zoom-$step-keys")" ] || fail "zoom-$step-keys is not recorded in $2 yet"
-    done
-    chooser_off
-    xfce_start || fail "the Xfce session did not start"
-    wait_for pulse_up || fail "PulseAudio does not answer"
-    wait_for panel_up || fail "xfce4-panel is not on the session bus"
-    # The session's portal-wlr replaced by one that logs each buffer it
-    # makes, as tests/graphics/screencast/run.sh does.
-    in_session "$out/xdpw.log" /usr/libexec/xdg-desktop-portal-wlr -l TRACE -r
-    portal=$started
-    in_session "$out/zoom.log" zoom "$url"
-    wait_n 1800 meeting_up || fail "join: no window of Zoom's: $(toplevels 2>&1 | tr '\n' ' ')"
-    press_keys zoom-join-keys || fail "join: the keys were not written"
-    press_keys zoom-video-keys || fail "video: the keys were not written"
-    wait_for camera_open || fail "video: no process of /opt/zoom has a /dev/video node open"
-    screen_changes video
-    [ "$changed" -gt 0 ] || fail "video: the screen does not change with the camera on"
-    wait_for recording || fail "sound: PulseAudio has no running recording stream of Zoom's"
-    echo "zoom: sound: Zoom records from $(as_session pactl info | sed -n 's/^Default Source: //p')"
-    press_keys zoom-share-keys || fail "share: the keys were not written"
-    wait_for linked || {
-        cat links.out
-        fail "share: PipeWire has no active link from portal-wlr to a node of Zoom's"
-    }
-    cat links.out
-    types=$(sed -n 's/.*pipewire: selected buffertype \([0-9]*\).*/\1/p' "$out/xdpw.log" | sort -u |
-        sed 's/^1$/MemPtr/; s/^2$/MemFd/; s/^3$/DmaBuf/' | tr '\n' ' ')
-    types=${types% }
-    echo "zoom: share: portal-wlr's buffers ${types:-none}; under Linux $linux_type"
-    [ "$types" = "$linux_type" ] || fail "share: Zoom took ${types:-no} buffers, and under Linux $linux_type"
-    press_keys zoom-leave-keys || fail "leave: the keys were not written"
-    hit=$(faults)
-    [ -z "$hit" ] || fail "kernel: $hit"
-    echo "zoom: result: meeting: pass"
-    exit 0
-fi
-
-# window
-[ -n "$(keys_of zoom-settings-keys)" ] || fail "zoom-settings-keys is not recorded in $2 yet"
 xfce_start || fail "the Xfce session did not start"
 wait_for pulse_up || fail "PulseAudio does not answer"
-zoom_start
-echo "zoom: window: $(toplevels | grep 'Zoom Workplace$')"
-
-# sound
-wait_for sound_client || fail "sound: PulseAudio lists no client whose binary is zoom"
-echo "zoom: sound: PulseAudio lists Zoom"
-
-# buses
-for bus in session system; do
-    as_session python3 "$probe" bus "$bus" > "bus-$bus.out" 2>&1 || {
-        cat "bus-$bus.out"
-        fail "buses: the $bus bus did not answer"
-    }
-    conn=$(awk '$1 == "conn" && $4 ~ /^\/opt\/zoom\// { print $2, $3, $4; exit }' "bus-$bus.out")
-    [ -n "$conn" ] || fail "buses: the $bus bus names no connection of a program of /opt/zoom"
-    echo "zoom: buses: $bus: $conn"
-done
-
-# settings
-left=60
-while [ "$left" -gt 0 ]; do
-    sleep 5
-    left=$((left - 1))
-    [ -n "$(zoom_pids)" ] || fail "settings: Zoom ended within 5 minutes of its start"
-done
-window_up || fail "settings: Zoom's window is gone 5 minutes after its start"
-capture "$out/before.png" || fail "settings: no capture of the screen"
-press_keys zoom-settings-keys || fail "settings: the keys were not written"
-wait_for settings_up || fail "settings: no window titled Settings: $(toplevels 2>&1 | tr '\n' ' ')"
-capture "$out/settings.png" || fail "settings: no capture of the screen"
-line=$(python3 "$probe" differ "$out/before.png" "$out/settings.png") || fail "settings: the captures were not compared"
-echo "zoom: settings: $line"
-[ "$(echo "$line" | awk '{ print $2 }')" -gt 0 ] || fail "settings: the capture does not show the settings"
-
-# preview
-if [ -n "$(keys_of zoom-preview-keys)" ]; then
-    press_keys zoom-preview-keys || fail "preview: the keys were not written"
-    wait_for camera_open || fail "preview: no process of /opt/zoom has a /dev/video node open"
-    screen_changes preview
-    [ "$changed" -gt 0 ] || fail "preview: the camera's preview does not change"
-else
-    echo "zoom: preview: not checked: $2 gives no zoom-preview-keys, so Zoom under Linux showed none"
-fi
-
-# conf
-zoom_end || fail "conf: Zoom did not end"
-value() { sed -n "s/^$setting=//p" "$conf" | tail -n 1; }
-old=$(value)
-[ -n "$old" ] || fail "conf: $conf has no $setting: $(grep -c = "$conf" 2> /dev/null) settings"
-case $old in
-    true) new=false ;;
-    false) new=true ;;
-    *) fail "conf: $setting is $old, neither true nor false" ;;
-esac
-as_session sed -i "s/^$setting=.*/$setting=$new/" "$conf" || fail "conf: uid $uid cannot write $conf"
-[ "$(value)" = "$new" ] || fail "conf: the change was not written"
-owner=$(stat -c %u "$conf")
-[ "$owner" = "$uid" ] || fail "conf: $conf belongs to uid $owner"
-xfce_start || fail "conf: the second session did not start"
-wait_for pulse_up || fail "conf: PulseAudio does not answer"
-[ "$(value)" = "$new" ] || fail "conf: the second session's start put $setting back to $(value)"
-zoom_start
-wait_for sound_client || fail "conf: Zoom's second run did not reach PulseAudio"
-zoom_end || fail "conf: Zoom did not end"
-[ "$(value)" = "$new" ] || fail "conf: after Zoom's second run $setting is $(value), not $new"
-echo "zoom: conf: $setting changed from $old to $new by uid $uid, and kept"
-
-# kernel
-hit=$(faults)
-[ -z "$hit" ] || fail "kernel: $hit"
-echo "zoom: kernel: $(wc -l < faults.log) fault lines, none of $(sort -u zoom.pids | wc -l) pids of /opt/zoom"
-echo "zoom: result: start: pass"
+[ "$check" = start ] || probe_load
+status=0
+python3 -B -c "$runner" "$check" "$out" > zoom.out 2>&1 || status=$?
+cat zoom.out
+failed=$(sed -n 's/^zoom: failed: //p' zoom.out | head -n 1)
+[ -z "$failed" ] || fail "$failed"
+[ "$status" = 0 ] || fail "the probe exited $status: $(tail -n 1 zoom.out)"
+grep -qx "zoom: result: $check: pass" zoom.out || fail "the probe printed no result"
+echo "zoom: result: $check: pass"

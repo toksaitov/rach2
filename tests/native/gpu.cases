@@ -363,10 +363,10 @@ case games/crysis.load alone log mountns private \
 # (native/camera.sh); then, each in an Xfce session of its own on the panel,
 # with keys written to the keyboard's event device, the session rows of the
 # desktops suite and the ScreenCast of the whole panel (native/desktops.sh),
-# Zoom from the menu (native/zoom.sh), the internal microphone through
-# PulseAudio, which records the room for 11 s (native/mic.sh), and Zoom's
-# public test meeting, with the camera and the microphone live and the
-# screen shared.
+# Zoom from the menu with its camera preview, by the zoom suite's probe
+# (native/zoom.sh), the internal microphone through PulseAudio, which
+# records the room for 11 s (native/mic.sh), and Zoom's public test meeting,
+# with the camera live and a null sink's monitor as its microphone.
 case camera/easycamera alone log \
     file:tests/graphics/camera.py \
     -- native/camera.sh
@@ -384,13 +384,13 @@ case desktops/screencast alone log \
     -- native/desktops.sh screencast linux
 case zoom/start alone log \
     file:tests/native/xfce.sh file:tests/native/deskprobe.py file:tests/graphics/runners/frame.py \
-    file:tests/graphics/ref/lenovo-desktops/linux \
-    -- native/zoom.sh start linux
+    file:tests/graphics/zoom.py file:tests/graphics/camera.py \
+    -- native/zoom.sh start
 case mic/internal alone log \
     file:tests/native/xfce.sh file:tests/native/deskprobe.py file:tests/graphics/runners/frame.py \
     file:tests/graphics/ref/lenovo-desktops/linux \
     -- native/mic.sh linux
 case zoom/meeting alone log \
     file:tests/native/xfce.sh file:tests/native/deskprobe.py file:tests/graphics/runners/frame.py \
-    file:tests/graphics/ref/lenovo-desktops/linux \
-    -- native/zoom.sh meeting linux
+    file:tests/graphics/zoom.py file:tests/graphics/camera.py \
+    -- native/zoom.sh meeting
