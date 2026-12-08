@@ -1,0 +1,24 @@
+# What every desktop shares, the first list of the desktops layer's closure.
+# The session services: PipeWire, WirePlumber and the desktop portal.
+pipewire
+wireplumber
+xdg-desktop-portal
+# Python's GObject bindings and the introspection data of GLib and GStreamer,
+# which the session's scripts and the tests' clients read, GStreamer's
+# PipeWire elements, and the V4L2 tools.
+python3-gi
+gir1.2-glib-2.0
+gir1.2-gstreamer-1.0
+gstreamer1.0-pipewire
+v4l-utils
+# The headers and link libraries that the ScreenCast consumer and its moving
+# test client (tests/graphics/screencast/) build against in the root:
+# PipeWire's and SPA's, Wayland's with its protocols, and EGL's, GBM's and
+# libdrm's, by which the consumer offers the GPU's DMA-BUF modifiers.
+libpipewire-0.3-dev
+libspa-0.2-dev
+libwayland-dev
+wayland-protocols
+libegl-dev
+libgbm-dev
+libdrm-dev
