@@ -52,7 +52,9 @@ $(GNU_I386_OPTION): gnu-i386-check
 # chosen one, and GNU_DESKTOP_AUTOSTART, 0 or 1, whether a boot starts it
 # when nobody has said, 1 by default; a boot with rach2.desktop=console on
 # its command line starts none. GNU_DESKTOP_ENV gives install_root.sh all
-# four.
+# four, and GNU_PORTAL_WLR, 1 where the root takes the rebuilt
+# xdg-desktop-portal-wlr (vendor/gnu/portal-wlr) in place of the desktops
+# closure's: on x86-64, where the builder guest runs, as below.
 # GNU_DESKTOP_OPTION holds the two, the apps and the list of the trees'
 # files, rewritten only when one of them changes, so that a root made with
 # other choices, or before a file of the trees was added or removed, is made
@@ -64,7 +66,8 @@ GNU_DESKTOP_FILES := $(shell find vendor/gnu/desktops vendor/gnu/desktop/root ve
 GNU_DESKTOP_OPTION = $(IMAGES_DIR)/gnu-desktop.option
 GNU_DESKTOPS_ON = $(if $(GNU_DESKTOPS_STAMP),desktops)
 GNU_DESKTOP_ENV = GNU_DESKTOPS=$(GNU_DESKTOPS_ON) GNU_APPS="$(GNU_APPS_ON)" \
-                  GNU_DESKTOP_DEFAULT="$(GNU_DESKTOP_DEFAULT)" GNU_DESKTOP_AUTOSTART="$(GNU_DESKTOP_AUTOSTART)"
+                  GNU_DESKTOP_DEFAULT="$(GNU_DESKTOP_DEFAULT)" GNU_DESKTOP_AUTOSTART="$(GNU_DESKTOP_AUTOSTART)" \
+                  GNU_PORTAL_WLR=$(GNU_PORTAL_WLR_ON)
 .PHONY: gnu-desktop-check
 $(GNU_DESKTOP_OPTION): gnu-desktop-check
 	@case "$(GNU_DESKTOP_AUTOSTART)" in 0 | 1) ;; *) echo "gnu: GNU_DESKTOP_AUTOSTART=$(GNU_DESKTOP_AUTOSTART): not 0 or 1" >&2; exit 1 ;; esac
@@ -155,6 +158,9 @@ ifeq ($(GNU_TOOLING),)
 # images without them, as the tooling machine does.
 GNU_BUILDER_ON ?= $(if $(filter x86_64,$(ARCH)),$(if $(shell command -v qemu-system-x86_64 2>/dev/null),1))
 GNU_IGT_ON = $(GNU_BUILDER_ON)
+# Every root with the desktops closure takes the rebuilt portal-wlr there.
+GNU_PORTAL_WLR_ON = $(if $(GNU_DESKTOPS_STAMP),$(GNU_BUILDER_ON))
+GNU_IMAGE_STAMPS += $(if $(GNU_PORTAL_WLR_ON),$(GNU_PORTAL_WLR_STAMP))
 $(GNU_TEST_EXT2): $(GNU_IMAGE_DEPS) $(GNU_TEST_MANIFEST_DEPS) $(GNU_AGENTS_LIST) $(GNU_AGENTS_STAMPS) \
     $(GNU_SANITIZERS_STAMP) $(GNU_FSTOOLS_STAMP) tests/cases/host/fstool.c \
     $(if $(GNU_IGT_ON),$(GNU_IGT_STAMP) $(GNU_VK_GL_CTS_STAMP) $(GNU_WESTON_STAMP)) | $(GNU_IMAGE_ORDER)

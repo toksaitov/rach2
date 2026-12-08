@@ -1,0 +1,28 @@
+Description: Fixate the modifier the consumer offered after an implicit allocation
+ When no buffer can be allocated with the consumer's modifiers together,
+ portal-wlr allocates one through gbm_bo_create for the implicit modifier and
+ fixated the format to what gbm_bo_get_modifier says of that buffer. Mesa's
+ virgl driver calls such a buffer LINEAR, which a consumer that offered only
+ the implicit modifier, as OBS Studio does on virgl, did not offer: the
+ fixated format matched nothing, PipeWire fell back to the unfixed formats,
+ and the negotiation began again without end and without a frame. The buffer
+ was made for the offered modifier, so the format is fixated to that one.
+Author: Rach2 <rach2@localhost>
+Forwarded: no
+Last-Update: 2026-12-08
+
+--- a/src/screencast/pipewire_screencast.c
++++ b/src/screencast/pipewire_screencast.c
+@@ -260,7 +260,11 @@
+ 					cast->screencopy_frame_info[cast->buffer_type].width, cast->screencopy_frame_info[cast->buffer_type].height,
+ 					cast->screencopy_frame_info[cast->buffer_type].format, flags);
+ 				if (bo) {
+-					modifier = gbm_bo_get_modifier(bo);
++					// The buffer was allocated for the modifier the
++					// consumer offered; fixate that one, since GBM may
++					// name an implicit buffer's layout by another the
++					// consumer did not offer.
++					modifier = modifiers[i];
+ 					gbm_bo_destroy(bo);
+ 					goto fixate_format;
+ 				}

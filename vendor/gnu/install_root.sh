@@ -47,7 +47,9 @@
 #             fetch_agents.sh staged it, on x86-64 only
 #   desktops  the desktops layer's Debian closure that GNU_DESKTOPS names,
 #             debian/desktops or another closure of that layer, after the
-#             video layer's
+#             video layer's, and, when GNU_PORTAL_WLR is 1, on x86-64, the
+#             rebuilt xdg-desktop-portal-wlr of portal-wlr/ in place of the
+#             closure's
 #   apps      the packages of the apps layer that GNU_APPS lists, each staged
 #             in apps/NAME as the agents' are, on x86-64 only
 #
@@ -144,6 +146,10 @@ if [ "${GNU_I386:-}" = 1 ]; then
 fi
 if [ "${GNU_WESTON:-}" = 1 ] && [ ! -d "$OUT/weston" ]; then
     echo "gnu: install: no $OUT/weston; run make ARCH=x86_64 gnu-weston" >&2
+    exit 1
+fi
+if [ "${GNU_PORTAL_WLR:-}" = 1 ] && [ ! -d "$OUT/portal-wlr" ]; then
+    echo "gnu: install: no $OUT/portal-wlr; run make ARCH=x86_64 gnu-portal-wlr" >&2
     exit 1
 fi
 if [ "${GNU_VK_GL_CTS:-}" = 1 ] && [ ! -d "$OUT/vk-gl-cts" ]; then
@@ -456,6 +462,30 @@ install_debian desktop
 install_debian va
 if [ -n "${GNU_DESKTOPS:-}" ]; then
     install_debian "$GNU_DESKTOPS"
+fi
+
+# The rebuilt xdg-desktop-portal-wlr (portal-wlr/Readme.md): every file the
+# desktops closure's package installed goes, and the package built from the
+# same source with Rach2's patches comes in whole. A closure without the
+# portal has nothing to replace.
+if [ "${GNU_PORTAL_WLR:-}" = 1 ] && [ -n "${GNU_DESKTOPS:-}" ]; then
+    have=$(awk '$1 == "xdg-desktop-portal-wlr" { print $2 }' "$OUT/work/debian/$GNU_DESKTOPS/closure.txt")
+    case $have in
+        '') echo "gnu: install: portal-wlr: the $GNU_DESKTOPS closure has no xdg-desktop-portal-wlr; nothing replaced" ;;
+        0.7.1-2)
+            while read -r path; do
+                f="$TREE/$(printf '%s\n' "${path#./}" | sed -e 's|^bin/|usr/bin/|' -e 's|^lib/|usr/lib/|' -e 's|^sbin/|usr/sbin/|')"
+                if [ -L "$f" ] || [ -f "$f" ]; then
+                    rm "$f"
+                fi
+            done < "$OUT/work/debian/$GNU_DESKTOPS/files/xdg-desktop-portal-wlr"
+            install_part portal-wlr
+            ;;
+        *)
+            echo "gnu: install: refused: the $GNU_DESKTOPS closure has xdg-desktop-portal-wlr $have; portal-wlr/ is rebuilt from 0.7.1-2" >&2
+            exit 1
+            ;;
+    esac
 fi
 
 # Debian's /usr/bin/chromium-headless-shell is a shell script that runs the

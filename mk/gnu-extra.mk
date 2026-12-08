@@ -248,6 +248,29 @@ $(GNU_WESTON_STAMP): $(GNU_WESTON_SOURCES) | $(SHA256TOOL) $(ETUDE)
 	    -- $(call GNU_STEP_RUN,vendor/gnu/games/weston/build_weston.sh)
 	@test -x $(GNU_OUT)/weston/usr/bin/weston || { echo "gnu: weston: the stage has no usr/bin/weston" >&2; exit 1; }
 
+# xdg-desktop-portal-wlr 0.7.1 rebuilt from Debian's source package with
+# Rach2's patches in the same builder guest (vendor/gnu/portal-wlr), for
+# x86-64 alone. mk/gnu-image.mk stages it in place of the desktops closure's
+# where the builder guest runs; a root made elsewhere keeps Debian's.
+GNU_PORTAL_WLR_STAMP = $(GNU_OUT)/portal-wlr.stamp
+GNU_STEP_STAMPS += $(GNU_PORTAL_WLR_STAMP)
+GNU_PORTAL_WLR_SOURCES = $(addprefix vendor/gnu/portal-wlr/,build_portal_wlr.sh sources.txt series debs.sha256 \
+                             fixate-offered-modifier.patch) \
+                         vendor/gnu/debian/fetch_asset.sh \
+                         $(addprefix tests/graphics/debian-ref/,debian-ref.sh image packages setup.sh.in \
+                             user-data.in meta-data network-config) \
+                         tests/graphics/guest-env.sh rach2/qemu_devices.sh
+
+.PHONY: gnu-portal-wlr
+gnu-portal-wlr: $(GNU_PORTAL_WLR_STAMP)
+
+$(GNU_PORTAL_WLR_STAMP): $(GNU_PORTAL_WLR_SOURCES) | $(SHA256TOOL) $(ETUDE)
+	@rm -f $@
+	@$(GNU_ASSET_STEP) -n gnu-portal-wlr -t $@ $(STEP_INPUTS) -o portal-wlr -o work/portal-wlr \
+	    -- $(call GNU_STEP_RUN,vendor/gnu/portal-wlr/build_portal_wlr.sh)
+	@test -x $(GNU_OUT)/portal-wlr/usr/libexec/xdg-desktop-portal-wlr || \
+	    { echo "gnu: portal-wlr: the stage has no usr/libexec/xdg-desktop-portal-wlr" >&2; exit 1; }
+
 # VK-GL-CTS 1.4.1.1 and 1.4.7.1, deqp-vk and glcts for the surfaceless EGL
 # target, built in the same builder guest as IGT's tests
 # (vendor/gnu/vk-gl-cts/build_vk_gl_cts.sh), for x86-64 alone and only where
