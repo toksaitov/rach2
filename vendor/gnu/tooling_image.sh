@@ -6,8 +6,9 @@
 # Usage: tooling_image.sh OUTPUT SIZE
 #
 # mk/gnu-image.mk runs it on such a host, where an x86-64 Linux host runs
-# tools/image/mkext2.sh, with RACH2_ARCH, GNU_AGENTS, GNU_LINK and GNU_I386 set
-# as for that rule, RACH2_PATH_MAP as the Makefile exports it, and
+# tools/image/mkext2.sh, with RACH2_ARCH, GNU_AGENTS, GNU_LINK, GNU_I386,
+# GNU_DESKTOPS, GNU_APPS, GNU_DESKTOP_DEFAULT and GNU_DESKTOP_AUTOSTART set as
+# for that rule, RACH2_PATH_MAP as the Makefile exports it, and
 # MUSL_CRYPT_SRC, the file of the extracted musl that the KRFFS tools compile.
 # GNU_MANIFEST names the manifest the image is staged from,
 # krffs/manifests/os-real-gnu.manifest unless given; the gnu-test image's is
@@ -306,7 +307,8 @@ stage_tree()
 # write_env: write STAGE/job.env, the job's settings, as shell assignments.
 write_env()
 {
-    for v in "$RACH2_ARCH" "${GNU_AGENTS:-}" "${GNU_LINK:-}" "${RACH2_PATH_MAP:-}" "$MUSL_CRYPT_SRC" "$MANIFEST"; do
+    for v in "$RACH2_ARCH" "${GNU_AGENTS:-}" "${GNU_LINK:-}" "${GNU_DESKTOPS:-}" "${GNU_APPS:-}" \
+        "${GNU_DESKTOP_DEFAULT:-}" "${GNU_DESKTOP_AUTOSTART:-}" "${RACH2_PATH_MAP:-}" "$MUSL_CRYPT_SRC" "$MANIFEST"; do
         case "$v" in
             *"'"*)
                 echo "gnu: tooling: a setting has a quote: $v" >&2
@@ -319,6 +321,10 @@ RACH2_ARCH='$RACH2_ARCH'
 GNU_AGENTS='${GNU_AGENTS:-}'
 GNU_LINK='${GNU_LINK:-}'
 GNU_I386='${GNU_I386:+1}'
+GNU_DESKTOPS='${GNU_DESKTOPS:-}'
+GNU_APPS='${GNU_APPS:-}'
+GNU_DESKTOP_DEFAULT='${GNU_DESKTOP_DEFAULT:-}'
+GNU_DESKTOP_AUTOSTART='${GNU_DESKTOP_AUTOSTART:-}'
 GNU_TEST_PRODUCTS='${GNU_TEST_PRODUCTS:+1}'
 RACH2_PATH_MAP='${RACH2_PATH_MAP:-}'
 MUSL_CRYPT_SRC='$MUSL_CRYPT_SRC'
