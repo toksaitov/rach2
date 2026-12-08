@@ -5,12 +5,10 @@
     deskprobe.py keys NODE WORD...
     deskprobe.py toplevels
     deskprobe.py pattern PNG
-    deskprobe.py differ PNG PNG
     deskprobe.py rms FILE
     deskprobe.py bus session|system
-    deskprobe.py links BINARY
 
-xfce.sh, desktops.sh, mic.sh and zoom.sh of this directory call it on the
+xfce.sh, desktops.sh and mic.sh of this directory call it on the
 Lenovo, as root unless a line below says otherwise:
 
 run        run COMMAND as the user of process PID, with PID's groups and
@@ -28,28 +26,20 @@ toplevels  as a client of the session's compositor, print one line
 pattern    find the screencast test client's pattern in the capture PNG and
            print `pattern: step S votes V others O box X,Y WxH`, the place
            of the samples that read as the step, or `pattern: none`
-differ     print `differ: N of TOTAL pixels, box X,Y WxH` for two captures
-           of one size, the pixels whose colour is not the same in both
 rms        print the level of FILE, signed 16-bit little-endian stereo:
            `rms: frames N stereo D left D right D peak P`, each D in dBFS as
            20 log10(max(1, RMS) / 32768), so that digital silence reads
            -90.309
 bus        as a client of the session bus or the system bus, print `id GUID`,
            the bus's own id, and `conn NAME PID EXE` for each connection
-links      print `node ID CLASS NAME` for each PipeWire node of a process
-           whose binary is BINARY and `link OUT_ID OUT_BINARY IN_ID STATE`
-           for each link into one, OUT_BINARY the binary of the process
-           whose node feeds it, read from pw-dump
 
 Each uses Python's standard library alone, but `bus`, which uses GLib's
 bindings as the session's own scripts do.
 """
-import json
 import math
 import os
 import socket
 import struct
-import subprocess
 import sys
 import time
 
@@ -298,29 +288,6 @@ def pattern(path):
     return 0
 
 
-def differ(first, second):
-    """Count the pixels that differ between two captures of one size."""
-    w1, h1, rows1 = png_rows(first)
-    w2, h2, rows2 = png_rows(second)
-    if (w1, h1) != (w2, h2):
-        fail("differ: %dx%d and %dx%d" % (w1, h1, w2, h2))
-    count, box = 0, [w1, h1, -1, -1]
-    for y in range(h1):
-        a, b = rows1[y], rows2[y]
-        if a == b:
-            continue
-        for x in range(w1):
-            if a[3 * x:3 * x + 3] != b[3 * x:3 * x + 3]:
-                count += 1
-                box = [min(box[0], x), min(box[1], y), max(box[2], x), max(box[3], y)]
-    if count == 0:
-        print("differ: 0 of %d pixels" % (w1 * h1))
-    else:
-        print("differ: %d of %d pixels, box %d,%d %dx%d" % (
-            count, w1 * h1, box[0], box[1], box[2] - box[0] + 1, box[3] - box[1] + 1))
-    return 0
-
-
 def rms(path):
     """Print the level of a recording of signed 16-bit stereo frames."""
     def dbfs(total, count):
@@ -378,40 +345,6 @@ def bus(which):
     return 0
 
 
-def links(binary):
-    """Print the PipeWire nodes of `binary`'s processes and the links into them."""
-    try:
-        dump = json.loads(subprocess.check_output(["pw-dump"]))
-    except (OSError, subprocess.CalledProcessError, ValueError) as e:
-        fail("links: pw-dump: %s" % e)
-
-    def props(obj):
-        """The properties of a dumped object."""
-        return obj.get("info", {}).get("props", {})
-
-    # A node names its process itself or through the client that made it.
-    clients = {obj["id"]: props(obj).get("application.process.binary")
-               for obj in dump if obj.get("type") == "PipeWire:Interface:Client"}
-    owners = {}
-    for obj in dump:
-        if obj.get("type") != "PipeWire:Interface:Node":
-            continue
-        p = props(obj)
-        owners[obj["id"]] = p.get("application.process.binary") or clients.get(p.get("client.id"))
-        if owners[obj["id"]] == binary:
-            print("node %d %s %s" % (obj["id"], p.get("media.class", "-"),
-                                     p.get("node.name", "-")))
-    for obj in dump:
-        if obj.get("type") != "PipeWire:Interface:Link":
-            continue
-        info = obj.get("info", {})
-        if owners.get(info.get("input-node-id")) == binary:
-            out = info.get("output-node-id")
-            print("link %s %s %d %s" % (out, owners.get(out) or "-", info["input-node-id"],
-                                        info.get("state", "-")))
-    return 0
-
-
 def main(argv):
     """Serve the command line the module's text gives."""
     verb, args = (argv[1], argv[2:]) if len(argv) > 1 else ("", [])
@@ -425,14 +358,10 @@ def main(argv):
         return 0
     if verb == "pattern" and len(args) == 1:
         return pattern(args[0])
-    if verb == "differ" and len(args) == 2:
-        return differ(args[0], args[1])
     if verb == "rms" and len(args) == 1:
         return rms(args[0])
     if verb == "bus" and len(args) == 1:
         return bus(args[0])
-    if verb == "links" and len(args) == 1:
-        return links(args[0])
     sys.stderr.write(__doc__.split("\n\n")[1] + "\n")
     return 2
 
