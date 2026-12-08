@@ -45,6 +45,24 @@
 #             the GPU test bed (bed/shm/Readme.md), built here
 #   agents    the packages of the agents layer that GNU_AGENTS lists, each as
 #             fetch_agents.sh staged it, on x86-64 only
+#   desktops  the desktops layer's Debian closure that GNU_DESKTOPS names,
+#             debian/desktops or another closure of that layer, after the
+#             video layer's
+#   apps      the packages of the apps layer that GNU_APPS lists, each staged
+#             in apps/NAME as the agents' are, on x86-64 only
+#
+# From this directory it installs the desktop service's files: the four of
+# desktop/ that it names, the tree desktop/root/, and each desktop of
+# desktops/ (desktops/Readme.md): its session entry, desktops/NAME/session/
+# SESSION.desktop, into /usr/share/wayland-sessions, or a file
+# desktops/NAME/session naming a session entry Debian's packages installed,
+# and its tree desktops/NAME/root/; then, when GNU_APPS names a package,
+# apps/root/.
+# It writes /usr/share/rach2/desktops/NAME, the line naming the desktop's
+# session entry, for each desktop, and the image's choices of the desktop
+# rach2-desktop starts, GNU_DESKTOP_DEFAULT, and of whether a boot starts it,
+# GNU_DESKTOP_AUTOSTART (0 or 1), as /usr/share/rach2/desktop-default and
+# desktop-autostart; mk/gnu-image.mk sets both.
 #
 # It builds the framed WebSocket fixture as /etude-wsclient and the
 # testbed's vtest relay as /usr/bin/vtestrelay with the layer's compiler.
@@ -142,6 +160,40 @@ for name in ${GNU_AGENTS:-}; do
         exit 1
     fi
 done
+case ${GNU_DESKTOPS:-} in
+    '' | desktops | desktops-*) ;;
+    *)
+        echo "gnu: install: GNU_DESKTOPS='$GNU_DESKTOPS': not a closure of the desktops layer" >&2
+        exit 1
+        ;;
+esac
+if [ -n "${GNU_DESKTOPS:-}" ] && [ ! -f "$OUT/work/debian/$GNU_DESKTOPS/closure.txt" ]; then
+    echo "gnu: install: no $GNU_DESKTOPS closure in $OUT; run make gnu-desktops" >&2
+    exit 1
+fi
+for name in ${GNU_APPS:-}; do
+    if [ "$RACH2_ARCH" != x86_64 ]; then
+        echo "gnu: install: the apps layer's packages are for x86-64 only" >&2
+        exit 1
+    fi
+    if [ ! -d "$OUT/apps/$name" ]; then
+        echo "gnu: install: no $OUT/apps/$name; run make ARCH=x86_64 GNU_APPS=$name gnu-apps" >&2
+        exit 1
+    fi
+done
+case ${GNU_DESKTOP_DEFAULT:-} in
+    '' | *[!a-z0-9-]* | -*)
+        echo "gnu: install: GNU_DESKTOP_DEFAULT='${GNU_DESKTOP_DEFAULT:-}': not a desktop's name" >&2
+        exit 1
+        ;;
+esac
+case ${GNU_DESKTOP_AUTOSTART:-} in
+    0 | 1) ;;
+    *)
+        echo "gnu: install: GNU_DESKTOP_AUTOSTART='${GNU_DESKTOP_AUTOSTART:-}': not 0 or 1" >&2
+        exit 1
+        ;;
+esac
 
 WORK="$(mktemp -d "$TREE.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT INT TERM
@@ -402,6 +454,9 @@ install_debian()
 
 install_debian desktop
 install_debian va
+if [ -n "${GNU_DESKTOPS:-}" ]; then
+    install_debian "$GNU_DESKTOPS"
+fi
 
 # Debian's /usr/bin/chromium-headless-shell is a shell script that runs the
 # browser as its child, so a signal to the process a caller started reaches
@@ -523,6 +578,9 @@ fi
 
 for name in ${GNU_AGENTS:-}; do
     install_part "agents/$name"
+done
+for name in ${GNU_APPS:-}; do
+    install_part "apps/$name"
 done
 
 # bash is /bin/bash, cc is GCC and vi is Vim, as on a Debian system. The
@@ -707,13 +765,140 @@ chmod 0755 "$TREE/usr/bin/screen"
 chmod 0711 "$TREE/usr/libexec/ssh-keysign" "$TREE/var/lib/sudo"
 chmod 0700 "$TREE/var/lib/sudo/lectured"
 
-# Install the desktop service and its sound and compositor configuration.
-mkdir -p "$TREE/etc/xdg/weston" "$TREE/etc/pulse" "$TREE/usr/libexec"
-install -m 0644 "$DIR/desktop/weston.ini" "$TREE/etc/xdg/weston/weston.ini"
+# Install the desktop service and its sound configuration.
+mkdir -p "$TREE/etc/pulse" "$TREE/usr/libexec"
 install -m 0644 "$DIR/desktop/default.pa" "$TREE/etc/pulse/rach2.pa"
 install -m 0644 "$DIR/desktop/asound.conf" "$TREE/etc/asound.conf"
 install -m 0755 "$DIR/desktop/rach2-desktop" "$TREE/usr/libexec/rach2-desktop"
 install -m 0755 "$DIR/desktop/rach2-session" "$TREE/usr/libexec/rach2-session"
+
+# each_tree COMMAND: run COMMAND SOURCE DEST for each tree of this directory
+# that the root takes, SOURCE a directory whose contents go under DEST in the
+# root, DEST empty for the root itself.
+each_tree()
+{
+    [ ! -d "$DIR/desktop/root" ] || "$1" "$DIR/desktop/root" ""
+    for d in "$DIR"/desktops/*/; do
+        [ -d "$d" ] || continue
+        [ ! -d "${d}session" ] || "$1" "${d}session" /usr/share/wayland-sessions
+        [ ! -d "${d}root" ] || "$1" "${d}root" ""
+    done
+    if [ -n "${GNU_APPS:-}" ] && [ -d "$DIR/apps/root" ]; then
+        "$1" "$DIR/apps/root" ""
+    fi
+}
+
+# list_tree SOURCE DEST: print each path that is not a directory under
+# SOURCE as its path in the root, in the form nodes gives.
+list_tree()
+{
+    (cd "$1" && find . ! -type d) | sed "s|^\.|.$2|"
+}
+
+# copy_tree SOURCE DEST: copy SOURCE's contents under DEST in the root: a
+# directory the root lacks with mode 0755, a file with 0755 when the checkout
+# has it executable and 0644 otherwise, and a link as a link, so that the
+# volume does not depend on the checkout's umask.
+copy_tree()
+{
+    (cd "$1" && find . -type d) | while IFS= read -r d; do
+        if [ ! -d "$TREE$2/$d" ]; then
+            mkdir -p "$TREE$2/$d"
+            chmod 0755 "$TREE$2/$d"
+        fi
+    done
+    (cd "$1" && find . ! -type d) | while IFS= read -r f; do
+        if [ -L "$1/$f" ]; then
+            cp -P "$1/$f" "$TREE$2/$f"
+        elif [ -x "$1/$f" ]; then
+            install -m 0755 "$1/$f" "$TREE$2/$f"
+        else
+            install -m 0644 "$1/$f" "$TREE$2/$f"
+        fi
+    done
+}
+
+# The desktops, each offered under its directory's name: a session entry of
+# its own, the one file of its session/, or the entry of Debian's that its
+# session file names, and its tree. No two trees, and no tree and the root,
+# may have the same file.
+for d in "$DIR"/desktops/*/; do
+    [ -d "$d" ] || continue
+    name=$(basename "$d")
+    case $name in
+        *[!a-z0-9-]* | -*)
+            echo "gnu: install: refused: the desktop directory $name is not named in lowercase letters, digits and hyphens" >&2
+            exit 1
+            ;;
+    esac
+    if [ -d "${d}session" ]; then
+        entry=$(cd "${d}session" && find . -mindepth 1)
+        if [ "$(printf '%s\n' "$entry" | wc -l)" -ne 1 ] || [ ! -f "${d}session/${entry#./}" ]; then
+            entry=
+        fi
+        case $entry in
+            ./?*.desktop) entry=${entry#./}; entry=${entry%.desktop} ;;
+            *) entry= ;;
+        esac
+        if [ -z "$entry" ]; then
+            echo "gnu: install: refused: desktops/$name/session/ does not hold one SESSION.desktop alone" >&2
+            exit 1
+        fi
+    elif [ -f "${d}session" ] && [ "$(wc -l < "${d}session")" -eq 1 ]; then
+        entry=$(cat "${d}session")
+    else
+        echo "gnu: install: refused: desktops/$name has no session/ entry and no one-line session file" >&2
+        exit 1
+    fi
+    case $entry in
+        '' | *[!A-Za-z0-9._-]*)
+            echo "gnu: install: refused: desktops/$name names the session entry '$entry'" >&2
+            exit 1
+            ;;
+    esac
+    printf '%s %s\n' "$name" "$entry" >> "$WORK/desktops"
+done
+each_tree list_tree | LC_ALL=C sort > "$WORK/trees"
+LC_ALL=C uniq -d "$WORK/trees" > "$WORK/twice"
+if [ -s "$WORK/twice" ]; then
+    echo "gnu: install: refused: two of the desktop trees have these files:" >&2
+    head -n 20 "$WORK/twice" >&2
+    exit 1
+fi
+fresh "$WORK/trees"
+each_tree copy_tree
+echo "gnu: install: desktop trees: $(wc -l < "$WORK/trees" | tr -d ' ') files"
+
+# /usr/share/rach2/desktops/NAME names each desktop's session entry, which
+# must be in the root now; desktop-default and desktop-autostart are the
+# image's choices.
+mkdir -p "$TREE/usr/share/rach2/desktops"
+chmod 0755 "$TREE/usr/share/rach2" "$TREE/usr/share/rach2/desktops"
+desktops=
+touch "$WORK/desktops"
+while read -r name entry; do
+    if [ ! -f "$TREE/usr/share/wayland-sessions/$entry.desktop" ]; then
+        echo "gnu: install: refused: the desktop $name names the session entry $entry, which the root lacks" >&2
+        exit 1
+    fi
+    printf '%s\n' "$entry" > "$TREE/usr/share/rach2/desktops/$name"
+    chmod 0644 "$TREE/usr/share/rach2/desktops/$name"
+    desktops="$desktops $name"
+done < "$WORK/desktops"
+for f in desktop-default desktop-autostart; do
+    if [ -e "$TREE/usr/share/rach2/$f" ] || [ -L "$TREE/usr/share/rach2/$f" ]; then
+        echo "gnu: install: refused: /usr/share/rach2/$f is already in the tree" >&2
+        exit 1
+    fi
+done
+printf '%s\n' "$GNU_DESKTOP_DEFAULT" > "$TREE/usr/share/rach2/desktop-default"
+printf '%s\n' "$GNU_DESKTOP_AUTOSTART" > "$TREE/usr/share/rach2/desktop-autostart"
+chmod 0644 "$TREE/usr/share/rach2/desktop-default" "$TREE/usr/share/rach2/desktop-autostart"
+case "$desktops " in
+    *" $GNU_DESKTOP_DEFAULT "*) ;;
+    *) echo "gnu: install: desktops: the default, $GNU_DESKTOP_DEFAULT, is none of the desktops; rach2-desktop falls back to the first" ;;
+esac
+echo "gnu: install: desktops:${desktops:- none}; default $GNU_DESKTOP_DEFAULT, autostart $GNU_DESKTOP_AUTOSTART"
 
 # The shadow file the manifest stages, krffs/shadow, has the lines of the
 # accounts that log in, root's and test's, which every image shares. shadow's
