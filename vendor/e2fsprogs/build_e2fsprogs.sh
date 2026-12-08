@@ -102,14 +102,23 @@ cd "$SRC"
 # catalogs, thread locals, the uuid daemon, fuse2fs, the initrd helper,
 # e2image, e4defrag, multi-mount protection, backtraces and tdb,
 # none of which the six programs need and each of which is a build of its
-# own.
+# own. Threads are on, as a Linux distribution builds them, for the
+# library's cache mutexes and its threaded bitmap reads: musl has pthreads in
+# libc, so _REENTRANT is the whole flag. Left to probe, configure found them
+# only where the cross compiler takes -pthread, which Ubuntu's does and an
+# x86_64-elf one does not, and the same commit built two different programs.
 echo "e2fsprogs: configuring"
 ./configure --host="$HOST_TRIPLE" CC="$WRAP" AR="${CROSS}ar" RANLIB="${CROSS}ranlib" \
+    PTHREAD_CFLAGS="-D_REENTRANT" PTHREAD_LIBS= \
     --disable-nls --disable-tls --disable-uuidd --disable-fuse2fs \
     --disable-e2initrd-helper --disable-imager --enable-resizer --disable-defrag \
     --enable-debugfs --disable-mmp --disable-backtrace --disable-tdb --disable-rpath \
     --without-libiconv --enable-libuuid --enable-libblkid CFLAGS="-O2" \
     > configure.log 2>&1 || { tail -20 configure.log >&2; exit 1; }
+if ! grep -qx '#define HAVE_PTHREAD 1' lib/config.h; then
+    echo "e2fsprogs: configure found no pthreads; see config.log" >&2
+    exit 1
+fi
 
 # The libraries first, then e2fsck, resize2fs, mke2fs, tune2fs and dumpe2fs
 # alone. RDYNAMIC is the link flag that exports every symbol for a backtrace,
