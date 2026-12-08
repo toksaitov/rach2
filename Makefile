@@ -998,6 +998,9 @@ NET_SCENARIOS = build/tests/cases/machine/d3d_scenario build/tests/cases/machine
                 build/tests/cases/machine/browser_scenario \
                 build/tests/cases/machine/gameswm_scenario \
                 build/tests/cases/machine/desktop_scenario \
+                build/tests/cases/machine/desktops_scenario \
+                build/tests/cases/machine/camera_scenario \
+                build/tests/cases/machine/zoom_scenario \
                 build/tests/cases/machine/i915fake_scenario \
                 build/tests/cases/machine/diskdiag_scenario \
                 build/tests/cases/machine/ssh_scenario build/tests/cases/machine/e1000_scenario \
