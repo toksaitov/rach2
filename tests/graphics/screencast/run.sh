@@ -1,7 +1,7 @@
 #!/bin/sh
 # Run one ScreenCast check inside a running Wayland session.
 #
-#   run.sh [-f] [-n FRAMES] BIN OUT
+#   run.sh [-f] [-n FRAMES] [-t SECONDS] BIN OUT
 #
 # Run as the session's user with WAYLAND_DISPLAY and DBUS_SESSION_BUS_ADDRESS
 # of the session, whose portal offers ScreenCast through
@@ -9,25 +9,28 @@
 # portal-wlr, or starts it, with one that logs at TRACE level to
 # OUT/xdpw.log, starts BIN/pattern (full screen with -f), waits for its first
 # frame, runs BIN/consumer for FRAMES frames (60) into OUT/consumer.log and
-# stops the client. It then compares the buffer types: every frame's type in
-# the consumer's log, and every type portal-wlr logged as it added a buffer
-# to the stream, must be the same one. It prints the consumer's lines and
-# portal-wlr's lines about buffers, and
+# stops the client. With -t, timeout(1) stops the consumer after SECONDS, for
+# a developer's run that must end; a suite gives none. It then compares the
+# buffer types: every frame's type in the consumer's log, and every type
+# portal-wlr logged as it added a buffer to the stream (`selected
+# buffertype`, a spa_data type), must be the same one. It prints the
+# consumer's lines, portal-wlr's lines about buffers, and
 #
 #   screencast: result: pass|fail: consumer TYPES, portal-wlr TYPES
 #
 # and exits 0 when the consumer passed and the types agree.
 set -eu
-full='' frames=60
-while getopts fn: o; do
+full='' frames=60 limit=''
+while getopts fn:t: o; do
     case $o in
         f) full=-f ;;
         n) frames=$OPTARG ;;
+        t) limit="timeout -k 10 $OPTARG" ;;
         *) exit 2 ;;
     esac
 done
 shift $((OPTIND - 1))
-[ $# -eq 2 ] || { echo "usage: run.sh [-f] [-n FRAMES] BIN OUT" >&2; exit 2; }
+[ $# -eq 2 ] || { echo "usage: run.sh [-f] [-n FRAMES] [-t SECONDS] BIN OUT" >&2; exit 2; }
 bin=$1
 out=$2
 mkdir -p "$out"
@@ -61,10 +64,12 @@ done
 [ -n "$xdpw" ] || { echo "screencast: no xdg-desktop-portal-wlr" >&2; exit 1; }
 # The replacement outlives this script, as the bus's own would.
 "$xdpw" -l TRACE -r > "$out/xdpw.log" 2>&1 &
+xdpw_pid=$!
 until dbus-send --session --print-reply --dest=org.freedesktop.DBus \
         /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner \
         string:org.freedesktop.impl.portal.desktop.wlr 2>/dev/null |
         grep -q 'boolean true'; do
+    kill -0 "$xdpw_pid" 2>/dev/null || { cat "$out/xdpw.log"; echo "screencast: portal-wlr ended" >&2; exit 1; }
     sleep 0.2
 done
 
@@ -74,12 +79,24 @@ await "$out/pattern.log" '^pattern: drawing ' pattern
 cat "$out/pattern.log"
 
 status=0
-"$bin/consumer" -n "$frames" > "$out/consumer.log" 2>&1 || status=$?
+# shellcheck disable=SC2086 # the limit is words
+$limit "$bin/consumer" -n "$frames" > "$out/consumer.log" 2>&1 || status=$?
 cat "$out/consumer.log"
 kill "$client" 2>/dev/null || true
 wait "$client" 2>/dev/null || true
 client=''
 grep '^pattern: result:' "$out/pattern.log" || true
 
-grep -i 'buffer' "$out/xdpw.log" | sed 's/^/xdpw: /' || true
-exit "$status"
+grep -E 'buffer_type|selected buffertype|old api|Falling back' "$out/xdpw.log" |
+    sed 's/^[^-]*- //' | sort | uniq -c | sed 's/^ */xdpw: /' || true
+
+ours=$(sed -n 's/^consumer: frame [0-9]*: type \([A-Za-z]*\),.*/\1/p' "$out/consumer.log" | sort -u | tr '\n' ' ')
+theirs=$(sed -n 's/.*pipewire: selected buffertype \([0-9]*\).*/\1/p' "$out/xdpw.log" | sort -u |
+    sed 's/^1$/MemPtr/; s/^2$/MemFd/; s/^3$/DmaBuf/' | tr '\n' ' ')
+ours=${ours% } theirs=${theirs% }
+verdict=pass
+case $ours in ''|*' '*) verdict=fail ;; esac
+[ "$ours" = "$theirs" ] || verdict=fail
+[ "$status" -eq 0 ] || verdict=fail
+echo "screencast: result: $verdict: consumer ${ours:-none}, portal-wlr ${theirs:-none}"
+[ "$verdict" = pass ]
