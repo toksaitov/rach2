@@ -1,5 +1,960 @@
 #!/usr/bin/python3
-"""Check a desktop's session in the guest for desktops_scenario: not yet written."""
-import sys
+"""Drive and check the desktop sessions for desktops_scenario, as root in the guest.
 
-sys.exit("desktops: not yet")
+Each subcommand prints `desktops: result: ...` lines that the scenario
+judges, and `desktops: ready: ...` where the scenario must act on the
+machine, by QMP, before the subcommand goes on. The session's state that
+later subcommands need is kept in STATE. Some subcommands run again as the
+desktop user, uid 1001, through su: `colour`, `pair` and `hold`.
+"""
+import array
+import json
+import mmap
+import os
+from pathlib import Path
+import re
+import shlex
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+WORK = Path("/tmp/desktops")
+STATE = WORK / "state.json"
+RUNTIME = Path("/run/user/1001")
+HOME = Path("/home/desktop")
+RUN = Path("/run/rach2-desktop")
+CURRENT = RUN / "current"
+GENERATIONS = RUN / "generations"
+SUPERVISOR = Path("/run/rach2-desktop.pid")
+SERVICES = Path("/var/log/services")
+INSTALLED = Path("/usr/share/rach2/desktops")
+SELF = os.path.abspath(__file__)
+UID = 1001
+# The colour the test client fills its surface with, as R, G, B.
+COLOUR = (0x1f, 0xa3, 0x5c)
+# What the switch case's terminal line writes desktopctl's reply to.
+SWITCH_OUT = Path("/tmp/sw.out")
+
+
+def say(text):
+    """Print `text` as a line of the probe's output at once."""
+    print(text, flush=True)
+
+
+def fail(text):
+    """End the subcommand with `text` as its failure."""
+    sys.exit("desktops: %s" % text)
+
+
+# The processes.
+
+def procs():
+    """Give each process as a dict of pid, ppid, pgid, uid, comm and argv0."""
+    found = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text()
+            status = (entry / "status").read_text()
+            cmdline = (entry / "cmdline").read_bytes()
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+        comm = stat[stat.index("(") + 1:stat.rindex(")")]
+        fields = stat[stat.rindex(")") + 2:].split()
+        uid = next((line.split()[1] for line in status.splitlines() if line.startswith("Uid:")), "-1")
+        argv0 = os.path.basename(cmdline.split(b"\0", 1)[0].decode(errors="replace"))
+        found.append({"pid": int(entry.name), "ppid": int(fields[1]), "pgid": int(fields[2]),
+                      "uid": int(uid), "comm": comm, "argv0": argv0, "state": fields[0]})
+    return found
+
+
+def desktop_procs():
+    """Give the processes of uid 1001 that have not exited."""
+    return [p for p in procs() if p["uid"] == UID and p["state"] != "Z"]
+
+
+def uids(pid):
+    """Give the real, effective, saved and file uids of `pid`."""
+    status = Path("/proc/%d/status" % pid).read_text()
+    return next(line.split()[1:] for line in status.splitlines() if line.startswith("Uid:"))
+
+
+def environ(pid):
+    """Give the environment of `pid` as a dict, or {} once it has gone."""
+    try:
+        data = Path("/proc/%d/environ" % pid).read_bytes()
+    except (FileNotFoundError, ProcessLookupError):
+        return {}
+    return dict(item.decode(errors="replace").partition("=")[::2] for item in data.split(b"\0") if item)
+
+
+def ancestry(pid):
+    """Give the names of `pid` and its ancestors, nearest first."""
+    table = {p["pid"]: p for p in procs()}
+    names = []
+    while pid in table and pid > 1 and len(names) < 32:
+        names.append(table[pid]["argv0"] or table[pid]["comm"])
+        pid = table[pid]["ppid"]
+    return names
+
+
+def newest(name):
+    """Give the newest process of uid 1001 whose program is `name`, or None."""
+    found = [p for p in desktop_procs() if name in (p["argv0"], p["comm"])]
+    return max(found, key=lambda p: p["pid"]) if found else None
+
+
+def wait_none(what):
+    """Wait until no process of uid 1001 is left, naming those left when
+    they change, and give how many were seen on the way."""
+    shown = None
+    while True:
+        left = sorted("%d %s" % (p["pid"], p["argv0"] or p["comm"]) for p in desktop_procs())
+        if not left:
+            return
+        if left != shown:
+            say("desktops: waiting: %s: uid 1001: %s" % (what, ", ".join(left)))
+            shown = left
+        time.sleep(0.2)
+
+
+# The supervisor.
+
+def supervisor():
+    """Wait for the supervisor's pid file, whole, and give its pid."""
+    while True:
+        try:
+            text = SUPERVISOR.read_text()
+        except FileNotFoundError:
+            text = ""
+        if text.endswith("\n"):
+            return int(text)
+        time.sleep(0.2)
+
+
+def fields(path):
+    """Give the `key value` lines of `path` as a dict, {} when it is absent."""
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        return {}
+    return dict(line.partition(" ")[::2] for line in text.splitlines() if line)
+
+
+def current():
+    """Give the supervisor's state, as desktopctl current reads it."""
+    while True:
+        state = fields(CURRENT)
+        if state:
+            return state
+        time.sleep(0.2)
+
+
+def generation(gen):
+    """Give generation `gen`'s state file as a dict."""
+    return fields(GENERATIONS / str(gen))
+
+
+def ctl(*args, user=False, check=True):
+    """Run desktopctl with `args`, as root or as the desktop user, and give
+    its exit status and output."""
+    line = ["desktopctl"] + list(args)
+    if user:
+        line = desktop(" ".join(shlex.quote(a) for a in line))
+    run = subprocess.run(line, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if check and run.returncode != 0:
+        fail("desktopctl %s: status %d: %s" % (" ".join(args), run.returncode, run.stdout.strip()))
+    return run.returncode, run.stdout
+
+
+def accepted(text):
+    """Give the generation of desktopctl's `accepted N` reply in `text`."""
+    found = re.search(r"^accepted (\d+)$", text, re.M)
+    if not found:
+        fail("no accepted reply: %s" % text.strip())
+    return int(found.group(1))
+
+
+def serve(gen, name, user=False):
+    """Wait with desktopctl wait for generation `gen` to serve session
+    `name`, and give the compositor's pid."""
+    _, out = ctl("wait", str(gen), user=user)
+    found = re.search(r"^serving (\S+) (\d+)$", out, re.M)
+    if not found or found.group(1) != name:
+        fail("generation %d: %s, not serving %s" % (gen, out.strip(), name))
+    return int(found.group(2))
+
+
+def ended(gen):
+    """Wait until generation `gen` has ended."""
+    while generation(gen).get("state") != "ended":
+        time.sleep(0.2)
+
+
+def socket_of(pid):
+    """Give the name of the Wayland socket in the runtime directory whose
+    server is `pid`."""
+    while True:
+        for entry in sorted(RUNTIME.glob("wayland-*")):
+            if entry.name.endswith(".lock"):
+                continue
+            with socket.socket(socket.AF_UNIX) as s:
+                try:
+                    s.connect(str(entry))
+                    peer = struct.unpack("3i", s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                                            struct.calcsize("3i")))[0]
+                except OSError:
+                    continue
+            if peer == pid:
+                return entry.name
+        time.sleep(0.2)
+
+
+def bus_of(pid):
+    """Give the session bus address in the environment of `pid`, or of
+    the nearest process of its session that has one."""
+    address = environ(pid).get("DBUS_SESSION_BUS_ADDRESS")
+    if address:
+        return address
+    pgid = os.getpgid(pid)
+    for p in sorted(desktop_procs(), key=lambda p: p["pid"]):
+        if p["pgid"] == pgid:
+            address = environ(p["pid"]).get("DBUS_SESSION_BUS_ADDRESS")
+            if address:
+                return address
+    fail("no process of the session of %d has a session bus address" % pid)
+    return None
+
+
+def load():
+    """Give the session's state that `session` or `start` kept."""
+    return json.loads(STATE.read_text())
+
+
+def keep(state):
+    """Keep the session's state for the later subcommands."""
+    STATE.write_text(json.dumps(state))
+
+
+def desktop(line, state=None):
+    """Form a command run as the desktop user with its groups, in the
+    session's environment when `state` gives it."""
+    env = "export XDG_RUNTIME_DIR=%s HOME=%s" % (RUNTIME, HOME)
+    if state:
+        env += " WAYLAND_DISPLAY=%s DBUS_SESSION_BUS_ADDRESS=%s" % (
+            shlex.quote(state["wayland"]), shlex.quote(state["bus"]))
+    return ["su", "-s", "/bin/bash", "desktop", "-c", env + "; " + line]
+
+
+def adopt(name, gen, pid):
+    """Record the session `name` of generation `gen`, whose compositor is
+    `pid`, after checking that it runs as uid 1001 under the supervisor."""
+    sup = supervisor()
+    if uids(pid) != [str(UID)] * 4:
+        fail("the compositor %d runs as %s, not uid 1001" % (pid, " ".join(uids(pid))))
+    leader = os.getpgid(pid)
+    table = {p["pid"]: p for p in procs()}
+    if leader not in table or table[leader]["ppid"] != sup:
+        fail("the session's group %d is not a child of the supervisor %d" % (leader, sup))
+    state = {"name": name, "generation": gen, "pid": pid, "wayland": socket_of(pid),
+             "bus": bus_of(pid)}
+    keep(state)
+    return state
+
+
+def portal_config():
+    """Turn portal-wlr's chooser off for the test user, as the suites'
+    sessions do, so that no chooser waits for a person."""
+    config = HOME / ".config/xdg-desktop-portal-wlr"
+    for path in (HOME / ".config", config):
+        path.mkdir(mode=0o755, exist_ok=True)
+        os.chown(path, UID, UID)
+    (config / "config").write_text("[screencast]\nchooser_type=none\n")
+    os.chown(config / "config", UID, UID)
+
+
+def cmd_session(name):
+    """Start session `name` through the supervisor with desktopctl switch,
+    and check that it runs as uid 1001 from the supervisor."""
+    WORK.mkdir(exist_ok=True)
+    portal_config()
+    supervisor()
+    _, out = ctl("switch", name)
+    gen = accepted(out)
+    pid = serve(gen, name)
+    state = adopt(name, gen, pid)
+    say("desktops: result: session: %s generation %d, compositor %d as uid 1001 on %s" %
+        (name, gen, pid, state["wayland"]))
+
+
+# The Wayland clients: a few requests and events of the core protocol,
+# xdg-shell and wlr-foreign-toplevel-management, by their numbers.
+
+def wl_string(text):
+    """Encode `text` as a Wayland string: length, bytes, NUL, padding."""
+    data = text.encode() + b"\0"
+    return struct.pack("=I", len(data)) + data + b"\0" * (-len(data) % 4)
+
+
+def wl_take_string(body, at=0):
+    """Decode the Wayland string at `at` of `body`; give it and the offset
+    past it."""
+    length = struct.unpack_from("=I", body, at)[0]
+    text = body[at + 4:at + 4 + max(length - 1, 0)].decode(errors="replace")
+    return text, at + 4 + length + (-length % 4)
+
+
+class Wayland:
+    """A connection to a compositor, its objects' handlers and globals."""
+
+    def __init__(self, path):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(path)
+        self.last = 1
+        self.buf = b""
+        self.handlers = {}
+        self.globals = {}
+        self.registry = self.new()
+        self.handlers[self.registry] = self.on_registry
+        self.send(1, 1, struct.pack("=I", self.registry))  # wl_display.get_registry
+        self.roundtrip()
+
+    def new(self):
+        """Give the next client object id."""
+        self.last += 1
+        return self.last
+
+    def send(self, obj, opcode, body=b"", fds=()):
+        """Send request `opcode` of object `obj` with `body` and `fds`."""
+        msg = struct.pack("=II", obj, (8 + len(body)) << 16 | opcode) + body
+        if fds:
+            self.sock.sendmsg([msg], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds))])
+        else:
+            self.sock.sendall(msg)
+
+    def on_registry(self, opcode, body):
+        """Note each global the registry announces."""
+        if opcode == 0:
+            name = struct.unpack_from("=I", body)[0]
+            interface, at = wl_take_string(body, 4)
+            self.globals[interface] = (name, struct.unpack_from("=I", body, at)[0])
+
+    def bind(self, interface, version):
+        """Bind global `interface` at `version` or its own lower one."""
+        if interface not in self.globals:
+            fail("the compositor offers no %s" % interface)
+        name, offered = self.globals[interface]
+        obj = self.new()
+        self.send(self.registry, 0, struct.pack("=I", name) + wl_string(interface) +
+                  struct.pack("=II", min(version, offered), obj))
+        return obj
+
+    def dispatch(self):
+        """Read once from the compositor and run the handlers of its events."""
+        data = self.sock.recv(1 << 16)
+        if not data:
+            fail("the compositor closed the connection")
+        self.buf += data
+        while len(self.buf) >= 8:
+            obj, word = struct.unpack_from("=II", self.buf)
+            size, opcode = word >> 16, word & 0xffff
+            if len(self.buf) < size:
+                break
+            body, self.buf = self.buf[8:size], self.buf[size:]
+            if obj == 1 and opcode == 0:
+                code = struct.unpack_from("=II", body)
+                fail("Wayland error %d on object %d: %s" % (code[1], code[0], wl_take_string(body, 8)[0]))
+            if obj in self.handlers:
+                self.handlers[obj](opcode, body)
+
+    def roundtrip(self):
+        """Wait until the compositor has answered every request sent."""
+        done = []
+        callback = self.new()
+        self.handlers[callback] = lambda opcode, body: done.append(1)
+        self.send(1, 0, struct.pack("=I", callback))  # wl_display.sync
+        while not done:
+            self.dispatch()
+        del self.handlers[callback]
+
+
+def cmd_colour(socket_name):
+    """As the desktop user: map a full-screen toplevel filled with COLOUR,
+    print `desktops: colour: drawn WxH` once the compositor has shown each
+    size, and run until killed."""
+    wl = Wayland(str(RUNTIME / socket_name))
+    compositor = wl.bind("wl_compositor", 4)
+    shm = wl.bind("wl_shm", 1)
+    wm = wl.bind("xdg_wm_base", 1)
+    surface, xdg, toplevel = wl.new(), wl.new(), wl.new()
+    wl.send(compositor, 0, struct.pack("=I", surface))  # create_surface
+    wl.send(wm, 2, struct.pack("=II", xdg, surface))  # get_xdg_surface
+    wl.send(xdg, 1, struct.pack("=I", toplevel))  # get_toplevel
+    wl.send(toplevel, 2, wl_string("rach2-colour"))  # set_title
+    wl.send(toplevel, 3, wl_string("rach2-colour"))  # set_app_id
+    wl.send(toplevel, 11, struct.pack("=I", 0))  # set_fullscreen on any output
+    wl.send(surface, 6)  # commit
+    state = {"size": (0, 0), "drawn": None, "pool": None, "buffer": None}
+
+    def on_wm(opcode, body):
+        if opcode == 0:  # ping
+            wl.send(wm, 3, body[:4])
+
+    def on_toplevel(opcode, body):
+        if opcode == 0:  # configure
+            state["size"] = struct.unpack_from("=ii", body)
+        elif opcode == 1:  # close
+            sys.exit(0)
+
+    def on_frame(size):
+        def done(opcode, body):
+            say("desktops: colour: drawn %dx%d" % size)
+        return done
+
+    def on_xdg(opcode, body):
+        if opcode != 0:
+            return
+        wl.send(xdg, 4, body[:4])  # ack_configure
+        width, height = state["size"]
+        size = (width or 640, height or 480)
+        if size == state["drawn"]:
+            wl.send(surface, 6)
+            return
+        stride = size[0] * 4
+        fd = os.memfd_create("rach2-colour")
+        os.ftruncate(fd, stride * size[1])
+        with mmap.mmap(fd, stride * size[1]) as pixels:
+            pixels.write(bytes((COLOUR[2], COLOUR[1], COLOUR[0], 0xff)) * (size[0] * size[1]))
+        if state["buffer"] is not None:
+            wl.send(state["buffer"], 0)  # wl_buffer.destroy
+            wl.send(state["pool"], 1)  # wl_shm_pool.destroy
+        pool, buffer, frame = wl.new(), wl.new(), wl.new()
+        wl.send(shm, 0, struct.pack("=Ii", pool, stride * size[1]), [fd])  # create_pool
+        os.close(fd)
+        wl.send(pool, 0, struct.pack("=IiiiiI", buffer, 0, size[0], size[1], stride, 1))  # XRGB8888
+        wl.send(surface, 1, struct.pack("=Iii", buffer, 0, 0))  # attach
+        wl.send(surface, 2, struct.pack("=iiii", 0, 0, size[0], size[1]))  # damage
+        wl.send(surface, 3, struct.pack("=I", frame))  # frame
+        wl.handlers[frame] = on_frame(size)
+        wl.send(surface, 6)  # commit
+        state.update(pool=pool, buffer=buffer, drawn=size)
+
+    wl.handlers.update({wm: on_wm, toplevel: on_toplevel, xdg: on_xdg})
+    while True:
+        wl.dispatch()
+
+
+def toplevels(socket_name, app_id, activated):
+    """Wait for a toplevel whose app_id is `app_id`, the activated one when
+    `activated` is set, through wlr-foreign-toplevel-management, and give
+    its title."""
+    wl = Wayland(str(RUNTIME / socket_name))
+    manager = wl.bind("zwlr_foreign_toplevel_manager_v1", 3)
+    seen = {}
+    found = []
+
+    def handle(obj):
+        pending = {}
+
+        def event(opcode, body):
+            if opcode == 0:
+                pending["title"] = wl_take_string(body)[0]
+            elif opcode == 1:
+                pending["app_id"] = wl_take_string(body)[0]
+            elif opcode == 4:
+                length = struct.unpack_from("=I", body)[0]
+                pending["states"] = list(struct.unpack_from("=%dI" % (length // 4), body, 4))
+            elif opcode == 5:  # done
+                seen[obj] = dict(seen.get(obj, {}), **pending)
+                top = seen[obj]
+                if top.get("app_id") == app_id and (not activated or 2 in top.get("states", [])):
+                    found.append(top.get("title", ""))
+            elif opcode == 6:  # closed
+                seen.pop(obj, None)
+        return event
+
+    def on_manager(opcode, body):
+        if opcode == 0:  # toplevel
+            obj = struct.unpack_from("=I", body)[0]
+            wl.handlers[obj] = handle(obj)
+
+    wl.handlers[manager] = on_manager
+    shown = None
+    while not found:
+        wl.roundtrip()
+        names = sorted("%s %s" % (t.get("app_id", "-"), t.get("states", [])) for t in seen.values())
+        if names != shown:
+            say("desktops: toplevels: %s" % ("; ".join(names) or "none"))
+            shown = names
+        if not found:
+            wl.dispatch()
+    return found[0]
+
+
+def colour_pid():
+    """Give the pid of the colour client cmd_draw started, or None."""
+    try:
+        return int((WORK / "colour.pid").read_text())
+    except (FileNotFoundError, ValueError):
+        return None
+
+
+def cmd_draw():
+    """Start the colour client in the session and wait until the compositor
+    has shown its full-screen surface, for the scenario's screen dump."""
+    state = load()
+    log = WORK / "colour.log"
+    with log.open("w") as out:
+        client = subprocess.Popen(desktop("exec python3 -I %s colour %s" % (SELF, state["wayland"]),
+                                          state),
+                                  stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+    (WORK / "colour.pid").write_text("%d\n" % client.pid)
+    while True:
+        text = log.read_text()
+        if client.poll() is not None:
+            fail("the colour client ended with status %d: %s" % (client.returncode, text[-2000:]))
+        if re.search(r"^desktops: colour: drawn ", text, re.M):
+            break
+        time.sleep(0.2)
+    # A compositor may configure the toplevel again once it is mapped, as
+    # one that maps it before making it full screen does; the client then
+    # draws the new size, and the scenario compares the last with the
+    # screen dump's.
+    time.sleep(1)
+    sizes = re.findall(r"^desktops: colour: drawn (\d+)x(\d+)$", log.read_text(), re.M)
+    width, height = (int(n) for n in sizes[-1])
+    state["output"] = [width, height]
+    keep(state)
+    say("desktops: result: draw: %dx%d colour %02x%02x%02x" % ((width, height) + COLOUR))
+
+
+def cmd_undraw():
+    """Stop the colour client and wait for it."""
+    pid = colour_pid()
+    if pid is None:
+        return
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    while any(p["pgid"] == pid for p in procs() if p["state"] != "Z"):
+        time.sleep(0.1)
+    (WORK / "colour.pid").unlink()
+    say("desktops: result: undraw")
+
+
+def cmd_menu(app_id):
+    """Wait for `app_id`'s toplevel, which the scenario starts from the
+    session's menu, and name the processes that started it."""
+    state = load()
+    title = toplevels(state["wayland"], app_id, False)
+    found = newest(app_id)
+    if found is None:
+        fail("%s's toplevel has no process of uid 1001" % app_id)
+    chain = ancestry(found["pid"])
+    state["menu"] = found["pid"]
+    keep(state)
+    say("desktops: result: menu: %s toplevel \"%s\", pid %d, started by %s" %
+        (app_id, title, found["pid"], " < ".join(chain[1:6])))
+
+
+def cmd_nomenu():
+    """Check that a desktop of no menu offers none: the kiosk's configuration
+    names no launcher, and no foot runs after the scenario's menu key and
+    the name typed; cmd_bus looks for foot again later."""
+    if load()["name"] == "kiosk":
+        ini = Path("/etc/rach2/weston-kiosk.ini").read_text()
+        if re.search(r"^\[(launcher|shell)\]", ini, re.M):
+            fail("the kiosk's configuration has a launcher or a shell section")
+    found = newest("foot")
+    if found is not None:
+        fail("foot runs in the kiosk as pid %d" % found["pid"])
+    say("desktops: result: menu: none")
+
+
+def cmd_screencast():
+    """Build the ScreenCast consumer and pattern client in the root, and run
+    them in the session for 60 frames, the client full screen."""
+    state = load()
+    src, out = WORK / "screencast", WORK / "screencast-out"
+    bin_dir = src / "bin"
+    build = subprocess.run(["sh", str(src / "cc.sh"), str(src), str(bin_dir)],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    sys.stdout.write(build.stdout)
+    if build.returncode != 0:
+        fail("the consumer did not build: status %d" % build.returncode)
+    out.mkdir(exist_ok=True)
+    os.chown(out, UID, UID)
+    run = subprocess.run(desktop("sh %s -f %s %s" % (src / "run.sh", bin_dir, out), state),
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    sys.stdout.write(run.stdout)
+    verdict = re.search(r"^screencast: result: (pass|fail): consumer (\S+), portal-wlr (\S+)$",
+                        run.stdout, re.M)
+    size = re.search(r"^consumer: portal: stream node \d+ size (\d+)x(\d+)$", run.stdout, re.M)
+    result = re.search(r"^consumer: result: pass: frames (\d+), advancing (\d+)", run.stdout, re.M)
+    if run.returncode != 0 or not verdict or verdict.group(1) != "pass" or not result:
+        fail("the ScreenCast check failed: status %d" % run.returncode)
+    stream = [int(size.group(1)), int(size.group(2))] if size else None
+    if stream != state.get("output"):
+        fail("the stream is %s, the output %s" % (stream, state.get("output")))
+    say("desktops: result: screencast: frames %s, advancing %s, size %dx%d, types %s" %
+        (result.group(1), result.group(2), stream[0], stream[1], verdict.group(2)))
+
+
+def portal_interfaces(state):
+    """Give the interfaces the desktop portal's object offers on the
+    session bus, which starts the portal."""
+    run = subprocess.run(desktop("dbus-send --session --print-reply=literal "
+                                 "--dest=org.freedesktop.portal.Desktop /org/freedesktop/portal/desktop "
+                                 "org.freedesktop.DBus.Introspectable.Introspect", state),
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if run.returncode != 0:
+        fail("the portal did not answer: %s" % run.stdout.strip())
+    return sorted(set(re.findall(r'<interface name="([^"]+)"', run.stdout)))
+
+
+def cmd_noscreencast():
+    """Check that the session's desktop portal answers and offers no
+    ScreenCast."""
+    state = load()
+    interfaces = portal_interfaces(state)
+    say("desktops: portal: %s" % " ".join(interfaces))
+    if "org.freedesktop.portal.ScreenCast" in interfaces:
+        fail("the portal offers ScreenCast")
+    if not any(i.startswith("org.freedesktop.portal.") for i in interfaces):
+        fail("the portal offers no interface of its own")
+    say("desktops: result: screencast: none offered, %d interfaces" % len(interfaces))
+
+
+def bus_call(state, address, method, *args):
+    """Call org.freedesktop.DBus's `method` with `args` on the bus at
+    `address`, as the desktop user, and give the literal reply."""
+    line = "dbus-send --bus=%s --print-reply=literal --dest=org.freedesktop.DBus " \
+           "/org/freedesktop/DBus org.freedesktop.DBus.%s %s" % (
+               shlex.quote(address), method, " ".join(shlex.quote(a) for a in args))
+    run = subprocess.run(desktop(line, state), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if run.returncode != 0:
+        fail("%s on %s: %s" % (method, address, run.stdout.strip()))
+    return run.stdout.split()[-1]
+
+
+def cmd_bus():
+    """Check that the session's programs share one session bus: the id a
+    probe gets from the bus that a program started from the menu (or the
+    compositor, in a desktop without one) has equals the id on the buses
+    PipeWire, WirePlumber and the portal have, the portal's name on that
+    bus is held by the portal's process, and one session bus runs."""
+    state = load()
+    started = state.get("menu") or state["pid"]
+    address = environ(started).get("DBUS_SESSION_BUS_ADDRESS") or state["bus"]
+    want = bus_call(state, address, "GetId")
+    say("desktops: bus: %s from pid %d (%s)" % (want, started, " < ".join(ancestry(started)[:3])))
+    for name in ("pipewire", "wireplumber", "xdg-desktop-portal"):
+        found = newest(name)
+        if found is None:
+            fail("no %s runs as uid 1001" % name)
+        env = environ(found["pid"])
+        theirs = env.get("DBUS_SESSION_BUS_ADDRESS") or env.get("DBUS_STARTER_ADDRESS")
+        if not theirs:
+            fail("%s (%d) has no session bus address" % (name, found["pid"]))
+        got = bus_call(state, theirs, "GetId")
+        say("desktops: bus: %s from %s (%d)" % (got, name, found["pid"]))
+        if got != want:
+            fail("%s is on bus %s, not %s" % (name, got, want))
+    owner = int(bus_call(state, address, "GetConnectionUnixProcessID", "string:org.freedesktop.portal.Desktop"))
+    portal = newest("xdg-desktop-portal")
+    if owner != portal["pid"]:
+        fail("org.freedesktop.portal.Desktop is held by %d, not the portal %d" % (owner, portal["pid"]))
+    daemons = [p for p in desktop_procs() if p["argv0"] == "dbus-daemon"]
+    if len(daemons) != 1:
+        fail("%d session buses run as uid 1001" % len(daemons))
+    if not state.get("menu") and newest("foot") is not None:
+        fail("foot runs in a desktop of no menu")
+    say("desktops: result: bus: %s shared by the session, the portal's name held by %d" % (want, owner))
+
+
+def takebacks():
+    """Count the console's take-backs of the card that the kernel logged."""
+    log = subprocess.check_output(["dmesg"], text=True, errors="replace")
+    return len(re.findall(r"console: card\d+: \d+x\d+, the font at \d+x", log))
+
+
+def cmd_end():
+    """End the session with SIGUSR2 to the supervisor and check that no
+    process of uid 1001 is left and that the console took the card back."""
+    state = load()
+    before = takebacks()
+    os.kill(supervisor(), signal.SIGUSR2)
+    ended(state["generation"])
+    while current().get("session") != "none":
+        time.sleep(0.2)
+    wait_none("SIGUSR2")
+    while takebacks() <= before:
+        time.sleep(0.2)
+    say("desktops: result: end: generation %d ended, no process of uid 1001, the console took the card back" %
+        state["generation"])
+
+
+def cmd_start():
+    """Start the chosen session again with desktopctl start."""
+    name = load()["name"]
+    _, out = ctl("start")
+    gen = accepted(out)
+    pid = serve(gen, name)
+    state = adopt(name, gen, pid)
+    say("desktops: result: start: %s generation %d, compositor %d" % (name, gen, pid))
+    return state
+
+
+def owned(state, name):
+    """Wait until bus name `name` has an owner on the session's bus."""
+    while True:
+        run = subprocess.run(desktop("dbus-send --session --print-reply=literal --dest=org.freedesktop.DBus "
+                                     "/org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:" + name,
+                                     state), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if run.returncode == 0 and run.stdout.split()[-1:] == ["true"]:
+            return
+        time.sleep(0.5)
+
+
+def cmd_logout():
+    """Start the session again and end it by the desktop's own logout:
+    xfce4-session-logout in Xfce, swaymsg exit in Sway, Ctrl+Alt+Backspace
+    from the scenario in the kiosk, and the compositor's TERM in another;
+    then check that no process of uid 1001 is left."""
+    state = cmd_start()
+    name, pid = state["name"], state["pid"]
+    if name == "xfce":
+        owned(state, "org.xfce.SessionManager")
+        how = "xfce4-session-logout --logout --fast"
+        run = subprocess.run(desktop(how, state), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if run.returncode != 0:
+            fail("%s: status %d: %s" % (how, run.returncode, run.stdout.strip()))
+    elif name == "sway":
+        ipc = RUNTIME / ("sway-ipc.%d.%d.sock" % (UID, pid))
+        while not ipc.is_socket():
+            time.sleep(0.2)
+        how = "swaymsg exit"
+        subprocess.run(desktop("SWAYSOCK=%s %s" % (ipc, how), state), stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, text=True)
+    elif name == "kiosk":
+        how = "Ctrl+Alt+Backspace"
+        say("desktops: ready: logout")
+    else:
+        how = "SIGTERM to the compositor"
+        os.kill(pid, signal.SIGTERM)
+    ended(state["generation"])
+    wait_none("logout")
+    say("desktops: result: logout: %s by %s, generation %d ended, no process of uid 1001" %
+        (name, how, state["generation"]))
+
+
+def cmd_inventory(path):
+    """Compare the desktop directories and the family's cases that `path`
+    lists with the installed desktops and desktopctl list."""
+    source, cases = [], []
+    for line in Path(path).read_text().splitlines():
+        kind, _, value = line.partition(" ")
+        (source if kind == "dir" else cases).append(value)
+    source = sorted(source)
+    installed = sorted(os.listdir(INSTALLED))
+    _, out = ctl("list")
+    listed = sorted(line.split("\t")[0] for line in out.splitlines() if line)
+    for what, names in (("installed", installed), ("listed", listed)):
+        if names == source:
+            say("desktops: result: %s: same: %s" % (what, " ".join(names)))
+        else:
+            say("desktops: result: %s: differ: source %s, %s %s" % (what, " ".join(source), what,
+                                                                    " ".join(names)))
+    missing = [n for n in source if "machine.desktops." + n not in cases]
+    if missing:
+        say("desktops: result: cases: missing: %s" % " ".join(missing))
+    else:
+        say("desktops: result: cases: all: %s" % " ".join(source))
+
+
+# The switch case.
+
+def cmd_terminal():
+    """Wait for xfce4-terminal's toplevel, active, which the scenario opens
+    with Super+Return in Xfce, and remove the reply file the line it types
+    there writes."""
+    state = load()
+    if SWITCH_OUT.exists():
+        SWITCH_OUT.unlink()
+    say("desktops: ready: terminal")
+    title = toplevels(state["wayland"], "xfce4-terminal", True)
+    say("desktops: terminal: \"%s\"" % title)
+    say("desktops: ready: type")
+    while not SWITCH_OUT.exists() or "\n" not in SWITCH_OUT.read_text():
+        time.sleep(0.2)
+    reply = SWITCH_OUT.read_text()
+    gen = accepted(reply)
+    if gen <= state["generation"]:
+        fail("the switch's generation %d is not after Xfce's %d" % (gen, state["generation"]))
+    pid = serve(gen, "sway", user=True)
+    ended(state["generation"])
+    adopt("sway", gen, pid)
+    say("desktops: result: switch: accepted %d from Xfce's terminal, Xfce's generation %d ended, "
+        "sway serving as %d" % (gen, state["generation"], pid))
+
+
+def request(line):
+    """Connect to the control socket, send `line` and give the socket and
+    the generation of its `accepted` reply."""
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.connect(str(RUN / "control"))
+    sock.sendall(line.encode() + b"\n")
+    reply = b""
+    while b"\n" not in reply:
+        data = sock.recv(4096)
+        if not data:
+            break
+        reply += data
+    return sock, accepted(reply.decode(errors="replace"))
+
+
+def cmd_pair(first, second):
+    """As the desktop user: send `switch FIRST` and `switch SECOND` on two
+    connections and acknowledge them in the reverse order."""
+    a, gen_a = request("switch " + first)
+    b, gen_b = request("switch " + second)
+    b.sendall(b"ack\n")
+    b.close()
+    a.sendall(b"ack\n")
+    a.close()
+    say("desktops: pair: %d %d" % (gen_a, gen_b))
+
+
+def cmd_hold(*words):
+    """As the desktop user: send a request, print its reply, and wait on
+    standard input before the `ack` that never comes."""
+    sock, gen = request(" ".join(words))
+    say("accepted %d" % gen)
+    sys.stdin.read()
+    sock.close()
+
+
+def cmd_requests():
+    """Two requests in quick succession from uid 1001, switch to sway and
+    then to xfce, acknowledged in the reverse order: the later wins, the
+    earlier reads superseded, and desktopctl wait for it fails."""
+    run = subprocess.run(desktop("python3 -I %s pair sway xfce" % SELF), stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True)
+    found = re.search(r"^desktops: pair: (\d+) (\d+)$", run.stdout, re.M)
+    if run.returncode != 0 or not found:
+        fail("the pair of requests failed: %s" % run.stdout.strip())
+    early, late = int(found.group(1)), int(found.group(2))
+    pid = serve(late, "xfce", user=True)
+    while generation(early).get("state") != "superseded":
+        time.sleep(0.2)
+    status, out = ctl("wait", str(early), user=True, check=False)
+    if status == 0:
+        fail("desktopctl wait %d succeeded: %s" % (early, out.strip()))
+    adopt("xfce", late, pid)
+    say("desktops: result: requests: generation %d superseded, wait failed with \"%s\", "
+        "xfce serving as generation %d" % (early, out.strip(), late))
+
+
+def cmd_stopped():
+    """A client of uid 1001 stopped with SIGSTOP between its reply and its
+    `ack` changes nothing: its generation reads superseded once the
+    supervisor's wait for the `ack` ends, and desktopctl wait for it fails."""
+    state = load()
+    before = current()
+    client = subprocess.Popen(desktop("exec python3 -I %s hold switch sway" % SELF), stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True)
+    try:
+        line = client.stdout.readline()
+        gen = accepted(line)
+        holder = [p for p in procs() if p["ppid"] == client.pid or p["pid"] == client.pid]
+        for p in holder:
+            os.kill(p["pid"], signal.SIGSTOP)
+        while generation(gen).get("state") != "superseded":
+            time.sleep(0.5)
+        after = current()
+        for key in ("session", "generation", "pid", "state"):
+            if after.get(key) != before.get(key):
+                fail("the session's %s changed from %s to %s" % (key, before.get(key), after.get(key)))
+        status, out = ctl("wait", str(gen), user=True, check=False)
+        if status == 0:
+            fail("desktopctl wait %d succeeded: %s" % (gen, out.strip()))
+    finally:
+        for p in procs():
+            if p["ppid"] == client.pid or p["pid"] == client.pid:
+                os.kill(p["pid"], signal.SIGKILL)
+        client.wait()
+    say("desktops: result: stopped: generation %d superseded, %s generation %s still serving" %
+        (gen, state["name"], before.get("generation")))
+
+
+def cmd_enable():
+    """As uid 1001, switch to sway and enable the start at boot."""
+    _, out = ctl("switch", "sway", user=True)
+    gen = accepted(out)
+    serve(gen, "sway", user=True)
+    ctl("enable", user=True)
+    choice = Path("/var/lib/rach2-desktop/session").read_text().strip()
+    autostart = Path("/var/lib/rach2-desktop/autostart").read_text().strip()
+    if choice != "sway" or autostart != "1":
+        fail("the saved choice is %s, autostart %s" % (choice, autostart))
+    subprocess.run(["sync"], check=True)
+    say("desktops: result: enable: sway generation %d, saved choice sway, autostart 1" % gen)
+
+
+def cmd_booted(name):
+    """After a boot with no signal sent: the supervisor started session
+    `name` itself, as the first generation of the boot."""
+    supervisor()
+    while True:
+        state = current()
+        if state.get("state") == "serving":
+            break
+        time.sleep(0.2)
+    log = SERVICES.read_text(errors="replace")
+    boot = log[log.rfind("rach2-desktop: services: up"):]
+    if state.get("session") != name or state.get("generation") != "1":
+        fail("the boot runs %s generation %s, not %s generation 1" % (state.get("session"),
+                                                                      state.get("generation"), name))
+    if not boot.startswith("rach2-desktop: services: up; starting the chosen session"):
+        fail("the supervisor did not start the session itself: %s" % boot[:200])
+    if "rach2-desktop: request:" in boot:
+        fail("the boot's session followed a request")
+    say("desktops: result: booted: %s generation 1, started by the supervisor at boot" % name)
+
+
+def cmd_default():
+    """As uid 1001, switch back to xfce and disable the start at boot."""
+    _, out = ctl("switch", "xfce", user=True)
+    gen = accepted(out)
+    serve(gen, "xfce", user=True)
+    ctl("disable", user=True)
+    state = current()
+    if state.get("choice") != "xfce" or state.get("autostart") != "0":
+        fail("the supervisor's choice is %s, autostart %s" % (state.get("choice"), state.get("autostart")))
+    say("desktops: result: default: xfce generation %d, choice xfce, autostart 0" % gen)
+
+
+COMMANDS = {
+    "session": cmd_session, "colour": cmd_colour, "draw": cmd_draw, "undraw": cmd_undraw,
+    "menu": cmd_menu, "nomenu": cmd_nomenu, "screencast": cmd_screencast,
+    "noscreencast": cmd_noscreencast, "bus": cmd_bus, "end": cmd_end, "logout": cmd_logout,
+    "inventory": cmd_inventory, "terminal": cmd_terminal, "pair": cmd_pair, "hold": cmd_hold,
+    "requests": cmd_requests, "stopped": cmd_stopped, "enable": cmd_enable, "booted": cmd_booted,
+    "default": cmd_default,
+}
+
+
+def main():
+    """Run the subcommand the arguments name."""
+    if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
+        sys.exit("usage: desktops.py %s ..." % "|".join(sorted(COMMANDS)))
+    COMMANDS[sys.argv[1]](*sys.argv[2:])
+
+
+if __name__ == "__main__":
+    main()
