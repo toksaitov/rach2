@@ -145,14 +145,14 @@ def alive(pid):
 
 
 def ancestry(pid):
-    """Give the program names of `pid` and its ancestors, nearest first."""
+    """Give `pid` and its ancestors, nearest first, as (pid, program name)."""
     table = {p["pid"]: p for p in procs()}
-    names = []
-    while pid in table and pid > 1 and len(names) < 32:
+    chain = []
+    while pid in table and pid > 1 and len(chain) < 32:
         p = table[pid]
-        names.append(os.path.basename(p["argv"][0]) if p["argv"] else p["comm"])
+        chain.append((pid, os.path.basename(p["argv"][0]) if p["argv"] else p["comm"]))
         pid = p["ppid"]
-    return names
+    return chain
 
 
 def environ(pid):
@@ -834,10 +834,11 @@ class Run:
         self.obs = min(found, key=lambda p: p["pid"])["pid"]
         app_id, title = toplevel(self.state["wayland"], self.obs)
         chain = ancestry(self.obs)
-        if any(name.startswith("python") for name in chain):
-            raise Failed("OBS, pid %d, was started by the probe: %s" % (self.obs, " < ".join(chain)))
+        names = [name for _, name in chain]
+        if os.getpid() in [pid for pid, _ in chain]:
+            raise Failed("OBS, pid %d, was started by the probe: %s" % (self.obs, " < ".join(names)))
         return "OBS pid %d, toplevel %s \"%s\", started by %s" % (
-            self.obs, app_id, title, " < ".join(chain[1:6]))
+            self.obs, app_id, title, " < ".join(names[1:6]))
 
     def row_setup(self):
         """Through OBS's WebSocket server: its version, the canvas at the
