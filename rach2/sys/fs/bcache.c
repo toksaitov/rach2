@@ -902,6 +902,9 @@ static int device_read(block_device_t *dev, uint64_t lba, uint32_t sectors, void
  * the only direction there is, since the chain of backing devices has no
  * cycle in it, so the same argument holds across devices as within one. And
  * no caller holds more than `BCACHE_HOLD_MAX` buffers at once.
+ *
+ * Before a panic the record names the two blocks, and each device by its
+ * size in sectors and its depth in the chain (`block_depth`).
  */
 static void check_hold_rules(block_device_t *dev, uint64_t blk)
 {
@@ -916,11 +919,21 @@ static void check_hold_rules(block_device_t *dev, uint64_t blk)
         held++;
         if (b->dev != dev) {
             if (!block_is_below(dev, b->dev)) {
+                klog(KLOG_CRIT, "bcache",
+                     "hold rule: block %lu of %lu sectors at depth %d taken, block %lu of %lu "
+                     "sectors at depth %d held",
+                     (unsigned long)blk, (unsigned long)dev->sector_count, block_depth(dev),
+                     (unsigned long)b->blk, (unsigned long)b->dev->sector_count,
+                     block_depth(b->dev));
                 k_panic("bcache: hold rule: a block on a device that is not under the ones held");
             }
             continue;
         }
         if (b->blk >= blk) {
+            klog(KLOG_CRIT, "bcache",
+                 "hold rule: block %lu taken, block %lu held, of %lu sectors at depth %d",
+                 (unsigned long)blk, (unsigned long)b->blk, (unsigned long)dev->sector_count,
+                 block_depth(dev));
             k_panic("bcache: hold rule: a block taken that is not above every held block");
         }
     }
