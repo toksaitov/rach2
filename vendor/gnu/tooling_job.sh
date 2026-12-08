@@ -6,7 +6,8 @@
 # The job runner of `etude provision tooling` (tools/etude/tooling/runner.sh)
 # runs it as root in the job's working directory, which holds two inputs:
 # tree.tar.gz, the tree the host staged, and job.env, the shell assignments of
-# RACH2_ARCH, GNU_AGENTS, GNU_LINK, GNU_I386, RACH2_PATH_MAP, MUSL_CRYPT_SRC,
+# RACH2_ARCH, GNU_AGENTS, GNU_LINK, GNU_I386, GNU_DESKTOPS, GNU_APPS,
+# GNU_DESKTOP_DEFAULT, GNU_DESKTOP_AUTOSTART, RACH2_PATH_MAP, MUSL_CRYPT_SRC,
 # IMAGE (the image's file name), SIZE (its size in MiB), JOBS (make's jobs),
 # DRY_RUN and IMAGE_TIME, the host's commit date, which the staged tree, not
 # a checkout, does not have and mkext2.sh gives the image's nodes.
@@ -164,9 +165,13 @@ build_layer()
     fi
     [ "${GNU_I386:-}" != 1 ] || set -- "$@" gnu-i386
     [ "$RACH2_ARCH" != x86_64 ] || set -- "$@" gnu-kvm
+    # The apps layer's packages, and the desktops closure that has their
+    # Debian lists.
+    [ -z "${GNU_DESKTOPS:-}" ] || set -- "$@" gnu-desktops
+    [ -z "${GNU_APPS:-}" ] || set -- "$@" gnu-apps
     # shellcheck disable=SC2086 # DRY_RUN is empty or -n
     exec make --no-print-directory -j"$JOBS" $DRY_RUN ARCH="$RACH2_ARCH" GNU_AGENTS="$GNU_AGENTS" \
-        DRY_RUN="$DRY_RUN" GNU_LINK="$GNU_LINK" \
+        GNU_APPS="${GNU_APPS:-}" DRY_RUN="$DRY_RUN" GNU_LINK="$GNU_LINK" \
         gnu-ports gnu-native gnu-gdb gnu-js gnu-desktop gnu-proton gnu-webgl gnu-venus gnu-va gnu-games gnu-agents "$@"
 }
 
@@ -200,7 +205,9 @@ build_image()
         exit 1
     [ -z "$RACH2_PATH_MAP" ] || export RACH2_PATH_MAP
     RACH2_ARCH=$RACH2_ARCH GNU_AGENTS="$GNU_AGENTS" GNU_TEST_PRODUCTS=${GNU_TEST_PRODUCTS:-} \
-        GNU_I386=${GNU_I386:-} SOURCE_DATE_EPOCH=${IMAGE_TIME:-1} exec sh tools/image/mkext2.sh \
+        GNU_I386=${GNU_I386:-} GNU_DESKTOPS=${GNU_DESKTOPS:-} GNU_APPS="${GNU_APPS:-}" \
+        GNU_DESKTOP_DEFAULT=${GNU_DESKTOP_DEFAULT:-} GNU_DESKTOP_AUTOSTART=${GNU_DESKTOP_AUTOSTART:-} \
+        SOURCE_DATE_EPOCH=${IMAGE_TIME:-1} exec sh tools/image/mkext2.sh \
         --overlay vendor/gnu/install_root.sh "${MANIFEST:-krffs/manifests/os-real-gnu.manifest}" "$MNT/out/$IMAGE" "$SIZE"
 }
 
@@ -240,7 +247,7 @@ fi
 swapon $SWAP || fail 'the swap file cannot be taken'
 LOG=$MNT/log/$(date -u +%Y%m%dT%H%M%SZ)-$RACH2_ARCH.log
 find $MNT/log -name "*.log" | sort -r | tail -n +20 | xargs rm -f
-echo "gnu: job: $RACH2_ARCH, agents: ${GNU_AGENTS:-none}, link: ${GNU_LINK:-shared}, jobs: $JOBS${DRY_RUN:+, dry run}" |
+echo "gnu: job: $RACH2_ARCH, agents: ${GNU_AGENTS:-none}, apps: ${GNU_APPS:-none}, link: ${GNU_LINK:-shared}, jobs: $JOBS${DRY_RUN:+, dry run}" |
     tee "$LOG" | sed -u 's/^/gnu-vm: /' > "$CHAN"
 
 status=0
