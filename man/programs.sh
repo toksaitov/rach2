@@ -592,7 +592,7 @@ function row(   i) {
         print "### The " LAYER " layer"
         print ""
         if (LAYER == "apps") {
-            print "The [apps layer](../vendor/gnu/apps/Readme.md) installs desktop applications from their vendors in the x86-64 root when the build names them in `GNU_APPS`. Each recipe gives the version and license."
+            print "The [apps layer](../vendor/gnu/apps/Readme.md) installs desktop applications in the x86-64 root when the build names them in `GNU_APPS`: a vendor'"'"'s own build, which its recipe fetches and stages, or Debian'"'"'s packages of a program, which its recipe names and the desktops closure installs. Each recipe gives the version and license."
         } else {
             print "The [agents layer](../vendor/gnu/agents/Readme.md) installs vendors'"'"' published builds in the x86-64 root when the build names them in `GNU_AGENTS`. Each package is a recipe of [`vendor/gnu/agents/packages/`](../vendor/gnu/agents/packages), with the version it pins, its vendor'"'"'s license and what it is: the first sentence of its comment, up to a semicolon."
         }
