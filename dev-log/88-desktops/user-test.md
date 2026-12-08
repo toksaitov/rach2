@@ -1,0 +1,175 @@
+# 88 desktops, 89 camera, 90 Zoom, 91 OBS: the user test
+
+The plan of the user test of the stack on `milestone/88-desktops`, as `AGENTS.md`'s Testing section asks before the review that ends a stack. Two loops that wrote none of the stack's features do it at the branch's head once every task is merged and the checkpoints have passed: a team loop in QEMU on WSL (#5955) and a loop of the owner's on a Lenovo trial boot (#5956). Each half takes an hour at most.
+
+The test asks one thing of each feature: would the owner, meeting it for the first time, find the thing asked for, starting the way a user expects, working, and looking correct, reliable, safe and decently fast? A corner case no user would see is left to the review. The suites and the native cases already judge the figures; this test judges what a person sees.
+
+## The owner's requests
+
+Each scenario below answers one or more of these, quoted from the plans.
+
+* R1, the desktop, 2026-12-08: "Next, we have Crysis, some other games, Firefox, Chromium, probably some other ported desktop apps. Starting them currently is a pain in the pooper as we only have the terminal interface. It is time to port some lightweight desktop environments with a Window Manager."
+* R2, several desktops: "devise a plan for all that, but in such a way that later we may port, integrate, and switch between multiple DEs."
+* R3, the boot: "Boot into Desktop, but through grub, we should be able to boot into just console".
+* R4, the menu: "make, menu entries, so default is Desktop, but there are options of no desktop in addition, to the old recovery option or options".
+* R5, Zoom: "I need Zoom from Linux ported without modifications (only os can be adjusted to make it work). I especially need accelerated screen sharing to work, the camera, and the microphone."
+* R6, the share's scope: "always share whole desktop even on other oses".
+* R7, the test meeting: Zoom may join `https://zoom.us/test` without an account, "QEMU and the Lenovo", and nothing more: no sign-in, no account, no credential, no other meeting.
+* R8, OBS, 2026-12-08: "I also want OBS to record screen as part of this milestone. [...] For open source OBS, I really want hardware accelerated video encoding if our Lenovo's GPU can do that."
+
+## How the test is done
+
+### QEMU on WSL (#5955)
+
+* The machine: the `zoom` suite's root at the head, `GNU_APPS=all`, under KVM, with four virtual CPUs, `virtio-vga-gl` with virgl, HD Audio, `qemu-xhci` with the suites' emulated camera (`tests/fixtures/uvcredir/`, attached by `usb-redir` as the `camera` suite attaches it) and user networking that reaches zoom.us. The kernel's line carries `rach2.audio.loopback`, so that a sound the desktop plays reaches the microphone's input, as the `zoom` suite's meeting does.
+* For U1 alone, a GRUB disk of the same root, made by `tools/image/mkdisk_grub.sh` with `RACH2_DISK_EXT2_IMAGE` naming the suite's ext2 image, booted with no `-kernel`, so that GRUB's own menu shows.
+* Keyboard and pointer through QMP's `input-send-event`, which goes through the machine's emulated keyboard and USB tablet as a person's keys and mouse do and reaches GRUB, the console and the desktop alike. The screen through QMP's `screendump`, which shows what a monitor would. Inside the session, `tests/graphics/zoom.py`'s keyboard, wlr-virtual-pointer and wlr-screencopy serve where QMP cannot, and the round's comment says where they were used.
+* The desktop user's home starts as a new one has it: no `~/.config/xdg-desktop-portal-wlr/config` left by a suite, so that the portal asks the person which output to share, as the installed system does.
+
+### The Lenovo (#5956)
+
+* The trial boot of the head, which the checkpoints' Lenovo slice uses first; the user test runs after it in the same boot. The slice's boot line carries `rach2.desktop=console`, so the desktop is started with `desktopctl start` once the slice is done; that is what the supervisor does at a boot without the word. The trial root stays under `/data/trial/`, and the `bootctl` lines that arm it for the owner, without `rach2.desktop=console`, go in the round's comment, so that the owner's own boot starts the desktop.
+* Announced on #5956 ten minutes before it starts, since it takes the screen, plays sound and turns on the camera and the microphone beside the owner. The volume stays at `mixer vol 1`.
+* Keys by `tests/native/deskprobe.py keys` on the keyboard's event device, the pointer by wlr-virtual-pointer as `tests/graphics/zoom.py` drives it, the screen by wlr-screencopy. The console's screen cannot be copied that way, so U2's evidence there is `tests/graphics/bootscreen.sh -l`'s output.
+* The same fresh portal setting as in QEMU.
+
+### Pictures
+
+* One picture at least for each scenario and half, named `build/user-test/ROUND/HALF/ID-what.png` (`HALF` is `qemu` or `lenovo`), never in the repository. Each holds the moment the "sees" line describes.
+* A picture that shows the Lenovo camera's view (U8, U10, U11 on the Lenovo) stays under `build/` and is marked so in the round's comment; the chat sends the owner the others.
+
+### What counts as a fault
+
+* A fault is what the owner would see as wrong: a feature that is missing, starts in a way a user would not expect, does not work, looks broken (garbage, a black or frozen picture, a window off the screen, text that cannot be read), loses the user's data or settings, captures the screen, camera or microphone without the user's choice, or is so slow that a user would think it failed: no window and no sign of progress 30 s after a start, or input that visibly lags the keys.
+* A slow start that ends well is recorded with its time, not filed. Each scenario writes down the time a user waits where it says so.
+* Each fault becomes a card at once, as the half's issue says, and the test goes on to the end.
+
+## Scenarios
+
+`Q` runs in QEMU, `L` on the Lenovo. The minutes are each half's budget.
+
+| ID | Scenario | Requests | Q min | L min |
+|---|---|---|---|---|
+| U1 | The boot menu and the default boot | R3, R4, R1 | 6 | 3 |
+| U2 | The entry with no desktop | R3, R4 | 3 | 2 |
+| U3 | Xfce: panel, menu, windows | R1 | 7 | 6 |
+| U4 | Logging out and back in | R1 | 3 | 2 |
+| U5 | Switching desktops | R2 | 8 | 6 |
+| U6 | The browsers | R1 | 4 | 4 |
+| U7 | The games | R1 | 4 | 8 |
+| U8 | The camera in an application | R5 | 3 | 3 |
+| U9 | Zoom: start, settings, camera, microphone | R5 | 6 | 6 |
+| U10 | Zoom: the test meeting and the share | R5, R6, R7 | 8 | 8 |
+| U11 | OBS: recording the screen with sound | R8 | 8 | 12 |
+| | Total | | 60 | 60 |
+
+### U1: the boot menu and the default boot
+
+Q, on the GRUB disk; L, from `desktopctl start`, since the trial boot's line chooses the console.
+
+* Steps, Q: boot the disk and stop GRUB's countdown with a key. Read the menu. Then let the default entry, "Start Rach2", boot, touching nothing.
+* Sees, Q: the menu holds "Start Rach2", "Start Rach2 with the previous kernel", the recovery entry, "Start Rach2 in text mode" and "Start Rach2 with no desktop", in that order, the old entries where they were. The default boot goes from GRUB to Xfce's panel and desktop with no login prompt and no console text left on the screen, as the user `desktop`.
+* Steps, L: after the checkpoints' slice, `desktopctl start` as root over SSH.
+* Sees, L: Xfce on the panel's native mode, 1366x768, sharp, the panel at the screen's edge, the keyboard and the touchpad answering.
+* Time: GRUB's choice to the panel drawn (Q), and `desktopctl start` to the panel drawn (both halves).
+* Pictures: the menu (Q); the desktop as it first appears (both).
+
+### U2: the entry with no desktop
+
+Q, on the GRUB disk; L, after U11, by `desktopctl stop`, as the boot's own word already proves the entry.
+
+* Steps, Q: reboot, choose "Start Rach2 with no desktop" with the arrow keys and Enter, log in at the console as root, run `desktopctl current`, then `desktopctl start`.
+* Sees: the console's login on the screen, lit, and the keyboard typing into it; no desktop starts by itself; `desktopctl current` names the chosen desktop and no running session; `desktopctl start` brings Xfce up on request. Back to the default entry at the next reboot, which starts the desktop again (Q).
+* Pictures: the console's login (Q); on L the output of `bootscreen.sh -l` after the stop.
+
+### U3: Xfce: panel, menu, windows
+
+Q and L.
+
+* Steps: press the Super key, which opens the Whisker menu; browse its categories with the pointer; type `term` and press Enter to start the terminal. Start the file manager and the text editor from the menu by pointer alone. Move a window by its title bar, resize it by its corner, maximize and restore it, minimize it and bring it back from the panel's window buttons, close it by its close button. Type a line in the editor, save it to `~/user-test.txt`, open the file from the file manager. Turn the volume with the panel's sound icon.
+* Sees: the menu lists the programs the root has, the browsers, the games, Zoom and OBS among them, each with a readable name and an icon; windows draw with title bars and borders, follow the pointer without visible lag and redraw cleanly; the panel shows each open window; the saved file opens with its line.
+* Time: menu to window, for the terminal and the file manager.
+* Pictures: the open menu; three windows on the desktop at once.
+
+### U4: logging out and back in
+
+Q and L.
+
+* Steps: Whisker menu, Log Out, confirm. At the console's login, log in as root and run `desktopctl start`. Reopen the editor.
+* Sees: the session ends cleanly to the console's login, lit and taking keys, with no hang; the new session comes up as it did; `~/user-test.txt` is still there and Xfce's settings are as the user left them.
+* Pictures: the console after the logout; the desktop after the return.
+
+### U5: switching desktops
+
+Q and L.
+
+* Steps: in Xfce's terminal, `desktopctl list`, then `desktopctl switch sway`. In Sway, Super+Enter for its terminal, Super+d for the menu of programs, type `fire` and start Firefox, Super+Shift+q to close it. `desktopctl switch kiosk`. From the console over SSH (L) or the serial console (Q), as the kiosk has no terminal, `desktopctl switch sway`, `desktopctl enable` and reboot (Q) or `desktopctl stop` and `desktopctl start` (L, which must not reboot the trial). Then `desktopctl switch xfce` from Sway's terminal.
+* Sees: the list names `xfce`, `sway` and `kiosk` with readable names; each switch prints `accepted` and the new desktop draws within seconds, with no frozen frame of the old one and no console text in between; Sway's menu lists the same programs by their names, not the commands of the path; the kiosk shows its one surface and nothing a user could break out of; the choice of Sway holds over the reboot (Q) or the restart (L); the switch back brings Xfce back as the user left it.
+* Time: `switch` to the new desktop drawn, each time.
+* Pictures: Sway with its menu open; the kiosk; Xfce after the return.
+
+### U6: the browsers
+
+Q and L, in Xfce.
+
+* Steps: start Firefox ESR from the menu, type a site's address, follow a link, scroll, type into a search field. Close it and do the same in Chromium.
+* Sees: each window opens at a usable size, the page draws correctly, scrolls smoothly and takes typed text; the browser closes without a crash report.
+* Time: menu to the first page.
+* Pictures: one page in each browser.
+
+### U7: the games
+
+Q: SuperTuxKart and 0 A.D. L: those and Crysis.
+
+* Steps: start each game from the menu, reach its main menu, start a game (a single race; a skirmish; Crysis's first level from the saved game or a new one), play for half a minute by keyboard and pointer, quit by the game's own menu.
+* Sees: each starts full screen or in a window as it chooses, draws correctly, plays at a rate a player accepts (on L, Crysis as its native case measured it), its sound plays at `mixer vol 1` (L), and quitting returns to the desktop intact. In QEMU, Crysis's entry is there; with no copy installed, what it shows is recorded, and a hang or a session lost is a fault.
+* Time: menu to the game's main menu.
+* Pictures: each game in play.
+
+### U8: the camera in an application
+
+Q, the emulated camera; L, the EasyCamera.
+
+* Steps: start OBS from the menu; in Sources, add "Video Capture Device (V4L2)", choose the camera by its name in the list, keep the default format. Remove the source.
+* Sees: the camera is listed by a readable name, not only a device path; its picture shows in OBS's preview and moves (in QEMU, the counter blocks changing; on the Lenovo, the room); removing the source turns the camera off (on the Lenovo, its light).
+* Pictures: OBS's preview with the camera (on L, kept under `build/` only).
+
+### U9: Zoom: start, settings, camera, microphone
+
+Q and L, in Xfce.
+
+* Steps: start Zoom from the menu by typing `zoom`. In the sign-in window press Settings, without signing in. Open Video: see the camera's preview. Open Audio: test the speaker, test the microphone while a sound plays (in Q, a tone with `paplay` from the terminal, which the loopback carries to the input; on L, speech in the room). Change one setting, close Zoom, start it again.
+* Sees: Zoom's window opens with its sign-in screen and readable text; Settings opens without an account; the preview shows the camera's frames, moving; the input level moves with the sound; the changed setting is kept.
+* Time: menu to Zoom's window.
+* Pictures: the sign-in window; Settings' Video page; Settings' Audio page with the level moving.
+
+### U10: Zoom: the test meeting and the share
+
+Q and L, in Xfce. Only `https://zoom.us/test`, without an account; no sign-in, no other meeting, no credential.
+
+* Steps: open `https://zoom.us/test` in Firefox, press Join, let the browser hand the link to Zoom, enter the name `Rach2 Test`, accept the terms the join shows, join with computer audio. Read that the meeting holds one participant, the test client itself, before turning on video, as 88-9c did; leave at once if it holds anyone else. Turn on video, speak or play the tone, then Share Screen, choose the whole screen, pick the output when the portal asks, and move a window while sharing. Stop sharing, leave the meeting, quit Zoom.
+* Sees: the browser opens Zoom without a manual step a user would not know; the self-view shows the camera, moving; the microphone's indicator moves; the share offers the whole screen, the portal asks which output before anything is captured, the share runs with its green frame or toolbar, and Zoom's statistics show a frame rate and the screen's resolution; stopping and leaving end cleanly, and the camera turns off.
+* Records: the share's frame rate and resolution from Zoom's statistics.
+* Pictures: the self-view; the share's chooser; the share running with its statistics (on L, those showing the camera stay under `build/`).
+
+### U11: OBS: recording the screen with sound
+
+Q in Xfce, and once in Sway; L in Xfce.
+
+* Steps: start OBS from the menu; in Sources, add "Screen Capture (PipeWire)", pick the output when the portal asks; check that Desktop Audio moves while a sound plays (the tone with `paplay` in Q; a short sound at `mixer vol 1` on L). On L, before recording, open Settings, Output, Advanced, Recording, and choose the encoder "FFmpeg VAAPI H.264"; open View, Stats. Press Start Recording, move a window and play the sound for 30 s, press Stop Recording. Open the recording from the file manager with a program the root offers for it, Firefox or Chromium if nothing else, and play it.
+* Sees: the portal asks before capturing; OBS's preview shows the desktop, live; the recording plays back with the moving window and the sound; on L the encoder list offers "FFmpeg VAAPI H.264" and the stats show at most 1% of frames skipped for encoding lag, with OBS's CPU use low, as under Linux (29% of one thread). If nothing in the root plays the recording, that is a fault: the owner's goal is a file that plays back.
+* Records: the encoder, the frames skipped and OBS's CPU from the stats (L); the file's size and length.
+* Pictures: OBS recording, with its preview; the stats (L); the recording playing.
+
+## For the owner
+
+After the test passes, the chat sends the owner the pictures and these four to try, in QEMU or on the Lenovo:
+
+* Boot the default entry and start Firefox and a game from the Xfce menu (U1, U3, U6, U7).
+* Switch to Sway and back with `desktopctl switch sway` and `desktopctl switch xfce` (U5).
+* Open Zoom's Settings and see the camera and the microphone, then join `https://zoom.us/test` and share the whole screen (U9, U10).
+* Record the screen with OBS on the GPU encoder and play the file back (U11).
+
+## Rounds
+
+Each half's issue records each round: the scenarios that passed and failed, the fault cards, the pictures' paths and how the owner starts the tested build. A later round does again only what failed.
