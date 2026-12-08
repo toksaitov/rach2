@@ -4,7 +4,7 @@ The GNU root offers Xfce 4.20 on the labwc Wayland compositor as the `xfce` sess
 
 ## Use
 
-`desktopctl switch xfce` starts Xfce and saves the choice for the next boot. Press and release the left Super key or click the Whisker Menu on the panel to find Foot, the Xfce terminal, the file manager, the browsers and the installed games. Super+Enter opens the Xfce terminal. The menu's favorites Web Browser, File Manager and Terminal Emulator, and the dock's launchers of the same, start Firefox ESR, Thunar and the Xfce terminal; the Default Applications settings choose others.
+`desktopctl switch xfce` starts Xfce and saves the choice for the next boot. Press and release the left Super key or click the Whisker Menu on the panel to find Foot, the Xfce terminal, the file manager, the browsers, the mpv video player and the installed games. A double click on a video or sound file in the file manager plays it in mpv. Super+Enter opens the Xfce terminal. The menu's favorites Web Browser, File Manager and Terminal Emulator, and the dock's launchers of the same, start Firefox ESR, Thunar and the Xfce terminal; the Default Applications settings choose others.
 
 When a program asks to share the screen, select an output with the on-screen chooser. Esc cancels the choice.
 
