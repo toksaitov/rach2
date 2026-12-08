@@ -10,17 +10,19 @@
  * Start gives and the connection that OpenPipeWireRemote gives, and connects
  * an input stream to that node on that connection. The stream offers every
  * 8-bit RGB format both as DMA-BUF, with the modifiers that EGL reports for
- * the render node RENDER_NODE (the first /dev/dri/renderD* that opens), the
- * implicit modifier and, where EGL reports none, LINEAR, and in memory; with
- * -m, or when EGL cannot import
- * DMA-BUFs there, in memory alone. It reads each buffer as PipeWire delivers
- * it, before any conversion: a DMA-BUF through an EGL image, sampled by
- * OpenGL ES into a small framebuffer, a memory buffer directly. After FRAMES
- * frames (60) it closes the session and prints the result. Its lines:
+ * the render node RENDER_NODE (the first /dev/dri/renderD* that opens) and
+ * the implicit modifier, and in memory. A format for which EGL reports no
+ * modifier, as on virgl, is offered in memory alone; so is every format with
+ * -m, or when EGL cannot import DMA-BUFs there. It reads each buffer as
+ * PipeWire delivers it, before any conversion: a DMA-BUF through an EGL
+ * image, sampled by OpenGL ES into a small framebuffer, a memory buffer
+ * directly. After FRAMES frames (60) it closes the session and prints the
+ * result. Its lines:
  *
  *   consumer: portal: ScreenCast version V
  *   consumer: portal: stream node N size WxH
- *   consumer: offer: FORMAT dmabuf modifiers N | memory
+ *   consumer: offer: FORMAT dmabuf modifiers N | FORMAT dmabuf none
+ *   consumer: offer: memory
  *   consumer: format: FORMAT WxH modifier 0xMOD [unfixed of N] | none
  *   consumer: buffers: dmabuf | memory
  *   consumer: frame I: type TYPE, step S | none, votes V, others O
@@ -104,8 +106,7 @@ static struct {
     unsigned gw, gh; /* the sample grid's size */
     uint8_t *samples;
     uint64_t modifiers[NFORMATS][MAX_MODIFIERS];
-    int nmodifiers[NFORMATS]; /* -1 when the format is not importable */
-    int implicit[NFORMATS];   /* the driver lists no explicit modifier */
+    int nmodifiers[NFORMATS]; /* -1: not importable; -2: no explicit modifier */
 } egl;
 
 /* One PipeWire buffer's EGL image, made at its first frame. */
@@ -296,15 +297,13 @@ static const char *egl_modifiers(void)
             if (!external[j])
                 egl.modifiers[f][egl.nmodifiers[f]++] = mods[j];
         /*
-         * A driver that lists no modifier imports only with the implicit
-         * one, but portal-wlr names the buffer it allocates for the implicit
-         * modifier by what gbm_bo_get_modifier says, LINEAR on virgl, and
-         * then insists on it; so LINEAR is offered too, and imported as the
-         * implicit modifier.
+         * A driver that lists no modifier gets no DMA-BUF offer: portal-wlr
+         * 0.7.1 cannot allocate one for it (dev-log/88-desktops/upstream.md).
          */
-        egl.implicit[f] = egl.nmodifiers[f] == 0;
-        if (egl.implicit[f])
-            egl.modifiers[f][egl.nmodifiers[f]++] = MOD_LINEAR;
+        if (egl.nmodifiers[f] == 0) {
+            egl.nmodifiers[f] = -2;
+            continue;
+        }
         egl.modifiers[f][egl.nmodifiers[f]++] = MOD_INVALID;
     }
     return NULL;
@@ -411,8 +410,7 @@ static int egl_read(struct pw_buffer *b)
         attr[k++] = (EGLint)d->chunk->offset;
         attr[k++] = EGL_DMA_BUF_PLANE0_PITCH_EXT;
         attr[k++] = (EGLint)d->chunk->stride;
-        if (c.info.modifier != MOD_INVALID &&
-            !(c.info.modifier == MOD_LINEAR && egl.implicit[c.format - formats])) {
+        if (c.info.modifier != MOD_INVALID) {
             attr[k++] = EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT;
             attr[k++] = (EGLint)(c.info.modifier & 0xffffffffu);
             attr[k++] = EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT;
@@ -903,6 +901,8 @@ int main(int argc, char **argv)
         }
     }
     for (f = 0; !c.memory_only && !why && f < NFORMATS; f++) {
+        if (egl.nmodifiers[f] == -2)
+            printf("consumer: offer: %s dmabuf none\n", formats[f].name);
         if (egl.nmodifiers[f] < 0)
             continue;
         params[n++] = build_format(&b, f, 1);
