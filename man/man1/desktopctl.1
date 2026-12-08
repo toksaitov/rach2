@@ -1,0 +1,131 @@
+.Dd December 8, 2026
+.Dt DESKTOPCTL 1
+.Os
+.Sh NAME
+.Nm desktopctl
+.Nd list, choose and switch the desktop sessions
+.Sh SYNOPSIS
+.Nm
+.Cm list
+.Nm
+.Cm current
+.Nm
+.Cm switch | choose
+.Ar NAME
+.Nm
+.Cm start | stop | enable | disable
+.Nm
+.Cm weston-args
+.Op Ar ARG ...
+.Nm
+.Cm wait
+.Ar GENERATION
+.Sh DESCRIPTION
+.Nm
+controls the desktop's supervisor,
+.Pa /usr/libexec/rach2-desktop ,
+through its control socket, as
+.Xr desktop 7
+says.
+Root and the members of group desktop, uid 1001 among them, may use it.
+.Pp
+A request prints the supervisor's answer,
+.Ql accepted GENERATION
+or
+.Ql refused REASON ,
+and only then acknowledges it, on which the supervisor acts, so that a
+switch run from a terminal of the session it ends has printed its answer
+first.
+The requests:
+.Bl -tag -width weston-args
+.It Cm switch Ar NAME
+Save NAME as the chosen session, end the running session and start NAME,
+whose generation the answer gives.
+.It Cm choose Ar NAME
+Run NAME in place of the saved choice at each start until the next stop,
+leaving the saved choice and the running session as they are.
+.It Cm start
+End the running session, if any, and start the chosen one, as SIGHUP to
+the supervisor does.
+.It Cm stop
+End the running session and start none, as SIGUSR2 does; this clears
+what
+.Cm choose
+and
+.Cm weston-args
+set.
+.It Cm enable
+Have each boot start the chosen session.
+.It Cm disable
+Have no boot start a session, so that the console keeps the screen.
+.It Cm weston-args Op Ar ARG ...
+Root's alone, for tests: give the kiosk's Weston the arguments ARG, which
+hold no blank, after its own, at each start until the next stop; with
+none, give none.
+.El
+.Pp
+.Cm switch ,
+.Cm start
+and
+.Cm stop
+reserve a generation each, and the later one acknowledged wins; the
+others answer with the last generation reserved.
+.Pp
+.Cm list
+prints each offered session's name, its session entry and the entry's
+.Ql Name ,
+separated by tabs.
+.Cm current
+prints the supervisor's state: the chosen session,
+.Ql choice ;
+.Ql override ,
+what
+.Cm choose
+named or
+.Ql - ;
+.Ql autostart ,
+.Ql 0
+or
+.Ql 1 ;
+the running
+.Ql session ,
+or
+.Ql none ,
+with its
+.Ql generation ,
+.Ql state
+and compositor's
+.Ql pid ;
+and its
+.Ql display ,
+each a line of a key and a value.
+.Cm wait
+returns once generation GENERATION serves, printing
+.Ql serving NAME PID ,
+and fails once it has ended or been superseded, printing that state; it
+sets no time limit of its own.
+.Sh FILES
+.Bl -tag -width /run/rach2-desktop/generations/N
+.It Pa /run/rach2-desktop/control
+The supervisor's control socket.
+.It Pa /run/rach2-desktop/current
+The supervisor's state.
+.It Pa /run/rach2-desktop/generations/N
+Generation N's state.
+.El
+.Sh EXIT STATUS
+0 when the request was accepted, the listing printed or the generation
+serves; 1 when the request was refused, the supervisor could not be
+reached, or the generation has ended or been superseded; 2 for a wrong
+usage.
+.Sh EXAMPLES
+Switch to Sway from a terminal of the running session, and wait from
+another for Sway to serve:
+.Bd -literal -offset indent
+$ desktopctl switch sway
+accepted 7
+$ desktopctl wait 7
+serving sway 1432
+.Ed
+.Sh SEE ALSO
+.Xr desktop 7
