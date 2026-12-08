@@ -152,6 +152,15 @@ Q and L, in Xfce. Only `https://zoom.us/test`, without an account; no sign-in, n
 * Records: the share's frame rate and resolution from Zoom's statistics.
 * Pictures: the self-view; the share's chooser; the share running with its statistics (on L, those showing the camera stay under `build/`).
 
+Round 1, QEMU (#5955), on the 2D `virtio-vga`, since a click in Zoom's settings stops QEMU on the virgl display over d3d12 (`dev-log/90-zoom/90-2.md`):
+
+* The test meeting: Firefox handed the link to Zoom by its "Open Link" prompt naming Zoom Workplace, Zoom asked for the name, and the meeting held one participant before any video. The self-view showed the emulated camera, "UVC Camera (1209:0001)", and Zoom's speaker and microphone tests ended with "Your device is working properly!". Share was refused by the meeting: "Sharing is not turned on. The host isn't allowing sharing for this meeting."
+* The share, in the owner's classroom, on the owner's permission of 03:30:07 UTC+6: notice at 03:52:37, joined at 03:55:54 as `Rach2 QEMU`, with no account, through the desktop's `zoommtg:` handler. No waiting room; two participants, the guest and the host; camera off and microphone muted by Zoom's join settings. Share offered the whole screen as "Use system desktop capture", and the portal's chooser, slurp, asked for the output before anything was captured. Zoom's statistics, Screen sharing, sent: 1280x800, 25 frames a second, latency 179 ms, jitter 2 ms, packet loss 0.0%; overall, Zoom at 14% CPU of 4 cores and 573 kb/s sent. portal-wlr could not allocate a DMA-BUF on the 2D display and served shared memory, `buffer_type: 0`. The share ran 65 s, and Leave ended the meeting 167 s after the join.
+* The owner watched as the room's host: "There were a few vertical lines slightly darker on the left. Looks like compressions artefacts. Not sure though." Later: "During dark screens, the left side had two vertical lines, slightly darker than the background."
+* The sender's side of those lines, on the same display: a full-screen page of grey (32, 32, 32) in Firefox's kiosk mode, with a ScreenCast of the output running, gave its consumer, GStreamer's `pipewiresrc` on the portal's PipeWire connection, RGBx frames of 1280x800 with a stride of 5120 bytes, 1280 pixels of 4 bytes. In each frame read, every column from 0 to 1279 below the panel read 32, the pointer's columns apart; so did QMP's screen dump of the same picture, taken before the cast and while it ran. The lines are not in the frames the portal gives; the Lenovo's share in hardware will show whether they come from Zoom's path.
+* Clicks: the clicks of U9 and U10 were taken at once, the driver's pointer arriving from 6 px off, except one press of Test microphone that came 3 s after another press of the same toggle; the next single press started the test. Three clicks whose pointer jumped onto the button with no motion before the press, Settings in Zoom's home window and then Audio and Video in Settings, were also taken at once, through QEMU's USB tablet.
+* Not of the share: Zoom's floating share toolbar stays under a window raised over it, and Alt+Q in Zoom's home window does not reach the meeting.
+
 ### U11: OBS: recording the screen with sound
 
 Q in Xfce, and once in Sway; L in Xfce.
@@ -177,3 +186,23 @@ On 9 December, between 03:14 and 03:24 (UTC+6), the owner watched the Lenovo's s
 ## Rounds
 
 Each half's issue records each round: the scenarios that passed and failed, the fault cards, the pictures' paths and how the owner starts the tested build. A later round does again only what failed.
+
+### Round 1, QEMU (#5955)
+
+At `milestone/88-desktops` bc480b192, the zoom suite's root with `GNU_APPS=all`, under KVM with four CPUs, 6 GiB and `rach2.root=ext2 rach2.audio.loopback`. U1 and U2 ran on its GRUB disk with the 2D `virtio-vga` and no camera; U9 and U10 on the 2D `virtio-vga` with the emulated camera; U3 to U8 and U11 on `virtio-vga-gl` with virgl over llvmpipe and the camera. Keys and pointer went through QMP throughout; on the virgl boot, where QMP's screen dump has no surface, pictures came from `zoom.py`'s wlr-screencopy. Eight fault cards, all merged by the round's end.
+
+| ID | Result | Cards | Measured |
+|---|---|---|---|
+| U1 | pass | | the five entries in the plan's order; GRUB's choice to Xfce drawn 5.7 s, as `desktop`, no login prompt left |
+| U2 | fail | #5967 | the console's login lit and typing; `desktopctl current` gave `choice xfce`, `session none`; `desktopctl start` to Xfce drawn 0.7 s; the next default boot drew Xfce 4.7 s after GRUB's choice |
+| U3 | fail | #5960, #5962, #5963 | menu click to window: terminal 0.16 s, Thunar 0.35 s, Mousepad 0.42 s; move, resize, maximize, minimize, close, save and reopen worked |
+| U4 | pass | | logout to the console 0.2 s; `desktopctl start` brought Xfce back with the file and settings kept |
+| U5 | fail | #5968 | to the new desktop's first frame: Xfce to Sway 0.96 s, the kiosk to Sway 1.42 s, Sway to Xfce 0.94 s; Sway held over a reboot; the kiosk is black, Weston's kiosk shell with no program started into it |
+| U6 | pass | | menu to window: Firefox 1.29 s, Chromium 1.48 s; address, link, scroll and search worked in both |
+| U7 | fail | #5964 | SuperTuxKart's window 0.29 s after the menu, a race played; 0 A.D. full screen in 0.93 s, a skirmish played; both quit to an intact desktop; Crysis's entry, with no copy installed, opens nothing and leaves the desktop intact |
+| U8 | fail | #5965 | OBS aborted adding the V4L2 source and opening its properties |
+| U9 | pass | #5960 | Zoom's window 2.5 s after the menu; Settings without an account; the camera's preview; the speaker test; the microphone's level moved with a speech-like signal, a steady tone being removed by Zoom's noise suppression; the join settings kept over a restart |
+| U10 | pass | | under U10 above |
+| U11 | fail | #5966 | the portal asked first; the preview live; Desktop Audio moved; a recording of 66.6 s: 22.1 MB, 1998 frames at 30 a second, 3 lagged in rendering (0.1%); Chromium played it with its sound when chosen by hand; in Sway OBS restored the capture by the portal's token from the Xfce session |
+
+The cards: #5960, stale frames and black blocks on the 2D display until the pointer moves; #5962, four Whisker menu categories with a missing-image icon; #5963, the terminal and browser launchers asking for a preferred application; #5964, the panel's buttons over a full-screen game; #5965, OBS's double free on the V4L2 device list; #5966, no program for a recording's double click; #5967, init's "cannot remove" errors and the last boot's `/var/run` trees at every boot after the first; #5968, the text console between two desktops for 0.26 to 0.34 s.
