@@ -842,7 +842,7 @@
         },
         {
           "assertion_id": "switch",
-          "checks": "desktopctl switch sway, typed in Xfce's terminal, wrote accepted with a later generation before Xfce ended, and desktopctl wait for that generation returned once Sway served",
+          "checks": "desktopctl switch sway, typed in Xfce's terminal, wrote accepted with a later generation before Xfce ended, and desktopctl wait for that generation returned once Sway served, with no return of the card to the console in the kernel's log between Xfce and Sway",
           "source": "scenario"
         },
         {
