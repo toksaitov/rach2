@@ -981,6 +981,241 @@ static void post_transfer(uint32_t code, uint32_t residual, uint32_t slot, uint3
     }
 }
 
+/* ---- the isochronous controller ---- */
+
+/*
+ * An isochronous endpoint of device one is run by the row, not by its
+ * doorbell: `iso_run` services as many TDs as the row says, one a service
+ * interval, so a row can leave transfers in flight, skip some, or find the
+ * ring empty. Where the model has read to on each ring is a ring index of
+ * the driver's, and Links are followed by the address they carry. The TDs
+ * serviced are counted from the row's start, from one, and the masks below
+ * are of those counts less one. An IN packet's byte j of TD n is
+ * `iso_pattern(n, j)`.
+ */
+static uint32_t iso_deq[XHCI_MAX_DCI];
+static uint32_t iso_cyc[XHCI_MAX_DCI];
+static unsigned iso_tds;           /* TDs serviced or skipped */
+static uint32_t iso_short_mask;    /* TDs that come up short */
+static uint32_t iso_short_left;    /* the bytes a short TD's first block leaves */
+static int iso_short_twice;        /* a second event for a short TD's last block */
+static unsigned iso_miss_from;     /* the first TD skipped, 0 for none */
+static unsigned iso_miss_n;        /* how many are skipped */
+static unsigned iso_babble_at;     /* the TD that babbles and halts, 0 for none */
+static unsigned iso_doorbells;     /* rings of an isochronous endpoint's doorbell */
+static int iso_empty_null;         /* a Ring Underrun or Overrun names no block */
+static uint32_t iso_last_frame[3]; /* the first three TDs' Frame ID, SIA, TBC, TLBPC */
+
+/** Put the isochronous controller back at the start of every ring, with
+ * no fault scripted. */
+static void iso_model_reset(void)
+{
+    unsigned i;
+
+    for (i = 0; i < XHCI_MAX_DCI; i++) {
+        iso_deq[i] = 0;
+        iso_cyc[i] = TRB_CYCLE;
+    }
+    iso_tds = 0;
+    iso_short_mask = 0;
+    iso_short_left = 0;
+    iso_short_twice = 0;
+    iso_miss_from = 0;
+    iso_miss_n = 0;
+    iso_babble_at = 0;
+    iso_doorbells = 0;
+    iso_empty_null = 0;
+}
+
+/** The byte `j` of TD `n` an IN packet carries. */
+static uint8_t iso_pattern(unsigned n, uint32_t j)
+{
+    return (uint8_t)(n * 7u + j + (j >> 8));
+}
+
+/** Whether TD `n` comes up short. */
+static int iso_short(unsigned n)
+{
+    return n >= 1 && n <= 32 && ((iso_short_mask >> (n - 1)) & 1u);
+}
+
+/** The valid block at the model's place on device one's `dci` ring, Links
+ * followed, or NULL when the ring is empty there. */
+static uint32_t *iso_fetch(uint32_t dci)
+{
+    struct xhci_slot *s = &hc->slots[1];
+
+    for (;;) {
+        uint32_t *t = ring_block(s, dci, iso_deq[dci]);
+        uint32_t at;
+
+        if ((t[3] & TRB_CYCLE) != iso_cyc[dci]) {
+            return 0;
+        }
+        if (((t[3] >> TRB_TYPE_SHIFT) & TRB_TYPE_MASK) != TRB_TYPE_LINK) {
+            return t;
+        }
+        if (ring_index_of(s, dci, (uint64_t)t[0] | ((uint64_t)t[1] << 32), &at) != 0) {
+            return 0;
+        }
+        if (t[3] & TRB_TOGGLE) {
+            iso_cyc[dci] ^= TRB_CYCLE;
+        }
+        iso_deq[dci] = at;
+    }
+}
+
+/** The host address a block names: the model's pages are where their
+ * addresses say. */
+static uint8_t *iso_data(const uint32_t *t)
+{
+    return (uint8_t *)(uintptr_t)((uint64_t)t[0] | ((uint64_t)t[1] << 32));
+}
+
+/** Fill the `nb` blocks `b` of the TD just serviced, going IN, with what
+ * it carries: its first block's bytes less `iso_short_left` when it comes
+ * up short, and none after. */
+static void iso_move(uint32_t **b, unsigned nb, int in)
+{
+    unsigned i;
+    uint32_t j, before = 0;
+
+    for (i = 0; in && i < nb; i++) {
+        uint32_t len = b[i][2] & 0x1FFFFu;
+
+        if (iso_short(iso_tds)) {
+            len = i == 0 && len > iso_short_left ? len - iso_short_left : 0;
+        }
+        for (j = 0; j < len; j++) {
+            iso_data(b[i])[j] = iso_pattern(iso_tds, before + j);
+        }
+        before += b[i][2] & 0x1FFFFu;
+    }
+}
+
+/**
+ * Service up to `n` TDs of device one's isochronous `dci`, and return how
+ * many. A TD in the skipped range moves nothing and posts nothing, but the
+ * first posts a Missed Service Error that names no block. A babbling TD
+ * posts its event and halts the endpoint. A short TD moves its first
+ * block's bytes less `iso_short_left` and posts the Short Packet event for
+ * that block, as QEMU does, and with `iso_short_twice` another for its last
+ * block, as the specification has a controller do. Any other TD moves every
+ * block and posts Success for the block asking for it. When the ring is
+ * empty and `empty` is set, the model posts the Ring Overrun of an IN
+ * endpoint or the Ring Underrun of an OUT one, naming where it found the
+ * ring empty, as a controller of version 1.1 does, or with `iso_empty_null`
+ * no block, as an older one does.
+ */
+static unsigned iso_run(uint32_t dci, unsigned n, int empty)
+{
+    unsigned served = 0;
+    int in = (int)(dci & 1u);
+
+    while (served < n) {
+        uint32_t *b[16];
+        unsigned nb = 0;
+        uint32_t *t = iso_fetch(dci);
+
+        if (model_ep_halted[1][dci]) {
+            break;
+        }
+        if (!t) {
+            if (empty) {
+                post_transfer(in ? TRB_COMPLETION_OVERRUN : TRB_COMPLETION_UNDERRUN, 0, 1, dci,
+                              iso_empty_null ? 0 : ring_block(&hc->slots[1], dci, iso_deq[dci]));
+            }
+            break;
+        }
+        b[nb++] = t;
+        while ((t[3] & TRB_CHAIN) && nb < 16) {
+            iso_deq[dci]++;
+            t = iso_fetch(dci);
+            if (!t) {
+                break;
+            }
+            b[nb++] = t;
+        }
+        iso_deq[dci]++;
+        iso_tds++;
+        served++;
+        if (iso_tds <= 3) {
+            iso_last_frame[iso_tds - 1] = b[0][3];
+        }
+        if (iso_miss_from != 0 && iso_tds >= iso_miss_from &&
+            iso_tds < iso_miss_from + iso_miss_n) {
+            if (iso_tds == iso_miss_from) {
+                post_transfer(TRB_COMPLETION_MISSED, 0, 1, dci, 0);
+            }
+            continue;
+        }
+        if (iso_tds == iso_babble_at) {
+            post_transfer(TRB_COMPLETION_BABBLE, 0, 1, dci, b[nb - 1]);
+            model_ep_halted[1][dci] = 1;
+            break;
+        }
+        iso_move(b, nb, in);
+        if (iso_short(iso_tds)) {
+            post_transfer(TRB_COMPLETION_SHORT, iso_short_left, 1, dci, b[0]);
+            if (iso_short_twice) {
+                post_transfer(TRB_COMPLETION_SHORT, 0, 1, dci, b[nb - 1]);
+            }
+            continue;
+        }
+        if (b[nb - 1][3] & TRB_IOC) {
+            post_transfer(TRB_COMPLETION_SUCCESS, 0, 1, dci, b[nb - 1]);
+        }
+    }
+    return served;
+}
+
+/**
+ * Answer an endpoint command `type` for device one's isochronous `dci`, as
+ * the controller does with its own place on the ring: a Stop Endpoint posts
+ * the Stopped event for the block it is on, and a Set TR Dequeue Pointer
+ * moves it to the block and cycle `t` carries. Returns 0 for any other
+ * endpoint, which `doorbell_rung` answers itself.
+ */
+static int iso_command(uint32_t type, uint32_t slot, uint32_t dci, const uint32_t *t)
+{
+    uint32_t at;
+
+    if (slot != 1 || dci >= XHCI_MAX_DCI || !hc->slots[1].kind[dci].iso) {
+        return 0;
+    }
+    if (type == TRB_TYPE_STOP_EP) {
+        iso_fetch(dci);
+        post_transfer(TRB_COMPLETION_STOPPED, 0, 1, dci,
+                      ring_block(&hc->slots[1], dci, iso_deq[dci]));
+        return 1;
+    }
+    if (ring_index_of(&hc->slots[1], dci,
+                      ((uint64_t)t[0] | ((uint64_t)t[1] << 32)) & ~(uint64_t)0xFu, &at) == 0) {
+        iso_deq[dci] = at;
+        iso_cyc[dci] = t[0] & TRB_CYCLE;
+    }
+    return 1;
+}
+
+/** After a Configure Endpoint answered `code` for device one, start each
+ * endpoint it added at its new ring's first block, with the cycle its
+ * context gives, as a controller reads it from the input context. */
+static void iso_configured(uint32_t type, uint32_t code, uint32_t slot)
+{
+    uint32_t added = context_entry(hc, hc->input_ctx, 0)[1];
+    uint32_t d;
+
+    if (type != TRB_TYPE_CONFIG_EP || code != TRB_COMPLETION_SUCCESS || slot != 1) {
+        return;
+    }
+    for (d = 2; d < XHCI_MAX_DCI; d++) {
+        if (added & (1u << d)) {
+            iso_deq[d] = 0;
+            iso_cyc[d] = context_entry(hc, hc->input_ctx, d + 1u)[2] & TRB_CYCLE;
+        }
+    }
+}
+
 /**
  * Run the command ring when doorbell 0 is rung: take each valid block from
  * the model's dequeue pointer, Links followed, and answer it unless
@@ -1030,6 +1265,8 @@ static void doorbell_rung(uint32_t target)
                 edci < XHCI_MAX_DCI) {
                 if (model_ep_halted[answered][edci] || model_ep_error[answered][edci]) {
                     code = TRB_COMPLETION_CTX_STATE;
+                } else if (iso_command(TRB_TYPE_STOP_EP, answered, edci, t)) {
+                    stop_events++;
                 } else if (hc->slots[answered].ring[edci]) {
                     const uint32_t *at =
                         &hc->slots[answered]
@@ -1045,6 +1282,9 @@ static void doorbell_rung(uint32_t target)
                 } else {
                     model_ep_halted[answered][edci] = 0;
                 }
+            } else if (last_command_type == TRB_TYPE_SET_TR_DEQUEUE &&
+                       iso_command(TRB_TYPE_SET_TR_DEQUEUE, answered, edci, t)) {
+                /* the isochronous model's ring, moved */
             } else if (last_command_type == TRB_TYPE_SET_TR_DEQUEUE && answered <= XHCI_SLOTS &&
                        edci < XHCI_MAX_DCI && hc->slots[answered].ring[edci]) {
                 uintptr_t ring = (uintptr_t)hc->slots[answered].ring[edci];
@@ -1062,6 +1302,7 @@ static void doorbell_rung(uint32_t target)
                 code = (uint32_t)command_answer_code;
                 command_answer_code = 0;
             }
+            iso_configured(last_command_type, code, answered);
             post_event(TRB_TYPE_COMMAND_COMPLETE, code, answered, (uint32_t)(uintptr_t)t);
         }
         model_cmd_dequeue++;
@@ -1247,6 +1488,17 @@ static void endpoint_doorbell(uint32_t slot, uint32_t dci)
     }
 }
 
+/** Ring `slot`'s `dci` doorbell: an isochronous endpoint's is counted, and
+ * the row runs its ring by `iso_run`; any other runs at once. */
+static void doorbell_any(uint32_t slot, uint32_t dci)
+{
+    if (slot == 1 && dci < XHCI_MAX_DCI && hc->slots[1].kind[dci].iso) {
+        iso_doorbells++;
+        return;
+    }
+    endpoint_doorbell(slot, dci);
+}
+
 /** Follow the command ring to where the driver pointed it after an abort. The
  * address written is truncated on this host, so the model takes the driver's
  * own position rather than decoding it. */
@@ -1312,7 +1564,7 @@ static void model_reset(void)
     port_reset_completes = 1;
     on_doorbell = doorbell_rung;
     on_ring_moved = ring_moved;
-    on_endpoint_doorbell = endpoint_doorbell;
+    on_endpoint_doorbell = doorbell_any;
     transfer_code = TRB_COMPLETION_SUCCESS;
     transfer_residual = 0;
     transfer_answers = 1;
@@ -1331,6 +1583,7 @@ static void model_reset(void)
         }
     }
     medium_at = 0;
+    iso_model_reset();
     model_td_pos = 0;
     short_at = 0;
     short_left = 0;
@@ -1758,11 +2011,15 @@ static void dma32_bounce_rows(void)
     static uint8_t buf[3 * 4096];
     struct xhci_td r[XHCI_TD_RECORDS];
     struct usb_transfer tr;
-    uintptr_t phys[3];
-    uint32_t len[3] = {4096, 4096, 100};
+    static struct td_pieces p;
+    uintptr_t *phys = p.phys;
     unsigned i, same;
 
     k_memset(r, 0, sizeof(r));
+    p.len[0] = 4096;
+    p.len[1] = 4096;
+    p.len[2] = 100;
+    p.n = 3;
     for (i = 0; i < sizeof(buf); i++) {
         buf[i] = (uint8_t)(i * 7u + 1u + (i >> 12) * 37u); /* no two pages alike */
     }
@@ -1774,7 +2031,8 @@ static void dma32_bounce_rows(void)
     phys[0] = 0xFFFFF000u;
     phys[1] = (uintptr_t)0x100000000ULL;
     phys[2] = (uintptr_t)0x2FFFFF000ULL;
-    CHECK("an OUT transfer is given", td_bounce(hc, &r[0], &tr, phys, len, 3) == 0);
+    CHECK("an OUT transfer is given",
+          td_bounce(hc, &r[0], tr.buffer, tr.direction == USB_DIR_IN, &p) == 0);
     CHECK("its piece that ends at 4 GiB as it is", phys[0] == 0xFFFFF000u);
     if (!r[0].bounce || !r[0].bounce->page[1] || !r[0].bounce->page[2]) {
         CHECK("its pieces above 4 GiB have pages", 0);
@@ -1794,7 +2052,8 @@ static void dma32_bounce_rows(void)
     phys[0] = 0xFFFFF000u;
     phys[1] = (uintptr_t)0x100000000ULL;
     phys[2] = (uintptr_t)0x2FFFFF000ULL;
-    CHECK("an IN transfer is given", td_bounce(hc, &r[0], &tr, phys, len, 3) == 0 && pool_out == 3);
+    CHECK("an IN transfer is given",
+          td_bounce(hc, &r[0], tr.buffer, tr.direction == USB_DIR_IN, &p) == 0 && pool_out == 3);
     for (i = 0; i < 4096; i++) {
         r[0].bounce->page[1][i] = (uint8_t)(i + 9u);
         r[0].bounce->page[2][i] = (uint8_t)(i + 77u);
@@ -1813,9 +2072,9 @@ static void dma32_bounce_rows(void)
     hc->dma64 = 1;
     phys[1] = (uintptr_t)0x100000000ULL;
     CHECK("a controller with AC64 is given every piece as it is",
-          td_bounce(hc, &r[0], &tr, phys, len, 3) == 0 && phys[1] == (uintptr_t)0x100000000ULL &&
-              r[0].bounce->pieces == 0);
-    td_bounce_free(r);
+          td_bounce(hc, &r[0], tr.buffer, tr.direction == USB_DIR_IN, &p) == 0 &&
+              phys[1] == (uintptr_t)0x100000000ULL && r[0].bounce->pieces == 0);
+    td_bounce_free(r, XHCI_TD_RECORDS);
     CHECK("the pages go back with the records", pool_out == 1 && r[0].bounce == 0);
     ctrl_free_tables(hc);
     hc->dma64 = 0;
@@ -2247,13 +2506,656 @@ static void check_port_scan(void)
  * record outlives the next submission on its endpoint. At the first barrier
  * of a submission every block but the first is visible and the first is not.
  */
-int main(void)
+/* ---- isochronous transfers ---- */
+
+/* The transfers the isochronous rows give, each of up to 32 packets of 3072
+ * bytes, three transactions of 1024 in a microframe. */
+#define ISO_PACKET 3072u
+static uint8_t iso_buf[9][32 * ISO_PACKET] __attribute__((aligned(4096)));
+static struct usb_iso_packet iso_pk[9][32];
+static struct usb_iso_transfer iso_x[9];
+
+/** Return an isochronous endpoint of device one: number `number` going
+ * `direction`, `max_packet` bytes and `mult` extra transactions a
+ * microframe, every microframe. */
+static struct usb_endpoint iso_ep(int number, int direction, int max_packet, int mult)
+{
+    struct usb_endpoint ep;
+
+    ep.number = number;
+    ep.direction = direction;
+    ep.type = USB_EP_ISOCHRONOUS;
+    ep.max_packet = max_packet;
+    ep.interval = 1;
+    ep.mult = mult;
+    ep.max_burst = 0;
+    ep.max_esit_payload = 0;
+    return ep;
+}
+
+/**
+ * Bring up a controller with a high-speed device on root port 0, slot 1,
+ * with an isochronous IN endpoint at DCI 3 of 1024 bytes and three
+ * transactions a microframe, and with `out` an isochronous OUT endpoint at
+ * DCI 4 of 1024 bytes. Returns 1 when each command succeeded.
+ */
+static int iso_up(int out)
+{
+    struct usb_command_result result;
+    struct usb_location where = root_at(0);
+    struct usb_endpoint ep;
+    int ok = 1;
+
+    model_reset();
+    xhci_read_caps(hc);
+    xhci_halt_reset(hc);
+    xhci_start(hc);
+    reg[M_PORTSC(0)] |= M_PORTSC_CCS | (3u << 10);
+    xhci_device_open(hc, &where, USB_SPEED_HIGH);
+    xhci_events(hc);
+    ok &= xhci_command_done(hc, &result) == 1;
+    xhci_device_address(hc, 1);
+    xhci_events(hc);
+    ok &= xhci_command_done(hc, &result) == 1;
+    ep = iso_ep(1, USB_DIR_IN, 1024, 2);
+    ok &= xhci_endpoint_open(hc, 1, &ep) == 0;
+    xhci_events(hc);
+    ok &= xhci_command_done(hc, &result) == 1;
+    if (out) {
+        ep = iso_ep(2, USB_DIR_OUT, 1024, 0);
+        ok &= xhci_endpoint_open(hc, 1, &ep) == 0;
+        xhci_events(hc);
+        ok &= xhci_command_done(hc, &result) == 1;
+    }
+    return ok;
+}
+
+/** Make transfer `n`: `count` packets of `length` bytes, laid one after
+ * another, as soon as possible or from frame `frame`. */
+static struct usb_iso_transfer *iso_make(int n, int count, uint32_t length, int asap,
+                                         uint32_t frame)
+{
+    int k;
+
+    for (k = 0; k < count; k++) {
+        iso_pk[n][k].offset = (uint32_t)k * length;
+        iso_pk[n][k].length = length;
+        iso_pk[n][k].actual = 0xDEAD;
+        iso_pk[n][k].status = -1;
+    }
+    for (k = 0; k < (int)sizeof(iso_buf[n]); k++) {
+        iso_buf[n][k] = 0;
+    }
+    iso_x[n].buffer = iso_buf[n];
+    iso_x[n].length = (uint32_t)count * length;
+    iso_x[n].packets = iso_pk[n];
+    iso_x[n].count = count;
+    iso_x[n].generation = 0x500u + (uint32_t)n;
+    iso_x[n].asap = asap;
+    iso_x[n].frame = frame;
+    return &iso_x[n];
+}
+
+/** Return 1 when each packet of `x` that moved bytes holds what TD
+ * `first_td` plus its index carried, up to its `actual`, and nothing past
+ * it. */
+static int iso_landed(const struct usb_iso_transfer *x, unsigned first_td)
+{
+    int k;
+    uint32_t j;
+
+    for (k = 0; k < x->count; k++) {
+        const struct usb_iso_packet *pk = &x->packets[k];
+
+        for (j = 0; j < pk->length; j++) {
+            uint8_t want = j < pk->actual ? iso_pattern(first_td + (unsigned)k, j) : 0;
+
+            if (x->buffer[pk->offset + j] != want) {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+/** Take the next completion: 1 when there is one and it reports `x`. */
+static int iso_reported(const struct usb_iso_transfer *x, struct usb_completion *c)
+{
+    return xhci_poll(hc, c) == 1 && c->iso == x && c->generation == x->generation &&
+           c->endpoint >= 2;
+}
+
+/** Return 1 when packets `from` to `to` of `x` have `status` and `actual`. */
+static int iso_packets(const struct usb_iso_transfer *x, int from, int to, int status,
+                       uint32_t actual)
+{
+    int k;
+
+    for (k = from; k <= to; k++) {
+        if (x->packets[k].status != status || x->packets[k].actual != actual) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/** Stop isochronous `dci` of device one as the core does: Stop Endpoint,
+ * Set TR Dequeue, retire. Returns 1 when both commands succeeded. */
+static int iso_quiesce(uint32_t dci, int reset)
+{
+    struct usb_command_result result;
+    int ok = 1;
+
+    xhci_endpoint_quiescing(hc, 1, (int)dci, 1);
+    ok &= (reset ? xhci_endpoint_reset(hc, 1, (int)dci) : xhci_endpoint_stop(hc, 1, (int)dci)) == 0;
+    xhci_events(hc);
+    ok &= xhci_command_done(hc, &result) == 1;
+    ok &= xhci_endpoint_dequeue_here(hc, 1, (int)dci) == 0;
+    xhci_events(hc);
+    ok &= xhci_command_done(hc, &result) == 1;
+    xhci_endpoint_retire_all(hc, 1, (int)dci);
+    xhci_endpoint_quiescing(hc, 1, (int)dci, 0);
+    return ok;
+}
+
+/** Frame IDs on a controller that takes them: packet k of a transfer from
+ * frame 2046 goes out in frame 2046 + k/8, wrapping at 2048. */
+static void iso_frames_rows(void)
+{
+    struct usb_completion c;
+    struct usb_iso_transfer *x;
+    uint32_t k;
+    int ok;
+
+    CHECK("iso: the device comes up again", iso_up(0));
+    hc->cfc = 1;
+    x = iso_make(0, 32, ISO_PACKET, 0, 2046);
+    CHECK("iso: a transfer from a given frame is queued", xhci_iso_submit(hc, 1, 3, x) == 0);
+    iso_run(3, 32, 0);
+    CHECK("iso: its TDs carry the frame, eight to a frame, wrapping at 2048",
+          !(iso_last_frame[0] & TRB_SIA) &&
+              ((iso_last_frame[0] >> TRB_FRAME_SHIFT) & 0x7FFu) == 2046u);
+    for (k = 0, ok = 1; k < hc->slots[1].td[3][0].count; k++) {
+        const uint32_t *h = ring_block(&hc->slots[1], 3, hc->slots[1].td[3][0].idx[k]);
+        uint32_t pk = hc->slots[1].td[3][0].pkt[k];
+
+        if (((h[3] >> TRB_TYPE_SHIFT) & TRB_TYPE_MASK) == TRB_TYPE_ISOCH) {
+            ok &= ((h[3] >> TRB_FRAME_SHIFT) & 0x7FFu) == ((2046u + pk / 8u) & 0x7FFu);
+        }
+    }
+    CHECK("iso: packet k in frame 2046 + k/8", ok);
+    xhci_events(hc);
+    CHECK("iso: and it is reported whole", iso_reported(x, &c) && c.status == USB_XFER_OK);
+}
+
+/**
+ * A transfer of 32 packets on a multi-page ring: the endpoint context, the
+ * blocks of each TD, the completion reported once with every packet's bytes,
+ * eight transfers in flight and a ninth refused, and Frame IDs on a
+ * controller that takes them.
+ */
+static void iso_packets32_row(void)
+{
+    struct usb_completion c;
+    struct usb_iso_transfer *x;
+    const uint32_t *entry;
+    const uint32_t *b;
+    uint32_t at, k, bei = 0, ioc = 0, chain = 0;
+    int n, ok;
+
+    CHECK("iso: a device with an isochronous IN endpoint comes up", iso_up(0));
+    entry = context_entry(hc, hc->input_ctx, 4);
+    CHECK("iso: its context is Isoch IN, with no retries",
+          ((entry[1] >> 3) & 7u) == 5u && ((entry[1] >> 1) & 3u) == 0);
+    CHECK("iso: 1024 bytes a packet, three a microframe as Max Burst Size 2, Mult 0",
+          (entry[1] >> 16) == 1024u && ((entry[1] >> 8) & 0xFFu) == 2u &&
+              ((entry[0] >> 8) & 3u) == 0);
+    CHECK("iso: every microframe, and 3072 bytes in each",
+          ((entry[0] >> 16) & 0xFFu) == 0 && (entry[4] >> 16) == ISO_PACKET &&
+              (entry[4] & 0xFFFFu) == ISO_PACKET && (entry[0] >> 24) == 0);
+    CHECK("iso: its ring is five pages",
+          ring_segs(&hc->slots[1], 3) == XHCI_ISO_RING_SEGS && td_count(&hc->slots[1], 3) == 8);
+
+    x = iso_make(0, 32, ISO_PACKET, 1, 0);
+    at = hc->slots[1].enqueue[3];
+    CHECK("iso: a transfer of 32 packets is queued", xhci_iso_submit(hc, 1, 3, x) == 0);
+    CHECK("iso: and its doorbell rung", iso_doorbells == 1);
+    b = ring_block(&hc->slots[1], 3, at);
+    CHECK("iso: the first block is an Isoch block, as soon as possible, of three packets",
+          ((b[3] >> TRB_TYPE_SHIFT) & TRB_TYPE_MASK) == TRB_TYPE_ISOCH && (b[3] & TRB_SIA) &&
+              ((b[3] >> TRB_TBC_SHIFT) & 3u) == 0 && ((b[3] >> TRB_TLBPC_SHIFT) & 0xFu) == 2u &&
+              (b[3] & TRB_ISP));
+    for (k = 0; k < hc->slots[1].td[3][0].count; k++) {
+        b = ring_block(&hc->slots[1], 3, hc->slots[1].td[3][0].idx[k]);
+        ioc += (b[3] & TRB_IOC) != 0;
+        bei += (b[3] & TRB_BEI) != 0;
+        chain += (b[3] & TRB_CHAIN) != 0;
+    }
+    CHECK("iso: each TD asks for its event, all but the last without an interrupt",
+          ioc == 32 && bei == 31 && (b[3] & TRB_IOC) && !(b[3] & TRB_BEI));
+    CHECK("iso: a packet across a page is two blocks, chained",
+          chain == hc->slots[1].td[3][0].count - 32 && chain > 0);
+    CHECK("iso: the controller services 32 TDs", iso_run(3, 64, 0) == 32);
+    xhci_events(hc);
+    CHECK("iso: the transfer is reported once its last packet ends", iso_reported(x, &c));
+    CHECK("iso: whole", c.status == USB_XFER_OK && c.length == 32 * ISO_PACKET && c.residual == 0);
+    CHECK("iso: every packet whole", iso_packets(x, 0, 31, USB_XFER_OK, ISO_PACKET));
+    CHECK("iso: with the bytes each packet carried", iso_landed(x, 1));
+    CHECK("iso: and only once", xhci_poll(hc, &c) == 0);
+
+    for (n = 0, ok = 1; n < 8; n++) {
+        ok &= xhci_iso_submit(hc, 1, 3, iso_make(n, 32, ISO_PACKET, 1, 0)) == 0;
+    }
+    CHECK("iso: eight transfers are in flight at once, past the first page", ok);
+    CHECK("iso: and a ninth is refused",
+          xhci_iso_submit(hc, 1, 3, iso_make(8, 32, ISO_PACKET, 1, 0)) == -EBUSY);
+    CHECK("iso: the controller services them all", iso_run(3, 300, 0) == 256);
+    xhci_events(hc);
+    for (n = 0, ok = 1; n < 8; n++) {
+        ok &= iso_reported(&iso_x[n], &c) && c.status == USB_XFER_OK &&
+              iso_packets(&iso_x[n], 0, 31, USB_XFER_OK, ISO_PACKET) &&
+              iso_landed(&iso_x[n], 33 + 32 * (unsigned)n);
+    }
+    CHECK("iso: each is reported in order, whole", ok && xhci_poll(hc, &c) == 0);
+    CHECK("iso: and the records are free again",
+          xhci_iso_submit(hc, 1, 3, iso_make(8, 32, ISO_PACKET, 1, 0)) == 0);
+
+    iso_frames_rows();
+}
+
+/** Short packets in the middle of a transfer: each with its own count, the
+ * packets after at their own places, a second event for a short TD counted
+ * once. */
+static void iso_short_row(void)
+{
+    struct usb_completion c;
+    struct usb_iso_transfer *x;
+    int twice;
+
+    for (twice = 0; twice < 2; twice++) {
+        CHECK("iso short: the device comes up", iso_up(0));
+        iso_short_mask = (1u << 4) | (1u << 16);
+        iso_short_left = 1000;
+        iso_short_twice = twice;
+        x = iso_make(0, 32, ISO_PACKET, 1, 0);
+        CHECK("iso short: a transfer is queued", xhci_iso_submit(hc, 1, 3, x) == 0);
+        iso_run(3, 32, 0);
+        xhci_events(hc);
+        CHECK("iso short: it is reported", iso_reported(x, &c) && c.status == USB_XFER_OK);
+        CHECK("iso short: less the bytes the short packets left",
+              c.length == 32 * ISO_PACKET && c.residual == 2000);
+        CHECK("iso short: the short packets have their own counts",
+              iso_packets(x, 4, 4, USB_XFER_SHORT, ISO_PACKET - 1000) &&
+                  iso_packets(x, 16, 16, USB_XFER_SHORT, ISO_PACKET - 1000));
+        CHECK("iso short: the rest are whole", iso_packets(x, 0, 3, USB_XFER_OK, ISO_PACKET) &&
+                                                   iso_packets(x, 5, 15, USB_XFER_OK, ISO_PACKET) &&
+                                                   iso_packets(x, 17, 31, USB_XFER_OK, ISO_PACKET));
+        CHECK("iso short: every packet's bytes at its own offset", iso_landed(x, 1));
+        CHECK("iso short: once", xhci_poll(hc, &c) == 0 && xhci_dropped_events(hc, 1) == 0);
+    }
+}
+
+/** A missed service interval: the TDs the controller skipped are found by
+ * the next event, or at the end by the ring's emptiness, and reported
+ * failed with no bytes. */
+static void iso_missed_row(void)
+{
+    struct usb_completion c;
+    struct usb_iso_transfer *x;
+    int n;
+
+    CHECK("iso missed: the device comes up", iso_up(0));
+    iso_miss_from = 10;
+    iso_miss_n = 3;
+    x = iso_make(0, 32, ISO_PACKET, 1, 0);
+    CHECK("iso missed: a transfer is queued", xhci_iso_submit(hc, 1, 3, x) == 0);
+    iso_run(3, 32, 0);
+    xhci_events(hc);
+    CHECK("iso missed: it is reported", iso_reported(x, &c) && c.status == USB_XFER_OK);
+    CHECK("iso missed: the skipped packets failed with no bytes",
+          iso_packets(x, 9, 11, USB_XFER_FAILED, 0) && c.residual == 3 * ISO_PACKET);
+    CHECK("iso missed: the others whole", iso_packets(x, 0, 8, USB_XFER_OK, ISO_PACKET) &&
+                                              iso_packets(x, 12, 31, USB_XFER_OK, ISO_PACKET) &&
+                                              iso_landed(x, 1));
+
+    CHECK("iso missed: the device comes up again", iso_up(0));
+    iso_miss_from = 30;
+    iso_miss_n = 3;
+    x = iso_make(0, 32, ISO_PACKET, 1, 0);
+    CHECK("iso missed: a transfer is queued", xhci_iso_submit(hc, 1, 3, x) == 0);
+    iso_run(3, 32, 0);
+    xhci_events(hc);
+    CHECK("iso missed: with its last packets skipped it waits", xhci_poll(hc, &c) == 0);
+    iso_run(3, 1, 1);
+    xhci_events(hc);
+    CHECK("iso missed: until the ring is found empty",
+          iso_reported(x, &c) && iso_packets(x, 29, 31, USB_XFER_FAILED, 0) &&
+              iso_packets(x, 0, 28, USB_XFER_OK, ISO_PACKET));
+    CHECK("iso missed: and its record is free", hc->slots[1].td[3][0].retired == 1);
+
+    for (n = 0; n < 2; n++) {
+        CHECK("iso missed: the device comes up a third time", iso_up(0));
+        iso_miss_from = 31;
+        iso_miss_n = 2;
+        iso_empty_null = n;
+        x = iso_make(0, 32, ISO_PACKET, 1, 0);
+        CHECK("iso missed: a transfer is queued", xhci_iso_submit(hc, 1, 3, x) == 0);
+        iso_run(3, 33, 1);
+        CHECK("iso missed: one more is queued after the ring was found empty",
+              xhci_iso_submit(hc, 1, 3, iso_make(1, 32, ISO_PACKET, 1, 0)) == 0);
+        xhci_events(hc);
+        CHECK("iso missed: the first is reported with its last two packets skipped",
+              iso_reported(x, &c) && iso_packets(x, 30, 31, USB_XFER_FAILED, 0) &&
+                  iso_packets(x, 0, 29, USB_XFER_OK, ISO_PACKET));
+        if (n == 0) {
+            CHECK("iso missed: the second, behind where the ring was empty, is not passed",
+                  xhci_poll(hc, &c) == 0 && !hc->slots[1].td[3][1].retired);
+            iso_run(3, 32, 0);
+            xhci_events(hc);
+            CHECK("iso missed: and is serviced whole",
+                  iso_reported(&iso_x[1], &c) &&
+                      iso_packets(&iso_x[1], 0, 31, USB_XFER_OK, ISO_PACKET));
+        } else {
+            CHECK("iso missed: from an older controller, naming no block, every one is passed",
+                  iso_reported(&iso_x[1], &c) && iso_packets(&iso_x[1], 0, 31, USB_XFER_FAILED, 0));
+        }
+    }
+}
+
+/** The ring found empty: no transfer ends for it, one queued after the
+ * event was posted is not taken for passed, and the endpoint runs on. */
+static void iso_underrun_row(void)
+{
+    struct usb_completion c;
+    struct usb_iso_transfer *x;
+    uint32_t dci;
+
+    for (dci = 3; dci <= 4; dci++) {
+        CHECK("iso underrun: the device comes up with IN and OUT", iso_up(1));
+        x = iso_make(0, 32, ISO_PACKET / 3, 1, 0);
+        CHECK("iso underrun: a transfer is queued", xhci_iso_submit(hc, 1, (int)dci, x) == 0);
+        if (dci == 4) {
+            const uint32_t *b = ring_block(&hc->slots[1], 4, hc->slots[1].td[4][0].idx[0]);
+
+            CHECK("iso underrun: an OUT block asks for no short packet event", !(b[3] & TRB_ISP));
+        }
+        iso_run(dci, 32, 0);
+        xhci_events(hc);
+        CHECK("iso underrun: it is reported whole",
+              iso_reported(x, &c) && iso_packets(x, 0, 31, USB_XFER_OK, ISO_PACKET / 3));
+        iso_run(dci, 1, 1);
+        x = iso_make(1, 32, ISO_PACKET / 3, 1, 0);
+        CHECK("iso underrun: one more is queued as the ring is found empty",
+              xhci_iso_submit(hc, 1, (int)dci, x) == 0);
+        xhci_events(hc);
+        CHECK(dci == 3 ? "iso underrun: a Ring Overrun ends no transfer"
+                       : "iso underrun: a Ring Underrun ends no transfer",
+              xhci_poll(hc, &c) == 0 && xhci_dropped_events(hc, 1) == 0);
+        CHECK("iso underrun: the endpoint is still running",
+              xhci_endpoint_state(hc, 1, (int)dci) == XHCI_EP_RUNNING);
+        iso_run(dci, 32, 0);
+        xhci_events(hc);
+        CHECK("iso underrun: and the next transfer is serviced whole",
+              iso_reported(x, &c) && c.status == USB_XFER_OK &&
+                  iso_packets(x, 0, 31, USB_XFER_OK, ISO_PACKET / 3));
+    }
+}
+
+/** A stop, and a reset after a halt, with transfers in flight: each is
+ * retired and reported failed, the packets that ended before it keeping
+ * their bytes, and the endpoint takes transfers again. */
+static void iso_stop_row(void)
+{
+    struct usb_completion c;
+    int n, ok;
+
+    CHECK("iso stop: the device comes up", iso_up(0));
+    for (n = 0, ok = 1; n < 3; n++) {
+        ok &= xhci_iso_submit(hc, 1, 3, iso_make(n, 32, ISO_PACKET, 1, 0)) == 0;
+    }
+    CHECK("iso stop: three transfers are queued", ok);
+    iso_run(3, 40, 0);
+    xhci_events(hc);
+    CHECK("iso stop: the first is reported",
+          iso_reported(&iso_x[0], &c) && c.status == USB_XFER_OK);
+    CHECK("iso stop: the second waits", xhci_poll(hc, &c) == 0);
+    CHECK("iso stop: the endpoint is stopped and moved on", iso_quiesce(3, 0));
+    CHECK("iso stop: on its block, which posted the Stopped event", stop_events == 1);
+    CHECK("iso stop: the second is reported failed",
+          iso_reported(&iso_x[1], &c) && c.status == USB_XFER_FAILED);
+    CHECK("iso stop: its first eight packets whole, the rest failed with no bytes",
+          iso_packets(&iso_x[1], 0, 7, USB_XFER_OK, ISO_PACKET) &&
+              iso_packets(&iso_x[1], 8, 31, USB_XFER_FAILED, 0) && c.residual == 24 * ISO_PACKET &&
+              iso_landed(&iso_x[1], 33));
+    CHECK("iso stop: the third failed whole",
+          iso_reported(&iso_x[2], &c) && c.status == USB_XFER_FAILED &&
+              iso_packets(&iso_x[2], 0, 31, USB_XFER_FAILED, 0));
+    CHECK("iso stop: and nothing more", xhci_poll(hc, &c) == 0);
+    for (n = 0, ok = 1; n < 8; n++) {
+        ok &= xhci_iso_submit(hc, 1, 3, iso_make(n, 32, ISO_PACKET, 1, 0)) == 0;
+    }
+    CHECK("iso stop: every record is free again", ok);
+    iso_run(3, 300, 0);
+    xhci_events(hc);
+    for (n = 0, ok = 1; n < 8; n++) {
+        ok &= iso_reported(&iso_x[n], &c) && c.status == USB_XFER_OK;
+    }
+    CHECK("iso stop: and the endpoint runs them", ok);
+
+    CHECK("iso reset: the device comes up", iso_up(0));
+    iso_babble_at = 5;
+    CHECK("iso reset: two transfers are queued",
+          xhci_iso_submit(hc, 1, 3, iso_make(0, 32, ISO_PACKET, 1, 0)) == 0 &&
+              xhci_iso_submit(hc, 1, 3, iso_make(1, 32, ISO_PACKET, 1, 0)) == 0);
+    iso_run(3, 32, 0);
+    xhci_events(hc);
+    CHECK("iso reset: babble halts the endpoint", xhci_endpoint_state(hc, 1, 3) == XHCI_EP_HALTED);
+    CHECK("iso reset: which takes no transfer",
+          xhci_iso_submit(hc, 1, 3, iso_make(2, 32, ISO_PACKET, 1, 0)) == -EBUSY);
+    CHECK("iso reset: the endpoint is reset and moved on", iso_quiesce(3, 1));
+    CHECK("iso reset: the first is reported failed, the babbling packet among them",
+          iso_reported(&iso_x[0], &c) && c.status == USB_XFER_FAILED &&
+              iso_packets(&iso_x[0], 0, 3, USB_XFER_OK, ISO_PACKET) &&
+              iso_packets(&iso_x[0], 4, 31, USB_XFER_FAILED, 0));
+    CHECK("iso reset: the second too", iso_reported(&iso_x[1], &c) && c.status == USB_XFER_FAILED);
+    CHECK("iso reset: a transfer is queued again",
+          xhci_iso_submit(hc, 1, 3, iso_make(2, 32, ISO_PACKET, 1, 0)) == 0);
+    iso_run(3, 32, 0);
+    xhci_events(hc);
+    CHECK("iso reset: and serviced whole", iso_reported(&iso_x[2], &c) && c.status == USB_XFER_OK);
+}
+
+/** Return the pages of the arena taken. */
+static unsigned arena_out(void)
+{
+    unsigned i, n = 0;
+
+    for (i = 0; i < ARENA_PAGES; i++) {
+        n += arena_taken[i];
+    }
+    return n;
+}
+
+/** A reconfiguration the controller accepts: the old endpoint dropped and a
+ * new one added at its index in one command, the new one streaming; then
+ * one dropped alone and added again; and a drop refused while a transfer
+ * is in flight. */
+static void iso_reconfigure_row(void)
+{
+    struct usb_command_result result;
+    struct usb_completion c;
+    struct usb_endpoint ep = iso_ep(1, USB_DIR_IN, 512, 0);
+    struct usb_iso_transfer *x;
+    const uint32_t *control, *entry, *b;
+    uint32_t *old;
+    int drop = 3;
+
+    CHECK("iso reconfigure: the device comes up", iso_up(0));
+    old = hc->slots[1].ring[3];
+    commands_seen = 0;
+    CHECK("iso reconfigure: the exchange is issued",
+          xhci_endpoints_reconfigure(hc, 1, &drop, 1, &ep, 1) == 0);
+    control = context_entry(hc, hc->input_ctx, 0);
+    entry = context_entry(hc, hc->input_ctx, 4);
+    CHECK("iso reconfigure: as one Configure Endpoint dropping and adding DCI 3",
+          commands_seen == 1 && last_command_type == TRB_TYPE_CONFIG_EP &&
+              control[0] == (1u << 3) && control[1] == (1u | (1u << 3)));
+    CHECK("iso reconfigure: with the new endpoint's context",
+          (entry[1] >> 16) == 512u && ((entry[1] >> 8) & 0xFFu) == 0 && (entry[4] >> 16) == 512u &&
+              ((context_entry(hc, hc->input_ctx, 1)[0] >> 27) == 3u));
+    CHECK("iso reconfigure: while it runs the old ring is kept", hc->slots[1].ring[3] == old);
+    xhci_events(hc);
+    CHECK("iso reconfigure: the controller accepts", xhci_command_done(hc, &result) == 1);
+    CHECK("iso reconfigure: and the endpoint has its new ring",
+          hc->slots[1].ring[3] != 0 && hc->slots[1].ring[3] != old && hc->slots[1].open[3] &&
+              hc->slots[1].kind[3].max_packet == 512u);
+    x = iso_make(0, 32, 1024, 1, 0);
+    CHECK("iso reconfigure: a transfer is queued on it", xhci_iso_submit(hc, 1, 3, x) == 0);
+    b = ring_block(&hc->slots[1], 3, hc->slots[1].td[3][0].idx[0]);
+    CHECK("iso reconfigure: packets of two transactions of 512",
+          ((b[3] >> TRB_TLBPC_SHIFT) & 0xFu) == 1u);
+    iso_run(3, 32, 0);
+    xhci_events(hc);
+    CHECK("iso reconfigure: and serviced whole",
+          iso_reported(x, &c) && iso_packets(x, 0, 31, USB_XFER_OK, 1024));
+
+    CHECK("iso reconfigure: a transfer is queued",
+          xhci_iso_submit(hc, 1, 3, iso_make(1, 32, 1024, 1, 0)) == 0);
+    CHECK("iso reconfigure: the endpoint is not dropped under it",
+          xhci_endpoints_reconfigure(hc, 1, &drop, 1, 0, 0) == -EBUSY);
+    iso_quiesce(3, 0);
+    xhci_poll(hc, &c);
+    CHECK("iso reconfigure: once stopped it is dropped alone",
+          xhci_endpoints_reconfigure(hc, 1, &drop, 1, 0, 0) == 0);
+    xhci_events(hc);
+    CHECK("iso reconfigure: the controller accepts the drop",
+          xhci_command_done(hc, &result) == 1 && !hc->slots[1].open[3] && !hc->slots[1].ring[3]);
+    CHECK("iso reconfigure: and the endpoint takes no transfer",
+          xhci_iso_submit(hc, 1, 3, iso_make(2, 32, 1024, 1, 0)) == -EINVAL);
+    ep = iso_ep(1, USB_DIR_IN, 1024, 2);
+    CHECK("iso reconfigure: it is added back alone",
+          xhci_endpoints_reconfigure(hc, 1, 0, 0, &ep, 1) == 0);
+    xhci_events(hc);
+    CHECK("iso reconfigure: and accepted",
+          xhci_command_done(hc, &result) == 1 && hc->slots[1].open[3]);
+    x = iso_make(3, 32, ISO_PACKET, 1, 0);
+    CHECK("iso reconfigure: it streams again", xhci_iso_submit(hc, 1, 3, x) == 0);
+    iso_run(3, 32, 0);
+    xhci_events(hc);
+    CHECK("iso reconfigure: whole",
+          iso_reported(x, &c) && iso_packets(x, 0, 31, USB_XFER_OK, ISO_PACKET));
+}
+
+/** A reconfiguration refused for bandwidth: the controller's answer is
+ * given, the old endpoint keeps its ring and streams again, and what was
+ * taken for the new one is given back. */
+static void iso_refused_row(void)
+{
+    struct usb_command_result result;
+    struct usb_completion c;
+    struct usb_endpoint ep = iso_ep(1, USB_DIR_IN, 1024, 2);
+    struct usb_iso_transfer *x;
+    uint32_t *old;
+    unsigned pages;
+    int drop = 3;
+
+    CHECK("iso refused: the device comes up", iso_up(0));
+    x = iso_make(0, 32, ISO_PACKET, 1, 0);
+    xhci_iso_submit(hc, 1, 3, x);
+    iso_run(3, 16, 0);
+    xhci_events(hc);
+    CHECK("iso refused: a transfer is stopped part way", iso_quiesce(3, 0));
+    CHECK("iso refused: and reported", iso_reported(x, &c) && c.status == USB_XFER_FAILED);
+    old = hc->slots[1].ring[3];
+    pages = arena_out();
+    ep.max_esit_payload = 49152;
+    command_answer_code = USB_NO_BANDWIDTH;
+    CHECK("iso refused: an exchange for a larger endpoint is issued",
+          xhci_endpoints_reconfigure(hc, 1, &drop, 1, &ep, 1) == 0);
+    CHECK("iso refused: asking for its bandwidth",
+          (context_entry(hc, hc->input_ctx, 4)[4] >> 16) == (49152u & 0xFFFFu) &&
+              (context_entry(hc, hc->input_ctx, 4)[0] >> 24) == 0 &&
+              (context_entry(hc, hc->input_ctx, 4)[4] & 0xFFFFu) == (49152u & 0xFFFFu));
+    CHECK("iso refused: and the new ring was taken", arena_out() == pages + XHCI_ISO_RING_SEGS);
+    xhci_events(hc);
+    CHECK("iso refused: the controller refuses for bandwidth",
+          xhci_command_done(hc, &result) == -1 && result.code == USB_NO_BANDWIDTH);
+    CHECK("iso refused: the old endpoint is as it was",
+          hc->slots[1].ring[3] == old && hc->slots[1].open[3] && hc->slots[1].kind[3].iso &&
+              hc->slots[1].kind[3].max_packet == 1024u && hc->reconf.active == 0);
+    CHECK("iso refused: and the new ring given back", arena_out() == pages);
+    x = iso_make(1, 32, ISO_PACKET, 1, 0);
+    CHECK("iso refused: the old endpoint takes a transfer", xhci_iso_submit(hc, 1, 3, x) == 0);
+    iso_run(3, 32, 0);
+    xhci_events(hc);
+    CHECK("iso refused: and streams it whole", iso_reported(x, &c) &&
+                                                   iso_packets(x, 0, 31, USB_XFER_OK, ISO_PACKET) &&
+                                                   iso_landed(x, 17));
+}
+
+/* The isochronous rows, each run alone by its name after `--iso=`, or all
+ * with `--iso-only`. */
+static const struct {
+    const char *name;
+    void (*run)(void);
+} iso_rows[] = {
+    {"packets32", iso_packets32_row}, {"short", iso_short_row},
+    {"missed", iso_missed_row},       {"underrun", iso_underrun_row},
+    {"stop", iso_stop_row},           {"reconfigure", iso_reconfigure_row},
+    {"refused", iso_refused_row},
+};
+
+/** Run the isochronous row named `name`, or every one for NULL. Returns -1
+ * for a name that is no row. */
+static int iso_select(const char *name)
+{
+    unsigned i;
+    int found = 0;
+
+    for (i = 0; i < sizeof(iso_rows) / sizeof(iso_rows[0]); i++) {
+        if (!name || strcmp(name, iso_rows[i].name) == 0) {
+            iso_rows[i].run();
+            found = 1;
+        }
+    }
+    return found ? 0 : -1;
+}
+
+/** Run `--iso-only`, the isochronous rows alone, or `--iso=NAME`, the one
+ * named: 0 when they pass, 1 when one fails, 2 for an argument that names
+ * no row. */
+static int iso_main(const char *arg)
+{
+    int named = arg[0] == '-' && arg[1] == '-' && arg[2] == 'i' && arg[3] == 's' && arg[4] == 'o' &&
+                arg[5] == '=';
+
+    model_reset();
+    discover();
+    if ((!named && strcmp(arg, "--iso-only") != 0) || iso_select(named ? arg + 6 : 0) != 0) {
+        printf("xhci_hosttest: no row %s\n", arg);
+        return 2;
+    }
+    if (fails == 0) {
+        printf("xhci_hosttest: OK\n");
+        return 0;
+    }
+    printf("xhci_hosttest: %d failures\n", fails);
+    return 1;
+}
+
+/** Run every row, or with `--iso-only` the isochronous rows alone, or with
+ * `--iso=NAME` the one named. */
+int main(int argc, char **argv)
 {
     struct usb_location root0 = root_at(0);
     const struct xhci_caps *c;
     struct usb_port_status status;
     struct usb_command_result result;
     unsigned i;
+
+    if (argc == 2) {
+        return iso_main(argv[1]);
+    }
 
     /* Finding the controller. */
     model_reset();
@@ -3972,6 +4874,7 @@ int main(void)
     }
 
     dma32_rows();
+    iso_select(0);
 
     if (fails == 0) {
         printf("xhci_hosttest: OK\n");

@@ -588,12 +588,12 @@ tests/host/wlan_mlme_hosttest.c:open_association complexity 26 a test's rows, ea
 
 tests/host/wsim_hosttest.c:send_frame params 7 the parameters are the arguments of one call the test makes, passed through
 
-tests/host/xhci_hosttest.c:doorbell_rung complexity 26 a test's rows, each a case, read as one table
+tests/host/xhci_hosttest.c:doorbell_rung complexity 29 a test's rows, each a case, read as one table
 tests/host/xhci_hosttest.c:endpoint_doorbell complexity 38 a test's rows, each a case, read as one table
 tests/host/xhci_hosttest.c:endpoint_doorbell nesting 6 a test's rows, each a case, read as one table
-tests/host/xhci_hosttest.c:main complexity 116 a test's rows, each a case, read as one table
-tests/host/xhci_hosttest.c:main lines 1732 a test's rows, each a case, read as one table
-tests/host/xhci_hosttest.c:model_reset lines 108 a test's rows, each a case, read as one table
+tests/host/xhci_hosttest.c:main complexity 117 a test's rows, each a case, read as one table
+tests/host/xhci_hosttest.c:main lines 1735 a test's rows, each a case, read as one table
+tests/host/xhci_hosttest.c:model_reset lines 109 a test's rows, each a case, read as one table
 tests/host/xhci_hosttest.c:model_w32 complexity 40 a test's rows, each a case, read as one table
 tests/host/xhci_hosttest.c:model_w32 lines 125 a test's rows, each a case, read as one table
 
