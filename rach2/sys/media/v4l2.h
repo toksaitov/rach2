@@ -59,9 +59,11 @@ struct v4l2_dev_ops {
 };
 
 /**
- * Make a video device: its node, the lowest free minor, and its sysfs
- * entry below `parent`, a sysfs directory handle (the USB interface's, or
- * the platform's for the test device), with its add uevent.
+ * Make a video device with the lowest free minor. kvideod, woken, then
+ * makes its node in /dev and its sysfs entry below `parent`, a sysfs
+ * directory handle (the USB interface's, or the platform's for the test
+ * device), or below /sys/devices/virtual when that is 0 or gone, and sends
+ * its add uevent.
  *
  * `name` is the card's, as QUERYCAP and the `name` attribute give it, and
  * `bus_info` QUERYCAP's; both are copied. Does not sleep, so a driver may
@@ -102,9 +104,11 @@ void v4l2_buffer_done(struct v4l2_dev *dev, struct v4l2_kbuf *kbuf, uint32_t byt
  *
  * The device is marked gone; its queued and filling buffers return with
  * `V4L2_BUF_FLAG_ERROR`; the sleepers in `VIDIOC_DQBUF` and `poll` wake;
- * the node and its sysfs entry go, with a remove uevent; and every later
- * call on a file still open on it fails with ENODEV. No driver call is made
- * after it.
+ * every later call on a file still open on it fails with ENODEV; and
+ * kvideod, woken, withdraws the node and its sysfs entry, with a remove
+ * uevent, and then frees its minor. No driver call is made after it. A
+ * buffer the driver took and has not handed back stays valid until it is
+ * handed back, or until the device's memory goes.
  */
 void v4l2_disconnect(struct v4l2_dev *dev);
 
@@ -116,6 +120,23 @@ void v4l2_disconnect(struct v4l2_dev *dev);
  * outlives the stream and the device. NULL is ignored.
  */
 void v4l2_put(struct v4l2_dev *dev);
+
+/**
+ * Start kvideod, the worker that publishes and withdraws the video nodes in
+ * /dev and /sys, after publishing those registered before it, once kernel
+ * threads can run. Called once, as the first process starts.
+ */
+void v4l2_start(void);
+
+struct process;
+
+/**
+ * Start a kernel thread named `name` at `entry`, which never returns, as a
+ * video driver's own worker; it begins holding the big lock, as kernel
+ * code does. The thread, or NULL, logged, when no record or stack could be
+ * had. Process context.
+ */
+struct process *v4l2_kthread(const char *name, void (*entry)(void));
 
 /**
  * The kernel's test device, `vtest`: on a boot with `rach2.vtest=1`, a

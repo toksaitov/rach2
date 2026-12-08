@@ -66,6 +66,7 @@
 #include "sys/latency.h"
 #include "sys/input.h"
 #include "sys/usb/usb.h"
+#include "sys/media/v4l2.h"
 #include "sys/block/block.h"
 #include "sys/block/ahci.h"
 #include "sys/block/nvme.h"
@@ -2019,6 +2020,7 @@ static void enter_program(struct mm *mm, const char *name, uintptr_t entry, uint
         tty_console_thread_start();
         virtio_console_thread_start();
         evdev_sysfs_start();
+        v4l2_start();
     }
 
     if (!init_is_starting) {
@@ -5315,6 +5317,7 @@ void kernel_main(const struct boot_info *boot)
     start_virtio();
     start_network();
     drm_start();
+    vtest_init();
     pstore_start();
     printk_params_start();
     blank_params_start();
