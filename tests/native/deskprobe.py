@@ -309,9 +309,31 @@ def rms(path):
     return 0
 
 
+def gi_python():
+    """Give the Debian Python that GLib's bindings were built for, named by
+    the extension of /usr/lib/python3/dist-packages/gi, or None."""
+    for so in sorted(os.listdir("/usr/lib/python3/dist-packages/gi")):
+        if so.startswith("_gi.cpython-3") and so.endswith(".so"):
+            return "/usr/bin/python3." + so.split("-")[1][len("3"):]
+    return None
+
+
 def bus(which):
-    """Print the bus's id and the process of each of its connections."""
-    import gi
+    """Print the bus's id and the process of each of its connections.
+
+    GLib's bindings are Debian's, built for Debian's Python, while python3
+    may be the GNU root's newer port; the probe runs itself again under
+    the Python the bindings name when it cannot import them."""
+    try:
+        import gi
+    except ImportError:
+        try:
+            other = gi_python()
+        except OSError:
+            other = None
+        if other is None or os.path.realpath(other) == os.path.realpath(sys.executable):
+            raise
+        os.execv(other, [other, os.path.abspath(__file__), "bus", which])
     gi.require_version("Gio", "2.0")
     from gi.repository import Gio, GLib
 
