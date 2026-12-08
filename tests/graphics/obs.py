@@ -581,6 +581,29 @@ class Socket:
                                                       status.get("comment", "")))
         return reply["d"].get("responseData") or {}
 
+    def request_on_graphics(self, kind, data):
+        """Send request `kind` with `data` alone in a batch of execution type
+        SerialFrame, which OBS runs on its graphics thread, and give its
+        responseData; a request OBS refuses fails the row. A screen source
+        made on the WebSocket's own thread stays 0x0: its portal session
+        waits for a D-Bus reply that the thread's GLib context never
+        dispatches, where the graphics thread uses the default context."""
+        self.serial += 1
+        ident = "batch-%d" % self.serial
+        self.send({"op": 8, "d": {"requestId": ident, "haltOnFailure": True, "executionType": 1,
+                                  "requests": [{"requestType": kind, "requestId": kind,
+                                                "requestData": data}]}})
+        while True:
+            reply = self.receive()
+            if reply.get("op") == 9 and reply["d"].get("requestId") == ident:
+                break
+        results = reply["d"].get("results") or [{}]
+        status = results[0].get("requestStatus") or {}
+        if not status.get("result"):
+            raise Failed("OBS refused %s %s in a batch: %s %s" % (
+                kind, json.dumps(data), status.get("code"), status.get("comment", "")))
+        return results[0].get("responseData") or {}
+
     def close(self):
         """Close the connection."""
         self.sock.close()
@@ -875,8 +898,10 @@ class Run:
             raise Failed("OBS offers no PipeWire screen source: %s" % " ".join(sorted(kinds)))
         scene = ws.request("GetCurrentProgramScene")
         scene = scene.get("sceneName") or scene.get("currentProgramSceneName")
-        ws.request("CreateInput", {"sceneName": scene, "inputName": "Screen", "inputKind": kind,
-                                   "inputSettings": {"ShowCursor": False}, "sceneItemEnabled": True})
+        ws.request_on_graphics("CreateInput", {"sceneName": scene, "inputName": "Screen",
+                                               "inputKind": kind,
+                                               "inputSettings": {"ShowCursor": False},
+                                               "sceneItemEnabled": True})
         sink = as_user(["pactl", "get-default-sink"], self.state)
         if sink.returncode != 0 or not sink.stdout.strip():
             raise Failed("pactl get-default-sink: status %d: %s" % (sink.returncode, sink.stdout.strip()))
