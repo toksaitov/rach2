@@ -3025,27 +3025,38 @@ struct td_pieces {
     uint32_t n;
 };
 
-/**
- * The kernel's address of piece `i` of record `t`: a transfer's pieces lie
- * one after another from `base`, an isochronous transfer's in its packets.
- * Called for each piece in order, with `*within`, zero at the first, the
- * bytes before the piece in its run.
- */
-static uint8_t *piece_va(const struct xhci_td *t, uint8_t *base, const uint32_t *len, uint32_t i,
-                         uint32_t *within)
-{
-    uint8_t *va;
+/* Where a walk of a record's pieces is: the bytes before the next piece in
+ * its run, and the packet of the last piece walked. */
+struct piece_walk {
+    uint32_t within;
+    uint32_t pkt;
+};
 
-    if (t->iso) {
-        if (i > 0 && t->pkt[i] != t->pkt[i - 1]) {
-            *within = 0;
-        }
-        va = t->iso->buffer + t->iso->packets[t->pkt[i]].offset + *within;
-    } else {
-        va = base + *within;
+/**
+ * Step walk `w`, zeroed before the first piece, to piece `i` of record `t`,
+ * of `len` bytes, and return the piece's place in its run: a transfer's
+ * pieces lie one after another, an isochronous transfer's in its packets,
+ * each packet a run of its own.
+ */
+static uint32_t piece_step(const struct xhci_td *t, struct piece_walk *w, uint32_t i, uint32_t len)
+{
+    uint32_t at;
+
+    if (t->iso && (i == 0 || t->pkt[i] != w->pkt)) {
+        w->within = 0;
     }
-    *within += len[i];
-    return va;
+    w->pkt = t->iso ? t->pkt[i] : 0u;
+    at = w->within;
+    w->within += len;
+    return at;
+}
+
+/** The kernel's address of the piece `piece_step` put at `at` in its run:
+ * from `base`, or in its packet of an isochronous record. */
+static uint8_t *piece_va(const struct xhci_td *t, const struct piece_walk *w, uint8_t *base,
+                         uint32_t at)
+{
+    return t->iso ? t->iso->buffer + t->iso->packets[w->pkt].offset + at : base + at;
 }
 
 /**
@@ -3064,7 +3075,8 @@ static int td_bounce(struct xhci_ctrl *hc, struct xhci_td *t, uint8_t *base, int
     uintptr_t *phys = p->phys;
     const uint32_t *len = p->len;
     uint32_t pieces = p->n;
-    uint32_t i, j, within = 0;
+    struct piece_walk w;
+    uint32_t i, j;
     int need = 0;
 
     for (i = 0; !hc->dma64 && i < pieces; i++) {
@@ -3080,8 +3092,10 @@ static int td_bounce(struct xhci_ctrl *hc, struct xhci_td *t, uint8_t *base, int
         return -1;
     }
     b = t->bounce;
+    w.within = 0;
+    w.pkt = 0;
     for (i = 0; i < pieces; i++) {
-        uint8_t *at = piece_va(t, base, len, i, &within);
+        uint8_t *at = piece_va(t, &w, base, piece_step(t, &w, i, len[i]));
 
         b->to[i] = 0;
         b->len[i] = len[i];
@@ -3110,18 +3124,16 @@ static int td_bounce(struct xhci_ctrl *hc, struct xhci_td *t, uint8_t *base, int
 static void td_unbounce(struct xhci_td *t)
 {
     struct xhci_bounce *b = t->bounce;
-    uint32_t i, j, within = 0;
+    struct piece_walk w;
+    uint32_t i, j;
 
-    for (i = 0; b && i < b->pieces; within += b->len[i], i++) {
-        uint32_t limit = t->moved;
+    w.within = 0;
+    w.pkt = 0;
+    for (i = 0; b && i < b->pieces; i++) {
+        uint32_t at = piece_step(t, &w, i, b->len[i]);
+        uint32_t limit = t->iso ? t->iso->packets[w.pkt].actual : t->moved;
 
-        if (t->iso) {
-            if (i > 0 && t->pkt[i] != t->pkt[i - 1]) {
-                within = 0;
-            }
-            limit = t->iso->packets[t->pkt[i]].actual;
-        }
-        for (j = 0; b->to[i] && j < b->len[i] && within + j < limit; j++) {
+        for (j = 0; b->to[i] && j < b->len[i] && at + j < limit; j++) {
             b->to[i][j] = b->page[i][j];
         }
     }
