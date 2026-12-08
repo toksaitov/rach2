@@ -116,6 +116,16 @@ need python3
 probe python3 --version
 admin apt-get install -y python3
 
+# The obs suite decodes OBS's recording on the host with FFmpeg and reads
+# its frames and sound with NumPy (tests/graphics/obs.py).
+need ffmpeg ffprobe
+probe @TOOL@ -version
+admin apt-get install -y ffmpeg
+
+need numpy
+probe python3 -c 'import numpy'
+admin apt-get install -y python3-numpy
+
 need openssl
 probe openssl version
 admin apt-get install -y openssl
@@ -232,6 +242,16 @@ user brew install cppcheck shellcheck clang-format
 need xorriso
 probe xorriso -version
 user brew install xorriso
+
+# The obs suite decodes OBS's recording on the host with FFmpeg and reads
+# its frames and sound with NumPy (tests/graphics/obs.py).
+need ffmpeg ffprobe
+probe @TOOL@ -version
+user brew install ffmpeg
+
+need numpy
+probe python3 -c 'import numpy'
+user brew install numpy
 
 need tmux
 probe tmux -V
