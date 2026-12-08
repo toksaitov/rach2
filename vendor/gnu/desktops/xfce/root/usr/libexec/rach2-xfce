@@ -1,0 +1,38 @@
+#!/bin/sh
+# Start Xfce on labwc under the desktop session's D-Bus.
+set -eu
+
+if [ "${1:-}" = --session ]; then
+    # Labwc starts its primary client before running autostart.
+    dbus-update-activation-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP
+    exec xfce4-session
+fi
+
+defaults=/etc/xdg/rach2-xfce
+export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+export XDG_CONFIG_DIRS="$defaults:${XDG_CONFIG_DIRS:-/etc/xdg}"
+export XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+export XDG_MENU_PREFIX="${XDG_MENU_PREFIX:-xfce-}"
+export DESKTOP_SESSION="${DESKTOP_SESSION:-xfce}"
+export GDK_BACKEND="${GDK_BACKEND:-wayland,x11}"
+export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-wayland}"
+export CLUTTER_BACKEND="${CLUTTER_BACKEND:-gdk}"
+export SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-wayland}"
+export MOZ_ENABLE_WAYLAND=1
+
+# Debian's game entries use unqualified commands in /usr/games.
+case ":$PATH:" in
+    *:/usr/games:*) ;;
+    *) export PATH="$PATH:/usr/games" ;;
+esac
+
+config=$XDG_CONFIG_HOME/xfce4/labwc
+mkdir -p "$config"
+for file in rc.xml environment autostart; do
+    if [ ! -e "$config/$file" ] && [ ! -L "$config/$file" ]; then
+        cp "$defaults/labwc/$file" "$config/$file"
+    fi
+done
+
+exec labwc --config-dir "$config" --config "$config/rc.xml" \
+    --session '/usr/libexec/rach2-xfce --session'
