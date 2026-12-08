@@ -51,6 +51,9 @@
 #define USB_KIND_HID     1
 #define USB_KIND_STORAGE 2
 #define USB_KIND_HUB     3
+/* A device whose interfaces only the class drivers of `usb_class_drivers`
+ * take. */
+#define USB_KIND_CLASS   4
 
 /* The hub class, from the USB 2.0 specification's chapter 11: class 9, and
  * a protocol that says what translates for the devices below it. */
@@ -284,20 +287,27 @@ int usb_core_busy(void);
  * interrupts off, and must not sleep. `match` returns 1 to claim the
  * function and 0 to pass it by; `attach` returns 0, or -errno, after which
  * the driver is called no more for that function. The core routes every
- * completion on an endpoint the function opened, endpoint zero's requests of
- * its own among them, to the driver's `completion`.
+ * completion on an endpoint the function opened to the driver's
+ * `completion`; a control request of `usb_core_control_wait` ends in its
+ * caller instead.
  *
  * Removal runs in this order, in the pump: the core marks the function
  * gone, so every later call on it returns -ENODEV and every sleeper in a
  * `_wait` call wakes with it; calls `gone`, in which the driver stops
  * submitting and wakes its own sleepers; stops each endpoint the function
- * opened and its requests on endpoint zero, whose transfers come back
- * through `completion` with `USB_XFER_FAILED`, and, if a stop fails,
- * disables the device's slot, which retires every transfer the controller
- * holds; and after the last retirement calls `detach`, once. The function's
- * record and the driver's transfer storage stay valid until `detach`; what
- * may sleep in the driver's cleanup runs later, in process context, when
- * the driver's last reference goes.
+ * opened, whose transfers come back through `completion` with
+ * `USB_XFER_FAILED`, and endpoint zero while a request of the function is
+ * on it; if a stop fails, disables the device's slot, which retires every
+ * transfer the controller holds; and after the last retirement calls
+ * `detach`, once. A slot that is never given back leaves the function
+ * undetached and its storage held, since the controller may still write
+ * into it. The function's record and the driver's transfer storage stay
+ * valid until `detach`, and the driver uses the record no more after it;
+ * what may sleep in the driver's cleanup runs later, in process context,
+ * when the driver's last reference goes.
+ *
+ * The calls from process context take the big lock's caller as every
+ * system call is, and run with interrupts off, which keeps the pump out.
  */
 
 /* The longest data stage of a control request a class driver sends: one
@@ -437,23 +447,44 @@ int usb_core_iso_submit(struct usb_function *function, int endpoint,
 /*
  * The USB devices and interfaces in sysfs (`usb_sysfs.c`): every device's
  * directory in /sys/devices/usb and its link in /sys/bus/usb/devices, with
- * `idVendor`, `idProduct`, `serial`, `manufacturer`, `product`, `busnum`,
- * `devnum` and `speed`, and each interface's, with `bInterfaceClass`,
- * `bInterfaceSubClass`, `bInterfaceProtocol` and `driver`, and their
- * uevents. The core calls the first two from the pump.
+ * `idVendor`, `idProduct`, `bcdDevice`, `serial`, `manufacturer`,
+ * `product`, `busnum`, `devnum` and `speed`, and each interface's, with
+ * `bInterfaceClass`, `bInterfaceSubClass`, `bInterfaceProtocol` and
+ * `driver`, and their uevents. A HID interface that runs is published by
+ * the input devices' publisher (`evdev_sysfs.c`), below which its event
+ * devices go, and every other interface here.
+ *
+ * The core calls the first two from the pump, where nothing of /sys can be
+ * made; they count a change and wake the worker that publishes, kinputd,
+ * which calls `usb_sysfs_sync` with the big lock held. A sync compares each
+ * table entry's device (`usb_core_sys_device`) with what it published, and
+ * withdraws and publishes what differs.
  */
 
-/** Publish the device at table entry `index`, which has just started
- * running, and its interfaces, with their add uevents. */
+/** Note that the device at table entry `index` has started running. */
 void usb_sysfs_device_add(int index);
 
-/** Withdraw the device at table entry `index` and its interfaces, with
- * their remove uevents, before its entry is freed. */
+/** Note that the device at table entry `index` has gone, before its entry
+ * is freed. */
 void usb_sysfs_device_remove(int index);
+
+/** The changes the two calls above have counted, which the worker compares
+ * with the count it last synced at. */
+uint32_t usb_sysfs_changes(void);
+
+/** Bring /sys to the devices running now, with the big lock held: when
+ * `phase` is 0, withdraw the devices that have gone, with their remove
+ * uevents, the interfaces' first; when it is 1, publish the new ones, with
+ * their add uevents, the device's first. The input devices' sync runs
+ * between the two, so that an event device goes before its USB device and
+ * comes after it. */
+void usb_sysfs_sync(int phase);
 
 /** The sysfs handle of the directory of interface `ifnum` of the device at
  * table entry `index`, the parent of a class driver's device below it, as a
- * camera's video device; -errno when there is none. */
+ * camera's video device, published first if it is not yet; -ENOENT when
+ * the device or the interface is not there or the interface is a HID
+ * interface's that runs. Process context, with the big lock held. */
 int usb_sysfs_interface(int index, int ifnum);
 
 /* A running device as /sys/bus/usb/devices names it: its bus, the number
@@ -474,6 +505,43 @@ struct usb_sys_row {
     int ifsubclass; /* bInterfaceSubClass, 1 for one with a boot protocol */
     int ifprotocol; /* bInterfaceProtocol, 1 a boot keyboard and 2 a mouse */
 };
+
+/* The interfaces of a configuration that /sys shows at most. */
+#define USB_SYS_INTERFACES 32
+
+/** One interface of a running device as /sys shows it. */
+struct usb_sys_interface {
+    int number;    /* bInterfaceNumber */
+    int alternate; /* bAlternateSetting of the setting in use */
+    int class_code;
+    int subclass;
+    int protocol;
+    /* The driver bound to it, a string that outlives the device: "usbhid",
+     * "hub", "usb-storage" or a class driver's name; NULL for none. */
+    const char *driver;
+    int hid; /* a HID interface that runs, which `evdev_sysfs.c` publishes */
+};
+
+/** A running device as /sys shows it, a copy taken at one moment. */
+struct usb_sys_device {
+    struct usb_sys_row row; /* its place and identity, its first interface's */
+    uint32_t generation;    /* new each time an entry starts running a device */
+    int speed;              /* one of the `USB_SPEED_` values */
+    int device_class;       /* bDeviceClass, bDeviceSubClass, bDeviceProtocol */
+    int device_subclass;
+    int device_protocol;
+    char manufacturer[128]; /* its strings in UTF-8, "" for none */
+    char product[128];
+    char serial[128];
+    int interfaces; /* how many `interface` has */
+    struct usb_sys_interface interface[USB_SYS_INTERFACES];
+};
+
+/** Fill `out` with the device of table entry `index`, every interface of
+ * its configuration among them; 0, or -1 when the entry is not a running
+ * device. Read with interrupts off, so a device the pump takes away is read
+ * whole or not at all. */
+int usb_core_sys_device(int index, struct usb_sys_device *out);
 
 /** Fill `row` for the device of table entry `index`, with the first
  * interface it drives, a HID device's first that was not given up; 0, or -1

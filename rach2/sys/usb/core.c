@@ -36,6 +36,14 @@
 #include "msc.h"
 #include "../block/usbdisk.h"
 #include "xhci.h"
+#ifndef RACH2_HOSTTEST
+#include "../proc/wait_queue.h"
+#else
+/* The host test's: its sleep runs the model controller and the pump until
+ * the condition holds. */
+void class_wake(void);
+void class_sleep(int (*done)(void *), void *arg);
+#endif
 
 /* The standard requests this kernel sends, and the descriptor types it asks
  * for. Everything else a device offers is left alone. */
@@ -106,45 +114,53 @@
 #define ADDRESS_TRIES 4
 
 /* Where a device is in its enumeration. */
-#define ST_FREE       0
-#define ST_SETTLING   1
-#define ST_RESETTING  2
-#define ST_SLOT       3
-#define ST_ADDRESS    4
-#define ST_DESC8      5
-#define ST_PACKET     6
-#define ST_DESC18     7
-#define ST_CONFIG9    8
-#define ST_CONFIGALL  9
-#define ST_OPEN_EP    10
+#define ST_FREE         0
+#define ST_SETTLING     1
+#define ST_RESETTING    2
+#define ST_SLOT         3
+#define ST_ADDRESS      4
+#define ST_DESC8        5
+#define ST_PACKET       6
+#define ST_DESC18       7
+#define ST_CONFIG9      8
+#define ST_CONFIGALL    9
+#define ST_OPEN_EP      10
 /* A stick has two endpoints and the controller takes one command each. */
-#define ST_OPEN_EP2   18
-#define ST_SET_CONFIG 11
-#define ST_RUNNING    12
-#define ST_CLOSING    14
-#define ST_HALTED     16
+#define ST_OPEN_EP2     18
+#define ST_SET_CONFIG   11
+#define ST_RUNNING      12
+#define ST_CLOSING      14
+#define ST_HALTED       16
 /* A device whose slot the controller never gave back. The entry is not free
  * and never will be: the controller may still write into the rings and the
  * context that slot names, so nothing of this device is reused. */
-#define ST_TOMBSTONE  17
+#define ST_TOMBSTONE    17
 /* Every slot the controller has is taken. The device keeps its entry and its
  * reset, and asks again every STEP_MS until one comes free. */
-#define ST_SLOTWAIT   19
+#define ST_SLOTWAIT     19
 /* A port's reset has ended and the device is given RECOVERY_MS. */
-#define ST_RECOVERY   20
+#define ST_RECOVERY     20
 /* An Address Device failed; the command ring is waited for before the port
  * is reset again. */
-#define ST_READDRESS  21
+#define ST_READDRESS    21
 /* A keyboard, mouse or other HID device is read before it runs: its strings,
  * and SET_IDLE and the report descriptor of each of its HID interfaces, one
  * control transfer each, `hid_step` and `hid_if` saying which
  * (ST_HIDSETUP); a request it refused leaves its control endpoint halted,
  * which is reset before the next (ST_EP0RESET). */
-#define ST_HIDSETUP   22
-#define ST_EP0RESET   23
+#define ST_HIDSETUP     22
+#define ST_EP0RESET     23
 /* The interrupt IN endpoint of a HID device's interface `hid_if` past its
  * first is to be opened; the controller takes one command each. */
-#define ST_OPEN_HID   24
+#define ST_OPEN_HID     24
+/* The endpoints of alternate setting zero of the functions the class
+ * drivers matched are opened, the `fn_cursor`th next, one command each
+ * (ST_OPEN_FN), and its answer awaited (ST_OPEN_FN_WAIT). */
+#define ST_OPEN_FN      25
+#define ST_OPEN_FN_WAIT 26
+/* A device of another kind than HID has its strings read, `hid_step` the
+ * one asked for, before its driver takes it. */
+#define ST_STRINGS      27
 
 /* The steps of ST_HIDSETUP, in their order: the device's strings, then the
  * requests of each interface, from HS_IDLE to HS_PROTOCOL. */
@@ -161,6 +177,147 @@
 /* The bytes of a device's manufacturer, product or serial string in UTF-8,
  * with its terminator, as Linux's HID name holds them. */
 #define STRING_MAX 128
+
+/* ---- the class drivers' records ---- */
+
+/* How long a class driver's control request may take from the moment it is
+ * given to the controller, Linux's USB_CTRL_GET_TIMEOUT. */
+#define CONTROL_WAIT_MS 5000u
+
+/* The bit of a transfer's generation that marks a class driver's request on
+ * endpoint zero; the core's own requests there have generation 0. */
+#define CLASS_GENERATION 0x80000000u
+
+/* The descriptors of a configuration the class drivers' parse reads beside
+ * interfaces and endpoints: an interface association, and a SuperSpeed
+ * endpoint's companion. */
+#define DESC_ASSOCIATION  11
+#define DESC_SS_COMPANION 48
+
+/* SET_INTERFACE, the standard request that selects an alternate setting. */
+#define REQ_SET_INTERFACE 11
+
+struct usb_cfg;
+
+/*
+ * A control request of a class driver on endpoint zero, an object of its
+ * own so that it outlives whichever of its holders lets go first: the
+ * process sleeping in `usb_core_control_wait`, the pump while the request
+ * is queued or the controller has it, and a change of setting that sent it.
+ * It holds a reference to its device's block of functions, and its data
+ * stage is `length` bytes after the record, which the controller writes.
+ */
+struct class_request {
+    struct class_request *next; /* the next in its device's queue */
+    struct usb_cfg *cfg;
+    int refs;
+    int done;   /* `result` is final, and the sleeper may wake */
+    int result; /* the data stage's bytes moved, or -errno */
+    int direction;
+    uint32_t length;
+    uint32_t generation; /* CLASS_GENERATION and a sequence number */
+    uint32_t deadline;   /* the `core_ms` by which it must end, once given out */
+    uint8_t setup[8];
+    uint8_t *data;
+};
+
+/*
+ * An endpoint a function has open, and the transfers the controller has on
+ * it, oldest first in a ring from `head`: each one's length, generation and,
+ * for an isochronous one, its structure, so that a transfer the controller
+ * retires without reporting can be reported as failed in its place.
+ */
+struct class_endpoint {
+    int dci;     /* its handle; 0 for a free record */
+    int iface;   /* the index of its interface in the function */
+    int iso;     /* an isochronous endpoint */
+    int stopped; /* quiesced, for removal or a change of setting */
+    int out;     /* transfers the controller has */
+    int head;
+    uint32_t length[USB_ISO_IN_FLIGHT];
+    uint32_t generation[USB_ISO_IN_FLIGHT];
+    const struct usb_iso_transfer *transfer[USB_ISO_IN_FLIGHT];
+};
+
+/* The steps of a change of alternate setting (`usb_core_set_interface_wait`),
+ * in their order: the old setting's endpoints quiesced and their transfers
+ * reported, the endpoints exchanged by one Configure Endpoint and its
+ * answer, SET_INTERFACE and its answer, and, when that failed, the old
+ * endpoints put back and that command's answer. */
+#define SJ_QUIESCE    1
+#define SJ_EXCHANGE   2
+#define SJ_EXCHANGING 3
+#define SJ_SET        4
+#define SJ_SETTING    5
+#define SJ_RESTORE    6
+#define SJ_RESTORING  7
+
+/** A change of alternate setting in progress on a function. */
+struct class_job {
+    int step;    /* one of the SJ_ values, 0 for none */
+    int iface;   /* the interface's index in the function */
+    int setting; /* the index of the setting asked for */
+    int done;    /* `result` is final */
+    int result;
+    int error;                     /* SET_INTERFACE's, while the old setting is put back */
+    uint32_t deadline;             /* the step's, in `core_ms` */
+    struct class_request *request; /* its SET_INTERFACE, with a reference */
+};
+
+/** A function of a device and the core's state of it. A class driver's
+ * pointer is to `f`, the record's first member. */
+struct class_fn {
+    struct usb_function f;
+    struct usb_cfg *cfg;
+    int excluded; /* an interface of it is the HID, hub or storage driver's */
+    int attached; /* `attach` returned 0 */
+    int detached; /* `detach` was called */
+    int eps;      /* how many `ep` has */
+    struct class_endpoint *ep;
+    struct class_job job;
+};
+
+/*
+ * A configured device's configuration and functions, one block from the
+ * heap: the configuration's bytes, which the alternate settings' `extra`
+ * point into, every function with its interfaces, settings and endpoints,
+ * the interfaces /sys shows, and the class drivers' requests on endpoint
+ * zero. The device record holds it until its entry is freed; a request or
+ * a sleeper may hold it longer, and a function not yet detached holds it
+ * for ever, since the controller may still write into its driver's storage.
+ */
+struct usb_cfg {
+    struct usb_cfg *next; /* on `cfg_dead`, once the record let it go */
+    int refs;             /* the requests and the sleepers that hold it */
+    int released;         /* the device record let it go */
+    uint8_t *bytes;
+    int length;
+    int functions;
+    struct class_fn *fn;
+    int ifaces; /* the interfaces /sys shows, in bInterfaceNumber order */
+    struct {
+        int number, class_code, subclass, protocol;
+    } iface[USB_SYS_INTERFACES];
+    /* The class drivers' requests waiting for endpoint zero, the one the
+     * controller has, and its completion; whether endpoint zero is to be
+     * quiesced after a request that failed or timed out. */
+    struct class_request *queue, *queue_tail, *out;
+    int have_ep0;
+    struct usb_completion ep0_done;
+    int ep0_quiesce;
+    uint32_t sequence;
+    /* The removal: 0 before the endpoints' stops, 1 while they run, 2 once
+     * they ended or one failed (`stop_failed`); `grace` is the `core_ms` by
+     * which the controller must have reported the stopped endpoints'
+     * isochronous transfers. */
+    int stop_phase;
+    int stop_failed;
+    uint32_t grace;
+};
+
+/* The transfers a bulk or interrupt endpoint takes at once, the controller
+ * driver's transfer records (`XHCI_TD_RECORDS`). */
+#define CLASS_BULK_IN_FLIGHT 2
 
 /*
  * One HID interface of a device, which runs on its own as Linux's usbhid runs
@@ -291,8 +448,21 @@ struct usb_device_state {
      * on another kind of device. */
     int ep_dci;
     int ep_out_dci;
-    /* The interface it is driven by, a HID device's first. */
+    /* The interface it is driven by, a HID device's first, or the first
+     * interface of the first function a class driver matched. */
     struct usb_interface_info interface;
+    /* The device descriptor's bDeviceClass, bDeviceSubClass and
+     * bDeviceProtocol. */
+    uint8_t device_class;
+    uint8_t device_subclass;
+    uint8_t device_protocol;
+    /* Its configuration and functions, from the heap, once it was read
+     * whole; a configuration longer than `buffer` is read into
+     * `config_long`, of `config_length` bytes, first. */
+    struct usb_cfg *cfg;
+    uint8_t *config_long;
+    int fn_cursor;       /* the function endpoint ST_OPEN_FN opens next */
+    uint32_t generation; /* given when it started running, for /sys */
 };
 
 /*
@@ -358,10 +528,15 @@ static void hid_ifs_release(struct usb_device_state *d)
     d->hid = 0;
 }
 
-/** Give back entry `i`'s frame, its interfaces' and its long buffers. */
+static void cfg_release(struct usb_cfg *cfg);
+
+/** Give back entry `i`'s frame, its interfaces' and its long buffers, and
+ * let go of its configuration's block. */
 static void dev_release(int i)
 {
     if (devices[i]) {
+        cfg_release(devices[i]->cfg);
+        kfree(devices[i]->config_long);
         hid_ifs_release(devices[i]);
         kfree(devices[i]->long_output);
         free_kernel_frame(devices[i]);
@@ -674,6 +849,7 @@ static int expired(const struct usb_device_state *d)
 }
 
 static void subtree_gone(int hub);
+static void fn_gone_all(struct usb_device_state *d);
 
 /**
  * A device's place as a path, `5` for root port 5 and `5.2` for port 2 of a
@@ -730,8 +906,10 @@ static void device_gone(int i)
         return;
     }
     subtree_gone(i);
+    fn_gone_all(d);
     if (d->state == ST_RUNNING || d->state == ST_HALTED) {
         klog(KLOG_INFO, "usb", "device: port %s: gone", path_of(d));
+        usb_sysfs_device_remove(i);
         if (d->interface.kind == USB_KIND_STORAGE) {
             msc_detach(d->hc, d->slot);
         } else if (d->interface.kind == USB_KIND_HUB) {
@@ -862,6 +1040,10 @@ static int subtree_closing(int hub)
 static void fail(struct usb_device_state *d, const char *why)
 {
     klog(KLOG_WARN, "usb", "device: port %s: %s", path_of(d), why);
+    if (d->state == ST_RUNNING || d->state == ST_HALTED) {
+        usb_sysfs_device_remove(d->index);
+    }
+    fn_gone_all(d);
     if (xhci_interrupts_on(d->hc)) {
         xhci_state_record(d->hc);
     }
@@ -927,6 +1109,1607 @@ static void unsupported(struct usb_device_state *d)
     d->state = ST_FREE;
 }
 
+/* ---- a configuration's functions ---- */
+
+/* The blocks whose device record let them go while a request, a sleeper or
+ * a function not yet detached still held them; `usb_core_step` frees each
+ * once nothing does. */
+static struct usb_cfg *cfg_dead;
+
+/* The generation the next running device gets (`usb_core_sys_device`). */
+static uint32_t sys_generation;
+
+/** `n` rounded up to a multiple of eight, for the arrays of a block. */
+static uint32_t round8(uint32_t n)
+{
+    return (n + 7u) & ~7u;
+}
+
+/** Whether the descriptor at `buffer[offset]`, `size` bytes, is an
+ * interface descriptor whole enough to read. */
+static int is_interface(const uint8_t *buffer, int offset, int size)
+{
+    return size >= 9 && buffer[offset + 1] == DESC_INTERFACE;
+}
+
+/** The offset of the descriptor after the interface descriptor at
+ * `offset` that ends its setting: the next interface or association
+ * descriptor, or `length`. */
+static int setting_end(const uint8_t *buffer, int length, int offset)
+{
+    offset += buffer[offset];
+    while (offset + 2 <= length) {
+        int size = buffer[offset];
+
+        if (size < 2 || offset + size > length) {
+            return offset;
+        }
+        if (buffer[offset + 1] == DESC_INTERFACE || buffer[offset + 1] == DESC_ASSOCIATION) {
+            return offset;
+        }
+        offset += size;
+    }
+    return offset;
+}
+
+/** How many endpoint descriptors, other than endpoint zero's, the setting
+ * from `from` to `to` has. */
+static int setting_endpoints(const uint8_t *buffer, int from, int to)
+{
+    int count = 0;
+
+    while (from + 2 <= to) {
+        int size = buffer[from];
+
+        if (size < 2) {
+            break;
+        }
+        if (buffer[from + 1] == DESC_ENDPOINT && size >= 7 && (buffer[from + 2] & 0xF) != 0) {
+            count++;
+        }
+        from += size;
+    }
+    return count;
+}
+
+/**
+ * Fill `ep` from the endpoint descriptor at `desc` and the SuperSpeed
+ * companion at `companion`, or NULL, for a device at `speed`: the periodic
+ * endpoint's bursts, as `struct usb_endpoint` says. The packet size is the
+ * low eleven bits of wMaxPacketSize; at high speed bits 12:11 are the
+ * further transactions in a microframe.
+ */
+static void endpoint_from(const uint8_t *desc, const uint8_t *companion, int speed,
+                          struct usb_endpoint *ep)
+{
+    int packet = desc[4] | (desc[5] << 8);
+
+    k_memset(ep, 0, sizeof(*ep));
+    ep->number = desc[2] & 0xF;
+    ep->direction = (desc[2] & EP_ADDR_IN) ? USB_DIR_IN : USB_DIR_OUT;
+    ep->type = desc[3] & EP_ATTR_TYPE_MASK;
+    ep->max_packet = packet & 0x7FF;
+    ep->interval = desc[6];
+    if (ep->type != USB_EP_ISOCHRONOUS && ep->type != USB_EP_INTERRUPT) {
+        if (companion && speed == USB_SPEED_SUPER) {
+            ep->max_burst = companion[2];
+        }
+        return;
+    }
+    if (companion && speed == USB_SPEED_SUPER) {
+        ep->max_burst = companion[2];
+        ep->mult = ep->type == USB_EP_ISOCHRONOUS ? (companion[3] & 0x3) : 0;
+        ep->max_esit_payload = companion[4] | (companion[5] << 8);
+        return;
+    }
+    if (speed == USB_SPEED_HIGH) {
+        ep->mult = (packet >> 11) & 0x3;
+    }
+    ep->max_esit_payload = ep->max_packet * (ep->mult + 1);
+}
+
+/** Fill the endpoints of the setting from `from` to `to` into `out`, in
+ * descriptor order, each with the companion that follows it. */
+static void setting_fill(const uint8_t *buffer, int from, int to, int speed,
+                         struct usb_endpoint *out)
+{
+    int n = 0;
+
+    while (from + 2 <= to) {
+        int size = buffer[from];
+
+        if (size < 2) {
+            break;
+        }
+        if (buffer[from + 1] == DESC_ENDPOINT && size >= 7 && (buffer[from + 2] & 0xF) != 0) {
+            const uint8_t *companion = 0;
+            int next = from + size;
+
+            if (next + 6 <= to && buffer[next] >= 6 && buffer[next + 1] == DESC_SS_COMPANION) {
+                companion = &buffer[next];
+            }
+            endpoint_from(&buffer[from], companion, speed, &out[n++]);
+        }
+        from += size;
+    }
+}
+
+/** The bit of interface number `n` in a map of 256. */
+static int map_has(const uint32_t *map, int n)
+{
+    return (map[n >> 5] >> (n & 31)) & 1;
+}
+
+/** Set the bit of interface number `n` in a map of 256. */
+static void map_set(uint32_t *map, int n)
+{
+    map[n >> 5] |= (uint32_t)1u << (n & 31);
+}
+
+/**
+ * The interface association that names interface `number` in the
+ * configuration `buffer`, `length` bytes: the offset of the first one whose
+ * range holds it, as Linux's `find_iad` takes it, or -1.
+ */
+static int association_of(const uint8_t *buffer, int length, int number)
+{
+    int offset = 0;
+
+    while (offset + 2 <= length) {
+        int size = buffer[offset];
+
+        if (size < 2 || offset + size > length) {
+            break;
+        }
+        if (buffer[offset + 1] == DESC_ASSOCIATION && size >= 8 && buffer[offset + 3] != 0 &&
+            number >= buffer[offset + 2] && number < buffer[offset + 2] + buffer[offset + 3]) {
+            return offset;
+        }
+        offset += size;
+    }
+    return -1;
+}
+
+/* The place of the next record of each kind in a block `cfg_build` fills,
+ * and the maps of 256 interface numbers it works from. */
+struct cfg_fill {
+    struct usb_function_interface *ifs;
+    struct usb_altsetting *sets;
+    struct usb_endpoint *eps;
+    struct class_endpoint *ceps;
+    int at_if, at_set, at_ep, at_cep;
+    int speed;
+    uint32_t seen[8];      /* the interfaces the configuration has */
+    uint32_t placed[8];    /* those already put in a function */
+    const uint32_t *taken; /* those the hub, HID and storage drivers took */
+};
+
+/** Count the alternate settings, endpoints and interface numbers of the
+ * configuration `config`, `length` bytes, marking each number in `seen`. */
+static void cfg_count(const uint8_t *config, int length, uint32_t *seen, int *settings,
+                      int *endpoints, int *numbers)
+{
+    int offset;
+
+    for (offset = 0; offset + 2 <= length;) {
+        int dsize = config[offset];
+
+        if (dsize < 2 || offset + dsize > length) {
+            break;
+        }
+        if (is_interface(config, offset, dsize)) {
+            (*settings)++;
+            *endpoints +=
+                setting_endpoints(config, offset + dsize, setting_end(config, length, offset));
+            if (!map_has(seen, config[offset + 2])) {
+                map_set(seen, config[offset + 2]);
+                (*numbers)++;
+            }
+        }
+        offset += dsize;
+    }
+}
+
+/** Fill `fi` with every alternate setting of interface `member` of `cfg`'s
+ * configuration, setting zero first, each with its endpoints. */
+static void cfg_interface(struct usb_cfg *cfg, struct cfg_fill *at,
+                          struct usb_function_interface *fi, int member)
+{
+    const uint8_t *config = cfg->bytes;
+    int length = cfg->length;
+    int offset;
+
+    fi->number = member;
+    fi->setting = &at->sets[at->at_set];
+    for (offset = 0; offset + 2 <= length;) {
+        int dsize = config[offset];
+        struct usb_altsetting *as;
+        int end;
+
+        if (dsize < 2 || offset + dsize > length) {
+            break;
+        }
+        if (!is_interface(config, offset, dsize) || config[offset + 2] != member) {
+            offset += dsize;
+            continue;
+        }
+        as = &at->sets[at->at_set++];
+        end = setting_end(config, length, offset);
+        as->number = config[offset + 3];
+        as->class_code = config[offset + 5];
+        as->subclass = config[offset + 6];
+        as->protocol = config[offset + 7];
+        as->extra = &config[offset + dsize];
+        as->extra_length = end - (offset + dsize);
+        as->endpoints = setting_endpoints(config, offset + dsize, end);
+        as->endpoint = &at->eps[at->at_ep];
+        setting_fill(config, offset + dsize, end, at->speed, as->endpoint);
+        at->at_ep += as->endpoints;
+        if (as->number == 0 && fi->settings > 0) {
+            struct usb_altsetting swap = fi->setting[0];
+
+            fi->setting[0] = *as;
+            *as = swap;
+        }
+        fi->settings++;
+        offset += dsize;
+    }
+}
+
+/** The most endpoints the function `fs` can have open at once: each of its
+ * interfaces' most in any one setting, summed. */
+static int fn_most_endpoints(const struct class_fn *fs)
+{
+    int member, k, total = 0;
+
+    for (member = 0; member < fs->f.interfaces; member++) {
+        int most = 0;
+
+        for (k = 0; k < fs->f.interface[member].settings; k++) {
+            if (fs->f.interface[member].setting[k].endpoints > most) {
+                most = fs->f.interface[member].setting[k].endpoints;
+            }
+        }
+        total += most;
+    }
+    return total;
+}
+
+/** Fill `fs` with the function of `cfg` that interface `number` begins: the
+ * interfaces of the association that names it, or it alone. */
+static void cfg_function(struct usb_cfg *cfg, struct cfg_fill *at, struct class_fn *fs, int number)
+{
+    const uint8_t *config = cfg->bytes;
+    int iad = association_of(config, cfg->length, number);
+    int first = iad >= 0 ? config[iad + 2] : number;
+    int count = iad >= 0 ? config[iad + 3] : 1;
+    int member;
+
+    fs->cfg = cfg;
+    fs->f.interface = &at->ifs[at->at_if];
+    for (member = first; member < first + count && member < 256; member++) {
+        if (!map_has(at->seen, member) || map_has(at->placed, member)) {
+            continue;
+        }
+        map_set(at->placed, member);
+        if (map_has(at->taken, member)) {
+            fs->excluded = 1;
+        }
+        cfg_interface(cfg, at, &at->ifs[at->at_if++], member);
+        fs->f.interfaces++;
+    }
+    fs->eps = fn_most_endpoints(fs);
+    fs->ep = &at->ceps[at->at_cep];
+    at->at_cep += fs->eps;
+    if (iad >= 0) {
+        fs->f.class_code = config[iad + 4];
+        fs->f.subclass = config[iad + 5];
+        fs->f.protocol = config[iad + 6];
+    } else {
+        fs->f.class_code = fs->f.interface[0].setting[0].class_code;
+        fs->f.subclass = fs->f.interface[0].setting[0].subclass;
+        fs->f.protocol = fs->f.interface[0].setting[0].protocol;
+    }
+}
+
+/**
+ * Make the block of the configuration `config`, `length` bytes, which a
+ * device at `speed` sent: a copy of the bytes and every function in it,
+ * each with every alternate setting of its interfaces, alternate setting
+ * zero first, and their endpoints. A function is the interfaces an
+ * interface association names, or an interface no association names. One
+ * with an interface in `taken`, a map of 256 interface numbers the hub, HID
+ * and storage drivers took, is marked `excluded`. NULL when no memory could
+ * be had.
+ *
+ * The descriptors are walked by their own lengths, as `usb_parse_config`
+ * walks them, and the walk ends at one shorter than two bytes or past the
+ * end.
+ */
+static struct usb_cfg *cfg_build(const uint8_t *config, int length, int speed,
+                                 const uint32_t *taken)
+{
+    struct cfg_fill at;
+    int settings = 0, endpoints = 0, numbers = 0;
+    int number, k;
+    uint32_t o_fn, o_if, o_set, o_ep, o_cep, o_bytes;
+    struct usb_cfg *cfg;
+
+    k_memset(&at, 0, sizeof(at));
+    at.speed = speed;
+    at.taken = taken;
+    cfg_count(config, length, at.seen, &settings, &endpoints, &numbers);
+    /* At most one function per interface; the records of an endpoint a
+     * function keeps open, at most one per endpoint descriptor. */
+    o_fn = round8(sizeof(struct usb_cfg));
+    o_if = o_fn + round8((uint32_t)numbers * sizeof(struct class_fn));
+    o_set = o_if + round8((uint32_t)numbers * sizeof(struct usb_function_interface));
+    o_ep = o_set + round8((uint32_t)settings * sizeof(struct usb_altsetting));
+    o_cep = o_ep + round8((uint32_t)endpoints * sizeof(struct usb_endpoint));
+    o_bytes = o_cep + round8((uint32_t)endpoints * sizeof(struct class_endpoint));
+    cfg = (struct usb_cfg *)kzalloc(o_bytes + (uint32_t)length);
+    if (!cfg) {
+        return 0;
+    }
+    cfg->fn = (struct class_fn *)(void *)((uint8_t *)cfg + o_fn);
+    at.ifs = (struct usb_function_interface *)(void *)((uint8_t *)cfg + o_if);
+    at.sets = (struct usb_altsetting *)(void *)((uint8_t *)cfg + o_set);
+    at.eps = (struct usb_endpoint *)(void *)((uint8_t *)cfg + o_ep);
+    at.ceps = (struct class_endpoint *)(void *)((uint8_t *)cfg + o_cep);
+    cfg->bytes = (uint8_t *)cfg + o_bytes;
+    cfg->length = length;
+    k_memcpy(cfg->bytes, config, (size_t)length);
+
+    for (number = 0; number < 256; number++) {
+        if (map_has(at.seen, number) && !map_has(at.placed, number)) {
+            cfg_function(cfg, &at, &cfg->fn[cfg->functions++], number);
+        }
+    }
+    for (k = 0; k < at.at_if && cfg->ifaces < USB_SYS_INTERFACES; k++) {
+        cfg->iface[cfg->ifaces].number = at.ifs[k].number;
+        cfg->iface[cfg->ifaces].class_code = at.ifs[k].setting[0].class_code;
+        cfg->iface[cfg->ifaces].subclass = at.ifs[k].setting[0].subclass;
+        cfg->iface[cfg->ifaces].protocol = at.ifs[k].setting[0].protocol;
+        cfg->ifaces++;
+    }
+    return cfg;
+}
+
+/* ---- the class drivers ---- */
+
+#ifndef RACH2_HOSTTEST
+/* The processes asleep in a `_wait` call, each until its own request or
+ * change has ended, which the pump wakes them all for. */
+static wait_queue_t class_queue;
+
+/** Wake every process asleep in a `_wait` call to look at its condition. */
+static void class_wake(void)
+{
+    wq_wake_all(&class_queue);
+}
+
+/** Sleep, in process context, until `done(arg)` holds. The pump runs
+ * meanwhile, from the timer and the controllers' interrupts. */
+static void class_sleep(int (*done)(void *), void *arg)
+{
+    (void)wq_wait_event_nointr(&class_queue, done, arg);
+}
+#endif
+
+/** Whether the block `cfg` can be freed: its record let it go, nothing
+ * holds it, and every function attached has been detached. */
+static int cfg_freeable(const struct usb_cfg *cfg)
+{
+    int k;
+
+    if (!cfg->released || cfg->refs > 0) {
+        return 0;
+    }
+    for (k = 0; k < cfg->functions; k++) {
+        if (cfg->fn[k].attached && !cfg->fn[k].detached) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/** The device record lets go of its block: free it now, or keep it on
+ * `cfg_dead` until what holds it lets go. A NULL `cfg` is nothing. */
+static void cfg_release(struct usb_cfg *cfg)
+{
+    if (!cfg) {
+        return;
+    }
+    cfg->released = 1;
+    if (cfg_freeable(cfg)) {
+        kfree(cfg);
+        return;
+    }
+    cfg->next = cfg_dead;
+    cfg_dead = cfg;
+}
+
+/** Free each block on `cfg_dead` that nothing holds any more. */
+static void cfg_reap(void)
+{
+    struct usb_cfg **at = &cfg_dead;
+
+    while (*at) {
+        struct usb_cfg *cfg = *at;
+
+        if (cfg_freeable(cfg)) {
+            *at = cfg->next;
+            kfree(cfg);
+        } else {
+            at = &cfg->next;
+        }
+    }
+}
+
+/** Let go of one reference to the request `r`, freeing it with the last,
+ * which lets go of its block's. Interrupts off. */
+static void request_put(struct class_request *r)
+{
+    if (r && --r->refs == 0) {
+        r->cfg->refs--;
+        kfree(r);
+    }
+}
+
+/** End the request `r` with `result` and wake its sleeper; a request ended
+ * already keeps its result. */
+static void request_end(struct class_request *r, int result)
+{
+    if (!r->done) {
+        r->result = result;
+        r->done = 1;
+        class_wake();
+    }
+}
+
+/** A request for SET_INTERFACE or a class driver: `setup`, and a data
+ * stage of `length` bytes after the record, with one reference, taken from
+ * the heap; NULL when none could be had. */
+static struct class_request *request_new(struct usb_cfg *cfg, const uint8_t *setup, uint32_t length)
+{
+    struct class_request *r =
+        (struct class_request *)kzalloc(round8(sizeof(*r)) + (length ? length : 1u));
+
+    if (!r) {
+        return 0;
+    }
+    r->data = (uint8_t *)r + round8(sizeof(*r));
+    r->cfg = cfg;
+    r->refs = 1;
+    r->length = length;
+    r->direction = (setup[0] & 0x80) ? USB_DIR_IN : USB_DIR_OUT;
+    k_memcpy(r->setup, setup, 8);
+    cfg->refs++;
+    return r;
+}
+
+/** Queue the request `r` for endpoint zero of its device, the pump's
+ * reference taken. Interrupts off. */
+static void request_queue(struct usb_cfg *cfg, struct class_request *r)
+{
+    r->refs++;
+    r->next = 0;
+    if (cfg->queue_tail) {
+        cfg->queue_tail->next = r;
+    } else {
+        cfg->queue = r;
+    }
+    cfg->queue_tail = r;
+}
+
+/** The function of `d` and its endpoint record whose handle is `dci`, in
+ * `*out`; NULL when no function attached has it open. */
+static struct class_fn *fn_of_endpoint(struct usb_device_state *d, int dci,
+                                       struct class_endpoint **out)
+{
+    int k, e;
+
+    if (!d->cfg || dci <= 1) {
+        return 0;
+    }
+    for (k = 0; k < d->cfg->functions; k++) {
+        struct class_fn *fs = &d->cfg->fn[k];
+
+        if (!fs->attached) {
+            continue;
+        }
+        for (e = 0; e < fs->eps; e++) {
+            if (fs->ep[e].dci == dci) {
+                *out = &fs->ep[e];
+                return fs;
+            }
+        }
+    }
+    return 0;
+}
+
+/** Give the driver of `fs`, until it is detached, the completion `c`. */
+static void fn_deliver(struct class_fn *fs, const struct usb_completion *c)
+{
+    if (fs->attached && !fs->detached && fs->f.driver->completion) {
+        fs->f.driver->completion(&fs->f, c);
+    }
+}
+
+/**
+ * Report as failed, in the order they were given, the transfers the
+ * controller had on the endpoint `ep` of `fs` and retired without a report,
+ * as a stop's or a disabled slot's retirement leaves them. An isochronous
+ * transfer's packets are each marked failed with no bytes.
+ */
+static void fn_retire(struct usb_device_state *d, struct class_fn *fs, struct class_endpoint *ep)
+{
+    while (ep->out > 0) {
+        struct usb_completion c;
+        int at = ep->head;
+
+        k_memset(&c, 0, sizeof(c));
+        c.hc = d->hc;
+        c.device = d->slot;
+        c.endpoint = ep->dci;
+        c.status = USB_XFER_FAILED;
+        c.length = ep->length[at];
+        c.residual = ep->length[at];
+        c.generation = ep->generation[at];
+        c.iso = ep->transfer[at];
+        if (c.iso) {
+            int p;
+
+            for (p = 0; p < c.iso->count; p++) {
+                c.iso->packets[p].actual = 0;
+                c.iso->packets[p].status = USB_XFER_FAILED;
+            }
+        }
+        ep->head = (ep->head + 1) % USB_ISO_IN_FLIGHT;
+        ep->out--;
+        fn_deliver(fs, &c);
+    }
+}
+
+/**
+ * Route the completion `c` of `d` to the function that has its endpoint
+ * open: the oldest transfer of the endpoint's is the one that ended, since
+ * an endpoint's transfers end in their order. Returns 0 when no function
+ * has the endpoint, and the completion is someone else's.
+ */
+static int fn_completion(struct usb_device_state *d, const struct usb_completion *c)
+{
+    struct class_endpoint *ep;
+    struct class_fn *fs = fn_of_endpoint(d, c->endpoint, &ep);
+
+    if (!fs) {
+        return 0;
+    }
+    if (ep->out > 0) {
+        ep->head = (ep->head + 1) % USB_ISO_IN_FLIGHT;
+        ep->out--;
+    }
+    fn_deliver(fs, c);
+    return 1;
+}
+
+/** Fill the identity of `d` into its functions' records, for their
+ * drivers: its controller, slot, entry, speed, IDs and configuration. */
+static void fn_identify(struct usb_device_state *d)
+{
+    int k;
+
+    for (k = 0; d->cfg && k < d->cfg->functions; k++) {
+        struct usb_function *f = &d->cfg->fn[k].f;
+
+        f->hc = d->hc;
+        f->device = d->slot;
+        f->index = d->index;
+        f->speed = d->speed;
+        f->vendor = d->vendor;
+        f->product = d->product;
+        f->release = d->release;
+        f->config = d->cfg->length >= 9 ? d->cfg->bytes[5] : 0;
+    }
+}
+
+/**
+ * Offer each function of `d` the HID, hub and storage drivers did not take
+ * to the class drivers, in the order of `usb_class_drivers`, and keep the
+ * first that matches. Returns how many matched.
+ */
+static int fn_match(struct usb_device_state *d)
+{
+    int k, n, matched = 0;
+
+    fn_identify(d);
+    for (k = 0; d->cfg && k < d->cfg->functions; k++) {
+        struct class_fn *fs = &d->cfg->fn[k];
+
+        if (fs->excluded) {
+            continue;
+        }
+        for (n = 0; usb_class_drivers[n]; n++) {
+            if (usb_class_drivers[n]->match && usb_class_drivers[n]->match(&fs->f)) {
+                fs->f.driver = usb_class_drivers[n];
+                matched++;
+                break;
+            }
+        }
+    }
+    return matched;
+}
+
+/**
+ * The `n`th endpoint of alternate setting zero, counting across the
+ * functions of `d` a driver matched, with its function and its interface's
+ * index there; 0 past the last. Enumeration opens them in this order.
+ */
+static int fn_nth_endpoint(struct usb_device_state *d, int n, struct class_fn **fs_out,
+                           int *iface_out, const struct usb_endpoint **ep_out)
+{
+    int k, i;
+
+    for (k = 0; d->cfg && k < d->cfg->functions; k++) {
+        struct class_fn *fs = &d->cfg->fn[k];
+
+        if (!fs->f.driver) {
+            continue;
+        }
+        for (i = 0; i < fs->f.interfaces; i++) {
+            const struct usb_altsetting *as = &fs->f.interface[i].setting[0];
+
+            if (n < as->endpoints) {
+                *fs_out = fs;
+                *iface_out = i;
+                *ep_out = &as->endpoint[n];
+                return 1;
+            }
+            n -= as->endpoints;
+        }
+    }
+    return 0;
+}
+
+/** Record the endpoint `ep` of interface `iface` of `fs` as open, in a free
+ * record. */
+static void fn_endpoint_open(struct class_fn *fs, int iface, const struct usb_endpoint *ep)
+{
+    int e;
+
+    for (e = 0; e < fs->eps; e++) {
+        if (fs->ep[e].dci == 0) {
+            k_memset(&fs->ep[e], 0, sizeof(fs->ep[e]));
+            fs->ep[e].dci = USB_ENDPOINT_HANDLE(ep->number, ep->direction);
+            fs->ep[e].iface = iface;
+            fs->ep[e].iso = ep->type == USB_EP_ISOCHRONOUS;
+            return;
+        }
+    }
+}
+
+/**
+ * Attach each function of `d` a driver matched, its alternate setting zero
+ * in use and its endpoints open. Returns how many drivers took theirs; a
+ * driver that refused is called no more for that function.
+ */
+static int fn_attach_all(struct usb_device_state *d)
+{
+    int k, attached = 0;
+
+    for (k = 0; d->cfg && k < d->cfg->functions; k++) {
+        struct class_fn *fs = &d->cfg->fn[k];
+
+        if (!fs->f.driver) {
+            continue;
+        }
+        fs->f.gone = 0;
+        fs->attached = 1; /* so that `attach` may submit */
+        if (fs->f.driver->attach(&fs->f) == 0) {
+            attached++;
+            klog(KLOG_INFO, "usb", "device: port %s: interface %d: %s", path_of(d),
+                 fs->f.interface[0].number, fs->f.driver->name);
+        } else {
+            fs->attached = 0;
+            klog(KLOG_INFO, "usb", "device: port %s: interface %d: %s refused it", path_of(d),
+                 fs->f.interface[0].number, fs->f.driver->name);
+        }
+    }
+    return attached;
+}
+
+/** End the change of setting on `fs` with `result`, letting its sleeper
+ * wake. */
+static void job_end(struct class_fn *fs, int result)
+{
+    if (fs->job.request) {
+        request_put(fs->job.request);
+        fs->job.request = 0;
+    }
+    fs->job.step = 0;
+    fs->job.result = result;
+    fs->job.done = 1;
+    class_wake();
+}
+
+/**
+ * The first step of a removal, in the pump: mark each function of `d` a
+ * driver took gone, so every later call returns -ENODEV, end the requests
+ * of the class drivers with -ENODEV and every change of setting with it,
+ * waking their sleepers, and then call each driver's `gone`. A request the
+ * controller has stays the pump's until its endpoint is stopped.
+ */
+static void fn_gone_all(struct usb_device_state *d)
+{
+    struct usb_cfg *cfg = d->cfg;
+    int k, any = 0;
+
+    if (!cfg) {
+        return;
+    }
+    for (k = 0; k < cfg->functions; k++) {
+        struct class_fn *fs = &cfg->fn[k];
+
+        if (fs->attached && !fs->f.gone) {
+            fs->f.gone = 1;
+            any = 1;
+            if (fs->job.step != 0) {
+                job_end(fs, -ENODEV);
+            }
+        }
+    }
+    if (!any) {
+        return;
+    }
+    while (cfg->queue) {
+        struct class_request *r = cfg->queue;
+
+        cfg->queue = r->next;
+        request_end(r, -ENODEV);
+        request_put(r);
+    }
+    cfg->queue_tail = 0;
+    if (cfg->out) {
+        request_end(cfg->out, -ENODEV);
+    }
+    class_wake();
+    for (k = 0; k < cfg->functions; k++) {
+        struct class_fn *fs = &cfg->fn[k];
+
+        if (fs->attached && fs->f.driver->gone) {
+            fs->f.driver->gone(&fs->f);
+        }
+    }
+}
+
+/** Call the `detach` of each function of `d` attached and not yet
+ * detached, once. */
+static void fn_detach_all(struct usb_device_state *d)
+{
+    int k;
+
+    for (k = 0; d->cfg && k < d->cfg->functions; k++) {
+        struct class_fn *fs = &d->cfg->fn[k];
+
+        if (fs->attached && !fs->detached) {
+            fs->detached = 1;
+            if (fs->f.driver->detach) {
+                fs->f.driver->detach(&fs->f);
+            }
+        }
+    }
+}
+
+/** How many transfers the functions of `d` attached still have out. */
+static int fn_out(const struct usb_device_state *d)
+{
+    int k, e, out = 0;
+
+    for (k = 0; d->cfg && k < d->cfg->functions; k++) {
+        const struct class_fn *fs = &d->cfg->fn[k];
+
+        for (e = 0; fs->attached && e < fs->eps; e++) {
+            if (fs->ep[e].dci) {
+                out += fs->ep[e].out;
+            }
+        }
+    }
+    return out;
+}
+
+/**
+ * Retire everything the functions of `d` had out, once its slot is given
+ * back and the controller reaches none of it: each transfer reported as
+ * failed, the request on endpoint zero let go; then detach each driver.
+ */
+static void fn_slot_closed(struct usb_device_state *d)
+{
+    int k, e;
+
+    if (!d->cfg) {
+        return;
+    }
+    for (k = 0; k < d->cfg->functions; k++) {
+        struct class_fn *fs = &d->cfg->fn[k];
+
+        for (e = 0; fs->attached && e < fs->eps; e++) {
+            if (fs->ep[e].dci) {
+                fn_retire(d, fs, &fs->ep[e]);
+            }
+        }
+    }
+    if (d->cfg->out) {
+        request_end(d->cfg->out, -ENODEV);
+        request_put(d->cfg->out);
+        d->cfg->out = 0;
+    }
+    fn_detach_all(d);
+}
+
+/** Whether the removal of `d` has endpoints of its functions to stop. */
+static int fn_stopping(const struct usb_device_state *d)
+{
+    int k;
+
+    if (!d->cfg || d->cfg->stop_phase == 2) {
+        return 0;
+    }
+    for (k = 0; k < d->cfg->functions; k++) {
+        if (d->cfg->fn[k].attached) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/**
+ * One step of a removal's stops, in ST_CLOSING: quiesce each endpoint the
+ * functions of `d` have open, and endpoint zero while a request of theirs
+ * is on it, one at a time through `usb_core_endpoint_quiesce`. A stopped
+ * endpoint's bulk and interrupt transfers are reported as failed at once;
+ * its isochronous ones the controller reports, for STEP_MS, after which
+ * they wait for the slot's Disable Slot. Once every stop has ended, the
+ * drivers are detached when nothing is out.
+ *
+ * Returns 0 while a stop runs or the reports are awaited, and 1 when the
+ * stops are over, every one done or one failed (`stop_failed`), and the
+ * slot is to be disabled, which retires what is left.
+ */
+static int fn_stop_step(struct usb_device_state *d)
+{
+    struct usb_cfg *cfg = d->cfg;
+    int k, e, answer;
+
+    if (cfg->stop_phase == 0) {
+        cfg->stop_phase = 1;
+        cfg->grace = core_ms;
+    }
+    for (k = 0; k < cfg->functions; k++) {
+        struct class_fn *fs = &cfg->fn[k];
+
+        for (e = 0; fs->attached && e < fs->eps; e++) {
+            struct class_endpoint *ep = &fs->ep[e];
+
+            if (!ep->dci || ep->stopped) {
+                continue;
+            }
+            answer = usb_core_endpoint_quiesce(d->hc, d->slot, ep->dci);
+            if (answer == 0) {
+                return 0;
+            }
+            if (answer < 0) {
+                cfg->stop_failed = 1;
+                cfg->stop_phase = 2;
+                return 1;
+            }
+            ep->stopped = 1;
+            if (!ep->iso) {
+                fn_retire(d, fs, ep);
+            } else if (ep->out > 0) {
+                cfg->grace = core_ms + STEP_MS;
+            }
+        }
+    }
+    if (cfg->out) {
+        answer = usb_core_endpoint_quiesce(d->hc, d->slot, 1);
+        if (answer == 0) {
+            return 0;
+        }
+        if (answer < 0) {
+            cfg->stop_failed = 1;
+            cfg->stop_phase = 2;
+            return 1;
+        }
+        request_end(cfg->out, -ENODEV);
+        request_put(cfg->out);
+        cfg->out = 0;
+        cfg->ep0_quiesce = 0;
+    }
+    if (fn_out(d) > 0 && (int32_t)(core_ms - cfg->grace) < 0) {
+        return 0;
+    }
+    cfg->stop_phase = 2;
+    if (fn_out(d) == 0) {
+        fn_detach_all(d);
+    }
+    return 1;
+}
+
+/** Whether a class driver matched a function of `d`. */
+static int fn_matched(const struct usb_device_state *d)
+{
+    int k;
+
+    for (k = 0; d->cfg && k < d->cfg->functions; k++) {
+        if (d->cfg->fn[k].f.driver) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/** `d` has started running: give it its generation and have /sys show it. */
+static void run_publish(struct usb_device_state *d)
+{
+    d->generation = ++sys_generation;
+    if (d->generation == 0) {
+        d->generation = ++sys_generation;
+    }
+    usb_sysfs_device_add(d->index);
+}
+
+/** Give up the running device `d` from the class drivers' side, `why` in
+ * the record: it is closed as `usb_core_device_drop` closes one. */
+static void class_drop(struct usb_device_state *d, const char *why)
+{
+    if (d->state == ST_RUNNING || d->state == ST_HALTED) {
+        klog(KLOG_WARN, "usb", "device: port %s: %s; its port is enumerated again", path_of(d),
+             why);
+        device_gone(d->index);
+    }
+}
+
+/**
+ * Move the class drivers' requests on endpoint zero of the running device
+ * `d` along by one step: take the answer to the one the controller has,
+ * or end it at its deadline, quiesce the endpoint after one that failed or
+ * timed out, and give the controller the next. Endpoint zero is shared with
+ * the HID driver's output reports, so a request goes out only while none of
+ * those is out or being recovered from, and one of those only while no
+ * request is (`output_step`). `d` may have been closed on return.
+ */
+static void ep0_step(struct usb_device_state *d)
+{
+    struct usb_cfg *cfg = d->cfg;
+    struct class_request *r;
+    struct usb_transfer t;
+    int answer;
+
+    if (cfg->ep0_quiesce) {
+        answer = usb_core_endpoint_quiesce(d->hc, d->slot, 1);
+        if (answer == 0) {
+            return;
+        }
+        cfg->ep0_quiesce = 0;
+        cfg->have_ep0 = 0;
+        if (cfg->out) {
+            request_end(cfg->out, -EIO);
+            request_put(cfg->out);
+            cfg->out = 0;
+        }
+        if (answer < 0) {
+            class_drop(d, "its control endpoint would not reset after a failed request");
+            return;
+        }
+    }
+    if (cfg->out) {
+        r = cfg->out;
+        if (cfg->have_ep0) {
+            const struct usb_completion *c = &cfg->ep0_done;
+
+            cfg->have_ep0 = 0;
+            if (c->status == USB_XFER_OK || c->status == USB_XFER_SHORT) {
+                request_end(r, (int)(c->length - c->residual));
+            } else {
+                request_end(r, c->status == USB_XFER_STALLED ? -EPIPE : -EIO);
+                cfg->ep0_quiesce = 1;
+            }
+            request_put(r);
+            cfg->out = 0;
+        } else if ((int32_t)(core_ms - r->deadline) >= 0) {
+            /* The controller keeps the transfer until the quiesce. */
+            request_end(r, -ETIMEDOUT);
+            cfg->ep0_quiesce = 1;
+        }
+        return;
+    }
+    if (!cfg->queue || d->output_out || d->output_quiesce ||
+        (d->quiesce_stage != 0 && d->quiesce_dci == 1)) {
+        return;
+    }
+    r = cfg->queue;
+    t.setup = r->setup;
+    t.buffer = r->length ? r->data : 0;
+    t.length = r->length;
+    t.direction = r->direction;
+    t.generation = CLASS_GENERATION | (++cfg->sequence & ~CLASS_GENERATION);
+    if (xhci_submit(d->hc, d->slot, 1, &t) != 0) {
+        return; /* the endpoint is busy; the next step tries again */
+    }
+    cfg->queue = r->next;
+    if (!cfg->queue) {
+        cfg->queue_tail = 0;
+    }
+    r->generation = t.generation;
+    r->deadline = core_ms + CONTROL_WAIT_MS;
+    cfg->out = r;
+}
+
+/** Whether a class driver's request has endpoint zero of `d`, or one is
+ * waiting for it, so that the HID driver's output reports wait. */
+static int ep0_busy(const struct usb_device_state *d)
+{
+    return d->cfg && (d->cfg->out || d->cfg->queue || d->cfg->ep0_quiesce);
+}
+
+/** Take the completion `c` on endpoint zero of `d`, marked as a class
+ * driver's request's, for the request the controller has. */
+static void ep0_completion(struct usb_device_state *d, const struct usb_completion *c)
+{
+    if (d->cfg && d->cfg->out && d->cfg->out->generation == c->generation) {
+        d->cfg->ep0_done = *c;
+        d->cfg->have_ep0 = 1;
+    }
+}
+
+/** The endpoint records of interface `iface` of `fs` in use, their handles
+ * into `dcis`; returns how many. */
+static int job_old(const struct class_fn *fs, int iface, int *dcis)
+{
+    int e, n = 0;
+
+    for (e = 0; e < fs->eps; e++) {
+        if (fs->ep[e].dci && fs->ep[e].iface == iface) {
+            dcis[n++] = fs->ep[e].dci;
+        }
+    }
+    return n;
+}
+
+/** Take the turn at `d`'s controller's one command for a change of setting:
+ * 1 when `d` has it, 0 while another device or command has it. */
+static int job_turn(struct usb_device_state *d)
+{
+    if (enumerating[bus_of(d)] >= 0 && enumerating[bus_of(d)] != d->index) {
+        return 0;
+    }
+    if (enumerating[bus_of(d)] != d->index && !xhci_command_free(d->hc)) {
+        return 0;
+    }
+    enumerating[bus_of(d)] = d->index;
+    return 1;
+}
+
+/**
+ * Exchange the endpoints of interface `iface` of `fs` for those of its
+ * setting `to`, by one Configure Endpoint (`xhci_endpoints_reconfigure`);
+ * returns 0 when the command was issued, with the device's command turn
+ * held.
+ */
+static int job_exchange(struct usb_device_state *d, struct class_fn *fs, int iface, int to)
+{
+    int drop[32];
+    int drops = job_old(fs, iface, drop);
+    const struct usb_altsetting *as = &fs->f.interface[iface].setting[to];
+
+    return xhci_endpoints_reconfigure(d->hc, d->slot, drop, drops, as->endpoint, as->endpoints);
+}
+
+/** The exchange of `job_exchange` succeeded: the records of interface
+ * `iface` of `fs` now name its setting `to`'s endpoints, each with nothing
+ * out. */
+static void job_records(struct class_fn *fs, int iface, int to)
+{
+    const struct usb_altsetting *as = &fs->f.interface[iface].setting[to];
+    int e;
+
+    for (e = 0; e < fs->eps; e++) {
+        if (fs->ep[e].iface == iface) {
+            fs->ep[e].dci = 0;
+        }
+    }
+    for (e = 0; e < as->endpoints; e++) {
+        fn_endpoint_open(fs, iface, &as->endpoint[e]);
+    }
+}
+
+/** The endpoints of interface `iface` of `fs` carry transfers again after
+ * their quiesce, the exchange having been refused. */
+static void job_unstop(struct class_fn *fs, int iface)
+{
+    int e;
+
+    for (e = 0; e < fs->eps; e++) {
+        if (fs->ep[e].dci && fs->ep[e].iface == iface) {
+            fs->ep[e].stopped = 0;
+        }
+    }
+}
+
+/**
+ * The step SJ_QUIESCE of the change of setting on `fs`: quiesce the old
+ * setting's endpoints one at a time, report their bulk and interrupt
+ * transfers failed at once, and give the controller STEP_MS to report the
+ * isochronous ones before they are reported failed. Returns 1 when the
+ * endpoints are quiet, 0 while not, and -1 when `d` was given up.
+ */
+static int job_quiesce(struct usb_device_state *d, struct class_fn *fs)
+{
+    struct class_job *job = &fs->job;
+    int e, done;
+
+    for (e = 0; e < fs->eps; e++) {
+        struct class_endpoint *ep = &fs->ep[e];
+
+        if (!ep->dci || ep->iface != job->iface || ep->stopped) {
+            continue;
+        }
+        done = usb_core_endpoint_quiesce(d->hc, d->slot, ep->dci);
+        if (done == 0) {
+            return 0;
+        }
+        if (done < 0) {
+            job_end(fs, -ENODEV);
+            class_drop(d, "an endpoint would not stop for a change of setting");
+            return -1;
+        }
+        ep->stopped = 1;
+        if (!ep->iso) {
+            fn_retire(d, fs, ep);
+        } else if (ep->out > 0) {
+            job->deadline = core_ms + STEP_MS;
+        }
+    }
+    for (e = 0; e < fs->eps; e++) {
+        struct class_endpoint *ep = &fs->ep[e];
+
+        if (ep->dci && ep->iface == job->iface && ep->out > 0) {
+            if ((int32_t)(core_ms - job->deadline) < 0) {
+                return 0; /* the controller is still to report them */
+            }
+            fn_retire(d, fs, ep);
+        }
+    }
+    return 1;
+}
+
+/**
+ * The steps SJ_EXCHANGE and SJ_RESTORE of the change of setting on `fs`:
+ * issue the Configure Endpoint that exchanges the interface's endpoints for
+ * the new setting's, or puts the old setting's back. An interface with no
+ * endpoints before or after needs no command. A refused exchange ends the
+ * change with the old endpoints carrying transfers again; a refused
+ * restore gives `d` up.
+ */
+static void job_issue(struct usb_device_state *d, struct class_fn *fs)
+{
+    struct class_job *job = &fs->job;
+    struct usb_function_interface *fi = &fs->f.interface[job->iface];
+    int restore = job->step == SJ_RESTORE;
+    int to = restore ? fi->current : job->setting;
+    int drop[32];
+
+    if (job_old(fs, job->iface, drop) == 0 && fi->setting[to].endpoints == 0) {
+        if (restore) {
+            job_end(fs, job->error);
+        } else {
+            job->step = SJ_SET;
+        }
+        return;
+    }
+    if (!job_turn(d)) {
+        return;
+    }
+    if (job_exchange(d, fs, job->iface, to) != 0) {
+        enumerating[bus_of(d)] = -1;
+        if (restore) {
+            job_end(fs, -ENODEV);
+            class_drop(d, "its old setting could not be put back");
+            return;
+        }
+        job_unstop(fs, job->iface);
+        job_end(fs, -EIO);
+        return;
+    }
+    job->step = restore ? SJ_RESTORING : SJ_EXCHANGING;
+    job->deadline = core_ms + XHCI_COMMAND_MS + STEP_MS;
+}
+
+/**
+ * The steps SJ_EXCHANGING and SJ_RESTORING of the change of setting on
+ * `fs`: take the controller's answer to the Configure Endpoint. The
+ * exchange done, the records name the new endpoints and SET_INTERFACE
+ * follows; refused, the change ends with -ENOSPC when the controller had no
+ * bandwidth or resources and -EIO otherwise. The restore done, the change
+ * ends with the error that called for it; refused, `d` is given up.
+ */
+static void job_answer(struct usb_device_state *d, struct class_fn *fs)
+{
+    struct class_job *job = &fs->job;
+    struct usb_command_result result;
+    int done;
+
+    result.code = 0;
+    done = xhci_command_done(d->hc, &result);
+    if (done == 0 && (int32_t)(core_ms - job->deadline) < 0) {
+        return;
+    }
+    enumerating[bus_of(d)] = -1;
+    if (job->step == SJ_RESTORING) {
+        if (done != 1) {
+            job_end(fs, -ENODEV);
+            class_drop(d, "its old setting could not be put back");
+            return;
+        }
+        job_records(fs, job->iface, fs->f.interface[job->iface].current);
+        job_end(fs, job->error);
+        return;
+    }
+    if (done != 1) {
+        job_unstop(fs, job->iface);
+        job_end(fs, result.code == USB_NO_BANDWIDTH || result.code == USB_NO_RESOURCES ? -ENOSPC
+                                                                                       : -EIO);
+        return;
+    }
+    job_records(fs, job->iface, job->setting);
+    job->step = SJ_SET;
+}
+
+/**
+ * The steps SJ_SET and SJ_SETTING of the change of setting on `fs`: queue
+ * SET_INTERFACE on endpoint zero and take its answer. Done, the setting is
+ * the interface's current one; refused, or with no memory for the request,
+ * the old setting is put back (SJ_RESTORE).
+ */
+static void job_set(struct class_fn *fs)
+{
+    struct class_job *job = &fs->job;
+    struct usb_function_interface *fi = &fs->f.interface[job->iface];
+    uint8_t setup[8];
+
+    if (job->step == SJ_SET) {
+        setup_fill(setup, 0x01, REQ_SET_INTERFACE, fi->setting[job->setting].number, fi->number, 0);
+        job->request = request_new(fs->cfg, setup, 0);
+        if (!job->request) {
+            job->error = -ENOMEM;
+            job->step = SJ_RESTORE;
+            return;
+        }
+        request_queue(fs->cfg, job->request);
+        job->step = SJ_SETTING;
+        return;
+    }
+    if (!job->request->done) {
+        return;
+    }
+    if (job->request->result >= 0) {
+        fi->current = job->setting;
+        job_end(fs, 0);
+        return;
+    }
+    job->error = job->request->result;
+    request_put(job->request);
+    job->request = 0;
+    job->step = SJ_RESTORE;
+}
+
+/**
+ * One step of the change of setting on `fs` of the running device `d`, in
+ * Linux's order (`usb_set_interface`): the old setting's endpoints quiesced
+ * and their transfers reported failed (SJ_QUIESCE); the old endpoints
+ * exchanged for the new by one Configure Endpoint (SJ_EXCHANGE), whose
+ * refusal ends the change with the old ones as they were; SET_INTERFACE
+ * (SJ_SET); and when the device refuses it, the old endpoints put back by
+ * a second exchange (SJ_RESTORE). A device whose endpoints cannot be
+ * quiesced or put back is given up. `d` may have been closed on return.
+ */
+static void job_step(struct usb_device_state *d, struct class_fn *fs)
+{
+    switch (fs->job.step) {
+    case SJ_QUIESCE:
+        if (job_quiesce(d, fs) == 1) {
+            fs->job.step = SJ_EXCHANGE;
+            job_issue(d, fs);
+        }
+        return;
+    case SJ_EXCHANGE:
+    case SJ_RESTORE:
+        job_issue(d, fs);
+        return;
+    case SJ_EXCHANGING:
+    case SJ_RESTORING:
+        job_answer(d, fs);
+        return;
+    case SJ_SET:
+    case SJ_SETTING:
+        job_set(fs);
+        return;
+    default:
+        return;
+    }
+}
+
+/** One step of the class drivers' work on the running device `d`: its
+ * requests on endpoint zero and its functions' changes of setting. `d` may
+ * have been closed on return. */
+static void class_step(struct usb_device_state *d)
+{
+    int k;
+
+    if (!d->cfg) {
+        return;
+    }
+    ep0_step(d);
+    for (k = 0; k < d->cfg->functions && d->state == ST_RUNNING; k++) {
+        struct class_fn *fs = &d->cfg->fn[k];
+
+        if (fs->attached && !fs->f.gone && fs->job.step != 0) {
+            job_step(d, fs);
+        }
+    }
+}
+
+/** Whether the request in `arg` has ended, for its sleeper. */
+static int request_done(void *arg)
+{
+    return ((const struct class_request *)arg)->done;
+}
+
+/** Whether the change of setting of the function in `arg` has ended, for
+ * its sleeper. */
+static int job_done(void *arg)
+{
+    return ((const struct class_fn *)arg)->job.done;
+}
+
+/** Whether `fs` can take a call now: attached, not gone and not detached. */
+static int fn_live(const struct class_fn *fs)
+{
+    return fs->attached && !fs->detached && !fs->f.gone;
+}
+
+int usb_core_control_wait(struct usb_function *function, const uint8_t *setup, uint8_t *buffer,
+                          uint32_t length)
+{
+    struct class_fn *fs = (struct class_fn *)function;
+    struct class_request *r;
+    uint32_t flags;
+    int result;
+
+    if (!function || !setup || (length && !buffer) || length > USB_CONTROL_MAX ||
+        (uint32_t)(setup[6] | (setup[7] << 8)) != length) {
+        return -EINVAL;
+    }
+    flags = kirq_save();
+    if (!fn_live(fs)) {
+        kirq_restore(flags);
+        return -ENODEV;
+    }
+    r = request_new(fs->cfg, setup, length);
+    if (!r) {
+        kirq_restore(flags);
+        return -ENOMEM;
+    }
+    if (r->direction == USB_DIR_OUT && length) {
+        k_memcpy(r->data, buffer, length);
+    }
+    request_queue(fs->cfg, r);
+    kirq_restore(flags);
+    class_sleep(request_done, r);
+    flags = kirq_save();
+    result = r->result;
+    if (result > 0 && r->direction == USB_DIR_IN) {
+        k_memcpy(buffer, r->data, (size_t)result);
+    }
+    request_put(r);
+    kirq_restore(flags);
+    return result;
+}
+
+int usb_core_set_interface_wait(struct usb_function *function, int interface, int alternate,
+                                int *handles)
+{
+    struct class_fn *fs = (struct class_fn *)function;
+    struct usb_function_interface *fi = 0;
+    struct usb_cfg *cfg;
+    uint32_t flags;
+    int i, s = -1, result;
+
+    if (!function) {
+        return -EINVAL;
+    }
+    for (i = 0; i < function->interfaces; i++) {
+        if (function->interface[i].number == interface) {
+            fi = &function->interface[i];
+            break;
+        }
+    }
+    for (s = 0; fi && s < fi->settings; s++) {
+        if (fi->setting[s].number == alternate) {
+            break;
+        }
+    }
+    if (!fi || s >= fi->settings) {
+        return -EINVAL;
+    }
+    flags = kirq_save();
+    if (!fn_live(fs)) {
+        kirq_restore(flags);
+        return -ENODEV;
+    }
+    if (fs->job.step != 0) {
+        kirq_restore(flags);
+        return -EBUSY;
+    }
+    cfg = fs->cfg;
+    cfg->refs++;
+    k_memset(&fs->job, 0, sizeof(fs->job));
+    fs->job.iface = i;
+    fs->job.setting = s;
+    fs->job.step = SJ_QUIESCE;
+    kirq_restore(flags);
+    class_sleep(job_done, fs);
+    flags = kirq_save();
+    result = fs->job.result;
+    if (result == 0 && handles) {
+        for (i = 0; i < fi->setting[s].endpoints; i++) {
+            handles[i] = USB_ENDPOINT_HANDLE(fi->setting[s].endpoint[i].number,
+                                             fi->setting[s].endpoint[i].direction);
+        }
+    }
+    cfg->refs--;
+    kirq_restore(flags);
+    return result;
+}
+
+/**
+ * Queue the transfer `t`, or the isochronous transfer `iso`, on endpoint
+ * handle `endpoint` of `fs`, with interrupts off, as `usb_core_submit`
+ * says, and record it among the endpoint's transfers out.
+ */
+static int fn_submit(struct class_fn *fs, int endpoint, const struct usb_transfer *t,
+                     const struct usb_iso_transfer *iso)
+{
+    struct class_endpoint *ep = 0;
+    int e, at, rc;
+    uint32_t length = iso ? iso->length : t->length;
+    uint32_t generation = iso ? iso->generation : t->generation;
+
+    if (!fn_live(fs)) {
+        return -ENODEV;
+    }
+    for (e = 0; e < fs->eps; e++) {
+        if (fs->ep[e].dci && fs->ep[e].dci == endpoint) {
+            ep = &fs->ep[e];
+        }
+    }
+    if (!ep || ep->iso != (iso != 0) || (!iso && t->setup)) {
+        return -EINVAL;
+    }
+    if ((fs->job.step != 0 && fs->job.iface == ep->iface) ||
+        ep->out >= (ep->iso ? USB_ISO_IN_FLIGHT : CLASS_BULK_IN_FLIGHT)) {
+        return -EBUSY;
+    }
+    {
+        struct usb_device_state *d = dev_at(fs->f.index);
+
+        rc = iso ? xhci_iso_submit(d->hc, d->slot, endpoint, iso)
+                 : xhci_submit(d->hc, d->slot, endpoint, t);
+    }
+    if (rc != 0) {
+        return -EIO;
+    }
+    ep->stopped = 0;
+    at = (ep->head + ep->out) % USB_ISO_IN_FLIGHT;
+    ep->length[at] = length;
+    ep->generation[at] = generation;
+    ep->transfer[at] = iso;
+    ep->out++;
+    return 0;
+}
+
+int usb_core_submit(struct usb_function *function, int endpoint,
+                    const struct usb_transfer *transfer)
+{
+    uint32_t flags;
+    int rc;
+
+    if (!function || !transfer) {
+        return -EINVAL;
+    }
+    flags = kirq_save();
+    rc = fn_submit((struct class_fn *)function, endpoint, transfer, 0);
+    kirq_restore(flags);
+    return rc;
+}
+
+int usb_core_iso_submit(struct usb_function *function, int endpoint,
+                        const struct usb_iso_transfer *transfer)
+{
+    uint32_t flags;
+    int rc;
+
+    if (!function || !transfer) {
+        return -EINVAL;
+    }
+    flags = kirq_save();
+    rc = fn_submit((struct class_fn *)function, endpoint, 0, transfer);
+    kirq_restore(flags);
+    return rc;
+}
+
+/**
+ * Take the answer to the command a closing `d` left in flight, with the
+ * command turn held: the slot an Enable Slot gave, and the end of a
+ * quiesce the command was part of. Returns 1 to go on closing, or 0 with
+ * the turn let go while the controller has not answered or the functions'
+ * endpoints are still to be stopped.
+ */
+static int closing_abandoned(struct usb_device_state *d)
+{
+    struct usb_command_result result;
+    int done = xhci_command_done(d->hc, &result);
+
+    if (done == 0) {
+        return 0; /* the controller gives up on it at its own deadline */
+    }
+    if (done == 1 && d->slot == 0 && result.device > 0) {
+        d->slot = result.device;
+    }
+    d->abandoned = 0;
+    d->deadline = core_ms + CLOSE_LIMIT_MS;
+    /* The command was a quiesce's, which ends with it. */
+    if (d->quiesce_stage != 0) {
+        xhci_endpoint_quiescing(d->hc, d->slot, d->quiesce_dci, 0);
+        d->quiesce_stage = 0;
+    }
+    if (d->slot > 0 && fn_stopping(d)) {
+        enumerating[bus_of(d)] = -1;
+        return 0;
+    }
+    return 1;
+}
+
+/**
+ * Take the answer to `d`'s Disable Slot: given back, the slot's drivers
+ * are told and the entry is free; refused or unanswered by the deadline,
+ * the entry is a tombstone.
+ */
+static void closing_answer(struct usb_device_state *d)
+{
+    struct usb_command_result result;
+    int done = xhci_command_done(d->hc, &result);
+
+    if (done == 0 && !expired(d)) {
+        return;
+    }
+    if (done != 1 || result.status != USB_XFER_OK) {
+        klog(KLOG_WARN, "usb", "slot: %d was not given back; the entry is lost", d->slot);
+        enumerating[bus_of(d)] = -1;
+        d->state = ST_TOMBSTONE;
+        return;
+    }
+    klog(KLOG_DEBUG, "usb", "slot: %d: given back", d->slot);
+    fn_slot_closed(d);
+    if (d->interface.kind == USB_KIND_STORAGE) {
+        msc_slot_closed(d->hc, d->slot);
+    }
+    xhci_device_closed(d->hc, d->slot);
+    d->slot = 0;
+    enumerating[bus_of(d)] = -1;
+    d->state = ST_FREE;
+}
+
 /**
  * Take a device down: ask for its slot back, and let the entry go when the
  * controller has given it.
@@ -950,14 +2733,28 @@ static void unsupported(struct usb_device_state *d)
  * one device poorer until the machine restarts. Once a stick's slot is given
  * back its driver is told, since the controller reaches nothing of it any
  * more and its request in flight can be completed.
+ *
+ * A device whose functions a class driver took first has their endpoints
+ * stopped (`fn_stop_step`), after a command it left in flight has
+ * answered; once the slot is given back, what the stops left out is
+ * reported failed and the drivers are detached (`fn_slot_closed`). A
+ * tombstone's drivers are never detached, so their storage stays.
  */
 static void step_closing(struct usb_device_state *d)
 {
-    struct usb_command_result result;
     int index = d->index;
 
     if (d->interface.kind == USB_KIND_HUB && subtree_closing(index)) {
         return;
+    }
+    if (!d->abandoned && d->slot > 0 && !d->closing_asked && fn_stopping(d)) {
+        if (enumerating[bus_of(d)] == index) {
+            enumerating[bus_of(d)] = -1; /* the quiesces take the turn themselves */
+        }
+        if (!fn_stop_step(d)) {
+            return;
+        }
+        d->deadline = core_ms + STEP_MS;
     }
     if (enumerating[bus_of(d)] >= 0 && enumerating[bus_of(d)] != index) {
         return;
@@ -966,18 +2763,8 @@ static void step_closing(struct usb_device_state *d)
         return;
     }
     enumerating[bus_of(d)] = index;
-
-    if (d->abandoned) {
-        int done = xhci_command_done(d->hc, &result);
-
-        if (done == 0) {
-            return; /* the controller gives up on it at its own deadline */
-        }
-        if (done == 1 && d->slot == 0 && result.device > 0) {
-            d->slot = result.device;
-        }
-        d->abandoned = 0;
-        d->deadline = core_ms + CLOSE_LIMIT_MS;
+    if (d->abandoned && !closing_abandoned(d)) {
+        return;
     }
     if (d->slot <= 0) {
         d->state = ST_FREE;
@@ -985,25 +2772,7 @@ static void step_closing(struct usb_device_state *d)
         return;
     }
     if (d->closing_asked) {
-        int done = xhci_command_done(d->hc, &result);
-
-        if (done == 0 && !expired(d)) {
-            return;
-        }
-        if (done != 1 || result.status != USB_XFER_OK) {
-            klog(KLOG_WARN, "usb", "slot: %d was not given back; the entry is lost", d->slot);
-            enumerating[bus_of(d)] = -1;
-            d->state = ST_TOMBSTONE;
-            return;
-        }
-        klog(KLOG_DEBUG, "usb", "slot: %d: given back", d->slot);
-        if (d->interface.kind == USB_KIND_STORAGE) {
-            msc_slot_closed(d->hc, d->slot);
-        }
-        xhci_device_closed(d->hc, d->slot);
-        d->slot = 0;
-        enumerating[bus_of(d)] = -1;
-        d->state = ST_FREE;
+        closing_answer(d);
         return;
     }
     if (xhci_device_close(d->hc, d->slot) == 0) {
@@ -1255,7 +3024,7 @@ static void output_step(struct usb_device_state *d)
         }
         return;
     }
-    if (output_quiesce_step(d) <= 0) {
+    if (output_quiesce_step(d) <= 0 || ep0_busy(d)) {
         return;
     }
     for (n = 0; n < d->hid->count; n++) {
@@ -1309,8 +3078,9 @@ static void report_ask(struct usb_device_state *d, int k)
 }
 
 /**
- * One step of a running device: each HID interface's report handed on and
- * the next one asked for, and the output reports sent (`output_step`).
+ * One step of a running device: the class drivers' requests and changes of
+ * setting (`class_step`), each HID interface's report handed on and the
+ * next one asked for, and the output reports sent (`output_step`).
  *
  * Each interface that runs has one transfer outstanding at a time: it is
  * queued, and when the controller says it finished the report is handed to
@@ -1329,6 +3099,10 @@ static void step_running(struct usb_device_state *d)
 {
     int k;
 
+    class_step(d);
+    if (d->state != ST_RUNNING) {
+        return;
+    }
     if (d->interface.kind == USB_KIND_HUB || d->interface.kind == USB_KIND_STORAGE || !d->hid) {
         return;
     }
@@ -1364,8 +3138,9 @@ static void step_running(struct usb_device_state *d)
 }
 
 /**
- * Put the HID device `d`, whose driver has taken one interface or more, to
- * work: end its bus's enumeration and record it.
+ * Put the HID device `d`, whose driver has taken one interface or more or
+ * of which a class driver matched a function, to work: end its bus's
+ * enumeration, record it, attach its functions and have /sys show it.
  */
 static void start_running(struct usb_device_state *d)
 {
@@ -1385,6 +3160,8 @@ static void start_running(struct usb_device_state *d)
          path_of(d), (int)d->vendor, (int)d->product, d->interface.class_code,
          d->interface.protocol, d->interface.ep_number, live, d->hid->count,
          boot ? ", boot protocol" : "");
+    (void)fn_attach_all(d);
+    run_publish(d);
 }
 
 /** Whether the HID interface `info` has a boot protocol, a keyboard's or a
@@ -1497,6 +3274,52 @@ static void hid_feature_reply(struct usb_device_state *d, int answer)
 }
 
 /**
+ * Send the request of string step `step`, HS_LANGID to HS_SERIAL, to `d`,
+ * or skip it: the language of its strings, then its manufacturer, product
+ * and serial strings in it, those its device descriptor names. Returns 1
+ * when the request is out, 0 when the step has nothing to send, -1 when it
+ * could not be queued.
+ */
+static int string_request(struct usb_device_state *d, int step)
+{
+    int index = step == HS_MANUFACTURER ? d->i_manufacturer
+                : step == HS_PRODUCT    ? d->i_product
+                                        : d->i_serial;
+
+    if (step == HS_LANGID) {
+        if (!d->i_manufacturer && !d->i_product && !d->i_serial) {
+            return 0;
+        }
+        return control_in(d, REQ_GET_DESCRIPTOR, DESC_STRING << 8, 0, STRING_ASK) == 0 ? 1 : -1;
+    }
+    if (!index || !d->langid) {
+        return 0;
+    }
+    return control_in(d, REQ_GET_DESCRIPTOR, DESC_STRING << 8 | index, d->langid, STRING_ASK) == 0
+               ? 1
+               : -1;
+}
+
+/** Take the answer to string step `step` from `d->buffer`: the language,
+ * or a string in UTF-8 into its place in the record. */
+static void string_take(struct usb_device_state *d, int step)
+{
+    int got = (int)(STRING_ASK - d->short_by);
+
+    if (step == HS_LANGID) {
+        if (got >= 4 && d->buffer[1] == DESC_STRING) {
+            d->langid = (uint16_t)(d->buffer[2] | (d->buffer[3] << 8));
+        }
+    } else if (step == HS_MANUFACTURER) {
+        take_string(d, got, d->manufacturer);
+    } else if (step == HS_PRODUCT) {
+        take_string(d, got, d->product_name);
+    } else if (step == HS_SERIAL) {
+        take_string(d, got, d->serial);
+    }
+}
+
+/**
  * Send the request of HID setup step `step` to `d`, or skip it: the
  * language of its strings, its manufacturer, product and serial strings,
  * and for its interface `hid_if`, SET_IDLE with a duration of 0, as
@@ -1510,25 +3333,10 @@ static int hid_request(struct usb_device_state *d, int step)
 
     switch (step) {
     case HS_LANGID:
-        if (!d->i_manufacturer && !d->i_product && !d->i_serial) {
-            return 0;
-        }
-        return control_in(d, REQ_GET_DESCRIPTOR, DESC_STRING << 8, 0, STRING_ASK) == 0 ? 1 : -1;
     case HS_MANUFACTURER:
     case HS_PRODUCT:
-    case HS_SERIAL: {
-        int index = step == HS_MANUFACTURER ? d->i_manufacturer
-                    : step == HS_PRODUCT    ? d->i_product
-                                            : d->i_serial;
-
-        if (!index || !d->langid) {
-            return 0;
-        }
-        return control_in(d, REQ_GET_DESCRIPTOR, DESC_STRING << 8 | index, d->langid, STRING_ASK) ==
-                       0
-                   ? 1
-                   : -1;
-    }
+    case HS_SERIAL:
+        return string_request(d, step);
     case HS_IDLE:
         return control_out(d, TYPE_TO_INTERFACE, REQ_SET_IDLE, 0, info->number) == 0 ? 1 : -1;
     case HS_REPORT:
@@ -1605,8 +3413,9 @@ static void hid_finish_features(struct usb_device_state *d)
  * descriptor could not be had or was refused and it has one. An interface
  * with neither, or given up on the way, is left, and the next begins at
  * HS_IDLE. Past the last interface the device runs if its driver took one
- * interface or more; one with none is given up, as failed when an interface
- * refused a request and as a device with no driver here otherwise.
+ * interface or more, or a class driver matched a function of it; one with
+ * neither is given up, as failed when an interface refused a request and as
+ * a device with no driver here otherwise.
  */
 static void hid_advance(struct usb_device_state *d, int step)
 {
@@ -1656,11 +3465,11 @@ static void hid_advance(struct usb_device_state *d, int step)
     for (k = 0; k < d->hid->count; k++) {
         live += d->hid->at[k].live;
     }
-    if (live == 0 && d->hid_why) {
+    if (live == 0 && !fn_matched(d) && d->hid_why) {
         fail(d, d->hid_why);
         return;
     }
-    if (live == 0) {
+    if (live == 0 && !fn_matched(d)) {
         unsupported(d);
         return;
     }
@@ -1707,18 +3516,10 @@ static void hid_answer(struct usb_device_state *d, int answer)
     }
     switch (d->hid_step) {
     case HS_LANGID:
-        if ((int)(STRING_ASK - d->short_by) >= 4 && d->buffer[1] == DESC_STRING) {
-            d->langid = (uint16_t)(d->buffer[2] | (d->buffer[3] << 8));
-        }
-        break;
     case HS_MANUFACTURER:
-        take_string(d, (int)(STRING_ASK - d->short_by), d->manufacturer);
-        break;
     case HS_PRODUCT:
-        take_string(d, (int)(STRING_ASK - d->short_by), d->product_name);
-        break;
     case HS_SERIAL:
-        take_string(d, (int)(STRING_ASK - d->short_by), d->serial);
+        string_take(d, d->hid_step);
         break;
     case HS_REPORT:
         hid_ids_of(d, d->hid_if, &ids);
@@ -1755,9 +3556,11 @@ static void hid_begin(struct usb_device_state *d)
     hid_advance(d, 0);
 }
 
-/** Reset the control endpoint of `d` after the request of HID setup step
- * `d->hid_step` was refused (ST_EP0RESET), then go on with the next step;
- * a device whose endpoint will not reset is given up. */
+static void strings_advance(struct usb_device_state *d, int step);
+
+/** Reset the control endpoint of `d` after the request of HID setup step,
+ * or string step, `d->hid_step` was refused (ST_EP0RESET), then go on with
+ * the next step; a device whose endpoint will not reset is given up. */
 static void ep0reset_step(struct usb_device_state *d)
 {
     int answer = usb_core_endpoint_quiesce(d->hc, d->slot, 1);
@@ -1769,6 +3572,10 @@ static void ep0reset_step(struct usb_device_state *d)
     enumerating[bus_of(d)] = d->index;
     if (answer < 0) {
         fail(d, "its control endpoint would not reset after a refused request");
+        return;
+    }
+    if (!d->hid) {
+        strings_advance(d, d->hid_step);
         return;
     }
     hid_advance(d, d->hid_step - (d->hid_step == HS_FEATURE));
@@ -1801,12 +3608,12 @@ static void halted_step(struct usb_device_state *d)
 
 /**
  * Take the frame of the HID device `d`'s interfaces, or clear the one it has,
- * and fill it from the configuration in `d->buffer`: every HID interface the
- * walk keeps, `d->interface` the first, with its endpoint's index; the first
- * endpoint is the one opened first, `hid_if` 0. Returns 0 when no frame
- * could be had.
+ * and fill it from the configuration `config`, `length` bytes: every HID
+ * interface the walk keeps, `d->interface` the first, with its endpoint's
+ * index; the first endpoint is the one opened first, `hid_if` 0. Returns 0
+ * when no frame could be had.
  */
-static int hid_ifs_take(struct usb_device_state *d)
+static int hid_ifs_take(struct usb_device_state *d, const uint8_t *config, int length)
 {
     int k;
 
@@ -1816,8 +3623,7 @@ static int hid_ifs_take(struct usb_device_state *d)
         return 0;
     }
     k_memset(d->hid, 0, sizeof(*d->hid));
-    d->hid->count = usb_parse_config(d->buffer, (int)(d->config_length - d->short_by), d->hid->info,
-                                     USB_HID_INTERFACES);
+    d->hid->count = usb_parse_config(config, length, d->hid->info, USB_HID_INTERFACES);
     for (k = 0; k < d->hid->count; k++) {
         d->hid->at[k].ep_dci = d->hid->info[k].ep_number * 2 + 1;
     }
@@ -1868,6 +3674,245 @@ static void report_route(struct usb_hid_ifs *hid, const struct usb_completion *c
 }
 
 /**
+ * Take the configuration `d` has read whole, in `config_long` or `buffer`:
+ * the interfaces the hub, HID and storage drivers drive
+ * (`usb_parse_config`), a HID device's into its frame of interfaces, and
+ * the block of its functions (`cfg_build`), of which those drivers' are
+ * excluded, a hub's or a stick's every one since it is the one interface
+ * driven, and the rest offered to the class drivers. A device that only
+ * class drivers take is of kind USB_KIND_CLASS, its `interface` the first
+ * interface of the first function matched. Returns 1, or 0 with `d` failed
+ * or let go as a device with no driver here.
+ */
+static int configuration_take(struct usb_device_state *d)
+{
+    const uint8_t *config = d->config_long ? d->config_long : d->buffer;
+    int length = (int)(d->config_length - d->short_by);
+    uint32_t taken[8];
+    int k;
+
+    usb_parse_config(config, length, &d->interface, 1);
+    k_memset(taken, 0, sizeof(taken));
+    if (d->interface.found && d->interface.kind != USB_KIND_HID) {
+        k_memset(taken, 0xFF, sizeof(taken));
+    }
+    if (d->interface.kind == USB_KIND_HID) {
+        if (!hid_ifs_take(d, config, length)) {
+            fail(d, "no frame for its interfaces");
+            return 0;
+        }
+        for (k = 0; k < d->hid->count; k++) {
+            map_set(taken, d->hid->info[k].number);
+        }
+    }
+    cfg_release(d->cfg);
+    d->cfg = cfg_build(config, length, d->speed, taken);
+    kfree(d->config_long);
+    d->config_long = 0;
+    if (!d->cfg) {
+        fail(d, "no memory for its configuration");
+        return 0;
+    }
+    if (fn_match(d) == 0 && !d->interface.found) {
+        unsupported(d);
+        return 0;
+    }
+    if (!d->interface.found) {
+        for (k = 0; k < d->cfg->functions; k++) {
+            const struct class_fn *fs = &d->cfg->fn[k];
+
+            if (fs->f.driver) {
+                d->interface.found = 1;
+                d->interface.kind = USB_KIND_CLASS;
+                d->interface.number = fs->f.interface[0].number;
+                d->interface.class_code = fs->f.interface[0].setting[0].class_code;
+                d->interface.subclass = fs->f.interface[0].setting[0].subclass;
+                d->interface.protocol = fs->f.interface[0].setting[0].protocol;
+                d->interface.config_value = config[5];
+                break;
+            }
+        }
+    }
+    return 1;
+}
+
+/**
+ * The step of ST_OPEN_FN: ask the controller to open the next endpoint of
+ * alternate setting zero of a function a class driver matched, and wait in
+ * ST_OPEN_FN_WAIT for the answer; with none left, tell the device its
+ * configuration (ST_SET_CONFIG). An endpoint the controller cannot take now
+ * is asked again at the next step, until the deadline.
+ */
+static void open_fn_step(struct usb_device_state *d)
+{
+    struct class_fn *fs;
+    const struct usb_endpoint *ep;
+    int iface;
+
+    if (!fn_nth_endpoint(d, d->fn_cursor, &fs, &iface, &ep)) {
+        if (control_out(d, 0x00, REQ_SET_CONFIGURATION, d->interface.config_value, 0) != 0) {
+            fail(d, "it could not be told its configuration");
+            return;
+        }
+        d->state = ST_SET_CONFIG;
+        d->deadline = core_ms + CONFIG_MS;
+        return;
+    }
+    if (xhci_endpoint_open(d->hc, d->slot, ep) != 0) {
+        if (expired(d)) {
+            fail(d, "an endpoint of a function could not be opened");
+        }
+        return;
+    }
+    d->state = ST_OPEN_FN_WAIT;
+    arm(d);
+}
+
+/**
+ * Ask `d` for its whole configuration, `config_length` bytes: into the
+ * record's buffer, or into a heap buffer of its own (`config_long`) when it
+ * is longer than USB_DESC_MAX, as a camera's is. Returns 1, or 0 with `d`
+ * failed.
+ */
+static int config_ask(struct usb_device_state *d)
+{
+    int answer;
+
+    kfree(d->config_long);
+    d->config_long = 0;
+    if (d->config_length > USB_DESC_MAX) {
+        d->config_long = (uint8_t *)kzalloc(d->config_length);
+        if (!d->config_long) {
+            fail(d, "no memory for its configuration");
+            return 0;
+        }
+        setup_fill(d->setup, 0x80, REQ_GET_DESCRIPTOR, DESC_CONFIG << 8, 0, (int)d->config_length);
+        answer = control(d, USB_DIR_IN, d->config_long, (int)d->config_length);
+    } else {
+        answer = control_in(d, REQ_GET_DESCRIPTOR, DESC_CONFIG << 8, 0, (int)d->config_length);
+    }
+    if (answer != 0) {
+        fail(d, "its configuration could not be read");
+        return 0;
+    }
+    return 1;
+}
+
+/** The controller opened the endpoint `fn_cursor` names: record it open in
+ * its function and ask for the next (ST_OPEN_FN). */
+static void open_fn_next(struct usb_device_state *d)
+{
+    struct class_fn *fs;
+    const struct usb_endpoint *ep;
+    int iface;
+
+    if (fn_nth_endpoint(d, d->fn_cursor, &fs, &iface, &ep)) {
+        fn_endpoint_open(fs, iface, ep);
+    }
+    d->fn_cursor++;
+    d->state = ST_OPEN_FN;
+    arm(d);
+    open_fn_step(d);
+}
+
+/** Open the endpoints of the functions the class drivers matched and then
+ * tell `d` its configuration, each endpoint opened, and so given its
+ * bandwidth, before the device uses the configuration. */
+static void configure_begin(struct usb_device_state *d)
+{
+    d->fn_cursor = 0;
+    d->state = ST_OPEN_FN;
+    arm(d);
+    open_fn_step(d);
+}
+
+/**
+ * Hand the configured device `d`, its strings read, to its driver: a stick
+ * to the storage driver, a hub to the hub driver, and a device of
+ * USB_KIND_CLASS to the class drivers that matched its functions, after
+ * which it runs and /sys shows it. One whose class drivers all refused is
+ * a device with no driver here.
+ */
+static void configured(struct usb_device_state *d)
+{
+    if (d->interface.kind == USB_KIND_STORAGE) {
+        if (msc_attach(d->hc, d->slot, d->interface.number, d->ep_dci, d->ep_out_dci) != 0) {
+            fail(d, "this kernel drives no more sticks at once");
+            return;
+        }
+        d->state = ST_RUNNING;
+        enumerating[bus_of(d)] = -1;
+        klog(KLOG_INFO, "usb", "device: port %s: %x:%x, class %d protocol %d, endpoints %d and %d",
+             path_of(d), (int)d->vendor, (int)d->product, d->interface.class_code,
+             d->interface.protocol, d->interface.ep_number, d->interface.ep_out_number);
+        run_publish(d);
+        return;
+    }
+    if (d->interface.kind == USB_KIND_HUB) {
+        if (hub_attach(d->hc, d->index, d->slot, d->interface.number, d->interface.protocol,
+                       d->ep_dci, d->where.depth, d->speed == USB_SPEED_SUPER) != 0) {
+            fail(d, "this kernel drives no more hubs at once");
+            return;
+        }
+        d->state = ST_RUNNING;
+        d->refused = 0;
+        d->unentered = 0;
+        d->hub_multi = 0;
+        enumerating[bus_of(d)] = -1;
+        klog(KLOG_INFO, "usb", "device: port %s: %x:%x, class %d protocol %d, endpoint %d, a hub",
+             path_of(d), (int)d->vendor, (int)d->product, d->interface.class_code,
+             d->interface.protocol, d->interface.ep_number);
+        run_publish(d);
+        return;
+    }
+    d->state = ST_RUNNING;
+    enumerating[bus_of(d)] = -1;
+    if (fn_attach_all(d) == 0) {
+        unsupported(d);
+        return;
+    }
+    klog(KLOG_INFO, "usb", "device: port %s: %x:%x, class %d, a device of class drivers",
+         path_of(d), (int)d->vendor, (int)d->product, d->interface.class_code);
+    run_publish(d);
+}
+
+/**
+ * Move `d`, a device of another kind than HID, to the first string step
+ * after `step` that sends a request (ST_STRINGS), or past the serial to its
+ * driver (`configured`). Linux reads these strings of every device; /sys
+ * shows them.
+ */
+static void strings_advance(struct usb_device_state *d, int step)
+{
+    int sent;
+
+    for (step++; step <= HS_SERIAL; step++) {
+        sent = string_request(d, step);
+        if (sent < 0) {
+            fail(d, "a request to it could not be queued");
+            return;
+        }
+        if (sent > 0) {
+            d->hid_step = step;
+            d->state = ST_STRINGS;
+            arm(d);
+            return;
+        }
+    }
+    configured(d);
+}
+
+/** Read the strings of `d`, configured and not a HID device, afresh. */
+static void strings_begin(struct usb_device_state *d)
+{
+    d->langid = 0;
+    d->manufacturer[0] = 0;
+    d->product_name[0] = 0;
+    d->serial[0] = 0;
+    strings_advance(d, 0);
+}
+
+/**
  * One step of one device that is not running: one arm per state, each
  * reading the answer to the request the state before sent and sending the
  * next.
@@ -1892,17 +3937,21 @@ static void report_route(struct usb_hid_ifs *hid, const struct usb_completion *c
  * controller's context corrected before its whole descriptor is read.
  *
  * The configuration is read whole or not at all, since one walked only as
- * far as a buffer reached would drive a device by half its description; an
+ * far as a buffer reached would drive a device by half its description; one
+ * longer than USB_DESC_MAX is read into a heap buffer of its own, and an
  * answer that came back short is parsed only as far as it goes. Each
  * endpoint is opened, and so has bandwidth, before the device is told to use
  * the configuration it belongs to, the order the controller requires; a
- * stick's second endpoint is a command, and so a state, of its own. Then a
- * stick goes to its class driver and a hub to the hub driver, a SuperSpeed
- * hub known by its speed since the specification puts its protocol 3 in the
- * device descriptor and leaves the interface's at zero; a HID device has
- * its strings and report descriptor read and goes to the HID driver
- * (ST_HIDSETUP), in the boot protocol only when its descriptor cannot be
- * had or is refused and it is a boot keyboard or mouse. A running
+ * stick's second endpoint is a command, and so a state, of its own, and the
+ * endpoints of alternate setting zero of each function a class driver
+ * matched are opened one by one (ST_OPEN_FN). Then a device that is not
+ * HID has its strings read (ST_STRINGS), and a stick goes to its class
+ * driver, a hub to the hub driver, a SuperSpeed hub known by its speed
+ * since the specification puts its protocol 3 in the device descriptor and
+ * leaves the interface's at zero, and the rest to the class drivers; a HID
+ * device has its strings and report descriptor read and goes to the HID
+ * driver (ST_HIDSETUP), in the boot protocol only when its descriptor
+ * cannot be had or is refused and it is a boot keyboard or mouse. A running
  * keyboard or mouse whose report endpoint halted (ST_HALTED) has the endpoint
  * quiesced and runs again, or fails when it will not.
  */
@@ -2110,6 +4159,9 @@ static void step_device(struct usb_device_state *d)
         d->i_manufacturer = d->buffer[14];
         d->i_product = d->buffer[15];
         d->i_serial = d->buffer[16];
+        d->device_class = d->buffer[4];
+        d->device_subclass = d->buffer[5];
+        d->device_protocol = d->buffer[6];
         if (control_in(d, REQ_GET_DESCRIPTOR, DESC_CONFIG << 8, 0, 9) != 0) {
             fail(d, "its configuration could not be asked for");
             return;
@@ -2132,12 +4184,11 @@ static void step_device(struct usb_device_state *d)
             return;
         }
         d->config_length = (uint32_t)(d->buffer[2] | (d->buffer[3] << 8));
-        if (d->config_length < 9 || d->config_length > USB_DESC_MAX) {
-            fail(d, "its configuration is longer than this kernel reads, or too short to be one");
+        if (d->config_length < 9) {
+            fail(d, "its configuration is too short to be one");
             return;
         }
-        if (control_in(d, REQ_GET_DESCRIPTOR, DESC_CONFIG << 8, 0, (int)d->config_length) != 0) {
-            fail(d, "its configuration could not be read");
+        if (!config_ask(d)) {
             return;
         }
         d->state = ST_CONFIGALL;
@@ -2153,13 +4204,11 @@ static void step_device(struct usb_device_state *d)
             fail(d, "it did not answer for its configuration");
             return;
         }
-        usb_parse_config(d->buffer, (int)(d->config_length - d->short_by), &d->interface, 1);
-        if (!d->interface.found) {
-            unsupported(d);
+        if (!configuration_take(d)) {
             return;
         }
-        if (d->interface.kind == USB_KIND_HID && !hid_ifs_take(d)) {
-            fail(d, "no frame for its interfaces");
+        if (d->interface.kind == USB_KIND_CLASS) {
+            configure_begin(d);
             return;
         }
         {
@@ -2223,12 +4272,7 @@ static void step_device(struct usb_device_state *d)
             open_hid_step(d);
             return;
         }
-        if (control_out(d, 0x00, REQ_SET_CONFIGURATION, d->interface.config_value, 0) != 0) {
-            fail(d, "it could not be told its configuration");
-            return;
-        }
-        d->state = ST_SET_CONFIG;
-        d->deadline = core_ms + CONFIG_MS;
+        configure_begin(d);
         return;
 
     case ST_OPEN_HID:
@@ -2244,12 +4288,23 @@ static void step_device(struct usb_device_state *d)
             fail(d, "the controller would not configure its second endpoint");
             return;
         }
-        if (control_out(d, 0x00, REQ_SET_CONFIGURATION, d->interface.config_value, 0) != 0) {
-            fail(d, "it could not be told its configuration");
+        configure_begin(d);
+        return;
+
+    case ST_OPEN_FN:
+        open_fn_step(d);
+        return;
+
+    case ST_OPEN_FN_WAIT:
+        answer = command_result(d, &result);
+        if (answer == 0) {
             return;
         }
-        d->state = ST_SET_CONFIG;
-        d->deadline = core_ms + CONFIG_MS;
+        if (answer < 0) {
+            fail(d, "the controller would not configure an endpoint of a function");
+            return;
+        }
+        open_fn_next(d);
         return;
 
     case ST_SET_CONFIG:
@@ -2263,37 +4318,25 @@ static void step_device(struct usb_device_state *d)
             fail(d, "it refused its configuration");
             return;
         }
-        if (d->interface.kind == USB_KIND_STORAGE) {
-            if (msc_attach(d->hc, d->slot, d->interface.number, d->ep_dci, d->ep_out_dci) != 0) {
-                fail(d, "this kernel drives no more sticks at once");
-                return;
-            }
-            d->state = ST_RUNNING;
-            enumerating[bus_of(d)] = -1;
-            klog(KLOG_INFO, "usb",
-                 "device: port %s: %x:%x, class %d protocol %d, endpoints %d and %d", path_of(d),
-                 (int)d->vendor, (int)d->product, d->interface.class_code, d->interface.protocol,
-                 d->interface.ep_number, d->interface.ep_out_number);
+        if (d->interface.kind == USB_KIND_HID) {
+            hid_begin(d);
             return;
         }
-        if (d->interface.kind == USB_KIND_HUB) {
-            if (hub_attach(d->hc, d->index, d->slot, d->interface.number, d->interface.protocol,
-                           d->ep_dci, d->where.depth, d->speed == USB_SPEED_SUPER) != 0) {
-                fail(d, "this kernel drives no more hubs at once");
-                return;
-            }
-            d->state = ST_RUNNING;
-            d->refused = 0;
-            d->unentered = 0;
-            d->hub_multi = 0;
-            enumerating[bus_of(d)] = -1;
-            klog(KLOG_INFO, "usb",
-                 "device: port %s: %x:%x, class %d protocol %d, endpoint %d, a hub", path_of(d),
-                 (int)d->vendor, (int)d->product, d->interface.class_code, d->interface.protocol,
-                 d->interface.ep_number);
+        strings_begin(d);
+        return;
+
+    case ST_STRINGS:
+        answer = transfer_result(d);
+        if (answer == 0) {
             return;
         }
-        hid_begin(d);
+        if (answer < 0) {
+            d->state = ST_EP0RESET;
+            arm(d);
+            return;
+        }
+        string_take(d, d->hid_step);
+        strings_advance(d, d->hid_step);
         return;
 
     case ST_HIDSETUP:
@@ -2347,6 +4390,11 @@ static void device_arrive(struct xhci_ctrl *hc, int owner, int port)
             dev_at(i)->abandoned = 0;
             dev_at(i)->have_control = 0;
             hid_ifs_release(dev_at(i));
+            cfg_release(dev_at(i)->cfg);
+            dev_at(i)->cfg = 0;
+            kfree(dev_at(i)->config_long);
+            dev_at(i)->config_long = 0;
+            dev_at(i)->generation = 0;
             dev_at(i)->refused = 0;
             dev_at(i)->unentered = 0;
             dev_at(i)->interface.found = 0;
@@ -2466,7 +4514,10 @@ int usb_core_location(int index, struct usb_location *out)
  * Each controller is drained once. A completion is offered to the stick
  * driver and then to the hub driver, each of which takes its own, and
  * otherwise goes to the device on that controller whose slot it names, since
- * slot numbers repeat across controllers. A device that drained the
+ * slot numbers repeat across controllers: on endpoint zero to a class
+ * driver's request when its generation says so and to the core's own
+ * otherwise, and on another endpoint to the function that has it open or to
+ * the HID interface whose endpoint it is. A device that drained the
  * controller itself would take the others' completions and throw them away,
  * and a device enumerated beside a running one would never be answered.
  *
@@ -2493,6 +4544,7 @@ void usb_core_step(uint32_t elapsed_ms)
             dev_release(i);
         }
     }
+    cfg_reap();
 
     for (n = 0; n < xhci_controllers(); n++) {
         struct xhci_ctrl *hc = xhci_controller(n);
@@ -2510,10 +4562,12 @@ void usb_core_step(uint32_t elapsed_ms)
                     dev_at(i)->slot != completion.device) {
                     continue;
                 }
-                if (completion.endpoint == 1) {
+                if (completion.endpoint == 1 && (completion.generation & CLASS_GENERATION)) {
+                    ep0_completion(dev_at(i), &completion);
+                } else if (completion.endpoint == 1) {
                     dev_at(i)->control = completion;
                     dev_at(i)->have_control = 1;
-                } else if (dev_at(i)->hid) {
+                } else if (!fn_completion(dev_at(i), &completion) && dev_at(i)->hid) {
                     report_route(dev_at(i)->hid, &completion);
                 }
                 break;
@@ -2717,53 +4771,6 @@ int usb_core_clear_halt(struct xhci_ctrl *hc, int device, int endpoint)
     return usb_core_endpoint_quiesce(hc, device, endpoint);
 }
 
-/** Send a control request for a class driver and sleep until it ends, as
- * `core.h` describes it. A stub until the class drivers' calls are written:
- * it sends nothing and returns -ENOSYS. */
-int usb_core_control_wait(struct usb_function *function, const uint8_t *setup, uint8_t *buffer,
-                          uint32_t length)
-{
-    (void)function;
-    (void)setup;
-    (void)buffer;
-    (void)length;
-    return -ENOSYS;
-}
-
-/** Change an interface's alternate setting for a class driver, as
- * `core.h` describes it. A stub: it changes nothing and returns -ENOSYS. */
-int usb_core_set_interface_wait(struct usb_function *function, int interface, int alternate,
-                                int *handles)
-{
-    (void)function;
-    (void)interface;
-    (void)alternate;
-    (void)handles;
-    return -ENOSYS;
-}
-
-/** Queue a bulk or interrupt transfer for a class driver, as `core.h`
- * describes it. A stub: it queues nothing and returns -ENOSYS. */
-int usb_core_submit(struct usb_function *function, int endpoint,
-                    const struct usb_transfer *transfer)
-{
-    (void)function;
-    (void)endpoint;
-    (void)transfer;
-    return -ENOSYS;
-}
-
-/** Queue an isochronous transfer for a class driver, as `core.h`
- * describes it. A stub: it queues nothing and returns -ENOSYS. */
-int usb_core_iso_submit(struct usb_function *function, int endpoint,
-                        const struct usb_iso_transfer *transfer)
-{
-    (void)function;
-    (void)endpoint;
-    (void)transfer;
-    return -ENOSYS;
-}
-
 /** Whether the device `d` is being enumerated, recovered or closed: in any
  * state but free, running, a tombstone or waiting for a slot. */
 static int in_progress(const struct usb_device_state *d)
@@ -2860,24 +4867,13 @@ static const struct usb_interface_info *interface_of(const struct usb_device_sta
     return 0;
 }
 
-int usb_core_interface(int index, int ifnum, struct usb_sys_row *row)
+/** Fill `row` for the device `d` and its interface `info`, interrupts off. */
+static void row_fill(const struct usb_device_state *d, const struct usb_interface_info *info,
+                     struct usb_sys_row *row)
 {
-    const struct usb_device_state *d;
-    const struct usb_interface_info *info;
     int chain[USB_TREE_TIERS + 1];
     int depth = 0;
-    uint32_t flags;
 
-    if (index < 0 || index >= USB_MAX_DEVICES) {
-        return -1;
-    }
-    flags = kirq_save();
-    d = dev_at(index);
-    info = d->state == ST_RUNNING ? interface_of(d, ifnum) : 0;
-    if (!info) {
-        kirq_restore(flags);
-        return -1;
-    }
     row->bus = bus_of(d) + 1;
     row->devnum = d->slot;
     row->vendor = d->vendor;
@@ -2896,6 +4892,119 @@ int usb_core_interface(int index, int ifnum, struct usb_sys_row *row)
     while (depth > 0) {
         row->ports[row->depth - depth] = chain[depth - 1];
         depth--;
+    }
+}
+
+int usb_core_interface(int index, int ifnum, struct usb_sys_row *row)
+{
+    const struct usb_device_state *d;
+    const struct usb_interface_info *info;
+    uint32_t flags;
+
+    if (index < 0 || index >= USB_MAX_DEVICES) {
+        return -1;
+    }
+    flags = kirq_save();
+    d = dev_at(index);
+    info = d->state == ST_RUNNING ? interface_of(d, ifnum) : 0;
+    if (!info) {
+        kirq_restore(flags);
+        return -1;
+    }
+    row_fill(d, info, row);
+    kirq_restore(flags);
+    return 0;
+}
+
+/** The driver bound to interface `number` of `d`, as /sys names it, or
+ * NULL; `*hid` is set for a HID interface that runs. */
+static const char *interface_driver(const struct usb_device_state *d, int number, int *hid)
+{
+    int k, i;
+
+    *hid = 0;
+    if (d->hid) {
+        for (k = 0; k < d->hid->count; k++) {
+            if (d->hid->info[k].number == number && d->hid->at[k].live) {
+                *hid = 1;
+                return "usbhid";
+            }
+        }
+    }
+    if (d->interface.kind == USB_KIND_HUB && d->interface.number == number) {
+        return "hub";
+    }
+    if (d->interface.kind == USB_KIND_STORAGE && d->interface.number == number) {
+        return "usb-storage";
+    }
+    for (k = 0; d->cfg && k < d->cfg->functions; k++) {
+        const struct class_fn *fs = &d->cfg->fn[k];
+
+        for (i = 0; fs->attached && !fs->f.gone && i < fs->f.interfaces; i++) {
+            if (fs->f.interface[i].number == number) {
+                return fs->f.driver->name;
+            }
+        }
+    }
+    return 0;
+}
+
+/** The bAlternateSetting interface `number` of `d` is on: its function's
+ * setting in use, or 0 for an interface no function has. */
+static int interface_alternate(const struct usb_device_state *d, int number)
+{
+    int k, i;
+
+    for (k = 0; d->cfg && k < d->cfg->functions; k++) {
+        const struct class_fn *fs = &d->cfg->fn[k];
+
+        for (i = 0; i < fs->f.interfaces; i++) {
+            const struct usb_function_interface *fi = &fs->f.interface[i];
+
+            if (fi->number == number) {
+                return fi->setting[fi->current].number;
+            }
+        }
+    }
+    return 0;
+}
+
+int usb_core_sys_device(int index, struct usb_sys_device *out)
+{
+    const struct usb_device_state *d;
+    const struct usb_interface_info *info;
+    uint32_t flags;
+    int k;
+
+    if (index < 0 || index >= USB_MAX_DEVICES) {
+        return -1;
+    }
+    flags = kirq_save();
+    d = dev_at(index);
+    if ((d->state != ST_RUNNING && d->state != ST_HALTED) || d->generation == 0) {
+        kirq_restore(flags);
+        return -1;
+    }
+    k_memset(out, 0, sizeof(*out));
+    info = interface_of(d, -1);
+    row_fill(d, info ? info : &d->interface, &out->row);
+    out->generation = d->generation;
+    out->speed = d->speed;
+    out->device_class = d->device_class;
+    out->device_subclass = d->device_subclass;
+    out->device_protocol = d->device_protocol;
+    k_memcpy(out->manufacturer, d->manufacturer, sizeof(out->manufacturer));
+    k_memcpy(out->product, d->product_name, sizeof(out->product));
+    k_memcpy(out->serial, d->serial, sizeof(out->serial));
+    for (k = 0; d->cfg && k < d->cfg->ifaces; k++) {
+        struct usb_sys_interface *at = &out->interface[out->interfaces++];
+
+        at->number = d->cfg->iface[k].number;
+        at->class_code = d->cfg->iface[k].class_code;
+        at->subclass = d->cfg->iface[k].subclass;
+        at->protocol = d->cfg->iface[k].protocol;
+        at->alternate = interface_alternate(d, at->number);
+        at->driver = interface_driver(d, at->number, &at->hid);
     }
     kirq_restore(flags);
     return 0;
