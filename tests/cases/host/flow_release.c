@@ -928,6 +928,7 @@ struct release_row {
     const char *screen; /* "dark" fails the trial, "no-login" fails the final check */
     const char *detach; /* the Mac's run waits until the release has ended */
     const char *again;  /* the machine of -a, or NULL for a release */
+    const char *byhand; /* the detail of -f, or NULL */
     int rerun, preparing, only;
 };
 
@@ -1001,7 +1002,7 @@ static void run(struct release *r, const struct release_row *spec)
 {
     struct fixture *f = r->f;
     const char *files[] = {"calls", "calls.release", "calls.bootctl"};
-    const char *a[10] = {"/bin/sh", r->script, "-s", flow_path(f, "state")};
+    const char *a[12] = {"/bin/sh", r->script, "-s", flow_path(f, "state")};
     unsigned i, n = 4;
     fx_remove(flow_path(f, "state"));
     for (i = 0; i < sizeof(files) / sizeof(files[0]); i++)
@@ -1055,6 +1056,10 @@ static void run(struct release *r, const struct release_row *spec)
     if (spec->again) {
         a[n++] = "-a";
         a[n++] = spec->again;
+    }
+    if (spec->byhand) {
+        a[n++] = "-f";
+        a[n++] = spec->byhand;
     }
     a[n++] = "7";
     a[n++] = spec->sha ? spec->sha : H;
@@ -4139,6 +4144,38 @@ static int only_rows(struct release *r)
     ok = check(r, f->status == 2 && !fx_exists(record(r)), "-o with -a is refused") && ok;
     return ok;
 }
+/** `release full wsl` in the machines file starts no run on GitHub, and -f
+ * records the full step as done by a run of the suites made by hand. */
+static int byhand_rows(struct release *r)
+{
+    struct fixture *f = r->f;
+    int ok = 1;
+    run(r, &(struct release_row){.record = r->ended,
+                                 .sha = C,
+                                 .git = "yes",
+                                 .runs = "none",
+                                 .machines = "release full wsl\n" MAC WINDOWS});
+    ok = check(r,
+               f->status == 75 && fx_has(record(r), "\nonly wsl lenovo\n") &&
+                   !called(r, "^dispatch ") && !fx_has(record(r), "\nfull done ") &&
+                   strstr(f->out, "start again with -f DETAIL") != NULL,
+               "`release full wsl` starts no run on GitHub and waits for -f") &&
+         ok;
+    run(r, &(struct release_row){.record = r->ended,
+                                 .sha = C,
+                                 .git = "yes",
+                                 .runs = "none",
+                                 .machines = "release full wsl\n" MAC WINDOWS,
+                                 .byhand = "the run full-1 on WSL"});
+    ok = check(r,
+               !called(r, "^dispatch ") && count(record(r), "^full done ") == 1 &&
+                   fx_has(record(r), " the run full-1 on WSL\n"),
+               "-f records the full step as done by the run it names") &&
+         ok;
+    run(r, &(struct release_row){.git = "yes", .byhand = "x", .preparing = 1});
+    ok = check(r, f->status == 2 && !fx_exists(record(r)), "-f with -p is refused") && ok;
+    return ok;
+}
 /** Wait for the end of the Windows run that -a started detached, in the run
  * directory that STATE/windows.run names, as held_ended does. */
 static void windows_ended(struct release *r)
@@ -4308,6 +4345,7 @@ int flow_release(struct fixture *f)
     ok = prepare_rows(&r) && ok;
     ok = prepare_stop_row(&r) && ok;
     ok = only_rows(&r) && ok;
+    ok = byhand_rows(&r) && ok;
     ok = restart_refusal_rows(&r) && ok;
     ok = restart_mac_rows(&r) && ok;
     ok = restart_windows_row(&r) && ok;

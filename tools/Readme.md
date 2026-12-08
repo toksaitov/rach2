@@ -187,7 +187,7 @@ The worker loops remove what finished work leaves in their clones, as the Resour
 
 ### ci: `ci/`
 
-[ci/Readme.md](ci/Readme.md) describes the release tests, the only tests GitHub Actions runs; no run starts on a push. [full.yml](../.github/workflows/full.yml), which `release.sh` starts on a milestone's branch, runs [run.sh](ci/run.sh) `full` for both architectures on the machine that the tested commit's [site](ci/site) selects through [site.sh](ci/site.sh). [report.sh](ci/report.sh) checks the run's native history with `etude check verdict` and writes what failed, as `ARCH:ITEM` words, to the artifact `failures`, which the release reads.
+[ci/Readme.md](ci/Readme.md) describes the release tests, the only tests GitHub Actions runs; no run starts on a push. [full.yml](../.github/workflows/full.yml), which `release.sh` starts on a milestone's branch, runs [run.sh](ci/run.sh) `full` for both architectures on the machine that the tested commit's [site](ci/site) selects through [site.sh](ci/site.sh). [report.sh](ci/report.sh) checks the run's native history with `etude check verdict` and writes what failed, as `ARCH:ITEM` words, to the artifact `failures`, which the release reads. While GitHub's runners are off, [machines](flow/machines) has `release full wsl`: `release.sh` starts no run of `full.yml`, the manager runs `run.sh full` in the preparation copy on Ubuntu in WSL as the `milestone` skill says, and `release.sh -f DETAIL` records the full step as done by that run.
 
 ### The style check: `verify/`
 

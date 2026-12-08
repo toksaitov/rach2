@@ -30,7 +30,9 @@
 #   start a second. A run that fails gives the failures of its artifact
 #   `failures`, `ARCH:ITEM` words, ARCH being i686, x86_64 or ia32, or
 #   `runner` when it has none. A run that is cancelled or does not finish is
-#   started again, at most three runs in all.
+#   started again, at most three runs in all. GitHub runs no suites while
+#   its runners are off: where the machines file has `release full wsl`, the
+#   release starts no run of `full.yml`, and the step is done by -f.
 # * The other machines: tools/flow/machines names them and gives each run's
 #   settings. Each runs every case of both architectures but those of the
 #   style suite, which the full run checks once, and those of a suite none of
@@ -141,6 +143,12 @@
 #   -r among them, takes -o again; the owner decides when a release may skip
 #   them. The line `release full wsl` of the machines file gives every start
 #   -o, so that the release's full run is WSL's alone.
+# * -f DETAIL: the suites have passed at SHA on Ubuntu in WSL, in a run that
+#   the manager started by hand as the `milestone` skill says, and DETAIL,
+#   one line, names that run and what it ran. The full step is recorded as
+#   done with DETAIL and no run of `full.yml` is started. Where the machines
+#   file has `release full wsl`, a release whose full step is not yet done
+#   stops there without -f, with status 75, and says so.
 # * -x MACHINE: leave out MACHINE, mac or windows, as -o leaves out both, and
 #   file no card for it. The record says `skip MACHINE`. Every later start of
 #   the same release takes the same -x again; the owner decides when a release
@@ -343,7 +351,7 @@ COPY=$OWNER/build/worktrees/release
 ARCH_DIR=build/x86_64
 RECOVERY_IMAGE=images/rach2-recovery-with-key.krffs
 WSL='MSYS_NO_PATHCONV=1 wsl.exe -- bash -s'
-USAGE='usage: release.sh [-r] [-o] [-x MACHINE]... [-c N]... [-s STATE] M SHA
+USAGE='usage: release.sh [-r] [-o] [-x MACHINE]... [-c N]... [-f DETAIL] [-s STATE] M SHA
        release.sh -p [-o] [-x MACHINE]... [-s STATE] M SHA
        release.sh -a MACHINE [-s STATE] M SHA'
 PREPARE_COPY=$OWNER/build/worktrees/prepare
@@ -869,8 +877,10 @@ full_failed()
 
 # full: find or start the full run of SHA, or of the suites of the record's
 # `again full` line, and wait for it to end, first applying a result the
-# record has and has not acted on. GitHub cuts a run's title past 509
-# characters and ends it with `...`, so a long title matches by that prefix.
+# record has and has not acted on. With -f the step is done by the run that
+# -f names, and where the machines file has `release full wsl` no run is
+# started without it. GitHub cuts a run's title past 509 characters and ends
+# it with `...`, so a long title matches by that prefix.
 full()
 {
     listed=$(sed -n 's/^again full //p' "$state/record")
@@ -880,6 +890,12 @@ full()
         success) mark full "run $2${listed:+, of $listed only}"; return 0 ;;
         failure) full_failed "$2"; return 0 ;;
     esac
+    if [ -n "$byhand" ]; then
+        mark full "$byhand${listed:+, of $listed only}"
+        return 0
+    fi
+    [ "$(setting release full)" != wsl ] ||
+        later "GitHub runs no suites: run them on Ubuntu in WSL and start again with -f DETAIL"
     title="Release tests of $(echo "$sha" | cut -c 1-8) for milestone $milestone"
     # shellcheck disable=SC2086 # the suites are words
     [ -z "$listed" ] || title="$title: again only $(plain $listed)"
@@ -3278,7 +3294,8 @@ main()
     also=
     only=
     skip=
-    while getopts a:c:m:oprs:w:x: o; do
+    byhand=
+    while getopts a:c:f:m:oprs:w:x: o; do
         case $o in
             a) restart=$OPTARG ;;
             c)
@@ -3286,6 +3303,12 @@ main()
                     ''|*[!0-9]*) echo "$USAGE" >&2; exit 2 ;;
                 esac
                 also="$also $OPTARG" ;;
+            f)
+                case $OPTARG in
+                    ''|*'
+'*) echo "release.sh: -f takes one line that names the run" >&2; exit 2 ;;
+                esac
+                byhand=$OPTARG ;;
             m) macrun=$OPTARG ;;
             o) only=1 ;;
             p) prepare=1 ;;
@@ -3301,8 +3324,8 @@ main()
         esac
     done
     shift $((OPTIND - 1))
-    if [ $# -ne 2 ] || { [ -n "$prepare" ] && [ -n "$rerun$also" ]; } ||
-        { [ -n "$restart" ] && [ -n "$prepare$rerun$macrun$detached$also$only$skip" ]; }; then
+    if [ $# -ne 2 ] || { [ -n "$prepare" ] && [ -n "$rerun$also$byhand" ]; } ||
+        { [ -n "$restart" ] && [ -n "$prepare$rerun$macrun$detached$also$only$skip$byhand" ]; }; then
         echo "$USAGE" >&2
         exit 2
     fi
@@ -3379,7 +3402,8 @@ main()
         done
         # shellcheck disable=SC2086 # the flags are a word each
         exec perl "$repo/tools/flow/hold.pl" run -k 3600 "$rl_dir" sh "$repo/tools/flow/release.sh" \
-            ${rerun:+-r} ${only:+-o} ${prepare:+-p} $rl_also -s "$state" "$milestone" "$sha"
+            ${rerun:+-r} ${only:+-o} ${prepare:+-p} $rl_also ${byhand:+-f "$byhand"} \
+            -s "$state" "$milestone" "$sha"
     fi
     unset RACH2_RELEASE_HELD
     [ -z "$prepare" ] || prepare_all

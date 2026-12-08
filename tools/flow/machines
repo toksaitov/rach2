@@ -5,8 +5,10 @@
 
 # Until the owner says otherwise, the release's full run is WSL's alone: the
 # line below gives every start of release.sh -o, which leaves out the Mac and
-# Windows. A check that needs one of them runs there by hand. Remove the line
-# to run their full suites again.
+# Windows. A check that needs one of them runs there by hand. The line also
+# keeps release.sh from starting full.yml, since GitHub's runners are off:
+# the manager runs the suites on WSL and release.sh -f records that run.
+# Remove the line to run their full suites again.
 release full wsl
 
 # The Mac, which runs release.sh: QEMU under TCG, in the copy and the
