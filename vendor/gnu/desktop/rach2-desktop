@@ -749,9 +749,15 @@ class Supervisor:
                 try:
                     os.killpg(child.pid, sig)
                 except OSError:
-                    pass
+                    try:
+                        child.send_signal(sig)
+                    except OSError:
+                        pass
         for child in children:
             try:
+                child.wait(10)
+            except subprocess.TimeoutExpired:
+                child.kill()
                 child.wait()
             except OSError:
                 pass
