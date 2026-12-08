@@ -13,12 +13,15 @@ gstreamer1.0-pipewire
 v4l-utils
 # The headers and link libraries that the ScreenCast consumer and its moving
 # test client (tests/graphics/screencast/) build against in the root:
-# PipeWire's and SPA's, Wayland's with its protocols, and EGL's, GBM's and
-# libdrm's, by which the consumer offers the GPU's DMA-BUF modifiers.
+# PipeWire's and SPA's, Wayland's with its protocols, GLib's GIO, by which the
+# consumer calls the portal, and EGL's, GLES's, GBM's and libdrm's, by which
+# it offers the GPU's DMA-BUF modifiers.
 libpipewire-0.3-dev
 libspa-0.2-dev
 libwayland-dev
 wayland-protocols
+libglib2.0-dev
 libegl-dev
+libgles-dev
 libgbm-dev
 libdrm-dev
