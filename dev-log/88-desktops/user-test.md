@@ -161,6 +161,21 @@ Round 1, QEMU (#5955), on the 2D `virtio-vga`, since a click in Zoom's settings 
 * Clicks: the clicks of U9 and U10 were taken at once, the driver's pointer arriving from 6 px off, except one press of Test microphone that came 3 s after another press of the same toggle; the next single press started the test. Three clicks whose pointer jumped onto the button with no motion before the press, Settings in Zoom's home window and then Audio and Video in Settings, were also taken at once, through QEMU's USB tablet.
 * Not of the share: Zoom's floating share toolbar stays under a window raised over it, and Alt+Q in Zoom's home window does not reach the meeting.
 
+The share on L, in the owner's classroom on the same permission, in 90-4's second trial boot (kernel and root at `068676948a`), on 9 December from 05:37 to 05:41, Zoom 7.2.5.6661 joined it as `Rach2 Lenovo` with "Don't connect to audio" and "Turn off my video" ticked and the preview's microphone muted. No waiting room and no sign-in came. The meeting held two participants, the tester and the host. Zoom's share (Alt+S) offered "Use system desktop capture", portal-wlr's chooser being off, and the share ran for 2 min 3 s over the moving pattern client, with "You are screen sharing" and its toolbar shown. The tester left by ending Zoom, 3 min 25 s after joining.
+
+| Figure | Value |
+| --- | --- |
+| Resolution sent | 1366x768 |
+| Frames per second sent | 25 |
+| Latency, jitter | 1 ms, 0 ms |
+| Packet loss, average (max) | 0.0% (0.0%) |
+| Bandwidth | 51 kb/s sent, 0 kb/s received |
+| CPU | Zoom 29%, overall 38%, of the 2 cores Zoom counts |
+| Memory | Zoom 848 MB, overall 1.71 GB of 15.87 GB |
+| Buffer type portal-wlr gave Zoom | `buffer_type: 1 (8)`, then `selected buffertype 3` (DmaBuf) for all 8 buffers, modifier `0x0100000000000002` (I915_FORMAT_MOD_Y_TILED) |
+
+Zoom took the screen as DMA-BUFs in the Y-tiled layout, as 88-9's consumer did. The camera stayed off throughout, and the microphone carried only a null sink's silence. The pictures were read on the Mac and deleted.
+
 ### U11: OBS: recording the screen with sound
 
 Q in Xfce, and once in Sway; L in Xfce.
