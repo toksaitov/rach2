@@ -491,35 +491,72 @@ and
 its bus and the controller's slot for it, three decimal digits each; and
 .Ql DEVTYPE=usb_device .
 A write of an action sends that uevent.
+.It Pa /sys/devices/usb/B-P[.P...]
+The device's
+.Pa idVendor ,
+.Pa idProduct ,
+.Pa bcdDevice ,
+.Pa bDeviceClass ,
+.Pa bDeviceSubClass ,
+.Pa bDeviceProtocol ,
+.Pa bConfigurationValue ,
+.Pa bNumInterfaces ,
+.Pa busnum ,
+.Pa devnum
+and
+.Pa speed
+in Mbit/s, as Linux formats them;
+.Pa manufacturer ,
+.Pa product
+and
+.Pa serial ,
+each when the device has the string; and a
+.Pa subsystem
+link to
+.Pa /sys/bus/usb .
 .It Pa /sys/devices/usb/B-P[.P...]/B-P[.P...]:C.I
-Each human-interface interface of a USB keyboard or mouse that has an
-input device, by its configuration value C and its number I, made with
-its first input device and linked from
-.Pa /sys/bus/usb/devices :
+Each interface of the device's configuration, by its configuration value
+C and its number I, linked from
+.Pa /sys/bus/usb/devices ;
+a human-interface interface that has an input device is made with its
+first input device:
 .Pa bInterfaceNumber ,
 .Pa bAlternateSetting ,
+the setting in use,
 .Pa bInterfaceClass ,
 .Pa bInterfaceSubClass
 and
 .Pa bInterfaceProtocol ,
 as Linux formats them;
 .Pa modalias ,
-.Ql usb:v...ic03isc01ip01in00
+.Ql usb:v...ic0Eisc01ip00in00
 as Linux writes it;
 a
 .Pa subsystem
 link to
 .Pa /sys/bus/usb ;
+a
+.Pa driver
+link to the directory of the driver bound to it, when one is;
 and its
 .Pa uevent :
 .Ql DEVTYPE=usb_interface ,
-.Ql DRIVER ,
-.Ql usbhid ,
+.Ql DRIVER
+when a driver is bound, as
+.Ql usbhid
+or
+.Ql uvcvideo ,
 .Ql PRODUCT ,
 .Ql TYPE ,
 .Ql INTERFACE ,
 its class, subclass and protocol in decimal, and
 .Ql MODALIAS .
+.It Pa /sys/bus/usb/drivers/NAME
+The driver
+.Ql NAME ,
+made when an interface is first bound to it: for each interface it
+drives but a human-interface one, a link named by the interface to its
+directory.
 .It Pa /sys/class/drm
 A link for each DRM node and connector to its directory below its
 device, and
@@ -1463,7 +1500,7 @@ The kernel sends a uevent to the sockets of
 bound to group 1
 .Pq Xr netlink 7
 when a DRM node or connector comes or goes, and an input device, its
-event device, its USB interface or the i8042's port,
+event device, a USB device or interface or the i8042's port,
 .Ql add
 or
 .Ql remove ,
@@ -1474,7 +1511,9 @@ with
 on the card when its outputs change.
 A USB interface goes after every input device below it has sent its own
 .Ql remove ,
-as on Linux.
+and a USB device after its interfaces, as on Linux; a USB device's
+.Ql add
+comes before its interfaces'.
 A virtio device sends
 .Ql add
 when its transport takes it.
@@ -1709,10 +1748,12 @@ last, since
 takes a first line of
 .Ql DEVTYPE
 for an interface's.
-Only a USB keyboard's or mouse's interface is listed, and only while its
-input device is registered; its
+A USB keyboard's or mouse's interface is listed only while its input
+device is registered, and its
 .Pa uevent
 gives the device's class as 0/0/0, which a boot keyboard and mouse have.
+A USB device's and its interfaces' entries are made by kinputd a moment
+after the device is configured, where Linux makes them at once.
 An input device has no
 .Pa power ,
 .Pa inhibited
