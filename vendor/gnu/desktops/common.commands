@@ -11,6 +11,7 @@ ivtv-ctl v4l-utils /usr/bin/ivtv-ctl
 media-ctl v4l-utils /usr/bin/media-ctl
 mount.fuse fuse3 /usr/sbin/mount.fuse
 mount.fuse3 fuse3 /usr/sbin/mount.fuse3
+mpv mpv /usr/bin/mpv
 pipewire pipewire-bin /usr/bin/pipewire
 pipewire-aes67 pipewire-bin /usr/bin/pipewire-aes67
 pipewire-avb pipewire-bin /usr/bin/pipewire-avb

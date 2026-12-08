@@ -11,6 +11,10 @@ gir1.2-glib-2.0
 gir1.2-gstreamer-1.0
 gstreamer1.0-pipewire
 v4l-utils
+# The video player, mpv, whose desktop entry claims the video and sound types,
+# so that the file manager opens a recording in it with no question and the
+# menus list it.
+mpv
 # The headers and link libraries that the ScreenCast consumer and its moving
 # test client (tests/graphics/screencast/) build against in the root:
 # PipeWire's and SPA's, Wayland's with its protocols, GLib's GIO, by which the

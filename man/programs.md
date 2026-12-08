@@ -402,6 +402,7 @@ The [desktops layer](../vendor/gnu/desktops/Readme.md) adds the commands below. 
 | `media-ctl` | `v4l-utils` | `/usr/bin/media-ctl` | [v4l-utils(1)](man1/v4l-utils.1) |
 | `mount.fuse` | `fuse3` | `/usr/sbin/mount.fuse` | [fuse3(1)](man1/fuse3.1) |
 | `mount.fuse3` | `fuse3` | `/usr/sbin/mount.fuse3` | [fuse3(1)](man1/fuse3.1) |
+| `mpv` | `mpv` | `/usr/bin/mpv` | [mpv(1)](man1/mpv.1) |
 | `pipewire` | `pipewire-bin` | `/usr/bin/pipewire` | [pipewire(1)](man1/pipewire.1) |
 | `pipewire-aes67` | `pipewire-bin` | `/usr/bin/pipewire-aes67` | [pipewire(1)](man1/pipewire.1) |
 | `pipewire-avb` | `pipewire-bin` | `/usr/bin/pipewire-avb` | [pipewire(1)](man1/pipewire.1) |

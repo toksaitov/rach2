@@ -1,0 +1,68 @@
+.Dd December 9, 2026
+.Dt MPV 1
+.Os
+.Sh NAME
+.Nm mpv
+.Nd play video and sound files
+.Sh SYNOPSIS
+.Nm
+.Op Ar options
+.Ar file ...
+.Sh DESCRIPTION
+.Nm
+plays video and sound files, a file with a picture in a window of a
+desktop session of
+.Xr desktop 7 .
+It decodes with Debian's FFmpeg libraries, on the processor unless
+.Fl -hwdec
+names a hardware decoder, and plays the sound through PipeWire.
+.Pp
+Its menu entry is
+.Dq mpv Media Player .
+Its desktop entry claims the video and sound types, Matroska among them,
+so a double click on a video or sound file in the file manager plays it
+in
+.Nm .
+Started from the menu with no file, it opens a window into which a file
+can be dropped.
+.Pp
+Moving the pointer over the window shows the controls: play and pause,
+the position, which a click moves, and the volume.
+The keys are:
+.Bl -tag -width "LEFT, RIGHT" -compact
+.It Space
+pause or play
+.It LEFT , RIGHT
+go back or forward 5 seconds
+.It UP , DOWN
+go forward or back 1 minute
+.It f
+full screen, or a window again
+.It 9 , 0
+lower or raise the volume
+.It m
+mute
+.It q
+quit
+.El
+.Sh FILES
+.Bl -tag -width Ds -compact
+.It Pa /usr/bin/mpv
+the program
+.It Pa /usr/share/applications/mpv.desktop
+the menu entry
+.It Pa ~/.config/mpv/mpv.conf
+the user's options, one a line, without the leading dashes
+.El
+.Sh EXAMPLES
+To play a recording of
+.Xr obs 1 ,
+which it writes to the home directory under the date and time:
+.Pp
+.Dl $ mpv ~/'2026-12-08 22-54-06.mkv'
+.Sh SEE ALSO
+.Xr obs 1 ,
+.Xr xfce-apps 1 ,
+.Xr desktop 7
+.Pp
+.Lk https://mpv.io/manual/stable/ "mpv's manual"
