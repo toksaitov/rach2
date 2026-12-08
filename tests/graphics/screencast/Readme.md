@@ -10,9 +10,9 @@ A Wayland client that draws a moving pattern and a consumer of the desktop porta
 
 Inside a running session, as its user, with its `WAYLAND_DISPLAY` and session bus, [`run.sh`](run.sh) runs one check: it replaces the session's portal-wlr with one that logs at TRACE level, starts the client, runs the consumer for 60 frames and compares the buffer types the two sides saw:
 
-    sh run.sh [-f] [-n FRAMES] [-t SECONDS] BIN OUT
+    sh run.sh [-f] [-i] [-n FRAMES] [-t SECONDS] BIN OUT
 
-`-f` draws the client full screen, `-n` sets the frames, and `-t` stops the consumer after SECONDS, for a developer's run that must end; a suite gives no limit. The session's portal must offer ScreenCast through portal-wlr with its chooser off, `chooser_type=none` in the user's `~/.config/xdg-desktop-portal-wlr/config`. OUT receives `pattern.log`, `consumer.log` and portal-wlr's `xdpw.log`.
+`-f` draws the client full screen, `-i` has the consumer offer the implicit modifier alone where EGL lists none, `-n` sets the frames, and `-t` stops the consumer after SECONDS, for a developer's run that must end; a suite gives no limit. The session's portal must offer ScreenCast through portal-wlr with its chooser off, `chooser_type=none` in the user's `~/.config/xdg-desktop-portal-wlr/config`. OUT receives `pattern.log`, `consumer.log` and portal-wlr's `xdpw.log`.
 
 [`debian.sh`](debian.sh) runs the check in the Debian guest on the virgl profile, in Xfce on labwc and in Sway, each with the client in a window and full screen, through [`session.sh`](session.sh), which starts seatd and, under one session bus, PipeWire, WirePlumber and the desktop, as Rach2's desktops do:
 
@@ -23,9 +23,9 @@ It prints the transcript, keeps every log in `OUT/screencast-debian.tar` and exi
 The programs alone:
 
     pattern [-f] [-s WxH] [-n FRAMES]
-    consumer [-m] [-n FRAMES] [-r RENDER_NODE]
+    consumer [-i | -m] [-n FRAMES] [-r RENDER_NODE]
 
-`pattern` maps a toplevel titled `rach2-pattern`, of the size the compositor gives or WxH (640x480), or full screen with `-f`, prints its `drawing` line again whenever the compositor resizes it, and stops after FRAMES frames with `-n`, when its window is closed, or on SIGINT or SIGTERM. `consumer` offers memory alone with `-m`, and reads DMA-BUFs on RENDER_NODE, by default the first `/dev/dri/renderD*` that opens.
+`pattern` maps a toplevel titled `rach2-pattern`, of the size the compositor gives or WxH (640x480), or full screen with `-f`, prints its `drawing` line again whenever the compositor resizes it, and stops after FRAMES frames with `-n`, when its window is closed, or on SIGINT or SIGTERM. `consumer` offers memory alone with `-m`, and with `-i` offers a format for which EGL lists no modifier as DMA-BUF with the implicit modifier alone, as OBS Studio does, as well as in memory; it reads DMA-BUFs on RENDER_NODE, by default the first `/dev/dri/renderD*` that opens.
 
 ## Results
 

@@ -3,7 +3,7 @@
  * frames PipeWire delivers, records each buffer's type and reads the moving
  * pattern's step from each frame.
  *
- *   consumer [-m] [-n FRAMES] [-r RENDER_NODE]
+ *   consumer [-i | -m] [-n FRAMES] [-r RENDER_NODE]
  *
  * It asks the portal on the session bus for a ScreenCast session of one
  * monitor (CreateSession, SelectSources, Start), takes the PipeWire node that
@@ -12,8 +12,10 @@
  * 8-bit RGB format both as DMA-BUF, with the modifiers that EGL reports for
  * the render node RENDER_NODE (the first /dev/dri/renderD* that opens) and
  * the implicit modifier, and in memory. A format for which EGL reports no
- * modifier, as on virgl, is offered in memory alone; so is every format with
- * -m, or when EGL cannot import DMA-BUFs there. It reads each buffer as
+ * modifier, as on virgl, is offered in memory alone, or with -i as DMA-BUF
+ * with the implicit modifier alone and in memory, as OBS Studio offers it;
+ * every format is offered in memory alone with -m, or when EGL cannot import
+ * DMA-BUFs there. It reads each buffer as
  * PipeWire delivers it, before any conversion: a DMA-BUF through an EGL
  * image, sampled by OpenGL ES into a small framebuffer, a memory buffer
  * directly. After FRAMES frames (60) it closes the session and prints the
@@ -107,6 +109,7 @@ static struct {
     uint8_t *samples;
     uint64_t modifiers[NFORMATS][MAX_MODIFIERS];
     int nmodifiers[NFORMATS]; /* -1: not importable; -2: no explicit modifier */
+    int implicit;             /* -i: offer the implicit modifier alone */
 } egl;
 
 /* One PipeWire buffer's EGL image, made at its first frame. */
@@ -297,10 +300,11 @@ static const char *egl_modifiers(void)
             if (!external[j])
                 egl.modifiers[f][egl.nmodifiers[f]++] = mods[j];
         /*
-         * A driver that lists no modifier gets no DMA-BUF offer: portal-wlr
-         * 0.7.1 cannot allocate one for it (dev-log/88-desktops/upstream.md).
+         * A driver that lists no modifier gets no DMA-BUF offer, unless -i
+         * asks for the implicit modifier alone: Debian's portal-wlr 0.7.1
+         * cannot allocate one for it (dev-log/88-desktops/upstream.md).
          */
-        if (egl.nmodifiers[f] == 0) {
+        if (egl.nmodifiers[f] == 0 && !egl.implicit) {
             egl.nmodifiers[f] = -2;
             continue;
         }
@@ -859,7 +863,7 @@ static void on_signal(void *data, int sig)
 /** Print the usage and exit with status 2. */
 static void usage(void)
 {
-    fprintf(stderr, "usage: consumer [-m] [-n FRAMES] [-r RENDER_NODE]\n");
+    fprintf(stderr, "usage: consumer [-i | -m] [-n FRAMES] [-r RENDER_NODE]\n");
     exit(2);
 }
 
@@ -873,8 +877,11 @@ int main(int argc, char **argv)
     int opt, fd, pass;
 
     c.limit = 60;
-    while ((opt = getopt(argc, argv, "mn:r:")) != -1) {
+    while ((opt = getopt(argc, argv, "imn:r:")) != -1) {
         switch (opt) {
+        case 'i':
+            egl.implicit = 1;
+            break;
         case 'm':
             c.memory_only = 1;
             break;
@@ -890,7 +897,7 @@ int main(int argc, char **argv)
             usage();
         }
     }
-    if (optind != argc)
+    if (optind != argc || (egl.implicit && c.memory_only))
         usage();
 
     pw_init(&argc, &argv);
