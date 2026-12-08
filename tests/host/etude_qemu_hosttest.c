@@ -1299,6 +1299,11 @@ static void test_gl_cache_env(void)
     CHECK(etude_qemu_env(&p, tree, NULL, &out) == 0 &&
               has_env(envp, "MESA_SHADER_CACHE_DIR=/t/build/cache/mesa-host"),
           "virgl keeps Mesa's cache in the tree");
+    p.display = "virgl-llvmpipe";
+    CHECK(etude_qemu_env(&p, tree, NULL, &out) == 0 && has_env(envp, "GALLIUM_DRIVER=llvmpipe") &&
+              env_count(envp, "GALLIUM_DRIVER=") == 1 &&
+              has_env(envp, "MESA_SHADER_CACHE_DIR=/t/build/cache/mesa-host"),
+          "virgl-llvmpipe puts QEMU's GL on llvmpipe and keeps Mesa's cache in the tree");
     p.display = "virtio-vga";
     CHECK(etude_qemu_env(&p, tree, NULL, &out) == 0 &&
               env_count(envp, "MESA_SHADER_CACHE_DIR=") == 0,
