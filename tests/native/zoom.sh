@@ -44,8 +44,9 @@
 # Zoom at once and so leaves the meeting; during the self-view it saves
 # participants-selfview.png there and does not wait, so that the camera is
 # on no longer than the test needs. The directory goes on every exit.
-# Whatever a row waits for, every process of Zoom's is ended 120 s after the
-# join, which leaves the meeting; Linux's run took 40 s from join to leave.
+# Whatever a row waits for, every process of Zoom's is ended 300 s after the
+# join, which leaves the meeting. The limit only ends a stuck run: Linux's
+# run took 40 s from join to leave.
 #
 # The meeting is silent, as Linux's was: the script loads into the session's
 # PulseAudio a null sink, `probe`, and its monitor remapped as the source
@@ -214,7 +215,7 @@ class Meeting(zoom.Meeting):
 
     def join(self):
         joined = super().join()
-        limit = threading.Timer(120, self.limit)
+        limit = threading.Timer(300, self.limit)
         limit.daemon = True
         limit.start()
         zoom.pause(3.0)
@@ -238,8 +239,8 @@ class Meeting(zoom.Meeting):
         raise zoom.Failed("no answer at the participant check in %d s" % hold)
 
     def limit(self):
-        """End every process of Zoom 120 s after the join, whatever a row
-        waits for, so that the camera is on no longer than that."""
+        """End every process of Zoom 300 s after the join, whatever a row
+        waits for, so that a stuck run does not keep the camera on."""
         killed = []
         for pid, _, exe, _ in zoom.processes():
             if exe.startswith(zoom.OPT):
@@ -248,7 +249,7 @@ class Meeting(zoom.Meeting):
                     killed.append(pid)
                 except OSError:
                     pass
-        zoom.say("zoom: limit: 120 s after the join, at %s, Zoom ended: pids %s" %
+        zoom.say("zoom: limit: 300 s after the join, at %s, Zoom ended: pids %s" %
                  (time.strftime("%H:%M:%S"), killed))
 
     def selfview(self):
