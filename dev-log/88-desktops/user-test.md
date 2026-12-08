@@ -170,6 +170,10 @@ After the test passes, the chat sends the owner the pictures and these four to t
 * Open Zoom's Settings and see the camera and the microphone, then join `https://zoom.us/test` and share the whole screen (U9, U10).
 * Record the screen with OBS on the GPU encoder and play the file back (U11).
 
+## The owner's first look
+
+On 9 December at about 03:20 (UTC+6) the owner watched the Lenovo's screen during 90-4's trial boot, while Zoom sat in the public test meeting with the EasyCamera's picture, and said: "Saw meself in the camera, pretty cool, camera fps looks very good, smooth, no hicups". The owner also said the camera may stay on in Zoom for more than a minute; the meeting case's limit of five minutes from the join guards only against a stuck run.
+
 ## Rounds
 
 Each half's issue records each round: the scenarios that passed and failed, the fault cards, the pictures' paths and how the owner starts the tested build. A later round does again only what failed.
