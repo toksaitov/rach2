@@ -16,6 +16,10 @@ xfce4-terminal
 xfce4-whiskermenu-plugin
 xfconf
 xfdesktop4
+# gdk-pixbuf's SVG loader, a Recommends the closure does not follow, for
+# xfdesktop's default backdrop, xfce-shapes.svg, and the SVG icons of the
+# panel and the menu.
+librsvg2-common
 # Portal backends and the interactive output chooser.
 slurp
 xdg-desktop-portal-gtk
