@@ -820,12 +820,16 @@ def cmd_inventory(path):
 # The switch case.
 
 def cmd_terminal():
-    """Wait for xfce4-terminal's toplevel, active, which the scenario opens
-    with Super+Return in Xfce, and remove the reply file the line it types
-    there writes."""
+    """Wait until Xfce's session manager is idle, its clients started, since
+    one that maps later may take the keyboard; then wait for
+    xfce4-terminal's toplevel, active, which the scenario opens with
+    Super+Return, and remove the reply file the line it types there
+    writes."""
     state = load()
     if SWITCH_OUT.exists():
         SWITCH_OUT.unlink()
+    owned(state, "org.xfce.SessionManager")
+    idle(state)
     say("desktops: ready: terminal")
     title = toplevels(state["wayland"], "xfce4-terminal", True)
     say("desktops: terminal: \"%s\"" % title)
@@ -932,14 +936,36 @@ def cmd_stopped():
         (gen, state["name"], before.get("generation")))
 
 
+def settled(**want):
+    """Wait until the supervisor's state has the values of `want`: a
+    request takes effect on its `ack`, after desktopctl has exited, and the
+    turn that acts on it writes the state at its end."""
+    shown = None
+    while True:
+        state = current()
+        if all(state.get(key) == value for key, value in want.items()):
+            return state
+        now = " ".join("%s %s" % (key, state.get(key)) for key in sorted(want))
+        if now != shown:
+            say("desktops: waiting: the supervisor's state: %s" % now)
+            shown = now
+        time.sleep(0.2)
+
+
 def cmd_enable():
     """As uid 1001, switch to sway and enable the start at boot."""
     _, out = ctl("switch", "sway", user=True)
     gen = accepted(out)
     serve(gen, "sway", user=True)
     ctl("enable", user=True)
+    # The image starts the chosen session at boot unless told otherwise, so
+    # the supervisor's state reads autostart 1 before the request takes
+    # effect; the saved setting is the request's own.
+    saved = Path("/var/lib/rach2-desktop/autostart")
+    while not saved.exists():
+        time.sleep(0.2)
     choice = Path("/var/lib/rach2-desktop/session").read_text().strip()
-    autostart = Path("/var/lib/rach2-desktop/autostart").read_text().strip()
+    autostart = saved.read_text().strip()
     if choice != "sway" or autostart != "1":
         fail("the saved choice is %s, autostart %s" % (choice, autostart))
     subprocess.run(["sync"], check=True)
@@ -973,9 +999,7 @@ def cmd_default():
     gen = accepted(out)
     serve(gen, "xfce", user=True)
     ctl("disable", user=True)
-    state = current()
-    if state.get("choice") != "xfce" or state.get("autostart") != "0":
-        fail("the supervisor's choice is %s, autostart %s" % (state.get("choice"), state.get("autostart")))
+    settled(choice="xfce", autostart="0")
     say("desktops: result: default: xfce generation %d, choice xfce, autostart 0" % gen)
 
 

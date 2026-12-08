@@ -547,10 +547,12 @@ static void open_terminal(struct net_case *u, struct net_boot *b)
     chord(u, b, keys);
 }
 
-/** Type the switch's line in the terminal. */
+/** Type the switch's line in the terminal and dump the screen into the
+ * evidence `switch-typed.ppm`. */
 static void type_switch(struct net_case *u, struct net_boot *b)
 {
     type(u, b, switch_line);
+    (void)screen(u, b, "switch-typed.ppm");
 }
 
 /** The switch: from Xfce's terminal to Sway, two requests in quick
