@@ -1,0 +1,19 @@
+.Dd December 8, 2026
+.Dt WAYLAND-SCANNER 1
+.Os
+.Sh NAME
+.Nm wayland-scanner
+.Nd generate C bindings from a Wayland protocol description
+.Sh SYNOPSIS
+.Nm
+.Ar mode
+.Op Ar input output
+.Sh DESCRIPTION
+.Nm
+reads a Wayland XML protocol description and writes the corresponding C declarations or code.
+Modes include
+.Cm client-header ,
+.Cm server-header
+and
+.Cm private-code .
+Without file arguments it reads standard input and writes standard output.

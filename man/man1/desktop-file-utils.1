@@ -1,0 +1,22 @@
+.Dd December 8, 2026
+.Dt DESKTOP-FILE-UTILS 1
+.Os
+.Sh NAME
+.Nm desktop-file-utils
+.Nd install, edit, validate and index desktop entries
+.Sh DESCRIPTION
+.Nm desktop-file-validate
+checks a
+.Pa .desktop
+file against the desktop entry specification.
+.Nm desktop-file-edit
+changes an existing entry.
+.Nm desktop-file-install
+copies entries into an applications directory and can edit them during installation.
+.Nm update-desktop-database
+updates
+.Pa mimeinfo.cache
+from the entries' declared MIME types.
+The GNU image build runs it after installing the applications.
+.Sh SEE ALSO
+.Xr desktop 7

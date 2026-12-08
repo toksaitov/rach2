@@ -1,0 +1,22 @@
+.Dd December 8, 2026
+.Dt WIREPLUMBER 1
+.Os
+.Sh NAME
+.Nm wireplumber
+.Nd manage the PipeWire session
+.Sh DESCRIPTION
+.Nm
+discovers devices and applies policy to the PipeWire graph.
+The desktop starts it after the PipeWire socket is ready.
+Its Rach2 configuration enables the Video4Linux monitor, which makes cameras available to PipeWire clients, and leaves audio to PulseAudio.
+.Pp
+.Nm wpctl
+queries and controls the session manager.
+.Ic wpctl status
+lists devices, streams and endpoints.
+.Nm wpexec
+runs a WirePlumber Lua script.
+.Sh SEE ALSO
+.Xr pipewire 1 ,
+.Xr video4linux 4 ,
+.Xr desktop 7

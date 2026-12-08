@@ -1,0 +1,38 @@
+.Dd December 8, 2026
+.Dt V4L-UTILS 1
+.Os
+.Sh NAME
+.Nm v4l-utils
+.Nd query and control video devices
+.Sh DESCRIPTION
+.Nm v4l2-ctl
+lists Video4Linux devices, queries and changes their settings, and captures frames.
+For example,
+.Ic v4l2-ctl --list-devices
+lists the video nodes, and
+.Ic v4l2-ctl -d /dev/video0 --list-formats-ext
+lists the formats and sizes the first node offers.
+.Nm v4l2-compliance
+checks the Video4Linux interface.
+.Nm v4l2-sysfs-path
+locates a video node in sysfs.
+.Nm v4l2-dbg
+operates a driver's debug interface when provided.
+.Pp
+.Nm media-ctl
+queries and configures Media Controller graphs.
+.Nm cec-ctl ,
+.Nm cec-compliance
+and
+.Nm cec-follower
+operate, check and emulate followers for HDMI CEC.
+.Nm ir-ctl
+reads or sends raw infrared data.
+.Nm cx18-ctl ,
+.Nm ivtv-ctl ,
+.Nm decode_tm6000
+and
+.Nm rds-ctl
+serve specific capture drivers or radio data streams.
+.Sh SEE ALSO
+.Xr video4linux 4

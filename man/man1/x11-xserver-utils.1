@@ -1,0 +1,51 @@
+.Dd December 8, 2026
+.Dt X11-XSERVER-UTILS 1
+.Os
+.Sh NAME
+.Nm x11-xserver-utils
+.Nd inspect and configure an X server
+.Sh DESCRIPTION
+These tools use the X server named by
+.Ev DISPLAY .
+In the GNU desktop an Xwayland server serves X11 clients.
+The Wayland compositor controls the physical outputs and native Wayland input.
+.Pp
+.Nm xrandr
+queries or configures X outputs.
+.Nm xgamma
+sets gamma correction,
+.Nm xvidtune
+edits video timings, and
+.Nm xkeystone
+adjusts the image for projection.
+.Nm xset
+changes server preferences,
+.Nm xmodmap
+changes keyboard and pointer mappings, and
+.Nm xsetmode
+and
+.Nm xsetpointer
+configure X input devices.
+.Pp
+.Nm xrdb
+reads or writes X resources.
+.Nm xrefresh
+redraws the screen, and
+.Nm xsetroot
+changes X's root window.
+.Nm xcmsdb
+and
+.Nm xstdcmap
+manage color data and maps, and
+.Nm showrgb
+prints an RGB color-name database.
+.Pp
+.Nm xhost
+changes server access controls,
+.Nm iceauth
+edits ICE authentication records, and
+.Nm sessreg
+registers X sessions in the system login records.
+.Sh SEE ALSO
+.Xr Xwayland 1 ,
+.Xr desktop 7

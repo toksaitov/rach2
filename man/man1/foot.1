@@ -1,0 +1,20 @@
+.Dd December 8, 2026
+.Dt FOOT 1
+.Os
+.Sh NAME
+.Nm foot
+.Nd run a terminal on Wayland
+.Sh DESCRIPTION
+.Nm
+opens a terminal and starts the user's shell or the command given on its command line.
+.Nm foot --server
+starts a server.
+.Nm footclient
+asks the server to open a terminal and can pass a command for that terminal to run.
+.Sh FILES
+.Bl -tag -width ~/.config/foot/foot.ini -compact
+.It Pa ~/.config/foot/foot.ini
+User configuration.
+.El
+.Sh SEE ALSO
+.Xr desktop 7

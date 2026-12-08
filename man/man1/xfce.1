@@ -1,0 +1,64 @@
+.Dd December 8, 2026
+.Dt XFCE 1
+.Os
+.Sh NAME
+.Nm xfce
+.Nd Xfce session, panel and settings tools
+.Sh DESCRIPTION
+Select the Xfce session on labwc with
+.Ic desktopctl switch xfce .
+.Nm xfce4-session
+manages the session.
+.Nm xfce4-session-logout
+asks it to end,
+.Nm xfce4-session-settings
+edits its preferences, and
+.Nm xflock4
+calls the configured screen locker.
+Debian's
+.Nm startxfce4
+is the upstream session launcher.
+.Pp
+.Nm xfce4-panel
+provides the panel and its plugins, including the Whisker menu.
+The
+.Nm xfce4-popup-whiskermenu ,
+.Nm xfce4-popup-applicationsmenu ,
+.Nm xfce4-popup-directorymenu
+and
+.Nm xfce4-popup-windowmenu
+commands open the corresponding panel menus.
+.Nm xfce4-appfinder
+and
+.Nm xfrun4
+find or launch an application.
+.Nm xfdesktop
+draws the desktop background and icons,
+and
+.Nm xfdesktop-settings
+changes its settings.
+.Pp
+.Nm xfce4-settings-manager
+opens the settings dialogs.
+.Nm xfce4-settings-editor
+and
+.Nm xfconf-query
+read and edit Xfconf properties.
+.Nm xfsettingsd
+applies settings for the session.
+The remaining settings commands open the dialog named by their suffix.
+.Nm xfce4-mime-helper
+invokes the application chosen for a preferred application category.
+.Nm xfce4-find-cursor
+highlights the pointer.
+.Nm xfce4-notifyd-config
+sets notification preferences.
+.Nm xfce4-about
+reports the desktop version and
+.Nm xfhelp4
+opens its help.
+.Sh SEE ALSO
+.Xr desktopctl 1 ,
+.Xr labwc 1 ,
+.Xr xfce-apps 1 ,
+.Xr desktop 7

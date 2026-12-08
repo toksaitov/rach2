@@ -1,0 +1,23 @@
+.Dd December 8, 2026
+.Dt LABWC 1
+.Os
+.Sh NAME
+.Nm labwc
+.Nd run a stacking Wayland compositor
+.Sh DESCRIPTION
+.Nm
+runs the Wayland compositor for the Xfce desktop.
+The Xfce session launcher seeds the user's labwc configuration from
+.Pa /etc/xdg/rach2-xfce/labwc
+and starts
+.Nm
+with
+.Nm xfce4-session
+as its session command.
+Its
+.Pa autostart
+script publishes the Wayland socket to the session bus for applications such as the screen sharing portal.
+.Sh SEE ALSO
+.Xr desktopctl 1 ,
+.Xr xfce 1 ,
+.Xr desktop 7

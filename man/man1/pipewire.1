@@ -1,0 +1,70 @@
+.Dd December 8, 2026
+.Dt PIPEWIRE 1
+.Os
+.Sh NAME
+.Nm pipewire
+.Nd serve and inspect PipeWire media streams
+.Sh DESCRIPTION
+.Nm
+serves media streams over a socket in the user's runtime directory.
+The desktop starts it before WirePlumber.
+Screen sharing through the portal and camera capture use PipeWire.
+The desktop's audio output and microphone use PulseAudio.
+.Pp
+.Nm pw-cli
+inspects and controls objects;
+.Nm pw-dump
+prints them as JSON;
+.Nm pw-dot
+writes a graph;
+.Nm pw-mon
+watches changes;
+.Nm pw-top
+shows live processing statistics;
+and
+.Nm pw-profiler
+records profiling data.
+.Nm pw-link
+manages port links,
+.Nm pw-metadata
+reads or changes metadata, and
+.Nm pw-config
+reads configuration.
+.Pp
+.Nm pw-cat
+plays or records streams.
+Its
+.Nm pw-play ,
+.Nm pw-record ,
+.Nm pw-midiplay ,
+.Nm pw-midirecord ,
+.Nm pw-dsdplay
+and
+.Nm pw-encplay
+names select the corresponding operations.
+.Nm pw-mididump
+prints the events in a MIDI file.
+.Nm pw-loopback
+sets up a stream between a source and sink.
+.Nm pw-reserve
+uses the D-Bus device reservation protocol.
+.Nm pw-container
+launches a program with the PipeWire socket supplied on a file descriptor.
+.Pp
+.Nm pipewire-aes67
+and
+.Nm pipewire-avb
+start PipeWire with configurations for those network audio protocols.
+The
+.Nm spa-acp-tool ,
+.Nm spa-inspect ,
+.Nm spa-json-dump ,
+.Nm spa-monitor
+and
+.Nm spa-resample
+programs exercise ALSA card profiles, inspect plugins, print configuration as JSON,
+monitor devices and resample audio, respectively.
+.Sh SEE ALSO
+.Xr pulseaudio 1 ,
+.Xr wireplumber 1 ,
+.Xr desktop 7

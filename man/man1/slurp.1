@@ -1,0 +1,17 @@
+.Dd December 8, 2026
+.Dt SLURP 1
+.Os
+.Sh NAME
+.Nm slurp
+.Nd select a region on a Wayland display
+.Sh DESCRIPTION
+.Nm
+lets the user select a region with the pointer and writes its geometry to standard output.
+With
+.Fl o
+the visible outputs are selection candidates.
+The desktop's wlroots screen sharing portal uses it to ask which output to share.
+.Sh SEE ALSO
+.Xr labwc 1 ,
+.Xr sway 1 ,
+.Xr desktop 7
