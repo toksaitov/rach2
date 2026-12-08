@@ -71,7 +71,7 @@
           "step_id": "menu",
           "stage": "execute",
           "machine": "obs",
-          "does": "once the screen settles, open the Whisker menu by Super through QMP, type OBS Studio and press Return, and wait for OBS's toplevel"
+          "does": "once the probe sees the screen settle through wlr-screencopy, open the Whisker menu by Super through QMP, and once it sees the menu show, type OBS Studio and press Return, and wait for OBS's toplevel"
         },
         {
           "step_id": "setup",
@@ -265,18 +265,11 @@
           "per_architecture": false
         }
       ],
-      "timing": [
-        {
-          "kind": "injected_delay",
-          "where": "tests/cases/machine/obs_scenario.c:155",
-          "assumes": "a half-second pause spaces QMP's screen dumps while the scenario waits for the screen to settle and then for the menu to show; the result depends on what the dumps show, never on the elapsed host time",
-          "uncertainty_us": null
-        }
-      ],
+      "timing": [],
       "native": {
         "plan": "none",
         "class": "QEMU",
-        "reason": "the case reads QEMU's display through QMP and records from virgl; the Lenovo's obs case of tests/native records with the GPU's encoder"
+        "reason": "the case drives QEMU's keyboard through QMP and records from virgl; the Lenovo's obs case of tests/native records with the GPU's encoder"
       }
     },
     {
@@ -347,7 +340,7 @@
           "step_id": "menu",
           "stage": "execute",
           "machine": "obs",
-          "does": "once the screen settles, open Sway's launcher by Super+D through QMP, type OBS Studio and press Return, and wait for OBS's toplevel"
+          "does": "once the probe sees the screen settle through wlr-screencopy, open Sway's launcher by Super+D through QMP, and once it sees the launcher show, type OBS Studio and press Return, and wait for OBS's toplevel"
         },
         {
           "step_id": "setup",
@@ -541,18 +534,11 @@
           "per_architecture": false
         }
       ],
-      "timing": [
-        {
-          "kind": "injected_delay",
-          "where": "tests/cases/machine/obs_scenario.c:155",
-          "assumes": "a half-second pause spaces QMP's screen dumps while the scenario waits for the screen to settle and then for the menu to show; the result depends on what the dumps show, never on the elapsed host time",
-          "uncertainty_us": null
-        }
-      ],
+      "timing": [],
       "native": {
         "plan": "none",
         "class": "QEMU",
-        "reason": "the case reads QEMU's display through QMP and records from virgl; the Lenovo's obs case of tests/native records with the GPU's encoder"
+        "reason": "the case drives QEMU's keyboard through QMP and records from virgl; the Lenovo's obs case of tests/native records with the GPU's encoder"
       }
     }
   ]

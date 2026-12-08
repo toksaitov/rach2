@@ -8,7 +8,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 #include "netcase.h"
 
@@ -109,105 +108,16 @@ static void type(struct net_case *u, struct net_boot *b, const char *text)
     chord(u, b, keys);
 }
 
-/** Dump the screen into evidence `name` and give its path, or NULL after
- * failing the case. */
-static const char *screen(struct net_case *u, struct net_boot *b, const char *name)
+/** Open the menu of `d` by its key once the probe has seen the screen
+ * settle, and type OBS's name and Return once the probe has seen the menu
+ * show, reading the probe's output from `at`. */
+static void menu(struct net_case *u, struct net_boot *b, const struct desktop *d, size_t at)
 {
-    char args[4400], text[4200];
-    const char *path;
-
-    if (!net_ok(u))
-        return NULL;
-    path = etude_evidence(u->c, name);
-    if (path == NULL || net_json_text(u, path, text, sizeof(text)) == NULL)
-        return NULL;
-    snprintf(args, sizeof(args), "{\"filename\": \"%s\"}", text);
-    qmp(u, b, "screendump", args);
-    return net_ok(u) ? path : NULL;
-}
-
-/** Give whether the files at `a` and `b` hold the same bytes. */
-static int same_file(const char *a, const char *b)
-{
-    FILE *f = fopen(a, "rb"), *g = fopen(b, "rb");
-    int c, d, same = f != NULL && g != NULL;
-
-    while (same) {
-        c = fgetc(f);
-        d = fgetc(g);
-        same = c == d;
-        if (c == EOF)
-            break;
-    }
-    if (f != NULL)
-        fclose(f);
-    if (g != NULL)
-        fclose(g);
-    return same;
-}
-
-/** Wait half a second between two screen dumps, which only spaces QMP's
- * requests: what follows waits for what the dumps show. */
-static void pause_half(void)
-{
-    const struct timespec half = {0, 500000000L};
-
-    nanosleep(&half, NULL);
-}
-
-/** Dump the screen every half second, into the evidence `menu-a.ppm` and
- * `menu-b.ppm` in turn, until two dumps in a row are the same, and give the
- * last one's path in `settled`, of `size` bytes; the step's bound ends a
- * wait for a screen that never settles. */
-static void settle(struct net_case *u, struct net_boot *b, char *settled, size_t size)
-{
-    const char *path;
-    char last[4096] = "";
-    unsigned n;
-
-    for (n = 0; net_ok(u); n++) {
-        if (n > 0)
-            pause_half();
-        path = screen(u, b, n % 2 ? "menu-b.ppm" : "menu-a.ppm");
-        if (path == NULL || strlen(path) >= sizeof(last) || strlen(path) >= size)
-            return;
-        if (n > 0 && same_file(last, path)) {
-            strcpy(settled, path);
-            return;
-        }
-        strcpy(last, path);
-    }
-}
-
-/** Dump the screen every half second into evidence `name` until it differs
- * from the file `before`; the step's bound ends a wait for a screen that
- * never changes. */
-static void changed(struct net_case *u, struct net_boot *b, const char *before, const char *name)
-{
-    const char *path;
-
-    while (net_ok(u)) {
-        pause_half();
-        path = screen(u, b, name);
-        if (path != NULL && !same_file(before, path))
-            return;
-    }
-}
-
-/** Once the screen has settled, open the menu of `d` by its key, and once
- * the screen shows it type OBS's name and Return. A desktop still drawing
- * its panel when the key comes would be taken for the menu, and the name
- * typed before it. */
-static void menu(struct net_case *u, struct net_boot *b, const struct desktop *d)
-{
-    char saved[4096];
-
-    saved[0] = '\0';
-    settle(u, b, saved, sizeof(saved));
-    if (!net_ok(u) || saved[0] == '\0')
-        return;
     chord(u, b, d->menu);
-    changed(u, b, saved, "menu-open.ppm");
+    if (net_ok(u) && etude_guest_output_wait_from(b->m, "obs: ready: type\n", &at) != ETUDE_OK) {
+        net_fail(u, "the probe never saw the menu of %s show", d->name);
+        return;
+    }
     type(u, b, OBS_NAME);
 }
 
@@ -299,7 +209,7 @@ static char *rows(struct net_case *u, struct net_boot *b, const struct desktop *
             size_t at = from;
 
             if (etude_guest_output_wait_from(b->m, "obs: ready: menu\n", &at) == ETUDE_OK)
-                menu(u, b, d);
+                menu(u, b, d, at);
         }
         snprintf(text, sizeof(text), "obs: done: %s\n", guest_rows[i]);
         if (etude_guest_output_wait_from(b->m, text, &from) != ETUDE_OK) {
