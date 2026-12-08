@@ -42,8 +42,11 @@ GNU_DESKTOPS_ALL_NAMES = $(GNU_OUT)/desktops-all.lists
 GNU_DESKTOPS_STAMP = $(GNU_OUT)/desktops.stamp
 GNU_DESKTOPS_ALL_STAMP = $(if $(filter-out $(GNU_APPS_ON),$(GNU_APPS_ALL)),$(GNU_OUT)/desktops-all.stamp)
 GNU_STEP_STAMPS += $(GNU_DESKTOPS_STAMP) $(GNU_OUT)/desktops-all.stamp
+# This file is an input too, since the step's packages left unfollowed are
+# here.
 GNU_DESKTOPS_TOOLS = vendor/gnu/debian/fetch_debs.sh vendor/gnu/debian/fetch_asset.sh \
-                     vendor/gnu/debian/resolve_debs.py vendor/gnu/fetch.sh vendor/gnu/sources-extra.txt
+                     vendor/gnu/debian/resolve_debs.py vendor/gnu/fetch.sh vendor/gnu/sources-extra.txt \
+                     mk/gnu-desktops.mk
 GNU_DESKTOPS_SOURCES = $(GNU_DESKTOPS_TOOLS) $(addprefix vendor/gnu/,$(GNU_DESKTOPS_LISTS)) $(GNU_DESKTOPS_NAMES)
 GNU_DESKTOPS_ALL_SOURCES = $(GNU_DESKTOPS_TOOLS) $(addprefix vendor/gnu/,$(GNU_DESKTOPS_ALL_LISTS)) \
                            $(GNU_DESKTOPS_ALL_NAMES)
