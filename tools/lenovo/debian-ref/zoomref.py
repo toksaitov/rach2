@@ -22,10 +22,12 @@ import sys
 import time
 import urllib.parse
 
-# The participant check: after the self-view row, with the camera live, the
-# probe saves the screen as OUT/participants.png and waits, at most
+# The participant check: once Zoom has joined, before its video starts, the
+# probe saves the screen as OUT/participants-joined.png and waits, at most
 # HOLD_SECONDS, for a person or an agent reading it to create GO, which goes
-# on, or STOP, which ends Zoom at once and so leaves the meeting.
+# on, or STOP, which ends Zoom at once and so leaves the meeting. During the
+# self-view row it saves OUT/participants-selfview.png and does not wait,
+# so that the camera is on no longer than the test needs.
 HOLD_SECONDS = 300
 GO = Path("/srv/ref80/zoom/go")
 STOP = Path("/srv/ref80/zoom/stop")
@@ -98,23 +100,30 @@ def main():
                         pid = self.zoom.main()
                         if pid is None:
                             continue
+                        # Zoom draws the meeting's window a moment after
+                        # it maps; the check reads it drawn.
+                        zoom.pause(3.0)
+                        self.participants()
                         return "meeting %s joined as \"%s\": toplevel \"%s\" of %s, pid %d" % (
                             number, zoom.GUEST, title, app, pid)
                 self.zoom.scan()
 
         def selfview(self):
-            """The self-view row, then the participant check."""
+            """The self-view row, with the screen saved for the participant
+            count while the camera is on."""
             try:
                 return super().selfview()
             finally:
-                self.participants()
+                self.desk.capture().save("participants-selfview")
+                zoom.say("zoomref: participants: %s/participants-selfview.png saved at %s" %
+                         (zoom.OUT, time.strftime("%H:%M:%S")))
 
         def participants(self):
             """Save the screen for the participant count and wait for GO or
             STOP; on STOP end Zoom's processes and fail."""
-            self.desk.capture().save("participants")
-            zoom.say("zoomref: participants: %s/participants.png saved at %s; waiting for %s "
-                     "or %s" % (zoom.OUT, time.strftime("%H:%M:%S"), GO, STOP))
+            self.desk.capture().save("participants-joined")
+            zoom.say("zoomref: participants: %s/participants-joined.png saved at %s; waiting "
+                     "for %s or %s" % (zoom.OUT, time.strftime("%H:%M:%S"), GO, STOP))
             for _ in range(HOLD_SECONDS * 2):
                 if STOP.exists():
                     for pid in self.zoom.scan():
@@ -126,10 +135,10 @@ def main():
                              time.strftime("%H:%M:%S"))
                     raise zoom.Failed("stopped at the participant check")
                 if GO.exists():
-                    break
+                    zoom.say("zoomref: participants: going on at %s" % time.strftime("%H:%M:%S"))
+                    return
                 zoom.pause(0.5)
-            zoom.say("zoomref: participants: going on at %s" % time.strftime("%H:%M:%S"))
-            self.desk.capture().save("participants-after")
+            raise zoom.Failed("no answer at the participant check in %d s" % HOLD_SECONDS)
 
         def faults(self):
             """Linux logged no fault of a process of Zoom's."""
