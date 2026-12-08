@@ -284,6 +284,13 @@ the running session or
 .Ql pid ;
 and
 .Ql display .
+The supervisor removes the generations and
+.Pa current
+when it starts, and
+.Pa current
+when it exits, so that no reader takes an earlier supervisor's state for
+its own; until its first turn there is no
+.Pa current .
 .Pp
 .Ql kill -HUP $(cat /run/rach2-desktop.pid)
 ends a running session and starts the chosen one, and

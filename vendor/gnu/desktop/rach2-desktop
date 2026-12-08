@@ -453,16 +453,28 @@ class Supervisor:
 
     # The control socket.
 
-    def listen(self):
-        """Make the control socket, for root and group desktop alone."""
-        os.makedirs(RUN, exist_ok=True)
-        os.chown(RUN, 0, self.desktop_gid)
-        os.chmod(RUN, 0o750)
+    def clear_state(self):
+        """Make /run/rach2-desktop empty, for root and group desktop alone.
+
+        What is there is an earlier supervisor's: init empties /var/run at
+        boot but leaves a directory two levels down that is not empty, as
+        the generations are, and a supervisor that exited leaves its state.
+        Cleared before the device services start, which take seconds, so
+        that no reader takes either for this supervisor's.
+        """
         os.makedirs(GENERATIONS, exist_ok=True)
-        os.chown(GENERATIONS, 0, self.desktop_gid)
-        os.chmod(GENERATIONS, 0o750)
+        for path in (RUN, GENERATIONS):
+            os.chown(path, 0, self.desktop_gid)
+            os.chmod(path, 0o750)
         for entry in os.listdir(GENERATIONS):
             os.unlink(os.path.join(GENERATIONS, entry))
+        try:
+            os.unlink(CURRENT)
+        except FileNotFoundError:
+            pass
+
+    def listen(self):
+        """Make the control socket, for root and group desktop alone."""
         try:
             os.unlink(CONTROL)
         except FileNotFoundError:
@@ -694,6 +706,7 @@ class Supervisor:
         signal.signal(signal.SIGUSR1, flag("devices", True))
         signal.signal(signal.SIGTERM, flag("quit", True))
         signal.signal(signal.SIGINT, flag("quit", True))
+        self.clear_state()
         self.start_services()
         self.listen()
         write_file(PIDFILE, "%d\n" % os.getpid())
@@ -734,7 +747,7 @@ class Supervisor:
     def cleanup(self):
         """End the session and the device services, and remove what the
         supervisor made in /run. A root gone read-only refuses the removals."""
-        for path in (PIDFILE, CONTROL):
+        for path in (PIDFILE, CONTROL, CURRENT):
             try:
                 os.unlink(path)
             except OSError:
