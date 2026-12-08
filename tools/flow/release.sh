@@ -173,14 +173,15 @@
 #   arguments that does not take it over stops it.
 # * build: SHA is built for the Lenovo on the testing host, in the copy
 #   `build/worktrees/release` of the owner's, /home/testing/rach2, with
-#   `ARCH=x86_64 make machine GNU_AGENTS=all`, whose GNU root has every package
-#   of the agents layer and Doom's WAD, the host's /etc/rach2/doom1.wad copied
-#   into the copy before the build. The build is incremental, in the copy as the
-#   last release left it, with no make clean: testing.sh replaces the copy's
-#   tracked files with SHA's, and a file that differs lands with the time it
-#   arrives, newer than every object built from its older text; each object
-#   depends on its sources and the headers the compiler lists, each vendored
-#   project on its pinned tarball, patches and stamp, and the GNU root on its
+#   `ARCH=x86_64 make machine GNU_AGENTS=all GNU_APPS=all`, whose GNU root has
+#   every package of the agents and apps layers and Doom's WAD, the host's
+#   /etc/rach2/doom1.wad copied into the copy before the build. The build is
+#   incremental, in the copy as the last release left it, with no make clean:
+#   testing.sh replaces the copy's tracked files with SHA's, and a file that
+#   differs lands with the time it arrives, newer than every object built from
+#   its older text; each object depends on its sources and the headers the
+#   compiler lists, each vendored project on its pinned tarball, patches and
+#   stamp, and the GNU root on its
 #   manifests, scripts and packages' stamps, so make rebuilds whatever SHA
 #   changed and reuses the rest. The build fails without that file, or when the
 #   root's /demo/doom1.wad, read with debugfs, differs from it. Then `make
@@ -978,7 +979,7 @@ build()
         RACH2_TESTING_COPY=$COPY
         export RACH2_TESTING_COPY
         held "$bd_job" sh tools/dev/testing.sh run \
-            "$WAD && ARCH=x86_64 make machine GNU_AGENTS=all && $staged &&
+            "$WAD && ARCH=x86_64 make machine GNU_AGENTS=all GNU_APPS=all && $staged &&
             $native cd $ARCH_DIR &&
             gzip -1 -c images/os-real-gnu.ext2 > images/os-real-gnu.ext2.gz &&
             sha256sum rach2/kernel rach2-recovery/kernel utils/sbin/bootctl $RECOVERY_IMAGE images/os-real-gnu.ext2 $payload \
