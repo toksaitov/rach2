@@ -385,11 +385,60 @@ The pinned [Debian desktop layer](../vendor/gnu/debian/Readme.md) stages these c
 
 ### Desktop sessions
 
-The desktops layer adds the commands below. The `desktopctl` program is part of the [session supervisor](../vendor/gnu/desktop/Readme.md).
+The [desktops layer](../vendor/gnu/desktops/Readme.md) adds the commands below. The `desktopctl` program is part of the [session supervisor](../vendor/gnu/desktop/Readme.md).
 
 | Program | Package | Path | Page |
 | --- | --- | --- | --- |
 | `desktopctl` | in-house | `/usr/bin/desktopctl` | [desktopctl(1)](man1/desktopctl.1) |
+| `cec-compliance` | `v4l-utils` | `/usr/bin/cec-compliance` | [v4l-utils(1)](man1/v4l-utils.1) |
+| `cec-ctl` | `v4l-utils` | `/usr/bin/cec-ctl` | [v4l-utils(1)](man1/v4l-utils.1) |
+| `cec-follower` | `v4l-utils` | `/usr/bin/cec-follower` | [v4l-utils(1)](man1/v4l-utils.1) |
+| `cx18-ctl` | `v4l-utils` | `/usr/bin/cx18-ctl` | [v4l-utils(1)](man1/v4l-utils.1) |
+| `decode_tm6000` | `v4l-utils` | `/usr/bin/decode_tm6000` | [v4l-utils(1)](man1/v4l-utils.1) |
+| `fusermount` | `fuse3` | `/usr/bin/fusermount` | [fuse3(1)](man1/fuse3.1) |
+| `fusermount3` | `fuse3` | `/usr/bin/fusermount3` | [fuse3(1)](man1/fuse3.1) |
+| `ir-ctl` | `v4l-utils` | `/usr/bin/ir-ctl` | [v4l-utils(1)](man1/v4l-utils.1) |
+| `ivtv-ctl` | `v4l-utils` | `/usr/bin/ivtv-ctl` | [v4l-utils(1)](man1/v4l-utils.1) |
+| `media-ctl` | `v4l-utils` | `/usr/bin/media-ctl` | [v4l-utils(1)](man1/v4l-utils.1) |
+| `mount.fuse` | `fuse3` | `/usr/sbin/mount.fuse` | [fuse3(1)](man1/fuse3.1) |
+| `mount.fuse3` | `fuse3` | `/usr/sbin/mount.fuse3` | [fuse3(1)](man1/fuse3.1) |
+| `pipewire` | `pipewire-bin` | `/usr/bin/pipewire` | [pipewire(1)](man1/pipewire.1) |
+| `pipewire-aes67` | `pipewire-bin` | `/usr/bin/pipewire-aes67` | [pipewire(1)](man1/pipewire.1) |
+| `pipewire-avb` | `pipewire-bin` | `/usr/bin/pipewire-avb` | [pipewire(1)](man1/pipewire.1) |
+| `pw-cat` | `pipewire-bin` | `/usr/bin/pw-cat` | [pipewire(1)](man1/pipewire.1) |
+| `pw-cli` | `pipewire-bin` | `/usr/bin/pw-cli` | [pipewire(1)](man1/pipewire.1) |
+| `pw-config` | `pipewire-bin` | `/usr/bin/pw-config` | [pipewire(1)](man1/pipewire.1) |
+| `pw-container` | `pipewire-bin` | `/usr/bin/pw-container` | [pipewire(1)](man1/pipewire.1) |
+| `pw-dot` | `pipewire-bin` | `/usr/bin/pw-dot` | [pipewire(1)](man1/pipewire.1) |
+| `pw-dsdplay` | `pipewire-bin` | `/usr/bin/pw-dsdplay` | [pipewire(1)](man1/pipewire.1) |
+| `pw-dump` | `pipewire-bin` | `/usr/bin/pw-dump` | [pipewire(1)](man1/pipewire.1) |
+| `pw-encplay` | `pipewire-bin` | `/usr/bin/pw-encplay` | [pipewire(1)](man1/pipewire.1) |
+| `pw-link` | `pipewire-bin` | `/usr/bin/pw-link` | [pipewire(1)](man1/pipewire.1) |
+| `pw-loopback` | `pipewire-bin` | `/usr/bin/pw-loopback` | [pipewire(1)](man1/pipewire.1) |
+| `pw-metadata` | `pipewire-bin` | `/usr/bin/pw-metadata` | [pipewire(1)](man1/pipewire.1) |
+| `pw-mididump` | `pipewire-bin` | `/usr/bin/pw-mididump` | [pipewire(1)](man1/pipewire.1) |
+| `pw-midiplay` | `pipewire-bin` | `/usr/bin/pw-midiplay` | [pipewire(1)](man1/pipewire.1) |
+| `pw-midirecord` | `pipewire-bin` | `/usr/bin/pw-midirecord` | [pipewire(1)](man1/pipewire.1) |
+| `pw-mon` | `pipewire-bin` | `/usr/bin/pw-mon` | [pipewire(1)](man1/pipewire.1) |
+| `pw-play` | `pipewire-bin` | `/usr/bin/pw-play` | [pipewire(1)](man1/pipewire.1) |
+| `pw-profiler` | `pipewire-bin` | `/usr/bin/pw-profiler` | [pipewire(1)](man1/pipewire.1) |
+| `pw-record` | `pipewire-bin` | `/usr/bin/pw-record` | [pipewire(1)](man1/pipewire.1) |
+| `pw-reserve` | `pipewire-bin` | `/usr/bin/pw-reserve` | [pipewire(1)](man1/pipewire.1) |
+| `pw-top` | `pipewire-bin` | `/usr/bin/pw-top` | [pipewire(1)](man1/pipewire.1) |
+| `rds-ctl` | `v4l-utils` | `/usr/bin/rds-ctl` | [v4l-utils(1)](man1/v4l-utils.1) |
+| `spa-acp-tool` | `pipewire-bin` | `/usr/bin/spa-acp-tool` | [pipewire(1)](man1/pipewire.1) |
+| `spa-inspect` | `pipewire-bin` | `/usr/bin/spa-inspect` | [pipewire(1)](man1/pipewire.1) |
+| `spa-json-dump` | `pipewire-bin` | `/usr/bin/spa-json-dump` | [pipewire(1)](man1/pipewire.1) |
+| `spa-monitor` | `pipewire-bin` | `/usr/bin/spa-monitor` | [pipewire(1)](man1/pipewire.1) |
+| `spa-resample` | `pipewire-bin` | `/usr/bin/spa-resample` | [pipewire(1)](man1/pipewire.1) |
+| `v4l2-compliance` | `v4l-utils` | `/usr/bin/v4l2-compliance` | [v4l-utils(1)](man1/v4l-utils.1) |
+| `v4l2-ctl` | `v4l-utils` | `/usr/bin/v4l2-ctl` | [v4l-utils(1)](man1/v4l-utils.1) |
+| `v4l2-dbg` | `v4l-utils` | `/usr/sbin/v4l2-dbg` | [v4l-utils(1)](man1/v4l-utils.1) |
+| `v4l2-sysfs-path` | `v4l-utils` | `/usr/bin/v4l2-sysfs-path` | [v4l-utils(1)](man1/v4l-utils.1) |
+| `wayland-scanner` | `libwayland-bin` | `/usr/bin/wayland-scanner` | [wayland-scanner(1)](man1/wayland-scanner.1) |
+| `wireplumber` | `wireplumber` | `/usr/bin/wireplumber` | [wireplumber(1)](man1/wireplumber.1) |
+| `wpctl` | `wireplumber` | `/usr/bin/wpctl` | [wireplumber(1)](man1/wireplumber.1) |
+| `wpexec` | `wireplumber` | `/usr/bin/wpexec` | [wireplumber(1)](man1/wireplumber.1) |
 
 ### Games packages
 

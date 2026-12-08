@@ -95,13 +95,18 @@ function page(name,   s, p) {
     }
     return "none"
 }
-# Print the command rows of a Debian layer or an app, with their local pages.
-function commands(path,   line, f) {
-    while ((getline line < path) > 0) {
-        if (line ~ /^[ \t]*#/ || split(line, f, " ") == 0) continue
-        printf "| `%s` | `%s` | `%s` | %s |\n", f[1], f[2], f[3], page(f[1])
+# Print the command rows from the lists, once per path, with their local pages.
+function commands(paths,   n, files, i, path, line, f, seen) {
+    n = split(paths, files, " ")
+    for (i = 1; i <= n; i++) {
+        path = files[i]
+        while ((getline line < path) > 0) {
+            if (line ~ /^[ \t]*#/ || split(line, f, " ") == 0 || (f[3] in seen)) continue
+            seen[f[3]] = 1
+            printf "| `%s` | `%s` | `%s` | %s |\n", f[1], f[2], f[3], page(f[1])
+        }
+        close(path)
     }
-    close(path)
 }
 function base(path,   b) {
     b = path
@@ -444,12 +449,12 @@ BEGIN {
     print ""
     print "### Desktop sessions"
     print ""
-    print "The desktops layer adds the commands below. The `desktopctl` program is part of the [session supervisor](../vendor/gnu/desktop/Readme.md)."
+    print "The [desktops layer](../vendor/gnu/desktops/Readme.md) adds the commands below. The `desktopctl` program is part of the [session supervisor](../vendor/gnu/desktop/Readme.md)."
     print ""
     print "| Program | Package | Path | Page |"
     print "| --- | --- | --- | --- |"
     printf "| `desktopctl` | in-house | `/usr/bin/desktopctl` | %s |\n", page("desktopctl")
-    commands("vendor/gnu/desktops/commands")
+    commands("vendor/gnu/desktops/common.commands vendor/gnu/desktops/commands")
     print ""
     print "### Games packages"
     print ""
@@ -540,7 +545,7 @@ recipes()
     layer=$1
     set -- vendor/gnu/"$layer"/packages/*.sh
     [ -f "$1" ] || return 0
-    awk -v LAYER="$layer" '
+    awk -v LAYER="$layer" -v PAGES="$PAGES" "$LIB"'
 FNR == 1 {
     if (pkg != "") row()
     pkg = FILENAME
@@ -572,6 +577,15 @@ head && /^#/ {
 END {
     row()
     print ""
+    if (LAYER == "apps") {
+        loadpages()
+        print "The commands the selected apps and their Debian dependencies add to the desktops:"
+        print ""
+        print "| Program | Package | Path | Page |"
+        print "| --- | --- | --- | --- |"
+        commands("vendor/gnu/apps/commands")
+        print ""
+    }
 }
 function row(   i) {
     if (!printed) {
@@ -597,19 +611,6 @@ function row(   i) {
 
 recipes agents
 recipes apps
-
-if [ -f vendor/gnu/apps/commands ]; then
-    awk -v PAGES="$PAGES" "$LIB"'
-BEGIN {
-    loadpages()
-    print "The commands installed by the selected apps and their Debian dependencies:"
-    print ""
-    print "| Program | Package | Path | Page |"
-    print "| --- | --- | --- | --- |"
-    commands("vendor/gnu/apps/commands")
-    print ""
-}'
-fi
 
 LICENSES="$LICENSES" awk '
 BEGIN {

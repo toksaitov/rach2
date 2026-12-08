@@ -1,0 +1,6 @@
+# Commands the optional apps and their dependencies add: name, package, path.
+dconf dconf-cli /usr/bin/dconf
+ibus ibus /usr/bin/ibus
+ibus-daemon ibus /usr/bin/ibus-daemon
+ibus-setup ibus /usr/bin/ibus-setup
+zoom zoom /usr/bin/zoom
