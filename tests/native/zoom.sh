@@ -267,9 +267,9 @@ if [ "$check" = meeting ]; then
     wait_for panel_up || fail "xfce4-panel is not on the session bus"
     # The session's portal-wlr replaced by one that logs each buffer it
     # makes, as tests/graphics/screencast/run.sh does.
-    as_session /usr/libexec/xdg-desktop-portal-wlr -l TRACE -r > "$out/xdpw.log" 2>&1 &
-    portal=$!
-    as_session zoom "$url" > "$out/zoom.log" 2>&1 &
+    in_session "$out/xdpw.log" /usr/libexec/xdg-desktop-portal-wlr -l TRACE -r
+    portal=$started
+    in_session "$out/zoom.log" zoom "$url"
     wait_n 1800 meeting_up || fail "join: no window of Zoom's: $(toplevels 2>&1 | tr '\n' ' ')"
     press_keys zoom-join-keys || fail "join: the keys were not written"
     press_keys zoom-video-keys || fail "video: the keys were not written"

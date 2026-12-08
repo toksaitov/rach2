@@ -22,6 +22,9 @@
 #   as_session       run a command as a program of the session: the desktop
 #                    user, with xfce4-session's groups and environment, so
 #                    its Wayland socket, session bus and PulseAudio
+#   in_session LOG   start a command so, in the background, its output in
+#                    the file LOG; $started is then its pid, the command's
+#                    own and not a subshell's, so that end_pids ends it
 #   press            write key presses to the keyboard's event device, as
 #                    `deskprobe.py keys` reads them
 #   capture FILE     the whole screen as a PNG, by xfce4-screenshooter, which
@@ -46,7 +49,7 @@ linux=${linux:-}
 here=$(pwd)
 probe=$here/deskprobe.py
 out=$here/out
-uid='' kbd='' session_pid=''
+uid='' kbd='' session_pid='' started=''
 found_session='' found_choice='' session_touched=0
 
 # wait_n TRIES TEST...: run TEST every 0.1 s until it succeeds, TRIES times
@@ -171,6 +174,16 @@ session_restore()
 }
 
 as_session() { python3 "$probe" run "$session_pid" "$@"; }
+
+in_session()
+{
+    log=$1
+    shift
+    # The probe replaces itself with the command, so $! is the command's.
+    python3 "$probe" run "$session_pid" "$@" > "$log" 2>&1 &
+    # shellcheck disable=SC2034 # the sourcing script reads it
+    started=$!
+}
 
 # keyboard: set $kbd to the keyboard's event device: the first that udev
 # calls a keyboard, the AT keyboard before any other.
