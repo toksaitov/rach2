@@ -38,12 +38,14 @@
 #
 # The meeting is joined only by the machine itself, as Linux's was: once
 # Zoom has joined, before its video starts, the case saves the screen as
-# /run/rach2-zoom/participants-joined.png and waits, 2 minutes at most, for
+# /run/rach2-zoom/participants-joined.png and waits, a minute at most, for
 # the person or agent running the step to read the meeting's participant
 # count and create /run/rach2-zoom/go, which goes on, or stop, which ends
 # Zoom at once and so leaves the meeting; during the self-view it saves
 # participants-selfview.png there and does not wait, so that the camera is
 # on no longer than the test needs. The directory goes on every exit.
+# Whatever a row waits for, every process of Zoom's is ended 120 s after the
+# join, which leaves the meeting; Linux's run took 40 s from join to leave.
 #
 # The meeting is silent, as Linux's was: the script loads into the session's
 # PulseAudio a null sink, `probe`, and its monitor remapped as the source
@@ -67,7 +69,7 @@ tag=zoom
 conf_state='' made='' modules='' found_sink='' found_source=''
 # The participant check's directory, which only root reaches, and how long
 # the meeting waits there for an answer.
-held=/run/rach2-zoom hold=120
+held=/run/rach2-zoom hold=60
 
 fail()
 {
@@ -171,6 +173,7 @@ import importlib.util
 import os
 from pathlib import Path
 import sys
+import threading
 import time
 
 
@@ -211,6 +214,9 @@ class Meeting(zoom.Meeting):
 
     def join(self):
         joined = super().join()
+        limit = threading.Timer(120, self.limit)
+        limit.daemon = True
+        limit.start()
         zoom.pause(3.0)
         self.save("participants-joined")
         zoom.say("zoom: participants: waiting at most %d s for %s/go or %s/stop" %
@@ -230,6 +236,20 @@ class Meeting(zoom.Meeting):
                 return joined
             zoom.pause(0.5)
         raise zoom.Failed("no answer at the participant check in %d s" % hold)
+
+    def limit(self):
+        """End every process of Zoom 120 s after the join, whatever a row
+        waits for, so that the camera is on no longer than that."""
+        killed = []
+        for pid, _, exe, _ in zoom.processes():
+            if exe.startswith(zoom.OPT):
+                try:
+                    os.kill(pid, 9)
+                    killed.append(pid)
+                except OSError:
+                    pass
+        zoom.say("zoom: limit: 120 s after the join, at %s, Zoom ended: pids %s" %
+                 (time.strftime("%H:%M:%S"), killed))
 
     def selfview(self):
         try:
