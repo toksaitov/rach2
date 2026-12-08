@@ -16,15 +16,15 @@ mic-muted -90.309
 mic-unmuted -27.210
 
 # ScreenCast of the test client full screen at the panel's 1366x768, by
-# tests/graphics/screencast/run.sh -f -n FRAMES, from 88-9a's run
-# (dev-log/88-desktops/88-9.md): the frames it took, the `rate` of the
-# consumer's result line, and the type of its frames' buffers, MemPtr, MemFd
-# or DmaBuf. desktops.sh screencast takes as many frames, requires 80% of
-# the rate, and DmaBuf when the type here is DmaBuf.
-#
-#   screencast-frames N
-#   screencast-rate R
-#   screencast-type TYPE
+# tests/graphics/screencast/run.sh -f -n FRAMES, from 88-9a's run of
+# 2026-12-08 (dev-log/88-desktops/88-9.md): the frames it took, the `rate`
+# of the consumer's result line, and the type of its frames' buffers,
+# MemPtr, MemFd or DmaBuf; every frame came as a Y-tiled DMA-BUF.
+# desktops.sh screencast takes as many frames, requires 80% of the rate,
+# and DmaBuf when the type here is DmaBuf.
+screencast-frames 600
+screencast-rate 56.55
+screencast-type DmaBuf
 
 # Zoom 7.2.5's windows, the same on both systems, as 90-2 and 90-3 find them
 # under Linux: the keys that open Settings from the sign-in window, and,
