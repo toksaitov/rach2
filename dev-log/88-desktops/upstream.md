@@ -9,9 +9,9 @@ The format and the index of all milestones' faults are in [`dev-log/upstream.md`
 * Found: 2026-12-08, on the testing PC, in the graphics tests' Debian 13 guest on the virgl profile, milestone 88, task 88-6, while the ScreenCast consumer offered DMA-BUF with the implicit modifier alone, the only one Mesa's EGL lists for virgl.
 * Reproduction: in that guest, an Xfce session on labwc with portal-wlr's chooser off, run `tests/graphics/screencast/consumer` built from commit 4a08dd2d86; portal-wlr's TRACE log repeats `unable to allocate a dmabuf with modifiers. Falling back to the old api`, and the consumer prints thousands of format lines and no frame.
 * Evidence: the transcripts on the issue of task 88-6, "Write the ScreenCast consumer and its moving test client (88-6)".
-* Rach2: the consumer offers DMA-BUF only for a format whose driver lists an explicit modifier, a7f1f911b0; on virgl it offers memory alone, which portal-wlr serves.
+* Rach2: the consumer offers DMA-BUF only for a format whose driver lists an explicit modifier, a7f1f911b0, unless `-i` asks for the implicit modifier alone, as OBS Studio offers it. The x86-64 roots take portal-wlr rebuilt with `vendor/gnu/portal-wlr/fixate-offered-modifier.patch`, which fixates the modifier the consumer offered; with it OBS under Debian records in DMA-BUF buffers on virgl (`dev-log/91-obs/91-4.md`).
 * Status: unreported.
-* Next: the same assignment is on upstream's master, commit 8388b8a6214470462146840e92909aff5983eeac, at line 473; check whether Debian's packaging patches it, and whether fixating to `DRM_FORMAT_MOD_INVALID` after an allocation through that case is the fix upstream wants.
+* Next: the same assignment is on upstream's master, commit 8388b8a6214470462146840e92909aff5983eeac, at line 473, and Debian's 0.7.1-2 carries no patch of its own; report the fault and the patch upstream.
 
 ## xdg-desktop-portal-wlr aborts when GBM gives no plane count for the fixated modifier
 
