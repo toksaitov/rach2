@@ -35,16 +35,21 @@
 #define USB_SPEED_SUPER 4
 
 /* An endpoint's transfer type, the low two bits of its descriptor's
- * `bmAttributes`. Isochronous, 1, has no name here: no driver in this kernel
- * uses it. */
-#define USB_EP_CONTROL   0
-#define USB_EP_BULK      2
-#define USB_EP_INTERRUPT 3
+ * `bmAttributes`. */
+#define USB_EP_CONTROL     0
+#define USB_EP_ISOCHRONOUS 1
+#define USB_EP_BULK        2
+#define USB_EP_INTERRUPT   3
 
 /* Which way the data goes. A control endpoint is both, and the direction of
  * each stage comes from its setup packet instead. */
 #define USB_DIR_OUT 0
 #define USB_DIR_IN  1
+
+/* The handle of endpoint `number` going `direction`: its device context
+ * index. */
+#define USB_ENDPOINT_HANDLE(number, direction) \
+    ((number) == 0 ? 1 : (number) * 2 + ((direction) == USB_DIR_IN))
 
 /** What a port, a root port or a hub's, reports about itself. */
 struct usb_port_status {
@@ -60,6 +65,19 @@ struct usb_endpoint {
     int type;       /* one of the `USB_EP_` values */
     int max_packet; /* from the endpoint descriptor */
     int interval;   /* the descriptor's `bInterval`, unconverted */
+    /*
+     * The periodic endpoint's bandwidth, zero for an endpoint without it.
+     * `mult` is the bursts in a service interval less one: a high-speed
+     * endpoint's bits 12:11 of `wMaxPacketSize`, a SuperSpeed isochronous
+     * one's `bmAttributes` bits 1:0 of its companion descriptor. `max_burst`
+     * is the companion's `bMaxBurst`, packets in a burst less one.
+     * `max_esit_payload` is the bytes in a service interval: the companion's
+     * `wBytesPerInterval` at SuperSpeed, and below it `max_packet` times
+     * `mult` plus one.
+     */
+    int mult;
+    int max_burst;
+    int max_esit_payload;
 };
 
 /*
@@ -99,6 +117,46 @@ struct usb_transfer {
  * free and tries again. */
 #define USB_NO_SLOTS 9
 
+/* The completion codes of a Configure Endpoint the controller refused for
+ * want of its own resources or of bus bandwidth (xHCI 1.2, 6.4.5): the
+ * device keeps the endpoints it had, and the core answers ENOSPC, as Linux
+ * does. */
+#define USB_NO_RESOURCES 7
+#define USB_NO_BANDWIDTH 8
+
+/* The packets of one isochronous transfer at most, and the transfers an
+ * isochronous endpoint has in flight at once. A bulk or interrupt endpoint
+ * has two. */
+#define USB_ISO_MAX_PACKETS 32
+#define USB_ISO_IN_FLIGHT   8
+
+/** One packet of an isochronous transfer: a service interval's worth of
+ * data, which arrives whole, short or not at all, apart from the others. */
+struct usb_iso_packet {
+    uint32_t offset; /* from the transfer's buffer */
+    uint32_t length; /* bytes asked for */
+    uint32_t actual; /* bytes moved, set at completion */
+    int status;      /* one of the `USB_XFER_` values, set at completion */
+};
+
+/*
+ * One isochronous transfer: `count` packets laid in one buffer, one to a
+ * service interval. The structure, its packets and its buffer are the
+ * caller's and stay valid until the transfer is reported by `xhci_poll`,
+ * which fills in each packet's `actual` and `status`. `asap` asks for the
+ * next free service interval; otherwise `frame` is the start frame, of the
+ * controller's 11-bit frame count.
+ */
+struct usb_iso_transfer {
+    uint8_t *buffer;
+    uint32_t length;                /* bytes in `buffer`, every packet's span */
+    struct usb_iso_packet *packets; /* the caller's, valid until retired */
+    int count;                      /* 1 to `USB_ISO_MAX_PACKETS` */
+    uint32_t generation;            /* as `usb_transfer`'s */
+    int asap;                       /* 1: the next free service interval */
+    uint32_t frame;                 /* when `asap` is 0: the start frame */
+};
+
 /** What `xhci_command_done` reports about the command in flight. */
 struct usb_command_result {
     int status; /* `USB_XFER_OK` or `USB_XFER_FAILED` */
@@ -120,6 +178,16 @@ struct usb_completion {
     uint32_t residual;   /* what the controller did not move, so length less this
                           * is what moved */
     uint32_t generation; /* the transfer's `generation` */
+    /*
+     * An isochronous transfer's own structure, every packet's `actual` and
+     * `status` filled in, and NULL for any other transfer. Such a transfer is
+     * reported once, when its last packet ends. Its `status` is
+     * `USB_XFER_FAILED` when the endpoint was stopped under it and
+     * `USB_XFER_OK` otherwise, each packet's own `status` saying how that
+     * packet went, a missed one as `USB_XFER_FAILED` with no bytes; `length`
+     * less `residual` is the sum of the packets' `actual`.
+     */
+    const struct usb_iso_transfer *iso;
 };
 
 /* The tiers of hubs below a root port, and the ports of a hub this kernel

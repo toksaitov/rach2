@@ -18,6 +18,7 @@
 #include "xhci.h"
 
 #include "../klog.h"
+#include "../lib/kerrno.h"
 #include "../lib/kstring.h"
 #include "../mm/kheap.h"
 #include "../mm/paging.h"
@@ -1729,6 +1730,7 @@ static void event_dispatch(struct xhci_ctrl *hc, const uint32_t *trb)
             c->length = t->total;
             c->residual = t->total > t->moved ? t->total - t->moved : 0;
             c->generation = t->generation;
+            c->iso = 0;
             t->delivered = 1;
             hc->completion_head++;
         }
@@ -2989,6 +2991,34 @@ int xhci_submit(struct xhci_ctrl *hc, int device, int endpoint, const struct usb
     xhci_barrier();
     w32(hc, hc->caps.dboff + (uint32_t)device * 4u, dci);
     return 0;
+}
+
+/** Queue an isochronous transfer, as `xhci.h` describes it. A stub until
+ * isochronous transfers are written: it queues nothing and returns
+ * -ENOSYS. */
+int xhci_iso_submit(struct xhci_ctrl *hc, int device, int endpoint,
+                    const struct usb_iso_transfer *t)
+{
+    (void)hc;
+    (void)device;
+    (void)endpoint;
+    (void)t;
+    return -ENOSYS;
+}
+
+/** Exchange a set of a device's endpoints for another, as `xhci.h`
+ * describes it. A stub until the reconfiguration is written: it issues no
+ * command and returns -ENOSYS. */
+int xhci_endpoints_reconfigure(struct xhci_ctrl *hc, int device, const int *drop, int drops,
+                               const struct usb_endpoint *add, int adds)
+{
+    (void)hc;
+    (void)device;
+    (void)drop;
+    (void)drops;
+    (void)add;
+    (void)adds;
+    return -ENOSYS;
 }
 
 int xhci_poll(struct xhci_ctrl *hc, struct usb_completion *out)

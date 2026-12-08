@@ -519,6 +519,49 @@ int xhci_endpoint_reset(struct xhci_ctrl *hc, int device, int endpoint);
 int xhci_submit(struct xhci_ctrl *hc, int device, int endpoint,
                 const struct usb_transfer *transfer);
 
+/**
+ * Queue one isochronous transfer on endpoint handle `endpoint` of `device`
+ * and ring its doorbell.
+ *
+ * Each packet is one transfer descriptor, scheduled for the next free
+ * service interval or for `t->frame`, and the transfer is reported once by
+ * `xhci_poll`, when its last packet ends, with `iso` pointing at `t`; a
+ * Missed Service, Ring Underrun or Overrun event marks the packets it names.
+ * `t`, its packets and its buffer are the caller's until then. An endpoint
+ * takes `USB_ISO_IN_FLIGHT` transfers at once; stopping it retires them,
+ * each reported with `USB_XFER_FAILED`. Returns 0 when the transfer was
+ * queued, and a negative number, with nothing given to the controller, when
+ * the endpoint is not an open isochronous one, is being quiesced or halted,
+ * has every record in use, or when `t` has no packets, more than
+ * `USB_ISO_MAX_PACKETS`, or a packet outside its buffer.
+ */
+int xhci_iso_submit(struct xhci_ctrl *hc, int device, int endpoint,
+                    const struct usb_iso_transfer *t);
+
+/**
+ * Exchange a set of a device's endpoints for another, with one Configure
+ * Endpoint command: what an interface's change of alternate setting needs.
+ *
+ * The command's input context drops the endpoint handles of `drop`, `drops`
+ * of them, and adds the endpoints of `add`, `adds` of them, so the
+ * controller weighs the new set's bandwidth without the old one's. An added
+ * endpoint's handle is its device context index, as for
+ * `xhci_endpoint_open`, and may be one that is dropped. The dropped
+ * endpoints have no transfer in flight: the caller quiesces them first.
+ *
+ * `xhci_command_done` reports the answer. On success the dropped endpoints'
+ * rings and records are given back and the added endpoints are open. On a
+ * failure, a refusal for bandwidth or resources among them (`USB_NO_BANDWIDTH`
+ * or `USB_NO_RESOURCES` in the result's `code`), the controller has changed
+ * nothing, and the driver keeps the dropped endpoints as they were, able to
+ * carry transfers again, and gives back what it took for the added ones.
+ * Returns 0 when the command was issued, and a negative number for a slot
+ * not in use, a handle outside 2 to 31, while a command is busy, or when
+ * memory could not be had.
+ */
+int xhci_endpoints_reconfigure(struct xhci_ctrl *hc, int device, const int *drop, int drops,
+                               const struct usb_endpoint *add, int adds);
+
 /** Take the oldest transfer completion into `out`: 1 when there was one, 0
  * when none was waiting. */
 int xhci_poll(struct xhci_ctrl *hc, struct usb_completion *out);
