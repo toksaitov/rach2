@@ -1,8 +1,9 @@
 #!/bin/sh
 # zoomrun.sh BIN OUT: the run.sh of zoom.sh's session, as gfx inside it.
 # Starts PulseAudio with BIN/probe.pa, a null sink and its monitor remapped as
-# the default source, and runs zoomref.py's meeting case as root, bounded at
-# 15 minutes; ends PulseAudio. The status is zoomref.py's.
+# the default source, creates OUT/ready, and waits, at most 16 minutes, for
+# zoom.sh, which runs zoomref.py as root beside the session, to create
+# OUT/done; ends PulseAudio.
 set -eu
 bin=$1 out=$2
 pulseaudio -n -F "$bin/probe.pa" --daemonize=no --exit-idle-time=-1 \
@@ -23,5 +24,7 @@ until pactl info > /dev/null 2>&1; do
 	sleep 0.2
 done
 echo "zoom: pulseaudio: $(pactl info | grep -E '^Default (Sink|Source)' | tr '\n' ' ')"
-sudo -n timeout -k 10 900 python3 "$bin/zoomref.py" "$bin/zoom.py" "$out"
+: > "$out/ready"
+tries=0
+until [ -e "$out/done" ] || [ $tries -ge 960 ]; do tries=$((tries + 1)); sleep 1; done
 finished=1

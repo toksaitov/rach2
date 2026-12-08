@@ -7,10 +7,11 @@
 #            PulseAudio, holding what screencast.sh holds; needs 88-9a's
 #            session in /srv/ref80/screencast
 #   meeting  as gfx, the screencast directory's session.sh with zoomrun.sh
-#            as its run.sh: PulseAudio playing into a null sink whose
-#            monitor is Zoom's microphone, and zoomref.py's meeting case,
-#            into $OUT/zoom/NAME; once Zoom joins, before its video, it waits
-#            up to 5 min for $S80/zoom/go, or $S80/zoom/stop, which ends Zoom
+#            as its run.sh, PulseAudio playing into a null sink whose
+#            monitor is Zoom's microphone, and beside it as root zoomref.py's
+#            meeting case, bounded at 15 minutes, into $OUT/zoom/NAME; once
+#            Zoom joins, before its video, it waits up to 5 min for
+#            $S80/zoom/go, or $S80/zoom/stop, which ends Zoom
 # Run as root; output under $OUT/zoom. zoom.py, from tests/graphics, goes to
 # /root/ref80 beside this script.
 set -eu
@@ -83,12 +84,18 @@ PA
 	} > $d/facts.txt 2>&1
 	cat $d/facts.txt
 	say "zoom: meeting $n"
-	rc=0
-	gfx sh $B/session.sh xfce $B $d > $d/transcript.txt 2>&1 || rc=$?
+	gfx sh $B/session.sh xfce $B $d > $d/transcript.txt 2>&1 &
+	s=$!
+	i=0
+	until [ -e $d/ready ] || ! kill -0 $s 2> /dev/null || [ $i -ge 120 ]; do i=$((i + 1)); sleep 1; done
+	rc=1
+	[ -e $d/ready ] && { rc=0; timeout -k 10 900 python3 $B/zoomref.py $B/zoom.py $d > $d/probe.txt 2>&1 || rc=$?; }
+	: > $d/done
+	wait $s || true
 	pkill -u gfx -f '^/opt/zoom/' || true
 	pkill -u gfx -x pulseaudio || true
-	cat $d/transcript.txt
+	cat $d/transcript.txt $d/probe.txt
 	say "zoom: meeting $n: status $rc"
 	;;
-*) sed -n '2,15p' "$0" >&2; exit 2 ;;
+*) sed -n '2,16p' "$0" >&2; exit 2 ;;
 esac
