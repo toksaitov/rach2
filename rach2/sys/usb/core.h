@@ -432,9 +432,10 @@ int usb_core_set_interface_wait(struct usb_function *function, int interface, in
  * the function's current settings', from the pump or from process context.
  * Its end comes to the driver's `completion`. Returns 0 when queued, or
  * -ENODEV when the function is gone, -EINVAL for an endpoint that is not
- * the function's or not open, -EBUSY when the endpoint has every record in
- * use or its interface is changing setting, or -EIO when the controller
- * would not take it.
+ * the function's or not open, or for a transfer with a setup stage, which
+ * is `usb_core_control_wait`'s to send, -EBUSY when the endpoint has every
+ * record in use or its interface is changing setting, or -EIO when the
+ * controller would not take it.
  */
 int usb_core_submit(struct usb_function *function, int endpoint,
                     const struct usb_transfer *transfer);
