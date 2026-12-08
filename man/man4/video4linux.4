@@ -1,0 +1,185 @@
+.Dd December 8, 2026
+.Dt VIDEO4LINUX 4
+.Os
+.Sh NAME
+.Nm video4linux
+.Nd video capture devices
+.Sh SYNOPSIS
+.Pa /dev/video Ns Ar N
+.Sh DESCRIPTION
+Each camera a driver registers is a character device of major 81, minor
+.Ar N ,
+the lowest free.
+The node is root:root with mode 0600, made by the kernel thread
+.Nm kvideod
+once the driver registers.
+The GNU image's udev gives it group video and mode 0660 through Debian's
+rules, runs
+.Nm v4l_id
+on it for its capabilities and makes its link under
+.Pa /dev/v4l/by-path
+through
+.Pa 60-persistent-v4l.rules .
+.Pp
+The ioctls use Linux's structures and numbers from
+.In linux/videodev2.h ,
+and behave as Linux's videobuf2 core does for a single-planar capture
+device that offers only
+.Dv V4L2_MEMORY_MMAP :
+.Bl -tag -width VIDIOC_ENUM_FRAMEINTERVALS
+.It Dv VIDIOC_QUERYCAP
+Give the driver, card and bus names, and
+.Dv V4L2_CAP_VIDEO_CAPTURE ,
+.Dv V4L2_CAP_STREAMING
+and
+.Dv V4L2_CAP_EXT_PIX_FORMAT .
+.It Dv VIDIOC_ENUM_FMT , VIDIOC_G_FMT , VIDIOC_S_FMT , VIDIOC_TRY_FMT
+List, read, set and try the capture format.
+.Dv VIDIOC_S_FMT
+fails with
+.Er EBUSY
+while buffers exist.
+.It Dv VIDIOC_ENUM_FRAMESIZES , VIDIOC_ENUM_FRAMEINTERVALS
+List the sizes of a format and the intervals of a size.
+.It Dv VIDIOC_G_PARM , VIDIOC_S_PARM
+Read and set the time per frame.
+.It Dv VIDIOC_ENUMINPUT , VIDIOC_G_INPUT , VIDIOC_S_INPUT
+Input 0, a camera, is the only input.
+.It Dv VIDIOC_QUERYCTRL , VIDIOC_QUERY_EXT_CTRL , VIDIOC_QUERYMENU
+Describe the driver's controls;
+.Dv V4L2_CTRL_FLAG_NEXT_CTRL
+walks them in order of their identifiers.
+.It Dv VIDIOC_G_CTRL , VIDIOC_S_CTRL
+Read and set one control; a value outside the control's range is clamped
+and rounded to its step.
+.It Dv VIDIOC_G_EXT_CTRLS , VIDIOC_S_EXT_CTRLS , VIDIOC_TRY_EXT_CTRLS
+The same for up to 1024 controls, with
+.Dv V4L2_CTRL_WHICH_CUR_VAL
+and
+.Dv V4L2_CTRL_WHICH_DEF_VAL ;
+a control the driver lacks fails the call with
+.Er EINVAL
+and its index in
+.Ar error_idx .
+.It Dv VIDIOC_REQBUFS , VIDIOC_CREATE_BUFS
+Make or free the queue's buffers, at most 32, each the size of the format's
+image rounded up to a page.
+The file that makes them owns the queue until it frees them or closes;
+another file's queue calls fail with
+.Er EBUSY .
+.It Dv VIDIOC_QUERYBUF , VIDIOC_QBUF , VIDIOC_DQBUF
+Describe, queue and dequeue a buffer.
+A dequeued buffer has
+.Dv V4L2_BUF_FLAG_DONE ,
+and
+.Dv V4L2_BUF_FLAG_ERROR
+too when its frame was lost; its
+.Ar sequence
+counts frames from 0 at the start of the stream, a dropped frame leaving a
+gap, and its time is
+.Dv CLOCK_MONOTONIC
+at the frame's end.
+.Dv VIDIOC_DQBUF
+waits for a frame unless the file is nonblocking, in which case it fails
+with
+.Er EAGAIN .
+The i386 ABI also takes the forms with a 32-bit
+.Vt time_t .
+.It Dv VIDIOC_EXPBUF
+Export a buffer as a dma-buf descriptor, which a DRM driver may import;
+.Ar flags
+may hold only
+.Dv O_ACCMODE
+and
+.Dv O_CLOEXEC .
+.It Dv VIDIOC_STREAMON , VIDIOC_STREAMOFF
+Start and stop the stream.
+The driver starts once a buffer is queued.
+.Dv VIDIOC_STREAMOFF
+gives every buffer back, queued or done, as dequeued.
+.It Dv VIDIOC_G_PRIORITY , VIDIOC_S_PRIORITY
+Read and set the file's priority; a file below the highest open one may
+not change the format, the controls or the input.
+.El
+.Pp
+.Xr mmap 2
+maps a buffer shared at the offset
+.Dv VIDIOC_QUERYBUF
+gives.
+.Xr poll 2
+gives
+.Dv POLLIN
+when a buffer is done, and
+.Dv POLLERR
+while the queue does not stream or holds no buffer queued or done.
+.Pp
+A mapping or an exported descriptor keeps its buffer's pages after the
+queue frees them, the file closes or the device goes.
+When the device goes, every call but
+.Xr close 2
+fails with
+.Er ENODEV ,
+.Xr poll 2
+gives
+.Dv POLLERR ,
+.Dv POLLHUP
+and
+.Dv POLLPRI ,
+and the node leaves
+.Pa /dev
+and
+.Pa /sys .
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /sys/devices/ Ns Ar PARENT Ns Pa /video4linux/video Ns Ar N
+The node's directory below its device, or below
+.Pa /sys/devices/virtual
+for a device with none, with
+.Pa name ,
+the card's name,
+.Pa index ,
+0,
+.Pa dev ,
+81:N, and
+.Pa uevent ,
+with
+.Ev MAJOR ,
+.Ev MINOR
+and
+.Ev DEVNAME ,
+and the links
+.Pa subsystem
+and
+.Pa device .
+.It Pa /sys/class/video4linux/video Ns Ar N
+.It Pa /sys/dev/char/81: Ns Ar N
+Links to that directory.
+.El
+.Sh ERRORS
+.Bl -tag -width Er
+.It Bq Er EINVAL
+A type, index, memory kind, format or control is not the device's, or the
+queue does not stream for
+.Dv VIDIOC_DQBUF .
+.It Bq Er EBUSY
+Another file owns the queue, buffers exist for
+.Dv VIDIOC_S_FMT ,
+or the file's priority is below the highest open one.
+.It Bq Er EAGAIN
+A nonblocking
+.Dv VIDIOC_DQBUF
+finds no frame.
+.It Bq Er ENODEV
+The device has gone.
+.It Bq Er ENOMEM
+The kernel cannot allocate a buffer.
+.It Bq Er EFAULT
+An argument cannot be read or written.
+.It Bq Er ENOTTY
+The request is unknown.
+.El
+.Sh SEE ALSO
+.Xr mmap 2 ,
+.Xr poll 2 ,
+.Xr vtest 4 ,
+.Xr dma-buf 7

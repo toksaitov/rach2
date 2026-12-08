@@ -1,0 +1,49 @@
+.Dd December 8, 2026
+.Dt VTEST 4
+.Os
+.Sh NAME
+.Nm vtest
+.Nd the kernel's test camera
+.Sh SYNOPSIS
+.Cd rach2.vtest=1
+.Sh DESCRIPTION
+A boot whose line has
+.Cd rach2.vtest=1
+has a camera that needs no hardware, a
+.Xr video4linux 4
+node whose card is vtest and whose bus is platform:vtest.
+It offers one format, YUYV 640x480 at 30 frames a second, and one
+control,
+.Dv V4L2_CID_BRIGHTNESS ,
+0 to 255, 128 by default.
+.Pp
+The kernel thread
+.Nm kvtestd
+fills a queued buffer every 33.3 ms while the node streams.
+When no buffer is queued the frame is dropped, and the next one's
+sequence shows the gap.
+Each frame is a pattern whose luma at column
+.Ar x
+and row
+.Ar y
+of frame
+.Ar s
+is ((x + y + 4s) mod 256) + brightness - 128, clamped to 16 to 235.
+The first 32 pixels carry
+.Ar s ,
+least significant bit first: luma 235 for a 1 and 16 for a 0, so a
+program can check each frame's sequence from its pixels.
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /sys/devices/platform/vtest.0
+The device, the parent of its node's directory.
+.It Pa /sys/devices/platform/vtest.0/connected
+1 while the camera is plugged in, 0 while it is not.
+Writing 0 unplugs it as a USB camera is pulled: the node's calls fail
+with
+.Er ENODEV
+and the node goes.
+Writing 1 plugs it in again with a new node.
+.El
+.Sh SEE ALSO
+.Xr video4linux 4

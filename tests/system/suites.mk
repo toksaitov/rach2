@@ -192,8 +192,12 @@ components: harness-kernel busybox check-busybox check-dropbearmulti check-libc 
 # `tests/run dmabuf`: sealed memfd ranges exported as dma-bufs, shared
 # pages across fork and close, and sync-file export, merge, info and import;
 # and drmfuzz, an ordinary user's random ioctls on every node of the display
-# stack, in a boot with vkms, ended with no fault the kernel records. The
-# guest cases are tests/cases/guest.dmabuf.json and have no make target.
+# stack, in a boot with vkms, ended with no fault the kernel records; and
+# v4l2probe, the V4L2 core through the test camera vtest in a boot with
+# rach2.vtest=1: its ioctls, 120 frames with no gap, a buffer exported to a
+# DRM card, STREAMOFF and close while streaming, and an unplug with buffers
+# mapped and exported. The guest cases are tests/cases/guest.dmabuf.json and
+# have no make target.
 # `tests/run vgpu`: QEMU's virtio-vga-gl with a virgl renderer under Rach2's
 # virtio-gpu driver: the capability sets, a context for each open, a 3D
 # texture uploaded and read back, a submission's sync-file out-fence passed
