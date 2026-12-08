@@ -147,14 +147,14 @@ prep)
 	O=$OUT/obs; mkdir -p $O
 	dpkg-query -W -f '${Package} ${Version}\n' > $O/packages-before.txt
 	apt-get update > $O/apt-update.log 2>&1
-	install_held vainfo i965-va-driver obs-studio qt6-wayland
+	install_held vainfo i965-va-driver obs-studio obs-plugins qt6-wayland
 	dpkg-query -W -f '${Package} ${Version}\n' > $O/packages-after.txt
 	diff $O/packages-before.txt $O/packages-after.txt > $O/packages-diff.txt || true
 	say "obs: packages added or changed: $(grep -c '^>' $O/packages-diff.txt)"
 	dpkg-query -W obs-studio obs-plugins i965-va-driver vainfo libva2 ffmpeg libavcodec61 libx264-164 2>&1 | tee $O/versions.txt
 	ls /usr/lib/x86_64-linux-gnu/obs-plugins/ > $O/plugins.txt
 	for f in obs-ffmpeg linux-pipewire; do
-		strings /usr/lib/x86_64-linux-gnu/obs-plugins/$f.so | grep -E '^(ffmpeg_vaapi|pipewire-[a-z-]*source)' | sort -u
+		strings /usr/lib/x86_64-linux-gnu/obs-plugins/$f.so | grep -oE '(ffmpeg_vaapi[a-z_]*|pipewire-[a-z-]*source)$' | sort -u
 	done | tee $O/ids.txt
 	grep -q obs-websocket $O/plugins.txt && echo "obs: obs-websocket present"
 	mkdir -p $SHARE; cp /root/ref80/obs.sh /root/ref80/obsctl.py $SHARE/
