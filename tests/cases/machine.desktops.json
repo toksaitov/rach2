@@ -1,0 +1,881 @@
+{
+  "schema_version": 1,
+  "family_id": "machine.desktops",
+  "summary": "Each desktop of vendor/gnu/desktops in its session from the supervisor, and the inventory of the desktops, each case a boot of its own",
+  "cases": [
+    {
+      "case_id": "machine.desktops.xfce",
+      "behavior": "the Xfce desktop on labwc, the default, started by the supervisor: its window drawn, its menu, ScreenCast through the portal, one session bus and its end",
+      "units": [
+        "vendor/gnu/desktops",
+        "vendor/gnu/desktop"
+      ],
+      "domain": "machine",
+      "architectures": [
+        "x86_64"
+      ],
+      "workload": {
+        "arguments": [],
+        "inputs": {},
+        "repetitions": 1,
+        "seed": null
+      },
+      "requirements": {
+        "host_api": "c",
+        "tools": [],
+        "features": {}
+      },
+      "execution": {
+        "program": "desktops_scenario",
+        "stdin": null,
+        "role": "ordinary",
+        "privileges": "an ordinary user",
+        "isolation": [
+          {
+            "fixture": "scratch"
+          }
+        ],
+        "children": "none",
+        "cleanup": "libetude-case stops the machine; the probe stops its clients and removes its scratch on every exit"
+      },
+      "steps": [
+        {
+          "step_id": "boot",
+          "stage": "boot",
+          "machine": "desktops",
+          "does": "boot the GNU root and open the guest command channel after login"
+        },
+        {
+          "step_id": "session",
+          "stage": "execute",
+          "machine": "desktops",
+          "does": "start the Xfce session from the supervisor"
+        },
+        {
+          "step_id": "draw",
+          "stage": "execute",
+          "machine": "desktops",
+          "does": "draw a known colour with the test client and read it through QMP's screen dump"
+        },
+        {
+          "step_id": "menu",
+          "stage": "execute",
+          "machine": "desktops",
+          "does": "open the Whisker menu by its key, type Foot and start it"
+        },
+        {
+          "step_id": "screencast",
+          "stage": "execute",
+          "machine": "desktops",
+          "does": "run a portal ScreenCast session of the output to the consumer for 60 frames"
+        },
+        {
+          "step_id": "bus",
+          "stage": "execute",
+          "machine": "desktops",
+          "does": "read the session bus's id from a probe the session starts and from PipeWire, WirePlumber and the portal"
+        },
+        {
+          "step_id": "end",
+          "stage": "execute",
+          "machine": "desktops",
+          "does": "end the session by SIGUSR2, start it again and end it by Xfce's own logout"
+        }
+      ],
+      "machines": [
+        {
+          "machine_id": "desktops",
+          "qemu": {
+            "kernel": "kernel",
+            "initrd": null,
+            "disks": [
+              {
+                "name": "gnu-disk",
+                "base": "desktops-image",
+                "cluster_bytes": 65536,
+                "bus": "virtio"
+              }
+            ],
+            "cpu": "max",
+            "processors": 4,
+            "memory_bytes": 4294967296,
+            "firmware": "direct",
+            "devices": [],
+            "boot_options": [
+              "rach2.root=ext2"
+            ],
+            "display": "virtio-vga"
+          },
+          "console": "serial",
+          "qmp": true,
+          "helper": false
+        }
+      ],
+      "services": [],
+      "assertions": [
+        {
+          "assertion_id": "session",
+          "checks": "the Xfce session's processes run as uid 1001, started by the supervisor",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "draw",
+          "checks": "QMP's screen dump shows the test client's colour at its window's place",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "menu",
+          "checks": "foot's toplevel appears, started from its desktop entry by the menu",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "screencast",
+          "checks": "the consumer receives 60 frames at the output's size, each pattern step later than the last, with each buffer's PipeWire data type recorded",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "bus",
+          "checks": "the bus id that org.freedesktop.DBus.GetId returns to the probe equals the one PipeWire, WirePlumber and the portal hold",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "sigusr2",
+          "checks": "after SIGUSR2 no process of uid 1001 remains, and the console's frame and keyboard come back",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "logout",
+          "checks": "after Xfce's own logout no process of uid 1001 remains",
+          "source": "scenario"
+        }
+      ],
+      "branches": [],
+      "termination": {
+        "end": "exited",
+        "value": 0
+      },
+      "progress": [
+        {
+          "witness_id": "stage",
+          "kind": "step",
+          "means": "a step of the manifest has ended",
+          "limit": 7
+        }
+      ],
+      "bounds": {
+        "case": {
+          "floor_us": 5000000,
+          "initial_us": 1320000000,
+          "ceiling_us": 3960000000
+        },
+        "gap": {
+          "floor_us": 1000000,
+          "initial_us": 900000000,
+          "ceiling_us": 2700000000
+        },
+        "stages": {
+          "prepare": {
+            "floor_us": 100000,
+            "initial_us": 30000000,
+            "ceiling_us": 120000000
+          },
+          "boot": {
+            "floor_us": 1000000,
+            "initial_us": 900000000,
+            "ceiling_us": 1800000000
+          },
+          "cleanup": {
+            "floor_us": 100000,
+            "initial_us": 30000000,
+            "ceiling_us": 120000000
+          }
+        }
+      },
+      "resources": {
+        "cpu_millis": 4000,
+        "cpu_ceiling_millis": 4000,
+        "memory_bytes": 5368709120,
+        "disk_bytes": 21474836480,
+        "locks": [],
+        "ports": 0,
+        "loop_devices": 0
+      },
+      "prepare": [
+        {
+          "name": "kernel",
+          "node": "rach2/kernel",
+          "per_architecture": true
+        },
+        {
+          "name": "desktops-image",
+          "node": "images/desktops-test.disk",
+          "per_architecture": true
+        },
+        {
+          "name": "demo-password",
+          "node": "tests/cases/credentials/rach2_demo_password",
+          "per_architecture": false
+        },
+        {
+          "name": "desktops-probe",
+          "node": "tests/graphics/desktops.py",
+          "per_architecture": false
+        },
+        {
+          "name": "desktops_scenario",
+          "node": "tests/cases/machine/desktops_scenario",
+          "per_architecture": false
+        }
+      ],
+      "timing": [],
+      "native": {
+        "plan": "none",
+        "class": "QEMU",
+        "reason": "the case reads QEMU's virtio-gpu display through QMP"
+      }
+    },
+    {
+      "case_id": "machine.desktops.sway",
+      "behavior": "Sway, the second desktop, started by the supervisor: its window drawn, its menu, ScreenCast through the portal, one session bus and its end",
+      "units": [
+        "vendor/gnu/desktops",
+        "vendor/gnu/desktop"
+      ],
+      "domain": "machine",
+      "architectures": [
+        "x86_64"
+      ],
+      "workload": {
+        "arguments": [],
+        "inputs": {},
+        "repetitions": 1,
+        "seed": null
+      },
+      "requirements": {
+        "host_api": "c",
+        "tools": [],
+        "features": {}
+      },
+      "execution": {
+        "program": "desktops_scenario",
+        "stdin": null,
+        "role": "ordinary",
+        "privileges": "an ordinary user",
+        "isolation": [
+          {
+            "fixture": "scratch"
+          }
+        ],
+        "children": "none",
+        "cleanup": "libetude-case stops the machine; the probe stops its clients and removes its scratch on every exit"
+      },
+      "steps": [
+        {
+          "step_id": "boot",
+          "stage": "boot",
+          "machine": "desktops",
+          "does": "boot the GNU root and open the guest command channel after login"
+        },
+        {
+          "step_id": "session",
+          "stage": "execute",
+          "machine": "desktops",
+          "does": "start the Sway session from the supervisor"
+        },
+        {
+          "step_id": "draw",
+          "stage": "execute",
+          "machine": "desktops",
+          "does": "draw a known colour with the test client and read it through QMP's screen dump"
+        },
+        {
+          "step_id": "menu",
+          "stage": "execute",
+          "machine": "desktops",
+          "does": "press the menu key that the Sway directory binds to fuzzel, type Foot and start it"
+        },
+        {
+          "step_id": "screencast",
+          "stage": "execute",
+          "machine": "desktops",
+          "does": "run a portal ScreenCast session of the output to the consumer for 60 frames"
+        },
+        {
+          "step_id": "bus",
+          "stage": "execute",
+          "machine": "desktops",
+          "does": "read the session bus's id from a probe the session starts and from PipeWire, WirePlumber and the portal"
+        },
+        {
+          "step_id": "end",
+          "stage": "execute",
+          "machine": "desktops",
+          "does": "end the session by SIGUSR2, start it again and end it by Sway's own exit"
+        }
+      ],
+      "machines": [
+        {
+          "machine_id": "desktops",
+          "qemu": {
+            "kernel": "kernel",
+            "initrd": null,
+            "disks": [
+              {
+                "name": "gnu-disk",
+                "base": "desktops-image",
+                "cluster_bytes": 65536,
+                "bus": "virtio"
+              }
+            ],
+            "cpu": "max",
+            "processors": 4,
+            "memory_bytes": 4294967296,
+            "firmware": "direct",
+            "devices": [],
+            "boot_options": [
+              "rach2.root=ext2"
+            ],
+            "display": "virtio-vga"
+          },
+          "console": "serial",
+          "qmp": true,
+          "helper": false
+        }
+      ],
+      "services": [],
+      "assertions": [
+        {
+          "assertion_id": "session",
+          "checks": "the Sway session's processes run as uid 1001, started by the supervisor",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "draw",
+          "checks": "QMP's screen dump shows the test client's colour at its window's place",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "menu",
+          "checks": "foot's toplevel appears, started from its desktop entry by the menu",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "screencast",
+          "checks": "the consumer receives 60 frames at the output's size, each pattern step later than the last, with each buffer's PipeWire data type recorded",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "bus",
+          "checks": "the bus id that org.freedesktop.DBus.GetId returns to the probe equals the one PipeWire, WirePlumber and the portal hold",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "sigusr2",
+          "checks": "after SIGUSR2 no process of uid 1001 remains, and the console's frame and keyboard come back",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "logout",
+          "checks": "after Sway's own exit no process of uid 1001 remains",
+          "source": "scenario"
+        }
+      ],
+      "branches": [],
+      "termination": {
+        "end": "exited",
+        "value": 0
+      },
+      "progress": [
+        {
+          "witness_id": "stage",
+          "kind": "step",
+          "means": "a step of the manifest has ended",
+          "limit": 7
+        }
+      ],
+      "bounds": {
+        "case": {
+          "floor_us": 5000000,
+          "initial_us": 1320000000,
+          "ceiling_us": 3960000000
+        },
+        "gap": {
+          "floor_us": 1000000,
+          "initial_us": 900000000,
+          "ceiling_us": 2700000000
+        },
+        "stages": {
+          "prepare": {
+            "floor_us": 100000,
+            "initial_us": 30000000,
+            "ceiling_us": 120000000
+          },
+          "boot": {
+            "floor_us": 1000000,
+            "initial_us": 900000000,
+            "ceiling_us": 1800000000
+          },
+          "cleanup": {
+            "floor_us": 100000,
+            "initial_us": 30000000,
+            "ceiling_us": 120000000
+          }
+        }
+      },
+      "resources": {
+        "cpu_millis": 4000,
+        "cpu_ceiling_millis": 4000,
+        "memory_bytes": 5368709120,
+        "disk_bytes": 21474836480,
+        "locks": [],
+        "ports": 0,
+        "loop_devices": 0
+      },
+      "prepare": [
+        {
+          "name": "kernel",
+          "node": "rach2/kernel",
+          "per_architecture": true
+        },
+        {
+          "name": "desktops-image",
+          "node": "images/desktops-test.disk",
+          "per_architecture": true
+        },
+        {
+          "name": "demo-password",
+          "node": "tests/cases/credentials/rach2_demo_password",
+          "per_architecture": false
+        },
+        {
+          "name": "desktops-probe",
+          "node": "tests/graphics/desktops.py",
+          "per_architecture": false
+        },
+        {
+          "name": "desktops_scenario",
+          "node": "tests/cases/machine/desktops_scenario",
+          "per_architecture": false
+        }
+      ],
+      "timing": [],
+      "native": {
+        "plan": "none",
+        "class": "QEMU",
+        "reason": "the case reads QEMU's virtio-gpu display through QMP"
+      }
+    },
+    {
+      "case_id": "machine.desktops.kiosk",
+      "behavior": "the Weston kiosk started by the supervisor: its window drawn, no menu, no ScreenCast, one session bus and its end",
+      "units": [
+        "vendor/gnu/desktops",
+        "vendor/gnu/desktop"
+      ],
+      "domain": "machine",
+      "architectures": [
+        "x86_64"
+      ],
+      "workload": {
+        "arguments": [],
+        "inputs": {},
+        "repetitions": 1,
+        "seed": null
+      },
+      "requirements": {
+        "host_api": "c",
+        "tools": [],
+        "features": {}
+      },
+      "execution": {
+        "program": "desktops_scenario",
+        "stdin": null,
+        "role": "ordinary",
+        "privileges": "an ordinary user",
+        "isolation": [
+          {
+            "fixture": "scratch"
+          }
+        ],
+        "children": "none",
+        "cleanup": "libetude-case stops the machine; the probe stops its clients and removes its scratch on every exit"
+      },
+      "steps": [
+        {
+          "step_id": "boot",
+          "stage": "boot",
+          "machine": "desktops",
+          "does": "boot the GNU root and open the guest command channel after login"
+        },
+        {
+          "step_id": "session",
+          "stage": "execute",
+          "machine": "desktops",
+          "does": "start the Weston kiosk session from the supervisor"
+        },
+        {
+          "step_id": "draw",
+          "stage": "execute",
+          "machine": "desktops",
+          "does": "draw a known colour with the test client and read it through QMP's screen dump"
+        },
+        {
+          "step_id": "menu",
+          "stage": "execute",
+          "machine": "desktops",
+          "does": "check that the kiosk offers no menu"
+        },
+        {
+          "step_id": "screencast",
+          "stage": "execute",
+          "machine": "desktops",
+          "does": "ask the portal for its ScreenCast interface"
+        },
+        {
+          "step_id": "bus",
+          "stage": "execute",
+          "machine": "desktops",
+          "does": "read the session bus's id from a probe the session starts and from PipeWire, WirePlumber and the portal"
+        },
+        {
+          "step_id": "end",
+          "stage": "execute",
+          "machine": "desktops",
+          "does": "end the session by SIGUSR2, start it again and end it by Weston's own exit"
+        }
+      ],
+      "machines": [
+        {
+          "machine_id": "desktops",
+          "qemu": {
+            "kernel": "kernel",
+            "initrd": null,
+            "disks": [
+              {
+                "name": "gnu-disk",
+                "base": "desktops-image",
+                "cluster_bytes": 65536,
+                "bus": "virtio"
+              }
+            ],
+            "cpu": "max",
+            "processors": 4,
+            "memory_bytes": 4294967296,
+            "firmware": "direct",
+            "devices": [],
+            "boot_options": [
+              "rach2.root=ext2"
+            ],
+            "display": "virtio-vga"
+          },
+          "console": "serial",
+          "qmp": true,
+          "helper": false
+        }
+      ],
+      "services": [],
+      "assertions": [
+        {
+          "assertion_id": "session",
+          "checks": "the Weston kiosk session's processes run as uid 1001, started by the supervisor",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "draw",
+          "checks": "QMP's screen dump shows the test client's colour at its window's place",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "menu",
+          "checks": "the kiosk offers no menu",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "screencast",
+          "checks": "the portal offers no ScreenCast in the kiosk",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "bus",
+          "checks": "the bus id that org.freedesktop.DBus.GetId returns to the probe equals the one PipeWire, WirePlumber and the portal hold",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "sigusr2",
+          "checks": "after SIGUSR2 no process of uid 1001 remains, and the console's frame and keyboard come back",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "logout",
+          "checks": "after Weston's own exit no process of uid 1001 remains",
+          "source": "scenario"
+        }
+      ],
+      "branches": [],
+      "termination": {
+        "end": "exited",
+        "value": 0
+      },
+      "progress": [
+        {
+          "witness_id": "stage",
+          "kind": "step",
+          "means": "a step of the manifest has ended",
+          "limit": 7
+        }
+      ],
+      "bounds": {
+        "case": {
+          "floor_us": 5000000,
+          "initial_us": 1320000000,
+          "ceiling_us": 3960000000
+        },
+        "gap": {
+          "floor_us": 1000000,
+          "initial_us": 900000000,
+          "ceiling_us": 2700000000
+        },
+        "stages": {
+          "prepare": {
+            "floor_us": 100000,
+            "initial_us": 30000000,
+            "ceiling_us": 120000000
+          },
+          "boot": {
+            "floor_us": 1000000,
+            "initial_us": 900000000,
+            "ceiling_us": 1800000000
+          },
+          "cleanup": {
+            "floor_us": 100000,
+            "initial_us": 30000000,
+            "ceiling_us": 120000000
+          }
+        }
+      },
+      "resources": {
+        "cpu_millis": 4000,
+        "cpu_ceiling_millis": 4000,
+        "memory_bytes": 5368709120,
+        "disk_bytes": 21474836480,
+        "locks": [],
+        "ports": 0,
+        "loop_devices": 0
+      },
+      "prepare": [
+        {
+          "name": "kernel",
+          "node": "rach2/kernel",
+          "per_architecture": true
+        },
+        {
+          "name": "desktops-image",
+          "node": "images/desktops-test.disk",
+          "per_architecture": true
+        },
+        {
+          "name": "demo-password",
+          "node": "tests/cases/credentials/rach2_demo_password",
+          "per_architecture": false
+        },
+        {
+          "name": "desktops-probe",
+          "node": "tests/graphics/desktops.py",
+          "per_architecture": false
+        },
+        {
+          "name": "desktops_scenario",
+          "node": "tests/cases/machine/desktops_scenario",
+          "per_architecture": false
+        }
+      ],
+      "timing": [],
+      "native": {
+        "plan": "none",
+        "class": "QEMU",
+        "reason": "the case reads QEMU's virtio-gpu display through QMP"
+      }
+    },
+    {
+      "case_id": "machine.desktops.inventory",
+      "behavior": "the desktops of vendor/gnu/desktops, the installed /usr/share/rach2/desktops and desktopctl list name the same desktops, and each has a case in this family",
+      "units": [
+        "vendor/gnu/desktops",
+        "vendor/gnu/desktop"
+      ],
+      "domain": "machine",
+      "architectures": [
+        "x86_64"
+      ],
+      "workload": {
+        "arguments": [],
+        "inputs": {},
+        "repetitions": 1,
+        "seed": null
+      },
+      "requirements": {
+        "host_api": "c",
+        "tools": [],
+        "features": {}
+      },
+      "execution": {
+        "program": "desktops_scenario",
+        "stdin": null,
+        "role": "ordinary",
+        "privileges": "an ordinary user",
+        "isolation": [
+          {
+            "fixture": "scratch"
+          }
+        ],
+        "children": "none",
+        "cleanup": "libetude-case stops the machine; the probe stops its clients and removes its scratch on every exit"
+      },
+      "steps": [
+        {
+          "step_id": "boot",
+          "stage": "boot",
+          "machine": "desktops",
+          "does": "boot the GNU root and open the guest command channel after login"
+        },
+        {
+          "step_id": "inventory",
+          "stage": "execute",
+          "machine": "desktops",
+          "does": "read /usr/share/rach2/desktops and desktopctl list and compare them with the directories of vendor/gnu/desktops and this family's cases"
+        }
+      ],
+      "machines": [
+        {
+          "machine_id": "desktops",
+          "qemu": {
+            "kernel": "kernel",
+            "initrd": null,
+            "disks": [
+              {
+                "name": "gnu-disk",
+                "base": "desktops-image",
+                "cluster_bytes": 65536,
+                "bus": "virtio"
+              }
+            ],
+            "cpu": "max",
+            "processors": 4,
+            "memory_bytes": 4294967296,
+            "firmware": "direct",
+            "devices": [],
+            "boot_options": [
+              "rach2.root=ext2"
+            ],
+            "display": "virtio-vga"
+          },
+          "console": "serial",
+          "qmp": true,
+          "helper": false
+        }
+      ],
+      "services": [],
+      "assertions": [
+        {
+          "assertion_id": "installed",
+          "checks": "/usr/share/rach2/desktops names each directory of vendor/gnu/desktops and no other",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "listed",
+          "checks": "desktopctl list names each directory of vendor/gnu/desktops and no other",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "cases",
+          "checks": "each directory of vendor/gnu/desktops has a case machine.desktops.NAME in this family",
+          "source": "scenario"
+        }
+      ],
+      "branches": [],
+      "termination": {
+        "end": "exited",
+        "value": 0
+      },
+      "progress": [
+        {
+          "witness_id": "stage",
+          "kind": "step",
+          "means": "a step of the manifest has ended",
+          "limit": 2
+        }
+      ],
+      "bounds": {
+        "case": {
+          "floor_us": 5000000,
+          "initial_us": 1320000000,
+          "ceiling_us": 3960000000
+        },
+        "gap": {
+          "floor_us": 1000000,
+          "initial_us": 900000000,
+          "ceiling_us": 2700000000
+        },
+        "stages": {
+          "prepare": {
+            "floor_us": 100000,
+            "initial_us": 30000000,
+            "ceiling_us": 120000000
+          },
+          "boot": {
+            "floor_us": 1000000,
+            "initial_us": 900000000,
+            "ceiling_us": 1800000000
+          },
+          "cleanup": {
+            "floor_us": 100000,
+            "initial_us": 30000000,
+            "ceiling_us": 120000000
+          }
+        }
+      },
+      "resources": {
+        "cpu_millis": 4000,
+        "cpu_ceiling_millis": 4000,
+        "memory_bytes": 5368709120,
+        "disk_bytes": 21474836480,
+        "locks": [],
+        "ports": 0,
+        "loop_devices": 0
+      },
+      "prepare": [
+        {
+          "name": "kernel",
+          "node": "rach2/kernel",
+          "per_architecture": true
+        },
+        {
+          "name": "desktops-image",
+          "node": "images/desktops-test.disk",
+          "per_architecture": true
+        },
+        {
+          "name": "demo-password",
+          "node": "tests/cases/credentials/rach2_demo_password",
+          "per_architecture": false
+        },
+        {
+          "name": "desktops-probe",
+          "node": "tests/graphics/desktops.py",
+          "per_architecture": false
+        },
+        {
+          "name": "desktops_scenario",
+          "node": "tests/cases/machine/desktops_scenario",
+          "per_architecture": false
+        }
+      ],
+      "timing": [],
+      "native": {
+        "plan": "none",
+        "class": "QEMU",
+        "reason": "the case reads QEMU's virtio-gpu display through QMP"
+      }
+    }
+  ]
+}

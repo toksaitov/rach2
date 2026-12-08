@@ -2239,6 +2239,65 @@ build/tests/graphics/desktop.py: tests/graphics/desktop.py
 	@mkdir -p $(@D)
 	cp $< $@
 
+# `tests/run desktops`: each desktop of vendor/gnu/desktops, today Xfce on
+# labwc, Sway and the Weston kiosk, started by the supervisor on virtio-gpu
+# with GL on llvmpipe: its window read through QMP's screen dump, foot
+# started from its menu, ScreenCast through the portal and PipeWire where it
+# offers it, one session bus for the session's services and programs, and its
+# end by SIGUSR2 and by its own logout; and the same desktops named by the
+# source, the root and desktopctl list, as the cases of
+# tests/cases/machine.desktops.json.
+# `tests/run camera`: the emulated USB camera of tests/fixtures/uvcredir behind
+# qemu-xhci and the kernel's test device read through V4L2: their frames
+# counted without a gap, a bad frame discarded, WirePlumber's video source,
+# and the camera unplugged under a mapped buffer, an exported DMA-BUF and a
+# waiting control request, as the cases of tests/cases/machine.camera.json.
+# Both boot a copy of the GNU root on a disk of their own.
+DESKTOPS_TEST_DISK = $(IMAGES_DIR)/desktops-test.disk
+CAMERA_TEST_DISK = $(IMAGES_DIR)/camera-test.disk
+$(DESKTOPS_TEST_DISK) $(CAMERA_TEST_DISK): $(OS_REAL_GNU_EXT2) $(MKMBR)
+	@mkdir -p $(@D)
+	rm -f $@ $@.tmp
+	mib=$$(($$(wc -c < $<) / 1048576)) && \
+	dd if=/dev/zero of=$@.tmp bs=1048576 count=0 seek=$$((mib + 2)) 2>/dev/null && \
+	dd if=$< of=$@.tmp bs=1048576 seek=1 conv=notrunc,sparse 2>/dev/null && \
+	$(MKMBR) --lba $@.tmp 2048:$$((mib * 2048)):83 > /dev/null
+	mv $@.tmp $@
+
+# `tests/run zoom`: Debian's Zoom, unchanged, started from its desktop entry in
+# the Xfce session with HD Audio and the kernel's test camera: its window, its
+# PulseAudio client, its connections on the session and system buses, its
+# settings opened from its sign-in window and kept across a second session,
+# and no fault of its processes, as the cases of tests/cases/machine.zoom.json.
+# Its root has every package of the apps layer (mk/gnu-desktops.mk), with the
+# desktops closure that has their Debian lists where that is a closure of its
+# own.
+ZOOM_TEST_EXT2 = $(IMAGES_DIR)/zoom-test.ext2
+ZOOM_TEST_DISK = $(IMAGES_DIR)/zoom-test.disk
+$(ZOOM_TEST_EXT2): $(GNU_IMAGE_DEPS) $(GNU_ROOT_MANIFEST_DEPS) $(GNU_APPS_ALL_STAMPS) $(GNU_DESKTOPS_ALL_STAMP) \
+                   | $(GNU_IMAGE_ORDER)
+	RACH2_ARCH=$(ARCH) $(GNU_DESKTOP_ENV) GNU_APPS="$(GNU_APPS_ALL)" \
+	    GNU_DESKTOPS=$(if $(GNU_DESKTOPS_ALL_STAMP),desktops-all,$(GNU_DESKTOPS_ON)) GNU_I386=$(GNU_I386_ON) \
+	    sh tools/image/mkext2.sh --overlay vendor/gnu/install_root.sh krffs/manifests/os-real-gnu.manifest $@ 16384
+$(ZOOM_TEST_DISK): $(ZOOM_TEST_EXT2) $(MKMBR)
+	@mkdir -p $(@D)
+	rm -f $@ $@.tmp
+	mib=$$(($$(wc -c < $<) / 1048576)) && \
+	dd if=/dev/zero of=$@.tmp bs=1048576 count=0 seek=$$((mib + 2)) 2>/dev/null && \
+	dd if=$< of=$@.tmp bs=1048576 seek=1 conv=notrunc,sparse 2>/dev/null && \
+	$(MKMBR) --lba $@.tmp 2048:$$((mib * 2048)):83 > /dev/null
+	mv $@.tmp $@
+
+build/tests/graphics/desktops.py: tests/graphics/desktops.py
+	@mkdir -p $(@D)
+	cp $< $@
+build/tests/graphics/camera.py: tests/graphics/camera.py
+	@mkdir -p $(@D)
+	cp $< $@
+build/tests/graphics/zoom.py: tests/graphics/zoom.py
+	@mkdir -p $(@D)
+	cp $< $@
+
 # `tests/run webgpu`: Chromium adapter answers on Venus, compared with Debian.
 
 # `tests/run browser`: HTTPS pages, browser sandbox diagnostics, WebGPU,
