@@ -65,7 +65,7 @@
           "step_id": "session",
           "stage": "execute",
           "machine": "obs",
-          "does": "keep the desktop user's portal-wlr and OBS configuration aside, write the case's, build the pattern client, start the xfce session by desktopctl switch and read its output's size"
+          "does": "keep the desktop user's portal-wlr and OBS configuration aside, write the case's, build the pattern client, start the xfce session through the supervisor and read its output's size"
         },
         {
           "step_id": "menu",
@@ -341,7 +341,7 @@
           "step_id": "session",
           "stage": "execute",
           "machine": "obs",
-          "does": "keep the desktop user's portal-wlr and OBS configuration aside, write the case's, build the pattern client, start the sway session by desktopctl switch and read its output's size"
+          "does": "keep the desktop user's portal-wlr and OBS configuration aside, write the case's, build the pattern client, start the sway session through the supervisor and read its output's size"
         },
         {
           "step_id": "menu",
