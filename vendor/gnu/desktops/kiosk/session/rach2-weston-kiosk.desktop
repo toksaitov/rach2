@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Weston kiosk
+Comment=One program at a time over the whole screen, in Weston's kiosk-shell
+Exec=/usr/libexec/rach2-weston
+TryExec=/usr/libexec/rach2-weston
+DesktopNames=Weston
