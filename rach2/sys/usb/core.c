@@ -28,6 +28,7 @@
 #include "../klog.h"
 #include "../lib/kstring.h"
 #include "../lib/kirq.h"
+#include "../lib/kerrno.h"
 #include "../mm/kheap.h"
 #include "../mm/paging.h"
 #include "hid.h"
@@ -1835,6 +1836,7 @@ static void open_hid_step(struct usb_device_state *d)
     const struct usb_interface_info *info = &d->hid->info[d->hid_if];
     struct usb_endpoint endpoint;
 
+    k_memset(&endpoint, 0, sizeof(endpoint));
     endpoint.number = info->ep_number;
     endpoint.direction = USB_DIR_IN;
     endpoint.type = USB_EP_INTERRUPT;
@@ -2163,6 +2165,7 @@ static void step_device(struct usb_device_state *d)
         {
             struct usb_endpoint endpoint;
 
+            k_memset(&endpoint, 0, sizeof(endpoint));
             endpoint.number = d->interface.ep_number;
             endpoint.direction = USB_DIR_IN;
             endpoint.type =
@@ -2195,6 +2198,7 @@ static void step_device(struct usb_device_state *d)
         if (d->interface.kind == USB_KIND_STORAGE) {
             struct usb_endpoint endpoint;
 
+            k_memset(&endpoint, 0, sizeof(endpoint));
             endpoint.number = d->interface.ep_out_number;
             endpoint.direction = USB_DIR_OUT;
             endpoint.type = USB_EP_BULK;
@@ -2711,6 +2715,53 @@ int usb_core_endpoint_quiesce(struct xhci_ctrl *hc, int device, int endpoint)
 int usb_core_clear_halt(struct xhci_ctrl *hc, int device, int endpoint)
 {
     return usb_core_endpoint_quiesce(hc, device, endpoint);
+}
+
+/** Send a control request for a class driver and sleep until it ends, as
+ * `core.h` describes it. A stub until the class drivers' calls are written:
+ * it sends nothing and returns -ENOSYS. */
+int usb_core_control_wait(struct usb_function *function, const uint8_t *setup, uint8_t *buffer,
+                          uint32_t length)
+{
+    (void)function;
+    (void)setup;
+    (void)buffer;
+    (void)length;
+    return -ENOSYS;
+}
+
+/** Change an interface's alternate setting for a class driver, as
+ * `core.h` describes it. A stub: it changes nothing and returns -ENOSYS. */
+int usb_core_set_interface_wait(struct usb_function *function, int interface, int alternate,
+                                int *handles)
+{
+    (void)function;
+    (void)interface;
+    (void)alternate;
+    (void)handles;
+    return -ENOSYS;
+}
+
+/** Queue a bulk or interrupt transfer for a class driver, as `core.h`
+ * describes it. A stub: it queues nothing and returns -ENOSYS. */
+int usb_core_submit(struct usb_function *function, int endpoint,
+                    const struct usb_transfer *transfer)
+{
+    (void)function;
+    (void)endpoint;
+    (void)transfer;
+    return -ENOSYS;
+}
+
+/** Queue an isochronous transfer for a class driver, as `core.h`
+ * describes it. A stub: it queues nothing and returns -ENOSYS. */
+int usb_core_iso_submit(struct usb_function *function, int endpoint,
+                        const struct usb_iso_transfer *transfer)
+{
+    (void)function;
+    (void)endpoint;
+    (void)transfer;
+    return -ENOSYS;
 }
 
 /** Whether the device `d` is being enumerated, recovered or closed: in any

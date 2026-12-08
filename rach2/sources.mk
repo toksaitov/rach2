@@ -186,6 +186,11 @@ C_SRC_SHARED = kernel.c \
     sys/usb/hid_input.c \
     sys/usb/msc.c \
     sys/usb/hub.c \
+    sys/usb/usb_sysfs.c \
+    sys/usb/drivers.c \
+    sys/media/v4l2.c \
+    sys/media/vtest.c \
+    sys/media/uvc.c \
     sys/network/wireless/elems.c \
     sys/network/wireless/work.c \
     sys/network/wireless/scan.c \

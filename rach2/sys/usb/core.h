@@ -269,6 +269,193 @@ int usb_core_count(void);
  */
 int usb_core_busy(void);
 
+/*
+ * Class drivers beyond the hub, HID and storage drivers, which the core
+ * offers each function of a configured device that those three did not take.
+ *
+ * A function is what one driver drives: one interface, or the consecutive
+ * interfaces an interface association names, as a camera's VideoControl
+ * interface and its VideoStreaming interfaces are one function. The core
+ * keeps every alternate setting of each interface, with its endpoints and
+ * its class-specific descriptors raw, and opens the endpoints of alternate
+ * setting zero before `attach`.
+ *
+ * `attach`, `completion`, `gone` and `detach` run in the pump, with
+ * interrupts off, and must not sleep. `match` returns 1 to claim the
+ * function and 0 to pass it by; `attach` returns 0, or -errno, after which
+ * the driver is called no more for that function. The core routes every
+ * completion on an endpoint the function opened, endpoint zero's requests of
+ * its own among them, to the driver's `completion`.
+ *
+ * Removal runs in this order, in the pump: the core marks the function
+ * gone, so every later call on it returns -ENODEV and every sleeper in a
+ * `_wait` call wakes with it; calls `gone`, in which the driver stops
+ * submitting and wakes its own sleepers; stops each endpoint the function
+ * opened and its requests on endpoint zero, whose transfers come back
+ * through `completion` with `USB_XFER_FAILED`, and, if a stop fails,
+ * disables the device's slot, which retires every transfer the controller
+ * holds; and after the last retirement calls `detach`, once. The function's
+ * record and the driver's transfer storage stay valid until `detach`; what
+ * may sleep in the driver's cleanup runs later, in process context, when
+ * the driver's last reference goes.
+ */
+
+/* The longest data stage of a control request a class driver sends: one
+ * page, since the controller takes the stage as one physical piece. */
+#define USB_CONTROL_MAX 4096
+
+/** An alternate setting of an interface. */
+struct usb_altsetting {
+    int number;     /* bAlternateSetting */
+    int class_code; /* bInterfaceClass, bInterfaceSubClass, bInterfaceProtocol */
+    int subclass;
+    int protocol;
+    int endpoints;                 /* how many `endpoint` has */
+    struct usb_endpoint *endpoint; /* in descriptor order */
+    /* The descriptors after the interface descriptor, up to the next
+     * interface or association descriptor, raw and in order: the
+     * class-specific ones, and the endpoint descriptors and their
+     * companions among them. */
+    const uint8_t *extra;
+    int extra_length;
+};
+
+/** An interface of a function, with every alternate setting it has. */
+struct usb_function_interface {
+    int number;   /* bInterfaceNumber */
+    int current;  /* the setting in use, an index into `setting`: 0 at attach */
+    int settings; /* how many `setting` has, at least one */
+    struct usb_altsetting *setting;
+};
+
+struct usb_class_driver;
+
+/** One function of a configured device, the core's record, which a class
+ *  driver reads and does not change but for `priv`. */
+struct usb_function {
+    struct xhci_ctrl *hc;
+    int device;                        /* the device handle */
+    int index;                         /* the device's entry in the core's table */
+    int speed;                         /* one of the `USB_SPEED_` values */
+    uint16_t vendor, product, release; /* idVendor, idProduct, bcdDevice */
+    int config;                        /* bConfigurationValue */
+    /* The association's bFunctionClass, bFunctionSubClass and
+     * bFunctionProtocol, or the single interface's class, subclass and
+     * protocol. */
+    int class_code;
+    int subclass;
+    int protocol;
+    int interfaces; /* how many `interface` has: the association's count, or one */
+    struct usb_function_interface *interface; /* in bInterfaceNumber order */
+    const struct usb_class_driver *driver;    /* the driver attached, or NULL */
+    void *priv;                               /* the driver's own, set in `attach` */
+    int gone;                                 /* set at the first step of removal */
+};
+
+/** A class driver: its name, which is the `driver` of its interfaces in
+ *  sysfs, and its calls, as the comment above describes them. */
+struct usb_class_driver {
+    const char *name;
+    int (*match)(const struct usb_function *function);
+    int (*attach)(struct usb_function *function);
+    void (*completion)(struct usb_function *function, const struct usb_completion *done);
+    void (*gone)(struct usb_function *function);
+    void (*detach)(struct usb_function *function);
+};
+
+/** The class drivers, in the order the core offers them a function, ended
+ * by NULL (`drivers.c`, which no host test compiles, so that one that
+ * compiles the core gives its own). */
+extern const struct usb_class_driver *const usb_class_drivers[];
+
+/**
+ * Send a control request on the function's device and sleep until it ends.
+ *
+ * Process context only, since it sleeps. `setup` is the eight bytes of the
+ * setup packet, whose `wLength` is `length`, at most `USB_CONTROL_MAX`; an
+ * IN request's data is copied to `buffer` and an OUT request's taken from
+ * it, so `buffer` may be any kernel memory. The request is an object of its
+ * own, holding its buffer and a reference to the function, which the pump
+ * holds while the controller has it and the caller while it sleeps; it is
+ * freed when both have let it go, so a request retired after its caller
+ * woke still has its buffer.
+ *
+ * Returns the bytes of the data stage moved, or -ENODEV when the function
+ * is gone or goes while the request waits, -EPIPE when the device stalled
+ * it, -ETIMEDOUT when it did not end in five seconds, -EINVAL for a length
+ * past the limit, -ENOMEM, or -EIO for any other failure.
+ */
+int usb_core_control_wait(struct usb_function *function, const uint8_t *setup, uint8_t *buffer,
+                          uint32_t length);
+
+/**
+ * Put interface `interface`, a bInterfaceNumber of the function, on its
+ * alternate setting `alternate`, a bAlternateSetting, and sleep until done.
+ *
+ * Process context only. In Linux's order (`usb_set_interface`): new
+ * submissions on the interface are refused and the old setting's transfers
+ * cancelled or drained; the controller reserves the new setting's endpoints
+ * and bandwidth with one Configure Endpoint that drops the old contexts and
+ * adds the new (`xhci_endpoints_reconfigure`); SET_INTERFACE is sent only
+ * once that succeeded. On the controller's refusal, or SET_INTERFACE's
+ * failure, the old contexts are restored and the device is as it was, the
+ * old setting able to stream again; a device whose old contexts cannot be
+ * restored is given up (`usb_core_device_drop`) and the call returns
+ * -ENODEV.
+ *
+ * On success `handles` receives the new setting's endpoint handles, one for
+ * each of its endpoints in descriptor order, and the interface's `current`
+ * names it. Returns 0, or -EINVAL for an interface or setting the function
+ * does not have, -ENOSPC when the controller refused the bandwidth or its
+ * resources, -ENODEV when the function is gone, or the errors of
+ * `usb_core_control_wait` from SET_INTERFACE.
+ */
+int usb_core_set_interface_wait(struct usb_function *function, int interface, int alternate,
+                                int *handles);
+
+/**
+ * Queue a bulk or interrupt transfer on endpoint handle `endpoint`, one of
+ * the function's current settings', from the pump or from process context.
+ * Its end comes to the driver's `completion`. Returns 0 when queued, or
+ * -ENODEV when the function is gone, -EINVAL for an endpoint that is not
+ * the function's or not open, -EBUSY when the endpoint has every record in
+ * use or its interface is changing setting, or -EIO when the controller
+ * would not take it.
+ */
+int usb_core_submit(struct usb_function *function, int endpoint,
+                    const struct usb_transfer *transfer);
+
+/**
+ * Queue an isochronous transfer on endpoint handle `endpoint`, as
+ * `usb_core_submit` queues another kind, through `xhci_iso_submit`. Its end
+ * comes to the driver's `completion` with `iso` set. Returns as
+ * `usb_core_submit` does.
+ */
+int usb_core_iso_submit(struct usb_function *function, int endpoint,
+                        const struct usb_iso_transfer *transfer);
+
+/*
+ * The USB devices and interfaces in sysfs (`usb_sysfs.c`): every device's
+ * directory in /sys/devices/usb and its link in /sys/bus/usb/devices, with
+ * `idVendor`, `idProduct`, `serial`, `manufacturer`, `product`, `busnum`,
+ * `devnum` and `speed`, and each interface's, with `bInterfaceClass`,
+ * `bInterfaceSubClass`, `bInterfaceProtocol` and `driver`, and their
+ * uevents. The core calls the first two from the pump.
+ */
+
+/** Publish the device at table entry `index`, which has just started
+ * running, and its interfaces, with their add uevents. */
+void usb_sysfs_device_add(int index);
+
+/** Withdraw the device at table entry `index` and its interfaces, with
+ * their remove uevents, before its entry is freed. */
+void usb_sysfs_device_remove(int index);
+
+/** The sysfs handle of the directory of interface `ifnum` of the device at
+ * table entry `index`, the parent of a class driver's device below it, as a
+ * camera's video device; -errno when there is none. */
+int usb_sysfs_interface(int index, int ifnum);
+
 /* A running device as /sys/bus/usb/devices names it: its bus, the number
  * of its controller from 1; its ports from the root port down, each from 1,
  * `depth` of them; the controller's slot, which is its device number; its
