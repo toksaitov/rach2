@@ -1,0 +1,23 @@
+# Xfce's Wayland session, panel, file manager and applications.
+foot
+labwc
+libxfce4ui-utils
+mousepad
+ristretto
+thunar
+xfce4-appfinder
+xfce4-notifyd
+xfce4-panel
+xfce4-pulseaudio-plugin
+xfce4-screenshooter
+xfce4-session
+xfce4-settings
+xfce4-terminal
+xfce4-whiskermenu-plugin
+xfconf
+xfdesktop4
+# Portal backends and the interactive output chooser.
+slurp
+xdg-desktop-portal-gtk
+xdg-desktop-portal-wlr
+xwayland
