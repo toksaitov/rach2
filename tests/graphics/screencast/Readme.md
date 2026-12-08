@@ -38,9 +38,9 @@ The client prints `pattern: drawing WxH window|fullscreen` with the first frame 
     consumer: format: FORMAT WxH modifier 0xMOD [unfixed of N] | none
     consumer: buffers: dmabuf | memory
     consumer: frame I: type TYPE, step S | none, votes V, others O
-    consumer: result: pass|fail: frames N, advancing A, TYPE COUNT..., negotiations N
+    consumer: result: pass|fail: frames N, advancing A, TYPE COUNT..., negotiations N, seconds S, rate R
 
-TYPE is the buffer's `spa_data.type` as PipeWire delivered it: `MemPtr`, `MemFd` or `DmaBuf`. VOTES counts the samples that read as the step, and OTHERS those that read as another step, which a torn frame has. A frame advances when its step was read and is later than the last frame's. The result passes when FRAMES frames came and every one advanced; the status is 0 then and 1 otherwise. A format line is printed when the format changes; the negotiations count every format the stream was given, so a producer and a consumer that never agree show as a count that grows with no frame. `run.sh` ends with
+TYPE is the buffer's `spa_data.type` as PipeWire delivered it: `MemPtr`, `MemFd` or `DmaBuf`. S is the monotonic time from the first frame to the last, and R the frames after the first divided by S, the rate at which frames reached the consumer. VOTES counts the samples that read as the step, and OTHERS those that read as another step, which a torn frame has. A frame advances when its step was read and is later than the last frame's. The result passes when FRAMES frames came and every one advanced; the status is 0 then and 1 otherwise. A format line is printed when the format changes; the negotiations count every format the stream was given, so a producer and a consumer that never agree show as a count that grows with no frame. `run.sh` ends with
 
     screencast: result: pass|fail: consumer TYPES, portal-wlr TYPES
 
