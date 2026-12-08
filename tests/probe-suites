@@ -68,6 +68,7 @@ watchdogprobe watchdog
 pstoreprobe watchdog
 udmabufprobe dmabuf
 fenceprobe dmabuf
+v4l2probe dmabuf
 drmfuzz dmabuf
 vgpuprobe vgpu
 vgshmprobe bed-shm
