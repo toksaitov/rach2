@@ -1158,8 +1158,10 @@ class Meeting(Case):
             before = now
 
     def answer(self, dialog):
-        """Click the button of `dialog`."""
+        """Click the button of `dialog`, and say where and when."""
         self.answered.append(dialog.name())
+        say("zoom: click: %s at %d,%d at %s" % (dialog.name(), dialog.button[0],
+                                                dialog.button[1], time.strftime("%H:%M:%S")))
         self.desk.click(dialog.button[0], dialog.button[1],
                         (dialog.image.width, dialog.image.height))
 
