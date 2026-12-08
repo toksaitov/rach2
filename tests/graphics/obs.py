@@ -63,6 +63,11 @@ SCREENCAST = WORK / "screencast"
 PORT = 4455
 VERSION = "30.2.3"
 APP_IDS = ("com.obsproject.Studio", "obs")
+
+# The captures in a row, each half a second after the last, that must be the
+# same before the screen counts as settled.
+SETTLE_CAPTURES = 4
+
 # The ids of OBS's PipeWire screen source, the newer first.
 SCREEN_KINDS = ("pipewire-screen-capture-source", "pipewire-desktop-capture-source")
 
@@ -788,30 +793,43 @@ class Run:
         return "%s generation %s, compositor %d on %s, output %dx%d" % (
             self.name, gen, pid, self.state["wayland"], self.size[0], self.size[1])
 
+    def settle(self):
+        """Capture the output until SETTLE_CAPTURES captures in a row, each
+        half a second after the last, are the same, and give their digest."""
+        settled, same = None, 0
+        while same < SETTLE_CAPTURES - 1:
+            pause(0.5)
+            digest = screen_digest(self.state["wayland"])
+            same = same + 1 if digest == settled else 0
+            settled = digest
+        return settled
+
     def row_menu(self):
         """Have the scenario start OBS from the session's menu, wait for its
         window and name the processes that started it. The scenario presses
-        the menu's key once the screen has settled, two captures half a
-        second apart the same, since a desktop still drawing its panel would
-        take the key for nothing; and types OBS's name once the screen has
-        changed from what settled, which is the menu."""
+        the menu's key once the screen has settled, since a desktop still
+        drawing its panel would take the key for nothing, and types OBS's
+        name once the screen has changed from what settled and settled
+        again, the menu drawn whole with its search field. While OBS has not
+        started, each new process of the desktop user's is reported."""
         before = {p["pid"] for p in procs()}
-        settled = None
-        while True:
-            digest = screen_digest(self.state["wayland"])
-            if digest == settled:
-                break
-            settled = digest
-            pause(0.5)
+        settled = self.settle()
         say("obs: ready: menu")
         while screen_digest(self.state["wayland"]) == settled:
             pause(0.2)
+        self.settle()
         say("obs: ready: type")
+        reported = set()
         while True:
-            found = [p for p in procs() if p["uid"] == UID and p["comm"] == "obs" and
-                     p["pid"] not in before and p["state"] != "Z"]
+            mine = [p for p in procs() if p["uid"] == UID and p["pid"] not in before and
+                    p["state"] != "Z"]
+            found = [p for p in mine if p["comm"] == "obs"]
             if found:
                 break
+            for p in mine:
+                if p["pid"] not in reported:
+                    say("obs: started: %d %s" % (p["pid"], " ".join(p["argv"])[:200] or p["comm"]))
+                    reported.add(p["pid"])
             pause(0.2)
         self.obs = min(found, key=lambda p: p["pid"])["pid"]
         app_id, title = toplevel(self.state["wayland"], self.obs)
