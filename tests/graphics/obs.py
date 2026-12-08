@@ -168,6 +168,34 @@ def desktopctl(*words):
     return run.stdout
 
 
+def current():
+    """Give the supervisor's state, the fields of /run/rach2-desktop/current,
+    or an empty dictionary before the supervisor has written it."""
+    try:
+        text = Path("/run/rach2-desktop/current").read_text()
+    except OSError:
+        return {}
+    return dict(line.partition(" ")[::2] for line in text.splitlines())
+
+
+def session_start(name):
+    """Have the supervisor run session `name` and give its generation. The
+    control socket exists once the supervisor has written its state; a boot
+    that starts `name` by default has it starting or serving already, and
+    any other state gets `choose` and `start`, which leave the saved choice
+    as it was."""
+    while not current():
+        pause(0.2)
+    state = current()
+    if state.get("session") == name and state.get("state") in ("starting", "serving"):
+        return state["generation"]
+    desktopctl("choose", name)
+    gen = re.search(r"^accepted (\d+)$", desktopctl("start"), re.M)
+    if not gen:
+        raise Failed("desktopctl start of %s gave no generation" % name)
+    return gen.group(1)
+
+
 def socket_of(pid):
     """Give the name of the Wayland socket in the runtime directory whose
     server is `pid`."""
@@ -691,17 +719,15 @@ class Run:
         RECORDINGS.mkdir(mode=0o755)
         os.chown(RECORDINGS, UID, UID)
         self.pattern = build_pattern()
-        gen = re.search(r"^accepted (\d+)$", desktopctl("switch", self.name), re.M)
-        if not gen:
-            raise Failed("desktopctl switch %s gave no generation" % self.name)
-        serving = re.search(r"^serving (\S+) (\d+)$", desktopctl("wait", gen.group(1)), re.M)
+        gen = session_start(self.name)
+        serving = re.search(r"^serving (\S+) (\d+)$", desktopctl("wait", gen), re.M)
         if not serving or serving.group(1) != self.name:
-            raise Failed("generation %s does not serve %s" % (gen.group(1), self.name))
+            raise Failed("generation %s does not serve %s" % (gen, self.name))
         pid = int(serving.group(2))
         self.state = {"wayland": socket_of(pid), "bus": bus_of(pid)}
         self.size = output_size(self.state["wayland"])
         return "%s generation %s, compositor %d on %s, output %dx%d" % (
-            self.name, gen.group(1), pid, self.state["wayland"], self.size[0], self.size[1])
+            self.name, gen, pid, self.state["wayland"], self.size[0], self.size[1])
 
     def row_menu(self):
         """Have the scenario start OBS from the session's menu, wait for its
