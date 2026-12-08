@@ -60,10 +60,13 @@ struct v4l2_dev_ops {
 
 /**
  * Make a video device with the lowest free minor. kvideod, woken, then
- * makes its node in /dev and its sysfs entry below `parent`, a sysfs
- * directory handle (the USB interface's, or the platform's for the test
- * device), or below /sys/devices/virtual when that is 0 or gone, and sends
- * its add uevent.
+ * makes its node in /dev and its sysfs entry below the directory
+ * `parent(key)` returns (the USB interface's, or the platform's for the
+ * test device), or below /sys/devices/virtual when `parent` is NULL or
+ * returns 0 or less, and sends its add uevent. kvideod calls `parent`
+ * under the big lock when it publishes the device, not at registration,
+ * since a USB device present at boot is attached before kinputd has shown
+ * it in /sys.
  *
  * `name` is the card's, as QUERYCAP and the `name` attribute give it, and
  * `bus_info` QUERYCAP's; both are copied. Does not sleep, so a driver may
@@ -72,7 +75,7 @@ struct v4l2_dev_ops {
  * free.
  */
 struct v4l2_dev *v4l2_register(const struct v4l2_dev_ops *ops, void *priv, const char *name,
-                               const char *bus_info, int parent);
+                               const char *bus_info, int (*parent)(int key), int key);
 
 /** A buffer the driver fills: its index in the queue, its kernel address
  *  and its capacity in bytes. */

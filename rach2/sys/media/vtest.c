@@ -351,6 +351,14 @@ static void vtest_main(void)
  * Plugging, and /sys/devices/platform/vtest.0
  */
 
+/** The video node's sysfs parent, /sys/devices/platform/vtest.0, for
+ * kvideod (`v4l2_register`); `key` is unused. */
+static int vt_parent(int key)
+{
+    (void)key;
+    return vt.dir;
+}
+
 /** Plug the device in: a new video device. 0, or -ENOMEM. */
 static int vt_plug(void)
 {
@@ -361,7 +369,7 @@ static int vt_plug(void)
         return 0;
     }
     vt.brightness = 128;
-    dev = v4l2_register(&vt_ops, NULL, "vtest", "platform:vtest", vt.dir);
+    dev = v4l2_register(&vt_ops, NULL, "vtest", "platform:vtest", vt_parent, 0);
     if (!dev) {
         return -ENOMEM;
     }

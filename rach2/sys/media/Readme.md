@@ -10,7 +10,7 @@ A USB camera is [uvc(4)](../../../man/man4/uvc.4): its formats, its controls, it
 
 A driver feeds the core through `v4l2.h`:
 
-* `v4l2_register(ops, priv, name, bus_info, parent)` makes a device with the lowest free minor and one reference, the driver's. `parent` is the sysfs directory the node goes below, a USB interface's or a platform device's. It does not sleep, so a USB driver calls it from the pump.
+* `v4l2_register(ops, priv, name, bus_info, parent, key)` makes a device with the lowest free minor and one reference, the driver's. `parent(key)` returns the sysfs directory the node goes below, a USB interface's or a platform device's; kvideod calls it when it publishes the node, not at registration, since a USB device present at boot is attached before kinputd shows it in `/sys`, once the class drivers have waited a second for it. It does not sleep, so a USB driver calls it from the pump.
 * `struct v4l2_dev_ops` are the questions only the driver answers: `querycap`, `enum_fmt`, `try_fmt`, `s_fmt`, `enum_framesizes`, `enum_frameintervals`, `g_parm`, `s_parm`, `queryctrl`, `g_ctrl`, `s_ctrl`, `stream_on` and `stream_off`. Each is called in process context, one at a time for a device, and never after `v4l2_disconnect`.
 * `v4l2_buffer_next(dev)` takes the oldest queued buffer, with its kernel address and its capacity, or NULL; `v4l2_buffer_done(dev, kbuf, bytesused, sequence, timestamp_ns, error)` hands it to the program. Both may be called with interrupts off. A driver with a frame and no buffer drops the frame and still advances its sequence.
 * `v4l2_disconnect(dev)` marks the device gone, and `v4l2_put(dev)` drops the driver's reference.
