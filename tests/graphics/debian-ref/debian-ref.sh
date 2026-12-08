@@ -6,7 +6,7 @@
 #   debian-ref.sh fetch
 #   debian-ref.sh prepare [-n]
 #   debian-ref.sh run [-p PROFILE] [-c CPUS] [-m MIB] [-g CLASS] [-d] [-l]
-#                     [-r RECORD] [-i FILE]... [-o FILE]... COMMAND
+#                     [-r RECORD] [-u SOCKET] [-i FILE]... [-o FILE]... COMMAND
 #
 # `fetch` downloads the pinned cloud image that `image` names and checks its
 # size and SHA-512. `prepare` makes the prepared image, an overlay of it:
@@ -28,6 +28,9 @@
 # error: the profile, firmware, accelerator, processor, CPUs, memory, QEMU's
 # version, the image, the claim it ran in and the guest's environment. It
 # exits with COMMAND's status, or 1 when a file of -o cannot be copied.
+# With -u the guest has a qemu-xhci controller with a usb-redir device on
+# it, connected to the usbredir server listening on the Unix socket SOCKET,
+# such as tests/fixtures/uvcredir's camera.
 #
 # On a machine with an installed site policy, /etc/rach2/etude-site or the
 # file ETUDE_SITE names, `run` runs as one claim of the site's ledger through
@@ -255,8 +258,9 @@ admitted()
 run()
 {
     profile=std-vga cpus=8 mib=8192 class=performance done=0 light=0 record='' ins='' outs=''
+    usbredir=''
     site=${ETUDE_SITE:-/etc/rach2/etude-site}
-    while getopts p:c:m:g:dlr:i:o: o; do
+    while getopts p:c:m:g:dlr:u:i:o: o; do
         case $o in
             p) profile=$OPTARG ;;
             c) cpus=$OPTARG ;;
@@ -265,6 +269,10 @@ run()
             d) done=1 ;;
             l) light=1 ;;
             r) record=$OPTARG ;;
+            u)
+                [ -S "$OPTARG" ] || die "run: no socket $OPTARG"
+                usbredir=$OPTARG
+                ;;
             i)
                 [ -f "$OPTARG" ] || die "run: no file $OPTARG"
                 ins="$ins $OPTARG"
@@ -294,6 +302,8 @@ run()
     qemu-img create -q -f qcow2 -F qcow2 -b "$prepared" "$work/run.qcow2"
     port=$(free_port)
     machine "$profile" "$cpus" "$mib" "$work/run.qcow2"
+    [ -z "$usbredir" ] || words="$words -device qemu-xhci,id=redirxhci
+        -chardev socket,id=usbredir,path=$usbredir -device usb-redir,chardev=usbredir,bus=redirxhci.0"
     # shellcheck disable=SC2086 # words
     qemu-system-x86_64 $words -serial file:"$work/console.log" -monitor none &
     qemu=$!
@@ -362,7 +372,7 @@ case ${1:-} in
     prepare) shift; prepare "$@" ;;
     run) shift; run "$@" ;;
     *)
-        echo "usage: debian-ref.sh fetch | prepare [-n] | run [-p PROFILE] [-c CPUS] [-m MIB] [-g CLASS] [-d] [-l] [-r RECORD] [-i FILE]... [-o FILE]... COMMAND" >&2
+        echo "usage: debian-ref.sh fetch | prepare [-n] | run [-p PROFILE] [-c CPUS] [-m MIB] [-g CLASS] [-d] [-l] [-r RECORD] [-u SOCKET] [-i FILE]... [-o FILE]... COMMAND" >&2
         exit 2
         ;;
 esac
