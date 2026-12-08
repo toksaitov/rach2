@@ -136,8 +136,15 @@
 #define XHCI_EP_RING_TRBS 256
 
 /* Completions waiting to be reported. A transfer's end is found by the drain
- * of the event ring, so what it ended as is kept until `xhci_poll` takes it. */
-#define XHCI_COMPLETIONS 8
+ * of the event ring, so what it ended as is kept until `xhci_poll` takes it.
+ * One event, or a stop, may end every isochronous transfer of an endpoint at
+ * once; what does not fit waits on a list (`completion_post`). */
+#define XHCI_COMPLETIONS   32
+/* The pages of an isochronous endpoint's ring, linked in a loop: room for
+ * every block its USB_ISO_IN_FLIGHT records hold, 8 of XHCI_TD_TRBS, so a
+ * submission waits on a record and never on the ring. Any other ring is one
+ * page. */
+#define XHCI_ISO_RING_SEGS 5
 
 /* The endpoints a transfer record is kept for: all of them. */
 #define XHCI_TD_DCI     XHCI_MAX_DCI
@@ -190,6 +197,49 @@ struct xhci_td {
     uint32_t idx[XHCI_TD_TRBS]; /* each block's ring index */
     uint32_t len[XHCI_TD_TRBS]; /* each block's bytes */
     struct xhci_bounce *bounce; /* NULL until a piece first needs a page */
+    /* An isochronous transfer's own structure, NULL for any other. Its
+     * blocks are its packets' pieces, `pkt` saying whose; `done` has a bit
+     * for each packet whose outcome is in, and `order` is the endpoint's
+     * count of submissions when it was given, which orders the records on
+     * the ring. */
+    const struct usb_iso_transfer *iso;
+    uint8_t pkt[XHCI_TD_TRBS];
+    uint32_t done;
+    uint32_t order;
+};
+
+/* The pages of an isochronous endpoint's ring after its first, which is the
+ * slot's `ring`; entry 0 is not used. */
+struct xhci_ring_more {
+    uint32_t *seg[XHCI_ISO_RING_SEGS];
+    uintptr_t phys[XHCI_ISO_RING_SEGS];
+};
+
+/* What an endpoint is given apart from its context: its ring and its
+ * transfer records, held here while they are not the slot's, between a
+ * reconfiguration's command and its answer. */
+struct xhci_ep_res {
+    uint32_t *ring;
+    uintptr_t ring_phys;
+    struct xhci_ring_more *more;
+    uint32_t segs;
+    struct xhci_td *td;
+    uint32_t tds;
+};
+
+/* An endpoint's parameters that the driver keeps beside its context. */
+struct xhci_ep_kind {
+    uint32_t max_packet;
+    uint8_t iso;
+    uint8_t interval; /* the context's Interval: 2^n units of 125 us */
+    uint8_t burst;    /* the context's Max Burst Size */
+};
+
+/* A completion that found the queue full, kept in order until `xhci_poll`
+ * reaches it. */
+struct xhci_late {
+    struct xhci_late *next;
+    struct usb_completion c;
 };
 
 struct xhci_slot {
@@ -214,13 +264,25 @@ struct xhci_slot {
     uint32_t enqueue[XHCI_MAX_DCI];
     uint32_t cycle[XHCI_MAX_DCI];
     uint8_t open[XHCI_MAX_DCI];
-    /* Two transfer records per endpoint, allocated on first use. */
+    /* The transfer records of each endpoint, `tds` of them, allocated on
+     * first use. */
     struct xhci_td *td[XHCI_TD_DCI];
     /* Each endpoint's packet size, for the TD size field of its blocks. */
     uint32_t max_packet[XHCI_MAX_DCI];
     uint8_t ep_state[XHCI_MAX_DCI];  /* XHCI_EP_RUNNING, _HALTED, _STOPPED or _ERROR */
     uint8_t quiescing[XHCI_MAX_DCI]; /* the core is stopping it: nothing is submitted */
     uint32_t dropped_events;         /* transfer events that matched no transfer */
+    /* A ring of more than one page, and its page count, 0 for one; the
+     * records of each endpoint, 0 for XHCI_TD_RECORDS. */
+    struct xhci_ring_more *more[XHCI_MAX_DCI];
+    uint8_t segs[XHCI_MAX_DCI];
+    uint8_t tds[XHCI_TD_DCI];
+    /* What an isochronous endpoint needs to build its blocks, and `skip`,
+     * set by a Missed Service Error event: the transfers it skipped are
+     * found by the next event (`iso_event`). */
+    struct xhci_ep_kind kind[XHCI_MAX_DCI];
+    uint8_t skip[XHCI_MAX_DCI];
+    uint32_t order[XHCI_MAX_DCI];
 };
 
 /*
@@ -340,6 +402,28 @@ struct xhci_ctrl {
     struct usb_completion completions[XHCI_COMPLETIONS];
     uint32_t completion_head;
     uint32_t completion_tail;
+    /* The completions that found the queue full, oldest first, all newer
+     * than any in the queue; and those lost for want of memory. */
+    struct xhci_late *late_head;
+    struct xhci_late *late_tail;
+    uint32_t completions_lost;
+
+    /* Whether the controller takes a Frame ID for an isochronous TD
+     * (HCCPARAMS1.CFC); one that does not starts each as soon as it can. */
+    int cfc;
+
+    /* The Configure Endpoint of `xhci_endpoints_reconfigure` in flight: the
+     * endpoints it drops and adds, as masks of device context indices, and
+     * what each added one is given, the slot's only once the command
+     * succeeds. */
+    struct {
+        int active;
+        int device;
+        uint32_t drop;
+        uint32_t add;
+        struct xhci_ep_res res[XHCI_MAX_DCI];
+        struct xhci_ep_kind kind[XHCI_MAX_DCI];
+    } reconf;
 
     /* The contexts and the rings. The input context is one, used for one
      * command at a time, which is all this driver issues. Each device has its
@@ -426,12 +510,20 @@ const struct xhci_caps *xhci_capabilities(struct xhci_ctrl *hc)
 }
 
 static void slot_pages_free(struct xhci_ctrl *hc, struct xhci_slot *s);
-static void td_bounce_free(struct xhci_td *r);
+static void td_bounce_free(struct xhci_td *r, int count);
 static void td_unbounce(struct xhci_td *t);
 static void *dma_page(struct xhci_ctrl *hc, uintptr_t *phys);
 static void dma_page_free(struct xhci_ctrl *hc, void *page);
 static void ctrl_free_tables(struct xhci_ctrl *hc);
 static struct xhci_td *td_at(struct xhci_slot *s, uint32_t dci, uint32_t at, uint32_t *k);
+static int ring_index_of(const struct xhci_slot *s, uint32_t dci, uint64_t addr, uint32_t *at);
+static struct xhci_td *td_of_event(struct xhci_slot *s, uint32_t dci, const uint32_t *trb,
+                                   uint32_t *k);
+static void iso_event(struct xhci_ctrl *hc, int device, uint32_t dci, const uint32_t *trb);
+static void completion_post(struct xhci_ctrl *hc, const struct usb_completion *c);
+static void late_free(struct xhci_ctrl *hc);
+static void reconf_end(struct xhci_ctrl *hc, int success);
+static void iso_retire(struct xhci_ctrl *hc, int device, uint32_t dci);
 
 int xhci_dma32;
 
@@ -950,6 +1042,10 @@ static void ctrl_free_tables(struct xhci_ctrl *hc)
 {
     uint32_t i;
 
+    late_free(hc);
+    if (hc->reconf.active && hc->slots) {
+        reconf_end(hc, 0);
+    }
     if (hc->slots) {
         for (i = 0; i <= hc->nslots; i++) {
             slot_pages_free(hc, &hc->slots[i]);
@@ -1019,6 +1115,7 @@ int xhci_read_caps(struct xhci_ctrl *hc)
     hc->caps.ac64 = (int)(word & 0x1u);
     hc->dma64 = hc->caps.ac64 && !xhci_dma32;
     hc->caps.context_size = (word & 0x4u) ? 64u : 32u;
+    hc->cfc = (int)((word >> 11) & 0x1u);
     hc->caps.xecp = ((word >> 16) & 0xFFFFu) * 4u;
 
     hc->caps.dboff = r32(hc, XHCI_DBOFF) & ~0x3u;
@@ -1243,6 +1340,7 @@ static int past(struct xhci_ctrl *hc, uint32_t deadline)
 #define TRB_TYPE_SETUP          2
 #define TRB_TYPE_DATA           3
 #define TRB_TYPE_STATUS         4
+#define TRB_TYPE_ISOCH          5
 #define TRB_TYPE_ENABLE_SLOT    9
 #define TRB_TYPE_DISABLE_SLOT   10
 #define TRB_TYPE_ADDRESS_DEVICE 11
@@ -1261,6 +1359,15 @@ static int past(struct xhci_ctrl *hc, uint32_t deadline)
 #define TRB_TRT_NO_DATA   0u
 #define TRB_TRT_OUT       (2u << 16)
 #define TRB_TRT_IN        (3u << 16)
+/* An Isoch block's fields in its last word (xHCI 1.2, 6.4.1.3): the bursts
+ * of its TD less one, the packets of the last burst less one, the frame it
+ * goes out in, or Start Isoch ASAP in place of a frame; and Block Event
+ * Interrupt, which posts the block's event without an interrupt. */
+#define TRB_TBC_SHIFT     7
+#define TRB_TLBPC_SHIFT   16
+#define TRB_FRAME_SHIFT   20
+#define TRB_SIA           0x80000000u
+#define TRB_BEI           0x200u
 
 /* Completion codes this driver tells apart from every other failure. */
 #define TRB_COMPLETION_SHORT         13
@@ -1273,6 +1380,12 @@ static int past(struct xhci_ctrl *hc, uint32_t deadline)
 #define TRB_COMPLETION_STOPPED       26
 #define TRB_COMPLETION_STOPPED_LEN   27
 #define TRB_COMPLETION_STOPPED_SHORT 28
+#define TRB_COMPLETION_TRB_ERROR     5
+/* An isochronous ring found empty, going OUT and IN, and an isochronous TD
+ * the controller could not run in its service interval. */
+#define TRB_COMPLETION_UNDERRUN      14
+#define TRB_COMPLETION_OVERRUN       15
+#define TRB_COMPLETION_MISSED        23
 
 static void command_abort(struct xhci_ctrl *hc);
 
@@ -1565,7 +1678,8 @@ int xhci_command_free(struct xhci_ctrl *hc)
  * unanswered abort without replacing a completed result. A port change event
  * marks the ports for `port_scan`, which reads them at the end of the drain.
  *
- * A transfer event gives its block's physical address; the block's ring
+ * An isochronous endpoint's transfer event goes to `iso_event`. Any other
+ * transfer event gives its block's physical address; the block's ring
  * index finds the transfer, and the transfer's record says what the block was
  * to move. An event for a slot not in use, or for no transfer this driver
  * has, is stale and dropped, the second counted: reporting it would let a
@@ -1621,6 +1735,9 @@ static void event_dispatch(struct xhci_ctrl *hc, const uint32_t *trb)
             klog(KLOG_DEBUG, "usb", "command: slot %d refused with code %d",
                  hc->command_result.device, (int)code);
         }
+        if (hc->reconf.active && hc->command_type == TRB_TYPE_CONFIG_EP) {
+            reconf_end(hc, hc->command_result.status == USB_XFER_OK);
+        }
         if (hc->command_type == TRB_TYPE_ENABLE_SLOT && hc->command_result.status == USB_XFER_OK &&
             hc->command_result.device > 0 && hc->command_result.device <= (int)hc->nslots &&
             hc->pending_port >= 0) {
@@ -1647,8 +1764,7 @@ static void event_dispatch(struct xhci_ctrl *hc, const uint32_t *trb)
         uint32_t residual = trb[2] & 0xFFFFFFu;
         struct xhci_slot *s;
         struct xhci_td *t;
-        uint32_t at, k, through, n;
-        uint64_t off;
+        uint32_t k, through, n;
         int last;
 
         if (device <= 0 || device > (int)hc->nslots || !hc->slots[device].used) {
@@ -1658,13 +1774,11 @@ static void event_dispatch(struct xhci_ctrl *hc, const uint32_t *trb)
         if (dci == 0 || dci >= XHCI_MAX_DCI || !s->ring[dci]) {
             return;
         }
-        off = ((uint64_t)trb[0] | ((uint64_t)trb[1] << 32)) - (uint64_t)s->ring_phys[dci];
-        if (off >= (uint64_t)XHCI_EP_RING_TRBS * TRB_WORDS * 4u) {
-            s->dropped_events++;
+        if (s->kind[dci].iso) {
+            iso_event(hc, device, dci, trb);
             return;
         }
-        at = (uint32_t)off / (TRB_WORDS * 4u);
-        t = td_at(s, dci, at, &k);
+        t = td_of_event(s, dci, trb, &k);
         if (!t) {
             s->dropped_events++;
             return;
@@ -1720,19 +1834,19 @@ static void event_dispatch(struct xhci_ctrl *hc, const uint32_t *trb)
         }
         td_unbounce(t);
         {
-            struct usb_completion *c = &hc->completions[hc->completion_head % XHCI_COMPLETIONS];
+            struct usb_completion c;
 
-            c->hc = hc;
-            c->device = device;
-            c->endpoint = (int)dci;
-            c->status = t->outcome;
-            c->code = t->code;
-            c->length = t->total;
-            c->residual = t->total > t->moved ? t->total - t->moved : 0;
-            c->generation = t->generation;
-            c->iso = 0;
+            c.hc = hc;
+            c.device = device;
+            c.endpoint = (int)dci;
+            c.status = t->outcome;
+            c.code = t->code;
+            c.length = t->total;
+            c.residual = t->total > t->moved ? t->total - t->moved : 0;
+            c.generation = t->generation;
+            c.iso = 0;
             t->delivered = 1;
-            hc->completion_head++;
+            completion_post(hc, &c);
         }
         return;
     }
@@ -1948,7 +2062,8 @@ int xhci_interrupt_take(struct xhci_ctrl *hc)
 /**
  * A block whose cycle bit matches is whole: the bit is read first and the
  * rest after it, with a barrier between. A transfer event that finds the
- * completion queue full stays on the ring, unread, for the next pass, since
+ * completion queue full, or completions waiting on the late list, stays on
+ * the ring, unread, for the next pass, since
  * dropping it would leave whoever queued that transfer waiting for an answer
  * that never comes. One drain takes at most one ring's worth.
  *
@@ -1986,7 +2101,7 @@ static int events_drain(struct xhci_ctrl *hc, int from_interrupt)
         }
         xhci_barrier();
         if (((trb[3] >> TRB_TYPE_SHIFT) & TRB_TYPE_MASK) == TRB_TYPE_TRANSFER_EVENT &&
-            hc->completion_head - hc->completion_tail >= XHCI_COMPLETIONS) {
+            (hc->late_head || hc->completion_head - hc->completion_tail >= XHCI_COMPLETIONS)) {
             break;
         }
         event_dispatch(hc, trb);
@@ -2038,6 +2153,10 @@ int xhci_start(struct xhci_ctrl *hc)
     hc->pending_port = -1;
     hc->completion_head = 0;
     hc->completion_tail = 0;
+    late_free(hc);
+    if (hc->reconf.active) {
+        reconf_end(hc, 0); /* gives back what the command was to install */
+    }
     for (i = 0; i <= hc->nslots; i++) {
         uint32_t j;
 
@@ -2295,6 +2414,180 @@ int xhci_device_hub(struct xhci_ctrl *hc, int device, int ports, int multi_tt, i
                               (uint32_t)device);
 }
 
+/** The pages of `dci`'s ring. */
+static uint32_t ring_segs(const struct xhci_slot *s, uint32_t dci)
+{
+    return s->segs[dci] ? s->segs[dci] : 1u;
+}
+
+/** Page `n` of `dci`'s ring, as this kernel reaches it. */
+static uint32_t *seg_virt(const struct xhci_slot *s, uint32_t dci, uint32_t n)
+{
+    return n == 0 ? s->ring[dci] : s->more[dci]->seg[n];
+}
+
+/** Page `n` of `dci`'s ring, as the controller reaches it. */
+static uintptr_t seg_phys(const struct xhci_slot *s, uint32_t dci, uint32_t n)
+{
+    return n == 0 ? s->ring_phys[dci] : s->more[dci]->phys[n];
+}
+
+/*
+ * A ring index names page `index / XHCI_EP_RING_TRBS`, block `index %
+ * XHCI_EP_RING_TRBS`; the last block of each page is the Link to the next
+ * page, the last page's back to the first, toggling the cycle.
+ */
+
+/** The block at ring index `at` of `dci`. */
+static uint32_t *ring_block(const struct xhci_slot *s, uint32_t dci, uint32_t at)
+{
+    return trb_at(seg_virt(s, dci, at / XHCI_EP_RING_TRBS), at % XHCI_EP_RING_TRBS);
+}
+
+/** The controller's address of the block at ring index `at` of `dci`. */
+static uint64_t ring_addr(const struct xhci_slot *s, uint32_t dci, uint32_t at)
+{
+    return (uint64_t)seg_phys(s, dci, at / XHCI_EP_RING_TRBS) +
+           (uint64_t)(at % XHCI_EP_RING_TRBS) * TRB_WORDS * 4u;
+}
+
+/** The ring index after `at` of `dci`, past a Link. */
+static uint32_t ring_next(const struct xhci_slot *s, uint32_t dci, uint32_t at)
+{
+    at++;
+    if (at % XHCI_EP_RING_TRBS == XHCI_EP_RING_TRBS - 1) {
+        at = (at / XHCI_EP_RING_TRBS + 1) % ring_segs(s, dci) * XHCI_EP_RING_TRBS;
+    }
+    return at;
+}
+
+/** The ring index of the block the controller names by `addr` on `dci`'s
+ * ring, in `*at`: 0, or -1 when no page of the ring holds it. */
+static int ring_index_of(const struct xhci_slot *s, uint32_t dci, uint64_t addr, uint32_t *at)
+{
+    uint32_t n;
+
+    for (n = 0; n < ring_segs(s, dci); n++) {
+        uint64_t off = addr - (uint64_t)seg_phys(s, dci, n);
+
+        if (off < (uint64_t)(XHCI_EP_RING_TRBS - 1) * TRB_WORDS * 4u) {
+            *at = n * XHCI_EP_RING_TRBS + (uint32_t)off / (TRB_WORDS * 4u);
+            return 0;
+        }
+    }
+    return -1;
+}
+
+/** Zero every page of `dci`'s ring and start it again at index 0, cycle 1. */
+static void ring_clear(struct xhci_slot *s, uint32_t dci)
+{
+    uint32_t n, i;
+
+    for (n = 0; n < ring_segs(s, dci); n++) {
+        uint32_t *page = seg_virt(s, dci, n);
+
+        for (i = 0; i < XHCI_EP_RING_TRBS * TRB_WORDS; i++) {
+            page[i] = 0;
+        }
+    }
+    s->enqueue[dci] = 0;
+    s->cycle[dci] = TRB_CYCLE;
+}
+
+/** How many records endpoint `dci` has, or would have once taken. */
+static int td_count(const struct xhci_slot *s, uint32_t dci)
+{
+    return dci < XHCI_TD_DCI && s->tds[dci] ? s->tds[dci] : XHCI_TD_RECORDS;
+}
+
+/** Give back what `r` holds, and empty it. */
+static void res_free(struct xhci_ctrl *hc, struct xhci_ep_res *r)
+{
+    uint32_t n;
+
+    if (r->ring) {
+        dma_page_free(hc, r->ring);
+    }
+    if (r->more) {
+        for (n = 1; n < XHCI_ISO_RING_SEGS; n++) {
+            if (r->more->seg[n]) {
+                dma_page_free(hc, r->more->seg[n]);
+            }
+        }
+        kfree(r->more);
+    }
+    if (r->td) {
+        td_bounce_free(r->td, (int)r->tds);
+        kfree(r->td);
+    }
+    k_memset(r, 0, sizeof(*r));
+}
+
+/**
+ * Take a ring and records for an endpoint into `r`: an isochronous one's
+ * ring of XHCI_ISO_RING_SEGS pages and USB_ISO_IN_FLIGHT records, or one page
+ * and XHCI_TD_RECORDS. The pages are not cleared. Returns 0, or -1 with
+ * nothing taken.
+ */
+static int res_alloc(struct xhci_ctrl *hc, struct xhci_ep_res *r, int iso)
+{
+    uint32_t n;
+    int ok;
+
+    k_memset(r, 0, sizeof(*r));
+    r->segs = iso ? XHCI_ISO_RING_SEGS : 1u;
+    r->tds = iso ? USB_ISO_IN_FLIGHT : XHCI_TD_RECORDS;
+    r->ring = (uint32_t *)dma_page(hc, &r->ring_phys);
+    ok = r->ring != 0;
+    if (ok && r->segs > 1) {
+        r->more = (struct xhci_ring_more *)kzalloc(sizeof(*r->more));
+        ok = r->more != 0;
+        for (n = 1; ok && n < r->segs; n++) {
+            r->more->seg[n] = (uint32_t *)dma_page(hc, &r->more->phys[n]);
+            ok = r->more->seg[n] != 0;
+        }
+    }
+    if (ok) {
+        r->td = (struct xhci_td *)kzalloc(sizeof(struct xhci_td) * r->tds);
+        ok = r->td != 0;
+    }
+    if (!ok) {
+        res_free(hc, r);
+        return -1;
+    }
+    return 0;
+}
+
+/** Move endpoint `dci`'s ring and records out of the slot into `r`. */
+static void res_take(struct xhci_slot *s, uint32_t dci, struct xhci_ep_res *r)
+{
+    r->ring = s->ring[dci];
+    r->ring_phys = s->ring_phys[dci];
+    r->more = s->more[dci];
+    r->segs = ring_segs(s, dci);
+    r->td = s->td[dci];
+    r->tds = (uint32_t)td_count(s, dci);
+    s->ring[dci] = 0;
+    s->ring_phys[dci] = 0;
+    s->more[dci] = 0;
+    s->segs[dci] = 0;
+    s->td[dci] = 0;
+    s->tds[dci] = 0;
+}
+
+/** Give endpoint `dci` the ring and records in `r`, which the slot then
+ * owns; it had none. */
+static void res_put(struct xhci_slot *s, uint32_t dci, struct xhci_ep_res *r)
+{
+    s->ring[dci] = r->ring;
+    s->ring_phys[dci] = r->ring_phys;
+    s->more[dci] = r->more;
+    s->segs[dci] = (uint8_t)r->segs;
+    s->td[dci] = r->td;
+    s->tds[dci] = (uint8_t)r->tds;
+    k_memset(r, 0, sizeof(*r));
+}
+
 /**
  * Take the pages a slot needs: its device context and the ring of endpoint
  * zero, one page each, read by the controller at their physical addresses.
@@ -2330,11 +2623,11 @@ static void slot_pages_free(struct xhci_ctrl *hc, struct xhci_slot *s)
     uint32_t i;
 
     for (i = 0; i < XHCI_MAX_DCI; i++) {
-        if (s->ring[i]) {
-            dma_page_free(hc, s->ring[i]);
-            s->ring[i] = 0;
-            s->ring_phys[i] = 0;
-        }
+        struct xhci_ep_res r;
+
+        res_take(s, i, &r);
+        res_free(hc, &r);
+        s->kind[i].iso = 0;
     }
     if (s->ctx) {
         dma_page_free(hc, s->ctx);
@@ -2343,10 +2636,11 @@ static void slot_pages_free(struct xhci_ctrl *hc, struct xhci_slot *s)
     }
     for (i = 0; i < XHCI_TD_DCI; i++) {
         if (s->td[i]) {
-            td_bounce_free(s->td[i]);
+            td_bounce_free(s->td[i], td_count(s, i));
             kfree(s->td[i]);
             s->td[i] = 0;
         }
+        s->tds[i] = 0;
     }
 }
 
@@ -2395,15 +2689,10 @@ int xhci_device_address(struct xhci_ctrl *hc, int device)
     ep0[3] = phys_hi(s->ring_phys[1]);
     ep0[4] = 8;
 
-    for (i = 0; i < XHCI_EP_RING_TRBS * TRB_WORDS; i++) {
-        s->ring[1][i] = 0;
-    }
+    ring_clear(s, 1);
     for (i = 0; i < XHCI_MAX_DCI; i++) {
         context_clear(hc, s->ctx, i);
     }
-
-    s->enqueue[1] = 0;
-    s->cycle[1] = TRB_CYCLE;
     s->open[1] = 1;
 
     hc->dcbaa[device] = (uint64_t)s->ctx_phys;
@@ -2452,8 +2741,15 @@ int xhci_device_close(struct xhci_ctrl *hc, int device)
 
 void xhci_device_closed(struct xhci_ctrl *hc, int device)
 {
+    uint32_t dci;
+
     if (device <= 0 || device > (int)hc->nslots) {
         return;
+    }
+    for (dci = 2; dci < XHCI_MAX_DCI; dci++) {
+        if (hc->slots[device].used && hc->slots[device].kind[dci].iso) {
+            iso_retire(hc, device, dci);
+        }
     }
     hc->slots[device].used = 0;
     hc->dcbaa[device] = 0;
@@ -2481,9 +2777,109 @@ static uint32_t dci_of(const struct usb_endpoint *ep)
 }
 
 /**
+ * The Interval of an isochronous endpoint's context: `bInterval` is the
+ * exponent of its period, 1 to 16, in microframes at high speed and above
+ * and in frames, eight microframes each, below it (USB 2.0, 9.6.6).
+ */
+static uint32_t iso_interval(int speed, int b_interval)
+{
+    uint32_t value;
+
+    if (b_interval < 1) {
+        b_interval = 1;
+    }
+    if (b_interval > 16) {
+        b_interval = 16;
+    }
+    value = (uint32_t)b_interval - 1u;
+    if (speed != USB_SPEED_HIGH && speed != USB_SPEED_SUPER) {
+        value += 3u;
+    }
+    return value;
+}
+
+/**
+ * Fill endpoint context `entry` for `ep` on slot `s`, its ring at
+ * `ring_phys`, and in `kind` what the driver keeps of it.
+ *
+ * A bulk or interrupt endpoint retries a failed transaction three times; an
+ * isochronous one never does (CErr 0), and its context carries its bandwidth:
+ * at SuperSpeed the companion's bursts and Mult, at high speed the extra
+ * transactions of `wMaxPacketSize` as Max Burst Size, and Max ESIT Payload,
+ * which is also its Average TRB Length (xHCI 1.2, 6.2.3, 4.14.2).
+ */
+static void ep_fill(const struct xhci_slot *s, uint32_t *entry, const struct usb_endpoint *ep,
+                    uintptr_t ring_phys, struct xhci_ep_kind *kind)
+{
+    uint32_t mp = (uint32_t)ep->max_packet & 0x7FFu;
+    int in = ep->direction == USB_DIR_IN;
+
+    k_memset(kind, 0, sizeof(*kind));
+    if (ep->type == USB_EP_ISOCHRONOUS) {
+        uint32_t burst = 0, mult = 0, esit;
+
+        if (s->speed == USB_SPEED_SUPER) {
+            burst = (uint32_t)ep->max_burst & 0xFu;
+            mult = (uint32_t)ep->mult & 0x3u;
+        } else if (s->speed == USB_SPEED_HIGH) {
+            burst = (uint32_t)ep->mult & 0x3u;
+        }
+        esit = ep->max_esit_payload > 0 ? (uint32_t)ep->max_esit_payload
+                                        : mp * (burst + 1u) * (mult + 1u);
+        kind->iso = 1;
+        kind->max_packet = mp;
+        kind->interval = (uint8_t)iso_interval(s->speed, ep->interval);
+        kind->burst = (uint8_t)burst;
+        entry[0] = (mult << 8) | ((uint32_t)kind->interval << 16) | ((esit >> 16) << 24);
+        entry[1] = ((in ? 5u : 1u) << 3) | (burst << 8) | (mp << 16);
+        entry[4] = (esit & 0xFFFFu) | ((esit & 0xFFFFu) << 16);
+    } else {
+        uint32_t type = (ep->type == USB_EP_INTERRUPT) ? (in ? 7u : 3u) : (in ? 6u : 2u);
+
+        kind->max_packet = ep->max_packet ? (uint32_t)ep->max_packet : 512u;
+        kind->interval = (uint8_t)interval_for(s->speed, ep->interval);
+        entry[0] = (uint32_t)kind->interval << 16;
+        /* wMaxPacketSize bits 0-10 are the size; bits 11-12 are not used. */
+        entry[1] = (type << 3) | (3u << 1) | (mp << 16);
+        /* Average TRB Length, and Max ESIT Payload, the bandwidth. */
+        entry[4] = (uint32_t)ep->max_packet | ((uint32_t)ep->max_packet << 16);
+    }
+    entry[2] = (uint32_t)ring_phys | TRB_CYCLE;
+    entry[3] = phys_hi(ring_phys);
+}
+
+/** Whether endpoint `dci` of `s` already has the ring and records an
+ * endpoint of its kind takes. */
+static int res_fits(const struct xhci_slot *s, uint32_t dci, int iso)
+{
+    return s->ring[dci] && s->td[dci] && (ring_segs(s, dci) > 1) == (iso != 0) &&
+           td_count(s, dci) == (iso ? USB_ISO_IN_FLIGHT : XHCI_TD_RECORDS);
+}
+
+/** Start endpoint `dci` of `s` afresh, as `kind` describes it: its ring
+ * empty, its records free, running and with nothing skipped. */
+static void ep_start(struct xhci_slot *s, uint32_t dci, const struct xhci_ep_kind *kind)
+{
+    int i;
+
+    ring_clear(s, dci);
+    s->open[dci] = 1;
+    s->kind[dci] = *kind;
+    s->max_packet[dci] = kind->max_packet;
+    s->ep_state[dci] = XHCI_EP_RUNNING;
+    s->quiescing[dci] = 0;
+    s->skip[dci] = 0;
+    s->order[dci] = 0;
+    for (i = 0; i < td_count(s, dci); i++) {
+        s->td[dci][i].used = 0;
+    }
+}
+
+/**
  * The slot context's Context Entries is the highest index of any open
  * endpoint, this one included, since the controller takes no endpoint
- * context above it as valid.
+ * context above it as valid. An endpoint reopened as another kind, bulk
+ * where it was isochronous or the reverse, is given a new ring and records.
  */
 int xhci_endpoint_open(struct xhci_ctrl *hc, int device, const struct usb_endpoint *ep)
 {
@@ -2491,21 +2887,25 @@ int xhci_endpoint_open(struct xhci_ctrl *hc, int device, const struct usb_endpoi
     uint32_t last_ctx = dci;
     uint32_t *control;
     uint32_t *slot;
-    uint32_t *entry;
-    uint32_t type;
     uint32_t i;
     struct xhci_slot *s;
+    struct xhci_ep_kind kind;
+    int iso = ep->type == USB_EP_ISOCHRONOUS;
 
     if (device <= 0 || device > (int)hc->nslots || !hc->slots[device].used || dci == 0 ||
         xhci_command_busy(hc)) {
         return -1;
     }
     s = &hc->slots[device];
-    if (!s->ring[dci]) {
-        s->ring[dci] = (uint32_t *)dma_page(hc, &s->ring_phys[dci]);
-        if (!s->ring[dci]) {
+    if (!res_fits(s, dci, iso)) {
+        struct xhci_ep_res old, fresh;
+
+        if (res_alloc(hc, &fresh, iso) != 0) {
             return -1;
         }
+        res_take(s, dci, &old);
+        res_free(hc, &old);
+        res_put(s, dci, &fresh);
     }
 
     for (i = 0; i <= XHCI_MAX_DCI; i++) {
@@ -2521,39 +2921,8 @@ int xhci_endpoint_open(struct xhci_ctrl *hc, int device, const struct usb_endpoi
     }
     slot = context_entry(hc, hc->input_ctx, 1);
     slot_words(s, slot, last_ctx);
-
-    type = (ep->type == USB_EP_INTERRUPT) ? (ep->direction == USB_DIR_IN ? 7u : 3u)
-                                          : (ep->direction == USB_DIR_IN ? 6u : 2u);
-    entry = context_entry(hc, hc->input_ctx, dci + 1u);
-    entry[0] = interval_for(s->speed, ep->interval) << 16;
-    /* wMaxPacketSize bits 0-10 are the size; bits 11-12 are not used here. */
-    entry[1] = (type << 3) | (3u << 1) | (((uint32_t)ep->max_packet & 0x7FFu) << 16);
-    entry[2] = (uint32_t)s->ring_phys[dci] | TRB_CYCLE;
-    entry[3] = phys_hi(s->ring_phys[dci]);
-    /* Average TRB Length, and Max ESIT Payload, which sets the bandwidth. */
-    entry[4] = (uint32_t)ep->max_packet | ((uint32_t)ep->max_packet << 16);
-
-    for (i = 0; i < XHCI_EP_RING_TRBS * TRB_WORDS; i++) {
-        s->ring[dci][i] = 0;
-    }
-    s->enqueue[dci] = 0;
-    s->cycle[dci] = TRB_CYCLE;
-    s->open[dci] = 1;
-    s->max_packet[dci] = ep->max_packet ? (uint32_t)ep->max_packet : 512u;
-    s->ep_state[dci] = XHCI_EP_RUNNING;
-    s->quiescing[dci] = 0;
-    if (dci < XHCI_TD_DCI && !s->td[dci]) {
-        s->td[dci] = kzalloc(sizeof(struct xhci_td) * XHCI_TD_RECORDS);
-        if (!s->td[dci]) {
-            s->open[dci] = 0;
-            return -1;
-        }
-    }
-    if (dci < XHCI_TD_DCI) {
-        for (i = 0; i < XHCI_TD_RECORDS; i++) {
-            s->td[dci][i].used = 0;
-        }
-    }
+    ep_fill(s, context_entry(hc, hc->input_ctx, dci + 1u), ep, s->ring_phys[dci], &kind);
+    ep_start(s, dci, &kind);
     xhci_barrier();
     return xhci_command_issue(hc, TRB_TYPE_CONFIG_EP, (uint64_t)virt_to_phys(hc->input_ctx),
                               (uint32_t)device);
@@ -2572,11 +2941,11 @@ int xhci_endpoint_reset(struct xhci_ctrl *hc, int device, int endpoint)
 }
 
 /**
- * Put one block on an endpoint's ring, wrapping through its Link block, and
- * return the block written.
+ * Put one block on an endpoint's ring, crossing a Link block to the next
+ * page, and return the block written.
  *
  * `chain` puts the chain bit on a Link written here, so a transfer that goes
- * on past the ring's end stays one transfer. `hold` writes the block with the
+ * on past a page's end stays one transfer. `hold` writes the block with the
  * wrong cycle bit, to be published by its caller: the controller stops at it
  * until the caller flips the bit, which is how a transfer of several blocks
  * appears whole or not at all.
@@ -2585,25 +2954,29 @@ static uint32_t *ring_put(struct xhci_ctrl *hc, int device, uint32_t dci, uint32
                           uint32_t w2, uint32_t w3, int chain, int hold)
 {
     struct xhci_slot *s = &hc->slots[device];
-    uint32_t *ring = s->ring[dci];
-    uint32_t *trb = &ring[s->enqueue[dci] * TRB_WORDS];
+    uint32_t *trb = ring_block(s, dci, s->enqueue[dci]);
 
     trb[0] = w0;
     trb[1] = w1;
     trb[2] = w2;
     trb[3] = w3 | (hold ? (s->cycle[dci] ^ TRB_CYCLE) : s->cycle[dci]);
     s->enqueue[dci]++;
-    if (s->enqueue[dci] == XHCI_EP_RING_TRBS - 1) {
-        uint32_t *link = &ring[s->enqueue[dci] * TRB_WORDS];
+    if (s->enqueue[dci] % XHCI_EP_RING_TRBS == XHCI_EP_RING_TRBS - 1) {
+        uint32_t *link = ring_block(s, dci, s->enqueue[dci]);
+        uint32_t next = ring_next(s, dci, s->enqueue[dci] - 1u);
+        int wraps = next == 0;
+        uint64_t to = ring_addr(s, dci, next);
 
-        /* The Link has the ring's physical address, not the kernel's. */
-        link[0] = (uint32_t)s->ring_phys[dci];
-        link[1] = phys_hi(s->ring_phys[dci]);
+        /* The Link has the page's physical address, not the kernel's. */
+        link[0] = (uint32_t)to;
+        link[1] = (uint32_t)(to >> 32);
         link[2] = 0;
-        link[3] = (TRB_TYPE_LINK << TRB_TYPE_SHIFT) | TRB_TOGGLE | (chain ? TRB_CHAIN : 0u) |
-                  s->cycle[dci];
-        s->enqueue[dci] = 0;
-        s->cycle[dci] ^= TRB_CYCLE;
+        link[3] = (TRB_TYPE_LINK << TRB_TYPE_SHIFT) | (wraps ? TRB_TOGGLE : 0u) |
+                  (chain ? TRB_CHAIN : 0u) | s->cycle[dci];
+        s->enqueue[dci] = next;
+        if (wraps) {
+            s->cycle[dci] ^= TRB_CYCLE;
+        }
     }
     return trb;
 }
@@ -2623,13 +2996,14 @@ static int td_outstanding(const struct xhci_td *t)
     return t->used && !t->retired;
 }
 
-/** Give back the pages the records `r` of one endpoint moved pieces
- * through, and their lists. */
-static void td_bounce_free(struct xhci_td *r)
+/** Give back the pages the `count` records `r` of one endpoint moved
+ * pieces through, and their lists. */
+static void td_bounce_free(struct xhci_td *r, int count)
 {
-    uint32_t i, n;
+    int i;
+    uint32_t n;
 
-    for (i = 0; i < XHCI_TD_RECORDS; i++) {
+    for (i = 0; i < count; i++) {
         if (!r[i].bounce) {
             continue;
         }
@@ -2643,20 +3017,54 @@ static void td_bounce_free(struct xhci_td *r)
     }
 }
 
+/* A transfer's pieces, one for each page-bounded part of its buffer: each
+ * one's physical address and bytes. */
+struct td_pieces {
+    uintptr_t phys[XHCI_TD_TRBS];
+    uint32_t len[XHCI_TD_TRBS];
+    uint32_t n;
+};
+
 /**
- * Move the pieces of `transfer` that a controller taking only 32-bit
- * addresses cannot reach, those that end above 4 GiB, through record `t`'s
- * pages of the DMA pool: `phys[i]` becomes the page's address, an OUT
- * piece is copied in, and an IN piece's place is kept for `td_unbounce`.
- * Returns 0, or -1 when a page could not be had, with nothing given to the
- * controller.
+ * The kernel's address of piece `i` of record `t`: a transfer's pieces lie
+ * one after another from `base`, an isochronous transfer's in its packets.
+ * Called for each piece in order, with `*within`, zero at the first, the
+ * bytes before the piece in its run.
  */
-static int td_bounce(struct xhci_ctrl *hc, struct xhci_td *t, const struct usb_transfer *transfer,
-                     uintptr_t *phys, const uint32_t *len, uint32_t pieces)
+static uint8_t *piece_va(const struct xhci_td *t, uint8_t *base, const uint32_t *len, uint32_t i,
+                         uint32_t *within)
+{
+    uint8_t *va;
+
+    if (t->iso) {
+        if (i > 0 && t->pkt[i] != t->pkt[i - 1]) {
+            *within = 0;
+        }
+        va = t->iso->buffer + t->iso->packets[t->pkt[i]].offset + *within;
+    } else {
+        va = base + *within;
+    }
+    *within += len[i];
+    return va;
+}
+
+/**
+ * Move the pieces `p` of record `t` that a controller taking only 32-bit
+ * addresses cannot reach, those that end above 4 GiB, through its pages of
+ * the DMA pool: a piece's `phys` becomes the page's address, an OUT piece is
+ * copied in, and an IN piece's place is kept for `td_unbounce`. `base` is a
+ * transfer's buffer; an isochronous record finds its pieces through its
+ * packets. Returns 0, or -1 when a page could not be had, with nothing
+ * given to the controller.
+ */
+static int td_bounce(struct xhci_ctrl *hc, struct xhci_td *t, uint8_t *base, int in,
+                     struct td_pieces *p)
 {
     struct xhci_bounce *b;
-    uint8_t *at = transfer->buffer;
-    uint32_t i, j;
+    uintptr_t *phys = p->phys;
+    const uint32_t *len = p->len;
+    uint32_t pieces = p->n;
+    uint32_t i, j, within = 0;
     int need = 0;
 
     for (i = 0; !hc->dma64 && i < pieces; i++) {
@@ -2672,7 +3080,9 @@ static int td_bounce(struct xhci_ctrl *hc, struct xhci_td *t, const struct usb_t
         return -1;
     }
     b = t->bounce;
-    for (i = 0; i < pieces; at += len[i], i++) {
+    for (i = 0; i < pieces; i++) {
+        uint8_t *at = piece_va(t, base, len, i, &within);
+
         b->to[i] = 0;
         b->len[i] = len[i];
         if ((uint64_t)phys[i] + len[i] <= XHCI_FOUR_GIB) {
@@ -2681,7 +3091,7 @@ static int td_bounce(struct xhci_ctrl *hc, struct xhci_td *t, const struct usb_t
         if (!b->page[i] && !(b->page[i] = (uint8_t *)alloc_kernel_frame())) {
             return -1;
         }
-        if (transfer->direction == USB_DIR_IN) {
+        if (in) {
             b->to[i] = at;
         } else {
             for (j = 0; j < len[i]; j++) {
@@ -2695,14 +3105,23 @@ static int td_bounce(struct xhci_ctrl *hc, struct xhci_td *t, const struct usb_t
 }
 
 /** Copy the bytes an IN transfer moved into record `t`'s pages back to
- * where they belong, before its completion is posted. */
+ * where they belong, before its completion is posted: up to what moved, or
+ * for an isochronous transfer up to what each packet moved. */
 static void td_unbounce(struct xhci_td *t)
 {
     struct xhci_bounce *b = t->bounce;
-    uint32_t i, j, done = 0;
+    uint32_t i, j, within = 0;
 
-    for (i = 0; b && i < b->pieces; done += b->len[i], i++) {
-        for (j = 0; b->to[i] && j < b->len[i] && done + j < t->moved; j++) {
+    for (i = 0; b && i < b->pieces; within += b->len[i], i++) {
+        uint32_t limit = t->moved;
+
+        if (t->iso) {
+            if (i > 0 && t->pkt[i] != t->pkt[i - 1]) {
+                within = 0;
+            }
+            limit = t->iso->packets[t->pkt[i]].actual;
+        }
+        for (j = 0; b->to[i] && j < b->len[i] && within + j < limit; j++) {
             b->to[i][j] = b->page[i][j];
         }
     }
@@ -2717,8 +3136,8 @@ static struct xhci_td *td_take(struct xhci_slot *s, uint32_t dci)
     if (!r) {
         return 0;
     }
-    for (i = 0; i < XHCI_TD_RECORDS; i++) {
-        if (!r[i].used || (r[i].retired && !r[i].held)) {
+    for (i = 0; i < td_count(s, dci); i++) {
+        if (!r[i].used || (r[i].retired && !r[i].held && (!r[i].iso || r[i].delivered))) {
             return &r[i];
         }
     }
@@ -2736,7 +3155,7 @@ static struct xhci_td *td_at(struct xhci_slot *s, uint32_t dci, uint32_t at, uin
     if (!r) {
         return 0;
     }
-    for (i = 0; i < XHCI_TD_RECORDS; i++) {
+    for (i = 0; i < td_count(s, dci); i++) {
         if (!td_outstanding(&r[i])) {
             continue;
         }
@@ -2748,6 +3167,19 @@ static struct xhci_td *td_at(struct xhci_slot *s, uint32_t dci, uint32_t at, uin
         }
     }
     return 0;
+}
+
+/** The outstanding transfer of `dci` with the block transfer event `trb`
+ * names, and that block's place in it through `*k`; NULL for none. */
+static struct xhci_td *td_of_event(struct xhci_slot *s, uint32_t dci, const uint32_t *trb,
+                                   uint32_t *k)
+{
+    uint32_t at;
+
+    if (ring_index_of(s, dci, (uint64_t)trb[0] | ((uint64_t)trb[1] << 32), &at) != 0) {
+        return 0;
+    }
+    return td_at(s, dci, at, k);
 }
 
 /** Whether ring index `at` of `dci` belongs to an outstanding transfer. */
@@ -2766,17 +3198,14 @@ static int ring_room(struct xhci_slot *s, uint32_t dci, uint32_t blocks)
     uint32_t at = s->enqueue[dci];
     uint32_t i;
 
-    if (blocks + 1 > XHCI_EP_RING_TRBS - 1) {
+    if (blocks + 1 > ring_segs(s, dci) * (XHCI_EP_RING_TRBS - 1)) {
         return 0;
     }
     for (i = 0; i < blocks + 1; i++) {
         if (td_holds(s, dci, at)) {
             return 0;
         }
-        at++;
-        if (at >= XHCI_EP_RING_TRBS - 1) {
-            at = 0;
-        }
+        at = ring_next(s, dci, at);
     }
     return 1;
 }
@@ -2811,14 +3240,6 @@ static uint32_t td_size(uint32_t total, uint32_t through, uint32_t max_packet, i
     left = packets > sent ? packets - sent : 0;
     return left > 31 ? 31 : left;
 }
-
-/* A transfer's pieces, one for each page-bounded part of its buffer: each
- * one's physical address and bytes. */
-struct td_pieces {
-    uintptr_t phys[XHCI_TD_TRBS];
-    uint32_t len[XHCI_TD_TRBS];
-    uint32_t n;
-};
 
 /**
  * Write the pieces `p` of `transfer` on endpoint `dci` of `device` as record
@@ -2896,7 +3317,7 @@ int xhci_submit(struct xhci_ctrl *hc, int device, int endpoint, const struct usb
         return -1;
     }
     s = &hc->slots[device];
-    if (!s->used || !s->open[dci] || s->quiescing[dci]) {
+    if (!s->used || !s->open[dci] || s->quiescing[dci] || s->kind[dci].iso) {
         return -1;
     }
     if (s->ep_state[dci] == XHCI_EP_HALTED || s->ep_state[dci] == XHCI_EP_ERROR) {
@@ -2936,7 +3357,9 @@ int xhci_submit(struct xhci_ctrl *hc, int device, int endpoint, const struct usb
     if (!t) {
         return -1;
     }
-    if (!ring_room(s, dci, blocks) || td_bounce(hc, t, transfer, p.phys, p.len, p.n) != 0) {
+    t->iso = 0;
+    if (!ring_room(s, dci, blocks) ||
+        td_bounce(hc, t, transfer->buffer, transfer->direction == USB_DIR_IN, &p) != 0) {
         return -1;
     }
 
@@ -2993,42 +3416,676 @@ int xhci_submit(struct xhci_ctrl *hc, int device, int endpoint, const struct usb
     return 0;
 }
 
-/** Queue an isochronous transfer, as `xhci.h` describes it. A stub until
- * isochronous transfers are written: it queues nothing and returns
- * -ENOSYS. */
-int xhci_iso_submit(struct xhci_ctrl *hc, int device, int endpoint,
-                    const struct usb_iso_transfer *t)
+/**
+ * Queue a completion for `xhci_poll`: in the queue, or, when it is full or
+ * older completions already wait beyond it, at the end of the late list, so
+ * that completions are taken in the order they were posted. A completion
+ * that finds no memory for the list is lost, logged and counted.
+ */
+static void completion_post(struct xhci_ctrl *hc, const struct usb_completion *c)
 {
-    (void)hc;
-    (void)device;
-    (void)endpoint;
-    (void)t;
-    return -ENOSYS;
+    struct xhci_late *l;
+
+    if (!hc->late_head && hc->completion_head - hc->completion_tail < XHCI_COMPLETIONS) {
+        hc->completions[hc->completion_head % XHCI_COMPLETIONS] = *c;
+        hc->completion_head++;
+        return;
+    }
+    l = (struct xhci_late *)kmalloc(sizeof(*l));
+    if (!l) {
+        hc->completions_lost++;
+        klog(KLOG_ERR, "usb", "completion: lost: no memory, slot %d endpoint %d", c->device,
+             c->endpoint);
+        return;
+    }
+    l->next = 0;
+    l->c = *c;
+    if (hc->late_tail) {
+        hc->late_tail->next = l;
+    } else {
+        hc->late_head = l;
+    }
+    hc->late_tail = l;
 }
 
-/** Exchange a set of a device's endpoints for another, as `xhci.h`
- * describes it. A stub until the reconfiguration is written: it issues no
- * command and returns -ENOSYS. */
+/** Drop every completion on the late list, as a restart drops the queue. */
+static void late_free(struct xhci_ctrl *hc)
+{
+    while (hc->late_head) {
+        struct xhci_late *l = hc->late_head;
+
+        hc->late_head = l->next;
+        kfree(l);
+    }
+    hc->late_tail = 0;
+}
+
+/** The packets of an isochronous transfer of `count`, as a mask. */
+static uint32_t iso_all(int count)
+{
+    return count >= 32 ? 0xFFFFFFFFu : (1u << count) - 1u;
+}
+
+/**
+ * The oldest record of endpoint `dci` that the controller may still reach,
+ * or with `undelivered` the oldest not yet reported; NULL when there is
+ * none. Only an isochronous endpoint's records are ordered; another's all
+ * have order 0.
+ */
+static struct xhci_td *td_oldest(struct xhci_slot *s, uint32_t dci, int undelivered)
+{
+    struct xhci_td *r = td_records(s, dci);
+    struct xhci_td *best = 0;
+    int i;
+
+    for (i = 0; r && i < td_count(s, dci); i++) {
+        if (!r[i].used || (undelivered ? r[i].delivered : r[i].retired)) {
+            continue;
+        }
+        if (!best || (int32_t)(r[i].order - best->order) < 0) {
+            best = &r[i];
+        }
+    }
+    return best;
+}
+
+/** Mark the packets of `mask` in record `t` whose outcome is not in as
+ * missed: failed, with no bytes. */
+static void iso_miss(struct xhci_td *t, uint32_t mask)
+{
+    int k;
+
+    for (k = 0; k < t->iso->count; k++) {
+        if ((mask & ~t->done) & (1u << k)) {
+            t->iso->packets[k].actual = 0;
+            t->iso->packets[k].status = USB_XFER_FAILED;
+        }
+    }
+    t->done |= mask;
+}
+
+/** Report isochronous record `t` of `dci` once: its bytes copied back from
+ * the DMA pool, its length and residual summed from its packets. */
+static void iso_deliver(struct xhci_ctrl *hc, int device, uint32_t dci, struct xhci_td *t)
+{
+    struct usb_completion c;
+    uint32_t moved = 0;
+    int k;
+
+    if (t->delivered) {
+        return;
+    }
+    for (k = 0; k < t->iso->count; k++) {
+        moved += t->iso->packets[k].actual;
+    }
+    t->moved = moved;
+    td_unbounce(t);
+    c.hc = hc;
+    c.device = device;
+    c.endpoint = (int)dci;
+    c.status = t->outcome;
+    c.code = t->code;
+    c.length = t->total;
+    c.residual = t->total > moved ? t->total - moved : 0;
+    c.generation = t->generation;
+    c.iso = t->iso;
+    t->delivered = 1;
+    completion_post(hc, &c);
+}
+
+/**
+ * The controller is past every block of `dci` before packet `p` of record
+ * `upto`, or with `upto` NULL past every block given: each older record is
+ * retired, its packets with no outcome missed, and reported, oldest first,
+ * and the packets of `upto` before `p` with no outcome are missed.
+ *
+ * Every isochronous TD asks for an event on its last block, and a controller
+ * posts its events in ring order, so a packet with no outcome behind the
+ * block an event names was skipped: a Missed Service Error names no TD, or
+ * not reliably the one it skipped (Linux, xhci-ring.c, `skip_isoc_td`).
+ */
+static void iso_pass(struct xhci_ctrl *hc, int device, uint32_t dci, struct xhci_td *upto,
+                     uint32_t p)
+{
+    struct xhci_slot *s = &hc->slots[device];
+    struct xhci_td *r;
+
+    while ((r = td_oldest(s, dci, 0)) != 0 && r != upto) {
+        iso_miss(r, iso_all(r->iso->count));
+        r->retired = 1;
+        iso_deliver(hc, device, dci, r);
+    }
+    if (upto) {
+        iso_miss(upto, (1u << p) - 1u);
+    }
+}
+
+/**
+ * Take one transfer event of isochronous endpoint `dci`.
+ *
+ * A Ring Underrun or Overrun says the controller found the ring empty, which
+ * leaves it running: the next doorbell goes on. After a Missed Service Error it
+ * also says the packets given before the ring went empty were passed: those
+ * before the block it names, where a controller of version 1.1 or later found
+ * the ring empty, and every one when it names none, as an older controller does
+ * (Linux, xhci-ring.c, `handle_tx_event`). Without one it ends nothing. A
+ * Missed Service Error marks the endpoint `skip`, and the next event that names
+ * a block settles which packets were skipped. An event for a block records its
+ * packet's outcome once: the bytes that moved through the block, less the
+ * residual, with a short packet's own count; a failure moves none, and a stall
+ * or babble halts the endpoint and a block the controller could not run puts it
+ * in the Error state. A real controller posts a second event for a short TD's
+ * last block, and QEMU does not, so only the first counts. The event for a
+ * record's last block retires it, and the record is reported once each of its
+ * packets has an outcome. The Stopped event of a Stop Endpoint marks the
+ * endpoint stopped and records nothing more.
+ */
+static void iso_event(struct xhci_ctrl *hc, int device, uint32_t dci, const uint32_t *trb)
+{
+    struct xhci_slot *s = &hc->slots[device];
+    uint32_t code = (trb[2] >> TRB_COMPLETION_SHIFT) & 0xFFu;
+    uint32_t residual = trb[2] & 0xFFFFFFu;
+    int stopped = code == TRB_COMPLETION_STOPPED || code == TRB_COMPLETION_STOPPED_LEN ||
+                  code == TRB_COMPLETION_STOPPED_SHORT;
+    struct usb_iso_packet *pk;
+    uint32_t k = 0, n, p, within = 0;
+    struct xhci_td *t = td_of_event(s, dci, trb, &k);
+
+    if (code == TRB_COMPLETION_UNDERRUN || code == TRB_COMPLETION_OVERRUN) {
+        if (s->skip[dci]) {
+            iso_pass(hc, device, dci, t, t ? t->pkt[k] : 0u);
+            s->skip[dci] = 0;
+        }
+        return;
+    }
+    if (code == TRB_COMPLETION_MISSED) {
+        s->skip[dci] = 1;
+        return;
+    }
+    if (!t) {
+        if (stopped) {
+            s->ep_state[dci] = XHCI_EP_STOPPED;
+        } else {
+            s->dropped_events++;
+        }
+        return;
+    }
+    p = t->pkt[k];
+    iso_pass(hc, device, dci, t, p);
+    s->skip[dci] = 0;
+    if (stopped) {
+        s->ep_state[dci] = XHCI_EP_STOPPED;
+        return;
+    }
+    pk = &t->iso->packets[p];
+    if (!(t->done & (1u << p))) {
+        for (n = 0; n <= k; n++) {
+            within += t->pkt[n] == p ? t->len[n] : 0u;
+        }
+        pk->actual = 0;
+        if (code == TRB_COMPLETION_SUCCESS || code == TRB_COMPLETION_SHORT) {
+            pk->actual = residual <= within ? within - residual : 0;
+            pk->status = code == TRB_COMPLETION_SHORT ? USB_XFER_SHORT : USB_XFER_OK;
+        } else {
+            pk->status = code == TRB_COMPLETION_STALL ? USB_XFER_STALLED : USB_XFER_FAILED;
+            if (code == TRB_COMPLETION_STALL || code == TRB_COMPLETION_BABBLE) {
+                s->ep_state[dci] = XHCI_EP_HALTED;
+            } else if (code == TRB_COMPLETION_TRB_ERROR) {
+                s->ep_state[dci] = XHCI_EP_ERROR;
+            }
+        }
+        t->done |= 1u << p;
+    }
+    if (k + 1 == t->count) {
+        t->retired = 1;
+    }
+    if (t->done == iso_all(t->iso->count)) {
+        iso_deliver(hc, device, dci, t);
+    }
+}
+
+/**
+ * Retire every transfer of isochronous endpoint `dci` and report, oldest
+ * first, each not yet reported: failed, its packets with no outcome failed
+ * with no bytes. For a stop, a reset with its dequeue, and a closed slot.
+ */
+static void iso_retire(struct xhci_ctrl *hc, int device, uint32_t dci)
+{
+    struct xhci_slot *s = &hc->slots[device];
+    struct xhci_td *r;
+    int i;
+
+    while ((r = td_oldest(s, dci, 1)) != 0) {
+        iso_miss(r, iso_all(r->iso->count));
+        r->outcome = USB_XFER_FAILED;
+        r->retired = 1;
+        iso_deliver(hc, device, dci, r);
+    }
+    r = td_records(s, dci);
+    for (i = 0; r && i < td_count(s, dci); i++) {
+        if (r[i].used) {
+            r[i].retired = 1;
+        }
+    }
+    s->skip[dci] = 0;
+}
+
+/**
+ * The bits of an Isoch block's last word that say when and how its TD goes:
+ * the TD's bursts and the packets of its last burst, each less one, from its
+ * packets of the endpoint's size (xHCI 1.2, 4.11.2.3, as Linux's
+ * `xhci_get_burst_count` and `xhci_get_last_burst_packet_count`), on a
+ * controller of version 1.0 or later; and the frame of packet `k`, the
+ * transfer's start frame and the service intervals before it, or Start
+ * Isoch ASAP when the transfer asks for it or the controller takes no Frame
+ * ID (`cfc`).
+ */
+static uint32_t iso_head(struct xhci_ctrl *hc, const struct xhci_slot *s, uint32_t dci,
+                         const struct usb_iso_transfer *xfer, uint32_t k)
+{
+    uint32_t mp = s->kind[dci].max_packet;
+    uint32_t burst = s->kind[dci].burst;
+    uint32_t packets = mp ? (xfer->packets[k].length + mp - 1u) / mp : 1u;
+    uint32_t tbc = 0, tlbpc = 0, interval = s->kind[dci].interval;
+
+    if (packets == 0) {
+        packets = 1;
+    }
+    if (hc->caps.hciversion >= 0x100u) {
+        if (s->speed == USB_SPEED_SUPER) {
+            tbc = (packets + burst) / (burst + 1u) - 1u;
+            tlbpc = packets % (burst + 1u) == 0 ? burst : packets % (burst + 1u) - 1u;
+        } else {
+            tlbpc = packets - 1u;
+        }
+    }
+    if (interval > 15u) {
+        interval = 15u;
+    }
+    return ((tbc & 0x3u) << TRB_TBC_SHIFT) | ((tlbpc & 0xFu) << TRB_TLBPC_SHIFT) |
+           ((xfer->asap || !hc->cfc)
+                ? TRB_SIA
+                : ((xfer->frame + ((k << interval) >> 3)) & 0x7FFu) << TRB_FRAME_SHIFT);
+}
+
+/**
+ * Lay transfer `xfer` out in pieces, one for each page-bounded part of each
+ * packet and one for a packet of no bytes, into `p`, with each piece's
+ * packet in `t->pkt`. Returns 0; -EINVAL for a packet outside the buffer or
+ * more pieces than a record holds; -EFAULT for a page with no frame.
+ */
+static int iso_pieces(const struct usb_iso_transfer *xfer, struct xhci_td *t, struct td_pieces *p)
+{
+    int k;
+
+    p->n = 0;
+    for (k = 0; k < xfer->count; k++) {
+        const struct usb_iso_packet *pk = &xfer->packets[k];
+        uint32_t off = 0;
+
+        if (pk->offset > xfer->length || pk->length > xfer->length - pk->offset) {
+            return -EINVAL;
+        }
+        do {
+            uintptr_t va = (uintptr_t)(xfer->buffer + pk->offset + off);
+            uint32_t chunk = PAGE_SIZE - (uint32_t)(va & (PAGE_SIZE - 1));
+
+            if (chunk > pk->length - off) {
+                chunk = pk->length - off;
+            }
+            if (p->n == XHCI_TD_TRBS) {
+                return -EINVAL;
+            }
+            p->phys[p->n] = td_phys(va);
+            if (p->phys[p->n] == 0 && chunk != 0) {
+                return -EFAULT;
+            }
+            p->len[p->n] = chunk;
+            t->pkt[p->n] = (uint8_t)k;
+            p->n++;
+            off += chunk;
+        } while (off < pk->length);
+    }
+    return 0;
+}
+
+/** Whether isochronous endpoint `dci`'s ring has room for `blocks` more
+ * blocks behind its oldest outstanding transfer, whose records retire in
+ * the order they were given, keeping one entry free. */
+static int iso_room(struct xhci_slot *s, uint32_t dci, uint32_t blocks)
+{
+    struct xhci_td *oldest = td_oldest(s, dci, 0);
+    uint32_t cap = ring_segs(s, dci) * (XHCI_EP_RING_TRBS - 1);
+    uint32_t used = 0;
+
+    if (oldest) {
+        uint32_t from = oldest->idx[0], to = s->enqueue[dci];
+        uint32_t a = from / XHCI_EP_RING_TRBS * (XHCI_EP_RING_TRBS - 1) + from % XHCI_EP_RING_TRBS;
+        uint32_t b = to / XHCI_EP_RING_TRBS * (XHCI_EP_RING_TRBS - 1) + to % XHCI_EP_RING_TRBS;
+
+        used = (b + cap - a) % cap;
+    }
+    return blocks + 1u <= cap - used;
+}
+
+/**
+ * Write the pieces `p` of transfer `xfer` on isochronous endpoint `dci` as
+ * record `t`'s blocks, and return the first, written with its cycle bit
+ * wrong: for each packet an Isoch block and a Normal block chained to it for
+ * each further piece, every block going IN asking for an event on a short
+ * packet, and the packet's last asking for its event, blocked from raising
+ * an interrupt but on the transfer's last packet (xHCI 1.2, 4.11.2.3,
+ * 4.17.5).
+ */
+static uint32_t *iso_put(struct xhci_ctrl *hc, int device, uint32_t dci, struct xhci_td *t,
+                         const struct usb_iso_transfer *xfer, const struct td_pieces *p)
+{
+    struct xhci_slot *s = &hc->slots[device];
+    uint32_t in = dci & 1u;
+    uint32_t i, through = 0;
+    uint32_t *first = 0;
+
+    for (i = 0; i < p->n; i++) {
+        uint32_t k = t->pkt[i];
+        int head = i == 0 || t->pkt[i - 1] != k;
+        int tail = i + 1 == p->n || t->pkt[i + 1] != k;
+        uint32_t w2, w3 = in ? TRB_ISP : 0u;
+        uint32_t *trb;
+
+        through = head ? p->len[i] : through + p->len[i];
+        w2 = p->len[i] | (td_size(xfer->packets[k].length, through, s->kind[dci].max_packet, tail)
+                          << TRB_TD_SIZE_SHIFT);
+        w3 |= head ? (TRB_TYPE_ISOCH << TRB_TYPE_SHIFT) | iso_head(hc, s, dci, xfer, k)
+                   : TRB_TYPE_NORMAL << TRB_TYPE_SHIFT;
+        if (!tail) {
+            w3 |= TRB_CHAIN;
+        } else {
+            w3 |= TRB_IOC;
+            if ((int)k + 1 < xfer->count && hc->caps.hciversion >= 0x100u) {
+                w3 |= TRB_BEI;
+            }
+        }
+        t->idx[t->count] = s->enqueue[dci];
+        t->len[t->count] = p->len[i];
+        t->count++;
+        trb = ring_put(hc, device, dci, (uint32_t)p->phys[i],
+                       (uint32_t)((uint64_t)p->phys[i] >> 32), w2, w3, !tail, i == 0);
+        if (i == 0) {
+            first = trb;
+        }
+    }
+    return first;
+}
+
+/**
+ * The record, the pieces and every translation are taken before a block is
+ * written, as for `xhci_submit`, and the first block's cycle bit is written
+ * last, so the controller sees the transfer whole or not at all.
+ */
+int xhci_iso_submit(struct xhci_ctrl *hc, int device, int endpoint,
+                    const struct usb_iso_transfer *xfer)
+{
+    struct xhci_slot *s;
+    struct xhci_td *t;
+    uint32_t dci = (uint32_t)endpoint;
+    struct td_pieces p;
+    uint32_t *first;
+    int k, rc;
+
+    if (device <= 0 || device > (int)hc->nslots || endpoint < 2 || endpoint >= XHCI_MAX_DCI ||
+        !xfer) {
+        return -EINVAL;
+    }
+    s = &hc->slots[device];
+    if (!s->used || !s->open[dci] || !s->kind[dci].iso) {
+        return -EINVAL;
+    }
+    if (s->quiescing[dci] || s->ep_state[dci] == XHCI_EP_HALTED ||
+        s->ep_state[dci] == XHCI_EP_ERROR) {
+        return -EBUSY;
+    }
+    if (xfer->count < 1 || xfer->count > USB_ISO_MAX_PACKETS || !xfer->packets) {
+        return -EINVAL;
+    }
+    t = td_take(s, dci);
+    if (!t) {
+        return -EBUSY;
+    }
+    t->iso = xfer;
+    rc = iso_pieces(xfer, t, &p);
+    if (rc != 0) {
+        return rc;
+    }
+    if (!iso_room(s, dci, p.n)) {
+        return -EBUSY;
+    }
+    if (td_bounce(hc, t, xfer->buffer, (int)(dci & 1u), &p) != 0) {
+        return -ENOMEM;
+    }
+
+    t->used = 1;
+    t->retired = 0;
+    t->held = 0;
+    t->delivered = 0;
+    t->control = 0;
+    t->outcome = USB_XFER_OK;
+    t->code = 0;
+    t->generation = xfer->generation;
+    t->total = 0;
+    t->moved = 0;
+    t->count = 0;
+    t->done = 0;
+    t->order = s->order[dci]++;
+    for (k = 0; k < xfer->count; k++) {
+        xfer->packets[k].actual = 0;
+        xfer->packets[k].status = USB_XFER_FAILED;
+        t->total += xfer->packets[k].length;
+    }
+    s->ep_state[dci] = XHCI_EP_RUNNING;
+    first = iso_put(hc, device, dci, t, xfer, &p);
+
+    xhci_barrier();
+    first[3] ^= TRB_CYCLE;
+    xhci_barrier();
+    w32(hc, hc->caps.dboff + (uint32_t)device * 4u, dci);
+    return 0;
+}
+
+/**
+ * Settle the reconfiguration in flight once its command has answered. On
+ * success each dropped endpoint gives back its ring and records and each
+ * added one takes those made for it and starts; otherwise, and when the
+ * slot has gone meanwhile, what was made is given back and the slot is as it
+ * was.
+ */
+static void reconf_end(struct xhci_ctrl *hc, int success)
+{
+    uint32_t i;
+
+    hc->reconf.active = 0;
+    for (i = 2; i < XHCI_MAX_DCI; i++) {
+        uint32_t bit = 1u << i;
+        struct xhci_slot *s;
+        struct xhci_ep_res old;
+
+        if (!success || !hc->slots[hc->reconf.device].used) {
+            if (hc->reconf.add & bit) {
+                res_free(hc, &hc->reconf.res[i]);
+            }
+            continue;
+        }
+        s = &hc->slots[hc->reconf.device];
+        if ((hc->reconf.drop | hc->reconf.add) & bit) {
+            res_take(s, i, &old);
+            res_free(hc, &old);
+            s->open[i] = 0;
+            s->kind[i].iso = 0;
+        }
+        if (hc->reconf.add & bit) {
+            res_put(s, i, &hc->reconf.res[i]);
+            ep_start(s, i, &hc->reconf.kind[i]);
+        }
+    }
+}
+
+/**
+ * The masks of the endpoints `drop` and `add` name, by device context index,
+ * into the reconfiguration's `drop` and `add`. Returns 0; -EINVAL for a dropped
+ * handle outside 2 to 31 or not open, an added endpoint out of reach or of
+ * control type, or one added twice; -EBUSY for a dropped endpoint with a
+ * transfer the controller may still reach, whose ring would be given back under
+ * the controller.
+ */
+static int reconf_masks(struct xhci_ctrl *hc, struct xhci_slot *s, const int *drop, int drops,
+                        const struct usb_endpoint *add, int adds)
+{
+    uint32_t *dropmask = &hc->reconf.drop;
+    uint32_t *addmask = &hc->reconf.add;
+    uint32_t i;
+    int n;
+
+    *dropmask = 0;
+    *addmask = 0;
+    for (n = 0; n < drops; n++) {
+        if (drop[n] < 2 || drop[n] >= XHCI_MAX_DCI || !s->open[drop[n]]) {
+            return -EINVAL;
+        }
+        *dropmask |= 1u << drop[n];
+    }
+    for (n = 0; n < adds; n++) {
+        uint32_t dci = dci_of(&add[n]);
+
+        if (dci < 2 || add[n].type == USB_EP_CONTROL || (*addmask & (1u << dci))) {
+            return -EINVAL;
+        }
+        *addmask |= 1u << dci;
+    }
+    for (i = 2; i < XHCI_MAX_DCI; i++) {
+        if ((*dropmask & (1u << i)) && td_oldest(s, i, 0)) {
+            return -EBUSY;
+        }
+    }
+    return 0;
+}
+
+/** Make the rings and records of the endpoints `add` names, kept apart
+ * from the slot and cleared. Returns 0, or -ENOMEM with none kept. */
+static int reconf_take(struct xhci_ctrl *hc, const struct usb_endpoint *add, int adds)
+{
+    int n;
+    uint32_t j;
+
+    for (n = 0; n < adds; n++) {
+        struct xhci_ep_res *r = &hc->reconf.res[dci_of(&add[n])];
+
+        if (res_alloc(hc, r, add[n].type == USB_EP_ISOCHRONOUS) != 0) {
+            while (n-- > 0) {
+                res_free(hc, &hc->reconf.res[dci_of(&add[n])]);
+            }
+            return -ENOMEM;
+        }
+        k_memset(r->ring, 0, PAGE_SIZE);
+        for (j = 1; j < r->segs; j++) {
+            k_memset(r->more->seg[j], 0, PAGE_SIZE);
+        }
+    }
+    return 0;
+}
+
+/** Fill the input context of a Configure Endpoint that drops the
+ * reconfiguration's `drop` and adds the endpoints `add` names, whose rings
+ * `reconf_take` made. */
+static void reconf_input(struct xhci_ctrl *hc, const struct xhci_slot *s,
+                         const struct usb_endpoint *add, int adds)
+{
+    uint32_t dropmask = hc->reconf.drop;
+    uint32_t addmask = hc->reconf.add;
+    uint32_t *control;
+    uint32_t i, last = 1;
+    int n;
+
+    for (i = 0; i <= XHCI_MAX_DCI; i++) {
+        context_clear(hc, hc->input_ctx, i);
+    }
+    control = context_entry(hc, hc->input_ctx, 0);
+    control[0] = dropmask;
+    control[1] = 0x1u | addmask;
+    for (i = 2; i < XHCI_MAX_DCI; i++) {
+        if ((s->open[i] && !(dropmask & (1u << i))) || (addmask & (1u << i))) {
+            last = i;
+        }
+    }
+    slot_words(s, context_entry(hc, hc->input_ctx, 1), last);
+    for (n = 0; n < adds; n++) {
+        uint32_t dci = dci_of(&add[n]);
+
+        ep_fill(s, context_entry(hc, hc->input_ctx, dci + 1u), &add[n],
+                hc->reconf.res[dci].ring_phys, &hc->reconf.kind[dci]);
+    }
+}
+
+/**
+ * The input context drops and adds in one command, and the slot context's
+ * Context Entries is the highest index open once it has. The added
+ * endpoints' rings and records are made first and kept apart from the slot,
+ * since a dropped endpoint added again must keep its own until the
+ * controller has agreed; `reconf_end` settles them when the command
+ * answers.
+ */
 int xhci_endpoints_reconfigure(struct xhci_ctrl *hc, int device, const int *drop, int drops,
                                const struct usb_endpoint *add, int adds)
 {
-    (void)hc;
-    (void)device;
-    (void)drop;
-    (void)drops;
-    (void)add;
-    (void)adds;
-    return -ENOSYS;
+    struct xhci_slot *s;
+    int rc;
+
+    if (device <= 0 || device > (int)hc->nslots || !hc->slots[device].used || drops < 0 ||
+        adds < 0 || drops + adds == 0 || (drops > 0 && !drop) || (adds > 0 && !add)) {
+        return -EINVAL;
+    }
+    if (xhci_command_busy(hc) || hc->reconf.active) {
+        return -EBUSY;
+    }
+    s = &hc->slots[device];
+    rc = reconf_masks(hc, s, drop, drops, add, adds);
+    if (rc == 0) {
+        rc = reconf_take(hc, add, adds);
+    }
+    if (rc != 0) {
+        return rc;
+    }
+    reconf_input(hc, s, add, adds);
+    hc->reconf.active = 1;
+    hc->reconf.device = device;
+    xhci_barrier();
+    if (xhci_command_issue(hc, TRB_TYPE_CONFIG_EP, (uint64_t)virt_to_phys(hc->input_ctx),
+                           (uint32_t)device) != 0) {
+        reconf_end(hc, 0);
+        return -EBUSY;
+    }
+    return 0;
 }
 
+/** Completions are taken from the queue, then from the late list, which
+ * holds only completions newer than any in the queue. */
 int xhci_poll(struct xhci_ctrl *hc, struct usb_completion *out)
 {
-    if (hc->completion_head == hc->completion_tail) {
-        return 0;
+    if (hc->completion_head != hc->completion_tail) {
+        *out = hc->completions[hc->completion_tail % XHCI_COMPLETIONS];
+        hc->completion_tail++;
+        return 1;
     }
-    *out = hc->completions[hc->completion_tail % XHCI_COMPLETIONS];
-    hc->completion_tail++;
-    return 1;
+    if (hc->late_head) {
+        struct xhci_late *l = hc->late_head;
+
+        *out = l->c;
+        hc->late_head = l->next;
+        if (!hc->late_head) {
+            hc->late_tail = 0;
+        }
+        kfree(l);
+        return 1;
+    }
+    return 0;
 }
 
 /** The record of the transfer submitted under `generation` on `device`, or
@@ -3049,7 +4106,7 @@ static struct xhci_td *td_by_generation(struct xhci_ctrl *hc, int device, uint32
         if (!r) {
             continue;
         }
-        for (i = 0; i < XHCI_TD_RECORDS; i++) {
+        for (i = 0; i < td_count(s, dci); i++) {
             if (r[i].used && r[i].generation == generation) {
                 return &r[i];
             }
@@ -3133,8 +4190,7 @@ int xhci_endpoint_dequeue_here(struct xhci_ctrl *hc, int device, int endpoint)
         return -1;
     }
     s = &hc->slots[device];
-    where = ((uint64_t)s->ring_phys[endpoint] + s->enqueue[endpoint] * TRB_WORDS * 4u) |
-            (uint64_t)s->cycle[endpoint];
+    where = ring_addr(s, (uint32_t)endpoint, s->enqueue[endpoint]) | (uint64_t)s->cycle[endpoint];
     return xhci_command_issue(hc, TRB_TYPE_SET_TR_DEQUEUE, where,
                               (uint32_t)device | ((uint32_t)endpoint << 16));
 }
@@ -3148,11 +4204,16 @@ void xhci_endpoint_retire_all(struct xhci_ctrl *hc, int device, int endpoint)
         !hc->slots[device].used) {
         return;
     }
+    if (hc->slots[device].kind[endpoint].iso) {
+        iso_retire(hc, device, (uint32_t)endpoint);
+        hc->slots[device].ep_state[endpoint] = XHCI_EP_STOPPED;
+        return;
+    }
     r = td_records(&hc->slots[device], (uint32_t)endpoint);
     if (!r) {
         return;
     }
-    for (i = 0; i < XHCI_TD_RECORDS; i++) {
+    for (i = 0; i < td_count(&hc->slots[device], (uint32_t)endpoint); i++) {
         if (r[i].used) {
             r[i].retired = 1;
         }
