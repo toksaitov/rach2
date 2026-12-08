@@ -1,15 +1,16 @@
 #!/bin/sh
 # Run one ScreenCast check inside a running Wayland session.
 #
-#   run.sh [-f] [-n FRAMES] [-t SECONDS] BIN OUT
+#   run.sh [-f] [-i] [-n FRAMES] [-t SECONDS] BIN OUT
 #
 # Run as the session's user with WAYLAND_DISPLAY and DBUS_SESSION_BUS_ADDRESS
 # of the session, whose portal offers ScreenCast through
 # xdg-desktop-portal-wlr with its chooser off. It replaces the running
 # portal-wlr, or starts it, with one that logs at TRACE level to
 # OUT/xdpw.log, starts BIN/pattern (full screen with -f), waits for its first
-# frame, runs BIN/consumer for FRAMES frames (60) into OUT/consumer.log and
-# stops the client. With -t, timeout(1) stops the consumer after SECONDS, for
+# frame, runs BIN/consumer for FRAMES frames (60) into OUT/consumer.log, with
+# -i offering the implicit modifier alone where EGL lists none, and stops
+# the client. With -t, timeout(1) stops the consumer after SECONDS, for
 # a developer's run that must end; a suite gives none. It then compares the
 # buffer types: every frame's type in the consumer's log, and every type
 # portal-wlr logged as it added a buffer to the stream (`selected
@@ -20,17 +21,18 @@
 #
 # and exits 0 when the consumer passed and the types agree.
 set -eu
-full='' frames=60 limit=''
-while getopts fn:t: o; do
+full='' implicit='' frames=60 limit=''
+while getopts fin:t: o; do
     case $o in
         f) full=-f ;;
+        i) implicit=-i ;;
         n) frames=$OPTARG ;;
         t) limit="timeout -k 10 $OPTARG" ;;
         *) exit 2 ;;
     esac
 done
 shift $((OPTIND - 1))
-[ $# -eq 2 ] || { echo "usage: run.sh [-f] [-n FRAMES] [-t SECONDS] BIN OUT" >&2; exit 2; }
+[ $# -eq 2 ] || { echo "usage: run.sh [-f] [-i] [-n FRAMES] [-t SECONDS] BIN OUT" >&2; exit 2; }
 bin=$1
 out=$2
 mkdir -p "$out"
@@ -79,8 +81,8 @@ await "$out/pattern.log" '^pattern: drawing ' pattern
 cat "$out/pattern.log"
 
 status=0
-# shellcheck disable=SC2086 # the limit is words
-$limit "$bin/consumer" -n "$frames" > "$out/consumer.log" 2>&1 || status=$?
+# shellcheck disable=SC2086 # the limit is words, and -i may be empty
+$limit "$bin/consumer" $implicit -n "$frames" > "$out/consumer.log" 2>&1 || status=$?
 cat "$out/consumer.log"
 kill "$client" 2>/dev/null || true
 wait "$client" 2>/dev/null || true
