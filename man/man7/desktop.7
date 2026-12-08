@@ -89,8 +89,12 @@ which
 writes.
 A missing or unknown choice falls back to the default, and to the first
 offered session in sorted order when that is missing too.
-Without autostart no session starts at boot, so that the console's login
-keeps the screen and the keyboard.
+Without autostart, or with the word
+.Ql rach2.desktop=console
+on the kernel's command line, which the installed disk's menu entry
+.Dq Start Rach2 with no desktop
+gives, no session starts at boot, so that the console's login keeps the
+screen and the keyboard; a session still starts on request.
 .Sh SESSIONS
 .Ql rach2-session NAME
 runs session NAME as the desktop user; with no NAME, the chosen one.
