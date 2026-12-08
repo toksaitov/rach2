@@ -737,6 +737,12 @@ awk -v root="$TREE" '{
 }' "$WORK/loaders.cache" > "$pixbuf/2.10.0/loaders.cache"
 "$TREE$GNU_LOADER" --library-path "$libpath" "$TREE/usr/bin/update-mime-database" \
     "$TREE/usr/share/mime"
+# The desktop entries' MIME types and scheme handlers, such as Zoom's
+# zoommtg:, which xdg-open reads, where a closure has desktop-file-utils.
+if [ -f "$TREE/usr/bin/update-desktop-database" ]; then
+    "$TREE$GNU_LOADER" --library-path "$libpath" "$TREE/usr/bin/update-desktop-database" \
+        "$TREE/usr/share/applications"
+fi
 # glibc's install leaves out the iconv module cache when it cross-builds.
 # Without it each iconv_open reads gconv-modules and searches the module
 # graph in find_derivation, which allocates each step on the stack: IGT's
