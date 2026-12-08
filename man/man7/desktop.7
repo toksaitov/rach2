@@ -191,7 +191,15 @@ and
 headless, and
 .Ql WLR_RENDERER=pixman
 for Pixman.
-The kiosk's launcher turns them into Weston's
+It also sets
+.Ql WLR_RENDERER=pixman
+on a virtio-gpu without virgl, whose
+.Pa /sys/class/drm/cardN/device/features
+begins with 0: there Mesa's GL is llvmpipe, wlroots would commit each
+frame before llvmpipe has drawn it, and the device copies the frame to
+the host at the commit.
+Weston waits for llvmpipe and keeps GL there.
+The kiosk's launcher turns the three variables into Weston's
 .Fl -backend ,
 .Fl -drm-device
 and
