@@ -700,6 +700,12 @@ def takebacks():
     return len(re.findall(r"console: card\d+: \d+x\d+, the font at \d+x", log))
 
 
+def returns():
+    """Count the console's returns from a master that the kernel logged."""
+    log = subprocess.check_output(["dmesg"], text=True, errors="replace")
+    return len(re.findall(r"console: card\d+: taken back from a master", log))
+
+
 def cmd_end():
     """End the session with SIGUSR2 to the supervisor and check that no
     process of uid 1001 is left and that the console took the card back."""
@@ -824,8 +830,10 @@ def cmd_terminal():
     one that maps later may take the keyboard; then wait for
     xfce4-terminal's toplevel, active, which the scenario opens with
     Super+Return, and remove the reply file the line it types there
-    writes."""
+    writes. The console must not take the card back between Xfce and Sway,
+    since it would draw its text there."""
     state = load()
+    before = returns()
     if SWITCH_OUT.exists():
         SWITCH_OUT.unlink()
     owned(state, "org.xfce.SessionManager")
@@ -842,9 +850,11 @@ def cmd_terminal():
         fail("the switch's generation %d is not after Xfce's %d" % (gen, state["generation"]))
     pid = serve(gen, "sway", user=True)
     ended(state["generation"])
+    if returns() != before:
+        fail("the console took the card back between Xfce and Sway")
     adopt("sway", gen, pid)
     say("desktops: result: switch: accepted %d from Xfce's terminal, Xfce's generation %d ended, "
-        "sway serving as %d" % (gen, state["generation"], pid))
+        "sway serving as %d, no console between them" % (gen, state["generation"], pid))
 
 
 def request(line):
