@@ -31,6 +31,16 @@
 # build host. Both may write in SCRATCH, an empty directory of the package's
 # own that is removed when it is staged.
 #
+# A recipe of a program that Debian packages sets instead
+#
+#   DEBIAN   the Debian packages that are the program, which LAYER/NAME.list
+#            must pin at VERSION, so that the recipe and the list name one
+#            release
+#
+# and may leave FILES, NOTICES and package_stage out: the desktops closure
+# installs the packages of the list, their copyright files with them, and the
+# stage holds only what package_stage lays out, nothing when it is left out.
+#
 # A download is kept in vendor/gnu/downloads/LAYER/NAME/ once and checked
 # against its digest each time `fetched` names it; a file with another digest
 # is removed and refused. It is downloaded to FILE.PID.part and renamed, so
@@ -152,15 +162,35 @@ load()
     LICENSE=
     FILES=
     NOTICES=
+    DEBIAN=
     # shellcheck disable=SC1090 # the recipe is chosen at run time
     . "$recipe"
-    for var in VERSION LICENSE FILES NOTICES; do
+    required="VERSION LICENSE FILES NOTICES"
+    [ -z "$DEBIAN" ] || required="VERSION LICENSE"
+    for var in $required; do
         if eval "[ -z \"\$$var\" ]"; then
             echo "gnu: $LAYER: $NAME: the recipe sets no $var" >&2
             exit 1
         fi
     done
     DL="$GNU/downloads/$LAYER/$NAME"
+}
+
+# debian_pinned: check that the Debian list of the package pins each of
+# DEBIAN at VERSION, as `PACKAGE=VERSION ARCH`.
+debian_pinned()
+{
+    list="$GNU/$LAYER/$NAME.list"
+    if [ ! -f "$list" ]; then
+        echo "gnu: $LAYER: $NAME: the recipe names Debian's $DEBIAN, but there is no $list" >&2
+        return 1
+    fi
+    for p in $DEBIAN; do
+        if ! awk -v want="$p=$VERSION" '$1 == want { found = 1 } END { exit !found }' "$list"; then
+            echo "gnu: $LAYER: $NAME: $list does not pin $p at $VERSION" >&2
+            return 1
+        fi
+    done
 }
 
 # emulated_libraries: where the build host is not x86 and QEMU's user-mode
@@ -198,11 +228,19 @@ stage()
     if command -v package_verify > /dev/null 2>&1; then
         package_verify
     fi
+    if [ -n "$DEBIAN" ]; then
+        debian_pinned
+    fi
 
     STAGE="$GNU_OUT/$LAYER/$NAME"
     rm -rf "$STAGE"
     mkdir -p "$STAGE"
-    package_stage "$STAGE"
+    if command -v package_stage > /dev/null 2>&1; then
+        package_stage "$STAGE"
+    elif [ -z "$DEBIAN" ]; then
+        echo "gnu: $LAYER: $NAME: the recipe defines no package_stage" >&2
+        exit 1
+    fi
     for n in $NOTICES; do
         if [ ! -f "$STAGE/$n" ]; then
             echo "gnu: $LAYER: $NAME: the stage has no $n" >&2
