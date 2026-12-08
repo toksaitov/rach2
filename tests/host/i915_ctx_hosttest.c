@@ -52,7 +52,8 @@
  * notice, 80-55's merge and timeline point that ask for no signal, and
  * 80-61's callback asked for once the breadcrumb is written, which does
  * not count, and retirement before the interrupt, which parks the GT for
- * a request listened for while it ran;
+ * a request listened for while it ran; 91-5a's counts of each engine's
+ * requests submitted and retired, which i915_engine_info prints;
  * GETPARAM and I915_QUERY row
  * by row; GET_RESET_STATS; 78-5c's THROTTLE, which IGT calls at each open;
  * and 78-11a.2's REG_READ of the render ring's timestamp, which the model
@@ -1637,6 +1638,114 @@ static void row_requests(void)
     done(&m);
 }
 
+/** Run one request on `ce` to its end and let it go: 1 when it was made
+ * and completed, with `error` its fence's error, else 0. */
+static int run_one(struct intel_context *ce, int error)
+{
+    struct i915_request *rq = submit(ce, 0, 0);
+    int ok;
+
+    if (!rq) {
+        return 0;
+    }
+    ok = i915_request_wait(rq, 0, 100000000) == 0 && rq->fence.base.error == error;
+    i915_request_put(rq);
+    return ok;
+}
+
+/**
+ * 91-5a: each engine counts the requests given to the chip and those
+ * retired with their breadcrumb written and no error, which
+ * i915_engine_info prints. Here, work: requests on one engine move its
+ * counts alone.
+ */
+static void row_request_counts(void)
+{
+    struct i915_model m;
+    struct drm_i915_private *i915 = fresh(&m);
+    struct i915_engine *rcs = &i915->gt.engine[I915_RCS0], *bcs = &i915->gt.engine[I915_BCS0];
+    struct intel_context *r = engine_of(&file_a, 0, I915_RCS0);
+    struct intel_context *b = engine_of(&file_a, 0, I915_BCS0);
+    uint64_t rs, rt, bs, bt;
+    int ok;
+
+    warm(r);
+    warm(b);
+    i915_retire_requests(i915);
+    CHECK("counts: the warm-up requests counted, each retired",
+          rcs->submitted >= 1 && rcs->retired == rcs->submitted && bcs->submitted >= 1 &&
+              bcs->retired == bcs->submitted);
+    rs = rcs->submitted;
+    rt = rcs->retired;
+    bs = bcs->submitted;
+    bt = bcs->retired;
+    ok = run_one(r, 0) && run_one(r, 0) && run_one(r, 0);
+    CHECK("counts: three render requests given to the chip, the blitter's counts unmoved",
+          ok && rcs->submitted == rs + 3u && bcs->submitted == bs && bcs->retired == bt);
+    i915_retire_requests(i915);
+    CHECK("counts: and the three retired", rcs->retired == rt + 3u);
+    ok = run_one(b, 0);
+    i915_retire_requests(i915);
+    CHECK("counts: a blitter request moves the blitter's counts alone",
+          ok && bcs->submitted == bs + 1u && bcs->retired == bt + 1u && rcs->submitted == rs + 3u &&
+              rcs->retired == rt + 3u);
+    intel_context_put(r);
+    intel_context_put(b);
+    done(&m);
+}
+
+/**
+ * 91-5a: a request not yet done is submitted but not retired, one of a
+ * banned context retires with EIO uncounted, a refused add is in neither
+ * count, and the unplug's cancel retires nothing.
+ */
+static void row_request_counts_failed(void)
+{
+    struct i915_model m;
+    struct drm_i915_private *i915 = fresh(&m);
+    struct i915_engine *rcs = &i915->gt.engine[I915_RCS0];
+    struct intel_context *r = engine_of(&file_a, 0, I915_RCS0);
+    struct i915_model_ring *rr = i915_model_ring_state(&m, 0);
+    struct i915_request *rq = 0;
+    uint64_t rs, rt;
+    int ok;
+
+    warm(r);
+    i915_retire_requests(i915);
+    rs = rcs->submitted;
+    rt = rcs->retired;
+    r->banned = 1;
+    ok = run_one(r, -EIO);
+    r->banned = 0;
+    i915_retire_requests(i915);
+    CHECK("counts: a banned context's request given to the chip, retired with EIO uncounted",
+          ok && rcs->submitted == rs + 1u && rcs->retired == rt);
+
+    submit_after = 6; /* the invalidation, the directory's load in four, the switch */
+    ok = i915_request_create(r, &rq) == 0 && i915_request_add(rq) == -EIO;
+    if (rq) {
+        i915_request_put(rq);
+    }
+    submit_after = -1;
+    CHECK("counts: a request whose add the ring refuses is in neither count",
+          ok && rcs->submitted == rs + 1u && rcs->retired == rt);
+
+    rr->stuck = 1;
+    rq = submit(r, 0, 0);
+    i915_retire_requests(i915);
+    CHECK("counts: a request the stuck ring has not done is submitted, not retired",
+          rq && rcs->submitted == rs + 2u && rcs->retired == rt);
+    i915_requests_unplug(i915);
+    CHECK("counts: the unplug's cancel retires nothing",
+          rq && rq->fence.base.error == -EIO && rcs->retired == rt);
+    if (rq) {
+        i915_request_put(rq);
+    }
+    rr->stuck = 0;
+    intel_context_put(r);
+    done(&m);
+}
+
 /** A fence callback that does nothing, a listener as the flip's is. */
 static void park_listener(struct dma_fence *fence, struct dma_fence_cb *cb)
 {
@@ -2690,6 +2799,8 @@ int main(void)
     row_engine_maps();
     row_engines_raced();
     row_requests();
+    row_request_counts();
+    row_request_counts_failed();
     row_park_unwatched();
     row_park_waited();
     row_park_watched();

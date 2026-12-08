@@ -309,7 +309,8 @@ static void trace_request(struct i915_request *rq, enum drm_frame_event event)
  * moves RING_TAIL: a request of a banned context fails with -EIO, as
  * Linux's __i915_request_submit fails one whose context may not run, a
  * request whose fence holds an error keeps only its breadcrumb, and the
- * requests that waited to see one given to the chip are told. Under the
+ * requests that waited to see one given to the chip are told; each given
+ * to the chip is counted in the engine's `submitted`. Under the
  * engine's lock, held throughout, so that the worker and an add on
  * another processor give the chip their requests one after the other and
  * RING_TAIL never moves back, as Linux's i915_request_submit holds the
@@ -325,6 +326,7 @@ static void engine_submit(struct drm_i915_private *i915, struct i915_engine *e)
     first = e->queued;
     while ((rq = e->queued) != 0 && rq->awaits == 0) {
         rq->submitted = 1;
+        e->submitted++;
         last = rq;
         e->queued = rq->next;
     }
@@ -929,7 +931,9 @@ static void gt_park(struct drm_i915_private *i915)
  * Take from `e`'s list each request whose breadcrumb is written, or every
  * one for a cancel (`all`), oldest first, its fence signalled, its
  * waitboost let go, and release it; with `end` set, only those before it,
- * and the fences of the rest are left to the interrupt. The user interrupt
+ * and the fences of the rest are left to the interrupt. A request whose
+ * breadcrumb is written and whose fence holds no error is counted in the
+ * engine's `retired`, which a cancel leaves alone. The user interrupt
  * stays armed until the GT parks. Each finished request moves the ring's
  * head to its end, as Linux's i915_request_retire, so that the room it
  * took is free again;
@@ -972,6 +976,9 @@ static void engine_retire(struct drm_i915_private *i915, struct i915_engine *e, 
         } else {
             /* The caller's pass parks the GT itself: no kick. */
             (void)request_signal_locked(e, rq);
+            if (rq->fence.base.error == 0) {
+                e->retired++;
+            }
         }
     }
     if (!e->requests) {

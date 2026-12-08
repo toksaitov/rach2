@@ -1149,6 +1149,16 @@ running engine its state, registers, requests on the chip with the
 commands of each, status page and interrupts, as Linux's
 .Fn intel_engine_dump
 prints them.
+Each engine's block also has a line Linux's has not, after its reset count:
+.Bd -literal -offset indent
+Requests submitted: N, retired: M
+.Ed
+.Pp
+the requests the engine was given and those it retired with no error
+since the driver bound the device.
+A program reads the line for
+.Pa vcs0
+before and after a run to see that the video engine did work.
 .It Pa dri/DEVICE/i915_gem_objects
 Mode 0444.
 .Bd -literal -offset indent

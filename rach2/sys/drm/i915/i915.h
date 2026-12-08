@@ -383,6 +383,11 @@ struct i915_irq {
  * are. `kick` is set, under `lock`, when a request's last fence signals
  * outside the big kernel lock, and the submission worker then moves the
  * tail (i915_request.c).
+ *
+ * Counts. `submitted` counts the requests given to the chip and `retired`
+ * those retired with their breadcrumb written and no error, since the GT
+ * was made, for i915_engine_info, whose difference across a run shows the
+ * engine did its work. Both change under `lock`.
  */
 struct i915_request;
 struct intel_context;
@@ -433,6 +438,8 @@ struct i915_engine {
     uint32_t hc_hws;
     uint8_t hc_stopped;
     uint64_t hc_first;
+    uint64_t submitted;
+    uint64_t retired;
 };
 
 /* The aliasing PPGTT's shape (gt/intel_gtt.h): 512 directory entries, each

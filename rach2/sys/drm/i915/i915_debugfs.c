@@ -1065,13 +1065,16 @@ static void engine_request(struct emit *e, struct i915_engine *en, struct i915_r
 
 /**
  * Append engine `en` as Linux's intel_engine_dump for a legacy ring: its
- * wake and resets, its properties, its requests on the ring, the hung one
- * first, its registers, its status page, and its interrupt.
+ * wake and resets, the requests it was given and retired successfully
+ * since the GT was made, a line Linux's has not, its properties, its
+ * requests on the ring, the hung one first, its registers, its status
+ * page, and its interrupt.
  */
 static void engine_dump(struct emit *e, struct drm_i915_private *i915, struct i915_engine *en,
                         int i)
 {
     uint32_t base = en->mmio_base, ctl, mode, flags;
+    uint64_t submitted, retired;
     struct i915_request *rq, *hung = 0;
     int started = 1;
 
@@ -1083,6 +1086,11 @@ static void engine_dump(struct emit *e, struct drm_i915_private *i915, struct i9
     emit_s(e, "\tBarriers?: no\n\tForcewake: 0 domains, 0 active\n");
     emitf(e, "\tReset count: %u (global %u)\n",
           i915->gt.reset_engine_count[i915_engine_uabi_class(en)], i915->gt.reset_count);
+    flags = spin_lock_irqsave(&en->lock);
+    submitted = en->submitted;
+    retired = en->retired;
+    spin_unlock_irqrestore(&en->lock, flags);
+    emitf(e, "\tRequests submitted: %Lu, retired: %Lu\n", submitted, retired);
     emitf(e, "\tProperties:\n\t\theartbeat_interval_ms: %u [default %u]\n",
           I915_HEARTBEAT_INTERVAL_MS, I915_HEARTBEAT_INTERVAL_MS);
     emit_s(e, "\t\tmax_busywait_duration_ns: 8000 [default 8000]\n"
