@@ -1,0 +1,559 @@
+{
+  "schema_version": 1,
+  "family_id": "machine.obs",
+  "summary": "OBS Studio recording the screen and a tone in each desktop that offers ScreenCast, the file judged on the host, each case a boot of its own",
+  "cases": [
+    {
+      "case_id": "machine.obs.xfce",
+      "behavior": "OBS Studio 30.2.3 started from the menu of Xfce on labwc on virgl, set up through its own WebSocket server in that launch, recording 10 s of the screen, with the pattern client's position marks full screen, and a 1 kHz tone at -12 dBFS played into the default sink; the file judged on the host, and the desktop user's configuration put back",
+      "units": [
+        "tests/graphics/obs.py",
+        "tests/graphics/screencast",
+        "vendor/gnu/apps",
+        "vendor/gnu/desktops",
+        "vendor/gnu/desktop"
+      ],
+      "domain": "machine",
+      "architectures": [
+        "x86_64"
+      ],
+      "workload": {
+        "arguments": [],
+        "inputs": {
+          "session": "xfce",
+          "record_seconds": 10,
+          "frames_per_second": 30,
+          "tone_hz": 1000,
+          "tone_level": "-12 dBFS",
+          "tone_seconds": 8,
+          "least_frames": 270,
+          "least_steps": 270
+        },
+        "repetitions": 1,
+        "seed": null
+      },
+      "requirements": {
+        "host_api": "c",
+        "tools": [
+          "python3",
+          "ffmpeg",
+          "ffprobe"
+        ],
+        "features": {}
+      },
+      "execution": {
+        "program": "obs_scenario",
+        "stdin": null,
+        "role": "ordinary",
+        "privileges": "an ordinary user",
+        "isolation": [
+          {
+            "fixture": "scratch"
+          }
+        ],
+        "children": "none",
+        "cleanup": "the probe stops OBS and the pattern client and puts back the desktop user's portal-wlr and OBS configuration on every exit, from handlers installed before its first write; libetude-case stops the machine, and the probe keeps its logs and the recording in the guest's /tmp alone"
+      },
+      "steps": [
+        {
+          "step_id": "boot",
+          "stage": "boot",
+          "machine": "obs",
+          "does": "boot the GNU root that has OBS, on virgl with HD Audio, open the guest command channel after login, and give the guest the probe and the pattern client's sources"
+        },
+        {
+          "step_id": "session",
+          "stage": "execute",
+          "machine": "obs",
+          "does": "keep the desktop user's portal-wlr and OBS configuration aside, write the case's, build the pattern client, start the xfce session by desktopctl switch and read its output's size"
+        },
+        {
+          "step_id": "menu",
+          "stage": "execute",
+          "machine": "obs",
+          "does": "once the screen settles, open the Whisker menu by Super through QMP, type OBS Studio and press Return, and wait for OBS's toplevel"
+        },
+        {
+          "step_id": "setup",
+          "stage": "execute",
+          "machine": "obs",
+          "does": "through OBS's WebSocket server: its version, the canvas at the output's size and 30 frames a second, the Simple output mode with x264 into Matroska, a PipeWire screen source and Desktop Audio on the default sink's monitor, and wait until the source has the output's size"
+        },
+        {
+          "step_id": "record",
+          "stage": "execute",
+          "machine": "obs",
+          "does": "draw the pattern client full screen with its position marks, record 10 s by OBS's own count with the tone played by paplay into the default sink, and keep the file"
+        },
+        {
+          "step_id": "restore",
+          "stage": "execute",
+          "machine": "obs",
+          "does": "stop the pattern client and OBS and put back the desktop user's configuration"
+        },
+        {
+          "step_id": "collect",
+          "stage": "execute",
+          "machine": "obs",
+          "does": "fetch the recording and the probe's logs as evidence"
+        },
+        {
+          "step_id": "judge",
+          "stage": "execute",
+          "does": "decode the recording on the host with ffprobe and ffmpeg and read its frames and its sound with the probe's judge"
+        }
+      ],
+      "machines": [
+        {
+          "machine_id": "obs",
+          "qemu": {
+            "kernel": "kernel",
+            "initrd": null,
+            "disks": [
+              {
+                "name": "gnu-disk",
+                "base": "obs-image",
+                "cluster_bytes": 65536,
+                "bus": "virtio"
+              }
+            ],
+            "cpu": "max",
+            "processors": 4,
+            "memory_bytes": 4294967296,
+            "firmware": "direct",
+            "devices": [],
+            "boot_options": [
+              "rach2.root=ext2"
+            ],
+            "display": "virgl",
+            "audio": "hda",
+            "audio_backend": "none"
+          },
+          "console": "serial",
+          "qmp": true,
+          "helper": false
+        }
+      ],
+      "services": [],
+      "assertions": [
+        {
+          "assertion_id": "session",
+          "checks": "the xfce session serves as uid 1001 from the supervisor, with the case's configuration written and the pattern client built",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "menu",
+          "checks": "a new process obs of uid 1001, started by the session and not by the probe, maps OBS's toplevel",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "setup",
+          "checks": "OBS is 30.2.3, takes the canvas at the output's size at 30 frames a second, the Simple output mode with x264 into Matroska, the screen source and Desktop Audio on the default sink's monitor, and the source reaches the output's size",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "record",
+          "checks": "the pattern client draws full screen at the output's size with its marks, OBS records 10 s by its own count while paplay plays the tone to its end, and the file is kept",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "restore",
+          "checks": "OBS and the pattern client have exited, and portal-wlr's and OBS's configuration in the desktop user's home are as the case found them",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "tracks",
+          "checks": "the file holds one H.264 track at the output's size and one AAC track",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "marks",
+          "checks": "each decoded frame has the five position marks, each with its own code in its own place, so a flipped, cropped or scaled capture fails",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "steps",
+          "checks": "the step read from each frame never goes back, and at least 270 frames have a step read and 270 distinct steps",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "tone",
+          "checks": "for at least 7 of the audio track's seconds, its strongest frequency is within 10 Hz of 1 kHz and its level within 6 dB of -12 dBFS",
+          "source": "scenario"
+        }
+      ],
+      "branches": [],
+      "termination": {
+        "end": "exited",
+        "value": 0
+      },
+      "progress": [
+        {
+          "witness_id": "stage",
+          "kind": "step",
+          "means": "a step of the manifest has ended",
+          "limit": 8
+        }
+      ],
+      "bounds": {
+        "case": {
+          "floor_us": 5000000,
+          "initial_us": 1320000000,
+          "ceiling_us": 3960000000
+        },
+        "gap": {
+          "floor_us": 1000000,
+          "initial_us": 900000000,
+          "ceiling_us": 2700000000
+        },
+        "stages": {
+          "prepare": {
+            "floor_us": 100000,
+            "initial_us": 30000000,
+            "ceiling_us": 120000000
+          },
+          "boot": {
+            "floor_us": 1000000,
+            "initial_us": 900000000,
+            "ceiling_us": 1800000000
+          },
+          "cleanup": {
+            "floor_us": 100000,
+            "initial_us": 30000000,
+            "ceiling_us": 120000000
+          }
+        }
+      },
+      "resources": {
+        "cpu_millis": 4000,
+        "cpu_ceiling_millis": 4000,
+        "memory_bytes": 5368709120,
+        "disk_bytes": 21474836480,
+        "locks": [],
+        "ports": 0,
+        "loop_devices": 0
+      },
+      "prepare": [
+        {
+          "name": "kernel",
+          "node": "rach2/kernel",
+          "per_architecture": true
+        },
+        {
+          "name": "obs-image",
+          "node": "images/obs-test.disk",
+          "per_architecture": true
+        },
+        {
+          "name": "demo-password",
+          "node": "tests/cases/credentials/rach2_demo_password",
+          "per_architecture": false
+        },
+        {
+          "name": "obs-probe",
+          "node": "tests/graphics/obs.py",
+          "per_architecture": false
+        },
+        {
+          "name": "pattern-sources",
+          "node": "tests/graphics/obs-pattern.tar",
+          "per_architecture": false
+        },
+        {
+          "name": "obs_scenario",
+          "node": "tests/cases/machine/obs_scenario",
+          "per_architecture": false
+        }
+      ],
+      "timing": [
+        {
+          "kind": "injected_delay",
+          "where": "tests/cases/machine/obs_scenario.c:156",
+          "assumes": "a half-second pause spaces QMP's screen dumps while the scenario waits for the screen to settle and then for the menu to show; the result depends on what the dumps show, never on the elapsed host time",
+          "uncertainty_us": null
+        }
+      ],
+      "native": {
+        "plan": "none",
+        "class": "QEMU",
+        "reason": "the case reads QEMU's display through QMP and records from virgl; the Lenovo's obs case of tests/native records with the GPU's encoder"
+      }
+    },
+    {
+      "case_id": "machine.obs.sway",
+      "behavior": "OBS Studio 30.2.3 started from the menu of Sway on virgl, set up through its own WebSocket server in that launch, recording 10 s of the screen, with the pattern client's position marks full screen, and a 1 kHz tone at -12 dBFS played into the default sink; the file judged on the host, and the desktop user's configuration put back",
+      "units": [
+        "tests/graphics/obs.py",
+        "tests/graphics/screencast",
+        "vendor/gnu/apps",
+        "vendor/gnu/desktops",
+        "vendor/gnu/desktop"
+      ],
+      "domain": "machine",
+      "architectures": [
+        "x86_64"
+      ],
+      "workload": {
+        "arguments": [],
+        "inputs": {
+          "session": "sway",
+          "record_seconds": 10,
+          "frames_per_second": 30,
+          "tone_hz": 1000,
+          "tone_level": "-12 dBFS",
+          "tone_seconds": 8,
+          "least_frames": 270,
+          "least_steps": 270
+        },
+        "repetitions": 1,
+        "seed": null
+      },
+      "requirements": {
+        "host_api": "c",
+        "tools": [
+          "python3",
+          "ffmpeg",
+          "ffprobe"
+        ],
+        "features": {}
+      },
+      "execution": {
+        "program": "obs_scenario",
+        "stdin": null,
+        "role": "ordinary",
+        "privileges": "an ordinary user",
+        "isolation": [
+          {
+            "fixture": "scratch"
+          }
+        ],
+        "children": "none",
+        "cleanup": "the probe stops OBS and the pattern client and puts back the desktop user's portal-wlr and OBS configuration on every exit, from handlers installed before its first write; libetude-case stops the machine, and the probe keeps its logs and the recording in the guest's /tmp alone"
+      },
+      "steps": [
+        {
+          "step_id": "boot",
+          "stage": "boot",
+          "machine": "obs",
+          "does": "boot the GNU root that has OBS, on virgl with HD Audio, open the guest command channel after login, and give the guest the probe and the pattern client's sources"
+        },
+        {
+          "step_id": "session",
+          "stage": "execute",
+          "machine": "obs",
+          "does": "keep the desktop user's portal-wlr and OBS configuration aside, write the case's, build the pattern client, start the sway session by desktopctl switch and read its output's size"
+        },
+        {
+          "step_id": "menu",
+          "stage": "execute",
+          "machine": "obs",
+          "does": "once the screen settles, open Sway's launcher by Super+D through QMP, type OBS Studio and press Return, and wait for OBS's toplevel"
+        },
+        {
+          "step_id": "setup",
+          "stage": "execute",
+          "machine": "obs",
+          "does": "through OBS's WebSocket server: its version, the canvas at the output's size and 30 frames a second, the Simple output mode with x264 into Matroska, a PipeWire screen source and Desktop Audio on the default sink's monitor, and wait until the source has the output's size"
+        },
+        {
+          "step_id": "record",
+          "stage": "execute",
+          "machine": "obs",
+          "does": "draw the pattern client full screen with its position marks, record 10 s by OBS's own count with the tone played by paplay into the default sink, and keep the file"
+        },
+        {
+          "step_id": "restore",
+          "stage": "execute",
+          "machine": "obs",
+          "does": "stop the pattern client and OBS and put back the desktop user's configuration"
+        },
+        {
+          "step_id": "collect",
+          "stage": "execute",
+          "machine": "obs",
+          "does": "fetch the recording and the probe's logs as evidence"
+        },
+        {
+          "step_id": "judge",
+          "stage": "execute",
+          "does": "decode the recording on the host with ffprobe and ffmpeg and read its frames and its sound with the probe's judge"
+        }
+      ],
+      "machines": [
+        {
+          "machine_id": "obs",
+          "qemu": {
+            "kernel": "kernel",
+            "initrd": null,
+            "disks": [
+              {
+                "name": "gnu-disk",
+                "base": "obs-image",
+                "cluster_bytes": 65536,
+                "bus": "virtio"
+              }
+            ],
+            "cpu": "max",
+            "processors": 4,
+            "memory_bytes": 4294967296,
+            "firmware": "direct",
+            "devices": [],
+            "boot_options": [
+              "rach2.root=ext2"
+            ],
+            "display": "virgl",
+            "audio": "hda",
+            "audio_backend": "none"
+          },
+          "console": "serial",
+          "qmp": true,
+          "helper": false
+        }
+      ],
+      "services": [],
+      "assertions": [
+        {
+          "assertion_id": "session",
+          "checks": "the sway session serves as uid 1001 from the supervisor, with the case's configuration written and the pattern client built",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "menu",
+          "checks": "a new process obs of uid 1001, started by the session and not by the probe, maps OBS's toplevel",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "setup",
+          "checks": "OBS is 30.2.3, takes the canvas at the output's size at 30 frames a second, the Simple output mode with x264 into Matroska, the screen source and Desktop Audio on the default sink's monitor, and the source reaches the output's size",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "record",
+          "checks": "the pattern client draws full screen at the output's size with its marks, OBS records 10 s by its own count while paplay plays the tone to its end, and the file is kept",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "restore",
+          "checks": "OBS and the pattern client have exited, and portal-wlr's and OBS's configuration in the desktop user's home are as the case found them",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "tracks",
+          "checks": "the file holds one H.264 track at the output's size and one AAC track",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "marks",
+          "checks": "each decoded frame has the five position marks, each with its own code in its own place, so a flipped, cropped or scaled capture fails",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "steps",
+          "checks": "the step read from each frame never goes back, and at least 270 frames have a step read and 270 distinct steps",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "tone",
+          "checks": "for at least 7 of the audio track's seconds, its strongest frequency is within 10 Hz of 1 kHz and its level within 6 dB of -12 dBFS",
+          "source": "scenario"
+        }
+      ],
+      "branches": [],
+      "termination": {
+        "end": "exited",
+        "value": 0
+      },
+      "progress": [
+        {
+          "witness_id": "stage",
+          "kind": "step",
+          "means": "a step of the manifest has ended",
+          "limit": 8
+        }
+      ],
+      "bounds": {
+        "case": {
+          "floor_us": 5000000,
+          "initial_us": 1320000000,
+          "ceiling_us": 3960000000
+        },
+        "gap": {
+          "floor_us": 1000000,
+          "initial_us": 900000000,
+          "ceiling_us": 2700000000
+        },
+        "stages": {
+          "prepare": {
+            "floor_us": 100000,
+            "initial_us": 30000000,
+            "ceiling_us": 120000000
+          },
+          "boot": {
+            "floor_us": 1000000,
+            "initial_us": 900000000,
+            "ceiling_us": 1800000000
+          },
+          "cleanup": {
+            "floor_us": 100000,
+            "initial_us": 30000000,
+            "ceiling_us": 120000000
+          }
+        }
+      },
+      "resources": {
+        "cpu_millis": 4000,
+        "cpu_ceiling_millis": 4000,
+        "memory_bytes": 5368709120,
+        "disk_bytes": 21474836480,
+        "locks": [],
+        "ports": 0,
+        "loop_devices": 0
+      },
+      "prepare": [
+        {
+          "name": "kernel",
+          "node": "rach2/kernel",
+          "per_architecture": true
+        },
+        {
+          "name": "obs-image",
+          "node": "images/obs-test.disk",
+          "per_architecture": true
+        },
+        {
+          "name": "demo-password",
+          "node": "tests/cases/credentials/rach2_demo_password",
+          "per_architecture": false
+        },
+        {
+          "name": "obs-probe",
+          "node": "tests/graphics/obs.py",
+          "per_architecture": false
+        },
+        {
+          "name": "pattern-sources",
+          "node": "tests/graphics/obs-pattern.tar",
+          "per_architecture": false
+        },
+        {
+          "name": "obs_scenario",
+          "node": "tests/cases/machine/obs_scenario",
+          "per_architecture": false
+        }
+      ],
+      "timing": [
+        {
+          "kind": "injected_delay",
+          "where": "tests/cases/machine/obs_scenario.c:156",
+          "assumes": "a half-second pause spaces QMP's screen dumps while the scenario waits for the screen to settle and then for the menu to show; the result depends on what the dumps show, never on the elapsed host time",
+          "uncertainty_us": null
+        }
+      ],
+      "native": {
+        "plan": "none",
+        "class": "QEMU",
+        "reason": "the case reads QEMU's display through QMP and records from virgl; the Lenovo's obs case of tests/native records with the GPU's encoder"
+      }
+    }
+  ]
+}
