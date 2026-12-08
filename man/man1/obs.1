@@ -82,6 +82,27 @@ the menu entry
 .It Pa ~/.config/obs-studio
 the user's profiles, scene collections, settings and logs
 .El
+.Sh EXAMPLES
+To record the whole screen of the installed machine with its sound,
+encoding on the GPU, as its native case
+.Ql obs
+does: in Settings, under Video, set the base and the output resolution to
+1366x768 and the frame rate to 60; under Advanced, the color format to
+NV12; under Output, the output mode to Advanced, and on its Recording
+tab the format to Matroska and the video encoder to
+.Dq FFmpeg VAAPI H.264 ,
+with CBR at 6000 kb/s and a keyframe every 2 seconds.
+Then add the source
+.Dq Screen Capture (PipeWire)
+to the scene, keep
+.Dq Desktop Audio
+in the mixer, and press Start Recording.
+The log in
+.Pa ~/.config/obs-studio/logs
+names the encoder the recording used,
+.Ql ffmpeg_vaapi_tex .
+The file's picture is 1364x768, since OBS rounds the output's width down
+to a multiple of 4.
 .Sh SEE ALSO
 .Xr ffprobe 1 ,
 .Xr pactl 1 ,
