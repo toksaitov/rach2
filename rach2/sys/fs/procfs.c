@@ -61,6 +61,7 @@
 #include "../proc/tgroup.h"
 #include "../proc/seccomp.h"
 #include "../proc/ns.h"
+#include "../proc/pidfd.h"
 #include "../lib/kirq.h"
 #include "../lib/lockdep.h"
 #include "../lib/rcu.h"
@@ -12291,14 +12292,16 @@ static void procfs_kvm_irqs(struct procfs_text *t, void *vm)
  * O_PATH, O_CLOEXEC and a thread pidfd's O_EXCL, the id of its mount, 0 for an
  * object on none, and its inode number, the four lines Linux gives first. Its
  * length, or -ENOENT for a descriptor that is not open. A dma-buf also gives
- * its supplied name, copied before appending text or the stat can sleep, and a
- * KVM VM its interrupt counts, from a reference taken then. The entry is copied
+ * its supplied name, copied before appending text or the stat can sleep, a
+ * pidfd its Pid and NSpid lines, seen from the PID namespace `pidns_ino` of
+ * the mount (`pidfd_fdinfo_ids`), and a KVM VM its interrupt counts, from a
+ * reference taken then. The entry is copied
  * under its table's lock with a hold on what it names (`fd_peek_hold`), since
  * its owner may close it meanwhile without the big lock, as Linux's `seq_show`
  * takes the file under `file_lock` (fs/proc/fd.c:39-46); the hold is given back
  * before the stat.
  */
-static int procfs_gen_fdinfo(struct procfs_text *t, int pid, int fd)
+static int procfs_gen_fdinfo(struct procfs_text *t, int pid, int fd, uint32_t pidns_ino)
 {
     process_t *p = get_process((uint32_t)pid);
     fd_entry_t copy;
@@ -12306,7 +12309,9 @@ static int procfs_gen_fdinfo(struct procfs_text *t, int pid, int fd)
     char pos[24], name[DMA_BUF_NAME_LEN];
     uint32_t flags, mnt_id;
     uint64_t ino;
+    int32_t ids[NS_LEVELS];
     int named = 0;
+    int nids, i;
 #if defined(__x86_64__) && !defined(RACH2_HOSTTEST)
     void *vm;
 #endif
@@ -12322,6 +12327,7 @@ static int procfs_gen_fdinfo(struct procfs_text *t, int pid, int fd)
             k_memcpy(name, b->name, sizeof(name));
         }
     }
+    nids = pidfd_fdinfo_ids(e, pidns_ino, ids);
 #if defined(__x86_64__) && !defined(RACH2_HOSTTEST)
     vm = kvm_vm_irq_hold(e);
 #endif
@@ -12354,6 +12360,18 @@ static int procfs_gen_fdinfo(struct procfs_text *t, int pid, int fd)
     if (named) {
         ap_str(t, "name:\t");
         ap_str(t, name);
+        ap_ch(t, '\n');
+    }
+    if (nids) {
+        ap_str(t, "Pid:\t");
+        ap_int(t, ids[0]);
+        ap_str(t, "\nNSpid:\t");
+        for (i = 0; i < nids; i++) {
+            if (i) {
+                ap_ch(t, '\t');
+            }
+            ap_int(t, ids[i]);
+        }
         ap_ch(t, '\n');
     }
 #if defined(__x86_64__) && !defined(RACH2_HOSTTEST)
@@ -12551,7 +12569,7 @@ static int procfs_gen_text(struct procfs_text *t, const struct vpath *vp, int pi
     } else if (vp->kind == VNODE_PROC_DISK) {
         len = procfs_gen_disk(t);
     } else if (vp->kind == VNODE_PROC_FDINFO) {
-        len = procfs_gen_fdinfo(t, pid, vp->procfd);
+        len = procfs_gen_fdinfo(t, pid, vp->procfd, vp->pidns_ino);
     } else if (vp->kind == VNODE_PROC_NET_DEV) {
         len = procfs_gen_netdev(t);
     } else if (vp->kind == VNODE_PROC_UPTIME) {

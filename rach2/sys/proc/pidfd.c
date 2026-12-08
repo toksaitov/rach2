@@ -219,6 +219,40 @@ int32_t pidfd_lookup(int fd, process_t **out, int *nonblock)
     return 0;
 }
 
+int pidfd_fdinfo_ids(const fd_entry_t *e, uint32_t pidns_ino, int32_t *ids)
+{
+    const process_t *t;
+    const struct pidns *own;
+    const struct pidns *ns;
+    uint32_t l;
+    int n = 1;
+
+    if (e->ops != &pidfd_ops) {
+        return 0;
+    }
+    t = pidfd_task((const struct pidfd *)e->priv);
+    if (!t) {
+        ids[0] = -1;
+        return 1;
+    }
+    own = proc_pidns(t);
+    for (ns = own; ns; ns = ns->parent) {
+        if (pidns_ino ? ns->c.inum == pidns_ino : ns == proc_pidns(current_proc)) {
+            break;
+        }
+    }
+    if (!ns) {
+        ids[0] = 0;
+        return 1;
+    }
+    /* The first namespace's numbers are the kernel ids. */
+    ids[0] = (int32_t)(ns->level ? t->nspid[ns->level] : t->pid);
+    for (l = ns->level + 1u; l <= own->level; l++) {
+        ids[n++] = (int32_t)t->nspid[l];
+    }
+    return n;
+}
+
 int32_t pidfd_ref_get(int fd, struct pidfd_ref *ref)
 {
     fd_entry_t *e = current_proc ? fd_get(current_proc->fds, fd) : NULL;
