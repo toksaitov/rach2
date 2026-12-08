@@ -10,8 +10,9 @@
  * Start gives and the connection that OpenPipeWireRemote gives, and connects
  * an input stream to that node on that connection. The stream offers every
  * 8-bit RGB format both as DMA-BUF, with the modifiers that EGL reports for
- * the render node RENDER_NODE (the first /dev/dri/renderD* that opens) and
- * the implicit modifier, and in memory; with -m, or when EGL cannot import
+ * the render node RENDER_NODE (the first /dev/dri/renderD* that opens), the
+ * implicit modifier and, where EGL reports none, LINEAR, and in memory; with
+ * -m, or when EGL cannot import
  * DMA-BUFs there, in memory alone. It reads each buffer as PipeWire delivers
  * it, before any conversion: a DMA-BUF through an EGL image, sampled by
  * OpenGL ES into a small framebuffer, a memory buffer directly. After FRAMES
@@ -23,8 +24,12 @@
  *   consumer: format: FORMAT WxH modifier 0xMOD [unfixed of N] | none
  *   consumer: buffers: dmabuf | memory
  *   consumer: frame I: type TYPE, step S | none, votes V, others O
- *   consumer: result: pass|fail: frames N, advancing A, TYPE COUNT...
+ *   consumer: result: pass|fail: frames N, advancing A, TYPE COUNT...,
+ *       negotiations N
  *
+ * A format line is printed when the format differs from the last one; the
+ * negotiations count every format the stream was given, so a producer and a
+ * consumer that never agree show as a count that grows without frames.
  * TYPE is the buffer's spa_data.type: MemPtr, MemFd or DmaBuf. A frame
  * advances when its step was read and is later than the last frame's. The
  * result passes when FRAMES frames came and every one advanced; the status
@@ -58,6 +63,7 @@
 #define FOURCC(a, b, c, d) \
     ((uint32_t)(a) | (uint32_t)(b) << 8 | (uint32_t)(c) << 16 | (uint32_t)(d) << 24)
 #define MOD_INVALID 0x00ffffffffffffffULL
+#define MOD_LINEAR  0ULL
 
 #define PORTAL      "org.freedesktop.portal.Desktop"
 #define PORTAL_PATH "/org/freedesktop/portal/desktop"
@@ -99,6 +105,7 @@ static struct {
     uint8_t *samples;
     uint64_t modifiers[NFORMATS][MAX_MODIFIERS];
     int nmodifiers[NFORMATS]; /* -1 when the format is not importable */
+    int implicit[NFORMATS];   /* the driver lists no explicit modifier */
 } egl;
 
 /* One PipeWire buffer's EGL image, made at its first frame. */
@@ -126,6 +133,7 @@ static struct {
     int dmabuf; /* the format has a modifier */
 
     unsigned long limit, frames, advancing, types[5];
+    unsigned long negotiations; /* formats the stream was given */
     int have_last;
     uint16_t last;
     int failed; /* the stream or the portal failed */
@@ -287,6 +295,16 @@ static const char *egl_modifiers(void)
         for (j = 0; j < m; j++)
             if (!external[j])
                 egl.modifiers[f][egl.nmodifiers[f]++] = mods[j];
+        /*
+         * A driver that lists no modifier imports only with the implicit
+         * one, but portal-wlr names the buffer it allocates for the implicit
+         * modifier by what gbm_bo_get_modifier says, LINEAR on virgl, and
+         * then insists on it; so LINEAR is offered too, and imported as the
+         * implicit modifier.
+         */
+        egl.implicit[f] = egl.nmodifiers[f] == 0;
+        if (egl.implicit[f])
+            egl.modifiers[f][egl.nmodifiers[f]++] = MOD_LINEAR;
         egl.modifiers[f][egl.nmodifiers[f]++] = MOD_INVALID;
     }
     return NULL;
@@ -393,7 +411,8 @@ static int egl_read(struct pw_buffer *b)
         attr[k++] = (EGLint)d->chunk->offset;
         attr[k++] = EGL_DMA_BUF_PLANE0_PITCH_EXT;
         attr[k++] = (EGLint)d->chunk->stride;
-        if (c.info.modifier != MOD_INVALID) {
+        if (c.info.modifier != MOD_INVALID &&
+            !(c.info.modifier == MOD_LINEAR && egl.implicit[c.format - formats])) {
             attr[k++] = EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT;
             attr[k++] = (EGLint)(c.info.modifier & 0xffffffffu);
             attr[k++] = EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT;
@@ -626,6 +645,40 @@ static struct spa_pod *build_format(struct spa_pod_builder *b, unsigned f, int w
 }
 
 /**
+ * Print the negotiated format and the buffers it asks for, unless they are
+ * the last ones printed, and count the negotiation. @mod is the format's
+ * modifier property, or NULL when it has none.
+ */
+static void format_line(const struct spa_pod_prop *mod)
+{
+    static char last[160];
+    char line[160];
+    int n;
+
+    c.negotiations++;
+    n = snprintf(line, sizeof(line), "consumer: format: %s %ux%u", c.format->name,
+                 (unsigned)c.info.size.width, (unsigned)c.info.size.height);
+    if (!mod) {
+        c.info.modifier = MOD_INVALID;
+        snprintf(line + n, sizeof(line) - n, " modifier none\nconsumer: buffers: memory\n");
+    } else if (SPA_POD_TYPE(&mod->value) == SPA_TYPE_Choice &&
+               SPA_POD_CHOICE_TYPE(&mod->value) != SPA_CHOICE_None) {
+        snprintf(line + n, sizeof(line) - n,
+                 " modifier 0x%016llx unfixed of %u\nconsumer: buffers: dmabuf\n",
+                 (unsigned long long)c.info.modifier,
+                 (unsigned)SPA_POD_CHOICE_N_VALUES(&mod->value));
+    } else {
+        snprintf(line + n, sizeof(line) - n, " modifier 0x%016llx\nconsumer: buffers: dmabuf\n",
+                 (unsigned long long)c.info.modifier);
+    }
+    if (strcmp(line, last) != 0) {
+        fputs(line, stdout);
+        fflush(stdout);
+        strcpy(last, line);
+    }
+}
+
+/**
  * Record the negotiated format and ask for the buffer types it allows:
  * DMA-BUF when the format has a modifier, memory otherwise.
  */
@@ -659,28 +712,8 @@ static void on_param_changed(void *data, uint32_t id, const struct spa_pod *para
     }
     mod = spa_pod_find_prop(param, NULL, SPA_FORMAT_VIDEO_modifier);
     c.dmabuf = mod != NULL;
-    printf("consumer: format: %s %ux%u", c.format->name, (unsigned)c.info.size.width,
-           (unsigned)c.info.size.height);
-    if (!mod) {
-        c.info.modifier = MOD_INVALID;
-        printf(" modifier none\n");
-    } else {
-        const struct spa_pod *v = &mod->value;
-        uint32_t n = 0, choice = SPA_CHOICE_None;
-
-        if (SPA_POD_TYPE(v) == SPA_TYPE_Choice) {
-            choice = SPA_POD_CHOICE_TYPE(v);
-            n = SPA_POD_CHOICE_N_VALUES(v);
-        }
-        if (choice != SPA_CHOICE_None)
-            printf(" modifier 0x%016llx unfixed of %u\n", (unsigned long long)c.info.modifier,
-                   (unsigned)n);
-        else
-            printf(" modifier 0x%016llx\n", (unsigned long long)c.info.modifier);
-    }
+    format_line(mod);
     types = c.dmabuf ? 1 << SPA_DATA_DmaBuf : 1 << SPA_DATA_MemFd | 1 << SPA_DATA_MemPtr;
-    printf("consumer: buffers: %s\n", c.dmabuf ? "dmabuf" : "memory");
-    fflush(stdout);
     params[0] =
         spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
                                    SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(types));
@@ -904,7 +937,7 @@ int main(int argc, char **argv)
     for (i = 1; i < 5; i++)
         if (c.types[i])
             printf(", %s %lu", type_name(i), c.types[i]);
-    printf("\n");
+    printf(", negotiations %lu\n", c.negotiations);
     fflush(stdout);
     pw_stream_disconnect(c.stream);
     pw_stream_destroy(c.stream);

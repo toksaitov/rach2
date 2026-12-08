@@ -34,7 +34,7 @@ sh "$here/../debian-ref/debian-ref.sh" run -p virgl -c 8 -m 8192 \
          for mode in window full; do
              f=; [ \$mode = full ] && f=-f;
              echo \"screencast: run \$d \$mode\";
-             sh /tmp/src/session.sh \$d /tmp/bin /tmp/out/\$d-\$mode \$f || { st=1; echo \"screencast: run \$d \$mode failed\"; };
+             sh /tmp/src/session.sh \$d /tmp/bin /tmp/out/\$d-\$mode -t 300 \$f || { st=1; echo \"screencast: run \$d \$mode failed\"; };
          done;
      done;
      echo \$st > /tmp/out/status;
