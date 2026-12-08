@@ -188,12 +188,11 @@ Subtasks:
 * 88-1a: `install_root.sh` as The build says, and `/usr/share/rach2/desktop-default` and `desktop-autostart`.
 * 88-1e: `GNU_DESKTOP_AUTOSTART` defaults to 1, as the owner decided.
 * 88-1f: the installed disk's GRUB menu, `tools/image/mkdisk_grub.sh`, gains "Start Rach2 with no desktop", the candidate's line plus `rach2.desktop=console`, after the text entry, so that the numbers its comment makes a contract (0 candidate, 1 fallback, 2 recovery, 3 text) stay, with `utils/bootctl.c` and `rach2-install` wherever they write or read those entries, and their pages; the word on the command lines of the QEMU scenarios that boot a GNU root and need the console, and on the release's trial line in `tools/flow/bootwords.sh`, which reaches master by itself once it works, as a change to `tools/flow` does. The ISO's and the flash drive's menus boot no root with the desktop and stay as they are; a menu found to boot one gets the same entry.
-* 88-1g, after 88-3's merge: a boot in QEMU of the GNU disk image from each entry: "Start Rach2" starts Xfce; "Start Rach2 with no desktop" leaves the console with the card and `desktopctl current` reports no session; the previous kernel, recovery and text mode boot as before.
 * 88-1b: `mk/gnu-image.mk` as The build says, with `GNU_DESKTOPS_STAMP` and `GNU_APPS_STAMP`, which 88-2 defines.
 * 88-1c: the three suites, `machine.desktops.json` with a case for each of today's three desktops and the inventory case, `desktops`, `camera` and `zoom`: their lines in `tests/registry` with their architecture (x86-64), tools and memory; their stanzas in `suites.mk` with their roots, scenarios and runners; their paragraphs in `suites.md`; each case selectable with `RACH2_CASES`.
 * 88-1d: a build of the x86-64 root on the testing host: its installed files are master's plus `/usr/share/rach2/desktop-default`, `desktop-autostart` and `/usr/share/rach2/desktops/kiosk`.
 
-Done: 88-1d and 88-1g as written.
+Done: 88-1d as written.
 
 #### 88-2: The desktops closure, the apps layer, the tooling guest and the release's root
 
@@ -221,6 +220,7 @@ Subtasks:
 * 88-3e: `desktopctl` and its page.
 * 88-3f: the callers and the console fixture, as the Design says.
 * 88-3i: the supervisor reads `rach2.desktop=console` from `/proc/cmdline` and starts no session at boot when it is there; a session still starts on request.
+* 88-3j, with 88-3h after 88-1's merge: a boot in QEMU of the GNU disk image from each entry: "Start Rach2" starts Xfce; "Start Rach2 with no desktop" leaves the console with the card and `desktopctl current` reports no session; the previous kernel, recovery and text mode boot as before.
 * 88-3g: `desktop(7)` and the Readme: the three layers, the contract, how to add a desktop.
 * 88-3h: a boot in QEMU of a root with the change and a scratch second desktop directory, committed nowhere, whose `session` file names Debian's `weston`: as uid 1001, from a terminal of the kiosk, switch to it and back, with replies read before the session ends and generations; two requests in succession, acknowledged in reverse order, and one held back by SIGSTOP; `enable`, a reboot, the chosen session serving; `disable`, a reboot, the console holding the card and `current` reporting no session; then an image built with `GNU_DESKTOP_AUTOSTART=1` and no saved choice, the default serving after boot, and after `disable` and a reboot the console again; one bus id across the services and a program the session starts; the services gone after the desktop's own exit and after SIGUSR2.
 
@@ -457,7 +457,8 @@ Done: 90-5c finds no command without a page; `make mancheck` runs at the end wit
 * Proofs that wait for a merge without a block, each named in its task: 88-2d for 88-1; 88-3h for 88-1 and 88-2; 88-4e for 88-2 and 88-3; 89-7b for 88-3, 89-2, 89-3, 89-4 and 89-6; 89-7d for 88-8; 90-1d for 88-2; 90-3's bus row for 88-5. The foundations they wait for are small and first on the board.
 * The board's order: 88-1, 89-1, 88-2, 88-3, 88-5, 88-6, 89-5, 88-4, 90-1, 90-2, 89-2, 89-3, 89-4, 89-6, 89-7, 88-7, 88-9, 90-3, 90-5, 90-4; 88-8 goes to the top when the Lenovo is on.
 * The sitting's Zoom task is filed in milestone 86 at kick-off.
-* 88-1f and 88-1g, added after the owner's decision on the boot, go in 88-1, which owns the image setting; 88-1g's boots wait for 88-3's merge.
+* 88-1e and 88-1f, added after the owner's decision on the boot, go in 88-1, which owns the image setting; the boot from each menu entry is 88-3j, run with 88-3h after 88-1's merge, so that 88-1 merges first and 88-3 after it, with no circular wait.
+* 88-4's QEMU boot (88-4e) needs 88-1, 88-2 and 88-3 merged; 88-4 is blocked by all three on GitHub so that `next` offers its last step once they have closed.
 
 ## Checkpoints
 
