@@ -1,0 +1,4 @@
+# The Whisker Menu's favorites, Whisker's own less the mail reader, which the
+# root lacks. This file hides Debian's defaults.rc, whose one line names the
+# Switch User command, LightDM's dm-tool, which the root lacks too.
+favorites=xfce4-web-browser.desktop,xfce4-file-manager.desktop,xfce4-terminal-emulator.desktop

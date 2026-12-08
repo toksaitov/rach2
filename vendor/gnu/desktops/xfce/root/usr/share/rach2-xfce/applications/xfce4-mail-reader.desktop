@@ -1,0 +1,6 @@
+# Hides xfce4-settings' Mail Reader launcher, since the root has no mail reader.
+[Desktop Entry]
+Type=Application
+Name=Mail Reader
+Exec=exo-open --launch MailReader %u
+Hidden=true
