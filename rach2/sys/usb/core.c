@@ -1125,7 +1125,8 @@ static void unsupported(struct usb_device_state *d)
  * once nothing does. */
 static struct usb_cfg *cfg_dead;
 
-/* The generation the next running device gets (`usb_core_sys_device`). */
+/* The generation the last running device got (`usb_core_sys_device`); the
+ * count passes over 0, which names no device, when it wraps. */
 static uint32_t sys_generation;
 
 /** `n` rounded up to a multiple of eight, for the arrays of a block. */
@@ -2089,10 +2090,8 @@ static void fn_attach_later(struct usb_device_state *d)
 /** `d` has started running: give it its generation and have /sys show it. */
 static void run_publish(struct usb_device_state *d)
 {
-    d->generation = ++sys_generation;
-    if (d->generation == 0) {
-        d->generation = ++sys_generation;
-    }
+    sys_generation = sys_generation == 0xffffffffu ? 1 : sys_generation + 1;
+    d->generation = sys_generation;
     usb_sysfs_device_add(d->index);
 }
 
@@ -2638,17 +2637,16 @@ int usb_core_set_interface_wait(struct usb_function *function, int interface, in
 }
 
 /**
- * Queue the transfer `t`, or the isochronous transfer `iso`, on endpoint
- * handle `endpoint` of `fs`, with interrupts off, as `usb_core_submit`
- * says, and record it among the endpoint's transfers out.
+ * Find the endpoint of handle `endpoint` that `fs` has open and may queue a
+ * transfer on now, an isochronous one when `iso` is set, with interrupts
+ * off. Returns 0 with the endpoint in `*out`, or -ENODEV, -EINVAL or -EBUSY
+ * as `usb_core_submit` says.
  */
-static int fn_submit(struct class_fn *fs, int endpoint, const struct usb_transfer *t,
-                     const struct usb_iso_transfer *iso)
+static int fn_submit_endpoint(struct class_fn *fs, int endpoint, int iso,
+                              struct class_endpoint **out)
 {
     struct class_endpoint *ep = 0;
-    int e, at, rc;
-    uint32_t length = iso ? iso->length : t->length;
-    uint32_t generation = iso ? iso->generation : t->generation;
+    int e;
 
     if (!fn_live(fs)) {
         return -ENODEV;
@@ -2658,42 +2656,53 @@ static int fn_submit(struct class_fn *fs, int endpoint, const struct usb_transfe
             ep = &fs->ep[e];
         }
     }
-    if (!ep || ep->iso != (iso != 0) || (!iso && t->setup)) {
+    if (!ep || ep->iso != (iso != 0)) {
         return -EINVAL;
     }
     if ((fs->job.step != 0 && fs->job.iface == ep->iface) ||
         ep->out >= (ep->iso ? USB_ISO_IN_FLIGHT : CLASS_BULK_IN_FLIGHT)) {
         return -EBUSY;
     }
-    {
-        struct usb_device_state *d = dev_at(fs->f.index);
+    *out = ep;
+    return 0;
+}
 
-        rc = iso ? xhci_iso_submit(d->hc, d->slot, endpoint, iso)
-                 : xhci_submit(d->hc, d->slot, endpoint, t);
-    }
-    if (rc != 0) {
-        return -EIO;
-    }
+/** Record among `ep`'s transfers out the one the controller has just taken,
+ * of `length` bytes and of `generation`; `iso` is the isochronous transfer,
+ * or NULL for one of another kind. Interrupts off. */
+static void fn_submitted(struct class_endpoint *ep, uint32_t length, uint32_t generation,
+                         const struct usb_iso_transfer *iso)
+{
+    int at = (ep->head + ep->out) % USB_ISO_IN_FLIGHT;
+
     ep->stopped = 0;
-    at = (ep->head + ep->out) % USB_ISO_IN_FLIGHT;
     ep->length[at] = length;
     ep->generation[at] = generation;
     ep->transfer[at] = iso;
     ep->out++;
-    return 0;
 }
 
 int usb_core_submit(struct usb_function *function, int endpoint,
                     const struct usb_transfer *transfer)
 {
+    struct class_fn *fs = (struct class_fn *)function;
+    struct class_endpoint *ep = 0;
     uint32_t flags;
     int rc;
 
-    if (!function || !transfer) {
+    if (!function || !transfer || transfer->setup) {
         return -EINVAL;
     }
     flags = kirq_save();
-    rc = fn_submit((struct class_fn *)function, endpoint, transfer, 0);
+    rc = fn_submit_endpoint(fs, endpoint, 0, &ep);
+    if (rc == 0) {
+        const struct usb_device_state *d = dev_at(fs->f.index);
+
+        rc = xhci_submit(d->hc, d->slot, endpoint, transfer) != 0 ? -EIO : 0;
+    }
+    if (rc == 0) {
+        fn_submitted(ep, transfer->length, transfer->generation, 0);
+    }
     kirq_restore(flags);
     return rc;
 }
@@ -2701,6 +2710,8 @@ int usb_core_submit(struct usb_function *function, int endpoint,
 int usb_core_iso_submit(struct usb_function *function, int endpoint,
                         const struct usb_iso_transfer *transfer)
 {
+    struct class_fn *fs = (struct class_fn *)function;
+    struct class_endpoint *ep = 0;
     uint32_t flags;
     int rc;
 
@@ -2708,7 +2719,15 @@ int usb_core_iso_submit(struct usb_function *function, int endpoint,
         return -EINVAL;
     }
     flags = kirq_save();
-    rc = fn_submit((struct class_fn *)function, endpoint, 0, transfer);
+    rc = fn_submit_endpoint(fs, endpoint, 1, &ep);
+    if (rc == 0) {
+        const struct usb_device_state *d = dev_at(fs->f.index);
+
+        rc = xhci_iso_submit(d->hc, d->slot, endpoint, transfer) != 0 ? -EIO : 0;
+    }
+    if (rc == 0) {
+        fn_submitted(ep, transfer->length, transfer->generation, transfer);
+    }
     kirq_restore(flags);
     return rc;
 }
