@@ -1,0 +1,281 @@
+{
+  "schema_version": 1,
+  "family_id": "machine.zoom",
+  "summary": "Debian's Zoom, unchanged, in the Xfce session with HD Audio and the kernel's test camera, each case a boot of its own",
+  "cases": [
+    {
+      "case_id": "machine.zoom.start",
+      "behavior": "Debian's Zoom, unchanged, started from its desktop entry by the menu of the Xfce session: its window, its PulseAudio client, its connections on the session and system buses, its settings opened after five idle minutes, the test camera's frames in its video settings, its settings file kept across a second session, and no fault of its processes",
+      "units": [
+        "tests/graphics/zoom.py",
+        "vendor/gnu/apps",
+        "vendor/gnu/desktops/xfce",
+        "vendor/gnu/desktop"
+      ],
+      "domain": "machine",
+      "architectures": [
+        "x86_64"
+      ],
+      "workload": {
+        "arguments": [],
+        "inputs": {
+          "idle_seconds": 300
+        },
+        "repetitions": 1,
+        "seed": null
+      },
+      "requirements": {
+        "host_api": "c",
+        "tools": [],
+        "features": {}
+      },
+      "execution": {
+        "program": "zoom_scenario",
+        "stdin": null,
+        "role": "ordinary",
+        "privileges": "an ordinary user",
+        "isolation": [
+          {
+            "fixture": "scratch"
+          }
+        ],
+        "children": "none",
+        "cleanup": "libetude-case stops the machine, and with it the session and Zoom; the probe keeps its captures in the guest's /tmp alone"
+      },
+      "steps": [
+        {
+          "step_id": "boot",
+          "stage": "boot",
+          "machine": "zoom",
+          "does": "boot the GNU root that has Zoom, with HD Audio and the kernel's test camera, and open the guest command channel after login"
+        },
+        {
+          "step_id": "session",
+          "stage": "execute",
+          "machine": "zoom",
+          "does": "wait for the Xfce session the supervisor runs, and read its environment from its panel"
+        },
+        {
+          "step_id": "window",
+          "stage": "execute",
+          "machine": "zoom",
+          "does": "open the Whisker menu by its key, type Zoom's name and press Enter, and wait for Zoom's toplevel"
+        },
+        {
+          "step_id": "pulse",
+          "stage": "execute",
+          "machine": "zoom",
+          "does": "list PulseAudio's clients as the desktop user"
+        },
+        {
+          "step_id": "bus",
+          "stage": "execute",
+          "machine": "zoom",
+          "does": "ask the session bus and the system bus for the process of each connection"
+        },
+        {
+          "step_id": "settings",
+          "stage": "execute",
+          "machine": "zoom",
+          "does": "leave Zoom alone for five minutes, click its Settings button and capture the screen"
+        },
+        {
+          "step_id": "preview",
+          "stage": "execute",
+          "machine": "zoom",
+          "does": "click the settings' page Video & effects and capture the screen three times a second apart"
+        },
+        {
+          "step_id": "conf",
+          "stage": "execute",
+          "machine": "zoom",
+          "does": "read the owner of Zoom's settings file, end the session, change a setting in the file as the desktop user and start a second session"
+        },
+        {
+          "step_id": "faults",
+          "stage": "execute",
+          "machine": "zoom",
+          "does": "read the kernel's log since Zoom's start for faults of its processes"
+        },
+        {
+          "step_id": "collect",
+          "stage": "execute",
+          "machine": "zoom",
+          "does": "fetch the probe's screen captures as evidence"
+        }
+      ],
+      "machines": [
+        {
+          "machine_id": "zoom",
+          "qemu": {
+            "kernel": "kernel",
+            "initrd": null,
+            "disks": [
+              {
+                "name": "gnu-disk",
+                "base": "zoom-image",
+                "cluster_bytes": 65536,
+                "bus": "virtio"
+              }
+            ],
+            "cpu": "max",
+            "processors": 4,
+            "memory_bytes": 6442450944,
+            "firmware": "direct",
+            "devices": [],
+            "boot_options": [
+              "rach2.root=ext2",
+              "rach2.vtest=1"
+            ],
+            "display": "virtio-vga",
+            "audio": "hda",
+            "audio_backend": "none"
+          },
+          "console": "virtio",
+          "qmp": true,
+          "helper": false
+        }
+      ],
+      "services": [],
+      "assertions": [
+        {
+          "assertion_id": "session",
+          "checks": "the Xfce session serves and its compositor runs as uid 1001",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "window",
+          "checks": "Zoom maps its toplevel Zoom Workplace, and the process /opt/zoom/zoom runs",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "pulse",
+          "checks": "PulseAudio lists a client whose application.process.binary is zoom",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "bus",
+          "checks": "the session bus and the system bus each name a connection whose process is one of Zoom's",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "settings",
+          "checks": "after five minutes a click on the Settings button of Zoom's window opens a new toplevel of Zoom's, and the screen's capture shows it drawn",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "preview",
+          "checks": "the settings' page Video & effects shows the camera's preview, a quarter or more of whose pixels change between each two of three captures a second apart",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "conf",
+          "checks": "uid 1001 owns ~/.config/zoomus.conf and can write it, and a setting changed in it is there in a second session",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "faults",
+          "checks": "the kernel's log has no fault of a process of Zoom's",
+          "source": "scenario"
+        }
+      ],
+      "branches": [],
+      "termination": {
+        "end": "exited",
+        "value": 0
+      },
+      "progress": [
+        {
+          "witness_id": "stage",
+          "kind": "step",
+          "means": "a step of the manifest has ended",
+          "limit": 10
+        }
+      ],
+      "bounds": {
+        "case": {
+          "floor_us": 5000000,
+          "initial_us": 1800000000,
+          "ceiling_us": 5400000000
+        },
+        "gap": {
+          "floor_us": 1000000,
+          "initial_us": 900000000,
+          "ceiling_us": 2700000000
+        },
+        "stages": {
+          "prepare": {
+            "floor_us": 100000,
+            "initial_us": 30000000,
+            "ceiling_us": 120000000
+          },
+          "boot": {
+            "floor_us": 1000000,
+            "initial_us": 900000000,
+            "ceiling_us": 1800000000
+          },
+          "cleanup": {
+            "floor_us": 100000,
+            "initial_us": 30000000,
+            "ceiling_us": 120000000
+          }
+        }
+      },
+      "resources": {
+        "cpu_millis": 4000,
+        "cpu_ceiling_millis": 4000,
+        "memory_bytes": 7516192768,
+        "disk_bytes": 21474836480,
+        "locks": [],
+        "ports": 0,
+        "loop_devices": 0
+      },
+      "prepare": [
+        {
+          "name": "kernel",
+          "node": "rach2/kernel",
+          "per_architecture": true
+        },
+        {
+          "name": "zoom-image",
+          "node": "images/zoom-test.disk",
+          "per_architecture": true
+        },
+        {
+          "name": "demo-password",
+          "node": "tests/cases/credentials/rach2_demo_password",
+          "per_architecture": false
+        },
+        {
+          "name": "zoom-probe",
+          "node": "tests/graphics/zoom.py",
+          "per_architecture": false
+        },
+        {
+          "name": "zoom_scenario",
+          "node": "tests/cases/machine/zoom_scenario",
+          "per_architecture": false
+        }
+      ],
+      "timing": [
+        {
+          "kind": "injected_delay",
+          "where": "tests/graphics/zoom.py:751",
+          "assumes": "Zoom is left alone for five minutes after its window maps, as the stimulus; the probe judges only that Zoom's client and window are still there and that the click then opens its settings, never elapsed time",
+          "uncertainty_us": null
+        },
+        {
+          "kind": "injected_delay",
+          "where": "tests/graphics/zoom.py:804",
+          "assumes": "the camera's preview shows a new frame within a second; the probe judges that each two of three captures a second apart differ, never elapsed time",
+          "uncertainty_us": null
+        }
+      ],
+      "native": {
+        "plan": "none",
+        "class": "QEMU",
+        "reason": "the case boots QEMU's HD Audio and the kernel's test camera; the Lenovo's zoom case of tests/native runs the same probe on the machine"
+      }
+    }
+  ]
+}

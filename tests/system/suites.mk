@@ -2271,8 +2271,9 @@ $(DESKTOPS_TEST_DISK) $(CAMERA_TEST_DISK): $(OS_REAL_GNU_EXT2) $(MKMBR)
 # `tests/run zoom`: Debian's Zoom, unchanged, started from its desktop entry in
 # the Xfce session with HD Audio and the kernel's test camera: its window, its
 # PulseAudio client, its connections on the session and system buses, its
-# settings opened from its sign-in window and kept across a second session,
-# and no fault of its processes, as the cases of tests/cases/machine.zoom.json.
+# settings opened from its sign-in window, the test camera's frames in its
+# video settings, its settings file kept across a second session, and no
+# fault of its processes, as the cases of tests/cases/machine.zoom.json.
 # Its root has every package of the apps layer (mk/gnu-desktops.mk), with the
 # desktops closure that has their Debian lists where that is a closure of its
 # own.
