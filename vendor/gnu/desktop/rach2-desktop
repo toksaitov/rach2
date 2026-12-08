@@ -6,6 +6,7 @@
 """rach2-desktop: the desktop's device services and session supervisor."""
 
 import errno
+import fcntl
 import grp
 import os
 import pwd
@@ -33,6 +34,10 @@ SESSION = "/usr/libexec/rach2-session"
 KEEP = 16
 # Seconds a client has to send its request and then its `ack`.
 ACK_WAIT = 30
+# Seconds the card is held open for a session that has not yet served.
+HOLD_WAIT = 30
+# DRM_IOCTL_DROP_MASTER, _IO('d', 0x1f).
+DROP_MASTER = 0x641F
 # The requests that start or stop a session, which take a generation of
 # their own and of which the later acknowledged wins.
 SESSION_REQUESTS = ("switch", "start", "stop")
@@ -146,6 +151,11 @@ class Supervisor:
         self.shown_dev = ""
         self.dropped = False
         self.lost = False
+        # A descriptor of the outgoing session's card, held across a
+        # restart, or None, and the time by which it is closed whatever the
+        # next session does.
+        self.held = None
+        self.held_until = 0.0
         # Flags set by signals and requests, read once a turn. Of a restart
         # and a stop that come in the same turn, the later one wins.
         self.restart = self.devices = self.stop = self.quit = False
@@ -294,6 +304,48 @@ class Supervisor:
         """Remember the loss across a headless start."""
         self.lost = True
         log("rach2-desktop: session: its display %s is gone; starting again" % self.shown)
+
+    def hold_card(self):
+        """Open the running session's card before a restart ends it.
+
+        The kernel gives the screen back to the console, which draws its
+        text, when the card's last file closes, as Linux's drm_lastclose
+        restores fbdev; logind holds a session's device files in the same
+        way. With this file open the compositor's exit leaves the screen
+        blank, since its framebuffers leave the display with its file,
+        until the next compositor takes the card. A file opened while no
+        master holds the card becomes its master, which is given up at
+        once. Nothing when the session draws on no card, has ended, or
+        its card has gone.
+        """
+        if self.held is not None:
+            self.held_until = time.monotonic() + HOLD_WAIT
+            return
+        card = self.shown_card()
+        if card in ("", "-") or self.session.poll() is not None or self.gone():
+            return
+        try:
+            fd = os.open("/dev/dri/" + card, os.O_RDWR | os.O_CLOEXEC)
+        except OSError as e:
+            log("rach2-desktop: session: %s not held across the restart: %s" % (card, e.strerror), err=True)
+            return
+        try:
+            fcntl.ioctl(fd, DROP_MASTER)
+        except OSError:
+            pass
+        self.held = fd
+        self.held_until = time.monotonic() + HOLD_WAIT
+
+    def release_card(self, now=False):
+        """Close the card hold_card() opened, once the next session serves
+        or ends or HOLD_WAIT has passed, or `now`. Its compositor holds the
+        card by then, or the console takes it back."""
+        if self.held is None:
+            return
+        if not now and self.session and self.state == "starting" and time.monotonic() < self.held_until:
+            return
+        fd, self.held = self.held, None
+        os.close(fd)
 
     # Generations.
 
@@ -726,6 +778,8 @@ class Supervisor:
             self.lost_display()
             reload = True
         if reload:
+            if self.session:
+                self.hold_card()
             self.stop_session()
             self.start_session(reload_gen)
         elif ended:
@@ -739,6 +793,7 @@ class Supervisor:
                 self.stop_session()
                 self.start_session()
         self.serving()
+        self.release_card()
         self.write_current()
 
     def run(self):
@@ -813,6 +868,7 @@ class Supervisor:
             self.stop_session()
         except OSError:
             pass
+        self.release_card(now=True)
         children = [c for c in (self.watch, self.seat, self.udev) if c]
         for child in children:
             for sig in (signal.SIGTERM, signal.SIGCONT):

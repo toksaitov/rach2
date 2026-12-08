@@ -367,6 +367,12 @@ the console takes the screen and the keyboard back and redraws its text,
 so that the screen shows what it showed before the session started, as
 .Xr console 4
 says.
+A switch, a start or SIGHUP while a session runs ends it with the
+supervisor holding its card open, so that the screen goes blank between
+the two compositors and shows neither the old one's last frame nor the
+console's text; the supervisor closes the card once the new session serves
+or ends, or after 30 seconds, and the console takes the screen back then
+if no compositor holds it.
 .Pp
 When the card the session draws on goes away, as when a virtual machine
 that drew it through
