@@ -378,7 +378,8 @@ finishes it, below.
 .Pp
 The optional
 .Fl -console Cm term
-sets the installed root's candidate, fallback and text boot lines in
+sets the installed root's candidate, fallback, text and no-desktop boot
+lines in
 .Pa /boot/grub/grub.cfg
 on partition 1 to carry
 .Ql rach2.console=term
@@ -696,6 +697,24 @@ and checked with
 before the trial is armed.
 A menu that has the test is left as it is, and so, with a note, is one
 with no candidate entry or no such line.
+.Pp
+A menu in
+.Pa /boot/grub/grub.cfg
+on partition 1 that lacks the entry
+.Dq Start Rach2 with no desktop ,
+the menu of a disk installed before this version, is given it after its
+text entry, so that the numbers of the entries before it stay: a copy of
+the text entry with the id
+.Ql console ,
+.Ql gfxpayload=auto ,
+and
+.Ql rach2.desktop=console
+on its boot line, which starts the installed root with the screen left to
+the console
+.Pq Xr desktop 7 .
+It is replaced and checked as the recordfail lines are.
+A menu that has the entry is left as it is, and so, with a note, is one
+with no text entry.
 .Pp
 Both kernel entries boot the same root; recovery runs from RAM.
 After the update, the new root is armed for one trial boot.

@@ -48,8 +48,11 @@
 # GRUB's EFI image is beside IMAGE: it keeps its MBR, and its boot partition
 # becomes the EFI system partition.
 #
-# `--console term` gives the installed root's candidate, fallback and text
-# entries one rach2.console=term token, and `--i915` one rach2.i915 token,
+# An update gives a menu that lacks them the recordfail lines and the entry
+# with no desktop that tools/image/mkdisk_grub.sh now writes.
+#
+# `--console term` gives the installed root's candidate, fallback, text and
+# no-desktop entries one rach2.console=term token, and `--i915` one rach2.i915 token,
 # which binds the Intel graphics driver to the machine's chip. Recovery
 # entries are left as they are; without these options the update leaves the
 # menu unchanged.
@@ -2114,6 +2117,64 @@ set_update_recordfail() { # set_update_recordfail BOOT
     say "$rf_said"
 }
 
+# Give a menu on BOOT written before the entry with no desktop what
+# tools/image/mkdisk_grub.sh now writes after the text entry: "Start Rach2
+# with no desktop", the text entry's lines with its id `console`,
+# `gfxpayload=auto` and rach2.desktop=console on its boot line, so that the
+# entry keeps the root, network and console words this machine's text entry
+# has and the numbers of the entries before it stay. A menu that has the
+# entry, or has no text entry, is left as it is. The menu is written and put
+# in place, and bootctl reads the partition, as for the console.
+set_update_nodesktop() { # set_update_nodesktop BOOT
+    mkdir -p "$BOOT_MNT" || die "the boot mount directory could not be made"
+    mount -t vfat "$1" "$BOOT_MNT" || die "$1 would not mount to add its entry with no desktop"
+    mounted_boot=$BOOT_MNT
+    console_menu="$BOOT_MNT/boot/grub/grub.cfg"
+    finish_file "$console_menu" || die "the menu of $1 that a stop left could not be put back"
+    console_new="$console_menu.new"
+    if grep -q '^menuentry .*[ 	]--id console[ 	]' "$console_menu"; then
+        nd_said="$1 has its entry with no desktop"
+    elif awk '
+        inside { entry = entry "\n" $0 }
+        !inside && /^menuentry .*[ \t]--id text[ \t]/ { entry = $0; inside = 1 }
+        { print }
+        inside && /^}/ {
+            inside = 0
+            n = split(entry, line, "\n")
+            print ""
+            for (i = 1; i <= n; i++) {
+                l = line[i]
+                if (i == 1) {
+                    if (!sub(/^menuentry "[^"]*"[ \t]+--id text/, "menuentry \"Start Rach2 with no desktop\" --id console", l))
+                        bad = 1
+                } else if (l ~ /^[ \t]*(multiboot|multiboot2)[ \t]/) {
+                    sub(/[ \t]+$/, "", l)
+                    l = l " rach2.desktop=console"
+                    lines++
+                } else {
+                    sub(/gfxpayload=text/, "gfxpayload=auto", l)
+                }
+                print l
+            }
+            added++
+        }
+        END { if (added != 1 || lines != 1 || bad) exit 1 }
+    ' "$console_menu" > "$console_new"; then
+        publish_file "$console_menu" ||
+            die "the menu with its entry with no desktop could not be put in place"
+        nd_said="console: $1's menu has the entry that starts the installed root with no desktop"
+    else
+        rm -f "$console_new" || die "the spare menu could not be removed"
+        nd_said="$1's menu has no text entry to make the entry with no desktop from; it is left as it was"
+    fi
+    console_new=""
+    umount "$BOOT_MNT" || die "$1 would not unmount after adding its entry with no desktop"
+    mounted_boot=""
+    bootctl --target "$1" status > /dev/null ||
+        die "$1, its entry with no desktop added, is not a boot partition bootctl reads"
+    say "$nd_said"
+}
+
 # Convert the MBR disk being updated, $update_disk, to boot by UEFI as well,
 # with the bootx64.efi beside $update_image; a bootx64.efi.sha256 beside that
 # must agree with it. A disk that cannot be converted is left to boot by BIOS
@@ -3180,6 +3241,7 @@ root is written and its archive still says an update is in progress; run the upd
     rm -rf "$keep" "$keep.restore" "$keep.links"
 
     set_update_recordfail "${update_disk}p1"
+    set_update_nodesktop "${update_disk}p1"
     if [ -n "$update_console" ] || [ -n "$update_i915" ]; then
         set_update_console "${update_disk}p1" "${update_console:+1}" \
             "${update_i915:-0}"
