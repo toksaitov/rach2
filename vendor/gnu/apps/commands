@@ -3,4 +3,5 @@ dconf dconf-cli /usr/bin/dconf
 ibus ibus /usr/bin/ibus
 ibus-daemon ibus /usr/bin/ibus-daemon
 ibus-setup ibus /usr/bin/ibus-setup
+obs obs-studio /usr/bin/obs
 zoom zoom /usr/bin/zoom

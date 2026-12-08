@@ -669,7 +669,7 @@ The [agents layer](../vendor/gnu/agents/Readme.md) installs vendors' published b
 
 ### The apps layer
 
-The [apps layer](../vendor/gnu/apps/Readme.md) installs desktop applications from their vendors in the x86-64 root when the build names them in `GNU_APPS`. Each recipe gives the version and license.
+The [apps layer](../vendor/gnu/apps/Readme.md) installs desktop applications in the x86-64 root when the build names them in `GNU_APPS`: a vendor's own build, which its recipe fetches and stages, or Debian's packages of a program, which its recipe names and the desktops closure installs. Each recipe gives the version and license.
 
 | Package | Version | License | Purpose |
 | --- | --- | --- | --- |
@@ -684,6 +684,7 @@ The commands the selected apps and their Debian dependencies add to the desktops
 | `ibus` | `ibus` | `/usr/bin/ibus` | [ibus(1)](man1/ibus.1) |
 | `ibus-daemon` | `ibus` | `/usr/bin/ibus-daemon` | [ibus(1)](man1/ibus.1) |
 | `ibus-setup` | `ibus` | `/usr/bin/ibus-setup` | [ibus(1)](man1/ibus.1) |
+| `obs` | `obs-studio` | `/usr/bin/obs` | [obs(1)](man1/obs.1) |
 | `zoom` | `zoom` | `/usr/bin/zoom` | [zoom(1)](man1/zoom.1) |
 
 ## The vendored projects
