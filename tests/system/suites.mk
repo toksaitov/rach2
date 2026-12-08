@@ -2310,6 +2310,41 @@ build/tests/graphics/zoom.py: tests/graphics/zoom.py
 	@mkdir -p $(@D)
 	cp $< $@
 
+# `tests/run obs`: OBS Studio started from the menu of Xfce on labwc and of
+# Sway on virgl, set up through its own WebSocket server in that launch,
+# recording 10 s of the screen, with the pattern client's position marks full
+# screen, and a 1 kHz tone played into the default sink; the file judged on
+# the host with ffprobe, ffmpeg and NumPy: one H.264 track at the output's
+# size and one AAC track, the five marks in place and the step advancing in
+# each frame, and the tone's frequency, level and length; and the desktop
+# user's configuration put back, as the cases of tests/cases/machine.obs.json.
+# Its root has the apps layer's OBS alone, GNU_APPS=obs, with the desktops
+# closure that has every app's list, as the zoom suite's has, and the guest
+# builds the pattern client from its sources.
+OBS_TEST_EXT2 = $(IMAGES_DIR)/obs-test.ext2
+OBS_TEST_DISK = $(IMAGES_DIR)/obs-test.disk
+$(OBS_TEST_EXT2): $(GNU_IMAGE_DEPS) $(GNU_ROOT_MANIFEST_DEPS) $(GNU_OUT)/apps/obs.stamp $(GNU_DESKTOPS_ALL_STAMP) \
+                  | $(GNU_IMAGE_ORDER)
+	RACH2_ARCH=$(ARCH) $(GNU_DESKTOP_ENV) GNU_APPS=obs \
+	    GNU_DESKTOPS=$(if $(GNU_DESKTOPS_ALL_STAMP),desktops-all,$(GNU_DESKTOPS_ON)) GNU_I386=$(GNU_I386_ON) \
+	    sh tools/image/mkext2.sh --overlay vendor/gnu/install_root.sh krffs/manifests/os-real-gnu.manifest $@ 16384
+$(OBS_TEST_DISK): $(OBS_TEST_EXT2) $(MKMBR)
+	@mkdir -p $(@D)
+	rm -f $@ $@.tmp
+	mib=$$(($$(wc -c < $<) / 1048576)) && \
+	dd if=/dev/zero of=$@.tmp bs=1048576 count=0 seek=$$((mib + 2)) 2>/dev/null && \
+	dd if=$< of=$@.tmp bs=1048576 seek=1 conv=notrunc,sparse 2>/dev/null && \
+	$(MKMBR) --lba $@.tmp 2048:$$((mib * 2048)):83 > /dev/null
+	mv $@.tmp $@
+build/tests/graphics/obs.py: tests/graphics/obs.py
+	@mkdir -p $(@D)
+	cp $< $@
+OBS_PATTERN = $(addprefix tests/graphics/screencast/,pattern.c pattern.h)
+build/tests/graphics/obs-pattern.tar: $(OBS_PATTERN)
+	@mkdir -p $(@D)
+	tar -C tests/graphics/screencast -cf $@.tmp $(notdir $(OBS_PATTERN))
+	mv $@.tmp $@
+
 # `tests/run webgpu`: Chromium adapter answers on Venus, compared with Debian.
 
 # `tests/run browser`: HTTPS pages, browser sandbox diagnostics, WebGPU,
