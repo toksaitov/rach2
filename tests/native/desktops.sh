@@ -290,6 +290,7 @@ echo "desktops: sigusr2: no process of uid $uid; $(new_log "$last" | grep 'conso
 # logout
 xfce_start || fail "logout: the second session did not start"
 wait_for panel_up || fail "logout: xfce4-panel is not on the session bus"
+wait_for manager_idle || fail "logout: Xfce's session manager did not become idle"
 as_session xfce4-session-logout --logout --fast > "$out/logout.log" 2>&1 ||
     fail "logout: xfce4-session-logout exited $?: $(tail -n 1 "$out/logout.log")"
 wait_for session_idle || fail "logout: the session did not end"
