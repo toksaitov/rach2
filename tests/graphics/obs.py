@@ -1066,9 +1066,11 @@ def probe_streams(path):
     return json.loads(run.stdout).get("streams", [])
 
 
-def decode(path, args, size):
+def decode(path, args, size, partial=False):
     """Run ffmpeg on `path` with the output `args` and give its raw output
-    in pieces of `size` bytes; a partial last piece fails."""
+    in pieces of `size` bytes. A partial last piece fails, as a cut video
+    frame, or with `partial` is left out, as the audio's last part of a
+    second."""
     line = ["ffmpeg", "-v", "error", "-nostdin", "-i", path] + args + ["-"]
     with subprocess.Popen(line, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as dec:
         while True:
@@ -1076,6 +1078,8 @@ def decode(path, args, size):
             if not data:
                 break
             if len(data) != size:
+                if partial:
+                    continue
                 raise Failed("ffmpeg ended within a piece: %d of %d bytes" % (len(data), size))
             yield data
         err = dec.stderr.read().decode(errors="replace")
@@ -1163,7 +1167,7 @@ def judge_tone(path):
     window = numpy.hanning(RATE)
     held, seen = 0, []
     for data in decode(path, ["-map", "0:a:0", "-af", "pan=mono|c0=c0", "-ar", str(RATE),
-                              "-f", "f32le"], RATE * 4):
+                              "-f", "f32le"], RATE * 4, partial=True):
         x = numpy.frombuffer(data, dtype="<f4")
         spectrum = numpy.abs(numpy.fft.rfft(x * window))
         k = int(numpy.argmax(spectrum[1:])) + 1
