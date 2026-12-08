@@ -260,13 +260,13 @@
       "timing": [
         {
           "kind": "injected_delay",
-          "where": "tests/graphics/zoom.py:751",
+          "where": "tests/graphics/zoom.py:821",
           "assumes": "Zoom is left alone for five minutes after its window maps, as the stimulus; the probe judges only that Zoom's client and window are still there and that the click then opens its settings, never elapsed time",
           "uncertainty_us": null
         },
         {
           "kind": "injected_delay",
-          "where": "tests/graphics/zoom.py:804",
+          "where": "tests/graphics/zoom.py:874",
           "assumes": "the camera's preview shows a new frame within a second; the probe judges that each two of three captures a second apart differ, never elapsed time",
           "uncertainty_us": null
         }
@@ -275,6 +275,259 @@
         "plan": "none",
         "class": "QEMU",
         "reason": "the case boots QEMU's HD Audio and the kernel's test camera; the Lenovo's zoom case of tests/native runs the same probe on the machine"
+      }
+    },
+    {
+      "case_id": "machine.zoom.meeting",
+      "behavior": "Debian's Zoom, unchanged, joins Zoom's public test meeting without an account from the meeting's link through the desktop's handler of zoommtg: and runs its device test: the test camera's frames in its self-view, the speaker's question, a voice fed to the microphone by the audio loopback filling its input level and played back by Zoom, and End test leaving the meeting and letting go of the camera and the recording; and no fault of its processes. The test meeting does not allow sharing, so the share and the buffer type Zoom takes for it are not checked here",
+      "units": [
+        "tests/graphics/zoom.py",
+        "vendor/gnu/apps",
+        "vendor/gnu/desktops/xfce",
+        "vendor/gnu/desktop",
+        "rach2/sys/audio",
+        "rach2/sys/media"
+      ],
+      "domain": "machine",
+      "architectures": [
+        "x86_64"
+      ],
+      "workload": {
+        "arguments": [],
+        "inputs": {
+          "voice_seconds": 5
+        },
+        "repetitions": 1,
+        "seed": null
+      },
+      "requirements": {
+        "host_api": "c",
+        "tools": [],
+        "features": {}
+      },
+      "execution": {
+        "program": "zoom_scenario",
+        "stdin": null,
+        "role": "ordinary",
+        "privileges": "an ordinary user",
+        "isolation": [
+          {
+            "fixture": "scratch"
+          }
+        ],
+        "children": "none",
+        "cleanup": "libetude-case stops the machine, and with it the session, Zoom and its place in the test meeting; the probe keeps its captures and its voice in the guest's /tmp alone"
+      },
+      "steps": [
+        {
+          "step_id": "boot",
+          "stage": "boot",
+          "machine": "zoom",
+          "does": "boot the GNU root that has Zoom, with HD Audio under the audio loopback, the kernel's test camera and a network that reaches zoom.us, and open the guest command channel after login"
+        },
+        {
+          "step_id": "session",
+          "stage": "execute",
+          "machine": "zoom",
+          "does": "wait for the Xfce session the supervisor runs, and read its environment from its panel"
+        },
+        {
+          "step_id": "join",
+          "stage": "execute",
+          "machine": "zoom",
+          "does": "ask https://zoom.us/test for the test meeting's link, open it with xdg-open as the desktop user, and wait for Zoom's meeting toplevel"
+        },
+        {
+          "step_id": "selfview",
+          "stage": "execute",
+          "machine": "zoom",
+          "does": "click Start video in Zoom's device test, and capture the self-view three times a second apart beside the question whether one sees oneself"
+        },
+        {
+          "step_id": "level",
+          "stage": "execute",
+          "machine": "zoom",
+          "does": "answer the speaker's question, play a speech-like voice into the playback mix while the microphone's question shows its level bar, and read the mix from the sink's monitor until Zoom's replay has come and gone"
+        },
+        {
+          "step_id": "leave",
+          "stage": "execute",
+          "machine": "zoom",
+          "does": "click End test on the test's summary and wait for the meeting's toplevel to close and Zoom to let go of the camera and its recording stream"
+        },
+        {
+          "step_id": "faults",
+          "stage": "execute",
+          "machine": "zoom",
+          "does": "read the kernel's log since the join for faults of Zoom's processes"
+        },
+        {
+          "step_id": "collect",
+          "stage": "execute",
+          "machine": "zoom",
+          "does": "fetch the probe's screen captures as evidence"
+        }
+      ],
+      "machines": [
+        {
+          "machine_id": "zoom",
+          "qemu": {
+            "kernel": "kernel",
+            "initrd": null,
+            "disks": [
+              {
+                "name": "gnu-disk",
+                "base": "zoom-image",
+                "cluster_bytes": 65536,
+                "bus": "virtio"
+              }
+            ],
+            "cpu": "max",
+            "processors": 4,
+            "memory_bytes": 6442450944,
+            "firmware": "direct",
+            "devices": [
+              {
+                "model": "virtio-net-pci"
+              }
+            ],
+            "boot_options": [
+              "rach2.root=ext2",
+              "rach2.vtest=1",
+              "rach2.audio.loopback"
+            ],
+            "display": "virtio-vga",
+            "audio": "hda",
+            "audio_backend": "none"
+          },
+          "console": "virtio",
+          "qmp": true,
+          "helper": false
+        }
+      ],
+      "services": [],
+      "assertions": [
+        {
+          "assertion_id": "session",
+          "checks": "the Xfce session serves and its compositor runs as uid 1001",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "join",
+          "checks": "Zoom, started by xdg-open on the test meeting's zoommtg: link, maps its toplevel Meeting, and the process /opt/zoom/zoom runs",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "selfview",
+          "checks": "after Start video a process of Zoom's holds /dev/video0 open, and beside the question whether one sees oneself the self-view shows 16 or more colours, a quarter or more of whose pixels change between each two of three captures a second apart",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "level",
+          "checks": "Zoom records from PulseAudio, its microphone question's level bar fills a tenth or more of its width more while the voice plays than before it, and after the voice the mix carries Zoom's replay",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "leave",
+          "checks": "Zoom's test ends on its summary, End test closes the meeting's toplevel, and Zoom's client then holds neither /dev/video0 nor a recording stream",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "faults",
+          "checks": "the kernel's log has no fault of a process of Zoom's",
+          "source": "scenario"
+        }
+      ],
+      "branches": [],
+      "termination": {
+        "end": "exited",
+        "value": 0
+      },
+      "progress": [
+        {
+          "witness_id": "stage",
+          "kind": "step",
+          "means": "a step of the manifest has ended",
+          "limit": 10
+        }
+      ],
+      "bounds": {
+        "case": {
+          "floor_us": 5000000,
+          "initial_us": 1800000000,
+          "ceiling_us": 5400000000
+        },
+        "gap": {
+          "floor_us": 1000000,
+          "initial_us": 900000000,
+          "ceiling_us": 2700000000
+        },
+        "stages": {
+          "prepare": {
+            "floor_us": 100000,
+            "initial_us": 30000000,
+            "ceiling_us": 120000000
+          },
+          "boot": {
+            "floor_us": 1000000,
+            "initial_us": 900000000,
+            "ceiling_us": 1800000000
+          },
+          "cleanup": {
+            "floor_us": 100000,
+            "initial_us": 30000000,
+            "ceiling_us": 120000000
+          }
+        }
+      },
+      "resources": {
+        "cpu_millis": 4000,
+        "cpu_ceiling_millis": 4000,
+        "memory_bytes": 7516192768,
+        "disk_bytes": 21474836480,
+        "locks": [],
+        "ports": 0,
+        "loop_devices": 0
+      },
+      "prepare": [
+        {
+          "name": "kernel",
+          "node": "rach2/kernel",
+          "per_architecture": true
+        },
+        {
+          "name": "zoom-image",
+          "node": "images/zoom-test.disk",
+          "per_architecture": true
+        },
+        {
+          "name": "demo-password",
+          "node": "tests/cases/credentials/rach2_demo_password",
+          "per_architecture": false
+        },
+        {
+          "name": "zoom-probe",
+          "node": "tests/graphics/zoom.py",
+          "per_architecture": false
+        },
+        {
+          "name": "zoom_scenario",
+          "node": "tests/cases/machine/zoom_scenario",
+          "per_architecture": false
+        }
+      ],
+      "timing": [
+        {
+          "kind": "injected_delay",
+          "where": "tests/graphics/zoom.py:1254",
+          "assumes": "the self-view shows a new frame within a second; the probe judges that each two of three captures a second apart differ, never elapsed time",
+          "uncertainty_us": null
+        }
+      ],
+      "native": {
+        "plan": "none",
+        "class": "QEMU",
+        "reason": "the case boots QEMU's HD Audio under the audio loopback and the kernel's test camera; the Lenovo's zoom/meeting case of tests/native runs the meeting on the machine"
       }
     }
   ]

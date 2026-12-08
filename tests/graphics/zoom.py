@@ -1,12 +1,15 @@
 #!/usr/bin/python3
 """Drive Debian's Zoom in the Xfce session: its start from the session's menu,
-its window, its sound and bus connections, its settings and its settings file.
+its window, its sound and bus connections, its settings and its settings file;
+and Zoom's public test meeting, joined without an account, with its test of
+the camera, the speaker and the microphone.
 
-`zoom.py start` runs the rows of the case machine.zoom.start in their order.
-For each it prints `zoom: result: NAME: ...` when it held or `zoom: failed:
-NAME: ...` when it did not, and then `zoom: done: NAME`; it exits 0 when all
-held. The zoom family's scenario follows the rows as its steps and judges the
-result lines.
+`zoom.py start` and `zoom.py meeting` run the rows of the cases
+machine.zoom.start and machine.zoom.meeting in their order. For each it
+prints `zoom: result: NAME: ...` when it held or `zoom: failed: NAME: ...`
+when it did not, and then `zoom: done: NAME`; it exits 0 when all held. The
+zoom family's scenario follows the rows as its steps and judges the result
+lines.
 
 The probe runs as root and acts on the session from outside it, as a person
 at the machine does: it presses keys by writing them to the keyboard's event
@@ -14,8 +17,13 @@ device, which the kernel gives to the compositor as the keyboard's own, and
 reaches the compositor through the session's Wayland socket, the toplevels by
 wlr-foreign-toplevel-management, the pointer by wlr-virtual-pointer and the
 screen by wlr-screencopy. Zoom is therefore started by the session's own
-menu, and the probe needs nothing of the machine that runs the guest.
+menu, or by its handler of meeting links, and the probe needs nothing of the
+machine that runs the guest but, for the meeting, a network that reaches
+zoom.us.
 """
+import http.cookiejar
+import json
+import math
 import mmap
 import os
 from pathlib import Path
@@ -27,6 +35,8 @@ import subprocess
 import sys
 import time
 import traceback
+import urllib.parse
+import urllib.request
 import zlib
 
 UID = 1001
@@ -58,6 +68,32 @@ SETTINGS_LEFT, SETTINGS_UP = 42, 57
 # tabs, with a margin of two pixels.
 VIDEO_LEFT, VIDEO_DOWN = 98, 155
 PREVIEW = (286, 42, 768, 314)
+
+# The test meeting: the page that gives its link, the name Zoom joins it
+# with, and the title of the meeting's toplevel.
+TEST_PAGE = "https://zoom.us/test"
+GUEST = "Rach2 Test"
+MEETING = "Meeting"
+CAMERA = "/dev/video0"
+
+# In Zoom 7.2.5's device test: the grey of a dialog's frame, of its level
+# bar's empty track, and the widest its Yes button is in pixels; Next test's
+# is 98.
+FRAME = (170, 170, 170)
+TRACK = (238, 238, 238)
+YES_WIDTH = 80
+
+# The widest a dialog's title is, from the dialog's left edge, in the
+# speaker's question; the microphone's is 413.
+MIC_TITLE = 360
+
+# The voice the level row plays, the sink's monitor, which carries the
+# playback mix, and the windows in which the row reads the mix for Zoom's
+# replay, a window holding it when its largest sample reaches REPLAY_PEAK.
+VOICE_SECONDS = 5
+MONITOR = "oss_output.monitor"
+WINDOW_MS = 50
+REPLAY_PEAK = 1000
 
 # The setting the conf row changes: Settings, General, the 12-hour clock.
 SETTING = "timeFormat12HoursEnable"
@@ -184,16 +220,27 @@ def environment(comm):
         pause(0.2)
 
 
-def as_user(argv, env):
+def as_user(argv, env, raw=False):
     """Run `argv` as the desktop user with the session's environment `env`,
-    and give its output; its failure fails the row."""
+    and give its output, as bytes when `raw`; its failure fails the row."""
     done = subprocess.run(argv, env=env, user=UID, group=UID,
                           extra_groups=os.getgrouplist(USER, UID), cwd=str(HOME),
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, text=True, errors="replace", check=False)
+                          stderr=subprocess.PIPE, check=False)
     if done.returncode != 0:
-        raise Failed("%s: status %d: %s" % (argv[0], done.returncode, done.stderr.strip()[-300:]))
-    return done.stdout
+        raise Failed("%s: status %d: %s" % (argv[0], done.returncode,
+                                            done.stderr.decode(errors="replace").strip()[-300:]))
+    return done.stdout if raw else done.stdout.decode(errors="replace")
+
+
+def spawn(argv, env):
+    """Start `argv` as the desktop user with the session's environment
+    `env`, its output discarded, so that nothing it leaves running holds a
+    pipe of the probe's; give the process."""
+    return subprocess.Popen(argv, env=env, user=UID, group=UID,
+                            extra_groups=os.getgrouplist(USER, UID), cwd=str(HOME),
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
 
 
 # ---------------------------------------------------------------------------
@@ -595,21 +642,17 @@ def bus_peers(env, bus):
     return peers
 
 
-class Start:
-    """The rows of machine.zoom.start, in their order."""
+class Case:
+    """What the cases share: their rows in order, the session, Zoom's
+    processes and the kernel's record of their faults."""
 
-    ROWS = ("session", "window", "pulse", "bus", "settings", "preview", "conf", "faults")
+    ROWS = ()
 
-    def __init__(self, idle):
-        """Take the seconds Zoom is left alone before its Settings button
-        is clicked."""
-        self.idle = idle
+    def __init__(self):
+        """Begin with no session and no Zoom seen."""
         self.zoom = Zoom()
         self.env = None
         self.desk = None
-        self.mapped = None
-        self.before = None
-        self.box = None
         self.log_mark = 0
 
     def run(self):
@@ -647,6 +690,38 @@ class Start:
         if owner != UID:
             raise Failed("the compositor, pid %d, runs as uid %d" % (pid, owner))
         return "%s generation %s, compositor %d as uid %d" % (SESSION, generation, pid, owner)
+
+    def alive(self):
+        """Fail the row when Zoom's client has ended."""
+        if self.zoom.main() is None:
+            raise Failed("Zoom's client, %szoom, has ended" % OPT)
+
+    def faults(self):
+        """The kernel logged no fault of a process of Zoom's."""
+        self.zoom.scan()
+        text = kernel_log()[self.log_mark:]
+        killed = [int(pid) for pid in re.findall(r"vm: fault: killing pid (\d+)", text)]
+        mine = sorted(set(pid for pid in killed if pid in self.zoom.seen))
+        others = re.findall(r"isr: user exception: .*", text)
+        if mine or others:
+            raise Failed("the kernel logged faults of Zoom's pids %s and %d exceptions it "
+                         "names no process for: %s" % (mine, len(others), "; ".join(others[:3])))
+        return "%d processes of Zoom's seen, none in the kernel's fault records" % len(self.zoom.seen)
+
+
+class Start(Case):
+    """The rows of machine.zoom.start, in their order."""
+
+    ROWS = ("session", "window", "pulse", "bus", "settings", "preview", "conf", "faults")
+
+    def __init__(self, idle):
+        """Take the seconds Zoom is left alone before its Settings button
+        is clicked."""
+        super().__init__()
+        self.idle = idle
+        self.mapped = None
+        self.before = None
+        self.box = None
 
     def settled(self):
         """Give the screen once two captures half a second apart are the
@@ -737,11 +812,6 @@ class Start:
                     break
                 pause(0.5)
         return ", ".join(found)
-
-    def alive(self):
-        """Fail the row when Zoom's client has ended."""
-        if self.zoom.main() is None:
-            raise Failed("Zoom's client, %szoom, has ended" % OPT)
 
     def settings(self):
         """After the idle time, a click on the Settings button opens Zoom's
@@ -846,17 +916,438 @@ class Start:
         return ("%s of uid %d: %s set from %s to %s by uid %d, kept in the second session, "
                 "generation %s" % (CONF, owner, SETTING, old, new, UID, generation))
 
-    def faults(self):
-        """The kernel logged no fault of a process of Zoom's."""
-        self.zoom.scan()
-        text = kernel_log()[self.log_mark:]
-        killed = [int(pid) for pid in re.findall(r"vm: fault: killing pid (\d+)", text)]
-        mine = sorted(set(pid for pid in killed if pid in self.zoom.seen))
-        others = re.findall(r"isr: user exception: .*", text)
-        if mine or others:
-            raise Failed("the kernel logged faults of Zoom's pids %s and %d exceptions it "
-                         "names no process for: %s" % (mine, len(others), "; ".join(others[:3])))
-        return "%d processes of Zoom's seen, none in the kernel's fault records" % len(self.zoom.seen)
+# ---------------------------------------------------------------------------
+# The test meeting
+
+
+def meeting_link():
+    """Ask zoom.us for a link to its public test meeting, as the page
+    https://zoom.us/test does when its Join button is pressed: the page's
+    cookies, the CSRF token /csrf_js gives, then /test/prejoin2. Give the
+    meeting's number and password."""
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    opener.addheaders = [("User-Agent", "Mozilla/5.0 (X11; Linux x86_64)")]
+
+    def fetch(url, headers=None):
+        """POST to `url` with `headers`, or GET it without, and give the body."""
+        data = None if headers is None else b""
+        request = urllib.request.Request(url, data=data, headers=headers or {})
+        try:
+            with opener.open(request, timeout=120) as reply:
+                return reply.read().decode(errors="replace")
+        except OSError as e:
+            raise Failed("%s: %s" % (url, e)) from e
+
+    fetch(TEST_PAGE)
+    token = fetch("https://zoom.us/csrf_js", {"FETCH-CSRF-TOKEN": "1"}).partition(":")[2].strip()
+    if not token:
+        raise Failed("https://zoom.us/csrf_js gave no token")
+    text = fetch(TEST_PAGE + "/prejoin2", {"ZOOM-CSRFTOKEN": token, "Referer": TEST_PAGE,
+                                           "X-Requested-With": "XMLHttpRequest"})
+    try:
+        url = json.loads(text)["result"]["url"]
+    except (ValueError, KeyError, TypeError) as e:
+        raise Failed("%s/prejoin2 answered %r" % (TEST_PAGE, text[:200])) from e
+    found = re.search(r"/j/(\d+)\?pwd=([\w.-]+)", url)
+    if not found:
+        raise Failed("%s/prejoin2 gave no meeting in its link" % TEST_PAGE)
+    return found.groups()
+
+
+def voice():
+    """Write OUT/voice.raw, a speech-like signal of VOICE_SECONDS as 16-bit
+    stereo at 48000 Hz, and give its path.
+
+    Zoom's noise suppression removes a steady tone, so the signal is a
+    harmonic tone whose pitch glides between 120 and 220 Hz, in syllables of
+    250 ms with 100 ms of silence between them."""
+    rate, peak = 48000, 9000
+    data = bytearray()
+    phase = 0.0
+    for i in range(rate * VOICE_SECONDS):
+        t = i / rate
+        phase += 2 * math.pi * (170 + 50 * math.sin(2 * math.pi * 0.7 * t)) / rate
+        syllable = t % 0.35
+        envelope = math.sin(math.pi * syllable / 0.25) if syllable < 0.25 else 0.0
+        value = int(peak * envelope * sum(math.sin(k * phase) / k for k in range(1, 12)))
+        data += struct.pack("<hh", value, value)
+    OUT.mkdir(parents=True, exist_ok=True)
+    path = OUT / "voice.raw"
+    path.write_bytes(bytes(data))
+    return path
+
+
+def peaks(data, window):
+    """Give the largest magnitude of each `window` samples of the 16-bit
+    mono `data`."""
+    samples = struct.unpack("<%dh" % (len(data) // 2), data[:len(data) // 2 * 2])
+    return [max(map(abs, samples[i:i + window])) for i in range(0, len(samples) - window + 1,
+                                                                   window)]
+
+
+def runs(row, colour, least):
+    """Give (first, last) of the first run of `least` or more pixels of
+    `colour` in `row`, a row's bytes, or None."""
+    at = row.find(bytes(colour) * least)
+    while at >= 0 and at % 3:
+        at = row.find(bytes(colour) * least, at + 1)
+    if at < 0:
+        return None
+    end = at
+    while row[end:end + 3] == bytes(colour):
+        end += 3
+    return at // 3, end // 3 - 1
+
+
+def blue(pixel):
+    """Say whether `pixel` is the blue of Zoom's buttons and level bar, as
+    drawn, pressed or under the pointer; the blue fringes of text are
+    paler."""
+    red, green, b = pixel
+    return b >= 190 and red < 40 and 80 < green < 130
+
+
+def longest(row, left, right):
+    """Give (first, last) of the longest run of blue pixels of `row`, a
+    row's bytes, between `left` and `right`, or None."""
+    best, start = None, None
+    for x in range(left, right + 2):
+        if x <= right and blue(tuple(row[x * 3:x * 3 + 3])):
+            if start is None:
+                start = x
+        elif start is not None:
+            if best is None or x - 1 - start > best[1] - best[0]:
+                best = (start, x - 1)
+            start = None
+    return best
+
+
+class Dialog:
+    """One of the dialogs of Zoom's device test, as a capture shows it.
+
+    The dialog is a window of its own with a frame of FRAME's grey, and
+    one blue button. Where the button is tells the dialogs apart: under
+    the middle in the one that starts the video, at the bottom right in the
+    questions and in the notes that a device's test has ended, at the bottom
+    in the middle in the summary. A question's button, Yes, is narrower than
+    a note's, Next test. A question about the speaker or the microphone has
+    a level bar, and the microphone's title is the longer.
+    """
+
+    def __init__(self, image):
+        """Find the dialog in `image`, or fail."""
+        self.image = image
+        top = bottom = None
+        for y in range(image.height):
+            span = runs(image.row(y), FRAME, 300)
+            if span is not None:
+                if top is None:
+                    top, (self.left, self.right) = y, span
+                bottom = y
+        if top is None or bottom - top < 100:
+            raise Failed("the screen shows no dialog of Zoom's")
+        self.top, self.bottom = top, bottom
+        hits = {}
+        for y in range(top + 30, bottom):
+            run = longest(image.row(y), self.left + 1, self.right - 1)
+            if run is not None and run[1] - run[0] >= 20:
+                hits[y] = run
+        # The button is the run of 20 or more rows of blue; the level bar
+        # is a few rows only.
+        rows = sorted(hits)
+        groups, start = [], None
+        for i, y in enumerate(rows):
+            if start is None:
+                start = y
+            if i + 1 == len(rows) or rows[i + 1] != y + 1:
+                groups.append((start, y))
+                start = None
+        tall = [g for g in groups if g[1] - g[0] >= 20]
+        if not tall:
+            raise Failed("Zoom's dialog at %d,%d has no button" % (self.left, self.top))
+        first, last = tall[0]
+        lefts = [hits[y][0] for y in range(first, last + 1)]
+        rights = [hits[y][1] for y in range(first, last + 1)]
+        self.button = ((min(lefts) + max(rights)) // 2, (first + last) // 2)
+        self.width = max(rights) - min(lefts) + 1
+        middle = (self.left + self.right) // 2
+        if self.button[1] < self.bottom - 100:
+            self.kind = "video"
+        elif self.button[0] > middle + 100:
+            self.kind = "yes"
+        elif abs(self.button[0] - middle) < 20:
+            self.kind = "end"
+        else:
+            self.kind = "other"
+        dark = [x for y in range(top + 55, top + 85) for x in range(self.left + 1, self.right)
+                if max(image.row(y)[x * 3:x * 3 + 3]) < 100]
+        self.title = (max(dark) - self.left) if dark else 0
+        # The level bar: a row of 300 pixels or more of its track or its
+        # blue, however full it is.
+        self.bar = None
+        for y in range(top + 190, min(top + 240, bottom)):
+            row = image.row(y)
+            xs = [x for x in range(self.left + 1, self.right)
+                  if row[x * 3:x * 3 + 3] == bytes(TRACK) or blue(tuple(row[x * 3:x * 3 + 3]))]
+            if len(xs) >= 300:
+                self.bar = (y, xs[0], xs[-1])
+                break
+
+    def name(self):
+        """Name the dialog by what tells it apart."""
+        if self.kind == "yes":
+            if self.width > YES_WIDTH:
+                return "next"
+            if self.bar is None:
+                return "camera"
+            return "microphone" if self.title > MIC_TITLE else "speaker"
+        return self.kind
+
+    def band(self):
+        """Give the bytes of the dialog's rows above its level bar, which
+        change only when the dialog does."""
+        end = self.bar[0] - 2 if self.bar else self.bottom
+        return b"".join(self.image.row(y)[self.left * 3:(self.right + 1) * 3]
+                        for y in range(self.top, end))
+
+    def filled(self, image):
+        """Give how many pixels of the level bar `image` shows blue."""
+        y, left, right = self.bar
+        row = image.row(y)
+        return sum(1 for x in range(left, right + 1) if blue(tuple(row[x * 3:x * 3 + 3])))
+
+
+class Meeting(Case):
+    """The rows of machine.zoom.meeting, in their order."""
+
+    ROWS = ("session", "join", "selfview", "level", "leave", "faults")
+
+    def __init__(self):
+        """Begin with no meeting."""
+        super().__init__()
+        self.dialog = None
+        self.answered = []
+
+    def dialogs(self, last=None):
+        """Wait for Zoom's next dialog, one whose rows differ from those of
+        `last`, drawn: the same in two captures in a row. Zoom redraws
+        nothing for some seconds after an answer while it opens the next
+        device, so the wait is for the screen, not for a time."""
+        before = None
+        while True:
+            self.alive()
+            pause(0.5)
+            try:
+                now = Dialog(self.desk.capture())
+            except Failed:
+                before = None
+                continue
+            if last is not None and now.band() == last.band():
+                continue
+            if before is not None and now.band() == before.band() and \
+                    now.name() == before.name():
+                self.dialog = now
+                now.image.save("dialog-%d-%s" % (len(self.answered) + 1, now.name()))
+                return now
+            before = now
+
+    def answer(self, dialog):
+        """Click the button of `dialog`."""
+        self.answered.append(dialog.name())
+        self.desk.click(dialog.button[0], dialog.button[1],
+                        (dialog.image.width, dialog.image.height))
+
+    def until(self, wanted, last):
+        """Wait for the dialog named `wanted` after `last`, answering on the
+        way the notes that a test has ended and the speaker's question,
+        whose ringtone the loopback carries to the microphone. Another
+        dialog fails the row."""
+        while True:
+            now = self.dialogs(last)
+            if now.name() == wanted:
+                return now
+            if now.name() not in ("next", "speaker"):
+                raise Failed("Zoom showed the dialog %s where %s was due; it answered %s" %
+                             (now.name(), wanted, ", ".join(self.answered)))
+            self.answer(now)
+            last = now
+
+    def camera_open(self):
+        """Give the pids of Zoom's processes that hold the camera open."""
+        holders = []
+        for pid in self.zoom.scan():
+            try:
+                fds = os.listdir("/proc/%d/fd" % pid)
+            except OSError:
+                continue
+            for fd in fds:
+                try:
+                    if os.readlink("/proc/%d/fd/%s" % (pid, fd)) == CAMERA:
+                        holders.append(pid)
+                        break
+                except OSError:
+                    continue
+        return holders
+
+    def streams(self, kind):
+        """Give the uncorked streams of Zoom's in PulseAudio's list `kind`,
+        `source-outputs` or `sink-inputs`, as {index: device index}."""
+        found = {}
+        text = as_user(["pactl", "list", kind], self.env)
+        for block in re.split(r"\n(?=\S)", text):
+            if not re.search(r'application\.process\.binary = "zoom"', block):
+                continue
+            if re.search(r"Corked: yes", block):
+                continue
+            index = re.search(r"#(\d+)", block)
+            device = re.search(r"(?:Source|Sink): (\d+)", block)
+            if index and device:
+                found[int(index.group(1))] = int(device.group(1))
+        return found
+
+    def join(self):
+        """Zoom joins the test meeting from its link, opened as the browser
+        opens it, through the desktop's handler of zoommtg:."""
+        if self.desk is None:
+            raise Failed("no session to start Zoom in")
+        number, password = meeting_link()
+        self.log_mark = len(kernel_log())
+        link = "zoommtg://zoom.us/join?action=join&confno=%s&pwd=%s&uname=%s" % (
+            number, password, urllib.parse.quote(GUEST))
+        opener = spawn(["xdg-open", link], self.env)
+        if opener.wait() != 0:
+            raise Failed("xdg-open of the meeting's link: status %d" % opener.returncode)
+        while True:
+            for title, app in self.desk.toplevels(0.5):
+                if title == MEETING:
+                    pid = self.zoom.main()
+                    if pid is None:
+                        raise Failed("a toplevel %s without the process %szoom" % (MEETING, OPT))
+                    return "meeting %s joined as \"%s\": toplevel \"%s\" of %s, pid %d" % (
+                        number, GUEST, title, app, pid)
+            self.zoom.scan()
+
+    def selfview(self):
+        """Zoom's video test shows the camera's frames, changing, beside
+        the question whether one sees oneself."""
+        if self.zoom.main() is None:
+            raise Failed("Zoom is not in the meeting")
+        start = self.dialogs()
+        if start.name() != "video":
+            raise Failed("Zoom's first dialog is %s, not the one that starts the video" %
+                         start.name())
+        self.answer(start)
+        asked = self.dialogs(start)
+        if asked.name() != "camera":
+            raise Failed("after the video started Zoom asked %s, not about the camera" %
+                         asked.name())
+        holders = self.camera_open()
+        if not holders:
+            raise Failed("no process of Zoom's holds %s open" % CAMERA)
+        # The meeting's video fills the window around the dialog; its
+        # strip to the dialog's left shows the self-view.
+        area = (max(asked.left - 330, 0), asked.top, asked.left - 10, asked.bottom)
+        pixels = (area[2] - area[0] + 1) * (area[3] - area[1] + 1)
+        frames = [asked.image]
+        for _ in range(2):
+            pause(1.0)
+            frames.append(self.desk.capture())
+        frames[-1].save("selfview")
+        moved = [b.differing(a, area) for a, b in zip(frames, frames[1:])]
+        colours = frames[-1].colours(area)
+        if min(moved) < pixels // 4 or colours < 16:
+            raise Failed("the self-view's %d pixels at %d,%d changed by %s between three "
+                         "captures a second apart and hold %d colours" %
+                         ((pixels,) + area[:2] + (moved, colours)))
+        self.answer(asked)
+        return ("pids %s hold %s; the self-view's %d pixels at %d,%d changed by %d and %d "
+                "in two seconds and hold %d colours" %
+                ((holders, CAMERA, pixels) + area[:2] + tuple(moved) + (colours,)))
+
+    def level(self):
+        """A voice played into the microphone, which the audio loopback
+        feeds from the playback mix, fills Zoom's input level, and Zoom
+        plays its recording back once the voice stops."""
+        if self.dialog is None or self.dialog.name() != "camera":
+            raise Failed("Zoom's video test did not end")
+        path = voice()
+        asked = self.until("microphone", self.dialog)
+        recording = self.streams("source-outputs")
+        if not recording:
+            raise Failed("Zoom has no recording stream in PulseAudio")
+        width = asked.bar[2] - asked.bar[1] + 1
+        quiet = asked.filled(asked.image)
+        player = spawn(["pacat", "--rate=48000", "--channels=2", "--format=s16le",
+                        "--client-name=zoom-probe", str(path)], self.env)
+        most = 0
+        while player.poll() is None:
+            shown = self.desk.capture()
+            filled = asked.filled(shown)
+            if filled > most:
+                most = filled
+                shown.save("level")
+        if player.returncode != 0:
+            raise Failed("pacat of %s: status %d" % (path, player.returncode))
+        if most - quiet < width // 10:
+            raise Failed("the level bar's %d pixels showed %d blue while silent and at most %d "
+                         "while the voice played" % (width, quiet, most))
+        before, length = self.replay()
+        self.answer(asked)
+        return ("recording streams %s; the level bar filled %d of its %d pixels while the "
+                "voice played, %d while silent; Zoom's replay began %d ms of the mix after "
+                "the voice and lasted %d ms" % (sorted(recording), most, width, quiet,
+                                                before * WINDOW_MS, length * WINDOW_MS))
+
+    def replay(self):
+        """Read the mix from the sink's monitor until Zoom's replay has
+        come and gone: a window above REPLAY_PEAK, then a second of windows
+        below it. Give the windows before it and its length in windows.
+
+        pacat has drained, so Zoom alone plays now, and what the mix
+        carries is its replay; in a run in QEMU it began 1.25 s after the
+        voice. The mix's own samples measure the time, not the clock."""
+        reader = subprocess.Popen(["parec", "-d", MONITOR, "--rate=8000", "--channels=1",
+                                   "--format=s16le", "--raw", "--client-name=zoom-probe"],
+                                  env=self.env, user=UID, group=UID,
+                                  extra_groups=os.getgrouplist(USER, UID), cwd=str(HOME),
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL)
+        size = 8000 * WINDOW_MS // 1000 * 2
+        index, first, last = 0, None, None
+        try:
+            while first is None or index - last <= 1000 // WINDOW_MS:
+                if index % 20 == 0:
+                    self.alive()
+                data = reader.stdout.read(size)
+                if len(data) < size:
+                    raise Failed("parec of %s ended after %d windows" % (MONITOR, index))
+                if peaks(data, size // 2)[0] >= REPLAY_PEAK:
+                    first = index if first is None else first
+                    last = index
+                index += 1
+        finally:
+            reader.kill()
+            reader.wait()
+        return first, last - first + 1
+
+    def leave(self):
+        """The test's summary names the camera and the sound device, and
+        End test leaves the meeting: its window closes, and Zoom lets go of
+        the camera and its recording stream."""
+        if self.dialog is None or self.dialog.name() != "microphone":
+            raise Failed("Zoom's microphone test did not end")
+        summary = self.until("end", self.dialog)
+        self.answer(summary)
+        while MEETING in [t for t, _ in self.desk.toplevels(0.5)]:
+            self.alive()
+        while self.camera_open() or self.streams("source-outputs"):
+            self.alive()
+            pause(0.5)
+        pid = self.zoom.main()
+        return ("dialogs %s answered; the meeting's toplevel closed and Zoom's client, pid %d, "
+                "holds neither %s nor a recording stream" % (", ".join(self.answered), pid,
+                                                              CAMERA))
 
 
 def main():
@@ -864,8 +1355,10 @@ def main():
     command, args = sys.argv[1], sys.argv[2:]
     if command == "start":
         failures = Start(int(args[0]) if args else 300).run()
+    elif command == "meeting":
+        failures = Meeting().run()
     else:
-        sys.exit("usage: zoom.py start [IDLE_SECONDS]")
+        sys.exit("usage: zoom.py start [IDLE_SECONDS] | meeting")
     say("zoom: result: %s: %s" % (command, "pass" if failures == 0 else "fail"))
     sys.exit(0 if failures == 0 else 1)
 

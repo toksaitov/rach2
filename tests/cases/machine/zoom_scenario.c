@@ -116,9 +116,16 @@ static const char *const start_argv[] = {"/usr/bin/python3", PROBE, "start", "30
 static const char *const start_rows[] = {"session", "window", "pulse",  "bus", "settings",
                                          "preview", "conf",   "faults", NULL};
 
+/* The meeting case: Zoom's public test meeting, joined without an account,
+ * and its test of the camera, the speaker and the microphone. */
+static const char *const meeting_argv[] = {"/usr/bin/python3", PROBE, "meeting", NULL};
+static const char *const meeting_rows[] = {"session", "join",   "selfview", "level",
+                                           "leave",   "faults", NULL};
+
 /* The family's cases. */
 static const struct zoom_case cases[] = {
     {"start", start_argv, start_rows},
+    {"meeting", meeting_argv, meeting_rows},
 };
 
 /**
