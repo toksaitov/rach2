@@ -100,9 +100,21 @@ void dcache_forget_dir(struct vfs_mount *mnt, void *key);
  * sleep. */
 void dcache_forget_mount(struct vfs_mount *mnt);
 
-/** Put the entries given back while their caller held a lock that kept
+/**
+ * Put the entries given back while their caller held a lock that kept
  * their puts for later, as far as the caller's own locks let it; the VFS
- * calls it when a caller gives back its last file lock. May sleep. */
+ * calls it when a caller gives back its last file lock. May sleep.
+ *
+ * A thread inside a loop device's transfer (`device_io`, block/loop.c)
+ * puts none: it gives back its last file lock when it lets go of the file
+ * under the device, while it holds the buffers of the device that it is
+ * writing, and a put enters the file system of the entry's mount, which may
+ * be the one on that device, and take a block of it below the ones held
+ * (fs/bcache.c's hold rules). The next caller outside a transfer puts them,
+ * as Linux's loop runs its transfers on a worker of its own
+ * (`loop_queue_work`, drivers/block/loop.c:776-869), which runs none of the
+ * submitter's work.
+ */
 void dcache_drain(void);
 
 /** The counters, into `c`. */

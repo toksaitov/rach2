@@ -898,10 +898,16 @@ static int device_read(block_device_t *dev, uint64_t lba, uint32_t sectors, void
  * Blocks of one device are taken in order, so two processes holding one each
  * cannot each be waiting for the other's. A second device is allowed only
  * downward: a device that is under everything the caller holds, which is what
- * a loop device's read does when it reads the file it is made of. Downward is
- * the only direction there is, since the chain of backing devices has no
- * cycle in it, so the same argument holds across devices as within one. And
- * no caller holds more than `BCACHE_HOLD_MAX` buffers at once.
+ * a loop device's transfer does when it reads or writes the file it is made
+ * of. Downward is the only direction there is, since the chain of backing
+ * devices has no cycle in it, so the same argument holds across devices as
+ * within one. And no caller holds more than `BCACHE_HOLD_MAX` buffers at once.
+ *
+ * The transfer runs in the thread that reached the loop device, with that
+ * device's buffers held, so it enters only the file system its file is on:
+ * the name cache's deferred puts, which would enter the file system of any
+ * mount, the one on the loop device among them, wait for a thread outside a
+ * transfer (`dcache_drain`).
  *
  * Before a panic the record names the two blocks, and each device by its
  * size in sectors and its depth in the chain (`block_depth`).

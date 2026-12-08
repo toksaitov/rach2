@@ -6,6 +6,7 @@
 #include "../lib/kerrno.h"
 #include "../lib/spinlock.h"
 #include "../mm/kheap.h"
+#include "../proc/process.h"
 
 #define DCACHE_BUCKETS 4096u /* a power of two, half the entries */
 
@@ -507,7 +508,7 @@ void dcache_forget_mount(struct vfs_mount *mnt)
 
 void dcache_drain(void)
 {
-    if (pending) {
+    if (pending && !(current_proc && current_proc->device_io > 0)) {
         drain(0);
     }
 }
