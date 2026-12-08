@@ -36,6 +36,16 @@ if [ "${1:-}" = --inner ]; then
     export LIBSEAT_BACKEND=seatd XDG_SESSION_TYPE=wayland
     pipewire > "$out/pipewire.log" 2>&1 &
     pw=$!
+    tries=0
+    until [ -S "$XDG_RUNTIME_DIR/pipewire-0" ]; do
+        tries=$((tries + 1))
+        if ! kill -0 "$pw" 2>/dev/null || [ "$tries" -ge 100 ]; then
+            cat "$out/pipewire.log"
+            echo "screencast: pipewire made no socket" >&2
+            exit 1
+        fi
+        sleep 0.1
+    done
     wireplumber > "$out/wireplumber.log" 2>&1 &
     wp=$!
     before=$(ls "$XDG_RUNTIME_DIR")
