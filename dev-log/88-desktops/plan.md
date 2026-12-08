@@ -40,6 +40,7 @@ Every row below is a case of a suite or of the Lenovo's native collection, so th
   * The boot, verbatim: "Boot into Desktop, but through grub, we should be able to boot into just console". The installed system boots into the chosen desktop; GRUB's menu has an entry that boots to the console alone, by the word `rach2.desktop=console` on the kernel's command line, which the supervisor reads.
   * Zoom's public test meeting, asked whether the agents may join `https://zoom.us/test` without an account, which agrees to Zoom's terms on the owner's behalf, verbatim: "QEMU and the Lenovo". An agent may join that test meeting and accept the terms joining it shows, in QEMU and on the Lenovo, and nothing more: no sign-in, no account made, no credential entered, no other meeting.
   * The share's scope, asked whether sharing the whole screen is enough, verbatim: "more than, hate app sharing, always share whole desktop even on other oses". The share is the whole screen; no window sharing and no X11 session are wanted.
+  * The menu, at 21:23, verbatim: "I mean, make, menu entries, so default is Desktop, but there are options of no desktop in addition, to the old recovery option or options". The default entry starts the desktop; a new entry starts the same system on the console alone; every present entry stays and works as before.
   * Messages between the sessions: the owner will allow them; until then the manager and the chat keep to files.
 * So labwc with Xfce 4.20 from Debian 13 is the owner's choice of desktop, and this plan is approved once Codex's review has answered and its findings are fixed.
 
@@ -180,17 +181,19 @@ Nine loops work at once: five team loops, the owner's Codex loop and the manager
 
 #### 88-1: The install trees, the image's inputs and the suites' wiring
 
-Files: `vendor/gnu/install_root.sh`, `mk/gnu-image.mk`, `Makefile` (the `-include mk/gnu-desktops.mk` line, and the three new scenarios in its list of machine scenarios), `tests/registry`, `tests/system/suites.mk`, `tests/system/suites.md`; the move of `vendor/gnu/desktop/weston.ini` into `vendor/gnu/desktops/kiosk/root/etc/xdg/weston/weston.ini`, its installed path unchanged until 88-3 moves it, and a one-line `vendor/gnu/desktops/kiosk/session` naming Debian's `weston` entry, which 88-3 replaces with the kiosk's own `session/rach2-weston-kiosk.desktop`; and the stubs, each exiting with "not yet", of `tests/cases/machine/desktops_scenario.c`, `camera_scenario.c` and `zoom_scenario.c` and of `tests/graphics/desktops.py`, `camera.py` and `zoom.py`, handed to 88-7, 89-7 and 90-3, which 88-1 blocks. Label `linux-host`.
+Files: `vendor/gnu/install_root.sh`, `mk/gnu-image.mk`, `tools/image/mkdisk_grub.sh`, `utils/bootctl.c` and `rach2-install` where they touch the menu's entries, `tools/flow/bootwords.sh`, the QEMU scenarios' command lines that need the console, `Makefile` (the `-include mk/gnu-desktops.mk` line, and the three new scenarios in its list of machine scenarios), `tests/registry`, `tests/system/suites.mk`, `tests/system/suites.md`; the move of `vendor/gnu/desktop/weston.ini` into `vendor/gnu/desktops/kiosk/root/etc/xdg/weston/weston.ini`, its installed path unchanged until 88-3 moves it, and a one-line `vendor/gnu/desktops/kiosk/session` naming Debian's `weston` entry, which 88-3 replaces with the kiosk's own `session/rach2-weston-kiosk.desktop`; and the stubs, each exiting with "not yet", of `tests/cases/machine/desktops_scenario.c`, `camera_scenario.c` and `zoom_scenario.c` and of `tests/graphics/desktops.py`, `camera.py` and `zoom.py`, handed to 88-7, 89-7 and 90-3, which 88-1 blocks. Label `linux-host`.
 
 Subtasks:
 
 * 88-1a: `install_root.sh` as The build says, and `/usr/share/rach2/desktop-default` and `desktop-autostart`.
 * 88-1e: `GNU_DESKTOP_AUTOSTART` defaults to 1, as the owner decided.
+* 88-1f: the installed disk's GRUB menu, `tools/image/mkdisk_grub.sh`, gains "Start Rach2 with no desktop", the candidate's line plus `rach2.desktop=console`, after the text entry, so that the numbers its comment makes a contract (0 candidate, 1 fallback, 2 recovery, 3 text) stay, with `utils/bootctl.c` and `rach2-install` wherever they write or read those entries, and their pages; the word on the command lines of the QEMU scenarios that boot a GNU root and need the console, and on the release's trial line in `tools/flow/bootwords.sh`, which reaches master by itself once it works, as a change to `tools/flow` does. The ISO's and the flash drive's menus boot no root with the desktop and stay as they are; a menu found to boot one gets the same entry.
+* 88-1g, after 88-3's merge: a boot in QEMU of the GNU disk image from each entry: "Start Rach2" starts Xfce; "Start Rach2 with no desktop" leaves the console with the card and `desktopctl current` reports no session; the previous kernel, recovery and text mode boot as before.
 * 88-1b: `mk/gnu-image.mk` as The build says, with `GNU_DESKTOPS_STAMP` and `GNU_APPS_STAMP`, which 88-2 defines.
 * 88-1c: the three suites, `machine.desktops.json` with a case for each of today's three desktops and the inventory case, `desktops`, `camera` and `zoom`: their lines in `tests/registry` with their architecture (x86-64), tools and memory; their stanzas in `suites.mk` with their roots, scenarios and runners; their paragraphs in `suites.md`; each case selectable with `RACH2_CASES`.
 * 88-1d: a build of the x86-64 root on the testing host: its installed files are master's plus `/usr/share/rach2/desktop-default`, `desktop-autostart` and `/usr/share/rach2/desktops/kiosk`.
 
-Done: 88-1d as written.
+Done: 88-1d and 88-1g as written.
 
 #### 88-2: The desktops closure, the apps layer, the tooling guest and the release's root
 
@@ -295,18 +298,6 @@ Subtasks:
 * 88-9b: on a trial boot of Rach2, after the ten-minute notice: Xfce on i915, the same consumer run, and the microphone as in 88-8b through `oss_input` with the loopback off.
 
 Done: `88-9.md` holds both runs and their comparison.
-
-#### 88-10: The console entry in GRUB and the console word in the boots that need it
-
-Files: `tools/image/mkdisk_grub.sh` (the entry "Start Rach2 at the console", after the present ones), the installer's and `bootctl`'s menu writers where they write the candidate's entries (`utils/bootctl.c`, `utils/rach2-install`), the shared code of the QEMU scenarios that boot a GNU root and expect the console, `tools/flow/bootwords.sh` for the release's trial boot (which reaches master by itself once it works, as a change to `tools/flow`), `man/man8/bootctl.8`, `man/man8/rach2-install.8`. Label `linux-host`. It starts at once; 88-10c waits for 88-3's merge.
-
-Subtasks:
-
-* 88-10a: the menu entry on a new disk and on an installed one, its line the candidate's plus `rach2.desktop=console`, the other entries' numbers unchanged.
-* 88-10b: the word in the QEMU scenarios that need the console, and in the release's trial line.
-* 88-10c: a boot in QEMU of the GNU disk image from each entry: the default starts Xfce; the console entry leaves the console with the card and `desktopctl current` reports no session.
-
-Done: 88-10c as written.
 
 ### 89 camera
 
@@ -466,7 +457,7 @@ Done: 90-5c finds no command without a page; `make mancheck` runs at the end wit
 * Proofs that wait for a merge without a block, each named in its task: 88-2d for 88-1; 88-3h for 88-1 and 88-2; 88-4e for 88-2 and 88-3; 89-7b for 88-3, 89-2, 89-3, 89-4 and 89-6; 89-7d for 88-8; 90-1d for 88-2; 90-3's bus row for 88-5. The foundations they wait for are small and first on the board.
 * The board's order: 88-1, 89-1, 88-2, 88-3, 88-5, 88-6, 89-5, 88-4, 90-1, 90-2, 89-2, 89-3, 89-4, 89-6, 89-7, 88-7, 88-9, 90-3, 90-5, 90-4; 88-8 goes to the top when the Lenovo is on.
 * The sitting's Zoom task is filed in milestone 86 at kick-off.
-* 88-10, added after the owner's decision on the boot, needs no other task to start; its boot check waits for 88-3's merge.
+* 88-1f and 88-1g, added after the owner's decision on the boot, go in 88-1, which owns the image setting; 88-1g's boots wait for 88-3's merge.
 
 ## Checkpoints
 
