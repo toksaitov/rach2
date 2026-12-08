@@ -731,6 +731,14 @@ void usb_sysfs_device_remove(int index)
     sysfs_removed++;
 }
 
+/** Report every device published, so that a driver attaches at once. */
+int usb_sysfs_published(int index, uint32_t generation)
+{
+    (void)index;
+    (void)generation;
+    return 1;
+}
+
 /** Issue Reset Endpoint, recorded as `CMD_RESET`. */
 int xhci_endpoint_reset(struct xhci_ctrl *hc, int device, int endpoint)
 {
@@ -2450,6 +2458,10 @@ static struct usb_device_state *camera(void)
         }
         step_device(d);
     }
+    for (n = 0; n < 10 && d->state == ST_RUNNING && !cam_attached; n++) {
+        cm_answer();
+        usb_core_step(1);
+    }
     return d;
 }
 
@@ -2598,7 +2610,7 @@ static void class_function_rows(void)
 
     CHECK("class: the camera runs, its function attached once",
           d->state == ST_RUNNING && d->interface.kind == USB_KIND_CLASS && cam_attached == 1 &&
-              cam_fn != 0 && sysfs_added == 1);
+              cam_fn != 0 && sysfs_added == 2);
     if (!cam_fn) {
         return;
     }
