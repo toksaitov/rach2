@@ -1,0 +1,49 @@
+# linux: what Linux gave on the Lenovo G50-70 for the stack's native cases
+# (tests/native/gpu.cases), which mic.sh, desktops.sh and zoom.sh of
+# tests/native read: Debian 13.7 on the machine's partition 5, kernel
+# 6.12.115+deb13.1, Xfce on labwc. A line is `KEY VALUE...`; a case that
+# needs a KEY this file lacks fails and names it, so a figure not yet
+# measured is a line not yet written, never a guess.
+#
+# The camera's figure, 29.999 frames a second for 300 frames of 1280x720
+# MJPG, is in the probe that judges it, tests/graphics/camera.py.
+
+# The internal microphone through PulseAudio, 10 s of 16-bit stereo at
+# 48 kHz with the source at 100%, muted and unmuted: the RMS of both
+# channels in dBFS (dev-log/88-desktops/88-8.md). mic.sh prints them beside
+# its own and judges its own pair alone.
+mic-muted -90.309
+mic-unmuted -27.210
+
+# ScreenCast of the test client full screen at the panel's 1366x768, by
+# tests/graphics/screencast/run.sh -f -n FRAMES, from 88-9a's run
+# (dev-log/88-desktops/88-9.md): the frames it took, the `rate` of the
+# consumer's result line, and the type of its frames' buffers, MemPtr, MemFd
+# or DmaBuf. desktops.sh screencast takes as many frames, requires 80% of
+# the rate, and DmaBuf when the type here is DmaBuf.
+#
+#   screencast-frames N
+#   screencast-rate R
+#   screencast-type TYPE
+
+# Zoom 7.2.5's windows, the same on both systems, as 90-2 and 90-3 find them
+# under Linux: the keys that open Settings from the sign-in window, and,
+# only if Zoom shows a camera preview there before sign-in, the keys from
+# the settings window to its video page. A key sequence is words of
+# `deskprobe.py keys`, such as `tab tab wait:1 enter`.
+#
+#   zoom-settings-keys WORD...
+#   zoom-preview-keys WORD...
+
+# Zoom's public test meeting without an account, from 90-2d's and 88-9c's
+# runs: the address given to `zoom` that joins it, the keys that accept the
+# terms and join with the computer's sound, turn the video on, share the
+# whole screen and leave, and the type of the buffers portal-wlr made for
+# Zoom's stream under Linux on this machine.
+#
+#   zoom-meeting-address ADDRESS
+#   zoom-join-keys WORD...
+#   zoom-video-keys WORD...
+#   zoom-share-keys WORD...
+#   zoom-leave-keys WORD...
+#   zoom-buffer-type TYPE
