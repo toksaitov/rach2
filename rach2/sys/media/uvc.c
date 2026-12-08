@@ -349,12 +349,14 @@ static uint32_t guid_fourcc(const uint8_t *guid)
  */
 static int parse_control(struct uvc_camera *cam, const uint8_t *extra, int length)
 {
-    const uint8_t *p = extra, *end = extra + length;
+    const uint8_t *p, *end;
     int header = 0;
 
     if (!extra) {
         return -ENODEV;
     }
+    p = extra;
+    end = extra + length;
     while (end - p >= 2 && p[0] >= 2 && p[0] <= end - p) {
         int len = p[0], n, i;
 
@@ -475,12 +477,18 @@ static int frame_intervals(const uint8_t *p, int len)
 static void parse_streaming(struct uvc_camera *cam, const uint8_t *extra, int length,
                             struct uvc_walk *w, int fill)
 {
-    const uint8_t *p = extra, *end = extra + length;
+    const uint8_t *p, *end;
     struct uvc_format pending, *fmt = 0;
     int taking = 0, placed = 0;
 
     k_memset(w, 0, sizeof(*w));
-    while (extra && end - p >= 2 && p[0] >= 2 && p[0] <= end - p) {
+    k_memset(&pending, 0, sizeof(pending));
+    if (!extra) {
+        return;
+    }
+    p = extra;
+    end = extra + length;
+    while (end - p >= 2 && p[0] >= 2 && p[0] <= end - p) {
         int len = p[0], sub = len >= 3 && p[1] == UVC_CS_INTERFACE ? p[2] : -1, n;
 
         if (sub == UVC_VS_INPUT_HEADER && len >= 13 && !w->header) {
@@ -1614,7 +1622,7 @@ struct uvc_route {
 static int choose_route(struct uvc_camera *cam, struct uvc_route *r)
 {
     const struct usb_function_interface *ifc;
-    uint32_t need = cam->max_payload ? cam->max_payload : 1, best = 0xffffffffu, bytes;
+    uint32_t need = cam->max_payload ? cam->max_payload : 1, best = 0xffffffffu, bytes = 0;
     uint32_t flags;
     int i, rc = 0;
 
@@ -1784,6 +1792,7 @@ static int uvc_stream_on(void *priv)
     struct uvc_route r;
     int rc, n, i, changed = 0;
 
+    k_memset(&r, 0, sizeof(r));
     if (uvc_enter(cam)) {
         return -ENODEV;
     }
