@@ -5,7 +5,7 @@
   "cases": [
     {
       "case_id": "machine.obs.xfce",
-      "behavior": "OBS Studio 30.2.3 started from the menu of Xfce on labwc on virgl, set up through its own WebSocket server in that launch, recording 10 s of the screen, with the pattern client's position marks full screen, and a 1 kHz tone at -12 dBFS played into the default sink; the file judged on the host, and the desktop user's configuration put back",
+      "behavior": "OBS Studio 30.2.3 started from the menu of Xfce on labwc on virgl with QEMU's GL on llvmpipe, set up through its own WebSocket server in that launch, recording 10 s of the screen, with the pattern client's position marks full screen, and a 1 kHz tone at -12 dBFS played into the default sink; the file judged on the host, and the desktop user's configuration put back",
       "units": [
         "tests/graphics/obs.py",
         "tests/graphics/screencast",
@@ -26,7 +26,7 @@
           "tone_hz": 1000,
           "tone_level": "-12 dBFS",
           "tone_seconds": 8,
-          "least_frames": 270,
+          "least_frames": 272,
           "least_steps": 270
         },
         "repetitions": 1,
@@ -59,7 +59,7 @@
           "step_id": "boot",
           "stage": "boot",
           "machine": "obs",
-          "does": "boot the GNU root that has OBS, on virgl with HD Audio, open the guest command channel after login, and give the guest the probe and the pattern client's sources"
+          "does": "boot the GNU root that has OBS, on virgl with QEMU's GL on llvmpipe and HD Audio, open the guest command channel after login, and give the guest the probe and the pattern client's sources"
         },
         {
           "step_id": "session",
@@ -125,7 +125,7 @@
             "boot_options": [
               "rach2.root=ext2"
             ],
-            "display": "virgl",
+            "display": "virgl-llvmpipe",
             "audio": "hda",
             "audio_backend": "none"
           },
@@ -173,7 +173,7 @@
         },
         {
           "assertion_id": "steps",
-          "checks": "the step read from each frame never goes back, and at least 270 frames have a step read and 270 distinct steps",
+          "checks": "the step read from each frame never goes back, and at least 272 frames have a step read and 270 distinct steps",
           "source": "scenario"
         },
         {
@@ -268,7 +268,7 @@
       "timing": [
         {
           "kind": "injected_delay",
-          "where": "tests/cases/machine/obs_scenario.c:156",
+          "where": "tests/cases/machine/obs_scenario.c:155",
           "assumes": "a half-second pause spaces QMP's screen dumps while the scenario waits for the screen to settle and then for the menu to show; the result depends on what the dumps show, never on the elapsed host time",
           "uncertainty_us": null
         }
@@ -281,7 +281,7 @@
     },
     {
       "case_id": "machine.obs.sway",
-      "behavior": "OBS Studio 30.2.3 started from the menu of Sway on virgl, set up through its own WebSocket server in that launch, recording 10 s of the screen, with the pattern client's position marks full screen, and a 1 kHz tone at -12 dBFS played into the default sink; the file judged on the host, and the desktop user's configuration put back",
+      "behavior": "OBS Studio 30.2.3 started from the menu of Sway on virgl with QEMU's GL on llvmpipe, set up through its own WebSocket server in that launch, recording 10 s of the screen, with the pattern client's position marks full screen, and a 1 kHz tone at -12 dBFS played into the default sink; the file judged on the host, and the desktop user's configuration put back",
       "units": [
         "tests/graphics/obs.py",
         "tests/graphics/screencast",
@@ -302,7 +302,7 @@
           "tone_hz": 1000,
           "tone_level": "-12 dBFS",
           "tone_seconds": 8,
-          "least_frames": 270,
+          "least_frames": 272,
           "least_steps": 270
         },
         "repetitions": 1,
@@ -335,7 +335,7 @@
           "step_id": "boot",
           "stage": "boot",
           "machine": "obs",
-          "does": "boot the GNU root that has OBS, on virgl with HD Audio, open the guest command channel after login, and give the guest the probe and the pattern client's sources"
+          "does": "boot the GNU root that has OBS, on virgl with QEMU's GL on llvmpipe and HD Audio, open the guest command channel after login, and give the guest the probe and the pattern client's sources"
         },
         {
           "step_id": "session",
@@ -401,7 +401,7 @@
             "boot_options": [
               "rach2.root=ext2"
             ],
-            "display": "virgl",
+            "display": "virgl-llvmpipe",
             "audio": "hda",
             "audio_backend": "none"
           },
@@ -449,7 +449,7 @@
         },
         {
           "assertion_id": "steps",
-          "checks": "the step read from each frame never goes back, and at least 270 frames have a step read and 270 distinct steps",
+          "checks": "the step read from each frame never goes back, and at least 272 frames have a step read and 270 distinct steps",
           "source": "scenario"
         },
         {
@@ -544,7 +544,7 @@
       "timing": [
         {
           "kind": "injected_delay",
-          "where": "tests/cases/machine/obs_scenario.c:156",
+          "where": "tests/cases/machine/obs_scenario.c:155",
           "assumes": "a half-second pause spaces QMP's screen dumps while the scenario waits for the screen to settle and then for the menu to show; the result depends on what the dumps show, never on the elapsed host time",
           "uncertainty_us": null
         }

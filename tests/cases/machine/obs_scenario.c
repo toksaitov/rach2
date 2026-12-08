@@ -22,11 +22,10 @@
 
 /*
  * The least frames whose step the judge must read in the 10 s recording,
- * and the least distinct steps among them: 90% of the 300 frames of 10 s at
- * 30 frames a second, until 91-4c records the figures of a recording whose
- * steps were verified to advance (dev-log/91-obs/91-1.md).
+ * and the least distinct steps among them: 90% of Debian's recording of the
+ * same pattern, 302 frames and 299 steps, rounded up (dev-log/91-obs/91-1.md).
  */
-#define LEAST_FRAMES "270"
+#define LEAST_FRAMES "272"
 #define LEAST_STEPS  "270"
 
 /* What a person types in the session's menu: OBS's display name. */
