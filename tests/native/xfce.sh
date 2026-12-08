@@ -236,6 +236,16 @@ panel_up()
         grep -q 'boolean true'
 }
 
+# manager_idle: whether Xfce's session manager is idle, its state 1, past
+# the start of its clients; it leaves a logout asked in any other state
+# unanswered, and xfce4-session-logout waits for the answer.
+manager_idle()
+{
+    as_session dbus-send --session --print-reply=literal --dest=org.xfce.SessionManager \
+        /org/xfce/SessionManager org.xfce.Session.Manager.GetState 2> /dev/null |
+        awk '$NF == 1 { found = 1 } END { exit !found }'
+}
+
 open_menu()
 {
     wait_for panel_up || { echo "$tag: menu: xfce4-panel is not on the session bus" >&2; return 1; }
