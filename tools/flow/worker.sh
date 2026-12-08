@@ -2,7 +2,7 @@
 #
 # worker.sh: run one worker session after another until STATE/stop exists.
 #
-# Usage: worker.sh [-a claude|codex] [-m MODEL] [-s STATE]
+# Usage: worker.sh [-a claude|codex] [-e EFFORT] [-m MODEL] [-s STATE]
 #
 # The loop works in the clone this script is in, as the account `gh` and git
 # are signed in to there. Each session works on one task, which the loop, not
@@ -55,9 +55,10 @@
 #
 # MODEL names the model of the loop's sessions in place of the agent's
 # default, the account's model for Claude Code or CODEX_MODEL for Codex.
+# EFFORT, high unless -e names another, is their reasoning effort.
 #
 # STATE/model, if it exists, sets the model and effort of this loop's sessions
-# in place of MODEL, or the default, and REASONING: one line,
+# in place of MODEL, or the default, and EFFORT: one line,
 # `MODEL EFFORT [UNTIL]`, with UNTIL in seconds since the epoch. The loop reads
 # it before each session, so it takes effect at the next one, and removes it
 # once UNTIL has passed, which puts the loop back on its defaults by itself.
@@ -197,13 +198,14 @@ nap()
 main()
 {
     agent=claude state='' repo='' loopmodel=''
-    while getopts a:m:s:r: o; do
+    while getopts a:e:m:s:r: o; do
         case $o in
             a) agent=$OPTARG ;;
+            e) REASONING=$OPTARG ;;
             m) loopmodel=$OPTARG ;;
             s) state=$OPTARG ;;
             r) repo=$OPTARG ;;
-            *) echo "usage: worker.sh [-a claude|codex] [-m MODEL] [-s STATE]" >&2; exit 2 ;;
+            *) echo "usage: worker.sh [-a claude|codex] [-e EFFORT] [-m MODEL] [-s STATE]" >&2; exit 2 ;;
         esac
     done
     case $agent in
@@ -213,6 +215,9 @@ main()
     case $loopmodel in
         *[!A-Za-z0-9._\[\]-]*)
             echo "worker: unusable model name $loopmodel" >&2; exit 2 ;;
+    esac
+    case $REASONING in
+        ''|*[!a-z]*) echo "worker: unusable effort $REASONING" >&2; exit 2 ;;
     esac
     [ -n "$repo" ] || repo=$(cd "$(dirname "$0")/../.." && pwd)
     flowdir=$(primary "$repo")/build/flow || exit 1
@@ -252,8 +257,8 @@ main()
             fi
         done
         log "loop starts: $agent in $repo"
-        exec sh "$state/run/worker.sh" -a "$agent" ${loopmodel:+-m "$loopmodel"} \
-            -s "$state" -r "$repo"
+        exec sh "$state/run/worker.sh" -a "$agent" -e "$REASONING" \
+            ${loopmodel:+-m "$loopmodel"} -s "$state" -r "$repo"
     fi
     fails=0
     while [ ! -e "$state/stop" ]; do
@@ -267,7 +272,7 @@ main()
         case $? in
             0)
                 log "restarting as master's loop"
-                exec sh "$state/run/worker.sh" -a "$agent" \
+                exec sh "$state/run/worker.sh" -a "$agent" -e "$REASONING" \
                     ${loopmodel:+-m "$loopmodel"} -s "$state" -r "$repo" ;;
             2)
                 log "update failed"
