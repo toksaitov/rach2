@@ -1,57 +1,313 @@
-.Dd November 19, 2026
+.Dd December 8, 2026
 .Dt DESKTOP 7
 .Os
 .Sh NAME
 .Nm desktop
-.Nd Weston session, input and sound on the GNU system
+.Nd desktop sessions, their services and their supervisor on the GNU system
 .Sh DESCRIPTION
-The GNU root runs Weston with kiosk-shell, on request, as the ordinary
-account
+The GNU root runs a graphical session, on request or at boot, as the
+ordinary account
 .Ql desktop ,
 uid 1001, with a locked password.
-The account belongs to the seat, video, render, kvm, input and audio groups.
+The account belongs to the seat, video, render, kvm, input and audio
+groups, and to its own group desktop, whose members may use
+.Xr desktopctl 1 .
 Root can run a program as that account with
 .Ql su -s /bin/bash desktop .
 .Pp
+Three layers make a session, each with one owner:
+.Bl -tag -width "Session services"
+.It Device services
+shared by every desktop and started at boot as root by the supervisor,
+.Pa /usr/libexec/rach2-desktop ,
+which
 .Xr init 8
-supervises
-.Pa /usr/libexec/rach2-desktop .
-It makes
+supervises: Debian's systemd-udevd and seatd.
+.Xr init 8
+runs the system bus itself.
+.It Session services
+shared by every desktop and started as the desktop user before the
+desktop, on one session bus, by
+.Pa /usr/libexec/rach2-session :
+PulseAudio, PipeWire and WirePlumber, each from a fragment of
+.Pa /usr/lib/rach2/session.d .
+.It The desktop
+its compositor, shell, panel and portal backend, from the desktop's own
+directory alone.
+.El
+.Sh DESKTOPS
+A desktop is a directory
+.Pa vendor/gnu/desktops/NAME
+of the source tree, offered as the session NAME, and nothing else names
+it.
+It holds
+.Pa packages.list ,
+the Debian packages it needs, possibly none; its session entry, either
+its own
+.Pa session/ENTRY.desktop ,
+installed into
+.Pa /usr/share/wayland-sessions ,
+or a one-line file
+.Pa session
+naming a Debian entry that serves as it is; and
+.Pa root/ ,
+files copied into the root as they are.
+The build writes
+.Pa /usr/share/rach2/desktops/NAME ,
+one line naming the entry, for each.
+Other session entries the packages install stay as Debian ships them, but
+are not offered.
+.Pp
+The kiosk,
+.Ql kiosk ,
+is Weston with kiosk-shell, Xwayland and no idle blanking, started by
+.Pa /usr/libexec/rach2-weston
+with its own configuration,
+.Pa /etc/rach2/weston-kiosk.ini ,
+on the socket
+.Pa wayland-0 .
+Debian's plain weston session reads none of it.
+.Pp
+The image's default session is
+.Pa /usr/share/rach2/desktop-default ,
+and whether a boot starts the chosen session is
+.Pa /usr/share/rach2/desktop-autostart ,
+.Ql 0
+or
+.Ql 1 ,
+which
+.Pa /var/lib/rach2-desktop/autostart
+overrides once
+.Ql desktopctl enable
+or
+.Ql desktopctl disable
+has written it.
+The saved choice is
+.Pa /var/lib/rach2-desktop/session ,
+which
+.Ql desktopctl switch
+writes.
+A missing or unknown choice falls back to the default, and to the first
+offered session in sorted order when that is missing too.
+Without autostart no session starts at boot, so that the console's login
+keeps the screen and the keyboard.
+.Sh SESSIONS
+.Ql rach2-session NAME
+runs session NAME as the desktop user; with no NAME, the chosen one.
+It reads the entry's
+.Ql Exec ,
+.Ql TryExec
+and
+.Ql DesktopNames .
+.Ev XDG_CURRENT_DESKTOP
+is
+.Ql DesktopNames
+with
+.Ql \&;
+turned to
+.Ql \&: ,
+and
+.Ev XDG_SESSION_DESKTOP
+its first entry; with no
+.Ql DesktopNames
+both are NAME.
+.Ev XDG_SESSION_TYPE
+is
+.Ql wayland .
+.Ql Exec
+is split into arguments by the desktop entry specification's quoting
+rules, with no shell, and its field codes expanded: %% to %; %f, %F, %u,
+%U and the deprecated %d, %D, %n, %N, %v and %m to nothing; %i alone to
+.Ql --icon
+and the
+.Ql Icon
+value when there is one; %c to the
+.Ql Name ;
+%k to the entry's path.
+Any other code, a code in a quoted argument, a
+.Ql TryExec
+not installed, or
+.Ql Hidden=true
+makes the entry invalid, and the supervisor refuses it.
+.Pp
+.Ql rach2-session
+starts one session bus with
+.Xr dbus-run-session 1 ,
+under which the session parent sources the fragments
+.Pa /usr/lib/rach2/session.d/NN-name
+in order, starts the desktop as its child and waits for it.
+However the desktop ends, by its own logout, by the supervisor's SIGUSR2
+or by its failure, the parent then ends the services with TERM, and KILL
+after 5 seconds.
+The fragments are
+.Pa 05-skel ,
+which copies into the home what
+.Pa /etc/skel
+has and the home lacks, overwriting nothing;
+.Pa 10-pulseaudio ;
+.Pa 20-pipewire ;
+and
+.Pa 30-wireplumber ,
+whose ALSA monitor is off, since PulseAudio keeps the OSS devices, and
+whose V4L2 monitor is on.
+A fragment starts a service with the parent's
+.Ql service COMMAND... ,
+which records its pid.
+xdg-desktop-portal starts on demand from the session bus.
+.Pp
+The session does not set
+.Ev WAYLAND_DISPLAY .
+A compositor chooses its socket and gives it to the session bus with
+.Ql dbus-update-activation-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP
+before any portal starts.
+.Pp
+The display the supervisor chose is
+.Ev RACH2_DISPLAY_BACKEND ,
+.Ql drm
+or
+.Ql headless ;
+.Ev RACH2_DISPLAY_CARD ,
+.Pa /dev/dri/cardN
+on DRM; and
+.Ev RACH2_DISPLAY_RENDERER ,
+.Ql gl
+or
+.Ql pixman .
+For wlroots compositors the session sets from them
+.Ev WLR_DRM_DEVICES
+on DRM, or
+.Ql WLR_BACKENDS=headless
+and
+.Ql WLR_LIBINPUT_NO_DEVICES=1
+headless, and
+.Ql WLR_RENDERER=pixman
+for Pixman.
+The kiosk's launcher turns them into Weston's
+.Fl -backend ,
+.Fl -drm-device
+and
+.Fl -renderer ,
+followed by the arguments root gave with
+.Ql desktopctl weston-args .
+.Pp
+The session's runtime directory is
+.Pa /run/user/1001 ,
+owned by desktop with mode 0700.
+A program started from another session needs
+.Ql XDG_RUNTIME_DIR=/run/user/1001 ,
+the compositor's
+.Ev WAYLAND_DISPLAY ,
+.Ql wayland-0
+for the kiosk, and
+.Ql PULSE_SERVER=unix:/run/user/1001/pulse/native .
+.Sh SUPERVISOR
+The supervisor makes
 .Pa /tmp/.X11-unix
 and
 .Pa /tmp/.ICE-unix ,
 mode 1777, where Xwayland listens.
-It starts Debian's systemd-udevd, triggers existing devices, waits for
-their events, then starts seatd as root with
+It starts systemd-udevd, triggers existing devices, waits for their
+events, then starts seatd as root with
 .Ql SEATD_VTBOUND=0 .
 The kernel has no virtual terminal interface.
 The seat socket belongs to the seat group.
 .Pp
-No session starts at boot, so that the console's login keeps the screen
-and the keyboard.
+It listens on the Unix socket
+.Pa /run/rach2-desktop/control ,
+mode 0660 in a directory of mode 0750, both of root and group desktop,
+and reads each client's uid with
+.Dv SO_PEERCRED .
+A request is one line, answered with
+.Ql accepted GENERATION
+or
+.Ql refused REASON ;
+the client prints the answer and then writes
+.Ql ack ,
+and the supervisor acts only on the
+.Ql ack .
+A request whose client closes, or sends no
+.Ql ack
+within 30 seconds, is cancelled.
+.Xr desktopctl 1
+gives the requests.
+.Pp
+Each session the supervisor starts has the next generation number, and
+so does each
+.Ql switch ,
+.Ql start
+or
+.Ql stop
+it accepts, reserved before its answer; a session a request starts has
+the request's.
+Of those requests, the later one acknowledged wins: one acknowledged after
+a later one acted is
+.Ql superseded
+and changes nothing.
+.Pa /run/rach2-desktop/generations/N
+holds generation N's
+.Ql state ,
+which is
+.Ql pending
+until its
+.Ql ack ,
+then
+.Ql starting ,
+.Ql serving
+once a Wayland socket of the session's runtime directory accepts a
+connection from a process of the session,
+.Ql ended
+or
+.Ql superseded ;
+its
+.Ql session ,
+its compositor's
+.Ql pid
+and its
+.Ql request .
+The last 16 are kept.
+.Pa /run/rach2-desktop/current
+holds the supervisor's state, each line a key and a value:
+.Ql turn ,
+the number of the last turn of its loop, written at each turn's end;
+.Ql choice ;
+.Ql override ;
+.Ql autostart ;
+.Ql session ,
+the running session or
+.Ql none ;
+.Ql generation ;
+.Ql state ;
+.Ql pid ;
+and
+.Ql display .
+.Pp
 .Ql kill -HUP $(cat /run/rach2-desktop.pid)
-starts the user's session, once the seat socket exists, and
+ends a running session and starts the chosen one, and
 .Ql kill -USR2 $(cat /run/rach2-desktop.pid)
 ends it, waits until none of it is left, logs
-.Dq rach2-desktop: session: stopped; SIGHUP starts it again
-and starts none until SIGHUP.
+.Dq rach2-desktop: session: stopped; SIGHUP starts it again ,
+clears the session
+.Ql choose
+named and the arguments of
+.Ql weston-args ,
+and starts none until SIGHUP or a request.
 Of a SIGHUP and a SIGUSR2 sent close together, the later one wins.
-A test that starts the session ends it again the same way and waits until
-no Weston runs, so that it leaves the console as it found it.
+Ending a session sends TERM and CONT to its process group, and KILL to
+what is left after 10 seconds.
+The supervisor reads its signals' flags once a turn, and turns once a
+second, or at once on a signal, a request or a card's event.
 .Pp
-The session has its own D-Bus bus and runtime directory,
-.Pa /run/user/1001 ,
-owned by desktop with mode 0700.
-Weston uses headless with Pixman when no connector is connected.
-A connected display uses DRM with Pixman, or GL when its card has a render
-node; of several cards with a connected connector, the first by number of
-those with a render node, then of the others, and Weston opens that card
-alone.
+When the session's desktop ends by itself, the supervisor logs
+.Dq rach2-desktop: session: ended; SIGHUP starts it again
+and starts no session until asked.
 .Sh DISPLAY
-Weston runs the DRM backend as the card's master and holds the keyboard.
+The supervisor chooses each session's display: a card with a connected
+connector, one with a render node before one without, and of those the
+first by number, on DRM with GL, or Pixman without a render node, and
+headless with Pixman when no connector is connected.
 On QEMU's standard VGA, under
 .Xr bochs 4 ,
-it draws with Pixman on the output Virtual-1; on virtio-gpu, under
+the kiosk draws with Pixman on the output Virtual-1; on virtio-gpu, under
 .Xr virtio-gpu 4 ,
 with GL through Mesa's EGL on the render node, which is llvmpipe unless
 the host gives virgl; on the firmware's framebuffer, under
@@ -68,8 +324,8 @@ the group render and each
 .Pa /dev/input/eventN
 the group input, each mode 0660, as Debian's rules do.
 .Pp
-An output's resolution is set by a section of
-.Pa /etc/xdg/weston/weston.ini
+The kiosk's output resolution is set by a section of
+.Pa /etc/rach2/weston-kiosk.ini
 and a restart of the session:
 .Bd -literal -offset indent
 [output]
@@ -77,17 +333,11 @@ name=Virtual-1
 mode=1024x768
 .Ed
 .Pp
-SIGHUP to the supervisor ends a running session and starts it again;
-Weston reads the file when it starts.
-.Pp
-When Weston ends, by quitting or by a signal, SIGKILL among them, the
-console takes the screen and the keyboard back and redraws its text, so
-that the screen shows what it showed before Weston started, as
+When the compositor ends, by quitting or by a signal, SIGKILL among them,
+the console takes the screen and the keyboard back and redraws its text,
+so that the screen shows what it showed before the session started, as
 .Xr console 4
 says.
-The supervisor logs
-.Dq rach2-desktop: session: ended; SIGHUP starts it again
-and starts no session until SIGHUP.
 .Pp
 When the card the session draws on goes away, as when a virtual machine
 that drew it through
@@ -108,20 +358,17 @@ that appears while the session draws on another, or headless since boot,
 changes nothing; SIGHUP chooses the display anew.
 SIGUSR2 ends that wait with the session.
 Each start logs
-.Dq rach2-desktop: session: started as PID on BACKEND CARD RENDERER .
+.Dq rach2-desktop: session: started as PID on BACKEND CARD RENDERER
+and
+.Dq rach2-desktop: session: generation N runs NAME .
 udev's events for the cards, which
 .Ql udevadm monitor
 reads, wake the supervisor.
 The device services go on; when one ends the supervisor exits and
 .Xr init 8
 starts it again.
-.Pp
-A program started from another session needs
-.Ql XDG_RUNTIME_DIR=/run/user/1001 ,
-.Ql WAYLAND_DISPLAY=wayland-0
-and
-.Ql PULSE_SERVER=unix:/run/user/1001/pulse/native .
-The compositor and sound server's output goes to
+The output of the supervisor, the session services and the desktop goes
+to
 .Pa /var/log/services .
 .Sh SOUND
 PulseAudio runs
@@ -139,19 +386,55 @@ ALSA's default PCM converts formats with plug and opens its OSS plugin;
 its control device is
 .Pa /dev/mixer .
 The kernel mixes both routes.
+.Sh ADDING A DESKTOP
+Make
+.Pa vendor/gnu/desktops/NAME
+with the packages the desktop needs in
+.Pa packages.list ,
+its session entry, and in
+.Pa root/
+its launcher and configuration.
+The launcher, or the compositor's startup, gives the compositor's socket
+to the session bus as SESSIONS says, and reads the display from
+.Ev RACH2_DISPLAY_*
+or the wlroots variables.
+Rebuild the root;
+.Ql desktopctl list
+then names NAME, and
+.Ql desktopctl switch NAME
+runs it.
 .Sh FILES
-.Bl -tag -width /etc/xdg/weston/weston.ini
-.It Pa /etc/xdg/weston/weston.ini
-Compositor shell, Xwayland, idle and output settings.
+.Bl -tag -width /run/rach2-desktop/generations/N
+.It Pa /usr/share/rach2/desktops/NAME
+The offered session NAME and its entry.
+.It Pa /usr/share/rach2/desktop-default
+The image's default session.
+.It Pa /usr/share/rach2/desktop-autostart
+Whether a boot starts the session, by the image.
+.It Pa /var/lib/rach2-desktop/session
+The saved choice.
+.It Pa /var/lib/rach2-desktop/autostart
+Whether a boot starts the session, by desktopctl.
+.It Pa /run/rach2-desktop/control
+The supervisor's control socket.
+.It Pa /run/rach2-desktop/current
+The supervisor's state.
+.It Pa /run/rach2-desktop/generations/N
+Generation N's state.
 .It Pa /run/rach2-desktop.pid
-The supervisor's process id, which SIGHUP starts or restarts the session
-by and SIGUSR2 ends it by.
+The supervisor's process id, which SIGHUP restarts the session by and
+SIGUSR2 ends it by.
+.It Pa /usr/lib/rach2/session.d
+The session services' fragments.
+.It Pa /etc/rach2/weston-kiosk.ini
+The kiosk's shell, Xwayland, idle and output settings.
 .It Pa /etc/pulse/rach2.pa
 PulseAudio modules.
 .It Pa /etc/asound.conf
 ALSA's default PCM and control device.
 .El
 .Sh SEE ALSO
+.Xr desktopctl 1 ,
 .Xr pulseaudio 1 ,
 .Xr weston 1 ,
 .Xr bochs 4 ,
