@@ -117,7 +117,7 @@ def config_descriptor(bulk):
     output = descriptor(cs, le("BBHBBB", 0x03, 3, 0x0101, 0, PU_ID, 0))
     units = terminal + unit + output
     header = descriptor(cs, le("BHHIBB", 0x01, 0x0110, 13 + len(units), 48000000, 1, 1))
-    control = descriptor(4, bytes((0, 0, 0, 0x0E, 0x01, 0, 2))) + header + units
+    control = descriptor(4, bytes((0, 0, 0, 0x0E, 0x01, 0, 0))) + header + units
 
     guid = b"YUY2\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
     formats = b""
@@ -143,7 +143,7 @@ def config_descriptor(bulk):
         for alt, size in enumerate(ALTS, 1):
             stream += (descriptor(4, bytes((1, alt, 1, 0x0E, 0x02, 0, 0))) +
                        descriptor(5, le("BBHB", EP_VIDEO, 0x05, size, 1)))
-    iad = descriptor(0x0B, bytes((0, 2, 0x0E, 0x03, 0, 2)))
+    iad = descriptor(0x0B, bytes((0, 2, 0x0E, 0x03, 0, 0)))
     body = iad + control + stream
     return descriptor(2, le("HBBBBB", 9 + len(body), 2, 1, 0, 0x80, 250)) + body
 
