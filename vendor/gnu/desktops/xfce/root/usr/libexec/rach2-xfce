@@ -20,6 +20,15 @@ export CLUTTER_BACKEND="${CLUTTER_BACKEND:-gdk}"
 export SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-wayland}"
 export MOZ_ENABLE_WAYLAND=1
 
+case ":$XDG_CONFIG_DIRS:" in
+    *:/etc/xdg:*) ;;
+    *) XDG_CONFIG_DIRS="$XDG_CONFIG_DIRS:/etc/xdg" ;;
+esac
+case ":$XDG_DATA_DIRS:" in
+    *:/usr/share:*) ;;
+    *) XDG_DATA_DIRS="$XDG_DATA_DIRS:/usr/share" ;;
+esac
+
 # Debian's game entries use unqualified commands in /usr/games.
 case ":$PATH:" in
     *:/usr/games:*) ;;
