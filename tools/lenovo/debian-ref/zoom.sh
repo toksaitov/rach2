@@ -9,8 +9,8 @@
 #   meeting  as gfx, the screencast directory's session.sh with zoomrun.sh
 #            as its run.sh: PulseAudio playing into a null sink whose
 #            monitor is Zoom's microphone, and zoomref.py's meeting case,
-#            into $OUT/zoom/NAME; after the self-view it waits up to 5 min
-#            for $S80/zoom/go, or $S80/zoom/stop, which ends Zoom
+#            into $OUT/zoom/NAME; once Zoom joins, before its video, it waits
+#            up to 5 min for $S80/zoom/go, or $S80/zoom/stop, which ends Zoom
 # Run as root; output under $OUT/zoom. zoom.py, from tests/graphics, goes to
 # /root/ref80 beside this script.
 set -eu
