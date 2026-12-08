@@ -317,7 +317,8 @@ int xhci_command_done(struct xhci_ctrl *hc, struct usb_command_result *out);
  * change event has the scan read every port's connect bit, which it
  * otherwise reads only while a connect settles and every 250 ms. At
  * most one ring's worth of events is taken in a call, and a transfer event
- * that finds the completion queue full stays on the ring for the next call.
+ * that finds the completion queue full, or completions waiting beyond it,
+ * stays on the ring for the next call.
  * Returns 0 on a controller that is not running.
  */
 int xhci_events(struct xhci_ctrl *hc);
@@ -466,22 +467,24 @@ int xhci_device_close(struct xhci_ctrl *hc, int device);
 
 /** Finish a close once the Disable Slot has completed: the slot is free, its
  * entry in the context array is cleared, and its pages and transfer records
- * are given back. */
+ * are given back, each isochronous transfer not yet reported first reported
+ * failed, as a stop reports it. */
 void xhci_device_closed(struct xhci_ctrl *hc, int device);
 
 /** Whether a command is in flight or an abort has not ended. */
 int xhci_command_busy(struct xhci_ctrl *hc);
 
 /**
- * Add an interrupt or bulk endpoint to a device's configuration, with a
- * Configure Endpoint command.
+ * Add an interrupt, bulk or isochronous endpoint to a device's
+ * configuration, with a Configure Endpoint command.
  *
  * The endpoint's handle is its device context index, which the caller works
- * out; endpoint zero is opened by `xhci_device_address`. The ring, a page,
- * and the endpoint's two transfer records are taken on its first open.
- * Returns 0 when the command was issued; -1 for a slot not in use, an
- * endpoint number above 15, while a command is busy, or when memory could not
- * be had.
+ * out; endpoint zero is opened by `xhci_device_address`. The ring and the
+ * transfer records are taken on its first open, and again when it is
+ * reopened as the other kind: a page and two records, or for an isochronous
+ * endpoint five pages and `USB_ISO_IN_FLIGHT` records. Returns 0 when the
+ * command was issued; -1 for a slot not in use, an endpoint number above 15,
+ * while a command is busy, or when memory could not be had.
  */
 int xhci_endpoint_open(struct xhci_ctrl *hc, int device, const struct usb_endpoint *endpoint);
 
@@ -530,10 +533,13 @@ int xhci_submit(struct xhci_ctrl *hc, int device, int endpoint,
  * `t`, its packets and its buffer are the caller's until then. An endpoint
  * takes `USB_ISO_IN_FLIGHT` transfers at once; stopping it retires them,
  * each reported with `USB_XFER_FAILED`. Returns 0 when the transfer was
- * queued, and a negative number, with nothing given to the controller, when
- * the endpoint is not an open isochronous one, is being quiesced or halted,
- * has every record in use, or when `t` has no packets, more than
- * `USB_ISO_MAX_PACKETS`, or a packet outside its buffer.
+ * queued, and a negative number, with nothing given to the controller:
+ * -EINVAL when the endpoint is not an open isochronous one, or when `t` has
+ * no packets, more than `USB_ISO_MAX_PACKETS`, a packet outside its buffer,
+ * or more page-bounded pieces than a record's 130 blocks; -EBUSY when the
+ * endpoint is being quiesced, is halted or in the Error state, or has every
+ * record in use; -EFAULT for a page with no frame; -ENOMEM when a page of
+ * the DMA pool could not be had.
  */
 int xhci_iso_submit(struct xhci_ctrl *hc, int device, int endpoint,
                     const struct usb_iso_transfer *t);
@@ -555,8 +561,10 @@ int xhci_iso_submit(struct xhci_ctrl *hc, int device, int endpoint,
  * or `USB_NO_RESOURCES` in the result's `code`), the controller has changed
  * nothing, and the driver keeps the dropped endpoints as they were, able to
  * carry transfers again, and gives back what it took for the added ones.
- * Returns 0 when the command was issued, and a negative number for a slot
- * not in use, a handle outside 2 to 31, while a command is busy, or when
+ * Returns 0 when the command was issued, and a negative number: -EINVAL for
+ * a slot not in use, a handle outside 2 to 31, a dropped endpoint not open,
+ * or an endpoint added twice; -EBUSY while a command is busy or a dropped
+ * endpoint still has a transfer the controller may reach; -ENOMEM when
  * memory could not be had.
  */
 int xhci_endpoints_reconfigure(struct xhci_ctrl *hc, int device, const int *drop, int drops,
@@ -599,7 +607,8 @@ int xhci_endpoint_dequeue_here(struct xhci_ctrl *hc, int device, int endpoint);
 
 /** Retire every transfer of the endpoint and mark it stopped, once the
  * commands that stopped or reset it and set its dequeue have completed with
- * success. */
+ * success. An isochronous endpoint's transfers not yet reported are reported
+ * failed, oldest first, as `xhci_iso_submit` says. */
 void xhci_endpoint_retire_all(struct xhci_ctrl *hc, int device, int endpoint);
 
 /** How many transfer events for `device` matched no outstanding transfer
