@@ -69,7 +69,7 @@ static int configuration(const struct nd_config *c)
         return 0;
     if (strcmp(c->mode, "stage") && strcmp(c->mode, "run") && strcmp(c->mode, "proof"))
         return 0;
-    if (strcmp(c->slot, "candidate") && strcmp(c->slot, "fallback"))
+    if (strcmp(c->slot, "candidate") && strcmp(c->slot, "fallback") && strcmp(c->slot, "trialroot"))
         return 0;
     if (!nd_safe(c->host, WORDS) || !nd_safe(c->run, WORDS) || strlen(c->run) > 48 ||
         !nd_safe(c->target, WORDS "/") || c->target[0] != '/' || strlen(c->target) > 16 ||
