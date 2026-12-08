@@ -1,0 +1,7 @@
+# shellcheck shell=bash
+# Sourced by rach2-session: WirePlumber, PipeWire's session manager, with
+# its ALSA monitor off and its V4L2 monitor on, as
+# /usr/share/wireplumber/wireplumber.conf.d/50-rach2.conf sets.
+if command -v wireplumber > /dev/null && [ -S "$XDG_RUNTIME_DIR/pipewire-0" ]; then
+    service wireplumber
+fi

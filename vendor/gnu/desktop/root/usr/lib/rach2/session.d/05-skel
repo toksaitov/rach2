@@ -1,0 +1,8 @@
+# shellcheck shell=bash
+# Sourced by rach2-session as the desktop user: copy into the home what
+# /etc/skel has and the home lacks, overwriting nothing, so that a first
+# session gets the image's defaults and a later one keeps the user's.
+if [ -d /etc/skel ]; then
+    cp -R --update=none --preserve=mode,timestamps /etc/skel/. "$HOME"/ ||
+        echo "rach2-session: skel: some of /etc/skel was not copied" >&2
+fi

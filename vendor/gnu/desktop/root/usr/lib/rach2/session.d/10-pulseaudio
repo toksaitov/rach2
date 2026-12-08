@@ -1,0 +1,7 @@
+# shellcheck shell=bash
+# Sourced by rach2-session: PulseAudio over the kernel's OSS device, with
+# /etc/pulse/rach2.pa alone, serving $PULSE_SERVER.
+if command -v pulseaudio > /dev/null; then
+    service pulseaudio -n --daemonize=no --use-pid-file=no --exit-idle-time=-1 \
+        --disallow-exit --file=/etc/pulse/rach2.pa
+fi

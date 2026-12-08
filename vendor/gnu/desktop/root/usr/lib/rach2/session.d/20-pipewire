@@ -1,0 +1,14 @@
+# shellcheck shell=bash
+# Sourced by rach2-session: PipeWire, for video and screen sharing, and a
+# wait of 10 seconds at most for its socket, which WirePlumber needs.
+if command -v pipewire > /dev/null; then
+    service pipewire
+    n=100
+    # shellcheck disable=SC2154 # rach2-session's list of services
+    while [ ! -S "$XDG_RUNTIME_DIR/pipewire-0" ] && [ "$n" -gt 0 ] &&
+        kill -0 "${services[${#services[@]} - 1]}" 2> /dev/null; do
+        n=$((n - 1))
+        sleep 0.1
+    done
+    [ -S "$XDG_RUNTIME_DIR/pipewire-0" ] || echo "rach2-session: pipewire: no socket" >&2
+fi

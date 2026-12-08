@@ -1,57 +1,121 @@
 #!/bin/bash
-# Run the compositor and sound server under one desktop session bus.
+# Run a desktop session: the session services and the desktop under one
+# session bus, as the desktop user.
 #
-#   rach2-session [BACKEND CARD RENDERER]
+#   rach2-session [SESSION]
 #
-# Weston draws as rach2-desktop chose: BACKEND drm or headless, CARD the DRM
-# card or `-`, RENDERER gl or pixman. Without them the session chooses as
-# the supervisor does.
+# SESSION is an offered session, as desktopctl list names it; without it,
+# the one the supervisor would choose. The display is RACH2_DISPLAY_BACKEND
+# (drm or headless), RACH2_DISPLAY_CARD (/dev/dri/cardN) and
+# RACH2_DISPLAY_RENDERER (gl or pixman), as rach2-desktop gives them; without
+# them the session chooses as the supervisor does. desktop(7) gives the
+# contract.
 set -eu
-export HOME=/home/desktop USER=desktop LOGNAME=desktop
-export XDG_RUNTIME_DIR=/run/user/1001
-export LIBSEAT_BACKEND=seatd SEATD_SOCK=/run/seatd.sock
-export WAYLAND_DISPLAY=wayland-0
-export PULSE_SERVER=unix:$XDG_RUNTIME_DIR/pulse/native
-export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=Weston
+entries=/usr/lib/rach2/desktops.py
 if [ "${1:-}" != --bus ]; then
-    unset DBUS_SESSION_BUS_ADDRESS
-    exec dbus-run-session -- "$0" --bus "$@"
+    export HOME=/home/desktop USER=desktop LOGNAME=desktop
+    export XDG_RUNTIME_DIR=/run/user/1001
+    export LIBSEAT_BACKEND=seatd SEATD_SOCK=/run/seatd.sock
+    export PULSE_SERVER=unix:$XDG_RUNTIME_DIR/pulse/native
+    export XDG_SESSION_TYPE=wayland
+    # The compositor chooses its socket and gives it to the session bus.
+    unset WAYLAND_DISPLAY DISPLAY DBUS_SESSION_BUS_ADDRESS
+    session=${1:-}
+    [ -n "$session" ] || session=$(python3 -I "$entries" chosen)
+    # The entry's fields, each ended by a NUL: the two desktop names, its
+    # path and its Exec's arguments.
+    fields=()
+    while IFS= read -r -d '' field; do
+        fields+=("$field")
+    done < <(python3 -I "$entries" session "$session")
+    if [ "${#fields[@]}" -lt 4 ]; then
+        echo "rach2-session: $session: no session to run" >&2
+        exit 1
+    fi
+    export XDG_CURRENT_DESKTOP=${fields[0]} XDG_SESSION_DESKTOP=${fields[1]}
+    export RACH2_SESSION=$session
+    if [ -z "${RACH2_DISPLAY_BACKEND:-}" ]; then
+        RACH2_DISPLAY_BACKEND=headless RACH2_DISPLAY_RENDERER=pixman
+        for status in /sys/class/drm/card*-*/status; do
+            [ "$(cat "$status" 2> /dev/null)" = connected ] || continue
+            card=${status#/sys/class/drm/}
+            card=${card%%-*}
+            [ -c "/dev/dri/$card" ] || continue
+            RACH2_DISPLAY_BACKEND=drm RACH2_DISPLAY_CARD=/dev/dri/$card
+            [ ! -c "/dev/dri/renderD$((128 + ${card#card}))" ] || RACH2_DISPLAY_RENDERER=gl
+            break
+        done
+    fi
+    export RACH2_DISPLAY_BACKEND RACH2_DISPLAY_RENDERER
+    # wlroots' variables from the display: DRM with libinput under the
+    # seat, or headless with no input.
+    unset WLR_BACKENDS WLR_DRM_DEVICES WLR_RENDERER WLR_LIBINPUT_NO_DEVICES
+    if [ "$RACH2_DISPLAY_BACKEND" = drm ]; then
+        export RACH2_DISPLAY_CARD WLR_DRM_DEVICES=$RACH2_DISPLAY_CARD
+    else
+        unset RACH2_DISPLAY_CARD
+        export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1
+    fi
+    [ "$RACH2_DISPLAY_RENDERER" != pixman ] || export WLR_RENDERER=pixman
+    exec dbus-run-session -- "$0" --bus "${fields[@]:3}"
 fi
 shift
-pulse='' weston=''
+
+# The session parent, on the bus dbus-run-session started: the fragments
+# start the session services, each recorded by `service`; the desktop runs
+# as its child; however the desktop ends, the services are stopped and
+# reaped.
+services=() desktop=''
+
+# service COMMAND...: start a session service in the background and record
+# its pid, so that the session's end stops it.
+# shellcheck disable=SC2329 # the fragments call it
+service()
+{
+    "$@" &
+    services+=("$!")
+}
+
+# cleanup: end the desktop and the services with TERM and CONT, and wait up
+# to 5 seconds for them before KILL.
+# shellcheck disable=SC2329 # the exit trap calls it
 cleanup()
 {
+    local pid left=50 alive
     trap - EXIT HUP INT TERM
-    for child in "$weston" "$pulse"; do
-        [ -z "$child" ] || kill "$child" 2>/dev/null || :
+    for pid in $desktop "${services[@]}"; do
+        kill -TERM "$pid" 2> /dev/null || :
+        kill -CONT "$pid" 2> /dev/null || :
     done
-    for child in "$weston" "$pulse"; do
-        [ -z "$child" ] || wait "$child" 2>/dev/null || :
+    while :; do
+        alive=''
+        for pid in $desktop "${services[@]}"; do
+            ! kill -0 "$pid" 2> /dev/null || alive="$alive $pid"
+        done
+        [ -n "$alive" ] || break
+        if [ "$left" -eq 0 ]; then
+            # shellcheck disable=SC2086 # pids
+            kill -KILL $alive 2> /dev/null || :
+        fi
+        left=$((left - 1))
+        sleep 0.1
+    done
+    for pid in $desktop "${services[@]}"; do
+        wait "$pid" 2> /dev/null || :
     done
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
-pulseaudio -n --daemonize=no --use-pid-file=no --exit-idle-time=-1 \
-    --disallow-exit --file=/etc/pulse/rach2.pa &
-pulse=$!
-backend=${1:-headless} card=${2:--} renderer=${3:-pixman}
-if [ $# -eq 0 ]; then
-    for status in /sys/class/drm/card*-*/status; do
-        [ -r "$status" ] || continue
-        if [ "$(cat "$status")" = connected ]; then
-            backend=drm
-            break
-        fi
-    done
-    if [ "$backend" = drm ]; then
-        for node in /dev/dri/renderD*; do
-            if [ -c "$node" ]; then renderer=gl; break; fi
-        done
-    fi
-fi
-device=()
-[ "$backend" != drm ] || [ "$card" = - ] || device=(--drm-device="$card")
-weston --backend="$backend" "${device[@]}" --renderer="$renderer" --socket=wayland-0 \
-    --config=/etc/xdg/weston/weston.ini &
-weston=$!
-wait -n "$pulse" "$weston"
+for fragment in /usr/lib/rach2/session.d/[0-9][0-9]-*; do
+    [ -f "$fragment" ] || continue
+    # shellcheck disable=SC1090 # each fragment is a file of the image
+    . "$fragment"
+done
+echo "rach2-session: $RACH2_SESSION: $*"
+"$@" &
+desktop=$!
+status=0
+wait "$desktop" || status=$?
+desktop=''
+echo "rach2-session: $RACH2_SESSION: ended with status $status"
+exit "$status"
