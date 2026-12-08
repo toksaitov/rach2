@@ -313,11 +313,20 @@ struct usb_cfg {
     int stop_phase;
     int stop_failed;
     uint32_t grace;
+    /* The functions matched wait to be attached until /sys shows the
+     * device, or until `core_ms` passes `attach_by`. */
+    int attach_pending;
+    uint32_t attach_by;
 };
 
 /* The transfers a bulk or interrupt endpoint takes at once, the controller
  * driver's transfer records (`XHCI_TD_RECORDS`). */
 #define CLASS_BULK_IN_FLIGHT 2
+
+/* How long the class drivers wait for kinputd to publish a running device
+ * in /sys, so that a driver's device can go below its interface's
+ * directory, before they are attached without it. */
+#define ATTACH_WAIT_MS 1000u
 
 /*
  * One HID interface of a device, which runs on its own as Linux's usbhid runs
@@ -2066,6 +2075,17 @@ static int fn_matched(const struct usb_device_state *d)
     return 0;
 }
 
+/** Have the functions of `d` the class drivers matched attached once /sys
+ * shows `d`, as Linux probes a driver after the device is added, or after
+ * ATTACH_WAIT_MS (`class_step`). */
+static void fn_attach_later(struct usb_device_state *d)
+{
+    if (fn_matched(d)) {
+        d->cfg->attach_pending = 1;
+        d->cfg->attach_by = core_ms + ATTACH_WAIT_MS;
+    }
+}
+
 /** `d` has started running: give it its generation and have /sys show it. */
 static void run_publish(struct usb_device_state *d)
 {
@@ -2457,14 +2477,41 @@ static void job_step(struct usb_device_state *d, struct class_fn *fs)
     }
 }
 
-/** One step of the class drivers' work on the running device `d`: its
- * requests on endpoint zero and its functions' changes of setting. `d` may
- * have been closed on return. */
+/**
+ * Attach the functions of the running device `d` the class drivers matched,
+ * once /sys shows it or ATTACH_WAIT_MS has passed, and have /sys show the
+ * drivers bound. A device of USB_KIND_CLASS whose drivers all refused is a
+ * device with no driver here. Returns 0 while the attach waits or when `d`
+ * was let go, 1 otherwise.
+ */
+static int class_attach(struct usb_device_state *d)
+{
+    struct usb_cfg *cfg = d->cfg;
+
+    if (!usb_sysfs_published(d->index, d->generation) && (int32_t)(core_ms - cfg->attach_by) < 0) {
+        return 0;
+    }
+    cfg->attach_pending = 0;
+    if (fn_attach_all(d) > 0) {
+        usb_sysfs_device_add(d->index); /* the drivers' links and bind uevents */
+        return 1;
+    }
+    if (d->interface.kind == USB_KIND_CLASS) {
+        usb_sysfs_device_remove(d->index);
+        unsupported(d);
+        return 0;
+    }
+    return 1;
+}
+
+/** One step of the class drivers' work on the running device `d`: the
+ * attach of its functions, its requests on endpoint zero and its
+ * functions' changes of setting. `d` may have been closed on return. */
 static void class_step(struct usb_device_state *d)
 {
     int k;
 
-    if (!d->cfg) {
+    if (!d->cfg || (d->cfg->attach_pending && !class_attach(d))) {
         return;
     }
     ep0_step(d);
@@ -3178,8 +3225,8 @@ static void start_running(struct usb_device_state *d)
          path_of(d), (int)d->vendor, (int)d->product, d->interface.class_code,
          d->interface.protocol, d->interface.ep_number, live, d->hid->count,
          boot ? ", boot protocol" : "");
-    (void)fn_attach_all(d);
     run_publish(d);
+    fn_attach_later(d);
 }
 
 /** Whether the HID interface `info` has a boot protocol, a keyboard's or a
@@ -3847,9 +3894,8 @@ static void configure_begin(struct usb_device_state *d)
 /**
  * Hand the configured device `d`, its strings read, to its driver: a stick
  * to the storage driver, a hub to the hub driver, and a device of
- * USB_KIND_CLASS to the class drivers that matched its functions, after
- * which it runs and /sys shows it. One whose class drivers all refused is
- * a device with no driver here.
+ * USB_KIND_CLASS to the class drivers that matched its functions, once it
+ * runs and /sys shows it (`class_attach`).
  */
 static void configured(struct usb_device_state *d)
 {
@@ -3885,13 +3931,10 @@ static void configured(struct usb_device_state *d)
     }
     d->state = ST_RUNNING;
     enumerating[bus_of(d)] = -1;
-    if (fn_attach_all(d) == 0) {
-        unsupported(d);
-        return;
-    }
     klog(KLOG_INFO, "usb", "device: port %s: %x:%x, class %d, a device of class drivers",
          path_of(d), (int)d->vendor, (int)d->product, d->interface.class_code);
     run_publish(d);
+    fn_attach_later(d);
 }
 
 /**
@@ -4985,6 +5028,23 @@ static int interface_alternate(const struct usb_device_state *d, int number)
         }
     }
     return 0;
+}
+
+uint32_t usb_core_generation(int index)
+{
+    const struct usb_device_state *d;
+    uint32_t flags, generation = 0;
+
+    if (index < 0 || index >= USB_MAX_DEVICES) {
+        return 0;
+    }
+    flags = kirq_save();
+    d = dev_at(index);
+    if (d->state == ST_RUNNING || d->state == ST_HALTED) {
+        generation = d->generation;
+    }
+    kirq_restore(flags);
+    return generation;
 }
 
 int usb_core_sys_device(int index, struct usb_sys_device *out)

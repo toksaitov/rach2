@@ -281,7 +281,11 @@ int usb_core_busy(void);
  * interface and its VideoStreaming interfaces are one function. The core
  * keeps every alternate setting of each interface, with its endpoints and
  * its class-specific descriptors raw, and opens the endpoints of alternate
- * setting zero before `attach`.
+ * setting zero before `attach`. `attach` comes once /sys shows the device
+ * and its interfaces, as Linux probes a driver after the device is added,
+ * so that the driver's own device can go below its interface's directory
+ * (`usb_sysfs_interface`); a device /sys has not shown within a second is
+ * attached without it.
  *
  * `attach`, `completion`, `gone` and `detach` run in the pump, with
  * interrupts off, and must not sleep. `match` returns 1 to claim the
@@ -454,7 +458,8 @@ int usb_core_iso_submit(struct usb_function *function, int endpoint,
  * B-P:C.I, with `bInterfaceNumber`, `bAlternateSetting`,
  * `bInterfaceClass`, `bInterfaceSubClass`, `bInterfaceProtocol`,
  * `modalias`, its `subsystem` and `driver` links and its link in
- * /sys/bus/usb/devices; and the add and remove uevents of each. A HID
+ * /sys/bus/usb/devices; the add and remove uevents of each, and an
+ * interface's bind uevent once a class driver is bound to it. A HID
  * interface that runs is published by the input devices' publisher
  * (`evdev_sysfs.c`), below which its event devices go, and every other
  * interface here.
@@ -463,10 +468,11 @@ int usb_core_iso_submit(struct usb_function *function, int endpoint,
  * made; they count a change and wake the worker that publishes, kinputd,
  * which calls `usb_sysfs_sync` with the big lock held. A sync compares each
  * table entry's device (`usb_core_sys_device`) with what it published, and
- * withdraws and publishes what differs.
+ * withdraws, publishes and binds what differs.
  */
 
-/** Note that the device at table entry `index` has started running. */
+/** Note that the device at table entry `index` has started running, or
+ * that class drivers were bound to its interfaces. */
 void usb_sysfs_device_add(int index);
 
 /** Note that the device at table entry `index` has gone, before its entry
@@ -485,11 +491,15 @@ uint32_t usb_sysfs_changes(void);
  * comes after it. */
 void usb_sysfs_sync(void);
 
+/** Whether /sys shows the device of table entry `index` and generation
+ * `generation`, with its interfaces. Any context. */
+int usb_sysfs_published(int index, uint32_t generation);
+
 /** The sysfs handle of the directory of interface `ifnum` of the device at
  * table entry `index`, the parent of a class driver's device below it, as a
- * camera's video device, published first if it is not yet; -ENOENT when
- * the device or the interface is not there or the interface is a HID
- * interface's that runs. Process context, with the big lock held. */
+ * camera's video device; -ENOENT while /sys does not show the device, or
+ * when the interface is not there or is a HID interface's that runs. Any
+ * context, from a class driver's `attach` among them. */
 int usb_sysfs_interface(int index, int ifnum);
 
 /* A running device as /sys/bus/usb/devices names it: its bus, the number
@@ -541,6 +551,10 @@ struct usb_sys_device {
     int interfaces; /* how many `interface` has */
     struct usb_sys_interface interface[USB_SYS_INTERFACES];
 };
+
+/** The generation of the running device of table entry `index`, which
+ * `usb_core_sys_device` gives; 0 for an entry that is not one. */
+uint32_t usb_core_generation(int index);
 
 /** Fill `out` with the device of table entry `index`, every interface of
  * its configuration among them; 0, or -1 when the entry is not a running
