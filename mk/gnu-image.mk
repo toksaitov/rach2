@@ -50,13 +50,15 @@ $(GNU_I386_OPTION): gnu-i386-check
 # debian/desktops, is installed too, and GNU_APPS_ON names the apps.
 # GNU_DESKTOP_DEFAULT names the desktop the supervisor starts when nobody has
 # chosen one, and GNU_DESKTOP_AUTOSTART, 0 or 1, whether a boot starts it
-# when nobody has said; GNU_DESKTOP_ENV gives install_root.sh all four.
+# when nobody has said, 1 by default; a boot with rach2.desktop=console on
+# its command line starts none. GNU_DESKTOP_ENV gives install_root.sh all
+# four.
 # GNU_DESKTOP_OPTION holds the two, the apps and the list of the trees'
 # files, rewritten only when one of them changes, so that a root made with
 # other choices, or before a file of the trees was added or removed, is made
 # again.
 GNU_DESKTOP_DEFAULT ?= xfce
-GNU_DESKTOP_AUTOSTART ?= 0
+GNU_DESKTOP_AUTOSTART ?= 1
 GNU_DESKTOP_FILES := $(shell find vendor/gnu/desktops vendor/gnu/desktop/root vendor/gnu/apps/root \
                                  vendor/gnu/games/applications ! -type d 2>/dev/null | LC_ALL=C sort)
 GNU_DESKTOP_OPTION = $(IMAGES_DIR)/gnu-desktop.option
