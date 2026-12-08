@@ -386,23 +386,6 @@ ALSA's default PCM converts formats with plug and opens its OSS plugin;
 its control device is
 .Pa /dev/mixer .
 The kernel mixes both routes.
-.Sh ADDING A DESKTOP
-Make
-.Pa vendor/gnu/desktops/NAME
-with the packages the desktop needs in
-.Pa packages.list ,
-its session entry, and in
-.Pa root/
-its launcher and configuration.
-The launcher, or the compositor's startup, gives the compositor's socket
-to the session bus as SESSIONS says, and reads the display from
-.Ev RACH2_DISPLAY_*
-or the wlroots variables.
-Rebuild the root;
-.Ql desktopctl list
-then names NAME, and
-.Ql desktopctl switch NAME
-runs it.
 .Sh FILES
 .Bl -tag -width /run/rach2-desktop/generations/N
 .It Pa /usr/share/rach2/desktops/NAME
