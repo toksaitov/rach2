@@ -13,6 +13,11 @@
 set -eu
 src=$1
 out=$2
+# Rach2's GNU root has the pkgconf port, which searches /usr/lib/pkgconfig
+# and /usr/share/pkgconfig alone; Debian's .pc files are in the multiarch
+# directory, which Debian's own pkgconf already searches.
+PKG_CONFIG_PATH=${PKG_CONFIG_PATH:+$PKG_CONFIG_PATH:}/usr/lib/x86_64-linux-gnu/pkgconfig
+export PKG_CONFIG_PATH
 mkdir -p "$out"
 xml=/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml
 wayland-scanner client-header "$xml" "$out/xdg-shell-client-protocol.h"
