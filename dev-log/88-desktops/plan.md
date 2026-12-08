@@ -30,17 +30,22 @@ Every row below is a case of a suite or of the Lenovo's native collection, so th
   * the microphone: the kernel's playback-to-capture loopback off, PulseAudio's default source `oss_input`, the internal microphone's ADC pin read from the HDA driver, 10 s muted and 10 s unmuted in the same boot, the capture stream's `lost` count 0 and its position advancing by the frames recorded; the RMS of each in dBFS with a floor of one least significant bit, so a digitally silent muted sample reads -90.3 dBFS for 16 bits; the unmuted at least 6 dB above the muted;
   * Xfce on i915, the same session rows as in QEMU, the menu driven by injected keys;
   * ScreenCast at the panel's native mode, the same on both systems, of the test client's full-screen moving pattern, to the consumer offering DMA-BUF with the modifiers the GPU reports as well as memory: the frame rate at least 80% of Linux's under the same load, and DMA-BUF buffers wherever Linux's run had them; a fallback to memory buffers where Linux had DMA-BUFs fails the case. The case writes portal-wlr's chooser setting for its run and puts back the file it found on every exit, from a trap installed first.
-* `zoom`, in QEMU and as a Lenovo native case: Zoom 7.2.5 started from its desktop entry in the Xfce session maps its toplevel `Zoom Workplace`; PulseAudio lists a client whose `application.process.binary` is `zoom`; the session bus and the system bus each name a connection whose process is Zoom's (88-5 makes that readable); after 5 minutes a click on its Settings button, which the sign-in window offers, opens Zoom's settings, which the capture shows; uid 1001 can write `~/.config/zoomus.conf`, and a setting changed there survives a second session; the kernel logs no fault of Zoom's processes. If 90-2 finds that Zoom on Debian shows a camera preview in its settings before sign-in, Zoom on Rach2 in QEMU must show `vtest`'s frames there, changing, read from the capture; on the Lenovo, 90-4's case checks the EasyCamera's preview the same way.
+* `zoom`, in QEMU and as a Lenovo native case: Zoom 7.2.5 started from its desktop entry in the Xfce session maps its toplevel `Zoom Workplace`; PulseAudio lists a client whose `application.process.binary` is `zoom`; the session bus and the system bus each name a connection whose process is Zoom's (88-5 makes that readable); after 5 minutes a click on its Settings button, which the sign-in window offers, opens Zoom's settings, which the capture shows; uid 1001 can write `~/.config/zoomus.conf`, and a setting changed there survives a second session; the kernel logs no fault of Zoom's processes. If 90-2d finds the test meeting joinable without an account, the `zoom` suite's meeting case (`machine.zoom.meeting`) joins it in QEMU and passes the Zoom section's four checks: the self-view showing `vtest`'s frames, changing; the input level moving with the loopback's tone; the whole screen shared with Zoom's figures for its frame rate and resolution recorded; and the buffer type Zoom takes, equal to the Debian guest's in the same QEMU setup. If 90-2 finds that Zoom on Debian shows a camera preview in its settings before sign-in, Zoom on Rach2 in QEMU must show `vtest`'s frames there, changing, read from the capture; on the Lenovo, 90-4's case checks the EasyCamera's preview the same way.
 
 ## The owner's decisions
 
 * 2026-12-08, the owner's order, verbatim: "I am planning the next milestone. I need Zoom from Linux ported without modifications (only os can be adjusted to make it work). I especially need accelerated screen sharing to work, the camera, and the microphone. Next, we have Crysis, some other games, Firefox, Chromium, probably some other ported desktop apps. Starting them currently is a pain in the pooper as we only have the terminal interface. It is time to port some lightweight desktop environments with a Window Manager."
 * 2026-12-08, after the research, verbatim: "Ok, I like it, now devise a plan for all that, but in such a way that later we may port, integrate, and switch between multiple DEs. Review with Astra xhigh, resolve all the found issues, when all is good, without my approval, kick off the factory as per the documented pipeline. As usual, optimize for velocity, specifically ensure that work is highly parallelized, and minimum roadblocks are there in the process. The notebook is currently off, I will turn it on in 2-3 hours. Do your best! Make no mistakes!"
+* 2026-12-08 about 21:20, four answers through the chat:
+  * The boot, verbatim: "Boot into Desktop, but through grub, we should be able to boot into just console". The installed system boots into the chosen desktop; GRUB's menu has an entry that boots to the console alone, by the word `rach2.desktop=console` on the kernel's command line, which the supervisor reads.
+  * Zoom's public test meeting, asked whether the agents may join `https://zoom.us/test` without an account, which agrees to Zoom's terms on the owner's behalf, verbatim: "QEMU and the Lenovo". An agent may join that test meeting and accept the terms joining it shows, in QEMU and on the Lenovo, and nothing more: no sign-in, no account made, no credential entered, no other meeting.
+  * The share's scope, asked whether sharing the whole screen is enough, verbatim: "more than, hate app sharing, always share whole desktop even on other oses". The share is the whole screen; no window sharing and no X11 session are wanted.
+  * Messages between the sessions: the owner will allow them; until then the manager and the chat keep to files.
 * So labwc with Xfce 4.20 from Debian 13 is the owner's choice of desktop, and this plan is approved once Codex's review has answered and its findings are fixed.
 
 The owner's requests the plan leaves out: none. KDE Plasma and GNOME are not ported; their needs go to the list for later below, and the desktop contract leaves room for them.
 
-The boot stays as it is: the console keeps the screen until a session is started, as `desktop(7)` says, because the suites and the Lenovo's cases rely on it. `desktopctl enable` makes the boot start the chosen session, for a person who wants the desktop at once. Whether a boot starts the desktop is one setting of the image, `GNU_DESKTOP_AUTOSTART` (0 by default), so that the installed Lenovo can boot into Xfce if the owner so decides; the chat has asked the owner.
+The boot starts the chosen desktop, as the owner decided. Whether it does is one setting of the image, `GNU_DESKTOP_AUTOSTART`, 1 by default, written to `/usr/share/rach2/desktop-autostart`; `desktopctl enable` and `disable` override it on one machine. The word `rach2.desktop=console` on the kernel's command line makes that boot leave the console with the screen whatever the settings say, and a session still starts on request. GRUB's menu on an installed disk gains, after its present entries so that their numbers stay, "Start Rach2 at the console", the candidate's line with that word. The QEMU scenarios that boot a GNU root and need the console, and the release's trial boot on the Lenovo, whose acceptance and native cases expect the console, put the word on their command lines.
 
 ## What the measurements settle
 
@@ -105,14 +110,16 @@ Zoom's own `zoom_amd64.deb` 7.2.5.6661, 304,618,854 bytes, SHA-256 `5cd7b9f1e6dc
 
 What is configuration, not change: `zoomus.conf` with `enableWaylandShare=true` and `xwayland=false` in `/etc/skel/.config/`, which the session's `05-skel` copies into the desktop user's home as uid 1001 on its first session, keeping any settings already there; and the launch environment Zoom's desktop entry already sets. No file of Zoom's is edited.
 
-Signing in, accepting Zoom's terms and joining a meeting need the owner's account, so they wait for the owner's sitting at the end of all open work. No agent signs in to Zoom, accepts its terms or enters a credential. The sitting's steps for Zoom, filed at kick-off as a task in milestone 86, the one that ends with the sitting:
+An agent may join Zoom's public test meeting, `https://zoom.us/test`, without an account, and accept the terms that joining shows, in QEMU and on the Lenovo, as the owner allowed; nothing else: no sign-in, no account made, no credential entered, no other meeting. 90-2d first measures in the Debian guest whether Zoom 7.2.5 joins that meeting without an account; if it does not, the report says so and the meeting's checks below go to the sitting. Otherwise they are automatic cases of the `zoom` suite in QEMU (90-3) and of the Lenovo's native cases (90-4), each on the Lenovo against Zoom under Linux on the Lenovo (88-9c):
 
-* sign in with the owner's account and accept the terms;
-* join Zoom's test meeting, `https://zoom.us/test`;
-* see the camera's preview and the self-view;
-* speak and hear the microphone's test playback;
-* share the whole screen, while the agent finds Zoom's PipeWire input node and its link with `pw-dump`: for a direct link to portal-wlr, the buffer type portal-wlr's debug log gives when it allocates that link's buffers (its add-buffer callback, not its format negotiation); for a link through a converter, the type on the converter's side that faces Zoom; and the owner reads Zoom's own statistics for the share's frame rate and resolution; the same on Linux on the Lenovo the same day;
-* leave the meeting and quit Zoom.
+* the camera's self-view shows the camera's frames, changing;
+* the microphone: a known tone into the input moves Zoom's input level and its test playback;
+* sharing the whole screen, with Zoom's own statistics for the share's frame rate and resolution;
+* whether Zoom takes DMA-BUFs from PipeWire: the agent finds Zoom's PipeWire input node and its link with `pw-dump`; for a direct link to portal-wlr, the buffer type portal-wlr's debug log gives when it allocates that link's buffers (its add-buffer callback, not its format negotiation); for a link through a converter, the type on the converter's side that faces Zoom.
+
+On the Lenovo the real camera and microphone are live beside the owner during such a case, so it is announced on its issue ten minutes before, as the `machine` skill says for a step that plays sound or takes the screen.
+
+The sitting keeps what needs the owner's account, filed at kick-off as a task in milestone 86, the one that ends with the sitting: sign in with the owner's account and accept the terms; join the test meeting signed in; leave and quit Zoom.
 
 88-9 shows beforehand, with 88-6's consumer, that this observation gives the type the consumer received, on Linux and on Rach2.
 
@@ -178,6 +185,7 @@ Files: `vendor/gnu/install_root.sh`, `mk/gnu-image.mk`, `Makefile` (the `-includ
 Subtasks:
 
 * 88-1a: `install_root.sh` as The build says, and `/usr/share/rach2/desktop-default` and `desktop-autostart`.
+* 88-1e: `GNU_DESKTOP_AUTOSTART` defaults to 1, as the owner decided.
 * 88-1b: `mk/gnu-image.mk` as The build says, with `GNU_DESKTOPS_STAMP` and `GNU_APPS_STAMP`, which 88-2 defines.
 * 88-1c: the three suites, `machine.desktops.json` with a case for each of today's three desktops and the inventory case, `desktops`, `camera` and `zoom`: their lines in `tests/registry` with their architecture (x86-64), tools and memory; their stanzas in `suites.mk` with their roots, scenarios and runners; their paragraphs in `suites.md`; each case selectable with `RACH2_CASES`.
 * 88-1d: a build of the x86-64 root on the testing host: its installed files are master's plus `/usr/share/rach2/desktop-default`, `desktop-autostart` and `/usr/share/rach2/desktops/kiosk`.
@@ -209,6 +217,7 @@ Subtasks:
 * 88-3d: the kiosk: its launcher with `--config` and `weston-args`, its configuration at its new path.
 * 88-3e: `desktopctl` and its page.
 * 88-3f: the callers and the console fixture, as the Design says.
+* 88-3i: the supervisor reads `rach2.desktop=console` from `/proc/cmdline` and starts no session at boot when it is there; a session still starts on request.
 * 88-3g: `desktop(7)` and the Readme: the three layers, the contract, how to add a desktop.
 * 88-3h: a boot in QEMU of a root with the change and a scratch second desktop directory, committed nowhere, whose `session` file names Debian's `weston`: as uid 1001, from a terminal of the kiosk, switch to it and back, with replies read before the session ends and generations; two requests in succession, acknowledged in reverse order, and one held back by SIGSTOP; `enable`, a reboot, the chosen session serving; `disable`, a reboot, the console holding the card and `current` reporting no session; then an image built with `GNU_DESKTOP_AUTOSTART=1` and no saved choice, the default serving after boot, and after `disable` and a reboot the console again; one bus id across the services and a program the session starts; the services gone after the desktop's own exit and after SIGUSR2.
 
@@ -282,9 +291,22 @@ Files: `dev-log/88-desktops/88-9.md`. Label `owner-only`: it is two runs on the 
 Subtasks:
 
 * 88-9a: on Linux on the Lenovo, Xfce on labwc: the consumer's rate and buffer type at the panel's native mode with the test client full-screen, and portal-wlr's logged type beside it.
+* 88-9c: on Linux on the Lenovo, if 90-2d found the test meeting joinable, Zoom 7.2.5 in Xfce on labwc joins `https://zoom.us/test` without an account, after the ten-minute notice: the self-view, the input level with a tone, the whole screen shared with Zoom's figures, and the buffer type Zoom takes; the figures in `88-9.md` for 90-4.
 * 88-9b: on a trial boot of Rach2, after the ten-minute notice: Xfce on i915, the same consumer run, and the microphone as in 88-8b through `oss_input` with the loopback off.
 
 Done: `88-9.md` holds both runs and their comparison.
+
+#### 88-10: The console entry in GRUB and the console word in the boots that need it
+
+Files: `tools/image/mkdisk_grub.sh` (the entry "Start Rach2 at the console", after the present ones), the installer's and `bootctl`'s menu writers where they write the candidate's entries (`utils/bootctl.c`, `utils/rach2-install`), the shared code of the QEMU scenarios that boot a GNU root and expect the console, `tools/flow/bootwords.sh` for the release's trial boot (which reaches master by itself once it works, as a change to `tools/flow`), `man/man8/bootctl.8`, `man/man8/rach2-install.8`. Label `linux-host`. It starts at once; 88-10c waits for 88-3's merge.
+
+Subtasks:
+
+* 88-10a: the menu entry on a new disk and on an installed one, its line the candidate's plus `rach2.desktop=console`, the other entries' numbers unchanged.
+* 88-10b: the word in the QEMU scenarios that need the console, and in the release's trial line.
+* 88-10c: a boot in QEMU of the GNU disk image from each entry: the default starts Xfce; the console entry leaves the console with the card and `desktopctl current` reports no session.
+
+Done: 88-10c as written.
 
 ### 89 camera
 
@@ -398,6 +420,7 @@ Subtasks:
 
 * 90-2a: in the Debian guest, with Debian's `vivid` module as a camera: whether Zoom's settings open before sign-in and show a changing camera preview; and, with no sound device, the sinks and sources PulseAudio offers there and on Rach2 in the same case, and whether Zoom exits on the same NULL read; if Debian's Zoom does with the same sinks and sources, the fault is Zoom's and is recorded upstream.
 * 90-2b: on Rach2 in QEMU with HD Audio, with Zoom unpacked into a copy of the root as `measurements.md` did: Zoom under strace through its start, its settings' audio page, and its window for 10 minutes; each failure set beside the Debian guest's trace.
+* 90-2d: in the Debian guest, whether Zoom 7.2.5 joins `https://zoom.us/test` without an account, and where it shows its share statistics; no sign-in, no account and no other meeting.
 * 90-2c: a failure that changes what Zoom does is fixed, as a subtask of the open task that owns the file, or here if none does; a difference that changes nothing goes to the list for later.
 
 Done: `90-2.md` lists each difference with what it changes, says whether Debian's Zoom shows the preview before sign-in, and every difference that changes Zoom's behaviour is fixed or assigned.
@@ -408,7 +431,7 @@ Files: `tests/graphics/zoom.py`, `tests/cases/machine/zoom_scenario.c`, `tests/c
 
 Subtasks:
 
-* 90-3a: the host scenario and `zoom.py`: the Done's rows in QEMU, in the Xfce session, with HD Audio and `vtest`, the preview row as 90-2 found on Debian, the settings file's ownership and survival.
+* 90-3a: the host scenario and `zoom.py`: the Done's rows in QEMU, in the Xfce session, with HD Audio and `vtest`, the preview row as 90-2 found on Debian, the settings file's ownership and survival, and, as 90-2d found, the meeting case.
 * 90-3b: each case alone in QEMU.
 
 Done: each case passes alone.
@@ -419,7 +442,7 @@ Files: `tests/native/gpu.cases`, new `tests/native/desktops.sh`, `camera.sh`, `m
 
 Subtasks:
 
-* 90-4a: the Lenovo's native cases of the Done: the Xfce session rows by injected keys, the microphone, ScreenCast against 88-9's Linux figures, the camera against 88-8's, Zoom; those that take the screen or the microphone after the silent ones, with the ten-minute notice in the handoff; each that changes a file of the desktop user's (the portal's chooser, Zoom's settings) puts back what it found on every exit, from a trap installed first.
+* 90-4a: the Lenovo's native cases of the Done: the Xfce session rows by injected keys, the microphone, ScreenCast against 88-9's Linux figures, the camera against 88-8's, Zoom, and the meeting's four checks against 88-9c's Linux figures; those that take the screen or the microphone after the silent ones, with the ten-minute notice in the handoff; each that changes a file of the desktop user's (the portal's chooser, Zoom's settings) puts back what it found on every exit, from a trap installed first.
 * 90-4b, last, on a trial boot of the branch's head: the new cases alone through `etude run native -- CASE...`.
 
 Done: 90-4b's cases pass.
@@ -443,6 +466,7 @@ Done: 90-5c finds no command without a page; `make mancheck` runs at the end wit
 * Proofs that wait for a merge without a block, each named in its task: 88-2d for 88-1; 88-3h for 88-1 and 88-2; 88-4e for 88-2 and 88-3; 89-7b for 88-3, 89-2, 89-3, 89-4 and 89-6; 89-7d for 88-8; 90-1d for 88-2; 90-3's bus row for 88-5. The foundations they wait for are small and first on the board.
 * The board's order: 88-1, 89-1, 88-2, 88-3, 88-5, 88-6, 89-5, 88-4, 90-1, 90-2, 89-2, 89-3, 89-4, 89-6, 89-7, 88-7, 88-9, 90-3, 90-5, 90-4; 88-8 goes to the top when the Lenovo is on.
 * The sitting's Zoom task is filed in milestone 86 at kick-off.
+* 88-10, added after the owner's decision on the boot, needs no other task to start; its boot check waits for 88-3's merge.
 
 ## Checkpoints
 
