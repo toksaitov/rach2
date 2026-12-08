@@ -5151,7 +5151,7 @@
     },
     {
       "case_id": "guest.default.pidfdmusl",
-      "behavior": "clone3 takes CLONE_CLEAR_SIGHAND and CLONE_PIDFD; a pidfd polls readable at its process's end, and one that pidfd_open makes with PIDFD_THREAD at its thread's, signalled alone by default, waitid waits on it, pidfd_send_signal signals it and pidfd_getfd copies a descriptor through it, a pidfd of a thread among them; a thread's pidfd keeps to its thread once the id is given out again and is woken by no sibling's end; getrusage and wait4 count page faults, and MAP_POPULATE backs a mapping at once.",
+      "behavior": "clone3 takes CLONE_CLEAR_SIGHAND and CLONE_PIDFD; a pidfd polls readable at its process's end, and one that pidfd_open makes with PIDFD_THREAD at its thread's, signalled alone by default, waitid waits on it, pidfd_send_signal signals it and pidfd_getfd copies a descriptor through it, a pidfd of a thread among them; a thread's pidfd keeps to its thread once the id is given out again and is woken by no sibling's end; getrusage and wait4 count page faults, and MAP_POPULATE backs a mapping at once; a pidfd's fdinfo gives Pid and NSpid as seen from the PID namespace of the proc it is read through.",
       "units": ["default", "musl/pidfdmusl"],
       "domain": "guest",
       "architectures": ["i686", "x86_64"],
@@ -5203,7 +5203,13 @@
         {"assertion_id": "last-pid-above", "checks": "In a new PID namespace a write of 40000 to ns_last_pid makes the next child 40001.", "source": "program"},
         {"assertion_id": "last-pid-read", "checks": "A descriptor of ns_last_pid opened in the first PID namespace reads 40001 in the new one, and one opened before a fork reads the fork's number.", "source": "program"},
         {"assertion_id": "last-pid-cap", "checks": "A write of ns_last_pid with CAP_CHECKPOINT_RESTORE alone is taken, and one with no capability is EPERM.", "source": "program"},
-        {"assertion_id": "fork-eagain", "checks": "With pid_max at 301 forks come to EAGAIN within 301 tries, and fork works again once pid_max is set back.", "source": "program"}
+        {"assertion_id": "fork-eagain", "checks": "With pid_max at 301 forks come to EAGAIN within 301 tries, and fork works again once pid_max is set back.", "source": "program"},
+        {"assertion_id": "fdinfo-live", "checks": "The fdinfo of a running child's pidfd, read through /proc in the first PID namespace, gives its pid as Pid and NSpid.", "source": "program"},
+        {"assertion_id": "fdinfo-zombie", "checks": "Once the child has ended and is not yet reaped, the fdinfo keeps its pid as Pid and NSpid.", "source": "program"},
+        {"assertion_id": "fdinfo-reaped", "checks": "Once the child is reaped, the fdinfo gives -1 as Pid and NSpid.", "source": "program"},
+        {"assertion_id": "fdinfo-inherited", "checks": "From the first process of a new PID namespace, the fdinfo of a child's pidfd read through the proc inherited from the first namespace gives the child's pid there as Pid and that pid followed by its pid in the new namespace as NSpid, running and as a zombie, and -1 in both once it is reaped.", "source": "program"},
+        {"assertion_id": "fdinfo-mounted", "checks": "Read through a proc mounted in the new namespace, the same fdinfo gives the child's pid there as Pid and NSpid, running and as a zombie, and -1 in both once it is reaped.", "source": "program"},
+        {"assertion_id": "fdinfo-outside", "checks": "An inherited pidfd of a process of the first namespace reads its pid through the inherited proc and 0 as Pid and NSpid through the newly mounted one.", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},

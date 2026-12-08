@@ -93,6 +93,16 @@
  * /proc/sys/kernel/pid_max at 301, its least, forks come to EAGAIN within
  * 301 tries, and fork works again once pid_max is back.
  *
+ * The fdinfo of a pidfd gives Pid and NSpid as Linux 6.12's
+ * pidfd_show_fdinfo does: a child's pid in each while it runs and while it
+ * is a zombie, and -1 once it is reaped. From the first process of a new
+ * PID namespace, a child's pidfd reads, through the proc inherited from
+ * the first namespace, the child's pid there followed by its pid in the new
+ * one, and through a proc mounted in the new one that pid alone, running
+ * and as a zombie, and -1 in both once reaped; an inherited pidfd of a
+ * process of the first namespace reads its pid through the inherited proc
+ * and 0 through the new one.
+ *
  * Touching 64 new pages raises getrusage's ru_minflt by at least 64; a
  * mapping of 64 pages made with MAP_POPULATE raises it by at least 64 in the
  * mmap call and by fewer than 64 when they are then written. A child that
@@ -114,7 +124,9 @@
  * `thread-signal`, `leader-thread-signal`, `thread-poll`,
  * `leader-thread-poll`, `thread-id-reused`, `thread-edge`,
  * `traced-zombie-getfd`, `setsid-left-group`, `last-pid-above`,
- * `last-pid-read`, `last-pid-cap` and `fork-eagain`. The first failure
+ * `last-pid-read`, `last-pid-cap`, `fork-eagain`, `fdinfo-live`,
+ * `fdinfo-zombie`, `fdinfo-reaped`, `fdinfo-inherited`, `fdinfo-mounted` and
+ * `fdinfo-outside`. The first failure
  * fails its assertion and leaves the rest not run. The program runs as
  * root, which the writes of ns_last_pid and pid_max need.
  */
@@ -131,6 +143,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/ptrace.h>
 #include <sys/epoll.h>
 #include <sys/resource.h>
@@ -1721,6 +1734,227 @@ static int fork_eagain(void)
     return 0;
 }
 
+/** Whether the fdinfo of the caller's descriptor `fd`, read through the
+ * proc directory `procdir`, has the lines Linux 6.12's pidfd_show_fdinfo
+ * gives: `Pid:` with `pid` and `NSpid:` with `nspid`. */
+static int fdinfo_has(int procdir, int fd, int pid, const char *nspid)
+{
+    char path[48], want[80], buf[512];
+    ssize_t n;
+    int f;
+
+    snprintf(path, sizeof(path), "self/fdinfo/%d", fd);
+    f = openat(procdir, path, O_RDONLY);
+    if (f < 0) {
+        return 0;
+    }
+    n = read(f, buf, sizeof(buf) - 1);
+    close(f);
+    if (n <= 0) {
+        return 0;
+    }
+    buf[n] = '\0';
+    snprintf(want, sizeof(want), "\nPid:\t%d\nNSpid:\t%s\n", pid, nspid);
+    return strstr(buf, want) != NULL;
+}
+
+/** A child that, when `said` is not NULL, writes to that pipe its pid as
+ * the proc directory `old` names it, its `self`, then waits for the pipe
+ * `gate` to close and exits 0: its pid, or -1. The caller keeps the gate's
+ * write end and the said pipe's read end. */
+static pid_t gated_child(int gate[2], int said[2], int old)
+{
+    pid_t pid = fork();
+    char text[16], c;
+    ssize_t n;
+
+    if (pid == 0) {
+        close(gate[1]);
+        if (said) {
+            close(said[0]);
+            n = readlinkat(old, "self", text, sizeof(text));
+            if (n <= 0 || write(said[1], text, (size_t)n) != n) {
+                _exit(1);
+            }
+            close(said[1]);
+        }
+        while (read(gate[0], &c, 1) > 0) {
+        }
+        _exit(0);
+    }
+    close(gate[0]);
+    if (said) {
+        close(said[1]);
+    }
+    return pid;
+}
+
+/** Let the gated child `pid` end, and wait until it is a zombie, not reaped:
+ * 0, or -1. */
+static int end_gated(int gate, pid_t pid)
+{
+    siginfo_t si;
+
+    close(gate);
+    memset(&si, 0, sizeof(si));
+    return waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT) == 0 && si.si_pid == pid ? 0 : -1;
+}
+
+/** In the first PID namespace, through /proc: the fdinfo of a child's pidfd
+ * gives its pid as Pid and NSpid while it runs and while it is a zombie,
+ * and -1 once it is reaped. A bit for each failed state, 8 for a failure
+ * of the setup. */
+static int fdinfo_first(void)
+{
+    int proc = open("/proc", O_RDONLY | O_DIRECTORY);
+    int gate[2], pfd, bad = 0;
+    char nums[16];
+    pid_t kid;
+
+    if (proc < 0 || pipe(gate) != 0) {
+        return 8;
+    }
+    kid = gated_child(gate, NULL, -1);
+    pfd = kid > 0 ? (int)syscall(SYS_pidfd_open, kid, 0) : -1;
+    if (pfd < 0) {
+        close(gate[1]);
+        if (kid > 0) {
+            waitpid(kid, NULL, 0);
+        }
+        close(proc);
+        return 8;
+    }
+    snprintf(nums, sizeof(nums), "%d", (int)kid);
+    if (!fdinfo_has(proc, pfd, kid, nums)) {
+        bad |= 1;
+    }
+    if (end_gated(gate[1], kid) != 0) {
+        bad |= 8;
+    } else if (!fdinfo_has(proc, pfd, kid, nums)) {
+        bad |= 2;
+    }
+    if (waitpid(kid, NULL, 0) != kid) {
+        bad |= 8;
+    } else if (!fdinfo_has(proc, pfd, -1, "-1")) {
+        bad |= 4;
+    }
+    close(pfd);
+    close(proc);
+    return bad;
+}
+
+/** Check the fdinfo of pidfds through both proc mounts as the first process
+ * of a new PID namespace: `old` the descriptor of the proc inherited from
+ * the first namespace, `outside` an inherited pidfd of `parent`, a process
+ * of the first namespace. A grandchild, 2 here, reads in the inherited
+ * mount as its pid there followed by 2 and in a proc newly mounted here as
+ * 2, running and as a zombie, and as -1 in both once reaped; `parent` reads
+ * as its pid in the inherited mount and 0 in the new one. Returns 1 for a
+ * failure through the inherited mount, 2 through the new one, 4 for the
+ * process outside, ORed, or 8 for a failure of the setup. */
+static int fdinfo_ns_child(int old, int outside, pid_t parent)
+{
+    int gate[2], said[2], fresh, pfd, outer, bad = 0, i;
+    char text[16], up[32], down[16];
+    ssize_t n;
+    pid_t g;
+
+    if (unshare(CLONE_NEWNS) != 0 || mount("proc", "/proc", "proc", 0, NULL) != 0) {
+        return 8;
+    }
+    fresh = open("/proc", O_RDONLY | O_DIRECTORY);
+    if (fresh < 0 || pipe(gate) != 0 || pipe(said) != 0) {
+        return 8;
+    }
+    /* The grandchild's pid in the first namespace, which only the
+     * inherited mount's self gives here. */
+    g = gated_child(gate, said, old);
+    n = g > 0 ? read(said[0], text, sizeof(text) - 1) : -1;
+    close(said[0]);
+    pfd = g > 0 ? (int)syscall(SYS_pidfd_open, g, 0) : -1;
+    if (n <= 0 || pfd < 0) {
+        close(gate[1]);
+        if (g > 0) {
+            waitpid(g, NULL, 0);
+        }
+        return 8;
+    }
+    text[n] = '\0';
+    outer = atoi(text);
+    snprintf(up, sizeof(up), "%d\t%d", outer, (int)g);
+    snprintf(down, sizeof(down), "%d", (int)g);
+    for (i = 0; i < 2; i++) {
+        if (!fdinfo_has(old, pfd, outer, up)) {
+            bad |= 1;
+        }
+        if (!fdinfo_has(fresh, pfd, g, down)) {
+            bad |= 2;
+        }
+        if (i == 0 && end_gated(gate[1], g) != 0) {
+            return 8;
+        }
+    }
+    if (waitpid(g, NULL, 0) != g) {
+        return 8;
+    }
+    if (!fdinfo_has(old, pfd, -1, "-1")) {
+        bad |= 1;
+    }
+    if (!fdinfo_has(fresh, pfd, -1, "-1")) {
+        bad |= 2;
+    }
+    snprintf(down, sizeof(down), "%d", (int)parent);
+    if (!fdinfo_has(old, outside, parent, down) || !fdinfo_has(fresh, outside, 0, "0")) {
+        bad |= 4;
+    }
+    return bad;
+}
+
+/** The fdinfo rows: Pid and NSpid of a pidfd in each state, in the first
+ * PID namespace, and from a new one through the proc it inherited and one
+ * it mounts. */
+static int fdinfo_rows(void)
+{
+    static const char *const why[] = {
+        "a running child's pidfd fdinfo did not give its pid as Pid and NSpid",
+        "a zombie child's pidfd fdinfo did not keep its pid as Pid and NSpid",
+        "a reaped child's pidfd fdinfo did not give -1 as Pid and NSpid",
+        "a pidfd fdinfo read in a new PID namespace through the inherited proc did not give "
+        "the first namespace's pid and NSpid down to the process's own, or -1 once reaped",
+        "a pidfd fdinfo read through a proc mounted in a new PID namespace did not give the "
+        "process's pid there, or -1 once reaped",
+        "a pidfd fdinfo of a process outside a newly mounted proc's PID namespace did not give "
+        "0, or through the inherited proc its pid"};
+    int first = fdinfo_first(), code = 8, old, self, i;
+    pid_t me = getpid(), pid;
+    int st;
+
+    old = open("/proc", O_RDONLY | O_DIRECTORY);
+    self = (int)syscall(SYS_pidfd_open, me, 0);
+    pid = old >= 0 && self >= 0
+              ? (pid_t)syscall(SYS_clone, CLONE_NEWPID_FLAG | (long)SIGCHLD, 0L, 0L, 0L, 0L)
+              : -1;
+    if (pid == 0) {
+        _exit(fdinfo_ns_child(old, self, me));
+    }
+    if (pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st)) {
+        code = WEXITSTATUS(st);
+    }
+    if (old >= 0) {
+        close(old);
+    }
+    if (self >= 0) {
+        close(self);
+    }
+    for (i = 0; i < 6; i++) {
+        if ((i < 3 ? first : code) & (8 | (1 << (i % 3)))) {
+            return fail(why[i]);
+        }
+        report_held();
+    }
+    return 0;
+}
+
 /** Begin the report and plan its assertions, in the order they are
  * checked. */
 static void plan(void)
@@ -1769,7 +2003,13 @@ static void plan(void)
                                       "last-pid-above",
                                       "last-pid-read",
                                       "last-pid-cap",
-                                      "fork-eagain"};
+                                      "fork-eagain",
+                                      "fdinfo-live",
+                                      "fdinfo-zombie",
+                                      "fdinfo-reaped",
+                                      "fdinfo-inherited",
+                                      "fdinfo-mounted",
+                                      "fdinfo-outside"};
     unsigned i;
 
     report_begin(report_case(environ, "guest.default.pidfdmusl"));
@@ -1784,7 +2024,7 @@ int main(void)
     if (clones() != 0 || opens() != 0 || getfds() != 0 || faults() != 0 || hangup_wakes() != 0 ||
         file_info() != 0 || queued_checks() != 0 || scopes() != 0 || process_groups() != 0 ||
         namespaces() != 0 || tkill_order() != 0 || threads() != 0 || setsid_left_group() != 0 ||
-        last_pid_rows() != 0 || fork_eagain() != 0) {
+        last_pid_rows() != 0 || fork_eagain() != 0 || fdinfo_rows() != 0) {
         return 1;
     }
     report_end();

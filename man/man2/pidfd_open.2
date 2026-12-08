@@ -1,4 +1,4 @@
-.Dd November 14, 2026
+.Dd December 8, 2026
 .Dt PIDFD_OPEN 2
 .Os
 .Sh NAME
@@ -74,6 +74,25 @@ of a pidfd fails with
 .Pa /proc/ Ns Ar pid Ns Pa /fd
 names it
 .Dq anon_inode:[pidfd] .
+Its
+.Pa /proc/ Ns Ar pid Ns Pa /fdinfo
+file adds to the common lines
+.Ql Pid:
+and
+.Ql NSpid: ,
+as Linux 6.12 has them, seen from the PID namespace of the
+.Pa /proc
+mount the file was opened through:
+.Ql Pid:
+the thread's ID in that namespace, and
+.Ql NSpid:
+that ID followed by its IDs in each namespace below that one down to its
+own.
+A thread that has ended and not let its ID go keeps its IDs; one that has
+let it go reads -1 in both, and one outside the mount's namespace and
+those below it reads 0.
+.Xr dbus-daemon 1
+learns a peer's process from them.
 .Pp
 .Fn pidfd_send_signal
 sends
@@ -183,7 +202,10 @@ The default suite's
 opens, polls, signals and waits on pidfds of processes and of threads,
 takes a pipe through
 .Fn pidfd_getfd
-by a pidfd of a process and of a thread, and checks the refusals.
+by a pidfd of a process and of a thread, checks the refusals, and reads
+the fdinfo of a pidfd in each state through a
+.Pa /proc
+of an ancestor PID namespace and one newly mounted.
 .Sh ERRORS
 .Bl -tag -width "[EMFILE]"
 .It Bq Er E2BIG
@@ -239,4 +261,5 @@ names has no members, which a later group given its ID does not change.
 .Xr kill 2 ,
 .Xr poll 2 ,
 .Xr tgkill 2 ,
-.Xr wait 2
+.Xr wait 2 ,
+.Xr proc 5
