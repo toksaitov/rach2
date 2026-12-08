@@ -172,7 +172,7 @@ After the test passes, the chat sends the owner the pictures and these four to t
 
 ## The owner's first look
 
-On 9 December at about 03:20 (UTC+6) the owner watched the Lenovo's screen during 90-4's trial boot, while Zoom sat in the public test meeting with the EasyCamera's picture, and said: "Saw meself in the camera, pretty cool, camera fps looks very good, smooth, no hicups". The owner also said the camera may stay on in Zoom for more than a minute; the meeting case's limit of five minutes from the join guards only against a stuck run.
+On 9 December, between 03:14 and 03:24 (UTC+6), the owner watched the Lenovo's screen during 90-4's trial boot, while Zoom sat in the public test meeting with the EasyCamera's picture, and said: "Saw meself in the camera, pretty cool, camera fps looks very good, smooth, no hicups". The owner also said the camera may stay on in Zoom for more than a minute; the meeting case's limit of five minutes from the join guards only against a stuck run.
 
 ## Rounds
 
