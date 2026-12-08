@@ -79,11 +79,12 @@ $(GNU_OUT)/apps/%.stamp: vendor/gnu/apps/packages/%.sh $(GNU_APPS_PACKAGE_SOURCE
 # $(call GNU_DESKTOPS_STEP,LAYER,LISTS): the closure step of LAYER over LISTS,
 # from the desktop closure's snapshot, as the video layer's. The C library's
 # and the kernel's headers, which a -dev package may ask for, are the root's
-# own, from the toolchain's sysroot.
+# own, from the toolchain's sysroot, and sed and bubblewrap, which the
+# portal's packages ask for, are ports of the root.
 GNU_DESKTOPS_STEP = $(GNU_ASSET_STEP) -n gnu-$(1) -t $@ $(STEP_INPUTS) \
     -o debian/$(1) -o work/debian/$(1)/files -o work/debian/$(1)/closure.txt \
     -- sh -c 'RACH2_ARCH=$(ARCH) RACH2_GNU_OUT="$$ETUDE_STEP_ROOT" \
-        GNU_DEBIAN_LISTS="$(2)" GNU_DEBIAN_UNFOLLOWED="libc6-dev linux-libc-dev" \
+        GNU_DEBIAN_LISTS="$(2)" GNU_DEBIAN_UNFOLLOWED="libc6-dev linux-libc-dev sed bubblewrap" \
         ./vendor/gnu/debian/fetch_debs.sh $(1)'
 
 $(GNU_DESKTOPS_STAMP): $(GNU_DESKTOPS_SOURCES) | $(SHA256TOOL) $(ETUDE)
