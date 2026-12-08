@@ -1,0 +1,122 @@
+#!/usr/bin/python3
+# List, choose, start and switch the desktop sessions through rach2-desktop's
+# control socket. desktopctl(1) gives the commands.
+"""desktopctl: control the desktop session supervisor."""
+
+import os
+import socket
+import sys
+import time
+
+sys.path.insert(0, "/usr/lib/rach2")
+import desktops  # noqa: E402
+
+RUN = "/run/rach2-desktop"
+CONTROL = RUN + "/control"
+CURRENT = RUN + "/current"
+GENERATIONS = RUN + "/generations"
+USAGE = """usage: desktopctl list
+       desktopctl current
+       desktopctl switch|choose NAME
+       desktopctl start|stop|enable|disable
+       desktopctl weston-args [ARGS...]
+       desktopctl wait GENERATION"""
+
+
+def fail(text, status=1):
+    """Print `text` as a diagnostic and exit with `status`."""
+    print("desktopctl: %s" % text, file=sys.stderr)
+    sys.exit(status)
+
+
+def ask(line):
+    """Send the request `line`, print the reply, and acknowledge it.
+
+    The reply is printed and flushed before the `ack` is written, since the
+    supervisor acts only on the `ack`, and a switch may end the session
+    this command runs in. Returns 0 when accepted and 1 when refused.
+    """
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.connect(CONTROL)
+        sock.sendall((line + "\n").encode("utf-8"))
+        reply = b""
+        while b"\n" not in reply:
+            data = sock.recv(4096)
+            if not data:
+                break
+            reply += data
+    except OSError as e:
+        fail("%s: %s" % (CONTROL, e.strerror or e))
+    text = reply.split(b"\n", 1)[0].decode("utf-8", "replace")
+    if not text:
+        fail("the supervisor closed the connection without a reply")
+    print(text, flush=True)
+    if not text.startswith("accepted "):
+        return 1
+    try:
+        sock.sendall(b"ack\n")
+    except OSError as e:
+        fail("ack: %s" % (e.strerror or e))
+    sock.close()
+    return 0
+
+
+def wait(gen):
+    """Wait until generation `gen` serves; 0 then, 1 once it cannot."""
+    path = os.path.join(GENERATIONS, gen)
+    while True:
+        try:
+            with open(path) as f:
+                fields = dict(line.rstrip("\n").partition(" ")[::2] for line in f)
+        except FileNotFoundError:
+            fail("generation %s: no such generation" % gen)
+        except OSError as e:
+            fail("%s: %s" % (path, e.strerror))
+        state = fields.get("state", "")
+        if state == "serving":
+            print("serving %s %s" % (fields.get("session", "-"), fields.get("pid", "-")))
+            return 0
+        if state in ("ended", "superseded"):
+            print(state)
+            return 1
+        time.sleep(0.1)
+
+
+def main(argv):
+    """Serve the command line USAGE gives."""
+    args = argv[1:]
+    if not args:
+        fail(USAGE, 2)
+    verb = args[0]
+    if verb == "list" and len(args) == 1:
+        for name in desktops.offered():
+            try:
+                entry = os.path.basename(desktops.entry_path(name))[: -len(".desktop")]
+            except desktops.Invalid:
+                entry = "-"
+            print("%s\t%s\t%s" % (name, entry, desktops.display_name(name)))
+        return 0
+    if verb == "current" and len(args) == 1:
+        try:
+            with open(CURRENT) as f:
+                sys.stdout.write("".join(line for line in f if not line.startswith("turn ")))
+        except OSError as e:
+            fail("%s: %s" % (CURRENT, e.strerror))
+        return 0
+    if verb in ("switch", "choose") and len(args) == 2:
+        return ask("%s %s" % (verb, args[1]))
+    if verb in ("start", "stop", "enable", "disable") and len(args) == 1:
+        return ask(verb)
+    if verb == "weston-args":
+        if any("\n" in a for a in args):
+            fail("weston-args: an argument holds a newline")
+        return ask(" ".join(args))
+    if verb == "wait" and len(args) == 2 and args[1].isdigit():
+        return wait(args[1])
+    fail(USAGE, 2)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
