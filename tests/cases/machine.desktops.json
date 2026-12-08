@@ -565,7 +565,7 @@
           "step_id": "end",
           "stage": "execute",
           "machine": "desktops",
-          "does": "end the session by SIGUSR2, start it again and end it by Weston's own exit"
+          "does": "end the session by SIGUSR2, start it again and end it by Weston's TERM, since kiosk-shell binds no key to quit"
         }
       ],
       "machines": [
@@ -631,7 +631,7 @@
         },
         {
           "assertion_id": "logout",
-          "checks": "after Weston's own exit no process of uid 1001 remains",
+          "checks": "after Weston's TERM no process of uid 1001 remains",
           "source": "scenario"
         }
       ],
