@@ -392,6 +392,9 @@ without a client that needs it.
 When both suspend, PulseAudio closes
 .Pa /dev/dsp ;
 the next client resumes its endpoint.
+While no other sink exists, module-always-sink adds the null sink
+auto_null, whose monitor is then the default source, so that a machine
+without sound still offers a default sink and source.
 Browsers use the user's native PulseAudio socket.
 ALSA's default PCM converts formats with plug and opens its OSS plugin;
 its control device is
