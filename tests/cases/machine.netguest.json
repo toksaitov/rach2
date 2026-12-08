@@ -124,7 +124,8 @@
               }
             ],
             "boot_options": [
-              "rach2.root=MBRID=82274701,1"
+              "rach2.root=MBRID=82274701,1",
+              "rach2.desktop=console"
             ],
             "display": "none",
             "machine": "q35",
@@ -372,7 +373,8 @@
               }
             ],
             "boot_options": [
-              "rach2.root=MBRID=82274701,1"
+              "rach2.root=MBRID=82274701,1",
+              "rach2.desktop=console"
             ],
             "display": "none",
             "machine": "q35",
@@ -620,7 +622,8 @@
               }
             ],
             "boot_options": [
-              "rach2.root=MBRID=82274701,1"
+              "rach2.root=MBRID=82274701,1",
+              "rach2.desktop=console"
             ],
             "display": "none",
             "machine": "q35",
@@ -868,7 +871,8 @@
               }
             ],
             "boot_options": [
-              "rach2.root=MBRID=82274701,1"
+              "rach2.root=MBRID=82274701,1",
+              "rach2.desktop=console"
             ],
             "display": "none",
             "machine": "q35",
@@ -1116,7 +1120,8 @@
               }
             ],
             "boot_options": [
-              "rach2.root=MBRID=82274701,1"
+              "rach2.root=MBRID=82274701,1",
+              "rach2.desktop=console"
             ],
             "display": "none",
             "machine": "q35",
@@ -1364,7 +1369,8 @@
               }
             ],
             "boot_options": [
-              "rach2.root=MBRID=82274701,1"
+              "rach2.root=MBRID=82274701,1",
+              "rach2.desktop=console"
             ],
             "display": "none",
             "machine": "q35",

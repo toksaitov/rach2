@@ -103,6 +103,7 @@
             "devices": [],
             "boot_options": [
               "rach2.root=ext2",
+              "rach2.desktop=console",
               "rach2.audio.loopback"
             ],
             "display": "virtio-vga",
@@ -318,6 +319,7 @@
             "devices": [],
             "boot_options": [
               "rach2.root=ext2",
+              "rach2.desktop=console",
               "rach2.audio.loopback"
             ],
             "display": "virtio-vga",
@@ -533,6 +535,7 @@
             "devices": [],
             "boot_options": [
               "rach2.root=ext2",
+              "rach2.desktop=console",
               "rach2.audio.loopback"
             ],
             "display": "virtio-vga",
@@ -747,7 +750,8 @@
             "firmware": "direct",
             "devices": [],
             "boot_options": [
-              "rach2.root=ext2"
+              "rach2.root=ext2",
+              "rach2.desktop=console"
             ],
             "display": "virtio-vga"
           },
@@ -965,7 +969,8 @@
             "firmware": "direct",
             "devices": [],
             "boot_options": [
-              "rach2.root=ext2"
+              "rach2.root=ext2",
+              "rach2.desktop=console"
             ],
             "display": "virtio-vga"
           },
@@ -1188,7 +1193,8 @@
             "firmware": "direct",
             "devices": [],
             "boot_options": [
-              "rach2.root=ext2"
+              "rach2.root=ext2",
+              "rach2.desktop=console"
             ],
             "display": "virtio-vga"
           },
@@ -1411,7 +1417,8 @@
             "firmware": "direct",
             "devices": [],
             "boot_options": [
-              "rach2.root=ext2"
+              "rach2.root=ext2",
+              "rach2.desktop=console"
             ],
             "display": "virtio-vga"
           },
@@ -1634,7 +1641,8 @@
             "firmware": "direct",
             "devices": [],
             "boot_options": [
-              "rach2.root=ext2"
+              "rach2.root=ext2",
+              "rach2.desktop=console"
             ],
             "display": "virtio-vga"
           },
@@ -1857,7 +1865,8 @@
             "firmware": "direct",
             "devices": [],
             "boot_options": [
-              "rach2.root=ext2"
+              "rach2.root=ext2",
+              "rach2.desktop=console"
             ],
             "display": "virtio-vga"
           },
@@ -2080,7 +2089,8 @@
             "firmware": "direct",
             "devices": [],
             "boot_options": [
-              "rach2.root=ext2"
+              "rach2.root=ext2",
+              "rach2.desktop=console"
             ],
             "display": "virtio-vga"
           },
@@ -2298,6 +2308,7 @@
             "devices": [],
             "boot_options": [
               "rach2.root=ext2",
+              "rach2.desktop=console",
               "rach2.audio.loopback"
             ],
             "display": "virtio-vga",
@@ -2513,6 +2524,7 @@
             "devices": [],
             "boot_options": [
               "rach2.root=ext2",
+              "rach2.desktop=console",
               "rach2.audio.loopback"
             ],
             "display": "virtio-vga",
@@ -2728,6 +2740,7 @@
             "devices": [],
             "boot_options": [
               "rach2.root=ext2",
+              "rach2.desktop=console",
               "rach2.audio.loopback"
             ],
             "display": "virtio-vga",
@@ -2943,6 +2956,7 @@
             "devices": [],
             "boot_options": [
               "rach2.root=ext2",
+              "rach2.desktop=console",
               "rach2.audio.loopback"
             ],
             "display": "virtio-vga",
@@ -3158,6 +3172,7 @@
             "devices": [],
             "boot_options": [
               "rach2.root=ext2",
+              "rach2.desktop=console",
               "rach2.audio.loopback"
             ],
             "display": "virtio-vga",
@@ -3372,7 +3387,8 @@
             "firmware": "direct",
             "devices": [],
             "boot_options": [
-              "rach2.root=ext2"
+              "rach2.root=ext2",
+              "rach2.desktop=console"
             ],
             "display": "virtio-vga"
           },
@@ -3590,7 +3606,8 @@
             "firmware": "direct",
             "devices": [],
             "boot_options": [
-              "rach2.root=ext2"
+              "rach2.root=ext2",
+              "rach2.desktop=console"
             ],
             "display": "virtio-vga"
           },
@@ -3813,7 +3830,8 @@
             "firmware": "direct",
             "devices": [],
             "boot_options": [
-              "rach2.root=ext2"
+              "rach2.root=ext2",
+              "rach2.desktop=console"
             ],
             "display": "virtio-vga"
           },
@@ -4036,7 +4054,8 @@
             "firmware": "direct",
             "devices": [],
             "boot_options": [
-              "rach2.root=ext2"
+              "rach2.root=ext2",
+              "rach2.desktop=console"
             ],
             "display": "virtio-vga"
           },
@@ -4259,7 +4278,8 @@
             "firmware": "direct",
             "devices": [],
             "boot_options": [
-              "rach2.root=ext2"
+              "rach2.root=ext2",
+              "rach2.desktop=console"
             ],
             "display": "virtio-vga"
           },
@@ -4482,7 +4502,8 @@
             "firmware": "direct",
             "devices": [],
             "boot_options": [
-              "rach2.root=ext2"
+              "rach2.root=ext2",
+              "rach2.desktop=console"
             ],
             "display": "virtio-vga"
           },
@@ -4705,7 +4726,8 @@
             "firmware": "direct",
             "devices": [],
             "boot_options": [
-              "rach2.root=ext2"
+              "rach2.root=ext2",
+              "rach2.desktop=console"
             ],
             "display": "virtio-vga"
           },
@@ -4934,6 +4956,7 @@
             ],
             "boot_options": [
               "rach2.root=ext2",
+              "rach2.desktop=console",
               "rach2.i915fake"
             ]
           },

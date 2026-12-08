@@ -266,7 +266,8 @@
               }
             ],
             "boot_options": [
-              "rach2.root=ext2"
+              "rach2.root=ext2",
+              "rach2.desktop=console"
             ]
           },
           "console": "virtio",
@@ -526,7 +527,8 @@
               }
             ],
             "boot_options": [
-              "rach2.root=ext2"
+              "rach2.root=ext2",
+              "rach2.desktop=console"
             ]
           },
           "console": "virtio",

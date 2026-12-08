@@ -108,7 +108,8 @@
             "firmware": "direct",
             "devices": [],
             "boot_options": [
-              "rach2.root=ext2"
+              "rach2.root=ext2",
+              "rach2.desktop=console"
             ],
             "display": "none"
           },
@@ -361,7 +362,8 @@
             "firmware": "direct",
             "devices": [],
             "boot_options": [
-              "rach2.root=ext2"
+              "rach2.root=ext2",
+              "rach2.desktop=console"
             ],
             "display": "none"
           },
@@ -609,7 +611,8 @@
             "firmware": "direct",
             "devices": [],
             "boot_options": [
-              "rach2.root=ext2"
+              "rach2.root=ext2",
+              "rach2.desktop=console"
             ],
             "display": "none"
           },
@@ -838,7 +841,8 @@
             "firmware": "direct",
             "devices": [],
             "boot_options": [
-              "rach2.root=ext2"
+              "rach2.root=ext2",
+              "rach2.desktop=console"
             ],
             "display": "virgl"
           },

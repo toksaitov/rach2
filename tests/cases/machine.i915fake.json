@@ -79,6 +79,7 @@
             ],
             "boot_options": [
               "rach2.root=ext2",
+              "rach2.desktop=console",
               "rach2.i915fake"
             ]
           },

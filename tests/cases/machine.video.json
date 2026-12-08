@@ -20,7 +20,7 @@
         {"step_id": "collect", "stage": "execute", "machine": "gnu", "does": "fetch the runner's output as the evidence out.tar.gz and write the host's half of the record, its load and the admission ledger's claims, as the evidence host-record"}
       ],
       "machines": [
-        {"machine_id": "gnu", "qemu": {"kernel": "kernel", "initrd": null, "disks": [{"name": "gnu-disk", "base": "gnu-image", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "graphics-payload", "base": "graphics-data", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "clips-payload", "base": "clips-data", "cluster_bytes": 65536, "bus": "virtio"}], "cpu": "max", "processors": 4, "memory_bytes": 8589934592, "firmware": "direct", "devices": [], "boot_options": ["rach2.root=ext2"], "display": "virtio-vga"}, "console": "serial", "qmp": true, "helper": false}
+        {"machine_id": "gnu", "qemu": {"kernel": "kernel", "initrd": null, "disks": [{"name": "gnu-disk", "base": "gnu-image", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "graphics-payload", "base": "graphics-data", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "clips-payload", "base": "clips-data", "cluster_bytes": 65536, "bus": "virtio"}], "cpu": "max", "processors": 4, "memory_bytes": 8589934592, "firmware": "direct", "devices": [], "boot_options": ["rach2.root=ext2", "rach2.desktop=console"], "display": "virtio-vga"}, "console": "serial", "qmp": true, "helper": false}
       ],
       "services": [],
       "assertions": [
@@ -63,7 +63,7 @@
         {"step_id": "collect", "stage": "execute", "machine": "gnu", "does": "fetch the runner's output as the evidence out.tar.gz and write the host's half of the record, its load and the admission ledger's claims, as the evidence host-record"}
       ],
       "machines": [
-        {"machine_id": "gnu", "qemu": {"kernel": "kernel", "initrd": null, "disks": [{"name": "gnu-disk", "base": "gnu-image", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "graphics-payload", "base": "graphics-data", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "clips-payload", "base": "clips-data", "cluster_bytes": 65536, "bus": "virtio"}], "cpu": "max", "processors": 4, "memory_bytes": 8589934592, "firmware": "direct", "devices": [], "boot_options": ["rach2.root=ext2"], "display": "virtio-vga"}, "console": "serial", "qmp": true, "helper": false}
+        {"machine_id": "gnu", "qemu": {"kernel": "kernel", "initrd": null, "disks": [{"name": "gnu-disk", "base": "gnu-image", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "graphics-payload", "base": "graphics-data", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "clips-payload", "base": "clips-data", "cluster_bytes": 65536, "bus": "virtio"}], "cpu": "max", "processors": 4, "memory_bytes": 8589934592, "firmware": "direct", "devices": [], "boot_options": ["rach2.root=ext2", "rach2.desktop=console"], "display": "virtio-vga"}, "console": "serial", "qmp": true, "helper": false}
       ],
       "services": [],
       "assertions": [
@@ -106,7 +106,7 @@
         {"step_id": "collect", "stage": "execute", "machine": "gnu", "does": "fetch the runner's output as the evidence out.tar.gz and write the host's half of the record, its load and the admission ledger's claims, as the evidence host-record"}
       ],
       "machines": [
-        {"machine_id": "gnu", "qemu": {"kernel": "kernel", "initrd": null, "disks": [{"name": "gnu-disk", "base": "gnu-image", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "graphics-payload", "base": "graphics-data", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "clips-payload", "base": "clips-data", "cluster_bytes": 65536, "bus": "virtio"}], "cpu": "max", "processors": 4, "memory_bytes": 8589934592, "firmware": "direct", "devices": [], "boot_options": ["rach2.root=ext2"], "display": "virtio-vga"}, "console": "serial", "qmp": true, "helper": false}
+        {"machine_id": "gnu", "qemu": {"kernel": "kernel", "initrd": null, "disks": [{"name": "gnu-disk", "base": "gnu-image", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "graphics-payload", "base": "graphics-data", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "clips-payload", "base": "clips-data", "cluster_bytes": 65536, "bus": "virtio"}], "cpu": "max", "processors": 4, "memory_bytes": 8589934592, "firmware": "direct", "devices": [], "boot_options": ["rach2.root=ext2", "rach2.desktop=console"], "display": "virtio-vga"}, "console": "serial", "qmp": true, "helper": false}
       ],
       "services": [],
       "assertions": [
@@ -149,7 +149,7 @@
         {"step_id": "collect", "stage": "execute", "machine": "gnu", "does": "fetch the runner's output as the evidence out.tar.gz and write the host's half of the record, its load and the admission ledger's claims, as the evidence host-record"}
       ],
       "machines": [
-        {"machine_id": "gnu", "qemu": {"kernel": "kernel", "initrd": null, "disks": [{"name": "gnu-disk", "base": "gnu-image", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "graphics-payload", "base": "graphics-data", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "clips-payload", "base": "clips-data", "cluster_bytes": 65536, "bus": "virtio"}], "cpu": "max", "processors": 4, "memory_bytes": 8589934592, "firmware": "direct", "devices": [], "boot_options": ["rach2.root=ext2"], "display": "virtio-vga"}, "console": "serial", "qmp": true, "helper": false}
+        {"machine_id": "gnu", "qemu": {"kernel": "kernel", "initrd": null, "disks": [{"name": "gnu-disk", "base": "gnu-image", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "graphics-payload", "base": "graphics-data", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "clips-payload", "base": "clips-data", "cluster_bytes": 65536, "bus": "virtio"}], "cpu": "max", "processors": 4, "memory_bytes": 8589934592, "firmware": "direct", "devices": [], "boot_options": ["rach2.root=ext2", "rach2.desktop=console"], "display": "virtio-vga"}, "console": "serial", "qmp": true, "helper": false}
       ],
       "services": [],
       "assertions": [
@@ -192,7 +192,7 @@
         {"step_id": "collect", "stage": "execute", "machine": "gnu", "does": "fetch the runner's output as the evidence out.tar.gz and write the host's half of the record, its load and the admission ledger's claims, as the evidence host-record"}
       ],
       "machines": [
-        {"machine_id": "gnu", "qemu": {"kernel": "kernel", "initrd": null, "disks": [{"name": "gnu-disk", "base": "gnu-image", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "graphics-payload", "base": "graphics-data", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "clips-payload", "base": "clips-data", "cluster_bytes": 65536, "bus": "virtio"}], "cpu": "max", "processors": 4, "memory_bytes": 8589934592, "firmware": "direct", "devices": [], "boot_options": ["rach2.root=ext2"], "display": "virtio-vga"}, "console": "serial", "qmp": true, "helper": false}
+        {"machine_id": "gnu", "qemu": {"kernel": "kernel", "initrd": null, "disks": [{"name": "gnu-disk", "base": "gnu-image", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "graphics-payload", "base": "graphics-data", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "clips-payload", "base": "clips-data", "cluster_bytes": 65536, "bus": "virtio"}], "cpu": "max", "processors": 4, "memory_bytes": 8589934592, "firmware": "direct", "devices": [], "boot_options": ["rach2.root=ext2", "rach2.desktop=console"], "display": "virtio-vga"}, "console": "serial", "qmp": true, "helper": false}
       ],
       "services": [],
       "assertions": [
@@ -235,7 +235,7 @@
         {"step_id": "collect", "stage": "execute", "machine": "gnu", "does": "fetch the runner's output as the evidence out.tar.gz and write the host's half of the record, its load and the admission ledger's claims, as the evidence host-record"}
       ],
       "machines": [
-        {"machine_id": "gnu", "qemu": {"kernel": "kernel", "initrd": null, "disks": [{"name": "gnu-disk", "base": "gnu-image", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "graphics-payload", "base": "graphics-data", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "clips-payload", "base": "clips-data", "cluster_bytes": 65536, "bus": "virtio"}], "cpu": "max", "processors": 4, "memory_bytes": 8589934592, "firmware": "direct", "devices": [], "boot_options": ["rach2.root=ext2"], "display": "virtio-vga"}, "console": "serial", "qmp": true, "helper": false}
+        {"machine_id": "gnu", "qemu": {"kernel": "kernel", "initrd": null, "disks": [{"name": "gnu-disk", "base": "gnu-image", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "graphics-payload", "base": "graphics-data", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "clips-payload", "base": "clips-data", "cluster_bytes": 65536, "bus": "virtio"}], "cpu": "max", "processors": 4, "memory_bytes": 8589934592, "firmware": "direct", "devices": [], "boot_options": ["rach2.root=ext2", "rach2.desktop=console"], "display": "virtio-vga"}, "console": "serial", "qmp": true, "helper": false}
       ],
       "services": [],
       "assertions": [
@@ -278,7 +278,7 @@
         {"step_id": "collect", "stage": "execute", "machine": "gnu", "does": "fetch the runner's output as the evidence out.tar.gz and write the host's half of the record, its load and the admission ledger's claims, as the evidence host-record"}
       ],
       "machines": [
-        {"machine_id": "gnu", "qemu": {"kernel": "kernel", "initrd": null, "disks": [{"name": "gnu-disk", "base": "gnu-image", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "graphics-payload", "base": "graphics-data", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "clips-payload", "base": "clips-data", "cluster_bytes": 65536, "bus": "virtio"}], "cpu": "max", "processors": 4, "memory_bytes": 8589934592, "firmware": "direct", "devices": [], "boot_options": ["rach2.root=ext2"], "display": "virtio-vga"}, "console": "serial", "qmp": true, "helper": false}
+        {"machine_id": "gnu", "qemu": {"kernel": "kernel", "initrd": null, "disks": [{"name": "gnu-disk", "base": "gnu-image", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "graphics-payload", "base": "graphics-data", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "clips-payload", "base": "clips-data", "cluster_bytes": 65536, "bus": "virtio"}], "cpu": "max", "processors": 4, "memory_bytes": 8589934592, "firmware": "direct", "devices": [], "boot_options": ["rach2.root=ext2", "rach2.desktop=console"], "display": "virtio-vga"}, "console": "serial", "qmp": true, "helper": false}
       ],
       "services": [],
       "assertions": [
@@ -321,7 +321,7 @@
         {"step_id": "collect", "stage": "execute", "machine": "gnu", "does": "fetch the runner's output as the evidence out.tar.gz and write the host's half of the record, its load and the admission ledger's claims, as the evidence host-record"}
       ],
       "machines": [
-        {"machine_id": "gnu", "qemu": {"kernel": "kernel", "initrd": null, "disks": [{"name": "gnu-disk", "base": "gnu-image", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "graphics-payload", "base": "graphics-data", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "clips-payload", "base": "clips-data", "cluster_bytes": 65536, "bus": "virtio"}], "cpu": "max", "processors": 4, "memory_bytes": 8589934592, "firmware": "direct", "devices": [], "boot_options": ["rach2.root=ext2"], "display": "virtio-vga"}, "console": "serial", "qmp": true, "helper": false}
+        {"machine_id": "gnu", "qemu": {"kernel": "kernel", "initrd": null, "disks": [{"name": "gnu-disk", "base": "gnu-image", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "graphics-payload", "base": "graphics-data", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "clips-payload", "base": "clips-data", "cluster_bytes": 65536, "bus": "virtio"}], "cpu": "max", "processors": 4, "memory_bytes": 8589934592, "firmware": "direct", "devices": [], "boot_options": ["rach2.root=ext2", "rach2.desktop=console"], "display": "virtio-vga"}, "console": "serial", "qmp": true, "helper": false}
       ],
       "services": [],
       "assertions": [
@@ -364,7 +364,7 @@
         {"step_id": "collect", "stage": "execute", "machine": "gnu", "does": "fetch the runner's output as the evidence out.tar.gz and write the host's half of the record, its load and the admission ledger's claims, as the evidence host-record"}
       ],
       "machines": [
-        {"machine_id": "gnu", "qemu": {"kernel": "kernel", "initrd": null, "disks": [{"name": "gnu-disk", "base": "gnu-image", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "graphics-payload", "base": "graphics-data", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "clips-payload", "base": "clips-data", "cluster_bytes": 65536, "bus": "virtio"}], "cpu": "max", "processors": 4, "memory_bytes": 8589934592, "firmware": "direct", "devices": [], "boot_options": ["rach2.root=ext2"], "display": "virtio-vga"}, "console": "serial", "qmp": true, "helper": false}
+        {"machine_id": "gnu", "qemu": {"kernel": "kernel", "initrd": null, "disks": [{"name": "gnu-disk", "base": "gnu-image", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "graphics-payload", "base": "graphics-data", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "clips-payload", "base": "clips-data", "cluster_bytes": 65536, "bus": "virtio"}], "cpu": "max", "processors": 4, "memory_bytes": 8589934592, "firmware": "direct", "devices": [], "boot_options": ["rach2.root=ext2", "rach2.desktop=console"], "display": "virtio-vga"}, "console": "serial", "qmp": true, "helper": false}
       ],
       "services": [],
       "assertions": [
@@ -407,7 +407,7 @@
         {"step_id": "collect", "stage": "execute", "machine": "gnu", "does": "fetch the runner's output as the evidence out.tar.gz and write the host's half of the record, its load and the admission ledger's claims, as the evidence host-record"}
       ],
       "machines": [
-        {"machine_id": "gnu", "qemu": {"kernel": "kernel", "initrd": null, "disks": [{"name": "gnu-disk", "base": "gnu-image", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "graphics-payload", "base": "graphics-data", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "clips-payload", "base": "clips-data", "cluster_bytes": 65536, "bus": "virtio"}], "cpu": "max", "processors": 4, "memory_bytes": 8589934592, "firmware": "direct", "devices": [], "boot_options": ["rach2.root=ext2"], "display": "virtio-vga"}, "console": "serial", "qmp": true, "helper": false}
+        {"machine_id": "gnu", "qemu": {"kernel": "kernel", "initrd": null, "disks": [{"name": "gnu-disk", "base": "gnu-image", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "graphics-payload", "base": "graphics-data", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "clips-payload", "base": "clips-data", "cluster_bytes": 65536, "bus": "virtio"}], "cpu": "max", "processors": 4, "memory_bytes": 8589934592, "firmware": "direct", "devices": [], "boot_options": ["rach2.root=ext2", "rach2.desktop=console"], "display": "virtio-vga"}, "console": "serial", "qmp": true, "helper": false}
       ],
       "services": [],
       "assertions": [
@@ -450,7 +450,7 @@
         {"step_id": "collect", "stage": "execute", "machine": "gnu", "does": "fetch the runner's output as the evidence out.tar.gz and write the host's half of the record, its load and the admission ledger's claims, as the evidence host-record"}
       ],
       "machines": [
-        {"machine_id": "gnu", "qemu": {"kernel": "kernel", "initrd": null, "disks": [{"name": "gnu-disk", "base": "gnu-image", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "graphics-payload", "base": "graphics-data", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "clips-payload", "base": "clips-data", "cluster_bytes": 65536, "bus": "virtio"}], "cpu": "max", "processors": 4, "memory_bytes": 8589934592, "firmware": "direct", "devices": [], "boot_options": ["rach2.root=ext2"], "display": "virtio-vga"}, "console": "serial", "qmp": true, "helper": false}
+        {"machine_id": "gnu", "qemu": {"kernel": "kernel", "initrd": null, "disks": [{"name": "gnu-disk", "base": "gnu-image", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "graphics-payload", "base": "graphics-data", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "clips-payload", "base": "clips-data", "cluster_bytes": 65536, "bus": "virtio"}], "cpu": "max", "processors": 4, "memory_bytes": 8589934592, "firmware": "direct", "devices": [], "boot_options": ["rach2.root=ext2", "rach2.desktop=console"], "display": "virtio-vga"}, "console": "serial", "qmp": true, "helper": false}
       ],
       "services": [],
       "assertions": [
@@ -493,7 +493,7 @@
         {"step_id": "collect", "stage": "execute", "machine": "gnu", "does": "fetch the runner's output as the evidence out.tar.gz and write the host's half of the record, its load and the admission ledger's claims, as the evidence host-record"}
       ],
       "machines": [
-        {"machine_id": "gnu", "qemu": {"kernel": "kernel", "initrd": null, "disks": [{"name": "gnu-disk", "base": "gnu-image", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "graphics-payload", "base": "graphics-data", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "clips-payload", "base": "clips-data", "cluster_bytes": 65536, "bus": "virtio"}], "cpu": "max", "processors": 4, "memory_bytes": 8589934592, "firmware": "direct", "devices": [], "boot_options": ["rach2.root=ext2"], "display": "virtio-vga"}, "console": "serial", "qmp": true, "helper": false}
+        {"machine_id": "gnu", "qemu": {"kernel": "kernel", "initrd": null, "disks": [{"name": "gnu-disk", "base": "gnu-image", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "graphics-payload", "base": "graphics-data", "cluster_bytes": 65536, "bus": "virtio"}, {"name": "clips-payload", "base": "clips-data", "cluster_bytes": 65536, "bus": "virtio"}], "cpu": "max", "processors": 4, "memory_bytes": 8589934592, "firmware": "direct", "devices": [], "boot_options": ["rach2.root=ext2", "rach2.desktop=console"], "display": "virtio-vga"}, "console": "serial", "qmp": true, "helper": false}
       ],
       "services": [],
       "assertions": [

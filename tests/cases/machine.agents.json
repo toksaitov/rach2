@@ -48,7 +48,7 @@
                 "guest_forwards": [{"address": "10.0.2.100", "guest_port": 443, "port": 1, "relay": ["agent_relay"]}]
               }
             ],
-            "boot_options": ["rach2.root=ext2"]
+            "boot_options": ["rach2.root=ext2", "rach2.desktop=console"]
           },
           "console": "virtio",
           "qmp": true,
@@ -144,7 +144,7 @@
                 "guest_forwards": [{"address": "10.0.2.100", "guest_port": 443, "port": 1, "relay": ["agent_relay"]}]
               }
             ],
-            "boot_options": ["rach2.root=ext2"]
+            "boot_options": ["rach2.root=ext2", "rach2.desktop=console"]
           },
           "console": "virtio",
           "qmp": true,
@@ -240,7 +240,7 @@
                 "guest_forwards": [{"address": "10.0.2.100", "guest_port": 443, "port": 1, "relay": ["agent_relay"]}]
               }
             ],
-            "boot_options": ["rach2.root=ext2"]
+            "boot_options": ["rach2.root=ext2", "rach2.desktop=console"]
           },
           "console": "virtio",
           "qmp": true,
@@ -336,7 +336,7 @@
                 "guest_forwards": [{"address": "10.0.2.100", "guest_port": 443, "port": 1, "relay": ["agent_relay"]}]
               }
             ],
-            "boot_options": ["rach2.root=ext2"]
+            "boot_options": ["rach2.root=ext2", "rach2.desktop=console"]
           },
           "console": "virtio",
           "qmp": true,
@@ -432,7 +432,7 @@
                 "guest_forwards": [{"address": "10.0.2.100", "guest_port": 443, "port": 1, "relay": ["agent_relay"]}]
               }
             ],
-            "boot_options": ["rach2.root=ext2"]
+            "boot_options": ["rach2.root=ext2", "rach2.desktop=console"]
           },
           "console": "virtio",
           "qmp": true,
@@ -529,7 +529,7 @@
                 "guest_forwards": [{"address": "10.0.2.100", "guest_port": 443, "port": 1, "relay": ["agent_relay"]}]
               }
             ],
-            "boot_options": ["rach2.root=ext2"]
+            "boot_options": ["rach2.root=ext2", "rach2.desktop=console"]
           },
           "console": "virtio",
           "qmp": true,
@@ -625,7 +625,7 @@
                 "guest_forwards": [{"address": "10.0.2.100", "guest_port": 443, "port": 1, "relay": ["agent_relay"]}]
               }
             ],
-            "boot_options": ["rach2.root=ext2"]
+            "boot_options": ["rach2.root=ext2", "rach2.desktop=console"]
           },
           "console": "virtio",
           "qmp": true,
@@ -721,7 +721,7 @@
                 "guest_forwards": [{"address": "10.0.2.100", "guest_port": 443, "port": 1, "relay": ["agent_relay"]}]
               }
             ],
-            "boot_options": ["rach2.root=ext2"]
+            "boot_options": ["rach2.root=ext2", "rach2.desktop=console"]
           },
           "console": "virtio",
           "qmp": true,
@@ -817,7 +817,7 @@
                 "guest_forwards": [{"address": "10.0.2.100", "guest_port": 443, "port": 1, "relay": ["agent_relay"]}]
               }
             ],
-            "boot_options": ["rach2.root=ext2"]
+            "boot_options": ["rach2.root=ext2", "rach2.desktop=console"]
           },
           "console": "virtio",
           "qmp": true,
@@ -913,7 +913,7 @@
                 "guest_forwards": [{"address": "10.0.2.100", "guest_port": 443, "port": 1, "relay": ["agent_relay"]}]
               }
             ],
-            "boot_options": ["rach2.root=ext2"]
+            "boot_options": ["rach2.root=ext2", "rach2.desktop=console"]
           },
           "console": "virtio",
           "qmp": true,
@@ -1010,7 +1010,7 @@
                 "guest_forwards": [{"address": "10.0.2.100", "guest_port": 443, "port": 1, "relay": ["agent_relay"]}]
               }
             ],
-            "boot_options": ["rach2.root=ext2"]
+            "boot_options": ["rach2.root=ext2", "rach2.desktop=console"]
           },
           "console": "virtio",
           "qmp": true,
