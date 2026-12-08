@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Crysis
+Comment=Play the installed copy of Crysis
+Exec=crysis.sh run
+TryExec=crysis.sh
+Icon=applications-games
+Terminal=false
+Type=Application
+Categories=Game;ActionGame;
