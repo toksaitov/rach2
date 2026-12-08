@@ -1671,11 +1671,26 @@ static void fn_retire(struct usb_device_state *d, struct class_fn *fs, struct cl
     }
 }
 
+/** Whether the isochronous transfer `iso` is among those `ep` has out. */
+static int ep_holds(const struct class_endpoint *ep, const struct usb_iso_transfer *iso)
+{
+    int k;
+
+    for (k = 0; k < ep->out; k++) {
+        if (ep->transfer[(ep->head + k) % USB_ISO_IN_FLIGHT] == iso) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /**
  * Route the completion `c` of `d` to the function that has its endpoint
  * open: the oldest transfer of the endpoint's is the one that ended, since
- * an endpoint's transfers end in their order. Returns 0 when no function
- * has the endpoint, and the completion is someone else's.
+ * an endpoint's transfers end in their order. An isochronous report of a
+ * transfer not out, which the core reported failed itself once a stop's
+ * grace ran out, is dropped. Returns 0 when no function has the endpoint,
+ * and the completion is someone else's.
  */
 static int fn_completion(struct usb_device_state *d, const struct usb_completion *c)
 {
@@ -1684,6 +1699,9 @@ static int fn_completion(struct usb_device_state *d, const struct usb_completion
 
     if (!fs) {
         return 0;
+    }
+    if (ep->iso && !ep_holds(ep, c->iso)) {
+        return 1;
     }
     if (ep->out > 0) {
         ep->head = (ep->head + 1) % USB_ISO_IN_FLIGHT;
@@ -2177,13 +2195,13 @@ static int job_old(const struct class_fn *fs, int iface, int *dcis)
 }
 
 /** Take the turn at `d`'s controller's one command for a change of setting:
- * 1 when `d` has it, 0 while another device or command has it. */
+ * 1 when `d` has it, 0 while another device, a quiesce of `d`'s own or
+ * another command has it. A change holds the turn only from its exchange's
+ * issue to its answer, so a turn held under `d`'s entry is not the
+ * change's. */
 static int job_turn(struct usb_device_state *d)
 {
-    if (enumerating[bus_of(d)] >= 0 && enumerating[bus_of(d)] != d->index) {
-        return 0;
-    }
-    if (enumerating[bus_of(d)] != d->index && !xhci_command_free(d->hc)) {
+    if (enumerating[bus_of(d)] >= 0 || d->quiesce_stage != 0 || !xhci_command_free(d->hc)) {
         return 0;
     }
     enumerating[bus_of(d)] = d->index;
