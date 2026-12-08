@@ -105,7 +105,8 @@ struct v4l2_dev {
     void *priv;
     char name[32];
     char bus_info[32];
-    int parent; /* the sysfs directory the node sits below, or 0 */
+    int (*parent)(int key); /* finds the sysfs directory the node sits below */
+    int parent_key;
     int minor;
     int gone;
     wait_queue_t wq; /* DQBUF's and poll's sleepers */
@@ -269,7 +270,7 @@ static void kick_worker(void)
  */
 
 struct v4l2_dev *v4l2_register(const struct v4l2_dev_ops *ops, void *priv, const char *name,
-                               const char *bus_info, int parent)
+                               const char *bus_info, int (*parent)(int key), int key)
 {
     struct v4l2_dev *dev;
     uint32_t i, flags;
@@ -287,6 +288,7 @@ struct v4l2_dev *v4l2_register(const struct v4l2_dev_ops *ops, void *priv, const
     copy_text(dev->name, name, sizeof(dev->name));
     copy_text(dev->bus_info, bus_info, sizeof(dev->bus_info));
     dev->parent = parent;
+    dev->parent_key = key;
     wait_queue_init(&dev->wq);
     mutex_init(&dev->lock, "v4l2_dev");
     for (i = 0; i < V4L2_BUFFERS_MAX; i++) {
@@ -1721,7 +1723,7 @@ static int publish(struct v4l2_dev *dev)
     };
     char link[16];
     uint32_t len = 0, i;
-    int cls, parent = dev->parent, made, h;
+    int cls, parent = dev->parent ? dev->parent(dev->parent_key) : 0, made, h;
     int kind = parent > 0 ? sysfs_node_kind(parent) : 0;
 
     text_add(dev->node_name, sizeof(dev->node_name), &len, "video");

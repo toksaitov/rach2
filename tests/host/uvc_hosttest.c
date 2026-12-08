@@ -432,14 +432,14 @@ static int ndone;
 static int handed_while_gone;
 
 struct v4l2_dev *v4l2_register(const struct v4l2_dev_ops *ops, void *priv, const char *name,
-                               const char *bus_info, int parent)
+                               const char *bus_info, int (*parent)(int key), int key)
 {
     k_memset(&video, 0, sizeof(video));
     video.ops = ops;
     video.priv = priv;
     k_memcpy(video.name, name, k_strlen(name) + 1);
     k_memcpy(video.bus_info, bus_info, k_strlen(bus_info) + 1);
-    video.parent = parent;
+    video.parent = parent ? parent(key) : 0;
     return &video;
 }
 

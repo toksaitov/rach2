@@ -1070,6 +1070,18 @@ static void uvc_bus_info(struct uvc_camera *cam, const struct usb_function *f)
 static const struct v4l2_dev_ops uvc_ops;
 
 /**
+ * The sysfs directory of the VideoControl interface `key` names, the
+ * device's index shifted left by 8 and the interface's number, or 0 when
+ * /sys does not show it. kvideod's, under the big lock (`v4l2_register`).
+ */
+static int uvc_parent(int key)
+{
+    int dir = usb_sysfs_interface(key >> 8, key & 0xff);
+
+    return dir > 0 ? dir : 0;
+}
+
+/**
  * Take a camera: read its descriptors, choose its first format's default
  * frame and interval, give it a discard slot and register its video
  * device below the VideoControl interface. Pump context. Returns 0, or
@@ -1079,7 +1091,7 @@ static const struct v4l2_dev_ops uvc_ops;
 static int uvc_attach(struct usb_function *function)
 {
     struct uvc_camera *cam = (struct uvc_camera *)kzalloc(sizeof(struct uvc_camera));
-    int rc, slot, parent;
+    int rc, slot;
 
     if (!cam) {
         return -ENOMEM;
@@ -1109,8 +1121,8 @@ static int uvc_attach(struct usb_function *function)
     append_hex4(cam->name, sizeof(cam->name), function->product);
     append(cam->name, sizeof(cam->name), ")");
     uvc_bus_info(cam, function);
-    parent = usb_sysfs_interface(function->index, cam->vc_interface);
-    cam->video = v4l2_register(&uvc_ops, cam, cam->name, cam->bus_info, parent > 0 ? parent : 0);
+    cam->video = v4l2_register(&uvc_ops, cam, cam->name, cam->bus_info, uvc_parent,
+                               function->index << 8 | cam->vc_interface);
     if (!cam->video) {
         klog(KLOG_WARN, "uvc", "device %x:%x: refused: no video device", (int)function->vendor,
              (int)function->product);
