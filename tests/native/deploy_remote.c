@@ -6,8 +6,9 @@
 #include <string.h>
 
 /* Check the installed machine_identity.sh contract in the same remote
- * process immediately before its write or signal. Every substituted remote
- * value is restricted to one shell word by nd_options. */
+ * process immediately before its write or signal. A trial root runs the
+ * candidate slot's kernel, so `trialroot` checks that slot's bytes. Every
+ * substituted remote value is restricted to one shell word by nd_options. */
 int nd_identity(struct nd_deploy *d, char *prefix, size_t size)
 {
     const struct nd_config *c = &d->c;
@@ -17,9 +18,10 @@ int nd_identity(struct nd_deploy *d, char *prefix, size_t size)
         "slot=$(sed -n 's/.*rach2\\.slot=\\([a-z]*\\).*/\\1/p' /proc/cmdline); "
         "test \"$slot\" = '%s'; status=$(bootctl status); "
         "printf '%%s\\n' \"$status\" | grep -Eq '^bootctl: next_entry: (empty|absent)'; "
-        "runs=$(printf '%%s\\n' \"$status\" | awk -v s=\"$slot:\" "
+        "kslot=$slot; test \"$kslot\" != trialroot || kslot=candidate; "
+        "runs=$(printf '%%s\\n' \"$status\" | awk -v s=\"$kslot:\" "
         "'$2 == s && $3 == \"runs:\" { for (i = 4; i <= NF; i++) print $i }'); "
-        "if test -z \"$runs\"; then runs=$(printf '%%s\\n' \"$status\" | awk -v s=\"$slot:\" "
+        "if test -z \"$runs\"; then runs=$(printf '%%s\\n' \"$status\" | awk -v s=\"$kslot:\" "
         "'$2 == s && $3 == \"first\" { sub(\",\", \"\", $5); print $5 \"+\" $6 }'); fi; "
         "test -n \"$runs\"; "
         "sum=$(for r in $runs; do dd if=/dev/bootpart bs=512 skip=\"${r%%+*}\" "
