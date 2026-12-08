@@ -47,9 +47,9 @@ done
 # GNU_DEBIAN_UNFOLLOWED names packages that another layer supplies.
 UNFOLLOWED="adduser ${GNU_DEBIAN_UNFOLLOWED:-}"
 if [ "$LAYER" = desktops ]; then
-    # The GNU root provides bwrap, cpp, Perl and sed. Hunspell reads its
-    # packaged dictionary files directly, without Debian's install helpers.
-    UNFOLLOWED="$UNFOLLOWED bubblewrap cpp dictionaries-common perl sed"
+    # Reuse the root's commands, magic database and terminfo. Hunspell
+    # reads its packaged dictionaries directly, without install helpers.
+    UNFOLLOWED="$UNFOLLOWED bubblewrap cpp dictionaries-common libmagic1t64 ncurses-term perl sed"
 fi
 
 SNAPSHOT=20261108T000000Z
