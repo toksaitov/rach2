@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Xfce
+Comment=Xfce desktop on the labwc Wayland compositor
+Exec=/usr/libexec/rach2-xfce
+TryExec=/usr/libexec/rach2-xfce
+Type=Application
+DesktopNames=XFCE
