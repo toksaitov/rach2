@@ -1,4 +1,4 @@
-.Dd December 8, 2026
+.Dd December 9, 2026
 .Dt OBS 1
 .Os
 .Sh NAME
@@ -22,6 +22,9 @@ It runs in a desktop session of
 from the menu entry
 .Dq OBS Studio
 or from a terminal of the session.
+A recording goes to the home directory, named by the date and time it
+began, and a double click on it in the file manager plays it in
+.Xr mpv 1 .
 .Pp
 The x86-64 GNU root has
 .Nm
@@ -105,12 +108,9 @@ The file's picture is 1364x768, since OBS rounds the output's width down
 to a multiple of 4.
 .Sh SEE ALSO
 .Xr ffprobe 1 ,
+.Xr mpv 1 ,
 .Xr pactl 1 ,
 .Xr vainfo 1 ,
 .Xr desktop 7
 .Pp
 .Lk https://obsproject.com/kb "OBS Studio's knowledge base"
-.Sh BUGS
-In QEMU on virgl the screen source records black: the portal's backend
-never finishes agreeing on buffers with
-.Nm .
