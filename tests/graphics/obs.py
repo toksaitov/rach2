@@ -65,8 +65,13 @@ VERSION = "30.2.3"
 APP_IDS = ("com.obsproject.Studio", "obs")
 
 # The captures in a row, each half a second after the last, that must be the
-# same before the screen counts as settled.
-SETTLE_CAPTURES = 4
+# same before the screen counts as settled. Two captures are the same when at
+# most SAME_ROWS rows differ, as a panel's clock does, which Sway's bar
+# redraws every second; the menu has shown when more than MENU_ROWS rows
+# differ from the settled screen.
+SETTLE_CAPTURES = 3
+SAME_ROWS = 32
+MENU_ROWS = 64
 
 # The ids of OBS's PipeWire screen source, the newer first.
 SCREEN_KINDS = ("pipewire-screen-capture-source", "pipewire-desktop-capture-source")
@@ -385,9 +390,9 @@ def output_size(socket_name):
     return modes[-1]
 
 
-def screen_digest(socket_name):
+def screen_rows(socket_name):
     """Capture the session's first output through wlr-screencopy into shared
-    memory and give a digest of its pixels. QEMU's screendump has no surface
+    memory and give a digest of each row of its pixels. QEMU's screendump has no surface
     while virgl scans out a GL resource, so the menu's waits read the screen
     here, as the compositor composes it."""
     wl = Wayland(str(RUNTIME / socket_name))
@@ -431,11 +436,20 @@ def screen_digest(socket_name):
                     raise Failed("the compositor failed to copy the output")
                 wl.dispatch()
             with mmap.mmap(fd, size, prot=mmap.PROT_READ) as pixels:
-                return hashlib.sha256(pixels).hexdigest()
+                return [hashlib.blake2b(pixels[y * stride:(y + 1) * stride], digest_size=8).digest()
+                        for y in range(height)]
         finally:
             os.close(fd)
     finally:
         wl.close()
+
+
+def differ(a, b):
+    """Give the number of rows in which two captures differ, all of them
+    when their sizes differ."""
+    if len(a) != len(b):
+        return max(len(a), len(b))
+    return sum(x != y for x, y in zip(a, b))
 
 
 def toplevel(socket_name, pid):
@@ -818,13 +832,13 @@ class Run:
 
     def settle(self):
         """Capture the output until SETTLE_CAPTURES captures in a row, each
-        half a second after the last, are the same, and give their digest."""
+        half a second after the last, are the same, and give the last."""
         settled, same = None, 0
         while same < SETTLE_CAPTURES - 1:
             pause(0.5)
-            digest = screen_digest(self.state["wayland"])
-            same = same + 1 if digest == settled else 0
-            settled = digest
+            rows = screen_rows(self.state["wayland"])
+            same = same + 1 if settled is not None and differ(rows, settled) <= SAME_ROWS else 0
+            settled = rows
         return settled
 
     def row_menu(self):
@@ -838,7 +852,7 @@ class Run:
         before = {p["pid"] for p in procs()}
         settled = self.settle()
         say("obs: ready: menu")
-        while screen_digest(self.state["wayland"]) == settled:
+        while differ(screen_rows(self.state["wayland"]), settled) <= MENU_ROWS:
             pause(0.2)
         self.settle()
         say("obs: ready: type")
