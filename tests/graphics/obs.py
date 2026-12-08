@@ -643,19 +643,23 @@ def tone(path):
 def build_pattern():
     """Build the pattern client from the ScreenCast sources the scenario put
     in SCREENCAST, as tests/graphics/screencast/cc.sh does, and give its
-    path."""
+    path. GCC builds it: /bin/cc is TinyCC, which links only statically, and
+    the root's pkgconf does not search the multiarch directory where Debian
+    keeps wayland-client.pc."""
     out = SCREENCAST / "bin"
     out.mkdir(exist_ok=True)
     xml = "/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml"
+    env = dict(os.environ, PATH="/usr/local/bin:/usr/bin:/bin",
+               PKG_CONFIG_PATH="/usr/lib/x86_64-linux-gnu/pkgconfig:/usr/share/pkgconfig")
     flags = (subprocess.run(["pkg-config", "--cflags", "--libs", "wayland-client"],
-                            stdout=subprocess.PIPE, text=True, check=False).stdout.split())
+                            stdout=subprocess.PIPE, text=True, check=False, env=env).stdout.split())
     for line in (["wayland-scanner", "client-header", xml, str(out / "xdg-shell-client-protocol.h")],
                  ["wayland-scanner", "private-code", xml, str(out / "xdg-shell-protocol.c")],
-                 ["cc", "-std=gnu99", "-O2", "-Wall", "-Wextra", "-Werror", "-I", str(out), "-I",
+                 ["gcc", "-std=gnu99", "-O2", "-Wall", "-Wextra", "-Werror", "-I", str(out), "-I",
                   str(SCREENCAST), "-o", str(out / "pattern"), str(SCREENCAST / "pattern.c"),
                   str(out / "xdg-shell-protocol.c")] + flags):
         run = subprocess.run(line, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                             check=False)
+                             check=False, env=env)
         if run.returncode != 0:
             raise Failed("%s: status %d: %s" % (line[0], run.returncode, run.stdout.strip()[-600:]))
     for path in (SCREENCAST, out, out / "pattern"):
