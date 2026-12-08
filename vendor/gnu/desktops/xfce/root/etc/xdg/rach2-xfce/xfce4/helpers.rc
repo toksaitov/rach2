@@ -1,0 +1,4 @@
+# The preferred terminal and browser, read before Debian's helpers.rc, whose
+# helpers run x-terminal-emulator and sensible-browser, which the root lacks.
+TerminalEmulator=xfce4-terminal
+WebBrowser=firefox
