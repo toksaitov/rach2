@@ -803,11 +803,14 @@ static void on_process(void *data)
         pw_main_loop_quit(c.loop);
 }
 
-/** Stop the loop, as a failure, when the stream fails or disconnects. */
+/** Stop the loop, as a failure, when the stream fails or disconnects early. */
 static void on_state_changed(void *data, enum pw_stream_state old, enum pw_stream_state state,
                              const char *error)
 {
     (void)data;
+    /* The consumer's own disconnect, after the last frame, is no failure. */
+    if (c.frames >= c.limit)
+        return;
     if (state == PW_STREAM_STATE_ERROR ||
         (state == PW_STREAM_STATE_UNCONNECTED && old != PW_STREAM_STATE_UNCONNECTED)) {
         fprintf(stderr, "consumer: stream: %s%s%s\n", pw_stream_state_as_string(state),

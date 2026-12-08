@@ -14,9 +14,10 @@
  *   pattern: drawing WxH window|fullscreen
  *   pattern: result: steps N
  *
- * the first line once the first frame is committed, the second when it ends:
- * after FRAMES frames with -n, when the compositor closes its window, or on
- * SIGINT or SIGTERM. The status is 0 unless the client could not run.
+ * the first line once the first frame of each size is committed, so a
+ * window that the compositor resizes prints it again; the second when it
+ * ends: after FRAMES frames with -n, when the compositor closes its window,
+ * or on SIGINT or SIGTERM. The status is 0 unless the client could not run.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -56,8 +57,8 @@ static struct {
     int want_w, want_h; /* the last configure's size, 0 for ours */
     int def_w, def_h;   /* the size when the compositor leaves it */
     int configured;
-    int frame_due; /* a frame callback came and nothing drew */
-    int announced;
+    int frame_due;                /* a frame callback came and nothing drew */
+    int announced_w, announced_h; /* the size the last line printed */
     int fullscreen;
     unsigned long frames; /* frames to draw, 0 for no limit */
     unsigned long steps;  /* frames drawn */
@@ -190,11 +191,12 @@ static void draw(void)
     cb = wl_surface_frame(app.surface);
     wl_callback_add_listener(cb, &frame_listener, NULL);
     wl_surface_commit(app.surface);
-    if (!app.announced) {
+    if (app.width != app.announced_w || app.height != app.announced_h) {
         printf("pattern: drawing %dx%d %s\n", app.width, app.height,
                app.fullscreen ? "fullscreen" : "window");
         fflush(stdout);
-        app.announced = 1;
+        app.announced_w = app.width;
+        app.announced_h = app.height;
     }
 }
 

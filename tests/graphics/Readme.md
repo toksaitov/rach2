@@ -100,6 +100,10 @@ The hasvk step times two pairs of 300 and 900 vkcube frames in FIFO, as Linux's 
     sh tests/graphics/runners/games.sh -o OUT supertuxkart-i386
     sh tests/graphics/runners/games.sh -o OUT 0ad
 
+[`screencast/`](screencast/Readme.md) checks that a desktop shares its screen through the desktop portal and PipeWire: a Wayland client draws a pattern that encodes a step and advances it each frame, and a consumer of the portal's ScreenCast counts the frames PipeWire delivers, records each buffer's `spa_data.type` and reads the step from each frame, offering DMA-BUF with the modifiers the GPU's EGL lists and memory. `screencast/build.sh` builds both in the Debian guest for that guest and for Rach2's GNU root, `screencast/run.sh` runs one check inside a session, and `screencast/debian.sh` runs it in the Debian guest in Xfce on labwc and in Sway:
+
+    RACH2_QEMU_ACCEL=kvm sh tests/graphics/screencast/debian.sh OUT
+
 ## Results
 
 Each Debian run writes a record, to the file `-r` names or to standard error as `debian-ref: record:` lines, one `NAME VALUE` a line: `profile`, `firmware` (`seabios` or `ovmf`), `accelerator`, `cpu` (QEMU's processor), `cpus`, `memory_mib`, `qemu` (its version line), `image` with its SHA-512, `snapshot`, and the guest's environment as `env NAME=VALUE` lines that `graphics_env` prints. A Rach2 case's history records its accelerator, and its QEMU profile, with the display and the CPUs, is in the profile's digest ([etude's Readme](../../tools/etude/Readme.md#the-history-store)).
