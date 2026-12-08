@@ -18,6 +18,8 @@ A page is `man/manN/NAME.N`, in the directory of its section: `man1` for program
 
 [`programs.md`](programs.md) lists the programs of the musl and GNU systems with their pages, and the vendored projects with their versions and licenses. `man/programs.sh` writes it from the image manifests, `utils/programs.mk`, BusyBox's applet table, the pages and `man/aliases`, the recipes and source lists of the GNU layer, and the vendored build scripts; the licenses and the purposes of the five GNU programs that are not ports, which no file states in a form a script can read, are tables in the script. `make programs-md` builds BusyBox if it is not built and writes the file again.
 
+The Debian layers' command lists give the name, package and installed path of each command. The desktops layer's list is `vendor/gnu/desktops/commands`. The optional apps layer gives its versions and licenses in its recipes and lists its commands and those of its Debian dependencies in `vendor/gnu/apps/commands`.
+
 ### Rendering
 
 `make man` runs `man/render.sh` on each page that changed. It refuses a page that `mandoc -T lint` warns about, renders it with `mandoc -T ascii` with the operating system named as Rach2, removes the backspace overstrikes that mark bold and underline, and writes the text gzipped, under the plain name, to `build/man/catN/NAME.N`. It also writes an HTML rendering to `build/man/html/NAME.N.html` for reading off the machine. `mandoc` is a required build tool: `tools/setup/preflight.sh` refuses a build without it.
