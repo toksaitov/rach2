@@ -1,8 +1,8 @@
-# 88 desktops, 89 camera, 90 Zoom: the plan
+# 88 desktops, 89 camera, 90 Zoom, 91 OBS: the plan
 
 Drafted 2026-12-08 20:03 UTC+6 against master 54e8a97acd (worktree `build/worktrees/plan-88`), and revised at 20:20, 20:40, 21:10 and 21:40 after Codex's four reviews. The research the owner approved is [`research.md`](research.md), corrected against the tree; what the plan relies on was measured first, in a Debian 13 guest and in Rach2 in QEMU, and is recorded in [`measurements.md`](measurements.md).
 
-The three milestones form one stack on the branch `milestone/88-desktops`, released together at its end: 89's camera needs nothing of 88's code, but 90's Zoom needs both, and one branch lets a fix to a shared file land once. Each milestone's checkpoint is recorded in its own `plan.md`: this file's Checkpoint section for 88, and `dev-log/89-camera/plan.md` and `dev-log/90-zoom/plan.md`, which point here for the rest.
+The three milestones form one stack on the branch `milestone/88-desktops`, released together at its end: 89's camera needs nothing of 88's code, but 90's Zoom needs both, and one branch lets a fix to a shared file land once. Each milestone's checkpoint is recorded in its own `plan.md`: this file's Checkpoint section for 88, and `dev-log/89-camera/plan.md` and `dev-log/90-zoom/plan.md`, which point here for the rest. A fourth milestone, 91 OBS, joined the stack on 2026-12-08 by the owner's order: OBS Studio recording the screen, with H.264 encoded on the Lenovo's GPU. Its plan, measurements and checkpoint are in [`../91-obs/plan.md`](../91-obs/plan.md); it changes none of 88's, 89's or 90's tasks, and adds its own after them on the board.
 
 ## Goal
 
@@ -467,10 +467,11 @@ Each runs once every task of its milestone is closed, at the branch's head, with
 * 88, in this file's Checkpoint section below: `ARCH=x86_64 tests/run desktops` in QEMU on WSL, with `RACH2_CASES` naming `machine.desktops.xfce`, `machine.desktops.sway` and `machine.desktops.switch`, and a trial boot on the Lenovo with Xfce on i915, since 88 changes what the Lenovo's screen runs.
 * 89, in `dev-log/89-camera/plan.md`: `ARCH=x86_64 tests/run camera` in QEMU on WSL with `RACH2_CASES` naming `machine.camera.usb` and `machine.camera.unplug`, and a trial boot on the Lenovo with the EasyCamera's 300 frames, since 89 touches its USB controller.
 * 90, in `dev-log/90-zoom/plan.md`: `ARCH=x86_64 tests/run zoom` in QEMU on WSL with `RACH2_CASES` naming `machine.zoom.start`, the case of the Done's Zoom rows.
+* 91, in `dev-log/91-obs/plan.md`: `ARCH=x86_64 tests/run obs` with `RACH2_CASES=machine.obs.xfce`, and a trial boot on the Lenovo with its `obs` native case.
 
 ## The release
 
-At the stack's end, the release's runs as `AGENTS.md` says, with `GNU_APPS=all`, the Lenovo's install and its native cases, 90-4's among them, and `desktops`, `camera` and `zoom` among the suites: `sh tools/flow/release.sh -f "$detail" -c 88 -c 89 90 "$sha"`.
+At the stack's end, the release's runs as `AGENTS.md` says, with `GNU_APPS=all`, the Lenovo's install and its native cases, 90-4's among them, and `desktops`, `camera`, `zoom` and `obs` among the suites: `sh tools/flow/release.sh -f "$detail" -c 88 -c 89 -c 90 91 "$sha"`, 91 being the stack's last milestone.
 
 ## The list for later
 
