@@ -1,0 +1,25 @@
+#!/bin/bash
+# The kiosk desktop's launcher: Weston's kiosk-shell on the display the
+# supervisor chose, with the kiosk's own configuration, so that Debian's
+# plain weston session reads none of it.
+#
+#   rach2-weston
+#
+# RACH2_DISPLAY_BACKEND, RACH2_DISPLAY_CARD and RACH2_DISPLAY_RENDERER
+# become Weston's --backend, --drm-device and --renderer; RACH2_WESTON_ARGS,
+# the arguments root gave with desktopctl weston-args, separated by blanks,
+# follow them.
+set -eu
+backend=${RACH2_DISPLAY_BACKEND:-headless} renderer=${RACH2_DISPLAY_RENDERER:-pixman}
+args=(--backend="$backend" --renderer="$renderer" --socket=wayland-0
+    --config=/etc/rach2/weston-kiosk.ini)
+if [ "$backend" = drm ] && [ -n "${RACH2_DISPLAY_CARD:-}" ]; then
+    args+=(--drm-device="${RACH2_DISPLAY_CARD#/dev/dri/}")
+fi
+extra=()
+read -r -a extra <<< "${RACH2_WESTON_ARGS:-}"
+# The kiosk names its socket, so the bus learns it before Weston starts and
+# before any portal does.
+dbus-update-activation-environment WAYLAND_DISPLAY=wayland-0 XDG_CURRENT_DESKTOP ||
+    echo "rach2-weston: the session bus did not take WAYLAND_DISPLAY" >&2
+exec weston "${args[@]}" "${extra[@]}"
