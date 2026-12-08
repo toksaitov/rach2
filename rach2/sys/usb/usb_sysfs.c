@@ -53,9 +53,11 @@ enum {
     IF_ATTRS
 };
 
-/* An interface published here: its directory, its link in
- * /sys/bus/usb/devices and its driver's link back to it, each 0 for none. */
+/* An interface published here: its name, B-P:C.I, its directory, its link
+ * in /sys/bus/usb/devices and its driver's link back to it, each 0 for
+ * none. */
 struct iface_entry {
+    char name[SYSFS_NAME_MAX];
     int dir, bus_link, back_link;
 };
 
@@ -79,6 +81,10 @@ struct usb_entry {
 };
 
 static struct usb_entry *entries[USB_MAX_DEVICES];
+
+/* The generation of the device each entry shows, its interfaces made; 0
+ * for none. The pump reads it (`usb_sysfs_published`). */
+static volatile uint32_t published[USB_MAX_DEVICES];
 
 /* The count of the pump's notes, which kinputd compares. */
 static uint32_t change_count;
@@ -354,11 +360,16 @@ static void vars_fill(struct usb_entry *u)
     u->vars_len = e.len < sizeof(u->vars) ? e.len : sizeof(u->vars);
 }
 
-/** Withdraw interface `k` of `u`: its remove uevent, then its entries. */
+/** Withdraw interface `k` of `u`: its unbind uevent when a driver was
+ * bound, then its remove, as Linux's device_del sends them, then its
+ * entries. */
 static void iface_withdraw(struct usb_entry *u, int k)
 {
     struct iface_entry *f = &u->iface[k];
 
+    if (f->dir > 0 && u->dev.interface[k].driver) {
+        sysfs_uevent(f->dir, "unbind", NULL);
+    }
     if (f->dir > 0) {
         sysfs_uevent(f->dir, "remove", NULL);
     }
@@ -369,10 +380,34 @@ static void iface_withdraw(struct usb_entry *u, int k)
 }
 
 /**
+ * Show interface `k` of `u` bound to its driver: a `driver` link to the
+ * driver's directory, and the driver's link back to the interface. 0, or
+ * -errno with neither made.
+ */
+static int iface_bind(struct usb_entry *u, int k)
+{
+    struct iface_entry *f = &u->iface[k];
+    int drv = driver_dir(u->dev.interface[k].driver);
+    int rc = sysfs_add_link(f->dir, "driver", drv);
+
+    if (rc < 0) {
+        return rc;
+    }
+    rc = sysfs_add_link(drv, f->name, f->dir);
+    if (rc < 0) {
+        sysfs_remove(sysfs_node_child(f->dir, "driver", 6));
+        return rc;
+    }
+    f->back_link = rc;
+    return 0;
+}
+
+/**
  * Publish interface `k` of `u`, B-P:C.I below the device's directory, with
  * its attributes, uevent and links: `subsystem`, its link in
- * /sys/bus/usb/devices, `driver` and the driver's link back, and its add
- * uevent. A HID interface that runs is `evdev_sysfs.c`'s.
+ * /sys/bus/usb/devices, and `driver` and the driver's link back when one
+ * is bound; then its add uevent. A HID interface that runs is
+ * `evdev_sysfs.c`'s.
  */
 static void iface_publish(struct usb_entry *u, int k)
 {
@@ -381,7 +416,6 @@ static void iface_publish(struct usb_entry *u, int k)
                                                  "bInterfaceProtocol", "modalias"};
     const struct usb_sys_interface *in = &u->dev.interface[k];
     struct iface_entry *f = &u->iface[k];
-    char name[SYSFS_NAME_MAX];
     struct sysfs_attr attr;
     struct emit e;
     int a, h, rc = 0;
@@ -389,16 +423,16 @@ static void iface_publish(struct usb_entry *u, int k)
     if (in->hid) {
         return;
     }
-    emit_init(&e, name, sizeof(name) - 1);
+    emit_init(&e, f->name, sizeof(f->name) - 1);
     emit_str(&e, u->name);
     emit_str(&e, ":");
     emit_num(&e, (uint32_t)u->dev.row.config & 0xFFu, 10, 1);
     emit_str(&e, ".");
     emit_num(&e, (uint32_t)in->number & 0xFFu, 10, 1);
-    name[e.len < sizeof(name) - 1 ? e.len : sizeof(name) - 1] = '\0';
-    h = sysfs_add_dir(u->anchor, name);
+    f->name[e.len < sizeof(f->name) - 1 ? e.len : sizeof(f->name) - 1] = '\0';
+    h = sysfs_add_dir(u->anchor, f->name);
     if (h <= 0) {
-        klog(KLOG_WARN, "usb", "sysfs: %s: refused: error %d", name, h);
+        klog(KLOG_WARN, "usb", "sysfs: %s: refused: error %d", f->name, h);
         return;
     }
     f->dir = h;
@@ -416,24 +450,43 @@ static void iface_publish(struct usb_entry *u, int k)
         rc = sysfs_add_link(h, "subsystem", sysfs_anchor(SYSFS_BUS_USB, 0));
     }
     if (rc >= 0 && in->driver) {
-        int drv = driver_dir(in->driver);
-
-        rc = sysfs_add_link(h, "driver", drv);
-        if (rc >= 0) {
-            rc = sysfs_add_link(drv, name, h);
-            f->back_link = rc > 0 ? rc : 0;
-        }
+        rc = iface_bind(u, k);
     }
     if (rc < 0) {
-        klog(KLOG_WARN, "usb", "sysfs: %s: refused: error %d", name, (int)rc);
-        sysfs_remove(f->back_link);
+        klog(KLOG_WARN, "usb", "sysfs: %s: refused: error %d", f->name, (int)rc);
         sysfs_remove(f->dir);
         k_memset(f, 0, sizeof(*f));
         return;
     }
-    h = sysfs_add_link(sysfs_anchor(SYSFS_USB_LINKS, 0), name, f->dir);
+    h = sysfs_add_link(sysfs_anchor(SYSFS_USB_LINKS, 0), f->name, f->dir);
     f->bus_link = h > 0 ? h : 0;
     sysfs_uevent(f->dir, "add", NULL);
+}
+
+/**
+ * Show the drivers the class drivers' attach bound to the interfaces of
+ * `u` since it was published, as `now` reads the device: each interface's
+ * links, then its bind uevent, which carries DRIVER, as Linux's
+ * driver_bound sends it.
+ */
+static void device_rebind(struct usb_entry *u, const struct usb_sys_device *now)
+{
+    int k;
+
+    for (k = 0; k < u->dev.interfaces && k < now->interfaces; k++) {
+        struct usb_sys_interface *in = &u->dev.interface[k];
+
+        if (in->driver || !now->interface[k].driver || u->iface[k].dir <= 0 ||
+            now->interface[k].number != in->number) {
+            continue;
+        }
+        in->driver = now->interface[k].driver;
+        if (iface_bind(u, k) == 0) {
+            sysfs_uevent(u->iface[k].dir, "bind", NULL);
+        } else {
+            in->driver = 0;
+        }
+    }
 }
 
 /** Withdraw the device of `entries[index]`: its interfaces' removes and
@@ -444,6 +497,7 @@ static void device_withdraw(int index)
     struct usb_entry *u = entries[index];
     int k;
 
+    published[index] = 0;
     for (k = 0; k < u->dev.interfaces; k++) {
         iface_withdraw(u, k);
     }
@@ -524,6 +578,7 @@ static void device_publish(int index, const struct usb_sys_device *dev)
     for (k = 0; k < u->dev.interfaces; k++) {
         iface_publish(u, k);
     }
+    published[index] = u->dev.generation;
 }
 
 void usb_sysfs_device_add(int index)
@@ -561,6 +616,8 @@ void usb_sysfs_sync(void)
         running = usb_core_sys_device(i, dev) == 0;
         if (entries[i] && (!running || dev->generation != entries[i]->dev.generation)) {
             device_withdraw(i);
+        } else if (entries[i]) {
+            device_rebind(entries[i], dev);
         }
     }
     for (i = 0; i < USB_MAX_DEVICES; i++) {
@@ -571,15 +628,20 @@ void usb_sysfs_sync(void)
     kfree(dev);
 }
 
+int usb_sysfs_published(int index, uint32_t generation)
+{
+    return index >= 0 && index < USB_MAX_DEVICES && generation != 0 &&
+           published[index] == generation;
+}
+
 int usb_sysfs_interface(int index, int ifnum)
 {
     const struct usb_entry *u;
     int k;
 
-    if (index < 0 || index >= USB_MAX_DEVICES) {
+    if (!usb_sysfs_published(index, usb_core_generation(index))) {
         return -ENOENT;
     }
-    usb_sysfs_sync();
     u = entries[index];
     for (k = 0; u && k < u->dev.interfaces; k++) {
         if (u->dev.interface[k].number == ifnum) {

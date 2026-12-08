@@ -551,6 +551,12 @@ or
 .Ql INTERFACE ,
 its class, subclass and protocol in decimal, and
 .Ql MODALIAS .
+Its add uevent comes before a class driver is bound to it and a
+.Ql bind
+uevent after, as Linux probes a driver once the interface is added;
+an
+.Ql unbind
+uevent comes before its remove.
 .It Pa /sys/bus/usb/drivers/NAME
 The driver
 .Ql NAME ,
