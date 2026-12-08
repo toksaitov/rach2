@@ -471,7 +471,7 @@ Each runs once every task of its milestone is closed, at the branch's head, with
 
 ## The release
 
-At the stack's end, the release's runs as `AGENTS.md` says, with `GNU_APPS=all`, the Lenovo's install and its native cases, 90-4's among them, and `desktops`, `camera`, `zoom` and `obs` among the suites: `sh tools/flow/release.sh -f "$detail" -c 88 -c 89 -c 90 91 "$sha"`, 91 being the stack's last milestone.
+At the stack's end, the release's runs as `AGENTS.md` says, with `GNU_APPS=all`, the Lenovo's install and its native cases, 90-4's among them, and `desktops`, `camera`, `zoom` and `obs` among the suites: `sh tools/flow/release.sh -f "$detail" -c 25 -c 26 -c 27 28 "$sha"`, whose numbers are GitHub's for the milestones 88, 89, 90 and 91, which `release.sh` reads as `/milestones/N`, 28, milestone 91, being the stack's last; the preparation and a retry use the same numbers.
 
 ## The list for later
 
