@@ -63,6 +63,8 @@ if [ "$RACH2_ARCH" = x86_64 ]; then
     done
     install -m 0755 "$DIR/games/rach2-game.sh" "$TREE/usr/bin/rach2-game"
     install -m 0755 "$DIR/games/crysis.sh" "$TREE/usr/bin/crysis.sh"
+    install -D -m 0644 "$DIR/games/applications/crysis.desktop" \
+        "$TREE/usr/share/applications/crysis.desktop"
     mkdir -p "$TREE/usr/share/rach2/crysis"
     install -m 0644 "$DIR/games/game.sha256" "$DIR/games/crysis-installers.sha256" \
         "$TREE/usr/share/rach2/crysis/"

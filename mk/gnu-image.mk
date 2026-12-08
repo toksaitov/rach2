@@ -86,6 +86,7 @@ GNU_IMAGE_DEPS = mk/gnu-image.mk $(GNU_I386_OPTION) $(GNU_DESKTOP_OPTION) $(GNU_
                  tools/image/mkext2.sh vendor/gnu/install_root.sh vendor/gnu/fetch.sh \
                  $(wildcard vendor/gnu/desktop/*) $(wildcard vendor/gnu/games/*.sh) \
                  $(wildcard vendor/gnu/games/*.sha256) $(GNU_GAMES_REPLAYS) vendor/gnu/kvm/install_kvm.sh \
+                 $(wildcard vendor/gnu/games/applications/*.desktop) \
                  tests/system/fakeapi/native/wsclient.c tests/cases/host/products.mk bed/vtestrelay.c \
                  bed/ivshmemd.c rach2/sys/virtio/vgpushm.h \
                  vendor/gnu/sources-extra.txt $(GNU_IMAGE_STAMPS) $(IMAGE_TOOLS) $(MAN_ALL)

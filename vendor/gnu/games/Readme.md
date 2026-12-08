@@ -10,6 +10,8 @@ The games layer adds to the GNU root what games need beyond the desktop: innoext
 
 On x86-64, `supertuxkart` starts SuperTuxKart 1.4, a kart racer, and `0ad` starts 0 A.D. 0.27.0, a real-time strategy game, whose engine is `pyrogenesis`. Both are in `/usr/games`, as Debian puts them, which `/etc/profile.d/games.sh` adds to the path of every login shell, after the rest. Each keeps its settings, saves and caches under the user's `~/.config`, `~/.local/share` and `~/.cache`. Debian's pages are `man supertuxkart` and `man 0ad`.
 
+The desktop's Games menu has Debian's entries for the native games. Its Crysis entry runs `crysis.sh run` and uses the game installed under `/data/crysis`.
+
 The x86-64 root's i386 layer adds the i386 SuperTuxKart, Debian's `supertuxkart:i386` of the same version, as `/usr/games/supertuxkart.i386-linux-gnu`, the name `mesa-utils-bin` gives its i386 programs, since dpkg keeps one architecture's `/usr/games/supertuxkart`. It reads the same data, `supertuxkart-data`, which has no architecture, and draws through the i386 Mesa; it plays the same benchmark race, and `man supertuxkart.i386-linux-gnu` is the same page. A root made with `GNU_I386=0` has no such game.
 
 [`replays/`](replays) holds the fixed replays, installed at `/usr/share/games/rach2/replays`, which [`tests/graphics/runners/games.sh`](../../../tests/graphics/runners/games.sh) plays to measure each game's frame times, in QEMU and on the Lenovo. They are the replays of Linux's reference runs on the Lenovo, [`tools/lenovo/debian-ref/games.sh`](../../../tools/lenovo/debian-ref/games.sh), whose `mac.sh push` sends this directory, so that Rach2's numbers and Linux's are of the same play:
