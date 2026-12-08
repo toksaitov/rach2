@@ -218,7 +218,8 @@ struct etude_qemu_profile {
     const char *display;                       /* NULL, or the display profile:
                                                   "none", "std-vga",
                                                   "virtio-vga", "virtio-gpu",
-                                                  "virgl" or "venus"; a profile
+                                                  "virgl", "virgl-llvmpipe" or
+                                                  "venus"; a profile
                                                   with one is a graphics boot,
                                                   which takes the host's
                                                   processor under KVM */
@@ -325,7 +326,7 @@ struct etude_qemu_line {
  *         or beside a boot option that names a console; ENOENT for a
  *         firmware the site lacks, E2BIG when `out` is too small; ENOTSUP for
  *         a lazy boundary profile the site has not enabled, and on Windows
- *         for the `virgl` and `venus` displays.
+ *         for the `virgl`, `virgl-llvmpipe` and `venus` displays.
  */
 int etude_qemu_argv(const struct etude_qemu_profile *p, const struct etude_qemu_site *s,
                     const char *console, const char *qmp, const char *audio,
@@ -354,8 +355,9 @@ enum etude_console etude_qemu_console_default(const char *kernel, enum etude_fir
  * card's input and writes its output nowhere. Under the `virgl` display it
  * sets GALLIUM_DRIVER=d3d12 and MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA in
  * place of the caller's, which put QEMU's GL on the testing PC's GPU; under
+ * `virgl-llvmpipe`, GALLIUM_DRIVER=llvmpipe, which puts it on llvmpipe; under
  * `venus`, GALLIUM_DRIVER=llvmpipe, VK_DRIVER_FILES naming lavapipe and
- * LD_PRELOAD naming libm, for Venus over the host's lavapipe. Under either,
+ * LD_PRELOAD naming libm, for Venus over the host's lavapipe. Under each,
  * when `envp` names the tree in ETUDE_TREE and sets no MESA_SHADER_CACHE_DIR,
  * it sets MESA_SHADER_CACHE_DIR to the tree's `build/cache/mesa-host`, where
  * Mesa keeps the shaders of QEMU's GL and of Venus's render server between

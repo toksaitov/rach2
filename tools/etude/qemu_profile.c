@@ -63,6 +63,14 @@ static const char *const virgl_env[] = {
     NULL,
 };
 
+/* The environment that puts QEMU's GL on llvmpipe under virgl, for a guest
+ * program that stops QEMU on the GPU's d3d12 driver: OBS Studio does, in
+ * Rach2's guest and in Debian's (dev-log/91-obs/91-4.md). */
+static const char *const virgl_llvmpipe_env[] = {
+    "GALLIUM_DRIVER=llvmpipe",
+    NULL,
+};
+
 /* The environment of Venus over the host's lavapipe, with QEMU's GL on
  * llvmpipe, since Venus's frames are black through d3d12. llvmpipe's
  * compiled shaders in virglrenderer's render server, which inherits it, look
@@ -97,6 +105,7 @@ static const struct display displays[] = {
     {"virtio-vga", "virtio-vga", "", NULL, 0},
     {"virtio-gpu", "virtio-gpu-pci", "", NULL, 0},
     {"virgl", "virtio-vga-gl", "", virgl_env, 0},
+    {"virgl-llvmpipe", "virtio-vga-gl", "", virgl_llvmpipe_env, 0},
     {"venus", "virtio-vga-gl", ",venus=on,blob=on,hostmem=4G", venus_env, 1},
     {NULL, NULL, NULL, NULL, 0},
 };

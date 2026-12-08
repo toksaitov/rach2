@@ -131,7 +131,7 @@
         "smbios_vendor": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[ -~]+$"},
         "acpi_table": {"$ref": "#/$defs/name"},
         "emulator": {"$ref": "#/$defs/name"},
-        "display": {"enum": ["none", "std-vga", "virtio-vga", "virtio-gpu", "virgl", "venus"]}
+        "display": {"enum": ["none", "std-vga", "virtio-vga", "virtio-gpu", "virgl", "virgl-llvmpipe", "venus"]}
       }
     },
     "qemu_id": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,31}$"},
