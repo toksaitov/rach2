@@ -488,4 +488,6 @@ At the stack's end, the release's runs as `AGENTS.md` says, with `GNU_APPS=all`,
 
 ## Checkpoint
 
-Not yet run.
+The QEMU half passed at 366b5c9022, on 9 December from 03:00 (UTC+6): `RACH2_QEMU_ACCEL=kvm ARCH=x86_64 RACH2_CASES="machine.desktops.xfce machine.desktops.sway machine.desktops.switch" tests/run desktops` on WSL. Xfce and Sway passed session, draw, menu, screencast, bus, sigusr2 and logout; the switch passed session, switch, requests, stopped, enable, booted and default; `run: result: all 1 suites passed`.
+
+The Lenovo half, Xfce on i915 on a trial boot, runs first in the user test's Lenovo boot (#5956).
