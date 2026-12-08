@@ -62,9 +62,16 @@ which reads the count in decimal and ENODEV once the camera has gone.
 .Pp
 The controls are those of brightness, contrast, saturation and gain,
 white balance temperature and its automatic mode, from the processing
-unit, and the auto exposure mode, a menu, and the absolute exposure time,
-in units of 100 microseconds, from the camera terminal, each where the
-camera's descriptors list it and its GET_INFO answers.
+unit, and the auto exposure mode, a menu, the absolute exposure time,
+in units of 100 microseconds, and the auto exposure priority, from the
+camera terminal, each where the camera's descriptors list it and its
+GET_INFO answers.
+The priority is the boolean
+.Ql exposure_dynamic_framerate :
+1 lets the camera lengthen its exposure in dim light and lower its frame
+rate, 0 holds the committed rate.
+UVC makes it answer no range or default, so it is read with neither and
+its default is 0, as Linux reports it.
 A value set is clamped to the control's range and rounded to its step.
 .Pp
 When the camera is unplugged, its video device goes: a call waiting on

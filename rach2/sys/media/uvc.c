@@ -69,7 +69,8 @@ struct uvc_format {
 };
 
 /** How a V4L2 control is a UVC control: its unit, its selector, its bit in
- * the unit's bmControls, its size in bytes and how its value reads. */
+ * the unit's bmControls, its size in bytes, how its value reads and whether
+ * the camera answers its GET_MIN, GET_MAX, GET_RES and GET_DEF. */
 struct uvc_mapping {
     uint32_t id;
     const char *name;
@@ -79,27 +80,30 @@ struct uvc_mapping {
     uint8_t bit;
     uint8_t size;
     uint8_t is_signed;
+    uint8_t ranges; /* 0: UVC makes only GET_CUR, GET_INFO and SET_CUR mandatory */
 };
 
 /* The controls, in the order of their ids, which is the order
  * `V4L2_CTRL_FLAG_NEXT_CTRL` walks; the names are Linux's. */
 static const struct uvc_mapping uvc_mappings[] = {
     {V4L2_CID_BRIGHTNESS, "Brightness", V4L2_CTRL_TYPE_INTEGER, UVC_UNIT_PROCESSING,
-     UVC_PU_BRIGHTNESS_CONTROL, 0, 2, 1},
+     UVC_PU_BRIGHTNESS_CONTROL, 0, 2, 1, 1},
     {V4L2_CID_CONTRAST, "Contrast", V4L2_CTRL_TYPE_INTEGER, UVC_UNIT_PROCESSING,
-     UVC_PU_CONTRAST_CONTROL, 1, 2, 0},
+     UVC_PU_CONTRAST_CONTROL, 1, 2, 0, 1},
     {V4L2_CID_SATURATION, "Saturation", V4L2_CTRL_TYPE_INTEGER, UVC_UNIT_PROCESSING,
-     UVC_PU_SATURATION_CONTROL, 3, 2, 0},
+     UVC_PU_SATURATION_CONTROL, 3, 2, 0, 1},
     {V4L2_CID_AUTO_WHITE_BALANCE, "White Balance, Automatic", V4L2_CTRL_TYPE_BOOLEAN,
-     UVC_UNIT_PROCESSING, UVC_PU_WHITE_BALANCE_TEMPERATURE_AUTO_CONTROL, 12, 1, 0},
+     UVC_UNIT_PROCESSING, UVC_PU_WHITE_BALANCE_TEMPERATURE_AUTO_CONTROL, 12, 1, 0, 1},
     {V4L2_CID_GAIN, "Gain", V4L2_CTRL_TYPE_INTEGER, UVC_UNIT_PROCESSING, UVC_PU_GAIN_CONTROL, 9, 2,
-     0},
+     0, 1},
     {V4L2_CID_WHITE_BALANCE_TEMPERATURE, "White Balance Temperature", V4L2_CTRL_TYPE_INTEGER,
-     UVC_UNIT_PROCESSING, UVC_PU_WHITE_BALANCE_TEMPERATURE_CONTROL, 6, 2, 0},
+     UVC_UNIT_PROCESSING, UVC_PU_WHITE_BALANCE_TEMPERATURE_CONTROL, 6, 2, 0, 1},
     {V4L2_CID_EXPOSURE_AUTO, "Auto Exposure", V4L2_CTRL_TYPE_MENU, UVC_UNIT_CAMERA,
-     UVC_CT_AE_MODE_CONTROL, 1, 1, 0},
+     UVC_CT_AE_MODE_CONTROL, 1, 1, 0, 1},
     {V4L2_CID_EXPOSURE_ABSOLUTE, "Exposure Time, Absolute", V4L2_CTRL_TYPE_INTEGER, UVC_UNIT_CAMERA,
-     UVC_CT_EXPOSURE_TIME_ABSOLUTE_CONTROL, 3, 4, 0},
+     UVC_CT_EXPOSURE_TIME_ABSOLUTE_CONTROL, 3, 4, 0, 1},
+    {V4L2_CID_EXPOSURE_AUTO_PRIORITY, "Exposure, Dynamic Framerate", V4L2_CTRL_TYPE_BOOLEAN,
+     UVC_UNIT_CAMERA, UVC_CT_AE_PRIORITY_CONTROL, 2, 1, 0, 0},
 };
 
 #define UVC_CONTROLS ((int)(sizeof(uvc_mappings) / sizeof(uvc_mappings[0])))
@@ -1931,10 +1935,11 @@ static int control_query(struct uvc_camera *cam, int i, uint8_t request, uint8_t
 
 /**
  * Read the control of mapping `i`'s ranges from the camera, once: its
- * GET_INFO, and, when it answers GET, its minimum, maximum, resolution
- * and default. A camera that answers none of these for it has not the
- * control, as Linux drops a control whose GET_INFO fails. Returns 0 or
- * -errno.
+ * GET_INFO, and, when it answers GET and the mapping has ranges, its
+ * minimum, maximum, resolution and default. A camera that answers none of
+ * these for it has not the control, as Linux drops a control whose
+ * GET_INFO fails. A control without ranges is a boolean whose default is
+ * 0, as Linux reports Auto-Exposure Priority. Returns 0 or -errno.
  */
 static int control_load(struct uvc_camera *cam, int i)
 {
@@ -1956,7 +1961,7 @@ static int control_load(struct uvc_camera *cam, int i)
     if (rc >= 0) {
         c->info = data[0];
     }
-    for (k = 0; k < 4 && rc >= 0 && (c->info & UVC_INFO_GET); k++) {
+    for (k = 0; k < 4 && rc >= 0 && m->ranges && (c->info & UVC_INFO_GET); k++) {
         k_memset(data, 0, sizeof(data));
         rc = control_query(cam, i, requests[k], data);
         if (rc >= 0) {

@@ -57,7 +57,7 @@ Each transfer that completes is read in the pump and given back to the controlle
 
 `VIDIOC_STREAMOFF` puts the interface back on setting zero, which cancels the transfers in flight; a bulk camera is also sent `CLEAR_FEATURE(ENDPOINT_HALT)` on its endpoint. Each stream gives its transfers a generation of their own, so a transfer of the last stream that comes back late is told from the new one's, and a new stream waits (`EBUSY`) until the old one's transfers have come back.
 
-A control's range is read from the camera at its first use: `GET_INFO`, then the minimum, maximum, resolution and default. A control that does not answer is not offered, as Linux drops one whose `GET_INFO` fails. Each `VIDIOC_G_CTRL` and `VIDIOC_S_CTRL` is one request to the camera.
+A control's range is read from the camera at its first use: `GET_INFO`, then the minimum, maximum, resolution and default, except for Auto-Exposure Priority, which UVC makes answer only `GET_CUR`, `GET_INFO` and `SET_CUR`, and which is a boolean whose default is 0, as Linux reports it. A control that does not answer is not offered, as Linux drops one whose `GET_INFO` fails. Each `VIDIOC_G_CTRL` and `VIDIOC_S_CTRL` is one request to the camera.
 
 The camera's record is shared by the pump and the V4L2 calls, which touch what the pump touches with interrupts off. It is counted by the USB function and by each V4L2 call under way, since a call may wake from a control request after the camera has gone. On removal the USB core calls `gone`, which calls `v4l2_disconnect`, and after the last transfer has come back `detach`, which frees the transfers and calls `v4l2_put`. A call that was asleep on the camera returns `ENODEV`.
 
