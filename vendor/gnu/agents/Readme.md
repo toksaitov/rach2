@@ -63,6 +63,8 @@ fd is the author's static musl build, ShellCheck a static Linux build, and Git L
 
 `fetch_agents.sh -f NAME FILE` fetches and checks the one download `FILE` of the package `NAME` in the same way, prints its path and stages nothing. It runs on any host, whatever `RACH2_ARCH` says. The `codex-exec` row takes Codex's package through it, since on a Mac the layer builds in etude's tooling machine, which keeps its downloads on the layer's build disk, and the host's tree has none.
 
+`fetch_agents.sh -l apps` does the same for the recipes of the [apps layer](../apps/Readme.md), `../apps/packages/NAME.sh`, which have this layer's format: their downloads go to `../downloads/apps/NAME/` and their stages to `apps/NAME/` ([`mk/gnu-desktops.mk`](../../../mk/gnu-desktops.mk)).
+
 ### Installing
 
 [`install_root.sh`](../install_root.sh) copies each stage that `GNU_AGENTS` names into the root after the Chromium packages, and refuses a file the root already has, as it does for every part of the layer. Its later steps give each program of `/usr/bin` its name in `/bin`.
