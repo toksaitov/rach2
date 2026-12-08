@@ -79,15 +79,23 @@ $(GNU_OUT)/apps/%.stamp: vendor/gnu/apps/packages/%.sh $(GNU_APPS_PACKAGE_SOURCE
 	@$(STEP) -r $(GNU_OUT) -n gnu-apps-$* -t $@ $(STEP_INPUTS) -o apps/$* \
 	    -- sh -c 'RACH2_ARCH=$(ARCH) RACH2_GNU_OUT="$$ETUDE_STEP_ROOT" ./vendor/gnu/agents/fetch_agents.sh -l apps $*'
 
+# The packages both closures leave out, since the root has what each gives:
+# the C library's and the kernel's headers, which a -dev package may ask for,
+# from the toolchain's sysroot; sed, bwrap, cpp and Perl, which the portal's
+# and Xfce's packages ask for, as ports; libmagic with its database, which
+# Ristretto asks for, as the port of file; and the terminfo database, Foot's
+# entries among them, as the port of ncurses. dictionaries-common is only the
+# helpers of Debian's maintainer scripts, which the image's build does not
+# run; Hunspell reads its dictionaries without them.
+GNU_DESKTOPS_UNFOLLOWED = libc6-dev linux-libc-dev sed bubblewrap cpp perl \
+                          libmagic1t64 ncurses-term dictionaries-common
+
 # $(call GNU_DESKTOPS_STEP,LAYER,LISTS): the closure step of LAYER over LISTS,
-# from the desktop closure's snapshot, as the video layer's. The C library's
-# and the kernel's headers, which a -dev package may ask for, are the root's
-# own, from the toolchain's sysroot, and sed and bubblewrap, which the
-# portal's packages ask for, are ports of the root.
+# from the desktop closure's snapshot, as the video layer's.
 GNU_DESKTOPS_STEP = $(GNU_ASSET_STEP) -n gnu-$(1) -t $@ $(STEP_INPUTS) \
     -o debian/$(1) -o work/debian/$(1)/files -o work/debian/$(1)/closure.txt \
     -- sh -c 'RACH2_ARCH=$(ARCH) RACH2_GNU_OUT="$$ETUDE_STEP_ROOT" \
-        GNU_DEBIAN_LISTS="$(2)" GNU_DEBIAN_UNFOLLOWED="libc6-dev linux-libc-dev sed bubblewrap" \
+        GNU_DEBIAN_LISTS="$(2)" GNU_DEBIAN_UNFOLLOWED="$(GNU_DESKTOPS_UNFOLLOWED)" \
         ./vendor/gnu/debian/fetch_debs.sh $(1)'
 
 $(GNU_DESKTOPS_STAMP): $(GNU_DESKTOPS_SOURCES) | $(SHA256TOOL) $(ETUDE)
