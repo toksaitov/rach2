@@ -180,7 +180,7 @@ games-umu|qemu,mke2fs|full||8192|x86_64
 save-update|qemu,mke2fs|full||8192|x86_64
 desktop|qemu,python3|full|desktop-test*|4096|
 desktops|qemu,python3|full||4096|x86_64
-camera|qemu|full||4096|x86_64
+camera|qemu,python3|full||4096|x86_64
 zoom|qemu,python3|full||8192|x86_64
 vgpu|qemu|full||256
 browser|qemu|full|browser-test*|8192|x86_64

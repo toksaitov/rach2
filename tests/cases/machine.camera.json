@@ -1,0 +1,118 @@
+{
+  "schema_version": 1,
+  "family_id": "machine.camera",
+  "summary": "V4L2 capture from a USB camera and the kernel test device, with a USB removal",
+  "cases": [
+    {
+      "case_id": "machine.camera.usb",
+      "behavior": "a USB camera starts and stops isochronous capture and is listed by WirePlumber",
+      "units": ["rach2/sys/media", "rach2/sys/usb"],
+      "domain": "machine",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": [], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "tools": ["python3"], "features": {}},
+      "execution": {"program": "camera_scenario", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "none", "cleanup": "libetude-case stops the guest and reaps its declared services"},
+      "steps": [
+        {"step_id": "boot", "stage": "boot", "machine": "camera", "does": "boot the GNU root and install the camera probe over its command channel"},
+        {"step_id": "attach", "stage": "execute", "machine": "camera", "does": "start uvcredir and attach the USB Video Class fixture through QMP"},
+        {"step_id": "capture", "stage": "execute", "machine": "camera", "does": "read YUYV and MJPEG as the desktop user and check frame counters, sequences and discards"},
+        {"step_id": "session", "stage": "execute", "machine": "camera", "does": "start the desktop session and check the camera in the PipeWire graph"}
+      ],
+      "machines": [{"machine_id": "camera", "qemu": {"kernel": "kernel", "initrd": null, "disks": [{"name": "gnu-disk", "base": "camera-image", "cluster_bytes": 65536, "bus": "virtio"}], "cpu": "max", "processors": 2, "memory_bytes": 4294967296, "firmware": "direct", "devices": [{"model": "qemu-xhci", "id": "xhci"}], "boot_options": ["rach2.root=ext2", "rach2.desktop=console"], "display": "virtio-vga"}, "console": "serial", "qmp": true, "helper": false}],
+      "services": [{"service_id": "uvcredir", "program": "python3", "ready": "uvcredir: listening", "does": "serve the emulated UVC camera and accept fault and unplug commands"}],
+      "assertions": [
+        {"assertion_id": "usb-bad", "checks": "udev makes a by-id link and the marked frame accounts for the only gap and discard", "source": "scenario"},
+        {"assertion_id": "usb-yuyv", "checks": "all 120 YUYV frames and their V4L2 sequences are consecutive", "source": "scenario"},
+        {"assertion_id": "usb-mjpeg", "checks": "all 120 decoded MJPEG frames and their V4L2 sequences are consecutive", "source": "scenario"},
+        {"assertion_id": "alternate", "checks": "the same endpoint starts at alternate settings 3, 3 and 1, returning to zero each time", "source": "scenario"},
+        {"assertion_id": "pipewire", "checks": "the capture node appears as a V4L2 video source on the desktop user's PipeWire graph", "source": "scenario"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "stage", "kind": "step", "means": "a step of the manifest has ended", "limit": 4}],
+      "bounds": {"case": {"floor_us": 5000000, "initial_us": 720000000, "ceiling_us": 2160000000}, "gap": {"floor_us": 1000000, "initial_us": 240000000, "ceiling_us": 720000000}, "stages": {"prepare": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}, "boot": {"floor_us": 1000000, "initial_us": 240000000, "ceiling_us": 720000000}, "cleanup": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}}},
+      "resources": {"cpu_millis": 2000, "cpu_ceiling_millis": 2000, "memory_bytes": 5368709120, "disk_bytes": 21474836480, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "camera-image", "node": "images/camera-test.disk", "per_architecture": true},
+        {"name": "demo-password", "node": "tests/cases/credentials/rach2_demo_password", "per_architecture": false},
+        {"name": "camera-probe", "node": "tests/graphics/camera.py", "per_architecture": false},
+        {"name": "frames", "node": "tests/fixtures/uvcredir/frames.py", "per_architecture": false},
+        {"name": "camera_scenario", "node": "tests/cases/machine/camera_scenario", "per_architecture": false},
+        {"name": "uvcredir", "node": "tests/fixtures/uvcredir/uvcredir.py", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "none", "class": "QEMU", "reason": "the case uses an emulated USB camera on QEMU's xHCI"}
+    },
+    {
+      "case_id": "machine.camera.vtest",
+      "behavior": "the platform test camera delivers consecutive YUYV frames",
+      "units": ["rach2/sys/media"],
+      "domain": "machine",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": [], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "tools": [], "features": {}},
+      "execution": {"program": "camera_scenario", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "none", "cleanup": "libetude-case stops the guest and reaps its declared services"},
+      "steps": [
+        {"step_id": "boot", "stage": "boot", "machine": "camera", "does": "boot the GNU root and install the camera probe over its command channel"},
+        {"step_id": "capture", "stage": "execute", "machine": "camera", "does": "locate vtest and read 120 YUYV frames as the desktop user"}
+      ],
+      "machines": [{"machine_id": "camera", "qemu": {"kernel": "kernel", "initrd": null, "disks": [{"name": "gnu-disk", "base": "camera-image", "cluster_bytes": 65536, "bus": "virtio"}], "cpu": "max", "processors": 2, "memory_bytes": 4294967296, "firmware": "direct", "devices": [], "boot_options": ["rach2.root=ext2", "rach2.desktop=console", "rach2.vtest=1"]}, "console": "serial", "qmp": true, "helper": false}],
+      "services": [],
+      "assertions": [
+        {"assertion_id": "vtest", "checks": "the test device has a platform parent and its frame counters and sequences are consecutive", "source": "scenario"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "stage", "kind": "step", "means": "a step of the manifest has ended", "limit": 2}],
+      "bounds": {"case": {"floor_us": 5000000, "initial_us": 720000000, "ceiling_us": 2160000000}, "gap": {"floor_us": 1000000, "initial_us": 240000000, "ceiling_us": 720000000}, "stages": {"prepare": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}, "boot": {"floor_us": 1000000, "initial_us": 240000000, "ceiling_us": 720000000}, "cleanup": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}}},
+      "resources": {"cpu_millis": 2000, "cpu_ceiling_millis": 2000, "memory_bytes": 5368709120, "disk_bytes": 21474836480, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "camera-image", "node": "images/camera-test.disk", "per_architecture": true},
+        {"name": "demo-password", "node": "tests/cases/credentials/rach2_demo_password", "per_architecture": false},
+        {"name": "camera-probe", "node": "tests/graphics/camera.py", "per_architecture": false},
+        {"name": "frames", "node": "tests/fixtures/uvcredir/frames.py", "per_architecture": false},
+        {"name": "camera_scenario", "node": "tests/cases/machine/camera_scenario", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "none", "class": "QEMU", "reason": "the case boots the kernel's opt-in test capture device"}
+    },
+    {
+      "case_id": "machine.camera.unplug",
+      "behavior": "a USB camera is removed during capture and a waiting control transfer",
+      "units": ["rach2/sys/media", "rach2/sys/usb"],
+      "domain": "machine",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": [], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "tools": ["python3"], "features": {}},
+      "execution": {"program": "camera_scenario", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "none", "cleanup": "libetude-case stops the guest and reaps its declared services"},
+      "steps": [
+        {"step_id": "boot", "stage": "boot", "machine": "camera", "does": "boot the GNU root and install the camera probe over its command channel"},
+        {"step_id": "attach", "stage": "execute", "machine": "camera", "does": "start uvcredir and attach the USB Video Class fixture through QMP"},
+        {"step_id": "unplug", "stage": "execute", "machine": "camera", "does": "unplug after the server holds the brightness transfer and two buffers are retained"}
+      ],
+      "machines": [{"machine_id": "camera", "qemu": {"kernel": "kernel", "initrd": null, "disks": [{"name": "gnu-disk", "base": "camera-image", "cluster_bytes": 65536, "bus": "virtio"}], "cpu": "max", "processors": 2, "memory_bytes": 4294967296, "firmware": "direct", "devices": [{"model": "qemu-xhci", "id": "xhci"}], "boot_options": ["rach2.root=ext2", "rach2.desktop=console"]}, "console": "serial", "qmp": true, "helper": false}],
+      "services": [{"service_id": "uvcredir", "program": "python3", "ready": "uvcredir: listening", "does": "serve the emulated UVC camera and accept fault and unplug commands"}],
+      "assertions": [
+        {"assertion_id": "unplug", "checks": "the control and dequeue ioctls return ENODEV and the retained buffers stay readable", "source": "scenario"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "stage", "kind": "step", "means": "a step of the manifest has ended", "limit": 3}],
+      "bounds": {"case": {"floor_us": 5000000, "initial_us": 720000000, "ceiling_us": 2160000000}, "gap": {"floor_us": 1000000, "initial_us": 240000000, "ceiling_us": 720000000}, "stages": {"prepare": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}, "boot": {"floor_us": 1000000, "initial_us": 240000000, "ceiling_us": 720000000}, "cleanup": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}}},
+      "resources": {"cpu_millis": 2000, "cpu_ceiling_millis": 2000, "memory_bytes": 5368709120, "disk_bytes": 21474836480, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "camera-image", "node": "images/camera-test.disk", "per_architecture": true},
+        {"name": "demo-password", "node": "tests/cases/credentials/rach2_demo_password", "per_architecture": false},
+        {"name": "camera-probe", "node": "tests/graphics/camera.py", "per_architecture": false},
+        {"name": "frames", "node": "tests/fixtures/uvcredir/frames.py", "per_architecture": false},
+        {"name": "camera_scenario", "node": "tests/cases/machine/camera_scenario", "per_architecture": false},
+        {"name": "uvcredir", "node": "tests/fixtures/uvcredir/uvcredir.py", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "none", "class": "QEMU", "reason": "the case uses an emulated USB camera on QEMU's xHCI"}
+    }
+  ]
+}
