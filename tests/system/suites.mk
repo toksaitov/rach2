@@ -2248,9 +2248,10 @@ build/tests/graphics/desktop.py: tests/graphics/desktop.py
 # with GL on llvmpipe: its window read through QMP's screen dump, foot
 # started from its menu, ScreenCast through the portal and PipeWire where it
 # offers it, one session bus for the session's services and programs, and its
-# end by SIGUSR2 and by its own logout; and the same desktops named by the
-# source, the root and desktopctl list, as the cases of
-# tests/cases/machine.desktops.json.
+# end by SIGUSR2 and by its own logout; desktopctl switch from Xfce's terminal
+# to Sway, with requests that race or never acknowledge and the choice kept
+# across a boot; and the same desktops named by the source, the root and
+# desktopctl list, as the cases of tests/cases/machine.desktops.json.
 # `tests/run camera`: the emulated USB camera of tests/fixtures/uvcredir behind
 # qemu-xhci and the kernel's test device read through V4L2: their frames
 # counted without a gap, a bad frame discarded, WirePlumber's video source,
@@ -2300,6 +2301,24 @@ $(ZOOM_TEST_DISK): $(ZOOM_TEST_EXT2) $(MKMBR)
 build/tests/graphics/desktops.py: tests/graphics/desktops.py
 	@mkdir -p $(@D)
 	cp $< $@
+# The desktops cases build the ScreenCast consumer and its pattern client in
+# the root from these sources. The inventory case compares the desktop
+# directories and the family's cases, which the inventory lists as `dir NAME`
+# and `case ID` lines, with the root; the phony prerequisite reads the
+# directories at every make, and the file is rewritten only when they or the
+# cases change.
+DESKTOPS_SCREENCAST = $(addprefix tests/graphics/screencast/,pattern.c pattern.h consumer.c cc.sh run.sh)
+build/tests/graphics/screencast.tar: $(DESKTOPS_SCREENCAST)
+	@mkdir -p $(@D)
+	tar -C tests/graphics/screencast -cf $@.tmp $(notdir $(DESKTOPS_SCREENCAST))
+	mv $@.tmp $@
+DESKTOPS_NAMES := $(notdir $(patsubst %/,%,$(wildcard vendor/gnu/desktops/*/)))
+.PHONY: desktops-inventory-check
+build/tests/graphics/desktops.inventory: tests/cases/machine.desktops.json desktops-inventory-check
+	@mkdir -p $(@D)
+	@{ for d in $(DESKTOPS_NAMES); do echo "dir $$d"; done; \
+	   sed -n 's/.*"case_id": "\([^"]*\)".*/case \1/p' tests/cases/machine.desktops.json; } > $@.new
+	@if cmp -s $@.new $@; then rm -f $@.new; else mv $@.new $@; fi
 build/tests/graphics/camera.py: tests/graphics/camera.py
 	@mkdir -p $(@D)
 	cp $< $@
