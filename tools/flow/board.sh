@@ -69,9 +69,13 @@
 # reads the issue's timeline. Of the accounts assigned now, the one whose
 # latest assignment is the earliest keeps the issue. When that is another
 # account, `take` unassigns this one and exits 1, so that no issue has two
-# writers; otherwise it sets N In progress. A step that fails after the
-# assignment unassigns this account again, unless N was this account's
-# before, so that a failed take leaves the issue as it found it.
+# writers; otherwise it sets N In progress and reads N's state again, since a
+# close that lands during the take, after GitHub's workflow has set the card
+# Done, would leave a closed card In progress: a closed N is set Done and
+# refused, and a state that cannot be read leaves the take standing. A step
+# that fails after the assignment unassigns this account again, unless N was
+# this account's before, so that a failed take leaves the issue as it found
+# it.
 #
 # `mine N` prints `yes` while N is open and assigned to this account and `no`
 # otherwise; it prints nothing and fails when GitHub cannot be reached, so
@@ -618,6 +622,11 @@ take()
     who=$(first "$1") || refuse "$1" "cannot read who was assigned first"
     [ "$who" = "$me" ] || refuse "$1" "taken by $who first"
     set_status "$1" "In progress" || refuse "$1" "cannot set it In progress"
+    state=$(gh issue view "$1" --repo "$REPO" --json state --jq .state) || state=
+    if [ "$state" = CLOSED ]; then
+        set_status "$1" Done || echo "board: #$1: closed, but cannot set it Done" >&2
+        refuse "$1" "it was closed while it was taken"
+    fi
 }
 
 mine()
