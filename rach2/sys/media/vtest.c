@@ -337,7 +337,8 @@ static void vtest_main(void)
         w.due = 0;
         if (vt.streaming) {
             ahead = vt.next_ns - rtc_monotonic_ns();
-            w.due = tick_count() + (ahead > 0 ? tick_div((uint64_t)ahead, TICK_NS, NULL) + 1u : 0u);
+            w.due =
+                tick_count() + (ahead > 0 ? tick_div64((uint64_t)ahead, TICK_NS, NULL) + 1u : 0u);
         }
         current_proc->wakeup_tick = w.due;
         spin_unlock_irqrestore(&vt_lock, flags);
