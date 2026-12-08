@@ -1,0 +1,105 @@
+.Dd December 8, 2026
+.Dt ZOOM 1
+.Os
+.Sh NAME
+.Nm zoom
+.Nd Zoom Workplace, Zoom's client for meetings, chat and screen sharing
+.Sh SYNOPSIS
+.Nm
+.Op Ar url
+.Sh DESCRIPTION
+.Nm
+starts Zoom Workplace for Linux, a graphical program for Zoom's meetings,
+chat and phone.
+Given a
+.Ql zoommtg:
+or
+.Ql zoomus:
+address, it opens that meeting.
+It runs in a desktop session of
+.Xr desktop 7 ,
+from the menu entry
+.Dq Zoom Workplace
+or from a terminal of the session.
+.Pp
+The x86-64 GNU root has
+.Nm
+when it is built with the apps layer:
+.Ql make ARCH=x86_64 GNU_APPS=zoom os-real-gnu-ext2 ,
+or
+.Ql GNU_APPS=all ,
+which the release to the installed machine uses.
+The program is Zoom's own Debian package of version 7.2.5.6661, unpacked
+unmodified: a Qt 6 program with its own Qt, FFmpeg and an embedded
+Chromium under
+.Pa /opt/zoom ,
+and the libraries of Debian 13 that the package depends on.
+.Pa /usr/bin/zoom
+links to
+.Pa /opt/zoom/ZoomLauncher ,
+which starts
+.Pa /opt/zoom/zoom ,
+restarts it when it asks, and writes its output to
+.Pa ~/.zoom/logs/zoom_stdout_stderr.log .
+Its use is governed by Zoom's Terms of Service, which
+.Pa /usr/share/doc/zoom/copyright
+names.
+.Ss Wayland, sound and the camera
+The root's
+.Pa /etc/skel/.config/zoomus.conf
+sets
+.Ql enableWaylandShare=true ,
+which shares the screen through the desktop portal's ScreenCast and
+PipeWire, and
+.Ql xwayland=false ,
+which runs
+.Nm
+as a Wayland client with no X server.
+The session copies the file into the desktop user's home on its first
+session, and keeps the user's own file after that, so a setting changed
+in
+.Nm
+stays.
+.Pp
+.Nm
+plays and records through PulseAudio, which the session starts, and
+sees a camera through V4L2 as
+.Pa /dev/video* .
+With no sound device PulseAudio has neither sink nor source, and
+.Nm
+7.2.5 then stops on a fault in its sound thread a few seconds after it
+starts.
+.Pp
+An ordinary user cannot write
+.Pa /opt/zoom ,
+so a new version of
+.Nm
+comes with a new build of the root.
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /opt/zoom
+the program, its libraries and its embedded Chromium
+.It Pa /opt/zoom/version.txt
+the version, 7.2.5.6661
+.It Pa /usr/share/applications/Zoom.desktop
+the menu entry, which also makes
+.Nm
+the handler of the
+.Ql zoommtg:
+and
+.Ql zoomus:
+addresses
+.It Pa /etc/skel/.config/zoomus.conf
+the image's settings for a new home
+.It Pa ~/.config/zoomus.conf
+the user's settings
+.It Pa ~/.zoom
+the user's data and logs
+.El
+.Sh SEE ALSO
+.Xr desktopctl 1 ,
+.Xr pulseaudio 1 ,
+.Xr desktop 7
+.Pp
+.Lk https://support.zoom.com/hc "Zoom's support center"
+.Lk https://www.zoom.com/en/trust/terms/ "Zoom's Terms of Service"
