@@ -33,9 +33,19 @@ prep)
 	held=""
 	for p in $HOLD; do dpkg-query -W "$p" > /dev/null 2>&1 && held="$held $p"; done
 	apt-mark hold $held > $O/hold.log
+	# run2-no-sound-server pins every sound server to -1. PipeWire carries
+	# the screen here, so this install alone lifts the pin for trixie's
+	# PipeWire and WirePlumber, the versions Rach2's GNU root has, and their
+	# user units are masked, so that only session.sh starts them;
+	# snd_hda_intel stays blacklisted on Debian's command line.
+	P=/etc/apt/preferences.d/00-screencast
+	printf 'Package: pipewire pipewire-bin libpipewire* libspa-0.2-modules wireplumber libwireplumber*\nPin: release n=trixie\nPin-Priority: 500\n' > $P
 	rc=0
 	DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dir::Cache::Archives=$A \
 		--no-install-recommends $PKGS $SCREENCAST_DEPS > $O/apt.log 2>&1 || rc=$?
+	rm -f $P
+	systemctl --global mask pipewire.socket pipewire.service wireplumber.service \
+		pipewire-pulse.socket pipewire-pulse.service > $O/mask.log 2>&1 || true
 	apt-mark unhold $held >> $O/hold.log
 	apt-get clean; rm -rf $A
 	[ $rc -eq 0 ] || { tail -n 30 $O/apt.log; exit $rc; }
