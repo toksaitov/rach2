@@ -5,7 +5,7 @@ description: Run suites, full sets or analyses on the testing host, or write a s
 
 # Testing
 
-When each check runs, and in what order with the reviews, is in the Testing section of `AGENTS.md`. This skill has the machines, how to run a suite on them, and how to write one.
+When each check runs, and in what order with the review, is in the Testing section of `AGENTS.md`. This skill has the machines, how to run a suite on them, and how to write one.
 
 ## The machines
 
