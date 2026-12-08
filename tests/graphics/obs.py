@@ -35,6 +35,7 @@ import base64
 import hashlib
 import json
 import math
+import mmap
 import os
 from pathlib import Path
 import re
@@ -299,9 +300,14 @@ class Wayland:
         self.last += 1
         return self.last
 
-    def send(self, obj, opcode, body=b""):
-        """Send request `opcode` of object `obj` with `body`."""
-        self.sock.sendall(struct.pack("=II", obj, (8 + len(body)) << 16 | opcode) + body)
+    def send(self, obj, opcode, body=b"", fds=()):
+        """Send request `opcode` of object `obj` with `body`, and the file
+        descriptors `fds` beside it."""
+        data = struct.pack("=II", obj, (8 + len(body)) << 16 | opcode) + body
+        if fds:
+            socket.send_fds(self.sock, [data], list(fds))
+        else:
+            self.sock.sendall(data)
 
     def on_registry(self, opcode, body):
         """Note each global the registry announces."""
@@ -372,6 +378,59 @@ def output_size(socket_name):
     if not modes:
         raise Failed("the output reported no current mode")
     return modes[-1]
+
+
+def screen_digest(socket_name):
+    """Capture the session's first output through wlr-screencopy into shared
+    memory and give a digest of its pixels. QEMU's screendump has no surface
+    while virgl scans out a GL resource, so the menu's waits read the screen
+    here, as the compositor composes it."""
+    wl = Wayland(str(RUNTIME / socket_name))
+    try:
+        shm = wl.bind("wl_shm", 1)
+        output = wl.bind("wl_output", 1)
+        manager = wl.bind("zwlr_screencopy_manager_v1", 3)
+        version = min(3, wl.globals["zwlr_screencopy_manager_v1"][0][1])
+        frame = wl.new()
+        shape = []
+        state = {}
+
+        def on_frame(opcode, body):
+            if opcode == 0:  # buffer: format, width, height, stride
+                shape.append(struct.unpack_from("=IIII", body))
+            elif opcode == 2:
+                state["ready"] = True
+            elif opcode == 3:
+                state["failed"] = True
+            elif opcode == 6:  # buffer_done
+                state["described"] = True
+
+        wl.handlers[shm] = lambda opcode, body: None
+        wl.handlers[frame] = on_frame
+        wl.send(manager, 0, struct.pack("=IiI", frame, 0, output))  # capture_output
+        while not shape or (version >= 3 and "described" not in state):
+            if "failed" in state:
+                raise Failed("the compositor refused to capture the output")
+            wl.dispatch()
+        fmt, width, height, stride = shape[0]
+        size = stride * height
+        fd = os.memfd_create("obs-screen")
+        try:
+            os.ftruncate(fd, size)
+            pool, buffer = wl.new(), wl.new()
+            wl.send(shm, 0, struct.pack("=Ii", pool, size), fds=(fd,))  # create_pool
+            wl.send(pool, 0, struct.pack("=IiiiiI", buffer, 0, width, height, stride, fmt))
+            wl.send(frame, 0, struct.pack("=I", buffer))  # copy
+            while "ready" not in state:
+                if "failed" in state:
+                    raise Failed("the compositor failed to copy the output")
+                wl.dispatch()
+            with mmap.mmap(fd, size, prot=mmap.PROT_READ) as pixels:
+                return hashlib.sha256(pixels).hexdigest()
+        finally:
+            os.close(fd)
+    finally:
+        wl.close()
 
 
 def toplevel(socket_name, pid):
@@ -731,9 +790,23 @@ class Run:
 
     def row_menu(self):
         """Have the scenario start OBS from the session's menu, wait for its
-        window and name the processes that started it."""
+        window and name the processes that started it. The scenario presses
+        the menu's key once the screen has settled, two captures half a
+        second apart the same, since a desktop still drawing its panel would
+        take the key for nothing; and types OBS's name once the screen has
+        changed from what settled, which is the menu."""
         before = {p["pid"] for p in procs()}
+        settled = None
+        while True:
+            digest = screen_digest(self.state["wayland"])
+            if digest == settled:
+                break
+            settled = digest
+            pause(0.5)
         say("obs: ready: menu")
+        while screen_digest(self.state["wayland"]) == settled:
+            pause(0.2)
+        say("obs: ready: type")
         while True:
             found = [p for p in procs() if p["uid"] == UID and p["comm"] == "obs" and
                      p["pid"] not in before and p["state"] != "Z"]
