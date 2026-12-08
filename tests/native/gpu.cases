@@ -10,7 +10,8 @@
 # says what each such case runs and where its reference came from, and the
 # scripts of native/ and system/ say what theirs do. Every case runs alone,
 # with the kernel's records kept, the silent ones first and those that take
-# the panel or play sound last.
+# the panel or play sound last. The cases of the desktops, camera and Zoom
+# stack end the file, its silent one first.
 
 # dEQP-GLES of VK-GL-CTS 1.4.7.1, as root on the render node.
 case gpu/deqp-gles2 alone log \
@@ -354,3 +355,42 @@ case games/crysis.flyby-direct alone log mountns private \
 case games/crysis.load alone log mountns private \
     file:tests/system/games/crysis.py file:tests/system/games/wm.py \
     -- native/crysis.sh load default_accept_s2.CRYSISJMSF
+
+# The desktops, camera and Zoom stack (88 to 90) on the machine's own
+# camera, panel, GPU and microphone, against Linux's figures on the same
+# machine in tests/graphics/ref/lenovo-desktops/linux: the internal camera
+# through the camera suite's probe, which needs no session and is silent
+# (native/camera.sh); then, each in an Xfce session of its own on the panel,
+# with keys written to the keyboard's event device, the session rows of the
+# desktops suite and the ScreenCast of the whole panel (native/desktops.sh),
+# Zoom from the menu (native/zoom.sh), the internal microphone through
+# PulseAudio, which records the room for 11 s (native/mic.sh), and Zoom's
+# public test meeting, with the camera and the microphone live and the
+# screen shared.
+case camera/easycamera alone log \
+    file:tests/graphics/camera.py \
+    -- native/camera.sh
+case desktops/xfce alone log \
+    file:tests/native/xfce.sh file:tests/native/deskprobe.py file:tests/graphics/runners/frame.py \
+    file:tests/graphics/screencast/pattern.c file:tests/graphics/screencast/pattern.h \
+    file:tests/graphics/screencast/consumer.c file:tests/graphics/screencast/cc.sh \
+    file:tests/graphics/screencast/run.sh \
+    -- native/desktops.sh xfce
+case desktops/screencast alone log \
+    file:tests/native/xfce.sh file:tests/native/deskprobe.py file:tests/graphics/runners/frame.py \
+    file:tests/graphics/screencast/pattern.c file:tests/graphics/screencast/pattern.h \
+    file:tests/graphics/screencast/consumer.c file:tests/graphics/screencast/cc.sh \
+    file:tests/graphics/screencast/run.sh file:tests/graphics/ref/lenovo-desktops/linux \
+    -- native/desktops.sh screencast linux
+case zoom/start alone log \
+    file:tests/native/xfce.sh file:tests/native/deskprobe.py file:tests/graphics/runners/frame.py \
+    file:tests/graphics/ref/lenovo-desktops/linux \
+    -- native/zoom.sh start linux
+case mic/internal alone log \
+    file:tests/native/xfce.sh file:tests/native/deskprobe.py file:tests/graphics/runners/frame.py \
+    file:tests/graphics/ref/lenovo-desktops/linux \
+    -- native/mic.sh linux
+case zoom/meeting alone log \
+    file:tests/native/xfce.sh file:tests/native/deskprobe.py file:tests/graphics/runners/frame.py \
+    file:tests/graphics/ref/lenovo-desktops/linux \
+    -- native/zoom.sh meeting linux
