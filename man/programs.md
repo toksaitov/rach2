@@ -439,6 +439,77 @@ The [desktops layer](../vendor/gnu/desktops/Readme.md) adds the commands below. 
 | `wireplumber` | `wireplumber` | `/usr/bin/wireplumber` | [wireplumber(1)](man1/wireplumber.1) |
 | `wpctl` | `wireplumber` | `/usr/bin/wpctl` | [wireplumber(1)](man1/wireplumber.1) |
 | `wpexec` | `wireplumber` | `/usr/bin/wpexec` | [wireplumber(1)](man1/wireplumber.1) |
+| `Thunar` | `thunar` | `/usr/bin/Thunar` | [xfce-apps(1)](man1/xfce-apps.1) |
+| `desktop-file-edit` | `desktop-file-utils` | `/usr/bin/desktop-file-edit` | [desktop-file-utils(1)](man1/desktop-file-utils.1) |
+| `desktop-file-install` | `desktop-file-utils` | `/usr/bin/desktop-file-install` | [desktop-file-utils(1)](man1/desktop-file-utils.1) |
+| `desktop-file-validate` | `desktop-file-utils` | `/usr/bin/desktop-file-validate` | [desktop-file-utils(1)](man1/desktop-file-utils.1) |
+| `exo-desktop-item-edit` | `exo-utils` | `/usr/bin/exo-desktop-item-edit` | [xfce-apps(1)](man1/xfce-apps.1) |
+| `exo-open` | `exo-utils` | `/usr/bin/exo-open` | [xfce-apps(1)](man1/xfce-apps.1) |
+| `foot` | `foot` | `/usr/bin/foot` | [foot(1)](man1/foot.1) |
+| `footclient` | `foot` | `/usr/bin/footclient` | [foot(1)](man1/foot.1) |
+| `fuzzel` | `fuzzel` | `/usr/bin/fuzzel` | [fuzzel(1)](man1/fuzzel.1) |
+| `iceauth` | `x11-xserver-utils` | `/usr/bin/iceauth` | [x11-xserver-utils(1)](man1/x11-xserver-utils.1) |
+| `labwc` | `labwc` | `/usr/bin/labwc` | [labwc(1)](man1/labwc.1) |
+| `mousepad` | `mousepad` | `/usr/bin/mousepad` | [xfce-apps(1)](man1/xfce-apps.1) |
+| `ristretto` | `ristretto` | `/usr/bin/ristretto` | [xfce-apps(1)](man1/xfce-apps.1) |
+| `sessreg` | `x11-xserver-utils` | `/usr/bin/sessreg` | [x11-xserver-utils(1)](man1/x11-xserver-utils.1) |
+| `showrgb` | `x11-xserver-utils` | `/usr/bin/showrgb` | [x11-xserver-utils(1)](man1/x11-xserver-utils.1) |
+| `slurp` | `slurp` | `/usr/bin/slurp` | [slurp(1)](man1/slurp.1) |
+| `startxfce4` | `xfce4-session` | `/usr/bin/startxfce4` | [xfce(1)](man1/xfce.1) |
+| `sway` | `sway` | `/usr/bin/sway` | [sway(1)](man1/sway.1) |
+| `swaybar` | `sway` | `/usr/bin/swaybar` | [sway(1)](man1/sway.1) |
+| `swaybg` | `swaybg` | `/usr/bin/swaybg` | [sway(1)](man1/sway.1) |
+| `swaymsg` | `sway` | `/usr/bin/swaymsg` | [sway(1)](man1/sway.1) |
+| `swaynag` | `sway` | `/usr/bin/swaynag` | [sway(1)](man1/sway.1) |
+| `thunar` | `thunar` | `/usr/bin/thunar` | [xfce-apps(1)](man1/xfce-apps.1) |
+| `thunar-settings` | `thunar` | `/usr/bin/thunar-settings` | [xfce-apps(1)](man1/xfce-apps.1) |
+| `update-desktop-database` | `desktop-file-utils` | `/usr/bin/update-desktop-database` | [desktop-file-utils(1)](man1/desktop-file-utils.1) |
+| `xcmsdb` | `x11-xserver-utils` | `/usr/bin/xcmsdb` | [x11-xserver-utils(1)](man1/x11-xserver-utils.1) |
+| `xfce4-about` | `libxfce4ui-utils` | `/usr/bin/xfce4-about` | [xfce(1)](man1/xfce.1) |
+| `xfce4-accessibility-settings` | `xfce4-settings` | `/usr/bin/xfce4-accessibility-settings` | [xfce(1)](man1/xfce.1) |
+| `xfce4-appearance-settings` | `xfce4-settings` | `/usr/bin/xfce4-appearance-settings` | [xfce(1)](man1/xfce.1) |
+| `xfce4-appfinder` | `xfce4-appfinder` | `/usr/bin/xfce4-appfinder` | [xfce(1)](man1/xfce.1) |
+| `xfce4-color-settings` | `xfce4-settings` | `/usr/bin/xfce4-color-settings` | [xfce(1)](man1/xfce.1) |
+| `xfce4-display-settings` | `xfce4-settings` | `/usr/bin/xfce4-display-settings` | [xfce(1)](man1/xfce.1) |
+| `xfce4-find-cursor` | `xfce4-settings` | `/usr/bin/xfce4-find-cursor` | [xfce(1)](man1/xfce.1) |
+| `xfce4-keyboard-settings` | `xfce4-settings` | `/usr/bin/xfce4-keyboard-settings` | [xfce(1)](man1/xfce.1) |
+| `xfce4-mime-helper` | `xfce4-settings` | `/usr/bin/xfce4-mime-helper` | [xfce(1)](man1/xfce.1) |
+| `xfce4-mime-settings` | `xfce4-settings` | `/usr/bin/xfce4-mime-settings` | [xfce(1)](man1/xfce.1) |
+| `xfce4-mouse-settings` | `xfce4-settings` | `/usr/bin/xfce4-mouse-settings` | [xfce(1)](man1/xfce.1) |
+| `xfce4-notifyd-config` | `xfce4-notifyd` | `/usr/bin/xfce4-notifyd-config` | [xfce(1)](man1/xfce.1) |
+| `xfce4-panel` | `xfce4-panel` | `/usr/bin/xfce4-panel` | [xfce(1)](man1/xfce.1) |
+| `xfce4-popup-applicationsmenu` | `xfce4-panel` | `/usr/bin/xfce4-popup-applicationsmenu` | [xfce(1)](man1/xfce.1) |
+| `xfce4-popup-directorymenu` | `xfce4-panel` | `/usr/bin/xfce4-popup-directorymenu` | [xfce(1)](man1/xfce.1) |
+| `xfce4-popup-whiskermenu` | `xfce4-whiskermenu-plugin` | `/usr/bin/xfce4-popup-whiskermenu` | [xfce(1)](man1/xfce.1) |
+| `xfce4-popup-windowmenu` | `xfce4-panel` | `/usr/bin/xfce4-popup-windowmenu` | [xfce(1)](man1/xfce.1) |
+| `xfce4-screenshooter` | `xfce4-screenshooter` | `/usr/bin/xfce4-screenshooter` | [xfce-apps(1)](man1/xfce-apps.1) |
+| `xfce4-session` | `xfce4-session` | `/usr/bin/xfce4-session` | [xfce(1)](man1/xfce.1) |
+| `xfce4-session-logout` | `xfce4-session` | `/usr/bin/xfce4-session-logout` | [xfce(1)](man1/xfce.1) |
+| `xfce4-session-settings` | `xfce4-session` | `/usr/bin/xfce4-session-settings` | [xfce(1)](man1/xfce.1) |
+| `xfce4-settings-editor` | `xfce4-settings` | `/usr/bin/xfce4-settings-editor` | [xfce(1)](man1/xfce.1) |
+| `xfce4-settings-manager` | `xfce4-settings` | `/usr/bin/xfce4-settings-manager` | [xfce(1)](man1/xfce.1) |
+| `xfce4-terminal` | `xfce4-terminal` | `/usr/bin/xfce4-terminal` | [xfce-apps(1)](man1/xfce-apps.1) |
+| `xfce4-terminal.wrapper` | `xfce4-terminal` | `/usr/bin/xfce4-terminal.wrapper` | [xfce-apps(1)](man1/xfce-apps.1) |
+| `xfconf-query` | `xfconf` | `/usr/bin/xfconf-query` | [xfce(1)](man1/xfce.1) |
+| `xfdesktop` | `xfdesktop4` | `/usr/bin/xfdesktop` | [xfce(1)](man1/xfce.1) |
+| `xfdesktop-settings` | `xfdesktop4` | `/usr/bin/xfdesktop-settings` | [xfce(1)](man1/xfce.1) |
+| `xfhelp4` | `libxfce4ui-utils` | `/usr/bin/xfhelp4` | [xfce(1)](man1/xfce.1) |
+| `xflock4` | `xfce4-session` | `/usr/bin/xflock4` | [xfce(1)](man1/xfce.1) |
+| `xfrun4` | `xfce4-appfinder` | `/usr/bin/xfrun4` | [xfce(1)](man1/xfce.1) |
+| `xfsettingsd` | `xfce4-settings` | `/usr/bin/xfsettingsd` | [xfce(1)](man1/xfce.1) |
+| `xgamma` | `x11-xserver-utils` | `/usr/bin/xgamma` | [x11-xserver-utils(1)](man1/x11-xserver-utils.1) |
+| `xhost` | `x11-xserver-utils` | `/usr/bin/xhost` | [x11-xserver-utils(1)](man1/x11-xserver-utils.1) |
+| `xkeystone` | `x11-xserver-utils` | `/usr/bin/xkeystone` | [x11-xserver-utils(1)](man1/x11-xserver-utils.1) |
+| `xmodmap` | `x11-xserver-utils` | `/usr/bin/xmodmap` | [x11-xserver-utils(1)](man1/x11-xserver-utils.1) |
+| `xrandr` | `x11-xserver-utils` | `/usr/bin/xrandr` | [x11-xserver-utils(1)](man1/x11-xserver-utils.1) |
+| `xrdb` | `x11-xserver-utils` | `/usr/bin/xrdb` | [x11-xserver-utils(1)](man1/x11-xserver-utils.1) |
+| `xrefresh` | `x11-xserver-utils` | `/usr/bin/xrefresh` | [x11-xserver-utils(1)](man1/x11-xserver-utils.1) |
+| `xset` | `x11-xserver-utils` | `/usr/bin/xset` | [x11-xserver-utils(1)](man1/x11-xserver-utils.1) |
+| `xsetmode` | `x11-xserver-utils` | `/usr/bin/xsetmode` | [x11-xserver-utils(1)](man1/x11-xserver-utils.1) |
+| `xsetpointer` | `x11-xserver-utils` | `/usr/bin/xsetpointer` | [x11-xserver-utils(1)](man1/x11-xserver-utils.1) |
+| `xsetroot` | `x11-xserver-utils` | `/usr/bin/xsetroot` | [x11-xserver-utils(1)](man1/x11-xserver-utils.1) |
+| `xstdcmap` | `x11-xserver-utils` | `/usr/bin/xstdcmap` | [x11-xserver-utils(1)](man1/x11-xserver-utils.1) |
+| `xvidtune` | `x11-xserver-utils` | `/usr/bin/xvidtune` | [x11-xserver-utils(1)](man1/x11-xserver-utils.1) |
 
 ### Games packages
 
@@ -595,6 +666,25 @@ The [agents layer](../vendor/gnu/agents/Readme.md) installs vendors' published b
 | [opencode](../vendor/gnu/agents/packages/opencode.sh) | 2.2.5 | MIT | opencode, OpenCode, a coding agent for the terminal. |
 | [ripgrep](../vendor/gnu/agents/packages/ripgrep.sh) | 15.2.0 | Unlicense OR MIT | rg, ripgrep, which searches a tree of files for lines that match a regular expression and skips what .gitignore names. |
 | [shellcheck](../vendor/gnu/agents/packages/shellcheck.sh) | 0.11.0 | GPL-3.0-or-later | ShellCheck, a static analyzer for shell scripts. |
+
+### The apps layer
+
+The [apps layer](../vendor/gnu/apps/Readme.md) installs desktop applications from their vendors in the x86-64 root when the build names them in `GNU_APPS`. Each recipe gives the version and license.
+
+| Package | Version | License | Purpose |
+| --- | --- | --- | --- |
+| [obs](../vendor/gnu/apps/packages/obs.sh) | 30.2.3+dfsg-3 | GPL-2.0-or-later | obs, OBS Studio, a Qt 6 program that records and streams the screen, a window or a camera with sound. |
+| [zoom](../vendor/gnu/apps/packages/zoom.sh) | 7.2.5.6661 | Zoom Terms of Service | zoom, Zoom Workplace for Linux, Zoom's client for meetings, chat and screen sharing. |
+
+The commands the selected apps and their Debian dependencies add to the desktops:
+
+| Program | Package | Path | Page |
+| --- | --- | --- | --- |
+| `dconf` | `dconf-cli` | `/usr/bin/dconf` | [dconf(1)](man1/dconf.1) |
+| `ibus` | `ibus` | `/usr/bin/ibus` | [ibus(1)](man1/ibus.1) |
+| `ibus-daemon` | `ibus` | `/usr/bin/ibus-daemon` | [ibus(1)](man1/ibus.1) |
+| `ibus-setup` | `ibus` | `/usr/bin/ibus-setup` | [ibus(1)](man1/ibus.1) |
+| `zoom` | `zoom` | `/usr/bin/zoom` | [zoom(1)](man1/zoom.1) |
 
 ## The vendored projects
 
