@@ -1,19 +1,623 @@
 /*
  * desktops_scenario.c: the scenarios of tests/cases/machine.desktops.json, a
  * session of each desktop of vendor/gnu/desktops, the switch between them
- * and their inventory, each case a boot of its own. Until they are written,
- * each case fails as not yet run.
+ * and their inventory, each case a boot of its own.
  */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
 #include "netcase.h"
 
+/* The guest paths of the probe and its work directory. */
+#define WORK  "/tmp/desktops"
+#define PROBE WORK "/desktops.py"
+
+/* The colour the probe's client fills the screen with, as the screen dump
+ * gives it, and the share of the screen's samples that must show it. */
+static const unsigned char colour[3] = {0x1f, 0xa3, 0x5c};
+#define COLOUR_PERCENT 99
+
+/* The word the console's shell receives from the keyboard after the
+ * session's end, which etude-guest logs as a line that is no frame. */
+static const char *const console_keys[] = {"k", "b", "d", "b", "a", "c", "k"};
+#define CONSOLE_WORD "kbdback"
+
+/* What the switch case types in Xfce's terminal. */
+static const char switch_line[] = "desktopctl switch sway >/tmp/sw.out";
+
+/* A desktop the cases know: its menu key, as QMP's qcodes pressed
+ * together, and whether its portal must offer ScreenCast. A desktop of
+ * no entry, such as a scratch directory given a line in the manifest, is
+ * checked as the kiosk is: no menu and no ScreenCast. */
+struct desktop {
+    const char *name;
+    const char *const *menu; /* NULL: the desktop offers no menu */
+    int screencast;
+};
+
+static const char *const super[] = {"meta_l", NULL};
+static const char *const super_d[] = {"meta_l", "d", NULL};
+static const struct desktop desktops[] = {
+    {"xfce", super, 1},
+    {"sway", super_d, 1},
+    {"kiosk", NULL, 0},
+};
+
+/** Boot machine `desktops` as boot `n` into `b`, log in as root, open the
+ * guest command channel, and give the guest the probe and the ScreenCast
+ * sources. */
+static void booted(struct net_case *u, struct net_boot *b, unsigned n)
+{
+    const char *const unpack[] = {"/bin/sh", "-c",
+                                  "set -e; mkdir -p " WORK "/screencast; tar -C " WORK
+                                  "/screencast -xf " WORK "/screencast.tar",
+                                  NULL};
+    const char *const mkdir[] = {"/bin/mkdir", "-p", WORK, NULL};
+    char password[128];
+    struct net_run r;
+
+    net_secret(u, "demo-password", password, sizeof(password));
+    if (net_ok(u))
+        net_boot(b, u, "desktops", n, NULL);
+    net_seen(b, "ext2: root: /dev/disk0p1");
+    if (net_login(b, "root", password, "# ") == ETUDE_OK && etude_guest_open(b->m) != ETUDE_OK)
+        net_fail(u, "the desktops guest command channel did not open");
+    net_guest(u, b->m, mkdir, NULL, NULL, "mkdir", &r);
+    net_run_free(&r);
+    if (net_ok(u) &&
+        etude_guest_put(b->m, etude_artifact(u->c, "desktops-probe"), PROBE, "0755") != ETUDE_OK)
+        net_fail(u, "the probe did not reach the guest");
+    if (net_ok(u) && etude_guest_put(b->m, etude_artifact(u->c, "screencast-sources"),
+                                     WORK "/screencast.tar", "0644") != ETUDE_OK)
+        net_fail(u, "the ScreenCast sources did not reach the guest");
+    net_guest(u, b->m, unpack, NULL, NULL, "unpack", &r);
+    if (net_ok(u) && !net_exited0(&r))
+        net_fail(u, "the ScreenCast sources did not unpack; see unpack.err");
+    net_run_free(&r);
+}
+
+/** Run the probe's subcommand `command` with `arg`, or none when it is
+ * NULL, as evidence `id`, and report assertion `id`: its exit 0 with
+ * `token` in its output. Give the output, which the caller frees, or NULL
+ * when the assertion failed. */
+static char *probe(struct net_case *u, struct net_boot *b, const char *id, const char *command,
+                   const char *arg, const char *token)
+{
+    const char *argv[] = {"/usr/bin/python3", "-I", PROBE, command, arg, NULL};
+    struct net_run r;
+    char *out = NULL;
+    int held;
+
+    net_guest(u, b->m, argv, NULL, NULL, id, &r);
+    held = net_ok(u) && net_exited0(&r) && r.out != NULL && strstr(r.out, token) != NULL;
+    net_assert(u, id, held, "%s %s gave no \"%s\"; see %s and %s.err", PROBE, command, token, id,
+               id);
+    if (held) {
+        out = r.out;
+        r.out = NULL;
+    }
+    net_run_free(&r);
+    return out;
+}
+
+/** Send QMP's `execute` with `arguments`, failing the case on an error. */
+static void qmp(struct net_case *u, struct net_boot *b, const char *execute, const char *arguments)
+{
+    char *reply = NULL;
+
+    if (net_ok(u) && etude_qmp(b->m, execute, arguments, &reply) != ETUDE_OK)
+        net_fail(u, "QMP %s %s: %s", execute, arguments, reply != NULL ? reply : "no reply");
+    free(reply);
+}
+
+/** Press the keys of `keys`, QMP's qcodes ended by NULL, together, and
+ * release them. */
+static void chord(struct net_case *u, struct net_boot *b, const char *const keys[])
+{
+    char arguments[256];
+    size_t n;
+    unsigned i;
+
+    n = (size_t)snprintf(arguments, sizeof(arguments), "{\"keys\": [");
+    for (i = 0; keys[i] != NULL && n < sizeof(arguments); i++)
+        n += (size_t)snprintf(arguments + n, sizeof(arguments) - n,
+                              "%s{\"type\": \"qcode\", \"data\": \"%s\"}", i ? ", " : "", keys[i]);
+    if (n < sizeof(arguments))
+        snprintf(arguments + n, sizeof(arguments) - n, "]}");
+    qmp(u, b, "send-key", arguments);
+}
+
+/** Press and release one key, qcode `key`, with Shift when `shift` is set. */
+static void key(struct net_case *u, struct net_boot *b, const char *key, int shift)
+{
+    const char *keys[3];
+
+    keys[0] = shift ? "shift" : key;
+    keys[1] = shift ? key : NULL;
+    keys[2] = NULL;
+    chord(u, b, keys);
+}
+
+/** Type `text`, of lowercase and uppercase letters, digits, spaces and
+ * the characters " >/.-_", on a US keyboard, and press Return after it. */
+static void type(struct net_case *u, struct net_boot *b, const char *text)
+{
+    static const struct {
+        char c;
+        const char *qcode;
+        int shift;
+    } marks[] = {{' ', "spc", 0}, {'>', "dot", 1},   {'/', "slash", 0},
+                 {'.', "dot", 0}, {'-', "minus", 0}, {'_', "minus", 1}};
+    char letter[2];
+    unsigned i;
+
+    for (; *text != '\0' && net_ok(u); text++) {
+        letter[1] = '\0';
+        if (*text >= 'a' && *text <= 'z') {
+            letter[0] = *text;
+            key(u, b, letter, 0);
+        } else if (*text >= 'A' && *text <= 'Z') {
+            letter[0] = (char)(*text - 'A' + 'a');
+            key(u, b, letter, 1);
+        } else if (*text >= '0' && *text <= '9') {
+            letter[0] = *text;
+            key(u, b, letter, 0);
+        } else {
+            for (i = 0; i < sizeof(marks) / sizeof(marks[0]) && marks[i].c != *text; i++)
+                ;
+            if (i == sizeof(marks) / sizeof(marks[0]))
+                net_fail(u, "the scenario cannot type '%c'", *text);
+            else
+                key(u, b, marks[i].qcode, marks[i].shift);
+        }
+    }
+    key(u, b, "ret", 0);
+}
+
+/** Dump the screen into evidence `name` and give its path, or NULL after
+ * failing the case. */
+static const char *screen(struct net_case *u, struct net_boot *b, const char *name)
+{
+    char args[4400], text[4200];
+    const char *path;
+
+    if (!net_ok(u))
+        return NULL;
+    path = etude_evidence(u->c, name);
+    if (path == NULL || net_json_text(u, path, text, sizeof(text)) == NULL)
+        return NULL;
+    snprintf(args, sizeof(args), "{\"filename\": \"%s\"}", text);
+    qmp(u, b, "screendump", args);
+    return net_ok(u) ? path : NULL;
+}
+
+/** Read the P6 picture of 8-bit samples at `path`: give its pixels, from
+ * malloc, and its size in `*w` and `*h`, or NULL when it is none. */
+static unsigned char *picture(const char *path, unsigned *w, unsigned *h)
+{
+    FILE *f = fopen(path, "rb");
+    unsigned max = 0;
+    unsigned char *px = NULL;
+    size_t n;
+
+    if (f == NULL)
+        return NULL;
+    if (fscanf(f, "P6 %u %u %u", w, h, &max) == 3 && max == 255 && fgetc(f) != EOF && *w > 0 &&
+        *h > 0 && *w <= 16384 && *h <= 16384) {
+        n = (size_t)*w * *h * 3;
+        px = malloc(n);
+        if (px != NULL && fread(px, 1, n, f) != n) {
+            free(px);
+            px = NULL;
+        }
+    }
+    fclose(f);
+    return px;
+}
+
+/** Report assertion `draw`: the screen dump `path` is `width` by `height`,
+ * the size the probe's client was drawn at, and at least COLOUR_PERCENT of
+ * its samples, one pixel in 16 each way, show the client's colour. */
+static void judge_colour(struct net_case *u, const char *path, unsigned width, unsigned height)
+{
+    unsigned w = 0, h = 0, x, y;
+    unsigned long seen = 0, same = 0;
+    unsigned char *px = path != NULL ? picture(path, &w, &h) : NULL;
+    const unsigned char *p;
+
+    if (px != NULL)
+        for (y = 8; y < h; y += 16)
+            for (x = 8; x < w; x += 16) {
+                p = px + ((size_t)y * w + x) * 3;
+                seen++;
+                same += memcmp(p, colour, 3) == 0;
+            }
+    net_assert(u, "draw",
+               px != NULL && w == width && h == height && seen > 0 &&
+                   same * 100 >= seen * COLOUR_PERCENT,
+               "the screen dump is %ux%u with %lu of %lu samples of the colour %02x%02x%02x; the "
+               "client drew %ux%u; see draw.ppm",
+               w, h, same, seen, colour[0], colour[1], colour[2], width, height);
+    free(px);
+}
+
+/** Give whether the files at `a` and `b` hold the same bytes. */
+static int same_file(const char *a, const char *b)
+{
+    FILE *f = fopen(a, "rb"), *g = fopen(b, "rb");
+    int c, d, same = f != NULL && g != NULL;
+
+    while (same) {
+        c = fgetc(f);
+        d = fgetc(g);
+        same = c == d;
+        if (c == EOF)
+            break;
+    }
+    if (f != NULL)
+        fclose(f);
+    if (g != NULL)
+        fclose(g);
+    return same;
+}
+
+/** Wait half a second between two screen dumps, which only spaces QMP's
+ * requests: what follows waits for what the dumps show. */
+static void pause_half(void)
+{
+    const struct timespec half = {0, 500000000L};
+
+    nanosleep(&half, NULL);
+}
+
+/** Dump the screen every half second, into the evidence `menu-a.ppm` and
+ * `menu-b.ppm` in turn, until two dumps in a row are the same, and give the
+ * last one's path in `settled`, of `size` bytes; the step's bound ends a
+ * wait for a screen that never settles. */
+static void settle(struct net_case *u, struct net_boot *b, char *settled, size_t size)
+{
+    const char *path;
+    char last[4096] = "";
+    unsigned n;
+
+    for (n = 0; net_ok(u); n++) {
+        if (n > 0)
+            pause_half();
+        path = screen(u, b, n % 2 ? "menu-b.ppm" : "menu-a.ppm");
+        if (path == NULL || strlen(path) >= sizeof(last) || strlen(path) >= size)
+            return;
+        if (n > 0 && same_file(last, path)) {
+            strcpy(settled, path);
+            return;
+        }
+        strcpy(last, path);
+    }
+}
+
+/** Dump the screen every half second into evidence `name` until it differs
+ * from the file `before`; the step's bound ends a wait for a screen that
+ * never changes. */
+static void changed(struct net_case *u, struct net_boot *b, const char *before, const char *name)
+{
+    const char *path;
+
+    while (net_ok(u)) {
+        pause_half();
+        path = screen(u, b, name);
+        if (path != NULL && !same_file(before, path))
+            return;
+    }
+}
+
+/* A guest command that waits for input from the machine. */
+struct driven {
+    const char *id;          /* its evidence */
+    const char *const *argv; /* the command */
+    const char *before;      /* the text it prints when it waits for first(), or NULL */
+    void (*first)(struct net_case *u, struct net_boot *b); /* the input before ready */
+    const char *ready; /* the text it prints when it waits for input */
+    void (*input)(struct net_case *u, struct net_boot *b); /* the input */
+    const char *token;                                     /* the text of its success */
+};
+
+/** Start the command of `d`, wait for its texts and give the machine their
+ * inputs, collect the command, and give whether it exited 0 with its
+ * token. */
+static int driven(struct net_case *u, struct net_boot *b, const struct driven *d)
+{
+    struct etude_guest_result result;
+    struct net_run r;
+    const char *path;
+    int started = 0, held;
+
+    memset(&r, 0, sizeof(r));
+    if (net_ok(u)) {
+        started = etude_guest_start(b->m, d->argv, NULL, NULL) == ETUDE_OK;
+        if (!started)
+            net_fail(u, "%s did not start", d->argv[1]);
+    }
+    if (net_ok(u) && d->before != NULL) {
+        if (etude_guest_output_wait(b->m, d->before) != ETUDE_OK)
+            net_fail(u, "%s never printed \"%s\"", d->id, d->before);
+        else
+            d->first(u, b);
+    }
+    if (net_ok(u) && etude_guest_output_wait(b->m, d->ready) != ETUDE_OK)
+        net_fail(u, "%s never printed \"%s\"", d->id, d->ready);
+    if (net_ok(u))
+        d->input(u, b);
+    if (started && etude_guest_finish(b->m, !net_ok(u), d->id, &result) == ETUDE_OK) {
+        path = etude_evidence(u->c, d->id);
+        r.end = result.termination;
+        r.out = net_file(path != NULL ? path : "");
+    }
+    held = net_ok(u) && r.out != NULL && net_exited0(&r) && strstr(r.out, d->token) != NULL;
+    net_run_free(&r);
+    return held;
+}
+
+/** Press Ctrl+J, which ends any partial line, then the word and Ctrl+J
+ * again, so that the console's reader reads the word as a line of its
+ * own. */
+static void console_input(struct net_case *u, struct net_boot *b)
+{
+    static const char *const newline[] = {"ctrl", "j", NULL};
+    unsigned i;
+
+    chord(u, b, newline);
+    for (i = 0; i < sizeof(console_keys) / sizeof(console_keys[0]); i++)
+        key(u, b, console_keys[i], 0);
+    chord(u, b, newline);
+}
+
+/** Type a word on the machine's keyboard and give whether the console's
+ * reader, etude-guest, received it, as evidence `keyboard`. The word is
+ * typed while a guest command waits for it in etude-guest's log, a command
+ * that says nothing until then, so that no frame of the channel crosses
+ * the console while the keys come. */
+static int keyboard(struct net_case *u, struct net_boot *b)
+{
+    static const char *const seen[] = {"/bin/sh", "-c",
+                                       "w='not a frame: " CONSOLE_WORD
+                                       "'; l=/tmp/etude-guest/guest.log; "
+                                       "echo 'desktops: console: waiting for the word'; "
+                                       "until grep -q \"$w\" $l; do sleep 0.1; done; "
+                                       "echo \"desktops: result: keyboard: $(grep -c \"$w\" $l)\"",
+                                       NULL};
+    static const struct driven word = {"keyboard",
+                                       seen,
+                                       NULL,
+                                       NULL,
+                                       "desktops: console: waiting for the word",
+                                       console_input,
+                                       "desktops: result: keyboard: 1"};
+
+    return driven(u, b, &word);
+}
+
+/** Press Ctrl+Alt+Backspace, which ends Weston. */
+static void terminate(struct net_case *u, struct net_boot *b)
+{
+    static const char *const keys[] = {"ctrl", "alt", "backspace", NULL};
+
+    chord(u, b, keys);
+}
+
+/** Start the session of `d` again and end it by its own logout, which the
+ * kiosk takes from the keyboard, as assertion `logout`. */
+static void logout(struct net_case *u, struct net_boot *b, const struct desktop *d)
+{
+    static const char *const argv[] = {"/usr/bin/python3", "-I", PROBE, "logout", NULL};
+    static const char token[] = "desktops: result: logout: ";
+    static const struct driven kiosk = {"logout",  argv, NULL, NULL, "desktops: ready: logout",
+                                        terminate, token};
+
+    if (strcmp(d->name, "kiosk") != 0) {
+        free(probe(u, b, "logout", "logout", NULL, token));
+        return;
+    }
+    net_assert(u, "logout", driven(u, b, &kiosk),
+               "the kiosk did not end by Ctrl+Alt+Backspace; see logout and logout.err");
+}
+
+/** Once the screen has settled, open the menu of `d` by its key, once the
+ * screen shows it type Foot and Return, and report assertion `menu` by
+ * foot's toplevel; in a desktop of no menu, press Super, type the same, and
+ * report that no foot runs. A desktop still drawing its panel when the key
+ * comes would be taken for the menu, and the name typed before it. */
+static void menu(struct net_case *u, struct net_boot *b, const struct desktop *d)
+{
+    char saved[4096];
+
+    if (d->menu == NULL) {
+        key(u, b, "meta_l", 0);
+        type(u, b, "Foot");
+        free(probe(u, b, "menu", "nomenu", NULL, "desktops: result: menu: none"));
+        return;
+    }
+    saved[0] = '\0';
+    settle(u, b, saved, sizeof(saved));
+    if (!net_ok(u) || saved[0] == '\0')
+        return;
+    chord(u, b, d->menu);
+    changed(u, b, saved, "menu-open.ppm");
+    type(u, b, "Foot");
+    free(probe(u, b, "menu", "menu", "foot", "desktops: result: menu: foot toplevel"));
+}
+
+/** Draw the client's colour full screen and judge the screen dump, as
+ * assertion `draw`. */
+static void draw(struct net_case *u, struct net_boot *b)
+{
+    const char *argv[] = {"/usr/bin/python3", "-I", PROBE, "draw", NULL};
+    const char *found;
+    unsigned w = 0, h = 0;
+    struct net_run r;
+
+    net_guest(u, b->m, argv, NULL, NULL, "colour", &r);
+    found = net_ok(u) && net_exited0(&r) && r.out != NULL
+                ? net_find(r.out, "desktops: result: draw: ")
+                : NULL;
+    if (found == NULL || sscanf(found, "desktops: result: draw: %ux%u", &w, &h) != 2)
+        net_assert(u, "draw", 0, "the client drew nothing; see colour and colour.err");
+    else
+        judge_colour(u, screen(u, b, "draw.ppm"), w, h);
+    net_run_free(&r);
+    argv[3] = "undraw";
+    net_guest(u, b->m, argv, NULL, NULL, "undraw", &r);
+    if (net_ok(u) && !net_exited0(&r))
+        net_fail(u, "the colour client did not stop; see undraw.err");
+    net_run_free(&r);
+}
+
+/** The session of desktop `d`: its start, a window's colour on the
+ * screen, its menu, ScreenCast, one session bus, and its ends. */
+static int session(struct net_case *u, const struct desktop *d)
+{
+    struct net_boot b;
+    char token[96];
+    char *out;
+    int ended;
+
+    if (net_step(u, "boot") == ETUDE_OK)
+        booted(u, &b, 1);
+    snprintf(token, sizeof(token), "desktops: result: session: %s generation ", d->name);
+    if (net_step(u, "session") == ETUDE_OK)
+        free(probe(u, &b, "session", "session", d->name, token));
+    if (net_step(u, "draw") == ETUDE_OK)
+        draw(u, &b);
+    if (net_step(u, "menu") == ETUDE_OK)
+        menu(u, &b, d);
+    if (net_step(u, "screencast") == ETUDE_OK)
+        free(d->screencast ? probe(u, &b, "screencast", "screencast", NULL,
+                                   "desktops: result: screencast: frames 60, advancing 60")
+                           : probe(u, &b, "screencast", "noscreencast", NULL,
+                                   "desktops: result: screencast: none offered"));
+    if (net_step(u, "bus") == ETUDE_OK)
+        free(probe(u, &b, "bus", "bus", NULL, "desktops: result: bus: "));
+    if (net_step(u, "end") == ETUDE_OK) {
+        out = probe(u, &b, "end", "end", NULL, "desktops: result: end: ");
+        ended = out != NULL;
+        free(out);
+        net_assert(u, "sigusr2", ended && keyboard(u, &b),
+                   "the console's keyboard did not come back after SIGUSR2; see end and keyboard");
+        logout(u, &b, d);
+    }
+    return net_end(u);
+}
+
+/** The inventory: the source's desktop directories, the installed ones,
+ * desktopctl list and the family's cases. */
+static int inventory(struct net_case *u)
+{
+    const char *argv[] = {"/usr/bin/python3", "-I", PROBE, "inventory", WORK "/inventory", NULL};
+    struct net_boot b;
+    struct net_run r;
+    int ran;
+
+    if (net_step(u, "boot") == ETUDE_OK)
+        booted(u, &b, 1);
+    if (net_ok(u) && etude_guest_put(b.m, etude_artifact(u->c, "desktops-inventory"),
+                                     WORK "/inventory", "0644") != ETUDE_OK)
+        net_fail(u, "the inventory did not reach the guest");
+    memset(&r, 0, sizeof(r));
+    if (net_step(u, "inventory") == ETUDE_OK)
+        net_guest(u, b.m, argv, NULL, NULL, "inventory", &r);
+    ran = net_ok(u) && net_exited0(&r) && r.out != NULL;
+    net_assert(u, "installed", ran && strstr(r.out, "desktops: result: installed: same: ") != NULL,
+               "/usr/share/rach2/desktops differs from vendor/gnu/desktops; see inventory");
+    net_assert(u, "listed", ran && strstr(r.out, "desktops: result: listed: same: ") != NULL,
+               "desktopctl list differs from vendor/gnu/desktops; see inventory");
+    net_assert(u, "cases", ran && strstr(r.out, "desktops: result: cases: all: ") != NULL,
+               "a desktop of vendor/gnu/desktops has no case; see inventory");
+    net_run_free(&r);
+    return net_end(u);
+}
+
+/** Open a terminal in Xfce by Super+Return. */
+static void open_terminal(struct net_case *u, struct net_boot *b)
+{
+    static const char *const keys[] = {"meta_l", "ret", NULL};
+
+    chord(u, b, keys);
+}
+
+/** Type the switch's line in the terminal. */
+static void type_switch(struct net_case *u, struct net_boot *b)
+{
+    type(u, b, switch_line);
+}
+
+/** The switch: from Xfce's terminal to Sway, two requests in quick
+ * succession, a client stopped before its `ack`, the start at boot and the
+ * return to the default. */
+static int switching(struct net_case *u)
+{
+    static const char *const terminal[] = {"/usr/bin/python3", "-I", PROBE, "terminal", NULL};
+    static const struct driven from_terminal = {"switch",
+                                                terminal,
+                                                "desktops: ready: terminal",
+                                                open_terminal,
+                                                "desktops: ready: type",
+                                                type_switch,
+                                                "desktops: result: switch: accepted "};
+    const char *const sync[] = {"/bin/sync", NULL};
+    struct etude_termination end;
+    struct net_boot b;
+    struct net_run r;
+
+    if (net_step(u, "boot") == ETUDE_OK)
+        booted(u, &b, 1);
+    if (net_step(u, "terminal") == ETUDE_OK) {
+        free(probe(u, &b, "session", "session", "xfce", "desktops: result: session: xfce "));
+        net_assert(u, "switch", driven(u, &b, &from_terminal),
+                   "desktopctl switch sway from Xfce's terminal did not reach Sway; see switch");
+    }
+    if (net_step(u, "requests") == ETUDE_OK)
+        free(probe(u, &b, "requests", "requests", NULL, "desktops: result: requests: "));
+    if (net_step(u, "stopped") == ETUDE_OK)
+        free(probe(u, &b, "stopped", "stopped", NULL, "desktops: result: stopped: "));
+    if (net_step(u, "enable") == ETUDE_OK) {
+        free(probe(u, &b, "enable", "enable", NULL, "desktops: result: enable: "));
+        net_guest(u, b.m, sync, NULL, NULL, "sync", &r);
+        net_run_free(&r);
+        qmp(u, &b, "quit", NULL);
+        if (net_ok(u) && etude_wait_end(b.m, &end) != ETUDE_OK)
+            net_fail(u, "the first boot did not end");
+    }
+    if (net_step(u, "reboot") == ETUDE_OK) {
+        booted(u, &b, 2);
+        free(probe(u, &b, "booted", "booted", "sway", "desktops: result: booted: sway "));
+    }
+    if (net_step(u, "default") == ETUDE_OK)
+        free(probe(u, &b, "default", "default", NULL, "desktops: result: default: "));
+    return net_end(u);
+}
+
 /**
- * Run the case of `c`, which fails: its scenario is not yet written.
+ * Run the case of `c` by the part of its name after the last dot: the
+ * inventory, the switch, or the session of the desktop of that name.
  */
 int etude_scenario(struct etude_case *c)
 {
     struct net_case u;
+    struct desktop other;
+    const char *id = etude_case_id(c), *dot = strrchr(id, '.');
+    const char *name = dot != NULL ? dot + 1 : id;
+    unsigned i;
 
     net_case(&u, c);
-    net_fail(&u, "desktops: %s: not yet", etude_case_id(c));
-    return net_end(&u);
+    if (strcmp(name, "inventory") == 0)
+        return inventory(&u);
+    if (strcmp(name, "switch") == 0)
+        return switching(&u);
+    for (i = 0; i < sizeof(desktops) / sizeof(desktops[0]); i++)
+        if (strcmp(name, desktops[i].name) == 0)
+            return session(&u, &desktops[i]);
+    other.name = name;
+    other.menu = NULL;
+    other.screencast = 0;
+    return session(&u, &other);
 }

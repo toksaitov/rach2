@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "family_id": "machine.desktops",
-  "summary": "Each desktop of vendor/gnu/desktops in its session from the supervisor, and the inventory of the desktops, each case a boot of its own",
+  "summary": "Each desktop of vendor/gnu/desktops in its session from the supervisor, the switch between them, and the inventory of the desktops, each case a boot of its own",
   "cases": [
     {
       "case_id": "machine.desktops.xfce",
@@ -225,9 +225,21 @@
           "name": "desktops_scenario",
           "node": "tests/cases/machine/desktops_scenario",
           "per_architecture": false
+        },
+        {
+          "name": "screencast-sources",
+          "node": "tests/graphics/screencast.tar",
+          "per_architecture": false
         }
       ],
-      "timing": [],
+      "timing": [
+        {
+          "kind": "injected_delay",
+          "where": "tests/cases/machine/desktops_scenario.c:272",
+          "assumes": "a half-second pause spaces QMP's screen dumps while the scenario waits for the screen to settle and then for the menu to show; the result depends on what the dumps show, never on the elapsed host time",
+          "uncertainty_us": null
+        }
+      ],
       "native": {
         "plan": "none",
         "class": "QEMU",
@@ -456,9 +468,21 @@
           "name": "desktops_scenario",
           "node": "tests/cases/machine/desktops_scenario",
           "per_architecture": false
+        },
+        {
+          "name": "screencast-sources",
+          "node": "tests/graphics/screencast.tar",
+          "per_architecture": false
         }
       ],
-      "timing": [],
+      "timing": [
+        {
+          "kind": "injected_delay",
+          "where": "tests/cases/machine/desktops_scenario.c:272",
+          "assumes": "a half-second pause spaces QMP's screen dumps while the scenario waits for the screen to settle and then for the menu to show; the result depends on what the dumps show, never on the elapsed host time",
+          "uncertainty_us": null
+        }
+      ],
       "native": {
         "plan": "none",
         "class": "QEMU",
@@ -687,6 +711,247 @@
           "name": "desktops_scenario",
           "node": "tests/cases/machine/desktops_scenario",
           "per_architecture": false
+        },
+        {
+          "name": "screencast-sources",
+          "node": "tests/graphics/screencast.tar",
+          "per_architecture": false
+        }
+      ],
+      "timing": [],
+      "native": {
+        "plan": "none",
+        "class": "QEMU",
+        "reason": "the case reads QEMU's virtio-gpu display through QMP"
+      }
+    },
+    {
+      "case_id": "machine.desktops.switch",
+      "behavior": "desktopctl switch from a terminal of the Xfce session to Sway, two requests acknowledged in the reverse order, a client stopped before its ack, the chosen session started at boot with no signal, and the return to Xfce",
+      "units": [
+        "vendor/gnu/desktops",
+        "vendor/gnu/desktop"
+      ],
+      "domain": "machine",
+      "architectures": [
+        "x86_64"
+      ],
+      "workload": {
+        "arguments": [],
+        "inputs": {},
+        "repetitions": 1,
+        "seed": null
+      },
+      "requirements": {
+        "host_api": "c",
+        "tools": [],
+        "features": {}
+      },
+      "execution": {
+        "program": "desktops_scenario",
+        "stdin": null,
+        "role": "ordinary",
+        "privileges": "an ordinary user",
+        "isolation": [
+          {
+            "fixture": "scratch"
+          }
+        ],
+        "children": "none",
+        "cleanup": "libetude-case stops the machine; the probe kills the client it stopped on every exit"
+      },
+      "steps": [
+        {
+          "step_id": "boot",
+          "stage": "boot",
+          "machine": "desktops",
+          "does": "boot the GNU root and open the guest command channel after login"
+        },
+        {
+          "step_id": "terminal",
+          "stage": "execute",
+          "machine": "desktops",
+          "does": "start Xfce, open its terminal by Super+Return and type desktopctl switch sway there, as uid 1001; wait for the reply's generation from outside the session"
+        },
+        {
+          "step_id": "requests",
+          "stage": "execute",
+          "machine": "desktops",
+          "does": "as uid 1001, request a switch to Sway and then to Xfce on two connections and acknowledge them in the reverse order"
+        },
+        {
+          "step_id": "stopped",
+          "stage": "execute",
+          "machine": "desktops",
+          "does": "as uid 1001, request a switch, stop the client with SIGSTOP before its ack and wait until its generation is superseded"
+        },
+        {
+          "step_id": "enable",
+          "stage": "execute",
+          "machine": "desktops",
+          "does": "as uid 1001, switch to Sway and enable the start at boot, then end the boot"
+        },
+        {
+          "step_id": "reboot",
+          "stage": "boot",
+          "machine": "desktops",
+          "does": "boot again and read the session the supervisor started with no signal"
+        },
+        {
+          "step_id": "default",
+          "stage": "execute",
+          "machine": "desktops",
+          "does": "as uid 1001, switch to Xfce and disable the start at boot"
+        }
+      ],
+      "machines": [
+        {
+          "machine_id": "desktops",
+          "qemu": {
+            "kernel": "kernel",
+            "initrd": null,
+            "disks": [
+              {
+                "name": "gnu-disk",
+                "base": "desktops-image",
+                "cluster_bytes": 65536,
+                "bus": "virtio"
+              }
+            ],
+            "cpu": "max",
+            "processors": 4,
+            "memory_bytes": 4294967296,
+            "firmware": "direct",
+            "devices": [],
+            "boot_options": [
+              "rach2.root=ext2"
+            ],
+            "display": "virtio-vga"
+          },
+          "console": "serial",
+          "qmp": true,
+          "helper": false
+        }
+      ],
+      "services": [],
+      "assertions": [
+        {
+          "assertion_id": "session",
+          "checks": "the Xfce session runs as uid 1001, started by the supervisor",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "switch",
+          "checks": "desktopctl switch sway, typed in Xfce's terminal, wrote accepted with a later generation before Xfce ended, and desktopctl wait for that generation returned once Sway served",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "requests",
+          "checks": "both requests are answered; the later generation serves Xfce, the earlier reads superseded, and desktopctl wait for it fails",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "stopped",
+          "checks": "the stopped client's generation reads superseded and desktopctl wait for it fails, while the session, its generation and its compositor stay as they were",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "enable",
+          "checks": "after the switch and desktopctl enable, the saved choice is sway and autostart 1",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "booted",
+          "checks": "the next boot serves Sway as its first generation, started by the supervisor with no request or signal",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "default",
+          "checks": "after desktopctl switch xfce and desktopctl disable, Xfce serves, the choice is xfce and autostart 0",
+          "source": "scenario"
+        }
+      ],
+      "branches": [],
+      "termination": {
+        "end": "exited",
+        "value": 0
+      },
+      "progress": [
+        {
+          "witness_id": "stage",
+          "kind": "step",
+          "means": "a step of the manifest has ended",
+          "limit": 7
+        }
+      ],
+      "bounds": {
+        "case": {
+          "floor_us": 5000000,
+          "initial_us": 1320000000,
+          "ceiling_us": 3960000000
+        },
+        "gap": {
+          "floor_us": 1000000,
+          "initial_us": 900000000,
+          "ceiling_us": 2700000000
+        },
+        "stages": {
+          "prepare": {
+            "floor_us": 100000,
+            "initial_us": 30000000,
+            "ceiling_us": 120000000
+          },
+          "boot": {
+            "floor_us": 1000000,
+            "initial_us": 900000000,
+            "ceiling_us": 1800000000
+          },
+          "cleanup": {
+            "floor_us": 100000,
+            "initial_us": 30000000,
+            "ceiling_us": 120000000
+          }
+        }
+      },
+      "resources": {
+        "cpu_millis": 4000,
+        "cpu_ceiling_millis": 4000,
+        "memory_bytes": 5368709120,
+        "disk_bytes": 21474836480,
+        "locks": [],
+        "ports": 0,
+        "loop_devices": 0
+      },
+      "prepare": [
+        {
+          "name": "kernel",
+          "node": "rach2/kernel",
+          "per_architecture": true
+        },
+        {
+          "name": "desktops-image",
+          "node": "images/desktops-test.disk",
+          "per_architecture": true
+        },
+        {
+          "name": "demo-password",
+          "node": "tests/cases/credentials/rach2_demo_password",
+          "per_architecture": false
+        },
+        {
+          "name": "desktops-probe",
+          "node": "tests/graphics/desktops.py",
+          "per_architecture": false
+        },
+        {
+          "name": "desktops_scenario",
+          "node": "tests/cases/machine/desktops_scenario",
+          "per_architecture": false
+        },
+        {
+          "name": "screencast-sources",
+          "node": "tests/graphics/screencast.tar",
+          "per_architecture": false
         }
       ],
       "timing": [],
@@ -867,6 +1132,16 @@
         {
           "name": "desktops_scenario",
           "node": "tests/cases/machine/desktops_scenario",
+          "per_architecture": false
+        },
+        {
+          "name": "screencast-sources",
+          "node": "tests/graphics/screencast.tar",
+          "per_architecture": false
+        },
+        {
+          "name": "desktops-inventory",
+          "node": "tests/graphics/desktops.inventory",
           "per_architecture": false
         }
       ],
