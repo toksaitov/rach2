@@ -1,4 +1,4 @@
-# shellcheck shell=sh disable=SC2034 # the apps fetcher reads the variables
+# shellcheck shell=sh disable=SC2034 # fetch_agents.sh -l apps reads them
 # zoom, Zoom Workplace for Linux, Zoom's client for meetings, chat and screen
 # sharing; a Qt 6 program with its own Qt, FFmpeg and an embedded Chromium
 # (CEF) under /opt/zoom, Zoom's own Debian package for amd64. Zoom signs no

@@ -1,0 +1,60 @@
+# The apps layer
+
+This directory adds to the x86-64 [GNU system](../Readme.md) desktop programs that their vendors publish for Linux and that Debian does not package: each vendor's own build, fetched for the person who builds the image, checked against a pinned digest, and installed unmodified under its own license, with the Debian packages it depends on taken into the [desktops layer's](../desktops/Readme.md) closure. Nothing of a package is committed but its recipe, its list of Debian packages and the configuration the root gives it. The layer has one package, Zoom Workplace, `zoom`. A package is installed only when the builder names it.
+
+## Use
+
+`GNU_APPS` lists the packages the GNU root gets, by the names of their recipes in [`packages/`](packages), or is `all` for every package; it is empty by default. The packages are x86-64 programs, so the variable needs `ARCH=x86_64`:
+
+    make ARCH=x86_64 GNU_APPS=zoom os-real-gnu-ext2
+    make ARCH=x86_64 GNU_APPS=all machine
+
+`make ARCH=x86_64 GNU_APPS=zoom gnu-apps` fetches and stages the packages without building the root. A change to the list, to a recipe, to a package's Debian list or to [`root/`](root) builds the root again; [`mk/gnu-desktops.mk`](../../../mk/gnu-desktops.mk) has the rules. The release to the installed machine builds with `GNU_APPS=all` (`tools/flow/release.sh`), and so does the root `tests/run zoom` boots.
+
+On the machine each package is a directory of `/opt`, as its vendor published it, with its desktop entry in the desktops' menus. Its page in the manual says how it runs there: [zoom(1)](../../../man/man1/zoom.1).
+
+## Interfaces
+
+A package of the layer is:
+
+* `packages/NAME.sh`, its recipe, in the agents layer's format ([`../agents/Readme.md`](../agents/Readme.md#recipes)): `VERSION`, `LICENSE`, `FILES` and `NOTICES`, and the functions `package_stage`, `package_verify` and `package_check`.
+* `NAME.list`, when the program needs Debian's libraries: the Debian packages it depends on, in the Debian layer's format ([`../debian/Readme.md`](../debian/Readme.md)), each a concrete trixie package. The desktops closure takes it when `GNU_APPS` selects the package.
+
+`root/` holds the files the root gets when `GNU_APPS` selects any package, copied as they are, as a desktop's `root/` is.
+
+## Sources and license
+
+| Package | Version | License | From | Pinned by |
+| --- | --- | --- | --- | --- |
+| [`zoom`](packages/zoom.sh) | 7.2.5.6661 | Zoom Terms of Service | `zoom_amd64.deb` at `https://cdn.zoom.us/prod/7.2.5.6661/` | its SHA-256, `5cd7b9f1e6dc7226a44193df23d0664790496e8267f26152b0cbbd5888025444`, and its control file's package, version and architecture |
+
+A package keeps its vendor's license, which the recipe names in `LICENSE` and installs beside the program; `NOTICES` lists those files, and the stage fails without them. Zoom publishes neither a digest nor a signature for its package, so the pin is the digest of the file as it was first fetched for this layer. The package has no license file, and its control file's `License` reads "see https://www.zoom.us/", so the recipe writes `/usr/share/doc/zoom/copyright`, which names Zoom's [Terms of Service](https://www.zoom.com/en/trust/terms/). Zoom is proprietary: the recipe fetches it for the person who builds the image, and nothing of it is redistributed. The recipes, the lists and `root/` are in-house.
+
+## Design
+
+### Fetching and staging
+
+`fetch_agents.sh -l apps NAME...` fetches, checks and stages a package as it does the agents' ([`../agents/Readme.md`](../agents/Readme.md#fetching-and-staging)): its downloads go once to `../downloads/apps/NAME/`, which Git ignores, and are checked against their digests at each use, and the stage is `apps/NAME/` of the layer's build tree, `build/x86_64/vendor/gnu/apps/NAME/`, made from nothing. Make runs it behind a stamp for each package, `apps/NAME.stamp`. [`install_root.sh`](../install_root.sh) copies each selected stage into the root after the agents' packages, and refuses a file the root already has.
+
+### Zoom
+
+Zoom's package is a Debian package, `zoom_amd64.deb`, which `package_verify` checks names `zoom`, version 7.2.5.6661, for amd64, and `package_stage` unpacks with `dpkg-deb -x`, unmodified: `/opt/zoom`, with Zoom's programs, its own Qt 6, FFmpeg and CEF, Chromium embedded as `ZoomWebviewHost`; `/usr/bin/zoom`, an absolute link to `/opt/zoom/ZoomLauncher`; the desktop entry `Zoom.desktop`; its icons; and its MIME type, `application/x-zoom`. `package_check` requires `/opt/zoom/version.txt` to read the recipe's version and the three programs to be there.
+
+Its maintainer scripts are not run. What its postinst does is done as follows:
+
+* It runs `update-mime-database` and `update-desktop-database` over the system's directories. `install_root.sh` runs both over the whole root once every part is in it, since an index of one stage would be the wrong index for the root. The desktop database maps the entry's scheme handlers, `zoommtg:` and `zoomus:` among them, to Zoom, which is how a meeting's link in the browser reaches it.
+* It makes `/opt/zoom/cef/chrome_sandbox` set-uid root, for a Chromium that cannot make a user namespace. Rach2 lets every account make one, so CEF uses its namespace sandbox, as Debian's own Chromium does. The image's set-id guard refuses a set-id file its manifest does not declare, so the helper keeps the mode 0755 the package gives it.
+* It writes an AppArmor profile only where `/etc/apparmor.d/abi/4.0` exists. Rach2 has no AppArmor, so there is none.
+
+[`zoom.list`](zoom.list) has the package's `Depends`, read from its control file: 30 names, 29 packages, since `libgbm1` is named twice. Each is mapped to the trixie amd64 package that satisfies it at the snapshot the Debian layer pins, `libglib2.0-0` to `libglib2.0-0t64`, which provides it, and the others to themselves, and each is pinned at the version that snapshot resolves, so that a moved snapshot stops the closure instead of changing Zoom's libraries. The two versioned dependencies hold: `libfreetype6` 2.13.3+dfsg-1+deb13u1 is at least 2.6, and `libgbm1` 25.0.7-2+deb13u1 at least 17.1.0~rc2. Its `Recommends`, `libegl1-mesa` and `libgl1-mesa-glx`, name packages trixie no longer has; their successors, `libegl1` and `libgl1`, are in the desktop closure. With their own dependencies the list resolves to 239 packages, of which the desktop, video and games closures lack 32, `ibus` and its GObject bindings the largest part. The ports supply `libatomic1` and `libsqlite3-0`'s libraries, so `install_root.sh` leaves those two out of the root.
+
+[`root/etc/skel/.config/zoomus.conf`](root/etc/skel/.config/zoomus.conf) sets `enableWaylandShare=true`, so that Zoom shares the screen through the desktop portal's ScreenCast and PipeWire, and `xwayland=false`, so that it runs as a Wayland client with no X server. The session copies `/etc/skel` into the desktop user's home on its first session, overwriting nothing, so a setting changed in Zoom survives the next session ([`../desktop/Readme.md`](../desktop/Readme.md)). Zoom's desktop entry is used as it is: its `Exec=/usr/bin/zoom %U` runs `ZoomLauncher`, which starts `/opt/zoom/zoom`.
+
+## Limits
+
+* The packages are for x86-64 only, and the layer builds on an x86-64 Linux host or in the tooling machine, as the rest of the GNU layer does.
+* Zoom 7.2.5 stops a few seconds after its start when PulseAudio has neither sink nor source, as on a machine with no sound device.
+
+## Tests
+
+`tests/run zoom` boots a root with every package of this layer and starts Zoom from its desktop entry in the Xfce session ([`tests/system/suites.md`](../../../tests/system/suites.md)).
