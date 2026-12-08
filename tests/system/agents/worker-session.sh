@@ -20,7 +20,7 @@
 # board, the calls made to gh, the origin and the program's digest before
 # and after the loop; the case judges them on the host with every recorded
 # request. The loop's environment has the settings of the claude-print row
-# and the model, which worker.sh does not choose.
+# and the model, which worker.sh chooses only with `-m`.
 # hosts: fakeapi.test api.anthropic.com platform.claude.com claude.com
 # hosts: downloads.claude.ai raw.githubusercontent.com
 # hosts: http-intake.logs.us5.datadoghq.com
