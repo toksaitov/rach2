@@ -406,13 +406,18 @@ class Desktop:
 
     def click(self, x, y, size):
         """Move the pointer to `x`, `y` of the screen of `size` and press
-        and release its left button."""
+        and release its left button.
+
+        The pointer comes from a point 10 pixels off and then moves onto the
+        target, as a hand moves it: Zoom's settings window on the Lenovo
+        took no press whose pointer had jumped onto it in one motion."""
         width, height = size
-        now = int(time.monotonic() * 1000) & 0xffffffff
-        self.wl.send(self.pointer, 1, struct.pack("=IIIII", now, x, y, width, height))
-        self.wl.send(self.pointer, 4)  # frame
-        self.wl.roundtrip()
-        pause(0.2)
+        for px, py in ((min(x + 10, width - 1), min(y + 10, height - 1)), (x, y)):
+            now = int(time.monotonic() * 1000) & 0xffffffff
+            self.wl.send(self.pointer, 1, struct.pack("=IIIII", now, px, py, width, height))
+            self.wl.send(self.pointer, 4)  # frame
+            self.wl.roundtrip()
+            pause(0.2)
         for state in (1, 0):
             now = int(time.monotonic() * 1000) & 0xffffffff
             self.wl.send(self.pointer, 2, struct.pack("=III", now, BTN_LEFT, state))
