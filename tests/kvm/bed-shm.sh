@@ -249,7 +249,7 @@ gpu_started=0 cleaned=0
 session_owed=0
 # The compositor's settings, their copy saved before the flyby, and the
 # flyby's keeper, whose preparation writes them.
-crysis_ini=/etc/xdg/weston/weston.ini crysis_ini_saved='' crysis_keep=''
+crysis_ini=/etc/rach2/weston-kiosk.ini crysis_ini_saved='' crysis_keep=''
 # NOCOPY_INTEL, for nocopy: with -g, the GPU's Venus device or a failure.
 intel=''
 [ -z "$bdf" ] || intel=1
@@ -500,28 +500,38 @@ crysis_restore_ini()
     crysis_ini_saved=''
 }
 
+# desktop_turn: the number of the last turn rach2-desktop's loop has
+# finished, from its state file, or nothing.
+desktop_turn()
+{
+    awk '$1 == "turn" { print $2 }' /run/rach2-desktop/current 2>/dev/null
+}
+
 # session_end: end the session this run started, as crysis.sh's
 # session_restore does when none ran before: USR2 to rach2-desktop, then
 # wait, 600 tries of 0.1 s at most, until a turn of its loop begun after the
-# signal has run whole, which the second `sleep 1` seen since shows, and
-# neither Weston nor the session's script is left.
+# signal has run whole, which a turn number two past the one read after the
+# signal shows, and neither Weston nor the session's script is left. Then
+# start again the session found before the run, when it was another than
+# the kiosk.
 session_end()
 {
     sup=$(cat /run/rach2-desktop.pid 2>/dev/null) && [ -n "$sup" ] || return 1
     kill -USR2 "$sup" 2>/dev/null || return 1
-    tries=0 turn='' turns=0
+    tries=0 turn=$(desktop_turn)
     while :; do
-        pause=$(pgrep -P "$sup" -fx 'sleep 1' | head -n 1)
-        if [ -n "$pause" ] && [ "$pause" != "$turn" ]; then
-            turn=$pause turns=$((turns + 1))
-        fi
-        { [ "$turns" -ge 2 ] || ! kill -0 "$sup" 2>/dev/null; } &&
+        now=$(desktop_turn)
+        { { [ -n "$turn" ] && [ -n "$now" ] && [ "$now" -ge $((turn + 2)) ]; } ||
+            ! kill -0 "$sup" 2>/dev/null; } &&
             ! pgrep -x weston > /dev/null && ! pgrep -f /usr/libexec/rach2-session > /dev/null &&
-            return 0
+            break
         tries=$((tries + 1))
         [ "$tries" -lt 600 ] || return 1
         sleep 0.1
     done
+    [ -n "$found_session" ] || return 0
+    [ "$found_session" = "$found_choice" ] || desktopctl choose "$found_session" > /dev/null || return 1
+    desktopctl start > /dev/null
 }
 
 # cleanup [end]: the run's one way out, at its normal end, which passes
@@ -615,7 +625,7 @@ cleanup()
         elif [ -n "$survivors" ]; then
             fail end "the session this run started is left running, since processes of the run are still running"
         elif session_end; then
-            pass end 'the session this run started has ended, as none ran before (bound: 60 s)'
+            pass end "the session this run started has ended${found_session:+ and $found_session has started again}, as before the run (bound: 60 s)"
         else
             fail end "the session this run started is still running 60 s after USR2: weston [$(pgrep -x weston | tr '\n' ' ')]"
         fi
@@ -646,9 +656,16 @@ fi
 # Where the desktop's log stood before anything here ran.
 services=/var/log/services
 offset=$(command stat -c %s "$services" 2>/dev/null || echo 0)
-# Whether a desktop session ran before anything here, to leave as found.
-weston_found=0
-! pgrep -x weston > /dev/null || weston_found=1
+# Whether the kiosk's Weston ran before anything here, to leave as found,
+# and otherwise the session the supervisor ran and the choice it would
+# start, to start again at the end.
+weston_found=0 found_session='' found_choice=''
+if pgrep -x weston > /dev/null; then
+    weston_found=1
+elif [ -f /run/rach2-desktop.pid ]; then
+    found_session=$(desktopctl current 2>/dev/null | awk '$1 == "session" && $2 != "none" { print $2 }')
+    found_choice=$(desktopctl current 2>/dev/null | awk '$1 == "choice" { print $2 }')
+fi
 console=$out/console.log qemu_err=$out/qemu.out
 [ -z "$bdf" ] || console=$out/gpu/console qemu_err=$out/gpu/qemu.err
 
@@ -1907,11 +1924,13 @@ desk_rows()
         return
     fi
     # After a GPU handoff the supervisor moves a running session itself.
-    # With none, as on the QEMU boot or on the Lenovo before a step, have it
-    # start one, which chooses the card now bound.
+    # With no kiosk, as on the QEMU boot or on the Lenovo before a step,
+    # have it start the kiosk, in place of its saved choice until the
+    # session's stop, which chooses the card now bound.
     [ -z "$bdf" ] || [ "$weston_found" = 1 ] || session_owed=1
     if [ -z "$bdf" ] || ! pgrep -x weston > /dev/null; then
         sup=$(cat /run/rach2-desktop.pid 2>/dev/null)
+        [ -z "$sup" ] || desktopctl choose kiosk > /dev/null || :
         [ -z "$sup" ] || kill -HUP "$sup" 2>/dev/null || :
     fi
     # With the GPU, the VM's virgl draws on its i915, which virgl names.

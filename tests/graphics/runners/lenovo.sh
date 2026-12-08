@@ -40,9 +40,11 @@
 #            `judge.py gate`
 #
 # The session is Rach2's desktop: its user `desktop`, runtime directory
-# /run/user/1001 and display wayland-0, which /run/rach2-desktop.pid's
-# supervisor starts on SIGHUP and ends on SIGUSR2; the runner leaves it as it
-# found it, running when it ran and otherwise ended. LENOVO_USER, LENOVO_RUNTIME
+# /run/user/1001 and display wayland-0, the kiosk's, which `desktopctl
+# choose kiosk` and SIGHUP to /run/rach2-desktop.pid's supervisor start and
+# SIGUSR2 ends; the runner leaves the session as it found it, the kiosk
+# running when it ran, another session started again when one ran, and
+# otherwise none. LENOVO_USER, LENOVO_RUNTIME
 # and LENOVO_DISPLAY name another, such as Debian's on the same machine;
 # LENOVO_IGT, the IGT stage's directory, LENOVO_CTS, VK-GL-CTS's, and
 # LENOVO_WEBGL, the WebGL suite's sdk/tests, other copies of those;
@@ -61,7 +63,7 @@ runtime=${LENOVO_RUNTIME:-/run/user/1001}
 display=${LENOVO_DISPLAY:-wayland-0}
 pidfile=/run/rach2-desktop.pid
 out=$here/out
-work='' found=0
+work='' found=0 found_session='' found_choice=''
 
 usage()
 {
@@ -86,29 +88,41 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# session_stop: have the desktop's supervisor end its session, so that a
-# test may take the card's master, and wait until its compositor has gone.
+# desktop_state KEY: the value of KEY in the supervisor's state, as
+# desktopctl current prints it, or nothing when there is no supervisor.
+desktop_state()
+{
+    [ -f "$pidfile" ] || return 0
+    desktopctl current 2> /dev/null | awk -v k="$1" '$1 == k { print $2 }'
+}
+
+# session_stop: have the desktop's supervisor end whatever session it runs,
+# so that a test may take the card's master, and wait until the supervisor
+# runs none and no compositor is left.
 session_stop()
 {
-    pgrep -x weston > /dev/null || return 0
+    s=$(desktop_state session)
+    { [ -n "$s" ] && [ "$s" != none ]; } || pgrep -x weston > /dev/null || return 0
     [ -f "$pidfile" ] || die "a compositor not the desktop's holds the display: $(pgrep -l -x weston | tr '\n' ' ')"
     kill -USR2 "$(cat "$pidfile")"
     tries=0
-    while pgrep -x weston > /dev/null; do
+    while pgrep -x weston > /dev/null || [ "$(desktop_state session)" != none ]; do
         tries=$((tries + 1))
-        [ "$tries" -lt 600 ] || die "weston did not end in 600 tries"
+        [ "$tries" -lt 600 ] || die "the session did not end in 600 tries"
         sleep 0.1
     done
     echo "lenovo: session: stopped"
 }
 
-# session_start: have the desktop's supervisor start the session when its
-# compositor is not up, and wait for its socket.
+# session_start: have the desktop's supervisor start the kiosk, in place of
+# its saved choice until the session's stop, when its compositor is not up,
+# and wait for its socket.
 session_start()
 {
     socket=$runtime/$display
     if [ ! -S "$socket" ] || ! pgrep -x weston > /dev/null; then
         [ -f "$pidfile" ] || die "no session compositor at $socket and no desktop supervisor"
+        desktopctl choose kiosk > /dev/null || die "the supervisor refused the kiosk"
         kill -HUP "$(cat "$pidfile")"
         tries=0
         until [ -S "$socket" ] && pgrep -x weston > /dev/null; do
@@ -120,18 +134,30 @@ session_start()
     fi
 }
 
-# session_restore: leave the session as the runner found it.
+# session_restore: leave the session as the runner found it: the kiosk
+# running, or another session started again from the choice it ran by, or
+# none.
 # shellcheck disable=SC2329 # the exit trap runs it
 session_restore()
 {
     if [ "$found" = 1 ]; then
         session_start
-    else
-        session_stop
+        return
     fi
+    session_stop
+    [ -n "$found_session" ] || return 0
+    [ "$found_session" = "$found_choice" ] || desktopctl choose "$found_session" > /dev/null
+    desktopctl start > /dev/null
+    echo "lenovo: session: $found_session started again"
 }
 
-[ ! -S "$runtime/$display" ] || ! pgrep -x weston > /dev/null || found=1
+# The session found: the kiosk's compositor serving, or another session the
+# supervisor runs, and the choice it would start.
+found_session=$(desktop_state session) found_choice=$(desktop_state choice)
+[ "$found_session" != none ] || found_session=''
+if [ -S "$runtime/$display" ] && pgrep -x weston > /dev/null; then
+    found=1 found_session=''
+fi
 
 # prepare: a work directory with a copy of the runners, which an ordinary
 # user can read and write, and the empty output directory.

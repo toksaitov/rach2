@@ -6,7 +6,7 @@
 # The workspace keeps out/ and the manifests data.before and data.after.
 set -eu
 
-child='' before=0 weston=0
+child='' before=0 weston=0 other=''
 games='Crysis.exe|wineserver|pressure-vessel|pv-adverb|srt-bwrap'
 
 # manifest FILE: record the real Crysis tree's names, metadata and links
@@ -44,13 +44,16 @@ cleanup()
             fi
             sleep 0.1
         done
-        # bed-shm.sh put weston.ini back, or failed the run and left it
-        # changed while the flyby's preparation might still write it; a
-        # session may have started on the changed file, as when QEMU ended
-        # early and the GPU came back before that; start it again, or end
-        # it if none ran before.
+        # bed-shm.sh put the kiosk's configuration back, or failed the run
+        # and left it changed while the flyby's preparation might still
+        # write it; a session may have started on the changed file, as when
+        # QEMU ended early and the GPU came back before that; start it
+        # again, or end it and start again the other session that ran, or
+        # end it if none ran before.
         if [ "$weston" = 1 ]; then
             sh ./crysis.sh session ran || status=1
+        elif [ -n "$other" ]; then
+            sh ./crysis.sh session other "$other" || status=1
         else
             sh ./crysis.sh session none || status=1
         fi
@@ -85,7 +88,11 @@ if pgrep -u desktop -f "$games" >/dev/null; then
     echo 'crysis-shm: the desktop account is already running a game or container' >&2
     exit 1
 fi
-! pgrep -x weston > /dev/null || weston=1
+if pgrep -x weston > /dev/null; then
+    weston=1
+elif [ -f /run/rach2-desktop.pid ]; then
+    other=$(desktopctl current | awk '$1 == "session" && $2 != "none" { print $2 }')
+fi
 manifest data.before
 before=1
 mkdir -m 0755 private

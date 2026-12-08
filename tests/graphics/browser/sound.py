@@ -56,11 +56,14 @@ def supervisor():
 
 
 def session_start():
-    """Start the desktop session unless its PulseAudio listens; whether it
-    was started here."""
+    """Start the kiosk session unless a session's PulseAudio listens; whether
+    it was started here. The kiosk replaces the saved choice until the
+    session's stop."""
     if PULSE.is_socket():
         return False
-    os.kill(supervisor(), signal.SIGHUP)
+    pid = supervisor()
+    subprocess.run(["desktopctl", "choose", "kiosk"], stdout=subprocess.DEVNULL, check=True)
+    os.kill(pid, signal.SIGHUP)
     while not PULSE.is_socket():
         time.sleep(0.1)
     return True

@@ -23,7 +23,9 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 /*
@@ -960,61 +962,19 @@ static int restore_gpumins(const char *dir)
 }
 
 /* The desktop's session (vendor/gnu/desktop, desktop(7)): its supervisor's
- * pid file, whose SIGHUP starts the session again, its compositor's command
- * name, and the socket the session makes once it serves. */
-#define DESKTOP_PIDFILE    "/run/rach2-desktop.pid"
-#define DESKTOP_COMPOSITOR "weston"
-#define DESKTOP_SOCKET     "/run/user/1001/wayland-0"
+ * pid file, whose SIGUSR2 ends the session, its state file, which names the
+ * session it runs and whether that session serves, and its control socket,
+ * which takes desktopctl(1)'s requests. */
+#define DESKTOP_PIDFILE "/run/rach2-desktop.pid"
+#define DESKTOP_STATE   "/run/rach2-desktop/current"
+#define DESKTOP_CONTROL "/run/rach2-desktop/control"
 
-/* The looks, 100 ms apart, within which the compositor ends after SIGTERM
- * and the session serves again after SIGHUP. */
+/* The looks, 100 ms apart, within which the session ends after SIGUSR2 and
+ * serves again after its start. */
 #define DESKTOP_LOOKS 600
 
-/**
- * Put in `pid`, of `max` entries, the processes whose command name, as
- * /proc/PID/stat gives it, is the desktop's compositor's, leaving out a
- * zombie, which has closed its files.
- *
- * @return how many there are, which may exceed `max`, or -1 when /proc
- * cannot be read.
- */
-static int compositors(pid_t *pid, int max)
-{
-    DIR *d = opendir("/proc");
-    struct dirent *e;
-    int n = 0;
-
-    if (!d)
-        return -1;
-    while ((e = readdir(d)) != NULL) {
-        char path[FIX_PATH], text[256];
-        const char *open_paren, *close_paren;
-        ssize_t len;
-        int fd;
-
-        if (!e->d_name[0] || strspn(e->d_name, "0123456789") != strlen(e->d_name) ||
-            fpath(path, "/proc/%s/stat%s", e->d_name, "") < 0 ||
-            (fd = open(path, O_RDONLY | O_CLOEXEC)) < 0)
-            continue;
-        len = read(fd, text, sizeof(text) - 1);
-        close(fd);
-        if (len <= 0)
-            continue;
-        text[len] = '\0';
-        open_paren = strchr(text, '(');
-        close_paren = strrchr(text, ')');
-        if (!open_paren || !close_paren || close_paren < open_paren ||
-            (size_t)(close_paren - open_paren - 1) != strlen(DESKTOP_COMPOSITOR) ||
-            strncmp(open_paren + 1, DESKTOP_COMPOSITOR, strlen(DESKTOP_COMPOSITOR)) != 0 ||
-            (close_paren[1] == ' ' && close_paren[2] == 'Z'))
-            continue;
-        if (n < max)
-            pid[n] = (pid_t)atol(e->d_name);
-        n++;
-    }
-    closedir(d);
-    return n;
-}
+/* The longest session name the fixture records, with its NUL. */
+#define DESKTOP_NAME 64
 
 /** Sleep for a look's 100 ms. */
 static void desktop_pause(void)
@@ -1025,60 +985,50 @@ static void desktop_pause(void)
 }
 
 /**
- * End the desktop's compositor for a case with the `console` fixture, so
- * that the case may open the framebuffer and take the card's master, which
- * the compositor holds while it runs, as one stops the display manager on
- * Linux; the line `desktop` in the attempt's record `DIR/fixtures`, written
- * first, has fixture_cleanup, or fixture_settle when etude-guest ends before
- * the case, start the session again. Nothing is done and nothing recorded
- * when no compositor runs. The supervisor starts no compositor of its own
- * after the session ends.
+ * Read the supervisor's state file: the session it runs into `name`, of
+ * DESKTOP_NAME bytes, `none` when it runs none, and into `*serving` whether
+ * that session serves.
  *
- * @return 0, or -1 when a compositor runs and the desktop's supervisor does
- * not, since what holds the display is then no session this fixture may end
- * and start again, or when the compositor has not ended after SIGTERM within
- * DESKTOP_LOOKS looks.
+ * @return 1 when a session runs, 0 when none does or there is no
+ * supervisor, or -1 when the supervisor's pid file is there and its state
+ * cannot be read.
  */
-static int desktop_stop(const char *dir)
+static int desktop_state(char *name, int *serving)
 {
-    pid_t pid[16];
-    int looks, n = compositors(pid, 16), i;
+    char text[1024], *line, *next;
+    ssize_t len;
+    int fd = open(DESKTOP_STATE, O_RDONLY | O_CLOEXEC);
 
-    if (n <= 0)
-        return n;
-    if (access(DESKTOP_PIDFILE, R_OK) < 0 || remember(dir, "desktop") < 0)
+    strcpy(name, "none");
+    *serving = 0;
+    if (fd < 0)
+        return access(DESKTOP_PIDFILE, F_OK) == 0 ? -1 : 0;
+    len = read(fd, text, sizeof(text) - 1);
+    close(fd);
+    if (len <= 0)
         return -1;
-    for (looks = 0; n > 0; looks++) {
-        if (looks == DESKTOP_LOOKS)
-            return -1;
-        for (i = 0; i < n && i < 16; i++)
-            kill(pid[i], SIGTERM);
-        desktop_pause();
-        n = compositors(pid, 16);
+    text[len] = '\0';
+    for (line = text; line && *line; line = next) {
+        next = strchr(line, '\n');
+        if (next)
+            *next++ = '\0';
+        if (strncmp(line, "session ", 8) == 0 && strlen(line + 8) < DESKTOP_NAME)
+            strcpy(name, line + 8);
+        else if (strcmp(line, "state serving") == 0)
+            *serving = 1;
     }
-    return n;
+    return strcmp(name, "none") != 0;
 }
 
-/**
- * Start the desktop's session again, once a case that desktop_stop ended it
- * for has ended: SIGHUP to the supervisor that DESKTOP_PIDFILE names, unless
- * a compositor runs and the session's socket is there, and then a wait for
- * both.
- *
- * @return 0, or -1 when the supervisor cannot be read or signalled, or the
- * session does not serve within DESKTOP_LOOKS looks.
- */
-static int desktop_start(void)
+/** Read the supervisor's pid from DESKTOP_PIDFILE; its pid, or -1. */
+static pid_t desktop_supervisor(void)
 {
     char text[32];
-    struct stat st;
     ssize_t len;
     long sup;
-    int fd, looks;
+    int fd = open(DESKTOP_PIDFILE, O_RDONLY | O_CLOEXEC);
 
-    if (compositors(NULL, 0) > 0 && stat(DESKTOP_SOCKET, &st) == 0 && S_ISSOCK(st.st_mode))
-        return 0;
-    if ((fd = open(DESKTOP_PIDFILE, O_RDONLY | O_CLOEXEC)) < 0)
+    if (fd < 0)
         return -1;
     len = read(fd, text, sizeof(text) - 1);
     close(fd);
@@ -1086,10 +1036,103 @@ static int desktop_start(void)
         return -1;
     text[len] = '\0';
     sup = atol(text);
-    if (sup <= 1 || kill((pid_t)sup, SIGHUP) < 0)
+    return sup > 1 ? (pid_t)sup : -1;
+}
+
+/**
+ * Send the request `line` on the supervisor's control socket, as
+ * desktopctl(1) does: the request, its reply, and the `ack` on which the
+ * supervisor acts.
+ *
+ * @return 0 when the supervisor accepted it, -1 when it refused it or could
+ * not be reached or answered within 60 seconds.
+ */
+static int desktop_request(const char *line)
+{
+    struct sockaddr_un sa;
+    struct timeval tv = {60, 0};
+    char reply[128];
+    size_t got = 0;
+    ssize_t n;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0), rc = -1;
+
+    if (fd < 0)
+        return -1;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    strcpy(sa.sun_path, DESKTOP_CONTROL);
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0 ||
+        connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0 ||
+        write(fd, line, strlen(line)) != (ssize_t)strlen(line) || write(fd, "\n", 1) != 1)
+        goto out;
+    while (got < sizeof(reply) - 1 && !memchr(reply, '\n', got)) {
+        n = read(fd, reply + got, sizeof(reply) - 1 - got);
+        if (n <= 0)
+            goto out;
+        got += (size_t)n;
+    }
+    if (got >= 9 && memcmp(reply, "accepted ", 9) == 0 && write(fd, "ack\n", 4) == 4)
+        rc = 0;
+out:
+    close(fd);
+    return rc;
+}
+
+/**
+ * End the desktop's session for a case with the `console` fixture, so that
+ * the case may open the framebuffer and take the card's master, which the
+ * session's compositor holds while it runs, as one stops the display
+ * manager on Linux: SIGUSR2 to the supervisor, and a wait until its state
+ * names no session. The line `desktop NAME` in the attempt's record
+ * `DIR/fixtures`, written first, has fixture_cleanup, or fixture_settle
+ * when etude-guest ends before the case, start session NAME again. Nothing
+ * is done and nothing recorded when the supervisor runs no session or there
+ * is none; the supervisor starts no session of its own after SIGUSR2.
+ *
+ * @return 0, or -1 when the supervisor's state or pid cannot be read, or
+ * the session has not ended within DESKTOP_LOOKS looks.
+ */
+static int desktop_stop(const char *dir)
+{
+    char name[DESKTOP_NAME], line[DESKTOP_NAME + 16];
+    int looks, serving, n = desktop_state(name, &serving);
+    pid_t sup;
+
+    if (n <= 0)
+        return n;
+    sup = desktop_supervisor();
+    snprintf(line, sizeof(line), "desktop %s", name);
+    if (sup < 0 || remember(dir, line) < 0 || kill(sup, SIGUSR2) < 0)
         return -1;
     for (looks = 0; looks < DESKTOP_LOOKS; looks++) {
-        if (compositors(NULL, 0) > 0 && stat(DESKTOP_SOCKET, &st) == 0 && S_ISSOCK(st.st_mode))
+        if (desktop_state(name, &serving) == 0)
+            return 0;
+        desktop_pause();
+    }
+    return -1;
+}
+
+/**
+ * Start the desktop's session `name` again, once a case that desktop_stop
+ * ended it for has ended: unless it serves already, the requests `choose
+ * NAME` and `start` to the supervisor, and a wait until its state names
+ * that session serving.
+ *
+ * @return 0, or -1 when the supervisor refuses or cannot be reached, or the
+ * session does not serve within DESKTOP_LOOKS looks.
+ */
+static int desktop_start(const char *name)
+{
+    char now[DESKTOP_NAME], line[DESKTOP_NAME + 16];
+    int looks, serving;
+
+    if (desktop_state(now, &serving) == 1 && serving && strcmp(now, name) == 0)
+        return 0;
+    snprintf(line, sizeof(line), "choose %s", name);
+    if (desktop_request(line) < 0 || desktop_request("start") < 0)
+        return -1;
+    for (looks = 0; looks < DESKTOP_LOOKS; looks++) {
+        if (desktop_state(now, &serving) == 1 && serving && strcmp(now, name) == 0)
             return 0;
         desktop_pause();
     }
@@ -1097,8 +1140,9 @@ static int desktop_start(void)
 }
 
 /** Start the desktop's session again when the attempt's record `DIR/fixtures`
- * has the line `desktop`, as fixture_cleanup does once the case has ended; 0,
- * or -1 when the record cannot be read or the session does not start. */
+ * has the line `desktop NAME`, as fixture_cleanup does once the case has
+ * ended; 0, or -1 when the record cannot be read or the session does not
+ * start. */
 static int restore_desktop(const char *dir)
 {
     char text[8192];
@@ -1108,8 +1152,8 @@ static int restore_desktop(const char *dir)
     if (n < 0)
         return -1;
     while (n-- > 0)
-        if (strcmp(line[n], "desktop") == 0)
-            return desktop_start();
+        if (strncmp(line[n], "desktop ", 8) == 0)
+            return desktop_start(line[n] + 8);
     return 0;
 }
 
@@ -1608,7 +1652,7 @@ int fixture_settle(const char *dir)
             rc = -1;
         if (strncmp(line[n], "gpumin ", 7) == 0 && restore_gpumin(line[n]) < 0)
             rc = -1;
-        if (strcmp(line[n], "desktop") == 0 && desktop_start() < 0)
+        if (strncmp(line[n], "desktop ", 8) == 0 && desktop_start(line[n] + 8) < 0)
             rc = -1;
     }
     if (detach_left(dir) < 0)

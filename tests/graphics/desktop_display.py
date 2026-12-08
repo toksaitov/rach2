@@ -22,7 +22,7 @@ import time
 import urllib.parse
 
 SERVICES = Path("/var/log/services")
-INI = Path("/etc/xdg/weston/weston.ini")
+INI = Path("/etc/rach2/weston-kiosk.ini")
 SUPERVISOR = Path("/run/rach2-desktop.pid")
 ENV = ("export XDG_RUNTIME_DIR=/run/user/1001 WAYLAND_DISPLAY=wayland-0 "
        "PULSE_SERVER=unix:/run/user/1001/pulse/native XDG_SESSION_TYPE=wayland; ")
@@ -133,10 +133,12 @@ def supervisor():
 
 
 def restart():
-    """Start the session, or start it again, through the supervisor and wait
-    for its output."""
+    """Start the kiosk session, or start it again, through the supervisor and
+    wait for its output."""
     offset = log_size()
-    os.kill(supervisor(), signal.SIGHUP)
+    pid = supervisor()
+    subprocess.run(["desktopctl", "choose", "kiosk"], stdout=subprocess.DEVNULL, check=True)
+    os.kill(pid, signal.SIGHUP)
     result = drm_output(offset)
     sockets()
     return result
@@ -211,7 +213,7 @@ def cmd_restart():
 
 
 def cmd_mode(mode):
-    """Set `mode` on the first output in weston.ini and start the session again."""
+    """Set `mode` on the first output in the kiosk's configuration and start the session again."""
     text = INI.read_text()
     renderer, output, _ = drm_output(0)
     text = re.sub(r"\n\[output\]\n(?:[^\[].*\n?)*", "\n", text).rstrip("\n") + "\n"

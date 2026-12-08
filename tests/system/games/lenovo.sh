@@ -7,15 +7,16 @@
 #
 # Run as root on a GNU root with the desktop's supervisor (vendor/gnu/desktop),
 # by hand or as the native cases games/GAME (tests/native/gpu.cases), in its
-# session, which SIGHUP starts when none runs and SIGUSR2 ends at the exit:
-# Weston's kiosk-shell on the DRM device as USER (desktop), with PulseAudio
-# on /dev/dsp. Each GAME, by default supertuxkart, 0ad and supertuxkart-i386,
-# plays its replay RUNS times (2), one run after another, through RUNNERS'
-# games.sh -d (/tmp/graphics/runners) as USER, fullscreen at WxH (1366x768,
-# the panel's mode) on the session's display, as Linux's runs on the Lenovo
-# played them under cage (dev-log/80-games/80-2.md). -s and -t give games.sh
-# its small form, for a machine that draws a frame in seconds; a run of the
-# small form is not judged.
+# kiosk session, which `desktopctl choose kiosk` and SIGHUP start when no kiosk
+# serves and SIGUSR2 ends at the exit, starting again the session it replaced:
+# Weston's kiosk-shell on the DRM device as USER (desktop), with PulseAudio on
+# /dev/dsp. Each GAME, by default supertuxkart, 0ad and supertuxkart-i386, plays
+# its replay RUNS times (2), one run after another, through RUNNERS' games.sh -d
+# (/tmp/graphics/runners) as USER, fullscreen at WxH (1366x768, the panel's
+# mode) on the session's display, as Linux's runs on the Lenovo played them
+# under cage (dev-log/80-games/80-2.md). -s and -t give games.sh its small form,
+# for a machine that draws a frame in seconds; a run of the small form is not
+# judged.
 #
 # Mesa's shader cache is OUT/cache, which every run shares, so that a
 # game's first run starts with it empty and its second finds it warm, as
@@ -116,7 +117,17 @@ cleanup()
             sleep 0.1
         done
         [ "$tries" -lt 600 ] || echo "lenovo-games: session: weston did not end" >&2
+        desktop_restore || echo "lenovo-games: session: $found_session did not start again" >&2
     fi
+}
+# The session that served before, by the supervisor's state, and the saved
+# choice; desktop_restore starts it again once the kiosk has stopped.
+found_session='' found_choice=''
+desktop_restore()
+{
+    [ -n "$found_session" ] || return 0
+    [ "$found_session" = "$found_choice" ] || desktopctl choose "$found_session" > /dev/null || return 1
+    desktopctl start > /dev/null
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -126,9 +137,10 @@ session_up()
 {
     [ -S "$run/wayland-0" ] && pgrep -x weston > /dev/null
 }
-# The desktop's supervisor starts the session on SIGHUP when none runs, and
-# the exit trap ends one started here with SIGUSR2. Weston and PulseAudio
-# start apart, so the games wait for PulseAudio's socket too.
+# The desktop's supervisor starts the kiosk on SIGHUP when none runs, in
+# place of any other session, and the exit trap ends one started here with
+# SIGUSR2. Weston and PulseAudio start apart, so the games wait for
+# PulseAudio's socket too.
 if ! session_up; then
     # The supervisor writes its pid once udev has settled and seatd is up,
     # which a case run just after the boot may come before.
@@ -138,7 +150,10 @@ if ! session_up; then
         [ "$tries" -lt 600 ] || { echo "lenovo-games: no desktop session and no supervisor" >&2; exit 1; }
         sleep 0.1
     done
+    found_session=$(desktopctl current | awk '$1 == "session" && $2 != "none" { print $2 }')
+    found_choice=$(desktopctl current | awk '$1 == "choice" { print $2 }')
     started=1
+    desktopctl choose kiosk > /dev/null
     kill -HUP "$(cat "$pidfile")"
     tries=0
     until session_up; do
