@@ -78,18 +78,18 @@ Every keyboard feeds one input layer, with one US English keymap, and is an even
 * A linear framebuffer the loader left, as GRUB does under UEFI: direct color of 8 to 32 bits a pixel or 8-bit indexed color, at least 640 by 384 pixels and below 4 GiB. The console draws its cells on it, and `/fb`'s picture is scaled onto it. In one of simpledrm's layouts it is the DRM device `simpledrm` ([fbdrm(4)](../man/man4/fbdrm.4)) when no native driver takes the screen, as with `nomodeset`; Weston draws on it with Pixman, its output `Unknown-1`.
 * QEMU's standard VGA, 1234:1111, as the DRM device `bochs-drm` ([bochs(4)](../man/man4/bochs.4)): its modes from its EDID, one plane and no rendering. Weston draws on it with Pixman, its output `Virtual-1`.
 * QEMU's virtio-gpu, 1af4:1050, as `virtio-vga` or `virtio-gpu-pci`, as the DRM device `virtio_gpu` ([virtio-gpu(4)](../man/man4/virtio-gpu.4)), with a render node: its scanouts' modes from their EDID, and 3D through virgl or Venus when the host gives them. Without them Mesa renders on the processor with llvmpipe, and Weston uses GL on the render node, its output `Virtual-1`.
-* Intel Haswell GT2 graphics, the HD 4400 (8086:0A16) among the twenty ids Linux 6.12 gives Haswell GT2, at 00:02.0: bound under `rach2.i915` as the DRM device `i915`, with its interrupts masked, forcewake, the display power well, stolen memory and the global GTT up, the firmware's framebuffer's GTT entries kept, and its MSI message on ([i915(4)](../man/man4/i915.4)). Its stolen memory is kept from the frame allocator at every boot, bound or not. It adopts the panel's picture the firmware lit on pipe A, without a mode set, and drives its planes, cursor, page flips, vblanks, pipe CRC and backlight; it renders nothing and sets no mode of its own yet.
+* Intel Haswell GT2 graphics, including the HD 4400 (8086:0A16), binds as `i915` when the kernel command line has `rach2.i915`. It takes over the firmware's display, sets modes on eDP and on HDMI, DVI and single-stream DisplayPort, and drives planes, the cursor, page flips, vblanks and the panel's backlight. Its render node runs Mesa's work on Haswell's engines. [i915(4)](../man/man4/i915.4) gives the supported modes and interfaces.
 
-The console is a client of the first card; a DRM master such as Weston takes the screen and the keyboard from it, and it takes them back when the master ends. On the GNU root Weston starts on the card at boot ([desktop(7)](../man/man7/desktop.7)). Rach2 runs no graphics processor's own rendering engine. [Display](sys/display/Readme.md) and [console(4)](../man/man4/console.4) describe the screen.
+The console uses the first DRM card. The GNU root starts the selected Wayland session at boot. Its compositor uses the seat service for display and input devices and takes DRM master while the session owns the screen. The console takes the screen and keyboard back when the session ends. [DRM](sys/drm/Readme.md), [display](sys/display/Readme.md) and [desktop(7)](../man/man7/desktop.7) describe the handoff and session.
 
 ## Audio
 
-* Intel High Definition Audio: the first PCI function of class 04:03 that is not a display's HDMI audio. The HDMI functions passed over are Intel 8086:0A0C, 0C0C, 0D0C and 160C, and every NVIDIA (10DE) and AMD (1002) function; one of them is taken only when no other audio function exists.
-* Its codec: the first that answers and is not HDMI (Intel 8086:2800 to 28FF and 29FB, any NVIDIA or AMD codec). A Conexant codec, vendor 14F1, starts with its output on the primary pin.
+* Intel High Definition Audio: the analog driver prefers a PCI function of class 04:03 with a non-HDMI codec. It plays through the codec's speakers or headphone jack and captures from a microphone when it finds an input stream and a route from the pin to an ADC. The analog mixer selects the input and sets its level.
+* Haswell display audio: Intel 8086:0A0C, 0C0C and 0D0C bind through the i915 display driver. Each active HDMI or DisplayPort sink with valid audio capabilities can play through its own OSS device.
 * The Sound Blaster 16 on the ISA bus: a DSP of version 4 or later at port 0x220, 0x240, 0x260 or 0x280, on IRQ 5 and DMA channels 1 and 5.
 * The PC speaker, through the 8254's channel 2: one square-wave tone, no samples.
 
-The kernel tries HDA, then the SB16, then the speaker, and plays one output stream; there is no capture. [Audio](sys/audio/Readme.md) has the drivers.
+The kernel tries analog HDA, then SB16, then the speaker. OSS exposes `/dev/dsp` on HDA and SB16. The kernel mixes concurrent players and gives HDA readers separate buffers from the shared input stream. On the GNU root PulseAudio opens `/dev/dsp` at 48 kHz through `module-oss` and offers `oss_output` and `oss_input` to the session's clients. [Audio](sys/audio/Readme.md), [dsp(4)](../man/man4/dsp.4) and [desktop(7)](../man/man7/desktop.7) give the interfaces.
 
 ## Network
 
@@ -150,10 +150,10 @@ The one real machine is a Lenovo G50-70 laptop: an Intel Core i3-4030U of four l
 | USB keyboards, mice, hubs and sticks | | HID, hub, mass storage | work in every socket and behind USB 2 and USB 3 hubs |
 | The soldered USB devices, the Bluetooth radio among them | | none | refused once each at boot |
 | HD Audio, with a Conexant codec 14F1:510F | 8086:9C20 | HDA | plays |
-| The processor's HDMI audio | 8086:0A0C | none | passed over |
+| The processor's HDMI audio | 8086:0A0C | HDA through i915 | see the [HDMI codec](sys/audio/Readme.md#hdmi-codec) for the limits and tests |
 | Built-in keyboard | | PS/2 | on the 8042; the sessions recorded used USB input, so the records do not say how well it works |
 | Synaptics touchpad, model 1, firmware 8.1, an image sensor | | PS/2, Synaptics | on the 8042, in absolute mode with two slots and the capabilities Linux gives it; checked against a model of the pad, not yet on the machine |
-| Screen | | the framebuffer console | 1366 by 768 under UEFI, mapped write-combining; VGA text by BIOS |
+| Screen and graphics, Intel HD 4400 | 8086:0A16 | i915, framebuffer console | 1366 by 768 panel under i915; the firmware framebuffer or VGA text serves the console without i915 |
 | VT-d units: dmar0 for the GPU, dmar1 for the rest | | VT-d | interrupt remapping on at boot, translation only for a device given to a domain; checked against a model of both units, not yet on the machine |
 | Power | | the `lynxpoint-lp` profile | power off and restart work; a press of the power button and a closed lid are not handled |
 
