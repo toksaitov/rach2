@@ -1,0 +1,6 @@
+# OBS Studio 30.2.3, Debian's packages of it at the snapshot fetch_debs.sh
+# pins: the program and its plugins, which packages/obs.sh names. The desktops
+# closure takes this list when GNU_APPS selects obs, and resolves what the two
+# depend on, libobs0t64 and Qt 6 the largest part.
+obs-studio=30.2.3+dfsg-3 amd64
+obs-plugins=30.2.3+dfsg-3 amd64
