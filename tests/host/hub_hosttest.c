@@ -1230,6 +1230,77 @@ void kirq_restore(uint32_t flags)
     irq_depth--;
 }
 
+/** Copy `n` bytes from `src` to `dst`, as the kernel's `k_memcpy`. */
+void *k_memcpy(void *dst, const void *src, size_t n)
+{
+    unsigned char *d = (unsigned char *)dst;
+    const unsigned char *s = (const unsigned char *)src;
+    size_t i;
+
+    for (i = 0; i < n; i++) {
+        d[i] = s[i];
+    }
+    return dst;
+}
+
+/* No class driver: a hub is the core's own. */
+const struct usb_class_driver *const usb_class_drivers[] = {0};
+
+/** Refuse: no row streams. */
+int xhci_iso_submit(struct xhci_ctrl *hc, int device, int endpoint,
+                    const struct usb_iso_transfer *t)
+{
+    (void)hc;
+    (void)device;
+    (void)endpoint;
+    (void)t;
+    return -1;
+}
+
+/** Refuse: no row changes an alternate setting. */
+int xhci_endpoints_reconfigure(struct xhci_ctrl *hc, int device, const int *drop, int drops,
+                               const struct usb_endpoint *add, int adds)
+{
+    (void)hc;
+    (void)device;
+    (void)drop;
+    (void)drops;
+    (void)add;
+    (void)adds;
+    return -1;
+}
+
+/** Take the note: these rows publish nothing. */
+void usb_sysfs_device_add(int index)
+{
+    (void)index;
+}
+
+/** Take the note. */
+void usb_sysfs_device_remove(int index)
+{
+    (void)index;
+}
+
+/** Report every device published, so that nothing waits on /sys. */
+int usb_sysfs_published(int index, uint32_t generation)
+{
+    (void)index;
+    (void)generation;
+    return 1;
+}
+
+/** Take the wake: no process sleeps here. */
+void class_wake(void)
+{}
+
+/** Return at once: no class driver sleeps here. */
+void class_sleep(int (*done)(void *), void *arg)
+{
+    (void)done;
+    (void)arg;
+}
+
 #include "../../rach2/sys/usb/core.c"
 #include "../../rach2/sys/usb/hub.c"
 
