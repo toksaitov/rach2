@@ -22,14 +22,14 @@ It prints the transcript, keeps every log in `OUT/screencast-debian.tar` and exi
 
 The programs alone:
 
-    pattern [-f] [-s WxH] [-n FRAMES]
+    pattern [-f] [-m] [-s WxH] [-n FRAMES]
     consumer [-i | -m] [-n FRAMES] [-r RENDER_NODE]
 
-`pattern` maps a toplevel titled `rach2-pattern`, of the size the compositor gives or WxH (640x480), or full screen with `-f`, prints its `drawing` line again whenever the compositor resizes it, and stops after FRAMES frames with `-n`, when its window is closed, or on SIGINT or SIGTERM. `consumer` offers memory alone with `-m`, and with `-i` offers a format for which EGL lists no modifier as DMA-BUF with the implicit modifier alone, as OBS Studio does, as well as in memory; it reads DMA-BUFs on RENDER_NODE, by default the first `/dev/dri/renderD*` that opens.
+`pattern` maps a toplevel titled `rach2-pattern`, of the size the compositor gives or WxH (640x480), or full screen with `-f`, prints its `drawing` line again whenever the compositor resizes it, draws position marks and a bar of the step over the pattern with `-m`, for a reader of a lossy recording such as the `obs` suite's, and stops after FRAMES frames with `-n`, when its window is closed, or on SIGINT or SIGTERM. `consumer` offers memory alone with `-m`, and with `-i` offers a format for which EGL lists no modifier as DMA-BUF with the implicit modifier alone, as OBS Studio does, as well as in memory; it reads DMA-BUFs on RENDER_NODE, by default the first `/dev/dri/renderD*` that opens.
 
 ## Results
 
-The client prints `pattern: drawing WxH window|fullscreen` with the first frame of each size and `pattern: result: steps N` at its end. The consumer prints
+The client prints `pattern: drawing WxH window|fullscreen`, with ` marks` after it when it draws them, with the first frame of each size and `pattern: result: steps N` at its end. The consumer prints
 
     consumer: offer: FORMAT dmabuf modifiers N | FORMAT dmabuf none
     consumer: offer: memory
@@ -49,6 +49,8 @@ which passes when the consumer passed and its frames' types and the types portal
 ## Design
 
 [`pattern.h`](pattern.h) encodes a 16-bit step in a checkerboard of 32-pixel squares. A square of one kind holds the step's low byte, its high byte and a check byte in red, green and blue; a square of the other kind holds their complements under a different check. The decoder samples one pixel in 8 each way and takes a sample as a step only when the sample 32 pixels to its right is of the other kind and gives the same step, so the desktop around a window, of whatever colour, gives no step; the step is the one with the most such samples, at least 64. The compositor shows the client's pixels unscaled, so the bytes reach the consumer as drawn.
+
+With `-m` the client draws five position marks over the pattern, 32 pixels in from each corner and at the centre, each a grid of three by three 32-pixel cells, white or black by a code of its own on a grey border, and the step as a bar of 16 cells of 24 pixels, low bit leftmost, each white for 1 above a cell of its complement, centred 32 pixels below the top. `pattern_marks_read` reads a frame's luma plane at those places: a cell is white or black by the mean of its middle quarter, which survives NV12's chroma and H.264's loss, a mark is found only with its own code, and a bit only when its two cells differ. No code equals another, or any code turned or mirrored, so a flipped, cropped or scaled capture misses a mark; a frame a cell's quarter narrower than the surface, as OBS's 1364-pixel recording of a 1366-pixel canvas, still reads. The marks need a surface of 704x416 or more; on a smaller one the client draws the pattern alone and says so on its standard error.
 
 The client draws into three shared-memory buffers of XRGB8888 and advances the step at each frame callback, so the step on the screen counts the frames the compositor showed of it.
 

@@ -2,16 +2,19 @@
  * pattern.c: a Wayland client that draws the moving pattern of pattern.h,
  * one step further in each frame the compositor asks for.
  *
- *   pattern [-f] [-s WxH] [-n FRAMES]
+ *   pattern [-f] [-m] [-s WxH] [-n FRAMES]
  *
  * It maps an xdg-shell toplevel titled `rach2-pattern`, of the size the
  * compositor configures, or WxH (640x480) when the compositor leaves the
  * choice to it, or full screen on the compositor's choice of output with -f,
  * and draws into shared-memory buffers of XRGB8888. Each frame callback
  * advances the step by one and draws it, so the step on the screen counts
- * the frames the compositor has shown of the window. It prints
+ * the frames the compositor has shown of the window. With -m it draws
+ * pattern.h's position marks and the step's bar over the pattern, for a
+ * reader of a lossy recording; a surface too small to hold them draws the
+ * pattern alone and says so. It prints
  *
- *   pattern: drawing WxH window|fullscreen
+ *   pattern: drawing WxH window|fullscreen[ marks]
  *   pattern: result: steps N
  *
  * the first line once the first frame of each size is committed, so a
@@ -60,6 +63,7 @@ static struct {
     int frame_due;                /* a frame callback came and nothing drew */
     int announced_w, announced_h; /* the size the last line printed */
     int fullscreen;
+    int marks;            /* -m: draw the position marks and the bar */
     unsigned long frames; /* frames to draw, 0 for no limit */
     unsigned long steps;  /* frames drawn */
     int closed;
@@ -152,6 +156,54 @@ static void fill(struct buffer *b, uint16_t step)
     }
 }
 
+/** Fill the rectangle of @w by @h at @x, @y of @b with @colour, 0xRRGGBB. */
+static void rect(struct buffer *b, int x, int y, int w, int h, uint32_t colour)
+{
+    int i, j;
+
+    for (j = y; j < y + h; j++)
+        for (i = x; i < x + w; i++)
+            b->pixels[(size_t)j * app.width + i] = 0xff000000u | colour;
+}
+
+/** Give whether the surface holds pattern.h's marks and bar. */
+static int marks_fit(void)
+{
+    return app.width >= PATTERN_MARK_MIN_W && app.height >= PATTERN_MARK_MIN_H;
+}
+
+/** Draw pattern.h's position marks and the bar of @step over @b. */
+static void fill_marks(struct buffer *b, uint16_t step)
+{
+    unsigned x, y, code;
+    int i, k, cx, cy, bar = (int)pattern_bar_left((unsigned)app.width);
+
+    for (i = 0; i < PATTERN_MARKS; i++) {
+        pattern_mark_origin(i, (unsigned)app.width, (unsigned)app.height, &x, &y);
+        code = pattern_mark_code(i);
+        rect(b, (int)x - PATTERN_MARK_BORDER, (int)y - PATTERN_MARK_BORDER,
+             PATTERN_MARK_SIZE + 2 * PATTERN_MARK_BORDER,
+             PATTERN_MARK_SIZE + 2 * PATTERN_MARK_BORDER, PATTERN_MARK_GREY);
+        for (k = 0; k < PATTERN_MARK_GRID * PATTERN_MARK_GRID; k++) {
+            cx = (int)x + k % PATTERN_MARK_GRID * PATTERN_MARK_CELL;
+            cy = (int)y + k / PATTERN_MARK_GRID * PATTERN_MARK_CELL;
+            rect(b, cx, cy, PATTERN_MARK_CELL, PATTERN_MARK_CELL,
+                 code >> k & 1 ? PATTERN_MARK_WHITE : PATTERN_MARK_BLACK);
+        }
+    }
+    rect(b, bar - PATTERN_MARK_BORDER, PATTERN_MARK_INSET - PATTERN_MARK_BORDER,
+         PATTERN_BAR_WIDTH + 2 * PATTERN_MARK_BORDER,
+         2 * PATTERN_BAR_CELL + 2 * PATTERN_MARK_BORDER, PATTERN_MARK_GREY);
+    for (k = 0; k < PATTERN_BAR_BITS; k++) {
+        int one = step >> k & 1;
+        cx = bar + k * PATTERN_BAR_CELL;
+        rect(b, cx, PATTERN_MARK_INSET, PATTERN_BAR_CELL, PATTERN_BAR_CELL,
+             one ? PATTERN_MARK_WHITE : PATTERN_MARK_BLACK);
+        rect(b, cx, PATTERN_MARK_INSET + PATTERN_BAR_CELL, PATTERN_BAR_CELL, PATTERN_BAR_CELL,
+             one ? PATTERN_MARK_BLACK : PATTERN_MARK_WHITE);
+    }
+}
+
 static void draw(void);
 
 /** Draw the next step: the compositor is ready for a new frame. */
@@ -183,6 +235,8 @@ static void draw(void)
     if (!b)
         return;
     fill(b, (uint16_t)app.steps);
+    if (app.marks && marks_fit())
+        fill_marks(b, (uint16_t)app.steps);
     app.steps++;
     b->busy = 1;
     app.frame_due = 0;
@@ -192,8 +246,11 @@ static void draw(void)
     wl_callback_add_listener(cb, &frame_listener, NULL);
     wl_surface_commit(app.surface);
     if (app.width != app.announced_w || app.height != app.announced_h) {
-        printf("pattern: drawing %dx%d %s\n", app.width, app.height,
-               app.fullscreen ? "fullscreen" : "window");
+        printf("pattern: drawing %dx%d %s%s\n", app.width, app.height,
+               app.fullscreen ? "fullscreen" : "window", app.marks && marks_fit() ? " marks" : "");
+        if (app.marks && !marks_fit())
+            fprintf(stderr, "pattern: marks need %dx%d or more\n", PATTERN_MARK_MIN_W,
+                    PATTERN_MARK_MIN_H);
         fflush(stdout);
         app.announced_w = app.width;
         app.announced_h = app.height;
@@ -295,7 +352,7 @@ static const struct wl_registry_listener registry_listener = {global, global_rem
 /** Print the usage and exit with status 2. */
 static void usage(void)
 {
-    fprintf(stderr, "usage: pattern [-f] [-s WxH] [-n FRAMES]\n");
+    fprintf(stderr, "usage: pattern [-f] [-m] [-s WxH] [-n FRAMES]\n");
     exit(2);
 }
 
@@ -308,10 +365,13 @@ int main(int argc, char **argv)
 
     app.def_w = 640;
     app.def_h = 480;
-    while ((opt = getopt(argc, argv, "fs:n:")) != -1) {
+    while ((opt = getopt(argc, argv, "fms:n:")) != -1) {
         switch (opt) {
         case 'f':
             app.fullscreen = 1;
+            break;
+        case 'm':
+            app.marks = 1;
             break;
         case 's':
             if (sscanf(optarg, "%dx%d", &app.def_w, &app.def_h) != 2 || app.def_w <= 0 ||
