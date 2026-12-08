@@ -48,15 +48,29 @@ if [ "${1:-}" != --bus ]; then
     fi
     export RACH2_DISPLAY_BACKEND RACH2_DISPLAY_RENDERER
     # wlroots' variables from the display: DRM with libinput under the
-    # seat, or headless with no input.
+    # seat, or headless with no input; and Pixman on a Pixman display or on
+    # a virtio-gpu that took no VIRTIO_GPU_F_VIRGL, the first bit of its
+    # features. There Mesa's GL is llvmpipe, and wlroots' GLES2 renderer
+    # commits each frame after glFlush alone, while llvmpipe's threads may
+    # still be drawing it; the 2D device copies the frame to the host at the
+    # commit, so the screen would keep tiles of the frame before until the
+    # next commit. Pixman draws the whole frame first. Weston waits for
+    # llvmpipe in eglSwapBuffers and keeps GL there.
     unset WLR_BACKENDS WLR_DRM_DEVICES WLR_RENDERER WLR_LIBINPUT_NO_DEVICES
+    wlr_renderer=$RACH2_DISPLAY_RENDERER
     if [ "$RACH2_DISPLAY_BACKEND" = drm ]; then
         export RACH2_DISPLAY_CARD WLR_DRM_DEVICES=$RACH2_DISPLAY_CARD
+        device=/sys/class/drm/${RACH2_DISPLAY_CARD#/dev/dri/}/device
+        driver=$(readlink "$device/driver" 2> /dev/null) || driver=
+        if [ "${driver##*/}" = virtio_gpu ] &&
+            [ "$(head -c 1 "$device/features" 2> /dev/null)" = 0 ]; then
+            wlr_renderer=pixman
+        fi
     else
         unset RACH2_DISPLAY_CARD
         export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1
     fi
-    [ "$RACH2_DISPLAY_RENDERER" != pixman ] || export WLR_RENDERER=pixman
+    [ "$wlr_renderer" != pixman ] || export WLR_RENDERER=pixman
     exec dbus-run-session -- "$0" --bus "${fields[@]:3}"
 fi
 shift
