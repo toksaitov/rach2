@@ -405,29 +405,11 @@ static int keyboard(struct net_case *u, struct net_boot *b)
     return driven(u, b, &word);
 }
 
-/** Press Ctrl+Alt+Backspace, which ends Weston. */
-static void terminate(struct net_case *u, struct net_boot *b)
+/** Start the session again and end it by its own logout, or by its
+ * compositor's TERM in a desktop that has none, as assertion `logout`. */
+static void logout(struct net_case *u, struct net_boot *b)
 {
-    static const char *const keys[] = {"ctrl", "alt", "backspace", NULL};
-
-    chord(u, b, keys);
-}
-
-/** Start the session of `d` again and end it by its own logout, which the
- * kiosk takes from the keyboard, as assertion `logout`. */
-static void logout(struct net_case *u, struct net_boot *b, const struct desktop *d)
-{
-    static const char *const argv[] = {"/usr/bin/python3", "-I", PROBE, "logout", NULL};
-    static const char token[] = "desktops: result: logout: ";
-    static const struct driven kiosk = {"logout",  argv, NULL, NULL, "desktops: ready: logout",
-                                        terminate, token};
-
-    if (strcmp(d->name, "kiosk") != 0) {
-        free(probe(u, b, "logout", "logout", NULL, token));
-        return;
-    }
-    net_assert(u, "logout", driven(u, b, &kiosk),
-               "the kiosk did not end by Ctrl+Alt+Backspace; see logout and logout.err");
+    free(probe(u, b, "logout", "logout", NULL, "desktops: result: logout: "));
 }
 
 /** Once the screen has settled, open the menu of `d` by its key, once the
@@ -524,7 +506,7 @@ static int session(struct net_case *u, const struct desktop *d)
         net_assert(u, "sigusr2", ended && keyboard(u, &b),
                    "SIGUSR2 left a process of uid 1001 or the console without its card or "
                    "keyboard; see end, end.err and keyboard");
-        logout(u, &b, d);
+        logout(u, &b);
     }
     return net_end(u);
 }

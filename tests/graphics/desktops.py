@@ -730,16 +730,13 @@ def cmd_start():
 def owned(state, name):
     """Wait until bus name `name` has an owner on the session's bus."""
     say("desktops: waiting: %s on the session bus" % name)
-    shown = replied = None
+    replied = None
     while True:
-        running = sorted(set(p["argv0"] or p["comm"] for p in desktop_procs()))
-        if running != shown:
-            say("desktops: waiting: %s: uid 1001 runs %s" % (name, ", ".join(running)))
-            shown = running
         run = subprocess.run(desktop("dbus-send --session --print-reply=literal --dest=org.freedesktop.DBus "
                                      "/org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:" + name,
                                      state), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         if run.returncode == 0 and run.stdout.split()[-1:] == ["true"]:
+            say("desktops: waiting: %s: owned" % name)
             return
         if run.stdout.strip() != replied:
             replied = run.stdout.strip()
@@ -747,20 +744,38 @@ def owned(state, name):
         time.sleep(0.5)
 
 
+def idle(state):
+    """Wait until Xfce's session manager is idle, its state 1, past the
+    start of its clients: it takes a logout in no other state."""
+    seen = None
+    while True:
+        run = subprocess.run(desktop("dbus-send --session --print-reply=literal --dest=org.xfce.SessionManager "
+                                     "/org/xfce/SessionManager org.xfce.Session.Manager.GetState", state),
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        reply = run.stdout.strip()
+        if reply != seen:
+            say("desktops: waiting: the session manager: %s" % reply)
+            seen = reply
+        if run.returncode == 0 and reply.split()[-1:] == ["1"]:
+            return
+        time.sleep(0.5)
+
+
 def cmd_logout():
     """Start the session again and end it by the desktop's own logout:
-    xfce4-session-logout in Xfce, swaymsg exit in Sway, Ctrl+Alt+Backspace
-    from the scenario in the kiosk, and the compositor's TERM in another;
+    xfce4-session-logout in Xfce, swaymsg exit in Sway, and the compositor's
+    TERM in the kiosk, whose kiosk-shell binds no key to quit, and another;
     then check that no process of uid 1001 is left."""
     state = cmd_start()
     name, pid = state["name"], state["pid"]
     if name == "xfce":
         owned(state, "org.xfce.SessionManager")
+        idle(state)
         how = "xfce4-session-logout --logout --fast"
+        say("desktops: logout: %s" % how)
         run = subprocess.run(desktop(how, state), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         if run.returncode != 0:
             fail("%s: status %d: %s" % (how, run.returncode, run.stdout.strip()))
-        say("desktops: logout: %s returned" % how)
     elif name == "sway":
         ipc = RUNTIME / ("sway-ipc.%d.%d.sock" % (UID, pid))
         while not ipc.is_socket():
@@ -768,9 +783,6 @@ def cmd_logout():
         how = "swaymsg exit"
         subprocess.run(desktop("SWAYSOCK=%s %s" % (ipc, how), state), stdout=subprocess.PIPE,
                        stderr=subprocess.STDOUT, text=True)
-    elif name == "kiosk":
-        how = "Ctrl+Alt+Backspace"
-        say("desktops: ready: logout")
     else:
         how = "SIGTERM to the compositor"
         os.kill(pid, signal.SIGTERM)
