@@ -9,8 +9,8 @@
 # manifests and utils/programs.mk, the BusyBox applets from APPLETS, the
 # applet table of the BusyBox build (build/vendor/busybox/applet_tables-main.h
 # unless named), the pages from man/, the GNU ports and the packages of the
-# agents layer from their recipes, the Debian layers' commands from their
-# commands lists, and the versions from the build scripts, the GNU layer's
+# agents and apps layers from their recipes, the Debian layers' commands from
+# their command lists, and the versions from the build scripts, the GNU layer's
 # source lists and the GRUB and keymap manifests. The licenses and the
 # purposes of the five GNU programs that are not ports, which no file states
 # in a form a script can read, are the tables LICENSES and GNU_TOOLS below,
@@ -94,6 +94,14 @@ function page(name,   s, p) {
         }
     }
     return "none"
+}
+# Print the command rows of a Debian layer or an app, with their local pages.
+function commands(path,   line, f) {
+    while ((getline line < path) > 0) {
+        if (line ~ /^[ \t]*#/ || split(line, f, " ") == 0) continue
+        printf "| `%s` | `%s` | `%s` | %s |\n", f[1], f[2], f[3], page(f[1])
+    }
+    close(path)
 }
 function base(path,   b) {
     b = path
@@ -432,12 +440,16 @@ BEGIN {
     print ""
     print "| Program | Package | Path | Page |"
     print "| --- | --- | --- | --- |"
-    while ((getline line < "vendor/gnu/debian/commands") > 0) {
-        if (line ~ /^#/) continue
-        split(line, f, " ")
-        printf "| `%s` | `%s` | `%s` | %s |\n", f[1], f[2], f[3], page(f[1])
-    }
-    close("vendor/gnu/debian/commands")
+    commands("vendor/gnu/debian/commands")
+    print ""
+    print "### Desktop sessions"
+    print ""
+    print "The desktops layer adds the commands below. The `desktopctl` program is part of the [session supervisor](../vendor/gnu/desktop/Readme.md)."
+    print ""
+    print "| Program | Package | Path | Page |"
+    print "| --- | --- | --- | --- |"
+    printf "| `desktopctl` | in-house | `/usr/bin/desktopctl` | %s |\n", page("desktopctl")
+    commands("vendor/gnu/desktops/commands")
     print ""
     print "### Games packages"
     print ""
@@ -445,12 +457,7 @@ BEGIN {
     print ""
     print "| Program | Package | Path | Page |"
     print "| --- | --- | --- | --- |"
-    while ((getline line < "vendor/gnu/games/commands") > 0) {
-        if (line ~ /^#/) continue
-        split(line, f, " ")
-        printf "| `%s` | `%s` | `%s` | %s |\n", f[1], f[2], f[3], page(f[1])
-    }
-    close("vendor/gnu/games/commands")
+    commands("vendor/gnu/games/commands")
     print ""
     print "### Video packages"
     print ""
@@ -458,12 +465,7 @@ BEGIN {
     print ""
     print "| Program | Package | Path | Page |"
     print "| --- | --- | --- | --- |"
-    while ((getline line < "vendor/gnu/debian/va.commands") > 0) {
-        if (line ~ /^#/) continue
-        split(line, f, " ")
-        printf "| `%s` | `%s` | `%s` | %s |\n", f[1], f[2], f[3], page(f[1])
-    }
-    close("vendor/gnu/debian/va.commands")
+    commands("vendor/gnu/debian/va.commands")
     print ""
     print "### QEMU and the KVM tests"
     print ""
@@ -471,12 +473,7 @@ BEGIN {
     print ""
     print "| Program | Package | Path | Page |"
     print "| --- | --- | --- | --- |"
-    while ((getline line < "vendor/gnu/kvm/commands") > 0) {
-        if (line ~ /^#/) continue
-        split(line, f, " ")
-        printf "| `%s` | `%s` | `%s` | %s |\n", f[1], f[2], f[3], page(f[1])
-    }
-    close("vendor/gnu/kvm/commands")
+    commands("vendor/gnu/kvm/commands")
     print ""
     print "GE-Proton is installed under `/opt/proton` on x86-64 ([proton(1)](man1/proton.1)); Khronos'"'"'s WebGL conformance sources are under `/usr/share/webgl`. Their exact pins are in [sources-extra.txt](../vendor/gnu/sources-extra.txt). IGT'"'"'s tests, built from Debian'"'"'s intel-gpu-tools source in the Debian builder guest, are under `/usr/libexec/igt-gpu-tools` on x86-64, with its runner `igt_runner` ([igt_runner(1)](man1/igt_runner.1)), `igt_resume` and `igt_results` ([igt_resume(1)](man1/igt_resume.1)) and `igt_comms_decoder` in `/usr/bin`; the source is pinned in [igt/sources.txt](../vendor/gnu/igt/sources.txt). VK-GL-CTS 1.4.1.1 and 1.4.7.1, built in the same guest, are under `/opt/vk-gl-cts-VERSION` on x86-64, with `deqp-vk` and `glcts` ([deqp-vk(1)](man1/deqp-vk.1)); their sources are pinned in [vk-gl-cts/sources.txt](../vendor/gnu/vk-gl-cts/sources.txt)."
     print ""
@@ -536,7 +533,14 @@ function row(   i) {
     printf "| [%s](../vendor/gnu/ports/%s.sh) | %s | %s |\n", port, port, ver, text
 }' vendor/gnu/ports/*.sh
 
-awk '
+# The packages and version pins of an optional layer.
+# shellcheck disable=SC2016 # the dollars are awk's and the backticks Markdown's
+recipes()
+{
+    layer=$1
+    set -- vendor/gnu/"$layer"/packages/*.sh
+    [ -f "$1" ] || return 0
+    awk -v LAYER="$layer" '
 FNR == 1 {
     if (pkg != "") row()
     pkg = FILENAME
@@ -571,9 +575,13 @@ END {
 }
 function row(   i) {
     if (!printed) {
-        print "### The agents layer"
+        print "### The " LAYER " layer"
         print ""
-        print "The [agents layer](../vendor/gnu/agents/Readme.md) installs vendors'"'"' published builds in the x86-64 root when the build names them in `GNU_AGENTS`. Each package is a recipe of [`vendor/gnu/agents/packages/`](../vendor/gnu/agents/packages), with the version it pins, its vendor'"'"'s license and what it is: the first sentence of its comment, up to a semicolon."
+        if (LAYER == "apps") {
+            print "The [apps layer](../vendor/gnu/apps/Readme.md) installs desktop applications from their vendors in the x86-64 root when the build names them in `GNU_APPS`. Each recipe gives the version and license."
+        } else {
+            print "The [agents layer](../vendor/gnu/agents/Readme.md) installs vendors'"'"' published builds in the x86-64 root when the build names them in `GNU_AGENTS`. Each package is a recipe of [`vendor/gnu/agents/packages/`](../vendor/gnu/agents/packages), with the version it pins, its vendor'"'"'s license and what it is: the first sentence of its comment, up to a semicolon."
+        }
         print ""
         print "| Package | Version | License | Purpose |"
         print "| --- | --- | --- | --- |"
@@ -583,8 +591,25 @@ function row(   i) {
     if (i > 0) text = substr(text, 1, i)
     i = index(text, "; ")
     if (i > 0) text = substr(text, 1, i - 1) "."
-    printf "| [%s](../vendor/gnu/agents/packages/%s.sh) | %s | %s | %s |\n", pkg, pkg, ver, lic, text
-}' vendor/gnu/agents/packages/*.sh
+    printf "| [%s](../vendor/gnu/%s/packages/%s.sh) | %s | %s | %s |\n", pkg, LAYER, pkg, ver, lic, text
+}' "$@"
+}
+
+recipes agents
+recipes apps
+
+if [ -f vendor/gnu/apps/commands ]; then
+    awk -v PAGES="$PAGES" "$LIB"'
+BEGIN {
+    loadpages()
+    print "The commands installed by the selected apps and their Debian dependencies:"
+    print ""
+    print "| Program | Package | Path | Page |"
+    print "| --- | --- | --- | --- |"
+    commands("vendor/gnu/apps/commands")
+    print ""
+}'
+fi
 
 LICENSES="$LICENSES" awk '
 BEGIN {

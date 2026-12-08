@@ -383,6 +383,14 @@ The pinned [Debian desktop layer](../vendor/gnu/debian/Readme.md) stages these c
 | `alsabat-test` | `alsa-utils` | `/usr/sbin/alsabat-test` | [alsa-utils(1)](man1/alsa-utils.1) |
 | `alsactl` | `alsa-utils` | `/usr/sbin/alsactl` | [alsa-utils(1)](man1/alsa-utils.1) |
 
+### Desktop sessions
+
+The desktops layer adds the commands below. The `desktopctl` program is part of the [session supervisor](../vendor/gnu/desktop/Readme.md).
+
+| Program | Package | Path | Page |
+| --- | --- | --- | --- |
+| `desktopctl` | in-house | `/usr/bin/desktopctl` | [desktopctl(1)](man1/desktopctl.1) |
+
 ### Games packages
 
 The pinned [games layer](../vendor/gnu/games/Readme.md) stages these commands from its own Debian closure: innoextract on both architectures, and SuperTuxKart and 0 A.D. on x86-64 alone, where the i386 layer adds the i386 SuperTuxKart as `supertuxkart.i386-linux-gnu`. On x86-64 it also stages `/usr/bin/rach2-game` ([rach2-game(1)](man1/rach2-game.1)), which runs a Windows game through Proton with WoW64, WineD3D on OpenGL and fsync, directly or in the Steam Linux Runtime, and umu-launcher as `/usr/bin/umu-run` ([umu-run(1)](man1/umu-run.1)), with the runtime's archive under `/opt/umu`.
