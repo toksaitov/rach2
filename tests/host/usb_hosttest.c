@@ -3,7 +3,9 @@
  * configuration's descriptors, the quiesce of an endpoint, the slot given
  * back, a keyboard's LED report and the control endpoint's recovery after
  * one fails, and a device of several HID interfaces, up to fifteen,
- * enumerated from its configuration to its running or its unplugging.
+ * enumerated from its configuration to its running or its unplugging; and a
+ * camera's function given to a class driver, with its alternate settings,
+ * its transfers and its removal.
  *
  * What a device says about itself arrives as a string of descriptors, each
  * giving its own length, and the walk has nothing but those lengths to go
@@ -48,6 +50,18 @@ void *k_memset(void *ptr, int c, size_t n)
         *p++ = (unsigned char)c;
     }
     return ptr;
+}
+
+/** Copy `n` bytes from `src` to `dst`, as the kernel's `k_memcpy`. */
+void *k_memcpy(void *dst, const void *src, size_t n)
+{
+    unsigned char *d = (unsigned char *)dst;
+    const unsigned char *s = (const unsigned char *)src;
+
+    while (n-- > 0) {
+        *d++ = *s++;
+    }
+    return dst;
 }
 
 /* The frames the core takes its device records from. On the host they are
@@ -198,16 +212,19 @@ int xhci_device_packet_size(struct xhci_ctrl *hc, int device, int max_packet)
  * What was issued is recorded in order, for the rows that check which
  * command came first and that the turn was held across them.
  */
-#define CMD_STOP    1
-#define CMD_RESET   2
-#define CMD_DEQUEUE 3
-#define CMD_DISABLE 4
-#define CMD_ENABLE  5
-#define CMD_OPEN    6
+#define CMD_STOP     1
+#define CMD_RESET    2
+#define CMD_DEQUEUE  3
+#define CMD_DISABLE  4
+#define CMD_ENABLE   5
+#define CMD_OPEN     6
+#define CMD_RECONFIG 7
 static struct {
-    int pending; /* a command issued and not yet answered */
-    int answer;  /* 1 to answer it with `status`, 0 to leave it */
-    int status;  /* the answer's status */
+    int pending;   /* a command issued and not yet answered */
+    int answer;    /* 1 to answer it with `status`, 0 to leave it */
+    int status;    /* the answer's status */
+    int code;      /* the answer's completion code */
+    int last_what; /* the last command issued, CMD_* */
 
     /* The slot the answer gives back, the slot of the last Disable Slot, and
      * the slot `xhci_device_closed` was told of; 0 for none. */
@@ -260,6 +277,61 @@ static struct {
     int requests;
 } ring;
 
+/*
+ * The class drivers' side of the model, on for the camera's rows: the
+ * transfers the controller holds on endpoints other than zero, oldest
+ * first; the completions `xhci_poll` gives; how class requests on
+ * endpoint zero and commands are answered; and a log of what happened, a
+ * letter each, in order.
+ */
+#define CM_OUT  32
+#define CM_DONE 64
+static struct {
+    int active;
+    struct {
+        int dci;
+        uint32_t generation, length;
+        const struct usb_iso_transfer *iso;
+    } out[CM_OUT];
+    int outs;
+    struct usb_completion done[CM_DONE];
+    int head, tail;
+
+    int control_hold;         /* leave class requests on endpoint zero unanswered */
+    int refuse_set_interface; /* stall SET_INTERFACE */
+    int class_requests;       /* class requests submitted on endpoint zero */
+    uint8_t class_setup[8];   /* the last one's setup */
+
+    int fail_stop;       /* answer Stop Endpoint with a failure */
+    int disable;         /* Disable Slot: 0 succeeds, 1 fails, 2 is never answered */
+    int reconfig_refuse; /* the next reconfigurations refused */
+    int reconfig_code;   /* with this code */
+    int reconfigs;       /* reconfigurations issued */
+    int drops, adds;     /* the last one's endpoints */
+    int drop[32];
+    struct usb_endpoint add[8];
+
+    char log[512];
+    int logged;
+} cm;
+
+/** Append `c` to the class model's log. */
+static void cm_log(char c)
+{
+    if (cm.active && cm.logged < (int)sizeof(cm.log) - 1) {
+        cm.log[cm.logged++] = c;
+        cm.log[cm.logged] = '\0';
+    }
+}
+
+/** Give `xhci_poll` the completion `c`. */
+static void cm_queue(const struct usb_completion *c)
+{
+    if (cm.tail - cm.head < CM_DONE) {
+        cm.done[cm.tail++ % CM_DONE] = *c;
+    }
+}
+
 /** Pack a control request as `ring.request` keeps it. */
 static int request(int brequest, int desc_type, int windex)
 {
@@ -290,6 +362,8 @@ static int ring_issue(int what, int endpoint)
     }
     ring.count++;
     ring.pending = 1;
+    ring.last_what = what;
+    cm_log("?sRqxeoC"[what]);
     return 0;
 }
 
@@ -304,6 +378,8 @@ static void ring_reset(void)
     ring.pending = 0;
     ring.answer = 0;
     ring.status = USB_XFER_OK;
+    ring.code = 0;
+    ring.last_what = 0;
     ring.result_device = 0;
     ring.disabled_device = 0;
     ring.closed_device = 0;
@@ -343,6 +419,7 @@ void xhci_device_closed(struct xhci_ctrl *hc, int device)
 {
     (void)hc;
     ring.closed_device = device;
+    cm.outs = 0; /* the slot's transfers are gone with it, unreported */
 }
 
 /** Return 0: the ring is never busy with a command of the driver's own. */
@@ -378,10 +455,10 @@ int xhci_command_done(struct xhci_ctrl *hc, struct usb_command_result *out)
     ring.pending = 0;
     ring.answer = 0;
     out->status = ring.status;
-    out->code = 0;
+    out->code = ring.code;
     out->device = ring.result_device;
-    if (ring.status == USB_XFER_OK && ring.count > 0 && ring.count <= 8) {
-        int what = ring.issued[ring.count - 1];
+    if (ring.status == USB_XFER_OK && ring.count > 0 && (ring.count <= 8 || cm.active)) {
+        int what = ring.count <= 8 ? ring.issued[ring.count - 1] : ring.last_what;
 
         if (what == CMD_STOP || what == CMD_RESET || what == CMD_DEQUEUE) {
             ring.ep_state = XHCI_EP_STOPPED;
@@ -405,6 +482,37 @@ int xhci_submit(struct xhci_ctrl *hc, int device, int endpoint, const struct usb
         ring.in_length = transfer->length;
         ring.in_buffer = transfer->buffer;
         ring.in_endpoints |= 1u << (endpoint & 31);
+    }
+    if (cm.active && transfer->setup == 0 && cm.outs < CM_OUT) {
+        cm.out[cm.outs].dci = endpoint;
+        cm.out[cm.outs].generation = transfer->generation;
+        cm.out[cm.outs].length = transfer->length;
+        cm.out[cm.outs].iso = 0;
+        cm.outs++;
+    }
+    if (cm.active && endpoint == 1 && transfer->setup != 0 &&
+        (transfer->generation & 0x80000000u)) {
+        struct usb_completion c;
+
+        cm.class_requests++;
+        for (i = 0; i < 8; i++) {
+            cm.class_setup[i] = transfer->setup[i];
+        }
+        cm_log(transfer->setup[1] == 11 ? 'I' : 'c');
+        if (!cm.control_hold) {
+            k_memset(&c, 0, sizeof(c));
+            c.hc = hc;
+            c.device = device;
+            c.endpoint = 1;
+            c.length = transfer->length;
+            c.generation = transfer->generation;
+            c.status = transfer->setup[1] == 11 && cm.refuse_set_interface ? USB_XFER_STALLED
+                                                                           : USB_XFER_OK;
+            for (i = 0; i < (int)transfer->length && transfer->direction == USB_DIR_IN; i++) {
+                transfer->buffer[i] = (uint8_t)(0xA0 + i);
+            }
+            cm_queue(&c);
+        }
     }
     if (endpoint == 1 && transfer->setup != 0) {
         ring.last_request =
@@ -553,11 +661,74 @@ int msc_starting(void)
     return 0;
 }
 
-/** Return 0: no transfer completes. */
+/** Take the oldest completion the class model queued; 0 when none. */
 int xhci_poll(struct xhci_ctrl *hc, struct usb_completion *out)
 {
-    (void)out;
+    (void)hc;
+    if (cm.head == cm.tail) {
+        return 0;
+    }
+    *out = cm.done[cm.head++ % CM_DONE];
+    return 1;
+}
+
+/** Queue an isochronous transfer on an open endpoint, held until a row
+ * completes it or a stop retires it; -1 on one being quiesced. */
+int xhci_iso_submit(struct xhci_ctrl *hc, int device, int endpoint,
+                    const struct usb_iso_transfer *t)
+{
+    (void)hc;
+    (void)device;
+    if (ring.quiescing[endpoint & 31] || cm.outs >= CM_OUT || t->count < 1) {
+        return -1;
+    }
+    cm.out[cm.outs].dci = endpoint;
+    cm.out[cm.outs].generation = t->generation;
+    cm.out[cm.outs].length = t->length;
+    cm.out[cm.outs].iso = t;
+    cm.outs++;
     return 0;
+}
+
+/** Issue Configure Endpoint to exchange `drop` for `add`, recorded as
+ * `CMD_RECONFIG` with the endpoints in `cm`. */
+int xhci_endpoints_reconfigure(struct xhci_ctrl *hc, int device, const int *drop, int drops,
+                               const struct usb_endpoint *add, int adds)
+{
+    int i;
+
+    (void)hc;
+    (void)device;
+    if (ring_issue(CMD_RECONFIG, 0) != 0) {
+        return -1;
+    }
+    cm.reconfigs++;
+    cm.drops = drops;
+    cm.adds = adds;
+    for (i = 0; i < drops && i < 32; i++) {
+        cm.drop[i] = drop[i];
+    }
+    for (i = 0; i < adds && i < 8; i++) {
+        cm.add[i] = add[i];
+    }
+    return 0;
+}
+
+/* The core's notes to the sysfs publisher. */
+static int sysfs_added, sysfs_removed;
+
+/** Count the note. */
+void usb_sysfs_device_add(int index)
+{
+    (void)index;
+    sysfs_added++;
+}
+
+/** Count the note. */
+void usb_sysfs_device_remove(int index)
+{
+    (void)index;
+    sysfs_removed++;
 }
 
 /** Issue Reset Endpoint, recorded as `CMD_RESET`. */
@@ -601,9 +772,36 @@ void xhci_endpoint_quiescing(struct xhci_ctrl *hc, int device, int endpoint, int
 /** Count a retirement of every transfer queued on the endpoint. */
 void xhci_endpoint_retire_all(struct xhci_ctrl *hc, int device, int endpoint)
 {
+    int i, kept = 0;
+
     (void)device;
-    (void)endpoint;
     ring.retired_all++;
+    for (i = 0; i < cm.outs; i++) {
+        if (cm.out[i].dci != endpoint) {
+            cm.out[kept++] = cm.out[i];
+        } else if (cm.out[i].iso) {
+            struct usb_completion c;
+            int p;
+
+            /* The controller reports a stopped endpoint's isochronous
+             * transfers, each failed; the others it drops. */
+            k_memset(&c, 0, sizeof(c));
+            c.hc = hc;
+            c.device = 1;
+            c.endpoint = endpoint;
+            c.status = USB_XFER_FAILED;
+            c.length = cm.out[i].length;
+            c.residual = cm.out[i].length;
+            c.generation = cm.out[i].generation;
+            c.iso = cm.out[i].iso;
+            for (p = 0; p < c.iso->count; p++) {
+                c.iso->packets[p].actual = 0;
+                c.iso->packets[p].status = USB_XFER_FAILED;
+            }
+            cm_queue(&c);
+        }
+    }
+    cm.outs = kept;
 }
 /* The calls of `msc_slot_closed`, which tells the stick driver that a slot
  * was given back. */
@@ -2017,8 +2215,715 @@ static void multi_full_rows(void)
     usb_core_reset();
 }
 
+/* ---- a camera's function, given to a class driver ---- */
+
+/*
+ * The configuration of the Lenovo EasyCamera (0bda:579a), 971 bytes, as
+ * dev-log/88-desktops/88-8.md lists it: an association of interfaces 0 and
+ * 1, VideoControl with its interrupt endpoint 0x83, and VideoStreaming with
+ * no endpoint at alternate setting 0 and the isochronous endpoint 0x81 at
+ * settings 1 to 7, up to three 1024-byte transactions a microframe. The
+ * standard descriptors are the device's; each class-specific one keeps its
+ * length, type and subtype, its other bytes zero, since the core keeps them
+ * raw and reads none of them.
+ */
+static const unsigned char camera_config[971] = {
+    9,   2,   203, 3,  2,   1,   4,  128, 250, 8,   11,  0,   2,  14, 3,  0,   5,  9,  4,  0,  0,
+    1,   14,  1,   0,  5,   13,  36, 1,   0,   0,   0,   0,   0,  0,  0,  0,   0,  0,  18, 36, 2,
+    0,   0,   0,   0,  0,   0,   0,  0,   0,   0,   0,   0,   0,  0,  0,  11,  36, 5,  0,  0,  0,
+    0,   0,   0,   0,  0,   9,   36, 3,   0,   0,   0,   0,   0,  0,  27, 36,  6,  0,  0,  0,  0,
+    0,   0,   0,   0,  0,   0,   0,  0,   0,   0,   0,   0,   0,  0,  0,  0,   0,  0,  0,  0,  7,
+    5,   131, 3,   16, 0,   6,   5,  37,  3,   0,   0,   9,   4,  1,  0,  0,   14, 2,  0,  0,  16,
+    36,  1,   0,   0,  0,   0,   0,  0,   0,   0,   0,   0,   0,  0,  0,  11,  36, 6,  0,  0,  0,
+    0,   0,   0,   0,  0,   30,  36, 7,   0,   0,   0,   0,   0,  0,  0,  0,   0,  0,  0,  0,  0,
+    0,   0,   0,   0,  0,   0,   0,  0,   0,   0,   0,   0,   0,  0,  30, 36,  7,  0,  0,  0,  0,
+    0,   0,   0,   0,  0,   0,   0,  0,   0,   0,   0,   0,   0,  0,  0,  0,   0,  0,  0,  0,  0,
+    0,   0,   30,  36, 7,   0,   0,  0,   0,   0,   0,   0,   0,  0,  0,  0,   0,  0,  0,  0,  0,
+    0,   0,   0,   0,  0,   0,   0,  0,   0,   0,   0,   30,  36, 7,  0,  0,   0,  0,  0,  0,  0,
+    0,   0,   0,   0,  0,   0,   0,  0,   0,   0,   0,   0,   0,  0,  0,  0,   0,  0,  0,  0,  30,
+    36,  7,   0,   0,  0,   0,   0,  0,   0,   0,   0,   0,   0,  0,  0,  0,   0,  0,  0,  0,  0,
+    0,   0,   0,   0,  0,   0,   0,  0,   30,  36,  7,   0,   0,  0,  0,  0,   0,  0,  0,  0,  0,
+    0,   0,   0,   0,  0,   0,   0,  0,   0,   0,   0,   0,   0,  0,  0,  0,   0,  10, 36, 3,  0,
+    0,   0,   0,   0,  0,   0,   6,  36,  13,  0,   0,   0,   27, 36, 4,  0,   0,  0,  0,  0,  0,
+    0,   0,   0,   0,  0,   0,   0,  0,   0,   0,   0,   0,   0,  0,  0,  0,   0,  0,  30, 36, 5,
+    0,   0,   0,   0,  0,   0,   0,  0,   0,   0,   0,   0,   0,  0,  0,  0,   0,  0,  0,  0,  0,
+    0,   0,   0,   0,  0,   0,   34, 36,  5,   0,   0,   0,   0,  0,  0,  0,   0,  0,  0,  0,  0,
+    0,   0,   0,   0,  0,   0,   0,  0,   0,   0,   0,   0,   0,  0,  0,  0,   0,  0,  0,  34, 36,
+    5,   0,   0,   0,  0,   0,   0,  0,   0,   0,   0,   0,   0,  0,  0,  0,   0,  0,  0,  0,  0,
+    0,   0,   0,   0,  0,   0,   0,  0,   0,   0,   0,   34,  36, 5,  0,  0,   0,  0,  0,  0,  0,
+    0,   0,   0,   0,  0,   0,   0,  0,   0,   0,   0,   0,   0,  0,  0,  0,   0,  0,  0,  0,  0,
+    0,   0,   0,   34, 36,  5,   0,  0,   0,   0,   0,   0,   0,  0,  0,  0,   0,  0,  0,  0,  0,
+    0,   0,   0,   0,  0,   0,   0,  0,   0,   0,   0,   0,   0,  0,  0,  0,   30, 36, 5,  0,  0,
+    0,   0,   0,   0,  0,   0,   0,  0,   0,   0,   0,   0,   0,  0,  0,  0,   0,  0,  0,  0,  0,
+    0,   0,   0,   0,  10,  36,  3,  0,   0,   0,   0,   0,   0,  0,  6,  36,  13, 0,  0,  0,  56,
+    36,  14,  0,   0,  0,   0,   0,  0,   0,   0,   0,   0,   0,  0,  0,  0,   0,  0,  0,  0,  0,
+    0,   0,   0,   0,  0,   0,   0,  0,   0,   0,   0,   0,   0,  0,  0,  0,   0,  0,  0,  0,  0,
+    0,   0,   0,   0,  0,   0,   0,  0,   0,   0,   0,   0,   0,  34, 36, 15,  0,  0,  0,  0,  0,
+    0,   0,   0,   0,  0,   0,   0,  0,   0,   0,   0,   0,   0,  0,  0,  0,   0,  0,  0,  0,  0,
+    0,   0,   0,   0,  0,   30,  36, 15,  0,   0,   0,   0,   0,  0,  0,  0,   0,  0,  0,  0,  0,
+    0,   0,   0,   0,  0,   0,   0,  0,   0,   0,   0,   0,   0,  0,  30, 36,  15, 0,  0,  0,  0,
+    0,   0,   0,   0,  0,   0,   0,  0,   0,   0,   0,   0,   0,  0,  0,  0,   0,  0,  0,  0,  0,
+    0,   0,   30,  36, 15,  0,   0,  0,   0,   0,   0,   0,   0,  0,  0,  0,   0,  0,  0,  0,  0,
+    0,   0,   0,   0,  0,   0,   0,  0,   0,   0,   0,   30,  36, 15, 0,  0,   0,  0,  0,  0,  0,
+    0,   0,   0,   0,  0,   0,   0,  0,   0,   0,   0,   0,   0,  0,  0,  0,   0,  0,  0,  0,  46,
+    36,  15,  0,   0,  0,   0,   0,  0,   0,   0,   0,   0,   0,  0,  0,  0,   0,  0,  0,  0,  0,
+    0,   0,   0,   0,  0,   0,   0,  0,   0,   0,   0,   0,   0,  0,  0,  0,   0,  0,  0,  0,  0,
+    0,   0,   0,   10, 36,  3,   0,  0,   0,   0,   0,   0,   0,  6,  36, 13,  0,  0,  0,  9,  4,
+    1,   1,   1,   14, 2,   0,   0,  7,   5,   129, 5,   128, 0,  1,  9,  4,   1,  2,  1,  14, 2,
+    0,   0,   7,   5,  129, 5,   0,  2,   1,   9,   4,   1,   3,  1,  14, 2,   0,  0,  7,  5,  129,
+    5,   0,   4,   1,  9,   4,   1,  4,   1,   14,  2,   0,   0,  7,  5,  129, 5,  0,  11, 1,  9,
+    4,   1,   5,   1,  14,  2,   0,  0,   7,   5,   129, 5,   0,  12, 1,  9,   4,  1,  6,  1,  14,
+    2,   0,   0,   7,  5,   129, 5,  128, 19,  1,   9,   4,   1,  7,  1,  14,  2,  0,  0,  7,  5,
+    129, 5,   0,   20, 1};
+
+/* The model class driver's calls, its function and what it was given: the
+ * completions, the last of them, and how many said FAILED. */
+static struct usb_function *cam_fn;
+static int cam_attached, cam_gone, cam_detached, cam_completions, cam_failed;
+static struct usb_completion cam_last;
+static uint32_t cam_order[16]; /* the generations completed, in order */
+
+/** Claim a video function, as uvcvideo does. */
+static int cam_match(const struct usb_function *function)
+{
+    return function->class_code == 14 && function->subclass == 3;
+}
+
+/** Take the function. */
+static int cam_attach(struct usb_function *function)
+{
+    cam_fn = function;
+    cam_attached++;
+    return 0;
+}
+
+/** Count a completion, its order and its outcome. */
+static void cam_completion(struct usb_function *function, const struct usb_completion *done)
+{
+    (void)function;
+    if (cam_completions < 16) {
+        cam_order[cam_completions] = done->generation;
+    }
+    cam_completions++;
+    cam_failed += done->status == USB_XFER_FAILED;
+    cam_last = *done;
+    cm_log(done->status == USB_XFER_FAILED ? 'F' : 'K');
+}
+
+/** Count the first step of a removal. */
+static void cam_gone_call(struct usb_function *function)
+{
+    (void)function;
+    cam_gone++;
+    cm_log('G');
+}
+
+/** Count the last. */
+static void cam_detach(struct usb_function *function)
+{
+    (void)function;
+    cam_detached++;
+    cm_log('D');
+}
+
+static const struct usb_class_driver cam_driver = {"uvcvideo",     cam_match,     cam_attach,
+                                                   cam_completion, cam_gone_call, cam_detach};
+
+const struct usb_class_driver *const usb_class_drivers[] = {&cam_driver, 0};
+
+/* A call `class_sleep` makes once, at its `sleep_hook_at`th step; and how
+ * many times the core woke its sleepers. */
+static void (*sleep_hook)(void);
+static int sleep_hook_at, class_wakes;
+
+/** Answer the command pending as the class model says: a Stop Endpoint
+ * or Disable Slot as `cm` asks, a reconfiguration refused while
+ * `cm.reconfig_refuse` counts, the rest with success. */
+static void cm_answer(void)
+{
+    if (!ring.pending || ring.answer) {
+        return;
+    }
+    ring.status = USB_XFER_OK;
+    ring.code = 1;
+    if (ring.last_what == CMD_STOP && cm.fail_stop) {
+        ring.status = USB_XFER_FAILED;
+    }
+    if (ring.last_what == CMD_DISABLE && cm.disable == 2) {
+        return;
+    }
+    if (ring.last_what == CMD_DISABLE && cm.disable == 1) {
+        ring.status = USB_XFER_FAILED;
+    }
+    if (ring.last_what == CMD_RECONFIG && cm.reconfig_refuse > 0) {
+        cm.reconfig_refuse--;
+        ring.status = USB_XFER_FAILED;
+        ring.code = cm.reconfig_code;
+    }
+    ring.answer = 1;
+}
+
+/** Run the pump `ms` milliseconds, a step each, the model answering. */
+static void pump(int ms)
+{
+    while (ms-- > 0) {
+        cm_answer();
+        usb_core_step(1);
+    }
+}
+
+/** Count the wake. */
+void class_wake(void)
+{
+    class_wakes++;
+}
+
+/** Sleep as a process would, which here runs the pump a millisecond at a
+ * time until `done(arg)` holds, up to 20 s. */
+void class_sleep(int (*done)(void *), void *arg)
+{
+    int n;
+
+    for (n = 0; n < 20000 && !done(arg); n++) {
+        if (sleep_hook && n == sleep_hook_at) {
+            sleep_hook();
+        }
+        cm_answer();
+        usb_core_step(1);
+    }
+}
+
+/** Unplug the camera, from inside a sleep. */
+static void unplug_hook(void)
+{
+    device_gone(0);
+}
+
 /**
- * Run the rows and print the result; return 1 when a row failed.
+ * Enumerate the camera on entry 0 from its whole configuration read to its
+ * running, each command and request answered with success, and return its
+ * record; the class model is on and the driver's counts are cleared.
+ */
+static struct usb_device_state *camera(void)
+{
+    struct usb_device_state *d;
+    int n, i, seen;
+
+    usb_core_reset();
+    ring_reset();
+    k_memset(&cm, 0, sizeof(cm));
+    cm.active = 1;
+    ring.open_ok = 1;
+    port_present = 1;
+    sleep_hook = 0;
+    cam_fn = 0;
+    cam_attached = cam_gone = cam_detached = cam_completions = cam_failed = 0;
+    sysfs_added = sysfs_removed = 0;
+    d = dev_take(0);
+    d->state = ST_CONFIGALL;
+    d->slot = 1;
+    d->hc = the_ctrl;
+    d->owner = -1;
+    d->port = 0;
+    d->ops = &root_ops;
+    d->speed = USB_SPEED_HIGH;
+    d->vendor = 0x0bda;
+    d->product = 0x579a;
+    d->release = 0x0006;
+    d->config_length = (uint32_t)sizeof(camera_config);
+    for (i = 0; i < (int)sizeof(camera_config); i++) {
+        d->buffer[i] = camera_config[i];
+    }
+    d->deadline = core_ms + STEP_MS;
+    enumerating[0] = 0;
+    d->control.residual = 0;
+    control_done(d, USB_XFER_OK);
+    seen = ring.control_submits;
+    for (n = 0; n < 400 && d->state != ST_RUNNING && d->state != ST_CLOSING && d->state != ST_FREE;
+         n++) {
+        if (ring.pending) {
+            ring.answer = 1;
+        }
+        if (ring.control_submits > seen) {
+            seen = ring.control_submits;
+            control_done(d, USB_XFER_OK);
+        }
+        step_device(d);
+    }
+    return d;
+}
+
+/* The isochronous transfers the rows queue, and their packets. */
+static struct usb_iso_packet iso_packets[4][2];
+static struct usb_iso_transfer iso_t[4];
+static uint8_t iso_buffer[4][2048];
+
+/** Queue isochronous transfer `k`, of two 1024-byte packets and generation
+ * `k` + 1, on `handle` of the camera's function. */
+static int iso_queue(int k, int handle)
+{
+    iso_packets[k][0].offset = 0;
+    iso_packets[k][0].length = 1024;
+    iso_packets[k][1].offset = 1024;
+    iso_packets[k][1].length = 1024;
+    iso_t[k].buffer = iso_buffer[k];
+    iso_t[k].length = 2048;
+    iso_t[k].packets = iso_packets[k];
+    iso_t[k].count = 2;
+    iso_t[k].generation = (uint32_t)k + 1;
+    iso_t[k].asap = 1;
+    return usb_core_iso_submit(cam_fn, handle, &iso_t[k]);
+}
+
+/** Complete the oldest transfer the model holds on `dci` with every byte
+ * moved; 0 when it holds none. */
+static int cm_complete(int dci)
+{
+    struct usb_completion c;
+    int i, p;
+
+    for (i = 0; i < cm.outs && cm.out[i].dci != dci; i++) {
+    }
+    if (i == cm.outs) {
+        return 0;
+    }
+    k_memset(&c, 0, sizeof(c));
+    c.hc = the_ctrl;
+    c.device = 1;
+    c.endpoint = dci;
+    c.status = USB_XFER_OK;
+    c.length = cm.out[i].length;
+    c.generation = cm.out[i].generation;
+    c.iso = cm.out[i].iso;
+    for (p = 0; c.iso && p < c.iso->count; p++) {
+        c.iso->packets[p].actual = c.iso->packets[p].length;
+        c.iso->packets[p].status = USB_XFER_OK;
+    }
+    for (; i + 1 < cm.outs; i++) {
+        cm.out[i] = cm.out[i + 1];
+    }
+    cm.outs--;
+    cm_queue(&c);
+    return 1;
+}
+
+/** Whether `log` holds the letters of `want` in their order. */
+static int log_has(const char *log, const char *want)
+{
+    for (; *log && *want; log++) {
+        if (*log == *want) {
+            want++;
+        }
+    }
+    return *want == '\0';
+}
+
+/** Whether the block `cfg` is on the list of those the core keeps after
+ * their records let them go. */
+static int cfg_kept(const struct usb_cfg *cfg)
+{
+    const struct usb_cfg *at;
+
+    for (at = cfg_dead; at; at = at->next) {
+        if (at == cfg) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/** Enumerate the camera and put its streaming interface on setting 7,
+ * its endpoint's handle in `handles[0]`; 0 when that failed. */
+static struct usb_device_state *camera_streaming(int *handles)
+{
+    struct usb_device_state *d = camera();
+
+    if (!cam_fn || usb_core_set_interface_wait(cam_fn, 1, 7, handles) != 0) {
+        CHECK("class: the camera streams on setting 7", 0);
+        return 0;
+    }
+    return d;
+}
+
+/** Check the endpoints of the camera's function `d` runs, and its
+ * class-specific descriptors, kept raw up to the next interface. */
+static void class_endpoint_rows(const struct usb_device_state *d)
+{
+    const struct usb_function_interface *vc = &cam_fn->interface[0];
+    const struct usb_function_interface *vs = &cam_fn->interface[1];
+    const struct usb_endpoint *ep = &vc->setting[0].endpoint[0];
+
+    CHECK("class: VideoControl's interrupt endpoint is opened before SET_CONFIGURATION",
+          vc->setting[0].endpoints == 1 && ep->number == 3 && ep->direction == USB_DIR_IN &&
+              ep->type == USB_EP_INTERRUPT && ep->max_packet == 16 && ep->interval == 6 &&
+              (ring.opened & (1u << 7)) && requested(request(9, 0, 0)));
+    ep = &vs->setting[7].endpoint[0];
+    CHECK("class: setting 7's isochronous endpoint has three 1024-byte transactions",
+          ep->number == 1 && ep->direction == USB_DIR_IN && ep->type == USB_EP_ISOCHRONOUS &&
+              ep->max_packet == 1024 && ep->mult == 2 && ep->max_esit_payload == 3072);
+    CHECK("class: settings 1 and 6 have their own packet sizes",
+          vs->setting[1].endpoint[0].max_packet == 128 &&
+              vs->setting[6].endpoint[0].max_packet == 896 && vs->setting[6].endpoint[0].mult == 2);
+    CHECK("class: the class-specific descriptors are kept raw, up to the next interface",
+          vc->setting[0].extra == d->cfg->bytes + 26 && vc->setting[0].extra_length == 90 &&
+              vc->setting[0].extra[1] == 36 && vs->setting[0].extra == d->cfg->bytes + 125 &&
+              vs->setting[0].extra_length == 734 && vs->setting[7].extra_length == 7);
+}
+
+/** Check what /sys reads of the camera on entry 0: both interfaces, bound
+ * to the class driver. */
+static void class_sys_rows(void)
+{
+    struct usb_sys_device *sys = (struct usb_sys_device *)malloc(sizeof(*sys));
+    const struct usb_sys_interface *in = sys ? &sys->interface[1] : 0;
+
+    CHECK("class: /sys reads both interfaces bound to uvcvideo",
+          sys && usb_core_sys_device(0, sys) == 0 && sys->interfaces == 2 && in->number == 1 &&
+              in->class_code == 14 && in->subclass == 2 && in->driver != 0 &&
+              in->driver == sys->interface[0].driver && !in->hid);
+    free(sys);
+}
+
+/**
+ * The camera's function: its association of two interfaces given to the
+ * class driver whole, every alternate setting of each with its endpoints
+ * and its class-specific descriptors raw, the endpoint of setting zero
+ * opened before the configuration is set, and /sys told of the device.
+ */
+static void class_function_rows(void)
+{
+    struct usb_device_state *d = camera();
+    const struct usb_function_interface *vc, *vs;
+    int k, numbered = 1;
+
+    CHECK("class: the camera runs, its function attached once",
+          d->state == ST_RUNNING && d->interface.kind == USB_KIND_CLASS && cam_attached == 1 &&
+              cam_fn != 0 && sysfs_added == 1);
+    if (!cam_fn) {
+        return;
+    }
+    vc = &cam_fn->interface[0];
+    vs = &cam_fn->interface[1];
+    CHECK("class: the association is one function of two interfaces, of its class",
+          cam_fn->interfaces == 2 && cam_fn->class_code == 14 && cam_fn->subclass == 3 &&
+              cam_fn->config == 1 && vc->number == 0 && vs->number == 1 && d->cfg->length == 971);
+    for (k = 0; k < vs->settings; k++) {
+        numbered &= vs->setting[k].number == k && vs->setting[k].endpoints == (k ? 1 : 0);
+    }
+    CHECK("class: VideoStreaming keeps its eight settings, each with its endpoint",
+          vc->settings == 1 && vs->settings == 8 && numbered && vc->current == 0 &&
+              vs->current == 0);
+    class_endpoint_rows(d);
+    class_sys_rows();
+    usb_core_reset();
+    port_present = 0;
+}
+
+/**
+ * SET_INTERFACE in Linux's order: the old setting's endpoints quiesced, the
+ * new setting's endpoint exchanged in by one Configure Endpoint, and
+ * SET_INTERFACE only then; the handles of the new endpoints given back. A
+ * setting the controller has no bandwidth for is refused with the old one
+ * kept.
+ */
+static void class_set_interface_rows(void)
+{
+    struct usb_device_state *d = camera();
+    int handles[4] = {0, 0, 0, 0};
+    int rc;
+
+    if (!cam_fn) {
+        CHECK("class: the camera runs", 0);
+        return;
+    }
+    cm.logged = 0;
+    rc = usb_core_set_interface_wait(cam_fn, 1, 7, handles);
+    CHECK("class: SET_INTERFACE to setting 7 succeeds with the endpoint's handle",
+          rc == 0 && handles[0] == USB_ENDPOINT_HANDLE(1, USB_DIR_IN) &&
+              cam_fn->interface[1].current == 7);
+    CHECK("class: the controller takes the endpoint before the device is told",
+          cm.reconfigs == 1 && cm.drops == 0 && cm.adds == 1 && cm.add[0].mult == 2 &&
+              log_has(cm.log, "CI") && !log_has(cm.log, "IC"));
+    CHECK("class: SET_INTERFACE names the setting and the interface",
+          cm.class_setup[0] == 0x01 && cm.class_setup[1] == 11 && cm.class_setup[2] == 7 &&
+              cm.class_setup[4] == 1 && cm.class_setup[6] == 0);
+    CHECK("class: a setting or an interface the function lacks is refused",
+          usb_core_set_interface_wait(cam_fn, 1, 8, handles) == -EINVAL &&
+              usb_core_set_interface_wait(cam_fn, 2, 0, handles) == -EINVAL);
+    cm.reconfig_refuse = 1;
+    cm.reconfig_code = USB_NO_BANDWIDTH;
+    CHECK("class: a setting the controller has no bandwidth for is refused as -ENOSPC",
+          usb_core_set_interface_wait(cam_fn, 1, 6, handles) == -ENOSPC &&
+              cam_fn->interface[1].current == 7 && d->state == ST_RUNNING);
+    usb_core_reset();
+    port_present = 0;
+}
+
+/**
+ * A refused SET_INTERFACE with transfers queued at the start: they come
+ * back failed, in order, before the call returns; the old endpoint is
+ * exchanged back in, and the interface stays on its old setting.
+ */
+static void class_rollback_rows(void)
+{
+    struct usb_device_state *d;
+    int handles[4];
+    int rc;
+
+    d = camera_streaming(handles);
+    if (!d) {
+        return;
+    }
+    CHECK("class: two transfers are queued on the streaming endpoint",
+          iso_queue(0, handles[0]) == 0 && iso_queue(1, handles[0]) == 0 && cm.outs == 2);
+    cm.refuse_set_interface = 1;
+    cm.logged = 0;
+    cam_completions = cam_failed = 0;
+    rc = usb_core_set_interface_wait(cam_fn, 1, 5, handles);
+    CHECK("class: the device's refusal of SET_INTERFACE is given back as -EPIPE",
+          rc == -EPIPE && cam_fn->interface[1].current == 7 && d->state == ST_RUNNING);
+    CHECK("class: the queued transfers came back failed, in order, each packet too",
+          cam_completions == 2 && cam_failed == 2 && cam_order[0] == 1 && cam_order[1] == 2 &&
+              iso_packets[1][1].status == USB_XFER_FAILED && iso_packets[1][1].actual == 0);
+    CHECK("class: stopped, reported, exchanged, refused, and exchanged back",
+          log_has(cm.log, "sFFCIC") && cm.reconfigs == 3);
+    CHECK("class: the last exchange puts the old setting's endpoint back",
+          cm.drops == 1 && cm.drop[0] == USB_ENDPOINT_HANDLE(1, USB_DIR_IN) && cm.adds == 1 &&
+              cm.add[0].max_packet == 1024 && cm.add[0].mult == 2);
+    usb_core_reset();
+    port_present = 0;
+}
+
+/** After a rollback the old setting streams again: a transfer queued on
+ * its handle is taken and its completion reaches the driver. */
+static void class_stream_again_rows(void)
+{
+    int handles[4];
+
+    if (!camera_streaming(handles)) {
+        return;
+    }
+    cm.refuse_set_interface = 1;
+    (void)iso_queue(0, handles[0]);
+    CHECK("class: a refused change rolls back",
+          usb_core_set_interface_wait(cam_fn, 1, 4, handles) == -EPIPE);
+    cam_completions = cam_failed = 0;
+    CHECK("class: the old handle takes a transfer again",
+          iso_queue(2, USB_ENDPOINT_HANDLE(1, USB_DIR_IN)) == 0 &&
+              cm_complete(USB_ENDPOINT_HANDLE(1, USB_DIR_IN)));
+    pump(2);
+    CHECK("class: and its completion reaches the driver whole",
+          cam_completions == 1 && cam_failed == 0 && cam_last.status == USB_XFER_OK &&
+              cam_last.iso == &iso_t[2] && iso_packets[2][1].actual == 1024);
+    usb_core_reset();
+    port_present = 0;
+}
+
+/** Setting 0 has no endpoint; back on setting 7, the endpoint has the
+ * same address, and so the same handle, and streams. */
+static void class_same_address_rows(void)
+{
+    int handles[4] = {0, 0, 0, 0};
+    int first;
+
+    if (!camera_streaming(handles)) {
+        return;
+    }
+    first = handles[0];
+    CHECK("class: setting 0 drops the endpoint and takes none",
+          usb_core_set_interface_wait(cam_fn, 1, 0, handles) == 0 && cm.drops == 1 &&
+              cm.adds == 0 && cam_fn->interface[1].current == 0 && iso_queue(0, first) == -EINVAL);
+    handles[0] = 0;
+    CHECK("class: setting 7 again gives the same handle",
+          usb_core_set_interface_wait(cam_fn, 1, 7, handles) == 0 && handles[0] == first &&
+              cm.drops == 0 && cm.adds == 1);
+    CHECK("class: which streams", iso_queue(1, first) == 0 && cm_complete(first));
+    cam_completions = 0;
+    pump(2);
+    CHECK("class: its completion reaches the driver",
+          cam_completions == 1 && cam_last.status == USB_XFER_OK);
+    usb_core_reset();
+    port_present = 0;
+}
+
+/**
+ * A removal while the camera streams and a control request waits: the
+ * request ends with -ENODEV, `gone` comes first, each endpoint is stopped,
+ * endpoint zero last since the request was on it, the transfers come back
+ * failed, `detach` comes once after the last of them, and the slot is
+ * given back.
+ */
+static void class_removal_rows(void)
+{
+    struct usb_device_state *d;
+    uint8_t setup[8] = {0xA1, 0x81, 0, 2, 0, 1, 26, 0}; /* a UVC GET_CUR of 26 bytes */
+    uint8_t answer[26];
+    struct usb_cfg *cfg;
+    int handles[4];
+    int rc;
+
+    d = camera_streaming(handles);
+    if (!d) {
+        return;
+    }
+    cfg = d->cfg;
+    (void)iso_queue(0, handles[0]);
+    (void)iso_queue(1, handles[0]);
+    CHECK("class: a control request is answered",
+          usb_core_control_wait(cam_fn, setup, answer, 26) == 26 && answer[1] == 0xA1);
+    cm.control_hold = 1;
+    cm.logged = 0;
+    cam_completions = cam_failed = 0;
+    sleep_hook = unplug_hook;
+    sleep_hook_at = 3;
+    rc = usb_core_control_wait(cam_fn, setup, answer, 26);
+    sleep_hook = 0;
+    CHECK("class: the request waiting at the removal ends with -ENODEV",
+          rc == -ENODEV && cam_gone == 1 && cam_detached == 0 && d->state == ST_CLOSING &&
+              sysfs_removed == 1);
+    CHECK("class: later calls are refused with -ENODEV",
+          usb_core_control_wait(cam_fn, setup, answer, 26) == -ENODEV &&
+              iso_queue(2, handles[0]) == -ENODEV &&
+              usb_core_set_interface_wait(cam_fn, 1, 0, handles) == -ENODEV);
+    pump(2000);
+    CHECK("class: the streaming transfers come back failed",
+          cam_completions == 2 && cam_failed == 2 && cam_order[0] == 1 && cam_order[1] == 2);
+    CHECK("class: gone, each endpoint stopped, endpoint zero last, the failures, detach once "
+          "the last is reported, then the slot",
+          log_has(cm.log, "cGsqqqFFDx") && ring.closed_device == 1 && cam_detached == 1 &&
+              d->state == ST_FREE);
+    pump(1);
+    CHECK("class: and the function's storage is freed", !cfg_kept(cfg));
+    usb_core_reset();
+    port_present = 0;
+}
+
+/**
+ * A removal whose Stop Endpoint the controller fails: the slot is disabled
+ * at once, and the function's storage stays until Disable Slot succeeds,
+ * with `detach` after it; when Disable Slot fails or is never answered,
+ * the storage stays and `detach` never comes.
+ */
+static void class_stop_fails_rows(void)
+{
+    struct usb_device_state *d;
+    struct usb_cfg *cfg;
+    int handles[4];
+    int mode;
+
+    for (mode = 0; mode < 3; mode++) {
+        d = camera_streaming(handles);
+        if (!d) {
+            return;
+        }
+        cfg = d->cfg;
+        (void)iso_queue(0, handles[0]);
+        cm.fail_stop = 1;
+        cm.disable = 2;
+        cm.logged = 0;
+        cam_completions = cam_failed = 0;
+        device_gone(0);
+        pump(50);
+        CHECK("class: a failed stop goes on to Disable Slot, the function still attached",
+              log_has(cm.log, "Gsx") && cam_detached == 0 && cam_completions == 0 && d->cfg == cfg);
+        cm.disable = mode;
+        pump(6000);
+        if (mode == 0) {
+            CHECK("class: once Disable Slot succeeds, the transfer comes back failed and "
+                  "detach follows",
+                  d->state == ST_FREE && cam_failed == 1 && cam_detached == 1 &&
+                      log_has(cm.log, "xFD"));
+            pump(1);
+            CHECK("class: and the storage is freed", !cfg_kept(cfg));
+        } else {
+            CHECK(mode == 1 ? "class: when Disable Slot fails, the entry is a tombstone and "
+                              "the function is not detached"
+                            : "class: when Disable Slot is never answered, the entry is a "
+                              "tombstone and the function is not detached",
+                  d->state == ST_TOMBSTONE && cam_detached == 0 && cam_completions == 0 &&
+                      d->cfg == cfg);
+            usb_core_reset();
+            pump(1);
+            CHECK("class: and its storage is held after its record lets it go", cfg_kept(cfg));
+        }
+        usb_core_reset();
+    }
+    port_present = 0;
+}
+
+/** A configuration longer than USB_DESC_MAX is asked for whole, into a
+ * buffer of its own, and the record keeps its frame. */
+static void class_long_config_rows(void)
+{
+    struct usb_device_state *d;
+
+    usb_core_reset();
+    ring_reset();
+    d = dev_take(0);
+    d->state = ST_CONFIG9;
+    d->slot = 1;
+    d->hc = the_ctrl;
+    d->owner = -1;
+    d->ops = &root_ops;
+    d->buffer[0] = 9;
+    d->buffer[1] = 2;
+    d->buffer[2] = 0xA0; /* wTotalLength 4000 */
+    d->buffer[3] = 0x0F;
+    d->deadline = core_ms + STEP_MS;
+    enumerating[0] = 0;
+    d->control.residual = 0;
+    control_done(d, USB_XFER_OK);
+    step_device(d);
+    CHECK("class: a configuration of 4000 bytes is asked for whole, into a buffer of its own",
+          d->state == ST_CONFIGALL && d->config_long != 0 && d->config_length == 4000 &&
+              ring.length == 4000 && ring.setup[6] == 0xA0 && ring.setup[7] == 0x0F &&
+              sizeof(*d) <= 4096);
+    usb_core_reset();
+}
+
+/* The camera's rows, each of which a selector runs alone. */
+static const struct {
+    const char *selector;
+    void (*rows)(void);
+} class_rows[] = {{"--class-function", class_function_rows},
+                  {"--class-set-interface", class_set_interface_rows},
+                  {"--class-rollback", class_rollback_rows},
+                  {"--class-stream-again", class_stream_again_rows},
+                  {"--class-same-address", class_same_address_rows},
+                  {"--class-removal", class_removal_rows},
+                  {"--class-stop-fails", class_stop_fails_rows},
+                  {"--class-long-config", class_long_config_rows}};
+
+/** Print the result and return the exit status: 1 when a row failed. */
+static int result(void)
+{
+    if (fails == 0) {
+        printf("usb_hosttest: OK\n");
+        return 0;
+    }
+    printf("usb_hosttest: %d failures\n", fails);
+    return 1;
+}
+
+/** Run the camera's rows `selector` names, alone, and return the exit
+ * status; 2 for a selector of none. */
+static int run_selected(const char *selector)
+{
+    unsigned k;
+
+    for (k = 0; k < sizeof(class_rows) / sizeof(class_rows[0]); k++) {
+        if (__builtin_strcmp(selector, class_rows[k].selector) == 0) {
+            class_rows[k].rows();
+            return result();
+        }
+    }
+    printf("usb_hosttest: %s: no such rows\n", selector);
+    return 2;
+}
+
+/**
+ * Run the rows, or with a selector the camera's rows it names alone, and
+ * print the result; return 1 when a row failed.
  *
  * The walk is given a boot keyboard's configuration, then copies with a
  * few bytes changed: interfaces and endpoints of kinds the core does not drive,
@@ -2026,11 +2931,15 @@ static void multi_full_rows(void)
  * read past or never finish. The last descriptor cut short is read past
  * only by a walk that trusts its length, which the sanitizer reports.
  */
-int main(void)
+int main(int argc, char **argv)
 {
     struct usb_interface_info info;
     unsigned char broken[sizeof(keyboard_config)];
-    unsigned i;
+    unsigned i, k;
+
+    if (argc > 1) {
+        return run_selected(argv[1]);
+    }
 
     quiesce_rows();
     slot_timeout_rows();
@@ -2152,10 +3061,8 @@ int main(void)
     CHECK("nothing is configured to begin with", usb_core_count() == 0);
     CHECK("and nothing is part way through", usb_core_busy() == 0);
 
-    if (fails == 0) {
-        printf("usb_hosttest: OK\n");
-        return 0;
+    for (k = 0; k < sizeof(class_rows) / sizeof(class_rows[0]); k++) {
+        class_rows[k].rows();
     }
-    printf("usb_hosttest: %d failures\n", fails);
-    return 1;
+    return result();
 }
