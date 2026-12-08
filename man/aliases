@@ -943,3 +943,7 @@ xsetpointer 1 x11-xserver-utils
 xsetroot 1 x11-xserver-utils
 xstdcmap 1 x11-xserver-utils
 xvidtune 1 x11-xserver-utils
+
+# Input method tools brought in by the apps layer.
+ibus-daemon 1 ibus
+ibus-setup 1 ibus

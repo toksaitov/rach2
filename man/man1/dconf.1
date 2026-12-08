@@ -1,0 +1,17 @@
+.Dd December 8, 2026
+.Dt DCONF 1
+.Os
+.Sh NAME
+.Nm dconf
+.Nd read and write the dconf settings database
+.Sh DESCRIPTION
+.Nm
+operates on the settings database of the current user.
+.Ic dconf read KEY
+prints a value,
+.Ic dconf list DIR
+lists the keys and subdirectories immediately inside a directory, and
+.Ic dconf dump DIR
+prints a subtree.
+Write and reset operations use the session bus.
+A key is an absolute path, and a directory path ends in a slash.
