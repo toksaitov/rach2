@@ -18,9 +18,11 @@
  * do_notify_pidfd wakes the queue of one struct pid. pidfd_send_signal(2)
  * signals the process, or the thread for a pidfd of a thread, waitid(2)
  * with P_PIDFD waits for it, and pidfd_getfd(2) copies one of the
- * descriptors of the pidfd's thread. A read or a write is EINVAL.
+ * descriptors of the pidfd's thread. Its fdinfo in /proc gives the Pid
+ * and NSpid lines (`pidfd_fdinfo_ids`). A read or a write is EINVAL.
  */
 
+struct fd_entry;
 struct isr_params;
 struct process;
 struct pidfd;
@@ -101,6 +103,20 @@ int pidfd_ref_seen(const struct pidfd_ref *ref);
 
 /** Let go of the thread group and the namespace `ref` holds. */
 void pidfd_ref_put(struct pidfd_ref *ref);
+
+/**
+ * The ids the fdinfo of the descriptor `e` gives when it is a pidfd, as
+ * Linux 6.12's pidfd_show_fdinfo has them, seen from the PID namespace whose
+ * number is `pidns_ino`, that of the procfs mount the fdinfo was opened
+ * through, or the caller's for 0: `ids[0]` the Pid line's number, the
+ * thread's id in that namespace, 0 when the thread is not in it or below
+ * it, or -1 once the thread has let its id go, and after it, for an id
+ * above 0, the thread's ids in each namespace below that one down to its
+ * own, as the NSpid line has them. A zombie keeps its ids. `ids` has room
+ * for NS_LEVELS. Returns how many it wrote, or 0 when `e` is not a pidfd.
+ * The caller holds the big lock and a reference to `e`'s description.
+ */
+int pidfd_fdinfo_ids(const struct fd_entry *e, uint32_t pidns_ino, int32_t *ids);
 
 /** pidfd_open(2) takes a pid and the flags PIDFD_NONBLOCK and
  * PIDFD_THREAD: a close-on-exec pidfd of the process, or with PIDFD_THREAD
