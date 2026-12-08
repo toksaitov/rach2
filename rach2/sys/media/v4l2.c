@@ -158,17 +158,16 @@ static void change_wq_ready(void)
     }
 }
 
-/** Copy the string `src` into `dst` of `cap` bytes, ended by a NUL. */
+/** Copy the string `src`, or none when it is NULL, into `dst` of `cap`
+ * bytes, padded and ended by NULs. */
 static void copy_text(char *dst, const char *src, uint32_t cap)
 {
-    uint32_t i = 0;
-
-    if (src) {
-        for (; i + 1 < cap && src[i]; i++) {
-            dst[i] = src[i];
-        }
+    if (!src) {
+        dst[0] = '\0';
+        return;
     }
-    dst[i] = '\0';
+    k_strncpy(dst, src, cap - 1u);
+    dst[cap - 1u] = '\0';
 }
 
 /* ------------------------------------------------------------------------
