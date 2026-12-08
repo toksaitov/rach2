@@ -480,6 +480,7 @@ At the stack's end, the release's runs as `AGENTS.md` says, with `GNU_APPS=all`,
 * Plain labwc and Debian's plain Weston as offered sessions.
 * `/dev/fuse` for xdg-document-portal.
 * `/proc/sys/kernel/ngroups_max`, `/proc/tty/drivers`, `/sys/kernel/cpu_byteorder`, `SIOCGIWMODE`'s errno on a wired interface, `SIOCETHTOOL`, `SO_PEERPIDFD` and `SO_PASSPIDFD`: read by the desktop's programs or Zoom, with no change in what they did.
+* From Zoom's traces (90-2), each with no change in what Zoom did: `FIONREAD` on IP sockets; `SIOCGIWESSID`'s errno; `TCP_NODELAY`'s errno on a socket that refuses it, `EOPNOTSUPP` on Linux; `SO_RCVBUFFORCE` without privilege, `EPERM` on Linux; `PR_GET_SPECULATION_CTRL`; `/proc/self/smaps_rollup`, `/proc/PID/clear_refs`, `/proc/sys/kernel/yama/ptrace_scope`, `/sys/class/tty/tty0/active`, `/sys/class/power_supply` and the DMI `product_name` and `sys_vendor`; `/proc/self/maps` of an exiting thread, `ESRCH` on Linux; `readlink` of another user's `/proc/PID/exe`, `EACCES` on Linux.
 * USB devices under their PCI controller in sysfs, for udev's by-path links.
 * The media controller, `/dev/media0`, for libcamera; `V4L2_MEMORY_USERPTR` and `V4L2_MEMORY_DMABUF` imports; 32-bit V4L2 callers on the x86-64 kernel; more than two bulk transfers in flight.
 * The ALSA sequencer `/dev/snd/seq`.
