@@ -1,0 +1,19 @@
+.Dd December 8, 2026
+.Dt FUZZEL 1
+.Os
+.Sh NAME
+.Nm fuzzel
+.Nd launch Wayland desktop applications
+.Sh DESCRIPTION
+.Nm
+presents a searchable menu of desktop entries.
+Typing filters the entries.
+Select an entry and press Enter to launch it.
+With
+.Fl -dmenu
+it reads choices from standard input and writes the selection to standard output.
+The supplied Sway configuration binds its application menu to
+.Nm .
+.Sh SEE ALSO
+.Xr sway 1 ,
+.Xr desktop 7

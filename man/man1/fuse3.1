@@ -1,0 +1,21 @@
+.Dd December 8, 2026
+.Dt FUSE3 1
+.Os
+.Sh NAME
+.Nm fuse3
+.Nd helpers for mounting and unmounting FUSE file systems
+.Sh DESCRIPTION
+.Nm fusermount3
+is the helper used by libfuse to mount a user-space file system.
+Its
+.Fl u
+option unmounts a file system.
+.Nm mount.fuse3
+is the helper for a FUSE mount requested through
+.Xr mount 8 .
+The unsuffixed names also ship in Debian's package.
+.Sh LIMITS
+The helpers are installed with the GNU desktop packages.
+The kernel has no
+.Pa /dev/fuse
+device.

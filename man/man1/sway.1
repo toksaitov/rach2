@@ -1,0 +1,39 @@
+.Dd December 8, 2026
+.Dt SWAY 1
+.Os
+.Sh NAME
+.Nm sway
+.Nd run a tiling Wayland desktop
+.Sh DESCRIPTION
+.Nm
+is a Wayland compositor with an i3-style configuration.
+Select its session with
+.Ic desktopctl switch sway .
+In the supplied session,
+.Nm fuzzel
+opens the application menu.
+.Pp
+.Nm swaymsg
+sends commands or queries over the compositor's IPC socket.
+For example,
+.Ic swaymsg -t get_outputs
+lists outputs.
+.Nm swaybar
+draws the status bar,
+.Nm swaybg
+sets output backgrounds, and
+.Nm swaynag
+shows a message or a confirmation prompt.
+.Sh FILES
+.Bl -tag -width ~/.config/sway/config -compact
+.It Pa ~/.config/sway/config
+User configuration.
+.It Pa /etc/sway/config
+System configuration.
+.It Pa /etc/sway/config.d/
+System configuration fragments.
+.El
+.Sh SEE ALSO
+.Xr desktopctl 1 ,
+.Xr fuzzel 1 ,
+.Xr desktop 7
