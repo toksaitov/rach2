@@ -6,7 +6,8 @@ set -eu
 # Print the command line; a bad argument exits with status 2.
 usage()
 {
-    echo 'usage: rach2-game [--umu] [--id ID] [--prefix DIR] [--print] [--] PROGRAM [ARGUMENT...]'
+    echo 'usage: rach2-game [--umu] [--id ID] [--prefix DIR]' \
+        '[--prefix-progress NAME] [--print] [--] PROGRAM [ARGUMENT...]'
 }
 
 # Report a launcher error and exit before starting Proton.
@@ -18,15 +19,17 @@ die()
 
 id=${SteamGameId:-0}
 prefix=${STEAM_COMPAT_DATA_PATH:-}
+progress_name=
 print=
 umu=
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --id|--prefix)
+        --id|--prefix|--prefix-progress)
             [ "$#" -ge 2 ] || die "$1 needs an argument"
             case "$1" in
                 --id) id=$2 ;;
                 --prefix) prefix=$2; [ -n "$prefix" ] || die 'empty prefix' ;;
+                --prefix-progress) progress_name=$2 ;;
             esac
             shift 2
             ;;
@@ -101,6 +104,37 @@ proton_run()
     fi
 }
 
+# Show prefix setup in a GTK window whose process the launcher owns.
+show_prefix_progress()
+{
+    exec /usr/bin/python3.13 - "$1" <<'EOF'
+import sys
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+
+name = sys.argv[1]
+dialog = Gtk.MessageDialog(
+    title=name, message_type=Gtk.MessageType.INFO,
+    text=f"Preparing {name}",
+    secondary_text="The first start prepares Windows compatibility and may take about a minute.")
+dialog.set_focus_on_map(False)
+dialog.set_deletable(False)
+dialog.connect("destroy", Gtk.main_quit)
+dialog.show()
+Gtk.main()
+EOF
+}
+
+# Remove the window and reap its process before the launcher exits or execs.
+stop_prefix_progress()
+{
+    if [ -n "$progress_pid" ]; then
+        kill "$progress_pid" 2>/dev/null || :
+        wait "$progress_pid" 2>/dev/null || :
+    fi
+}
+
 # Unpack the root's Steam Linux Runtime into umu's directory unless the copy
 # there is of the same build. umu then checks it against its mtree with
 # pv-verify and writes its .installed.ok, as after a download. The lock is
@@ -139,6 +173,15 @@ mkdir -p "$STEAM_COMPAT_DATA_PATH" "$STEAM_COMPAT_CLIENT_INSTALL_PATH" "$PROTON_
 # Boot a new prefix first, so that its first program does not wait for it.
 # WineD3D takes the video memory from the GL driver, as under Linux.
 if [ ! -f "$STEAM_COMPAT_DATA_PATH/pfx/user.reg" ]; then
+    progress_pid=
+    if [ -n "$progress_name" ] && [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then
+        trap stop_prefix_progress EXIT
+        trap 'exit 129' HUP
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        show_prefix_progress "$progress_name" &
+        progress_pid=$!
+    fi
     status=0
     proton_run 'c:\windows\system32\wineboot.exe' -u || status=$?
     [ "$status" -eq 0 ] || { echo "rach2-game: prefix: wineboot failed: status $status" >&2; exit 1; }
@@ -146,6 +189,10 @@ if [ ! -f "$STEAM_COMPAT_DATA_PATH/pfx/user.reg" ]; then
     [ -f "$STEAM_COMPAT_DATA_PATH/pfx/user.reg" ] ||
         { echo "rach2-game: prefix: wineboot made no pfx/user.reg" >&2; exit 1; }
     echo "rach2-game: prefix: made $STEAM_COMPAT_DATA_PATH/pfx" >&2
+    if [ -n "$progress_pid" ]; then
+        stop_prefix_progress
+        trap - EXIT HUP INT TERM
+    fi
 fi
 [ -n "$umu" ] || exec /opt/proton/proton run "$@"
 exec umu-run "$@"
