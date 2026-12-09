@@ -118,12 +118,28 @@ which
 writes.
 A missing or unknown choice falls back to the default, and to the first
 offered session in sorted order when that is missing too.
-Without autostart, or with the word
-.Ql rach2.desktop=console
-on the kernel's command line, which the installed disk's menu entry
-.Dq Start Rach2 with no desktop
-gives, no session starts at boot, so that the console's login keeps the
-screen and the keyboard; a session still starts on request.
+.Pp
+The word
+.Ql rach2.desktop=NAME
+on the kernel's command line chooses for one boot, and the last such word
+wins.
+With an offered
+.Ar NAME ,
+the boot starts that session whether or not autostart is on, and each start
+runs it in place of the saved choice until
+.Ql desktopctl switch
+saves another; nothing is saved.
+With
+.Ql rach2.desktop=console ,
+or without autostart, no session starts at boot, so that the console's
+login keeps the screen and the keyboard; a session still starts on request.
+A
+.Ar NAME
+that is not offered, or whose entry is invalid, is logged and the boot
+takes the saved choice and autostart as if the word were absent.
+The installed disk's boot menu has an entry for each offered session, the
+first of them the default, and one for the console, each with its word
+.Pq Xr rach2 7 .
 .Sh SESSIONS
 .Ql rach2-session NAME
 runs session NAME as the desktop user; with no NAME, the chosen one.

@@ -76,14 +76,21 @@ def is_char(path):
         return False
 
 
-def console_boot():
-    """Return whether the kernel's command line has `rach2.desktop=console`,
-    which leaves this boot's screen to the console whatever autostart says."""
+def boot_word():
+    """Return the value of the last `rach2.desktop=` word of the kernel's
+    command line, `console` or a session's name, or None when it has none;
+    the last word wins, so that a word appended to a menu entry's line
+    overrides the entry's own."""
     try:
         with open("/proc/cmdline") as f:
-            return "rach2.desktop=console" in f.read().split()
+            words = f.read().split()
     except OSError:
-        return False
+        return None
+    found = None
+    for w in words:
+        if w.startswith("rach2.desktop="):
+            found = w[len("rach2.desktop="):]
+    return found
 
 
 def group_alive(pgid):
@@ -164,6 +171,9 @@ class Supervisor:
         # The session started at each start until the next stop instead of
         # the saved choice, and the arguments the kiosk gives Weston.
         self.override = None
+        # The session the boot's rach2.desktop=NAME named, which this boot
+        # starts in place of the saved choice until a switch.
+        self.boot = None
         self.weston_args = None
         # The running session's name and generation, and its state.
         self.name = None
@@ -405,10 +415,11 @@ class Supervisor:
     # The session.
 
     def pick(self):
-        """Return the session a start runs: the override, else the saved
-        choice, else the image's default, else the first offered, each only
-        when its entry is valid; None when none is."""
-        tried = [self.override, desktops.chosen(), desktops.first_line(desktops.DEFAULT)]
+        """Return the session a start runs: the override, else the boot's
+        choice, else the saved choice, else the image's default, else the
+        first offered, each only when its entry is valid; None when none
+        is."""
+        tried = [self.override, self.boot, desktops.chosen(), desktops.first_line(desktops.DEFAULT)]
         for name in tried + desktops.offered():
             if not name:
                 continue
@@ -710,7 +721,7 @@ class Supervisor:
         if verb == "switch":
             os.makedirs(desktops.STATE, exist_ok=True)
             write_file(desktops.CHOICE, args[0] + "\n")
-            self.override = None
+            self.override = self.boot = None
         if verb in ("switch", "start"):
             if self.restart_gen is not None:
                 self.set_gen(self.restart_gen, "superseded")
@@ -842,8 +853,20 @@ class Supervisor:
         self.start_services()
         self.listen()
         write_file(PIDFILE, "%d\n" % os.getpid())
-        if console_boot():
+        word = boot_word()
+        if word not in (None, "console"):
+            try:
+                desktops.session(word)
+                self.boot = word
+            except desktops.Invalid as e:
+                log("rach2-desktop: services: rach2.desktop=%s: %s; the boot takes the default" % (word, e),
+                    err=True)
+                word = None
+        if word == "console":
             log("rach2-desktop: services: up; rach2.desktop=console: SIGHUP starts the session")
+        elif self.boot:
+            log("rach2-desktop: services: up; rach2.desktop=%s: starting it for this boot" % self.boot)
+            self.restart = True
         elif desktops.autostart():
             log("rach2-desktop: services: up; starting the chosen session")
             self.restart = True
