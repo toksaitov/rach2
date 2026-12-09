@@ -61,7 +61,7 @@
           "step_id": "menu",
           "stage": "execute",
           "machine": "desktops",
-          "does": "open the Whisker menu by its key, type Foot and start it"
+          "does": "once the panel has loaded the Whisker menu, open it by its key, type Foot and start it"
         },
         {
           "step_id": "screencast",
@@ -235,7 +235,7 @@
       "timing": [
         {
           "kind": "injected_delay",
-          "where": "tests/cases/machine/desktops_scenario.c:308",
+          "where": "tests/cases/machine/desktops_scenario.c:339",
           "assumes": "a half-second pause spaces QMP's screen dumps while the scenario waits for the screen to settle and then for the menu to show; the result depends on what the dumps show, never on the elapsed host time",
           "uncertainty_us": null
         }
@@ -478,7 +478,7 @@
       "timing": [
         {
           "kind": "injected_delay",
-          "where": "tests/cases/machine/desktops_scenario.c:308",
+          "where": "tests/cases/machine/desktops_scenario.c:339",
           "assumes": "a half-second pause spaces QMP's screen dumps while the scenario waits for the screen to settle and then for the menu to show; the result depends on what the dumps show, never on the elapsed host time",
           "uncertainty_us": null
         }
@@ -743,7 +743,7 @@
       "timing": [
         {
           "kind": "injected_delay",
-          "where": "tests/cases/machine/desktops_scenario.c:308",
+          "where": "tests/cases/machine/desktops_scenario.c:339",
           "assumes": "a half-second pause spaces QMP's screen dumps while the scenario waits for the screen to show the help's title line and to settle; the result depends on what the dumps show, never on the elapsed host time",
           "uncertainty_us": null
         }

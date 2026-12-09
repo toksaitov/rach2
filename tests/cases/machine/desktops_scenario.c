@@ -19,6 +19,13 @@
 static const unsigned char colour[3] = {0x1f, 0xa3, 0x5c};
 #define COLOUR_PERCENT 99
 
+/* The least share of the screen's pixels, in percent, that differ from the
+ * settled screen once the menu has opened. Whisker's menu changes 22% of the
+ * 1280x800 screen and fuzzel's 12%; Xfce's panel and dock drawn late, with
+ * the desktop's icons moved below the panel, changed 5.4%, and a clock
+ * changes less than 1%. */
+#define MENU_PERCENT 8
+
 /* The word the console's shell receives from the keyboard after the
  * session's end, which etude-guest logs as a line that is no frame. */
 static const char *const console_keys[] = {"k", "b", "d", "b", "a", "c", "k"};
@@ -264,8 +271,9 @@ static void judge_colour(struct net_case *u, const char *path, unsigned width, u
 }
 
 /** Give how many pixels of the P6 picture at `path` show the colour `rgb`,
- * or 0 when it is none. */
-static unsigned long pixels_of(const char *path, const unsigned char rgb[3])
+ * and in `*total`, unless it is NULL, how many it has; 0 for both when it
+ * is none. */
+static unsigned long pixels_of(const char *path, const unsigned char rgb[3], unsigned long *total)
 {
     unsigned w = 0, h = 0;
     unsigned long n = 0;
@@ -275,7 +283,30 @@ static unsigned long pixels_of(const char *path, const unsigned char rgb[3])
     if (px != NULL)
         for (i = 0; i < (size_t)w * h; i++)
             n += memcmp(px + i * 3, rgb, 3) == 0;
+    if (total != NULL)
+        *total = px != NULL ? (unsigned long)w * h : 0;
     free(px);
+    return n;
+}
+
+/** Give how many pixels differ between the P6 pictures at `a` and `b`, and
+ * in `*total` how many each has; 0 for both when either is none or their
+ * sizes differ. */
+static unsigned long pixels_changed(const char *a, const char *b, unsigned long *total)
+{
+    unsigned wa = 0, ha = 0, wb = 0, hb = 0;
+    unsigned char *pa = picture(a, &wa, &ha), *pb = picture(b, &wb, &hb);
+    unsigned long n = 0;
+    size_t i;
+
+    *total = 0;
+    if (pa != NULL && pb != NULL && wa == wb && ha == hb) {
+        *total = (unsigned long)wa * ha;
+        for (i = 0; i < (size_t)wa * ha; i++)
+            n += memcmp(pa + i * 3, pb + i * 3, 3) != 0;
+    }
+    free(pa);
+    free(pb);
     return n;
 }
 
@@ -309,13 +340,16 @@ static void pause_half(void)
 }
 
 /** Dump the screen every half second, into the evidence `menu-a.ppm` and
- * `menu-b.ppm` in turn, until two dumps in a row are the same, and give the
- * last one's path in `settled`, of `size` bytes; the step's bound ends a
- * wait for a screen that never settles. */
+ * `menu-b.ppm` in turn, until two dumps in a row are the same and fewer
+ * than half of their pixels show the colour client's colour, which the
+ * compositor removes from the screen only after the draw step has ended the
+ * client, and give the last one's path in `settled`, of `size` bytes; the
+ * step's bound ends a wait for a screen that never settles. */
 static void settle(struct net_case *u, struct net_boot *b, char *settled, size_t size)
 {
     const char *path;
     char last[4096] = "";
+    unsigned long total;
     unsigned n;
 
     for (n = 0; net_ok(u); n++) {
@@ -324,7 +358,7 @@ static void settle(struct net_case *u, struct net_boot *b, char *settled, size_t
         path = screen(u, b, n % 2 ? "menu-b.ppm" : "menu-a.ppm");
         if (path == NULL || strlen(path) >= sizeof(last) || strlen(path) >= size)
             return;
-        if (n > 0 && same_file(last, path)) {
+        if (n > 0 && same_file(last, path) && pixels_of(path, colour, &total) * 2 < total) {
             strcpy(settled, path);
             return;
         }
@@ -332,18 +366,34 @@ static void settle(struct net_case *u, struct net_boot *b, char *settled, size_t
     }
 }
 
-/** Dump the screen every half second into evidence `name` until it differs
- * from the file `before`; the step's bound ends a wait for a screen that
- * never changes. */
-static void changed(struct net_case *u, struct net_boot *b, const char *before, const char *name)
+/** Dump the screen every half second, into the evidence `menu-open-a.ppm`
+ * and `menu-open-b.ppm` in turn, until two dumps in a row are the same and
+ * differ from the settled screen `before` in at least MENU_PERCENT of their
+ * pixels: the menu drawn whole, its surface given the keyboard when it was
+ * mapped. A lesser change, such as the panel's clock, is not taken for the
+ * menu, which a loaded guest may not have mapped yet; the step's bound ends
+ * a wait for a menu that never opens. */
+static void opened(struct net_case *u, struct net_boot *b, const char *before)
 {
     const char *path;
+    char last[4096] = "";
+    unsigned long changed, total;
+    unsigned n;
 
-    while (net_ok(u)) {
+    for (n = 0; net_ok(u); n++) {
         pause_half();
-        path = screen(u, b, name);
-        if (path != NULL && !same_file(before, path))
+        path = screen(u, b, n % 2 ? "menu-open-b.ppm" : "menu-open-a.ppm");
+        if (path == NULL || strlen(path) >= sizeof(last))
             return;
+        if (n > 0 && same_file(last, path)) {
+            changed = pixels_changed(before, path, &total);
+            if (total > 0 && changed * 100 >= total * MENU_PERCENT) {
+                printf("desktops: menu: opened: %lu of %lu pixels changed\n", changed, total);
+                fflush(stdout);
+                return;
+            }
+        }
+        strcpy(last, path);
     }
 }
 
@@ -452,7 +502,7 @@ static int help_shown(struct net_case *u, struct net_boot *b, const char *name)
         path = screen(u, b, file);
         if (path == NULL || strlen(path) >= sizeof(last))
             return 0;
-        if (n > 0 && same_file(last, path) && pixels_of(path, help_blue) >= HELP_BLUE_PIXELS)
+        if (n > 0 && same_file(last, path) && pixels_of(path, help_blue, NULL) >= HELP_BLUE_PIXELS)
             return 1;
         strcpy(last, path);
     }
@@ -512,16 +562,17 @@ static void logout(struct net_case *u, struct net_boot *b)
     free(probe(u, b, "logout", "logout", NULL, "desktops: result: logout: "));
 }
 
-/** Once the screen has settled, open the menu of `d` by its key, once the
- * screen shows it type Foot and Return, and report assertion `menu` by
- * foot's toplevel; in a desktop of no menu, press Super, type the same, and
- * report that no foot runs. A desktop still drawing its panel when the key
- * comes would be taken for the menu, and the name typed before it. In the
- * kiosk the name reaches the shell of its help, which finds no such
- * command. */
+/** Once the session's menu can take its key and the screen has settled,
+ * open the menu of `d` by its key, once the screen shows it drawn whole
+ * type Foot and Return, and report assertion `menu` by foot's toplevel; in
+ * a desktop of no menu, press Super, type the same, and report that no foot
+ * runs. Xfce's key shows nothing until the panel has loaded the Whisker
+ * menu, which can be after the draw step, and keys typed before the menu
+ * is mapped reach no surface. In the kiosk the name reaches the shell of
+ * its help, which finds no such command. */
 static void menu(struct net_case *u, struct net_boot *b, const struct desktop *d)
 {
-    char saved[4096];
+    char saved[4096], *out;
 
     if (d->menu == NULL) {
         key(u, b, "meta_l", 0);
@@ -529,12 +580,21 @@ static void menu(struct net_case *u, struct net_boot *b, const struct desktop *d
         free(probe(u, b, "menu", "nomenu", NULL, "desktops: result: menu: none"));
         return;
     }
+    out = probe_run(u, b, "menukey", "menukey", NULL, "desktops: result: menukey: ");
+    if (out == NULL) {
+        net_assert(u, "menu", 0,
+                   "the menu of %s never became ready for its key; see menukey and "
+                   "menukey.err",
+                   d->name);
+        return;
+    }
+    free(out);
     saved[0] = '\0';
     settle(u, b, saved, sizeof(saved));
     if (!net_ok(u) || saved[0] == '\0')
         return;
     chord(u, b, d->menu);
-    changed(u, b, saved, "menu-open.ppm");
+    opened(u, b, saved);
     type(u, b, "Foot");
     free(probe(u, b, "menu", "menu", "foot", "desktops: result: menu: foot toplevel"));
 }
