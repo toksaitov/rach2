@@ -135,6 +135,33 @@ if [ "$EXT2_MB" -gt 0 ] && [ ! -f "$EXT2_IMAGE" ]; then
     echo "mkdisk_grub: RACH2_DISK_EXT2_IMAGE names no file ($EXT2_IMAGE)" >&2
     exit 1
 fi
+# The time zone whose time the root's clocks show, which RACH2_DISK_ZONE names:
+# a name of the zone database such as Asia/Almaty, or empty for the zone the
+# image has, UTC. Unset, it is this computer's own, the path below zoneinfo/
+# that its /etc/localtime leads to on Linux and on macOS, so that a disk made
+# here shows the time it is here; none when that names no zone. It is written
+# into the root on the disk, below, as rach2-install writes it, and the image
+# is not changed.
+if [ "${RACH2_DISK_ZONE+set}" = set ]; then
+    ZONE=$RACH2_DISK_ZONE
+    ZONE_NAMED=1
+else
+    ZONE=$(readlink /etc/localtime 2>/dev/null) || ZONE=""
+    case "$ZONE" in
+        */zoneinfo/?*) ZONE=${ZONE##*/zoneinfo/} ;;
+        *) ZONE="" ;;
+    esac
+    ZONE_NAMED=""
+fi
+case "$ZONE" in
+    *[!A-Za-z0-9_+/-]* | /* | */ | *//*)
+        if [ -n "$ZONE_NAMED" ]; then
+            echo "mkdisk_grub: RACH2_DISK_ZONE is $ZONE, which is no name of the zone database" >&2
+            exit 1
+        fi
+        ZONE=""
+        ;;
+esac
 # The identities: the disk's, the MBR's disk id or the GUID table's disk GUID,
 # which the menu names the roots and the boot partition by, and the two FAT
 # serials, which the menu finds the partitions holding the kernels by. Pinned
@@ -825,6 +852,61 @@ if [ "$EXT2_MB" -gt 0 ]; then
     fi
     dd if="$EXT2_IMAGE" of="$NEW" bs=1048576 \
         seek="$EXT2_START_MB" conv=notrunc 2>/dev/null
+fi
+# The zone, written into the root on the disk by debugfs at the partition's
+# offset: /etc/localtime a link to ../usr/share/zoneinfo/ZONE and
+# /etc/timezone its name, owned by root, as Debian's tzdata makes them. A
+# root with no zone database, such as the metal root, keeps UTC, and so does
+# one whose database lacks this computer's zone, which is said; a zone
+# RACH2_DISK_ZONE names must be written.
+if [ -n "$ZONE" ]; then
+    . "$REPO/tools/setup/e2fsprogs_path.sh"
+    ROOT_FS="$NEW?offset=$((EXT2_START_MB * 1048576))"
+    lack=""
+    if ! command -v debugfs > /dev/null || ! command -v e2fsck > /dev/null; then
+        lack="debugfs and e2fsck are not both installed"
+    elif ! debugfs -R "stat /usr/share/zoneinfo" "$ROOT_FS" 2> /dev/null | grep -q 'Type: directory '; then
+        lack="the root has no zone database"
+        [ -n "$ZONE_NAMED" ] || ZONE=""
+    elif ! debugfs -R "stat /usr/share/zoneinfo/$ZONE" "$ROOT_FS" 2> /dev/null |
+        grep -Eq 'Type: (regular|symlink) '; then
+        lack="the root has no time zone $ZONE in /usr/share/zoneinfo"
+    fi
+    if [ -n "$lack" ] && [ -n "$ZONE_NAMED" ]; then
+        echo "mkdisk_grub: RACH2_DISK_ZONE is $ZONE, and $lack" >&2
+        exit 1
+    elif [ -n "$lack" ] && [ -n "$ZONE" ]; then
+        echo "mkdisk_grub: $lack, so the root's clocks show UTC" >&2
+    elif [ -n "$ZONE" ]; then
+        printf '%s\n' "$ZONE" > "$TMPD/timezone"
+        # debugfs goes on past a command that fails, such as the rm of a
+        # file the root lacks; what was meant to be there is checked after.
+        if ! debugfs -w -f - "$ROOT_FS" > "$TMPD/debugfs.log" 2>&1 <<EOF
+rm /etc/localtime
+symlink /etc/localtime ../usr/share/zoneinfo/$ZONE
+rm /etc/timezone
+write "$TMPD/timezone" /etc/timezone
+set_inode_field /etc/timezone mode 0100644
+set_inode_field /etc/timezone uid 0
+set_inode_field /etc/timezone gid 0
+EOF
+        then
+            echo "mkdisk_grub: debugfs could not open the root on $NEW" >&2
+            exit 1
+        fi
+        if ! debugfs -R "stat /etc/localtime" "$ROOT_FS" 2> /dev/null |
+            grep -qF "Fast link dest: \"../usr/share/zoneinfo/$ZONE\"" ||
+            [ "$(debugfs -R "cat /etc/timezone" "$ROOT_FS" 2> /dev/null)" != "$ZONE" ]; then
+            echo "mkdisk_grub: the time zone $ZONE did not reach the root: $(tail -n 3 "$TMPD/debugfs.log" | tr '\n' ' ')" >&2
+            exit 1
+        fi
+        if ! e2fsck -fn "$ROOT_FS" > "$TMPD/e2fsck.log" 2>&1; then
+            echo "mkdisk_grub: the root does not check clean after its time zone was written: \
+$(tail -n 3 "$TMPD/e2fsck.log" | tr '\n' ' ')" >&2
+            exit 1
+        fi
+        echo "mkdisk_grub: the root's clocks show the time of $ZONE"
+    fi
 fi
 rm -rf "$TMPD"
 mv "$NEW" "$OUT"
