@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080">
+  <!-- Sway's background: Debian's wallpaper with a note on the keys under
+       its logo, at the centre. install.sh puts the wallpaper's PNG, in
+       base64, on the line @WALLPAPER@, since gdk-pixbuf's SVG loader, which
+       swaybg uses, reads no file the SVG names. gdk-pixbuf takes a file for
+       SVG only when <svg is in its first 256 bytes, so nothing comes before
+       it. The size is the wallpaper's; swaybg fills the output with it, so
+       the note stays at the centre. -->
+  <image x="0" y="0" width="1920" height="1080" href="data:image/png;base64,
+@WALLPAPER@
+"/>
+  <rect x="520" y="640" width="880" height="256" rx="18" fill="#323232" fill-opacity="0.88"/>
+  <g font-family="DejaVu Sans" font-size="36" fill="#ffffff">
+    <g font-weight="bold" text-anchor="end">
+      <text x="940" y="702">Win + Enter</text>
+      <text x="940" y="758">Win + D</text>
+      <text x="940" y="814">Win + Shift + E</text>
+    </g>
+    <g text-anchor="start">
+      <text x="980" y="702">open a terminal</text>
+      <text x="980" y="758">open a program</text>
+      <text x="980" y="814">log out</text>
+    </g>
+    <text x="960" y="860" font-size="24" fill="#c8c8c8" text-anchor="middle">Win is the key with the Windows logo.</text>
+  </g>
+</svg>

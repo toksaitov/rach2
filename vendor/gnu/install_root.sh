@@ -61,7 +61,9 @@
 # SESSION.desktop, into /usr/share/wayland-sessions, or a file
 # desktops/NAME/session naming a session entry Debian's packages installed,
 # and its tree desktops/NAME/root/; then, when GNU_APPS names a package,
-# apps/root/.
+# apps/root/. Once every tree is in, it runs each desktop's
+# desktops/NAME/install.sh, which makes the desktop's files that derive from
+# what the root's packages installed, with the tree's path.
 # It writes /usr/share/rach2/desktops/NAME, the line naming the desktop's
 # session entry, for each desktop, and the image's choices of the desktop
 # rach2-desktop starts, GNU_DESKTOP_DEFAULT, and of whether a boot starts it,
@@ -904,6 +906,9 @@ fi
 fresh "$WORK/trees"
 each_tree copy_tree
 echo "gnu: install: desktop trees: $(wc -l < "$WORK/trees" | tr -d ' ') files"
+for d in "$DIR"/desktops/*/; do
+    [ ! -f "${d}install.sh" ] || sh "${d}install.sh" "$TREE"
+done
 
 # /usr/share/rach2/desktops/NAME names each desktop's session entry, which
 # must be in the root now; desktop-default and desktop-autostart are the

@@ -15,6 +15,7 @@ A desktop is a directory `NAME/`, its name of lowercase letters, digits and hyph
 * `packages.list`, Debian packages in the format of the Debian layer's lists ([`../debian/Readme.md`](../debian/Readme.md)), possibly empty or absent: one concrete trixie package a line, optionally `=VERSION`, and optionally `amd64` or `i386` to take it on one architecture alone.
 * Its session entry: either `session/SESSION.desktop`, its own, which the root has in `/usr/share/wayland-sessions/`, or, when an entry a Debian package installs serves as it is, a one-line file `session` naming that entry without `.desktop`.
 * `root/`, files copied into the root as they are: its launcher, its portal choice, its compositor's and panel's defaults.
+* `install.sh`, optional, which `install_root.sh` runs with `sh` and the root's path once every desktop's tree is in, to make the desktop's files that derive from what its packages installed, as Sway's background from Debian's wallpaper. It refuses to replace a file, and makes nothing in a root without the desktop's packages.
 
 No file may be in two desktops' trees, or in a tree and the root before it. The root has `/usr/share/rach2/desktops/NAME` for each desktop, one line naming its session entry.
 

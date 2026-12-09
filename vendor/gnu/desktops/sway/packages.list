@@ -6,3 +6,6 @@ sway
 sway-backgrounds=1.10.1-2
 swaybg
 xdg-desktop-portal-wlr
+# gdk-pixbuf's SVG loader, by which swaybg reads the background install.sh
+# makes, an SVG; no package of Sway's depends on it.
+librsvg2-common
