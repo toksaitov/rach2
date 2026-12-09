@@ -67,8 +67,8 @@ void etude_ledger_close(struct etude_ledger *l);
  * The ledger first releases the claims that recovery proves free. With
  * `cap`, it refuses a claim that would take any resource the limits name
  * past its limit, counting every claim it keeps, whatever its status, or
- * that would take what the protected request needs, as etude_ledger_admit
- * says.
+ * that would take what the protected request needs, or a host lock that a
+ * waiting request asks for, as etude_ledger_admit says.
  *
  * @return 0 once the claim is durable; -1 with errno EEXIST for an identity
  *         the ledger has, EAGAIN for a claim past a limit, EINVAL for a bad
@@ -96,7 +96,11 @@ int etude_ledger_reserve(struct etude_ledger *l, const char *id, const struct et
  * those the one that has waited longest. It stays protected until it is
  * admitted or withdrawn, or until claims that only a person can release,
  * whose worker and processes have ended with the cleanup unconfirmed, leave
- * it no room. The worker withdraws a request it no longer wants, with
+ * it no room. A host lock, a resource named `lock:NAME`, goes to the
+ * requests that wait for it in the order of their arrival: a claim other
+ * than the protected request's is refused while a request that arrived
+ * before it waits for a lock it takes and the two would pass the lock's
+ * limit together. The worker withdraws a request it no longer wants, with
  * etude_ledger_withdraw; a request whose owner has ended is removed.
  *
  * @return 0 once the claim is durable, as etude_ledger_reserve; -1 with

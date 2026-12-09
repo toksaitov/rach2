@@ -55,6 +55,10 @@
 #define FORECAST_RES "expected_us"
 #define ADMITTED_RES "admitted_utc_us"
 
+/* The prefix of a host lock's resource, `lock:NAME`, which goes to the
+ * requests that wait for it in the order of their arrival. */
+#define LOCK_PREFIX "lock:"
+
 /* The operating system whose processes this ledger's process can see. */
 #if defined(_WIN32)
 #define LEDGER_SYSTEM "win32"
@@ -1496,6 +1500,38 @@ static int fits(const struct etude_ledger *l, const struct table *t, const struc
 }
 
 /**
+ * Say whether a request of `t` that arrived before `mine`, or any request
+ * when `mine` is NULL, asks for a host lock, a resource named `lock:NAME`,
+ * that `a` takes, so that the two would take it past its limit together. A
+ * lock thus goes to the requests that wait for it in the order of their
+ * arrival: a worker that ends its claim of a lock and asks for it again at
+ * once does not take it back past another's request.
+ */
+static int lock_queued(const struct table *t, const struct ask *a, const struct claim *mine)
+{
+    const struct claim *r;
+    uint64_t want, sum;
+    size_t i, k;
+
+    for (k = 0; k < a->ncap; k++) {
+        want = amount_of(a->res, a->nres, a->cap[k].name);
+        if (want == 0 || strncmp(a->cap[k].name, LOCK_PREFIX, sizeof(LOCK_PREFIX) - 1) != 0)
+            continue;
+        for (i = 0; i < t->n; i++) {
+            r = &t->c[i];
+            if (r == mine || !is_request_state(r->state) ||
+                (mine != NULL && r->ticket > mine->ticket))
+                continue;
+            sum = want;
+            if (add(&sum, amount_of(r->res, r->nres, a->cap[k].name)) != 0 ||
+                sum > a->cap[k].amount)
+                return 1;
+        }
+    }
+    return 0;
+}
+
+/**
  * Say whether `res` could ever fit in `cap`: within it alone, and beside the
  * claims that only a person can release, those judge finds abandoned.
  * Return 0 when it could, or ERANGE or ENOSPC when it could not.
@@ -1700,7 +1736,7 @@ int etude_ledger_reserve(struct etude_ledger *l, const char *id, const struct et
     p = protect(l, &t, cap, ncap, &changed);
     if (table_find(&t, id) != NULL)
         e = EEXIST;
-    else if (!fits(l, &t, &a, p))
+    else if (!fits(l, &t, &a, p) || lock_queued(&t, &a, NULL))
         e = EAGAIN;
     else if (claim_new(l, &t, &a, "reserved") == NULL)
         e = ENOMEM;
@@ -1746,7 +1782,7 @@ static int admit_in(const struct etude_ledger *l, struct table *t, const struct 
             return ENOMEM;
     }
     p = protect(l, t, a->cap, a->ncap, changed);
-    if (!fits(l, t, a, p == c ? NULL : p)) {
+    if (!fits(l, t, a, p == c ? NULL : p) || ((c == NULL || c != p) && lock_queued(t, a, c))) {
         if (c != NULL && !a->wait) {
             table_remove(t, c);
             *changed = 1;

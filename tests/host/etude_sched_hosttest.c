@@ -41,12 +41,15 @@
  * its attempts took and, as forecasts, the medians a rerun takes from its
  * history, which are those times, starts its short cases beside the graphics
  * fractions and starts no fraction later than the schedule without them.
- * A request whose owner has died is removed; one that claims left uncertain
- * by a dead worker leave no room for is refused, and one too large for the
- * machine as well. A worker keeps one request waiting. Six workers of three
- * accounts then run 48 jobs on one machine: every job runs once, and no
- * reading of the ledger or of the jobs' own account of what they hold finds
- * more taken than the machine has.
+ * A host lock goes to its requests in the order of their arrival, so that a
+ * claim asking for it anew does not pass a request that waits for it, and
+ * claims that take it shared run beside each other and not beside one that
+ * takes it exclusively. A request whose owner has died is removed; one that
+ * claims left uncertain by a dead worker leave no room for is refused, and
+ * one too large for the machine as well. A worker keeps one request
+ * waiting. Six workers of three accounts then run 48 jobs on one machine:
+ * every job runs once, and no reading of the ledger or of the jobs' own
+ * account of what they hold finds more taken than the machine has.
  */
 #include <errno.h>
 #include <signal.h>
@@ -81,6 +84,11 @@ static int fails;
 #define CPU    "cpu_millis"
 #define MEM    "memory_bytes"
 #define SECOND UINT64_C(1000000)
+
+/* A host lock's resource, and the amount a claim that takes it exclusively
+ * asks for, which is also its limit. */
+#define LOCK       "lock:gpu"
+#define LOCK_WHOLE 1000000
 
 /* The machine of every row: four processors and 8 KiB of memory. */
 static const struct etude_ledger_res CAP[] = {{CPU, 4000}, {MEM, 8192}};
@@ -469,7 +477,7 @@ static void test_class(void)
     struct etude_cost cost = {0, 0, 0, 777};
     struct json *c = NULL;
     uint64_t millis = 0;
-    char id[16];
+    char id[24];
     int i;
 
     CHECK(etude_cpu_class("bound", 8, &millis) == 0 && millis == 8000, "class");
@@ -514,6 +522,56 @@ static void test_class(void)
     CHECK(done(l, "bound2") == 0 && done(l, "bound3") == 0 && done(l, "bound4") == 0 &&
               done(l, "light") == 0 && empty(l),
           "class");
+    etude_ledger_close(l);
+}
+
+/*
+ * A host lock goes to its requests in the order of their arrival, beside a
+ * protected request that waits for something else: a claim that asks for the
+ * lock once its holder has ended is refused while an older request for it
+ * waits, and that request is admitted; claims that take it shared are
+ * admitted beside each other and not beside one that takes it exclusively.
+ */
+static void test_lock(void)
+{
+    static const struct etude_ledger_res cap[] = {{CPU, 32000}, {MEM, 10}, {LOCK, LOCK_WHOLE}};
+    static const struct etude_ledger_res whole[] = {{CPU, 1000}, {LOCK, LOCK_WHOLE}};
+    static const struct etude_ledger_res part[] = {{CPU, 1000}, {LOCK, 1}};
+    static const struct etude_ledger_res all = {MEM, 10}, more = {MEM, 1};
+    struct etude_ledger *l = etude_ledger_open(fix_path("lock"));
+
+    if (l == NULL) {
+        CHECK(0, "lock");
+        return;
+    }
+    CHECK(etude_ledger_admit(l, "hold", "a", &all, 1, cap, 3, 1) == 0 &&
+              refused(etude_ledger_admit(l, "big", "a", &more, 1, cap, 3, 1), EAGAIN) &&
+              state_is(l, "big", "blocked"),
+          "lock");
+    CHECK(etude_ledger_admit(l, "first", "a", whole, 2, cap, 3, 1) == 0, "lock");
+    CHECK(refused(etude_ledger_admit(l, "second", "b", whole, 2, cap, 3, 1), EAGAIN) &&
+              state_is(l, "second", "waiting"),
+          "lock");
+    CHECK(done(l, "first") == 0 &&
+              refused(etude_ledger_admit(l, "third", "a", whole, 2, cap, 3, 0), EAGAIN) &&
+              etude_ledger_admit(l, "second", "b", whole, 2, cap, 3, 1) == 0,
+          "lock");
+    CHECK(refused(etude_ledger_admit(l, "third", "a", whole, 2, cap, 3, 1), EAGAIN) &&
+              done(l, "second") == 0 &&
+              refused(etude_ledger_admit(l, "shared1", "a", part, 2, cap, 3, 0), EAGAIN) &&
+              etude_ledger_admit(l, "third", "a", whole, 2, cap, 3, 1) == 0 &&
+              done(l, "third") == 0,
+          "lock");
+    CHECK(etude_ledger_admit(l, "shared1", "a", part, 2, cap, 3, 1) == 0 &&
+              etude_ledger_admit(l, "shared2", "b", part, 2, cap, 3, 1) == 0 &&
+              refused(etude_ledger_admit(l, "alone", "c", whole, 2, cap, 3, 1), EAGAIN) &&
+              refused(etude_ledger_admit(l, "shared3", "a", part, 2, cap, 3, 0), EAGAIN),
+          "lock");
+    CHECK(done(l, "shared1") == 0 && done(l, "shared2") == 0 &&
+              etude_ledger_admit(l, "alone", "c", whole, 2, cap, 3, 1) == 0 &&
+              done(l, "alone") == 0 && etude_ledger_withdraw(l, "big") == 0 &&
+              done(l, "hold") == 0 && empty(l),
+          "lock");
     etude_ledger_close(l);
 }
 
@@ -1158,6 +1216,7 @@ int main(void)
     test_forecast();
     test_replay();
     test_fair();
+    test_lock();
     test_dead();
     test_uncertain();
     test_sched();
