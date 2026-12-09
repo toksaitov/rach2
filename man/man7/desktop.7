@@ -1,4 +1,4 @@
-.Dd December 9, 2026
+.Dd December 10, 2026
 .Dt DESKTOP 7
 .Os
 .Sh NAME
@@ -86,6 +86,41 @@ or clears it with
 .Ql desktopctl kiosk clear ,
 and starts the session again with
 .Ql desktopctl start .
+.Pp
+Firefox is set as
+.Pa /usr/libexec/rach2-kiosk-firefox ,
+which runs
+.Ql firefox-esr --profile
+on a profile of the kiosk's own,
+.Pa ~/.local/share/rach2/kiosk-firefox ,
+so that the people the kiosk serves meet the page its owner chose and none
+of Firefox's first-run, onboarding or what's-new pages, while Firefox in the
+other desktops keeps the desktop user's profile and Debian's first run.
+The page follows the program,
+.Ql desktopctl kiosk set firefox https://example.org/ ,
+and is the
+.Ql page
+of the configuration's
+.Ql [firefox]
+section:
+.Bd -literal -offset indent
+[autolaunch]
+path=/usr/libexec/rach2-kiosk-firefox
+
+[firefox]
+page=https://example.org/
+.Ed
+.Pp
+With no page, Firefox opens on its home page,
+.Ql about:home .
+The launcher writes the profile's
+.Pa user.js
+again at each start, with the page and the preferences that turn off the
+welcome page, the onboarding, the what's-new page and upgrade dialog after
+an update of the root, the privacy notice's tab, the default browser
+question and the restore page after a crash, so that a page changed or
+cleared, and a Firefox updated, are met at the next start.
+.Pp
 With no program set, the kiosk runs
 .Pa /usr/libexec/rach2-kiosk-help
 in weston-terminal, which says what the kiosk is, how to set its program
@@ -547,11 +582,13 @@ SIGUSR2 ends it by.
 .It Pa /usr/lib/rach2/session.d
 The session services' fragments.
 .It Pa /etc/rach2/weston-kiosk.ini
-The kiosk's shell, Xwayland, idle and output settings, and its program,
-which an update of the root keeps
+The kiosk's shell, Xwayland, idle and output settings, its program and its
+Firefox's page, which an update of the root keeps
 .Pq Xr rach2-install 8 .
 .It Pa /usr/libexec/rach2-kiosk-help
 The help the kiosk runs when no program is set for it.
+.It Pa /usr/libexec/rach2-kiosk-firefox
+The kiosk's Firefox, on the kiosk's own profile and page.
 .It Pa /etc/pulse/rach2.pa
 PulseAudio modules.
 .It Pa /etc/asound.conf

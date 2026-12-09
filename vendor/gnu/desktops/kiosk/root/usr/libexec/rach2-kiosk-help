@@ -24,8 +24,10 @@ has no entry for it.
 To set one, root runs
     desktopctl kiosk set PROGRAM
     desktopctl start
-and the boot menu then offers "Rach2 showing only" that program;
-desktop(7) says more.
+and the boot menu then offers "Rach2 showing only" that program.
+Firefox takes the page it opens on after its name, as in
+    desktopctl kiosk set firefox https://example.org/
+and opens on its home page without one; desktop(7) says more.
 
 To leave, run: $leave
 

@@ -34,6 +34,10 @@ AUTOSTART = STATE + "/autostart"
 # program, and the places a program's desktop entry is looked for.
 KIOSK_CONFIG = "/etc/rach2/weston-kiosk.ini"
 APPLICATIONS = ("/usr/local/share/applications", "/usr/share/applications")
+# The kiosk's launcher of Firefox, which desktopctl kiosk set makes the
+# program in place of Firefox, and the file names that are Firefox.
+KIOSK_FIREFOX = "/usr/libexec/rach2-kiosk-firefox"
+FIREFOX = ("firefox", "firefox-esr")
 # The environment block's key that names the kiosk's program for the boot
 # menu, which shows the kiosk's entry only while it is there, and the most
 # bytes bootctl takes in it.
@@ -269,27 +273,40 @@ def display_name(name):
         return name
 
 
-def kiosk_program():
-    """Return the kiosk's program, as rach2-weston reads it, or "".
-
-    It is the first `path=` line of the first [autolaunch] section of
-    KIOSK_CONFIG, its value trimmed, which is what Weston runs.
-    """
+def kiosk_value(section, key):
+    """Return the first `key=` line's value in the first [`section`] of
+    KIOSK_CONFIG, trimmed, as Weston reads it, or "" when there is none."""
     try:
         with open(KIOSK_CONFIG, encoding="utf-8", errors="replace") as f:
             lines = f.read().splitlines()
     except OSError:
         return ""
     on = False
+    head = "[%s]" % section
     for line in lines:
         if line.startswith("["):
             if on:
                 break
-            on = line == "[autolaunch]"
+            on = line == head
             continue
-        if on and line.startswith("path="):
-            return line[len("path="):].strip(" \t\r")
+        if on and line.startswith(key + "="):
+            return line[len(key) + 1:].strip(" \t\r")
     return ""
+
+
+def kiosk_program():
+    """Return the kiosk's program, as rach2-weston reads it, or "".
+
+    It is the first `path=` line of the first [autolaunch] section of
+    KIOSK_CONFIG, its value trimmed, which is what Weston runs.
+    """
+    return kiosk_value("autolaunch", "path")
+
+
+def kiosk_page():
+    """Return the page the kiosk's Firefox opens on, as KIOSK_FIREFOX reads
+    it, or "" for Firefox's home page."""
+    return kiosk_value("firefox", "page")
 
 
 def resolve(program):
@@ -331,6 +348,33 @@ def exec_target(path):
     return resolve(word) if word else None
 
 
+def exec_chain(program):
+    """Return the real paths of `program` and of the programs it runs by
+    exec_target, followed three deep."""
+    reals = {os.path.realpath(program)}
+    step = program
+    for _ in range(3):
+        step = exec_target(step)
+        if step is None:
+            break
+        reals.add(os.path.realpath(step))
+    return reals
+
+
+def runs_firefox(program):
+    """Return whether `program` is Firefox, or runs it by exec_target, as
+    Debian's /usr/bin/firefox and KIOSK_FIREFOX do."""
+    return any(os.path.basename(p) in FIREFOX for p in exec_chain(program))
+
+
+def page_safe(page):
+    """Return whether `page` can stand as a `page=` value of KIOSK_CONFIG
+    and a string of Firefox's user.js: no control character, and no blank
+    at either end, which Weston's parser would trim."""
+    return (page == page.strip(" \t") and
+            not any(ord(c) < 0x20 or ord(c) == 0x7f for c in page))
+
+
 def kiosk_name(program):
     """Return the name the boot menu gives the kiosk's `program`.
 
@@ -341,13 +385,7 @@ def kiosk_name(program):
     KIOSK_NAME_MAX bytes, the program's file name, its other characters
     made `_`.
     """
-    reals = {os.path.realpath(program)}
-    step = program
-    for _ in range(3):
-        step = exec_target(step)
-        if step is None:
-            break
-        reals.add(os.path.realpath(step))
+    reals = exec_chain(program)
     for d in APPLICATIONS:
         try:
             files = sorted(f for f in os.listdir(d) if f.endswith(".desktop"))
@@ -374,13 +412,15 @@ def kiosk_name(program):
     return base[:KIOSK_NAME_MAX]
 
 
-def set_kiosk_program(program):
-    """Make `program` the kiosk's program, or clear it when it is "".
+def set_kiosk_program(program, page=""):
+    """Make `program` the kiosk's program, or clear it when it is "", and
+    `page` the page of its Firefox, or clear it when it is "".
 
-    Every `path=` line of KIOSK_CONFIG's [autolaunch] sections is taken
-    off, a section left with nothing but blank lines goes too, and a new
-    `path=` line opens the first [autolaunch] section, or a section added at
-    the end; the other lines stay. The file is replaced by a rename.
+    Every `path=` line of KIOSK_CONFIG's [autolaunch] sections and every
+    `page=` line of its [firefox] sections is taken off, a section left with
+    nothing but blank lines goes too, and a new line opens the first section
+    of its name, or a section added at the end; the other lines stay. The
+    file is replaced by a rename.
     """
     try:
         with open(KIOSK_CONFIG, encoding="utf-8") as f:
@@ -393,22 +433,27 @@ def set_kiosk_program(program):
             sections.append([line] if line.startswith("[") else [None, line])
         else:
             sections[-1].append(line)
+    want = [("[autolaunch]", "path=", program), ("[firefox]", "page=", page)]
+    placed = set(head for head, _, value in want if not value)
     out = []
-    placed = not program
     for sec in sections:
         head, body = sec[0], sec[1:]
-        if head == "[autolaunch]":
-            body = [l for l in body if not l.startswith("path=")]
-            if not placed:
-                body.insert(0, "path=" + program)
-                placed = True
-            elif not any(l.strip() for l in body):
+        for name, key, value in want:
+            if head != name:
                 continue
-        out.extend(([head] if head is not None else []) + body)
-    if not placed:
-        if out and out[-1].strip():
-            out.append("")
-        out.extend(["[autolaunch]", "path=" + program])
+            body = [l for l in body if not l.startswith(key)]
+            if name not in placed:
+                body.insert(0, key + value)
+                placed.add(name)
+            elif not any(l.strip() for l in body):
+                head = False
+        if head is not False:
+            out.extend(([head] if head is not None else []) + body)
+    for name, key, value in want:
+        if name not in placed:
+            if out and out[-1].strip():
+                out.append("")
+            out.extend([name, key + value])
     tmp = "%s.%d.tmp" % (KIOSK_CONFIG, os.getpid())
     with open(tmp, "w", encoding="utf-8") as f:
         f.write("\n".join(out) + "\n")

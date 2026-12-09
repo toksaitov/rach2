@@ -20,7 +20,7 @@ USAGE = """usage: desktopctl list
        desktopctl switch|choose NAME
        desktopctl start|stop|enable|disable
        desktopctl weston-args [ARGS...]
-       desktopctl kiosk [set PROGRAM | clear]
+       desktopctl kiosk [set PROGRAM [PAGE] | clear]
        desktopctl wait GENERATION"""
 
 
@@ -85,20 +85,37 @@ def wait(gen):
 
 
 def kiosk(args):
-    """Print the kiosk's program and its name in the boot menu, or set or
-    clear the program and bring the boot menu's kiosk entry in line."""
+    """Print the kiosk's program, its name in the boot menu and its page, or
+    set or clear the program and its page and bring the boot menu's kiosk
+    entry in line.
+
+    Firefox, named directly or by a script that runs it, is set as
+    desktops.KIOSK_FIREFOX, which runs it on the kiosk's own profile and on
+    the page; no other program takes a page.
+    """
     if not args:
         program = desktops.kiosk_program()
         if program:
-            print("%s\t%s" % (program, desktops.kiosk_name(program)))
+            page = desktops.kiosk_page()
+            print("\t".join([program, desktops.kiosk_name(program)] + ([page] if page else [])))
         return 0
-    if args[0] == "set" and len(args) == 2:
+    page = ""
+    if args[0] == "set" and len(args) in (2, 3):
         program = desktops.resolve(args[1])
         if program is None:
             fail("kiosk: %s: no such program" % args[1])
         program = os.path.abspath(program)
         if any(c in program for c in "\n\r"):
             fail("kiosk: the path holds a line break")
+        if len(args) == 3:
+            page = args[2]
+            if not page or not desktops.page_safe(page):
+                fail("kiosk: the page is empty, holds a control character or "
+                     "begins or ends with a blank")
+        if desktops.runs_firefox(program):
+            program = desktops.KIOSK_FIREFOX
+        elif page:
+            fail("kiosk: %s: only Firefox takes a page" % args[1])
     elif args == ["clear"]:
         program = ""
     else:
@@ -106,10 +123,12 @@ def kiosk(args):
     if os.geteuid() != 0:
         fail("kiosk: setting the kiosk's program is root's alone")
     try:
-        desktops.set_kiosk_program(program)
+        desktops.set_kiosk_program(program, page)
     except OSError as e:
         fail("kiosk: %s: %s" % (desktops.KIOSK_CONFIG, e.strerror or e))
     print("desktopctl: kiosk: %s" % (program or "no program"))
+    if program == desktops.KIOSK_FIREFOX:
+        print("desktopctl: kiosk: page: %s" % (page or "Firefox's home page"))
     try:
         said = desktops.kiosk_menu()
     except OSError as e:
