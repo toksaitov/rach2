@@ -133,4 +133,6 @@ Done: 91-8a as written.
 
 `RACH2_QEMU_ACCEL=kvm ARCH=x86_64 RACH2_CASES=machine.obs.xfce tests/run obs` in QEMU on WSL, since the WSL runner sets TCG unless told, and a trial boot on the Lenovo with `obs.sh`, since 91 changes the i915 driver.
 
-The QEMU half passed at 93ac740f33, on 9 December after the Zoom checkpoint (from 03:31, UTC+6): 9 of 9 (session, menu, setup, record, restore, tracks, marks, steps, tone); `run: result: all 1 suites passed`. The Lenovo half runs in the user test's Lenovo boot (#5956).
+The QEMU half passed at 93ac740f33, on 9 December after the Zoom checkpoint (from 03:31, UTC+6): 9 of 9 (session, menu, setup, record, restore, tracks, marks, steps, tone); `run: result: all 1 suites passed`.
+
+The Lenovo half passed at 1f11b43b1d, on 9 December at 06:26 (UTC+6), in the user test's Lenovo boot (#5956), after `desktops/xfce`: the native case `obs`, `obs.sh vaapi 956`. OBS recorded with `ffmpeg_vaapi_tex`, GPU encoding in the profiler; 1818 frames output, 1 of 1824 skipped for encoding lag (Linux: 1819 output); the capture negotiated BGRx 1366x768 with the Y-tiled modifier; the file, 22,939,624 bytes, decoded as H.264 1364x768, 1817 frames, every one the pattern's, 1782 new pictures, none backward, and AAC at 48000 Hz for 30.29 s with the tone, 7.98 s at 1000.2 Hz, -11.8 dBFS; the video ring retired 1837 requests, at least 956. `obs: result: vaapi: pass`.
