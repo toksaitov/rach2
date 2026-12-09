@@ -205,7 +205,9 @@ static int boot_usb(struct etude_case *c, struct state *s)
  * On the disk that `d` booted, put back the menu from before term existed,
  * with a repeated token on one line, then update twice with term requested:
  * each update leaves one token on each installed-root line and keeps the
- * recovery lines, and the second changes nothing.
+ * recovery lines, and the second changes nothing. The menu that
+ * tools/image/mkdisk_grub.sh writes has four installed-root lines: the
+ * candidate, the fallback, the text entry and the entry with no desktop.
  */
 static void console_updates(struct etude_case *c, struct drive *d)
 {
@@ -223,7 +225,7 @@ static void console_updates(struct etude_case *c, struct drive *d)
                   "for(i=1;i<=NF;i++) if($i==\"rach2.console=term\") n++; if(n!=1) bad=1}' "
                   "> /tmp/menu.awk; echo AWK\"\"ROOT");
     drive_expect(d, "AWKROOT");
-    drive_send(d, "echo 'END {if(r!=3 || bad) exit 1}' >> /tmp/menu.awk; echo AWK\"\"DONE");
+    drive_send(d, "echo 'END {if(r!=4 || bad) exit 1}' >> /tmp/menu.awk; echo AWK\"\"DONE");
     drive_expect(d, "AWKDONE");
     for (i = 0; i < 2; i++) {
         drive_send(d, "rach2-install --console term --update /stick/" ROOT_NAME

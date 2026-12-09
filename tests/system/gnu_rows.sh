@@ -1305,7 +1305,12 @@ row_dbus() {
 # The browser's libraries are found through the loader's cache, and the
 # browser, run by the test account from its login shell with its sandbox,
 # prints the DOM of a local page whose script writes into it, with the
-# system bus found and the session bus of the login shell. The browser
+# system bus found and the session bus of the login shell: it prints no
+# "Failed to connect to the bus". Its other D-Bus messages are not judged:
+# the session bus starts the desktop portal at the browser's call, and in a
+# console login the portal has no file chooser and no host registry, which
+# the browser logs from dbus/object_proxy.cc and components/dbus/xdg/, as on
+# a Debian console with xdg-desktop-portal installed. The browser
 # refuses to start when it has no sandbox it can use, so the DOM shows that
 # its namespaces, its chroot and its seccomp filters took. A second start
 # takes its program of 200 MB and its libraries from the file page cache,
@@ -1327,7 +1332,7 @@ EOF
         --user-data-dir=$WORK/profile file://$WORK/page.html'" 2> "$WORK/chromium.err") ||
         fail "chromium-headless-shell: status $?: $(tail -n 3 "$WORK/chromium.err" | tr '\n' ' ')"
     has "the dumped DOM" "$OUT" '<p id="out">script ran: 42</p>'
-    same "the browser's complaints of D-Bus" "$(grep -c 'dbus/' "$WORK/chromium.err")" "0"
+    same "the browser's failures to reach a bus" "$(grep 'Failed to connect to the bus' "$WORK/chromium.err" | tr '\n' ' ')" ""
     [ -z "$NATIVE" ] || return 0
     before=$(awk '$3 == "disk0" {print $4}' /proc/diskstats)
     [ -n "$before" ] || { fail "/proc/diskstats has no line of disk0"; return; }
