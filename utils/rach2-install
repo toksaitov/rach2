@@ -2055,6 +2055,20 @@ set_update_console() { # set_update_console BOOT CONSOLE I915
     [ "$3" != 1 ] || say "i915: $1 boots the installed root with the Intel graphics driver bound"
 }
 
+# Status 0 when `grep -q ARG...` finds a line of FILE, and 1 when it finds
+# none; a FILE that cannot be read ends the run, so that a read error is
+# never taken for a menu without the line.
+menu_has() { # menu_has FILE ARG...
+    menu_file=$1
+    shift
+    grep -q "$@" "$menu_file"
+    case $? in
+        0) return 0 ;;
+        1) return 1 ;;
+        *) die "$menu_file could not be read" ;;
+    esac
+}
+
 # Give a menu on BOOT written before the recordfail lines what
 # tools/image/mkdisk_grub.sh now writes: `set recordfail=1` and
 # `save_env recordfail` at the top of each entry that boots the candidate
@@ -2062,9 +2076,11 @@ set_update_console() { # set_update_console BOOT CONSOLE I915
 # fallback while recordfail stays set. An update writes only the root and no
 # bootctl verb rewrites the fixed menu, so without this a committed
 # candidate that panics at boot resets into itself for ever. A menu that has
-# the test, or that lacks the line it follows, is left as it is. The menu
-# is written and put in place, and bootctl reads the partition, as for the
-# console.
+# the test, or that lacks a candidate entry or the line the test follows, is
+# left as it is; a menu that cannot be read, or whose new copy cannot be
+# made and written whole, ends the run with the root written and no trial
+# armed. The menu is written and put in place, and bootctl reads the
+# partition, as for the console.
 set_update_recordfail() { # set_update_recordfail BOOT
     mkdir -p "$BOOT_MNT" || die "the boot mount directory could not be made"
     mount -t vfat "$1" "$BOOT_MNT" || die "$1 would not mount to add its recordfail lines"
@@ -2072,9 +2088,16 @@ set_update_recordfail() { # set_update_recordfail BOOT
     console_menu="$BOOT_MNT/boot/grub/grub.cfg"
     finish_file "$console_menu" || die "the menu of $1 that a stop left could not be put back"
     console_new="$console_menu.new"
-    if grep -q 'recordfail}" = "1"' "$console_menu"; then
+    # GRUB's saved default line, which the test follows, as written.
+    # shellcheck disable=SC2016
+    rf_line='if [ "${saved_entry}" = "candidate" ]; then set default=candidate; fi'
+    if menu_has "$console_menu" -F 'recordfail}" = "1"'; then
         rf_said="$1 has its recordfail lines"
-    elif awk '
+    elif ! menu_has "$console_menu" -E '[ 	]rach2\.slot=candidate([ 	]|$)' ||
+        ! menu_has "$console_menu" -F -x "$rf_line"; then
+        rf_said="$1's menu has no candidate entry or saved default line to give recordfail lines; it is left as it was"
+    else
+        awk '
         function flush(   i, n) {
             n = split(entry, line, "\n")
             print line[1]
@@ -2101,13 +2124,11 @@ set_update_recordfail() { # set_update_recordfail BOOT
         }
         { print }
         END { if (inside) printf "%s\n", entry; if (entries == 0 || tests != 1) exit 1 }
-    ' "$console_menu" > "$console_new"; then
+    ' "$console_menu" > "$console_new" ||
+            die "$1's menu could not be read, given its recordfail lines and written whole; the new root is on the disk and no trial was armed"
         publish_file "$console_menu" ||
             die "the menu with its recordfail lines could not be put in place"
         rf_said="recordfail: $1 boots the previous kernel after a candidate that never reaches user space"
-    else
-        rm -f "$console_new" || die "the spare menu could not be removed"
-        rf_said="$1's menu has no candidate entry or saved default line to give recordfail lines; it is left as it was"
     fi
     console_new=""
     umount "$BOOT_MNT" || die "$1 would not unmount after adding its recordfail lines"
@@ -2123,8 +2144,11 @@ set_update_recordfail() { # set_update_recordfail BOOT
 # `gfxpayload=auto` and rach2.desktop=console on its boot line, so that the
 # entry keeps the root, network and console words this machine's text entry
 # has and the numbers of the entries before it stay. A menu that has the
-# entry, or has no text entry, is left as it is. The menu is written and put
-# in place, and bootctl reads the partition, as for the console.
+# entry, or has no text entry, is left as it is; a menu that cannot be read,
+# whose text entry does not convert, or whose new copy cannot be written
+# whole, ends the run with the root written and no trial armed. The menu is
+# written and put in place, and bootctl reads the partition, as for the
+# console.
 set_update_nodesktop() { # set_update_nodesktop BOOT
     mkdir -p "$BOOT_MNT" || die "the boot mount directory could not be made"
     mount -t vfat "$1" "$BOOT_MNT" || die "$1 would not mount to add its entry with no desktop"
@@ -2132,9 +2156,12 @@ set_update_nodesktop() { # set_update_nodesktop BOOT
     console_menu="$BOOT_MNT/boot/grub/grub.cfg"
     finish_file "$console_menu" || die "the menu of $1 that a stop left could not be put back"
     console_new="$console_menu.new"
-    if grep -q '^menuentry .*[ 	]--id console[ 	]' "$console_menu"; then
+    if menu_has "$console_menu" '^menuentry .*[ 	]--id console[ 	]'; then
         nd_said="$1 has its entry with no desktop"
-    elif awk '
+    elif ! menu_has "$console_menu" '^menuentry .*[ 	]--id text[ 	]'; then
+        nd_said="$1's menu has no text entry to make the entry with no desktop from; it is left as it was"
+    else
+        awk '
         inside { entry = entry "\n" $0 }
         !inside && /^menuentry .*[ \t]--id text[ \t]/ { entry = $0; inside = 1 }
         { print }
@@ -2159,13 +2186,11 @@ set_update_nodesktop() { # set_update_nodesktop BOOT
             added++
         }
         END { if (added != 1 || lines != 1 || bad) exit 1 }
-    ' "$console_menu" > "$console_new"; then
+    ' "$console_menu" > "$console_new" ||
+            die "$1's menu could not be read, given its entry with no desktop and written whole; the new root is on the disk and no trial was armed"
         publish_file "$console_menu" ||
             die "the menu with its entry with no desktop could not be put in place"
         nd_said="console: $1's menu has the entry that starts the installed root with no desktop"
-    else
-        rm -f "$console_new" || die "the spare menu could not be removed"
-        nd_said="$1's menu has no text entry to make the entry with no desktop from; it is left as it was"
     fi
     console_new=""
     umount "$BOOT_MNT" || die "$1 would not unmount after adding its entry with no desktop"
