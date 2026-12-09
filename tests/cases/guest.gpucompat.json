@@ -267,7 +267,7 @@
         "cpu_ceiling_millis": 1000,
         "memory_bytes": 402653184,
         "disk_bytes": 0,
-        "locks": [],
+        "locks": [{"lock": "host-gpu", "mode": "exclusive"}],
         "ports": 0,
         "loop_devices": 0,
         "cpu_class": "light"

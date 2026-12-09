@@ -371,6 +371,15 @@ int etude_qemu_env(const struct etude_qemu_profile *p, char *const *envp, const 
                    const struct etude_qemu_line *out);
 
 /**
+ * Give the host lock that a case booting the display profile `display`
+ * takes exclusively, as its manifest's `resources` declare it, since its
+ * machine draws on a device of the host that no other may share: `host-gpu`
+ * for `virgl`, on the testing PC's GPU. NULL for a display with none, or a
+ * name that is no display.
+ */
+const char *etude_qemu_display_lock(const char *display);
+
+/**
  * Say whether device `model` is one that a profile with a display may not
  * have beside it: another display device, or the USB tablet, since a
  * display's pointer is the PS/2 mouse.

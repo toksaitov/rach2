@@ -174,7 +174,7 @@
         "cpu_ceiling_millis": 8000,
         "memory_bytes": 13958643712,
         "disk_bytes": 17179869184,
-        "locks": [],
+        "locks": [{"lock": "host-gpu", "mode": "exclusive"}],
         "ports": 0,
         "loop_devices": 0
       },

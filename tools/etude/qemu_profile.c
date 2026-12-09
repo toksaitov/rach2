@@ -89,6 +89,12 @@ static const char *const venus_env[] = {
  * them. */
 #define MESA_HOST_CACHE "/build/cache/mesa-host"
 
+/* The host lock of a display that draws on the testing PC's GPU, which a
+ * case booting it takes exclusively: Direct3D removed the device under the
+ * GPU's d3d12 driver, and so ended QEMU, while five other guests drew on it
+ * (dev-log/77-vgpu/upstream.md). */
+#define GPU_LOCK "host-gpu"
+
 /* A display profile: the device it attaches and, for one whose frames the
  * host's GL draws through QEMU's egl-headless display, QEMU's environment. */
 struct display {
@@ -97,17 +103,19 @@ struct display {
     const char *properties; /* the device's own, after the window's */
     const char *const *env; /* NULL, or the GL display's environment */
     int shared;             /* the guest's RAM is a shared memfd, for blobs */
+    const char *lock;       /* the host lock a case booting it takes
+                               exclusively, or NULL */
 };
 
 static const struct display displays[] = {
-    {"none", NULL, "", NULL, 0},
-    {"std-vga", "VGA", "", NULL, 0},
-    {"virtio-vga", "virtio-vga", "", NULL, 0},
-    {"virtio-gpu", "virtio-gpu-pci", "", NULL, 0},
-    {"virgl", "virtio-vga-gl", "", virgl_env, 0},
-    {"virgl-llvmpipe", "virtio-vga-gl", "", virgl_llvmpipe_env, 0},
-    {"venus", "virtio-vga-gl", ",venus=on,blob=on,hostmem=4G", venus_env, 1},
-    {NULL, NULL, NULL, NULL, 0},
+    {"none", NULL, "", NULL, 0, NULL},
+    {"std-vga", "VGA", "", NULL, 0, NULL},
+    {"virtio-vga", "virtio-vga", "", NULL, 0, NULL},
+    {"virtio-gpu", "virtio-gpu-pci", "", NULL, 0, NULL},
+    {"virgl", "virtio-vga-gl", "", virgl_env, 0, GPU_LOCK},
+    {"virgl-llvmpipe", "virtio-vga-gl", "", virgl_llvmpipe_env, 0, NULL},
+    {"venus", "virtio-vga-gl", ",venus=on,blob=on,hostmem=4G", venus_env, 1, NULL},
+    {NULL, NULL, NULL, NULL, 0, NULL},
 };
 
 /* The properties of every display device: an EDID whose preferred mode is
@@ -158,6 +166,13 @@ static const char *const *display_env(const struct etude_qemu_profile *p)
     const struct display *d = display_find(p->display);
 
     return d != NULL ? d->env : NULL;
+}
+
+const char *etude_qemu_display_lock(const char *display)
+{
+    const struct display *d = display_find(display);
+
+    return d != NULL ? d->lock : NULL;
 }
 
 int etude_qemu_display_device(const char *model)

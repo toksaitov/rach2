@@ -157,7 +157,7 @@
         "cpu_ceiling_millis": 4000,
         "memory_bytes": 9663676416,
         "disk_bytes": 8589934592,
-        "locks": [],
+        "locks": [{"lock": "host-gpu", "mode": "exclusive"}],
         "ports": 0,
         "loop_devices": 0
       },
@@ -349,7 +349,7 @@
         "cpu_ceiling_millis": 4000,
         "memory_bytes": 9663676416,
         "disk_bytes": 8589934592,
-        "locks": [],
+        "locks": [{"lock": "host-gpu", "mode": "exclusive"}],
         "ports": 0,
         "loop_devices": 0
       },
@@ -541,7 +541,7 @@
         "cpu_ceiling_millis": 4000,
         "memory_bytes": 9663676416,
         "disk_bytes": 8589934592,
-        "locks": [],
+        "locks": [{"lock": "host-gpu", "mode": "exclusive"}],
         "ports": 0,
         "loop_devices": 0
       },

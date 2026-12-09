@@ -892,10 +892,43 @@ static void rule_audio(const struct rule *r)
     }
 }
 
+/** Returns 1 when the resources `res` take the host lock `lock` exclusively. */
+static int locks_alone(const struct json *res, const char *lock)
+{
+    const struct json *locks = json_member(res, "locks");
+    size_t i;
+
+    for (i = 0; locks != NULL && i < locks->count; i++) {
+        if (same(json_text(locks->item[i], "lock"), lock) &&
+            same(json_text(locks->item[i], "mode"), "exclusive")) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/**
+ * Reports a display of the QEMU profile `qemu` that draws on a device of the
+ * host, the testing PC's GPU, when the case does not take that display's
+ * host lock exclusively, so that one such machine runs at a time.
+ */
+static void display_lock(const struct rule *r, const struct json *qemu)
+{
+    const char *display = json_text(qemu, "display");
+    const char *lock = etude_qemu_display_lock(display);
+
+    if (lock != NULL && !locks_alone(json_member(r->c, "resources"), lock))
+        finding(r->file, qemu->line,
+                "%s: the display %s draws on the host's GPU, so the case takes the host lock %s "
+                "exclusively",
+                json_text(r->c, "case_id"), display, lock);
+}
+
 /**
  * Reports a display of the QEMU profile `qemu` that the launcher refuses:
  * one beside another display device or a USB tablet, or on a machine
- * without the 8042 that its PS/2 mouse is on.
+ * without the 8042 that its PS/2 mouse is on; and one whose host lock the
+ * case does not take, as display_lock says.
  */
 static void known_display(const struct rule *r, const struct json *qemu)
 {
@@ -918,11 +951,13 @@ static void known_display(const struct rule *r, const struct json *qemu)
                     "%s: the device %s beside the profile's display", json_text(r->c, "case_id"),
                     model);
     }
+    display_lock(r, qemu);
 }
 
 /**
  * A QEMU profile's display is its only display device, with the PS/2 mouse
- * and no USB tablet.
+ * and no USB tablet, and a case takes the host lock of each display that
+ * draws on the host's GPU exclusively.
  */
 static void rule_display(const struct rule *r)
 {
