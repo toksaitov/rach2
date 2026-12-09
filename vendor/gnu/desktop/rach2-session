@@ -18,6 +18,10 @@ if [ "${1:-}" != --bus ]; then
     export LIBSEAT_BACKEND=seatd SEATD_SOCK=/run/seatd.sock
     export PULSE_SERVER=unix:$XDG_RUNTIME_DIR/pulse/native
     export XDG_SESSION_TYPE=wayland
+    # The image's defaults for every desktop, before Debian's: the
+    # preferred terminal and browser, and the launchers the image hides.
+    export XDG_CONFIG_DIRS=/etc/xdg/rach2-desktop:/etc/xdg
+    export XDG_DATA_DIRS=/usr/share/rach2-desktop:/usr/local/share:/usr/share
     # The compositor chooses its socket and gives it to the session bus.
     unset WAYLAND_DISPLAY DISPLAY DBUS_SESSION_BUS_ADDRESS
     session=${1:-}

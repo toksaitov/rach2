@@ -11,7 +11,7 @@ fi
 defaults=/etc/xdg/rach2-xfce
 export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 export XDG_CONFIG_DIRS="$defaults:${XDG_CONFIG_DIRS:-/etc/xdg}"
-export XDG_DATA_DIRS="/usr/share/rach2-xfce:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+export XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 export XDG_MENU_PREFIX="${XDG_MENU_PREFIX:-xfce-}"
 export DESKTOP_SESSION="${DESKTOP_SESSION:-xfce}"
 export GDK_BACKEND="${GDK_BACKEND:-wayland,x11}"

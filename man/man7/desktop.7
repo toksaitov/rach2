@@ -118,6 +118,17 @@ both are NAME.
 .Ev XDG_SESSION_TYPE
 is
 .Ql wayland .
+.Ev XDG_CONFIG_DIRS
+is
+.Pa /etc/xdg/rach2-desktop:/etc/xdg
+and
+.Ev XDG_DATA_DIRS
+.Pa /usr/share/rach2-desktop:/usr/local/share:/usr/share ,
+so that the image's defaults for every desktop come before Debian's:
+the preferred terminal and browser in
+.Pa xfce4/helpers.rc ,
+and the launchers the image hides in
+.Pa applications/ .
 .Ql Exec
 is split into arguments by the desktop entry specification's quoting
 rules, with no shell, and its field codes expanded: %% to %; %f, %F, %u,
