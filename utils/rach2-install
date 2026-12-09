@@ -20,7 +20,8 @@
 # to know which one was passed over and for what.
 #
 # Usage: rach2-install [--zone ZONE] [--source DIR]
-#        rach2-install [--console term] [--i915] [--zone ZONE] --update IMAGE DISK
+#        rach2-install [--console term] [--i915] [--zone ZONE]
+#                      --update IMAGE DISK
 #        rach2-install --data DISK SIZE
 #        rach2-install --slots DISK
 #
