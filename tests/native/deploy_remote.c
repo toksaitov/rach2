@@ -32,6 +32,13 @@ int nd_identity(struct nd_deploy *d, char *prefix, size_t size)
         c->kernel_sha);
 }
 
+/**
+ * Upload the payload's archive to TARGET over SSH, check and unpack it, and
+ * make sure of the test account of maps; 1 when the remote command passed.
+ * A machine without the account gets it with the uid maps gives; one that
+ * has it keeps its uid, as a trial root keeps the GNU image's, unless that
+ * uid is root's or a mapped native id, which a case's own ids may take.
+ */
 int nd_stage(struct nd_deploy *d)
 {
     struct nd_process *process = NULL;
@@ -57,17 +64,19 @@ int nd_stage(struct nd_deploy *d)
             "(cd \"$dest/tree\"; sha256sum -c assets.sha256); "
             "printf 'native-deploy: assets verified\\n' >&2; "
             "printf '%%s\\n' '%s' > \"$dest/archive.sha256\"; "
-            "if id '%s' >/dev/null 2>&1; then test \"$(id -u '%s')\" = '%u'; "
-            "test \"$(id -g '%s')\" = '%u'; else "
-            "/bin/busybox addgroup -g %u '%s'; "
+            "if ! id '%s' >/dev/null 2>&1; then /bin/busybox addgroup -g %u '%s'; "
             "/bin/busybox adduser -D -u %u -G '%s' -h '%s/account' '%s'; fi; "
+            "uid=$(id -u '%s'); gid=$(id -g '%s'); "
+            "case ' 0 %s ' in *\" $uid \"*) printf 'native-deploy: account %s: uid %%s "
+            "is root or a mapped id\\n' \"$uid\" >&2; exit 1;; esac; "
             "home=$(awk -F: -v u='%s' '$1 == u { print $6 }' /etc/passwd); test -n \"$home\"; "
-            "if test ! -d \"$home\"; then mkdir -p \"$home\"; chown %u:%u \"$home\"; fi; "
+            "if test ! -d \"$home\"; then mkdir -p \"$home\"; chown \"$uid:$gid\" \"$home\"; fi; "
+            "printf 'native-deploy: account %s has uid %%s\\n' \"$uid\" >&2; "
             "made=; printf 'native-deploy: staged %%s\\n' \"$dest\"; ",
             guard, c->target, c->target, c->target, c->target, c->target, c->run, c->target,
-            c->archive_sha, c->archive_sha, c->archive_sha, c->account, c->account, c->uid,
-            c->account, c->uid, c->uid, c->account, c->uid, c->account, c->target, c->account,
-            c->account, c->uid, c->uid))
+            c->archive_sha, c->archive_sha, c->archive_sha, c->account, c->uid, c->account, c->uid,
+            c->account, c->target, c->account, c->account, c->account, c->ids, c->account,
+            c->account, c->account))
         return 0;
     return nd_ssh(d, "stage", command, c->archive, &process) == 0;
 }
