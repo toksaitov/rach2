@@ -3579,6 +3579,46 @@ static void iso_pass(struct xhci_ctrl *hc, int device, uint32_t dci, struct xhci
     }
 }
 
+/** Whether the block a transfer event `trb` of `dci` names is the last of
+ * a retired record still kept, as the second event of a short last packet
+ * names it. */
+static int iso_spent(struct xhci_slot *s, uint32_t dci, const uint32_t *trb)
+{
+    struct xhci_td *r = td_records(s, dci);
+    uint32_t at;
+    int i;
+
+    if (!r || ring_index_of(s, dci, (uint64_t)trb[0] | ((uint64_t)trb[1] << 32), &at) != 0) {
+        return 0;
+    }
+    for (i = 0; i < td_count(s, dci); i++) {
+        if (r[i].used && r[i].retired && r[i].count > 0 && r[i].idx[r[i].count - 1] == at) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/** Take an event of `dci` that names no outstanding record: a Stopped event
+ * marks the endpoint stopped, the second event of a short last packet is
+ * passed over, and any other is counted dropped. */
+static void iso_unmatched(struct xhci_slot *s, uint32_t dci, const uint32_t *trb, int stopped)
+{
+    if (stopped) {
+        s->ep_state[dci] = XHCI_EP_STOPPED;
+    } else if (!iso_spent(s, dci, trb)) {
+        s->dropped_events++;
+    }
+}
+
+/** Whether the event for block `k` of record `t`, with completion `code`,
+ * leaves the controller past the record: its last block, or a short packet
+ * in its last packet. */
+static int iso_ends(const struct xhci_td *t, uint32_t k, uint32_t code)
+{
+    return k + 1 == t->count || (code == TRB_COMPLETION_SHORT && t->pkt[k] == t->pkt[t->count - 1]);
+}
+
 /**
  * Take one transfer event of isochronous endpoint `dci`.
  *
@@ -3595,9 +3635,15 @@ static void iso_pass(struct xhci_ctrl *hc, int device, uint32_t dci, struct xhci
  * or babble halts the endpoint and a block the controller could not run puts it
  * in the Error state. A real controller posts a second event for a short TD's
  * last block, and QEMU does not, so only the first counts. The event for a
- * record's last block retires it, and the record is reported once each of its
- * packets has an outcome. The Stopped event of a Stop Endpoint marks the
- * endpoint stopped and records nothing more.
+ * record's last block retires it, and so does a short packet in its last
+ * packet, after which the controller goes on to the next TD (xHCI 1.2,
+ * 4.10.1.1); without that, a record whose last packet ends short before its
+ * last block would never be free again under QEMU. A real controller's second
+ * event then names a retired record's last block and is passed over, as Linux
+ * passes over such a spurious event, or, once the record has been given again
+ * at new blocks, names none and is counted dropped. The record is reported
+ * once each of its packets has an outcome. The Stopped event of a Stop Endpoint
+ * marks the endpoint stopped and records nothing more.
  */
 static void iso_event(struct xhci_ctrl *hc, int device, uint32_t dci, const uint32_t *trb)
 {
@@ -3622,11 +3668,7 @@ static void iso_event(struct xhci_ctrl *hc, int device, uint32_t dci, const uint
         return;
     }
     if (!t) {
-        if (stopped) {
-            s->ep_state[dci] = XHCI_EP_STOPPED;
-        } else {
-            s->dropped_events++;
-        }
+        iso_unmatched(s, dci, trb, stopped);
         return;
     }
     p = t->pkt[k];
@@ -3655,7 +3697,7 @@ static void iso_event(struct xhci_ctrl *hc, int device, uint32_t dci, const uint
         }
         t->done |= 1u << p;
     }
-    if (k + 1 == t->count) {
+    if (iso_ends(t, k, code)) {
         t->retired = 1;
     }
     if (t->done == iso_all(t->iso->count)) {
