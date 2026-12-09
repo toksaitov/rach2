@@ -80,7 +80,11 @@ path=/usr/bin/firefox
 watch=true
 .Ed
 .Pp
-Root sets it and starts the session again with
+Root sets it with
+.Ql desktopctl kiosk set PROGRAM ,
+or clears it with
+.Ql desktopctl kiosk clear ,
+and starts the session again with
 .Ql desktopctl start .
 With no program set, the kiosk runs
 .Pa /usr/libexec/rach2-kiosk-help
@@ -140,6 +144,30 @@ takes the saved choice and autostart as if the word were absent.
 The installed disk's boot menu has an entry for each offered session, the
 first of them the default, and one for the console, each with its word
 .Pq Xr rach2 7 .
+The kiosk's entry is there only while a program is set for it, titled
+.Dq Rach2 showing only NAME ,
+where NAME is the
+.Ql Name
+of the desktop entry under
+.Pa /usr/local/share/applications
+or
+.Pa /usr/share/applications
+whose
+.Ql Exec
+runs the program, or the program's file name when there is none or when
+that name is not printable ASCII.
+GRUB's environment block holds NAME as
+.Ql rach2_kiosk ,
+which the supervisor writes through
+.Ql bootctl env
+.Pq Xr bootctl 8
+when it starts at boot and on each
+.Ql desktopctl start ,
+and
+.Ql desktopctl kiosk
+when it sets or clears the program, so that a hand edit of
+.Pa /etc/rach2/weston-kiosk.ini
+reaches the menu too.
 .Sh SESSIONS
 .Ql rach2-session NAME
 runs session NAME as the desktop user; with no NAME, the chosen one.
@@ -513,7 +541,9 @@ SIGUSR2 ends it by.
 .It Pa /usr/lib/rach2/session.d
 The session services' fragments.
 .It Pa /etc/rach2/weston-kiosk.ini
-The kiosk's shell, Xwayland, idle and output settings, and its program.
+The kiosk's shell, Xwayland, idle and output settings, and its program,
+which an update of the root keeps
+.Pq Xr rach2-install 8 .
 .It Pa /usr/libexec/rach2-kiosk-help
 The help the kiosk runs when no program is set for it.
 .It Pa /etc/pulse/rach2.pa
@@ -531,4 +561,6 @@ ALSA's default PCM and control device.
 .Xr fbdrm 4 ,
 .Xr input 4 ,
 .Xr virtio-gpu 4 ,
-.Xr init 8
+.Xr bootctl 8 ,
+.Xr init 8 ,
+.Xr rach2-install 8

@@ -1,7 +1,8 @@
 #!/bin/bash
 # The kiosk's help, which its launcher has Weston run in weston-terminal
 # when no program is set for the kiosk: say what the kiosk is, how to set
-# its program and how to leave it, then run the desktop user's shell.
+# its program, which also gives the boot menu its entry, and how to leave
+# it, then run the desktop user's shell.
 #
 #   rach2-kiosk-help
 #
@@ -17,12 +18,14 @@ else
 fi
 printf '\033[44;97m %s\033[K\033[0m\n' "The Weston kiosk: one program at a time over the whole screen"
 cat << EOF
-No program is set for it, so it shows this terminal.
+No program is set for it, so it shows this terminal, and the boot menu
+has no entry for it.
 
-To set one, root adds these lines to /etc/rach2/weston-kiosk.ini
-    [autolaunch]
-    path=/usr/bin/PROGRAM
-and runs desktopctl start; desktop(7) says more.
+To set one, root runs
+    desktopctl kiosk set PROGRAM
+    desktopctl start
+and the boot menu then offers "Rach2 showing only" that program;
+desktop(7) says more.
 
 To leave, run: $leave
 

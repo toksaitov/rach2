@@ -1,6 +1,7 @@
 #!/usr/bin/python3
-# The offered desktop sessions, the saved choice and the session file's
-# Exec, shared by rach2-desktop, rach2-session and desktopctl.
+# The offered desktop sessions, the saved choice, the session file's Exec
+# and the kiosk's program, shared by rach2-desktop, rach2-session and
+# desktopctl.
 #
 #   desktops.py list             each offered session: NAME, ENTRY, Name=
 #   desktops.py chosen           the session the next start runs
@@ -12,6 +13,7 @@
 """The desktop contract of desktop(7): offered sessions and their entries."""
 
 import os
+import subprocess
 import sys
 
 # One file per offered session, named for it and holding the session
@@ -26,6 +28,19 @@ AUTOSTART_DEFAULT = "/usr/share/rach2/desktop-autostart"
 STATE = "/var/lib/rach2-desktop"
 CHOICE = STATE + "/session"
 AUTOSTART = STATE + "/autostart"
+
+# The kiosk's configuration, whose [autolaunch] section's path is its
+# program, and the places a program's desktop entry is looked for.
+KIOSK_CONFIG = "/etc/rach2/weston-kiosk.ini"
+APPLICATIONS = ("/usr/local/share/applications", "/usr/share/applications")
+# The environment block's key that names the kiosk's program for the boot
+# menu, which shows the kiosk's entry only while it is there, and the most
+# bytes bootctl takes in it.
+KIOSK_KEY = "rach2_kiosk"
+KIOSK_NAME_MAX = 64
+BOOTCTL = "/bin/bootctl"
+# The boot partition, which a machine booted from a disk with a menu has.
+BOOTPART = "/dev/bootpart"
 
 # The field codes that expand to nothing for a session, which is given no
 # files: the file and URL codes and the deprecated ones.
@@ -251,6 +266,158 @@ def display_name(name):
         return unescape(read_entry(entry_path(name)).get("Name", name))
     except Invalid:
         return name
+
+
+def kiosk_program():
+    """Return the kiosk's program, as rach2-weston reads it, or "".
+
+    It is the first `path=` line of the first [autolaunch] section of
+    KIOSK_CONFIG, its value trimmed, which is what Weston runs.
+    """
+    try:
+        with open(KIOSK_CONFIG, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return ""
+    on = False
+    for line in lines:
+        if line.startswith("["):
+            if on:
+                break
+            on = line == "[autolaunch]"
+            continue
+        if on and line.startswith("path="):
+            return line[len("path="):].strip(" \t\r")
+    return ""
+
+
+def resolve(program):
+    """Return the path of `program`, a path or a name on PATH, or None."""
+    if "/" in program:
+        return program if found(program) else None
+    for d in os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin").split(":"):
+        p = os.path.join(d or ".", program)
+        if os.access(p, os.X_OK) and not os.path.isdir(p):
+            return p
+    return None
+
+
+def menu_safe(text):
+    """Return whether `text` is a value bootctl writes in KIOSK_KEY."""
+    return 0 < len(text) <= KIOSK_NAME_MAX and all(" " <= c <= "~" and c != "\\" for c in text)
+
+
+def kiosk_name(program):
+    """Return the name the boot menu gives the kiosk's `program`.
+
+    It is the Name= of the first desktop entry under APPLICATIONS, an
+    Application not Hidden, whose Exec runs the same file, after links,
+    as `program`; else, or when that name is not printable ASCII of at most
+    KIOSK_NAME_MAX bytes, the program's file name, its other characters
+    made `_`.
+    """
+    real = os.path.realpath(program)
+    for d in APPLICATIONS:
+        try:
+            files = sorted(f for f in os.listdir(d) if f.endswith(".desktop"))
+        except OSError:
+            continue
+        for f in files:
+            path = os.path.join(d, f)
+            try:
+                keys = read_entry(path)
+                words = split_exec(unescape(keys.get("Exec", "")))
+            except Invalid:
+                continue
+            if (not words or keys.get("Type", "Application") != "Application" or
+                    keys.get("Hidden") == "true"):
+                continue
+            target = resolve(words[0][0])
+            if target is None or os.path.realpath(target) != real:
+                continue
+            name = unescape(keys.get("Name", "")).strip()
+            if menu_safe(name):
+                return name
+    base = os.path.basename(program.rstrip("/")) or "program"
+    base = "".join(c if " " <= c <= "~" and c != "\\" else "_" for c in base)
+    return base[:KIOSK_NAME_MAX]
+
+
+def set_kiosk_program(program):
+    """Make `program` the kiosk's program, or clear it when it is "".
+
+    Every `path=` line of KIOSK_CONFIG's [autolaunch] sections is taken
+    off, a section left with nothing but blank lines goes too, and a new
+    `path=` line opens the first [autolaunch] section, or a section added at
+    the end; the other lines stay. The file is replaced by a rename.
+    """
+    try:
+        with open(KIOSK_CONFIG, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        lines = []
+    sections = []
+    for line in lines:
+        if line.startswith("[") or not sections:
+            sections.append([line] if line.startswith("[") else [None, line])
+        else:
+            sections[-1].append(line)
+    out = []
+    placed = not program
+    for sec in sections:
+        head, body = sec[0], sec[1:]
+        if head == "[autolaunch]":
+            body = [l for l in body if not l.startswith("path=")]
+            if not placed:
+                body.insert(0, "path=" + program)
+                placed = True
+            elif not any(l.strip() for l in body):
+                continue
+        out.extend(([head] if head is not None else []) + body)
+    if not placed:
+        if out and out[-1].strip():
+            out.append("")
+        out.extend(["[autolaunch]", "path=" + program])
+    tmp = "%s.%d.tmp" % (KIOSK_CONFIG, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("\n".join(out) + "\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, KIOSK_CONFIG)
+
+
+def kiosk_menu():
+    """Bring the boot menu's kiosk entry in line with KIOSK_CONFIG.
+
+    The entry is there while the environment block's KIOSK_KEY names the
+    kiosk's program, so this writes there the program's kiosk_name, or takes
+    the key off when the kiosk is not offered or has no program, through
+    `bootctl env`, and only when the block holds something else. Returns a
+    line that says what it did, or None when it wrote nothing; a machine
+    with no boot partition or no bootctl has no menu to write. Raises
+    OSError when bootctl fails, its diagnostic in the message.
+    """
+    if not os.path.exists(BOOTPART) or not os.access(BOOTCTL, os.X_OK):
+        return None
+    program = kiosk_program() if "kiosk" in offered() else ""
+    want = kiosk_name(program) if program else ""
+    got = subprocess.run([BOOTCTL, "env", KIOSK_KEY], stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, universal_newlines=True)
+    if got.returncode != 0:
+        raise OSError(got.stderr.strip() or "bootctl env %s failed" % KIOSK_KEY)
+    line = got.stdout.strip()
+    have = ""
+    prefix = "bootctl: %s: " % KIOSK_KEY
+    if line.startswith(prefix) and line not in (prefix + "absent", prefix + "empty"):
+        have = line[len(prefix):]
+    if have == want:
+        return None
+    put = subprocess.run([BOOTCTL, "env", KIOSK_KEY, want], stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, universal_newlines=True)
+    if put.returncode != 0:
+        raise OSError(put.stderr.strip() or "bootctl env %s failed" % KIOSK_KEY)
+    if want:
+        return "the boot menu offers \"Rach2 showing only %s\"" % want
+    return "the boot menu offers no kiosk"
 
 
 def chosen():

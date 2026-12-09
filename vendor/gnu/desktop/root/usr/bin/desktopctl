@@ -20,6 +20,7 @@ USAGE = """usage: desktopctl list
        desktopctl switch|choose NAME
        desktopctl start|stop|enable|disable
        desktopctl weston-args [ARGS...]
+       desktopctl kiosk [set PROGRAM | clear]
        desktopctl wait GENERATION"""
 
 
@@ -83,6 +84,41 @@ def wait(gen):
         time.sleep(0.1)
 
 
+def kiosk(args):
+    """Print the kiosk's program and its name in the boot menu, or set or
+    clear the program and bring the boot menu's kiosk entry in line."""
+    if not args:
+        program = desktops.kiosk_program()
+        if program:
+            print("%s\t%s" % (program, desktops.kiosk_name(program)))
+        return 0
+    if args[0] == "set" and len(args) == 2:
+        program = desktops.resolve(args[1])
+        if program is None:
+            fail("kiosk: %s: no such program" % args[1])
+        program = os.path.abspath(program)
+        if any(c in program for c in "\n\r"):
+            fail("kiosk: the path holds a line break")
+    elif args == ["clear"]:
+        program = ""
+    else:
+        fail(USAGE, 2)
+    if os.geteuid() != 0:
+        fail("kiosk: setting the kiosk's program is root's alone")
+    try:
+        desktops.set_kiosk_program(program)
+    except OSError as e:
+        fail("kiosk: %s: %s" % (desktops.KIOSK_CONFIG, e.strerror or e))
+    print("desktopctl: kiosk: %s" % (program or "no program"))
+    try:
+        said = desktops.kiosk_menu()
+    except OSError as e:
+        fail("kiosk: the boot menu was not changed: %s" % e)
+    if said:
+        print("desktopctl: kiosk: %s" % said)
+    return 0
+
+
 def main(argv):
     """Serve the command line USAGE gives."""
     args = argv[1:]
@@ -112,6 +148,8 @@ def main(argv):
         if any("\n" in a for a in args):
             fail("weston-args: an argument holds a newline")
         return ask(" ".join(args))
+    if verb == "kiosk":
+        return kiosk(args[1:])
     if verb == "wait" and len(args) == 2 and args[1].isdigit():
         return wait(args[1])
     fail(USAGE, 2)

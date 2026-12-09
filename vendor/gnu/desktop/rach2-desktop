@@ -722,6 +722,8 @@ class Supervisor:
             os.makedirs(desktops.STATE, exist_ok=True)
             write_file(desktops.CHOICE, args[0] + "\n")
             self.override = self.boot = None
+        if verb == "start":
+            self.kiosk_menu()
         if verb in ("switch", "start"):
             if self.restart_gen is not None:
                 self.set_gen(self.restart_gen, "superseded")
@@ -742,6 +744,18 @@ class Supervisor:
         log("rach2-desktop: request: %s from uid %d%s" % (
             " ".join(client.words), client.uid, ", generation %d" % gen if gen else ""))
         self.do_turn()
+
+    def kiosk_menu(self):
+        """Bring the boot menu's kiosk entry in line with the kiosk's
+        configuration, which root may have edited by hand, and log what
+        changed or why it could not."""
+        try:
+            said = desktops.kiosk_menu()
+        except OSError as e:
+            log("rach2-desktop: kiosk: the boot menu was not changed: %s" % e, err=True)
+            return
+        if said:
+            log("rach2-desktop: kiosk: %s" % said)
 
     def readable(self, client):
         """Read from `client`: its request, then its `ack`.
@@ -853,6 +867,7 @@ class Supervisor:
         self.start_services()
         self.listen()
         write_file(PIDFILE, "%d\n" % os.getpid())
+        self.kiosk_menu()
         word = boot_word()
         if word not in (None, "console"):
             try:
