@@ -301,18 +301,18 @@ load_env
 # back.
 #
 # The entries a person picks come first: one for each desktop the root
-# offers, the first of them the default, and then the console with no
-# desktop. Each starts the candidate kernel with rach2.desktop=NAME right
-# after its rach2.slot word, which the desktop's supervisor reads to start
-# that session, or none, for that boot alone (desktop(7)); a root with no
-# desktop ignores the word. A root with no desktop has the console's entry
-# alone, and it is the default. The first entry has the id `candidate`,
-# which the environment block names, and the others the desktop's name or
-# `console`. The kiosk's entry, id `kiosk`, is defined only while the
-# block's `rach2_kiosk` names the kiosk's program, and is titled by it; it
-# is never the first. After them is the submenu "Advanced options", id
-# `advanced`: the previous kernel first, then the old text screen, then
-# recovery.
+# offers, the first of them but the kiosk's the default, and then the
+# console with no desktop. Each starts the candidate kernel with
+# rach2.desktop=NAME right after its rach2.slot word, which the desktop's
+# supervisor reads to start that session, or none, for that boot alone
+# (desktop(7)); a root with no desktop ignores the word. A root with no
+# desktop has the console's entry alone, and it is the default. The first
+# entry but the kiosk's has the id `candidate`, which the environment block
+# names, and the others the desktop's name or `console`. The kiosk's entry,
+# id `kiosk`, is defined only while the block's `rach2_kiosk` names the
+# kiosk's program, and is titled by it. After them is the submenu "Advanced
+# options", id `advanced`: the previous kernel first, then the old text
+# screen, then recovery.
 #
 # `set fallback` takes an entry number of the top level, and an id does not
 # resolve, so a menu supplied later cannot move what the fallback points at.
