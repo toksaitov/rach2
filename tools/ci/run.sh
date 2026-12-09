@@ -346,9 +346,11 @@ if [ -n "$ARCH" ]; then
     done
     [ -n "${SUITES:-}" ] || rest=$(for w in $rest; do echo "${w#*:}"; done | awk '!seen[$0]++')
     # The suites of tools/ci/kvm-suites leave the site's run for one of their
-    # own under KVM, and those of tools/ci/loaded-suites for one after it,
-    # beside loaded.py's fixed load on Linux.
+    # own under KVM, those of tools/ci/gpu-suites for one after it, a case at
+    # a time, and those of tools/ci/loaded-suites for one after that, beside
+    # loaded.py's fixed load on Linux.
     kvm=""
+    gpu=""
     loaded=""
     listed=""
     if [ -f tools/ci/kvm-suites ]; then
@@ -357,10 +359,14 @@ if [ -n "$ARCH" ]; then
         if [ "$(uname -s)" = Linux ] && [ -f tools/ci/loaded-suites ]; then
             heavy=$(sed -e 's/#.*//' -e '/^ *$/d' tools/ci/loaded-suites)
         fi
+        drawing=""
+        [ ! -f tools/ci/gpu-suites ] || drawing=$(sed -e 's/#.*//' -e '/^ *$/d' tools/ci/gpu-suites)
         others=""
         for w in $rest; do
             if [ -n "$heavy" ] && echo "$heavy" | grep -qx "${w#*:}"; then
                 loaded="$loaded $w"
+            elif [ -n "$drawing" ] && echo "$drawing" | grep -qx "${w#*:}"; then
+                gpu="$gpu $w"
             elif echo "$listed" | grep -qx "${w#*:}"; then
                 kvm="$kvm $w"
             else
@@ -373,6 +379,14 @@ if [ -n "$ARCH" ]; then
     [ -z "$rest" ] || run_set all $rest
     # shellcheck disable=SC2086 # a suite name is one word by format
     [ -z "$kvm" ] || kvm_set all $kvm
+    if [ -n "$gpu" ]; then
+        # One worker runs one case at a time, so that no two guests draw on
+        # the host's GPU at once.
+        set_runner="tests/run -j1"
+        # shellcheck disable=SC2086 # a suite name is one word by format
+        kvm_set all $gpu
+        set_runner=""
+    fi
     if [ -n "$loaded" ]; then
         # The launcher sizes loaded.py's claim from the guest pool, and a
         # claim of more than half the host's memory takes the host alone,
