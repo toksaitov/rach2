@@ -10,8 +10,8 @@ is a Wayland compositor with an i3-style configuration.
 Select its session with
 .Ic desktopctl switch sway .
 .Pp
-The supplied session's first screen is an empty workspace under a bar
-whose right end names the keys a new user needs, before the clock:
+The supplied session's first screen shows Debian's blue Sway wallpaper.
+The bar lists the keys for the terminal, the menu and logout before the clock:
 .Bd -literal -offset indent
 Win+Enter: terminal | Win+D: programs | Win+Shift+E: log out
 .Ed
@@ -50,6 +50,9 @@ User configuration.
 System configuration.
 .It Pa /etc/sway/config.d/
 System configuration fragments.
+.Pa 40-sway-background.conf
+sets Debian's default wallpaper from
+.Pa /usr/share/backgrounds/sway/ .
 .Pa 90-rach2.conf
 binds Win+D and sets the bar's line.
 .El
