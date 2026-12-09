@@ -347,6 +347,44 @@ sh ~/rach2/build/user-test/tools/boot.sh -l -v 1 ~/rach2/build/user-test/tree ~/
 
 and drives it by VNC on 127.0.0.1:5901. `-l` is the virgl display over llvmpipe, on which OBS and Zoom both run; `-2` in its place gives the 2D display; `-g -2` boots the GRUB disk and shows GRUB's menu; `-k` keeps the machine's disk for the next boot. Zoom shows no camera picture on either display until #5986 is fixed. Root's password on the serial console is the demo image's; `poweroff`, or a reboot, ends QEMU.
 
+### Round 8, QEMU (#5955)
+
+On round 7's build at 47f81443b, whose root and kernel the head leaves unchanged, with the emulated camera of the head's `tests/fixtures/uvcredir` (ca28e902e, grey bands that move one block with each frame): what failed in round 7, Zoom's self-view and Settings' camera preview, and the watch on the dock's first launch that #5987 asks for. It ran in toksaitov-s's account on the testing host, under KVM with four CPUs, 6 GiB and `rach2.root=ext2 rach2.audio.loopback`, between 10:01 and 10:23 (UTC+6). Nothing failed, and no card was filed.
+
+Both buses were recorded from the session's start. Each of the nine sessions that time the dock booted a fresh disk overlay with `rach2.desktop=console` added, so that the supervisor started its device services and waited. Root on the serial console then started `dbus-monitor --system`, wrote the session fragment `/usr/lib/rach2/session.d/00-ut-monitor`, which runs `dbus-monitor --session` as the session's first service, and started the session by SIGHUP to `rach2-desktop`, the start a boot without the word makes by itself. In session A the system bus was recorded from 2.5 s of uptime, the session bus from its first message at 5.26 s, and the panel started at 6.66 s. Keys and pointer went through QMP; pictures through QMP's screen dump on the 2D display and through QEMU's VNC server on the GL display.
+
+| Check | Result | Measured |
+|---|---|---|
+| Zoom's self-view | pass | session A, on `virtio-vga-gl` with virgl over llvmpipe, after round 7's sequence and the dock's Firefox: Firefox's "Open Link" on `https://zoom.us/test` handed the meeting to Zoom Workplace 7.2.5, which asked the name, `Rach2 Test`; joined at 10:06:05 with "Turn off my video", one participant; Start video at 10:06:25, and "Do you see yourself?" with "UVC Camera (1209:0001)" showed the camera's bands moving in the meeting's video area: of 129,940 pixels sampled outside the dialog, 123,488 and then 127,118 changed between pictures a second apart, and the last held 548 colours; the device test ended "Your device is working properly!"; End test left the meeting at 10:07:12, and the camera's stream stopped after frame 1904 |
+| Settings' camera preview | pass | session A, Zoom's Settings, Video & effects, HD off: the camera committed YUYV 640x480, and the preview showed the bands moving with the pointer still; of its 128,313 pixels, between 124,445 and 127,568 changed from each of six pictures 0.85 s apart to the next, and the last held 285 colours |
+| The dock's first launch | pass | nine fresh sessions, A to I: Firefox's process started 0.44 to 0.81 s after the click on the dock's Web Browser, and its window was up in the third picture, 2 to 3 s after the click, in each; no call on either bus waited |
+
+| Session | Display | Before the click | Firefox's process after the click |
+|---|---|---|---|
+| A | GL | round 7's sequence | 0.80 s |
+| B | 2D | nothing | 0.47 s |
+| C | GL | round 7's sequence | 0.81 s |
+| D | 2D | round 7's sequence | 0.44 s |
+| E | GL | nothing | 0.79 s |
+| F | GL | round 7's sequence | 0.80 s |
+| G | 2D | round 7's sequence | 0.51 s |
+| H | GL | round 7's sequence | 0.80 s |
+| I | 2D | round 7's sequence | 0.55 s |
+
+Round 7's sequence is the terminal from the menu by typing `terminal`, `python3` fetching `https://zoom.us/test`, which printed 200 in each session, and the GTK window fetching it through GIO's TLS, which showed `HTTP/1.1 200 OK` in each. In D, the first SIGHUP reached the supervisor before it had written its pid file, so the session started by a second one at 156.9 s of uptime, still the boot's first session. In every recording, the only method calls with no reply are `AddMatch` and `RemoveMatch` to the bus, which GDBus sends expecting none, and the only replies that took over a second are Zoom's tray answering the panel's `GetAll` on `/StatusNotifierItem`, in 4.13 s once in session A as Zoom started and in 1.9 s twice as it joined the meeting. The wait #5987 describes did not come in these nine sessions; their recordings are kept for the end's list.
+
+Seen once, and not filed: in session A, right after End test, Zoom's Settings did not show in the pictures 4.1 s and 12.7 s after a click on the home window's Settings at 10:07:29, nor 4.1 s after a second click on its gear at 10:07:45. It was up in the next picture, at 10:08:08 after a pointer motion, 39.4 s after the first click and 22.8 s after the second. Closed and opened again, it showed within 0.8 s. Session J, a normal boot on the GL display, showed Settings 0.23 s after one click from a newly started Zoom, and, once it had been opened and closed, 0.15 s after one click following the same test meeting, End test and Zoom's window raised from the taskbar. Whether the first click was taken, and when between those pictures the window came, is not known.
+
+Pictures and recordings: `build/user-test/8/qemu/` in toksaitov-s's clone: `A-...` session A, with `A-Z-...` Zoom; `t-X-dock.png`, `t-X-firefox.png` and `t-X-sequence.png` each session's dock, Firefox's window and round 7's sequence; `X-bus/` each session's `sess.log`, `sys.log`, `services.log` and the driver's `r8.log`, with uptimes; `J-...` session J. The meeting's pictures show the test meeting's link with its number and password, Zoom's public meeting.
+
+The tested build is round 7's at 47f81443b with the head's camera, in `build/user-test/tree/` of toksaitov-s's clone. The owner starts it on the testing host as toksaitov-s with
+
+```
+sh ~/rach2/build/user-test/tools/boot.sh -l -v 1 ~/rach2/build/user-test/tree ~/rach2/build/user-test/run/owner
+```
+
+and drives it by VNC on 127.0.0.1:5901. `-l` is the virgl display over llvmpipe, on which OBS and Zoom both run, the camera's picture included; `-2` in its place gives the 2D display; `-g -2` boots the GRUB disk and shows GRUB's menu; `-k` keeps the machine's disk for the next boot; `-a rach2.desktop=console` boots to the console and leaves the desktop to `desktopctl start`. Root's password on the serial console is the demo image's; `poweroff`, or a reboot, ends QEMU.
+
 ### Round 1, the Lenovo (#5956)
 
 On 9 December, from 06:28 to 07:23 (UTC+6), in two trial boots of the candidate slot's kernel built at `1f11b43b1d`. The first boot ran the root built at `1f11b43b1d`, with `rach2.desktop=console`: first the checkpoints' slice (88's `desktops/xfce` and 91's `obs`, both passed and recorded in their plans), then U1, U3, U4, U6 and U8 to U11. The second ran the root built at `2401f250e8`, which adds the kiosk's help terminal, Crysis's error dialog and Sway's direct launchers, without the console word, so the desktop started by itself: U5, U7 and U2. Keys went to the keyboard's event device, the pointer through wlr-virtual-pointer and pictures through wlr-screencopy. Weston has no screencopy, so the kiosk's picture and the console's came from the panel's own scanout, read with GETFB2 by a scratch copy of `tests/graphics/capture/drmcapture.c` that de-tiles labwc's X-tiled buffers. The volume stayed at `mixer vol 1` and the backlight at 1. Times include about a second of SSH.
