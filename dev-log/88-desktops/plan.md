@@ -482,7 +482,7 @@ At the stack's end, the release's runs as `AGENTS.md` says, with `GNU_APPS=all`,
 * `/proc/sys/kernel/ngroups_max`, `/proc/tty/drivers`, `/sys/kernel/cpu_byteorder`, `SIOCGIWMODE`'s errno on a wired interface, `SIOCETHTOOL`, `SO_PEERPIDFD` and `SO_PASSPIDFD`: read by the desktop's programs or Zoom, with no change in what they did.
 * From Zoom's traces (90-2), each with no change in what Zoom did: `FIONREAD` on IP sockets; `SIOCGIWESSID`'s errno; `TCP_NODELAY`'s errno on a socket that refuses it, `EOPNOTSUPP` on Linux; `SO_RCVBUFFORCE` without privilege, `EPERM` on Linux; `PR_GET_SPECULATION_CTRL`; `/proc/self/smaps_rollup`, `/proc/PID/clear_refs`, `/proc/sys/kernel/yama/ptrace_scope`, `/sys/class/tty/tty0/active`, `/sys/class/power_supply` and the DMI `product_name` and `sys_vendor`; `/proc/self/maps` of an exiting thread, `ESRCH` on Linux; `readlink` of another user's `/proc/PID/exe`, `EACCES` on Linux.
 * A USB root hub's `usbB` directory between its controller's PCI function and its devices, and a device behind a hub in its hub's directory, as Linux nests them in sysfs.
-* The media controller, `/dev/media0`, for libcamera; `V4L2_MEMORY_USERPTR` and `V4L2_MEMORY_DMABUF` imports; 32-bit V4L2 callers on the x86-64 kernel; more than two bulk transfers in flight.
+* The media controller, `/dev/media0`, for libcamera; `V4L2_MEMORY_USERPTR` and `V4L2_MEMORY_DMABUF` imports; more than two bulk transfers in flight.
 * The ALSA sequencer `/dev/snd/seq`.
 * Landlock.
 * im-config, which IBus recommends and the closure leaves out: Debian starts `ibus-daemon` through it at a login to a session other than GNOME's, where Rach2's session starts none, so IBus Preferences asks to start it (`man/man1/ibus.1`).
