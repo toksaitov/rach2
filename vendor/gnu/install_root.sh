@@ -683,11 +683,14 @@ for pair in bin:usr/bin usr/bin:bin sbin:usr/sbin usr/sbin:sbin; do
 done
 echo "gnu: install: /bin and /usr/bin, /sbin and /usr/sbin: $links names linked"
 
-# The CA bundle, where OpenSSL looks by default, /etc/ssl/cert.pem, which
-# curl and Git use for HTTPS, and under the name Debian gives it.
+# The port's OpenSSL looks in /etc/ssl and Debian's in /usr/lib/ssl.
+# Both use the same CA bundle.
 cp "$("$DIR/fetch.sh" --path cacert)" "$TREE/etc/ssl/certs/ca-certificates.crt"
 chmod 0644 "$TREE/etc/ssl/certs/ca-certificates.crt"
 ln -s certs/ca-certificates.crt "$TREE/etc/ssl/cert.pem"
+mkdir "$TREE/usr/lib/ssl"
+ln -s /etc/ssl/certs/ca-certificates.crt "$TREE/usr/lib/ssl/cert.pem"
+ln -s /etc/ssl/certs "$TREE/usr/lib/ssl/certs"
 
 # The service, protocol and network names glibc's getservbyname,
 # getprotobyname and getnetbyname read, which Debian's netbase gives, from
