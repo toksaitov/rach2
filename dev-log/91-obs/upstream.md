@@ -70,11 +70,68 @@ The format and index are in [dev-log/upstream.md](../upstream.md).
 
 ## OBS draws a screen cast's DMA-BUF after giving it back to PipeWire
 
-* Project: OBS Studio 30.2.3, Debian's `30.2.3+dfsg-3`, its `linux-pipewire` plugin, reading xdg-desktop-portal-wlr 0.7.1, Debian's `0.7.1-2` rebuilt with `vendor/gnu/portal-wlr/fixate-offered-modifier.patch`.
-* Fails: the screen source makes its texture from a DMA-BUF and gives the buffer back to the producer before its graphics thread draws that texture. `process_video_sync` in `plugins/linux-pipewire/pipewire.c` dequeues the newest buffer (`find_latest_buffer`, lines 595-611, called at line 732), then waits for the graphics context (`obs_enter_graphics`, line 747), makes the texture with `gs_texture_create_from_dmabuf` (line 804) and queues the buffer back at its end (line 933); the graphics thread draws the texture at its next tick, in `obs_pipewire_stream_video_render` (lines 1355-1377). OBS asks for no number of buffers, so portal-wlr gives the stream two (`XDPW_PWR_BUFFERS`, `include/pipewire_screencast.h:6`), and the buffer given back is the next one it fills. When OBS's PipeWire thread has dequeued a buffer and waits at line 747 for longer than portal-wlr takes to capture a frame, portal-wlr refills the buffer behind the current texture with a newer frame, the graphics thread draws that frame, and the next tick draws the older buffer the PipeWire thread held: the file shows a picture before one it has already shown. When the producer gives `SPA_META_SyncTimeline`, OBS 32.0.1 signals a buffer's release point only once the next buffer has replaced its texture; portal-wlr 0.7.1 gives none, and without it OBS 32.0.1 still queues the buffer back at the end of `process_video_sync`.
+* Project: OBS Studio 30.2.3, Debian's `30.2.3+dfsg-3`, its `linux-pipewire` plugin, reading xdg-desktop-portal-wlr 0.7.1, Debian's `0.7.1-2` rebuilt with `vendor/gnu/portal-wlr/fixate-offered-modifier.patch`. The plugin's `pipewire.c` is the same in 32.0.1, 33.0.3 and master (d6101e1a8a), whose last change to it is c11253bb08 of 2025-08-22.
+* Fails: the screen source makes its texture from a DMA-BUF and gives the buffer back to the producer before its graphics thread draws that texture. `process_video_sync` in `plugins/linux-pipewire/pipewire.c` dequeues the newest buffer (`find_latest_buffer`, lines 595-611, called at line 732), then waits for the graphics context (`obs_enter_graphics`, line 747), makes the texture with `gs_texture_create_from_dmabuf` (line 804) and queues the buffer back at its end (line 933); the graphics thread draws the texture at its ticks after that, in `obs_pipewire_stream_video_render` (lines 1355-1377). In 33.0.3 the same lines are 583-599, 723, 737, 820, 924 and 1324-1393. OBS asks for no number of buffers, so portal-wlr gives the stream two (`XDPW_PWR_BUFFERS`, `include/pipewire_screencast.h:6`, also in 0.9.0). While OBS's PipeWire thread holds the newer buffer and waits at line 747, the only buffer portal-wlr can fill is the one behind the current texture. When the wait outlasts a capture, portal-wlr refills that buffer with a newer frame, the graphics thread draws it, and once the PipeWire thread makes its texture, the next tick draws the older frame: the file shows a picture before one it has already shown. When the producer gives `SPA_META_SyncTimeline`, OBS 32.0.1 and 33.0.3 signal a buffer's release point once the graphics thread has drawn its texture (lines 1386-1392 of 33.0.3), or when the next buffer comes before any draw (lines 781-787); the producer then waits only for that first draw, while the texture stays current until the next buffer replaces it, so the same race needs two ticks during the wait. portal-wlr 0.7.1 and 0.9.0 give no `SPA_META_SyncTimeline`.
 * Found: 2026-12-09, on the testing PC under KVM, in milestone 91's release run (issue 6010): `machine.obs.xfce`, OBS in Xfce on labwc on the `virgl-llvmpipe` profile, failed on a step read from the recording that went back from 32 to 29 at the fourth frame.
-* Reproduction: run the case alone as it was, with the recording it judges the first of OBS's session: `RACH2_QEMU_ACCEL=kvm ARCH=x86_64 RACH2_CASES=machine.obs.xfce tests/run obs`. One of six runs of the case by itself failed: its file's first three frames read steps 45, 43 and 49, the second a coded B-frame of 7,445 bytes whose step neither of its references holds. Another run's file opened with one picture four frames running. OBS's profiler gave each session's longest conversion of a frame for recording as 23 to 76 ms against a median of 0.03 ms, and the session whose file opened with one picture a readback of 88 ms against a median of 10 ms. The run has not been made in the Debian guest.
-* Evidence: the steps, OBS's logs and its profiler's figures on issue 6010; the sources cited above, as GitHub serves the tags `30.2.3` and `32.0.1` of obsproject/obs-studio and `v0.7.1` of xdg-desktop-portal-wlr.
-* Rach2: the `obs` suite records 2 s and removes that file before the recording it judges (`WARMUP_SECONDS` in `tests/graphics/obs.py`), so that the session's first conversion and readback come before it. In eight runs with it, no judged recording showed a step going back. In six of the seven whose logs were kept, OBS counted one lagged frame or none in the first recording and none in the second, and the second's first frames advanced. In the seventh, with one tick of OBS's graphics thread at 1.4 s, the first lagged 90 frames and the second 10, and the second held one picture for its first ten frames; its steps still never went back. The race remains at any later tick that holds OBS's graphics thread for longer than a capture; no recording, before the change or after it, showed a step going back past its first frames.
-* Status: unreported.
-* Next: run the reproduction in the Debian guest, check OBS's current release and portal-wlr's for `SPA_META_SyncTimeline`, and search OBS's issues before reporting. A fix keeps each buffer dequeued until the texture made from it is replaced, and queues it back then.
+* Reproduction: on Rach2, run the case alone with no warm-up, so that the recording judged is the first of OBS's session: set `WARMUP_SECONDS = 0` in `tests/graphics/obs.py` and run `RACH2_QEMU_ACCEL=kvm ARCH=x86_64 RACH2_CASES=machine.obs.xfce tests/run obs`. One of six such runs failed (issue 6010): its file's first three frames read steps 45, 43 and 49, the second a coded B-frame of 7,445 bytes whose step neither of its references holds. On Linux, `RACH2_QEMU_ACCEL=kvm sh tests/graphics/obs-debian.sh -b 12 OUT` boots the Debian guest twelve times as the case's machine and records OBS's first recording of each boot the same way: one of 13 such recordings went back, its first frames reading steps 38, 37 and 41, the second a coded P-frame of 5,908 bytes. In both, OBS's profiler gives the session's longest conversion of a frame for the encoder at hundreds of times its median, 23 to 76 ms on Rach2 and 13 to 31 ms on Debian against medians of 0.02 to 0.04 ms, and the files that open with one picture held for several frames come with a long readback or tick: 88 ms on Rach2, 632 ms on Debian, whose file held one picture for its first 19 frames. [91-obs/6014.md](6014.md) has every session's figures.
+* Evidence: [91-obs/6014.md](6014.md), with OBS's logs of the Debian sessions that went back and that held one picture, `dev-log/91-obs/6014/debian-boot-4.txt` and `debian-boot-8.txt`; Rach2's steps, logs and profiler figures on issue 6010; the sources cited above, as GitHub serves the tags `30.2.3`, `32.0.1` and `33.0.3` and the master of obsproject/obs-studio, and `v0.7.1` and `v0.9.0` of xdg-desktop-portal-wlr.
+* Rach2: the `obs` suite records 2 s and removes that file before the recording it judges (`WARMUP_SECONDS` in `tests/graphics/obs.py`), so that the session's first conversion and readback come before it. In eight runs with it, no judged recording showed a step going back. In six of the seven whose logs were kept, OBS counted one lagged frame or none in the first recording and none in the second, and the second's first frames advanced. In the seventh, with one tick of OBS's graphics thread at 1.4 s, the first lagged 90 frames and the second 10, and the second held one picture for its first ten frames; its steps still never went back. The race remains at any later tick that holds OBS's graphics thread for longer than a capture; no recording, Rach2's or Debian's, showed a step going back past its first frames.
+* Status: unreported. The report below is a draft, ready to file from the owner's account once the owner says yes.
+* Next: OBS's form closes a report without a log uploaded to obsproject.com, so file it with `debian-boot-4.txt` uploaded, or the log of a new reproduction uploaded from OBS's Help menu, and with its link in the form's log field. No search of OBS's issues found a report of this fault on 2026-12-09; search again before filing. The reproduction ran OBS 30.2.3 alone; OBS 33.0.3's code is the same, but no run has tried it.
+
+### Report to OBS
+
+The form's fields, in its order. The title:
+
+```
+linux-pipewire: a DMA-BUF buffer is queued back before its texture is drawn, so a recording can show a frame before an older one
+```
+
+Operating System Info: Other. Other OS:
+
+```
+Debian 13 (trixie), Linux 6.12.115, labwc 0.8.3 with Xfce 4.20, PipeWire 1.4.2, xdg-desktop-portal-wlr 0.7.1, in QEMU 10.2.1 under KVM with virtio-vga-gl and Mesa 25.0.7
+```
+
+OBS Studio Version: Other. OBS Studio Version (Other):
+
+```
+30.2.3 (Debian 30.2.3+dfsg-3); plugins/linux-pipewire/pipewire.c is unchanged in 33.0.3 and master
+```
+
+OBS Studio Log URL: the link of the uploaded log. OBS Studio Crash Log URL: none.
+
+Expected Behavior:
+
+```
+The recording shows the screen's frames in the order the compositor drew them.
+```
+
+Current Behavior:
+
+```
+At the start of a session's first recording, a recorded frame can show an older picture than the frame before it. A client that draws a frame counter full screen, recorded at 30 fps, gave counters 38, 37, 41 for the first three frames of one recording. The older frame is encoded as it was captured, so it is in the file, not a decoding artifact. Other first recordings open with one picture repeated for 2 to 19 frames. In 13 first recordings, each in a fresh boot, one went back; OBS's profiler showed render_convert_texture at most 13 to 31 ms against a median of about 0.03 ms, and in the recording that held one picture for 19 frames, a stage_output_texture of 632 ms.
+```
+
+Steps to Reproduce:
+
+```
+1. In a wlroots session with xdg-desktop-portal-wlr (here labwc with Xfce, on virtio-gpu with virgl, where the screen cast's buffers are DMA-BUFs), run a full-screen client that draws a counter it advances at each frame callback.
+2. Start OBS, add "Screen Capture (PipeWire)" for the output, and set the canvas to the output's size at 30 fps, Simple output, x264, Matroska.
+3. Record 10 seconds; this must be the first recording since OBS started.
+4. Read the counter in each decoded frame. Repeat from a fresh boot; one of 13 such recordings went back at its first frames.
+```
+
+Anything else we should know?
+
+```
+process_video_sync in plugins/linux-pipewire/pipewire.c dequeues the newest buffer (find_latest_buffer, line 723 in 33.0.3), waits for the graphics context (obs_enter_graphics, line 737), creates a texture that aliases the buffer's DMA-BUF (gs_texture_create_from_dmabuf, line 820) and queues the buffer back to the producer at its end (pw_stream_queue_buffer, line 924). The graphics thread draws that texture at its later ticks (obs_pipewire_stream_video_render, line 1324), when the producer may already have written the buffer again.
+
+xdg-desktop-portal-wlr gives the stream two buffers (XDPW_PWR_BUFFERS, also in 0.9.0), and OBS asks for no other number. While the PipeWire thread holds the newer buffer and waits for the graphics context, the only buffer the portal can fill is the one behind the current texture. When the wait outlasts a capture, the portal writes a newer frame into that buffer, the graphics thread draws it, and once the PipeWire thread has made its texture, the next tick draws the older frame.
+
+SPA_META_SyncTimeline does not close it: the release point is signaled after the texture's first draw (lines 1386-1392) or at the next buffer (lines 781-787), while the texture stays current until the next buffer replaces it, so a second tick during the wait draws whatever the producer wrote. xdg-desktop-portal-wlr 0.9.0 gives no SyncTimeline in any case.
+
+A fix keeps the newest buffer dequeued while its texture is current and queues it back when the next buffer's texture replaces it, or when the stream stops, together with any explicit-sync release.
+
+The portal-wlr in this setup carries one local change, without which it never completes DMA-BUF negotiation on virgl: after an allocation through gbm_bo_create, it fixates the modifier the consumer offered and not the one gbm_bo_get_modifier reports (in pwr_handle_stream_param_changed, src/screencast/pipewire_screencast.c). It does not touch buffer handling.
+```

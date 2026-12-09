@@ -90,10 +90,12 @@ FPS = 30
 # The recording made and removed before the one judged. OBS gives each
 # DMA-BUF of its screen source back to PipeWire before its graphics thread
 # draws it. The first recording of OBS's session holds that thread longest,
-# its longest conversion of a frame taking 23 to 76 ms against a median of
+# its longest conversion of a frame taking 13 to 76 ms against a median of
 # 0.03 ms; while OBS's PipeWire thread waits for the graphics thread,
 # portal-wlr refills the buffer given back, and the file shows a newer
-# picture before an older one (dev-log/upstream.md).
+# picture before an older one, in Debian's guest as in Rach2's
+# (dev-log/91-obs/upstream.md, "OBS draws a screen cast's DMA-BUF after
+# giving it back to PipeWire").
 WARMUP_SECONDS = 2
 TONE_HZ = 1000
 TONE_DBFS = -12.0
