@@ -390,7 +390,8 @@ static int skipped(const char *platform, const char *name)
     const char *macos = " unshare ip ";
     const char *windows =
         " unshare ip mkfs.exfat fsck.exfat mformat mmd mcopy mdir mtype mdel mdeltree minfo "
-        "xorriso mke2fs debugfs e2fsck mandoc cppcheck shellcheck clang clang-format ";
+        "xorriso mke2fs debugfs e2fsck mandoc cppcheck shellcheck clang clang-format ffmpeg "
+        "ffprobe ";
     char token[512];
     snprintf(token, sizeof(token), " %s ", name);
     return strstr(!strcmp(platform, "macos")     ? macos
@@ -523,7 +524,7 @@ static int coverage(struct fixture *f)
         const char *skip = p == 1 ? "unshare ip"
                                   : "unshare ip mkfs.exfat fsck.exfat mformat mmd mcopy mdir "
                                     "mtype mdel mdeltree minfo xorriso mke2fs debugfs e2fsck "
-                                    "mandoc cppcheck shellcheck clang clang-format";
+                                    "mandoc cppcheck shellcheck clang clang-format ffmpeg ffprobe";
         char *words = strdup(skip), *parts;
         for (char *word = strtok_r(words, " ", &parts); word; word = strtok_r(NULL, " ", &parts))
             fx_check(f, recipe && line_in(recipe, word), word);
