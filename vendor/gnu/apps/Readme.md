@@ -63,6 +63,7 @@ The screen comes through the desktop portal's ScreenCast and PipeWire, as Zoom's
 
 * The packages are for x86-64 only, and the layer builds on an x86-64 Linux host or in the tooling machine, as the rest of the GNU layer does.
 * Zoom 7.2.5 stops a few seconds after its start when PulseAudio has neither sink nor source, as on a machine with no sound device.
+* Zoom 7.2.5 widens its meeting window by the participants panel's width when the panel opens docked, even when the window is maximized, so the panel can run past the screen's edge; [zoom(1)](../../../man/man1/zoom.1) says how to keep the panel in a window of its own.
 * OBS's screen source records black in QEMU on virgl: xdg-desktop-portal-wlr never finishes its buffer negotiation with OBS there, retrying its allocation through GBM's older call without adding a buffer.
 
 ## Tests

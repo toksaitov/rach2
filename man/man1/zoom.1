@@ -1,4 +1,4 @@
-.Dd December 8, 2026
+.Dd December 9, 2026
 .Dt ZOOM 1
 .Os
 .Sh NAME
@@ -103,3 +103,24 @@ the user's data and logs
 .Pp
 .Lk https://support.zoom.com/hc "Zoom's support center"
 .Lk https://www.zoom.com/en/trust/terms/ "Zoom's Terms of Service"
+.Sh BUGS
+Opening the participants panel docked in the meeting window widens the
+window by the panel's width, 441 pixels, and closing it narrows the window
+again, whatever the screen's width: on a screen too narrow for both, the
+panel runs past its right edge.
+As a Wayland client
+.Nm
+does so even when the window is maximized, so a maximized meeting window
+runs past the screen, or leaves part of it uncovered once the panel
+closes.
+.Nm
+does the same in Debian's Xfce on labwc, and in Xfce on X11 it widens a
+window that is not maximized the same way; the fault is recorded in
+.Pa dev-log/90-zoom/upstream.md
+of the source tree.
+The button at the top right of the panel pops it out into a window of
+its own, which stays on the screen;
+.Nm
+keeps that choice for later meetings, and the panel's
+.Dq Merge to meeting window
+docks it again.
