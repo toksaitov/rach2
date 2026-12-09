@@ -2,21 +2,26 @@
 """obsws.py: drive a running OBS Studio through obs-websocket 5 on loopback,
 for the Lenovo's OBS case (tests/native/obs.sh).
 
-  obsws.py wait SECONDS           until the server answers
-  obsws.py source W H SECONDS     until the scene Scene's item 1 is W by H
-  obsws.py input NAME             the input's kind and device_id
-  obsws.py start                  StartRecord
-  obsws.py stats                  GetStats, one key=value a line
-  obsws.py stop SECONDS           StopRecord, then until the output has
-                                  stopped; prints path=FILE
+  obsws.py PASSFILE wait SECONDS          until the server answers
+  obsws.py PASSFILE source W H SECONDS    until the scene Scene's item 1 is
+                                          W by H
+  obsws.py PASSFILE input NAME            the input's kind and device_id
+  obsws.py PASSFILE start                 StartRecord
+  obsws.py PASSFILE stats                 GetStats, one key=value a line
+  obsws.py PASSFILE stop SECONDS          StopRecord, then until the output
+                                          has stopped; prints path=FILE
 
-The server is OBS's own, on 127.0.0.1:4455 without a password, as obs.sh
-configures it. The client is the protocol's least part, written here since
-the root has no WebSocket module for Python: one connection, text frames,
-the Identify handshake and requests. A wait gives up after SECONDS with
-`obsws: DETAIL` on stderr and status 1, as does a failed request.
+The server is OBS's own, on port 4455 of every address, with the password
+that is the first line of the file PASSFILE, which obs.sh makes for each run
+and configures OBS with; the client reaches it on 127.0.0.1. The client is
+the protocol's least part, written here since the root has no WebSocket
+module for Python: one connection, text frames, the Identify handshake with
+the password's answer to the server's challenge, and requests. It refuses a
+server that does not ask for the password. A wait gives up after SECONDS
+with `obsws: DETAIL` on stderr and status 1, as does a failed request.
 """
 import base64
+import hashlib
 import json
 import os
 import socket
@@ -25,6 +30,17 @@ import sys
 import time
 
 HOST, PORT = "127.0.0.1", 4455
+# The server's password, which main reads from PASSFILE.
+PASSWORD = ""
+
+
+def answer(auth):
+    """Give the answer to the Hello's `authentication`, as obs-websocket 5
+    computes it: the base64 of the SHA-256 of the password's secret and the
+    challenge, the secret being the base64 of the SHA-256 of the password
+    and the salt."""
+    secret = base64.b64encode(hashlib.sha256((PASSWORD + auth["salt"]).encode()).digest())
+    return base64.b64encode(hashlib.sha256(secret + auth["challenge"].encode()).digest()).decode()
 
 
 class Socket:
@@ -48,9 +64,11 @@ class Socket:
         hello = self.recv()
         if hello.get("op") != 0:
             raise OSError("no Hello: %r" % hello)
-        if "authentication" in hello.get("d", {}):
-            raise OSError("the server asks for a password")
-        self.send({"op": 1, "d": {"rpcVersion": 1, "eventSubscriptions": 0}})
+        auth = hello.get("d", {}).get("authentication")
+        if not auth:
+            raise OSError("the server asks for no password")
+        self.send({"op": 1, "d": {"rpcVersion": 1, "authentication": answer(auth),
+                                  "eventSubscriptions": 0}})
         if self.recv().get("op") != 2:
             raise OSError("not identified")
 
@@ -91,7 +109,9 @@ class Socket:
             data = bytes(b ^ mask[i % 4] for i, b in enumerate(self.exact(n)))
             opcode = b0 & 0x0F
             if opcode == 8:
-                raise OSError("the server closed the connection")
+                code = struct.unpack(">H", data[:2])[0] if len(data) >= 2 else 0
+                raise OSError("the server closed the connection: %d %s" %
+                              (code, data[2:].decode(errors="replace")))
             if opcode == 9:
                 self.send(data, opcode=10)
                 continue
@@ -133,7 +153,17 @@ def until(seconds, test, what):
 
 
 def main():
-    a = sys.argv[1:]
+    global PASSWORD
+    if len(sys.argv) < 3:
+        sys.exit(__doc__)
+    try:
+        with open(sys.argv[1]) as f:
+            PASSWORD = f.readline().rstrip("\n")
+    except OSError as e:
+        sys.exit("obsws: %s: %s" % (sys.argv[1], e.strerror))
+    if not PASSWORD:
+        sys.exit("obsws: %s: no password" % sys.argv[1])
+    a = sys.argv[2:]
     if a[:1] == ["wait"] and len(a) == 2:
         until(float(a[1]), lambda: Socket().s.close() or True, "no answer from %s:%d" % (HOST, PORT))
         return
