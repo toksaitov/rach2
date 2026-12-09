@@ -248,6 +248,8 @@ files, the SSH policy,
 the saved networks in
 .Pa /etc/wpa_supplicant/wlan0.conf ,
 .Pa /etc/machine-id ,
+the kiosk's
+.Pa /etc/rach2/weston-kiosk.ini ,
 and from
 .Pa /var/lib
 the sound and backlight levels and the IPv6 secret, where the root has them,
@@ -415,6 +417,8 @@ Before replacing a readable root, the installer copies its account files,
 SSH policy,
 .Pa /etc/vconsole.conf ,
 saved Wi-Fi networks, machine identifiers, kept sound and backlight levels,
+the kiosk's configuration,
+.Pa /etc/rach2/weston-kiosk.ini ,
 server host keys, account keys, including root's keys, and the home
 directories:
 .Pa /home ,
@@ -693,10 +697,10 @@ on partition 1 is then given the layout of the menus this version makes,
 for the desktops that the new root's
 .Pa /usr/share/rach2/desktops
 offers, in the order xfce, sway, kiosk and then the rest sorted: an entry
-for each, the first with the id
+for each, the first but the kiosk's with the id
 .Ql candidate ,
 then
-.Dq Rach2 on the console, with no desktop ,
+.Dq Rach2 with a command line only, no desktop ,
 then the submenu
 .Dq Advanced options
 with
@@ -705,6 +709,16 @@ with
 and the recovery system, and the saved default's tests, with
 .Ql set fallback
 naming the submenu.
+The kiosk's entry, titled
+.Dq Rach2 showing only NAME ,
+is defined only while GRUB's environment block names its program's NAME
+in
+.Ql rach2_kiosk ,
+which
+.Xr desktopctl 1
+writes, and a second
+.Ql set fallback
+counts it then.
 Each entry of the candidate sets
 .Ql recordfail=1
 and saves it before it loads the kernel, as described above.

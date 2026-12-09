@@ -308,13 +308,17 @@ load_env
 # desktop ignores the word. A root with no desktop has the console's entry
 # alone, and it is the default. The first entry has the id `candidate`,
 # which the environment block names, and the others the desktop's name or
-# `console`. After them is the submenu "Advanced options", id `advanced`:
-# the previous kernel first, then the old text screen, then recovery.
+# `console`. The kiosk's entry, id `kiosk`, is defined only while the
+# block's `rach2_kiosk` names the kiosk's program, and is titled by it; it
+# is never the first. After them is the submenu "Advanced options", id
+# `advanced`: the previous kernel first, then the old text screen, then
+# recovery.
 #
 # `set fallback` takes an entry number of the top level, and an id does not
 # resolve, so a menu supplied later cannot move what the fallback points at.
 # It names the submenu: GRUB starts a submenu that it falls back to with a
 # timeout of 0 and its first entry the default, which is the previous kernel.
+# A menu with the kiosk's entry sets it again while that entry is defined.
 # A boot.cfg that is missing, truncated mid-write or wrong leaves these
 # standing and the machine still boots.
 #
@@ -355,22 +359,37 @@ ENTRY
 }
 
 # The top level: the desktops, then the console. FALLBACK is the submenu's
-# number, which `set fallback` takes.
+# number, which `set fallback` takes, counting the entries that are always
+# there. The kiosk's entry is defined only while the environment block names
+# its program in `rach2_kiosk`, which desktopctl(1) writes through `bootctl
+# env` when root sets or clears the program, and the entry's title is that
+# name; a kiosk with no program shows a terminal, which the console's entry
+# already gives. So the kiosk never takes the id `candidate`, and a second
+# `set fallback` counts its entry while it is defined.
 FALLBACK=0
+KIOSK=0
 for d in $DESKTOPS; do
     case "$d" in
         xfce) title="Rach2 with the Xfce desktop" ;;
         sway) title="Rach2 with the Sway desktop" ;;
-        kiosk) title="Rach2 as a kiosk" ;;
+        kiosk) title="Rach2 showing only \${rach2_kiosk}" ;;
         *) title="Rach2 with the $d desktop" ;;
     esac
-    if [ "$FALLBACK" -eq 0 ]; then id=candidate; else id=$d; fi
-    candidate_entry "$title" "$id" "$d" auto ""
+    if [ "$d" = kiosk ]; then
+        # shellcheck disable=SC2016 # GRUB expands the variable, not the shell
+        printf '%s\n' 'if [ -n "${rach2_kiosk}" ]; then' >> "$GRUB_CFG"
+        candidate_entry "$title" kiosk kiosk auto "    "
+        printf '%s\n' 'fi' >> "$GRUB_CFG"
+        KIOSK=1
+    else
+        if [ "$FALLBACK" -eq 0 ]; then id=candidate; else id=$d; fi
+        candidate_entry "$title" "$id" "$d" auto ""
+        FALLBACK=$((FALLBACK + 1))
+    fi
     echo >> "$GRUB_CFG"
-    FALLBACK=$((FALLBACK + 1))
 done
 if [ "$FALLBACK" -eq 0 ]; then CONSOLE_ID=candidate; else CONSOLE_ID=console; fi
-candidate_entry "Rach2 on the console, with no desktop" "$CONSOLE_ID" console auto ""
+candidate_entry "Rach2 with a command line only, no desktop" "$CONSOLE_ID" console auto ""
 FALLBACK=$((FALLBACK + 1))
 
 cat >> "$GRUB_CFG" <<'CFG'
@@ -448,6 +467,7 @@ fi
 # contract.
 set default="advanced>fallback"
 set fallback=RACH2_FALLBACK_NUMBER
+RACH2_KIOSK_FALLBACK
 if [ "${saved_entry}" = "candidate" ]; then set default=candidate; fi
 # A candidate that never reached user space is not booted again. Its entries
 # set recordfail in the block before they load the kernel, the installed
@@ -527,7 +547,14 @@ RECOVERY_TITLE="Rach2 recovery, to repair or rewrite this disk (not yet built)"
 if [ -n "$RECOVERY_KERNEL" ] && [ -n "$RECOVERY_IMAGE" ]; then
     RECOVERY_TITLE="Rach2 recovery, to repair or rewrite this disk"
 fi
+# The second `set fallback`, for a menu with the kiosk's entry, or nothing.
+if [ "$KIOSK" -eq 1 ]; then
+    KIOSK_FALLBACK="s|^RACH2_KIOSK_FALLBACK\$|if [ -n \"\${rach2_kiosk}\" ]; then set fallback=$((FALLBACK + 1)); fi|"
+else
+    KIOSK_FALLBACK="/^RACH2_KIOSK_FALLBACK\$/d"
+fi
 sed -e "s|RACH2_DHCP_TOKENS|$(sedq "$DHCP_APPEND")|" \
+    -e "$KIOSK_FALLBACK" \
     -e "s|RACH2_MULTIBOOT|$MULTIBOOT|" \
     -e "s|RACH2_MODULE|$MODULE|" \
     -e "s|RACH2_CANDIDATE_ROOT|$CANDIDATE_ROOT|" \

@@ -46,8 +46,8 @@
 /* The titles of the menu's top level in the order of their numbers: the
  * stub's two, since the disk's root offers no desktop, then the two
  * staged. */
-static const char *const titles[] = {"Rach2 on the console, with no desktop", "Advanced options",
-                                     "stagedone", "stagedtwo"};
+static const char *const titles[] = {"Rach2 with a command line only, no desktop",
+                                     "Advanced options", "stagedone", "stagedtwo"};
 
 /* What one attempt shares among its steps. */
 struct menu_case {

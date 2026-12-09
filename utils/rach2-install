@@ -30,7 +30,8 @@
 # `--update` writes a root file system image into the root partition of a
 # machine that is already installed, without moving its partitions. The account
 # files, the SSH policy, the console's keymap, the saved Wi-Fi networks, the
-# machine's identifiers, its kept sound and backlight levels, the server's host
+# machine's identifiers, its kept sound and backlight levels, the kiosk's
+# configuration, the server's host
 # keys, the accounts' own keys and the home directories, root's among them, are
 # copied off the root first and written back afterwards, so a password changed
 # after the install is still the machine's password, a saved network still
@@ -104,10 +105,11 @@ DATA_MNT=/mnt/install-data
 KEEP_STORE=rach2-update-keep
 # The machine's own files an update keeps and the archive holds: the accounts,
 # the SSH policy, the console's keymap, the networks wifi(1) has saved, the
-# machine's identifiers and the levels init keeps across a reboot.
+# machine's identifiers, the levels init keeps across a reboot and the
+# kiosk's configuration, which names its program, as the boot menu does.
 CONFIG_FILES="etc/passwd etc/group etc/shadow etc/rach2/sshd.conf etc/vconsole.conf
 etc/wpa_supplicant/wlan0.conf etc/machine-id var/lib/ipv6-stable-secret
-var/lib/backlight var/lib/mixer var/lib/mixer.mute"
+var/lib/backlight var/lib/mixer var/lib/mixer.mute etc/rach2/weston-kiosk.ini"
 ARCHIVE_NEEDS="etc/passwd etc/group etc/shadow"
 # The recovery system's key, on the recovery partition, where its init reads it.
 RECOVERY_KEYS_FILE=boot/recovery_authorized_keys
@@ -2098,10 +2100,13 @@ menu_desktops() { # menu_desktops DIR
 
 # Give the menu on BOOT the layout tools/image/mkdisk_grub.sh now writes for a
 # root that offers DESKTOPS, as menu_desktops gives them: an entry for each,
-# the first with the id `candidate`, then the console with no desktop, then
+# the first but the kiosk's with the id `candidate`, the kiosk's defined only
+# while the environment block's `rach2_kiosk` names its program and titled
+# by it, then the console with no desktop, then
 # the submenu "Advanced options" with the previous kernel, the old text
 # screen and recovery, and the recordfail lines and the saved default's
-# tests that go with it, `set fallback` naming the submenu. The entries are
+# tests that go with it, `set fallback` naming the submenu, a second time
+# for a menu with the kiosk's entry. The entries are
 # made from the machine's own: the candidate's search and boot lines for the
 # desktops and the console, each with its own rach2.desktop word after its
 # rach2.slot word and every other rach2.desktop word taken off, the text
@@ -2129,6 +2134,9 @@ set_update_menu() { # set_update_menu BOOT DESKTOPS
     BEGIN {
         old_text_title = "Rach2 on the old text screen, for old programs"
         text_title = "Rach2 on the console, with VGA text on BIOS"
+        console_title = "Rach2 with a command line only, no desktop"
+        kiosk_title = "Rach2 showing only ${rach2_kiosk}"
+        kiosk_if = "if [ -n \"${rach2_kiosk}\" ]; then"
     }
     # nodesk: L with every rach2.desktop word taken off.
     function nodesk(l) {
@@ -2158,6 +2166,7 @@ set_update_menu() { # set_update_menu BOOT DESKTOPS
         original[NR] = $0
         t = trim($0)
     }
+    t == kiosk_if { have_kiosk_if = 1; next }
     !started && t != "" && t !~ /^#/ && t !~ /^(menuentry|submenu)[ \t]/ { head[++nhead] = t; next }
     t ~ /^submenu[ \t]/ {
         started = 1
@@ -2199,12 +2208,21 @@ set_update_menu() { # set_update_menu BOOT DESKTOPS
     END {
         nd = split(desktops, d, " ")
         want = ""
-        for (i = 1; i <= nd; i++)
-            want = want " " (i == 1 ? "candidate" : d[i]) ":" d[i]
-        console_id = nd ? "console" : "candidate"
+        ns = 0
+        kiosk = 0
+        for (i = 1; i <= nd; i++) {
+            if (d[i] == "kiosk") {
+                kiosk = 1
+                eid[i] = "kiosk"
+            } else
+                eid[i] = ns++ ? d[i] : "candidate"
+            want = want " " eid[i] ":" d[i]
+        }
+        console_id = ns ? "console" : "candidate"
         want = want " " console_id ":console advanced:"
         if (have == want && sub_ids == " fallback text recovery" &&
-            fallback_line == "set fallback=" (nd + 1)) {
+            fallback_line == "set fallback=" (ns + 1) && etitle[console_id] == console_title &&
+            (!kiosk || (have_kiosk_if && etitle["kiosk"] == kiosk_title))) {
             if (!renamed)
                 exit 10
             for (i = 1; i <= NR; i++)
@@ -2226,14 +2244,20 @@ set_update_menu() { # set_update_menu BOOT DESKTOPS
         print "# say why; rach2-install --update made it from this machine'"'"'s own menu."
         print ""
         for (i = 1; i <= nd; i++) {
+            if (d[i] == "kiosk") {
+                print kiosk_if
+                entry(kiosk_title, "kiosk", line["candidate", "boot"], "kiosk", "auto", "    ")
+                print "fi"
+                print ""
+                continue
+            }
             if (d[i] == "xfce") dt = "Rach2 with the Xfce desktop"
             else if (d[i] == "sway") dt = "Rach2 with the Sway desktop"
-            else if (d[i] == "kiosk") dt = "Rach2 as a kiosk"
             else dt = "Rach2 with the " d[i] " desktop"
-            entry(dt, i == 1 ? "candidate" : d[i], line["candidate", "boot"], d[i], "auto", "")
+            entry(dt, eid[i], line["candidate", "boot"], d[i], "auto", "")
             print ""
         }
-        entry("Rach2 on the console, with no desktop", console_id, line["candidate", "boot"], "console", "auto", "")
+        entry(console_title, console_id, line["candidate", "boot"], "console", "auto", "")
         print ""
         print "submenu \"Advanced options\" --id advanced {"
         print "    menuentry \"Rach2 with the previous kernel\" --id fallback {"
@@ -2258,7 +2282,9 @@ set_update_menu() { # set_update_menu BOOT DESKTOPS
         print "fi"
         print ""
         print "set default=\"advanced>fallback\""
-        print "set fallback=" (nd + 1)
+        print "set fallback=" (ns + 1)
+        if (kiosk)
+            print "if [ -n \"${rach2_kiosk}\" ]; then set fallback=" (ns + 2) "; fi"
         print "if [ \"${saved_entry}\" = \"candidate\" ]; then set default=candidate; fi"
         print "if [ \"${default}\" = \"candidate\" ]; then"
         print "    if [ \"${recordfail}\" = \"1\" ]; then set default=\"advanced>fallback\"; fi"
