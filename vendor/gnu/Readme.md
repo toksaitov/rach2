@@ -142,7 +142,7 @@ wpa_supplicant joins a Wi-Fi network through the kernel's nl80211: WPA, WPA2 and
 * The packages of the agents layer that `GNU_AGENTS` names, and of the apps layer that `GNU_APPS` names, each as `fetch_agents.sh` staged it.
 * Links: `/bin/bash`, `/bin/apropos` and `/bin/whatis` to `man`, `/usr/bin/cc` to `gcc`, `/usr/bin/vi` to `vim`, `/bin/mkfs.ext2`, `/sbin/fsck.ext2`, `/sbin/e2label`, `/etc/mtab` to `/proc/self/mounts`, and `/run` to `/var/run`. `/bin/sh` is a hard link to bash, since the set-id guard requires root's shell to be a file.
 * A link to `/bin/busybox` for each unprovided applet, from the static BusyBox's `--list-full`, and a link in `/bin` for each program only `/usr/bin` has, and the reverse, and the same for `/sbin` and `/usr/sbin`.
-* The CA bundle as `/etc/ssl/certs/ca-certificates.crt`, with `/etc/ssl/cert.pem` linked to it.
+* The CA bundle as `/etc/ssl/certs/ca-certificates.crt`, with `/etc/ssl/cert.pem` for the port's OpenSSL and `/usr/lib/ssl/cert.pem` for Debian's OpenSSL linked to it. `/usr/lib/ssl/certs` links to `/etc/ssl/certs`.
 * `/etc/services`, `/etc/protocols` and `/etc/networks` from [`etc/`](etc), and `/etc/localtime` and `/etc/timezone` for `Etc/UTC`.
 * The console's terminfo entry, compiled from [`rach2.ti`](rach2.ti) by the root's `tic`.
 * The ports' manual pages of sections 1, 5, 7 and 8, rendered by [`render_man.sh`](render_man.sh) with the host's mandoc to `/usr/share/man/gnu/catN`. A page dated `$Mdocdate$` alone is refused, so that two builds render alike.
