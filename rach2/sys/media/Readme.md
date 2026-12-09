@@ -34,7 +34,7 @@ The stack logs under `v4l2`, `uvc` and `vtest`: `v4l2: registered: videoN: NAME`
 
 A device, `struct v4l2_dev`, is counted by its driver, by the table of minors and by each open file, and its memory goes with the last of them. One spinlock, `v4l2_lock`, taken with interrupts off, guards the table, each device's references, its `gone` mark, its stream state and its buffers, since a USB driver takes and hands back buffers from the pump on any processor. The ioctls, `mmap`, open and close run under the big lock and, for one device, one at a time under the device's sleeping lock, which `VIDIOC_DQBUF` lets go while it sleeps. A driver's operation is called with that lock held and the spinlock free, so it may sleep, as the camera driver does on a control request.
 
-The core answers what it can without the driver: `VIDIOC_QUERYCAP`'s card, bus, version and capabilities, the one input, the priority of each file, `VIDIOC_G_FMT` from the last format the driver set, and the extended control ioctls and `VIDIOC_QUERYMENU`, which it builds from the driver's `queryctrl`, `g_ctrl` and `s_ctrl`. A numeric control's value is clamped to its range and rounded to its step before the driver sees it. A menu item the device lacks is rejected in enumeration and before any control is applied in a batch. On i686 the buffer ioctls are also served in the forms with a 32-bit `time_t`.
+The core answers what it can without the driver: `VIDIOC_QUERYCAP`'s card, bus, version and capabilities, the one input, the priority of each file, `VIDIOC_G_FMT` from the last format the driver set, and the extended control ioctls and `VIDIOC_QUERYMENU`, which it builds from the driver's `queryctrl`, `g_ctrl` and `s_ctrl`. A numeric control's value is clamped to its range and rounded to its step before the driver sees it. A menu item the device lacks is rejected in enumeration and before any control is applied in a batch. On x86-64 `dispatch_compat` translates the i386 arguments that differ and uses the same capture operations as the native path. Both kernels take i386 buffer requests with either width of `time_t`.
 
 ### The queue
 
@@ -80,7 +80,6 @@ The camera's record is shared by the pump and the V4L2 calls, which touch what t
 
 * The devices are single-planar capture devices. There is no output, overlay, radio or codec device, and no media controller (`/dev/media0`), which libcamera needs.
 * Buffers are `V4L2_MEMORY_MMAP` alone: `V4L2_MEMORY_USERPTR`, the import of a dma-buf as a buffer and `read` are not served.
-* A 32-bit program on the x86-64 kernel is not served; the i686 kernel serves its own programs.
 * The camera driver takes a camera whose interfaces an interface association joins, and streams from its first VideoStreaming interface. It offers no frame-based format, H.264 among them, and serves no still capture, status endpoint, payload clock or extension unit's control.
 * A camera's card name is `UVC Camera (VVVV:PPPP)`, where Linux gives its product string.
 * A bulk camera streams with two transfers in flight, where Linux keeps five.
@@ -89,7 +88,7 @@ The camera's record is shared by the pump and the V4L2 calls, which touch what t
 
 `tests/run host` runs `uvc_hosttest.c` under AddressSanitizer and UndefinedBehaviorSanitizer: the driver over models of the USB core, the V4L2 core and a camera, with the recorded configurations of the Lenovo EasyCamera and of the suites' emulated camera; [`tests/host/Readme.md`](../../../tests/host/Readme.md) lists its rows. The USB side's rows, isochronous transfers and the change of setting among them, are in [`usb/Readme.md`](../usb/Readme.md#tests).
 
-`tests/run dmabuf` runs `v4l2probe` ([`tests/v4l2probe.c`](../../../tests/v4l2probe.c)) on both architectures in a boot with `rach2.vtest=1`: the core's ioctls, 120 frames with no gap, a buffer exported to a DRM card, `VIDIOC_STREAMOFF` and close while streaming, and an unplug with one buffer mapped and another exported.
+`tests/run dmabuf` runs `v4l2probe` ([`tests/v4l2probe.c`](../../../tests/v4l2probe.c)) on both architectures and under the ia32 profile in a boot with `rach2.vtest=1`: the core's ioctls, 120 frames with no gap, a buffer exported to a DRM card, `VIDIOC_STREAMOFF` and close while streaming, and an unplug with one buffer mapped and another exported.
 
 `tests/run camera`, on x86-64 with the GNU root, runs the cases of [`tests/cases/machine.camera.json`](../../../tests/cases/machine.camera.json), which [`camera_scenario.c`](../../../tests/cases/machine/camera_scenario.c) drives and [`camera.py`](../../../tests/graphics/camera.py) checks in the guest as the desktop user:
 

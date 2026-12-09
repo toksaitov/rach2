@@ -1233,7 +1233,6 @@ static int32_t do_querycap(struct v4l2_dev *dev, struct v4l2_capability *cap)
     return 0;
 }
 
-#if !defined(__x86_64__)
 /** The buffer `t` of a program with a 32-bit time_t as the kernel's. */
 static void buf_from32(const struct v4l2_buffer_time32 *t, struct v4l2_buffer *b)
 {
@@ -1269,6 +1268,84 @@ static void buf_to32(const struct v4l2_buffer *b, struct v4l2_buffer_time32 *t)
     t->m.offset = b->m.offset;
     t->length = b->length;
 }
+
+#if defined(__x86_64__)
+/* i386 layouts that differ from the kernel's. The format union starts at
+ * offset 4, the timestamp at 20, and pointers and longs take 4 bytes. */
+struct v4l2_format32 {
+    uint32_t type;
+    union {
+        struct v4l2_pix_format pix;
+        uint8_t raw_data[200];
+    } fmt;
+};
+
+struct v4l2_create_buffers32 {
+    uint32_t index;
+    uint32_t count;
+    uint32_t memory;
+    struct v4l2_format32 format;
+    uint32_t capabilities;
+    uint32_t flags;
+    uint32_t max_num_buffers;
+    uint32_t reserved[5];
+};
+
+struct v4l2_buffer32 {
+    uint32_t index;
+    uint32_t type;
+    uint32_t bytesused;
+    uint32_t flags;
+    uint32_t field;
+    struct v4l2_timeval timestamp;
+    struct v4l2_timecode timecode;
+    uint32_t sequence;
+    uint32_t memory;
+    uint32_t offset;
+    uint32_t length;
+    uint32_t reserved2;
+    int32_t request_fd;
+} __attribute__((packed));
+
+struct v4l2_ext_controls32 {
+    uint32_t which;
+    uint32_t count;
+    uint32_t error_idx;
+    int32_t request_fd;
+    uint32_t reserved[1];
+    uint32_t controls;
+};
+
+#define V4L2_IOWR_SIZE(request, size) \
+    UAPI_IOC(UAPI_IOC_READ | UAPI_IOC_WRITE, 'V', UAPI_IOC_NR(request), (size))
+#define VIDIOC_ENUMINPUT32     V4L2_IOWR_SIZE(VIDIOC_ENUMINPUT, 76)
+#define VIDIOC_G_FMT32         UAPI_IOWR('V', 4, struct v4l2_format32)
+#define VIDIOC_S_FMT32         UAPI_IOWR('V', 5, struct v4l2_format32)
+#define VIDIOC_TRY_FMT32       UAPI_IOWR('V', 64, struct v4l2_format32)
+#define VIDIOC_CREATE_BUFS32   UAPI_IOWR('V', 92, struct v4l2_create_buffers32)
+#define VIDIOC_QUERYBUF32      UAPI_IOWR('V', 9, struct v4l2_buffer32)
+#define VIDIOC_QBUF32          UAPI_IOWR('V', 15, struct v4l2_buffer32)
+#define VIDIOC_DQBUF32         UAPI_IOWR('V', 17, struct v4l2_buffer32)
+#define VIDIOC_G_EXT_CTRLS32   UAPI_IOWR('V', 71, struct v4l2_ext_controls32)
+#define VIDIOC_S_EXT_CTRLS32   UAPI_IOWR('V', 72, struct v4l2_ext_controls32)
+#define VIDIOC_TRY_EXT_CTRLS32 UAPI_IOWR('V', 73, struct v4l2_ext_controls32)
+
+/** Fill the i386 MMAP buffer `b32` from the native result `b`. */
+static void buf_to_compat(const struct v4l2_buffer *b, struct v4l2_buffer32 *b32)
+{
+    k_memset(b32, 0, sizeof(*b32));
+    b32->index = b->index;
+    b32->type = b->type;
+    b32->bytesused = b->bytesused;
+    b32->flags = b->flags;
+    b32->field = b->field;
+    b32->timestamp = b->timestamp;
+    b32->timecode = b->timecode;
+    b32->sequence = b->sequence;
+    b32->memory = b->memory;
+    b32->offset = b->m.offset;
+    b32->length = b->length;
+}
 #endif
 
 /* The kernel's copy of an ioctl's argument. */
@@ -1288,8 +1365,12 @@ union v4l2_arg {
     struct v4l2_requestbuffers req;
     struct v4l2_create_buffers create;
     struct v4l2_buffer buf;
-#if !defined(__x86_64__)
-    struct v4l2_buffer_time32 buf32;
+    struct v4l2_buffer_time32 time32;
+#if defined(__x86_64__)
+    struct v4l2_format32 format32;
+    struct v4l2_create_buffers32 create32;
+    struct v4l2_buffer32 buf32;
+    struct v4l2_ext_controls32 ext32;
 #endif
     struct v4l2_exportbuffer exp;
     int value;
@@ -1335,10 +1416,6 @@ static int32_t dispatch_ctrl(struct v4l2_file *f, uint32_t request, union v4l2_a
 static int32_t dispatch_queue(struct v4l2_file *f, uint32_t request, union v4l2_arg *a,
                               int nonblock)
 {
-#if !defined(__x86_64__)
-    int32_t rc;
-#endif
-
     switch (request) {
     case VIDIOC_REQBUFS:
         return do_reqbufs(f, &a->req);
@@ -1348,24 +1425,23 @@ static int32_t dispatch_queue(struct v4l2_file *f, uint32_t request, union v4l2_
     case VIDIOC_QBUF:
     case VIDIOC_DQBUF:
         return do_buf(f, request, &a->buf, nonblock);
-#if !defined(__x86_64__)
     case VIDIOC_QUERYBUF_TIME32:
     case VIDIOC_QBUF_TIME32:
     case VIDIOC_DQBUF_TIME32: {
         struct v4l2_buffer b;
+        int32_t rc;
 
-        buf_from32(&a->buf32, &b);
+        buf_from32(&a->time32, &b);
         rc = do_buf(f,
                     request == VIDIOC_QUERYBUF_TIME32 ? VIDIOC_QUERYBUF
                     : request == VIDIOC_QBUF_TIME32   ? VIDIOC_QBUF
                                                       : VIDIOC_DQBUF,
                     &b, nonblock);
         if (rc == 0) {
-            buf_to32(&b, &a->buf32);
+            buf_to32(&b, &a->time32);
         }
         return rc;
     }
-#endif
     case VIDIOC_EXPBUF:
         return do_expbuf(f, &a->exp);
     case VIDIOC_STREAMON:
@@ -1482,6 +1558,90 @@ static int32_t dispatch(struct v4l2_file *f, fd_entry_t *e, uint32_t request, un
     }
 }
 
+#if defined(__x86_64__)
+/** Serve an i386 request under the device's lock. Translate the capture
+ * arguments that differ and leave the reply in their i386 layout in `a`.
+ * Extended controls set `copy_error` so that error_idx is returned on error. */
+static int32_t dispatch_compat(struct v4l2_file *f, fd_entry_t *e, uint32_t request,
+                               union v4l2_arg *a, int *copy_error)
+{
+    uint32_t nr = UAPI_IOC_NR(request);
+    int nonblock = (e->ofd->status_flags & OFD_NONBLOCK) != 0;
+    int32_t rc;
+
+    switch (request) {
+    case VIDIOC_ENUMINPUT32:
+        /* The members have the same offsets. Only the tail padding differs. */
+        return dispatch(f, e, VIDIOC_ENUMINPUT, a);
+    case VIDIOC_G_FMT32:
+    case VIDIOC_S_FMT32:
+    case VIDIOC_TRY_FMT32: {
+        struct v4l2_format fmt;
+
+        fmt.type = a->format32.type;
+        fmt.fmt.pix = a->format32.fmt.pix;
+        rc = do_fmt(f, UAPI_IOWR('V', nr, struct v4l2_format), &fmt);
+        if (rc == 0) {
+            k_memcpy(a->format32.fmt.raw_data, fmt.fmt.raw_data, sizeof(fmt.fmt.raw_data));
+        }
+        return rc;
+    }
+    case VIDIOC_CREATE_BUFS32: {
+        struct v4l2_create_buffers c;
+
+        c.count = a->create32.count;
+        c.memory = a->create32.memory;
+        c.format.type = a->create32.format.type;
+        c.format.fmt.pix = a->create32.format.fmt.pix;
+        rc = do_create_bufs(f, &c);
+        if (rc == 0) {
+            a->create32.index = c.index;
+            a->create32.count = c.count;
+            a->create32.capabilities = c.capabilities;
+            a->create32.flags = c.flags;
+            a->create32.max_num_buffers = c.max_num_buffers;
+            k_memset(a->create32.reserved, 0, sizeof(a->create32.reserved));
+        }
+        return rc;
+    }
+    case VIDIOC_QUERYBUF32:
+    case VIDIOC_QBUF32:
+    case VIDIOC_DQBUF32: {
+        struct v4l2_buffer b;
+
+        b.index = a->buf32.index;
+        b.type = a->buf32.type;
+        b.memory = a->buf32.memory;
+        rc = do_buf(f, UAPI_IOWR('V', nr, struct v4l2_buffer), &b, nonblock);
+        if (rc == 0) {
+            buf_to_compat(&b, &a->buf32);
+        }
+        return rc;
+    }
+    case VIDIOC_QUERYBUF_TIME32:
+    case VIDIOC_QBUF_TIME32:
+    case VIDIOC_DQBUF_TIME32:
+        return dispatch_queue(f, request, a, nonblock);
+    case VIDIOC_G_EXT_CTRLS32:
+    case VIDIOC_S_EXT_CTRLS32:
+    case VIDIOC_TRY_EXT_CTRLS32: {
+        struct v4l2_ext_controls controls;
+
+        controls.which = a->ext32.which;
+        controls.count = a->ext32.count;
+        controls.error_idx = a->ext32.error_idx;
+        controls.controls = (struct v4l2_ext_control __user *)(uintptr_t)a->ext32.controls;
+        rc = do_ext_ctrls(f, UAPI_IOWR('V', nr, struct v4l2_ext_controls), &controls);
+        a->ext32.error_idx = controls.error_idx;
+        *copy_error = 1;
+        return rc;
+    }
+    default:
+        return dispatch(f, e, request, a);
+    }
+}
+#endif
+
 /** The ioctls of a video node: the argument copied in, served under the
  * device's lock, and copied out on success. ENODEV once the device has
  * gone. */
@@ -1490,6 +1650,8 @@ static int32_t v4l2_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     struct v4l2_file *f = e->priv;
     union v4l2_arg a;
     uint32_t size = UAPI_IOC_SIZE(request), dir = UAPI_IOC_DIR(request);
+    int copy_error = request == VIDIOC_G_EXT_CTRLS || request == VIDIOC_S_EXT_CTRLS ||
+                     request == VIDIOC_TRY_EXT_CTRLS;
     int32_t rc;
 
     if (!f) {
@@ -1508,13 +1670,20 @@ static int32_t v4l2_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     if (mutex_lock_interruptible(&f->dev->lock) < 0) {
         return -EINTR;
     }
-    rc = dev_gone(f->dev) ? -ENODEV : dispatch(f, e, request, &a);
+    if (dev_gone(f->dev)) {
+        rc = -ENODEV;
+#if defined(__x86_64__)
+    } else if (in_compat_syscall()) {
+        rc = dispatch_compat(f, e, request, &a, &copy_error);
+#endif
+    } else {
+        rc = dispatch(f, e, request, &a);
+    }
     mutex_unlock(&f->dev->lock);
     if (rc >= 0 && (dir & UAPI_IOC_READ) && copy_to_user((void __user *)arg, &a, size)) {
         return -EFAULT;
     }
-    if (rc < 0 && (request == VIDIOC_G_EXT_CTRLS || request == VIDIOC_S_EXT_CTRLS ||
-                   request == VIDIOC_TRY_EXT_CTRLS)) {
+    if (rc < 0 && copy_error) {
         /* error_idx goes back with the error, as Linux's always_copy. */
         (void)copy_to_user((void __user *)arg, &a, size);
     }

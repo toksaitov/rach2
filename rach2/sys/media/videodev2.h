@@ -452,11 +452,9 @@ struct v4l2_buffer {
     } r;
 };
 
-#if !defined(__x86_64__)
 /*
  * The buffer as a program built with a 32-bit time_t lays it out, 68 bytes:
- * Linux's v4l2_buffer_time32, whose ioctls i686 serves beside the 64-bit
- * ones, as Linux does on a 32-bit kernel.
+ * Linux's v4l2_buffer_time32, used by i386 callers on either kernel.
  */
 struct v4l2_buffer_time32 {
     uint32_t index;
@@ -471,8 +469,8 @@ struct v4l2_buffer_time32 {
     uint32_t memory;
     union {
         uint32_t offset;
-        uintptr_t userptr;
-        struct v4l2_plane __user *planes;
+        uint32_t userptr;
+        uint32_t planes;
         int32_t fd;
     } m;
     uint32_t length;
@@ -482,7 +480,6 @@ struct v4l2_buffer_time32 {
         uint32_t reserved;
     } r;
 };
-#endif
 
 #define V4L2_BUF_FLAG_MAPPED              0x00000001u
 #define V4L2_BUF_FLAG_QUEUED              0x00000002u
@@ -540,10 +537,8 @@ struct v4l2_exportbuffer {
 #define VIDIOC_CREATE_BUFS         UAPI_IOWR('V', 92, struct v4l2_create_buffers)
 #define VIDIOC_QUERY_EXT_CTRL      UAPI_IOWR('V', 103, struct v4l2_query_ext_ctrl)
 
-#if !defined(__x86_64__)
 #define VIDIOC_QUERYBUF_TIME32 UAPI_IOWR('V', 9, struct v4l2_buffer_time32)
 #define VIDIOC_QBUF_TIME32     UAPI_IOWR('V', 15, struct v4l2_buffer_time32)
 #define VIDIOC_DQBUF_TIME32    UAPI_IOWR('V', 17, struct v4l2_buffer_time32)
-#endif
 
 #endif
