@@ -10,12 +10,12 @@
 # is updated; the machines' caches keep the files they have. A new build is a
 # new line in place of the old one, with the digest of the file downloaded
 # from the release's repository over HTTPS.
-main linux-lts 6.18.64-r0 98cbbb0e382ff6d0d04816965bf02907939325fad9390b17be29180bf46ce0b1
+main linux-lts 6.18.67-r0 cbfee19153c1665b5aee122d8272789a9190137cda7f0163671a24f30fc83af7
 main musl 1.2.6-r3 e142255d0fa397f14318996bc10378093dcc069dc3dd1b6818c8f28a789c21da
-main libcrypto3 3.5.9-r1 042026082cc9bc7872d1baa81755c50efa70b05f03b5369fdc5f0a1303009720
-main libssl3 3.5.9-r1 18c5778cbe52e1991303f8531970b05d4e6e036ea08349322f7422f42a689dc7
-main busybox-binsh 1.37.0-r31 93f803ae5db6b729c0f66f4afba6e907ccc17d7d5f8b8c3d25bdb4636de2c48a
-main busybox 1.37.0-r31 0e626fa97cf937fda7bba4ed4dde8e2f2dbb5083ac34e02180cec0c4eba9351b
+main libcrypto3 3.5.10-r0 4d83ddbbfb98473a7a203abcef0388a1ded210d9e08d9605cc3efb1f5904c817
+main libssl3 3.5.10-r0 f854b75592662f5cf4057386deda2af70b88cf24c688ab516c45bb08039534a4
+main busybox-binsh 1.37.0-r32 d07c503fd58968b3246c37a03084f053e58aaa81e7317a89983e603e93c30b8b
+main busybox 1.37.0-r32 5aa726009dd00e4b0f07cc78b8ed7310c02dd628e2cc093cd8d2af577538b88b
 main hostapd 2.11-r4 7e29b53d79834a3057caffa47d7083a6d3b7babd77a2229840e47adf9f587eb7
 main libnl3 3.11.0-r0 b8c9b0a045b1615027b58618103f3dabeca69aacb80b527ac7b96ba354aba4a4
 main wpa_supplicant 2.11-r4 6b3dc3546634cebd64570162b6b399582a83d6d00635d7436804e39a7850a0ef
