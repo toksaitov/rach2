@@ -93,14 +93,16 @@ static const char *quoted_after(const char *text, const char *lead, const char *
 
 /**
  * Say whether the console's text has GRUB's `Falling back to` the stub's
- * submenu and, after it, `Booting` the submenu's previous kernel, each
- * title in quotes.
+ * submenu, its title in quotes, and after it the kernel's first record. GRUB
+ * starts the submenu's first entry, the previous kernel, with no line of its
+ * own, and the candidate slot is destroyed, so a kernel that starts is the
+ * fallback slot's.
  */
 static int fell_back_to_stub(const char *text)
 {
     const char *p = quoted_after(text, "Falling back to ", "Advanced options");
 
-    return p != NULL && quoted_after(p, "Booting ", "Rach2 with the previous kernel") != NULL;
+    return p != NULL && strstr(p, "boot: Rach2 Booting") != NULL;
 }
 
 /**

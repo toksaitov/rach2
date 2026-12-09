@@ -39,7 +39,7 @@
         {"assertion_id": "env-cancelled", "checks": "after bootctl cancel, bootctl env next_entry says the key is absent, so cancel removed it and did not leave the empty marker that a trial boot leaves", "source": "scenario"},
         {"assertion_id": "corrupted", "checks": "the candidate kernel's first sector, at the extent bootctl status names, is zeroed through /dev/bootpart", "source": "scenario"},
         {"assertion_id": "staged-entries", "checks": "GRUB's menu on the next boot has both staged entries, stagedone and stagedtwo", "source": "scenario"},
-        {"assertion_id": "fallback-stub", "checks": "GRUB says Falling back to 'Advanced options', the stub's submenu, and after it Booting 'Rach2 with the previous kernel', the submenu's first entry, each with the closing quote", "source": "scenario"},
+        {"assertion_id": "fallback-stub", "checks": "GRUB says Falling back to 'Advanced options', the stub's submenu, with the closing quote, and after it the kernel's first record, boot: Rach2 Booting, which with the candidate slot destroyed is the previous kernel's, the submenu's first entry, which GRUB starts with no line of its own", "source": "scenario"},
         {"assertion_id": "menu-order", "checks": "the titles GRUB draws, each kept once in the order drawn, are the stub's two entries of the top level, the console's and the submenu, in the order their numbers assume and then the two staged ones", "source": "scenario"},
         {"assertion_id": "fallback-not-staged", "checks": "no Falling back to line of that boot names a staged entry", "source": "scenario"},
         {"assertion_id": "slot-found", "checks": "the staged menu's first entry is on the disk's copy, with the slot's 8192 bytes inside the image", "source": "scenario"},
