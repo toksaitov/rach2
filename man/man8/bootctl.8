@@ -287,14 +287,15 @@ On success it reports:
 .Dl bootctl: installed: N sectors of boot loader in the tail at LBA N; the entry sector at LBA N now points there
 .It Cm env Ar KEY Op Ar VALUE
 Read or set
-.Ql saved_entry
+.Ql saved_entry ,
+.Ql next_entry
 or
-.Ql next_entry .
+.Ql rach2_kiosk .
 No other keys are accepted.
 Without
 .Ar VALUE ,
 report the key's value or absence.
-Values may not contain control characters and must be
+Values of the first two may not contain control characters and must be
 .Ql candidate ,
 .Ql fallback ,
 or
@@ -302,6 +303,14 @@ or
 An empty value is refused because an empty
 .Ql next_entry
 is the marker left by a trial boot.
+.Ql rach2_kiosk
+is the name of the kiosk's program, which the menu's kiosk entry shows as
+.Dq Rach2 showing only NAME ;
+the menu defines that entry only while the key is there.
+Its value is printable ASCII with no backslash, of at most 64 bytes, and an
+empty value removes the key.
+.Xr desktopctl 1
+sets it when root sets the kiosk's program.
 .It Cm rootimage Ar SPEC : Ns Ar /PATH
 Boot a root image once: an ext2 file system in the file
 .Ar PATH
@@ -479,6 +488,7 @@ the command also reports
 .Pa /dev/bootpart
 as the machine's own boot partition.
 .Sh SEE ALSO
+.Xr desktopctl 1 ,
 .Xr disk 7 ,
 .Xr recovery 7 ,
 .Xr rach2-install 8

@@ -688,11 +688,18 @@ static int cmd_kernel(const char *path)
     return 0;
 }
 
+/* The environment key that names the kiosk's program for the menu, and the
+ * most bytes its value may have. */
+#define KIOSK_KEY      "rach2_kiosk"
+#define KIOSK_NAME_MAX 64
+
 /* The environment keys this tool will write. grubenv is a fixed 1024-byte block
  * with no checksum that GRUB parses at boot with no recourse if it is
  * malformed, and two of its keys are the whole trial and commit state machine,
- * so this is an allowlist and not a general editor. */
-static const char *const ENV_KEYS[] = {"saved_entry", "next_entry"};
+ * so this is an allowlist and not a general editor. `rach2_kiosk` is the name
+ * of the kiosk's program, which the menu's kiosk entry shows as its title and
+ * without which the entry is not defined; desktopctl(1) writes it. */
+static const char *const ENV_KEYS[] = {"saved_entry", "next_entry", KIOSK_KEY};
 #define ENV_KEY_COUNT ((int)(sizeof(ENV_KEYS) / sizeof(ENV_KEYS[0])))
 
 /* The menu ids `trial` may arm. Every one of these is an entry the stub both
@@ -796,11 +803,39 @@ static int cmd_config(const char *path)
 }
 
 /**
+ * Check a value of `rach2_kiosk`, a menu entry's title; 0 when it may be
+ * written, or 1 having said why not.
+ *
+ * GRUB's block reader takes a backslash for an escape, and its menu draws
+ * ASCII, so the value is printable ASCII with no backslash, of at most
+ * KIOSK_NAME_MAX bytes; GRUB does not parse a variable's value again when it
+ * expands it in the title, so a quote or a `$` in it is only text.
+ */
+static int kiosk_name_ok(const char *value)
+{
+    size_t i;
+
+    for (i = 0; value[i] != '\0'; i++) {
+        if (value[i] < 0x20 || value[i] > 0x7e || value[i] == '\\') {
+            fprintf(stderr, "bootctl: %s takes printable ASCII with no backslash\n", KIOSK_KEY);
+            return 1;
+        }
+    }
+    if (i > KIOSK_NAME_MAX) {
+        fprintf(stderr, "bootctl: %s takes at most %d bytes\n", KIOSK_KEY, KIOSK_NAME_MAX);
+        return 1;
+    }
+    return 0;
+}
+
+/**
  * Read one environment key, or set it to `value` when that is not NULL.
  * Returns 0, or 1 having said why not.
  *
- * A value with a control character fails, since the block is lines of
- * `key=value` and a newline would write a second assignment nobody asked
+ * A value of `rach2_kiosk` must pass `kiosk_name_ok`, and an empty one
+ * removes the key, which takes the kiosk's entry off the menu. Of the other
+ * two keys, a value with a control character fails, since the block is lines
+ * of `key=value` and a newline would write a second assignment nobody asked
  * for. Both keys name a menu entry, so a value must be one `trial` may arm,
  * or the restriction on `trial` would mean nothing. An empty value fails
  * outright: for `next_entry` it is the marker a trial boot leaves and
@@ -815,6 +850,25 @@ static int cmd_env(const char *key, const char *value)
     if (!allowed(ENV_KEYS, ENV_KEY_COUNT, key)) {
         fprintf(stderr, "bootctl: not a key this tool writes: '%s'\n", key);
         return 1;
+    }
+    if (value && strcmp(key, KIOSK_KEY) == 0) {
+        if (kiosk_name_ok(value) != 0 || open_slot() != 0) {
+            return 1;
+        }
+        if (value[0] == '\0') {
+            if (bootslot_env_drop(&bs, key, errbuf, sizeof(errbuf)) != 0) {
+                fprintf(stderr, "bootctl: %s\n", errbuf);
+                return 1;
+            }
+            printf("bootctl: %s: absent\n", key);
+            return 0;
+        }
+        if (bootslot_env_set(&bs, key, value, errbuf, sizeof(errbuf)) != 0) {
+            fprintf(stderr, "bootctl: %s\n", errbuf);
+            return 1;
+        }
+        printf("bootctl: %s: %s\n", key, value);
+        return 0;
     }
     if (value) {
         size_t i;
