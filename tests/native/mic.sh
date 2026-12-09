@@ -27,10 +27,12 @@
 #             significant bit, so digital silence reads -90.309
 #
 # A recording is measured by its bytes: parec's output ends at 11 s of
-# frames, and no clock is read. The unmuted recording is of the room, so it
-# is deleted as soon as it is measured, and on every exit. The script leaves
-# the source's mute as it found it and the session as it found it. The last
-# line is `mic: result: pass` or `fail: why`, and the status 0 on a pass.
+# frames, and no clock is read. The unmuted recording is of the room, so the
+# desktop user alone writes and reads it, mode 0600 in `out`, mode 0700, and
+# it is deleted as soon as it is measured, and on every exit. The script
+# leaves the source's mute as it found it and the session as it found it,
+# and fails when the session is not. The last line is `mic: result: pass`
+# or `fail: why`, and the status 0 on a pass.
 set -eu
 
 [ $# -eq 1 ] || {
@@ -51,11 +53,17 @@ fail()
 # shellcheck disable=SC2329 # the exit trap runs it
 cleanup()
 {
+    status=$?
     rm -f "$out"/*.raw
     if [ -n "$found_mute" ] && [ -n "$session_pid" ]; then
         as_session pactl set-source-mute oss_input "$found_mute" 2> /dev/null || :
     fi
-    session_restore || echo "mic: session: not left as it was found" >&2
+    session_restore && return 0
+    if [ "$status" = 0 ]; then
+        echo "mic: result: fail: the session was not left as it was found"
+        exit 1
+    fi
+    echo "mic: cleanup: the session was not left as it was found" >&2
 }
 
 # shellcheck source=tests/native/xfce.sh
@@ -89,10 +97,12 @@ record()
     overruns=$(capture_field overruns) device=$(capture_field rate)
     [ -n "$after" ] && [ -n "$device" ] || fail "$1: /proc/audio has no capture line"
     [ "$after" -ge "$before" ] || before=0
-    got=$(wc -c < "$out/$1.raw")
+    got=$(as_session wc -c "$out/$1.raw" | awk '{ print $1 }')
     [ "$got" = "$((rate * 4 * 11))" ] || fail "$1: the recording has $got bytes"
-    tail -c "$((rate * 4 * 10))" "$out/$1.raw" > "$out/$1.10s.raw"
-    line=$(python3 "$probe" rms "$out/$1.10s.raw") || fail "$1: the recording was not measured"
+    # shellcheck disable=SC2016 # the inner shell expands them
+    as_session sh -c 'tail -c "$1" "$2" > "$3"' sh "$((rate * 4 * 10))" "$out/$1.raw" "$out/$1.10s.raw" ||
+        fail "$1: the last 10 s were not cut"
+    line=$(as_session python3 "$probe" rms "$out/$1.10s.raw") || fail "$1: the recording was not measured"
     rm -f "$out/$1.raw" "$out/$1.10s.raw"
     level=$(echo "$line" | awk '{ print $5 }')
     echo "mic: $1: $line"

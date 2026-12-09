@@ -42,8 +42,9 @@
 # Both checks write the desktop user's portal-wlr settings,
 # ~/.config/xdg-desktop-portal-wlr/config, with the chooser off, since no
 # person is there to choose the output, and put back the file they found, or
-# remove the one they made, on every exit. They leave the session as they
-# found it. Each row prints `desktops: ROW: ...`; the last line is
+# remove the one they made, on every exit, as the desktop user. They then
+# leave the session as they found it, and fail when either is not put back.
+# Each row prints `desktops: ROW: ...`; the last line is
 # `desktops: result: CHECK: pass` or `fail: why`, and the status 0 on a pass.
 set -eu
 
@@ -57,27 +58,40 @@ fail()
     exit 1
 }
 
-# chooser_restore: put back the portal-wlr settings chooser_set found.
+# chooser_restore: put back the portal-wlr settings chooser_set found, as
+# the desktop user.
 # shellcheck disable=SC2329 # the exit trap runs it
 chooser_restore()
 {
     case $chooser_state in
-        kept) cp -p "$here/chooser.found" "$chooser" ;;
+        kept) as_user cp -p "$out/chooser.found" "$chooser" || return 1 ;;
         absent)
-            rm -f "$chooser"
-            [ "$chooser_dir_made" = 0 ] || rmdir "${chooser%/*}" 2> /dev/null || :
+            as_user rm -f "$chooser" || return 1
+            [ "$chooser_dir_made" = 0 ] || as_user rmdir "${chooser%/*}" 2> /dev/null || :
             ;;
     esac
+    chooser_state=''
 }
 
+# cleanup: end the case's programs, put back the chooser before the session
+# found starts again, so that its portal reads the user's own settings, and
+# turn a pass into a failure when either is not put back.
 # shellcheck disable=SC2329 # the exit trap runs it
 cleanup()
 {
+    status=$?
+    left=''
     [ -z "$client" ] || end_pids "$client" || :
     # shellcheck disable=SC2046 # process ids
     [ -z "$uid" ] || end_pids $(own_portal) || :
-    session_restore || echo "desktops: session: not left as it was found" >&2
-    chooser_restore || echo "desktops: chooser: $chooser was not put back" >&2
+    chooser_restore || left="$chooser was not put back"
+    session_restore || left="${left:+$left; }the session was not left as it was found"
+    [ -n "$left" ] || return 0
+    if [ "$status" = 0 ]; then
+        echo "desktops: result: $check: fail: $left"
+        exit 1
+    fi
+    echo "desktops: cleanup: $left" >&2
 }
 
 # shellcheck source=tests/native/xfce.sh
@@ -92,22 +106,25 @@ trap 'exit 143' TERM
 own_portal() { pgrep -u "$uid" -f 'xdg-desktop-portal-wlr -l TRACE' || :; }
 
 # chooser_set: turn portal-wlr's chooser off in the desktop user's own
-# settings, keeping the file found for chooser_restore.
+# settings, keeping the file found in `out` for chooser_restore. The home is
+# the user's to change, links included, so the user's rights do the work.
 chooser_set()
 {
     home=$(getent passwd "$desk" | cut -d : -f 6)
     [ -d "$home" ] || fail "no home of $desk"
     chooser=$home/.config/xdg-desktop-portal-wlr/config
-    if [ -e "$chooser" ]; then
-        cp -p "$chooser" "$here/chooser.found"
+    if as_user test -e "$chooser"; then
+        as_user cp -p "$chooser" "$out/chooser.found" || fail "$chooser could not be kept"
         chooser_state=kept
+    elif as_user test -L "$chooser"; then
+        fail "$chooser is a link to nothing"
     else
-        [ -d "${chooser%/*}" ] || chooser_dir_made=1
+        as_user test -d "${chooser%/*}" || chooser_dir_made=1
         chooser_state=absent
     fi
-    install -d -o "$desk" -g "$desk" "$home/.config" "${chooser%/*}"
-    printf '[screencast]\nchooser_type=none\n' > "$chooser"
-    chown "$desk:$desk" "$chooser"
+    # shellcheck disable=SC2016 # the inner shell expands it
+    as_user sh -c 'mkdir -p "${1%/*}" && printf "[screencast]\nchooser_type=none\n" > "$1"' sh "$chooser" ||
+        fail "$chooser could not be written"
 }
 
 # build: compile the test client and the consumer into bin, with GCC, since
@@ -291,7 +308,7 @@ echo "desktops: sigusr2: no process of uid $uid; $(new_log "$last" | grep 'conso
 xfce_start || fail "logout: the second session did not start"
 wait_for panel_up || fail "logout: xfce4-panel is not on the session bus"
 wait_for manager_idle || fail "logout: Xfce's session manager did not become idle"
-as_session xfce4-session-logout --logout --fast > "$out/logout.log" 2>&1 ||
+as_session_to "$out/logout.log" xfce4-session-logout --logout --fast ||
     fail "logout: xfce4-session-logout exited $?: $(tail -n 1 "$out/logout.log")"
 wait_for session_idle || fail "logout: the session did not end"
 wait_n 100 user_gone ||

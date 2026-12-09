@@ -9,22 +9,32 @@
 #
 #   desk_init        require root, the desktop account and its supervisor;
 #                    record the session and the choice found; make `out`,
-#                    the desktop user's directory of the workspace
+#                    the desktop user's directory of the workspace, mode
+#                    0700, and set the umask to 077, so that a capture of the
+#                    camera, the screen or the room is the user's alone
 #   xfce_start       end whatever session runs and start Xfce in place of
 #                    the saved choice, until its stop; wait until it serves
 #                    and its xfce4-session runs, whose pid is $session_pid
 #   session_stop     have the supervisor end the session, wait until none
-#                    runs, and end what the case itself left running as the
-#                    desktop user, so that no process of the user is left
+#                    runs, and end the programs in_session started; fail,
+#                    naming them, when other processes of the desktop user
+#                    are left, which it does not signal
 #   end_pids PID...  end the processes with TERM, then with KILL
 #   session_restore  leave the session as desk_init found it: none, or the
-#                    one that ran, started again
+#                    one that ran, started again and serving
+#   as_user          run a command as the desktop user, with its groups, so
+#                    that what it does in the user's home or in `out` it
+#                    does with the user's rights alone
 #   as_session       run a command as a program of the session: the desktop
 #                    user, with xfce4-session's groups and environment, so
 #                    its Wayland socket, session bus and PulseAudio
+#   as_session_to LOG
+#                    as_session, its output in the file LOG, which the user
+#                    opens
 #   in_session LOG   start a command so, in the background, its output in
-#                    the file LOG; $started is then its pid, the command's
-#                    own and not a subshell's, so that end_pids ends it
+#                    the file LOG, which the user opens; $started is then its
+#                    pid, the command's own and not a subshell's, so that
+#                    end_pids ends it, and session_stop ends it as well
 #   press            write key presses to the keyboard's event device, as
 #                    `deskprobe.py keys` reads them
 #   capture FILE     the whole screen as a PNG, by xfce4-screenshooter, which
@@ -49,7 +59,7 @@ linux=${linux:-}
 here=$(pwd)
 probe=$here/deskprobe.py
 out=$here/out
-uid='' kbd='' session_pid='' started=''
+uid='' kbd='' session_pid='' started='' helpers=''
 found_session='' found_choice='' session_touched=0
 
 # wait_n TRIES TEST...: run TEST every 0.1 s until it succeeds, TRIES times
@@ -103,7 +113,9 @@ desk_init()
     chmod a+rx "$here"
     chmod a+r "$probe" "$here/frame.py"
     rm -rf "$out"
-    install -d -o "$desk" -m 0755 "$out"
+    install -d -o "$desk" -m 0700 "$out"
+    # The session's commands inherit it through deskprobe.py.
+    umask 077
     if command -v mixer > /dev/null; then mixer vol 1 > /dev/null || :; fi
     echo "$tag: session: found ${found_session:-none}, choice ${found_choice:--}"
 }
@@ -126,19 +138,29 @@ end_pids()
 
 session_idle() { [ "$(desk_state session)" = none ]; }
 
+# own_helpers: those of the pids in_session started that are still
+# processes of the desktop user.
+own_helpers()
+{
+    for pid in $helpers; do
+        [ "$(awk '$1 == "Uid:" { print $2 }' "/proc/$pid/status" 2> /dev/null)" != "$uid" ] || echo "$pid"
+    done
+}
+
 session_stop()
 {
     if ! session_idle; then
         desktopctl stop > /dev/null || return 1
     fi
     wait_for session_idle || return 1
-    # A program the case started with as_session is no part of the
+    # A program the case started with in_session is no part of the
     # session's process group, so the supervisor's stop leaves it.
-    if ! wait_n 100 user_gone; then
-        # shellcheck disable=SC2046 # process ids
-        end_pids $(pgrep -u "$uid") || :
-    fi
-    user_gone
+    # shellcheck disable=SC2046 # process ids
+    end_pids $(own_helpers) || :
+    helpers=''
+    wait_n 100 user_gone && return 0
+    echo "$tag: session: processes of uid $uid left, not the case's, not signalled: $(pgrep -u "$uid" -l | tr '\n' ' ')" >&2
+    return 1
 }
 
 session_program() { session_pid=$(pgrep -u "$uid" -x xfce4-session | head -n 1) && [ -n "$session_pid" ]; }
@@ -164,25 +186,50 @@ xfce_start()
     wait_for session_program || { echo "$tag: session: no xfce4-session" >&2; return 1; }
 }
 
+# session_restore's status is 1 when the session found is not serving
+# again; processes of the desktop user that session_stop names do not
+# keep it from starting the session found.
 session_restore()
 {
     [ "$session_touched" = 1 ] || return 0
-    session_stop || return 1
+    session_stop || session_idle || return 1
+    session_touched=0
     [ -n "$found_session" ] || return 0
     [ "$found_session" = "$found_choice" ] || desktopctl choose "$found_session" > /dev/null || return 1
-    desktopctl start > /dev/null
+    reply=$(desktopctl start) || { echo "$tag: session: start: $reply" >&2; return 1; }
+    served=$(desktopctl wait "${reply#accepted }") || {
+        echo "$tag: session: generation ${reply#accepted } $served" >&2
+        return 1
+    }
+    case $served in
+        "serving $found_session "*) ;;
+        *) echo "$tag: session: $served, not $found_session" >&2; return 1 ;;
+    esac
 }
 
+as_user() { python3 "$probe" user "$desk" "$@"; }
+
 as_session() { python3 "$probe" run "$session_pid" "$@"; }
+
+# shellcheck disable=SC2016 # the inner shell expands them
+as_session_to()
+{
+    log=$1
+    shift
+    as_session sh -c 'log=$1; shift; exec "$@" > "$log" 2>&1' sh "$log" "$@"
+}
 
 in_session()
 {
     log=$1
     shift
-    # The probe replaces itself with the command, so $! is the command's.
-    python3 "$probe" run "$session_pid" "$@" > "$log" 2>&1 &
+    # The probe and the shell replace themselves with the command, so $!
+    # is the command's.
+    # shellcheck disable=SC2016 # the inner shell expands them
+    python3 "$probe" run "$session_pid" sh -c 'log=$1; shift; exec "$@" > "$log" 2>&1' sh "$log" "$@" &
     # shellcheck disable=SC2034 # the sourcing script reads it
     started=$!
+    helpers="$helpers $started"
 }
 
 # keyboard: set $kbd to the keyboard's event device: the first that udev
@@ -212,7 +259,7 @@ press()
 capture()
 {
     rm -f "$1"
-    as_session xfce4-screenshooter -f -s "$1" > "$out/capture.log" 2>&1 || :
+    as_session_to "$out/capture.log" xfce4-screenshooter -f -s "$1" || :
     [ -s "$1" ] || { cat "$out/capture.log" >&2; return 1; }
 }
 
