@@ -17,8 +17,8 @@ xfce4-whiskermenu-plugin
 xfconf
 xfdesktop4
 # gdk-pixbuf's SVG loader, a Recommends the closure does not follow, for
-# xfdesktop's default backdrop, xfce-shapes.svg, and the SVG icons of the
-# panel and the menu.
+# xfdesktop's default backdrop, xfce-x.svg, and the SVG icons of the panel
+# and the menu.
 librsvg2-common
 # The full-color icons Adwaita moved to the theme AdwaitaLegacy, which
 # Adwaita's index.theme inherits: the Whisker menu's categories Accessories,
