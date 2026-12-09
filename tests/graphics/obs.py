@@ -5,6 +5,12 @@ obs_scenario, and judge the recording on the host.
   obs.py run SESSION
       as root in the guest: the rows of the obs case of SESSION, xfce or
       sway, in their order: session, menu, setup, record, restore
+  obs.py here [WARMUP]
+      as the user of a running Wayland session, in its environment, on a
+      Linux reference such as obs-debian.sh's Debian guest: the rows here,
+      start, setup, record and restore, with OBS started by the probe in
+      place of the menu, and WARMUP seconds (WARMUP_SECONDS) recorded and
+      removed before the recording kept; 0 keeps the session's first
   obs.py judge FILE WIDTH HEIGHT FRAMES STEPS
       on the host: the rows tracks, marks, steps and tone of the recording
       FILE, whose screen was WIDTH by HEIGHT, holding at least FRAMES frames
@@ -38,6 +44,7 @@ import math
 import mmap
 import os
 from pathlib import Path
+import pwd
 import re
 import shutil
 import signal
@@ -254,18 +261,41 @@ def bus_of(pid):
     return address
 
 
+def take_user():
+    """Make the user who runs the probe the desktop user: its uid, name, home
+    and runtime directory, for `here` on a Linux reference, whose session
+    belongs to the user who logged in."""
+    global UID, USER, HOME, RUNTIME, CONFIG, PORTAL, OBSDIR  # pylint: disable=global-statement
+    entry = pwd.getpwuid(os.getuid())
+    UID, USER, HOME = entry.pw_uid, entry.pw_name, Path(entry.pw_dir)
+    RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % UID)
+    CONFIG = HOME / ".config"
+    PORTAL = CONFIG / "xdg-desktop-portal-wlr"
+    OBSDIR = CONFIG / "obs-studio"
+
+
 def session_env(state):
-    """Give the environment a program of the desktop user's session has."""
+    """Give the environment a program of the desktop user's session has: the
+    session's own when the probe runs in it."""
+    if "env" in state:
+        return dict(state["env"])
     return {"HOME": str(HOME), "USER": USER, "LOGNAME": USER, "PATH": "/usr/local/bin:/usr/bin:/bin",
             "XDG_RUNTIME_DIR": str(RUNTIME), "WAYLAND_DISPLAY": state["wayland"],
             "DBUS_SESSION_BUS_ADDRESS": state["bus"], "LANG": "C.UTF-8"}
 
 
+def identity():
+    """Give the keywords of subprocess that run a program as the desktop
+    user: none when the probe is that user, who may not set its groups."""
+    if os.getuid() == UID:
+        return {}
+    return {"user": UID, "group": UID, "extra_groups": os.getgrouplist(USER, UID)}
+
+
 def as_user(argv, state, **kw):
     """Run `argv` as the desktop user in the session's environment and give
     the finished process, its output text."""
-    return subprocess.run(argv, env=session_env(state), user=UID, group=UID,
-                          extra_groups=os.getgrouplist(USER, UID), cwd=str(HOME),
+    return subprocess.run(argv, env=session_env(state), **identity(), cwd=str(HOME),
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, text=True, errors="replace", check=False, **kw)
 
@@ -274,8 +304,7 @@ def user_start(argv, state, log):
     """Start `argv` as the desktop user in the session's environment, in a
     process group of its own, its output into the file `log`."""
     with open(log, "w") as out:
-        return subprocess.Popen(argv, env=session_env(state), user=UID, group=UID,
-                                extra_groups=os.getgrouplist(USER, UID), cwd=str(HOME),
+        return subprocess.Popen(argv, env=session_env(state), **identity(), cwd=str(HOME),
                                 stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
                                 start_new_session=True)
 
@@ -808,8 +837,9 @@ def build_pattern():
 class Run:
     """The rows of one case and what they leave for the next."""
 
-    def __init__(self, name):
+    def __init__(self, name, warmup=WARMUP_SECONDS):
         self.name = name
+        self.warmup = warmup
         self.home = Home()
         self.state = None
         self.size = None
@@ -818,10 +848,9 @@ class Run:
         self.pattern = None
         self.client = None
 
-    def row_session(self):
-        """Keep the home's configuration aside, write the case's, build the
-        pattern client, start the session through the supervisor and read
-        its output's size."""
+    def prepare(self):
+        """Keep the home's configuration aside, write the case's, make the
+        recordings' directory empty and build the pattern client."""
         self.home.keep()
         write_config()
         if RECORDINGS.exists():
@@ -829,6 +858,11 @@ class Run:
         RECORDINGS.mkdir(mode=0o755)
         os.chown(RECORDINGS, UID, UID)
         self.pattern = build_pattern()
+
+    def row_session(self):
+        """Prepare the home and the client, start the session through the
+        supervisor and read its output's size."""
+        self.prepare()
         gen = session_start(self.name)
         serving = re.search(r"^serving (\S+) (\d+)$", desktopctl("wait", gen), re.M)
         if not serving or serving.group(1) != self.name:
@@ -838,6 +872,24 @@ class Run:
         self.size = output_size(self.state["wayland"])
         return "%s generation %s, compositor %d on %s, output %dx%d" % (
             self.name, gen, pid, self.state["wayland"], self.size[0], self.size[1])
+
+    def row_here(self):
+        """Prepare the home and the client in the session the probe runs in,
+        whose environment names its Wayland socket and bus, and read its
+        output's size."""
+        self.prepare()
+        self.state = {"wayland": os.environ["WAYLAND_DISPLAY"],
+                      "bus": os.environ["DBUS_SESSION_BUS_ADDRESS"], "env": dict(os.environ)}
+        self.size = output_size(self.state["wayland"])
+        return "%s's session on %s, output %dx%d" % (USER, self.state["wayland"], self.size[0],
+                                                     self.size[1])
+
+    def row_start(self):
+        """Start OBS in the session, as its menu's entry does, and wait for
+        its window."""
+        self.obs = user_start(["obs"], self.state, WORK / "obs.out").pid
+        app_id, title = toplevel(self.state["wayland"], self.obs)
+        return "OBS pid %d, toplevel %s \"%s\"" % (self.obs, app_id, title)
 
     def settle(self):
         """Capture the output until SETTLE_CAPTURES captures in a row, each
@@ -957,8 +1009,8 @@ class Run:
                "Desktop Audio on %s" % (VERSION, width, height, FPS, kind, got[0], got[1], monitor)
 
     def row_record(self):
-        """Draw the pattern with its marks full screen, record WARMUP_SECONDS
-        and remove the file, record SECONDS with the tone played into the
+        """Draw the pattern with its marks full screen, record the warm-up's
+        seconds, if any, and remove the file, record SECONDS with the tone played into the
         default sink, and keep the file as RECORDING."""
         ws = self.ws
         log = WORK / "pattern.log"
@@ -980,10 +1032,11 @@ class Run:
                 raise Failed("%s: status %d: %s" % (" ".join(line), run.returncode, run.stdout.strip()))
         wav = WORK / "tone.wav"
         tone(wav)
-        self.start_recording()
-        path = self.stop_recording(WARMUP_SECONDS)[0]
-        if path and Path(path).is_file():
-            Path(path).unlink()
+        if self.warmup > 0:
+            self.start_recording()
+            path = self.stop_recording(self.warmup)[0]
+            if path and Path(path).is_file():
+                Path(path).unlink()
         before = ws.request("GetStats")
         self.start_recording()
         player = user_start(["paplay", "--device=" + sink, str(wav)], self.state, WORK / "paplay.log")
@@ -1078,15 +1131,15 @@ def row(name, function):
     return held
 
 
-def cmd_run(name):
-    """Run the guest's rows of the case of session `name`."""
+def rows(run, labels):
+    """Run the rows `labels` of `run`, each once the rows before it held, and
+    then restore; give the exit status."""
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(signum, interrupt)
     WORK.mkdir(mode=0o755, exist_ok=True)
-    run = Run(name)
     ok = True
     try:
-        for label in ("session", "menu", "setup", "record"):
+        for label in labels:
             if ok:
                 ok = row(label, getattr(run, "row_" + label))
             else:
@@ -1095,6 +1148,18 @@ def cmd_run(name):
     finally:
         ok = row("restore", run.row_restore) and ok
     return 0 if ok else 1
+
+
+def cmd_run(name):
+    """Run the guest's rows of the case of session `name`."""
+    return rows(Run(name), ("session", "menu", "setup", "record"))
+
+
+def cmd_here(warmup):
+    """Run the rows of the case in the session the probe runs in, with a
+    warm-up of `warmup` seconds."""
+    take_user()
+    return rows(Run("here", warmup), ("here", "start", "setup", "record"))
 
 
 # ---------------------------------------------------------------------------
@@ -1276,9 +1341,12 @@ def main():
     """Run the subcommand the arguments name."""
     if len(sys.argv) == 3 and sys.argv[1] == "run":
         return cmd_run(sys.argv[2])
+    if len(sys.argv) in (2, 3) and sys.argv[1] == "here":
+        return cmd_here(int(sys.argv[2]) if len(sys.argv) == 3 else WARMUP_SECONDS)
     if len(sys.argv) == 7 and sys.argv[1] == "judge":
         return cmd_judge(*sys.argv[2:])
-    sys.exit("usage: obs.py run SESSION | obs.py judge FILE WIDTH HEIGHT FRAMES STEPS")
+    sys.exit("usage: obs.py run SESSION | obs.py here [WARMUP] | "
+             "obs.py judge FILE WIDTH HEIGHT FRAMES STEPS")
 
 
 if __name__ == "__main__":
