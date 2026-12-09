@@ -47,7 +47,7 @@ PROJECT = "PVT_rach2"
 OWNER = "toksaitov"
 BOARD = 6
 FIELD = "PVTSSF_status"
-STATUSES = ("Backlog", "Ready", "In progress", "Done")
+STATUSES = ("Backlog", "Ready", "Waiting", "In progress", "Done")
 CLOSING = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?) #([0-9]+)\b", re.I)
 
 
@@ -150,6 +150,11 @@ def graphql(board, flags):
         issue = find(board, fields(flags)["n"])
         return {"data": {"repository": {"issue": {"projectItems": {"nodes": [
             {"id": item_id(issue), "project": {"id": PROJECT}}]}}}}}
+    if "issue(number: $n)" in query and "issueDependenciesSummary" in query:
+        issue = node(board, find(board, fields(flags)["n"]))
+        return {"data": {"repository": {"issue": {
+            "labels": issue["labels"],
+            "issueDependenciesSummary": issue["issueDependenciesSummary"]}}}}
     raise Unexpected("a GraphQL query board.sh's next, take, mine and release do not make")
 
 
