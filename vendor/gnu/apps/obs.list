@@ -7,3 +7,7 @@ obs-plugins=30.2.3+dfsg-3 amd64
 # Qt's SVG image format and icon engine, which libqt6gui6 only recommends:
 # OBS's themes draw their checkboxes and icons from SVG images.
 qt6-svg-plugins=6.8.2-3 amd64
+# Qt's GTK 3 platform theme, another of libqt6gui6's recommends: Qt asks
+# for it first where XDG_CURRENT_DESKTOP names a GTK desktop, XFCE among
+# them, which the Xfce session sets, and takes GTK's file dialogs from it.
+qt6-gtk-platformtheme=6.8.2+dfsg-9+deb13u2 amd64
