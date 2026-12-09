@@ -66,9 +66,9 @@ A native GCC with binutils and GDB, GNU Make, CMake, Python, Perl, Git, Vim and 
 
 ### Desktop and browsers
 
-The desktop is the Weston compositor on the kernel's own DRM drivers, with Mesa, Xwayland, Firefox and Chromium, all Debian's own builds. On the laptop both browsers draw WebGL on the Intel GPU, and video plays.
+The desktop is Xfce 4.20 on the labwc compositor, with its panel, menu, file manager and terminal, on the kernel's own DRM drivers with Mesa and Xwayland, all Debian's own builds. [desktopctl](man/man1/desktopctl.1) switches at once to Sway or to the Weston kiosk, which shows one program on the whole screen, and keeps the choice across a boot ([the desktops](vendor/gnu/desktops/Readme.md)). Firefox and Chromium run in each; on the laptop both draw WebGL on the Intel GPU, and video plays. [The apps layer](vendor/gnu/apps/Readme.md) adds Zoom, whose meetings use the camera, the microphone and screen sharing, and OBS Studio, which records the screen with H.264 encoded on the laptop's GPU.
 
-![The Weston desktop with Firefox showing a Wikipedia article](.github/media/desktop.png)
+![Firefox showing a Wikipedia article in the Weston kiosk session](.github/media/desktop.png)
 
 ### Coding agents
 
