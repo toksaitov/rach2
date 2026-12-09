@@ -456,6 +456,8 @@ def screen_rows(socket_name):
         def on_frame(opcode, body):
             if opcode == 0:  # buffer: format, width, height, stride
                 shape.append(struct.unpack_from("=IIII", body))
+            elif opcode == 1:  # flags: 1 for rows from the bottom up
+                state["flags"] = struct.unpack_from("=I", body)[0]
             elif opcode == 2:
                 state["ready"] = True
             elif opcode == 3:
@@ -484,7 +486,8 @@ def screen_rows(socket_name):
                     raise Failed("the compositor failed to copy the output")
                 wl.dispatch()
             with mmap.mmap(fd, size, prot=mmap.PROT_READ) as pixels:
-                corner = (height - 1) * stride + (width - 1) * 4
+                bottom = 0 if state.get("flags", 0) & 1 else height - 1
+                corner = bottom * stride + (width - 1) * 4
                 return ([hashlib.blake2b(pixels[y * stride:(y + 1) * stride],
                                          digest_size=8).digest() for y in range(height)],
                         pixels[corner:corner + 3] == b"\0\0\0")
