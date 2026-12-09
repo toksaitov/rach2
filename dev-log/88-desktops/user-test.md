@@ -382,3 +382,23 @@ The card: #5984, Crysis's first start in an account showing nothing while Proton
 Notes, not faults: the recording shows OBS's source dragged within the canvas, since the test's drags meant for the Stats window landed on OBS's preview; OBS's Stats and Thunar report 1.7 GiB free in the trial root's home, a root image made with little room; Zoom's screen sharing chooser was not reached, since the public test meeting refuses Share and the test has no account's meeting, and the chooser is the portal's, the one OBS showed. The data partition has carried one orphan inode and one lost block, kept for e2fsck, since at least the 04:51 boot of 90-4; the counts did not change in this round.
 
 Pictures: `build/user-test/2/lenovo/` in the m2 loop's clone on MAC, with the recording `u11-recording.mkv`; none shows the camera.
+
+### Round 3, the Lenovo (#5956)
+
+On 9 December, from 09:05 to 09:27 (UTC+6), in one trial boot of the candidate slot's kernel built at `1f11b43b1d` (its sources are unchanged at the head, and its SHA-256 is rounds 1 and 2's) with the root built at the branch's head `47f81443b7`, on the data partition that #5985 had repaired, without `rach2.desktop=console`, so Xfce started by itself on a new account. It did again what failed in round 2, U7's Crysis on a first start, and the later fixes: Sway's chooser (#5982), python3's certificates (#5980), and a short look that OBS, IBus Preferences and Xfce still open; and, for #5986, Zoom's camera preview. Keys, pointer and pictures as in round 1; the volume stayed at `mixer vol 1` and the backlight at 1.
+
+| Check | Result | Cards | Measured |
+|---|---|---|---|
+| U7 | pass | | the menu's Crysis entry on the owner's copy as it is, with no prefix in the account: the "Preparing Crysis" window 2.6 s after Enter (the figure includes the measuring loop's own polls), closed with the prefix about 35 s later; the main menu about 53 s after Enter, Crysis's window following `Crysis.exe` by under 16 s with nothing on the screen in between; a new game on Normal, its films and the level's load in about 3 minutes with a progress bar, the opening scene, then the beach played by keyboard at 27.4 frames a second (24 to 30) by the game's own counter (DX9, medium spec), with sound; Back to Menu and Quit back to an intact desktop with no process left |
+| #5982 | pass | | Sway, OBS, a new Screen Capture (PipeWire) source confirmed by Enter with the pointer still: slurp's white veil over the whole screen at once; blue with its border at the first motion; a click picked the output and the source's preview showed the screen |
+| #5980 | pass | | as `desktop`, Debian's python3 3.13.5 with OpenSSL 3.5.7 opened `https://zoom.us/test`: status 200, 526519 bytes; the same typed in Xfce's terminal |
+| OBS | pass | | 4.0 s to its window and first-run wizard, radio buttons drawn; cancelled and exited, no process left |
+| #5975 | pass | | IBus Preferences 1.9 s to IBus's prompt to start its daemon, then its note and the Preferences window with its four tabs and checkboxes, as in round 2 |
+| Xfce | pass | | Thunar, Mousepad and the terminal opened and closed; `desktopctl switch` to Sway and back to Xfce |
+| #5986 | pass | | Zoom Workplace's Settings, Video & effects, without an account: the preview shows the EasyCamera's picture, "UVC Camera (0bda:579a)", which differs between two pictures 6 s apart, not a grey tile; the camera was on from 09:27:00 to 09:27:25 and released when Zoom quit |
+
+No card. The round found no fault.
+
+Notes, not faults: IBus's notification for Wayland stays on the screen until clicked, as upstream's does; OBS's Mic/Aux meter moves with the room from OBS's start, its default capture of the microphone.
+
+Pictures: 46 PNGs, `build/user-test/3/lenovo/` in the m1 loop's clone on MAC. `u9-video-a` and `u9-video-b` show the camera's view and stay there.
