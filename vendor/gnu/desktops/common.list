@@ -4,11 +4,13 @@ pipewire
 wireplumber
 xdg-desktop-portal
 # Python's GObject bindings and the introspection data of GLib and GStreamer,
-# which the session's scripts and the tests' clients read, GStreamer's
-# PipeWire elements, and the V4L2 tools.
+# which the session's scripts and the tests' clients read, and of GTK 3, by
+# which crysis.sh shows its errors to the menu, GStreamer's PipeWire elements,
+# and the V4L2 tools.
 python3-gi
 gir1.2-glib-2.0
 gir1.2-gstreamer-1.0
+gir1.2-gtk-3.0
 gstreamer1.0-pipewire
 v4l-utils
 # The video player, mpv, whose desktop entry claims the video and sound types,
