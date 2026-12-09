@@ -44,6 +44,9 @@ STEADY = 10
 SWITCH_OUT = Path("/tmp/sw.out")
 # The image's default desktop, which the kiosk's help names as its way out.
 DEFAULT = Path("/usr/share/rach2/desktop-default")
+# The Whisker menu's panel module, which xfce4-panel loads into its own
+# process, or into a wrapper's when the plugin runs external.
+WHISKER = "libwhiskermenu.so"
 
 
 def say(text):
@@ -113,6 +116,18 @@ def newest(name):
     """Give the newest process of uid 1001 whose program is `name`, or None."""
     found = [p for p in desktop_procs() if name in (p["argv0"], p["comm"])]
     return max(found, key=lambda p: p["pid"]) if found else None
+
+
+def mapping(name):
+    """Give a process of uid 1001 that maps a file named `name`, or None."""
+    for p in desktop_procs():
+        try:
+            maps = Path("/proc/%d/maps" % p["pid"]).read_text()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        if any(line.endswith("/" + name) for line in maps.splitlines()):
+            return p
+    return None
 
 
 def wait_none(what):
@@ -558,6 +573,29 @@ def cmd_draw():
     say("desktops: ready: draw")
     client.wait()
     fail("the colour client ended with status %d before the screen dump" % client.returncode)
+
+
+def cmd_menukey():
+    """Wait until the session's menu can take its key. Xfce's key runs
+    xfce4-popup-whiskermenu, whose call to the panel over the session bus
+    shows nothing until the panel owns org.xfce.Panel and has loaded the
+    Whisker menu's module; the wait for the session manager's idle state
+    also lets the clients it starts draw before the scenario settles the
+    screen. Sway binds its menu itself, from its start."""
+    state = load()
+    if state["name"] != "xfce":
+        say("desktops: result: menukey: %s binds its menu itself" % state["name"])
+        return
+    owned(state, "org.xfce.SessionManager")
+    idle(state)
+    owned(state, "org.xfce.Panel")
+    say("desktops: waiting: %s in a process of uid 1001" % WHISKER)
+    found = mapping(WHISKER)
+    while found is None:
+        time.sleep(0.5)
+        found = mapping(WHISKER)
+    say("desktops: result: menukey: xfce: the session manager idle, the panel on the session bus, "
+        "%s in %s %d" % (WHISKER, found["argv0"] or found["comm"], found["pid"]))
 
 
 def cmd_menu(app_id):
@@ -1096,6 +1134,7 @@ def cmd_default():
 
 COMMANDS = {
     "session": cmd_session, "colour": cmd_colour, "draw": cmd_draw,
+    "menukey": cmd_menukey,
     "menu": cmd_menu, "nomenu": cmd_nomenu, "help": cmd_help, "leave": cmd_leave,
     "screencast": cmd_screencast,
     "noscreencast": cmd_noscreencast, "bus": cmd_bus, "end": cmd_end, "logout": cmd_logout,
