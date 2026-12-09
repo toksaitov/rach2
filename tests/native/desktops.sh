@@ -26,7 +26,8 @@
 #                         than the last, each buffer's type printed
 #               bus       the id of the bus that foot's environment names is
 #                         the one PipeWire, WirePlumber and the portal have,
-#                         and the portal holds a connection to it
+#                         and each of them holds a connection to it, by the
+#                         peer pids the bus gives
 #               sigusr2   SIGUSR2 to the supervisor ends the session, no
 #                         process of uid 1001 is left and the kernel's log
 #                         has the console's return
@@ -281,17 +282,17 @@ python3 "$probe" run "$foot" python3 "$probe" bus session > bus.out 2>&1 || {
 }
 menu_id=$(awk '$1 == "id" { print $2 }' bus.out)
 [ -n "$menu_id" ] || fail "bus: the session bus gave no id"
-portal_held=0
 for name in pipewire wireplumber xdg-desktop-portal; do
-    pid=$(pgrep -u "$uid" -f "(^|/)$name( |\$)" | head -n 1) || pid=''
+    pids=$(pgrep -u "$uid" -f "(^|/)$name( |\$)" | tr '\n' ' ') || pids=''
+    pid=${pids%% *}
     [ -n "$pid" ] || fail "bus: no $name of uid $uid"
     id=$(bus_id "$pid")
-    held=$(awk -v p="$pid" '$1 == "conn" && $3 == p { n++ } END { print n + 0 }' bus.out)
-    echo "desktops: bus: $name pid $pid: id ${id:-none}, $held connections"
+    # The bus's peer pids: a connection of any process of the program.
+    held=$(awk -v p=" $pids" '$1 == "conn" && index(p, " " $3 " ") { n++ } END { print n + 0 }' bus.out)
+    echo "desktops: bus: $name pid $pids: id ${id:-none}, $held connections"
     [ "$id" = "$menu_id" ] || fail "bus: $name has the bus ${id:-none}, and foot $menu_id"
-    [ "$name" != xdg-desktop-portal ] || portal_held=$held
+    [ "$held" -gt 0 ] || fail "bus: $name holds no connection to the bus foot has"
 done
-[ "$portal_held" -gt 0 ] || fail "bus: the portal holds no connection to the bus foot has"
 echo "desktops: bus: id $menu_id"
 
 # sigusr2

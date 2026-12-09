@@ -717,12 +717,27 @@ def bus_call(state, address, method, *args):
     return run.stdout.split()[-1]
 
 
+def bus_peers(state, address):
+    """Give the process of each connection on the bus at `address`, as the
+    bus driver names it to the desktop user, as a list of pids."""
+    send = "dbus-send --bus=%s --print-reply=literal --dest=org.freedesktop.DBus " \
+           "/org/freedesktop/DBus org.freedesktop.DBus." % shlex.quote(address)
+    line = 'for n in $(%sListNames); do case $n in :*) ' \
+           'echo "$n $(%sGetConnectionUnixProcessID string:$n 2> /dev/null)";; esac; done' % (send, send)
+    run = subprocess.run(desktop(line, state), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if run.returncode != 0:
+        fail("the connections of %s: %s" % (address, run.stdout.strip()))
+    return [int(f[-1]) for f in (row.split() for row in run.stdout.splitlines())
+            if len(f) > 1 and f[-1].isdigit()]
+
+
 def cmd_bus():
     """Check that the session's programs share one session bus: the id a
     probe gets from the bus that a program started from the menu (or the
     compositor, in a desktop without one) has equals the id on the buses
-    PipeWire, WirePlumber and the portal have, the portal's name on that
-    bus is held by the portal's process, and one session bus runs."""
+    PipeWire, WirePlumber and the portal have, each of them holds a
+    connection to that bus by the peer pids the bus gives, the portal's
+    name on it is held by the portal's process, and one session bus runs."""
     state = load()
     # The bus starts the portal on its first call, as the ScreenCast step's
     # would, so that this step does not depend on that one.
@@ -731,6 +746,7 @@ def cmd_bus():
     address = environ(started).get("DBUS_SESSION_BUS_ADDRESS") or state["bus"]
     want = bus_call(state, address, "GetId")
     say("desktops: bus: %s from pid %d (%s)" % (want, started, " < ".join(ancestry(started)[:3])))
+    peers = bus_peers(state, address)
     for name in ("pipewire", "wireplumber", "xdg-desktop-portal"):
         found = newest(name)
         if found is None:
@@ -740,9 +756,13 @@ def cmd_bus():
         if not theirs:
             fail("%s (%d) has no session bus address" % (name, found["pid"]))
         got = bus_call(state, theirs, "GetId")
-        say("desktops: bus: %s from %s (%d)" % (got, name, found["pid"]))
+        mine = {p["pid"] for p in desktop_procs() if name in (p["argv0"], p["comm"])}
+        held = sum(1 for pid in peers if pid in mine)
+        say("desktops: bus: %s from %s (%d), %d connections" % (got, name, found["pid"], held))
         if got != want:
             fail("%s is on bus %s, not %s" % (name, got, want))
+        if held == 0:
+            fail("%s holds no connection to bus %s" % (name, want))
     owner = int(bus_call(state, address, "GetConnectionUnixProcessID", "string:org.freedesktop.portal.Desktop"))
     portal = newest("xdg-desktop-portal")
     if owner != portal["pid"]:
