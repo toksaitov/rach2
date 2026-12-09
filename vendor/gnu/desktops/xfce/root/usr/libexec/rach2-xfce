@@ -5,6 +5,13 @@ set -eu
 if [ "${1:-}" = --session ]; then
     # Labwc starts its primary client before running autostart.
     dbus-update-activation-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP
+    # The panel loads every plugin in its own process, one at a time, and
+    # the PulseAudio plugin's load waits for an answer from the notification
+    # server, which D-Bus starts on the first call; start it now, beside the
+    # session, so that the panel and its menu do not wait for xfce4-notifyd.
+    (dbus-send --session --print-reply --dest=org.freedesktop.DBus \
+        /org/freedesktop/DBus org.freedesktop.DBus.StartServiceByName \
+        string:org.freedesktop.Notifications uint32:0 > /dev/null 2>&1 &)
     exec xfce4-session
 fi
 
