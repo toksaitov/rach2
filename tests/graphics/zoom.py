@@ -79,13 +79,18 @@ CAMERA = "/dev/video0"
 
 # In Zoom 7.2.5's device test: the grey of a dialog's frame, of its level
 # bar's empty track, and the widest its Yes button is in pixels; Next test's
-# is 98.
+# is 98. The track is 6 rows tall, and BAR_ROWS is the fewest rows of it the
+# probe takes for a bar: the shadow of a notice of Zoom's over the dialog
+# crosses the track's grey in a single row.
 FRAME = (170, 170, 170)
 TRACK = (238, 238, 238)
 YES_WIDTH = 80
+BAR_ROWS = 3
 
 # The widest a dialog's title is, from the dialog's left edge, in the
-# speaker's question; the microphone's is 413.
+# camera's question, whose title is 224 pixels wide, and in the speaker's,
+# 259; the microphone's is 413.
+CAMERA_TITLE = 240
 MIC_TITLE = 360
 
 # The voice the level row plays, the sink's monitor, which carries the
@@ -1052,11 +1057,14 @@ class Dialog:
 
     The dialog is a window of its own with a frame of FRAME's grey, and
     one blue button. Where the button is tells the dialogs apart: under
-    the middle in the one that starts the video, at the bottom right in the
-    questions and in the notes that a device's test has ended, at the bottom
-    in the middle in the summary. A question's button, Yes, is narrower than
-    a note's, Next test. A question about the speaker or the microphone has
-    a level bar, and the microphone's title is the longer.
+    the middle in the one that starts the video, whose title rows are
+    empty, at the bottom right in the questions and in the notes that a
+    device's test has ended, at the bottom in the middle in the summary. A
+    question's button, Yes, is narrower than a note's, Next test. The
+    length of a question's title tells the camera's, the speaker's and the
+    microphone's apart, and those about the speaker and the microphone have
+    a level bar. A capture whose parts disagree, a question not yet drawn
+    whole or one under a notice of Zoom's, is named "other".
     """
 
     def __init__(self, image):
@@ -1107,26 +1115,33 @@ class Dialog:
         dark = [x for y in range(top + 55, top + 85) for x in range(self.left + 1, self.right)
                 if max(image.row(y)[x * 3:x * 3 + 3]) < 100]
         self.title = (max(dark) - self.left) if dark else 0
-        # The level bar: a row of 300 pixels or more of its track or its
-        # blue, however full it is.
+        # The level bar: BAR_ROWS rows in a row, each of 300 pixels or more
+        # of its track or its blue, however full it is; its first row.
         self.bar = None
+        rows = []
         for y in range(top + 190, min(top + 240, bottom)):
             row = image.row(y)
             xs = [x for x in range(self.left + 1, self.right)
                   if row[x * 3:x * 3 + 3] == bytes(TRACK) or blue(tuple(row[x * 3:x * 3 + 3]))]
-            if len(xs) >= 300:
-                self.bar = (y, xs[0], xs[-1])
+            rows = rows + [(y, xs[0], xs[-1])] if len(xs) >= 300 else []
+            if len(rows) == BAR_ROWS:
+                self.bar = rows[0]
                 break
 
     def name(self):
-        """Name the dialog by what tells it apart."""
-        if self.kind == "yes":
-            if self.width > YES_WIDTH:
-                return "next"
-            if self.bar is None:
-                return "camera"
-            return "microphone" if self.title > MIC_TITLE else "speaker"
-        return self.kind
+        """Name the dialog by what tells it apart, or "other" when its
+        parts disagree."""
+        if self.kind == "video":
+            return "video" if self.title == 0 else "other"
+        if self.kind != "yes":
+            return self.kind
+        if self.width > YES_WIDTH:
+            return "next"
+        if self.title <= CAMERA_TITLE:
+            return "camera" if self.bar is None else "other"
+        if self.bar is None:
+            return "other"
+        return "microphone" if self.title > MIC_TITLE else "speaker"
 
     def band(self):
         """Give the bytes of the dialog's rows above its level bar, which
@@ -1154,10 +1169,13 @@ class Meeting(Case):
         self.answered = []
 
     def dialogs(self, last=None):
-        """Wait for Zoom's next dialog, one whose rows differ from those of
-        `last`, drawn: the same in two captures in a row. Zoom redraws
-        nothing for some seconds after an answer while it opens the next
-        device, so the wait is for the screen, not for a time."""
+        """Wait for Zoom's next dialog, one of another name than `last`,
+        drawn: the same in two captures in a row. Zoom redraws nothing for
+        some seconds after an answer while it opens the next device, takes
+        seconds more to take a click when the guest runs slowly, and may
+        cover the dialog with a notice of its own for a while; so the wait
+        is for the screen, not for a time, and a capture that names no
+        dialog, or names `last` again, is waited out."""
         before = None
         while True:
             self.alive()
@@ -1167,7 +1185,8 @@ class Meeting(Case):
             except Failed:
                 before = None
                 continue
-            if last is not None and now.band() == last.band():
+            if now.name() == "other" or (last is not None and now.name() == last.name()):
+                before = None
                 continue
             if before is not None and now.band() == before.band() and \
                     now.name() == before.name():
@@ -1256,15 +1275,24 @@ class Meeting(Case):
 
     def selfview(self):
         """Zoom's video test shows the camera's frames, changing, beside
-        the question whether one sees oneself."""
+        the question whether one sees oneself.
+
+        The test opens on Start video, unless Zoom's video has started by
+        itself by the time the test shows, as it has when the guest runs
+        slowly; then it opens on the camera's question."""
         if self.zoom.main() is None:
             raise Failed("Zoom is not in the meeting")
         start = self.dialogs()
-        if start.name() != "video":
-            raise Failed("Zoom's first dialog is %s, not the one that starts the video" %
-                         start.name())
-        self.answer(start)
-        asked = self.dialogs(start)
+        if start.name() == "video":
+            self.answer(start)
+            asked = self.dialogs(start)
+            how = "Start video clicked"
+        elif start.name() == "camera":
+            asked = start
+            how = "the video started by Zoom itself"
+        else:
+            raise Failed("Zoom's first dialog is %s, neither the one that starts the video nor "
+                         "the camera's question" % start.name())
         if asked.name() != "camera":
             raise Failed("after the video started Zoom asked %s, not about the camera" %
                          asked.name())
@@ -1272,10 +1300,16 @@ class Meeting(Case):
         if not holders:
             raise Failed("no process of Zoom's holds %s open" % CAMERA)
         # The meeting's video fills the window around the dialog; its
-        # strip to the dialog's left shows the self-view.
+        # strip to the dialog's left shows the self-view, which stays black
+        # while Zoom still lays the window out.
         area = (max(asked.left - 330, 0), asked.top, asked.left - 10, asked.bottom)
         pixels = (area[2] - area[0] + 1) * (area[3] - area[1] + 1)
-        frames = [asked.image]
+        shown = asked.image
+        while shown.colours(area) < 16:
+            self.alive()
+            pause(0.5)
+            shown = self.desk.capture()
+        frames = [shown]
         for _ in range(2):
             pause(1.0)
             frames.append(self.desk.capture())
@@ -1287,9 +1321,9 @@ class Meeting(Case):
                          "captures a second apart and hold %d colours" %
                          ((pixels,) + area[:2] + (moved, colours)))
         self.answer(asked)
-        return ("pids %s hold %s; the self-view's %d pixels at %d,%d changed by %d and %d "
+        return ("%s; pids %s hold %s; the self-view's %d pixels at %d,%d changed by %d and %d "
                 "in two seconds and hold %d colours" %
-                ((holders, CAMERA, pixels) + area[:2] + tuple(moved) + (colours,)))
+                ((how, holders, CAMERA, pixels) + area[:2] + tuple(moved) + (colours,)))
 
     def level(self):
         """A voice played into the microphone, which the audio loopback

@@ -260,13 +260,13 @@
       "timing": [
         {
           "kind": "injected_delay",
-          "where": "tests/graphics/zoom.py:821",
+          "where": "tests/graphics/zoom.py:852",
           "assumes": "Zoom is left alone for five minutes after its window maps, as the stimulus; the probe judges only that Zoom's client and window are still there and that the click then opens its settings, never elapsed time",
           "uncertainty_us": null
         },
         {
           "kind": "injected_delay",
-          "where": "tests/graphics/zoom.py:874",
+          "where": "tests/graphics/zoom.py:905",
           "assumes": "the camera's preview shows a new frame within a second; the probe judges that each two of three captures a second apart differ, never elapsed time",
           "uncertainty_us": null
         }
@@ -341,7 +341,7 @@
           "step_id": "selfview",
           "stage": "execute",
           "machine": "zoom",
-          "does": "click Start video in Zoom's device test, and capture the self-view three times a second apart beside the question whether one sees oneself"
+          "does": "click Start video in Zoom's device test, unless Zoom has started the video itself and asks about the camera first, and once the self-view shows a picture capture it three times a second apart beside the question whether one sees oneself"
         },
         {
           "step_id": "level",
@@ -419,7 +419,7 @@
         },
         {
           "assertion_id": "selfview",
-          "checks": "after Start video a process of Zoom's holds /dev/video0 open, and beside the question whether one sees oneself the self-view shows 16 or more colours, a quarter or more of whose pixels change between each two of three captures a second apart",
+          "checks": "with the video started, by Start video or by Zoom itself, a process of Zoom's holds /dev/video0 open, and beside the question whether one sees oneself the self-view shows 16 or more colours, a quarter or more of whose pixels change between each two of three captures a second apart",
           "source": "scenario"
         },
         {
@@ -519,7 +519,7 @@
       "timing": [
         {
           "kind": "injected_delay",
-          "where": "tests/graphics/zoom.py:1254",
+          "where": "tests/graphics/zoom.py:1314",
           "assumes": "the self-view shows a new frame within a second; the probe judges that each two of three captures a second apart differ, never elapsed time",
           "uncertainty_us": null
         }
