@@ -7,10 +7,11 @@
 # runs it as root in the job's working directory, which holds two inputs:
 # tree.tar.gz, the tree the host staged, and job.env, the shell assignments of
 # RACH2_ARCH, GNU_AGENTS, GNU_LINK, GNU_I386, GNU_DESKTOPS, GNU_APPS,
-# GNU_DESKTOP_DEFAULT, GNU_DESKTOP_AUTOSTART, RACH2_PATH_MAP, MUSL_CRYPT_SRC,
-# IMAGE (the image's file name), SIZE (its size in MiB), JOBS (make's jobs),
-# DRY_RUN and IMAGE_TIME, the host's commit date, which the staged tree, not
-# a checkout, does not have and mkext2.sh gives the image's nodes.
+# GNU_DESKTOP_DEFAULT, GNU_DESKTOP_AUTOSTART, GNU_PORTAL_WLR, RACH2_PATH_MAP,
+# MUSL_CRYPT_SRC, IMAGE (the image's file name), SIZE (its size in MiB), JOBS
+# (make's jobs), DRY_RUN and IMAGE_TIME, the host's commit date, which the
+# staged tree, not a checkout, does not have and mkext2.sh gives the image's
+# nodes.
 # ETUDE_DISK1 is the layer's build disk, an ext4 volume labelled rach2-gnu
 # that persists between jobs; a disk on which blkid finds no signature, as a
 # new one, is formatted, and a disk with any other volume is refused. The
@@ -26,7 +27,11 @@
 # build/cache. As the account rach2, uid 1000, it runs make for the layer's
 # targets in that tree, and
 # tools/image/mkext2.sh with install_root.sh as mk/gnu-image.mk's rule for a
-# Linux host does. It copies the image to ETUDE_DISK2, sparse, and writes its
+# Linux host does; with GNU_PORTAL_WLR set to 1 it first unpacks the rebuilt
+# xdg-desktop-portal-wlr from the package the host staged in
+# vendor/gnu/downloads, checked against its pin, with
+# portal-wlr/build_portal_wlr.sh stage, since the machine runs no builder
+# guest to build it. It copies the image to ETUDE_DISK2, sparse, and writes its
 # SHA-256 to the file `digest`. Under DRY_RUN make runs with -n, and no image
 # is made. The volume is mounted without delayed allocation, so a stamp that
 # a stopped machine left on the disk follows the files its step wrote.
@@ -203,11 +208,14 @@ build_image()
     esac
     make --no-print-directory -C krffs MUSL_CRYPT="../$MUSL_CRYPT_SRC" ../build/krffs/stageimage.krffs ||
         exit 1
+    if [ "${GNU_PORTAL_WLR:-}" = 1 ]; then
+        RACH2_ARCH=$RACH2_ARCH sh vendor/gnu/portal-wlr/build_portal_wlr.sh stage vendor/gnu/downloads || exit 1
+    fi
     [ -z "$RACH2_PATH_MAP" ] || export RACH2_PATH_MAP
     RACH2_ARCH=$RACH2_ARCH GNU_AGENTS="$GNU_AGENTS" GNU_TEST_PRODUCTS=${GNU_TEST_PRODUCTS:-} \
         GNU_I386=${GNU_I386:-} GNU_DESKTOPS=${GNU_DESKTOPS:-} GNU_APPS="${GNU_APPS:-}" \
         GNU_DESKTOP_DEFAULT=${GNU_DESKTOP_DEFAULT:-} GNU_DESKTOP_AUTOSTART=${GNU_DESKTOP_AUTOSTART:-} \
-        SOURCE_DATE_EPOCH=${IMAGE_TIME:-1} exec sh tools/image/mkext2.sh \
+        GNU_PORTAL_WLR=${GNU_PORTAL_WLR:-} SOURCE_DATE_EPOCH=${IMAGE_TIME:-1} exec sh tools/image/mkext2.sh \
         --overlay vendor/gnu/install_root.sh "${MANIFEST:-krffs/manifests/os-real-gnu.manifest}" "$MNT/out/$IMAGE" "$SIZE"
 }
 

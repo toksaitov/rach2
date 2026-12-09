@@ -6,6 +6,7 @@
 #
 # Usage: build_portal_wlr.sh
 #        build_portal_wlr.sh guest
+#        build_portal_wlr.sh stage DIR
 #
 # On the host, the script fetches the source package that sources.txt pins
 # and checks each file's SHA-256, prepares the builder guest of
@@ -21,9 +22,15 @@
 # The host checks the SHA-256 of the package against `debs.sha256` and
 # unpacks its data into portal-wlr/ of the GNU build tree, which
 # install_root.sh puts in place of the desktops closure's files of the same
-# package. The package itself, the build's log and the guest's record are in
-# work/portal-wlr. GNU_PORTAL_WLR_CPUS and GNU_PORTAL_WLR_MIB give the
-# guest's processors and memory, 2 and 4096, a light guest.
+# package. The package itself, in work/portal-wlr/debs, the build's log and
+# the guest's record are in work/portal-wlr. GNU_PORTAL_WLR_CPUS and
+# GNU_PORTAL_WLR_MIB give the guest's processors and memory, 2 and 4096, a
+# light guest.
+#
+# `stage DIR` boots no guest: it checks the package that `debs.sha256` pins,
+# in DIR, against its SHA-256 and unpacks it into portal-wlr/ as the build
+# does, for a host where the builder guest does not run and for the tooling
+# machine, which are given the package a build made.
 #
 
 set -e
@@ -96,8 +103,43 @@ fi
 HERE="$GNU/portal-wlr"
 ROOT="$GNU_OUT/portal-wlr"
 WORK="$GNU_OUT/work/portal-wlr"
+
+# stage DIR: check each package that debs.sha256 pins, in DIR, against its
+# SHA-256, and unpack its data into ROOT.
+stage()
+{
+    make -s -C "$REPO" build/tools/verify/sha256
+    while read -r want deb; do
+        case $want in '' | '#'*) continue ;; esac
+        [ -f "$1/$deb" ] || {
+            echo "gnu: portal-wlr: no $1/$deb; build it with make ARCH=x86_64 gnu-portal-wlr where the builder guest runs" >&2
+            exit 1
+        }
+        got=$("$REPO/build/tools/verify/sha256" "$1/$deb" | awk '{print $1}')
+        if [ "$got" != "$want" ]; then
+            echo "gnu: portal-wlr: refused: $deb: sha256 $got, debs.sha256 has $want" >&2
+            exit 1
+        fi
+        member=$(ar t "$1/$deb" | grep '^data\.tar\.') || {
+            echo "gnu: portal-wlr: $deb has no data archive" >&2
+            exit 1
+        }
+        case $member in
+            *.xz) ar p "$1/$deb" "$member" | xz -dc | tar -x -f - -C "$ROOT" ;;
+            *.zst) ar p "$1/$deb" "$member" | zstd -dc | tar -x -f - -C "$ROOT" ;;
+            *) echo "gnu: portal-wlr: $deb: $member: not a data archive this script reads" >&2; exit 1 ;;
+        esac
+        echo "gnu: portal-wlr: staged $deb"
+    done < "$HERE/debs.sha256"
+}
+
 rm -rf "$ROOT" "$WORK"
 mkdir -p "$ROOT" "$WORK/debs"
+if [ "${1:-}" = stage ]; then
+    stage "${2:?usage: build_portal_wlr.sh stage DIR}"
+    echo "gnu: portal-wlr: result: staged the verified package from $2"
+    exit 0
+fi
 pins="$HERE/sources.txt"
 dsc=$(asset portal-wlr-dsc "$pins")
 orig=$(asset portal-wlr-orig "$pins")
@@ -118,23 +160,5 @@ if ! sh "$ref" run -l -c "${GNU_PORTAL_WLR_CPUS:-2}" -m "${GNU_PORTAL_WLR_MIB:-4
 fi
 tar -x -f "$WORK/portal-wlr.tar" -C "$WORK/debs"
 rm -f "$WORK/portal-wlr.tar"
-make -s -C "$REPO" build/tools/verify/sha256
-while read -r want deb; do
-    case $want in '' | '#'*) continue ;; esac
-    got=$("$REPO/build/tools/verify/sha256" "$WORK/debs/$deb" | awk '{print $1}')
-    if [ "$got" != "$want" ]; then
-        echo "gnu: portal-wlr: refused: $deb: sha256 $got, debs.sha256 has $want" >&2
-        exit 1
-    fi
-    member=$(ar t "$WORK/debs/$deb" | grep '^data\.tar\.') || {
-        echo "gnu: portal-wlr: $deb has no data archive" >&2
-        exit 1
-    }
-    case $member in
-        *.xz) ar p "$WORK/debs/$deb" "$member" | xz -dc | tar -x -f - -C "$ROOT" ;;
-        *.zst) ar p "$WORK/debs/$deb" "$member" | zstd -dc | tar -x -f - -C "$ROOT" ;;
-        *) echo "gnu: portal-wlr: $deb: $member: not a data archive this script reads" >&2; exit 1 ;;
-    esac
-    echo "gnu: portal-wlr: staged $deb"
-done < "$HERE/debs.sha256"
+stage "$WORK/debs"
 echo "gnu: portal-wlr: result: $(grep '^portal-wlr: result: ' "$WORK/build.log" | sed 's/^portal-wlr: result: //')"
