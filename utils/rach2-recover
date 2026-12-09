@@ -94,10 +94,10 @@ ask_device() { # ask_device PROMPT
 check_volume() {
     ask_device "which partition shall be checked, for example /dev/disk0p3" || return 0
     say "checking $device without writing to it"
-    if e2fsck -f -n "$device"; then
+    if /sbin/e2fsck -f -n "$device"; then
         say "$device: the file system is clean"
     else
-        say "$device: the checker found faults; the repair is 'e2fsck -f -p $device'"
+        say "$device: the checker found faults; the repair is '/sbin/e2fsck -f -p $device'"
     fi
 }
 

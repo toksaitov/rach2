@@ -40,8 +40,7 @@ cd "$HOME"
 
         entry=$(awk -v disk="$disk" -v table="$table" '
             $1 == "part" && $2 == disk &&
-                ((table == "gpt" && $3 == 3 &&
-                  tolower($6) == "0fc63daf-8483-4772-8e79-3d69d8477de4") ||
+                ((table == "gpt" && $3 == 3) ||
                  (table == "mbr" && $6 == "mbr:83")) {entry = $3; count++}
             END {if (count == 1) print entry}' /proc/disk)
         [ -n "$entry" ] && [ -e "/dev/disk${disk}p$entry" ] || return 1

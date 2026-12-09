@@ -32,13 +32,12 @@ with commands to check and repair the root with
 rewrite a disk from the install stick with
 .Xr rach2-install 8 ,
 and restart with
-.Ql reboot
-(see
-.Xr halt 8 ) .
+.Ql reboot .
 On a boot from an installed disk, the greeting names the root's device
-when the boot line identifies one disk and the partition table shows its
-root: partition 3 of Linux file-system type on a GUID disk, or the only
-partition of type 83 on an MBR disk.
+when the boot line identifies one disk and the partition table has a root
+entry.
+Recovery looks for partition 3 on a GUID disk or the only partition of type
+83 on an MBR disk.
 Use
 .Xr rach2-recover 8
 to list the disks and partitions when the greeting cannot name the root.
@@ -304,6 +303,7 @@ The boot log.
 .Xr disk 7 ,
 .Xr bootctl 8 ,
 .Xr growroot 8 ,
+.Xr halt 8 ,
 .Xr rach2-install 8 ,
 .Xr rach2-recover 8 ,
 .Xr reflash 8

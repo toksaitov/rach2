@@ -1,4 +1,4 @@
-.Dd October 3, 2026
+.Dd December 10, 2026
 .Dt RACH2-RECOVER 8
 .Os
 .Sh NAME
@@ -34,11 +34,11 @@ An empty answer returns to the menu.
 A nonexistent path is reported as
 .Ql DEVICE is not a device of this machine .
 Run
-.Ql e2fsck -f -n
+.Ql /sbin/e2fsck -f -n
 without writing to the volume.
 Report a clean file system on success.
 Otherwise report faults and show
-.Ql e2fsck -f -p DEVICE
+.Ql /sbin/e2fsck -f -p DEVICE
 as the repair command.
 The menu does not run that repair.
 .It 3: put a saved image back on a disk
