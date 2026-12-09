@@ -4333,10 +4333,11 @@ static int restart_windows_row(struct release *r)
                  "-a runs Windows' failed run again detached and records its pass");
 }
 /**
- * install_row() - Check that the release asks for the term console, and for
- * the Intel driver when the build's installer has --i915, when it updates the
- * Lenovo's installed root, and then checks the menu and the trial boot's
- * command line for rach2.i915.
+ * install_row() - Check that the release asks for the term console, for the
+ * Intel driver when the build's installer has --i915, and for this
+ * computer's time zone when it has --zone, when it updates the Lenovo's
+ * installed root, and then checks the menu and the trial boot's command line
+ * for rach2.i915.
  * @r: the release under test.
  *
  * Return: 1 when the row passes.
@@ -4349,14 +4350,19 @@ static int install_row(struct release *r)
             fx_has(r->script, "grep -q -e '\\[--i915\\]' \"$state/wt/utils/rach2-install\"") &&
             fx_has(r->script, "if i915; then\n"
                               "            install_words=\"$install_words --i915\"") &&
+            fx_has(r->script, "grep -q -e '\\[--zone ZONE\\]' \"$state/wt/utils/rach2-install\"") &&
+            fx_has(r->script, "z=$(readlink /etc/localtime 2> /dev/null) || return 0") &&
+            fx_has(r->script, "if [ -n \"$zone\" ] && zone_option; then\n"
+                              "            install_words=\"$install_words --zone $zone\"") &&
             fx_has(r->script, "setsid sh -c 'rach2-install $install_words --update "
                               "/dev/shm/root.ext2.gz /dev/disk$disk") &&
             fx_has(r->script, "fail install \"the installed menu on $p1 lacks "
                               "rach2.i915: $bare\"") &&
             fx_has(r->script, "fail trial \"the trial boot's command line lacks "
                               "rach2.i915: "),
-        "the release requests term, and the Intel driver when the build's installer "
-        "has --i915, and checks the menu and the trial boot for rach2.i915");
+        "the release requests term, the Intel driver when the build's installer has "
+        "--i915 and this computer's time zone when it has --zone, and checks the menu and "
+        "the trial boot for rach2.i915");
 }
 
 int flow_release(struct fixture *f)

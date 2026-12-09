@@ -222,7 +222,9 @@
 #   root, keeps the accounts and keys, sets term as its console and arms the
 #   candidate for one trial boot; with `--i915`, which the script passes
 #   when the build's installer has it, the root's lines also bind the Intel
-#   graphics driver, `rach2.i915`, so that the native cases run on the GPU.
+#   graphics driver, `rach2.i915`, so that the native cases run on the GPU;
+#   with `--zone`, passed in the same way, the root shows the time of this
+#   computer's zone, as its /etc/localtime names it.
 #   That installer is the one that runs, from the build's recovery system,
 #   and the step fails unless every line of the menu on the boot partition
 #   that boots the candidate or fallback slot then carries the word. The
@@ -1120,6 +1122,10 @@ install()
         if i915; then
             install_words="$install_words --i915"
         fi
+        zone=$(host_zone)
+        if [ -n "$zone" ] && zone_option; then
+            install_words="$install_words --zone $zone"
+        fi
         lenovo "setsid sh -c 'rach2-install $install_words --update /dev/shm/root.ext2.gz /dev/disk$disk \
             > /dev/shm/install.log 2>&1; echo \$? > /dev/shm/install.status' \
             > /dev/null 2>&1 < /dev/null &" || fail install "the installer could not be started"
@@ -1203,6 +1209,30 @@ netconsole_word()
 i915()
 {
     grep -q -e '\[--i915\]' "$state/wt/utils/rach2-install" 2> /dev/null
+}
+
+# zone_option: succeed when the build's installer takes --zone, which gives the
+# installed root a time zone, so that the desktops' clocks show local time.
+zone_option()
+{
+    grep -q -e '\[--zone ZONE\]' "$state/wt/utils/rach2-install" 2> /dev/null
+}
+
+# host_zone: print this computer's time zone, the path below zoneinfo/ that its
+# /etc/localtime leads to on macOS and on Linux, which the install gives the
+# Lenovo, the two being in one room; nothing when it names no zone that
+# rach2-install takes.
+host_zone()
+{
+    z=$(readlink /etc/localtime 2> /dev/null) || return 0
+    case $z in
+        */zoneinfo/?*) z=${z##*/zoneinfo/} ;;
+        *) return 0 ;;
+    esac
+    case $z in
+        *[!A-Za-z0-9_+/-]* | */ | *//*) return 0 ;;
+    esac
+    echo "$z"
 }
 
 # setting MACHINE NAME: print each value that the machines file gives NAME for
