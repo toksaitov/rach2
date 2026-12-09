@@ -1329,7 +1329,7 @@ class Meeting(Case):
         """A voice played into the microphone, which the audio loopback
         feeds from the playback mix, fills Zoom's input level, and Zoom
         plays its recording back once the voice stops."""
-        if self.dialog is None or self.dialog.name() != "camera":
+        if self.answered[-1:] != ["camera"]:
             raise Failed("Zoom's video test did not end")
         path = voice()
         asked = self.until("microphone", self.dialog)
@@ -1397,7 +1397,7 @@ class Meeting(Case):
         """The test's summary names the camera and the sound device, and
         End test leaves the meeting: its window closes, and Zoom lets go of
         the camera and its recording stream."""
-        if self.dialog is None or self.dialog.name() != "microphone":
+        if self.answered[-1:] != ["microphone"]:
             raise Failed("Zoom's microphone test did not end")
         summary = self.until("end", self.dialog)
         self.answer(summary)
