@@ -1,7 +1,10 @@
 # The screen sharing portal's output chooser. slurp fills the output under
 # the pointer, the whole screen when there is one output, with its selection
 # colour, transparent by default, which leaves only a thin border to see; a
-# blue tint and a blue border show the choice, and the other outputs dim.
+# blue tint and a blue border show the choice. Every other output takes the
+# choice colour, here slurp's own white veil, which shows on Sway's black
+# background: Sway gives slurp's new surface the pointer only at its first
+# motion, so until then every output, the one under the pointer too, is veiled.
 [screencast]
 chooser_type=simple
-chooser_cmd=slurp -f %o -or -B 00000066 -s 3584e466 -c 3584e4ff -w 6
+chooser_cmd=slurp -f %o -or -B ffffff40 -s 3584e466 -c 3584e4ff -w 6
