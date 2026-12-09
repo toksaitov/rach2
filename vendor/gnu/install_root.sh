@@ -75,7 +75,8 @@
 # /usr/bin/cc, /usr/bin/vi, /bin/mkfs.ext2, /sbin/fsck.ext2, /sbin/e2label,
 # /etc/mtab and /run, links each BusyBox applet that no file of the path
 # provides, gives each program of /bin and /usr/bin its name in the other, and
-# of /sbin and /usr/sbin, puts the CA bundle in /etc/ssl, puts /etc/services,
+# of /sbin and /usr/sbin, puts the CA bundle in /etc/ssl and links Debian's
+# OpenSSL directory, /usr/lib/ssl, into it, puts /etc/services,
 # /etc/protocols, /etc/networks, /etc/localtime and /etc/timezone in place,
 # compiles the console's terminfo entry, rach2.ti, checks that ncurses's
 # database has term's xterm-256color, renders the ports' manual pages with
@@ -683,14 +684,19 @@ for pair in bin:usr/bin usr/bin:bin sbin:usr/sbin usr/sbin:sbin; do
 done
 echo "gnu: install: /bin and /usr/bin, /sbin and /usr/sbin: $links names linked"
 
-# The port's OpenSSL looks in /etc/ssl and Debian's in /usr/lib/ssl.
-# Both use the same CA bundle.
+# The port's OpenSSL looks in /etc/ssl and Debian's in /usr/lib/ssl, which
+# links into /etc/ssl as Debian's openssl package makes it, so that both read
+# one CA bundle and one openssl.cnf. GnuTLS, and through it GIO's TLS module
+# and libcurl-gnutls, reads /etc/ssl/certs/ca-certificates.crt, the bundle's
+# name on Debian.
 cp "$("$DIR/fetch.sh" --path cacert)" "$TREE/etc/ssl/certs/ca-certificates.crt"
 chmod 0644 "$TREE/etc/ssl/certs/ca-certificates.crt"
 ln -s certs/ca-certificates.crt "$TREE/etc/ssl/cert.pem"
 mkdir "$TREE/usr/lib/ssl"
 ln -s /etc/ssl/certs/ca-certificates.crt "$TREE/usr/lib/ssl/cert.pem"
 ln -s /etc/ssl/certs "$TREE/usr/lib/ssl/certs"
+ln -s /etc/ssl/openssl.cnf "$TREE/usr/lib/ssl/openssl.cnf"
+ln -s /etc/ssl/private "$TREE/usr/lib/ssl/private"
 
 # The service, protocol and network names glibc's getservbyname,
 # getprotobyname and getnetbyname read, which Debian's netbase gives, from
