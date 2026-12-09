@@ -1,4 +1,4 @@
-.Dd November 19, 2026
+.Dd December 10, 2026
 .Dt RECOVERY 7
 .Os
 .Sh NAME
@@ -25,6 +25,24 @@ built as
 .Ql init-recovery .
 It starts a shell on the console without a login: the image has no
 accounts of the machine's to check against.
+Before the console prompt and at an SSH login, the shell displays
+.Pa /etc/motd
+with commands to check and repair the root with
+.Xr e2fsck 8 ,
+rewrite a disk from the install stick with
+.Xr rach2-install 8 ,
+and restart with
+.Ql reboot
+(see
+.Xr halt 8 ) .
+On a boot from an installed disk, the greeting names the root's device
+when the boot line identifies one disk and the partition table shows its
+root: partition 3 of Linux file-system type on a GUID disk, or the only
+partition of type 83 on an MBR disk.
+Use
+.Xr rach2-recover 8
+to list the disks and partitions when the greeting cannot name the root.
+.Pp
 It starts the SSH server only where root has an authorized key: one built
 into the image, or, on a recovery system booted from an installed disk's
 own recovery entry, whose boot line has

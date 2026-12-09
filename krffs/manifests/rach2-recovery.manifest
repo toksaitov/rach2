@@ -103,7 +103,7 @@ dir 0700 /root/.ssh
 optional-file 0600 /root/.ssh/authorized_keys krffs/recovery_authorized_keys
 
 dir 0755 /etc
-text 0644 /etc/motd Rach2 recovery. This machine mounts nothing from the disk it is repairing: /dev/disk0 is the whole drive and reflash writes it.\n
+file 0644 /etc/motd krffs/recovery.motd
 text 0644 /etc/hostname rach2\n
 # The license notices of the Wi-Fi programs and of the libraries they link.
 file 0644 /etc/hostap.COPYING build/vendor/hostap/COPYING
@@ -122,7 +122,7 @@ text 0644 /etc/shells /bin/sh\n
 # first `nameserver` line, and musl's resolver up to three.
 text 0644 /etc/resolv.conf nameserver 1.1.1.1\nnameserver 1.0.0.1\n
 text 0644 /etc/hosts 127.0.0.1 localhost\n::1       localhost ip6-localhost ip6-loopback\n
-text 0644 /etc/profile export PATH=/bin:/usr/bin\nexport HOME="${HOME:-/root}"\ncd "$HOME"\n
+file 0644 /etc/profile krffs/recovery.profile
 
 # The network configuration `ifup -a` reads, in the file where Debian keeps
 # it and BusyBox's ifup reads it. `dhcp` brings the machine up on whatever

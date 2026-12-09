@@ -108,7 +108,7 @@ trusted text 0644:0:0 /etc/passwd root:x:0:0:root:/root:/bin/sh\ntest:x:1000:100
 trusted text 0600:0:0 /etc/shadow root:*:0:0:99999:7:::\ntest:*:0:0:99999:7:::\n
 trusted text 0644:0:0 /etc/group root:x:0:\ntest:x:1000:\n
 trusted text 0644:0:0 /etc/shells /bin/sh\n
-trusted text 0644:0:0 /etc/profile export PATH=/bin:/usr/bin\nexport HOME="${HOME:-/root}"\ncd "$HOME"\n
+trusted file 0644:0:0 /etc/profile krffs/recovery.profile
 trusted file 0755:0:0 /bin/reflash build/utils/reflash
 trusted file 0755:0:0 /bin/rescue-static krffs/rescue-static.script
 trusted file 0755:0:0 /bin/bootctl build/utils/sbin/bootctl
