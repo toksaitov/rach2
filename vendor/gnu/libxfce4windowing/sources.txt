@@ -1,0 +1,10 @@
+# The pinned source package of the rebuilt libxfce4windowing: Debian trixie's
+# 4.20.2-1, the version the desktops closure installs, from the snapshot of
+# 2026-11-08 that the desktops layer's fetcher reads
+# (vendor/gnu/debian/fetch_debs.sh). Each line gives a name, version, URL and
+# SHA-256, in the format of ../sources.txt; build_libxfce4windowing.sh fetches
+# and checks each with ../debian/fetch_asset.sh. The digests of the archives
+# are those the .dsc lists; the upstream archive is Xfce's own release.
+xfw-dsc 4.20.2-1 https://snapshot.debian.org/archive/debian/20261108T000000Z/pool/main/libx/libxfce4windowing/libxfce4windowing_4.20.2-1.dsc 97d4292828ec105e976ab3b6a6424f34b20b4a9c6d5107d4760827b0a2f6ae89
+xfw-orig 4.20.2 https://snapshot.debian.org/archive/debian/20261108T000000Z/pool/main/libx/libxfce4windowing/libxfce4windowing_4.20.2.orig.tar.bz2 0b9b95aee8b868a2953920c2feafc026672ad19584976f19e89119e93ab1abc8
+xfw-debian 4.20.2-1 https://snapshot.debian.org/archive/debian/20261108T000000Z/pool/main/libx/libxfce4windowing/libxfce4windowing_4.20.2-1.debian.tar.xz 4cca6dcc39ed69a39487a421d9e05980caccc688e53ee465ecdfe9c54863adb3

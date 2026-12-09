@@ -55,7 +55,8 @@ $(GNU_I386_OPTION): gnu-i386-check
 # four, and GNU_PORTAL_WLR, 1 where the root takes the rebuilt
 # xdg-desktop-portal-wlr (vendor/gnu/portal-wlr) in place of the desktops
 # closure's: on x86-64, where the builder guest runs or the package it built
-# is given, as below.
+# is given, as below; GNU_XFW, the same for the rebuilt libxfce4windowing
+# (vendor/gnu/libxfce4windowing).
 # GNU_DESKTOP_OPTION holds the two, the apps and the list of the trees'
 # files, rewritten only when one of them changes, so that a root made with
 # other choices, or before a file of the trees was added or removed, is made
@@ -68,7 +69,7 @@ GNU_DESKTOP_OPTION = $(IMAGES_DIR)/gnu-desktop.option
 GNU_DESKTOPS_ON = $(if $(GNU_DESKTOPS_STAMP),desktops)
 GNU_DESKTOP_ENV = GNU_DESKTOPS=$(GNU_DESKTOPS_ON) GNU_APPS="$(GNU_APPS_ON)" \
                   GNU_DESKTOP_DEFAULT="$(GNU_DESKTOP_DEFAULT)" GNU_DESKTOP_AUTOSTART="$(GNU_DESKTOP_AUTOSTART)" \
-                  GNU_PORTAL_WLR=$(GNU_PORTAL_WLR_ON)
+                  GNU_PORTAL_WLR=$(GNU_PORTAL_WLR_ON) GNU_XFW=$(GNU_XFW_ON)
 .PHONY: gnu-desktop-check
 $(GNU_DESKTOP_OPTION): gnu-desktop-check
 	@case "$(GNU_DESKTOP_AUTOSTART)" in 0 | 1) ;; *) echo "gnu: GNU_DESKTOP_AUTOSTART=$(GNU_DESKTOP_AUTOSTART): not 0 or 1" >&2; exit 1 ;; esac
@@ -170,6 +171,14 @@ ifneq ($(GNU_PORTAL_WLR_GIVEN),)
 GNU_PORTAL_WLR_STAGE = stage vendor/gnu/downloads
 $(GNU_PORTAL_WLR_STAMP): $(GNU_PORTAL_WLR_DEB)
 endif
+# The rebuilt libxfce4windowing, in the same way.
+GNU_XFW_GIVEN = $(if $(GNU_BUILDER_ON),,$(if $(filter x86_64,$(ARCH)),$(wildcard $(GNU_XFW_DEB))))
+GNU_XFW_ON = $(if $(GNU_DESKTOPS_STAMP),$(if $(GNU_BUILDER_ON)$(GNU_XFW_GIVEN),1))
+GNU_IMAGE_STAMPS += $(if $(GNU_XFW_ON),$(GNU_XFW_STAMP))
+ifneq ($(GNU_XFW_GIVEN),)
+GNU_XFW_STAGE = stage vendor/gnu/downloads
+$(GNU_XFW_STAMP): $(GNU_XFW_DEB)
+endif
 $(GNU_TEST_EXT2): $(GNU_IMAGE_DEPS) $(GNU_TEST_MANIFEST_DEPS) $(GNU_AGENTS_LIST) $(GNU_AGENTS_STAMPS) \
     $(GNU_SANITIZERS_STAMP) $(GNU_FSTOOLS_STAMP) tests/cases/host/fstool.c \
     $(if $(GNU_IGT_ON),$(GNU_IGT_STAMP) $(GNU_VK_GL_CTS_STAMP) $(GNU_WESTON_STAMP)) | $(GNU_IMAGE_ORDER)
@@ -216,6 +225,15 @@ $(GNU_PORTAL_WLR_DEB):
 	    "build/x86_64/vendor/gnu/work/portal-wlr/debs/$(@F) here from a clone on an x86-64 Linux host" \
 	    "that ran make ARCH=x86_64 gnu-portal-wlr" >&2
 	@exit 1
+# The rebuilt libxfce4windowing, in the same way.
+GNU_XFW_ON = $(if $(GNU_DESKTOPS_STAMP),$(if $(filter x86_64,$(ARCH)),1))
+GNU_XFW_INPUTS = $(if $(GNU_XFW_ON),$(GNU_XFW_DEB) vendor/gnu/libxfce4windowing/build_libxfce4windowing.sh \
+                     vendor/gnu/libxfce4windowing/debs.sha256)
+$(GNU_XFW_DEB):
+	@echo "gnu: libxfce4windowing: no $@, the rebuilt library the x86-64 Xfce takes; copy" \
+	    "build/x86_64/vendor/gnu/work/libxfce4windowing/debs/$(@F) here from a clone on an x86-64 Linux host" \
+	    "that ran make ARCH=x86_64 gnu-libxfce4windowing" >&2
+	@exit 1
 GNU_TOOLING_DEPS = $(filter-out $(GNU_IMAGE_STAMPS),$(GNU_IMAGE_DEPS)) \
                    $(sort $(GNU_TOOLCHAIN_SOURCES) $(GNU_PORTS_SOURCES) $(GNU_NATIVE_SOURCES) \
                           $(GNU_GDB_SOURCES) $(GNU_JS_SOURCES) $(GNU_DEBIAN_SOURCES) $(GNU_PROTON_SOURCES) \
@@ -229,7 +247,7 @@ GNU_AGENTS_RECIPES = $(patsubst %,vendor/gnu/agents/packages/%.sh,$(filter $(GNU
 GNU_AGENTS_ALL_RECIPES = $(patsubst %,vendor/gnu/agents/packages/%.sh,$(GNU_AGENTS_ALL))
 
 $(GNU_TEST_EXT2): $(GNU_TOOLING_DEPS) $(GNU_TEST_MANIFEST_DEPS) $(GNU_AGENTS_LIST) $(GNU_AGENTS_RECIPES) \
-    $(GNU_SANITIZER_SOURCES) $(GNU_FSTOOLS_SOURCES) tests/cases/host/fstool.c $(GNU_PORTAL_WLR_INPUTS) \
+    $(GNU_SANITIZER_SOURCES) $(GNU_FSTOOLS_SOURCES) tests/cases/host/fstool.c $(GNU_PORTAL_WLR_INPUTS) $(GNU_XFW_INPUTS) \
     $(if $(GNU_AGENTS_RECIPES),$(GNU_AGENTS_SOURCES)) | $(GNU_TOOLING_ORDER)
 	RACH2_ARCH=$(ARCH) GNU_AGENTS="$(GNU_AGENTS_ON)" $(GNU_DESKTOP_ENV) GNU_LINK="$(GNU_LINK)" GNU_I386=$(GNU_I386_ON) \
 	    GNU_TEST_PRODUCTS=1 GNU_MANIFEST=$(GNU_TEST_MANIFEST) MUSL_CRYPT_SRC=$(MUSL_CRYPT_SRC) \
@@ -254,13 +272,13 @@ $(GNU_HOST_CHECKS_TAR): $(GNU_TOOLING_DEPS) $(GNU_AGENTS_LIST) $(GNU_AGENTS_RECI
 
 $(OS_REAL_GNU_EXT2): $(GNU_TOOLING_DEPS) $(GNU_ROOT_MANIFEST_DEPS) $(GNU_AGENTS_LIST) $(GNU_AGENTS_RECIPES) \
                      $(if $(GNU_AGENTS_RECIPES),$(GNU_AGENTS_SOURCES)) $(GNU_LOGINS_STAMP) \
-                     tools/image/stage_logins.sh $(GNU_PORTAL_WLR_INPUTS) | $(GNU_TOOLING_ORDER)
+                     tools/image/stage_logins.sh $(GNU_PORTAL_WLR_INPUTS) $(GNU_XFW_INPUTS) | $(GNU_TOOLING_ORDER)
 	RACH2_ARCH=$(ARCH) GNU_AGENTS="$(GNU_AGENTS_ON)" $(GNU_DESKTOP_ENV) GNU_LINK="$(GNU_LINK)" GNU_I386=$(GNU_I386_ON) \
 	    MUSL_CRYPT_SRC=$(MUSL_CRYPT_SRC) sh vendor/gnu/tooling_image.sh $@ 16384
 	$(GNU_STAGE_LOGINS)
 
 $(OS_REAL_GNU_AGENTS_EXT2): $(GNU_TOOLING_DEPS) $(GNU_ROOT_MANIFEST_DEPS) $(GNU_AGENTS_ALL_LIST) $(GNU_AGENTS_ALL_RECIPES) \
-                            $(GNU_AGENTS_SOURCES) $(GNU_PORTAL_WLR_INPUTS) | $(GNU_TOOLING_ORDER)
+                            $(GNU_AGENTS_SOURCES) $(GNU_PORTAL_WLR_INPUTS) $(GNU_XFW_INPUTS) | $(GNU_TOOLING_ORDER)
 	RACH2_ARCH=$(ARCH) GNU_AGENTS="$(GNU_AGENTS_ALL)" $(GNU_DESKTOP_ENV) GNU_APPS= GNU_LINK="$(GNU_LINK)" GNU_I386=$(GNU_I386_ON) \
 	    MUSL_CRYPT_SRC=$(MUSL_CRYPT_SRC) sh vendor/gnu/tooling_image.sh $@ 16384
 endif

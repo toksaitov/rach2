@@ -50,7 +50,8 @@
 #             debian/desktops or another closure of that layer, after the
 #             video layer's, and, when GNU_PORTAL_WLR is 1, on x86-64, the
 #             rebuilt xdg-desktop-portal-wlr of portal-wlr/ in place of the
-#             closure's
+#             closure's, and when GNU_XFW is 1 the rebuilt libxfce4windowing
+#             of libxfce4windowing/ in the same way
 #   apps      the packages of the apps layer that GNU_APPS lists, each staged
 #             in apps/NAME as the agents' are, on x86-64 only
 #
@@ -152,6 +153,10 @@ if [ "${GNU_WESTON:-}" = 1 ] && [ ! -d "$OUT/weston" ]; then
 fi
 if [ "${GNU_PORTAL_WLR:-}" = 1 ] && [ ! -d "$OUT/portal-wlr" ]; then
     echo "gnu: install: no $OUT/portal-wlr; run make ARCH=x86_64 gnu-portal-wlr" >&2
+    exit 1
+fi
+if [ "${GNU_XFW:-}" = 1 ] && [ ! -d "$OUT/libxfce4windowing" ]; then
+    echo "gnu: install: no $OUT/libxfce4windowing; run make ARCH=x86_64 gnu-libxfce4windowing" >&2
     exit 1
 fi
 if [ "${GNU_VK_GL_CTS:-}" = 1 ] && [ ! -d "$OUT/vk-gl-cts" ]; then
@@ -440,28 +445,38 @@ if [ -n "${GNU_DESKTOPS:-}" ]; then
     install_debian "$GNU_DESKTOPS"
 fi
 
-# The rebuilt xdg-desktop-portal-wlr (portal-wlr/Readme.md): every file the
-# desktops closure's package installed goes, and the package built from the
-# same source with Rach2's patches comes in whole. A closure without the
-# portal has nothing to replace.
-if [ "${GNU_PORTAL_WLR:-}" = 1 ] && [ -n "${GNU_DESKTOPS:-}" ]; then
-    have=$(awk '$1 == "xdg-desktop-portal-wlr" { print $2 }' "$OUT/work/debian/$GNU_DESKTOPS/closure.txt")
+# The rebuilt packages of the desktops (portal-wlr/Readme.md and
+# libxfce4windowing/Readme.md): every file the desktops closure's package
+# installed goes, and the package built from the same source with Rach2's
+# patches comes in whole. A closure without the package has nothing to
+# replace.
+# rebuilt PACKAGE VERSION PART: replace the closure's PACKAGE, which must be
+# VERSION, with the stage PART.
+rebuilt()
+{
+    have=$(awk -v p="$1" '$1 == p { print $2 }' "$OUT/work/debian/$GNU_DESKTOPS/closure.txt")
     case $have in
-        '') echo "gnu: install: portal-wlr: the $GNU_DESKTOPS closure has no xdg-desktop-portal-wlr; nothing replaced" ;;
-        0.7.1-2)
+        '') echo "gnu: install: $3: the $GNU_DESKTOPS closure has no $1; nothing replaced" ;;
+        "$2")
             while read -r path; do
                 f="$TREE/$(printf '%s\n' "${path#./}" | sed -e 's|^bin/|usr/bin/|' -e 's|^lib/|usr/lib/|' -e 's|^sbin/|usr/sbin/|')"
                 if [ -L "$f" ] || [ -f "$f" ]; then
                     rm "$f"
                 fi
-            done < "$OUT/work/debian/$GNU_DESKTOPS/files/xdg-desktop-portal-wlr"
-            install_part portal-wlr
+            done < "$OUT/work/debian/$GNU_DESKTOPS/files/$1"
+            install_part "$3"
             ;;
         *)
-            echo "gnu: install: refused: the $GNU_DESKTOPS closure has xdg-desktop-portal-wlr $have; portal-wlr/ is rebuilt from 0.7.1-2" >&2
+            echo "gnu: install: refused: the $GNU_DESKTOPS closure has $1 $have; $3/ is rebuilt from $2" >&2
             exit 1
             ;;
     esac
+}
+if [ "${GNU_PORTAL_WLR:-}" = 1 ] && [ -n "${GNU_DESKTOPS:-}" ]; then
+    rebuilt xdg-desktop-portal-wlr 0.7.1-2 portal-wlr
+fi
+if [ "${GNU_XFW:-}" = 1 ] && [ -n "${GNU_DESKTOPS:-}" ]; then
+    rebuilt libxfce4windowing-0-0 4.20.2-1 libxfce4windowing
 fi
 
 # Debian's /usr/bin/chromium-headless-shell is a shell script that runs the

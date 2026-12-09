@@ -276,6 +276,32 @@ $(GNU_PORTAL_WLR_STAMP): $(GNU_PORTAL_WLR_SOURCES) | $(SHA256TOOL) $(ETUDE)
 	@test -x $(GNU_OUT)/portal-wlr/usr/libexec/xdg-desktop-portal-wlr || \
 	    { echo "gnu: portal-wlr: the stage has no usr/libexec/xdg-desktop-portal-wlr" >&2; exit 1; }
 
+# libxfce4windowing 4.20.2, Xfce's windowing library, rebuilt from Debian's
+# source package with upstream's later fixes in the same builder guest
+# (vendor/gnu/libxfce4windowing), for x86-64 alone, as portal-wlr is above:
+# GNU_XFW_DEB, the package such a build made, and GNU_XFW_STAGE serve as
+# GNU_PORTAL_WLR_DEB and GNU_PORTAL_WLR_STAGE do.
+GNU_XFW_STAMP = $(GNU_OUT)/libxfce4windowing.stamp
+GNU_STEP_STAMPS += $(GNU_XFW_STAMP)
+GNU_XFW_DEB := vendor/gnu/downloads/$(shell awk 'NF == 2 && $$2 ~ /\.deb$$/ { print $$2 }' \
+                   vendor/gnu/libxfce4windowing/debs.sha256)
+GNU_XFW_SOURCES = $(addprefix vendor/gnu/libxfce4windowing/,build_libxfce4windowing.sh sources.txt series \
+                      debs.sha256 null-monitor.patch monitor-added.patch) \
+                  vendor/gnu/debian/fetch_asset.sh \
+                  $(addprefix tests/graphics/debian-ref/,debian-ref.sh image packages setup.sh.in \
+                      user-data.in meta-data network-config) \
+                  tests/graphics/guest-env.sh rach2/qemu_devices.sh
+
+.PHONY: gnu-libxfce4windowing
+gnu-libxfce4windowing: $(GNU_XFW_STAMP)
+
+$(GNU_XFW_STAMP): $(GNU_XFW_SOURCES) | $(SHA256TOOL) $(ETUDE)
+	@rm -f $@
+	@$(GNU_ASSET_STEP) -n gnu-libxfce4windowing -t $@ $(STEP_INPUTS) -o libxfce4windowing -o work/libxfce4windowing \
+	    -- $(call GNU_STEP_RUN,vendor/gnu/libxfce4windowing/build_libxfce4windowing.sh $(GNU_XFW_STAGE))
+	@test -f $(GNU_OUT)/libxfce4windowing/usr/lib/x86_64-linux-gnu/libxfce4windowing-0.so.0.0.0 || \
+	    { echo "gnu: libxfce4windowing: the stage has no usr/lib/x86_64-linux-gnu/libxfce4windowing-0.so.0.0.0" >&2; exit 1; }
+
 # VK-GL-CTS 1.4.1.1 and 1.4.7.1, deqp-vk and glcts for the surfaceless EGL
 # target, built in the same builder guest as IGT's tests
 # (vendor/gnu/vk-gl-cts/build_vk_gl_cts.sh), for x86-64 alone and only where

@@ -14,7 +14,8 @@
 # root take the rebuilt xdg-desktop-portal-wlr (portal-wlr/Readme.md): the
 # package that debs.sha256 there pins, in vendor/gnu/downloads, is checked
 # here, staged with the tree and unpacked by the job, since the machine runs
-# no builder guest to build it.
+# no builder guest to build it. GNU_XFW does the same for the rebuilt
+# libxfce4windowing (libxfce4windowing/Readme.md).
 # GNU_MANIFEST names the manifest the image is staged from,
 # krffs/manifests/os-real-gnu.manifest unless given; the gnu-test image's is
 # that one less /src, which mk/gnu-image.mk writes under build/. It stages the
@@ -147,30 +148,36 @@ fi
 for t in "$ETUDE" "$SHA" "$REPO/$MUSL_CRYPT_SRC"; do
     [ -f "$t" ] || { echo "gnu: tooling: $t is missing; run make first" >&2; exit 1; }
 done
-# The rebuilt portal's package, checked now, since the job unpacks it only
-# once the layer is built.
-PORTAL_DEBS=
-case "${GNU_PORTAL_WLR:-}" in
-    '') ;;
-    1)
-        while read -r want deb; do
-            case $want in '' | '#'*) continue ;; esac
-            f=vendor/gnu/downloads/$deb
-            [ -f "$REPO/$f" ] || {
-                echo "gnu: tooling: no $f, the rebuilt portal the x86-64 desktops take; copy it from" \
-                    "build/x86_64/vendor/gnu/work/portal-wlr/debs of a clone on an x86-64 Linux host" >&2
-                exit 1
-            }
-            got=$("$SHA" "$REPO/$f" | awk '{print $1}')
-            [ "$got" = "$want" ] || {
-                echo "gnu: tooling: refused: $f: sha256 $got, debs.sha256 has $want" >&2
-                exit 1
-            }
-            PORTAL_DEBS="$PORTAL_DEBS $f"
-        done < "$DIR/portal-wlr/debs.sha256"
-        ;;
-    *) echo "gnu: tooling: GNU_PORTAL_WLR=$GNU_PORTAL_WLR: not 1 or empty" >&2; exit 2 ;;
-esac
+# The rebuilt packages, checked now, since the job unpacks them only once the
+# layer is built.
+REBUILT_DEBS=
+# rebuilt_debs SETTING VALUE NAME: when VALUE is 1, check each package that
+# NAME/debs.sha256 pins, in vendor/gnu/downloads, and add it to REBUILT_DEBS.
+rebuilt_debs()
+{
+    case $2 in
+        '') return 0 ;;
+        1) ;;
+        *) echo "gnu: tooling: $1=$2: not 1 or empty" >&2; exit 2 ;;
+    esac
+    while read -r want deb; do
+        case $want in '' | '#'*) continue ;; esac
+        f=vendor/gnu/downloads/$deb
+        [ -f "$REPO/$f" ] || {
+            echo "gnu: tooling: no $f, which the x86-64 desktops take; copy it from" \
+                "build/x86_64/vendor/gnu/work/$3/debs of a clone on an x86-64 Linux host" >&2
+            exit 1
+        }
+        got=$("$SHA" "$REPO/$f" | awk '{print $1}')
+        [ "$got" = "$want" ] || {
+            echo "gnu: tooling: refused: $f: sha256 $got, debs.sha256 has $want" >&2
+            exit 1
+        }
+        REBUILT_DEBS="$REBUILT_DEBS $f"
+    done < "$DIR/$3/debs.sha256"
+}
+rebuilt_debs GNU_PORTAL_WLR "${GNU_PORTAL_WLR:-}" portal-wlr
+rebuilt_debs GNU_XFW "${GNU_XFW:-}" libxfce4windowing
 
 cd "$REPO"
 mkdir -p "$GNU_OUT" "$(dirname "$OUT")"
@@ -312,7 +319,7 @@ stage_tree()
     sh krffs/manifest_deps.sh "$MANIFEST" > "$STAGE/products" || :
     echo "$MANIFEST" >> "$STAGE/products"
     echo "$MUSL_CRYPT_SRC" >> "$STAGE/products"
-    for f in $PORTAL_DEBS; do
+    for f in $REBUILT_DEBS; do
         echo "$f" >> "$STAGE/products"
     done
     if [ "$(basename "$OUT")" = gnu-host-checks.tar ]; then
@@ -358,6 +365,7 @@ GNU_APPS='${GNU_APPS:-}'
 GNU_DESKTOP_DEFAULT='${GNU_DESKTOP_DEFAULT:-}'
 GNU_DESKTOP_AUTOSTART='${GNU_DESKTOP_AUTOSTART:-}'
 GNU_PORTAL_WLR='${GNU_PORTAL_WLR:-}'
+GNU_XFW='${GNU_XFW:-}'
 GNU_TEST_PRODUCTS='${GNU_TEST_PRODUCTS:+1}'
 RACH2_PATH_MAP='${RACH2_PATH_MAP:-}'
 MUSL_CRYPT_SRC='$MUSL_CRYPT_SRC'
