@@ -8,11 +8,13 @@
  * needs and then sources /boot/boot.cfg, the slot that `bootctl config`
  * overwrites in place. The stub's entries are defined first, so they keep
  * the low numbers whatever the slot holds, and `set fallback` takes a
- * number. The first boot stages a menu of two entries the stub lacks,
- * round-trips a grubenv key and destroys the candidate kernel; the second
- * must fall back to the stub's own entry with both staged ones listed after
- * the stub's; the third, with the slot torn from the host, must still boot
- * through the stub; the fourth reads the slot's extent back.
+ * number, that of the stub's submenu "Advanced options", whose first entry
+ * is the previous kernel. The first boot stages a menu of two entries the
+ * stub lacks, round-trips a grubenv key and destroys the candidate kernel;
+ * the second must fall back to the stub's submenu and boot its previous
+ * kernel, with both staged entries listed after the stub's; the third,
+ * with the slot torn from the host, must still boot through the stub; the
+ * fourth reads the slot's extent back.
  *
  * No boot lets the staged file choose the default, and it cannot: a slot
  * overwritten in place is not written atomically, so a torn file must not
@@ -41,15 +43,11 @@
     "menuentry stagedtwo --id stagedtwo {\\nmultiboot " \
     "/boot/fallback rach2.root=disk rach2.menu=stagedtwo\\nboot\\n}\\n"
 
-/* The titles of the whole menu in the order of their numbers: the stub's
- * five, then the two staged. */
-static const char *const titles[] = {"Start Rach2",
-                                     "Start Rach2 with the previous kernel",
-                                     "Start the Rach2 recovery system (not yet built)",
-                                     "Start Rach2 in text mode",
-                                     "Start Rach2 with no desktop",
-                                     "stagedone",
-                                     "stagedtwo"};
+/* The titles of the menu's top level in the order of their numbers: the
+ * stub's two, since the disk's root offers no desktop, then the two
+ * staged. */
+static const char *const titles[] = {"Rach2 on the console, with no desktop", "Advanced options",
+                                     "stagedone", "stagedtwo"};
 
 /* What one attempt shares among its steps. */
 struct menu_case {
@@ -76,21 +74,33 @@ static const char *extent(const char *text, const char *tag, char *buf, size_t s
 }
 
 /**
- * Say whether the console's text has `Falling back to` and then the stub's
- * fallback title in quotes, the closing quote included, so that a title
- * that begins with the same words cannot match.
+ * Give the first place in `text` after `lead` and one quote character where
+ * `title` and the closing quote follow, so that a title that begins with
+ * the same words cannot match; NULL when there is none.
+ */
+static const char *quoted_after(const char *text, const char *lead, const char *title)
+{
+    const char *p;
+    size_t n = strlen(title);
+
+    for (p = strstr(text, lead); p != NULL; p = strstr(p + 1, lead)) {
+        p += strlen(lead);
+        if (*p != '\0' && strncmp(p + 1, title, n) == 0 && p[1 + n] == '\'')
+            return p + 1 + n;
+    }
+    return NULL;
+}
+
+/**
+ * Say whether the console's text has GRUB's `Falling back to` the stub's
+ * submenu and, after it, `Booting` the submenu's previous kernel, each
+ * title in quotes.
  */
 static int fell_back_to_stub(const char *text)
 {
-    static const char want[] = "Start Rach2 with the previous kernel'";
-    const char *p;
+    const char *p = quoted_after(text, "Falling back to ", "Advanced options");
 
-    for (p = strstr(text, "Falling back to "); p != NULL; p = strstr(p + 1, "Falling back to ")) {
-        p += strlen("Falling back to ");
-        if (*p != '\0' && strncmp(p + 1, want, strlen(want)) == 0)
-            return 1;
-    }
-    return 0;
+    return p != NULL && quoted_after(p, "Booting ", "Rach2 with the previous kernel") != NULL;
 }
 
 /**
