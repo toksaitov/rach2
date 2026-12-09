@@ -2507,7 +2507,7 @@
     },
     {
       "case_id": "machine.gnu.chromium",
-      "behavior": "ldd finds every library of chromium-headless-shell; run by test from a login shell with its sandbox, it dumps the DOM with script ran: 42 and logs no dbus/ complaint; a second start costs fewer than 200 disk commands (the file page cache).",
+      "behavior": "ldd finds every library of chromium-headless-shell; run by test from a login shell with its sandbox, it dumps the DOM with script ran: 42 and logs no failure to connect to a bus; a second start costs fewer than 200 disk commands (the file page cache).",
       "units": ["gnu_rows.sh row_chromium"],
       "domain": "machine",
       "architectures": ["i686", "x86_64"],
