@@ -118,6 +118,7 @@ static struct {
     int probe_len, commit_len;
     uint32_t answer_frame;   /* the probe's GET_CUR: dwMaxVideoFrameSize */
     uint32_t answer_payload; /* and dwMaxPayloadTransferSize */
+    uint8_t answer_format;   /* a different format index, or 0 to agree */
     int probe_short;         /* GET_CUR answers this many bytes when set */
     uint8_t setup[MODEL_LOG][8];
     int requests;
@@ -191,6 +192,9 @@ int usb_core_control_wait(struct usb_function *function, const uint8_t *setup, u
         }
         if (selector == UVC_VS_PROBE_CONTROL && request == UVC_GET_CUR) {
             k_memcpy(buffer, cam_model.probe_set, length);
+            if (cam_model.answer_format) {
+                buffer[UVC_PROBE_FORMAT_INDEX] = cam_model.answer_format;
+            }
             wr32(buffer + UVC_PROBE_MAX_FRAME_SIZE, cam_model.answer_frame);
             wr32(buffer + UVC_PROBE_MAX_PAYLOAD, cam_model.answer_payload);
             return cam_model.probe_short ? cam_model.probe_short : (int)length;
@@ -418,6 +422,8 @@ struct v4l2_dev {
     int parent;
     int disconnected;
     int puts;
+    int queue_errors;
+    int refs; /* the driver's and any open file's */
 };
 
 static struct v4l2_dev video;
@@ -437,6 +443,7 @@ struct v4l2_dev *v4l2_register(const struct v4l2_dev_ops *ops, void *priv, const
     k_memset(&video, 0, sizeof(video));
     video.ops = ops;
     video.priv = priv;
+    video.refs = 1;
     k_memcpy(video.name, name, k_strlen(name) + 1);
     k_memcpy(video.bus_info, bus_info, k_strlen(bus_info) + 1);
     video.parent = parent ? parent(key) : 0;
@@ -481,10 +488,21 @@ void v4l2_disconnect(struct v4l2_dev *dev)
     video.disconnected++;
 }
 
+/** Record a queue error reported to the V4L2 core. */
+void v4l2_queue_error(struct v4l2_dev *dev)
+{
+    CHECK("the live video queue is failed", dev == &video && !video.disconnected);
+    video.queue_errors++;
+}
+
 void v4l2_put(struct v4l2_dev *dev)
 {
     CHECK("the camera's device is put", dev == &video);
     video.puts++;
+    if (--video.refs == 0 && video.ops->release) {
+        video.ops->release(video.priv);
+        video.priv = NULL;
+    }
 }
 
 /** Queue every buffer, `capacity` bytes each. */
@@ -1152,6 +1170,15 @@ static void row_easycamera(void)
     CHECK("the discard count has gone with the camera", discarded() == -1);
 }
 
+/** Refuse a probe that changes the format before any commit or route change. */
+static void check_probe_refusal(void)
+{
+    cam_model.answer_format = 2;
+    CHECK("the camera's MJPEG reply to a YUYV probe fails before commit",
+          stream_on() == -EIO && cam_model.commit_len == 0 && cam_model.alt_changes == 0);
+    cam_model.answer_format = 0;
+}
+
 /** The emulated camera's YUYV stream, the bad frame, and a restart. */
 static void row_uvcredir(void)
 {
@@ -1181,6 +1208,7 @@ static void row_uvcredir(void)
     cam_model.answer_frame = 614400;
     cam_model.answer_payload = 3072;
     queue_buffers(4, 614400);
+    check_probe_refusal();
     CHECK("the stream starts", stream_on() == 0);
     CHECK("its probe is UVC 1.1's 34 bytes",
           cam_model.probe_len == 34 && cam_model.commit_len == 34);
@@ -1247,6 +1275,21 @@ static void row_uvcredir(void)
               done[from + 1].counter == 8 && done[from + 1].sequence == 1);
     CHECK("the stream stops", stream_off() == 0);
     finish();
+}
+
+/** Report endpoint failures once per stream, and allow a restart after stop. */
+static void check_stream_failures(void)
+{
+    queue.refuse = 1;
+    feed_packet((const uint8_t *)"", 0, USB_XFER_OK);
+    feed_complete();
+    CHECK("a refused resubmission fails the queue", video.queue_errors == 1);
+    CHECK("stream off retires the failed stream", stream_off() == 0 && queue.count == 0);
+    queue.refuse = 0;
+    CHECK("capture can start again", stream_on() == 0);
+    retire_all();
+    CHECK("a failed endpoint reports one queue error", video.queue_errors == 2);
+    CHECK("the stream stops", stream_off() == 0 && cam_model.alt[1] == 0);
 }
 
 /** Short, empty, lost and malformed packets, overflows and no buffers. */
@@ -1348,7 +1391,7 @@ static void row_errors(void)
           ndone == from + 2 && done[from].counter == 12 && done[from].bytesused == 9000 &&
               done[from].sequence == seq + 1 && done[from + 1].sequence == seq + 2 &&
               done[from + 1].bytesused == 9001);
-    CHECK("the stream stops", stream_off() == 0);
+    check_stream_failures();
     finish();
 }
 
@@ -1454,6 +1497,10 @@ static void controls_menu(void)
     CHECK("Auto Exposure is a menu of manual and aperture priority, aperture by default",
           video.ops->queryctrl(video.priv, &q) == 0 && q.type == V4L2_CTRL_TYPE_MENU &&
               q.minimum == 1 && q.maximum == 3 && q.default_value == 3);
+    CHECK("the menu excludes the unsupported index inside its range",
+          video.ops->check_menu(video.priv, q.id, 1) == 0 &&
+              video.ops->check_menu(video.priv, q.id, 2) == -EINVAL &&
+              video.ops->check_menu(video.priv, q.id, 3) == 0);
     c.id = V4L2_CID_EXPOSURE_AUTO;
     c.value = 0;
     CHECK("auto, which the camera lacks, is EINVAL", video.ops->s_ctrl(video.priv, &c) == -EINVAL);
@@ -1584,7 +1631,8 @@ static void row_unplug(void)
     feed_complete();
     CHECK("a frame came back and the next is being filled", ndone == 1 && cam->active);
 
-    /* A control request waits, and the camera goes under it. */
+    /* An open file keeps the video device while its control request waits. */
+    video.refs++;
     c.id = V4L2_CID_BRIGHTNESS;
     c.value = 3;
     cam_model.unplug_in_wait = 1;
@@ -1594,6 +1642,8 @@ static void row_unplug(void)
     CHECK("the transfers were retired", queue.count == 0);
     CHECK("the function was let go", the_function->priv == 0);
     CHECK("the discard count reads ENODEV", discarded() == -1);
+    CHECK("the camera record outlives USB detach", video.refs == 1 && video.priv == cam);
+    v4l2_put(&video);
     CHECK("every block of the camera's is freed with the last reference",
           kheap_host_blocks == blocks);
     finish();
