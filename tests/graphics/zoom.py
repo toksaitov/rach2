@@ -917,21 +917,22 @@ class Start(Case):
 
         The session ends first, and Zoom with it, so that the change is the
         user's alone and the second session's start, which copies
-        /etc/skel over nothing the home has, is what could lose it."""
+        /etc/skel over nothing the home has, is what could lose it. The
+        file is read as the user, who controls its path."""
         if not CONF.exists():
             raise Failed("the desktop user has no %s" % CONF)
-        owner = CONF.stat().st_uid
+        owner = os.lstat(CONF).st_uid
         if owner != UID:
             raise Failed("%s belongs to uid %d" % (CONF, owner))
         session_stop()
-        found = re.search(r"(?m)^%s=(\w+)$" % SETTING, CONF.read_text())
+        found = re.search(r"(?m)^%s=(\w+)$" % SETTING, as_user(["cat", str(CONF)], self.env))
         old = found.group(1) if found else "true"
         new = "false" if old == "true" else "true"
         as_user(["python3", "-c", SET, str(CONF), SETTING, new], self.env)
         generation = session_start()
         self.attach()
-        text = CONF.read_text()
-        owner = CONF.stat().st_uid
+        text = as_user(["cat", str(CONF)], self.env)
+        owner = os.lstat(CONF).st_uid
         if owner != UID:
             raise Failed("%s belongs to uid %d in the second session" % (CONF, owner))
         if not re.search(r"(?m)^%s=%s$" % (SETTING, new), text):
