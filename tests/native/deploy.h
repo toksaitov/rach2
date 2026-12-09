@@ -13,6 +13,7 @@ struct nd_config {
     unsigned echo_port, datagram_port, uid;
     char nonce[65], account[64], archive[4096], archive_sha[65], expected_archive[65],
         kernel_sha[65], maps_sha[65];
+    char ids[1024]; /* the native ids of maps' idmap lines, separated by spaces */
     uint64_t kernel_size;
 };
 struct nd_process {

@@ -178,6 +178,7 @@ static int maps(struct nd_config *c)
     char path[4096], line[4096], actual[65], *save, *word;
     uint64_t bytes;
     unsigned accounts = 0, ports = 0;
+    int ids;
     FILE *file;
     if (!nd_format(path, sizeof(path), "%s/tree/tests/native/maps", c->payload))
         return 0;
@@ -190,12 +191,23 @@ static int maps(struct nd_config *c)
         if (sscanf(line, "account %63s %u", c->account, &c->uid) == 2)
             accounts++;
         word = strtok_r(line, " \t\r\n", &save);
-        if (word == NULL || strcmp(word, "portmap"))
+        if (word == NULL || (strcmp(word, "portmap") && strcmp(word, "idmap")))
             continue;
+        ids = !strcmp(word, "idmap");
         while ((word = strtok_r(NULL, " \t\r\n", &save)) != NULL) {
             unsigned old, mapped;
             char tail;
-            if (sscanf(word, "%u:%u%c", &old, &mapped, &tail) == 2 && old == 7502) {
+            size_t used = strlen(c->ids);
+            if (*word == '#')
+                break;
+            if (sscanf(word, "%u:%u%c", &old, &mapped, &tail) != 2)
+                continue;
+            if (ids && snprintf(c->ids + used, sizeof(c->ids) - used, "%s%u", used ? " " : "",
+                                mapped) >= (int)(sizeof(c->ids) - used)) {
+                fclose(file);
+                return 0;
+            }
+            if (!ids && old == 7502) {
                 c->datagram_port = mapped;
                 ports++;
             }
