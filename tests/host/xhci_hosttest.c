@@ -4166,7 +4166,7 @@ int main(int argc, char **argv)
         while (xhci_poll(hc, &completion) == 1) {
             got++;
         }
-        CHECK("and the eight are polled", got == 8);
+        CHECK("and every queued completion is polled", got == XHCI_COMPLETIONS);
         CHECK("the event is taken by the next drain", xhci_events(hc) == 1);
         CHECK("and polled then", xhci_poll(hc, &completion) == 1 && completion.generation == 0x60);
     }

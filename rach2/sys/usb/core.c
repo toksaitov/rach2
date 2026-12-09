@@ -3813,7 +3813,7 @@ static int configuration_take(struct usb_device_state *d)
                 d->interface.class_code = fs->f.interface[0].setting[0].class_code;
                 d->interface.subclass = fs->f.interface[0].setting[0].subclass;
                 d->interface.protocol = fs->f.interface[0].setting[0].protocol;
-                d->interface.config_value = config[5];
+                d->interface.config_value = fs->f.config;
                 break;
             }
         }
