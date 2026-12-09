@@ -5,7 +5,7 @@
 #
 #   debian-ref.sh fetch
 #   debian-ref.sh prepare [-n]
-#   debian-ref.sh run [-p PROFILE] [-c CPUS] [-m MIB] [-g CLASS] [-d] [-l]
+#   debian-ref.sh run [-p PROFILE] [-c CPUS] [-m MIB] [-g CLASS] [-a] [-d] [-l]
 #                     [-r RECORD] [-u SOCKET] [-i FILE]... [-o FILE]... COMMAND
 #
 # `fetch` downloads the pinned cloud image that `image` names and checks its
@@ -30,7 +30,15 @@
 # exits with COMMAND's status, or 1 when a file of -o cannot be copied.
 # With -u the guest has a qemu-xhci controller with a usb-redir device on
 # it, connected to the usbredir server listening on the Unix socket SOCKET,
-# such as tests/fixtures/uvcredir's camera.
+# such as tests/fixtures/uvcredir's camera. With -a it has HD Audio, an
+# intel-hda with a duplex codec on QEMU's none backend, as etude gives a
+# machine of audio `hda` and backend `none`, such as the obs suite's.
+#
+# Under a GL display, virgl, virgl-llvmpipe or venus, QEMU loads the Mesa
+# that tests/graphics/host-mesa.sh unpacked in this tree, when it has, as
+# etude's guests do: its libraries first in LD_LIBRARY_PATH, its gbm backend
+# in GBM_BACKENDS_PATH and, for venus, its lavapipe's ICD; and Mesa keeps its
+# shaders in build/cache/mesa-host, as etude's Mesa does.
 #
 # On a machine with an installed site policy, /etc/rach2/etude-site or the
 # file ETUDE_SITE names, `run` runs as one claim of the site's ledger through
@@ -129,6 +137,18 @@ machine()
     words="$ACCEL_OPTS -smp $2 -m ${3}M -machine q35 -nodefaults -no-reboot $fw_opts"
     words="$words -drive file=$4,if=virtio,format=qcow2 $NET_OPTS -device virtio-rng-pci"
     words="$words $DISPLAY_OPTS"
+    glenv=
+    case $1 in
+        virgl|virgl-llvmpipe|venus)
+            glenv="MESA_SHADER_CACHE_DIR=$tree/build/cache/mesa-host"
+            mesa=$tree/build/cache/host-mesa/root
+            if [ -d "$mesa/usr/lib/x86_64-linux-gnu" ]; then
+                glenv="$glenv LD_LIBRARY_PATH=$mesa/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+                glenv="$glenv GBM_BACKENDS_PATH=$mesa/usr/lib/x86_64-linux-gnu/gbm"
+                [ "$1" != venus ] || glenv="$glenv VK_DRIVER_FILES=$mesa/usr/share/vulkan/icd.d/lvp_icd.json"
+            fi
+            ;;
+    esac
 }
 
 free_port()
@@ -258,14 +278,15 @@ admitted()
 run()
 {
     profile=std-vga cpus=8 mib=8192 class=performance done=0 light=0 record='' ins='' outs=''
-    usbredir=''
+    usbredir='' audio=0
     site=${ETUDE_SITE:-/etc/rach2/etude-site}
-    while getopts p:c:m:g:dlr:u:i:o: o; do
+    while getopts p:c:m:g:adlr:u:i:o: o; do
         case $o in
             p) profile=$OPTARG ;;
             c) cpus=$OPTARG ;;
             m) mib=$OPTARG ;;
             g) class=$OPTARG ;;
+            a) audio=1 ;;
             d) done=1 ;;
             l) light=1 ;;
             r) record=$OPTARG ;;
@@ -304,8 +325,10 @@ run()
     machine "$profile" "$cpus" "$mib" "$work/run.qcow2"
     [ -z "$usbredir" ] || words="$words -device qemu-xhci,id=redirxhci
         -chardev socket,id=usbredir,path=$usbredir -device usb-redir,chardev=usbredir,bus=redirxhci.0"
-    # shellcheck disable=SC2086 # words
-    qemu-system-x86_64 $words -serial file:"$work/console.log" -monitor none &
+    [ "$audio" = 0 ] || words="$words -audiodev none,id=audio0 -device intel-hda,id=hda
+        -device hda-duplex,bus=hda.0,audiodev=audio0"
+    # shellcheck disable=SC2086 # words and glenv
+    env $glenv qemu-system-x86_64 $words -serial file:"$work/console.log" -monitor none &
     qemu=$!
     opts="-i $key -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
     tries=0
@@ -328,6 +351,10 @@ run()
         echo "qemu $(qemu-system-x86_64 --version | head -n 1)"
         echo "image $(basename "$base") sha512 $(pin sha512)"
         echo "snapshot $(pin snapshot)"
+        [ "$audio" = 0 ] || echo "audio hda none"
+        case $glenv in
+            *LD_LIBRARY_PATH=*) echo "host_mesa $(awk '$1 == "mesa-libgallium" { print $2 }' "$mesa/../stamp")" ;;
+        esac
         [ -z "${DEBIAN_REF_CLAIM:-}" ] || echo "claim $DEBIAN_REF_CLAIM"
         sh "$tree/tests/graphics/runners/common.sh" host
     } > "$work/record"
@@ -372,7 +399,7 @@ case ${1:-} in
     prepare) shift; prepare "$@" ;;
     run) shift; run "$@" ;;
     *)
-        echo "usage: debian-ref.sh fetch | prepare [-n] | run [-p PROFILE] [-c CPUS] [-m MIB] [-g CLASS] [-d] [-l] [-r RECORD] [-u SOCKET] [-i FILE]... [-o FILE]... COMMAND" >&2
+        echo "usage: debian-ref.sh fetch | prepare [-n] | run [-p PROFILE] [-c CPUS] [-m MIB] [-g CLASS] [-a] [-d] [-l] [-r RECORD] [-u SOCKET] [-i FILE]... [-o FILE]... COMMAND" >&2
         exit 2
         ;;
 esac

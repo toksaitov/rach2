@@ -163,7 +163,7 @@ The Debian references are stored in [`ref/debian`](ref/debian/Readme.md), a dire
 | `virtio-vga` | `virtio-vga` | 1af4:1050, 0300 | SeaBIOS | virtio-gpu with a VGA for the firmware and GRUB |
 | `virtio-gpu` | `virtio-gpu-pci` | 1af4:1050, 0380 | OVMF | virtio-gpu alone |
 | `virgl` | `virtio-vga-gl` with egl-headless | 1af4:1050, 0300 | SeaBIOS | the host's GL through virglrenderer, on the testing PC |
-| `virgl-llvmpipe` | `virtio-vga-gl` with egl-headless | 1af4:1050, 0300 | not booted | `virgl` with the host's GL on llvmpipe, for Rach2's `obs` suite on the testing PC |
+| `virgl-llvmpipe` | `virtio-vga-gl` with egl-headless | 1af4:1050, 0300 | SeaBIOS | `virgl` with the host's GL on llvmpipe, for the `obs` suite and its Debian reference on the testing PC |
 | `venus` | `virtio-vga-gl` with Venus, blobs and egl-headless | 1af4:1050, 0300 | SeaBIOS | Vulkan through Venus over the host's lavapipe, GL on llvmpipe, on the testing PC |
 | `none` | none | none | OVMF | vkms inside the guest, which a run loads with `modprobe vkms` |
 
@@ -221,7 +221,7 @@ One guest on the profile draws on the GPU at a time, since the host lost its Dir
 The `venus` profile gives the guest Vulkan through Venus, over the host's lavapipe, with its frames on screen: QEMU's `virtio-vga-gl` with `venus=on,blob=on,hostmem=4G`, the guest's RAM a shared memfd, and egl-headless on WSL's render node with QEMU's GL on llvmpipe. Three things in QEMU's environment make it work, and etude, `rach2/qemu_devices.sh` and the Debian guest set them alike:
 
 * `GALLIUM_DRIVER=llvmpipe`: Venus's frames are black when QEMU's GL is Mesa's d3d12 driver on the RTX 4080, so Venus and `virgl` are two profiles (run 2, step 6).
-* `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json`: virglrenderer's render server, which QEMU starts and which inherits the environment, takes lavapipe as the Vulkan device it relays. Etude names the lavapipe of [the host's Mesa](#the-hosts-mesa) in its place.
+* `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json`: virglrenderer's render server, which QEMU starts and which inherits the environment, takes lavapipe as the Vulkan device it relays. Etude and the Debian guest name the lavapipe of [the host's Mesa](#the-hosts-mesa) in its place.
 * `LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libm.so.6`: llvmpipe's compiled shaders look libm's functions up in the process's global scope, and `/usr/libexec/virgl_render_server` links only libvulkan and libc, so without the preload a shader that calls one, such as dEQP-VK's `float_controls2` cases on Mesa 26.1's Venus, calls address 0, and the render server dies of the segmentation fault.
 
 lavapipe exports memory and fences as dma-bufs and sync files only through `/dev/udmabuf`, which WSL's kernel lacks; without it lavapipe drops `VK_EXT_image_drm_format_modifier`, `VK_KHR_external_fence_fd` and `VK_KHR_external_semaphore_fd`, and Venus stops at Vulkan 1.2 with no swapchain. Root loads the module after each start of WSL ([tools/Readme.md](../../tools/Readme.md#the-testing-host)), and the account that runs QEMU must be in `kvm`, the group of `/dev/udmabuf`. lavapipe exports through udmabuf every allocation that Venus maps, and the module makes no buffer over its `size_limit_mb`, 64 MiB by default: with 64, an allocation over 64 MiB on Venus fails on the host, the guest's `vkMapMemory` returns `VK_ERROR_MEMORY_MAP_FAILED`, the render server logs "failed to look up object N of type 8" and the context's ring goes fatal (measured in the Debian guest at 64 and 65 MiB): the lines that dEQP-VK's huge `cube_array` crash and a vkd3d-proton test's stall there gave. A host whose Venus runs on a GPU does not export through udmabuf, so `load.sh` sets the limit to 16384, a guest's whole memory.
@@ -238,12 +238,7 @@ QEMU's GL and Venus's render server load Ubuntu 26.04's Mesa 26.0.8-1ubuntu0.3, 
 
 On a WSL host, where `/dev/dxg` exists, `make components`, which etude's preparation runs in every tree, runs [`host-mesa.sh`](host-mesa.sh). It fetches the packages [`host-mesa.list`](host-mesa.list) pins, `mesa-libgallium`, `libegl-mesa0`, `libgbm1`, `mesa-vulkan-drivers` and `libllvm21`, from Ubuntu's snapshot of 2026-11-25, checks their SHA-256 and unpacks them with `dpkg-deb` under `build/cache/host-mesa/root`; the host's shared `/var/cache/rach2-downloads` keeps the packages, so that each tree after the first copies them from there. Under each GL display, `virgl`, `virgl-llvmpipe` and `venus`, etude puts the unpacked libraries first in QEMU's `LD_LIBRARY_PATH`, which the render server inherits, their gbm backend in `GBM_BACKENDS_PATH`, and under `venus` their lavapipe's ICD in `VK_DRIVER_FILES` ([etude's Readme](../../tools/etude/Readme.md)). A tree without the directory leaves QEMU the system's Mesa.
 
-`rach2/qemu_devices.sh`, and with it `debian-ref.sh`, leaves QEMU's library path to its caller, so a Debian reference drawn on the same Mesa takes the two variables in the command's environment:
-
-    lib=$PWD/build/cache/host-mesa/root/usr/lib/x86_64-linux-gnu
-    LD_LIBRARY_PATH=$lib GBM_BACKENDS_PATH=$lib/gbm sh tests/graphics/runners/debian.sh deqp -p virgl OUT ...
-
-Under `venus` it names the system's lavapipe ICD, whose library is `libvulkan_lvp.so` by name alone, which the library path finds among the unpacked ones.
+The Debian guest's `run` gives its QEMU the same variables under the same three displays, with Mesa's shaders in `build/cache/mesa-host` as etude keeps them, and records the Mesa as `host_mesa`, so a Debian reference drawn on a GL display draws on the Mesa that Rach2's cases draw on. `rach2/qemu_devices.sh` alone, as the run scripts use it, leaves QEMU's library path to its caller.
 
 Measured on the testing PC with `machine.virgl.deqp-gles2-sample` alone under KVM: on 26.0.8 the case passed in 10 s, dEQP's 86 cases in 3 s, 82 passing and 4 failing as in the reference, with the GPU at 5 to 17% while they ran; on 26.2.4 the guest printed dEQP's start line and nothing more for 10 minutes, with QEMU at 600% of a processor and the GPU at 0%.
 
