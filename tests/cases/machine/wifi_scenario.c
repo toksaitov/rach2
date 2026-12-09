@@ -581,6 +581,44 @@ static void case_wpa2(struct wifi *w)
 
 /* ---- the security case (16b) ---- */
 
+/* The scan flags of network A under each profile that profile_row starts:
+ * an extended regular expression that each of its access points' flags
+ * match, and one that none may match, or "". */
+static const struct {
+    const char *profile, *match, *refuse;
+} PROFILE_FLAGS[] = {
+    {"open", "ESS", "WPA|RSN|WEP|OSEN"}, {"tkip", "WPA-PSK-TKIP", ""},
+    {"wpa2", "WPA2-PSK-CCMP", "SAE"},    {"sae", "SAE", "PSK"},
+    {"transition", "PSK[+]SAE", ""},
+};
+
+/**
+ * Scan until every access point of network A that the station lists shows
+ * `profile`'s protection. A scan that misses an access point's beacon
+ * leaves its entry from before the guest changed its security, since the
+ * kernel keeps an entry for 30 s as Linux's cfg80211 does, and wifi(1)
+ * takes the strongest entry of the name, which may be the old one: with
+ * the host loaded, a join under the open profile met an entry left from
+ * TKIP and was asked a passphrase. A profile the table lacks is not waited
+ * for.
+ */
+static void heard(struct wifi *w, const char *profile)
+{
+    size_t i;
+
+    for (i = 0; i < sizeof(PROFILE_FLAGS) / sizeof(PROFILE_FLAGS[0]); i++)
+        if (strcmp(PROFILE_FLAGS[i].profile, profile) == 0)
+            break;
+    if (i == sizeof(PROFILE_FLAGS) / sizeof(PROFILE_FLAGS[0]))
+        return;
+    sta(w, NULL,
+        "until wifi scan > /dev/null; wpa_cli -i wlan0 scan_results | "
+        "awk -v m='%s' -v r='%s' '$5 == \"" NET_A "\" { n++; "
+        "if ($4 ~ m && (r == \"\" || $4 !~ r)) k++ } END { exit !(n > 0 && k == n) }'; "
+        "do :; done",
+        PROFILE_FLAGS[i].match, PROFILE_FLAGS[i].refuse);
+}
+
 /**
  * Join network A, now with `profile`'s security, after forgetting it, with
  * `psk`, or none for an open network; wait for the lease, and check
@@ -597,6 +635,8 @@ static void profile_row(struct wifi *w, const char *id, const char *profile, con
     sta(w, NULL, "wifi forget " NET_A " > /dev/null 2>&1; true");
     if (profile != NULL && ap(w, NULL, "wifiap start %s", profile) != 0)
         net_fail(&w->u, "the guest did not start %s", profile);
+    if (profile != NULL)
+        heard(w, profile);
     if (psk != NULL) {
         joined = join_psk(w, NET_A, psk, &text);
     } else {
