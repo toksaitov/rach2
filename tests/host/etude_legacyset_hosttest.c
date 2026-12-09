@@ -3274,7 +3274,7 @@ static int guest_site(void)
     if (realpath(strcmp(guest_arch, "x86_64") == 0 ? "build/x86_64" : "build", guest_build) == NULL)
         guest_build[0] = '\0';
     for (i = 0; i < sizeof(needed) / sizeof(needed[0]); i++) {
-        snprintf(file, sizeof(file), "%s/%s", guest_build, needed[i]);
+        fix_format(file, sizeof(file), "%s/%s", guest_build, needed[i]);
         if (guest_build[0] == '\0' || access(file, R_OK) != 0) {
             printf("etude-legacyset-test: fail: cannot run the guest cases: %s is not built\n",
                    file);
