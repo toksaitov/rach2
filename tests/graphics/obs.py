@@ -80,6 +80,14 @@ SCREEN_KINDS = ("pipewire-screen-capture-source", "pipewire-desktop-capture-sour
 # The recording and the tone.
 SECONDS = 10
 FPS = 30
+# The recording made and removed before the one judged. OBS gives each
+# DMA-BUF of its screen source back to PipeWire before its graphics thread
+# draws it. A session's first recording converts and reads back its first
+# frames slowly, in up to 35 and 88 ms against medians of 0.03 and 10 ms;
+# while OBS's PipeWire thread waits for the graphics thread, portal-wlr
+# refills the buffer given back, and the file shows a newer picture before an
+# older one (dev-log/upstream.md).
+WARMUP_SECONDS = 2
 TONE_HZ = 1000
 TONE_DBFS = -12.0
 TONE_SECONDS = 8
@@ -949,9 +957,9 @@ class Run:
                "Desktop Audio on %s" % (VERSION, width, height, FPS, kind, got[0], got[1], monitor)
 
     def row_record(self):
-        """Draw the pattern with its marks full screen, record SECONDS with
-        the tone played into the default sink, and keep the file as
-        RECORDING."""
+        """Draw the pattern with its marks full screen, record WARMUP_SECONDS
+        and remove the file, record SECONDS with the tone played into the
+        default sink, and keep the file as RECORDING."""
         ws = self.ws
         log = WORK / "pattern.log"
         self.client = user_start([str(self.pattern), "-f", "-m"], self.state, log)
@@ -972,32 +980,53 @@ class Run:
                 raise Failed("%s: status %d: %s" % (" ".join(line), run.returncode, run.stdout.strip()))
         wav = WORK / "tone.wav"
         tone(wav)
-        ws.request("StartRecord")
-        while not ws.request("GetRecordStatus").get("outputActive"):
-            pause(0.2)
+        self.start_recording()
+        path = self.stop_recording(WARMUP_SECONDS)[0]
+        if path and Path(path).is_file():
+            Path(path).unlink()
+        before = ws.request("GetStats")
+        self.start_recording()
         player = user_start(["paplay", "--device=" + sink, str(wav)], self.state, WORK / "paplay.log")
+        path, duration, stats = self.stop_recording(SECONDS)
+        if player.wait() != 0:
+            raise Failed("paplay: status %d: %s" % (player.returncode,
+                                                    (WORK / "paplay.log").read_text().strip()))
+        if not path or not Path(path).is_file():
+            raise Failed("OBS wrote no file: %r" % path)
+        shutil.copyfile(path, RECORDING)
+        RECORDING.chmod(0o644)
+        # The render counts are the session's; OBS resets the output's when a
+        # recording starts.
+        rendered, skipped = (stats.get(k, 0) - before.get(k, 0) for k in (
+            "renderTotalFrames", "renderSkippedFrames"))
+        return "%s, %d bytes, %d ms; while it recorded, OBS rendered %d frames, skipped %d, " \
+               "output skipped %d of %d" % (
+                   path, RECORDING.stat().st_size, duration, rendered, skipped,
+                   stats.get("outputSkippedFrames", 0), stats.get("outputTotalFrames", 0))
+
+    def start_recording(self):
+        """Start OBS's recording and wait until its output is active."""
+        self.ws.request("StartRecord")
+        while not self.ws.request("GetRecordStatus").get("outputActive"):
+            pause(0.2)
+
+    def stop_recording(self, seconds):
+        """Wait until the recording has lasted `seconds` by OBS's count, stop
+        it and wait until its output is inactive. Return the file's path, the
+        duration in ms, and OBS's GetStats read just before the stop."""
+        ws = self.ws
         while True:
             status = ws.request("GetRecordStatus")
-            if status.get("outputDuration", 0) >= SECONDS * 1000:
+            if status.get("outputDuration", 0) >= seconds * 1000:
                 break
             if not status.get("outputActive"):
                 raise Failed("the recording stopped after %d ms" % status.get("outputDuration", 0))
             pause(0.2)
         stats = ws.request("GetStats")
         path = ws.request("StopRecord").get("outputPath", "")
-        if player.wait() != 0:
-            raise Failed("paplay: status %d: %s" % (player.returncode,
-                                                    (WORK / "paplay.log").read_text().strip()))
         while ws.request("GetRecordStatus").get("outputActive"):
             pause(0.2)
-        if not path or not Path(path).is_file():
-            raise Failed("OBS wrote no file: %r" % path)
-        shutil.copyfile(path, RECORDING)
-        RECORDING.chmod(0o644)
-        return "%s, %d bytes, %d ms; OBS rendered %d frames, skipped %d, output skipped %d of %d" % (
-            path, RECORDING.stat().st_size, status.get("outputDuration", 0),
-            stats.get("renderTotalFrames", 0), stats.get("renderSkippedFrames", 0),
-            stats.get("outputSkippedFrames", 0), stats.get("outputTotalFrames", 0))
+        return path, status.get("outputDuration", 0), stats
 
     def stop(self):
         """Stop the pattern client by SIGTERM and OBS by SIGINT, and wait for
