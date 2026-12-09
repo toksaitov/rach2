@@ -135,7 +135,7 @@
         },
         {
           "assertion_id": "bus",
-          "checks": "the bus id that org.freedesktop.DBus.GetId returns to the probe equals the one PipeWire, WirePlumber and the portal hold",
+          "checks": "the bus id that org.freedesktop.DBus.GetId returns to the probe equals the one PipeWire, WirePlumber and the portal hold, and the bus gives a connection of each of them by its peer pid",
           "source": "scenario"
         },
         {
@@ -378,7 +378,7 @@
         },
         {
           "assertion_id": "bus",
-          "checks": "the bus id that org.freedesktop.DBus.GetId returns to the probe equals the one PipeWire, WirePlumber and the portal hold",
+          "checks": "the bus id that org.freedesktop.DBus.GetId returns to the probe equals the one PipeWire, WirePlumber and the portal hold, and the bus gives a connection of each of them by its peer pid",
           "source": "scenario"
         },
         {
@@ -638,7 +638,7 @@
         },
         {
           "assertion_id": "bus",
-          "checks": "the bus id that org.freedesktop.DBus.GetId returns to the probe equals the one PipeWire, WirePlumber and the portal hold",
+          "checks": "the bus id that org.freedesktop.DBus.GetId returns to the probe equals the one PipeWire, WirePlumber and the portal hold, and the bus gives a connection of each of them by its peer pid",
           "source": "scenario"
         },
         {
