@@ -277,7 +277,40 @@ At `milestone/88-desktops` f7edaced2, which has #5974's fix, on the zoom suite's
 
 Pictures: `build/user-test/4/qemu/` in the same clone, `C-...`.
 
-The tested build, at f7edaced2, is linked into `build/user-test/tree/` of that clone: the kernel, `zoom-test.disk` and the GRUB disk `user-test-grub.disk` made from the same root, and the emulated camera. The owner starts it on the testing host as toksaitov-v with
+### Round 5, QEMU (#5955)
+
+At `milestone/88-desktops` 9029dc48a, which has the fixes of #5975, #5976, #5978 and #5979, on the zoom suite's root rebuilt there, on `virtio-vga-gl` with virgl over llvmpipe and the camera, where labwc and Sway render with GLES2 as on the Lenovo: OBS's checkboxes and Open Selector, IBus Preferences, the Crysis entry, and the portal's chooser as Zoom asks for it, the checks the manager added to the round. Keys and pointer went through QMP, pictures through `zoom.py`'s wlr-screencopy. One fault card, #5980.
+
+| Check | Result | Cards | Measured |
+|---|---|---|---|
+| #5976, OBS's checkboxes | pass | | OBS's window 2.79 s after the menu, its first-run wizard's radio buttons drawn; Settings 0.56 s, every checkbox of General drawn, ticked or not; "Open stats dialog on startup" ticked and "Snap Sources to other sources" unticked by one click each; the screen source's "Show Cursor" drawn and toggled off and on; OBS mapped `libqsvg.so`, `libqsvgicon.so` and, with `XDG_CURRENT_DESKTOP=XFCE`, `libqgtk3.so`; Output's Browse opened GTK's "Select Recording Directory" in 0.32 s |
+| #5978, OBS | pass | | OK on a new Screen Capture (PipeWire) source: the chooser's blue tint over the whole screen, (21, 53, 91) over black, and its border, (53, 132, 228), in the picture taken 2.5 s after, with no pointer motion; a click picked Virtual-1 and the preview showed the live desktop. Open Selector showed the veil again, Esc took it away with nothing captured, and Open Selector and a click picked again |
+| #5978, Zoom | pass | | in the test meeting, joined at 07:51 (UTC+6) by the desktop's `zoommtg:` handler as `Rach2 Test`, with one participant and no video, Zoom's Share said "Sharing is not turned on. The host isn't allowing sharing for this meeting." and started no chooser, the meeting's limit as in round 1; the speaker and microphone tests ended "Your device is working properly!"; Leave meeting ended it at 07:52. The portal's request as Zoom makes it, CreateSession, SelectSources for one monitor and Start, run as the desktop user: in Xfce the veil showed while SelectSources waited, a click picked, and Start gave one monitor stream of 1280x800; in Sway the same, with the veil as noted below |
+| #5975, IBus Preferences | pass | | the menu's search `ibus` and Enter: "The IBus daemon is not running. Do you wish to start it?" 0.46 s after Enter; Yes: IBus's notice of its start 0.37 s after; OK: the IBus Preferences window 0.38 s after, its four tabs and its checkboxes drawn |
+| #5979, Crysis | pass | | the menu's search `crysis` and Enter: "Crysis cannot start", saying that the copy goes in `/data/crysis/game`, 0.48 s after Enter; Close left no process |
+| `python3` and HTTPS | fail | #5980 | `zoom.py`'s `meeting_link()` stopped on `CERTIFICATE_VERIFY_FAILED`: Debian's Python 3.13, `python3` since #5975, loads Debian's OpenSSL, which looks for certificates in `/usr/lib/ssl`, absent from the root, while `python3.14` opened the same page. The Zoom check above ran after `/usr/lib/ssl/cert.pem` and `/usr/lib/ssl/certs` were linked to the root's bundle by hand in the machine's overlay |
+
+The card: #5980, `python3` refusing every HTTPS certificate, which also stopped the Zoom meeting cases, whose `zoom.py` runs with `python3`.
+
+Seen, and not filed:
+
+* In Sway the chooser draws its dark veil, 40% black, at once, but over Sway's black background it shows only on the bar, whose grey goes from 50 to 30; the blue tint and border come at the first pointer motion, since Sway gives slurp's new surface the pointer only then. labwc gives it at once.
+* IBus Preferences, with no IBus daemon in the session, asks to start one, and the daemon it starts shows IBus's own notices: that the Wayland session should start IBus, and which variables to export. The preferences window follows.
+* Zoom's meeting window grew past the screen's right edge when its participants panel opened, until it was maximized.
+
+Pictures: `build/user-test/5/qemu/` in the same clone: `O-...` for OBS, `P-...` for the portal's request in Xfce, `S-...` in Sway, `Z-...` for Zoom, `I-...` for IBus and `C-...` for Crysis.
+
+### Round 6, QEMU (#5955)
+
+At `milestone/88-desktops` 505298143, which has #5980's fix, on the zoom suite's root rebuilt there, on `virtio-vga-gl` with virgl over llvmpipe and the camera: #5980 again. No fault card; the round found nothing.
+
+| Check | Result | Cards | Measured |
+|---|---|---|---|
+| #5980 | pass | | `/usr/lib/ssl/cert.pem` and `/usr/lib/ssl/certs` link to the root's bundle; as the desktop user, `python3` opened `https://zoom.us/test` with status 200 through `/usr/lib/ssl/cert.pem`, from a script and in the desktop's terminal; `zoom.py`'s `meeting_link()` gave the test meeting's number and password |
+
+Pictures: `build/user-test/6/qemu/` in the same clone: `H-...` for the terminal and `G-...` for the tested GRUB disk's menu.
+
+The tested build, at 505298143, is linked into `build/user-test/tree/` of that clone: the kernel, `zoom-test.disk` and the GRUB disk `user-test-grub.disk` made from the same root, and the emulated camera. The owner starts it on the testing host as toksaitov-v with
 
 ```
 sh ~/rach2/build/user-test/tools/boot.sh -l -v 1 ~/rach2/build/user-test/tree ~/rach2/build/user-test/run/owner
