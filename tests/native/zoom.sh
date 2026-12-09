@@ -73,8 +73,9 @@ set -eu
 check=${1:-}
 tag=zoom
 conf_state='' made='' modules='' found_sink='' found_source=''
-# 1 once the case has found no Zoom running, so that every process of Zoom's
-# that runs as the desktop user is of its own session.
+# 1 once the case's own session runs, which xfce_start starts only when no
+# process of the desktop user is left, so that every process of Zoom's that
+# runs as the desktop user is of that session.
 owns=0
 # The participant check's directory, which only root reaches, and how long
 # the meeting waits there for an answer.
@@ -130,12 +131,12 @@ cleanup()
         start) rm -f "$captures"/preview-*.png ;;
     esac
     case $conf_state in
-        kept) as_desk cp -p "$found/zoomus.conf" "$conf" ;;
-        absent) as_desk rm -f "$conf" ;;
+        kept) as_user cp -p "$found/zoomus.conf" "$conf" ;;
+        absent) as_user rm -f "$conf" ;;
         *) true ;;
     esac || echo "zoom: cleanup: $conf not put back" >&2
     for path in $made; do
-        as_desk rm -rf "$path" || echo "zoom: cleanup: $path not removed" >&2
+        as_user rm -rf "$path" || echo "zoom: cleanup: $path not removed" >&2
     done
 }
 
@@ -158,12 +159,12 @@ keep_found()
     [ -d "$home" ] || fail "no home of $desk"
     conf=$home/.config/zoomus.conf
     for path in "$home/.zoom" "$home/.cache/zoom"; do
-        as_desk test -e "$path" || made="$made $path"
+        as_user test -e "$path" || made="$made $path"
     done
     rm -rf "$found"
     install -d -o "$desk" -m 0700 "$found"
-    if as_desk test -e "$conf"; then
-        as_desk cp -p "$conf" "$found/zoomus.conf" || fail "$conf could not be kept"
+    if as_user test -e "$conf"; then
+        as_user cp -p "$conf" "$found/zoomus.conf" || fail "$conf could not be kept"
         conf_state=kept
     else
         conf_state=absent
@@ -302,11 +303,11 @@ done
 [ -x /opt/zoom/zoom ] || fail "no /opt/zoom/zoom: the root was built without the apps layer"
 echo "zoom: version: $(cat /opt/zoom/version.txt 2> /dev/null)"
 [ -z "$(zoom_pids)" ] || fail "a process of /opt/zoom runs before the case"
-owns=1
 rm -rf "$captures"
 mkdir -m 0700 "$captures"
 keep_found
 xfce_start || fail "the Xfce session did not start"
+owns=1
 wait_for pulse_up || fail "PulseAudio does not answer"
 if [ "$check" = meeting ]; then
     rm -rf "$held"

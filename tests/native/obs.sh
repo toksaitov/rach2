@@ -312,7 +312,7 @@ for l in "$priv/config/obs-studio/logs"/*.txt; do
 done
 [ -n "$found" ] || fail "OBS wrote no log"
 log=$here/obs.log
-as_desk cat "$found" > "$log" || fail "OBS's log $found could not be read"
+as_user cat "$found" > "$log" || fail "OBS's log $found could not be read"
 grep -iE 'vaapi|x264|encoder|texture|fallback|pipewire|pulse|output |skipped|lagged|drawn frames|frames output|gpu_encode|error|fail' "$log" |
     sed 's/^/obs: log: /' | head -n 200
 
@@ -348,12 +348,12 @@ name=${file#"$priv/rec/"}
 case $name in
     "$file" | '' | */* | . | ..) fail "file: OBS named ${file:-no file}, not a file of $priv/rec" ;;
 esac
-size=$(as_desk stat -c %s -- "$file") && [ "$size" -gt 0 ] ||
+size=$(as_user stat -c %s -- "$file") && [ "$size" -gt 0 ] ||
     fail "file: OBS's recording $file is empty or cannot be read"
 echo "obs: file: $file, $size bytes"
-as_desk bin/obsdecode measure "$file" $canvas_w 1000 -12 > decode.txt || fail "file: the recording did not decode"
+as_user bin/obsdecode measure "$file" $canvas_w 1000 -12 > decode.txt || fail "file: the recording did not decode"
 cat decode.txt
-as_desk rm -f -- "$file"
+as_user rm -f -- "$file"
 video=$(sed -n 's/^obsdecode: video: \([^ ]*\) \([0-9x]*\), \([0-9]*\) frames$/\1 \2 \3/p' decode.txt)
 # shellcheck disable=SC2086 # the decoder's words
 set -- $video
