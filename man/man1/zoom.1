@@ -124,3 +124,39 @@ its own, which stays on the screen;
 keeps that choice for later meetings, and the panel's
 .Dq Merge to meeting window
 docks it again.
+.Pp
+When
+.Pa ~/.config/zoomus.conf
+does not say
+.Ql xwayland=false ,
+as when the file is empty,
+.Pa ZoomLauncher
+sets
+.Ev QT_QPA_PLATFORM
+to
+.Ql xcb ,
+and
+.Nm
+runs as an X11 client through Xwayland.
+There a press misses its target when the only motion before it brought
+the pointer onto the window from another surface in one jump, as a
+program that moves the pointer may, where a mouse moved by hand also
+moves it over the window.
+On Rach2 in QEMU, with
+.Nm
+7.2.5 on labwc and the pointer moved through wlr-virtual-pointer, five
+such presses on the pages of the settings window were not taken, two of
+them reaching the home window under it, which came to the front, while
+nine presses after a motion over the settings window were taken.
+As a Wayland client, the image's setting,
+.Nm
+took all twelve presses of the same run, six of them such jumps, and
+under Linux on the laptop it took such jumps onto the buttons of its
+test meeting's dialogs.
+The press passes only through labwc and Xwayland, Debian's builds, and
+the xcb platform of
+.Nm Ns 's
+own Qt, all unchanged, and Qt's xcb platform delivers a press to the
+window the X server names; the fault is recorded in
+.Pa dev-log/88-desktops/upstream.md
+of the source tree.
