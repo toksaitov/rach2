@@ -132,6 +132,7 @@ struct v4l2_dev {
      * driver's `stream_on` has been called and takes buffers. */
     int streaming;
     int started;
+    int queue_error; /* the driver reported a stream failure */
     uint32_t order;
     struct v4l2_vbuf bufs[V4L2_BUFFERS_MAX];
 };
@@ -225,6 +226,9 @@ static void dev_free(struct v4l2_dev *dev)
         dev->bufs[i].held = NULL;
     }
     spin_unlock_irqrestore(&v4l2_lock, flags);
+    if (dev->ops->release) {
+        dev->ops->release(dev->priv);
+    }
     kfree(dev);
 }
 
@@ -318,7 +322,7 @@ struct v4l2_kbuf *v4l2_buffer_next(struct v4l2_dev *dev)
         return NULL;
     }
     flags = spin_lock_irqsave(&v4l2_lock);
-    if (!dev->gone && dev->started) {
+    if (!dev->gone && dev->started && !dev->queue_error) {
         for (i = 0; i < dev->nbufs; i++) {
             vb = &dev->bufs[i];
             if (vb->state == VB_QUEUED && !vb->held &&
@@ -366,6 +370,15 @@ void v4l2_buffer_done(struct v4l2_dev *dev, struct v4l2_kbuf *kbuf, uint32_t byt
     if (wake) {
         wq_wake(&dev->wq, WQ_DATA);
     }
+}
+
+void v4l2_queue_error(struct v4l2_dev *dev)
+{
+    uint32_t flags = spin_lock_irqsave(&v4l2_lock);
+
+    dev->queue_error = 1;
+    spin_unlock_irqrestore(&v4l2_lock, flags);
+    wq_wake_all(&dev->wq);
 }
 
 void v4l2_disconnect(struct v4l2_dev *dev)
@@ -417,6 +430,7 @@ static void queue_stop(struct v4l2_dev *dev)
         dev->bufs[i].state = VB_DEQUEUED;
     }
     dev->streaming = 0;
+    dev->queue_error = 0;
     spin_unlock_irqrestore(&v4l2_lock, flags);
     wq_wake_all(&dev->wq);
 }
@@ -705,12 +719,12 @@ static int32_t do_create_bufs(struct v4l2_file *f, struct v4l2_create_buffers *c
 }
 
 /** Whether a DQBUF that sleeps on `arg`, a device, has something to
- * answer: a filled buffer, the stream off, or the device gone. */
+ * answer: a filled buffer, a stream failure, the stream off, or removal. */
 static int dqbuf_ready(void *arg)
 {
     struct v4l2_dev *dev = arg;
     uint32_t i, flags = spin_lock_irqsave(&v4l2_lock);
-    int ready = dev->gone || !dev->streaming;
+    int ready = dev->gone || !dev->streaming || dev->queue_error;
 
     for (i = 0; !ready && i < dev->nbufs; i++) {
         ready = dev->bufs[i].state == VB_DONE;
@@ -748,6 +762,10 @@ static int32_t do_buf(struct v4l2_file *f, uint32_t request, struct v4l2_buffer 
             return -EINVAL;
         }
         flags = spin_lock_irqsave(&v4l2_lock);
+        if (dev->queue_error) {
+            spin_unlock_irqrestore(&v4l2_lock, flags);
+            return -EIO;
+        }
         vb = &dev->bufs[b->index];
         if (vb->state != VB_DEQUEUED || vb->held) {
             spin_unlock_irqrestore(&v4l2_lock, flags);
@@ -773,6 +791,10 @@ static int32_t do_buf(struct v4l2_file *f, uint32_t request, struct v4l2_buffer 
         if (!dev->streaming) {
             spin_unlock_irqrestore(&v4l2_lock, flags);
             return -EINVAL;
+        }
+        if (dev->queue_error) {
+            spin_unlock_irqrestore(&v4l2_lock, flags);
+            return -EIO;
         }
         best = NULL;
         for (i = 0; i < dev->nbufs; i++) {
@@ -967,11 +989,20 @@ static int32_t ctrl_query(struct v4l2_dev *dev, uint32_t id, struct v4l2_queryct
     return dev->ops->queryctrl(dev->priv, q);
 }
 
+/** Check that `index` is in `q`'s menu and that the device offers it. */
+static int32_t ctrl_menu_check(struct v4l2_dev *dev, const struct v4l2_queryctrl *q, int64_t index)
+{
+    if (index < q->minimum || index > q->maximum) {
+        return -EINVAL;
+    }
+    return dev->ops->check_menu ? dev->ops->check_menu(dev->priv, q->id, (int32_t)index) : 0;
+}
+
 /** Bring `*value` into the range and step of `q`, as Linux validates a new
  * value: an integer clamped and rounded to its step, a boolean made 0 or
  * 1, a menu's item checked. 0, or -EINVAL for a menu item past its range,
  * -EACCES for a control that cannot be written. */
-static int32_t ctrl_fit(const struct v4l2_queryctrl *q, int32_t *value)
+static int32_t ctrl_fit(struct v4l2_dev *dev, const struct v4l2_queryctrl *q, int32_t *value)
 {
     int64_t v = *value, step = q->step > 0 ? q->step : 1;
 
@@ -983,7 +1014,7 @@ static int32_t ctrl_fit(const struct v4l2_queryctrl *q, int32_t *value)
         return 0;
     }
     if (q->type == V4L2_CTRL_TYPE_MENU || q->type == V4L2_CTRL_TYPE_INTEGER_MENU) {
-        return v < q->minimum || v > q->maximum ? -EINVAL : 0;
+        return ctrl_menu_check(dev, q, v);
     }
     if (q->type == V4L2_CTRL_TYPE_BUTTON) {
         *value = 0;
@@ -1021,7 +1052,7 @@ static int32_t do_ctrl(struct v4l2_file *f, uint32_t request, struct v4l2_contro
         }
         return dev->ops->g_ctrl ? dev->ops->g_ctrl(dev->priv, c) : -EINVAL;
     }
-    if ((rc = prio_check(f)) < 0 || (rc = ctrl_fit(&q, &c->value)) < 0) {
+    if ((rc = prio_check(f)) < 0 || (rc = ctrl_fit(dev, &q, &c->value)) < 0) {
         return rc;
     }
     return dev->ops->s_ctrl ? dev->ops->s_ctrl(dev->priv, c) : -EACCES;
@@ -1079,7 +1110,7 @@ static int32_t ext_check(struct v4l2_dev *dev, uint32_t request, uint32_t which,
     }
     if (request != VIDIOC_G_EXT_CTRLS) {
         v = c->u.value;
-        rc = ctrl_fit(&q, &v);
+        rc = ctrl_fit(dev, &q, &v);
         c->u.value = v;
         return rc;
     }
@@ -1168,9 +1199,12 @@ static int32_t do_querymenu(struct v4l2_dev *dev, struct v4l2_querymenu *m)
     if (rc < 0) {
         return rc;
     }
-    if (q.type != V4L2_CTRL_TYPE_MENU || (int64_t)m->index < q.minimum ||
-        (int64_t)m->index > q.maximum || !(name = menu_item(m->id, (int32_t)m->index))) {
+    if (q.type != V4L2_CTRL_TYPE_MENU || !(name = menu_item(m->id, (int32_t)m->index))) {
         return -EINVAL;
+    }
+    rc = ctrl_menu_check(dev, &q, m->index);
+    if (rc < 0) {
+        return rc;
     }
     k_memset(&m->u, 0, sizeof(m->u));
     copy_text((char *)m->u.name, name, sizeof(m->u.name));
@@ -1558,7 +1592,7 @@ static short v4l2_poll(fd_entry_t *e, short events, struct wait_queue **wq)
     flags = spin_lock_irqsave(&v4l2_lock);
     if (dev->gone) {
         res = POLLERR | POLLHUP | POLLPRI;
-    } else if ((dev->owner && dev->owner != f) || !dev->streaming) {
+    } else if ((dev->owner && dev->owner != f) || !dev->streaming || dev->queue_error) {
         res = POLLERR;
     } else {
         for (i = 0; i < dev->nbufs; i++) {

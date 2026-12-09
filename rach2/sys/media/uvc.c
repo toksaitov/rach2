@@ -132,19 +132,22 @@ struct uvc_xfer {
     int busy; /* submitted and not yet reported */
 };
 
+/* A failed stream has stopped submitting but still needs STREAMOFF. */
+#define UVC_STREAM_STOPPED 0
+#define UVC_STREAM_RUNNING 1
+#define UVC_STREAM_FAILED  2
+
 /*
  * A camera. The pump (`attach`, `completion`, `gone`, `detach`) and the
  * V4L2 calls in process context share it; process context holds the big
  * lock, as every system call does, and touches what the pump touches with
  * interrupts off, so the pump runs on neither processor meanwhile
- * (`../usb/Readme.md`). The record goes with the last of its references:
- * the function's, dropped at `detach`, and one for each V4L2 call under
- * way, which may wake from a control request after the camera has gone.
+ * (`../usb/Readme.md`). The video device owns the camera record, and the
+ * function keeps its reference to the video device until `detach`.
  */
 struct uvc_camera {
     struct usb_function *function; /* NULL from `detach` on */
     struct v4l2_dev *video;        /* NULL from `detach` on */
-    int refs;
     int gone;
     int slot;              /* in `uvc_slots` */
     int attr;              /* the `uvc_discarded` file, 0 before it is made */
@@ -170,7 +173,7 @@ struct uvc_camera {
     uint32_t cur_interval;
 
     /* The stream, shared with the pump. */
-    int streaming;
+    int streaming;        /* UVC_STREAM_STOPPED, RUNNING or FAILED */
     int endpoint;         /* its endpoint handle */
     int iso;              /* whether its records are isochronous */
     int transfers;        /* records in use: `UVC_ISO_TRANSFERS` or two */
@@ -180,14 +183,13 @@ struct uvc_camera {
     struct uvc_xfer xfer[UVC_ISO_TRANSFERS];
 
     /* The frame being assembled, pump only but at a stream's start. */
-    int last_fid;           /* the FID of the last payload, -1 at the start */
-    uint32_t sequence;      /* the frame count, which every FID toggle advances */
-    struct v4l2_kbuf *cur;  /* the buffer being filled, or NULL */
-    uint32_t used;          /* its bytes */
-    int active;             /* the buffer has begun a frame */
-    int error;              /* the frame is bad: it is discarded at its end */
-    uint32_t cur_sequence;  /* the frame's sequence */
-    uint64_t cur_timestamp; /* its start, in ns of the monotonic clock */
+    int last_fid;          /* the FID of the last payload, -1 at the start */
+    uint32_t sequence;     /* the frame count, which every FID toggle advances */
+    struct v4l2_kbuf *cur; /* the buffer being filled, or NULL */
+    uint32_t used;         /* its bytes */
+    int active;            /* the buffer has begun a frame */
+    int error;             /* the frame is bad: it is discarded at its end */
+    uint32_t cur_sequence; /* the frame's sequence */
 
     /* A bulk payload spans transfers: its header is at the start of the
      * first, and it ends with a short transfer or at `max_payload`. */
@@ -406,7 +408,6 @@ struct uvc_walk {
 static int read_format(const uint8_t *p, int len, struct uvc_format *fmt)
 {
     k_memset(fmt, 0, sizeof(*fmt));
-    fmt->index = p[3];
     if (p[2] == UVC_VS_FORMAT_UNCOMPRESSED && len >= 27) {
         fmt->fourcc = guid_fourcc(p + 5);
         fmt->bpp = p[21];
@@ -415,7 +416,10 @@ static int read_format(const uint8_t *p, int len, struct uvc_format *fmt)
         fmt->fourcc = V4L2_PIX_FMT_MJPEG;
         fmt->compressed = 1;
         fmt->default_frame = p[6];
+    } else {
+        return 0;
     }
+    fmt->index = p[3];
     return fmt->fourcc != 0 && (fmt->compressed || fmt->bpp > 0);
 }
 
@@ -621,15 +625,12 @@ static const struct uvc_frame *default_frame(const struct uvc_format *fmt)
     return fr ? fr : &fmt->frame[0];
 }
 
-/** Free the camera's record and its tables. Any context but with no
- * reference left. */
-static void uvc_free(struct uvc_camera *cam)
+/** Free the camera's record, on failed attach or final video release.
+ * May run in the pump, with no transfer still in flight. */
+static void uvc_free(void *priv)
 {
-    int i;
+    struct uvc_camera *cam = priv;
 
-    for (i = 0; i < UVC_ISO_TRANSFERS; i++) {
-        kfree(cam->xfer[i].buffer);
-    }
     kfree(cam->format);
     kfree(cam->frames);
     kfree(cam->intervals);
@@ -677,7 +678,7 @@ static const struct sysfs_attr uvc_discarded_attr = {"uvc_discarded", 0444, uvc_
  */
 static void uvc_publish(struct uvc_camera *cam)
 {
-    int dir, h;
+    int dir, h, key;
     struct usb_function *f;
     uint32_t flags;
 
@@ -687,12 +688,12 @@ static void uvc_publish(struct uvc_camera *cam)
     flags = kirq_save();
     f = cam->gone ? 0 : cam->function;
     dir = f ? usb_sysfs_interface(f->index, cam->vc_interface) : -ENODEV;
+    key = (int)((uvc_slots[cam->slot].generation << 4) | (uint32_t)cam->slot);
     kirq_restore(flags);
     if (dir <= 0) {
         return;
     }
-    h = sysfs_add_attr(dir, &uvc_discarded_attr, 0,
-                       (int)((uvc_slots[cam->slot].generation << 4) | (uint32_t)cam->slot));
+    h = sysfs_add_attr(dir, &uvc_discarded_attr, 0, key);
     if (h > 0) {
         cam->attr = h;
     }
@@ -701,8 +702,8 @@ static void uvc_publish(struct uvc_camera *cam)
 /* ---- calls into the camera, in process context ---- */
 
 /**
- * Take a reference for a V4L2 call, and make the camera's sysfs file if it
- * is not yet made. -ENODEV once the camera has gone.
+ * Check for removal and publish the camera's sysfs file if needed.
+ * The V4L2 device keeps the record alive. -ENODEV once it has gone.
  */
 static int uvc_enter(struct uvc_camera *cam)
 {
@@ -712,22 +713,9 @@ static int uvc_enter(struct uvc_camera *cam)
         kirq_restore(flags);
         return -ENODEV;
     }
-    cam->refs++;
     kirq_restore(flags);
     uvc_publish(cam);
     return 0;
-}
-
-/** Drop a V4L2 call's reference, freeing the camera with the last. */
-static void uvc_leave(struct uvc_camera *cam)
-{
-    uint32_t flags = kirq_save();
-    int last = --cam->refs == 0;
-
-    kirq_restore(flags);
-    if (last) {
-        uvc_free(cam);
-    }
 }
 
 /**
@@ -771,9 +759,10 @@ static uint16_t probe_size(const struct uvc_camera *cam)
 /**
  * Probe and commit the chosen mode: SET_CUR of the probe with the format,
  * the frame and the interval, bmHint holding the interval; GET_CUR of what
- * the camera makes of it; and SET_CUR of that as the commit, as Linux's
- * uvc_probe_video and uvc_commit_video. Sets `max_frame` and `max_payload`
- * from the answer, with Linux's fixups: an uncompressed format, or a
+ * the camera makes of it; and SET_CUR of that as the commit. Reject a
+ * different format or frame since V4L2 has already sized its buffers.
+ * Sets `max_frame` and `max_payload` from the answer, with Linux's fixups:
+ * an uncompressed format, or a
  * camera that gives no frame size, takes the frame's size, and an
  * isochronous camera that sets the payload's high 16 bits has them
  * cleared. Returns 0 or -errno.
@@ -798,7 +787,8 @@ static int uvc_commit(struct uvc_camera *cam)
     if (rc < 0) {
         return rc;
     }
-    if (rc < UVC_PROBE_SIZE_10) {
+    if (rc < UVC_PROBE_SIZE_10 || probe[UVC_PROBE_FORMAT_INDEX] != cam->cur_format->index ||
+        probe[UVC_PROBE_FRAME_INDEX] != cam->cur_frame->index) {
         return -EIO;
     }
     cam->max_frame = rd32(probe + UVC_PROBE_MAX_FRAME_SIZE);
@@ -810,10 +800,10 @@ static int uvc_commit(struct uvc_camera *cam)
         cam->max_payload &= 0xffffu;
     }
     interval = rd32(probe + UVC_PROBE_FRAME_INTERVAL);
-    if (interval) {
+    rc = uvc_query(cam, UVC_SET_CUR, cam->vs_interface, UVC_VS_COMMIT_CONTROL, probe, size);
+    if (rc >= 0 && interval) {
         cam->cur_interval = interval;
     }
-    rc = uvc_query(cam, UVC_SET_CUR, cam->vs_interface, UVC_VS_COMMIT_CONTROL, probe, size);
     return rc < 0 ? rc : 0;
 }
 
@@ -838,7 +828,8 @@ static void uvc_frame_end(struct uvc_camera *cam)
         cam->error = 0;
         return;
     }
-    v4l2_buffer_done(cam->video, cam->cur, cam->used, cam->cur_sequence, cam->cur_timestamp, 0);
+    v4l2_buffer_done(cam->video, cam->cur, cam->used, cam->cur_sequence,
+                     (uint64_t)rtc_monotonic_ns(), 0);
     cam->cur = 0;
     cam->used = 0;
     cam->active = 0;
@@ -899,7 +890,6 @@ static int uvc_decode_start(struct uvc_camera *cam, const uint8_t *data, uint32_
         }
         cam->active = 1;
         cam->cur_sequence = cam->sequence;
-        cam->cur_timestamp = (uint64_t)rtc_monotonic_ns();
     }
     if (data[1] & UVC_STREAM_ERR) {
         cam->error = 1;
@@ -1137,7 +1127,6 @@ static int uvc_attach(struct usb_function *function)
     uvc_slots[slot].generation = (uvc_slots[slot].generation + 1) & 0x07ffffffu;
     uvc_slots[slot].discarded = 0;
     cam->slot = slot;
-    cam->refs = 1;
     function->priv = cam;
     klog(KLOG_INFO, "uvc", "found UVC %x.%x device %s, %d formats, %s", (int)(cam->version >> 8),
          (int)(cam->version & 0xff), cam->name, cam->formats, cam->bulk ? "bulk" : "isochronous");
@@ -1147,9 +1136,10 @@ static int uvc_attach(struct usb_function *function)
 /**
  * A transfer ended. A record of the stream is taken, frame by frame, and
  * given back to the controller while the stream runs; once the stream has
- * stopped, a record that comes back gives up its buffer. A completion on
- * another endpoint, the core's control requests among them, or of a
- * record not in flight, is passed over.
+ * stopped, a record that comes back gives up its buffer. An endpoint
+ * failure or a refused submission ends capture and wakes the queue. A
+ * completion on another endpoint, the core's control requests among them,
+ * or of a record not in flight, is passed over.
  */
 static void uvc_completion(struct usb_function *function, const struct usb_completion *done)
 {
@@ -1169,22 +1159,22 @@ static void uvc_completion(struct usb_function *function, const struct usb_compl
         return;
     }
     x->busy = 0;
-    if (!cam->streaming || cam->gone) {
-        kfree(x->buffer);
-        x->buffer = 0;
-        return;
+    if (cam->streaming == UVC_STREAM_RUNNING) {
+        if (done->status == USB_XFER_OK || done->status == USB_XFER_SHORT) {
+            if (cam->iso) {
+                uvc_decode_iso(cam, x);
+            } else {
+                uvc_decode_bulk(cam, x->buffer, done->length - done->residual, x->bulk.length);
+            }
+            if (uvc_submit(cam, x) == 0) {
+                return;
+            }
+        }
+        cam->streaming = UVC_STREAM_FAILED;
+        v4l2_queue_error(cam->video);
     }
-    if (done->status == USB_XFER_FAILED || done->status == USB_XFER_STALLED) {
-        /* the endpoint stopped or halted under it: no more from it */
-        uvc_packet_lost(cam);
-        return;
-    }
-    if (cam->iso) {
-        uvc_decode_iso(cam, x);
-    } else {
-        uvc_decode_bulk(cam, x->buffer, done->length - done->residual, x->bulk.length);
-    }
-    (void)uvc_submit(cam, x);
+    kfree(x->buffer);
+    x->buffer = 0;
 }
 
 /** The camera is going: no more transfers, and the video device is gone,
@@ -1197,13 +1187,13 @@ static void uvc_gone(struct usb_function *function)
         return;
     }
     cam->gone = 1;
-    cam->streaming = 0;
+    cam->streaming = UVC_STREAM_STOPPED;
     cam->cur = 0;
     v4l2_disconnect(cam->video);
 }
 
-/** The camera's last transfer is retired: free the transfers, drop the
- * video device and the function's reference. */
+/** Free the retired transfers and drop the function's video reference.
+ * The last `v4l2_put` frees the camera. Pump context. */
 static void uvc_detach(struct usb_function *function)
 {
     struct uvc_camera *cam = (struct uvc_camera *)function->priv;
@@ -1218,13 +1208,9 @@ static void uvc_detach(struct usb_function *function)
         cam->xfer[i].buffer = 0;
         cam->xfer[i].busy = 0;
     }
-    v4l2_put(cam->video);
-    cam->video = 0;
     cam->function = 0;
     uvc_slots[cam->slot].used = 0;
-    if (--cam->refs == 0) {
-        uvc_free(cam);
-    }
+    v4l2_put(cam->video);
 }
 
 const struct usb_class_driver uvc_class_driver = {"uvcvideo",     uvc_match, uvc_attach,
@@ -1401,7 +1387,6 @@ static int uvc_querycap(void *priv, struct v4l2_capability *cap)
     k_memset(cap->driver, 0, sizeof(cap->driver));
     k_memcpy(cap->driver, "uvcvideo", 8);
     cap->device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING | V4L2_CAP_EXT_PIX_FORMAT;
-    uvc_leave(cam);
     return 0;
 }
 
@@ -1434,7 +1419,6 @@ static int uvc_enum_fmt(void *priv, struct v4l2_fmtdesc *desc)
         k_memcpy(desc->description, fourcc_description(fmt->fourcc),
                  k_strlen(fourcc_description(fmt->fourcc)));
     }
-    uvc_leave(cam);
     return rc;
 }
 
@@ -1450,7 +1434,6 @@ static int uvc_try_fmt(void *priv, struct v4l2_pix_format *pix)
     }
     choose(cam, pix, &fmt, &fr);
     fill_pix(fmt, fr, pix);
-    uvc_leave(cam);
     return 0;
 }
 
@@ -1475,7 +1458,6 @@ static int uvc_s_fmt(void *priv, struct v4l2_pix_format *pix)
         cam->cur_frame = fr;
         cam->cur_interval = fr->default_interval;
     }
-    uvc_leave(cam);
     return rc;
 }
 
@@ -1497,7 +1479,6 @@ static int uvc_enum_framesizes(void *priv, struct v4l2_frmsizeenum *size)
         size->u.discrete.width = fmt->frame[size->index].width;
         size->u.discrete.height = fmt->frame[size->index].height;
     }
-    uvc_leave(cam);
     return rc;
 }
 
@@ -1536,7 +1517,6 @@ static int uvc_enum_frameintervals(void *priv, struct v4l2_frmivalenum *ival)
         ival->u.stepwise.max = interval_fract(fr->interval[1]);
         ival->u.stepwise.step = interval_fract(fr->interval[2]);
     }
-    uvc_leave(cam);
     return rc;
 }
 
@@ -1551,7 +1531,6 @@ static int uvc_g_parm(void *priv, struct v4l2_streamparm *parm)
     k_memset(&parm->parm.capture, 0, sizeof(parm->parm.capture));
     parm->parm.capture.capability = V4L2_CAP_TIMEPERFRAME;
     parm->parm.capture.timeperframe = interval_fract(cam->cur_interval);
-    uvc_leave(cam);
     return 0;
 }
 
@@ -1576,7 +1555,6 @@ static int uvc_s_parm(void *priv, struct v4l2_streamparm *parm)
         parm->parm.capture.capability = V4L2_CAP_TIMEPERFRAME;
         parm->parm.capture.timeperframe = interval_fract(cam->cur_interval);
     }
-    uvc_leave(cam);
     return rc;
 }
 
@@ -1761,7 +1739,7 @@ static int start_records(struct uvc_camera *cam, const struct uvc_route *r, uint
     if (cam->max_payload == 0) {
         cam->max_payload = r->npackets * r->psize;
     }
-    cam->streaming = 1;
+    cam->streaming = UVC_STREAM_RUNNING;
     for (i = 0; i < n; i++) {
         cam->xfer[i].buffer = buf[i];
         buf[i] = 0;
@@ -1771,7 +1749,7 @@ static int start_records(struct uvc_camera *cam, const struct uvc_route *r, uint
         }
     }
     if (submitted == 0) {
-        cam->streaming = 0;
+        cam->streaming = UVC_STREAM_STOPPED;
         rc = -EIO;
     }
     kirq_restore(flags);
@@ -1827,8 +1805,10 @@ static int uvc_stream_on(void *priv)
     if (rc == 0 && !cam->bulk) {
         f = live_function(cam);
         rc = f ? usb_core_set_interface_wait(f, cam->vs_interface, r.setting, handles) : -ENODEV;
-        r.endpoint = handles[r.place];
         changed = rc == 0;
+        if (changed) {
+            r.endpoint = handles[r.place];
+        }
     }
     if (rc == 0) {
         rc = start_records(cam, &r, buf, n);
@@ -1843,7 +1823,6 @@ static int uvc_stream_on(void *priv)
     if (rc != 0) {
         free_idle_buffers(cam);
     }
-    uvc_leave(cam);
     return rc;
 }
 
@@ -1868,7 +1847,7 @@ static int uvc_stream_off(void *priv)
     }
     flags = kirq_save();
     was = cam->streaming;
-    cam->streaming = 0;
+    cam->streaming = UVC_STREAM_STOPPED;
     kirq_restore(flags);
     f = was ? live_function(cam) : 0;
     if (f) {
@@ -1892,7 +1871,6 @@ static int uvc_stream_off(void *priv)
     cam->cur = 0;
     kirq_restore(flags);
     free_idle_buffers(cam);
-    uvc_leave(cam);
     return 0;
 }
 
@@ -2083,8 +2061,24 @@ static int uvc_queryctrl(void *priv, struct v4l2_queryctrl *q)
             q->flags |= V4L2_CTRL_FLAG_READ_ONLY;
         }
     }
-    uvc_leave(cam);
     return rc;
+}
+
+/** Check an Auto Exposure menu index against the camera's cached GET_RES.
+ * The core has already queried the control and checked its range. */
+static int uvc_check_menu(void *priv, uint32_t id, int32_t index)
+{
+    struct uvc_camera *cam = priv;
+    int i;
+
+    if (uvc_enter(cam)) {
+        return -ENODEV;
+    }
+    i = find_control(cam, id);
+    if (i < 0 || id != V4L2_CID_EXPOSURE_AUTO || index < 0 || index >= 4) {
+        return -EINVAL;
+    }
+    return (cam->control[i].res & uvc_ae_modes[index]) ? 0 : -EINVAL;
 }
 
 /** VIDIOC_G_CTRL: the control's current value, read from the camera. */
@@ -2118,7 +2112,6 @@ static int uvc_g_ctrl(void *priv, struct v4l2_control *ctrl)
         ctrl->value = v;
         rc = 0;
     }
-    uvc_leave(cam);
     return rc;
 }
 
@@ -2189,13 +2182,12 @@ static int uvc_s_ctrl(void *priv, struct v4l2_control *ctrl)
             }
         }
     }
-    uvc_leave(cam);
     return rc;
 }
 
 static const struct v4l2_dev_ops uvc_ops = {
-    uvc_querycap,  uvc_enum_fmt,        uvc_try_fmt,
-    uvc_s_fmt,     uvc_enum_framesizes, uvc_enum_frameintervals,
-    uvc_g_parm,    uvc_s_parm,          uvc_queryctrl,
-    uvc_g_ctrl,    uvc_s_ctrl,          uvc_stream_on,
-    uvc_stream_off};
+    uvc_querycap,   uvc_enum_fmt,        uvc_try_fmt,
+    uvc_s_fmt,      uvc_enum_framesizes, uvc_enum_frameintervals,
+    uvc_g_parm,     uvc_s_parm,          uvc_queryctrl,
+    uvc_g_ctrl,     uvc_s_ctrl,          uvc_stream_on,
+    uvc_stream_off, uvc_check_menu,      uvc_free};

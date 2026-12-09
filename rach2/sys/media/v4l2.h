@@ -27,7 +27,8 @@ struct v4l2_dev;
 /*
  * A driver's answers. Each is called in process context, which may sleep,
  * with `priv` the pointer given to `v4l2_register`, one call at a time for
- * a device, and never after `v4l2_disconnect`. Each returns 0 or -errno,
+ * a device. A call racing `v4l2_disconnect` can still reach the driver,
+ * which checks for removal. Each returns 0 or -errno,
  * which the ioctl returns; an enumeration past its last entry returns
  * -EINVAL.
  *
@@ -41,6 +42,10 @@ struct v4l2_dev;
  * it. `stream_on` starts the device filling buffers, after at least one is
  * queued; `stream_off` stops it, and once it returns the driver takes no
  * buffer (`v4l2_buffer_next`) until the next `stream_on`.
+ * `check_menu`, when present, checks an index in the range `queryctrl`
+ * returned and returns -EINVAL if the device does not offer it.
+ * `release`, when present, frees `priv` after the last device reference
+ * goes. It may run in the pump and must not sleep.
  */
 struct v4l2_dev_ops {
     int (*querycap)(void *priv, struct v4l2_capability *cap);
@@ -56,6 +61,8 @@ struct v4l2_dev_ops {
     int (*s_ctrl)(void *priv, struct v4l2_control *ctrl);
     int (*stream_on)(void *priv);
     int (*stream_off)(void *priv);
+    int (*check_menu)(void *priv, uint32_t id, int32_t index);
+    void (*release)(void *priv);
 };
 
 /**
@@ -72,7 +79,7 @@ struct v4l2_dev_ops {
  * `bus_info` QUERYCAP's; both are copied. Does not sleep, so a driver may
  * call it from the pump. Returns the device with one reference, the
  * driver's, which `v4l2_put` drops; NULL when no minor or no memory was
- * free.
+ * free. On failure ownership of `priv` stays with the caller.
  */
 struct v4l2_dev *v4l2_register(const struct v4l2_dev_ops *ops, void *priv, const char *name,
                                const char *bus_info, int (*parent)(int key), int key);
@@ -103,23 +110,31 @@ void v4l2_buffer_done(struct v4l2_dev *dev, struct v4l2_kbuf *kbuf, uint32_t byt
                       uint32_t sequence, uint64_t timestamp_ns, int error);
 
 /**
+ * Mark a live stream failed and wake `VIDIOC_DQBUF` and `poll`. Queueing
+ * and dequeueing fail with EIO until STREAMOFF. The driver remains
+ * responsible for stopping the transfers and returning any buffer it
+ * holds. Callable from the pump with interrupts off.
+ */
+void v4l2_queue_error(struct v4l2_dev *dev);
+
+/**
  * The device has gone. Callable from the pump; never sleeps.
  *
  * The device is marked gone; its queued and filling buffers return with
  * `V4L2_BUF_FLAG_ERROR`; the sleepers in `VIDIOC_DQBUF` and `poll` wake;
  * every later call on a file still open on it fails with ENODEV; and
  * kvideod, woken, withdraws the node and its sysfs entry, with a remove
- * uevent, and then frees its minor. No driver call is made after it. A
- * buffer the driver took and has not handed back stays valid until it is
- * handed back, or until the device's memory goes.
+ * uevent, and then frees its minor. A driver call already under way can
+ * finish with `priv` still valid. A buffer the driver took stays valid
+ * until it is handed back or until the device's memory goes.
  */
 void v4l2_disconnect(struct v4l2_dev *dev);
 
 /**
  * Drop the driver's reference. The device's memory goes with the last
- * reference, the driver's or an open file's. A buffer's pages are an object
- * of their own, counted by the queue, by each mapping and by each exported
- * DMA-BUF, and freed at the last of them, so a mapping or a DMA-BUF
+ * reference, held by the driver, the table or an open file. A buffer's
+ * pages are counted by the queue, each mapping and each exported DMA-BUF.
+ * They are freed at the last of them, so a mapping or a DMA-BUF
  * outlives the stream and the device. NULL is ignored.
  */
 void v4l2_put(struct v4l2_dev *dev);

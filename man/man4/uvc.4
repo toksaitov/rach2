@@ -40,6 +40,9 @@ of a zero width and height answers with the format's default frame.
 .Pp
 .Dv VIDIOC_STREAMON
 probes and commits the mode.
+If the probe returns a different format or frame size,
+.Dv VIDIOC_STREAMON
+fails with EIO before committing.
 A camera with more than one alternate setting streams isochronously: the
 interface is put on the setting with the fewest bytes a service interval
 that carry the payload the commit names, and eight transfers of up to 32
@@ -50,6 +53,8 @@ in flight.
 puts the interface back on setting zero, which cancels the transfers, and
 sends a bulk camera CLEAR_FEATURE(ENDPOINT_HALT) on its endpoint, as Linux
 does.
+A failed transfer or resubmission ends capture.
+Stop the stream before starting it again.
 .Pp
 A frame's sequence number advances at each frame the camera sends, whether
 a buffer takes it or not, so a frame lost shows as a gap.
@@ -73,6 +78,7 @@ rate, 0 holds the committed rate.
 UVC makes it answer no range or default, so it is read with neither and
 its default is 0, as Linux reports it.
 A value set is clamped to the control's range and rounded to its step.
+The Auto Exposure menu lists the modes the camera reports as supported.
 .Pp
 When the camera is unplugged, its video device goes: a call waiting on
 the camera, a control's request among them, and every later call end

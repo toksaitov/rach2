@@ -49,6 +49,8 @@ Input 0, a camera, is the only input.
 Describe the driver's controls;
 .Dv V4L2_CTRL_FLAG_NEXT_CTRL
 walks them in order of their identifiers.
+.Dv VIDIOC_QUERYMENU
+returns EINVAL for an unsupported item in a menu.
 .It Dv VIDIOC_G_CTRL , VIDIOC_S_CTRL
 Read and set one control; a value outside the control's range is clamped
 and rounded to its step.
@@ -61,6 +63,7 @@ a control the driver lacks fails the call with
 .Er EINVAL
 and its index in
 .Ar error_idx .
+Setting or trying an unsupported menu item also fails with EINVAL.
 .It Dv VIDIOC_REQBUFS , VIDIOC_CREATE_BUFS
 Make or free the queue's buffers, at most 32, each the size of the format's
 image rounded up to a page.
@@ -111,7 +114,8 @@ gives
 .Dv POLLIN
 when a buffer is done, and
 .Dv POLLERR
-while the queue does not stream or holds no buffer queued or done.
+while the stream has failed, the queue does not stream or no buffer is
+queued or done.
 .Pp
 A mapping or an exported descriptor keeps its buffer's pages after the
 queue frees them, the file closes or the device goes.
@@ -169,6 +173,10 @@ or the file's priority is below the highest open one.
 A nonblocking
 .Dv VIDIOC_DQBUF
 finds no frame.
+.It Bq Er EIO
+The stream has failed.
+Queueing and dequeueing fail until
+.Dv VIDIOC_STREAMOFF .
 .It Bq Er ENODEV
 The device has gone.
 .It Bq Er ENOMEM

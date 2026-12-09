@@ -255,10 +255,21 @@ static int vt_stream_off(void *priv)
     return 0;
 }
 
-static const struct v4l2_dev_ops vt_ops = {
-    vt_querycap,  vt_enum_fmt, vt_try_fmt,   vt_try_fmt, vt_enum_framesizes, vt_enum_frameintervals,
-    vt_parm,      vt_parm,     vt_queryctrl, vt_g_ctrl,  vt_s_ctrl,          vt_stream_on,
-    vt_stream_off};
+static const struct v4l2_dev_ops vt_ops = {vt_querycap,
+                                           vt_enum_fmt,
+                                           vt_try_fmt,
+                                           vt_try_fmt,
+                                           vt_enum_framesizes,
+                                           vt_enum_frameintervals,
+                                           vt_parm,
+                                           vt_parm,
+                                           vt_queryctrl,
+                                           vt_g_ctrl,
+                                           vt_s_ctrl,
+                                           vt_stream_on,
+                                           vt_stream_off,
+                                           NULL,
+                                           NULL};
 
 /* ------------------------------------------------------------------------
  * The thread
