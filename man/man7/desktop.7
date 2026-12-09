@@ -1,4 +1,4 @@
-.Dd December 8, 2026
+.Dd December 9, 2026
 .Dt DESKTOP 7
 .Os
 .Sh NAME
@@ -67,6 +67,35 @@ with its own configuration,
 on the socket
 .Pa wayland-0 .
 Debian's plain weston session reads none of it.
+Its program is the
+.Ql path
+of the configuration's
+.Ql [autolaunch]
+section, which Weston runs once it has started; with
+.Ql watch=true
+there, Weston quits when the program exits:
+.Bd -literal -offset indent
+[autolaunch]
+path=/usr/bin/firefox
+watch=true
+.Ed
+.Pp
+Root sets it and starts the session again with
+.Ql desktopctl start .
+With no program set, the kiosk runs
+.Pa /usr/libexec/rach2-kiosk-help
+in weston-terminal, which says what the kiosk is, how to set its program
+and how to leave it, by
+.Ql desktopctl switch
+to the image's default desktop, and then runs the desktop user's shell;
+Weston quits when that terminal exits.
+A kiosk that
+.Ql desktopctl choose
+named runs no help, so that a test's own client has the screen alone, nor
+does one whose
+.Ql desktopctl weston-args
+name a command after
+.Ql -- .
 .Pp
 The image's default session is
 .Pa /usr/share/rach2/desktop-default ,
@@ -180,6 +209,13 @@ before any portal starts.
 names the session, its supervisor's pid and generation joined by a dot,
 in the environment of each of its processes that keeps the environment it
 was given.
+.Pp
+.Ev RACH2_SESSION_OVERRIDE
+is
+.Ql 1
+when the session runs as
+.Ql desktopctl choose
+named it, in place of the saved choice, and unset otherwise.
 .Pp
 The display the supervisor chose is
 .Ev RACH2_DISPLAY_BACKEND ,
@@ -459,7 +495,9 @@ SIGUSR2 ends it by.
 .It Pa /usr/lib/rach2/session.d
 The session services' fragments.
 .It Pa /etc/rach2/weston-kiosk.ini
-The kiosk's shell, Xwayland, idle and output settings.
+The kiosk's shell, Xwayland, idle and output settings, and its program.
+.It Pa /usr/libexec/rach2-kiosk-help
+The help the kiosk runs when no program is set for it.
 .It Pa /etc/pulse/rach2.pa
 PulseAudio modules.
 .It Pa /etc/asound.conf

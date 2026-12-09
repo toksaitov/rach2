@@ -1,4 +1,4 @@
-.Dd December 8, 2026
+.Dd December 9, 2026
 .Dt DESKTOPCTL 1
 .Os
 .Sh NAME
@@ -41,9 +41,15 @@ The requests:
 .It Cm switch Ar NAME
 Save NAME as the chosen session, end the running session and start NAME,
 whose generation the answer gives.
+The kiosk, switched to with no program set, shows a terminal that says
+what it is, how to set its program and how to leave it, as
+.Ql desktopctl switch xfce
+does.
 .It Cm choose Ar NAME
 Run NAME in place of the saved choice at each start until the next stop,
 leaving the saved choice and the running session as they are.
+A kiosk run so shows no help, so that a test's own client has the screen
+alone.
 .It Cm start
 End the running session, if any, and start the chosen one, as SIGHUP to
 the supervisor does.

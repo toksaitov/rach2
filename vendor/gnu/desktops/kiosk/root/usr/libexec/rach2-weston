@@ -8,18 +8,39 @@
 # RACH2_DISPLAY_BACKEND, RACH2_DISPLAY_CARD and RACH2_DISPLAY_RENDERER
 # become Weston's --backend, --drm-device and --renderer; RACH2_WESTON_ARGS,
 # the arguments root gave with desktopctl weston-args, separated by blanks,
-# follow them.
+# follow them. The kiosk's program is the path of the configuration's
+# [autolaunch] section. When none is set and no `--` among the arguments
+# names a command, Weston runs rach2-kiosk-help in weston-terminal, unless
+# RACH2_SESSION_OVERRIDE says that desktopctl choose named the kiosk, as a
+# test that brings its own client does.
 set -eu
+config=/etc/rach2/weston-kiosk.ini
 backend=${RACH2_DISPLAY_BACKEND:-headless} renderer=${RACH2_DISPLAY_RENDERER:-pixman}
 args=(--backend="$backend" --renderer="$renderer" --socket=wayland-0
-    --config=/etc/rach2/weston-kiosk.ini)
+    --config="$config")
 if [ "$backend" = drm ] && [ -n "${RACH2_DISPLAY_CARD:-}" ]; then
     args+=(--drm-device="${RACH2_DISPLAY_CARD#/dev/dri/}")
 fi
 extra=()
 read -r -a extra <<< "${RACH2_WESTON_ARGS:-}"
+# The program, as Weston reads it: the first `path=` line of the first
+# [autolaunch] section, its value trimmed.
+program=$(awk '/^\[/ { if (on) exit; on = $0 == "[autolaunch]"; next }
+    on && index($0, "path=") == 1 {
+        v = substr($0, 6); gsub(/^[ \t]+|[ \t\r]+$/, "", v); print v; exit
+    }' "$config") || program=
+command=$program
+for arg in "${extra[@]}"; do
+    [ "$arg" != -- ] || command=--
+done
+help=()
+if [ -z "$command" ] && [ -z "${RACH2_SESSION_OVERRIDE:-}" ]; then
+    # Weston runs the command after `--` as it runs [autolaunch]'s, and
+    # quits when it exits.
+    help=(-- /usr/bin/weston-terminal --shell=/usr/libexec/rach2-kiosk-help)
+fi
 # The kiosk names its socket, so the bus learns it before Weston starts and
 # before any portal does.
 dbus-update-activation-environment WAYLAND_DISPLAY=wayland-0 XDG_CURRENT_DESKTOP ||
     echo "rach2-weston: the session bus did not take WAYLAND_DISPLAY" >&2
-exec weston "${args[@]}" "${extra[@]}"
+exec weston "${args[@]}" "${extra[@]}" "${help[@]}"

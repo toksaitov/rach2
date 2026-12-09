@@ -412,10 +412,11 @@ class Supervisor:
                 log("rach2-desktop: session: %s" % e, err=True)
         return None
 
-    def environment(self, shown, gen):
+    def environment(self, shown, gen, override):
         """Return the session's environment, as su gives a user's, with the
-        display choice `shown` in RACH2_DISPLAY_* and generation `gen`'s
-        mark in RACH2_SESSION_ID."""
+        display choice `shown` in RACH2_DISPLAY_*, generation `gen`'s mark
+        in RACH2_SESSION_ID, and RACH2_SESSION_OVERRIDE=1 when `override`
+        says the session runs as desktopctl choose named it."""
         env = dict(os.environ)
         for name in ("DBUS_SESSION_BUS_ADDRESS", "WAYLAND_DISPLAY", "DISPLAY", "NOTIFY_SOCKET"):
             env.pop(name, None)
@@ -430,6 +431,10 @@ class Supervisor:
             env["RACH2_WESTON_ARGS"] = self.weston_args
         else:
             env.pop("RACH2_WESTON_ARGS", None)
+        if override:
+            env["RACH2_SESSION_OVERRIDE"] = "1"
+        else:
+            env.pop("RACH2_SESSION_OVERRIDE", None)
         env["RACH2_SESSION_ID"] = self.mark(gen)
         return env
 
@@ -466,7 +471,7 @@ class Supervisor:
         if gen is None:
             gen = self.reserve(None)
         self.session = subprocess.Popen(
-            [SESSION, name], env=self.environment(nxt, gen), cwd=self.account.pw_dir,
+            [SESSION, name], env=self.environment(nxt, gen, name == self.override), cwd=self.account.pw_dir,
             user=self.account.pw_uid, group=self.account.pw_gid,
             extra_groups=os.getgrouplist(USER, self.account.pw_gid),
             stdin=subprocess.DEVNULL, start_new_session=True)
