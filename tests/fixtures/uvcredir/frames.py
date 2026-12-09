@@ -12,9 +12,13 @@ frame counter in blocks of 16 by 16 pixels, and the decoder that reads it back.
 The counter is drawn in the picture's top left corner as two rows of 34
 blocks: in the first, a white and a black block, then the counter's 32 bits
 from the most significant, white for 1; in the second, the complement of the
-first. The rest of the picture is mid grey. A flat block of 16 by 16 pixels
-is four flat 8 by 8 blocks, whose JPEG coding keeps only the DC coefficient,
-so the levels survive JPEG coding exactly.
+first. The rest of the picture is a background of flat blocks of the same
+size: diagonal bands of grey, from black to white and back over 64 blocks,
+that move one block to the right with each frame, so that a program which
+shows only part of the picture, as Zoom crops the 4:3 mode to a 16:9 tile
+and so loses the counter's rows, still shows it change. A flat block of 16 by
+16 pixels is four flat 8 by 8 blocks, whose JPEG coding keeps only the DC
+coefficient, so the levels survive JPEG coding exactly.
 
 `decode` prints one line for each frame of FILE, a concatenation of frames
 as `v4l2-ctl --stream-to` writes them: its index and its counter, or
@@ -31,7 +35,8 @@ import sys
 BLOCK = 16
 BITS = 32
 CELLS = BITS + 2
-GRAY, BLACK, WHITE = 128, 16, 235
+BLACK, WHITE = 16, 235
+RAMP = 64  # blocks from one black band of the background to the next
 
 # Annex K's luminance DC table, used for every component, and an AC table
 # whose one symbol is end-of-block, the only AC symbol these pictures need.
@@ -47,14 +52,56 @@ def cells(counter):
     return [top, [1 - b for b in top]]
 
 
+def step(k):
+    """Return the background's level at step K of its ramp, BLACK at 0 and
+    WHITE at RAMP / 2."""
+    k %= RAMP
+    return BLACK + (WHITE - BLACK) * min(k, RAMP - k) // (RAMP // 2)
+
+
+def background(columns, phase):
+    """Return the levels of the COLUMNS blocks of a background row whose
+    first block is at step PHASE of the ramp. Block row ROW of the frame of
+    COUNTER has the phase ROW - COUNTER, so a frame's rows share at most RAMP
+    phases and a row repeats every RAMP frames."""
+    return [step(phase + c) for c in range(columns)]
+
+
+def picture_row(columns, row, counter, bits):
+    """Return the levels of block row ROW of the frame of COUNTER, whose
+    first two rows begin with the counter's BITS."""
+    levels = background(columns, row - counter)
+    if row < 2:
+        levels = [WHITE if b else BLACK for b in bits[row]] + levels[CELLS:]
+    return levels[:columns]
+
+
+_YUYV = {}
+
+
+def yuyv_line(width, levels):
+    """Return one line of WIDTH YUYV pixels, BLOCK of each of LEVELS in turn,
+    with neutral chroma."""
+    return b"".join(bytes((level, 128)) * BLOCK for level in levels)[:width * 2]
+
+
 def yuyv(width, height, counter):
-    """Return a YUYV picture of WIDTH by HEIGHT that carries COUNTER."""
+    """Return a YUYV picture of WIDTH by HEIGHT that carries COUNTER.
+
+    The lines of a background row are made once for each phase and reused.
+    """
+    columns = -(-width // BLOCK)
+    bits = cells(counter)
     lines = []
-    for row in cells(counter):
-        line = b"".join(bytes((WHITE if b else BLACK, 128)) * BLOCK for b in row)
-        line += bytes((GRAY,)) * (width * 2 - len(line))
-        lines.append(line * BLOCK)
-    lines.append(bytes((GRAY,)) * (width * 2 * (height - 2 * BLOCK)))
+    for row in range(-(-height // BLOCK)):
+        if row < 2:
+            line = yuyv_line(width, picture_row(columns, row, counter, bits))
+        else:
+            key = (width, (row - counter) % RAMP)
+            if key not in _YUYV:
+                _YUYV[key] = yuyv_line(width, picture_row(columns, row, counter, bits))
+            line = _YUYV[key]
+        lines.append(line * min(BLOCK, height - row * BLOCK))
     return b"".join(lines)
 
 
@@ -136,13 +183,15 @@ def segment(marker, body):
 
 
 _JPEG = {}
+_ROWS = {}
 
 
 def jpeg(width, height, counter):
     """Return a baseline 4:2:0 JPEG of WIDTH by HEIGHT that carries COUNTER.
 
     WIDTH and HEIGHT are multiples of 16. Each row of MCUs is a restart
-    interval, so the grey rows are coded once and reused.
+    interval, so the background's rows are coded once for each phase and
+    reused.
     """
     mcus = width // 16
     if (width, height) not in _JPEG:
@@ -155,16 +204,20 @@ def jpeg(width, height, counter):
                         b"\x10" + bytes(AC_BITS) + bytes(AC_VALS))
         head += segment(0xDD, mcus.to_bytes(2, "big"))
         head += segment(0xDA, b"\x03\x01\x00\x02\x00\x03\x00\x00\x3f\x00")
-        _JPEG[(width, height)] = (head, interval([GRAY] * mcus))
-    head, gray = _JPEG[(width, height)]
-    rows = [interval([WHITE if b else BLACK for b in row] + [GRAY] * (mcus - CELLS))
-            for row in cells(counter)]
-    rows += [gray] * (height // 16 - 2)
-    out = bytearray(head)
-    for i, row in enumerate(rows):
-        if i:
-            out += bytes((0xFF, 0xD0 + (i - 1) % 8))
-        out += row
+        _JPEG[(width, height)] = head
+    bits = cells(counter)
+    out = bytearray(_JPEG[(width, height)])
+    for row in range(height // 16):
+        if row < 2:
+            coded = interval(picture_row(mcus, row, counter, bits))
+        else:
+            key = (mcus, (row - counter) % RAMP)
+            if key not in _ROWS:
+                _ROWS[key] = interval(picture_row(mcus, row, counter, bits))
+            coded = _ROWS[key]
+        if row:
+            out += bytes((0xFF, 0xD0 + (row - 1) % 8))
+        out += coded
     out += b"\xff\xd9"
     return bytes(out)
 
