@@ -1,0 +1,21 @@
+# The Mesa that QEMU's GL and Venus's render server load on the testing PC in
+# place of the system's: Ubuntu 26.04's 26.0.8-1ubuntu0.3, on LLVM 21.1.8, on
+# which every reference under ref/ that a GL display drew was taken
+# (Readme.md, The host's Mesa). A line is NAME VERSION URL SHA-256, as in
+# vendor/gnu/debian/venus.list; host-mesa.sh unpacks the package of every
+# line under build/cache/host-mesa.
+#
+# Each digest is the one that the amd64 Packages index of main lists in
+# Ubuntu's snapshot of 2026-11-25: resolute-updates' for Mesa's packages,
+# whose index has the SHA-256
+# 37af982c2c999a906849db40a5b55ea2fcebdc89d826db51f50c30862a45c384, and
+# resolute's for libllvm21, whose index has the SHA-256
+# ed9ac41cb263efaecc5a06a0742dc56570e2fb5ff94c4f2e4b2fbdcddd73cf24. Each
+# index's digest is in its suite's InRelease, which gpgv verified with the
+# Ubuntu Archive Automatic Signing Key (2018),
+# F6ECB3762474EDA9D21B7022871920D1991BC93C, of ubuntu-keyring.
+mesa-libgallium 26.0.8-1ubuntu0.3 https://snapshot.ubuntu.com/ubuntu/20261125T000000Z/pool/main/m/mesa/mesa-libgallium_26.0.8-1ubuntu0.3_amd64.deb 7f123a545774034793ba3516c5fad0be88de68ad91319a4b220d98b32a289451
+libegl-mesa0 26.0.8-1ubuntu0.3 https://snapshot.ubuntu.com/ubuntu/20261125T000000Z/pool/main/m/mesa/libegl-mesa0_26.0.8-1ubuntu0.3_amd64.deb 938813d9d6bb7ccf8315af1f8bb2770ad4b9d240ad177f0da420db3e94600d6b
+libgbm1 26.0.8-1ubuntu0.3 https://snapshot.ubuntu.com/ubuntu/20261125T000000Z/pool/main/m/mesa/libgbm1_26.0.8-1ubuntu0.3_amd64.deb 5d2d1eaf0f72c5a2c4aef692e5660c6fa61e46542c4d9cb5593ba8bd020b2eea
+mesa-vulkan-drivers 26.0.8-1ubuntu0.3 https://snapshot.ubuntu.com/ubuntu/20261125T000000Z/pool/main/m/mesa/mesa-vulkan-drivers_26.0.8-1ubuntu0.3_amd64.deb 27db5fa34d50d208b58cc94317b573065329740bb98d0e12b7947b06a9d02a4e
+libllvm21 1:21.1.8-6ubuntu1 https://snapshot.ubuntu.com/ubuntu/20261125T000000Z/pool/main/l/llvm-toolchain-21/libllvm21_21.1.8-6ubuntu1_amd64.deb 9e758998dcb4aa27abbe64f2dee7bc490d9eb0721afa334a82a2b1bf6c7648f9

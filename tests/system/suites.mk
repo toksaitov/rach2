@@ -158,6 +158,16 @@ $(ETUDEEXEC_ARCHIVE): $(ETUDEEXEC_FILES)
 	(cd $@.d && COPYFILE_DISABLE=1 tar --format ustar -cf - -T $(CURDIR)/$@.list) > $@.tmp
 	rm -rf $@.d $@.list
 	mv $@.tmp $@
+# The Mesa that QEMU loads under a GL display on the testing PC in place of
+# the system's (tests/graphics/Readme.md, The host's Mesa), unpacked under
+# build/cache/host-mesa on a WSL host, where /dev/dxg reaches the GPU, and on
+# no other.
+HOST_MESA_STAMP = build/cache/host-mesa/stamp
+HOST_MESA = $(if $(wildcard /dev/dxg),$(HOST_MESA_STAMP))
+
+$(HOST_MESA_STAMP): tests/graphics/host-mesa.sh tests/graphics/host-mesa.list
+	sh tests/graphics/host-mesa.sh
+
 # The components, the builds that turn sources into programs, in one target,
 # which etude's preparation builds in a make of its own before the artifacts
 # of the cases, so that every component finishes before an image or a disk
@@ -165,7 +175,8 @@ $(ETUDEEXEC_ARCHIVE): $(ETUDEEXEC_FILES)
 # file after its builder, so a single make restages a rebuilt program.
 components: harness-kernel busybox check-busybox check-dropbearmulti check-libc \
             check-pdpmake check-setid check-tcc ish krffs musl-programs \
-            ports/doom rach2 rach2-metal rach2-recovery tests tools/etude/guest utils
+            ports/doom rach2 rach2-metal rach2-recovery tests tools/etude/guest utils \
+            $(HOST_MESA)
 
 # `tests/run addressed`: the address named on the boot line, and the proof that
 # it is the one in force. Its case is in tests/cases/machine.addressed.json,
