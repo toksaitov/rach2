@@ -2,6 +2,7 @@
 """Read and drive a desktop session for the stack's native cases.
 
     deskprobe.py run PID COMMAND [ARGUMENT...]
+    deskprobe.py user NAME COMMAND [ARGUMENT...]
     deskprobe.py keys NODE WORD...
     deskprobe.py toplevels
     deskprobe.py pattern PNG
@@ -14,6 +15,9 @@ Lenovo, as root unless a line below says otherwise:
 run        run COMMAND as the user of process PID, with PID's groups and
            environment, so that it reaches PID's Wayland socket, session bus
            and PulseAudio as a program of PID's session does
+user       run COMMAND as the user NAME, with NAME's groups, HOME, USER and
+           LOGNAME and the rest of the caller's environment, so that what it
+           does in NAME's home it does with NAME's rights alone
 keys       write key presses to the keyboard's event device NODE, which the
            kernel gives its readers as Linux's input_inject_event does. A
            WORD is a key's name (super, enter, esc, tab, space, up, down,
@@ -38,6 +42,7 @@ bindings as the session's own scripts do.
 """
 import math
 import os
+import pwd
 import socket
 import struct
 import sys
@@ -83,6 +88,26 @@ def run(pid, argv):
     os.setgroups([int(g) for g in status.get("Groups", "").split()])
     os.setgid(gid)
     os.setuid(uid)
+    try:
+        os.execvpe(argv[0], argv, env)
+    except OSError as e:
+        fail("%s: %s" % (argv[0], e.strerror))
+
+
+def user(name, argv):
+    """Replace this process with `argv` as the user `name`.
+
+    The command gets `name`'s uid, gid and supplementary groups, from the
+    account database, and the caller's working directory and descriptors.
+    """
+    try:
+        entry = pwd.getpwnam(name)
+    except KeyError:
+        fail("no account %s" % name)
+    env = dict(os.environ, HOME=entry.pw_dir, USER=name, LOGNAME=name)
+    os.setgroups(os.getgrouplist(name, entry.pw_gid))
+    os.setgid(entry.pw_gid)
+    os.setuid(entry.pw_uid)
     try:
         os.execvpe(argv[0], argv, env)
     except OSError as e:
@@ -372,6 +397,8 @@ def main(argv):
     verb, args = (argv[1], argv[2:]) if len(argv) > 1 else ("", [])
     if verb == "run" and len(args) >= 2:
         run(args[0], args[1:])
+    if verb == "user" and len(args) >= 2:
+        user(args[0], args[1:])
     if verb == "keys" and len(args) >= 2:
         keys(args[0], args[1:])
         return 0
