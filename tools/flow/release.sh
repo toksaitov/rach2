@@ -269,7 +269,7 @@
 #   that overwrites the candidate can then fall back to this release.
 #   Last, bootwords.sh gives the lines their words again without
 #   rach2.desktop=console, so that the machine's next boot starts the
-#   desktop, as its image chose.
+#   desktop that its menu's entry names.
 # * record: /etc/rach2/release on the machine, which runs the committed
 #   candidate, is written with SHA, the milestone, the full run and the
 #   root's digest, flushed to the disk with the directories that hold it, and

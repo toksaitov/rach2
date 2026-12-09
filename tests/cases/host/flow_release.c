@@ -1433,9 +1433,9 @@ static int machine_record_rows(struct release *r)
     "192.168.0.106/24\nlenovo interface eth0\nlenovo gateway 192.168.0.1\nlenovo far "      \
     "1.1.1.1\nlenovo empty 192.168.0.250\nlenovo silent 192.168.0.252\n"                    \
     "lenovo boot ramoops.mem_size=0x100000\nlenovo netconsole 6666\n"
-#define TRIAL_BOOT                                                                         \
-    "root=/dev/disk0p3 rach2.slot=candidate rach2.console=term ramoops.mem_size=0x100000 " \
-    "rach2.desktop=console"
+#define TRIAL_BOOT                                                                  \
+    "root=/dev/disk0p3 rach2.slot=candidate rach2.desktop=xfce rach2.console=term " \
+    "ramoops.mem_size=0x100000 rach2.desktop=console"
 #define NETCONSOLE " netconsole=6665@192.168.0.106/,6666@192.168.0.100/02:00:00:00:00:01"
 #define MAC_FAILED "milestone7-111111111111-mac-1029-000000"
 
