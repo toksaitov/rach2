@@ -61,7 +61,7 @@
           "step_id": "menu",
           "stage": "execute",
           "machine": "desktops",
-          "does": "once the panel has loaded the Whisker menu, open it by its key, type Foot and start it"
+          "does": "once the panel has loaded its plugins, open the Whisker menu by its key, type Foot and start it"
         },
         {
           "step_id": "screencast",

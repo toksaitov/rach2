@@ -575,13 +575,38 @@ def cmd_draw():
     fail("the colour client ended with status %d before the screen dump" % client.returncode)
 
 
+def answered(state, name, path, interface):
+    """Wait until `name` answers org.freedesktop.DBus.Properties.GetAll for
+    `interface` on `path`, which GDBus serves from the main loop of the
+    process that exported the object."""
+    say("desktops: waiting: %s to answer on %s" % (name, path))
+    replied = None
+    while True:
+        run = subprocess.run(desktop("dbus-send --session --print-reply=literal --dest=%s %s "
+                                     "org.freedesktop.DBus.Properties.GetAll string:%s" %
+                                     (name, path, interface), state),
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if run.returncode == 0:
+            say("desktops: waiting: %s: answered" % name)
+            return
+        if run.stdout.strip() != replied:
+            replied = run.stdout.strip()
+            say("desktops: waiting: %s: the bus says %s" % (name, replied))
+        time.sleep(0.5)
+
+
 def cmd_menukey():
-    """Wait until the session's menu can take its key. Xfce's key runs
-    xfce4-popup-whiskermenu, whose call to the panel over the session bus
-    shows nothing until the panel owns org.xfce.Panel and has loaded the
-    Whisker menu's module; the wait for the session manager's idle state
-    also lets the clients it starts draw before the scenario settles the
-    screen. Sway binds its menu itself, from its start."""
+    """Wait until the session's menu can take its key at once. Xfce's key
+    runs xfce4-popup-whiskermenu, whose call to the panel fails before the
+    panel owns org.xfce.Panel and is then held until the panel has loaded
+    every plugin, which it does in one pass of its main loop, over 6 s in
+    one boot under TCG; a menu shown then takes none of the keys typed
+    meanwhile. The panel answers Properties.GetAll on its object, the call
+    the popup's own proxy makes first, only from that loop, and the Whisker
+    menu's module mapped shows that it is one of the plugins loaded. The
+    wait for the session manager's idle state lets the other clients it
+    starts draw before the scenario settles the screen. Sway binds its menu
+    itself, from its start."""
     state = load()
     if state["name"] != "xfce":
         say("desktops: result: menukey: %s binds its menu itself" % state["name"])
@@ -589,13 +614,14 @@ def cmd_menukey():
     owned(state, "org.xfce.SessionManager")
     idle(state)
     owned(state, "org.xfce.Panel")
+    answered(state, "org.xfce.Panel", "/org/xfce/Panel", "org.xfce.Panel")
     say("desktops: waiting: %s in a process of uid 1001" % WHISKER)
     found = mapping(WHISKER)
     while found is None:
         time.sleep(0.5)
         found = mapping(WHISKER)
-    say("desktops: result: menukey: xfce: the session manager idle, the panel on the session bus, "
-        "%s in %s %d" % (WHISKER, found["argv0"] or found["comm"], found["pid"]))
+    say("desktops: result: menukey: xfce: the session manager idle, the panel answering on the "
+        "session bus, %s in %s %d" % (WHISKER, found["argv0"] or found["comm"], found["pid"]))
 
 
 def cmd_menu(app_id):
