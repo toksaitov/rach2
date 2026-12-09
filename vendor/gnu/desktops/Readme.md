@@ -28,6 +28,10 @@ The step's inputs are the fetcher, `mk/gnu-desktops.mk`, which names the package
 
 A root with every package of the apps layer, as the `zoom` suite's, needs every app's Debian list. When `GNU_APPS` selects fewer than all, `debian/desktops-all` is that closure, made by the step `gnu-desktops-all` from the same lists with every app's, and the suite's root installs it in place of `debian/desktops`; otherwise `debian/desktops` is that closure, and no second one is made.
 
+## Limits
+
+* Once, in the first session of a fresh boot in QEMU, Xfce's dock started Firefox about 25 s after a click on its Web Browser launcher, and Firefox's window was up 40 s after the click; the next start in that session drew its window within 1.1 s. In 69 more fresh sessions whose first launch was the same click, Firefox's window was up within 5.0 s of it, its process within 0.84 s in the 67 timed so, and no call waited on the buses they recorded. 25 s is D-Bus's default limit on a reply, but xfce4-panel 4.20.4 starts a launcher's program with `g_spawn_async` and no bus call, and no record names a call, so the wait is not explained (the user test's record under `dev-log/`, QEMU's rounds 7 and 8).
+
 ## Tests
 
 `tests/run desktops` boots each desktop of this directory in the GNU root and checks its session, its menu, its ScreenCast and its end, and that the source, the root and `desktopctl list` name the same desktops ([`tests/system/suites.md`](../../../tests/system/suites.md)).
