@@ -304,6 +304,13 @@ int block_is_below(block_device_t *ancestor, block_device_t *device)
     return 0;
 }
 
+/** One device: it stands under no other, at depth 0. */
+int block_depth(block_device_t *device)
+{
+    (void)device;
+    return 0;
+}
+
 /** The caches' target in frames, which `bcache_set_limit` overrides. */
 size_t mem_cache_target(void)
 {
