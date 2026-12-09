@@ -1,0 +1,30 @@
+#!/bin/bash
+# The kiosk's help, which its launcher has Weston run in weston-terminal
+# when no program is set for the kiosk: say what the kiosk is, how to set
+# its program and how to leave it, then run the desktop user's shell.
+#
+#   rach2-kiosk-help
+#
+# The first line is white on the terminal's blue, across the screen, which
+# the desktops suite looks for in the screen's picture. The way out it names
+# is the image's default desktop, or desktopctl list when that is the kiosk
+# itself.
+other=$(head -n 1 /usr/share/rach2/desktop-default 2> /dev/null) || other=
+if [ -n "$other" ] && [ "$other" != "${RACH2_SESSION:-kiosk}" ]; then
+    leave="desktopctl switch $other"
+else
+    leave="desktopctl list, then desktopctl switch NAME"
+fi
+printf '\033[44;97m %s\033[K\033[0m\n' "The Weston kiosk: one program at a time over the whole screen"
+cat << EOF
+No program is set for it, so it shows this terminal.
+
+To set one, root adds these lines to /etc/rach2/weston-kiosk.ini
+    [autolaunch]
+    path=/usr/bin/PROGRAM
+and runs desktopctl start; desktop(7) says more.
+
+To leave, run: $leave
+
+EOF
+exec "${SHELL:-/bin/bash}"
