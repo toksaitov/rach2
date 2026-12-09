@@ -45,6 +45,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 
@@ -1084,9 +1085,12 @@ def decode(path, args, size, partial=False):
     """Run ffmpeg on `path` with the output `args` and give its raw output
     in pieces of `size` bytes. A partial last piece fails, as a cut video
     frame, or with `partial` is left out, as the audio's last part of a
-    second."""
+    second. ffmpeg's errors go to a file of no name under TMPDIR, which
+    tests/run sets to build/tmp, and not to a pipe, which a decoder's errors
+    would fill while the judge waits on the output."""
     line = ["ffmpeg", "-v", "error", "-nostdin", "-i", path] + args + ["-"]
-    with subprocess.Popen(line, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as dec:
+    with tempfile.TemporaryFile() as errors, \
+            subprocess.Popen(line, stdout=subprocess.PIPE, stderr=errors) as dec:
         while True:
             data = dec.stdout.read(size)
             if not data:
@@ -1096,9 +1100,10 @@ def decode(path, args, size, partial=False):
                     continue
                 raise Failed("ffmpeg ended within a piece: %d of %d bytes" % (len(data), size))
             yield data
-        err = dec.stderr.read().decode(errors="replace")
         if dec.wait() != 0:
-            raise Failed("ffmpeg: status %d: %s" % (dec.returncode, err.strip()[-400:]))
+            errors.seek(max(0, errors.seek(0, os.SEEK_END) - 400))
+            raise Failed("ffmpeg: status %d: %s" % (dec.returncode,
+                                                     errors.read().decode(errors="replace").strip()))
 
 
 def cell(plane, x, y, size):
