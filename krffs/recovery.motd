@@ -1,7 +1,7 @@
 
 Rach2 recovery runs from memory and leaves the disk unmounted at boot.
 
-Check and repair the root: @CHECK@
+Check and repair Rach2's installed system: @CHECK@
 Rewrite a disk: insert the install stick, then run rach2-install.
 Restart the computer: reboot
 
