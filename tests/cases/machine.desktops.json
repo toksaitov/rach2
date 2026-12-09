@@ -235,7 +235,7 @@
       "timing": [
         {
           "kind": "injected_delay",
-          "where": "tests/cases/machine/desktops_scenario.c:280",
+          "where": "tests/cases/machine/desktops_scenario.c:308",
           "assumes": "a half-second pause spaces QMP's screen dumps while the scenario waits for the screen to settle and then for the menu to show; the result depends on what the dumps show, never on the elapsed host time",
           "uncertainty_us": null
         }
@@ -478,7 +478,7 @@
       "timing": [
         {
           "kind": "injected_delay",
-          "where": "tests/cases/machine/desktops_scenario.c:280",
+          "where": "tests/cases/machine/desktops_scenario.c:308",
           "assumes": "a half-second pause spaces QMP's screen dumps while the scenario waits for the screen to settle and then for the menu to show; the result depends on what the dumps show, never on the elapsed host time",
           "uncertainty_us": null
         }
@@ -491,7 +491,7 @@
     },
     {
       "case_id": "machine.desktops.kiosk",
-      "behavior": "the Weston kiosk started by the supervisor: its window drawn, no menu, no ScreenCast, one session bus and its end",
+      "behavior": "the Weston kiosk started by the supervisor: its help with no program set, its window drawn, no menu, no ScreenCast, one session bus, its end, and the way out its help names",
       "units": [
         "vendor/gnu/desktops",
         "vendor/gnu/desktop"
@@ -538,6 +538,12 @@
           "does": "start the Weston kiosk session from the supervisor"
         },
         {
+          "step_id": "help",
+          "stage": "execute",
+          "machine": "desktops",
+          "does": "find the kiosk's help terminal, which it runs with no program set, and wait for QMP's screen dump to show its text"
+        },
+        {
           "step_id": "draw",
           "stage": "execute",
           "machine": "desktops",
@@ -566,6 +572,12 @@
           "stage": "execute",
           "machine": "desktops",
           "does": "end the session by SIGUSR2, start it again and end it by Weston's TERM, since kiosk-shell binds no key to quit"
+        },
+        {
+          "step_id": "leave",
+          "stage": "execute",
+          "machine": "desktops",
+          "does": "start the kiosk again, wait for its help on the screen and type there the way out it names, desktopctl switch xfce"
         }
       ],
       "machines": [
@@ -605,6 +617,11 @@
           "source": "scenario"
         },
         {
+          "assertion_id": "help",
+          "checks": "the kiosk, switched to with no program set, runs weston-terminal with its help, and QMP's screen dump shows the help's title line",
+          "source": "scenario"
+        },
+        {
           "assertion_id": "draw",
           "checks": "QMP's screen dump shows the test client's colour at its window's place",
           "source": "scenario"
@@ -633,6 +650,11 @@
           "assertion_id": "logout",
           "checks": "after Weston's TERM no process of uid 1001 remains",
           "source": "scenario"
+        },
+        {
+          "assertion_id": "leave",
+          "checks": "desktopctl switch xfce, typed in the help's terminal, brings Xfce up and ends the kiosk's generation",
+          "source": "scenario"
         }
       ],
       "branches": [],
@@ -645,7 +667,7 @@
           "witness_id": "stage",
           "kind": "step",
           "means": "a step of the manifest has ended",
-          "limit": 7
+          "limit": 9
         }
       ],
       "bounds": {
@@ -718,7 +740,14 @@
           "per_architecture": false
         }
       ],
-      "timing": [],
+      "timing": [
+        {
+          "kind": "injected_delay",
+          "where": "tests/cases/machine/desktops_scenario.c:308",
+          "assumes": "a half-second pause spaces QMP's screen dumps while the scenario waits for the screen to show the help's title line and to settle; the result depends on what the dumps show, never on the elapsed host time",
+          "uncertainty_us": null
+        }
+      ],
       "native": {
         "plan": "none",
         "class": "QEMU",

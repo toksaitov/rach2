@@ -12,6 +12,7 @@ import json
 import mmap
 import os
 from pathlib import Path
+import pwd
 import re
 import shlex
 import signal
@@ -38,8 +39,11 @@ COLOUR = (0x1f, 0xa3, 0x5c)
 # The frames of one size the colour client draws before the scenario's
 # screen dump.
 STEADY = 10
-# What the switch case's terminal line writes desktopctl's reply to.
+# What the switch case's terminal line, and the kiosk's way out, write
+# desktopctl's reply to.
 SWITCH_OUT = Path("/tmp/sw.out")
+# The image's default desktop, which the kiosk's help names as its way out.
+DEFAULT = Path("/usr/share/rach2/desktop-default")
 
 
 def say(text):
@@ -585,6 +589,63 @@ def cmd_nomenu():
     say("desktops: result: menu: none")
 
 
+# The kiosk's help.
+
+def wait_help(state):
+    """Wait for the kiosk's help, weston-terminal as uid 1001 started by the
+    compositor, to run the desktop user's shell, which the help runs once it
+    has written its text; give the terminal's and the shell's processes."""
+    shell = os.path.basename(pwd.getpwuid(UID).pw_shell or "/bin/bash")
+    shown = None
+    while True:
+        table = desktop_procs()
+        terms = [p for p in table if p["argv0"] == "weston-terminal" and p["ppid"] == state["pid"]]
+        for term in terms:
+            for p in table:
+                if p["ppid"] == term["pid"] and p["comm"] == shell:
+                    return term, p
+        now = ", ".join(sorted("%d %s" % (p["pid"], p["comm"]) for p in table if p["ppid"] == state["pid"]))
+        if now != shown:
+            say("desktops: waiting: the help: the compositor's children: %s" % (now or "none"))
+            shown = now
+        time.sleep(0.2)
+
+
+def cmd_help():
+    """Check that the kiosk, switched to with no program set, runs its help
+    terminal; the scenario then waits for the screen to show the text."""
+    state = load()
+    term, shell = wait_help(state)
+    say("desktops: result: help: weston-terminal %d of the compositor %d, %s %d after the text" %
+        (term["pid"], state["pid"], shell["comm"], shell["pid"]))
+
+
+def cmd_leave():
+    """Start the kiosk again with desktopctl start and wait for its help;
+    once the scenario has seen it on the screen, wait for the way out the
+    help names, `desktopctl switch` to the image's default, which the
+    scenario types in the help's terminal, to bring that desktop up and end
+    the kiosk's generation."""
+    want = DEFAULT.read_text().split()[0]
+    if want != "xfce":
+        fail("the image's default, which the help names, is %s, not xfce" % want)
+    if SWITCH_OUT.exists():
+        SWITCH_OUT.unlink()
+    state = cmd_start()
+    term, _ = wait_help(state)
+    say("desktops: leave: help in weston-terminal %d" % term["pid"])
+    say("desktops: ready: help")
+    say("desktops: ready: type")
+    while not SWITCH_OUT.exists() or "\n" not in SWITCH_OUT.read_text():
+        time.sleep(0.2)
+    gen = accepted(SWITCH_OUT.read_text())
+    pid = serve(gen, want, user=True)
+    ended(state["generation"])
+    adopt(want, gen, pid)
+    say("desktops: result: leave: accepted %d from the kiosk's help terminal, the kiosk's generation %d "
+        "ended, %s serving as %d" % (gen, state["generation"], want, pid))
+
+
 def cmd_screencast():
     """Build the ScreenCast consumer and pattern client in the root, and run
     them in the session for 60 frames, the client full screen."""
@@ -1015,7 +1076,8 @@ def cmd_default():
 
 COMMANDS = {
     "session": cmd_session, "colour": cmd_colour, "draw": cmd_draw,
-    "menu": cmd_menu, "nomenu": cmd_nomenu, "screencast": cmd_screencast,
+    "menu": cmd_menu, "nomenu": cmd_nomenu, "help": cmd_help, "leave": cmd_leave,
+    "screencast": cmd_screencast,
     "noscreencast": cmd_noscreencast, "bus": cmd_bus, "end": cmd_end, "logout": cmd_logout,
     "inventory": cmd_inventory, "terminal": cmd_terminal, "pair": cmd_pair, "hold": cmd_hold,
     "requests": cmd_requests, "stopped": cmd_stopped, "enable": cmd_enable, "booted": cmd_booted,

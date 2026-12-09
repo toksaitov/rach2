@@ -2244,14 +2244,16 @@ build/tests/graphics/desktop.py: tests/graphics/desktop.py
 	cp $< $@
 
 # `tests/run desktops`: each desktop of vendor/gnu/desktops, today Xfce on
-# labwc, Sway and the Weston kiosk, started by the supervisor on virtio-gpu
-# with GL on llvmpipe: its window read through QMP's screen dump, foot
-# started from its menu, ScreenCast through the portal and PipeWire where it
-# offers it, one session bus for the session's services and programs, and its
-# end by SIGUSR2 and by its own logout, or in the kiosk, whose kiosk-shell
-# binds no key to quit, by Weston's TERM; desktopctl switch from Xfce's
-# terminal to Sway, with requests that race or never acknowledge and the
-# choice kept across a boot; and the same desktops named by the source, the
+# labwc, Sway and the Weston kiosk, started by the supervisor on virtio-gpu with
+# GL on llvmpipe: its window read through QMP's screen dump, foot started from
+# its menu, ScreenCast through the portal and PipeWire where it offers it, one
+# session bus for the session's services and programs, and its end by SIGUSR2
+# and by its own logout, or in the kiosk, whose kiosk-shell binds no key to
+# quit, by Weston's TERM; the kiosk's help, which it shows with no program set,
+# found in weston-terminal and its blue title line in the screen dump, and the
+# way out it names, `desktopctl switch xfce`, typed there; desktopctl switch
+# from Xfce's terminal to Sway, with requests that race or never acknowledge and
+# the choice kept across a boot; and the same desktops named by the source, the
 # root and desktopctl list, as the cases of tests/cases/machine.desktops.json.
 # `tests/run camera`: the emulated USB camera of tests/fixtures/uvcredir behind
 # qemu-xhci and the kernel's test device read through V4L2: their frames
