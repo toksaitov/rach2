@@ -2194,7 +2194,9 @@ menu_desktops() { # menu_desktops DIR
 # the submenu "Advanced options" with the previous kernel, the text mode's
 # entry, defined only on BIOS, and recovery, and the recordfail lines and the
 # saved default's tests that go with it, `set fallback` naming the submenu, a
-# second time for a menu with the kiosk's entry. The entries are
+# second time for a menu with the kiosk's entry, and exported for the test
+# that opens the submenu, which makes its default the previous kernel when
+# GRUB falls back to it. The entries are
 # made from the machine's own: the candidate's search and boot lines for the
 # desktops and the console, each with its own rach2.desktop word after its
 # rach2.slot word and every other rach2.desktop word taken off, the text
@@ -2204,7 +2206,7 @@ menu_desktops() { # menu_desktops DIR
 # root and no bootctl verb rewrites the fixed menu, so without this a disk
 # keeps the menu it was installed with. A menu that has the layout for
 # DESKTOPS already, its text entry titled as now and defined only on BIOS,
-# keeps its lines. A menu that lacks the
+# and the submenu's test and the export, keeps its lines. A menu that lacks the
 # candidate's, the fallback's or recovery's entry is left as it is. A menu
 # that cannot be read, or whose new copy cannot be made and written whole,
 # ends the run with the root written and no trial armed. The menu is written
@@ -2225,6 +2227,7 @@ set_update_menu() { # set_update_menu BOOT DESKTOPS
         console_title = "Rach2 with a command line only, no desktop"
         kiosk_title = "Rach2 showing only ${rach2_kiosk}"
         kiosk_if = "if [ -n \"${rach2_kiosk}\" ]; then"
+        sub_if = "if [ -z \"${fallback}\" ]; then set default=fallback; else set fallback=0; fi"
     }
     # nodesk: L with every rach2.desktop word taken off.
     function nodesk(l) {
@@ -2252,6 +2255,8 @@ set_update_menu() { # set_update_menu BOOT DESKTOPS
     function trim(l) { sub(/^[ \t]+/, "", l); return l }
     { t = trim($0) }
     t == kiosk_if { have_kiosk_if = 1; next }
+    t == "export fallback" { have_export = 1; next }
+    insub && !inentry && t == sub_if { have_sub_if = 1; next }
     insub && !inentry && t == pc_if { pc = 1; next }
     insub && !inentry && t == "fi" { pc = 0; next }
     !started && t != "" && t !~ /^#/ && t !~ /^(menuentry|submenu)[ \t]/ { head[++nhead] = t; next }
@@ -2309,7 +2314,7 @@ set_update_menu() { # set_update_menu BOOT DESKTOPS
         want = want " " console_id ":console advanced:"
         if (have == want && sub_ids == " fallback text recovery" &&
             fallback_line == "set fallback=" (ns + 1) && etitle[console_id] == console_title &&
-            etitle["text"] == text_title && text_pc &&
+            etitle["text"] == text_title && text_pc && have_sub_if && have_export &&
             (!kiosk || (have_kiosk_if && etitle["kiosk"] == kiosk_title)))
             exit 10
         if (line["candidate", "boot"] == "" || line["candidate", "search"] == "" ||
@@ -2343,6 +2348,7 @@ set_update_menu() { # set_update_menu BOOT DESKTOPS
         entry(console_title, console_id, line["candidate", "boot"], "console", "auto", "")
         print ""
         print "submenu \"Advanced options\" --id advanced {"
+        print "    " sub_if
         print "    menuentry \"Rach2 with the previous kernel\" --id fallback {"
         print "        " line["fallback", "search"]
         print "        " nodesk(line["fallback", "boot"])
@@ -2370,6 +2376,7 @@ set_update_menu() { # set_update_menu BOOT DESKTOPS
         print "set fallback=" (ns + 1)
         if (kiosk)
             print "if [ -n \"${rach2_kiosk}\" ]; then set fallback=" (ns + 2) "; fi"
+        print "export fallback"
         print "if [ \"${saved_entry}\" = \"candidate\" ]; then set default=candidate; fi"
         print "if [ \"${default}\" = \"candidate\" ]; then"
         print "    if [ \"${recordfail}\" = \"1\" ]; then set default=\"advanced>fallback\"; fi"

@@ -343,9 +343,19 @@ load_env
 #
 # `set fallback` takes an entry number of the top level, and an id does not
 # resolve, so a menu supplied later cannot move what the fallback points at.
-# It names the submenu: GRUB starts a submenu that it falls back to with a
-# timeout of 0 and its first entry the default, which is the previous kernel.
-# A menu with the kiosk's entry sets it again while that entry is defined.
+# It names the submenu, which GRUB 2.12 enters as it enters any submenu
+# (grub_menu_execute_entry in grub-core/normal/menu.c): in a new variable
+# context, holding only the exported variables, with a timeout of 0, and with
+# `default` set to what follows the first `>` of the top level's `default`,
+# whatever comes before it. So a fallback from `advanced>recovery` would
+# start recovery again. The submenu tells the two ways in apart by
+# `fallback`, which is exported for it: GRUB takes the top level's number
+# out of it before it falls back, so it is empty when the submenu is the
+# fallback, and the submenu then makes the previous kernel its default.
+# Entered as the default, or opened by hand, it sets its own `fallback` to
+# its first entry, so that an entry of it that fails to load gives way to
+# the previous kernel at once. A menu with the kiosk's entry sets the top
+# level's again while that entry is defined.
 # A boot.cfg that is missing, truncated mid-write or wrong leaves these
 # standing and the machine still boots.
 #
@@ -422,7 +432,8 @@ FALLBACK=$((FALLBACK + 1))
 cat >> "$GRUB_CFG" <<'CFG'
 
 # The submenu holds what a person needs only when something is wrong. The
-# previous kernel is its first entry, which the fallback starts. The text
+# previous kernel is its first entry, which the fallback starts, by the
+# test on `fallback` that opens the submenu, explained above. The text
 # mode's entry is the candidate's kernel with a command line on the VGA's
 # text mode, for a screen the graphics mode does not suit and for the
 # programs that draw in mode 13h, with no desktop, which could not draw
@@ -440,6 +451,7 @@ cat >> "$GRUB_CFG" <<'CFG'
 # `rach2.fsck`, so booting it checks and repairs nothing. `e2fsck` is
 # there, and a person who came to repair a root runs it.
 submenu "Advanced options" --id advanced {
+    if [ -z "${fallback}" ]; then set default=fallback; else set fallback=0; fi
     menuentry "Rach2 with the previous kernel" --id fallback {
         search --no-floppy --fs-uuid --set=root RACH2_BOOT_SERIAL
         RACH2_MULTIBOOT /boot/fallback rach2.root=RACH2_FALLBACK_ROOT rach2.boot=RACH2_BOOT_PART rach2.slot=fallback RACH2_APPEND_TOKENS RACH2_DHCP_TOKENS
@@ -495,10 +507,11 @@ fi
 # `get_and_remove_first_entry_number` parses it and discards anything that is
 # not one, so a name would leave the machine with no automatic fallback at
 # all. The order of the entries above is therefore part of this file's
-# contract.
+# contract. `fallback` is exported for the submenu's test.
 set default="advanced>fallback"
 set fallback=RACH2_FALLBACK_NUMBER
 RACH2_KIOSK_FALLBACK
+export fallback
 if [ "${saved_entry}" = "candidate" ]; then set default=candidate; fi
 # A candidate that never reached user space is not booted again. Its entries
 # set recordfail in the block before they load the kernel, the installed

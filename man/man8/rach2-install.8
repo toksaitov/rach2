@@ -768,7 +768,8 @@ with
 defined only on BIOS, and the recovery system, and the saved default's
 tests, with
 .Ql set fallback
-naming the submenu.
+naming the submenu and exported for the submenu's first line, which makes
+the previous kernel the submenu's default when GRUB falls back to it.
 The kiosk's entry, titled
 .Dq Rach2 showing only NAME ,
 is defined only while GRUB's environment block names its program's NAME
@@ -798,8 +799,8 @@ and checked with
 .Ql bootctl --target DISKp1 status
 before the trial is armed.
 A menu that has this layout for the new root's desktops already, with the
-text mode's entry under its present title and defined only on BIOS, keeps
-its lines.
+text mode's entry under its present title and defined only on BIOS and
+the submenu's first line and the export in place, keeps its lines.
 A menu with no candidate, fallback or recovery entry is left as it is,
 with a note.
 A menu that cannot be read, or whose new copy cannot be made and written
