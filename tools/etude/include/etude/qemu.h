@@ -361,7 +361,13 @@ enum etude_console etude_qemu_console_default(const char *kernel, enum etude_fir
  * when `envp` names the tree in ETUDE_TREE and sets no MESA_SHADER_CACHE_DIR,
  * it sets MESA_SHADER_CACHE_DIR to the tree's `build/cache/mesa-host`, where
  * Mesa keeps the shaders of QEMU's GL and of Venus's render server between
- * runs in place of the home directory's `.cache`.
+ * runs in place of the home directory's `.cache`. When that tree also has
+ * the Mesa that tests/graphics/host-mesa.sh unpacks in its
+ * `build/cache/host-mesa`, it puts that Mesa's libraries first in
+ * LD_LIBRARY_PATH, before the caller's, sets GBM_BACKENDS_PATH to their gbm
+ * backend in place of the caller's, and under `venus` names that Mesa's
+ * lavapipe in VK_DRIVER_FILES, so that QEMU and the render server load it in
+ * place of the system's Mesa.
  * `input` is the profile's `audio_input` as the QEMU that runs names it.
  *
  * @return 0, or an error number: EINVAL for audio etude_qemu_argv refuses

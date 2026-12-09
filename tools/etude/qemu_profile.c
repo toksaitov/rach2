@@ -8,6 +8,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #ifdef _WIN32
 #include <direct.h>
 #endif
@@ -94,6 +95,22 @@ static const char *const venus_env[] = {
  * GPU's d3d12 driver, and so ended QEMU, while five other guests drew on it
  * (dev-log/77-vgpu/upstream.md). */
 #define GPU_LOCK "host-gpu"
+
+/* Where the tree that ETUDE_TREE names unpacks the Mesa, and the LLVM, that
+ * QEMU loads under a GL display on the testing PC in place of the system's
+ * (tests/graphics/host-mesa.sh): its libraries, which go first in QEMU's
+ * library path, whose gbm backend is in gbm/, and its lavapipe's ICD, which
+ * replaces the system's for Venus. A tree without them leaves QEMU the
+ * system's Mesa. */
+#define HOST_MESA_LIB "/build/cache/host-mesa/root/usr/lib/x86_64-linux-gnu"
+#define HOST_MESA_ICD "/build/cache/host-mesa/root/usr/share/vulkan/icd.d/lvp_icd.json"
+
+/* The caller's variables that the host's Mesa replaces. */
+static const char *const host_mesa_env[] = {
+    "LD_LIBRARY_PATH=",
+    "GBM_BACKENDS_PATH=",
+    NULL,
+};
 
 /* A display profile: the device it attaches and, for one whose frames the
  * host's GL draws through QEMU's egl-headless display, QEMU's environment. */
@@ -1713,6 +1730,43 @@ static const char *env_value(char *const *envp, const char *name)
     return NULL;
 }
 
+/** Say whether tree `tree` has the host's Mesa that host-mesa.sh unpacks. */
+static int host_mesa(const char *tree)
+{
+    char path[4096];
+    struct stat st;
+    int n = snprintf(path, sizeof(path), "%s" HOST_MESA_LIB, tree);
+
+    return n > 0 && (size_t)n < sizeof(path) && stat(path, &st) == 0 &&
+           (st.st_mode & S_IFMT) == S_IFDIR;
+}
+
+/**
+ * Add to `l` the GL display's environment `gl` and, when `mesa` names a tree
+ * that has the host's Mesa, that Mesa's: its libraries first in
+ * LD_LIBRARY_PATH, before the directories `envp` gives it, its gbm backend in
+ * GBM_BACKENDS_PATH, and its lavapipe's ICD in place of the one `gl` names in
+ * VK_DRIVER_FILES.
+ */
+static void add_gl(struct line *l, const char *const *gl, char *const *envp, const char *mesa)
+{
+    const char *ld = env_value(envp, "LD_LIBRARY_PATH");
+    size_t i;
+
+    for (i = 0; gl != NULL && gl[i] != NULL; i++)
+        if (mesa != NULL && strncmp(gl[i], "VK_DRIVER_FILES=", 16) == 0)
+            add(l, 0, "VK_DRIVER_FILES=%s" HOST_MESA_ICD, mesa);
+        else
+            add(l, 0, "%s", gl[i]);
+    if (mesa == NULL)
+        return;
+    if (ld == NULL || *ld == '\0')
+        add(l, 0, "LD_LIBRARY_PATH=%s" HOST_MESA_LIB, mesa);
+    else
+        add(l, 0, "LD_LIBRARY_PATH=%s" HOST_MESA_LIB ":%s", mesa, ld);
+    add(l, 0, "GBM_BACKENDS_PATH=%s" HOST_MESA_LIB "/gbm", mesa);
+}
+
 int etude_qemu_env(const struct etude_qemu_profile *p, char *const *envp, const char *input,
                    const struct etude_qemu_line *out)
 {
@@ -1724,7 +1778,7 @@ int etude_qemu_env(const struct etude_qemu_profile *p, char *const *envp, const 
     struct line l = {out->argv, 0, out->max, out->buf, 0, out->size, 0};
     size_t i;
     const char *const *gl;
-    const char *tree;
+    const char *tree, *mesa;
     int e;
 
     if ((e = audio_check(p, "wav")) != 0)
@@ -1733,14 +1787,16 @@ int etude_qemu_env(const struct etude_qemu_profile *p, char *const *envp, const 
         return E2BIG;
     out->argv[0] = NULL;
     gl = display_env(p);
-    for (i = 0; envp != NULL && envp[i] != NULL; i++)
-        if (!sdl_audio_variable(envp[i]) && !env_variable(gl, envp[i]))
-            add(&l, 0, "%s", envp[i]);
-    for (i = 0; gl != NULL && gl[i] != NULL; i++)
-        add(&l, 0, "%s", gl[i]);
     tree = env_value(envp, "ETUDE_TREE");
-    if (gl != NULL && tree != NULL && *tree != '\0' &&
-        env_value(envp, "MESA_SHADER_CACHE_DIR") == NULL)
+    if (gl == NULL || tree == NULL || *tree == '\0')
+        tree = NULL;
+    mesa = tree != NULL && host_mesa(tree) ? tree : NULL;
+    for (i = 0; envp != NULL && envp[i] != NULL; i++)
+        if (!sdl_audio_variable(envp[i]) && !env_variable(gl, envp[i]) &&
+            !(mesa != NULL && env_variable(host_mesa_env, envp[i])))
+            add(&l, 0, "%s", envp[i]);
+    add_gl(&l, gl, envp, mesa);
+    if (tree != NULL && env_value(envp, "MESA_SHADER_CACHE_DIR") == NULL)
         add(&l, 0, "MESA_SHADER_CACHE_DIR=%s" MESA_HOST_CACHE, tree);
     if (p->audio != NULL && strcmp(audio_backend(p), "sdl") == 0) {
         if (input == NULL || *input == '\0')

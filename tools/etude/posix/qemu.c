@@ -659,7 +659,7 @@ static int launch_env(const struct etude_machine_spec *spec, char ***out)
 {
     const char *input = spec->profile->audio_input;
     struct etude_qemu_line line;
-    size_t i, n = 0, size = 256;
+    size_t i, n = 0, size = 1024;
     char **v;
     int e = 0;
 #ifdef _WIN32
@@ -668,17 +668,21 @@ static int launch_env(const struct etude_machine_spec *spec, char ***out)
     if (input != NULL && (e = native_file(&native, input, &input)) != 0)
         return e;
 #endif
-    for (i = 0; spec->envp != NULL && spec->envp[i] != NULL; i++, n++)
+    for (i = 0; spec->envp != NULL && spec->envp[i] != NULL; i++, n++) {
         size += strlen(spec->envp[i]) + 1;
+        /* the tree's four paths in a GL display's environment */
+        if (strncmp(spec->envp[i], "ETUDE_TREE=", 11) == 0)
+            size += 4 * strlen(spec->envp[i]);
+    }
     if (input != NULL)
         size += strlen(input);
-    v = malloc((n + 8) * sizeof(*v) + size);
+    v = malloc((n + 12) * sizeof(*v) + size);
     if (v == NULL)
         e = ENOMEM;
     if (e == 0) {
         line.argv = v;
-        line.max = n + 8;
-        line.buf = (char *)(v + n + 8);
+        line.max = n + 12;
+        line.buf = (char *)(v + n + 12);
         line.size = size;
         e = etude_qemu_env(spec->profile, spec->envp, input, &line);
     }

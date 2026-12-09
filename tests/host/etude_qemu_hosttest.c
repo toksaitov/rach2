@@ -1310,6 +1310,75 @@ static void test_gl_cache_env(void)
           "a display without GL sets no cache");
 }
 
+/** Make directory `path`, readable by all, as mkdir(2) with mode 0755. */
+static int make_dir(const char *path)
+{
+#ifdef _WIN32
+    return _mkdir(path);
+#else
+    return mkdir(path, 0755);
+#endif
+}
+
+/**
+ * Check the host's Mesa in QEMU's environment under a GL display, in a tree
+ * that has build/cache/host-mesa: its libraries first in LD_LIBRARY_PATH,
+ * before the caller's, its gbm backend in place of the caller's, and under
+ * venus its lavapipe's ICD; and the caller's variables alone without a GL
+ * display or in a tree without that Mesa.
+ */
+static void test_host_mesa_env(void)
+{
+    static const char lib[] = "/build/cache/host-mesa/root/usr/lib/x86_64-linux-gnu";
+    static const char icd[] = "/build/cache/host-mesa/root/usr/share/vulkan/icd.d/lvp_icd.json";
+    char tree[FIX_PATH_MAX], path[FIX_PATH_MAX + 64], name[FIX_PATH_MAX + 16];
+    char ld[FIX_PATH_MAX + 96], gbm[FIX_PATH_MAX + 96], vk[FIX_PATH_MAX + 96];
+    char *caller[] = {"PATH=/bin", name, "LD_LIBRARY_PATH=/opt/x", "GBM_BACKENDS_PATH=/g", NULL};
+    char *alone[] = {"PATH=/bin", name, NULL};
+    char *other[] = {"ETUDE_TREE=/t", "LD_LIBRARY_PATH=/opt/x", NULL};
+    char *envp[16], buf[4096], *s;
+    struct etude_qemu_line out = {envp, 16, buf, sizeof(buf)};
+    struct etude_qemu_profile p = {0};
+
+    fix_format(tree, sizeof(tree), "%s/tree", fix_dir());
+    fix_format(path, sizeof(path), "%s%s", tree, lib);
+    for (s = path + strlen(tree); (s = strchr(s, '/')) != NULL; s++) {
+        *s = '\0';
+        make_dir(path);
+        *s = '/';
+    }
+    CHECK(make_dir(path) == 0, "the tree's host Mesa is made");
+    fix_format(name, sizeof(name), "ETUDE_TREE=%s", tree);
+    fix_format(ld, sizeof(ld), "LD_LIBRARY_PATH=%s%s:/opt/x", tree, lib);
+    fix_format(gbm, sizeof(gbm), "GBM_BACKENDS_PATH=%s%s/gbm", tree, lib);
+    fix_format(vk, sizeof(vk), "VK_DRIVER_FILES=%s%s", tree, icd);
+
+    p.display = "venus";
+    CHECK(etude_qemu_env(&p, caller, NULL, &out) == 0 && has_env(envp, ld) &&
+              env_count(envp, "LD_LIBRARY_PATH=") == 1 && has_env(envp, gbm) &&
+              env_count(envp, "GBM_BACKENDS_PATH=") == 1 && has_env(envp, vk) &&
+              env_count(envp, "VK_DRIVER_FILES=") == 1 &&
+              has_env(envp, "LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libm.so.6"),
+          "venus loads the tree's Mesa and its lavapipe");
+    p.display = "virgl";
+    fix_format(ld, sizeof(ld), "LD_LIBRARY_PATH=%s%s", tree, lib);
+    CHECK(etude_qemu_env(&p, alone, NULL, &out) == 0 && has_env(envp, ld) &&
+              env_count(envp, "LD_LIBRARY_PATH=") == 1 && has_env(envp, gbm) &&
+              env_count(envp, "VK_DRIVER_FILES=") == 0 && has_env(envp, "GALLIUM_DRIVER=d3d12"),
+          "virgl loads the tree's Mesa");
+    p.display = "virtio-vga";
+    CHECK(etude_qemu_env(&p, caller, NULL, &out) == 0 && has_env(envp, "LD_LIBRARY_PATH=/opt/x") &&
+              env_count(envp, "LD_LIBRARY_PATH=") == 1 && has_env(envp, "GBM_BACKENDS_PATH=/g") &&
+              env_count(envp, "GBM_BACKENDS_PATH=") == 1,
+          "a display without GL keeps the caller's library path");
+    p.display = "venus";
+    CHECK(etude_qemu_env(&p, other, NULL, &out) == 0 && has_env(envp, "LD_LIBRARY_PATH=/opt/x") &&
+              env_count(envp, "LD_LIBRARY_PATH=") == 1 &&
+              env_count(envp, "GBM_BACKENDS_PATH=") == 0 &&
+              has_env(envp, "VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json"),
+          "a tree without the host's Mesa leaves the system's");
+}
+
 /** Check isolated recordings, their lifetime, and refusal to replace a file. */
 static void test_audio(void)
 {
@@ -2936,6 +3005,7 @@ int main(int argc, char **argv)
         test_audio_backend_argv();
         test_audio_env();
         test_gl_cache_env();
+        test_host_mesa_env();
         test_audio();
         test_audio_backends();
         test_usb();
