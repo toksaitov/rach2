@@ -24,25 +24,37 @@ static const unsigned char colour[3] = {0x1f, 0xa3, 0x5c};
 static const char *const console_keys[] = {"k", "b", "d", "b", "a", "c", "k"};
 #define CONSOLE_WORD "kbdback"
 
-/* What the switch case types in Xfce's terminal. */
+/* What the switch case types in Xfce's terminal, and the kiosk's case in
+ * its help's terminal, the way out the help names. */
 static const char switch_line[] = "desktopctl switch sway >/tmp/sw.out";
+static const char leave_line[] = "desktopctl switch xfce >/tmp/sw.out";
+
+/* The colour of the title line of the kiosk's help, weston-terminal's blue,
+ * as the screen dump gives it, and the least number of its pixels that show
+ * the line. No text of the console's matches, since the console's blue is
+ * the VGA's 0000aa; the line, of the terminal's 14-pixel font across a
+ * screen 1280 pixels wide, has some 18000. */
+static const unsigned char help_blue[3] = {0x00, 0x00, 0xa8};
+#define HELP_BLUE_PIXELS 4000
 
 /* A desktop the cases know: its menu key, as QMP's qcodes pressed
- * together, and whether its portal must offer ScreenCast. A desktop of
- * no entry, such as a scratch directory given a line in the manifest, is
- * checked as the kiosk is: no menu and no ScreenCast. */
+ * together, whether its portal must offer ScreenCast, and whether it shows
+ * a help when no program is set for it. A desktop of no entry, such as a
+ * scratch directory given a line in the manifest, is checked as the kiosk
+ * is but for the help: no menu and no ScreenCast. */
 struct desktop {
     const char *name;
     const char *const *menu; /* NULL: the desktop offers no menu */
     int screencast;
+    int help;
 };
 
 static const char *const super[] = {"meta_l", NULL};
 static const char *const super_d[] = {"meta_l", "d", NULL};
 static const struct desktop desktops[] = {
-    {"xfce", super, 1},
-    {"sway", super_d, 1},
-    {"kiosk", NULL, 0},
+    {"xfce", super, 1, 0},
+    {"sway", super_d, 1, 0},
+    {"kiosk", NULL, 0, 1},
 };
 
 /** Boot machine `desktops` as boot `n` into `b`, log in as root, open the
@@ -251,6 +263,22 @@ static void judge_colour(struct net_case *u, const char *path, unsigned width, u
     free(px);
 }
 
+/** Give how many pixels of the P6 picture at `path` show the colour `rgb`,
+ * or 0 when it is none. */
+static unsigned long pixels_of(const char *path, const unsigned char rgb[3])
+{
+    unsigned w = 0, h = 0;
+    unsigned long n = 0;
+    unsigned char *px = picture(path, &w, &h);
+    size_t i;
+
+    if (px != NULL)
+        for (i = 0; i < (size_t)w * h; i++)
+            n += memcmp(px + i * 3, rgb, 3) == 0;
+    free(px);
+    return n;
+}
+
 /** Give whether the files at `a` and `b` hold the same bytes. */
 static int same_file(const char *a, const char *b)
 {
@@ -405,6 +433,78 @@ static int keyboard(struct net_case *u, struct net_boot *b)
     return driven(u, b, &word);
 }
 
+/** Dump the screen every half second, into the evidence `NAME-a.ppm` and
+ * `NAME-b.ppm` in turn, until two dumps in a row are the same and show the
+ * title line of the kiosk's help, at least HELP_BLUE_PIXELS of help_blue,
+ * and give whether they did. The console's text before the kiosk's first
+ * frame and the kiosk's black before the terminal's show none of it; the
+ * step's bound ends a wait for a help that never shows. */
+static int help_shown(struct net_case *u, struct net_boot *b, const char *name)
+{
+    const char *path;
+    char last[4096] = "", file[64];
+    unsigned n;
+
+    for (n = 0; net_ok(u); n++) {
+        if (n > 0)
+            pause_half();
+        snprintf(file, sizeof(file), "%s-%c.ppm", name, n % 2 ? 'b' : 'a');
+        path = screen(u, b, file);
+        if (path == NULL || strlen(path) >= sizeof(last))
+            return 0;
+        if (n > 0 && same_file(last, path) && pixels_of(path, help_blue) >= HELP_BLUE_PIXELS)
+            return 1;
+        strcpy(last, path);
+    }
+    return 0;
+}
+
+/** The help the kiosk shows when switched to with no program set, as
+ * assertion `help`: the probe finds weston-terminal running the user's
+ * shell after the help's text, and the screen shows the text. */
+static void help(struct net_case *u, struct net_boot *b)
+{
+    char *out = probe_run(u, b, "help", "help", NULL, "desktops: result: help: ");
+    int shown = out != NULL && help_shown(u, b, "help");
+
+    net_assert(u, "help", shown,
+               "the kiosk showed no help; see help, help.err, help-a.ppm and help-b.ppm");
+    free(out);
+}
+
+/** Wait for the kiosk's help to show again, as the way out's first input. */
+static void help_again(struct net_case *u, struct net_boot *b)
+{
+    if (!help_shown(u, b, "leave") && net_ok(u))
+        net_fail(u, "the kiosk's help did not show again; see leave-a.ppm and leave-b.ppm");
+}
+
+/** Type the way out in the help's terminal and dump the screen into the
+ * evidence `leave-typed.ppm`. */
+static void type_leave(struct net_case *u, struct net_boot *b)
+{
+    type(u, b, leave_line);
+    (void)screen(u, b, "leave-typed.ppm");
+}
+
+/** Start the kiosk again, wait for its help on the screen and type there
+ * the way out the help names, as assertion `leave`: the image's default
+ * desktop serves and the kiosk's generation has ended. */
+static void leave(struct net_case *u, struct net_boot *b)
+{
+    static const char *const argv[] = {"/usr/bin/python3", "-I", PROBE, "leave", NULL};
+    static const struct driven from_help = {"leave",
+                                            argv,
+                                            "desktops: ready: help",
+                                            help_again,
+                                            "desktops: ready: type",
+                                            type_leave,
+                                            "desktops: result: leave: accepted "};
+
+    net_assert(u, "leave", driven(u, b, &from_help),
+               "desktopctl switch xfce from the kiosk's help did not reach Xfce; see leave");
+}
+
 /** Start the session again and end it by its own logout, or by its
  * compositor's TERM in a desktop that has none, as assertion `logout`. */
 static void logout(struct net_case *u, struct net_boot *b)
@@ -416,7 +516,9 @@ static void logout(struct net_case *u, struct net_boot *b)
  * screen shows it type Foot and Return, and report assertion `menu` by
  * foot's toplevel; in a desktop of no menu, press Super, type the same, and
  * report that no foot runs. A desktop still drawing its panel when the key
- * comes would be taken for the menu, and the name typed before it. */
+ * comes would be taken for the menu, and the name typed before it. In the
+ * kiosk the name reaches the shell of its help, which finds no such
+ * command. */
 static void menu(struct net_case *u, struct net_boot *b, const struct desktop *d)
 {
     char saved[4096];
@@ -474,8 +576,9 @@ static void draw(struct net_case *u, struct net_boot *b)
     free(out);
 }
 
-/** The session of desktop `d`: its start, a window's colour on the
- * screen, its menu, ScreenCast, one session bus, and its ends. */
+/** The session of desktop `d`: its start, its help where it has one, a
+ * window's colour on the screen, its menu, ScreenCast, one session bus, its
+ * ends, and the way out its help names. */
 static int session(struct net_case *u, const struct desktop *d)
 {
     struct net_boot b;
@@ -488,6 +591,8 @@ static int session(struct net_case *u, const struct desktop *d)
     snprintf(token, sizeof(token), "desktops: result: session: %s generation ", d->name);
     if (net_step(u, "session") == ETUDE_OK)
         free(probe(u, &b, "session", "session", d->name, token));
+    if (d->help && net_step(u, "help") == ETUDE_OK)
+        help(u, &b);
     if (net_step(u, "draw") == ETUDE_OK)
         draw(u, &b);
     if (net_step(u, "menu") == ETUDE_OK)
@@ -508,6 +613,8 @@ static int session(struct net_case *u, const struct desktop *d)
                    "keyboard; see end, end.err and keyboard");
         logout(u, &b);
     }
+    if (d->help && net_step(u, "leave") == ETUDE_OK)
+        leave(u, &b);
     return net_end(u);
 }
 
@@ -624,5 +731,6 @@ int etude_scenario(struct etude_case *c)
     other.name = name;
     other.menu = NULL;
     other.screencast = 0;
+    other.help = 0;
     return session(&u, &other);
 }
