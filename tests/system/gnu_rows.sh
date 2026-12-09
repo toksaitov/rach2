@@ -1129,20 +1129,21 @@ row_shadow() {
 # code checked against a hash of its source, which the image's file times
 # leave valid.
 row_python() {
-    same "the version" "$(python3 -c 'import sys; print(sys.version_info[:2])')" "(3, 14)"
-    output "the modules" python3 -c 'import zlib, bz2, lzma, ssl, hashlib, ctypes, sqlite3, readline, curses, uuid, json, pyexpat, decimal; print("imported")'
+    runs "Debian modules" python3 -c 'import mako, markupsafe._speedups'
+    same "the version" "$(python3.14 -c 'import sys; print(sys.version_info[:2])')" "(3, 14)"
+    output "the modules" python3.14 -c 'import zlib, bz2, lzma, ssl, hashlib, ctypes, sqlite3, readline, curses, uuid, json, pyexpat, decimal; print("imported")'
     same "the modules" "$OUT" "imported"
-    same "hashlib" "$(python3 -c 'import hashlib; print(hashlib.sha256(b"abc").hexdigest())')" "$ABC"
-    same "ctypes" "$(python3 -c 'import ctypes, os; print(ctypes.CDLL(None).getpid() == os.getpid())')" "True"
-    same "sqlite3" "$(python3 -c 'import sqlite3; c = sqlite3.connect(":memory:"); c.execute("create table t(x)"); c.executemany("insert into t values (?)", [(1,), (41,)]); print(c.execute("select sum(x) from t").fetchone()[0])')" "42"
-    same "a pool of processes" "$(python3 -c 'from multiprocessing import Pool
+    same "hashlib" "$(python3.14 -c 'import hashlib; print(hashlib.sha256(b"abc").hexdigest())')" "$ABC"
+    same "ctypes" "$(python3.14 -c 'import ctypes, os; print(ctypes.CDLL(None).getpid() == os.getpid())')" "True"
+    same "sqlite3" "$(python3.14 -c 'import sqlite3; c = sqlite3.connect(":memory:"); c.execute("create table t(x)"); c.executemany("insert into t values (?)", [(1,), (41,)]); print(c.execute("select sum(x) from t").fetchone()[0])')" "42"
+    same "a pool of processes" "$(python3.14 -c 'from multiprocessing import Pool
 if __name__ == "__main__":
     with Pool(2) as p:
         print(sum(p.map(abs, [-1, -2, 3])))')" "6"
-    has "ssl" "$(python3 -c 'import ssl; print(ssl.OPENSSL_VERSION)')" "OpenSSL 4.0.2"
-    runs "venv" python3 -m venv --without-pip "$WORK/venv"
+    has "ssl" "$(python3.14 -c 'import ssl; print(ssl.OPENSSL_VERSION)')" "OpenSSL 4.0.2"
+    runs "venv" python3.14 -m venv --without-pip "$WORK/venv"
     same "the venv's python" "$("$WORK/venv/bin/python" -c 'import sys; print(sys.prefix)')" "$WORK/venv"
-    same "the byte code's flags" "$(python3 -c 'import importlib.util as u, traceback; print(open(u.cache_from_source(traceback.__file__), "rb").read(5)[4])')" "3"
+    same "the byte code's flags" "$(python3.14 -c 'import importlib.util as u, traceback; print(open(u.cache_from_source(traceback.__file__), "rb").read(5)[4])')" "3"
 }
 
 # GnuPG makes a key, signs with it and verifies the signature, and encrypts

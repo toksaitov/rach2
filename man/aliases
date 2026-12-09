@@ -322,6 +322,7 @@ pwdx 1 busybox-procps
 pwrite 2 write
 pwrite64 2 write
 pyrogenesis 1 0ad
+python3 1 python3.13
 qemu-system-amd64 1 qemu-system
 qemu-system-i386 1 qemu-system
 qemu-system-x86_64 1 qemu-system
