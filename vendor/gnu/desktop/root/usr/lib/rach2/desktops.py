@@ -13,6 +13,7 @@
 """The desktop contract of desktop(7): offered sessions and their entries."""
 
 import os
+import re
 import subprocess
 import sys
 
@@ -307,16 +308,46 @@ def menu_safe(text):
     return 0 < len(text) <= KIOSK_NAME_MAX and all(" " <= c <= "~" and c != "\\" for c in text)
 
 
+def exec_target(path):
+    """Return the program that the script at `path` runs last, or None.
+
+    A script of at most 4 KiB that begins `#!` and whose last `exec` line
+    names a program by a word with no quote or `$`, as Debian's
+    /usr/bin/firefox ends with `exec firefox-esr "$@"`, runs that program;
+    the word is resolved as `resolve` does.
+    """
+    try:
+        with open(path, "rb") as f:
+            data = f.read(4097)
+    except OSError:
+        return None
+    if len(data) > 4096 or not data.startswith(b"#!"):
+        return None
+    word = None
+    for line in data.decode("utf-8", "replace").splitlines():
+        m = re.match(r"\s*exec\s+([^\s\"'$;&|]+)(\s|$)", line)
+        if m:
+            word = m.group(1)
+    return resolve(word) if word else None
+
+
 def kiosk_name(program):
     """Return the name the boot menu gives the kiosk's `program`.
 
     It is the Name= of the first desktop entry under APPLICATIONS, an
-    Application not Hidden, whose Exec runs the same file, after links,
-    as `program`; else, or when that name is not printable ASCII of at most
+    Application not Hidden, whose Exec runs the same file, after links, as
+    `program` or as a program that `program` runs by exec_target, followed
+    three deep; else, or when that name is not printable ASCII of at most
     KIOSK_NAME_MAX bytes, the program's file name, its other characters
     made `_`.
     """
-    real = os.path.realpath(program)
+    reals = {os.path.realpath(program)}
+    step = program
+    for _ in range(3):
+        step = exec_target(step)
+        if step is None:
+            break
+        reals.add(os.path.realpath(step))
     for d in APPLICATIONS:
         try:
             files = sorted(f for f in os.listdir(d) if f.endswith(".desktop"))
@@ -333,7 +364,7 @@ def kiosk_name(program):
                     keys.get("Hidden") == "true"):
                 continue
             target = resolve(words[0][0])
-            if target is None or os.path.realpath(target) != real:
+            if target is None or os.path.realpath(target) not in reals:
                 continue
             name = unescape(keys.get("Name", "")).strip()
             if menu_safe(name):

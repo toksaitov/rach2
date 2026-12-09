@@ -154,8 +154,14 @@ or
 .Pa /usr/share/applications
 whose
 .Ql Exec
-runs the program, or the program's file name when there is none or when
-that name is not printable ASCII.
+runs the program, or the program that a short script ends by running with
+.Ql exec ,
+as
+.Pa /usr/bin/firefox
+runs
+.Pa /usr/bin/firefox-esr ;
+or the program's file name when there is none or when that name is not
+printable ASCII.
 GRUB's environment block holds NAME as
 .Ql rach2_kiosk ,
 which the supervisor writes through
