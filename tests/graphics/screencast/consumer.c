@@ -17,8 +17,9 @@
  * every format is offered in memory alone with -m, or when EGL cannot import
  * DMA-BUFs there. It reads each buffer as PipeWire delivers it, before any
  * conversion: a DMA-BUF through an EGL image, sampled by OpenGL ES into a
- * small framebuffer, a memory buffer directly. After FRAMES frames (60) it
- * closes the session and prints the result. Its lines:
+ * small framebuffer, a memory buffer directly, once its one plane is found
+ * to hold every byte the reading takes. After FRAMES frames (60) it closes
+ * the session and prints the result. Its lines:
  *
  *   consumer: portal: ScreenCast version V
  *   consumer: portal: stream node N size WxH
@@ -26,6 +27,7 @@
  *   consumer: offer: memory
  *   consumer: format: FORMAT WxH modifier 0xMOD [unfixed of N] | none
  *   consumer: buffers: dmabuf | memory
+ *   consumer: buffer: unread, TYPE: WHY
  *   consumer: frame I: type TYPE, step S | none, votes V, others O
  *   consumer: result: pass|fail: frames N, advancing A, TYPE COUNT...,
  *       negotiations N, seconds S, rate R
@@ -33,6 +35,8 @@
  * A format line is printed when the format differs from the last one; the
  * negotiations count every format the stream was given, so a producer and a
  * consumer that never agree show as a count that grows without frames.
+ * An unread memory buffer, whose planes, stride or chunk WHY names, counts
+ * as a frame whose step was not read.
  * TYPE is the buffer's spa_data.type: MemPtr, MemFd or DmaBuf. S is the
  * monotonic time from the first frame to the last, and R the frames after the
  * first divided by S, the rate at which frames reached the consumer. A frame
@@ -743,14 +747,64 @@ static void on_remove_buffer(void *data, struct pw_buffer *b)
     b->user_data = NULL;
 }
 
+/**
+ * Give the first sample of a memory frame for pattern_read, with its row
+ * stride in @stride, or NULL with the reason in @why when the frame's
+ * buffer does not hold every byte pattern_read reads: a buffer of other
+ * than one plane, a negative stride or one shorter than a row, a chunk
+ * outside the mapped data, or a frame larger than its chunk.
+ */
+static const uint8_t *memory_samples(const struct spa_buffer *buf, unsigned *stride,
+                                     const char **why)
+{
+    const struct spa_data *d = &buf->datas[0];
+    const struct spa_chunk *k = d->chunk;
+    unsigned w = c.info.size.width / PATTERN_STRIDE, h = c.info.size.height / PATTERN_STRIDE;
+    uint64_t row = (uint64_t)c.info.size.width * 4, s, first, last;
+
+    if (buf->n_datas != 1) {
+        *why = "not one plane";
+        return NULL;
+    }
+    if (k->stride < 0) {
+        *why = "a negative stride";
+        return NULL;
+    }
+    s = k->stride ? (uint64_t)k->stride : row;
+    if (s < row) {
+        *why = "a stride shorter than a row";
+        return NULL;
+    }
+    if (k->offset > d->maxsize || k->size > d->maxsize - k->offset) {
+        *why = "a chunk outside the buffer";
+        return NULL;
+    }
+    first = s * (PATTERN_STRIDE / 2) + 4 * (PATTERN_STRIDE / 2) + (uint64_t)c.format->skip;
+    /* pattern_read reads samples 0 to w - 1 of rows 0 to h - 1, three bytes
+     * each, and none when w is not past PATTERN_NEIGHBOUR. */
+    if (w > PATTERN_NEIGHBOUR && h > 0) {
+        last = first + (uint64_t)(h - 1) * PATTERN_STRIDE * s +
+               (uint64_t)(w - 1) * PATTERN_STRIDE * 4 + 2;
+        if (last >= k->size) {
+            *why = "a frame larger than its chunk";
+            return NULL;
+        }
+    }
+    *stride = (unsigned)s;
+    return (const uint8_t *)d->data + k->offset + first;
+}
+
 /** Read one frame: its type, its step, and whether the step advanced. */
 static void frame(struct pw_buffer *b)
 {
-    struct spa_data *d = &b->buffer->datas[0];
+    struct spa_data *d;
     struct spa_meta_header *h;
     struct pattern_reading r;
     int read = -1;
 
+    if (b->buffer->n_datas == 0)
+        return;
+    d = &b->buffer->datas[0];
     h = spa_buffer_find_meta_data(b->buffer, SPA_META_Header, sizeof(*h));
     if ((h && (h->flags & SPA_META_HEADER_FLAG_CORRUPTED)) ||
         (d->chunk->flags & SPA_CHUNK_FLAG_CORRUPTED)) {
@@ -766,15 +820,17 @@ static void frame(struct pw_buffer *b)
             read = 0;
         }
     } else if (d->data && c.format) {
-        unsigned stride =
-            d->chunk->stride ? (unsigned)d->chunk->stride : (unsigned)c.info.size.width * 4;
-        const uint8_t *p = (const uint8_t *)d->data + d->chunk->offset;
+        unsigned stride = 0;
+        const char *why = NULL;
+        const uint8_t *p = memory_samples(b->buffer, &stride, &why);
 
-        p += (size_t)stride * (PATTERN_STRIDE / 2) + (size_t)4 * (PATTERN_STRIDE / 2) +
-             c.format->skip;
-        pattern_read(p, c.info.size.width / PATTERN_STRIDE, c.info.size.height / PATTERN_STRIDE,
-                     4 * PATTERN_STRIDE, stride * PATTERN_STRIDE, c.format->blue_first, &r);
-        read = 0;
+        if (p) {
+            pattern_read(p, c.info.size.width / PATTERN_STRIDE, c.info.size.height / PATTERN_STRIDE,
+                         4 * PATTERN_STRIDE, stride * PATTERN_STRIDE, c.format->blue_first, &r);
+            read = 0;
+        } else {
+            printf("consumer: buffer: unread, %s: %s\n", type_name(d->type), why);
+        }
     }
     clock_gettime(CLOCK_MONOTONIC, &c.last_at);
     if (c.frames++ == 0)
