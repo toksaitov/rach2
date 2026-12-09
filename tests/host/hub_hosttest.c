@@ -319,6 +319,7 @@ static struct {
     uint32_t change_generation;
     unsigned int change_bits; /* what the next bitmap says */
     /* What was seen. */
+    uint32_t config_requested; /* bytes asked for in the last long configuration request */
     int change_submits;
     int cleared_feature[32];
     int cleared_port[32];
@@ -1006,6 +1007,7 @@ int xhci_submit(struct xhci_ctrl *hc, int device, int endpoint, const struct usb
                 cfg = hub_config;
                 len = hub_config[2];
             } else if (model.long_config) {
+                model.config_requested = want;
                 long_config_fill();
                 if (model.config_claims != 0) {
                     /* A header claiming a length the device will not give. */
@@ -2290,8 +2292,9 @@ int main(void)
     model.config_claims = 5000; /* longer than the record's buffer */
     model.port_kind[0] = KIND_KBD;
     pump(4000);
-    CHECK("a configuration longer than this kernel reads is refused",
-          running_count() == 1 && slot_of_kind(KIND_KBD) == 0);
+    CHECK("the configuration is requested at its declared length", model.config_requested == 5000);
+    CHECK("the keyboard is enumerated from the short reply",
+          running_count() == 2 && slot_of_kind(KIND_KBD) != 0);
 
     /* Every slot taken: the device waits for one and is not refused. */
     model_reset();

@@ -2864,7 +2864,8 @@ static void class_stop_fails_rows(void)
 }
 
 /** A configuration longer than USB_DESC_MAX is asked for whole, into a
- * buffer of its own, and the record keeps its frame. */
+ * buffer of its own, and the record keeps its frame. The camera's
+ * configuration value is carried out of that buffer. */
 static void class_long_config_rows(void)
 {
     struct usb_device_state *d;
@@ -2877,10 +2878,10 @@ static void class_long_config_rows(void)
     d->hc = the_ctrl;
     d->owner = -1;
     d->ops = &root_ops;
-    d->buffer[0] = 9;
-    d->buffer[1] = 2;
+    k_memcpy(d->buffer, camera_config, 9);
     d->buffer[2] = 0xA0; /* wTotalLength 4000 */
     d->buffer[3] = 0x0F;
+    d->buffer[5] = 2;
     d->deadline = core_ms + STEP_MS;
     enumerating[0] = 0;
     d->control.residual = 0;
@@ -2890,6 +2891,16 @@ static void class_long_config_rows(void)
           d->state == ST_CONFIGALL && d->config_long != 0 && d->config_length == 4000 &&
               ring.length == 4000 && ring.setup[6] == 0xA0 && ring.setup[7] == 0x0F &&
               sizeof(*d) <= 4096);
+    if (d->state == ST_CONFIGALL && d->config_long && d->config_length == 4000) {
+        k_memcpy(d->config_long, camera_config, sizeof(camera_config));
+        k_memcpy(d->config_long, d->buffer, 9);
+        d->control.residual = d->config_length - (uint32_t)sizeof(camera_config);
+        control_done(d, USB_XFER_SHORT);
+        step_device(d);
+        CHECK("class: the configuration value survives the long buffer's release",
+              d->interface.kind == USB_KIND_CLASS && d->interface.config_value == 2 &&
+                  !d->config_long);
+    }
     usb_core_reset();
 }
 
