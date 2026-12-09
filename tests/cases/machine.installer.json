@@ -128,9 +128,9 @@
         {"machine_id": "image-helper", "qemu": {"kernel": "image-kernel", "initrd": "image-tools", "disks": [{"name": "image-disk", "bus": "ide", "size_bytes": 512}, {"name": "image-transfer", "bus": "ide", "size_bytes": 67108864}], "cpu": "max", "processors": 1, "memory_bytes": 268435456, "firmware": "direct", "devices": [], "boot_options": ["rach2.rescue"]}, "console": "serial", "qmp": true, "helper": true}
       ],
       "assertions": [
-        {"assertion_id": "refusals", "checks": "the installer names what is wrong with each wrong answer and asks again, refuses a confirmation that is not the disk's name, stops when told, and stops when its answers end before its questions", "source": "scenario"},
+        {"assertion_id": "refusals", "checks": "the installer names what is wrong with each wrong answer, a zone that is no zone's name among them, and asks again, shows the zone typed in its summary, refuses a confirmation that is not the disk's name, stops when told, and stops when its answers end before its questions", "source": "scenario"},
         {"assertion_id": "blank-after-refusals", "checks": "after the refusals both disks are still the pattern, read whole inside the machine", "source": "scenario"},
-        {"assertion_id": "install-second", "checks": "the install onto the second disk checks the image, reads back what it wrote, writes the table, the accounts and the grown root, and finishes", "source": "scenario"},
+        {"assertion_id": "install-second", "checks": "the install onto the second disk checks the image, reads back what it wrote, writes the table and the accounts, says that the root has no zone database entry for the zone it was given and keeps UTC, grows the root, and finishes", "source": "scenario"},
         {"assertion_id": "other-untouched", "checks": "the first disk is still the pattern, byte for byte, after the install onto the second", "source": "scenario"},
         {"assertion_id": "table-published", "checks": "the kernel published the new table's partitions", "source": "scenario"},
         {"assertion_id": "install-first", "checks": "the install onto the first disk, given the recovery key and the recovery system's own authorized keys, finishes and takes the key", "source": "scenario"},

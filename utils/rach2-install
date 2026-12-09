@@ -19,35 +19,41 @@
 # reason, because a person standing at a machine with two disks in it needs
 # to know which one was passed over and for what.
 #
-# Usage: rach2-install [--source DIR]
-#        rach2-install [--console term] [--i915] --update IMAGE DISK
+# Usage: rach2-install [--zone ZONE] [--source DIR]
+#        rach2-install [--console term] [--i915] [--zone ZONE] --update IMAGE DISK
 #        rach2-install --data DISK SIZE
 #        rach2-install --slots DISK
 #
 # `--source DIR` takes the image and its manifest from a directory already
 # mounted, which is how the tests drive it without a stick.
 #
+# `--zone ZONE` gives the root the time zone ZONE, a name of the zone
+# database such as Asia/Almaty, whose time the root's clocks show; the root
+# keeps the clock itself in UTC. An install asks for it when it is not given,
+# and takes UTC, the image's, for no answer. An update keeps the zone the
+# machine has unless it is given. The root's database must have the zone; a
+# root without it keeps the zone it has.
+#
 # `--update` writes a root file system image into the root partition of a
 # machine that is already installed, without moving its partitions. The account
-# files, the SSH policy, the console's keymap, the saved Wi-Fi networks, the
-# machine's identifiers, its kept sound and backlight levels, the kiosk's
-# configuration, the server's host
-# keys, the accounts' own keys and the home directories, root's among them, are
-# copied off the root first and written back afterwards, so a password changed
-# after the install is still the machine's password, a saved network still
-# joins, and an agent signed in there is still signed in. The image's accounts,
-# groups and group members that the machine lacks are merged into its account
-# files, as merge_accounts says. The root is grown again
-# into its partition. The machine is saved to its recovery system for the whole
-# of the write and the new root is armed for one trial boot, so an update cut
-# off by a power cut, or one that does not come up, costs a reboot into recovery
-# and not a visit to the machine: the update requires a recovery system on
-# the disk that would start, and a copy of the old root on a volume that
-# outlives the cut, before it destroys anything. Kernel slots smaller than
-# the size of this version's slots, which `bootctl status` prints, are grown
-# to it. An MBR disk is converted on the way to boot by UEFI as well, when
-# GRUB's EFI image is beside IMAGE: it keeps its MBR, and its boot partition
-# becomes the EFI system partition.
+# files, the SSH policy, the console's keymap, the time zone, the saved Wi-Fi
+# networks, the machine's identifiers, its kept sound and backlight levels, the
+# kiosk's configuration, the server's host keys, the accounts' own keys and the
+# home directories, root's among them, are copied off the root first and written
+# back afterwards, so a password changed after the install is still the
+# machine's password, a saved network still joins, and an agent signed in there
+# is still signed in. The image's accounts, groups and group members that the
+# machine lacks are merged into its account files, as merge_accounts says. The
+# root is grown again into its partition. The machine is saved to its recovery
+# system for the whole of the write and the new root is armed for one trial
+# boot, so an update cut off by a power cut, or one that does not come up, costs
+# a reboot into recovery and not a visit to the machine: the update requires a
+# recovery system on the disk that would start, and a copy of the old root on a
+# volume that outlives the cut, before it destroys anything. Kernel slots
+# smaller than the size of this version's slots, which `bootctl status` prints,
+# are grown to it. An MBR disk is converted on the way to boot by UEFI as well,
+# when GRUB's EFI image is beside IMAGE: it keeps its MBR, and its boot
+# partition becomes the EFI system partition.
 #
 # An update gives the boot menu the layout tools/image/mkdisk_grub.sh now
 # writes, with an entry for each desktop the new root offers, unless it has
@@ -104,11 +110,13 @@ DATA_MNT=/mnt/install-data
 # root's homes and configuration, `keep.tar`, while the root is written.
 KEEP_STORE=rach2-update-keep
 # The machine's own files an update keeps and the archive holds: the accounts,
-# the SSH policy, the console's keymap, the networks wifi(1) has saved, the
-# machine's identifiers, the levels init keeps across a reboot and the
-# kiosk's configuration, which names its program, as the boot menu does.
+# the SSH policy, the console's keymap, the time zone's name, the networks
+# wifi(1) has saved, the machine's identifiers, the levels init keeps across a
+# reboot and the kiosk's configuration, which names its program, as the boot
+# menu does. /etc/localtime is not among them: it is a link into the root's
+# own zone database, which an update makes again from the name (set_zone).
 CONFIG_FILES="etc/passwd etc/group etc/shadow etc/rach2/sshd.conf etc/vconsole.conf
-etc/wpa_supplicant/wlan0.conf etc/machine-id var/lib/ipv6-stable-secret
+etc/timezone etc/wpa_supplicant/wlan0.conf etc/machine-id var/lib/ipv6-stable-secret
 var/lib/backlight var/lib/mixer var/lib/mixer.mute etc/rach2/weston-kiosk.ini"
 ARCHIVE_NEEDS="etc/passwd etc/group etc/shadow"
 # The recovery system's key, on the recovery partition, where its init reads it.
@@ -233,11 +241,78 @@ greet() {
     tell "Rach2 installer"
     tell ""
     tell "This program puts Rach2 on a disk in this computer."
-    tell "It asks you which disk, and it asks you to make two accounts."
+    tell "It asks you which disk, it asks you to make two accounts, and it asks"
+    tell "for the time zone."
     tell "It erases everything on the disk you choose."
     tell "It writes nothing until you type the name of that disk at the end."
     tell "To stop before then, hold Control and press C."
     tell ""
+}
+
+# ---- the time zone ----
+#
+# The root keeps the clock in UTC and shows it in the zone /etc/localtime
+# names, as Debian does: a link to the zone's file under /usr/share/zoneinfo,
+# with the zone's name in /etc/timezone. glibc and musl read the link when TZ
+# is not set, so every program of the root, the desktops' clocks among them,
+# shows that zone's time. The image's zone is Etc/UTC.
+
+# Prints why ZONE is not a name the zone database could have, or nothing when
+# it could be one: a path below /usr/share/zoneinfo such as Asia/Almaty or
+# Etc/GMT-6, of letters, digits, `_`, `-` and `+`, which no `..` can take
+# out of the database, since a dot is not among them.
+zone_fault() { # zone_fault ZONE
+    case "$1" in
+        "") echo "a zone cannot be empty" ;;
+        *[!A-Za-z0-9_+/-]*) echo "a zone takes letters, digits, /, _, - and + only" ;;
+        /* | */ | *//*) echo "a zone is a name such as Europe/Berlin, with no / at either end" ;;
+    esac
+}
+
+# Prints the zone the root at ROOT shows: the path below zoneinfo/ that its
+# /etc/localtime leads to, which is what a person changes, or else the first
+# line of its /etc/timezone. Status 1, with nothing printed, when neither
+# names a zone that zone_fault takes.
+zone_of() { # zone_of ROOT
+    zo_link=$(readlink "$1/etc/localtime" 2>/dev/null) || zo_link=""
+    case "$zo_link" in
+        */zoneinfo/?*) zo_zone=${zo_link##*/zoneinfo/} ;;
+        *) zo_zone=$(head -n 1 "$1/etc/timezone" 2>/dev/null) || zo_zone="" ;;
+    esac
+    [ -n "$zo_zone" ] && [ -z "$(zone_fault "$zo_zone")" ] || return 1
+    echo "$zo_zone"
+}
+
+# Gives the root mounted at ROOT the zone ZONE: /etc/localtime a link to
+# ../usr/share/zoneinfo/ZONE, as Debian's tzdata makes it, and /etc/timezone
+# the name, each made under a name of its own and renamed into place. The
+# zone's file is looked for inside ROOT, by root_path. Status 1, with nothing
+# changed, when the root's database has no file ZONE, and 2 when a write fails.
+set_zone() { # set_zone ROOT ZONE
+    sz_file=$(root_path "$1" "/usr/share/zoneinfo/$2") || return 1
+    [ -f "$sz_file" ] || return 1
+    { rm -f "$1/etc/localtime.new" &&
+        ln -s "../usr/share/zoneinfo/$2" "$1/etc/localtime.new" &&
+        mv -f "$1/etc/localtime.new" "$1/etc/localtime"; } || return 2
+    { printf '%s\n' "$2" > "$1/etc/timezone.new" && chmod 644 "$1/etc/timezone.new" &&
+        mv -f "$1/etc/timezone.new" "$1/etc/timezone"; } || return 2
+}
+
+# Gives the root at ROOT the zone ZONE by set_zone and says what was done. A
+# zone the root's database lacks is said and leaves the root's own, since the
+# root is written by then and a typing error is not worth a disk; status 1
+# then. A write that fails ends the run.
+apply_zone() { # apply_zone ROOT ZONE
+    set_zone "$1" "$2"
+    case $? in
+        0) say "the clocks show the time of $2" ;;
+        1)
+            say "the root has no time zone $2 in /usr/share/zoneinfo, so its clocks show \
+the time of $(zone_of "$1" || echo UTC)"
+            return 1
+            ;;
+        *) die "the time zone $2 could not be written into the root" ;;
+    esac
 }
 
 source_dir=""
@@ -245,6 +320,9 @@ update_image=""
 update_disk=""
 update_console=""
 update_i915=""
+# The zone --zone names; empty for the image's own on an install that asks no
+# question, and for the machine's own on an update.
+zone=""
 data_disk=""
 data_size=""
 slots_disk=""
@@ -276,6 +354,13 @@ while [ $# -gt 0 ]; do
             update_i915=1
             shift
             ;;
+        --zone)
+            [ $# -ge 2 ] || die "--zone takes a zone, such as Europe/Berlin"
+            fault=$(zone_fault "$2")
+            [ -z "$fault" ] || die "--zone $2: $fault"
+            zone=$2
+            shift 2
+            ;;
         --update)
             [ $# -ge 3 ] || die "--update takes an image and a disk"
             update_image=$2
@@ -283,10 +368,12 @@ while [ $# -gt 0 ]; do
             shift 3
             ;;
         *)
-            die "usage: $ME [--source DIR] | $ME [--console term] [--i915] --update IMAGE DISK | $ME --data DISK SIZE | $ME --slots DISK"
+            die "usage: $ME [--zone ZONE] [--source DIR] | $ME [--console term] [--i915] [--zone ZONE] --update IMAGE DISK | $ME --data DISK SIZE | $ME --slots DISK"
             ;;
     esac
 done
+[ -z "$zone" ] || [ -z "$data_disk$slots_disk" ] ||
+    die "--zone is for an install or an update"
 [ -z "$update_console" ] || [ -n "$update_image" ] ||
     die "--console requires --update"
 [ -z "$update_i915" ] || [ -n "$update_image" ] ||
@@ -3004,6 +3091,11 @@ whole configuration archived on its recovery partition; its accounts are not the
                 keep_copy "$TARGET_MNT/$f" "$keep/$f" || die "$f could not be kept"
             fi
         done
+        # The zone is kept by the name its /etc/localtime leads to, which a
+        # person changes, rather than by its /etc/timezone alone.
+        if kept_zone=$(zone_of "$TARGET_MNT"); then
+            printf '%s\n' "$kept_zone" > "$keep/etc/timezone" || die "the time zone could not be kept"
+        fi
         # The archive is a copy of the root's own files; a difference is
         # reported and the root's copy is what the machine keeps.
         if [ -n "$recovery_entry" ] && [ -n "$archive" ]; then
@@ -3282,12 +3374,26 @@ EOF
     for f in $CONFIG_FILES; do
         case "$f" in
             etc/passwd | etc/group | etc/shadow) from=$accounts ;;
+            # The zone goes back by its name, below.
+            etc/timezone) continue ;;
             *) from=$keep ;;
         esac
         if [ -e "$from/$f" ]; then
             keep_copy "$from/$f" "$TARGET_MNT/$f" || die "$f could not be put back"
         fi
     done
+    # The zone --zone names, or else the machine's own, made again in the new
+    # root's database; the copy then holds the zone the root shows, for the
+    # archive refreshed below and an update run again after a stop.
+    update_zone=$zone
+    if [ -z "$update_zone" ] && [ -f "$keep/etc/timezone" ]; then
+        update_zone=$(head -n 1 "$keep/etc/timezone")
+        [ -z "$(zone_fault "$update_zone")" ] || update_zone=""
+    fi
+    if [ -n "$update_zone" ] && apply_zone "$TARGET_MNT" "$update_zone"; then
+        printf '%s\n' "$update_zone" > "$keep/etc/timezone" ||
+            die "the copy of the configuration could not be given the time zone"
+    fi
     rm -rf "$accounts"
     accounts=""
     chmod 600 "$TARGET_MNT/etc/shadow" || die "the shadow file's mode could not be set"
@@ -3758,6 +3864,24 @@ while :; do
     { [ -z "$root_size" ] || size_sectors "$root_size" > /dev/null; } && break
     tell "$grow_answer is not a size such as 64G, nor whole or no."
 done
+# The time zone the clocks show, unless --zone named it. Nothing typed keeps
+# the image's, UTC. A name the database could not have is asked again; one it
+# lacks is found only once the root is written, and leaves UTC.
+if [ -z "$zone" ]; then
+    tell "The clocks show the time of the zone you give, a name such as Asia/Almaty,"
+    tell "Europe/Berlin or America/New_York, or UTC for nothing."
+    while :; do
+        printf 'Time zone? [UTC] '
+        read -r zone_answer || [ -n "$zone_answer" ] || no_answer
+        [ -z "$zone_answer" ] && break
+        fault=$(zone_fault "$zone_answer")
+        if [ -z "$fault" ]; then
+            zone=$zone_answer
+            break
+        fi
+        tell "$zone_answer will not do: $fault. Try another, or type nothing for UTC."
+    done
+fi
 
 # Everything that was answered, on one screen, before the one step that cannot
 # be taken back. A person who has answered six questions in a row should not
@@ -3797,6 +3921,7 @@ elif [ "$grow" = "yes" ]; then
 else
     tell "Root partition: left at the size the image has"
 fi
+tell "Time zone: ${zone:-UTC}"
 tell ""
 tell "Everything on /dev/disk$target is erased."
 # A typo here should cost a retype and not the six answers above, so a wrong
@@ -3981,6 +4106,10 @@ fi
 mkdir -p "$root_dir/etc/rach2"
 put_file "$root_dir/etc/rach2/sshd.conf" 644 "root-password-login yes
 "
+# The zone, before the archive below takes its name.
+if [ -n "$zone" ]; then
+    apply_zone "$root_dir" "$zone"
+fi
 
 sync
 # Accounts, policy and keys are archived for a root that no longer reads, and

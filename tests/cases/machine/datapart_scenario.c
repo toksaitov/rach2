@@ -54,6 +54,8 @@ static void install(struct drive *d, const char *size)
     drive_send(d, "%s", "");
     drive_expect(d, "row the root");
     drive_send(d, "%s", size);
+    drive_expect(d, "Time zone?");
+    drive_send(d, "%s", "");
     drive_expect(d, "to go on, or stop to stop");
     drive_send(d, "%s", "/dev/disk0");
 }

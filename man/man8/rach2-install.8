@@ -1,4 +1,4 @@
-.Dd November 11, 2026
+.Dd December 9, 2026
 .Dt RACH2-INSTALL 8
 .Os
 .Sh NAME
@@ -6,10 +6,12 @@
 .Nd install Rach2 on a disk, update an installed root, make room for the data partition or move a disk to larger kernel slots
 .Sh SYNOPSIS
 .Nm
+.Op Fl -zone Ar ZONE
 .Op Fl -source Ar DIR
 .Nm
 .Op Fl -console Cm term
 .Op Fl -i915
+.Op Fl -zone Ar ZONE
 .Fl -update Ar IMAGE DISK
 .Nm
 .Fl -data Ar DISK SIZE
@@ -89,7 +91,7 @@ The lock goes with the run however it ends.
 .Pp
 All questions precede the first write.
 The final question confirms the disk to overwrite.
-Invalid disk, password, account name, key-file and recovery-key answers
+Invalid disk, password, account name, key-file, recovery-key and zone answers
 are explained and requested again.
 Standard input that ends before the last answer stops the run, and
 nothing is written.
@@ -151,9 +153,30 @@ or
 leaves the root at the image's size.
 Any other answer is explained and requested again.
 A size smaller than the image's root leaves the root at the image's size.
+.It Time zone
+The zone whose time the root's clocks show, a name of the zone database
+such as
+.Ql Asia/Almaty
+or
+.Ql Europe/Berlin ,
+the path of the zone's file below
+.Pa /usr/share/zoneinfo .
+An empty answer keeps the image's zone, UTC.
+A name of characters other than letters, digits,
+.Ql / ,
+.Ql _ ,
+.Ql -
+and
+.Ql + ,
+or with a
+.Ql /
+at either end, is explained and requested again.
+The question is not asked when
+.Fl -zone
+gives the zone.
 .It Confirmation
-The disk's identity, account, keys, recovery key, and choice of root size
-are displayed.
+The disk's identity, account, keys, recovery key, choice of root size
+and time zone are displayed.
 Type the disk's node name to proceed.
 The words
 .Ql stop ,
@@ -216,6 +239,23 @@ This makes init start Dropbear without
 .Fl g ,
 permitting root to log in over SSH with a password.
 .It
+Give the root the time zone, when one was answered or given, as Debian's
+tzdata does:
+.Pa /etc/localtime
+becomes a symbolic link to
+.Pa ../usr/share/zoneinfo/ZONE
+and
+.Pa /etc/timezone
+holds the zone's name, each made under a separate name and renamed into
+place.
+glibc and musl read the link when
+.Ev TZ
+is not set, so the desktops' clocks and every other program of the root
+show that zone's time; the clock itself is kept in UTC.
+The zone's file must be in the root's own database; a root without it,
+such as one with no zone database at all, keeps the zone it has, and the
+installer says so and goes on.
+.It
 Make the data partition, when a size was given and the disk has 131072
 sectors, 64 MiB, or more after the root's room up to its backup table;
 a disk with fewer, or with an MBR, has none, and the installer says so.
@@ -245,6 +285,7 @@ be written.
 If the installer finds a recovery partition, it archives the three account
 files, the SSH policy,
 .Pa /etc/vconsole.conf ,
+.Pa /etc/timezone ,
 the saved networks in
 .Pa /etc/wpa_supplicant/wlan0.conf ,
 .Pa /etc/machine-id ,
@@ -413,9 +454,26 @@ and
 accepts only
 .Cm term .
 .Pp
+The optional
+.Fl -zone Ar ZONE
+gives the new root the time zone
+.Ar ZONE ,
+as an install does.
+Without it the update keeps the machine's zone: the name below
+.Pa zoneinfo/
+that the old root's
+.Pa /etc/localtime
+leads to, or else the first line of its
+.Pa /etc/timezone ,
+is made again in the new root, whose link then leads into the new root's
+own database.
+A zone the new root's database lacks leaves the image's zone, and the
+installer says so.
+.Pp
 Before replacing a readable root, the installer copies its account files,
 SSH policy,
 .Pa /etc/vconsole.conf ,
+its time zone's name,
 saved Wi-Fi networks, machine identifiers, kept sound and backlight levels,
 the kiosk's configuration,
 .Pa /etc/rach2/weston-kiosk.ini ,

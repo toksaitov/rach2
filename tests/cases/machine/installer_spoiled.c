@@ -43,6 +43,8 @@ static const struct inst_line spoiled[] = {
     {1, ""},
     {0, "row the root"},
     {1, "no"},
+    {0, "Time zone?"},
+    {1, ""},
     {0, "to go on, or stop to stop"},
     {1, "/dev/disk0"},
     {0, "and the manifest says"},

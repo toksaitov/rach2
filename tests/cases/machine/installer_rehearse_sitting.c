@@ -147,6 +147,7 @@ static void install(struct etude_case *c)
         {"uthorized keys", ""},
         {"key for the recovery system", ""},
         {"row the root", "whole"},
+        {"Time zone?", ""},
         {"to go on, or stop to stop", "/dev/disk0"},
     };
     static const char *const said[] = {
