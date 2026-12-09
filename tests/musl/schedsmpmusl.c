@@ -338,6 +338,32 @@ static long long exec_of(pid_t pid)
     return s.exec_ns;
 }
 
+/** Read processor `c`'s steal time, the eighth figure of its line in
+ * /proc/stat, in ns, ending the test when it cannot be read. */
+static long long steal_of(int c)
+{
+    char line[256], name[16];
+    unsigned long long v[8];
+    long hz = sysconf(_SC_CLK_TCK);
+    FILE *f = fopen("/proc/stat", "r");
+    int n = snprintf(name, sizeof name, "cpu%d ", c);
+
+    if (f == NULL || hz <= 0)
+        fatal("read /proc/stat");
+    while (fgets(line, sizeof line, f) != NULL) {
+        if (strncmp(line, name, (size_t)n) != 0)
+            continue;
+        fclose(f);
+        if (sscanf(line + n, "%llu %llu %llu %llu %llu %llu %llu %llu", &v[0], &v[1], &v[2], &v[3],
+                   &v[4], &v[5], &v[6], &v[7]) != 8)
+            fatal("parse /proc/stat's processor line");
+        return (long long)v[7] * (NS_PER_SEC / hz);
+    }
+    fclose(f);
+    fatal("find the processor's line in /proc/stat");
+    return -1;
+}
+
 /** Remember the process `pid` for the row's end, which does `fate` to it. */
 static void keep(pid_t pid, enum fate fate)
 {
@@ -544,6 +570,18 @@ static void near(const char *what, double got, double want, double tol)
         miss("%s is %.4f, not %.4f within %.0f%%", what, got, want, tol * 100.0);
 }
 
+/** Check that `want` lies between `low` and `high` within the fraction
+ * `tol`: `low` is at most `want` plus `tol` of it, and `high` at least
+ * `want` less `tol` of it. */
+static void turn_within(const char *what, double low, double high, double want, double tol)
+{
+    printf("schedsmp: figure: %s: %s low=%.4f high=%.4f want=%.4f\n", report_part_id, what, low,
+           high, want);
+    if (low > want * (1.0 + tol) || high < want * (1.0 - tol))
+        miss("%s is %.4f to %.4f, which misses %.4f within %.0f%%", what, low, high, want,
+             tol * 100.0);
+}
+
 /** Check that every one of the `n` measured run times of `ns` is above 0. */
 static void all_ran(const long long *ns, int n)
 {
@@ -693,12 +731,19 @@ static void row_wakes(void)
  * SCHED_RR spinners on processor 3 share it in turns of 100 ms: each one's
  * run time over the times it took over from the other. A preemption by the
  * fair server or a kernel thread switches a spinner out without a turn, so
- * nr_involuntary_switches is not the count. */
+ * nr_involuntary_switches is not the count. The slice is 25 ticks that
+ * came, as Linux's task_tick_rt counts it, while the run time leaves out
+ * what the hypervisor stole, as update_rq_clock_task does. So a turn's run
+ * time is at most 100 ms, and with processor 3's steal time in the span
+ * given back to the spinners in proportion to their run time, at least 100
+ * ms, more when a long steal swallowed a tick; with no steal the two are
+ * one figure. A loaded host's 11% steal made the run time 88.5 ms a turn,
+ * and forced steal of 69% made the run time 48 ms and the sum 156 ms. */
 static void row_rr(void)
 {
     struct timespec ts;
     pid_t p[2];
-    long long slice = read_int("/proc/sys/kernel/sched_rr_timeslice_ms"), ns[2];
+    long long slice = read_int("/proc/sys/kernel/sched_rr_timeslice_ms"), ns[2], stolen;
     long before[2], took;
     int i;
 
@@ -721,6 +766,7 @@ static void row_rr(void)
     if ((long long)ts.tv_sec * NS_PER_SEC + ts.tv_nsec != RR_SLICE_NS)
         miss("sched_rr_get_interval gives %lld.%09ld s", (long long)ts.tv_sec, ts.tv_nsec);
     nap(NS_PER_SEC / 2);
+    stolen = steal_of(3);
     for (i = 0; i < 2; i++) {
         before[i] = turns->count[i];
         ns[i] = exec_of(p[i]);
@@ -728,6 +774,8 @@ static void row_rr(void)
     nap(2 * SHORT_NS);
     for (i = 0; i < 2; i++)
         ns[i] = exec_of(p[i]) - ns[i];
+    stolen = steal_of(3) - stolen;
+    printf("schedsmp: figure: rr-turns: processor 3 had %lld ns stolen\n", stolen);
     for (i = 0; i < 2; i++) {
         took = turns->count[i] - before[i];
         printf("schedsmp: figure: rr-turns: spinner %d ran %lld ns in %ld turns\n", i, ns[i], took);
@@ -735,8 +783,11 @@ static void row_rr(void)
             miss("RR spinner %d ran %lld ns in %ld turns", i, ns[i], took);
             continue;
         }
-        near(i ? "second spinner's turn, ns" : "first spinner's turn, ns",
-             (double)ns[i] / (double)took, (double)RR_SLICE_NS, 0.10);
+        turn_within(i ? "second spinner's turn, ns" : "first spinner's turn, ns",
+                    (double)ns[i] / (double)took,
+                    ((double)ns[i] + (double)stolen * (double)ns[i] / (double)(ns[0] + ns[1])) /
+                        (double)took,
+                    (double)RR_SLICE_NS, 0.10);
     }
     if (ns[1] > 0)
         near("RR share", (double)ns[0] / (double)ns[1], 1.0, 0.05);
