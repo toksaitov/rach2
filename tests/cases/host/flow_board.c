@@ -927,6 +927,36 @@ static int settle_lenovo_rows(struct fixture *f)
     return fx_check(f, !f->status && is_field("47", F_STATUS, "Waiting"), "settle-team") && ok;
 }
 
+/* A task reopened by hand keeps Status Done; check reports it, and settle
+ * moves it as release would place it: 31, unassigned, Ready, 33, unassigned
+ * with an open blocker, Waiting, and 36, assigned, In progress. A subtask
+ * keeps its Status. */
+static int settle_reopened_row(struct fixture *f)
+{
+    static const char *const args[] = {"settle", "31", "33", "36", "41", NULL};
+    int ok;
+    if (!use(f, board_main) || !alter("31", F_STATUS, "Done") || !alter("33", F_STATUS, "Done") ||
+        !alter("33", F_BLOCKERS, "1") || !alter("36", F_STATUS, "Done") ||
+        !alter("36", F_ASSIGNEES, "zed") || !alter("41", F_STATUS, "Done"))
+        return 0;
+    fx_env("CHECK_SETTLE", "0");
+    call(f, "check", NULL, NULL);
+    ok = fx_check(f,
+                  !f->status && strstr(f->out, "board: #31 is open but Done\n") &&
+                      strstr(f->out, "board: #33 is open but Done\n") &&
+                      strstr(f->out, "board: #36 is open but Done\n"),
+                  "check-reopened");
+    run(f, args);
+    return fx_check(f,
+                    !f->status && !strcmp(f->out, "31 33 36 \n") &&
+                        is_field("31", F_STATUS, "Ready") && is_field("31", F_LABELS, "bug") &&
+                        is_field("33", F_STATUS, "Waiting") &&
+                        is_field("33", F_LABELS, "bug,waits: blocker") &&
+                        is_field("36", F_STATUS, "In_progress") && is_field("41", F_STATUS, "Done"),
+                    "settle-reopened") &&
+           ok;
+}
+
 /* finish of a task settles the tasks it blocked. */
 static int finish_row(struct fixture *f)
 {
@@ -976,6 +1006,7 @@ static int settle_rows(struct fixture *f)
 {
     int ok = settle_row(f);
     ok = settle_lenovo_rows(f) && ok;
+    ok = settle_reopened_row(f) && ok;
     ok = finish_row(f) && ok;
     ok = check_row(f) && ok;
     return ready_row(f) && ok;

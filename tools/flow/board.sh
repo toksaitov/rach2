@@ -149,7 +149,9 @@
 # `settle [N...]` sets each open task that is Ready or Waiting and has no
 # assignee, or only the Ns given, Waiting with the labels of its waits when
 # it waits, and Ready when it does not, and removes WAIT_BLOCK and
-# WAIT_LENOVO from a task In progress. It changes a card only when a fresh
+# WAIT_LENOVO from a task In progress. An open task that is Done, as one
+# reopened by hand is left, it places the same way when it has no assignee,
+# and sets In progress when it has one. It changes a card only when a fresh
 # reading still shows it as the board did, and when a `take` won the card
 # while it was being changed it sets it In progress again. It prints the
 # numbers whose Status it changed and fails when the board cannot be read or
@@ -602,7 +604,8 @@ settle_board()
         NF < 12 || $4 != "OPEN" || $8 != "" { next }
         only != "  " && index(only, " " $3 " ") == 0 { next }
         { want = $2; add = ""; del = "" }
-        ($2 == "Ready" || $2 == "Waiting") && ($6 == "" || any != "") {
+        $2 == "Done" && $6 != "" { want = "In progress" }
+        (($2 == "Ready" || $2 == "Waiting") && ($6 == "" || any != "")) || ($2 == "Done" && $6 == "") {
             w = waits($5, $7, busy)
             want = w == "" ? "Ready" : "Waiting"
             if ($7 > 0 && !has($5, block)) add = add "," block
@@ -610,7 +613,7 @@ settle_board()
             if (has($5, lenovo) && !has(w, lenovo)) del = del "," lenovo
             if (!has($5, lenovo) && has(w, lenovo)) add = add "," lenovo
         }
-        $2 == "In progress" {
+        want == "In progress" {
             if (has($5, block)) del = del "," block
             if (has($5, lenovo)) del = del "," lenovo
         }
