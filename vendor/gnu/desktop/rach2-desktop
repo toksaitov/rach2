@@ -360,7 +360,14 @@ class Supervisor:
         return gen
 
     def set_gen(self, gen, state, request=None, session=None, pid=None):
-        """Write generation `gen`'s state file, keeping what is not given."""
+        """Write generation `gen`'s state file, keeping what is not given.
+
+        Nothing is written for a generation KEEP or more behind the last
+        reserved, whose file reserve() has removed: a late `ack`, expiry or
+        exit would otherwise make it again, and it would never be removed.
+        """
+        if gen <= self.last_gen - KEEP:
+            return
         path = os.path.join(GENERATIONS, str(gen))
         fields = {}
         try:
