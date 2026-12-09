@@ -15,6 +15,7 @@
 #        board.sh card M PARENT TITLE
 #        board.sh step N progress|pass|fail TEXT
 #        board.sh check [HELD...]
+#        board.sh settle [N...]
 #        board.sh archive [M]
 #        board.sh milestones
 #        board.sh watch [FILE]
@@ -33,6 +34,21 @@
 # labelled `linux-host` builds the GNU layer, which builds on an x86-64 Linux
 # host only (vendor/gnu/Readme.md); they offer it only to an account on Linux
 # or one whose loop names a copy on the testing host in RACH2_TESTING_COPY.
+# A subtask with no open milestone of its own counts as being in its task's.
+#
+# The Status of a card is Backlog, filed but not yet given out by the
+# manager; Ready, which a loop may take now; Waiting, which no loop may take
+# until a wait ends; In progress; or Done. A card handed back never goes to
+# Backlog. A card is Waiting while one of these labels, each naming its wait
+# and who must act, is on it: `owner`, a decision of the owner's; WAIT_GO
+# below, a trial boot on the Lenovo that waits for the manager's go; WAIT_SIT,
+# a step for the owner's sitting; WAIT_BLOCK, an open blocker; WAIT_LENOVO, a
+# step on the Lenovo, labelled `owner-only`, while the Lenovo's lock is held
+# or another `owner-only` card is In progress. board.sh puts on and takes off
+# WAIT_BLOCK and WAIT_LENOVO itself; the others are put on by a person or by
+# `release`. Only the owner's account on the Mac can see the Lenovo's lock,
+# so only it judges WAIT_LENOVO; elsewhere the label is left as it is.
+#
 # Each subcommand that reads the board fails, with a diagnostic on stderr and
 # nothing on stdout, when a page of the answer is lost five times, as `ask`
 # below says, so that a caller does not take a part of the board for the
@@ -42,10 +58,13 @@
 # back an account that another `take` removed in the meantime.
 #
 # `next` prints the tasks a worker may take, one line each with the number, a
-# tab and the title. Each is open, Ready, unassigned, in an open milestone
-# whose description names a branch, with no parent and no open blocker, not
-# labelled `owner`, labelled `owner-only` only when this account is OWNER,
-# and labelled `linux-host` only when this account can build the GNU layer.
+# tab and the title. Each is open, Ready or Waiting, unassigned, in an open
+# milestone whose description names a branch, with no parent and no open
+# blocker, labelled neither `owner`, WAIT_GO nor WAIT_SIT, labelled
+# `owner-only` only when this account is OWNER, and labelled `linux-host`
+# only when this account can build the GNU layer. A Waiting card whose wait
+# has ended is offered before `settle` has set it Ready, so that no work
+# waits on the Status.
 # An issue labelled `owner-only` is a step on the Lenovo unless its comment
 # says otherwise, and one task works the Lenovo at a time, so `next` leaves
 # it out while the Lenovo's lock, `build/flow/lenovo` of the main working
@@ -56,16 +75,19 @@
 # whatever their milestones, so that the tasks of every open milestone are
 # one queue whose order the manager sets with `move`.
 # `gh project item-list` does not return that order, so the query asks for
-# the items by position.
+# the items by position. On the owner's account `next` also settles every
+# open task, as `settle` does, from the board it read; what that writes and
+# whether it fails changes nothing in what `next` prints.
 #
 # `take N` refuses a closed issue, setting it Done and changing nothing else,
 # since a close between `next` and `take` would otherwise leave it In
 # progress. Before it assigns anything, it also refuses an issue that is not
 # on the board, a subtask, an issue in no open milestone or in one that names
-# no branch, one with an open blocker, one labelled `owner`, one labelled
-# `owner-only` when this account is not OWNER, one labelled `linux-host` when
-# this account cannot build the GNU layer, and one whose Status is
-# neither Ready nor In progress. Otherwise it assigns N to this account and
+# no branch, one with an open blocker, one labelled `owner`, WAIT_GO or
+# WAIT_SIT, one labelled `owner-only` when this account is not OWNER, one
+# labelled `linux-host` when this account cannot build the GNU layer, and one
+# whose Status is not Ready, Waiting or In progress. Otherwise it assigns N to
+# this account and
 # reads the issue's timeline. Of the accounts assigned now, the one whose
 # latest assignment is the earliest keeps the issue. When that is another
 # account, `take` unassigns this one and exits 1, so that no issue has two
@@ -75,7 +97,7 @@
 # refused, and a state that cannot be read leaves the take standing. A step
 # that fails after the assignment unassigns this account again, unless N was
 # this account's before, so that a failed take leaves the issue as it found
-# it.
+# it. A take that stands removes WAIT_BLOCK and WAIT_LENOVO from N.
 #
 # `mine N` prints `yes` while N is open and assigned to this account and `no`
 # otherwise; it prints nothing and fails when GitHub cannot be reached, so
@@ -85,16 +107,20 @@
 # worker's clone, and the session that reads the issue hands it back with
 # `release` when it cannot go on.
 #
-# `release N` hands N back: it sets it Ready and unassigns this account. It
-# fails and changes nothing while an account other than this one is assigned
-# to N, since that account's worker may be writing it.
-# `release N owner` sets Backlog and adds the label `owner`, which marks a
-# decision that AGENTS.md gives the owner. `release N owner-only` sets Ready
-# and adds the label `owner-only`, for work that is no decision but that only
-# the owner's accounts can do, and removes `linux-host`, since the step left
-# runs on the Mac. `release N trial` does the same but sets Backlog, for a
-# step that boots code never run on the Lenovo, which waits there for the
-# manager's go and `ready N`. When RACH2_WORKER_STATE names a loop's state
+# `release N` hands N back: it sets it Ready, or Waiting when it waits, and
+# unassigns this account. It fails and changes nothing while an account other
+# than this one is assigned to N, since that account's worker may be writing
+# it. `release N owner` adds the label `owner`, which marks a decision that
+# AGENTS.md gives the owner. `release N owner-only` adds the label
+# `owner-only`, for work that is no decision but that only the owner's
+# accounts can do, and removes `linux-host`, since the step left runs on the
+# Mac. `release N trial` does the same and adds WAIT_GO, for a step that boots
+# code never run on the Lenovo, which waits for the manager's go and
+# `ready N`. A card labelled `owner-only` is handed back Waiting with
+# WAIT_LENOVO, besides its other waits, and N is then settled as `settle N`
+# does, which sets it Ready at once when this is the owner's account and the
+# Lenovo is free; on a team member's account it stays Waiting until a loop of
+# the owner's settles it. When RACH2_WORKER_STATE names a loop's state
 # directory, as it does in the loop's sessions, `release` takes that loop's
 # claim lock, as worker.sh's `claim` does, and changes nothing unless the
 # loop's `issue` file holds N; under the lock it empties the file and
@@ -116,7 +142,19 @@
 # for release.sh. It exits 1 when M cannot be read, and 3 when M is closed or
 # names no branch.
 #
-# `ready N...` sets each N Ready.
+# `ready N...` is the manager's go: it removes WAIT_GO from each N, sets it
+# Ready and then settles the Ns, as `settle` does but assigned ones too, so
+# that an N that still waits is Waiting with its labels.
+#
+# `settle [N...]` sets each open task that is Ready or Waiting and has no
+# assignee, or only the Ns given, Waiting with the labels of its waits when
+# it waits, and Ready when it does not, and removes WAIT_BLOCK and
+# WAIT_LENOVO from a task In progress. It changes a card only when a fresh
+# reading still shows it as the board did, and when a `take` won the card
+# while it was being changed it sets it In progress again. It prints the
+# numbers whose Status it changed and fails when the board cannot be read or
+# a change fails. status.sh runs it on every look, `next` on the owner's
+# account, and `release`, `ready` and `finish` for the cards they change.
 #
 # `done` sets Done on every closed issue whose Status is not, assigns every
 # closed issue that has no assignee to the account that closed it, and fails
@@ -135,7 +173,9 @@
 # `finish N COMMENT` is how a worker closes a subtask or a task: it assigns N
 # to this account, closes N with COMMENT and sets it Done. It refuses, naming
 # them, while a subtask of N is open, since the manager may add one to a task
-# that is being worked.
+# that is being worked. Once it has closed a task it settles the open tasks,
+# as `settle` does, since one that N blocked may wait no more; a failure of
+# that is said on stderr and does not change the exit status.
 #
 # `move N [AFTER]` puts N's card right after AFTER's on the board, or first
 # when AFTER is not given; the board's order is the order in which `next`
@@ -157,7 +197,9 @@
 # leave for a moment and a failed `release` for good, so that it is read
 # again before it is acted on, or a card In progress that no worker loop
 # holds when HELD lists the issues the loops hold, a card Done or closed
-# whose state or Status disagrees, and an open milestone whose cards are all
+# whose state or Status disagrees, an open task Ready with no assignee that
+# waits for something other than the Lenovo, one Waiting with no assignee
+# that waits for nothing, and an open milestone whose cards are all
 # closed while no other
 # open milestone with an open card names its branch, which says that it
 # waits for its release: right at the end of a lone milestone or a stack,
@@ -165,14 +207,17 @@
 # another of the stack has work open, since they release together. status.sh
 # runs it on every check.
 #
-# `archive [M]` archives the cards of the closed issues of milestone M and of
-# their closed subtasks, and prints the numbers it archived; release.sh runs
-# it once it has closed M. With no M it archives those of every closed
-# milestone and of no milestone on the board, the closed ones read as `done`
-# says; status.sh and stop.sh run it so on every look, so that a card closed
-# after its own release leaves the board at once. An open issue keeps its
-# card. A card that cannot be archived is reported on stderr and the rest go
-# on, and the exit status is then 1.
+# `archive [M]` archives the cards of the closed issues of milestone M, when M
+# is closed, and of their closed subtasks, and prints the numbers it
+# archived; release.sh runs it once it has closed M, and an M left open,
+# which still has an open issue, keeps every card. With no M it archives
+# those of every closed milestone and of no milestone on the board, the
+# closed ones read as `done` says; status.sh and stop.sh run it so on every
+# look, so that a card closed after its own release leaves the board at once.
+# An open issue keeps its card, and so does every card of an open milestone,
+# a subtask counted in its task's milestone as above, until the release has
+# closed it. A card that cannot be archived is reported on stderr and the
+# rest go on, and the exit status is then 1.
 #
 # `milestones` prints each open milestone, lowest number first, as a line
 # `milestone M: TITLE`, the line `  branch: NAME`, or `  branch: none`, the
@@ -212,6 +257,15 @@ REPO=toksaitov/rach2
 OWNER=toksaitov
 BOARD=6
 
+# The labels of the waits, as the header says.
+WAIT_BLOCK='waits: blocker'
+WAIT_LENOVO='waits: lenovo'
+WAIT_GO='waits: go'
+WAIT_SIT='waits: sitting'
+
+# TAB is a tab, which parts the fields of the board's lines.
+TAB=$(printf '\t')
+
 # host is 1 when this account can build the GNU layer: on Linux, or with a
 # copy on the testing host.
 case $(uname -s) in
@@ -219,8 +273,30 @@ Linux) host=1 ;;
 *) host=${RACH2_TESTING_COPY:+1} ;;
 esac
 
-# The awk function has(L, X) is true when the comma-joined list L has X.
-LIB='function has(l, x) { return index("," l ",", "," x ",") > 0 }'
+# The awk function has(L, X) is true when the comma-joined list L has X, and
+# waits(L, B, BUSY) prints, joined by commas, the waits of a card whose labels
+# are L and which has B open blockers: `owner` and the labels of the waits,
+# and WAIT_LENOVO for one labelled `owner-only` when BUSY is 1, or when BUSY
+# is empty, since the caller cannot judge the Lenovo, and the card has
+# WAIT_LENOVO already. The labels' names come in the variables that `wawk` sets.
+LIB='function has(l, x) { return index("," l ",", "," x ",") > 0 }
+function waits(l, b, busy,   w) {
+    if (has(l, "owner")) w = w ",owner"
+    if (has(l, go)) w = w "," go
+    if (has(l, sit)) w = w "," sit
+    if (b > 0) w = w "," block
+    if (has(l, "owner-only") && (busy == 1 || (busy == "" && has(l, lenovo))))
+        w = w "," lenovo
+    return substr(w, 2)
+}'
+
+# wawk ARGS...: awk on fields parted by tabs, with the labels' names in the
+# variables of LIB's waits.
+wawk()
+{
+    awk -F '\t' -v block="$WAIT_BLOCK" -v lenovo="$WAIT_LENOVO" \
+        -v go="$WAIT_GO" -v sit="$WAIT_SIT" "$@"
+}
 
 # ask ARGS...: print the answer of the read `gh api graphql ARGS...`. GitHub
 # at times answers a query with an error page, for minutes at a time, so a
@@ -319,22 +395,25 @@ BRANCH='([.milestone.description // "" | split("\n")[] |
 
 # FIELDS is the jq filter that prints the twelve fields of `items` from an
 # object with the item's id and Status as `id` and `status` and the issue as
-# `issue`.
-FIELDS='[.id, .status, (.issue.number | tostring), .issue.state,
+# `issue`. The milestone is the issue's own, or its parent's when its own is
+# not open and the parent has one, as the header says.
+FIELDS='(.issue | if (.milestone.state // "") != "OPEN" and .parent.milestone != null
+        then {milestone: .parent.milestone} else {milestone} end) as $m |
+    [.id, .status, (.issue.number | tostring), .issue.state,
     ([.issue.labels.nodes[].name] | join(",")),
     ([.issue.assignees.nodes[].login] | join(",")),
     (.issue.issueDependenciesSummary.blockedBy | tostring),
     (.issue.parent.number // "" | tostring),
-    (.issue.milestone.number // "" | tostring),
-    (.issue.milestone.state // ""),
-    (.issue | '"$BRANCH"'),
+    ($m.milestone.number // "" | tostring),
+    ($m.milestone.state // ""),
+    ($m | '"$BRANCH"'),
     (.issue.title | gsub("\t"; " "))] | join("\t")'
 
 # ISSUE is the part of a query that asks for the fields FIELDS reads.
 ISSUE='number title state
     assignees(first: 10) { nodes { login } }
     labels(first: 20) { nodes { name } }
-    parent { number }
+    parent { number milestone { number state description } }
     milestone { number state description }
     issueDependenciesSummary { blockedBy }'
 
@@ -479,24 +558,114 @@ lenovo_held()
     [ -d "$held_common/../build/flow/lenovo" ]
 }
 
+# lenovo_busy: set `busy`, from the board read into `board` and `me` being
+# this account, to 1 when a step on the Lenovo cannot start now, since its
+# lock is held or a card labelled `owner-only` is In progress, to 0 when one
+# can, and to nothing when this account cannot judge it: it is not OWNER, or
+# the main working tree that holds the lock cannot be found.
+lenovo_busy()
+{
+    busy=
+    [ "$me" = "$OWNER" ] && git rev-parse --git-common-dir > /dev/null 2>&1 || return 0
+    busy=0
+    if lenovo_held || printf '%s\n' "$board" | awk -F '\t' "$LIB"'
+            $4 == "OPEN" && $2 == "In progress" && has($5, "owner-only") { f = 1 }
+            END { exit !f }'; then
+        busy=1
+    fi
+}
+
 next()
 {
     login
     read_board open
-    busy=0
-    if [ "$me" = "$OWNER" ]; then
-        if lenovo_held || printf '%s\n' "$board" | awk -F '\t' "$LIB"'
-                $4 == "OPEN" && $2 == "In progress" && has($5, "owner-only") { f = 1 }
-                END { exit !f }'; then
-            busy=1
-        fi
-    fi
-    printf '%s\n' "$board" | awk -F '\t' -v me="$me" -v owner="$OWNER" -v host="$host" -v busy="$busy" "$LIB"'
-        $4 != "OPEN" || $2 != "Ready" || $6 != "" || $7 > 0 || $8 != "" { next }
-        $10 != "OPEN" || $11 == "" || has($5, "owner") { next }
-        has($5, "owner-only") && (me != owner || busy == 1) { next }
+    lenovo_busy
+    printf '%s\n' "$board" | wawk -v me="$me" -v owner="$OWNER" -v host="$host" -v busy="$busy" "$LIB"'
+        $4 != "OPEN" || ($2 != "Ready" && $2 != "Waiting") || $6 != "" || $7 > 0 || $8 != "" { next }
+        $10 != "OPEN" || $11 == "" || has($5, "owner") || has($5, go) || has($5, sit) { next }
+        has($5, "owner-only") && (me != owner || busy != 0) { next }
         has($5, "linux-host") && host != 1 { next }
         { print $3 "\t" $12 }'
+    [ "$me" != "$OWNER" ] || settle_board > /dev/null || true
+}
+
+# settle_board [any] [N...]: settle the open tasks of the board read into
+# `board`, or only the Ns, as the header says, `busy` being as lenovo_busy
+# sets it; with `any`, an assigned task too. Print the numbers whose Status
+# it changed; fail when a change fails.
+settle_board()
+{
+    settle_any=
+    [ "$1" != any ] || { settle_any=1; shift; }
+    settle_rc=0
+    settle_set=$(printf '%s\n' "$board" | wawk -v us="$US" -v busy="$busy" -v any="$settle_any" -v only=" $* " "$LIB"'
+        NF < 12 || $4 != "OPEN" || $8 != "" { next }
+        only != "  " && index(only, " " $3 " ") == 0 { next }
+        { want = $2; add = ""; del = "" }
+        ($2 == "Ready" || $2 == "Waiting") && ($6 == "" || any != "") {
+            w = waits($5, $7, busy)
+            want = w == "" ? "Ready" : "Waiting"
+            if ($7 > 0 && !has($5, block)) add = add "," block
+            if ($7 == 0 && has($5, block)) del = del "," block
+            if (has($5, lenovo) && !has(w, lenovo)) del = del "," lenovo
+            if (!has($5, lenovo) && has(w, lenovo)) add = add "," lenovo
+        }
+        $2 == "In progress" {
+            if (has($5, block)) del = del "," block
+            if (has($5, lenovo)) del = del "," lenovo
+        }
+        want != $2 || add != "" || del != "" {
+            print $3 us $2 us $6 us want us substr(add, 2) us substr(del, 2) }')
+    [ -z "$settle_set" ] || [ -n "$board_ids" ] || board_ids=$(ids) || {
+        echo "board: cannot read the board's ids" >&2
+        return 1
+    }
+    # US parts the fields, since `read` joins tabs around an empty field.
+    while IFS=$US read -r n was who want add del; do
+        [ -n "$n" ] || continue
+        # Change N only while it is as the board showed it.
+        now=$(settled "$n") || { settle_rc=1; continue; }
+        [ "$now" = "OPEN$TAB$was$TAB$who" ] || continue
+        if [ -n "$add" ] && ! gh issue edit "$n" --repo "$REPO" --add-label "$add" > /dev/null; then
+            echo "board: #$n: cannot label it $add" >&2
+            settle_rc=1
+            continue
+        fi
+        if [ -n "$del" ] && ! gh issue edit "$n" --repo "$REPO" --remove-label "$del" > /dev/null; then
+            echo "board: #$n: cannot remove the label $del" >&2
+            settle_rc=1
+            continue
+        fi
+        [ "$want" != "$was" ] || continue
+        if ! set_status "$n" "$want"; then
+            echo "board: #$n: cannot set it $want" >&2
+            settle_rc=1
+            continue
+        fi
+        printf '%s ' "$n"
+        # A take that won N meanwhile set it In progress before this did.
+        now=$(settled "$n") || continue
+        case $now in
+            "OPEN$TAB$want$TAB$who") ;;
+            "OPEN$TAB$want$TAB"?*)
+                set_status "$n" "In progress" ||
+                    { echo "board: #$n: taken, but cannot set it In progress again" >&2; settle_rc=1; } ;;
+        esac
+    done <<END
+$settle_set
+END
+    echo
+    return $settle_rc
+}
+
+# settle [N...]: read the open part of the board and settle it, or only the
+# Ns, as the header says.
+settle()
+{
+    [ -n "$me" ] || login
+    read_board open
+    lenovo_busy
+    settle_board "$@"
 }
 
 # move N [AFTER]: put N's card right after AFTER's, or first.
@@ -587,7 +756,7 @@ refuse()
 # `me` being this account; print nothing when nothing does.
 kind()
 {
-    printf '%s\n' "$board" | awk -F '\t' -v n="$1" -v me="$me" -v owner="$OWNER" -v host="$host" "$LIB"'
+    printf '%s\n' "$board" | wawk -v n="$1" -v me="$me" -v owner="$OWNER" -v host="$host" "$LIB"'
         $3 != n { next }
         { found = 1 }
         $8 != "" { print "it is a subtask of #" $8 "; take its task"; exit }
@@ -595,11 +764,13 @@ kind()
         $11 == "" { print "its milestone names no branch"; exit }
         $7 > 0 { print "it has an open blocker"; exit }
         has($5, "owner") { print "it waits for the owner"; exit }
+        has($5, go) { print "it waits for the manager'"'"'s go"; exit }
+        has($5, sit) { print "it waits for the owner'"'"'s sitting"; exit }
         has($5, "owner-only") && me != owner {
             print "only the owner'"'"'s accounts can do its work"; exit }
         has($5, "linux-host") && host != 1 {
             print "it builds the GNU layer, which needs a Linux host"; exit }
-        $2 != "Ready" && $2 != "In progress" {
+        $2 != "Ready" && $2 != "Waiting" && $2 != "In progress" {
             print "its Status is " ($2 == "" ? "empty" : $2) ", not Ready"; exit }
         END { if (!found) print "it is not on the board" }'
 }
@@ -627,6 +798,11 @@ take()
         set_status "$1" Done || echo "board: #$1: closed, but cannot set it Done" >&2
         refuse "$1" "it was closed while it was taken"
     fi
+    stale=$(printf '%s\n' "$board" | wawk -v n="$1" "$LIB"'
+        $3 == n { if (has($5, block)) l = l "," block; if (has($5, lenovo)) l = l "," lenovo; exit }
+        END { print substr(l, 2) }')
+    [ -z "$stale" ] || gh issue edit "$1" --repo "$REPO" --remove-label "$stale" > /dev/null ||
+        echo "board: #$1: taken, but cannot remove the label $stale" >&2
 }
 
 mine()
@@ -643,11 +819,11 @@ release()
         return 0
     fi
     login
-    status=Ready label=
+    label=
     case $2 in
-        owner) status=Backlog label=owner ;;
+        owner) label=owner ;;
         owner-only) label=owner-only ;;
-        trial) status=Backlog label=owner-only ;;
+        trial) label="owner-only,$WAIT_GO" ;;
     esac
     others=$(gh issue view "$1" --repo "$REPO" --json assignees --jq '.assignees[].login') || {
         echo "board: #$1: cannot read its assignees, so it is left as it is" >&2
@@ -690,26 +866,49 @@ release()
     } 9>> "$lock"
 }
 
-# hand_back N: set N's Status to $status and add $label, removing
-# `linux-host` with `owner-only`, for `release`; exit 1 with N unchanged in
-# its assignees when a step fails.
+# hand_back N: add $label to N, removing `linux-host` with `owner-only`, then
+# add the labels of N's waits that board.sh keeps, taking a card labelled
+# `owner-only` to wait for the Lenovo, and set N's Status, which it leaves in
+# `status`: Waiting when N waits and Ready when it does not, for `release`.
+# Exit 1 with N unchanged in its assignees when a step fails.
 hand_back()
 {
+    if [ -n "$label" ] && ! gh issue edit "$1" --repo "$REPO" --add-label "$label" > /dev/null; then
+        echo "board: #$1: cannot label it $label; it is still assigned to $me" >&2
+        exit 1
+    fi
+    case ,$label, in
+        *,owner-only,*)
+            if ! gh issue edit "$1" --repo "$REPO" --remove-label linux-host > /dev/null 2>&1; then
+                if ! labels=$(gh issue view "$1" --repo "$REPO" --json labels --jq '.labels[].name') ||
+                    printf '%s\n' "$labels" | grep -qx linux-host; then
+                    echo "board: #$1: cannot remove linux-host; release it again" >&2
+                    exit 1
+                fi
+            fi ;;
+    esac
+    facts=$(ask -f query='query($o: String!, $r: String!, $n: Int!) {
+        repository(owner: $o, name: $r) { issue(number: $n) {
+            labels(first: 20) { nodes { name } }
+            issueDependenciesSummary { blockedBy } } } }' \
+        -f o="${REPO%/*}" -f r="${REPO#*/}" -F n="$1" --jq '.data.repository.issue |
+        ([.labels.nodes[].name] | join(",")) + "\t" + (.issueDependenciesSummary.blockedBy | tostring)') || {
+        echo "board: #$1: cannot read its labels and blockers; release it again" >&2
+        exit 1
+    }
+    add=$(printf '%s\n' "$facts" | wawk "$LIB"'
+        { w = waits($1, $2, 1)
+          if (has(w, block) && !has($1, block)) a = a "," block
+          if (has(w, lenovo) && !has($1, lenovo)) a = a "," lenovo
+          print (w == "" ? "Ready" : "Waiting") "\t" substr(a, 2) }')
+    status=${add%%"$TAB"*} add=${add#*"$TAB"}
+    if [ -n "$add" ] && ! gh issue edit "$1" --repo "$REPO" --add-label "$add" > /dev/null; then
+        echo "board: #$1: cannot label it $add; release it again" >&2
+        exit 1
+    fi
     if ! set_status "$1" "$status"; then
         echo "board: #$1: cannot set it $status; it is still assigned to $me" >&2
         exit 1
-    fi
-    if [ -n "$label" ] && ! gh issue edit "$1" --repo "$REPO" --add-label "$label" > /dev/null; then
-        echo "board: #$1: set $status, but cannot label it $label; release it again" >&2
-        exit 1
-    fi
-    if [ "$label" = owner-only ] &&
-        ! gh issue edit "$1" --repo "$REPO" --remove-label linux-host > /dev/null 2>&1; then
-        if ! labels=$(gh issue view "$1" --repo "$REPO" --json labels --jq '.labels[].name') ||
-            printf '%s\n' "$labels" | grep -qx linux-host; then
-            echo "board: #$1: set $status, but cannot remove linux-host; release it again" >&2
-            exit 1
-        fi
     fi
 }
 
@@ -744,7 +943,8 @@ ready()
 {
     rc=0
     for n; do
-        if set_status "$n" Ready; then
+        if gh issue edit "$n" --repo "$REPO" --remove-label "$WAIT_GO" > /dev/null &&
+            set_status "$n" Ready; then
             printf '%s ' "$n"
         else
             echo "board: #$n: cannot set it Ready" >&2
@@ -752,6 +952,7 @@ ready()
         fi
     done
     echo
+    settle any "$@" > /dev/null || rc=1
     return $rc
 }
 
@@ -802,6 +1003,9 @@ finish()
         echo "board: #$1: cannot finish it" >&2
         exit 1
     fi
+    task=$(printf '%s\n' "$board" | awk -F '\t' -v n="$1" '$3 == n && $8 == "" { print "yes" }')
+    [ "$task" != yes ] || settle > /dev/null ||
+        echo "board: #$1: finished, but the tasks it blocked could not be settled" >&2
 }
 
 card()
@@ -888,8 +1092,12 @@ check()
             $3 == "CLOSED" && $4 != "Done" { print "board: #" $1 " is closed but " ($4 == "" ? "has no Status" : $4) }
             $3 == "OPEN" && $4 == "In progress" && $5 == "" { print "board: #" $1 " is In progress with no assignee" }
             $3 == "OPEN" && $4 == "Ready" && $5 != "" && $2 == "task" { print "board: #" $1 " is Ready but assigned to " $5 }'
-    printf '%s\n' "$board" | awk -F '\t' -v held=" $* " '
+    printf '%s\n' "$board" | wawk -v held=" $* " "$LIB"'
         NF < 12 { next }
+        $4 == "OPEN" && $8 == "" && $6 == "" && $2 == "Ready" && (w = waits($5, $7, 0)) != "" {
+            print "board: #" $3 " is Ready with a wait: " w }
+        $4 == "OPEN" && $8 == "" && $6 == "" && $2 == "Waiting" && waits($5, $7, "") == "" {
+            print "board: #" $3 " is Waiting but waits for nothing" }
         $4 == "OPEN" && $2 == "In progress" && held != "  " && $8 == "" && index(held, " " $3 " ") == 0 &&
             $12 !~ /^Release milestone / { print "board: #" $3 " is In progress but no loop holds it" }
         $8 == "" && $9 != "" && $10 == "OPEN" {
@@ -919,13 +1127,8 @@ archive()
 {
     if [ -n "$1" ]; then read_board all; pass_whole=; else pass archive; fi
     cards=$(printf '%s\n' "$board" | awk -F '\t' -v m="$1" '
-        { id[NR] = $1; n[NR] = $3; closed[NR] = $4 == "CLOSED"; parent[NR] = $8
-          if (m != "" ? $9 == m : $9 == "" || $10 == "CLOSED") task[$3] = 1 }
-        END {
-            for (i = 1; i <= NR; i++)
-                if (closed[i] && (n[i] in task || parent[i] in task))
-                    print id[i] " " n[i]
-        }')
+        NF >= 12 && $4 == "CLOSED" && (m != "" ? $9 == m && $10 == "CLOSED" : $9 == "" || $10 == "CLOSED") {
+            print $1 " " $3 }')
     status=0
     printf '%s\n' "$cards" | {
         while read -r i n; do
@@ -1110,7 +1313,8 @@ case "$1" in
     release)
         [ -n "$2" ] || exit 2
         case $3 in ''|owner|owner-only|trial) ;; *) exit 2 ;; esac
-        board_ids=$(ids); release "$2" "$3" ;;
+        board_ids=$(ids); release "$2" "$3"
+        settle "$2" > /dev/null || echo "board: #$2: handed back, but cannot settle it" >&2 ;;
     branch) [ -n "$2" ] || exit 2; branch "$2" ;;
     milestone) [ -n "$2" ] || exit 2; milestone "$2" ;;
     ready) [ -n "$2" ] || exit 2; board_ids=$(ids); shift; ready "$@" ;;
@@ -1119,6 +1323,7 @@ case "$1" in
     card) [ -n "$4" ] || exit 2; board_ids=$(ids); card "$2" "$3" "$4" ;;
     step) [ -n "$3" ] || exit 2; board_ids=$(ids); step "$2" "$3" "$4" ;;
     check) shift; check "$@" ;;
+    settle) shift; settle "$@" ;;
     archive) archive "$2" ;;
     milestones) milestones ;;
     watch) watch "$2" ;;

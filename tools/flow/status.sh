@@ -6,7 +6,8 @@
 #        status.sh sizes
 #
 # It moves every closed card to Done with `board.sh done`, archives those of
-# finished milestones with `board.sh archive`, then prints
+# finished milestones with `board.sh archive`, sets each open task Ready or
+# Waiting by what it waits for with `board.sh settle`, then prints
 # master's newest commit; the open milestones, with their branches,
 # their counts of tasks and the tasks In progress with their assignees, as
 # `board.sh milestones` gives them; a line for each worker loop that
@@ -234,6 +235,7 @@ echo "== master $(git ls-remote "https://github.com/$REPO" refs/heads/master | c
 echo "== milestones"
 sh "$(dirname "$0")/board.sh" 'done' > /dev/null 2>&1 || echo "status: board.sh done failed"
 sh "$(dirname "$0")/board.sh" archive > /dev/null 2>&1 || echo "status: board.sh archive failed"
+sh "$(dirname "$0")/board.sh" settle > /dev/null 2>&1 || echo "status: board.sh settle failed"
 sh "$(dirname "$0")/board.sh" milestones 2>&1
 echo "== workers"
 workers=$(loops)

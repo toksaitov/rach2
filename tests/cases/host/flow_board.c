@@ -229,12 +229,17 @@ static int listed(const struct issue *r, const char *form)
     return 1;
 }
 
-/* Print issue R as board.sh's FIELDS prints it. */
-static void row(const struct issue *r)
+/* Print issue R of board B as board.sh's FIELDS prints it: a subtask whose
+ * own milestone is not open is in its task's, if the task has one. */
+static void row(struct board *b, const struct issue *r)
 {
     const struct milestone *m = milestone_of(clean_field(r, F_MILESTONE));
+    const struct issue *parent = issue(b, clean_field(r, F_PARENT));
     const char *blockers = clean_field(r, F_BLOCKERS);
     printf("I%s\t", field(r, F_NUMBER));
+    if ((!m || strcmp(m->state, "OPEN")) && parent &&
+        milestone_of(clean_field(parent, F_MILESTONE)))
+        m = milestone_of(clean_field(parent, F_MILESTONE));
     translated(clean_field(r, F_STATUS), '_', ' ');
     printf("\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t", field(r, F_NUMBER), field(r, F_STATE),
            clean_field(r, F_LABELS), clean_field(r, F_ASSIGNEES), *blockers ? blockers : "0",
@@ -265,7 +270,7 @@ static int listing(struct board *b, const char *form, const char *cursor)
             printf("@page true %u\n", after + 2);
             return 0;
         }
-        row(&b->issues[i]);
+        row(b, &b->issues[i]);
     }
     puts("@page false null");
     return 0;
@@ -298,8 +303,8 @@ static struct request request(int argc, char **argv)
 static int graphql(struct board *b, const struct request *r)
 {
     if (strstr(r->query, "field(name: \"Status\")"))
-        puts("project=project\nfield=field\nBacklog=backlog\nReady=ready\nIn_progress="
-             "progress\nDone=done");
+        puts("project=project\nfield=field\nBacklog=backlog\nReady=ready\nWaiting=waiting\n"
+             "In_progress=progress\nDone=done");
     else if (strstr(r->query, "includeArchived: false"))
         return listing(b, strstr(r->query, "states: [OPEN]") ? "repo-open" : "repo", r->after);
     else if (strstr(r->query, "projectItems(first: 10)")) {
@@ -308,7 +313,20 @@ static int graphql(struct board *b, const struct request *r)
         printf("I%s\n", r->n);
     } else if (strstr(r->query, "items(first: 100"))
         return listing(b, "board", r->after);
-    else
+    else if (strstr(r->query, "issue(number: $n)")) {
+        /* settled's state, Status and assignees, or hand_back's labels and
+         * open blockers. */
+        struct issue *i = issue(b, r->n);
+        if (!i)
+            return 1;
+        if (strstr(r->query, "projectItems(first: 20)")) {
+            printf("%s\t", field(i, F_STATE));
+            translated(clean_field(i, F_STATUS), '_', ' ');
+            printf("\t%s\n", clean_field(i, F_ASSIGNEES));
+        } else
+            printf("%s\t%s\n", clean_field(i, F_LABELS),
+                   *clean_field(i, F_BLOCKERS) ? clean_field(i, F_BLOCKERS) : "0");
+    } else
         return 2;
     return 0;
 }
@@ -354,11 +372,11 @@ static int issue_view(struct board *b, const char *n, const char *all)
     return 0;
 }
 
-/* Remove LABEL from issue N's labels. */
-static int unlabel(struct board *b, const char *n, const char *label)
+/* Remove each of the comma-joined LABELS from issue N's labels. */
+static int unlabel(struct board *b, const char *n, const char *labels)
 {
     struct issue *i = issue(b, n);
-    char list[4096] = "", copy[4096], *p, *next;
+    char list[4096] = "", copy[4096], gone[4096], item[4096], *p, *next;
     if (!i)
         return 0;
     snprintf(copy, sizeof(copy), "%s", clean_field(i, F_LABELS));
@@ -368,7 +386,9 @@ static int unlabel(struct board *b, const char *n, const char *label)
             *next++ = 0;
         else
             next = p + strlen(p);
-        if (*p && strcmp(p, label))
+        snprintf(gone, sizeof(gone), ",%s,", labels);
+        snprintf(item, sizeof(item), ",%s,", p);
+        if (*p && !strstr(gone, item))
             snprintf(list + strlen(list), sizeof(list) - strlen(list), "%s%s", *list ? "," : "", p);
     }
     return change(b, n, F_LABELS, list);
@@ -441,6 +461,7 @@ static int project(struct board *b, char **argv, const char *all, const struct r
         status = !strcmp(p, "backlog")    ? "Backlog"
                  : !strcmp(p, "ready")    ? "Ready"
                  : !strcmp(p, "progress") ? "In_progress"
+                 : !strcmp(p, "waiting")  ? "Waiting"
                                           : "Done";
         return !change(b, r->item, F_STATUS, status);
     }
@@ -495,6 +516,8 @@ int flow_board_mock(int argc, char **argv)
             status = !change(&b, argv[3], F_LABELS, labels);
         } else if (!strcmp(argv[2], "edit") && strstr(all, " --remove-label "))
             status = !unlabel(&b, argv[3], argv[argc - 1]);
+        else if (!strcmp(argv[2], "close"))
+            status = !change(&b, argv[3], F_STATE, "CLOSED");
     }
     board_free(&b);
     free(all);
@@ -632,6 +655,7 @@ static int next_rows(struct fixture *f)
                 {"next-owner-lenovo", "toksaitov", "lenovo", "40 30 31 33 36 55"},
                 {"next-owner-busy", "toksaitov", "busy", "40 30 31 33 36 55"},
                 {"next-owner-no-clone", "toksaitov", "no-clone", "40 30 31 33 36 55"},
+                {"next-waiting", "alpha", "waiting", "40 30 31 48 33 36 55"},
                 {"next-flaky", "alpha", "flaky", "40 30 31 33 36 55"},
                 {"next-lost", "alpha", "board", NULL},
                 {"next-unlisted", "alpha", "unlisted", "40 30 33 36 55 31"},
@@ -658,6 +682,10 @@ static int next_rows(struct fixture *f)
             return 0;
         if (!strcmp(rows[i].setup, "no-clone"))
             fx_env("BOARD_TEST_GIT", "");
+        /* 48's blocker has closed, but no settle has set it Ready yet. */
+        if (!strcmp(rows[i].setup, "waiting") &&
+            (!alter("48", F_STATUS, "Waiting") || !alter("48", F_LABELS, "bug,waits: blocker")))
+            return 0;
         call(f, "next", NULL, NULL);
         held = rows[i].words ? first_words(f, rows[i].words) : refused(f, "cannot read the board");
         if (i == 0)
@@ -679,6 +707,8 @@ static int take_refusals(struct fixture *f)
                 {"take-owner", "46", "it waits for the owner"},
                 {"take-only", "47", "only the owner's accounts can do its work"},
                 {"take-backlog", "48", "its Status is Backlog, not Ready"},
+                {"take-go", "31", "it waits for the manager's go"},
+                {"take-sitting", "36", "it waits for the owner's sitting"},
                 {"take-absent", "99", "it is not on the board"}};
     unsigned i;
     int ok = 1;
@@ -686,7 +716,9 @@ static int take_refusals(struct fixture *f)
     for (i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
         if (!use(f, board_main) ||
             (!strcmp(rows[i].n, "99") &&
-             !flow_put(f, "data", "99|OPEN|Ready|bug|-|0|-|1|gone|archived\n")))
+             !flow_put(f, "data", "99|OPEN|Ready|bug|-|0|-|1|gone|archived\n")) ||
+            (!strcmp(rows[i].n, "31") && !alter("31", F_LABELS, "bug,waits: go")) ||
+            (!strcmp(rows[i].n, "36") && !alter("36", F_LABELS, "bug,waits: sitting")))
             return 0;
         call(f, "take", rows[i].n, NULL);
         snprintf(refusal, sizeof(refusal), "^board: #%s: %s\n$", rows[i].n, rows[i].why);
@@ -736,6 +768,15 @@ static int take_rows(struct fixture *f)
                    strstr(f->err, "taken by ") != NULL;
         ok = fx_check(f, held, rows[i].name) && ok;
     }
+    if (!use(f, board_main) || !alter("48", F_STATUS, "Waiting") ||
+        !alter("48", F_LABELS, "bug,waits: blocker"))
+        return 0;
+    call(f, "take", "48", NULL);
+    ok = fx_check(f,
+                  !f->status && is_field("48", F_STATUS, "In_progress") &&
+                      is_field("48", F_LABELS, "bug") && is_field("48", F_ASSIGNEES, "alpha"),
+                  "take-waiting") &&
+         ok;
     /* A take that fails after it assigned leaves the issue as it found it. */
     if (!use(f, board_main))
         return 0;
@@ -754,17 +795,20 @@ static int release_rows(struct fixture *f)
 {
     static const struct {
         const char *name, *n, *how, *status, *labels, *assignees;
-    } rows[] = {{"release-open", "49", NULL, "Ready", "bug", "-"},
-                {"release-owner", "49", "owner", "Backlog", "bug,owner", "-"},
-                {"release-only", "49", "owner-only", "Ready", "bug,owner-only", "-"},
-                {"release-trial", "49", "trial", "Backlog", "bug,owner-only", "-"},
-                {"release-only-linux", "55", "owner-only", "Ready", "bug,owner-only", "-"},
-                {"release-closed", "51", NULL, "Done", "bug", "alpha"}};
+    } rows[] = {
+        {"release-open", "49", NULL, "Ready", "bug", "-"},
+        {"release-owner", "49", "owner", "Waiting", "bug,owner", "-"},
+        {"release-only", "49", "owner-only", "Waiting", "bug,owner-only,waits: lenovo", "-"},
+        {"release-trial", "49", "trial", "Waiting", "bug,owner-only,waits: go,waits: lenovo", "-"},
+        {"release-only-linux", "55", "owner-only", "Waiting", "bug,owner-only,waits: lenovo", "-"},
+        {"release-blocked", "45", NULL, "Waiting", "bug,waits: blocker", "-"},
+        {"release-closed", "51", NULL, "Done", "bug", "alpha"}};
     unsigned i;
     int ok = 1, held;
     for (i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
         if (!use(f, board_main) || !alter("51", F_ASSIGNEES, "alpha") ||
-            !alter("51", F_STATUS, "In_progress"))
+            !alter("51", F_STATUS, "In_progress") || !alter("45", F_ASSIGNEES, "alpha") ||
+            !alter("45", F_STATUS, "In_progress"))
             return 0;
         call(f, "release", rows[i].n, rows[i].how);
         held = !f->status && is_field(rows[i].n, F_STATUS, rows[i].status) &&
@@ -794,6 +838,20 @@ static int release_rows(struct fixture *f)
                   "release-kept") &&
          ok;
     return ok;
+}
+
+/* The owner's account sees the Lenovo free and hands a step back Ready. */
+static int release_free_row(struct fixture *f)
+{
+    if (!use(f, board_main) || !alter("49", F_ASSIGNEES, "toksaitov"))
+        return 0;
+    fx_env("BOARD_TEST_ME", "toksaitov");
+    call(f, "release", "49", "owner-only");
+    return fx_check(f,
+                    !f->status && is_field("49", F_STATUS, "Ready") &&
+                        is_field("49", F_LABELS, "bug,owner-only") &&
+                        is_field("49", F_ASSIGNEES, "-"),
+                    "release-only-free");
 }
 
 static int small_rows(struct fixture *f)
@@ -826,6 +884,101 @@ static int small_rows(struct fixture *f)
                   "ready") &&
          ok;
     return ok;
+}
+
+/* `settle` on the owner's account sets 45, blocked, and 46, the owner's
+ * decision, Waiting, and a Waiting card whose wait has ended Ready; an
+ * assigned card, a subtask and a card in Backlog keep their Status. */
+static int settle_row(struct fixture *f)
+{
+    if (!use(f, board_main) || !alter("33", F_STATUS, "Waiting") ||
+        !alter("33", F_LABELS, "bug,waits: blocker") || !alter("50", F_BLOCKERS, "1"))
+        return 0;
+    fx_env("BOARD_TEST_ME", "toksaitov");
+    call(f, "settle", NULL, NULL);
+    return fx_check(
+        f,
+        !f->status && !strcmp(f->out, "45 46 33 \n") && is_field("45", F_STATUS, "Waiting") &&
+            is_field("45", F_LABELS, "bug,waits: blocker") && is_field("46", F_STATUS, "Waiting") &&
+            is_field("47", F_STATUS, "Ready") && is_field("33", F_STATUS, "Ready") &&
+            is_field("33", F_LABELS, "bug") && is_field("50", F_STATUS, "Ready") &&
+            is_field("41", F_STATUS, "Ready") && is_field("48", F_STATUS, "Backlog"),
+        "settle");
+}
+
+/* While the Lenovo's lock is held, the owner's account sets the step 47
+ * Waiting; a team account, which cannot see the lock, leaves it so. */
+static int settle_lenovo_rows(struct fixture *f)
+{
+    int ok;
+    if (!use(f, board_main) || !fx_mkdir(flow_path(f, "main/build/flow/lenovo")))
+        return 0;
+    fx_env("BOARD_TEST_ME", "toksaitov");
+    call(f, "settle", "47", NULL);
+    ok = fx_check(f,
+                  !f->status && !strcmp(f->out, "47 \n") && is_field("47", F_STATUS, "Waiting") &&
+                      is_field("47", F_LABELS, "bug,owner-only,waits: lenovo") &&
+                      is_field("45", F_STATUS, "Ready"),
+                  "settle-lenovo");
+    fx_env("BOARD_TEST_ME", "alpha");
+    if (!fx_remove(flow_path(f, "main/build/flow/lenovo")))
+        return 0;
+    call(f, "settle", NULL, NULL);
+    return fx_check(f, !f->status && is_field("47", F_STATUS, "Waiting"), "settle-team") && ok;
+}
+
+/* finish of a task settles the tasks it blocked. */
+static int finish_row(struct fixture *f)
+{
+    if (!use(f, board_main) || !alter("33", F_STATUS, "Waiting") ||
+        !alter("33", F_LABELS, "bug,waits: blocker"))
+        return 0;
+    call(f, "finish", "31", "done");
+    return fx_check(f,
+                    !f->status && is_field("31", F_STATE, "CLOSED") &&
+                        is_field("31", F_STATUS, "Done") && is_field("33", F_STATUS, "Ready"),
+                    "finish-settle");
+}
+
+/* check reports a Ready card that waits and a Waiting one that does not. */
+static int check_row(struct fixture *f)
+{
+    if (!use(f, board_main) || !alter("48", F_STATUS, "Waiting"))
+        return 0;
+    fx_env("CHECK_SETTLE", "0");
+    call(f, "check", NULL, NULL);
+    return fx_check(f,
+                    !f->status &&
+                        strstr(f->out, "board: #45 is Ready with a wait: waits: blocker\n") &&
+                        strstr(f->out, "board: #46 is Ready with a wait: owner\n") &&
+                        strstr(f->out, "board: #48 is Waiting but waits for nothing\n") &&
+                        !strstr(f->out, "#47 is") && !strstr(f->out, "#50 is Ready with"),
+                    "check-waits");
+}
+
+/* ready is the go: it removes the go's label, and a card that still waits is
+ * Waiting. */
+static int ready_row(struct fixture *f)
+{
+    if (!use(f, board_main) || !alter("48", F_LABELS, "bug,owner-only,waits: go") ||
+        !alter("48", F_BLOCKERS, "1"))
+        return 0;
+    fx_env("BOARD_TEST_ME", "toksaitov");
+    call(f, "ready", "48", NULL);
+    return fx_check(f,
+                    !f->status && is_field("48", F_STATUS, "Waiting") &&
+                        is_field("48", F_LABELS, "bug,owner-only,waits: blocker"),
+                    "ready-waits");
+}
+
+/** Run the rows of the Waiting Status: settle, finish, check and ready. */
+static int settle_rows(struct fixture *f)
+{
+    int ok = settle_row(f);
+    ok = settle_lenovo_rows(f) && ok;
+    ok = finish_row(f) && ok;
+    ok = check_row(f) && ok;
+    return ready_row(f) && ok;
 }
 
 /* `milestone M` prints the branch of an open milestone, exits 3 for one that
@@ -905,11 +1058,9 @@ static int archive_rows(struct fixture *f)
         return 0;
     call(f, "archive", "1", NULL);
     ok = fx_check(f,
-                  first_words(f, "51") && strstr(f->out, "51 52 \n") &&
-                      is_field("51", F_ARCHIVED, "archived") &&
-                      is_field("52", F_ARCHIVED, "archived") && is_field("30", F_ARCHIVED, "") &&
-                      is_field("53", F_ARCHIVED, ""),
-                  "archive") &&
+                  !f->status && !strcmp(f->out, "\n") && is_field("51", F_ARCHIVED, "") &&
+                      is_field("52", F_ARCHIVED, "") && !calls("item-archive"),
+                  "archive-open-milestone") &&
          ok;
     if (!use(f, board_main))
         return 0;
@@ -919,12 +1070,12 @@ static int archive_rows(struct fixture *f)
          ok;
     if (!use(f, board_main))
         return 0;
-    fx_env("BOARD_TEST_FAIL", "archive51");
-    call(f, "archive", "1", NULL);
+    fx_env("BOARD_TEST_FAIL", "archive54");
+    call(f, "archive", "4", NULL);
     ok = fx_check(f,
-                  f->status && !strcmp(f->out, "52 \n") &&
-                      strstr(f->err, "board: #51: cannot archive its card\n") &&
-                      is_field("52", F_ARCHIVED, "archived"),
+                  f->status && !strcmp(f->out, "60 \n") &&
+                      strstr(f->err, "board: #54: cannot archive its card\n") &&
+                      is_field("60", F_ARCHIVED, "archived"),
                   "archive-fail") &&
          ok;
     if (!use(f, board_main) || !alter("52", F_UNLISTED, "unlisted"))
@@ -991,7 +1142,9 @@ int flow_board(struct fixture *f)
     ok = take_refusals(f) && ok;
     ok = take_rows(f) && ok;
     ok = release_rows(f) && ok;
+    ok = release_free_row(f) && ok;
     ok = small_rows(f) && ok;
+    ok = settle_rows(f) && ok;
     ok = milestones_rows(f) && ok;
     ok = archive_rows(f) && ok;
     ok = archive_finished(f) && ok;
