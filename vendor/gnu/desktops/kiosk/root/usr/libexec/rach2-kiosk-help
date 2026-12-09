@@ -27,7 +27,9 @@ To set one, root runs
 and the boot menu then offers "Rach2 showing only" that program.
 Firefox takes the page it opens on after its name, as in
     desktopctl kiosk set firefox https://example.org/
-and opens on its home page without one; desktop(7) says more.
+and opens on its home page without one. It shows the page alone, with no
+tabs, address bar or menus, and starts again on it if it is closed;
+desktop(7) says more.
 
 To leave, run: $leave
 

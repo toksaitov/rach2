@@ -133,9 +133,11 @@ or
 .Ql firefox-esr ,
 is set as
 .Pa /usr/libexec/rach2-kiosk-firefox ,
-which runs it on a profile of the kiosk's own with none of its first-run,
-onboarding or what's-new pages, and opens on PAGE, a URL given after it,
-or on Firefox's home page when there is none, as
+which runs it in its kiosk mode, the page alone over the whole screen with
+no tabs, address bar, menus or window buttons, on a profile of the kiosk's
+own with none of its first-run, onboarding or what's-new pages, on PAGE, a
+URL given after it, or on Firefox's home page when there is none, and
+starts it again on that page whenever it exits, as
 .Xr desktop 7
 says; no other program takes a page.
 Each then brings the installed disk's boot menu in line: the entry

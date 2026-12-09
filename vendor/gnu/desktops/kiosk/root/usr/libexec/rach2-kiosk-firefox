@@ -1,7 +1,9 @@
 #!/bin/bash
-# The kiosk's Firefox: Firefox ESR on a profile of the kiosk's own, opening
-# on the page the machine's owner chose, or on Firefox's home page, and on
-# none of Firefox's first-run, onboarding or what's-new pages.
+# The kiosk's Firefox: Firefox ESR in its kiosk mode, over the whole screen
+# with no tabs, address bar, menus or window buttons, on a profile of the
+# kiosk's own, opening on the page the machine's owner chose, or on
+# Firefox's home page, and on none of Firefox's first-run, onboarding or
+# what's-new pages; started again whenever it exits.
 #
 #   rach2-kiosk-firefox
 #
@@ -13,24 +15,44 @@
 # and a Firefox updated with the root are met at the next start. Firefox in
 # the other desktops keeps the desktop user's own profile, and with it
 # Debian's first-run pages.
+#
+# When Firefox exits, by a key, a crash or a signal, it is started again on
+# the page after a pause of 2 seconds, or of 10 when it ran for less than
+# 10, as it does when it cannot start, and each restart is logged on
+# stderr, which the session's log takes. A Firefox that restarted itself,
+# and so still holds the profile, is waited for first. The launcher ends
+# with the session: on TERM, HUP or INT it ends Firefox and exits, and it
+# exits when Weston, its parent, is gone.
 set -eu
 config=/etc/rach2/weston-kiosk.ini
-# The page, as desktops.kiosk_page reads it: the first `page=` line of the
-# first [firefox] section, its value trimmed.
-page=$(awk '/^\[/ { if (on) exit; on = $0 == "[firefox]"; next }
-    on && index($0, "page=") == 1 {
-        v = substr($0, 6); gsub(/^[ \t]+|[ \t\r]+$/, "", v); print v; exit
-    }' "$config") || page=
-# Firefox's own default, written out so that a page cleared since the last
-# start does not stay in the profile's prefs.js.
-[ -n "$page" ] || page=about:home
-# A string of user.js escapes a backslash and a double quote; desktopctl
-# refuses a control character.
-page=${page//\\/\\\\}
-page=${page//\"/\\\"}
 profile=${XDG_DATA_HOME:-$HOME/.local/share}/rach2/kiosk-firefox
-mkdir -p "$profile"
-cat > "$profile/user.js.tmp" << EOF
+weston=$PPID
+child=
+
+# read_page: print the page, as desktops.kiosk_page reads it: the first
+# `page=` line of the first [firefox] section, its value trimmed, or
+# about:home, Firefox's own default, written out so that a page cleared
+# since the last start does not stay in the profile's prefs.js.
+read_page()
+{
+    local page
+    page=$(awk '/^\[/ { if (on) exit; on = $0 == "[firefox]"; next }
+        on && index($0, "page=") == 1 {
+            v = substr($0, 6); gsub(/^[ \t]+|[ \t\r]+$/, "", v); print v; exit
+        }' "$config") || page=
+    printf '%s\n' "${page:-about:home}"
+}
+
+# write_prefs PAGE: write the profile's user.js, with PAGE as its home page.
+write_prefs()
+{
+    local page=$1
+    # A string of user.js escapes a backslash and a double quote;
+    # desktopctl refuses a control character.
+    page=${page//\\/\\\\}
+    page=${page//\"/\\\"}
+    mkdir -p "$profile"
+    cat > "$profile/user.js.tmp" << EOF
 // Written by $0 at each start of the kiosk; edits here are lost.
 user_pref("browser.startup.page", 1);
 user_pref("browser.startup.homepage", "$page");
@@ -52,5 +74,62 @@ user_pref("browser.sessionstore.resume_from_crash", false);
 user_pref("toolkit.startup.max_resumed_crashes", -1);
 user_pref("browser.startup.couldRestoreSession.count", -1);
 EOF
-mv -f "$profile/user.js.tmp" "$profile/user.js"
-exec firefox-esr --profile "$profile"
+    mv -f "$profile/user.js.tmp" "$profile/user.js"
+}
+
+# holder: print the pid of the Firefox that holds the profile, read from
+# its lock, a symbolic link to "ADDRESS:+PID", or nothing when none runs.
+holder()
+{
+    local lock pid comm
+    lock=$(readlink "$profile/lock" 2> /dev/null) || return 0
+    pid=${lock##*+}
+    case $pid in '' | *[!0-9]*) return 0 ;; esac
+    comm=$(cat "/proc/$pid/comm" 2> /dev/null) || return 0
+    case $comm in firefox*) printf '%s\n' "$pid" ;; esac
+}
+
+# stop: end Firefox, and a Firefox it restarted as, then exit.
+stop()
+{
+    local pid
+    trap - TERM HUP INT
+    pid=$(holder)
+    # shellcheck disable=SC2086 # pids
+    [ -z "$child$pid" ] || kill -TERM $child $pid 2> /dev/null || :
+    exit 0
+}
+
+# weston_gone: succeed when Weston, which started this launcher, has
+# exited and left it to another parent.
+weston_gone()
+{
+    [ "$(awk '/^PPid:/ { print $2 }' /proc/$$/status)" != "$weston" ]
+}
+
+trap stop TERM HUP INT
+while :; do
+    page=$(read_page)
+    write_prefs "$page"
+    began=$SECONDS
+    # Firefox runs in the background, so that a signal to the launcher is
+    # taken at once rather than when Firefox exits.
+    firefox-esr --profile "$profile" --kiosk "$page" &
+    child=$!
+    status=0
+    wait "$child" || status=$?
+    child=
+    while [ -n "$(holder)" ] && ! weston_gone; do
+        sleep 2 &
+        wait $! || :
+    done
+    if weston_gone; then
+        echo "rach2-kiosk-firefox: Weston is gone; not starting Firefox again" >&2
+        exit 0
+    fi
+    pause=2
+    [ $((SECONDS - began)) -ge 10 ] || pause=10
+    echo "rach2-kiosk-firefox: firefox-esr ended with status $status; starting it again in $pause s" >&2
+    sleep "$pause" &
+    wait $! || :
+done
