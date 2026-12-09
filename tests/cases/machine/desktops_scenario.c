@@ -566,10 +566,11 @@ static void logout(struct net_case *u, struct net_boot *b)
  * open the menu of `d` by its key, once the screen shows it drawn whole
  * type Foot and Return, and report assertion `menu` by foot's toplevel; in
  * a desktop of no menu, press Super, type the same, and report that no foot
- * runs. Xfce's key shows nothing until the panel has loaded the Whisker
- * menu, which can be after the draw step, and keys typed before the menu
- * is mapped reach no surface. In the kiosk the name reaches the shell of
- * its help, which finds no such command. */
+ * runs. Xfce's panel shows the menu for the key only once it has loaded
+ * all its plugins, which can be after the draw step, and keys typed before
+ * the menu is mapped reach no surface. The probe's wait for the panel is
+ * copied to the output for the record. In the kiosk the name reaches the
+ * shell of its help, which finds no such command. */
 static void menu(struct net_case *u, struct net_boot *b, const struct desktop *d)
 {
     char saved[4096], *out;
@@ -588,6 +589,8 @@ static void menu(struct net_case *u, struct net_boot *b, const struct desktop *d
                    d->name);
         return;
     }
+    fputs(out, stdout);
+    fflush(stdout);
     free(out);
     saved[0] = '\0';
     settle(u, b, saved, sizeof(saved));
