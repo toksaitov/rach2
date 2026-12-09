@@ -43,6 +43,10 @@ bind()
 # The NIC is behind the recipe's one root port, so QEMU gives it FLR.
 nic=0000:01:00.0
 edu=0000:00:07.0
+# Linux's boot check of the IO-APIC timer waits a fixed number of loops for
+# ticks, which the outer machine under load delivers late; QEMU's timer needs
+# no check.
+guestargs=no_timer_check
 work=$(mktemp -d "${TMPDIR:-/tmp}/rach2-assign.XXXXXX")
 [ -e /dev/vfio/vfio ] || fail 'VFIO is absent'
 bind "$nic"
@@ -95,12 +99,13 @@ case $mode in
         case $mode in kill|reassign) hold=assign.hold ;; esac
         exits_before=$(awk '$1 == "kvm_exits" { print $2 }' /proc/stat)
         start=$(date +%s)
+        resets_before=
         mkfifo "$work/serial"
         tee "$work/console" < "$work/serial" &
         reader=$!
         qemu-system-x86_64 -nodefaults -no-reboot -display none -machine q35 \
             -accel "$accel" -cpu "$cpu" -m 128 -smp 1 \
-            -kernel vmlinuz -initrd initrd -append "console=ttyS0 panic=-1 $hold" \
+            -kernel vmlinuz -initrd initrd -append "console=ttyS0 panic=-1 $guestargs $hold" \
             -serial stdio -device "vfio-pci,host=$nic" \
             > "$work/serial" 2> "$work/qemu.err" < /dev/null &
         pid=$!
@@ -122,6 +127,7 @@ case $mode in
         reader=
         cat "$work/qemu.err"
         if [ -n "$hold" ]; then
+            [ -n "$resets_before" ] || fail 'guest ended before TRAFFIC'
             resets_after=$(dmesg | grep -c 'pci: reset: 1:0.0' || :)
             [ "$resets_after" -gt "$resets_before" ] || fail 'no device reset after SIGKILL'
         fi
@@ -131,7 +137,7 @@ case $mode in
         echo "assign: exits: $((exits_after - exits_before)): $mode"
         echo "assign: elapsed: $(( $(date +%s) - start )) s: $mode"
         if [ "$mode" = reassign ]; then
-            sh ../kvm/kvm-boot.sh -a tcg -k vmlinuz -i initrd -t 'ASSIGNGUEST OK' \
+            sh ../kvm/kvm-boot.sh -a tcg -k vmlinuz -i initrd -l "$guestargs" -t 'ASSIGNGUEST OK' \
                 -o "$work/second" -- -machine q35 -device "vfio-pci,host=$nic" || fail 'second guest failed'
         fi
         ;;
@@ -141,10 +147,10 @@ case $mode in
         # and reads its identification register through its BAR.
         set -- -d "$edu" -a tcg -m 256 -s 1 -o "$work/gpu" -t 'ASSIGNGUEST BAR0 0x010000ED'
         case $mode in
-            gpu) set -- "$@" -k vmlinuz -i initrd -l assign.gpu ;;
-            gpu-uefi) set -- "$@" -f uefi -k vmlinuz -i initrd -l assign.gpu ;;
+            gpu) set -- "$@" -k vmlinuz -i initrd -l "assign.gpu $guestargs" ;;
+            gpu-uefi) set -- "$@" -f uefi -k vmlinuz -i initrd -l "assign.gpu $guestargs" ;;
             gpu-grub) set -- "$@" -f uefi -D grub.img ;;
-            gpu-kill) set -- "$@" -k vmlinuz -i initrd -l 'assign.gpu assign.hold' -K 'ASSIGNGUEST HOLD' ;;
+            gpu-kill) set -- "$@" -k vmlinuz -i initrd -l "assign.gpu assign.hold $guestargs" -K 'ASSIGNGUEST HOLD' ;;
         esac
         start=$(date +%s)
         bash gpu.sh "$@" || fail "$mode: the function did not go to the guest and back"
