@@ -54,7 +54,8 @@ $(GNU_I386_OPTION): gnu-i386-check
 # its command line starts none. GNU_DESKTOP_ENV gives install_root.sh all
 # four, and GNU_PORTAL_WLR, 1 where the root takes the rebuilt
 # xdg-desktop-portal-wlr (vendor/gnu/portal-wlr) in place of the desktops
-# closure's: on x86-64, where the builder guest runs, as below.
+# closure's: on x86-64, where the builder guest runs or the package it built
+# is given, as below.
 # GNU_DESKTOP_OPTION holds the two, the apps and the list of the trees'
 # files, rewritten only when one of them changes, so that a root made with
 # other choices, or before a file of the trees was added or removed, is made
@@ -158,9 +159,17 @@ ifeq ($(GNU_TOOLING),)
 # images without them, as the tooling machine does.
 GNU_BUILDER_ON ?= $(if $(filter x86_64,$(ARCH)),$(if $(shell command -v qemu-system-x86_64 2>/dev/null),1))
 GNU_IGT_ON = $(GNU_BUILDER_ON)
-# Every root with the desktops closure takes the rebuilt portal-wlr there.
-GNU_PORTAL_WLR_ON = $(if $(GNU_DESKTOPS_STAMP),$(GNU_BUILDER_ON))
+# Every x86-64 root with the desktops closure takes the rebuilt portal-wlr
+# there; without the guest, one takes it when vendor/gnu/downloads has the
+# package a build made there, which the step stages, and keeps Debian's
+# otherwise.
+GNU_PORTAL_WLR_GIVEN = $(if $(GNU_BUILDER_ON),,$(if $(filter x86_64,$(ARCH)),$(wildcard $(GNU_PORTAL_WLR_DEB))))
+GNU_PORTAL_WLR_ON = $(if $(GNU_DESKTOPS_STAMP),$(if $(GNU_BUILDER_ON)$(GNU_PORTAL_WLR_GIVEN),1))
 GNU_IMAGE_STAMPS += $(if $(GNU_PORTAL_WLR_ON),$(GNU_PORTAL_WLR_STAMP))
+ifneq ($(GNU_PORTAL_WLR_GIVEN),)
+GNU_PORTAL_WLR_STAGE = stage vendor/gnu/downloads
+$(GNU_PORTAL_WLR_STAMP): $(GNU_PORTAL_WLR_DEB)
+endif
 $(GNU_TEST_EXT2): $(GNU_IMAGE_DEPS) $(GNU_TEST_MANIFEST_DEPS) $(GNU_AGENTS_LIST) $(GNU_AGENTS_STAMPS) \
     $(GNU_SANITIZERS_STAMP) $(GNU_FSTOOLS_STAMP) tests/cases/host/fstool.c \
     $(if $(GNU_IGT_ON),$(GNU_IGT_STAMP) $(GNU_VK_GL_CTS_STAMP) $(GNU_WESTON_STAMP)) | $(GNU_IMAGE_ORDER)
@@ -195,6 +204,18 @@ $(GNU_HOST_CHECKS_TAR): $(GNU_HOST_CHECKS_STAMP)
 	    tar --format=ustar -C "$$(dirname "$$dir")" -cf $@.tmp "$$(basename "$$dir")"
 	mv $@.tmp $@
 else
+# The tooling machine runs no builder guest, so an x86-64 root with the
+# desktops closure takes the rebuilt portal-wlr as the package a build made
+# where the guest runs, copied to vendor/gnu/downloads, which
+# tooling_image.sh gives the job.
+GNU_PORTAL_WLR_ON = $(if $(GNU_DESKTOPS_STAMP),$(if $(filter x86_64,$(ARCH)),1))
+GNU_PORTAL_WLR_INPUTS = $(if $(GNU_PORTAL_WLR_ON),$(GNU_PORTAL_WLR_DEB) vendor/gnu/portal-wlr/build_portal_wlr.sh \
+                            vendor/gnu/portal-wlr/debs.sha256)
+$(GNU_PORTAL_WLR_DEB):
+	@echo "gnu: portal-wlr: no $@, the rebuilt portal the x86-64 desktops take; copy" \
+	    "build/x86_64/vendor/gnu/work/portal-wlr/debs/$(@F) here from a clone on an x86-64 Linux host" \
+	    "that ran make ARCH=x86_64 gnu-portal-wlr" >&2
+	@exit 1
 GNU_TOOLING_DEPS = $(filter-out $(GNU_IMAGE_STAMPS),$(GNU_IMAGE_DEPS)) \
                    $(sort $(GNU_TOOLCHAIN_SOURCES) $(GNU_PORTS_SOURCES) $(GNU_NATIVE_SOURCES) \
                           $(GNU_GDB_SOURCES) $(GNU_JS_SOURCES) $(GNU_DEBIAN_SOURCES) $(GNU_PROTON_SOURCES) \
@@ -208,7 +229,7 @@ GNU_AGENTS_RECIPES = $(patsubst %,vendor/gnu/agents/packages/%.sh,$(filter $(GNU
 GNU_AGENTS_ALL_RECIPES = $(patsubst %,vendor/gnu/agents/packages/%.sh,$(GNU_AGENTS_ALL))
 
 $(GNU_TEST_EXT2): $(GNU_TOOLING_DEPS) $(GNU_TEST_MANIFEST_DEPS) $(GNU_AGENTS_LIST) $(GNU_AGENTS_RECIPES) \
-    $(GNU_SANITIZER_SOURCES) $(GNU_FSTOOLS_SOURCES) tests/cases/host/fstool.c \
+    $(GNU_SANITIZER_SOURCES) $(GNU_FSTOOLS_SOURCES) tests/cases/host/fstool.c $(GNU_PORTAL_WLR_INPUTS) \
     $(if $(GNU_AGENTS_RECIPES),$(GNU_AGENTS_SOURCES)) | $(GNU_TOOLING_ORDER)
 	RACH2_ARCH=$(ARCH) GNU_AGENTS="$(GNU_AGENTS_ON)" $(GNU_DESKTOP_ENV) GNU_LINK="$(GNU_LINK)" GNU_I386=$(GNU_I386_ON) \
 	    GNU_TEST_PRODUCTS=1 GNU_MANIFEST=$(GNU_TEST_MANIFEST) MUSL_CRYPT_SRC=$(MUSL_CRYPT_SRC) \
@@ -233,13 +254,13 @@ $(GNU_HOST_CHECKS_TAR): $(GNU_TOOLING_DEPS) $(GNU_AGENTS_LIST) $(GNU_AGENTS_RECI
 
 $(OS_REAL_GNU_EXT2): $(GNU_TOOLING_DEPS) $(GNU_ROOT_MANIFEST_DEPS) $(GNU_AGENTS_LIST) $(GNU_AGENTS_RECIPES) \
                      $(if $(GNU_AGENTS_RECIPES),$(GNU_AGENTS_SOURCES)) $(GNU_LOGINS_STAMP) \
-                     tools/image/stage_logins.sh | $(GNU_TOOLING_ORDER)
+                     tools/image/stage_logins.sh $(GNU_PORTAL_WLR_INPUTS) | $(GNU_TOOLING_ORDER)
 	RACH2_ARCH=$(ARCH) GNU_AGENTS="$(GNU_AGENTS_ON)" $(GNU_DESKTOP_ENV) GNU_LINK="$(GNU_LINK)" GNU_I386=$(GNU_I386_ON) \
 	    MUSL_CRYPT_SRC=$(MUSL_CRYPT_SRC) sh vendor/gnu/tooling_image.sh $@ 16384
 	$(GNU_STAGE_LOGINS)
 
 $(OS_REAL_GNU_AGENTS_EXT2): $(GNU_TOOLING_DEPS) $(GNU_ROOT_MANIFEST_DEPS) $(GNU_AGENTS_ALL_LIST) $(GNU_AGENTS_ALL_RECIPES) \
-                            $(GNU_AGENTS_SOURCES) | $(GNU_TOOLING_ORDER)
+                            $(GNU_AGENTS_SOURCES) $(GNU_PORTAL_WLR_INPUTS) | $(GNU_TOOLING_ORDER)
 	RACH2_ARCH=$(ARCH) GNU_AGENTS="$(GNU_AGENTS_ALL)" $(GNU_DESKTOP_ENV) GNU_APPS= GNU_LINK="$(GNU_LINK)" GNU_I386=$(GNU_I386_ON) \
 	    MUSL_CRYPT_SRC=$(MUSL_CRYPT_SRC) sh vendor/gnu/tooling_image.sh $@ 16384
 endif

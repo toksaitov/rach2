@@ -250,10 +250,15 @@ $(GNU_WESTON_STAMP): $(GNU_WESTON_SOURCES) | $(SHA256TOOL) $(ETUDE)
 
 # xdg-desktop-portal-wlr 0.7.1 rebuilt from Debian's source package with
 # Rach2's patches in the same builder guest (vendor/gnu/portal-wlr), for
-# x86-64 alone. mk/gnu-image.mk stages it in place of the desktops closure's
-# where the builder guest runs; a root made elsewhere keeps Debian's.
+# x86-64 alone, which mk/gnu-image.mk stages in place of the desktops
+# closure's. Where the builder guest does not run, the step stages the
+# package such a build made, GNU_PORTAL_WLR_DEB, checked against its pin:
+# mk/gnu-image.mk then sets GNU_PORTAL_WLR_STAGE to the script's arguments
+# that do so and adds the package to the step's inputs.
 GNU_PORTAL_WLR_STAMP = $(GNU_OUT)/portal-wlr.stamp
 GNU_STEP_STAMPS += $(GNU_PORTAL_WLR_STAMP)
+GNU_PORTAL_WLR_DEB := vendor/gnu/downloads/$(shell awk 'NF == 2 && $$2 ~ /\.deb$$/ { print $$2 }' \
+                          vendor/gnu/portal-wlr/debs.sha256)
 GNU_PORTAL_WLR_SOURCES = $(addprefix vendor/gnu/portal-wlr/,build_portal_wlr.sh sources.txt series debs.sha256 \
                              fixate-offered-modifier.patch) \
                          vendor/gnu/debian/fetch_asset.sh \
@@ -267,7 +272,7 @@ gnu-portal-wlr: $(GNU_PORTAL_WLR_STAMP)
 $(GNU_PORTAL_WLR_STAMP): $(GNU_PORTAL_WLR_SOURCES) | $(SHA256TOOL) $(ETUDE)
 	@rm -f $@
 	@$(GNU_ASSET_STEP) -n gnu-portal-wlr -t $@ $(STEP_INPUTS) -o portal-wlr -o work/portal-wlr \
-	    -- $(call GNU_STEP_RUN,vendor/gnu/portal-wlr/build_portal_wlr.sh)
+	    -- $(call GNU_STEP_RUN,vendor/gnu/portal-wlr/build_portal_wlr.sh $(GNU_PORTAL_WLR_STAGE))
 	@test -x $(GNU_OUT)/portal-wlr/usr/libexec/xdg-desktop-portal-wlr || \
 	    { echo "gnu: portal-wlr: the stage has no usr/libexec/xdg-desktop-portal-wlr" >&2; exit 1; }
 
