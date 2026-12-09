@@ -338,8 +338,8 @@ load_env
 # names, and the others the desktop's name or `console`. The kiosk's entry,
 # id `kiosk`, is defined only while the block's `rach2_kiosk` names the
 # kiosk's program, and is titled by it. After them is the submenu "Advanced
-# options", id `advanced`: the previous kernel first, then the old text
-# screen, then recovery.
+# options", id `advanced`: the previous kernel first, then the text mode's
+# entry on BIOS, then recovery.
 #
 # `set fallback` takes an entry number of the top level, and an id does not
 # resolve, so a menu supplied later cannot move what the fallback points at.
@@ -362,7 +362,7 @@ load_env
 # rewrites that variable, so each entry sets it after the command. On BIOS,
 # `auto` asks the video BIOS (VBE) for the screen's preferred mode, which it
 # reads from the display's EDID, and GRUB falls back to text when no mode is
-# set; the old text screen's entry asks for text. A machine booted by UEFI,
+# set; the text mode's entry asks for text. A machine booted by UEFI,
 # which has no text mode, takes the firmware's framebuffer whatever the
 # variable says.
 
@@ -422,11 +422,12 @@ FALLBACK=$((FALLBACK + 1))
 cat >> "$GRUB_CFG" <<'CFG'
 
 # The submenu holds what a person needs only when something is wrong. The
-# previous kernel is its first entry, which the fallback starts. The old text
-# screen is the candidate's kernel on the VGA's text mode, for a screen the
-# graphics mode does not suit and for the programs that draw in mode 13h,
-# with no desktop, which could not draw there; UEFI has no text mode, so
-# there it starts the kernel as the console's entry does. The recovery
+# previous kernel is its first entry, which the fallback starts. The text
+# mode's entry is the candidate's kernel with a command line on the VGA's
+# text mode, for a screen the graphics mode does not suit and for the
+# programs that draw in mode 13h, with no desktop, which could not draw
+# there. UEFI has no text mode, and the entry would start the kernel there as
+# the console's entry does, so it is defined only on BIOS. The recovery
 # kernel and its RAM image are on partition 2. It mounts nothing from this
 # disk, which is what lets it rewrite the root; its title says so when the
 # two files are there and says they are not when they are not, since the
@@ -446,7 +447,10 @@ submenu "Advanced options" --id advanced {
         boot
     }
 CFG
-candidate_entry "Rach2 on the console, with VGA text on BIOS" text console text "    "
+# shellcheck disable=SC2016 # GRUB expands the variable, not the shell
+printf '%s\n' '    if [ "$grub_platform" = pc ]; then' >> "$GRUB_CFG"
+candidate_entry "Rach2 with a command line only, in text mode" text console text "        "
+printf '%s\n' '    fi' >> "$GRUB_CFG"
 cat >> "$GRUB_CFG" <<'CFG'
     menuentry "RACH2_RECOVERY_TITLE" --id recovery {
         search --no-floppy --fs-uuid --set=root RACH2_RECOVERY_SERIAL
@@ -532,11 +536,12 @@ if [ "${next_entry}" = "recovery" ]; then
     set next_entry=
     save_env next_entry
 fi
-# One boot of the old text screen or of the console with no desktop, which
+# One boot of the text mode's entry or of the console with no desktop, which
 # only a host that edits the block arms; bootctl does not, and nothing saves
-# either as the default.
+# either as the default. UEFI has no text mode's entry, and there the text
+# mode's boot is the console's, which is what that entry would have started.
 if [ "${next_entry}" = "text" ]; then
-    set default="advanced>text"
+    if [ "$grub_platform" = pc ]; then set default="advanced>text"; else set default=RACH2_CONSOLE_ID; fi
     set next_entry=
     save_env next_entry
 fi

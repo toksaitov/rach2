@@ -61,7 +61,7 @@
 # that layout already.
 #
 # `--console term` gives each entry of the installed root, the desktops',
-# the console's, the previous kernel's and the old text screen's, one
+# the console's, the previous kernel's and the text mode's, one
 # rach2.console=term token, and `--i915` one rach2.i915 token,
 # which binds the Intel graphics driver to the machine's chip. Recovery
 # entries are left as they are; without these options the update leaves the
@@ -2191,20 +2191,20 @@ menu_desktops() { # menu_desktops DIR
 # the first but the kiosk's with the id `candidate`, the kiosk's defined only
 # while the environment block's `rach2_kiosk` names its program and titled
 # by it, then the console with no desktop, then
-# the submenu "Advanced options" with the previous kernel, the old text
-# screen and recovery, and the recordfail lines and the saved default's
-# tests that go with it, `set fallback` naming the submenu, a second time
-# for a menu with the kiosk's entry. The entries are
+# the submenu "Advanced options" with the previous kernel, the text mode's
+# entry, defined only on BIOS, and recovery, and the recordfail lines and the
+# saved default's tests that go with it, `set fallback` naming the submenu, a
+# second time for a menu with the kiosk's entry. The entries are
 # made from the machine's own: the candidate's search and boot lines for the
 # desktops and the console, each with its own rach2.desktop word after its
 # rach2.slot word and every other rach2.desktop word taken off, the text
-# entry's for the old text screen, or the candidate's when it has none, and
+# mode's entry's own boot line, or the candidate's when it has none, and
 # the fallback's and recovery's lines as they are, so that the root, network
 # and console words the machine's menu has stay. An update writes only the
 # root and no bootctl verb rewrites the fixed menu, so without this a disk
 # keeps the menu it was installed with. A menu that has the layout for
-# DESKTOPS already keeps its lines apart from the old text entry's title
-# when it promises text mode on every firmware. A menu that lacks the
+# DESKTOPS already, its text entry titled as now and defined only on BIOS,
+# keeps its lines. A menu that lacks the
 # candidate's, the fallback's or recovery's entry is left as it is. A menu
 # that cannot be read, or whose new copy cannot be made and written whole,
 # ends the run with the root written and no trial armed. The menu is written
@@ -2220,8 +2220,8 @@ set_update_menu() { # set_update_menu BOOT DESKTOPS
     # DESKTOPS and 11 for one that lacks an entry the layout is made from.
     awk -v desktops="$2" '
     BEGIN {
-        old_text_title = "Rach2 on the old text screen, for old programs"
-        text_title = "Rach2 on the console, with VGA text on BIOS"
+        text_title = "Rach2 with a command line only, in text mode"
+        pc_if = "if [ \"$grub_platform\" = pc ]; then"
         console_title = "Rach2 with a command line only, no desktop"
         kiosk_title = "Rach2 showing only ${rach2_kiosk}"
         kiosk_if = "if [ -n \"${rach2_kiosk}\" ]; then"
@@ -2250,11 +2250,10 @@ set_update_menu() { # set_update_menu BOOT DESKTOPS
         printf "%s    boot\n%s}\n", ind, ind
     }
     function trim(l) { sub(/^[ \t]+/, "", l); return l }
-    {
-        original[NR] = $0
-        t = trim($0)
-    }
+    { t = trim($0) }
     t == kiosk_if { have_kiosk_if = 1; next }
+    insub && !inentry && t == pc_if { pc = 1; next }
+    insub && !inentry && t == "fi" { pc = 0; next }
     !started && t != "" && t !~ /^#/ && t !~ /^(menuentry|submenu)[ \t]/ { head[++nhead] = t; next }
     t ~ /^submenu[ \t]/ {
         started = 1
@@ -2268,8 +2267,8 @@ set_update_menu() { # set_update_menu BOOT DESKTOPS
         inentry = 1
         id = match(t, /--id [^ \t{]+/) ? substr(t, RSTART + 5, RLENGTH - 5) : ""
         etitle[id] = match(t, /"[^"]*"/) ? substr(t, RSTART + 1, RLENGTH - 2) : ""
-        if (insub && id == "text" && etitle[id] == old_text_title)
-            renamed = sub(old_text_title, text_title, original[NR])
+        if (insub && id == "text")
+            text_pc = pc
         mine = ""
         next
     }
@@ -2310,13 +2309,9 @@ set_update_menu() { # set_update_menu BOOT DESKTOPS
         want = want " " console_id ":console advanced:"
         if (have == want && sub_ids == " fallback text recovery" &&
             fallback_line == "set fallback=" (ns + 1) && etitle[console_id] == console_title &&
-            (!kiosk || (have_kiosk_if && etitle["kiosk"] == kiosk_title))) {
-            if (!renamed)
-                exit 10
-            for (i = 1; i <= NR; i++)
-                print original[i]
-            exit 0
-        }
+            etitle["text"] == text_title && text_pc &&
+            (!kiosk || (have_kiosk_if && etitle["kiosk"] == kiosk_title)))
+            exit 10
         if (line["candidate", "boot"] == "" || line["candidate", "search"] == "" ||
             line["fallback", "boot"] == "" || line["fallback", "search"] == "" ||
             line["recovery", "boot"] == "" || line["recovery", "search"] == "")
@@ -2354,7 +2349,9 @@ set_update_menu() { # set_update_menu BOOT DESKTOPS
         print "        if [ \"$grub_platform\" = pc ]; then set gfxpayload=auto; fi"
         print "        boot"
         print "    }"
-        entry(text_title, "text", text, "console", "text", "    ")
+        print "    " pc_if
+        entry(text_title, "text", text, "console", "text", "        ")
+        print "    fi"
         print "    menuentry \"" rtitle "\" --id recovery {"
         print "        " line["recovery", "search"]
         print "        " line["recovery", "boot"]
@@ -2384,7 +2381,10 @@ set_update_menu() { # set_update_menu BOOT DESKTOPS
                   "text advanced>text console " console_id, pair, " ")
         for (i = 1; i < n; i += 2) {
             print "if [ \"${next_entry}\" = \"" pair[i] "\" ]; then"
-            print "    set default=" (pair[i + 1] ~ />/ ? "\"" pair[i + 1] "\"" : pair[i + 1])
+            dflt = "set default=" (pair[i + 1] ~ />/ ? "\"" pair[i + 1] "\"" : pair[i + 1])
+            if (pair[i] == "text")
+                dflt = pc_if " " dflt "; else set default=" console_id "; fi"
+            print "    " dflt
             print "    set next_entry="
             print "    save_env next_entry"
             print "fi"

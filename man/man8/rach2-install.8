@@ -59,7 +59,8 @@ panic's 30 seconds, into the fallback, and not into itself for ever.
 Its menu lists an entry for each desktop the root offers, the console's,
 and the submenu
 .Dq Advanced options
-with the previous kernel, the old text screen and recovery
+with the previous kernel, on BIOS the command line in text mode, and
+recovery
 .Pq Xr rach2 7 .
 The menu of a disk installed before this version has another layout, and
 .Fl -update
@@ -427,7 +428,7 @@ finishes it, below.
 The optional
 .Fl -console Cm term
 sets the installed root's boot lines, those of the desktops, the console,
-the previous kernel and the old text screen, in
+the previous kernel and the command line in text mode, in
 .Pa /boot/grub/grub.cfg
 on partition 1 to carry
 .Ql rach2.console=term
@@ -763,8 +764,9 @@ then the submenu
 .Dq Advanced options
 with
 .Dq Rach2 with the previous kernel ,
-.Dq Rach2 on the console, with VGA text on BIOS
-and the recovery system, and the saved default's tests, with
+.Dq Rach2 with a command line only, in text mode ,
+defined only on BIOS, and the recovery system, and the saved default's
+tests, with
 .Ql set fallback
 naming the submenu.
 The kiosk's entry, titled
@@ -787,18 +789,17 @@ right after its
 .Ql rach2.slot
 word and every other
 .Ql rach2.desktop
-word taken off; the text entry's, or the candidate's when it has none, for
-the old text screen; and the fallback's and recovery's as they are; so the
+word taken off; for the text mode's entry its own, or the candidate's when
+it has none; and the fallback's and recovery's as they are; so the
 root, network and console words of the machine's menu stay.
 The new menu is replaced as described under
 .Sx Replacing a boot file ,
 and checked with
 .Ql bootctl --target DISKp1 status
 before the trial is armed.
-A menu that has this layout for the new root's desktops already keeps
+A menu that has this layout for the new root's desktops already, with the
+text mode's entry under its present title and defined only on BIOS, keeps
 its lines.
-The installer updates the old text entry's original title to say that VGA
-text mode requires BIOS.
 A menu with no candidate, fallback or recovery entry is left as it is,
 with a note.
 A menu that cannot be read, or whose new copy cannot be made and written

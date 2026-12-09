@@ -208,7 +208,7 @@ static int boot_usb(struct etude_case *c, struct state *s)
  * recovery lines, and the second changes nothing. The menu that
  * tools/image/mkdisk_grub.sh writes for the sealed disk's root, which offers
  * no desktop, has three installed-root lines: the console's, the previous
- * kernel's and the old text screen's.
+ * kernel's and the text mode's.
  */
 static void console_updates(struct etude_case *c, struct drive *d)
 {
