@@ -439,6 +439,6 @@ On 9 December, from 09:05 to 09:27 (UTC+6), in one trial boot of the candidate s
 
 No card. The round found no fault.
 
-Notes, not faults: IBus's notification for Wayland stays on the screen until clicked, as upstream's does; OBS's Mic/Aux meter moves with the room from OBS's start, its default capture of the microphone.
+Notes, not faults: IBus's notification for Wayland stays on the screen until clicked, as upstream's does; OBS's Mic/Aux meter moves with the room from OBS's start, its default capture of the microphone. Later the same day, at 11:16 (UTC+6), the same root in QEMU showed that the notification closes by itself 60 s after it shows, as IBus 1.5.32 asks of xfce4-notifyd, which holds it only while the pointer is over it; the dialog that names the variables to export is the one that waits for a click ([ibus(1)](../../man/man1/ibus.1)).
 
-Pictures: 46 PNGs, `build/user-test/3/lenovo/` in the m1 loop's clone on MAC. `u9-video-a` and `u9-video-b` show the camera's view and stay there.
+Pictures: 46 PNGs, `build/user-test/3/lenovo/` in the m1 loop's clone on MAC. Two of them, `u9-video-a` and `u9-video-b`, showed the camera's view and were deleted on 9 December at 09:32 (UTC+6), which leaves 44.
