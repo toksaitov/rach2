@@ -845,7 +845,7 @@ proton=''
 [ ! -d /opt/proton ] || proton=$(realpath /opt/proton) || fail "cannot resolve /opt/proton"
 
 mkdir "$base" "$base/logs"
-cp -rs "$owner/crysis/game" "$base/game" || fail "game-links"
+cp -Rs "$owner/crysis/game" "$base/game" || fail "game-links"
 # shellcheck disable=SC2086 # paths without spaces
 [ -z "$copies" ] || cp -a $copies "$base/" || fail copies
 # A link that names a file outside the copy and the read-only trees fails
