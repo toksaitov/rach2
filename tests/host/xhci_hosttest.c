@@ -2795,6 +2795,43 @@ static void iso_short_row(void)
     }
 }
 
+/** A short last packet whose event names its first block, with none for its
+ * last, as QEMU posts it, retires the record, so that every record takes a
+ * transfer again; a second event for the last block, as a real controller
+ * posts it, ends nothing more and is not counted dropped. */
+static void iso_short_last_row(void)
+{
+    struct usb_completion c;
+    struct usb_iso_transfer *x;
+    struct xhci_td *t;
+    int twice, n, taken;
+
+    for (twice = 0; twice < 2; twice++) {
+        CHECK("iso short last: the device comes up", iso_up(0));
+        iso_short_mask = 1u << 30;
+        iso_short_left = 1000;
+        iso_short_twice = twice;
+        /* packet 30 of 31 crosses a page: two blocks */
+        x = iso_make(0, 31, ISO_PACKET, 1, 0);
+        t = &hc->slots[1].td[3][0];
+        CHECK("iso short last: a transfer whose last packet has two blocks is queued",
+              xhci_iso_submit(hc, 1, 3, x) == 0 && t->count > 2 && t->pkt[t->count - 1] == 30 &&
+                  t->pkt[t->count - 2] == 30);
+        iso_run(3, 31, 0);
+        xhci_events(hc);
+        CHECK("iso short last: it is reported with its last packet short",
+              iso_reported(x, &c) && c.status == USB_XFER_OK &&
+                  iso_packets(x, 30, 30, USB_XFER_SHORT, 2048 - 1000) &&
+                  iso_packets(x, 0, 29, USB_XFER_OK, ISO_PACKET));
+        CHECK("iso short last: the record is retired", hc->slots[1].td[3][0].retired);
+        for (n = 1, taken = 0; n <= USB_ISO_IN_FLIGHT; n++) {
+            taken += xhci_iso_submit(hc, 1, 3, iso_make(n, 31, ISO_PACKET, 1, 0)) == 0;
+        }
+        CHECK("iso short last: every record takes a transfer again", taken == USB_ISO_IN_FLIGHT);
+        CHECK("iso short last: once", xhci_poll(hc, &c) == 0 && xhci_dropped_events(hc, 1) == 0);
+    }
+}
+
 /** A missed service interval: the TDs the controller skipped are found by
  * the next event, or at the end by the ring's emptiness, and reported
  * failed with no bytes. */
@@ -3099,10 +3136,10 @@ static const struct {
     const char *name;
     void (*run)(void);
 } iso_rows[] = {
-    {"packets32", iso_packets32_row}, {"short", iso_short_row},
-    {"missed", iso_missed_row},       {"underrun", iso_underrun_row},
-    {"stop", iso_stop_row},           {"reconfigure", iso_reconfigure_row},
-    {"refused", iso_refused_row},
+    {"packets32", iso_packets32_row},     {"short", iso_short_row},
+    {"short-last", iso_short_last_row},   {"missed", iso_missed_row},
+    {"underrun", iso_underrun_row},       {"stop", iso_stop_row},
+    {"reconfigure", iso_reconfigure_row}, {"refused", iso_refused_row},
 };
 
 /** Run the isochronous row named `name`, or every one for NULL. Returns -1
