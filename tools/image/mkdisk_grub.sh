@@ -400,7 +400,7 @@ submenu "Advanced options" --id advanced {
         boot
     }
 CFG
-candidate_entry "Rach2 on the old text screen, for old programs" text console text "    "
+candidate_entry "Rach2 on the console, with VGA text on BIOS" text console text "    "
 cat >> "$GRUB_CFG" <<'CFG'
     menuentry "RACH2_RECOVERY_TITLE" --id recovery {
         search --no-floppy --fs-uuid --set=root RACH2_RECOVERY_SERIAL

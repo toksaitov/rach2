@@ -2110,11 +2110,12 @@ menu_desktops() { # menu_desktops DIR
 # and console words the machine's menu has stay. An update writes only the
 # root and no bootctl verb rewrites the fixed menu, so without this a disk
 # keeps the menu it was installed with. A menu that has the layout for
-# DESKTOPS already is left as it is, byte for byte, and so is one that lacks
-# the candidate's, the fallback's or recovery's entry; a menu that cannot be
-# read, or whose new copy cannot be made and written whole, ends the run with
-# the root written and no trial armed. The menu is written and put in place,
-# and bootctl reads the partition, as for the console.
+# DESKTOPS already keeps its lines apart from the old text entry's title
+# when it promises text mode on every firmware. A menu that lacks the
+# candidate's, the fallback's or recovery's entry is left as it is. A menu
+# that cannot be read, or whose new copy cannot be made and written whole,
+# ends the run with the root written and no trial armed. The menu is written
+# and put in place, and bootctl reads the partition, as for the console.
 set_update_menu() { # set_update_menu BOOT DESKTOPS
     mkdir -p "$BOOT_MNT" || die "the boot mount directory could not be made"
     mount -t vfat "$1" "$BOOT_MNT" || die "$1 would not mount to give its menu the desktops' entries"
@@ -2125,6 +2126,10 @@ set_update_menu() { # set_update_menu BOOT DESKTOPS
     # Status 0 with the new menu written, 10 for a menu already laid out for
     # DESKTOPS and 11 for one that lacks an entry the layout is made from.
     awk -v desktops="$2" '
+    BEGIN {
+        old_text_title = "Rach2 on the old text screen, for old programs"
+        text_title = "Rach2 on the console, with VGA text on BIOS"
+    }
     # nodesk: L with every rach2.desktop word taken off.
     function nodesk(l) {
         while (match(l, /[ \t]rach2\.desktop=[^ \t]*/))
@@ -2150,6 +2155,7 @@ set_update_menu() { # set_update_menu BOOT DESKTOPS
     }
     function trim(l) { sub(/^[ \t]+/, "", l); return l }
     {
+        original[NR] = $0
         t = trim($0)
     }
     !started && t != "" && t !~ /^#/ && t !~ /^(menuentry|submenu)[ \t]/ { head[++nhead] = t; next }
@@ -2165,6 +2171,8 @@ set_update_menu() { # set_update_menu BOOT DESKTOPS
         inentry = 1
         id = match(t, /--id [^ \t{]+/) ? substr(t, RSTART + 5, RLENGTH - 5) : ""
         etitle[id] = match(t, /"[^"]*"/) ? substr(t, RSTART + 1, RLENGTH - 2) : ""
+        if (insub && id == "text" && etitle[id] == old_text_title)
+            renamed = sub(old_text_title, text_title, original[NR])
         mine = ""
         next
     }
@@ -2196,8 +2204,13 @@ set_update_menu() { # set_update_menu BOOT DESKTOPS
         console_id = nd ? "console" : "candidate"
         want = want " " console_id ":console advanced:"
         if (have == want && sub_ids == " fallback text recovery" &&
-            fallback_line == "set fallback=" (nd + 1))
-            exit 10
+            fallback_line == "set fallback=" (nd + 1)) {
+            if (!renamed)
+                exit 10
+            for (i = 1; i <= NR; i++)
+                print original[i]
+            exit 0
+        }
         if (line["candidate", "boot"] == "" || line["candidate", "search"] == "" ||
             line["fallback", "boot"] == "" || line["fallback", "search"] == "" ||
             line["recovery", "boot"] == "" || line["recovery", "search"] == "")
@@ -2229,7 +2242,7 @@ set_update_menu() { # set_update_menu BOOT DESKTOPS
         print "        if [ \"$grub_platform\" = pc ]; then set gfxpayload=auto; fi"
         print "        boot"
         print "    }"
-        entry("Rach2 on the old text screen, for old programs", "text", text, "console", "text", "    ")
+        entry(text_title, "text", text, "console", "text", "    ")
         print "    menuentry \"" rtitle "\" --id recovery {"
         print "        " line["recovery", "search"]
         print "        " line["recovery", "boot"]

@@ -701,7 +701,7 @@ then the submenu
 .Dq Advanced options
 with
 .Dq Rach2 with the previous kernel ,
-.Dq Rach2 on the old text screen, for old programs
+.Dq Rach2 on the console, with VGA text on BIOS
 and the recovery system, and the saved default's tests, with
 .Ql set fallback
 naming the submenu.
@@ -723,9 +723,12 @@ The new menu is replaced as described under
 and checked with
 .Ql bootctl --target DISKp1 status
 before the trial is armed.
-A menu that has this layout for the new root's desktops already is left
-as it is, byte for byte, and so, with a note, is one with no candidate,
-fallback or recovery entry.
+A menu that has this layout for the new root's desktops already keeps
+its lines.
+The installer updates the old text entry's original title to say that VGA
+text mode requires BIOS.
+A menu with no candidate, fallback or recovery entry is left as it is,
+with a note.
 A menu that cannot be read, or whose new copy cannot be made and written
 whole, ends the update with the new root written and no trial armed.
 .Pp

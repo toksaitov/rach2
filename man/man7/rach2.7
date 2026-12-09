@@ -64,8 +64,9 @@ holds
 which GRUB also starts when the candidate kernel does not load or never
 reaches user space
 .Pq Xr bootctl 8 ;
-.Dq Rach2 on the old text screen, for old programs ,
-which gives the kernel the VGA's text mode and starts no desktop; and the
+.Dq Rach2 on the console, with VGA text on BIOS ,
+which starts a console with the VGA's text mode on BIOS and the firmware's
+framebuffer on UEFI; and the
 recovery system, which can repair or rewrite the disk
 .Pq Xr rach2-install 8 .
 The test, os-simple, os-real, and recovery images use a KRFFS root in memory.
