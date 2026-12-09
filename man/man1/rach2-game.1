@@ -9,6 +9,7 @@
 .Op Fl -umu
 .Op Fl -id Ar id
 .Op Fl -prefix Ar directory
+.Op Fl -prefix-progress Ar name
 .Op Fl -print
 .Op Fl -
 .Op Ar program Op Ar argument ...
@@ -49,6 +50,16 @@ through Proton and prints
 .Dl rach2-game: prefix: made DIR
 on standard error before it starts the program.
 WineD3D takes the video memory from the GL driver, as under Linux.
+.Pp
+.Fl -prefix-progress
+shows a GTK 3 window naming the game while
+.Li wineboot -u
+prepares a new prefix, when
+.Ev WAYLAND_DISPLAY
+or
+.Ev DISPLAY
+is set.
+The window closes before the game starts or when the launcher exits.
 .Pp
 .Fl -print
 prints the effective settings, one
@@ -165,6 +176,9 @@ or
 is set; with no copy installed, the dialog says so and names
 .Pa /data/crysis/game ,
 where the copy goes.
+It also passes
+.Fl -prefix-progress Ar Crysis
+to the launcher.
 The script names each directory and its owning uid if the player cannot
 write it.
 Additional arguments follow the launch options.

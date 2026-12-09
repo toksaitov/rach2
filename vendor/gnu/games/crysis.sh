@@ -228,5 +228,6 @@ if [ -n "$route" ]; then
 fi
 cd "$game/$bin" || die "cannot enter $game/$bin. Check its permissions"
 saves_win=$(printf '%s' "$saves" | tr '/' '\134')
-exec rach2-game ${route:+"$route"} --id 17300 --prefix "$compat" "$PWD/Crysis.exe" \
-    -dx9 -userpath "Z:$saves_win" "$@"
+set -- --id 17300 --prefix "$compat" "$PWD/Crysis.exe" -dx9 -userpath "Z:$saves_win" "$@"
+[ -z "$dialog" ] || set -- --prefix-progress Crysis "$@"
+exec rach2-game ${route:+"$route"} "$@"
