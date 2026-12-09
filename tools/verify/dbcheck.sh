@@ -147,6 +147,11 @@ guest() {
             grep -Eq "for n in ([0-9]+ )*$n( |;|\$)" tests/graphics/d3d/build.sh ;;
         tests/system/games/*.c)
             grep -qF " $base" tests/system/games/build.sh ;;
+        tests/graphics/screencast/*.c)
+            grep -qF "\$src/$base" tests/graphics/screencast/cc.sh ;;
+        tests/native/obsdecode.c)
+            # Compiled on Rach2 against the GNU root by the case that runs it.
+            grep -qF " $base " tests/native/obs.sh ;;
         tests/graphics/runners/*.c)
             grep -qF "\"\$RUNNER_DIR/$base\"" tests/graphics/runners/*.sh ;;
         tests/graphics/lenovo/vahash.c)
