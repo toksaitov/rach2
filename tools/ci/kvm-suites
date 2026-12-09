@@ -20,10 +20,14 @@
 # Debian's references taken under KVM; d3dvenus, webgpu and vkpresent draw
 # through Venus; vgpu through Venus and virgl; the games-* suites draw on
 # virgl or llvmpipe; desktop and glmark2 on llvmpipe; obs on virgl, with
-# x264 encoding on the guest's processors at its frame rate; igt, modetest and
-# piglit are judged against ref/debian, taken under KVM. i915fake and the
-# guest suites stay under TCG: they have no reference and draw nothing on
-# llvmpipe, and judge counts that the accelerator does not change.
+# x264 encoding on the guest's processors at its frame rate; zoom with Zoom
+# drawing the camera's frames on the guest's processors: under TCG, alone,
+# its self-view changed by none of its 105,288 pixels between captures a
+# second apart, and its device test opened on the camera's question with the
+# video already started (issue 5997); igt, modetest and piglit are judged
+# against ref/debian, taken under KVM. i915fake and the guest suites stay
+# under TCG: they have no reference and draw nothing on llvmpipe, and judge
+# counts that the accelerator does not change.
 # The kvmclock suite judges the clock a KVM guest keeps, kvm-clock, which
 # an emulator does not give (tests/cases/guest.kvmclock.json).
 # The sched4 suite compares a sleeper's wait with Debian's in the same
@@ -150,6 +154,7 @@ games-umu
 games-native
 desktop
 obs
+zoom
 glmark2
 igt
 modetest
