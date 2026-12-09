@@ -1,4 +1,4 @@
-.Dd December 8, 2026
+.Dd December 9, 2026
 .Dt SLURP 1
 .Os
 .Sh NAME
@@ -11,6 +11,10 @@ With
 .Fl o
 the visible outputs are selection candidates.
 The desktop's wlroots screen sharing portal uses it to ask which output to share.
+.Pp
+When the portal asks, the output under the pointer is tinted blue and outlined,
+and the other outputs are dimmed.
+A click shares the output under the pointer; Esc cancels.
 .Sh SEE ALSO
 .Xr labwc 1 ,
 .Xr sway 1 ,

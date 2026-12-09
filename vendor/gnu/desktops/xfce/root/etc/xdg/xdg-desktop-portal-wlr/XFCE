@@ -1,3 +1,7 @@
+# The screen sharing portal's output chooser. slurp fills the output under
+# the pointer, the whole screen when there is one output, with its selection
+# colour, transparent by default, which leaves only a thin border to see; a
+# blue tint and a blue border show the choice, and the other outputs dim.
 [screencast]
 chooser_type=simple
-chooser_cmd=slurp -f %o -or
+chooser_cmd=slurp -f %o -or -B 00000066 -s 3584e466 -c 3584e4ff -w 6
