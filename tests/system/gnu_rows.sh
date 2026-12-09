@@ -166,7 +166,9 @@ row_game_launcher() {
 }
 
 # glibc, its databases of service, protocol and network names, which
-# Debian's netbase gives, and the zone the clock is kept in.
+# Debian's netbase gives, and the zone the clocks show: /etc/localtime a link
+# to the zone /etc/timezone names, whose time glibc gives. The image's zone is
+# Etc/UTC; an installed machine has the zone rach2-install gave it.
 row_glibc() {
     same "getconf" "$(getconf GNU_LIBC_VERSION)" "glibc 2.44"
     has "the loader" "$("$LOADER" --version 2>&1 | head -n 1)" "2.44"
@@ -175,8 +177,11 @@ row_glibc() {
     same "a service by its name" "$(getent services https | tr -s ' ')" "https 443/tcp"
     same "a protocol by its name" "$(getent protocols tcp | tr -s ' ')" "tcp 6 TCP"
     same "a port by its name in Perl" "$(perl -e 'print scalar getservbyname("ssh", "tcp")')" "22"
-    same "the zone" "$(readlink /etc/localtime) $(cat /etc/timezone)" \
-        "../usr/share/zoneinfo/Etc/UTC Etc/UTC"
+    zone=$(cat /etc/timezone)
+    [ -n "$NATIVE" ] || same "the image's zone" "$zone" "Etc/UTC"
+    same "the zone" "$(readlink /etc/localtime)" "../usr/share/zoneinfo/$zone"
+    has "the zone's file" "$(file -L /etc/localtime)" "timezone data"
+    same "the local time" "$(date -d @0 '+%F %T %z')" "$(TZ=":$zone" date -d @0 '+%F %T %z')"
 }
 
 # OpenSSL's version and a SHA-256 digest, the number of certificates in
