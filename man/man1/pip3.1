@@ -9,7 +9,7 @@
 .Nm
 .Ar command
 .Op Ar options ...
-.Nm python3
+.Nm python3.14
 .Fl m Cm pip
 .Ar command
 .Op Ar options ...
@@ -20,7 +20,7 @@ The Python port installs the pip wheel bundled with its pinned source,
 using
 .Cm ensurepip
 without a network connection.
-.Ql python3 -m pip
+.Ql python3.14 -m pip
 runs pip with that interpreter.
 .Ql pip3 help
 lists its commands, and
@@ -36,7 +36,7 @@ An ordinary user can install with
 under
 .Pa ~/.local ,
 or use
-.Ql python3 -m venv DIR
+.Ql python3.14 -m venv DIR
 and
 .Ql DIR/bin/python -m pip .
 The root has no externally managed environment marker.
@@ -47,17 +47,17 @@ or kernel interfaces.
 .Sh EXAMPLES
 Install a local wheel without consulting a package index:
 .Bd -literal -offset indent
-$ python3 -m pip install --no-index ./example-1.0-py3-none-any.whl
+$ python3.14 -m pip install --no-index ./example-1.0-py3-none-any.whl
 .Ed
 .Pp
 Show the installed packages:
 .Bd -literal -offset indent
-$ python3 -m pip list
+$ python3.14 -m pip list
 .Ed
 .Pp
 Remove a package:
 .Bd -literal -offset indent
-$ python3 -m pip uninstall example
+$ python3.14 -m pip uninstall example
 .Ed
 .Sh SEE ALSO
-.Xr python3 1
+.Xr python3.14 1
