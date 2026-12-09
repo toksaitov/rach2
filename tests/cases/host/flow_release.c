@@ -591,10 +591,43 @@ static int install_mock(const char *command)
     append(ev("RELEASE_TEST_CALLS"), line);
     return 1;
 }
+/**
+ * Answer the machine's commands of the commit step: bootctl commit and
+ * fallback, then the words of the root's lines, for which boot_words reads
+ * this computer's station address from the ARP table and bootwords.sh
+ * rewrites the menu. Return -1 for any other command.
+ */
+static int commit_mock(const char *command)
+{
+    char line[20000];
+    if (!strcmp(command, "bootctl commit")) {
+        append(ev("RELEASE_TEST_CALLS"), "machine write bootctl commit\n");
+        puts("bootctl: committed: candidate");
+        return 0;
+    }
+    if (!strcmp(command, "bootctl fallback")) {
+        append(ev("RELEASE_TEST_CALLS"), "machine write bootctl fallback\n");
+        puts(
+            "bootctl: fallback: 16777216 bytes written from the committed candidate and read back");
+        return 0;
+    }
+    if (!strncmp(command, "awk '$1 == \"", 12) && strstr(command, " /proc/net/arp")) {
+        append(ev("RELEASE_TEST_CALLS"), "machine read\n");
+        puts("02:00:00:00:00:01");
+        return 0;
+    }
+    if (!strncmp(command, "sh -s /dev/disk", 15)) {
+        snprintf(line, sizeof(line), "machine write bootwords %s\n", command + 6);
+        append(ev("RELEASE_TEST_CALLS"), line);
+        return 0;
+    }
+    return -1;
+}
 static int ssh_mock(int argc, char **argv)
 {
     const char *host = argc > 2 ? argv[argc - 2] : "", *command = argc > 1 ? argv[argc - 1] : "";
     char line[20000];
+    int status;
     if (!strcmp(host, "testing"))
         return testing_mock(command);
     if (!strncmp(command, "cat /sys/class/net/eth0/address;",
@@ -663,17 +696,6 @@ static int ssh_mock(int argc, char **argv)
         puts("bootctl: next_entry: empty");
         return 0;
     }
-    if (!strcmp(command, "bootctl commit")) {
-        append(ev("RELEASE_TEST_CALLS"), "machine write bootctl commit\n");
-        puts("bootctl: committed: candidate");
-        return 0;
-    }
-    if (!strcmp(command, "bootctl fallback")) {
-        append(ev("RELEASE_TEST_CALLS"), "machine write bootctl fallback\n");
-        puts(
-            "bootctl: fallback: 16777216 bytes written from the committed candidate and read back");
-        return 0;
-    }
     if (!strcmp(command, "cat /etc/rach2/release 2> /dev/null; echo answered")) {
         char *s = fx_read(rp(".release"));
         append(ev("RELEASE_TEST_CALLS"), "machine read\n");
@@ -685,6 +707,8 @@ static int ssh_mock(int argc, char **argv)
     if (!strncmp(command, "{ mkdir -p /etc/rach2 && cat > /etc/rach2/release.new &&",
                  strlen("{ mkdir -p /etc/rach2 && cat > /etc/rach2/release.new &&")))
         return release_write();
+    if ((status = commit_mock(command)) >= 0)
+        return status;
     if (*ev("RELEASE_TEST_SLOTS"))
         return install_mock(command);
     snprintf(line, sizeof(line), "machine write %s\n", command);
@@ -947,6 +971,10 @@ static int setup(struct release *r, struct fixture *f)
         return 0;
     snprintf(path, sizeof(path), "%s/tools/ci/site.sh", r->tree);
     if (!fx_copy(flow_source(f, "tools/ci/site.sh"), path))
+        return 0;
+    /* install and commit feed bootwords.sh to the machine's shell. */
+    snprintf(path, sizeof(path), "%s/tools/flow/bootwords.sh", r->tree);
+    if (!fx_copy(flow_source(f, "tools/flow/bootwords.sh"), path))
         return 0;
     /* windows_clean feeds the tree's winclean.sh to Windows' shell, after
      * the lines of winjob.sh, which hold winjob.c; the claims feed claim.pl
@@ -1405,8 +1433,9 @@ static int machine_record_rows(struct release *r)
     "192.168.0.106/24\nlenovo interface eth0\nlenovo gateway 192.168.0.1\nlenovo far "      \
     "1.1.1.1\nlenovo empty 192.168.0.250\nlenovo silent 192.168.0.252\n"                    \
     "lenovo boot ramoops.mem_size=0x100000\nlenovo netconsole 6666\n"
-#define TRIAL_BOOT \
-    "root=/dev/disk0p3 rach2.slot=candidate rach2.console=term ramoops.mem_size=0x100000"
+#define TRIAL_BOOT                                                                         \
+    "root=/dev/disk0p3 rach2.slot=candidate rach2.console=term ramoops.mem_size=0x100000 " \
+    "rach2.desktop=console"
 #define NETCONSOLE " netconsole=6665@192.168.0.106/,6666@192.168.0.100/02:00:00:00:00:01"
 #define MAC_FAILED "milestone7-111111111111-mac-1029-000000"
 
@@ -1633,7 +1662,7 @@ static int build_rows(struct release *r)
     ok = check(r,
                f->status == 75 && !fx_has(record(r), "build done ") && called(r, expected) &&
                    called(r, "^ +sh ports/doom/fetch_wad.sh && "
-                             "ARCH=x86_64 make machine GNU_AGENTS=all && ") &&
+                             "ARCH=x86_64 make machine GNU_AGENTS=all GNU_APPS=all && ") &&
                    !called(r, "make clean"),
                "machine build takes the host's WAD and builds incrementally, with no make "
                "clean");
@@ -1775,21 +1804,32 @@ static int slots_rows(struct release *r)
         ok;
     return ok;
 }
+/**
+ * Acceptance resumes a record whose native cases passed, so that the commit,
+ * which gives the root's lines their words again without
+ * rach2.desktop=console, has the Lenovo's settings.
+ */
 static int acceptance_rows(struct release *r)
 {
     struct fixture *f = r->f;
     int ok = 1;
-    char *line;
+    char *line, native[6000];
+    snprintf(native, sizeof(native), "%slenovo done %s run l\n", r->tried, T);
     run(r,
-        &(struct release_row){.record = r->tried, .git = "yes", .writes = "yes", .accept = "pass"});
+        &(struct release_row){
+            .record = native, .git = "yes", .writes = "yes", .accept = "pass", .machines = LENOVO});
     ok =
         check(r,
               !f->status && archived(r, "7-11111111-") &&
                   before(r, "accept 192.168.0.106\n", "machine write bootctl commit\n") &&
                   before(r, "machine write bootctl commit\n", "machine write bootctl fallback\n") &&
-                  before(r, "machine write bootctl fallback\n", "machine write release\n") &&
+                  before(r, "machine write bootctl fallback\n", "machine write bootwords ") &&
+                  called(r, "^machine write bootwords /dev/disk0p1 'ramoops.mem_size=0x100000 "
+                            "netconsole=6665@192.168.0.106/,6666@192.168.0.100/"
+                            "02:00:00:00:00:01'$") &&
+                  before(r, "machine write bootwords ", "machine write release\n") &&
                   before(r, "machine write release\n", " push origin ") &&
-                  count(flow_path(f, "calls"), "^(accept|machine write)") == 4 &&
+                  count(flow_path(f, "calls"), "^(accept|machine write)") == 5 &&
                   count(r->retired, "^accept done .* metal-accept: PASS$") == 1 &&
                   count(r->retired, "^commit done .* committed and copied to the fallback "
                                     "slot$") == 1 &&

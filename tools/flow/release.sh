@@ -1172,19 +1172,20 @@ install()
 # UDP port 6665 to this computer's port of `lenovo netconsole`, with the
 # station address that the machine's /proc/net/arp holds for this computer,
 # since most of the broadcast datagrams that a netconsole sends without one
-# never arrive. Fail the install when either address cannot be read.
+# never arrive. Fail the step under way, install or commit, when either
+# address cannot be read.
 boot_words()
 {
     bpeer=$(peer_address)
     case $bpeer in
-        *[!0-9.]* | '') fail install "this computer has no IPv4 address on the way to $address: ${bpeer:-none}" ;;
+        *[!0-9.]* | '') fail "$step" "this computer has no IPv4 address on the way to $address: ${bpeer:-none}" ;;
     esac
     bstation=$(lenovo "awk '\$1 == \"$bpeer\" { print \$4 }' /proc/net/arp") ||
         later "the machine does not answer"
     case $bstation in
-        00:00:00:00:00:00) fail install "the machine's /proc/net/arp has no complete entry for $bpeer" ;;
+        00:00:00:00:00:00) fail "$step" "the machine's /proc/net/arp has no complete entry for $bpeer" ;;
         [0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]) ;;
-        *) fail install "the machine's /proc/net/arp has no station address for $bpeer: ${bstation:-none}" ;;
+        *) fail "$step" "the machine's /proc/net/arp has no station address for $bpeer: ${bstation:-none}" ;;
     esac
     bwords="$(setting lenovo boot | tr '\n' ' ')$(netconsole_word)$bpeer/$bstation"
 }
