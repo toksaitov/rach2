@@ -124,7 +124,15 @@ An existing game tree is refused; use
 .Cm verify
 to check it again.
 .Pp
+.Cm verify
+and
 .Cm run
+refuse at once while
+.Pa /data/crysis/game
+is absent.
+.Pp
+.Cm run
+.Op Fl -dialog
 .Op Fl -umu
 .Op Fl -32
 .Op Fl -prefix Ar dir
@@ -153,6 +161,15 @@ under WoW64.
 chooses another compatibility directory under
 .Pa /data ,
 which the launcher makes on its first use, as a new player's would be.
+.Fl -dialog ,
+which the desktop menu's Crysis entry passes, also shows each error that
+stops the script before the game starts in a dialog window, when
+.Ev WAYLAND_DISPLAY
+or
+.Ev DISPLAY
+is set; with no copy installed, the dialog says so and names
+.Pa /data/crysis/game ,
+where the copy goes.
 Additional arguments follow these settings.
 The game's
 .Fl userpath

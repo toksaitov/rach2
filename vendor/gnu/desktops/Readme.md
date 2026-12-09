@@ -18,7 +18,7 @@ A desktop is a directory `NAME/`, its name of lowercase letters, digits and hyph
 
 No file may be in two desktops' trees, or in a tree and the root before it. The root has `/usr/share/rach2/desktops/NAME` for each desktop, one line naming its session entry.
 
-[`common.list`](common.list) names what every desktop shares: PipeWire, WirePlumber and the desktop portal, which the session services start; Python's GObject bindings and the introspection data of GLib and GStreamer; GStreamer's PipeWire elements; the V4L2 tools; mpv, the video player, whose desktop entry is the only one in the root that claims the video and sound types, so that the file manager plays such a file in it with no question; and the headers and link libraries the ScreenCast consumer and its test client build against in the root ([`tests/graphics/screencast/`](../../../tests/graphics/screencast)).
+[`common.list`](common.list) names what every desktop shares: PipeWire, WirePlumber and the desktop portal, which the session services start; Python's GObject bindings and the introspection data of GLib, GStreamer and GTK 3, by which `crysis.sh` shows its errors to the menu ([`../games/Readme.md`](../games/Readme.md)); GStreamer's PipeWire elements; the V4L2 tools; mpv, the video player, whose desktop entry is the only one in the root that claims the video and sound types, so that the file manager plays such a file in it with no question; and the headers and link libraries the ScreenCast consumer and its test client build against in the root ([`tests/graphics/screencast/`](../../../tests/graphics/screencast)).
 
 ## Design
 
