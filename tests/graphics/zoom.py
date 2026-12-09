@@ -30,6 +30,7 @@ from pathlib import Path
 import re
 import select
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -176,11 +177,11 @@ def session_start():
 
 def session_stop():
     """End the session through the supervisor and wait until it has ended
-    and no process of Zoom's is left. The agents the session started as
-    daemons, ssh-agent and gpg-agent, outlive it, as on Linux."""
+    and no process of Zoom's is left in it. The agents the session started
+    as daemons, ssh-agent and gpg-agent, outlive it, as on Linux."""
     desktopctl("stop")
-    while current().get("session") != "none" or any(exe.startswith(OPT) for _, _, exe, _ in
-                                                     processes()):
+    while current().get("session") != "none" or any(uid == UID and exe.startswith(OPT)
+                                                     for _, uid, exe, _ in processes()):
         pause(0.2)
 
 
@@ -233,14 +234,31 @@ def as_user(argv, env, raw=False):
     return done.stdout if raw else done.stdout.decode(errors="replace")
 
 
-def spawn(argv, env):
+def spawn(argv, env, stdin=subprocess.DEVNULL):
     """Start `argv` as the desktop user with the session's environment
-    `env`, its output discarded, so that nothing it leaves running holds a
-    pipe of the probe's; give the process."""
+    `env` and the input `stdin`, its output discarded, so that nothing it
+    leaves running holds a pipe of the probe's; give the process."""
     return subprocess.Popen(argv, env=env, user=UID, group=UID,
                             extra_groups=os.getgrouplist(USER, UID), cwd=str(HOME),
-                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stdin=stdin, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL)
+
+
+def evidence(name, data):
+    """Write `data` as OUT/`name`, for the case's evidence, readable by the
+    probe's user alone in a directory that only that user reaches, since a
+    capture can hold the camera's picture of the room. OUT is made when it
+    is missing and refused unless it is a directory of the probe's user."""
+    OUT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    found = os.lstat(OUT)
+    if not stat.S_ISDIR(found.st_mode) or found.st_uid != os.geteuid():
+        raise Failed("%s is not a directory of uid %d" % (OUT, os.geteuid()))
+    os.chmod(OUT, 0o700)
+    fd = os.open(OUT / name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        os.fchmod(fd, 0o600)
+        f.write(data)
+    return OUT / name
 
 
 # ---------------------------------------------------------------------------
@@ -505,16 +523,16 @@ class Image:
         return tuple(self.rgb[at:at + 3])
 
     def save(self, name):
-        """Write the image as OUT/NAME.png, for the case's evidence."""
+        """Write the image as OUT/NAME.png, for the case's evidence, as
+        evidence() writes it."""
         def chunk(kind, data):
             return struct.pack(">I", len(data)) + kind + data + \
                 struct.pack(">I", zlib.crc32(kind + data))
         raw = b"".join(b"\0" + self.row(y) for y in range(self.height))
-        OUT.mkdir(parents=True, exist_ok=True)
-        (OUT / (name + ".png")).write_bytes(
-            b"\x89PNG\r\n\x1a\n" +
-            chunk(b"IHDR", struct.pack(">IIBBBBB", self.width, self.height, 8, 2, 0, 0, 0)) +
-            chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+        evidence(name + ".png",
+                 b"\x89PNG\r\n\x1a\n" +
+                 chunk(b"IHDR", struct.pack(">IIBBBBB", self.width, self.height, 8, 2, 0, 0, 0)) +
+                 chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
 
     def differing(self, other, box):
         """Give how many pixels of the rectangle `box` (left, top, right,
@@ -609,9 +627,12 @@ class Zoom:
         self.seen = {}
 
     def scan(self):
-        """Record the processes whose program is Zoom's, and give those that
-        run now as {pid: executable path}."""
-        now = {pid: exe for pid, uid, exe, _ in processes() if exe.startswith(OPT)}
+        """Record the processes whose program is Zoom's and that run as the
+        desktop user, all of them of the session the case started, and give
+        those that run now as {pid: executable path}. A Zoom of another
+        account is none of the case's."""
+        now = {pid: exe for pid, uid, exe, _ in processes()
+               if uid == UID and exe.startswith(OPT)}
         self.seen.update(now)
         return now
 
@@ -977,10 +998,7 @@ def voice():
         envelope = math.sin(math.pi * syllable / 0.25) if syllable < 0.25 else 0.0
         value = int(peak * envelope * sum(math.sin(k * phase) / k for k in range(1, 12)))
         data += struct.pack("<hh", value, value)
-    OUT.mkdir(parents=True, exist_ok=True)
-    path = OUT / "voice.raw"
-    path.write_bytes(bytes(data))
-    return path
+    return evidence("voice.raw", bytes(data))
 
 
 def peaks(data, window):
@@ -1285,8 +1303,10 @@ class Meeting(Case):
             raise Failed("Zoom has no recording stream in PulseAudio")
         width = asked.bar[2] - asked.bar[1] + 1
         quiet = asked.filled(asked.image)
-        player = spawn(["pacat", "--rate=48000", "--channels=2", "--format=s16le",
-                        "--client-name=zoom-probe", str(path)], self.env)
+        # OUT is the probe's alone, so pacat plays the voice from its input.
+        with open(path, "rb") as played:
+            player = spawn(["pacat", "--rate=48000", "--channels=2", "--format=s16le",
+                            "--client-name=zoom-probe"], self.env, stdin=played)
         most = 0
         while player.poll() is None:
             shown = self.desk.capture()

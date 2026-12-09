@@ -44,30 +44,38 @@
 # Zoom at once and so leaves the meeting; during the self-view it saves
 # participants-selfview.png there and does not wait, so that the camera is
 # on no longer than the test needs. The directory goes on every exit.
-# Whatever a row waits for, every process of Zoom's is ended 300 s after the
-# join, which leaves the meeting. The limit only ends a stuck run: Linux's
-# run took 40 s from join to leave.
+# Whatever a row waits for, every process of Zoom's in the case's session is
+# ended 300 s after the join, which leaves the meeting. The limit only ends a
+# stuck run: Linux's run took 40 s from join to leave.
 #
 # The meeting is silent, as Linux's was: the script loads into the session's
 # PulseAudio a null sink, `probe`, and its monitor remapped as the source
 # `probe_mic`, makes them the defaults, so that Zoom's ringtone, its replay
 # and the probe's voice go into the sink and reach Zoom as its microphone,
 # and puts back the defaults and unloads both on every exit. The camera is
-# live in both checks and sees the room, so the captures that can hold its
-# picture are deleted on every exit, every capture of the meeting's and the
-# preview's of start's; a step that runs either case is announced ten
-# minutes before, as the machine skill says. The script saves the desktop
-# user's ~/.config/zoomus.conf before Zoom starts and puts it back on every
-# exit, ends every process of /opt/zoom, removes what Zoom made in a home
-# that had none of it, ~/.zoom and ~/.cache/zoom, and leaves the session as
-# it found it. The probe prints `zoom: result: ROW: ...` for each row that
-# held and `zoom: failed: ROW: ...` for each that did not; the last line is
-# `zoom: result: CHECK: pass` or `fail: why`, and the status 0 on a pass.
+# live in both checks and sees the room, so the probe writes its captures
+# 0600 in `captures`, a directory of the workspace that only root reaches,
+# and the captures that can hold its picture are deleted on every exit,
+# every capture of the meeting's and the preview's of start's; a step that
+# runs either case is announced ten minutes before, as the machine skill
+# says. The case refuses to start while any process of /opt/zoom runs. It
+# saves the desktop user's ~/.config/zoomus.conf before Zoom starts and puts
+# it back on every exit, ends the processes of /opt/zoom that run as the
+# desktop user, every one of which its own session started, removes what
+# Zoom made in a home that had none of it, ~/.zoom and ~/.cache/zoom, and
+# leaves the session as it found it. Every file of the home it reads, writes
+# or removes as the desktop user, since that user controls the paths. The
+# probe prints `zoom: result: ROW: ...` for each row that held and `zoom:
+# failed: ROW: ...` for each that did not; the last line is `zoom: result:
+# CHECK: pass` or `fail: why`, and the status 0 on a pass.
 set -eu
 
 check=${1:-}
 tag=zoom
 conf_state='' made='' modules='' found_sink='' found_source=''
+# 1 once the case has found no Zoom running, so that every process of Zoom's
+# that runs as the desktop user is of its own session.
+owns=0
 # The participant check's directory, which only root reaches, and how long
 # the meeting waits there for an answer.
 held=/run/rach2-zoom hold=60
@@ -78,12 +86,19 @@ fail()
     exit 1
 }
 
-# zoom_pids: the pids of the processes whose program is under /opt/zoom.
+# zoom_pids [UID]: the pids of the processes whose program is under
+# /opt/zoom, of every user, or of the user UID alone.
 zoom_pids()
 {
     for exe in /proc/[0-9]*/exe; do
+        pid=${exe#/proc/}
+        pid=${pid%/exe}
         case $(readlink "$exe" 2> /dev/null) in
-            /opt/zoom/*) pid=${exe#/proc/}; echo "${pid%/exe}" ;;
+            /opt/zoom/*)
+                if [ -z "${1:-}" ] || [ "$(stat -c %u "/proc/$pid" 2> /dev/null)" = "$1" ]; then
+                    echo "$pid"
+                fi
+                ;;
         esac
     done
 }
@@ -104,42 +119,51 @@ probe_unload()
 # shellcheck disable=SC2329 # the exit trap runs it
 cleanup()
 {
-    # shellcheck disable=SC2046 # process ids
-    end_pids $(zoom_pids) || echo "zoom: cleanup: a process of /opt/zoom is left" >&2
+    if [ "$owns" = 1 ]; then
+        # shellcheck disable=SC2046 # process ids
+        end_pids $(zoom_pids "$uid") || echo "zoom: cleanup: a process of /opt/zoom is left" >&2
+    fi
     probe_unload
     session_restore || echo "zoom: session: not left as it was found" >&2
     case $check in
-        meeting) rm -f "$out"/*.png; rm -rf "$held" ;;
-        start) rm -f "$out"/preview-*.png ;;
+        meeting) rm -f "$captures"/*.png; rm -rf "$held" ;;
+        start) rm -f "$captures"/preview-*.png ;;
     esac
     case $conf_state in
-        kept) cp -p "$here/zoomus.found" "$conf" ;;
-        absent) rm -f "$conf" ;;
-    esac
+        kept) as_desk cp -p "$found/zoomus.conf" "$conf" ;;
+        absent) as_desk rm -f "$conf" ;;
+        *) true ;;
+    esac || echo "zoom: cleanup: $conf not put back" >&2
     for path in $made; do
-        rm -rf "$path"
+        as_desk rm -rf "$path" || echo "zoom: cleanup: $path not removed" >&2
     done
 }
 
 # shellcheck source=tests/native/xfce.sh
 . ./xfce.sh
+# The probe's captures, and the desktop user's settings file as found.
+captures=$here/captures found=$here/found
 trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
 # keep_found: record the desktop user's settings file, so that cleanup puts
-# it back, and what of Zoom's the home lacks, so that cleanup removes it.
+# it back, and what of Zoom's the home lacks, so that cleanup removes it; the
+# copy is the user's, in a directory of the workspace that only the user
+# reaches.
 keep_found()
 {
     home=$(getent passwd "$desk" | cut -d : -f 6)
     [ -d "$home" ] || fail "no home of $desk"
     conf=$home/.config/zoomus.conf
     for path in "$home/.zoom" "$home/.cache/zoom"; do
-        [ -e "$path" ] || made="$made $path"
+        as_desk test -e "$path" || made="$made $path"
     done
-    if [ -e "$conf" ]; then
-        cp -p "$conf" "$here/zoomus.found"
+    rm -rf "$found"
+    install -d -o "$desk" -m 0700 "$found"
+    if as_desk test -e "$conf"; then
+        as_desk cp -p "$conf" "$found/zoomus.conf" || fail "$conf could not be kept"
         conf_state=kept
     else
         conf_state=absent
@@ -167,8 +191,7 @@ probe_load()
 }
 
 # The probe of the zoom suite, with the Lenovo's camera, the null sink's
-# monitor, and its evidence in the desktop user's directory of the
-# workspace.
+# monitor, and its evidence in `captures`.
 runner='
 import importlib.util
 import os
@@ -239,16 +262,16 @@ class Meeting(zoom.Meeting):
         raise zoom.Failed("no answer at the participant check in %d s" % hold)
 
     def limit(self):
-        """End every process of Zoom 300 s after the join, whatever a row
-        waits for, so that a stuck run does not keep the camera on."""
+        """End every process of Zoom in the session 300 s after the join,
+        whatever a row waits for, so that a stuck run does not keep the
+        camera on."""
         killed = []
-        for pid, _, exe, _ in zoom.processes():
-            if exe.startswith(zoom.OPT):
-                try:
-                    os.kill(pid, 9)
-                    killed.append(pid)
-                except OSError:
-                    pass
+        for pid in self.zoom.scan():
+            try:
+                os.kill(pid, 9)
+                killed.append(pid)
+            except OSError:
+                pass
         zoom.say("zoom: limit: 300 s after the join, at %s, Zoom ended: pids %s" %
                  (time.strftime("%H:%M:%S"), killed))
 
@@ -279,6 +302,9 @@ done
 [ -x /opt/zoom/zoom ] || fail "no /opt/zoom/zoom: the root was built without the apps layer"
 echo "zoom: version: $(cat /opt/zoom/version.txt 2> /dev/null)"
 [ -z "$(zoom_pids)" ] || fail "a process of /opt/zoom runs before the case"
+owns=1
+rm -rf "$captures"
+mkdir -m 0700 "$captures"
 keep_found
 xfce_start || fail "the Xfce session did not start"
 wait_for pulse_up || fail "PulseAudio does not answer"
@@ -288,7 +314,7 @@ if [ "$check" = meeting ]; then
     probe_load
 fi
 status=0
-python3 -B -c "$runner" "$check" "$out" "$held" "$hold" > zoom.out 2>&1 || status=$?
+python3 -B -c "$runner" "$check" "$captures" "$held" "$hold" > zoom.out 2>&1 || status=$?
 cat zoom.out
 failed=$(sed -n 's/^zoom: failed: //p' zoom.out | head -n 1)
 [ -z "$failed" ] || fail "$failed"

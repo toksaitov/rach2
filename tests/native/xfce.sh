@@ -31,6 +31,9 @@
 #   as_session_to LOG
 #                    as_session, its output in the file LOG, which the user
 #                    opens
+#   as_desk          run a command as the desktop user, by BusyBox's su,
+#                    with or without a session: for a file that user
+#                    controls, which root must neither read nor write
 #   in_session LOG   start a command so, in the background, its output in
 #                    the file LOG, which the user opens; $started is then its
 #                    pid, the command's own and not a subshell's, so that
@@ -218,6 +221,8 @@ as_session_to()
     shift
     as_session sh -c 'log=$1; shift; exec "$@" > "$log" 2>&1' sh "$log" "$@"
 }
+# shellcheck disable=SC2016 # the user's shell expands it
+as_desk() { su -s /bin/sh "$desk" -c 'exec "$@"' sh "$@"; }
 
 in_session()
 {
