@@ -50,6 +50,7 @@ user_pref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);
 user_pref("termsofuse.bypassNotification", true);
 user_pref("browser.sessionstore.resume_from_crash", false);
 user_pref("toolkit.startup.max_resumed_crashes", -1);
+user_pref("browser.startup.couldRestoreSession.count", -1);
 EOF
 mv -f "$profile/user.js.tmp" "$profile/user.js"
 exec firefox-esr --profile "$profile"

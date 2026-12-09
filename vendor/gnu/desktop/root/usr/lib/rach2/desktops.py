@@ -275,7 +275,7 @@ def display_name(name):
 
 def kiosk_value(section, key):
     """Return the first `key=` line's value in the first [`section`] of
-    KIOSK_CONFIG, trimmed, as Weston reads it, or "" when there is none."""
+    KIOSK_CONFIG, trimmed as Weston trims it, or "" when there is none."""
     try:
         with open(KIOSK_CONFIG, encoding="utf-8", errors="replace") as f:
             lines = f.read().splitlines()
