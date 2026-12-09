@@ -71,7 +71,7 @@
           "step_id": "menu",
           "stage": "execute",
           "machine": "obs",
-          "does": "once the probe sees the screen settle through wlr-screencopy, open the Whisker menu by Super through QMP, and once it sees the menu show, type OBS Studio and press Return, and wait for OBS's toplevel"
+          "does": "once the probe sees the screen settle through wlr-screencopy with the desktop's backdrop drawn in its corner, open the Whisker menu by Super through QMP, and once it sees the menu show, type OBS Studio and press Return, and wait for OBS's toplevel"
         },
         {
           "step_id": "setup",
@@ -340,7 +340,7 @@
           "step_id": "menu",
           "stage": "execute",
           "machine": "obs",
-          "does": "once the probe sees the screen settle through wlr-screencopy, open Sway's launcher by Super+D through QMP, and once it sees the launcher show, type OBS Studio and press Return, and wait for OBS's toplevel"
+          "does": "once the probe sees the screen settle through wlr-screencopy with the wallpaper drawn in its corner, open Sway's launcher by Super+D through QMP, and once it sees the launcher show, type OBS Studio and press Return, and wait for OBS's toplevel"
         },
         {
           "step_id": "setup",

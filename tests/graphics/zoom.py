@@ -765,16 +765,28 @@ class Start(Case):
                 return now
             last = now
 
+    def drawn(self):
+        """Give the screen once the desktop is drawn: settled, with
+        xfdesktop's backdrop in the screen's bottom-right corner, which no
+        panel or icon covers. Until xfdesktop draws it, the corner is black,
+        as labwc leaves what no client covers; a slow guest draws the
+        backdrop seconds after the panel, so the screen settles before it,
+        and its arrival is as large a change as the menu."""
+        while True:
+            now = self.settled()
+            if now.pixel(now.width - 1, now.height - 1) != (0, 0, 0):
+                return now
+
     def launch(self):
         """Open the session's menu with its key, type Zoom's name and press
         Enter, and wait for Zoom's toplevel."""
         device = keyboard()
         self.log_mark = len(kernel_log())
         # A session that serves may still be drawing its desktop, and its
-        # panel takes the menu's key only once it is up: begin from a
-        # settled screen, and press the key again when no menu-sized change
+        # panel takes the menu's key only once it is up: begin from the
+        # drawn desktop, and press the key again when no menu-sized change
         # follows within ten settled captures.
-        self.before = self.settled()
+        self.before = self.drawn()
         self.before.save("desktop")
         shown = None
         while shown is None:

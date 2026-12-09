@@ -59,7 +59,7 @@
           "step_id": "window",
           "stage": "execute",
           "machine": "zoom",
-          "does": "open the Whisker menu by its key, type Zoom's name and press Enter, and wait for Zoom's toplevel"
+          "does": "once the desktop is drawn, its backdrop in the screen's corner, open the Whisker menu by its key, type Zoom's name and press Enter, and wait for Zoom's toplevel"
         },
         {
           "step_id": "pulse",
@@ -260,13 +260,13 @@
       "timing": [
         {
           "kind": "injected_delay",
-          "where": "tests/graphics/zoom.py:852",
+          "where": "tests/graphics/zoom.py:864",
           "assumes": "Zoom is left alone for five minutes after its window maps, as the stimulus; the probe judges only that Zoom's client and window are still there and that the click then opens its settings, never elapsed time",
           "uncertainty_us": null
         },
         {
           "kind": "injected_delay",
-          "where": "tests/graphics/zoom.py:905",
+          "where": "tests/graphics/zoom.py:917",
           "assumes": "the camera's preview shows a new frame within a second; the probe judges that each two of three captures a second apart differ, never elapsed time",
           "uncertainty_us": null
         }
@@ -519,7 +519,7 @@
       "timing": [
         {
           "kind": "injected_delay",
-          "where": "tests/graphics/zoom.py:1314",
+          "where": "tests/graphics/zoom.py:1326",
           "assumes": "the self-view shows a new frame within a second; the probe judges that each two of three captures a second apart differ, never elapsed time",
           "uncertainty_us": null
         }

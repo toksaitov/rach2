@@ -76,7 +76,12 @@ APP_IDS = ("com.obsproject.Studio", "obs")
 # same before the screen counts as settled. Two captures are the same when at
 # most SAME_ROWS rows differ, as a panel's clock does, which Sway's bar
 # redraws every second; the menu has shown when more than MENU_ROWS rows
-# differ from the settled screen.
+# differ from the settled screen. The screen the menu's key waits for also
+# shows the desktop's background, xfdesktop's backdrop or swaybg's wallpaper,
+# in its bottom-right corner, which no panel or icon covers: until a slow
+# guest has drawn it, the corner is black, as the compositor leaves what no
+# client covers, and its arrival changes more than MENU_ROWS rows, as the
+# menu does.
 SETTLE_CAPTURES = 3
 SAME_ROWS = 32
 MENU_ROWS = 64
@@ -432,9 +437,12 @@ def output_size(socket_name):
 
 def screen_rows(socket_name):
     """Capture the session's first output through wlr-screencopy into shared
-    memory and give a digest of each row of its pixels. QEMU's screendump has no surface
-    while virgl scans out a GL resource, so the menu's waits read the screen
-    here, as the compositor composes it."""
+    memory and give a digest of each row of its pixels, and whether the
+    bottom-right pixel is black. QEMU's screendump has no surface while
+    virgl scans out a GL resource, so the menu's waits read the screen here,
+    as the compositor composes it. The output's formats have 32 bits a
+    pixel, the alpha or padding in the top byte, so black has the other
+    three bytes zero."""
     wl = Wayland(str(RUNTIME / socket_name))
     try:
         shm = wl.bind("wl_shm", 1)
@@ -476,8 +484,10 @@ def screen_rows(socket_name):
                     raise Failed("the compositor failed to copy the output")
                 wl.dispatch()
             with mmap.mmap(fd, size, prot=mmap.PROT_READ) as pixels:
-                return [hashlib.blake2b(pixels[y * stride:(y + 1) * stride], digest_size=8).digest()
-                        for y in range(height)]
+                corner = (height - 1) * stride + (width - 1) * 4
+                return ([hashlib.blake2b(pixels[y * stride:(y + 1) * stride],
+                                         digest_size=8).digest() for y in range(height)],
+                        pixels[corner:corner + 3] == b"\0\0\0")
         finally:
             os.close(fd)
     finally:
@@ -893,13 +903,15 @@ class Run:
         app_id, title = toplevel(self.state["wayland"], self.obs)
         return "OBS pid %d, toplevel %s \"%s\"" % (self.obs, app_id, title)
 
-    def settle(self):
+    def settle(self, drawn=False):
         """Capture the output until SETTLE_CAPTURES captures in a row, each
-        half a second after the last, are the same, and give the last."""
-        settled, same = None, 0
-        while same < SETTLE_CAPTURES - 1:
+        half a second after the last, are the same, and give the last; when
+        `drawn`, until the last also shows the desktop's background in its
+        bottom-right corner."""
+        settled, same, black = None, 0, True
+        while same < SETTLE_CAPTURES - 1 or (drawn and black):
             pause(0.5)
-            rows = screen_rows(self.state["wayland"])
+            rows, black = screen_rows(self.state["wayland"])
             same = same + 1 if settled is not None and differ(rows, settled) <= SAME_ROWS else 0
             settled = rows
         return settled
@@ -907,15 +919,17 @@ class Run:
     def row_menu(self):
         """Have the scenario start OBS from the session's menu, wait for its
         window and name the processes that started it. The scenario presses
-        the menu's key once the screen has settled, since a desktop still
-        drawing its panel would take the key for nothing, and types OBS's
-        name once the screen has changed from what settled and settled
-        again, the menu drawn whole with its search field. While OBS has not
-        started, each new process of the desktop user's is reported."""
+        the menu's key once the screen has settled with the desktop drawn,
+        since a desktop still drawing its panel would take the key for
+        nothing and one still drawing its background would change as much
+        as the menu does, and types OBS's name once the screen has changed
+        from what settled and settled again, the menu drawn whole with its
+        search field. While OBS has not started, each new process of the
+        desktop user's is reported."""
         before = {p["pid"] for p in procs()}
-        settled = self.settle()
+        settled = self.settle(drawn=True)
         say("obs: ready: menu")
-        while differ(screen_rows(self.state["wayland"]), settled) <= MENU_ROWS:
+        while differ(screen_rows(self.state["wayland"])[0], settled) <= MENU_ROWS:
             pause(0.2)
         self.settle()
         say("obs: ready: type")
