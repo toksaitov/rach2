@@ -4,3 +4,6 @@
 # depend on, libobs0t64 and Qt 6 the largest part.
 obs-studio=30.2.3+dfsg-3 amd64
 obs-plugins=30.2.3+dfsg-3 amd64
+# Qt's SVG image format and icon engine, which libqt6gui6 only recommends:
+# OBS's themes draw their checkboxes and icons from SVG images.
+qt6-svg-plugins=6.8.2-3 amd64
