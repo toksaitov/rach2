@@ -254,10 +254,10 @@ struct class_endpoint {
 
 /** A change of alternate setting in progress on a function. */
 struct class_job {
-    int step;    /* one of the SJ_ values, 0 for none */
+    int step;    /* one of the SJ_ values, 0 when the pump has no work */
     int iface;   /* the interface's index in the function */
     int setting; /* the index of the setting asked for */
-    int done;    /* `result` is final */
+    int done;    /* `result` is final and still belongs to the caller */
     int result;
     int error;                     /* SET_INTERFACE's, while the old setting is put back */
     uint32_t deadline;             /* the step's, in `core_ms` */
@@ -1846,8 +1846,8 @@ static int fn_attach_all(struct usb_device_state *d)
     return attached;
 }
 
-/** End the change of setting on `fs` with `result`, letting its sleeper
- * wake. */
+/** End the change of setting on `fs` with `result` and wake its caller,
+ * which still owns the job slot. */
 static void job_end(struct class_fn *fs, int result)
 {
     if (fs->job.request) {
@@ -2611,7 +2611,7 @@ int usb_core_set_interface_wait(struct usb_function *function, int interface, in
         kirq_restore(flags);
         return -ENODEV;
     }
-    if (fs->job.step != 0) {
+    if (fs->job.step != 0 || fs->job.done) {
         kirq_restore(flags);
         return -EBUSY;
     }
@@ -2631,6 +2631,7 @@ int usb_core_set_interface_wait(struct usb_function *function, int interface, in
                                              fi->setting[s].endpoint[i].direction);
         }
     }
+    fs->job.done = 0;
     cfg->refs--;
     kirq_restore(flags);
     return result;

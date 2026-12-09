@@ -421,7 +421,8 @@ int usb_core_control_wait(struct usb_function *function, const uint8_t *setup, u
  * each of its endpoints in descriptor order, and the interface's `current`
  * names it. Returns 0, or -EINVAL for an interface or setting the function
  * does not have, -ENOSPC when the controller refused the bandwidth or its
- * resources, -ENODEV when the function is gone, or the errors of
+ * resources, -EBUSY while another caller owns the function's setting job,
+ * -ENODEV when the function is gone, or the errors of
  * `usb_core_control_wait` from SET_INTERFACE.
  */
 int usb_core_set_interface_wait(struct usb_function *function, int interface, int alternate,
