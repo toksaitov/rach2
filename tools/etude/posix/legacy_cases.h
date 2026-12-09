@@ -18,6 +18,15 @@
 /* The most local ports that the machine cases of one set are given. */
 #define LEGACY_PORTS 600u
 
+/* The most host locks one case takes, and the longest name of a lock's
+ * resource in the ledger, `lock:NAME`, with its terminating NUL. */
+#define LEGACY_LOCKS     4
+#define LEGACY_LOCK_NAME 64
+
+/* The amount of a lock's resource that a case taking it exclusively claims,
+ * which is also the resource's limit; a case taking it shared claims 1. */
+#define LEGACY_LOCK_WHOLE 1000000u
+
 /* One case of a manifest that runs on the run's architecture. Its texts
  * point into the manifest's document. */
 struct legacy_case {
@@ -62,6 +71,12 @@ struct legacy_case {
      * etude's tooling machine, its `tooling_memory_bytes`, or 0 when it has
      * none. */
     uint64_t tooling_bytes;
+    /* The host locks of its `resources`, each the name of its resource in
+     * the ledger, `lock:NAME`, and the amount it claims of it:
+     * LEGACY_LOCK_WHOLE when it takes the lock exclusively, 1 when shared. */
+    char locks[LEGACY_LOCKS][LEGACY_LOCK_NAME];
+    uint64_t lock_amounts[LEGACY_LOCKS];
+    size_t nlocks;
     struct jbuf workload, inventory, profile; /* the canonical documents */
 };
 

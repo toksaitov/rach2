@@ -144,17 +144,26 @@ struct command {
     char id[300];     /* the identity of its claim and its attempt */
     const char *name; /* the case's label, or "prepare" */
     enum state state;
-    struct etude_ledger_res res[3];
+    /* Its claim: the machine's resources it takes, then its host locks,
+     * `lock:NAME`, as legacy_case says. */
+    struct etude_ledger_res res[3 + LEGACY_LOCKS];
     size_t nres;
     int exclusive; /* nothing else of the run runs beside it */
     int alone;     /* its old host lock is taken alone */
     int ports;     /* its claim takes a port block, as a guest case's does */
     int claim;     /* its claim is in the ledger */
     /* A case of a processor class in a run inside a launcher claim also
-     * claims its processors in the site's shared ledger: 0 for no such
-     * claim, 1 while it is asked for, 2 once it is held. */
+     * claims its processors in the site's shared ledger, and a case with
+     * host locks its locks: 0 for no such claim, 1 while it is asked for, 2
+     * once it is held. */
     int site;
+    int site_cpu; /* that claim takes its processors */
     char site_id[300];
+    /* While it waits in the pool for a host lock that another member of the
+     * run holds: the lock's resource, or NULL, and that member. */
+    const char *lock_wait;
+    size_t lock_holder;
+    int lock_said; /* its wait for a lock has been printed */
     struct etude_bridge *bridge;
     uint64_t tried_us;                 /* when the old locks were last tried */
     char out[PATH_LEN], err[PATH_LEN]; /* complete stdout and stderr */
@@ -256,6 +265,11 @@ struct set {
     struct etude_supervisor *sup;
     struct etude_ledger_res cap[3];
     size_t ncap;
+    /* The limits a case's claim is admitted within: the machine's, then
+     * LEGACY_LOCK_WHOLE of each host lock a case of the run takes; from
+     * malloc. */
+    struct etude_ledger_res *limits;
+    size_t nlimits;
     struct etude_repeat_case *repeat_cases;
     struct etude_repeat_item *repeat_items;
     size_t repeat_count;
@@ -3520,6 +3534,64 @@ static int holds(const struct set *x, size_t i)
     return active(&x->mem[i].c) || x->jobs[i].ready;
 }
 
+/** Say whether `name` is the ledger's resource of a host lock. */
+static int is_lock(const char *name)
+{
+    return strncmp(name, "lock:", 5) == 0;
+}
+
+/** Say whether command `c` claims a host lock. */
+static int has_lock(const struct command *c)
+{
+    size_t i;
+
+    for (i = 0; i < c->nres; i++)
+        if (is_lock(c->res[i].name))
+            return 1;
+    return 0;
+}
+
+/**
+ * Give the host lock that command `a` claims and may not take beside
+ * command `b`, since one of them takes it exclusively, or NULL when none.
+ */
+static const char *lock_conflict(const struct command *a, const struct command *b)
+{
+    size_t i, j;
+
+    for (i = 0; i < a->nres; i++) {
+        if (!is_lock(a->res[i].name))
+            continue;
+        for (j = 0; j < b->nres; j++)
+            if (strcmp(a->res[i].name, b->res[j].name) == 0 &&
+                (a->res[i].amount == LEGACY_LOCK_WHOLE || b->res[j].amount == LEGACY_LOCK_WHOLE))
+                return a->res[i].name;
+    }
+    return NULL;
+}
+
+/**
+ * Say whether member `i` waits for a host lock that a member with a place
+ * in the pool holds, and note the lock and that member in its command. Such
+ * a member takes no place, memory or reservation of the pool while it
+ * waits, so that the members after it run in its place.
+ */
+static int lock_waits(const struct set *x, size_t i)
+{
+    struct command *c = &x->mem[i].c;
+    size_t j;
+
+    c->lock_wait = NULL;
+    if (!has_lock(c))
+        return 0;
+    for (j = 0; j < x->n; j++)
+        if (j != i && holds(x, j) && (c->lock_wait = lock_conflict(c, &x->mem[j].c)) != NULL) {
+            c->lock_holder = j;
+            return 1;
+        }
+    return 0;
+}
+
 /**
  * The time, on the clock of `posix_now_us`, at which member `i` is expected
  * to end: its start, or `now` when it has not started, plus its expected
@@ -3613,7 +3685,7 @@ static void mark_ready_at(struct set *x, uint64_t now)
         struct command *c = &x->mem[i].c;
         uint64_t amount = command_memory(c), span = x->mem[i].cost.elapsed_us;
 
-        if (c->state != QUEUED)
+        if (c->state != QUEUED || lock_waits(x, i))
             continue;
         if (budget && amount > budget)
             c->exclusive = 1;
@@ -3639,10 +3711,22 @@ static void mark_ready_at(struct set *x, uint64_t now)
     }
 }
 
-/** Mark the members that may be admitted now; see `mark_ready_at`. */
+/** Mark the members that may be admitted now, as `mark_ready_at` says, and
+ * print once the wait of each member that waits for a host lock. */
 static void mark_ready(struct set *x)
 {
+    size_t i;
+
     mark_ready_at(x, posix_now_us());
+    for (i = 0; i < x->n; i++) {
+        struct command *c = &x->mem[i].c;
+
+        if (c->state != QUEUED || c->lock_wait == NULL || c->lock_said)
+            continue;
+        c->lock_said = 1;
+        say(x, "run: %s: %s: waiting for %s, which %s holds", x->mem[i].m->suite, x->mem[i].label,
+            c->lock_wait, x->mem[c->lock_holder].label);
+    }
 }
 
 /** Collect into `out` the names of the members in state `s`. */
@@ -3902,9 +3986,10 @@ static uint64_t forecast(const struct member *m)
 }
 
 /**
- * Ask the site's ledger for the processors of member `m`, its claim of the
- * run's own ledger held, waiting in the site's ledger as any request does,
- * with its forecast.
+ * Ask the site's ledger for the claim of member `m` that site_claim_of
+ * names, its claim of the run's own ledger held: its processors, within
+ * the site's, and its host locks, each within LEGACY_LOCK_WHOLE, waiting in
+ * the site's ledger as any request does, with its forecast.
  *
  * @return 1 once they are held or the command needs none, 0 while the
  *         request waits, and -1 with the reason in its command when it is
@@ -3913,18 +3998,27 @@ static uint64_t forecast(const struct member *m)
 static int site_claim(struct set *x, struct member *m)
 {
     struct command *c = &m->c;
-    struct etude_ledger_res cpu = {"cpu_millis", 0}, cap = {"cpu_millis", x->o->site_cpu};
-    size_t i;
+    struct etude_ledger_res res[1 + LEGACY_LOCKS], cap[1 + LEGACY_LOCKS];
+    size_t i, n = 0, ncap = 1;
 
     if (x->site_l == NULL || c->site_id[0] == 0 || c->site == 2)
         return 1;
-    for (i = 0; i < c->nres; i++)
-        if (strcmp(c->res[i].name, "cpu_millis") == 0)
-            cpu.amount = c->res[i].amount;
-    if (cpu.amount == 0)
+    cap[0].name = "cpu_millis";
+    cap[0].amount = x->o->site_cpu;
+    for (i = 0; i < c->nres; i++) {
+        if (is_lock(c->res[i].name)) {
+            cap[ncap].name = c->res[i].name;
+            cap[ncap++].amount = LEGACY_LOCK_WHOLE;
+        } else if (!c->site_cpu || strcmp(c->res[i].name, "cpu_millis") != 0 ||
+                   c->res[i].amount == 0) {
+            continue;
+        }
+        res[n++] = c->res[i];
+    }
+    if (n == 0)
         return 1;
     c->site = 1;
-    if (etude_ledger_admit_for(x->site_l, c->site_id, x->o->account, &cpu, 1, &cap, 1, 1,
+    if (etude_ledger_admit_for(x->site_l, c->site_id, x->o->account, res, n, cap, ncap, 1,
                                forecast(m)) == 0) {
         c->site = 2;
         return 1;
@@ -3932,7 +4026,7 @@ static int site_claim(struct set *x, struct member *m)
     if (errno == EAGAIN)
         return 0;
     c->site = 0;
-    came_out(c, INCOMPLETE, 1, "the site's ledger did not admit its processors: %s",
+    came_out(c, INCOMPLETE, 1, "the site's ledger did not admit its processors or locks: %s",
              errno == ERANGE   ? "the site's limits cannot hold them"
              : errno == ENOSPC ? "they cannot fit beside claims only a person can release"
                                : strerror(errno));
@@ -3940,9 +4034,9 @@ static int site_claim(struct set *x, struct member *m)
 }
 
 /**
- * Take the site's processors for member `m` before its locks: say whether
- * they are held, and end the member when the site refuses them or it has
- * waited too long for them.
+ * Take the site's processors and host locks for member `m` before its old
+ * locks: say whether they are held, and end the member when the site
+ * refuses them or it has waited too long for them.
  */
 static int site_step(struct set *x, struct member *m)
 {
@@ -3955,7 +4049,7 @@ static int site_step(struct set *x, struct member *m)
         c->tried_us = posix_now_us();
         if (!waited_out(x, c) || signalled(x))
             return 0;
-        came_out(c, INCOMPLETE, 1, "it waited more than %u s for the site's processors",
+        came_out(c, INCOMPLETE, 1, "it waited more than %u s for the site's processors or locks",
                  x->o->wait);
     }
     not_run(x, c, INCOMPLETE, c->reason, 1);
@@ -4054,8 +4148,8 @@ static void drive(struct set *x)
         for (i = 0; x->o->stop_on_fail && !x->stopping && i < x->n; i++)
             stop_after_failure(x, &x->mem[i].c);
         mark_ready(x);
-        if (!x->stopping &&
-            etude_sched_admit(x->l, x->o->account, x->jobs, x->n, x->cap, x->ncap, NULL) != 0) {
+        if (!x->stopping && etude_sched_admit(x->l, x->o->account, x->jobs, x->n, x->limits,
+                                              x->nlimits, NULL) != 0) {
             x->failed = 1;
             say(x, "etude run: the machine's ledger failed: %s", strerror(errno));
             stop_all(x, "the machine's ledger failed", NULL);
@@ -4427,15 +4521,36 @@ static int case_cpu(const struct set *x, const struct member *m, uint64_t *amoun
 }
 
 /**
+ * Name the claim of case member `m` in the site's shared ledger, inside a
+ * launcher claim: one of its processors for a case of a processor class,
+ * unless a wrapper's claim holds the run's processors, and of its host
+ * locks, so that a lock excludes the cases of every run on the machine; no
+ * claim otherwise. Return 0, or -1 when the name does not fit.
+ */
+static int site_claim_of(struct set *x, struct member *m)
+{
+    struct command *c = &m->c;
+
+    if (x->site_l == NULL)
+        return 0;
+    c->site_cpu = !x->o->site_cpu_held &&
+                  json_text(json_member(m->k->json, "resources"), "cpu_class") != NULL;
+    if (!c->site_cpu && m->k->nlocks == 0)
+        return 0;
+    return fit(c->site_id, sizeof(c->site_id), "%s:%s", c->id, c->site_cpu ? "cpu" : "locks");
+}
+
+/**
  * Fill the command of case member `m` from its case, to run in its
- * workspace under the case's own bounds, with a claim of its resources held
- * within the ledger's limits. A host case's program takes the old host lock
- * shared and no port. A guest case's machine, whose memory is what its QEMU
- * profile reserves, takes a port block of the old runner's beside the host
- * lock, which it takes alone when it claims more than half the memory, so
- * that no old run of the machine shares its ports; its watchdog bounds the
- * stages the manifest bounds. A machine case's scenario is given its
- * invocation, and the bound of its cleanup stage beside the grace.
+ * workspace under the case's own bounds, with a claim of its resources and
+ * its host locks held within the ledger's limits. A host case's program
+ * takes the old host lock shared and no port. A guest case's machine, whose
+ * memory is what its QEMU profile reserves, takes a port block of the old
+ * runner's beside the host lock, which it takes alone when it claims more
+ * than half the memory, so that no old run of the machine shares its ports;
+ * its watchdog bounds the stages the manifest bounds. A machine case's
+ * scenario is given its invocation, and the bound of its cleanup stage
+ * beside the grace.
  */
 static int case_command(struct set *x, struct member *m)
 {
@@ -4449,10 +4564,7 @@ static int case_command(struct set *x, struct member *m)
     c->name = m->label;
     c->cwd = m->work;
     m->arch = k->arch;
-    if (case_cpu(x, m, &want[ETUDE_LEGACY_CPU]))
-        return -1;
-    if (x->site_l != NULL && json_text(json_member(k->json, "resources"), "cpu_class") != NULL &&
-        fit(c->site_id, sizeof(c->site_id), "%s:cpu", c->id) != 0)
+    if (case_cpu(x, m, &want[ETUDE_LEGACY_CPU]) || site_claim_of(x, m))
         return -1;
     want[ETUDE_LEGACY_MEMORY] = legacy_case_memory(k, x->o->prepared ? 0 : TOOLING_HOST);
     want[ETUDE_LEGACY_DISK] = k->disk_bytes;
@@ -4473,6 +4585,10 @@ static int case_command(struct set *x, struct member *m)
             continue;
         c->res[c->nres].name = resource_names[i];
         c->res[c->nres++].amount = want[i] < x->cap[i].amount ? want[i] : x->cap[i].amount;
+    }
+    for (i = 0; i < k->nlocks; i++) {
+        c->res[c->nres].name = k->locks[i];
+        c->res[c->nres++].amount = k->lock_amounts[i];
     }
     if (k->guest) {
         c->ports = x->o->locks != NULL;
@@ -4845,6 +4961,33 @@ static int number_members(struct set *x)
     return 0;
 }
 
+/**
+ * Give the run its limits of admission: the machine's, then
+ * LEGACY_LOCK_WHOLE of each host lock that a member's claim takes, once
+ * each. Return 0, or -1 when memory ran out.
+ */
+static int run_limits(struct set *x)
+{
+    const char *name;
+    size_t i, j, k, n = x->ncap;
+
+    if ((x->limits = calloc(x->ncap + x->n * LEGACY_LOCKS, sizeof(*x->limits))) == NULL)
+        return -1;
+    memcpy(x->limits, x->cap, x->ncap * sizeof(*x->limits));
+    for (i = 0; i < x->n; i++)
+        for (j = 0; j < x->mem[i].c.nres; j++) {
+            name = x->mem[i].c.res[j].name;
+            for (k = x->ncap; k < n && strcmp(x->limits[k].name, name) != 0; k++) {
+            }
+            if (is_lock(name) && k == n) {
+                x->limits[n].name = name;
+                x->limits[n++].amount = LEGACY_LOCK_WHOLE;
+            }
+        }
+    x->nlimits = n;
+    return 0;
+}
+
 /** Keep one block until every case claim of this collection is gone. */
 static int collection_locks(struct set *x)
 {
@@ -4978,7 +5121,7 @@ static int prepare_members(struct set *x)
             say(x, "etude run: result: error: the run: %s", strerror(errno));
             return 2;
         }
-    if (prep_command(x) != 0) {
+    if (run_limits(x) != 0 || prep_command(x) != 0) {
         say(x, "etude run: result: error: the run: %s", strerror(errno));
         return 2;
     }
@@ -5177,6 +5320,7 @@ static void tear_down(struct set *x)
     free(x->repeat_selection);
     free(x->mem);
     free(x->jobs);
+    free(x->limits);
     if (x->h && etude_history_close(x->h))
         x->failed = 1;
 }

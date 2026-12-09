@@ -127,8 +127,11 @@ struct etude_legacy_set_opts {
     uint64_t cap[3];            /* the ledger's limits, by enum etude_legacy_resource */
     const char *site_ledger;    /* inside a launcher claim, the site's shared
                                    ledger, where a case of a processor class
-                                   also claims its processors; NULL otherwise */
+                                   also claims its processors, and a case
+                                   with host locks its locks; NULL otherwise */
     uint64_t site_cpu;          /* that ledger's processor limit */
+    int site_cpu_held;          /* a wrapper's claim of that ledger holds the
+                                   run's processors, so a case claims none */
     const char *locks;          /* the absolute directory of the old runner's host
                                    and port locks, which each claim takes; NULL
                                    for none */

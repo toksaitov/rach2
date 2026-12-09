@@ -40,6 +40,10 @@
 /* How often a judge that runs is looked at, in milliseconds. */
 #define JUDGE_POLL_MS 20
 
+/* The characters of a host lock's name, which the ledger's resource names
+ * allow. */
+#define LOCK_CHARS "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"
+
 /* ---- Text and files. ---- */
 
 /** Give a string from malloc made as printf makes it, or NULL. */
@@ -306,6 +310,42 @@ static int ports_of(struct legacy_manifest *m, struct legacy_case *k, const stru
     return 0;
 }
 
+/**
+ * Take the host locks `locks`, an array of case `k`'s resources, as the
+ * resources of its claim, `lock:NAME`: the whole of one it takes
+ * exclusively and a unit of one it takes shared, so that the ledger admits
+ * a claim of it beside no other but shared ones. A lock's name is of the
+ * ledger's names, letters, digits, `.`, `_` and `-`; 0, or -1 after a
+ * refusal of another name, a mode not `shared` or `exclusive`, a lock named
+ * twice, or more than LEGACY_LOCKS.
+ */
+static int locks_of(struct legacy_manifest *m, struct legacy_case *k, const struct json *locks)
+{
+    const char *name, *mode;
+    size_t i, j;
+
+    if (locks->count > LEGACY_LOCKS)
+        return refuse(m, "%s: the case takes more than %d host locks", k->case_id, LEGACY_LOCKS);
+    for (i = 0; i < locks->count; i++) {
+        name = json_text(locks->item[i], "lock");
+        mode = json_text(locks->item[i], "mode");
+        if (name == NULL || name[0] == '\0' || strspn(name, LOCK_CHARS) != strlen(name) ||
+            strlen(name) + 5 >= LEGACY_LOCK_NAME || mode == NULL ||
+            (strcmp(mode, "shared") != 0 && strcmp(mode, "exclusive") != 0))
+            return refuse(m,
+                          "%s: the case's host lock %lu is not a name of the ledger's with "
+                          "the mode shared or exclusive",
+                          k->case_id, (unsigned long)i);
+        snprintf(k->locks[i], LEGACY_LOCK_NAME, "lock:%s", name);
+        k->lock_amounts[i] = strcmp(mode, "exclusive") == 0 ? LEGACY_LOCK_WHOLE : 1;
+        for (j = 0; j < i; j++)
+            if (strcmp(k->locks[j], k->locks[i]) == 0)
+                return refuse(m, "%s: the case takes the host lock %s twice", k->case_id, name);
+    }
+    k->nlocks = locks->count;
+    return 0;
+}
+
 /** Take the tooling memory of host or machine case `k` from its resources
  * `r`, when it has any; 0, or -1 after a refusal. */
 static int tooling_of(struct legacy_manifest *m, struct legacy_case *k, const struct json *r)
@@ -352,12 +392,10 @@ static int needs_of(struct legacy_manifest *m, struct legacy_case *k)
     if (in->type != JSON_NULL)
         return refuse(m, "%s: the case reads standard input, which the set driver does not give",
                       k->case_id);
-    if (locks->count != 0 || (count_of(r, "loop_devices") != 0 && !native_only(k)))
-        return refuse(m,
-                      "%s: the case needs loop devices or host locks, which the set driver "
-                      "does not give",
+    if (count_of(r, "loop_devices") != 0 && !native_only(k))
+        return refuse(m, "%s: the case needs loop devices, which the set driver does not give",
                       k->case_id);
-    if (ports_of(m, k, r) != 0)
+    if (locks_of(m, k, locks) != 0 || ports_of(m, k, r) != 0)
         return -1;
     for (i = 0; i < iso->count; i++) {
         f = json_text(iso->item[i], "fixture");

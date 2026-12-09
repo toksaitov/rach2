@@ -183,10 +183,12 @@ int etude_test_legacy_captures(void)
 /* Run mark_ready_at over the members that `states` gives, one letter each:
  * `r` running, `q` queued or `d` done, asking `gib[i]` GiB of memory and
  * expected to take `minutes[i]` minutes (0 for no expected time), under a pool
- * of `pool` GiB and a width of eight. The running members start now. Give the
- * ready flags, a digit each. */
+ * of `pool` GiB and a width of eight. The running members start now. `locks`,
+ * NULL for none, gives each member's host lock `lock:gpu`, a letter each: `x`
+ * taken exclusively, `s` shared or `-` none. Give the ready flags, a digit
+ * each. */
 static const char *pool_ready(unsigned pool, const char *states, const unsigned *gib,
-                              const unsigned *minutes)
+                              const unsigned *minutes, const char *locks)
 {
     static char flags[9];
     const uint64_t now = 3600000000u;
@@ -211,6 +213,11 @@ static const char *pool_ready(unsigned pool, const char *states, const unsigned 
         c->res[0].name = "memory_bytes";
         c->res[0].amount = (uint64_t)gib[i] << 30;
         c->nres = 1;
+        if (locks != NULL && locks[i] != '-') {
+            c->res[1].name = "lock:gpu";
+            c->res[1].amount = locks[i] == 'x' ? LEGACY_LOCK_WHOLE : 1;
+            c->nres = 2;
+        }
         c->started_us = c->state == RUNNING ? now : 0;
         x.mem[i].cost.elapsed_us = (uint64_t)minutes[i] * 60000000u;
     }
@@ -225,8 +232,10 @@ static const char *pool_ready(unsigned pool, const char *states, const unsigned 
 /**
  * Check the pool's order of admission: a member that does not fit is given
  * the time at which it will, and a member after it is admitted only when it
- * ends by then or fits beside it; one larger than the pool runs alone. Return
- * 0 when every row passes.
+ * ends by then or fits beside it; one larger than the pool runs alone; a
+ * member whose host lock another active or ready member holds, one of them
+ * exclusively, waits with no place, memory or reservation of the pool, and
+ * the members after it run in its place. Return 0 when every row passes.
  */
 int etude_test_legacy_pool(void)
 {
@@ -234,17 +243,26 @@ int etude_test_legacy_pool(void)
     const unsigned tight[] = {4, 4, 7, 1, 1}, tight_min[] = {10, 20, 30, 5, 30};
     const unsigned unknown_min[] = {10, 20, 30, 0}, overdue_min[] = {0, 20, 30, 5};
     const unsigned alone[] = {1, 12, 1}, short_min[] = {10, 60, 5}, long_min[] = {10, 60, 20};
-    const unsigned small[] = {1, 1, 1}, small_min[] = {10, 10, 10};
+    const unsigned small[] = {1, 1, 1, 1}, small_min[] = {10, 10, 10, 10};
+    const unsigned locked[] = {4, 4, 4, 4};
     int before = capture_failures;
 
-    CAPTURE_CHECK(!strcmp(pool_ready(11, "rrqqqq", large, large_min), "000110"));
-    CAPTURE_CHECK(!strcmp(pool_ready(11, "rrqqq", tight, tight_min), "00010"));
-    CAPTURE_CHECK(!strcmp(pool_ready(11, "rrqq", tight, unknown_min), "0000"));
-    CAPTURE_CHECK(!strcmp(pool_ready(11, "rrqq", tight, overdue_min), "0000"));
-    CAPTURE_CHECK(!strcmp(pool_ready(11, "rdqqqq", large, large_min), "001100"));
-    CAPTURE_CHECK(!strcmp(pool_ready(11, "rqq", alone, short_min), "001"));
-    CAPTURE_CHECK(!strcmp(pool_ready(11, "rqq", alone, long_min), "000"));
-    CAPTURE_CHECK(!strcmp(pool_ready(11, "dqq", alone, short_min), "010"));
-    CAPTURE_CHECK(!strcmp(pool_ready(11, "rqq", small, small_min), "011"));
+    CAPTURE_CHECK(!strcmp(pool_ready(11, "rrqqqq", large, large_min, NULL), "000110"));
+    CAPTURE_CHECK(!strcmp(pool_ready(11, "rrqqq", tight, tight_min, NULL), "00010"));
+    CAPTURE_CHECK(!strcmp(pool_ready(11, "rrqq", tight, unknown_min, NULL), "0000"));
+    CAPTURE_CHECK(!strcmp(pool_ready(11, "rrqq", tight, overdue_min, NULL), "0000"));
+    CAPTURE_CHECK(!strcmp(pool_ready(11, "rdqqqq", large, large_min, NULL), "001100"));
+    CAPTURE_CHECK(!strcmp(pool_ready(11, "rqq", alone, short_min, NULL), "001"));
+    CAPTURE_CHECK(!strcmp(pool_ready(11, "rqq", alone, long_min, NULL), "000"));
+    CAPTURE_CHECK(!strcmp(pool_ready(11, "dqq", alone, short_min, NULL), "010"));
+    CAPTURE_CHECK(!strcmp(pool_ready(11, "rqq", small, small_min, NULL), "011"));
+    CAPTURE_CHECK(!strcmp(pool_ready(11, "rqq", small, small_min, "xx-"), "001"));
+    CAPTURE_CHECK(!strcmp(pool_ready(11, "qqq", small, small_min, "xx-"), "101"));
+    CAPTURE_CHECK(!strcmp(pool_ready(11, "qqq", small, small_min, "-xx"), "110"));
+    CAPTURE_CHECK(!strcmp(pool_ready(11, "rqq", small, small_min, "ss-"), "011"));
+    CAPTURE_CHECK(!strcmp(pool_ready(11, "rqq", small, small_min, "sx-"), "001"));
+    CAPTURE_CHECK(!strcmp(pool_ready(11, "rqq", small, small_min, "xs-"), "001"));
+    CAPTURE_CHECK(!strcmp(pool_ready(11, "dqq", small, small_min, "xx-"), "011"));
+    CAPTURE_CHECK(!strcmp(pool_ready(11, "rqqq", locked, small_min, "xx--"), "0010"));
     return capture_failures != before;
 }
