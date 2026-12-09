@@ -289,9 +289,11 @@ the client prints the answer and then writes
 .Ql ack ,
 and the supervisor acts only on the
 .Ql ack .
-A request whose client closes, or sends no
+A request whose client closes, or whose
 .Ql ack
-within 30 seconds, is cancelled.
+the supervisor has not read 30 seconds after the answer, is cancelled,
+and a generation it reserved is
+.Ql superseded .
 .Xr desktopctl 1
 gives the requests.
 .Pp

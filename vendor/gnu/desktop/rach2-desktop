@@ -733,7 +733,15 @@ class Supervisor:
         self.do_turn()
 
     def readable(self, client):
-        """Read from `client`: its request, then its `ack`."""
+        """Read from `client`: its request, then its `ack`.
+
+        A client past its deadline is cancelled before anything it sent is
+        read, as expire() would have cancelled it, so that an `ack` that
+        waited while the supervisor was busy changes nothing.
+        """
+        if time.monotonic() >= client.deadline:
+            self.close(client, superseded=client.words is not None)
+            return
         try:
             data = client.conn.recv(4096)
         except BlockingIOError:
