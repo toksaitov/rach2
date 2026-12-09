@@ -912,6 +912,14 @@ class Start(Case):
                     now.differing(shown, area) > 0:
                 break
             last = now
+        # Zoom may hold the camera's first frame while the stream starts,
+        # for a second and more when the guest runs slowly: the captures
+        # begin with the first frame after it.
+        first = now
+        while now.differing(first, area) < pixels // 4:
+            self.alive()
+            pause(0.5)
+            now = self.desk.capture()
         frames = [now]
         for _ in range(2):
             pause(1.0)
@@ -1318,6 +1326,14 @@ class Meeting(Case):
         pixels = (area[2] - area[0] + 1) * (area[3] - area[1] + 1)
         shown = asked.image
         while shown.colours(area) < 16:
+            self.alive()
+            pause(0.5)
+            shown = self.desk.capture()
+        # Zoom may hold the camera's first frame while the stream starts,
+        # for a second and more when the guest runs slowly: the captures
+        # begin with the first frame after it.
+        first = shown
+        while shown.differing(first, area) < pixels // 4:
             self.alive()
             pause(0.5)
             shown = self.desk.capture()

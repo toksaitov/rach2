@@ -83,7 +83,7 @@
           "step_id": "preview",
           "stage": "execute",
           "machine": "zoom",
-          "does": "click the settings' page Video & effects and capture the screen three times a second apart"
+          "does": "click the settings' page Video & effects and, once the preview has moved on from its first frame, capture the screen three times a second apart"
         },
         {
           "step_id": "conf",
@@ -165,7 +165,7 @@
         },
         {
           "assertion_id": "preview",
-          "checks": "the settings' page Video & effects shows the camera's preview, a quarter or more of whose pixels change between each two of three captures a second apart",
+          "checks": "the settings' page Video & effects shows the camera's preview, which moves on from its first frame, a quarter or more of whose pixels then change between each two of three captures a second apart",
           "source": "scenario"
         },
         {
@@ -266,7 +266,7 @@
         },
         {
           "kind": "injected_delay",
-          "where": "tests/graphics/zoom.py:917",
+          "where": "tests/graphics/zoom.py:925",
           "assumes": "the camera's preview shows a new frame within a second; the probe judges that each two of three captures a second apart differ, never elapsed time",
           "uncertainty_us": null
         }
@@ -341,7 +341,7 @@
           "step_id": "selfview",
           "stage": "execute",
           "machine": "zoom",
-          "does": "click Start video in Zoom's device test, unless Zoom has started the video itself and asks about the camera first, and once the self-view shows a picture capture it three times a second apart beside the question whether one sees oneself"
+          "does": "click Start video in Zoom's device test, unless Zoom has started the video itself and asks about the camera first, and once the self-view shows a picture and has moved on from its first frame capture it three times a second apart beside the question whether one sees oneself"
         },
         {
           "step_id": "level",
@@ -419,7 +419,7 @@
         },
         {
           "assertion_id": "selfview",
-          "checks": "with the video started, by Start video or by Zoom itself, a process of Zoom's holds /dev/video0 open, and beside the question whether one sees oneself the self-view shows 16 or more colours, a quarter or more of whose pixels change between each two of three captures a second apart",
+          "checks": "with the video started, by Start video or by Zoom itself, a process of Zoom's holds /dev/video0 open, and beside the question whether one sees oneself the self-view shows 16 or more colours and moves on from its first frame, and a quarter or more of its pixels then change between each two of three captures a second apart",
           "source": "scenario"
         },
         {
@@ -519,7 +519,7 @@
       "timing": [
         {
           "kind": "injected_delay",
-          "where": "tests/graphics/zoom.py:1326",
+          "where": "tests/graphics/zoom.py:1342",
           "assumes": "the self-view shows a new frame within a second; the probe judges that each two of three captures a second apart differ, never elapsed time",
           "uncertainty_us": null
         }
