@@ -1,7 +1,7 @@
 [Desktop Entry]
 Name=Crysis
 Comment=Play the installed copy of Crysis
-Exec=crysis.sh run --dialog
+Exec=crysis.sh run --dialog --user-state
 TryExec=crysis.sh
 Icon=applications-games
 Terminal=false

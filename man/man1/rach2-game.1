@@ -1,4 +1,4 @@
-.Dd November 10, 2026
+.Dd December 9, 2026
 .Dt RACH2-GAME 1
 .Os Rach2
 .Sh NAME
@@ -104,12 +104,12 @@ An administrator first mounts the data partition writable at
 .Pa /data
 and creates
 .Pa /data/crysis
-owned by the user who will play.
-As that user, run:
+owned by the installer account and searchable by players.
+As the installer, run:
 .Bd -literal -offset indent
 crysis.sh install '/data/installers/setup_crysis_2.0.0.7_(84418).exe'
 crysis.sh verify
-crysis.sh run
+crysis.sh run --user-state
 .Ed
 .Pp
 Keep the installer's two
@@ -118,7 +118,7 @@ files beside its executable.
 The installer checks their SHA-256 hashes, unpacks with
 .Xr innoextract 1 ,
 and checks all 2,358 game files against the system's manifest before
-publishing
+publishing it with read access for all players at
 .Pa /data/crysis/game .
 An existing game tree is refused; use
 .Cm verify
@@ -133,6 +133,7 @@ is absent.
 .Pp
 .Cm run
 .Op Fl -dialog
+.Op Fl -user-state
 .Op Fl -umu
 .Op Fl -32
 .Op Fl -prefix Ar dir
@@ -144,15 +145,9 @@ from its own directory through
 .Nm rach2-game
 with game ID 17300.
 .Fl -umu
-starts it through umu instead, with
-.Pa /data/crysis/game
-as
-.Ev STEAM_COMPAT_INSTALL_PATH ,
-since the game finds no language from the root of the drive umu maps there,
-and
-.Pa /data
-added to
-.Ev PRESSURE_VESSEL_FILESYSTEMS_RW .
+starts it through umu, using the selected game directory as
+.Ev STEAM_COMPAT_INSTALL_PATH
+so the game finds its language files on drive S:.
 .Fl -32
 starts the 32-bit
 .Pa Bin32/Crysis.exe
@@ -162,33 +157,60 @@ chooses another compatibility directory under
 .Pa /data ,
 which the launcher makes on its first use, as a new player's would be.
 .Fl -dialog ,
-which the desktop menu's Crysis entry passes, also shows each error that
-stops the script before the game starts in a dialog window, when
+which the desktop menu's Crysis entry passes, also shows errors from the
+script in a dialog window when
 .Ev WAYLAND_DISPLAY
 or
 .Ev DISPLAY
 is set; with no copy installed, the dialog says so and names
 .Pa /data/crysis/game ,
 where the copy goes.
-Additional arguments follow these settings.
-The game's
-.Fl userpath
-is
-.Pa Z:\edata\ecrysis\esaves ;
-its compatibility directory, logs, Steam client directory and Mesa cache
-are respectively
-.Pa /data/crysis/compat ,
-.Pa /data/crysis/logs ,
-.Pa /data/crysis/steam
+The script names each directory and its owning uid if the player cannot
+write it.
+Additional arguments follow the launch options.
+.Pp
+.Fl -user-state ,
+also passed by the desktop menu, uses
+.Pa $XDG_DATA_HOME/rach2/crysis
+for the player's
+.Pa saves ,
+.Pa compat ,
+.Pa logs ,
 and
+.Pa steam
+directories.
+Its
+.Pa game
+subdirectory links to the installed files and holds the game's own logs.
+The shader cache is in
+.Pa $XDG_CACHE_HOME/rach2/crysis/mesa .
+The XDG directories default to
+.Pa $HOME/.local/share
+and
+.Pa $HOME/.cache .
+The player needs read access to the installed game, and
+.Pa /data
+may be mounted read-only.
+.Pp
+The console command without
+.Fl -user-state
+uses the same names under
+.Pa /data/crysis
+and puts the shader cache in
 .Pa /data/crysis/cache/mesa .
+This mode requires write access to those paths and keeps existing saves
+available.
+To use those saves in the menu, copy the contents of
+.Pa /data/crysis/saves
+into the player's own
+.Pa saves
+directory while the game is stopped.
+.Pp
 Mesa's on-disk cache is enabled.
 With
 .Ev MESA_SHADER_CACHE_SHOW_STATS=true
 Mesa prints the cache's hits and misses only when it destroys the cache,
 which Crysis's exit through Wine has not done.
-These files and the saves survive an update of the system's root.
-The game tree needs write access too, for its own logs.
 .Sh ENVIRONMENT
 .Nm
 sets these variables for Proton:
