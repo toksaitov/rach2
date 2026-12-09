@@ -221,3 +221,66 @@ At `milestone/88-desktops` bc480b192, the zoom suite's root with `GNU_APPS=all`,
 | U11 | fail | #5966 | the portal asked first; the preview live; Desktop Audio moved; a recording of 66.6 s: 22.1 MB, 1998 frames at 30 a second, 3 lagged in rendering (0.1%); Chromium played it with its sound when chosen by hand; in Sway OBS restored the capture by the portal's token from the Xfce session |
 
 The cards: #5960, stale frames and black blocks on the 2D display until the pointer moves; #5962, four Whisker menu categories with a missing-image icon; #5963, the terminal and browser launchers asking for a preferred application; #5964, the panel's buttons over a full-screen game; #5965, OBS's double free on the V4L2 device list; #5966, no program for a recording's double click; #5967, init's "cannot remove" errors and the last boot's `/var/run` trees at every boot after the first; #5968, the text console between two desktops for 0.26 to 0.34 s.
+
+### Round 2, QEMU (#5955)
+
+At `milestone/88-desktops` 0a4263aea, which has round 1's eight fixes, on round 1's root and machine, doing again only what failed: U2 on the GRUB disk with the 2D `virtio-vga` and no camera; U3, U5, U7, U8 and U11 on `virtio-vga-gl` with virgl over llvmpipe and the camera; U9's display on the 2D `virtio-vga` with the camera, and U5's switches once more there, where QMP's screen dump reads every frame. One fault card, #5972. The two cards the chat added to the round from round 1's notes, the kiosk's black screen (#5969) and the Crysis entry that did nothing (#5970), were checked in round 3 with #5972's recheck, once all three were merged.
+
+| ID | Result | Cards | Measured |
+|---|---|---|---|
+| U2 | pass | | GRUB's no-desktop entry chosen by the arrow keys and Enter; the console's login lit, with no "cannot remove" line at the second and third boots; `desktopctl current` gave `choice xfce`, `session none`; `/var/run/user/1001` empty and made at this boot; `desktopctl start` to Xfce drawn 0.90 s; the next untouched default boot back in Xfce |
+| U3 | pass | | every Whisker menu category with its icon, mpv under Multimedia, no Mail Reader; menu to window: the search `term` to the terminal 0.21 s, the Web Browser favorite to Firefox 0.85 s, Thunar 0.42 s, Mousepad 0.41 s; the dock's browser to Firefox 2.01 s and its terminal a new terminal; move, resize, maximize, restore, minimize and restore from the panel; a file saved and reopened from Thunar in 0.45 s; the volume dragged to 38% |
+| U5 | fail | #5972 | `desktopctl list` gave `kiosk`, `sway` and `xfce` with the names Weston kiosk, Sway and Xfce; `switch` to the new desktop drawn: Xfce to Sway 1.21 s, the kiosk to Sway 1.30 s, Sway to Xfce 1.43 s with the volume kept; Sway to the kiosk served 0.82 s, black as in round 1; Sway's terminal 0.06 s after Super+Enter, Firefox 0.60 s after Super+d and `fire`, closed by Super+Shift+q; Sway held over a reboot; no "taken back" line from the kernel at any switch; on the 2D display, no console text between any two desktops |
+| U7 | pass | | 0 A.D. full screen in 0.69 s with no panel over it, a skirmish played; SuperTuxKart's window in 0.26 s, a race of 38 s played, quit by its menu in 0.30 s; both back to an intact desktop; Crysis's entry as in round 1 |
+| U8 | pass | | OBS's window 1.63 s after the menu; the V4L2 source added with no abort, the camera listed as "UVC Camera (1209:0001)" with its USB id, and twice by its path; the preview moving; removing the source stopped the camera's stream and closed the device; `/dev/v4l/by-path` present |
+| U9 | pass | | the display only, on the 2D `virtio-vga` with labwc on Pixman: a terminal's output and its next prompt drawn within 1 s with no pointer motion, and the frame at 4 s the same; the menu's search draws `zoom` whole, with no black block; Zoom's window 3.95 s after the menu, Settings 0.40 s; the speaker test played and its meter moved, the microphone's meter moved 4 to 5 segments with the voice; a setting turned off kept over Exit from the tray and a restart of 1.79 s; every click taken at once |
+| U11 | pass | | in Xfce, slurp asked before any capture; Desktop Audio moved with the voice; a recording of 32.9 s, 10.9 MB, H.264 1024x640 at 30 frames a second and AAC at 48 kHz, mean level -13.9 dB; its double click in Thunar started mpv in 1.61 s, which played it with its sound; in Sway, a new Screen Capture source asked by slurp, a recording of 43.6 s, 14.0 MB in the same formats, mean level -17.5 dB, with the windows swapped and the terminal typed into during it, played by mpv started from foot |
+
+The card: #5972, in Sway, the menu's Web Browser, Terminal Emulator and Mail Reader opening Xfce's "Choose Preferred Application", since #5963's fix set the XDG directories in Xfce's launcher alone.
+
+Seen, and not filed:
+
+* On the 2D display, between two desktops QEMU shows its own "Display output is not active." while no scanout is set: from 0.074 to 1.822 s after Sway to the kiosk, and from 0.225 to 0.791 s after the kiosk to Xfce, then black until the new desktop draws. Xfce to Sway kept Xfce's frame for 1.25 s, then black for 0.07 s. Rach2's console showed at no switch.
+* slurp, the portal's chooser, shows only a crosshair on a screen of one output, with no words, since its selection colour is transparent: a user must know to click.
+* Mousepad shows a file opened as a second tab with its line scrolled to the right; in a window of its own the same file shows whole.
+* SuperTuxKart's window of 1024x768 runs past the bottom of the 800-line screen, and Xfce's dock covers its bottom, as in round 1.
+* The root's `ffprobe` is the project's audio-only FFmpeg, with no Matroska demuxer, and says "Invalid data found" for OBS's recording; mpv, on Debian's libavformat, plays it.
+* Once, in the boot's first playback in Sway, with mpv's window narrower than the video, a picture showed a grid of black lines over the shrunk video. Sixteen later pictures of the same file, played from its start and from 3 s, with mpv's default and bilinear shrinking, and one paused, showed none. The file's own frames have no lines.
+* The owner's darker lines were not looked at again: round 1 read every column of a dark full-screen share on the sender's side as the background, and round 2 joined no meeting.
+
+Pictures: `build/user-test/2/qemu/` in toksaitov-v's clone on the testing host, under Ubuntu in WSL, named by scenario, `U2-...` to `U11-...`, `F9-...` for #5972, and `O-...` and `o-...` for what is seen above.
+
+### Round 3, QEMU (#5955)
+
+At `milestone/88-desktops` 168818cc5, which has the fixes of #5969, #5970 and #5972, on the zoom suite's root rebuilt there, on the 2D `virtio-vga` with the camera, where QMP's screen dump also reads the kiosk: #5972's recheck in Sway, and in Xfce, from whose launcher its fix moved the preferred programs to every session, and the checks of #5969 and #5970 that round 2's order added. One fault card, #5974.
+
+| Check | Result | Cards | Measured |
+|---|---|---|---|
+| #5972, Sway | pass | | Super+d and `web browser` list Web Browser first, which starts Firefox in 0.73 s; Terminal Emulator starts the Xfce terminal in 0.20 s; `mail` lists nothing |
+| #5972, Xfce | pass | | the Web Browser favorite starts Firefox in 1.45 s, and the dock's terminal the Xfce terminal in 0.43 s; `mail` lists only Default Applications |
+| #5969 | pass | | `desktopctl switch kiosk` from Sway: the kiosk's terminal with its help, its first line white on blue, drawn 2.46 s after the switch, QEMU's "Display output is not active." showing from 0.06 to 2.23 s before it; `desktopctl switch xfce`, the way out the help names, typed into that terminal, brought Xfce back |
+| #5970 | fail | #5974 | the menu's search `crysis` finds the entry, and Enter shows nothing; run by hand as the desktop user, `crysis.sh run --dialog` prints its error, then Python's `ModuleNotFoundError: No module named 'gi'`, since the root's `python3` is Python 3.14 and GTK's bindings are built for Debian's Python 3.13, with which the same script draws the dialog |
+
+The card: #5974, the Crysis entry still showing no dialog when no copy is installed.
+
+Seen, and not filed: Xfce's dock, hidden once a maximized Firefox covered it, stayed hidden after Firefox quit, until the pointer reached the screen's bottom edge.
+
+Pictures: `build/user-test/3/qemu/` in the same clone: `F9-...` for #5972 in Sway, `U3-...` for it in Xfce, `K-...` for #5969 and `C-...` for #5970.
+
+### Round 4, QEMU (#5955)
+
+At `milestone/88-desktops` f7edaced2, which has #5974's fix, on the zoom suite's root rebuilt there, on the 2D `virtio-vga` with the camera: the Crysis entry again. No fault card; the round found nothing.
+
+| Check | Result | Cards | Measured |
+|---|---|---|---|
+| #5974 | pass | | the menu's search `crysis` and Enter: GTK's dialog "Crysis cannot start" 0.45 s after Enter, saying that the copy goes in `/data/crysis/game`, which `crysis.sh install` makes from GOG's installer, and that `man crysis.sh` says how; Close removed it and left no process |
+
+Pictures: `build/user-test/4/qemu/` in the same clone, `C-...`.
+
+The tested build, at f7edaced2, is linked into `build/user-test/tree/` of that clone: the kernel, `zoom-test.disk` and the GRUB disk `user-test-grub.disk` made from the same root, and the emulated camera. The owner starts it on the testing host as toksaitov-v with
+
+```
+sh ~/rach2/build/user-test/tools/boot.sh -l -v 1 ~/rach2/build/user-test/tree ~/rach2/build/user-test/run/owner
+```
+
+and watches and drives it by VNC on 127.0.0.1:5901. `-l` is the virgl display over llvmpipe, which OBS needs; `-2` in its place gives the 2D display, on which Zoom is used, since a click in Zoom's settings stops QEMU on virgl over d3d12; `-g -2` boots the GRUB disk and shows GRUB's menu. The machine logs the desktop user in by itself; root's password on the serial console is the demo image's. `poweroff`, or a reboot, ends QEMU, and `-k` keeps the machine's disk for the next boot.
