@@ -1,4 +1,4 @@
-.Dd December 8, 2026
+.Dd December 9, 2026
 .Dt IBUS 1
 .Os
 .Sh NAME
@@ -14,3 +14,27 @@ opens the preferences dialog.
 The Zoom package brings IBus into the GNU root.
 .Sh SEE ALSO
 .Xr desktop 7
+.Sh LIMITS
+The desktop session starts no input method daemon, so
+.Nm ibus-setup ,
+the menu's
+.Dq IBus Preferences ,
+finds none and asks whether to start one.
+On
+.Dq Yes
+it runs
+.Ql ibus-daemon --xim --daemonize
+and shows a dialog naming the variables to export, which stays until
+.Dq OK .
+The daemon's panel then shows a notice that IBus should be called from the
+desktop session in Wayland; the notice closes 60 s after it shows, at a
+click, or 60 s after the pointer leaves it, since the pointer over it stops
+its clock.
+Debian's IBus 1.5.32 does the same in a Wayland session other than GNOME's,
+by its own
+.Pa setup/main.py
+and
+.Pa ui/gtk3/panel.vala .
+Debian starts the daemon at login in GNOME, by a systemd user unit, and in
+other sessions through im-config, which IBus recommends and the GNU root
+leaves out; there the same notice shows at each login instead.

@@ -485,6 +485,7 @@ At the stack's end, the release's runs as `AGENTS.md` says, with `GNU_APPS=all`,
 * The media controller, `/dev/media0`, for libcamera; `V4L2_MEMORY_USERPTR` and `V4L2_MEMORY_DMABUF` imports; 32-bit V4L2 callers on the x86-64 kernel; more than two bulk transfers in flight.
 * The ALSA sequencer `/dev/snd/seq`.
 * Landlock.
+* im-config, which IBus recommends and the closure leaves out: Debian starts `ibus-daemon` through it at a login to a session other than GNOME's, where Rach2's session starts none, so IBus Preferences asks to start it (`man/man1/ibus.1`).
 
 ## Checkpoint
 
