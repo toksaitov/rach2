@@ -439,8 +439,9 @@ static void queue_free(struct v4l2_dev *dev)
 
 /** Call the driver's `stream_on` when the stream is on and has a buffer
  * queued but has not started, as vb2 starts a stream at its first queued
- * buffer. 0, or the driver's error, with the stream off again and the
- * buffers the driver took queued again. Under the device's lock. */
+ * buffer. 0, or the driver's error, with the stream off again, the
+ * buffers the driver took queued again, and DQBUF's and poll's sleepers
+ * woken to see the stream off. Under the device's lock. */
 static int32_t queue_start(struct v4l2_dev *dev)
 {
     uint32_t i, flags = spin_lock_irqsave(&v4l2_lock);
@@ -467,6 +468,7 @@ static int32_t queue_start(struct v4l2_dev *dev)
             }
         }
         spin_unlock_irqrestore(&v4l2_lock, flags);
+        wq_wake_all(&dev->wq);
     }
     return rc;
 }
