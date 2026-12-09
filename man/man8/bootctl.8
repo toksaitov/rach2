@@ -209,9 +209,13 @@ or, when the menu slot has the entry
 writes,
 .Ql trialroot .
 Other entry names are refused.
+The candidate is the menu's first entry, the first desktop's or, on a root
+with no desktop, the console's; the fallback and recovery are entries of
+its submenu
+.Dq Advanced options .
 The menu also consumes
 .Ql next_entry=text ,
-one boot of the candidate in the VGA's text mode, and
+one boot of the candidate on the VGA's old text screen with no desktop, and
 .Ql next_entry=console ,
 one boot of the candidate with no desktop
 .Pq Xr desktop 7 ,

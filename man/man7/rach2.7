@@ -41,9 +41,33 @@ and by Multiboot from an ISO by BIOS.
 The kernel calls no UEFI service: it takes the firmware's framebuffer and
 memory map from GRUB, which leaves the firmware's boot services first.
 A disk booted by BIOS gives the kernel a framebuffer in the mode the video
-BIOS prefers, and its menu entry
-.Dq Start Rach2 in text mode
-gives it the VGA's text mode instead.
+BIOS prefers.
+.Pp
+The installed disk's menu lists first an entry for each desktop the root
+offers,
+.Dq Rach2 with the Xfce desktop ,
+the default,
+.Dq Rach2 with the Sway desktop
+and
+.Dq Rach2 as a kiosk ,
+then
+.Dq Rach2 on the console, with no desktop ;
+each passes the desktop's supervisor
+.Ql rach2.desktop=NAME ,
+which starts that session, or none, for that boot
+.Pq Xr desktop 7 .
+A root with no desktop has the console's entry alone, and it is the default.
+The submenu
+.Dq Advanced options
+holds
+.Dq Rach2 with the previous kernel ,
+which GRUB also starts when the candidate kernel does not load or never
+reaches user space
+.Pq Xr bootctl 8 ;
+.Dq Rach2 on the old text screen, for old programs ,
+which gives the kernel the VGA's text mode and starts no desktop; and the
+recovery system, which can repair or rewrite the disk
+.Pq Xr rach2-install 8 .
 The test, os-simple, os-real, and recovery images use a KRFFS root in memory.
 A disk root is a KRFFS or ext2 partition, selected by identity with
 .Ql rach2.root=

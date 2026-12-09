@@ -262,6 +262,26 @@ sh "$REPO/vendor/grub/verify_grub.sh" \
     "$CORE=$TMPD/$CORE" \
     "bootx64.efi=$TMPD/bootx64.efi"
 
+# The desktops the root offers, which RACH2_DISK_DESKTOPS names, separated by
+# spaces: each gets an entry of the menu that starts it for that boot. A root
+# with none, the default, gets only the console's entry before the advanced
+# options. The menu orders them xfce, sway, kiosk and then the rest in sorted
+# order, as rach2-install's update orders a root's /usr/share/rach2/desktops,
+# and a name that is not a GRUB id this menu could use is refused.
+DESKTOPS=""
+# shellcheck disable=SC2086 # the names are split into words on purpose
+for d in xfce sway kiosk $(printf '%s\n' ${RACH2_DISK_DESKTOPS:-} | LC_ALL=C sort -u); do
+    case " ${RACH2_DISK_DESKTOPS:-} " in *" $d "*) ;; *) continue ;; esac
+    case " $DESKTOPS " in *" $d "*) continue ;; esac
+    case "$d" in
+        candidate | fallback | recovery | text | console | advanced | trialroot | *[!a-z0-9_-]* | [!a-z0-9]*)
+            echo "mkdisk_grub: RACH2_DISK_DESKTOPS names $d, which is no desktop's entry id" >&2
+            exit 1
+            ;;
+    esac
+    DESKTOPS="${DESKTOPS:+$DESKTOPS }$d"
+done
+
 # The menu on partition 1, /boot/grub/grub.cfg. Its own comments state the
 # order of its entries and the install contract. The serial terminal copies
 # loader errors into the log of the machine's console.
@@ -280,12 +300,23 @@ load_env
 # kernel there and fail too, which is a machine that stops instead of falling
 # back.
 #
-# `set fallback` takes an entry number and an id does not resolve, so a menu
-# supplied later cannot move what the fallback points at. A boot.cfg that is
-# missing, truncated mid-write or wrong leaves these standing and the machine
-# still boots.
+# The entries a person picks come first: one for each desktop the root
+# offers, the first of them the default, and then the console with no
+# desktop. Each starts the candidate kernel with rach2.desktop=NAME right
+# after its rach2.slot word, which the desktop's supervisor reads to start
+# that session, or none, for that boot alone (desktop(7)); a root with no
+# desktop ignores the word. A root with no desktop has the console's entry
+# alone, and it is the default. The first entry has the id `candidate`,
+# which the environment block names, and the others the desktop's name or
+# `console`. After them is the submenu "Advanced options", id `advanced`:
+# the previous kernel first, then the old text screen, then recovery.
 #
-#   0 candidate   1 fallback   2 recovery   3 text   4 console
+# `set fallback` takes an entry number of the top level, and an id does not
+# resolve, so a menu supplied later cannot move what the fallback points at.
+# It names the submenu: GRUB starts a submenu that it falls back to with a
+# timeout of 0 and its first entry the default, which is the previous kernel.
+# A boot.cfg that is missing, truncated mid-write or wrong leaves these
+# standing and the machine still boots.
 #
 # No line names `panic=`: the kernel's default, 30 seconds, keeps a panic's
 # report on the screen that long and then resets the machine, so that a
@@ -300,76 +331,88 @@ load_env
 # rewrites that variable, so each entry sets it after the command. On BIOS,
 # `auto` asks the video BIOS (VBE) for the screen's preferred mode, which it
 # reads from the display's EDID, and GRUB falls back to text when no mode is
-# set; the text entry asks for text. A machine booted by UEFI, which has no
-# text mode, takes the firmware's framebuffer whatever the variable says.
+# set; the old text screen's entry asks for text. A machine booted by UEFI,
+# which has no text mode, takes the firmware's framebuffer whatever the
+# variable says.
 
-menuentry "Start Rach2" --id candidate {
-    set recordfail=1
-    save_env recordfail
-    search --no-floppy --fs-uuid --set=root RACH2_BOOT_SERIAL
-    RACH2_MULTIBOOT /boot/kernel rach2.root=RACH2_CANDIDATE_ROOT rach2.boot=RACH2_BOOT_PART rach2.slot=candidate RACH2_APPEND_TOKENS RACH2_DHCP_TOKENS
-    if [ "$grub_platform" = pc ]; then set gfxpayload=auto; fi
-    boot
+CFG
+
+# candidate_entry TITLE ID WORD GFX INDENT: append to the menu an entry that
+# boots the candidate slot with rach2.desktop=WORD and gfxpayload=GFX, its
+# lines indented by INDENT. It sets recordfail in the block before it loads
+# the kernel, as every entry of the candidate does.
+candidate_entry() {
+    cat >> "$GRUB_CFG" <<ENTRY
+$5menuentry "$1" --id $2 {
+$5    set recordfail=1
+$5    save_env recordfail
+$5    search --no-floppy --fs-uuid --set=root RACH2_BOOT_SERIAL
+$5    RACH2_MULTIBOOT /boot/kernel rach2.root=RACH2_CANDIDATE_ROOT rach2.boot=RACH2_BOOT_PART rach2.slot=candidate rach2.desktop=$3 RACH2_APPEND_TOKENS RACH2_DHCP_TOKENS
+$5    if [ "\$grub_platform" = pc ]; then set gfxpayload=$4; fi
+$5    boot
+$5}
+ENTRY
 }
 
-menuentry "Start Rach2 with the previous kernel" --id fallback {
-    search --no-floppy --fs-uuid --set=root RACH2_BOOT_SERIAL
-    RACH2_MULTIBOOT /boot/fallback rach2.root=RACH2_FALLBACK_ROOT rach2.boot=RACH2_BOOT_PART rach2.slot=fallback RACH2_APPEND_TOKENS RACH2_DHCP_TOKENS
-    if [ "$grub_platform" = pc ]; then set gfxpayload=auto; fi
-    boot
-}
+# The top level: the desktops, then the console. FALLBACK is the submenu's
+# number, which `set fallback` takes.
+FALLBACK=0
+for d in $DESKTOPS; do
+    case "$d" in
+        xfce) title="Rach2 with the Xfce desktop" ;;
+        sway) title="Rach2 with the Sway desktop" ;;
+        kiosk) title="Rach2 as a kiosk" ;;
+        *) title="Rach2 with the $d desktop" ;;
+    esac
+    if [ "$FALLBACK" -eq 0 ]; then id=candidate; else id=$d; fi
+    candidate_entry "$title" "$id" "$d" auto ""
+    echo >> "$GRUB_CFG"
+    FALLBACK=$((FALLBACK + 1))
+done
+if [ "$FALLBACK" -eq 0 ]; then CONSOLE_ID=candidate; else CONSOLE_ID=console; fi
+candidate_entry "Rach2 on the console, with no desktop" "$CONSOLE_ID" console auto ""
+FALLBACK=$((FALLBACK + 1))
 
+cat >> "$GRUB_CFG" <<'CFG'
 
-
-
-# The recovery kernel and its RAM image, on partition 2. It mounts nothing from
-# this disk, which is what lets it rewrite the root; its title says so when the
-# two files are there and says they are not when they are not, since the entry
-# is defined either way (the numbers above are a contract and adding an entry
-# afterwards would move them). `/boot/grub/recovery.cfg` on the recovery
+# The submenu holds what a person needs only when something is wrong. The
+# previous kernel is its first entry, which the fallback starts. The old text
+# screen is the candidate's kernel on the VGA's text mode, for a screen the
+# graphics mode does not suit and for the programs that draw in mode 13h,
+# with no desktop, which could not draw there; UEFI has no text mode, so
+# there it starts the kernel as the console's entry does. The recovery
+# kernel and its RAM image are on partition 2. It mounts nothing from this
+# disk, which is what lets it rewrite the root; its title says so when the
+# two files are there and says they are not when they are not, since the
+# entry is defined either way. `/boot/grub/recovery.cfg` on the recovery
 # partition, written from the heredoc below, has a second one, which the
 # core image's embedded configuration loads when the boot partition does not
-# read. Both have `rach2.slot=recovery`, which is how `bootctl` running there
-# knows it is running from neither kernel slot and may install into either.
-menuentry "RACH2_RECOVERY_TITLE" --id recovery {
-    search --no-floppy --fs-uuid --set=root RACH2_RECOVERY_SERIAL
-    RACH2_MULTIBOOT /boot/recovery rach2.root=ram rach2.boot=RACH2_BOOT_PART rach2.slot=recovery RACH2_APPEND_TOKENS RACH2_DHCP_TOKENS
-    RACH2_MODULE /boot/recovery.krffs
-    if [ "$grub_platform" = pc ]; then set gfxpayload=auto; fi
-    boot
+# read. Both have `rach2.slot=recovery`, which is how `bootctl` running
+# there knows it is running from neither kernel slot and may install into
+# either. Recovery changes nothing a person did not ask for: its line has no
+# `rach2.fsck`, so booting it checks and repairs nothing. `e2fsck` is
+# there, and a person who came to repair a root runs it.
+submenu "Advanced options" --id advanced {
+    menuentry "Rach2 with the previous kernel" --id fallback {
+        search --no-floppy --fs-uuid --set=root RACH2_BOOT_SERIAL
+        RACH2_MULTIBOOT /boot/fallback rach2.root=RACH2_FALLBACK_ROOT rach2.boot=RACH2_BOOT_PART rach2.slot=fallback RACH2_APPEND_TOKENS RACH2_DHCP_TOKENS
+        if [ "$grub_platform" = pc ]; then set gfxpayload=auto; fi
+        boot
+    }
+CFG
+candidate_entry "Rach2 on the old text screen, for old programs" text console text "    "
+cat >> "$GRUB_CFG" <<'CFG'
+    menuentry "RACH2_RECOVERY_TITLE" --id recovery {
+        search --no-floppy --fs-uuid --set=root RACH2_RECOVERY_SERIAL
+        RACH2_MULTIBOOT /boot/recovery rach2.root=ram rach2.boot=RACH2_BOOT_PART rach2.slot=recovery RACH2_APPEND_TOKENS RACH2_DHCP_TOKENS
+        RACH2_MODULE /boot/recovery.krffs
+        if [ "$grub_platform" = pc ]; then set gfxpayload=auto; fi
+        boot
+    }
 }
 
-# The candidate's kernel on the VGA's text mode, for a screen the graphics
-# mode does not suit and for the programs that draw in mode 13h. UEFI has no
-# text mode, so there it starts the kernel as the first entry does.
-menuentry "Start Rach2 in text mode" --id text {
-    set recordfail=1
-    save_env recordfail
-    search --no-floppy --fs-uuid --set=root RACH2_BOOT_SERIAL
-    RACH2_MULTIBOOT /boot/kernel rach2.root=RACH2_CANDIDATE_ROOT rach2.boot=RACH2_BOOT_PART rach2.slot=candidate RACH2_APPEND_TOKENS RACH2_DHCP_TOKENS
-    if [ "$grub_platform" = pc ]; then set gfxpayload=text; fi
-    boot
-}
-
-# The candidate's kernel with the screen left to the console: the desktop's
-# supervisor reads rach2.desktop=console and starts no session at this boot,
-# whatever the image's setting or `desktopctl enable` chose (desktop(7)); a
-# root with no desktop ignores the word, as the kernel does.
-menuentry "Start Rach2 with no desktop" --id console {
-    set recordfail=1
-    save_env recordfail
-    search --no-floppy --fs-uuid --set=root RACH2_BOOT_SERIAL
-    RACH2_MULTIBOOT /boot/kernel rach2.root=RACH2_CANDIDATE_ROOT rach2.boot=RACH2_BOOT_PART rach2.slot=candidate rach2.desktop=console RACH2_APPEND_TOKENS RACH2_DHCP_TOKENS
-    if [ "$grub_platform" = pc ]; then set gfxpayload=auto; fi
-    boot
-}
-
-
-# Recovery changes nothing a person did not ask for: its line has no
-# `rach2.fsck`, so booting it checks and repairs nothing. `e2fsck` is there,
-# and a person who came to repair a root runs it. `bootctl trial recovery`
-# arms recovery for one boot, which is how a machine that still starts is sent
-# to the image that can rewrite its root.
+# `bootctl trial recovery` arms recovery for one boot, which is how a machine
+# that still starts is sent to the image that can rewrite its root.
 
 # The rewritable half. `configfile` would open a new environment context, show
 # its own menu on the spot and never come back here; `source` merges into this
@@ -396,13 +439,15 @@ fi
 # in place. saved_entry and next_entry are compared against the exact menu ids
 # and any other value selects the fallback entry, because the block has no
 # checksum and a torn write can still load; next_entry is consumed here, the
-# one-boot trial, since this GRUB does not consume it built-in.
-# Entry 1 is the previous kernel, and GRUB takes a number here and not an id:
-# `get_and_remove_first_entry_number` parses this and discards anything that is
-# not one, so a name would leave the machine with no automatic fallback at all.
-# The order of the entries above is therefore part of this file's contract.
-set default=fallback
-set fallback=1
+# one-boot trial, since this GRUB does not consume it built-in. `default`
+# names an entry of the submenu by its path, `advanced>ID`, which GRUB
+# follows into the submenu; `fallback` takes the submenu's number alone:
+# `get_and_remove_first_entry_number` parses it and discards anything that is
+# not one, so a name would leave the machine with no automatic fallback at
+# all. The order of the entries above is therefore part of this file's
+# contract.
+set default="advanced>fallback"
+set fallback=RACH2_FALLBACK_NUMBER
 if [ "${saved_entry}" = "candidate" ]; then set default=candidate; fi
 # A candidate that never reached user space is not booted again. Its entries
 # set recordfail in the block before they load the kernel, the installed
@@ -411,10 +456,10 @@ if [ "${saved_entry}" = "candidate" ]; then set default=candidate; fi
 # Ubuntu's recordfail keeps a failed boot from repeating (its
 # /etc/grub.d/00_header and 10_linux). Without it a committed candidate that
 # panics at boot resets into itself every 30 seconds for ever, since
-# `fallback=1` acts only when an entry fails to load. A trial armed since is
+# `fallback` acts only when an entry fails to load. A trial armed since is
 # still taken, below, since a person asked for that boot.
 if [ "${default}" = "candidate" ]; then
-    if [ "${recordfail}" = "1" ]; then set default=fallback; fi
+    if [ "${recordfail}" = "1" ]; then set default="advanced>fallback"; fi
 fi
 # A repair is not one boot. Rewriting a root takes minutes, and a machine that
 # lost power in the middle of one would come back to a kernel that cannot mount
@@ -423,7 +468,7 @@ fi
 # default as well as a one-boot trial, and an administrator leaves it there
 # until the repair is finished.
 if [ "${saved_entry}" = "recovery" ]; then
-    set default=recovery
+    set default="advanced>recovery"
 fi
 if [ "${next_entry}" = "candidate" ]; then
     set default=candidate
@@ -431,25 +476,25 @@ if [ "${next_entry}" = "candidate" ]; then
     save_env next_entry
 fi
 if [ "${next_entry}" = "fallback" ]; then
-    set default=fallback
+    set default="advanced>fallback"
     set next_entry=
     save_env next_entry
 fi
 if [ "${next_entry}" = "recovery" ]; then
-    set default=recovery
+    set default="advanced>recovery"
     set next_entry=
     save_env next_entry
 fi
-# One boot of the text entry or of the entry with no desktop, which only a
-# host that edits the block arms; bootctl does not, and nothing saves either
-# as the default.
+# One boot of the old text screen or of the console with no desktop, which
+# only a host that edits the block arms; bootctl does not, and nothing saves
+# either as the default.
 if [ "${next_entry}" = "text" ]; then
-    set default=text
+    set default="advanced>text"
     set next_entry=
     save_env next_entry
 fi
 if [ "${next_entry}" = "console" ]; then
-    set default=console
+    set default=RACH2_CONSOLE_ID
     set next_entry=
     save_env next_entry
 fi
@@ -478,9 +523,9 @@ sedq() { printf '%s' "$1" | sed 's/[\\&|]/\\&/g'; }
 fat_uuid() { printf '%s' "$1" | tr 'a-f' 'A-F' | sed 's/^\(....\)\(....\)$/\1-\2/'; }
 MULTIBOOT=multiboot2
 MODULE=module2
-RECOVERY_TITLE="Start the Rach2 recovery system (not yet built)"
+RECOVERY_TITLE="Rach2 recovery, to repair or rewrite this disk (not yet built)"
 if [ -n "$RECOVERY_KERNEL" ] && [ -n "$RECOVERY_IMAGE" ]; then
-    RECOVERY_TITLE="Start the Rach2 recovery system"
+    RECOVERY_TITLE="Rach2 recovery, to repair or rewrite this disk"
 fi
 sed -e "s|RACH2_DHCP_TOKENS|$(sedq "$DHCP_APPEND")|" \
     -e "s|RACH2_MULTIBOOT|$MULTIBOOT|" \
@@ -492,6 +537,8 @@ sed -e "s|RACH2_DHCP_TOKENS|$(sedq "$DHCP_APPEND")|" \
     -e "s|RACH2_RECOVERY_SERIAL|$(fat_uuid $RECOVERY_SERIAL)|" \
     -e "s|RACH2_RECOVERY_TITLE|$(sedq "$RECOVERY_TITLE")|" \
     -e "s|RACH2_APPEND_TOKENS|$(sedq "$EXTRA_APPEND")|" \
+    -e "s|RACH2_FALLBACK_NUMBER|$FALLBACK|" \
+    -e "s|RACH2_CONSOLE_ID|$CONSOLE_ID|" \
     "$GRUB_CFG" > "$GRUB_CFG.new"
 mv "$GRUB_CFG.new" "$GRUB_CFG"
 

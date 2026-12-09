@@ -54,9 +54,14 @@ clears it with
 once user space runs, and while it stays set the menu boots the fallback.
 A committed kernel that panics at boot therefore resets once, after the
 panic's 30 seconds, into the fallback, and not into itself for ever.
-The menu of a disk installed before this version lacks these lines, and
+Its menu lists an entry for each desktop the root offers, the console's,
+and the submenu
+.Dq Advanced options
+with the previous kernel, the old text screen and recovery
+.Pq Xr rach2 7 .
+The menu of a disk installed before this version has another layout, and
 .Fl -update
-adds them, as below.
+gives it this one, as below.
 On the installed machine,
 .Ql bootctl grub
 replaces the BIOS core in the BIOS boot partition; on a disk installed
@@ -378,8 +383,8 @@ finishes it, below.
 .Pp
 The optional
 .Fl -console Cm term
-sets the installed root's candidate, fallback, text and no-desktop boot
-lines in
+sets the installed root's boot lines, those of the desktops, the console,
+the previous kernel and the old text screen, in
 .Pa /boot/grub/grub.cfg
 on partition 1 to carry
 .Ql rach2.console=term
@@ -682,42 +687,47 @@ rewrites a slot in place, never grows it, and refuses a kernel in a
 smaller one.
 A boot partition with no room for the copy keeps its slot, with a note.
 .Pp
-A menu in
+The menu in
 .Pa /boot/grub/grub.cfg
-on partition 1 that lacks the recordfail lines described above, the menu
-of a disk installed before this version, is given them: each entry that
-boots the candidate slot sets
+on partition 1 is then given the layout of the menus this version makes,
+for the desktops that the new root's
+.Pa /usr/share/rach2/desktops
+offers, in the order xfce, sway, kiosk and then the rest sorted: an entry
+for each, the first with the id
+.Ql candidate ,
+then
+.Dq Rach2 on the console, with no desktop ,
+then the submenu
+.Dq Advanced options
+with
+.Dq Rach2 with the previous kernel ,
+.Dq Rach2 on the old text screen, for old programs
+and the recovery system, and the saved default's tests, with
+.Ql set fallback
+naming the submenu.
+Each entry of the candidate sets
 .Ql recordfail=1
-and saves it before it loads the kernel, and the test that boots the
-fallback while it stays set follows the saved default's candidate line.
+and saves it before it loads the kernel, as described above.
+The entries are made from the menu's own: the candidate's search and boot
+lines for the desktops and the console, with the entry's own
+.Ql rach2.desktop=NAME
+right after its
+.Ql rach2.slot
+word and every other
+.Ql rach2.desktop
+word taken off; the text entry's, or the candidate's when it has none, for
+the old text screen; and the fallback's and recovery's as they are; so the
+root, network and console words of the machine's menu stay.
 The new menu is replaced as described under
 .Sx Replacing a boot file ,
 and checked with
 .Ql bootctl --target DISKp1 status
 before the trial is armed.
-A menu that has the test is left as it is, and so, with a note, is one
-with no candidate entry or no such line.
+A menu that has this layout for the new root's desktops already is left
+as it is, byte for byte, and so, with a note, is one with no candidate,
+fallback or recovery entry.
 A menu that cannot be read, or whose new copy cannot be made and written
 whole, ends the update with the new root written and no trial armed.
-.Pp
-A menu in
-.Pa /boot/grub/grub.cfg
-on partition 1 that lacks the entry
-.Dq Start Rach2 with no desktop ,
-the menu of a disk installed before this version, is given it after its
-text entry, so that the numbers of the entries before it stay: a copy of
-the text entry with the id
-.Ql console ,
-.Ql gfxpayload=auto ,
-and
-.Ql rach2.desktop=console
-on its boot line, which starts the installed root with the screen left to
-the console
-.Pq Xr desktop 7 .
-It is replaced and checked as the recordfail lines are.
-A menu that has the entry is left as it is, and so, with a note, is one
-with no text entry; one whose text entry does not convert, as one with no
-boot line, ends the update as for the recordfail lines.
 .Pp
 Both kernel entries boot the same root; recovery runs from RAM.
 After the update, the new root is armed for one trial boot.

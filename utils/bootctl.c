@@ -1047,7 +1047,7 @@ static int write_trial_menu(const char *spec, const char *serial, const char *to
     }
     w = snprintf((char *)text + len, sizeof(text) - len,
                  "%s"
-                 "menuentry \"Start Rach2 once from the root image %s\" --id trialroot {\n"
+                 "menuentry \"Rach2 once from the root image %s\" --id trialroot {\n"
                  "    search --no-floppy --fs-uuid --set=root %s\n"
                  "    multiboot2 /boot/kernel rach2.rootimage=%s rach2.slot=trialroot%s\n"
                  "    if [ \"$grub_platform\" = pc ]; then set gfxpayload=auto; fi\n"

@@ -48,11 +48,13 @@
 # GRUB's EFI image is beside IMAGE: it keeps its MBR, and its boot partition
 # becomes the EFI system partition.
 #
-# An update gives a menu that lacks them the recordfail lines and the entry
-# with no desktop that tools/image/mkdisk_grub.sh now writes.
+# An update gives the boot menu the layout tools/image/mkdisk_grub.sh now
+# writes, with an entry for each desktop the new root offers, unless it has
+# that layout already.
 #
-# `--console term` gives the installed root's candidate, fallback, text and
-# no-desktop entries one rach2.console=term token, and `--i915` one rach2.i915 token,
+# `--console term` gives each entry of the installed root, the desktops',
+# the console's, the previous kernel's and the old text screen's, one
+# rach2.console=term token, and `--i915` one rach2.i915 token,
 # which binds the Intel graphics driver to the machine's chip. Recovery
 # entries are left as they are; without these options the update leaves the
 # menu unchanged.
@@ -2069,135 +2071,225 @@ menu_has() { # menu_has FILE ARG...
     esac
 }
 
-# Give a menu on BOOT written before the recordfail lines what
-# tools/image/mkdisk_grub.sh now writes: `set recordfail=1` and
-# `save_env recordfail` at the top of each entry that boots the candidate
-# slot, and after the saved default's candidate line the test that boots the
-# fallback while recordfail stays set. An update writes only the root and no
-# bootctl verb rewrites the fixed menu, so without this a committed
-# candidate that panics at boot resets into itself for ever. A menu that has
-# the test, or that lacks a candidate entry or the line the test follows, is
-# left as it is; a menu that cannot be read, or whose new copy cannot be
-# made and written whole, ends the run with the root written and no trial
-# armed. The menu is written and put in place, and bootctl reads the
-# partition, as for the console.
-set_update_recordfail() { # set_update_recordfail BOOT
-    mkdir -p "$BOOT_MNT" || die "the boot mount directory could not be made"
-    mount -t vfat "$1" "$BOOT_MNT" || die "$1 would not mount to add its recordfail lines"
-    mounted_boot=$BOOT_MNT
-    console_menu="$BOOT_MNT/boot/grub/grub.cfg"
-    finish_file "$console_menu" || die "the menu of $1 that a stop left could not be put back"
-    console_new="$console_menu.new"
-    # GRUB's saved default line, which the test follows, as written.
-    # shellcheck disable=SC2016
-    rf_line='if [ "${saved_entry}" = "candidate" ]; then set default=candidate; fi'
-    if menu_has "$console_menu" -F 'recordfail}" = "1"'; then
-        rf_said="$1 has its recordfail lines"
-    elif ! menu_has "$console_menu" -E '[ 	]rach2\.slot=candidate([ 	]|$)' ||
-        ! menu_has "$console_menu" -F -x "$rf_line"; then
-        rf_said="$1's menu has no candidate entry or saved default line to give recordfail lines; it is left as it was"
-    else
-        awk '
-        function flush(   i, n) {
-            n = split(entry, line, "\n")
-            print line[1]
-            if (entry ~ /[ \t]rach2\.slot=candidate([ \t]|\n|$)/ &&
-                entry !~ /\n[ \t]*set recordfail=1/) {
-                print "    set recordfail=1"
-                print "    save_env recordfail"
-                entries++
-            }
-            for (i = 2; i <= n; i++)
-                print line[i]
-            entry = ""
-            inside = 0
-        }
-        inside { entry = entry "\n" $0; if ($0 ~ /^}/) flush(); next }
-        /^menuentry[ \t]/ { entry = $0; inside = 1; next }
-        $0 == "if [ \"${saved_entry}\" = \"candidate\" ]; then set default=candidate; fi" {
-            print
-            print "if [ \"${default}\" = \"candidate\" ]; then"
-            print "    if [ \"${recordfail}\" = \"1\" ]; then set default=fallback; fi"
-            print "fi"
-            tests++
-            next
-        }
-        { print }
-        END { if (inside) printf "%s\n", entry; if (entries == 0 || tests != 1) exit 1 }
-    ' "$console_menu" > "$console_new" ||
-            die "$1's menu could not be read, given its recordfail lines and written whole; the new root is on the disk and no trial was armed"
-        publish_file "$console_menu" ||
-            die "the menu with its recordfail lines could not be put in place"
-        rf_said="recordfail: $1 boots the previous kernel after a candidate that never reaches user space"
-    fi
-    console_new=""
-    umount "$BOOT_MNT" || die "$1 would not unmount after adding its recordfail lines"
-    mounted_boot=""
-    bootctl --target "$1" status > /dev/null ||
-        die "$1, its recordfail lines added, is not a boot partition bootctl reads"
-    say "$rf_said"
+# Print the desktops that the root's directory of offered sessions, DIR, its
+# /usr/share/rach2/desktops, names, in the order of the boot menu that
+# tools/image/mkdisk_grub.sh writes: xfce, sway and kiosk, then the rest in
+# sorted order, leaving out a name that is no GRUB id the menu could use.
+menu_desktops() { # menu_desktops DIR
+    md_all=""
+    for md_path in "$1"/*; do
+        [ -f "$md_path" ] || continue
+        md_all="$md_all ${md_path##*/}"
+    done
+    md_out=""
+    # shellcheck disable=SC2086 # the names are split into words on purpose
+    for md in xfce sway kiosk $(printf '%s\n' $md_all | LC_ALL=C sort); do
+        case " $md_all " in *" $md "*) ;; *) continue ;; esac
+        case " $md_out " in *" $md "*) continue ;; esac
+        case "$md" in
+            candidate | fallback | recovery | text | console | advanced | trialroot | *[!a-z0-9_-]* | [!a-z0-9]*)
+                continue
+                ;;
+        esac
+        md_out="${md_out:+$md_out }$md"
+    done
+    echo "$md_out"
 }
 
-# Give a menu on BOOT written before the entry with no desktop what
-# tools/image/mkdisk_grub.sh now writes after the text entry: "Start Rach2
-# with no desktop", the text entry's lines with its id `console`,
-# `gfxpayload=auto` and rach2.desktop=console on its boot line, so that the
-# entry keeps the root, network and console words this machine's text entry
-# has and the numbers of the entries before it stay. A menu that has the
-# entry, or has no text entry, is left as it is; a menu that cannot be read,
-# whose text entry does not convert, or whose new copy cannot be written
-# whole, ends the run with the root written and no trial armed. The menu is
-# written and put in place, and bootctl reads the partition, as for the
-# console.
-set_update_nodesktop() { # set_update_nodesktop BOOT
+# Give the menu on BOOT the layout tools/image/mkdisk_grub.sh now writes for a
+# root that offers DESKTOPS, as menu_desktops gives them: an entry for each,
+# the first with the id `candidate`, then the console with no desktop, then
+# the submenu "Advanced options" with the previous kernel, the old text
+# screen and recovery, and the recordfail lines and the saved default's
+# tests that go with it, `set fallback` naming the submenu. The entries are
+# made from the machine's own: the candidate's search and boot lines for the
+# desktops and the console, each with its own rach2.desktop word after its
+# rach2.slot word and every other rach2.desktop word taken off, the text
+# entry's for the old text screen, or the candidate's when it has none, and
+# the fallback's and recovery's lines as they are, so that the root, network
+# and console words the machine's menu has stay. An update writes only the
+# root and no bootctl verb rewrites the fixed menu, so without this a disk
+# keeps the menu it was installed with. A menu that has the layout for
+# DESKTOPS already is left as it is, byte for byte, and so is one that lacks
+# the candidate's, the fallback's or recovery's entry; a menu that cannot be
+# read, or whose new copy cannot be made and written whole, ends the run with
+# the root written and no trial armed. The menu is written and put in place,
+# and bootctl reads the partition, as for the console.
+set_update_menu() { # set_update_menu BOOT DESKTOPS
     mkdir -p "$BOOT_MNT" || die "the boot mount directory could not be made"
-    mount -t vfat "$1" "$BOOT_MNT" || die "$1 would not mount to add its entry with no desktop"
+    mount -t vfat "$1" "$BOOT_MNT" || die "$1 would not mount to give its menu the desktops' entries"
     mounted_boot=$BOOT_MNT
     console_menu="$BOOT_MNT/boot/grub/grub.cfg"
     finish_file "$console_menu" || die "the menu of $1 that a stop left could not be put back"
     console_new="$console_menu.new"
-    if menu_has "$console_menu" '^menuentry .*[ 	]--id console[ 	]'; then
-        nd_said="$1 has its entry with no desktop"
-    elif ! menu_has "$console_menu" '^menuentry .*[ 	]--id text[ 	]'; then
-        nd_said="$1's menu has no text entry to make the entry with no desktop from; it is left as it was"
-    else
-        awk '
-        inside { entry = entry "\n" $0 }
-        !inside && /^menuentry .*[ \t]--id text[ \t]/ { entry = $0; inside = 1 }
-        { print }
-        inside && /^}/ {
-            inside = 0
-            n = split(entry, line, "\n")
+    # Status 0 with the new menu written, 10 for a menu already laid out for
+    # DESKTOPS and 11 for one that lacks an entry the layout is made from.
+    awk -v desktops="$2" '
+    # nodesk: L with every rach2.desktop word taken off.
+    function nodesk(l) {
+        while (match(l, /[ \t]rach2\.desktop=[^ \t]*/))
+            l = substr(l, 1, RSTART - 1) substr(l, RSTART + RLENGTH)
+        return l
+    }
+    # own: L, a boot line of the candidate, with rach2.desktop=W alone,
+    # right after its rach2.slot word.
+    function own(l, w) {
+        l = nodesk(l)
+        if (match(l, /[ \t]rach2\.slot=candidate/))
+            l = substr(l, 1, RSTART + RLENGTH - 1) " rach2.desktop=" w substr(l, RSTART + RLENGTH)
+        return l
+    }
+    # entry: print an entry of the candidate with boot line L, desktop W and
+    # gfxpayload G, indented by IND.
+    function entry(title, id, l, w, g, ind) {
+        printf "%smenuentry \"%s\" --id %s {\n", ind, title, id
+        printf "%s    set recordfail=1\n%s    save_env recordfail\n", ind, ind
+        printf "%s    %s\n%s    %s\n", ind, line["candidate", "search"], ind, own(l, w)
+        printf "%s    if [ \"$grub_platform\" = pc ]; then set gfxpayload=%s; fi\n", ind, g
+        printf "%s    boot\n%s}\n", ind, ind
+    }
+    function trim(l) { sub(/^[ \t]+/, "", l); return l }
+    {
+        t = trim($0)
+    }
+    !started && t != "" && t !~ /^#/ && t !~ /^(menuentry|submenu)[ \t]/ { head[++nhead] = t; next }
+    t ~ /^submenu[ \t]/ {
+        started = 1
+        insub = 1
+        id = match(t, /--id [^ \t{]+/) ? substr(t, RSTART + 5, RLENGTH - 5) : ""
+        have = have " " id ":"
+        next
+    }
+    t ~ /^menuentry[ \t]/ {
+        started = 1
+        inentry = 1
+        id = match(t, /--id [^ \t{]+/) ? substr(t, RSTART + 5, RLENGTH - 5) : ""
+        etitle[id] = match(t, /"[^"]*"/) ? substr(t, RSTART + 1, RLENGTH - 2) : ""
+        mine = ""
+        next
+    }
+    inentry && t ~ /^}/ {
+        inentry = 0
+        if (insub)
+            sub_ids = sub_ids " " id
+        else
+            have = have " " id ":" mine
+        next
+    }
+    insub && t ~ /^}/ { insub = 0; next }
+    inentry && t ~ /^search[ \t]/ { line[id, "search"] = t; next }
+    inentry && t ~ /^(multiboot|multiboot2)[ \t]/ {
+        line[id, "boot"] = t
+        n = split(t, f, /[ \t]+/)
+        for (i = 1; i < n; i++)
+            if (f[i] ~ /^rach2\.slot=/ && f[i + 1] ~ /^rach2\.desktop=/)
+                mine = substr(f[i + 1], 15)
+        next
+    }
+    inentry && t ~ /^(module|module2)[ \t]/ { line[id, "module"] = t; next }
+    /^set fallback=/ { fallback_line = t }
+    END {
+        nd = split(desktops, d, " ")
+        want = ""
+        for (i = 1; i <= nd; i++)
+            want = want " " (i == 1 ? "candidate" : d[i]) ":" d[i]
+        console_id = nd ? "console" : "candidate"
+        want = want " " console_id ":console advanced:"
+        if (have == want && sub_ids == " fallback text recovery" &&
+            fallback_line == "set fallback=" (nd + 1))
+            exit 10
+        if (line["candidate", "boot"] == "" || line["candidate", "search"] == "" ||
+            line["fallback", "boot"] == "" || line["fallback", "search"] == "" ||
+            line["recovery", "boot"] == "" || line["recovery", "search"] == "")
+            exit 11
+        text = line["text", "boot"] != "" ? line["text", "boot"] : line["candidate", "boot"]
+        rtitle = "Rach2 recovery, to repair or rewrite this disk"
+        if (etitle["recovery"] ~ /not yet built/)
+            rtitle = rtitle " (not yet built)"
+        for (i = 1; i <= nhead; i++)
+            print head[i]
+        print ""
+        print "# The layout of the menu tools/image/mkdisk_grub.sh writes, whose comments"
+        print "# say why; rach2-install --update made it from this machine'"'"'s own menu."
+        print ""
+        for (i = 1; i <= nd; i++) {
+            if (d[i] == "xfce") dt = "Rach2 with the Xfce desktop"
+            else if (d[i] == "sway") dt = "Rach2 with the Sway desktop"
+            else if (d[i] == "kiosk") dt = "Rach2 as a kiosk"
+            else dt = "Rach2 with the " d[i] " desktop"
+            entry(dt, i == 1 ? "candidate" : d[i], line["candidate", "boot"], d[i], "auto", "")
             print ""
-            for (i = 1; i <= n; i++) {
-                l = line[i]
-                if (i == 1) {
-                    if (!sub(/^menuentry "[^"]*"[ \t]+--id text/, "menuentry \"Start Rach2 with no desktop\" --id console", l))
-                        bad = 1
-                } else if (l ~ /^[ \t]*(multiboot|multiboot2)[ \t]/) {
-                    sub(/[ \t]+$/, "", l)
-                    l = l " rach2.desktop=console"
-                    lines++
-                } else {
-                    sub(/gfxpayload=text/, "gfxpayload=auto", l)
-                }
-                print l
-            }
-            added++
         }
-        END { if (added != 1 || lines != 1 || bad) exit 1 }
-    ' "$console_menu" > "$console_new" ||
-            die "$1's menu could not be read, given its entry with no desktop and written whole; the new root is on the disk and no trial was armed"
-        publish_file "$console_menu" ||
-            die "the menu with its entry with no desktop could not be put in place"
-        nd_said="console: $1's menu has the entry that starts the installed root with no desktop"
-    fi
+        entry("Rach2 on the console, with no desktop", console_id, line["candidate", "boot"], "console", "auto", "")
+        print ""
+        print "submenu \"Advanced options\" --id advanced {"
+        print "    menuentry \"Rach2 with the previous kernel\" --id fallback {"
+        print "        " line["fallback", "search"]
+        print "        " nodesk(line["fallback", "boot"])
+        print "        if [ \"$grub_platform\" = pc ]; then set gfxpayload=auto; fi"
+        print "        boot"
+        print "    }"
+        entry("Rach2 on the old text screen, for old programs", "text", text, "console", "text", "    ")
+        print "    menuentry \"" rtitle "\" --id recovery {"
+        print "        " line["recovery", "search"]
+        print "        " line["recovery", "boot"]
+        if (line["recovery", "module"] != "")
+            print "        " line["recovery", "module"]
+        print "        if [ \"$grub_platform\" = pc ]; then set gfxpayload=auto; fi"
+        print "        boot"
+        print "    }"
+        print "}"
+        print ""
+        print "if [ -f /boot/boot.cfg ]; then"
+        print "    source /boot/boot.cfg"
+        print "fi"
+        print ""
+        print "set default=\"advanced>fallback\""
+        print "set fallback=" (nd + 1)
+        print "if [ \"${saved_entry}\" = \"candidate\" ]; then set default=candidate; fi"
+        print "if [ \"${default}\" = \"candidate\" ]; then"
+        print "    if [ \"${recordfail}\" = \"1\" ]; then set default=\"advanced>fallback\"; fi"
+        print "fi"
+        print "if [ \"${saved_entry}\" = \"recovery\" ]; then"
+        print "    set default=\"advanced>recovery\""
+        print "fi"
+        n = split("candidate candidate fallback advanced>fallback recovery advanced>recovery " \
+                  "text advanced>text console " console_id, pair, " ")
+        for (i = 1; i < n; i += 2) {
+            print "if [ \"${next_entry}\" = \"" pair[i] "\" ]; then"
+            print "    set default=" (pair[i + 1] ~ />/ ? "\"" pair[i + 1] "\"" : pair[i + 1])
+            print "    set next_entry="
+            print "    save_env next_entry"
+            print "fi"
+        }
+        print ""
+        print "set timeout=3"
+    }
+    ' "$console_menu" > "$console_new"
+    case $? in
+        0)
+            publish_file "$console_menu" ||
+                die "the menu with the desktops' entries could not be put in place"
+            mu_said="menu: $1 has an entry for each desktop of the root (${2:-none}), the console and the advanced options"
+            ;;
+        10)
+            rm -f "$console_new" || die "the spare menu could not be removed"
+            mu_said="$1's menu has the entries of the root's desktops (${2:-none})"
+            ;;
+        11)
+            rm -f "$console_new" || die "the spare menu could not be removed"
+            mu_said="$1's menu lacks the candidate's, the fallback's or recovery's entry to make the new menu from; it is left as it was"
+            ;;
+        *)
+            die "$1's menu could not be read, given the desktops' entries and written whole; the new root is on the disk and no trial was armed"
+            ;;
+    esac
     console_new=""
-    umount "$BOOT_MNT" || die "$1 would not unmount after adding its entry with no desktop"
+    umount "$BOOT_MNT" || die "$1 would not unmount after giving its menu the desktops' entries"
     mounted_boot=""
     bootctl --target "$1" status > /dev/null ||
-        die "$1, its entry with no desktop added, is not a boot partition bootctl reads"
-    say "$nd_said"
+        die "$1, its menu given the desktops' entries, is not a boot partition bootctl reads"
+    say "$mu_said"
 }
 
 # Convert the MBR disk being updated, $update_disk, to boot by UEFI as well,
@@ -2594,7 +2686,7 @@ when the boot partition does not read; $unwritten"
     mount -t vfat -o ro "/dev/disk$1p1" "$BOOT_MNT" ||
         die "/dev/disk$1p1 would not mount to look at its recovery entry; $unwritten"
     mounted_boot=$BOOT_MNT
-    rm_entry=$(awk '/^menuentry .*--id recovery /, /^}/' "$BOOT_MNT/boot/grub/grub.cfg" 2>/dev/null)
+    rm_entry=$(awk '/^[ \t]*menuentry .*--id recovery /, /^[ \t]*}/' "$BOOT_MNT/boot/grub/grub.cfg" 2>/dev/null)
     umount "$BOOT_MNT" || die "/dev/disk$1p1 would not unmount"
     mounted_boot=""
     case "$rm_entry" in *"--set=root $rs"*) ;; *)
@@ -3232,6 +3324,8 @@ update put back, and was not removed; the image's keys there remain"
         { mkdir -p "$dir" && chmod 700 "$dir" && chown "$uid:$gid" "$dir"; } ||
             die "the home $home of the account $name could not be made"
     done || exit 1
+    # The desktops the new root offers, which its boot menu names.
+    update_desktops=$(menu_desktops "$TARGET_MNT/usr/share/rach2/desktops")
     sync
     umount "$TARGET_MNT" || die "the new root would not unmount"
     mounted_root=""
@@ -3265,8 +3359,7 @@ root is written and its archive still says an update is in progress; run the upd
     fi
     rm -rf "$keep" "$keep.restore" "$keep.links"
 
-    set_update_recordfail "${update_disk}p1"
-    set_update_nodesktop "${update_disk}p1"
+    set_update_menu "${update_disk}p1" "$update_desktops"
     if [ -n "$update_console" ] || [ -n "$update_i915" ]; then
         set_update_console "${update_disk}p1" "${update_console:+1}" \
             "${update_i915:-0}"
