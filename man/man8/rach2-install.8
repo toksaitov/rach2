@@ -697,6 +697,8 @@ and checked with
 before the trial is armed.
 A menu that has the test is left as it is, and so, with a note, is one
 with no candidate entry or no such line.
+A menu that cannot be read, or whose new copy cannot be made and written
+whole, ends the update with the new root written and no trial armed.
 .Pp
 A menu in
 .Pa /boot/grub/grub.cfg
@@ -714,7 +716,8 @@ the console
 .Pq Xr desktop 7 .
 It is replaced and checked as the recordfail lines are.
 A menu that has the entry is left as it is, and so, with a note, is one
-with no text entry.
+with no text entry; one whose text entry does not convert, as one with no
+boot line, ends the update as for the recordfail lines.
 .Pp
 Both kernel entries boot the same root; recovery runs from RAM.
 After the update, the new root is armed for one trial boot.
