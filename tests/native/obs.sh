@@ -57,11 +57,16 @@
 # configuration home in `private`, and the portal's chooser is turned off by
 # a portal-wlr of the script's own, started in place of the session's with
 # its own settings, `chooser_type=none`, since no person is there to choose
-# the output. Every exit ends what it started, unloads the null sink, and
-# leaves the session as it found it, with the volume at `mixer vol 1`. OBS's
-# log and the figures are printed, since a passed case's workspace is
-# removed. Each row prints `obs: ROW: ...`; the last line is
-# `obs: result: MODE: pass` or `fail: why`, and the status 0 on a pass.
+# the output. OBS's WebSocket server, which listens on every address,
+# requires a password made for the run, kept in `private/config`, a
+# directory of the desktop user's mode 0700. The recording is the one file
+# of `private/rec` that OBS's reply names, and the script reads OBS's log
+# and reads and removes the recording as the desktop user, since that user
+# controls the paths. Every exit ends what it started, unloads the null
+# sink, and leaves the session as it found it, with the volume at `mixer vol
+# 1`. OBS's log and the figures are printed, since a passed case's workspace
+# is removed. Each row prints `obs: ROW: ...`; the last line is `obs:
+# result: MODE: pass` or `fail: why`, and the status 0 on a pass.
 set -eu
 mode=${1:-}
 # shellcheck disable=SC2034 # xfce.sh reads it
@@ -135,6 +140,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 priv=$here/private
+ws_pass=$priv/config/obsws.pass
 [ -d "$priv" ] || fail "no private directory: the case needs the private fixture"
 for f in obsws.py obsdecode.c pattern.c pattern.h consumer.c cc.sh; do
     [ -r "$f" ] || fail "no $f in the workspace"
@@ -206,12 +212,23 @@ profile()
     # the null sink's monitor.
     printf '{"name":"Rach2","current_scene":"Scene","current_program_scene":"Scene","scene_order":[{"name":"Scene"}],"DesktopAudioDevice1":{"id":"pulse_output_capture","versioned_id":"pulse_output_capture","name":"Desktop Audio","settings":{"device_id":"rach2_obs.monitor"},"mixers":255,"volume":1.0,"enabled":true,"muted":false},"sources":[{"id":"scene","versioned_id":"scene","name":"Scene","settings":{"id_counter":1,"items":[{"name":"Screen","id":1,"visible":true,"pos":{"x":0,"y":0},"scale":{"x":1,"y":1},"bounds_type":0,"align":5}]}},{"id":"pipewire-screen-capture-source","versioned_id":"pipewire-screen-capture-source","name":"Screen","settings":{"ShowCursor":false}}]}\n' \
         > "$c/basic/scenes/Rach2.json"
-    printf '{"alerts_enabled":false,"auth_required":false,"first_load":false,"server_enabled":true,"server_password":"","server_port":4455}\n' \
-        > "$c/plugin_config/obs-websocket/config.json"
+    pass=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')
+    [ ${#pass} = 48 ] || fail "no password was made for OBS's WebSocket server"
+    (
+        umask 077
+        printf '{"alerts_enabled":false,"auth_required":true,"first_load":false,"server_enabled":true,"server_password":"%s","server_port":4455}\n' \
+            "$pass" > "$c/plugin_config/obs-websocket/config.json"
+        printf '%s\n' "$pass" > "$ws_pass"
+    )
     printf '[screencast]\nchooser_type=none\n' > "$priv/xdpw.conf"
     chown -R "$desk:$desk" "$priv"
     chmod a+rx "$priv"
+    chmod 0700 "$priv/config"
 }
+
+# ws VERB...: obsws.py's VERB, as a program of the session, with the run's
+# password.
+ws() { as_session python3 "$here/obsws.py" "$ws_pass" "$@"; }
 
 # portal_owner: the pid that owns portal-wlr's name on the session bus.
 portal_owner()
@@ -250,9 +267,9 @@ echo "obs: session: portal-wlr $portal_pid, null sink rach2_obs, module $sink_mo
 in_session "$out/obs.out" env XDG_CONFIG_HOME="$priv/config" XDG_CACHE_HOME="$priv/cache" \
     obs --disable-shutdown-check --profile Rach2 --collection Rach2
 obs_pid=$started
-as_session python3 "$here/obsws.py" wait 60 || fail "OBS's WebSocket server did not answer: $(tail -n 3 "$out/obs.out")"
-as_session python3 "$here/obsws.py" source $canvas_w $canvas_h 60 || fail "the screen source has not the panel's size"
-audio=$(as_session python3 "$here/obsws.py" input 'Desktop Audio') || fail "OBS has no Desktop Audio"
+ws wait 60 || fail "OBS's WebSocket server did not answer: $(tail -n 3 "$out/obs.out")"
+ws source $canvas_w $canvas_h 60 || fail "the screen source has not the panel's size"
+audio=$(ws input 'Desktop Audio') || fail "OBS has no Desktop Audio"
 [ "$audio" = 'kind=pulse_output_capture device_id=rach2_obs.monitor' ] ||
     fail "Desktop Audio is $audio, not the null sink's monitor"
 echo "obs: start: OBS $obs_pid, Desktop Audio $audio"
@@ -265,13 +282,13 @@ grep '^pattern: drawing ' "$out/pattern.log" | tail -n 1
 sleep 2
 
 before=$(vcs0)
-as_session python3 "$here/obsws.py" start || fail "the recording did not start"
+ws start || fail "the recording did not start"
 sleep 3
 in_session "$out/tone.log" paplay --device=rach2_obs "$priv/tone.wav"
 tone_pid=$started
 sleep $((seconds - 3))
-as_session python3 "$here/obsws.py" stats > stats.txt || fail "OBS gave no statistics"
-as_session python3 "$here/obsws.py" stop 60 > stop.txt || fail "the recording did not stop"
+ws stats > stats.txt || fail "OBS gave no statistics"
+ws stop 60 > stop.txt || fail "the recording did not stop"
 after=$(vcs0)
 sed 's/^/obs: stats: /' stats.txt
 file=$(sed -n 's/^path=//p' stop.txt)
@@ -289,11 +306,13 @@ kill -INT "$obs_pid"
 wait_for exited "$obs_pid" || fail "OBS did not exit on SIGINT"
 wait "$obs_pid" || :
 obs_pid=''
-log=''
+found=''
 for l in "$priv/config/obs-studio/logs"/*.txt; do
-    [ -f "$l" ] && log=$l
+    [ -f "$l" ] && found=$l
 done
-[ -n "$log" ] || fail "OBS wrote no log"
+[ -n "$found" ] || fail "OBS wrote no log"
+log=$here/obs.log
+as_desk cat "$found" > "$log" || fail "OBS's log $found could not be read"
 grep -iE 'vaapi|x264|encoder|texture|fallback|pipewire|pulse|output |skipped|lagged|drawn frames|frames output|gpu_encode|error|fail' "$log" |
     sed 's/^/obs: log: /' | head -n 200
 
@@ -325,11 +344,16 @@ echo "obs: frames: $output output, $1 of $2 skipped for encoding lag; Linux's $l
 [ $(($1 * 100)) -le "$2" ] || fail "frames: $1 of $2 skipped for encoding lag, over 1%"
 
 # file, pattern, tone
-[ -n "$file" ] && [ -s "$file" ] || fail "file: OBS named no recording, or an empty one: ${file:-none}"
-echo "obs: file: $file, $(wc -c < "$file") bytes"
-bin/obsdecode measure "$file" $canvas_w 1000 -12 > decode.txt || fail "file: the recording did not decode"
+name=${file#"$priv/rec/"}
+case $name in
+    "$file" | '' | */* | . | ..) fail "file: OBS named ${file:-no file}, not a file of $priv/rec" ;;
+esac
+size=$(as_desk stat -c %s -- "$file") && [ "$size" -gt 0 ] ||
+    fail "file: OBS's recording $file is empty or cannot be read"
+echo "obs: file: $file, $size bytes"
+as_desk bin/obsdecode measure "$file" $canvas_w 1000 -12 > decode.txt || fail "file: the recording did not decode"
 cat decode.txt
-rm -f "$file"
+as_desk rm -f -- "$file"
 video=$(sed -n 's/^obsdecode: video: \([^ ]*\) \([0-9x]*\), \([0-9]*\) frames$/\1 \2 \3/p' decode.txt)
 # shellcheck disable=SC2086 # the decoder's words
 set -- $video
