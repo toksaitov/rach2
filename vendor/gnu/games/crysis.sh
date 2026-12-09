@@ -14,10 +14,11 @@ die()
 }
 
 # Show an error in GTK's message dialog until the user closes it, for the
-# menu's entry, which gives the script no terminal to print on.
+# menu's entry, which gives the script no terminal to print on. Debian's
+# python3-gi is built for its Python 3.13.
 show()
 {
-    python3 - "$1" <<'EOF'
+    /usr/bin/python3.13 - "$1" <<'EOF'
 import sys
 import gi
 gi.require_version("Gtk", "3.0")
