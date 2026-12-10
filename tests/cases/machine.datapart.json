@@ -41,7 +41,7 @@
         {"assertion_id": "trial-boots", "checks": "the next boot logs in to the image's root with the image's password, its line has rach2.slot=trialroot, a loop device is its root and the data partition is at /data, and bootctl says it booted trialroot", "source": "scenario"},
         {"assertion_id": "trial-once", "checks": "the boot after it starts the installed root from the candidate's line again", "source": "scenario"},
         {"assertion_id": "room-made", "checks": "a disk installed with the root grown whole has no entry 6; rach2-install --data shrinks the root to 96 MiB and makes the data partition and its file system, a second run finds each step done, and both file systems check clean", "source": "scenario"},
-        {"assertion_id": "room-boots", "checks": "the disk boots its shrunk root, and its data partition mounts and takes a file", "source": "scenario"}
+        {"assertion_id": "room-boots", "checks": "the disk boots its shrunk root, init mounts its data partition at /data by /etc/fstab, and it takes a file", "source": "scenario"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},

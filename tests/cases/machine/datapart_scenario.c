@@ -199,12 +199,15 @@ static void make_room(struct drive *d, struct etude_case *c)
     drive_expect(d, "ROOMDONE");
 }
 
-/** Boot the disk given room, log in, and mount its data partition. */
+/**
+ * Boot the disk given room, log in, and write to its data partition, which
+ * init has mounted at /data by the line /etc/fstab gives it.
+ */
 static void room_boots(struct drive *d, struct etude_case *c)
 {
     repair_login(d, c, "room-installed", REPAIR_NEWPASS);
     drive_send(d, "%s",
-               "mkdir -p /d && mount -t ext2 /dev/disk0p6 /d && echo here > /d/f && umount /d && "
+               "grep -q '^/dev/disk0p6 /data ext2 rw' /proc/mounts && echo here > /data/f && "
                "echo ROOM\"\"MOUNTED");
     drive_expect(d, "ROOMMOUNTED");
 }
