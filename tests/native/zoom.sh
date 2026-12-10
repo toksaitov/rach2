@@ -231,7 +231,7 @@ class Meeting(zoom.Meeting):
     the camera on run: a join or a hold that fails, STOP or no answer, ends
     Zoom, and selfview, level and leave then fail without running."""
 
-    answered = False
+    cleared = False
 
     def end(self):
         """End every process of Zoom in the session, which leaves the
@@ -248,7 +248,7 @@ class Meeting(zoom.Meeting):
     def checked(self):
         """Refuse a row that would turn the camera on unless the
         participant check was answered GO."""
-        if not self.answered:
+        if not self.cleared:
             raise zoom.Failed("not run: the participant check was not answered go")
 
     def save(self, name):
@@ -268,7 +268,7 @@ class Meeting(zoom.Meeting):
             zoom.say("zoom: participants: no go at %s; Zoom ended: pids %s" %
                      (time.strftime("%H:%M:%S"), self.end()))
             raise
-        self.answered = True
+        self.cleared = True
         return joined
 
     def hold(self, joined):
