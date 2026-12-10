@@ -39,11 +39,12 @@
 # machine that is already installed, without moving its partitions. The account
 # files, the SSH policy, the console's keymap, the time zone, the saved Wi-Fi
 # networks, the machine's identifiers, its kept sound and backlight levels, the
-# kiosk's configuration, the server's host keys, the accounts' own keys and the
-# home directories, root's among them, are copied off the root first and written
-# back afterwards, so a password changed after the install is still the
-# machine's password, a saved network still joins, and an agent signed in there
-# is still signed in. The image's accounts, groups and group members that the
+# kiosk's configuration, its /etc/fstab, the server's host keys, the accounts'
+# own keys and the home directories, root's among them, are copied off the root
+# first and written back afterwards, so a password changed after the install is
+# still the machine's password, a saved network still joins, and an agent
+# signed in there is still signed in. A kept /etc/fstab without a line for
+# /data gains the image's. The image's accounts, groups and group members that the
 # machine lacks are merged into its account files, as merge_accounts says. The
 # root is grown again into its partition. The machine is saved to its recovery
 # system for the whole of the write and the new root is armed for one trial
@@ -113,12 +114,13 @@ KEEP_STORE=rach2-update-keep
 # The machine's own files an update keeps and the archive holds: the accounts,
 # the SSH policy, the console's keymap, the time zone's name, the networks
 # wifi(1) has saved, the machine's identifiers, the levels init keeps across a
-# reboot and the kiosk's configuration, which names its program, as the boot
-# menu does. /etc/localtime is not among them: it is a link into the root's
-# own zone database, which an update makes again from the name (set_zone).
+# reboot, the kiosk's configuration, which names its program, as the boot
+# menu does, and the file systems init mounts at boot. /etc/localtime is not
+# among them: it is a link into the root's own zone database, which an update
+# makes again from the name (set_zone).
 CONFIG_FILES="etc/passwd etc/group etc/shadow etc/rach2/sshd.conf etc/vconsole.conf
 etc/timezone etc/wpa_supplicant/wlan0.conf etc/machine-id var/lib/ipv6-stable-secret
-var/lib/backlight var/lib/mixer var/lib/mixer.mute etc/rach2/weston-kiosk.ini"
+var/lib/backlight var/lib/mixer var/lib/mixer.mute etc/rach2/weston-kiosk.ini etc/fstab"
 ARCHIVE_NEEDS="etc/passwd etc/group etc/shadow"
 # The recovery system's key, on the recovery partition, where its init reads it.
 RECOVERY_KEYS_FILE=boot/recovery_authorized_keys
@@ -3379,6 +3381,13 @@ EOF
         die "the image's accounts could not be merged with the machine's"
     printf '%s\n' "$merged" | give_ids "$TARGET_MNT" ||
         die "the image's files of an account or group given a new id could not be given it"
+    # The image's line for the data partition, which a machine's fstab kept
+    # from a root older than the line gains below.
+    data_line=""
+    if [ -f "$TARGET_MNT/etc/fstab" ]; then
+        data_line=$(awk '$1 !~ /^#/ && $2 == "/data"' "$TARGET_MNT/etc/fstab") ||
+            die "the image's /etc/fstab could not be read"
+    fi
     for f in $CONFIG_FILES; do
         case "$f" in
             etc/passwd | etc/group | etc/shadow) from=$accounts ;;
@@ -3390,6 +3399,14 @@ EOF
             keep_copy "$from/$f" "$TARGET_MNT/$f" || die "$f could not be put back"
         fi
     done
+    if [ -n "$data_line" ] && [ -f "$keep/etc/fstab" ] &&
+        [ -z "$(awk '$1 !~ /^#/ && $2 == "/data"' "$TARGET_MNT/etc/fstab")" ]; then
+        add_lines "$TARGET_MNT/etc/fstab" "$data_line" ||
+            die "the data partition's line could not be added to /etc/fstab"
+        cp "$TARGET_MNT/etc/fstab" "$keep/etc/fstab" ||
+            die "the copy of the configuration could not be given /etc/fstab"
+        say "added the data partition's line to the machine's /etc/fstab"
+    fi
     # The zone --zone names, or else the machine's own, made again in the new
     # root's database; the copy then holds the zone the root shows, for the
     # archive refreshed below and an update run again after a stop.

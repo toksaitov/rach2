@@ -1,4 +1,4 @@
-.Dd December 9, 2026
+.Dd December 10, 2026
 .Dt RACH2-INSTALL 8
 .Os
 .Sh NAME
@@ -292,6 +292,7 @@ the saved networks in
 .Pa /etc/machine-id ,
 the kiosk's
 .Pa /etc/rach2/weston-kiosk.ini ,
+.Pa /etc/fstab ,
 and from
 .Pa /var/lib
 the sound and backlight levels and the IPv6 secret, where the root has them,
@@ -471,6 +472,16 @@ own database.
 A zone the new root's database lacks leaves the image's zone, and the
 installer says so.
 .Pp
+The update keeps the machine's
+.Pa /etc/fstab
+in place of the image's, and adds to it the image's line for
+.Pa /data
+when it has no line of its own for that directory, so that
+.Xr init 8
+mounts the data partition on a machine installed before the line, and
+says:
+.Dl rach2-install: added the data partition's line to the machine's /etc/fstab
+.Pp
 Before replacing a readable root, the installer copies its account files,
 SSH policy,
 .Pa /etc/vconsole.conf ,
@@ -478,7 +489,9 @@ its time zone's name,
 saved Wi-Fi networks, machine identifiers, kept sound and backlight levels,
 the kiosk's configuration,
 .Pa /etc/rach2/weston-kiosk.ini ,
-server host keys, account keys, including root's keys, and the home
+the file systems
+.Pa /etc/fstab
+names, server host keys, account keys, including root's keys, and the home
 directories:
 .Pa /home ,
 root's home
