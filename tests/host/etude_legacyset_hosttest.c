@@ -2287,8 +2287,7 @@ static void test_cases_refused(void)
         {"badguest", "cases/badguest/disk.json",
          "fixture.badguest.one: the disk etude-guest is in no disk fixture"},
         {"badguest", "cases/badguest/forwards.json",
-         "fixture.badguest.one: the case needs loop devices or host locks, which the set driver "
-         "does not give"}};
+         "fixture.badguest.one: the case needs loop devices, which the set driver does not give"}};
     static struct etude_legacy_member m[sizeof(rows) / sizeof(rows[0])];
     static struct run r[sizeof(rows) / sizeof(rows[0])];
     static char names[sizeof(rows) / sizeof(rows[0])][32];
