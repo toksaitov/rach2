@@ -24,7 +24,7 @@
 #define T          "2026-10-10T00:00:00Z"
 #define BRANCH     "milestone/07-seven"
 /* The digests release.sha256 gives the kernel and the root in a row of the
- * install, which the machine's /dev/shm then holds. */
+ * install, which the machine's /dev/shm and /tmp then hold. */
 #define KERNEL_SUM "3333333333333333333333333333333333333333333333333333333333333333"
 #define ROOT_SUM   "4444444444444444444444444444444444444444444444444444444444444444"
 /* The bootctl the build made, which the recovery trial's fallback sends. */
@@ -498,7 +498,7 @@ static int sent_sum(const char *file, const char *name)
     return 0;
 }
 /* The compressed root of a build that RELEASE_TEST_SLOTS installs; the mock's
- * /dev/shm/root.ext2.gz hashes as this text does. */
+ * /tmp/root.ext2.gz hashes as this text does. */
 #define PACKED "the build's compressed root\n"
 /**
  * Answer the commands of the install step on a machine whose installer
@@ -506,9 +506,9 @@ static int sent_sum(const char *file, const char *name)
  * moves the disk to the larger slots; `full`, --slots finds no room; and
  * `reset`, the slots were moved before a reset that left the old root
  * running, whose bootctl cannot arm the trial of recovery, and a reboot
- * comes up in recovery. /dev/shm holds the build's kernel and compressed
- * root, and the installer, once started, ends 1, which ends the row before
- * the trial boot.
+ * comes up in recovery. /dev/shm holds the build's kernel and /tmp its
+ * compressed root, and the installer, once started, ends 1, which ends the
+ * row before the trial boot.
  */
 static int install_mock(const char *command)
 {
@@ -529,11 +529,11 @@ static int install_mock(const char *command)
         puts("1");
         return 0;
     }
-    if (!strcmp(command, "sha256sum /dev/shm/root.ext2.gz /dev/shm/kernel 2> /dev/null")) {
+    if (!strcmp(command, "sha256sum /tmp/root.ext2.gz /dev/shm/kernel 2> /dev/null")) {
         append(ev("RELEASE_TEST_CALLS"), "machine read\n");
         snprintf(packed, sizeof(packed), "%s/state/wt/build/x86_64/images/os-real-gnu.ext2.gz",
                  ev("FLOW_WORK"));
-        if (sent_sum(packed, "/dev/shm/root.ext2.gz"))
+        if (sent_sum(packed, "/tmp/root.ext2.gz"))
             return 1;
         puts(KERNEL_SUM "  /dev/shm/kernel");
         return 0;
@@ -4355,7 +4355,7 @@ static int install_row(struct release *r)
             fx_has(r->script, "if [ -n \"$zone\" ] && zone_option; then\n"
                               "            install_words=\"$install_words --zone $zone\"") &&
             fx_has(r->script, "setsid sh -c 'rach2-install $install_words --update "
-                              "/dev/shm/root.ext2.gz /dev/disk$disk") &&
+                              "/tmp/root.ext2.gz /dev/disk$disk") &&
             fx_has(r->script, "fail install \"the installed menu on $p1 lacks "
                               "rach2.i915: $bare\"") &&
             fx_has(r->script, "fail trial \"the trial boot's command line lacks "

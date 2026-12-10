@@ -210,9 +210,12 @@
 #   recovery system again, which is then the build's. The old kernel and
 #   root stay as they were, so a recovery system that does not start leaves
 #   a machine that a power cycle returns to them.
-# * transfer: the kernel and the gzip-compressed root go to the recovery
-#   system's /dev/shm, each checked by SHA-256, with the uncompressed root's
-#   digest beside it in root.ext2.sha256.
+# * transfer: the kernel goes to the recovery system's /dev/shm and the
+#   gzip-compressed root to its /tmp, each checked by SHA-256, with the
+#   uncompressed root's digest beside it in root.ext2.sha256. The root and
+#   the installer's copy of the old root's homes, which it keeps in /dev/shm,
+#   are each a tmpfs of half the machine's memory, and together they do not
+#   fit in one.
 # * kernel and install: a build whose `rach2-install` has `--slots` moves a
 #   disk with kernel slots smaller than the build's to them first, since the
 #   build's bootctl refuses a kernel in a smaller slot; the move saves the
@@ -1086,22 +1089,23 @@ install()
     root=$(digest images/os-real-gnu.ext2)
     packed=$(shasum -a 256 "$files/os-real-gnu.ext2.gz" | cut -d ' ' -f 1)
     if [ -z "$started" ] && { ! done_ transfer ||
-        [ "$(lenovo 'sha256sum /dev/shm/root.ext2.gz /dev/shm/kernel 2> /dev/null' |
+        [ "$(lenovo 'sha256sum /tmp/root.ext2.gz /dev/shm/kernel 2> /dev/null' |
             awk '{ printf "%s ", $1 }')" != "$packed $(digest rach2/kernel) " ]; }; then
         step=transfer
-        lenovo 'rm -f /dev/shm/kernel /dev/shm/root.ext2 /dev/shm/root.ext2.gz /dev/shm/root.ext2.sha256' ||
+        lenovo 'rm -f /dev/shm/kernel /dev/shm/root.ext2 /dev/shm/root.ext2.gz /dev/shm/root.ext2.sha256 \
+            /tmp/root.ext2.gz /tmp/root.ext2.sha256' ||
             later "the machine does not answer"
-        free=$(lenovo "df -k /dev/shm | awk 'NR == 2 { print \$4 }'")
+        free=$(lenovo "df -k /tmp | awk 'NR == 2 { print \$4 }'")
         need=$(($(wc -c < "$files/os-real-gnu.ext2.gz") / 1024 + 262144))
         [ "${free:-0}" -gt "$need" ] ||
-            fail transfer "/dev/shm has $free KiB free and the compressed root needs $need"
+            fail transfer "/tmp has $free KiB free and the compressed root needs $need"
         send "$files/../rach2/kernel" /dev/shm/kernel
-        lenovo 'cat > /dev/shm/root.ext2.gz' < "$files/os-real-gnu.ext2.gz" ||
+        lenovo 'cat > /tmp/root.ext2.gz' < "$files/os-real-gnu.ext2.gz" ||
             fail transfer "the root did not arrive"
-        [ "$(lenovo 'sha256sum /dev/shm/root.ext2.gz' | cut -d ' ' -f 1)" = "$packed" ] ||
+        [ "$(lenovo 'sha256sum /tmp/root.ext2.gz' | cut -d ' ' -f 1)" = "$packed" ] ||
             fail transfer "the compressed root on the machine does not hash as the build's"
-        lenovo "echo $root > /dev/shm/root.ext2.sha256" || fail transfer "no digest file"
-        mark transfer "kernel and compressed root in /dev/shm"
+        lenovo "echo $root > /tmp/root.ext2.sha256" || fail transfer "no digest file"
+        mark transfer "kernel in /dev/shm and compressed root in /tmp"
     fi
     if [ -z "$started" ]; then
         if ! done_ kernel; then
@@ -1126,7 +1130,7 @@ install()
         if [ -n "$zone" ] && zone_option; then
             install_words="$install_words --zone $zone"
         fi
-        lenovo "setsid sh -c 'rach2-install $install_words --update /dev/shm/root.ext2.gz /dev/disk$disk \
+        lenovo "setsid sh -c 'rach2-install $install_words --update /tmp/root.ext2.gz /dev/disk$disk \
             > /dev/shm/install.log 2>&1; echo \$? > /dev/shm/install.status' \
             > /dev/null 2>&1 < /dev/null &" || fail install "the installer could not be started"
         say "install: rach2-install $install_words --update runs on the machine"
