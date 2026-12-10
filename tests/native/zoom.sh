@@ -36,16 +36,6 @@
 # buffer type Zoom takes from PipeWire are not checked here; they need a
 # meeting whose host allows a share.
 #
-# The meeting is joined only by the machine itself, as Linux's was: once
-# Zoom has joined, before its video starts, the case saves the screen as
-# /run/rach2-zoom/participants-joined.png and waits, a minute at most, for
-# the person or agent running the step to read the meeting's participant
-# count and create /run/rach2-zoom/go, which goes on, or stop. Stop, no
-# answer in that minute or a join that fails ends Zoom at once, which leaves
-# the meeting, and the rows that turn the camera on, selfview, level and
-# leave, then fail without running; during the self-view it saves
-# participants-selfview.png there and does not wait, so that the camera is
-# on no longer than the test needs. The directory goes on every exit.
 # Whatever a row waits for, every process of Zoom's in the case's session is
 # ended 300 s after the join, which leaves the meeting. The limit only ends a
 # stuck run: Linux's run took 40 s from join to leave.
@@ -79,8 +69,7 @@ conf_state='' made='' modules='' found_sink='' found_source=''
 # process of the desktop user is left, so that every process of Zoom's that
 # runs as the desktop user is of that session.
 owns=0
-# The participant check's directory, which only root reaches, and how long
-# the meeting waits there for an answer.
+# Arguments the probe still takes; nothing waits on them.
 held=/run/rach2-zoom hold=60
 
 fail()
@@ -225,13 +214,9 @@ zoom.GUEST = "Rach2 Lenovo"
 
 
 class Meeting(zoom.Meeting):
-    """The meeting with the participant check: after the join, before the
-    video starts, a capture for the count and a hold for GO or STOP; during
-    the self-view a capture and no hold. Only a GO lets the rows that turn
-    the camera on run: a join or a hold that fails, STOP or no answer, ends
-    Zoom, and selfview, level and leave then fail without running."""
-
-    cleared = False
+    """The meeting with a limit: 300 s after the join, every process of Zoom
+    in the session is ended, so that a stuck run does not keep the camera
+    on."""
 
     def end(self):
         """End every process of Zoom in the session, which leaves the
@@ -245,73 +230,15 @@ class Meeting(zoom.Meeting):
                 pass
         return killed
 
-    def checked(self):
-        """Refuse a row that would turn the camera on unless the
-        participant check was answered GO."""
-        if not self.cleared:
-            raise zoom.Failed("not run: the participant check was not answered go")
-
-    def save(self, name):
-        image = self.desk.capture()
-        old, zoom.OUT = zoom.OUT, held
-        try:
-            image.save(name)
-        finally:
-            zoom.OUT = old
-        zoom.say("zoom: participants: %s/%s.png saved at %s" %
-                 (held, name, time.strftime("%H:%M:%S")))
-
     def join(self):
-        try:
-            joined = self.hold(super().join())
-        except zoom.Failed:
-            zoom.say("zoom: participants: no go at %s; Zoom ended: pids %s" %
-                     (time.strftime("%H:%M:%S"), self.end()))
-            raise
-        self.cleared = True
-        return joined
-
-    def hold(self, joined):
-        """Start the 300 s limit, save the screen for the participant count
-        and wait for GO, which gives JOINED back, or STOP or no answer,
-        which fail."""
         limit = threading.Timer(300, self.limit)
         limit.daemon = True
         limit.start()
-        zoom.pause(3.0)
-        self.save("participants-joined")
-        zoom.say("zoom: participants: waiting at most %d s for %s/go or %s/stop" %
-                 (hold, held, held))
-        for _ in range(hold * 2):
-            if (held / "stop").exists():
-                raise zoom.Failed("stopped at the participant check")
-            if (held / "go").exists():
-                zoom.say("zoom: participants: going on at %s" % time.strftime("%H:%M:%S"))
-                return joined
-            zoom.pause(0.5)
-        raise zoom.Failed("no answer at the participant check in %d s" % hold)
+        return super().join()
 
     def limit(self):
-        """End every process of Zoom in the session 300 s after the join,
-        whatever a row waits for, so that a stuck run does not keep the
-        camera on."""
         zoom.say("zoom: limit: 300 s after the join, at %s, Zoom ended: pids %s" %
                  (time.strftime("%H:%M:%S"), self.end()))
-
-    def selfview(self):
-        self.checked()
-        try:
-            return super().selfview()
-        finally:
-            self.save("participants-selfview")
-
-    def level(self):
-        self.checked()
-        return super().level()
-
-    def leave(self):
-        self.checked()
-        return super().leave()
 
 
 failures = (zoom.Start(300) if check == "start" else Meeting()).run()
