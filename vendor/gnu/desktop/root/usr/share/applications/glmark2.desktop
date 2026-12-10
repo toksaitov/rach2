@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=glmark2
+Comment=Benchmark OpenGL rendering in a window
+Exec=glmark2-wayland
+TryExec=glmark2-wayland
+Icon=utilities-system-monitor
+Terminal=false
+Type=Application
+Categories=System;Monitor;

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=vkcube
+Comment=Spin a cube drawn with Vulkan
+Exec=vkcube
+TryExec=vkcube
+Icon=applications-graphics
+Terminal=false
+Type=Application
+Categories=Graphics;
