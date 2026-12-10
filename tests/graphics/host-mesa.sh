@@ -99,7 +99,7 @@ while read -r name _ url sum; do
     dpkg-deb -x "$debs/${url##*/}" "$new" || die "cannot unpack ${url##*/}"
 done < "$list"
 [ -f "$new/usr/lib/x86_64-linux-gnu/gbm/dri_gbm.so" ] || die "refused: the packages have no gbm backend"
-rm -rf "$out/root"
+rm -rf "${out:?}/root"
 mv "$new" "$out/root"
 new=
 awk '$1 !~ /^#/ && NF == 4 { print $1, $2 }' "$list" > "$out/stamp.new"
