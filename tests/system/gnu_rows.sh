@@ -590,10 +590,18 @@ row_utillinux() {
     has "lsblk" "$(lsblk -dno NAME,TYPE)" "disk"
     same "findmnt" "$(findmnt -no FSTYPE /)" "ext2"
     # libblkid names ext4 an ext2 volume with extra_isize, as mkext2.sh
-    # makes every root, so the one warning is that /etc/fstab says ext2.
+    # makes every root, so the root's warning is that /etc/fstab says ext2.
+    # On a disk without the data partition, util-linux calls its line, which
+    # has no noauto, an error, although init passes over it for its nofail.
     verify=$(findmnt --verify 2>&1)
-    has "findmnt --verify of /etc/fstab" "$verify" "0 parse errors, 0 errors, 1 warning"
     has "findmnt --verify of /etc/fstab" "$verify" "[W] ext2 does not match with on-disk ext4"
+    if [ -n "$(blkid -L 'Rach2 data' 2>/dev/null)" ]; then
+        has "findmnt --verify of /etc/fstab" "$verify" "0 parse errors, 0 errors,"
+    else
+        has "findmnt --verify of /etc/fstab" "$verify" "0 parse errors, 1 error, 1 warning"
+        has "findmnt --verify of /etc/fstab" "$verify" \
+            "[E] unreachable on boot required source: LABEL=Rach2 data"
+    fi
     mkfifo "$WORK/held" "$WORK/release"
     # shellcheck disable=SC2016 # the dollar is the inner shell's
     flock "$WORK/lock" sh -c 'echo held; read -r _ < "$1"' sh "$WORK/release" > "$WORK/held" &

@@ -36,7 +36,9 @@
 #   installed on the Lenovo; QEMU's gateway and resolver are reached by
 #   address.
 # * /etc/fstab names the root by the label the image tool gives every root,
-#   which findmnt --verify, mount -a and fsck -A read.
+#   which findmnt --verify, mount -a and fsck -A read, and the data partition
+#   by the label rach2-install gives it, `Rach2 data`, which init mounts at
+#   /data at boot, and passes over on a disk without one (`nofail`).
 # * The programs of the ports that are set-id on Debian: util-linux's
 #   newgrp, cronie's crontab, with the group `crontab` and the crontabs'
 #   directory under /var/spool/cron, and shadow's chsh, chfn and gpasswd.
@@ -134,7 +136,7 @@ dir 0755 /etc
 file 0644 /etc/sox.COPYING build/vendor/sox_ng/COPYING
 text 0644 /etc/motd Rach2\n\nThe log of this boot is in /dev/bootlog, for root.\nWhat the services print is in /var/log/services.\nType su to become root.\n\n
 text 0644 /etc/hostname rach2\n
-text 0644 /etc/fstab # The root, by the label every Rach2 root has.\nLABEL=rach2 / ext2 defaults 0 1\n
+text 0644 /etc/fstab # The root, by the label every Rach2 root has, and the data partition,\n# by its label, which init mounts at boot when the disk has one.\nLABEL=rach2 / ext2 defaults 0 1\nLABEL=Rach2\\040data /data ext2 defaults,nofail 0 2\n
 # What the system is, which scripts that tell systems apart read.
 text 0644 /etc/os-release NAME="Rach2"\nPRETTY_NAME="Rach2 1.0.0 with the GNU system"\nID=rach2\nVERSION_ID="1.0.0"\n
 # The server's privilege separation runs as `sshd`, which has no password
@@ -299,9 +301,10 @@ dir 0700 /root/.ssh
 file 0600 /root/.ssh/authorized_keys krffs/authorized_keys
 
 dir 1777 /tmp
-# /data, where the data partition, entry 6 of an installed disk, is mounted
-# by hand, and where tests/native/crysis.sh binds its own; the root carries
-# it, since rach2-install --update keeps no directory made on the old root.
+# /data, where init mounts the data partition, entry 6 of an installed
+# disk, by /etc/fstab, and where tests/native/crysis.sh binds its own; the
+# root carries it, since rach2-install --update keeps no directory made on
+# the old root.
 dir 0755 /data
 dir 0700:1000:1000 /host-work
 dir 0755 /home

@@ -12,6 +12,9 @@
 # * /etc/ifplugd/ifplugd.action and /sbin/ndwatch, which init-metal runs
 #   to follow a change of network, and /etc/sysctl.conf, whose settings
 #   init applies at boot.
+# * /etc/fstab names the root and the data partition by their labels, and
+#   init mounts the data partition at /data at boot when the disk has one;
+#   os-real's RAM image has no data partition to mount.
 # * /root is 0755.
 # * /bin/term and its font, which take 3.8 MiB: os-real's RAM image would
 #   outgrow its size, OS_REAL_MIB in the Makefile.
@@ -171,6 +174,7 @@ file 0644 /etc/openssl.LICENSE build/vendor/openssl/LICENSE.txt
 dir 0700 /etc/dropbear
 text 0644 /etc/motd Rach2\n\nThe log of this boot is in /dev/bootlog, for root.\nWhat the services print is in /var/log/services.\nType su to become root.\n\n
 text 0644 /etc/hostname rach2\n
+text 0644 /etc/fstab # The root, by the label every Rach2 root has, and the data partition,\n# by its label, which init mounts at boot when the disk has one.\nLABEL=rach2 / ext2 defaults 0 1\nLABEL=Rach2\\040data /data ext2 defaults,nofail 0 2\n
 text 0644 /etc/passwd root:x:0:0:root:/root:/bin/sh\ntest:x:1000:1000:test:/home/test:/bin/sh\n
 file 0600 /etc/shadow krffs/shadow
 text 0644 /etc/group root:x:0:\ntest:x:1000:\n
@@ -297,9 +301,10 @@ file 0600 /root/.ssh/authorized_keys krffs/authorized_keys
 # and only a file's owner or root may remove or rename one, so root and the
 # test account can share it.
 dir 1777 /tmp
-# /data, where the data partition, entry 6 of an installed disk, is mounted
-# by hand, and where tests/native/crysis.sh binds its own; the root carries
-# it, since rach2-install --update keeps no directory made on the old root.
+# /data, where init mounts the data partition, entry 6 of an installed
+# disk, by /etc/fstab, and where tests/native/crysis.sh binds its own; the
+# root carries it, since rach2-install --update keeps no directory made on
+# the old root.
 dir 0755 /data
 dir 0755 /home
 dir 0700:1000:1000 /home/test

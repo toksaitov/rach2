@@ -1,4 +1,4 @@
-.Dd November 9, 2026
+.Dd December 10, 2026
 .Dt DISK 7
 .Os
 .Sh NAME
@@ -176,8 +176,14 @@ Its node is
 .Pa /dev/disk0p6
 on a machine with one disk, and
 .Ql GPTID=GUID,6
-names it on the boot line; the installed root does not mount it by
-itself.
+names it on the boot line.
+The installed root's
+.Pa /etc/fstab
+names it by its label, and
+.Xr init 8
+mounts it at
+.Pa /data
+at boot.
 .Ss Loop devices
 .Pa /dev/loop0
 through

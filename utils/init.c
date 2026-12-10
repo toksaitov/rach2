@@ -18,19 +18,18 @@
  *
  * Four artifacts are built from this one source, and none of them is named
  * plain `init`: `init-shell` runs a shell on the console, `init-login` puts
- * that console behind `/bin/login`, `init-metal` is `init-login` plus a
- * tmpfs at /tmp, the network, ifplugd and ndwatch, which follow its link and
- * its routers,
- * wpa_supplicant on a machine with a Wi-Fi radio, a supervised SSH server, the
- * system log, BusyBox's NTP daemon where /etc/ntp.conf names a server and, on
- * the GNU system's root, D-Bus's system bus and the cron daemon, and
- * `init-recovery` is the recovery system's, a shell on the console with the
- * metal build's network, services and file system check beside it. The metal
- * build exists because the machine it is for is across the room: nobody types a
- * command at its console to start a daemon, so the daemon has to be running
- * when the machine finishes booting. The console login is the same as
- * `init-login`'s beside it, and is the way back in when the network is what is
- * broken.
+ * that console behind `/bin/login`, `init-metal` is `init-login` plus a tmpfs
+ * at /tmp, the file systems /etc/fstab names, the network, ifplugd and ndwatch,
+ * which follow its link and its routers, wpa_supplicant on a machine with a
+ * Wi-Fi radio, a supervised SSH server, the system log, BusyBox's NTP daemon
+ * where /etc/ntp.conf names a server and, on the GNU system's root, D-Bus's
+ * system bus and the cron daemon, and `init-recovery` is the recovery system's,
+ * a shell on the console with the metal build's network, services and file
+ * system check beside it. The metal build exists because the machine it is for
+ * is across the room: nobody types a command at its console to start a daemon,
+ * so the daemon has to be running when the machine finishes booting. The
+ * console login is the same as `init-login`'s beside it, and is the way back in
+ * when the network is what is broken.
  *
  * On `init-login` and `init-metal`, a boot line with `rach2.console=term`
  * puts that login inside `term`, the terminal on the whole framebuffer,
@@ -54,6 +53,7 @@
 #include <stdlib.h>
 #include <limits.h>
 #include <string.h>
+#include <strings.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -3274,6 +3274,271 @@ static void mount_tmp(void)
 }
 #endif
 
+#if defined(INIT_METAL) && !defined(INIT_RECOVERY)
+/**
+ * Decode, in place, the octal escapes fstab(5) and /proc/mounts write for a
+ * byte a field cannot hold, `\040` for a space among them.
+ */
+static void fstab_unescape(char *s)
+{
+    char *to = s;
+
+    while (*s != '\0') {
+        if (s[0] == '\\' && s[1] >= '0' && s[1] <= '3' && s[2] >= '0' && s[2] <= '7' &&
+            s[3] >= '0' && s[3] <= '7') {
+            *to++ = (char)((s[1] - '0') << 6 | (s[2] - '0') << 3 | (s[3] - '0'));
+            s += 4;
+        } else {
+            *to++ = *s++;
+        }
+    }
+    *to = '\0';
+}
+
+/** Whether /proc/mounts lists a mount on the directory `point`. */
+static int is_mounted(const char *point)
+{
+    char line[512], dir[256];
+    int found = 0;
+    FILE *f = fopen("/proc/mounts", "r");
+
+    if (!f) {
+        return 0;
+    }
+    while (!found && fgets(line, sizeof(line), f) != NULL) {
+        if (sscanf(line, "%*s %255s", dir) == 1) {
+            fstab_unescape(dir);
+            found = strcmp(dir, point) == 0;
+        }
+    }
+    fclose(f);
+    return found;
+}
+
+/**
+ * Put in `node`, of `size` bytes, the partition node `/dev/diskNpM` of the
+ * GPT entry named `name` (PARTLABEL=) or of GUID `guid` (PARTUUID=), as
+ * /proc/disk lists them; one of the two is NULL. Returns 1, or 0 when no
+ * entry matches.
+ */
+static int partition_by_entry(const char *name, const char *guid, char *node, size_t size)
+{
+    char line[256], id[40];
+    int disk, number, at, found = 0;
+    FILE *f = fopen("/proc/disk", "r");
+
+    if (!f) {
+        return 0;
+    }
+    while (!found && fgets(line, sizeof(line), f) != NULL) {
+        at = 0;
+        line[strcspn(line, "\n")] = '\0';
+        if (sscanf(line, "part %d %d %*s %*s %39s %n", &disk, &number, id, &at) < 3 || at == 0) {
+            continue;
+        }
+        found = name ? strcmp(line + at, name) == 0 : strcasecmp(id, guid) == 0;
+        if (found) {
+            snprintf(node, size, "/dev/disk%dp%d", disk, number);
+        }
+    }
+    fclose(f);
+    return found;
+}
+
+/**
+ * Put in `node`, of `size` bytes, the partition node of the ext2 volume
+ * whose label is `label` (LABEL=) or whose UUID is `uuid` (UUID=); one of
+ * the two is NULL. Returns 1, or 0 when no volume matches. The label is
+ * s_volume_name, 16 bytes at byte 120 of the superblock, NUL-padded.
+ */
+static int partition_by_volume(const char *label, const char *uuid, char *node, size_t size)
+{
+    int i;
+
+    for (i = 0; i < DISK_NODES * PART_NODES; i++) {
+        unsigned char sb[512];
+        char name[17], id[37];
+        int found;
+
+        snprintf(node, size, "/dev/disk%dp%d", i / PART_NODES, i % PART_NODES + 1);
+        if (!ext2_superblock(node, sb)) {
+            continue;
+        }
+        if (label) {
+            memcpy(name, sb + 120, 16);
+            name[16] = '\0';
+            found = strcmp(name, label) == 0;
+        } else {
+            ext2_uuid(sb, id);
+            found = strcasecmp(id, uuid) == 0;
+        }
+        if (found) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/**
+ * Turn fstab(5)'s options `options` into mount flags and the file system's
+ * own data, which goes in `data`, of `size` bytes. Sets `*nofail` for
+ * `nofail` and returns 0, or -1 for `noauto`, an entry boot leaves alone.
+ * The options mount(8) keeps for itself, `user`, `owner`, `_netdev`,
+ * `comment=` and `x-` among them, reach neither.
+ */
+static long fstab_options(char *options, char *data, size_t size, int *nofail)
+{
+    static const struct {
+        const char *name;
+        unsigned long set, clear;
+    } flags[] = {
+        {"defaults", 0, 0},
+        {"auto", 0, 0},
+        {"rw", 0, MS_RDONLY},
+        {"ro", MS_RDONLY, 0},
+        {"suid", 0, MS_NOSUID},
+        {"nosuid", MS_NOSUID, 0},
+        {"dev", 0, MS_NODEV},
+        {"nodev", MS_NODEV, 0},
+        {"exec", 0, MS_NOEXEC},
+        {"noexec", MS_NOEXEC, 0},
+        {"async", 0, MS_SYNCHRONOUS},
+        {"sync", MS_SYNCHRONOUS, 0},
+        {"dirsync", MS_DIRSYNC, 0},
+        {"atime", 0, MS_NOATIME},
+        {"noatime", MS_NOATIME, 0},
+        {"diratime", 0, MS_NODIRATIME},
+        {"nodiratime", MS_NODIRATIME, 0},
+        {"relatime", MS_RELATIME, MS_STRICTATIME},
+        {"norelatime", 0, MS_RELATIME},
+        {"strictatime", MS_STRICTATIME, MS_RELATIME},
+        {"nouser", 0, 0},
+        {"user", 0, 0},
+        {"users", 0, 0},
+        {"owner", 0, 0},
+        {"group", 0, 0},
+        {"_netdev", 0, 0},
+    };
+    unsigned long mask = 0;
+    size_t used = 0, i;
+    char *word;
+
+    data[0] = '\0';
+    for (word = strtok(options, ","); word; word = strtok(NULL, ",")) {
+        if (strcmp(word, "noauto") == 0) {
+            return -1;
+        }
+        if (strcmp(word, "nofail") == 0) {
+            *nofail = 1;
+            continue;
+        }
+        if (strncmp(word, "x-", 2) == 0 || strncmp(word, "comment=", 8) == 0) {
+            continue;
+        }
+        for (i = 0; i < sizeof(flags) / sizeof(flags[0]); i++) {
+            if (strcmp(word, flags[i].name) == 0) {
+                mask = (mask & ~flags[i].clear) | flags[i].set;
+                break;
+            }
+        }
+        if (i == sizeof(flags) / sizeof(flags[0]) && used + strlen(word) + 2 <= size) {
+            used += (size_t)snprintf(data + used, size - used, "%s%s", used ? "," : "", word);
+        }
+    }
+    return (long)mask;
+}
+
+/**
+ * Mount each file system /etc/fstab names, other than the root and swap,
+ * as Linux's boot mounts the entries of fstab(5) that are not `noauto`:
+ * the data partition at /data above all, which the desktop's games read.
+ *
+ * The first field is a node such as `/dev/disk0p6`, or `LABEL=` or `UUID=`
+ * of an ext2 volume, read from each partition's superblock, or
+ * `PARTLABEL=` or `PARTUUID=` of a GPT entry, read from /proc/disk. An
+ * entry whose directory is already a mount point is passed over: the
+ * kernel mounts the data partition at /data itself when the root is an
+ * image on it. The type `auto` is ext2 when the partition has an ext2
+ * superblock. A volume not found is said on the console unless the entry
+ * has `nofail`, so a disk without one boots quietly; a mount that fails is
+ * always said. init goes on in either case, where systemd would stop the
+ * boot for an entry without `nofail`.
+ *
+ * It runs before `check_unclean_volumes`, so that a volume the kernel
+ * mounted read-only for e2fsck sends the machine to recovery's check as
+ * the root does, and before the first service, the desktop among them.
+ */
+static void mount_fstab(void)
+{
+    char line[512];
+    FILE *f = fopen("/etc/fstab", "r");
+
+    if (!f) {
+        return;
+    }
+    while (fgets(line, sizeof(line), f) != NULL) {
+        char spec[128], point[256], type[32], options[256], data[256], node[24];
+        const char *source = spec;
+        unsigned char sb[512];
+        int nofail = 0, found;
+        long flags;
+
+        options[0] = '\0';
+        if (line[strspn(line, " \t")] == '#' ||
+            sscanf(line, "%127s %255s %31s %255s", spec, point, type, options) < 3) {
+            continue;
+        }
+        fstab_unescape(spec);
+        fstab_unescape(point);
+        if (strcmp(point, "/") == 0 || strcmp(type, "swap") == 0 || point[0] != '/') {
+            continue;
+        }
+        flags =
+            fstab_options(options[0] ? options : (char *)"defaults", data, sizeof(data), &nofail);
+        if (flags < 0 || is_mounted(point)) {
+            continue;
+        }
+        if (strncmp(spec, "LABEL=", 6) == 0) {
+            found = partition_by_volume(spec + 6, NULL, node, sizeof(node));
+        } else if (strncmp(spec, "UUID=", 5) == 0) {
+            found = partition_by_volume(NULL, spec + 5, node, sizeof(node));
+        } else if (strncmp(spec, "PARTLABEL=", 10) == 0) {
+            found = partition_by_entry(spec + 10, NULL, node, sizeof(node));
+        } else if (strncmp(spec, "PARTUUID=", 9) == 0) {
+            found = partition_by_entry(NULL, spec + 9, node, sizeof(node));
+        } else {
+            found = spec[0] != '/' || access(spec, F_OK) == 0;
+            node[0] = '\0';
+        }
+        if (!found) {
+            if (!nofail) {
+                fprintf(stderr, "init: fstab: %s: %s: no such volume\n", point, spec);
+            }
+            continue;
+        }
+        if (node[0] != '\0') {
+            source = node;
+        }
+        if (strcmp(type, "auto") == 0) {
+            if (!ext2_superblock(source, sb)) {
+                fprintf(stderr, "init: fstab: %s: %s: type auto, and no ext2 volume\n", point,
+                        source);
+                continue;
+            }
+            strcpy(type, "ext2");
+        }
+        if (mount(source, point, type, (unsigned long)flags, data[0] ? data : NULL) != 0) {
+            fprintf(stderr, "init: fstab: %s: %s not mounted: %s\n", point, source,
+                    strerror(errno));
+            continue;
+        }
+        fprintf(stderr, "init: fstab: %s: %s%s%s, mounted\n", point, spec,
+                source == node ? " is " : "", source == node ? node : "");
+    }
+    fclose(f);
+}
+#endif
+
 /* glibc's struct utmp, on i386 and on x86-64 alike: 384 bytes, its times 32
  * bits wide. */
 #define UTMP_SIZE 384
@@ -3745,7 +4010,9 @@ static void check_unclean_volumes(void)
  * image look identical from outside, and names each disk whose GUID table was
  * read from its backup. A metal boot whose line has `rach2.fsck` then checks
  * its ext2 partitions, and recovery checks those `rach2.fsck=` names and
- * restarts (`check_named_volumes`). Every other boot from a slot of a disk's
+ * restarts (`check_named_volumes`). The metal build then mounts what
+ * /etc/fstab names (`mount_fstab`); recovery mounts nothing, since the
+ * installer must find the disk free. Every other boot from a slot of a disk's
  * menu then clears GRUB's `recordfail` (`clear_recordfail`), and sends the
  * machine to recovery's check when the kernel left a volume read-only for
  * e2fsck (`check_unclean_volumes`); the order lets the restart take the saved
@@ -3772,6 +4039,9 @@ static void set_up(void)
     if (boot_line_has("rach2.fsck")) {
         (void)check_ext2_partitions(NULL);
     }
+#endif
+#if defined(INIT_METAL) && !defined(INIT_RECOVERY)
+    mount_fstab();
 #endif
 #ifdef INIT_RECOVERY
     check_named_volumes();

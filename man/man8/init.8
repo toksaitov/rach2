@@ -1,4 +1,4 @@
-.Dd November 20, 2026
+.Dd December 10, 2026
 .Dt INIT 8
 .Os
 .Sh NAME
@@ -291,6 +291,43 @@ on the root.
 A failed mount is reported and leaves
 .Pa /tmp
 on the root.
+.Pp
+The metal build then mounts each file system
+.Pa /etc/fstab
+names, other than the root and swap, whose options lack
+.Ql noauto ,
+as a Linux boot mounts fstab's entries: on an installed disk, the data
+partition at
+.Pa /data .
+The first field is a node such as
+.Pa /dev/disk0p6 ,
+.Ql LABEL=
+or
+.Ql UUID=
+of an ext2 volume, or
+.Ql PARTLABEL=
+or
+.Ql PARTUUID=
+of a GPT entry, as
+.Pa /proc/disk
+lists them; a space in a field is written
+.Ql \e040 .
+The flags of
+.Xr mount 8
+come from the options, and the options it does not know go to the file
+system; the type
+.Ql auto
+is ext2 when the partition has an ext2 volume.
+An entry whose directory is already a mount point is passed over, as on a
+trial boot, whose kernel mounts the data partition at
+.Pa /data
+itself.
+A volume not found is reported unless the entry has
+.Ql nofail ;
+a failed mount is always reported, and the boot goes on either way.
+The mounts come before the check of volumes left read-only and before the
+first service, the desktop among them; the recovery build mounts nothing,
+so that the installer finds the disk free.
 .Pp
 Every build clears the contents of
 .Pa /var/run
@@ -724,6 +761,8 @@ The cron daemon, which the metal build runs where the image has it.
 The NTP servers, by which the metal build runs
 .Xr ntpd 1
 while the file names one.
+.It Pa /etc/fstab
+The file systems the metal build mounts at boot.
 .It Pa /tmp
 A tmpfs that the metal and recovery builds mount at boot.
 .It Pa /var/run
@@ -774,6 +813,16 @@ init: fsck: restarting into recovery's e2fsck -p
 init: fsck: bootctl fsck failed (status 0xN); the volume stays read-only
 .Ed
 .Pp
+Each mount of
+.Pa /etc/fstab ,
+a volume it does not find and a mount that fails are reported as:
+.Bd -literal -offset indent
+init: fstab: POINT: SPEC is /dev/diskNpM, mounted
+init: fstab: POINT: SPEC: no such volume
+init: fstab: POINT: SOURCE: type auto, and no ext2 volume
+init: fstab: POINT: SOURCE not mounted: ERROR
+.Ed
+.Pp
 On a boot with
 .Ql rach2.console=term ,
 each start of term, and each failure, with what failed, are reported as:
@@ -811,6 +860,7 @@ init: ipv6: CARD: cannot restart IPv6 with the stable secret: ERROR
 .Xr bootctl 8 ,
 .Xr dropbear 8 ,
 .Xr halt 8 ,
+.Xr mount 8 ,
 .Xr ndwatch 8 ,
 .Xr netup 8 ,
 .Xr rfkill 8 ,
