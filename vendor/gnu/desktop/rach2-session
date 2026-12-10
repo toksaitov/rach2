@@ -18,6 +18,11 @@ if [ "${1:-}" != --bus ]; then
     export LIBSEAT_BACKEND=seatd SEATD_SOCK=/run/seatd.sock
     export PULSE_SERVER=unix:$XDG_RUNTIME_DIR/pulse/native
     export XDG_SESSION_TYPE=wayland
+    # A login's path, as /etc/profile gives it, and Debian's games: a
+    # terminal of the session runs a shell that reads no profile, and the
+    # path init gives its services puts BusyBox, pdpmake and tcc in /bin
+    # before GNU make and GCC in /usr/bin.
+    export PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin:/usr/local/games:/usr/games
     # The image's defaults for every desktop, before Debian's: the
     # preferred terminal and browser, and the launchers the image hides.
     export XDG_CONFIG_DIRS=/etc/xdg/rach2-desktop:/etc/xdg

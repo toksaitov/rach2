@@ -298,6 +298,20 @@ A fragment starts a service with the parent's
 which records its pid.
 xdg-desktop-portal starts on demand from the session bus.
 .Pp
+The session's
+.Ev PATH
+is a login's, as
+.Pa /etc/profile
+gives it, followed by
+.Pa /usr/local/games
+and
+.Pa /usr/games ,
+so that a terminal's shell, which reads no profile, runs GNU make and GCC
+from
+.Pa /usr/bin
+before the programs of the same names in
+.Pa /bin .
+.Pp
 The session does not set
 .Ev WAYLAND_DISPLAY .
 A compositor chooses its socket and gives it to the session bus with

@@ -15,6 +15,7 @@ from pathlib import Path
 import pwd
 import re
 import shlex
+import shutil
 import signal
 import socket
 import struct
@@ -986,6 +987,16 @@ def cmd_terminal():
     say("desktops: ready: terminal")
     title = toplevels(state["wayland"], "xfce4-terminal", True)
     say("desktops: terminal: \"%s\"" % title)
+    term = newest("xfce4-terminal")
+    path = environ(term["pid"]).get("PATH", "") if term else ""
+    make = shutil.which("make", path=path)
+    version = ""
+    if make:
+        version = subprocess.run([make, "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, text=True, check=False).stdout.partition("\n")[0]
+    if not version.startswith("GNU Make"):
+        fail("the terminal's path %s runs %s as make, not GNU make" % (path, make or "nothing"))
+    say("desktops: result: path: %s; make is %s, %s" % (path, make, version))
     say("desktops: ready: type")
     while not SWITCH_OUT.exists() or "\n" not in SWITCH_OUT.read_text():
         time.sleep(0.2)
