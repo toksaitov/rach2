@@ -858,7 +858,7 @@ static int kept_holds(const char *var, const char *want)
 static void save_rows(void)
 {
     const char *tmp = getenv("TMPDIR");
-    char dir[PATH_MAX], var[PATH_MAX + 8], path[PATH_MAX + 64];
+    char dir[PATH_MAX], var[PATH_MAX + 8], level[PATH_MAX + 16], path[PATH_MAX + 64];
     struct backlight *b = &backlights[0];
     int total;
 
@@ -872,31 +872,34 @@ static void save_rows(void)
     Var_root = dir;
     Settings_fresh = BACKLIGHT_KEPT "/b.new";
     Settings_pending = BACKLIGHT_KEPT "/b.tmp";
-    snprintf(b->level, sizeof(b->level), "%s/level", dir);
+    /* init keeps the level's path in 128 bytes, fewer than a TMPDIR may
+     * have, so init is given the path under /var that Var_root maps. */
+    snprintf(level, sizeof(level), "%s/level", var);
+    snprintf(b->level, sizeof(b->level), "/var/level");
     snprintf(b->kept, sizeof(b->kept), BACKLIGHT_KEPT "/b");
     snprintf(b->fresh, sizeof(b->fresh), "%s", Settings_fresh);
     snprintf(b->pending, sizeof(b->pending), "%s", Settings_pending);
     b->saved[0] = '\0';
     backlight_count = 1;
-    set_level(b->level, "40\n");
+    set_level(level, "40\n");
     save_backlights(0);
     check(kept_holds(dir, "40\n") && strcmp(b->saved, "40\n") == 0, "save: a level saved");
     /* Count a whole save's flushes, to fail the last of the next one. */
-    set_level(b->level, "42\n");
+    set_level(level, "42\n");
     Flush_fail = 1000;
     Flush_calls = 0;
     save_backlights(0);
     total = Flush_calls;
     check(kept_holds(dir, "42\n") && strcmp(b->saved, "42\n") == 0 && total > 0,
           "save: a level changed saved");
-    set_level(b->level, "43\n");
+    set_level(level, "43\n");
     Flush_fail = total;
     Flush_calls = 0;
     save_backlights(0);
     Flush_fail = 0;
     check(Flush_calls == total && kept_holds(dir, "43\n") && b->saved[0] == '\0',
           "save: a failed final flush, after the rename, leaves the level unsaved");
-    set_level(b->level, "42\n");
+    set_level(level, "42\n");
     save_backlights(0);
     check(kept_holds(dir, "42\n") && strcmp(b->saved, "42\n") == 0,
           "save: the level saved before is written again after the failed save");
@@ -909,8 +912,8 @@ static void save_rows(void)
     (void)rmdir(path);
     snprintf(path, sizeof(path), "%s/var/lib", dir);
     (void)rmdir(path);
+    (void)unlink(level);
     (void)rmdir(var);
-    (void)unlink(b->level);
     check(rmdir(dir) == 0, "save: the row's files removed");
 }
 
