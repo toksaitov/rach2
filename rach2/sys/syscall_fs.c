@@ -5934,7 +5934,7 @@ static int32_t mount_text(char *out, uintptr_t from, const char *none)
 static int32_t remount_call(const isr_params_t *params, uint32_t flags)
 {
     char *data = kmalloc(MOUNT_TEXT_MAX);
-    char *tpath;
+    char *tpath = NULL;
     int32_t n;
 
     if (!data) {
@@ -6017,7 +6017,7 @@ static int32_t propagation_call(const isr_params_t *params, uint32_t flags)
  * NULL type -EINVAL. 0 or a negative errno. */
 static int32_t mount_call(const isr_params_t *params, uint32_t flags)
 {
-    char *source = kmalloc(3u * MOUNT_TEXT_MAX), *type, *data, *tpath;
+    char *source = kmalloc(3u * MOUNT_TEXT_MAX), *type, *data, *tpath = NULL;
     int32_t n;
 
     if (!source) {
