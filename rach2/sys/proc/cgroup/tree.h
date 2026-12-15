@@ -32,9 +32,11 @@ struct cgroup {
     uint64_t ino;
     uint64_t cpu_ns;
     uint32_t refs;
-    unsigned int threads;   /* Live threads directly in this group. */
-    unsigned int populated; /* Live threads here and below. */
-    unsigned int subtree;   /* Controllers distributed to the children. */
+    unsigned int threads;     /* Live threads directly in this group. */
+    unsigned int populated;   /* Live threads here and below. */
+    unsigned int descendants; /* Direct and indirect children. */
+    unsigned int dying;       /* Removed descendants still being held. */
+    unsigned int subtree;     /* Controllers distributed to the children. */
     int removed;
     void *states[CGROUP_CONTROLLERS];
     char name[CGROUP_NAME_MAX + 1];
@@ -52,6 +54,9 @@ int cgroup_remove(struct cgroup *group);
 /** Return the closest common ancestor of two groups. */
 struct cgroup *cgroup_common(struct cgroup *a, struct cgroup *b);
 
+/** Return a private namespace root, or NULL in the initial namespace. */
+struct cgroup *cgroup_private_root(const struct process *thread);
+
 /** Return the namespace root of a process, or the unified root. */
 struct cgroup *cgroup_ns_root(const struct process *thread);
 
@@ -64,6 +69,9 @@ int cgroup_live(const struct process *thread);
 
 /** Move all live threads in the target process. The caller checks access. */
 int cgroup_move(struct cgroup *to, struct process *thread);
+
+/** Pin a clone3 destination on an unpublished child. */
+int cgroup_fork_into(struct process *child, struct cgroup *dst);
 
 /** Return the mask of controllers available to distribute from group. */
 unsigned int cgroup_available(const struct cgroup *group);
