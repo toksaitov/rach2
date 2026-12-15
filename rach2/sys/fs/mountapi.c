@@ -716,7 +716,7 @@ static long sys_fspick(isr_params_t *params)
         fd_unkeep(kept);
     }
     path_buf_put(page);
-    return rc == 0 ? context_install(fc, (flags & FSPICK_CLOEXEC) != 0) : rc;
+    return fc ? context_install(fc, (flags & FSPICK_CLOEXEC) != 0) : rc;
 }
 
 /**
