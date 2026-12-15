@@ -1,0 +1,21 @@
+.Dd December 16, 2026
+.Dt BLENDER 1
+.Os
+.Sh NAME
+.Nm blender
+.Nd edit and render 3D scenes
+.Sh SYNOPSIS
+.Nm
+.Op Ar option ...
+.Op Ar project.blend
+.Sh DESCRIPTION
+.Nm
+starts the Blender Foundation's Linux build with its OpenGL backend.
+The Graphics menu has the same launcher.
+Set
+.Ev LIBGL_ALWAYS_SOFTWARE
+to 1 for software OpenGL.
+Select CPU as the Cycles render device in the project to render on the CPU.
+Run
+.Nm --help
+for the vendor's options.
