@@ -424,7 +424,10 @@ first-number cursor, as on Linux.
 was given while the mount namespaces of the caller's user, or of the owner of
 a user namespace above it, reach the limit in
 .Pa /proc/sys/user/max_mnt_namespaces
-of that user namespace.
+of that user namespace, or
+.Dv CLONE_NEWUSER
+while the user namespaces reach the limit in
+.Pa /proc/sys/user/max_user_namespaces .
 .It Bq Er EPERM
 A
 .Dv CLONE_NEW

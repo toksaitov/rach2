@@ -83,6 +83,13 @@ struct userns {
      * NS_LIMIT_UNSET until first read, then half the threads Linux would
      * allow the machine's memory; the others' start at 0x7FFFFFFF. */
     int32_t max_mnt;
+    /* Its user.max_user_namespaces: the user namespaces a user may make
+     * at once in it and in those below it (`userns_charge_ok`), from the
+     * same start as `max_mnt`. */
+    int32_t max_user;
+    /* The list of the live user namespaces but the first. */
+    struct userns *next;
+    struct userns *prev;
 };
 
 /* The first user namespace's max_mnt before it is first read. */
@@ -576,6 +583,18 @@ int32_t ns_max_mnt(struct userns *ns);
 /** Set the user.max_mnt_namespaces of `ns` to `v`, from 0 to 0x7FFFFFFF:
  * 0, or -EINVAL out of that range. It limits the namespaces made after. */
 int ns_set_max_mnt(struct userns *ns, int32_t v);
+
+/** The user.max_user_namespaces of `ns`, as /proc/sys/user shows it to a
+ * process of `ns`. */
+int32_t ns_max_user(struct userns *ns);
+
+/** Set the user.max_user_namespaces of `ns` to `v`, from 0 to 0x7FFFFFFF:
+ * 0, or -EINVAL out of that range. It limits the namespaces made after. */
+int ns_set_max_user(struct userns *ns, int32_t v);
+
+/** Register the namespaces' files of /proc/sys/user that the table of
+ * synthfs.c does not have: max_user_namespaces (component.h). */
+void ns_start(void);
 
 /** The end of the network namespace `ns`: its sockets and connections,
  * which have no reference to it, move to a namespace no process is in,

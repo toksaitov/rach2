@@ -1474,6 +1474,11 @@ and
 .Xr clone 2
 fail with
 .Er ENOSPC ;
+.Pa user/max_user_namespaces ,
+the user namespaces each user may make at once in the reader's user
+namespace and those below it, counted and bounded as
+.Pa user/max_mnt_namespaces
+is, which Nix reads before it builds in a sandbox;
 .Pa kernel/random/boot_id ,
 a random UUID drawn at its first read that stays for the boot, and
 .Pa kernel/random/uuid ,
@@ -1741,6 +1746,7 @@ takes a minus, and a file of an unsigned long, read by
 .Pa kernel/hung_task_timeout_secs ,
 .Pa kernel/hung_task_check_interval_secs ,
 .Pa user/max_mnt_namespaces ,
+.Pa user/max_user_namespaces ,
 .Pa vm/dirty_background_bytes
 and
 .Pa vm/dirty_bytes ,

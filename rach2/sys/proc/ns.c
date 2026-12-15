@@ -20,6 +20,8 @@
 #include "../ipc/mqueue.h"
 #include "../lib/idset.h"
 #include "../lib/kerrno.h"
+#include "../fs/synthfs.h"
+#include "../klog.h"
 #include "../lib/ksignal.h"
 #include "../lib/kstring.h"
 #include "../mm/kheap.h"
@@ -67,7 +69,10 @@ struct userns init_userns = {{1, 0xEFFFFFFDu, NS_USER, NULL},
                              {1, {{0, 0, 0xFFFFFFFFu}}, NULL, NULL},
                              {1, {{0, 0, 0xFFFFFFFFu}}, NULL, NULL},
                              0,
-                             NS_LIMIT_UNSET};
+                             NS_LIMIT_UNSET,
+                             NS_LIMIT_UNSET,
+                             NULL,
+                             NULL};
 struct pidns init_pidns = {{1, 0xEFFFFFFCu, NS_PID, NULL}, NULL, 0, 0, 1, 0, 1};
 struct mntns init_mntns = {{1, 0xF0000000u, NS_MNT, NULL}, 0, 0, NULL, NULL};
 struct netns init_netns = {{1, 0xF0000098u, NS_NET, NULL}, NULL};
@@ -85,6 +90,9 @@ static uint32_t next_inum = NS_FIRST_DYNAMIC;
  * of those but the first. */
 static struct idset mnt_ids = {1u, NULL, 0, 1};
 static struct mntns *mnt_list;
+
+/* The live user namespaces but the first, which `userns_charged` counts. */
+static struct userns *user_list;
 
 static const char *const kind_names[NS_KINDS] = {"user", "pid", "mnt", "net", "uts", "ipc"};
 
@@ -112,6 +120,24 @@ static void idmap_free(struct ns_idmap *m)
     m->forward = m->reverse = NULL;
 }
 
+/** The end of the user namespace `u`: its maps, its place in the list,
+ * which frees its charge (`userns_charged`), and its reference to its
+ * parent. */
+static void userns_gone(struct userns *u)
+{
+    idmap_free(&u->uid_map);
+    idmap_free(&u->gid_map);
+    if (u->prev) {
+        u->prev->next = u->next;
+    } else {
+        user_list = u->next;
+    }
+    if (u->next) {
+        u->next->prev = u->prev;
+    }
+    ns_put(&u->parent->c);
+}
+
 /** The end of the mount namespace `m`: its mounts go, then its id, which a
  * namespace made meanwhile cannot take, and its place in the list. */
 static void mntns_gone(struct mntns *m)
@@ -135,9 +161,7 @@ void ns_put(struct ns_common *c)
     }
     switch (c->kind) {
     case NS_USER:
-        idmap_free(&((struct userns *)c)->uid_map);
-        idmap_free(&((struct userns *)c)->gid_map);
-        ns_put(&((struct userns *)c)->parent->c);
+        userns_gone((struct userns *)c);
         break;
     case NS_PID:
         ns_put(&((struct pidns *)c)->parent->c);
@@ -1020,14 +1044,66 @@ void ns_reaper_gone(const process_t *p)
 
 /* ---- making namespaces ---- */
 
+/** The live user namespaces charged to `uid` in the user namespace `ns`
+ * (`userns_charge_ok`): each made by `uid` in `ns`, and each made in a
+ * namespace below `ns` whose branch begins with one `uid` made in `ns`. */
+static uint32_t userns_charged(const struct userns *ns, uint32_t uid)
+{
+    const struct userns *u;
+    uint32_t n = 0;
+
+    for (u = user_list; u; u = u->next) {
+        const struct userns *at = u->parent;
+        uint32_t who = u->owner_uid;
+
+        while (at != ns && at != &init_userns) {
+            who = at->owner_uid;
+            at = at->parent;
+        }
+        n += at == ns && who == uid;
+    }
+    return n;
+}
+
+/**
+ * Whether one more user namespace, made by the kernel's uid `uid` in
+ * `parent`, stays within each limit it counts against, as Linux's ucounts
+ * count it (`inc_user_namespaces`, kernel/ucount.c): against max_user of
+ * `parent` among those `uid` made in it, and then against max_user of each
+ * ancestor among those charged to the owner of the user namespace below it.
+ */
+static int userns_charge_ok(struct userns *parent, uint32_t uid)
+{
+    struct userns *ns = parent;
+
+    for (;;) {
+        if (userns_charged(ns, uid) >= (uint32_t)ns_max_user(ns)) {
+            return 0;
+        }
+        if (ns == &init_userns) {
+            return 1;
+        }
+        uid = ns->owner_uid;
+        ns = ns->parent;
+    }
+}
+
 /** A new user namespace below `parent`, owned by `p`'s effective ids, with
- * no map; NULL with `*err` -EUSERS past NS_LEVELS or -ENOMEM. */
+ * no map; NULL with `*err` -EUSERS past NS_LEVELS, -ENOSPC past a limit of
+ * `userns_charge_ok`, as Linux's create_user_ns refuses, or -ENOMEM. From
+ * the check of the limits to its joining `user_list`, which the next check
+ * counts, nothing sleeps, so that two makings cannot both pass the last
+ * free place. */
 static struct userns *userns_new(struct userns *parent, const process_t *p, int32_t *err)
 {
     struct userns *ns;
 
     if (parent->level + 1u >= NS_LEVELS) {
         *err = -EUSERS;
+        return NULL;
+    }
+    if (!userns_charge_ok(parent, p->euid)) {
+        *err = -ENOSPC;
         return NULL;
     }
     ns = ns_new(sizeof(*ns), NS_USER, parent);
@@ -1041,6 +1117,12 @@ static struct userns *userns_new(struct userns *parent, const process_t *p, int3
     ns->owner_uid = p->euid;
     ns->owner_gid = p->egid;
     ns->max_mnt = NS_LIMIT_MAX;
+    ns->max_user = NS_LIMIT_MAX;
+    ns->next = user_list;
+    if (user_list) {
+        user_list->prev = ns;
+    }
+    user_list = ns;
     return ns;
 }
 
@@ -1081,17 +1163,70 @@ static void nsset_put(struct nsset *s)
     kfree(s);
 }
 
+/** Half the threads Linux would allow the machine's memory, `max_threads`
+ * as fork.c's set_max_threads takes it: the first user namespace's limits
+ * of each kind, as Linux's `init_user_ns` has them. */
+static int32_t ns_first_limit(void)
+{
+    uint64_t threads = (uint64_t)frame_total_count() * 4096u / (8u * NS_THREAD_SIZE);
+
+    threads = threads < NS_MIN_THREADS   ? NS_MIN_THREADS
+              : threads > NS_MAX_THREADS ? NS_MAX_THREADS
+                                         : threads;
+    return (int32_t)(threads / 2u);
+}
+
 int32_t ns_max_mnt(struct userns *ns)
 {
     if (ns->max_mnt == NS_LIMIT_UNSET) {
-        uint64_t threads = (uint64_t)frame_total_count() * 4096u / (8u * NS_THREAD_SIZE);
-
-        threads = threads < NS_MIN_THREADS   ? NS_MIN_THREADS
-                  : threads > NS_MAX_THREADS ? NS_MAX_THREADS
-                                             : threads;
-        ns->max_mnt = (int32_t)(threads / 2u);
+        ns->max_mnt = ns_first_limit();
     }
     return ns->max_mnt;
+}
+
+int32_t ns_max_user(struct userns *ns)
+{
+    if (ns->max_user == NS_LIMIT_UNSET) {
+        ns->max_user = ns_first_limit();
+    }
+    return ns->max_user;
+}
+
+int ns_set_max_user(struct userns *ns, int32_t v)
+{
+    if (v < 0) {
+        return -EINVAL;
+    }
+    ns->max_user = v;
+    return 0;
+}
+
+/** user/max_user_namespaces of `ns`, for /proc/sys. */
+static long sysctl_max_user_get(struct userns *ns)
+{
+    return ns_max_user(ns);
+}
+
+/** Set user/max_user_namespaces of `ns` to `v`, for /proc/sys. */
+static int sysctl_max_user_set(struct userns *ns, long v)
+{
+    return ns_set_max_user(ns, (int32_t)v);
+}
+
+/* /proc/sys/user/max_user_namespaces, which Linux's `proc_doulongvec_minmax`
+ * reads and writes, from 0 to INT_MAX, and which Nix reads before it builds
+ * in a sandbox of its own user namespace. */
+static const struct sysctl_def max_user_def = {
+    "user/max_user_namespaces", 0644, SYSCTL_ULONG, 0, NS_LIMIT_MAX, sysctl_max_user_get,
+    sysctl_max_user_set};
+
+void ns_start(void)
+{
+    int rc = sysctl_register(&max_user_def);
+
+    if (rc != 0) {
+        klog(KLOG_ERR, "ns", "refused: user/max_user_namespaces: %d", rc);
+    }
 }
 
 int ns_set_max_mnt(struct userns *ns, int32_t v)
