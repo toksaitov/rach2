@@ -6,6 +6,7 @@
  * host-deps: rach2/sys/network/socket/address.c rach2/sys/network/ip6/addr6.c
  * host-deps: tests/host/compat/kheap_host.c
  * host-deps: rach2/sys/network/socket/dgq.c
+ * host-deps: rach2/sys/network/socket/sockfilter.c
  *
  * A datagram delivered to a UDP socket, and data delivered to a TCP
  * connection, wake the socket's queue for data alone, and data a full TCP
@@ -216,6 +217,49 @@ void tcp_forget_queued(struct socket *sock)
 {
     forgotten = sock;
     sock->tcb = NULL;
+}
+
+/** The bytes a send may queue on `tcb`: what its ring has free, as tcp.c
+ * counts them for a socket with no SO_SNDBUF. */
+uint32_t tcp_send_room(const struct tcb *tcb)
+{
+    return TCP_RING_SIZE - (tcb->send_tail - tcb->send_ack);
+}
+
+/** Shut a stream down: a no-op, since no socket here lingers. */
+int tcp_shutdown(struct socket *sock, int rd, int wr)
+{
+    (void)sock;
+    (void)rd;
+    (void)wr;
+    return 0;
+}
+
+/* The model's processors, which run no process: no wait here has a time
+ * limit, the only kind of wait that reads one. */
+struct percpu cpu_table[NR_CPUS];
+
+/* The interface the IP layer is delivering from: none in this model. */
+int ip_rx_ifindex;
+
+/** The loopback interface: none in this model. */
+struct netdev *netdev_loopback(void)
+{
+    return NULL;
+}
+
+/** The kernel's tick count, which never moves in this model. */
+uint64_t tick_count(void)
+{
+    return 0;
+}
+
+/** The ticks of a time limit: none is set here. */
+uint64_t tick_span(int64_t sec, uint32_t nsec)
+{
+    (void)sec;
+    (void)nsec;
+    return 0;
 }
 
 /** Close a TCP connection: a no-op. */

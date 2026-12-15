@@ -689,6 +689,30 @@ int wq_wait_event(wait_queue_t *q, int (*ready)(void *), void *arg)
     return ready(arg) ? 0 : -EINTR;
 }
 
+/** The deadline of a socket's wait: none, since no row sets a time limit. */
+uint64_t socket_deadline(const struct socket *sock, int send)
+{
+    (void)sock;
+    (void)send;
+    return 0;
+}
+
+/** A socket's wait with no time limit: `wq_wait_event`, as socket.c's. */
+int socket_wait(struct socket *sock, int (*cond)(void *), void *arg, uint64_t deadline)
+{
+    (void)deadline;
+    return wq_wait_event(&sock->waiters, cond, arg);
+}
+
+/** The send context of the model's one processor (ip.h): the first
+ * namespace, no mark and no type of service. */
+struct ip_tx_context *ip_tx_here(void)
+{
+    static struct ip_tx_context here;
+
+    return &here;
+}
+
 /** Count a wake of every waiter, which a shutdown makes. */
 void wq_wake_all(wait_queue_t *wq)
 {

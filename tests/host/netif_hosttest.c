@@ -11,6 +11,7 @@
  * host-deps: tests/host/compat/kheap_host.c rach2/sys/network/ip6/addr6.c
  * host-deps: rach2/sys/network/socket/dgq.c
  * host-deps: tests/host/compat/fd_flat.c
+ * host-deps: rach2/sys/network/socket/sockfilter.c rach2/sys/tick.c
  * host-cflags: -Wno-int-to-pointer-cast
  *
  * User pointers are offsets in an arena, preserving the 32-bit syscall ABI
@@ -427,6 +428,35 @@ void tcp_quickack_set(struct socket *sock, int val)
 {
     (void)sock;
     (void)val;
+}
+
+/** Send what a stream holds: no row sends on a stream. */
+void tcp_push(struct socket *sock, int force)
+{
+    (void)sock;
+    (void)force;
+}
+
+/** A stream's struct tcp_info: zeros, since no row reads one. */
+void tcp_info_get(const struct socket *sock, uint8_t out[TCP_INFO_SIZE])
+{
+    (void)sock;
+    k_memset(out, 0, TCP_INFO_SIZE);
+}
+
+/** The deadline of a socket's wait: none, since no row sets a time limit. */
+uint64_t socket_deadline(const struct socket *sock, int send)
+{
+    (void)sock;
+    (void)send;
+    return 0;
+}
+
+/** A socket's wait with no time limit: `wq_wait_event`, as socket.c's. */
+int socket_wait(struct socket *sock, int (*cond)(void *), void *arg, uint64_t deadline)
+{
+    (void)deadline;
+    return wq_wait_event(&sock->waiters, cond, arg);
 }
 
 /** Report TCP_QUICKACK as a fresh socket's 1: no row reads it. */
@@ -1030,6 +1060,22 @@ void netlink_name(struct socket *sock, uint8_t *sa)
 {
     (void)sock;
     (void)sa;
+}
+
+/** NETLINK_ROUTE: no row opens a netlink socket. */
+int netlink_protocol(struct socket *sock)
+{
+    (void)sock;
+    return 0;
+}
+
+/** Whether `p` holds `cap`: as privileged, the first user namespace being
+ * the only one here. */
+int ns_capable(const process_t *p, const struct userns *ns, uint32_t cap)
+{
+    (void)ns;
+    (void)cap;
+    return proc_privileged(p);
 }
 
 /** No datagram came from a group: no row opens a netlink socket. */
