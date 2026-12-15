@@ -233,7 +233,8 @@ struct scan_state {
     uint32_t fallback_cluster, fallback_size;
     uint32_t grubenv_cluster, grubenv_size;
     uint32_t menu_cluster, menu_size;
-    int have_kernel, have_fallback, have_grubenv, have_menu;
+    uint32_t stub_cluster, stub_size;
+    int have_kernel, have_fallback, have_grubenv, have_menu, have_stub;
 };
 
 /**
@@ -255,13 +256,42 @@ static int chain_fits(const struct bootslot *bs, uint32_t len, uint32_t size)
  * directory open at a time. */
 static struct bootslot_file scan_dirs[DIR_DEPTH_MAX + 1];
 
+/** Remember the file of directory entry `e`, at `cluster` with `size` bytes,
+ *  in `st` when it is one the walk looks for in the directory `path`, as
+ *  `scan_dir` numbers them. */
+static void remember_file(const uint8_t *e, int path, uint32_t cluster, uint32_t size,
+                          struct scan_state *st)
+{
+    if (path == 1 && name11_eq(e, "KERNEL     ")) {
+        st->kernel_cluster = cluster;
+        st->kernel_size = size;
+        st->have_kernel = 1;
+    } else if (path == 1 && name11_eq(e, "FALLBACK   ")) {
+        st->fallback_cluster = cluster;
+        st->fallback_size = size;
+        st->have_fallback = 1;
+    } else if (path == 2 && name11_eq(e, "GRUBENV    ")) {
+        st->grubenv_cluster = cluster;
+        st->grubenv_size = size;
+        st->have_grubenv = 1;
+    } else if (path == 2 && name11_eq(e, "GRUB    CFG") && size > 0) {
+        st->stub_cluster = cluster;
+        st->stub_size = size;
+        st->have_stub = 1;
+    } else if (path == 1 && name11_eq(e, "BOOT    CFG")) {
+        st->menu_cluster = cluster;
+        st->menu_size = size;
+        st->have_menu = 1;
+    }
+}
+
 /**
  * Scan one directory chain: mark every child chain visited (so disjointness
  * is proved across the whole reachable namespace), remember the named files
  * when this directory is their parent, and recurse into subdirectories.
  * `path` selects which names are expected here: 0 the root (BOOT), 1 /boot
- * (KERNEL, FALLBACK, BOOT.CFG, GRUB), 2 /boot/grub (GRUBENV), 3 anything
- * deeper. Returns 0, or -1 with `err` set. The sector buffer is on the
+ * (KERNEL, FALLBACK, BOOT.CFG, GRUB), 2 /boot/grub (GRUBENV, GRUB.CFG), 3
+ * anything deeper. Returns 0, or -1 with `err` set. The sector buffer is on the
  * stack, not static, so the recursion does not clobber the sector a frame
  * is still reading; the depth bound keeps that to a few sectors.
  */
@@ -321,22 +351,8 @@ static int scan_dir(struct bootslot *bs, uint32_t first_cluster, int path, int d
                 }
                 continue;
             }
-            if (path == 1 && name11_eq(e, "KERNEL     ") && !is_dir) {
-                st->kernel_cluster = cluster;
-                st->kernel_size = size;
-                st->have_kernel = 1;
-            } else if (path == 1 && name11_eq(e, "FALLBACK   ") && !is_dir) {
-                st->fallback_cluster = cluster;
-                st->fallback_size = size;
-                st->have_fallback = 1;
-            } else if (path == 2 && name11_eq(e, "GRUBENV    ") && !is_dir) {
-                st->grubenv_cluster = cluster;
-                st->grubenv_size = size;
-                st->have_grubenv = 1;
-            } else if (path == 1 && name11_eq(e, "BOOT    CFG") && !is_dir) {
-                st->menu_cluster = cluster;
-                st->menu_size = size;
-                st->have_menu = 1;
+            if (!is_dir) {
+                remember_file(e, path, cluster, size, st);
             }
 
             if (is_dir) {
@@ -372,6 +388,47 @@ static int resolve_file(struct bootslot *bs, uint32_t first, uint32_t size,
     if (!chain_fits(bs, file->chain_len, size)) {
         (void)what;
         return fail(err, errlen, "a file's size does not match its chain");
+    }
+    return 0;
+}
+
+/**
+ * Resolve the files the scan found in `st` into `bs`, each by its own chain,
+ * and judge the sizes of the menu slot and the environment block. Returns 0,
+ * or -1 with `err` set, also for a volume that lacks a file it must have.
+ */
+static int resolve_named(struct bootslot *bs, const struct scan_state *st, char *err, size_t errlen)
+{
+    if (!st->have_kernel) {
+        return fail(err, errlen, "no /boot/kernel on the volume");
+    }
+    if (!st->have_fallback) {
+        return fail(err, errlen, "no /boot/fallback on the volume");
+    }
+    if (!st->have_grubenv) {
+        return fail(err, errlen, "no /boot/grub/grubenv on the volume");
+    }
+
+    memset(bs->visited, 0, sizeof(bs->visited));
+    if (resolve_file(bs, st->kernel_cluster, st->kernel_size, &bs->kernel, "kernel", err, errlen) !=
+            0 ||
+        resolve_file(bs, st->fallback_cluster, st->fallback_size, &bs->fallback, "fallback", err,
+                     errlen) != 0 ||
+        resolve_file(bs, st->grubenv_cluster, st->grubenv_size, &bs->grubenv, "grubenv", err,
+                     errlen) != 0 ||
+        (st->have_menu && resolve_file(bs, st->menu_cluster, st->menu_size, &bs->menu, "boot.cfg",
+                                       err, errlen) != 0) ||
+        (st->have_stub && resolve_file(bs, st->stub_cluster, st->stub_size, &bs->stub, "grub.cfg",
+                                       err, errlen) != 0)) {
+        return -1;
+    }
+    bs->have_stub = st->have_stub;
+    bs->have_menu = st->have_menu;
+    if (bs->have_menu && (bs->menu.size == 0 || (bs->menu.size % BOOTSLOT_SECTOR) != 0)) {
+        return fail(err, errlen, "the menu slot is not a whole number of sectors");
+    }
+    if (bs->grubenv.size != ENV_BYTES) {
+        return fail(err, errlen, "the environment block is not 1024 bytes");
     }
     return 0;
 }
@@ -474,35 +531,7 @@ int bootslot_open(struct bootslot *bs, const struct bootslot_io *io, char *err, 
     if (scan_dir(bs, root_cluster, 0, 0, &st, err, errlen) != 0) {
         return -1;
     }
-    if (!st.have_kernel) {
-        return fail(err, errlen, "no /boot/kernel on the volume");
-    }
-    if (!st.have_fallback) {
-        return fail(err, errlen, "no /boot/fallback on the volume");
-    }
-    if (!st.have_grubenv) {
-        return fail(err, errlen, "no /boot/grub/grubenv on the volume");
-    }
-
-    memset(bs->visited, 0, sizeof(bs->visited));
-    if (resolve_file(bs, st.kernel_cluster, st.kernel_size, &bs->kernel, "kernel", err, errlen) !=
-            0 ||
-        resolve_file(bs, st.fallback_cluster, st.fallback_size, &bs->fallback, "fallback", err,
-                     errlen) != 0 ||
-        resolve_file(bs, st.grubenv_cluster, st.grubenv_size, &bs->grubenv, "grubenv", err,
-                     errlen) != 0 ||
-        (st.have_menu && resolve_file(bs, st.menu_cluster, st.menu_size, &bs->menu, "boot.cfg", err,
-                                      errlen) != 0)) {
-        return -1;
-    }
-    bs->have_menu = st.have_menu;
-    if (bs->have_menu && (bs->menu.size == 0 || (bs->menu.size % BOOTSLOT_SECTOR) != 0)) {
-        return fail(err, errlen, "the menu slot is not a whole number of sectors");
-    }
-    if (bs->grubenv.size != ENV_BYTES) {
-        return fail(err, errlen, "the environment block is not 1024 bytes");
-    }
-    return 0;
+    return resolve_named(bs, &st, err, errlen);
 }
 
 int bootslot_layout_current(const struct bootslot *bs, char *err, size_t errlen)
@@ -870,33 +899,42 @@ int bootslot_validate_kernel(const uint8_t *image, uint32_t present, uint32_t si
     return policy_judged(image, present, size, err, errlen);
 }
 
+/** Whether the line of `len` bytes at `line` sets one of the `n` keys of
+ *  `changes`. */
+static int env_line_changed(const uint8_t *line, uint32_t len,
+                            const struct bootslot_env_change *changes, int n)
+{
+    size_t keylen;
+    int c;
+
+    for (c = 0; c < n; c++) {
+        keylen = strlen(changes[c].key);
+        if (len > keylen && memcmp(line, changes[c].key, keylen) == 0 && line[keylen] == '=') {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /**
- * Set `set_key=set_val` in the environment block, and drop any `drop_key=`
- * line: read the 1024 bytes, require GRUB's header line, drop any existing
- * `set_key=` line, append the new one, pad with '#', write both sectors back
- * in order, and read them back. GRUB's own save_env edits the same block the
- * same way; neither writer moves or resizes the file. Returns 0, or -1 with
- * `err` set for a block that does not read, lacks the header or a line, has
- * no room for the new line, or does not read back as written.
+ * Read the 1024 bytes, require GRUB's header line, leave out every line that
+ * sets a key of `changes`, append a line for each change that has a value,
+ * pad with '#', write both sectors back in order, and read them back. GRUB's
+ * own save_env edits the same block the same way; neither writer moves or
+ * resizes the file.
  *
  * The block is newline-terminated lines, comments and variables, followed by
  * a '#' pad with no newline in it, so everything up to the last newline is
- * the line region. A NULL `set_key` writes no line at all, which is how a key
- * is removed rather than emptied; for `next_entry` the two are different
- * states, since an empty value is the marker a trial boot leaves and a commit
- * requires.
+ * the line region.
  */
-static int env_edit(struct bootslot *bs, const char *set_key, const char *set_val,
-                    const char *drop_key, char *err, size_t errlen)
+int bootslot_env_edit(struct bootslot *bs, const struct bootslot_env_change *changes, int count,
+                      char *err, size_t errlen)
 {
-    const char *key = set_key;
-    const char *value = set_val;
     static uint8_t env[ENV_BYTES];
     static uint8_t out[ENV_BYTES];
-    uint32_t n = 0, i = 0, s;
-    size_t keylen = (key != NULL) ? strlen(key) : 0;
-
-    uint32_t end = 0;
+    uint32_t n = 0, i, s, end = 0, start;
+    size_t keylen, len;
+    int c;
 
     if (bootslot_read_env(bs, env, err, errlen) != 0) {
         return -1;
@@ -907,48 +945,38 @@ static int env_edit(struct bootslot *bs, const char *set_key, const char *set_va
 
     for (i = 0; i < ENV_BYTES; i++) {
         if (env[i] == '\n') {
-            end = (uint32_t)i + 1;
+            end = i + 1;
         }
     }
     if (end == 0) {
         return fail(err, errlen, "the environment block has no lines");
     }
-    i = 0;
-    while ((uint32_t)i < end) {
-        uint32_t start = (uint32_t)i, len;
-
+    for (i = 0; i < end;) {
+        start = i;
         while (env[i] != '\n') {
             i++;
         }
         i++;
-        len = (uint32_t)i - start;
-        if (key != NULL && len > keylen && memcmp(env + start, key, keylen) == 0 &&
-            env[start + keylen] == '=') {
+        if (env_line_changed(env + start, i - start, changes, count)) {
             continue;
         }
-        if (drop_key != NULL) {
-            size_t dlen = strlen(drop_key);
-
-            if (len > dlen && memcmp(env + start, drop_key, dlen) == 0 &&
-                env[start + dlen] == '=') {
-                continue;
-            }
-        }
-        if (n + len > ENV_BYTES) {
-            return fail(err, errlen, "the environment block overflows");
-        }
-        memcpy(out + n, env + start, len);
-        n += len;
+        memcpy(out + n, env + start, i - start);
+        n += i - start;
     }
-    if (key != NULL) {
-        if (n + keylen + 1 + strlen(value) + 1 > ENV_BYTES) {
+    for (c = 0; c < count; c++) {
+        if (changes[c].value == NULL) {
+            continue;
+        }
+        keylen = strlen(changes[c].key);
+        len = strlen(changes[c].value);
+        if (n + keylen + 1 + len + 1 > ENV_BYTES) {
             return fail(err, errlen, "the environment block overflows");
         }
-        memcpy(out + n, key, keylen);
-        n += keylen;
+        memcpy(out + n, changes[c].key, keylen);
+        n += (uint32_t)keylen;
         out[n++] = '=';
-        memcpy(out + n, value, strlen(value));
-        n += strlen(value);
+        memcpy(out + n, changes[c].value, len);
+        n += (uint32_t)len;
         out[n++] = '\n';
     }
     memset(out + n, '#', ENV_BYTES - n);
@@ -965,6 +993,25 @@ static int env_edit(struct bootslot *bs, const char *set_key, const char *set_va
         return fail(err, errlen, "the environment block did not read back as written");
     }
     return 0;
+}
+
+/** Set `set_key=set_val`, unless `set_key` is NULL, and remove `drop_key`,
+ *  unless it is NULL, in one write, as `bootslot_env_edit` says. */
+static int env_edit(struct bootslot *bs, const char *set_key, const char *set_val,
+                    const char *drop_key, char *err, size_t errlen)
+{
+    struct bootslot_env_change changes[2];
+    int n = 0;
+
+    if (set_key != NULL) {
+        changes[n].key = set_key;
+        changes[n++].value = set_val;
+    }
+    if (drop_key != NULL) {
+        changes[n].key = drop_key;
+        changes[n++].value = NULL;
+    }
+    return bootslot_env_edit(bs, changes, n, err, errlen);
 }
 
 int bootslot_write_menu(struct bootslot *bs, const uint8_t *text, uint32_t size, char *err,
@@ -1025,6 +1072,36 @@ int bootslot_read_menu(struct bootslot *bs, uint8_t *out, char *err, size_t errl
     for (s = 0; s < bs->menu.size / BOOTSLOT_SECTOR; s++) {
         if (file_read_sector(bs, &bs->menu, s, out + s * BOOTSLOT_SECTOR) != 0) {
             return fail(err, errlen, "the menu slot does not read");
+        }
+    }
+    return 0;
+}
+
+/** The file is read two sectors at a time, the second becoming the first, so
+ *  that text across a boundary is found. */
+int bootslot_stub_has(struct bootslot *bs, const char *needle, char *err, size_t errlen)
+{
+    static uint8_t two[2 * BOOTSLOT_SECTOR];
+    size_t n = strlen(needle);
+    uint32_t s, i, have;
+
+    if (!bs->have_stub) {
+        return 0;
+    }
+    memset(two, 0, sizeof(two));
+    for (s = 0; s * BOOTSLOT_SECTOR < bs->stub.size; s++) {
+        memcpy(two, two + BOOTSLOT_SECTOR, BOOTSLOT_SECTOR);
+        if (file_read_sector(bs, &bs->stub, s, two + BOOTSLOT_SECTOR) != 0) {
+            return fail(err, errlen, "the fixed menu does not read");
+        }
+        have = bs->stub.size - s * BOOTSLOT_SECTOR;
+        if (have < BOOTSLOT_SECTOR) {
+            memset(two + BOOTSLOT_SECTOR + have, 0, BOOTSLOT_SECTOR - have);
+        }
+        for (i = 0; i + n <= sizeof(two); i++) {
+            if (memcmp(two + i, needle, n) == 0) {
+                return 1;
+            }
         }
     }
     return 0;

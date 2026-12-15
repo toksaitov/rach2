@@ -77,7 +77,7 @@ struct bootslot_file {
    writes, takes ten bytes, and the block's keys are short. */
 #define BOOTSLOT_ENTRY_MAX 24
 
-/** The opened volume: checked geometry, one FAT, the four files. */
+/** The opened volume: checked geometry, one FAT, the named files. */
 struct bootslot {
     struct bootslot_io io;
     uint32_t total_sectors;
@@ -93,6 +93,8 @@ struct bootslot {
     struct bootslot_file grubenv;  /* /boot/grub/grubenv */
     struct bootslot_file menu;     /* /boot/boot.cfg, when `have_menu` */
     int have_menu;                 /* 0 for a volume with no /boot/boot.cfg */
+    struct bootslot_file stub;     /* /boot/grub/grub.cfg, when `have_stub` */
+    int have_stub;                 /* 0 for a volume with none, or an empty one */
     /* The walk's bitmap, a bit for each cluster. */
     uint8_t visited[BOOTSLOT_MAX_CLUSTERS / 8];
 };
@@ -244,9 +246,35 @@ int bootslot_env_set(struct bootslot *bs, const char *key, const char *value, ch
  */
 int bootslot_env_drop(struct bootslot *bs, const char *key, char *err, size_t errlen);
 
+/** One change `bootslot_env_edit` makes: `key=value`, or the key removed
+ *  when `value` is NULL. */
+struct bootslot_env_change {
+    const char *key;
+    const char *value;
+};
+
+/**
+ * Make the `count` changes of `changes`, each to a different key, in one
+ * write of the environment block, preserving every other line.
+ *
+ * The block's lines fit its first sector, so a power cut leaves all of the
+ * changes or none. Returns 0, or -1 with `err` set for a block that does not
+ * read, lacks GRUB's header or a line, has no room for the new lines, or
+ * does not read back as written.
+ */
+int bootslot_env_edit(struct bootslot *bs, const struct bootslot_env_change *changes, int count,
+                      char *err, size_t errlen);
+
 /** Read the menu slot whole, `bs->menu.size` bytes, into `out`; fails for a
  *  volume that has no slot. */
 int bootslot_read_menu(struct bootslot *bs, uint8_t *out, char *err, size_t errlen);
+
+/**
+ * Whether the fixed menu, /boot/grub/grub.cfg, has the text `needle`, which
+ * is shorter than a sector: 1 or 0, 0 too for a volume with no such file, or
+ * -1 with `err` set when it does not read. Nothing here writes that file.
+ */
+int bootslot_stub_has(struct bootslot *bs, const char *needle, char *err, size_t errlen);
 
 /** Read the environment block, BOOTSLOT_ENV_BYTES bytes, into `out`. */
 int bootslot_read_env(struct bootslot *bs, uint8_t *out, char *err, size_t errlen);

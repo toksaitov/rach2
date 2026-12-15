@@ -17,7 +17,10 @@ enum bootverb {
     BOOTVERB_FALLBACK,
     BOOTVERB_ROOTIMAGE,
     BOOTVERB_BOOTED,
-    BOOTVERB_FSCK
+    BOOTVERB_FSCK,
+    BOOTVERB_IMAGE,
+    BOOTVERB_GENERATION,
+    BOOTVERB_RETURN
 };
 
 /**
@@ -31,9 +34,9 @@ enum bootverb {
  * `argv[0]` is the program name and is not examined. Pure: it reads nothing
  * but the arguments handed to it.
  *
- * `env` is the one verb whose operand count varies: with a key alone it reads,
- * with a key and a value it writes. Both are accepted and the caller tells them
- * apart by whether the second operand is there.
+ * `env`, `image` and `generation` have operand counts that vary: with a value
+ * last they write, and without it they read. Both are accepted and the caller
+ * tells them apart by whether that operand is there.
  *
  * @param out_arg  receives the first operand for a verb that takes one, else
  *                 NULL. May itself be NULL if the caller does not want it.
