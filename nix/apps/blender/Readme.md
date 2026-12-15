@@ -1,0 +1,15 @@
+# Blender
+
+Blender 4.5.17 LTS is the Blender Foundation's Linux x64 release. It is unpacked with its notices under the store path. [Release archive](https://download.blender.org/release/Blender4.5/)
+
+## Use
+
+Start Blender from the Graphics menu or type `blender`. The launcher requests the OpenGL backend. Use `LIBGL_ALWAYS_SOFTWARE=1 blender` for Mesa's software display driver. In a scene, select Cycles and CPU to render without a supported compute GPU.
+
+## Limits
+
+The Lenovo's HD 4400 has OpenGL 4.6 on Crocus in the Linux reference measurements. It has Vulkan 1.2, 15 GiB of system RAM, and two CPU cores with four threads. This build uses OpenGL for the viewport and CPU Cycles for the proof. Blender lists Broadwell as the minimum supported Intel graphics generation for the 4.x line. [Lenovo measurements](../../../dev-log/76-graphics/research/work/tonight/lenovo.md) [Blender's Haswell issue](https://projects.blender.org/blender/blender/issues/115244)
+
+## Tests
+
+Run `sh prove.sh` with the module installed. It edits the startup scene, saves a `.blend`, renders a 64 by 64 frame in Cycles on the CPU, reopens the file, checks the edit and compares the pixels of the two PNGs. Open Preferences, Interface, Translation in the graphical program to inspect the available menu languages.
