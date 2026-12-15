@@ -866,6 +866,9 @@ static void check_pi_tun(void)
     k.node->ops->close(&fds[3]);
 }
 
+/* The supplementary group list of one group, 50. */
+static const uint32_t group50[1] = {50};
+
 /** TUNSETOWNER and TUNSETGROUP: a persistent interface an administrator
  * made, which its owner, or a member of its group, attaches without
  * NET_ADMIN, as Linux's tun_not_capable allows. */
@@ -891,7 +894,7 @@ static void check_owner(void)
     CHECK(open_tap(2, 1) == 0 && set_iff(2, "vm0", TAP_IFF_TAP | TAP_IFF_NO_PI, 0) == -EPERM,
           "with both set, the owner outside the group may not attach it");
     k.node->ops->close(&fds[2]);
-    self.groups[0] = 50;
+    self.groups = group50;
     self.ngroups = 1;
     CHECK(open_tap(2, 1) == 0 && set_iff(2, "vm0", TAP_IFF_TAP | TAP_IFF_NO_PI, 0) == 0,
           "and in it by a supplementary group may");

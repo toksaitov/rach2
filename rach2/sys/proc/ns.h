@@ -385,87 +385,43 @@ void ns_fork_abort(process_t *child);
 /** Drop `p`'s references to its namespaces, at the end of its record. */
 void ns_release(process_t *p);
 
-/** At an exec: the process's privilege in its user namespace is that of its
- * new effective uid, as Linux gives an image its capabilities. */
-void ns_exec(process_t *p);
-
-/* The capabilities Linux names, 0 to CAP_LAST_CAP, in two words: the second
- * has the nine above 31. CAP_DAC_OVERRIDE and CAP_DAC_READ_SEARCH pass a
- * file's mode bits where a check of them is written out, CAP_SETPCAP
- * controls PR_CAPBSET_DROP, CAP_SYS_CHROOT controls chroot, and
- * CAP_SYS_ADMIN controls namespace operations and global privilege
- * (`nocaps` in process.h); CAP_SYS_BOOT, held in the first user namespace,
- * controls KVM_CAP_VM_DISABLE_NX_HUGE_PAGES; CAP_SYS_TTY_CONFIG controls
- * vhangup; CAP_SYS_RAWIO, with CAP_SYS_ADMIN, both in the first user
- * namespace, a write of an IOMMU group's type; CAP_CHECKPOINT_RESTORE, as
- * CAP_SYS_ADMIN does, a write of kernel/ns_last_pid; CAP_NET_ADMIN, held
+/* The capabilities Linux names are in process.h, with the five sets of a
+ * thread. Where a check of one is written out: CAP_DAC_OVERRIDE and
+ * CAP_DAC_READ_SEARCH pass a file's mode bits, CAP_SETPCAP controls the
+ * bounding set, the inheritable set and the securebits, CAP_SETUID and
+ * CAP_SETGID the calls that set ids, CAP_SYS_CHROOT chroot, and
+ * CAP_SYS_ADMIN namespace operations and the privilege no narrower one
+ * names (`proc_privileged`); CAP_SYS_BOOT, held in the first user
+ * namespace, controls KVM_CAP_VM_DISABLE_NX_HUGE_PAGES; CAP_SYS_TTY_CONFIG
+ * controls vhangup; CAP_SYS_RAWIO, with CAP_SYS_ADMIN, both in the first
+ * user namespace, a write of an IOMMU group's type; CAP_CHECKPOINT_RESTORE,
+ * as CAP_SYS_ADMIN does, a write of kernel/ns_last_pid; CAP_NET_ADMIN, held
  * in the first user namespace, a write of /proc/sys/net; CAP_SYS_RESOURCE
  * in a user namespace, a write of its /proc/sys/user limits. */
-#define CAP_LAST_CAP           40
-#define CAP_HIGH_WORD          0x1FFu
-#define CAP_CHOWN              0
-#define CAP_DAC_OVERRIDE       1
-#define CAP_DAC_READ_SEARCH    2
-#define CAP_FOWNER             3
-#define CAP_FSETID             4
-#define CAP_SETPCAP            8
-#define CAP_NET_ADMIN          12
-#define CAP_SYS_RAWIO          17
-#define CAP_SYS_CHROOT         18
-#define CAP_SYS_PTRACE         19
-#define CAP_SYS_ADMIN          21
-#define CAP_SYS_BOOT           22
-#define CAP_SYS_RESOURCE       24
-#define CAP_SYS_TTY_CONFIG     26
-#define CAP_CHECKPOINT_RESTORE 40
 
-/**
- * Whether `p`'s ids give it the capabilities it has not lost: its
- * effective uid is 0 in its user namespace, or it made or joined that
- * namespace and has not since run an exec or changed its effective uid
- * (`ns_granted`).
- */
-int cap_ids(const process_t *p);
-
-/**
- * Word `i` of the capabilities `p` holds by its effective user id, its
- * permitted set and, but for the capabilities of CAP_FS_SET
- * (`cap_eff_word`), its effective one: those it has not lost (`cap_lost`)
- * when its ids give them (`cap_ids`) or an exec gave it its ambient set
- * (`amb_granted`); none otherwise.
- */
+/** Word `i`, 0 or 1, of `p`'s permitted set: the stored one once a call has
+ * changed its capabilities (`caps_own`), and before that every capability
+ * for an effective uid of root in its user namespace and none for another.
+ * 0 past the two words. */
 uint32_t cap_word(const process_t *p, uint32_t i);
 
-/* Linux's CAP_FS_SET in the two words: the capabilities that go by the
- * file-system user id, CAP_CHOWN (0), CAP_DAC_OVERRIDE (1),
- * CAP_DAC_READ_SEARCH (2), CAP_FOWNER (3), CAP_FSETID (4),
- * CAP_LINUX_IMMUTABLE (9), CAP_MKNOD (27) and CAP_MAC_OVERRIDE (32). */
-#define CAP_FS_WORD0 0x0800021Fu
-#define CAP_FS_WORD1 0x1u
-
-/**
- * Word `i` of `p`'s effective set: `cap_word`, with the capabilities of
- * CAP_FS_SET by the file-system user id in place of the effective one, as
- * Linux's `cap_task_fix_setuid` moves them for setfsuid: those `p` has not
- * lost while that id is root in its user namespace, and none once
- * setfsuid has taken it from root while the effective id stayed there, nor
- * while PROC_FSCAPS_OFF holds them out after a call that set user ids
- * brought the file-system id back to root. A thread neither of whose ids
- * is root keeps what `cap_word` gives.
- */
+/** Word `i` of `p`'s effective set, as `cap_word` gives the permitted one,
+ * and `proc_cap_eff` in the first user namespace. */
 uint32_t cap_eff_word(const process_t *p, uint32_t i);
 
 /** Whether `p` holds the capability `cap`, 0 to CAP_LAST_CAP, in its
- * effective set (`cap_eff_word`). */
+ * effective set (`cap_eff_word`), in its own user namespace. */
 int cap_holds(const process_t *p, uint32_t cap);
 
-/** Make `lost0` and `lost1` the capabilities `p` has lost, `cap_lost`, and
- * set `nocaps` by whether CAP_SYS_ADMIN is among them. */
-void cap_store(process_t *p, uint32_t lost0, uint32_t lost1);
+/** Store `p`'s permitted and effective sets as `cap_word` and
+ * `cap_eff_word` give them, and set `caps_own`, before a call changes them;
+ * nothing for a thread whose sets are stored already. */
+void cap_own(process_t *p);
 
 /** Give `p` every capability in its user namespace, whatever its ids there,
- * a full bounding set and empty inheritable and ambient sets, as making or
- * joining one does on Linux, and so a new credential identity
+ * permitted, effective and bounding, empty inheritable and ambient sets and
+ * no securebits, as making or joining one does on Linux's
+ * `set_cred_user_ns`, and so a new credential identity
  * (`proc_cred_commit`). */
 void ns_caps_fill(process_t *p);
 

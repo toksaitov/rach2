@@ -495,6 +495,15 @@ static struct k_sigaction actions[KSIG_MAX + 1];
 static process_t process = {.sigacts = actions}, thread = {.sigacts = actions},
                  stranger = {.sigacts = actions};
 process_t *proc_list = &process;
+
+/** Give `process` sets of its own: words `w0` and `w1`, permitted and
+ * effective alike. Clearing `caps_own` gives back those its euid implies. */
+static void caps_give(uint32_t w0, uint32_t w1)
+{
+    process.caps_own = 1;
+    process.cap_prm[0] = process.cap_eff[0] = w0;
+    process.cap_prm[1] = process.cap_eff[1] = w1;
+}
 static struct tgroup group, other_group;
 /* The directory the reader runs in, which is not the reaped process's. */
 static page_dir_t reader_dir;
@@ -2210,13 +2219,14 @@ static void descriptor_search_ids(void)
               procfs_fd_dir_access(VNODE_PROC_FDINFO_DIR, 7, 1, 0) == 0,
           "proc fdinfo ptrace uses access's selected IDs");
     caller.euid = 0;
-    caller.cap_lost[0] = 1u << CAP_SYS_PTRACE;
+    caller.caps_own = 1;
+    caller.cap_prm[0] = caller.cap_eff[0] = ~(1u << CAP_SYS_PTRACE);
+    caller.cap_prm[1] = caller.cap_eff[1] = CAP_HIGH_WORD;
     check(!procfs_may_read_as(7, 0), "root without SYS_PTRACE cannot override mismatched IDs");
-    caller.cap_lost[0] = 1u << CAP_SYS_ADMIN;
-    caller.nocaps = 1;
+    caller.cap_prm[0] = caller.cap_eff[0] = ~(1u << CAP_SYS_ADMIN);
     check(procfs_may_read_as(7, 0), "SYS_PTRACE suffices after dropping SYS_ADMIN");
     caller.euid = 1001;
-    caller.cap_lost[0] = caller.nocaps = 0;
+    caller.caps_own = 0;
     sd.own.kept = 1;
     sd.own.node[0] = VNODE_PROC_FDINFO_DIR;
     sd.own.node[2] = 7;
@@ -3321,8 +3331,7 @@ static int make_reaped(void)
     reading->tg = &group;
     reading->mm = mm;
     reading->sigacts = acts;
-    reading->cap_lost[0] = 0xFFFFFFFFu;
-    reading->cap_lost[1] = CAP_HIGH_WORD;
+    reading->caps_own = 1; /* and no capability */
     reading->cpu = 2;
     return 1;
 }
@@ -4486,16 +4495,16 @@ static void pci_bar_file_rows(void)
           "an unprivileged caller opens no resource file, even to read");
     process.euid = 0;
     process.fsuid = 1000;
-    process.fs_own = PROC_FSUID_OWN | PROC_FSCAPS_OFF;
+    process.fs_own = PROC_FSUID_OWN;
+    caps_give(0xFFFFFFFFu & ~CAP_FS_WORD0, CAP_HIGH_WORD & ~CAP_FS_WORD1);
     check(bar_file_open(SYSFS_PCI_RESOURCE0, 0) == -EACCES,
           "nor root once setfsuid(1000) takes its file-system id and with it CAP_DAC_OVERRIDE");
     process.fs_own = 0;
-    process.cap_lost[0] = 0xFFFFFFFFu;
-    process.cap_lost[1] = CAP_HIGH_WORD;
+    caps_give(0, 0);
     check(bar_file_open(SYSFS_PCI_RESOURCE0, 2) == 0,
           "but uid 0 opens it as its owner with every capability dropped");
     procfs_close(&entries[0]);
-    process.cap_lost[0] = process.cap_lost[1] = 0;
+    process.caps_own = 0;
     process.euid = 1000;
     process.fsuid = 0;
     process.fs_own = PROC_FSUID_OWN;
@@ -4911,29 +4920,27 @@ static void sysattr_trunc_rows(void)
           "as on a 0444 one, registered or fixed");
     check(dmi_open_refused(DMI_PRODUCT_SERIAL, 0) && dmi_open_refused(DMI_PRODUCT_UUID, 0),
           "a user may not read the 0400 serial and UUID");
-    process.amb_granted = 1;
+    caps_give(0xFFFFFFFFu, CAP_HIGH_WORD);
     check(!dmi_open_refused(DMI_PRODUCT_SERIAL, 0) && !reg_open_refused(hr, PROCFS_O_TRUNC),
           "but may holding CAP_DAC_READ_SEARCH, and with CAP_DAC_OVERRIDE truncate a 0444 file");
-    process.amb_granted = 0;
+    process.caps_own = 0;
     process.euid = 0;
     process.fsuid = 0;
     check(!reg_open_refused(hw, PROCFS_O_TRUNC) && !reg_open_refused(hr, PROCFS_O_TRUNC) &&
               !dmi_open_refused(DMI_PRODUCT_SERIAL, PROCFS_O_TRUNC),
           "root opens either with O_TRUNC, by its bits or CAP_DAC_OVERRIDE");
-    process.cap_lost[0] = 0xFFFFFFFFu;
-    process.cap_lost[1] = CAP_HIGH_WORD;
-    process.nocaps = 1;
+    caps_give(0, 0);
     check(!dmi_open_refused(DMI_BOARD_SERIAL, 0) && !reg_open_refused(hw, PROCFS_O_TRUNC),
           "uid 0 with no capability reads a 0400 field and truncates a 0644 file as owner");
     check(reg_open_refused(hr, PROCFS_O_TRUNC) &&
               dmi_open_refused(DMI_CHASSIS_SERIAL, PROCFS_O_TRUNC),
           "but not a file whose owner's bits do not write");
-    process.cap_lost[0] = process.cap_lost[1] = 0;
-    process.nocaps = 0;
     process.fsuid = 1000;
-    process.fs_own = PROC_FSUID_OWN | PROC_FSCAPS_OFF;
+    process.fs_own = PROC_FSUID_OWN;
+    caps_give(0xFFFFFFFFu & ~CAP_FS_WORD0, CAP_HIGH_WORD & ~CAP_FS_WORD1);
     check(dmi_open_refused(DMI_PRODUCT_SERIAL, 0),
           "effective root after setfsuid(1000) may not read the 0400 serial");
+    process.caps_own = 0;
     process.fsuid = 0;
     process.fs_own = 0;
     sysfs_remove(dir);
@@ -4963,7 +4970,8 @@ static void sysattr_direction_rows(void)
           "the write-only and read-only attributes are made");
     process.euid = 1000;
     process.fsuid = 1000;
-    process.amb_granted = 1;
+    caps_give(0xFFFFFFFFu, CAP_HIGH_WORD);
+    process.cap_inh[0] = process.cap_amb[0] = 1u << CAP_DAC_OVERRIDE;
     check(cap_holds(&process, CAP_DAC_OVERRIDE), "a user holds CAP_DAC_OVERRIDE as ambient");
     check(reg_file_open(hb, 2) == -EACCES,
           "and is refused an O_RDWR open of a write-only file with no show");
@@ -4975,7 +4983,8 @@ static void sysattr_direction_rows(void)
     check(reg_file_open(hr, 1) == -EACCES && reg_file_open(hr, 2) == -EACCES,
           "and a read-only file with a store refuses it a write");
     check(!reg_read_refused(hr), "but reads to it");
-    process.amb_granted = 0;
+    process.caps_own = 0;
+    process.cap_inh[0] = process.cap_amb[0] = 0;
     check(reg_file_open(hb, 1) == -EACCES && reg_read_refused(hb),
           "a user without the capability opens the write-only file neither way");
     process.euid = 0;
@@ -5026,21 +5035,19 @@ static void sysattr_file_rows(void)
 
     process.euid = 0;
     process.fsuid = 1000;
-    process.fs_own = PROC_FSUID_OWN | PROC_FSCAPS_OFF;
+    process.fs_own = PROC_FSUID_OWN;
+    caps_give(0xFFFFFFFFu & ~CAP_FS_WORD0, CAP_HIGH_WORD & ~CAP_FS_WORD1);
     check(reg_file_open(h, 1) == -EACCES,
           "effective root is refused once setfsuid(1000) takes its file-system id");
     process.fsuid = 0;
     process.fs_own = 0;
-    process.cap_lost[0] = 1u << CAP_SYS_ADMIN;
-    process.nocaps = 1;
+    caps_give(0xFFFFFFFFu & ~(1u << CAP_SYS_ADMIN), CAP_HIGH_WORD);
     check(reg_file_open(h, 2) == 0, "uid 0 without CAP_SYS_ADMIN opens it as its owner, by mode");
     procfs_close(e);
-    process.cap_lost[0] = 0xFFFFFFFFu;
-    process.cap_lost[1] = CAP_HIGH_WORD;
+    caps_give(0, 0);
     check(reg_file_open(h, 1) == 0, "and so it does with every capability dropped");
     procfs_close(e);
-    process.cap_lost[0] = process.cap_lost[1] = 0;
-    process.nocaps = 0;
+    process.caps_own = 0;
     process.euid = 1000;
     process.fsuid = 0;
     process.fs_own = PROC_FSUID_OWN;

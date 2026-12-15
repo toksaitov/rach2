@@ -1535,7 +1535,6 @@ int32_t ns_fork(process_t *child, const process_t *parent, uint32_t flags)
     if ((flags & CLONE_THREAD) && set->pid_children != proc_pidns(parent)) {
         return -EINVAL;
     }
-    child->ns_granted = parent->ns_granted;
     if (flags & CLONE_NEWUSER) {
         uns = userns_new(uns, parent, &err);
         if (!uns) {
@@ -1592,50 +1591,32 @@ void ns_release(process_t *p)
     p->nsset = NULL;
 }
 
-void ns_exec(process_t *p)
-{
-    p->ns_granted = 0;
-}
-
-int cap_ids(const process_t *p)
-{
-    if (!p->userns) {
-        return p->euid == 0;
-    }
-    return p->ns_granted || ns_uid_from_kernel(p->userns, p->euid) == 0;
-}
-
-uint32_t cap_word(const process_t *p, uint32_t i)
-{
-    uint32_t full = i == 0 ? 0xFFFFFFFFu : CAP_HIGH_WORD;
-
-    if (i > 1) {
-        return 0;
-    }
-    return p->amb_granted || cap_ids(p) ? full & ~p->cap_lost[i] : 0u;
-}
-
 /** Whether `uid` is root in `p`'s user namespace. */
 static int uid_root_in(const process_t *p, uint32_t uid)
 {
     return p->userns ? ns_uid_from_kernel(p->userns, uid) == 0 : uid == 0;
 }
 
-uint32_t cap_eff_word(const process_t *p, uint32_t i)
+uint32_t cap_word(const process_t *p, uint32_t i)
 {
-    uint32_t fs = i == 0 ? CAP_FS_WORD0 : CAP_FS_WORD1;
-    uint32_t held = cap_word(p, i);
-
     if (i > 1) {
         return 0;
     }
-    if (p->fs_own & PROC_FSCAPS_OFF) {
-        return held & ~fs;
+    if (p->caps_own) {
+        return p->cap_prm[i];
     }
-    if (uid_root_in(p, proc_fsuid(p))) {
-        return held | (fs & ~p->cap_lost[i]);
+    return uid_root_in(p, p->euid) ? CAP_FULL_WORD(i) : 0u;
+}
+
+uint32_t cap_eff_word(const process_t *p, uint32_t i)
+{
+    if (i > 1) {
+        return 0;
     }
-    return uid_root_in(p, p->euid) ? held & ~fs : held;
+    if (p->caps_own) {
+        return p->cap_eff[i];
+    }
+    return uid_root_in(p, p->euid) ? CAP_FULL_WORD(i) : 0u;
 }
 
 int cap_holds(const process_t *p, uint32_t cap)
@@ -1643,21 +1624,32 @@ int cap_holds(const process_t *p, uint32_t cap)
     return cap <= CAP_LAST_CAP && (cap_eff_word(p, cap >> 5) & (1u << (cap & 31u))) != 0;
 }
 
-void cap_store(process_t *p, uint32_t lost0, uint32_t lost1)
+void cap_own(process_t *p)
 {
-    p->cap_lost[0] = lost0;
-    p->cap_lost[1] = lost1 & CAP_HIGH_WORD;
-    p->nocaps = (lost0 & (1u << CAP_SYS_ADMIN)) != 0;
+    uint32_t i;
+
+    if (p->caps_own) {
+        return;
+    }
+    for (i = 0; i < 2; i++) {
+        p->cap_prm[i] = cap_word(p, i);
+        p->cap_eff[i] = cap_eff_word(p, i);
+    }
+    p->caps_own = 1;
 }
 
 void ns_caps_fill(process_t *p)
 {
-    p->ns_granted = 1;
-    p->amb_granted = 0;
-    p->bset_lost[0] = p->bset_lost[1] = 0;
-    p->cap_inh[0] = p->cap_inh[1] = 0;
-    p->cap_amb[0] = p->cap_amb[1] = 0;
-    cap_store(p, 0, 0);
+    uint32_t i;
+
+    for (i = 0; i < 2; i++) {
+        p->cap_prm[i] = p->cap_eff[i] = CAP_FULL_WORD(i);
+        p->bset_lost[i] = 0;
+        p->cap_inh[i] = 0;
+        p->cap_amb[i] = 0;
+    }
+    p->caps_own = 1;
+    p->securebits = 0;
     proc_cred_commit(p);
 }
 
@@ -2029,6 +2021,42 @@ static int32_t setns_commit(process_t *self, struct ns_common *const ns[NS_KINDS
     return 0;
 }
 
+/* A thread's capabilities as setns of a pidfd keeps them, to put back
+ * when a kind after the user namespace is refused. */
+struct caps_saved {
+    uint32_t own;
+    uint32_t prm[2];
+    uint32_t eff[2];
+    uint32_t bset_lost[2];
+    uint32_t inh[2];
+    uint32_t amb[2];
+    uint32_t securebits;
+};
+
+/** Keep `p`'s capabilities in `c`. */
+static void caps_save(struct caps_saved *c, const process_t *p)
+{
+    c->own = p->caps_own;
+    k_memcpy(c->prm, p->cap_prm, sizeof(c->prm));
+    k_memcpy(c->eff, p->cap_eff, sizeof(c->eff));
+    k_memcpy(c->bset_lost, p->bset_lost, sizeof(c->bset_lost));
+    k_memcpy(c->inh, p->cap_inh, sizeof(c->inh));
+    k_memcpy(c->amb, p->cap_amb, sizeof(c->amb));
+    c->securebits = p->securebits;
+}
+
+/** Give `p` back the capabilities `caps_save` kept in `c`. */
+static void caps_restore(process_t *p, const struct caps_saved *c)
+{
+    p->caps_own = c->own;
+    k_memcpy(p->cap_prm, c->prm, sizeof(c->prm));
+    k_memcpy(p->cap_eff, c->eff, sizeof(c->eff));
+    k_memcpy(p->bset_lost, c->bset_lost, sizeof(c->bset_lost));
+    k_memcpy(p->cap_inh, c->inh, sizeof(c->inh));
+    k_memcpy(p->cap_amb, c->amb, sizeof(c->amb));
+    p->securebits = c->securebits;
+}
+
 /**
  * setns of a pidfd naming `target`, the thread whose namespaces are joined,
  * NULL once it has let its id go and -ESRCH, as is a thread that has ended,
@@ -2044,8 +2072,7 @@ static long setns_pidfd(process_t *self, const process_t *target, unsigned long 
 {
     struct ns_common *ns[NS_KINDS];
     struct userns *old = self->userns;
-    uint32_t cap_lost[2], bset_lost[2], inh[2], amb[2];
-    uint32_t nocaps = self->nocaps, granted = self->ns_granted, amb_granted = self->amb_granted;
+    struct caps_saved caps;
     uint64_t cred_id = self->cred_id;
     int32_t err = 0;
     int k, joined = 0;
@@ -2059,12 +2086,7 @@ static long setns_pidfd(process_t *self, const process_t *target, unsigned long 
     for (k = 0; k < NS_KINDS; k++) {
         ns[k] = (flags & kind_flags[k]) ? ns_of(target, k) : NULL;
     }
-    cap_lost[0] = self->cap_lost[0];
-    cap_lost[1] = self->cap_lost[1];
-    bset_lost[0] = self->bset_lost[0];
-    bset_lost[1] = self->bset_lost[1];
-    k_memcpy(inh, self->cap_inh, sizeof(inh));
-    k_memcpy(amb, self->cap_amb, sizeof(amb));
+    caps_save(&caps, self);
     if (old) {
         ns_get(&old->c);
     }
@@ -2084,16 +2106,8 @@ static long setns_pidfd(process_t *self, const process_t *target, unsigned long 
         ns_put(&self->userns->c);
         self->userns = old;
         old = NULL;
-        self->ns_granted = granted;
-        self->amb_granted = amb_granted;
-        self->bset_lost[0] = bset_lost[0];
-        self->bset_lost[1] = bset_lost[1];
-        self->cap_lost[0] = cap_lost[0];
-        self->cap_lost[1] = cap_lost[1];
-        self->nocaps = nocaps;
+        caps_restore(self, &caps);
         self->cred_id = cred_id;
-        k_memcpy(self->cap_inh, inh, sizeof(inh));
-        k_memcpy(self->cap_amb, amb, sizeof(amb));
     }
     if (old) {
         ns_put(&old->c);
