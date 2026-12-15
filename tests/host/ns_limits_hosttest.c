@@ -243,6 +243,28 @@ void ipc_ns_gone(struct ipcns *ns)
     (void)ns;
 }
 
+/* The cgroup hierarchy's, which no row makes a cgroup namespace of. */
+void cgroup_register_namespace(struct cgroup *(*root_of)(const struct process *thread))
+{
+    (void)root_of;
+}
+
+struct cgroup *cgroup_member(const struct process *thread)
+{
+    (void)thread;
+    return NULL;
+}
+
+void cgroup_get(struct cgroup *group)
+{
+    (void)group;
+}
+
+void cgroup_put(struct cgroup *group)
+{
+    (void)group;
+}
+
 int mq_root_made(struct ipcns *ns)
 {
     (void)ns;

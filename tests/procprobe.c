@@ -2546,8 +2546,8 @@ static void pid_dir_rows(void)
     }
     check("ns-listing",
           listing("/proc/self/ns", got, (int)sizeof(got)) == 0 &&
-              same_str(got, "user pid mnt net uts ipc "),
-          "/proc/self/ns lists its six links");
+              same_str(got, "user pid mnt net uts ipc cgroup "),
+          "/proc/self/ns lists its seven links");
     {
         char cwd[256] = {0}, there[256] = {0}, ns_dir[40] = "/proc/";
         int k = 6;
