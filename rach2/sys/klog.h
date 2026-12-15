@@ -235,6 +235,13 @@ void klog_set_screen_level(int level);
 /** The level the screen is showing down to. */
 int klog_screen_level(void);
 
+/**
+ * End the boot's progress line: draw its bar full and close the line, when
+ * the boot showed one. The kernel calls it once, before it starts init;
+ * from then on the screen shows records by their level alone.
+ */
+void klog_boot_progress_end(void);
+
 /** As `klog_set_screen_level`, and record that a boot line asked for it. */
 void klog_set_screen_level_from_cmdline(int level);
 

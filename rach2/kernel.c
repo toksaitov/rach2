@@ -2377,6 +2377,7 @@ static void boot_init_process(void)
         struct vfs_mount *root = vfs_root_mount();
         int root_read_only = root != NULL && (root->flags & VFS_MS_RDONLY) != 0;
 
+        klog_boot_progress_end();
         if (!klog_screen_level_was_asked_for() && !kcmdline_has("rach2.fsck") && !root_read_only) {
             klog_set_screen_level(KLOG_CRIT);
         }

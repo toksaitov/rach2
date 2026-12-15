@@ -501,7 +501,9 @@ static int screen_line_open;
  *
  * The default keeps the boot log, which is `KLOG_INFO`, because a screen that
  * says nothing while a machine starts cannot be told from a machine that has
- * stopped. What it drops is `KLOG_DEBUG`. A program that is talking to a
+ * stopped; until init starts, its routine records move the boot's progress
+ * line instead of taking a line each (see below). What it drops is
+ * `KLOG_DEBUG`. A program that is talking to a
  * person turns it down further for its own run and puts it back: that is what
  * `rach2-install` does, since a routine note arriving in the middle of a
  * question reads as something having gone wrong. `KLOG_CRIT`, which a fault
@@ -531,6 +533,36 @@ static int screen_level_asked_for;
  * `screen_line_open`. */
 static int serial_line_open;
 
+/*
+ * The boot's progress line.
+ *
+ * Until init starts, a boot whose line named no level shows one line in
+ * place of the boot log's NOTICE and INFO records: a bar that fills as they
+ * come, full at PROGRESS_RECORDS of them, about the count of a boot up to
+ * init (95 in QEMU, more on a laptop's hardware), and full in any case when
+ * the boot ends (`klog_boot_progress_end`). A person at the machine sees
+ * that it is starting and how far it is, without the log to read. A warning
+ * or an error is still a line of its own, and the bar is drawn again under
+ * it. The ring, the port and netconsole have every record as before, and
+ * `rach2.loglevel=6` on the boot line shows the log itself.
+ */
+#define PROGRESS_CELLS   40u
+#define PROGRESS_RECORDS 160u
+
+/* Cleared when the boot ends. */
+static int progress_on = 1;
+
+/* The records the bar has counted. */
+static unsigned int progress_records;
+
+/* The cells of the bar as last drawn, or PROGRESS_REDRAW when something
+ * else has written to the screen since, so that the line is drawn again. */
+#define PROGRESS_REDRAW (PROGRESS_CELLS + 1u)
+static unsigned int progress_drawn = PROGRESS_REDRAW;
+
+/* Whether the line was drawn at all, which `klog_boot_progress_end` asks. */
+static int progress_shown;
+
 /* ---- destination 2: the screen ---- */
 
 /**
@@ -552,6 +584,49 @@ static display_color_t screen_color(int level)
 }
 
 /**
+ * Whether the boot shows its progress line in place of its routine records:
+ * until the boot ends, unless the boot line named a level or printk's
+ * `ignore_loglevel` is on, either of which asks for the log itself.
+ */
+static int progress_active(void)
+{
+    return progress_on && !screen_level_asked_for && !screen_all_levels;
+}
+
+/**
+ * Draw the progress line with `cells` of its bar filled, in the screen's
+ * current line when the bar is its last writer and in a line of its own
+ * otherwise, and leave that line open. The caller holds the console's lock.
+ */
+static void progress_draw(unsigned int cells)
+{
+    static const char LABEL[] = "Starting Rach2 [";
+    unsigned int i;
+
+    if (progress_drawn == PROGRESS_REDRAW && screen_line_open) {
+        k_putc('\n');
+    }
+    textcon_hold();
+    k_putc('\033');
+    k_putc('[');
+    k_putc('G');
+    for (i = 0; LABEL[i] != '\0'; i++) {
+        k_putc(LABEL[i]);
+    }
+    for (i = 0; i < PROGRESS_CELLS; i++) {
+        k_putc(i < cells ? '#' : '.');
+    }
+    k_putc(']');
+    k_putc('\033');
+    k_putc('[');
+    k_putc('K');
+    textcon_release();
+    progress_drawn = cells;
+    progress_shown = 1;
+    screen_line_open = 1;
+}
+
+/**
  * Show the record from its body on, without the priority and the timestamp,
  * when its level is `screen_level` or more urgent and not KLOG_DEBUG, or
  * whatever its level under printk's `ignore_loglevel`, until a panic stops
@@ -567,20 +642,38 @@ static display_color_t screen_color(int level)
 static void dest_screen(const struct klog_record *r)
 {
     uint32_t i, flags;
+    unsigned int cells = 0;
+    int counted;
 
     if (screen_stopped ||
         (!screen_all_levels && (r->level > screen_level || r->level > KLOG_INFO))) {
         return;
+    }
+    counted = progress_active() && r->level > KLOG_WARN;
+    if (counted) {
+        progress_records++;
+        cells = progress_records >= PROGRESS_RECORDS
+                    ? PROGRESS_CELLS - 1u
+                    : progress_records * PROGRESS_CELLS / PROGRESS_RECORDS;
+        if (cells == progress_drawn) {
+            return; /* the bar already shows it */
+        }
     }
     if (!console_lock_bounded(&flags, screen_contended ? 0u : 1000000u)) {
         screen_contended = 1;
         return; /* the holder is stuck; the ring and the port have it */
     }
     screen_contended = 0;
+    if (counted) {
+        progress_draw(cells);
+        console_unlock(flags);
+        return;
+    }
     if (screen_line_open) {
         k_putc('\n');
         screen_line_open = 0;
     }
+    progress_drawn = PROGRESS_REDRAW;
     set_fore_color(screen_color(r->level));
     textcon_hold();
     for (i = r->body; i < r->len; i++) {
@@ -1569,6 +1662,24 @@ int klog_time(void)
     return show_time;
 }
 
+void klog_boot_progress_end(void)
+{
+    uint32_t flags;
+
+    if (!progress_on) {
+        return;
+    }
+    progress_on = 0;
+    if (!progress_shown) {
+        return;
+    }
+    flags = console_lock();
+    progress_draw(PROGRESS_CELLS);
+    k_putc('\n');
+    screen_line_open = 0;
+    console_unlock(flags);
+}
+
 void klog_set_screen_level_from_cmdline(int level)
 {
     klog_set_screen_level(level);
@@ -1622,6 +1733,7 @@ void console_putc(char c)
 {
     int took = console_byte_begin();
 
+    progress_drawn = PROGRESS_REDRAW;
     screen_line_open = c != '\n';
     serial_line_open = c != '\n';
     k_putc(c);
@@ -1644,6 +1756,7 @@ void console_putc_raw(char c)
 {
     int took = console_byte_begin();
 
+    progress_drawn = PROGRESS_REDRAW;
     screen_line_open = c != '\n';
     serial_line_open = c != '\n';
     k_putc(c);
