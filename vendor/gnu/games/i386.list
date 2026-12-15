@@ -1,6 +1,21 @@
-# The x86-64 root's i386 game, which the i386 layer's step resolves with
-# ../debian/i386.list against the i386 indices of the same snapshot: Debian's
-# SuperTuxKart of the version native.list pins for amd64, so that its
-# benchmark race is the 64-bit one's. Its data package is architecture-free
-# and the games layer's own, so the step leaves it out of the i386 closure.
+# The x86-64 root's i386 programs beyond ../debian/i386.list, which the i386
+# layer's step resolves with it against the i386 indices of the same
+# snapshot.
+#
+# Debian's SuperTuxKart of the version native.list pins for amd64, so that
+# its benchmark race is the 64-bit one's. Its data package is
+# architecture-free and the games layer's own, so the step leaves it out of
+# the i386 closure.
 supertuxkart=1.4+dfsg-5+b1 i386
+# What Valve's steam-libs-i386 1:1.0.0.87 depends on and recommends for
+# Steam's 32-bit client and 32-bit games, beyond what ../debian/i386.list
+# brings: libcrypt1 among its Depends, and libnm0, libva-glx2, libxss1 and
+# libxkbcommon-x11-0 among its Recommends. Its libasound2-plugins, whose
+# FFmpeg and JACK plugins would add 54 i386 packages and 32 MB, is left out;
+# Steam's scout runtime has its own. The amd64 session bus and desktop portal
+# serve both architectures.
+libcrypt1=1:4.4.38-1 i386
+libnm0=1.52.1-1 i386
+libva-glx2=2.22.0-3 i386
+libxss1=1:1.2.3-1+b3 i386
+libxkbcommon-x11-0=1.7.0-2 i386

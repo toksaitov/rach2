@@ -1,0 +1,26 @@
+# Steam's launcher, Valve's steam-launcher 1:1.0.0.87, and the amd64 half of
+# what its steam-libs-amd64 depends on and recommends, each mapped to the
+# trixie amd64 package that satisfies it at the snapshot fetch_debs.sh pins
+# and pinned at the version that snapshot resolves. The desktops closure
+# takes this list when GNU_APPS selects steam; ../games/i386.list has the
+# i386 half, for the client and for 32-bit games.
+#
+# The root's ports and the desktop closure supply the rest of the launcher's
+# Depends: coreutils, curl, file, glibc, lsof, Python 3, the CA bundle and
+# xz from the ports, and libnss3 2:3.110, the session bus, and the Mesa,
+# libva, X11 and udev libraries steam-libs-amd64 names from the desktop
+# closure. apt, python3-apt and pkexec serve steamdeps alone, which installs
+# what steamdeps.txt names with apt-get; the root has no apt, so steamdeps
+# stops at its import of apt and bin_steam.sh goes on, as its own message
+# says. xterm, or another of the terminals Valve names, is a message's
+# window only when zenity fails, and steamdeps' window for apt-get;
+# xdg-user-dirs only names the desktop directory that bin_steam.sh copies
+# its entry to. Both are left out.
+#
+# zenity shows the messages of bin_steam.sh and steam.sh and steam.sh's
+# progress while it unpacks the runtime.
+zenity=4.1.90-1 amd64
+# steam-libs-amd64's Recommends that the desktop closure does not have.
+libva-glx2=2.22.0-3 amd64
+libxss1=1:1.2.3-1+b3 amd64
+libxkbcommon-x11-0=1.7.0-2 amd64
