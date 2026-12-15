@@ -66,12 +66,17 @@ rows=$(echo "$languages" | while read -r name order title; do
     echo "$name"
     echo "$title"
 done)
+# The window's words in the session's language.
+case ${LANG:-} in
+    ru*) ask='Язык меню после следующего входа:' column='Язык' ;;
+    ky*) ask='Кийинки кирүүдөн кийинки менюлардын тили:' column='Тил' ;;
+    *) ask='The language of the menus after the next login:' column='Language' ;;
+esac
 # shellcheck disable=SC2086 # one word for each cell of the list
 choice=$(IFS='
-'; zenity --list --radiolist --title="Language / Язык / Тил" \
-    --text="The language of the menus after the next login:" \
-    --width=360 --height=260 --hide-column=2 --print-column=2 \
-    --column="" --column=Locale --column=Language $rows) || exit 1
+'; zenity --list --radiolist --title="Language / Язык / Тил" --text="$ask" \
+    --width=360 --height=330 --hide-column=2 --print-column=2 \
+    --column="" --column=Locale --column="$column" $rows) || exit 1
 [ -n "$choice" ] || exit 1
 busctl --system call $accounts "$(account)" $accounts.User SetLanguage s "$choice"
 zenity --info --width=360 --title="Language / Язык / Тил" \
