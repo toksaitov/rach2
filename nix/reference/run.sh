@@ -74,7 +74,8 @@ running()
     qmp query-status
 }
 
-# guest COMMAND...: run COMMAND in the guest as root, or a login shell.
+# guest COMMAND...: run COMMAND in the guest as root, or a login shell. It
+# reads standard input, so a caller whose command wants none gives /dev/null.
 guest()
 {
     ssh -F /dev/null -i "$state/key" -p "$(cat "$state/port")" \
@@ -109,7 +110,7 @@ start()
 
     # A boot that has stopped shows in the serial log, so the wait ends with
     # QEMU or with the guest's answer.
-    until guest true 2> /dev/null; do
+    until guest true < /dev/null 2> /dev/null; do
         kill -0 "$vm" 2> /dev/null || {
             cat "$state/qemu.log" >&2
             fail "QEMU ended; see $state/serial.log"
@@ -118,14 +119,14 @@ start()
     done
     guest 'systemctl is-system-running --wait > /dev/null || systemctl --failed --no-legend
         until [ -S /run/user/1001/wayland-0 ] || systemctl is-failed -q reference-session; do sleep 1; done
-        ! systemctl is-failed -q reference-session' || fail "the graphical session did not start"
+        ! systemctl is-failed -q reference-session' < /dev/null || fail "the graphical session did not start"
     echo "reference: started: ssh on 127.0.0.1 port $(cat "$state/port"), the rest in $state"
 }
 
 stop()
 {
     running || return 0
-    guest poweroff 2> /dev/null || qmp system_powerdown
+    guest poweroff < /dev/null 2> /dev/null || qmp system_powerdown
     while running; do
         sleep 1
     done
@@ -150,7 +151,7 @@ case $command in
             line="$line '$(printf '%s' "$word" | sed "s/'/'\\\\''/g")'"
         done
         guest "systemd-run -q --user --machine=desktop@ --collect -- \
-            /run/current-system/sw/bin/bash -lc 'exec \"\$@\"' app $line"
+            /run/current-system/sw/bin/bash -lc 'exec \"\$@\"' app $line" < /dev/null
         ;;
     shot)
         [ "$#" -eq 1 ] || fail "shot needs a file"
