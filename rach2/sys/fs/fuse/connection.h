@@ -24,6 +24,7 @@ struct fuse_args {
     uint32_t data_len;
     void *out;
     uint32_t min, max; /* success reply body size */
+    int out_user;      /* copy out in the client's address space */
 };
 
 /** Send a request with up to two kernel buffers and wait for its reply.
