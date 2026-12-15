@@ -160,16 +160,15 @@ static struct netdev *named(const uint8_t *name)
     char want[IFREQ_NAMESIZE];
     int i;
 
-    for (i = 0; i < IFREQ_NAMESIZE - 1; i++) {
+    for (i = 0; i < IFREQ_NAMESIZE; i++) {
         want[i] = (char)name[i];
         if (want[i] == '\0') {
             break;
         }
     }
-    if (i == IFREQ_NAMESIZE - 1) {
+    if (i == IFREQ_NAMESIZE) {
         return 0;
     }
-    want[i] = '\0';
     if (!net_ns_seen()) {
         return want[0] == 'l' && want[1] == 'o' && want[2] == '\0' ? netif_ns_lo() : 0;
     }
