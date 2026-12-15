@@ -7,6 +7,7 @@
  * host-deps: tests/host/compat/kheap_host.c
  * host-deps: rach2/sys/network/driver/netdev_room.c
  * host-deps: tests/host/compat/ip_tx_none.c
+ * host-deps: rach2/sys/network/socket/sockfilter.c
  */
 #include "../../rach2/sys/network/socket/netlink.c"
 

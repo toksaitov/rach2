@@ -1336,6 +1336,12 @@ void socket_unref(struct socket *sock)
     (void)sock;
 }
 
+/** No row's descriptor is a socket. */
+void socket_close(struct socket *sock)
+{
+    (void)sock;
+}
+
 /* The writev row's: what `socket_tcp_send` answers to each call, the bytes
  * sent or -errno, the calls made, and the SIGPIPEs `sock_stream_sent` would
  * post. */

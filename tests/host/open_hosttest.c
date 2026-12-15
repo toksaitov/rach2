@@ -1893,6 +1893,13 @@ void socket_unref(struct socket *sock)
     check(0, "unexpected socket release");
 }
 
+/** Fail the row: no row has a socket. */
+void socket_close(struct socket *sock)
+{
+    (void)sock;
+    check(0, "unexpected socket close");
+}
+
 /** Count the drops of a process's record locks, and whose they were. */
 void lock_close(const struct lock_key *key)
 {
