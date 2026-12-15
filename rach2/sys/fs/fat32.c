@@ -3726,5 +3726,5 @@ static const struct vfs_ops vfat_ops = {
     0,                /* umount_begin */
 };
 
-const struct vfs_type vfs_vfat_type = {"vfat", fat_mount, &vfat_ops,        0, 0, 0, 0, 0,
-                                       0,      0,         VFS_DIRECT_SECTOR};
+const struct vfs_type vfs_vfat_type = {"vfat", fat_mount, &vfat_ops,         0, 0, 0, 0, 0,
+                                       0,      0,         VFS_DIRECT_SECTOR, 0};

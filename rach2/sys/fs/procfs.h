@@ -245,6 +245,7 @@ int procfs_link_target(const struct vpath *vp, struct vfs_ref *out, char *buf, i
 #define PROCFS_FD_DIR    0 /* chdir: a directory */
 #define PROCFS_FD_MOUNT  1 /* a mount's target or unmount: any node in the namespace */
 #define PROCFS_FD_SOURCE 2 /* a bind's source, which may have lost its name */
+#define PROCFS_FD_TREE   3 /* a mount's, which may be in a detached tree */
 
 struct fd_kept;
 
@@ -253,15 +254,19 @@ struct fd_kept;
  * Return 0 with the node held and its mount entered, and the descriptor's
  * copy kept in `*kept` (`fd_keep`), which the caller releases with
  * `fd_unkeep` once it has released the node and every lock. If `path` is
- * given, write the node's mount-table path there, within `cap` bytes. For a
+ * given, write the node's mount-table path there, of VFS_PATH_MAX bytes. For a
  * mount operation, return -EINVAL if the descriptor has no node or its
  * mount is outside the caller's namespace, and -ENOENT for a file whose
  * name was removed unless `how` is PROCFS_FD_SOURCE. For chdir, return
  * -ENOTDIR if the descriptor holds no directory node. On an error nothing
  * is held. The caller holds the big lock.
  */
-int procfs_fd_ref(const struct vpath *vp, struct vfs_ref *out, char *path, uint32_t cap, int how,
+int procfs_fd_ref(const struct vpath *vp, struct vfs_ref *out, char *path, int how,
                   struct fd_kept **kept);
+
+/** `procfs_fd_ref` for the caller's own descriptor `fd`, which no path
+ * names: -EBADF when it is not open. */
+int procfs_own_fd_ref(int fd, struct vfs_ref *out, char *path, int how, struct fd_kept **kept);
 
 /** PID-directory enumeration: the pid in the caller's PID namespace of the
  * `n`th process it sees, counting from 0, one for each thread group, or -1

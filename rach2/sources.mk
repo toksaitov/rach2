@@ -74,6 +74,7 @@ C_SRC_SHARED = kernel.c \
     sys/fs/fsize.c \
     sys/fs/vfs_ns.c \
     sys/fs/vfs_prop.c \
+    sys/fs/mountapi.c \
     sys/fs/sleeplock.c \
     sys/fs/nodelock.c \
     sys/fs/name.c \
@@ -191,6 +192,7 @@ C_SRC_SHARED = kernel.c \
     sys/fs/devtree.c \
     sys/fs/synthfs.c \
     sys/fs/sysfs.c \
+    sys/fs/sysfs_dev.c \
     sys/fs/procfs.c \
     sys/fs/debugfs.c \
     sys/usb/usb.c \

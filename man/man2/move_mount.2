@@ -1,0 +1,95 @@
+.Dd December 16, 2026
+.Dt MOVE_MOUNT 2
+.Os
+.Sh NAME
+.Nm move_mount
+.Nd put a mount at a place, or move it to another
+.Sh SYNOPSIS
+.In sys/syscall.h
+.Ft int
+.Fn syscall SYS_move_mount "int from_dirfd" "const char *from_path" "int to_dirfd" "const char *to_path" "unsigned int flags"
+.Sh DESCRIPTION
+.Nm
+puts the mount whose root is
+.Fa from_path ,
+with every mount below it, at
+.Fa to_path ;
+the two are names relative to
+.Fa from_dirfd
+and
+.Fa to_dirfd ,
+as
+.Xr openat 2
+takes one.
+The mount is one that has a place in the caller's mount namespace, which it
+leaves, as with
+.Dv MS_MOVE
+of
+.Xr mount 2 ,
+or the root of one that has none, which
+.Xr fsmount 2
+or
+.Xr open_tree 2
+gave a descriptor of.
+The descriptor stays open on the mount, and its close no longer unmounts
+it.
+Where the target's mount is shared, the mount appears at the same place on
+the others of its group.
+.Pp
+.Fa flags
+has
+.Dv MOVE_MOUNT_F_EMPTY_PATH Pq 0x4
+and
+.Dv MOVE_MOUNT_T_EMPTY_PATH Pq 0x40 ,
+with which an empty
+.Fa from_path
+or
+.Fa to_path
+names what its descriptor is open on;
+.Dv MOVE_MOUNT_F_SYMLINKS Pq 0x1
+and
+.Dv MOVE_MOUNT_T_SYMLINKS Pq 0x10 ,
+which follow a symbolic link at the end of the path, which is not followed
+without; and
+.Dv MOVE_MOUNT_F_AUTOMOUNTS Pq 0x2
+and
+.Dv MOVE_MOUNT_T_AUTOMOUNTS Pq 0x20 ,
+which have no effect.
+.Sh RETURN VALUES
+0, or \-1 with
+.Va errno
+set.
+.Sh ERRORS
+.Bl -tag -width Er
+.It Bq Er EBUSY
+A mount is being made at the target.
+.It Bq Er EINVAL
+.Fa flags
+has another bit; the source is no mount's root, is below the root of a copy
+that has no place, is on a shared mount, or was given to the caller by
+another user namespace; the target is not in the caller's mount namespace;
+one of the two is a directory and the other is not; or an unbindable mount
+would go on a shared one.
+.It Bq Er ELOOP
+The target is inside the source.
+.It Bq Er ENOMEM
+The kernel has no memory for the change.
+.It Bq Er ENOSPC
+A mount namespace would have more than 100000 mounts.
+.It Bq Er EPERM
+The caller is not privileged over its mount namespace.
+.El
+.Pp
+The errors of the walks are those of
+.Xr openat 2 .
+.Sh SEE ALSO
+.Xr fsmount 2 ,
+.Xr mount 2 ,
+.Xr open_tree 2
+.Sh CAVEATS
+Linux's
+.Dv MOVE_MOUNT_SET_GROUP
+and
+.Dv MOVE_MOUNT_BENEATH
+are refused with
+.Er EINVAL .

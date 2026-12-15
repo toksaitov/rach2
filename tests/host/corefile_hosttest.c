@@ -682,6 +682,27 @@ void vfs_leave(struct vfs_mount *mnt)
     (void)mnt;
 }
 
+/** Not reached: no description here has a detached tree of mounts. */
+void vfs_tree_closed(struct mntns *ns)
+{
+    (void)ns;
+}
+
+/* No row mounts, so what `mount_privileged` asks is never reached. */
+struct mntns init_mntns;
+struct mntns *proc_mntns(const process_t *p)
+{
+    (void)p;
+    return &init_mntns;
+}
+/** Not reached either. */
+int ns_owner_privileged(const process_t *p, const struct ns_common *c)
+{
+    (void)p;
+    (void)c;
+    return 0;
+}
+
 /** Count the last close of the file's description. */
 void vfs_desc_close(struct vfs_mount *mnt, void *node, void *handle)
 {

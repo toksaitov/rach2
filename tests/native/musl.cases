@@ -55,6 +55,7 @@ case musl/mapmusl.krffs root:krffs -- musl/mapmusl
 case musl/memcallmusl ids:65534 -- musl/memcallmusl
 case musl/memfdmusl root:krffs -- musl/memfdmusl
 case musl/mknodmusl root:krffs ids:1000 -- musl/mknodmusl
+case musl/mountapimusl -- musl/mountapimusl
 case musl/mountinfomusl -- musl/mountinfomusl
 case musl/mountpropmusl -- musl/mountpropmusl
 # Left out: the address, route, link and neighbour changes.
@@ -110,6 +111,9 @@ case musl/tmpfilemusl root:ext2 -- musl/tmpfilemusl
 case musl/tmpfsmusl root:krffs -- musl/tmpfsmusl
 case musl/truncmusl root:krffs ids:1000 -- musl/truncmusl
 case musl/ttymusl pty:ttymusl.in -- musl/ttymusl
+# Left out: the TUN, the writes of every uevent file, which reach udev, and
+# the loop device's group and mode, which udev sets.
+case musl/uevdevmusl alone -- musl/uevdevmusl machine=native
 case musl/unixmusl root:krffs ids:1000,65534 -- musl/unixmusl
 # The machine's TSC runs at one rate, so its kernel keeps the clock from it.
 case musl/vdsomusl -- musl/vdsomusl clock=tsc

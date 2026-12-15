@@ -1443,8 +1443,9 @@ endif
 # that holds it, because every row that installs reads and hashes the whole
 # image and the emulator hashes at a megabyte or two a second. Its 16384-block
 # groups fill the first 64 MiB group, as growset requires, and it has one inode
-# for each 32 KiB, 2048 to a group, so that the uefi suite's grow to 4 TiB
-# zeroes 65535 new inode tables of 512 KiB, 32 GiB, and not the 256 GiB that
+# for each 24 KiB, 2736 to a group, which holds the manual's pages and the
+# rest of the manifest, so that the uefi suite's grow to 4 TiB
+# zeroes 65535 new inode tables of 684 KiB, 43 GiB, and not the 256 GiB that
 # mke2fs's ratio for a small volume would make it. QEMU on Linux turns those
 # zeros into holes of the sparse disk; QEMU on macOS has no hole for a write of
 # zeros and writes them, which the wide cases' disk reservation counts. Its
@@ -1455,7 +1456,7 @@ $(INSTALLER_EXT2): $(FS_DEMO_IMAGES) $(DEMO_CREDS) krffs/manifests/rach2-metal-d
                    tools/image/mkext2.sh $(IMAGE_TOOLS) | preflight krffs rach2 utils \
                    check-busybox check-tcc check-pdpmake check-setid check-dropbearmulti \
                    check-e2fsck kbd libtsm sox_ng hostap iw ports/doom term unifont
-	sh tools/image/mkext2.sh krffs/manifests/rach2-metal-disk.manifest $@ 64 16384 32768
+	sh tools/image/mkext2.sh krffs/manifests/rach2-metal-disk.manifest $@ 64 16384 24576
 INSTALLER_DISK = $(IMAGES_DIR)/installer-test.disk
 # The disk's layout is in its recipe here, so the recipe's file is a
 # prerequisite.

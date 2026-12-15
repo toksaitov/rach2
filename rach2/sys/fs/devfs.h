@@ -422,6 +422,21 @@ struct devfs_disk_row {
  * 1, or 0 for a path that names no node of /dev. */
 int devfs_numbers(const char *path, uint32_t *major, uint32_t *minor);
 
+/**
+ * Call `fn` with the path below /dev and the numbers of each character
+ * device present, the table's and then the registry's in the order their
+ * slots were made, leaving out aliases, as kueventd lists them
+ * (sysfs_dev.h). `name` lasts until the device is unregistered. Under the
+ * big lock.
+ */
+void devfs_each_char(void (*fn)(const char *name, uint32_t major, uint32_t minor, void *arg),
+                     void *arg);
+
+/** Forget the owner, group and mode root gave the device at `name`, a path
+ * below /dev, as Linux's devtmpfs forgets them with the node of a device
+ * that goes; nothing for a device that has none. */
+void devfs_owner_forget(const char *name);
+
 /** Disk node `i` as `devfs_disk_node_at` finds it, into `row`: 1, or 0 or
  * -1 as `devfs_disk_node_at` answers. */
 int devfs_disk_row(int i, struct devfs_disk_row *row);

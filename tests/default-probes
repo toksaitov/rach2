@@ -201,12 +201,18 @@ musl/splicesockmusl
 # inotify on device nodes: opens and last closes, in /dev, on a tmpfs and of a
 # pseudo-terminal's slave.
 musl/devwatchmusl
+# The devices' classes, links and uevents that udev reads: a loop device's
+# and a TUN's uevents, and a write to every uevent file.
+musl/uevdevmusl
 # shared, slave, private and unbindable mounts, MS_MOVE, and unmounts that
 # propagation passes on.
 musl/mountpropmusl
 # /proc/PID/mountinfo of other namespaces and roots, its poll, and long text in
 # it and in environ.
 musl/mountinfomusl
+# The calls that make a mount in steps: a tmpfs written before it has a place,
+# made read-only and moved there; copies of trees; attributes; and refusals.
+musl/mountapimusl
 # memfd_create, its descriptor and name, and each seal.
 musl/memfdmusl
 # Memory seals, remote advice and release, cache counts and secret memory.

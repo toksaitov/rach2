@@ -173,7 +173,13 @@ the id is that of the mount the descriptor was opened through, even when
 another mount now covers its path.
 A descriptor of no mount, a pipe, a socket or an anonymous one, gets no
 .Dv STATX_MNT_ID .
-It reports no birth time and no attributes.
+It reports no birth time and one attribute,
+.Dv STATX_ATTR_MOUNT_ROOT ,
+0x2000, in
+.Va stx_attributes_mask
+always and in
+.Va stx_attributes
+for the root of a mount.
 It also accepts
 .Dv AT_STATX_FORCE_SYNC
 and
@@ -379,8 +385,8 @@ The named device nodes have these major and minor numbers:
 .It Pa disk0 Ta 240 Ta 1
 .It Pa bootlog Ta 240 Ta 2
 .It Pa grubcore Ta 240 Ta 3
-.It Pa loop0 No through Pa loop3 Ta 240 Ta 32 through 35
-.It Pa loop-control Ta 240 Ta 36
+.It Pa loop0 No through Pa loop3 Ta 7 Ta 0 through 3
+.It Pa loop-control Ta 10 Ta 237
 .It Pa framefail Ta 240 Ta 37
 .It Pa screenlog Ta 240 Ta 38
 .El

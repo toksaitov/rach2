@@ -1,0 +1,59 @@
+#!/bin/sh
+# Start the demo with fresh data, or run Prism from the AppImage's FUSE mount.
+set -eu
+work=
+launcher=
+cleanup()
+{
+    if [ -n "$launcher" ]; then
+        kill "$launcher" 2>/dev/null || :
+        wait "$launcher" 2>/dev/null || :
+    fi
+    [ -z "$work" ] || rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+work=$(mktemp -d "${TMPDIR:-/tmp}/rach2-prism.XXXXXX")
+case ${1:-demo} in
+    demo)
+        prismlauncher --dir "$work" &
+        launcher=$!
+        printf '%s\n' 'Finish Quick Setup with the account list empty and accept the temporary-folder notice.' \
+            'Add a vanilla 26.1.2 instance. In Edit, Settings, Java, select the Temurin 25 executable.' \
+            'Choose Launch Demo beside Launch. Decline the offer to add an account and enter a player name.' \
+            'Enter the world, move, change a block, and save and quit.' \
+            'Reopen the demo world with the same name, verify the block, then save and quit again.' \
+            'Close Minecraft, then close Prism Launcher.'
+        wait "$launcher"
+        launcher=
+        test -n "$(find "$work/instances" -name level.dat -type f -size +0c -print -quit)"
+        stats=$(find "$work/instances" -path '*/saves/Demo_World/players/stats/*.json' -type f -print -quit)
+        grep -Eq '"minecraft:walk_one_cm":[[:space:]]*[1-9]' "$stats"
+        grep -q '"minecraft:mined"' "$stats"
+        grep -Eq '"minecraft:leave_game":[[:space:]]*([2-9]|[1-9][0-9]+)[[:space:],}]' "$stats"
+        printf 'prism-proof: moved, mined and saved the demo world twice\n'
+        ;;
+    appimage)
+        export TMPDIR=$work
+        : > "$work/mount"
+        prism-appimage --appimage-mount > "$work/mount" &
+        launcher=$!
+        until read -r mount < "$work/mount" && [ -n "$mount" ]; do
+            kill -0 "$launcher" 2>/dev/null || exit 1
+            sleep 1
+        done
+        case $(findmnt -n -o FSTYPE --mountpoint "$mount") in
+            fuse.*) test -x "$mount/AppRun" ;;
+            *) exit 1 ;;
+        esac
+        kill "$launcher"
+        wait "$launcher" || :
+        launcher=
+        ! mountpoint -q "$mount"
+        prism-appimage --version
+        printf 'prism-proof: mounted, unmounted and ran the appimage\n'
+        ;;
+    *) printf 'usage: %s [demo|appimage]\n' "$0" >&2; exit 2 ;;
+esac

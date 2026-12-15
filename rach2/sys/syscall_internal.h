@@ -361,6 +361,45 @@ int32_t resolve_named_entry(const char *name, int walk, int dir, struct vfs_ref 
 
 struct vpath;
 struct open_file;
+struct vfs_mount;
+struct vfs_place;
+
+/**
+ * Whether the caller may mount a file system of type `type`, or change the
+ * mounts it sees for a NULL one: privileged, or privileged over its mount
+ * namespace, where the types a user namespace may mount on Linux are proc,
+ * sysfs, tmpfs, mqueue and devpts.
+ */
+int mount_privileged(const char *type);
+
+/**
+ * Read a structure of `usize` bytes at the caller's `from`, of which this
+ * kernel knows the first `known`, into `out`, as Linux's
+ * `copy_struct_from_user` does: -EINVAL for a size below `known`, -E2BIG
+ * past a page or for a byte past those known that is not zero, -EFAULT for
+ * memory the caller may not read.
+ */
+int32_t struct_from_user(void *out, uint32_t known, uintptr_t from, unsigned long usize);
+
+/* How `mount_place_from_user` takes a path: an empty one as the descriptor
+ * itself, and a symbolic link at the end as the link. */
+#define PLACE_EMPTY    1
+#define PLACE_NOFOLLOW 2
+
+/** The place a mount call names by `dirfd` and the caller's string `upath`,
+ * taken as `how` says, into `at`, with the path page it uses, NULL for none,
+ * in `*page`, for `path_buf_put` once the call is done with `at`. 0, with no
+ * check that the place is there, or the errors of the path's copy. */
+int32_t mount_place_from_user(int dirfd, const char __user *upath, int how, struct vfs_place *at,
+                              char **page);
+
+/** An O_PATH descriptor on the place `at`, with O_CLOEXEC when `flags` has
+ * it: openat(2)'s answers. */
+int32_t mount_place_open(const struct vfs_place *at, int flags);
+
+/** An O_PATH descriptor on the root of the mount `m`, which no path need
+ * name, with O_CLOEXEC when `flags` has it; or a negative errno. */
+int32_t mount_open_root(struct vfs_mount *m, int flags);
 
 /**
  * The file the /proc/PID/fd/N link `vp` reaches, for execve to run, into

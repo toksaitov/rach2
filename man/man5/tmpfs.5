@@ -1,4 +1,4 @@
-.Dd November 19, 2026
+.Dd December 16, 2026
 .Dt TMPFS 5
 .Os
 .Sh NAME
@@ -48,6 +48,9 @@ It takes these options, comma-separated:
 .Bl -tag -width "nr_inodes=N"
 .It Ql mode= Ns Ar M
 The root directory's mode, in octal; 1777 without the option.
+.It Ql uid= Ns Ar N , Ql gid= Ns Ar N
+The root directory's owner and group, as the caller's user namespace
+numbers them; the caller's own without the options.
 .It Ql size= Ns Ar N
 The most the files may hold: bytes, with
 .Ql k ,
@@ -76,15 +79,20 @@ each node takes one, each name of a file past its first another, and an
 extended attribute 40 bytes and the bytes of its name and value.
 What does not fit fails with
 .Er ENOSPC .
+.It Ql noswap
+Keep the files' pages from a swap device.
+There is none, so this is so of every tmpfs, and the option is only shown
+in
+.Pa /proc/mounts ;
+a remount cannot add it, as on Linux.
+.It Ql inode64
+Changes nothing: inode numbers have 64 bits.
 .El
 .Pp
-A value of
-.Ql size=
-or
-.Ql nr_inodes=
-that is no number fails the mount with
-.Er EINVAL ;
-the other options Linux's tmpfs takes are accepted and change nothing.
+A value that is no number, an id the caller's user namespace does not map,
+and any other option fail the mount and the remount with
+.Er EINVAL .
+Of an option given twice the last counts.
 A remount takes a new
 .Ql size=
 and

@@ -144,7 +144,7 @@ static int load(const struct insn *insns, unsigned int n, char *log, unsigned in
  * instructions runc's device filter emits. */
 static int load_rule(int major, int minor)
 {
-    struct insn p[] = {
+    const struct insn p[] = {
         I(LDXW, 2, 1, 0, 0),    I(AND32K, 2, 0, 0, 0xffff), I(LDXW, 3, 1, 0, 0),
         I(RSH32K, 3, 0, 0, 16), I(LDXW, 4, 1, 4, 0),        I(LDXW, 5, 1, 8, 0),
         I(JNEK, 2, 0, 7, 2),    I(MOV32X, 1, 3, 0, 0),      I(AND32K, 1, 0, 0, 6),
@@ -159,7 +159,7 @@ static int load_rule(int major, int minor)
 /** Load a program that refuses every device. */
 static int load_deny(void)
 {
-    struct insn p[] = {I(MOV64K, 0, 0, 0, 0), I(EXIT, 0, 0, 0, 0)};
+    const struct insn p[] = {I(MOV64K, 0, 0, 0, 0), I(EXIT, 0, 0, 0, 0)};
 
     return load(p, 2, NULL, 0);
 }
@@ -279,19 +279,19 @@ static int probe(const char *path, uid_t uid, int do_exec)
 /** The checker refuses programs it cannot prove safe. */
 static void check_refusals(void)
 {
-    struct insn back[] = {I(MOV64K, 0, 0, 0, 0), I(JA, 0, 0, -2, 0), I(EXIT, 0, 0, 0, 0)};
-    struct insn dead[] = {I(MOV64K, 0, 0, 0, 0), I(EXIT, 0, 0, 0, 0), I(MOV64K, 0, 0, 0, 1),
-                          I(EXIT, 0, 0, 0, 0)};
-    struct insn unset[] = {I(EXIT, 0, 0, 0, 0)};
-    struct insn two[] = {I(MOV64K, 0, 0, 0, 2), I(EXIT, 0, 0, 0, 0)};
-    struct insn wild[] = {I(LDXW, 0, 2, 0, 0), I(EXIT, 0, 0, 0, 0)};
-    struct insn past[] = {I(LDXW, 0, 1, 12, 0), I(AND32K, 0, 0, 0, 1), I(EXIT, 0, 0, 0, 0)};
-    struct insn store[] = {I(MOV64K, 0, 0, 0, 0), I(STXW, 1, 0, 0, 0), I(EXIT, 0, 0, 0, 0)};
-    struct insn call[] = {I(CALL, 0, 0, 0, 1), I(EXIT, 0, 0, 0, 0)};
-    struct insn leak[] = {I(MOV64X, 0, 1, 0, 0), I(EXIT, 0, 0, 0, 0)};
-    struct insn open_end[] = {I(MOV64K, 0, 0, 0, 0)};
-    struct insn sel[] = {I(LDXW, 2, 1, 0, 0), I(JNEK, 2, 0, 1, 0), I(MOV64K, 0, 0, 0, 2),
-                         I(EXIT, 0, 0, 0, 0)};
+    const struct insn back[] = {I(MOV64K, 0, 0, 0, 0), I(JA, 0, 0, -2, 0), I(EXIT, 0, 0, 0, 0)};
+    const struct insn dead[] = {I(MOV64K, 0, 0, 0, 0), I(EXIT, 0, 0, 0, 0), I(MOV64K, 0, 0, 0, 1),
+                                I(EXIT, 0, 0, 0, 0)};
+    const struct insn unset[] = {I(EXIT, 0, 0, 0, 0)};
+    const struct insn two[] = {I(MOV64K, 0, 0, 0, 2), I(EXIT, 0, 0, 0, 0)};
+    const struct insn wild[] = {I(LDXW, 0, 2, 0, 0), I(EXIT, 0, 0, 0, 0)};
+    const struct insn past[] = {I(LDXW, 0, 1, 12, 0), I(AND32K, 0, 0, 0, 1), I(EXIT, 0, 0, 0, 0)};
+    const struct insn store[] = {I(MOV64K, 0, 0, 0, 0), I(STXW, 1, 0, 0, 0), I(EXIT, 0, 0, 0, 0)};
+    const struct insn call[] = {I(CALL, 0, 0, 0, 1), I(EXIT, 0, 0, 0, 0)};
+    const struct insn leak[] = {I(MOV64X, 0, 1, 0, 0), I(EXIT, 0, 0, 0, 0)};
+    const struct insn open_end[] = {I(MOV64K, 0, 0, 0, 0)};
+    const struct insn sel[] = {I(LDXW, 2, 1, 0, 0), I(JNEK, 2, 0, 1, 0), I(MOV64K, 0, 0, 0, 2),
+                               I(EXIT, 0, 0, 0, 0)};
     struct load_attr a;
     char log[128];
 

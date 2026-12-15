@@ -5842,7 +5842,7 @@ static int type_is(const char *type, const char *name)
  * privileged over its mount namespace, where the types a user namespace
  * may mount on Linux are proc, sysfs, tmpfs, mqueue and devpts.
  */
-static int mount_privileged(const char *type)
+int mount_privileged(const char *type)
 {
     struct mntns *ns = proc_mntns(current_proc);
 
@@ -5956,6 +5956,7 @@ static int32_t remount_call(const isr_params_t *params, uint32_t flags)
  * move always takes them (`vfs_do_move`). 0 or a negative errno. */
 static int32_t place_call(const isr_params_t *params, uint32_t flags)
 {
+    struct vfs_place from, to;
     char *spath, *tpath;
     int rc;
 
@@ -5968,8 +5969,12 @@ static int32_t place_call(const isr_params_t *params, uint32_t flags)
     }
     rc = path_from_user(AT_FDCWD, (const char __user *)SC_ARG(params, 0), &spath);
     if (rc == 0) {
+        from.path = spath;
+        to.path = tpath;
+        from.fd = to.fd = -1;
+        from.nofollow = to.nofollow = 0;
         rc = flags & MS_BIND ? vfs_do_bind(spath, tpath, (flags & MS_REC) != 0)
-                             : vfs_do_move(spath, tpath);
+                             : vfs_do_move(&from, &to);
         path_buf_put(spath);
     }
     path_buf_put(tpath);
@@ -6845,29 +6850,22 @@ struct open_how {
 #define OPENAT2_RESOLVE      0x3Full
 #define OPENAT2_RESOLVE_ROOT (VFS_RESOLVE_BENEATH | VFS_RESOLVE_IN_ROOT)
 
-/**
- * Read the caller's struct open_how of `usize` bytes at `uhow` into `how`,
- * as Linux's `copy_struct_from_user` does: -EINVAL for a size below the
- * first version's 24 bytes, -E2BIG past a page or for a byte past the 24
- * this kernel knows that is not zero, -EFAULT for memory the caller may not
- * read.
- */
-static int32_t open_how_read(uintptr_t uhow, unsigned long usize, struct open_how *how)
+int32_t struct_from_user(void *out, uint32_t known, uintptr_t from, unsigned long usize)
 {
     uint8_t tail[64];
     unsigned long at;
 
-    if (usize < OPEN_HOW_SIZE_VER0) {
+    if (usize < known) {
         return -EINVAL;
     }
     if (usize > PAGE_SIZE) {
         return -E2BIG;
     }
-    for (at = OPEN_HOW_SIZE_VER0; at < usize;) {
+    for (at = known; at < usize;) {
         unsigned long n = usize - at < sizeof(tail) ? usize - at : sizeof(tail);
         unsigned long i;
 
-        if (copy_from_user(tail, (const void __user *)(uhow + at), n) != 0) {
+        if (copy_from_user(tail, (const void __user *)(from + at), n) != 0) {
             return -EFAULT;
         }
         for (i = 0; i < n; i++) {
@@ -6877,7 +6875,7 @@ static int32_t open_how_read(uintptr_t uhow, unsigned long usize, struct open_ho
         }
         at += n;
     }
-    return copy_from_user(how, (const void __user *)uhow, sizeof(*how)) != 0 ? -EFAULT : 0;
+    return copy_from_user(out, (const void __user *)from, known) != 0 ? -EFAULT : 0;
 }
 
 /**
@@ -6970,6 +6968,51 @@ static int32_t openat2_dir(int dirfd, char *out, int *outside)
         out[1] = '/';
     }
     return 0;
+}
+
+int32_t mount_place_from_user(int dirfd, const char __user *upath, int how, struct vfs_place *at,
+                              char **page)
+{
+    int outside, rc = 0;
+    char first = '\0';
+
+    at->path = NULL;
+    at->fd = dirfd;
+    at->nofollow = (how & PLACE_NOFOLLOW) != 0;
+    *page = NULL;
+    if (copy_from_user(&first, upath, 1) != 0) {
+        return -EFAULT;
+    }
+    if (first || !(how & PLACE_EMPTY)) {
+        rc = path_from_user(dirfd, upath, page);
+    } else if (dirfd == AT_FDCWD) {
+        *page = path_buf_get();
+        rc = *page ? openat2_dir(dirfd, *page, &outside) : -ENOMEM;
+        if (rc != 0) {
+            path_buf_put(*page);
+            *page = NULL;
+        }
+    }
+    at->path = *page;
+    return rc;
+}
+
+int32_t mount_place_open(const struct vfs_place *at, int flags)
+{
+    struct vpath vp;
+
+    flags |= O_PATH | (at->nofollow ? O_NOFOLLOW : 0);
+    if (at->path) {
+        return open_path(path_name(at->path), flags, NULL);
+    }
+    if (fd_get(current_proc->fds, at->fd) == NULL) {
+        return -EBADF;
+    }
+    k_memset(&vp, 0, sizeof(vp));
+    vp.kind = VNODE_PROC_FD_LINK;
+    vp.pid = SYNTH_PID_SELF;
+    vp.procfd = at->fd;
+    return proc_fd_open_path(&vp, flags);
 }
 
 /**
@@ -7241,7 +7284,8 @@ long sys_openat2(isr_params_t *params)
     if (!current_proc) {
         return -EFAULT;
     }
-    rc = open_how_read(SC_ARG(params, 2), (unsigned long)SC_ARG(params, 3), &how);
+    rc = struct_from_user(&how, OPEN_HOW_SIZE_VER0, SC_ARG(params, 2),
+                          (unsigned long)SC_ARG(params, 3));
     if (rc == 0) {
         rc = open_how_flags(&how);
     }
@@ -12092,6 +12136,43 @@ static int32_t proc_fd_open_path_from(const struct vpath *vp, process_t *p, fd_e
     return fd;
 }
 
+/** `path_install` for the node `ref` of /dev, /proc or /sys, whose meaning
+ * is `vp`, at the path `name`. The reference is released. */
+static int32_t synth_path_install(struct vfs_ref *ref, const struct vpath *vp, const char *name,
+                                  int flags)
+{
+    struct vpath vpc = *vp;
+    int permanent = mount_permanent_at(ref->mnt);
+    int32_t rc = vfs_proc_dir_owner(ref) ? synth_open_dir(&vpc, flags, vfs_proc_dir_owner(ref))
+                                         : synth_open_path(&vpc, name, flags);
+
+    synth_mount_record(rc, ref, &vpc, flags);
+    vfs_ref_release(ref);
+    synth_dir_record(rc, permanent, name);
+    return rc;
+}
+
+int32_t mount_open_root(struct vfs_mount *m, int flags)
+{
+    const struct vpath *vp;
+    struct vfs_ref ref;
+    int32_t rc = vfs_enter(m);
+
+    if (rc != 0) {
+        return rc;
+    }
+    vfs_ns_lock(m);
+    ref.mnt = m;
+    ref.node = m->root;
+    vfs_ref_hold(&ref);
+    vp = vfs_synth_vpath(m, m->root);
+    if (!vp) {
+        rc = path_install(&ref, "", flags | O_PATH);
+    }
+    vfs_ns_unlock(m);
+    return vp ? synth_path_install(&ref, vp, "", flags | O_PATH | O_NOFOLLOW) : rc;
+}
+
 /**
  * open(2) and openat(2) with O_PATH: a descriptor that names the file at
  * `name`, leading '/' stripped, and opens nothing.
@@ -12129,17 +12210,9 @@ static int32_t open_path(const char *name, int flags, const struct handle_want *
     locked = ref.mnt;
     vp = vfs_synth_vpath(ref.mnt, ref.node);
     if (vp) {
-        struct vpath vpc = *vp;
-        int permanent = mount_permanent_at(ref.mnt);
-
         vfs_walk_unlock(locked);
         vfs_name_put(entry);
-        rc = vfs_proc_dir_owner(&ref) ? synth_open_dir(&vpc, flags, vfs_proc_dir_owner(&ref))
-                                      : synth_open_path(&vpc, name, flags);
-        synth_mount_record(rc, &ref, &vpc, flags);
-        vfs_ref_release(&ref);
-        synth_dir_record(rc, permanent, name);
-        return rc;
+        return synth_path_install(&ref, vp, name, flags);
     }
     rc = path_install(&ref, name, flags);
     if (rc >= 0) {
@@ -12666,6 +12739,7 @@ static int32_t statfs_fill(struct user_statfs __user *out, uint32_t magic, uint3
 #define ST_NOATIME     0x0400u
 #define ST_NODIRATIME  0x0800u
 #define ST_RELATIME    0x1000u
+#define ST_NOSYMFOLLOW 0x2000u
 
 /** The f_flags of a statfs through the mount `m` as the caller's mount
  * namespace sees it, Linux's `calculate_f_flags`: ST_VALID, the mount's own
@@ -12674,9 +12748,10 @@ static int32_t statfs_fill(struct user_statfs __user *out, uint32_t magic, uint3
 static uint32_t statfs_flags(const struct vfs_mount *m)
 {
     static const uint32_t map[][2] = {
-        {VFS_MS_NOSUID, ST_NOSUID},         {VFS_MS_NODEV, ST_NODEV},
-        {VFS_MS_NOEXEC, ST_NOEXEC},         {VFS_MS_NOATIME, ST_NOATIME},
-        {VFS_MS_NODIRATIME, ST_NODIRATIME}, {VFS_MS_RELATIME, ST_RELATIME}};
+        {VFS_MS_NOSUID, ST_NOSUID},          {VFS_MS_NODEV, ST_NODEV},
+        {VFS_MS_NOEXEC, ST_NOEXEC},          {VFS_MS_NOATIME, ST_NOATIME},
+        {VFS_MS_NODIRATIME, ST_NODIRATIME},  {VFS_MS_RELATIME, ST_RELATIME},
+        {VFS_MS_NOSYMFOLLOW, ST_NOSYMFOLLOW}};
     uint32_t own, f = ST_VALID, i;
 
     if (!m) {
@@ -13446,6 +13521,27 @@ static int user_path_empty(const char __user *upath)
     return c == '\0';
 }
 
+/** Fill `kst` for the node `ref` holds, under its mount's lock: what
+ * `fstatat_path` does once it has walked. */
+static int32_t ref_stat(struct vfs_ref *ref, int follow, struct kstat *kst)
+{
+    const struct vpath *svp = vfs_synth_vpath(ref->mnt, ref->node);
+    int32_t rc;
+
+    if (svp) {
+        /* A followed /proc/PID/fd link has its file's mount already. */
+        rc = synth_stat_ref(ref, svp, kst, follow);
+        if (rc == 0 && kst->st_mnt_id == 0) {
+            kst->st_mnt_id = procfs_synth_mount_id(kst->st_dev, ref->mnt);
+        }
+        return rc;
+    }
+    rc = mnt_is_root(ref->mnt) ? krffs_fill_stat64(kst, (krffs_node_t *)ref->node)
+                               : vfs_fill_stat64(kst, ref);
+    kst->st_mnt_id = procfs_mount_id(ref->mnt);
+    return rc;
+}
+
 /**
  * Fill `kst` for the absolute canonical path `path`, a final symbolic link
  * followed when `follow`: the path half of fstatat64. The KRFFS root has the
@@ -13457,7 +13553,6 @@ static int user_path_empty(const char __user *upath)
 static int32_t fstatat_path(const char *path, int follow, struct kstat *kst)
 {
     struct vfs_ref ref;
-    const struct vpath *svp;
     int32_t rc;
 
     k_memset(kst, 0, sizeof(*kst));
@@ -13473,20 +13568,7 @@ static int32_t fstatat_path(const char *path, int follow, struct kstat *kst)
     if (rc != 0) {
         return rc;
     }
-    svp = vfs_synth_vpath(ref.mnt, ref.node);
-    if (svp) {
-        /* A followed /proc/PID/fd link has its file's mount already. */
-        rc = synth_stat_ref(&ref, svp, kst, follow);
-        if (rc == 0 && kst->st_mnt_id == 0) {
-            kst->st_mnt_id = procfs_synth_mount_id(kst->st_dev, ref.mnt);
-        }
-    } else if (!mnt_is_root(ref.mnt)) {
-        rc = vfs_fill_stat64(kst, &ref);
-        kst->st_mnt_id = procfs_mount_id(ref.mnt);
-    } else {
-        rc = krffs_fill_stat64(kst, (krffs_node_t *)ref.node);
-        kst->st_mnt_id = procfs_mount_id(ref.mnt);
-    }
+    rc = ref_stat(&ref, follow, kst);
     vfs_walk_unlock(ref.mnt);
     vfs_ref_release(&ref);
     return rc;
@@ -13654,6 +13736,7 @@ long sys_fstatat64(isr_params_t *params)
  * structure, which is EINVAL. */
 #define STATX_BASIC_STATS 0x7FFu
 #define STATX_MNT_ID      0x1000u
+#define STATX_MOUNT_ROOT  0x2000u /* STATX_ATTR_MOUNT_ROOT, an attribute */
 #define STATX_RESERVED    0x80000000u
 
 /* struct statx as Linux writes it: 256 bytes, laid out the same on every
@@ -13740,6 +13823,36 @@ static void statx_from_kstat(struct linux_statx *sx, const struct kstat *st)
     }
 }
 
+/** Whether the file of the attributes `st` is the root of the mount it is
+ * on, by its inode number, which no other node of the mount has. */
+static int stat_mount_root(const struct kstat *st)
+{
+    struct vfs_mount *m;
+    struct kstat root;
+    struct vfs_ref ref;
+    int big = !bkl_held();
+    int is = 0;
+
+    if (big) {
+        bkl_enter();
+    }
+    m = st->st_mnt_id ? vfs_mount_at((int)st->st_mnt_id - 1) : NULL;
+    if (m && vfs_enter(m) == 0) {
+        ref.mnt = m;
+        ref.node = m->root;
+        vfs_ref_hold(&ref);
+        k_memset(&root, 0, sizeof(root));
+        vfs_ns_lock(m);
+        is = ref_stat(&ref, 0, &root) == 0 && root.st_ino == st->st_ino;
+        vfs_ns_unlock(m);
+        vfs_ref_release(&ref);
+    }
+    if (big) {
+        bkl_exit();
+    }
+    return is;
+}
+
 /**
  * statx takes dirfd, path, flags, mask and struct statx buffer.
  *
@@ -13747,7 +13860,8 @@ static void statx_from_kstat(struct linux_statx *sx, const struct kstat *st)
  * flags, in struct statx: the basic set of STATX_BASIC_STATS whatever `mask`
  * asks for, since the kernel may report more than it is asked, and the id of
  * the file's mount, STATX_MNT_ID, as /proc/PID/mountinfo gives it, for a
- * file on a mount of the table, with no birth time and no attributes. The
+ * file on a mount of the table, with no birth time and, of the attributes,
+ * STATX_ATTR_MOUNT_ROOT alone, set for the root of a mount. The
  * two sync flags are accepted and change nothing; both at once, a flag
  * fstatat64 does not take, or STATX__RESERVED in `mask` is EINVAL. On i386
  * GNU libc and musl call this first for every stat and fall back to the
@@ -13774,6 +13888,8 @@ long sys_statx(isr_params_t *params)
         return rc;
     }
     statx_from_kstat(&sx, &kst);
+    sx.stx_attributes_mask = STATX_MOUNT_ROOT;
+    sx.stx_attributes = stat_mount_root(&kst) ? STATX_MOUNT_ROOT : 0u;
     return copy_to_user(out, &sx, sizeof(sx)) != 0 ? -EFAULT : 0;
 }
 
