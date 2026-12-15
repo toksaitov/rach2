@@ -1948,6 +1948,7 @@ include mk/images.mk
 include mk/unifont.mk
 include mk/audio-tools.mk
 include mk/etude-image.mk
+include mk/nix-system.mk
 include mk/gnu.mk
 include mk/gnu-extra.mk
 include mk/gnu-sanitizers.mk
