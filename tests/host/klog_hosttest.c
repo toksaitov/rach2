@@ -322,6 +322,13 @@ int console_lock_bounded(uint32_t *flags, uint32_t us)
     return 1;
 }
 
+/** Take the console's lock, which is always free here, for the progress
+ * line's last drawing. */
+uint32_t console_lock(void)
+{
+    return 0;
+}
+
 /** Give back the console's lock, which is not modelled. */
 void console_unlock(uint32_t flags)
 {
