@@ -180,7 +180,8 @@ static void child_main(void)
     if (syscall3(SYS_GETGROUPS, 1, (long)back, 0) != -EINVAL) {
         fail(GETGROUPS_SHORT);
     }
-    if (syscall3(SYS_SETGROUPS, 9, (long)groups, 0) != -EINVAL) {
+    /* One past NGROUPS_MAX, 65536, is EINVAL before the list is read. */
+    if (syscall3(SYS_SETGROUPS, 65537, (long)groups, 0) != -EINVAL) {
         fail(SETGROUPS_OVERSIZE);
     }
 

@@ -6372,17 +6372,18 @@ static void dac_capabilities(void)
     uint32_t uid = proc.euid;
 
     proc.euid = 0;
-    proc.cap_lost[0] = ~(1u << CAP_DAC_READ_SEARCH);
+    proc.caps_own = 1;
+    proc.cap_prm[0] = proc.cap_eff[0] = 1u << CAP_DAC_READ_SEARCH;
     check(cred_access_bits(12, 13, S_IFDIR, CRED_X, 0) == 0 &&
               cred_access_bits(12, 13, S_IFDIR, CRED_W, 0) == -EACCES &&
               cred_access_bits(12, 13, S_IFREG | 0100u, CRED_X, 0) == -EACCES,
           "READ_SEARCH searches a directory but grants neither writes nor file execution");
-    proc.cap_lost[0] = ~(1u << CAP_DAC_OVERRIDE);
+    proc.cap_prm[0] = proc.cap_eff[0] = 1u << CAP_DAC_OVERRIDE;
     check(cred_access_bits(12, 13, S_IFREG, CRED_X, 0) == -EACCES &&
               cred_access_bits(12, 13, S_IFREG | 0100u, CRED_X, 0) == 0,
           "DAC_OVERRIDE executes files with at least one execute bit");
     proc.euid = uid;
-    proc.cap_lost[0] = 0;
+    proc.caps_own = 0;
 }
 
 /* The device policy of `mknod_policy_row`: what it answers, how often it was

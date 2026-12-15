@@ -871,10 +871,11 @@ static void namespace_rows(void)
     CHECK(sys_mq_open(&args) == -EACCES && sys_mq_unlink(&args) == -EACCES,
           "no search permission on an existing name");
     self.euid = 0;
-    self.cap_lost[0] = ~(1u << CAP_DAC_READ_SEARCH);
+    self.caps_own = 1;
+    self.cap_prm[0] = self.cap_eff[0] = 1u << CAP_DAC_READ_SEARCH;
     CHECK(sys_mq_unlink(&args) == -EACCES, "READ_SEARCH does not grant directory write access");
     self.euid = 20;
-    self.cap_lost[0] = 0;
+    self.caps_own = 0;
     user[1] = 'x';
     CHECK(sys_mq_open(&args) == -EACCES && sys_mq_unlink(&args) == -EACCES,
           "no search permission on a missing name");

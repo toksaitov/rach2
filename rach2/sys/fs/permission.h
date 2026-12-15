@@ -22,18 +22,18 @@ static __inline__ int inode_owner_or_capable(uint32_t uid)
 }
 
 /** Read one capability word using the credentials that govern this walk.
- * For `real`, access(2)'s, a real uid of root holds the permitted set, as
- * Linux's access_override_creds gives it: every capability the thread has
- * not given up, which a root real uid keeps whatever the effective one. */
+ * For `real`, access(2)'s, the effective set is the permitted one for a
+ * real uid of root and empty for another, as Linux's access_override_creds
+ * gives it, unless SECBIT_NO_SETUID_FIXUP keeps the effective set. */
 static __inline__ uint32_t fs_access_caps(const process_t *p, uint32_t word, int real)
 {
-    if (!real) {
+    if (!real || (p->securebits & SECBIT_NO_SETUID_FIXUP)) {
         return cap_eff_word(p, word);
     }
     if (word > 1 || (p->userns ? ns_uid_from_kernel(p->userns, p->ruid) : p->ruid) != 0) {
         return 0;
     }
-    return (word == 0 ? 0xFFFFFFFFu : CAP_HIGH_WORD) & ~p->cap_lost[word];
+    return cap_word(p, word);
 }
 
 /** Whether Linux's two DAC capabilities grant the `want` bits of an inode
@@ -62,12 +62,9 @@ static __inline__ int inode_dac_override(uint32_t owner, uint32_t group, uint32_
 static __inline__ int inode_in_group(uint32_t group, int real)
 {
     process_t *p = current_proc;
-    uint32_t i, gid = real ? p->rgid : proc_fsgid(p);
+    uint32_t gid = real ? p->rgid : proc_fsgid(p);
 
-    for (i = 0; gid != group && i < p->ngroups; i++) {
-        gid = p->groups[i];
-    }
-    return gid == group;
+    return gid == group || proc_in_groups(p, group);
 }
 
 /** Apply the applicable mode class and then Linux's two DAC capabilities.

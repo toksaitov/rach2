@@ -757,7 +757,6 @@ static void maps(void)
     CHECK(strncmp(read_back + 200 * 33, line, 33) == 0, "the 201st is first id 400");
     CHECK(ns_map_write(u, NS_MAP_UID, "0 0 1\n", 6, &root) == -EPERM, "a map is written once");
 
-    child.ns_granted = 1;
     child.euid = child.ruid = 3u * 7u;
     current_proc = &child;
     as_user(&grand, 3u * 7u);
@@ -783,7 +782,6 @@ static void maps(void)
           "a map of three extents");
     ns_release(&grand);
     as_user(&grand, 0);
-    grand2.ns_granted = 1;
     current_proc = &grand2;
     CHECK(ns_fork(&grand, &grand2, CLONE_NEWUSER) == 0, "a namespace below it");
     CHECK(grand.userns && ns_map_write(grand.userns, NS_MAP_UID, "0 0 5\n", 6, &grand2) == -EPERM,

@@ -94,6 +94,12 @@ static struct process *get_process_ref(uint32_t pid);
 static void proc_ref_get(struct process *p);
 static void proc_ref_put(struct process *p);
 static void tgroup_get(struct tgroup *tg);
+struct group_list;
+static struct group_list *proc_groups_alloc(uint32_t n);
+static void proc_groups_sort(struct group_list *list);
+static void proc_groups_set(struct process *p, struct group_list *list);
+static struct group_list *proc_groups_get(struct group_list *list);
+static void proc_groups_put(struct group_list *list);
 #include "proc/process.c"
 #include "ns_first.h"
 
