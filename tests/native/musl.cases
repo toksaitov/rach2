@@ -111,6 +111,8 @@ case musl/tmpfilemusl root:ext2 -- musl/tmpfilemusl
 case musl/tmpfsmusl root:krffs -- musl/tmpfsmusl
 case musl/truncmusl root:krffs ids:1000 -- musl/truncmusl
 case musl/ttymusl pty:ttymusl.in -- musl/ttymusl
+# Left out: the TUN and the writes of every uevent file, which reach udev.
+case musl/uevdevmusl alone -- musl/uevdevmusl machine=native
 case musl/unixmusl root:krffs ids:1000,65534 -- musl/unixmusl
 # The machine's TSC runs at one rate, so its kernel keeps the clock from it.
 case musl/vdsomusl -- musl/vdsomusl clock=tsc

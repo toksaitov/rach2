@@ -201,6 +201,9 @@ musl/splicesockmusl
 # inotify on device nodes: opens and last closes, in /dev, on a tmpfs and of a
 # pseudo-terminal's slave.
 musl/devwatchmusl
+# The devices' classes, links and uevents that udev reads: a loop device's
+# and a TUN's uevents, and a write to every uevent file.
+musl/uevdevmusl
 # shared, slave, private and unbindable mounts, MS_MOVE, and unmounts that
 # propagation passes on.
 musl/mountpropmusl
