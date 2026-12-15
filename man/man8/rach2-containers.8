@@ -1,0 +1,72 @@
+.Dd December 16, 2026
+.Dt RACH2-CONTAINERS 8
+.Os
+.Sh NAME
+.Nm rach2-containers
+.Nd administer Docker on the installed system
+.Sh DESCRIPTION
+The Docker module starts
+.Nm dockerd
+and
+.Nm containerd
+as systemd services.
+The client connects to
+.Pa /run/docker.sock .
+Members of the
+.Li docker
+group have the same authority as root.
+The module adds the development account
+.Li test
+to this group.
+.Pp
+Docker uses systemd's cgroup v2 hierarchy, containerd's native copying
+snapshotter and nftables.
+Ordinary containers use Docker's seccomp filter, capability set and device
+policy, and have private PID, mount, IPC, network and cgroup namespaces.
+.Pp
+Bind a published port to
+.Li 127.0.0.1
+for local access.
+For example, the Docker option
+.Ql -p 127.0.0.1:8080:80
+sends local connections on port 8080 to the container's port 80.
+.Sh FILES
+.Bl -tag -width Pa
+.It Pa /data/containers/docker
+Container settings and named volumes.
+.It Pa /data/containers/containerd
+Compressed image layers, unpacked snapshots, writable container layers
+and the image store's metadata.
+.It Pa /run/docker.sock
+The Docker API socket, owned by root and writable by the
+.Li docker
+group.
+.El
+.Sh DISK SPACE
+The native snapshotter copies a layer's parent tree to make a new snapshot.
+Allow space for the downloaded layers, expanded copies, temporary files from
+extraction and builds, and data written to containers and volumes.
+Keep at least five percent of the backing file system and at least 1 GiB free.
+Check bytes and inodes with
+.Xr df 1
+before pulling or building an image.
+.Pp
+Use
+.Ql docker system df -v
+to see the space Docker accounts for.
+Remove unused stopped containers with
+.Ql docker rm NAME
+and unused images with
+.Ql docker image rm IMAGE .
+.Ql docker image prune
+removes dangling images.
+.Ql docker builder prune
+removes unused build cache.
+A named volume holds data independently of its container.
+Use
+.Ql docker volume rm NAME
+only when its contents may be discarded.
+.Sh SEE ALSO
+.Xr docker 1 ,
+.Xr containerd 8 ,
+.Xr dockerd 8
