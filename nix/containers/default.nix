@@ -48,7 +48,10 @@ in
     systemd.services.docker = {
       after = [ "containerd.service" "nftables.service" "systemd-sysctl.service" ];
       requires = [ "containerd.service" ];
-      unitConfig.RequiresMountsFor = cfg.stateDirectory;
+      unitConfig = {
+        RequiresMountsFor = cfg.stateDirectory;
+        ConditionPathIsMountPoint = lib.mkIf onRach2 "/data";
+      };
     };
 
     systemd.services.containerd.unitConfig.RequiresMountsFor = cfg.stateDirectory;
@@ -57,5 +60,11 @@ in
     networking.nftables.enable = true;
     boot.kernel.sysctl."net.ipv6.conf.all.forwarding" = true;
     users.users.test.extraGroups = [ "docker" ];
+
+    environment.systemPackages = [
+      (pkgs.runCommand "rach2-containers-manual" { } ''
+        install -Dm644 ${../../man/man8/rach2-containers.8} "$out/share/man/man8/rach2-containers.8"
+      '')
+    ];
   };
 }
