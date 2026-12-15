@@ -51,6 +51,22 @@ in
         files = [ "/etc/machine-id" ];
       };
     }
+    # What a service has when the system runs it.
+    (lib.mkIf config.services.accounts-daemon.enable {
+      rach2.root.keep.directories = [ "/var/lib/AccountsService" ];
+    })
+    (lib.mkIf config.hardware.bluetooth.enable {
+      rach2.root.keep.directories = [ "/var/lib/bluetooth" ];
+    })
+    (lib.mkIf config.virtualisation.containerd.enable {
+      rach2.root.keep.directories = [ "/var/lib/containerd" ];
+    })
+    (lib.mkIf config.virtualisation.docker.enable {
+      rach2.root.keep.directories = [
+        "/var/lib/containerd"
+        "/var/lib/docker"
+      ];
+    })
     (lib.mkIf cfg.inMemory {
       system.systemBuilderCommands = ''
         cp ${
@@ -63,6 +79,15 @@ in
           )
         } $out/rach2-root
       '';
+      # /etc/rach2 is kept for the records, and the configuration puts files of
+      # its own there: what is neither goes, before /etc is set up.
+      system.activationScripts.rach2-records = ''
+        if [ -d /etc/rach2 ]; then
+          find /etc/rach2 -mindepth 1 -maxdepth 1 ! -name 'generation' \
+            ! -name 'generation.*' ! -name health -exec rm -rf {} +
+        fi
+      '';
+      system.activationScripts.etc.deps = [ "rach2-records" ];
       # The accounts' file is made again at each boot, so a password set with
       # passwd(1) would be lost without a word.
       users.mutableUsers = lib.mkDefault false;

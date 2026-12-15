@@ -1,7 +1,7 @@
 # How a generation becomes the one Rach2 boots: the two programs, and the one a
 # switch calls. `nixos-rebuild switch` and `boot` run installBootLoader with
 # the new generation's path; it is published for one trial boot, and
-# ../activation/health.nix records that the boot passed.
+# ../activation records that the boot passed.
 { config, pkgs, ... }:
 let
   # bootctl is the name of systemd's own tool in a NixOS system, so Rach2's is
