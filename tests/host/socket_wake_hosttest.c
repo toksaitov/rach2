@@ -62,6 +62,12 @@ void ip_loop_ns_gone(const struct netns *ns)
     (void)ns;
 }
 
+/** Do nothing: no row ends the namespace. */
+void ct_ns_gone(const struct netns *ns)
+{
+    (void)ns;
+}
+
 /** The send context of the model's one processor (ip.h): the first
  * namespace, the model's only one, and no mark. */
 struct ip_tx_context *ip_tx_here(void)

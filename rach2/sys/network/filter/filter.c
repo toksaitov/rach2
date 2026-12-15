@@ -5,7 +5,11 @@
  */
 
 #include "../../component.h"
+#include "../conntrack/conntrack.h"
 
-/** Register the part's pieces; it has none yet. */
+/** Register the connection tracking hooks and netlink protocol at boot. */
 void filter_start(void)
-{}
+{
+    ct_start();
+    ctnetlink_start();
+}
