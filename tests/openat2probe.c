@@ -104,6 +104,7 @@ static int mounted, made_dir, made_tree;
 static unsigned long long ino_f;
 static int gate_wfd = -1, gate_rfd = -1; /* the walk gate, written and read */
 static int gate_child;                   /* the renames row's child, or 0 */
+static int gate_pipe[2] = {-1, -1};      /* the renames row's start signal */
 
 /** The length of the string `s`. */
 static size_t strlen(const char *s)
@@ -657,29 +658,29 @@ static void gate_child_run(int in, int afd)
 static void rename_rows(int afd)
 {
     char b[256], c[256];
-    int p[2], status, i;
+    int status, i;
     long r;
 
     copy(b, in_dir("a/b"), strlen(in_dir("a/b")) + 1);
     copy(c, in_dir("a/c"), strlen(in_dir("a/c")) + 1);
     gate_open();
-    if (syscall1(SYS_PIPE, (long)p) != 0) {
+    if (syscall1(SYS_PIPE, (long)gate_pipe) != 0) {
         fail("renames: pipe");
     }
     gate_child = (int)syscall1(SYS_FORK, 0);
     if (gate_child == 0) {
-        syscall1(SYS_CLOSE, p[1]);
-        gate_child_run(p[0], afd);
+        syscall1(SYS_CLOSE, gate_pipe[1]);
+        gate_child_run(gate_pipe[0], afd);
     }
-    syscall1(SYS_CLOSE, p[0]);
+    syscall1(SYS_CLOSE, gate_pipe[0]);
     if (gate_child < 0) {
         gate_child = 0;
-        syscall1(SYS_CLOSE, p[1]);
+        syscall1(SYS_CLOSE, gate_pipe[1]);
         fail("renames: fork");
     }
     gate_arm(gate_child, "dotdot", "renames: arm the walk gate");
-    r = syscall3(SYS_WRITE, p[1], (long)"x", 1);
-    syscall1(SYS_CLOSE, p[1]);
+    r = syscall3(SYS_WRITE, gate_pipe[1], (long)"x", 1);
+    syscall1(SYS_CLOSE, gate_pipe[1]);
     if (r != 1) {
         fail("renames: start the child");
     }
