@@ -12,3 +12,25 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: the server swaps `bitstream[0]` and `bitstream[1]` after `avc444_compress()` returns LC 2, in the commit that adds `rdp/graphics/gfx.c`.
 * Status: unreported.
 * Next: check FreeRDP's master for a change to `avc444_compress()` or the shadow server, write the reproduction above, then report it with the line references and the one-line fix of either side.
+
+## FreeRDP's shadow server ends every frame as number 0
+
+* Project: FreeRDP 3.34.0, nixpkgs' source at `39b5f66b5e5b`, SHA-256 `uTni9ds9Uom0mA8/uyTHMOtjxTtc8AH24fxQPrKCj6Y=` in base64.
+* Fails: with the graphics pipeline the shadow server stops sending pictures after eight frames. `shadow_client_send_surface_gfx` copies the start's frame number, still 0, to the end (`server/shadow/shadow_client.c:2084`), and `wrapRdpgfxSurfaceFrameCommand` then gives a new number to its copy of the start alone (line 1501). The client acknowledges the number of the end, 0, so `shadow_encoder_inflight_frames` counts every frame sent as still under way, and the server waits once eight are.
+* Found: 2026-12-16, on the testing host, by `rdp/measure/try.sh desktop`, while trying `rdp-measure`.
+* Reproduction: start `freerdp-shadow-cli /port:3389 -auth -sec-nla` on an X display where something moves, and connect any client that acknowledges frames. The picture stands after eight frames.
+* Evidence: with `WLOG_LEVEL=TRACE` the client logs `RecvEndFramePdu: frameId: 0` for each frame and the server `at most 8 of 8 frames in flight`. Seen with AVC444v2, progressive and RemoteFX in the pipeline.
+* Rach2: nothing in Rach2's own server, which is built on the library and not on the shadow server. `try.sh` has the client suspend its acknowledgements, with `/gfx:AVC444,frame-ack:off`.
+* Status: unreported.
+* Next: check FreeRDP's current master, then send the one-line patch that sets the end's number after the start's.
+
+## FreeRDP's shadow server sends a frame that its encoder skipped
+
+* Project: FreeRDP 3.34.0, as above, with OpenH264 2.6.0.
+* Fails: under its default rate control the shadow server sends surface commands whose H.264 stream is empty, so the client decodes nothing and shows the last picture again. `libfreerdp/codec/h264_openh264.c:285` lets OpenH264 skip frames to hold the bit rate, and the server sends what it gets for a skipped frame (`server/shadow/shadow_client.c:1638` and `:1697`) as if it held a picture.
+* Found: 2026-12-16, on the testing host, by `rdp/measure/try.sh desktop`, whose clip of 6 frames a second showed 2.
+* Reproduction: as above, with a moving picture of much detail, and the client's `/gfx:AVC444,frame-ack:off`.
+* Evidence: of 122 surface commands in 20 s, two in three had a stream of length 0, with AVC444v2 and with AVC420. With `/codec:h264:rate-control:cqp`, under which the encoder skips nothing, all 121 frames of the clip were shown.
+* Rach2: `try.sh` starts the shadow server with that option. Rach2's own server must not count a skipped frame as sent.
+* Status: unreported.
+* Next: check FreeRDP's current master, and whether the change that a skipped frame held reaches the next one.
