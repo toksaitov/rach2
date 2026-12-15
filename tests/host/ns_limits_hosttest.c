@@ -118,16 +118,33 @@ struct vfs_mount *vfs_root_mount(void)
     return table[0];
 }
 
-/** vfs.c's copy, as far as the views go: a record in the first free slot
- * past the permanent ones, active, seen by `id` alone, with the flags of
- * `c` and the records it copies. */
-struct vfs_mount *vfs_mount_copy(struct vfs_mount *c, struct vfs_mount *parent, uint32_t id)
+/** vfs.c's copy of a record's string; no row has a mount with a place. */
+const char *vfs_text_copy(const char *s)
+{
+    (void)s;
+    return "";
+}
+
+/** vfs_prop.c's; no row has a mount in a group. */
+void vfs_mount_leave(struct vfs_mount *m, int slave)
+{
+    (void)m;
+    (void)slave;
+}
+
+/** vfs.c's clone, as far as the views go: a record in the first free slot
+ * past the permanent ones, being made, seen by `id` alone, with the flags of
+ * `c`. */
+struct vfs_mount *vfs_mount_clone(struct vfs_mount *c, struct vfs_mount *parent, void *covered,
+                                  const char *path, uint32_t id)
 {
     struct vfs_mount *m;
     int i;
 
     for (i = VFS_PERMANENT; i < SLOTS && table[i]; i++) {
     }
+    (void)covered;
+    (void)path;
     m = i < SLOTS ? calloc(1, sizeof(*m)) : NULL;
     if (!m || idset_add(&m->ns_seen, id) != 0) {
         if (m) {
@@ -136,11 +153,9 @@ struct vfs_mount *vfs_mount_copy(struct vfs_mount *c, struct vfs_mount *parent, 
         free(m);
         return NULL;
     }
-    m->state = VFS_ACTIVE;
+    m->state = VFS_MOUNTING;
     m->flags = c->flags;
     m->parent = parent;
-    m->copy_of = c;
-    m->origin = c->origin ? c->origin : c;
     table[i] = m;
     copies++;
     return m;
@@ -471,7 +486,7 @@ static void thousand(void)
 
     current_proc = &kids[700];
     dev = copy_seen(table[1]);
-    vfs_mount_hide(dev);
+    vfs_mount_unsee(dev);
     CHECK(dev && !vfs_mount_seen(dev) && copy_seen(table[1]) == NULL,
           "a copy hidden from the 700th");
     current_proc = &kids[699];

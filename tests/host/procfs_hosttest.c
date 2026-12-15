@@ -1118,6 +1118,10 @@ void vfs_desc_open(struct vfs_mount *mnt)
 {
     mnt->refs++;
 }
+void vfs_desc_drop(struct vfs_mount *mnt)
+{
+    mnt->refs--;
+}
 void vfs_desc_close(struct vfs_mount *mnt, void *node, void *handle)
 {
     struct vfs_ref parent;

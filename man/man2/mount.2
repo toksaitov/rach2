@@ -165,9 +165,7 @@ A remount that supplies no atime flag keeps the named mount's atime flags.
 Each mount namespace has a copy of its own of every mount it inherited, as
 on Linux, so the per-mount flags change in the caller's namespace alone,
 and a file system's flags through every namespace's mount of it.
-Other bits, including
-.Dv MS_MOVE ,
-are refused.
+Other bits are refused.
 .Pp
 .Dv MS_BIND
 shows the directory or file
@@ -207,10 +205,10 @@ the bind uses the file or directory the descriptor holds, a file whose
 name was removed among them as a source, and a target goes on to the
 last mount stacked over the descriptor's node, as a path to it would.
 Both mounts must be visible in the caller's mount namespace.
-Inside them a bind's target is the root of a mount or a name in the root
-directory of one, such as
-.Pa /proc/sys ,
-which the new mount is entered by; a place deeper than that is
+A place inside them may be the target too, named by its own path, such as
+.Pa /proc/kcore ,
+and not through a link such as
+.Pa /proc/PID/root ,
 .Er EINVAL .
 A file of
 .Pa /proc
@@ -227,29 +225,61 @@ Through a bind of the KRFFS boot root a file's mode, owner and times do
 not change,
 .Er EROFS ,
 since the root changes them only through its own paths.
-The mount the source is on cannot be unmounted while a bind of it stands,
-.Er EBUSY ;
-a bind is unmounted as any mount is, and the mounts below it first.
+The bind outlives the mount the source is on: that one's unmount succeeds,
+and the file system lives until its last mount goes.
+A bind is unmounted as any mount is, and the mounts below it first.
+An unbindable source is
+.Er EINVAL ,
+and
+.Dv MS_REC
+leaves out the unbindable mounts below the source.
 .Pa /proc/self/mountinfo
 gives a bind the device of the mount it shows and, as its root, the path
 of its source within that file system.
-A change of propagation alone,
-.Dv MS_PRIVATE ,
+.Pp
+.Dv MS_MOVE
+moves the mount whose root
+.Fa source
+names, with every mount below it, to
+.Fa target ,
+of the same kind, a directory or a file; the other flags, the type and the
+options are not read.
+Open files and working directories in it stay, and
+.Xr getcwd 2
+gives their new paths.
+A source that is no mount's root, that is on a shared mount, or that another
+user namespace gave the caller is
+.Er EINVAL ,
+and so is an unbindable mount moved onto a shared one; a target inside the
+source is
+.Er ELOOP .
+.Pp
+One of
+.Dv MS_SHARED ,
 .Dv MS_SLAVE ,
-.Dv MS_SHARED
-or
+.Dv MS_PRIVATE
+and
 .Dv MS_UNBINDABLE ,
 with
 .Dv MS_REC
-or without, succeeds and changes nothing, since a mount is made in the
-caller's namespace alone and a namespace made later has a copy of it,
-with no propagation between them.
-.Pp
-A mount is made in the caller's mount namespace alone.
-An unmount removes it from that namespace; when the only references left
-on it are the copies other namespaces made of it, it stays, seen by none,
-and its file system is unmounted once the last of them goes; see
+for the mounts below too, and with
+.Dv MS_SILENT
+and nothing else, sets how the mount at
+.Fa target
+passes on mounts, as on Linux.
+A shared mount is in a peer group, which its binds and the copies new mount
+namespaces make of it join: a mount, a move or an unmount on one of the group
+happens at the same place on each.
+A slave receives what happens on the group it was in and sends nothing; made
+shared again, it passes on to a group of its own what it receives.
+A private mount, as every new mount under a private one is, does neither, and
+an unbindable one is private and refuses a bind.
+A mount under a private mount is made in the caller's mount namespace alone,
+and an unmount there removes it from that namespace alone; its file system is
+unmounted once no bind and no namespace's copy shows it; see
 .Xr unshare 2 .
+A namespace has at most 100000 mounts, past which a mount is
+.Er ENOSPC .
 See
 .Xr mount 8
 for the command interface.
@@ -358,8 +388,13 @@ It copies the source, then the target, makes the target absolute,
 then copies the type, refuses a type the caller may not mount with
 .Er EPERM ,
 and copies the options.
-The source, target, type, and options must fit buffers of 64, 4096, 16,
-and 128 bytes respectively, including the terminating null byte.
+The source, the target, the type and the options are each at most 4096 bytes
+with the terminating null byte.
+A null source is
+.Ql none ,
+and a null type is
+.Er EINVAL
+where the type is read.
 A relative target is joined to the current working directory, and an
 empty one is
 .Er ENOENT .
@@ -386,27 +421,19 @@ stacked over it.
 For a mount of type
 .Ql proc ,
 use the mounter's active PID namespace.
-A new proc mount may cover the system's
-.Pa /proc .
 An inherited mount keeps its original PID namespace.
 .It
-Require the absolute target path to fit 255 bytes, excluding the null
+Require the absolute target path to fit 4095 bytes, excluding the null
 byte, or return
 .Er ENAMETOOLONG .
 .It
-Reject the root of the mount table and a directory of the system's
-synthetic
+Require a target inside a synthetic
 .Pa /dev ,
 .Pa /proc
 or
 .Pa /sys
-themselves with
-.Er EINVAL ;
-a directory of the tmpfs
-.Pa /dev/shm
-below them is a target like any other, and so is the root of a bind of
-one of them, as a sandbox mounts a tmpfs over its own
-.Pa /dev .
+to be named by its own path there, and not through a link to it, or return
+.Er EINVAL .
 .It
 Take the root of a mount already placed as a target like any other
 directory: the new mount stacks on it, as on Linux, and a path through
@@ -418,7 +445,7 @@ Read the target's attributes and require a directory, or return
 Rebuild the target's path from the root of the mount table, the path
 the mount table records whatever path named the target, a root set by
 .Xr chroot 2
-included, within the same 255-byte limit, or return
+included, within the same limit, or return
 .Er ENAMETOOLONG .
 .It
 Under the parent directory's namespace lock, reject a covered or
@@ -477,8 +504,9 @@ with
 .Dv MS_NODEV
 and
 .Dv MS_NOEXEC .
-On Linux the init system makes most of these, and each it makes may be
-unmounted.
+On Linux the init system makes most of these.
+Each may be unmounted as any mount is, though its file system lives on for a
+later mount or bind of it.
 With the
 .Cm ramoops.
 options the kernel also mounts pstore at
@@ -490,7 +518,7 @@ is synthetic and has no directory to cover, so
 .Pa /dev/shm
 and
 .Pa /dev/mqueue
-stand in its root directory by name, as
+stand in its root directory by name, as any mount made inside it does, as
 .Pa /dev
 stands in the root's, and debugfs and pstore stand in the root directory of
 .Pa /sys
@@ -610,22 +638,32 @@ must reach a directory, so a file named with a trailing slash returns
 as on Linux, where the same file named without one returns
 .Er EINVAL .
 .Fa flags
-must be zero or
-.Dv MNT_DETACH ;
+takes
+.Dv MNT_DETACH ,
+below;
 .Dv MNT_FORCE ,
+which has a file system that waits on a server end its requests first, and
+which the disk and memory file systems here ignore; and
 .Dv UMOUNT_NOFOLLOW ,
+which does not follow a symbolic link at the end of
+.Fa target ,
+.Er EINVAL .
+.Dv MNT_EXPIRE
 and all other values return
 .Er EINVAL .
-Without
-.Dv MNT_DETACH
-the seven permanent mounts return
-.Er EBUSY .
-A copy of one that another mount namespace made is not permanent: it takes
-a mount over it, as on Linux, and an unmount once nothing is mounted below
-it and nothing holds it.
-An unmount of the caller's root returns
+An unmount of the root of the mount table returns
 .Er EBUSY ,
-where Linux remounts the root read-only or unmounts a mount over it.
+where Linux remounts the root read-only.
+A mount that a new user namespace's mount namespace inherited cannot be
+unmounted there,
+.Er EINVAL ,
+since that would show what it covers.
+.Pp
+An unmount on a shared mount removes the mount at the same place from every
+mount that receives from it, and is
+.Er EBUSY
+when one of those is in use.
+A copy with another mount on it that stays is left.
 .Pp
 .Dv MNT_DETACH
 takes the mount, and every mount below it, from the caller's mount
@@ -639,8 +677,7 @@ the old root can be let go of while the new one, which was below it, is
 in use.
 A mount no live mount namespace sees any more is unmounted, as below,
 once nothing holds it.
-A permanent mount may be taken from the view and stays mounted; a mount
-with no parent, the root of the mount table or a namespace's copy of it,
+A mount with no parent, the root of the mount table or a namespace's copy of it,
 returns
 .Er EINVAL .
 .Pp
@@ -724,21 +761,19 @@ An ancestor directory denies search permission.
 The target is covered, reserved, or in a mount undergoing a transition;
 the source overlaps a claimed range or an open raw writer;
 the source device is already mounted; an unmount is prevented by
-references; a remount read-only finds a description or a writable loop
+references, or would unmount the root; a remount read-only finds a description or a writable loop
 attachment open for writing, or another such remount of the mount under
 way.
-Unmounting a permanent mount without
-.Dv MNT_DETACH
-also returns this error.
 .It Bq Er EFAULT
 A required string pointer is null or a string cannot be read from
 user memory.
 .It Bq Er EFBIG
 A KRFFS source device exceeds the size the file system can address.
 .It Bq Er EINVAL
-A flag is unsupported, the mount target is the root or in a synthetic
-namespace, but for the root of a mount and, for a bind, a name in the
-root directory of one, a mount operand names a descriptor without a
+A flag is unsupported, two changes of propagation are asked at once, a bind,
+a move or an unmount is of a mount that may not take it, as DESCRIPTION says,
+a target inside a synthetic file system is named through a link,
+a mount operand names a descriptor without a
 mountable node or on a mount outside the caller's mount namespace,
 the source of a type with a device is not a supported block
 device, the unmount target is not a mount root, or a lazy unmount names
@@ -748,10 +783,10 @@ structure it cannot accept.
 .It Bq Er EIO
 Path lookup or file-system I/O failed, or the backing device was removed.
 .It Bq Er ELOOP
-Target resolution would follow more than 40 symbolic links.
+Target resolution would follow more than 40 symbolic links, or a mount is
+moved into itself.
 .It Bq Er ENAMETOOLONG
-A copied string or joined path exceeds its buffer, the mount target
-exceeds 255 bytes, or a path component or symbolic-link expansion is
+A copied string or joined path exceeds its buffer, or a path component or symbolic-link expansion is
 too long.
 .It Bq Er ENODEV
 The file-system type is unknown.
@@ -768,6 +803,8 @@ published.
 .It Bq Er ENOMEM
 Memory for path resolution, a mount record, or file-system state is
 unavailable, or the sector-claim table is full.
+.It Bq Er ENOSPC
+The mount namespace, or one the mount is passed on to, has 100000 mounts.
 .It Bq Er ENOTDIR
 The mount target or a directory component is not a directory, or the
 unmount target ends in a slash or in

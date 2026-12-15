@@ -4,6 +4,7 @@
 #include "../lib/kint.h"
 #include "../irq.h"
 #include "process.h"
+#include "wait_queue.h"
 
 /*
  * Namespaces: the views of the system a process has, as Linux divides them
@@ -121,9 +122,13 @@ struct mntns {
     /* The effective uid of its maker, the kernel's, whom it is charged to
      * in its owner and the owner's ancestors (`mntns_charge_ok`). */
     uint32_t maker_uid;
+    /* The changes of its table of mounts so far, which a poll of
+     * /proc/PID/mountinfo compares with what it saw, and where it waits. */
+    uint32_t changes;
     /* The list of the live mount namespaces but the first. */
     struct mntns *next;
     struct mntns *prev;
+    wait_queue_t changed;
 };
 
 struct netdev;
@@ -172,6 +177,19 @@ extern struct ipcns init_ipcns;
 struct userns *proc_userns(const process_t *p);
 struct pidns *proc_pidns(const process_t *p);
 struct mntns *proc_mntns(const process_t *p);
+
+/** The live mount namespace of id `id` (`struct mntns`), or NULL. */
+struct mntns *mntns_of_id(uint32_t id);
+
+/** The user namespace that owns `ns`. */
+struct userns *mntns_owner(const struct mntns *ns);
+
+/** Count a change of the table of mounts of the namespace of id `id`, and
+ * wake who polls it; nothing for an id no namespace has yet. */
+void mntns_touch(uint32_t id);
+
+/** `ns`, with a reference, which `ns_put` drops. */
+struct mntns *mntns_get(struct mntns *ns);
 struct netns *proc_netns(const process_t *p);
 struct utsns *proc_utsns(const process_t *p);
 struct ipcns *proc_ipcns(const process_t *p);
@@ -557,8 +575,11 @@ void vfs_mntns_settle(void);
 /** Give the mount namespace of id `to` a copy of each mount that of id
  * `from` sees, sharing their file systems (`vfs_mount_copy`); the memfd
  * mount, which no walk reaches, it sees as it is. It does not sleep: 0, or
- * -ENOMEM, after which `to` sees none (fs/vfs_ns.c). */
-int vfs_mntns_copy(uint32_t from, uint32_t to);
+ * -ENOMEM, after which `to` sees none. With `less`, for a namespace of
+ * another user namespace, a copy of a shared mount only receives from it,
+ * and the copies cannot be taken apart there (`locked` in vfs.h), as on
+ * Linux (fs/vfs_ns.c). */
+int vfs_mntns_copy(uint32_t from, uint32_t to, int less);
 
 /** Move the root and the working directory of `p`, which has just entered
  * a mount namespace copied from the one it was in, to the copies of the

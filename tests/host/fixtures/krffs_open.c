@@ -1556,9 +1556,9 @@ static void cache_layout(void)
     cunsure.covered = &cn[C_UNSURE];
     cbind.root = &cn[C_SOURCE];
     cbind.covered = &cn[C_TARGET];
-    k_memcpy(croot.covered_path, "/", 2);
+    croot.covered_path = "/";
     cnamed.root = &cn[C_DROOT];
-    k_memcpy(cnamed.covered_path, "/data", 6);
+    cnamed.covered_path = "/data";
     cdcover.parent = &cnamed;
     cdcover.root = &cn[C_VROOT];
     cdcover.covered = &cn[C_DROOT];

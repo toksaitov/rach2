@@ -139,11 +139,21 @@ is not at or below
 .Fa new_root ;
 or
 .Fa new_root
-is not below the caller's root.
+is not below the caller's root;
+.Fa put_old
+is on a shared mount, the mount above
+.Fa new_root
+or above the caller's root is shared, or another user namespace gave the
+caller
+.Fa new_root .
+A program makes its mounts private or slaves first; see
+.Dv MS_PRIVATE
+in
+.Xr mount 2 .
 .It Bq Er ENAMETOOLONG
 A path is too long, or the path of
 .Fa put_old
-exceeds the 255 bytes of a mount's target.
+is longer than 4095 bytes.
 .It Bq Er ENOENT
 A directory of a path does not exist.
 .It Bq Er ENOMEM

@@ -219,7 +219,6 @@ A PCI function's directory has Linux's identity files, `vendor`, `device`, `subs
 * A listing of the root directory shows `dev`, `proc` and `sys` only where the root file system has directories of those names.
 * Two processes whose kernel ids differ by a multiple of 2097152 have the same inodes under `/proc`, and so do two descriptors of one process whose numbers differ by a multiple of 64.
 * A `/proc` file reports a size of 0, and a `/sys` attribute 4096, whatever the length of its text.
-* `/proc/PID/mounts` and `/proc/PID/mountinfo` list the mounts visible in the reader's mount namespace, not in that of process PID.
 * `/proc/filesystems` lists `devfs` and `proc` and not `sysfs`.
 * A listing is consistent only within one `getdents64` call.
 * `fs/nr_open` takes at most 16777216, where Linux takes up to INT_MAX rounded down to a multiple of `BITS_PER_LONG`, since a descriptor table of that many entries takes nearly 1 GiB of heap on x86-64 and the table's growth doubles an int. `net/ipv4/ip_forward` takes 0 alone, since the stack forwards nothing between interfaces.

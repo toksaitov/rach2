@@ -47,10 +47,10 @@ The kernel places the root,
 .Pa /dev/mqueue
 and
 .Pa /sys/kernel/debug
-itself, and they cannot be unmounted, as
+itself, as
 .Xr mount 2
 describes.
-The target must be a directory other than the root directory.
+The target must be a directory, or a file for a bind of a file.
 A mount on an existing mount point goes over it, and hides it until the
 new mount is taken away.
 .Pp
@@ -117,8 +117,20 @@ as
 describes, and
 .Ql remount,bind
 changes the flags of that one mount.
-Other flags are rejected, including those requested by
-.Ql move .
+.Ql move
+moves a mount, with those below it, to another place, and
+.Ql shared ,
+.Ql slave ,
+.Ql private
+and
+.Ql unbindable ,
+each with an
+.Ql r
+before it for the mounts below too, set whether mounts made there appear in
+the other views of it, as
+.Xr mount 2
+describes.
+Other flags are rejected.
 .Pa /proc/mounts
 records each mount with six fields in fstab format, its options
 .Ql ro
@@ -229,7 +241,10 @@ The kernel reports these errors:
 .It Er ENODEV
 The file-system type is unknown.
 .It Er EINVAL
-A mount flag is unsupported, or the target is the root of the root file system.
+A mount flag is unsupported, or the mount may not be bound, moved or
+unmounted, as
+.Xr mount 2
+says.
 .It Er ENOTDIR
 The target is not a directory.
 .It Er EBUSY
@@ -238,7 +253,7 @@ an open descriptor permitting writes; or an unmount was attempted while
 a file or loop device still referred to the volume.
 .It Er ENAMETOOLONG
 The target's absolute path, as given or as the kernel records it, is
-longer than 255 bytes.
+longer than 4095 bytes.
 .El
 .Sh SEE ALSO
 .Xr mount 2 ,

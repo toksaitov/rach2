@@ -13,8 +13,8 @@
  * `dup2` and `F_DUPFD`, and a close-on-exec descriptor is dropped by
  * `execve`; a working directory inside it is busy too; MNT_DETACH takes a
  * busy mount from view and its last close unmounts it; the refused flags
- * and targets answer EINVAL, a bind of a device ENOTDIR, a long target
- * ENAMETOOLONG, a rename across EXDEV, and the mount point refuses `rmdir`,
+ * answer EINVAL, a bind of a device ENOTDIR, a rename across EXDEV, a target
+ * of 300 bytes takes a mount, and the mount point refuses `rmdir`,
  * `unlink` and `rename` with EBUSY; an unprivileged caller gets EPERM; `..`
  * climbs out of the mount physically; /proc/mounts and /proc/filesystems
  * say what is mounted; the kernel's record of an unmount counts
@@ -33,15 +33,13 @@
  * `claim` mode. Freestanding; direct system calls (probe.h).
  *
  * Given `machine=native` (probe_args.h), on a machine that is already up, the
- * probe runs every row but the `claim` mode's and the refusals the permanent
- * mounts make, of a mount over /proc and the root and of an unmount of one,
- * which the native case's own mount namespace has only copies of, in its
- * working directory, a workspace whose absolute path is short enough for a
- * mount's record, with `hello` and `stdintest` in it: the mount points are
- * `mnt` and `mnt2` there, and the long target a name there. The vfat source
- * is the first device of `loops=DEVICE,DEVICE`, an empty FAT32 volume
- * attached and not mounted, on which the writable mount writes `hello.txt`
- * and a copy of `hello`; the second is a KRFFS volume, in place of
+ * probe runs every row but the `claim` mode's and the refused unmounts of /dev
+ * and the root, in its working directory, a workspace whose absolute path
+ * is short enough for `mnt_abs`, with `hello` and `stdintest` in it: the
+ * mount points are `mnt` and `mnt2` there, and the long target a name there.
+ * The vfat source is the first device of `loops=DEVICE,DEVICE`, an empty
+ * FAT32 volume attached and not mounted, on which the writable mount writes
+ * `hello.txt` and a copy of `hello`; the second is a KRFFS volume, in place of
  * /dev/disk0p1. The unprivileged caller is the uid `ids=OLD:NEW,...` gives
  * for 1000; the exec child reads a pipe the probe holds open in place of the
  * console; and the unmount record is looked for in the whole of the kernel's
@@ -87,6 +85,7 @@
 #define MS_MOVE         8192
 #define UMOUNT_NOFOLLOW 8
 #define MNT_FORCE       1
+#define MNT_EXPIRE      4
 #define MNT_DETACH      2
 
 #define EPERM         1
@@ -491,10 +490,6 @@ static void row_renamed_dir(void)
  * it is the mount's and not the table's. A second mount on the same target
  * goes over the first and hides its files, as on Linux, and an unmount takes
  * the top one.
- *
- * /proc and the root are refused as targets where they are the permanent
- * mounts, in the first mount namespace; a native run has a namespace of its
- * own, whose copies take a mount as on Linux (`ns_targets_row`).
  */
 static void rows_placing(void)
 {
@@ -521,13 +516,7 @@ static void rows_placing(void)
     if (do_mount(src, mnt, MS_RDONLY | MS_REMOUNT, 0) != -EINVAL ||
         do_mount(src, mnt, MS_RDONLY | MS_BIND, 0) != -ENOTDIR ||
         do_mount(src, mnt, MS_RDONLY | MS_MOVE, 0) != -EINVAL) {
-        fail("MS_REMOUNT of no mount and MS_MOVE are EINVAL, and MS_BIND of a device ENOTDIR");
-    }
-    if (!probe_native() && do_mount(src, "/proc", MS_RDONLY, 0) != -EINVAL) {
-        fail("a target on /proc is EINVAL");
-    }
-    if (!probe_native() && do_mount(src, "/", MS_RDONLY, 0) != -EINVAL) {
-        fail("the root as a target is EINVAL");
+        fail("MS_REMOUNT and MS_MOVE of no mount are EINVAL, and MS_BIND of a device ENOTDIR");
     }
     if (do_mount("/dev/null", mnt, MS_RDONLY, 0) != -EINVAL) {
         fail("a source that is not a partition window is EINVAL");
@@ -868,12 +857,11 @@ static void rows_lifetime(void)
     row_working_directory();
 }
 
-/** A target too long for the mount's record (VFS_COVERED_PATH_MAX in
- * rach2/sys/fs/vfs.h, 256 bytes with the NUL) claims nothing: a path of
- * three 99-byte names below the second mount point, longer than 300 bytes
- * from the root, is ENAMETOOLONG, and the source then mounts elsewhere. No
- * one name may pass 255 bytes, so the path is three directories deep, and
- * they are made on a tmpfs, since KRFFS keeps a whole path in 256 bytes. */
+/** A long target takes a mount: a path of three 99-byte names below the
+ * second mount point, longer than 300 bytes from the root, has the source's
+ * files until it is unmounted, and the source then mounts elsewhere. The
+ * directories are made on a tmpfs, since KRFFS keeps a whole path in 256
+ * bytes. */
 static void row_long_target(void)
 {
     static char target[64 + 310];
@@ -899,14 +887,24 @@ static void row_long_target(void)
         target[base + level * 100] = '/';
     }
     target[base + 300] = 0;
-    if (do_mount(src, target, MS_RDONLY, 0) != -ENAMETOOLONG) {
-        fail("a long target is ENAMETOOLONG");
+    if (do_mount(src, target, MS_RDONLY, 0) != 0) {
+        fail("a target of 300 bytes takes a mount");
+    }
+    for (i = 0; i < 11; i++) {
+        target[base + 300 + i] = "/hello.txt"[i];
+    }
+    if (xstat(target) != 0) {
+        fail("the mount at a target of 300 bytes shows its files");
+    }
+    target[base + 300] = 0;
+    if (syscall2(SYS_UMOUNT2, (long)target, 0) != 0 || xstat(target) != 0) {
+        fail("the mount at a target of 300 bytes is taken away");
     }
     if (syscall2(SYS_UMOUNT2, (long)mnt2, 0) != 0) {
         fail("the tmpfs of the long target is taken away");
     }
     if (do_mount(src, mnt2, MS_RDONLY, 0) != 0 || syscall2(SYS_UMOUNT2, (long)mnt2, 0) != 0) {
-        fail("the source mounts after the refused long target");
+        fail("the source mounts elsewhere after the long target");
     }
 }
 
@@ -1037,11 +1035,11 @@ static void rows_zero_exec(void)
     }
 }
 
-/** The rows of umount2's flags and the permanent mounts, which a native
- * run's namespace has only copies of (`ns_targets_row`), an unprivileged
- * caller, noexec and a program run from the mount (`rows_exec`) and on
- * /dev/zero (`rows_zero_exec`), and a target too long for the mount's
- * record, which claims nothing. MNT_DETACH
+/** The rows of umount2's flags, of /dev and the root, which a native run
+ * leaves out, since its root may be a bind that Linux unmounts
+ * (`ns_targets_row` has the copies of both), of an unprivileged caller, of
+ * noexec and a program run from the mount (`rows_exec`) and on /dev/zero
+ * (`rows_zero_exec`), and of a long target (`row_long_target`). MNT_DETACH
  * takes a mount with two files open from view, and their last close
  * unmounts it; the two keep its record apart from the one `rows_record`
  * looks for. */
@@ -1055,9 +1053,10 @@ static void rows_flags(void)
     if (do_mount(src, mnt, MS_RDONLY, 0) != 0) {
         fail("the mount for the flag rows");
     }
-    if (syscall2(SYS_UMOUNT2, (long)mnt, MNT_FORCE) != -EINVAL ||
-        syscall2(SYS_UMOUNT2, (long)mnt, UMOUNT_NOFOLLOW) != -EINVAL) {
-        fail("MNT_FORCE and UMOUNT_NOFOLLOW are EINVAL");
+    if (syscall2(SYS_UMOUNT2, (long)mnt, MNT_EXPIRE) != -EINVAL ||
+        syscall2(SYS_UMOUNT2, (long)mnt, MNT_FORCE | UMOUNT_NOFOLLOW) != 0 ||
+        do_mount(src, mnt, MS_RDONLY, 0) != 0) {
+        fail("MNT_EXPIRE is EINVAL, and MNT_FORCE and UMOUNT_NOFOLLOW unmount");
     }
     fd = syscall3(SYS_OPEN, (long)in_mnt("/hello.txt"), O_RDONLY, 0);
     fd2 = syscall3(SYS_OPEN, (long)in_mnt("/hello.txt"), O_RDONLY, 0);
@@ -1070,10 +1069,9 @@ static void rows_flags(void)
     if (do_mount(src, mnt, MS_RDONLY, 0) != 0) {
         fail("the mount after the detached one, freed by its last close");
     }
-    if (!probe_native() && (syscall2(SYS_UMOUNT2, (long)"/proc", 0) != -EBUSY ||
-                            syscall2(SYS_UMOUNT2, (long)"/dev", 0) != -EBUSY ||
+    if (!probe_native() && (syscall2(SYS_UMOUNT2, (long)"/dev", 0) != -EBUSY ||
                             syscall2(SYS_UMOUNT2, (long)"/", 0) != -EBUSY)) {
-        fail("the permanent mounts are EBUSY");
+        fail("/dev with mounts below it and the root are EBUSY");
     }
     pid = syscall1(SYS_FORK, 0);
     if (pid == 0) {
@@ -1620,9 +1618,8 @@ static int ns_targets_child(void)
  * copy of the root while it has a file there open for writing, which is
  * EBUSY; mounts a tmpfs over that copy, which the names it looks up start
  * below; and unmounts the copy of /proc. Linux, whose /dev has /dev/pts as
- * a mount too, answers each the same. The first namespace refuses the two
- * targets (`rows_placing`) and the three unmounts (`rows_flags`). What is
- * left goes with the child's namespace.
+ * a mount too, answers each the same. What is left goes with the child's
+ * namespace.
  *
  * No row unmounts the copy of the root without such a file, or under the
  * mount over it: Linux remounts the first read-only and unmounts the second,

@@ -1542,7 +1542,7 @@ static int mqfs_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags
     }
     mnt->bind_of = ns->mq;
     mnt->root = ns->mq->root;
-    k_strncpy(mnt->bind_root, "/", sizeof(mnt->bind_root));
+    mnt->bind_root = vfs_text_root;
     vfs_mount_get(ns->mq);
     return 0;
 }

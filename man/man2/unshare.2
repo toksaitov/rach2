@@ -53,7 +53,11 @@ copies of the mounts they were on;
 .Xr mount 2
 and
 .Xr umount2 2
-then change its own mounts and leave the parent's as they are.
+then change its own mounts and leave the parent's as they are, but for the
+shared ones: the copy of a shared mount is its peer, and what is mounted on
+either appears on both.
+A namespace made with a new user namespace has copies that only receive from
+the parent's, and none of them can be unmounted or moved there by itself.
 A descriptor keeps the mount it was opened through, after the namespace
 ends too.
 .It Dv CLONE_NEWNET

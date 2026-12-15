@@ -62,7 +62,7 @@ $(addprefix build/tests/host-suite/scripts/,$(HOST_KERNEL_FIXTURES)): \
     build/tests/host-suite/scripts.inventory.json
 	@test -x $@
 
-build/tests/host-suite/vfs_unmount: $(HOST_KERNEL_FIXTURE_INPUTS) mk/host-fixtures.mk
+build/tests/host-suite/vfs_unmount: tests/system/fixtures/vfs_unmount.c $(HOST_KERNEL_FIXTURE_INPUTS) mk/host-fixtures.mk
 	$(MAKE) -f mk/host-fixtures.mk HOSTCC="$(HOSTCC)" $@
 
 # The i686 freestanding Doom ABI runs on a matching small recovery helper.
