@@ -23,7 +23,9 @@ it declares no separate
 .Fn fcntl64
 function.
 The kernel takes the descriptor in EBX, the command in ECX, and the
-third argument in EDX.
+third argument in EDX, and answers system call 55, i386's older
+.Nm fcntl ,
+which Go's runtime makes, in the same way.
 .Pp
 The supported commands are:
 .Bl -tag -width F_DUPFD_CLOEXEC
