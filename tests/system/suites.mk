@@ -1843,6 +1843,19 @@ $(IMAGES_DIR)/ssh-test.disk: $(DEMO_CREDS) krffs/manifests/os-real.manifest $(MA
                              $(IMAGE_TOOLS) $(MAN_ALL) | preflight krffs rach2 $(MANIFEST_PARTS_os_real)
 	$(MKDISK) krffs/manifests/os-real.manifest $@ 64 48
 
+# The pressure case boots a small, writable RAM root with a dedicated init
+# and Dropbear, so it can measure the available frames and still reach PID 1.
+$(ARCH_BUILD)/utils/sbin/oompressure-guest: tests/cases/machine/oompressure_guest.c $(LIBC_STAMP)
+	@mkdir -p $(@D)
+	$(CROSS_PREFIX)gcc $(ARCH_CFLAGS) $(ARCH_LDFLAGS) -O2 -Wall -Wextra -Werror \
+	    -static -nostdlib -isystem $(ARCH_MUSL)/include -Wl,-z,noexecstack -o $@ \
+	    $(ARCH_MUSL)/lib/crt1.o $(ARCH_MUSL)/lib/crti.o $< $(LIBC_A) -lgcc $(ARCH_MUSL)/lib/crtn.o
+
+$(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
+                             $(ARCH_BUILD)/utils/sbin/oompressure-guest $(DROPBEAR_BIN) \
+                             | preflight krffs
+	$(MKIMAGE) krffs/manifests/oom-test.manifest $@ 4 1024
+
 # The disk of the dhcp family's `disk` case (tests/cases/machine.dhcp.json): a
 # disk of os-real, of which the case boots one private copy twice.
 $(IMAGES_DIR)/dhcp-test.disk: $(DEMO_CREDS) krffs/manifests/os-real.manifest $(MANIFEST_DEPS_os_real) \
