@@ -136,6 +136,16 @@ The flags are
 the 4 bytes of the header is
 .Er EINVAL ,
 and loses the frame, as on Linux.
+With
+.Dv IFF_VNET_HDR
+each frame read is also behind Linux's
+.Vt struct virtio_net_hdr ,
+after the packet information: 10 bytes, or as many as
+.Dv TUNSETVNETHDRSZ
+set, all 0, since every frame is whole with its checksums.
+A buffer shorter than the header is
+.Er EINVAL
+and loses the frame.
 Each interface holds up to 1024 frames for its reader, as Linux's tun
 queues 1000; a frame sent while the queue is full is dropped and counted
 in the interface's transmit drops.
@@ -152,7 +162,39 @@ datagram of up to 1500, received as the protocol of the header, or with
 as IPv4 or IPv6 by its version.
 A longer one is taken unread and counted as dropped, so that the writer
 goes on.
-A TUN's datagram of no IP version without the header is
+With
+.Dv IFF_VNET_HDR
+the frame is behind a
+.Vt struct virtio_net_hdr ,
+after the packet information, whose 16-bit fields are little-endian.
+.Dv VIRTIO_NET_HDR_F_NEEDS_CSUM
+has the kernel fill in the checksum at
+.Va csum_offset
+past
+.Va csum_start ,
+over the bytes from
+.Va csum_start
+to the end.
+A GSO type of
+.Dv VIRTIO_NET_HDR_GSO_TCPV4
+or
+.Dv VIRTIO_NET_HDR_GSO_TCPV6 ,
+with or without
+.Dv VIRTIO_NET_HDR_GSO_ECN ,
+has a TCP packet of up to 64 KiB past its IP header cut into segments of
+.Va gso_size
+bytes of payload, as Linux's TCP segmentation cuts one: each with its own
+IP length, IPv4 identification and header checksum, sequence number and
+TCP checksum, FIN and PSH on the last alone and CWR on the first alone.
+A packet no longer than
+.Va gso_size
+is received whole, and a segment longer than the interface carries is
+counted as dropped.
+This is how wireguard-go writes a batch of TCP segments in one
+.Xr writev 2 .
+A TUN's datagram of no IP version with
+.Dv IFF_NO_PI
+is
 .Er EINVAL
 and counted as dropped, as on Linux.
 A
@@ -173,9 +215,12 @@ Writes
 .Dv IFF_TUN | IFF_TAP | IFF_NO_PI | IFF_ONE_QUEUE
 to the
 .Vt unsigned int
-at the argument, the flags
+at the argument.
 .Dv TUNSETIFF
-takes.
+also takes
+.Dv IFF_VNET_HDR ,
+which is left out so that QEMU, which asks for the header only when it is
+offered, offers its guest none of the offloads.
 .It Dv TUNSETIFF
 As above.
 .It Dv TUNGETIFF
@@ -193,24 +238,56 @@ The argument, a user or group of the caller's user namespace, becomes the
 interface's owner or group, which may attach it without
 .Dv CAP_NET_ADMIN .
 .It Dv TUNSETOFFLOAD
-Takes 0, no offload; any other flag is
-.Er EINVAL .
+Takes the
+.Dv TUN_F_
+flags at the argument as Linux's:
+.Dv TUN_F_CSUM ,
+with it
+.Dv TUN_F_TSO4 ,
+.Dv TUN_F_TSO6
+and with either
+.Dv TUN_F_TSO_ECN ,
+and
+.Dv TUN_F_UFO ,
+which Linux ignores.
+They change nothing a read gives.
+.Dv TUN_F_USO4
+and
+.Dv TUN_F_USO6
+are
+.Er EINVAL ,
+since the device does not cut UDP packets, and so is any other flag.
+.It Dv TUNSETVNETHDRSZ , TUNGETVNETHDRSZ
+Set or read, through the
+.Vt int
+at the argument, the size of the virtio header, 10 at first and 10 to 64.
+.It Dv TUNSETVNETLE , TUNGETVNETLE
+Set or read, through the
+.Vt int
+at the argument, the flag for little-endian fields, which changes nothing
+on x86.
 .It Dv TUNGETSNDBUF
 Writes
 .Dv INT_MAX ,
 Linux's default.
 .It Dv TUNSETSNDBUF , TUNSETLINK , TUNSETNOCSUM , TUNSETDEBUG
 Taken and ignored.
-.It Dv TUNSETVNETHDRSZ , TUNGETVNETHDRSZ , TUNSETVNETLE , TUNGETVNETLE , TUNSETVNETBE , TUNGETVNETBE , TUNSETQUEUE
+.It Dv TUNSETVNETBE , TUNGETVNETBE , TUNSETQUEUE
 .Er EINVAL :
-there is no virtio header and one queue.
+there are no big-endian fields, as on a Linux built without
+.Dv TUN_VNET_CROSS_LE ,
+and one queue.
 .El
 .Sh LIMITS
 The interfaces take the slots of the 64 the kernel has besides
 .Li lo .
-No virtio header and so no offload, and one queue.
+One queue.
+A read never leaves a checksum or a segmentation to the reader, and a
+write cuts TCP packets alone, not UDP ones.
 Interfaces are made only in the first network namespace.
-A frame written is at most 1514 bytes, a TUN's datagram 1500, where Linux
+Without
+.Dv IFF_VNET_HDR
+a frame written is at most 1514 bytes, a TUN's datagram 1500, where Linux
 takes up to 64 KiB.
 A name is at most 15 bytes, as Linux's, and a template's
 .Ql %d
@@ -257,8 +334,6 @@ with neither
 nor
 .Dv IFF_TAP ,
 with
-.Dv IFF_VNET_HDR
-or
 .Dv IFF_MULTI_QUEUE ,
 with a name too long or one a name may not be, a template with a
 .Ql %
@@ -269,9 +344,15 @@ or the name of an interface of another kind;
 or
 .Dv TUNSETGROUP
 with an id the caller's namespace does not map;
-a read shorter than the packet information; a write shorter than the
-packet information or a TAP's Ethernet header, or a TUN's datagram of no
-IP version.
+.Dv TUNSETOFFLOAD
+with a flag it does not take;
+.Dv TUNSETVNETHDRSZ
+below 10 or above 64;
+a read shorter than the packet information or the virtio header; a write
+shorter than the packet information, the virtio header or a TAP's
+Ethernet header, a TUN's datagram of no IP version, or a virtio header
+with a GSO type but TCP's, a GSO size of 0, a checksum past the packet or
+a TCP GSO type on a packet that is not TCP over that IP version.
 .It Er ENFILE
 Every digit of the template's
 .Ql %d
