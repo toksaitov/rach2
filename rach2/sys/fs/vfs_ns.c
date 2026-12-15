@@ -81,6 +81,37 @@ void vfs_mount_unsee(struct vfs_mount *m)
     mntns_touch((uint32_t)id);
 }
 
+int vfs_mount_view_move(struct vfs_mount *m, uint32_t id)
+{
+    int was = vfs_mount_ns_id(m), rc = 0;
+
+    if (was >= 0 && (uint32_t)was == id) {
+        return 0;
+    }
+    vfs_seq_begin();
+    if (id != VFS_NO_VIEW) {
+        rc = idset_add(&m->ns_seen, id);
+    }
+    if (rc == 0 && was >= 0) {
+        idset_del(&m->ns_seen, (uint32_t)was);
+    }
+    vfs_seq_end();
+    return rc;
+}
+
+int vfs_mount_detached(const struct vfs_mount *m)
+{
+    int id = vfs_mount_ns_id(m);
+    const struct mntns *ns = id < 0 ? NULL : mntns_of_id((uint32_t)id);
+
+    return ns && ns->detached;
+}
+
+void vfs_tree_closed(struct mntns *ns)
+{
+    ns_put(&ns->c);
+}
+
 int vfs_mount_view_new(struct vfs_mount *m)
 {
     int rc;

@@ -34,6 +34,30 @@ struct percpu cpu_table[NR_CPUS] = {{.current = &process}};
 
 static unsigned service_points;
 
+/** The kernel's id of a user of the caller's namespace, which maps all. */
+int64_t uid_named(uint32_t id)
+{
+    return id;
+}
+
+/** The kernel's id of a group, as `uid_named`. */
+int64_t gid_named(uint32_t id)
+{
+    return id;
+}
+
+/** The caller's number of the kernel's user `kid`, the same. */
+uint32_t uid_seen(uint32_t kid)
+{
+    return kid;
+}
+
+/** The caller's number of the kernel's group `kid`, the same. */
+uint32_t gid_seen(uint32_t kid)
+{
+    return kid;
+}
+
 /** Count the scheduling points of a sparse cache walk. */
 void sched_service_point(void)
 {

@@ -1421,6 +1421,12 @@ void vfs_leave(struct vfs_mount *mnt)
     leaves++;
 }
 
+/** Not reached: no description here has a detached tree of mounts. */
+void vfs_tree_closed(struct mntns *ns)
+{
+    (void)ns;
+}
+
 /** Close the handle when the description is freed, which is where a release
  * sleeps: run what the row has happen meanwhile. The orphan rows'
  * descriptions open nothing on the root, and have nothing to close. */

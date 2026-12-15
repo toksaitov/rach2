@@ -1579,4 +1579,4 @@ refused:
 }
 
 const struct vfs_type vfs_krffs_volume_type = {
-    "krffs", krffs_volume_mount, &krffs_volume_ops, 1, 0, 0, 0, 0, 0, 0, VFS_DIRECT_ANY};
+    "krffs", krffs_volume_mount, &krffs_volume_ops, 1, 0, 0, 0, 0, 0, 0, VFS_DIRECT_ANY, 0};

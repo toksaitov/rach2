@@ -4548,5 +4548,5 @@ static const struct vfs_ops exfat_ops = {
     0,                         /* umount_begin */
 };
 
-const struct vfs_type vfs_exfat_type = {"exfat", ex_mount, &exfat_ops,       0, 0, 0, 0, 0,
-                                        0,       0,        VFS_DIRECT_SECTOR};
+const struct vfs_type vfs_exfat_type = {"exfat", ex_mount, &exfat_ops,        0, 0, 0, 0, 0,
+                                        0,       0,        VFS_DIRECT_SECTOR, 0};

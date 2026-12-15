@@ -1694,11 +1694,19 @@ static void fd_object(const struct open_file *file, struct vfs_ref *out)
     }
 }
 
-int procfs_fd_ref(const struct vpath *vp, struct vfs_ref *out, char *path, uint32_t cap, int how,
-                  struct fd_kept **kept)
+/** Whether a mount operation may take a place on `mnt` for `how`: the
+ * caller's namespace sees it, or with PROCFS_FD_TREE no one does yet. */
+static int fd_mount_taken(const struct vfs_mount *mnt, int how)
 {
-    int pid = procfs_resolve_id(vp);
-    process_t *p = pid < 0 ? NULL : procfs_proc(pid);
+    return how == PROCFS_FD_DIR || vfs_mount_seen(mnt) ||
+           (how == PROCFS_FD_TREE && vfs_mount_detached(mnt));
+}
+
+/** The part of `procfs_fd_ref` after the process is found: the node of the
+ * descriptor `procfd` of the table `fds`, with -EBADF for one not open. */
+static int fd_ref_in(fd_table_t *fds, int procfd, struct vfs_ref *out, char *path, int how,
+                     struct fd_kept **kept)
+{
     int mount = how != PROCFS_FD_DIR;
     struct open_file *file;
     struct fd_kept *k;
@@ -1706,26 +1714,20 @@ int procfs_fd_ref(const struct vpath *vp, struct vfs_ref *out, char *path, uint3
     int rc;
 
     *kept = NULL;
-    if (!p || !p->fds || vp->procfd < 0) {
-        return -ENOENT;
-    }
-    if (!procfs_may_trace(p, 0)) {
-        return -EACCES;
-    }
-    k = fd_keep(p->fds, vp->procfd, &fd, &rc);
+    k = fd_keep(fds, procfd, &fd, &rc);
     if (!k) {
-        return rc == -EBADF ? -ENOENT : rc;
+        return rc;
     }
     rc = mount ? -EINVAL : -ENOTDIR;
     file = fd->ofd;
     if (file && (mount || fd->type == FD_TYPE_DIR || fd->type == FD_TYPE_SYNTH_DIR)) {
         fd_object(file, out);
-        if (out->mnt && out->node && (!mount || vfs_mount_seen(out->mnt))) {
+        if (out->mnt && out->node && fd_mount_taken(out->mnt, how)) {
             rc = vfs_enter(out->mnt);
             if (rc == 0) {
                 vfs_ref_hold(out);
                 if (path) {
-                    rc = mount_fd_path(fd, out, path, cap, how == PROCFS_FD_SOURCE);
+                    rc = mount_fd_path(fd, out, path, VFS_PATH_MAX, how == PROCFS_FD_SOURCE);
                 }
                 if (rc != 0) {
                     vfs_ref_release(out);
@@ -1739,6 +1741,30 @@ int procfs_fd_ref(const struct vpath *vp, struct vfs_ref *out, char *path, uint3
     }
     *kept = k;
     return 0;
+}
+
+int procfs_fd_ref(const struct vpath *vp, struct vfs_ref *out, char *path, int how,
+                  struct fd_kept **kept)
+{
+    int pid = procfs_resolve_id(vp);
+    process_t *p = pid < 0 ? NULL : procfs_proc(pid);
+    int rc;
+
+    *kept = NULL;
+    if (!p || !p->fds || vp->procfd < 0) {
+        return -ENOENT;
+    }
+    if (!procfs_may_trace(p, 0)) {
+        return -EACCES;
+    }
+    rc = fd_ref_in(p->fds, vp->procfd, out, path, how, kept);
+    return rc == -EBADF ? -ENOENT : rc;
+}
+
+int procfs_own_fd_ref(int fd, struct vfs_ref *out, char *path, int how, struct fd_kept **kept)
+{
+    *kept = NULL;
+    return fd < 0 ? -EBADF : fd_ref_in(current_proc->fds, fd, out, path, how, kept);
 }
 
 /**
@@ -5416,9 +5442,10 @@ struct mount_word {
     const char *word; /* the option with a comma before it */
 };
 static const struct mount_word mount_words[] = {
-    {VFS_MS_NOSUID, ",nosuid"},         {VFS_MS_NODEV, ",nodev"},
-    {VFS_MS_NOEXEC, ",noexec"},         {VFS_MS_NOATIME, ",noatime"},
-    {VFS_MS_NODIRATIME, ",nodiratime"}, {VFS_MS_RELATIME, ",relatime"}};
+    {VFS_MS_NOSUID, ",nosuid"},          {VFS_MS_NODEV, ",nodev"},
+    {VFS_MS_NOEXEC, ",noexec"},          {VFS_MS_NOATIME, ",noatime"},
+    {VFS_MS_NODIRATIME, ",nodiratime"},  {VFS_MS_RELATIME, ",relatime"},
+    {VFS_MS_NOSYMFOLLOW, ",nosymfollow"}};
 static const struct mount_word sb_words[] = {{VFS_MS_SYNCHRONOUS, ",sync"},
                                              {VFS_MS_DIRSYNC, ",dirsync"}};
 

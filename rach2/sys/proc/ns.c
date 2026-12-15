@@ -75,7 +75,7 @@ struct userns init_userns = {{1, 0xEFFFFFFDu, NS_USER, NULL},
                              NULL,
                              NULL};
 struct pidns init_pidns = {{1, 0xEFFFFFFCu, NS_PID, NULL}, NULL, 0, 0, 1, 0, 1};
-struct mntns init_mntns = {{1, 0xF0000000u, NS_MNT, NULL}, 0, 0, 0, NULL, NULL,
+struct mntns init_mntns = {{1, 0xF0000000u, NS_MNT, NULL}, 0, 0, 0, 0, NULL, NULL,
                            {NULL, SPINLOCK_INIT, {0}}};
 struct netns init_netns = {{1, 0xF0000098u, NS_NET, NULL}, NULL};
 struct utsns init_utsns = {{1, 0xEFFFFFFEu, NS_UTS, NULL}, "rach2", "(none)"};
@@ -1307,7 +1307,7 @@ static uint32_t mntns_charged(const struct userns *ns, uint32_t uid)
             u = at->owner_uid;
             at = at->parent;
         }
-        n += at == ns && u == uid;
+        n += at == ns && u == uid && !m->detached;
     }
     return n;
 }
@@ -1333,6 +1333,17 @@ static int mntns_charge_ok(struct userns *owner, uint32_t uid)
         uid = ns->owner_uid;
         ns = ns->parent;
     }
+}
+
+/** Give the new mount namespace `ns` its id and its place in the list. */
+static void mntns_list(struct mntns *ns, uint32_t id)
+{
+    ns->id = id;
+    ns->next = mnt_list;
+    if (mnt_list) {
+        mnt_list->prev = ns;
+    }
+    mnt_list = ns;
 }
 
 /** A mount namespace with the lowest free id, owned by `owner` and made by
@@ -1369,13 +1380,27 @@ static struct mntns *mntns_new(const struct mntns *from, struct userns *owner, u
         *err = -ENOMEM;
         return NULL;
     }
-    ns->id = id;
     ns->maker_uid = uid;
-    ns->next = mnt_list;
-    if (mnt_list) {
-        mnt_list->prev = ns;
+    mntns_list(ns, id);
+    return ns;
+}
+
+struct mntns *mntns_detached(void)
+{
+    struct userns *owner = mntns_owner(proc_mntns(current_proc));
+    uint32_t id = idset_first_free(&mnt_ids);
+    struct mntns *ns = ns_new(sizeof(*ns), NS_MNT, owner);
+
+    if (!ns) {
+        return NULL;
     }
-    mnt_list = ns;
+    if (idset_add(&mnt_ids, id) != 0) {
+        ns_put(&owner->c);
+        kfree(ns);
+        return NULL;
+    }
+    ns->detached = 1;
+    mntns_list(ns, id);
     return ns;
 }
 

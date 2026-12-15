@@ -12,6 +12,7 @@
 #include "../mm/kheap.h"
 #include "../mm/paging.h"
 #include "../mm/shmem.h"
+#include "../proc/ns.h"
 #include "../proc/process.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
@@ -131,6 +132,9 @@ struct tmpfs_mount {
     uint64_t next_ino;        /* the last inode number given; the root's is 1 */
     struct shmem_quota quota; /* the pages its files hold, against size= */
     uint32_t mount_mode;      /* initial mode from mode= */
+    uint32_t mount_uid;       /* the root's first owner when uid= gave it, else 0 */
+    uint32_t mount_gid;       /* its group when gid= did */
+    int noswap;               /* given, and true of every tmpfs: no page goes to a disk */
     uint64_t max_inodes;
     uint64_t free_ispace;
 };
@@ -1452,11 +1456,11 @@ static int tmpfs_symlink(struct vfs_mount *mnt, void *dir, const char *name, con
     return rc;
 }
 
-/** The value of the option `name=` in `options`, or NULL; the value ends at
- * the next comma. */
+/** The value of the last option `name=` in `options`, which counts when it
+ * is given twice, as on Linux, or NULL; the value ends at the next comma. */
 static const char *option(const char *options, const char *name)
 {
-    const char *p = options;
+    const char *p = options, *found = NULL;
 
     while (p && *p) {
         uint32_t i = 0;
@@ -1465,7 +1469,7 @@ static const char *option(const char *options, const char *name)
             i++;
         }
         if (!name[i] && p[i] == '=') {
-            return p + i + 1;
+            found = p + i + 1;
         }
         while (*p && *p != ',') {
             p++;
@@ -1474,7 +1478,7 @@ static const char *option(const char *options, const char *name)
             p++;
         }
     }
-    return NULL;
+    return found;
 }
 
 /** The root's permission bits, in octal from mode=, or 1777. */
@@ -1586,6 +1590,125 @@ static int64_t inode_count(const char *options, int *seen)
     return (int64_t)n;
 }
 
+/** The id of the option `name`, "uid" or "gid", in `options`, a number of
+ * the caller's user namespace, as the kernel's, or `none` without it;
+ * -EINVAL for a value that is no number or that the namespace maps to
+ * nothing. */
+static int64_t owner_id(const char *options, const char *name, uint32_t none)
+{
+    const char *p = option(options, name);
+    uint64_t n = 0;
+    int64_t id;
+
+    if (!p) {
+        return (int64_t)none;
+    }
+    if (*p < '0' || *p > '9') {
+        return -EINVAL;
+    }
+    for (; *p >= '0' && *p <= '9' && n <= 0xffffffffull; p++) {
+        n = n * 10u + (uint64_t)(*p - '0');
+    }
+    if ((*p != '\0' && *p != ',') || n >= 0xffffffffull) {
+        return -EINVAL;
+    }
+    id = name[0] == 'u' ? uid_named((uint32_t)n) : gid_named((uint32_t)n);
+    return id < 0 ? -EINVAL : id;
+}
+
+/** Whether the option at `p`, which a comma or the end of the text ends, is
+ * one tmpfs has: a name with a value or one of the bare ones. An empty one
+ * is taken, as on Linux. */
+static int option_known(const char *p)
+{
+    static const char *const names[] = {
+        "mode=", "size=", "nr_inodes=", "uid=", "gid=", "noswap", "inode64"};
+    uint32_t i, n;
+
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        for (n = 0; names[i][n] && p[n] == names[i][n]; n++) {
+        }
+        if (!names[i][n] && (names[i][n - 1u] == '=' || p[n] == '\0' || p[n] == ',')) {
+            return 1;
+        }
+    }
+    return *p == '\0' || *p == ',';
+}
+
+/** Whether the bare option `name` is in `options`. */
+static int option_set(const char *options, const char *name)
+{
+    const char *p = options;
+
+    while (p && *p) {
+        uint32_t i = 0;
+
+        while (name[i] && p[i] == name[i]) {
+            i++;
+        }
+        if (!name[i] && (p[i] == ',' || p[i] == '\0')) {
+            return 1;
+        }
+        while (*p && *p != ',') {
+            p++;
+        }
+        p += *p == ',';
+    }
+    return 0;
+}
+
+/** Whether `options` has only options of tmpfs, with values that can be: 0
+ * or -EINVAL. */
+static int options_check(const char *options)
+{
+    const char *p = options;
+    const char *mode = option(options, "mode");
+    int seen;
+
+    while (p && *p) {
+        if (!option_known(p)) {
+            return -EINVAL;
+        }
+        while (*p && *p != ',') {
+            p++;
+        }
+        p += *p == ',';
+    }
+    if (mode) {
+        for (p = mode; *p >= '0' && *p <= '7'; p++) {
+        }
+        if (p == mode || (*p != '\0' && *p != ',')) {
+            return -EINVAL;
+        }
+    }
+    return size_pages(options) < 0 || inode_count(options, &seen) < 0 ||
+                   owner_id(options, "uid", 0) < 0 || owner_id(options, "gid", 0) < 0
+               ? -EINVAL
+               : 0;
+}
+
+/** Judge one option for fsconfig(2), as `options_check` judges it in a
+ * list. */
+static int tmpfs_option(const char *key, const char *value)
+{
+    uint32_t kl = (uint32_t)k_strlen(key), vl = value ? (uint32_t)k_strlen(value) : 0u;
+    char *text = kmalloc(kl + vl + 2u);
+    int rc;
+
+    if (!text) {
+        return -ENOMEM;
+    }
+    k_memcpy(text, key, kl);
+    text[kl] = value ? '=' : '\0';
+    if (value) {
+        k_memcpy(text + kl + 1u, value, vl);
+        text[kl + 1u + vl] = '\0';
+    }
+    rc = kl == 0 ? -EINVAL : options_check(text);
+    kfree(text);
+    return rc;
+}
+
 /** Emit the current limits and the mode given at mount time. */
 static void tmpfs_options(const struct vfs_mount *mnt, vfs_option_emit emit, void *out)
 {
@@ -1601,35 +1724,42 @@ static void tmpfs_options(const struct vfs_mount *mnt, vfs_option_emit emit, voi
     if (tm->mount_mode != 01777u) {
         emit(out, "mode", tm->mount_mode, VFS_OPT_OCT3);
     }
+    if (tm->mount_uid != 0) {
+        emit(out, "uid", uid_seen(tm->mount_uid), VFS_OPT_DEC);
+    }
+    if (tm->mount_gid != 0) {
+        emit(out, "gid", gid_seen(tm->mount_gid), VFS_OPT_DEC);
+    }
+    if (tm->noswap) {
+        emit(out, "noswap", 0, VFS_OPT_WORD);
+    }
 }
 
 /** The constructor of tmpfs: a mount whose files may hold the pages size=
  * gives and which may have the inodes nr_inodes= gives, the root's among
- * them, with a root directory of the mode mode= gives, owned by the caller;
- * -EINVAL for a size or a count that is no number, or -ENOMEM. */
+ * them, with a root directory of the mode mode= gives, owned by the user
+ * uid= gives and the group gid= gives, the caller's without them; -EINVAL
+ * for an option it does not have or a value that cannot be
+ * (`options_check`), or -ENOMEM. */
 static int tmpfs_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags,
                        const char *options)
 {
     struct tmpfs_mount *tm;
     struct tmpfs_node *root;
-    int64_t limit = size_pages(options);
     int seen;
-    int64_t inodes = inode_count(options, &seen);
 
     (void)dev;
     (void)flags;
-    if (limit < 0) {
-        return (int)limit;
-    }
-    if (inodes < 0) {
-        return (int)inodes;
+    if (options_check(options) != 0) {
+        return -EINVAL;
     }
     tm = kzalloc(sizeof(*tm));
     if (!tm) {
         return -ENOMEM;
     }
-    tm->quota.limit = (size_t)limit;
-    tm->max_inodes = (uint64_t)inodes;
+    tm->quota.limit = (size_t)size_pages(options);
+    tm->max_inodes = (uint64_t)inode_count(options, &seen);
+    tm->noswap = option_set(options, "noswap");
     tm->free_ispace = tm->max_inodes * INODE_SPACE;
     mnt->priv = tm;
     tm->mount_mode = root_mode(options);
@@ -1638,6 +1768,12 @@ static int tmpfs_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flag
         kfree(tm);
         mnt->priv = NULL;
         return -ENOMEM;
+    }
+    if (option(options, "uid")) {
+        root->uid = tm->mount_uid = (uint32_t)owner_id(options, "uid", 0);
+    }
+    if (option(options, "gid")) {
+        root->gid = tm->mount_gid = (uint32_t)owner_id(options, "gid", 0);
     }
     root->parent = root;
     root->links = 1;
@@ -1949,11 +2085,8 @@ static int tmpfs_remount(struct vfs_mount *mnt, uint32_t flags, const char *opti
     uint64_t used = tm->max_inodes * INODE_SPACE - tm->free_ispace;
 
     (void)flags;
-    if (limit < 0) {
-        return (int)limit;
-    }
-    if (inodes < 0) {
-        return (int)inodes;
+    if (options_check(options) != 0 || (!tm->noswap && option_set(options, "noswap"))) {
+        return -EINVAL;
     }
     if (sized && limit != 0 && (tm->quota.limit == 0 || (size_t)limit < tm->quota.used)) {
         return -EINVAL;
@@ -2030,5 +2163,5 @@ static const struct vfs_ops tmpfs_ops = {
     0, /* umount_begin */
 };
 
-const struct vfs_type vfs_tmpfs_type = {"tmpfs", tmpfs_mount, &tmpfs_ops,    1, 1, 0, 0, 0,
-                                        0,       0,           VFS_DIRECT_ANY};
+const struct vfs_type vfs_tmpfs_type = {"tmpfs", tmpfs_mount,    &tmpfs_ops,  1, 1, 0, 0, 0, 0,
+                                        0,       VFS_DIRECT_ANY, tmpfs_option};

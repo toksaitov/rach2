@@ -272,6 +272,11 @@ struct open_file {
      * first process's descriptors 0, 1 and 2, which no hangup reaches, as
      * Linux's hangup passes over a file of /dev/console. */
     uint32_t tty_console;
+    /* For the description open_tree(2) with OPEN_TREE_CLONE or fsmount(2)
+     * made, the mount namespace of its detached tree, held; the last unref
+     * lets go of it, which unmounts a tree still there
+     * (`mntns_detached`), as Linux's FMODE_NEED_UNMOUNT does. */
+    struct mntns *tree;
 };
 
 /* An open(2) made the description, which reports its open and close, and
