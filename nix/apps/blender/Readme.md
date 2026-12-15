@@ -12,4 +12,4 @@ The Lenovo's HD 4400 has OpenGL 4.6 on Crocus in the Linux reference measurement
 
 ## Tests
 
-Run `sh prove.sh` with the module installed. It edits the startup scene, saves a `.blend`, renders a 64 by 64 frame in Cycles on the CPU, reopens the file, checks the edit and compares the pixels of the two PNGs. Open Preferences, Interface, Translation in the graphical program to inspect the available menu languages.
+Run `sh prove.sh` with the module installed. It edits the startup scene, saves a `.blend`, renders a 64 by 64 frame in Cycles on the CPU, reopens the file, checks the edit and compares the pixels of the two PNGs. Both Russian and Kyrgyz appeared in the menus of the Linux guest. Some labels remain in English. Preferences, Interface, Translation selects the language.
