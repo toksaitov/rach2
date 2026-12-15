@@ -19434,13 +19434,18 @@ long sys_flock(isr_params_t *params)
 
 /** Whether the description of the held descriptor `entry` may have
  * O_DIRECT, as open(2) gives it: a file or a directory of a mount whose
- * type takes it (`open_direct_refused`), or a block device. The stat of a
- * device takes the big lock. */
+ * type takes it (`open_direct_refused`), or a block device; or an end of a
+ * pipe or a FIFO, whose O_DIRECT is packet mode (ipc/pipe.c), as Linux's
+ * setfl lets one have it (fs/fcntl.c:61-65 in 6.18). The stat of a device
+ * takes the big lock. */
 static int fcntl_direct_ok(fd_entry_t *entry)
 {
     struct kstat kst;
     int big, ok;
 
+    if (pipe_is(entry)) {
+        return 1;
+    }
     if (entry->ofd->vmnt && (entry->type == FD_TYPE_FILE || entry->type == FD_TYPE_DIR)) {
         return !open_direct_refused(entry->ofd->vmnt,
                                     entry->type == FD_TYPE_DIR ? S_IFDIR : S_IFREG, O_DIRECT);
