@@ -78,6 +78,8 @@ $(GNU_OUT)/apps/%.stamp: vendor/gnu/apps/packages/%.sh $(GNU_APPS_PACKAGE_SOURCE
 	@rm -f $@
 	@$(STEP) -r $(GNU_OUT) -n gnu-apps-$* -t $@ $(STEP_INPUTS) -o apps/$* \
 	    -- sh -c 'RACH2_ARCH=$(ARCH) RACH2_GNU_OUT="$$ETUDE_STEP_ROOT" ./vendor/gnu/agents/fetch_agents.sh -l apps $*'
+# Steam's stage takes the launcher that checks the data partition.
+$(GNU_OUT)/apps/steam.stamp: vendor/gnu/apps/steam/rach2-steam
 
 # The packages both closures leave out, since the root has what each gives:
 # the C library's and the kernel's headers, which a -dev package may ask for,
