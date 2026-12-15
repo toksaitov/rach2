@@ -679,6 +679,7 @@ The [apps layer](../vendor/gnu/apps/Readme.md) installs desktop applications in 
 | Package | Version | License | Purpose |
 | --- | --- | --- | --- |
 | [obs](../vendor/gnu/apps/packages/obs.sh) | 30.2.3+dfsg-3 | GPL-2.0-or-later | obs, OBS Studio, a Qt 6 program that records and streams the screen, a window or a camera with sound. |
+| [steam](../vendor/gnu/apps/packages/steam.sh) | 1.0.0.87 | Steam Subscriber Agreement | steam, Valve's launcher of Steam for Linux, the store and library of games: Valve's own Debian package steam-launcher for amd64. |
 | [zoom](../vendor/gnu/apps/packages/zoom.sh) | 7.2.5.6661 | Zoom Terms of Service | zoom, Zoom Workplace for Linux, Zoom's client for meetings, chat and screen sharing. |
 
 The commands the selected apps and their Debian dependencies add to the desktops:
@@ -690,6 +691,10 @@ The commands the selected apps and their Debian dependencies add to the desktops
 | `ibus-daemon` | `ibus` | `/usr/bin/ibus-daemon` | [ibus(1)](man1/ibus.1) |
 | `ibus-setup` | `ibus` | `/usr/bin/ibus-setup` | [ibus(1)](man1/ibus.1) |
 | `obs` | `obs-studio` | `/usr/bin/obs` | [obs(1)](man1/obs.1) |
+| `rach2-steam` | `steam` | `/usr/bin/rach2-steam` | [rach2-steam(1)](man1/rach2-steam.1) |
+| `steam` | `steam-launcher` | `/usr/bin/steam` | [steam(1)](man1/steam.1) |
+| `steamdeps` | `steam-launcher` | `/usr/bin/steamdeps` | [steam(1)](man1/steam.1) |
+| `zenity` | `zenity` | `/usr/bin/zenity` | [zenity(1)](man1/zenity.1) |
 | `zoom` | `zoom` | `/usr/bin/zoom` | [zoom(1)](man1/zoom.1) |
 
 ## The vendored projects

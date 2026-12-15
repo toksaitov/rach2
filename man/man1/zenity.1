@@ -1,0 +1,45 @@
+.Dd December 16, 2026
+.Dt ZENITY 1
+.Os
+.Sh NAME
+.Nm zenity
+.Nd show a GTK dialog from a shell script
+.Sh SYNOPSIS
+.Nm
+.Ar option ...
+.Sh DESCRIPTION
+.Nm
+shows a dialog and prints the user's answer, so that a shell script can
+ask its user through the desktop.
+An option chooses the dialog:
+.Fl -info ,
+.Fl -warning ,
+.Fl -error
+and
+.Fl -question
+show the message that
+.Fl -text
+gives,
+.Fl -progress
+shows a bar that reads percentages from standard input, and
+.Fl -entry ,
+.Fl -list
+and
+.Fl -file-selection
+ask for an answer.
+.Ql zenity --help-all
+lists every option.
+.Pp
+The Steam package brings Debian's
+.Nm
+4.1.90 into the GNU root: Valve's scripts show their messages through
+it, and the progress of unpacking Steam's runtime.
+.Sh EXIT STATUS
+.Nm
+exits 0 when the user accepts the dialog with its OK or Close button, 1
+when the user cancels it or closes its window, and 5 when
+.Fl -timeout
+has ended it.
+.Sh SEE ALSO
+.Xr steam 1 ,
+.Xr desktop 7

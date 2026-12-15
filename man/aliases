@@ -949,3 +949,6 @@ xvidtune 1 x11-xserver-utils
 # Input method tools brought in by the apps layer.
 ibus-daemon 1 ibus
 ibus-setup 1 ibus
+
+# Steam's check of Debian packages, brought in by the apps layer.
+steamdeps 1 steam
