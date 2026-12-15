@@ -1,0 +1,13 @@
+# Prism Launcher
+
+Prism Launcher 12.0.0 is the project's x86-64 Qt 6 portable release, unpacked as published. The module starts it with per-user data in `$XDG_DATA_HOME/PrismLauncher`, or `$HOME/.local/share/PrismLauncher`, and puts Temurin 25 first on the launcher's path. Prism is licensed under GPL version 3 or later. Mojang supplies the game files at launch under its own terms. [Prism's Linux releases](https://prismlauncher.org/download/linux/) [Mojang's demo](https://www.minecraft.net/en-us/free-trial)
+
+## Use
+
+Start Prism Launcher from the Game menu. Add an instance for Minecraft 26.1.2, which requires Java 25. If the setup asks for Java, select the `bin/java` from `with-java25 sh -c 'printf "%s\n" "$JAVA_HOME"'`. Launch the instance with an empty account list and accept Prism's offer to play the demo. Use the same player name when reopening the world.
+
+## Tests
+
+Run `sh prove.sh demo` from a graphical session with the module installed. Follow its prompts to play, save and reopen a fresh demo. It removes the separate profile after Prism exits. Prism lists Russian in its downloaded language catalogue. The catalogue has no Kyrgyz entry. The launcher offers its languages in Quick Setup and in Settings.
+
+Import `appimage.nix` with `default.nix` to repeat `sh prove.sh appimage`. This uses the matching upstream AppImage's own FUSE runtime and checks for a mount, unmount and graphical start.

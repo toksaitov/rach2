@@ -1,0 +1,28 @@
+.Dd December 16, 2026
+.Dt PRISMLAUNCHER 1
+.Os
+.Sh NAME
+.Nm prismlauncher
+.Nd manage and start Minecraft instances
+.Sh SYNOPSIS
+.Nm
+.Op Ar option ...
+.Sh DESCRIPTION
+.Nm
+starts Prism Launcher's portable Linux build.
+Its data directory is
+.Pa PrismLauncher
+under
+.Ev XDG_DATA_HOME
+or, by default, under
+.Pa ~/.local/share .
+The launcher uses that directory unless
+.Ev PRISMLAUNCHER_DATA_DIR
+or the vendor's
+.Fl -dir
+option names another.
+.Pp
+The launcher finds Temurin 25 on its path.
+To play a demo, add a vanilla instance, launch it with no account selected
+and accept the offer to play the demo.
+Use the same demo player name when returning to a saved world.
