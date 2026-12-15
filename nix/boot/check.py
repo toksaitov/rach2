@@ -1,0 +1,575 @@
+#!/usr/bin/env python3
+"""check.py: boot, switch, roll back and lose power on a made-up NixOS.
+
+Each case copies the installer's test disk, which has GRUB, the recovery
+system and the small metal root on it, gives it a data partition with a
+root image and a store of made-up generations, and boots it in QEMU through
+GRUB, as an installed machine starts. A made-up generation's /init is a
+BusyBox shell that says its name and its record and then runs the lines this
+program types at the console, so a case is a script of what is typed and what
+must appear. A power cut is the end of the QEMU process: what the guest had
+written is on the disk, and what it had only in memory is gone.
+
+Usage: python3 -I nix/boot/check.py [--keep] [CASE ...]
+
+The cases are the functions below named case_*, all by default; `--list`
+names them. Each prints `check: CASE: pass` or `check: CASE: fail: WHY`, and
+the exit status is 0 when all passed. A failed case's directory is kept, with
+its console in `console`; `--keep` keeps the others too.
+
+Needs `make ARCH=x86_64 rach2 nix-init busybox utils
+build/x86_64/images/installer-test.disk`, and on the host qemu-system-x86_64,
+mke2fs, debugfs, dumpe2fs, sfdisk and mtools; it uses /dev/kvm when it is there.
+"""
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+BUILD = os.path.join(REPO, "build/x86_64")
+BASE_DISK = os.path.join(BUILD, "images/installer-test.disk")
+NIX_INIT = os.path.join(BUILD, "nix-init/nix-init")
+BUSYBOX = os.path.join(BUILD, "vendor/busybox/busybox")
+E2FSCK = os.path.join(BUILD, "vendor/e2fsprogs/e2fsck")
+BOOTCTL = os.path.join(BUILD, "utils/sbin/bootctl")
+TOOL = os.path.join(REPO, "nix/activation/rach2-generation.sh")
+PASSWORD = os.path.join(REPO, "krffs/rach2_demo_password")
+
+# Seconds without a byte on the console after which a machine counts as stuck:
+# more than the ten that the kernel and nix-init wait before a restart.
+SILENCE = 90
+
+MIB = 1024 * 1024
+DATA_MIB = 192
+SPEC = "GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5"
+IMAGE = "/nixos/root.ext2"
+
+# The features of the ext2 volumes this kernel writes (tools/image/mkext2.sh).
+PROFILE = (
+    "sparse_super,large_file,filetype,^dir_index,resize_inode,^ext_attr,^has_journal,^extent,"
+    "^64bit,^flex_bg,^metadata_csum,^huge_file,^dir_nlink,extra_isize"
+)
+
+# The made-up store paths: the tools' and four generations'.
+TOOLS = "/nix/store/zyxwvsrqpnmlkjihgfdcba9876543210-tools"
+GEN = {n: "/nix/store/%s123456789abcdfghijklmnpqrsvwxyz-nixos-system-%s" % (n[1], n)
+       for n in ("g1", "g2", "g3", "g4")}
+
+# The first lines of a generation's shell. `cut N CMD...` runs CMD with the
+# machine stopped just before the N-th step that reaches the disk, a sync or
+# a write of GRUB's block; it runs in the tool's own shell, whose commands
+# of those names these functions take the place of. The steps are counted in a
+# file, since some run in a shell below that one.
+INIT = """#!@TOOLS@/bin/sh
+export PATH=@TOOLS@/bin RACH2_BOOTCTL=@TOOLS@/bin/bootctl
+mount -t proc proc /proc 2>/dev/null
+word=$(tr ' ' '\\n' < /proc/cmdline | sed -n 's/^rach2.generation=//p')
+tool() { sh @TOOLS@/rach2-generation.sh "$@"; }
+step() {
+    echo x >> /run/steps
+    [ "$(wc -l < /run/steps)" -ne "$stop" ] || { echo CUT > /dev/console; sleep 1000; }
+}
+cut() {
+    ( stop=$1; shift; rm -f /run/steps
+      sync() { step; busybox sync "$@"; }
+      bootctl_step() { step; @TOOLS@/bin/bootctl "$@"; }
+      RACH2_BOOTCTL=bootctl_step
+      . @TOOLS@/rach2-generation.sh; echo "UNCUT" )
+}
+mkdir -p /nix/var/nix/gcroots
+echo "generation @NAME@ up, pid $$, record ${word:-own}"
+while read -r line; do eval "$line"; echo "DONE"; done
+"""
+
+
+class Failed(Exception):
+    """A case met something other than what it expects."""
+
+
+def run(*args, **more):
+    """Run a host tool; its output is in the failure when it fails."""
+    done = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False,
+                          **more)
+    if done.returncode != 0:
+        raise Failed("%s: status %d: %s" % (args[0], done.returncode,
+                                            done.stdout.decode(errors="replace")[-400:]))
+    return done.stdout.decode(errors="replace")
+
+
+class Machine:
+    """One disk and the QEMU that boots it."""
+
+    def __init__(self, work):
+        self.work = work
+        self.disk = os.path.join(work, "disk")
+        self.log = os.path.join(work, "console")
+        self.qemu = None
+        self.text = ""
+        self.seen = 0
+        self.heard = 0.0
+        self.build()
+
+    def build(self):
+        """Make the disk: the installer's, with the data partition after it."""
+        data = os.path.join(self.work, "data")
+        bin_dir = data + TOOLS + "/bin"
+        os.makedirs(bin_dir)
+        for d in ("/home/alice", "/nixos", "/nix/var/nix"):
+            os.makedirs(data + d)
+        shutil.copy(BUSYBOX, bin_dir + "/busybox")
+        shutil.copy(BOOTCTL, bin_dir + "/bootctl")
+        shutil.copy(TOOL, data + TOOLS)
+        for name in run(BUSYBOX, "--list").split() if os.uname().machine == "x86_64" else []:
+            if name not in ("busybox", "bootctl"):
+                os.symlink("busybox", os.path.join(bin_dir, name))
+        for name, path in GEN.items():
+            os.makedirs(data + path)
+            with open(data + path + "/init", "w", encoding="ascii") as f:
+                f.write(INIT.replace("@TOOLS@", TOOLS).replace("@NAME@", name))
+            os.chmod(data + path + "/init", 0o755)
+        with open(data + GEN["g4"] + "/rach2-root", "w", encoding="ascii") as f:
+            f.write("size=64M\ndir /var/lib/kept\nfile /etc/machine-id\n")
+        run("sh", os.path.join(REPO, "nix/boot/mkroot.sh"), NIX_INIT, GEN["g1"],
+            data + IMAGE, "48M")
+        part = os.path.join(self.work, "data.ext2")
+        run("mke2fs", "-q", "-F", "-t", "ext2", "-b", "4096", "-I", "256", "-L", "Rach2 data",
+            "-O", PROFILE, "-E", "root_owner=0:0", "-d", data, part, "%dM" % DATA_MIB)
+        shutil.rmtree(data)
+        shutil.copy(BASE_DISK, self.disk)
+        start = os.path.getsize(self.disk)
+        os.truncate(self.disk, start + (DATA_MIB + 1) * MIB)
+        run("sfdisk", "-q", "--relocate", "gpt-bak-std", self.disk)
+        run("sfdisk", "-q", "-N", "5", self.disk, input=b"start=%d, size=%d, type=linux\n"
+            % (start // 512, DATA_MIB * 2048))
+        self.data_at = start
+        # The GNU root, which is the fallback of an installed machine, has
+        # e2fsck, and the small metal root that stands in for it here not.
+        root = re.search(r"(?m)^\S+disk3 : start= *(\d+)", run("sfdisk", "-d", self.disk))
+        run("debugfs", "-w", "-R", "write %s /sbin/e2fsck" % E2FSCK,
+            "%s?offset=%d" % (self.disk, int(root.group(1)) * 512))
+        run("debugfs", "-w", "-R", "sif /sbin/e2fsck mode 0100755",
+            "%s?offset=%d" % (self.disk, int(root.group(1)) * 512))
+        self.put_data(part)
+
+    def get_data(self):
+        """Copy the data partition out; returns the file."""
+        part = os.path.join(self.work, "data.ext2")
+        with open(self.disk, "rb") as f, open(part, "wb") as out:
+            f.seek(self.data_at)
+            out.write(f.read(DATA_MIB * MIB))
+        return part
+
+    def put_data(self, part):
+        """Write the data partition from `part`, which is removed."""
+        with open(part, "rb") as f, open(self.disk, "r+b") as out:
+            out.seek(self.data_at)
+            out.write(f.read())
+        os.remove(part)
+
+    def start(self):
+        """Switch the machine on."""
+        accel = "kvm" if os.access("/dev/kvm", os.W_OK) else "tcg"
+        self.qemu = subprocess.Popen(
+            ["qemu-system-x86_64", "-nodefaults", "-display", "none", "-accel", accel,
+             "-cpu", "host" if accel == "kvm" else "max", "-m", "1G", "-smp", "2",
+             "-drive", "file=%s,format=raw,if=ide" % self.disk, "-serial", "stdio"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.heard = time.monotonic()
+        threading.Thread(target=self.listen, args=(self.qemu,), daemon=True).start()
+
+    def listen(self, qemu):
+        """Add what `qemu` prints to the text and the log, until it ends."""
+        with open(self.log, "a", encoding="utf-8") as log:
+            while True:
+                got = os.read(qemu.stdout.fileno(), 65536)
+                if not got:
+                    return
+                got = got.decode(errors="replace").replace("\r", "")
+                log.write(got)
+                log.flush()
+                self.text += got
+                self.heard = time.monotonic()
+
+    def expect(self, want, never=None):
+        """Wait for the regular expression `want` past what was matched before,
+        and return its match; fail if `never` comes first."""
+        while True:
+            ended = self.qemu.poll() is not None
+            text = self.text[self.seen:]
+            found = re.search(want, text)
+            bad = re.search(never, text) if never else None
+            if bad and (not found or bad.start() < found.start()):
+                raise Failed("'%s' came before '%s'" % (bad.group(), want))
+            if found:
+                self.seen += found.end()
+                return found
+            if ended:
+                raise Failed("the machine ended before '%s'" % want)
+            if time.monotonic() - self.heard > SILENCE:
+                raise Failed("%d s of silence before '%s'" % (SILENCE, want))
+            time.sleep(0.05)
+
+    def type(self, line):
+        """Type a line at the console."""
+        self.qemu.stdin.write(line.encode() + b"\n")
+        self.qemu.stdin.flush()
+
+    def do(self, line):
+        """Type a line at a generation's shell and return what it printed."""
+        begin = self.seen
+        self.type(line)
+        self.expect(r"(?m)^DONE$")
+        return self.text[begin:self.seen]
+
+    def up(self, name, record="own", never=None):
+        """Wait until generation `name` runs, started from `record`."""
+        self.expect("generation %s up, pid 1, record %s\n" % (name, record), never)
+
+    def healthy(self, running):
+        """Have the boot pass its checks, with `running` the record after it."""
+        said = self.do("tool healthy")
+        if "healthy: " + GEN[running] not in said:
+            raise Failed("healthy said: " + said)
+
+    def status(self, **want):
+        """Compare rach2-generation's records with `want`."""
+        said = self.do("tool status")
+        for name, value in want.items():
+            line = "%s: %s" % (name.replace("_", " "), GEN.get(value, value))
+            if line not in said.split("\n"):
+                raise Failed("no '%s' in: %s" % (line, said))
+
+    def reboot(self):
+        """Restart from a generation's shell, with everything written."""
+        self.type("sync; reboot -f")
+
+    def off(self):
+        """Switch off from a generation's shell and wait for the end."""
+        self.type("sync; poweroff -f")
+        self.qemu.wait()
+
+    def cut(self):
+        """Take the power away."""
+        if self.qemu and self.qemu.poll() is None:
+            self.qemu.kill()
+            self.qemu.wait()
+        time.sleep(0.2)
+        self.seen = len(self.text)
+
+    def login(self):
+        """Log in to the metal root at the console as root."""
+        self.expect("login: ")
+        self.type("root")
+        self.expect("assword: ")
+        with open(PASSWORD, encoding="ascii") as f:
+            self.type(f.read().strip())
+        self.expect("[#] ")
+
+    def install(self):
+        """Name the root image from the installed metal root, and leave the
+        machine with generation g1 up and proved on it."""
+        self.start()
+        self.login()
+        self.type("bootctl commit; bootctl image %s:%s; bootctl status" % (SPEC, IMAGE))
+        self.expect("root image: %s; the candidate boots it" % (SPEC + ":" + IMAGE))
+        self.expect("slot size")
+        self.type("reboot")
+        self.up("g1")
+        self.healthy("g1")
+        self.status(running="g1", candidate="none", fallback="none")
+
+
+def damage(part, path):
+    """Free the inode of `path` in the ext2 volume `part` while its name stays:
+    a fault the kernel's check stops at and `e2fsck -p` mends."""
+    run("debugfs", "-w", "-R", "freei " + path, part)
+
+
+def case_switch(m):
+    """Switch to a generation, keep it once it passed, and roll back."""
+    m.install()
+    m.do("tool publish " + GEN["g2"])
+    m.status(running="g1", candidate="g2", next_boot="candidate")
+    m.reboot()
+    m.up("g2", "candidate")
+    m.healthy("g2")
+    m.status(running="g2", candidate="none", fallback="g1", booted="candidate")
+    m.healthy("g2")
+    m.status(running="g2", candidate="none", fallback="g1", next_boot="running")
+    m.reboot()
+    m.up("g2")
+    m.healthy("g2")
+    m.do("tool rollback")
+    m.reboot()
+    m.up("g1", "fallback")
+    m.healthy("g1")
+    m.status(running="g1", fallback="g2")
+    # To publish what runs already takes the candidate back.
+    m.do("tool publish " + GEN["g3"])
+    m.do("tool publish " + GEN["g1"])
+    m.status(running="g1", candidate="none", next_boot="running")
+    m.reboot()
+    m.up("g1")
+    m.off()
+
+
+def case_commands(m):
+    """The entry survives a kernel trial and an emptied menu."""
+    m.install()
+    m.do("printf '# empty\\n' > /menu; bootctl config /menu")
+    m.do("mkdir /b; mount -t vfat -o ro /dev/disk0p1 /b && cp /b/boot/kernel /k; umount /b")
+    said = m.do("bootctl kernel /k")
+    if "installed: " not in said:
+        raise Failed("bootctl kernel said: " + said)
+    m.reboot()
+    m.up("g1")
+    m.healthy("g1")
+    said = m.do("bootctl commit; bootctl fallback; bootctl cancel; bootctl status")
+    for want in ("committed: ", "fallback: ", "root image: %s:%s" % (SPEC, IMAGE),
+                 "recordfail: absent"):
+        if want not in said:
+            raise Failed("no '%s' in: %s" % (want, said))
+    m.reboot()
+    m.up("g1")
+    m.off()
+
+
+def case_badcandidate(m):
+    """A candidate that does not come up gives way to the running one."""
+    m.install()
+    m.do("tool publish " + GEN["g3"])
+    m.reboot()
+    m.up("g3", "candidate")
+    m.reboot()
+    m.up("g1")
+    if "did not come up" not in m.do("tool healthy"):
+        raise Failed("nothing was said of the candidate")
+    m.status(running="g1", candidate="none", next_boot="running")
+    if "failed " + GEN["g3"] not in m.do("cat /etc/rach2/health"):
+        raise Failed("the health record does not name the candidate")
+    m.off()
+
+
+def case_failedmark(m):
+    """A running generation that fails leads to the fallback, which stays."""
+    m.install()
+    m.reboot()
+    m.up("g1")
+    m.reboot()
+    m.expect("root image did not come up; its mark stays", never="generation g. up")
+    m.login()
+    m.type("bootctl status | grep booted:; reboot")
+    m.expect("booted: fallback")
+    m.login()
+    m.type("bootctl status | grep booted:; bootctl trial candidate; reboot")
+    m.expect("booted: fallback")
+    m.up("g1")
+    m.healthy("g1")
+    m.reboot()
+    m.up("g1")
+    m.off()
+
+
+def unfit(m):
+    """Cut the power and leave the data partition unfit to mount writable."""
+    m.cut()
+    part = m.get_data()
+    damage(part, "/home/alice")
+    m.put_data(part)
+    m.start()
+
+
+def returned(m, record="own", name="g1", tried=True):
+    """See the machine go through the fallback and recovery and come back. A
+    boot that had not passed its checks leaves its mark, and the menu then
+    starts the fallback without trying the image: `tried` is false for it."""
+    if tried:
+        m.expect("root image did not come up; restarting")
+    m.expect("restarting into recovery's e2fsck -p")
+    m.expect("init: e2fsck: .*: checked; restarting")
+    m.up(name, record)
+
+
+def case_powercut(m):
+    """A cut that leaves /data unfit is mended, twice, with nobody there."""
+    m.install()
+    unfit(m)
+    returned(m)
+    unfit(m)
+    returned(m, tried=False)
+    m.healthy("g1")
+    if "rach2_returns: absent" not in m.do("bootctl status"):
+        raise Failed("the count of returns stayed")
+    unfit(m)
+    returned(m)
+    m.healthy("g1")
+    m.off()
+
+
+def case_powercut_candidate(m):
+    """A cut before a candidate's only boot does not lose the candidate."""
+    m.install()
+    m.do("tool publish " + GEN["g2"])
+    unfit(m)
+    returned(m, "candidate", "g2")
+    m.healthy("g2")
+    m.status(running="g2", fallback="g1")
+    m.off()
+
+
+def case_powercut_image(m):
+    """A fault in the image's own file system is mended from the fallback."""
+    m.install()
+    m.cut()
+    part = m.get_data()
+    image = os.path.join(m.work, "image")
+    run("debugfs", "-R", "dump %s %s" % (IMAGE, image), part)
+    damage(image, "/etc/rach2")
+    run("debugfs", "-w", "-R", "rm " + IMAGE, part)
+    run("debugfs", "-w", "-R", "write %s %s" % (image, IMAGE), part)
+    # debugfs leaves the counts of the volume as they were.
+    subprocess.run(["e2fsck", "-fp", part], check=False, stdout=subprocess.DEVNULL)
+    m.put_data(part)
+    m.start()
+    m.expect("nix-init: no root: /: Read-only file system; restarting")
+    m.expect("bootctl: return: /data%s is mended" % re.escape(IMAGE))
+    m.up("g1")
+    m.healthy("g1")
+    m.off()
+
+
+def cuts(m, command, outcomes, least):
+    """Cut the power before each step of `command` in turn, until it runs to its
+    end, and after each cut see a generation of `outcomes` come up, pass and
+    stay. The state before each round is g1 running and g2 published or not,
+    as the caller's `command` needs. Fewer than `least` steps is a failure."""
+    steps = 0
+    while True:
+        steps += 1
+        for line in command[:-1]:
+            m.do(line) if line != "reboot" else (m.reboot(), m.up("g2", "candidate"))
+        m.type("set -- %s; cut %d \"$@\"" % (command[-1], steps))
+        if m.expect("(?m)^(CUT|UNCUT)$").group() == "UNCUT":
+            m.expect("(?m)^DONE$")
+            break
+        m.cut()
+        m.start()
+        name = m.expect("generation (g[0-9]) up, pid 1, record").group(1)
+        m.expect("\n")
+        if name not in outcomes:
+            raise Failed("step %d: generation %s came up" % (steps, name))
+        said = m.do("tool healthy")
+        if "healthy: " not in said:
+            raise Failed("step %d: healthy said: %s" % (steps, said))
+        m.reboot()
+        again = m.expect("generation (g[0-9]) up, pid 1, record own").group(1)
+        if again not in outcomes:
+            raise Failed("step %d: generation %s stayed" % (steps, again))
+        print("check:   cut at step %d: %s, then %s" % (steps, name, again), flush=True)
+        # Back to g1 for the next round.
+        m.healthy(again)
+        if again != "g1":
+            m.do("tool publish " + GEN["g1"])
+            m.reboot()
+            m.up("g1", "candidate")
+            m.healthy("g1")
+    if steps < least:
+        raise Failed("only %d steps were cut" % (steps - 1))
+
+
+def case_cut_publish(m):
+    """Power lost at each step of publishing a generation."""
+    m.install()
+    cuts(m, ["publish " + GEN["g2"]], ("g1", "g2"), 6)
+    m.off()
+
+
+def case_cut_healthy(m):
+    """Power lost at each step of recording that a candidate passed."""
+    m.install()
+    cuts(m, ["tool publish " + GEN["g2"], "reboot", "healthy"], ("g1", "g2"), 11)
+    m.off()
+
+
+def case_memory(m):
+    """A root in memory forgets what nothing declares and keeps the rest."""
+    m.install()
+    m.do("tool publish " + GEN["g4"])
+    m.reboot()
+    m.expect("nix-init: root in memory, size=64M; the image is at /image")
+    m.up("g4", "candidate")
+    m.healthy("g4")
+    said = m.do("df -k / | tail -n 1; cat /proc/mounts")
+    if not re.search(r"(?m)^\S+ +65536 ", said) or " / tmpfs " not in said:
+        raise Failed("the root is not a tmpfs of 64 MiB: " + said)
+    m.do("mkdir -p /etc/x; echo a > /etc/undeclared; echo b > /var/lib/kept/b")
+    m.do("echo 0123 > /etc/machine-id")
+    m.reboot()
+    m.up("g4")
+    said = m.do("ls /etc/undeclared /etc/x; cat /var/lib/kept/b /etc/machine-id; tool status")
+    for want in ("/etc/undeclared: No such", "/etc/x: No such", "\nb\n", "\n0123\n",
+                 "running: " + GEN["g4"]):
+        if want not in said:
+            raise Failed("no '%s' in: %s" % (want, said))
+    m.healthy("g4")
+    # It fills, and the machine goes on.
+    if "No space left" not in m.do("dd if=/dev/zero of=/etc/fill bs=1M count=80"):
+        raise Failed("the root in memory has no bound")
+    m.do("rm /etc/fill; tool rollback")
+    m.reboot()
+    m.up("g1", "fallback")
+    m.healthy("g1")
+    if "\nb\n" not in m.do("cat /var/lib/kept/b"):
+        raise Failed("what was kept is not on the image")
+    m.off()
+
+
+def main(args):
+    """Run the cases `args` names; returns the exit status."""
+    cases = {k[5:]: f for k, f in globals().items() if k.startswith("case_")}
+    keep = "--keep" in args
+    names = [a for a in args if a != "--keep"]
+    if names == ["--list"]:
+        for name, f in cases.items():
+            print("%-18s %s" % (name, f.__doc__))
+        return 0
+    if [n for n in names if n not in cases]:
+        print("usage: check.py [--keep] [--list | CASE ...]", file=sys.stderr)
+        return 2
+    for f in (BASE_DISK, NIX_INIT, BUSYBOX, BOOTCTL, E2FSCK, PASSWORD):
+        if not os.path.exists(f):
+            print("check: %s: not built" % f, file=sys.stderr)
+            return 2
+    status = 0
+    for name in names or cases:
+        work = tempfile.mkdtemp(prefix="rach2-generations.", dir=os.environ.get("TMPDIR"))
+        why = None
+        m = None
+        begun = time.monotonic()
+        try:
+            m = Machine(work)
+            cases[name](m)
+        except Failed as e:
+            why = str(e)
+        finally:
+            if m:
+                m.cut()
+            if not why and not keep:
+                shutil.rmtree(work)
+        took = time.monotonic() - begun
+        if why:
+            status = 1
+            print("check: %s: fail: %s (%s)" % (name, why, work), flush=True)
+        else:
+            print("check: %s: pass, %d s" % (name, took), flush=True)
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
