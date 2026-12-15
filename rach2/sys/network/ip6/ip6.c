@@ -10,6 +10,7 @@
 #include "ip6.h"
 #include "route6.h"
 #include "../net.h"
+#include "../net_hook.h"
 #include "../tcp/tcp.h"
 #include "../udp/udp.h"
 #include "icmp6.h"
@@ -208,6 +209,30 @@ static int destined_here(struct netdev *nd, const uint8_t *dst)
 }
 
 /**
+ * Run the packet hooks of `point` (net_hook.h) on the datagram of `*len`
+ * bytes at `*data` received on `nd`, NULL for the loopback backlog, which a
+ * hook may replace with its own copy. Returns whether the datagram goes on.
+ */
+static int ip6_hooks_rx(int point, const struct netdev *nd, const uint8_t **data, uint32_t *len)
+{
+    struct net_pkt pkt;
+
+    pkt.data = *data;
+    pkt.len = *len;
+    pkt.room = (uint32_t)IP6_HDR_SIZE + 0xFFFFu;
+    pkt.in = nd ? nd->index : 0;
+    pkt.out = 0;
+    pkt.mark = 0;
+    pkt.ns = ip_ns;
+    if (net_hook_run(NET_HOOK_IPV6, point, &pkt) != NET_ACCEPT) {
+        return 0;
+    }
+    *data = pkt.data;
+    *len = pkt.len;
+    return 1;
+}
+
+/**
  * Check a datagram received on `nd`, NULL for the loopback backlog; `looped`
  * is set for a copy of this machine's own datagram to a group, which
  * `ip6_loop_rx` gives as the card's, and whose source is this machine's by
@@ -240,8 +265,7 @@ void ip6_loop_rx(int ifindex, const uint8_t *data, uint32_t len)
  */
 static void ip6_input(struct netdev *nd, const uint8_t *data, uint32_t len, int looped)
 {
-    const uint8_t *src = data + 8;
-    const uint8_t *dst = data + 24;
+    const uint8_t *src, *dst;
     uint16_t plen;
 
     if (nd && nd6_disabled(nd)) {
@@ -257,6 +281,12 @@ static void ip6_input(struct netdev *nd, const uint8_t *data, uint32_t len, int 
         net_mib6.ip6_in_hdr_errors++;
         return;
     }
+    len = (uint32_t)IP6_HDR_SIZE + plen;
+    if (!ip6_hooks_rx(NET_HOOK_PRE_ROUTING, nd, &data, &len)) {
+        return;
+    }
+    src = data + 8;
+    dst = data + 24;
     if (ip6_is_multicast(src) ||
         (nd && !looped && (ip6_is_loopback(src) || ip6_is_loopback(dst) || netdev_owner6(src)))) {
         net_mib6.ip6_in_addr_errors++;
@@ -271,8 +301,11 @@ static void ip6_input(struct netdev *nd, const uint8_t *data, uint32_t len, int 
         }
         return;
     }
+    if (!ip6_hooks_rx(NET_HOOK_LOCAL_IN, nd, &data, &len)) {
+        return;
+    }
 
-    ip6_walk(nd, data, (uint32_t)IP6_HDR_SIZE + plen, IP6_HDR_SIZE, data[6], 6, 0);
+    ip6_walk(nd, data, len, IP6_HDR_SIZE, data[6], 6, 0);
 }
 
 /**
@@ -462,6 +495,52 @@ int ip6_tx(const uint8_t *src, const uint8_t *dst, int ifindex, uint8_t nh, cons
  * datagram of a network namespace other than the first (`ip_ns`) is
  * -ENETUNREACH, since the namespace's `lo` has no IPv6.
  */
+/**
+ * Send the datagram of `len` bytes built in `ip6_tx_buf` by `out` to the
+ * next hop `via`, with `mtu` for its fragments should it wait, 0 for none,
+ * as `ip6_emit` says. It meets the packet hooks of LOCAL_OUT and
+ * POST_ROUTING (net_hook.h) first; a datagram a hook changed is copied back,
+ * at most the card's MTU. With `loop` set, a datagram to a group `out` is a
+ * member of is given to this machine too. Returns `ip6_emit`'s result,
+ * -EPERM when a hook dropped the datagram, or 0 when a hook took it.
+ */
+static int ip6_tx_built(struct netdev *out, const uint8_t *via, uint32_t len, uint32_t mtu,
+                        int loop)
+{
+    const uint8_t *dst = ip6_tx_buf + 24;
+    struct net_pkt pkt;
+    int verdict;
+
+    pkt.data = ip6_tx_buf;
+    pkt.len = len;
+    pkt.room = out->mtu < sizeof(ip6_tx_buf) ? out->mtu : (uint32_t)sizeof(ip6_tx_buf);
+    pkt.in = 0;
+    pkt.out = out->index;
+    pkt.mark = ip_mark;
+    pkt.ns = ip_ns;
+    verdict = net_hook_run(NET_HOOK_IPV6, NET_HOOK_LOCAL_OUT, &pkt);
+    if (verdict == NET_ACCEPT) {
+        verdict = net_hook_run(NET_HOOK_IPV6, NET_HOOK_POST_ROUTING, &pkt);
+    }
+    if (verdict == NET_ACCEPT && pkt.data != ip6_tx_buf) {
+        verdict = pkt.len > pkt.room ? NET_DROP : NET_ACCEPT;
+        if (verdict == NET_ACCEPT) {
+            k_memcpy(ip6_tx_buf, pkt.data, pkt.len);
+        }
+    }
+    if (verdict != NET_ACCEPT) {
+        return verdict == NET_DROP ? -EPERM : 0;
+    }
+    if (loop && !out->loopback && ip6_is_multicast(dst) && netdev_member6(out, dst)) {
+        /* The copy is this machine's to receive whether or not the wire
+         * takes the original, as Linux loops it back before the card. */
+        if (ip_loop_put_on(ip6_tx_buf, pkt.len, out->index) != 0) {
+            net_mib6.ip6_out_discards++;
+        }
+    }
+    return ip6_emit(out, via, ip6_tx_buf, pkt.len, mtu);
+}
+
 int ip6_tx_opts(const uint8_t *src, const uint8_t *dst, int ifindex, uint8_t nh,
                 const uint8_t *payload, uint16_t plen, uint8_t hlim, int opts)
 {
@@ -542,15 +621,7 @@ int ip6_tx_opts(const uint8_t *src, const uint8_t *dst, int ifindex, uint8_t nh,
         ip6_tx_buf[IP6_HDR_SIZE] = nh;
     }
     k_memcpy(ip6_tx_buf + IP6_HDR_SIZE + ext, payload, plen);
-    if ((opts & IP6_TXF_LOOP) && !out->loopback && ip6_is_multicast(dst) &&
-        netdev_member6(out, dst)) {
-        /* The copy is this machine's to receive whether or not the wire
-         * takes the original, as Linux loops it back before the card. */
-        if (ip_loop_put_on(ip6_tx_buf, total, out->index) != 0) {
-            net_mib6.ip6_out_discards++;
-        }
-    }
-    return ip6_emit(out, via, ip6_tx_buf, total, ext ? 0 : mtu);
+    return ip6_tx_built(out, via, total, ext ? 0 : mtu, (opts & IP6_TXF_LOOP) != 0);
 }
 
 /** No source is chosen and nothing in the header is checked against this

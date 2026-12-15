@@ -410,6 +410,22 @@ but clears
 Administrative down or lost carrier reports down (2), and a carrier loss
 revokes the authorization in mode 1.
 Loopback does not accept these policy attributes.
+.It Dv RTM_NEWLINK No with Dv NLM_F_CREATE , Dv RTM_DELLINK
+Make an interface of the kind its
+.Dv IFLA_LINKINFO
+names in
+.Dv IFLA_INFO_KIND ,
+as
+.Ql ip link add NAME type KIND
+asks, or remove one a kind made.
+No kind is built in yet, so each is
+.Er EOPNOTSUPP ,
+as Linux answers a type it has no module for.
+.Dv NLM_F_EXCL
+with an interface of the name there is
+.Er EEXIST ,
+and a removal of an interface there is not
+.Er ENODEV .
 Another MTU or invalid policy value is
 .Er EINVAL ,
 and an

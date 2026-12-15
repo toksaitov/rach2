@@ -259,10 +259,13 @@ void ip6_rx(struct netdev *nd, const uint8_t *data, uint16_t len);
  * (`nd6_output`), which holds it while it asks for the hop's station
  * address; a failure to learn it is answered later with an ICMPv6 address
  * unreachable. A datagram past the destination's path MTU
- * (`ip6_path_mtu`) leaves in fragments, as `frag6_output` says.
+ * (`ip6_path_mtu`) leaves in fragments, as `frag6_output` says; one that
+ * leaves whole, by a card or `lo`, meets the packet hooks of LOCAL_OUT and
+ * POST_ROUTING (net_hook.h) first.
  *
- * Returns 0 when the datagram left or went onto the loopback backlog, or a
- * negative errno: -EMSGSIZE when the driver refused the frame's length,
+ * Returns 0 when the datagram left, went onto the loopback backlog or a
+ * packet hook took it, or a negative errno: -EPERM when a packet hook
+ * dropped it, -EMSGSIZE when the driver refused the frame's length,
  * -EINVAL for a link-scoped destination with no interface to leave by
  * where there is more than one card, or for a source that is not this
  * machine's, -ENETUNREACH for a destination no route reaches,

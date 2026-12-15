@@ -7,6 +7,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/lib/ksha256.c
  * host-deps: tests/host/compat/kheap_host.c
+ * host-deps: tests/host/compat/ip_tx_none.c
  *
  * netconf.c inserts and deletes the addresses and netdev_room.c holds them
  * and the groups, as on the machine, so that a down, an up and a removal

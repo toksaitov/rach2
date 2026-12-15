@@ -39,6 +39,7 @@
 #define NLM_F_REPLACE 0x100u
 #define NLM_F_EXCL    0x200u
 #define NLM_F_DUMP    0x300u
+#define NLM_F_CREATE  0x400u
 #define RTM_NEWLINK   16
 #define RTM_DELLINK   17
 #define RTM_GETLINK   18
@@ -102,6 +103,9 @@
 #define IFLA_OPERSTATE      16
 #define IFLA_LINKMODE       17
 #define IFLA_STATS64        23
+#define IFLA_LINKINFO       18
+#define IFLA_INFO_KIND      1
+#define IFLA_INFO_DATA      2
 #define IFA_ADDRESS         1
 #define IFA_LOCAL           2
 #define IFA_LABEL           3
@@ -318,13 +322,49 @@ static struct netlink_state *state_of(struct socket *sock)
     return (struct netlink_state *)sock->netlink;
 }
 
+/* The protocols other parts answer (`netlink_register_proto`), written
+ * only at boot. */
+static const struct netlink_proto *protos[NETLINK_PROTOS_MAX];
+static int nprotos;
+
+/** The registered protocol `protocol`, or NULL. */
+static const struct netlink_proto *proto_of(int protocol)
+{
+    int i;
+
+    for (i = 0; i < nprotos; i++) {
+        if (protos[i]->protocol == protocol) {
+            return protos[i];
+        }
+    }
+    return 0;
+}
+
+int netlink_register_proto(const struct netlink_proto *proto)
+{
+    if (!proto || !proto->request || proto->protocol < 0 ||
+        proto->protocol >= NETLINK_PROTO_LIMIT) {
+        return -EINVAL;
+    }
+    if (proto->protocol == NETLINK_ROUTE || proto->protocol == NETLINK_SOCK_DIAG ||
+        proto->protocol == NETLINK_KOBJECT_UEVENT || proto->protocol == NETLINK_GENERIC ||
+        proto_of(proto->protocol)) {
+        return -EEXIST;
+    }
+    if (nprotos == NETLINK_PROTOS_MAX) {
+        return -ENOSPC;
+    }
+    protos[nprotos++] = proto;
+    return 0;
+}
+
 int netlink_open(struct socket *sock, int protocol)
 {
     struct netlink_state *st;
     uint32_t flags;
 
     if (protocol != NETLINK_ROUTE && protocol != NETLINK_SOCK_DIAG &&
-        protocol != NETLINK_KOBJECT_UEVENT && protocol != NETLINK_GENERIC) {
+        protocol != NETLINK_KOBJECT_UEVENT && protocol != NETLINK_GENERIC && !proto_of(protocol)) {
         return -EPROTONOSUPPORT;
     }
     st = kzalloc(sizeof(*st));
@@ -362,6 +402,8 @@ void netlink_close(struct socket *sock)
     net_unlock(flags);
     if (st->protocol == NETLINK_GENERIC && st->pid) {
         genl_release(st->pid);
+    } else if (st->pid && proto_of(st->protocol) && proto_of(st->protocol)->release) {
+        proto_of(st->protocol)->release(st->pid);
     }
     while (st->head) {
         struct nl_dgram *d = st->head;
@@ -566,11 +608,16 @@ static int enqueue(struct netlink_state *st, const uint8_t *data, uint32_t len)
  * Copy data under net_lock; return 0 or a negative errno. */
 int netlink_genl_reply(struct socket *sock, uint32_t portid, const uint8_t *data, unsigned len)
 {
+    return netlink_proto_reply(sock, portid, data, len);
+}
+
+int netlink_proto_reply(struct socket *sock, uint32_t portid, const uint8_t *data, unsigned len)
+{
     struct netlink_state *st = state_of(sock);
     uint32_t flags = net_lock();
     int rc = -ENOENT;
 
-    if (st && st->protocol == NETLINK_GENERIC && st->pid == portid) {
+    if (st && (st->protocol == NETLINK_GENERIC || proto_of(st->protocol)) && st->pid == portid) {
         rc = len <= NL_DGRAM_MAX ? enqueue(st, data, len) : -EMSGSIZE;
         if (!rc) {
             uint8_t *copy = (uint8_t *)(st->tail + 1);
@@ -595,6 +642,11 @@ int netlink_genl_reply(struct socket *sock, uint32_t portid, const uint8_t *data
  * Membership and queue walks run under net_lock; return 0 or -ENOBUFS. */
 int netlink_genl_multicast(uint32_t group, const uint8_t *data, unsigned len)
 {
+    return netlink_proto_multicast(NETLINK_GENERIC, group, data, len);
+}
+
+int netlink_proto_multicast(int protocol, uint32_t group, const uint8_t *data, unsigned len)
+{
     struct netlink_state *st;
     uint32_t flags;
     int rc = 0;
@@ -607,7 +659,7 @@ int netlink_genl_multicast(uint32_t group, const uint8_t *data, unsigned len)
         struct nl_group *g;
         int joined = group <= 32 && (st->groups & GROUP_BIT(group));
 
-        if (st->protocol != NETLINK_GENERIC || !st->seen) {
+        if (st->protocol != protocol || !st->seen) {
             continue;
         }
         for (g = st->extra_groups; g && !joined; g = g->next) {
@@ -632,6 +684,11 @@ int netlink_genl_multicast(uint32_t group, const uint8_t *data, unsigned len)
  * when its queue is full, which is also recorded on the socket. */
 int netlink_genl_unicast(uint32_t portid, const uint8_t *data, unsigned len)
 {
+    return netlink_proto_unicast(NETLINK_GENERIC, portid, data, len);
+}
+
+int netlink_proto_unicast(int protocol, uint32_t portid, const uint8_t *data, unsigned len)
+{
     struct netlink_state *st;
     uint32_t flags;
     int rc = -ECONNREFUSED;
@@ -641,7 +698,7 @@ int netlink_genl_unicast(uint32_t portid, const uint8_t *data, unsigned len)
     }
     flags = net_lock();
     for (st = states; st; st = st->next) {
-        if (st->protocol != NETLINK_GENERIC || !portid || st->pid != portid) {
+        if (st->protocol != protocol || !portid || st->pid != portid) {
             continue;
         }
         if (st->queued > NL_NOTIFY_QUEUE_MAX || len > NL_NOTIFY_QUEUE_MAX - st->queued ||
@@ -2489,17 +2546,89 @@ static int32_t neigh_change(const uint8_t *req, uint16_t type, uint32_t body)
     return v6 ? nd6_set(nd, ip6, mac, permanent) : arp_set(nd, ip, mac, permanent);
 }
 
+/** The attribute `type` among the `len` bytes of attributes at `at`, its
+ * type's NLA_F_NESTED bit aside, with its payload's length in `*alen`; NULL
+ * when there is none. */
+static const uint8_t *nested_attr(const uint8_t *at, uint32_t len, uint16_t type, uint16_t *alen)
+{
+    const uint8_t *end = at + len;
+
+    while (at + 4 <= end) {
+        uint16_t l = get16(at);
+
+        if (l < 4 || at + l > end) {
+            break;
+        }
+        if ((get16(at + 2) & NLA_TYPE_MASK) == type) {
+            *alen = (uint16_t)(l - 4u);
+            return at + 4;
+        }
+        at += (l + 3u) & ~3u;
+    }
+    return 0;
+}
+
+/**
+ * RTM_NEWLINK with NLM_F_CREATE for an interface there is not: make it by
+ * the kind its IFLA_LINKINFO names in IFLA_INFO_KIND, through the kind's
+ * registration (`netdev_link_kind_find`), with the name of its IFLA_IFNAME,
+ * none when it has none, and its IFLA_INFO_DATA. Returns the kind's result,
+ * or -EOPNOTSUPP for no kind or one not registered, as Linux answers an
+ * unknown device type, and in a namespace other than the first.
+ */
+static int32_t link_create(const uint8_t *req, uint32_t body)
+{
+    const uint8_t *attrs = req + NLMSG_HDRLEN + 16;
+    const uint8_t *info, *kind_name, *data, *name;
+    uint16_t info_len = 0, kind_len = 0, data_len = 0, name_len = 0;
+    const struct netdev_link_kind *kind = 0;
+
+    if (body < 16) {
+        return -EINVAL;
+    }
+    info = nested_attr(attrs, body - 16, IFLA_LINKINFO, &info_len);
+    kind_name = info ? nested_attr(info, info_len, IFLA_INFO_KIND, &kind_len) : 0;
+    if (kind_name) {
+        kind = netdev_link_kind_find((const char *)kind_name, kind_len);
+    }
+    if (!kind || !net_ns_seen()) {
+        return -EOPNOTSUPP;
+    }
+    data = nested_attr(info, info_len, IFLA_INFO_DATA, &data_len);
+    name = nested_attr(attrs, body - 16, IFLA_IFNAME, &name_len);
+    return kind->newlink((const char *)name, name ? name_len : 0, data, data ? data_len : 0);
+}
+
+/** RTM_DELLINK: remove the interface the request names by its kind's
+ * `dellink`. Returns its result, -ENODEV for no such interface, or
+ * -EOPNOTSUPP for one no kind of link made or whose kind keeps it, as Linux
+ * answers for a device without rtnl_link_ops. */
+static int32_t link_delete(const uint8_t *req, uint32_t body)
+{
+    struct netdev *nd = body >= 16 ? link_asked(req, body) : 0;
+
+    if (!nd) {
+        return -ENODEV;
+    }
+    if (!nd->link_kind || !nd->link_kind->dellink) {
+        return -EOPNOTSUPP;
+    }
+    return nd->link_kind->dellink(nd);
+}
+
 /** Whether `type` asks for a change rather than a reading. */
 static int is_change(uint16_t type)
 {
-    return type == RTM_NEWLINK || type == RTM_SETLINK || type == RTM_NEWADDR ||
-           type == RTM_DELADDR || type == RTM_NEWROUTE || type == RTM_DELROUTE ||
-           type == RTM_NEWNEIGH || type == RTM_DELNEIGH;
+    return type == RTM_NEWLINK || type == RTM_DELLINK || type == RTM_SETLINK ||
+           type == RTM_NEWADDR || type == RTM_DELADDR || type == RTM_NEWROUTE ||
+           type == RTM_DELROUTE || type == RTM_NEWNEIGH || type == RTM_DELNEIGH;
 }
 
 /** Make the change `req` asks for: -EPERM for a caller without privilege
- * over its network namespace, -EOPNOTSUPP for a route or a neighbour in a
- * namespace other than the first, else its handler's result. */
+ * over its network namespace, -EOPNOTSUPP for a route, a neighbour or the
+ * removal of a link in a namespace other than the first, -EEXIST for a
+ * RTM_NEWLINK with NLM_F_CREATE and NLM_F_EXCL that names an interface
+ * there is, else its handler's result. */
 static int32_t change(const uint8_t *req, uint16_t type, uint16_t flags, uint32_t body)
 {
     if (!net_admin()) {
@@ -2509,8 +2638,19 @@ static int32_t change(const uint8_t *req, uint16_t type, uint16_t flags, uint32_
         type != RTM_DELADDR) {
         return -EOPNOTSUPP;
     }
+    if (type == RTM_NEWLINK && (flags & NLM_F_CREATE)) {
+        if (!(body >= 16 && link_asked(req, body))) {
+            return link_create(req, body);
+        }
+        if (flags & NLM_F_EXCL) {
+            return -EEXIST;
+        }
+    }
     if (type == RTM_NEWLINK || type == RTM_SETLINK) {
         return link_change(req, body);
+    }
+    if (type == RTM_DELLINK) {
+        return link_delete(req, body);
     }
     if (type == RTM_NEWADDR || type == RTM_DELADDR) {
         return addr_change(req, type, flags, body);
@@ -3098,6 +3238,32 @@ static int32_t uevent_pass(struct netlink_state *from, const uint8_t *buf, uint3
     return dst->pid != 0 && !found ? -ECONNREFUSED : (int32_t)len;
 }
 
+/** Give each request message of the `len` bytes at `buf`, sent on `sock`
+ * bound to `portid`, to `fn`, as NETLINK_GENERIC and the registered
+ * protocols take them. Returns `len`, or the first error `fn` returns. */
+static int32_t dispatch_each(struct socket *sock, uint32_t portid, const uint8_t *buf, uint32_t len,
+                             int (*fn)(struct socket *, uint32_t, const uint8_t *, unsigned))
+{
+    uint32_t at = 0;
+
+    while (at + NLMSG_HDRLEN <= len) {
+        uint32_t mlen = get32(buf + at);
+        int rc;
+
+        if (mlen < NLMSG_HDRLEN || mlen > len - at) {
+            break;
+        }
+        if (get16(buf + at + 6) & NLM_F_REQUEST) {
+            rc = fn(sock, portid, buf + at, mlen);
+            if (rc < 0) {
+                return rc;
+            }
+        }
+        at += (mlen + 3u) & ~3u;
+    }
+    return (int32_t)len;
+}
+
 int32_t netlink_send(struct socket *sock, const uint8_t *buf, uint32_t len)
 {
     return netlink_send_to(sock, buf, len, 0);
@@ -3121,22 +3287,10 @@ int32_t netlink_send_to(struct socket *sock, const uint8_t *buf, uint32_t len,
         return uevent_pass(st, buf, len, dst);
     }
     if (st->protocol == NETLINK_GENERIC) {
-        while (at + NLMSG_HDRLEN <= len) {
-            uint32_t mlen = get32(buf + at);
-            int rc;
-
-            if (mlen < NLMSG_HDRLEN || mlen > len - at) {
-                break;
-            }
-            if (get16(buf + at + 6) & NLM_F_REQUEST) {
-                rc = genl_dispatch(sock, st->pid, buf + at, mlen);
-                if (rc < 0) {
-                    return rc;
-                }
-            }
-            at += (mlen + 3u) & ~3u;
-        }
-        return (int32_t)len;
+        return dispatch_each(sock, st->pid, buf, len, genl_dispatch);
+    }
+    if (proto_of(st->protocol)) {
+        return dispatch_each(sock, st->pid, buf, len, proto_of(st->protocol)->request);
     }
     b = kmalloc(sizeof(*b));
     if (!b) {

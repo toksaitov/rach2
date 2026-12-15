@@ -5,6 +5,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c
  * host-deps: rach2/sys/network/driver/netdev_room.c
+ * host-deps: tests/host/compat/ip_tx_none.c
  */
 #include "../../rach2/sys/network/socket/netlink.c"
 
@@ -89,6 +90,13 @@ int netdev_mtu_ok(const struct netdev *nd, uint32_t mtu)
 int netdev_set_mtu(struct netdev *nd, uint32_t mtu)
 {
     nd->mtu = mtu;
+    return 0;
+}
+/** The model registers no kind of link. */
+const struct netdev_link_kind *netdev_link_kind_find(const char *name, uint32_t len)
+{
+    (void)name;
+    (void)len;
     return 0;
 }
 /** Store administrative state without altering carrier. */
