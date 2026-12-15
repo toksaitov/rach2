@@ -522,7 +522,10 @@ nr_file_pages, the pages of the page and buffer caches, pgpgin and pgpgout,
 the kibibytes read from and written to the whole disks since boot,
 nr_anon_transparent_hugepages, the transparent huge pages mapped, each
 once however many processes map it, the huge zero page aside, and pswpin and pswpout, 0, since nothing is
-swapped; then the events of transparent huge pages the kernel counts:
+swapped; pgsteal_direct, the frames reclaim has taken back from the
+caches and the drivers for the processes that needed them, and oom_kill,
+the processes the kernel has chosen to end when memory ran out, since
+boot; then the events of transparent huge pages the kernel counts:
 thp_fault_alloc, thp_fault_fallback, thp_collapse_alloc,
 thp_collapse_alloc_failed, thp_split_page, thp_underused_split_page,
 thp_split_pmd, thp_zero_page_alloc and thp_zero_page_alloc_failed.
@@ -2637,6 +2640,34 @@ to write, as on Linux, and the open for writing is
 to a caller that is neither privileged nor the process's owner.
 A thread that has ended is
 .Er ESRCH .
+.It Pa /proc/PID/oom_score
+The score by which the kernel chooses a process to end when memory runs
+out, from 0 to 2000, in decimal and a newline, as Linux 6.12 counts it
+with no swap: the badness is the pages the process has resident and the
+frames of its page tables, plus its
+.Pa oom_score_adj
+times a thousandth of the frames the kernel manages, and the score is two
+thirds of 1000 plus the badness in thousandths of those frames.
+A process the kernel never chooses reads 0: process 1, a kernel thread, a
+.Xr vfork 2
+child that has not yet called
+.Xr execve 2
+or ended, a process whose address space is gone, and one whose adjustment
+is \-1000.
+.Pa /proc/PID/task/TID/oom_score
+is the score of the thread's process.
+The text is made at the open and again by a read from offset 0; the file
+has mode 0444, and a listing of the directory leaves it out.
+.Pp
+When a fault finds no frame, the kernel first takes back what the caches
+and the drivers can give.
+If that is not enough, it ends the process of the highest badness of
+those whose address space no spared process shares, with
+.Dv SIGKILL
+to every process that uses that space, and logs
+.Dl memory: oom: killed pid PID (COMM), N kib resident, oom_score_adj ADJ
+The process that faulted tries its access again; while the chosen process
+ends, no other is chosen.
 .It Pa /proc/PID/oom_score_adj
 The adjustment the out-of-memory killer adds to the process's score,
 from \-1000 to 1000, in decimal and a newline, read as it is at each read
@@ -2648,8 +2679,12 @@ takes its parent's,
 keeps it, and the threads of a process share it, so
 .Pa /proc/PID/task/TID/oom_score_adj
 is the process's.
-An adjustment of \-1000 protects the process from the kernel's
-out-of-memory selection.
+An adjustment of \-1000 keeps the kernel from choosing the process, and
+any process that shares its address space, when memory runs out.
+A descriptor open on the file stays with its process: once the process
+is reaped, a read or a write is
+.Er ESRCH ,
+even when its ID has gone to another.
 .Pp
 A write takes its first 12 bytes as one integer, as Linux reads them:
 the bytes at either end that Linux's
@@ -2666,21 +2701,24 @@ however many digits it begins with; an integer an int does not hold is
 .Er ERANGE ,
 and one it holds that is out of the range
 .Er EINVAL .
-A caller that is not privileged may not write a value below the floor,
-the value the last privileged write left, 0 before any, and gets
-.Er EACCES ;
-a privileged caller may write any value, and its write sets the floor to
-what it wrote, as a caller with Linux's
+A caller without
 .Dv CAP_SYS_RESOURCE
-does.
+in the first user namespace may not write a value below the floor, the
+value the last write by a holder of it left, 0 before any, and gets
+.Er EACCES ;
+a holder may write any value, and its write sets the floor to what it
+wrote, as on Linux.
 Opening the file for writing needs a privileged caller or its owner, the
 owner of the process's directory, and
 .Xr stat 2
 reports it with mode 0644.
-On Linux a write sets the value of every other process that shares the
-address space too, a
+A write sets the value, and with it the floor, of every other process
+that shares the address space too, as on Linux, but for process 1 and
+kernel threads; a
 .Xr vfork 2
-child excepted; here it sets the one process's.
+child that has not yet called
+.Xr execve 2
+neither passes its write to its parent nor takes the parent's.
 .It Pa /proc/PID/mounts
 The text of
 .Pa /proc/mounts ,

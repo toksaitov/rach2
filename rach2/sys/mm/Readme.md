@@ -331,7 +331,7 @@ The buffer cache and the disk page cache have a target of a quarter of managed m
 
 The choice is global. Resident pages and page-table frames add to the score, as does `oom_score_adj` times the managed frame count divided by 1000, as Linux 6.12 counts it without swap. The highest score wins. Process 1, kernel threads, spaces already reaped, and processes adjusted to -1000 are spared. A space shared with a protected process is spared too. `SIGKILL` goes to every process using the chosen space, which can draw on the reserve while exiting. A faulting survivor gives the victim a chance to run and retries its instruction. While a victim can run to free its space, another fault waits by retrying. If every eligible victim is gone, the fault gives way and retries until frames come back.
 
-`mem_pressure_counts` reports frames in use, frames returned by direct reclaim, and the number of address spaces chosen. The kernel log gives the victim's PID, command, resident size and adjustment.
+`mem_pressure_counts` reports frames in use, frames returned by direct reclaim, and the number of address spaces chosen; `/proc/vmstat` gives the last two as `pgsteal_direct` and `oom_kill`. `mem_start` registers `/proc/PID/oom_score`, Linux's scaling of the score to 0 to 2000, and 0 for a process that is spared. A write of `oom_score_adj` goes through `mem_oom_adjust`, which sets the adjustment of every process that shares the writer's target's space, as Linux's `__set_oom_adj` does, but for process 1, kernel threads and a `vfork` child. The kernel log gives the victim's PID, command, resident size and adjustment.
 
 ### The file page cache
 

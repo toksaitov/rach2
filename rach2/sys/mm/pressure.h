@@ -53,6 +53,9 @@ unsigned long mem_oom_score(const struct process *p);
  * or -EACCES below the privileged floor without CAP_SYS_RESOURCE. */
 int mem_oom_adjust(struct process *p, int value);
 
+/** Register /proc/PID/oom_score at boot (component.h). */
+void mem_start(void);
+
 /** Handle a refused user fault, with the big lock held and no other lock.
  * The instruction can retry after reclaim or while a victim exits. */
 void mem_oom_fault(void);

@@ -10,8 +10,9 @@
  * numa_maps while it is reaped as the read waits for the lock, a read of
  * its maps while it is
  * reaped as the program's path is built, a write to its autogroup file,
- * oom_score_adj, the cache, NUMA, clock source and DMI files of /sys, and
- * the /sys entries and uevents of a DRM device and of a driver's own
+ * oom_score_adj and its descriptor once the process is reaped, the cache,
+ * NUMA, clock source and DMI files of /sys, and the /sys entries and
+ * uevents of a DRM device and of a driver's own
  * attributes, links, PCI identity and resources, a writable attribute's
  * offset and the mode its open is judged by, the directions an attribute's
  * open refuses before the capability overrides, a PCI function's resourceN
@@ -2950,6 +2951,27 @@ static struct procfs_file oom_file;
 static struct open_file oom_desc;
 static fd_entry_t oom_entry;
 
+/** pressure.c's `mem_oom_adjust` for a process that shares its address
+ * space with no other, with privilege as `proc_privileged` gives it: 0,
+ * -EINVAL out of the range, or -EACCES below the floor without privilege,
+ * whose holder sets the floor as well. */
+int mem_oom_adjust(struct process *p, int value)
+{
+    int privileged = proc_privileged(current_proc);
+
+    if (value < OOM_SCORE_ADJ_MIN || value > OOM_SCORE_ADJ_MAX) {
+        return -EINVAL;
+    }
+    if (value < p->tg->oom_score_adj_min && !privileged) {
+        return -EACCES;
+    }
+    p->tg->oom_score_adj = value;
+    if (privileged) {
+        p->tg->oom_score_adj_min = value;
+    }
+    return 0;
+}
+
 /** Write the text `text` to process 7's oom_score_adj as the caller `who`;
  * the call's answer. */
 static int32_t oom_write(process_t *who, const char *text)
@@ -2985,6 +3007,9 @@ static void oom_values(void)
 {
     oom_file.origin_pid = 7;
     oom_file.origin_file = SYNTH_PROC_OOM_ADJ;
+    oom_file.own.kept = 1;
+    oom_file.own.node[2] = 7;
+    oom_file.own.serial = process.serial;
     oom_entry.priv = &oom_file;
     oom_entry.ofd = &oom_desc;
     check(oom_reads("0\n"), "oom_score_adj reads 0 at first");
@@ -3042,6 +3067,22 @@ static void oom_floor(void)
     check(oom_write(&process, "-1000") == 5 && oom_reads("-1000\n"),
           "a privileged caller writes below the floor");
     group.oom_score_adj = group.oom_score_adj_min = 0;
+}
+
+/** The descriptor stays with the process it was opened on: once that
+ * process is reaped and its id has gone to another, a read and a write are
+ * ESRCH and change nothing. */
+static void oom_held(void)
+{
+    char buf[16];
+
+    oom_desc.offset = 0;
+    process.serial++;
+    check(procfs_oom_read(&oom_entry, (char __user *)buf, sizeof(buf)) == -ESRCH &&
+              oom_write(&process, "100") == -ESRCH && group.oom_score_adj == 0,
+          "an oom_score_adj descriptor does not reach a later process of its id");
+    process.serial--;
+    check(oom_reads("0\n"), "and reaches its own process while it lives");
 }
 
 /** An open of oom_score_adj that gets no descriptor answers the table's
@@ -5805,6 +5846,7 @@ int main(int argc, char **argv)
     system_rows();
     oom_values();
     oom_floor();
+    oom_held();
     oom_open_errors();
     drm_register_rows();
     drm_link_rows();
