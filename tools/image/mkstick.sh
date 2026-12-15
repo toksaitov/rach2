@@ -20,9 +20,13 @@
 # The finished image is judged whole by stickcheck, with the kernel's own
 # partition rules, and its volume is walked by mkexfatfixture --check.
 #
-# Usage: mkstick.sh ISO OUT MKEXFATFIXTURE MKMBR STICKCHECK
+# The volume is the fixture the usbdisk suite reads, labelled FIXTURE, or with
+# EMPTY given as `empty` one with no files, labelled RACH2, for a stick that
+# keeps what its system writes.
+#
+# Usage: mkstick.sh ISO OUT MKEXFATFIXTURE MKMBR STICKCHECK [EMPTY]
 set -e
-ISO=$1; OUT=$2; MKFIX=$3; MKMBR=$4; CHECK=$5
+ISO=$1; OUT=$2; MKFIX=$3; MKMBR=$4; CHECK=$5; EMPTY=${6:-}
 VOLUME_SECTORS=32768
 MIB_SECTORS=2048
 
@@ -45,7 +49,11 @@ rm -f "$OUT.new"
 cp "$ISO" "$OUT.new"
 # Pad to the volume's start, then place the volume.
 dd if=/dev/zero of="$OUT.new" bs=512 seek="$iso_sectors" count=$((start - iso_sectors)) conv=notrunc 2>/dev/null
-"$MKFIX" "$OUT.vol" "--offset=$start" > /dev/null
+if [ "$EMPTY" = empty ]; then
+    "$MKFIX" --make "$OUT.vol" --sectors "$VOLUME_SECTORS" --offset "$start" > /dev/null
+else
+    "$MKFIX" "$OUT.vol" "--offset=$start" > /dev/null
+fi
 dd if="$OUT.vol" of="$OUT.new" bs=512 seek="$start" conv=notrunc 2>/dev/null
 rm -f "$OUT.vol"
 # The three entries. mkmbr writes the table bytes and the signature only.
