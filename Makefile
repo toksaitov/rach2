@@ -912,6 +912,7 @@ LIFECYCLE_SCENARIOS = build/tests/cases/machine/acpi_scenario \
                       build/tests/cases/machine/bootline_scenario \
                       build/tests/cases/machine/bootorder_scenario \
                       build/tests/cases/machine/bus_scenario \
+                      build/tests/cases/machine/cgroup2_scenario \
                       build/tests/cases/machine/clock_scenario \
                       build/tests/cases/machine/conload_scenario \
                       build/tests/cases/machine/console_scenario \
@@ -933,6 +934,7 @@ LIFECYCLE_SCENARIOS = build/tests/cases/machine/acpi_scenario \
                       build/tests/cases/machine/levels_scenario \
                       build/tests/cases/machine/mixerkept_scenario \
                       build/tests/cases/machine/mount_scenario \
+                      build/tests/cases/machine/nixinit_scenario \
                       build/tests/cases/machine/panic_scenario \
                       build/tests/cases/machine/parts_scenario \
                       build/tests/cases/machine/punch_scenario \
@@ -1249,11 +1251,13 @@ tools/etude/guest: $(LIBC_STAMP)
 # for x86-64 alone, so it is no part of BASE_DIRS, which build for either
 # architecture: `make ARCH=x86_64 nix-init`. Its sub-make refuses any other
 # ARCH, before which nothing of that architecture is built for it.
+NIXINIT_BIN = $(ARCH_BUILD)/nix-init/nix-init
 .PHONY: nix-init
+nix-init: $(NIXINIT_BIN)
 ifeq ($(ARCH),x86_64)
-nix-init: $(LIBC_STAMP) $(MUSL_OUTPUTS)
+$(NIXINIT_BIN): $(LIBC_STAMP) $(MUSL_OUTPUTS)
 endif
-nix-init: | preflight
+$(NIXINIT_BIN): ask-the-sub-make | preflight
 	@echo "nix-init: building"
 	@$(MAKE) --no-print-directory -C utils/nix-init
 

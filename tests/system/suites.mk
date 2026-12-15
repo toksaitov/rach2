@@ -1857,6 +1857,37 @@ $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
                              | preflight krffs
 	$(MKIMAGE) krffs/manifests/oom-test.manifest $@ 4 1024
 
+# `tests/run cgroup2`: the cgroup v2 hierarchy from process 1 of a machine of
+# its own: a service started into its group with clone3, whose worker stays a
+# member, with its thread, after its manager has gone; a threaded process moved
+# between groups by a thread's ID; a subtree delegated to a user, who moves
+# processes inside it and can move none in or out; the population events that
+# an inotify watch of cgroup.events sees; and cgroup.kill, which ends the
+# service and spares its sibling. It is the case of
+# tests/cases/machine.cgroup2.json, and this is its RAM root, whose /sbin/init
+# is tests/cases/machine/cgroup2_guest.c.
+$(ARCH_BUILD)/utils/sbin/cgroup2-guest: tests/cases/machine/cgroup2_guest.c $(LIBC_STAMP)
+	@mkdir -p $(@D)
+	$(CROSS_PREFIX)gcc $(ARCH_CFLAGS) $(ARCH_LDFLAGS) -O2 -Wall -Wextra -Werror \
+	    -static -nostdlib -isystem $(ARCH_MUSL)/include -Wl,-z,noexecstack -o $@ \
+	    $(ARCH_MUSL)/lib/crt1.o $(ARCH_MUSL)/lib/crti.o $< $(LIBC_A) -lgcc $(ARCH_MUSL)/lib/crtn.o
+
+$(IMAGES_DIR)/cgroup2-test.krffs: krffs/manifests/cgroup2-test.manifest $(IMAGE_TOOLS) \
+                                 $(ARCH_BUILD)/utils/sbin/cgroup2-guest | preflight krffs
+	$(MKIMAGE) krffs/manifests/cgroup2-test.manifest $@ 4 1024
+
+# `tests/run nix-init`: nix-init, the first program of a NixOS root, started by
+# the kernel from a root image on a data partition: the generation that the
+# record names started as process 1 with /run, /run/keys, /nix and /home
+# mounted; and, for each of no record, a record cut short, no store, a
+# generation that is not there, a bind that fails, a generation built for an
+# initrd and an interpreter that is not there, one line that names the fault,
+# then a restart, with no generation started. They are the cases of
+# tests/cases/machine.nix-init.json, each with its disk from this rule.
+$(IMAGES_DIR)/nix-init/%.disk: tests/system/nixinit_disk.sh $(NIXINIT_BIN) $(BUSYBOX_BIN) $(MKMBR)
+	@mkdir -p $(@D)
+	TMPDIR=$(CURDIR)/build/tmp sh tests/system/nixinit_disk.sh $* $(NIXINIT_BIN) $(BUSYBOX_BIN) $(MKMBR) $@
+
 # The disk of the dhcp family's `disk` case (tests/cases/machine.dhcp.json): a
 # disk of os-real, of which the case boots one private copy twice.
 $(IMAGES_DIR)/dhcp-test.disk: $(DEMO_CREDS) krffs/manifests/os-real.manifest $(MANIFEST_DEPS_os_real) \

@@ -93,6 +93,8 @@ stress-ahci|qemu|full
 default|qemu|core
 stress|qemu|full
 procfiles|qemu|full
+cgroup2|qemu|core
+nix-init|qemu,mke2fs|full||512|x86_64
 bigmem|qemu|full||8320|x86_64
 memory|qemu|core||4096
 parts|qemu,mformat,mtype|core
