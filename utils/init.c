@@ -4099,12 +4099,17 @@ static int quiet_boot;
  */
 static void quiet_messages(void)
 {
-    char level[8];
-    int fd;
+    char word[] = "rach2.loglevel=0";
+    int fd, i;
 
-    if (access("/usr/libexec/rach2-desktop", X_OK) != 0 || boot_line_has("rach2.desktop=console") ||
-        boot_line_value("rach2.loglevel", level, sizeof(level))) {
+    if (access("/usr/libexec/rach2-desktop", X_OK) != 0 || boot_line_has("rach2.desktop=console")) {
         return;
+    }
+    for (i = 0; i < 8; i++) {
+        word[sizeof(word) - 2] = (char)('0' + i);
+        if (boot_line_has(word)) {
+            return;
+        }
     }
     fd = open("/dev/null", O_WRONLY);
     if (fd < 0) {
