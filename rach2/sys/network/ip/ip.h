@@ -259,21 +259,28 @@ struct netns;
  * and a packet hook sees (net_hook.h); 0 for a socket with none and for a
  * datagram the stack makes itself. The sender sets it beside `ns`.
  *
- * Both are set only with interrupts off, and back to what they were before
+ * `tos` is the type of service of the IPv4 datagrams the sender builds,
+ * Linux's IP_TOS, which `ip_header` writes; 0 for a socket with none and
+ * for a datagram the stack makes itself.
+ *
+ * Each is set only with interrupts off, and back to what it was before
  * interrupts are on again.
  */
 struct ip_tx_context {
     const struct netns *ns;
     uint32_t mark;
+    uint8_t tos;
 };
 
 /** The running processor's context. Called with interrupts off. */
 struct ip_tx_context *ip_tx_here(void);
 
-/* The running processor's namespace and mark, as `ip_tx_context` says; each
- * is an lvalue that a sender sets and puts back. */
+/* The running processor's namespace, mark and type of service, as
+ * `ip_tx_context` says; each is an lvalue that a sender sets and puts
+ * back. */
 #define ip_ns   (ip_tx_here()->ns)
 #define ip_mark (ip_tx_here()->mark)
+#define ip_tos  (ip_tx_here()->tos)
 
 /** Drop the datagrams on the loopback backlog of the network namespace `ns`,
  * which has ended, so that none reaches a namespace made at its address

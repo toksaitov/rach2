@@ -7,6 +7,7 @@
 
 #include "../../idle_timer.h"
 #include "netlink.h"
+#include "sockfilter.h"
 #include "genetlink.h"
 #include "socket.h"
 #include "../net.h"
@@ -244,10 +245,11 @@
 #define NL_DGRAM_MAX  (32768u - 320u)
 #define NL_MSG_MAX    512u
 
-/* Policy: the bytes of notifications a socket may have queued. One that
- * would pass it is dropped and the socket's next receive fails with ENOBUFS,
- * as Linux's does when its receive buffer, 208 KiB by default, is full. An
- * answer to a request is queued whatever is there. */
+/* Policy: the bytes of notifications a socket may have queued, unless it
+ * set SO_RCVBUF, whose value then bounds them, as Linux's receive buffer,
+ * 208 KiB by default, bounds them (`nl_queue_max`). One that would pass it
+ * is dropped and the socket's next receive fails with ENOBUFS. An answer to
+ * a request is queued whatever is there. */
 #define NL_NOTIFY_QUEUE_MAX 65536u
 
 /* A user option of a router advertisement as a message: the header, the
@@ -301,6 +303,13 @@ struct netlink_state {
 };
 
 static struct netlink_state *states;
+
+/** The bytes of notifications `st` may have queued: SO_RCVBUF's value when
+ * the socket set it, else NL_NOTIFY_QUEUE_MAX. */
+static uint32_t nl_queue_max(const struct netlink_state *st)
+{
+    return (st->sock->sockflags & SOCK_F_RCVBUF) ? (uint32_t)st->sock->rcvbuf : NL_NOTIFY_QUEUE_MAX;
+}
 
 /* An answer being built: the datagram so far, the request's sequence
  * number and the socket's port id, which every message of the answer
@@ -605,12 +614,28 @@ void netlink_name(struct socket *sock, uint8_t *sa)
 
 /** Queue a copy of the `len` bytes at `data` on `st` as one datagram sent
  * to the multicast `group`, 0 for an answer, and wake a reader; 0, or
- * -ENOMEM. The caller holds net_lock. */
+ * -ENOMEM. The socket's filter (sockfilter.h) may drop the datagram, which
+ * then counts as given, or keep only its first bytes, as Linux's sk_filter
+ * judges each answer and notification. The caller holds net_lock. */
 static int enqueue_group(struct netlink_state *st, const uint8_t *data, uint32_t len,
                          uint32_t group)
 {
-    struct nl_dgram *d = kmalloc(sizeof(*d) + len);
+    struct nl_dgram *d;
 
+    if (st->sock->filter) {
+        struct sock_filter_pkt pkt;
+        uint32_t keep;
+
+        k_memset(&pkt, 0, sizeof(pkt));
+        pkt.data = data;
+        pkt.len = len;
+        keep = sock_filter_run(st->sock->filter, &pkt);
+        if (keep == 0) {
+            return 0;
+        }
+        len = keep < len ? keep : len;
+    }
+    d = kmalloc(sizeof(*d) + len);
     if (!d) {
         return -ENOMEM;
     }
@@ -651,11 +676,14 @@ int netlink_proto_reply(struct socket *sock, uint32_t portid, const uint8_t *dat
     int rc = -ENOENT;
 
     if (st && (st->protocol == NETLINK_GENERIC || proto_of(st->protocol)) && st->pid == portid) {
+        struct nl_dgram *was = st->tail;
+
         rc = len <= NL_DGRAM_MAX ? enqueue(st, data, len) : -EMSGSIZE;
-        if (!rc) {
+        if (!rc && st->tail != was) {
             uint8_t *copy = (uint8_t *)(st->tail + 1);
             unsigned at;
 
+            len = st->tail->len; /* a filter may have cut it */
             for (at = 0; at + NLMSG_HDRLEN <= len;) {
                 unsigned size = get32(copy + at);
 
@@ -698,7 +726,7 @@ int netlink_proto_multicast(int protocol, uint32_t group, const uint8_t *data, u
         for (g = st->extra_groups; g && !joined; g = g->next) {
             joined = g->id == group;
         }
-        if (joined && (st->queued > NL_NOTIFY_QUEUE_MAX || len > NL_NOTIFY_QUEUE_MAX - st->queued ||
+        if (joined && (st->queued > nl_queue_max(st) || len > nl_queue_max(st) - st->queued ||
                        enqueue_group(st, data, len, group) != 0)) {
             rc = -ENOBUFS;
             if (!st->no_enobufs) {
@@ -734,7 +762,7 @@ int netlink_proto_unicast(int protocol, uint32_t portid, const uint8_t *data, un
         if (st->protocol != protocol || !portid || st->pid != portid) {
             continue;
         }
-        if (st->queued > NL_NOTIFY_QUEUE_MAX || len > NL_NOTIFY_QUEUE_MAX - st->queued ||
+        if (st->queued > nl_queue_max(st) || len > nl_queue_max(st) - st->queued ||
             enqueue(st, data, len) != 0) {
             rc = -ENOBUFS;
             if (!st->no_enobufs) {
@@ -845,7 +873,7 @@ static void notify(uint32_t group, int del, uint8_t *msg)
         if (st->protocol != NETLINK_ROUTE || !st->seen || !(st->groups & GROUP_BIT(group))) {
             continue;
         }
-        if (st->queued > NL_NOTIFY_QUEUE_MAX || len > NL_NOTIFY_QUEUE_MAX - st->queued ||
+        if (st->queued > nl_queue_max(st) || len > nl_queue_max(st) - st->queued ||
             enqueue_group(st, msg, len, group) != 0) {
             if (!st->no_enobufs) {
                 st->sock->so_error = ENOBUFS;
@@ -3575,7 +3603,7 @@ static void diag_answer(struct nl_build *b, const uint8_t *req, uint16_t type, u
 /**
  * Pass the datagram of `len` bytes at `buf` from the uevent socket `from`
  * to `dst`'s group or port, as `netlink_send_to` says; a socket whose
- * queue would pass NL_NOTIFY_QUEUE_MAX misses it and is told ENOBUFS.
+ * queue would pass its bound (`nl_queue_max`) misses it and is told ENOBUFS.
  */
 static int32_t uevent_pass(struct netlink_state *from, const uint8_t *buf, uint32_t len,
                            const struct nl_dest *dst)
@@ -3600,7 +3628,7 @@ static int32_t uevent_pass(struct netlink_state *from, const uint8_t *buf, uint3
             continue;
         }
         found |= unicast;
-        if (st->queued > NL_NOTIFY_QUEUE_MAX || len > NL_NOTIFY_QUEUE_MAX - st->queued ||
+        if (st->queued > nl_queue_max(st) || len > nl_queue_max(st) - st->queued ||
             enqueue_group(st, buf, len, unicast ? 0 : dst->group) != 0) {
             if (!st->no_enobufs) {
                 st->sock->so_error = ENOBUFS;
@@ -3750,6 +3778,13 @@ uint32_t netlink_last_sender(struct socket *sock, int32_t cred[3])
     return st->last_portid;
 }
 
+int netlink_protocol(struct socket *sock)
+{
+    struct netlink_state *st = state_of(sock);
+
+    return st ? st->protocol : 0;
+}
+
 uint32_t netlink_last_group(struct socket *sock)
 {
     struct netlink_state *st = state_of(sock);
@@ -3772,7 +3807,7 @@ void netlink_uevent(const uint8_t *msg, uint32_t len)
             !(st->groups & GROUP_BIT(NL_UEVENT_GROUP_KERNEL))) {
             continue;
         }
-        if (st->queued > NL_NOTIFY_QUEUE_MAX || len > NL_NOTIFY_QUEUE_MAX - st->queued ||
+        if (st->queued > nl_queue_max(st) || len > nl_queue_max(st) - st->queued ||
             enqueue_group(st, msg, len, NL_UEVENT_GROUP_KERNEL) != 0) {
             if (!st->no_enobufs) {
                 st->sock->so_error = ENOBUFS;

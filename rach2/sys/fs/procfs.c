@@ -6701,21 +6701,23 @@ static int procfs_gen_netsnmp(struct procfs_text *t)
 }
 
 /**
- * Render /proc/net/netstat: of the TcpExt counters Linux keeps, the ones
- * this stack has (`net_mib`), a line of names and a line of values, in
- * Linux's order, which `nstat` reads by name: the segments of data received
- * again whole, the retransmission timeouts, the connections ended by data
- * no program will read, by a close with data unread and by the timeouts,
- * the connections that skipped TIME_WAIT for a full table of them, the
- * challenge acknowledgements and SYNs challenged, the answers to
- * unacceptable segments held back, the keepalive probes, and the probes of
- * a larger segment lost and taken.
+ * Render /proc/net/netstat: of the TcpExt counters Linux keeps, the ones this
+ * stack has (`net_mib`), a line of names and a line of values, in Linux's
+ * order, which `nstat` reads by name: the segments of data received again
+ * whole, the fast recoveries without SACK and with it and the segments they
+ * sent again, the retransmission timeouts, the connections ended by data no
+ * program will read, by a close with data unread and by the timeouts, the
+ * connections that skipped TIME_WAIT for a full table of them, the challenge
+ * acknowledgements and SYNs challenged, the answers to unacceptable segments
+ * held back, the keepalive probes, and the probes of a larger segment lost
+ * and taken.
  */
 static int procfs_gen_netnetstat(struct procfs_text *t)
 {
     const struct net_mib *m = &net_mib;
 
-    ap_str(t, "TcpExt: DelayedACKLost TCPTimeouts TCPAbortOnData TCPAbortOnClose "
+    ap_str(t, "TcpExt: DelayedACKLost TCPRenoRecovery TCPSackRecovery TCPFastRetrans "
+              "TCPTimeouts TCPAbortOnData TCPAbortOnClose "
               "TCPAbortOnTimeout TCPTimeWaitOverflow TCPChallengeACK TCPSYNChallenge "
               "TCPACKSkippedSynRecv "
               "TCPACKSkippedSeq TCPACKSkippedTimeWait TCPACKSkippedChallenge TCPKeepAlive "
@@ -6723,6 +6725,9 @@ static int procfs_gen_netnetstat(struct procfs_text *t)
               "TCPMTUPSuccess\n"
               "TcpExt:");
     ap_mib(t, m->tcp_delayed_ack_lost);
+    ap_mib(t, m->tcp_reno_recovery);
+    ap_mib(t, m->tcp_sack_recovery);
+    ap_mib(t, m->tcp_fast_retrans);
     ap_mib(t, m->tcp_timeouts);
     ap_mib(t, m->tcp_abort_on_data);
     ap_mib(t, m->tcp_abort_on_close);
