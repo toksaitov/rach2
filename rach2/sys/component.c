@@ -1,12 +1,15 @@
 /*
  * component.c: the step of the boot that starts each part of the kernel
- * that registers itself (component.h).
+ * that registers itself (component.h), after the registrations of the
+ * kernel's own files.
  */
 
 #include "component.h"
+#include "proc/ns.h"
 
 void components_start(void)
 {
+    ns_start();
     cgroup_start();
     controllers_start();
     fuse_start();

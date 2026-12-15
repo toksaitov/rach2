@@ -155,6 +155,7 @@ A file of `/proc/sys` is read and written as Linux 6.12.115's handler of it read
 | `kernel/pid_max` | `proc_dointvec_minmax` | 301 to 2000000000, `PID_MAX_MIN` to `PID_MAX_LIMIT` of proc/process.h |
 | `kernel/ns_last_pid` | `pid_ns_ctl_handler`, of `proc_dointvec_minmax` | 0 to pid_max, `EPERM` without privilege over the namespace |
 | `user/max_mnt_namespaces` | `proc_doulongvec_minmax` | 0 to INT_MAX |
+| `user/max_user_namespaces`, registered by `ns_start` | `proc_doulongvec_minmax` | 0 to INT_MAX |
 | `vm/max_map_count`, `dirty_expire_centisecs`, `dirtytime_expire_seconds` | `proc_dointvec_minmax` | 0 to INT_MAX |
 | `vm/dirty_background_ratio`, `dirty_ratio` | their handlers, of `proc_dointvec_minmax` | 0 to 100 |
 | `vm/dirty_writeback_centisecs` | its handler, of `proc_dointvec` | any int |

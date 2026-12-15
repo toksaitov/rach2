@@ -26,7 +26,9 @@
  * that nothing registered is ever seen half made.
  */
 
-/** Start each part below, in the order of this list. */
+/** Register what the kernel's own files add through the same points, the
+ * namespaces' /proc/sys files (`ns_start`, proc/ns.h), then start each part
+ * below, in the order of this list. */
 void components_start(void);
 
 /* The starts, each in its part's directory. */

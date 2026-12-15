@@ -181,7 +181,9 @@ namespace, and the maps of a user namespace have at most 340 extents.
 Mount namespaces are bounded by memory and by each user's
 .Pa /proc/sys/user/max_mnt_namespaces ,
 counted in the user namespace that owns the new one and in each above it,
-as Linux counts them.
+as Linux counts them, and user namespaces by
+.Pa /proc/sys/user/max_user_namespaces ,
+counted in the user namespace the new one is made in and in each above it.
 .Pp
 The i386 system call numbers are 310 for
 .Fn unshare
@@ -230,7 +232,10 @@ A namespace or a copy could not be allocated.
 .It Bq Er ENOSPC
 A new mount namespace would pass a user's
 .Pa /proc/sys/user/max_mnt_namespaces
-in the user namespace that would own it or in one above.
+in the user namespace that would own it or in one above, or a new user
+namespace a user's
+.Pa /proc/sys/user/max_user_namespaces
+in the user namespace it would be made in or in one above.
 .It Bq Er EPERM
 The caller is not privileged where it must be.
 .It Bq Er ESRCH

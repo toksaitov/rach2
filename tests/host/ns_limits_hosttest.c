@@ -26,7 +26,7 @@
  * namespace made while a remount is under way, without a wait; and a
  * writable remount without privilege of a private bind that another
  * remount seals read-only while it waits, refused with EPERM once the wait
- * ends.
+ * ends; and user.max_user_namespaces, counted as max_mnt_namespaces is.
  *
  * Id maps: 340 extents written in descending order, read back sorted by the
  * first id as Linux 4.15 lists a map past five extents, every id mapped both
@@ -201,6 +201,21 @@ void vfs_reap_detached(void)
 void net_ns_gone(struct netns *ns)
 {
     (void)ns;
+}
+
+/** Keep nothing: no row reads /proc/sys. */
+int sysctl_register(const struct sysctl_def *def)
+{
+    (void)def;
+    return 0;
+}
+
+/** Print nothing: the rows judge what they find, not the log. */
+void klog(int level, const char *subsystem, const char *format, ...)
+{
+    (void)level;
+    (void)subsystem;
+    (void)format;
 }
 
 struct netdev *netif_ns_lo_new(void)
@@ -542,6 +557,51 @@ static void limits(void)
     CHECK(mnt_ids.count == 1 && mnt_list == NULL, "every id but the first is free again");
 }
 
+/**
+ * user.max_user_namespaces: the first limit as Linux derives it from
+ * memory, a negative one refused, the namespace past it refused with
+ * ENOSPC, and one made in a user namespace below counted against the
+ * first's limit for the owner of the one below, as Linux's ucounts count
+ * it, though its own has room; every charge freed at the namespaces' end.
+ */
+static void user_limits(void)
+{
+    static process_t parent, kids[3], inner[2];
+    int i;
+
+    CHECK(ns_max_user(&init_userns) ==
+              (int32_t)((uint64_t)FRAMES * 4096u / (8u * NS_THREAD_SIZE) / 2u),
+          "the first user limit is half of Linux's max_threads for the memory");
+    CHECK(ns_set_max_user(&init_userns, -1) == -EINVAL, "a negative user limit is EINVAL");
+    CHECK(ns_set_max_user(&init_userns, 2) == 0, "the user limit set to 2");
+    as_user(&parent, 1000);
+    current_proc = &parent;
+    for (i = 0; i < 3; i++) {
+        as_user(&kids[i], 1000);
+    }
+    CHECK(ns_fork(&kids[0], &parent, CLONE_NEWUSER) == 0 &&
+              ns_fork(&kids[1], &parent, CLONE_NEWUSER) == 0,
+          "uid 1000 makes two user namespaces under a limit of 2");
+    CHECK(ns_fork(&kids[2], &parent, CLONE_NEWUSER) == -ENOSPC, "the third is ENOSPC");
+    ns_release(&kids[1]);
+    CHECK(kids[0].userns && kids[0].userns->max_user == NS_LIMIT_MAX,
+          "a new user namespace's user limit is INT_MAX");
+    for (i = 0; i < 2; i++) {
+        as_user(&inner[i], 1000);
+    }
+    current_proc = &kids[0];
+    CHECK(ns_fork(&inner[0], &kids[0], CLONE_NEWUSER) == 0,
+          "one made below it, the second charged to uid 1000 in the first");
+    CHECK(ns_fork(&inner[1], &kids[0], CLONE_NEWUSER) == -ENOSPC,
+          "the next is past the first's limit for uid 1000, though its own has room");
+    ns_release(&inner[0]);
+    ns_release(&inner[1]);
+    ns_release(&kids[0]);
+    ns_release(&kids[2]);
+    ns_set_max_user(&init_userns, NS_LIMIT_MAX);
+    CHECK(user_list == NULL, "every user namespace's charge is freed");
+}
+
 static process_t waiter_parent, waiter;
 
 /**
@@ -724,6 +784,7 @@ int main(void)
     boot();
     thousand();
     limits();
+    user_limits();
     remount_wait();
     remount_locked();
     maps();
