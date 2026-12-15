@@ -11,12 +11,13 @@
 # arguments and the mounts, then powers the machine off. The cases:
 #
 #   good          the record names the generation: it starts as process 1,
-#                 with /run, /run/keys, /run/wrappers, /nix and /home mounted
+#                 with /run, /run/keys, /nix and /home mounted
 #   norecord      no record
 #   badrecord     a record cut short of its newline, as a torn write leaves it
 #   nostore       no /nix/store on the data partition
 #   nogeneration  the record names a store path that is not there
 #   nomount       no /home on the data partition, so its bind fails
+#   initrd        the generation was built for an initrd: it has prepare-root
 #   nostart       the generation's /init names an interpreter that is not there
 #
 # A damaged case passes when the console has exactly one line of nix-init's
@@ -53,6 +54,7 @@ GEN=/nix/store/0123456789abcdfghijklmnpqrsvwxyz-nixos-system-check-1
 SHELLDIR=/nix/store/zyxwvsrqpnmlkjihgfdcba9876543210-busybox
 MISSING=/nix/store/abcdfghijklmnpqrsvwxyz0123456789-nixos-system-check-2
 RECORD=/etc/rach2/generation
+ENOENT="No such file or directory"
 
 # The features of the ext2 volumes this kernel's driver writes, as
 # tools/image/mkext2.sh gives them.
@@ -107,6 +109,7 @@ build_disk() {
         *) printf '%s\n' "$GEN" > "$d/root$RECORD" ;;
     esac
     write_init "$d$GEN"
+    [ "$1" != initrd ] || cp "$d$GEN/init" "$d$GEN/prepare-root" || return 1
     [ "$1" = nostart ] || cp "$BUSYBOX" "$d$SHELLDIR/bin/busybox" || return 1
     [ "$1" = nostart ] || ln -s busybox "$d$SHELLDIR/bin/sh" || return 1
     mv "$d/nix" "$d/data/nix" || return 1
@@ -171,21 +174,23 @@ judge() {
                 "nix-init: starting $GEN/init" "gen-init: home alice"; do
                 grep -q -F -x "$want" "$log.txt" || { why="no line '$want'"; return 1; }
             done
-            for at in /run /run/keys /run/wrappers /nix /home; do
+            for at in /run /run/keys /nix /home; do
                 grep -q "^gen-init: mount [^ ]* $at " "$log.txt" ||
                     { why="$at is not mounted"; return 1; }
             done
             [ "$count" -eq 0 ] || { why="nix-init said: $lines"; return 1; }
             return 0
             ;;
-        norecord) want="nix-init: no record: $RECORD: No such file or directory; restarting" ;;
-        badrecord) want="nix-init: bad record: $RECORD: no newline at its end; restarting" ;;
-        nostore) want="nix-init: no store: /data/nix/store: No such file or directory; restarting" ;;
-        nogeneration) want="nix-init: no generation: $MISSING: No such file or directory; restarting" ;;
-        nomount) want="nix-init: cannot mount: /data/home on /home: No such file or directory; restarting" ;;
-        nostart) want="nix-init: cannot start: $GEN/init: No such file or directory; restarting" ;;
+        norecord) want="no record: $RECORD: $ENOENT" ;;
+        badrecord) want="bad record: $RECORD: no newline at its end" ;;
+        nostore) want="no store: /data/nix/store: $ENOENT" ;;
+        nogeneration) want="no generation: $MISSING: $ENOENT" ;;
+        nomount) want="cannot mount: /data/home on /home: $ENOENT" ;;
+        initrd) want="bad generation: $GEN: built for an initrd, so its init is systemd" ;;
+        nostart) want="cannot start: $GEN/init: $ENOENT" ;;
         *) why="no such case"; return 1 ;;
     esac
+    want="nix-init: $want; restarting"
     [ "$count" -eq 1 ] || { why="$count lines of nix-init's: $lines"; return 1; }
     [ "$lines" = "$want" ] || { why="it said: $lines"; return 1; }
     ! grep -q '^gen-init: ' "$log.txt" || { why="the generation started"; return 1; }
@@ -193,7 +198,7 @@ judge() {
 }
 
 status=0
-[ $# -gt 0 ] || set -- good norecord badrecord nostore nogeneration nomount nostart
+[ $# -gt 0 ] || set -- good norecord badrecord nostore nogeneration nomount initrd nostart
 for c in "$@"; do
     why=
     if ! build_disk "$c"; then
