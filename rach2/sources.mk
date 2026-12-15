@@ -229,6 +229,7 @@ C_SRC_SHARED = kernel.c \
     sys/network/netconf.c \
     sys/network/netif.c \
     sys/network/route.c \
+    sys/network/rule.c \
     sys/network/net_hook.c \
     sys/network/netconsole.c \
     sys/network/core/net_core.c \

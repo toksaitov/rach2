@@ -513,19 +513,34 @@ struct netdev *netdev_route_on(uint32_t dst, int ifindex, uint32_t *via);
 /* A route as a reader of the table sees it: packets for `dst`/`mask` leave
  * by the interface of index `ifindex`, to `gw`, or straight to themselves
  * on the link when it is 0, from `src`. `kind` is NETDEV_RT_LINK for the
- * subnet an address implies, NETDEV_RT_DEFAULT for an interface's gateway
- * and NETDEV_RT_ADDED for one a program added; the two implied kinds have a
- * `metric` of 0. */
+ * subnet an address implies, NETDEV_RT_DEFAULT for an interface's gateway,
+ * NETDEV_RT_ADDED for one a program added, and NETDEV_RT_LOCAL or
+ * NETDEV_RT_BROADCAST for one of the local table; the two implied kinds
+ * have a `metric` of 0. */
 #define NETDEV_RT_LINK      0
 #define NETDEV_RT_DEFAULT   1
 #define NETDEV_RT_ADDED     2
 #define NETDEV_RT_LOCAL     3
 #define NETDEV_RT_BROADCAST 4
+
+/* A route's type, Linux's RTN_ number. A route of the last four types has
+ * no interface and no gateway, and is kept on `lo`: a lookup that takes one
+ * fails, or for a throw route goes on at the next rule (rule.h). */
+#define NETDEV_RTN_UNICAST     1
+#define NETDEV_RTN_LOCAL       2
+#define NETDEV_RTN_BROADCAST   3
+#define NETDEV_RTN_BLACKHOLE   6
+#define NETDEV_RTN_UNREACHABLE 7
+#define NETDEV_RTN_PROHIBIT    8
+#define NETDEV_RTN_THROW       9
+
 struct netdev_rt {
     uint32_t dst, mask, gw, metric, src;
     int ifindex;
     int kind;
     uint8_t proto, scope;
+    uint8_t type;     /* NETDEV_RTN_*; 0 asks for any in a deletion */
+    uint32_t table;   /* NET_TABLE_* (rule.h) or a numbered table; 0 is the main */
     uint32_t prefsrc; /* specified source, or zero for source selection */
 };
 
@@ -534,10 +549,16 @@ struct netdev *netdev_route_lookup(uint32_t dst, int ifindex, struct netdev_rt *
 
 /**
  * Select the route to `dst` for a datagram that carries the packet mark
- * `mark`, as Linux's lookup takes the flow's mark, which the rules of
- * numbered tables match; the main table, the only one, serves every mark.
- * The send path passes the socket's mark (`ip_mark`, ip.h), and
- * `netdev_route_lookup` passes 0.
+ * `mark`, through the rules (rule.h), which match the mark and choose the
+ * tables read: in each table, among the routes of interfaces that are up,
+ * and of the interface of index `ifindex` alone when it is not 0, that
+ * cover `dst`, the longest prefix, then the lowest metric, then the first
+ * found. A route of a type that has no interface matches whatever
+ * `ifindex` is. With no route, a socket bound to a card reaches `dst` on
+ * its link, as `netdev_route_on` says. The send path passes the socket's
+ * mark (`ip_mark`, ip.h), and `netdev_route_lookup` passes 0.
+ *
+ * @return the interface, or NULL when no route is taken.
  */
 struct netdev *netdev_route_lookup_mark(uint32_t dst, int ifindex, uint32_t mark,
                                         struct netdev_rt *row);
@@ -547,10 +568,14 @@ struct netdev *netdev_route_lookup_mark(uint32_t dst, int ifindex, uint32_t mark
 extern uint32_t netdev_route_lookups;
 extern uint32_t netdev_route_misses;
 
-/** Fill `*out` with route `n` of the table, from 0, and return 1; 0 past
- * the last. The routes addresses and gateways imply come first, interface
- * by interface, then the added ones. */
+/** Fill `*out` with route `n` of the main table, from 0, and return 1; 0
+ * past the last. The routes addresses and gateways imply come first,
+ * interface by interface, then the added ones. */
 int netdev_route_at(int n, struct netdev_rt *out);
+
+/** `netdev_route_at` of the routes of the tables but the main and the
+ * local, which programs alone add. */
+int netdev_route_other_at(int n, struct netdev_rt *out);
 
 /** Enumerate the local table, with each shared route listed once. */
 int netdev_local_route_at(int n, struct netdev_rt *out);
@@ -598,8 +623,10 @@ void netdev_route_flush(struct netdev *nd, int all);
 /** Remove routes whose specified source has ceased to be local. */
 void netdev_route_lost_source(uint32_t ip);
 
-/** Change a main-table route under net_lock. Delete matches the supplied
- * selectors, with scope 255 and zero protocol and metric as wildcards. */
+/** Change a route of the main or a numbered table, the main for a `table`
+ * of 0, under net_lock. A route of a type with no interface takes `lo` as
+ * `nd`. Delete matches the supplied selectors, with scope 255 and zero
+ * protocol, metric and type as wildcards. */
 int netdev_route_change(struct netdev *nd, const struct netdev_rt *r, int del, int replace);
 
 /** Whether a direct route on the device can resolve a gateway. */
