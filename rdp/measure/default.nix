@@ -21,7 +21,7 @@ pkgs.stdenv.mkDerivation {
   checkPhase = "make -C rdp/measure CC=$CC check";
   passthru.desktop = pkgs.buildEnv {
     name = "rdp-measure-desktop";
-    paths = with pkgs; [ chromium ffmpeg-headless freerdp mpv openbox socat xterm xvfb ];
+    paths = with pkgs; [ chromium ffmpeg-headless freerdp mpv openbox scrot socat xdotool xterm xvfb ];
     pathsToLink = [ "/bin" ];
     ignoreCollisions = true;
   };
