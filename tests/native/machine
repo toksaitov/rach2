@@ -26,6 +26,7 @@ pstoreprobe a panic and the reset of the TCO watchdog the kernel left unfed, wit
 pure64probe a kernel without the i386 ABI, built with IA32=0 or booted with ia32_emulation=0, which a running machine's kernel is not
 sockettest the count of the machine's UDP sockets, which no other process may change
 conntrackprobe fixed loopback ports and a clean connection table on a fresh boot
+nftprobe a fresh ruleset without a firewall manager changing it
 survivorprobe the designated init's exit and the debug shell's return
 tlsprobe set_thread_area and %gs of the i686 kernel
 ttyprobe lines and keys typed at the console, and its own window and screen

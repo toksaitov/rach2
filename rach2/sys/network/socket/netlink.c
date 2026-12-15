@@ -3998,7 +3998,14 @@ static int32_t send_in(struct socket *sock, struct netlink_state *st, const uint
         return dispatch_each(sock, st->pid, buf, len, genl_dispatch);
     }
     if (proto_of(st->protocol)) {
-        return dispatch_each(sock, st->pid, buf, len, proto_of(st->protocol)->request);
+        const struct netlink_proto *proto = proto_of(st->protocol);
+
+        if (proto->datagrams) {
+            int rc = proto->request(sock, st->pid, buf, len);
+
+            return rc ? rc : (int32_t)len;
+        }
+        return dispatch_each(sock, st->pid, buf, len, proto->request);
     }
     b = kmalloc(sizeof(*b));
     if (!b) {
