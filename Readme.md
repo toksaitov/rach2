@@ -123,6 +123,7 @@ Agents wrote nearly all of the code and reviewed it, and no person has read all 
 | [`ish/`](ish/Readme.md) | the shell of the os-simple image |
 | [`krffs/`](krffs/Readme.md) | the KRFFS host tools and image manifests |
 | [`ports/`](ports/doom/Readme.md) | the Doom port |
+| [`nix/`](nix/Readme.md) | the NixOS definition of the installed system, and its reference on Linux |
 | [`vendor/`](man/programs.md#the-vendored-projects) | third-party projects and the GNU system |
 | [`tests/`](tests/Readme.md) | probes, host tests, system suites, fuzz harnesses |
 | [`bed/`](bed/Readme.md) | the testbed's programs: the vtest relay and its Debian guest |
