@@ -2723,6 +2723,10 @@ neither passes its write to its parent nor takes the parent's.
 The text of
 .Pa /proc/mounts ,
 the reader's mounts, whatever process the file is of.
+.It Pa /proc/PID/cgroup
+The unified cgroup membership as
+.Xr cgroup2 5
+describes.
 .It Pa /proc/PID/mountinfo
 A line for each mount of
 .Pa /proc/mounts ,
