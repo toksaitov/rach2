@@ -15,6 +15,7 @@ void components_start(void)
     mem_start();
     cgroup_start();
     controllers_start();
+    device_bpf_start();
     cgroup2_mount_boot();
     fuse_start();
     virtiofs_start();
