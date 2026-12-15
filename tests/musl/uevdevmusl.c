@@ -418,12 +418,15 @@ static int loop_attach(int sock, int *n, int *dev, int *back)
  * the watch `wd`, waiting for it. */
 static int closed_write(int in, int wd)
 {
-    char buf[sizeof(struct inotify_event) + 32]
-        __attribute__((aligned(__alignof__(struct inotify_event))));
-    const struct inotify_event *ev = (const struct inotify_event *)buf;
+    char buf[sizeof(struct inotify_event) + 32];
+    struct inotify_event ev;
+    ssize_t n = read(in, buf, sizeof(buf));
 
-    return read(in, buf, sizeof(buf)) >= (ssize_t)sizeof(*ev) && ev->wd == wd &&
-           ev->mask == IN_CLOSE_WRITE;
+    if (n < (ssize_t)sizeof(ev)) {
+        return 0;
+    }
+    memcpy(&ev, buf, sizeof(ev));
+    return ev.wd == wd && ev.mask == IN_CLOSE_WRITE;
 }
 
 /**
@@ -602,8 +605,9 @@ int main(int argc, char **argv, char **envp)
         report_plan(assertion_id[i]);
     }
     sock = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_KOBJECT_UEVENT);
-    memset(&sa, 0, sizeof(sa));
     sa.nl_family = AF_NETLINK;
+    sa.nl_pad = 0;
+    sa.nl_pid = 0;
     sa.nl_groups = 1;
     if (sock < 0 || bind(sock, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
         reported = 2;
