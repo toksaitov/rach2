@@ -619,7 +619,7 @@ static long prog_attach(const uint8_t *a)
     struct devbpf_prog *prog, *old = NULL;
     struct devbpf_link *l;
     struct devbpf_group *s;
-    struct cgroup *group;
+    struct cgroup *group = NULL;
     int rc;
 
     if (!tail_zero(a, 32)) {
