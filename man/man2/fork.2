@@ -228,9 +228,10 @@ A failed store is ignored, as on Linux.
 .Dv CLONE_NEWPID ,
 .Dv CLONE_NEWNS ,
 .Dv CLONE_NEWNET ,
-.Dv CLONE_NEWUTS
-and
+.Dv CLONE_NEWUTS ,
 .Dv CLONE_NEWIPC
+and
+.Dv CLONE_NEWCGROUP
 give the child new namespaces of those kinds, as
 .Xr unshare 2
 describes; a child made in a new PID namespace is its init, pid 1 there,
