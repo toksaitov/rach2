@@ -72,7 +72,7 @@ static int fail(const char *what)
 static int next_is(int in, int wd, uint32_t mask, const char *name)
 {
     char buf[sizeof(struct inotify_event) + 64]
-        __attribute__((aligned(__alignof__(struct inotify_event))));
+        __attribute__((aligned(__alignof__(struct inotify_event)))) = {0};
     const struct inotify_event *ev = (const struct inotify_event *)buf;
     ssize_t n = read(in, buf, sizeof(struct inotify_event) + (name ? 16 : 0));
 

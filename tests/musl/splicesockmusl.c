@@ -320,7 +320,7 @@ static int refusals(void)
 
     if (write(stream_fd[0], "x", 1) != 1 ||
         !refused(splice(stream_fd[1], &at, pipe_fd[1], NULL, 1, 0), EINVAL) ||
-        !refused(splice(stream_fd[1], (off_t *)8, pipe_fd[1], NULL, 1, 0), EFAULT) ||
+        !refused(splice(stream_fd[1], (off_t *)(uintptr_t)8, pipe_fd[1], NULL, 1, 0), EFAULT) ||
         !refused(splice(stream_fd[1], NULL, message_fd[0], NULL, 1, 0), EINVAL) ||
         !reads(stream_fd[1], "x", 1)) {
         return fail("the refusals");
