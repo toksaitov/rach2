@@ -623,15 +623,16 @@ static int32_t setgroups_write(struct userns *ns, const char *text, uint32_t len
     return -EINVAL;
 }
 
-/** Whether `writer`, which is not privileged in the parent of `ns`, may
- * write the `n` extents of `map` to the map `which` of `ns`: one id, its
- * own effective one, and a group only after setgroups was denied. */
+/** Whether `writer`, which lacks CAP_SETUID or CAP_SETGID in the parent of
+ * `ns`, may write the `n` extents of `map` to the map `which` of `ns`: one
+ * id, its own effective one, as the owner of `ns`, and a group only after
+ * setgroups was denied. */
 static int map_unprivileged_ok(const struct userns *ns, int which, const struct ns_extent *map,
                                int n, const process_t *writer)
 {
     int64_t k;
 
-    if (n != 1 || map[0].count != 1) {
+    if (n != 1 || map[0].count != 1 || ns->owner_uid != writer->euid) {
         return 0;
     }
     if (which == NS_MAP_GID) {
@@ -668,7 +669,7 @@ int32_t ns_map_write(struct userns *ns, int which, const char *text, uint32_t le
     }
     n = parse_map(text, len, map);
     rc = n < 0 ? n : 0;
-    if (rc == 0 && !ns_privileged(writer, ns->parent) &&
+    if (rc == 0 && !ns_capable(writer, ns->parent, which == NS_MAP_GID ? CAP_SETGID : CAP_SETUID) &&
         !map_unprivileged_ok(ns, which, map, n, writer)) {
         rc = -EPERM;
     }

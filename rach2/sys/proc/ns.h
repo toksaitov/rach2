@@ -261,15 +261,15 @@ int ns_ids_mapped(const struct userns *ns, uint32_t uid, uint32_t gid);
 int ns_map_text(const struct userns *ns, int which, const process_t *reader, char *out, int cap);
 
 /**
- * A write by `writer` of the `len` bytes of `text` to the file `which` of
- * `ns`, as Linux takes it: a map is written once, by a process in `ns` or
- * its parent privileged in `ns`, and maps ids its parent maps; a writer not
- * privileged in the parent maps one id, its own effective id, and for the
- * groups only after setgroups was denied. setgroups takes "deny", or
- * "allow" when it was not denied, before the group map is written, from a
- * writer privileged in `ns`. The first namespace's files are not written.
- * The length, or -EPERM, -ENOMEM, or -EINVAL, for more than NS_EXTENTS
- * lines among others.
+ * A write by `writer` of the `len` bytes of `text` to the file `which` of `ns`,
+ * as Linux takes it: a map is written once, by a process in `ns` or its parent
+ * holding CAP_SYS_ADMIN in `ns`, and maps ids its parent maps; a writer without
+ * CAP_SETUID in the parent, for the user map, or CAP_SETGID, for the group map,
+ * maps one id, its own effective id, when it is the owner of `ns`, and for the
+ * groups only after setgroups was denied. setgroups takes "deny", or "allow"
+ * when it was not denied, before the group map is written, from a writer
+ * privileged in `ns`. The first namespace's files are not written. The length,
+ * or -EPERM, -ENOMEM, or -EINVAL, for more than NS_EXTENTS lines among others.
  */
 int32_t ns_map_write(struct userns *ns, int which, const char *text, uint32_t len,
                      const process_t *writer);

@@ -119,12 +119,12 @@ static void kd_init(void)
 
 /** Whether the caller may set the keyboard's mode and LEDs: a process whose
  * controlling terminal is the console (`tty_is_ctty`), the screen's owner,
- * or a privileged one. */
+ * or one holding CAP_SYS_TTY_CONFIG, as Linux's vt_ioctl asks. */
 static int kd_may_set(void)
 {
     process_t *p = current_proc;
 
-    if (proc_privileged(p)) {
+    if (proc_capable(p, CAP_SYS_TTY_CONFIG)) {
         return 1;
     }
     if (tty_is_ctty(&console_tty, p)) {
@@ -134,10 +134,11 @@ static int kd_may_set(void)
 }
 
 /** Whether the caller may change the keymap, the strings, the accents and
- * the repeat, which are the whole system's: a privileged process alone. */
+ * the repeat, which are the whole system's: a process holding
+ * CAP_SYS_TTY_CONFIG alone. */
 static int kd_may_configure(void)
 {
-    return proc_privileged(current_proc);
+    return proc_capable(current_proc, CAP_SYS_TTY_CONFIG);
 }
 
 /** The LEDs lit: KDSETLED's, or the lock flags while they follow those. */

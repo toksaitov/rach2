@@ -380,7 +380,7 @@ long sys_mbind(isr_params_t *params)
     if (flags & ~MPOL_MF_VALID) {
         return -EINVAL;
     }
-    if ((flags & MPOL_MF_MOVE_ALL) && !proc_privileged(current_proc)) {
+    if ((flags & MPOL_MF_MOVE_ALL) && !proc_capable(current_proc, CAP_SYS_NICE)) {
         return -EPERM;
     }
     if ((start & (PAGE_SIZE - 1u)) != 0 || end < start) {
@@ -648,19 +648,20 @@ long sys_get_mempolicy(isr_params_t *params)
 /**
  * Whether the caller may inspect `t`, as Linux's ptrace_may_access with
  * PTRACE_MODE_READ_REALCREDS, which migrate_pages and move_pages ask of
- * another process: its own thread group, a privileged caller, or a caller
- * whose real user and group IDs are each of `t`'s three, with `t` dumpable
- * and not privileged.
+ * another process: its own thread group, a caller holding CAP_SYS_PTRACE,
+ * or a caller whose real user and group IDs are each of `t`'s three, with
+ * `t` dumpable and permitted no capability the caller's permitted set lacks
+ * (`proc_caps_cover`).
  */
 static int may_inspect(const process_t *t)
 {
-    if (t->tg == current_proc->tg || proc_privileged(current_proc)) {
+    if (t->tg == current_proc->tg || proc_capable(current_proc, CAP_SYS_PTRACE)) {
         return 1;
     }
     return current_proc->ruid == t->ruid && current_proc->ruid == t->euid &&
            current_proc->ruid == t->suid && current_proc->rgid == t->rgid &&
            current_proc->rgid == t->egid && current_proc->rgid == t->sgid &&
-           (!t->mm || t->mm->dumpable) && !proc_privileged(t);
+           (!t->mm || t->mm->dumpable) && proc_caps_cover(current_proc, t, 0);
 }
 
 /**
@@ -700,7 +701,7 @@ long sys_migrate_pages(isr_params_t *params)
     for (i = 1; i < VM_NODES_WORDS; i++) {
         other |= new[i] != 0;
     }
-    if (other && !proc_privileged(current_proc)) {
+    if (other && !proc_capable(current_proc, CAP_SYS_NICE)) {
         return -EPERM;
     }
     return (new[0] & 1ul) && t->mm ? 0 : -EINVAL;
@@ -847,7 +848,7 @@ long sys_move_pages(isr_params_t *params)
     if (flags & ~(MPOL_MF_MOVE | MPOL_MF_MOVE_ALL)) {
         return -EINVAL;
     }
-    if ((flags & MPOL_MF_MOVE_ALL) && !proc_privileged(current_proc)) {
+    if ((flags & MPOL_MF_MOVE_ALL) && !proc_capable(current_proc, CAP_SYS_NICE)) {
         return -EPERM;
     }
     if (pid != 0) {

@@ -120,8 +120,8 @@ static int sysv_in_group(uint32_t gid)
 /**
  * Whether the caller may use `p` as the low nine bits of `flag` ask, Linux's
  * ipcperms: the owner's or the creator's bits for either user, else the
- * group's for either group, else the others'; a privileged caller may
- * always.
+ * group's for either group, else the others'; a caller holding
+ * CAP_IPC_OWNER may always.
  */
 static int sysv_may(const struct sysv_perm *p, uint32_t flag)
 {
@@ -133,7 +133,7 @@ static int sysv_may(const struct sysv_perm *p, uint32_t flag)
     } else if (sysv_in_group(p->gid) || sysv_in_group(p->cgid)) {
         bits >>= 3;
     }
-    return (want & ~bits & 7u) == 0 || proc_privileged(current_proc);
+    return (want & ~bits & 7u) == 0 || proc_capable(current_proc, CAP_IPC_OWNER);
 }
 
 /** Whether the caller owns or made `p`, or is privileged: who may set and
@@ -1885,7 +1885,7 @@ static int32_t msg_info_out(int cmd, void __user *buf)
 
 /** IPC_SET and IPC_RMID on `q`, for its owner or its maker: the owner,
  * group, bits and byte limit from the record at `buf`, of the layout `rec`,
- * a limit past MSGMNB needing a privileged caller, or the queue's removal,
+ * a limit past MSGMNB needing CAP_SYS_RESOURCE, or the queue's removal,
  * which wakes every waiter with EIDRM. */
 static int32_t msg_ctl_owner(struct msg_queue *q, int cmd, void __user *buf, int rec)
 {
@@ -1896,7 +1896,7 @@ static int32_t msg_ctl_owner(struct msg_queue *q, int cmd, void __user *buf, int
         return -EFAULT;
     }
     if (!sysv_owner(&q->perm) ||
-        (cmd == IPC_SET && qbytes > MSGMNB && !proc_privileged(current_proc))) {
+        (cmd == IPC_SET && qbytes > MSGMNB && !proc_capable(current_proc, CAP_SYS_RESOURCE))) {
         return -EPERM;
     }
     if (cmd == IPC_SET) {

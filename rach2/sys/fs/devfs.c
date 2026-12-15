@@ -1240,13 +1240,13 @@ static const struct file_ops loopctl_ops = {dev_eof_read, loopctl_write, dev_pol
 /**
  * Read /dev/mem into `to`, or with `from` not NULL write it from `from`, at
  * the description's `raw_offset`, which moves past what was moved. /dev/mem
- * is the physical address space as a raw device of 4 GiB, which a
- * privileged caller reads and writes as Linux's with STRICT_DEVMEM:
+ * is the physical address space as a raw device of 4 GiB, which a caller
+ * holding CAP_SYS_RAWIO reads and writes as Linux's with STRICT_DEVMEM:
  * firmware's frames, a device's and those past the top of memory are the
  * caller's (`paging_frame_is_device`), and so is the first megabyte, which
  * the kernel loaded above it leaves to firmware. A transfer stops at 4 GiB
  * and at another frame of RAM, which the allocator owns. Returns the bytes
- * moved, -EPERM for a caller that is not privileged or a first frame of the
+ * moved, -EPERM for a caller without CAP_SYS_RAWIO or a first frame of the
  * allocator's, or -EFAULT or -ENOMEM when nothing was moved.
  *
  * The bytes pass through a buffer on the stack, so the temporary mapping is
@@ -1259,7 +1259,7 @@ static int32_t dev_mem_rw(fd_entry_t *e, char __user *to, const char __user *fro
     uint32_t done = 0;
     int write = from != NULL;
 
-    if (!proc_privileged(current_proc)) {
+    if (!proc_capable(current_proc, CAP_SYS_RAWIO)) {
         return -EPERM;
     }
     while (done < count && off + done < DEVMEM_SIZE) {
@@ -1329,10 +1329,10 @@ static const struct vm_device_ops dev_mem_vm_ops = {dev_mem_page, dev_mem_put, N
 
 /**
  * mmap of /dev/mem: a shared mapping of the frames from the page offset,
- * uncached, for a privileged caller, of the frames `dev_mem_rw` reaches,
- * all of them below 4 GiB. Its pages are mapped as they are touched. EINVAL
- * for a private mapping, EPERM for another caller or another frame, ENOMEM
- * with no memory for the region's record.
+ * uncached, for a caller holding CAP_SYS_RAWIO, of the frames `dev_mem_rw`
+ * reaches, all of them below 4 GiB. Its pages are mapped as they are touched.
+ * EINVAL for a private mapping, EPERM for another caller or another frame,
+ * ENOMEM with no memory for the region's record.
  */
 static int32_t dev_mem_mmap(fd_entry_t *e, struct vma *vma)
 {
@@ -1343,7 +1343,7 @@ static int32_t dev_mem_mmap(fd_entry_t *e, struct vma *vma)
     if (vma->type != VM_SHARED) {
         return -EINVAL;
     }
-    if (!proc_privileged(current_proc) || pages > DEVMEM_SIZE / PAGE_SIZE ||
+    if (!proc_capable(current_proc, CAP_SYS_RAWIO) || pages > DEVMEM_SIZE / PAGE_SIZE ||
         vma->pgoff > DEVMEM_SIZE / PAGE_SIZE - pages) {
         return -EPERM;
     }
@@ -1931,7 +1931,7 @@ static int32_t dev_rtc_alarm(uint32_t request, uintptr_t arg)
 
 /** The ioctls of /dev/rtc0 named before its request numbers; -ENOTTY for
  * another. RTC_RD_TIME is -EIO when the clock cannot be read, and
- * RTC_SET_TIME -EACCES for a caller that is not privileged and -EINVAL for a
+ * RTC_SET_TIME -EACCES for a caller without CAP_SYS_TIME and -EINVAL for a
  * month out of range, a year outside 2000 to 2099 or a time the clock
  * refuses. */
 static int32_t dev_rtc_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
@@ -1955,7 +1955,7 @@ static int32_t dev_rtc_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
         return dev_rtc_alarm(request, arg);
     }
     if (request == RTC_SET_TIME) {
-        if (!proc_privileged(current_proc)) {
+        if (!proc_capable(current_proc, CAP_SYS_TIME)) {
             return -EACCES;
         }
         if (copy_from_user(tm, (const void __user *)arg, sizeof(tm)) != 0) {

@@ -1006,14 +1006,14 @@ uint32_t procfs_owner_mode(int procfile)
  * `procfile` of process `pid`, whose mode lets only its owner open it
  * (`procfs_owner_mode`), as Linux's generic_permission judges it: a caller
  * whose file-system user ID owns it (`procfs_oom_owner`), for an access its
- * mode gives the owner, or one with privilege over files, which stands for
- * CAP_DAC_OVERRIDE. 1 for a file of any other mode.
+ * mode gives the owner, or one holding CAP_DAC_OVERRIDE. 1 for a file of
+ * any other mode.
  */
 static int procfs_owner_may_open(int pid, int procfile, int flags)
 {
     uint32_t mode = procfs_owner_mode(procfile), uid, gid, want;
 
-    if (mode == 0 || proc_fs_privileged(current_proc)) {
+    if (mode == 0 || proc_capable(current_proc, CAP_DAC_OVERRIDE)) {
         return 1;
     }
     if (procfs_oom_owner(pid, &uid, &gid) != 0) {
@@ -10525,7 +10525,7 @@ static int procfs_open_idmap(const struct vpath *vp, int file, int pid, int flag
         return -ENOENT;
     }
     if ((file == SYNTH_PROC_COMM || file == SYNTH_PROC_SCHED || file == SYNTH_PROC_AUTOGROUP) &&
-        !proc_fs_privileged(current_proc) && proc_fsuid(current_proc) != uid) {
+        !proc_capable(current_proc, CAP_DAC_OVERRIDE) && proc_fsuid(current_proc) != uid) {
         return -EACCES;
     }
     f = kzalloc(sizeof(*f));
@@ -10584,7 +10584,8 @@ static int procfs_open_oom(const struct vpath *vp, int pid, int flags)
     if (procfs_oom_owner(pid, &uid, &gid) != 0) {
         return -ENOENT;
     }
-    if (acc != 0 && !proc_fs_privileged(current_proc) && proc_fsuid(current_proc) != uid) {
+    if (acc != 0 && !proc_capable(current_proc, CAP_DAC_OVERRIDE) &&
+        proc_fsuid(current_proc) != uid) {
         return -EACCES;
     }
     f = kzalloc(sizeof(*f));

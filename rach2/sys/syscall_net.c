@@ -678,7 +678,7 @@ static int32_t socket_kind(int domain, int *type, int protocol, int *echo)
         if (*type == SOCK_RAW) {
             if (protocol != IPPROTO_ICMPV6 && protocol != IPPROTO_RAW)
                 return -EPROTONOSUPPORT;
-            if (!current_proc || !proc_privileged(current_proc))
+            if (!current_proc || !proc_capable(current_proc, CAP_NET_RAW))
                 return -EPERM;
         } else if (*type == SOCK_STREAM || *type == SOCK_DGRAM) {
             if (!ip_protocol_ok(*type, protocol))
@@ -698,7 +698,7 @@ static int32_t socket_kind(int domain, int *type, int protocol, int *echo)
         if (protocol != IPPROTO_RAW && protocol != IPPROTO_ICMP) {
             return -EPROTONOSUPPORT;
         }
-        if (!current_proc || !proc_privileged(current_proc)) {
+        if (!current_proc || !proc_capable(current_proc, CAP_NET_RAW)) {
             return -EPERM;
         }
     } else if (*type != SOCK_DGRAM && *type != SOCK_STREAM) {
@@ -707,7 +707,7 @@ static int32_t socket_kind(int domain, int *type, int protocol, int *echo)
         return -EPROTONOSUPPORT;
     }
     if (domain == AF_PACKET) {
-        if (!current_proc || !proc_privileged(current_proc)) {
+        if (!current_proc || !proc_capable(current_proc, CAP_NET_RAW)) {
             return -EPERM;
         }
         if (*type != SOCK_DGRAM) {
@@ -860,7 +860,7 @@ static int32_t bind_inet(struct socket *sock, net_addr_t ip, uint16_t port)
     }
 
     if (port != 0 && port < NET_PORT_UNPRIVILEGED &&
-        (!current_proc || !proc_privileged(current_proc))) {
+        (!current_proc || !proc_capable(current_proc, CAP_NET_BIND_SERVICE))) {
         return -EACCES;
     }
 
@@ -1205,7 +1205,7 @@ static int32_t netlink_dest(uintptr_t sa_ptr, int addrlen, struct nl_dest *dst)
     uint32_t groups;
 
     k_memset(dst, 0, sizeof(*dst));
-    dst->privileged = proc_privileged(current_proc);
+    dst->privileged = proc_capable(current_proc, CAP_NET_ADMIN);
     dst->cred[0] = (int32_t)current_proc->tgid;
     dst->cred[1] = (int32_t)current_proc->ruid;
     dst->cred[2] = (int32_t)current_proc->rgid;
@@ -2858,7 +2858,7 @@ static int32_t bind_device_set(struct socket *sock, uintptr_t optval_ptr, int op
         }
     }
     if (sock->bound_device && (nd ? nd->index : 0) != sock->bound_device &&
-        (!current_proc || !proc_privileged(current_proc))) {
+        (!current_proc || !proc_capable(current_proc, CAP_NET_RAW))) {
         return -EPERM;
     }
     flags = net_lock();
