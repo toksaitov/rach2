@@ -1243,6 +1243,18 @@ utils: $(LIBC_STAMP)
 ports/doom: $(LIBC_STAMP)
 tools/etude/guest: $(LIBC_STAMP)
 
+# nix-init, the first program of a NixOS root (utils/nix-init/Readme.md), is
+# for x86-64 alone, so it is no part of BASE_DIRS, which build for either
+# architecture: `make ARCH=x86_64 nix-init`. Its sub-make refuses any other
+# ARCH, before which nothing of that architecture is built for it.
+.PHONY: nix-init
+ifeq ($(ARCH),x86_64)
+nix-init: $(LIBC_STAMP) $(MUSL_OUTPUTS)
+endif
+nix-init: | preflight
+	@echo "nix-init: building"
+	@$(MAKE) --no-print-directory -C utils/nix-init
+
 # --- The RAM-disk images. Each is a file target staged from its manifest
 #     with mkimage.sh (dd, mkfs.krffs and stageimage.krffs) into
 #     build/images/. The stager writes every host input it read into a .d
@@ -2041,7 +2053,7 @@ check-sources:
 # builds, and the vendored builds: vendor/musl/install, the extracted trees
 # and the staged binaries under build/vendor. distclean removes those.
 clean:
-	@for dir in $(BASE_DIRS) $(FULL_DIRS); do $(MAKE) -C $$dir clean; done
+	@for dir in $(BASE_DIRS) $(FULL_DIRS) utils/nix-init; do $(MAKE) -C $$dir clean; done
 	rm -rf $(IMAGES_DIR) $(ARCH_BUILD)/iso
 
 # distclean: clean, and every build of the vendored projects: the stamps,
