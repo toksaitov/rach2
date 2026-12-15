@@ -10,10 +10,10 @@
  * shrinkers drivers registered, until the free count is above the high
  * mark or nothing is left to give. It runs before
  * the allocation that needed the room: in fork, exec, mmap and brk, and
- * before a user page is backed for a fault or a copy. A fault enters with
- * interrupts off and outside any call, so reclaim there takes clean frames
- * only. The allocators themselves never sleep, and an allocation that finds
- * nothing after reclaim is refused by name.
+ * before a user page is backed for a fault or a copy. After a refused user
+ * fault has dropped its address-space locks, `mem_oom_fault` reclaims clean
+ * frames and chooses a victim if the caller's usable pools are still empty.
+ * The allocators themselves never sleep.
  *
  * A reserve, a thirty-second of managed memory, is kept for the kernel's
  * own completion and writeback and for an administrator: a frame taken on
@@ -30,6 +30,27 @@
 
 #include "../lib/kdef.h"
 #include "../lib/kint.h"
+
+#define OOM_SCORE_ADJ_MIN (-1000)
+#define OOM_SCORE_ADJ_MAX 1000
+
+struct process;
+
+struct mem_pressure_counts {
+    size_t charged;     /* managed frames currently in use */
+    uint64_t reclaimed; /* frames returned by direct reclaim since boot */
+    uint64_t oom_kills; /* address spaces selected since boot */
+};
+
+/** Read the system-wide pressure counters. The caller holds the big lock. */
+void mem_pressure_counts(struct mem_pressure_counts *counts);
+
+/** The Linux 6.12 /proc/PID/oom_score of `p`. The big lock is held. */
+unsigned long mem_oom_score(const struct process *p);
+
+/** Handle a refused user fault, with the big lock held and no other lock.
+ * The instruction can retry after reclaim or while a victim exits. */
+void mem_oom_fault(void);
 
 /** Frames the caches together aim to hold at most while memory is short, a
  * quarter of what the frame allocator manages; the buffer cache and the
