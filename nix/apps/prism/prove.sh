@@ -21,15 +21,19 @@ case ${1:-demo} in
         prismlauncher --dir "$work" &
         launcher=$!
         printf '%s\n' 'Finish Quick Setup with the account list empty and accept the temporary-folder notice.' \
-            'Add a vanilla 26.1.2 instance and select the Temurin 25 java executable.' \
-            'Launch with no account, choose the demo and enter a player name.' \
+            'Add a vanilla 26.1.2 instance. In Edit, Settings, Java, select the Temurin 25 executable.' \
+            'Choose Launch Demo beside Launch. Decline the offer to add an account and enter a player name.' \
             'Enter the world, move, change a block, and save and quit.' \
-            'Launch the same instance in demo mode with the same name and verify the block.' \
+            'Reopen the demo world with the same name, verify the block, then save and quit again.' \
             'Close Minecraft, then close Prism Launcher.'
         wait "$launcher"
         launcher=
         test -n "$(find "$work/instances" -name level.dat -type f -size +0c -print -quit)"
-        printf 'prism-proof: found the saved demo world\n'
+        stats=$(find "$work/instances" -path '*/saves/Demo_World/players/stats/*.json' -type f -print -quit)
+        grep -Eq '"minecraft:walk_one_cm":[[:space:]]*[1-9]' "$stats"
+        grep -q '"minecraft:mined"' "$stats"
+        grep -Eq '"minecraft:leave_game":[[:space:]]*([2-9]|[1-9][0-9]+)[[:space:],}]' "$stats"
+        printf 'prism-proof: moved, mined and saved the demo world twice\n'
         ;;
     appimage)
         export TMPDIR=$work
@@ -40,14 +44,16 @@ case ${1:-demo} in
             kill -0 "$launcher" 2>/dev/null || exit 1
             sleep 1
         done
-        mountpoint -q "$mount"
-        test -x "$mount/AppRun"
+        case $(findmnt -n -o FSTYPE --mountpoint "$mount") in
+            fuse.*) test -x "$mount/AppRun" ;;
+            *) exit 1 ;;
+        esac
         kill "$launcher"
         wait "$launcher" || :
         launcher=
         ! mountpoint -q "$mount"
-        prism-appimage --dir "$work/data"
-        printf 'prism-proof: mounted, unmounted and started the appimage\n'
+        prism-appimage --version
+        printf 'prism-proof: mounted, unmounted and ran the appimage\n'
         ;;
     *) printf 'usage: %s [demo|appimage]\n' "$0" >&2; exit 2 ;;
 esac
