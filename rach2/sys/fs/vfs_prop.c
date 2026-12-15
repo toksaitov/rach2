@@ -365,8 +365,8 @@ static int tree_copy(struct spread *sp, struct vfs_mount *src, struct vfs_mount 
 {
     const struct mntns *ns = mntns_of_id((uint32_t)vfs_mount_ns_id(r));
     struct vfs_mount *s, *n, *top = NULL, *end = NULL;
-    const char *path;
-    void *covered;
+    const char *path = NULL;
+    void *covered = NULL;
     int rc = ns->detached ? 0 : spot_on(&sp->at, r, &covered, &path);
 
     *made = NULL;
