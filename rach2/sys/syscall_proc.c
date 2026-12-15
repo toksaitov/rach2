@@ -793,8 +793,14 @@ static void exec_file_close(struct exec_file *f)
     }
 }
 
-/* The most of a script's first line that execve reads to parse it. */
-#define EXEC_SHEBANG_MAX 128
+/* The most of a script's first line that execve reads to parse it, `#!`
+ * included: Linux's BINPRM_BUF_SIZE. */
+#define EXEC_SHEBANG_MAX 256
+
+/* The most scripts an exec passes through to reach a program, each the
+ * interpreter of the one before; one more is -ELOOP, as Linux's
+ * `exec_binprm` allows. */
+#define EXEC_SCRIPT_LEVELS 5
 
 /* execveat(2)'s flags, as <fcntl.h> numbers them. */
 #define EXEC_AT_FDCWD            (-100)
@@ -873,9 +879,9 @@ struct exec_state {
     /* `path` in a path page that keeps the directory a relative path starts
      * at (`path_buf_set_dir`), for the program's walk; NULL once walked. */
     char *walk;
-    /* The base name of a `#!` script, which names the new image's comm in
-     * place of its interpreter's, as Linux names it by bprm->filename; empty
-     * for a program run directly. */
+    /* The base name of the first `#!` script, which names the new image's
+     * comm in place of its interpreters', as Linux names it by
+     * bprm->filename; empty for a program run directly. */
     char script[16];
     char shebang_line[EXEC_SHEBANG_MAX + 1];
 };
@@ -911,12 +917,16 @@ static void exec_release(void)
 }
 
 /** Keep the base name of the script at `s->path` in `s->script`, which
- * names the new image's comm in place of its interpreter's. */
+ * names the new image's comm in place of its interpreter's, unless an
+ * earlier script of the exec named it. */
 static void exec_keep_script(struct exec_state *s)
 {
     const char *base = s->path;
     const char *p;
 
+    if (s->script[0]) {
+        return;
+    }
     for (p = s->path; *p; p++) {
         if (*p == '/') {
             base = p + 1;
@@ -925,26 +935,90 @@ static void exec_keep_script(struct exec_state *s)
     k_strncpy(s->script, base, sizeof(s->script) - 1);
 }
 
+/** Whether `c` is a blank of a `#!` line, a space or a tab. */
+static int shebang_blank(char c)
+{
+    return c == ' ' || c == '\t';
+}
+
+/** The first byte from `p` to `last`, inclusive, that is not a blank, or
+ * NULL; Linux's `next_non_spacetab`. */
+static char *shebang_word(char *p, const char *last)
+{
+    for (; p <= last; p++) {
+        if (!shebang_blank(*p)) {
+            return p;
+        }
+    }
+    return NULL;
+}
+
+/** The first blank or NUL from `p` to `last`, inclusive, or NULL; Linux's
+ * `next_terminator`. */
+static char *shebang_gap(char *p, const char *last)
+{
+    for (; p <= last; p++) {
+        if (shebang_blank(*p) || *p == '\0') {
+            return p;
+        }
+    }
+    return NULL;
+}
+
+/**
+ * Find the end of the `#!` line in `b`, EXEC_SHEBANG_MAX bytes read from a
+ * script and padded with NULs, as Linux's `load_script` does: the first
+ * newline before any NUL, or else the buffer's last byte when a blank or
+ * NUL follows the interpreter's name there, so that the argument may be
+ * cut short and the name never is. The end is moved back over blanks.
+ * NULL when no end is found.
+ */
+static char *shebang_end(char *b)
+{
+    char *last = b + EXEC_SHEBANG_MAX - 1;
+    char *end = NULL;
+    int i;
+
+    for (i = 0; i < EXEC_SHEBANG_MAX && b[i]; i++) {
+        if (b[i] == '\n') {
+            end = b + i;
+            break;
+        }
+    }
+    if (end == NULL) {
+        end = shebang_word(b + 2, last);
+        if (end == NULL || shebang_gap(end, last) == NULL) {
+            return NULL;
+        }
+        end = last;
+    }
+    while (shebang_blank(end[-1])) {
+        end--;
+    }
+    return end;
+}
+
 /**
  * Rewrite an exec of a script into an exec of its interpreter.
  *
  * A file whose first two bytes are `#!` names the program that runs it. As
- * on Linux, the rest of that line is the interpreter, named here by an
- * absolute path, and at most one argument, which is all that follows the
- * name less the blanks around it; the program then runs as
- * `interpreter [argument] script original-arguments...`, so that a program
- * such as a DHCP client can exec a script directly. A first line that fills
- * the buffer without ending is -ENOEXEC and is not cut short, since a
- * truncated interpreter name may name a different program that exists.
- * `exec_script` follows one level only.
+ * on Linux, the first EXEC_SHEBANG_MAX bytes hold that line (`shebang_end`):
+ * the interpreter is its first word, and its one argument is the rest less
+ * the blanks around it, blanks within it kept, up to a NUL; the program
+ * then runs as `interpreter [argument] script original-arguments...`, so
+ * that a program such as a DHCP client can exec a script directly. A line
+ * with no end inside the buffer before or within the interpreter's name is
+ * -ENOEXEC, since a truncated name may name a different program that
+ * exists; an argument is cut at the buffer's end, as the interpreter can
+ * read the line again itself. The interpreter is named by an absolute path.
  *
  * The arguments on the new stack are rewritten as Linux's `load_script`
  * rewrites them: argv[0] is taken away, and the script's path, the argument
  * and the interpreter are put below the rest, under the limits the caller's
- * strings met. The caller's `path` becomes the interpreter's, and its base
- * name is kept in `script` for the new image's comm. The script is
- * read through `read` over `ctx`, which `exec_script` makes `exec_file_read`
- * over the program it opened.
+ * strings met. The caller's `path` becomes the interpreter's, and the first
+ * script's base name is kept in `script` for the new image's comm. The
+ * script is read through `read` over `ctx`, which `exec_script` makes
+ * `exec_file_read` over the program it opened.
  *
  * The interpreter's path is made canonical, as a path from a caller is, with
  * `s->path_end` saying how it named a directory by its end
@@ -952,62 +1026,33 @@ static void exec_keep_script(struct exec_state *s)
  *
  * @param argc the argument count, updated when the vector grows.
  * @return 1 when rewritten, 0 when the file is not a script, or a negative
- *         errno for one whose first line is too long, names nothing or names
- *         a relative path, or whose arguments no longer fit.
+ *         errno for one whose line has no end or names nothing or a
+ *         relative path, or whose arguments no longer fit.
  */
 static int32_t exec_shebang(struct exec_state *s, uint32_t *argc,
                             int (*read)(void *, void *, uint32_t, uint32_t), void *ctx)
 {
-    char *interp;
+    char *b = s->shebang_line;
+    char *end, *interp, *sep;
     char *arg = NULL;
-    char *p;
-    int n;
-    int i;
     int32_t rc;
 
-    n = read(ctx, s->shebang_line, EXEC_SHEBANG_MAX, 0);
-    if (n < 3 || s->shebang_line[0] != '#' || s->shebang_line[1] != '!') {
+    k_memset(b, 0, sizeof(s->shebang_line));
+    if (read(ctx, b, EXEC_SHEBANG_MAX, 0) < 2 || b[0] != '#' || b[1] != '!') {
         return 0;
     }
-    s->shebang_line[n] = '\0';
-    for (i = 2; i < n; i++) {
-        if (s->shebang_line[i] == '\n') {
-            s->shebang_line[i] = '\0';
-            break;
-        }
+    end = shebang_end(b);
+    interp = end ? shebang_word(b + 2, end) : NULL;
+    if (interp == NULL || interp == end) {
+        return -ENOEXEC; /* no interpreter is named */
     }
-    if (i == n && n == EXEC_SHEBANG_MAX) {
-        return -ENOEXEC;
+    sep = shebang_gap(interp, end);
+    if (sep && *sep != '\0') {
+        arg = shebang_word(sep, end);
     }
-
-    p = s->shebang_line + 2;
-    while (*p == ' ' || *p == '\t') {
-        p++;
-    }
-    if (*p == '\0') {
-        return -ENOEXEC; /* `#!` and nothing after it names no interpreter */
-    }
-    interp = p;
-    while (*p && *p != ' ' && *p != '\t') {
-        p++;
-    }
-    if (*p) {
-        *p++ = '\0';
-        while (*p == ' ' || *p == '\t') {
-            p++;
-        }
-        if (*p) {
-            char *end = p;
-
-            while (*end) {
-                end++;
-            }
-            while (end > p && (end[-1] == ' ' || end[-1] == '\t')) {
-                end--;
-            }
-            *end = '\0';
-            arg = p;
-        }
+    *end = '\0';
+    if (arg != NULL) {
+        *sep = '\0';
     }
     if (interp[0] != '/') {
         return -ENOEXEC; /* an interpreter is named by an absolute path */
@@ -1719,46 +1764,48 @@ static int32_t exec_open(struct exec_file *f, const char *path, int end, int how
  * new address space keeps and is named by, which is Linux's exe for a
  * script: its open (`exec_keep`) replaces the script's name, the one its
  * descriptor gave among them. A set-id script runs as its invoker, as on
- * Linux: the interpreter is what runs, it is not set-id, and the script's
- * bits would be unsafe, since the interpreter can be made to read a
- * different file than the one whose bits were checked. An interpreter that
- * is itself a script is -ENOEXEC: nothing here needs a chain of them, and a
- * chain could loop. A script execveat reached through a close-on-exec
+ * Linux, since the interpreter can be made to read a different file than
+ * the one whose bits were checked; the interpreter's own bits are not read
+ * either, which Linux would apply. An interpreter may itself be a script,
+ * through EXEC_SCRIPT_LEVELS scripts in all, as Linux's `exec_binprm`
+ * allows; one more, as a chain that loops reaches, is -ELOOP once its
+ * interpreter is open. A script execveat reached through a close-on-exec
  * descriptor is -ENOENT, since its interpreter could not open it, as Linux's
- * BINPRM_FLAGS_PATH_INACCESSIBLE has it. 0, -ENOEXEC, -ENOENT, or an error
- * of the open or the read.
+ * BINPRM_FLAGS_PATH_INACCESSIBLE has it. 0, -ENOEXEC, -ENOENT, -ELOOP, or an
+ * error of the open or the read.
  */
 static int32_t exec_script(struct exec_state *s)
 {
     Elf_Ehdr ehdr;
+    int level;
     int32_t rc;
 
-    if (exec_file_read(&s->prog, &ehdr, sizeof(ehdr), 0) == (int)sizeof(ehdr) &&
-        elf_valid_exec(&ehdr, sizeof(ehdr))) {
-        return 0;
+    for (level = 1;; level++) {
+        if (exec_file_read(&s->prog, &ehdr, sizeof(ehdr), 0) == (int)sizeof(ehdr) &&
+            elf_valid_exec(&ehdr, sizeof(ehdr))) {
+            return 0;
+        }
+        if (s->prog.err) {
+            return s->prog.err;
+        }
+        rc = exec_shebang(s, &s->argc, exec_file_read, &s->prog);
+        exec_file_close(&s->prog);
+        mm_exe_close(s->mm);
+        if (rc <= 0) {
+            return rc < 0 ? rc : -ENOEXEC;
+        }
+        if (s->path_gone) {
+            return -ENOENT;
+        }
+        s->id.mode = 0;
+        rc = exec_open(&s->prog, s->path, s->path_end, EXEC_WALK, NULL, s->mm);
+        if (rc != 0) {
+            return rc;
+        }
+        if (level > EXEC_SCRIPT_LEVELS) {
+            return -ELOOP;
+        }
     }
-    if (s->prog.err) {
-        return s->prog.err;
-    }
-    rc = exec_shebang(s, &s->argc, exec_file_read, &s->prog);
-    exec_file_close(&s->prog);
-    mm_exe_close(s->mm);
-    if (rc <= 0) {
-        return rc < 0 ? rc : -ENOEXEC;
-    }
-    if (s->path_gone) {
-        return -ENOENT;
-    }
-    s->id.mode = 0;
-    rc = exec_open(&s->prog, s->path, s->path_end, EXEC_WALK, NULL, s->mm);
-    if (rc != 0) {
-        return rc;
-    }
-    if (exec_file_read(&s->prog, &ehdr, sizeof(ehdr), 0) != (int)sizeof(ehdr) ||
-        !elf_valid_exec(&ehdr, sizeof(ehdr))) {
-        return s->prog.err ? s->prog.err : -ENOEXEC;
-    }
-    return 0;
 }
 
 /**
