@@ -77,9 +77,13 @@
 #   is `term`, which holds the framebuffer that the cases of `console` open,
 #   so the run stops it first; init then starts the kernel console's login in
 #   its place, and ending that login once the run is over starts `term`
-#   again. A run that ends without a status,
-#   in Windows' preparation or its cases, runs again, at most three runs in
-#   all. No Windows run, nor -p's preparation there, starts before
+#   again. Before a run that has cases `bed/*`, of a tree that has
+#   tests/native/bedcopy.sh, that script copies the disks of the test bed's
+#   virtual machines from the directory of the `lenovo bed` setting to the
+#   machine's root partition, which the install wrote anew, and checks them
+#   there; a run again keeps those that are there. A run that ends without a
+#   status, in Windows' preparation or its cases, runs again, at most three
+#   runs in all. No Windows run, nor -p's preparation there, starts before
 #   winclean.sh has confirmed that no part of an earlier one still runs in
 #   Windows' copy; while that is not confirmed, the release waits, as exit
 #   75 says.
@@ -2696,6 +2700,25 @@ listen()
     fi
 }
 
+# bed_disks: put the disks of the test bed's virtual machines on the machine's
+# root partition, unless the tree has no script for it, as one from before
+# milestone 92 has none, or `words` names cases and none of the bed's.
+bed_disks()
+{
+    [ -f tests/native/bedcopy.sh ] || return 0
+    case " $words " in
+        '  '|*' bed/'*) ;;
+        *) return 0 ;;
+    esac
+    beds=$(setting lenovo bed)
+    [ -n "$beds" ] || fail lenovo "tools/flow/machines has no lenovo bed, the directory of the bed's disks"
+    say "lenovo: copying the test bed's disks from $beds"
+    sh tests/native/bedcopy.sh "$beds" "$address" "$repo/krffs/rach2_demo_ed25519" \
+        > "$state/bedcopy.log" 2>&1 ||
+        fail lenovo "the test bed's disks are not on the machine: $(tail -n 1 "$state/bedcopy.log")"
+    say "lenovo: the test bed's disks are in place: $(tr '\n' ' ' < "$state/bedcopy.log")"
+}
+
 # lenovo_run: run the native cases on the trial boot, every case or those of
 # the record's `again lenovo` line, with native-deploy from this computer, and
 # mark it done or end the release on its failure.
@@ -2720,6 +2743,7 @@ lenovo_run()
     fi
     peer=$(peer_address)
     [ -n "$peer" ] || fail lenovo "this computer has no address on the way to $address"
+    bed_disks
     screen_free
     id=milestone$milestone-$(echo "$sha" | cut -c 1-12)-lenovo-$(date -u '+%m%d-%H%M%S')
     note "lenovo started $id"
@@ -3251,7 +3275,8 @@ restart()
 
 # preflight: refuse a machine that answers as another machine, wait for one
 # that does not answer, and, before the release has touched it, refuse one
-# that does not run its system or has a trial armed.
+# that does not run its system or has a trial armed, and a release whose
+# native cases need a disk of the test bed that this computer does not keep.
 preflight()
 {
     where || fail preflight "the machine at $address is not the Lenovo"
@@ -3263,6 +3288,11 @@ preflight()
     esac
     lenovo 'bootctl status' | grep -Eq '^bootctl: next_entry: (empty|absent)' ||
         fail preflight "a trial is armed on the machine"
+    git -C "$repo" show "$sha:tests/native/bedcopy.sh" > /dev/null 2>&1 || return 0
+    beds=$(setting lenovo bed)
+    for f in $(git -C "$repo" show "$sha:tests/kvm/ref/lenovo-bed.sha256" | sed -n 's/^[0-9a-f]\{64\}  //p'); do
+        [ -f "$beds/$f" ] || fail preflight "the test bed's disk $f is not in ${beds:-a directory that lenovo bed names}"
+    done
 }
 
 # open_query N: write the numbers of milestone N's open issues, not pull

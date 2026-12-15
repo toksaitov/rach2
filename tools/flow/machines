@@ -57,6 +57,12 @@ lenovo far 1.1.1.1
 lenovo empty 192.168.0.250
 lenovo silent 192.168.0.252
 
+# The directory of this computer that keeps the disks of the test bed's
+# virtual machines, the files of tests/kvm/ref/lenovo-bed.sha256, on the 1 TB
+# disk. The release copies them to the Lenovo's root partition before the
+# native cases bed/* (tests/native/bedcopy.sh).
+lenovo bed /Volumes/storage/rach2-bed
+
 # The installed root's lines, which the trial and every later boot of the
 # release use, get the words of `boot` and the netconsole that sends the log
 # from the machine's UDP port 6665 to this computer's port `netconsole`,
