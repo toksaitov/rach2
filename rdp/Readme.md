@@ -1,19 +1,101 @@
 # The RDP server
 
-`rdp/` serves a desktop over Microsoft's Remote Desktop Protocol. The protocol, TLS, authentication, compression and rate control run in user programs on Linux and on Rach2 alike: one unprivileged process for each connection, built on the pinned FreeRDP, and a small service that checks credentials and keeps each user's desktop alive between connections. The desktop's frames come through the capture interface of [`capture/capture.h`](capture/capture.h), whose sources are a compositor, PipeWire, or a desktop drawn in memory, and its pictures are coded by the encoders the same header describes.
+`rdp/` serves a desktop over Microsoft's Remote Desktop Protocol. The protocol, TLS, network-level authentication, compression and rate control run in user programs, on Linux now and on Rach2 alike: [rdpd(8)](../man/man8/rdpd.8), a small service that listens before anyone logs in, keeps the users' RDP credentials and starts their sessions; one unprivileged process for each connection, built on the pinned [FreeRDP](../vendor/freerdp/Readme.md); and one session for each user, which keeps the desktop between connections. The desktop's frames come through the capture interface of [`capture/capture.h`](capture/capture.h), whose sources are a compositor, PipeWire, or a desktop drawn in memory, and its pictures are coded by the encoders the same header describes.
 
 ## Use
 
-`make -C rdp` builds into `build/rdp/` on a Linux host. `make -C rdp capture` builds the capture interface's library, `librdpcapture.a`, and `rdp-capdump`, which needs nothing but the C library.
+`make -C rdp` builds everything into `build/rdp/` on a Linux host, FreeRDP first when its stamp is missing or older than its script, patch or pins.
 
-`rdp-capdump SOURCE ARG [COUNT [OUT.ppm]]` takes COUNT frames, one by default, from the source SOURCE opened with ARG, prints a line for each with its size, its damage and its time from the first, and writes the last as a PPM picture. `rdp-capdump memory 1366x768@60 120` takes two seconds of the memory desktop's test pattern.
+A user is enrolled with [rdp-cred(8)](../man/man8/rdp-cred.8), with an RDP password of its own, and `rdpd` is started with a certificate and its key:
+
+```
+rdp-cred add alice
+rdpd -c cert.pem -k key.pem -P /run/rdpd.pid
+xfreerdp3 /v:HOST /u:alice /sec:nla /cert:fingerprint:sha256:HASH
+```
+
+Run as root, `rdpd` serves every enrolled user and runs the connections as the account `rdp`. Run as any other user it serves only that user, which is how the tests run it:
+
+```
+openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=test -keyout key.pem -out cert.pem
+printf 'a-password\n' | build/rdp/rdp-cred -f creds -p rdpd.pid add -s "$(id -un)"
+build/rdp/rdpd -c cert.pem -k key.pem -a 127.0.0.1 -p 0 -f creds -r run -P rdpd.pid
+```
+
+The desktop for now is `memory`, a page drawn in memory: the bar names the user and the keyboard layout, typed text goes onto the page, each click leaves a mark of its button's colour (red, green, blue), Ctrl+C copies the page to the clipboard, Ctrl+V pastes the client's clipboard, F5 plays a tone, and Ctrl+Shift+Q logs out.
+
+`rdp-capdump SOURCE ARG [COUNT [OUT.ppm]]` takes COUNT frames, one by default, from the capture source SOURCE opened with ARG, prints a line for each with its size, its damage and its time from the first, and writes the last as a PPM picture. `rdp-capdump memory 1366x768@60 120` takes two seconds of the memory desktop's test pattern.
 
 ## Interfaces
 
 [`capture/capture.h`](capture/capture.h) is the contract between the server and what feeds it.
 
 * A source, `struct rdp_capture_ops`, delivers one desktop's frames. The server pulls: it asks for a frame with `request` when the client's acknowledgements leave room for one, polls the source's descriptor, and on `dispatch`'s `RDP_CAPTURE_FRAME` takes the frame with `acquire` and gives it back with `release`. A frame is in memory, with a memfd another process may map, or in a GPU buffer with its planes, modifier and fence. Its damage is what changed since the frame acquired before it; a frame released unsent passes its damage to the next, so that a stale frame is dropped without losing a change. The pointer travels apart from the frames, through `cursor`.
-* An encoder, `struct rdp_encoder_ops`, codes frames as H.264 for the graphics pipeline's AVC420 and AVC444 codecs, every frame whole, with no B-frames. `rdp_encoders` lists them in the order the server tries them; one that cannot code the codec, size, kind or format returns `-ENOTSUP` from `open`, and the server tries the next.
+* An encoder, `struct rdp_encoder_ops`, codes frames as H.264 for the graphics pipeline's AVC420 and AVC444 codecs, every frame whole, with no B-frames. `rdp_encoders` lists them in the order the server tries them; one that cannot code the codec, size, kind or format returns `-ENOTSUP` from `open`, and the server tries the next, and FreeRDP's software coder after them all.
 * `capture/registry.c` names the sources and the encoders. A new one is a file of its own and a line in its table.
 
 The memory source, `memory`, is a desktop drawn in memory, `WIDTHxHEIGHT`, which whatever draws there changes with `rdp_memory_pixels`, `rdp_memory_damage` and `rdp_memory_cursor`; `WIDTHxHEIGHT@FPS` has it draw a moving test pattern FPS times a second.
+
+[`session/proto.h`](session/proto.h) is the protocol between the three processes: one packet of a `SOCK_SEQPACKET` socket a message, with the descriptors it passes. A session's frames cross as descriptors of their memfds or GPU buffers, which the connection maps once and reuses; input, the cursor, the clipboard's text, sound and the microphone cross as messages.
+
+The credentials file is `NAME:UID:HASH[:PERMS]` a line, as [rdp-cred(8)](../man/man8/rdp-cred.8) gives it.
+
+## Sources and license
+
+The protocol is FreeRDP's, 3.34.2, with OpenH264 2.7.0 for H.264 in software, built by [`vendor/freerdp/`](../vendor/freerdp/Readme.md) with one local patch, which lets NTLMv2 be checked in another process. Both are pinned in `vendor/gnu/sources-extra.txt`. The memory desktop draws with GNU Unifont through [`term/unifont.c`](../term/unifont.c).
+
+## Design
+
+### Processes
+
+`rdpd` accepts each client and starts `rdp-connection` for it, as the account `rdp` with no new privileges and its client on descriptor 3 and a control socket to `rdpd` on 4. `rdpd` sends it the certificate and key, and the connection speaks TLS, the protocol and the channels through FreeRDP, and is not dumpable. After the logon it asks `rdpd` for its user's session, and `rdpd` connects to the session's socket, `RUNDIR/sessions/UID`, in a directory only `rdpd` may enter, starting `rdp-session` as the user when nobody answers there, and hands the connection the connected socket. From then on the connection talks to the session alone; `rdpd`'s end of the control socket going away does not end it.
+
+A session outlives its connections. When a connection ends, the session keeps the desktop and waits; the next connection of the user takes it, and one that comes while another is attached replaces it, which then tells its client that another connection took the session. Killing a connection's process ends only that client's connection: `rdpd` reaps it, and the session takes the next. A session ends when its user logs out, and its connection tells the client so.
+
+### Authentication
+
+Only network-level authentication is offered, so that no desktop and no session exist for a client that has not proved the password. NTLMv2 proves a password with an HMAC keyed by the user's NT hash, which is MD4 of the password and cannot be had from the account's own password hash, so each user is enrolled with an RDP password whose NT hash `rdpd` keeps. The connection's FreeRDP gets the client's NTLMv2 response, and the local patch hands it, with the user's name and domain, the server's challenge and the client's blob, to a callback, which sends it to `rdpd`. `rdpd` computes the expected NTProofStr in [`auth/ntlm.c`](auth/ntlm.c), compares it in constant time and, when it matches, gives back the session base key alone, with which FreeRDP finishes CredSSP. A wrong answer is told a second later, and the third closes the connection. The connection then requires the delegated credentials to name the same user, and wipes the password they carry.
+
+`rdpd` refuses a user without a credential, a locked or expired account, one whose login shell is `nologin` or `false`, and one made again under another user ID since its enrolment. It reads the credentials again when the file changes and on SIGHUP, ends the connections of revoked users, and refuses a file that other users may open. The permissions `microphone` and `screen` travel with the logon's answer to the connection.
+
+### Graphics
+
+The connection offers the graphics pipeline ([MS-RDPEGFX]) and picks from the client's capability sets: AVC444v2 from version 10.1 on unless the client is a thin client or has AVC off, AVC444 on 10.0, AVC420 on 8.1 when the client has it and on 10.x thin clients, Progressive where AVC is off, and Planar on 8.0. H.264 comes from the first encoder of `rdp_encoders` that takes the frame, and else from FreeRDP's software coder over OpenH264. A client without the pipeline gets 32-bit bitmaps, compressed as Planar, in tiles of 64 pixels. FreeRDP's AVC444 coder puts a chroma-only frame in the second stream, which the wire wants first; the connection swaps them, and `dev-log/upstream.md` indexes the fault.
+
+The client's acknowledgements govern the frames. At most `in_flight_max` frames, between one and four, are unacknowledged at once; the connection asks its session for a frame only when one may be sent, the client's socket is not blocked and has under 512 KiB unsent, and at most 30 times a second. A capture that cannot be sent is given back unsent, its damage carried to the next, so that the picture sent is never an old one. Each acknowledgement times its frame. The smoothed round trip is compared with the link's best, the least round trip of a frame sent with no other in flight in the last ten seconds: when it exceeds twice the best by 80 ms, when the client reports more than two frames queued, or when TCP sent a segment again, the frames in flight and the H.264 rate drop by a step, at most every half second; while frames come back within 30 ms of the best, they rise slowly. The rate scales with the desktop's area, and carries over a resize in that proportion.
+
+Keys, the pointer and the client's other input are read before frames on every turn of the loop. The pointer's shape goes as a cursor, up to 96 pixels as a colour pointer and larger as a large pointer.
+
+### Channels
+
+* Clipboard ([MS-RDPECLIP]): text in both directions as `CF_UNICODETEXT`. A copy on either side is offered to the other, and the text crosses only when the other side pastes.
+* Sound ([MS-RDPEA]): PCM at 48 kHz, two channels, 16 bits, to a client that plays it.
+* Microphone ([MS-RDPEAI]): opened only for a user with the `microphone` permission, as PCM at 48 kHz, one channel, 16 bits.
+* Display control ([MS-RDPEDISP]): the client's primary monitor's size becomes the desktop's, its width rounded down to even; a side outside 200 to 8192 pixels leaves the size as it was.
+* Keyboard: the client's layout chooses the session's table, US English, Russian (0x0419) or Kyrgyz (0x0440), and characters an input method types arrive as Unicode.
+
+## Building
+
+`make -C rdp` builds `capture`, `server` and `probe`. The server needs the host's OpenSSL for `rdpd` and `rdp-cred`, and the staged FreeRDP for `rdp-connection` and the tests' programs, which find its libraries through their run path, `$ORIGIN/../vendor/freerdp/lib`. `make -C rdp freerdp` builds FreeRDP alone. `make -C rdp clean` removes `build/rdp/`.
+
+## Limits
+
+* The desktop is the memory desktop. A user's real desktop, a compositor's or PipeWire's, comes through the capture interface's other sources, and the machine's own screen is refused even with the `screen` permission.
+* TCP only; FreeRDP's server UDP is not offered.
+* One session a user, and a user's connections take turns at it.
+* A client must take 32-bit colour or the graphics pipeline.
+* The microphone is taken only as 48 kHz mono PCM, and sound is sent only as 48 kHz stereo PCM; a client with neither gets none.
+* The rate control reads the round trips of acknowledged frames, the client's queue and TCP's retransmissions. On a link that is slow but not filling, it keeps its rate, and the acknowledgements alone bound the delay to the frames in flight.
+* Revoking a credential ends the user's connections but not the session, which a new enrolment finds again.
+
+## Tests
+
+`tests/system/rdp/tcp/cases.sh` runs the server's cases over TCP on the loopback, each with an `rdpd` of its own, a test certificate and a credential made for the run. `rdp-probe`, a FreeRDP client with a screen, sound card and microphone in memory, logs in with FreeRDP's own command line and runs a script of actions and checks; `rdp-relay` makes a slow link. The cases:
+
+* Logon and refusals: a logon reaches the desktop; a wrong password, a user without a credential, a revoked credential (which also ends the live connection), an account made again, a credentials file others can read, an untrusted or wrongly pinned certificate (before any password is sent), and the machine's screen with and without the permission are each refused with no desktop.
+* Input: keys, Shift, Backspace and the wheel, the three buttons' marks, Unicode typing in Russian and Kyrgyz, and the Russian and Kyrgyz layouts by scan code.
+* Channels: the clipboard both ways, sound, the microphone refused and then allowed, and a resize.
+* Graphics: each codec, AVC444v2, AVC444, AVC420 by a thin client and by version 8.1, Progressive, Planar and bitmaps, draws the desktop; a burst of 200 clicks with the client not reading leaves the picture caught up; and over a link of 120 ms and 200 kbit/s the picture follows the input and the server measures the delay.
+* Sessions: automatic reconnection after the connection's process is killed, an ordinary second logon, a connection that replaces another, a logout that ends the session and gives the next logon a fresh desktop, and a killed connection that leaves `rdpd` and the session alive with the work in it.
+
+Unprivileged, the cases log in as the account that runs them. As root they make two test accounts and add the cases of a locked, an expired and a `nologin` account, which no unprivileged run can make; those three have not run yet. A run takes about 25 seconds.
