@@ -276,20 +276,23 @@ static int fd_is_nonblock(fd_entry_t *e)
 /* the master end */
 
 /** A master reader can stop blocking: output or packet status is ready,
- * or every slave descriptor has closed (EOF). */
+ * or the slave has hung up, its last description closed since one opened
+ * (`hung_up`). A pair whose slave has never been opened is not hung up. */
 static int ptm_readable(void *arg)
 {
     struct pty *p = (struct pty *)arg;
-    return pty_m_avail(p) != 0 || (p->packet && p->pktstatus) || p->slave_opens == 0;
+    return pty_m_avail(p) != 0 || (p->packet && p->pktstatus) || p->hung_up;
 }
 
 /**
  * Read the slave's output from the master ring.
  *
- * Blocks until the ring has a byte or no slave description is open. Once
- * the last slave description has closed and the ring is drained, a read is
- * -EIO, as Linux's is after the slave hangs up; before any slave has opened
- * it reads as end of file. -EAGAIN when non-blocking, -EINTR on a signal.
+ * Blocks until the ring has a byte or the slave has hung up. Once the last
+ * slave description has closed and the ring is drained, a read is -EIO, as
+ * Linux's is after the slave hangs up; before any slave has opened it
+ * waits, as Linux's does, since a program may open the master before it
+ * starts the one that opens the slave. -EAGAIN when non-blocking, -EINTR on
+ * a signal.
  * The ring is drained into a stack buffer with interrupts off and copied to
  * user memory, which may fault, after they are restored. In packet mode
  * (TIOCPKT) the bytes follow a status byte, TIOCPKT_DATA, 0, as on Linux,
@@ -314,9 +317,6 @@ static int32_t ptm_read(fd_entry_t *e, char __user *buf, uint32_t count)
     while (pty_m_avail(p) == 0 && !(p->packet && p->pktstatus)) {
         if (p->hung_up) {
             return -EIO;
-        }
-        if (p->slave_opens == 0) {
-            return 0;
         }
         if (fd_is_nonblock(e)) {
             return -EAGAIN;
@@ -654,10 +654,12 @@ int32_t pty_master_writev(fd_entry_t *e, const struct kernel_iovec *iov, int cou
 }
 
 /** Report the master's readiness, all on m_read_wq, as Linux's n_tty_poll:
- * POLLIN and POLLRDNORM when the ring has output or every slave has closed,
- * POLLHUP once every slave has closed, POLLIN, POLLRDNORM and POLLPRI for
- * pending packet status, and POLLOUT and POLLWRNORM while the slave's
- * discipline has room for a line and no TCOOFF stopped the master. */
+ * POLLIN and POLLRDNORM when the ring has output or the slave has hung up,
+ * POLLHUP once it has, its last description closed since one opened
+ * (`hung_up`), and neither before any slave has opened; POLLIN, POLLRDNORM
+ * and POLLPRI for pending packet status; and POLLOUT and POLLWRNORM while
+ * the slave's discipline has room for a line and no TCOOFF stopped the
+ * master. */
 static short ptm_poll(fd_entry_t *e, short events, struct wait_queue **wq)
 {
     struct pty *p = (struct pty *)e->priv;
@@ -666,13 +668,13 @@ static short ptm_poll(fd_entry_t *e, short events, struct wait_queue **wq)
     if (wq) {
         *wq = &p->m_read_wq;
     }
-    if (pty_m_avail(p) != 0 || p->slave_opens == 0) {
+    if (pty_m_avail(p) != 0 || p->hung_up) {
         revents |= (short)(events & (POLLIN | POLLRDNORM));
     }
     if (p->packet && p->pktstatus) {
         revents |= (short)(events & (POLLIN | POLLRDNORM | POLLPRI));
     }
-    if (p->slave_opens == 0) {
+    if (p->hung_up) {
         revents |= POLLHUP;
     }
     if (!p->m_stopped && n_tty_has_room(&p->slave.ldisc)) {
