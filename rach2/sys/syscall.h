@@ -34,6 +34,37 @@ int in_compat_syscall(void);
  */
 void syscall_unlock(int abi, syscall_fn_t handler);
 
+/*
+ * A system call a part of the kernel adds to the tables from its own files
+ * (`syscall_register`), in place of a line in each architecture's fill. Its
+ * numbers are Linux's, which since 5.1 are one number for every ABI
+ * (io_uring_setup is 425 on each), and differ for older calls.
+ */
+struct syscall_def {
+    const char *name; /* for the log */
+    int nr_i386;      /* i386's number, which x86-64's i386 table shares; -1 for none */
+    int nr_x86_64;    /* x86-64's; -1 for none */
+    /* The handler of the kernel's own table. */
+    syscall_fn_t native;
+    /* The handler of x86-64's i386 table, for a call whose structures have
+     * another layout there; NULL to take `native`, which then reads its
+     * arguments as every shared handler does and asks `in_compat_syscall`
+     * where the two ABIs differ. */
+    syscall_fn_t compat;
+    /* Nonzero for a call that runs without the big lock (`syscall_unlock`). */
+    int unlocked;
+};
+
+/**
+ * Put the call `def` describes in each table of this kernel that has a
+ * number for it. Called at boot, after `init_syscall` and before process 1
+ * runs, from a part's start (component.h). Returns 0, nothing changed on an
+ * error: -EINVAL for a number past its table or a call with no number in
+ * any table this kernel has, or -EEXIST for a number the table already
+ * gives a handler.
+ */
+int syscall_register(const struct syscall_def *def);
+
 /**
  * Whether the system call in `params` takes the big lock at its entry:
  * nonzero unless its handler is marked (`syscall_unlock`) and the thread

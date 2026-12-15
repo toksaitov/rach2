@@ -4820,6 +4820,23 @@ void vfs_release(struct vfs_mount *mnt, void *handle)
     mount_count_add(&mnt->releases, 1);
 }
 
+int vfs_flush(struct vfs_mount *mnt, void *handle, const void *owner)
+{
+    return mnt->type->ops->flush ? mnt->type->ops->flush(mount_base(mnt), handle, owner) : 0;
+}
+
+int vfs_map_check(struct vfs_mount *mnt, void *handle, int shared, uint32_t prot)
+{
+    return mnt->type->ops->map ? mnt->type->ops->map(mount_base(mnt), handle, shared, prot) : 0;
+}
+
+void vfs_umount_begin(struct vfs_mount *mnt)
+{
+    if (mnt->type->ops->umount_begin) {
+        mnt->type->ops->umount_begin(mount_base(mnt));
+    }
+}
+
 int vfs_pin(struct vfs_mount *mnt, void *node, void **token)
 {
     *token = NULL;
@@ -5770,6 +5787,9 @@ static const struct vfs_ops krffs_ops = {
     0,                           /* check_acl */
     0,                           /* walk_attrs */
     0,                           /* unlink_absent */
+    0,                           /* flush */
+    0,                           /* map */
+    0,                           /* umount_begin */
 };
 
 /* The mount of the KRFFS root, which `kfs_halted` turns read-only. */
@@ -6757,6 +6777,9 @@ static const struct vfs_ops devfs_vops = {
     0, /* check_acl */
     0, /* walk_attrs */
     0, /* unlink_absent */
+    0, /* flush */
+    0, /* map */
+    0, /* umount_begin */
 };
 
 static const struct vfs_ops procfs_vops = {
@@ -6813,6 +6836,9 @@ static const struct vfs_ops procfs_vops = {
     0, /* check_acl */
     0, /* walk_attrs */
     0, /* unlink_absent */
+    0, /* flush */
+    0, /* map */
+    0, /* umount_begin */
 };
 
 static const struct vfs_ops sysfs_vops = {
@@ -6869,6 +6895,9 @@ static const struct vfs_ops sysfs_vops = {
     0, /* check_acl */
     0, /* walk_attrs */
     0, /* unlink_absent */
+    0, /* flush */
+    0, /* map */
+    0, /* umount_begin */
 };
 
 /** The constructor of a synthetic mount: its root is a node of the
@@ -7229,18 +7258,20 @@ int vfs_root_over_image(const struct vfs_type *type, struct block_device *dev, c
 
 /* mount(2) and umount2(2). */
 
-/* The types mount(2) finds by name, in the order /proc/filesystems lists
- * them. The root's adapter and the synthetic types are not here:
- * `vfs_do_mount` takes the name "proc" itself, and nothing mounts the
- * others by name. */
-static const struct vfs_type *const mount_types[] = {
-    &vfs_vfat_type,         &vfs_exfat_type,  &vfs_ext2_type,
-    &vfs_krffs_volume_type, &vfs_tmpfs_type,  &vfs_mqueue_type,
-    &vfs_debugfs_type,      &vfs_pstore_type, 0};
+/* The built-in types of `mount_types`. */
+#define VFS_BUILTIN_TYPES 8
 
-/* The entries of `mount_types`, its terminator apart, counted from the table
- * so that a type added to it is found with no number to change. */
-#define VFS_MOUNT_TYPES ((int)(sizeof(mount_types) / sizeof(mount_types[0])) - 1)
+/* The types mount(2) finds by name, in the order /proc/filesystems lists
+ * them: the built-in ones, then those registered (`vfs_register_type`). The
+ * root's adapter and the synthetic types are not here: `vfs_do_mount` takes
+ * the name "proc" itself, and nothing mounts the others by name. */
+static const struct vfs_type *mount_types[VFS_BUILTIN_TYPES + VFS_REGISTERED_TYPES] = {
+    &vfs_vfat_type,  &vfs_exfat_type,  &vfs_ext2_type,    &vfs_krffs_volume_type,
+    &vfs_tmpfs_type, &vfs_mqueue_type, &vfs_debugfs_type, &vfs_pstore_type};
+
+/* The entries of `mount_types` in use. */
+static int mount_type_count = VFS_BUILTIN_TYPES;
+#define VFS_MOUNT_TYPES mount_type_count
 
 /** The type of `mount_types` named `name`, or NULL. */
 static const struct vfs_type *type_named(const char *name)
@@ -7261,6 +7292,18 @@ const struct vfs_type *vfs_type_at(int idx)
         return 0;
     }
     return mount_types[idx];
+}
+
+int vfs_register_type(const struct vfs_type *type)
+{
+    if (type_named(type->name) || streq(type->name, "proc") || streq(type->name, "devpts")) {
+        return -EEXIST;
+    }
+    if (mount_type_count >= VFS_BUILTIN_TYPES + VFS_REGISTERED_TYPES) {
+        return -ENOSPC;
+    }
+    mount_types[mount_type_count++] = type;
+    return 0;
 }
 
 /** Set only the attributes of the named mount, as one change of what paths

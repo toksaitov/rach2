@@ -264,6 +264,51 @@ void syscall_unlock(int abi, syscall_fn_t handler)
     }
 }
 
+int syscall_register(const struct syscall_def *def)
+{
+#if defined(__x86_64__)
+    int nr = def->nr_x86_64;
+#else
+    int nr = def->nr_i386;
+#endif
+#if defined(IA32_SYSCALL_TABLE_SIZE)
+    int compat = def->nr_i386;
+#else
+    int compat = -1;
+#endif
+
+    if (nr >= SYSCALL_TABLE_SIZE || (nr < 0 && compat < 0)) {
+        return -EINVAL;
+    }
+    if (nr >= 0 && _syscall_table[nr]) {
+        return -EEXIST;
+    }
+#if defined(IA32_SYSCALL_TABLE_SIZE)
+    if (compat >= IA32_SYSCALL_TABLE_SIZE) {
+        return -EINVAL;
+    }
+    if (compat >= 0 && _ia32_syscall_table[compat]) {
+        return -EEXIST;
+    }
+    if (compat >= 0) {
+        _ia32_syscall_table[compat] = def->compat ? def->compat : def->native;
+        if (def->unlocked) {
+            _ia32_syscall_unlocked[compat / 32] |= 1u << (compat % 32);
+        }
+    }
+#else
+    (void)compat;
+#endif
+    if (nr >= 0) {
+        _syscall_table[nr] = def->native;
+        if (def->unlocked) {
+            _syscall_unlocked[nr / 32] |= 1u << (nr % 32);
+        }
+    }
+    klog(KLOG_DEBUG, "syscall", "registered: %s", def->name);
+    return 0;
+}
+
 /** Whether call number `nr` of the table the call in `params` is numbered
  * in runs under the big lock: nonzero unless its handler is marked
  * (`syscall_unlock`). */

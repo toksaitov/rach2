@@ -18,6 +18,23 @@ struct synth_owner;
 struct vfs_ref;
 struct synth_dir;
 struct vfs_mount;
+struct procfs_text;
+
+/*
+ * The appenders of a registered file's text (`proc_file_register`,
+ * synthfs.h), procfs's own. Each leaves room for a NUL after the text and,
+ * when the heap has no room, appends nothing and marks the text, which the
+ * open then refuses with ENOMEM, never served short.
+ */
+
+/** Append the character `c`. */
+void procfs_put_char(struct procfs_text *t, char c);
+/** Append the string `s`. */
+void procfs_put_str(struct procfs_text *t, const char *s);
+/** Append `v` in decimal, with a minus for a negative. */
+void procfs_put_int(struct procfs_text *t, long v);
+/** Append `v` in decimal. */
+void procfs_put_u64(struct procfs_text *t, uint64_t v);
 
 /** Judge a retained proc directory by its inode mode and permission hook.
  * A gone process base, task listing or fdinfo directory gives ESRCH. */

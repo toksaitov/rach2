@@ -105,6 +105,7 @@
 #include "sys/virtio/virtio.h"
 #include "sys/virtio/virtio_console.h"
 #include "sys/virtio/virtio_input.h"
+#include "sys/component.h"
 #if defined(__x86_64__)
 #include "sys/kvm/kvm.h"
 #include "sys/vfio/vfio.h"
@@ -5326,6 +5327,7 @@ void kernel_main(const struct boot_info *boot)
     kvm_start();
     vfio_start();
 #endif
+    components_start();
 
     check_timing();
     if (kcmdline_has("rach2.strings")) {
