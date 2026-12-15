@@ -1,4 +1,4 @@
 # sys/fs/fuse/sources.mk: FUSE: /dev/fuse, its protocol and its mounts, for
 # rach2/sources.mk, which every architecture compiles.
 
-FUSE_C_SRC = sys/fs/fuse/fuse.c
+FUSE_C_SRC = sys/fs/fuse/fuse.c sys/fs/fuse/connection.c
