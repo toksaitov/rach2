@@ -36,6 +36,7 @@ void components_start(void);
 /* The starts, each in its part's directory. */
 void cgroup_start(void);      /* proc/cgroup/ */
 void controllers_start(void); /* proc/controllers/ */
+void device_bpf_start(void);  /* proc/device-bpf/ */
 void fuse_start(void);        /* fs/fuse/ */
 void virtiofs_start(void);    /* fs/virtiofs/ */
 void overlay_start(void);     /* fs/overlay/ */
