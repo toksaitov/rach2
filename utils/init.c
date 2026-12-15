@@ -1124,6 +1124,10 @@ static void end_processes(void)
     }
 }
 
+/* The console session last forked, which a shutdown under a desktop ends
+ * first; 0 before the first. */
+static volatile pid_t console_session;
+
 /**
  * Before a shutdown under a desktop, end the console session at once and
  * clear the kernel's console, so that the screen the desktop leaves shows
@@ -1376,10 +1380,6 @@ static int boot_line_has(const char *want);
 
 /* Cleared once the boot's first console session is forked. */
 static int console_first = 1;
-
-/* The console session last forked, which a shutdown under a desktop ends
- * first; 0 before the first. */
-static volatile pid_t console_session;
 
 /**
  * Wait, in the console session's child before its exec, for the desktop's
