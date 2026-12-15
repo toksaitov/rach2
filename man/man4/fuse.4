@@ -1,0 +1,42 @@
+.Dd December 16, 2026
+.Dt FUSE 4
+.Os
+.Sh NAME
+.Nm fuse
+.Nd user-space file system transport
+.Sh DESCRIPTION
+.Pa /dev/fuse
+is a character device with major 10 and minor 229.
+An open file description owns a connection.
+Descriptor duplication and passing keep the same connection.
+The last close ends it and wakes clients.
+.Pp
+A
+.Cm fuse
+or
+.Cm fuseblk
+mount names a live connection in its data string.
+The required options are
+.Cm fd= Ns Ar number ,
+.Cm rootmode= Ns Ar octal-mode ,
+.Cm user_id= Ns Ar uid ,
+and
+.Cm group_id= Ns Ar gid .
+The root mode names a directory.
+The
+.Cm allow_other
+option lets users in the connection's user namespace and its descendants
+reach the mount, subject to file permissions.
+.Pp
+The daemon reads one request per call and writes each reply in one call.
+A nonblocking read with no pending request returns
+.Er EAGAIN .
+An invalid reply header returns
+.Er EINVAL .
+A reply with a stale identity returns
+.Er ENOENT .
+The control file system can end the connection while its device is open.
+.Sh SEE ALSO
+.Xr fuse3 1 ,
+.Xr mount 2 ,
+.Xr fusectl 5
