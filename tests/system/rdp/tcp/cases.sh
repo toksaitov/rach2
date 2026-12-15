@@ -25,6 +25,7 @@ SCRATCH=${TMPDIR:-$ROOT/build/tmp}
 
 W=
 RDPD=
+RELAY=
 MADE=
 KEEP=
 FAILS=0
@@ -43,8 +44,14 @@ CTRL_C="chord 0x1d 0x2e"
 CTRL_V="chord 0x1d 0x2f"
 LOGOUT="chord 0x1d 0x2a 0x10"
 
-# stop_server: end rdpd and the sessions it started, which outlive it.
+# stop_server: end rdpd and the sessions it started, which outlive it, and
+# the relay of a slow link.
 stop_server() {
+    if [ -n "$RELAY" ]; then
+        kill "$RELAY" 2>/dev/null
+        wait "$RELAY" 2>/dev/null
+        RELAY=
+    fi
     if [ -n "$RDPD" ]; then
         kill "$RDPD" 2>/dev/null
         wait "$RDPD" 2>/dev/null
@@ -71,7 +78,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-for prog in rdpd rdp-cred rdp-connection rdp-session rdp-probe; do
+for prog in rdpd rdp-cred rdp-connection rdp-session rdp-probe rdp-relay; do
     if [ ! -x "$BIN/$prog" ]; then
         echo "rdp-tcp: $BIN/$prog is missing; run make -C rdp" >&2
         exit 1
@@ -117,6 +124,16 @@ connections() {
 why() {
     REASON=$*
     return 1
+}
+
+# await PATTERN: wait until rdpd's log has a line that matches.
+await() {
+    i=0
+    while ! grep -q -- "$1" "$C/rdpd.log"; do
+        i=$((i + 1))
+        [ "$i" -lt 300 ] || return 1
+        sleep 0.1
+    done
 }
 
 # ready FILE: wait until a background client has made FILE, once it drew.
@@ -290,6 +307,36 @@ case_backlog() {
     ! logged "took no output" || why "the connection gave up on its client"
 }
 
+# A link of 60 ms each way and 200 kbit/s, which each frame fills for a
+# few hundred milliseconds: the picture still follows the input, and the
+# server measures the link's delay.
+case_slow_link() {
+    serve || return 1
+    "$BIN/rdp-relay" "$PORT" 60 200 2>"$C/relay.log" &
+    RELAY=$!
+    i=0
+    while ! grep -q '^rdp-relay: listening' "$C/relay.log"; do
+        i=$((i + 1))
+        [ "$i" -lt 100 ] || why "the relay did not start" || return 1
+        sleep 0.1
+    done
+    server_port=$PORT
+    PORT=$(sed -n 's/^rdp-relay: listening on port \([0-9]*\)$/\1/p' "$C/relay.log")
+    probe slow.log "" -e "frame 60000" -e "key 0x1e" -e "wait 1500" -e "key 0x30" -e "wait 1500" \
+        -e "clicks 60 20 200 13" -e "pixel 787 200 e03030 60000" \
+        -e "resize 1280 800" -e "size 1280 800 60000" -e "clicks 60 20 260 13" \
+        -e "pixel 787 260 e03030 60000" -e "resize 1024 768" -e "size 1024 768 60000" \
+        -e "clicks 60 20 320 13" -e "pixel 787 320 e03030 60000"
+    rc=$?
+    PORT=$server_port
+    [ "$rc" -eq 0 ] || why "the picture did not follow over the slow link; see slow.log" ||
+        return 1
+    await ": the connection ends" || why "the connection did not end" || return 1
+    rtt=$(sed -n 's/.*: frames: .* rtt \([0-9]*\) ms,.*/\1/p' "$C/rdpd.log")
+    [ -n "$rtt" ] || why "the connection logged no figures" || return 1
+    [ "$rtt" -ge 120 ] || why "the server measured $rtt ms over a link of 120"
+}
+
 case_reconnect_automatic() {
     serve || return 1
     probe auto.log /auto-reconnect -e "frame" -e "key 0x25 0x12 0x12 0x19" \
@@ -461,7 +508,7 @@ case_account_nologin() {
 }
 
 ALL="login keyboard_pointer unicode layouts clipboard sound microphone resize codecs backlog \
-reconnect_automatic reconnect_ordinary replaced logout connection_killed wrong_password \
+slow_link reconnect_automatic reconnect_ordinary replaced logout connection_killed wrong_password \
 unknown_user revoked account_made_again credentials_open certificate_refused \
 certificate_trusted screen_permission account_locked account_expired account_nologin"
 

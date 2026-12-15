@@ -8,7 +8,8 @@
 # rdp-cred, rdp-session and rdp-connection; rdpd and rdp-cred link the
 # host's OpenSSL, and rdp-connection the pinned FreeRDP that
 # vendor/freerdp/build_freerdp.sh stages under build/vendor/freerdp/.
-# `probe` builds rdp-probe, the client of tests/system/rdp/tcp/.
+# `probe` builds rdp-probe and rdp-relay, the client and the slow link of
+# tests/system/rdp/tcp/.
 
 COMPONENT = rdp
 BUILDROOT = $(TOP)/build
@@ -46,6 +47,7 @@ OBJECTS = $(CAPTURE_OBJ) $(BUILD)/capture/capdump.o $(RDPD_OBJ) $(CRED_OBJ) $(SE
           $(CONN_OBJ)
 
 PROBE_SRC = ../tests/system/rdp/tcp/rdp-probe.c
+RELAY_SRC = ../tests/system/rdp/tcp/rdp-relay.c
 
 .PHONY: all capture server probe freerdp clean
 
@@ -55,7 +57,7 @@ capture: $(CAPTURE_LIB) $(BUILD)/rdp-capdump
 
 server: $(PROGRAMS)
 
-probe: $(BUILD)/rdp-probe
+probe: $(BUILD)/rdp-probe $(BUILD)/rdp-relay
 
 freerdp: $(FREERDP_STAMP)
 
@@ -89,6 +91,10 @@ $(BUILD)/rdp-probe: $(PROBE_SRC) $(FREERDP_STAMP)
 	$(CC) $(CFLAGS) $(FREERDP_CFLAGS) -MF $(BUILD)/rdp-probe.d -o $@ $(PROBE_SRC) \
 	    -L $(FREERDP_DIR)/lib -Wl,-rpath,'$$ORIGIN/../vendor/freerdp/lib' -lfreerdp-client3 -lfreerdp3 \
 	    -lwinpr3 -lpthread
+
+$(BUILD)/rdp-relay: $(RELAY_SRC)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -MF $(BUILD)/rdp-relay.d -o $@ $(RELAY_SRC)
 
 $(BUILD)/term/unifont.o: ../term/unifont.c
 	@mkdir -p $(dir $@)
