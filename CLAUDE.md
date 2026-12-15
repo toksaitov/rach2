@@ -22,8 +22,7 @@
 
 ### The chat and the owner
 
-* A message from the owner is answered first and in full, before any more commands run and before anything of the manager's is passed on, even while work goes on.
-* Answer each of the owner's questions plainly, as the last thing in the reply, and ask for one decision at a time, in the reply's text: no question boxes, no buttons, and no question in the box at the end of a turn.
+* How the chat writes to the owner is in the output style `.claude/output-styles/engineer.md` and nowhere else. `.claude/settings.local.json` on the Mac selects it with `"outputStyle": "Engineer"`.
 * While the owner discusses options, change nothing until the owner says to do it, and follow no other work: the manager sends only the end of its work, a failure or a big incident.
 * Tell the owner in the same turn of a delay of a day or more, a cost the owner has not seen, or anything that goes against what the owner asked.
 * The chat's report to the owner is the picture and nothing else: what is done, what is left, how far the release is with the estimate of the time left, and what blocks it, in ordinary words with no card numbers or internal codes. The chat reads it from the manager's `build/flow/manager/picture.md` and checks it against the board in the same turn. It gives it every half hour while work runs, and at once whenever the owner asks.
