@@ -622,24 +622,6 @@ void netdev_carrier_changed(struct netdev *nd)
     }
 }
 
-int netdev_name_ok(const char *name, uint32_t len)
-{
-    uint32_t i;
-
-    if (len == 0 || len >= NETDEV_NAME_SIZE || (name[0] == '.' && len == 1) ||
-        (name[0] == '.' && name[1] == '.' && len == 2)) {
-        return 0;
-    }
-    for (i = 0; i < len; i++) {
-        char c = name[i];
-
-        if (c == '\0' || c == '/' || c == ':' || c == ' ' || (c >= '\t' && c <= '\r')) {
-            return 0;
-        }
-    }
-    return 1;
-}
-
 int netdev_rename(struct netdev *nd, const char *name, uint32_t len)
 {
     char want[NETDEV_NAME_SIZE];

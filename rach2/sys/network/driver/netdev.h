@@ -911,10 +911,27 @@ void netdev_unregister(struct netdev *nd);
  * next comparison. Process context, kernel lock held, no net_lock.
  */
 void netdev_withdraw(struct netdev *nd);
+
 /** Whether the `len` bytes at `name`, which need no NUL, may name an
  * interface, as Linux's dev_valid_name judges: 1 to 15 bytes, not "." or
  * "..", and no '/', ':', NUL or white space. */
-int netdev_name_ok(const char *name, uint32_t len);
+static __inline__ int netdev_name_ok(const char *name, uint32_t len)
+{
+    uint32_t i;
+
+    if (len == 0 || len >= NETDEV_NAME_SIZE || (name[0] == '.' && len == 1) ||
+        (name[0] == '.' && name[1] == '.' && len == 2)) {
+        return 0;
+    }
+    for (i = 0; i < len; i++) {
+        char c = name[i];
+
+        if (c == '\0' || c == '/' || c == ':' || c == ' ' || (c >= '\t' && c <= '\r')) {
+            return 0;
+        }
+    }
+    return 1;
+}
 
 /**
  * Rename `nd` to the `len` bytes at `name`, as SIOCSIFNAME and RTM_SETLINK's

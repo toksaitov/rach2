@@ -316,6 +316,15 @@ int netdev_holds(const struct netdev *nd, uint32_t ip)
     return 0;
 }
 
+/** Model netdev_rename, which no request here reaches. */
+int netdev_rename(struct netdev *nd, const char *name, uint32_t len)
+{
+    (void)nd;
+    (void)name;
+    (void)len;
+    return -EOPNOTSUPP;
+}
+
 /** Model netdev_loopback with no addresses, routes or sockets. */
 struct netdev *netdev_loopback(void)
 {
