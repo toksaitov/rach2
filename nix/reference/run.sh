@@ -118,8 +118,8 @@ start()
         sleep 1
     done
     guest 'systemctl is-system-running --wait > /dev/null || systemctl --failed --no-legend
-        until [ -S /run/user/1001/wayland-0 ] || systemctl is-failed -q reference-session; do sleep 1; done
-        ! systemctl is-failed -q reference-session' < /dev/null || fail "the graphical session did not start"
+        until [ -S /run/user/1001/wayland-0 ] || systemctl is-failed -q desktop-session@desktop; do sleep 1; done
+        ! systemctl is-failed -q desktop-session@desktop' < /dev/null || fail "the graphical session did not start"
     echo "reference: started: ssh on 127.0.0.1 port $(cat "$state/port"), the rest in $state"
 }
 

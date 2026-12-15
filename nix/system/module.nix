@@ -7,6 +7,14 @@ let
   pin = (builtins.fromJSON (builtins.readFile ../lock/flake.lock)).nodes.nixpkgs.locked;
 in
 {
+  imports = [
+    ../compat
+    ../desktop
+    ../desktop/logins.nix
+    ../devices
+    ../locales
+  ];
+
   system.stateVersion = "27.05";
 
   # A generation is activated by NixOS's ordinary scripts. The alternatives
@@ -34,10 +42,6 @@ in
       inherit (pin) owner repo rev;
     };
   };
-
-  # A program built for another distribution asks for
-  # /lib64/ld-linux-x86-64.so.2, which nix-ld supplies.
-  programs.nix-ld.enable = true;
 
   services.openssh = {
     enable = true;
