@@ -591,6 +591,25 @@ int cgroup_clone_into(struct process *child, int fd)
     return cgroup_fork_into(child, node->group);
 }
 
+int cgroup2_fd_group(int fd, struct cgroup **out)
+{
+    fd_entry_t *entry = fd_get(current_proc->fds, fd);
+    struct cgroup_node *node;
+
+    if (!entry || !entry->ofd || !entry->ofd->vmnt || entry->ofd->vmnt->type != &cg2_type) {
+        return -EBADF;
+    }
+    node = entry->ofd->vnode;
+    if (!node || node->file) {
+        return -EBADF;
+    }
+    if (node->group->removed) {
+        return -ENOENT;
+    }
+    *out = node->group;
+    return 0;
+}
+
 void cgroup2_start(void)
 {
     int sys, fs;

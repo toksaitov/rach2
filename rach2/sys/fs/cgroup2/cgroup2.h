@@ -40,6 +40,12 @@ int32_t cgroup2_write_control(struct vfs_mount *mnt, struct cgroup_node *node, c
 /** Check permission to move from source to dst, through mnt. */
 int cgroup2_may_move(struct vfs_mount *mnt, struct cgroup *source, struct cgroup *dst);
 
+/** Find the group whose directory the caller's descriptor fd has open, as
+ * Linux's cgroup_get_from_fd finds it for bpf(2). Return 0 with the group,
+ * which the descriptor holds for the call, in *out, -EBADF for a descriptor
+ * that is not of a cgroup2 directory, or -ENOENT for a removed group. */
+int cgroup2_fd_group(int fd, struct cgroup **out);
+
 /** Return nonzero if nsdelegate is enabled for the unified hierarchy. */
 int cgroup2_nsdelegate(void);
 
