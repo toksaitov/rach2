@@ -75,7 +75,9 @@ With
 .Fa size
 0, it returns the number of entries without accessing
 .Fa list .
-The kernel stores at most eight supplementary groups.
+The kernel stores at most
+.Dv NGROUPS_MAX ,
+65536, supplementary groups, in ascending order.
 The effective group ID is not added to this list.
 .Ss System call numbers
 Musl uses the i386 32-bit ID calls:

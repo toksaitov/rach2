@@ -14,7 +14,7 @@
 .Sh DESCRIPTION
 A namespace is a view of one part of the system that the processes in it
 share.
-A process inherits its parent's namespaces of six kinds:
+A process inherits its parent's namespaces of seven kinds:
 .Bl -tag -width "CLONE_NEWUSER"
 .It Dv CLONE_NEWUSER
 A user namespace maps user and group IDs and scopes privilege.
@@ -24,11 +24,15 @@ and
 .Pa gid_map
 map them; see
 .Xr proc 5 .
-The process that makes it is privileged in it and in every namespace it
-owns, until an
+The process that makes it or joins it holds every capability in it and
+in every namespace it owns, with a whole bounding set and no inheritable
+or ambient capability, and keeps them across an
 .Xr execve 2
-or a change of its effective user ID, after which it is privileged there
-only as effective user ID 0 in the namespace.
+or a change of its IDs by the rules of
+.Xr capget 2
+and
+.Xr setuid 2 ,
+which go by its IDs in the namespace.
 A process of the parent namespace with the effective user ID of the
 namespace's maker is privileged in it too, and a process privileged in the
 first user namespace is privileged in every other.
@@ -94,6 +98,12 @@ A UTS namespace has a copy of its parent's host and domain names; see
 .It Dv CLONE_NEWIPC
 An IPC namespace has its own System V objects and POSIX message queues,
 none at first, which end with it.
+.It Dv CLONE_NEWCGROUP
+A cgroup namespace has as its root the cgroup its maker is in, which the
+paths of the cgroup tree its processes see begin from.
+.Pa /proc/ Ns Ar pid Ns Pa /ns/cgroup
+names it; the first is
+.Ql cgroup:[4026531835] .
 .El
 .Pp
 .Fn unshare
@@ -256,10 +266,8 @@ A user or PID namespace would be nested past the limit.
 .Xr proc 5
 .Sh STANDARDS
 These are Linux calls.
-Linux also has cgroup and time namespaces, which this kernel has not, and
-its network namespaces have IPv6 on their loopback interface and take
+Linux also has time namespaces, which this kernel has not, and its
+network namespaces have IPv6 on their loopback interface and take
 interfaces moved into them, where one here has IPv4 on its
 .Ql lo
 alone.
-Linux's user namespaces grant capabilities one by one; here a process has
-all of them in a namespace or none.
