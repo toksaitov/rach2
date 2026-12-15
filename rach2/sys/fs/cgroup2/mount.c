@@ -144,7 +144,6 @@ static int cg2_lookup(struct vfs_mount *mnt, void *dir, const char *name, void *
 {
     const struct cgroup_node *node = dir ? dir : mnt->root;
     struct cgroup *group = node->group;
-    unsigned int file = 0;
 
     if (node->file) {
         return -ENOTDIR;
@@ -160,7 +159,8 @@ static int cg2_lookup(struct vfs_mount *mnt, void *dir, const char *name, void *
         }
         *out = group->nodes;
     } else {
-        file = find_file(group, name);
+        unsigned int file = find_file(group, name);
+
         if (!file) {
             group = find_child(group, name);
             if (!group) {
