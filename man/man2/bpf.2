@@ -1,0 +1,180 @@
+.Dd December 16, 2026
+.Dt BPF 2
+.Os
+.Sh NAME
+.Nm bpf
+.Nd load and attach the device programs of a cgroup
+.Sh SYNOPSIS
+.In linux/bpf.h
+.In sys/syscall.h
+.In unistd.h
+.Ft long
+.Fn syscall SYS_bpf "int cmd" "union bpf_attr *attr" "unsigned int size"
+.Sh DESCRIPTION
+.Fn bpf
+loads eBPF programs of the type
+.Dv BPF_PROG_TYPE_CGROUP_DEVICE
+and attaches them to groups of the cgroup v2 hierarchy, as container
+runtimes and systemd do to limit the devices a group may use.
+Every open of a device and every
+.Xr mknod 2
+of one asks the programs that judge the caller's group, and each must
+answer 1 for the access to go ahead; one that answers 0 makes the call
+fail with
+.Er EPERM .
+.Pp
+.Fa attr
+points at
+.Fa size
+bytes of Linux's
+.Vt union bpf_attr .
+A longer attribute than the kernel knows must be zero past its end.
+Each command needs, as on Linux,
+.Dv CAP_BPF
+or
+.Dv CAP_SYS_ADMIN
+to load,
+.Dv CAP_NET_ADMIN
+or
+.Dv CAP_SYS_ADMIN
+to load, attach, detach and query, and
+.Dv CAP_SYS_ADMIN
+to open a program by its id or list the ids, each held in the first user
+namespace.
+.Bl -tag -width "BPF_OBJ_GET_INFO_BY_FD"
+.It Dv BPF_PROG_LOAD
+checks the program and returns a new close-on-exec descriptor of it.
+The license may be any string and the name up to 15 letters, digits,
+.Ql _
+and
+.Ql \&. .
+With a log level, the log buffer receives the reason for a refusal,
+which names the instruction.
+.It Dv BPF_PROG_ATTACH
+attaches the program
+.Fa attach_bpf_fd
+names to the group whose directory
+.Fa target_fd
+has open, for
+.Dv BPF_CGROUP_DEVICE .
+Its flags are 0, which lets no group below attach a program,
+.Dv BPF_F_ALLOW_OVERRIDE ,
+whose program a group below may replace with its own, or
+.Dv BPF_F_ALLOW_MULTI ,
+which keeps up to 64 programs and runs those of the groups below as well.
+With
+.Dv BPF_F_ALLOW_MULTI ,
+.Dv BPF_F_REPLACE
+puts the program in the place of the one
+.Fa replace_bpf_fd
+names.
+All the programs of one group share one set of flags.
+.It Dv BPF_PROG_DETACH
+detaches the program
+.Fa attach_bpf_fd
+names from the group, which with flags other than
+.Dv BPF_F_ALLOW_MULTI
+loses its one program whatever the descriptor names.
+.It Dv BPF_PROG_QUERY
+gives the group's attach flags, its number of programs and up to
+.Fa prog_cnt
+of their ids; with
+.Dv BPF_F_QUERY_EFFECTIVE ,
+the programs that judge its members: its own, then those of each group
+above it while none have been found or that group attached them with
+.Dv BPF_F_ALLOW_MULTI .
+.It Dv BPF_PROG_GET_FD_BY_ID
+returns a new descriptor of the loaded program whose id is given.
+.It Dv BPF_PROG_GET_NEXT_ID
+gives the least id of a loaded program above the one given.
+.It Dv BPF_OBJ_GET_INFO_BY_FD
+fills a
+.Vt struct bpf_prog_info
+for a program's descriptor: its type, id, tag, name, the user that loaded
+it, the time of the load and, for a caller with
+.Dv CAP_BPF ,
+its instructions.
+.El
+.Pp
+A program runs on Linux's
+.Vt struct bpf_cgroup_dev_ctx :
+the access in the high half of the first word,
+.Dv BPF_DEVCG_ACC_MKNOD ,
+.Dv BPF_DEVCG_ACC_READ
+and
+.Dv BPF_DEVCG_ACC_WRITE ,
+and in the low half the type, 1 for a block device and 2 for a character
+device; then the major and the minor.
+The checker accepts loads of these fields through the context pointer the
+program starts with in R1, the ALU operations other than multiplication,
+division, modulo and byte swaps, forward jumps and exit, the
+instructions the device programs of runc and systemd use.
+It refuses a program that reaches an instruction by no path, jumps back
+or out of the program, reads a register no path has set, changes,
+compares or returns the context pointer, reads past the context, or may
+return other than 0 or 1.
+.Pp
+A program lives while a descriptor or a group holds it.
+A group below inherits the programs of the groups above as the effective
+list gives them, and neither
+.Xr execve 2
+nor a change of user changes what a process may open.
+.Sh RETURN VALUES
+.Dv BPF_PROG_LOAD
+and
+.Dv BPF_PROG_GET_FD_BY_ID
+return a descriptor; the other commands return 0.
+On an error \-1 is returned and
+.Va errno
+is set.
+.Sh ERRORS
+.Bl -tag -width Er
+.It Bq Er E2BIG
+The attribute or the information is longer than a page or not zero past
+what the kernel knows, the program has more than 4096 instructions, or
+the group holds 64 programs.
+.It Bq Er EACCES
+The checker refused a register or context access.
+.It Bq Er EBADF
+A descriptor is not open, or the target is not a directory of the cgroup2
+file system.
+.It Bq Er EBADFD
+.Dv BPF_OBJ_GET_INFO_BY_FD
+was given a descriptor that is not open.
+.It Bq Er EFAULT
+An address points outside the caller's memory.
+.It Bq Er EINVAL
+The command, program type, attach type or a flag is not one the call
+takes, a field that must be zero is not, the checker refused an
+instruction, a descriptor names something other than a program, the
+program is attached to the group already, or
+.Dv BPF_PROG_DETACH
+with
+.Dv BPF_F_ALLOW_MULTI
+named no program.
+.It Bq Er ENOENT
+The group was removed, it holds no program to detach or replace, or no
+program has the id.
+.It Bq Er ENOMEM
+The kernel had no memory for the program.
+.It Bq Er ENOSPC
+.Dv BPF_PROG_QUERY
+found more programs than
+.Fa prog_cnt
+has room for; the first ones were copied.
+.It Bq Er EPERM
+The caller lacks the capability, a group above holds a program that does
+not let this group attach one, or the group's programs were attached with
+other flags.
+.El
+.Sh SEE ALSO
+.Xr mknod 2 ,
+.Xr open 2 ,
+.Xr cgroup2 5
+.Sh STANDARDS
+Linux.
+Rach2 takes only the commands and the program type above: maps, the other
+program types, links, BTF and pinning answer
+.Er EINVAL .
+A program's tag is the start of the SHA-256 of its instructions, where
+Linux takes SHA-1.
