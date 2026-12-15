@@ -68,7 +68,7 @@ static void on_wake(void *data, uint64_t count)
     (void)count;
 }
 
-/** Keep the old image on position-only updates. Cursor id zero hides it. */
+/** Keep the old cursor when the buffer carries no update. */
 static void update_cursor(struct pipewire_capture *p, const struct spa_buffer *buf)
 {
     const struct spa_meta *meta = spa_buffer_find_meta(buf, SPA_META_Cursor);
@@ -77,19 +77,22 @@ static void update_cursor(struct pipewire_capture *p, const struct spa_buffer *b
     const struct spa_meta_bitmap *bitmap;
     const uint8_t *pixels;
     uint32_t x, y, w, h;
+    int visible, red, green, blue, alpha;
 
     if (!meta || meta->size < sizeof(*cur))
         return;
     cur = meta->data;
-    if (p->have_cursor && (c->visible != (cur->id != 0) ||
-                          (cur->id && (c->x != cur->position.x || c->y != cur->position.y))))
-        p->cursor_changed = 1;
-    if (!p->have_cursor)
-        p->cursor_changed = 1;
-    c->visible = cur->id != 0;
-    p->have_cursor = 1;
-    if (!c->visible)
+    if (!spa_meta_cursor_is_valid(cur))
         return;
+    visible = cur->position.x >= 0 && cur->position.y >= 0 &&
+                  (uint32_t)cur->position.x < p->format.size.width &&
+                  (uint32_t)cur->position.y < p->format.size.height;
+
+    if (!p->have_cursor || c->visible != visible || c->x != cur->position.x ||
+        c->y != cur->position.y)
+        p->cursor_changed = 1;
+    p->have_cursor = 1;
+    c->visible = visible;
     c->x = cur->position.x;
     c->y = cur->position.y;
     if (!cur->bitmap_offset || cur->bitmap_offset % _Alignof(struct spa_meta_bitmap) ||
@@ -98,8 +101,24 @@ static void update_cursor(struct pipewire_capture *p, const struct spa_buffer *b
     bitmap = SPA_MEMBER(cur, cur->bitmap_offset, const struct spa_meta_bitmap);
     w = bitmap->size.width;
     h = bitmap->size.height;
-    if (bitmap->format != SPA_VIDEO_FORMAT_BGRA && bitmap->format != SPA_VIDEO_FORMAT_RGBA)
+    switch (bitmap->format) {
+    case SPA_VIDEO_FORMAT_BGRA:
+    case SPA_VIDEO_FORMAT_RGBA:
+        red = bitmap->format == SPA_VIDEO_FORMAT_BGRA ? 2 : 0;
+        green = 1;
+        blue = 2 - red;
+        alpha = 3;
+        break;
+    case SPA_VIDEO_FORMAT_ARGB:
+    case SPA_VIDEO_FORMAT_ABGR:
+        red = bitmap->format == SPA_VIDEO_FORMAT_ARGB ? 1 : 3;
+        green = 2;
+        blue = 4 - red;
+        alpha = 0;
+        break;
+    default:
         return;
+    }
     if (w == 0 || h == 0 || w > CURSOR_SIDE || h > CURSOR_SIDE ||
         bitmap->stride < (int32_t)(w * 4) || bitmap->offset < sizeof(*bitmap) ||
         (uint64_t)cur->bitmap_offset + bitmap->offset + (uint64_t)bitmap->stride * (h - 1) + w * 4 >
@@ -110,11 +129,9 @@ static void update_cursor(struct pipewire_capture *p, const struct spa_buffer *b
         const uint8_t *row = pixels + (size_t)y * bitmap->stride;
 
         for (x = 0; x < w; x++, row += 4) {
-            unsigned r = row[bitmap->format == SPA_VIDEO_FORMAT_BGRA ? 2 : 0];
-            unsigned g = row[1];
-            unsigned b = row[bitmap->format == SPA_VIDEO_FORMAT_BGRA ? 0 : 2];
-
-            p->cursor_pixels[y * w + x] = (uint32_t)row[3] << 24 | r << 16 | g << 8 | b;
+            p->cursor_pixels[y * w + x] =
+                (uint32_t)row[alpha] << 24 | (uint32_t)row[red] << 16 |
+                (uint32_t)row[green] << 8 | row[blue];
         }
     }
     c->argb = p->cursor_pixels;
@@ -240,15 +257,19 @@ static void on_format(void *data, uint32_t id, const struct spa_pod *param)
     p->dmabuf = spa_pod_find_prop(param, NULL, SPA_FORMAT_VIDEO_modifier) != NULL;
     types = p->dmabuf ? 1 << SPA_DATA_DmaBuf : (1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr);
     params[0] = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
-                                           SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(6, 3, 8),
+                                           SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(6, 2, 8),
                                            SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(types));
     params[1] = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
                                            SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header),
                                            SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_header)));
     params[2] = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
                                            SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Cursor),
-                                           SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_cursor) +
-                                               sizeof(struct spa_meta_bitmap) + CURSOR_SIDE * CURSOR_SIDE * 4));
+                                           SPA_PARAM_META_size, SPA_POD_CHOICE_RANGE_Int(
+                                               sizeof(struct spa_meta_cursor) + sizeof(struct spa_meta_bitmap) +
+                                                   64 * 64 * 4,
+                                               sizeof(struct spa_meta_cursor),
+                                               sizeof(struct spa_meta_cursor) + sizeof(struct spa_meta_bitmap) +
+                                                   CURSOR_SIDE * CURSOR_SIDE * 4));
     pw_stream_update_params(p->stream, params, 3);
 }
 
