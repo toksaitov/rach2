@@ -50,16 +50,33 @@ $(WAYLAND_OBJ): $(BUILD)/capture/wlr-screencopy.c
 	$(CC) $(CFLAGS) -c -o $@ $<
 endif
 
+ENCODER_PKGS = libavcodec libavutil libva libdrm egl glesv2 gbm
+ifeq ($(shell $(PKG_CONFIG) --exists $(ENCODER_PKGS) && echo yes),yes)
+CAPTURE_SRC += vaapi/encoder.c vaapi/convert.c vaapi/vpp.c vaapi/egl.c
+CFLAGS += -DRDP_HAVE_ENCODERS -I vaapi $(shell $(PKG_CONFIG) --cflags $(ENCODER_PKGS))
+LDLIBS += $(shell $(PKG_CONFIG) --libs $(ENCODER_PKGS))
+TOOLS += $(BUILD)/rdp-encodebench
+TOOL_OBJ += $(BUILD)/capture/encodebench.o
+endif
+
+ifeq ($(shell $(PKG_CONFIG) --exists gio-unix-2.0 && echo yes),yes)
+TOOLS += $(BUILD)/rdp-portal
+TOOL_OBJ += $(BUILD)/capture/portal.o
+$(BUILD)/capture/portal.o: CFLAGS += $(shell $(PKG_CONFIG) --cflags gio-unix-2.0)
+$(BUILD)/rdp-portal: $(BUILD)/capture/portal.o
+	$(CC) -o $@ $^ $(shell $(PKG_CONFIG) --libs gio-unix-2.0)
+endif
+
 CAPTURE_OBJ = $(CAPTURE_SRC:%.c=$(BUILD)/%.o) $(WAYLAND_OBJ)
 CAPTURE_LIB = $(BUILD)/librdpcapture.a
 
-OBJECTS = $(CAPTURE_OBJ) $(BUILD)/capture/capdump.o
+OBJECTS = $(CAPTURE_OBJ) $(BUILD)/capture/capdump.o $(TOOL_OBJ)
 
 .PHONY: all capture clean
 
 all: capture
 
-capture: $(CAPTURE_LIB) $(BUILD)/rdp-capdump
+capture: $(CAPTURE_LIB) $(BUILD)/rdp-capdump $(TOOLS)
 
 $(CAPTURE_LIB): $(CAPTURE_OBJ)
 	@mkdir -p $(dir $@)
@@ -67,6 +84,9 @@ $(CAPTURE_LIB): $(CAPTURE_OBJ)
 	$(AR) rcs $@ $^
 
 $(BUILD)/rdp-capdump: $(BUILD)/capture/capdump.o $(CAPTURE_LIB)
+	$(CC) -o $@ $^ $(LDLIBS)
+
+$(BUILD)/rdp-encodebench: $(BUILD)/capture/encodebench.o $(CAPTURE_LIB)
 	$(CC) -o $@ $^ $(LDLIBS)
 
 clean:
