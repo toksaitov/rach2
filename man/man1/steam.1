@@ -57,11 +57,15 @@ and
 to it and runs
 .Pa steam.sh
 there.
-That script unpacks the Steam Runtime, Valve's own libraries for the
-client and for games, downloads the current client into the same
-directory, and runs the client, a 32-bit program that needs only the
-root's i386 C library, with the Steam Runtime's libraries before the
-root's.
+That script runs Valve's 32-bit bootstrapper, which needs only the
+root's i386 C library.
+The bootstrapper downloads the current client and the Steam Linux
+Runtime, Valve's own libraries for the client and for games, into the
+same directory, some 3.2 GiB, which takes 4.7 GiB while the download is
+unpacked.
+It then starts the client, a 64-bit program, in the runtime's
+container, which Valve's pressure-vessel makes in a user namespace with
+the root's graphics drivers and the runtime's other libraries.
 Later starts run
 .Pa steam.sh
 in the user's Steam directory directly, so the client updates itself
@@ -108,8 +112,8 @@ replaces, so that the menu runs
 Valve's rules for game controllers, which the session's
 systemd-udevd reads
 .It Pa ~/.local/share/Steam
-the user's Steam directory: the client, the Steam Runtime, settings and
-the default library of games
+the user's Steam directory: the client, the Steam Linux Runtime,
+settings and the default library of games
 .It Pa ~/.steam
 links to it, and the process number of the running client in
 .Pa steam.pid
