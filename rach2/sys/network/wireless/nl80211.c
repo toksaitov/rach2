@@ -258,7 +258,7 @@
 #define GROUP_MLME   3
 #define GROUP_VENDOR 4
 
-#define MAX_STATIONS NETDEV_MAX
+#define MAX_STATIONS NETDEV_CARDS
 #define MAX_REGS     32  /* frame registrations of one interface */
 #define LEAVE_SETTLE 150 /* ms from a frame of leaving to a join of that AP */
 #define MAX_MATCH    64  /* bytes of a registration's match */

@@ -392,21 +392,6 @@ static int tap_not_capable(const struct tap *t)
            !net_admin();
 }
 
-/** Whether `name` may name an interface, as Linux's dev_valid_name judges:
- * not "." or "..", and no '/', ':' or white space. */
-static int tap_name_ok(const char *name)
-{
-    if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
-        return 0;
-    }
-    for (; *name; name++) {
-        if (*name == '/' || *name == ':' || *name == ' ' || (*name >= '\t' && *name <= '\r')) {
-            return 0;
-        }
-    }
-    return 1;
-}
-
 /** The first '%' of `s`, or NULL. */
 static const char *tap_percent(const char *s)
 {
@@ -444,7 +429,7 @@ static int tap_scan_back(int i, const char *tail)
  * ENFILE when its name exists. A digit after the `%d` is read back with
  * the number, so a00 takes 0 from a%d0 and a01 takes none from a%d1.
  * 0; -EINVAL for a name, or a template once filled in, longer than the
- * kernel's interfaces hold, one dev_valid_name refuses, or a '%' that is
+ * kernel's interfaces hold, one `netdev_name_ok` refuses, or a '%' that is
  * not one `%d`; -ENFILE.
  */
 static int32_t tap_pick_name(const char *name, const char *dflt, char *out)
@@ -456,7 +441,7 @@ static int32_t tap_pick_name(const char *name, const char *dflt, char *out)
     if (name[0] == '\0') {
         name = dflt;
     }
-    if (!tap_name_ok(name)) {
+    if (!netdev_name_ok(name, (uint32_t)k_strlen(name))) {
         return -EINVAL;
     }
     pct = tap_percent(name);

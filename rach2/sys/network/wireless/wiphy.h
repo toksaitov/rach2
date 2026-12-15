@@ -7,7 +7,7 @@
 #include "../driver/netdev.h"
 #include "../../rfkill.h"
 
-#define WLAN_MAX_RADIOS NETDEV_MAX
+#define WLAN_MAX_RADIOS NETDEV_CARDS
 #define WLAN_ETH_P_PAE  0x888e
 
 struct wlan_request;

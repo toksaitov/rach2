@@ -842,13 +842,26 @@ wireless stations use nl80211 instead of wireless extensions.
 .Dv SIOCSIFNETMASK ,
 .Dv SIOCSIFBRDADDR ,
 .Dv SIOCSIFFLAGS ,
-and
 .Dv SIOCSIFMTU
+and
+.Dv SIOCSIFNAME
 require effective user ID 0.
 They set the address, netmask or broadcast address,
 change the interface's
 .Dv IFF_UP
-state, or set its MTU.
+state, set its MTU, or rename it.
+A name has 1 to 15 bytes without
+.Ql / ,
+.Ql \&:
+or white space, else
+.Er EINVAL ;
+an interface that is up is
+.Er EBUSY ,
+a name another interface has
+.Er EEXIST ,
+and
+.Ql lo
+.Er EOPNOTSUPP .
 A card takes an MTU from 68 to 1500 and
 .Li lo
 only 65536; any other is

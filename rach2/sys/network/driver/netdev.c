@@ -45,7 +45,7 @@
  * since, as a virtio network device unbound, has its bit in `gone`: it is
  * listed no more, and its record is never used again, so that a pointer to
  * it kept somewhere reaches no other interface. */
-static struct netdev ifaces[NETDEV_MAX + 1];
+static struct netdev ifaces[NETDEV_CARDS + 1];
 static int niface;
 static unsigned gone;
 static struct netdev *extra[NETDEV_MAX];
@@ -55,14 +55,44 @@ static int next_index;
 /* Whether `lo` stands after the cards, in ifaces[niface]. */
 static int lo_ready;
 
+/* The `nlisted` interfaces in the order `netdev_at` gives them: the cards
+ * still there, those registered since, then `lo`. `relist` makes the list
+ * again after each change, with interrupts off, so that a reader in an
+ * interrupt sees the whole of one list or of the next. */
+static struct netdev *listed[NETDEV_SLOTS];
+static int nlisted;
+
+/** Make `listed` again from the cards, the registered interfaces and `lo`.
+ * Interrupts off. */
+static void relist(void)
+{
+    int i, n = 0;
+
+    for (i = 0; i < niface; i++) {
+        if (!(gone & 1u << i)) {
+            listed[n++] = &ifaces[i];
+        }
+    }
+    for (i = 0; i < nextra; i++) {
+        listed[n++] = extra[i];
+    }
+    if (lo_ready) {
+        listed[n++] = &ifaces[niface];
+    }
+    for (i = n; i < nlisted; i++) {
+        listed[i] = 0;
+    }
+    nlisted = n;
+}
+
 /* What the probe keeps of each card, so that its driver can let the card go
  * and take it back (`netdev_release`, `netdev_reclaim`): the driver, the
  * card's number among the driver's, whether the card is away, and the table
  * that stands in for the driver's while it is. */
-static const struct netdev_ops *card_ops[NETDEV_MAX];
-static int card_nth[NETDEV_MAX];
-static int card_away[NETDEV_MAX];
-static struct netdev_ops away_ops[NETDEV_MAX];
+static const struct netdev_ops *card_ops[NETDEV_CARDS];
+static int card_nth[NETDEV_CARDS];
+static int card_away[NETDEV_CARDS];
+static struct netdev_ops away_ops[NETDEV_CARDS];
 
 /* The reason the last probe's last failed card gave (`netdev_error`). A
  * driver that answers absent leaves it as it is, so that one card's absence
@@ -75,44 +105,19 @@ static const struct netdev_ops *const drivers[] = {&rtl8139_netdev, &e1000_netde
 
 #define NETDEV_COUNT ((int)(sizeof(drivers) / sizeof(drivers[0])))
 
-/** The probe's cards still listed. */
-static int probe_listed(void)
-{
-    int i, n = 0;
-
-    for (i = 0; i < niface; i++) {
-        n += !(gone & 1u << i);
-    }
-    return n;
-}
-
 int netdev_count(void)
 {
-    return probe_listed() + nextra;
+    return nlisted - lo_ready;
 }
 
 struct netdev *netdev_at(int n)
 {
-    int i, cards = probe_listed();
-
-    if (n < 0) {
-        return 0;
-    }
-    if (n < cards) {
-        for (i = 0; i < niface; i++) {
-            if (!(gone & 1u << i) && n-- == 0) {
-                return &ifaces[i];
-            }
-        }
-    }
-    if (n >= cards && n < cards + nextra)
-        return extra[n - cards];
-    return n == cards + nextra && lo_ready ? &ifaces[niface] : 0;
+    return n >= 0 && n < nlisted ? listed[n] : 0;
 }
 
 int netdev_listed(void)
 {
-    return netdev_count() + lo_ready;
+    return nlisted;
 }
 
 struct netdev *netdev_loopback(void)
@@ -167,6 +172,7 @@ static void loopback_up(void)
     nd->up = 1;
     lo_ready = 1;
     next_index = niface + 2;
+    relist();
 }
 
 /** Whether the IPv6 addresses at `a` and `b` are the same. */
@@ -420,7 +426,7 @@ static int nicfail_at(void)
  * bus mastering and no interface is left through which the shutdown could
  * stop it; its slot of `ifaces` is given to the next card. Its reason, the
  * driver's error or the boot line's refusal, replaces `probe_error`. The
- * limit of `NETDEV_MAX` failures ends a driver that never answers absent.
+ * limit of `NETDEV_CARDS` failures ends a driver that never answers absent.
  */
 int netdev_probe(void)
 {
@@ -428,7 +434,7 @@ int netdev_probe(void)
     int fail_at = nicfail_at();
     int found = 0;
 
-    for (i = 0; i <= NETDEV_MAX; i++) {
+    for (i = 0; i <= NETDEV_CARDS; i++) {
         netdev_addr_free(&ifaces[i]);
     }
     niface = 0;
@@ -438,7 +444,7 @@ int netdev_probe(void)
         int nth;
         int failures = 0;
 
-        for (nth = 0; niface < NETDEV_MAX && failures < NETDEV_MAX; nth++) {
+        for (nth = 0; niface < NETDEV_CARDS && failures < NETDEV_CARDS; nth++) {
             struct netdev *nd = &ifaces[niface];
             int verdict;
             int refused;
@@ -616,6 +622,59 @@ void netdev_carrier_changed(struct netdev *nd)
     }
 }
 
+int netdev_name_ok(const char *name, uint32_t len)
+{
+    uint32_t i;
+
+    if (len == 0 || len >= NETDEV_NAME_SIZE || (name[0] == '.' && len == 1) ||
+        (name[0] == '.' && name[1] == '.' && len == 2)) {
+        return 0;
+    }
+    for (i = 0; i < len; i++) {
+        char c = name[i];
+
+        if (c == '\0' || c == '/' || c == ':' || c == ' ' || (c >= '\t' && c <= '\r')) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int netdev_rename(struct netdev *nd, const char *name, uint32_t len)
+{
+    char want[NETDEV_NAME_SIZE];
+    uint32_t flags, i;
+
+    while (len > 0 && name[len - 1] == '\0') {
+        len--;
+    }
+    if (!netdev_name_ok(name, len)) {
+        return -EINVAL;
+    }
+    k_memcpy(want, name, len);
+    want[len] = '\0';
+    for (i = 0; i <= len && want[i] == nd->name[i]; i++) {
+    }
+    if (i > len) {
+        return 0;
+    }
+    if (nd->loopback) {
+        return -EOPNOTSUPP;
+    }
+    if (nd->up) {
+        return -EBUSY;
+    }
+    if (netdev_by_name(want)) {
+        return -EEXIST;
+    }
+    klog(KLOG_INFO, "net", "%s: renamed %s", nd->name, want);
+    flags = net_lock();
+    k_memset(nd->name, 0, sizeof(nd->name));
+    k_memcpy(nd->name, want, len);
+    net_unlock(flags);
+    return 0;
+}
+
 void netdev_name_eth(struct netdev *nd)
 {
     int n;
@@ -629,23 +688,29 @@ void netdev_name_eth(struct netdev *nd)
 }
 
 /** Attach an interface after the probe without moving any existing interface
- * record. */
+ * record. A slot is found by looking at every listed interface's, which is
+ * done once for each registration. */
 int netdev_register(struct netdev *nd)
 {
-    unsigned used = 0;
+    uint32_t flags;
     int i, slot;
 
     if (!nd || !nd->ops || !nd->ops->tx || !nd->name[0] || netdev_by_name(nd->name))
         return -EINVAL;
     if (netdev_count() >= NETDEV_MAX || next_index <= 0 || next_index == 0x7fffffff)
         return -ENOSPC;
-    for (i = 0; i < netdev_listed(); ++i)
-        used |= 1u << netdev_slot(netdev_at(i));
-    for (slot = 1; slot <= NETDEV_MAX + 1 && (used & (1u << slot)); ++slot) {
+    for (slot = 1; slot <= NETDEV_SLOTS; ++slot) {
+        for (i = 0; i < nlisted && netdev_slot(listed[i]) != slot; ++i) {
+        }
+        if (i == nlisted)
+            break;
     }
+    flags = net_lock();
     nd->slot = slot;
     nd->index = next_index++;
     extra[nextra++] = nd;
+    relist();
+    net_unlock(flags);
     return 0;
 }
 
@@ -670,6 +735,7 @@ void netdev_unregister(struct netdev *nd)
         extra[--nextra] = 0;
     }
 done:
+    relist();
     netdev_addr_free(nd);
     net_unlock(flags);
 }
