@@ -91,7 +91,7 @@ static uint32_t procfs_ino_netroute(void);
 static uint32_t procfs_ino_netarp(void);
 static uint32_t procfs_ino_nettcp(void);
 static uint32_t procfs_fd_ino(struct fd_entry *e);
-static uint32_t procfs_ino_pid(int pid);
+static uint32_t procfs_ino_node(const struct vpath *vp, int id);
 static uint32_t procfs_task_links(int pid);
 static int procfs_pid_owner(int pid, uint32_t mode, uint32_t *uid, uint32_t *gid);
 static int procfs_oom_owner(int pid, uint32_t *uid, uint32_t *gid);

@@ -1522,9 +1522,10 @@ int procfs_readlink_exe(int pid, char *buf, int cap)
 }
 
 /** The inode number of a /proc/PID directory, which no row reads: 0. */
-uint32_t procfs_ino_pid(int pid)
+uint32_t procfs_ino_node(const struct vpath *vp, int id)
 {
-    (void)pid;
+    (void)vp;
+    (void)id;
     return 0;
 }
 

@@ -398,9 +398,12 @@ int sysfs_pci_attr_present(int key, int attr);
  * when `e` is no such descriptor. */
 uint32_t procfs_fd_ino(struct fd_entry *e);
 
-/** The inode of the directory of process `pid` under /proc, which its files
- * share: a base and the low 16 bits of `pid`. */
-uint32_t procfs_ino_pid(int pid);
+/** The inode of the node `vp` under /proc/PID of the process or thread of the
+ * kernel's id `id`: one for each of its directories, files and links, and
+ * others for the same under PID's `task`, so that a walk of the tree meets no
+ * directory inside itself. It takes the low 21 bits of `id`, and of a
+ * descriptor's number the low six. */
+uint32_t procfs_ino_node(const struct vpath *vp, int id);
 
 /** The owner of a node of process `pid` under /proc, whose full type and
  * permission bits are `mode`: its effective IDs for a directory of mode

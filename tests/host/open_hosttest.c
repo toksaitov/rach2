@@ -2818,9 +2818,10 @@ int procfs_readlink_fd(int pid, int fd, char *buf, int cap)
 }
 
 /** The replacement task has an inode of its own. */
-uint32_t procfs_ino_pid(int pid)
+uint32_t procfs_ino_node(const struct vpath *vp, int id)
 {
-    if (reused_pid && pid == reused_pid)
+    (void)vp;
+    if (reused_pid && id == reused_pid)
         return 71;
     check(0, "unexpected /proc lookup");
     return 0;

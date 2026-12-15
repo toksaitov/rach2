@@ -188,7 +188,7 @@
 #define SYSFS_INO_USB       0x80000000u
 #define SYSFS_INO_FILE      0x40000000u
 #define PROCFS_INO_SYS      0x3C000u /* and the entries of /proc/sys after it, below /proc/self */
-#define PROCFS_INO_PID_BASE 0x200u
+#define PROCFS_INO_PID_BASE 0x40000000u
 
 /* A file of /proc that is one text for the whole system: the kind of its
  * node, the origin its descriptor records, and its inode number. */
@@ -4208,6 +4208,7 @@ uint32_t procfs_fd_ino(struct fd_entry *e)
 {
     struct procfs_file *pf;
     const struct procfs_global *g;
+    struct vpath vp;
 
     if (!e || e->type != FD_TYPE_PROC || !e->priv) {
         return 0;
@@ -4238,12 +4239,55 @@ uint32_t procfs_fd_ino(struct fd_entry *e)
     if (pf->origin_file == SYNTH_PROC_BUS_INPUT) {
         return procfs_ino_bus(pf->origin_pid, 0);
     }
-    return procfs_ino_pid(pf->origin_pid);
+    if (pf->vp.kind == VNODE_PROC_FILE || pf->vp.kind == VNODE_PROC_FDINFO) {
+        return procfs_ino_node(&pf->vp, pf->origin_pid);
+    }
+    vp.kind = VNODE_PROC_FILE;
+    vp.procfile = pf->origin_file;
+    vp.tid = pf->origin_task;
+    return procfs_ino_node(&vp, pf->origin_pid);
 }
 
-uint32_t procfs_ino_pid(int pid)
+/** The number of the node `vp` among those of its process or thread, below
+ * 256. The files come at 16 more than their kind, the registered ones after
+ * them, and the descriptors' links and their records by the low six bits of
+ * the descriptor. */
+static uint32_t procfs_node_number(const struct vpath *vp)
 {
-    return PROCFS_INO_PID_BASE + (uint32_t)(pid & 0xffff);
+    switch (vp->kind) {
+    case VNODE_PROC_TASK_DIR:
+        return 1;
+    case VNODE_PROC_FD_DIR:
+        return 2;
+    case VNODE_PROC_FDINFO_DIR:
+        return 3;
+    case VNODE_PROC_NS_DIR:
+        return 4;
+    case VNODE_PROC_EXE:
+        return 5;
+    case VNODE_PROC_CWD:
+        return 6;
+    case VNODE_PROC_ROOT:
+        return 7;
+    case VNODE_PROC_NS_LINK:
+        return 8u + (uint32_t)vp->procfd;
+    case VNODE_PROC_FILE:
+        return vp->procfile >= SYNTH_PROC_REGISTERED
+                   ? 112u + (uint32_t)(vp->procfile - SYNTH_PROC_REGISTERED)
+                   : 16u + (uint32_t)vp->procfile;
+    case VNODE_PROC_FD_LINK:
+        return 128u + ((uint32_t)vp->procfd & 63u);
+    case VNODE_PROC_FDINFO:
+        return 192u + ((uint32_t)vp->procfd & 63u);
+    default:
+        return 0;
+    }
+}
+
+uint32_t procfs_ino_node(const struct vpath *vp, int id)
+{
+    return PROCFS_INO_PID_BASE | ((uint32_t)id & 0x1fffffu) << 9 | (vp->tid != 0 ? 0x100u : 0u) |
+           procfs_node_number(vp);
 }
 
 /**
@@ -9803,7 +9847,7 @@ uint32_t procfs_fd_link_ino(const struct vpath *vp, int id)
     int node[4];
 
     if (!procfs_node_of(vp, id, node)) {
-        return procfs_ino_pid(id);
+        return procfs_ino_node(vp, id);
     }
     for (o = procfs_owned; o; o = o->next) {
         if (procfs_same_node(o->node, node)) {
@@ -9818,7 +9862,7 @@ uint32_t procfs_fd_link_ino(const struct vpath *vp, int id)
             }
         }
     }
-    return previous ? 0x80000000u | (uint32_t)previous : procfs_ino_pid(id);
+    return previous ? 0x80000000u | (uint32_t)previous : procfs_ino_node(vp, id);
 }
 
 /**
@@ -9837,7 +9881,7 @@ static void procfs_own(struct synth_owner *o, const struct vpath *vp, int id)
     if (vp->kind == VNODE_PROC_FD_LINK) {
         o->ino = procfs_fd_link_ino(vp, id);
     } else {
-        o->ino = procfs_ino_pid(id);
+        o->ino = procfs_ino_node(vp, id);
     }
     o->kept = 1;
     o->next = procfs_owned;

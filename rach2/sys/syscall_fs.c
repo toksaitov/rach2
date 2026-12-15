@@ -11118,7 +11118,7 @@ static int32_t synth_stat_pid_dir(const struct vpath *vp, struct kstat *kst, int
         return -ENOENT;
     }
     kst->st_mode = synth_pid_dir_mode(vp);
-    kst->st_ino = procfs_ino_pid(id);
+    kst->st_ino = procfs_ino_node(vp, id);
     synth_pid_owner(id, kst);
     if (vp->kind == VNODE_PROC_TASK_DIR) {
         kst->st_nlink = procfs_task_links(id);
@@ -11353,7 +11353,7 @@ static int32_t synth_stat_node(const struct vpath *vp, struct kstat *kst, int fo
         }
         kst->st_dev = PROCFS_FSID;
         kst->st_mode = 0120777; /* S_IFLNK | 0777 */
-        kst->st_ino = procfs_ino_pid(rpid);
+        kst->st_ino = procfs_ino_node(vp, rpid);
         synth_pid_owner(rpid, kst);
         return 0;
     }
@@ -11376,7 +11376,7 @@ static int32_t synth_stat_node(const struct vpath *vp, struct kstat *kst, int fo
         }
         kst->st_dev = PROCFS_FSID;
         kst->st_mode = 0120777; /* S_IFLNK | 0777 */
-        kst->st_ino = procfs_ino_pid(rpid);
+        kst->st_ino = procfs_ino_node(vp, rpid);
         synth_pid_owner(rpid, kst);
         return 0;
     }
@@ -11392,7 +11392,7 @@ static int32_t synth_stat_node(const struct vpath *vp, struct kstat *kst, int fo
         }
         kst->st_dev = PROCFS_FSID;
         kst->st_mode = S_IFREG | 0444;
-        kst->st_ino = procfs_ino_pid(procfs_resolve_id(vp));
+        kst->st_ino = procfs_ino_node(vp, procfs_resolve_id(vp));
         synth_pid_owner(procfs_resolve_id(vp), kst);
         if (synth_proc_writable(vp->procfile)) {
             kst->st_mode = S_IFREG | 0644;
@@ -11409,7 +11409,7 @@ static int32_t synth_stat_node(const struct vpath *vp, struct kstat *kst, int fo
         }
         kst->st_dev = PROCFS_FSID;
         kst->st_mode = S_IFREG | 0444;
-        kst->st_ino = procfs_ino_pid(rpid);
+        kst->st_ino = procfs_ino_node(vp, rpid);
         synth_pid_owner(rpid, kst);
         return 0;
     }
@@ -21947,6 +21947,72 @@ static void synth_u32_str(char *out, uint32_t v)
     out[i] = '\0';
 }
 
+/** Entry `n` of the directory of a process, or of its thread `tid` when that
+ * is not 0: its name in `name`, its type in `*dtype` and its node in `vp`,
+ * and 1; or 0 past the last. */
+static int synth_pid_entry(int tid, int n, char *name, uint8_t *dtype, struct vpath *vp)
+{
+    static const struct {
+        const char *name;
+        uint8_t type;
+        int kind;     /* VNODE_PROC_* */
+        int procfile; /* of a file, SYNTH_PROC_* */
+    } files[] = {{"stat", DT_REG, VNODE_PROC_FILE, SYNTH_PROC_STAT},
+                 {"cmdline", DT_REG, VNODE_PROC_FILE, SYNTH_PROC_CMDLINE},
+                 {"fd", DT_DIR, VNODE_PROC_FD_DIR, 0},
+                 {"maps", DT_REG, VNODE_PROC_FILE, SYNTH_PROC_MAPS},
+                 {"smaps", DT_REG, VNODE_PROC_FILE, SYNTH_PROC_SMAPS},
+                 {"status", DT_REG, VNODE_PROC_FILE, SYNTH_PROC_STATUS},
+                 {"statm", DT_REG, VNODE_PROC_FILE, SYNTH_PROC_STATM},
+                 {"auxv", DT_REG, VNODE_PROC_FILE, SYNTH_PROC_AUXV},
+                 {"environ", DT_REG, VNODE_PROC_FILE, SYNTH_PROC_ENVIRON},
+                 {"comm", DT_REG, VNODE_PROC_FILE, SYNTH_PROC_COMM},
+                 {"mem", DT_REG, VNODE_PROC_FILE, SYNTH_PROC_MEM},
+                 {"oom_score_adj", DT_REG, VNODE_PROC_FILE, SYNTH_PROC_OOM_ADJ},
+                 {"mounts", DT_REG, VNODE_PROC_FILE, SYNTH_PROC_PIDMOUNTS},
+                 {"mountinfo", DT_REG, VNODE_PROC_FILE, SYNTH_PROC_MOUNTINFO},
+                 {"limits", DT_REG, VNODE_PROC_FILE, SYNTH_PROC_LIMITS},
+                 {"uid_map", DT_REG, VNODE_PROC_FILE, SYNTH_PROC_UID_MAP},
+                 {"gid_map", DT_REG, VNODE_PROC_FILE, SYNTH_PROC_GID_MAP},
+                 {"setgroups", DT_REG, VNODE_PROC_FILE, SYNTH_PROC_SETGROUPS},
+                 {"ns", DT_DIR, VNODE_PROC_NS_DIR, 0},
+                 {"fdinfo", DT_DIR, VNODE_PROC_FDINFO_DIR, 0},
+                 {"exe", DT_LNK, VNODE_PROC_EXE, 0},
+                 {"cwd", DT_LNK, VNODE_PROC_CWD, 0},
+                 {"root", DT_LNK, VNODE_PROC_ROOT, 0},
+                 {"numa_maps", DT_REG, VNODE_PROC_FILE, SYNTH_PROC_NUMA_MAPS},
+                 {"syscall", DT_REG, VNODE_PROC_FILE, SYNTH_PROC_SYSCALL},
+                 {"wchan", DT_REG, VNODE_PROC_FILE, SYNTH_PROC_WCHAN},
+                 {"schedstat", DT_REG, VNODE_PROC_FILE, SYNTH_PROC_SCHEDSTAT},
+                 {"sched", DT_REG, VNODE_PROC_FILE, SYNTH_PROC_SCHED},
+                 {"autogroup", DT_REG, VNODE_PROC_FILE, SYNTH_PROC_AUTOGROUP},
+                 {"task", DT_DIR, VNODE_PROC_TASK_DIR, 0}};
+    int i, last = (int)(sizeof(files) / sizeof(files[0])) - 1;
+    const char *entry;
+
+    if (tid != 0 && n >= last - 1) {
+        n++; /* a thread's directory has no autogroup */
+    }
+    if (n > last) {
+        return 0;
+    }
+    entry = files[n].name;
+    *dtype = files[n].type;
+    vp->kind = files[n].kind;
+    vp->procfile = files[n].procfile;
+    if (n == last && tid != 0) {
+        entry = "children";
+        *dtype = DT_REG;
+        vp->kind = VNODE_PROC_FILE;
+        vp->procfile = SYNTH_PROC_CHILDREN;
+    }
+    for (i = 0; entry[i]; i++) {
+        name[i] = entry[i];
+    }
+    name[i] = '\0';
+    return 1;
+}
+
 /**
  * The entry at position `*at`, "." and ".." counted off, of a process's
  * directory or of its `task`, `fd`, `fdinfo` or `ns` directory, from the
@@ -21969,19 +22035,6 @@ static void synth_u32_str(char *out, uint32_t v)
 static int synth_proc_dirent(const struct synth_dir *sd, int *at, char *name, uint64_t *ino,
                              uint8_t *dtype)
 {
-    static const struct {
-        const char *name;
-        uint8_t type;
-    } files[] = {{"stat", DT_REG},    {"cmdline", DT_REG},   {"fd", DT_DIR},
-                 {"maps", DT_REG},    {"smaps", DT_REG},     {"status", DT_REG},
-                 {"statm", DT_REG},   {"auxv", DT_REG},      {"environ", DT_REG},
-                 {"comm", DT_REG},    {"mem", DT_REG},       {"oom_score_adj", DT_REG},
-                 {"mounts", DT_REG},  {"mountinfo", DT_REG}, {"limits", DT_REG},
-                 {"uid_map", DT_REG}, {"gid_map", DT_REG},   {"setgroups", DT_REG},
-                 {"ns", DT_DIR},      {"fdinfo", DT_DIR},    {"exe", DT_LNK},
-                 {"cwd", DT_LNK},     {"root", DT_LNK},      {"numa_maps", DT_REG},
-                 {"syscall", DT_REG}, {"wchan", DT_REG},     {"schedstat", DT_REG},
-                 {"sched", DT_REG},   {"autogroup", DT_REG}, {"task", DT_DIR}};
     struct vpath vp;
     process_t *pp;
     int n = *at;
@@ -21994,26 +22047,10 @@ static int synth_proc_dirent(const struct synth_dir *sd, int *at, char *name, ui
         return 0;
     }
     if (sd->kind == VNODE_PROC_PID) {
-        int last = (int)(sizeof(files) / sizeof(files[0])) - 1;
-        const char *entry;
-
-        if (sd->tid != 0 && n >= last - 1) {
-            n++; /* a thread's directory has no autogroup */
-        }
-        if (n > last) {
+        if (!synth_pid_entry(sd->tid, n, name, dtype, &vp)) {
             return 0;
         }
-        entry = files[n].name;
-        *dtype = files[n].type;
-        if (n == last && sd->tid != 0) {
-            entry = "children";
-            *dtype = DT_REG;
-        }
-        for (i = 0; entry[i]; i++) {
-            name[i] = entry[i];
-        }
-        name[i] = '\0';
-        *ino = procfs_ino_pid(id);
+        *ino = procfs_ino_node(&vp, id);
         return 1;
     }
     if (sd->kind == VNODE_PROC_NS_DIR) {
@@ -22026,7 +22063,9 @@ static int synth_proc_dirent(const struct synth_dir *sd, int *at, char *name, ui
             name[i] = kind[i];
         }
         name[i] = '\0';
-        *ino = procfs_ino_pid(id);
+        vp.kind = VNODE_PROC_NS_LINK;
+        vp.procfd = n;
+        *ino = procfs_ino_node(&vp, id);
         *dtype = DT_LNK;
         return 1;
     }
@@ -22040,7 +22079,9 @@ static int synth_proc_dirent(const struct synth_dir *sd, int *at, char *name, ui
             }
             if (c++ == n) {
                 synth_u32_str(name, procfs_pid_number(t->pid, sd->pidns_ino));
-                *ino = procfs_ino_pid((int)t->pid);
+                vp.kind = VNODE_PROC_PID;
+                vp.tid = (int)t->pid;
+                *ino = procfs_ino_node(&vp, (int)t->pid);
                 *dtype = DT_DIR;
                 return 1;
             }
@@ -22053,7 +22094,9 @@ static int synth_proc_dirent(const struct synth_dir *sd, int *at, char *name, ui
     }
     *at = i;
     synth_u32_str(name, (uint32_t)i);
-    *ino = procfs_ino_pid(id);
+    vp.kind = sd->kind == VNODE_PROC_FDINFO_DIR ? VNODE_PROC_FDINFO : VNODE_PROC_FD_LINK;
+    vp.procfd = i;
+    *ino = procfs_ino_node(&vp, id);
     *dtype = sd->kind == VNODE_PROC_FDINFO_DIR ? DT_REG : DT_LNK;
     return 1;
 }
@@ -22963,11 +23006,15 @@ static int synth_dirent_at(const struct synth_dir *sd, int *pos, char *name, uin
         }
         {
             int p = procfs_nth_pid(n - count, sd->pidns_ino);
+            struct vpath vp;
+
             if (p < 0) {
                 return 0;
             }
             synth_u32_str(name, (uint32_t)p);
-            *ino = procfs_ino_pid(procfs_resolve_pid(p, sd->pidns_ino));
+            vp.kind = VNODE_PROC_PID;
+            vp.tid = 0;
+            *ino = procfs_ino_node(&vp, procfs_resolve_pid(p, sd->pidns_ino));
             *dtype = DT_DIR;
             return 1;
         }
