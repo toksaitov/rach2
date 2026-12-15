@@ -580,6 +580,11 @@ void terminate_current_process(int32_t signo)
     (void)signo;
 }
 
+/** Nothing: memory is never short, so no fault finds itself without a
+ * frame. */
+void mem_oom_fault(void)
+{}
+
 /** `vm_resolve_in` as the fault handler calls it, with `mm`'s regions' lock
  * held to read once, which a file's or a device's fill lets go. */
 static int resolve_held(struct mm *mm, uintptr_t addr, int write, uintptr_t as_limit)
