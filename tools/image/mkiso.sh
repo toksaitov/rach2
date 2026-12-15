@@ -21,8 +21,8 @@
 #
 # Usage: ./mkiso.sh IMAGE
 #
-# IMAGE is test, os-simple, os-real, rach2-metal, rach2-term, rach2-recovery
-# or rach2-recovery-with-key.
+# IMAGE is test, os-simple, os-real, rach2-metal, rach2-term,
+# rach2-tailscale, rach2-recovery or rach2-recovery-with-key.
 #
 # Requires xorriso. Build the kernel and the image first (make). The kernel,
 # the image and the ISO are those of the architecture in RACH2_ARCH
@@ -34,9 +34,9 @@ set -e
 IMAGE="$1"
 # Allowlist the image name before it reaches the destructive rm -rf below.
 case "$IMAGE" in
-    test|os-simple|os-real|rach2-metal|rach2-term|rach2-recovery|rach2-recovery-with-key) ;;
+    test|os-simple|os-real|rach2-metal|rach2-term|rach2-tailscale|rach2-recovery|rach2-recovery-with-key) ;;
     *)
-        echo "usage: mkiso.sh <test|os-simple|os-real|rach2-metal|rach2-term|rach2-recovery[-with-key]>" >&2
+        echo "usage: mkiso.sh <test|os-simple|os-real|rach2-metal|rach2-term|rach2-tailscale|rach2-recovery[-with-key]>" >&2
         exit 2
         ;;
 esac
@@ -54,15 +54,15 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$SCRIPT_DIR/../.." && pwd)"
 . "$REPO/mk/arch.sh"
 
-# The metal profile and the term stick's, which is the metal system with
-# `term` and Doom, have the kernel that cannot write a disk, and no other
-# profile does. This is the stick that goes into a laptop whose SSD has
-# somebody's Windows, so the kernel's disk policy is checked here: the
-# ordinary kernel staged under the metal name would make a stick that can
-# write that SSD.
+# The metal profile, the term stick's, which is the metal system with `term`
+# and Doom, and the Tailscale stick's have the kernel that cannot write a
+# disk, and no other profile does. This is the stick that goes into a laptop
+# whose SSD has somebody's Windows, so the kernel's disk policy is checked
+# here: the ordinary kernel staged under the metal name would make a stick
+# that can write that SSD.
 case "$IMAGE" in
-    rach2-metal|rach2-term) METAL=yes ;;
-    *)                      METAL=no ;;
+    rach2-metal|rach2-term|rach2-tailscale) METAL=yes ;;
+    *)                                      METAL=no ;;
 esac
 if [ "$METAL" = yes ]; then
     KERNEL="$ARCH_BUILD/rach2-metal/kernel"
@@ -176,6 +176,11 @@ menuentry \"Start Rach2 on the kernel console\" {
 }
 "
     METAL_DEFAULT_ARGS="$METAL_NET rach2.console=term"
+elif [ "$IMAGE" = rach2-tailscale ]; then
+    # init brings the network up by DHCP, and the node starts with it
+    # (tailscaled(8)), whatever network the stick is on.
+    METAL_ENTRIES=""
+    METAL_DEFAULT_ARGS='rach2.ip=none'
 elif [ "$RECOVERY" = yes ]; then
     # The stick takes an address from DHCP and answers SSH on it, which is
     # how reflash is reached from a host beside the machine; the disk it
