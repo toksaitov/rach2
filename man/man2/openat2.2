@@ -1,4 +1,4 @@
-.Dd November 11, 2026
+.Dd December 16, 2026
 .Dt OPENAT2 2
 .Os
 .Sh NAME
@@ -99,15 +99,20 @@ fails with
 .Er EAGAIN
 where it would read a directory, so that a caller can try a fast open
 first and do the slow one elsewhere.
+The call does not walk again after that failure.
 .El
 .Pp
 Under a
 .Va resolve
-flag, a rename or a mount anywhere in the system between the checked walk
-and the open of the path it reached makes the kernel walk again; after
-four such races in a row the call fails with
-.Er EAGAIN
-and the caller tries again.
+flag the call finishes while renames and mounts go on elsewhere in the
+system.
+A walk that such a change races goes again by itself, and the open then
+takes the file the walk found, so that no change after the walk can lead
+it elsewhere.
+Only a link put at the last name of the path between the walk and the
+open makes the kernel walk again; after four such changes in a row the
+call fails with
+.Er EAGAIN .
 .Ss System call numbers
 The call is 437 on both i386 and x86-64.
 The x86-64 kernel adds
@@ -138,6 +143,22 @@ a crossing onto
 and
 .Dv RESOLVE_CACHED
 for a name that is cached and for an open that would create.
+It then stops a child's open of
+.Pa b/../f
+under
+.Dv RESOLVE_BENEATH
+before its
+.Ql ..
+with the walk gate of
+.Xr debugfs 5 ,
+renames the directory the walk stands in away and back, and requires
+the open to succeed once the walk goes on; and it requires
+.Er EAGAIN
+of
+.Dv RESOLVE_CACHED
+with
+.Dv O_TRUNC ,
+answered before any walk.
 .Sh ERRORS
 .Fn openat2
 fails with the errors of
@@ -175,9 +196,8 @@ and
 .It Bq Er EAGAIN
 .Dv RESOLVE_CACHED
 is set and a name is not in the cache, or the flags would create or
-truncate; or a rename or a mount raced a walk under any
-.Va resolve
-flag four times in a row, as STANDARDS says.
+truncate; or a link was put at the last name of the path between the
+walk and the open four times in a row, as STANDARDS says.
 .It Bq Er ELOOP
 .Dv RESOLVE_NO_SYMLINKS
 is set and the walk meets a link it would follow, or
@@ -217,13 +237,23 @@ The kernel checks a walk under a
 flag first, and then opens the path that walk reached, which has no
 link and no
 .Ql ..
-left in it; if a rename or a mount changes the tree between the two, it
-walks again, four times in all, before it fails with
+left in it, starting from the directory or file the walk found.
+A rename or a mount that races the walk sends it round again, where
+Linux fails with
 .Er EAGAIN
-even for a flag Linux gives that error only under
+a walk under
 .Dv RESOLVE_BENEATH
-and
-.Dv RESOLVE_IN_ROOT .
+or
+.Dv RESOLVE_IN_ROOT
+whose
+.Ql ..
+a rename or a mount raced, and leaves the retry to the caller.
+A link put at the last name between the walk and the open makes the
+kernel walk again, four times in all, before it fails with
+.Er EAGAIN ,
+under any
+.Va resolve
+flag.
 A link whose target climbs with
 .Ql ..
 from a directory of
