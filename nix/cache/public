@@ -1,0 +1,6 @@
+# The packages of the project's own that may be in the public part of the
+# cache: patterns of a store path's name, after its hash. A package goes here
+# once its licence, and that of everything it was built from, allows anyone to
+# pass it on. tools/nix/cache.py refuses a closure with a path that neither
+# NixOS's cache has nor a line here names, such as a vendor's program.
+rach2-*
