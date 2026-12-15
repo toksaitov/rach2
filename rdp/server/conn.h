@@ -67,8 +67,10 @@ struct graphics {
     int ever_acked;
     uint32_t in_flight_max; /* the limit now, CONN_MIN_IN_FLIGHT to CONN_MAX_IN_FLIGHT */
     uint64_t sent_ns[64];   /* when frame id % 64 went out */
+    uint8_t sent_alone[64]; /* whether it went out with no other frame in flight */
     uint64_t rtt_ns;        /* smoothed time from a frame to its acknowledgement */
-    uint64_t rtt_min_ns;    /* the least seen, the link's own delay */
+    uint64_t rtt_min_ns;    /* the least of frames sent alone, the link's best */
+    uint64_t rtt_min_at;    /* when rtt_min_ns was measured; it ages out */
     uint64_t last_sent_ns;
     uint64_t last_ack_ns;
     uint32_t bitrate;    /* what H.264 aims for, bits a second */
