@@ -322,6 +322,19 @@ int console_lock_bounded(uint32_t *flags, uint32_t us)
     return 1;
 }
 
+/* The console's size, which the progress line centres itself in. */
+unsigned int textcon_cols = 80;
+unsigned int textcon_rows = 25;
+
+/** Take a cell of the progress line, which this test does not read. */
+void textcon_write_cell(unsigned int col, unsigned int row, char c, uint8_t attr)
+{
+    (void)col;
+    (void)row;
+    (void)c;
+    (void)attr;
+}
+
 /** Take the console's lock, which is always free here, for the progress
  * line's last drawing. */
 uint32_t console_lock(void)

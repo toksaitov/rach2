@@ -1347,6 +1347,41 @@ static int anyone_to_let_in(void)
 }
 #endif /* INIT_METAL */
 
+static int boot_line_has(const char *want);
+
+/* Cleared once the boot's first console session is forked. */
+static int console_first = 1;
+
+/**
+ * Wait, in the console session's child before its exec, for the desktop's
+ * supervisor to write its state, at most 30 seconds, when this boot starts a
+ * desktop: the supervisor is staged and the boot line has no
+ * `rach2.desktop=console`. The boot's first text login would otherwise draw
+ * its prompt for the seconds before the login window takes the screen, and
+ * a person would start typing into it. A session forked later, while a
+ * desktop holds the screen, starts as before.
+ */
+static void wait_for_desktop(void)
+{
+    static const char STATE[] = "/run/rach2-desktop/current";
+    struct timespec nap;
+    struct stat st;
+    time_t began = time(0);
+    int i;
+
+    if (access("/usr/libexec/rach2-desktop", X_OK) != 0 || boot_line_has("rach2.desktop=console")) {
+        return;
+    }
+    nap.tv_sec = 0;
+    nap.tv_nsec = 250000000L;
+    for (i = 0; i < 120; i++) {
+        if (stat(STATE, &st) == 0 && st.st_mtime >= began) {
+            break;
+        }
+        (void)nanosleep(&nap, 0);
+    }
+}
+
 /**
  * Fork the console session and return its pid (-1 on failure): `/bin/login`
  * on the login builds, or `term -l` there while `term_now` says so, and the
@@ -1372,15 +1407,21 @@ static int anyone_to_let_in(void)
  */
 static pid_t spawn_shell(void)
 {
-    pid_t pid = fork();
+    int first = console_first;
+    pid_t pid;
 #ifndef INIT_CONSOLE_LOGIN
     int i;
 #endif
 
+    console_first = 0;
+    pid = fork();
     if (pid != 0) {
         return pid;
     }
 
+    if (first) {
+        wait_for_desktop();
+    }
     setsid();
     ioctl(STDIN_FILENO, TIOCSCTTY, (void *)0);
 #ifdef INIT_CONSOLE_LOGIN

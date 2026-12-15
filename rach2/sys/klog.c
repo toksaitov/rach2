@@ -594,36 +594,36 @@ static int progress_active(void)
 }
 
 /**
- * Draw the progress line with `cells` of its bar filled, in the screen's
- * current line when the bar is its last writer and in a line of its own
- * otherwise, and leave that line open. The caller holds the console's lock.
+ * Draw the progress line with `cells` of its bar filled: its label and,
+ * two rows below, the bar, both centred on the screen and written cell by
+ * cell, so that the cursor and the lines of text stay where they are. The
+ * filled cells are white blocks and the rest dark grey shade, glyphs 0xdb
+ * and 0xb0 of the console's font. The caller holds the console's lock.
  */
 static void progress_draw(unsigned int cells)
 {
-    static const char LABEL[] = "Starting Rach2 [";
-    unsigned int i;
+    static const char LABEL[] = "Starting Rach2";
+    unsigned int label = sizeof(LABEL) - 1u;
+    unsigned int row = textcon_rows / 2u;
+    unsigned int col, i;
 
-    if (progress_drawn == PROGRESS_REDRAW && screen_line_open) {
-        k_putc('\n');
+    if (textcon_cols < PROGRESS_CELLS || row < 2u) {
+        return;
     }
-    textcon_hold();
-    k_putc('\033');
-    k_putc('[');
-    k_putc('G');
-    for (i = 0; LABEL[i] != '\0'; i++) {
-        k_putc(LABEL[i]);
+    col = (textcon_cols - label) / 2u;
+    for (i = 0; i < label; i++) {
+        textcon_write_cell(col + i, row - 1u, LABEL[i], (uint8_t)white);
     }
+    col = (textcon_cols - PROGRESS_CELLS) / 2u;
     for (i = 0; i < PROGRESS_CELLS; i++) {
-        k_putc(i < cells ? '#' : '.');
+        if (i < cells) {
+            textcon_write_cell(col + i, row + 1u, (char)0xdb, (uint8_t)white);
+        } else {
+            textcon_write_cell(col + i, row + 1u, (char)0xb0, (uint8_t)dark_grey);
+        }
     }
-    k_putc(']');
-    k_putc('\033');
-    k_putc('[');
-    k_putc('K');
-    textcon_release();
     progress_drawn = cells;
     progress_shown = 1;
-    screen_line_open = 1;
 }
 
 /**
@@ -1675,8 +1675,6 @@ void klog_boot_progress_end(void)
     }
     flags = console_lock();
     progress_draw(PROGRESS_CELLS);
-    k_putc('\n');
-    screen_line_open = 0;
     console_unlock(flags);
 }
 
