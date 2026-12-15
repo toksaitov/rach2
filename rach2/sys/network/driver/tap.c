@@ -894,13 +894,14 @@ static uint32_t sum16(const uint8_t *p, uint32_t n, uint32_t sum)
 }
 
 /** The checksum to store of the unfolded sum `sum`: its one's complement,
- * folded to 16 bits. */
+ * folded to 16 bits, with 0xFFFF in place of 0, as Linux's CSUM_MANGLED_0,
+ * which a reader adds up the same and UDP does not take for no checksum. */
 static uint16_t sum_end(uint32_t sum)
 {
     while (sum >> 16) {
         sum = (sum & 0xFFFFu) + (sum >> 16);
     }
-    return (uint16_t)~sum;
+    return sum == 0xFFFFu ? (uint16_t)0xFFFFu : (uint16_t)~sum;
 }
 
 /** Store `v` big-endian at `p`. */
@@ -1069,7 +1070,7 @@ static void tap_segment(struct tap *t, const uint8_t *pkt, uint32_t n, uint16_t 
 static int32_t tap_offload(struct tap *t, const uint8_t *pkt, uint32_t n, uint16_t proto,
                            const uint8_t *h)
 {
-    uint32_t pad = (t->flags & TAP_IFF_TUN) ? ETH_HDR_SIZE : 0, m, sum, at;
+    uint32_t pad = (t->flags & TAP_IFF_TUN) ? ETH_HDR_SIZE : 0, m, at;
     struct tap_gso g;
 
     if (tap_gso_read(h, pkt, n, ETH_HDR_SIZE - pad, &g) != 0) {
@@ -1083,8 +1084,7 @@ static int32_t tap_offload(struct tap *t, const uint8_t *pkt, uint32_t n, uint16
     m = tap_copy(t, pkt, n, proto);
     if (m != 0 && (g.flags & VNET_F_NEEDS_CSUM)) {
         at = pad + g.csum_start;
-        sum = sum_end(sum16(tap_rx + at, m - at, 0));
-        be16_put(tap_rx + at + g.csum_offset, sum ? sum : 0xFFFFu);
+        be16_put(tap_rx + at + g.csum_offset, sum_end(sum16(tap_rx + at, m - at, 0)));
     }
     if (m != 0) {
         ethernet_rx(&t->nd, tap_rx, (uint16_t)m);
