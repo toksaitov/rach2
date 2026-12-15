@@ -187,6 +187,8 @@ struct mm {
      * a dying process, as Linux's MMF_OOM_SKIP: a second call then has
      * nothing to do and answers 0. 0 in a new space and in a fork's copy. */
     uint32_t reaped;
+    /* Every process using this space has been sent SIGKILL by the OOM path. */
+    uint32_t oom_victim;
     /* The protection keys the space has allocated, bit k for key k, and the
      * key it gives an execute-only mapping, or -1 before it has one, as
      * Linux's pkey_allocation_map and execute_only_pkey (../fpu.h): key 0,

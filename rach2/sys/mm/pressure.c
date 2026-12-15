@@ -8,8 +8,12 @@
 #include "../fs/bcache.h"
 #include "../klog.h"
 #include "../proc/process.h"
+#include "../proc/sched.h"
 #include "../proc/smp.h"
+#include "../proc/tgroup.h"
+#include "../timer.h"
 #include "filecache.h"
+#include "mm.h"
 #include "pagecache.h"
 #include "paging.h"
 
@@ -21,6 +25,16 @@ static volatile uint32_t irq_depth;
 
 /* The registered shrinkers, the last registered first. */
 static struct mem_shrinker *shrinkers;
+
+/* Direct reclaim and victim selection update these under the big lock. */
+static uint64_t reclaimed_frames, oom_kills;
+
+void mem_pressure_counts(struct mem_pressure_counts *counts)
+{
+    counts->charged = frame_total_count() - frame_free_count();
+    counts->reclaimed = reclaimed_frames;
+    counts->oom_kills = oom_kills;
+}
 
 void mem_shrinker_register(struct mem_shrinker *s)
 {
@@ -174,6 +188,7 @@ uint32_t mem_reclaim(void)
     if (current_proc) {
         current_proc->reclaiming--;
     }
+    reclaimed_frames += got;
     if (taken) {
         bkl_exit();
     }
@@ -196,4 +211,139 @@ void mem_balance(void)
         return;
     }
     mem_reclaim();
+}
+
+/** Whether `p` or a process sharing its space must be spared. */
+static int oom_protected(const process_t *p)
+{
+    return p->tgid == 1 || proc_is_kthread(p) || p->tg->oom_score_adj == OOM_SCORE_ADJ_MIN;
+}
+
+/** The thread with a live address space for `p`'s process, or NULL. The
+ * leader can have exited while other threads still use the space. */
+static const process_t *oom_thread(const process_t *p)
+{
+    const process_t *t;
+
+    if (oom_protected(p)) {
+        return NULL;
+    }
+    for (t = p->tg->threads; t; t = t->group_link.next) {
+        if (t->mm && t->mm->dir && !t->mm->reaped && !t->vfork_waiting) {
+            return t;
+        }
+    }
+    return NULL;
+}
+
+/** Linux 6.12's badness in pages. There are no swap entries. */
+static int64_t oom_badness(const process_t *p, size_t total)
+{
+    struct mm *mm = p->mm;
+    unsigned long pages = mm_resident(mm) + mmu_user_table_pages(mm->dir);
+
+    return (int64_t)pages + (int64_t)p->tg->oom_score_adj * (int64_t)(total / 1000u);
+}
+
+unsigned long mem_oom_score(const struct process *p)
+{
+    const process_t *t = oom_thread(p);
+    size_t total = frame_total_count();
+    int64_t points, scaled;
+
+    if (!t || total == 0) {
+        return 0;
+    }
+    points = oom_badness(t, total) * 1000;
+    scaled = (int64_t)tick_div64(points < 0 ? (uint64_t)-points : (uint64_t)points, total, NULL);
+    return (unsigned long)((1000 + (points < 0 ? -scaled : scaled)) * 2 / 3);
+}
+
+/** Whether every process sharing `mm` may be killed with its owner. The
+ * caller holds the big lock. */
+static int oom_may_kill_space(const struct mm *mm)
+{
+    const process_t *p;
+
+    for (p = proc_list; p; p = p->next) {
+        if (p->mm == mm && oom_protected(p)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/** End `victim` and other processes using its space, with the big lock
+ * held. A thread group takes the signal once, even during a fork. */
+static void oom_kill(const process_t *victim)
+{
+    struct mm *mm = victim->mm;
+    struct k_siginfo info = {0};
+    process_t *p;
+
+    mm->oom_victim = 1;
+    oom_kills++;
+    info.code = SI_KERNEL;
+    klog(KLOG_WARN, "memory", "oom: killed pid %d (%s), %lu kib resident, oom_score_adj %d",
+         victim->tgid, victim->comm, mm_resident(mm) * (PAGE_SIZE / 1024u),
+         victim->tg->oom_score_adj);
+    for (p = proc_list; p; p = p->next) {
+        if (signal_process_target(p)) {
+            const process_t *t;
+
+            for (t = p->tg->threads; t; t = t->group_link.next) {
+                if (t->mm == mm) {
+                    signal_post_multi(p, SIGKILL, &info);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/** Select a victim once direct reclaim cannot satisfy a user fault. A
+ * previously selected space takes precedence while a thread can exit it. */
+static void oom_select(void)
+{
+    process_t *p;
+    const process_t *victim = NULL;
+    int64_t best = 0;
+    size_t total = frame_total_count();
+
+    for (p = proc_list; p; p = p->next) {
+        if (p->state != PROC_UNUSED && p->mm && p->mm->oom_victim && !p->mm->reaped &&
+            !p->uninterruptible) {
+            return;
+        }
+    }
+    for (p = proc_list; p; p = p->next) {
+        const process_t *t = signal_process_target(p) ? oom_thread(p) : NULL;
+        int64_t score;
+
+        if (!t || t->mm->oom_victim || p->tg->exiting) {
+            continue;
+        }
+        score = oom_badness(t, total);
+        if ((!victim || score > best) && oom_may_kill_space(t->mm)) {
+            victim = t;
+            best = score;
+        }
+    }
+    if (victim) {
+        oom_kill(victim);
+    }
+}
+
+void mem_oom_fault(void)
+{
+    if (paging_frames_exhausted()) {
+        mem_reclaim();
+        if (paging_frames_exhausted()) {
+            oom_select();
+        }
+    }
+    if (!current_proc->mm->oom_victim) {
+        current_proc->sched_yielded = 1;
+        schedule();
+    }
 }

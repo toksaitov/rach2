@@ -469,6 +469,36 @@ pte_t *mmu_user_table(page_dir_t *dir, uintptr_t va, int create)
     return table_for(dir->entries, va, 1, create, PTE_W | PTE_U);
 }
 
+/** Count the frames under one user page table. A huge page keeps its leaf
+ * table, and `PDPT_KEEPS` counts the directory's extra frame. */
+static unsigned long user_table_pages(const pte_t *table, unsigned int level, unsigned int end)
+{
+    unsigned long pages = 0;
+    unsigned int i;
+
+    for (i = 0; i < end; i++) {
+        pte_t entry = ((const volatile pte_t *)table)[i];
+
+        if (!(entry & PTE_P)) {
+            continue;
+        }
+        pages++;
+        if (level > 2) {
+            pages += user_table_pages(MMU_VIRT(PTE_ADDR(entry)), level - 1, MMU_TABLE_ENTRIES);
+        }
+        if (level == 3 && (entry & PDPT_KEEPS)) {
+            pages++;
+        }
+    }
+    return pages;
+}
+
+/** Count the user table frames below the lower half of the root. */
+unsigned long mmu_user_table_pages(const page_dir_t *dir)
+{
+    return user_table_pages(dir->entries, 4, PML4_UPPER);
+}
+
 /**
  * The span an absent entry covers is 512 GiB in the PML4, 1 GiB in a page
  * directory pointer table and 2 MiB in a page directory; `va` comes back

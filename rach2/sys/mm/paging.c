@@ -539,8 +539,8 @@ static void fault_count(int major)
 /**
  * Mark the current process's fault as out of memory when no page table
  * could be had for it, as a refused frame marks it (`alloc_user_frame`), so
- * that the fault handler ends the process (`fault_oom`) instead of raising
- * SIGSEGV for a legal access, as Linux answers a failed table allocation
+ * that the fault handler tries to make room (`mem_oom_fault`) instead of
+ * raising SIGSEGV for a legal access, as Linux answers a failed allocation
  * with VM_FAULT_OOM (mm/memory.c:5274) and the out-of-memory path
  * (arch/x86/mm/fault.c:1440). A pin reads the failure as -ENOMEM
  * (`pin_resolve`).
@@ -3038,25 +3038,6 @@ static void note_fault(const isr_params_t *params, uintptr_t fault_address)
     k_panic_note_address(fault_address);
 }
 
-/** End a user process whose fault at `address` found no frame, on a write
- * when `write` is nonzero, through SIGKILL or directly for the system's
- * init, which drops SIGKILL. Called on the faulting thread's stack with the
- * big lock held; only the signal-posting path returns. */
-static void fault_oom(uintptr_t address, int write)
-{
-    struct k_siginfo info;
-
-    k_memset(&info, 0, sizeof(info));
-    info.code = SI_KERNEL;
-    klog(KLOG_WARN, "vm", "fault: out of memory: killing pid %d: no frame for a %s at 0x%lx",
-         current_proc->pid, write ? "write" : "read", (unsigned long)address);
-    if (current_proc->tgid == init_pid && !debug_shell_is_home) {
-        terminate_current_process(SIGKILL);
-    } else {
-        signal_force(current_proc, SIGKILL, &info);
-    }
-}
-
 /**
  * Resolve the fault at the user address `addr` of the current process under
  * its regions' lock, held to read, with interrupts on when the faulting code
@@ -3144,11 +3125,9 @@ static int user_fault_done(isr_params_t *params, uintptr_t addr, int write, int 
  * (`device_fault`) is SIGBUS with BUS_ADRERR and the address, forced as
  * the SIGSEGV below is, as Linux answers a driver's VM_FAULT_SIGBUS; so is
  * one of a private file mapping whose page could not be read (`file_fault`).
- * A user fault of a legal access that no frame could be had for ends the
- * process with SIGKILL, which no handler sees. The system's init is ended
- * directly, since Linux 6.12.115's sig_task_ignored drops its SIGKILL
- * (kernel/signal.c:88-90). Linux's OOM killer excludes init instead
- * (mm/oom_kill.c:164-171); this kernel has no other-victim selection.
+ * A legal user access that needs a frame goes to `mem_oom_fault`. The
+ * faulting instruction retries after reclaim or while another process
+ * releases its space. A faulting victim takes SIGKILL on the way out.
  * A SIGSEGV handler that returned would fault again. Any other user fault
  * is SIGSEGV with the address, SEGV_ACCERR when a region holds it and
  * SEGV_MAPERR when none does, forced as Linux forces it: a handler runs and
@@ -3213,7 +3192,7 @@ static void page_fault(isr_params_t *params, uintptr_t fault_address)
             bkl_enter();
         }
         if (in_user_range && current_proc->frame_refused) {
-            fault_oom(fault_address, write);
+            mem_oom_fault();
         } else {
             fault_signal(params, fault_address, write, in_user_range && current_proc->bus_fault,
                          in_user_range ? key : -1, mapped);
@@ -3755,6 +3734,16 @@ int paging_copy_frame(uintptr_t dst, uintptr_t src)
  * the big lock and the heap's lock, and nothing under it takes another.
  */
 static struct spinlock frame_lock = SPINLOCK_INIT_NAMED("frame_lock");
+
+int paging_frames_exhausted(void)
+{
+    uint32_t flags = spin_lock_irqsave(&frame_lock);
+    int exhausted = !mem_may_take(1) ||
+                    (_free_frames == _free_window_frames && _free_window_frames <= WINDOW_KEEP);
+
+    spin_unlock_irqrestore(&frame_lock, flags);
+    return exhausted;
+}
 
 /** Mark `frame` used with one reference, whatever it held, and keep the
  * free counts. `frame_lock` is held, or the boot runs alone. */
