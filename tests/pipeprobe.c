@@ -101,6 +101,14 @@
  *       vmsplice without SPLICE_F_NONBLOCK waits on an empty pipe whose
  *       read end has O_NONBLOCK, until a child that saw the probe asleep
  *       writes a byte.
+ *   (m) packet mode, as on Linux: pipe2's O_DIRECT is the write end's alone,
+ *       as F_GETFL shows; writes of 2, 3 and 1 bytes are three packets,
+ *       which three reads of 16 bytes take one each; a read of 2 takes the
+ *       first 2 bytes of a packet of 5 and drops the other 3, so that the
+ *       next read takes the next packet; a write of 4097 bytes is a packet
+ *       of 4096 and one of 1; and F_SETFL gives a plain pipe's write end
+ *       O_DIRECT, after which writes of a byte each are two packets, and
+ *       takes it away, after which they are read as one.
  *
  * Given `machine=native` (probe_args.h), the probe leaves out the heap's
  * comparison of (e), since the kernel's heap is shared with every process of
@@ -125,10 +133,13 @@
 #define PROT_WRITE    0x2
 #define MAP_PRIVATE   0x02
 #define MAP_ANONYMOUS 0x20
+#define F_GETFL       3
+#define F_SETFL       4
 #define F_SETPIPE_SZ  1031
 #define F_GETPIPE_SZ  1032
 
 #define O_NONBLOCK 04000
+#define O_DIRECT   040000
 
 #define CYCLES      100 /* pipes made and closed in one try of case (e) */
 #define CYCLE_TRIES 5   /* tries of case (e) before its heap check fails */
@@ -313,6 +324,12 @@ enum {
     PAGES_WRITEV_MERGE_KEPT,
     VMSPLICE_WAIT_FORK,
     VMSPLICE_WAIT_NONBLOCK,
+    PACKET_PIPE2,
+    PACKET_FLAGS,
+    PACKET_EACH,
+    PACKET_DROP,
+    PACKET_PAGES,
+    PACKET_SETFL,
     MAX_ROUND,
     MAX_EINVAL,
     SYSCTL_PLUS,
@@ -414,6 +431,12 @@ static const struct {
     {"vmsplice-wait-fork", "fork for the vmsplice wait"},
     {"vmsplice-wait-nonblock",
      "vmsplice without SPLICE_F_NONBLOCK from an empty O_NONBLOCK pipe waits for the child's byte"},
+    {"packet-pipe2", "pipe2(O_DIRECT | O_NONBLOCK)"},
+    {"packet-flags", "F_GETFL shows O_DIRECT on the write end alone"},
+    {"packet-each", "writes of 2, 3 and 1 bytes are read as three packets"},
+    {"packet-drop", "a read of 2 takes 2 bytes of a packet of 5 and drops the rest"},
+    {"packet-pages", "a write of 4097 bytes is read as packets of 4096 and 1"},
+    {"packet-setfl", "F_SETFL gives a plain pipe's write end packet mode and takes it away"},
     {"max-round", "pipe-max-size takes 600000 as 1048576, 1 as 4096 and 2^31 as written"},
     {"max-einval", "pipe-max-size refuses 2^31 + 1 with EINVAL"},
     {"sysctl-plus", "pipe-user-pages-soft and -hard refuse +64 with EINVAL and keep their values"},
@@ -1500,6 +1523,66 @@ static void case_limits(void)
     close_pair(r);
 }
 
+/** Whether writes of 2, 3 and 1 bytes to the packet pipe `p` are read back
+ * as three packets, and the pipe is then empty. */
+static int packet_each(const int p[2])
+{
+    return wr(p[1], "ab", 2) == 2 && wr(p[1], "cde", 3) == 3 && wr(p[1], "f", 1) == 1 &&
+           rd(p[0], back, 16) == 2 && eqn(back, "ab", 2) && rd(p[0], back, 16) == 3 &&
+           eqn(back, "cde", 3) && rd(p[0], back, 16) == 1 && back[0] == 'f' &&
+           rd(p[0], back, 16) == -EAGAIN;
+}
+
+/** Whether a read of 2 from a packet of 5 in `p` drops the other 3, so that
+ * the next read takes the next packet. */
+static int packet_drop(const int p[2])
+{
+    return wr(p[1], "12345", 5) == 5 && wr(p[1], "xy", 2) == 2 && rd(p[0], back, 2) == 2 &&
+           eqn(back, "12", 2) && rd(p[0], back, 16) == 2 && eqn(back, "xy", 2);
+}
+
+/** Whether a write of 4097 bytes to `p` is read as packets of 4096 and 1. */
+static int packet_pages(const int p[2])
+{
+    return wr(p[1], big, 4097) == 4097 && rd(p[0], back, 8192) == 4096 && eqn(back, big, 4096) &&
+           rd(p[0], back, 8192) == 1 && back[0] == big[4096];
+}
+
+/** Whether F_SETFL gives the write end of the plain nonblocking pipe `q`
+ * packet mode, so that two writes of a byte are read one at a time, and
+ * takes it away, so that two more are read as one. */
+static int packet_setfl(const int q[2])
+{
+    return syscall3(SYS_FCNTL, q[1], F_SETFL, O_DIRECT | O_NONBLOCK) == 0 &&
+           wr(q[1], "a", 1) == 1 && wr(q[1], "b", 1) == 1 && rd(q[0], back, 16) == 1 &&
+           back[0] == 'a' && rd(q[0], back, 16) == 1 && back[0] == 'b' &&
+           syscall3(SYS_FCNTL, q[1], F_SETFL, O_NONBLOCK) == 0 && wr(q[1], "c", 1) == 1 &&
+           wr(q[1], "d", 1) == 1 && rd(q[0], back, 16) == 2 && eqn(back, "cd", 2);
+}
+
+/**
+ * Case (m): packet mode, which pipe2's O_DIRECT or F_SETFL gives a write
+ * end: each write is a packet, a page at most, that a read takes alone,
+ * dropping what its count leaves of it.
+ */
+static void case_packet(void)
+{
+    int p[2] = {-1, -1}, q[2] = {-1, -1};
+    int made = do_pipe2(p, O_DIRECT | O_NONBLOCK) == 0;
+
+    check(PACKET_PIPE2, made);
+    if (made) {
+        check(PACKET_FLAGS, (syscall3(SYS_FCNTL, p[1], F_GETFL, 0) & O_DIRECT) != 0 &&
+                                (syscall3(SYS_FCNTL, p[0], F_GETFL, 0) & O_DIRECT) == 0);
+        check(PACKET_EACH, packet_each(p));
+        check(PACKET_DROP, packet_drop(p));
+        check(PACKET_PAGES, packet_pages(p));
+    }
+    check(PACKET_SETFL, do_pipe2(q, O_NONBLOCK) == 0 && packet_setfl(q));
+    close_pair(p);
+    close_pair(q);
+}
+
 /** Report each check: held, failed with its text, or not run, since a check
  * it depends on failed, for the heap's under `machine=native`, or for the
  * rows of case (k) that write /proc/sys when it wrote none; and end the
@@ -1529,7 +1612,7 @@ void probe_main(unsigned long *sp);
 
 PROBE_SP_ENTRY;
 
-/** Run cases (a) to (l) in order; a failed check is printed and counted,
+/** Run cases (a) to (m) in order; a failed check is printed and counted,
  * and the next case runs. */
 void probe_main(unsigned long *sp)
 {
@@ -1552,6 +1635,7 @@ void probe_main(unsigned long *sp)
     case_wrap();
     case_limits();
     case_pages();
+    case_packet();
     report_checks();
     if (fails == 0) {
         puts("PIPEPROBE OK");

@@ -101,6 +101,11 @@ on a file that
 .Xr open 2
 refuses it for with
 .Er EINVAL .
+An end of a pipe or a FIFO takes
+.Dv O_DIRECT ,
+which makes its writes packets, as
+.Xr pipe 2
+describes.
 .It Dv F_SETLK , F_SETLK64
 Set or remove the record lock the pointed-to
 .Vt struct flock

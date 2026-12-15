@@ -56,7 +56,11 @@ extern uint32_t pipe_max_size;
 struct pipe_page {
     uint32_t start;  /* the counter value of its first byte */
     uint16_t offset; /* that byte's offset in its page, Linux's buf->offset */
-    uint16_t merge;  /* nonzero when a later write's bytes may join it */
+    uint8_t merge;   /* nonzero when a later write's bytes may join it */
+    /* Nonzero for a packet, which a write through an end with O_DIRECT
+     * made and a read takes alone, dropping what its count leaves of it:
+     * Linux's PIPE_BUF_FLAG_PACKET. */
+    uint8_t packet;
 };
 
 /*
