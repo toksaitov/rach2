@@ -19,6 +19,12 @@
  *   the speeds of the baud code, and install them.
  * * master write -> the slave reads the cooked line, and the echo comes back
  *   on the master; slave write -> the master reads the ONLCR output.
+ * * A master whose slave has never been opened is not hung up: poll gives it
+ *   neither POLLIN nor POLLHUP, a non-blocking read EAGAIN, and a reader
+ *   blocks (`master-unopened`). With the slave open twice, the reader takes
+ *   the byte the slave writes, and closing one slave description hangs
+ *   nothing up (`master-open`). Only the last close gives POLLHUP and
+ *   POLLIN, and a read EIO (`master-hangup`).
  * * Closing the master gives two canonical readers blocked on the slave the
  *   end of input, and again on a second read, with SIGHUP ignored and then
  *   with it blocked; a line queued before the close is read in short reads,
@@ -53,6 +59,7 @@
  * the row after it: `ptmx-open`, `tiocgptn`, `unlock`, `master-winsz`,
  * `master-nonblock`, `ctty`, `proc-stat-tty`, `slave-winsz`, `tcgets`,
  * `tcsets`, `tcgets2`, `tcsetsw2`, `cooked-read`, `slave-output`, `echo`,
+ * `master-unopened`, `master-open`, `master-hangup`,
  * `hangup-ignored`, `hangup-queued`, `hangup-blocked`, `fg-reused`,
  * `leader-exit` and `fg-pidns`. The child's rows,
  * `ctty` to `tcsetsw2` and the cooked read, are reported from its exit status
@@ -67,6 +74,7 @@
 #define O_RDONLY 0
 #define O_WRONLY 1
 #define O_RDWR   2
+#define O_NOCTTY 0400
 #define SIGHUP   1
 #define SIGINT   2
 #define SIGQUIT  3
@@ -75,8 +83,12 @@
 #define SIGCHLD  17
 #define SIGTSTP  20
 #define SIGWINCH 28
+#define EIO      5
 #define EAGAIN   11
 #define ENOTTY   25
+
+#define POLLIN  0x001
+#define POLLHUP 0x010
 
 #define TIOCSCTTY  0x540E
 #define TIOCGPGRP  0x540F
@@ -604,6 +616,161 @@ done:
     return ok;
 }
 
+/* poll(2)'s record of one descriptor. */
+struct pollfd {
+    int fd;
+    short events;
+    short revents;
+};
+
+/** The events poll(2) gives `fd` when asked for POLLIN, without waiting,
+ * or -1 when the call fails. */
+static int poll_now(int fd)
+{
+    struct pollfd p;
+
+    p.fd = fd;
+    p.events = POLLIN;
+    p.revents = 0;
+    return syscall3(SYS_POLL, (long)&p, 1, 0) < 0 ? -1 : p.revents;
+}
+
+/* The ends of the pair of the master rows (`master_unopened`), the slave's
+ * two descriptions, and the reader blocked on the master; -1 or 0 for none
+ * open or running. */
+static int mrow_master = -1, mrow_slave[2] = {-1, -1}, mrow_pid;
+
+/** Close what the master rows left open and kill and reap their reader. */
+static void mrow_close(void)
+{
+    int i, status;
+
+    if (mrow_pid > 0) {
+        syscall3(SYS_KILL, mrow_pid, SIGKILL, 0);
+        sys_waitpid(mrow_pid, &status, 0);
+        mrow_pid = 0;
+    }
+    for (i = 0; i < 2; i++) {
+        if (mrow_slave[i] >= 0) {
+            sys_close(mrow_slave[i]);
+            mrow_slave[i] = -1;
+        }
+    }
+    if (mrow_master >= 0) {
+        sys_close(mrow_master);
+        mrow_master = -1;
+    }
+}
+
+/**
+ * The row `master-unopened`: open and unlock a pair and open no slave; poll
+ * must give the master neither POLLIN nor POLLHUP, a non-blocking read must
+ * be EAGAIN, and a child that reads the master must block. The child exits
+ * 0 when it reads the byte "x", 51 when its read is the end of file and 52
+ * when it fails. Returns NULL, or what failed.
+ */
+static const char *master_unopened(void)
+{
+    int index = -1, unlock = 0, nb = 1;
+    char byte;
+
+    mrow_master = sys_open("/dev/ptmx", O_RDWR);
+    if (mrow_master < 0 || sys_ioctl(mrow_master, TIOCGPTN, &index) < 0 || index < 0 ||
+        sys_ioctl(mrow_master, TIOCSPTLCK, &unlock) < 0) {
+        return "open and unlock a pair";
+    }
+    if (poll_now(mrow_master) != 0) {
+        return "poll gave a master whose slave never opened POLLIN or POLLHUP";
+    }
+    if (sys_ioctl(mrow_master, FIONBIO, &nb) < 0 || sys_read(mrow_master, &byte, 1) != -EAGAIN) {
+        return "a non-blocking read of a master whose slave never opened was not EAGAIN";
+    }
+    nb = 0;
+    if (sys_ioctl(mrow_master, FIONBIO, &nb) < 0) {
+        return "the master would not go blocking";
+    }
+    mrow_pid = sys_fork();
+    if (mrow_pid < 0) {
+        return "fork the reader";
+    }
+    if (mrow_pid == 0) {
+        nb = sys_read(mrow_master, &byte, 1);
+        sys_exit(nb == 1 && byte == 'x' ? 0 : nb == 0 ? 51 : 52);
+    }
+    if (!reader_blocked(mrow_pid)) {
+        return "a read of a master whose slave never opened did not wait";
+    }
+    return 0;
+}
+
+/**
+ * The row `master-open`, after `master_unopened`: open the slave twice,
+ * without making it a controlling terminal; poll must give the master no
+ * POLLHUP, the blocked reader must take the byte "x" the slave writes, and
+ * once one of the two slave descriptions closes, poll must give neither
+ * POLLIN nor POLLHUP. Returns NULL, or what failed.
+ */
+static const char *master_open(void)
+{
+    char path[32];
+    int index = -1, status, ev, i;
+
+    if (sys_ioctl(mrow_master, TIOCGPTN, &index) < 0 || index < 0) {
+        return "TIOCGPTN";
+    }
+    numbered_path(path, "/dev/pts/", index, "");
+    for (i = 0; i < 2; i++) {
+        mrow_slave[i] = sys_open(path, O_RDWR | O_NOCTTY);
+        if (mrow_slave[i] < 0) {
+            return "open the slave twice";
+        }
+    }
+    ev = poll_now(mrow_master);
+    if (ev < 0 || (ev & POLLHUP)) {
+        return "poll gave a master whose slave is open POLLHUP";
+    }
+    if (sys_write(mrow_slave[0], "x", 1) != 1) {
+        return "the slave would not take a byte";
+    }
+    if (sys_waitpid(mrow_pid, &status, 0) != mrow_pid) {
+        return "reap the reader";
+    }
+    mrow_pid = 0;
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return WIFEXITED(status) && WEXITSTATUS(status) == 51
+                   ? "the blocked reader of the master read the end of file"
+                   : "the blocked reader of the master did not take the slave's byte";
+    }
+    sys_close(mrow_slave[0]);
+    mrow_slave[0] = -1;
+    if (poll_now(mrow_master) != 0) {
+        return "poll gave the master POLLIN or POLLHUP while a slave description was open";
+    }
+    return 0;
+}
+
+/**
+ * The row `master-hangup`, after `master_open`: close the last slave
+ * description; poll must then give the master POLLIN and POLLHUP, and a
+ * read must be EIO. Returns NULL, or what failed.
+ */
+static const char *master_hangup(void)
+{
+    char byte;
+    int ev;
+
+    sys_close(mrow_slave[1]);
+    mrow_slave[1] = -1;
+    ev = poll_now(mrow_master);
+    if (ev < 0 || (ev & (POLLIN | POLLHUP)) != (POLLIN | POLLHUP)) {
+        return "poll did not give POLLIN and POLLHUP after the slave's last close";
+    }
+    if (sys_read(mrow_master, &byte, 1) != -EIO) {
+        return "a read of the master after the slave's last close was not EIO";
+    }
+    return 0;
+}
+
 /* The bit of signal `n` in a signal set. */
 #define SIGBIT(n) (1ull << ((n) - 1))
 
@@ -1123,6 +1290,17 @@ static void child(const char *path, int ptn)
     sys_exit(0);
 }
 
+/** Report the master row whose failure is `why`, NULL for none, held, or
+ * fail it once what the rows left is closed. */
+static void master_row(const char *why)
+{
+    if (why) {
+        mrow_close();
+        fail(why);
+    }
+    report_held();
+}
+
 /** Report the hangup row whose result is `ok` held, or fail it. */
 static void hangup_row(int ok)
 {
@@ -1137,11 +1315,12 @@ static void hangup_row(int ok)
 static void plan(unsigned long *sp)
 {
     static const char *const ids[] = {
-        "ptmx-open",      "tiocgptn",      "unlock",         "master-winsz", "master-nonblock",
-        "ctty",           "proc-stat-tty", "slave-winsz",    "tcgets",       "tcsets",
-        "tcgets2",        "tcsetsw2",      "cooked-read",    "slave-output", "echo",
-        "hangup-ignored", "hangup-queued", "hangup-blocked", "fg-reused",    "leader-exit",
-        "fg-pidns"};
+        "ptmx-open",       "tiocgptn",      "unlock",         "master-winsz",
+        "master-nonblock", "ctty",          "proc-stat-tty",  "slave-winsz",
+        "tcgets",          "tcsets",        "tcgets2",        "tcsetsw2",
+        "cooked-read",     "slave-output",  "echo",           "master-unopened",
+        "master-open",     "master-hangup", "hangup-ignored", "hangup-queued",
+        "hangup-blocked",  "fg-reused",     "leader-exit",    "fg-pidns"};
     unsigned i;
 
     report_begin(report_case((char **)(sp + 1) + sp[0] + 1, "guest.default.ptyprobe"));
@@ -1232,6 +1411,10 @@ void probe_main(unsigned long *sp)
     report_held();
 
     sys_close(master);
+    master_row(master_unopened());
+    master_row(master_open());
+    master_row(master_hangup());
+    mrow_close();
     hangup_row(hangup_readers(0));
     hangup_row(hangup_queued());
     hangup_row(hangup_readers(1));

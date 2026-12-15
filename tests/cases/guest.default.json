@@ -2303,7 +2303,7 @@
     },
     {
       "case_id": "guest.default.ptyprobe",
-      "behavior": "A pseudo-terminal pair opens, unlocks and sizes from the master, becomes a child's controlling terminal with its termios, carries cooked input, echo and output, gives end of input to blocked readers on hangup, holds its foreground group by identity and by its numbers in a child PID namespace, and is released with SIGHUP to that group when its session leader exits.",
+      "behavior": "A pseudo-terminal pair opens, unlocks and sizes from the master, becomes a child's controlling terminal with its termios, carries cooked input, echo and output, keeps its master waiting until the slave is first opened and hangs it up only at the slave's last close, gives end of input to blocked readers on hangup, holds its foreground group by identity and by its numbers in a child PID namespace, and is released with SIGHUP to that group when its session leader exits.",
       "units": ["default", "ptyprobe"],
       "domain": "guest",
       "architectures": ["i686", "x86_64"],
@@ -2326,6 +2326,9 @@
         {"assertion_id": "cooked-read", "checks": "The child reports its terminal ready, and a master write is read cooked on the slave.", "source": "program"},
         {"assertion_id": "slave-output", "checks": "A slave write reads back on the master with ONLCR, and the child exits 0.", "source": "program"},
         {"assertion_id": "echo", "checks": "The master write is echoed on the master.", "source": "program"},
+        {"assertion_id": "master-unopened", "checks": "Before its slave is ever opened, a master polls with neither POLLIN nor POLLHUP, reads EAGAIN when non-blocking, and blocks a reader.", "source": "program"},
+        {"assertion_id": "master-open", "checks": "With the slave open twice, the blocked reader takes the byte the slave writes, and closing one slave description gives the master neither POLLIN nor POLLHUP.", "source": "program"},
+        {"assertion_id": "master-hangup", "checks": "The slave's last close gives the master POLLIN and POLLHUP, and a read of it EIO.", "source": "program"},
         {"assertion_id": "hangup-ignored", "checks": "With SIGHUP ignored, two canonical readers blocked on the slave each read end of input twice when the master closes.", "source": "program"},
         {"assertion_id": "hangup-queued", "checks": "A line queued before the close is read in short reads, and end of input persists after it.", "source": "program"},
         {"assertion_id": "hangup-blocked", "checks": "With SIGHUP blocked, the blocked readers read end of input in the same way.", "source": "program"},
