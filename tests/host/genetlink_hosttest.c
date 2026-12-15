@@ -2,6 +2,7 @@
  * host-deps: rach2/sys/network/socket/genetlink.c rach2/sys/tick.c
  * host-deps: rach2/sys/network/socket/address.c rach2/sys/network/ip6/addr6.c
  * host-deps: rach2/sys/network/ip6/route6.c rach2/sys/network/route.c
+ * host-deps: rach2/sys/network/rule.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c
  * host-deps: rach2/sys/network/driver/netdev_room.c

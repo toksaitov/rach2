@@ -256,23 +256,38 @@ With
 .Dv NLM_F_DUMP ,
 an
 .Dv RTM_NEWROUTE
-message for each route of the main table: each interface's subnets but
-a /32's, reached on the link, its default route through its gateway when it has
-one, and the routes programs added, with
-.Dv RTA_PRIORITY
-for a metric; and each route of IPv6's table: the prefixes of the
-interfaces' addresses at metric 256, the prefixes routers advertise at 256
-and the routers themselves as default routes at 1024, with
-.Dv RTA_CACHEINFO
-giving the hundredths of a second left, and the routes programs added,
-each with its
+message for each route of the table the request's
 .Dv RTA_TABLE ,
-.Dv RTA_OIF ,
+or its
+.Fa rtm_table ,
+names, or of every table for none.
+IPv4's main table has each interface's subnets but a /32's, reached on
+the link, its default route through its gateway when it has one, and the
+routes programs added, with
+.Dv RTA_PRIORITY
+for a metric; IPv6's has the prefixes of the interfaces' addresses at
+metric 256, the prefixes routers advertise at 256 and the routers
+themselves as default routes at 1024, with
+.Dv RTA_CACHEINFO
+giving the hundredths of a second left, and the routes programs added.
+The local tables have a route for each address an interface holds, and
+for IPv4 its broadcasts; a numbered table has the routes programs added
+to it.
+Each route has its
+.Dv RTA_TABLE ,
+its type in
+.Fa rtm_type ,
+.Dv RTA_OIF
+but for an IPv4 route of a type with no interface,
 .Dv RTA_GATEWAY
 for a router, and the protocol that made it: 2 for an address's prefix,
 9 for a router's, 3 for one added by
 .Xr ioctl 2
 or netlink without one.
+A table past 255 is
+.Dv RT_TABLE_COMPAT ,
+252, in
+.Fa rtm_table .
 Without
 .Dv NLM_F_DUMP ,
 as
@@ -282,8 +297,13 @@ asks, one
 message for the address of the request's
 .Dv RTA_DST :
 a local route in the local table for an address an interface holds, and
-otherwise the unicast route the stack takes, with its interface, source
-address and gateway, marked
+otherwise the unicast route the stack takes for a datagram of the packet
+mark in
+.Dv RTA_MARK ,
+0 without one, from a socket bound to the interface of
+.Dv RTA_OIF ,
+with its table, interface, source address and gateway, and the mark,
+marked
 .Dv RTM_F_CLONED
 as Linux marks a route it looked up; an address nothing reaches is
 .Er ENETUNREACH .
@@ -299,10 +319,30 @@ choosing the card for a link-local one.
 .It Dv RTM_GETRULE
 With
 .Dv NLM_F_DUMP ,
-the three rules every Linux machine starts with, which are what a route
-lookup here amounts to: the local table at priority 0, the main table at
-32766 and the default table at 32767; and for IPv6 the two of Linux's,
-the local table at 0 and the main at 32766.
+an
+.Dv RTM_NEWRULE
+message for each rule of the request's family, IPv4's then IPv6's for
+.Dv AF_UNSPEC ,
+in the order a lookup reads them, with Linux's attributes:
+.Dv FRA_TABLE ,
+.Dv FRA_PRIORITY
+when it is not 0,
+.Dv FRA_FWMARK
+and
+.Dv FRA_FWMASK
+when it matches a mark,
+.Dv FRA_SUPPRESS_PREFIXLEN ,
+.Dv FRA_GOTO ,
+.Dv FRA_IIFNAME ,
+.Dv FRA_OIFNAME ,
+.Dv FRA_SRC
+and
+.Dv FRA_DST
+when it has them, and
+.Dv FRA_PROTOCOL .
+A namespace starts with Linux's rules: for IPv4 the local table at
+priority 0, the main table at 32766 and the default table at 32767, and
+for IPv6 the local table at 0 and the main at 32766, each of protocol 2.
 .It Dv RTM_GETQDISC
 With
 .Dv NLM_F_DUMP ,
@@ -499,14 +539,114 @@ A direct, gateway or default route uses the interface in
 An IPv4 gateway must be reachable through a link route.
 .Dv RTA_PRIORITY
 is the metric, which defaults to 0 for IPv4 and 1024 for IPv6.
-A lookup takes the longest matching prefix and then the lowest metric.
+.Dv RTA_TABLE ,
+or
+.Fa rtm_table
+without it, names the table: the main for 0 or 254, the local for 255,
+or any other number, a table that holds the routes added to it.
+The local table takes a route of the type
+.Dv RTN_LOCAL ,
+or for IPv4
+.Dv RTN_BROADCAST ;
+another table a route of
+.Dv RTN_UNICAST
+or of a type with no interface and no gateway:
+.Dv RTN_BLACKHOLE ,
+.Dv RTN_UNREACHABLE ,
+.Dv RTN_PROHIBIT
+or
+.Dv RTN_THROW .
+Another type is
+.Er EOPNOTSUPP ,
+and an IPv4 route of a type with no interface that names an interface or
+a gateway, or an IPv6 one that names a gateway, is
+.Er EINVAL .
+A lookup reads the tables the rules choose; in each it takes the longest
+matching prefix and then the lowest metric.
+A throw route sends it on to the next rule, and the other types with no
+interface end it with no route.
 .Dv NLM_F_REPLACE
-replaces a matching route after validating the new one.
+replaces a matching route of the same table after validating the new one.
 A deletion can select an address-generated route as well as an added route.
-The supplied interface, prefix, gateway, protocol and metric must match.
+The supplied interface, prefix, gateway, protocol, metric and type must
+match, a type of 0 matching any.
 For IPv4 the scope also selects the route.
 A missing match returns
 .Er ESRCH .
+.It Dv RTM_NEWRULE , RTM_DELRULE
+Add the rule the request describes, after those of its priority, or
+remove the first that matches it.
+The header is a
+.Vt struct fib_rule_hdr :
+the family,
+.Dv AF_INET
+or
+.Dv AF_INET6 ,
+the prefix lengths of
+.Dv FRA_DST
+and
+.Dv FRA_SRC ,
+a TOS that must be 0, the table, and the action:
+.Dv FR_ACT_TO_TBL
+looks the route up in the table of
+.Dv FRA_TABLE ,
+or of the header without it;
+.Dv FR_ACT_GOTO
+goes on at the rule of the priority
+.Dv FRA_GOTO
+names, which must be past its own;
+.Dv FR_ACT_NOP
+goes on;
+.Dv FR_ACT_BLACKHOLE ,
+.Dv FR_ACT_UNREACHABLE
+and
+.Dv FR_ACT_PROHIBIT
+end the lookup with
+.Er EINVAL ,
+.Er ENETUNREACH
+and
+.Er EACCES .
+A rule applies to a datagram whose mark, and-ed with
+.Dv FRA_FWMASK ,
+equals
+.Dv FRA_FWMARK ,
+every bit counting when
+.Dv FRA_FWMASK
+is absent and the mark is not 0; whose addresses are in
+.Dv FRA_SRC
+and
+.Dv FRA_DST ;
+which came in by the interface named in
+.Dv FRA_IIFNAME ,
+.Ql lo
+for one this machine sends, and leaves by a socket bound to the one in
+.Dv FRA_OIFNAME ;
+or, with
+.Dv FIB_RULE_INVERT
+in the header's flags, to a datagram that is not all of these.
+A table's route of a prefix no longer than
+.Dv FRA_SUPPRESS_PREFIXLEN
+is passed over.
+.Dv FRA_PRIORITY
+is the rule's place; without it a rule takes one less than the second
+rule of its family.
+.Dv FRA_PROTOCOL
+names its maker.
+A rule that matches the TOS, a realm, a tunnel, an interface group, an L3
+master device, users, an IP protocol, ports, DSCP or a flow label is
+.Er EOPNOTSUPP .
+With
+.Dv NLM_F_EXCL ,
+adding a rule that differs from one there only in its protocol is
+.Er EEXIST .
+A deletion matches the action, table, mark, mask, prefixes, interfaces,
+protocol and
+.Dv FRA_SUPPRESS_PREFIXLEN
+it names, and the priority when
+.Dv FRA_PRIORITY
+is given; there being none is
+.Er ENOENT .
+Each rule added or removed is announced to its family's group.
 .It Dv RTM_NEWNEIGH , RTM_DELNEIGH
 Store the ARP mapping of
 .Dv NDA_DST
@@ -604,8 +744,13 @@ ends, it is deprecated or a router renews it.
 .Dv RTM_NEWROUTE
 and
 .Dv RTM_DELROUTE
-when a route comes or goes, those an address or a router implies among
-them.
+when a route of any table comes or goes, those an address or a router
+implies among them.
+.It Dv RTNLGRP_IPV4_RULE No (8) , Dv RTNLGRP_IPV6_RULE No (19)
+.Dv RTM_NEWRULE
+and
+.Dv RTM_DELRULE
+when a request adds or removes a rule, sent at once.
 .It Dv RTNLGRP_ND_USEROPT No (20)
 .Dv RTM_NEWNDUSEROPT ,
 68, for each RDNSS (25) and DNSSL (31) option of a router advertisement:

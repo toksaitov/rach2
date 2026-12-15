@@ -4,6 +4,7 @@
  *
  * host-deps: rach2/sys/network/netconf.c rach2/sys/cmdline.c
  * host-deps: rach2/sys/network/route.c rach2/sys/network/driver/netdev_room.c
+ * host-deps: rach2/sys/network/rule.c
  * host-deps: tests/host/compat/kheap_host.c
  * host-deps: rach2/sys/tick.c rach2/sys/lib/kstd.c
  * host-deps: rach2/sys/network/ip6/addr6.c
@@ -192,6 +193,12 @@ int netdev_is_broadcast(uint32_t ip)
 struct netdev *netdev_first(void)
 {
     return &the_iface;
+}
+
+/** The model has no `lo`. */
+struct netdev *netdev_loopback(void)
+{
+    return 0;
 }
 
 /** Report the model's two interfaces. */

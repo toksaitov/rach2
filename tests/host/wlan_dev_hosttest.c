@@ -13,6 +13,7 @@
  * host-deps: rach2/sys/network/socket/dgq.c
  * host-deps: rach2/sys/network/socket/address.c
  * host-deps: rach2/sys/network/route.c
+ * host-deps: rach2/sys/network/rule.c
  * host-deps: rach2/sys/network/ip6/addr6.c
  * host-deps: rach2/sys/lib/kstd.c
  * host-deps: rach2/sys/lib/kstring.c

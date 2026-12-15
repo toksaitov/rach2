@@ -18,6 +18,7 @@
 #include "../ip6/ip6.h"
 #include "../ip6/nd6.h"
 #include "../ip6/route6.h"
+#include "../rule.h"
 #include "../tcp/tcp.h"
 #include "../../ipc/unix.h"
 #include "../../lib/kerrno.h"
@@ -54,6 +55,7 @@
 #define RTM_DELNEIGH  29
 #define RTM_GETNEIGH  30
 #define RTM_NEWRULE   32
+#define RTM_DELRULE   33
 #define RTM_GETRULE   34
 #define RTM_NEWQDISC  36
 #define RTM_GETQDISC  38
@@ -76,8 +78,10 @@
 #define RTNLGRP_LINK           1
 #define RTNLGRP_IPV4_IFADDR    5
 #define RTNLGRP_IPV4_ROUTE     7
+#define RTNLGRP_IPV4_RULE      8
 #define RTNLGRP_IPV6_IFADDR    9
 #define RTNLGRP_IPV6_ROUTE     11
+#define RTNLGRP_IPV6_RULE      19
 #define RTNLGRP_ND_USEROPT     20
 #define GROUP_BIT(g)           (1u << ((g) - 1))
 /* The group of NETLINK_KOBJECT_UEVENT the kernel's uevents go to; udev
@@ -122,6 +126,7 @@
 #define RTA_PRIORITY        6
 #define RTA_CACHEINFO       12
 #define RTA_TABLE           15
+#define RTA_MARK            16
 #define RTA_PREF            20
 #define NDA_DST             1
 #define NDA_LLADDR          2
@@ -154,17 +159,43 @@
 #define RTN_LOCAL         2
 #define RTN_BROADCAST     3
 #define RTM_F_CLONED      0x200u
-#define FRA_PRIORITY      6
-#define FRA_TABLE         15
-#define FR_ACT_TO_TBL     1
-#define TCA_KIND          1
-#define TC_H_ROOT         0xFFFFFFFFu
-#define RTPROT_KERNEL     2
-#define RTPROT_BOOT       3
-#define RTN_UNICAST       1
-#define NUD_REACHABLE     0x02u
-#define NUD_PERMANENT     0x80u
-#define RTPROT_STATIC     4
+#define RT_TABLE_COMPAT   252
+
+/* The attributes of a rule, Linux's fib_rules.h; the header of a rule is
+ * the 12 bytes of an rtmsg, its action in the place of the type. */
+#define FRA_DST                1
+#define FRA_SRC                2
+#define FRA_IIFNAME            3
+#define FRA_GOTO               4
+#define FRA_PRIORITY           6
+#define FRA_FWMARK             10
+#define FRA_FLOW               11
+#define FRA_TUN_ID             12
+#define FRA_SUPPRESS_IFGROUP   13
+#define FRA_SUPPRESS_PREFIXLEN 14
+#define FRA_TABLE              15
+#define FRA_FWMASK             16
+#define FRA_OIFNAME            17
+#define FRA_L3MDEV             19
+#define FRA_UID_RANGE          20
+#define FRA_PROTOCOL           21
+#define FRA_IP_PROTO           22
+#define FRA_SPORT_RANGE        23
+#define FRA_DPORT_RANGE        24
+#define FRA_DSCP               25
+#define FRA_FLOWLABEL          26
+#define FRA_FLOWLABEL_MASK     27
+#define FRA_SPORT_MASK         28
+#define FRA_DPORT_MASK         29
+#define FRA_DSCP_MASK          30
+#define TCA_KIND               1
+#define TC_H_ROOT              0xFFFFFFFFu
+#define RTPROT_KERNEL          2
+#define RTPROT_BOOT            3
+#define RTN_UNICAST            1
+#define NUD_REACHABLE          0x02u
+#define NUD_PERMANENT          0x80u
+#define RTPROT_STATIC          4
 
 /* Linux's uapi sock_diag.h, inet_diag.h and unix_diag.h: the request type,
  * the sizes of the requests and the messages, the attributes, and the
@@ -1354,16 +1385,16 @@ static void route_msg(struct nl_build *b, const struct netdev_rt *r)
     uint8_t msg[NL_MSG_MAX];
     uint8_t *rtm = msg_start(b, msg, RTM_NEWROUTE, NLM_F_MULTI, 12);
 
+    int typed = r->type != RTN_UNICAST && r->type != RTN_LOCAL && r->type != RTN_BROADCAST;
+
     rtm[0] = AF_INET;
     rtm[1] = (uint8_t)prefix_of(r->mask);
-    rtm[4] = r->kind >= NETDEV_RT_LOCAL ? RT_TABLE_LOCAL : RT_TABLE_MAIN;
+    rtm[4] = (uint8_t)(r->table < 256 ? r->table : RT_TABLE_COMPAT);
     rtm[5] = r->proto;
     rtm[6] = r->scope;
-    rtm[7] = r->kind == NETDEV_RT_LOCAL       ? RTN_LOCAL
-             : r->kind == NETDEV_RT_BROADCAST ? RTN_BROADCAST
-                                              : RTN_UNICAST;
-    put32(rtm + 8, route_link_flag(r->ifindex, r->scope != RT_SCOPE_HOST));
-    msg_attr32(msg, RTA_TABLE, rtm[4]);
+    rtm[7] = r->type;
+    put32(rtm + 8, typed ? 0 : route_link_flag(r->ifindex, r->scope != RT_SCOPE_HOST));
+    msg_attr32(msg, RTA_TABLE, r->table);
     if (r->mask != 0) {
         msg_attr_ip(msg, RTA_DST, r->dst);
     }
@@ -1376,7 +1407,9 @@ static void route_msg(struct nl_build *b, const struct netdev_rt *r)
     if (r->metric != 0) {
         msg_attr32(msg, RTA_PRIORITY, r->metric);
     }
-    msg_attr32(msg, RTA_OIF, (uint32_t)r->ifindex);
+    if (!typed) {
+        msg_attr32(msg, RTA_OIF, (uint32_t)r->ifindex);
+    }
     nl_append(b, msg);
 }
 
@@ -1414,7 +1447,8 @@ static uint32_t route_table(const uint8_t *req, uint32_t body)
     return body >= 12 ? req[NLMSG_HDRLEN + 4] : 0;
 }
 
-/** Append the IPv4 tables selected by a route dump. */
+/** Append the IPv4 tables selected by a route dump: the one it names, or
+ * every table for none. */
 static void route4_dump(struct nl_build *b, const uint8_t *req, uint32_t body)
 {
     uint32_t table = route_table(req, body);
@@ -1424,6 +1458,10 @@ static void route4_dump(struct nl_build *b, const uint8_t *req, uint32_t body)
     if (!table || table == RT_TABLE_MAIN)
         for (i = 0; netdev_route_at(i, &r); i++)
             route_msg(b, &r);
+    for (i = 0; table != RT_TABLE_MAIN && table != RT_TABLE_LOCAL && netdev_route_other_at(i, &r);
+         i++)
+        if (!table || table == r.table)
+            route_msg(b, &r);
     if (!table || table == RT_TABLE_LOCAL)
         for (i = 0; netdev_local_route_at(i, &r); i++)
             route_msg(b, &r);
@@ -1432,10 +1470,11 @@ static void route4_dump(struct nl_build *b, const uint8_t *req, uint32_t body)
 /**
  * Append the IPv6 route `r` with `flags`: a prefix a card's address
  * implies, one a router advertised or the router itself, or one a program
- * added, by who made it, in the main table. Every IPv6 route has the
- * universe's scope and, as on Linux, a router preference, medium; one that
- * expires has the time left in RTA_CACHEINFO, in hundredths of a second,
- * which `ip -6 route` prints as `expires`.
+ * added, by who made it, in its table. Every IPv6 route has the universe's
+ * scope and, as on Linux, a router preference, medium; one that expires has
+ * the time left in RTA_CACHEINFO, in hundredths of a second, which `ip -6
+ * route` prints as `expires`. A route of a type with no interface names
+ * `lo`, as Linux's does.
  */
 static void route6_msg(struct nl_build *b, const struct route6_row *r, uint16_t flags)
 {
@@ -1446,12 +1485,12 @@ static void route6_msg(struct nl_build *b, const struct route6_row *r, uint16_t 
 
     rtm[0] = AF_INET6;
     rtm[1] = r->plen;
-    rtm[4] = r->local ? RT_TABLE_LOCAL : RT_TABLE_MAIN;
+    rtm[4] = (uint8_t)(r->table < 256 ? r->table : RT_TABLE_COMPAT);
     rtm[5] = r->proto;
     rtm[6] = RT_SCOPE_UNIVERSE;
-    rtm[7] = r->local ? RTN_LOCAL : RTN_UNICAST;
-    put32(rtm + 8, route_link_flag(r->ifindex, !r->local));
-    msg_attr32(msg, RTA_TABLE, rtm[4]);
+    rtm[7] = r->type;
+    put32(rtm + 8, route_link_flag(r->ifindex, r->type == RTN_UNICAST));
+    msg_attr32(msg, RTA_TABLE, r->table);
     if (r->plen != 0) {
         msg_attr(msg, RTA_DST, r->dst, IP6_ADDR_LEN);
     }
@@ -1486,7 +1525,7 @@ static void route6_dump(struct nl_build *b, uint32_t table)
         if (!more) {
             break;
         }
-        if (!table || table == (r.local ? RT_TABLE_LOCAL : RT_TABLE_MAIN))
+        if (!table || table == r.table)
             route6_msg(b, &r, NLM_F_MULTI);
     }
 }
@@ -1641,6 +1680,11 @@ static int watch_take(struct watch_state *w)
             return 0;
         w->route4[w->nroute4++] = r4;
     }
+    for (i = 0; netdev_route_other_at(i, &r4); i++) {
+        if (watch_grow((void **)&w->route4, &w->capr4, w->nroute4, sizeof(r4)))
+            return 0;
+        w->route4[w->nroute4++] = r4;
+    }
     for (i = 0; netdev_local_route_at(i, &r4); i++) {
         if (watch_grow((void **)&w->route4, &w->capr4, w->nroute4, sizeof(r4)))
             return 0;
@@ -1695,14 +1739,16 @@ static int same_route4(const struct netdev_rt *a, const struct netdev_rt *b)
 {
     return a->dst == b->dst && a->mask == b->mask && a->gw == b->gw && a->metric == b->metric &&
            a->ifindex == b->ifindex && a->kind == b->kind && a->proto == b->proto &&
-           a->scope == b->scope && a->prefsrc == b->prefsrc;
+           a->scope == b->scope && a->prefsrc == b->prefsrc && a->type == b->type &&
+           a->table == b->table;
 }
 
 static int same_route6(const struct route6_row *a, const struct route6_row *b)
 {
     return a->ifindex == b->ifindex && a->plen == b->plen && a->metric == b->metric &&
-           a->proto == b->proto && a->local == b->local && ip6_equal(a->prefsrc, b->prefsrc) &&
-           ip6_equal(a->dst, b->dst) && ip6_equal(a->gw, b->gw);
+           a->proto == b->proto && a->local == b->local && a->type == b->type &&
+           a->table == b->table && ip6_equal(a->prefsrc, b->prefsrc) && ip6_equal(a->dst, b->dst) &&
+           ip6_equal(a->gw, b->gw);
 }
 
 /**
@@ -1854,20 +1900,31 @@ static uint32_t route_asked(const uint8_t *req, uint32_t body)
     return 0;
 }
 
-/** Append the answer to `ip route get`: the route `dst` takes, as Linux
+/** The 32-bit attribute `type` of the route request `req`, or 0. */
+static uint32_t req_u32(const uint8_t *req, uint32_t body, uint16_t type)
+{
+    uint16_t len;
+    const uint8_t *at = req_attr(req, body, 12, type, &len);
+
+    return at && len == 4 ? get32(at) : 0;
+}
+
+/** Append the answer to `ip route get`: the route RTA_DST takes, as Linux
  * reports a route it looked up (RTM_F_CLONED), through the interface and
- * next hop `netdev_route` chooses, or for an address of this machine or of
- * 127/8 a local route on `lo`, from 127.0.0.1 for 127/8 and from `dst`
+ * next hop `netdev_route_lookup_mark` chooses for the mark of RTA_MARK and
+ * the interface of RTA_OIF, or for an address of this machine or of 127/8 a
+ * local route on `lo`, from 127.0.0.1 for 127/8 and from the destination
  * itself otherwise. Returns 0, or -ENETUNREACH when nothing reaches it. */
-static int route_get_msg(struct nl_build *b, uint32_t dst)
+static int route_get_msg(struct nl_build *b, const uint8_t *req, uint32_t body)
 {
     uint8_t msg[NL_MSG_MAX];
     uint8_t *rtm;
     const struct netdev *nd;
     struct netdev_rt selected = {0}, r;
+    uint32_t dst = route_asked(req, body), mark = req_u32(req, body, RTA_MARK);
     int i, local = 0, broadcast = 0;
 
-    nd = netdev_route_lookup(dst, 0, &selected);
+    nd = netdev_route_lookup_mark(dst, (int)req_u32(req, body, RTA_OIF), mark, &selected);
     for (i = 0; netdev_local_route_at(i, &r); i++) {
         if ((dst & r.mask) == r.dst &&
             (!broadcast || r.kind == NETDEV_RT_LOCAL || r.mask > selected.mask)) {
@@ -1886,15 +1943,21 @@ static int route_get_msg(struct nl_build *b, uint32_t dst)
     if (!nd) {
         return -ENETUNREACH;
     }
+    if (local || broadcast) {
+        selected.table = RT_TABLE_LOCAL;
+    }
     rtm = msg_start(b, msg, RTM_NEWROUTE, 0, 12);
     rtm[0] = AF_INET;
     rtm[1] = 32;
-    rtm[4] = local || broadcast ? RT_TABLE_LOCAL : RT_TABLE_MAIN;
+    rtm[4] = (uint8_t)(selected.table < 256 ? selected.table : RT_TABLE_COMPAT);
     rtm[6] = local ? RT_SCOPE_HOST : RT_SCOPE_UNIVERSE;
     rtm[7] = local ? RTN_LOCAL : broadcast ? RTN_BROADCAST : RTN_UNICAST;
     put32(rtm + 8, RTM_F_CLONED);
-    msg_attr32(msg, RTA_TABLE, local || broadcast ? RT_TABLE_LOCAL : RT_TABLE_MAIN);
+    msg_attr32(msg, RTA_TABLE, selected.table);
     msg_attr_ip(msg, RTA_DST, dst);
+    if (mark) {
+        msg_attr32(msg, RTA_MARK, mark);
+    }
     msg_attr32(msg, RTA_OIF, (uint32_t)nd->index);
     msg_attr_ip(msg, RTA_PREFSRC,
                 local ? (IP_IS_LOOPBACK(dst) ? IP_LOOPBACK_ADDR : dst) : selected.src);
@@ -1905,34 +1968,243 @@ static int route_get_msg(struct nl_build *b, uint32_t dst)
     return 0;
 }
 
-/** Append the rules every Linux machine starts with, which are what route
- * lookups here amount to: for IPv4, of `family` AF_INET or 0, the local
- * addresses, then the main table, then the empty default table; for IPv6,
- * of AF_INET6 or 0, the first two. */
+/** Append the rule `r` as an RTM_NEWRULE with `flags`, with the attributes
+ * Linux's fib_nl_fill_rule gives it. */
+static void rule_msg(struct nl_build *b, const struct net_rule *r, uint16_t flags)
+{
+    uint8_t msg[NL_MSG_MAX];
+    uint8_t *frh = msg_start(b, msg, RTM_NEWRULE, flags, 12);
+    uint16_t alen = r->family == AF_INET6 ? IP6_ADDR_LEN : 4;
+
+    frh[0] = r->family;
+    frh[1] = r->dst_len;
+    frh[2] = r->src_len;
+    frh[4] = (uint8_t)(r->table < 256 ? r->table : RT_TABLE_COMPAT);
+    frh[7] = r->action;
+    put32(frh + 8, r->flags);
+    msg_attr32(msg, FRA_TABLE, r->table);
+    if (r->suppress_prefixlen != -1) {
+        msg_attr32(msg, FRA_SUPPRESS_PREFIXLEN, (uint32_t)r->suppress_prefixlen);
+    }
+    if (r->priority) {
+        msg_attr32(msg, FRA_PRIORITY, r->priority);
+    }
+    if (r->mark) {
+        msg_attr32(msg, FRA_FWMARK, r->mark);
+    }
+    if (r->mark || r->mask) {
+        msg_attr32(msg, FRA_FWMASK, r->mask);
+    }
+    if (r->target) {
+        msg_attr32(msg, FRA_GOTO, r->target);
+    }
+    if (r->iif[0]) {
+        msg_attr(msg, FRA_IIFNAME, r->iif, (uint16_t)(k_strlen(r->iif) + 1));
+    }
+    if (r->oif[0]) {
+        msg_attr(msg, FRA_OIFNAME, r->oif, (uint16_t)(k_strlen(r->oif) + 1));
+    }
+    if (r->dst_len) {
+        msg_attr(msg, FRA_DST, r->dst, alen);
+    }
+    if (r->src_len) {
+        msg_attr(msg, FRA_SRC, r->src, alen);
+    }
+    msg_attr(msg, FRA_PROTOCOL, &r->proto, 1);
+    nl_append(b, msg);
+}
+
+/** Append the rules of `family`, AF_INET's then AF_INET6's for 0, as
+ * Linux dumps each family's in turn. */
 static void rule_dump(struct nl_build *b, uint8_t family)
 {
-    static const uint32_t rules[3][2] = {
-        {0, RT_TABLE_LOCAL}, {32766, RT_TABLE_MAIN}, {32767, RT_TABLE_DEFAULT}};
-    int i;
+    struct net_rule r;
+    uint32_t flags;
+    int pass, i, more;
 
-    for (i = 0; i < 5; i++) {
-        uint8_t msg[NL_MSG_MAX];
-        uint8_t *frh;
-        int v6 = i >= 3;
+    for (pass = 0; pass < 2; pass++) {
+        uint8_t f = pass == 0 ? AF_INET : AF_INET6;
 
-        if (v6 ? family != 0 && family != AF_INET6 : family != 0 && family != AF_INET) {
+        if (family != 0 && family != f) {
             continue;
         }
-        frh = msg_start(b, msg, RTM_NEWRULE, NLM_F_MULTI, 12);
-        frh[0] = v6 ? AF_INET6 : AF_INET;
-        frh[4] = (uint8_t)rules[i % 3][1];
-        frh[7] = FR_ACT_TO_TBL;
-        msg_attr32(msg, FRA_TABLE, rules[i % 3][1]);
-        if (rules[i % 3][0] != 0) {
-            msg_attr32(msg, FRA_PRIORITY, rules[i % 3][0]);
+        for (i = 0;; i++) {
+            flags = net_lock();
+            more = net_rule_at(0, f, i, &r);
+            net_unlock(flags);
+            if (!more) {
+                break;
+            }
+            rule_msg(b, &r, NLM_F_MULTI);
         }
-        nl_append(b, msg);
     }
+}
+
+/** Announce that the rule `r` came, or for `del` went, to its family's
+ * group, as `notify` sends. Takes net_lock. */
+static void rule_notify(const struct net_rule *r, int del)
+{
+    uint32_t lock = net_lock();
+
+    watch_b.sock = 0;
+    watch_b.seq = watch_b.pid = 0;
+    watch_b.del = del;
+    watch_b.group = r->family == AF_INET6 ? RTNLGRP_IPV6_RULE : RTNLGRP_IPV4_RULE;
+    rule_msg(&watch_b, r, 0);
+    net_unlock(lock);
+}
+
+/** Copy the name of the attribute `type` of `req`, cut to the room of
+ * `name`, into `name`; "" for none. */
+static void rule_name(const uint8_t *req, uint32_t body, uint16_t type, char *name)
+{
+    uint16_t len, i;
+    const uint8_t *at = req_attr(req, body, 12, type, &len);
+
+    for (i = 0; at && i < len && i < NETDEV_NAME_SIZE - 1 && at[i]; i++) {
+        name[i] = (char)at[i];
+    }
+    name[at ? i : 0] = 0;
+}
+
+/** Whether the rule request `req` has a selector this stack does not
+ * match, as `rule_asked` lists them: -EOPNOTSUPP, or 0. */
+static int32_t rule_unmatched(const uint8_t *req, uint32_t body)
+{
+    static const uint16_t unmatched[] = {
+        FRA_FLOW,        FRA_TUN_ID,      FRA_L3MDEV,   FRA_UID_RANGE, FRA_IP_PROTO,
+        FRA_SPORT_RANGE, FRA_DPORT_RANGE, FRA_DSCP,     FRA_FLOWLABEL, FRA_FLOWLABEL_MASK,
+        FRA_SPORT_MASK,  FRA_DPORT_MASK,  FRA_DSCP_MASK};
+    const uint8_t *at;
+    uint16_t len;
+    unsigned i;
+
+    if (req[NLMSG_HDRLEN + 3]) {
+        return -EOPNOTSUPP;
+    }
+    for (i = 0; i < sizeof(unmatched) / sizeof(unmatched[0]); i++) {
+        if (req_attr(req, body, 12, unmatched[i], &len)) {
+            return -EOPNOTSUPP;
+        }
+    }
+    at = req_attr(req, body, 12, FRA_SUPPRESS_IFGROUP, &len);
+    return at && (len != 4 || get32(at) != 0xFFFFFFFFu) ? -EOPNOTSUPP : 0;
+}
+
+/** Copy the address of the attribute `type` of `req`, `alen` bytes, into
+ * `out` when the prefix length `plen` is not 0: 0, or -EINVAL when it is
+ * missing or of another length. */
+static int32_t rule_prefix(const uint8_t *req, uint32_t body, uint16_t type, uint8_t plen,
+                           uint16_t alen, uint8_t *out)
+{
+    uint16_t len;
+    const uint8_t *at = req_attr(req, body, 12, type, &len);
+
+    if (!plen) {
+        return 0;
+    }
+    if (!at || len != alen) {
+        return -EINVAL;
+    }
+    k_memcpy(out, at, alen);
+    return 0;
+}
+
+/**
+ * Read the rule an RTM_NEWRULE or RTM_DELRULE asks for into `*r`, with
+ * `*has_priority` set when it names a priority. A nonzero FRA_FWMARK with
+ * no FRA_FWMASK compares every bit, as on Linux. Returns 0, -EAFNOSUPPORT
+ * for a family but IPv4's and IPv6's, -EINVAL for a prefix longer than its
+ * family's addresses or an address of the wrong length, or -EOPNOTSUPP for
+ * a selector this stack does not match: a TOS, a realm, a tunnel id, an
+ * interface group, an L3 master device, a range of users or ports, an IP
+ * protocol, DSCP or a flow label.
+ */
+static int32_t rule_asked(const uint8_t *req, uint32_t body, struct net_rule *r, int *has_priority)
+{
+    const uint8_t *frh = req + NLMSG_HDRLEN, *at;
+    uint16_t len, alen;
+    int32_t rc;
+
+    if (body < 12) {
+        return -EINVAL;
+    }
+    k_memset(r, 0, sizeof(*r));
+    r->family = frh[0];
+    if (r->family != AF_INET && r->family != AF_INET6) {
+        return -EAFNOSUPPORT;
+    }
+    alen = r->family == AF_INET6 ? IP6_ADDR_LEN : 4;
+    r->dst_len = frh[1];
+    r->src_len = frh[2];
+    r->table = frh[4];
+    r->action = frh[7];
+    r->flags = (uint8_t)(get32(frh + 8) & NET_RULE_INVERT);
+    r->suppress_prefixlen = -1;
+    if (r->dst_len > alen * 8 || r->src_len > alen * 8) {
+        return -EINVAL;
+    }
+    rc = rule_unmatched(req, body);
+    if (!rc) {
+        rc = rule_prefix(req, body, FRA_DST, r->dst_len, alen, r->dst);
+    }
+    if (!rc) {
+        rc = rule_prefix(req, body, FRA_SRC, r->src_len, alen, r->src);
+    }
+    if (rc) {
+        return rc;
+    }
+    if (req_attr(req, body, 12, FRA_TABLE, &len) && len == 4) {
+        r->table = req_u32(req, body, FRA_TABLE);
+    }
+    *has_priority = req_attr(req, body, 12, FRA_PRIORITY, &len) && len == 4;
+    r->priority = req_u32(req, body, FRA_PRIORITY);
+    r->mark = req_u32(req, body, FRA_FWMARK);
+    r->mask = r->mark ? 0xFFFFFFFFu : 0;
+    if (req_attr(req, body, 12, FRA_FWMASK, &len) && len == 4) {
+        r->mask = req_u32(req, body, FRA_FWMASK);
+    }
+    r->target = req_u32(req, body, FRA_GOTO);
+    if (req_attr(req, body, 12, FRA_SUPPRESS_PREFIXLEN, &len) && len == 4) {
+        r->suppress_prefixlen = (int32_t)req_u32(req, body, FRA_SUPPRESS_PREFIXLEN);
+    }
+    at = req_attr(req, body, 12, FRA_PROTOCOL, &len);
+    r->proto = at && len == 1 ? at[0] : 0;
+    rule_name(req, body, FRA_IIFNAME, r->iif);
+    rule_name(req, body, FRA_OIFNAME, r->oif);
+    return 0;
+}
+
+/** RTM_NEWRULE and RTM_DELRULE: add the rule asked for, at the default
+ * priority (`net_rule_default_priority`) when it names none, or remove the
+ * first it selects, and announce the change to the family's group. Returns
+ * 0, the error of `rule_asked`, or that of `net_rule_add` or
+ * `net_rule_del`. */
+static int32_t rule_change(const uint8_t *req, uint16_t type, uint16_t flags, uint32_t body)
+{
+    struct net_rule r, gone;
+    int has_priority;
+    int32_t rc = rule_asked(req, body, &r, &has_priority);
+    uint32_t lock;
+
+    if (rc) {
+        return rc;
+    }
+    lock = net_lock();
+    if (type == RTM_NEWRULE) {
+        if (!has_priority) {
+            r.priority = net_rule_default_priority(r.ns, r.family);
+        }
+        rc = net_rule_add(&r, (flags & NLM_F_EXCL) != 0);
+        gone = r;
+    } else {
+        rc = net_rule_del(&r, has_priority, &gone);
+    }
+    net_unlock(lock);
+    if (!rc) {
+        rule_notify(&gone, type == RTM_DELRULE);
+    }
+    return rc;
 }
 
 /** Append a queueing discipline for each interface: `noqueue`, since a
@@ -1961,11 +2233,13 @@ static void qdisc_dump(struct nl_build *b)
 
 /*
  * The changes a privileged caller asks for, which `ip` sends, made through
- * the operations the interface ioctls use (netif.c, netconf.c, arp.c): each
- * answers 0 or a negative errno, which `change_answer` acknowledges. What an
- * interface here cannot hold is refused with EOPNOTSUPP rather than accepted
- * and dropped: a rename, and on `lo` being taken down, an MTU but its own
- * and any change of its addresses, routes or neighbours.
+ * the operations the interface ioctls use (netif.c, netconf.c, arp.c,
+ * route.c, rule.c): each answers 0 or a negative errno, which
+ * `change_answer` acknowledges. What this stack cannot hold is refused with
+ * EOPNOTSUPP rather than accepted and dropped: on `lo` being taken down, a
+ * rename, an MTU but its own and any change of its addresses, routes or
+ * neighbours; a route type it does not keep; and a rule selector it does
+ * not match.
  */
 
 /** An IPv4 attribute's address in the host's order, or 0 for none or for an
@@ -2148,25 +2422,29 @@ static int route6_get_msg(struct nl_build *b, const uint8_t *req, uint32_t body)
     const uint8_t *oif = req_attr(req, body, 12, RTA_OIF, &len);
     uint8_t *rtm;
     struct netdev *nd;
-    uint32_t lock;
+    uint32_t lock, mark = req_u32(req, body, RTA_MARK), was_mark;
     int local, rc = 0;
 
     if (!dst) {
         return -EINVAL;
     }
     lock = net_lock();
+    was_mark = ip_mark;
+    ip_mark = mark;
+    route.table = RT_TABLE_MAIN;
     local = ip6_is_loopback(dst) || (!ip6_is_multicast(dst) && netdev_owner6(dst) != 0);
     if (local)
         nd = netdev_loopback();
     else if (ip6_link_scoped(dst) || ip6_is_multicast(dst))
         nd = ip6_route(dst, oif && len == 4 ? (int)get32(oif) : 0, via);
     else
-        nd = route6_resolve(dst, oif && len == 4 ? (int)get32(oif) : 0, &route);
+        nd = route6_resolve_mark(dst, oif && len == 4 ? (int)get32(oif) : 0, mark, &route);
     if (nd && local) {
         k_memcpy(src, dst, IP6_ADDR_LEN);
     } else if (nd) {
         rc = ip6_source(nd, dst, src);
     }
+    ip_mark = was_mark;
     net_unlock(lock);
     if (!nd) {
         return -ENETUNREACH;
@@ -2174,15 +2452,21 @@ static int route6_get_msg(struct nl_build *b, const uint8_t *req, uint32_t body)
     if (rc != 0) {
         return rc;
     }
+    if (local) {
+        route.table = RT_TABLE_LOCAL;
+    }
     rtm = msg_start(b, msg, RTM_NEWROUTE, 0, 12);
     rtm[0] = AF_INET6;
     rtm[1] = 128;
-    rtm[4] = local ? RT_TABLE_LOCAL : RT_TABLE_MAIN;
+    rtm[4] = (uint8_t)(route.table < 256 ? route.table : RT_TABLE_COMPAT);
     rtm[6] = RT_SCOPE_UNIVERSE;
     rtm[7] = local ? RTN_LOCAL : RTN_UNICAST;
     put32(rtm + 8, RTM_F_CLONED);
-    msg_attr32(msg, RTA_TABLE, local ? RT_TABLE_LOCAL : RT_TABLE_MAIN);
+    msg_attr32(msg, RTA_TABLE, route.table);
     msg_attr(msg, RTA_DST, dst, IP6_ADDR_LEN);
+    if (mark) {
+        msg_attr32(msg, RTA_MARK, mark);
+    }
     msg_attr32(msg, RTA_OIF, (uint32_t)nd->index);
     msg_attr(msg, RTA_PREFSRC, src, IP6_ADDR_LEN);
     if (!ip6_is_unspecified(route.gw)) {
@@ -2423,8 +2707,16 @@ static struct netdev *route_dev(const uint8_t *req, uint32_t body, uint32_t gw)
     return netdev_first();
 }
 
-/** Apply an IPv6 route to the named interface, or resolve its gateway.
- * Unspecified delete selectors match any route in the selected table. */
+/** Whether the route type `type` is one that has no interface. */
+static int typed_route(uint8_t type)
+{
+    return type >= NETDEV_RTN_BLACKHOLE && type <= NETDEV_RTN_THROW;
+}
+
+/** Apply an IPv6 route to the named interface, or resolve its gateway; a
+ * route of a type with no interface goes on `lo`, whatever RTA_OIF says, as
+ * Linux puts it there. Unspecified delete selectors match any route in the
+ * selected table. */
 static int32_t route6_change(const uint8_t *req, uint16_t type, uint16_t flags, uint32_t body)
 {
     struct route6_row row = {0};
@@ -2439,7 +2731,9 @@ static int32_t route6_change(const uint8_t *req, uint16_t type, uint16_t flags, 
     row.metric = at && len == 4 ? get32(at) : 0;
     row.proto = req[NLMSG_HDRLEN + 5];
     row.plen = req[NLMSG_HDRLEN + 1];
-    row.local = route_table(req, body) == RT_TABLE_LOCAL;
+    row.type = req[NLMSG_HDRLEN + 7];
+    row.table = route_table(req, body);
+    row.local = row.table == RT_TABLE_LOCAL;
     if (src)
         k_memcpy(row.prefsrc, src, IP6_ADDR_LEN);
     if (dst)
@@ -2447,7 +2741,11 @@ static int32_t route6_change(const uint8_t *req, uint16_t type, uint16_t flags, 
     if (gw)
         k_memcpy(row.gw, gw, IP6_ADDR_LEN);
     at = req_attr(req, body, 12, RTA_OIF, &len);
-    if (at) {
+    if (typed_route(row.type)) {
+        if (gw)
+            return -EINVAL;
+        nd = del ? 0 : netdev_loopback();
+    } else if (at) {
         nd = len == 4 ? dev_of_index(get32(at)) : 0;
         if (!nd)
             return -ENODEV;
@@ -2455,13 +2753,15 @@ static int32_t route6_change(const uint8_t *req, uint16_t type, uint16_t flags, 
         uint32_t lock = net_lock();
         nd = gw ? ip6_route(gw, 0, via) : netdev_first();
         net_unlock(lock);
-        if (!nd)
-            return -ENODEV;
     }
+    if (!del && !nd)
+        return -ENODEV;
     return route6_change_row(nd, &row, del, (flags & NLM_F_REPLACE) != 0);
 }
 
-/** Whether the request selects a device route in the main or local table. */
+/** Whether the request names a route this stack keeps: of the local
+ * table, a local route, or for IPv4 a broadcast one; of any other table, a
+ * unicast route or one of a type with no interface; a type of 0 for any. */
 static int supported_route(const uint8_t *req, uint32_t body)
 {
     uint32_t table = route_table(req, body);
@@ -2469,40 +2769,59 @@ static int supported_route(const uint8_t *req, uint32_t body)
     if (table == RT_TABLE_LOCAL)
         return !kind || kind == RTN_LOCAL ||
                (kind == RTN_BROADCAST && req[NLMSG_HDRLEN] == AF_INET);
-    return (!table || table == RT_TABLE_MAIN) && (!kind || kind == RTN_UNICAST);
+    return !kind || kind == RTN_UNICAST || typed_route(kind);
 }
 
 /** RTM_NEWROUTE and RTM_DELROUTE: the default route of an interface, which
  * is its gateway, the route a subnet implies, which is there while its
- * address is, and any other route, which goes in the table. Returns 0 or a
- * negative errno: -ENODEV for no interface, -EOPNOTSUPP on `lo`, -EINVAL for
- * a prefix past 32, or that of the change. A request of AF_INET6 is
- * `route6_change`'s. */
+ * address is, and any other route, which goes in its table: the main for
+ * none, the local, or a numbered one. A route of a type with no interface
+ * names neither an interface nor a gateway. Returns 0 or a negative errno:
+ * -ENODEV for no interface, -EOPNOTSUPP on `lo` or for a type this stack
+ * does not keep, -EINVAL for a prefix past 32 or an interface or gateway of
+ * a route that can have none, or that of the change. A request of AF_INET6
+ * is `route6_change`'s. */
 static int32_t route_change(const uint8_t *req, uint16_t type, uint16_t flags, uint32_t body)
 {
     struct netdev_rt r = {0};
-    int rc;
+    int rc, del = type == RTM_DELROUTE;
     uint32_t lock;
     struct netdev *nd;
     uint32_t dst_len = body >= 12 ? req[NLMSG_HDRLEN + 1] : 0;
     uint16_t len;
     const uint8_t *prio = req_attr(req, body, 12, RTA_PRIORITY, &len);
+    const uint8_t *oif = req_attr(req, body, 12, RTA_OIF, &len);
 
-    if (body >= 12 && !supported_route(req, body))
+    if (body < 12) {
+        return -EINVAL;
+    }
+    if (!supported_route(req, body))
         return -EOPNOTSUPP;
-    if (body >= 12 && req[NLMSG_HDRLEN] == AF_INET6) {
+    if (req[NLMSG_HDRLEN] == AF_INET6) {
         return route6_change(req, type, flags, body);
     }
     r.gw = req_ip(req, body, 12, RTA_GATEWAY);
     r.dst = req_ip(req, body, 12, RTA_DST);
     r.metric = prio && len == 4 ? get32(prio) : 0;
     r.mask = dst_len == 0 || dst_len > 32 ? 0 : 0xFFFFFFFFu << (32 - dst_len);
-    nd = body >= 12 ? route_dev(req, body, r.gw) : 0;
-    if (!nd) {
-        return -ENODEV;
-    }
-    if (nd->loopback) {
-        return -EOPNOTSUPP;
+    r.type = req[NLMSG_HDRLEN + 7];
+    r.table = route_table(req, body);
+    if (typed_route(r.type)) {
+        if (!del && (r.gw || oif))
+            return -EINVAL;
+        nd = del ? 0 : netdev_loopback();
+        if (!del && !nd)
+            return -ENODEV;
+    } else if (del && !oif) {
+        nd = 0;
+    } else {
+        nd = route_dev(req, body, r.gw);
+        if (!nd) {
+            return -ENODEV;
+        }
+        if (nd->loopback) {
+            return -EOPNOTSUPP;
+        }
     }
     if (dst_len > 32) {
         return -EINVAL;
@@ -2510,16 +2829,14 @@ static int32_t route_change(const uint8_t *req, uint16_t type, uint16_t flags, u
     r.proto = req[NLMSG_HDRLEN + 5];
     r.scope = req[NLMSG_HDRLEN + 6];
     r.prefsrc = req_ip(req, body, 12, RTA_PREFSRC);
-    if (type == RTM_DELROUTE && !req_attr(req, body, 12, RTA_OIF, &len))
-        nd = 0;
     lock = net_lock();
-    if (route_table(req, body) == RT_TABLE_LOCAL) {
-        r.kind = req[NLMSG_HDRLEN + 7] == RTN_LOCAL       ? NETDEV_RT_LOCAL
-                 : req[NLMSG_HDRLEN + 7] == RTN_BROADCAST ? NETDEV_RT_BROADCAST
-                                                          : 0;
-        rc = netdev_local_route_change(nd, &r, type == RTM_DELROUTE, (flags & NLM_F_REPLACE) != 0);
+    if (r.table == RT_TABLE_LOCAL) {
+        r.kind = r.type == RTN_LOCAL       ? NETDEV_RT_LOCAL
+                 : r.type == RTN_BROADCAST ? NETDEV_RT_BROADCAST
+                                           : 0;
+        rc = netdev_local_route_change(nd, &r, del, (flags & NLM_F_REPLACE) != 0);
     } else {
-        rc = netdev_route_change(nd, &r, type == RTM_DELROUTE, (flags & NLM_F_REPLACE) != 0);
+        rc = netdev_route_change(nd, &r, del, (flags & NLM_F_REPLACE) != 0);
     }
     net_unlock(lock);
     return rc;
@@ -2633,12 +2950,13 @@ static int is_change(uint16_t type)
 {
     return type == RTM_NEWLINK || type == RTM_DELLINK || type == RTM_SETLINK ||
            type == RTM_NEWADDR || type == RTM_DELADDR || type == RTM_NEWROUTE ||
-           type == RTM_DELROUTE || type == RTM_NEWNEIGH || type == RTM_DELNEIGH;
+           type == RTM_DELROUTE || type == RTM_NEWNEIGH || type == RTM_DELNEIGH ||
+           type == RTM_NEWRULE || type == RTM_DELRULE;
 }
 
 /** Make the change `req` asks for: -EPERM for a caller without privilege
- * over its network namespace, -EOPNOTSUPP for a route, a neighbour or the
- * removal of a link in a namespace other than the first, -EEXIST for a
+ * over its network namespace, -EOPNOTSUPP for a route, a rule, a neighbour or
+ * the removal of a link in a namespace other than the first, -EEXIST for a
  * RTM_NEWLINK with NLM_F_CREATE and NLM_F_EXCL that names an interface
  * there is, else its handler's result. */
 static int32_t change(const uint8_t *req, uint16_t type, uint16_t flags, uint32_t body)
@@ -2672,6 +2990,9 @@ static int32_t change(const uint8_t *req, uint16_t type, uint16_t flags, uint32_
     }
     if (type == RTM_NEWNEIGH || type == RTM_DELNEIGH) {
         return neigh_change(req, type, body);
+    }
+    if (type == RTM_NEWRULE || type == RTM_DELRULE) {
+        return rule_change(req, type, flags, body);
     }
     return -EOPNOTSUPP;
 }
@@ -2836,9 +3157,8 @@ static void answer(struct nl_build *b, const uint8_t *req, uint16_t type, uint16
         return;
     }
     if (type == RTM_GETROUTE && (flags & NLM_F_DUMP) != NLM_F_DUMP) {
-        int rc = body >= 12 && req[NLMSG_HDRLEN] == AF_INET6
-                     ? route6_get_msg(b, req, body)
-                     : route_get_msg(b, route_asked(req, body));
+        int rc = body >= 12 && req[NLMSG_HDRLEN] == AF_INET6 ? route6_get_msg(b, req, body)
+                                                             : route_get_msg(b, req, body);
 
         if (rc != 0) {
             end_msg(b, req, rc);
