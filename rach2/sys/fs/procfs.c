@@ -9023,51 +9023,20 @@ static int cmdline_whole(struct mm *mm, uintptr_t *start, uintptr_t *end)
 }
 
 /**
- * Read /proc/<pid>/environ or cmdline at the description's offset, which
- * moves past what is read, from the memory of the process as it is then and
- * with no limit on its length, as Linux's `environ_read` and
- * `get_mm_cmdline` do (fs/proc/base.c in 6.12): a collector that looks for
- * the packages running programs use must see every string. The environment
- * is that of the address space the open allowed, and empty once nothing
- * runs in it; the arguments are those of the process's present one. A title
- * set over the arguments, and the name of a process that has none, are read
- * from a text (`procfs_gen_cmdline`). A page that cannot be read ends the
- * file there. The bytes read, 0 at the end, -ESRCH for the arguments of a
- * process that is gone, or -EFAULT when none could be copied.
+ * Copy to `buf`, at most `count` bytes, the strings of `mm` from `start` to
+ * `end` past the description's offset, which moves past what is copied; a
+ * page that cannot be read ends them there. Drops the user's count the
+ * caller holds on `mm`. The bytes copied, 0 at the end, or -EFAULT when none
+ * could be copied.
  */
-static int32_t procfs_strings_read(fd_entry_t *e, char __user *buf, uint32_t count)
+static int32_t procfs_mm_strings(fd_entry_t *e, struct mm *mm, uintptr_t start, uintptr_t end,
+                                 char __user *buf, uint32_t count)
 {
-    struct procfs_file *f = (struct procfs_file *)e->priv;
     uint64_t off = e->ofd->offset;
-    uintptr_t start, end;
-    struct mm *mm;
     uint32_t done = 0;
     char piece[256];
     int rc = 0;
 
-    if (f->origin_file == SYNTH_PROC_ENVIRON) {
-        mm = procfs_mem_mm(f);
-        if (!mm) {
-            return 0;
-        }
-        start = mm->env_start;
-        end = mm->env_end;
-    } else {
-        process_t *p = procfs_proc(procfs_held_pid(&f->own));
-
-        if (!p) {
-            return -ESRCH;
-        }
-        mm = p->mm;
-        if (!mm || mm->arg_end <= mm->arg_start) {
-            return procfs_read(e, buf, count);
-        }
-        mm_get(mm);
-        if (!cmdline_whole(mm, &start, &end)) {
-            procfs_mm_put(mm);
-            return procfs_read(e, buf, count);
-        }
-    }
     if (end <= start || off >= end - start) {
         procfs_mm_put(mm);
         return 0;
@@ -9095,6 +9064,61 @@ static int32_t procfs_strings_read(fd_entry_t *e, char __user *buf, uint32_t cou
     procfs_mm_put(mm);
     e->ofd->offset = off + done;
     return done > 0 ? (int32_t)done : rc;
+}
+
+/**
+ * Read /proc/<pid>/environ at the description's offset, from the memory of
+ * the address space the open allowed as it is then and with no limit on its
+ * length, as Linux's `environ_read` does (fs/proc/base.c in 6.12); empty
+ * once nothing runs in that address space. The bytes read, 0 at the end, or
+ * -EFAULT (`procfs_mm_strings`).
+ */
+static int32_t procfs_environ_read(fd_entry_t *e, char __user *buf, uint32_t count)
+{
+    struct mm *mm = procfs_mem_mm((const struct procfs_file *)e->priv);
+
+    if (!mm) {
+        return 0;
+    }
+    return procfs_mm_strings(e, mm, mm->env_start, mm->env_end, buf, count);
+}
+
+/**
+ * Read /proc/<pid>/environ or cmdline at the description's offset, which
+ * moves past what is read, from the memory of the process as it is then and
+ * with no limit on its length, as Linux's `environ_read` and
+ * `get_mm_cmdline` do (fs/proc/base.c in 6.12): a collector that looks for
+ * the packages running programs use must see every string. The environment
+ * is `procfs_environ_read`'s; the arguments are those of the process's
+ * present address space. A title set over the arguments, and the name of a
+ * process that has none, are read from a text (`procfs_gen_cmdline`). The
+ * bytes read, 0 at the end, -ESRCH for the arguments of a process that is
+ * gone, or -EFAULT when none could be copied.
+ */
+static int32_t procfs_strings_read(fd_entry_t *e, char __user *buf, uint32_t count)
+{
+    struct procfs_file *f = (struct procfs_file *)e->priv;
+    uintptr_t start, end;
+    process_t *p;
+    struct mm *mm;
+
+    if (f->origin_file == SYNTH_PROC_ENVIRON) {
+        return procfs_environ_read(e, buf, count);
+    }
+    p = procfs_proc(procfs_held_pid(&f->own));
+    if (!p) {
+        return -ESRCH;
+    }
+    mm = p->mm;
+    if (!mm || mm->arg_end <= mm->arg_start) {
+        return procfs_read(e, buf, count);
+    }
+    mm_get(mm);
+    if (!cmdline_whole(mm, &start, &end)) {
+        procfs_mm_put(mm);
+        return procfs_read(e, buf, count);
+    }
+    return procfs_mm_strings(e, mm, start, end, buf, count);
 }
 
 static const struct file_ops procfs_strings_ops = {

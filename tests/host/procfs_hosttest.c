@@ -3375,7 +3375,7 @@ static int environ_read(struct procfs_text *t, int pid)
     file.mm = reading->mm;
     e.priv = &file;
     e.ofd = &ofd;
-    return procfs_strings_read(&e, (char __user *)out, sizeof(out));
+    return procfs_environ_read(&e, (char __user *)out, sizeof(out));
 }
 
 /**
