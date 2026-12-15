@@ -1519,6 +1519,14 @@ void inotify_desc(struct open_file *ofd, uint32_t mask)
     (void)mask;
 }
 
+/** No open is a watched file's, so none records its directory. */
+struct vfs_mount *inotify_desc_file(const struct open_file *ofd, uint64_t *ino)
+{
+    (void)ofd;
+    *ino = 0;
+    return NULL;
+}
+
 /** No row's file system is watched. */
 int inotify_mount_watched(const struct vfs_mount *mnt)
 {
