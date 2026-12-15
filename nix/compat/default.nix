@@ -58,6 +58,22 @@ let
     wayland
   ];
 
+  # What a 32-bit program finds in its file system: the libraries of
+  # sound, windows and graphics that NixOS's cache has for i686.
+  i386Libraries =
+    p: with p; [
+      alsa-lib
+      libdrm
+      libGL
+      libpulseaudio
+      libx11
+      libxcb
+      libxext
+      libxkbcommon
+      vulkan-loader
+      wayland
+    ];
+
   app =
     { name, config, ... }:
     {
@@ -82,11 +98,13 @@ let
           description = "Variables the launcher sets for the program.";
         };
         libraries = mkOption {
-          type = types.listOf types.package;
-          default = [ ];
+          type = types.functionTo (types.listOf types.package);
+          default = p: [ ];
+          example = lib.literalExpression "p: [ p.libxaw p.libxmu ]";
           description = ''
-            Libraries the program needs beyond the common set. Without `fhs`
-            they join every program's through nix-ld.
+            The libraries the program needs beyond the common set, from the
+            package set given, which is the 32-bit one too for an `i386`
+            program. Without `fhs` they join every program's through nix-ld.
           '';
         };
         fhs = mkOption {
@@ -141,21 +159,8 @@ let
           '';
           fhs = pkgs.buildFHSEnv {
             inherit name;
-            targetPkgs = p: desktopLibraries ++ config.libraries;
-            multiPkgs =
-              if config.i386 then
-                (
-                  p: with p; [
-                    alsa-lib
-                    libGL
-                    libpulseaudio
-                    libx11
-                    libxext
-                    vulkan-loader
-                  ]
-                )
-              else
-                null;
+            targetPkgs = p: desktopLibraries;
+            multiPkgs = p: lib.optionals config.i386 (i386Libraries p) ++ config.libraries p;
             multiArch = config.i386;
             profile = exports;
             runScript = pkgs.writeShellScript "${name}-run" ''
@@ -194,7 +199,7 @@ in
     # /lib64/ld-linux-x86-64.so.2, which nix-ld supplies.
     programs.nix-ld = {
       enable = true;
-      libraries = desktopLibraries ++ lib.concatMap (a: lib.optionals (!a.fhs) a.libraries) apps;
+      libraries = desktopLibraries ++ lib.concatMap (a: lib.optionals (!a.fhs) (a.libraries pkgs)) apps;
     };
 
     # Mesa's 32-bit drivers, for a 32-bit program in its file system.
