@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Lock Screen runs rach2-lock, through xflock4. -->
+<channel name="xfce4-session" version="1.0">
+  <property name="general" type="empty">
+    <property name="LockCommand" type="string" value="/usr/bin/rach2-lock"/>
+  </property>
+</channel>

@@ -89,9 +89,10 @@ $(GNU_OUT)/apps/%.stamp: vendor/gnu/apps/packages/%.sh $(GNU_APPS_PACKAGE_SOURCE
 # libuuid, and pkgconf itself, which GLib's -dev packages ask for, as the
 # ports of each. dictionaries-common is only the helpers of Debian's
 # maintainer scripts, which the image's build does not run; Hunspell reads its
-# dictionaries without them.
+# dictionaries without them. gtk2-engines-murrine draws Greybird's GTK 2
+# part, and the root has no GTK 2 program.
 GNU_DESKTOPS_UNFOLLOWED = libc6-dev linux-libc-dev sed bubblewrap cpp perl \
-                          libmagic1t64 ncurses-term dictionaries-common \
+                          libmagic1t64 ncurses-term dictionaries-common gtk2-engines-murrine \
                           zlib1g-dev libpcre2-dev libmount-dev libblkid-dev uuid-dev \
                           pkgconf pkgconf-bin
 

@@ -3,8 +3,12 @@
 set -eu
 
 if [ "${1:-}" = --session ]; then
-    # Labwc starts its primary client before running autostart.
-    dbus-update-activation-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP
+    # Labwc starts its primary client before running autostart. The
+    # settings service, which the bus starts, takes this desktop's defaults,
+    # its wallpaper and theme among them, from the same directories as the
+    # session.
+    dbus-update-activation-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP \
+        XDG_CONFIG_DIRS XDG_DATA_DIRS
     # The panel loads every plugin in its own process, one at a time, and
     # the PulseAudio plugin's load waits for an answer from the notification
     # server, which D-Bus starts on the first call; start it now, beside the

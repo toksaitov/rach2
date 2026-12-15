@@ -1,0 +1,26 @@
+# Labwc's window frames and menus in the colours of the Rach2 theme: dark
+# warm title bars, light text, and the theme's terracotta for what is
+# chosen. labwc-theme(5) gives the names.
+border.width: 1
+window.titlebar.padding.width: 6
+window.titlebar.padding.height: 4
+window.active.border.color: #1c1817
+window.inactive.border.color: #262221
+window.active.title.bg.color: #2b2523
+window.inactive.title.bg.color: #353130
+window.active.label.text.color: #f4f0e8
+window.inactive.label.text.color: #9b938c
+window.label.text.justify: center
+window.active.button.unpressed.image.color: #f4f0e8
+window.inactive.button.unpressed.image.color: #9b938c
+window.active.button.close.unpressed.image.color: #e0683f
+menu.border.width: 1
+menu.border.color: #1c1817
+menu.items.bg.color: #2b2523
+menu.items.text.color: #f4f0e8
+menu.items.active.bg.color: #ba5626
+menu.items.active.text.color: #ffffff
+menu.separator.color: #4a423f
+osd.bg.color: #2b2523
+osd.border.color: #ba5626
+osd.label.text.color: #f4f0e8

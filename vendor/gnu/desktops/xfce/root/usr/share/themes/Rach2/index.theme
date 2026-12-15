@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=X-GNOME-Metatheme
+Name=Rach2
+Comment=Greybird's dark theme in the colours of the Rach2 wallpapers
+Encoding=UTF-8
+
+[X-GNOME-Metatheme]
+GtkTheme=Rach2
+IconTheme=Adwaita
+CursorTheme=Adwaita
+ButtonLayout=:minimize,maximize,close

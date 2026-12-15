@@ -31,3 +31,6 @@ slurp
 xdg-desktop-portal-gtk
 xdg-desktop-portal-wlr
 xwayland
+# Greybird's dark theme, from whose GTK 3 part install.sh makes the Rach2
+# theme; its GTK 2 engine is left unfollowed.
+greybird-gtk-theme

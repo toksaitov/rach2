@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The theme of a new account: Rach2, which install.sh makes from
+     Greybird's dark theme. -->
+<channel name="xsettings" version="1.0">
+  <property name="Net" type="empty">
+    <property name="ThemeName" type="string" value="Rach2"/>
+    <property name="IconThemeName" type="string" value="Adwaita"/>
+  </property>
+</channel>

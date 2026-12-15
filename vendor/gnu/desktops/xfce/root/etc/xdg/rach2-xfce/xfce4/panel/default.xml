@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Xfce's default panel with Whisker Menu and PulseAudio. -->
+<!-- Xfce's default panel with Whisker Menu, PulseAudio and the Wi-Fi window. -->
 <channel name="xfce4-panel" version="1.0">
   <property name="configver" type="int" value="2"/>
   <!-- An external plugin's surface stays over a window that opens full screen;
@@ -23,6 +23,7 @@
         <value type="int" value="5"/>
         <value type="int" value="6"/>
         <value type="int" value="19"/>
+        <value type="int" value="20"/>
         <value type="int" value="7"/>
         <value type="int" value="8"/>
         <value type="int" value="9"/>
@@ -96,5 +97,10 @@
     <property name="plugin-17" type="string" value="separator"/>
     <property name="plugin-18" type="string" value="directorymenu"/>
     <property name="plugin-19" type="string" value="pulseaudio"/>
+    <property name="plugin-20" type="string" value="launcher">
+      <property name="items" type="array">
+        <value type="string" value="rach2-wifi.desktop"/>
+      </property>
+    </property>
   </property>
 </channel>

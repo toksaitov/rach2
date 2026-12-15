@@ -1,6 +1,11 @@
 <?xml version="1.0"?>
-<!-- Labwc defaults with Xfce's terminal, menu and four workspaces. -->
+<!-- Labwc defaults with the Rach2 theme's frames, Xfce's terminal and menu,
+     and four workspaces. -->
 <labwc_config>
+  <theme>
+    <name>Rach2</name>
+    <cornerRadius>6</cornerRadius>
+  </theme>
   <desktops number="4"/>
   <keyboard>
     <default/>
