@@ -2300,7 +2300,9 @@ void devfs_each_char(void (*fn)(const char *name, uint32_t major, uint32_t minor
         }
     }
     for (slot = reg_head; slot; slot = slot->next) {
-        if (slot->node && !slot->node->alias) {
+        const struct devfs_node *node = slot->node;
+
+        if (node && !node->alias) {
             fn(slot->name, slot->entry.major, slot->entry.minor, arg);
         }
     }
