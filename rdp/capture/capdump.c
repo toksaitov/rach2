@@ -32,9 +32,9 @@ static int write_ppm(const char *path, const struct rdp_frame *f)
 
         for (x = 0; x < f->width; x++) {
             /* XRGB8888 is B, G, R, X in memory. */
-            putc(row[x * 4 + 2], fp);
+            putc(row[x * 4 + (f->format == RDP_FORMAT_XBGR8888 ? 0 : 2)], fp);
             putc(row[x * 4 + 1], fp);
-            putc(row[x * 4 + 0], fp);
+            putc(row[x * 4 + (f->format == RDP_FORMAT_XBGR8888 ? 2 : 0)], fp);
         }
     }
     if (fclose(fp) != 0) {

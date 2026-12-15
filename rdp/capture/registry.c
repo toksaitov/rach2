@@ -7,9 +7,23 @@
 
 #include "capture.h"
 
+#ifdef RDP_HAVE_PIPEWIRE
+extern const struct rdp_capture_ops rdp_capture_pipewire;
+#endif
+
+#ifdef RDP_HAVE_WAYLAND
+extern const struct rdp_capture_ops rdp_capture_wayland;
+#endif
+
 /* The sources, by name. */
 static const struct rdp_capture_ops *const sources[] = {
     &rdp_capture_memory,
+#ifdef RDP_HAVE_PIPEWIRE
+    &rdp_capture_pipewire,
+#endif
+#ifdef RDP_HAVE_WAYLAND
+    &rdp_capture_wayland,
+#endif
     NULL,
 };
 
