@@ -1,0 +1,289 @@
+{
+  "schema_version": 1,
+  "family_id": "machine.steam",
+  "summary": "Valve's Steam launcher, unchanged, started through rach2-steam in the Xfce session, its client updated from Valve's servers to its sign-in window on an empty data disk",
+  "cases": [
+    {
+      "case_id": "machine.steam.start",
+      "behavior": "Valve's Steam launcher, unchanged, started from the menu of the Xfce session through rach2-steam: refused with no data partition and with too little room on one, its first start with the bootstrap left in the home, which rach2-steam moves to the data partition, cut short in the client's download and begun again, which updates the client from Valve's servers to its sign-in window, a quit and a second start, a library moved elsewhere on the partition moved back, and no fault of its processes",
+      "units": [
+        "tests/graphics/steam.py",
+        "tests/graphics/zoom.py",
+        "vendor/gnu/apps",
+        "vendor/gnu/games/i386.list",
+        "vendor/gnu/desktops/xfce",
+        "vendor/gnu/desktop"
+      ],
+      "domain": "machine",
+      "architectures": [
+        "x86_64"
+      ],
+      "workload": {
+        "arguments": [],
+        "inputs": {
+          "cut_bytes": 16777216
+        },
+        "repetitions": 1,
+        "seed": null
+      },
+      "requirements": {
+        "host_api": "c",
+        "tools": [],
+        "features": {}
+      },
+      "execution": {
+        "program": "steam_scenario",
+        "stdin": null,
+        "role": "ordinary",
+        "privileges": "an ordinary user",
+        "isolation": [
+          {
+            "fixture": "scratch"
+          }
+        ],
+        "children": "none",
+        "cleanup": "libetude-case stops the machine, and with it the session and Steam; the client's download is written only to the case's overlay of the data disk, and the probe keeps its captures in the guest's /tmp, from which the collect step fetches them"
+      },
+      "steps": [
+        {
+          "step_id": "boot",
+          "stage": "boot",
+          "machine": "steam",
+          "does": "boot the GNU root that has Steam, with two empty ext2 data disks and a network that reaches Valve's servers, and open the guest command channel after login"
+        },
+        {
+          "step_id": "session",
+          "stage": "execute",
+          "machine": "steam",
+          "does": "wait for the Xfce session the supervisor runs, and read its environment from its panel"
+        },
+        {
+          "step_id": "nodata",
+          "stage": "execute",
+          "machine": "steam",
+          "does": "with nothing mounted at /data, start Steam from the menu, read rach2-steam's dialog and close it with Escape"
+        },
+        {
+          "step_id": "space",
+          "stage": "execute",
+          "machine": "steam",
+          "does": "mount the small disk at /data, make the desktop user's directory with rach2-steam --prepare, start Steam from the menu, read the dialog and close it, and unmount the disk"
+        },
+        {
+          "step_id": "update",
+          "stage": "execute",
+          "machine": "steam",
+          "does": "mount the roomy disk at /data, make the user's directory, unpack the bootstrap in the home as the desktop user, start Steam from the menu, kill every process of Steam's once 16 MiB of the client's packages are down, start it again from the menu and wait for its sign-in window"
+        },
+        {
+          "step_id": "restart",
+          "stage": "execute",
+          "machine": "steam",
+          "does": "have Steam quit with steam -shutdown as the desktop user, start it again from the menu and wait for its sign-in window"
+        },
+        {
+          "step_id": "moved",
+          "stage": "execute",
+          "machine": "steam",
+          "does": "have Steam quit, move its directory to another place on the data partition as root and point the home's link at it, start Steam from the menu and wait for its sign-in window"
+        },
+        {
+          "step_id": "faults",
+          "stage": "execute",
+          "machine": "steam",
+          "does": "read the kernel's log since the probe started for faults of Steam's processes"
+        },
+        {
+          "step_id": "collect",
+          "stage": "execute",
+          "machine": "steam",
+          "does": "fetch the probe's screen captures as evidence"
+        }
+      ],
+      "machines": [
+        {
+          "machine_id": "steam",
+          "qemu": {
+            "kernel": "kernel",
+            "initrd": null,
+            "disks": [
+              {
+                "name": "gnu-disk",
+                "base": "steam-image",
+                "cluster_bytes": 65536,
+                "bus": "virtio"
+              },
+              {
+                "name": "steam-roomy",
+                "base": "steam-data",
+                "cluster_bytes": 65536,
+                "bus": "virtio"
+              },
+              {
+                "name": "steam-tight",
+                "base": "steam-small",
+                "cluster_bytes": 65536,
+                "bus": "virtio"
+              }
+            ],
+            "cpu": "max",
+            "processors": 4,
+            "memory_bytes": 8589934592,
+            "firmware": "direct",
+            "devices": [
+              {
+                "model": "virtio-net-pci"
+              }
+            ],
+            "boot_options": [
+              "rach2.root=ext2"
+            ],
+            "display": "virtio-vga",
+            "audio": "hda",
+            "audio_backend": "none"
+          },
+          "console": "virtio",
+          "qmp": true,
+          "helper": false
+        }
+      ],
+      "services": [],
+      "assertions": [
+        {
+          "assertion_id": "session",
+          "checks": "the Xfce session serves and its compositor runs as uid 1001",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "nodata",
+          "checks": "with nothing mounted at /data, rach2-steam shows its dialog saying the data partition is not mounted at /data, which Escape closes; no process of Steam's runs, and neither ~/.local/share/Steam nor ~/.steam is made",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "space",
+          "checks": "rach2-steam --prepare makes /data/steam/desktop as uid 1001's with mode 0700, and with less free at /data than the reserve rach2-steam shows its dialog naming the MiB free; no process of Steam's runs, and neither ~/.local/share/Steam nor ~/.steam is made",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "update",
+          "checks": "with the bootstrap unpacked in ~/.local/share/Steam, Steam started from the menu moves it whole to /data/steam/desktop/Steam, makes ~/.local/share/Steam a link to it and downloads its packages there, and after its processes are killed with 16 MiB down a second start from the menu shows the toplevel Sign in to Steam; the client's builds, its runtime, its container and its sizes are recorded",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "restart",
+          "checks": "steam -shutdown ends every process of Steam's, and a start from the menu shows Sign in to Steam again",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "moved",
+          "checks": "with the Steam directory moved to /data/steam/desktop/Moved and ~/.local/share/Steam a link to it, a start from the menu moves it back and shows Sign in to Steam, with ~/.local/share/Steam a link to /data/steam/desktop/Steam again, whose client is uid 1001's, and nothing left at Moved",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "faults",
+          "checks": "the kernel's log has no fault of a process of Steam's",
+          "source": "scenario"
+        }
+      ],
+      "branches": [],
+      "termination": {
+        "end": "exited",
+        "value": 0
+      },
+      "progress": [
+        {
+          "witness_id": "stage",
+          "kind": "step",
+          "means": "a step of the manifest has ended",
+          "limit": 10
+        }
+      ],
+      "bounds": {
+        "case": {
+          "floor_us": 5000000,
+          "initial_us": 1800000000,
+          "ceiling_us": 5400000000
+        },
+        "gap": {
+          "floor_us": 1000000,
+          "initial_us": 900000000,
+          "ceiling_us": 2700000000
+        },
+        "stages": {
+          "prepare": {
+            "floor_us": 100000,
+            "initial_us": 30000000,
+            "ceiling_us": 120000000
+          },
+          "boot": {
+            "floor_us": 1000000,
+            "initial_us": 900000000,
+            "ceiling_us": 1800000000
+          },
+          "cleanup": {
+            "floor_us": 100000,
+            "initial_us": 30000000,
+            "ceiling_us": 120000000
+          }
+        }
+      },
+      "resources": {
+        "cpu_millis": 4000,
+        "cpu_ceiling_millis": 4000,
+        "memory_bytes": 9663676416,
+        "disk_bytes": 32212254720,
+        "locks": [],
+        "ports": 0,
+        "loop_devices": 0
+      },
+      "prepare": [
+        {
+          "name": "kernel",
+          "node": "rach2/kernel",
+          "per_architecture": true
+        },
+        {
+          "name": "steam-image",
+          "node": "images/steam-test.disk",
+          "per_architecture": true
+        },
+        {
+          "name": "steam-data",
+          "node": "tests/cases/steam/steam-data.ext2",
+          "per_architecture": false
+        },
+        {
+          "name": "steam-small",
+          "node": "tests/cases/steam/steam-small.ext2",
+          "per_architecture": false
+        },
+        {
+          "name": "demo-password",
+          "node": "tests/cases/credentials/rach2_demo_password",
+          "per_architecture": false
+        },
+        {
+          "name": "steam-probe",
+          "node": "tests/graphics/steam.py",
+          "per_architecture": false
+        },
+        {
+          "name": "zoom-probe",
+          "node": "tests/graphics/zoom.py",
+          "per_architecture": false
+        },
+        {
+          "name": "steam_scenario",
+          "node": "tests/cases/machine/steam_scenario",
+          "per_architecture": false
+        }
+      ],
+      "timing": [],
+      "native": {
+        "plan": "none",
+        "class": "QEMU",
+        "reason": "the case mounts the guest's empty data disks and moves the client between them and the home; on the Lenovo the client goes on the installed system's data partition, where the milestone's install of Counter-Strike 2 puts it"
+      }
+    }
+  ]
+}

@@ -2386,6 +2386,45 @@ $(OBS_TEST_DISK): $(OBS_TEST_EXT2) $(MKMBR)
 build/tests/graphics/obs.py: tests/graphics/obs.py
 	@mkdir -p $(@D)
 	cp $< $@
+
+# `tests/run steam`: Valve's Steam launcher, unchanged, started from the menu
+# of the Xfce session through rach2-steam: refused with no data partition and
+# with too little room on one, then moved from the home to the data
+# partition and updated from Valve's servers to its sign-in window after a
+# start cut short in its download, started again, and moved back after its
+# library moved, as the cases of tests/cases/machine.steam.json. The update
+# needs a network that reaches Valve's servers.
+# Its root has the apps layer's Steam alone, GNU_APPS=steam, with the
+# desktops closure that has every app's list, as the zoom suite's has. The
+# guest's data partitions are two empty ext2 volumes: steam-data.ext2 has
+# room for the client, which is written only to the case's overlay, and
+# steam-small.ext2 less than rach2-steam's reserve.
+STEAM_TEST_EXT2 = $(IMAGES_DIR)/steam-test.ext2
+STEAM_TEST_DISK = $(IMAGES_DIR)/steam-test.disk
+$(STEAM_TEST_EXT2): $(GNU_IMAGE_DEPS) $(GNU_ROOT_MANIFEST_DEPS) $(GNU_OUT)/apps/steam.stamp $(GNU_DESKTOPS_ALL_STAMP) \
+                    | $(GNU_IMAGE_ORDER)
+	RACH2_ARCH=$(ARCH) $(GNU_DESKTOP_ENV) GNU_APPS=steam \
+	    GNU_DESKTOPS=$(if $(GNU_DESKTOPS_ALL_STAMP),desktops-all,$(GNU_DESKTOPS_ON)) GNU_I386=$(GNU_I386_ON) \
+	    sh tools/image/mkext2.sh --overlay vendor/gnu/install_root.sh krffs/manifests/os-real-gnu.manifest $@ 16384
+$(STEAM_TEST_DISK): $(STEAM_TEST_EXT2) $(MKMBR)
+	@mkdir -p $(@D)
+	rm -f $@ $@.tmp
+	mib=$$(($$(wc -c < $<) / 1048576)) && \
+	dd if=/dev/zero of=$@.tmp bs=1048576 count=0 seek=$$((mib + 2)) 2>/dev/null && \
+	dd if=$< of=$@.tmp bs=1048576 seek=1 conv=notrunc,sparse 2>/dev/null && \
+	$(MKMBR) --lba $@.tmp 2048:$$((mib * 2048)):83 > /dev/null
+	mv $@.tmp $@
+build/tests/graphics/steam.py: tests/graphics/steam.py
+	@mkdir -p $(@D)
+	cp $< $@
+# An empty ext2 volume of $(1) MiB, sparse, with an inode for each 64 KiB.
+STEAM_VOLUME = mkdir -p $(@D) && rm -f $@.tmp && \
+	mke2fs -q -t ext2 -F -b 4096 -i 65536 -O none,filetype,sparse_super,large_file $@.tmp $(1)M && \
+	mv $@.tmp $@
+build/tests/cases/steam/steam-data.ext2:
+	$(call STEAM_VOLUME,16384)
+build/tests/cases/steam/steam-small.ext2:
+	$(call STEAM_VOLUME,1024)
 OBS_PATTERN = $(addprefix tests/graphics/screencast/,pattern.c pattern.h)
 build/tests/graphics/obs-pattern.tar: $(OBS_PATTERN)
 	@mkdir -p $(@D)
