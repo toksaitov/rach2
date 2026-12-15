@@ -1,0 +1,214 @@
+#!/bin/sh
+# Start Valve's Steam with the user's Steam directory on the data partition,
+# after checking the partition, the user's directory on it and its space, so
+# that neither the client's update nor a game's download fills the root.
+set -eu
+
+VOLUME=/data
+TOP=$VOLUME/steam
+# The space the client's first start needs: the Steam directory after its
+# first update, with its runtimes and its downloaded packages, rounded up.
+RESERVE_MIB=${RACH2_STEAM_RESERVE_MIB:-4096}
+
+usage()
+{
+    echo 'usage: rach2-steam [--dialog] [STEAM-ARGUMENT...]' >&2
+    echo '       rach2-steam --check [BYTES]' >&2
+    echo '       rach2-steam --prepare USER' >&2
+    exit 2
+}
+
+# Report an error before anything is changed or downloaded, in a window as
+# well when the menu's entry asked for one with --dialog and a display is
+# there, since the entry gives the script no terminal.
+die()
+{
+    echo "rach2-steam: $*" >&2
+    if [ -n "$dialog" ] && [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then
+        show "$*" || :
+    fi
+    exit 1
+}
+
+# Show an error in GTK's message dialog until the user closes it. Debian's
+# python3-gi is built for its Python 3.13.
+show()
+{
+    /usr/bin/python3.13 - "$1" <<'EOF'
+import sys
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+detail = sys.argv[1][:1].upper() + sys.argv[1][1:] + "."
+dialog = Gtk.MessageDialog(
+    title="Steam", message_type=Gtk.MessageType.ERROR,
+    buttons=Gtk.ButtonsType.CLOSE, text="Steam cannot start",
+    secondary_text=detail + "\n\nNothing was downloaded. "
+    "Its manual page, man rach2-steam, says how to make room for it.")
+dialog.run()
+EOF
+}
+
+# Print the KiB that an ordinary user may still write on the file system
+# of $1.
+free_kib()
+{
+    df -Pk -- "$1" | awk 'NR == 2 { print $4 }'
+}
+
+# Fail unless $VOLUME is a writable ext2 mount of its own, so that nothing
+# written under it reaches the root's partition.
+volume()
+{
+    awk -v v="$VOLUME" '$2 == v && $3 == "ext2" && $4 ~ /(^|,)rw(,|$)/ { ok = 1 }
+        END { exit !ok }' /proc/mounts ||
+        die "the data partition is not mounted at $VOLUME, so Steam would fill the root's partition"
+}
+
+# Fail unless the user's directory $lib is a directory of the user's own
+# that no one else may write, in a parent only root may write: the client
+# the user runs is in it.
+protected()
+{
+    if [ -L "$lib" ] || [ ! -d "$lib" ]; then
+        die "$lib is missing; as root, rach2-steam --prepare $user makes it"
+    fi
+    # shellcheck disable=SC2046 # two numbers from each stat
+    set -- $(stat -c '%u %a' -- "$lib") $(stat -c '%u %a' -- "$TOP")
+    if [ "$1" != "$uid" ] || [ $((0$2 & 022)) -ne 0 ]; then
+        die "$lib must be uid $uid's and writable by no one else; it is uid $1's with mode $2"
+    fi
+    if [ "$3" != 0 ] || [ $((0$4 & 022)) -ne 0 ]; then
+        die "$TOP must be root's and writable by no one else; it is uid $3's with mode $4"
+    fi
+}
+
+# Fail unless the data partition has the reserve free and $1 KiB beside it;
+# with $2 set to warn, say so and go on.
+room()
+{
+    have=$(free_kib "$VOLUME")
+    need=$(($1 + RESERVE_MIB * 1024))
+    if [ "$have" -lt "$need" ]; then
+        if [ "${2:-}" = warn ]; then
+            echo "rach2-steam: the data partition has $((have / 1024)) MiB free at $VOLUME," \
+                "less than the $((need / 1024)) MiB an update of the client may take" >&2
+            return
+        fi
+        die "the data partition has $((have / 1024)) MiB free at $VOLUME, and Steam needs" \
+            "$((need / 1024)) MiB"
+    fi
+}
+
+# Succeed when the user's Steam client runs, as Valve's steam.sh judges it.
+running()
+{
+    pid=$(cat -- "$HOME/.steam/steam.pid" 2> /dev/null) || return 1
+    [ -n "$pid" ] && kill -0 "$pid" 2> /dev/null
+}
+
+# Move the Steam directory $1, found at an earlier place, to $steam. A move
+# across file systems copies to a name of its own and renames it whole, so
+# that one cut short leaves the source as it was and is begun again at the
+# next start.
+move()
+{
+    if [ -d "$steam" ] && [ -n "$(ls -A -- "$steam")" ]; then
+        die "both $1 and $steam hold a Steam directory; keep one of them"
+    fi
+    rm -rf -- "$lib/.Steam.moving"
+    if [ "$(stat -c %d -- "$1")" = "$(stat -c %d -- "$lib")" ]; then
+        rmdir -- "$steam" 2> /dev/null || :
+        mv -T -- "$1" "$steam"
+    else
+        room "$(du -sk -- "$1" | awk '{ print $1 }')"
+        echo "rach2-steam: moving $1 to $steam" >&2
+        cp -a -- "$1" "$lib/.Steam.moving"
+        rmdir -- "$steam" 2> /dev/null || :
+        mv -T -- "$lib/.Steam.moving" "$steam"
+        rm -rf -- "$1"
+    fi
+}
+
+# Make $link, the place Valve's script keeps the Steam directory, a link to
+# $steam on the data partition: take a directory of an earlier start there,
+# follow a library that was moved, and point ~/.steam/steam, which Valve's
+# script starts from, at the same directory.
+place()
+{
+    if [ -L "$link" ]; then
+        was=$(readlink -- "$link")
+        if [ "$was" != "$steam" ] && [ ! -e "$steam" ] && [ -d "$was" ]; then
+            move "$was"
+        elif [ "$was" != "$steam" ] && [ -e "$was" ]; then
+            echo "rach2-steam: $link pointed at $was, which stays as it is" >&2
+        fi
+    elif [ -d "$link" ]; then
+        move "$link"
+    elif [ -e "$link" ]; then
+        die "$link is neither a directory nor a link"
+    fi
+    [ -d "$steam" ] || mkdir -m 0700 -- "$steam"
+    mkdir -p -- "$(dirname -- "$link")"
+    ln -sfn -- "$steam" "$link"
+    if [ -L "$HOME/.steam/steam" ] &&
+        [ "$(readlink -f -- "$HOME/.steam/steam")" != "$(readlink -f -- "$steam")" ]; then
+        ln -sfn -- "$link" "$HOME/.steam/steam"
+    fi
+}
+
+dialog=
+case "${1:-}" in
+    --prepare)
+        [ "$#" -eq 2 ] || usage
+        [ "$(id -u)" = 0 ] || die "--prepare makes a user's directory on $VOLUME and needs root"
+        volume
+        uid=$(id -u -- "$2") || die "no user $2"
+        install -d -o root -g root -m 0755 -- "$TOP"
+        if [ ! -e "$TOP/$2" ]; then
+            install -d -o "$uid" -g "$(id -g -- "$2")" -m 0700 -- "$TOP/$2"
+        fi
+        user=$2 lib=$TOP/$2
+        protected
+        echo "rach2-steam: $lib is uid $uid's"
+        exit 0
+        ;;
+    --check)
+        [ "$#" -le 2 ] || usage
+        case "${2:-0}" in '' | *[!0-9]*) usage ;; esac
+        bytes=${2:-0}
+        shift $#
+        ;;
+    --dialog)
+        dialog=1
+        shift
+        ;;
+esac
+[ "$(id -u)" != 0 ] || die "Steam runs as an ordinary user, not as root"
+uid=$(id -u)
+user=$(id -un)
+lib=$TOP/$user
+steam=$lib/Steam
+link=${XDG_DATA_HOME:-$HOME/.local/share}/Steam
+
+# A client that runs takes the command line from Valve's script, and its
+# directory stays where it is.
+if [ -z "${bytes+set}" ] && running; then
+    exec /usr/bin/steam "$@"
+fi
+volume
+protected
+if [ -n "${bytes+set}" ]; then
+    room $(((bytes + 1023) / 1024))
+    echo "rach2-steam: $lib has room for $bytes bytes and the reserve of $RESERVE_MIB MiB"
+    exit 0
+fi
+# The first start downloads the whole client; an installed one may start
+# with less, so that its user can remove games to make room.
+if [ -f "$link/ubuntu12_32/steamui.so" ]; then
+    room 0 warn
+else
+    room 0
+fi
+place
+exec /usr/bin/steam "$@"
