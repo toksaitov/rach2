@@ -1863,16 +1863,17 @@ static int walk_root_moved(const struct walk_rules *rules, const struct vfs_ref 
 }
 
 /**
- * Whether the walk under `rules`, checked by `wc`, may take `..` from `cur`,
- * whose root is `root`: -EXDEV for a walk through the anchor's real path,
- * which met a `..` the text did not have, and at the anchor under BENEATH;
- * for a scoped walk, -EAGAIN once something has changed what a path names
- * since the attempt began, which the check of the walk's answer turns into
- * another attempt (`walk_answer`), so that the `..` never climbs past the
- * anchor by a path that no longer exists; else 0.
+ * Whether the walk under `rules` may take `..` from `cur`, whose root is
+ * `root`, `still` when nothing has changed what a path names since the
+ * attempt began (`walk_check_ok`): -EXDEV for a walk through the anchor's
+ * real path, which met a `..` the text did not have, and at the anchor
+ * under BENEATH; for a scoped walk that is not `still`, -EAGAIN, which the
+ * check of the walk's answer turns into another attempt (`walk_answer`),
+ * so that the `..` never climbs past the anchor by a path that no longer
+ * exists; else 0.
  */
 static int walk_dotdot_ok(const struct walk_rules *rules, const struct vfs_ref *cur,
-                          const struct vfs_ref *root, const struct walk_check *wc)
+                          const struct vfs_ref *root, int still)
 {
     if (!rules->scoped) {
         return 0;
@@ -1881,7 +1882,7 @@ static int walk_dotdot_ok(const struct walk_rules *rules, const struct vfs_ref *
                          cur->node == root->node)) {
         return -EXDEV;
     }
-    return walk_check_ok(wc) ? 0 : -EAGAIN;
+    return still ? 0 : -EAGAIN;
 }
 
 /** Look `name` up in `dir` as the walk under `rules` does: from the name
@@ -3466,7 +3467,7 @@ begin:
             if (walk_root_moved(&rules, &root, WALK_GATE_DOTDOT)) {
                 goto restart;
             }
-            rc = walk_dotdot_ok(&rules, &cur, &root, &wc);
+            rc = walk_dotdot_ok(&rules, &cur, &root, walk_check_ok(&wc));
             if (rc != 0) {
                 goto out_err;
             }
