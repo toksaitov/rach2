@@ -1,0 +1,80 @@
+/* The cgroup tree and the cgroup2 file system's shared records. */
+#ifndef RACH2_CGROUP_TREE_H
+#define RACH2_CGROUP_TREE_H
+
+#include "cgroup.h"
+
+#define CGROUP_CONTROLLERS 8
+#define CGROUP_NAME_MAX    255
+
+struct cgroup_node {
+    struct cgroup *group;
+    unsigned int file; /* 0 for the directory, otherwise a file index. */
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t mode;
+};
+
+/* The one set of memberships for a group in the unified hierarchy. */
+struct css_set {
+    struct cgroup *group;
+};
+
+/* The big lock covers the tree, its references and the number of live
+ * threads. The scheduler lock also covers the membership pointers,
+ * controller masks and CPU usage seen from the scheduler. */
+struct cgroup {
+    struct css_set css;
+    struct cgroup *parent;
+    struct cgroup *children;
+    struct cgroup *next;
+    struct cgroup_node *nodes;
+    uint64_t ino;
+    uint64_t cpu_ns;
+    uint32_t refs;
+    unsigned int threads;   /* Live threads directly in this group. */
+    unsigned int populated; /* Live threads here and below. */
+    unsigned int subtree;   /* Controllers distributed to the children. */
+    int removed;
+    void *states[CGROUP_CONTROLLERS];
+    char name[CGROUP_NAME_MAX + 1];
+};
+
+/** Compare a terminated name with len bytes of a name. */
+int cgroup_name_eq(const char *name, const char *s, size_t len);
+
+/** Construct a child and give the tree the first reference. */
+int cgroup_create(struct cgroup *parent, const char *name, struct cgroup **out);
+
+/** Remove an empty leaf and drop the tree's reference. */
+int cgroup_remove(struct cgroup *group);
+
+/** Return the closest common ancestor of two groups. */
+struct cgroup *cgroup_common(struct cgroup *a, struct cgroup *b);
+
+/** Return the namespace root of a process, or the unified root. */
+struct cgroup *cgroup_ns_root(const struct process *thread);
+
+/** Copy the path to group relative to root, including any leading '..'
+ * needed for a group outside the namespace. Return 0 or -ENAMETOOLONG. */
+int cgroup_path(struct cgroup *group, struct cgroup *root, char *buf, uint32_t cap);
+
+/** Return nonzero if the thread appears in a membership list. */
+int cgroup_live(const struct process *thread);
+
+/** Move all live threads in the target process. The caller checks access. */
+int cgroup_move(struct cgroup *to, struct process *thread);
+
+/** Return the mask of controllers available to distribute from group. */
+unsigned int cgroup_available(const struct cgroup *group);
+
+/** Set the whole subtree mask, checking availability and populated groups. */
+int cgroup_set_subtree(struct cgroup *group, unsigned int mask);
+
+/** Return the controller at index, or NULL at the end of the registrations. */
+const struct cgroup_controller *cgroup_controller_at(unsigned int index);
+
+/** Set the group's population change callback. Called once at boot. */
+void cgroup_set_population_notify(void (*notify)(struct cgroup *group));
+
+#endif
