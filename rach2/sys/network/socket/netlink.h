@@ -79,6 +79,7 @@ struct netdev_link_args;
 #define NETLINK_GENERIC        16
 #define NETLINK_ROUTE          0
 #define NETLINK_SOCK_DIAG      4
+#define NETLINK_NETFILTER      12
 #define NETLINK_KOBJECT_UEVENT 15
 
 /* The sockaddr_nl: the family, two bytes of padding, the port id and the

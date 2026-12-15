@@ -35,6 +35,12 @@ A driver implements `struct netdev_ops` (`driver/netdev.h`). `init(nd, nth)` bri
 
 ## Design
 
+### Connection tracking
+
+Connection tracking keeps the original and reply tuples for accepted TCP, UDP and ICMP echo traffic. IPv4 and IPv6 keys include the network namespace. Both directions are indexed by a hash, limited to 2048 live entries per namespace and 8192 on the machine. An entry is confirmed at the end of local input or post-routing. A TCP entry begins with a SYN and checks acknowledgements of the SYNs while it opens. An ICMP error is related to an entry when it quotes that entry's traffic and addresses its sender. An error neither creates nor refreshes an entry.
+
+An entry ceases to match at its deadline and the timer reaps it in batches. The deadline after the last accepted packet is 30 seconds for echo or unreplied UDP and 120 seconds for UDP that has seen a reply. TCP uses 120 seconds after a SYN, 60 seconds during the handshake after a reply, five days once established, 120 seconds after a FIN and 10 seconds after a reset. A namespace's destruction immediately frees its entries. The connection table is read and changed through [netlink(7)](../../../man/man7/netlink.7).
+
 ### The interface record and the probe
 
 An interface is `struct netdev`: the driver's operations and record for the card, the name and index, the station address, the first address with its mask and gateway, any number of further addresses with their masks and the IPv6 multicast groups it is a member of, in arrays that grow as addresses are added and groups joined and are freed with the last (`driver/netdev_room.c`), the counters, whether an administrator has it up, and its MTU. Its name has up to 15 letters, Linux's `IFNAMSIZ` with the NUL, which `netdev_rename` changes while the interface is down. The probe drives at most `NETDEV_CARDS` (4) cards, and the kernel keeps at most `NETDEV_MAX` (64) interfaces besides `lo`, the cards and those registered after the probe (`netdev_register`), each with a slot of the tables the stack keeps for each interface, `NETDEV_SLOTS` of them with `lo`'s (`driver/netdev_max.h`). `netdev_at` lists them from one array, the cards, then the registered ones, then `lo`, which each registration and removal makes again with interrupts off.

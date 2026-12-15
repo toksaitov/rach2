@@ -37,6 +37,28 @@ events, as
 specifies.
 .Pp
 A socket of protocol
+.Dv NETLINK_NETFILTER
+(12) accepts the connection tracking subsystem's
+.Dv IPCTNL_MSG_CT_GET
+dump and
+.Dv IPCTNL_MSG_CT_DELETE .
+The caller must have
+.Dv CAP_NET_ADMIN
+in the user namespace that owns the socket's network namespace and must
+send from the socket's network namespace.
+A dump returns the live connections of
+.Dv AF_INET ,
+.Dv AF_INET6
+or, with
+.Dv AF_UNSPEC ,
+both.
+Each row carries both tuples, status, timeout, mark and identifier.
+A delete names a tuple and may include the identifier to match a
+particular incarnation of that tuple.
+A missing connection gives
+.Er ENOENT .
+.Pp
+A socket of protocol
 .Dv NETLINK_SOCK_DIAG
 (4) answers the dump request
 .Dv SOCK_DIAG_BY_FAMILY

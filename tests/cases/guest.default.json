@@ -4,6 +4,35 @@
   "summary": "Every guest probe of tests/, each in a boot of its own on the test image: as a child of etude-guest where it can be one, and otherwise run by the scenario tests/cases/machine/default_scenario.c from the debug shell as its transient init; and the kernel's record of its clock check at boot",
   "cases": [
     {
+      "case_id": "guest.default.conntrackprobe",
+      "behavior": "IPv4 and IPv6 UDP exchanges and an IPv4 TCP handshake create connections with replies. Deletion takes a tuple and ID, and each network namespace sees its own records.",
+      "units": ["default", "conntrackprobe"],
+      "domain": "guest",
+      "architectures": ["i686", "x86_64"],
+      "workload": {"arguments": [], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}, "qemu": {"kernel": "kernel", "initrd": "test-image", "disks": [], "cpu": "max", "processors": 1, "memory_bytes": 134217728, "firmware": "direct", "devices": ["virtio-net-pci"], "boot_options": []}},
+      "execution": {"program": "conntrackprobe", "stdin": null, "role": "ordinary", "privileges": "root", "isolation": [], "children": "reaped", "cleanup": "close sockets and remove the selected entries"},
+      "assertions": [
+        {"assertion_id": "ipv4", "checks": "IPv4 reports both tuples and a reply. Deletion removes the row and a repeated deletion reports ENOENT.", "source": "program"},
+        {"assertion_id": "ipv6", "checks": "IPv6 reports both tuples and a reply. Deletion removes the row and a repeated deletion reports ENOENT.", "source": "program"},
+        {"assertion_id": "tcp", "checks": "A loopback TCP handshake creates one connection row with its reply tuple. Deletion removes the row.", "source": "program"},
+        {"assertion_id": "namespace", "checks": "A child in a new network namespace sees no row from the first namespace and cannot use its inherited netfilter socket to see it.", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 120000000, "ceiling_us": 600000000}, "stages": {"boot": {"floor_us": 1000000, "initial_us": 60000000, "ceiling_us": 300000000}}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 268435456, "disk_bytes": 0, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "conntrackprobe", "node": "tests/conntrackprobe", "per_architecture": true},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "etude-guest", "node": "tools/etude/guest/etude-guest", "per_architecture": true},
+        {"name": "test-image", "node": "images/test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "none", "class": "network", "reason": "the probe uses its fixed pair of loopback ports on a fresh boot"}
+    },
+    {
       "case_id": "guest.default.dirtest",
       "behavior": "getcwd reports the working directory, and chdir moves it to the root by \"/\", \".\" and \"..\", and refuses a missing name and a plain file.",
       "units": ["default", "dirtest"],

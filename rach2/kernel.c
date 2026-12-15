@@ -78,6 +78,7 @@
 #include "sys/speaker.h"
 #include "sys/udelay.h"
 #include "sys/network/net.h"
+#include "sys/network/conntrack/conntrack.h"
 #include "sys/network/netconf.h"
 #include "sys/block/diskcmd.h"
 #include "sys/block/diskinfo.h"
@@ -515,6 +516,7 @@ static void timer_locked_work(uint64_t t)
     ip6_tick();
     t = bkl_tick_charge(BKL_TICK_IP6, t);
     netlink_tick();
+    ct_tick();
     t = bkl_tick_charge(BKL_TICK_NETLINK, t);
     ip_loop_drain();
     t = bkl_tick_charge(BKL_TICK_IP_LOOP, t);

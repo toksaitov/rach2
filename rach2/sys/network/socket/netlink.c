@@ -27,6 +27,7 @@
 #include "../../mm/kheap.h"
 #include "../../proc/ns.h"
 #include "../../proc/process.h"
+#include "../../proc/ns.h"
 #include "../../proc/wait_queue.h"
 #include "../../timer.h"
 
@@ -429,6 +430,9 @@ int netlink_open(struct socket *sock, int protocol)
     st->sock = sock;
     st->seen = net_ns_seen();
     st->ns = current_proc ? (struct netns *)ns_of(current_proc, NS_NET) : &init_netns;
+    if (protocol == NETLINK_NETFILTER && st->ns != &init_netns) {
+        sock->ns = st->ns;
+    }
     flags = net_lock();
     st->next = states;
     states = st;
