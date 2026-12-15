@@ -189,6 +189,17 @@ int pipe_is(const struct fd_entry *e);
 int32_t pipe_splice_write(struct fd_entry *e, const char __user *buf, uint32_t count, int nonblock,
                           uint32_t src);
 
+/**
+ * Write the `count` bytes at `buf`, which a splice took from a source that
+ * cannot have them back, to the write end `e`, as `pipe_splice_write` does:
+ * all of them, for which it waits, whatever O_NONBLOCK says and through any
+ * signal but SIGKILL, when another writer took the room the splice had
+ * found. Returns `count`, or the fewer written before SIGKILL or the last
+ * reader's close, or -EPIPE, with SIGPIPE raised, -EINTR or another of
+ * `pipe_splice_write`'s errors when that was none.
+ */
+int32_t pipe_splice_finish(struct fd_entry *e, const char __user *buf, uint32_t count);
+
 struct kernel_iovec;
 
 /**

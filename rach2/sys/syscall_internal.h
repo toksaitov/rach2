@@ -590,6 +590,9 @@ int32_t readv_dgram(fd_entry_t *entry, const struct kernel_iovec *iov, int iovcn
  */
 int32_t stream_readv(fd_entry_t *entry, const struct kernel_iovec *iov, uint32_t iovlen, int flags);
 
+/* The flag of a receive that does not wait, as recv(2) takes it. */
+#define MSG_DONTWAIT 0x40
+
 long sys_readv(isr_params_t *params);
 
 long sys_dup(isr_params_t *params);

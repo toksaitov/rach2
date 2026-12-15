@@ -6641,6 +6641,71 @@
       "native": {"plan": "native", "fixtures": [{"fixture": "workspace"}, {"fixture": "root", "type": "krffs"}, {"fixture": "ids", "count": 1}]}
     },
     {
+      "case_id": "guest.default.splicesockmusl",
+      "behavior": "splice moves a socket's bytes into a pipe and a pipe's into a socket, taking from the source only what the other end gets, and waits, stops and refuses as Linux does.",
+      "units": ["default", "musl/splicesockmusl"],
+      "domain": "guest",
+      "architectures": ["i686", "x86_64"],
+      "workload": {"arguments": [], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}, "qemu": {"kernel": "kernel", "initrd": "test-image", "disks": [], "cpu": "max", "processors": 1, "memory_bytes": 134217728, "firmware": "direct", "devices": ["virtio-net-pci"], "boot_options": []}},
+      "execution": {"program": "splicesockmusl", "stdin": null, "role": "ordinary", "privileges": "any", "isolation": [], "children": "reaped", "cleanup": "the probe removes what it made"},
+      "assertions": [
+        {"assertion_id": "stream-partial", "checks": "a splice of an AF_UNIX stream takes the bytes asked for and leaves the rest, and one of more than is queued takes what is there", "source": "program"},
+        {"assertion_id": "message", "checks": "a splice of a datagram socket takes one message, cut to the length, and the next call the next message", "source": "program"},
+        {"assertion_id": "end", "checks": "a splice of a stream whose peer shut its sending side returns the last byte and then 0", "source": "program"},
+        {"assertion_id": "nonblock", "checks": "an empty socket is EAGAIN with O_NONBLOCK and, for an AF_UNIX stream, with SPLICE_F_NONBLOCK, and a full pipe with SPLICE_F_NONBLOCK is EAGAIN and leaves the bytes in the socket", "source": "program"},
+        {"assertion_id": "interrupted", "checks": "a signal ends the wait for a full pipe's room and the wait for an empty socket's bytes with EINTR, and takes no byte", "source": "program"},
+        {"assertion_id": "refusals", "checks": "an offset for the socket is EINVAL, one that cannot be read EFAULT, and a splice between two sockets EINVAL", "source": "program"},
+        {"assertion_id": "unix-stream", "checks": "300000 bytes of an AF_UNIX stream, sent in pieces of odd sizes, cross a pipe once each and in order, no more than 65536 a call, and end with 0", "source": "program"},
+        {"assertion_id": "tcp-stream", "checks": "300000 bytes of a TCP connection on the loopback cross a pipe once each and in order, and end with 0", "source": "program"},
+        {"assertion_id": "pipe-to-socket", "checks": "a splice into a full socket takes part or is EAGAIN and leaves the rest in the pipe, and one to a socket whose peer closed is EPIPE and leaves the pipe's bytes", "source": "program"},
+        {"assertion_id": "descriptor-reuse", "checks": "a splice that waits on a socket while dup2 replaces both its descriptors moves the first socket's bytes into the first pipe, and the next splice uses the replacements", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 120000000, "ceiling_us": 600000000}, "stages": {"boot": {"floor_us": 1000000, "initial_us": 60000000, "ceiling_us": 300000000}}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 268435456, "disk_bytes": 0, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "splicesockmusl", "node": "tests/musl/splicesockmusl", "per_architecture": true},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "etude-guest", "node": "tools/etude/guest/etude-guest", "per_architecture": true},
+        {"name": "test-image", "node": "images/test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "native", "fixtures": [{"fixture": "workspace"}]}
+    },
+    {
+      "case_id": "guest.default.devwatchmusl",
+      "behavior": "inotify reports the opens and the last closes of device nodes, in /dev and made by mknod, to their own watches and their directories'.",
+      "units": ["default", "musl/devwatchmusl"],
+      "domain": "guest",
+      "architectures": ["i686", "x86_64"],
+      "workload": {"arguments": [], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}, "qemu": {"kernel": "kernel", "initrd": "test-image", "disks": [], "cpu": "max", "processors": 1, "memory_bytes": 134217728, "firmware": "direct", "devices": ["virtio-net-pci"], "boot_options": []}},
+      "execution": {"program": "devwatchmusl", "stdin": null, "role": "ordinary", "privileges": "any", "isolation": [], "children": "reaped", "cleanup": "the probe removes what it made"},
+      "assertions": [
+        {"assertion_id": "node", "checks": "a watch of /dev/null reports an open, then IN_CLOSE_WRITE for a description open for writing, one opened before the watch among them, and IN_CLOSE_NOWRITE for one open for reading, and nothing of an O_PATH descriptor", "source": "program"},
+        {"assertion_id": "last-close", "checks": "a description that dup and fork share reports its close once, when its last descriptor goes", "source": "program"},
+        {"assertion_id": "directory", "checks": "a watch of /dev reports the open and close of /dev/zero with the name zero", "source": "program"},
+        {"assertion_id": "made-node", "checks": "a node of 1:3 made on a tmpfs reports to its own watch and its directory's and nothing to the watch of /dev/null, and the tmpfs unmounts after the closes", "source": "program"},
+        {"assertion_id": "pty", "checks": "a watch of a pseudo-terminal's slave reports its open and close", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 120000000, "ceiling_us": 600000000}, "stages": {"boot": {"floor_us": 1000000, "initial_us": 60000000, "ceiling_us": 300000000}}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 268435456, "disk_bytes": 0, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "devwatchmusl", "node": "tests/musl/devwatchmusl", "per_architecture": true},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "etude-guest", "node": "tools/etude/guest/etude-guest", "per_architecture": true},
+        {"name": "test-image", "node": "images/test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "native", "fixtures": [{"fixture": "workspace"}]}
+    },
+    {
       "case_id": "guest.default.memfdmusl",
       "behavior": "memfd_create makes an anonymous file with its seals, and the seal commands behave as Linux's on memfd, KRFFS and tmpfs files.",
       "units": ["default", "musl/memfdmusl"],

@@ -24,6 +24,7 @@ case musl/cowfork -- musl/cowfork
 case musl/cputimemusl -- musl/cputimemusl
 case musl/ctrlcmusl pty:ctrlcmusl.in end:signal:2 -- musl/ctrlcmusl
 case musl/devtest pty -- musl/devtest
+case musl/devwatchmusl -- musl/devwatchmusl
 case musl/direntmusl.ext2 mountns ids:1000 -- musl/direntmusl .
 case musl/direntmusl.krffs root:krffs ids:1000 -- musl/direntmusl
 case musl/epollmusl ports:7470 -- musl/epollmusl
@@ -118,4 +119,5 @@ case musl/waitidmusl -- musl/waitidmusl
 case musl/wchanmusl ids:1000 -- musl/wchanmusl
 case musl/pidfdmusl -- musl/pidfdmusl
 case musl/privatefilemusl -- musl/privatefilemusl
+case musl/splicesockmusl -- musl/splicesockmusl
 case musl/wakelatmusl alone -- musl/wakelatmusl 64 3

@@ -74,6 +74,11 @@ A change of its mode, owner or times, or of its count of links.
 An
 .Xr open 2 ,
 and the last close of what it opened, for writing or not.
+These are all that a device node of
+.Pa /dev
+or one that
+.Xr mknod 2
+made reports of itself.
 .It Dv IN_MOVE_SELF
 A rename of it.
 .It Dv IN_DELETE_SELF
@@ -144,7 +149,11 @@ where root may change them, as
 .Xr proc 5
 says.
 .Pp
-Where Linux differs: a file is gone for its watches when its last link
+Where Linux differs: a device node reports no
+.Dv IN_ACCESS
+or
+.Dv IN_MODIFY ;
+a file is gone for its watches when its last link
 is removed, where Linux waits for its last close; the events of a file
 reach the watch of its directory through the name a call gave, and
 through a descriptor only when it was opened by a name in that directory

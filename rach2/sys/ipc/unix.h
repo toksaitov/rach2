@@ -223,6 +223,10 @@ int32_t unix_sendmsg(fd_entry_t *e, uintptr_t msg, int flags);
  */
 int32_t unix_recvmsg(fd_entry_t *e, uintptr_t msg, int flags);
 
+/** Whether the socket of the descriptor `e` is a stream one, whose receives
+ * run across messages. */
+int unix_is_stream(const fd_entry_t *e);
+
 /** The inode number of the socket of the descriptor `e`, for fstat and
  * /proc/PID/fd. */
 uint32_t unix_inode(const fd_entry_t *e);

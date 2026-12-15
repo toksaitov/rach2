@@ -604,7 +604,7 @@ void fd_ofd_unref(struct open_file *ofd)
             if (lock_any()) {
                 lock_ofd_gone(ofd);
             }
-            if (big && ofd->vmnt && (ofd->watch_flags & OFD_WATCH_OPEN)) {
+            if (big && (ofd->watch_flags & OFD_WATCH_OPEN)) {
                 inotify_desc(ofd, (ofd->watch_flags & OFD_WATCH_WRITE) ? IN_CLOSE_WRITE
                                                                        : IN_CLOSE_NOWRITE);
             }

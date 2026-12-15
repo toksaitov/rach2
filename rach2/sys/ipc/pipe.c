@@ -9,6 +9,7 @@
 #include "../fs/file.h"
 #include "../fs/krffs.h"
 #include "../proc/process.h"
+#include "../proc/tgroup.h"
 #include "../proc/sched.h"
 #include "../mm/usercopy.h"
 #include "../mm/paging.h"
@@ -1548,6 +1549,36 @@ int32_t pipe_splice_write(fd_entry_t *e, const char __user *buf, uint32_t count,
                           uint32_t src)
 {
     return pipe_put(e, buf, count, nonblock ? PUT_NONBLOCK : 0u, src);
+}
+
+/** The wait condition of `pipe_splice_finish` on the pipe `arg`: room, as
+ * `pipe_slot_writable`, or SIGKILL pending for the thread or its process,
+ * which `wq_wait_event_killable` needs of its condition. */
+static int pipe_slot_or_killed(void *arg)
+{
+    return pipe_slot_writable(arg) ||
+           ((current_proc->sig_pending | current_proc->tg->pending) & KSIG_BIT(SIGKILL)) != 0;
+}
+
+int32_t pipe_splice_finish(fd_entry_t *e, const char __user *buf, uint32_t count)
+{
+    pipe_t *p = (pipe_t *)e->priv;
+    uint32_t done = 0;
+
+    while (done < count) {
+        int32_t rc = pipe_put(e, buf + done, count - done, PUT_NONBLOCK, done);
+
+        if (rc == -EAGAIN) {
+            (void)wq_wait_event_killable(&p->write_wq, pipe_slot_or_killed, p,
+                                         "pipe_wait_writable");
+            rc = pipe_slot_writable(p) ? 0 : -EINTR;
+        }
+        if (rc < 0) {
+            return done > 0 ? (int32_t)done : rc;
+        }
+        done += (uint32_t)rc;
+    }
+    return (int32_t)done;
 }
 
 int32_t pipe_writev(fd_entry_t *e, const struct kernel_iovec *iov, int count)
