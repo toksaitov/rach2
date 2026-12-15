@@ -476,10 +476,22 @@ static void start(char *init, char **argv)
 }
 
 /**
- * Check the record, the store and the generation, make the root in memory
- * when the generation asks for one, then the early mounts and the binds, and
- * become the generation's /init. As any process but 1 it changes nothing and
- * exits 2, so that a run by hand cannot restart the machine.
+ * Restart when the kernel mounted the image read-only, as it does one whose
+ * check at the mount met a fault: no generation comes up on it, and the
+ * restart leads to the fallback, which runs e2fsck on it (`bootctl return`).
+ */
+static void need_writable_root(void)
+{
+    if (access("/", W_OK) != 0) {
+        restart_errno("no root", "/", errno);
+    }
+}
+
+/**
+ * Check the root, the record, the store and the generation, make the root in
+ * memory when the generation asks for one, then the early mounts and the
+ * binds, and become the generation's /init. As any process but 1 it changes
+ * nothing and exits 2, so that a run by hand cannot restart the machine.
  */
 int main(int argc, char **argv)
 {
@@ -492,6 +504,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "nix-init: not process 1; it is the first program of a NixOS root\n");
         return 2;
     }
+    need_writable_root();
     choose_record(record);
     read_record(record, generation);
     need_directory("no store", DATA_STORE);
