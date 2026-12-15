@@ -2,7 +2,7 @@
 # test account take the committed development keys over SSH, as every image
 # of the tree does, and their development passwords at the console's login,
 # which a boot with `rach2.desktop=console` gives the screen.
-{ lib, ... }:
+{ config, lib, ... }:
 let
   # krffs/gen_demo_key.sh, which the build runs, writes these lists from the
   # committed keys and a clone's own extra keys; a clone that has not run it
@@ -24,7 +24,10 @@ let
       ) (lib.filter (line: lib.hasInfix ":" line) (lib.splitString "\n" (builtins.readFile shadow)))
     )
   );
-  password = name: lib.optionalAttrs (hashes ? ${name}) { initialHashedPassword = hashes.${name}; };
+  # Where passwd has no say (users.mutableUsers), a switch locks an account
+  # that has only a first password.
+  kind = if config.users.mutableUsers then "initialHashedPassword" else "hashedPassword";
+  password = name: lib.optionalAttrs (hashes ? ${name}) { ${kind} = hashes.${name}; };
 in
 {
   users.users.root = {
