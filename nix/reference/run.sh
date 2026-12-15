@@ -6,6 +6,9 @@
 #        run.sh ssh [COMMAND...]
 #        run.sh app COMMAND...
 #        run.sh shot FILE.png
+#        run.sh keys CHORD...
+#        run.sh type TEXT
+#        run.sh click X Y
 #        run.sh stop
 #        run.sh reset
 #
@@ -13,7 +16,11 @@
 # once ssh answers and the graphical session has its compositor. `ssh` runs
 # COMMAND, or a shell, as root. `app` starts COMMAND in the graphical session
 # as the account `desktop` and returns, and its output goes to that account's
-# journal. `shot` writes a picture of the screen. `stop` shuts the guest down
+# journal. `shot` writes a picture of the screen. `keys` presses each CHORD on
+# the guest's keyboard in turn, its keys joined by `+` and named as QEMU's
+# qcodes, such as `ctrl+alt+t`, `shift+a` or `ret`; `type` presses the keys of
+# TEXT, which is ASCII, on a US keyboard; `click` moves the pointer to pixel X,
+# Y of the 1366x768 screen and clicks its left button. `stop` shuts the guest down
 # and keeps its disk; `reset` removes the disk too, so that the next start is
 # a first boot.
 #
@@ -55,6 +62,9 @@ except OSError:
 f = s.makefile("rw")
 f.readline()
 args = dict(a.split("=", 1) for a in sys.argv[2:])
+# A value in brackets is JSON, as the keys of send-key and the events of
+# input-send-event are.
+args = {k: json.loads(v) if v[:1] in "[{" else v for k, v in args.items()}
 for command in ({"execute": "qmp_capabilities"},
                 {"execute": sys.argv[1], "arguments": args}):
     f.write(json.dumps(command) + "\n")
@@ -66,6 +76,38 @@ for command in ({"execute": "qmp_capabilities"},
         sys.exit("reference: qemu: " + answer["error"]["desc"])
 EOF
     )
+}
+
+# press CHORD: press the keys of CHORD, joined by `+`, together.
+press()
+{
+    keys=$(printf '%s\n' "$1" | tr '+' '\n' | sed 's/.*/{"type": "qcode", "data": "&"}/' | paste -sd, -)
+    qmp send-key "keys=[$keys]" || fail "QEMU refused the keys $1"
+}
+
+# chord CHARACTER: print the chord that types CHARACTER on a US keyboard.
+chord()
+{
+    case $1 in
+        [a-z0-9]) echo "$1" ;;
+        [A-Z]) echo "shift+$(printf '%s' "$1" | tr A-Z a-z)" ;;
+        ' ') echo spc ;;
+        -) echo minus ;;
+        _) echo shift+minus ;;
+        .) echo dot ;;
+        ,) echo comma ;;
+        /) echo slash ;;
+        :) echo shift+semicolon ;;
+        \>) echo shift+dot ;;
+        \<) echo shift+comma ;;
+        \|) echo shift+backslash ;;
+        \&) echo shift+7 ;;
+        \") echo shift+apostrophe ;;
+        \;) echo semicolon ;;
+        =) echo equal ;;
+        \') echo apostrophe ;;
+        *) fail "type: no key for '$1'" ;;
+    esac
 }
 
 # running: whether the guest's QEMU answers.
@@ -158,6 +200,34 @@ case $command in
         qmp screendump filename=shot.png format=png || fail "no picture"
         mv "$state/shot.png" "$1"
         ;;
+    keys)
+        [ "$#" -gt 0 ] || fail "keys needs a chord"
+        for c; do
+            press "$c"
+        done
+        ;;
+    type)
+        [ "$#" -eq 1 ] || fail "type needs one text"
+        text=$1
+        while [ -n "$text" ]; do
+            rest=${text#?}
+            c=$(chord "${text%"$rest"}")
+            press "$c"
+            text=$rest
+        done
+        ;;
+    click)
+        [ "$#" -eq 2 ] || fail "click needs X and Y"
+        # The tablet's axes run from 0 to 32767 across the screen.
+        x=$(($1 * 32767 / 1365))
+        y=$(($2 * 32767 / 767))
+        move='{"type": "abs", "data": {"axis": "x", "value": '$x'}}, {"type": "abs", "data": {"axis": "y", "value": '$y'}}'
+        qmp input-send-event "events=[$move]" || fail "QEMU refused the pointer"
+        for down in true false; do
+            qmp input-send-event "events=[{\"type\": \"btn\", \"data\": {\"down\": $down, \"button\": \"left\"}}]" ||
+                fail "QEMU refused the button"
+        done
+        ;;
     stop)
         stop
         ;;
@@ -167,7 +237,7 @@ case $command in
         ;;
     *)
         echo "usage: run.sh start [MODULE.nix...] | ssh [COMMAND...] | app COMMAND... |" \
-            "shot FILE.png | stop | reset" >&2
+            "shot FILE.png | keys CHORD... | type TEXT | click X Y | stop | reset" >&2
         exit 2
         ;;
 esac
