@@ -1,0 +1,103 @@
+/*
+ * net_hook.h: the points on an IPv4 or IPv6 datagram's path where the parts
+ * that filter, track, translate and forward datagrams register hooks, as
+ * Linux's netfilter hooks are.
+ */
+#ifndef _NET_HOOK_H_
+#define _NET_HOOK_H_
+
+#include "../lib/kint.h"
+
+struct netns;
+
+/* The address families a hook is registered for. */
+#define NET_HOOK_IPV4     0
+#define NET_HOOK_IPV6     1
+#define NET_HOOK_FAMILIES 2
+
+/*
+ * The points, with Linux's NF_INET_ numbers. Where each runs now:
+ *
+ *   PRE_ROUTING: a datagram received whole and valid, from a card or off
+ *     the loopback backlog, before the test of whether it is this
+ *     machine's (`ip_rx`, `ip6_rx`).
+ *   LOCAL_IN: a datagram for this machine before its protocol has it: in
+ *     IPv4 a reassembled one whole (`ip_deliver`), in IPv6 each fragment,
+ *     before the walk of its headers (`ip6_input`).
+ *   FORWARD: a datagram for another machine that this one forwards; the
+ *     forwarding path, which has none yet, runs it.
+ *   LOCAL_OUT, then POST_ROUTING: a datagram this machine sends, once
+ *     routed and built whole in the send buffer, before it leaves
+ *     (`ip_tx_opts` on a card, `ip6_tx_opts` on a card or `lo`). A
+ *     datagram cut into fragments meets neither, and one IPv4 sends to
+ *     this machine meets them only as PRE_ROUTING and LOCAL_IN when it
+ *     comes off the loopback backlog.
+ */
+#define NET_HOOK_PRE_ROUTING  0
+#define NET_HOOK_LOCAL_IN     1
+#define NET_HOOK_FORWARD      2
+#define NET_HOOK_LOCAL_OUT    3
+#define NET_HOOK_POST_ROUTING 4
+#define NET_HOOK_POINTS       5
+
+/* A hook's verdict, Linux's NF_DROP, NF_ACCEPT and NF_STOLEN: the datagram
+ * is dropped, goes on, or was taken by the hook, which keeps what it needs
+ * of it. The path stops on any verdict but NET_ACCEPT. */
+#define NET_DROP   0
+#define NET_ACCEPT 1
+#define NET_STOLEN 2
+
+/*
+ * A datagram as the hooks see it. A hook that changes it writes a copy in a
+ * buffer of its own, which must stay as it is until the call that ran the
+ * hooks returns, and points `data` and `len` at the copy, a valid
+ * datagram with its checksums right; the path goes on with the copy.
+ */
+struct net_pkt {
+    const uint8_t *data;    /* the datagram, from its IP header */
+    uint32_t len;           /* its bytes */
+    uint32_t room;          /* the most bytes a changed datagram may have */
+    int in;                 /* the card it came by, 0 for a sent one or one
+                               off the loopback backlog */
+    int out;                /* the card it leaves by, 0 on the receive path */
+    uint32_t mark;          /* its packet mark: a sender's socket's
+                               (`ip_mark`), 0 on the receive path */
+    const struct netns *ns; /* its namespace (`ip_ns`), NULL for the first */
+};
+
+/* A hook: its verdict on `pkt` at `point`, NET_HOOK_PRE_ROUTING to
+ * NET_HOOK_POST_ROUTING. It runs under net_lock with interrupts off, and
+ * may not sleep. */
+typedef int (*net_hook_fn)(void *priv, struct net_pkt *pkt, int point);
+
+/* One registered hook, which its part owns and keeps for the life of the
+ * kernel. */
+struct net_hook_ops {
+    net_hook_fn fn;
+    void *priv;                /* given back to `fn` */
+    int family;                /* NET_HOOK_IPV4 or NET_HOOK_IPV6 */
+    int point;                 /* NET_HOOK_PRE_ROUTING to NET_HOOK_POST_ROUTING */
+    int priority;              /* the lower runs first, as Linux's NF_IP_PRI_ order the
+                                  tracking, translation and filtering of one point */
+    struct net_hook_ops *next; /* the list's link, which the registration
+                                  sets */
+};
+
+/**
+ * Add `ops` to the hooks of its family and point, after those of the same
+ * or a lower priority. A part's start calls this at boot (component.h),
+ * before any datagram moves, so the lists take no lock; a part that keeps
+ * rules for each namespace registers once and reads the namespace from
+ * each datagram. Returns 0, or -EINVAL for a NULL `ops` or `fn`, a family
+ * or point out of range, or an `ops` already registered.
+ */
+int net_hook_register(struct net_hook_ops *ops);
+
+/**
+ * Run the hooks of `family` and `point` on `pkt` in priority order, until
+ * one gives a verdict other than NET_ACCEPT. Returns that verdict, or
+ * NET_ACCEPT, at once when there are none. The caller holds net_lock.
+ */
+int net_hook_run(int family, int point, struct net_pkt *pkt);
+
+#endif

@@ -178,10 +178,14 @@ int ip_tx_from(uint32_t src, uint32_t dst_ip, uint8_t proto, const uint8_t *payl
  * the path MTU (`ip_path_mtu`), or the interface's under
  * IP_PMTUDISC_INTERFACE and OMIT, leaves in fragments, each a multiple of 8
  * bytes of the payload but the last, all with one identification and none
- * with DF, counted in FragOKs and FragCreates.
+ * with DF, counted in FragOKs and FragCreates. A whole datagram to a card
+ * meets the packet hooks of LOCAL_OUT and POST_ROUTING (net_hook.h) before
+ * it leaves.
  *
- * Returns 0 when the datagram left, went onto the loopback backlog, or waits
- * for ARP: a datagram send promises no delivery. Returns a negative errno
+ * Returns 0 when the datagram left, went onto the loopback backlog, waits
+ * for ARP, or a packet hook took it: a datagram send promises no delivery.
+ * Returns -EPERM when a packet hook dropped it, as Linux's ip_local_out
+ * does. Returns a negative errno
  * for what the caller must hear about: -EMSGSIZE for a payload past
  * IP_PAYLOAD_MAX, or past the MTU under IP_PMTUDISC_DO or PROBE, counted
  * in FragFails; -ENETUNREACH for a destination with no route, -ENOBUFS when

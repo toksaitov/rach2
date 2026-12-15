@@ -351,7 +351,46 @@ struct netdev {
      * themselves pass every multicast frame. */
     struct netdev_group6 *group6;
     int ngroup6, room_group6;
+
+    /* The kind of link that made the interface through RTM_NEWLINK, NULL
+     * for a card's, `lo` and a TUN or TAP device. */
+    const struct netdev_link_kind *link_kind;
 };
+
+/*
+ * A kind of link that `ip link add NAME type KIND` makes: a RTM_NEWLINK with
+ * NLM_F_CREATE whose IFLA_LINKINFO names the kind in IFLA_INFO_KIND, as
+ * Linux's rtnl_link_ops, "veth" and "bridge" among them. Both operations
+ * run in process context with the caller's privilege checked and net_lock
+ * not held.
+ */
+struct netdev_link_kind {
+    const char *kind; /* the IFLA_INFO_KIND string */
+    /* Make an interface of the kind, named by the `name_len` bytes at
+     * `name`, which the kind chooses when `name_len` is 0, from the
+     * `data_len` bytes of the request's IFLA_INFO_DATA at `data`, NULL when
+     * it has none; the interface's `link_kind` is set to this. Returns 0 or
+     * a negative errno. */
+    int (*newlink)(const char *name, uint32_t name_len, const uint8_t *data, uint32_t data_len);
+    /* Remove `nd`, an interface the kind made (RTM_DELLINK); 0 or a negative
+     * errno. NULL for a kind whose interfaces stay. */
+    int (*dellink)(struct netdev *nd);
+};
+
+/* The kinds of link that may be registered. */
+#define NETDEV_LINK_KINDS_MAX 8
+
+/**
+ * Add `kind`, which stays in use for the life of the kernel. A part's start
+ * calls this at boot (component.h), so the list takes no lock. Returns 0,
+ * -EINVAL for a NULL `kind`, name or `newlink`, -EEXIST for a name already
+ * registered, or -ENOSPC past NETDEV_LINK_KINDS_MAX.
+ */
+int netdev_register_link_kind(const struct netdev_link_kind *kind);
+
+/** The registered kind named by the `len` bytes at `name`, a trailing NUL
+ * among them or not, or NULL. */
+const struct netdev_link_kind *netdev_link_kind_find(const char *name, uint32_t len);
 
 /* What Linux gives its loopback interface: the hardware type of its
  * address, all zeros, and its MTU. */
@@ -490,6 +529,16 @@ struct netdev_rt {
 
 /** Select the route to dst. On success copy its gateway and source to row. */
 struct netdev *netdev_route_lookup(uint32_t dst, int ifindex, struct netdev_rt *row);
+
+/**
+ * Select the route to `dst` for a datagram that carries the packet mark
+ * `mark`, as Linux's lookup takes the flow's mark, which the rules of
+ * numbered tables match; the main table, the only one, serves every mark.
+ * The send path passes the socket's mark (`ip_mark`, ip.h), and
+ * `netdev_route_lookup` passes 0.
+ */
+struct netdev *netdev_route_lookup_mark(uint32_t dst, int ifindex, uint32_t mark,
+                                        struct netdev_rt *row);
 
 /* The lookups `netdev_route` made, and those that found no route, which
  * /proc/net/stat/rt_cache reports. */

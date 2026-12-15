@@ -8,6 +8,7 @@
 #include "route6.h"
 #include "../net.h"
 #include "../driver/netdev.h"
+#include "../ip/ip.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
 #include "../../timer.h"
@@ -172,13 +173,21 @@ int route6_preferred_source(const struct netdev *nd, const uint8_t *dst, uint8_t
     return 0;
 }
 
-struct netdev *route6_lookup(const uint8_t *dst, int ifindex, uint8_t *via)
+struct netdev *route6_lookup_mark(const uint8_t *dst, int ifindex, uint32_t mark, uint8_t *via)
 {
     struct route6_row best;
-    struct netdev *out = route6_resolve(dst, ifindex, &best);
+    struct netdev *out;
+
+    (void)mark; /* the main table serves every mark */
+    out = route6_resolve(dst, ifindex, &best);
     if (out)
         k_memcpy(via, ip6_is_unspecified(best.gw) ? dst : best.gw, IP6_ADDR_LEN);
     return out;
+}
+
+struct netdev *route6_lookup(const uint8_t *dst, int ifindex, uint8_t *via)
+{
+    return route6_lookup_mark(dst, ifindex, 0, via);
 }
 
 /** The table's route of `nd`, `dst`/`plen` (already masked) and `gw`, of
@@ -714,7 +723,7 @@ static struct netdev *route_find(const uint8_t *dst, int ifindex, uint8_t *via)
             nd = ifindex != 0 ? by_index(ifindex) : netdev_first();
         }
     } else {
-        nd = route6_lookup(dst, ifindex, via);
+        nd = route6_lookup_mark(dst, ifindex, ip_mark, via);
         if (nd) {
             return nd;
         }

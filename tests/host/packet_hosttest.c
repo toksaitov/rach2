@@ -4,6 +4,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c rach2/sys/arch/x86/pit.c
  * host-deps: tests/host/compat/kirq_none.c tests/host/compat/spinlock_host.c
+ * host-deps: rach2/sys/network/net_hook.c
  *
  * A machine on a real network is handed whatever arrives, and what arrives is
  * not always well formed: a header cut short by a bad cable, a length field
@@ -478,6 +479,14 @@ struct netdev *netdev_route_lookup(uint32_t dst, int ifindex, struct netdev_rt *
         r->src = nd->ip;
     }
     return nd;
+}
+
+/** The model's one table serves every packet mark. */
+struct netdev *netdev_route_lookup_mark(uint32_t dst, int ifindex, uint32_t mark,
+                                        struct netdev_rt *r)
+{
+    (void)mark;
+    return netdev_route_lookup(dst, ifindex, r);
 }
 
 /** The model has address-generated broadcasts only. */

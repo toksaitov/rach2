@@ -336,13 +336,21 @@ static struct netdev *route_lookup(uint32_t dst, int ifindex, struct netdev_rt *
     return out;
 }
 
-struct netdev *netdev_route_lookup(uint32_t dst, int ifindex, struct netdev_rt *best)
+struct netdev *netdev_route_lookup_mark(uint32_t dst, int ifindex, uint32_t mark,
+                                        struct netdev_rt *best)
 {
     uint32_t flags = net_lock();
-    struct netdev *nd = route_lookup(dst, ifindex, best);
+    struct netdev *nd;
 
+    (void)mark; /* the main table serves every mark */
+    nd = route_lookup(dst, ifindex, best);
     net_unlock(flags);
     return nd;
+}
+
+struct netdev *netdev_route_lookup(uint32_t dst, int ifindex, struct netdev_rt *best)
+{
+    return netdev_route_lookup_mark(dst, ifindex, 0, best);
 }
 
 /** Check whether a gateway can be reached under the caller's net_lock. */

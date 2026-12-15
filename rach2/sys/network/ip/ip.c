@@ -21,6 +21,7 @@
 #include "../socket/raw.h"
 #include "../ip6/ip6.h"
 #include "../net.h"
+#include "../net_hook.h"
 #include "../netconf.h"
 #include "../../proc/ns.h"
 #include "../../proc/process.h"
@@ -55,6 +56,30 @@ uint16_t ip_checksum(const uint8_t *buf, uint16_t len)
     }
 
     return (uint16_t)(~sum & 0xFFFF);
+}
+
+/**
+ * Run the packet hooks of `point` (net_hook.h) on the received datagram of
+ * `*len` bytes at `*data`, which a hook may replace with its own copy.
+ * Returns whether the datagram goes on.
+ */
+static int ip_hooks_rx(int point, const uint8_t **data, uint16_t *len)
+{
+    struct net_pkt pkt;
+
+    pkt.data = *data;
+    pkt.len = *len;
+    pkt.room = 0xFFFFu;
+    pkt.in = ip_rx_ifindex;
+    pkt.out = 0;
+    pkt.mark = 0;
+    pkt.ns = ip_ns;
+    if (net_hook_run(NET_HOOK_IPV4, point, &pkt) != NET_ACCEPT) {
+        return 0;
+    }
+    *data = pkt.data;
+    *len = (uint16_t)pkt.len;
+    return 1;
 }
 
 /**
@@ -110,6 +135,10 @@ void ip_rx(const uint8_t *data, uint16_t len, int from_loopback)
         net_mib.ip_in_hdr_errors++;
         return;
     }
+    if (!ip_hooks_rx(NET_HOOK_PRE_ROUTING, &data, &total_len)) {
+        return;
+    }
+    hdr_len = (uint16_t)((data[0] & 0x0F) * 4);
 
     dst_ip = read32be(data + 16);
     to_broadcast = netdev_is_broadcast(dst_ip);
@@ -143,10 +172,17 @@ void ip_rx(const uint8_t *data, uint16_t len, int from_loopback)
 
 void ip_deliver(const uint8_t *data, uint16_t total_len, int to_broadcast)
 {
-    uint16_t hdr_len = (uint16_t)((data[0] & 0x0F) * 4);
-    uint32_t src_ip = read32be(data + 12);
-    uint32_t dst_ip = read32be(data + 16);
-    uint8_t proto = data[9];
+    uint16_t hdr_len;
+    uint32_t src_ip, dst_ip;
+    uint8_t proto;
+
+    if (!ip_hooks_rx(NET_HOOK_LOCAL_IN, &data, &total_len)) {
+        return;
+    }
+    hdr_len = (uint16_t)((data[0] & 0x0F) * 4);
+    src_ip = read32be(data + 12);
+    dst_ip = read32be(data + 16);
+    proto = data[9];
 
     raw_rx(proto, data, total_len);
 
@@ -637,7 +673,8 @@ static int ip_may_cut(int pmtudisc)
  * Choose the card a datagram from `src` to `dst` leaves by, as `ip_tx_opts`
  * says, into `*out`, NULL for the loopback backlog, and its next hop into
  * `*hop`. An address of this machine's is reached through the loopback backlog
- * whatever card `ifindex` names, as on Linux. Returns 0, -EINVAL for a
+ * whatever card `ifindex` names, as on Linux. A unicast route is looked up
+ * with the sender's packet mark (`ip_mark`). Returns 0, -EINVAL for a
  * source in 127/8 and a destination that is not this machine's, or
  * -ENETUNREACH with no route. The caller holds net_lock.
  */
@@ -659,7 +696,7 @@ static int ip_tx_route(uint32_t *src, uint32_t dst, int ifindex, struct netdev *
                        : dst == 0xFFFFFFFFu ? netdev_source(*out, 0, NETDEV_SCOPE_LINK)
                                             : netdev_source(*out, dst, NETDEV_SCOPE_LINK);
         } else {
-            *out = netdev_route_lookup(dst, ifindex, &row);
+            *out = netdev_route_lookup_mark(dst, ifindex, ip_mark, &row);
             if (*out) {
                 *hop = row.gw ? row.gw : dst;
                 selected = row.src;
@@ -690,6 +727,43 @@ uint32_t ip_source(uint32_t dst)
     uint32_t src;
 
     return ip_source_on(dst, 0, &src) ? net_ip_addr : src;
+}
+
+/**
+ * Run the packet hooks of LOCAL_OUT, then of POST_ROUTING (net_hook.h), on
+ * the datagram of `*len` bytes in `ip_tx_buf` that leaves by `out`, whose
+ * MTU is `mtu`. A datagram a hook changed is copied back, at most `mtu`
+ * bytes, and `*len` set to its length. Returns NET_ACCEPT when it goes on,
+ * NET_STOLEN when a hook took it, or NET_DROP when a hook dropped it or
+ * gave it more bytes than its room.
+ */
+static int ip_hooks_tx(struct netdev *out, uint32_t *len, uint32_t mtu)
+{
+    struct net_pkt pkt;
+    int verdict;
+
+    pkt.data = ip_tx_buf;
+    pkt.len = *len;
+    pkt.room = mtu < ETH_MTU ? mtu : ETH_MTU;
+    pkt.in = 0;
+    pkt.out = out->index;
+    pkt.mark = ip_mark;
+    pkt.ns = ip_ns;
+    verdict = net_hook_run(NET_HOOK_IPV4, NET_HOOK_LOCAL_OUT, &pkt);
+    if (verdict == NET_ACCEPT) {
+        verdict = net_hook_run(NET_HOOK_IPV4, NET_HOOK_POST_ROUTING, &pkt);
+    }
+    if (verdict != NET_ACCEPT) {
+        return verdict;
+    }
+    if (pkt.data != ip_tx_buf) {
+        if (pkt.len > pkt.room) {
+            return NET_DROP;
+        }
+        k_memcpy(ip_tx_buf, pkt.data, pkt.len);
+    }
+    *len = pkt.len;
+    return NET_ACCEPT;
 }
 
 /**
@@ -768,6 +842,10 @@ int ip_tx_opts(uint32_t src, uint32_t dst_ip, uint8_t proto, const uint8_t *payl
         return loop_put(ip_tx_buf, payload, plen);
     }
     k_memcpy(ip_tx_buf + IP_HDR_SIZE, payload, plen);
+    r = ip_hooks_tx(out, &total_len, mtu);
+    if (r != NET_ACCEPT) {
+        return r == NET_DROP ? -EPERM : 0;
+    }
     return ip_emit(out, route_ip, dst_ip, (uint16_t)total_len, ip_may_cut(pmtudisc) ? mtu : 0);
 }
 

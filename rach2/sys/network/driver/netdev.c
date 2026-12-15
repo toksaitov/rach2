@@ -1006,3 +1006,43 @@ void netdev_sys_start(void)
         }
     }
 }
+
+/* The kinds of link registered (`netdev_register_link_kind`), written only
+ * at boot. */
+static const struct netdev_link_kind *link_kinds[NETDEV_LINK_KINDS_MAX];
+static int nlink_kinds;
+
+const struct netdev_link_kind *netdev_link_kind_find(const char *name, uint32_t len)
+{
+    int i;
+    uint32_t j;
+
+    while (len > 0 && name[len - 1] == '\0') {
+        len--;
+    }
+    for (i = 0; i < nlink_kinds; i++) {
+        const char *kind = link_kinds[i]->kind;
+
+        for (j = 0; j < len && kind[j] == name[j]; j++) {
+        }
+        if (j == len && kind[j] == '\0') {
+            return link_kinds[i];
+        }
+    }
+    return 0;
+}
+
+int netdev_register_link_kind(const struct netdev_link_kind *kind)
+{
+    if (!kind || !kind->kind || !kind->newlink) {
+        return -EINVAL;
+    }
+    if (netdev_link_kind_find(kind->kind, (uint32_t)k_strlen(kind->kind))) {
+        return -EEXIST;
+    }
+    if (nlink_kinds == NETDEV_LINK_KINDS_MAX) {
+        return -ENOSPC;
+    }
+    link_kinds[nlink_kinds++] = kind;
+    return 0;
+}

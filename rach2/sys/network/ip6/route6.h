@@ -57,6 +57,13 @@ int route6_at(int n, struct route6_row *out);
  */
 struct netdev *route6_lookup(const uint8_t *dst, int ifindex, uint8_t *via);
 
+/**
+ * `route6_lookup` for a datagram that carries the packet mark `mark`, which
+ * the rules of numbered tables match, as `netdev_route_lookup_mark` says;
+ * `route6_lookup` passes 0. Call with interrupts off.
+ */
+struct netdev *route6_lookup_mark(const uint8_t *dst, int ifindex, uint32_t mark, uint8_t *via);
+
 /** Apply the new address's prefix and peer routes under net_lock.
  * old is the current address record for a replacement, NULL for creation. */
 void route6_address_update(struct netdev *nd, const struct netdev_addr6 *old,
