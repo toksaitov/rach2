@@ -9,6 +9,7 @@
  * host-deps: tests/host/compat/spinlock_host.c
  * host-deps: rach2/sys/lib/rcu.c
  * host-deps: tests/host/compat/host_threads.c
+ * host-deps: rach2/sys/proc/proc_hooks.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  * host-cflags: -pthread
  *

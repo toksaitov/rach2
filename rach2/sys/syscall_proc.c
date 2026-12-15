@@ -34,6 +34,7 @@
 #include "proc/uimage.h"
 #include "proc/sigframe.h"
 #include "proc/pidfd.h"
+#include "proc/proc_hooks.h"
 #include "proc/rseq.h"
 #include "proc/smp.h"
 #include "lib/krandom.h"
@@ -2272,7 +2273,8 @@ static void exec_files(struct exec_state *s)
  * as a new process gets it, in place of the old image's TLS one. The general
  * registers are cleared, since the System V entry has argc on the stack, a
  * register that holds an atexit hook or zero, and a frame pointer of 0 marking
- * the outermost frame (`arch_exec_frame`).
+ * the outermost frame (`arch_exec_frame`). Last, it tells the parts that
+ * follow processes in groups (proc_hooks.h).
  */
 static void exec_commit(isr_params_t *params, struct exec_state *s)
 {
@@ -2343,6 +2345,7 @@ static void exec_commit(isr_params_t *params, struct exec_state *s)
     arch_tls_set(0);
     fpu_init_area(current_proc->fpu);
     fpu_restore(current_proc->fpu);
+    proc_hook_exec(current_proc);
 }
 
 /**
@@ -3240,6 +3243,9 @@ fail:
  * end an interrupt began meanwhile is sent SIGKILL as it starts (`fork_start`).
  * A new process also takes the signals sent to several processes during
  * its build (`fork_delay_begin`, `fork_start`).
+ * The parts that follow processes in groups (proc_hooks.h) may refuse the
+ * built child before that test, as Linux's copy_process calls
+ * cgroup_can_fork, and are told of it before it joins the scheduler.
  * A failure gives back everything built for the child so far.
  */
 static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
@@ -3277,14 +3283,18 @@ static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
             goto fail_built;
         }
     }
+    rc = proc_hook_can_fork(parent, child, req->flags);
+    if (rc != 0) {
+        goto fail_pidfd;
+    }
     if (((parent->sig_pending | parent->tg->pending) & KSIG_BIT(SIGKILL)) || parent->tg->exiting ||
         parent->tg->exec_task) {
         rc = -EINTR;
-        goto fail_pidfd;
+        goto fail_hooks;
     }
     rc = ns_fork_commit(child);
     if (rc != 0) {
-        goto fail_pidfd;
+        goto fail_hooks;
     }
     if (pf) {
         pidfd_install(pf, pidfd, 0);
@@ -3305,6 +3315,7 @@ static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
     child->affinity = parent->affinity;
     child->bkl_depth = 1;
     child->bkl_frames = 1u;
+    proc_hook_fork(parent, child, req->flags);
     sched_fork(child, parent);
     fork_start(child, parent, &pending);
     if (event) {
@@ -3316,6 +3327,8 @@ static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
     }
     return (int32_t)pid;
 
+fail_hooks:
+    proc_hook_cancel_fork(parent, child, req->flags);
 fail_pidfd:
     if (pf) {
         fd_free(parent->fds, pidfd);

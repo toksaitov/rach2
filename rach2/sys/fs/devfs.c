@@ -2702,6 +2702,36 @@ static int32_t devfs_open_state(const struct devfs_entry *dev, fd_entry_t *e, in
     return 0;
 }
 
+/* The device policy (`devfs_set_policy`), or NULL for none. */
+static devfs_policy_fn devfs_policy;
+
+int devfs_set_policy(devfs_policy_fn fn)
+{
+    if (devfs_policy) {
+        return -EBUSY;
+    }
+    devfs_policy = fn;
+    return 0;
+}
+
+int devfs_check(int block, uint32_t major, uint32_t minor, unsigned access)
+{
+    return devfs_policy ? devfs_policy(block, major, minor, access) : 0;
+}
+
+/** Ask the device policy about an open of `dev` with the open flags
+ * `flags`: read for O_RDONLY, write for O_WRONLY, and both for O_RDWR and
+ * the access mode 3, as Linux's ACC_MODE asks (include/linux/fs.h). */
+static int devfs_open_check(const struct devfs_entry *dev, int flags)
+{
+    static const unsigned acc_mode[4] = {DEVFS_ACC_READ, DEVFS_ACC_WRITE,
+                                         DEVFS_ACC_READ | DEVFS_ACC_WRITE,
+                                         DEVFS_ACC_READ | DEVFS_ACC_WRITE};
+
+    return devfs_check(devfs_type_bits(dev) == 0060000u, dev->major, dev->minor,
+                       acc_mode[flags & 3]);
+}
+
 /**
  * /dev/tty follows POSIX: the console when the caller is in the console's
  * session, else the pty slave that has the caller's session, a slave
@@ -2712,7 +2742,7 @@ static int32_t devfs_open_state(const struct devfs_entry *dev, fd_entry_t *e, in
  * shell over a pty opens /dev/tty to set its foreground process group, and
  * given the console instead it would never see itself in the foreground and
  * would stop on SIGTTIN. O_CREAT|O_EXCL is refused before a descriptor or a
- * pty pair is made.
+ * pty pair is made, and so is what the device policy refuses.
  *
  * The entry is found by name before the descriptor is reserved, which may
  * sleep, and an open that consumes a walk's classification checks the
@@ -2724,7 +2754,7 @@ int devfs_open(const char *name, int flags)
 {
     const struct devfs_entry *dev;
     fd_entry_t *e;
-    int fd;
+    int fd, refused;
 
     dev = devfs_find(name);
     if (!dev) {
@@ -2735,6 +2765,10 @@ int devfs_open(const char *name, int flags)
     }
     if (flags & DEVFS_O_DIRECTORY) {
         return -ENOTDIR;
+    }
+    refused = devfs_open_check(dev, flags);
+    if (refused != 0) {
+        return refused;
     }
     if (name_eq(name, "ptmx")) {
         return pty_open_master(flags);

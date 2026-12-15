@@ -29,6 +29,35 @@ struct file_ops;
  */
 #define DEVFS_FSID 5u
 
+/* The access a device policy is asked about, Linux's DEVCG_ACC_ bits. */
+#define DEVFS_ACC_MKNOD 1u
+#define DEVFS_ACC_READ  2u
+#define DEVFS_ACC_WRITE 4u
+
+/*
+ * A device policy, such as the cgroup rules Docker sets for a container:
+ * whether the calling process may have `access`, DEVFS_ACC_ bits, to the
+ * device `major`:`minor`, a block device when `block` is nonzero and a
+ * character device otherwise. Returns 0, or -EPERM to refuse. It runs in
+ * the caller's context with the big lock held, and may not sleep.
+ */
+typedef int (*devfs_policy_fn)(int block, uint32_t major, uint32_t minor, unsigned access);
+
+/**
+ * Make `fn` the device policy that every open of a device and every mknod
+ * of one asks first, as Linux's device cgroup is asked from
+ * inode_permission and vfs_mknod. There is one policy; a part's start sets
+ * it at boot (component.h). Returns 0, or -EBUSY when one is set already.
+ */
+int devfs_set_policy(devfs_policy_fn fn);
+
+/**
+ * Ask the device policy whether the caller may have `access` to the
+ * device `major`:`minor`, as `devfs_policy_fn` says. Returns 0 when it
+ * may or no policy is set, else the policy's error.
+ */
+int devfs_check(int block, uint32_t major, uint32_t minor, unsigned access);
+
 /**
  * Open the device `name` of /dev with the Linux open flags `flags` and
  * return the new descriptor; the caller has checked the device's mode. Most
@@ -41,7 +70,8 @@ struct file_ops;
  * disk, one of the two boot windows or in the recovery build a partition,
  * takes the disk's writer reservation, which the last close gives back.
  * Returns -ENOENT for no such device present, -EEXIST under O_CREAT|O_EXCL,
- * -ENOTDIR under O_DIRECTORY, -ENXIO for "tty" with no controlling
+ * -ENOTDIR under O_DIRECTORY, the device policy's refusal (`devfs_check`)
+ * for the access the flags ask, -ENXIO for "tty" with no controlling
  * terminal, -EBUSY for a second open of "grubcore" and for a write-capable
  * open of a raw window while another writer has the reservation or a
  * mounted volume claims its range, or the error of the descriptor's

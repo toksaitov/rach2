@@ -17,7 +17,7 @@
  *   * /proc/sys files, `sysctl_register`, and files of each /proc/<pid>,
  *     `proc_file_register` (fs/synthfs.h);
  *   * the hooks of fork, exec, exit and the charges of time and memory
- *     (proc/cgroup_hooks.h), and the device hook (fs/devfs.h);
+ *     (proc/proc_hooks.h), and the device hook (fs/devfs.h);
  *   * packet hooks and forwarding (network/net_hook.h), netlink protocols
  *     (network/socket/netlink.h) and kinds of link (network/driver/netdev.h).
  *

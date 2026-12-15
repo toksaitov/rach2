@@ -7,6 +7,7 @@
 #include "fair.h"
 #include "process.h"
 #include "sched.h"
+#include "proc_hooks.h"
 #include "../lib/kstring.h"
 #include "../timer.h"
 
@@ -797,7 +798,9 @@ static int do_preempt_short(struct cfs_rq *cfs_rq, struct sched_entity *pse,
 }
 
 /** Charge the queue's current entity its run time, weighted, and give it a
- * new deadline when it reaches its own. */
+ * new deadline when it reaches its own. A thread's run time is charged to
+ * the parts that follow processes in groups too (`proc_hook_charge_time`),
+ * as Linux's update_curr_task calls cgroup_account_cputime. */
 static void update_curr(struct cfs_rq *cfs_rq)
 {
     struct sched_entity *curr = cfs_rq->curr;
@@ -816,6 +819,7 @@ static void update_curr(struct cfs_rq *cfs_rq)
     resched = update_deadline(cfs_rq, curr);
     if (entity_is_task(curr)) {
         rq->charged_ns += (uint64_t)delta_exec;
+        proc_hook_charge_time(fair_task_of(curr), (uint64_t)delta_exec);
     }
     if (cfs_rq->nr_running == 1) {
         return;
