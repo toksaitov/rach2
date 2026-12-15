@@ -1206,6 +1206,13 @@ int synth_net_slot(int origin)
     return -1;
 }
 
+/** No part registers a file of /proc/PID here. */
+const struct proc_file_def *synth_proc_def(int kind)
+{
+    (void)kind;
+    return NULL;
+}
+
 /** The paths of the fixed /sys directories the DRM rows add below, as
  * synthfs.c gives them, and the empty string for any other. */
 void synth_sys_path(int node, int key, char *out, int cap)
