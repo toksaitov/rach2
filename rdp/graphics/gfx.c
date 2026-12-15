@@ -7,6 +7,7 @@
 
 #define _GNU_SOURCE
 #include <errno.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <netinet/in.h>
@@ -31,6 +32,8 @@
 #define RATE_START    6000000u
 #define RATE_MIN      500000u
 #define RATE_MAX      24000000u
+/* How long, in ns, the link's best round trip stands before a new one replaces it. */
+#define LINK_AGE_NS   10000000000ULL
 /* How long a client that never acknowledged waits for its next frame. */
 #define ACK_STALL_NS  2000000000ULL
 /* The bytes the client may leave unread in the socket before frames wait. */
@@ -80,12 +83,40 @@ static void apply_rate(struct graphics *g)
         g->hw->ops->set_rate(g->hw, g->bitrate, CONN_MAX_FPS);
 }
 
+/** TCP's count of segments sent again, which grows with loss. */
+static uint32_t retransmits(void)
+{
+    struct tcp_info ti;
+    socklen_t len = sizeof(ti);
+
+    if (getsockopt(CLIENT_FD, IPPROTO_TCP, TCP_INFO, &ti, &len) < 0 ||
+        len < offsetof(struct tcp_info, tcpi_total_retrans) + sizeof(ti.tcpi_total_retrans))
+        return 0;
+    return ti.tcpi_total_retrans;
+}
+
+/**
+ * Take a frame's time from its sending to its acknowledgement. Only a frame
+ * that went out `alone`, with no other in flight, shows the link's best: one
+ * sent behind others shows their queue too.
+ */
+static void measure(struct graphics *g, uint64_t rtt, int alone, uint64_t now)
+{
+    g->rtt_ns = g->rtt_ns ? (7 * g->rtt_ns + rtt) / 8 : rtt;
+    /* The best ages out, so that a link that became slower is seen. */
+    if (alone && (!g->rtt_min_ns || rtt < g->rtt_min_ns || now - g->rtt_min_at > LINK_AGE_NS)) {
+        g->rtt_min_ns = rtt;
+        g->rtt_min_at = now;
+    }
+}
+
 /**
  * Adapt to the link after an acknowledgement: fewer frames in flight and a
- * lower rate when frames take longer than the link's own delay or the
- * client queues them, more when they come back quickly.
+ * lower rate when frames come back later than the link's best by more than
+ * its own delay, when the client queues them or TCP sends again; more of
+ * both, slowly, while frames come back at the link's best.
  */
-static void adapt(struct conn *c, uint64_t rtt, uint32_t queue_depth, int lost)
+static void adapt(struct conn *c, uint32_t queue_depth, int lost)
 {
     struct graphics *g = &c->graphics;
     static uint64_t last_change;
@@ -93,37 +124,21 @@ static void adapt(struct conn *c, uint64_t rtt, uint32_t queue_depth, int lost)
     uint32_t max = scaled_rate(RATE_MAX, g->width, g->height);
     uint32_t min = scaled_rate(RATE_MIN, g->width, g->height);
 
-    if (rtt) {
-        if (!g->rtt_min_ns || rtt < g->rtt_min_ns)
-            g->rtt_min_ns = rtt;
-        g->rtt_ns = g->rtt_ns ? (7 * g->rtt_ns + rtt) / 8 : rtt;
-    }
-    if (now - last_change < 500000000ULL)
+    if (!g->rtt_min_ns || now - last_change < 500000000ULL)
         return;
     if (lost || queue_depth > 2 || g->rtt_ns > 2 * g->rtt_min_ns + 80000000ULL) {
         if (g->in_flight_max > CONN_MIN_IN_FLIGHT)
             g->in_flight_max--;
         g->bitrate = g->bitrate * 3 / 4 < min ? min : g->bitrate * 3 / 4;
-        apply_rate(g);
-        last_change = now;
     } else if (g->rtt_ns < g->rtt_min_ns + 30000000ULL && now - last_change > 2000000000ULL) {
         if (g->in_flight_max < CONN_MAX_IN_FLIGHT)
             g->in_flight_max++;
         g->bitrate = g->bitrate + g->bitrate / 16 > max ? max : g->bitrate + g->bitrate / 16;
-        apply_rate(g);
-        last_change = now;
+    } else {
+        return;
     }
-}
-
-/** TCP's count of segments sent again, which grows with loss. */
-static uint32_t retransmits(void)
-{
-    struct tcp_info ti;
-    socklen_t len = sizeof(ti);
-
-    if (getsockopt(CLIENT_FD, IPPROTO_TCP, TCP_INFO, &ti, &len) < 0)
-        return 0;
-    return ti.tcpi_total_retrans;
+    apply_rate(g);
+    last_change = now;
 }
 
 /** The client acknowledged a frame. */
@@ -132,8 +147,8 @@ static UINT on_frame_ack(RdpgfxServerContext *ctx, const RDPGFX_FRAME_ACKNOWLEDG
     struct conn *c = ctx->custom;
     struct graphics *g = &c->graphics;
     static uint32_t last_retrans;
+    uint64_t now = conn_now_ns();
     uint32_t retrans = retransmits();
-    uint64_t now = conn_now_ns(), rtt = 0;
 
     if (pdu->queueDepth == SUSPEND_FRAME_ACKNOWLEDGEMENT) {
         g->acks_suspended = 1;
@@ -141,13 +156,15 @@ static UINT on_frame_ack(RdpgfxServerContext *ctx, const RDPGFX_FRAME_ACKNOWLEDG
     }
     g->acks_suspended = 0;
     if ((int32_t)(pdu->frameId - g->acked_id) > 0 && (int32_t)(g->frame_id - pdu->frameId) >= 0) {
+        uint32_t i = pdu->frameId % 64;
+
         if (g->frame_id - pdu->frameId < 64)
-            rtt = now - g->sent_ns[pdu->frameId % 64];
+            measure(g, now - g->sent_ns[i], g->sent_alone[i], now);
         g->acked_id = pdu->frameId;
     }
     g->ever_acked = 1;
     g->last_ack_ns = now;
-    adapt(c, rtt, pdu->queueDepth, retrans != last_retrans);
+    adapt(c, pdu->queueDepth, retrans != last_retrans);
     last_retrans = retrans;
     return CHANNEL_RC_OK;
 }
@@ -242,7 +259,7 @@ int video_init(struct conn *c)
     if (!g->planar)
         return -1;
     g->in_flight_max = 2;
-    g->bitrate = RATE_START;
+    g->bitrate = 0; /* chosen by the first surface's size */
     g->surface_id = 1;
     return 0;
 }
@@ -338,7 +355,7 @@ uint64_t video_wait_ns(struct conn *c)
     return 1000000000ULL;
 }
 
-/** Log what the graphics did since the last time. */
+/** Log the connection's graphics so far: frames, bytes, delay and rate. */
 void video_stats(struct conn *c)
 {
     struct graphics *g = &c->graphics;
@@ -392,6 +409,16 @@ static int gfx_reset(struct conn *c, uint32_t w, uint32_t h)
     if (ctx->MapSurfaceToOutput(ctx, &map) != CHANNEL_RC_OK)
         return -1;
     g->surface = 1;
+    /* The link stays as it was: the rate learned on it carries over to the
+     * new size, in proportion to the area. */
+    if (g->bitrate && g->width && g->height) {
+        uint64_t r = (uint64_t)g->bitrate * w * h / ((uint64_t)g->width * g->height);
+        uint32_t min = scaled_rate(RATE_MIN, w, h), max = scaled_rate(RATE_MAX, w, h);
+
+        g->bitrate = r < min ? min : r > max ? max : (uint32_t)r;
+    } else {
+        g->bitrate = scaled_rate(RATE_START, w, h);
+    }
     g->width = w;
     g->height = h;
     (void)!freerdp_settings_set_uint32(c->ctx.settings, FreeRDP_DesktopWidth, w);
@@ -406,7 +433,7 @@ static int gfx_reset(struct conn *c, uint32_t w, uint32_t h)
     }
     g->hw_failed = 0;
     g->keyframe = 1;
-    g->bitrate = scaled_rate(RATE_START, w, h);
+    apply_rate(g);
     return 0;
 }
 
@@ -712,6 +739,7 @@ static int gfx_send(struct conn *c, const struct rdp_frame *f, int full)
         err = -EIO;
         goto out;
     }
+    g->sent_alone[(g->frame_id + 1) % 64] = g->frame_id == g->acked_id && !g->acks_suspended;
     g->frame_id++;
     g->sent_ns[g->frame_id % 64] = conn_now_ns();
     g->last_sent_ns = g->sent_ns[g->frame_id % 64];

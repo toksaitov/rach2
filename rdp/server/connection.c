@@ -1035,6 +1035,8 @@ int main(void)
         conn_send_session(c, RDP_MSG_BYE, &b, sizeof(b));
     }
     say_goodbye(c);
+    if (c->graphics.frames_sent)
+        video_stats(c);
     conn_log(c, "the connection ends");
     rc = 0;
 out:
