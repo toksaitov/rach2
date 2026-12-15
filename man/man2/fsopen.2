@@ -1,0 +1,87 @@
+.Dd December 16, 2026
+.Dt FSOPEN 2
+.Os
+.Sh NAME
+.Nm fsopen
+.Nd open a context to make a file system in
+.Sh SYNOPSIS
+.In sys/syscall.h
+.Ft int
+.Fn syscall SYS_fsopen "const char *type" "unsigned int flags"
+.Sh DESCRIPTION
+.Nm
+returns a descriptor of a context for a new file system of the type
+.Fa type ,
+a name
+.Xr mount 2
+takes.
+The context makes nothing by itself:
+.Xr fsconfig 2
+gives it the source and the options and has it make the file system, and
+.Xr fsmount 2
+gives a mount of it, which
+.Xr move_mount 2
+puts at its place.
+.Fa flags
+is 0 or 1,
+.Dv FSOPEN_CLOEXEC ,
+which makes the descriptor close at an
+.Xr execve 2 .
+.Pp
+A
+.Xr read 2
+of the descriptor takes the message the last refused option left, one line
+such as
+.Dl e tmpfs: Unknown parameter 'nosuch'
+whole; a newer message replaces one not yet read.
+The last close of the descriptor frees the context, and a file system that
+no mount shows goes with it.
+.Sh RETURN VALUES
+A descriptor, or \-1 with
+.Va errno
+set.
+.Sh EXAMPLES
+A tmpfs of 1 MiB, written before any path reaches it and then put at
+.Pa /run/store :
+.Bd -literal -offset indent
+fs = syscall(SYS_fsopen, "tmpfs", FSOPEN_CLOEXEC);
+syscall(SYS_fsconfig, fs, FSCONFIG_SET_STRING, "size", "1M", 0);
+syscall(SYS_fsconfig, fs, FSCONFIG_CMD_CREATE, NULL, NULL, 0);
+mnt = syscall(SYS_fsmount, fs, FSMOUNT_CLOEXEC, MOUNT_ATTR_NODEV);
+fd = openat(mnt, "key", O_WRONLY | O_CREAT, 0400);
+\&...
+syscall(SYS_fsconfig, fs, FSCONFIG_SET_FLAG, "ro", NULL, 0);
+syscall(SYS_fsconfig, fs, FSCONFIG_CMD_RECONFIGURE, NULL, NULL, 0);
+syscall(SYS_move_mount, mnt, "", AT_FDCWD, "/run/store",
+    MOVE_MOUNT_F_EMPTY_PATH);
+.Ed
+.Sh ERRORS
+.Bl -tag -width Er
+.It Bq Er EFAULT
+.Fa type
+cannot be read.
+.It Bq Er EINVAL
+.Fa flags
+has another bit.
+.It Bq Er EMFILE
+The process has no descriptor left.
+.It Bq Er ENODEV
+There is no such type.
+.It Bq Er ENOMEM
+The kernel has no memory for the context.
+.It Bq Er EPERM
+The caller is not privileged over its mount namespace.
+.El
+.Pp
+A read of the descriptor fails with
+.Er ENODATA
+when there is no message and with
+.Er EMSGSIZE
+when the message does not fit.
+.Sh SEE ALSO
+.Xr fsconfig 2 ,
+.Xr fsmount 2 ,
+.Xr fspick 2 ,
+.Xr mount 2 ,
+.Xr move_mount 2 ,
+.Xr tmpfs 5

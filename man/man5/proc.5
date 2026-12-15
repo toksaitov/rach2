@@ -880,9 +880,10 @@ the mount's own
 .Ql nodev ,
 .Ql noexec ,
 .Ql noatime ,
-.Ql nodiratime
+.Ql nodiratime ,
+.Ql relatime
 and
-.Ql relatime ;
+.Ql nosymfollow ;
 and last the file system's other options, such as
 .Ql window
 for a KRFFS root read through the page-cache window.
@@ -2787,7 +2788,7 @@ otherwise
 then its flags from
 .Ql nosuid
 to
-.Ql relatime .
+.Ql nosymfollow .
 .Ar PROPAGATION
 is nothing for a private mount, and otherwise one or more of
 .Ql shared: Ns Ar N ,

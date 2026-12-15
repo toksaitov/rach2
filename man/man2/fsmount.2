@@ -1,0 +1,84 @@
+.Dd December 16, 2026
+.Dt FSMOUNT 2
+.Os
+.Sh NAME
+.Nm fsmount
+.Nd get a mount of a file system that a context has made
+.Sh SYNOPSIS
+.In sys/syscall.h
+.Ft int
+.Fn syscall SYS_fsmount "int fd" "unsigned int flags" "unsigned int attrs"
+.Sh DESCRIPTION
+.Nm
+makes a mount of the file system that the context
+.Fa fd
+of
+.Xr fsopen 2
+made, and returns an
+.Dv O_PATH
+descriptor of its root.
+The mount has no place: no path reaches it and no process's
+.Pa /proc/PID/mountinfo
+shows it, but names relative to the descriptor do, and files can be made
+and read there.
+.Xr move_mount 2
+puts it at its place.
+A mount that has none when the last copy of the descriptor closes is
+unmounted.
+.Pp
+.Fa flags
+is 0 or 1,
+.Dv FSMOUNT_CLOEXEC .
+.Fa attrs
+has the flags of the mount:
+.Dv MOUNT_ATTR_RDONLY Pq 0x1 ,
+.Dv MOUNT_ATTR_NOSUID Pq 0x2 ,
+.Dv MOUNT_ATTR_NODEV Pq 0x4 ,
+.Dv MOUNT_ATTR_NOEXEC Pq 0x8 ,
+.Dv MOUNT_ATTR_NODIRATIME Pq 0x80 ,
+.Dv MOUNT_ATTR_NOSYMFOLLOW Pq 0x200000 ,
+and one of
+.Dv MOUNT_ATTR_RELATIME Pq 0 ,
+.Dv MOUNT_ATTR_NOATIME Pq 0x10
+and
+.Dv MOUNT_ATTR_STRICTATIME Pq 0x20 .
+They mean what the
+.Dv MS_
+flags of the same names do in
+.Xr mount 2 .
+.Pp
+One context gives one mount; from then on
+.Xr fsconfig 2
+changes the file system through it.
+.Sh RETURN VALUES
+A descriptor, or \-1 with
+.Va errno
+set.
+.Sh ERRORS
+.Bl -tag -width Er
+.It Bq Er EBADF
+.Fa fd
+is not open.
+.It Bq Er EBUSY
+The context has given its mount, or its file system was changed last or
+could not be.
+.It Bq Er EINVAL
+.Fa fd
+is no context or its file system is not made, or
+.Fa flags
+or
+.Fa attrs
+has a bit not listed here.
+.It Bq Er EMFILE
+The process has no descriptor left.
+.It Bq Er ENOMEM
+The kernel has no memory for the mount.
+.It Bq Er EPERM
+The caller is not privileged over its mount namespace.
+.El
+.Sh SEE ALSO
+.Xr fsconfig 2 ,
+.Xr fsopen 2 ,
+.Xr mount 2 ,
+.Xr mount_setattr 2 ,
+.Xr move_mount 2

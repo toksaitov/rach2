@@ -1,0 +1,71 @@
+.Dd December 16, 2026
+.Dt FSPICK 2
+.Os
+.Sh NAME
+.Nm fspick
+.Nd open a context to change a mounted file system in
+.Sh SYNOPSIS
+.In sys/syscall.h
+.Ft int
+.Fn syscall SYS_fspick "int dirfd" "const char *path" "unsigned int flags"
+.Sh DESCRIPTION
+.Nm
+returns a descriptor of a context for the file system whose mount has its
+root at
+.Fa path ,
+a name relative to
+.Fa dirfd
+as
+.Xr openat 2
+takes one.
+.Xr fsconfig 2
+gives the context options and, with
+.Dv FSCONFIG_CMD_RECONFIGURE ,
+changes the file system to them, as
+.Xr mount 2
+with
+.Dv MS_REMOUNT
+does, through every mount that shows it.
+The flags of the mount itself are for
+.Xr mount_setattr 2 .
+The context does not keep the file system from being unmounted from its
+places, but the file system lives until the context is closed.
+.Pp
+.Fa flags
+has
+.Dv FSPICK_CLOEXEC Pq 1 ;
+.Dv FSPICK_SYMLINK_NOFOLLOW Pq 2 ,
+which does not follow a symbolic link at the end of
+.Fa path ;
+.Dv FSPICK_NO_AUTOMOUNT Pq 4 ,
+which has no effect; and
+.Dv FSPICK_EMPTY_PATH Pq 8 ,
+with which an empty
+.Fa path
+names what
+.Fa dirfd
+is open on.
+.Sh RETURN VALUES
+A descriptor, or \-1 with
+.Va errno
+set.
+.Sh ERRORS
+.Bl -tag -width Er
+.It Bq Er EINVAL
+.Fa flags
+has another bit, or the place is no mount's root or not in the caller's
+mount namespace.
+.It Bq Er EPERM
+The caller is not privileged over its mount namespace.
+The change itself needs effective user ID 0.
+.El
+.Pp
+The errors of the walk to
+.Fa path
+are those of
+.Xr openat 2 .
+.Sh SEE ALSO
+.Xr fsconfig 2 ,
+.Xr fsopen 2 ,
+.Xr mount 2 ,
+.Xr mount_setattr 2

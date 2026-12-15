@@ -1,4 +1,4 @@
-.Dd November 19, 2026
+.Dd December 16, 2026
 .Dt MOUNT 2
 .Os
 .Sh NAME
@@ -85,6 +85,13 @@ repairs.
 and
 .Dv MS_SILENT
 are recorded in the mount table.
+On a mount with
+.Dv MS_NOSYMFOLLOW
+no symbolic link is followed,
+.Er ELOOP ,
+and
+.Xr readlink 2
+still reads one.
 .Dv MS_STRICTATIME
 takes
 .Dv MS_NOATIME
@@ -294,7 +301,11 @@ or
 and is recorded as given; nothing is claimed.
 Its root has mode 1777, or the octal mode an option
 .Ql mode=
-gives.
+gives, and belongs to the caller, or to the user and the group the options
+.Ql uid=
+and
+.Ql gid=
+give.
 Its files hold at most the pages the option
 .Ql size=
 allows: bytes, with
@@ -849,10 +860,14 @@ feature the driver does not write.
 There is no current process.
 .El
 .Sh SEE ALSO
+.Xr fsopen 2 ,
 .Xr memfd_create 2 ,
 .Xr mkdir 2 ,
+.Xr mount_setattr 2 ,
+.Xr move_mount 2 ,
 .Xr mq_open 2 ,
 .Xr open 2 ,
+.Xr open_tree 2 ,
 .Xr pivot_root 2 ,
 .Xr loop 4 ,
 .Xr cgroup2 5 ,
