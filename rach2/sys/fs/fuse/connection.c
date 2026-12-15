@@ -38,6 +38,7 @@ struct fuse_conn {
     uint32_t max_write;
     int init_retried;
     uint32_t count;
+    uint32_t limit, congestion;
     uint64_t unique;
     struct userns *userns;
     struct pidns *pidns;
@@ -182,6 +183,9 @@ struct fuse_conn *fuse_conn_new(void (*kick)(void *), void *argument)
 
     if (fc) {
         fc->refs = 1;
+        fc->limit = FUSE_REQUEST_LIMIT;
+        fc->congestion = 3 * FUSE_REQUEST_LIMIT / 4;
+        fc->userns = &init_userns;
         fc->tail = &fc->first;
         fc->kick = kick;
         fc->argument = argument;
@@ -365,6 +369,15 @@ static void init_reply(struct fuse_conn *fc, const void *body, uint32_t len, int
     if (fc->minor >= 9 && (out.flags & FUSE_BIG_WRITES) && out.max_write >= 4096u) {
         fc->max_write = out.max_write < FUSE_IO_MAX ? out.max_write : FUSE_IO_MAX;
     }
+    if (out.max_background && out.max_background < fc->limit) {
+        fc->limit = out.max_background;
+    }
+    if (out.congestion_threshold && out.congestion_threshold < fc->congestion) {
+        fc->congestion = out.congestion_threshold;
+    }
+    if (fc->congestion > fc->limit) {
+        fc->congestion = fc->limit;
+    }
     fc->state = FUSE_READY;
     wq_wake_all(&fc->clients);
 }
@@ -467,7 +480,7 @@ static int request_room(void *argument)
 {
     const struct fuse_conn *fc = argument;
 
-    return fc->state == FUSE_DEAD || fc->count < FUSE_REQUEST_LIMIT;
+    return fc->state == FUSE_DEAD || fc->count < fc->limit;
 }
 
 /** Whether the request has a result. */
@@ -511,6 +524,10 @@ int fuse_call(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fus
     if (rc != 0) {
         return rc;
     }
+    if (args->min > args->max || args->max > FUSE_MESSAGE_MAX - sizeof(struct fuse_out) ||
+        (args->max && !args->out)) {
+        return -EINVAL;
+    }
     rc = wq_wait_event_as(&fc->clients, request_room, fc, "fuse_wait_room");
     if (rc || fc->error) {
         return rc ? rc : fc->error;
@@ -553,5 +570,88 @@ int fuse_send(struct fuse_conn *fc, uint32_t op, uint64_t node, const void *in, 
     }
     r->noreply = 1;
     kick_transport(fc);
+    return 0;
+}
+
+#define FUSE_FORGET_BATCH 16u
+
+struct fuse_forget_body {
+    uint32_t count, padding;
+    struct {
+        uint64_t node, count;
+    } items[FUSE_FORGET_BATCH];
+};
+
+/** Find the latest queued batch that can take one more forget. */
+static struct fuse_request *queued_forget(const struct fuse_conn *fc)
+{
+    struct fuse_request *r, *batch = NULL;
+
+    for (r = fc->first; r; r = r->next) {
+        if (r->state == FUSE_QUEUED && r->in.opcode == FUSE_BATCH_FORGET &&
+            r->in.len < sizeof(r->in) + sizeof(struct fuse_forget_body)) {
+            batch = r;
+        }
+    }
+    return batch;
+}
+
+int fuse_forget(struct fuse_conn *fc, uint64_t node, uint64_t count)
+{
+    struct fuse_forget_body *body;
+    struct fuse_args args = {0};
+    struct fuse_request *r;
+    uint32_t i;
+
+    if (fc->state != FUSE_READY || fc->minor < 16) {
+        return fuse_send(fc, FUSE_FORGET, node, &count, sizeof(count));
+    }
+    r = queued_forget(fc);
+    if (!r) {
+        struct fuse_forget_body space;
+
+        k_memset(&space, 0, sizeof(space));
+        args.in = &space;
+        args.len = sizeof(space);
+        r = enqueue(fc, FUSE_BATCH_FORGET, 0, &args);
+        if (!r) {
+            return -ENOMEM;
+        }
+        r->noreply = 1;
+        r->in.len = sizeof(r->in) + 8u;
+    }
+    body = (void *)(&r->in + 1);
+    i = body->count++;
+    body->items[i].node = node;
+    body->items[i].count = count;
+    r->in.len += sizeof(body->items[0]);
+    kick_transport(fc);
+    return 0;
+}
+
+uint32_t fuse_conn_waiting(const struct fuse_conn *fc)
+{
+    return fc->count;
+}
+
+uint32_t fuse_conn_limit(const struct fuse_conn *fc, int threshold)
+{
+    return threshold ? fc->congestion : fc->limit;
+}
+
+int fuse_conn_set_limit(struct fuse_conn *fc, int threshold, uint32_t value)
+{
+    if (!value || value > FUSE_REQUEST_LIMIT || (threshold && value > fc->limit)) {
+        return -EINVAL;
+    }
+    if (threshold) {
+        fc->congestion = value;
+    } else {
+        fc->limit = value;
+        if (fc->congestion > value) {
+            fc->congestion = value;
+        }
+        wq_wake_all(&fc->clients);
+    }
     return 0;
 }
