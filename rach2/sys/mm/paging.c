@@ -2002,12 +2002,12 @@ static int vm_resolve_forced(struct mm *mm, uintptr_t addr)
 }
 
 /** RLIMIT_MEMLOCK is the caller's, as Linux reads the current task's; a
- * privileged caller has CAP_IPC_LOCK and no bound. */
+ * caller holding CAP_IPC_LOCK has no bound. */
 int mem_lock_room(unsigned long have, unsigned long pages)
 {
     unsigned long limit;
 
-    if (!current_proc || proc_privileged(current_proc)) {
+    if (!current_proc || proc_capable(current_proc, CAP_IPC_LOCK)) {
         return 1;
     }
     limit = current_proc->rlim[RLIM_MEMLOCK].cur;

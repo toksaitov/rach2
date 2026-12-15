@@ -399,7 +399,7 @@ static int32_t mq_attr_put(void __user *u, const struct mq_attr *a)
  * Return -EINVAL for a count or size outside the caller's limits. */
 static int32_t mq_new_attr(const struct mq_attr *a, int32_t *maxmsg, int32_t *msgsize)
 {
-    int priv = proc_privileged(current_proc);
+    int priv = proc_capable(current_proc, CAP_SYS_RESOURCE);
 
     *maxmsg = MQ_MSG_MAX;
     *msgsize = MQ_MSGSIZE_MAX;
@@ -430,7 +430,7 @@ static int32_t mq_create(struct vfs_mount *mnt, const char *name, uint32_t mode,
     if (!root->namespace_live) {
         return -EACCES;
     }
-    if (root->queues >= MQ_QUEUES && !proc_privileged(current_proc)) {
+    if (root->queues >= MQ_QUEUES && !proc_capable(current_proc, CAP_SYS_RESOURCE)) {
         return -ENOSPC;
     }
     rc = mq_new_attr(attr, &maxmsg, &msgsize);

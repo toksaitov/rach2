@@ -1493,6 +1493,36 @@ isr_params_t *proc_user_frame(const process_t *t);
 #define proc_cap_eff(p, w) \
     ((p)->caps_own ? (p)->cap_eff[w] : (p)->euid == 0 ? CAP_FULL_WORD(w) : 0u)
 
+/* Word `w` of thread `p`'s permitted set in the first user namespace, as
+ * `proc_cap_eff` gives the effective one. */
+#define proc_cap_prm(p, w) \
+    ((p)->caps_own ? (p)->cap_prm[w] : (p)->euid == 0 ? CAP_FULL_WORD(w) : 0u)
+
+/**
+ * Whether thread `a` holds, in its permitted set, or in its effective one
+ * when `eff`, every capability thread `t` permits, both in one user
+ * namespace: what Linux's `cap_ptrace_access_check` asks before it lets a
+ * caller without CAP_SYS_PTRACE inspect another process, so that a thread
+ * that gave up capabilities reaches no process that keeps them. `eff` is
+ * for a check by the file-system ids, PTRACE_MODE_FSCREDS.
+ */
+static __inline__ int proc_caps_cover(const process_t *a, const process_t *t, int eff)
+{
+    uint32_t w;
+
+    if (a->userns != t->userns) {
+        return 0;
+    }
+    for (w = 0; w < 2; w++) {
+        uint32_t held = eff ? proc_cap_eff(a, w) : proc_cap_prm(a, w);
+
+        if (proc_cap_prm(t, w) & ~held) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /* Whether thread `p` holds the capability `cap` in the first user
  * namespace, Linux's `capable` for `p`: in its effective set, with that
  * namespace its own. A process of another namespace holds capabilities only
@@ -1513,17 +1543,6 @@ isr_params_t *proc_user_frame(const process_t *t);
  * unless setfsuid or setfsgid set one apart. */
 #define proc_fsuid(p) (((p)->fs_own & PROC_FSUID_OWN) ? (p)->fsuid : (p)->euid)
 #define proc_fsgid(p) (((p)->fs_own & PROC_FSGID_OWN) ? (p)->fsgid : (p)->egid)
-
-/* Whether thread `p` has privilege over files: every capability of
- * CAP_FS_SET in its effective set, in the first user namespace. Those
- * capabilities leave the effective set when the file-system user ID leaves
- * root (`caps_fix_setfsuid` in syscall_proc.c). A caller that stands for
- * one of them, CAP_FOWNER or CAP_MKNOD, asks for all, so a thread that
- * holds some is refused there; the checks of file access name each one
- * (fs/permission.h). */
-#define proc_fs_privileged(p)                                               \
-    (!(p)->userns && (proc_cap_eff(p, 0) & CAP_FS_WORD0) == CAP_FS_WORD0 && \
-     (proc_cap_eff(p, 1) & CAP_FS_WORD1) == CAP_FS_WORD1)
 
 /* Whether [addr, addr + len) lies in the kernel buffer the thread `p` has
  * opened to the user-copy checks (`user_window_open`). A macro, so that

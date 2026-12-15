@@ -142,8 +142,9 @@ int net_admin(void)
     if (!current_proc) {
         return 0;
     }
-    return net_ns_seen() ? proc_privileged(current_proc)
-                         : ns_owner_privileged(current_proc, &proc_netns(current_proc)->c);
+    return net_ns_seen()
+               ? proc_capable(current_proc, CAP_NET_ADMIN)
+               : ns_capable(current_proc, proc_netns(current_proc)->c.owner, CAP_NET_ADMIN);
 }
 
 /**
@@ -453,7 +454,7 @@ static int32_t route_ioctl(uint32_t request, uintptr_t arg)
     int32_t rc;
     struct netdev_rt r = {0};
 
-    if (!current_proc || !proc_privileged(current_proc)) {
+    if (!current_proc || !proc_capable(current_proc, CAP_NET_ADMIN)) {
         return -EPERM;
     }
     if (copy_from_user(&rt, (const void __user *)arg, sizeof(rt)) != 0) {
@@ -497,7 +498,7 @@ static int32_t arp_ioctl(uint32_t request, uintptr_t arg)
     uint8_t req[ARPREQ_LEN];
     struct netdev *nd = 0;
 
-    if (!current_proc || !proc_privileged(current_proc)) {
+    if (!current_proc || !proc_capable(current_proc, CAP_NET_ADMIN)) {
         return -EPERM;
     }
     if (copy_from_user(req, (const void __user *)arg, ARPREQ_LEN) != 0) {
@@ -625,7 +626,7 @@ static int32_t in6_addr_ioctl(uint32_t request, uintptr_t arg)
     struct in6_ifreq_shape r;
     struct netdev *nd;
 
-    if (!current_proc || !proc_privileged(current_proc)) {
+    if (!current_proc || !proc_capable(current_proc, CAP_NET_ADMIN)) {
         return -EPERM;
     }
     if (copy_from_user(&r, (const void __user *)arg, sizeof(r)) != 0) {
@@ -660,7 +661,7 @@ static int32_t in6_route_ioctl(uint32_t request, uintptr_t arg)
     struct netdev *nd = 0;
     uint32_t lock;
 
-    if (!current_proc || !proc_privileged(current_proc)) {
+    if (!current_proc || !proc_capable(current_proc, CAP_NET_ADMIN)) {
         return -EPERM;
     }
     if (copy_from_user(&r, (const void __user *)arg, sizeof(r)) != 0) {

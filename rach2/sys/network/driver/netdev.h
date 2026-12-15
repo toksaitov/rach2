@@ -450,8 +450,8 @@ struct netdev *netif_ns_lo(void);
  * has no address, as Linux does; down keeps the address. */
 void netif_ns_lo_set_up(struct netdev *nd, int up);
 
-/** Whether the caller may change its network namespace's interfaces: with
- * privilege in the user namespace that owns it, as CAP_NET_ADMIN there. */
+/** Whether the caller may change its network namespace's interfaces: it
+ * holds CAP_NET_ADMIN in the user namespace that owns it. */
 int net_admin(void);
 
 /** The number of the machine's interfaces the caller sees: the cards and

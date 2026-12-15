@@ -2013,7 +2013,8 @@ int32_t unix_setsockopt(fd_entry_t *e, int level, int name, uintptr_t val, uint3
         s->tstamp = sock_tstamp_set(s->tstamp, name, v);
         break;
     case SO_PRIORITY:
-        if ((v < 0 || v > 6) && !cred_privileged()) {
+        if ((v < 0 || v > 6) && !proc_capable(current_proc, CAP_NET_ADMIN) &&
+            !proc_capable(current_proc, CAP_NET_RAW)) {
             rc = -EPERM;
             break;
         }
@@ -2228,8 +2229,9 @@ static int32_t get_rights(uintptr_t data, uint32_t n, struct unix_out *out)
 }
 
 /** The credentials of an SCM_CREDENTIALS message at `data` into `out`: the
- * sender's own process id, the thread group's and not a thread's, and ids,
- * unless it is privileged, as Linux checks them. They are given in the
+ * sender's own process id, the thread group's and not a thread's, unless it
+ * holds CAP_SYS_ADMIN, and ids, unless it holds CAP_SETUID or CAP_SETGID,
+ * as Linux's scm_check_creds checks them. They are given in the
  * sender's namespaces and kept as the kernel's ids. -EINVAL for an id of
  * -1 or one its user namespace does not map, -EPERM, -EFAULT. */
 static int32_t get_cred(uintptr_t data, struct unix_out *out)
@@ -2258,9 +2260,11 @@ static int32_t get_cred(uintptr_t data, struct unix_out *out)
     c.pid = pid_named(c.pid);
     c.uid = (uint32_t)uid;
     c.gid = (uint32_t)gid;
-    if (!proc_privileged(p) &&
-        (c.pid != p->tgid || (c.uid != p->ruid && c.uid != p->euid && c.uid != p->suid) ||
-         (c.gid != p->rgid && c.gid != p->egid && c.gid != p->sgid))) {
+    if ((c.pid != p->tgid && !proc_privileged(p)) ||
+        (c.uid != p->ruid && c.uid != p->euid && c.uid != p->suid &&
+         !proc_capable(p, CAP_SETUID)) ||
+        (c.gid != p->rgid && c.gid != p->egid && c.gid != p->sgid &&
+         !proc_capable(p, CAP_SETGID))) {
         if (locked) {
             bkl_exit();
         }

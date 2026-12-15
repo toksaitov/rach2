@@ -169,7 +169,8 @@ static pipe_t *pipe_alloc(void)
  */
 static int pipe_publish(pipe_t *p)
 {
-    int privileged = !current_proc || proc_privileged(current_proc);
+    int privileged = !current_proc || proc_capable(current_proc, CAP_SYS_RESOURCE) ||
+                     proc_privileged(current_proc);
     uint32_t size = PIPE_BUF_SIZE, held;
 
     if (!privileged) {

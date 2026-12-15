@@ -321,10 +321,10 @@ int ext2_bitmap_turn(struct ext2_mount *em, uint32_t g)
 }
 
 /** Whether the caller may take the blocks the superblock reserves: a
- * privileged process (`proc_privileged`). */
+ * process holding CAP_SYS_RESOURCE, as Linux's ext2_has_free_blocks asks. */
 int ext2_may_use_reserved(void)
 {
-    return current_proc && proc_privileged(current_proc);
+    return current_proc && proc_capable(current_proc, CAP_SYS_RESOURCE);
 }
 
 /**

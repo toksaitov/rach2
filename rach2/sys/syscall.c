@@ -383,7 +383,7 @@ int in_compat_syscall(void)
  * reboot(2): stop the machine. Its arguments are magic1, magic2 and command.
  *
  * Does not return for the three commands that stop the machine. Returns
- * `-EPERM` for an unprivileged caller, `-EINVAL` for a wrong magic or an
+ * `-EPERM` for a caller without CAP_SYS_BOOT, `-EINVAL` for a wrong magic or an
  * unknown command, and 0 for `RB_DISABLE_CAD`.
  *
  * The privilege check comes before the magics, as on Linux.
@@ -402,7 +402,7 @@ long sys_reboot(isr_params_t *params)
     uint32_t magic2 = (uint32_t)SC_ARG(params, 1);
     uint32_t cmd = (uint32_t)SC_ARG(params, 2);
 
-    if (!cred_privileged()) {
+    if (!proc_capable(current_proc, CAP_SYS_BOOT)) {
         return -EPERM;
     }
     if (magic1 != REBOOT_MAGIC1) {
@@ -931,15 +931,15 @@ long sys_clock_getres_time64(isr_params_t *params)
 
 /**
  * Set the real time to `seconds` and `nanoseconds`, the common end of
- * clock_settime, settimeofday and stime: a privileged caller's, after the
- * call has checked its own clock and time. -EPERM for any other caller, and
- * -EINVAL for nanoseconds outside a second or a time the clock refuses,
- * before 1970, past Linux's TIME_SETTOD_SEC_MAX or before the monotonic
- * clock (`rtc_set_realtime`), as Linux answers them.
+ * clock_settime, settimeofday and stime, for a caller holding CAP_SYS_TIME,
+ * after the call has checked its own clock and time. -EPERM for any other
+ * caller, and -EINVAL for nanoseconds outside a second or a time the clock
+ * refuses, before 1970, past Linux's TIME_SETTOD_SEC_MAX or before the
+ * monotonic clock (`rtc_set_realtime`), as Linux answers them.
  */
 static int32_t realtime_set(int64_t seconds, int64_t nanoseconds)
 {
-    if (!proc_privileged(current_proc)) {
+    if (!proc_capable(current_proc, CAP_SYS_TIME)) {
         return -EPERM;
     }
     if (nanoseconds < 0 || nanoseconds > 999999999) {
@@ -985,7 +985,7 @@ long sys_clock_settime64(isr_params_t *params)
  * 2392-2452), then ADJ_SETOFFSET's step (`rtc_shift_realtime`), then the
  * NTP state's modes and the clock's state (`rtc_adjtimex`), as Linux's
  * do_adjtimex runs them (kernel/time/timekeeping.c:2473-2532). A mode but
- * adjtime's read of what is left is a privileged caller's alone. The
+ * adjtime's read of what is left needs CAP_SYS_TIME. The
  * offsets of ADJ_OFFSET and of adjtime are slewed, and only ADJ_SETOFFSET
  * steps the clock. Returns the clock's state, or -EPERM, or -EINVAL for an
  * adjtime call with other modes than its own, a tick outside 9000 to 11000
@@ -995,7 +995,7 @@ long sys_clock_settime64(isr_params_t *params)
 static int32_t ktimex_adjust(struct ktimex *tx)
 {
     uint32_t m = tx->modes;
-    int privileged = proc_privileged(current_proc);
+    int privileged = proc_capable(current_proc, CAP_SYS_TIME);
 
     if (m & ADJ_ADJTIME) {
         if (!(m & ADJ_OFFSET)) {
@@ -1139,7 +1139,7 @@ static int32_t timex_call(uintptr_t uaddr, int wide)
     if (rc < 0) {
         return rc;
     }
-    if (tx.modes != 0 && proc_privileged(current_proc)) {
+    if (tx.modes != 0 && proc_capable(current_proc, CAP_SYS_TIME)) {
         ntp_rtc_sync(tx.status);
     }
     timex_put(b, wide, 1, tx.offset);
@@ -1237,7 +1237,7 @@ long sys_settimeofday(isr_params_t *params)
     if (sec < 0 || sec >= RTC_SETTOD_SEC_MAX) {
         return -EINVAL;
     }
-    if (!proc_privileged(current_proc)) {
+    if (!proc_capable(current_proc, CAP_SYS_TIME)) {
         return -EPERM;
     }
     if (utz) {
@@ -3507,7 +3507,7 @@ long sys_syslog(isr_params_t *params)
     if (action < SYSLOG_ACTION_READ || action > SYSLOG_ACTION_SIZE_BUFFER) {
         return -EINVAL;
     }
-    if (!proc_privileged(current_proc)) {
+    if (!proc_capable(current_proc, CAP_SYSLOG) && !proc_privileged(current_proc)) {
         return -EPERM;
     }
     switch (action) {

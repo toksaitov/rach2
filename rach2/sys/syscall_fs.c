@@ -3389,11 +3389,6 @@ int cred_privileged(void)
     return proc_privileged(current_proc);
 }
 
-int cred_fs_privileged(void)
-{
-    return proc_fs_privileged(current_proc);
-}
-
 /** Non-zero when `gid` is in the caller's supplementary list. */
 static int cred_in_suppl(uint32_t gid)
 {
@@ -3793,7 +3788,8 @@ static int32_t proc_fd_entry(const struct vpath *vp, process_t **owner, fd_entry
     if (!p || p->state == PROC_UNUSED || !p->fds || vp->procfd < 0) {
         return -ENOENT;
     }
-    if (p->fds != current_proc->fds && !cred_privileged() && p->euid != proc_fsuid(current_proc)) {
+    if (p->fds != current_proc->fds && !proc_capable(current_proc, CAP_SYS_PTRACE) &&
+        p->euid != proc_fsuid(current_proc)) {
         return -EACCES;
     }
     return proc_fd_hold(vp, owner, src);
@@ -7866,10 +7862,11 @@ int32_t fs_flags_ioctl(fd_entry_t *entry, uint32_t request, uintptr_t arg, int *
     if (copy_from_user(&want, (const void __user *)arg, sizeof(want)) != 0) {
         return -EFAULT;
     }
-    if (!cred_fs_privileged() && proc_fsuid(current_proc) != st.uid) {
+    if (!proc_capable(current_proc, CAP_FOWNER) && proc_fsuid(current_proc) != st.uid) {
         return -EPERM;
     }
-    if (((want ^ st.flags) & (VFS_FL_IMMUTABLE | VFS_FL_APPEND)) && !cred_fs_privileged()) {
+    if (((want ^ st.flags) & (VFS_FL_IMMUTABLE | VFS_FL_APPEND)) &&
+        !proc_capable(current_proc, CAP_LINUX_IMMUTABLE)) {
         return -EPERM;
     }
     st.flags = want;
@@ -8053,7 +8050,7 @@ static int xattr_access(const struct vfs_ref *ref, const struct vfs_xattr *arg)
         if ((st.mode & 0170000u) != 0100000u && (st.mode & 0170000u) != 0040000u)
             return write ? -EPERM : -ENODATA;
         if (write && (st.mode & 01000u) && (st.mode & 0170000u) == 0040000u &&
-            proc_fsuid(current_proc) != st.uid && !proc_fs_privileged(current_proc))
+            proc_fsuid(current_proc) != st.uid && !proc_capable(current_proc, CAP_FOWNER))
             return -EPERM;
     }
     return cred_access_ref(ref, write ? CRED_W : CRED_R, 0);
@@ -14153,7 +14150,7 @@ long sys_open_by_handle_at(isr_params_t *params)
     if (rc != 0) {
         return rc;
     }
-    if (!proc_fs_privileged(current_proc)) {
+    if (!proc_capable(current_proc, CAP_DAC_READ_SEARCH)) {
         return -EPERM;
     }
     m = kst.st_mnt_id ? vfs_mount_at((int)kst.st_mnt_id - 1) : NULL;
@@ -16345,7 +16342,8 @@ static int32_t new_name_taken(const struct vfs_ref *parent, const char *leaf, co
  */
 static int32_t may_linkat(const struct vfs_ref *src, const struct vfs_stat *st)
 {
-    if (!vfs_protected_hardlinks || st->uid == proc_fsuid(current_proc) || cred_fs_privileged()) {
+    if (!vfs_protected_hardlinks || st->uid == proc_fsuid(current_proc) ||
+        proc_capable(current_proc, CAP_FOWNER)) {
         return 0;
     }
     if ((st->mode & S_IFMT) == S_IFREG && !(st->mode & 04000u) && (st->mode & 02010u) != 02010u &&
@@ -19550,7 +19548,7 @@ static int cachestat_allowed(fd_entry_t *e)
     if (fstat_fill(e, &st) != 0) {
         return 0;
     }
-    if ((uint32_t)st.st_uid == proc_fsuid(current_proc) || cred_fs_privileged()) {
+    if ((uint32_t)st.st_uid == proc_fsuid(current_proc) || proc_capable(current_proc, CAP_FOWNER)) {
         return 1;
     }
     rc = access_fd(e, W_OK, AT_EACCESS, 0);
@@ -19881,7 +19879,8 @@ static long fcntl_cmd(fd_entry_t *entry, int cmd, uintptr_t arg)
     case F_GETPIPE_SZ:
         return pipe_is(entry) ? pipe_get_size(entry) : -EBADF;
     case F_SETPIPE_SZ:
-        return pipe_is(entry) ? pipe_set_size(entry, (uint32_t)arg, proc_privileged(current_proc))
+        return pipe_is(entry) ? pipe_set_size(entry, (uint32_t)arg,
+                                              proc_capable(current_proc, CAP_SYS_RESOURCE))
                               : -EBADF;
     default:
         return -EINVAL;
@@ -20654,15 +20653,15 @@ static int32_t mknod_kind(uint32_t mode)
  * number `dev`: 0 for a node that is no device, and for the character
  * device 0:0, an overlay's whiteout, which Linux lets anyone who may write
  * the directory make (`vfs_mknod`, fs/namei.c in 6.12); -EPERM for a caller
- * who is not root; otherwise the answer of the device policy (`devfs_check`),
- * such as a container's rules, for DEVFS_ACC_MKNOD.
+ * without CAP_MKNOD; otherwise the answer of the device policy
+ * (`devfs_check`), such as a container's rules, for DEVFS_ACC_MKNOD.
  */
 static int32_t mknod_policy(uint32_t type, uint32_t dev)
 {
     if ((type != S_IFCHR && type != S_IFBLK) || (type == S_IFCHR && dev == 0)) {
         return 0;
     }
-    if (!cred_fs_privileged()) {
+    if (!proc_capable(current_proc, CAP_MKNOD)) {
         return -EPERM;
     }
     return devfs_check(type == S_IFBLK, (dev >> 8) & 0xFFFu,
@@ -20681,8 +20680,8 @@ static int32_t mknod_policy(uint32_t type, uint32_t dev)
  * directory by its end, `end`, as `make_dir_end` answers it, a name that
  * exists (EEXIST, a symbolic link included, `new_name_taken`), then /dev,
  * /proc and /sys, where nothing is made (EROFS), a read-only mount, the
- * write permission on the directory, a device node made by a caller who is
- * not root (EPERM), and last the device policy's refusal of it
+ * write permission on the directory, a device node made by a caller without
+ * CAP_MKNOD (EPERM), and last the device policy's refusal of it
  * (`mknod_policy`). A file system that cannot keep the kind
  * answers EPERM. Under the directory's lock the call checks that nothing has
  * changed what a path names since its walk (`walk_handoff`), and runs again

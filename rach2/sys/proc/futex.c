@@ -2163,9 +2163,9 @@ long sys_get_robust_list(isr_params_t *params)
         if (t == NULL || t->state == PROC_ZOMBIE || t->state == PROC_UNUSED) {
             return -ESRCH;
         }
-        if (t->tg != current_proc->tg && !proc_privileged(current_proc) &&
+        if (t->tg != current_proc->tg && !proc_capable(current_proc, CAP_SYS_PTRACE) &&
             ((current_proc->euid != t->ruid && current_proc->euid != t->euid) ||
-             proc_privileged(t))) {
+             !proc_caps_cover(current_proc, t, 0))) {
             return -EPERM;
         }
     }
