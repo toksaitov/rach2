@@ -5,6 +5,7 @@
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
+#include "../../mm/usercopy.h"
 #include "../../proc/ns.h"
 #include "../../proc/tgroup.h"
 #include "../../proc/wait_queue.h"
@@ -22,7 +23,7 @@ struct fuse_request {
     enum fuse_request_state state;
     uint32_t refs;        /* one at each of the queue, caller and transport */
     uint32_t min, max;    /* success reply body size */
-    void *out;            /* caller's buffer, valid while queued or delivered */
+    void *reply;          /* kernel copy, never an address in the client */
     uint64_t interrupted; /* identity named by an INTERRUPT */
     int result;
     int noreply;
@@ -71,6 +72,7 @@ static uint32_t wire_pid(const struct fuse_conn *fc)
 static void request_put(struct fuse_request *r)
 {
     if (--r->refs == 0) {
+        kfree(r->reply);
         kfree(r);
     }
 }
@@ -112,6 +114,13 @@ static struct fuse_request *enqueue(struct fuse_conn *fc, uint32_t op, uint64_t 
     if (!r) {
         return NULL;
     }
+    if (args->max) {
+        r->reply = kmalloc(args->max);
+        if (!r->reply) {
+            kfree(r);
+            return NULL;
+        }
+    }
     r->refs = 1;
     r->in.len = sizeof(r->in) + len + data_len;
     r->in.opcode = op;
@@ -147,7 +156,6 @@ static void complete(struct fuse_conn *fc, struct fuse_request *r, int result)
     }
     r->state = FUSE_DONE;
     r->result = result;
-    r->out = NULL;
     fc->count--;
     request_put(r);
     wq_wake_all(&fc->clients);
@@ -406,7 +414,7 @@ int fuse_reply(struct fuse_conn *fc, const struct fuse_out *out, const void *bod
         return -EINVAL;
     }
     if (len) {
-        k_memcpy(r->out, body, len);
+        k_memcpy(r->reply, body, len);
     }
     result = out->error ? out->error : (int)len;
     interrupted = r->interrupted;
@@ -492,9 +500,7 @@ static int request_wait(struct fuse_conn *fc, struct fuse_request *r)
         end_interrupt(fc, r->in.unique, 1);
         complete(fc, r, rc ? rc : -EINTR);
     }
-    rc = r->result;
-    request_put(r);
-    return rc;
+    return r->result;
 }
 
 int fuse_call(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fuse_args *args)
@@ -513,12 +519,22 @@ int fuse_call(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fus
     if (!r) {
         return -ENOMEM;
     }
-    r->out = args->out;
     r->min = args->min;
     r->max = args->max;
     r->refs++;
     kick_transport(fc);
-    return request_wait(fc, r);
+    rc = request_wait(fc, r);
+    if (rc > 0) {
+        if (args->out_user) {
+            uint32_t left =
+                (uint32_t)copy_to_user_left((void __user *)args->out, r->reply, (uint32_t)rc);
+            rc = left == (uint32_t)rc ? -EFAULT : rc - (int)left;
+        } else {
+            k_memcpy(args->out, r->reply, (uint32_t)rc);
+        }
+    }
+    request_put(r);
+    return rc;
 }
 
 int fuse_send(struct fuse_conn *fc, uint32_t op, uint64_t node, const void *in, uint32_t len)
