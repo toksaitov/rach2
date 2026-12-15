@@ -2024,7 +2024,8 @@ COLLECTION_TOOLS = build/tests/cases/host/host_checks_scenario \
     build/tests/cases/host/host_scripts_scenario build/tests/cases/host/family_scenario \
     build/tests/cases/host/style build/tests/cases/host/usbchecks \
     build/tests/cases/host/krffscheck build/tests/cases/host/pure64check \
-    build/tests/cases/host/esctest2 build/tests/cases/machine/agent_server \
+    build/tests/cases/host/esctest2 build/tests/cases/host/rdptcp \
+    build/tests/cases/machine/agent_server \
     build/tests/cases/gnu/sntpserver build/tests/system/fakeapi_test \
     build/tests/cases/netguest/nettput-host \
     build/tools/dev/native-deploy $(ARCH_BUILD)/tests/cases/host/image-channel-fixture \

@@ -2155,6 +2155,26 @@ $(ETUDE_SCENARIO_DISK): krffs/manifests/etude-scenario.manifest $(MKDISK) \
 # of known failures. It is the case of tests/cases/host.esctest2.json, which
 # etude runs; mk/esctest2.mk packages the driver.
 
+# `tests/run rdp`: the RDP server, built for the Linux host, driven over TCP on
+# the loopback by a FreeRDP client with a screen, a sound card and a microphone
+# in memory: the logons it takes and those it refuses, input and the Russian
+# and Kyrgyz layouts, the clipboard, sound, the microphone, a resize, each
+# codec, a backlog, a slow link, and a session kept through lost, replaced and
+# ended connections. It is the case of tests/cases/host.rdp.json, which etude
+# runs. rdp/Makefile builds the programs, and with them the pinned FreeRDP.
+RDP_PROGRAMS = $(addprefix build/rdp/,rdpd rdp-cred rdp-session rdp-connection rdp-probe rdp-relay)
+$(call together,$(RDP_PROGRAMS)): ask-the-sub-make | preflight
+	@$(MAKE) --no-print-directory -C rdp server probe
+build/tests/system/rdp/cases.sh: tests/system/rdp/tcp/cases.sh
+	@mkdir -p $(@D)
+	cp $< $@
+build/tests/cases/host/rdptcp: tests/cases/host/rdptcp.c \
+    tests/cases/host/native.c tests/cases/host/native.h \
+    $(filter-out tests/cases/host/host.c tests/cases/host/sanitizer_tool.c tools/etude/json.c utils/sha256.c,$(ETUDE_HOSTCASE_SRC))
+	@mkdir -p $(@D)
+	$(ETUDE_LINK) -std=c99 -D_DEFAULT_SOURCE -Itools/etude/include -Itools/etude \
+	    $(ETUDE_PLATFORM_FLAGS) $(ETUDE_PLATFORM_LIBS)
+
 # `tests/run krffscheck`: what the offline checker says about images broken on
 # purpose. No machine is booted. They are the cases of
 # tests/cases/host.krffscheck.json, which etude runs, and have no target
