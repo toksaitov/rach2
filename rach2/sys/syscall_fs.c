@@ -3770,13 +3770,13 @@ static int32_t proc_fd_share(fd_table_t *fds, int procfd, int flags)
 /**
  * A copy of the descriptor the /proc/PID/fd/N link `vp` names, into `*src`,
  * and the process whose table has it, into `*owner`. Another process's
- * descriptor needs a privileged caller or one whose file-system user ID is
- * the process's effective one, which Linux's ptrace access check for a read
- * of /proc compares. The copy is taken under the table's lock and holds what
- * a descriptor in flight holds, a reference to its description and to a
- * socket, since its owner may close it meanwhile without the big lock; the
- * caller gives them back with `fd_peek_drop`. 0, -ENOENT for no such
- * process or descriptor, or -EACCES.
+ * descriptor needs a caller holding CAP_SYS_PTRACE or one whose file-system
+ * user ID is the process's effective one, which Linux's ptrace access check
+ * for a read of /proc compares. The copy is taken under the table's lock and
+ * holds what a descriptor in flight holds, a reference to its description
+ * and to a socket, since its owner may close it meanwhile without the big
+ * lock; the caller gives them back with `fd_peek_drop`. 0, -ENOENT for no
+ * such process or descriptor, or -EACCES.
  */
 static int32_t proc_fd_hold(const struct vpath *vp, process_t **owner, fd_entry_t *src);
 
