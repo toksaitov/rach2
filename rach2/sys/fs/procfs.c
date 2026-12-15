@@ -39,6 +39,7 @@
 #include "../mm/thp.h"
 #include "../mm/mempolicy.h"
 #include "../mm/pagecache.h"
+#include "../mm/pressure.h"
 #include "bcache.h"
 #include "dcache.h"
 #include "ext2.h"
@@ -5101,9 +5102,12 @@ static int procfs_gen_meminfo(struct procfs_text *t)
  * pgpgout the kilobytes read from and written to the disks since boot, counted
  * over the whole disks, as Linux counts them; nr_anon_transparent_hugepages
  * the transparent huge pages mapped, each once (`thp_mapped`); pswpin and
- * pswpout 0, since nothing is swapped; and last the events of transparent
- * huge pages the kernel counts (thp.h), in Linux's order. A counter Linux
- * has and the kernel does not keep is not listed, and procps reads it as 0.
+ * pswpout 0, since nothing is swapped; pgsteal_direct the frames reclaim
+ * has given back to the processes that asked for them and oom_kill the
+ * victims the out-of-memory path has chosen (`mem_pressure_counts`); and
+ * last the events of transparent huge pages the kernel counts (thp.h), in
+ * Linux's order. A counter Linux has and the kernel does not keep is not
+ * listed, and procps reads it as 0.
  */
 static int procfs_gen_vmstat(struct procfs_text *t)
 {
@@ -5122,6 +5126,7 @@ static int procfs_gen_vmstat(struct procfs_text *t)
     size_t free_frames = frame_free_count();
     uint32_t file_pages = bcache_resident() + pc_resident() + filecache_pages();
     uint32_t in = 0, out = 0, major, minor;
+    struct mem_pressure_counts pressure;
     const block_device_t *dev, *alias;
     const char *name;
     int i, got;
@@ -5145,7 +5150,12 @@ static int procfs_gen_vmstat(struct procfs_text *t)
     ap_u32(t, out);
     ap_str(t, "\nnr_anon_transparent_hugepages ");
     ap_u32(t, thp_mapped());
-    ap_str(t, "\npswpin 0\npswpout 0\n");
+    ap_str(t, "\npswpin 0\npswpout 0\npgsteal_direct ");
+    mem_pressure_counts(&pressure);
+    ap_u64(t, pressure.reclaimed);
+    ap_str(t, "\noom_kill ");
+    ap_u64(t, pressure.oom_kills);
+    ap_ch(t, '\n');
     for (i = 0; i < (int)(sizeof(thp_events) / sizeof(thp_events[0])); i++) {
         ap_str(t, thp_events[i].name);
         ap_ch(t, ' ');
@@ -9532,11 +9542,6 @@ static int procfs_gen_audio(struct procfs_text *t)
     return t->len;
 }
 
-/* The range of an OOM score adjustment, Linux's OOM_SCORE_ADJ_MIN and
- * OOM_SCORE_ADJ_MAX. */
-#define OOM_SCORE_ADJ_MIN (-1000)
-#define OOM_SCORE_ADJ_MAX 1000
-
 /** Give a process node Linux's task_dump_owner ownership (procfs.h). */
 int procfs_pid_owner(int pid, uint32_t mode, uint32_t *uid, uint32_t *gid)
 {
@@ -9964,16 +9969,25 @@ static int oom_parse(const char *s, int32_t *v)
     return 0;
 }
 
+/** The kernel's id of the process or thread whose `oom_score_adj`, `comm`,
+ * `sched` or `autogroup` `f` opened, while that process lives: -1 once it
+ * has been reaped, even when its id has gone to another process since, as
+ * Linux's `get_proc_task` finds no task in the inode's struct pid. */
+static int procfs_file_pid(const struct procfs_file *f)
+{
+    return procfs_held_pid(&f->own);
+}
+
 /**
  * Read /proc/<pid>/oom_score_adj: the adjustment of the process the
  * descriptor was opened on, as it is at this read, and a newline, from the
  * descriptor's offset, which moves past what is read. -ESRCH once the
- * process has been reaped.
+ * process has been reaped, even when its id has gone to another since.
  */
 static int32_t procfs_oom_read(fd_entry_t *e, char __user *buf, uint32_t count)
 {
     struct procfs_file *f = (struct procfs_file *)e->priv;
-    process_t *p = f ? procfs_proc(f->origin_pid) : NULL;
+    process_t *p = f ? procfs_proc(procfs_file_pid(f)) : NULL;
     uint32_t off = e->ofd->offset > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)e->ofd->offset;
     struct procfs_text t;
     uint32_t n = 0;
@@ -10002,13 +10016,14 @@ static int32_t procfs_oom_read(fd_entry_t *e, char __user *buf, uint32_t count)
 
 /**
  * Write /proc/<pid>/oom_score_adj: the first 12 bytes of `buf` are an
- * integer from -1000 to 1000, which becomes the adjustment of the process's
- * thread group, as `oom_parse` reads it. A value below the group's floor,
- * `oom_score_adj_min`, needs a privileged caller, whose write sets the floor
- * as well, as on Linux, where the privilege is CAP_SYS_RESOURCE. The bytes
- * taken, at most 12, or -EFAULT, -EINVAL for text that is no integer or one
- * out of the range, -ERANGE for one an int does not hold, -ESRCH once the
- * process has been reaped, or -EACCES.
+ * integer from -1000 to 1000, as `oom_parse` reads it, which becomes the
+ * adjustment of the process's thread group and of every other process that
+ * shares its address space (`mem_oom_adjust`). A value below the group's
+ * floor, `oom_score_adj_min`, needs a caller with CAP_SYS_RESOURCE, whose
+ * write sets the floor as well, as on Linux. The bytes taken, at most 12,
+ * or -EFAULT, -EINVAL for text that is no integer or one out of the range,
+ * -ERANGE for one an int does not hold, -ESRCH once the process has been
+ * reaped, or -EACCES.
  */
 static int32_t procfs_oom_write(fd_entry_t *e, const char __user *buf, uint32_t count)
 {
@@ -10030,18 +10045,12 @@ static int32_t procfs_oom_write(fd_entry_t *e, const char __user *buf, uint32_t 
     if (v < OOM_SCORE_ADJ_MIN || v > OOM_SCORE_ADJ_MAX) {
         return -EINVAL;
     }
-    p = f ? procfs_proc(f->origin_pid) : NULL;
+    p = f ? procfs_proc(procfs_file_pid(f)) : NULL;
     if (!p) {
         return -ESRCH;
     }
-    if (v < p->tg->oom_score_adj_min && !proc_privileged(current_proc)) {
-        return -EACCES;
-    }
-    p->tg->oom_score_adj = v;
-    if (proc_privileged(current_proc)) {
-        p->tg->oom_score_adj_min = v;
-    }
-    return (int32_t)n;
+    rc = mem_oom_adjust(p, v);
+    return rc != 0 ? rc : (int32_t)n;
 }
 
 static const struct file_ops procfs_oom_ops = {
@@ -10074,15 +10083,6 @@ static int procfs_gen_idmap(struct procfs_text *t, int pid, int file)
     ap_str(t, text);
     kfree(text);
     return t->len;
-}
-
-/** The kernel's id of the process or thread whose `comm`, `sched` or
- * `autogroup` `f` opened, while that process lives: -1 once it has been
- * reaped, even when its id has gone to another process since, as Linux's
- * `get_proc_task` finds no task in the inode's struct pid. */
-static int procfs_file_pid(const struct procfs_file *f)
-{
-    return procfs_held_pid(&f->own);
 }
 
 /** Read a user namespace's file, a `comm`, a `sched` or an `autogroup`
@@ -10330,9 +10330,10 @@ static int procfs_open_idmap(const struct vpath *vp, int file, int pid, int flag
  * O_TRUNC are taken as they are for a file that exists, which is what a
  * shell's redirection asks for. Writing needs a privileged caller or one
  * whose effective user ID owns the file (`procfs_oom_owner`), whose mode is
- * 0644. The descriptor keeps the id of the process, `pid` as
- * `procfs_resolve_id` gave it for the path `vp`, and no text: each read and
- * write reaches the adjustment as it is then.
+ * 0644. The descriptor holds the process, `pid` as `procfs_resolve_id`
+ * gave it for the path `vp` (`procfs_own`), and no text: each read and
+ * write reaches the adjustment as it is then, and none reaches another
+ * process that takes the id after this one is reaped.
  */
 static int procfs_open_oom(const struct vpath *vp, int pid, int flags)
 {

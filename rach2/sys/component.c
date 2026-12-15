@@ -5,11 +5,13 @@
  */
 
 #include "component.h"
+#include "mm/pressure.h"
 #include "proc/ns.h"
 
 void components_start(void)
 {
     ns_start();
+    mem_start();
     cgroup_start();
     controllers_start();
     fuse_start();

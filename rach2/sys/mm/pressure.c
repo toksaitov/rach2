@@ -6,6 +6,8 @@
 #include "pressure.h"
 
 #include "../fs/bcache.h"
+#include "../fs/procfs.h"
+#include "../fs/synthfs.h"
 #include "../klog.h"
 #include "../lib/kerrno.h"
 #include "../proc/ns.h"
@@ -310,6 +312,33 @@ unsigned long mem_oom_score(const struct process *p)
     points = oom_badness(t, total) * 1000;
     scaled = (int64_t)tick_div64(points < 0 ? (uint64_t)-points : (uint64_t)points, total, NULL);
     return (unsigned long)((1000 + (points < 0 ? -scaled : scaled)) * 2 / 3);
+}
+
+/** Append /proc/PID/oom_score of the process or thread `pid`, the kernel's
+ * id, to `t`, with the big lock held: 0, or -ENOENT once it is gone. */
+static int oom_score_show(struct procfs_text *t, int pid)
+{
+    const process_t *p = get_process((uint32_t)pid);
+
+    if (!p || p->state == PROC_UNUSED) {
+        return -ENOENT;
+    }
+    procfs_put_u64(t, mem_oom_score(p));
+    procfs_put_char(t, '\n');
+    return 0;
+}
+
+/* /proc/PID/oom_score, in each process's directory and each thread's, as
+ * Linux's `proc_oom_score` (fs/proc/base.c) gives it. */
+static const struct proc_file_def oom_score_def = {"oom_score", oom_score_show};
+
+void mem_start(void)
+{
+    int rc = proc_file_register(&oom_score_def);
+
+    if (rc != 0) {
+        klog(KLOG_ERR, "memory", "refused: oom_score: %d", rc);
+    }
 }
 
 /** Whether every process sharing `mm` may be killed with its owner. The
