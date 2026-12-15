@@ -547,7 +547,7 @@ static int serial_line_open;
  * `rach2.loglevel=6` on the boot line shows the log itself.
  */
 #define PROGRESS_CELLS   24u
-#define PROGRESS_RECORDS 160u
+#define PROGRESS_RECORDS 400u
 
 /* Cleared when the boot ends. */
 static int progress_on = 1;
@@ -1651,6 +1651,25 @@ void klog_set_time(int on)
 int klog_time(void)
 {
     return show_time;
+}
+
+void klog_boot_progress_tick(void)
+{
+    static unsigned int ticks;
+    unsigned int cells;
+    uint32_t flags;
+
+    if (!progress_active() || !progress_shown || ++ticks % 1024u != 0u ||
+        progress_records + 20u >= PROGRESS_RECORDS) {
+        return;
+    }
+    progress_records++;
+    cells = progress_records * PROGRESS_CELLS / PROGRESS_RECORDS;
+    if (cells == progress_drawn || !console_lock_bounded(&flags, 0u)) {
+        return;
+    }
+    progress_draw(cells);
+    console_unlock(flags);
 }
 
 void klog_boot_progress_end(void)

@@ -236,6 +236,14 @@ void klog_set_screen_level(int level);
 int klog_screen_level(void);
 
 /**
+ * Note a step of long work that writes no records while the boot's progress
+ * line shows, a volume's check at its mount above all, so that the line
+ * keeps moving: every 1024th call counts as one record, up to a little short
+ * of the line's end. It does nothing once the boot has ended.
+ */
+void klog_boot_progress_tick(void);
+
+/**
  * End the boot's progress line: draw its bar full and close the line, when
  * the boot showed one. The kernel calls it once, before it starts init;
  * from then on the screen shows records by their level alone.

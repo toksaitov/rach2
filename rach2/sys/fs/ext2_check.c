@@ -754,6 +754,7 @@ static int check_child(struct ext2_check *c, uint32_t ino, uint32_t dir, uint32_
     struct ext2_link *link;
     int rc;
 
+    klog_boot_progress_tick();
     if (ino > em->inodes) {
         return check_fault(c, dir, "an entry naming an inode past the count");
     }

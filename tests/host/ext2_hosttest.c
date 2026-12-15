@@ -128,6 +128,10 @@ static char check_log[1024];
 static int stop_records, super_records;
 extern int vsnprintf(char *s, unsigned long n, const char *fmt, __builtin_va_list ap);
 
+/** Take the check's progress tick, which draws nothing here. */
+void klog_boot_progress_tick(void)
+{}
+
 /**
  * Keep the record in `last_log`; a record at warning level (4) also in
  * `last_warn`; count a stop by the error policy in `stop_records` and a

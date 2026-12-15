@@ -116,6 +116,10 @@ void k_panic(const char *what)
     exit(2);
 }
 
+/** Take the check's progress tick, which draws nothing here. */
+void klog_boot_progress_tick(void)
+{}
+
 /** Drop the record. */
 void klog(int level, const char *subsystem, const char *format, ...)
 {
