@@ -1,0 +1,211 @@
+# What programs built for other distributions expect of the system: a loader
+# at the usual path with the common libraries behind it, 32-bit graphics
+# drivers, keymaps under /usr/share, and `rach2.apps`, the one interface
+# through which a vendor's program is installed with its launcher and its
+# menu entry.
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+let
+  inherit (lib) mkOption types;
+
+  # The libraries that programs for a desktop load by name, beside nix-ld's
+  # own short list.
+  desktopLibraries = with pkgs; [
+    alsa-lib
+    at-spi2-core
+    cairo
+    cups
+    dbus
+    expat
+    fontconfig
+    freetype
+    fribidi
+    gdk-pixbuf
+    glib
+    gtk3
+    harfbuzz
+    libdrm
+    libgbm
+    libGL
+    libgpg-error
+    libnotify
+    libpulseaudio
+    libsecret
+    libx11
+    libxcb
+    libxcomposite
+    libxcursor
+    libxdamage
+    libxext
+    libxfixes
+    libxi
+    libxkbcommon
+    libxkbfile
+    libxrandr
+    libxrender
+    libxscrnsaver
+    libxshmfence
+    libxtst
+    nspr
+    nss
+    pango
+    pipewire
+    vulkan-loader
+    wayland
+  ];
+
+  app =
+    { name, config, ... }:
+    {
+      options = {
+        package = mkOption {
+          type = types.package;
+          description = "The vendor's build, unpacked as it comes, with nothing patched.";
+        };
+        program = mkOption {
+          type = types.str;
+          example = "Telegram/Telegram";
+          description = "The program to run, as a path inside `package`.";
+        };
+        arguments = mkOption {
+          type = types.listOf types.str;
+          default = [ ];
+          description = "Words put before the user's arguments.";
+        };
+        environment = mkOption {
+          type = types.attrsOf types.str;
+          default = { };
+          description = "Variables the launcher sets for the program.";
+        };
+        libraries = mkOption {
+          type = types.listOf types.package;
+          default = [ ];
+          description = ''
+            Libraries the program needs beyond the common set. Without `fhs`
+            they join every program's through nix-ld.
+          '';
+        };
+        fhs = mkOption {
+          type = types.bool;
+          default = config.i386;
+          defaultText = "i386";
+          description = ''
+            Run the program in a file system laid out as other distributions
+            lay theirs out, /usr/lib and /lib64 with the common libraries and
+            `libraries`, through bubblewrap, in place of nix-ld.
+          '';
+        };
+        i386 = mkOption {
+          type = types.bool;
+          default = false;
+          description = ''
+            Give the program the 32-bit libraries too, in /lib32 and
+            /usr/lib32 of its file system; this implies `fhs`.
+          '';
+        };
+        desktop = mkOption {
+          type = types.nullOr (types.attrsOf types.anything);
+          default = { };
+          example = {
+            desktopName = "Telegram";
+            icon = "telegram";
+            categories = [ "Network" ];
+            mimeTypes = [ "x-scheme-handler/tg" ];
+          };
+          description = ''
+            The menu entry, as `pkgs.makeDesktopItem` takes it; its `exec`
+            and `name` are the launcher's. Null makes none. A scheme handler
+            in `mimeTypes` is how a browser hands a sign-in back.
+          '';
+        };
+        launcher = mkOption {
+          type = types.package;
+          readOnly = true;
+          description = "The launcher, `bin/NAME`, and the menu entry, made from the rest.";
+        };
+      };
+
+      config.launcher =
+        let
+          target = "${config.package}/${config.program}";
+          words = lib.escapeShellArgs config.arguments;
+          exports = lib.concatStrings (
+            lib.mapAttrsToList (k: v: "export ${k}=${lib.escapeShellArg v}\n") config.environment
+          );
+          direct = pkgs.writeShellScriptBin name ''
+            ${exports}exec ${lib.escapeShellArg target} ${words} "$@"
+          '';
+          fhs = pkgs.buildFHSEnv {
+            inherit name;
+            targetPkgs = p: desktopLibraries ++ config.libraries;
+            multiPkgs =
+              if config.i386 then
+                (
+                  p: with p; [
+                    alsa-lib
+                    libGL
+                    libpulseaudio
+                    libx11
+                    libxext
+                    vulkan-loader
+                  ]
+                )
+              else
+                null;
+            multiArch = config.i386;
+            profile = exports;
+            runScript = pkgs.writeShellScript "${name}-run" ''
+              exec ${lib.escapeShellArg target} ${words} "$@"
+            '';
+          };
+          bin = if config.fhs then fhs else direct;
+          item = pkgs.makeDesktopItem (
+            {
+              inherit name;
+              exec = "${name} %U";
+            }
+            // config.desktop
+          );
+        in
+        pkgs.symlinkJoin {
+          name = "${name}-launcher";
+          paths = [ bin ] ++ lib.optional (config.desktop != null) item;
+        };
+    };
+
+  apps = lib.attrValues config.rach2.apps;
+in
+{
+  options.rach2.apps = mkOption {
+    type = types.attrsOf (types.submodule app);
+    default = { };
+    description = ''
+      The vendors' programs, each by the name of its launcher. A module of
+      `nix/apps/` sets one entry and nothing else of the system.
+    '';
+  };
+
+  config = {
+    # A program built for another distribution asks for
+    # /lib64/ld-linux-x86-64.so.2, which nix-ld supplies.
+    programs.nix-ld = {
+      enable = true;
+      libraries = desktopLibraries ++ lib.concatMap (a: lib.optionals (!a.fhs) a.libraries) apps;
+    };
+
+    # Mesa's 32-bit drivers, for a 32-bit program in its file system.
+    hardware.graphics.enable32Bit = true;
+
+    environment.systemPackages = map (a: a.launcher) apps;
+
+    # A program that carries its own libxkbcommon looks for the keymaps where
+    # its distribution keeps them: without them Telegram's build ends on a
+    # null pointer as its window opens.
+    systemd.tmpfiles.settings.rach2-compat."/usr/share/X11/xkb"."L+".argument =
+      "${pkgs.xkeyboard-config}/share/X11/xkb";
+  };
+}

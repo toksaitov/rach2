@@ -1,0 +1,320 @@
+# The desktop of the installed system: Xfce 4.20 on the labwc Wayland
+# compositor, as the GNU root has it, with D-Bus, PipeWire, WirePlumber, the
+# portals and a login window. Rach2 has no virtual terminals, which every
+# display manager of NixOS needs, so the login is this module's own: a
+# greeter on seat0 and a service of root's that checks its password.
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+let
+  cfg = config.rach2.desktop;
+
+  # The GNU root's Xfce, whose defaults this desktop shares.
+  gnuXfce = ../../vendor/gnu/desktops/xfce;
+  gnuDesktop = ../../vendor/gnu/desktop/root;
+  defaults = "${gnuXfce}/root/etc/xdg/rach2-xfce";
+
+  python = pkgs.python3.withPackages (ps: [
+    ps.pygobject3
+    ps.python-pam
+  ]);
+  # The libraries the login window's GTK reaches through introspection.
+  typelibs = lib.makeSearchPath "lib/girepository-1.0" (
+    map lib.getLib [
+      pkgs.at-spi2-core
+      pkgs.gdk-pixbuf
+      pkgs.glib
+      pkgs.gobject-introspection
+      pkgs.gtk3
+      pkgs.harfbuzz
+      pkgs.pango
+    ]
+  );
+
+  # The six wallpapers of the GNU root, at the path its Xfce defaults name.
+  wallpapers = pkgs.runCommand "rach2-wallpapers" { } ''
+    mkdir -p $out/share/backgrounds
+    cp -r ${gnuDesktop + "/usr/share/backgrounds/rach2"} $out/share/backgrounds/rach2
+  '';
+
+  # The theme Rach2: Greybird's dark theme with its blue turned to the
+  # wallpapers' terracotta, made by the GNU root's own script in a tree laid
+  # out as that root, and labwc's frames of the same colours.
+  theme = pkgs.runCommand "rach2-theme" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+    tree=$TMPDIR/tree
+    mkdir -p $tree/usr/bin $tree/usr/share/themes
+    touch $tree/usr/bin/xfce4-session
+    cp -r ${pkgs.greybird}/share/themes/Greybird-dark $tree/usr/share/themes/
+    chmod -R u+w $tree
+    sh ${gnuXfce + "/install.sh"} $tree
+    mkdir -p $out/share/themes
+    cp -r $tree/usr/share/themes/Rach2 $out/share/themes/
+    cp -r ${gnuXfce + "/root/usr/share/themes/Rach2"}/. $out/share/themes/Rach2/
+  '';
+
+  # The GNU root's panel less its Wi-Fi button, whose window this system
+  # does not have.
+  panel = pkgs.runCommand "rach2-xfce-panel.xml" { } ''
+    sed -e '/<value type="int" value="20"\/>/d' \
+        -e '/<property name="plugin-20"/,/^    <\/property>/d' \
+        ${defaults + "/xfce4/panel/default.xml"} > $out
+    ! grep -q 'rach2-wifi' $out
+  '';
+
+  # What comes first in the session's XDG_DATA_DIRS: a Mail Reader launcher
+  # marked hidden, which takes the place of xfce4-settings' by its id, since
+  # the system has no mail reader.
+  data = pkgs.runCommand "rach2-xfce-data" { } ''
+    mkdir -p $out/share/applications
+    cp ${gnuDesktop + "/usr/share/rach2-desktop/applications/xfce4-mail-reader.desktop"} \
+        $out/share/applications/
+  '';
+
+  launcher = pkgs.writeShellScript "rach2-xfce" ''
+    export XDG_DATA_DIRS="${data}/share''${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}"
+    exec ${pkgs.runtimeShell} ${./rach2-xfce} "$@"
+  '';
+
+  # Labwc for the login window: one client, no menu, no key that starts a
+  # program, and the desktop's theme and cursor.
+  greeterConfig = pkgs.runCommand "rach2-greeter-labwc" { } ''
+    mkdir -p $out
+    cp ${gnuDesktop + "/etc/xdg/rach2-greeter/rc.xml"} $out/rc.xml
+    cp ${gnuDesktop + "/etc/xdg/rach2-greeter/environment"} $out/environment
+  '';
+  greeter = pkgs.writeShellScript "rach2-greeter" ''
+    export GI_TYPELIB_PATH=${typelibs}
+    export PYTHONPATH=${gnuDesktop + "/usr/lib/rach2"}
+    export RACH2_GREETER_BACKGROUND=${wallpapers}/share/backgrounds/rach2/4-night.jpg
+    exec ${python}/bin/python3 ${./greeter.py}
+  '';
+
+  # What pam_systemd reads to make a graphical session on seat0, with no
+  # virtual terminal.
+  seat = class: {
+    XDG_SEAT = "seat0";
+    XDG_SESSION_CLASS = class;
+    XDG_SESSION_TYPE = "wayland";
+  };
+  # The console's boot, `rach2.desktop=console`, leaves the screen to the
+  # console's login and starts no graphical login of its own.
+  notConsole = "!rach2.desktop=console";
+  graphical = [
+    "dbus.socket"
+    "systemd-logind.service"
+    "systemd-user-sessions.service"
+  ];
+in
+{
+  options.rach2.desktop = {
+    enable = lib.mkEnableOption "the desktop and its login window" // {
+      default = true;
+    };
+    autologin = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "desktop";
+      description = ''
+        The account whose session starts at boot with no password asked.
+        The login window comes when it logs out. Null, the default, shows
+        the login window at boot.
+      '';
+    };
+  };
+
+  config = lib.mkIf cfg.enable (
+    lib.mkMerge [
+      {
+        services.xserver.desktopManager.xfce = {
+          enable = true;
+          enableWaylandSession = true;
+          # X11's window manager and screen saver; labwc and swaylock serve here.
+          enableXfwm = false;
+          enableScreensaver = false;
+        };
+        programs.labwc.enable = true;
+        programs.xwayland.enable = true;
+        programs.firefox.enable = true;
+        hardware.graphics.enable = true;
+
+        services.pipewire = {
+          enable = true;
+          alsa.enable = true;
+          pulse.enable = true;
+          wireplumber.enable = true;
+        };
+        security.rtkit.enable = true;
+
+        # The GNU root's choice: the gtk backend, and portal-wlr for the screen,
+        # which asks with slurp which output to share.
+        xdg.portal.config.xfce = {
+          default = [ "gtk" ];
+          "org.freedesktop.impl.portal.ScreenCast" = [ "wlr" ];
+          "org.freedesktop.impl.portal.Screenshot" = [ "wlr" ];
+        };
+
+        environment.systemPackages = [
+          pkgs.adwaita-icon-theme-legacy
+          pkgs.foot
+          pkgs.slurp
+          pkgs.swaylock
+          pkgs.xdg-utils
+          pkgs.xfce4-whiskermenu-plugin
+          theme
+          wallpapers
+        ];
+        security.pam.services.swaylock = { };
+
+        environment.etc = {
+          "xdg/rach2-xfce/labwc/rc.xml".source = defaults + "/labwc/rc.xml";
+          "xdg/rach2-xfce/labwc/environment".source = defaults + "/labwc/environment";
+          "xdg/rach2-xfce/labwc/autostart".source = defaults + "/labwc/autostart";
+          "xdg/rach2-xfce/xfce4/panel/default.xml".source = panel;
+          "xdg/rach2-xfce/xfce4/whiskermenu/defaults.rc".source = defaults + "/xfce4/whiskermenu/defaults.rc";
+          "xdg/rach2-xfce/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml".source =
+            defaults + "/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml";
+          "xdg/rach2-xfce/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml".source =
+            defaults + "/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml";
+          "xdg/rach2-xfce/xfce4/xfconf/xfce-perchannel-xml/xfce4-session.xml".text = ''
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!-- Lock Screen runs swaylock, through xflock4. -->
+            <channel name="xfce4-session" version="1.0">
+              <property name="general" type="empty">
+                <property name="LockCommand" type="string" value="swaylock -f -c 121729"/>
+              </property>
+            </channel>
+          '';
+          "xdg/rach2-xfce/xfce4/helpers.rc".source = gnuDesktop + "/etc/xdg/rach2-desktop/xfce4/helpers.rc";
+          "xdg/xdg-desktop-portal-wlr/XFCE".source = gnuXfce + "/root/etc/xdg/xdg-desktop-portal-wlr/XFCE";
+        };
+        # The GNU root's Xfce defaults name the wallpaper by this path.
+        systemd.tmpfiles.settings.rach2-desktop."/usr/share/backgrounds/rach2"."L+".argument =
+          "${wallpapers}/share/backgrounds/rach2";
+
+        users.users.desktop = {
+          isNormalUser = true;
+          uid = 1001;
+          description = "Desktop";
+          # The GNU root's groups for it; kvm reaches udmabuf, which lends a
+          # memfd's pages to the GPU.
+          extraGroups = [
+            "audio"
+            "input"
+            "kvm"
+            "render"
+            "video"
+          ];
+        };
+        # The login window's account, which owns nothing of a user's.
+        users.users.greeter = {
+          isSystemUser = true;
+          group = "greeter";
+          home = "/var/lib/rach2-greeter";
+          createHome = true;
+          extraGroups = [
+            "input"
+            "render"
+            "video"
+          ];
+        };
+        users.groups.greeter = { };
+
+        security.pam.services = {
+          desktop-session.startSession = true;
+          desktop-greeter.startSession = true;
+          # The stack that checks a password at the login window.
+          desktop-login = { };
+        };
+
+        # An account's session: a login on seat0, as the account, that ends when
+        # the user logs out, and then gives the seat back to the login window.
+        systemd.services."desktop-session@" = {
+          description = "Xfce session of %i";
+          wants = [ "dbus.socket" ];
+          after = graphical ++ [
+            "accounts-daemon.service"
+            "desktop-greeter.service"
+          ];
+          conflicts = [ "desktop-greeter.service" ];
+          unitConfig = {
+            ConditionKernelCommandLine = notConsole;
+            OnSuccess = "desktop-greeter.service";
+            OnFailure = "desktop-greeter.service";
+          };
+          environment = seat "user" // {
+            XDG_SESSION_DESKTOP = "xfce";
+            XDG_CURRENT_DESKTOP = "XFCE";
+          };
+          serviceConfig = {
+            User = "%i";
+            PAMName = "desktop-session";
+            WorkingDirectory = "~";
+            # The login shell gives the session the environment of a login.
+            ExecStart = "${pkgs.runtimeShell} -lc 'exec ${launcher}'";
+          };
+          restartIfChanged = false;
+        };
+
+        # The login window, alone on a labwc that starts nothing else.
+        systemd.services.desktop-greeter = {
+          description = "Login window";
+          wantedBy = lib.optional (cfg.autologin == null) "graphical.target";
+          wants = [ "dbus.socket" ];
+          after = graphical ++ [ "desktop-login.socket" ];
+          startLimitIntervalSec = 60;
+          startLimitBurst = 5;
+          unitConfig.ConditionKernelCommandLine = notConsole;
+          environment = seat "greeter" // {
+            XDG_SESSION_DESKTOP = "rach2-greeter";
+          };
+          serviceConfig = {
+            User = "greeter";
+            PAMName = "desktop-greeter";
+            WorkingDirectory = "~";
+            ExecStart = "${pkgs.runtimeShell} -lc 'exec labwc --config-dir ${greeterConfig} --session ${greeter}'";
+            Restart = "always";
+            RestartSec = 2;
+          };
+          restartIfChanged = false;
+        };
+
+        systemd.sockets.desktop-login = {
+          description = "Login service of the login window";
+          wantedBy = [ "sockets.target" ];
+          listenStreams = [ "/run/rach2-login/control" ];
+          socketConfig = {
+            Accept = true;
+            SocketGroup = "greeter";
+            SocketMode = "0660";
+            RemoveOnStop = true;
+          };
+        };
+        systemd.services."desktop-login@" = {
+          description = "Login check of the login window";
+          path = [ config.systemd.package ];
+          environment.RACH2_GREETER = "greeter";
+          serviceConfig = {
+            ExecStart = "${python}/bin/python3 ${./login.py}";
+            StandardInput = "socket";
+            StandardOutput = "journal";
+            StandardError = "journal";
+          };
+        };
+
+        systemd.defaultUnit = "graphical.target";
+      }
+      {
+        # The instance's name is evaluated even under mkIf.
+        systemd.services = lib.optionalAttrs (cfg.autologin != null) {
+          "desktop-session@${cfg.autologin}" = {
+            overrideStrategy = "asDropin";
+            wantedBy = [ "graphical.target" ];
+          };
+        };
+      }
+    ]
+  );
+}

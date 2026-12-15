@@ -1,0 +1,72 @@
+#!/bin/sh
+#
+# rach2-xfce: run the Xfce session of the account that logged in, on the
+# labwc Wayland compositor, and return when the user logs out.
+#
+# Usage: rach2-xfce
+#
+# desktop-session@.service runs it in a login shell, as the account, with the
+# variables of a session on seat0 that pam_systemd reads. It sources each
+# fragment of /etc/rach2/session.d in order, which may export variables for
+# the whole session, such as the user's language. It copies any missing labwc
+# default of /etc/xdg/rach2-xfce/labwc into ~/.config/xfce4/labwc, which the
+# user may then change, and runs labwc with xfce4-session as its primary
+# client, so that logging out of Xfce ends the compositor. Run again with
+# --session, as that client, it gives the user's systemd and D-Bus the
+# session's variables, starts the target that stands for a graphical session,
+# under which the portals run, and becomes xfce4-session.
+
+set -eu
+
+if [ "${1:-}" = --session ]; then
+    # Labwc starts its primary client before it runs autostart, so the
+    # services that the bus or systemd start for the session, xfconfd and
+    # the portals among them, learn its display here first.
+    dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY \
+        XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_SESSION_TYPE \
+        XDG_CONFIG_DIRS XDG_DATA_DIRS XDG_MENU_PREFIX DESKTOP_SESSION \
+        LANG LANGUAGE LC_MESSAGES GDK_BACKEND QT_QPA_PLATFORM
+    systemctl --user start nixos-fake-graphical-session.target
+    # The panel loads its plugins one at a time, and the PulseAudio plugin's
+    # load waits for the notification server, which D-Bus starts at its
+    # first call; started now, beside the session, it is ready by then.
+    (dbus-send --session --print-reply --dest=org.freedesktop.DBus \
+        /org/freedesktop/DBus org.freedesktop.DBus.StartServiceByName \
+        string:org.freedesktop.Notifications uint32:0 > /dev/null 2>&1 &)
+    exec xfce4-session
+fi
+
+for fragment in /etc/rach2/session.d/*; do
+    [ -r "$fragment" ] || continue
+    # shellcheck disable=SC1090 # each fragment is the system's
+    . "$fragment"
+done
+
+defaults=/etc/xdg/rach2-xfce
+export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+export XDG_CONFIG_DIRS="$defaults:${XDG_CONFIG_DIRS:-/etc/xdg}"
+export XDG_MENU_PREFIX=xfce-
+export DESKTOP_SESSION=xfce
+export GDK_BACKEND=wayland,x11
+export QT_QPA_PLATFORM=wayland
+export CLUTTER_BACKEND=gdk
+export SDL_VIDEODRIVER=wayland
+export MOZ_ENABLE_WAYLAND=1
+
+config=$XDG_CONFIG_HOME/xfce4/labwc
+mkdir -p "$config"
+for file in rc.xml environment autostart; do
+    if [ ! -e "$config/$file" ] && [ ! -L "$config/$file" ]; then
+        cp "$defaults/labwc/$file" "$config/$file"
+        chmod u+w "$config/$file"
+    fi
+done
+
+status=0
+labwc --config-dir "$config" --config "$config/rc.xml" \
+    --session "$0 --session" || status=$?
+
+# The portals and the other services of the graphical session belong to this
+# compositor; a next login starts them again on its own.
+systemctl --user stop nixos-fake-graphical-session.target || true
+exit "$status"
