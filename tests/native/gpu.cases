@@ -291,9 +291,9 @@ case video/hang alone log mountns \
 
 # The test bed's rungs through a VM on the GPU (83-7, native/bed.sh): the
 # shared region's session, figures and the VM's death under load, then the
-# forward guest's glmark2 through virgl and Venus. The VMs' disks are on the
-# data partition, under native/bed, which tests/kvm/ref/lenovo-bed.sha256
-# pins.
+# forward guest's glmark2 through virgl and Venus. The VMs' disks, which
+# tests/kvm/ref/lenovo-bed.sha256 pins, are in /var/native/bed, where
+# tests/native/bedcopy.sh puts them.
 case bed/shm alone log mountns stage:vgshmprobe \
     file:tests/kvm/bed-shm.sh file:tests/kvm/bedkeep.c file:tests/assign/gpu.sh file:bed/forward/forward.sh \
     file:dev-log/82-assign/82-4/check.sh file:dev-log/78-intel/78-10d/crcmodes.c \
