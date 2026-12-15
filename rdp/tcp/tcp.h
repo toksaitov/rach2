@@ -28,6 +28,9 @@ void rdp_tcp_tune(int fd);
 /** Write the peer's address and port, as "ADDR:PORT", to `buf`. */
 void rdp_tcp_peer(int fd, char *buf, size_t size);
 
+/** The port a socket is bound to, which port 0 lets the kernel choose. */
+int rdp_tcp_port(int fd);
+
 /** Bytes written to the socket that the peer has not acknowledged, or -1. */
 long rdp_tcp_unsent(int fd);
 

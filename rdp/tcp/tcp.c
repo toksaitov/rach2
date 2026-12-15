@@ -110,6 +110,19 @@ void rdp_tcp_peer(int fd, char *buf, size_t size)
     snprintf(buf, size, ss.ss_family == AF_INET6 ? "[%s]:%s" : "%s:%s", host, port);
 }
 
+/** The local port of a socket, or -1. */
+int rdp_tcp_port(int fd)
+{
+    struct sockaddr_storage ss;
+    socklen_t len = sizeof(ss);
+
+    if (getsockname(fd, (struct sockaddr *)&ss, &len) < 0)
+        return -1;
+    if (ss.ss_family == AF_INET6)
+        return ntohs(((struct sockaddr_in6 *)&ss)->sin6_port);
+    return ntohs(((struct sockaddr_in *)&ss)->sin_port);
+}
+
 /** The bytes the kernel still holds to send or to see acknowledged. */
 long rdp_tcp_unsent(int fd)
 {

@@ -125,6 +125,14 @@ static int creds_refresh(int force)
         st.st_mtim.tv_sec == creds_stat.st_mtim.tv_sec &&
         st.st_mtim.tv_nsec == creds_stat.st_mtim.tv_nsec && st.st_size == creds_stat.st_size)
         return 0;
+    /* The verifiers are as good as passwords: a file others can read or
+     * write, or that another user owns, is not taken. */
+    if (st.st_ino && ((st.st_mode & 077) || st.st_uid != geteuid())) {
+        fprintf(stderr, "rdpd: %s: open to other users; the credentials read before stay\n",
+                opt.credfile);
+        creds_stat = st;
+        return 0;
+    }
     err = rdp_creds_load(opt.credfile, &fresh);
     if (err) {
         fprintf(stderr, "rdpd: %s: %s; the credentials read before stay\n", opt.credfile,
@@ -787,8 +795,8 @@ int main(int argc, char **argv)
     nl = rdp_tcp_listen(opt.addr, opt.port, lfds);
     if (nl < 0 || sfd < 0)
         return 1;
-    fprintf(stderr, "rdpd: listening on %s port %s\n", opt.addr ? opt.addr : "every address",
-            opt.port);
+    fprintf(stderr, "rdpd: listening on %s port %d\n", opt.addr ? opt.addr : "every address",
+            rdp_tcp_port(lfds[0]));
     rc = serve(lfds, nl, sfd);
     for (i = 0; i < RDPD_MAX_CONNS; i++)
         if (conns[i].pid > 0)
