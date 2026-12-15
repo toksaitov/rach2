@@ -16,13 +16,19 @@
  *   key CODE...            press and release keys by scan code, hexadecimal,
  *                          e0 before a code for its extended form (e0x48)
  *   press CODE, release CODE  one half of a key, for a modifier
+ *   chord CODE...          press the keys in order and release them in
+ *                          reverse, as Ctrl+C is 1d 2e
  *   unicode TEXT           type TEXT by its characters' codes
  *   move X Y               move the pointer
  *   click X Y [BUTTON]     click left, right or middle at (X, Y)
+ *   clicks N X Y DX        click N times from (X, Y), DX further right each
+ *                          time, serving nothing between, so that frames
+ *                          pile up at the server
  *   wheel N                turn the wheel N notches, down when positive
  *   clip TEXT              copy TEXT on the client
  *   expect-clip TEXT [MS]  wait until the server's clipboard reached TEXT
- *   pixel X Y RRGGBB [MS]  wait until the screen has that colour there
+ *   pixel X Y RRGGBB [MS]  wait until the screen has that colour there,
+ *                          each channel within 24
  *   size W H [MS]          wait until the desktop is W by H
  *   resize W H             ask for a new size, as a window does
  *   sound [MS]             wait until the server's sound plays
@@ -63,6 +69,7 @@
 
 #define MAX_COMMANDS 256
 #define DEFAULT_MS   10000
+#define PIXEL_SLACK  24 /* the difference a channel of a pixel may have */
 
 /** The client's state, FreeRDP's client context first. */
 struct probe {
@@ -624,12 +631,20 @@ struct pixel_want {
     long rgb;
 };
 
-/** Whether the screen has the colour `arg` wants. */
+/** Whether the screen has about the colour `arg` wants. */
 static int pixel_is(const void *arg)
 {
     const struct pixel_want *w = arg;
+    long got = pixel_at(w->x, w->y);
+    int shift;
 
-    return pixel_at(w->x, w->y) == w->rgb;
+    if (got < 0)
+        return 0;
+    /* H.264 and Progressive are lossy; a channel may stray a little. */
+    for (shift = 0; shift < 24; shift += 8)
+        if (labs(((got >> shift) & 0xff) - ((w->rgb >> shift) & 0xff)) > PIXEL_SLACK)
+            return 0;
+    return 1;
 }
 
 /** Whether the screen has the size `arg`, two ints, wants. */
@@ -745,6 +760,17 @@ static void cmd_key(char **w, int n)
     }
 }
 
+/** chord CODE...: press the keys in order, then release them in reverse. */
+static void cmd_chord(char **w, int n)
+{
+    int i;
+
+    for (i = 1; i < n; i++)
+        send_key(w[i], 1);
+    for (i = n - 1; i >= 1; i--)
+        send_key(w[i], 0);
+}
+
 /** press CODE: hold a key down. */
 static void cmd_press(char **w, int n)
 {
@@ -786,6 +812,17 @@ static void cmd_move(char **w, int n)
 static void cmd_click(char **w, int n)
 {
     click(atoi(w[1]), atoi(w[2]), n == 4 ? w[3] : NULL);
+}
+
+/** clicks N X Y DX: click N times along a row without serving the
+ * connection, so that the server's frames pile up behind the input. */
+static void cmd_clicks(char **w, int n)
+{
+    int count = atoi(w[1]), x = atoi(w[2]), y = atoi(w[3]), dx = atoi(w[4]), i;
+
+    (void)n;
+    for (i = 0; i < count; i++)
+        click(x + i * dx, y, NULL);
 }
 
 /** wheel N: turn the wheel N notches, down when positive. */
@@ -944,11 +981,13 @@ static const struct command commands[] = {
     {"frame", -1, 1, 2, cmd_frame},
     {"wait", -1, 2, 2, cmd_wait},
     {"key", -1, 2, 64, cmd_key},
+    {"chord", -1, 2, 8, cmd_chord},
     {"press", -1, 2, 2, cmd_press},
     {"release", -1, 2, 2, cmd_release},
     {"unicode", 1, 2, 2, cmd_unicode},
     {"move", -1, 3, 3, cmd_move},
     {"click", -1, 3, 4, cmd_click},
+    {"clicks", -1, 5, 5, cmd_clicks},
     {"wheel", -1, 2, 2, cmd_wheel},
     {"clip", 1, 2, 2, cmd_clip},
     {"expect-clip", 1, 2, 2, cmd_expect_clip},
