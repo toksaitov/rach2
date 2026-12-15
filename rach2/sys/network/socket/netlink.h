@@ -111,6 +111,7 @@ struct netlink_proto {
     /* The socket bound to `portid` closed; NULL for a part that keeps
      * nothing for a port. Called with no lock held. */
     void (*release)(uint32_t portid);
+    int datagrams; /* request takes the entire send, for protocols with batches */
 };
 
 /* The protocol numbers there are, Linux's MAX_LINKS, and how many may be

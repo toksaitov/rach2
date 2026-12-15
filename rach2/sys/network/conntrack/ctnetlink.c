@@ -4,7 +4,6 @@
 #include "../net.h"
 #include "../net_hook.h"
 #include "../core/byteorder.h"
-#include "../driver/netdev.h"
 #include "../ip/ip.h"
 #include "../ip6/ip6.h"
 #include "../socket/genetlink.h"
@@ -13,8 +12,6 @@
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
-#include "../../proc/ns.h"
-#include "../../proc/process.h"
 
 #define CT_NEW_MSG    0x100u
 #define CT_GET_MSG    0x101u
@@ -242,18 +239,13 @@ static int ctn_delete(const struct netns *ns, int family, const uint8_t *data, u
     return rc;
 }
 
-/** Dispatch one connection tracking message from an administrator in
- * the socket's namespace. Returns errors through the netlink ack. */
-static int ctn_request(struct socket *sock, uint32_t portid, const uint8_t *req, unsigned len)
+int ctnetlink_request(struct socket *sock, uint32_t portid, const uint8_t *req, unsigned len)
 {
     unsigned msg = (unsigned)req[4] | ((unsigned)req[5] << 8);
     unsigned flags = (unsigned)req[6] | ((unsigned)req[7] << 8);
     uint32_t seq;
     int family, rc;
 
-    if (sock->ns != (net_ns_seen() ? NULL : proc_netns(current_proc)) || !net_admin()) {
-        return netlink_ack(sock, req, -EPERM, NULL, 0);
-    }
     if (len < NFGEN_LEN || req[17] || read16be(req + 18)) {
         return netlink_ack(sock, req, -EINVAL, NULL, 0);
     }
@@ -279,11 +271,4 @@ static int ctn_request(struct socket *sock, uint32_t portid, const uint8_t *req,
     rc = msg == CT_DELETE_MSG ? ctn_delete(sock->ns, family, req + NFGEN_LEN, len - NFGEN_LEN)
                               : -EOPNOTSUPP;
     return rc || (flags & NLM_F_ACK) ? netlink_ack(sock, req, rc, NULL, 0) : 0;
-}
-
-void ctnetlink_start(void)
-{
-    static const struct netlink_proto protocol = {NETLINK_NETFILTER, ctn_request, NULL};
-
-    (void)netlink_register_proto(&protocol);
 }

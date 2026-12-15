@@ -6,10 +6,11 @@
 
 #include "../../component.h"
 #include "../conntrack/conntrack.h"
+#include "nfnetlink.h"
 
 /** Register the connection tracking hooks and netlink protocol at boot. */
 void filter_start(void)
 {
     ct_start();
-    ctnetlink_start();
+    nfnetlink_start();
 }

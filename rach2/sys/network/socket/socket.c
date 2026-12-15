@@ -13,6 +13,7 @@
 #include "raw.h"
 #include "../net.h"
 #include "../conntrack/conntrack.h"
+#include "../filter/nftables.h"
 #include "../ip/ip.h"
 #include "../ip6/ip6.h"
 #include "../udp/udp.h"
@@ -150,6 +151,7 @@ void net_ns_gone(struct netns *ns)
     tcp_ns_gone(ns, &net_gone);
     ip_loop_ns_gone(ns);
     ct_ns_gone(ns);
+    nft_ns_gone(ns);
     net_unlock(flags);
     unix_ns_gone(ns);
     netdev_ns_gone(ns);

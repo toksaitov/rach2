@@ -6,6 +6,7 @@
 
 struct net_pkt;
 struct netns;
+struct socket;
 
 /* The bits returned by nftables' ct state expression. */
 #define CT_INVALID     1u
@@ -85,7 +86,8 @@ void ct_tick(void);
 /** Register the connection confirmation hooks at boot. */
 void ct_start(void);
 
-/** Register the NETLINK_NETFILTER protocol at boot. */
-void ctnetlink_start(void);
+/** Answer one bounded ctnetlink message. The transport has checked the
+ * sender's privilege and namespace. Returns 0 or a reply queue error. */
+int ctnetlink_request(struct socket *sock, uint32_t portid, const uint8_t *req, unsigned len);
 
 #endif

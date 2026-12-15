@@ -58,6 +58,16 @@ particular incarnation of that tuple.
 A missing connection gives
 .Er ENOENT .
 .Pp
+The nftables subsystem reports its ruleset generation and lists its
+IPv4, IPv6 and inet tables.
+Changes sent between
+.Dv NFNL_MSG_BATCH_BEGIN
+and
+.Dv NFNL_MSG_BATCH_END
+take effect together, with a new generation, or leave the previous
+ruleset in place.
+The same namespace and capability checks apply.
+.Pp
 A socket of protocol
 .Dv NETLINK_SOCK_DIAG
 (4) answers the dump request
