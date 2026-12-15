@@ -2638,7 +2638,7 @@ to a caller that is neither privileged nor the process's owner.
 A thread that has ended is
 .Er ESRCH .
 .It Pa /proc/PID/oom_score_adj
-The adjustment Linux's out-of-memory killer adds to the process's score,
+The adjustment the out-of-memory killer adds to the process's score,
 from \-1000 to 1000, in decimal and a newline, read as it is at each read
 and not from a snapshot.
 It is 0 at first, a child of
@@ -2648,9 +2648,8 @@ takes its parent's,
 keeps it, and the threads of a process share it, so
 .Pa /proc/PID/task/TID/oom_score_adj
 is the process's.
-This kernel has no out-of-memory killer and reads the value nowhere
-else; it is kept for the programs that set it, as Chromium sets it for
-its renderers.
+An adjustment of \-1000 protects the process from the kernel's
+out-of-memory selection.
 .Pp
 A write takes its first 12 bytes as one integer, as Linux reads them:
 the bytes at either end that Linux's
