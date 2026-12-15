@@ -2,8 +2,14 @@
 # that there is no initrd, no loadable module and no boot loader of NixOS's.
 # NixOS would leave out the same for a container, but udev and the services of
 # the hardware with it; here they stay, to be chosen by their own options.
-{ lib, pkgs, ... }:
+{ lib, ... }:
 {
+  imports = [
+    ../activation
+    ../boot
+    ../immutable
+  ];
+
   boot = {
     kernel.enable = false;
     initrd.enable = false;
@@ -20,10 +26,6 @@
       wantedBy = [ "getty.target" ];
     };
   };
-
-  # Called when a generation becomes the one to boot. The boot's own module
-  # puts its program here.
-  system.build.installBootLoader = lib.mkDefault "${pkgs.coreutils}/bin/true";
 
   # The kernel has mounted the root by the time systemd starts.
   fileSystems."/" = lib.mkDefault {
