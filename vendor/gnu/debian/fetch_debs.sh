@@ -79,16 +79,24 @@ sha256_of()
 }
 
 # download URL FILE: the snapshot's server at times accepts a connection and
-# sends nothing, so one that is silent for a minute is given up and retried.
+# sends nothing. One that is silent for half a minute is given up, and each of
+# the five tries is a process of its own, since curl's --retry may take the
+# dead connection again.
 download()
-{
-    if command -v curl >/dev/null 2>&1; then
-        curl -sSfL --retry 3 --retry-all-errors --connect-timeout 30 \
-            --speed-limit 1 --speed-time 60 -o "$2" "$1"
-    else
-        wget -q -O "$2" "$1"
-    fi
-}
+(
+    try=1
+    while :; do
+        if command -v curl >/dev/null 2>&1; then
+            curl -sSfL --connect-timeout 30 --speed-limit 1 --speed-time 30 \
+                -o "$2" "$1" && return 0
+        else
+            wget -q -T 30 -t 1 -O "$2" "$1" && return 0
+        fi
+        [ "$try" -lt 5 ] || return 1
+        sleep "$try"
+        try=$((try + 1))
+    done
+)
 
 # get URL FILE SHA256: leave FILE with that digest, downloading it when it is
 # missing or has another.
