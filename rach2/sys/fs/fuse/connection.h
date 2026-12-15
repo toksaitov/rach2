@@ -35,4 +35,14 @@ int fuse_call(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fus
 /** Send a request to which the daemon gives no reply, or return -errno. */
 int fuse_send(struct fuse_conn *fc, uint32_t op, uint64_t node, const void *in, uint32_t len);
 
+/** Return a daemon's lookup holds, batching with queued forgets at 7.16. */
+int fuse_forget(struct fuse_conn *fc, uint64_t node, uint64_t count);
+
+/** The count of requests the transport has yet to finish. */
+uint32_t fuse_conn_waiting(const struct fuse_conn *fc);
+
+/** Read or set the per-connection limit or congestion threshold. */
+uint32_t fuse_conn_limit(const struct fuse_conn *fc, int threshold);
+int fuse_conn_set_limit(struct fuse_conn *fc, int threshold, uint32_t value);
+
 #endif /* _FUSE_CONNECTION_H_ */
