@@ -164,6 +164,11 @@ uint32_t sysfs_uevent_seqnum(void);
  * anchor, or a handle that is gone, is left alone. */
 void sysfs_remove(int handle);
 
+/** Free the anchor of `node` and `key` when nothing is below it and no link
+ * leads to it, as the anchor of a device that has gone for good, whose key a
+ * new device may take: a network interface's index or a disk node's. */
+void sysfs_anchor_release(int node, int key);
+
 /* What synthfs.c, procfs.c and the system calls read. */
 
 /** The anchor of `node` and `key`, or 0 when none was made. */
