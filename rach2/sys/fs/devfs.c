@@ -10,6 +10,7 @@
 #include "devfs.h"
 #include "procfs.h"
 #include "synthfs.h"
+#include "sysfs_dev.h"
 #include "devtree.h"
 #include "walkseq.h"
 
@@ -1126,7 +1127,11 @@ static int32_t loop_node_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 
     if (request != LOOP_SET_FD && request != LOOP_CONFIGURE) {
         rc = loop_ioctl(devfs_loop_index(e->dev), proc_privileged(current_proc), request, arg);
-        return rc == -ENOTTY ? dev_ioctl(e, request, arg) : rc;
+        if (rc == -ENOTTY) {
+            return dev_ioctl(e, request, arg);
+        }
+        sysfs_dev_sync(); /* a detach's remove before the call returns */
+        return rc;
     }
     if (!proc_privileged(current_proc)) {
         return -EPERM;
@@ -1157,6 +1162,7 @@ static int32_t loop_node_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
                               (file.flags & FD_FLAG_WRITE) && (e->flags & FD_FLAG_WRITE), flags);
     }
     fd_peek_drop(&file);
+    sysfs_dev_sync(); /* the device's add before the call returns */
     return rc;
 }
 
@@ -1164,6 +1170,7 @@ static int32_t loop_node_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 static void loop_node_close(fd_entry_t *e)
 {
     loop_node_closed(devfs_loop_index(e->dev));
+    sysfs_dev_kick(); /* an autoclear detaches it */
 }
 
 /** write of /dev/loop-control: one line of the commands above
@@ -1182,6 +1189,7 @@ static int32_t loopctl_write(fd_entry_t *entry, const char __user *buffer, uint3
         return -EFAULT;
     }
     rc = loop_control_write(line, count);
+    sysfs_dev_sync(); /* an attach's add or a detach's remove before the call returns */
     return rc < 0 ? (int32_t)rc : (int32_t)count;
 }
 
@@ -2050,9 +2058,11 @@ static struct disk *window_disk(const struct devfs_entry *dev)
 
 /*
  * The table of devices. The memory devices have Linux's numbers (major 1),
- * the terminals theirs (major 5) and the loop devices theirs (major 7), so
- * stat reports a faithful rdev; the rest are in the block Linux leaves for
- * local use, majors 240 and 254. A device with nothing to release has a
+ * the terminals theirs (major 5), the loop devices theirs (major 7) and
+ * loop-control, the radio switches and the sound devices theirs (majors 10
+ * and 14), so stat reports a faithful rdev and kueventd puts each in its
+ * class (sysfs_dev.h); the rest are in the block Linux leaves for local
+ * use, majors 240 and 254. A device with nothing to release has a
  * NULL close, and a descriptor's `dev` points at its entry, which fstat
  * reads. `mode` is the nine permission bits stat reports and open enforces,
  * the owner of every device being root:root: /dev/null, /dev/zero,
@@ -2276,6 +2286,46 @@ int devfs_numbers(const char *path, uint32_t *major, uint32_t *minor)
     *major = dev->major;
     *minor = dev->minor;
     return 1;
+}
+
+void devfs_each_char(void (*fn)(const char *name, uint32_t major, uint32_t minor, void *arg),
+                     void *arg)
+{
+    const struct reg_slot *slot;
+    int i;
+
+    for (i = 0; i < DEVFS_NDEV; i++) {
+        if (devfs_type_bits(&dev_table[i]) == 0020000u && devfs_entry_present(&dev_table[i])) {
+            fn(dev_table[i].name, dev_table[i].major, dev_table[i].minor, arg);
+        }
+    }
+    for (slot = reg_head; slot; slot = slot->next) {
+        if (slot->node && !slot->node->alias) {
+            fn(slot->name, slot->entry.major, slot->entry.minor, arg);
+        }
+    }
+}
+
+void devfs_owner_forget(const char *name)
+{
+    const struct reg_slot *slot;
+    int i;
+
+    for (i = 0; i < DEVFS_NDEV; i++) {
+        if (name_eq(dev_table[i].name, name)) {
+            owned_drop(&dev_table[i]);
+        }
+    }
+    for (i = 0; i < disk_node_count; i++) {
+        if (name_eq(disk_nodes[i].name, name)) {
+            owned_drop(&disk_nodes[i].entry);
+        }
+    }
+    for (slot = reg_head; slot; slot = slot->next) {
+        if (name_eq(slot->name, name)) {
+            owned_drop(&slot->entry);
+        }
+    }
 }
 
 /** The most bytes one discard gives disk `d`'s device, as `block_discard`
@@ -3203,6 +3253,7 @@ int32_t devfs_node_register(struct devfs_node *node)
     reg_slot_free--;
     owned_drop(&slot->entry);
     vfs_seq_end();
+    sysfs_dev_kick();
     return 0;
 }
 
@@ -3219,6 +3270,7 @@ void devfs_node_unregister(struct devfs_node *node)
         }
     }
     vfs_seq_end();
+    sysfs_dev_kick();
 }
 
 uint32_t devfs_fd_mode(struct fd_entry *e)
