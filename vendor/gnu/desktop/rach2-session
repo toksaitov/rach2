@@ -1,11 +1,14 @@
 #!/bin/bash
 # Run a desktop session: the session services and the desktop under one
-# session bus, as the desktop user.
+# session bus, as the account that runs it.
 #
 #   rach2-session [SESSION]
+#   rach2-session --greeter
 #
 # SESSION is an offered session, as desktopctl list names it; without it,
-# the one the supervisor would choose. The display is RACH2_DISPLAY_BACKEND
+# the one the supervisor would choose. --greeter runs the login window,
+# rach2-greeter, alone on a labwc that starts nothing else, with no session
+# service. The display is RACH2_DISPLAY_BACKEND
 # (drm or headless), RACH2_DISPLAY_CARD (/dev/dri/cardN) and
 # RACH2_DISPLAY_RENDERER (gl or pixman), as rach2-desktop gives them; without
 # them the session chooses as the supervisor does. desktop(7) gives the
@@ -13,8 +16,12 @@
 set -eu
 entries=/usr/lib/rach2/desktops.py
 if [ "${1:-}" != --bus ]; then
-    export HOME=/home/desktop USER=desktop LOGNAME=desktop
-    export XDG_RUNTIME_DIR=/run/user/1001
+    # The account is the one the supervisor started the session under.
+    USER=$(id -un)
+    HOME=$(getent passwd "$USER" | cut -d: -f6)
+    export HOME USER LOGNAME=$USER
+    XDG_RUNTIME_DIR=/run/user/$(id -u)
+    export XDG_RUNTIME_DIR
     export LIBSEAT_BACKEND=seatd SEATD_SOCK=/run/seatd.sock
     export PULSE_SERVER=unix:$XDG_RUNTIME_DIR/pulse/native
     export XDG_SESSION_TYPE=wayland
@@ -32,11 +39,17 @@ if [ "${1:-}" != --bus ]; then
     session=${1:-}
     [ -n "$session" ] || session=$(python3 -I "$entries" chosen)
     # The entry's fields, each ended by a NUL: the two desktop names, its
-    # path and its Exec's arguments.
+    # path and its Exec's arguments. The login window has no entry.
     fields=()
-    while IFS= read -r -d '' field; do
-        fields+=("$field")
-    done < <(python3 -I "$entries" session "$session")
+    if [ "$session" = --greeter ]; then
+        session=greeter
+        fields=(Rach2-Greeter rach2-greeter - labwc --config-dir /etc/xdg/rach2-greeter
+            --session /usr/libexec/rach2-greeter)
+    else
+        while IFS= read -r -d '' field; do
+            fields+=("$field")
+        done < <(python3 -I "$entries" session "$session")
+    fi
     if [ "${#fields[@]}" -lt 4 ]; then
         echo "rach2-session: $session: no session to run" >&2
         exit 1
@@ -130,7 +143,7 @@ cleanup()
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 for fragment in /usr/lib/rach2/session.d/[0-9][0-9]-*; do
-    [ -f "$fragment" ] || continue
+    [ -f "$fragment" ] && [ "$RACH2_SESSION" != greeter ] || continue
     # shellcheck disable=SC1090 # each fragment is a file of the image
     . "$fragment"
 done

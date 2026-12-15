@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Lock Screen
+Comment=Lock the screen until the password is given
+Exec=rach2-lock
+Icon=system-lock-screen
+Terminal=false
+Categories=System;

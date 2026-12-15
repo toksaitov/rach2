@@ -1,4 +1,4 @@
-.Dd December 10, 2026
+.Dd December 15, 2026
 .Dt DESKTOPCTL 1
 .Os
 .Sh NAME
@@ -15,6 +15,11 @@
 .Nm
 .Cm start | stop | enable | disable
 .Nm
+.Cm logout
+.Nm
+.Cm autologin
+.Op Ar ACCOUNT
+.Nm
 .Cm weston-args
 .Op Ar ARG ...
 .Nm
@@ -30,7 +35,8 @@ controls the desktop's supervisor,
 through its control socket, as
 .Xr desktop 7
 says.
-Root and the members of group desktop, uid 1001 among them, may use it.
+Root, the account logged in at the screen and the members of group
+desktop, uid 1001 among them, may use it.
 .Pp
 A request prints the supervisor's answer,
 .Ql accepted GENERATION
@@ -63,6 +69,13 @@ what
 and
 .Cm weston-args
 set.
+.It Cm logout
+End the session of the account logged in and bring the login window back.
+.It Cm autologin Op Ar ACCOUNT
+Have a start log
+.Ar ACCOUNT
+in with no password asked, or, with no account, have the login window ask;
+root alone may set it, and root has no session.
 .It Cm enable
 Have each boot start the chosen session.
 .It Cm disable

@@ -8,6 +8,8 @@ This directory holds the graphical desktops of the [GNU system](../Readme.md), o
 
 `GNU_DESKTOP_DEFAULT` names the desktop the supervisor starts when nobody has chosen one, `xfce` unless given, and `GNU_DESKTOP_AUTOSTART`, 0 or 1, whether a boot starts it, 1 unless given ([`mk/gnu-image.mk`](../../../mk/gnu-image.mk)).
 
+A session starts for the account that logs in at the login window, which the supervisor shows when nobody is logged in; root sets an automatic login with `desktopctl autologin`, and the build's images name none ([desktop(7)](../../../man/man7/desktop.7)). Every desktop has the screen's lock, `rach2-lock`, the Power window, `rach2-power`, with the session's idle timer, and the Wi-Fi window, `rach2-wifi`, from [`../desktop/root`](../desktop/root); the login window needs labwc, which Xfce's packages bring.
+
 ## Interfaces
 
 A desktop is a directory `NAME/`, its name of lowercase letters, digits and hyphens, with:

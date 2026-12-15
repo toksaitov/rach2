@@ -1,0 +1,41 @@
+#!/usr/bin/python3
+# The login window: asks an account's name and its password, which
+# rach2-desktop checks, and stays until the supervisor ends it to start that
+# account's session. rach2-session --greeter runs it alone on labwc, under
+# the account desktop.
+"""rach2-greeter: the login window."""
+
+import os
+import sys
+
+sys.path.insert(0, "/usr/lib/rach2")
+import loginwindow  # noqa: E402
+from loginwindow import Gtk  # noqa: E402
+
+# The last account that logged in, so that the next login starts at the
+# password.
+LAST = os.path.expanduser("~/.cache/rach2-greeter/last")
+
+
+def submit(name, password):
+    """Ask the supervisor to log `name` in with `password`."""
+    said = loginwindow.check("login " + name, password)
+    if said is None:
+        loginwindow.last_name(LAST, name)
+    return said
+
+
+def main():
+    """Show the window on the whole screen until the supervisor ends it."""
+    loginwindow.style()
+    window = loginwindow.Window("Log In", submit, power_buttons=True)
+    window.name.set_text(loginwindow.last_name(LAST))
+    window.fullscreen()
+    window.show_all()
+    window.focus()
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

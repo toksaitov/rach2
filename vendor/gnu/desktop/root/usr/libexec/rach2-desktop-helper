@@ -1,0 +1,162 @@
+#!/usr/bin/python3
+# Root's helper of the desktop on the system bus, which rach2-desktop starts:
+# power off and restart, under the names of ConsoleKit's manager that Xfce's
+# Shut Down and Restart call, and the wifi(1) commands for the Wi-Fi window.
+# It serves root, the login window's account and the account logged in at
+# the screen, and refuses every other caller.
+"""rach2-desktop-helper: power and Wi-Fi for the account at the screen."""
+
+import pwd
+import subprocess
+import sys
+import threading
+
+import gi
+
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib  # noqa: E402
+
+CURRENT = "/run/rach2-desktop/current"
+GREETER = "desktop"
+WIFI = "/usr/bin/wifi"
+CK_PATH = "/org/freedesktop/ConsoleKit/Manager"
+CK_XML = """<node><interface name="org.freedesktop.ConsoleKit.Manager">
+<method name="CanRestart"><arg type="b" direction="out"/></method>
+<method name="CanStop"><arg type="b" direction="out"/></method>
+<method name="Restart"/>
+<method name="Stop"/>
+<method name="CanReboot"><arg type="s" direction="out"/></method>
+<method name="CanPowerOff"><arg type="s" direction="out"/></method>
+<method name="Reboot"><arg type="b" direction="in"/></method>
+<method name="PowerOff"><arg type="b" direction="in"/></method>
+<method name="CanSuspend"><arg type="s" direction="out"/></method>
+<method name="CanHibernate"><arg type="s" direction="out"/></method>
+<method name="CanHybridSleep"><arg type="s" direction="out"/></method>
+</interface></node>"""
+NET_PATH = "/org/rach2/Desktop"
+NET_XML = """<node><interface name="org.rach2.Desktop.Wifi">
+<method name="Scan"><arg type="b" direction="out"/><arg type="s" direction="out"/></method>
+<method name="List"><arg type="b" direction="out"/><arg type="s" direction="out"/></method>
+<method name="Status"><arg type="b" direction="out"/><arg type="s" direction="out"/></method>
+<method name="Connect"><arg type="s" direction="in"/><arg type="s" direction="in"/>
+<arg type="b" direction="out"/><arg type="s" direction="out"/></method>
+<method name="Forget"><arg type="s" direction="in"/>
+<arg type="b" direction="out"/><arg type="s" direction="out"/></method>
+</interface></node>"""
+# Seconds a wifi command may take: a join waits a minute for its answer.
+WIFI_WAIT = {"connect": 100, "scan": 40}
+
+
+def at_screen():
+    """Return the uids that may ask: root, the login window's account and
+    the account rach2-desktop says is logged in."""
+    uids = {0}
+    names = [GREETER]
+    try:
+        with open(CURRENT, encoding="utf-8") as f:
+            for line in f:
+                words = line.split()
+                if len(words) == 2 and words[0] == "user" and words[1] != "-":
+                    names.append(words[1])
+    except OSError:
+        pass
+    for name in names:
+        try:
+            uids.add(pwd.getpwnam(name).pw_uid)
+        except KeyError:
+            pass
+    return uids
+
+
+def allowed(bus, invocation):
+    """Return whether the caller is at the screen, and refuse it if not."""
+    try:
+        uid = bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                            "GetConnectionUnixUser", GLib.Variant("(s)", (invocation.get_sender(),)),
+                            GLib.VariantType("(u)"), Gio.DBusCallFlags.NONE, 5000, None).unpack()[0]
+    except GLib.Error:
+        uid = None
+    if uid in at_screen():
+        return True
+    invocation.return_dbus_error("org.freedesktop.DBus.Error.AccessDenied", "the caller is not at the screen")
+    return False
+
+
+def power(bus, _sender, _path, _iface, method, _args, invocation):
+    """Answer ConsoleKit's manager: what can be done, and do it."""
+    if not allowed(bus, invocation):
+        return
+    if method in ("CanRestart", "CanStop"):
+        invocation.return_value(GLib.Variant("(b)", (True,)))
+    elif method in ("CanReboot", "CanPowerOff"):
+        invocation.return_value(GLib.Variant("(s)", ("yes",)))
+    elif method.startswith("Can"):
+        invocation.return_value(GLib.Variant("(s)", ("no",)))
+    else:
+        command = "reboot" if method in ("Restart", "Reboot") else "poweroff"
+        print("rach2-desktop-helper: power: %s" % command, file=sys.stderr, flush=True)
+        invocation.return_value(None)
+        subprocess.Popen(["/usr/sbin/" + command], stdin=subprocess.DEVNULL, start_new_session=True)
+
+
+def wifi(words, answers=""):
+    """Run wifi(1) with `words`, its questions answered by `answers`, and
+    return whether it succeeded and what it printed."""
+    try:
+        done = subprocess.run([WIFI] + words, input=answers, capture_output=True, text=True, errors="replace",
+                              timeout=WIFI_WAIT.get(words[0], 20))
+    except subprocess.TimeoutExpired:
+        return False, "wifi: no answer in time"
+    except OSError as e:
+        return False, "wifi: %s" % e.strerror
+    return done.returncode == 0, (done.stdout + done.stderr).strip()
+
+
+def network(bus, _sender, _path, _iface, method, args, invocation):
+    """Answer the Wi-Fi window off the main loop, since a join takes long."""
+    if not allowed(bus, invocation):
+        return
+    args = args.unpack()
+    if any("\n" in a or "\0" in a for a in args) or (args and args[0].startswith("-")):
+        invocation.return_value(GLib.Variant("(bs)", (False, "wifi: a name or passphrase is not valid")))
+        return
+    if method == "Connect":
+        words, answers = ["connect", args[0]], args[1] + "\n" if args[1] else ""
+    elif method == "Forget":
+        words, answers = ["forget", args[0]], ""
+    else:
+        words, answers = [method.lower()], ""
+
+    def work():
+        invocation.return_value(GLib.Variant("(bs)", wifi(words, answers)))
+
+    threading.Thread(target=work, daemon=True).start()
+
+
+def acquired(bus, _name):
+    """Serve both objects once the bus is there."""
+    for path, xml, handler in ((CK_PATH, CK_XML, power), (NET_PATH, NET_XML, network)):
+        info = Gio.DBusNodeInfo.new_for_xml(xml).interfaces[0]
+        bus.register_object(path, info, handler, None, None)
+
+
+def lost(_bus, name):
+    """End when a name cannot be had: the bus is gone or another owns it."""
+    print("rach2-desktop-helper: %s: the name cannot be owned" % name, file=sys.stderr, flush=True)
+    LOOP.quit()
+
+
+LOOP = GLib.MainLoop()
+
+
+def main():
+    """Own the two names on the system bus and serve until the bus ends."""
+    Gio.bus_own_name(Gio.BusType.SYSTEM, "org.freedesktop.ConsoleKit", Gio.BusNameOwnerFlags.NONE,
+                     acquired, None, lost)
+    Gio.bus_own_name(Gio.BusType.SYSTEM, "org.rach2.Desktop", Gio.BusNameOwnerFlags.NONE, None, None, lost)
+    LOOP.run()
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

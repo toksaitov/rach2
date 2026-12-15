@@ -1,0 +1,38 @@
+.Dd December 15, 2026
+.Dt RACH2-LOCK 1
+.Os
+.Sh NAME
+.Nm rach2-lock
+.Nd lock the screen until the user's password is given
+.Sh SYNOPSIS
+.Nm
+.Sh DESCRIPTION
+.Nm
+covers every display of a desktop session with a window that asks the
+password of the account whose session it is, and ends once the password
+was right.
+It locks through the compositor's session lock,
+.Ql ext-session-lock-v1 ,
+so that no other window takes the screen or the keys while it runs, and a
+compositor that loses
+.Nm
+keeps the screen locked.
+The supervisor,
+.Pa /usr/libexec/rach2-desktop ,
+checks the password against
+.Pa /etc/shadow ,
+as it does a login's, and waits before it answers a wrong one.
+.Pp
+Xfce's Lock Screen runs it, through
+.Ql xflock4 ,
+and the session's idle timer does when the screen turns off, as
+.Xr rach2-power 1
+sets.
+.Sh EXIT STATUS
+.Nm
+exits 0 once the screen is unlocked, and 1 when the compositor has no
+session lock or the screen is locked already.
+.Sh SEE ALSO
+.Xr desktopctl 1 ,
+.Xr rach2-power 1 ,
+.Xr desktop 7

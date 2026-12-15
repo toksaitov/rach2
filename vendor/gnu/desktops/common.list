@@ -31,3 +31,7 @@ libegl-dev
 libgles-dev
 libgbm-dev
 libdrm-dev
+# GTK's session lock with its introspection data, by which rach2-lock covers
+# the screen.
+libgtk-session-lock0
+gir1.2-gtksessionlock-0.1

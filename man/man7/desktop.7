@@ -1,19 +1,22 @@
-.Dd December 10, 2026
+.Dd December 15, 2026
 .Dt DESKTOP 7
 .Os
 .Sh NAME
 .Nm desktop
 .Nd desktop sessions, their services and their supervisor on the GNU system
 .Sh DESCRIPTION
-The GNU root runs a graphical session, on request or at boot, as the
-ordinary account
+The GNU root runs a graphical session, on request or at boot, for the
+account that logs in at its login window.
+The window runs as the ordinary account
 .Ql desktop ,
-uid 1001, with a locked password.
-The account belongs to the seat, video, render, kvm, input and audio
+uid 1001, with a locked password, which owns nothing of a user's.
+That account belongs to the seat, video, render, kvm, input and audio
 groups, and to its own group desktop, whose members may use
-.Xr desktopctl 1 .
-Root can run a program as that account with
+.Xr desktopctl 1 ;
+a session runs with its account's own groups and with those.
+Root can run a program as the desktop account with
 .Ql su -s /bin/bash desktop .
+The LOGIN section says who gets a session and when none asks.
 .Pp
 Three layers make a session, each with one owner:
 .Bl -tag -width "Session services"
@@ -26,7 +29,7 @@ supervises: Debian's systemd-udevd and seatd.
 .Xr init 8
 runs the system bus itself.
 .It Session services
-shared by every desktop and started as the desktop user before the
+shared by every desktop and started as the session's account before the
 desktop, on one session bus, by
 .Pa /usr/libexec/rach2-session :
 PulseAudio, PipeWire and WirePlumber, each from a fragment of
@@ -368,15 +371,66 @@ followed by the arguments root gave with
 .Ql desktopctl weston-args .
 .Pp
 The session's runtime directory is
-.Pa /run/user/1001 ,
-owned by desktop with mode 0700.
+.Pa /run/user/UID ,
+UID being its account's,
+.Pa /run/user/1001
+for the desktop account, owned by the account with mode 0700.
 A program started from another session needs
-.Ql XDG_RUNTIME_DIR=/run/user/1001 ,
+.Ql XDG_RUNTIME_DIR=/run/user/UID ,
 the compositor's
 .Ev WAYLAND_DISPLAY ,
 .Ql wayland-0
 for the kiosk, and
-.Ql PULSE_SERVER=unix:/run/user/1001/pulse/native .
+.Ql PULSE_SERVER=unix:/run/user/UID/pulse/native .
+.Sh LOGIN
+No session starts for a user who has not given a password, unless root
+has set an automatic login.
+When a session is to start and nobody is logged in, the supervisor starts
+the login window,
+.Pa /usr/libexec/rach2-greeter ,
+alone on a labwc that has no menu and no key that starts a program, as the
+desktop account.
+The window sends the name and the password to the supervisor, which checks
+them against
+.Pa /etc/shadow
+with the C library's
+.Fn crypt ,
+as
+.Xr login 1
+does; root, an account with a locked or empty password, and a wrong
+password are refused alike, after a wait.
+A right password ends the window and starts the chosen session as that
+account, in its home, with
+.Pa /etc/skel
+copied in at its first login.
+When the session ends, or the user logs out with
+.Ql desktopctl logout ,
+the window is back.
+The window's Restart and Shut Down, and the desktop's, ask root's helper,
+.Pa /usr/libexec/rach2-desktop-helper ,
+on the system bus, which serves root, the window and the account logged in
+and no other.
+.Pp
+An automatic login names the account whose session starts with no
+password asked: the kiosk's case.
+Root sets it with
+.Ql desktopctl autologin ACCOUNT
+and clears it with
+.Ql desktopctl autologin ;
+an image may name one in
+.Pa /usr/share/rach2/desktop-autologin ,
+and the images the build makes name none.
+A session that the user ends is not started again by it until root asks.
+On a boot with
+.Ql rach2.desktop=console ,
+where the console has its own
+.Xr login 1
+and the session is root's to start by hand, a start with no automatic
+login runs the session as the desktop account.
+.Pp
+.Xr rach2-lock 1
+locks a session's screen until its account's password is given, which the
+supervisor checks in the same way.
 .Sh SUPERVISOR
 The supervisor makes
 .Pa /tmp/.X11-unix
@@ -598,6 +652,10 @@ Whether a boot starts the session, by the image.
 The saved choice.
 .It Pa /var/lib/rach2-desktop/autostart
 Whether a boot starts the session, by desktopctl.
+.It Pa /usr/share/rach2/desktop-autologin
+The image's automatic login, when it has one.
+.It Pa /var/lib/rach2-desktop/autologin
+The automatic login root set, an empty file for none.
 .It Pa /run/rach2-desktop/control
 The supervisor's control socket.
 .It Pa /run/rach2-desktop/current

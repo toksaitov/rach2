@@ -1,0 +1,60 @@
+#!/usr/bin/python3
+# Lock the screen: cover every display with a window that asks the password
+# of the account whose session it is, through the compositor's session lock
+# (ext-session-lock-v1), which keeps every other window from the screen and
+# the keys until rach2-desktop has said the password is right.
+"""rach2-lock: lock the screen until the user's password is given."""
+
+import os
+import pwd
+import sys
+
+import gi
+
+gi.require_version("GtkSessionLock", "0.1")
+from gi.repository import GtkSessionLock  # noqa: E402
+
+sys.path.insert(0, "/usr/lib/rach2")
+import loginwindow  # noqa: E402
+from loginwindow import Gdk, Gtk  # noqa: E402
+
+
+def main():
+    """Lock, and return 0 once the password unlocked the screen, 1 when
+    the compositor has no session lock or another lock holds the screen."""
+    if not GtkSessionLock.is_supported():
+        print("rach2-lock: the compositor has no session lock", file=sys.stderr)
+        return 1
+    name = pwd.getpwuid(os.getuid()).pw_name
+    lock = GtkSessionLock.prepare_lock()
+    state = {"status": 1}
+
+    def unlock():
+        state["status"] = 0
+        lock.unlock_and_destroy()
+        Gdk.Display.get_default().sync()
+        Gtk.main_quit()
+
+    def refused(_lock):
+        print("rach2-lock: the screen is locked already, or the lock was refused", file=sys.stderr)
+        Gtk.main_quit()
+
+    lock.connect("finished", refused)
+    loginwindow.style()
+    lock.lock_lock()
+    display = Gdk.Display.get_default()
+    windows = []
+    for i in range(display.get_n_monitors()):
+        window = loginwindow.Window("Unlock", lambda _n, password: loginwindow.check("check", password),
+                                    name=name, done=unlock)
+        lock.new_surface(window, display.get_monitor(i))
+        window.show_all()
+        windows.append(window)
+    if windows:
+        windows[0].focus()
+    Gtk.main()
+    return state["status"]
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,13 +1,16 @@
 #!/usr/bin/python3
-# Start the desktop's device services and supervise its user's session: the
-# choice of session, the control socket of desktopctl(1), its generations,
-# SIGHUP and SIGUSR2, and the restart on the displays left when its own goes
-# away. desktop(7) gives the contract.
+# Start the desktop's device services and supervise the session: the login
+# window and the session of the account that logs in at it, the choice of
+# session, the control socket of desktopctl(1), its generations, SIGHUP and
+# SIGUSR2, and the restart on the displays left when its own goes away.
+# desktop(7) gives the contract.
 """rach2-desktop: the desktop's device services and session supervisor."""
 
+import ctypes
 import errno
 import fcntl
 import grp
+import hmac
 import os
 import pwd
 import re
@@ -22,13 +25,32 @@ import time
 sys.path.insert(0, "/usr/lib/rach2")
 import desktops  # noqa: E402
 
+# The account the login window runs under, which owns nothing of a user's,
+# and whose group is the control socket's.
 USER = "desktop"
+# The groups a session's account is given beside its own, where the root has
+# them: the seat's devices, as logind gives them to the session at the seat,
+# and the control socket's.
+SEAT_GROUPS = ("seat", "video", "render", "input", "audio", "kvm", USER)
+# The session's name while the login window runs in place of a desktop.
+GREETER = "greeter"
+# The compositor the login window runs on, which Xfce's packages bring.
+GREETER_NEEDS = "/usr/bin/labwc"
+# The requests whose next line is a password in place of `ack`.
+SECRET_REQUESTS = ("login", "check")
+# Seconds a wrong password holds the supervisor before it answers, and the
+# seconds within which a login window that ends has failed, and how many
+# such ends in a row stop it.
+DENY_WAIT = 1.5
+GREETER_FAST = 5
+GREETER_TRIES = 3
 RUN = "/run/rach2-desktop"
 CONTROL = RUN + "/control"
 GENERATIONS = RUN + "/generations"
 CURRENT = RUN + "/current"
 PIDFILE = "/run/rach2-desktop.pid"
-RUNTIME = "/run/user/1001"
+# Root's helper for the account at the screen: power and Wi-Fi.
+HELPER = "/usr/libexec/rach2-desktop-helper"
 SESSION = "/usr/libexec/rach2-session"
 # Generations whose state files are kept, the newest.
 KEEP = 16
@@ -93,6 +115,36 @@ def boot_word():
     return found
 
 
+def password_ok(name, password):
+    """Return whether `password` is account `name`'s.
+
+    The hash is the second field of the account's line of /etc/shadow and
+    is checked with crypt(3), whose salt and algorithm it names. A missing
+    account, a field that is no hash, as `!` and `*` are, and a wrong
+    password deny alike, as pwauth_verify() of utils/pwauth.h does.
+    """
+    stored = None
+    try:
+        with open("/etc/shadow", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                fields = line.rstrip("\n").split(":")
+                if fields[0] == name and len(fields) > 1:
+                    stored = fields[1]
+                    break
+    except OSError:
+        return False
+    if not stored or not stored.startswith("$"):
+        return False
+    try:
+        lib = ctypes.CDLL("libcrypt.so.1")
+        lib.crypt.restype = ctypes.c_char_p
+        lib.crypt.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+        made = lib.crypt(password.encode("utf-8"), stored.encode("utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return False
+    return made is not None and hmac.compare_digest(made, stored.encode("utf-8"))
+
+
 def group_alive(pgid):
     """Return whether any process of group `pgid` is left, zombies counted."""
     try:
@@ -145,7 +197,7 @@ class Client:
 
 
 class Supervisor:
-    """The device services, the session and the control socket."""
+    """The device services, the login, the session and the control socket."""
 
     def __init__(self):
         self.udev = self.seat = self.watch = None
@@ -190,16 +242,27 @@ class Supervisor:
         self.sel = selectors.DefaultSelector()
         self.account = pwd.getpwnam(USER)
         self.desktop_gid = grp.getgrnam(USER).gr_gid
+        # The account that is logged in, or None while nobody is; whether
+        # it logged in at the window, so that its session's end brings the
+        # window back; whether the last session's own end keeps an automatic
+        # login from the next start; the running session's account and
+        # runtime directory; and the login window's last start and its
+        # quick ends in a row.
+        self.login = None
+        self.greeted = False
+        self.left = False
+        self.owner = self.account
+        self.runtime = self.runtime_of(self.account)
+        self.greeter_at = 0.0
+        self.greeter_fails = 0
+        self.helper = None
 
     # The device services.
 
     def start_services(self):
         """Start udevd, seatd and the card monitor, and wait for the first two."""
         os.makedirs("/run/udev", exist_ok=True)
-        os.makedirs("/run/user", exist_ok=True)
-        os.makedirs(RUNTIME, mode=0o700, exist_ok=True)
-        os.chown(RUNTIME, self.account.pw_uid, self.account.pw_gid)
-        os.chmod(RUNTIME, 0o700)
+        self.make_runtime(self.account)
         # The X servers' socket directories, which Debian's tmpfiles.d/x11.conf makes.
         for d in ("/tmp/.X11-unix", "/tmp/.ICE-unix"):
             os.makedirs(d, exist_ok=True)
@@ -256,6 +319,74 @@ class Supervisor:
             self.devices = True
             if m.group(1) == "remove" and m.group(2) == self.shown_card():
                 self.dropped = True
+
+    def keep_helper(self):
+        """Start root's helper on the system bus, at first and after it
+        has ended; the desktop runs without it, less its power buttons and
+        its Wi-Fi window."""
+        if self.helper is not None and self.helper.poll() is None:
+            return
+        try:
+            self.helper = subprocess.Popen([HELPER], stdin=subprocess.DEVNULL, start_new_session=True)
+        except OSError as e:
+            log("rach2-desktop: helper: %s" % e.strerror, err=True)
+
+    # The accounts.
+
+    @staticmethod
+    def runtime_of(account):
+        """Return the runtime directory of `account`'s session."""
+        return "/run/user/%d" % account.pw_uid
+
+    def make_runtime(self, account):
+        """Make `account`'s runtime directory, its own alone, and its home
+        when the account has none yet."""
+        os.makedirs("/run/user", exist_ok=True)
+        path = self.runtime_of(account)
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        os.chown(path, account.pw_uid, account.pw_gid)
+        os.chmod(path, 0o700)
+        if account.pw_dir and not os.path.exists(account.pw_dir):
+            os.makedirs(account.pw_dir, mode=0o700)
+            os.chown(account.pw_dir, account.pw_uid, account.pw_gid)
+
+    @staticmethod
+    def groups_of(account):
+        """Return the groups `account`'s session runs with: its own and the
+        seat's."""
+        groups = set(os.getgrouplist(account.pw_name, account.pw_gid))
+        for name in SEAT_GROUPS:
+            try:
+                groups.add(grp.getgrnam(name).gr_gid)
+            except KeyError:
+                pass
+        return sorted(groups)
+
+    def who(self):
+        """Return the account the next start's session runs under, or None
+        when the login window runs instead: the account logged in, else the
+        account of an automatic login that the image or root has set and
+        that the last session's own end has not put off."""
+        if self.login is not None:
+            return self.login
+        name = None if self.left else desktops.autologin()
+        if not name and boot_word() == "console":
+            # A boot that keeps the console has a login of its own there,
+            # and its session is root's to start by hand, as the tests do.
+            name = USER
+        if not name:
+            return None
+        try:
+            account = pwd.getpwnam(name)
+        except KeyError:
+            log("rach2-desktop: login: the automatic login names no account, %s" % name, err=True)
+            return None
+        if account.pw_uid == 0:
+            log("rach2-desktop: login: root has no desktop session", err=True)
+            return None
+        self.login, self.greeted = account, False
+        log("rach2-desktop: login: %s, automatic" % name)
+        return account
 
     # The display.
 
@@ -409,6 +540,7 @@ class Supervisor:
             ("state", self.state if self.session else "none"),
             ("pid", self.pid if self.session and self.pid else "-"),
             ("display", self.shown if self.session else "-"),
+            ("user", self.login.pw_name if self.login else "-"),
         ]
         write_file(CURRENT, "".join("%s %s\n" % kv for kv in lines))
 
@@ -430,16 +562,18 @@ class Supervisor:
                 log("rach2-desktop: session: %s" % e, err=True)
         return None
 
-    def environment(self, shown, gen, override):
-        """Return the session's environment, as su gives a user's, with the
-        display choice `shown` in RACH2_DISPLAY_*, generation `gen`'s mark
-        in RACH2_SESSION_ID, and RACH2_SESSION_OVERRIDE=1 when `override`
-        says the session runs as desktopctl choose named it."""
+    def environment(self, account, shown, gen, override):
+        """Return the environment of `account`'s session, as su gives a
+        user's, with the display choice `shown` in RACH2_DISPLAY_*,
+        generation `gen`'s mark in RACH2_SESSION_ID, and
+        RACH2_SESSION_OVERRIDE=1 when `override` says the session runs as
+        desktopctl choose named it."""
         env = dict(os.environ)
         for name in ("DBUS_SESSION_BUS_ADDRESS", "WAYLAND_DISPLAY", "DISPLAY", "NOTIFY_SOCKET"):
             env.pop(name, None)
         backend, card, renderer = shown.split()
-        env.update(HOME=self.account.pw_dir, SHELL=self.account.pw_shell or "/bin/bash", USER=USER, LOGNAME=USER,
+        env.update(HOME=account.pw_dir, SHELL=account.pw_shell or "/bin/bash", USER=account.pw_name,
+                   LOGNAME=account.pw_name, XDG_RUNTIME_DIR=self.runtime_of(account),
                    RACH2_DISPLAY_BACKEND=backend, RACH2_DISPLAY_RENDERER=renderer)
         if card != "-":
             env["RACH2_DISPLAY_CARD"] = "/dev/dri/" + card
@@ -465,13 +599,23 @@ class Supervisor:
 
     def start_session(self, gen=None):
         """Start the session as a process group of its own on the display
-        chosen now, with generation `gen` or the next one.
+        chosen now, with generation `gen` or the next one: the desktop of
+        the account who() gives, or the login window, under its own
+        account, while nobody is logged in.
 
         The old card is checked again after choosing the display, since it
         may have gone while the previous session was stopping. A start on a
         card ends the wait for one.
         """
+        account = self.who()
         name = self.pick()
+        if account is None:
+            if not os.path.exists(GREETER_NEEDS):
+                log("rach2-desktop: login: no %s to show the login window on; no session starts" % GREETER_NEEDS,
+                    err=True)
+                return
+            account, name = self.account, GREETER
+            self.greeter_at = time.monotonic()
         if name is None:
             log("rach2-desktop: session: no offered session can run", err=True)
             if gen is not None:
@@ -488,15 +632,18 @@ class Supervisor:
             self.lost = False
         if gen is None:
             gen = self.reserve(None)
+        self.make_runtime(account)
+        self.keep_helper()
+        self.owner, self.runtime = account, self.runtime_of(account)
+        argv = [SESSION, "--greeter"] if name == GREETER else [SESSION, name]
         self.session = subprocess.Popen(
-            [SESSION, name], env=self.environment(nxt, gen, name == self.override), cwd=self.account.pw_dir,
-            user=self.account.pw_uid, group=self.account.pw_gid,
-            extra_groups=os.getgrouplist(USER, self.account.pw_gid),
+            argv, env=self.environment(account, nxt, gen, name == self.override), cwd=account.pw_dir,
+            user=account.pw_uid, group=account.pw_gid, extra_groups=self.groups_of(account),
             stdin=subprocess.DEVNULL, start_new_session=True)
         self.name, self.gen, self.state, self.pid = name, gen, "starting", None
         self.set_gen(gen, "starting", session=name)
         log("rach2-desktop: session: started as %d on %s" % (self.session.pid, nxt))
-        log("rach2-desktop: session: generation %d runs %s" % (gen, name))
+        log("rach2-desktop: session: generation %d runs %s as %s" % (gen, name, account.pw_name))
 
     def stop_session(self):
         """End the session's group, and each process that carries its
@@ -555,7 +702,7 @@ class Supervisor:
         if not self.session or self.state != "starting":
             return
         try:
-            names = os.listdir(RUNTIME)
+            names = os.listdir(self.runtime)
         except OSError:
             return
         for entry in sorted(names):
@@ -564,7 +711,7 @@ class Supervisor:
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
                 sock.settimeout(1)
-                sock.connect(os.path.join(RUNTIME, entry))
+                sock.connect(os.path.join(self.runtime, entry))
                 pid = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
                                                           struct.calcsize("3i")))[0]
             except OSError:
@@ -620,8 +767,9 @@ class Supervisor:
         self.sel.register(self.listener, selectors.EVENT_READ, "listen")
 
     def member(self, uid):
-        """Return whether `uid` is root or an account in group desktop."""
-        if uid == 0:
+        """Return whether `uid` is root, the account logged in, whose
+        session runs with group desktop, or an account in group desktop."""
+        if uid == 0 or (self.login is not None and uid == self.login.pw_uid):
             return True
         try:
             pw = pwd.getpwuid(uid)
@@ -686,6 +834,28 @@ class Supervisor:
             return None
         if verb == "weston-args":
             return None if client.uid == 0 else "weston-args is root's alone"
+        if verb == "login":
+            if len(args) != 1:
+                return "login takes one account"
+            if self.name != GREETER or not self.session:
+                return "no login window runs"
+            return None
+        if verb == "check":
+            return "check takes no argument" if args else None
+        if verb == "logout":
+            return "logout takes no argument" if args else None
+        if verb == "autologin":
+            if client.uid != 0:
+                return "autologin is root's alone"
+            if len(args) > 1:
+                return "autologin takes one account or none"
+            if args:
+                try:
+                    if pwd.getpwnam(args[0]).pw_uid == 0:
+                        return "root has no desktop session"
+                except KeyError:
+                    return "%s is no account" % args[0]
+            return None
         return "unknown request %s" % verb
 
     def request(self, client, line):
@@ -725,6 +895,7 @@ class Supervisor:
         if verb == "start":
             self.kiosk_menu()
         if verb in ("switch", "start"):
+            self.left = False
             if self.restart_gen is not None:
                 self.set_gen(self.restart_gen, "superseded")
             if self.stop_gen is not None:
@@ -741,9 +912,42 @@ class Supervisor:
             write_file(desktops.AUTOSTART, "1\n" if verb == "enable" else "0\n")
         elif verb == "weston-args":
             self.weston_args = args[0] if args else None
+        elif verb == "autologin":
+            os.makedirs(desktops.STATE, exist_ok=True)
+            write_file(desktops.AUTOLOGIN, (args[0] if args else "") + "\n")
+        elif verb == "logout":
+            if self.login is not None:
+                self.login, self.left = None, True
+                self.restart = True
         log("rach2-desktop: request: %s from uid %d%s" % (
             " ".join(client.words), client.uid, ", generation %d" % gen if gen else ""))
         self.do_turn()
+
+    def secret(self, client, password):
+        """Answer a `login` or a `check` with the password that follows it:
+        `ok` or `denied`, a wrong one after DENY_WAIT. A login that is right
+        ends the login window and starts the account's session; a check
+        asks only whether the password is the client's own account's, for
+        the screen's lock. The password is logged nowhere."""
+        verb = client.words[0]
+        try:
+            name = client.words[1] if verb == "login" else pwd.getpwuid(client.uid).pw_name
+            account = pwd.getpwnam(name)
+        except (KeyError, IndexError):
+            name, account = "?", None
+        good = account is not None and account.pw_uid != 0 and password_ok(name, password)
+        if good and verb == "login" and (self.name != GREETER or not self.session):
+            good = False
+        if not good:
+            time.sleep(DENY_WAIT)
+        self.reply(client, "ok" if good else "denied")
+        self.close(client)
+        log("rach2-desktop: %s: %s from uid %d: %s" % (verb, name, client.uid, "ok" if good else "denied"))
+        if good and verb == "login":
+            self.login, self.greeted, self.left = account, True, False
+            self.greeter_fails = 0
+            self.restart = True
+            self.do_turn()
 
     def kiosk_menu(self):
         """Bring the boot menu's kiosk entry in line with the kiosk's
@@ -785,6 +989,8 @@ class Supervisor:
             text = line.decode("utf-8", "replace").strip()
             if client.words is None:
                 self.request(client, text)
+            elif client.words[0] in SECRET_REQUESTS:
+                self.secret(client, line.decode("utf-8", "replace").rstrip("\r"))
             elif text == "ack":
                 self.close(client)
                 self.act(client)
@@ -828,9 +1034,21 @@ class Supervisor:
             self.stop_session()
             self.start_session(reload_gen)
         elif ended:
+            window = self.name == GREETER
+            fast = window and time.monotonic() - self.greeter_at < GREETER_FAST
+            self.greeter_fails = self.greeter_fails + 1 if fast else 0
+            back = (window or self.greeted) and self.greeter_fails < GREETER_TRIES
+            if self.session and back:
+                self.hold_card()
             self.stop_session()
-            self.shown = self.shown_dev = ""
-            log("rach2-desktop: session: ended; SIGHUP starts it again")
+            if not window:
+                self.login, self.left = None, True
+            if back:
+                log("rach2-desktop: session: ended; the login window starts")
+                self.start_session()
+            else:
+                self.shown = self.shown_dev = ""
+                log("rach2-desktop: session: ended; SIGHUP starts it again")
         elif changed and self.lost and self.session:
             nxt = self.display()
             if nxt.startswith("drm "):
@@ -854,6 +1072,7 @@ class Supervisor:
                 setattr(self, name, value)
                 if name == "restart":
                     self.stop = False
+                    self.left = False
                 elif name == "stop":
                     self.restart = False
             return handler
@@ -927,7 +1146,7 @@ class Supervisor:
         except OSError:
             pass
         self.release_card(now=True)
-        children = [c for c in (self.watch, self.seat, self.udev) if c]
+        children = [c for c in (self.helper, self.watch, self.seat, self.udev) if c]
         for child in children:
             for sig in (signal.SIGTERM, signal.SIGCONT):
                 try:

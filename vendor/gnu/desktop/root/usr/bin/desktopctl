@@ -19,6 +19,8 @@ USAGE = """usage: desktopctl list
        desktopctl current
        desktopctl switch|choose NAME
        desktopctl start|stop|enable|disable
+       desktopctl logout
+       desktopctl autologin [ACCOUNT]
        desktopctl weston-args [ARGS...]
        desktopctl kiosk [set PROGRAM [PAGE] | clear]
        desktopctl wait GENERATION"""
@@ -161,8 +163,10 @@ def main(argv):
         return 0
     if verb in ("switch", "choose") and len(args) == 2:
         return ask("%s %s" % (verb, args[1]))
-    if verb in ("start", "stop", "enable", "disable") and len(args) == 1:
+    if verb in ("start", "stop", "enable", "disable", "logout") and len(args) == 1:
         return ask(verb)
+    if verb == "autologin" and len(args) in (1, 2):
+        return ask(" ".join(args))
     if verb == "weston-args":
         if any("\n" in a for a in args):
             fail("weston-args: an argument holds a newline")

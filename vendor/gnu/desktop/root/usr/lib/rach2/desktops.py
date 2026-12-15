@@ -29,6 +29,11 @@ AUTOSTART_DEFAULT = "/usr/share/rach2/desktop-autostart"
 STATE = "/var/lib/rach2-desktop"
 CHOICE = STATE + "/session"
 AUTOSTART = STATE + "/autostart"
+# The account a start logs in with no password asked, which root sets with
+# desktopctl autologin, and the image's own, which a test image names; an
+# empty or missing file names none, and then the login window asks.
+AUTOLOGIN = STATE + "/autologin"
+AUTOLOGIN_DEFAULT = "/usr/share/rach2/desktop-autologin"
 
 # The kiosk's configuration, whose [autolaunch] section's path is its
 # program, and the places a program's desktop entry is looked for.
@@ -516,6 +521,17 @@ def autostart():
     if value is None:
         value = first_line(AUTOSTART_DEFAULT)
     return value == "1"
+
+
+def autologin():
+    """Return the account of the automatic login, or None when the login
+    window asks: root's saved setting, an empty one among them, else the
+    image's."""
+    for path in (AUTOLOGIN, AUTOLOGIN_DEFAULT):
+        value = first_line(path)
+        if value is not None:
+            return value or None
+    return None
 
 
 def main(argv):

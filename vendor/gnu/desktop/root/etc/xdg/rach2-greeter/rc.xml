@@ -1,0 +1,12 @@
+<?xml version="1.0"?>
+<!-- Labwc for the login window: one client, no menu, and no key or button
+     that starts a program or leaves the window. A keyboard section with no
+     default element drops labwc's own keys. -->
+<labwc_config>
+  <keyboard>
+    <keybind key="A-F4"><action name="None"/></keybind>
+  </keyboard>
+  <mouse>
+    <context name="Root"><mousebind button="Left" action="Press"><action name="None"/></mousebind></context>
+  </mouse>
+</labwc_config>

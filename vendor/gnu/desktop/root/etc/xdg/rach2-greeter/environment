@@ -1,0 +1,3 @@
+# The login window's cursor and theme, the desktop's own.
+XCURSOR_THEME=Adwaita
+GTK_THEME=Rach2
