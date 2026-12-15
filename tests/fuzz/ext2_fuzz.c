@@ -109,6 +109,10 @@ void filemap_evict_unlinked(struct vfs_mount *mnt, uint64_t ino, void *node)
     (void)node;
 }
 
+/** Take the check's progress tick, which draws nothing here. */
+void klog_boot_progress_tick(void)
+{}
+
 /** Take `lock` with interrupts off: one thread, so nothing waits. */
 uint32_t spin_lock_irqsave(struct spinlock *lock)
 {
