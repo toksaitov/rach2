@@ -1,7 +1,7 @@
 # rdp/measure/default.nix: rdp-measure and rdp-clip on the project's pinned
 # nixpkgs, for Linux and for the Mac: `nix-build rdp/measure -o LINK`. Its
-# attribute `desktop` is what try.sh runs: FreeRDP's servers and a small
-# desktop for them to show, on Linux alone.
+# attribute `desktop` is what try.sh runs, on Linux alone: FreeRDP's servers
+# and a small desktop for them to show, with the socat of line.sh -t.
 { system ? builtins.currentSystem }:
 let
   pkgs = import (import ../../nix/lock) { inherit system; };
@@ -21,7 +21,7 @@ pkgs.stdenv.mkDerivation {
   checkPhase = "make -C rdp/measure CC=$CC check";
   passthru.desktop = pkgs.buildEnv {
     name = "rdp-measure-desktop";
-    paths = with pkgs; [ chromium ffmpeg-headless freerdp mpv openbox xterm xvfb ];
+    paths = with pkgs; [ chromium ffmpeg-headless freerdp mpv openbox socat xterm xvfb ];
     pathsToLink = [ "/bin" ];
     ignoreCollisions = true;
   };

@@ -3,7 +3,7 @@
 # try.sh: try rdp-measure on servers whose delay is known to be small.
 #
 # `sample` measures FreeRDP's sample server, which draws a picture beside
-# the pointer, three times: directly; behind a line of 60 ms, which must add
+# the pointer, four times: directly; behind a line of 60 ms, which must add
 # 60 ms to the median; and while the server is stopped for 700 ms, which
 # must show as one answer that late. `desktop` runs each of the other
 # workloads on a small desktop, a terminal, a browser and a video player on
@@ -91,6 +91,10 @@ try_sample() {
     measure 127.0.0.1 -n 100 -q 100 -r 0,0,700,500 point
     echo "try: sample: behind 60 ms"
     sh "$HERE/line.sh" -d 60 rdp-measure -n 100 -q 200 -r 0,0,700,500 point -- \
+        /v:10.92.0.1:3389 /u:try /p:try /cert:ignore /sec:tls -multitransport
+    echo "try: sample: behind 60 ms, relayed"
+    TMPDIR=$WORK sh "$HERE/line.sh" -d 60 -t 127.0.0.1:3389 \
+        rdp-measure -n 100 -q 200 -r 0,0,700,500 point -- \
         /v:10.92.0.1:3389 /u:try /p:try /cert:ignore /sec:tls -multitransport
     echo "try: sample: stopped for 700 ms"
     (
