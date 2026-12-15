@@ -173,7 +173,13 @@ the id is that of the mount the descriptor was opened through, even when
 another mount now covers its path.
 A descriptor of no mount, a pipe, a socket or an anonymous one, gets no
 .Dv STATX_MNT_ID .
-It reports no birth time and no attributes.
+It reports no birth time and one attribute,
+.Dv STATX_ATTR_MOUNT_ROOT ,
+0x2000, in
+.Va stx_attributes_mask
+always and in
+.Va stx_attributes
+for the root of a mount.
 It also accepts
 .Dv AT_STATX_FORCE_SYNC
 and
