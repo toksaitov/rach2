@@ -6908,23 +6908,18 @@ static int32_t openat2_real(char *real, uint32_t len, int rc, const char *leaf, 
  * `anchor`: the directory `dirfd` names for a relative path or under
  * IN_ROOT, `*outside` set as `openat2_dir` sets it, and the caller's root
  * for any other absolute path. An absolute path under BENEATH is -EXDEV
- * before `dirfd` is read, as Linux's path_init answers it. The walk
- * sequence is read once no change is under way (`vfs_seq_wait`), before the
- * anchor's walk, which may sleep, so that a change during that walk or the
- * scoped walk after it trips the replay.
+ * before `dirfd` is read, as Linux's path_init answers it.
  * 0 with the anchor held, or an error.
  */
 static int32_t openat2_anchor(int dirfd, const char *name, uint32_t resolve,
                               struct vfs_scope *scope, char *anchor, int *outside)
 {
-    uint64_t seq;
     char *dir;
     int32_t rc;
 
     if (name[0] == '/' && (resolve & VFS_RESOLVE_BENEATH)) {
         return -EXDEV;
     }
-    vfs_seq_wait(&seq);
     dir = path_buf_get();
     rc = dir ? 0 : -ENOMEM;
     if (rc == 0 && (name[0] != '/' || (resolve & OPENAT2_RESOLVE_ROOT))) {
@@ -6947,7 +6942,6 @@ static int32_t openat2_anchor(int dirfd, const char *name, uint32_t resolve,
     scope->resolve = resolve;
     scope->anchor_real = anchor;
     scope->anchor_len = anchor[1] == '\0' ? 0 : (uint32_t)k_strlen(anchor);
-    scope->seq = seq;
     return 0;
 }
 
@@ -6985,16 +6979,15 @@ static int openat2_magic(const struct vpath *vp, struct vfs_mount *mnt, uint32_t
 
 /* What the checked walk keeps for the ordinary open's replay. */
 struct openat2_checked {
-    uint64_t seq;
     struct vfs_ref xdev; /* held mount root under NO_XDEV, otherwise NULL */
 };
 
 /**
  * The walk of an openat2 path `name` under `resolve` (`vfs_resolve_scoped`),
  * from the directory `dirfd` names: the path it reaches, from the caller's
- * root, into `real`, with the last name it may create after it, and in
- * `checked->seq` the walk sequence from before the walk began, which the
- * replay compares. `walk` has the walk's
+ * root, into `real`, with the last name it may create after it, and the
+ * node it reached, or the parent of that name, kept in the page as the
+ * start of the replay's walk (`path_buf_set_dir`). `walk` has the walk's
  * VFS_WALK_ flags. A link of /proc to an object at the end of the path,
  * /proc/PID/fd/N or a namespace's, which the system call layer follows
  * itself, is judged here as the walk judges one on the way. Under NO_XDEV
@@ -7018,7 +7011,6 @@ static int32_t openat2_walk(int dirfd, const char *name, uint32_t resolve, int w
         return rc;
     }
     rc = vfs_resolve_scoped(&scope, name, walk, &ref, leaf, real);
-    checked->seq = scope.seq;
     vfs_ref_release(&scope.anchor);
     path_buf_put(anchor);
     if (rc < 0) {
@@ -7053,15 +7045,20 @@ static void openat2_xdev_put(struct vfs_ref *ref)
     }
 }
 
+/* The checked walks of one openat2 whose replays each meet a link at the
+ * last name, which a change of that name since its walk put there, before
+ * the call answers -EAGAIN. */
 #define OPENAT2_TRIES 4
 
 /**
  * Open `name` from `dirfd` with the checked open flags `flags` and `how`'s
  * mode and RESOLVE_ flags, `end` as `path_names_dir` gives it, using the
- * path page `real`: walk it under its restrictions, then open the path the
- * walk reached as a replay, and walk again while a rename or a mount races
- * the replay, OPENAT2_TRIES times in all. Returns the descriptor or an
- * error.
+ * path page `real`: walk it under its restrictions, then open what the walk
+ * reached as a replay, which goes on from the node the walk found and so
+ * meets no change elsewhere, a rename or a mount among them. Only a link
+ * put at the last name since the walk sends the call round again, up to
+ * OPENAT2_TRIES walks in all; every other -EAGAIN, the walk's under CACHED
+ * or the open's own, is the answer. Returns the descriptor or an error.
  */
 static long openat2_named(int dirfd, const char *name, const struct open_how *how, int flags,
                           int end, char *real)
@@ -7093,7 +7090,7 @@ static long openat2_named(int dirfd, const char *name, const struct open_how *ho
         }
         vfs_replay(!(resolve &
                      (VFS_RESOLVE_NO_SYMLINKS | VFS_RESOLVE_NO_MAGICLINKS | OPENAT2_RESOLVE_ROOT)),
-                   checked.seq, checked.xdev.mnt);
+                   checked.xdev.mnt);
         rc = open_named(path_name(real), flags, (uint32_t)how->mode, end);
         retry = vfs_replay_end();
         openat2_xdev_put(&checked.xdev);
@@ -7116,11 +7113,17 @@ static long openat2_named(int dirfd, const char *name, const struct open_how *ho
  * first (`openat2_walk`), which answer every refusal, and the open then
  * takes the path that walk reached, which has no `..` and no link in it but
  * a link of /proc to an object the walk allowed, as a replay
- * (`vfs_replay`): the replay answers -EAGAIN when it meets a link or when a
- * rename or a mount has changed the tree since the checked walk began, so
- * the open never reaches a file the checked walk did not. The call then
- * walks again, OPENAT2_TRIES times in all, before it gives the caller
- * -EAGAIN, which Linux gives only for a rename racing a scoped `..`.
+ * (`vfs_replay`) that goes on from the node the walk found, so the open
+ * never reaches a file the checked walk did not. A change of what a path
+ * names during the walk sends the walk round again, as it sends every walk
+ * (`vfs_resolve_scoped`), and a change after it, a rename or a mount
+ * elsewhere, leaves the replay alone, so that the call finishes while
+ * renames go on; Linux answers -EAGAIN to a rename or a mount that races a
+ * scoped `..`. The replay answers -EAGAIN when it meets a link, which only
+ * a change of the last name puts there, and the call then walks again,
+ * OPENAT2_TRIES times in all, before it gives the caller -EAGAIN. Under
+ * CACHED a name the name cache lacks is -EAGAIN, which the call answers
+ * without walking again, as Linux's cached lookup does.
  */
 long sys_openat2(isr_params_t *params)
 {

@@ -1773,7 +1773,6 @@ static void departed_proc_walks(void)
         struct vfs_scope scope = {.anchor = start, .anchor_real = "/proc/7/ns", .anchor_len = 10};
         struct walk_record record = {.scope = &scope};
 
-        vfs_seq_read(&scope.seq);
         scope.resolve = VFS_RESOLVE_BENEATH;
         check(resolve_full(NULL, "..", 0, &found, NULL, 0, &record) == -EXDEV,
               "BENEATH refuses the parent of the held directory");
