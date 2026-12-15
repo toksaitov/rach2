@@ -36,6 +36,8 @@ Preparing the remote desktop, which keeps its programs between connections:
 
 `line.sh -d 60 -r 5000 -l 1 COMMAND` runs a command behind a line of 60 ms round trip, 5 Mbit/s and 1% loss, in both directions, and needs root and `iptables`. The rest of the machine keeps its own line. A server on the same machine is then at 10.92.0.1.
 
+Without root, add `-t HOST:3389` and connect to 10.92.0.1:3389: two relays carry that one service over the line. The loss then meets a relay's TCP and not the server's, so a figure that compares how two servers take loss needs root. It needs socat, which `nix-build rdp/measure -A desktop -o LINK` puts in `LINK/bin`.
+
 ## Results
 
 Each line begins `measure: WORKLOAD:`. A time is given as its median, its 95th and 99th percentiles and the most, each a value that was measured.
@@ -63,9 +65,10 @@ Each line begins `measure: WORKLOAD:`. A time is given as its median, its 95th a
 * The pinned FreeRDP is built without RDP's UDP transport, so the figures are TCP's.
 * The delay of `scroll` and `drag` includes the browser's and the window manager's own, so use the same browser on every server.
 * Colours are compared only by `look -c`.
+* `line.sh` as root, to a server beyond the machine, is not tried yet: the testing host gives its users no root.
 
 ## Tests
 
 * `make -C rdp/measure check` reads markers, changes, likeness and times from pictures it draws itself, sharp and blurred. The Nix build runs it.
-* `sh rdp/measure/try.sh sample OUT` measures FreeRDP's sample server. On 2026-12-16, on the testing host, the median delay was 1.7 ms directly and 61.8 ms behind a line of 60 ms, and a server stopped for 700 ms gave one answer after 642 ms, the stop having begun between two inputs.
+* `sh rdp/measure/try.sh sample OUT` measures FreeRDP's sample server. On 2026-12-16, on the testing host, the median delay was 1.6 ms directly, 61.5 ms behind a line of 60 ms and 61.8 ms behind the same line by the relays, and a server stopped for 700 ms gave one answer after 653 ms, the stop having begun between two inputs.
 * `sh rdp/measure/try.sh desktop OUT` runs the other four on a small X desktop that FreeRDP's shadow server shows. The clip is first played at 6 frames a second, which that server can send: 121 distinct frames were counted in 19.9 s, none missed. At full speed the same server sent 9 frames a second.

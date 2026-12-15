@@ -12,37 +12,76 @@
 #   -j MS    how far each way's delay wanders
 #   -l PCT   the packets lost each way, in percent
 #   -r KBIT  the line's rate each way; its queue then holds 200 ms
+#   -t HOST:PORT
+#            carry one TCP service alone, without root: the command finds it
+#            at 10.92.0.1:PORT
 #
-# It needs root, for the namespaces and, while it runs, for forwarding and
-# address translation of 10.92.1.0/30. A user without root can try it with
-# the server in the same private namespace: `unshare -cnm --keep-caps sh -c 'SERVER &
-# line.sh ... CLIENT'`. Everything it sets up goes when the command ends.
+# Without -t it needs root, for the namespaces and, while it runs, for
+# forwarding and address translation of 10.92.1.0/30. With -t everything is
+# in a user namespace, and two relays, socat's, join the service to the near
+# end of the line over a UNIX socket, which no network namespace bounds. The
+# loss then meets the near relay's TCP and not the server's, and the relays'
+# buffers are small, so that the server feels the line's rate. A server in
+# the caller's own private namespace needs neither: `unshare -cnm --keep-caps
+# sh -c 'SERVER & line.sh ... CLIENT'`. Everything goes when the command ends.
 #
-# Usage: line.sh [-d MS] [-j MS] [-l PCT] [-r KBIT] COMMAND [ARG ...]
+# Usage: line.sh [-d MS] [-j MS] [-l PCT] [-r KBIT] [-t HOST:PORT]
+#                COMMAND [ARG ...]
 #
 set -eu
+
+# usage: say how to call it, and fail.
+usage() {
+    echo "usage: line.sh [-d MS] [-j MS] [-l PCT] [-r KBIT] [-t HOST:PORT] COMMAND [ARG ...]" >&2
+    exit 2
+}
 
 DELAY=0
 JITTER=0
 LOSS=0
 RATE=0
-while getopts d:j:l:r: opt; do
+SERVICE=
+while getopts d:j:l:r:t: opt; do
     case $opt in
     d) DELAY=$OPTARG ;;
     j) JITTER=$OPTARG ;;
     l) LOSS=$OPTARG ;;
     r) RATE=$OPTARG ;;
-    *)
-        echo "usage: line.sh [-d MS] [-j MS] [-l PCT] [-r KBIT] COMMAND [ARG ...]" >&2
-        exit 2
-        ;;
+    t) SERVICE=$OPTARG ;;
+    *) usage ;;
     esac
 done
 shift $((OPTIND - 1))
-[ $# -gt 0 ] || {
-    echo "usage: line.sh [-d MS] [-j MS] [-l PCT] [-r KBIT] COMMAND [ARG ...]" >&2
-    exit 2
-}
+[ $# -gt 0 ] || usage
+
+# The outer half of -t: the far relay, which reaches the service, and this
+# script again in a user namespace, where LINE_SOCKET and LINE_PORT tell it
+# of the socket and the port.
+if [ -n "$SERVICE" ]; then
+    case $SERVICE in
+    *:*[!0-9]* | *: | :*) usage ;;
+    *:*) ;;
+    *) usage ;;
+    esac
+    command -v socat > /dev/null || {
+        echo "line.sh: socat: not found; -t relays the service with it" >&2
+        exit 1
+    }
+    work=$(mktemp -d)
+    relay=
+    trap '[ -z "$relay" ] || kill "$relay" 2> /dev/null || true; rm -rf "$work"' EXIT
+    trap 'exit 130' HUP INT TERM
+    socat -d0 "UNIX-LISTEN:$work/line,fork" "TCP:$SERVICE,nodelay,rcvbuf=65536" &
+    relay=$!
+    until [ -S "$work/line" ]; do
+        kill -0 "$relay" || exit 1
+        sleep 0.05
+    done
+    status=0
+    LINE_SOCKET=$work/line LINE_PORT=${SERVICE##*:} unshare -cnm --keep-caps \
+        sh "$0" -d "$DELAY" -j "$JITTER" -l "$LOSS" -r "$RATE" "$@" || status=$?
+    exit "$status"
+fi
 
 # Beyond this machine the packets need forwarding and this machine's address.
 BEYOND=
@@ -56,6 +95,7 @@ fi
 
 LINE=
 FAR=
+RELAY=
 FORWARD=
 NAT=
 
@@ -67,6 +107,7 @@ cleanup() {
     [ -z "$NAT" ] || iptables -D FORWARD -s 10.92.1.0/30 -j ACCEPT || true
     [ -z "$NAT" ] || iptables -D FORWARD -d 10.92.1.0/30 -j ACCEPT || true
     [ -z "$FORWARD" ] || echo "$FORWARD" > /proc/sys/net/ipv4/ip_forward
+    [ -z "$RELAY" ] || kill "$RELAY" 2> /dev/null || true
     [ -z "$FAR" ] || kill "$FAR" 2> /dev/null || true
     [ -z "$LINE" ] || kill "$LINE" 2> /dev/null || true
     wait
@@ -140,6 +181,17 @@ if [ -n "$BEYOND" ]; then
     iptables -t nat -A POSTROUTING -s 10.92.1.0/30 -j MASQUERADE
     iptables -I FORWARD -s 10.92.1.0/30 -j ACCEPT
     iptables -I FORWARD -d 10.92.1.0/30 -j ACCEPT
+fi
+
+# The inner half of -t: the near relay.
+if [ -n "${LINE_SOCKET-}" ]; then
+    socat -d0 "TCP-LISTEN:$LINE_PORT,bind=10.92.0.1,reuseaddr,fork,nodelay,sndbuf=131072" \
+        "UNIX-CONNECT:$LINE_SOCKET" &
+    RELAY=$!
+    until ss -ltn "sport = :$LINE_PORT" | grep -q LISTEN; do
+        kill -0 "$RELAY" || exit 1
+        sleep 0.05
+    done
 fi
 
 status=0
