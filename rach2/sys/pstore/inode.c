@@ -514,7 +514,7 @@ static int pstore_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t fla
         base = pstore_base;
     }
     mnt->bind_of = base;
-    k_strncpy(mnt->bind_root, "/", sizeof(mnt->bind_root));
+    mnt->bind_root = vfs_text_root;
     if (root.ino == 0) {
         root.ino = 1;
         rtc_coarse_realtime(&root.time_s, &root.time_ns);

@@ -74,7 +74,8 @@ struct userns init_userns = {{1, 0xEFFFFFFDu, NS_USER, NULL},
                              NULL,
                              NULL};
 struct pidns init_pidns = {{1, 0xEFFFFFFCu, NS_PID, NULL}, NULL, 0, 0, 1, 0, 1};
-struct mntns init_mntns = {{1, 0xF0000000u, NS_MNT, NULL}, 0, 0, NULL, NULL};
+struct mntns init_mntns = {{1, 0xF0000000u, NS_MNT, NULL}, 0, 0, 0, NULL, NULL,
+                           {NULL, SPINLOCK_INIT, {0}}};
 struct netns init_netns = {{1, 0xF0000098u, NS_NET, NULL}, NULL};
 struct utsns init_utsns = {{1, 0xEFFFFFFEu, NS_UTS, NULL}, "rach2", "(none)"};
 struct ipcns init_ipcns = {{1, 0xEFFFFFFFu, NS_IPC, NULL}, NULL};
@@ -897,6 +898,37 @@ uint32_t pid_nums_seen(const struct pid_nums *n, uint32_t kid)
     return n->ns ? pid_number(n->ns, n->nr, kid, v) : 0;
 }
 
+struct mntns *mntns_get(struct mntns *ns)
+{
+    ns_get(&ns->c);
+    return ns;
+}
+
+struct mntns *mntns_of_id(uint32_t id)
+{
+    struct mntns *ns = id == init_mntns.id ? &init_mntns : mnt_list;
+
+    while (ns && ns->id != id) {
+        ns = ns->next;
+    }
+    return ns;
+}
+
+struct userns *mntns_owner(const struct mntns *ns)
+{
+    return ns->c.owner ? ns->c.owner : &init_userns;
+}
+
+void mntns_touch(uint32_t id)
+{
+    struct mntns *ns = mntns_of_id(id);
+
+    if (ns) {
+        ns->changes++;
+        wq_wake_all(&ns->changed);
+    }
+}
+
 struct pidns *pidns_get(struct pidns *ns)
 {
     ns_get(&ns->c);
@@ -1307,7 +1339,8 @@ static struct mntns *mntns_new(const struct mntns *from, struct userns *owner, u
         *err = -ENOMEM;
         return NULL;
     }
-    if (idset_add(&mnt_ids, id) != 0 || vfs_mntns_copy(from->id, id) != 0) {
+    if (idset_add(&mnt_ids, id) != 0 ||
+        vfs_mntns_copy(from->id, id, owner != mntns_owner(from)) != 0) {
         idset_del(&mnt_ids, id);
         ns_put(&owner->c);
         kfree(ns);

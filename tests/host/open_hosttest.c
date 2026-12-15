@@ -6239,7 +6239,7 @@ static void departed_proc_open(void)
     proc_root.pid = 7;
     proc_root.pidns_ino = 1;
     cwd_owner.ino = 31;
-    k_memcpy(cwd_proc.covered_path, "/proc", 6);
+    cwd_proc.covered_path = "/proc";
     fd = synth_open_dir(&proc_root, O_PATH | O_DIRECTORY, &cwd_owner);
     check(fd >= 0, "O_PATH opens the original directory after reap");
     synth_mount_record(fd, &ref, &proc_root, O_PATH);

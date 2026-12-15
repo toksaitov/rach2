@@ -195,6 +195,12 @@ musl/splicesockmusl
 # inotify on device nodes: opens and last closes, in /dev, on a tmpfs and of a
 # pseudo-terminal's slave.
 musl/devwatchmusl
+# shared, slave, private and unbindable mounts, MS_MOVE, and unmounts that
+# propagation passes on.
+musl/mountpropmusl
+# /proc/PID/mountinfo of other namespaces and roots, its poll, and long text in
+# it and in environ.
+musl/mountinfomusl
 # memfd_create, its descriptor and name, and each seal.
 musl/memfdmusl
 # Memory seals, remote advice and release, cache counts and secret memory.

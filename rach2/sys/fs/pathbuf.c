@@ -242,14 +242,14 @@ void path_buf_set_mount(char *buf, struct vfs_mount *mnt)
  * for a directory marked as outside that root. Return its visible prefix. */
 static const char *mount_prefix(const process_t *p, const struct vfs_mount *mnt, const char *path)
 {
-    char root[VFS_COVERED_PATH_MAX];
+    char *root;
     struct vfs_ref ref;
-    const char *place = mnt->covered_path;
-    size_t len;
+    const char *place;
+    size_t len = 0;
     int rc;
 
     if (!p->fs->root_mnt || (path[0] == '/' && path[1] == '/')) {
-        return place;
+        return mnt->covered_path;
     }
     ref.mnt = p->fs->root_mnt;
     ref.node = p->fs->root_node;
@@ -257,22 +257,20 @@ static const char *mount_prefix(const process_t *p, const struct vfs_mount *mnt,
         return NULL;
     }
     vfs_ref_hold(&ref);
-    rc = vfs_node_path(ref.mnt, ref.node, root, sizeof(root));
+    root = kmalloc(VFS_COVERED_PATH_MAX);
+    rc = root ? vfs_node_path(ref.mnt, ref.node, root, VFS_COVERED_PATH_MAX) : -ENOMEM;
     vfs_ref_release(&ref);
-    if (rc != 0) {
-        return NULL;
+    place = mnt->covered_path;
+    if (rc == 0 && (root[0] != '/' || root[1])) {
+        while (root[len] && place[len] == root[len]) {
+            len++;
+        }
+        if (root[len] || (place[len] && place[len] != '/')) {
+            rc = -ENOENT;
+        }
     }
-    if (root[0] == '/' && !root[1]) {
-        return place;
-    }
-    len = 0;
-    while (root[len] && place[len] == root[len]) {
-        len++;
-    }
-    if (root[len] || (place[len] && place[len] != '/')) {
-        return NULL;
-    }
-    return place + len;
+    kfree(root);
+    return rc == 0 ? place + len : NULL;
 }
 
 struct vfs_mount *path_buf_mount(const char **path, void **node)

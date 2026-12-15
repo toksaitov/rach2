@@ -324,11 +324,13 @@ static const char *procfs_kind_name(const struct vpath *vp)
 struct procfs_file {
     char *data; /* the text, from the heap; NULL for a file with no snapshot */
     int len;
-    int origin_pid;  /* the process or thread, or the entry or key above */
-    int origin_file; /* SYNTH_PROC_*, or SYNTH_SYS_UEVENT for any /sys file */
-    int origin_task; /* the process whose task/<origin_pid> it came from, or 0;
-                      * for a /sys file, its node << 8 | its attribute */
-    struct mm *mm;   /* /proc/<pid>/mem: a hold on the address space it allowed */
+    int origin_pid;          /* the process or thread, or the entry or key above */
+    int origin_file;         /* SYNTH_PROC_*, or SYNTH_SYS_UEVENT for any /sys file */
+    int origin_task;         /* the process whose task/<origin_pid> it came from,
+                              * or 0; for a /sys file, its node << 8 | its
+                              * attribute */
+    struct mm *mm;           /* /proc/<pid>/mem: a hold on the address space it allowed */
+    struct mount_view *view; /* whose mounts a table shows, or NULL */
     /* A file of /proc/sys/user: the user namespace of the opener, held, whose
      * limit each read and write reaches, as Linux's inode keeps the table
      * header its open found (`procfs_open_sysctl`); NULL for another. */
@@ -3709,7 +3711,7 @@ static void anon_target(struct procfs_text *t, const fd_entry_t *e)
     ap_str(t, e->priv ? ((const struct anon_obj *)e->priv)->name : "[unknown]");
 }
 
-static void mount_reader_root(char *prefix);
+static char *mount_root_path(const process_t *p);
 static const char *path_seen(const char *path, const char *prefix);
 
 /**
@@ -3723,12 +3725,11 @@ static void synth_dir_target(struct procfs_text *t, const fd_entry_t *e)
     char path[64];
 
     if (e->ofd && e->ofd->dirpath) {
-        char prefix[VFS_COVERED_PATH_MAX];
-        const char *seen;
+        char *prefix = mount_root_path(current_proc);
+        const char *seen = path_seen(e->ofd->dirpath, prefix ? prefix : "");
 
-        mount_reader_root(prefix);
-        seen = path_seen(e->ofd->dirpath, prefix);
         ap_str(t, seen ? seen : e->ofd->dirpath);
+        kfree(prefix);
     } else if (sd) {
         synth_dir_path(sd->kind, sd->pid, sd->tid, path, (int)sizeof(path));
         ap_str(t, path);
@@ -5235,33 +5236,37 @@ static int procfs_gen_usb(struct procfs_text *t)
     return t->nomem ? -1 : t->len;
 }
 
-/** Whether entry `i` of the mount table, `m`, is listed in /proc/mounts:
- * a mount the reader's mount namespace sees but the memfd mount, which has
- * no place in the tree; the root, /dev and /proc as they are, and every
- * other mount while it is active and its device is present. */
-static int procfs_mount_listed(int i, const struct vfs_mount *m)
+/** Whether entry `i` of the mount table, `m`, is listed in the tables of the
+ * mount namespace `ns`: a mount that namespace sees but the memfd mount,
+ * which has no place in the tree; the root, /dev and /proc as they are, and
+ * every other mount while it is active and its device is present. */
+static int procfs_mount_listed(int i, const struct vfs_mount *m, const struct mntns *ns)
 {
-    if (!m || m == vfs_memfd_mount() || !vfs_mount_seen(m)) {
+    if (!m || m == vfs_memfd_mount() || !idset_has(&m->ns_seen, ns->id)) {
         return 0;
     }
     return i < 3 || (m->state == VFS_ACTIVE && !vfs_mount_gone(m));
 }
 
-/** The path of the reader's root from the root of the mount table into
- * `prefix`, of VFS_COVERED_PATH_MAX bytes, as an empty string for the root
- * of the mount table, or when the path cannot be had, so that the table is
- * shown whole. */
-static void mount_reader_root(char *prefix)
+/** The path of the root of `p` from the root of the mount table, from the
+ * heap, as an empty string for the root of the mount table, or when the path
+ * cannot be had, so that a table is shown whole; NULL when the heap has no
+ * room. May sleep. */
+static char *mount_root_path(const process_t *p)
 {
+    char *prefix = kmalloc(VFS_COVERED_PATH_MAX);
     struct vfs_ref root;
     int rc = -ENOENT;
 
-    prefix[0] = '\0';
-    if (!current_proc || !current_proc->fs || !current_proc->fs->root_mnt) {
-        return;
+    if (!prefix) {
+        return NULL;
     }
-    root.mnt = current_proc->fs->root_mnt;
-    root.node = current_proc->fs->root_node;
+    prefix[0] = '\0';
+    if (!p || !p->fs || !p->fs->root_mnt) {
+        return prefix;
+    }
+    root.mnt = p->fs->root_mnt;
+    root.node = p->fs->root_node;
     if (root.node == root.mnt->root) {
         k_strncpy(prefix, root.mnt->covered_path, VFS_COVERED_PATH_MAX);
         rc = 0;
@@ -5275,6 +5280,62 @@ static void mount_reader_root(char *prefix)
     if (rc != 0 || (prefix[0] == '/' && prefix[1] == '\0')) {
         prefix[0] = '\0';
     }
+    return prefix;
+}
+
+/*
+ * The tables of mounts. A file of one shows the mounts of the process it is
+ * of, whoever reads it: those its mount namespace sees at or below its root,
+ * both as they were at the open, as on Linux (`mounts_open_common`,
+ * fs/proc_namespace.c). The file holds the two, so it goes on showing the
+ * namespace's table when the process is gone or has left it.
+ */
+struct mount_view {
+    struct mntns *ns;
+    struct vfs_mount *root; /* the mount of the process's root, counted */
+    /* The path of a root that is not its mount's root; NULL for one that
+     * is, whose path is the mount's place. */
+    char *prefix;
+    uint32_t seen; /* the namespace's `changes` at the last poll */
+};
+
+/** Let go of `v`, which may be NULL. */
+static void mount_view_free(struct mount_view *v)
+{
+    if (v) {
+        vfs_desc_drop(v->root);
+        ns_put(&v->ns->c);
+        kfree(v->prefix);
+        kfree(v);
+    }
+}
+
+/** The tables' view of the process `p`, into `*out`: 0; -EINVAL for one with
+ * no root any more, as Linux answers; or -ENOMEM. May sleep. */
+static int mount_view_new(const process_t *p, struct mount_view **out)
+{
+    struct mount_view *v;
+
+    if (!p || !p->fs) {
+        return -EINVAL;
+    }
+    v = kzalloc(sizeof(*v));
+    if (!v) {
+        return -ENOMEM;
+    }
+    v->ns = mntns_get(proc_mntns(p));
+    v->seen = v->ns->changes;
+    v->root = p->fs->root_mnt ? p->fs->root_mnt : vfs_root_mount();
+    vfs_desc_open(v->root);
+    if (p->fs->root_mnt && p->fs->root_node != p->fs->root_mnt->root) {
+        v->prefix = mount_root_path(p);
+        if (!v->prefix) {
+            mount_view_free(v);
+            return -ENOMEM;
+        }
+    }
+    *out = v;
+    return 0;
 }
 
 /** The path `path`, from the root of the mount table, as a reader whose
@@ -5296,26 +5357,31 @@ static const char *path_seen(const char *path, const char *prefix)
     return path[n] ? path + n : "/";
 }
 
-/** The mount point of `m` as a reader whose root's path is `prefix` sees it
- * (`path_seen`), or NULL for a mount outside that root, which the reader
- * cannot reach and the tables leave out, as Linux does. */
-static const char *mount_point_seen(const struct vfs_mount *m, const char *prefix)
+/** The mount point of `m` as the process of the view `v` sees it, or NULL
+ * for a mount outside its root, which it cannot reach and the tables leave
+ * out, as Linux does. */
+static const char *mount_point_seen(const struct vfs_mount *m, const struct mount_view *v)
 {
-    return path_seen(m->covered_path, prefix);
+    const char *root = v->prefix ? v->prefix : v->root->covered_path;
+
+    if (!vfs_mount_within(m, v->root)) {
+        return NULL;
+    }
+    return path_seen(m->covered_path, root[0] == '/' && root[1] == '\0' ? "" : root);
 }
 
-/** The index of the listed mount made next after the one whose `seq` is
- * `after`, as `procfs_mount_listed` lists them, or -1 when none is; with
- * `first`, the one made first. The tables list the mounts in the order
- * they were made, so that a mount over another's root follows it. */
-static int mount_next_made(uint32_t after, int first)
+/** The index of the mount the view `v` lists that was made next after the
+ * one whose `seq` is `after`, or -1 when none was; with `first`, the one
+ * made first. The tables list the mounts in the order they were made, so
+ * that a mount over another's root follows it. */
+static int mount_next_made(const struct mount_view *v, uint32_t after, int first)
 {
     int i, best = -1;
 
     for (i = 0; i < vfs_mount_slots(); i++) {
         struct vfs_mount *m = vfs_mount_at(i);
 
-        if (procfs_mount_listed(i, m) && (first || m->seq > after) &&
+        if (procfs_mount_listed(i, m, v->ns) && (first || m->seq > after) &&
             (best < 0 || m->seq < vfs_mount_at(best)->seq)) {
             best = i;
         }
@@ -5496,30 +5562,46 @@ static void ap_mount_options(struct procfs_text *t, const struct vfs_mount *m)
     ap_fs_options(t, m);
 }
 
-/**
- * Render /proc/mounts in the six-field fstab shape `df` and `mount` parse:
- * the root, then /dev and /proc, which are real mounts to every program
- * that walks this file, then every other mount in the order they were made,
- * each with its source as the caller gave it, its mount point from the
- * reader's root, its type and its options. A mount outside the reader's
- * root is left out.
- */
-static int procfs_gen_mounts(struct procfs_text *t)
+/** Append the field `s` of a table of mounts, its blanks and backslashes as
+ * a backslash and three octal digits, as Linux's `mangle` writes them. */
+static void ap_mangled(struct procfs_text *t, const char *s)
 {
-    char prefix[VFS_COVERED_PATH_MAX];
+    for (; *s; s++) {
+        if (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\\' || *s == '#') {
+            unsigned char c = (unsigned char)*s;
+
+            ap_ch(t, '\\');
+            ap_ch(t, (char)('0' + (c >> 6)));
+            ap_ch(t, (char)('0' + ((c >> 3) & 7)));
+            ap_ch(t, (char)('0' + (c & 7)));
+        } else {
+            ap_ch(t, *s);
+        }
+    }
+}
+
+/**
+ * Render /proc/PID/mounts for the view `v` in the six-field fstab shape `df`
+ * and `mount` parse: the root, then /dev and /proc, which are real mounts to
+ * every program that walks this file, then every other mount in the order
+ * they were made, each with its source as the caller gave it, its mount
+ * point from the process's root, its type and its options. A mount outside
+ * that root is left out.
+ */
+static int procfs_gen_mounts(struct procfs_text *t, const struct mount_view *v)
+{
     int i;
 
-    mount_reader_root(prefix);
-    for (i = mount_next_made(0, 1); i >= 0; i = mount_next_made(vfs_mount_at(i)->seq, 0)) {
+    for (i = mount_next_made(v, 0, 1); i >= 0; i = mount_next_made(v, vfs_mount_at(i)->seq, 0)) {
         struct vfs_mount *m = vfs_mount_at(i);
-        const char *point = mount_point_seen(m, prefix);
+        const char *point = mount_point_seen(m, v);
 
         if (!point) {
             continue;
         }
-        ap_str(t, procfs_mount_source(i, m));
+        ap_mangled(t, procfs_mount_source(i, m));
         ap_ch(t, ' ');
-        ap_str(t, point);
+        ap_mangled(t, point);
         ap_ch(t, ' ');
         ap_str(t, m->type->name);
         ap_ch(t, ' ');
@@ -5583,66 +5665,89 @@ uint32_t procfs_synth_mount_id(uint64_t dev, const struct vfs_mount *hint)
     return 0;
 }
 
+/** Append the fields that tell how the mount `m` passes on mounts, each
+ * after a blank, as Linux's `show_mountinfo` does: its peer group, the group
+ * it receives from and, when the view has no mount of that one, the nearest
+ * above it that it has. */
+static void ap_propagation(struct procfs_text *t, const struct vfs_mount *m,
+                           const struct mount_view *v)
+{
+    uint32_t from;
+
+    if (m->group) {
+        ap_str(t, " shared:");
+        ap_u32(t, m->group);
+    }
+    if (m->master) {
+        ap_str(t, " master:");
+        ap_u32(t, m->master);
+        from = vfs_mount_sender(m, v->ns->id, v->root);
+        if (from && from != m->master) {
+            ap_str(t, " propagate_from:");
+            ap_u32(t, from);
+        }
+    }
+    if (m->unbindable) {
+        ap_str(t, " unbindable");
+    }
+}
+
+/** Append the first three fields of the mountinfo line of `m`, the entry
+ * `i`: its id, its parent's, and its device's numbers. */
+static void ap_mount_ids(struct procfs_text *t, int i, const struct vfs_mount *m)
+{
+    int parent = m->parent ? vfs_mount_index(m->parent) : i;
+    uint32_t dev = procfs_mount_dev(vfs_mount_index(vfs_mount_base(m)), vfs_mount_base(m));
+
+    ap_u32(t, (uint32_t)i + 1);
+    ap_ch(t, ' ');
+    ap_u32(t, (uint32_t)parent + 1);
+    ap_ch(t, ' ');
+    ap_u32(t, (dev >> 8) & 0xfff);
+    ap_ch(t, ':');
+    ap_u32(t, (dev & 0xff) | ((dev >> 12) & 0xfff00));
+}
+
 /**
  * Render /proc/<pid>/mountinfo, the table util-linux's libmount reads, one
- * line for each mount of /proc/mounts in its order, which bubblewrap reads
- * to find the mount it has just made at the path a descriptor of it gives,
- * and so a mount point is a path from the reader's root: the mount's id, its
- * parent's, the major and minor numbers of the device stat gives its files,
- * the root of the mount within its file system, its mount point, its
- * options, a hyphen where Linux puts its propagation fields, its type, its
- * source and the file system's options. The id is the entry's index plus
+ * line for each mount of /proc/<pid>/mounts in its order, which bubblewrap
+ * reads to find the mount it has just made at the path a descriptor of it
+ * gives, and so a mount point is a path from the process's root: the mount's
+ * id, its parent's, the major and minor numbers of the device stat gives its
+ * files, the root of the mount within its file system, its mount point, its
+ * options, how it passes on mounts (`ap_propagation`), a hyphen, its type,
+ * its source and the file system's options. The id is the entry's index plus
  * one, and a mount with no parent, the root or a namespace's copy of it, is
  * its own parent; one whose parent is hidden, as after pivot_root, gives
  * the hidden parent's id, as Linux gives the id of a parent outside the
- * reader's view. A bind mount has the device of the
- * mount it shows and the path of its root within that file system. The
- * table is the reader's, whatever process the file is of: it leaves out the
- * mounts the reader's mount namespace does not see (`procfs_mount_listed`).
+ * process's view. A bind mount has the device of the mount it shows and the
+ * path of its root within that file system.
  */
-static int procfs_gen_mountinfo(struct procfs_text *t)
+static int procfs_gen_mountinfo(struct procfs_text *t, const struct mount_view *v)
 {
-    char prefix[VFS_COVERED_PATH_MAX];
-    int i, j;
+    int i;
 
-    mount_reader_root(prefix);
-    for (i = mount_next_made(0, 1); i >= 0; i = mount_next_made(vfs_mount_at(i)->seq, 0)) {
+    for (i = mount_next_made(v, 0, 1); i >= 0; i = mount_next_made(v, vfs_mount_at(i)->seq, 0)) {
         struct vfs_mount *m = vfs_mount_at(i);
-        const char *point = mount_point_seen(m, prefix);
-        uint32_t dev;
-        int parent = i + 1, base = i;
+        const char *point = mount_point_seen(m, v);
 
         if (!point) {
             continue;
         }
-        for (j = 0; j < vfs_mount_slots(); j++) {
-            if (m->parent && vfs_mount_at(j) == m->parent) {
-                parent = j + 1;
-            }
-            if (vfs_mount_at(j) == vfs_mount_base(m)) {
-                base = j;
-            }
-        }
-        dev = procfs_mount_dev(base, vfs_mount_base(m));
-        ap_u32(t, (uint32_t)i + 1);
+        ap_mount_ids(t, i, m);
         ap_ch(t, ' ');
-        ap_u32(t, (uint32_t)parent);
+        ap_mangled(t, m->bind_of ? m->bind_root : "/");
         ap_ch(t, ' ');
-        ap_u32(t, (dev >> 8) & 0xfff);
-        ap_ch(t, ':');
-        ap_u32(t, (dev & 0xff) | ((dev >> 12) & 0xfff00));
-        ap_ch(t, ' ');
-        ap_str(t, m->bind_of ? m->bind_root : "/");
-        ap_ch(t, ' ');
-        ap_str(t, point);
+        ap_mangled(t, point);
         ap_ch(t, ' ');
         ap_str(t, (vfs_mount_flags(m) & VFS_MS_RDONLY) ? "ro" : "rw");
         ap_flag_words(t, vfs_mount_flags(m), mount_words,
                       (int)(sizeof(mount_words) / sizeof(mount_words[0])));
+        ap_propagation(t, m, v);
         ap_str(t, " - ");
         ap_str(t, m->type->name);
         ap_ch(t, ' ');
-        ap_str(t, procfs_mount_source(i, m));
+        ap_mangled(t, procfs_mount_source(i, m));
         ap_str(t, vfs_sb_rdonly(m) ? " ro" : " rw");
         ap_flag_words(t, vfs_mount_base(m)->flags, sb_words,
                       (int)(sizeof(sb_words) / sizeof(sb_words[0])));
@@ -8749,7 +8854,8 @@ static int procfs_gen_sysfile(struct procfs_text *t, const struct vpath *vp, int
 
 /* The operations of a descriptor of /proc or /sys. */
 
-static int procfs_render(struct procfs_text *t, const struct vpath *vp, int pid, int *key);
+static int procfs_render(struct procfs_text *t, const struct vpath *vp, int pid, int *key,
+                         const struct mount_view *view);
 static int procfs_needs_pid(int kind);
 
 /**
@@ -8762,7 +8868,7 @@ static int procfs_regen(struct procfs_file *f)
 {
     struct procfs_text text;
     int key = f->gen_pid;
-    int len = procfs_render(&text, &f->vp, f->gen_pid, &key);
+    int len = procfs_render(&text, &f->vp, f->gen_pid, &key, f->view);
 
     if (len < 0) {
         return len == -ENOENT && procfs_needs_pid(f->vp.kind) ? -ESRCH : len;
@@ -8847,14 +8953,24 @@ static int32_t procfs_write(fd_entry_t *e, const char __user *buf, uint32_t coun
     return -EBADF;
 }
 
-/** POLLIN of `events`, with no wait queue: a read never waits. */
+/** POLLIN of `events`, with no wait queue, since a read never waits; but on
+ * a table of mounts POLLERR and POLLPRI too when the namespace's mounts
+ * changed since the last poll or the open, with the queue a change wakes, as
+ * Linux's `mounts_poll` answers. */
 static short procfs_poll(fd_entry_t *e, short events, struct wait_queue **wq)
 {
-    (void)e;
+    struct procfs_file *f = (struct procfs_file *)e->priv;
+    struct mount_view *v = f ? f->view : NULL;
+    short got = (short)(events & (v ? POLLIN | POLLRDNORM : POLLIN));
+
     if (wq) {
-        *wq = NULL;
+        *wq = v ? &v->ns->changed : NULL;
     }
-    return (short)(events & POLLIN);
+    if (v && v->seen != v->ns->changes) {
+        v->seen = v->ns->changes;
+        got |= (short)(POLLERR | (events & POLLPRI));
+    }
+    return got;
 }
 
 /** -ENOTTY for every request. */
@@ -8877,6 +8993,7 @@ static void procfs_close(fd_entry_t *e)
         procfs_owner_drop(&f->own);
         e->priv = NULL;
         mm_unhold(f->mm);
+        mount_view_free(f->view);
         if (f->userns) {
             ns_put(&f->userns->c);
         }
@@ -12603,10 +12720,6 @@ static int procfs_gen_pid_file(struct procfs_text *t, int pid, const struct vpat
         return procfs_gen_statm(t, pid);
     case SYNTH_PROC_AUXV:
         return procfs_gen_auxv(t, pid);
-    case SYNTH_PROC_PIDMOUNTS:
-        return procfs_gen_mounts(t);
-    case SYNTH_PROC_MOUNTINFO:
-        return procfs_gen_mountinfo(t);
     case SYNTH_PROC_COMM:
         return procfs_gen_comm(t, pid);
     case SYNTH_PROC_LIMITS:
@@ -12810,8 +12923,6 @@ static int procfs_gen_text(struct procfs_text *t, const struct vpath *vp, int pi
         len = procfs_sysctl_text(t, vp->sysent, NULL);
         len = len < 0 ? len : t->len;
         *key = vp->sysent;
-    } else if (vp->kind == VNODE_PROC_MOUNTS) {
-        len = procfs_gen_mounts(t);
     } else if (procfs_is_device_text(vp->kind)) {
         len = procfs_gen_device_text(t, vp, key);
     } else if (vp->kind == VNODE_PROC_USB) {
@@ -12844,15 +12955,23 @@ static int procfs_gen_text(struct procfs_text *t, const struct vpath *vp, int pi
 
 /**
  * Render the file `vp` names into `t`, as `procfs_gen_text` does, which this
- * starts: its length, with the text in `t->buf` for the caller to free, or
- * a negative error with nothing to free, -ENOMEM when the heap ran out.
+ * starts, or a table of mounts for its `view`: its length, with the text in
+ * `t->buf` for the caller to free, or a negative error with nothing to free,
+ * -ENOMEM when the heap ran out.
  */
-static int procfs_render(struct procfs_text *t, const struct vpath *vp, int pid, int *key)
+static int procfs_render(struct procfs_text *t, const struct vpath *vp, int pid, int *key,
+                         const struct mount_view *view)
 {
     int len;
 
     procfs_text_init(t);
-    len = procfs_gen_text(t, vp, pid, key);
+    if (view) {
+        len = vp->kind == VNODE_PROC_FILE && vp->procfile == SYNTH_PROC_MOUNTINFO
+                  ? procfs_gen_mountinfo(t, view)
+                  : procfs_gen_mounts(t, view);
+    } else {
+        len = procfs_gen_text(t, vp, pid, key);
+    }
     /* -1 from a generator that ran out of heap is not -EPERM. */
     if (len < 0 || t->nomem) {
         kfree(t->buf);
@@ -12974,9 +13093,26 @@ static void procfs_note_origin(struct procfs_file *f, const struct vpath *vp, in
     }
 }
 
+/** Whether the file `vp` is a table of mounts. */
+static int procfs_is_mounts(const struct vpath *vp)
+{
+    return vp->kind == VNODE_PROC_MOUNTS ||
+           (vp->kind == VNODE_PROC_FILE &&
+            (vp->procfile == SYNTH_PROC_PIDMOUNTS || vp->procfile == SYNTH_PROC_MOUNTINFO));
+}
+
+/** Let go of what `f`, whose open is refused, has. */
+static void procfs_file_drop(struct procfs_file *f)
+{
+    mm_unhold(f->mm);
+    mount_view_free(f->view);
+    kfree(f->data);
+    kfree(f);
+}
+
 /** Fill the new `f` for an open of `vp`, a file of process `pid` when it is
  * one of a process: its first text, unless its reads take none, and what it
- * is made from. 0, or the open's error with nothing held. */
+ * is made from. 0, or the open's error. */
 static int procfs_open_text(struct procfs_file *f, const struct vpath *vp, int pid)
 {
     struct procfs_text text;
@@ -12988,7 +13124,11 @@ static int procfs_open_text(struct procfs_file *f, const struct vpath *vp, int p
     if (procfs_is_strings(vp)) {
         len = procfs_open_strings(f, vp, pid);
     } else {
-        len = procfs_render(&text, vp, pid, &key);
+        len = procfs_is_mounts(vp)
+                  ? mount_view_new(vp->kind == VNODE_PROC_MOUNTS ? current_proc : procfs_proc(pid),
+                                   &f->view)
+                  : 0;
+        len = len < 0 ? len : procfs_render(&text, vp, pid, &key, f->view);
         if (len == -EPERM && f->stale) {
             /* The ptrace check is the read's, as Linux's lock_trace. */
             text.buf = NULL;
@@ -13056,15 +13196,13 @@ int procfs_open(const struct vpath *vp, int flags)
     }
     len = procfs_open_text(f, vp, pid);
     if (len < 0) {
-        kfree(f);
+        procfs_file_drop(f);
         return len;
     }
 
     fd = fd_alloc(current_proc->fds);
     if (fd < 0) {
-        mm_unhold(f->mm);
-        kfree(f->data);
-        kfree(f);
+        procfs_file_drop(f);
         return fd;
     }
     e = fd_slot(current_proc->fds, fd);

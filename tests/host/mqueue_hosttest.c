@@ -404,6 +404,9 @@ struct vfs_mount *vfs_kernel_mount(const struct vfs_type *type, void *root, uint
     return &private_mount;
 }
 
+/** vfs.c's string for the root of a file system. */
+const char vfs_text_root[] = "/";
+
 /** Take the mount hold of a visible mount. */
 void vfs_mount_get(struct vfs_mount *m)
 {

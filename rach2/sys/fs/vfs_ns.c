@@ -13,7 +13,7 @@
  * let go of once nothing holds it (`vfs_reap_detached` in vfs.c).
  */
 
-#include "vfs.h"
+#include "vfs_tree.h"
 #include "../lib/kerrno.h"
 #include "../proc/ns.h"
 #include "../proc/process.h"
@@ -54,11 +54,31 @@ int vfs_mount_unseen(const struct vfs_mount *m)
     return m->ns_seen.count == 0;
 }
 
-void vfs_mount_hide(struct vfs_mount *m)
+int vfs_mount_ns_id(const struct vfs_mount *m)
 {
+    uint32_t i = 0;
+
+    if (vfs_mount_unseen(m)) {
+        return -1;
+    }
+    while (!idset_has(&m->ns_seen, i)) {
+        i++;
+    }
+    return (int)i;
+}
+
+void vfs_mount_unsee(struct vfs_mount *m)
+{
+    int id = vfs_mount_ns_id(m);
+
+    vfs_mount_leave(m, 0);
+    if (id < 0) {
+        return;
+    }
     vfs_seq_begin();
-    idset_del(&m->ns_seen, caller_id());
+    idset_del(&m->ns_seen, (uint32_t)id);
     vfs_seq_end();
+    mntns_touch((uint32_t)id);
 }
 
 int vfs_mount_view_new(struct vfs_mount *m)
@@ -142,6 +162,37 @@ static int parent_at(const struct vfs_mount *m, struct vfs_mount *const *orig, i
 }
 
 /**
+ * The copy of the mount `c` for the mount namespace of id `to`, under
+ * `parent`, active: a peer of `c` when `c` is shared or, with `less`, for a
+ * namespace of another user namespace, one that only receives from it and
+ * that cannot be taken off there. NULL when the heap has no room. Nothing
+ * sleeps between the reading of `c` and the store of the copy, whose
+ * namespace no process is in yet.
+ */
+static struct vfs_mount *copy_made(struct vfs_mount *c, struct vfs_mount *parent, uint32_t to,
+                                   int less)
+{
+    struct vfs_mount *m =
+        vfs_mount_clone(c, parent, c->covered, vfs_text_copy(c->covered_path), to);
+
+    if (!m) {
+        return NULL;
+    }
+    m->copy_of = c;
+    m->origin = c->origin ? c->origin : c;
+    m->ns_root = c->ns_root;
+    if (less) {
+        m->locked = 1;
+        if (m->group) {
+            m->master = m->group;
+            m->group = 0;
+        }
+    }
+    m->state = VFS_ACTIVE;
+    return m;
+}
+
+/**
  * A mount is copied once the mount it is on has been, and of those ready
  * the one made first goes first, so that the copies are made, and listed
  * by /proc/PID/mountinfo, in their originals' order, and the root, which a
@@ -152,7 +203,7 @@ static int parent_at(const struct vfs_mount *m, struct vfs_mount *const *orig, i
  * lock keeps as they are, since nothing here sleeps. A failure takes back
  * what was made (`vfs_mntns_gone`), which may sleep.
  */
-int vfs_mntns_copy(uint32_t from, uint32_t to)
+int vfs_mntns_copy(uint32_t from, uint32_t to, int less)
 {
     int i, n = vfs_mount_slots();
     struct vfs_mount **orig, **made;
@@ -192,7 +243,7 @@ int vfs_mntns_copy(uint32_t from, uint32_t to)
             break;
         }
         made[best] =
-            vfs_mount_copy(orig[best], up[best] < 0 ? orig[best]->parent : made[up[best]], to);
+            copy_made(orig[best], up[best] < 0 ? orig[best]->parent : made[up[best]], to, less);
         rc = made[best] ? 0 : -ENOMEM;
     }
     kfree(orig);
@@ -293,7 +344,8 @@ void vfs_mntns_joined(process_t *p)
 }
 
 /**
- * The end of the mount namespace `id`: each active mount past the permanent
+ * The end of the mount namespace `id`: its mounts leave their peer groups,
+ * so that nothing is passed on from them; each active one past the permanent
  * ones that it alone sees is unmounted, a child before its parent, and the
  * id is taken from every mount, which a namespace made later takes afresh.
  * A mount still busy stays, seen by none, until the reaper finds it free
@@ -305,6 +357,13 @@ void vfs_mntns_gone(uint32_t id)
 {
     int i, progress = 1;
 
+    for (i = 0; i < vfs_mount_slots(); i++) {
+        struct vfs_mount *m = vfs_mount_at(i);
+
+        if (m && idset_has(&m->ns_seen, id)) {
+            vfs_mount_leave(m, 0);
+        }
+    }
     while (progress) {
         progress = 0;
         for (i = VFS_PERMANENT; i < vfs_mount_slots(); i++) {

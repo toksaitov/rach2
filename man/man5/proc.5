@@ -840,6 +840,9 @@ in use.
 One line for each mount the reader's mount namespace sees, with six
 whitespace-separated fields:
 .Dl SOURCE TARGET TYPE OPTIONS 0 0
+A space, a tab, a newline, a backslash and a
+.Ql #
+in a source or a target are written as a backslash and three octal digits.
 The root, the synthetic
 .Pa /dev
 and
@@ -2721,8 +2724,28 @@ child that has not yet called
 neither passes its write to its parent nor takes the parent's.
 .It Pa /proc/PID/mounts
 The text of
-.Pa /proc/mounts ,
-the reader's mounts, whatever process the file is of.
+.Pa /proc/mounts
+for process PID: the mounts its mount namespace sees, with targets from its
+root.
+The descriptor keeps the namespace and the root it was opened with, though
+the process leaves them or ends.
+.Pp
+A
+.Xr poll 2
+or
+.Xr epoll_wait 2
+of a descriptor of this file, of
+.Pa /proc/mounts
+or of
+.Pa mountinfo
+always answers
+.Dv POLLIN ,
+and answers
+.Dv POLLERR
+and
+.Dv POLLPRI
+once after the namespace's mounts changed, by a mount, an unmount, a move, a
+remount or a change of propagation, as on Linux.
 .It Pa /proc/PID/cgroup
 The unified cgroup membership as
 .Xr cgroup2 5
@@ -2730,8 +2753,8 @@ describes.
 .It Pa /proc/PID/mountinfo
 A line for each mount of
 .Pa /proc/mounts ,
-in its order, as util-linux's libmount reads it:
-.Dl ID PARENT MAJOR:MINOR ROOT TARGET OPTIONS - TYPE SOURCE SUPER
+of process PID, in its order, as util-linux's libmount reads it:
+.Dl ID PARENT MAJOR:MINOR ROOT TARGET OPTIONS PROPAGATION - TYPE SOURCE SUPER
 The id is the mount's place in the table plus one; the root mount is 1
 and its own parent.
 .Ar MAJOR : Ns Ar MINOR
@@ -2765,8 +2788,16 @@ then its flags from
 .Ql nosuid
 to
 .Ql relatime .
-The hyphen stands where Linux puts the propagation fields, which this
-kernel has none of, and
+.Ar PROPAGATION
+is nothing for a private mount, and otherwise one or more of
+.Ql shared: Ns Ar N ,
+the mount's peer group;
+.Ql master: Ns Ar N ,
+the group it receives mounts from;
+.Ql propagate_from: Ns Ar N ,
+the nearest group above that one that process PID can see, when it cannot see
+that one; and
+.Ql unbindable .
 .Ar SUPER
 are the file system's:
 .Ql ro
@@ -3407,10 +3438,8 @@ A namespace below one that denies it reads
 from the start, and its group map may then be written by a process
 without privilege in the parent, as Linux allows.
 .It Pa /proc/PID/environ
-The environment strings of the initial stack, each ended by a NUL, at
-most their first 128 KiB, cut as
-.Pa cmdline
-is.
+The environment strings of the initial stack, each ended by a NUL, read
+from the process's memory as it is now, whole and from any offset.
 It and
 .Pa auxv
 have mode 0400: only the owner, or a caller with privilege over files, may

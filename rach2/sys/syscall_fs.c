@@ -5802,7 +5802,16 @@ static int32_t do_open(const char *name, int flags, uint32_t mode, const struct 
 
 #define MS_REMOUNT     32
 #define MS_BIND        0x00001000u
+#define MS_MOVE        0x00002000u
 #define MS_STRICTATIME 0x01000000u
+/* The mark in the upper half of the flags that Linux's calls before 2.4 took,
+ * which it still drops. */
+#define MS_MGC_VAL     0xC0ED0000u
+#define MS_MGC_MSK     0xFFFF0000u
+
+/* The room for each string of mount(2), with its NUL: a page, as Linux
+ * copies them (`copy_mount_string` and `copy_mount_options`). */
+#define MOUNT_TEXT_MAX 4096u
 
 /** The mount flags `flags` as the VFS takes them: MS_STRICTATIME, which
  *  Linux takes as the absence of MS_RELATIME and MS_NOATIME, taken off with
@@ -5815,12 +5824,11 @@ static uint32_t atime_flags(uint32_t flags)
     return flags & VFS_MS_NOATIME ? flags & ~VFS_MS_RELATIME : flags | VFS_MS_RELATIME;
 }
 
-/* The propagation flags, which mount(2) takes alone, with MS_REC. */
-#define MS_REC        0x00004000u
-#define MS_UNBINDABLE 0x00020000u
-#define MS_PRIVATE    0x00040000u
-#define MS_SLAVE      0x00080000u
-#define MS_SHARED     0x00100000u
+#define MS_REC 0x00004000u
+
+/* The changes of propagation, which mount(2) takes one at a time and with no
+ * flag but MS_REC and MS_SILENT. */
+#define MS_PROPAGATION (VFS_MS_SHARED | VFS_MS_PRIVATE | VFS_MS_SLAVE | VFS_MS_UNBINDABLE)
 
 /** Whether the file system type `type` is `name`. */
 static int type_is(const char *type, const char *name)
@@ -5906,47 +5914,131 @@ again:
     return rc;
 }
 
+/** Copy a string of mount(2) from the user's `from` into `out`, of
+ * MOUNT_TEXT_MAX bytes, or `none` for a NULL one: 0, -EFAULT, or
+ * `strncpy_from_user`'s error for one that does not fit. */
+static int32_t mount_text(char *out, uintptr_t from, const char *none)
+{
+    int32_t n = 0;
+
+    if (from) {
+        n = strncpy_from_user(out, (const char __user *)from, MOUNT_TEXT_MAX);
+    } else {
+        k_strncpy(out, none, MOUNT_TEXT_MAX);
+    }
+    return n < 0 ? n : 0;
+}
+
 /** mount(2) with MS_REMOUNT: the target's path and, without MS_BIND, the
  * data, copied from the caller for `remount_at`. */
-static int32_t remount_call(const isr_params_t *params)
+static int32_t remount_call(const isr_params_t *params, uint32_t flags)
 {
-    char data[128];
+    char *data = kmalloc(MOUNT_TEXT_MAX);
     char *tpath;
     int32_t n;
 
-    if (!SC_ARG(params, 1)) {
-        return -EFAULT;
+    if (!data) {
+        return -ENOMEM;
     }
-    data[0] = '\0';
-    if (SC_ARG(params, 4) && !(SC_ARG(params, 3) & MS_BIND)) {
-        n = strncpy_from_user(data, (const char __user *)SC_ARG(params, 4), sizeof(data));
-        if (n < 0) {
-            return n;
-        }
-    }
-    n = path_from_user(AT_FDCWD, (const char __user *)SC_ARG(params, 1), &tpath);
+    n = flags & MS_BIND ? 0 : mount_text(data, SC_ARG(params, 4), "");
     if (n == 0) {
-        n = remount_at(tpath, atime_flags(SC_ARG(params, 3) & ~(uint32_t)(MS_REMOUNT | MS_BIND)),
-                       (SC_ARG(params, 3) & MS_BIND) != 0, data,
-                       !(SC_ARG(params, 3) &
-                         (VFS_MS_NOATIME | VFS_MS_NODIRATIME | VFS_MS_RELATIME | MS_STRICTATIME)));
+        n = path_from_user(AT_FDCWD, (const char __user *)SC_ARG(params, 1), &tpath);
+    }
+    if (n == 0) {
+        n = remount_at(
+            tpath, atime_flags(flags & ~(uint32_t)(MS_REMOUNT | MS_BIND)), (flags & MS_BIND) != 0,
+            data,
+            !(flags & (VFS_MS_NOATIME | VFS_MS_NODIRATIME | VFS_MS_RELATIME | MS_STRICTATIME)));
         path_buf_put(tpath);
     }
+    kfree(data);
     return n;
 }
 
-/** mount(2) with MS_BIND: the source is a path, as the target is, and MS_REC
- * shows the mounts below it too (`vfs_do_bind`). 0 or a negative errno. */
-static int32_t bind_at(uintptr_t source, const char *target, uint32_t flags)
+/** mount(2) with MS_BIND or MS_MOVE: the source is a path, as the target is.
+ * A bind with MS_REC shows the mounts below it too (`vfs_do_bind`), and a
+ * move always takes them (`vfs_do_move`). 0 or a negative errno. */
+static int32_t place_call(const isr_params_t *params, uint32_t flags)
 {
-    char *spath;
-    int rc = path_from_user(AT_FDCWD, (const char __user *)source, &spath);
+    char *spath, *tpath;
+    int rc;
 
+    if (!SC_ARG(params, 0)) {
+        return -EINVAL;
+    }
+    rc = path_from_user(AT_FDCWD, (const char __user *)SC_ARG(params, 1), &tpath);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = path_from_user(AT_FDCWD, (const char __user *)SC_ARG(params, 0), &spath);
     if (rc == 0) {
-        rc = vfs_do_bind(spath, target, (flags & MS_REC) != 0);
+        rc = flags & MS_BIND ? vfs_do_bind(spath, tpath, (flags & MS_REC) != 0)
+                             : vfs_do_move(spath, tpath);
         path_buf_put(spath);
     }
+    path_buf_put(tpath);
     return rc;
+}
+
+/** mount(2) with a change of propagation in `flags`: the mount whose root
+ * the target names, and with MS_REC those below it, share, receive or keep
+ * to themselves what is mounted on them from now on
+ * (`vfs_mount_propagation`). -EINVAL for a target that is no mount's root,
+ * and for flags that name more than one change or anything else. */
+static int32_t propagation_call(const isr_params_t *params, uint32_t flags)
+{
+    uint32_t type = flags & ~(MS_REC | VFS_MS_SILENT);
+    struct fd_kept *kept;
+    struct vfs_ref ref;
+    char *tpath;
+    int rc;
+
+    if ((type & ~MS_PROPAGATION) || (type & (type - 1u))) {
+        return -EINVAL;
+    }
+    rc = path_from_user(AT_FDCWD, (const char __user *)SC_ARG(params, 1), &tpath);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = vfs_resolve_fd(tpath, VFS_WALK_MOUNT, &ref, NULL, &kept);
+    if (rc >= 0) {
+        rc = ref.node != ref.mnt->root || !vfs_mount_seen(ref.mnt)
+                 ? -EINVAL
+                 : vfs_mount_propagation(ref.mnt, type, (flags & MS_REC) != 0);
+        vfs_ref_release(&ref);
+        fd_unkeep(kept);
+    }
+    path_buf_put(tpath);
+    return rc;
+}
+
+/** mount(2) with none of the flags that act on a mount already made: a new
+ * one (`vfs_do_mount`). A NULL source is "none", as Linux shows it, and a
+ * NULL type -EINVAL. 0 or a negative errno. */
+static int32_t mount_call(const isr_params_t *params, uint32_t flags)
+{
+    char *source = kmalloc(3u * MOUNT_TEXT_MAX), *type, *data, *tpath;
+    int32_t n;
+
+    if (!source) {
+        return -ENOMEM;
+    }
+    type = source + MOUNT_TEXT_MAX;
+    data = type + MOUNT_TEXT_MAX;
+    n = mount_text(source, SC_ARG(params, 0), "none");
+    n = n != 0 ? n : mount_text(type, SC_ARG(params, 2), "");
+    n = n != 0 ? n : mount_text(data, SC_ARG(params, 4), "");
+    if (n == 0) {
+        n = path_from_user(AT_FDCWD, (const char __user *)SC_ARG(params, 1), &tpath);
+    }
+    if (n == 0) {
+        n = !SC_ARG(params, 2)        ? -EINVAL
+            : !mount_privileged(type) ? -EPERM
+                                      : vfs_do_mount(source, tpath, type, atime_flags(flags), data);
+        path_buf_put(tpath);
+    }
+    kfree(source);
+    return n;
 }
 
 /**
@@ -5954,84 +6046,47 @@ static int32_t bind_at(uintptr_t source, const char *target, uint32_t flags)
  * negative errno.
  *
  * The caller must have privilege, or privilege over its mount namespace for
- * a bind, for proc, sysfs, tmpfs, mqueue and devpts (`mount_privileged`),
- * and for a remount of a bind's flags that only its namespace sees and that
- * clears none of read-only, nosuid, nodev and noexec (`remount_at`), or the
- * call is -EPERM; a remount of a file system needs the privilege itself, as
- * on Linux, where those four flags of a mount a user namespace was given
- * cannot be cleared there. The strings are
- * copied here, the target made an absolute canonical path, a relative one
- * joined to the working directory as every call that takes a path joins it;
- * the order of work and every other refusal are the VFS's (vfs_do_mount).
- * `data` may be NULL, which is an empty option string. With MS_REMOUNT the
- * source and the type are not read, as on Linux, and the data goes to the
- * file system, which takes the options a remount may change (`remount_at`);
- * with MS_BIND alone the type and the data are not read (`bind_at`). A
- * change of propagation alone, MS_PRIVATE, MS_SLAVE, MS_SHARED or
- * MS_UNBINDABLE with MS_REC or without, changes nothing: every mount is
- * private to the namespaces that see it, as unshare(1) makes them by
- * default.
+ * a bind, a move or a change of propagation, for proc, sysfs, tmpfs, mqueue
+ * and devpts (`mount_privileged`), and for a remount of a bind's flags that
+ * only its namespace sees and that clears none of read-only, nosuid, nodev
+ * and noexec (`remount_at`), or the call is -EPERM; a remount of a file
+ * system needs the privilege itself, as on Linux, where those four flags of
+ * a mount a user namespace was given cannot be cleared there. The strings
+ * are copied here, the target made an absolute canonical path, a relative
+ * one joined to the working directory as every call that takes a path joins
+ * it; every other refusal is the VFS's. The flags choose one action, in
+ * Linux's order (`path_mount`, fs/namespace.c): MS_REMOUNT, for which the
+ * source and the type are not read and the data goes to the file system
+ * (`remount_call`); MS_BIND, for which the type and the data are not read
+ * (`place_call`); a change of propagation (`propagation_call`); MS_MOVE; and
+ * a new mount (`mount_call`).
  */
 long sys_mount(isr_params_t *params)
 {
-    char *tpath;
-    char source[64];
-    char type[16];
-    char data[128];
-    int n;
+    uint32_t flags = (uint32_t)SC_ARG(params, 3);
 
     if (!current_proc) {
         return -ESRCH;
     }
-    if ((SC_ARG(params, 3) & (MS_PRIVATE | MS_SLAVE | MS_SHARED | MS_UNBINDABLE)) &&
-        !(SC_ARG(params, 3) &
-          ~(MS_REC | MS_PRIVATE | MS_SLAVE | MS_SHARED | MS_UNBINDABLE | VFS_MS_SILENT))) {
-        return mount_privileged(NULL) ? 0 : -EPERM;
+    if ((flags & MS_MGC_MSK) == MS_MGC_VAL) {
+        flags &= ~MS_MGC_MSK;
     }
-    if ((SC_ARG(params, 3) & MS_REMOUNT) && !(SC_ARG(params, 3) & MS_BIND)
-            ? !cred_privileged()
-            : !mount_privileged(NULL)) {
+    if ((flags & MS_REMOUNT) && !(flags & MS_BIND) ? !cred_privileged() : !mount_privileged(NULL)) {
         return -EPERM;
     }
-    if (SC_ARG(params, 3) & MS_REMOUNT) {
-        return remount_call(params);
-    }
-    if (SC_ARG(params, 3) & MS_BIND) {
-        if (!SC_ARG(params, 0) || !SC_ARG(params, 1)) {
-            return -EFAULT;
-        }
-        n = path_from_user(AT_FDCWD, (const char __user *)SC_ARG(params, 1), &tpath);
-        if (n == 0) {
-            n = bind_at(SC_ARG(params, 0), tpath, (uint32_t)SC_ARG(params, 3));
-            path_buf_put(tpath);
-        }
-        return n;
-    }
-    if (!SC_ARG(params, 0) || !SC_ARG(params, 1) || !SC_ARG(params, 2)) {
+    if (!SC_ARG(params, 1)) {
         return -EFAULT;
     }
-    n = strncpy_from_user(source, (const char __user *)SC_ARG(params, 0), sizeof(source));
-    if (n < 0) {
-        return n;
+    if (flags & MS_REMOUNT) {
+        return remount_call(params, flags);
     }
-    n = path_from_user(AT_FDCWD, (const char __user *)SC_ARG(params, 1), &tpath);
-    if (n != 0) {
-        return n;
+    if (flags & MS_BIND) {
+        return place_call(params, flags);
     }
-    n = strncpy_from_user(type, (const char __user *)SC_ARG(params, 2), sizeof(type));
-    if (n >= 0 && !mount_privileged(type)) {
-        path_buf_put(tpath);
-        return -EPERM;
+    if (flags & MS_PROPAGATION) {
+        return propagation_call(params, flags);
     }
-    data[0] = '\0';
-    if (n >= 0 && SC_ARG(params, 4)) {
-        n = strncpy_from_user(data, (const char __user *)SC_ARG(params, 4), sizeof(data));
-    }
-    if (n >= 0) {
-        n = vfs_do_mount(source, tpath, type, atime_flags((uint32_t)SC_ARG(params, 3)), data);
-    }
-    path_buf_put(tpath);
-    return n;
+    return flags & MS_MOVE ? place_call(params, flags) : mount_call(params, flags);
 }
 
 /**
@@ -6057,17 +6112,21 @@ static int32_t path_strip(char *path, const char *root)
     return 0;
 }
 
-/* umount2(2)'s flag for a lazy unmount, the one flag this kernel takes. */
-#define MNT_DETACH 2u
+/* umount2(2)'s flags. */
+#define MNT_FORCE       1u
+#define MNT_DETACH      2u
+#define UMOUNT_NOFOLLOW 8u
 
 /**
  * umount2(2) takes target and flags, and returns 0 or a negative errno. The
  * caller must have privilege, or privilege over its mount namespace
- * (`mount_privileged`), or the call is -EPERM. The flags are 0 or
- * MNT_DETACH, which takes the mount and those below it from the caller's
- * view at once, however busy, and unmounts them once nothing holds them
- * (`vfs_do_detach`); this kernel has no MNT_FORCE, MNT_EXPIRE or
- * UMOUNT_NOFOLLOW, and answers EINVAL to them.
+ * (`mount_privileged`), or the call is -EPERM. MNT_DETACH takes the mount
+ * and those below it from the caller's view at once, however busy, and
+ * unmounts them once nothing holds them (`vfs_do_detach`); MNT_FORCE has
+ * the file system end its requests in flight first (`vfs_umount_begin`);
+ * and UMOUNT_NOFOLLOW does not follow a symbolic link at the target's end,
+ * so that an unmount of a place others may write to takes only what is
+ * there. MNT_EXPIRE and any other flag is -EINVAL.
  *
  * A target that names a directory by its end must reach one, which the walk
  * that finds the mount checks (`vfs_do_umount`), so a file named with a
@@ -6079,8 +6138,9 @@ static int32_t path_strip(char *path, const char *root)
  */
 long sys_umount2(isr_params_t *params)
 {
+    unsigned long flags = SC_ARG(params, 1);
     char *tpath;
-    int end;
+    int end, how;
     int n;
 
     if (!current_proc) {
@@ -6089,7 +6149,7 @@ long sys_umount2(isr_params_t *params)
     if (!mount_privileged(NULL)) {
         return -EPERM;
     }
-    if ((SC_ARG(params, 1) & ~(unsigned long)MNT_DETACH) != 0) {
+    if ((flags & ~(unsigned long)(MNT_FORCE | MNT_DETACH | UMOUNT_NOFOLLOW)) != 0) {
         return -EINVAL;
     }
     if (!SC_ARG(params, 0)) {
@@ -6100,7 +6160,9 @@ long sys_umount2(isr_params_t *params)
         return n;
     }
     path_drop_dot(tpath, end);
-    n = SC_ARG(params, 1) ? vfs_do_detach(tpath, end != 0) : vfs_do_umount(tpath, end != 0);
+    how = (end ? VFS_UMOUNT_DIR : 0) | (flags & MNT_FORCE ? VFS_UMOUNT_FORCE : 0) |
+          (!end && (flags & UMOUNT_NOFOLLOW) ? VFS_UMOUNT_NOFOLLOW : 0);
+    n = flags & MNT_DETACH ? vfs_do_detach(tpath, how) : vfs_do_umount(tpath, how);
     path_buf_put(tpath);
     return n;
 }

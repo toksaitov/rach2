@@ -1,6 +1,6 @@
 /**
  * vfs_unmount: the unmount functions of rach2/sys/fs/vfs.c, compiled whole
- * with substitutes for the calls they make, and checked in 26 cases, for
+ * with substitutes for the calls they make, and checked in 29 checks, for
  * the vfs-unmount case of tests/run usbdisk.
  *
  * Preparation copies the functions into unmount.inc. The substitutes for the
@@ -44,6 +44,13 @@
 #define WALK_UNMOUNT         0x100
 #define VFS_WALK_MOUNT       0x20
 #define VFS_WALK_COVER       0x40
+#define VFS_WALK_NOFOLLOW    0x4
+#define VFS_UMOUNT_DIR       1
+#define VFS_UMOUNT_NOFOLLOW  2
+#define VFS_UMOUNT_FORCE     4
+#define LOG_PATH_MAX         96
+#define kmalloc              malloc
+#define kfree                free
 
 /* The parts of the kernel's structures that the unmount path reads. */
 struct block_device {
@@ -71,6 +78,8 @@ struct vfs_mount {
     const char *covered_path;
     int state, inprogress, drain_wq, claim, opens, releases;
     uint32_t refs;
+    int on_parent; /* it counts on its parent */
+    int locked;    /* the caller may not take it off */
     struct vfs_mount *bind_of;
 };
 struct vfs_ref {
@@ -339,17 +348,48 @@ static void loop_unmounted(struct block_device *d)
 static struct vfs_mount *unseen;
 
 /** Whether the caller's mount namespace sees `m`: every record but
- * `unseen`, so that an unmount never only hides the mount from the caller
- * (`held_unseen`) unless a case says so. */
+ * `unseen`, which an unmount that only takes a mount from view sets. */
 static int vfs_mount_seen(const struct vfs_mount *m)
 {
     return m != unseen;
 }
-/** Take `m` from the caller's view; never reached, as every mount is seen. */
-static void vfs_mount_hide(struct vfs_mount *m)
+/** Take `m` from view. */
+static void vfs_mount_unsee(struct vfs_mount *m)
+{
+    unseen = m;
+}
+
+/** Whether something uses `m` beside the bind at the last record; the model
+ * has no mount that receives from another. */
+static int vfs_umount_busy(const struct vfs_mount *m, int spread)
+{
+    (void)spread;
+    return m->refs > (records[5].bind_of == m);
+}
+
+/* The mount marked as going. */
+static struct vfs_mount *marked;
+
+/** Mark `m` as going. */
+static void vfs_umount_mark(struct vfs_mount *m)
+{
+    marked = m;
+}
+
+/** Take the marked mount from view. */
+static void vfs_umount_take(void)
+{
+    vfs_mount_unsee(marked);
+}
+
+/* The forced unmounts begun. */
+static int begins;
+
+/** Count a forced unmount's begin. */
+static void vfs_umount_begin(struct vfs_mount *m)
 {
     (void)m;
-    failures++;
+    begins++;
 }
 
 /** Put one of a mount's references, which vfs.c counts atomically; the
@@ -418,7 +458,7 @@ static void wq_wake_all(int *q)
     (void)q;
 }
 
-static int unmount_mount(struct vfs_mount *m);
+static int unmount_mount(struct vfs_mount *m, int spread);
 
 #include "unmount.inc"
 
@@ -438,6 +478,8 @@ static void setup(void)
         records[i].type = &type;
         records[i].root = &records[i];
         records[i].parent = i ? &records[0] : NULL;
+        records[i].on_parent = i != 0;
+        records[i].covered = i ? &records[0] : NULL;
         records[i].covered_path = "/unused";
         records[i].state = VFS_ACTIVE;
         records[i].claim = 1;
@@ -462,6 +504,7 @@ static void setup(void)
     fm_unmounts = fm_misplaced = 0;
     fm_last = NULL;
     unseen = NULL;
+    begins = 0;
 }
 
 /** Count a failed case, `name`, and report it. */
@@ -506,11 +549,14 @@ static void bind_cases(void)
     records[5].covered_path = "/mnt/bind";
     records[4].refs = 1;
     records[5].refs = 1;
-    check(unmount_mount(&records[5]) == -EBUSY && records[5].state == VFS_ACTIVE &&
+    check(unmount_mount(&records[5], 1) == -EBUSY && records[5].state == VFS_ACTIVE &&
               records[4].refs == 1 && !fm_unmounts,
           "a held bind stays mounted, its base's files' pages untouched");
     records[5].refs = 0;
-    check(unmount_mount(&records[5]) == 0 && !records[5].state && records[4].refs == 0 &&
+    check(vfs_do_umount("/mnt/a/b", VFS_UMOUNT_FORCE) == 0 && records[4].state == VFS_ACTIVE &&
+              unseen == &records[4] && begins == 1 && !syncs && !fm_unmounts,
+          "a base with a bind leaves the view, and its file system stays for the bind");
+    check(unmount_mount(&records[5], 1) == 0 && !records[5].state && records[4].refs == 0 &&
               records[4].state == VFS_ACTIVE && !fm_unmounts && !syncs,
           "a bind's unmount lets its base go and leaves the base's files' pages to the base");
 }
@@ -628,6 +674,6 @@ int main(void)
     bind_cases();
     if (failures)
         return 1;
-    puts("vfs-unmount: result: 28 checks passed");
+    puts("vfs-unmount: result: 29 checks passed");
     return 0;
 }
