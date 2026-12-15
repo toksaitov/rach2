@@ -1,0 +1,143 @@
+.Dd December 16, 2026
+.Dt RACH2-STEAM 1
+.Os
+.Sh NAME
+.Nm rach2-steam
+.Nd start Steam with its client and games on the data partition
+.Sh SYNOPSIS
+.Nm
+.Op Fl -dialog
+.Op Ar argument ...
+.Nm
+.Fl -check
+.Op Ar bytes
+.Nm
+.Fl -prepare
+.Ar user
+.Sh DESCRIPTION
+.Nm
+runs
+.Xr steam 1
+for an ordinary user after it has made sure that what Steam downloads goes
+to the data partition mounted at
+.Pa /data ,
+so that neither the client nor a game fills the root's partition.
+The menu entry
+.Dq Steam
+runs it, with
+.Fl -dialog ,
+and so do the entry's actions and a
+.Ql steam:
+address opened from another program.
+.Pp
+It requires, in this order, and otherwise refuses with a message that
+names what is wrong, having changed nothing and downloaded nothing:
+.Bl -enum
+.It
+that
+.Pa /data
+is a writable ext2 mount;
+.It
+that the user's directory,
+.Pa /data/steam/ Ns Ar user ,
+is a directory of the user's own that no one else may write, in a
+.Pa /data/steam
+that only root may write, since the client the user runs is in it;
+.It
+that the data partition has 4096 MiB free, the reserve, before the
+client's first start; an installed client may start with less, so that
+its user can remove games, and
+.Nm
+then says how much is free.
+.El
+.Pp
+It then makes
+.Pa ~/.local/share/Steam ,
+where Valve's script keeps the user's Steam directory, a link to
+.Pa /data/steam/ Ns Ar user Ns Pa /Steam .
+A Steam directory it finds at
+.Pa ~/.local/share/Steam ,
+as a start of
+.Pa /usr/bin/steam
+from a terminal leaves it, or at the place an earlier link named, is
+moved there first, when the data partition has room for it beside the
+reserve.
+A move across file systems copies the directory to
+.Pa .Steam.moving
+beside its new place and renames it whole, so that a move cut short
+leaves the old directory as it was and is begun again at the next start.
+When
+.Pa ~/.steam/steam ,
+which Valve's script starts from, names another directory,
+.Nm
+points it at the link.
+Last it runs
+.Pa /usr/bin/steam
+with the arguments.
+.Pp
+While the user's client runs,
+.Nm
+runs
+.Pa /usr/bin/steam
+at once, which passes the arguments to the client.
+.Pp
+The options are:
+.Bl -tag -width Ds
+.It Fl -dialog
+Show a refusal in a message window as well, when the environment names a
+display.
+.It Fl -check Op Ar bytes
+Check the partition and the user's directory, and that
+.Ar bytes
+more fit beside the reserve, and start nothing: the check to make before
+a game of that size is installed.
+.It Fl -prepare Ar user
+As root, make
+.Pa /data/steam ,
+root's with mode 0755, and the directory of
+.Ar user
+in it, that user's with mode 0700, unless it is there, and check them.
+.El
+.Sh ENVIRONMENT
+.Bl -tag -width Ds
+.It Ev RACH2_STEAM_RESERVE_MIB
+The reserve in MiB, 4096 by default.
+.It Ev XDG_DATA_HOME
+The directory of
+.Pa Steam ,
+.Pa ~/.local/share
+by default, as Valve's script takes it.
+.El
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /data/steam/ Ns Ar user Ns Pa /Steam
+the user's Steam directory: the client, its runtimes and logs, and its
+library of games under
+.Pa steamapps
+.It Pa ~/.local/share/Steam
+the link to it
+.It Pa /usr/share/rach2-desktop/applications/steam.desktop
+the menu entry, which takes the place of Valve's
+.Pa /usr/share/applications/steam.desktop
+by its name, and whose commands run
+.Nm Fl -dialog
+.El
+.Sh EXIT STATUS
+.Nm
+exits 1 after a refusal and 2 after a wrong command line.
+Otherwise it becomes
+.Xr steam 1 ,
+or, with
+.Fl -check
+or
+.Fl -prepare ,
+exits 0.
+.Sh EXAMPLES
+Make the directory of the desktop user, as root, once the data partition
+is mounted:
+.Dl # rach2-steam --prepare desktop
+Check that a game of 85 GB fits before it is installed:
+.Dl $ rach2-steam --check 85000000000
+.Sh SEE ALSO
+.Xr steam 1 ,
+.Xr desktop 7

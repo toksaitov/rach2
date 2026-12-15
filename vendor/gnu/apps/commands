@@ -4,4 +4,8 @@ ibus ibus /usr/bin/ibus
 ibus-daemon ibus /usr/bin/ibus-daemon
 ibus-setup ibus /usr/bin/ibus-setup
 obs obs-studio /usr/bin/obs
+rach2-steam steam /usr/bin/rach2-steam
+steam steam-launcher /usr/bin/steam
+steamdeps steam-launcher /usr/bin/steamdeps
+zenity zenity /usr/bin/zenity
 zoom zoom /usr/bin/zoom
