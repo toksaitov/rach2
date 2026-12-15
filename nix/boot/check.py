@@ -340,6 +340,29 @@ def case_commands(m):
     m.off()
 
 
+def case_textentry(m):
+    """The submenu's entry in text mode boots the image and its candidate."""
+    m.install()
+    m.do("tool publish " + GEN["g2"])
+    m.do("echo 'set next_entry=text' > /menu; bootctl config /menu")
+    m.reboot()
+    # GRUB's menu on the serial line, with the submenu chosen; the text mode's
+    # entry is the one in it that boots the candidate.
+    m.expect(r"\*Advan")
+    m.up("g2", "candidate")
+    said = m.do("cat /proc/cmdline; bootctl status")
+    for want in ("rach2.rootimage=%s:%s " % (SPEC, IMAGE), "rach2.slot=candidate",
+                 "rach2_generation: empty", "recordfail: generation"):
+        if want not in said:
+            raise Failed("no '%s' in: %s" % (want, said))
+    m.healthy("g2")
+    m.reboot()
+    m.up("g2")
+    if "recordfail: 1" not in m.do("bootctl status"):
+        raise Failed("the text entry set no mark")
+    m.off()
+
+
 def case_badcandidate(m):
     """A candidate that does not come up gives way to the running one."""
     m.install()
