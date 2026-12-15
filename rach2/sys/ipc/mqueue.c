@@ -1629,6 +1629,9 @@ static const struct vfs_ops mqfs_ops = {
     0, /* check_acl */
     0, /* walk_attrs */
     0, /* unlink_absent */
+    0, /* flush */
+    0, /* map */
+    0, /* umount_begin */
 };
 
 const struct vfs_type vfs_mqueue_type = {"mqueue", mqfs_mount, &mqfs_ops,      0, 1, 0, 0, 0,

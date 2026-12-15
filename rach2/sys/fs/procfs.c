@@ -186,7 +186,7 @@
 #define SYSFS_INO_CACHE     0x0A000000u
 #define SYSFS_INO_USB       0x80000000u
 #define SYSFS_INO_FILE      0x40000000u
-#define PROCFS_INO_SYS      0x140u /* and the entries of /proc/sys after it */
+#define PROCFS_INO_SYS      0x3C000u /* and the entries of /proc/sys after it, below /proc/self */
 #define PROCFS_INO_PID_BASE 0x200u
 
 /* A file of /proc that is one text for the whole system: the kind of its
@@ -542,6 +542,31 @@ static void ap_int(struct procfs_text *t, int v)
     while (n) {
         ap_ch(t, tmp[--n]);
     }
+}
+
+void procfs_put_char(struct procfs_text *t, char c)
+{
+    ap_ch(t, c);
+}
+
+void procfs_put_str(struct procfs_text *t, const char *s)
+{
+    ap_str(t, s);
+}
+
+void procfs_put_int(struct procfs_text *t, long v)
+{
+    if (v < 0) {
+        ap_ch(t, '-');
+        ap_ulong(t, 0ul - (unsigned long)v);
+    } else {
+        ap_ulong(t, (unsigned long)v);
+    }
+}
+
+void procfs_put_u64(struct procfs_text *t, uint64_t v)
+{
+    ap_u64(t, v);
 }
 
 /* The queries over the process table. */
@@ -3510,7 +3535,7 @@ static const char *procfs_pid_file_name(int kind)
     case SYNTH_PROC_AUTOGROUP:
         return "autogroup";
     default:
-        return "stat";
+        return synth_proc_def(kind) ? synth_proc_def(kind)->name : "stat";
     }
 }
 
@@ -10436,17 +10461,6 @@ static int sysctl_get_long(const char *s, uint32_t len, uint32_t *at, unsigned l
     return 0;
 }
 
-/* The families of Linux's handlers of the numeric /proc/sys files, which
- * decide how a write is read, what it returns and where it leaves the
- * offset (kernel/sysctl.c): `proc_dointvec` with its `_minmax` and
- * `_jiffies` forms, which take a sign; `proc_douintvec`, its `_minmax` and
- * `proc_dou8vec_minmax`, which take none, return the whole count and leave
- * the offset where it was; and `proc_doulongvec_minmax`, which takes no
- * sign and counts as `proc_dointvec` does. */
-#define SYSCTL_INT   1
-#define SYSCTL_UINT  2
-#define SYSCTL_ULONG 3
-
 /* The most seconds a file read by `proc_dointvec_jiffies` takes, of either
  * sign, INT_MAX / HZ: as many as the kernel's clock counts in 31 bits. */
 #define SYSCTL_SECONDS_MAX (0x7FFFFFFF / TICK_HZ)
@@ -10749,13 +10763,40 @@ static int sysctl_ipv6_text(struct procfs_text *t, const char *dir, int key)
     return rc;
 }
 
+/** Append the value of the registered /proc/sys file `entry`
+ * (`sysctl_register`), for a reader of the user namespace `uns`, or the
+ * caller's when `uns` is NULL: 1, or 0 for another file. */
+static int sysctl_def_text(struct procfs_text *t, int entry, struct userns *uns)
+{
+    const struct sysctl_def *def = synth_sys_def(entry);
+    long v;
+
+    if (!def) {
+        return 0;
+    }
+    v = def->get(uns ? uns : proc_userns(current_proc));
+    if (v < 0) {
+        ap_ch(t, '-');
+        ap_ulong(t, 0ul - (unsigned long)v);
+    } else {
+        ap_ulong(t, (unsigned long)v);
+    }
+    ap_ch(t, '\n');
+    return 1;
+}
+
 /** Append the value of the /proc/sys file `entry` when it is one of a
- * namespace's, user/max_mnt_namespaces of the user namespace `uns`, or of
+ * namespace's: kernel/hostname and domainname of the caller's UTS
+ * namespace, user/max_mnt_namespaces of the user namespace `uns`, or of
  * the caller's when `uns` is NULL, or kernel/ns_last_pid of the caller's
  * PID namespace: 1, or 0 for another file. */
 static int sysctl_ns_text(struct procfs_text *t, int entry, struct userns *uns)
 {
-    if (entry == SYNTH_SYS_MAX_MNT_NAMESPACES) {
+    if (entry == SYNTH_SYS_HOSTNAME) {
+        ap_str(t, uts_hostname());
+    } else if (entry == SYNTH_SYS_DOMAINNAME) {
+        ap_str(t, uts_domainname());
+    } else if (entry == SYNTH_SYS_MAX_MNT_NAMESPACES) {
         ap_int(t, ns_max_mnt(uns ? uns : proc_userns(current_proc)));
     } else if (entry == SYNTH_SYS_NS_LAST_PID) {
         ap_u32(t, pidns_last_pid());
@@ -10844,10 +10885,7 @@ static int procfs_sysctl_text(struct procfs_text *t, int entry, struct userns *u
         }
         return rc;
     }
-    if (entry == SYNTH_SYS_HOSTNAME || entry == SYNTH_SYS_DOMAINNAME) {
-        ap_str(t, entry == SYNTH_SYS_HOSTNAME ? uts_hostname() : uts_domainname());
-        ap_ch(t, '\n');
-    } else if (sysctl_ns_text(t, entry, uns)) {
+    if (sysctl_def_text(t, entry, uns) || sysctl_ns_text(t, entry, uns)) {
         return 0;
     } else if (entry >= SYNTH_SYS_WATCHDOG && entry <= SYNTH_SYS_NMI_WATCHDOG) {
         ap_int(t, watchdog_sysctl_value(entry - SYNTH_SYS_WATCHDOG));
@@ -10907,6 +10945,9 @@ static int sysctl_numeric(int entry)
     if (synth_sys_ipv4(entry, &dir, &key)) {
         return key >= 0;
     }
+    if (synth_sys_def(entry)) {
+        return 1;
+    }
     if (entry == SYNTH_SYS_HOSTNAME || entry == SYNTH_SYS_DOMAINNAME ||
         entry == SYNTH_SYS_BOOT_ID || entry == SYNTH_SYS_UUID) {
         return 0;
@@ -10940,6 +10981,9 @@ static int sysctl_kind(int entry)
 
     if (i >= 0) {
         return sysctl_ints[i].kind;
+    }
+    if (synth_sys_def(entry)) {
+        return synth_sys_def(entry)->kind;
     }
     if (synth_sys_ipv6(entry, &dir, &key)) {
         return key == SYNTH_IPV6_RA_DEFRTR_METRIC ? SYSCTL_UINT : SYSCTL_INT;
@@ -11172,6 +11216,35 @@ static int sysctl_conf_store(int entry, int32_t v, int *rc)
 }
 
 /**
+ * Store the magnitude `mag`, negated when `neg` is 1, written to the
+ * registered /proc/sys file `def` (`sysctl_register`) for a writer of the
+ * user namespace `uns`, or the caller's when `uns` is NULL: -EINVAL for a
+ * value outside `min` to `max`, or what its `set` returns.
+ */
+static int sysctl_def_store(const struct sysctl_def *def, unsigned long mag, int neg,
+                            struct userns *uns)
+{
+    long v;
+
+    if (neg && mag != 0) {
+        /* -mag, which is at least LONG_MIN when mag - 1 is at most LONG_MAX. */
+        if (def->min >= 0 || mag - 1ul > (unsigned long)-(def->min + 1)) {
+            return -EINVAL;
+        }
+        v = -(long)(mag - 1ul) - 1;
+    } else {
+        if (def->max < 0 || mag > (unsigned long)def->max) {
+            return -EINVAL;
+        }
+        v = (long)mag;
+    }
+    if (v < def->min || v > def->max) {
+        return -EINVAL;
+    }
+    return def->set(uns ? uns : proc_userns(current_proc), v);
+}
+
+/**
  * Store the number written to the numeric /proc/sys file `entry`, of the
  * handler family `kind`, given as its magnitude `mag` and 1 in `neg` for a
  * minus, as Linux's handler of the file converts and stores it.
@@ -11199,6 +11272,9 @@ static int sysctl_num_store(int entry, int kind, unsigned long mag, int neg, str
 
     if (neg && kind != SYSCTL_INT) {
         return -EINVAL;
+    }
+    if (synth_sys_def(entry)) {
+        return sysctl_def_store(synth_sys_def(entry), mag, neg, uns);
     }
     if (kind == SYSCTL_ULONG && sysctl_ulong_store(entry, mag, &rc)) {
         return rc;
@@ -12431,6 +12507,11 @@ static int procfs_gen_pid_file(struct procfs_text *t, int pid, const struct vpat
     case SYNTH_PROC_AUTOGROUP:
         return procfs_gen_autogroup(t, pid);
     default:
+        if (synth_proc_def(vp->procfile)) {
+            int rc = synth_proc_def(vp->procfile)->show(t, pid);
+
+            return rc < 0 ? rc : t->len;
+        }
         return procfs_is_idmap(vp->procfile) ? procfs_gen_idmap(t, pid, vp->procfile)
                                              : procfs_gen_cmdline(t, pid);
     }

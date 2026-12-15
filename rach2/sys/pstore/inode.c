@@ -470,6 +470,9 @@ static const struct vfs_ops pstore_vops = {
     0,                       /* check_acl */
     0,                       /* walk_attrs */
     0,                       /* unlink_absent */
+    0,                       /* flush */
+    0,                       /* map */
+    0,                       /* umount_begin */
 };
 
 /**

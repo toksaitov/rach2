@@ -4567,6 +4567,9 @@ static const struct vfs_ops ext2_ops = {
     ext2_check_acl,
     ext2_walk_attrs,
     admit_unlink_absent,
+    0, /* flush */
+    0, /* map */
+    0, /* umount_begin */
 };
 
 const struct vfs_type vfs_ext2_type = {"ext2", ext2_mount, &ext2_ops,        0, 0, 1, 1, 1,

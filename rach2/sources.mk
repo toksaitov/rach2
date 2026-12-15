@@ -9,12 +9,26 @@
 # multiboot header, first in ARCH_ASM_SRC, must stay within the first 8192
 # bytes of the kernel where loaders search. The display devices, the
 # sharing of buffers and the virtio transport keep their lists in their own
-# directories' sources.mk, whose variables C_SRC_SHARED names.
+# directories' sources.mk, whose variables C_SRC_SHARED names, and so does
+# each part that registers itself at boot (sys/component.h).
 
 include sys/arch/$(ARCH)/sources.mk
 include sys/drm/sources.mk
 include sys/dmabuf/sources.mk
 include sys/virtio/sources.mk
+include sys/proc/cgroup/sources.mk
+include sys/fs/cgroup2/sources.mk
+include sys/proc/controllers/sources.mk
+include sys/proc/device-bpf/sources.mk
+include sys/fs/fuse/sources.mk
+include sys/fs/virtiofs/sources.mk
+include sys/fs/overlay/sources.mk
+include sys/network/veth/sources.mk
+include sys/network/bridge/sources.mk
+include sys/network/filter/sources.mk
+include sys/network/conntrack/sources.mk
+include sys/network/nat/sources.mk
+include sys/io/uring/sources.mk
 
 ASM_SRC = $(ARCH_ASM_SRC)
 
@@ -280,6 +294,20 @@ C_SRC_SHARED = kernel.c \
     sys/lib/krandom.c \
     sys/lib/ksha256.c \
     sys/lib/crc32.c \
+    sys/component.c \
     $(DRM_C_SRC) \
     $(DMABUF_C_SRC) \
-    $(VIRTIO_C_SRC)
+    $(VIRTIO_C_SRC) \
+    $(CGROUP_C_SRC) \
+    $(CGROUP2_C_SRC) \
+    $(CONTROLLERS_C_SRC) \
+    $(DEVICE_BPF_C_SRC) \
+    $(FUSE_C_SRC) \
+    $(VIRTIOFS_C_SRC) \
+    $(OVERLAY_C_SRC) \
+    $(VETH_C_SRC) \
+    $(BRIDGE_C_SRC) \
+    $(FILTER_C_SRC) \
+    $(CONNTRACK_C_SRC) \
+    $(NAT_C_SRC) \
+    $(URING_C_SRC)

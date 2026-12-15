@@ -464,6 +464,27 @@ struct vfs_ops {
      * node lock. May check whether changes are admitted, but cannot change
      * the directory. NULL uses unlink. */
     int (*unlink_absent)(struct vfs_mount *mnt);
+    /* What a close of a descriptor of the file open as `handle` does
+     * before the descriptor's record locks go, at every close and not only
+     * the last, as Linux's `flush`: FUSE's FLUSH request, which `owner`,
+     * the closing descriptor table, names as Linux's lock owner names it.
+     * 0, or an error that close(2) returns, the descriptor closed all the
+     * same. NULL for a type with nothing to do (`vfs_flush`). */
+    int (*flush)(struct vfs_mount *mnt, void *handle, const void *owner);
+    /* Whether the file open as `handle` may be mapped, shared when `shared`
+     * is 1, with the VM_PROT_ bits `prot`, and what the type must do first,
+     * as Linux's `mmap` file operation: FUSE refuses a shared mapping of a
+     * file opened for direct I/O, and an overlay copies a lower file up
+     * before a shared writable mapping. 0, or the error mmap(2) returns.
+     * NULL for a type whose files map through `read_frames` as they are
+     * (`vfs_map_check`). */
+    int (*map)(struct vfs_mount *mnt, void *handle, int shared, uint32_t prot);
+    /* Begin a forced unmount, umount2(2) with MNT_FORCE, before the
+     * unmount waits for the operations in flight, as Linux's
+     * `umount_begin`: FUSE aborts its connection, so that every request
+     * waiting on a daemon ends with ENOTCONN. NULL for a type that a force
+     * changes nothing for (`vfs_umount_begin`). */
+    void (*umount_begin)(struct vfs_mount *mnt);
 };
 
 /* renameat2(2)'s flags, Linux's values. */
@@ -1204,6 +1225,18 @@ int vfs_root_over_image(const struct vfs_type *type, struct block_device *dev, c
  * order /proc/filesystems lists them in. */
 const struct vfs_type *vfs_type_at(int idx);
 
+/* The most types `vfs_register_type` adds to the built-in ones. */
+#define VFS_REGISTERED_TYPES 16
+
+/**
+ * Let mount(2) find the type `type` by its name, after the built-in types,
+ * in the order /proc/filesystems lists them; `type` is kept, and must last.
+ * Called at boot, before process 1 runs, from a part's start
+ * (component.h). Returns 0, -EEXIST for a name mount(2) finds already, or
+ * -ENOSPC past VFS_REGISTERED_TYPES.
+ */
+int vfs_register_type(const struct vfs_type *type);
+
 /**
  * The `n`-th nameless mount entered by name from the root directory of
  * `parent`, as /dev, /proc and /sys are from the root's and /dev/shm and
@@ -1871,6 +1904,14 @@ int vfs_open_node(struct vfs_mount *mnt, void *node, int flags, void **handle);
 /** End an open `vfs_open_node` made, and count the release; it runs on a
  * mount whose device has gone too. */
 void vfs_release(struct vfs_mount *mnt, void *handle);
+/** The type's `flush` of `handle`, for a close of a descriptor of the
+ * table `owner`: 0, or its error; 0 for a type without. */
+int vfs_flush(struct vfs_mount *mnt, void *handle, const void *owner);
+/** The type's `map` of `handle`: 0, or its error; 0 for a type without. */
+int vfs_map_check(struct vfs_mount *mnt, void *handle, int shared, uint32_t prot);
+/** The type's `umount_begin` on the base of `mnt`, for a forced unmount;
+ * nothing for a type without. */
+void vfs_umount_begin(struct vfs_mount *mnt);
 /** The type's `pin` of `node`, into `*token`, which is NULL on a type
  * without one: 0 or the type's error. */
 int vfs_pin(struct vfs_mount *mnt, void *node, void **token);

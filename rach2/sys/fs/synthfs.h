@@ -575,6 +575,91 @@ int synth_sys_parent(int entry);
 /** The text of a file entry, NULL for a directory. */
 const char *synth_sys_text(int entry);
 
+/* The families of Linux's handlers of the numeric /proc/sys files, which
+ * decide how a write is read, what it returns and where it leaves the
+ * offset (kernel/sysctl.c): `proc_dointvec` with its `_minmax` and
+ * `_jiffies` forms, which take a sign; `proc_douintvec`, its `_minmax` and
+ * `proc_dou8vec_minmax`, which take none, return the whole count and leave
+ * the offset where it was; and `proc_doulongvec_minmax`, which takes no
+ * sign and counts as `proc_dointvec` does. */
+#define SYSCTL_INT   1
+#define SYSCTL_UINT  2
+#define SYSCTL_ULONG 3
+
+struct userns;
+
+/*
+ * A numeric /proc/sys file a part of the kernel adds from its own files
+ * (`sysctl_register`), read and written as Linux's handler of its `kind`
+ * reads and writes, and owned by root. A file under /proc/sys/user is a
+ * user namespace's, which a process privileged in that namespace writes,
+ * and one under /proc/sys/net a holder of CAP_NET_ADMIN writes, as procfs
+ * judges the files of the table (`sysctl_may`).
+ */
+struct sysctl_def {
+    /* Its path under /proc/sys, "user/max_user_namespaces": the directories
+     * the table lacks are made, and the last name is the file's. */
+    const char *path;
+    unsigned mode; /* 0644 for a file a write sets, 0444 for one only read */
+    int kind;      /* SYSCTL_INT, SYSCTL_UINT or SYSCTL_ULONG */
+    long min;      /* the least value a write may store */
+    long max;      /* the most */
+    /* The value now, for a reader of the user namespace `uns`, that of the
+     * /proc it reads through. */
+    long (*get)(struct userns *uns);
+    /* Store `v`, from `min` to `max`, for a writer of `uns`: 0 or a
+     * negative errno, which the write returns. NULL for a file only read. */
+    int (*set)(struct userns *uns, long v);
+};
+
+/* The most entries registered files and the directories they need take. */
+#define SYNTH_SYS_REGISTERED_MAX 128
+
+/**
+ * Add the file `def` describes to /proc/sys, with each directory of its
+ * path the table lacks; `def` is kept, and must last. Called at boot, before
+ * process 1 runs, from a part's start (component.h). Returns 0; -EEXIST for
+ * a path the table has, or a directory of its path that is a file; -EINVAL
+ * for an empty name, a mode with no read bit or a kind that is no
+ * SYSCTL_; or -ENOSPC past SYNTH_SYS_REGISTERED_MAX entries.
+ */
+int sysctl_register(const struct sysctl_def *def);
+
+/** The definition of the registered file entry `entry`, or NULL for an
+ * entry of the table or a directory. */
+const struct sysctl_def *synth_sys_def(int entry);
+
+struct procfs_text;
+
+/*
+ * A file of each /proc/<pid> and /proc/<pid>/task/<tid> that a part of the
+ * kernel adds from its own files (`proc_file_register`): its text is made
+ * at the open, as each of the table's is, read-only and of mode 0444.
+ */
+struct proc_file_def {
+    const char *name;
+    /* Append the text of the file of the process or thread `pid` to `t`,
+     * with the appenders of procfs.h. Returns 0, or a negative errno that
+     * the open returns. */
+    int (*show)(struct procfs_text *t, int pid);
+};
+
+/* The kinds of the registered files of a process: SYNTH_PROC_REGISTERED and
+ * up, in the order registered, past every SYNTH_PROC_ above. */
+#define SYNTH_PROC_REGISTERED     200
+#define SYNTH_PROC_REGISTERED_MAX 16
+
+/**
+ * Add the file `def` describes to each process's directory and each
+ * thread's; `def` is kept, and must last. Called at boot, before process 1
+ * runs, from a part's start (component.h). Returns 0, -EEXIST for a name a
+ * process's directory has, or -ENOSPC past SYNTH_PROC_REGISTERED_MAX.
+ */
+int proc_file_register(const struct proc_file_def *def);
+
+/** The definition of the registered file kind `procfile`, or NULL. */
+const struct proc_file_def *synth_proc_def(int procfile);
+
 /** The path in /proc/net of the file of origin `origin`: one that
  * `synth_net_file` gives, or SYNTH_PROC_NETSTAT_RT or SYNTH_PROC_NETSTAT_ARP,
  * whose two are under stat; NULL for another. */
