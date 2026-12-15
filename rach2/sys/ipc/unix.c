@@ -469,6 +469,11 @@ int unix_snapshot(struct unix_row **rows)
     return n;
 }
 
+int unix_is_stream(const fd_entry_t *e)
+{
+    return sock_of(e)->type == SOCK_STREAM;
+}
+
 uint32_t unix_inode(const fd_entry_t *e)
 {
     return sock_of(e)->inode;

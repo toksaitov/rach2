@@ -100,9 +100,31 @@ let such buffers go and wait for bytes, as a read does.
 and
 .Dv SPLICE_F_GIFT
 are taken and change nothing.
-A source other than a pipe or a regular file, a socket among them, is
-.Er EINVAL ,
-where Linux reads a socket.
+.Pp
+From a socket to a pipe
+.Fn splice
+receives as
+.Xr read 2
+does, after it has found room in the pipe, and no more than fits there.
+A stream socket gives what it has queued, is waited on for its first byte
+only, and keeps what did not fit; any other gives one message, and loses what
+.Fa len
+or the room cuts from it.
+The end of input is 0.
+The socket's own
+.Dv O_NONBLOCK
+makes an empty socket
+.Er EAGAIN ,
+and
+.Dv SPLICE_F_NONBLOCK
+does so for an
+.Dv AF_UNIX
+stream alone, as on Linux.
+Descriptors that come with the bytes are closed.
+A socket has no offset to read at, and one given is
+.Er EINVAL .
+A source other than a pipe, a regular file or a socket is
+.Er EINVAL .
 .Pp
 .Fn tee
 copies up to
@@ -198,8 +220,8 @@ there is no
 .Nm sendfile64 .
 .Sh RETURN VALUES
 Each call returns the bytes moved, 0 for a length of 0, for an empty pipe
-with no writer left and for an input offset at or past the end of a
-file, or -1 with
+with no writer left, at the end of a socket's input and for an input
+offset at or past the end of a file, or -1 with
 .Va errno
 set; the kernel returns the negative error number.
 .Sh EXAMPLES
@@ -217,6 +239,9 @@ socket and to a file with
 .Fn sendfile ,
 and copies a file's bytes into another with
 .Fn copy_file_range .
+The suite's
+.Pa tests/musl/splicesockmusl.c
+moves the bytes of a socket into a pipe and back.
 .Sh ERRORS
 .Bl -tag -width "[EOVERFLOW]"
 .It Bq Er EAGAIN
@@ -224,7 +249,8 @@ A pipe end would wait, with
 .Dv SPLICE_F_NONBLOCK
 or
 .Dv O_NONBLOCK ,
-or a socket output has
+a socket input has nothing queued and is not waited on, or a socket output
+has
 .Dv O_NONBLOCK
 and no room.
 .It Bq Er EBADF
@@ -251,8 +277,12 @@ neither
 .Fn splice
 descriptor is a pipe, both are one pipe, a
 .Fn tee
-descriptor is no pipe, a source is not a regular file or a pipe, an
-offset is below 0 or is given for an output that does not seek, or an
+descriptor is no pipe, the source of
+.Fn splice
+is not a pipe, a regular file or a socket, the input of
+.Fn sendfile
+is not a regular file, an
+offset is below 0 or is given for a descriptor that does not seek, or an
 output of
 .Fn splice
 or

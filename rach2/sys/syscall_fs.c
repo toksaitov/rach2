@@ -6288,6 +6288,35 @@ static int cred_remove_ref(const struct vfs_ref *parent, const char *leaf)
                : -EPERM;
 }
 
+/** Whether the entry `leaf` of the directory `parent`, the last component of
+ * the path `name`, is the file of inode number `ino`: looked up there, or by
+ * the path where the type has no such lookup, as /dev has none. */
+static int entry_is(const struct vfs_ref *parent, const char *leaf, const char *name, uint64_t ino)
+{
+    const struct vfs_ops *ops = parent->mnt->type->ops;
+    struct vfs_ref found;
+    struct vfs_stat st;
+    int is;
+
+    if (!ops->lookup) {
+        if (vfs_resolve(0, name, VFS_WALK_NOFOLLOW, &found, NULL, 0) != 0) {
+            return 0;
+        }
+        is = found.mnt == parent->mnt && vfs_getattr(found.mnt, found.node, &st) == 0 &&
+             st.ino == ino;
+        vfs_ref_release(&found);
+        return is;
+    }
+    if (ops->lookup(parent->mnt, parent->node, leaf, &found.node) != 0) {
+        return 0;
+    }
+    is = vfs_getattr(parent->mnt, found.node, &st) == 0 && st.ino == ino;
+    if (ops->put) {
+        ops->put(parent->mnt, found.node);
+    }
+    return is;
+}
+
 /**
  * Find, for inotify, the directory the path `name` is in and its last
  * component, when that component names the file `ino` of `mnt`: copy the
@@ -6300,23 +6329,16 @@ static int named_parent(const char *name, const struct vfs_mount *mnt, uint64_t 
                         uint64_t *dir_ino)
 {
     struct vfs_ref parent;
-    struct vfs_stat dir, st;
+    struct vfs_stat dir;
     int rc = -1;
-    void *found;
 
     if (vfs_resolve(0, name, VFS_WALK_PARENT, &parent, leaf, VFS_NAME_MAX + 1) != 0) {
         return -1;
     }
     if (parent.mnt == mnt && leaf[0] != '\0' && !leaf_is_dot(leaf) &&
-        vfs_getattr(parent.mnt, parent.node, &dir) == 0 && parent.mnt->type->ops->lookup &&
-        parent.mnt->type->ops->lookup(parent.mnt, parent.node, leaf, &found) == 0) {
-        if (vfs_getattr(parent.mnt, found, &st) == 0 && st.ino == ino) {
-            *dir_ino = dir.ino;
-            rc = 0;
-        }
-        if (parent.mnt->type->ops->put) {
-            parent.mnt->type->ops->put(parent.mnt, found);
-        }
+        vfs_getattr(parent.mnt, parent.node, &dir) == 0 && entry_is(&parent, leaf, name, ino)) {
+        *dir_ino = dir.ino;
+        rc = 0;
     }
     vfs_ref_release(&parent);
     return rc;
@@ -6329,10 +6351,12 @@ static int named_parent(const char *name, const struct vfs_mount *mnt, uint64_t 
 static void open_record_parent(struct open_file *ofd, const char *name)
 {
     char leaf[VFS_NAME_MAX + 1];
-    uint64_t dir_ino;
+    struct vfs_mount *mnt;
+    uint64_t dir_ino, ino;
     uint32_t len;
 
-    if (named_parent(name, ofd->vmnt, ofd->ino, leaf, &dir_ino) != 0) {
+    mnt = inotify_desc_file(ofd, &ino);
+    if (!mnt || named_parent(name, mnt, ino, leaf, &dir_ino) != 0) {
         return;
     }
     len = (uint32_t)k_strlen(leaf);
@@ -6423,6 +6447,23 @@ static int open_is_tmpfile(int flags)
     return (flags & (O_TMPFILE_BIT | O_PATH)) == O_TMPFILE_BIT;
 }
 
+/** `open_done` for a device, the descriptor `e`, which its open keeps the
+ * node of (`inotify_desc_file`): its description reports the open, and its
+ * last close, by which udev learns that a disk it watches was written. */
+static void open_done_device(const fd_entry_t *e, const char *name)
+{
+    struct open_file *ofd = e->ofd;
+
+    if (!ofd->dev_mnt && !ofd->synth_mnt) {
+        return;
+    }
+    ofd->watch_flags = OFD_WATCH_OPEN | ((e->flags & FD_FLAG_WRITE) ? OFD_WATCH_WRITE : 0u);
+    if (inotify_mount_watched(ofd->dev_mnt ? ofd->dev_mnt : ofd->synth_mnt)) {
+        open_record_parent(ofd, name);
+        inotify_desc(ofd, IN_OPEN);
+    }
+}
+
 /**
  * What the open that made the descriptor `fd` from `name`, leading '/'
  * stripped, tells the shared mappings of the file, which lose the pages an
@@ -6440,7 +6481,11 @@ static void open_done(int fd, const char *name, int flags)
     struct open_file *ofd = e ? e->ofd : NULL;
     int truncated;
 
-    if (!ofd || !ofd->vmnt || (e->flags & FD_FLAG_PATH)) {
+    if (!ofd || (e->flags & FD_FLAG_PATH)) {
+        return;
+    }
+    if (!ofd->vmnt) {
+        open_done_device(e, name);
         return;
     }
     truncated = (flags & O_TRUNC) && !(ofd->watch_flags & OFD_WATCH_MADE) &&
@@ -10860,14 +10905,8 @@ int32_t fd_stat_ids(int pid, int fd, uint32_t *mnt_id, uint64_t *ino)
     return rc;
 }
 
-/* The inode of /dev/pts, apart from devfs's numbers. */
-#define PTS_INO_DIR 3u
 /* /dev/log's inode, below the slaves' and /dev's directories' (synthfs.c). */
 #define DEV_LOG_INO 4u
-
-/* Slave N's inode is PTS_INO_BASE + N at every stat, so that the
- * comparison of (st_dev, st_ino) ttyname makes matches. */
-#define PTS_INO_BASE 0x1000u
 
 /* The slaves' inodes, N below PTY_KERNEL_INDEX, end below the first of
  * devfs's registry (devfs.h). */
@@ -14406,8 +14445,10 @@ long sys_access(isr_params_t *params)
  * own errors. A /proc/PID/fd/N link that is followed watches the file or
  * directory its descriptor is open on (`proc_fd_file`), as Linux does, so
  * that `udevadm settle`'s watch of /run/udev through an O_PATH descriptor
- * hears the queue's removal. A node of /dev, /proc or /sys can be watched
- * and reports nothing, since no call that changes one tells inotify.
+ * hears the queue's removal. A device node of /dev reports its opens and
+ * closes, as udev watches a disk's (`open_done_device`); any other node of
+ * /dev, /proc or /sys can be watched and reports nothing, since no call that
+ * changes one tells inotify.
  */
 long sys_inotify_add_watch(isr_params_t *params)
 {
@@ -18233,6 +18274,10 @@ static int32_t fcntl_seals(const fd_entry_t *entry, int cmd, uint32_t arg)
  * time. */
 #define COPY_CHUNK 32768u
 
+/* The most of one message a splice from a socket takes, past the largest a
+ * socket sends by default. */
+#define SPLICE_MESSAGE_MAX 262144u
+
 /* The largest file offset, Linux's loff_t's, and the largest i386's sendfile
  * with a 32-bit offset reaches, Linux's MAX_NON_LFS. */
 #define COPY_POS_MAX   ((((uint64_t)0x7FFFFFFFu) << 32) | 0xFFFFFFFFu)
@@ -18274,6 +18319,12 @@ static int32_t copy_regular(fd_entry_t *e)
         return -EISDIR;
     }
     return (st.mode & S_IFMT) == S_IFREG ? 0 : -EINVAL;
+}
+
+/** Whether `e` is a socket, of the network or AF_UNIX. */
+static int copy_is_socket(const fd_entry_t *e)
+{
+    return e->type == FD_TYPE_UNIX || (e->type == FD_TYPE_SOCKET && e->sock);
 }
 
 /** Read the offset at the user's `uoff` into `*pos`: a 64-bit loff_t, or
@@ -18321,19 +18372,25 @@ static int32_t copy_off_put(uintptr_t uoff, int narrow, uint64_t pos)
 }
 
 /**
- * The kernel buffer of a copy, COPY_CHUNK bytes from the heap opened to the
+ * The kernel buffer of a copy, `size` bytes from the heap opened to the
  * user-copy checks (`user_window_open`), so that the read and write paths,
  * which take user buffers, take it; NULL when the heap has no room. The
  * copy gives it back with `copy_buf_put`.
  */
-static char *copy_buf_get(void)
+static char *copy_buf_sized(uint32_t size)
 {
-    char *buf = kmalloc(COPY_CHUNK);
+    char *buf = kmalloc(size);
 
     if (buf) {
-        user_window_open(buf, COPY_CHUNK);
+        user_window_open(buf, size);
     }
     return buf;
+}
+
+/** A copy's buffer of the size most take, COPY_CHUNK (`copy_buf_sized`). */
+static char *copy_buf_get(void)
+{
+    return copy_buf_sized(COPY_CHUNK);
 }
 
 /** Close the window on a copy's buffer and free it. */
@@ -18502,6 +18559,7 @@ static long splice_file(const isr_params_t *params, fd_entry_t *in, fd_entry_t *
  * argument 3, which moves past them, or at and past the description's. A
  * regular file to a pipe reads what fits in the pipe from the offset at
  * argument 1, or from and past the description's (`copy_from_file`). A
+ * socket to a pipe receives what fits in the pipe (`splice_socket`). A
  * pipe end is waited on unless SPLICE_F_NONBLOCK or its description's
  * O_NONBLOCK; the other flags change nothing.
  *
@@ -18517,9 +18575,9 @@ static long splice_file(const isr_params_t *params, fd_entry_t *in, fd_entry_t *
  * flag, -EBADF for a descriptor not open, -ESPIPE for an offset given for a
  * pipe, -EBADF for an input not open for reading or an output not open for
  * writing, -EINVAL for one pipe at both ends, for no pipe, for a source
- * other than a pipe or a regular file, for an output with O_APPEND, and
- * for an offset below 0 or given for an output that cannot seek, -EFAULT,
- * or the pipe's and the file's errors.
+ * other than a pipe, a regular file or a socket, for an output with
+ * O_APPEND, and for an offset below 0 or given for an end that cannot seek,
+ * -EFAULT, or the pipe's, the file's and the socket's errors.
  */
 long sys_splice(isr_params_t *params)
 {
@@ -18562,6 +18620,92 @@ long sys_splice(isr_params_t *params)
     return rc;
 }
 
+/** Receive up to `n` bytes of the socket `in` into a copy's buffer `buf`
+ * with the MSG_ flags `flags`, as read(2) of the socket does (`read_fd`):
+ * the bytes received, 0 at the end of input, or a negative errno. A message
+ * socket's one message is cut to `n`, and takes no flags. */
+static int32_t splice_recv(fd_entry_t *in, char *buf, uint32_t n, int flags)
+{
+    struct kernel_iovec one[1];
+
+    one[0].iov_base = (uintptr_t)buf;
+    one[0].iov_len = n;
+    if (in->type == FD_TYPE_UNIX) {
+        return unix_recvfrom(in, one[0].iov_base, n, flags, 0, 0);
+    }
+    if (flags == 0 || in->sock->type == SOCK_DGRAM || in->sock->type == SOCK_RAW) {
+        return socket_readv(in, one, 1);
+    }
+    return stream_readv(in, one, 1, flags);
+}
+
+/** Whether the socket `e` gives its bytes as a stream and not by message. */
+static int splice_is_stream(const fd_entry_t *e)
+{
+    return e->type == FD_TYPE_UNIX ? unix_is_stream(e) : e->sock->type == SOCK_STREAM;
+}
+
+/**
+ * Move up to `len` bytes from the socket `in` to the pipe `out`, for a
+ * splice with SPLICE_F_NONBLOCK or without, `nonblock`. Called under the
+ * big lock.
+ *
+ * The pipe's room is waited for first, unless `nonblock` or the pipe's
+ * O_NONBLOCK, and then the socket's input, unless its O_NONBLOCK, as
+ * Linux's `splice_file_to_pipe` orders them; `nonblock` stops the second
+ * wait for an AF_UNIX stream alone, as in `unix_stream_splice_read`, since
+ * `tcp_splice_read` and `copy_splice_read` read the socket's flag (6.12). A
+ * stream gives what it has queued, as much as the pipe has room for, and
+ * waits for its first byte only. A message socket gives one message, cut to
+ * the room. Bytes off the socket cannot go back, so they are written whole
+ * (`pipe_splice_finish`) even when another writer took the room during the
+ * receive, which Linux keeps out with the pipe's lock; held here, that lock
+ * would meet the close of a descriptor that comes with the bytes.
+ *
+ * Returns the bytes moved, 0 at the end of input or for an empty message,
+ * or a negative errno when none were: the pipe's or the receive's, or
+ * -ENOMEM.
+ */
+static int32_t splice_socket(fd_entry_t *in, fd_entry_t *out, uint32_t len, int nonblock)
+{
+    int stream = splice_is_stream(in);
+    int flags = nonblock && stream && in->type == FD_TYPE_UNIX ? MSG_DONTWAIT : 0;
+    uint32_t done = 0, most = stream ? COPY_CHUNK : SPLICE_MESSAGE_MAX;
+    int32_t rc;
+    char *buf;
+
+    do {
+        uint32_t want = len - done;
+
+        rc = pipe_splice_room(out, nonblock || done > 0 || copy_nonblock(out), 0);
+        if (rc < 0) {
+            break;
+        }
+        if (want > (uint32_t)rc) {
+            want = (uint32_t)rc;
+        }
+        if (want > most) {
+            want = most;
+        }
+        buf = copy_buf_sized(want);
+        if (!buf) {
+            rc = -ENOMEM;
+            break;
+        }
+        rc = splice_recv(in, buf, want, flags);
+        if (rc > 0) {
+            rc = pipe_splice_finish(out, (const char __force __user *)buf, (uint32_t)rc);
+        }
+        copy_buf_put(buf);
+        if (rc <= 0) {
+            break;
+        }
+        done += (uint32_t)rc;
+        flags = MSG_DONTWAIT;
+    } while (stream && done < len && !signal_pending());
+    return done > 0 ? (int32_t)done : rc;
+}
+
 /** Reject splice on a queue after checking the offset and output pipe. */
 static long splice_queue(fd_entry_t *in, fd_entry_t *out, uintptr_t uin, uintptr_t uout,
                          int nonblock)
@@ -18578,6 +18722,41 @@ static long splice_queue(fd_entry_t *in, fd_entry_t *out, uintptr_t uin, uintptr
             return rc;
     }
     return -EINVAL;
+}
+
+/** `splice_file` from the pipe `in` to `out`, the caller's descriptor
+ * `fd_out` and not a pipe, at the offset at the user's `uoff_out` when that
+ * is not 0, which only a regular file takes. */
+static int32_t splice_from_pipe(fd_entry_t *in, fd_entry_t *out, int fd_out, uintptr_t uoff_out,
+                                uint32_t len, int nonblock)
+{
+    uint64_t pos = 0;
+    int32_t rc;
+    char *buf;
+
+    if (out->ofd && (out->ofd->status_flags & OFD_APPEND)) {
+        return -EINVAL;
+    }
+    if (uoff_out) {
+        if (copy_regular(out) != 0) {
+            return -EINVAL;
+        }
+        rc = copy_off_get(uoff_out, 0, &pos);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    buf = copy_buf_get();
+    if (!buf) {
+        return -ENOMEM;
+    }
+    rc = copy_from_pipe(in, out, fd_out, uoff_out ? &pos : NULL, len, nonblock || copy_nonblock(in),
+                        buf);
+    copy_buf_put(buf);
+    if (rc > 0 && uoff_out && copy_off_put(uoff_out, 0, pos) != 0) {
+        return -EFAULT;
+    }
+    return rc;
 }
 
 /**
@@ -18600,29 +18779,14 @@ static long splice_file(const isr_params_t *params, fd_entry_t *in, fd_entry_t *
     if (in->ops == &mq_ops || out->ops == &mq_ops)
         return splice_queue(in, out, uoff_in, uoff_out, nonblock);
     if (pipe_is(in)) {
-        if (out->ofd && (out->ofd->status_flags & OFD_APPEND)) {
-            return -EINVAL;
+        return splice_from_pipe(in, out, fd_out, uoff_out, len, nonblock);
+    }
+    if (pipe_is(out) && copy_is_socket(in)) {
+        rc = uoff_in ? copy_off_get(uoff_in, 0, &pos) : 0;
+        if (uoff_in) {
+            return rc != 0 ? rc : -EINVAL;
         }
-        if (uoff_out) {
-            if (copy_regular(out) != 0) {
-                return -EINVAL;
-            }
-            rc = copy_off_get(uoff_out, 0, &pos);
-            if (rc != 0) {
-                return rc;
-            }
-        }
-        buf = copy_buf_get();
-        if (!buf) {
-            return -ENOMEM;
-        }
-        rc = copy_from_pipe(in, out, fd_out, uoff_out ? &pos : NULL, len,
-                            nonblock || copy_nonblock(in), buf);
-        copy_buf_put(buf);
-        if (rc > 0 && uoff_out && copy_off_put(uoff_out, 0, pos) != 0) {
-            return -EFAULT;
-        }
-        return rc;
+        return splice_socket(in, out, len, nonblock);
     }
     if (!pipe_is(out) || copy_regular(in) != 0) {
         return -EINVAL;

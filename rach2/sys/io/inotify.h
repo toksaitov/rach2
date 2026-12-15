@@ -82,10 +82,19 @@ void inotify_file(struct vfs_mount *mnt, uint64_t ino, uint32_t mask);
 void inotify_child(struct vfs_mount *mnt, uint64_t dir_ino, const char *name, uint32_t mask,
                    uint32_t cookie);
 
-/** An event of an open file: to its own watches, and to those of the
- * directory it was opened in, under its name there, when the open recorded
- * them; nothing while there is no watch, or for a description that is not
- * of a file of a mount. */
+/**
+ * The file a watch knows the description `ofd` by: its mount, with its inode
+ * number in `*ino`, or NULL for none. It is the file of a mount the
+ * description is open on, or, for a device, the node it was opened through,
+ * in /dev or made by mknod, while its mount is watched. Reads the node's
+ * attributes, which may sleep.
+ */
+struct vfs_mount *inotify_desc_file(const struct open_file *ofd, uint64_t *ino);
+
+/** An event of an open file or device (`inotify_desc_file`): to its own
+ * watches, and to those of the directory it was opened in, under its name
+ * there, when the open recorded them; nothing while there is no watch, or
+ * for a description of anything else. */
 void inotify_desc(struct open_file *ofd, uint32_t mask);
 
 /** The file `ino` of `mnt` has no name left: IN_DELETE_SELF to its watches,

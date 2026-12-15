@@ -6526,20 +6526,68 @@ static int synth_dir_kind(int kind)
            kind == VNODE_PROC_BUS_DIR;
 }
 
+/** The part of `synth_getattr` for a device of /dev, a pseudo-terminal's
+ * slave among them, and for the directories they are in: the type, mode,
+ * owner and number of the device, and the inode number stat reports, by
+ * which inotify knows the node. 1 with `*st` filled, or 0 for any other
+ * node and for a device that has gone. */
+static int synth_dev_getattr(const struct vpath *vp, struct vfs_stat *st)
+{
+    const struct pty *pt;
+    uint32_t ino = 0;
+
+    switch (vp->kind) {
+    case VNODE_DEV_DIR:
+        (void)devfs_stat("", &st->mode, NULL, &ino);
+        break;
+    case VNODE_PTS_DIR:
+        st->mode = VFS_S_IFDIR | 0755u;
+        ino = PTS_INO_DIR;
+        break;
+    case VNODE_DEV_SUBDIR:
+        st->mode = VFS_S_IFDIR | 0755u;
+        ino = synth_dev_dir_at(vp->devdir)->ino;
+        break;
+    case VNODE_DEV:
+        if (devfs_stat(vp->name, &st->mode, &st->rdev, &ino) != 0 ||
+            devfs_owner(vp->name, &st->uid, &st->gid) != 0) {
+            return 0;
+        }
+        break;
+    case VNODE_PTS:
+        pt = pty_get(vp->pts_index);
+        if (!pt) {
+            return 0;
+        }
+        st->mode = 0020000u | (uint32_t)(pt->mode & 0777u);
+        st->uid = pt->uid;
+        st->gid = pt->gid;
+        st->rdev = (136u << 8) | (uint32_t)vp->pts_index;
+        ino = PTS_INO_BASE + (uint32_t)vp->pts_index;
+        break;
+    default:
+        return 0;
+    }
+    st->ino = ino;
+    st->nlink = 1;
+    return 1;
+}
+
 /** The `getattr` of the synthetic types, what the resolver needs of a node:
  * whether it is a directory or a link it follows, /proc/<pid>/exe, cwd and
  * root, /dev/log and a link made under /dev, and the mode the search rule
- * reads (0755 under /dev, 0555 under /proc and /sys, all root's, and an
- * entry's own mode and owner made under /dev, which is -ENOENT once it is
- * removed). /proc/self and /proc/thread-self are text links to the caller's
- * process and thread directories.
- * A device's link under /sys is classified as the directory it leads to. The
- * system call layer reports the full attributes itself. */
+ * reads (a device's and its directory's own, `synth_dev_getattr`, 0555
+ * under /proc and /sys, root's, and an entry's own mode and owner made under
+ * /dev, which is -ENOENT once it is removed). /proc/self and
+ * /proc/thread-self are text links to the caller's process and thread
+ * directories. A device's link under /sys is classified as the directory it
+ * leads to. The system call layer reports the full attributes itself. */
 static int synth_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
 {
     const struct synth_node *sn = node;
     int kind = sn->vp.kind;
 
+    (void)mnt;
     k_memset(st, 0, sizeof(*st));
     if (kind == VNODE_DEV_MADE) {
         struct devtree_attr a;
@@ -6553,10 +6601,13 @@ static int synth_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
         st->gid = a.gid;
         return 0;
     }
+    if (synth_dev_getattr(&sn->vp, st)) {
+        return 0;
+    }
     if (synth_self_link(&sn->vp)) {
         st->mode = 0120000u | 0777u;
     } else if (synth_dir_kind(kind)) {
-        st->mode = VFS_S_IFDIR | (mnt == mounts[1] ? 0755u : 0555u);
+        st->mode = VFS_S_IFDIR | 0555u;
     } else if (kind == VNODE_PROC_EXE || kind == VNODE_PROC_CWD || kind == VNODE_PROC_ROOT ||
                kind == VNODE_DEV_LINK) {
         st->mode = 0120000u | 0777u;

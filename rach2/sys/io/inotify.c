@@ -20,6 +20,11 @@
 #define IN_NONBLOCK 04000
 #define IN_CLOEXEC  02000000
 
+/* The type bits of a mode and the two kinds of device. */
+#define S_IFMT  0170000u
+#define S_IFCHR 0020000u
+#define S_IFBLK 0060000u
+
 #define POLLIN   0x001
 #define FIONREAD 0x541B
 
@@ -217,14 +222,39 @@ int inotify_mount_watched(const struct vfs_mount *mnt)
     return mnt && *(volatile const int *)&vfs_mount_base(mnt)->inotify_watched != 0;
 }
 
+struct vfs_mount *inotify_desc_file(const struct open_file *ofd, uint64_t *ino)
+{
+    struct vfs_mount *mnt = ofd->dev_mnt ? ofd->dev_mnt : ofd->synth_mnt;
+    void *node = ofd->dev_mnt ? ofd->dev_node : ofd->synth_node;
+    struct vfs_stat st;
+
+    if (ofd->vmnt) {
+        *ino = ofd->ino;
+        return ofd->vmnt;
+    }
+    if (!inotify_mount_watched(mnt) || vfs_getattr(mnt, node, &st) != 0 ||
+        ((st.mode & S_IFMT) != S_IFCHR && (st.mode & S_IFMT) != S_IFBLK)) {
+        return NULL;
+    }
+    *ino = st.ino;
+    return mnt;
+}
+
 void inotify_desc(struct open_file *ofd, uint32_t mask)
 {
-    if (!ofd || !inotify_mount_watched(ofd->vmnt)) {
+    struct vfs_mount *mnt;
+    uint64_t ino;
+
+    if (!ofd || !inotify_watches) {
         return;
     }
-    inotify_file(ofd->vmnt, ofd->ino, mask);
+    mnt = inotify_desc_file(ofd, &ino);
+    if (!inotify_mount_watched(mnt)) {
+        return;
+    }
+    inotify_file(mnt, ino, mask);
     if (ofd->leaf) {
-        inotify_child(ofd->vmnt, ofd->parent_ino, ofd->leaf,
+        inotify_child(mnt, ofd->parent_ino, ofd->leaf,
                       mask | ((ofd->watch_flags & OFD_WATCH_DIR) ? IN_ISDIR : 0u), 0);
     }
 }

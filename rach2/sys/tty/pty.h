@@ -88,6 +88,12 @@ struct pty {
  * /dev/pts/N: they are not listed there and take none of its numbers. */
 #define PTY_KERNEL_INDEX 0x100000
 
+/* The inode of /dev/pts, apart from devfs's numbers, and that of slave 0:
+ * slave N's is PTS_INO_BASE + N at every stat, so that the comparison of
+ * (st_dev, st_ino) ttyname makes matches. */
+#define PTS_INO_DIR  3u
+#define PTS_INO_BASE 0x1000u
+
 /** Empty the list of live ptys; called once at boot. Each pair is allocated
  * from the heap when its master opens. */
 void pty_init_pool(void);

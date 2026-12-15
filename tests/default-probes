@@ -189,6 +189,12 @@ musl/tmpfsmusl
 # mknod's kinds on KRFFS and tmpfs: their types, a device node's number and
 # open, and the refusals in Linux's order.
 musl/mknodmusl
+# splice from a socket to a pipe and back: part of a stream, one message, waits,
+# signals, and descriptors replaced under a splice.
+musl/splicesockmusl
+# inotify on device nodes: opens and last closes, in /dev, on a tmpfs and of a
+# pseudo-terminal's slave.
+musl/devwatchmusl
 # memfd_create, its descriptor and name, and each seal.
 musl/memfdmusl
 # Memory seals, remote advice and release, cache counts and secret memory.

@@ -312,11 +312,10 @@ static void raw_count_sent(const struct socket *sock, int r, const uint8_t *msg,
 
 /* recv flags honored: MSG_PEEK leaves what it copies for the next receive,
  * MSG_TRUNC has a receive on a datagram socket answer the datagram's whole
- * length, MSG_DONTWAIT does not wait, and MSG_WAITALL has a stream receive
- * wait until its buffers are full (`stream_readv`). */
+ * length, MSG_DONTWAIT (syscall_internal.h) does not wait, and MSG_WAITALL
+ * has a stream receive wait until its buffers are full (`stream_readv`). */
 #define MSG_PEEK     0x2
 #define MSG_TRUNC    0x20
-#define MSG_DONTWAIT 0x40
 #define MSG_WAITALL  0x100
 /* A send flag: an EPIPE posts no SIGPIPE (`sock_stream_sent`). */
 #define MSG_NOSIGNAL 0x4000
