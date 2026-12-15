@@ -1,0 +1,24 @@
+.Dd December 15, 2026
+.Dt SWAYIDLE 1
+.Os
+.Sh NAME
+.Nm swayidle
+.Nd run commands after a Wayland session has been idle
+.Sh DESCRIPTION
+.Nm
+is Debian's swayidle 1.8.
+It asks the compositor to tell it when no key or pointer has moved for a
+time, and runs a command at each
+.Cm timeout
+and at the
+.Cm resume
+that follows.
+The desktop's idle timer,
+.Pa /usr/libexec/rach2-idle ,
+runs it with the times
+.Xr rach2-power 1
+saved.
+.Sh SEE ALSO
+.Xr rach2-power 1 ,
+.Xr wlopm 1 ,
+.Xr desktop 7

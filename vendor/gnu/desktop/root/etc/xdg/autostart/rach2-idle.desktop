@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Idle timer
+Comment=Turn the screen and the machine off after no use
+Exec=/usr/libexec/rach2-idle
+NoDisplay=true
+Terminal=false

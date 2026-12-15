@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Power
+Comment=Turn the screen and the machine off after no use
+Exec=rach2-power
+Icon=preferences-system-power
+Terminal=false
+Categories=Settings;X-XFCE-SettingsDialog;X-XFCE-HardwareSettings;

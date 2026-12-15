@@ -31,7 +31,11 @@ libegl-dev
 libgles-dev
 libgbm-dev
 libdrm-dev
-# GTK's session lock with its introspection data, by which rach2-lock covers
-# the screen.
+# The screen's lock and the idle timer: GTK's session lock with its
+# introspection data, by which rach2-lock covers the screen, swayidle, which
+# tells rach2-idle that no key or pointer has moved, and wlopm, which turns
+# the displays off and on.
 libgtk-session-lock0
 gir1.2-gtksessionlock-0.1
+swayidle
+wlopm

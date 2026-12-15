@@ -1,0 +1,45 @@
+.Dd December 15, 2026
+.Dt RACH2-POWER 1
+.Os
+.Sh NAME
+.Nm rach2-power
+.Nd set when the screen and the machine turn off after no use
+.Sh SYNOPSIS
+.Nm
+.Sh DESCRIPTION
+.Nm
+is the Power window of the desktop's settings.
+It sets after how many minutes without a key or a movement of the pointer
+the screen turns off, 15 at first, whether the screen locks when it does,
+which it does at first, and after how long the machine powers off, 2
+hours at first; each can be Never.
+A change is saved at once in
+.Pa ~/.config/rach2/power
+and takes effect at once.
+.Pp
+The session's idle timer,
+.Pa /usr/libexec/rach2-idle ,
+which the desktop starts, acts on the times with
+.Xr swayidle 1 :
+it runs
+.Xr rach2-lock 1
+and turns the displays off with
+.Xr wlopm 1 ,
+turns them on at the next key, and powers the machine off as the desktop's
+Shut Down does.
+A program that holds the compositor's idle inhibitor, as a browser does
+while it plays a video, holds the times back.
+.Sh FILES
+.Bl -tag -width ~/.config/rach2/power
+.It Pa ~/.config/rach2/power
+The account's times, in minutes, 0 for never:
+.Ql screen ,
+.Ql lock
+and
+.Ql off .
+.El
+.Sh SEE ALSO
+.Xr rach2-lock 1 ,
+.Xr swayidle 1 ,
+.Xr wlopm 1 ,
+.Xr desktop 7

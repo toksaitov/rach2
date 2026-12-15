@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Wi-Fi
+Comment=Join and forget Wi-Fi networks
+Exec=rach2-wifi
+Icon=network-wireless
+Terminal=false
+Categories=Settings;Network;X-XFCE-SettingsDialog;X-XFCE-HardwareSettings;

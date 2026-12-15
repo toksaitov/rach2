@@ -1,0 +1,22 @@
+.Dd December 15, 2026
+.Dt WLOPM 1
+.Os
+.Sh NAME
+.Nm wlopm
+.Nd turn the displays of a Wayland session off and on
+.Sh DESCRIPTION
+.Nm
+is Debian's wlopm 0.1.
+.Ql wlopm --off NAME
+and
+.Ql wlopm --on NAME
+turn the display NAME off and on through the compositor's output power
+protocol,
+.Ql *
+naming every display; with no argument it prints each display's state.
+The desktop's idle timer uses it, as
+.Xr rach2-power 1
+says.
+.Sh SEE ALSO
+.Xr rach2-power 1 ,
+.Xr swayidle 1

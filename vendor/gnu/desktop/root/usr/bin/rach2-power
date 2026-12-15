@@ -1,0 +1,81 @@
+#!/usr/bin/python3
+# The Power window: after how many minutes without a key or the pointer the
+# screen turns off and the machine powers off, and whether the screen locks
+# when it turns off. A change is saved at once and rach2-idle takes it.
+"""rach2-power: set the screen's and the machine's idle times."""
+
+import sys
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk  # noqa: E402
+
+sys.path.insert(0, "/usr/lib/rach2")
+import powerconf  # noqa: E402
+
+SCREEN = [1, 2, 5, 10, 15, 30, 60, 0]
+OFF = [15, 30, 60, 120, 240, 0]
+
+
+def label(minutes):
+    """Return a time as the lists show it."""
+    if minutes == 0:
+        return "Never"
+    if minutes < 60:
+        return "%d minute%s" % (minutes, "" if minutes == 1 else "s")
+    return "%d hour%s" % (minutes // 60, "" if minutes == 60 else "s")
+
+
+class Window(Gtk.Window):
+    """Three rows, each saved when it changes."""
+
+    def __init__(self):
+        super().__init__(title="Power")
+        self.set_icon_name("preferences-system-power")
+        self.set_border_width(18)
+        self.set_resizable(False)
+        self.conf = powerconf.load()
+        grid = Gtk.Grid(column_spacing=18, row_spacing=14)
+        self.add(grid)
+        self.screen = self.choice(SCREEN, "screen")
+        self.off = self.choice(OFF, "off")
+        self.lock = Gtk.Switch(active=bool(self.conf["lock"]), halign=Gtk.Align.START)
+        self.lock.connect("notify::active", self.changed)
+        rows = (("Turn the screen off after", self.screen), ("Lock the screen when it turns off", self.lock),
+                ("Power the machine off after", self.off))
+        for i, (text, widget) in enumerate(rows):
+            grid.attach(Gtk.Label(label=text, xalign=0), 0, i, 1, 1)
+            grid.attach(widget, 1, i, 1, 1)
+        note = Gtk.Label(xalign=0, wrap=True, max_width_chars=52)
+        note.set_markup("<small>The times count from the last key or pointer movement. "
+                        "A video that plays in a browser holds them back.</small>")
+        grid.attach(note, 0, len(rows), 2, 1)
+        self.connect("destroy", Gtk.main_quit)
+
+    def choice(self, values, name):
+        """Return a list of `values` showing the saved one."""
+        box = Gtk.ComboBoxText()
+        values = values if self.conf[name] in values else sorted(values + [self.conf[name]], key=lambda m: m or 1e9)
+        for minutes in values:
+            box.append(str(minutes), label(minutes))
+        box.set_active_id(str(self.conf[name]))
+        box.connect("changed", self.changed)
+        return box
+
+    def changed(self, *_):
+        """Save what the rows say."""
+        self.conf = {"screen": int(self.screen.get_active_id()), "off": int(self.off.get_active_id()),
+                     "lock": int(self.lock.get_active())}
+        powerconf.save(self.conf)
+
+
+def main():
+    """Show the window until it is closed."""
+    Window().show_all()
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

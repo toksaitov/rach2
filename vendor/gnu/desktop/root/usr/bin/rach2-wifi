@@ -1,0 +1,197 @@
+#!/usr/bin/python3
+# The Wi-Fi window: the networks in range, the one in use, and buttons to
+# join one, asking its passphrase, to forget one and to scan again. It asks
+# rach2-desktop-helper on the system bus, which runs wifi(1) as root for
+# the account at the screen.
+"""rach2-wifi: join and forget Wi-Fi networks."""
+
+import re
+import sys
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gio, GLib, Gtk  # noqa: E402
+
+# A line of `wifi scan`: the name, its signal, its channel and its protection.
+LINE = re.compile(r"^(.*?)\s+(-?\d+) dBm\s+(\d+)\s\s(.*)$")
+ENTERPRISE = ("Join an enterprise network once from a terminal, with\n\n    wifi connect NAME\n\n"
+              "which asks the identity and shows the server's certificate. "
+              "After that it is known and joins by itself.")
+
+
+class Window(Gtk.Window):
+    """The list of networks and its buttons."""
+
+    def __init__(self):
+        super().__init__(title="Wi-Fi")
+        self.set_icon_name("network-wireless")
+        self.set_default_size(560, 420)
+        self.set_border_width(12)
+        self.bus = None
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.add(box)
+        self.status = Gtk.Label(xalign=0, label="Asking...")
+        box.pack_start(self.status, False, False, 0)
+        self.store = Gtk.ListStore(str, str, str, str, bool)
+        self.view = Gtk.TreeView(model=self.store)
+        for i, title in enumerate(("Network", "Signal", "Protection", "")):
+            column = Gtk.TreeViewColumn(title, Gtk.CellRendererText(), text=i)
+            column.set_expand(i == 0)
+            self.view.append_column(column)
+        self.view.connect("row-activated", lambda *_: self.join())
+        self.view.get_selection().connect("changed", lambda *_: self.sensitive())
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.add(self.view)
+        box.pack_start(scroll, True, True, 0)
+        self.note = Gtk.Label(xalign=0, wrap=True, max_width_chars=70)
+        box.pack_start(self.note, False, False, 0)
+        row = Gtk.Box(spacing=8)
+        self.scan_button = Gtk.Button(label="Scan")
+        self.forget_button = Gtk.Button(label="Forget")
+        self.join_button = Gtk.Button(label="Connect")
+        self.join_button.get_style_context().add_class("suggested-action")
+        self.scan_button.connect("clicked", lambda *_: self.scan())
+        self.forget_button.connect("clicked", lambda *_: self.forget())
+        self.join_button.connect("clicked", lambda *_: self.join())
+        row.pack_start(self.scan_button, False, False, 0)
+        row.pack_end(self.join_button, False, False, 0)
+        row.pack_end(self.forget_button, False, False, 0)
+        box.pack_start(row, False, False, 0)
+        self.busy = False
+        self.connect("destroy", Gtk.main_quit)
+        self.sensitive()
+        self.scan()
+
+    def call(self, method, args, done, wait):
+        """Ask the helper for `method` and give `done` (ok, text)."""
+        def answered(bus, result):
+            try:
+                ok, text = bus.call_finish(result).unpack()
+            except GLib.Error as e:
+                ok, text = False, "The network service does not answer: %s" % e.message
+            done(ok, text)
+
+        try:
+            if self.bus is None:
+                self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+            self.bus.call("org.rach2.Desktop", "/org/rach2/Desktop", "org.rach2.Desktop.Wifi", method, args,
+                          GLib.VariantType("(bs)"), Gio.DBusCallFlags.NONE, wait * 1000, None, answered)
+        except GLib.Error as e:
+            done(False, "The system bus does not answer: %s" % e.message)
+
+    def work(self, text):
+        """Show `text` while a request runs, or end it with None."""
+        self.busy = text is not None
+        if text is not None:
+            self.note.set_text(text)
+        self.sensitive()
+
+    def sensitive(self):
+        """Enable what the selection and the state allow."""
+        chosen = self.chosen()
+        self.scan_button.set_sensitive(not self.busy)
+        self.join_button.set_sensitive(not self.busy and chosen is not None)
+        self.forget_button.set_sensitive(not self.busy and chosen is not None and chosen[4])
+
+    def chosen(self):
+        """Return the selected row or None."""
+        model, it = self.view.get_selection().get_selected()
+        return None if it is None else list(model[it])
+
+    def refresh_status(self):
+        """Show the network in use."""
+        def done(_ok, text):
+            self.status.set_text(text.split("\n")[0].capitalize() if text else "No answer")
+        self.call("Status", None, done, 30)
+
+    def scan(self):
+        """List the networks in range."""
+        def done(ok, text):
+            self.work(None)
+            self.store.clear()
+            if not ok:
+                self.note.set_text(text)
+                return
+            for line in text.split("\n")[1:]:
+                m = LINE.match(line)
+                if m:
+                    tail = m.group(4)
+                    known = tail.endswith("known")
+                    protection = re.sub(r"[ ,]*known$", "", tail)
+                    self.store.append([m.group(1), m.group(2) + " dBm", protection, "known" if known else "", known])
+            self.note.set_text("" if len(self.store) else "No network is in range.")
+            self.sensitive()
+
+        self.work("Scanning...")
+        self.refresh_status()
+        self.call("Scan", None, done, 60)
+
+    def ask(self, name):
+        """Return the passphrase the user types for `name`, or None."""
+        dialog = Gtk.Dialog(title="Wi-Fi", transient_for=self, modal=True)
+        dialog.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Connect", Gtk.ResponseType.OK)
+        dialog.set_default_response(Gtk.ResponseType.OK)
+        area = dialog.get_content_area()
+        area.set_border_width(14)
+        area.set_spacing(10)
+        area.add(Gtk.Label(xalign=0, label="Passphrase of %s" % name))
+        entry = Gtk.Entry(visibility=False, activates_default=True, width_chars=32)
+        show = Gtk.CheckButton(label="Show it")
+        show.connect("toggled", lambda b: entry.set_visibility(b.get_active()))
+        area.add(entry)
+        area.add(show)
+        dialog.show_all()
+        answer = entry.get_text() if dialog.run() == Gtk.ResponseType.OK else None
+        dialog.destroy()
+        return answer
+
+    def join(self):
+        """Join the selected network, asking a new one's passphrase."""
+        row = self.chosen()
+        if row is None or self.busy:
+            return
+        name, protection, known = row[0], row[2], row[4]
+        passphrase = ""
+        if not known:
+            if "enterprise" in protection:
+                self.note.set_text(ENTERPRISE.replace("NAME", name))
+                return
+            if protection != "open":
+                passphrase = self.ask(name)
+                if not passphrase:
+                    return
+
+        def done(ok, text):
+            self.work(None)
+            self.note.set_text(text if not ok else "")
+            self.scan()
+
+        self.work("Connecting to %s..." % name)
+        self.call("Connect", GLib.Variant("(ss)", (name, passphrase)), done, 120)
+
+    def forget(self):
+        """Forget the selected known network."""
+        row = self.chosen()
+        if row is None or self.busy:
+            return
+
+        def done(ok, text):
+            self.work(None)
+            self.note.set_text(text if not ok else "")
+            self.scan()
+
+        self.work("Forgetting %s..." % row[0])
+        self.call("Forget", GLib.Variant("(s)", (row[0],)), done, 30)
+
+
+def main():
+    """Show the window until it is closed."""
+    Window().show_all()
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

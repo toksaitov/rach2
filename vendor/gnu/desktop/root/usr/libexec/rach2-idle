@@ -1,0 +1,77 @@
+#!/usr/bin/python3
+# The session's idle timer: runs swayidle(1) with the times rach2-power(1)
+# saved, to turn the screen off, lock it and power the machine off after no
+# key or pointer has moved for so long, and starts it again on SIGHUP, which
+# rach2-power sends when the times change.
+#
+#   rach2-idle                the timer, which the session's autostart runs
+#   rach2-idle --screen-off   lock when the settings say so, and turn the screen off
+#   rach2-idle --screen-on    turn the screen on
+#   rach2-idle --power-off    power the machine off
+"""rach2-idle: act on the session's idle time."""
+
+import os
+import signal
+import subprocess
+import sys
+
+sys.path.insert(0, "/usr/lib/rach2")
+import powerconf  # noqa: E402
+
+
+def act(what):
+    """Carry out one of swayidle's commands."""
+    if what == "--screen-off":
+        if powerconf.load()["lock"]:
+            subprocess.Popen(["/usr/bin/rach2-lock"], stdin=subprocess.DEVNULL, start_new_session=True)
+        return subprocess.run(["wlopm", "--off", "*"]).returncode
+    if what == "--screen-on":
+        return subprocess.run(["wlopm", "--on", "*"]).returncode
+    if what == "--power-off":
+        return subprocess.run([
+            "gdbus", "call", "--system", "--dest", "org.freedesktop.ConsoleKit", "--object-path",
+            "/org/freedesktop/ConsoleKit/Manager", "--method", "org.freedesktop.ConsoleKit.Manager.Stop"]).returncode
+    print("usage: rach2-idle [--screen-off | --screen-on | --power-off]", file=sys.stderr)
+    return 2
+
+
+def main(argv):
+    """Run swayidle with the saved times until the session ends."""
+    if len(argv) > 1:
+        return act(argv[1])
+    state = {"child": None, "quit": False}
+
+    def reload(_signum, _frame):
+        if state["child"] is not None and state["child"].poll() is None:
+            state["child"].terminate()
+
+    def leave(signum, frame):
+        state["quit"] = True
+        reload(signum, frame)
+
+    signal.signal(signal.SIGHUP, reload)
+    signal.signal(signal.SIGTERM, leave)
+    with open(powerconf.pidfile(), "w", encoding="utf-8") as f:
+        f.write("%d\n" % os.getpid())
+    while not state["quit"]:
+        conf = powerconf.load()
+        args = ["swayidle", "-w"]
+        if conf["screen"]:
+            args += ["timeout", str(conf["screen"] * 60), "/usr/libexec/rach2-idle --screen-off",
+                     "resume", "/usr/libexec/rach2-idle --screen-on"]
+        if conf["off"]:
+            args += ["timeout", str(conf["off"] * 60), "/usr/libexec/rach2-idle --power-off"]
+        if len(args) == 2:
+            signal.pause()
+            continue
+        state["child"] = subprocess.Popen(args, stdin=subprocess.DEVNULL)
+        if state["child"].wait() not in (0, -signal.SIGTERM) and not state["quit"]:
+            # swayidle could not start, as on a compositor with no idle
+            # protocol: wait for new times before another try.
+            print("rach2-idle: swayidle ended; waiting for SIGHUP", file=sys.stderr, flush=True)
+            signal.pause()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

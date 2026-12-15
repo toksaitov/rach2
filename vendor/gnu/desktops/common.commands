@@ -41,11 +41,13 @@ spa-inspect pipewire-bin /usr/bin/spa-inspect
 spa-json-dump pipewire-bin /usr/bin/spa-json-dump
 spa-monitor pipewire-bin /usr/bin/spa-monitor
 spa-resample pipewire-bin /usr/bin/spa-resample
+swayidle swayidle /usr/bin/swayidle
 v4l2-compliance v4l-utils /usr/bin/v4l2-compliance
 v4l2-ctl v4l-utils /usr/bin/v4l2-ctl
 v4l2-dbg v4l-utils /usr/sbin/v4l2-dbg
 v4l2-sysfs-path v4l-utils /usr/bin/v4l2-sysfs-path
 wayland-scanner libwayland-bin /usr/bin/wayland-scanner
 wireplumber wireplumber /usr/bin/wireplumber
+wlopm wlopm /usr/bin/wlopm
 wpctl wireplumber /usr/bin/wpctl
 wpexec wireplumber /usr/bin/wpexec

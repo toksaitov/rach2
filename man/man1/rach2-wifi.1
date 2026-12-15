@@ -1,0 +1,32 @@
+.Dd December 15, 2026
+.Dt RACH2-WIFI 1
+.Os
+.Sh NAME
+.Nm rach2-wifi
+.Nd join and forget Wi-Fi networks from the desktop
+.Sh SYNOPSIS
+.Nm
+.Sh DESCRIPTION
+.Nm
+is the Wi-Fi window of the desktop, which the panel's Wi-Fi button and
+the settings open.
+It lists the networks in range with their signal and protection, marks
+the known ones, and shows the network in use.
+Connect joins the chosen network and asks the passphrase of a new
+personal one; Forget removes a known one; Scan lists again.
+.Pp
+The window runs no command itself.
+It asks root's helper of the desktop,
+.Pa /usr/libexec/rach2-desktop-helper ,
+on the system bus, which runs
+.Xr wifi 1
+for root, for the login window and for the account logged in at the screen,
+and refuses every other caller.
+.Pp
+A new enterprise network is joined once from a terminal, with
+.Ql wifi connect ,
+which asks its identity and shows the server's certificate to trust;
+after that the window joins it as any known network.
+.Sh SEE ALSO
+.Xr wifi 1 ,
+.Xr desktop 7
