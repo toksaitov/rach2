@@ -11,21 +11,24 @@
  * to a free loop device sends "add" of block/loopN with its numbers and type
  * to a NETLINK_KOBJECT_UEVENT socket, and puts loopN in /sys/class/block;
  * "change" written to its `uevent` sends "change"; its detach sends
- * "remove" and takes it out of /sys/class/block. A TUN interface sends
- * "add" and "remove" of class/net/NAME. A write of "change" to the `uevent`
- * of each directory of /sys/class/CLASS and /sys/bus/BUS/devices succeeds,
- * or fails as udevadm trigger ignores, and sends "change" of a path that
- * ends in the directory's name, with the subsystem CLASS or BUS.
+ * "remove" and takes it out of /sys/class/block, the last close of its node
+ * reports IN_CLOSE_WRITE to a watch of the node, and the node keeps the
+ * group and mode root gave it. A TUN interface sends "add" and "remove" of
+ * class/net/NAME. A write of "change" to the `uevent` of each directory of
+ * /sys/class/CLASS and /sys/bus/BUS/devices succeeds, or fails as udevadm
+ * trigger ignores, and sends "change" of a path that ends in the
+ * directory's name, with the subsystem CLASS or BUS.
  *
  * The program runs as root, since it mounts a tmpfs for the loop device's
  * file and writes the uevent files. Given `machine=native`, it leaves out
- * the TUN and the writes of every uevent file, which reach the machine's
- * udev and its desktop. It prints `UEVDEVMUSL OK` and exits 0 on success,
- * and prints `UEVDEVMUSL FAIL (detail)` and exits 1 otherwise. It writes
- * etude's report records (probe_report.h) for the case ETUDE_CASE names, an
- * assertion for each check, as `assertion_id` lists them; a failed check
- * fails its assertion and leaves those after it not run. It waits for each
- * uevent with no limit of its own.
+ * the TUN, the writes of every uevent file, which reach the machine's udev
+ * and its desktop, and the node's group and mode, which udev sets as it
+ * hears the loop device's uevents. It prints `UEVDEVMUSL OK` and exits 0
+ * on success, and prints `UEVDEVMUSL FAIL (detail)` and exits 1 otherwise.
+ * It writes etude's report records (probe_report.h) for the case
+ * ETUDE_CASE names, an assertion for each check, as `assertion_id` lists
+ * them; a failed check fails its assertion and leaves those after it not
+ * run. It waits for each uevent with no limit of its own.
  */
 
 #define _GNU_SOURCE
@@ -36,6 +39,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
@@ -410,13 +414,67 @@ static int loop_attach(int sock, int *n, int *dev, int *back)
     return 0;
 }
 
-/** The checks of a loop device's attach, change and detach: 0, or 1 after
- * the failure is reported. */
-static int loop(int sock)
+/** Whether the next event of the inotify instance `in` is IN_CLOSE_WRITE of
+ * the watch `wd`, waiting for it. */
+static int closed_write(int in, int wd)
+{
+    char buf[sizeof(struct inotify_event) + 32]
+        __attribute__((aligned(__alignof__(struct inotify_event))));
+    const struct inotify_event *ev = (const struct inotify_event *)buf;
+
+    return read(in, buf, sizeof(buf)) >= (ssize_t)sizeof(*ev) && ev->wd == wd &&
+           ev->mask == IN_CLOSE_WRITE;
+}
+
+/**
+ * Detach loop`n`, whose node is open as `dev` and file as `back`, and check
+ * that the last close of the node reports IN_CLOSE_WRITE to a watch of it,
+ * as udev's watch of a disk hears a writer, and that its "remove" comes and
+ * takes it out of /sys/class/block. Unless `native`, the node is given the
+ * group 6 and mode 0640 first, which it must keep, and then those it had:
+ * 0, or 1 after the failure is reported.
+ */
+static int loop_detach(int sock, int n, int dev, int back, int native)
+{
+    char node[32], head[64], path[96];
+    struct uevent u;
+    struct stat st, before;
+    int in, wd, kept;
+
+    snprintf(node, sizeof(node), "/dev/loop%d", n);
+    snprintf(head, sizeof(head), "remove@/block/loop%d", n);
+    snprintf(path, sizeof(path), "/sys/class/block/loop%d", n);
+    in = inotify_init1(IN_CLOEXEC);
+    wd = in < 0 ? -1 : inotify_add_watch(in, node, IN_CLOSE_WRITE);
+    if (wd < 0 || stat(node, &before) != 0 ||
+        (!native && (chown(node, (uid_t)-1, 6) != 0 || chmod(node, 0640) != 0))) {
+        return fail("a watch of the loop device's node, and its group and mode");
+    }
+    if (ioctl(dev, LOOP_CLR_FD) != 0 || close(dev) != 0 || close(back) != 0 ||
+        !closed_write(in, wd) || wait_for(sock, head, &u) != 0 || !is_loop(&u, n) ||
+        lstat(path, &st) == 0 || errno != ENOENT) {
+        return fail(head);
+    }
+    close(in);
+    kept = native || (stat(node, &st) == 0 && st.st_gid == 6 && (st.st_mode & 07777) == 0640);
+    if (!native &&
+        (chown(node, (uid_t)-1, before.st_gid) != 0 || chmod(node, before.st_mode & 07777) != 0)) {
+        return fail("give the loop device's node back its group and mode");
+    }
+    if (!kept) {
+        errno = 0;
+        return fail("the loop device's node lost its group and mode at the detach");
+    }
+    return 0;
+}
+
+/** The checks of a loop device's attach, change and detach, and unless
+ * `native` its node's group and mode: 0, or 1 after the failure is
+ * reported. */
+static int loop(int sock, int native)
 {
     char head[64], path[96];
     struct uevent u;
-    struct stat st;
     int dev, back, n;
 
     if (loop_attach(sock, &n, &dev, &back)) {
@@ -428,12 +486,8 @@ static int loop(int sock)
         return fail(head);
     }
     held();
-    snprintf(head, sizeof(head), "remove@/block/loop%d", n);
-    snprintf(path, sizeof(path), "/sys/class/block/loop%d", n);
-    if (ioctl(dev, LOOP_CLR_FD) != 0 || close(dev) != 0 || close(back) != 0 ||
-        wait_for(sock, head, &u) != 0 || !is_loop(&u, n) || lstat(path, &st) == 0 ||
-        errno != ENOENT) {
-        return fail(head);
+    if (loop_detach(sock, n, dev, back, native)) {
+        return 1;
     }
     if (umount2(MNT, 0) != 0 || rmdir(MNT) != 0) {
         return fail("unmount " MNT);
@@ -555,7 +609,7 @@ int main(int argc, char **argv, char **envp)
         reported = 2;
         return fail("a socket of NETLINK_KOBJECT_UEVENT");
     }
-    if (classes() || subsystems() || loop(sock)) {
+    if (classes() || subsystems() || loop(sock, native)) {
         return 1;
     }
     if (native) {

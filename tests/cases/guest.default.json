@@ -6816,7 +6816,7 @@
         {"assertion_id": "subsystems", "checks": "each interface of /sys/class/net links net, and rtc0 links rtc and has the dev and uevent of /dev/rtc0", "source": "program"},
         {"assertion_id": "loop-add", "checks": "a file attached to a free loop device sends add@/block/loopN with SUBSYSTEM=block, its numbers, DEVNAME and DEVTYPE=disk, and puts loopN in /sys/class/block with its node's numbers and /sys/block/loopN's subsystem link to block", "source": "program"},
         {"assertion_id": "loop-change", "checks": "change written to the loop device's uevent sends change@/block/loopN with its variables", "source": "program"},
-        {"assertion_id": "loop-remove", "checks": "the detach sends remove@/block/loopN with its variables and takes loopN out of /sys/class/block, and the tmpfs unmounts", "source": "program"},
+        {"assertion_id": "loop-remove", "checks": "the last close of the node reports IN_CLOSE_WRITE to a watch of it, the detach sends remove@/block/loopN with its variables and takes loopN out of /sys/class/block, the node keeps the group 6 and mode 0640 root gave it, and the tmpfs unmounts", "source": "program"},
         {"assertion_id": "net", "checks": "a TUN named tunuev sends add@/class/net/tunuev with SUBSYSTEM=net and INTERFACE=tunuev, links net, and sends remove@/class/net/tunuev at its close", "source": "program"},
         {"assertion_id": "trigger", "checks": "change written to the uevent of each directory of /sys/class/CLASS and /sys/bus/BUS/devices succeeds, or fails with ENOENT or ENODEV, as udevadm trigger allows, and sends change of a path that ends in the directory's name with SUBSYSTEM CLASS or BUS", "source": "program"}
       ],
