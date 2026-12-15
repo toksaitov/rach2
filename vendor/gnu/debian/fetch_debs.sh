@@ -78,10 +78,13 @@ sha256_of()
     "$SHA" "$1" | awk '{print $1}'
 }
 
+# download URL FILE: the snapshot's server at times accepts a connection and
+# sends nothing, so one that is silent for a minute is given up and retried.
 download()
 {
     if command -v curl >/dev/null 2>&1; then
-        curl -sSfL --retry 3 -o "$2" "$1"
+        curl -sSfL --retry 3 --retry-all-errors --connect-timeout 30 \
+            --speed-limit 1 --speed-time 60 -o "$2" "$1"
     else
         wget -q -O "$2" "$1"
     fi
