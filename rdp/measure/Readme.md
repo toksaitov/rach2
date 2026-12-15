@@ -38,6 +38,23 @@ Preparing the remote desktop, which keeps its programs between connections:
 
 Without root, add `-t HOST:3389` and connect to 10.92.0.1:3389: two relays carry that one service over the line. The loss then meets a relay's TCP and not the server's, so a figure that compares how two servers take loss needs root. It needs socat, which `nix-build rdp/measure -A desktop -o LINK` puts in `LINK/bin`.
 
+### A client to use by hand
+
+The same `LINK/bin` has what it takes to use a remote desktop as a person does, from a machine with no screen: a virtual screen, FreeRDP's client with a window, and `xdotool` and `scrot` for the keys, the pointer and the pictures.
+
+```sh
+PATH=$PWD/LINK/bin:$PATH
+export DISPLAY=:7
+Xvfb :7 -screen 0 1400x800x24 -nolisten tcp &
+openbox &
+sdl-freerdp /v:HOST /u:USER /size:1280x720 /cert:tofu -multitransport /from-stdin:force < PASSWORD-FILE &
+xdotool mousemove 300 300 click 1
+xdotool type --delay 80 'text'
+scrot -o picture.png
+```
+
+`/from-stdin` reads the password from a file of the user's alone, so that no command line shows it. The window needs openbox, or it gets no keys. `xfreerdp` showed the desktop here and passed no key or click on. Put `line.sh` with its options before `sdl-freerdp` to use the desktop over a poor line.
+
 ## Results
 
 Each line begins `measure: WORKLOAD:`. A time is given as its median, its 95th and 99th percentiles and the most, each a value that was measured.
