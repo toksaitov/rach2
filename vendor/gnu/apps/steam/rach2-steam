@@ -6,9 +6,10 @@ set -eu
 
 VOLUME=/data
 TOP=$VOLUME/steam
-# The space the client's first start needs: the Steam directory after its
-# first update, with its runtimes and its downloaded packages, rounded up.
-RESERVE_MIB=${RACH2_STEAM_RESERVE_MIB:-4096}
+# The space the client's first start needs: the Steam directory's peak in
+# its first update, with its runtimes and its downloaded packages, 4798 MiB
+# in December 2026, with room for the client to grow.
+RESERVE_MIB=${RACH2_STEAM_RESERVE_MIB:-6144}
 
 usage()
 {
