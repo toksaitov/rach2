@@ -53,6 +53,13 @@ let
     mkdir -p $out/share/themes
     cp -r $tree/usr/share/themes/Rach2 $out/share/themes/
     cp -r ${gnuXfce + "/root/usr/share/themes/Rach2"}/. $out/share/themes/Rach2/
+    # Debian's Adwaita inherits the full-colour icons that Adwaita moved to
+    # AdwaitaLegacy, such as the menu's categories, and NixOS's does not.
+    mkdir -p $out/share/icons/Rach2
+    printf '%s\n' '[Icon Theme]' 'Name=Rach2' \
+        'Comment=Adwaita with its legacy full-colour icons' \
+        'Inherits=Adwaita,AdwaitaLegacy,hicolor' 'Directories=' \
+        > $out/share/icons/Rach2/index.theme
   '';
 
   # The GNU root's panel less its Wi-Fi button, whose window this system
@@ -131,7 +138,8 @@ in
         services.xserver.desktopManager.xfce = {
           enable = true;
           enableWaylandSession = true;
-          # X11's window manager and screen saver; labwc and swaylock serve here.
+          # X11's window manager and screen saver; labwc and swaylock serve
+          # here.
           enableXfwm = false;
           enableScreensaver = false;
         };
@@ -176,8 +184,18 @@ in
           "xdg/rach2-xfce/xfce4/whiskermenu/defaults.rc".source = defaults + "/xfce4/whiskermenu/defaults.rc";
           "xdg/rach2-xfce/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml".source =
             defaults + "/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml";
-          "xdg/rach2-xfce/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml".source =
-            defaults + "/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml";
+          "xdg/rach2-xfce/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml".text = ''
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!-- The theme of a new account: Rach2, which the GNU root's
+                 install.sh makes from Greybird's dark theme, and Adwaita's
+                 icons with their legacy full-colour ones. -->
+            <channel name="xsettings" version="1.0">
+              <property name="Net" type="empty">
+                <property name="ThemeName" type="string" value="Rach2"/>
+                <property name="IconThemeName" type="string" value="Rach2"/>
+              </property>
+            </channel>
+          '';
           "xdg/rach2-xfce/xfce4/xfconf/xfce-perchannel-xml/xfce4-session.xml".text = ''
             <?xml version="1.0" encoding="UTF-8"?>
             <!-- Lock Screen runs swaylock, through xflock4. -->
