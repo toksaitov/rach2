@@ -142,6 +142,9 @@ musl/stackmusl
 musl/sockflagmusl
 # Capabilities, which Chromium's zygote gives up in each process it forks.
 musl/capmusl
+# Capabilities, groups, #! scripts and the cgroup namespace kept apart across
+# fork, setuid and exec, as a service manager starts its services.
+musl/isomusl
 # eventfd, and epoll's level-triggered, edge-triggered and one-shot reports;
 # timerfd's expirations, alone and through epoll.
 musl/epollmusl

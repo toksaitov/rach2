@@ -197,6 +197,7 @@ setid /sudo 04755:0:0 build/utils/sbin/sudo
 setid /su 04755:0:0 build/utils/sbin/su
 setid /passwd 04755:0:0 build/utils/sbin/passwd
 setid /musl/suidmusl.suid 04755:0:0 build/tests/musl/suidmusl
+setid /musl/isomusl.suid 04755:0:0 build/tests/musl/isomusl
 init none
 
 manifest os-simple
