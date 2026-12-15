@@ -80,6 +80,7 @@ From the Mac, start the guest in a shell of the testing host, as `tools/dev/test
 | `reference/hide-vt.nix` | NixOS's kernel with its virtual terminals hidden |
 | `reference/kernel-novt.nix` | that kernel built without them |
 | `reference/default.nix` | the guests `vm` and `vm-novt`, with `modules` to add to them |
+| `apps/steam/` | nixpkgs' Steam, which refuses a first start with its directory off the data partition or less than 6144 MiB free there |
 
 `system.build.installBootLoader` is the program that a switch of generations runs to choose what boots next. It does nothing until a boot module sets it.
 
