@@ -6420,7 +6420,7 @@ static void mknod_policy_row(void)
     uint32_t uid = proc.euid, dev = (4000u << 8) | (70000u & 0xFFu) | ((70000u & ~0xFFu) << 12);
 
     proc.euid = 0;
-    proc.cap_lost[0] = 0;
+    proc.caps_own = 0;
     check(mknod_policy(S_IFCHR, dev) == 0 && policy.asked == 1 && !policy.block &&
               policy.major == 4000 && policy.minor == 70000 && policy.access == DEVFS_ACC_MKNOD,
           "mknod asks the policy for the device's number and the right to make it");
