@@ -44,7 +44,7 @@ is a directory of the user's own that no one else may write, in a
 .Pa /data/steam
 that only root may write, since the client the user runs is in it;
 .It
-that the data partition has 4096 MiB free, the reserve, before the
+that the data partition has 6144 MiB free, the reserve, before the
 client's first start; an installed client may start with less, so that
 its user can remove games, and
 .Nm
@@ -101,7 +101,7 @@ in it, that user's with mode 0700, unless it is there, and check them.
 .Sh ENVIRONMENT
 .Bl -tag -width Ds
 .It Ev RACH2_STEAM_RESERVE_MIB
-The reserve in MiB, 4096 by default.
+The reserve in MiB, 6144 by default.
 .It Ev XDG_DATA_HOME
 The directory of
 .Pa Steam ,
