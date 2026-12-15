@@ -520,6 +520,8 @@ static BOOL on_post_connect(freerdp_peer *peer)
         conn_log(c, "the client takes neither 32-bit colour nor the graphics pipeline");
         return FALSE;
     }
+    if (!freerdp_settings_get_bool(s, FreeRDP_SupportGraphicsPipeline))
+        conn_log(c, "the client has no graphics pipeline; bitmaps");
     return attach(c) == 0;
 }
 
@@ -839,7 +841,7 @@ static int open_dynamic(struct conn *c)
         if (!c->graphics.gfx_opened &&
             freerdp_settings_get_bool(c->ctx.settings, FreeRDP_SupportGraphicsPipeline))
             video_open(c);
-        if ((c->perms & RDP_PERM_MICROPHONE) && c->sound.audin && !c->sound.audin_opened)
+        if ((c->perms & RDP_PERM_MICROPHONE) && !c->sound.audin_opened)
             sound_open(c);
         break;
     default:
@@ -914,6 +916,10 @@ static void serve(struct conn *c)
 
             if (r == -EAGAIN)
                 break;
+            /* A peer that closes with messages unread makes Linux report
+             * ECONNRESET first; what it sent before is still queued. */
+            if (r == -ECONNRESET)
+                continue;
             if (r <= 0) {
                 conn_log(c, "the session went away");
                 c->bye = RDP_BYE_ERROR;
