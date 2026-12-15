@@ -546,7 +546,7 @@ static int serial_line_open;
  * it. The ring, the port and netconsole have every record as before, and
  * `rach2.loglevel=6` on the boot line shows the log itself.
  */
-#define PROGRESS_CELLS   40u
+#define PROGRESS_CELLS   24u
 #define PROGRESS_RECORDS 160u
 
 /* Cleared when the boot ends. */
@@ -594,33 +594,24 @@ static int progress_active(void)
 }
 
 /**
- * Draw the progress line with `cells` of its bar filled: its label and,
- * two rows below, the bar, both centred on the screen and written cell by
- * cell, so that the cursor and the lines of text stay where they are. The
- * filled cells are white blocks and the rest dark grey shade, glyphs 0xdb
- * and 0xb0 of the console's font. The caller holds the console's lock.
+ * Draw the progress line with `cells` of its bar filled: one thin rule,
+ * centred on the screen and written cell by cell, so that the cursor and
+ * the lines of text stay where they are. The rule is glyph 0xc4 of the
+ * console's font, a horizontal line through the middle of the cell, light
+ * grey where the boot has come and dark grey ahead of it. The caller holds
+ * the console's lock.
  */
 static void progress_draw(unsigned int cells)
 {
-    static const char LABEL[] = "Starting Rach2";
-    unsigned int label = sizeof(LABEL) - 1u;
     unsigned int row = textcon_rows / 2u;
     unsigned int col, i;
 
-    if (textcon_cols < PROGRESS_CELLS || row < 2u) {
+    if (textcon_cols < PROGRESS_CELLS) {
         return;
-    }
-    col = (textcon_cols - label) / 2u;
-    for (i = 0; i < label; i++) {
-        textcon_write_cell(col + i, row - 1u, LABEL[i], (uint8_t)white);
     }
     col = (textcon_cols - PROGRESS_CELLS) / 2u;
     for (i = 0; i < PROGRESS_CELLS; i++) {
-        if (i < cells) {
-            textcon_write_cell(col + i, row + 1u, (char)0xdb, (uint8_t)white);
-        } else {
-            textcon_write_cell(col + i, row + 1u, (char)0xb0, (uint8_t)dark_grey);
-        }
+        textcon_write_cell(col + i, row, (char)0xc4, (uint8_t)(i < cells ? light_grey : dark_grey));
     }
     progress_drawn = cells;
     progress_shown = 1;

@@ -1125,6 +1125,30 @@ static void end_processes(void)
 }
 
 /**
+ * Before a shutdown under a desktop, end the console session at once and
+ * clear the kernel's console, so that the screen the desktop leaves shows
+ * no text login and no boot text while the machine stops. A machine with no
+ * desktop staged keeps its console as it is. Async-signal-safe.
+ */
+static void quiet_console(void)
+{
+    static const char CLEAR[] = "\033[2J\033[H\033[?25l";
+    int fd;
+
+    if (access("/usr/libexec/rach2-desktop", X_OK) != 0) {
+        return;
+    }
+    if (console_session > 0) {
+        (void)kill(console_session, SIGKILL);
+    }
+    fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+    if (fd >= 0) {
+        (void)write(fd, CLEAR, sizeof(CLEAR) - 1);
+        (void)close(fd);
+    }
+}
+
+/**
  * Stop the machine as the signal `sig` selects. Does not return.
  *
  * Installed for the three signals busybox's `halt`, `poweroff` and `reboot`
@@ -1150,6 +1174,7 @@ static void shutdown_handler(int sig)
     } else if (sig == SIGUSR2) {
         command = RB_POWER_OFF;
     }
+    quiet_console();
     end_processes();
     save_backlights(1);
     save_mixer(1);
@@ -1352,14 +1377,19 @@ static int boot_line_has(const char *want);
 /* Cleared once the boot's first console session is forked. */
 static int console_first = 1;
 
+/* The console session last forked, which a shutdown under a desktop ends
+ * first; 0 before the first. */
+static volatile pid_t console_session;
+
 /**
  * Wait, in the console session's child before its exec, for the desktop's
- * supervisor to write its state, at most 30 seconds, when this boot starts a
- * desktop: the supervisor is staged and the boot line has no
- * `rach2.desktop=console`. The boot's first text login would otherwise draw
- * its prompt for the seconds before the login window takes the screen, and
- * a person would start typing into it. A session forked later, while a
- * desktop holds the screen, starts as before.
+ * supervisor to say that a session serves, at most 30 seconds and 3 more
+ * for its compositor, when this boot starts a desktop: the supervisor is
+ * staged and the boot line has no `rach2.desktop=console`. The boot's first
+ * text login would otherwise draw its prompt for the seconds before the
+ * login window takes the screen, and a person would start typing into it.
+ * A session forked later, while a desktop holds the screen, starts as
+ * before.
  */
 static void wait_for_desktop(void)
 {
@@ -1375,11 +1405,26 @@ static void wait_for_desktop(void)
     nap.tv_sec = 0;
     nap.tv_nsec = 250000000L;
     for (i = 0; i < 120; i++) {
-        if (stat(STATE, &st) == 0 && st.st_mtime >= began) {
-            break;
+        char text[256];
+        ssize_t n;
+        int fd;
+
+        if (stat(STATE, &st) == 0 && st.st_mtime >= began && (fd = open(STATE, O_RDONLY)) >= 0) {
+            n = read(fd, text, sizeof(text) - 1);
+            close(fd);
+            if (n > 0) {
+                text[n] = '\0';
+                if (strstr(text, "state serving") != 0) {
+                    break;
+                }
+            }
         }
         (void)nanosleep(&nap, 0);
     }
+    /* The session's compositor takes the screen within a few seconds. */
+    nap.tv_sec = 3;
+    nap.tv_nsec = 0;
+    (void)nanosleep(&nap, 0);
 }
 
 /**
@@ -1416,6 +1461,7 @@ static pid_t spawn_shell(void)
     console_first = 0;
     pid = fork();
     if (pid != 0) {
+        console_session = pid;
         return pid;
     }
 
