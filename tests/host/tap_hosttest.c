@@ -2,9 +2,10 @@
  * Test /dev/net/tun of sys/network/driver/tap.c: TUNSETIFF and the other
  * requests, the ring of frames for the reader, writes, the backend and the
  * close, TUNSETIFF on a duplicated descriptor while another call's copy
- * sleeps, as many taps as the stack takes, TUN interfaces and the packet
- * information header, and a persistent interface delegated to a user or a
- * group, with the stack around the device stood in for.
+ * sleeps, as many taps as the stack takes, TUN interfaces, the packet
+ * information header, the virtio header with its checksum and TCP
+ * segmentation, and a persistent interface delegated to a user or a group,
+ * with the stack around the device stood in for.
  *
  * host-deps: rach2/sys/lib/kstring.c
  * host-deps: rach2/sys/lib/kctypes.c
@@ -71,9 +72,10 @@ static struct {
     int ring_given_back;       /* kfree_pages had that ring, whole */
     struct netdev *iface[4];   /* the interfaces registered */
     int registered, unregistered;
-    int rx, rx_len;   /* frames given to ethernet_rx, and the last one's length */
-    uint16_t rx_type; /* the last one's EtherType */
-    uint8_t rx_first; /* and its first byte after the header */
+    int rx, rx_len;       /* frames given to ethernet_rx, and the last one's length */
+    uint16_t rx_type;     /* the last one's EtherType */
+    uint8_t rx_first;     /* and its first byte after the header */
+    uint8_t got[4][1514]; /* the last frames received, frame n in got[n % 4] */
     int wakes, carrier, set_ups, last_up, locks;
 } k;
 
@@ -150,6 +152,7 @@ void ethernet_rx(struct netdev *nd, const uint8_t *data, uint16_t len)
     k.rx_len = len;
     k.rx_type = (uint16_t)(data[12] << 8 | data[13]);
     k.rx_first = len > ETH_HDR_SIZE ? data[ETH_HDR_SIZE] : 0;
+    k_memcpy(k.got[(k.rx - 1) % 4], data, len < 1514 ? len : 1514);
 }
 
 /** Open a bracket of the stack's lock, counted. */
@@ -390,16 +393,14 @@ static void check_before(void)
               word == (TAP_IFF_TUN | TAP_IFF_TAP | TAP_IFF_NO_PI | TAP_IFF_ONE_QUEUE),
           "TUNGETFEATURES offers IFF_TUN, IFF_TAP, IFF_NO_PI and IFF_ONE_QUEUE");
     CHECK(k.node->ops->ioctl(&fds[0], 0x1234u, 0) == -ENOTTY, "an unknown request");
-    CHECK(k.node->ops->ioctl(&fds[0], TUNSETVNETHDRSZ, (uintptr_t)&word) == -EINVAL &&
+    CHECK(k.node->ops->ioctl(&fds[0], TUNSETVNETHDRSZ, (uintptr_t)&word) == -EBADFD &&
               k.node->ops->ioctl(&fds[0], TUNSETQUEUE, (uintptr_t)&word) == -EINVAL,
-          "no virtio header and no second queue");
+          "the virtio header's size needs an interface, and there is no second queue");
 
     k.admin = 0;
     CHECK(set_iff(0, "", TAP_IFF_TAP | TAP_IFF_NO_PI, 0) == -EPERM, "TUNSETIFF needs NET_ADMIN");
     k.admin = 1;
     CHECK(set_iff(0, "", TAP_IFF_NO_PI, 0) == -EINVAL, "neither IFF_TUN nor IFF_TAP");
-    CHECK(set_iff(0, "", TAP_IFF_TAP | TAP_IFF_NO_PI | TAP_IFF_VNET_HDR, 0) == -EINVAL,
-          "no virtio header");
     CHECK(set_iff(0, "", TAP_IFF_TAP | TAP_IFF_NO_PI | TAP_IFF_MULTI_QUEUE, 0) == -EINVAL,
           "one queue");
     CHECK(set_iff(0, "a/b", TAP_IFF_TAP | TAP_IFF_NO_PI, 0) == -EINVAL &&
@@ -866,6 +867,193 @@ static void check_pi_tun(void)
     k.node->ops->close(&fds[3]);
 }
 
+/** The 16-bit one's complement sum of the `n` bytes at `p` and `sum`,
+ * folded, as a checksum's reader adds them. */
+static uint32_t ones(const uint8_t *p, uint32_t n, uint32_t sum)
+{
+    uint32_t i;
+
+    for (i = 0; i < n; i++) {
+        sum += (i & 1u) ? p[i] : (uint32_t)p[i] << 8;
+    }
+    while (sum >> 16) {
+        sum = (sum & 0xFFFFu) + (sum >> 16);
+    }
+    return sum;
+}
+
+/** Whether the TCP segment over IPv4 at `f`, an Ethernet frame, has a
+ * header checksum and a TCP checksum that add up. */
+static int sums_good(const uint8_t *f)
+{
+    const uint8_t *ip = f + ETH_HDR_SIZE;
+    uint32_t total = (uint32_t)(ip[2] << 8 | ip[3]), tcp = total - 20u;
+
+    return ones(ip, 20, 0) == 0xFFFFu && ones(ip + 20, tcp, ones(ip + 12, 8, 6u + tcp)) == 0xFFFFu;
+}
+
+/** A write of the TUN on descriptor 2: the virtio header `h` of 10 bytes,
+ * then an IPv4 TCP packet of 40 bytes of headers and `payload` bytes, whose
+ * TCP checksum field holds the sum of its pseudo-header, as a sender that
+ * leaves the checksum to the kernel puts it there. */
+static int32_t gso_write(const uint8_t *h, uint32_t payload)
+{
+    static uint8_t w[10 + 40 + 4000];
+    uint8_t *ip = w + 10;
+    uint32_t i, sum;
+
+    k_memcpy(w, h, 10);
+    k_memset(ip, 0, 40);
+    ip[0] = 0x45;
+    ip[2] = (uint8_t)((40 + payload) >> 8);
+    ip[3] = (uint8_t)(40 + payload);
+    ip[4] = 0x12;
+    ip[5] = 0x34;
+    ip[8] = 64;
+    ip[9] = 6;
+    ip[12] = 10;
+    ip[15] = 1;
+    ip[16] = 10;
+    ip[19] = 2;
+    ip[20 + 1] = 80;
+    ip[20 + 4] = 0xFF;
+    ip[20 + 5] = 0xFF;
+    ip[20 + 6] = 0xFC; /* a sequence number that wraps across segments */
+    ip[20 + 12] = 0x50;
+    ip[20 + 13] = 0x18 | 0x80; /* PSH, ACK and CWR */
+    sum = ones(ip, 20, 0);
+    ip[10] = (uint8_t)(~sum >> 8);
+    ip[11] = (uint8_t)~sum;
+    for (i = 0; i < payload; i++) {
+        ip[40 + i] = (uint8_t)(i * 7u);
+    }
+    sum = ones(ip + 12, 8, 6u + 20u + payload);
+    ip[20 + 16] = (uint8_t)(sum >> 8);
+    ip[20 + 17] = (uint8_t)sum;
+    return k.node->ops->write(&fds[2], (const char *)w, 10 + 40 + payload);
+}
+
+/** With IFF_VNET_HDR on the TUN `t`: the header's size and byte order,
+ * the offloads TUNSETOFFLOAD takes, and a read behind a header of zeros. */
+static void check_vnet_requests(struct tap *t)
+{
+    uint8_t buf[128];
+    int32_t size = 0;
+
+    CHECK(ioc(2, TUNGETVNETHDRSZ, (uintptr_t)&size) == 0 && size == 10,
+          "the header is 10 bytes at first");
+    size = 9;
+    CHECK(ioc(2, TUNSETVNETHDRSZ, (uintptr_t)&size) == -EINVAL, "and no fewer");
+    size = 1;
+    CHECK(ioc(2, TUNSETVNETLE, (uintptr_t)&size) == 0 && (size = 0) == 0 &&
+              ioc(2, TUNGETVNETLE, (uintptr_t)&size) == 0 && size == 1 &&
+              ioc(2, TUNSETVNETBE, (uintptr_t)&size) == -EINVAL,
+          "TUNSETVNETLE is kept and big-endian fields are refused");
+    CHECK(ioc(2, TUNSETOFFLOAD, TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6) == 0 &&
+              ioc(2, TUNSETOFFLOAD, TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6 | TUN_F_TSO_ECN) == 0 &&
+              ioc(2, TUNSETOFFLOAD, 0) == 0,
+          "TUNSETOFFLOAD takes the checksum and TCP segmentation");
+    CHECK(ioc(2, TUNSETOFFLOAD, TUN_F_CSUM | TUN_F_USO4 | TUN_F_USO6) == -EINVAL &&
+              ioc(2, TUNSETOFFLOAD, TUN_F_TSO4) == -EINVAL &&
+              ioc(2, TUNSETOFFLOAD, TUN_F_CSUM | TUN_F_TSO_ECN) == -EINVAL,
+          "and refuses UDP segmentation, and TSO without the checksum, as Linux's");
+    tap_ops.tx(t, datagram(ETH_TYPE_IP, 0x45, 46), 60);
+    CHECK(k.node->ops->read(&fds[2], (char *)buf, sizeof(buf)) == 56 && buf[0] == 0 &&
+              buf[1] == 0 && buf[9] == 0 && buf[10] == 0x45 && buf[55] == 45,
+          "a read gives a header of zeros, then the datagram");
+    tap_ops.tx(t, datagram(ETH_TYPE_IP, 0x45, 46), 60);
+    CHECK(k.node->ops->read(&fds[2], (char *)buf, 9) == -EINVAL,
+          "and one short of the header is EINVAL");
+}
+
+/** Whether the 3 frames from frame `rx` on are the segments of 1000, 1000
+ * and 500 bytes `gso_write` gives with a GSO size of 1000: each with its
+ * length, identification, sequence number, flags, payload and checksums. */
+static int segments_good(int rx)
+{
+    const uint8_t *f;
+    int ok = 1, i;
+
+    for (i = 0; i < 3; i++) {
+        uint32_t want = i < 2 ? 1000u : 500u, seq;
+
+        f = k.got[(rx + i) % 4] + ETH_HDR_SIZE;
+        seq = (uint32_t)f[24] << 24 | (uint32_t)f[25] << 16 | (uint32_t)f[26] << 8 | f[27];
+        ok &= (uint32_t)(f[2] << 8 | f[3]) == 40u + want;
+        ok &= f[4] == 0x12 && f[5] == 0x34 + i;
+        ok &= seq == 0xFFFFFC00u + (uint32_t)i * 1000u;
+        ok &= (f[33] & 0x08) == (i == 2 ? 0x08 : 0) && (f[33] & 0x80) == (i == 0 ? 0x80 : 0);
+        ok &= f[40] == (uint8_t)(i * 1000 * 7) && sums_good(f - ETH_HDR_SIZE);
+    }
+    return ok;
+}
+
+/** With IFF_VNET_HDR on the TUN `t`: writes whose checksum the kernel
+ * fills in and whose TCP packet it cuts into segments, as wireguard-go
+ * writes them, and the headers it refuses. */
+static void check_vnet_writes(struct tap *t)
+{
+    uint8_t h[10];
+    uint64_t errors;
+    int rx;
+
+    k_memset(h, 0, sizeof(h));
+    rx = k.rx;
+    CHECK(gso_write(h, 100) == 150 && k.rx == rx + 1 && k.rx_len == 14 + 140 &&
+              k.rx_type == ETH_TYPE_IP && !sums_good(k.got[rx % 4]),
+          "a header of zeros gives the packet as it is");
+    h[0] = VNET_F_NEEDS_CSUM;
+    h[6] = 20;
+    h[8] = 16;
+    CHECK(gso_write(h, 101) == 151 && k.rx == rx + 2 && sums_good(k.got[(rx + 1) % 4]),
+          "NEEDS_CSUM has the TCP checksum filled in");
+    h[1] = VNET_GSO_TCPV4;
+    h[4] = 0xE8; /* a GSO size of 1000 */
+    h[5] = 0x03;
+    rx = k.rx;
+    CHECK(gso_write(h, 2500) == 2550 && k.rx == rx + 3 && segments_good(rx),
+          "a GSO write of 2500 bytes is 3 segments, each whole");
+    rx = k.rx;
+    CHECK(gso_write(h, 1000) == 1050 && k.rx == rx + 1 && sums_good(k.got[rx % 4]),
+          "and a packet no longer than its GSO size is one, its checksum filled in");
+    errors = t->nd.rx_errors;
+    h[1] = 3; /* VIRTIO_NET_HDR_GSO_UDP */
+    CHECK(gso_write(h, 2500) == -EINVAL && t->nd.rx_errors == errors + 1,
+          "UDP segmentation is EINVAL, counted as an error");
+    h[1] = VNET_GSO_TCPV6;
+    CHECK(gso_write(h, 2500) == -EINVAL, "and a TCPv6 header on an IPv4 packet");
+    h[1] = VNET_GSO_TCPV4;
+    h[4] = 0;
+    h[5] = 0;
+    CHECK(gso_write(h, 2500) == -EINVAL, "and a GSO size of 0");
+    h[1] = 0;
+    h[6] = 200;
+    CHECK(gso_write(h, 100) == -EINVAL, "and a checksum past the packet");
+    CHECK(k.node->ops->write(&fds[2], (const char *)h, 9) == -EINVAL,
+          "and a write short of the header");
+}
+
+/** With IFF_VNET_HDR on a TUN: the flag kept, the requests and reads
+ * (`check_vnet_requests`) and the writes (`check_vnet_writes`). */
+static void check_vnet(void)
+{
+    struct tap *t;
+
+    CHECK(open_tap(2, 1) == 0 &&
+              set_iff(2, "", TAP_IFF_TUN | TAP_IFF_NO_PI | TAP_IFF_VNET_HDR, 0) == 0 &&
+              get_flags(2) == (TAP_IFF_TUN | TAP_IFF_NO_PI | TAP_IFF_VNET_HDR),
+          "IFF_VNET_HDR is taken and TUNGETIFF gives it back");
+    t = tap_of(&fds[2]);
+    if (!t) {
+        return;
+    }
+    ofd[1].status_flags = OFD_NONBLOCK;
+    check_vnet_requests(t);
+    check_vnet_writes(t);
+    ofd[1].status_flags = 0;
+    k.node->ops->close(&fds[2]);
+}
+
 /* The supplementary group list of one group, 50. */
 static const uint32_t group50[1] = {50};
 
@@ -938,6 +1126,7 @@ int main(void)
     check_tun();
     check_pi();
     check_pi_tun();
+    check_vnet();
     check_owner();
     if (!fails) {
         printf("tap-hosttest: result: pass\n");
