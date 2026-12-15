@@ -237,16 +237,39 @@ void ip_hold_forget(struct netdev *nd);
 
 struct netns;
 
-/**
- * The network namespace the datagram being sent or delivered is in: NULL
- * for the first, whose interfaces are the machine's, else another, whose
- * one interface is its own `lo` (proc/ns.h). A sender of a namespace's
- * socket or connection sets it around its call to `ip_tx_from`, and
- * `ip_loop_drain_from` around each delivery of a datagram one sent, so that
- * the demultiplexers of TCP and UDP match only that namespace's sockets. It
- * is set only with interrupts off, and NULL again before they are on.
+/*
+ * What one processor's send or delivery works in, kept for each processor
+ * so that sends on two processors need not share it once the stack's lock
+ * is narrowed (net.h).
+ *
+ * `ns` is the network namespace the datagram being sent or delivered is in:
+ * NULL for the first, whose interfaces are the machine's, else another,
+ * whose one interface is its own `lo` (proc/ns.h). A sender of a
+ * namespace's socket or connection sets it around its call to
+ * `ip_tx_from`, and `ip_loop_drain_from` around each delivery of a datagram
+ * one sent, so that the demultiplexers of TCP and UDP match only that
+ * namespace's sockets.
+ *
+ * `mark` is the sending socket's mark, Linux's SO_MARK, which the route
+ * lookups of IPv4 and IPv6 read (`netdev_route_lookup`, `route6_lookup`)
+ * and a packet hook sees (net_hook.h); 0 for a socket with none and for a
+ * datagram the stack makes itself. The sender sets it beside `ns`.
+ *
+ * Both are set only with interrupts off, and back to what they were before
+ * interrupts are on again.
  */
-extern const struct netns *ip_ns;
+struct ip_tx_context {
+    const struct netns *ns;
+    uint32_t mark;
+};
+
+/** The running processor's context. Called with interrupts off. */
+struct ip_tx_context *ip_tx_here(void);
+
+/* The running processor's namespace and mark, as `ip_tx_context` says; each
+ * is an lvalue that a sender sets and puts back. */
+#define ip_ns   (ip_tx_here()->ns)
+#define ip_mark (ip_tx_here()->mark)
 
 /** Drop the datagrams on the loopback backlog of the network namespace `ns`,
  * which has ended, so that none reaches a namespace made at its address

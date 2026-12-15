@@ -325,6 +325,10 @@ typedef struct socket {
      * socket; `net_gone` in socket.c once its namespace has ended. A socket
      * of another reaches only its namespace's `lo` (`socket_ns_reaches`). */
     const struct netns *ns;
+    /* The mark its datagrams and segments carry, Linux's SO_MARK, which a
+     * send puts in `ip_mark` (ip.h) for the route lookup and the packet
+     * hooks; 0 for none. A connection accepted takes its listener's. */
+    uint32_t mark;
 } socket_t;
 
 /** Whether a bound socket accepts a datagram at the canonical address: one

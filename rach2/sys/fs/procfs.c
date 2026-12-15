@@ -7471,10 +7471,6 @@ void sysfs_net_name(int index, char *out, int cap)
     }
 }
 
-/* synthfs.h's net/ipv6/conf has a directory for each slot an interface can
- * hold. */
-typedef char ipv6_slots_fit[(SYNTH_IPV6_IFACES == NETDEV_MAX + 1) ? 1 : -1];
-
 const char *sysfs_net_slot_name(int slot)
 {
     int i;

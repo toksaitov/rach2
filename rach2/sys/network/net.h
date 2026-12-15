@@ -14,8 +14,9 @@
  * Every entry to the kernel takes the big lock (../proc/smp.h), so the stack
  * runs on one processor at a time, in one of two contexts. Its shared state
  * has no lock of its own: each layer builds an outgoing packet in a buffer of
- * its file (`eth_tx_frame`, `ip_tx_buf`, `tcp_tx_buf`, the ARP, ICMP and UDP
- * buffers), each driver has one transmit ring, and both contexts walk the
+ * its file (`eth_tx_frame`, `ip_tx_buf` and `ip6_tx_buf`, which are each
+ * processor's own, `tcp_tx_buf`, the ARP, ICMP and UDP buffers), each driver
+ * has one transmit ring, and both contexts walk the
  * lists of sockets and control blocks and the ARP cache.
  *
  *   * Interrupt context: a card's receive handler, which may answer with an
