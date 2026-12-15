@@ -19,7 +19,7 @@
 #include "netdev.h"
 
 /* The cards this driver drives at once. */
-#define VNET_MAX NETDEV_MAX
+#define VNET_MAX NETDEV_CARDS
 
 /* Feature bits (virtio 1.2, 5.1.3). */
 #define VIRTIO_NET_F_CSUM           0 /* the device checksums a frame sent */

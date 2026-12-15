@@ -1515,6 +1515,7 @@ struct watch_link {
     int index;
     uint8_t up, running, oper, mode;
     uint32_t mtu;
+    char name[NETDEV_NAME_SIZE];
 };
 
 struct watch_addr6 {
@@ -1614,6 +1615,7 @@ static int watch_take(struct watch_state *w)
         struct watch_link *l = &w->link[w->nlink++];
 
         l->index = nd->index;
+        k_memcpy(l->name, nd->name, sizeof(l->name));
         l->up = (uint8_t)(nd->up != 0);
         l->running = (uint8_t)(nd->up && netdev_running(nd));
         l->mtu = nd->mtu;
@@ -1654,8 +1656,12 @@ static int watch_take(struct watch_state *w)
 
 static int same_link(const struct watch_link *a, const struct watch_link *b)
 {
+    int i;
+
+    for (i = 0; i < NETDEV_NAME_SIZE && a->name[i] == b->name[i]; i++) {
+    }
     return a->index == b->index && a->up == b->up && a->running == b->running && a->mtu == b->mtu &&
-           a->oper == b->oper && a->mode == b->mode;
+           a->oper == b->oper && a->mode == b->mode && i == NETDEV_NAME_SIZE;
 }
 
 /** Whether two IPv4 addresses are one, and with `whole`, with the same
@@ -2049,14 +2055,17 @@ static void link_policy_set(const struct netdev *nd, struct link_policy *policy,
     net_unlock(lock);
 }
 
-/** RTM_NEWLINK and RTM_SETLINK: up or down by IFF_UP in the change mask, an
- * MTU by IFLA_MTU (`netdev_set_mtu`), a link mode by IFLA_LINKMODE and an
- * operstate by IFLA_OPERSTATE (`link_policy_asked`), and a name only as it
- * is. The request is checked whole before anything changes. Returns 0,
- * -ENODEV for no such interface, -EINVAL for an MTU out of the interface's
- * range or an IFLA_MTU not four bytes long, or -EOPNOTSUPP for another name
- * or for the machine's `lo` taken down, since it is always up, and the
- * errors of `link_policy_asked`. A namespace's `lo` goes up and down
+/** RTM_NEWLINK and RTM_SETLINK: a new name by IFLA_IFNAME when the
+ * request finds the interface by its index (`netdev_rename`), first, as
+ * Linux's do_setlink renames before the rest; up or down by IFF_UP in the
+ * change mask, an MTU by IFLA_MTU (`netdev_set_mtu`), a link mode by
+ * IFLA_LINKMODE and an operstate by IFLA_OPERSTATE (`link_policy_asked`).
+ * The request is checked whole before anything changes, but for the name,
+ * whose refusal changes nothing either. Returns 0, -ENODEV for no such
+ * interface, -EINVAL for an MTU out of the interface's range or an IFLA_MTU
+ * not four bytes long, -EOPNOTSUPP for the machine's `lo` taken down, since
+ * it is always up, and the errors of `link_policy_asked` and
+ * `netdev_rename`. A namespace's `lo` goes up and down
  * (`netif_ns_lo_set_up`). */
 static int32_t link_change(const uint8_t *req, uint32_t body)
 {
@@ -2074,9 +2083,9 @@ static int32_t link_change(const uint8_t *req, uint32_t body)
         return -EINVAL;
     }
     a = req_attr(req, body, 16, IFLA_IFNAME, &len);
-    if (a && get32(req + NLMSG_HDRLEN + 4) != 0 &&
-        !same_name(nd->name, sizeof(nd->name), (const char *)a, len)) {
-        return -EOPNOTSUPP;
+    if (a && (get32(req + NLMSG_HDRLEN + 4) == 0 ||
+              same_name(nd->name, sizeof(nd->name), (const char *)a, len))) {
+        a = 0; /* the name only finds the interface */
     }
     if ((get32(req + NLMSG_HDRLEN + 12) & IFF_UP) && nd->loopback && net_ns_seen() &&
         !(get32(req + NLMSG_HDRLEN + 8) & IFF_UP)) {
@@ -2084,6 +2093,9 @@ static int32_t link_change(const uint8_t *req, uint32_t body)
     }
     rc = link_policy_asked(req, body, nd, &mode, &oper, &policy);
     if (rc) {
+        return rc;
+    }
+    if (a && (rc = netdev_rename(nd, (const char *)a, len)) != 0) {
         return rc;
     }
     if (mtu) {

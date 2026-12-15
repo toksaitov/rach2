@@ -428,11 +428,24 @@ and a removal of an interface there is not
 .Er ENODEV .
 Another MTU or invalid policy value is
 .Er EINVAL ,
-and an
+and leaves the interface unchanged.
+A request that finds the interface by its index and gives another
 .Dv IFLA_IFNAME
-that would rename the interface
-.Er EOPNOTSUPP ;
-either leaves the interface unchanged.
+renames it, before any other change, as
+.Ql ip link set NAME name NEW
+asks: a name of 1 to 15 bytes without
+.Ql / ,
+.Ql \&:
+or white space, else
+.Er EINVAL ;
+.Er EBUSY
+while the interface is up,
+.Er EEXIST
+for a name another has, and
+.Er EOPNOTSUPP
+for
+.Ql lo .
+A rename is announced to the link group.
 .It Dv RTM_NEWADDR , RTM_DELADDR
 Give an interface the address in
 .Dv IFA_LOCAL

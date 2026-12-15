@@ -18,8 +18,10 @@
  * tick calls through `netdev_poll`.
  */
 
-/* NETDEV_MAX, the cards driven at once, and NETDEV_SLOTS, the interfaces
- * with `lo`, are in netdev_max.h, which /proc's tables share. */
+/* NETDEV_CARDS, the cards the probe brings up, NETDEV_MAX, the interfaces
+ * kept at once, NETDEV_SLOTS, the interfaces with `lo`, and
+ * NETDEV_NAME_SIZE, the bytes of a name, are in netdev_max.h, which /proc's
+ * tables share. */
 
 /* The first card's interface name and index. */
 #define NETDEV_IFNAME  "eth0"
@@ -252,9 +254,9 @@ struct netdev {
     /* The driver's record for the card, given to every operation; NULL for
      * `lo` and for a driver with one card, which keeps it in its statics. */
     void *dev;
-    char name[8];
-    int index; /* 1 upward, as a packet socket binds to */
-    int slot;  /* private protocol-table slot; zero uses index for static devices */
+    char name[NETDEV_NAME_SIZE]; /* NUL-terminated, at most 15 letters */
+    int index;                   /* 1 upward, as a packet socket binds to */
+    int slot; /* private protocol-table slot; zero uses index for static devices */
     /* The card's station address, which its driver reads at bring-up and
      * `ethernet_tx` puts in every frame the interface sends; zeros for
      * `lo`. */
@@ -765,8 +767,9 @@ struct netdev *netdev_first(void);
  * cards from the first until it answers `NETDEV_ABSENT`. A card that comes
  * up is the next interface, `eth0` upward with indexes from 1, and the
  * first one's station address is copied to `net_mac`. A card that fails is
- * stopped and the next card asked; a driver is given up after `NETDEV_MAX`
- * failures, and the probe ends once `NETDEV_MAX` cards are up.
+ * stopped and the next card asked; a driver is given up after
+ * `NETDEV_CARDS` failures, and the probe ends once `NETDEV_CARDS` cards are
+ * up.
  * `rach2.nicfail=N` on the boot line makes the Nth card to come up, from 0,
  * fail. `netdev_error` gives the reason of the last failure. Called once,
  * from `init_network` at boot.
@@ -863,14 +866,13 @@ void netdev_sys_start(void);
  * interrupt. Nothing for NULL. */
 void netdev_carrier_changed(struct netdev *nd);
 
-/** Find a stable interface index, independent of enumeration order. */
+/** The interface of index `index`, a card's or `lo`, or NULL. */
 static __inline__ struct netdev *netdev_by_index(int index)
 {
+    struct netdev *nd;
     int i;
-    for (i = 0; i <= NETDEV_MAX; ++i) {
-        struct netdev *nd = netdev_at(i);
-        if (!nd)
-            break;
+
+    for (i = 0; (nd = netdev_at(i)) != 0; ++i) {
         if (nd->index == index)
             return nd;
     }
@@ -890,7 +892,7 @@ static __inline__ int netdev_slot(const struct netdev *nd)
  * of the protocols' tables that no listed interface holds. Its record must
  * stay valid until `netdev_unregister`. 0; -EINVAL for a record without a
  * `tx` or a name, or with a name an interface has; -ENOSPC with NETDEV_MAX
- * cards listed. Kernel lock held, no net_lock.
+ * interfaces listed. Kernel lock held, no net_lock.
  */
 int netdev_register(struct netdev *nd);
 /** Take `nd` off the list after its owner has cleared what the stack keeps
@@ -909,6 +911,20 @@ void netdev_unregister(struct netdev *nd);
  * next comparison. Process context, kernel lock held, no net_lock.
  */
 void netdev_withdraw(struct netdev *nd);
+/** Whether the `len` bytes at `name`, which need no NUL, may name an
+ * interface, as Linux's dev_valid_name judges: 1 to 15 bytes, not "." or
+ * "..", and no '/', ':', NUL or white space. */
+int netdev_name_ok(const char *name, uint32_t len);
+
+/**
+ * Rename `nd` to the `len` bytes at `name`, as SIOCSIFNAME and RTM_SETLINK's
+ * IFLA_IFNAME ask, Linux's dev_change_name: 0, also for its own name;
+ * -EINVAL for a name `netdev_name_ok` refuses; -EOPNOTSUPP for a `lo`;
+ * -EBUSY while the interface is up; -EEXIST for a name another interface
+ * the caller sees has. Process context, no net_lock.
+ */
+int netdev_rename(struct netdev *nd, const char *name, uint32_t len);
+
 /** Name `nd` `ethN` for the lowest N no listed interface has, as Linux's
  * dev_alloc_name gives "eth%d", for a card that comes after the probe. */
 void netdev_name_eth(struct netdev *nd);

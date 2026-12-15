@@ -290,12 +290,12 @@ static int32_t ifreq_name(uint8_t *ifr, uintptr_t arg)
  *
  * The setters return without copying the request back, since they only read
  * it and a failed copy would report a refusal for a change already made.
- * SIOCSIFFLAGS sets only whether the interface is up, and SIOCSIFMTU sets
- * the MTU within the interface's range (`netdev_set_mtu`), EINVAL outside
- * it. The machine's `lo` takes no other change but its own address and
- * mask again and being up, EOPNOTSUPP; a namespace's takes what
- * `ns_loopback_set` says. Both report Linux's loopback type, MTU and
- * flags. SIOCSIFADDR gives
+ * SIOCSIFFLAGS sets only whether the interface is up, SIOCSIFMTU sets the
+ * MTU within the interface's range (`netdev_set_mtu`), EINVAL outside it,
+ * and SIOCSIFNAME renames an interface that is down (`netdev_rename`). The
+ * machine's `lo` takes no other change but its own address and mask again
+ * and being up, EOPNOTSUPP; a namespace's takes what `ns_loopback_set`
+ * says. Both report Linux's loopback type, MTU and flags. SIOCSIFADDR gives
  * `netconf_set_address` no mask: the mask that goes with the address is the
  * classful one until SIOCSIFNETMASK arrives, never the one left from the
  * address before, and `ifconfig` issues the two in that order. A subnet's
@@ -327,9 +327,15 @@ static int32_t ifreq_ioctl(uint32_t request, uintptr_t arg)
     }
 
     setter = (request == SIOCSIFADDR || request == SIOCSIFNETMASK || request == SIOCSIFBRDADDR ||
-              request == SIOCSIFFLAGS || request == SIOCSIFMTU || request == SIOCSIFDSTADDR);
+              request == SIOCSIFFLAGS || request == SIOCSIFMTU || request == SIOCSIFDSTADDR ||
+              request == SIOCSIFNAME);
     if (setter && !net_admin()) {
         return -EPERM;
+    }
+    if (request == SIOCSIFNAME) {
+        ifr[IFREQ_UNION + IFREQ_NAMESIZE - 1] = 0; /* ifr_newname, as Linux cuts it */
+        return netdev_rename(nd, (const char *)ifr + IFREQ_UNION,
+                             (uint32_t)k_strlen((const char *)ifr + IFREQ_UNION));
     }
     if (request == SIOCSIFMTU) {
         uint32_t mtu = (uint32_t)ifr[IFREQ_UNION] | ((uint32_t)ifr[IFREQ_UNION + 1] << 8) |
@@ -721,6 +727,7 @@ int32_t netif_ioctl(uint32_t request, uintptr_t arg, int family, int *handled)
     case SIOCSIFNETMASK:
     case SIOCGIFMTU:
     case SIOCSIFMTU:
+    case SIOCSIFNAME:
     case SIOCGIFHWADDR:
     case SIOCGIFINDEX:
         return ifreq_ioctl(request, arg);

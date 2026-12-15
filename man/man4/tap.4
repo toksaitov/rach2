@@ -206,13 +206,13 @@ Taken and ignored.
 there is no virtio header and one queue.
 .El
 .Sh LIMITS
-The interfaces take the slots of the four the kernel has besides
+The interfaces take the slots of the 64 the kernel has besides
 .Li lo .
 No virtio header and so no offload, and one queue.
 Interfaces are made only in the first network namespace.
 A frame written is at most 1514 bytes, a TUN's datagram 1500, where Linux
 takes up to 64 KiB.
-A name is at most 7 bytes, where Linux takes 15, and a template's
+A name is at most 15 bytes, as Linux's, and a template's
 .Ql %d
 takes the digits 0 to 9 alone.
 .Sh FILES
