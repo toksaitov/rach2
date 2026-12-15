@@ -20424,6 +20424,26 @@ static int32_t mknod_kind(uint32_t mode)
 }
 
 /**
+ * Whether the caller may make a node of the S_IF type `type` and the device
+ * number `dev`: 0 for a node that is no device, and for the character
+ * device 0:0, an overlay's whiteout, which Linux lets anyone who may write
+ * the directory make (`vfs_mknod`, fs/namei.c in 6.12); -EPERM for a caller
+ * who is not root; otherwise the answer of the device policy (`devfs_check`),
+ * such as a container's rules, for DEVFS_ACC_MKNOD.
+ */
+static int32_t mknod_policy(uint32_t type, uint32_t dev)
+{
+    if ((type != S_IFCHR && type != S_IFBLK) || (type == S_IFCHR && dev == 0)) {
+        return 0;
+    }
+    if (!cred_fs_privileged()) {
+        return -EPERM;
+    }
+    return devfs_check(type == S_IFBLK, (dev >> 8) & 0xFFFu,
+                       (dev & 0xFFu) | ((dev >> 12) & 0xFFF00u), DEVFS_ACC_MKNOD);
+}
+
+/**
  * Make the node `path` names, an absolute canonical path, of a kind
  * `mknod_kind` has passed: the core of mknod(2) and mknodat(2). Returns 0
  * or a negative errno.
@@ -20435,8 +20455,9 @@ static int32_t mknod_kind(uint32_t mode)
  * directory by its end, `end`, as `make_dir_end` answers it, a name that
  * exists (EEXIST, a symbolic link included, `new_name_taken`), then /dev,
  * /proc and /sys, where nothing is made (EROFS), a read-only mount, the
- * write permission on the directory, and last a device node made by a
- * caller who is not root (EPERM). A file system that cannot keep the kind
+ * write permission on the directory, a device node made by a caller who is
+ * not root (EPERM), and last the device policy's refusal of it
+ * (`mknod_policy`). A file system that cannot keep the kind
  * answers EPERM. Under the directory's lock the call checks that nothing has
  * changed what a path names since its walk (`walk_handoff`), and runs again
  * from the walk when something has.
@@ -20478,8 +20499,8 @@ again:
     } else {
         rc = cred_access_ref(&parent, CRED_W, 0);
     }
-    if (rc == 0 && (type == S_IFCHR || type == S_IFBLK) && !cred_fs_privileged()) {
-        rc = -EPERM;
+    if (rc == 0) {
+        rc = mknod_policy(type, dev);
     }
     if (rc == 0) {
         rc = dir_lock(&parent, leaf, RECHECK_WRITE | RECHECK_NEW, &st);
