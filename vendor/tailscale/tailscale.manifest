@@ -1,0 +1,32 @@
+# tailscale.manifest: what Tailscale in userspace mode adds to the manifest of
+# a RAM image (vendor/tailscale/Readme.md). It is not an image's manifest of
+# its own: the rule of an image with Tailscale appends it to the image's.
+#
+# The programs are staged compressed, since uncompressed they are larger than
+# the 64 MiB of boot modules the kernel maps, and tailscale-node unpacks them
+# into a tmpfs. KRFFS has no links, so /bin/tailscale is a script that runs
+# the unpacked program.
+dir 0755 /usr/share/tailscale
+file 0644 /usr/share/tailscale/tailscale.tar.xz build/vendor/tailscale/tailscale.tar.xz
+file 0644 /usr/share/tailscale/LICENSE build/vendor/tailscale/LICENSE
+file 0644 /usr/share/tailscale/PATENTS build/vendor/tailscale/PATENTS
+file 0644 /usr/share/tailscale/third-party.txt build/vendor/tailscale/third-party.txt
+file 0644 /usr/share/tailscale/released build/vendor/tailscale/released
+dir 0755 /opt
+dir 0755 /opt/tailscale
+text 0755 /bin/tailscale #!/bin/sh\nexec /opt/tailscale/tailscale "$@"\n
+file 0755 /sbin/tailscale-node vendor/tailscale/tailscale-node
+text 0755 /etc/network/if-up.d/tailscale #!/bin/sh\nexec /sbin/tailscale-node start\n
+
+# The volume that keeps the node's identity, by its label, and how many
+# seconds to wait for it.
+text 0644 /etc/rach2/tailscale.conf volume=RACH2\nwait=20\n
+dir 0755 /var/lib
+dir 0700 /var/lib/rach2-state
+
+# The roots the programs trust, where Go looks for them, and the servers init
+# has BusyBox's ntpd keep the clock by: a certificate is judged by the clock.
+dir 0755 /etc/ssl
+dir 0755 /etc/ssl/certs
+file 0644 /etc/ssl/certs/ca-certificates.crt build/vendor/tailscale/ca-certificates.crt
+text 0644 /etc/ntp.conf server 0.pool.ntp.org\nserver 1.pool.ntp.org\nserver time.cloudflare.com\n

@@ -46,6 +46,7 @@ TinyCC|vendor/tcc/Readme.md|LGPL 2.1
 pdpmake|vendor/pdpmake/Readme.md|public domain
 e2fsprogs|vendor/e2fsprogs/Readme.md|GPL 2; its libraries LGPL 2, BSD-style and MIT-style
 GRUB|vendor/grub/Readme.md|GPL 3 or later
+Tailscale|vendor/tailscale/Readme.md|BSD 3-clause; its Go modules each their own
 libtsm|vendor/libtsm/Readme.md|MIT, with a key encoder from foot under its MIT notice
 wcwidth|vendor/libtsm/Readme.md|MIT, with parts under Markus Kuhn'"'"'s permissive notice
 xkeyboard-config|vendor/keymaps/Readme.md|MIT
@@ -124,6 +125,7 @@ function project(host) {
     if (host ~ /^build\/vendor\/tcc\//) return "TinyCC"
     if (host ~ /^build\/vendor\/pdpmake\//) return "pdpmake"
     if (host ~ /^build\/vendor\/e2fsprogs\//) return "e2fsprogs"
+    if (host ~ /^build\/vendor\/tailscale\//) return "Tailscale"
     if (host ~ /^build\/ports\/doom\//) return "Doom"
     if (host ~ /^build\/vendor\/gnu\/setid\//) {
         if (base(host) in setid) {
@@ -628,6 +630,7 @@ BEGIN {
     version["pdpmake"] = var("vendor/pdpmake/build_pdpmake.sh", "VERSION")
     version["e2fsprogs"] = var("vendor/e2fsprogs/build_e2fsprogs.sh", "VERSION")
     version["GRUB"] = grab("vendor/grub/manifest.txt", "^tool grub-mkimage \\(GRUB\\) ", "")
+    version["Tailscale"] = var("vendor/tailscale/build_tailscale.sh", "VERSION")
     version["libtsm"] = var("vendor/libtsm/build_libtsm.sh", "VERSION")
     version["wcwidth"] = "libtsm " version["libtsm"] "'"'"'s copy"
     version["xkeyboard-config"] = "Ubuntu " grab("vendor/keymaps/manifest.txt", "^package xkb-data ", " deb-sha256.*")

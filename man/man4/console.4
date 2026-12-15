@@ -1,4 +1,4 @@
-.Dd November 22, 2026
+.Dd December 16, 2026
 .Dt CONSOLE 4
 .Os
 .Sh NAME
@@ -113,6 +113,25 @@ access time and the second it last took output as its modification
 time, from which
 .Xr w 1
 reports a session's idle time.
+A master read takes the ring's bytes.
+Until its slave is first opened the pair is not hung up: a master read
+waits for output, or fails with
+.Er EAGAIN
+when non-blocking, and
+.Xr poll 2
+reports the master neither readable nor hung up, so that a program may
+open the master before it starts the one that opens the slave, as on
+Linux.
+Once the last slave description closes, a master read takes what the
+ring holds and then fails with
+.Er EIO ,
+and
+.Xr poll 2
+reports
+.Dv POLLIN
+and
+.Dv POLLHUP ;
+an open of the slave ends that hangup.
 The pair is freed after both ends close, and its index may be reused.
 .Ss Line discipline and job control
 Canonical mode collects input into lines; raw mode permits input without

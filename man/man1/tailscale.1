@@ -1,0 +1,130 @@
+.Dd December 16, 2026
+.Dt TAILSCALE 1
+.Os
+.Sh NAME
+.Nm tailscale
+.Nd control this machine's Tailscale node
+.Sh SYNOPSIS
+.Nm
+.Cm up
+.Op Fl -login-server Ns = Ns Ar URL
+.Op Fl -hostname Ns = Ns Ar name
+.Op Fl -auth-key Ns = Ns Ar key | Cm file: Ns Ar path
+.Op Fl -accept-dns Ns = Ns Cm false
+.Nm
+.Cm down
+.Nm
+.Cm logout
+.Nm
+.Cm status
+.Op Fl -json
+.Nm
+.Cm ip
+.Op Fl 4 | 6
+.Op Ar peer
+.Nm
+.Cm ping
+.Ar peer
+.Nm
+.Cm nc
+.Ar peer port
+.Sh DESCRIPTION
+.Nm
+asks
+.Xr tailscaled 8 ,
+the node's daemon, over its socket
+.Pa /var/run/tailscale/tailscaled.sock .
+A Tailscale network, a tailnet, joins a person's machines by encrypted
+WireGuard connections, whatever networks they are on, and gives each an
+address of its own in 100.64.0.0/10.
+The program is the vendor's, unmodified, and has more commands than
+these;
+.Ql tailscale --help
+lists them, and
+.Ql tailscale Ar command Cm --help
+gives a command's options.
+.Bl -tag -width Ds
+.It Cm up
+Connect the node, and log it in if it has not been.
+Without an auth key it prints an address, and waits until a person has
+opened it in a browser on any machine and approved this one.
+.Fl -auth-key
+logs in with a key made beforehand, read from a file when it begins with
+.Ql file: .
+.Fl -login-server
+names a control server other than Tailscale's.
+.Fl -hostname
+names the machine in the tailnet.
+.Fl -accept-dns Ns = Ns Cm false
+leaves
+.Pa /etc/resolv.conf
+alone.
+.Cm up
+refuses to run with a setting left out that an earlier
+.Cm up
+gave; it prints the command with all of them.
+.It Cm down
+Disconnect, and stay logged in.
+.It Cm logout
+Disconnect and give up the node's key, so that the next
+.Cm up
+logs in again.
+.It Cm status
+List the machines of the tailnet that this one may see, with their
+addresses and whether a connection is direct or goes through a relay.
+.It Cm ip
+Print this machine's addresses, or those of
+.Ar peer .
+.It Cm ping
+Ask
+.Ar peer ,
+a name or an address, for an answer over the tailnet, and print the path
+it took.
+.It Cm nc
+Join standard input and output to the TCP
+.Ar port
+of
+.Ar peer .
+It ends at the end of either, so an input that ends before the answer
+comes must be held open.
+.El
+.Pp
+On a system that runs from RAM,
+.Pa /bin/tailscale
+is a script that runs
+.Pa /opt/tailscale/tailscale ,
+which
+.Nm tailscale-node
+unpacks; until then the command fails with
+.Ql not found .
+.Ss Connections out
+In userspace mode the system has no interface to the tailnet, so that
+.Xr ping 1
+and an ordinary
+.Xr connect 2
+do not reach a peer.
+A program goes through
+.Ql tailscale nc
+or through the daemon's proxies; see
+.Xr tailscaled 8 .
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /var/run/tailscale/tailscaled.sock
+The daemon's socket.
+.It Pa /usr/share/tailscale/
+The license, the patent grant and the notices of the Go modules in the
+programs.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Cm status
+also fails when the node is stopped or logged out.
+.Sh EXAMPLES
+Fetch a page from a peer's web server:
+.Dl (printf 'GET / HTTP/1.0\er\en\er\en'; sleep 5) | tailscale nc peer 80
+.Pp
+Log in to a peer with the OpenSSH of the GNU system:
+.Dl ssh -o ProxyCommand='tailscale nc %h %p' root@peer
+.Sh SEE ALSO
+.Xr wifi 1 ,
+.Xr tailscaled 8

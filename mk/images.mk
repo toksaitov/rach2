@@ -78,3 +78,48 @@ $(INSTALL_STICK): $(RECOVERY_ISO) $(SEALED_DISK) $(SEALED_EXT2) mk/images.mk too
 	sh tools/image/mkinstallstick.sh $(RECOVERY_ISO) $(SEALED_DISK) $@ \
 	    $(MKEXFATFIXTURE) $(MKMBR) $(STICKCHECK) $(SEALED_EXT2) 256
 .PHONY: rach2-stick-image rach2-term-stick rach2-install-stick
+
+# Tailscale's own static programs (vendor/tailscale/Readme.md), a package
+# for either architecture that an image selects. The step downloads the
+# vendor's archive, checks it, and stages the programs, plain and compressed,
+# with the notices and the CA bundle.
+TAILSCALE_STAMP = $(ARCH_BUILD)/vendor-work/tailscale/.stamp
+TAILSCALE_STAGE = $(VENDOR_STAGE)/tailscale
+TAILSCALE_OUTPUTS = $(addprefix $(TAILSCALE_STAGE)/,tailscaled tailscale tailscale.tar.xz LICENSE PATENTS \
+                      third-party.txt ca-certificates.crt released)
+$(TAILSCALE_STAMP): vendor/tailscale/build_tailscale.sh vendor/tailscale/LICENSE vendor/tailscale/PATENTS \
+                    vendor/tailscale/third-party.txt vendor/gnu/fetch.sh vendor/gnu/sources-extra.txt mk/arch.sh \
+                    | preflight $(SHA256TOOL) $(ETUDE)
+	@rm -f $@ $(TAILSCALE_OUTPUTS)
+	+@if [ -n "$(DRY_RUN)" ]; then echo "$@: dry run"; else \
+	    $(STEP) -n tailscale -t $@ $(STEP_INPUTS) -o $(TAILSCALE_STAGE) \
+	        -- sh -c 'RACH2_ARCH=$(ARCH) ./vendor/tailscale/build_tailscale.sh'; fi
+	@for f in $(TAILSCALE_OUTPUTS); do test -s "$$f" || { echo "tailscale: missing output: $$f" >&2; exit 1; }; done
+tailscale: $(TAILSCALE_STAMP)
+
+# The metal RAM image with Tailscale in userspace mode: the metal manifest
+# with vendor/tailscale/tailscale.manifest after it, which any other RAM
+# image takes in the same way. The joined manifest keeps the metal one's
+# name, by which the set-id guard finds its declarations. The image is 48 MiB,
+# under the 64 the kernel maps, and keeps the room the metal image does.
+TAILSCALE_MANIFEST = $(IMAGES_DIR)/rach2-tailscale/rach2-metal.manifest
+TAILSCALE_IMAGE = $(IMAGES_DIR)/rach2-tailscale.krffs
+MANIFEST_DEPS_tailscale := $(shell $(MANIFEST_DEPS) vendor/tailscale/tailscale.manifest)
+$(TAILSCALE_MANIFEST): krffs/manifests/rach2-metal.manifest vendor/tailscale/tailscale.manifest
+	@mkdir -p $(@D)
+	@cat $^ > $@.new && mv $@.new $@
+$(TAILSCALE_IMAGE): mk/images.mk $(DEMO_CREDS) $(TAILSCALE_MANIFEST) $(MANIFEST_DEPS_rach2_metal) $(MANIFEST_DEPS_tailscale) \
+                    $(TAILSCALE_STAMP) $(IMAGE_TOOLS) | kbd preflight krffs rach2 rach2-metal utils sox_ng check-busybox check-setid check-dropbearmulti
+	$(MKIMAGE) $(TAILSCALE_MANIFEST) $@ 48 6144
+rach2-tailscale-image: $(TAILSCALE_IMAGE)
+$(IMAGES_DIR)/rach2-tailscale.iso: $(METAL_KERNEL) $(TAILSCALE_IMAGE) tools/image/mkiso.sh $(GRUB_FILES) \
+                                   $(BINFIND) $(SHA256TOOL)
+	RACH2_ARCH=$(ARCH) sh tools/image/mkiso.sh rach2-tailscale
+rach2-tailscale-iso: $(IMAGES_DIR)/rach2-tailscale.iso
+# The stick: the ISO and an empty volume labelled RACH2, where the node finds
+# and keeps its identity.
+TAILSCALE_STICK = $(IMAGES_DIR)/rach2-tailscale-stick.img
+rach2-tailscale-stick: $(TAILSCALE_STICK)
+$(TAILSCALE_STICK): $(IMAGES_DIR)/rach2-tailscale.iso tools/image/mkstick.sh $(MKEXFATFIXTURE) $(MKMBR) $(STICKCHECK)
+	sh tools/image/mkstick.sh $(IMAGES_DIR)/rach2-tailscale.iso $@ $(MKEXFATFIXTURE) $(MKMBR) $(STICKCHECK) empty
+.PHONY: tailscale rach2-tailscale-image rach2-tailscale-iso rach2-tailscale-stick

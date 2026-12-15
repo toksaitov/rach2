@@ -1,0 +1,242 @@
+#!/bin/sh
+#
+# tailscale-node: run Tailscale in userspace mode on a system whose root is in
+# RAM, with the node's identity kept on a volume (tailscaled(8)).
+#
+#   tailscale-node start   start the node if it is not running, and return
+#   tailscale-node stop    stop it and unmount the volume
+#   tailscale-node run     the node itself, in the foreground
+#
+# /etc/network/if-up.d/tailscale starts it when a network comes up. `run`
+# does, in order: find the volume that /etc/rach2/tailscale.conf names by
+# label and mount it for root alone; move a clock that lost its time
+# forward; give Dropbear the SSH host keys of the volume; unpack the two
+# programs into a tmpfs; and keep `tailscaled` running, with `tailscale up`
+# beside it while the node has not logged in.
+#
+# Everything that makes the node this machine is in the volume's directory
+# rach2/tailscale: the node's keys and the SSH host keys, which the first
+# start makes, and what the owner may put there beforehand, node.conf, an
+# auth key and a CA. Without the volume the node runs all the same, with a
+# new identity that ends with the boot.
+#
+# Messages go to standard error, which `start` sends to /var/log/services,
+# and the address at which a person approves the node to the console too.
+
+BB=/bin/busybox
+CONF=/etc/rach2/tailscale.conf
+ARCHIVE=/usr/share/tailscale/tailscale.tar.xz
+RELEASED=/usr/share/tailscale/released
+PROGRAMS=/opt/tailscale
+VOLUME=/var/lib/rach2-state
+RUN=/var/run/tailscale
+SOCKET=$RUN/tailscaled.sock
+PIDFILE=$RUN/node.pid
+KEYS=/etc/dropbear
+
+PATH=/sbin:/usr/sbin:/bin:/usr/bin
+export PATH
+umask 077
+
+say() {
+	echo "tailscale-node: $*" >&2
+}
+
+# Set `value` to the value of the last line `NAME=VALUE` of the file $1 whose
+# name is $2, or to $3 when there is none. The file is read and never run.
+setting() {
+	value=
+	[ ! -r "$1" ] || value=$($BB sed -n "s/^$2=//p" "$1" | $BB tr -d '\r' | $BB tail -n 1)
+	[ -n "$value" ] || value=$3
+}
+
+# Whether the pid in PIDFILE is a running tailscale-node.
+running() {
+	read -r pid 2> /dev/null < "$PIDFILE" &&
+		$BB tr '\0' ' ' 2> /dev/null < "/proc/$pid/cmdline" | $BB grep -q 'tailscale-node run'
+}
+
+# Mount the volume labelled $1, waiting up to $2 seconds for it, since a
+# stick's driver finds its disk some seconds after the boot. FAT and exFAT
+# keep no modes, so the mount gives each file 0600, the mode `tailscaled`
+# asks for; root enters the directories without a search bit.
+mount_volume() {
+	$BB mkdir -p "$VOLUME"
+	! $BB mountpoint -q "$VOLUME" || return 0
+	left=$2
+	while ! node=$($BB findfs "LABEL=$1" 2> /dev/null); do
+		[ "$left" -gt 0 ] || return 1
+		left=$((left - 1))
+		$BB sleep 1
+	done
+	type=$($BB blkid "$node" | $BB sed -n 's/.* TYPE="\([^"]*\)".*/\1/p')
+	case "$type" in
+		vfat | exfat) options=nosuid,nodev,noexec,umask=177 ;;
+		*) options=nosuid,nodev,noexec ;;
+	esac
+	$BB mount -t "$type" -o "$options" "$node" "$VOLUME" || return 1
+	if ! $BB touch "$VOLUME/.rach2-write" 2> /dev/null; then
+		say "volume: $node: read-only"
+		$BB umount "$VOLUME"
+		return 1
+	fi
+	$BB rm -f "$VOLUME/.rach2-write"
+	say "volume: $1: $node, $type"
+}
+
+# Move the clock forward when it is behind the day Tailscale published the
+# programs or the file $1, which each login touches: a machine whose clock
+# lost its time would refuse every certificate as not yet valid. ntpd then
+# sets it exactly.
+clock_floor() {
+	now=$($BB date +%s)
+	floor=$($BB date -u -d "$($BB cat "$RELEASED") 00:00" +%s)
+	if [ -e "$1" ]; then
+		time=$($BB stat -c %Y "$1")
+		[ "$time" -le "$floor" ] || floor=$time
+	fi
+	if [ "$now" -lt "$floor" ]; then
+		$BB date -s "@$floor" > /dev/null && say "clock: moved from $now to $floor"
+	fi
+}
+
+# Give Dropbear the host keys in $1, and $1 the keys it lacks: one Dropbear
+# made on an earlier connection, or a new one. Dropbear reads a key at each
+# connection, so it needs no restart.
+host_keys() {
+	$BB mkdir -p "$1" || return 1
+	for type in ed25519 ecdsa rsa; do
+		name=dropbear_${type}_host_key
+		if [ ! -s "$1/$name" ]; then
+			[ -s "$KEYS/$name" ] ||
+				/bin/dropbearmulti dropbearkey -t "$type" -f "$KEYS/$name" > /dev/null 2>&1 ||
+				continue
+			$BB cp "$KEYS/$name" "$1/$name.new" && $BB mv "$1/$name.new" "$1/$name" &&
+				say "ssh: made the host key $name"
+		else
+			$BB cp "$1/$name" "$KEYS/$name.new" && $BB mv "$KEYS/$name.new" "$KEYS/$name"
+		fi
+	done
+	$BB sync
+}
+
+# Unpack the programs into a tmpfs of their own, which root alone writes.
+unpack() {
+	[ ! -x "$PROGRAMS/tailscaled" ] || return 0
+	$BB mkdir -p "$PROGRAMS"
+	$BB mountpoint -q "$PROGRAMS" ||
+		$BB mount -t tmpfs -o mode=755,nosuid,nodev,size=128m tmpfs "$PROGRAMS" || return 1
+	$BB mkdir -p "$PROGRAMS/.new" &&
+		$BB tar -xJf "$ARCHIVE" -C "$PROGRAMS/.new" &&
+		$BB chmod 755 "$PROGRAMS/.new/tailscale" "$PROGRAMS/.new/tailscaled" &&
+		$BB mv "$PROGRAMS/.new/tailscale" "$PROGRAMS/.new/tailscaled" "$PROGRAMS/" &&
+		$BB rmdir "$PROGRAMS/.new"
+}
+
+# The daemon's state, as `tailscale status` names it: NeedsLogin, Running and
+# others, or nothing while it does not answer.
+backend() {
+	"$PROGRAMS/tailscale" status --json --peers=false 2> /dev/null |
+		$BB sed -n 's/^  "BackendState": "\([A-Za-z]*\)".*/\1/p'
+}
+
+# Log the node in once the daemon answers, with the settings of node.conf in
+# $1. With an auth key nobody is asked, and the key's file is removed once
+# the node is in, since the key would let another machine in; without one the
+# address to open is shown on the console, and the command waits for it.
+log_in() {
+	while state=$(backend); [ -z "$state" ] || [ "$state" = NoState ]; do
+		$BB sleep 1
+	done
+	if [ "$state" != NeedsLogin ]; then
+		say "node: $state, with the identity it had"
+		$BB touch "$1/clock"
+		return
+	fi
+	set -- "$1" --accept-dns=false
+	setting "$1/node.conf" hostname "$($BB hostname)"
+	set -- "$@" "--hostname=$value"
+	setting "$1/node.conf" login-server ''
+	[ -z "$value" ] || set -- "$@" "--login-server=$value"
+	[ ! -s "$1/authkey" ] || set -- "$@" "--auth-key=file:$1/authkey"
+	dir=$1
+	shift
+	until "$PROGRAMS/tailscale" up "$@" 2>&1 | while read -r line; do
+		[ -z "$line" ] || say "up: $line"
+		case "$line" in
+			http*://*) echo "tailscale: to let this machine in, open $line" > /dev/console ;;
+		esac
+	done && [ "$(backend)" = Running ]; do
+		$BB sleep 5
+	done
+	$BB rm -f "$dir/authkey"
+	$BB touch "$dir/clock"
+	$BB sync
+	say "node: logged in as $("$PROGRAMS/tailscale" ip -4)"
+}
+
+run() {
+	$BB mkdir -p "$RUN"
+	$BB chmod 755 "$RUN"
+	echo "$$" > "$PIDFILE"
+	daemon=''
+	login=''
+	trap '[ -z "$login" ] || kill "$login" 2> /dev/null
+	      [ -z "$daemon" ] || { kill "$daemon" 2> /dev/null; wait "$daemon"; }
+	      $BB sync; $BB rm -f "$PIDFILE"; exit 0' TERM INT HUP
+
+	setting "$CONF" volume RACH2
+	label=$value
+	setting "$CONF" wait 20
+	if mount_volume "$label" "$value"; then
+		state=$VOLUME/rach2/tailscale
+	else
+		say "volume: no writable volume labelled $label: this identity ends with the boot"
+		state=/var/lib/tailscale
+	fi
+	$BB mkdir -p "$state" || exit 1
+	$BB chmod 700 "$state" 2> /dev/null
+	clock_floor "$state/clock"
+	host_keys "$state/ssh" || say "ssh: the host keys are not kept"
+	unpack || { say "programs: cannot unpack $ARCHIVE"; exit 1; }
+	[ ! -s "$state/ca.pem" ] || export SSL_CERT_FILE="$state/ca.pem"
+
+	while :; do
+		"$PROGRAMS/tailscaled" --tun=userspace-networking --no-logs-no-support \
+			--statedir="$state" --state="$state/tailscaled.state" --socket="$SOCKET" --port=41641 \
+			--socks5-server=localhost:1055 --outbound-http-proxy-listen=localhost:1055 &
+		daemon=$!
+		log_in "$state" &
+		login=$!
+		wait "$daemon"
+		say "tailscaled: ended with status $?, starting it again"
+		kill "$login" 2> /dev/null
+		wait "$login"
+		$BB sleep 2
+	done
+}
+
+case "$1" in
+	start)
+		! running || exit 0
+		$BB mkdir -p /var/log "$RUN"
+		$BB setsid /sbin/tailscale-node run < /dev/null >> /var/log/services 2>&1 &
+		;;
+	stop)
+		if running; then
+			kill "$pid"
+			while [ -d "/proc/$pid" ]; do
+				$BB sleep 1
+			done
+		fi
+		! $BB mountpoint -q "$VOLUME" || $BB umount "$VOLUME"
+		;;
+	run)
+		! running || { say "already running as pid $pid"; exit 1; }
+		run
+		;;
+	*)
+		echo "usage: tailscale-node start | stop | run" >&2
+		exit 2
+		;;
+esac

@@ -145,6 +145,8 @@ Besides the ports, [the root's manifest](../krffs/manifests/os-real-gnu.manifest
 | `newgrp` | `/usr/bin/newgrp` | on the machine | [util-linux](../vendor/gnu/ports/util-linux.sh) |
 | `resize2fs` | `/sbin/resize2fs` | [resize2fs(8)](man8/resize2fs.8) | e2fsprogs |
 | `sudo` | `/usr/bin/sudo` | on the machine | [sudo](../vendor/gnu/ports/sudo.sh) |
+| `tailscale` | `/bin/tailscale` | [tailscale(1)](man1/tailscale.1) | Tailscale |
+| `tailscaled` | `/sbin/tailscaled` | [tailscaled(8)](man8/tailscaled.8) | Tailscale |
 | `term` | `/bin/term` | [term(1)](man1/term.1) | in-house |
 | `tune2fs` | `/sbin/tune2fs` | [tune2fs(8)](man8/tune2fs.8) | e2fsprogs |
 | `wall` | `/usr/bin/wall` | on the machine | [util-linux](../vendor/gnu/ports/util-linux.sh) |
@@ -432,12 +434,14 @@ The [desktops layer](../vendor/gnu/desktops/Readme.md) adds the commands below. 
 | `spa-json-dump` | `pipewire-bin` | `/usr/bin/spa-json-dump` | [pipewire(1)](man1/pipewire.1) |
 | `spa-monitor` | `pipewire-bin` | `/usr/bin/spa-monitor` | [pipewire(1)](man1/pipewire.1) |
 | `spa-resample` | `pipewire-bin` | `/usr/bin/spa-resample` | [pipewire(1)](man1/pipewire.1) |
+| `swayidle` | `swayidle` | `/usr/bin/swayidle` | [swayidle(1)](man1/swayidle.1) |
 | `v4l2-compliance` | `v4l-utils` | `/usr/bin/v4l2-compliance` | [v4l-utils(1)](man1/v4l-utils.1) |
 | `v4l2-ctl` | `v4l-utils` | `/usr/bin/v4l2-ctl` | [v4l-utils(1)](man1/v4l-utils.1) |
 | `v4l2-dbg` | `v4l-utils` | `/usr/sbin/v4l2-dbg` | [v4l-utils(1)](man1/v4l-utils.1) |
 | `v4l2-sysfs-path` | `v4l-utils` | `/usr/bin/v4l2-sysfs-path` | [v4l-utils(1)](man1/v4l-utils.1) |
 | `wayland-scanner` | `libwayland-bin` | `/usr/bin/wayland-scanner` | [wayland-scanner(1)](man1/wayland-scanner.1) |
 | `wireplumber` | `wireplumber` | `/usr/bin/wireplumber` | [wireplumber(1)](man1/wireplumber.1) |
+| `wlopm` | `wlopm` | `/usr/bin/wlopm` | [wlopm(1)](man1/wlopm.1) |
 | `wpctl` | `wireplumber` | `/usr/bin/wpctl` | [wireplumber(1)](man1/wireplumber.1) |
 | `wpexec` | `wireplumber` | `/usr/bin/wpexec` | [wireplumber(1)](man1/wireplumber.1) |
 | `Thunar` | `thunar` | `/usr/bin/Thunar` | [xfce-apps(1)](man1/xfce-apps.1) |
@@ -708,6 +712,7 @@ The third-party code of the repository, each with the version the build pins, it
 | pdpmake | 2.0.4 | public domain | [vendor/pdpmake/Readme.md](../vendor/pdpmake/Readme.md) |
 | e2fsprogs | 1.47.4 | GPL 2; its libraries LGPL 2, BSD-style and MIT-style | [vendor/e2fsprogs/Readme.md](../vendor/e2fsprogs/Readme.md) |
 | GRUB | 2.12-1ubuntu7.3 | GPL 3 or later | [vendor/grub/Readme.md](../vendor/grub/Readme.md) |
+| Tailscale | 1.106.5 | BSD 3-clause; its Go modules each their own | [vendor/tailscale/Readme.md](../vendor/tailscale/Readme.md) |
 | libtsm | 4.8.0 | MIT, with a key encoder from foot under its MIT notice | [vendor/libtsm/Readme.md](../vendor/libtsm/Readme.md) |
 | wcwidth | libtsm 4.8.0's copy | MIT, with parts under Markus Kuhn's permissive notice | [vendor/libtsm/Readme.md](../vendor/libtsm/Readme.md) |
 | xkeyboard-config | Ubuntu 2.41-2ubuntu1.1 | MIT | [vendor/keymaps/Readme.md](../vendor/keymaps/Readme.md) |

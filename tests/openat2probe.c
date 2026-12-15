@@ -29,10 +29,13 @@
  * * cached: CACHED opens ".", a file just looked up and a directory.
  * * create: O_CREAT under BENEATH makes b/new, ../new is EXDEV and makes
  *   nothing, and O_CREAT with O_EXCL under IN_ROOT makes /a/b/new2 in D.
+ * * renames: a child's open of b/../f from D/a under BENEATH, which the
+ *   walk gate (debugfs(5)) stops before its `..`, while the probe renames
+ *   D/a/b, where the walk stands, to D/a/c and back RENAMES times, opens f
+ *   once let go: the walk goes round again, and the caller sees no EAGAIN.
+ * * eagain: CACHED with O_TRUNC is EAGAIN, as with O_CREAT, and is answered
+ *   before any walk, which the walk gate counts.
  * * cleanup: the tree is removed, and the probe's own tmpfs unmounted.
- *
- * A rename that races a walk under BENEATH or IN_ROOT, which is EAGAIN, has
- * no row: no probe can time a rename inside one call's walk.
  *
  * Prints "OPENAT2PROBE OK" or "OPENAT2PROBE FAIL: why". etude's report
  * (probe_report.h), for the case ETUDE_CASE names, has an assertion for each
@@ -70,6 +73,18 @@
 
 #define AT_FDCWD   (-100)
 #define MNT_DETACH 2
+#define O_TRUNC    01000
+#define SIGKILL    9
+#define WNOHANG    1
+#define SEEK_SET   0
+
+/* The walk gate of debugfs (debugfs(5)), which stops a chosen process at a
+ * walk event until a write lets it go. */
+#define WALK_GATE "/sys/kernel/debug/vfs/walk_gate"
+
+/* The renames the renames row makes while the walk is stopped, an even
+ * number, so that D/a/b has its name again at the end. */
+#define RENAMES 8
 
 /* Linux's struct open_how, 24 bytes on both architectures, with room past
  * it for the size rows. */
@@ -87,6 +102,9 @@ static union {
 static const char *dir = "o2probe.d";
 static int mounted, made_dir, made_tree;
 static unsigned long long ino_f;
+static int gate_wfd = -1, gate_rfd = -1; /* the walk gate, written and read */
+static int gate_child;                   /* the renames row's child, or 0 */
+static int gate_pipe[2] = {-1, -1};      /* the renames row's start signal */
 
 /** The length of the string `s`. */
 static size_t strlen(const char *s)
@@ -163,15 +181,40 @@ static char *decimal(char *out, unsigned long v)
     return out;
 }
 
+/** Let the walk gate go and reap the renames row's child, if it runs. */
+static void stop_gate(void)
+{
+    int status;
+
+    if (gate_wfd >= 0) {
+        syscall3(SYS_WRITE, gate_wfd, (long)"off", 3);
+    }
+    if (gate_child > 0) {
+        syscall3(SYS_KILL, gate_child, SIGKILL, 0);
+        syscall4(SYS_WAIT4, gate_child, (long)&status, 0, 0);
+        gate_child = 0;
+    }
+    if (gate_wfd >= 0) {
+        syscall1(SYS_CLOSE, gate_wfd);
+        syscall1(SYS_CLOSE, gate_rfd);
+        gate_wfd = gate_rfd = -1;
+    }
+}
+
 /** Remove what the probe made; 0, or -1 when a removal failed. */
 static int cleanup(void)
 {
     static const char *const files[] = {"a/b/new", "a/b/new2", "a/f",   "a/up",
                                         "a/lnk",   "a/abs",    "a/out", "new"};
+    char c[256];
     int bad = 0;
     int i;
 
+    stop_gate();
     if (made_tree) {
+        /* The renames row may have stopped with D/a/b named D/a/c. */
+        copy(c, in_dir("a/c"), strlen(in_dir("a/c")) + 1);
+        syscall2(SYS_RENAME, (long)c, (long)in_dir("a/b"));
         for (i = 0; i < (int)(sizeof(files) / sizeof(files[0])); i++) {
             syscall1(SYS_UNLINK, (long)in_dir(files[i]));
         }
@@ -520,6 +563,171 @@ static void create_rows(int dfd, int afd)
               "create: D/a/b/new2 is not there");
 }
 
+/** Write `text` to the walk gate, or fail `why`. */
+static void gate_write(const char *text, const char *why)
+{
+    long n = (long)strlen(text);
+
+    if (syscall3(SYS_WRITE, gate_wfd, (long)text, n) != n) {
+        fail(why);
+    }
+}
+
+/** The walk gate's count of `name`, from its line (debugfs(5)), or fail
+ * `why`. */
+static unsigned gate_count(const char *name, const char *why)
+{
+    char line[512];
+    long n = syscall3(SYS_LSEEK, gate_rfd, 0, SEEK_SET) != 0
+                 ? -1
+                 : syscall3(SYS_READ, gate_rfd, (long)line, sizeof(line) - 1);
+    size_t m = strlen(name), k;
+    unsigned value = 0;
+    long i;
+
+    if (n <= 0) {
+        fail(why);
+    }
+    line[n] = '\0';
+    for (i = 0; i + (long)m + 2 <= n; i++) {
+        for (k = 0; k < m && line[i + 1 + (long)k] == name[k]; k++) {
+        }
+        if (line[i] == ' ' && k == m && line[i + 1 + (long)m] == ' ') {
+            break;
+        }
+    }
+    if (i + (long)m + 2 > n) {
+        fail(why);
+    }
+    for (i += (long)m + 2; line[i] >= '0' && line[i] <= '9'; i++) {
+        value = value * 10u + (unsigned)(line[i] - '0');
+    }
+    return value;
+}
+
+/** Arm the walk gate for the process `pid` at the event `event`, or
+ * "count" for none, with its counts from zero, or fail `why`. */
+static void gate_arm(int pid, const char *event, const char *why)
+{
+    char text[40];
+    char *end;
+
+    copy(text, "arm ", 4);
+    end = decimal(text + 4, (unsigned long)pid);
+    *end++ = ' ';
+    copy(end, event, strlen(event) + 1);
+    gate_write(text, why);
+}
+
+/** Open the walk gate for writing and reading, or fail. */
+static void gate_open(void)
+{
+    gate_wfd = (int)syscall3(SYS_OPEN, (long)WALK_GATE, O_WRONLY, 0);
+    gate_rfd = (int)syscall3(SYS_OPEN, (long)WALK_GATE, O_RDONLY, 0);
+    if (gate_wfd < 0 || gate_rfd < 0) {
+        fail("renames: open " WALK_GATE);
+    }
+}
+
+/**
+ * The renames row's child: wait for a byte on `in`, open b/../f from D/a,
+ * `afd`, under BENEATH, and exit 0 when that opened D/a/f, 11 for EAGAIN
+ * and 12 for anything else. It does not return.
+ */
+static void gate_child_run(int in, int afd)
+{
+    char byte;
+    long fd;
+
+    if (syscall3(SYS_READ, in, (long)&byte, 1) != 1) {
+        syscall1(SYS_EXIT, 12);
+    }
+    fd = o2(afd, "b/../f", O_RDONLY, 0, RESOLVE_BENEATH);
+    if (fd == -EAGAIN) {
+        syscall1(SYS_EXIT, 11);
+    }
+    syscall1(SYS_EXIT, fd >= 0 && ino_of((int)fd) == ino_f ? 0 : 12);
+}
+
+/**
+ * The renames row: a child opens b/../f from D/a, `afd`, under BENEATH; the
+ * walk gate stops its walk before the `..`, at D/a/b; the probe renames
+ * D/a/b to D/a/c and back RENAMES times and lets the walk go on. The child
+ * must open D/a/f, and the gate must count the walk's going round.
+ */
+static void rename_rows(int afd)
+{
+    char b[256], c[256];
+    int status, i;
+    long r;
+
+    copy(b, in_dir("a/b"), strlen(in_dir("a/b")) + 1);
+    copy(c, in_dir("a/c"), strlen(in_dir("a/c")) + 1);
+    gate_open();
+    if (syscall1(SYS_PIPE, (long)gate_pipe) != 0) {
+        fail("renames: pipe");
+    }
+    gate_child = (int)syscall1(SYS_FORK, 0);
+    if (gate_child == 0) {
+        syscall1(SYS_CLOSE, gate_pipe[1]);
+        gate_child_run(gate_pipe[0], afd);
+    }
+    syscall1(SYS_CLOSE, gate_pipe[0]);
+    if (gate_child < 0) {
+        gate_child = 0;
+        syscall1(SYS_CLOSE, gate_pipe[1]);
+        fail("renames: fork");
+    }
+    gate_arm(gate_child, "dotdot", "renames: arm the walk gate");
+    r = syscall3(SYS_WRITE, gate_pipe[1], (long)"x", 1);
+    syscall1(SYS_CLOSE, gate_pipe[1]);
+    if (r != 1) {
+        fail("renames: start the child");
+    }
+    while (gate_count("waiting", "renames: read the walk gate") != 1) {
+        if (syscall4(SYS_WAIT4, gate_child, (long)&status, WNOHANG, 0) == gate_child) {
+            gate_child = 0;
+            fail("renames: the child's walk did not stop before its ..");
+        }
+        syscall0(SYS_SCHED_YIELD);
+    }
+    for (i = 0; i < RENAMES; i++) {
+        if (syscall2(SYS_RENAME, (long)(i % 2 ? c : b), (long)(i % 2 ? b : c)) != 0) {
+            fail("renames: rename D/a/b while the walk stands in it");
+        }
+    }
+    gate_write("release", "renames: release the walk gate");
+    r = syscall4(SYS_WAIT4, gate_child, (long)&status, 0, 0);
+    gate_child = 0;
+    if (r <= 0 || (status & 0x7f) != 0) {
+        fail("renames: the child did not exit");
+    }
+    if (((status >> 8) & 0xff) == 11) {
+        fail("renames: b/../f under BENEATH was EAGAIN after renames during its walk");
+    }
+    if (((status >> 8) & 0xff) != 0) {
+        fail("renames: b/../f under BENEATH did not open f after renames during its walk");
+    }
+    if (gate_count("restart", "renames: read the walk gate") == 0) {
+        fail("renames: the walk did not go round again after the renames");
+    }
+    gate_write("off", "renames: stop the walk gate");
+}
+
+/** The eagain row: CACHED with O_TRUNC is EAGAIN from D/a, `afd`, and the
+ * walk gate, armed for the probe, counts no walk for it. */
+static void eagain_rows(int afd)
+{
+    gate_arm((int)syscall0(SYS_GETPID), "count", "eagain: arm the walk gate");
+    want_err(o2(afd, "f", O_RDONLY | O_TRUNC, 0, RESOLVE_BENEATH | RESOLVE_CACHED), EAGAIN,
+             "eagain: CACHED with O_TRUNC was not EAGAIN");
+    if (gate_count("full", "eagain: read the walk gate") != 0 ||
+        gate_count("unlocked", "eagain: read the walk gate") != 0) {
+        fail("eagain: CACHED with O_TRUNC walked before its EAGAIN");
+    }
+    gate_write("off", "eagain: stop the walk gate");
+}
+
 void probe_main(unsigned long *sp);
 
 PROBE_SP_ENTRY;
@@ -531,8 +739,9 @@ PROBE_SP_ENTRY;
  */
 void probe_main(unsigned long *sp)
 {
-    static const char *const plan[] = {"size",    "flags",  "nosymlinks", "nomagic", "noxdev",
-                                       "beneath", "inroot", "cached",     "create",  "cleanup"};
+    static const char *const plan[] = {"size",   "flags",   "nosymlinks", "nomagic",
+                                       "noxdev", "beneath", "inroot",     "cached",
+                                       "create", "renames", "eagain",     "cleanup"};
     char **argv = (char **)(sp + 1);
     int dfd = -1, afd = -1;
     int i;
@@ -564,6 +773,10 @@ void probe_main(unsigned long *sp)
     scope_rows(dfd, afd);
     report_held();
     create_rows(dfd, afd);
+    report_held();
+    rename_rows(afd);
+    report_held();
+    eagain_rows(afd);
     report_held();
 
     syscall1(SYS_CLOSE, dfd);
