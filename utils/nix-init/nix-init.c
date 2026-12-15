@@ -200,20 +200,42 @@ static void need_directory(const char *reason, const char *path)
 }
 
 /**
- * Check the generation's /init, `init`, and start it as this process, with
- * `argv` as its arguments past the first and the environment the kernel
- * gave. Returns only to restart.
+ * Check the generation `generation` and write the path of its /init into
+ * `init`, of `size` bytes. The generation is a directory whose `init` is an
+ * executable regular file, NixOS's stage 2, and which was built with no
+ * initrd: one built for an initrd keeps its stage 2 in `prepare-root`, for
+ * the initrd to run, and has systemd itself as `init`, which started here
+ * would come up with no activation. Restarts on a fault.
  */
-static void start(char *init, char **argv)
+static void check_generation(const char *generation, char *init, size_t size)
 {
+    char path[STORE_PATH_MAX + sizeof("/prepare-root")];
+    char detail[STORE_PATH_MAX + 128];
     struct stat st;
 
+    need_directory("no generation", generation);
+    snprintf(init, size, "%s/init", generation);
     if (stat(init, &st) != 0 || access(init, X_OK) != 0) {
         restart_errno("no generation", init, errno);
     }
     if (!S_ISREG(st.st_mode)) {
         restart_errno("no generation", init, S_ISDIR(st.st_mode) ? EISDIR : EACCES);
     }
+    snprintf(path, sizeof(path), "%s/prepare-root", generation);
+    if (lstat(path, &st) == 0) {
+        snprintf(detail, sizeof(detail), "%s: built for an initrd, so its init is systemd",
+                 generation);
+        restart("bad generation", detail);
+    }
+}
+
+/**
+ * Start the generation's /init, `init`, as this process, with `argv` as its
+ * arguments past the first and the environment the kernel gave. Returns
+ * only to restart.
+ */
+static void start(char *init, char **argv)
+{
     fprintf(stderr, "nix-init: starting %s\n", init);
     argv[0] = init;
     execve(init, argv, environ);
@@ -240,16 +262,13 @@ int main(int argc, char **argv)
 
     /* NixOS's early mounts that the kernel has not made: /proc, /dev,
      * /dev/shm, /dev/pts and /sys are its own. /run/keys is tmpfs in place
-     * of ramfs, which Rach2 lacks; /run/wrappers keeps set-id programs, so
-     * it is the one without nosuid. The sizes are NixOS's defaults. */
+     * of ramfs, which Rach2 lacks. The options are NixOS's defaults. */
     mount_tmpfs("/run", MS_NOSUID | MS_NODEV | MS_STRICTATIME, "mode=755,size=25%");
     mount_tmpfs("/run/keys", MS_NOSUID | MS_NODEV, "mode=750");
-    mount_tmpfs("/run/wrappers", MS_NODEV, "mode=755,size=50%");
     bind(DATA_NIX, "/nix");
     bind(DATA_HOME, "/home");
 
-    need_directory("no generation", generation);
-    snprintf(init, sizeof(init), "%s/init", generation);
+    check_generation(generation, init, sizeof(init));
     start(init, argv);
     return 1;
 }
