@@ -111,7 +111,8 @@ case musl/tmpfilemusl root:ext2 -- musl/tmpfilemusl
 case musl/tmpfsmusl root:krffs -- musl/tmpfsmusl
 case musl/truncmusl root:krffs ids:1000 -- musl/truncmusl
 case musl/ttymusl pty:ttymusl.in -- musl/ttymusl
-# Left out: the TUN and the writes of every uevent file, which reach udev.
+# Left out: the TUN, the writes of every uevent file, which reach udev, and
+# the loop device's group and mode, which udev sets.
 case musl/uevdevmusl alone -- musl/uevdevmusl machine=native
 case musl/unixmusl root:krffs ids:1000,65534 -- musl/unixmusl
 # The machine's TSC runs at one rate, so its kernel keeps the clock from it.
