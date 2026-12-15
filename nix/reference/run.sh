@@ -1,0 +1,172 @@
+#!/bin/sh
+#
+# run.sh: build the reference system from the lock and run it in QEMU.
+#
+# Usage: run.sh start [MODULE.nix...]
+#        run.sh ssh [COMMAND...]
+#        run.sh app COMMAND...
+#        run.sh shot FILE.png
+#        run.sh stop
+#        run.sh reset
+#
+# `start` builds the guest, with each MODULE added to it, boots it and returns
+# once ssh answers and the graphical session has its compositor. `ssh` runs
+# COMMAND, or a shell, as root. `app` starts COMMAND in the graphical session
+# as the account `desktop` and returns, and its output goes to that account's
+# journal. `shot` writes a picture of the screen. `stop` shuts the guest down
+# and keeps its disk; `reset` removes the disk too, so that the next start is
+# a first boot.
+#
+# The guest reads the host's /nix/store through virtiofs, and writes to a disk
+# of its own. Its state is in `build/reference`, or the directory
+# RACH2_REFERENCE names, so that two guests run side by side with two of them;
+# a file put in its `shared` is in the guest's /tmp/shared. Beside it are the
+# sockets: `serial`, with a root login on the guest's serial line and
+# `serial.log` as its record, `vnc` and `qmp`. RACH2_REFERENCE_VM=vm-novt
+# starts the guest whose kernel was built without virtual terminals.
+#
+# It needs Nix and /dev/kvm, and python3 for QMP. The exit status is 0 when
+# the command did its work, 1 when it failed and 2 for a wrong usage; `ssh`
+# gives the guest's own.
+
+set -eu
+
+here=$(cd "$(dirname "$0")" && pwd)
+state=${RACH2_REFERENCE:-$here/../../build/reference}
+
+# fail TEXT: say why the command ends, and end it.
+fail()
+{
+    echo "reference: $*" >&2
+    exit 1
+}
+
+# qmp COMMAND [NAME=VALUE...]: give the guest's QEMU one command, and fail
+# when it refuses or when no QEMU listens.
+qmp()
+{
+    (cd "$state" && python3 - "$@" << 'EOF'
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX)
+try:
+    s.connect("qmp")
+except OSError:
+    sys.exit(1)
+f = s.makefile("rw")
+f.readline()
+args = dict(a.split("=", 1) for a in sys.argv[2:])
+for command in ({"execute": "qmp_capabilities"},
+                {"execute": sys.argv[1], "arguments": args}):
+    f.write(json.dumps(command) + "\n")
+    f.flush()
+    answer = {"event": ""}
+    while "event" in answer:
+        answer = json.loads(f.readline() or '{"error": {"desc": "QEMU ended"}}')
+    if "error" in answer:
+        sys.exit("reference: qemu: " + answer["error"]["desc"])
+EOF
+    )
+}
+
+# running: whether the guest's QEMU answers.
+running()
+{
+    qmp query-status
+}
+
+# guest COMMAND...: run COMMAND in the guest as root, or a login shell.
+guest()
+{
+    ssh -F /dev/null -i "$state/key" -p "$(cat "$state/port")" \
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o LogLevel=ERROR -o ConnectTimeout=5 root@127.0.0.1 "$@"
+}
+
+start()
+{
+    modules=
+    for module; do
+        [ -f "$module" ] || fail "no module $module"
+        modules="$modules $(cd "$(dirname "$module")" && pwd)/$(basename "$module")"
+    done
+    ! running || fail "the guest already runs; stop it first"
+
+    mkdir -p "$state/shared"
+    nix-build "$here" -A "${RACH2_REFERENCE_VM:-vm}" --arg modules "[$modules ]" \
+        -o "$state/vm" > /dev/null
+
+    [ -f "$state/key" ] || ssh-keygen -q -t ed25519 -N '' -C reference -f "$state/key"
+    echo "f+ /etc/ssh/reference_keys 0644 root root - $(cat "$state/key.pub")" > "$state/tmpfiles"
+    python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])' > "$state/port"
+    rm -f "$state/qmp" "$state/serial" "$state/vnc"
+
+    # The script that starts QEMU keeps its sockets where TMPDIR says.
+    TMPDIR=$state USE_TMPDIR=1 SHARED_DIR=$state/shared \
+        NIX_DISK_IMAGE=$state/disk.qcow2 \
+        QEMU_NET_OPTS="hostfwd=tcp:127.0.0.1:$(cat "$state/port")-:22" \
+        setsid nohup "$state"/vm/bin/run-*-vm > "$state/qemu.log" 2>&1 < /dev/null &
+    vm=$!
+
+    # A boot that has stopped shows in the serial log, so the wait ends with
+    # QEMU or with the guest's answer.
+    until guest true 2> /dev/null; do
+        kill -0 "$vm" 2> /dev/null || {
+            cat "$state/qemu.log" >&2
+            fail "QEMU ended; see $state/serial.log"
+        }
+        sleep 1
+    done
+    guest 'systemctl is-system-running --wait > /dev/null || systemctl --failed --no-legend
+        until [ -S /run/user/1001/wayland-0 ] || systemctl is-failed -q reference-session; do sleep 1; done
+        ! systemctl is-failed -q reference-session' || fail "the graphical session did not start"
+    echo "reference: started: ssh on 127.0.0.1 port $(cat "$state/port"), the rest in $state"
+}
+
+stop()
+{
+    running || return 0
+    guest poweroff 2> /dev/null || qmp system_powerdown
+    while running; do
+        sleep 1
+    done
+}
+
+command=${1:-}
+[ "$#" -eq 0 ] || shift
+case $command in
+    start)
+        command -v nix-build > /dev/null || fail "Nix is not installed"
+        mkdir -p "$state"
+        state=$(cd "$state" && pwd)
+        start "$@"
+        ;;
+    ssh)
+        guest "$@"
+        ;;
+    app)
+        [ "$#" -gt 0 ] || fail "app needs a command"
+        line=
+        for word; do
+            line="$line '$(printf '%s' "$word" | sed "s/'/'\\\\''/g")'"
+        done
+        guest "systemd-run -q --user --machine=desktop@ --collect -- \
+            /run/current-system/sw/bin/bash -lc 'exec \"\$@\"' app $line"
+        ;;
+    shot)
+        [ "$#" -eq 1 ] || fail "shot needs a file"
+        qmp screendump filename=shot.png format=png || fail "no picture"
+        mv "$state/shot.png" "$1"
+        ;;
+    stop)
+        stop
+        ;;
+    reset)
+        stop
+        rm -f "$state/disk.qcow2"
+        ;;
+    *)
+        echo "usage: run.sh start [MODULE.nix...] | ssh [COMMAND...] | app COMMAND... |" \
+            "shot FILE.png | stop | reset" >&2
+        exit 2
+        ;;
+esac
