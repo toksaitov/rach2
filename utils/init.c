@@ -1377,6 +1377,7 @@ static int anyone_to_let_in(void)
 #endif /* INIT_METAL */
 
 static int boot_line_has(const char *want);
+static int quiet_boot;
 
 /* Cleared once the boot's first console session is forked. */
 static int console_first = 1;
@@ -1467,6 +1468,10 @@ static pid_t spawn_shell(void)
 
     if (first) {
         wait_for_desktop();
+    }
+    if (quiet_boot) {
+        (void)dup2(STDIN_FILENO, STDOUT_FILENO);
+        (void)dup2(STDIN_FILENO, STDERR_FILENO);
     }
     setsid();
     ioctl(STDIN_FILENO, TIOCSCTTY, (void *)0);
@@ -4081,6 +4086,38 @@ static void check_unclean_volumes(void)
 }
 #endif
 
+/* Set when this boot's messages are kept off the console. */
+static int quiet_boot;
+
+/**
+ * Keep init's messages, and those of the services it starts, off the
+ * console when this boot starts a desktop and its line asks for no log
+ * (`rach2.loglevel`): standard output and standard error go to /dev/null,
+ * so that the screen shows the boot's progress line and then the login
+ * window, with no lines of text between them. The console session gets the
+ * console back (`spawn_shell`).
+ */
+static void quiet_messages(void)
+{
+    char level[8];
+    int fd;
+
+    if (access("/usr/libexec/rach2-desktop", X_OK) != 0 || boot_line_has("rach2.desktop=console") ||
+        boot_line_value("rach2.loglevel", level, sizeof(level))) {
+        return;
+    }
+    fd = open("/dev/null", O_WRONLY);
+    if (fd < 0) {
+        return;
+    }
+    (void)dup2(fd, STDOUT_FILENO);
+    (void)dup2(fd, STDERR_FILENO);
+    if (fd > STDERR_FILENO) {
+        (void)close(fd);
+    }
+    quiet_boot = 1;
+}
+
 /**
  * Set the machine up before the first child: empty `/var/run` and give it a
  * `utmp` with only this boot's record, set the limits, open the service log
@@ -4107,6 +4144,7 @@ static void check_unclean_volumes(void)
  */
 static void set_up(void)
 {
+    quiet_messages();
 #ifdef INIT_METAL
     mount_tmp();
 #endif
