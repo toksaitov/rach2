@@ -58,6 +58,45 @@ Links to
 with the device number in dev, its variables in uevent and a subsystem
 link to misc, through which udev finds
 .Xr udmabuf 4 .
+.It Pa /sys/devices/virtual/ Ns Ar CLASS Ns Pa / Ns Ar NAME
+A directory for each character device of the classes mem, the memory
+devices of major 1; tty,
+.Pa /dev/tty ,
+.Pa /dev/console
+and
+.Pa /dev/ptmx ;
+misc, the devices of major 10, such as
+.Pa loop-control ,
+.Pa rfkill
+and
+.Pa net/tun ;
+and sound, the OSS devices of major 14; named by the last name of its
+node's path, with
+.Pa dev ,
+its numbers;
+.Pa uevent ,
+with
+.Ql MAJOR ,
+.Ql MINOR
+and
+.Ql DEVNAME ,
+the node's path below
+.Pa /dev ;
+and a
+.Pa subsystem
+link to
+.Pa /sys/class/ Ns Ar CLASS .
+A driver that makes its own, as udmabuf does, keeps it.
+.It Pa /sys/class/ Ns Ar CLASS Ns Pa / Ns Ar NAME
+.It Pa /sys/dev/char/ Ns Ar MAJOR : Ns Ar MINOR
+Links to that directory.
+.It Pa /sys/class/tty/console/active
+The lines behind the console, as Linux lists them: an empty line, since
+the screen and COM1 behind
+.Pa /dev/console
+are no line of
+.Pa /dev ,
+so that systemd's getty generator adds no serial getty.
 .It Pa /sys/class/video4linux/video Ns Ar N
 .It Pa /sys/dev/char/81: Ns Ar N
 Links to a camera's node directory, below its device's or
@@ -1161,6 +1200,14 @@ and a push to a time not after now raises the alarm at once; any other
 time, such as 0, disables it, as on Linux.
 The alarm comes once, and then reads empty and takes a new time; see
 .Xr rtc 4 .
+.Pa dev
+and
+.Pa uevent
+give the numbers and name of
+.Pa /dev/rtc0 ,
+and
+.Pa /sys/dev/char/ Ns Ar MAJOR : Ns Ar MINOR
+links the directory.
 .It Pa /sys/class/rtc/rtc0/device/power/wakeup
 .Ql enabled :
 the clock's alarm may wake the machine.
@@ -1499,7 +1546,21 @@ gives is a Linux one.
 .It Pa /sys/dev/block/MAJOR:MINOR
 A link for each disk node to its directory under
 .Pa /sys/block .
+.It Pa /sys/class/block/ Ns Ar NAME
+A link for each disk, partition and attached loop device to its directory
+under
+.Pa /sys/block ,
+which udev's enumeration reads.
 .El
+.Pp
+The directory of a network interface, a disk, a partition, an attached
+loop device, a radio switch, a backlight and
+.Pa rtc0
+has a
+.Pa subsystem
+link to its class, by whose last name udev knows the device's subsystem;
+a backlight's has an empty
+.Pa uevent .
 .Pp
 A
 .Pa uevent
@@ -1552,6 +1613,39 @@ and
 .Ql SEQNUM ,
 each ended by a NUL, the variables 2048 bytes at most, as Linux's
 kobject_uevent_env sends it.
+.Pp
+The kernel thread kueventd sends the uevents of the devices of the
+kernel's own tables:
+.Ql add
+and
+.Ql remove
+for a character device of the classes above, a disk, a partition, a loop
+device as a file is attached and detached, a network interface, a radio
+switch, a backlight and
+.Pa rtc0 ;
+.Ql move
+with
+.Ql DEVPATH_OLD
+for an interface given another name; and
+.Ql change
+for a disk of another size.
+A disk's
+.Ql add
+comes before its partitions', and its
+.Ql remove
+after theirs.
+It compares the devices with what it published every 100 ms, and at
+once when a driver makes or removes a node; a loop device's attach and
+detach send theirs before the call returns.
+The devices present at boot are published before init runs, and udev's
+coldplug hears them through their
+.Pa uevent
+files.
+The
+.Ql remove
+of a disk or of a character device drops the owner, group and mode root
+gave its node, as Linux's devtmpfs does when it removes the node; a loop
+device's node, which stays, keeps them.
 .Pp
 Root's write to a device's
 .Pa uevent
@@ -1726,8 +1820,17 @@ has no
 .Pa hugepages- Ns Ar N Ns Pa kB
 directories of the sizes Linux's multi-size huge pages add.
 .Pa /sys/dev/char
-lists only the DRM nodes, the event devices, udmabuf, the video devices,
-the DisplayPort AUX devices, the msr devices and the I2C devices.
+lists only the DRM nodes, the event devices, the devices of the classes
+mem, tty, misc and sound,
+.Pa rtc0 ,
+the video devices, the DisplayPort AUX devices, the msr devices and the
+I2C devices.
+The class tty has no
+.Pa tty0 ,
+no serial line and no pseudo-terminal, and a virtio console's nodes are
+in no class.
+An interface, a disk or a radio switch that comes and goes between two of
+kueventd's passes sends no uevent.
 Linux's
 .Pa /sys/block
 holds a link for each disk into its device's directory, which has a
@@ -1821,7 +1924,11 @@ The disk nodes by their numbers.
 .It Pa /sys/class/drm
 The DRM nodes and connectors.
 .It Pa /sys/dev/char
-The DRM nodes and the event devices by their numbers.
+The character devices by their numbers.
+.It Pa /sys/devices/virtual
+The character devices of the classes mem, tty, misc and sound.
+.It Pa /sys/class/block
+The disks, partitions and loop devices.
 .It Pa /sys/class/input
 The input devices and their event devices.
 .It Pa /sys/bus/serio/devices
