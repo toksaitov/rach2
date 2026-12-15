@@ -300,6 +300,15 @@ wawk()
         -v go="$WAIT_GO" -v sit="$WAIT_SIT" "$@"
 }
 
+# gh ARGS...: run gh(1) for a minute at most, under bound.pl, since gh waits
+# without end on a connection GitHub has stopped answering, and a claim that
+# waits holds the lock of every loop here. A call killed so has failed as one
+# on a lost connection has.
+gh()
+{
+    perl "$(dirname "$0")/bound.pl" 60 gh "$@"
+}
+
 # ask ARGS...: print the answer of the read `gh api graphql ARGS...`. GitHub
 # at times answers a query with an error page, for minutes at a time, so a
 # read that fails is made again, five tries in all, BOARD_WAIT seconds apart,
