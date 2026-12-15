@@ -1,0 +1,197 @@
+.Dd December 16, 2026
+.Dt RDPD 8
+.Os
+.Sh NAME
+.Nm rdpd
+.Nd serve desktops over Microsoft's Remote Desktop Protocol
+.Sh SYNOPSIS
+.Nm
+.Fl c Ar cert
+.Fl k Ar key
+.Op Fl a Ar address
+.Op Fl p Ar port
+.Op Fl f Ar credentials
+.Op Fl u Ar user
+.Op Fl d Ar desktop
+.Op Fl L Ar libexec
+.Op Fl r Ar rundir
+.Op Fl P Ar pidfile
+.Sh DESCRIPTION
+.Nm
+listens for RDP clients over TCP, from before anyone logs in at the
+machine.
+Each client gets a process of its own,
+.Nm rdp-connection ,
+which runs as an unprivileged account and speaks TLS, the protocol and
+its channels.
+A client must use network-level authentication: it proves the user's
+password by NTLMv2 before it gets a desktop.
+The connection's process forwards the client's answer to
+.Nm ,
+which checks it against the user's RDP credential and gives back only the
+session key; the credential never leaves
+.Nm .
+A wrong answer is told one second later, and the third closes the
+connection.
+.Pp
+A user who has proved the password gets their own session,
+.Nm rdp-session ,
+which runs as that user and keeps the desktop.
+.Nm
+starts it at the user's first connection, and it outlives the connection:
+a client that loses its connection, or whose process is killed, finds the
+same desktop when it connects again, with the same unsaved work.
+A second connection of the same user takes the desktop, and the first ends
+with the reason that another connection took it.
+The session ends when the user logs out of the desktop.
+.Pp
+An RDP credential is not the account's password: it is enrolled with
+.Xr rdp-cred 8 ,
+since NTLMv2 needs a verifier that the account's password hash does not
+give.
+.Nm
+refuses a user whose account is locked, has expired, has a login shell of
+.Pa nologin
+or
+.Pa false ,
+or was made again under another user ID since the enrolment.
+A credential may carry two permissions:
+.Cm microphone ,
+with which the connection opens the client's microphone for the desktop,
+and
+.Cm screen ,
+with which a client may ask for the machine's own screen by naming
+.Cm screen
+as its shell.
+This
+.Nm
+serves no screen of the machine, so that request is refused either way.
+.Pp
+The graphics go through the graphics pipeline with H.264 in software,
+AVC444v2, AVC444 or AVC420 as the client has them, or with Progressive or
+Planar, or as bitmaps to a client without the pipeline.
+The client's acknowledgements limit the frames in flight to between one
+and four, as the frames' round trips and the client's queue allow.
+While the link can take no frame, the connection asks the session for
+none; the next it sends is the desktop as it is then, never an older
+picture.
+Keys and the pointer are served before frames.
+Keys follow the layout the client names: US English, Russian or Kyrgyz,
+and characters an input method types arrive as they are.
+The desktop has sound, a text clipboard in both directions and the
+client's size, which follows a window the client resizes.
+.Pp
+Run as root,
+.Nm
+serves every enrolled user.
+Run as another user, it serves only that user, and keeps the sessions'
+runtime directories under
+.Ar rundir .
+.Pp
+The options are:
+.Bl -tag -width Ds
+.It Fl a Ar address
+Listen on this numeric address only; by default on every address of both
+families.
+.It Fl c Ar cert
+The server's certificate, in PEM.
+Clients check it, by a chain they trust or by its fingerprint.
+.It Fl d Ar desktop
+The desktop the sessions run:
+.Cm memory ,
+the default, a page of text drawn in memory, which the tests use.
+.It Fl f Ar credentials
+The file of RDP credentials, by default
+.Pa /var/lib/rdp/credentials .
+.Nm
+reads it again when it changes and on
+.Dv SIGHUP ,
+and refuses it while other users may read or write it or another user owns
+it.
+.It Fl k Ar key
+The certificate's private key, in PEM.
+.It Fl L Ar libexec
+The directory of
+.Nm rdp-connection
+and
+.Nm rdp-session ;
+by default the directory of
+.Nm
+itself.
+.It Fl p Ar port
+The TCP port, 3389 by default.
+Port 0 lets the kernel choose one, which the log names.
+.It Fl P Ar pidfile
+Write the process ID here, for
+.Xr rdp-cred 8 .
+.It Fl r Ar rundir
+The run directory, by default
+.Pa /run/rdp .
+.It Fl u Ar user
+The account the connections run as when
+.Nm
+runs as root, by default
+.Cm rdp .
+.El
+.Pp
+.Dv SIGHUP
+makes
+.Nm
+read the credentials again and end the connections of users who no longer
+have one.
+.Dv SIGTERM
+and
+.Dv SIGINT
+stop it and its connections; the sessions go on, and a new
+.Nm
+finds them.
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /var/lib/rdp/credentials
+The RDP credentials, one line a user, which
+.Xr rdp-cred 8
+writes.
+.It Pa /run/rdp/sessions/ Ns Ar uid
+The socket of a user's session, in a directory only
+.Nm
+may enter.
+.It Pa /run/user/ Ns Ar uid
+A session's runtime directory, or
+.Pa /run/rdp/runtime- Ns Ar uid
+when the user has none.
+.El
+.Sh EXIT STATUS
+.Nm
+exits 0 when stopped by a signal, 1 when it cannot read the certificate,
+make its run directory or listen, and 2 for a wrong command line.
+.Sh EXAMPLES
+Serve the enrolled users on the standard port:
+.Bd -literal -offset indent
+rdpd -c /var/lib/rdp/cert.pem -k /var/lib/rdp/key.pem -P /run/rdpd.pid
+.Ed
+.Pp
+Connect with FreeRDP's client, pinning the certificate by its fingerprint:
+.Bd -literal -offset indent
+xfreerdp3 /v:HOST /u:USER /sec:nla /cert:fingerprint:sha256:HASH
+.Ed
+.Sh DIAGNOSTICS
+.Nm
+and its connections log to standard error, one line an event:
+.Bl -tag -width Ds
+.It rdpd: listening on Ar address No port Ar port
+.It rdpd: connection Ar pid : No from Ar address
+.It rdpd: connection Ar pid : Ar user No proved their password
+.It rdpd: connection Ar pid : No denied Ar user No from Ar address : Ar reason
+.It rdpd: session Ar pid : No started for Ar user
+.It rdp-connection: Ar pid user : No graphics pipeline Ar version , Ar codec
+.It rdp-connection: Ar pid user : No frames: Ar figures
+The frames sent and given back unsent, the bytes, the smoothed round trip,
+the most frames in flight and the H.264 rate, every minute and at the end.
+.El
+.Sh SEE ALSO
+.Xr rdp-cred 8
+.Sh STANDARDS
+[MS-RDPBCGR], [MS-CSSP], [MS-NLMP], [MS-RDPEGFX], [MS-RDPEA],
+[MS-RDPEAI], [MS-RDPECLIP] and [MS-RDPEDISP], Microsoft's open
+specifications of the protocol, its security, graphics, sound, microphone,
+clipboard and display control.
