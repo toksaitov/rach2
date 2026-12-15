@@ -26,6 +26,8 @@ The desktop for now is `memory`, a page drawn in memory: the bar names the user 
 
 `rdp-capdump SOURCE ARG [COUNT [OUT.ppm]]` takes COUNT frames, one by default, from the capture source SOURCE opened with ARG, prints a line for each with its size, its damage and its time from the first, and writes the last as a PPM picture. `rdp-capdump memory 1366x768@60 120` takes two seconds of the memory desktop's test pattern.
 
+[`measure/`](measure/Readme.md) has `rdp-measure`, which times what the user of this server, or of any other, sees.
+
 ## Interfaces
 
 [`capture/capture.h`](capture/capture.h) is the contract between the server and what feeds it.
