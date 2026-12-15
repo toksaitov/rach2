@@ -56,6 +56,11 @@ clears it with
 once user space runs, and while it stays set the menu boots the fallback.
 A committed kernel that panics at boot therefore resets once, after the
 panic's 30 seconds, into the fallback, and not into itself for ever.
+The candidate's entries boot a root image on the data partition in place of
+the root partition once
+.Ql bootctl image
+has named one
+.Pq Xr bootctl 8 , Sx Root image .
 Its menu lists an entry for each desktop the root offers, the console's,
 and the submenu
 .Dq Advanced options
@@ -793,9 +798,12 @@ which
 writes, and a second
 .Ql set fallback
 counts it then.
-Each entry of the candidate sets
+Each entry of the candidate calls the menu's function
+.Ql rach2_candidate ,
+which sets
 .Ql recordfail=1
-and saves it before it loads the kernel, as described above.
+and saves it before the kernel is loaded, as described above, and gives the
+entry the words of a root image.
 The entries are made from the menu's own: the candidate's search and boot
 lines for the desktops and the console, with the entry's own
 .Ql rach2.desktop=NAME
@@ -813,7 +821,8 @@ and checked with
 before the trial is armed.
 A menu that has this layout for the new root's desktops already, with the
 text mode's entry under its present title and defined only on BIOS and
-the submenu's first line and the export in place, keeps its lines.
+the submenu's first line, the function and the export in place, keeps its
+lines.
 A menu with no candidate, fallback or recovery entry is left as it is,
 with a note.
 A menu that cannot be read, or whose new copy cannot be made and written
@@ -821,6 +830,11 @@ whole, ends the update with the new root written and no trial armed.
 .Pp
 Both kernel entries boot the same root; recovery runs from RAM.
 After the update, the new root is armed for one trial boot.
+When the candidate booted a root image, the update first takes that back
+with
+.Ql bootctl image none ,
+since the trial must boot the root it wrote, and prints the command that
+names the image again.
 A failed trial or an interrupted write returns the machine to recovery.
 After trying the new root,
 .Ql bootctl commit

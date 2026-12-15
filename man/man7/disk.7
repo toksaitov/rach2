@@ -171,7 +171,9 @@ An update of the root never writes it.
 It holds what the machine keeps across updates of its root, among them the
 trial roots
 .Ql bootctl rootimage
-boots.
+boots and the root image that
+.Ql bootctl image
+makes the candidate boot.
 Its node is
 .Pa /dev/disk0p6
 on a machine with one disk, and

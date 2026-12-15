@@ -60,7 +60,43 @@ rach2.apps.debian-xterm = {
 
 From the Mac, start the guest in a shell of the testing host, as `tools/dev/testing.sh sh` opens: `testing.sh run` stops what its command leaves running, the guest with it.
 
-`nix-build nix/system -A toplevel` builds the system for Rach2.
+`make ARCH=x86_64 nix-system` builds the system for Rach2, as `nix-build nix/system -A toplevel` does, and `NIX_MODULES='[ /path/to/module.nix ]'` adds to it.
+
+### On a machine
+
+The system lives on the data partition of a machine that Rach2 is installed on, beside the installed GNU root, which stays the fallback. Its root is an ext2 image, `/data/nixos/root.ext2`, in which the system keeps `/etc`, `/var` and `/root`; its store is `/data/nix` and its homes `/data/home`. `make ARCH=x86_64 nix-root` builds the image for the generation it has just built, 4 GiB unless `NIX_ROOT_SIZE` says otherwise, in a sparse file. Once the generation's closure is in `/data/nix/store`, registered in the database under `/data/nix/var/nix`, and the image is in its place, the candidate is made to boot it, from the GNU root:
+
+```sh
+bootctl fallback                        # the fallback gets this kernel
+bootctl env saved_entry fallback        # any boot but the trial is the GNU root
+bootctl image GPTID=GUID,6:/nixos/root.ext2
+bootctl trial candidate
+reboot
+```
+
+The new system checks itself at each boot (`rach2-health.service`). When `rach2-generation status` says `healthy` for the running generation, `rach2-bootctl commit` makes it the default. Until then each other boot starts the GNU root. `bootctl` is named `rach2-bootctl` in this system, since systemd has a `bootctl` of its own.
+
+To change the system, build a generation there and switch; to return to the one before, roll back:
+
+```sh
+nixos-rebuild boot && reboot            # tried once, kept if its checks pass
+rach2-generation status                 # the three generations and the last verdicts
+rach2-generation rollback && reboot     # the generation before
+```
+
+`nixos-rebuild switch` also starts the new configuration's services at once. Either way a generation that does not come up gives way, at the next boot, to the one that ran before it, and an image that does not come up gives way to the GNU root. After a power cut the GNU root has the data partition or the image repaired and returns to this system by itself; [bootctl(8)](../man/man8/bootctl.8) says when it stays instead, and `bootctl trial candidate` then boots the image once more. A new kernel is tried as on the GNU root, with `rach2-bootctl kernel FILE`, and the image stays the candidate's root throughout. `bootctl image none` gives the candidate the root partition back.
+
+### The root in memory
+
+With `rach2.root.inMemory = true` the root is a tmpfs of `rach2.root.size`, 1 GiB by default, made again at every boot, and the store is read-only to all but Nix's daemon. A change the configuration does not declare is gone at the next boot, and one it declares comes with the generation. What lasts is:
+
+* the store, its database, the profiles, the homes and `/data`, which are on the data partition with either root;
+* the records of generations, in `/etc/rach2`, from which any other file that the configuration did not put there is removed at each boot;
+* `/etc/machine-id`, `/root`, `/var/lib/nixos`, `/var/lib/rach2` with the SSH host keys, `/var/lib/systemd`, `/var/lib/tailscale` and the journal in `/var/log/journal`;
+* the state of AccountsService, Bluetooth, containerd and Docker, when the system runs them;
+* what `rach2.root.keep.directories` and `rach2.root.keep.files` add, such as a service's database.
+
+Passwords are the configuration's then: `users.mutableUsers` is off, and one set with `passwd` lasts until the next boot.
 
 ## Interfaces
 
@@ -70,6 +106,10 @@ From the Mac, start the guest in a shell of the testing host, as `tools/dev/test
 | `system/module.nix` | what Rach2 and the reference share; a part that both run is imported here |
 | `system/rach2.nix` | what only Rach2 has: no Linux kernel, initrd, module loading or boot loader |
 | `system/default.nix` | the system for Rach2, `toplevel`, with `modules` to add to it |
+| `boot/default.nix` | `rach2-bootctl`, `rach2-generation`, and the program a switch runs; the SSH host keys' place |
+| `boot/mkroot.sh` | builds the root image of a generation |
+| `activation/` | `rach2-generation`, which keeps the records ([rach2-generation(8)](../man/man8/rach2-generation.8)), and the checks of a boot: `rach2.health.units`, `checks`, `timeout` and `restart` |
+| `immutable/` | the root in memory: `rach2.root.inMemory`, `size` and `keep` |
 | `reference/module.nix` | the reference's guest: its machine, its disk, the host's store |
 | `desktop/` | Xfce on labwc, its login window and the session of each account, PipeWire, WirePlumber and the portals; `rach2.desktop.enable`, on by default, and `rach2.desktop.autologin`, the account logged in at boot |
 | `desktop/logins.nix` | the development login over SSH and the console's passwords |
@@ -82,7 +122,7 @@ From the Mac, start the guest in a shell of the testing host, as `tools/dev/test
 | `reference/default.nix` | the guests `vm` and `vm-novt`, with `modules` to add to them |
 | `apps/steam/` | nixpkgs' Steam, which refuses a first start with its directory off the data partition or less than 6144 MiB free there |
 
-`system.build.installBootLoader` is the program that a switch of generations runs to choose what boots next. It does nothing until a boot module sets it.
+`system.build.installBootLoader` is the program that a switch of generations runs to choose what boots next. On Rach2 it is `rach2-generation publish`; the reference, which QEMU boots by itself, has none.
 
 The desktop's launcher, `desktop/rach2-xfce`, sources each file of `/etc/rach2/session.d` in order before the compositor starts, so that a module gives every session a variable without touching the desktop: `locales/` puts the language there as `10-language` and the keyboards as `20-keyboard`.
 
@@ -93,6 +133,14 @@ NixOS has an option for a system in a container, which also has no kernel, but i
 The guest reads the host's `/nix/store` through virtiofs and lays a writable directory of its own disk over it, so that nothing is copied to start it and what it installs stays on its disk. Every package it names is in NixOS's signed cache at the pin. A start that compiles one has left the pin or changed the package.
 
 `auto-optimise-store` stays off. It keeps a link to each file of the store in one directory, over 100,000 entries, and ext2 reads a directory from its start.
+
+### Generations
+
+The root image is a machine's state as well as its first program, so it is written once, and a switch changes one line in it: the record of the generation to start, which [nix-init](../utils/nix-init/Readme.md) reads. There are three records, of the running, the candidate and the fallback generation, each also a root of Nix's collector, and never one generation in two roles that a later step could take away. A generation is published by writes that each reach the disk before the next: the store, the pin, the record, and last one key of GRUB's environment block, which is one sector. The old pair stays until the new generation has passed its checks, and the failure mark is cleared after the records say so. A power cut at any of these steps therefore starts a generation that has passed.
+
+The place of the image is a key of the environment block too, not text in the boot menu, so that staging a menu or a kernel cannot lose it. GRUB marks the boot as failed before it loads the kernel, since a system that hangs cannot say so.
+
+The checks run on this system and not in the fallback, which only sees that a boot did not come up. They are a login and an SSH login of a system account with no password, whose key is made in `/run` for the one boot, so that nothing that could be stolen stays on the disk.
 
 ### No virtual terminals
 
@@ -135,3 +183,9 @@ On the reference, `compat/example.nix` works: Debian's xterm 398-1 for amd64, st
 * Rach2's sound devices are OSS, and WirePlumber finds ALSA devices alone, so on Rach2 PipeWire has no sound device yet.
 * The panel's Switch User does nothing, since no display manager serves it.
 * The hashes of the development passwords, from `krffs/shadow`, are in the store, which every account reads.
+* The installed system's own switches, power cuts and checks have run on made-up generations in QEMU, and its checks on the reference, but not yet together on a machine.
+* A health check that fails while somebody is signed in leaves the machine up, marked as failed; its next boot starts what ran before.
+
+## Tests
+
+`make ARCH=x86_64 nix-boot-check` runs [boot/check.py](boot/check.py) in QEMU: it gives a copy of the installer's test disk a root image and a store of made-up generations, boots it through GRUB, and types at the console what a person would. `NIX_CASES='switch powercut'` runs some of the cases. `switch` publishes, adopts and rolls back, `commands` runs bootctl's other commands and finds the image still named, `badcandidate` and `failedmark` boot generations that do not come up, the cases named `powercut` end the machine and damage the data partition or the image, `cut_publish` and `cut_healthy` cut the power before each step that reaches the disk, and `memory` boots the root in memory twice. Under KVM each takes about half a minute, and the two that cut at each step several minutes.
