@@ -1,0 +1,95 @@
+.Dd December 16, 2026
+.Dt CGROUP2 5
+.Os Rach2
+.Sh NAME
+.Nm cgroup2
+.Nd unified process groups
+.Sh DESCRIPTION
+The kernel mounts the unified process hierarchy at
+.Pa /sys/fs/cgroup .
+A privileged caller may mount another view of it with
+.Dl mount -t cgroup2 none DIR
+A mount starts at the caller's cgroup namespace root.
+.Xr statfs 2
+reports the magic number 0x63677270.
+.Pp
+A directory represents a cgroup.
+.Xr mkdir 2
+creates a child cgroup, and
+.Xr rmdir 2
+removes a leaf cgroup with no live threads.
+A process inherits the calling thread's cgroup at fork.
+.Xr clone3 2
+with
+.Dv CLONE_INTO_CGROUP
+starts a process in the cgroup its directory descriptor names.
+.Sh FILES
+.Bl -tag -width "cgroup.subtree_control"
+.It Pa cgroup.procs
+One process ID per line, in the reader's PID namespace.
+Write a process or thread ID to move the whole process into the cgroup.
+Zero names the caller.
+.It Pa cgroup.threads
+One thread ID per line, in the reader's PID namespace.
+A write naming a thread already in the cgroup succeeds.
+A move between domains through this file fails with
+.Er EOPNOTSUPP .
+.It Pa cgroup.events
+On a non-root cgroup,
+.Li populated 1
+when any live thread belongs to the cgroup or a descendant, or
+.Li populated 0
+otherwise.
+A change of that value issues an
+.Dv IN_MODIFY
+event to an
+.Xr inotify 7
+watch.
+.It Pa cgroup.kill
+Write 1 to send
+.Dv SIGKILL
+to the processes in a non-root cgroup and its descendants.
+The operation is ordered with fork and migration.
+.It Pa cgroup.type
+The string
+.Li domain
+on a non-root cgroup.
+.It Pa cgroup.controllers
+Names the controllers available to distribute to children.
+.It Pa cgroup.subtree_control
+Names the controllers distributed to children.
+Write a list of controller names prefixed by
+.Li +
+or
+.Li -
+to change them in one operation.
+.It Pa cgroup.stat
+Counts the visible descendants and the removed descendants still held.
+.It Pa cpu.stat
+Reports inclusive scheduler runtime as
+.Li usage_usec .
+.It Pa /proc/PID/cgroup
+Reports
+.Li 0::
+followed by the cgroup path relative to the reader's cgroup namespace root.
+.El
+.Sh DELEGATION
+An administrator delegates a subtree by giving a user write access to its
+directory and its membership and subtree control files.
+A migration requires write access to the destination's membership file and
+to
+.Pa cgroup.procs
+in the common ancestor of source and destination.
+A delegated writer must also own the target process.
+.Pp
+The
+.Cm nsdelegate
+mount option also bounds migration by the caller's cgroup namespace.
+At a private namespace root it permits writes to the membership and subtree
+control files.
+The boot mount enables this option.
+.Sh SEE ALSO
+.Xr clone3 2 ,
+.Xr mount 2 ,
+.Xr proc 5 ,
+.Xr inotify 7
