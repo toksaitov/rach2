@@ -1,4 +1,4 @@
-.Dd December 8, 2026
+.Dd December 16, 2026
 .Dt FUSE3 1
 .Os
 .Sh NAME
@@ -16,6 +16,9 @@ is the helper for a FUSE mount requested through
 The unsuffixed names also ship in Debian's package.
 .Sh LIMITS
 The helpers are installed with the GNU desktop packages.
-The kernel has no
-.Pa /dev/fuse
-device.
+The device and mount interfaces are described in
+.Xr fuse 4 .
+The helpers require vectored replies and mount subtype handling.
+.Sh SEE ALSO
+.Xr fuse 4 ,
+.Xr fusectl 5
