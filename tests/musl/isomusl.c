@@ -371,9 +371,9 @@ static int in_child(int (*fn)(void))
     return waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
-/** Exec the program in the role `role`, with the words `a` and `b`, either
- * NULL. Returns only when the exec fails, with 0. */
-static int exec_role(const char *path, const char *role, const char *a, const char *b)
+/** Exec the program at `path` in the role `role`, with the words `a` and
+ * `b`, either NULL. Returns only when the exec fails. */
+static void exec_role(const char *path, const char *role, const char *a, const char *b)
 {
     char *argv[5];
 
@@ -383,7 +383,6 @@ static int exec_role(const char *path, const char *role, const char *a, const ch
     argv[3] = a ? (char *)b : NULL;
     argv[4] = NULL;
     execv(path, argv);
-    return 0;
 }
 
 /** Write `text` to `path` with mode `mode`. 0, or -1. */
@@ -583,7 +582,10 @@ static int row_keepcaps(void)
  * the program in the role "keepcaps". */
 static int keepcaps_exec(void)
 {
-    return keepcaps_kept() && exec_role(self, "keepcaps", NULL, NULL);
+    if (keepcaps_kept()) {
+        exec_role(self, "keepcaps", NULL, NULL);
+    }
+    return 0;
 }
 
 /** The keepcaps-exec row. */
@@ -613,8 +615,10 @@ static int row_securebits_lock(void)
  * program in the role "noroot". */
 static int noroot_exec(void)
 {
-    return prctl(PR_SET_SECUREBITS, NOROOT | NOROOT_LOCKED, 0, 0, 0) == 0 &&
-           exec_role(self, "noroot", NULL, NULL);
+    if (prctl(PR_SET_SECUREBITS, NOROOT | NOROOT_LOCKED, 0, 0, 0) == 0) {
+        exec_role(self, "noroot", NULL, NULL);
+    }
+    return 0;
 }
 
 /** The noroot-exec row. */
@@ -641,9 +645,11 @@ static int row_no_setuid_fixup(void)
  * set and exec the program in the role "bset". */
 static int bounding_exec(void)
 {
-    return prctl(PR_CAPBSET_DROP, CAP_NET_RAW_, 0, 0, 0) == 0 &&
-           prctl(PR_CAPBSET_READ, CAP_NET_RAW_, 0, 0, 0) == 0 &&
-           exec_role(self, "bset", NULL, NULL);
+    if (prctl(PR_CAPBSET_DROP, CAP_NET_RAW_, 0, 0, 0) == 0 &&
+        prctl(PR_CAPBSET_READ, CAP_NET_RAW_, 0, 0, 0) == 0) {
+        exec_role(self, "bset", NULL, NULL);
+    }
+    return 0;
 }
 
 /** The bounding-exec row. */
@@ -675,10 +681,12 @@ static int ambient_service(void)
 {
     unsigned b = BIT(CAP_BIND_);
 
-    return prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0) == 0 && become(user) == 0 &&
-           set_caps(b, 0, b, 0, b) == 0 &&
-           prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, CAP_BIND_, 0, 0) == 0 &&
-           exec_role(self, "ambient", NULL, NULL);
+    if (prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0) == 0 && become(user) == 0 &&
+        set_caps(b, 0, b, 0, b) == 0 &&
+        prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, CAP_BIND_, 0, 0) == 0) {
+        exec_role(self, "ambient", NULL, NULL);
+    }
+    return 0;
 }
 
 /** The ambient-service row. */
@@ -1088,7 +1096,8 @@ static int fd_exec(void)
     }
     snprintf(keep, sizeof(keep), "%d", k);
     snprintf(gone, sizeof(gone), "%d", g);
-    return exec_role(self, "fds", keep, gone);
+    exec_role(self, "fds", keep, gone);
+    return 0;
 }
 
 /** The fd-exec row. */
@@ -1167,9 +1176,11 @@ static int seccomp_fork(void)
  * "seccomp". */
 static int seccomp_exec(void)
 {
-    return prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 && filter_getppid() == 0 &&
-           become(user) == 0 && refused(filtered_getppid(), FILTER_ERRNO) &&
-           in_child(seccomp_fork) && exec_role(self, "seccomp", NULL, NULL);
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 && filter_getppid() == 0 && become(user) == 0 &&
+        refused(filtered_getppid(), FILTER_ERRNO) && in_child(seccomp_fork)) {
+        exec_role(self, "seccomp", NULL, NULL);
+    }
+    return 0;
 }
 
 /** The seccomp-setuid-exec row. */
@@ -1181,7 +1192,8 @@ static int row_seccomp_exec(void)
 /** A child that execs the program in the role "persona-kept". */
 static int persona_kept(void)
 {
-    return exec_role(self, "persona-kept", NULL, NULL);
+    exec_role(self, "persona-kept", NULL, NULL);
+    return 0;
 }
 
 /** The child of the personality-exec row: user 1000 sets
@@ -1189,8 +1201,10 @@ static int persona_kept(void)
  * root copy in the role "persona-cleared". */
 static int persona_exec(void)
 {
-    return become(user) == 0 && personality(ADDR_NO_RANDOMIZE) >= 0 && in_child(persona_kept) &&
-           exec_role(SUID_COPY, "persona-cleared", NULL, NULL);
+    if (become(user) == 0 && personality(ADDR_NO_RANDOMIZE) >= 0 && in_child(persona_kept)) {
+        exec_role(SUID_COPY, "persona-cleared", NULL, NULL);
+    }
+    return 0;
 }
 
 /** The personality-exec row. */
