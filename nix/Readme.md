@@ -1,6 +1,6 @@
 # The installed system
 
-The system that Rach2 installs is a NixOS system without its Linux kernel: its programs, systemd and configuration come from one pinned revision of nixpkgs and the modules here. The same modules make the reference, a NixOS guest in QEMU on NixOS's own Linux kernel, where a service or a program is made to work before it meets Rach2, so that a failure on Rach2 points at its kernel.
+The system that Rach2 installs is a NixOS system without its Linux kernel: its programs, systemd and configuration come from one pinned revision of nixpkgs and the modules here. The same modules make the reference, a NixOS guest in QEMU on NixOS's own Linux kernel, where a service or a program is made to work before it meets Rach2, so that a failure on Rach2 points at its kernel. Its desktop is the GNU root's, Xfce 4.20 on the labwc Wayland compositor, with a login window, PipeWire, the portals, English, Russian and Kyrgyz, and the vendors' programs run unchanged through one interface.
 
 ## Use
 
@@ -25,6 +25,39 @@ sh nix/reference/run.sh ssh journalctl -b _UID=1001   # what it printed
 
 To try a module without adding it to the system, name it: `sh nix/reference/run.sh start nix/apps/NAME.nix`.
 
+The guest's account `desktop`, uid 1001, is logged in at boot; when it logs out, the login window takes the screen. `keys`, `type` and `click` work the guest's keyboard and pointer as a user would, and `shot` shows what came of it:
+
+```sh
+sh nix/reference/run.sh app xfce4-terminal
+sh nix/reference/run.sh type 'echo '
+sh nix/reference/run.sh keys alt+shift   # the next keyboard: US, Russian, Kyrgyz
+sh nix/reference/run.sh click 13 13      # the menu
+```
+
+### The desktop
+
+At boot Rach2 shows the login window, which asks an account's name and password; the account's Xfce follows, and the window is back when the user logs out. Root, a system account and an account with a locked password do not log in there. A boot with `rach2.desktop=console` on the kernel's line starts no login window and leaves the screen to the console's login, where root and `test` log in with the development passwords of `krffs/shadow`. Over SSH, root takes the keys of `krffs/authorized_keys` and `test` those of `krffs/test_authorized_keys`, which `krffs/gen_demo_key.sh` writes, as on every image of the tree; a tree without them gives the public halves of `krffs/rach2_demo_ed25519` and `krffs/rach2_test_ed25519`.
+
+Alt+Shift moves to the next keyboard, of US, Russian and Kyrgyz. The menu's Language, Язык in Russian and Тил in Kyrgyz, under Settings, sets the account's language for its next login; `rach2-language` is the same from a shell. The wallpaper and the theme are the GNU root's, and Xfce's Desktop settings choose among its six paintings.
+
+### Vendors' programs
+
+A vendor's program goes in through `rach2.apps.NAME`, which `compat/default.nix` defines: the vendor's build unpacked as it comes, the program in it, and the menu entry. The launcher `NAME` runs it through nix-ld, or with `fhs` in a file system of the usual layout, which a 32-bit program, `i386`, always gets. [compat/example.nix](compat/example.nix) installs two programs of Debian's that way:
+
+```nix
+rach2.apps.debian-xterm = {
+  package = deb "${debian}/x/xterm/xterm_398-1_amd64.deb" "633a...";
+  program = "usr/bin/xterm";
+  libraries = p: [ p.libxaw p.libxmu p.libxt ];   # beyond the common set
+  desktop = {
+    desktopName = "Debian's xterm";
+    mimeTypes = [ "x-scheme-handler/rach2-example" ];   # a sign-in's way back
+  };
+};
+```
+
+`libraries` is a function of the package set, so that an `i386` program gets the 32-bit build of each. A link of a scheme in `mimeTypes` that a browser or `xdg-open` opens starts the program with the link as its argument.
+
 From the Mac, start the guest in a shell of the testing host, as `tools/dev/testing.sh sh` opens: `testing.sh run` stops what its command leaves running, the guest with it.
 
 `nix-build nix/system -A toplevel` builds the system for Rach2.
@@ -38,12 +71,19 @@ From the Mac, start the guest in a shell of the testing host, as `tools/dev/test
 | `system/rach2.nix` | what only Rach2 has: no Linux kernel, initrd, module loading or boot loader |
 | `system/default.nix` | the system for Rach2, `toplevel`, with `modules` to add to it |
 | `reference/module.nix` | the reference's guest: its machine, its disk, the host's store |
-| `reference/session.nix` | the reference's graphical session |
+| `desktop/` | Xfce on labwc, its login window and the session of each account, PipeWire, WirePlumber and the portals; `rach2.desktop.enable`, on by default, and `rach2.desktop.autologin`, the account logged in at boot |
+| `desktop/logins.nix` | the development login over SSH and the console's passwords |
+| `locales/` | the three languages, their fonts and keyboards, and `rach2-language` |
+| `compat/` | nix-ld with the libraries of desktop programs, Mesa's 32-bit drivers, keymaps under `/usr/share`, and `rach2.apps` |
+| `devices/` | what the Lenovo's hardware adds: its VA-API driver |
+| `reference/session.nix` | the reference's account in the session: `desktop`, logged in at boot, with sudo |
 | `reference/hide-vt.nix` | NixOS's kernel with its virtual terminals hidden |
 | `reference/kernel-novt.nix` | that kernel built without them |
 | `reference/default.nix` | the guests `vm` and `vm-novt`, with `modules` to add to them |
 
 `system.build.installBootLoader` is the program that a switch of generations runs to choose what boots next. It does nothing until a boot module sets it.
+
+The desktop's launcher, `desktop/rach2-xfce`, sources each file of `/etc/rach2/session.d` in order before the compositor starts, so that a module gives every session a variable without touching the desktop: `locales/` puts the language there as `10-language` and the keyboards as `20-keyboard`.
 
 ## Design
 
@@ -66,12 +106,31 @@ Both kernels gave the same answers, with systemd 262.2 on Linux 6.18.67:
 
 So logind needs nothing in the place of virtual terminals. A login must leave `XDG_VTNR` unset, and a greeter must not ask for a terminal: NixOS's greetd module fixes terminal 1.
 
+### The login
+
+The display managers NixOS offers for Wayland need a virtual terminal: greetd's module fixes terminal 1 and greetd 0.10.3 has no setting for none, and SDDM 0.21 asks the kernel for a new one. So the login is the GNU root's, put on systemd. `desktop-greeter.service` runs the GNU root's login window, its `loginwindow` module, alone on a labwc that starts nothing else, as the system account `greeter`, in a PAM session of class greeter on seat0. The window sends the name and the password over `/run/rach2-login/control`, which only `greeter` and root may open, in the GNU root's protocol. systemd starts `desktop-login@.service` for each connection, as root, which checks the peer's uid, refuses root and the system accounts, checks the password and the account with PAM's `desktop-login` stack, and on success starts `desktop-session@NAME.service`. That unit conflicts with the greeter, which systemd stops first, and runs the launcher as NAME in a login shell, in a PAM session of class user on seat0 with no terminal. When the session ends, by a log out or a failure, its `OnSuccess` and `OnFailure` start the greeter again. Restart and Shut Down in the window ask logind, in place of the GNU root's ConsoleKit.
+
+`desktop/rach2-xfce` is the GNU root's `rach2-xfce` without Debian's paths: it runs labwc with `xfce4-session` as its primary client, which gives the user's systemd the display and the language, starts the target that stands for a graphical session, under which the portals run, and stops that target when the compositor ends, so that a next login starts them again on its own display. The session's D-Bus is the user's, which systemd starts, as on any NixOS. PipeWire, its Pulse server and WirePlumber are the user's services, which their sockets start. The portal sends ScreenCast and Screenshot to portal-wlr and the rest to portal-gtk, as on the GNU root.
+
+The desktop takes the GNU root's defaults as they are, from `vendor/gnu/desktops/xfce` and `vendor/gnu/desktop`: labwc's configuration, the panel less its Wi-Fi button, the Whisker Menu's favourites, the wallpaper and the hidden Mail Reader, the preferred terminal and browser, and the theme Rach2, which the GNU root's `install.sh` makes from Greybird in a tree laid out as that root. Two differ: the icon theme is Rach2, which inherits Adwaita and AdwaitaLegacy, since NixOS's Adwaita inherits only hicolor, which lacks the full-colour icons of the menu's categories; and Lock Screen runs swaylock. xfdesktop's own selector changes the backdrop at once here, so the Lenovo's `rach2-wallpaper-sync` is not needed.
+
+### Languages and keyboards
+
+glibc's locales are `en_US.UTF-8`, `ru_RU.UTF-8` and Kyrgyz, which glibc defines in UTF-8 alone as `ky_KG`; localedef also names it `ky_KG.utf8`, which `ky_KG.UTF-8` finds. A user's language is kept by AccountsService, where display managers keep it, and an account sets its own there without a password. `rach2-language` sets it, and its `--session` prints the variables the launcher exports: `LANG`, and `LANGUAGE`, which orders gettext's catalogues. Kyrgyz is `ky:ru`, so that a program with no Kyrgyz catalogue shows Russian, as a reader of Kyrgyz expects, before English. Of the desktop's programs only GTK has Kyrgyz; Xfce 4.20, labwc and zenity have Russian and no Kyrgyz, so a Kyrgyz session shows Russian but for GTK's own words.
+
+The keyboards are `services.xserver.xkb`'s `us,ru,kg` with `grp:alt_shift_toggle`, which labwc takes from `XKB_DEFAULT_LAYOUT` and `XKB_DEFAULT_OPTIONS`. xkb's Kyrgyz layout is the Russian one with Ө, Ң and Ү on the keys of `-`, `=` and `\`. Noto Sans and DejaVu draw every letter of both.
+
 ### Programs of other distributions
 
-nix-ld stands at `/lib64/ld-linux-x86-64.so.2`, which a program built elsewhere names as its loader, and runs it with the libraries of `programs.nix-ld.libraries`. A program that carries its own copy of a library may also look for that library's data under `/usr/share`. The reference supplies the keymaps at `/usr/share/X11/xkb`, without which Telegram 7.5.3 ends on a null pointer as its window opens.
+nix-ld stands at `/lib64/ld-linux-x86-64.so.2`, which a program built elsewhere names as its loader, and runs it with the libraries of `programs.nix-ld.libraries`: nix-ld's own list, the libraries of a desktop program that `compat/` lists, and those of each `rach2.apps` program without `fhs`. NixOS's cache has no 32-bit nix-ld, so a 32-bit program runs with `fhs`, in bubblewrap's file system of the usual layout with `/lib/ld-linux.so.2`, the 32-bit libraries NixOS's cache has, and Mesa's 32-bit drivers, which `hardware.graphics.enable32Bit` installs. A program that carries its own copy of a library may also look for that library's data under `/usr/share`. The system supplies the keymaps at `/usr/share/X11/xkb`, without which Telegram 7.5.3 ends on a null pointer as its window opens.
+
+On the reference, `compat/example.nix` works: Debian's xterm 398-1 for amd64, started by `xdg-open rach2-example://signed-in` from a terminal of the session, showed the link; Debian's `eglinfo` of mesa-utils-bin 9.0.0 for i386 named Mesa 26.3.2's llvmpipe.
 
 ## Limits
 
 * The guest draws in software, with llvmpipe, and its sound goes nowhere.
 * Its Nix knows only the guest's own closure. Another path of the host's store can be read in `/nix/store` there, but is not installed.
-* The session is a plain one, labwc with a terminal, and stands in for no desktop.
+* `run.sh app` runs its command in a unit of the user's systemd, which ends with the command: a program that the command starts and leaves, as `xdg-open` does, ends with it. Start such a command from a terminal of the session.
+* Rach2's sound devices are OSS, and WirePlumber finds ALSA devices alone, so on Rach2 PipeWire has no sound device yet.
+* The panel's Switch User does nothing, since no display manager serves it.
+* The hashes of the development passwords, from `krffs/shadow`, are in the store, which every account reads.
