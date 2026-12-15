@@ -5,6 +5,7 @@
 
 #include "../../klog.h"
 #include "packet.h"
+#include "sockfilter.h"
 #include "socket.h"
 #include "../net.h"
 #include "../ethernet/ethernet.h"
@@ -227,14 +228,50 @@ void packet_flush(struct socket *sock)
     net_unlock(flags);
 }
 
+/**
+ * The bytes of the frame of `frame_len` bytes at `frame` that the filter of
+ * `sock` (sockfilter.h) keeps, from the network header, as Linux's
+ * packet_rcv runs it on a SOCK_DGRAM socket, with `meta`'s interface and
+ * type: -1 to drop it, else at most the payload's length.
+ */
+static int32_t packet_filter(const struct socket *sock, const struct sock_dgram *meta,
+                             const uint8_t *frame, uint16_t frame_len)
+{
+    struct sock_filter_pkt pkt;
+    uint32_t keep, len = (uint32_t)(frame_len - ETH_HDR_SIZE);
+
+    if (!sock->filter) {
+        return (int32_t)len;
+    }
+    k_memset(&pkt, 0, sizeof(pkt));
+    pkt.data = frame + ETH_HDR_SIZE;
+    pkt.len = len;
+    pkt.net = frame + ETH_HDR_SIZE;
+    pkt.net_len = len;
+    pkt.ll = frame;
+    pkt.ll_len = frame_len;
+    pkt.protocol = meta->llproto;
+    pkt.pkttype = meta->pkttype;
+    pkt.hatype = PACKET_HATYPE_ETHER;
+    pkt.ifindex = meta->info.ifindex;
+    keep = sock_filter_run(sock->filter, &pkt);
+    if (keep == 0) {
+        return -1;
+    }
+    return (int32_t)(keep < len ? keep : len);
+}
+
 /** The receive path runs with interrupts off, so the list and the queues
- * are touched without taking `net_lock`. A frame past the queue's budget is
- * dropped, the newest, keeping the unread ones in order. */
+ * are touched without taking `net_lock`. A frame the socket's filter drops
+ * is not counted (`packet_filter`), and one past the queue's budget is
+ * dropped, the newest, keeping the unread ones in order, and counted in the
+ * socket's `drops` for SO_RXQ_OVFL. */
 void packet_rx(struct netdev *nd, uint16_t ethertype, const uint8_t *frame, uint16_t frame_len)
 {
     struct sock_dgram meta;
     struct packet_binding *b;
     int arrived_on = nd ? nd->index : 0;
+    int32_t keep;
 
     if (frame_len < ETH_HDR_SIZE) {
         return;
@@ -256,8 +293,14 @@ void packet_rx(struct netdev *nd, uint16_t ethertype, const uint8_t *frame, uint
         if (b->ifindex != 0 && b->ifindex != arrived_on) {
             continue;
         }
+        keep = packet_filter(b->sock, &meta, frame, frame_len);
+        if (keep < 0) {
+            continue;
+        }
+        meta.info.drops = b->sock->drops;
         if (!sock_dgq_put(&b->sock->rq, b->sock->rcvbuf, &meta, frame + ETH_HDR_SIZE,
-                          (uint32_t)(frame_len - ETH_HDR_SIZE))) {
+                          (uint32_t)keep)) {
+            b->sock->drops++;
             b->q.dropped++;
             if (!b->q.reported) {
                 b->q.reported = 1;

@@ -7,6 +7,7 @@
 
 #include "../../klog.h"
 #include "raw.h"
+#include "sockfilter.h"
 #include "socket.h"
 #include "../net.h"
 #include "../ip/ip.h"
@@ -231,13 +232,39 @@ int raw_echo_id(struct socket *sock)
 
 /**
  * Queue the `len` bytes at `data` on `b`'s socket, whole, with `meta`, and
- * wake its readers. A datagram past the queue's budget is dropped, the
- * newest, keeping the unread ones in order; the first drop is logged.
+ * wake its readers. The socket's filter (sockfilter.h) sees what is
+ * queued, with the network header at `nh`, `nh_len` bytes to the end, as
+ * Linux's sock_queue_rcv_skb runs it, and may drop it or keep only its
+ * first bytes. A datagram past the queue's budget is dropped, the newest,
+ * keeping the unread ones in order, and counted in the socket's `drops`,
+ * whose count `meta` takes for SO_RXQ_OVFL; the first drop is logged.
  */
-static void raw_queue(struct raw_binding *b, const struct sock_dgram *meta, const uint8_t *data,
-                      uint32_t len)
+static void raw_queue(struct raw_binding *b, struct sock_dgram *meta, const uint8_t *data,
+                      uint32_t len, const uint8_t *nh, uint32_t nh_len)
 {
+    if (b->sock->filter) {
+        struct sock_filter_pkt pkt;
+        uint32_t keep;
+
+        k_memset(&pkt, 0, sizeof(pkt));
+        pkt.data = data;
+        pkt.len = len;
+        pkt.net = nh;
+        pkt.net_len = nh_len;
+        pkt.protocol = (uint16_t)(b->v6 ? 0x86DD : 0x0800);
+        pkt.ifindex = meta->info.ifindex;
+        pkt.hatype = 1;
+        keep = sock_filter_run(b->sock->filter, &pkt);
+        if (keep == 0) {
+            return;
+        }
+        if (keep < len) {
+            len = keep;
+        }
+    }
+    meta->info.drops = b->sock->drops;
     if (!sock_dgq_put(&b->sock->rq, b->sock->rcvbuf, meta, data, len)) {
+        b->sock->drops++;
         b->last.dropped++;
         if (!b->last.reported) {
             b->last.reported = 1;
@@ -281,6 +308,7 @@ void raw_rx(uint8_t proto, const uint8_t *data, uint16_t total_len)
                          ((uint32_t)data[14] << 8) | (uint32_t)data[15]);
     meta.info.dst = net_addr4(((uint32_t)data[16] << 24) | ((uint32_t)data[17] << 16) |
                               ((uint32_t)data[18] << 8) | (uint32_t)data[19]);
+    meta.info.ifindex = socket_rx_ifindex();
     meta.info.hlim = (int16_t)data[8];
     meta.info.tclass = (int16_t)data[1];
 
@@ -289,14 +317,14 @@ void raw_rx(uint8_t proto, const uint8_t *data, uint16_t total_len)
             continue;
         }
         if (!b->echo) {
-            raw_queue(b, &meta, data, total_len);
+            raw_queue(b, &meta, data, total_len, data, total_len);
         } else if (ihl >= IP_HDR_SIZE && ihl <= total_len &&
                    raw_echo_answer(b, data + ihl, total_len - ihl, ICMP_ECHO_REPLY)) {
             if (sum_ok < 0) {
                 sum_ok = ip_checksum(data + ihl, (uint16_t)(total_len - ihl)) == 0;
             }
             if (sum_ok) {
-                raw_queue(b, &meta, data + ihl, total_len - ihl);
+                raw_queue(b, &meta, data + ihl, total_len - ihl, data, total_len);
             }
         }
     }
@@ -345,7 +373,7 @@ void raw6_rx(int ifindex, const uint8_t *ip6h, uint8_t nh, const uint8_t *msg, u
         if (nh == IP6_NH_ICMP6 && !sum_ok) {
             return;
         }
-        raw_queue(b, &meta, msg, len);
+        raw_queue(b, &meta, msg, len, ip6h, (uint32_t)(msg - ip6h) + len);
     }
 }
 

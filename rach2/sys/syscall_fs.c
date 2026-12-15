@@ -500,7 +500,8 @@ static void fd_close_locks(const fd_entry_t *e, int installed)
  * releases the objects and then ends the description. The
  * framebuffer's close drops one open description's ownership reference
  * (display/fbdev.c). The socket reference is counted for each descriptor
- * (`socket_ref` on dup and fork) and is dropped every time. No descriptor
+ * (`socket_ref` on dup and fork) and is dropped every time, the last after
+ * the wait SO_LINGER asks for (`socket_close`). No descriptor
  * is both an object with operations and a socket.
  *
  * An orphan, a reserved node no path names, is freed by its last holder,
@@ -519,7 +520,7 @@ static void fd_release_objects(fd_entry_t *e)
         epoll_release_file(e->ofd);
     }
     if (e->type == FD_TYPE_SOCKET && e->sock) {
-        socket_unref(e->sock);
+        socket_close(e->sock);
     }
     if (!last) {
         return;

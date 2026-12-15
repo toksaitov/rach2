@@ -423,8 +423,10 @@ void ns_release(process_t *p);
  * controls vhangup; CAP_SYS_RAWIO, with CAP_SYS_ADMIN, both in the first
  * user namespace, a write of an IOMMU group's type; CAP_CHECKPOINT_RESTORE,
  * as CAP_SYS_ADMIN does, a write of kernel/ns_last_pid; CAP_NET_ADMIN, held
- * in the first user namespace, a write of /proc/sys/net; CAP_SYS_RESOURCE
- * in a user namespace, a write of its /proc/sys/user limits. */
+ * in the first user namespace, a write of /proc/sys/net, and CAP_NET_RAW or
+ * CAP_NET_ADMIN, held in the user namespace that owns a socket's network
+ * namespace, its SO_MARK and a SO_PRIORITY above 6; CAP_SYS_RESOURCE in a
+ * user namespace, a write of its /proc/sys/user limits. */
 
 /** Word `i`, 0 or 1, of `p`'s permitted set: the stored one once a call has
  * changed its capabilities (`caps_own`), and before that every capability
