@@ -95,6 +95,10 @@ void *cgroup_state(const struct cgroup *group, const struct cgroup_controller *c
  * lock or the scheduler lock. */
 int cgroup_enabled(const struct cgroup *group, const struct cgroup_controller *controller);
 
+/** Select a clone3 destination by directory descriptor, before admitting
+ * the new child to the controllers. Return 0 or a negative errno. */
+int cgroup_clone_into(struct process *child, int fd);
+
 /** Register the namespace root lookup at boot. The callback borrows the
  * root retained by the process's cgroup namespace, or returns NULL for
  * the initial namespace. Calls hold the big lock. */

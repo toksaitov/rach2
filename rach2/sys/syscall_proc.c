@@ -35,6 +35,7 @@
 #include "proc/sigframe.h"
 #include "proc/pidfd.h"
 #include "proc/proc_hooks.h"
+#include "proc/cgroup/cgroup.h"
 #include "proc/rseq.h"
 #include "proc/smp.h"
 #include "lib/krandom.h"
@@ -2701,6 +2702,7 @@ long sys_execveat(isr_params_t *params)
 
 /* clone3's flags past the 32 bits of clone's. */
 #define CLONE_CLEAR_SIGHAND 0x100000000ull
+#define CLONE_INTO_CGROUP   0x200000000ull
 
 /* What a fork or a clone gives `do_fork`: the clone flags, the stack
  * pointer the child starts with or 0 for the parent's, the parent's address
@@ -2723,6 +2725,7 @@ struct fork_req {
     uint32_t tls_desc_set;
     uint32_t tls_entry;
     uint64_t tls_desc;
+    int cgroup_fd; /* -1 to inherit the caller's group. */
 };
 
 /* The parents that wait in vfork until their child calls execve or ends. */
@@ -3283,6 +3286,12 @@ static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
             goto fail_built;
         }
     }
+    if (req->cgroup_fd >= 0) {
+        rc = cgroup_clone_into(child, req->cgroup_fd);
+        if (rc != 0) {
+            goto fail_pidfd;
+        }
+    }
     rc = proc_hook_can_fork(parent, child, req->flags);
     if (rc != 0) {
         goto fail_pidfd;
@@ -3345,7 +3354,7 @@ out_delay:
  * whose end sends the caller SIGCHLD (`do_fork`). */
 long sys_fork(isr_params_t *params)
 {
-    struct fork_req req = {SIGCHLD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    struct fork_req req = {SIGCHLD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1};
 
     return do_fork(params, &req);
 }
@@ -3358,7 +3367,7 @@ long sys_fork(isr_params_t *params)
  */
 long sys_vfork(isr_params_t *params)
 {
-    struct fork_req req = {CLONE_VM | CLONE_VFORK | SIGCHLD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    struct fork_req req = {CLONE_VM | CLONE_VFORK | SIGCHLD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1};
 
     return do_fork(params, &req);
 }
@@ -3394,16 +3403,23 @@ static long clone_tls(uint32_t flags, unsigned long tls, struct fork_req *req)
     return err;
 }
 
+/* Options only clone3 supplies. */
+struct clone_options {
+    int clear_sighand;
+    int cgroup_fd;
+};
+
 /** Make the clone `sys_clone` describes, from the arguments of `clone` or of
  * `clone3`; `params` is the caller's frame, which the child's is copied from,
- * `pidfd` the address CLONE_PIDFD stores at, and `clear_sighand` clone3's
- * CLONE_CLEAR_SIGHAND. In an i386 call on x86-64 the TLS argument of
+ * `pidfd` the address CLONE_PIDFD stores at, and `options` the clone3-only
+ * fields, NULL for legacy clone. In an i386 call on x86-64 the TLS argument of
  * CLONE_SETTLS is a `struct user_desc`, whose descriptor the child gets in
  * place of a thread pointer, as Linux's `set_new_tls` has it. The child's
  * id, -EINVAL for a set of flags `sys_clone` does not take, or the error of
  * `arch_clone_tls`, `ia32_clone_tls` or `do_fork`. */
 static int32_t clone_with(isr_params_t *params, uint32_t flags, uintptr_t newsp, uintptr_t ptid,
-                          unsigned long tls, uintptr_t ctid, uintptr_t pidfd, int clear_sighand)
+                          unsigned long tls, uintptr_t ctid, uintptr_t pidfd,
+                          const struct clone_options *options)
 {
     struct fork_req req;
     long err;
@@ -3418,7 +3434,7 @@ static int32_t clone_with(isr_params_t *params, uint32_t flags, uintptr_t newsp,
         ((flags & CLONE_SIGHAND) && !(flags & CLONE_THREAD)) ||
         ((flags & CLONE_PIDFD) && (flags & CLONE_DETACHED)) ||
         ((flags & CLONE_PIDFD) && (flags & CLONE_PARENT_SETTID) && pidfd == ptid) ||
-        (clear_sighand && (flags & CLONE_SIGHAND))) {
+        (options && options->clear_sighand && (flags & CLONE_SIGHAND))) {
         return -EINVAL;
     }
     err = clone_tls(flags, tls, &req);
@@ -3431,7 +3447,8 @@ static int32_t clone_with(isr_params_t *params, uint32_t flags, uintptr_t newsp,
     req.settid = (flags & CLONE_CHILD_SETTID) ? ctid : 0;
     req.cleartid = (flags & CLONE_CHILD_CLEARTID) ? ctid : 0;
     req.pidfd = pidfd;
-    req.clear_sighand = clear_sighand != 0;
+    req.clear_sighand = options && options->clear_sighand;
+    req.cgroup_fd = options ? options->cgroup_fd : -1;
     return do_fork(params, &req);
 }
 
@@ -3467,7 +3484,7 @@ long sys_clone(isr_params_t *params)
 {
     return clone_with(params, (uint32_t)SC_ARG(params, 0), SC_ARG(params, 1), SC_ARG(params, 2),
                       SC_ARG(params, SC_CLONE_TLS), SC_ARG(params, SC_CLONE_CTID),
-                      SC_ARG(params, 2), 0);
+                      SC_ARG(params, 2), NULL);
 }
 
 /** clone(2) from arguments its caller has read in its own order, the i386
@@ -3476,7 +3493,7 @@ long sys_clone(isr_params_t *params)
 long ksys_clone(isr_params_t *params, uint32_t flags, uintptr_t newsp, uintptr_t ptid,
                 unsigned long tls, uintptr_t ctid)
 {
-    return clone_with(params, flags, newsp, ptid, tls, ctid, ptid, 0);
+    return clone_with(params, flags, newsp, ptid, tls, ctid, ptid, NULL);
 }
 
 /* clone3's structure, Linux's struct clone_args as the eight 64-bit fields
@@ -3502,22 +3519,24 @@ long ksys_clone(isr_params_t *params, uint32_t flags, uintptr_t newsp, uintptr_t
  * lowest address of the region with its size, so the child starts at their
  * sum. A structure shorter than the 64 bytes of Linux's first version is
  * EINVAL; a longer one is read when the fields this kernel does not take,
- * set_tid, set_tid_size and cgroup, are zero, and its bytes past those
- * fields are zero, else E2BIG, as Linux reads it. CLONE_PIDFD stores the
+ * set_tid and set_tid_size, are zero, and its bytes past the known fields
+ * are zero, else E2BIG, as Linux reads it. CLONE_PIDFD stores the
  * child's pidfd at the address of its own field, and CLONE_CLEAR_SIGHAND,
  * which glibc's posix_spawn passes with CLONE_VM and CLONE_VFORK, gives the
  * child's process the default handlers in place of the caller's
  * (`fork_clear_handlers`); with CLONE_SIGHAND it is EINVAL. Any other flag
- * past bit 31, CLONE_INTO_CGROUP among them, a signal in the flags, which
- * has a field of its own, CLONE_DETACHED and a field other than the flags
- * wider than an address are EINVAL. The caller's registers are left as
- * they were, since a caller may keep the structure's address in one across
- * the call.
+ * past bit 31 except CLONE_INTO_CGROUP, a signal in the flags, which has a
+ * field of its own, CLONE_DETACHED and a field other than the flags
+ * wider than an address are EINVAL. CLONE_INTO_CGROUP requires all 88
+ * bytes and a cgroup2 directory descriptor. The caller's registers are
+ * left as they were, since a caller may keep the address in one across the
+ * call.
  */
 long sys_clone3(isr_params_t *params)
 {
     uint64_t a[CLONE_ARGS_FIELDS];
-    uint32_t extra[(CLONE_ARGS_KNOWN - 64) / 4];
+    uint32_t extra[(CLONE_ARGS_KNOWN - 64) / 4] = {0};
+    struct clone_options options;
     uintptr_t uargs = SC_ARG(params, 0);
     uint32_t size = USER_LEN32(SC_ARG(params, 1)), at, byte, i;
 
@@ -3543,7 +3562,7 @@ long sys_clone3(isr_params_t *params)
             return -E2BIG;
         }
     }
-    for (i = 0; i < (CLONE_ARGS_KNOWN - 64u) / 4u && 64u + 4u * i < size; i++) {
+    for (i = 0; i < 4; i++) {
         if (extra[i] != 0) {
             return -EINVAL;
         }
@@ -3553,16 +3572,28 @@ long sys_clone3(isr_params_t *params)
             return -EINVAL;
         }
     }
-    if ((a[CA_FLAGS] & ~(0xFFFFFFFFull | CLONE_CLEAR_SIGHAND)) != 0 ||
+    if ((a[CA_FLAGS] & ~(0xFFFFFFFFull | CLONE_CLEAR_SIGHAND | CLONE_INTO_CGROUP)) != 0 ||
         (a[CA_FLAGS] & (CSIGNAL | CLONE_DETACHED)) != 0 || a[CA_EXIT_SIGNAL] > 64u ||
         (a[CA_STACK] == 0) != (a[CA_STACK_SIZE] == 0)) {
+        return -EINVAL;
+    }
+    options.clear_sighand = (a[CA_FLAGS] & CLONE_CLEAR_SIGHAND) != 0;
+    options.cgroup_fd = -1;
+    if (a[CA_FLAGS] & CLONE_INTO_CGROUP) {
+        if (size < CLONE_ARGS_KNOWN || (a[CA_FLAGS] & CLONE_THREAD)) {
+            return -EINVAL;
+        }
+        if (extra[5] || extra[4] > 0x7fffffffu) {
+            return -EBADF;
+        }
+        options.cgroup_fd = (int)extra[4];
+    } else if (extra[4] || extra[5]) {
         return -EINVAL;
     }
     return clone_with(params, (uint32_t)(a[CA_FLAGS] | a[CA_EXIT_SIGNAL]),
                       a[CA_STACK] ? (uintptr_t)(a[CA_STACK] + a[CA_STACK_SIZE]) : 0,
                       (uintptr_t)a[CA_PARENT_TID], (unsigned long)a[CA_TLS],
-                      (uintptr_t)a[CA_CHILD_TID], (uintptr_t)a[CA_PIDFD],
-                      (a[CA_FLAGS] & CLONE_CLEAR_SIGHAND) != 0);
+                      (uintptr_t)a[CA_CHILD_TID], (uintptr_t)a[CA_PIDFD], &options);
 }
 
 /* The options of waitpid, wait4 and waitid. */

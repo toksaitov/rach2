@@ -5,6 +5,7 @@
  */
 
 #include "component.h"
+#include "fs/cgroup2/cgroup2.h"
 #include "mm/pressure.h"
 #include "proc/ns.h"
 
@@ -14,6 +15,7 @@ void components_start(void)
     mem_start();
     cgroup_start();
     controllers_start();
+    cgroup2_mount_boot();
     fuse_start();
     virtiofs_start();
     overlay_start();

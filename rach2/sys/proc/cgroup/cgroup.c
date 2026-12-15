@@ -3,6 +3,9 @@
 #include "tree.h"
 
 #include "../../component.h"
+#include "../../fs/cgroup2/cgroup2.h"
+#include "../../fs/procfs.h"
+#include "../../fs/synthfs.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
@@ -62,6 +65,7 @@ static void state_drop(struct cgroup *group, unsigned int index)
         controller->offline(group, group->states[index]);
     }
     kfree(group->states[index]);
+    group->states[index] = NULL;
 }
 
 void cgroup_put(struct cgroup *group)
@@ -69,7 +73,11 @@ void cgroup_put(struct cgroup *group)
     while (group != &root && --group->refs == 0) {
         struct cgroup *parent = group->parent;
         unsigned int i;
+        struct cgroup *ancestor;
 
+        for (ancestor = parent; ancestor; ancestor = ancestor->parent) {
+            ancestor->dying--;
+        }
         for (i = controller_count; i != 0; i--) {
             state_drop(group, i - 1);
         }
@@ -124,9 +132,14 @@ void cgroup_register_namespace(struct cgroup *(*root_of)(const struct process *t
     namespace_root = root_of;
 }
 
+struct cgroup *cgroup_private_root(const struct process *thread)
+{
+    return namespace_root ? namespace_root(thread) : NULL;
+}
+
 struct cgroup *cgroup_ns_root(const struct process *thread)
 {
-    struct cgroup *group = namespace_root ? namespace_root(thread) : NULL;
+    struct cgroup *group = cgroup_private_root(thread);
 
     return group ? group : &root;
 }
@@ -238,7 +251,7 @@ int cgroup_register(const struct cgroup_controller *controller)
     unsigned int i;
     int rc;
 
-    if (controller_count == CGROUP_CONTROLLERS) {
+    if (controller_count == CGROUP_CONTROLLERS || controller->file_count > 4096u) {
         return -ENOSPC;
     }
     for (i = 0; i < controller_count; i++) {
@@ -290,12 +303,15 @@ int cgroup_create(struct cgroup *parent, const char *name, struct cgroup **out)
     group->next = parent->children;
     parent->children = group;
     *out = group;
+    for (; parent; parent = parent->parent) {
+        parent->descendants++;
+    }
     return 0;
 }
 
 int cgroup_remove(struct cgroup *group)
 {
-    struct cgroup **link;
+    struct cgroup **link, *parent;
 
     if (!group->parent || group->threads || group->children) {
         return -EBUSY;
@@ -309,6 +325,10 @@ int cgroup_remove(struct cgroup *group)
     }
     *link = group->next;
     group->removed = 1;
+    for (parent = group->parent; parent; parent = parent->parent) {
+        parent->descendants--;
+        parent->dying++;
+    }
     cgroup_put(group);
     return 0;
 }
@@ -450,6 +470,16 @@ int cgroup_move(struct cgroup *to, struct process *thread)
     return 0;
 }
 
+int cgroup_fork_into(struct process *child, struct cgroup *dst)
+{
+    if (dst->parent && dst->subtree) {
+        return -EBUSY;
+    }
+    cgroup_get(dst);
+    membership_set(child, dst);
+    return 0;
+}
+
 /** Undo admission of the first n controllers in reverse order. */
 static void cancel_fork(struct cgroup *group, struct process *child, unsigned int n)
 {
@@ -584,12 +614,49 @@ static const struct proc_hooks hooks = {
     "cgroup",   group_can_fork, group_cancel_fork, group_fork,         NULL,
     group_exit, group_release,  group_charge_time, group_charge_memory};
 
+/** Write the group's path from the reader's cgroup namespace. */
+static int show_cgroup(struct procfs_text *t, int pid)
+{
+    struct process *p = get_process((uint32_t)pid);
+    char *path;
+    int rc;
+
+    if (!p) {
+        return -ESRCH;
+    }
+    if (p->pid == p->tgid) {
+        struct process *thread;
+
+        for (thread = p->tg->threads; thread; thread = thread->group_link.next) {
+            if (cgroup_live(thread)) {
+                p = thread;
+                break;
+            }
+        }
+    }
+    path = kmalloc(4096);
+    if (!path) {
+        return -ENOMEM;
+    }
+    rc = cgroup_path(cgroup_member(p), cgroup_ns_root(current_proc), path, 4096);
+    if (!rc) {
+        procfs_put_str(t, "0::");
+        procfs_put_str(t, path);
+        procfs_put_char(t, '\n');
+    }
+    kfree(path);
+    return rc;
+}
+
+static const struct proc_file_def membership_file = {"cgroup", show_cgroup};
+
 /** Start the single hierarchy before any controller registers. */
 void cgroup_start(void)
 {
     root.css.group = &root;
     root.ino = 1;
-    if (proc_hooks_register(&hooks)) {
-        k_panic("cgroup: cannot register process hooks");
+    if (proc_hooks_register(&hooks) || proc_file_register(&membership_file)) {
+        k_panic("cgroup: cannot register process interfaces");
     }
+    cgroup2_start();
 }
