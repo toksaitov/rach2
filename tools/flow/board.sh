@@ -800,11 +800,17 @@ take()
     had=$(gh issue view "$1" --repo "$REPO" --json assignees \
         --jq 'if any(.assignees[]; .login == "'"$me"'") then "yes" else "no" end') ||
         refuse "$1" "cannot read its assignees"
-    assign "$1" "$me" || refuse "$1" "cannot assign it to $me"
+    # A call whose answer is lost may have been carried out all the same, so a
+    # take that fails on one undoes it too.
     [ "$had" = yes ] || added=yes
+    assign "$1" "$me" || refuse "$1" "cannot assign it to $me"
     who=$(first "$1") || refuse "$1" "cannot read who was assigned first"
     [ "$who" = "$me" ] || refuse "$1" "taken by $who first"
-    set_status "$1" "In progress" || refuse "$1" "cannot set it In progress"
+    set_status "$1" "In progress" || {
+        [ "$added" != yes ] || set_status "$1" Ready ||
+            echo "board: #$1: cannot set it back to Ready; set it by hand" >&2
+        refuse "$1" "cannot set it In progress"
+    }
     state=$(gh issue view "$1" --repo "$REPO" --json state --jq .state) || state=
     if [ "$state" = CLOSED ]; then
         set_status "$1" Done || echo "board: #$1: closed, but cannot set it Done" >&2
