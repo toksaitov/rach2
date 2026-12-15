@@ -6,6 +6,7 @@
  * host-deps: rach2/sys/proc/pelt.c rach2/sys/proc/balance.c
  * host-deps: rach2/sys/proc/autogroup.c tests/host/compat/kheap_host.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
+ * host-deps: rach2/sys/proc/proc_hooks.c
  *
  * The clock, interrupt mask and CPU switch are substituted. An optional
  * argument emits one record for the USB suite's own AWK checker.

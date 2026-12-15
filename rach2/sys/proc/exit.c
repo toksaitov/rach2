@@ -4,6 +4,7 @@
 #include "ptrace.h"
 #include "sched.h"
 #include "autogroup.h"
+#include "proc_hooks.h"
 #include "smp.h"
 #include "tgroup.h"
 #include "../fs/vfs.h"
@@ -55,7 +56,9 @@
  * status, the group's when exit_group or a fatal signal ended it and the
  * leader's own otherwise. Each thread leaves its session's scheduling group
  * for the root group, the last letting the group go (`autogroup_exit`), as
- * Linux's do_exit calls sched_autogroup_exit_task. Each thread wakes the
+ * Linux's do_exit calls sched_autogroup_exit_task, then tells the parts
+ * that follow processes in groups (`proc_hook_exit`), as it calls
+ * cgroup_exit. Each thread wakes the
  * pidfds of its own id, and
  * the last those of the leader's, which are the process's too
  * (`pidfd_exit`), as Linux's exit_notify and do_notify_parent call
@@ -90,6 +93,7 @@ int proc_exit_cleanup(int32_t status)
     self->exit_code = tg->exiting ? tg->exit_code : status;
     tg->live--;
     autogroup_exit(self);
+    proc_hook_exit(self);
     if (tg->live == 0) {
         ptimer_delete_all(tg);
         sysv_exit(tg);

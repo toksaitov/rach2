@@ -5,6 +5,7 @@
  *
  * host-deps: rach2/sys/lib/rbtree.c rach2/sys/tick.c rach2/sys/lib/kstring.c
  * host-deps: rach2/sys/lib/kctypes.c
+ * host-deps: rach2/sys/proc/proc_hooks.c
  *
  * The rows drive the class's hooks as the scheduler would: a pick, then the
  * put of the current thread and the set of the pick when they differ, a tick

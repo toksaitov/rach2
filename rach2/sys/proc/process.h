@@ -131,6 +131,7 @@ struct vfs_stamp;
 struct mm;
 struct tgroup;
 struct fd_gone_hold;
+struct css_set;
 
 /* A record on a wait queue: one is in every process record, for the one
  * queue a process sleeps on, `poll` supplies one per watched object from an
@@ -726,6 +727,10 @@ struct process {
      * root group. Both change under `sched_lock`. */
     struct sched_entity se;
     struct task_group *sched_task_group;
+    /* The set of cgroups the thread is in, which proc/cgroup/ keeps through
+     * its hooks (proc_hooks.h); NULL until that part sets it, as in a
+     * record a fork has just built. */
+    struct css_set *cgroups;
     /* Set once this thread has been through the stop in effect in its
      * process, which a tracer may then have resumed it from; cleared when
      * the process continues. */
@@ -1173,8 +1178,10 @@ uintptr_t kstack_alloc(void);
 void kstack_free(uintptr_t top);
 
 /** Take a record off the list and the indexes, under the list lock, and
- * give back its exec workspace and path pages, dropping its references to
- * its directories, its seccomp filters and its namespaces, and freeing its
+ * give back its exec workspace and path pages, telling the parts that
+ * follow processes in groups (`proc_hook_release`, proc_hooks.h), dropping
+ * its references to its directories, its seccomp filters and its
+ * namespaces, and freeing its
  * descriptor table when this was the table's last reference and its
  * descriptors were released; then drop the list's reference to the record
  * (`proc_ref_put`), whose last one frees the record, its floating-point area

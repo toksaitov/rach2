@@ -23,6 +23,7 @@
 #include "../tty/tty.h"
 #include "../io/timerfd.h"
 #include "pidfd.h"
+#include "proc_hooks.h"
 
 process_t *proc_list;
 process_t *proc_idle;
@@ -1245,6 +1246,7 @@ void free_process(process_t *proc)
     }
     user_put(proc->user_count);
     sched_forget(proc);
+    proc_hook_release(proc);
     flags = tasklist_write_lock();
     pid_records--;
     if (proc->prev) {
