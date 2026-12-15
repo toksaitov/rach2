@@ -7,6 +7,8 @@
 
 #include "../fs/bcache.h"
 #include "../klog.h"
+#include "../lib/kerrno.h"
+#include "../proc/ns.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
 #include "../proc/smp.h"
@@ -128,7 +130,7 @@ int mem_may_take(int user_page)
 {
     (void)user_page;
     if (in_interrupt() || !current_proc || proc_privileged(current_proc) ||
-        current_proc->reclaiming) {
+        current_proc->reclaiming || (current_proc->mm && current_proc->mm->oom_victim)) {
         return 1;
     }
     return frame_free_count() > mem_reserve_frames();
@@ -213,27 +215,78 @@ void mem_balance(void)
     mem_reclaim();
 }
 
+/** Whether `p` is process 1 or a kernel thread. */
+static int oom_system_task(const process_t *p)
+{
+    return p->tgid == 1 || proc_is_kthread(p);
+}
+
 /** Whether `p` or a process sharing its space must be spared. */
 static int oom_protected(const process_t *p)
 {
-    return p->tgid == 1 || proc_is_kthread(p) || p->tg->oom_score_adj == OOM_SCORE_ADJ_MIN;
+    return oom_system_task(p) || p->tg->oom_score_adj == OOM_SCORE_ADJ_MIN;
 }
 
-/** The thread with a live address space for `p`'s process, or NULL. The
+/** The thread with an address space for `p`'s process, or NULL. The
  * leader can have exited while other threads still use the space. */
 static const process_t *oom_thread(const process_t *p)
+{
+    const process_t *t;
+
+    if (p->mm) {
+        return p;
+    }
+    for (t = p->tg->threads; t; t = t->group_link.next) {
+        if (t->mm) {
+            return t;
+        }
+    }
+    return NULL;
+}
+
+/** The thread to score for `p`, or NULL when the process is ineligible. */
+static const process_t *oom_candidate(const process_t *p)
 {
     const process_t *t;
 
     if (oom_protected(p)) {
         return NULL;
     }
-    for (t = p->tg->threads; t; t = t->group_link.next) {
-        if (t->mm && t->mm->dir && !t->mm->reaped && !t->vfork_waiting) {
-            return t;
+    t = oom_thread(p);
+    return t && t->mm->dir && !t->mm->reaped && !t->vfork_waiting ? t : NULL;
+}
+
+/** Set the adjustment of `tg` and, for a privileged writer, its floor. */
+static void oom_set_adjustment(struct tgroup *tg, int value, int privileged)
+{
+    tg->oom_score_adj = value;
+    if (privileged) {
+        tg->oom_score_adj_min = value;
+    }
+}
+
+int mem_oom_adjust(struct process *p, int value)
+{
+    int privileged = ns_capable(current_proc, NULL, CAP_SYS_RESOURCE);
+    const process_t *t, *q;
+
+    if (value < OOM_SCORE_ADJ_MIN || value > OOM_SCORE_ADJ_MAX) {
+        return -EINVAL;
+    }
+    if (value < p->tg->oom_score_adj_min && !privileged) {
+        return -EACCES;
+    }
+    oom_set_adjustment(p->tg, value, privileged);
+    t = oom_thread(p);
+    if (!t || p->vfork_waiting || t->mm->users == 1) {
+        return 0;
+    }
+    for (q = proc_list; q; q = q->next) {
+        if (q->mm == t->mm && q->tg != p->tg && !oom_system_task(q) && !q->vfork_waiting) {
+            oom_set_adjustment(q->tg, value, privileged);
         }
     }
-    return NULL;
+    return 0;
 }
 
 /** Linux 6.12's badness in pages. There are no swap entries. */
@@ -247,7 +300,7 @@ static int64_t oom_badness(const process_t *p, size_t total)
 
 unsigned long mem_oom_score(const struct process *p)
 {
-    const process_t *t = oom_thread(p);
+    const process_t *t = oom_candidate(p);
     size_t total = frame_total_count();
     int64_t points, scaled;
 
@@ -265,6 +318,9 @@ static int oom_may_kill_space(const struct mm *mm)
 {
     const process_t *p;
 
+    if (mm->users == 1) {
+        return 1;
+    }
     for (p = proc_list; p; p = p->next) {
         if (p->mm == mm && oom_protected(p)) {
             return 0;
@@ -317,7 +373,7 @@ static void oom_select(void)
         }
     }
     for (p = proc_list; p; p = p->next) {
-        const process_t *t = signal_process_target(p) ? oom_thread(p) : NULL;
+        const process_t *t = signal_process_target(p) ? oom_candidate(p) : NULL;
         int64_t score;
 
         if (!t || t->mm->oom_victim || p->tg->exiting) {
@@ -336,6 +392,9 @@ static void oom_select(void)
 
 void mem_oom_fault(void)
 {
+    if (current_proc->tg->exiting || current_proc->mm->oom_victim) {
+        return;
+    }
     if (paging_frames_exhausted()) {
         mem_reclaim();
         if (paging_frames_exhausted()) {

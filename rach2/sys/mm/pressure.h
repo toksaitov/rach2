@@ -48,6 +48,11 @@ void mem_pressure_counts(struct mem_pressure_counts *counts);
 /** The Linux 6.12 /proc/PID/oom_score of `p`. The big lock is held. */
 unsigned long mem_oom_score(const struct process *p);
 
+/** Set `p`'s OOM adjustment and that of other processes sharing its space.
+ * The big lock is held. Returns 0, -EINVAL for a value outside the range,
+ * or -EACCES below the privileged floor without CAP_SYS_RESOURCE. */
+int mem_oom_adjust(struct process *p, int value);
+
 /** Handle a refused user fault, with the big lock held and no other lock.
  * The instruction can retry after reclaim or while a victim exits. */
 void mem_oom_fault(void);
@@ -64,9 +69,10 @@ size_t mem_reserve_frames(void);
 /**
  * Whether a frame may be taken now: 1 unless the free count is at or below
  * the reserve and the caller acts for a process without privilege that is
- * not reclaiming. An interrupt handler and the kernel outside any process
- * may always take one. `user_page` says the frame is for a user page rather
- * than a kernel object; both are refused alike.
+ * neither reclaiming nor exiting as an OOM victim. An interrupt handler
+ * and the kernel outside any process may always take one. `user_page` says
+ * the frame is for a user page rather than a kernel object, both refused
+ * alike.
  */
 int mem_may_take(int user_page);
 
