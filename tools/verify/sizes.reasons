@@ -736,6 +736,8 @@ tests/system/checkers/pcapcheck.c:cmd_netconsole lines 158 an inspector's check,
 tests/system/checkers/pcapcheck.c:cmd_rawwire complexity 26 an inspector's check, one walk over the format it reads
 
 
+tests/system/rdp/tcp/rdp-probe.c:on_verify params 8 the parameters are those of FreeRDP's VerifyCertificateEx callback
+
 tests/system/runner/ptydrive.c:main complexity 47 a parser over an external format, one check per field in the format's order
 tests/system/runner/ptydrive.c:main lines 160 a parser over an external format, one check per field in the format's order
 
