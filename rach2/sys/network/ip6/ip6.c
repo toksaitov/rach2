@@ -20,6 +20,7 @@
 #include "../ethernet/ethernet.h"
 #include "../driver/netdev.h"
 #include "../socket/raw.h"
+#include "../../proc/percpu.h"
 
 struct net_mib6 net_mib6;
 
@@ -431,8 +432,10 @@ void ip6_tick(void)
     nd6_tick();
 }
 
-/* The datagram being sent. */
-static uint8_t ip6_tx_buf[IP6_MTU];
+/* The datagram being sent, a buffer for each processor, so that two sends
+ * need not share one. */
+static uint8_t ip6_tx_bufs[NR_CPUS][IP6_MTU];
+#define ip6_tx_buf (ip6_tx_bufs[arch_cpu_id()])
 
 /* The hop-by-hop options header that carries a router alert for MLD
  * (RFC 2711): next header, length 0, the alert of value 0, and two bytes of

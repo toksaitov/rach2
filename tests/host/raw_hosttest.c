@@ -37,9 +37,14 @@ static int failures;
         }                                                 \
     } while (0)
 
-/* The namespace of the datagram being delivered: always the first, the
- * model's only one. */
-const struct netns *ip_ns;
+/** The send context of the model's one processor (ip.h): the first
+ * namespace, the model's only one, and no mark. */
+struct ip_tx_context *ip_tx_here(void)
+{
+    static struct ip_tx_context here;
+
+    return &here;
+}
 
 /** The wall clock `sock_dgq_put` stamps a datagram with: the epoch, since
  * no test here reads a timestamp. */

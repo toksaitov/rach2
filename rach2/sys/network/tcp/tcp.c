@@ -918,8 +918,9 @@ static uint8_t tcp_sack_option(const struct tcb *tcb, uint8_t *opt)
 
 /**
  * Send the segment of `seg_len` bytes in `tcp_tx_buf` from `local_ip` to
- * `remote_ip` in the network namespace `ns`, by the card of index `ifindex`
- * or, for 0, the card the route chooses, counting it in `net_mib` when
+ * `remote_ip` in the network namespace `ns` with the mark `mark` (`ip_mark`),
+ * by the card of index `ifindex` or, for 0, the card the route chooses,
+ * counting it in `net_mib` when
  * IP takes it, and a reset among the resets. Returns what `ip_tx_opts`
  * returned, or -ENETUNREACH, counted in OutNoRoutes, when the machine no
  * longer has `local_ip`.
@@ -930,10 +931,11 @@ static uint8_t tcp_sack_option(const struct tcb *tcb, uint8_t *opt)
  * is never reached, since it would put the machine's current source in
  * place of the one the checksum covers.
  */
-static int tcp_ip_tx(const struct netns *ns, net_addr_t local_ip, net_addr_t remote_ip, int ifindex,
-                     uint16_t seg_len)
+static int tcp_ip_tx(const struct netns *ns, uint32_t mark, net_addr_t local_ip,
+                     net_addr_t remote_ip, int ifindex, uint16_t seg_len)
 {
     const struct netns *was = ip_ns;
+    uint32_t was_mark = ip_mark;
     int rc;
 
     if (!net_addr_local(local_ip)) {
@@ -945,6 +947,7 @@ static int tcp_ip_tx(const struct netns *ns, net_addr_t local_ip, net_addr_t rem
         return -ENETUNREACH;
     }
     ip_ns = ns;
+    ip_mark = mark;
     if (remote_ip.family == AF_INET6) {
         rc = ip6_tx(local_ip.v6, remote_ip.v6, ifindex ? ifindex : (int)remote_ip.scope, IP6_NH_TCP,
                     tcp_tx_buf, seg_len, IP6_HOP_LIMIT_DEFAULT);
@@ -953,6 +956,7 @@ static int tcp_ip_tx(const struct netns *ns, net_addr_t local_ip, net_addr_t rem
                         IP_TTL_DEFAULT, IP_PMTUDISC_WANT, ifindex);
     }
     ip_ns = was;
+    ip_mark = was_mark;
 
     if (rc == 0) {
         net_mib.tcp_out_segs++;
@@ -976,7 +980,7 @@ static int tcp_ip_tx(const struct netns *ns, net_addr_t local_ip, net_addr_t rem
  */
 static int tcp_tcb_tx(struct tcb *tcb, uint16_t seg_len)
 {
-    int rc = tcp_ip_tx(tcb->ns, tcb->local_ip, tcb->remote_ip, tcb->ifindex, seg_len);
+    int rc = tcp_ip_tx(tcb->ns, tcb->mark, tcb->local_ip, tcb->remote_ip, tcb->ifindex, seg_len);
 
     if (rc == -ENETUNREACH || rc == -EHOSTUNREACH) {
         tcb->soft_error = (uint32_t)-rc;
@@ -1987,7 +1991,7 @@ static void tcp_send_rst_unmatched(int ifindex, net_addr_t local_ip, net_addr_t 
     write16be(tcp_tx_buf + 16, 0);
     write16be(tcp_tx_buf + 18, 0);
     write16be(tcp_tx_buf + 16, tcp_checksum(local_ip, remote_ip, tcp_tx_buf, TCP_HDR_SIZE));
-    tcp_ip_tx(ip_ns, local_ip, remote_ip, ifindex, TCP_HDR_SIZE);
+    tcp_ip_tx(ip_ns, ip_mark, local_ip, remote_ip, ifindex, TCP_HDR_SIZE);
 }
 
 void tcp_ns_gone(const struct netns *ns, const struct netns *to)
@@ -2790,6 +2794,7 @@ int tcp_listen(struct socket *sock, uint16_t port)
 
     tcb->family = sock->family;
     tcb->ns = sock->ns;
+    tcb->mark = sock->mark;
     tcb->local_ip = sock->local_ip;
     tcb->ifindex = sock->bound_device;
     tcb_take_port(tcb, port, TCP_PORT_FIXED);
@@ -2875,6 +2880,7 @@ int tcp_connect(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port)
 
     tcb->family = sock->family;
     tcb->ns = sock->ns;
+    tcb->mark = sock->mark;
     tcb->local_ip = from;
     tcb->port_auto = sock->local_port == 0;
     tcb_take_port(tcb, local, tcb->port_auto ? TCP_PORT_AUTO : TCP_PORT_FIXED);
@@ -5058,6 +5064,7 @@ static void tcp_rx_addr(net_addr_t src_ip, net_addr_t dst_ip, const uint8_t *dat
 
         conn_tcb->family = tcb->family;
         conn_tcb->ns = tcb->ns;
+        conn_tcb->mark = tcb->mark;
         conn_tcb->passive = 1;
         conn_tcb->listener = tcb;
         conn_tcb->ifindex = tcb->ifindex;
@@ -5079,6 +5086,7 @@ static void tcp_rx_addr(net_addr_t src_ip, net_addr_t dst_ip, const uint8_t *dat
         conn_tcb->inode = conn_sock->inode;
 
         conn_sock->ns = tcb->ns;
+        conn_sock->mark = tcb->mark;
         conn_sock->family = tcb->sock ? tcb->sock->family : dst_ip.family;
         conn_sock->v6only = tcb->sock ? tcb->sock->v6only : 0;
         conn_sock->local_ip = dst_ip;

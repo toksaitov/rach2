@@ -246,6 +246,10 @@ struct tcb {
     /* The network namespace of its socket, NULL for the first: it sends in
      * that namespace and takes segments only from it (`ip_ns`). */
     const struct netns *ns;
+    /* Its socket's mark when it connected or listened, or its listener's
+     * when it was accepted, which each segment it sends carries
+     * (`ip_mark`). */
+    uint32_t mark;
     net_addr_t local_ip;
     uint16_t local_port;
     net_addr_t remote_ip;

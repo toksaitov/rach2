@@ -2,6 +2,7 @@
 #define _NETDEV_H_
 
 #include "../../lib/kint.h"
+#include "netdev_max.h"
 
 /*
  * netdev.h: the interface between the network stack and its card drivers,
@@ -17,10 +18,8 @@
  * tick calls through `netdev_poll`.
  */
 
-/* How many cards this kernel drives at once. Each card that comes up is an
- * interface, named `eth0` upward in the order the probe finds them and
- * numbered from 1, since Linux reserves index 0 for "any". */
-#define NETDEV_MAX 4
+/* NETDEV_MAX, the cards driven at once, and NETDEV_SLOTS, the interfaces
+ * with `lo`, are in netdev_max.h, which /proc's tables share. */
 
 /* The first card's interface name and index. */
 #define NETDEV_IFNAME  "eth0"

@@ -175,8 +175,10 @@ void ip_deliver(const uint8_t *data, uint16_t total_len, int to_broadcast)
 /* The identification field of the next datagram sent. */
 static uint16_t ip_id_counter = 0;
 
-/* The datagram, or the fragment, being sent: one frame's payload. */
-static uint8_t ip_tx_buf[ETH_MTU];
+/* The datagram, or the fragment, being sent: one frame's payload, a buffer
+ * for each processor, so that two sends need not share one. */
+static uint8_t ip_tx_bufs[NR_CPUS][ETH_MTU];
+#define ip_tx_buf (ip_tx_bufs[arch_cpu_id()])
 
 /* The fragment being sent of a held datagram whose hop's address came. */
 static uint8_t ip_hold_frag_buf[ETH_MTU];
@@ -347,7 +349,13 @@ static struct {
     uint32_t squeezed;
 } loop_softnet[NR_CPUS];
 
-const struct netns *ip_ns;
+/* Each processor's namespace and mark (ip.h). */
+static struct ip_tx_context ip_tx_contexts[NR_CPUS];
+
+struct ip_tx_context *ip_tx_here(void)
+{
+    return &ip_tx_contexts[arch_cpu_id()];
+}
 
 /* Whether a drop has been logged. Only the first is: a line for each would
  * wrap the kernel log and lose the boot record with it. */

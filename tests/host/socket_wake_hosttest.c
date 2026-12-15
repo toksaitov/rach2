@@ -61,9 +61,14 @@ void ip_loop_ns_gone(const struct netns *ns)
     (void)ns;
 }
 
-/* The namespace of the datagram being delivered: always the first, the
- * model's only one. */
-const struct netns *ip_ns;
+/** The send context of the model's one processor (ip.h): the first
+ * namespace, the model's only one, and no mark. */
+struct ip_tx_context *ip_tx_here(void)
+{
+    static struct ip_tx_context here;
+
+    return &here;
+}
 
 static wait_queue_t *woken;  /* the queue wq_wake last named; NULL before */
 static uint32_t woken_kinds; /* the WQ_ kinds of every wake, or-ed together */

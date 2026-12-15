@@ -2,6 +2,7 @@
 #define _SYNTHFS_H_
 
 #include "../lib/kint.h"
+#include "../network/driver/netdev_max.h"
 
 /*
  * synthfs: the classifier of the paths of the three synthetic namespaces,
@@ -449,10 +450,10 @@ int synth_sys_count(void);
  * all interfaces, of the default for a new one, and of each interface the
  * caller sees, `lo`, the cards' and the radios', one directory for each of
  * the SYNTH_IPV6_IFACES slots an interface holds while it is there
- * (`netdev_slot`, NETDEV_MAX + 1 of them); and the files of each, in this
+ * (`netdev_slot`, NETDEV_SLOTS of them); and the files of each, in this
  * order, which procfs reads and writes through nd6.h. */
 #define SYNTH_SYS_IPV6_CONF              43
-#define SYNTH_IPV6_IFACES                5
+#define SYNTH_IPV6_IFACES                NETDEV_SLOTS
 #define SYNTH_IPV6_DIRS                  (2 + SYNTH_IPV6_IFACES)
 #define SYNTH_IPV6_ACCEPT_RA             0
 #define SYNTH_IPV6_AUTOCONF              1
