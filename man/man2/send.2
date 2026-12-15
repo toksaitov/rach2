@@ -1,4 +1,4 @@
-.Dd November 1, 2026
+.Dd December 16, 2026
 .Dt SEND 2
 .Os
 .Sh NAME
@@ -48,16 +48,52 @@ subcall 16 or the direct call, number 370, sends the buffers of
 in order, to
 .Fa msg_name
 when it is set: a stream sends them one after another and stops at the
-first that goes short; a UDP socket gathers up to eight into one
+first that goes short; a UDP or netlink socket gathers them into one
 datagram; a raw or packet socket takes one buffer, and more fail with
 .Er EOPNOTSUPP .
-Control messages of an IPv4 socket are ignored.
-On an AF_INET6 UDP or raw socket the control messages of level
-.Dv IPPROTO_IPV6
+A message of more than 1024 buffers fails with
+.Er EMSGSIZE ,
+as on Linux.
+.Pp
+On a UDP, ICMP or raw socket of either family the control messages
 apply to that datagram alone, before the socket's options
-.Pq Xr setsockopt 2 :
-.Dv IPV6_PKTINFO ,
+.Pq Xr setsockopt 2 .
+At level
+.Dv SOL_SOCKET ,
+.Dv SO_MARK
+gives a 32-bit mark, which needs the privilege the option needs;
+.Dv SCM_RIGHTS
+and
+.Dv SCM_CREDENTIALS
+are passed over, as on Linux, and another type fails with
+.Er EINVAL .
+At level
+.Dv IPPROTO_IP
+on an AF_INET socket,
+.Dv IP_PKTINFO ,
 a
+.Vt struct in_pktinfo ,
+gives in
+.Va ipi_ifindex ,
+when not 0, the interface to leave by, which must exist, and in
+.Va ipi_spec_dst ,
+when not 0, the source, which must be an address of this machine; a
+socket bound to the wildcard address so answers from the address that
+.Dv IP_PKTINFO
+reported a datagram came to
+.Pq Xr recv 2 .
+.Dv IP_TTL
+gives an integer from 1 through 255, and
+.Dv IP_TOS
+an integer or a byte from 0 through 255.
+Each must have its exact size, and another type at that level fails
+with
+.Er EINVAL .
+At level
+.Dv IPPROTO_IPV6
+on an AF_INET6 socket,
+.Dv IPV6_PKTINFO
+gives a
 .Vt struct in6_pktinfo
 of the source, which must be an address of this machine, or :: for the
 usual one, and the index of the interface to leave by, or 0, which must
@@ -65,11 +101,18 @@ agree with the destination's scope id and gives a link-scoped destination
 with none its interface;
 .Dv IPV6_HOPLIMIT
 and
-.Dv IPV6_TCLASS ,
-integers from \-1 through 255, \-1 for the socket's.
+.Dv IPV6_TCLASS
+give integers from \-1 through 255, \-1 for the socket's.
 Another type at that level fails with
+.Er EINVAL .
+At level
+.Dv SOL_UDP
+on a UDP socket every type fails with
 .Er EINVAL ,
-and messages of other levels are ignored.
+.Dv UDP_SEGMENT
+among them, since no send here is cut into datagrams.
+Messages of other levels are passed over, and so are those of a stream,
+a packet or a netlink socket.
 A raw socket of
 .Dv IPPROTO_RAW
 sends the header it was given whatever they say.
@@ -119,9 +162,22 @@ When the buffer is full, a nonzero send waits for space unless
 is set in
 .Fa flags
 or the descriptor has
-.Dv O_NONBLOCK .
+.Dv O_NONBLOCK ,
+for at most the socket's
+.Dv SO_SNDTIMEO
+when it has one, after which the send returns the bytes it queued, or
+fails with
+.Er EAGAIN
+when it queued none.
 Other flag bits are ignored.
 A signal can interrupt the wait.
+When the bytes leave is
+.Xr tcp 7 Ns 's
+to decide: a short segment waits under Nagle's algorithm unless
+.Dv TCP_NODELAY
+is set, and under
+.Dv TCP_CORK
+while it is set.
 The payload buffer is checked again when the wait ends, since another
 thread may have unmapped it meanwhile; a buffer that can no longer be
 read fails the send with
@@ -226,7 +282,11 @@ Flags do not affect raw or packet sends.
 A raw ICMP send requires an explicit IPv4 destination.
 The caller supplies the ICMP message, including its checksum; the
 kernel adds the IPv4 header and uses the socket's
-.Dv IP_TTL .
+.Dv IP_TTL ,
+.Dv IP_TOS
+and
+.Dv SO_MARK ,
+or those the control messages give.
 The ICMP message may contain at most 65515 bytes, leaving room for the
 20-byte IPv4 header; one past the route's MTU leaves in fragments under the
 socket's
@@ -336,7 +396,10 @@ The interface a raw ICMPv6 datagram leaves by has no IPv6 address to
 send from.
 .It Bq Er EAGAIN
 A nonblocking stream send found no buffer space or a handshake still under
-way, or an ephemeral UDP port could not be assigned.
+way, a stream send's
+.Dv SO_SNDTIMEO
+ran out before it queued a byte, or an ephemeral UDP port could not be
+assigned.
 .It Bq Er EBADF
 .Fa fd
 is not an open descriptor.
@@ -363,12 +426,21 @@ its effective protocol is none of IPv4, ARP and IPv6; a raw ICMPv6
 address is shorter than 24 bytes, or its message shorter than four; a
 link-local IPv6 destination names no interface on a machine with more
 than one card; a UDP socket bound to an address in 127/8 sends to an
-address that is not the machine's; or an IPv6 control message is
-malformed, of another type, out of range, gives a source that is not
-this machine's, or an interface that disagrees with the destination's
-scope id.
+address that is not the machine's; a control message's length is
+shorter than its header or runs past the buffer; a
+.Dv SOL_SOCKET
+control message is of a type other than
+.Dv SO_MARK ,
+.Dv SCM_RIGHTS
+and
+.Dv SCM_CREDENTIALS ,
+or a mark is not 4 bytes; an IPv4 or IPv6 control message is of another
+size or type, out of range, gives a source that is not this machine's,
+or an interface that disagrees with the destination's scope id; or a UDP
+socket's control message is of level
+.Dv SOL_UDP .
 .It Bq Er EMSGSIZE
-A UDP payload exceeds 65507 bytes over IPv4 or 65527 over IPv6, a raw ICMP
+A message has more than 1024 buffers, a UDP payload exceeds 65507 bytes over IPv4 or 65527 over IPv6, a raw ICMP
 message exceeds 65515 bytes, an IPv4 datagram past its route's MTU is sent
 under
 .Dv IP_PMTUDISC_DO
@@ -389,18 +461,29 @@ caller can tell: the call returns its length, as on Linux without
 .Dv IP_RECVERR ,
 which this kernel does not have.
 .It Bq Er ENODEV
-A packet destination, or the
+A packet destination, the
+.Dv IP_PKTINFO
+control message of an IPv4 send, or the
 .Dv IPV6_PKTINFO
 control message or the scope id of an IPv6 send, specifies an unregistered
 interface index, or any index from an IPv6 socket of a network namespace
 other than the first
 .Pq Xr unshare 2 .
+.It Bq Er ENOMEM
+The kernel has no memory for the vector or the gathered datagram.
 .It Bq Er ENOTSOCK
 .Fa fd
 does not refer to a socket.
 .It Bq Er EOPNOTSUPP
-The socket is ioctl-only, or a raw ICMP send requested a broadcast
-destination.
+The socket is ioctl-only, a raw ICMP send requested a broadcast
+destination, or a raw or packet socket was given more than one buffer.
+.It Bq Er EPERM
+A
+.Dv SO_MARK
+control message came from a caller without
+.Dv CAP_NET_RAW
+or
+.Dv CAP_NET_ADMIN .
 .It Bq Er EPIPE
 A stream is past its handshake, not in a sending state, and has no pending
 TCP error, or
@@ -416,4 +499,5 @@ A pending TCP error reports that the connection timed out.
 .Xr setsockopt 2 ,
 .Xr shutdown 2 ,
 .Xr socket 2 ,
-.Xr socketcall 2
+.Xr socketcall 2 ,
+.Xr tcp 7
