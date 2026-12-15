@@ -1,0 +1,180 @@
+diff --git a/include/freerdp/peer.h b/include/freerdp/peer.h
+--- a/include/freerdp/peer.h
++++ b/include/freerdp/peer.h
+@@ -217,6 +217,11 @@ extern "C"
+ 		 * and supplementary creds (NTLM).
+ 		 */
+ 		WINPR_ATTR_NODISCARD ALIGN64 psPeerRemoteCredentials RemoteCredentials;
++		/**
++		 * @brief SspiNtlmSessionKeyCallback Checks an NTLMv2 response outside the
++		 * process, which then never holds the user's NTLMv2 hash: Rach2's change.
++		 */
++		WINPR_ATTR_NODISCARD ALIGN64 psSspiNtlmSessionKeyCallback SspiNtlmSessionKeyCallback;
+ 	};
+ 
+ 	FREERDP_API void freerdp_peer_context_free(freerdp_peer* client);
+diff --git a/libfreerdp/core/credssp_auth.c b/libfreerdp/core/credssp_auth.c
+--- a/libfreerdp/core/credssp_auth.c
++++ b/libfreerdp/core/credssp_auth.c
+@@ -410,7 +410,7 @@ BOOL credssp_auth_setup_server(rdpCredsspAuth* auth)
+ 	WINPR_ASSERT(auth->state == AUTH_STATE_INITIAL);
+ 
+ 	if (auth->ntlmSettingsV2->samFile || auth->ntlmSettingsV2->hashCallback ||
+-	    auth->kerberosSettingsV2->keytab)
++	    auth->ntlmSettingsV2->sessionKeyCallback || auth->kerberosSettingsV2->keytab)
+ 	{
+ 		credssp_auth_setup_auth_data(auth, &auth->identity, &winprAuthData);
+ 		pAuthData = &winprAuthData;
+@@ -1092,6 +1092,12 @@ static BOOL credssp_auth_setup_identity(rdpCredsspAuth* auth)
+ 		ntlm_settings->hashCallbackArg = peer;
+ 	}
+ 
++	if (peer && peer->SspiNtlmSessionKeyCallback)
++	{
++		ntlm_settings->sessionKeyCallback = peer->SspiNtlmSessionKeyCallback;
++		ntlm_settings->sessionKeyCallbackArg = peer;
++	}
++
+ 	if (settings->AuthenticationPackageList)
+ 	{
+ 		auth->package_list = ConvertUtf8ToWCharAlloc(settings->AuthenticationPackageList, nullptr);
+diff --git a/winpr/include/winpr/sspi.h b/winpr/include/winpr/sspi.h
+--- a/winpr/include/winpr/sspi.h
++++ b/winpr/include/winpr/sspi.h
+@@ -912,6 +912,30 @@ typedef SECURITY_STATUS (*psSspiNtlmHashCallback)(void* client,
+                                                   const BYTE* randkey, const BYTE* mic,
+                                                   const SecBuffer* micvalue, BYTE* ntlmhash);
+ 
++/**
++ *  @brief Callback with which a server checks an NTLMv2 response outside its
++ *  own process, so that the process never holds the user's NTLMv2 hash.
++ *
++ *  @param client The \ref sessionKeyCallbackArg.
++ *  @param authIdentity The user and domain the client named.
++ *  @param ntproofvalue The server's challenge and the client's blob, as \ref
++ *  psSspiNtlmHashCallback gets it: NTProofStr is HMAC-MD5 of it under the
++ *  NTLMv2 hash.
++ *  @param ntproofstr The client's NTProofStr, 16 bytes.
++ *  @param sessionbasekey Receives the SessionBaseKey, 16 bytes, HMAC-MD5 of
++ *  NTProofStr under the NTLMv2 hash.
++ *
++ *  @return \ref SEC_E_OK when the response is right for the user's password,
++ *  \ref SEC_E_LOGON_DENIED otherwise.
++ *
++ *  @since Rach2's local change to 3.34.2
++ */
++typedef SECURITY_STATUS (*psSspiNtlmSessionKeyCallback)(void* client,
++                                                        const SEC_WINNT_AUTH_IDENTITY* authIdentity,
++                                                        const SecBuffer* ntproofvalue,
++                                                        const BYTE* ntproofstr,
++                                                        BYTE* sessionbasekey);
++
+ #if !defined(WITHOUT_WINPR_3x_DEPRECATED)
+ 
+ struct SEC_WINPR_NTLM_SETTINGS
+@@ -966,6 +990,9 @@ typedef struct DECLSPEC_ALIGN(8) /**< @since version 3.31.0 */
+ 	DECLSPEC_ALIGN(8) char* netBiosDomainName;   /**< @since version 3.31.0 */
+ 	DECLSPEC_ALIGN(8) char* dnsComputerName;     /**< @since version 3.31.0 */
+ 	DECLSPEC_ALIGN(8) char* dnsDomainName;       /**< @since version 3.31.0 */
++	DECLSPEC_ALIGN(8)
++	psSspiNtlmSessionKeyCallback sessionKeyCallback; /**< Checks a response, Rach2's change */
++	DECLSPEC_ALIGN(8) void* sessionKeyCallbackArg;   /**< Passed to \ref sessionKeyCallback */
+ } SEC_WINPR_NTLM_SETTINGS_V2;
+ 
+ typedef struct DECLSPEC_ALIGN(8) /**< @since version 3.31.0 */
+diff --git a/winpr/libwinpr/sspi/NTLM/ntlm.c b/winpr/libwinpr/sspi/NTLM/ntlm.c
+--- a/winpr/libwinpr/sspi/NTLM/ntlm.c
++++ b/winpr/libwinpr/sspi/NTLM/ntlm.c
+@@ -730,6 +730,8 @@ static SECURITY_STATUS SEC_ENTRY ntlm_AcceptSecurityContext(
+ 		context->SamFile = credentials->ntlmSettingsV2->samFile;
+ 		context->HashCallback = credentials->ntlmSettingsV2->hashCallback;
+ 		context->HashCallbackArg = credentials->ntlmSettingsV2->hashCallbackArg;
++		context->SessionKeyCallback = credentials->ntlmSettingsV2->sessionKeyCallback;
++		context->SessionKeyCallbackArg = credentials->ntlmSettingsV2->sessionKeyCallbackArg;
+ 
+ 		if (credentials->ntlmSettingsV2->dnsComputerName)
+ 		{
+diff --git a/winpr/libwinpr/sspi/NTLM/ntlm.h b/winpr/libwinpr/sspi/NTLM/ntlm.h
+--- a/winpr/libwinpr/sspi/NTLM/ntlm.h
++++ b/winpr/libwinpr/sspi/NTLM/ntlm.h
+@@ -276,6 +276,8 @@ typedef struct
+ 	BYTE ServerSealingKey[16];
+ 	psSspiNtlmHashCallback HashCallback;
+ 	void* HashCallbackArg;
++	psSspiNtlmSessionKeyCallback SessionKeyCallback;
++	void* SessionKeyCallbackArg;
+ 	UNICODE_STRING NbDomainName;
+ 	UNICODE_STRING NbComputerName;
+ 	UNICODE_STRING DnsDomainName;
+diff --git a/winpr/libwinpr/sspi/NTLM/ntlm_compute.c b/winpr/libwinpr/sspi/NTLM/ntlm_compute.c
+--- a/winpr/libwinpr/sspi/NTLM/ntlm_compute.c
++++ b/winpr/libwinpr/sspi/NTLM/ntlm_compute.c
+@@ -533,7 +533,9 @@ SECURITY_STATUS ntlm_compute_lm_v2_response(NTLM_CONTEXT* context)
+ 
+ 	WINPR_ASSERT(context);
+ 
+-	if (context->LmCompatibilityLevel < 2)
++	/* A server that checks responses through SessionKeyCallback has no NTLMv2
++	 * hash, and NTLMv2's keys do not use the LM response. */
++	if (context->LmCompatibilityLevel < 2 || (context->server && context->SessionKeyCallback))
+ 	{
+ 		if (!sspi_SecBufferAlloc(&context->LmChallengeResponse, 24))
+ 			return SEC_E_INSUFFICIENT_MEMORY;
+@@ -576,6 +578,35 @@ SECURITY_STATUS ntlm_compute_lm_v2_response(NTLM_CONTEXT* context)
+  * @return \b TRUE for success, \b FALSE for failure
+  */
+ 
++/**
++ * Check the client's NTLMv2 response through SessionKeyCallback, which
++ * answers with the SessionBaseKey alone, and take the client's NTProofStr as
++ * the one the server expects. The MIC, or the keys of the session, then fail
++ * as they would with a wrong hash.
++ */
++static SECURITY_STATUS ntlm_server_check_v2_response(NTLM_CONTEXT* context)
++{
++	SecBuffer proofValue = WINPR_C_ARRAY_INIT;
++	SSPI_CREDENTIALS* credentials = context->credentials;
++
++	if (!credentials)
++		return SEC_E_NO_CREDENTIALS;
++	if (ntlm_computeProofValue(context, &proofValue) != SEC_E_OK)
++		return SEC_E_INSUFFICIENT_MEMORY;
++
++	const SECURITY_STATUS ret = context->SessionKeyCallback(
++	    context->SessionKeyCallbackArg, &credentials->identity, &proofValue,
++	    context->NTLMv2Response.Response, context->SessionBaseKey);
++	sspi_SecBufferFree(&proofValue);
++	if (ret != SEC_E_OK)
++	{
++		memset(context->SessionBaseKey, 0, sizeof(context->SessionBaseKey));
++		return SEC_E_LOGON_DENIED;
++	}
++	CopyMemory(context->NtProofString, context->NTLMv2Response.Response, WINPR_MD5_DIGEST_LENGTH);
++	return SEC_E_OK;
++}
++
+ SECURITY_STATUS ntlm_compute_ntlm_v2_response(NTLM_CONTEXT* context)
+ {
+ 	SecBuffer ntlm_v2_temp = WINPR_C_ARRAY_INIT;
+@@ -583,6 +614,9 @@ SECURITY_STATUS ntlm_compute_ntlm_v2_response(NTLM_CONTEXT* context)
+ 
+ 	WINPR_ASSERT(context);
+ 
++	if (context->server && context->SessionKeyCallback)
++		return ntlm_server_check_v2_response(context);
++
+ 	PSecBuffer TargetInfo = &context->ChallengeTargetInfo;
+ 	SECURITY_STATUS ret = SEC_E_INSUFFICIENT_MEMORY;
+ 
+diff --git a/winpr/libwinpr/sspi/sspi_winpr.c b/winpr/libwinpr/sspi/sspi_winpr.c
+--- a/winpr/libwinpr/sspi/sspi_winpr.c
++++ b/winpr/libwinpr/sspi/sspi_winpr.c
+@@ -1959,6 +1959,8 @@ SEC_WINPR_NTLM_SETTINGS_V2* sspi_CloneSecNtlmSettings(const SEC_WINPR_NTLM_SETTI
+ 	}
+ 	clone->hashCallback = other->hashCallback;
+ 	clone->hashCallbackArg = other->hashCallbackArg;
++	clone->sessionKeyCallback = other->sessionKeyCallback;
++	clone->sessionKeyCallbackArg = other->sessionKeyCallbackArg;
+ 	if (other->targetName)
+ 	{
+ 		if (!sspi_CloneSecSettingsString(&clone->targetName, other->targetName))

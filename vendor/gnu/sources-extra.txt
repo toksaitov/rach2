@@ -48,3 +48,11 @@ ge-proton GE-Proton11-12 https://github.com/GloriousEggroll/proton-ge-custom/rel
 # Khronos's commit archive; the full commit and locally verified digest
 # identify the conformance sources used by the graphics reference runs.
 webgl 39443210f7f81db4773eb104facadfb85d05dfa4 https://github.com/KhronosGroup/WebGL/archive/39443210f7f81db4773eb104facadfb85d05dfa4.tar.gz 8da9dda8dfafaf2163a7a6c449b8933eb075ebec300f0dd260467d09a31af9dd
+# FreeRDP's release tarball, which vendor/freerdp/ builds for the RDP server,
+# rdp/: its SHA-256 is the one the release publishes beside it, and the
+# release's signature verified with akallabeth's key,
+# 7703B333420E0AEF995EB4B3A49454A3FC909FD5. OpenH264 publishes no signed
+# source: its digest is that of GitHub's archive of the tag v2.7.0, the same
+# on two downloads.
+freerdp 3.34.2 https://github.com/FreeRDP/FreeRDP/releases/download/3.34.2/freerdp-3.34.2.tar.gz 190007b45a08cccc9a46cd1f792e7e67680a2c545398a3a9a3e99b142e64ba94
+openh264 2.7.0 https://github.com/cisco/openh264/archive/v2.7.0/openh264-2.7.0.tar.gz 5178775c8b440073e70920e97d195efff721c0e56d0a78cc82c919e95d54924d
