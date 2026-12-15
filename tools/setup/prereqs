@@ -130,6 +130,20 @@ need openssl
 probe openssl version
 admin apt-get install -y openssl
 
+# The pinned FreeRDP and the RDP server over it (vendor/freerdp, rdp), which
+# link the host's OpenSSL and zlib.
+need cmake
+probe cmake --version
+admin apt-get install -y cmake
+
+need ninja
+probe ninja --version
+admin apt-get install -y ninja-build
+
+need pkg-config
+probe pkg-config --exists openssl zlib
+admin apt-get install -y pkg-config libssl-dev zlib1g-dev
+
 need git
 probe git --version
 admin apt-get install -y git

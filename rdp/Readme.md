@@ -92,7 +92,7 @@ Keys, the pointer and the client's other input are read before frames on every t
 
 ## Tests
 
-`tests/system/rdp/tcp/cases.sh` runs the server's cases over TCP on the loopback, each with an `rdpd` of its own, a test certificate and a credential made for the run. `rdp-probe`, a FreeRDP client with a screen, sound card and microphone in memory, logs in with FreeRDP's own command line and runs a script of actions and checks; `rdp-relay` makes a slow link. The cases:
+`tests/run rdp` runs the server's cases over TCP on the loopback, the assertions of [`host.rdp.json`](../tests/cases/host.rdp.json), each with an `rdpd` of its own, a test certificate and a credential made for the run. `rdp-probe`, a FreeRDP client with a screen, sound card and microphone in memory, logs in with FreeRDP's own command line and runs a script of actions and checks; `rdp-relay` makes a slow link. The cases:
 
 * Logon and refusals: a logon reaches the desktop; a wrong password, a user without a credential, a revoked credential (which also ends the live connection), an account made again, a credentials file others can read, an untrusted or wrongly pinned certificate (before any password is sent), and the machine's screen with and without the permission are each refused with no desktop.
 * Input: keys, Shift, Backspace and the wheel, the three buttons' marks, Unicode typing in Russian and Kyrgyz, and the Russian and Kyrgyz layouts by scan code.
@@ -100,4 +100,4 @@ Keys, the pointer and the client's other input are read before frames on every t
 * Graphics: each codec, AVC444v2, AVC444, AVC420 by a thin client and by version 8.1, Progressive, Planar and bitmaps, draws the desktop; a burst of 200 clicks with the client not reading leaves the picture caught up; and over a link of 120 ms and 200 kbit/s the picture follows the input and the server measures the delay.
 * Sessions: automatic reconnection after the connection's process is killed, an ordinary second logon, a connection that replaces another, a logout that ends the session and gives the next logon a fresh desktop, and a killed connection that leaves `rdpd` and the session alive with the work in it.
 
-Unprivileged, the cases log in as the account that runs them. As root they make two test accounts and add the cases of a locked, an expired and a `nologin` account, which no unprivileged run can make; those three have not run yet. A run takes about 25 seconds.
+The cases are `tests/system/rdp/tcp/cases.sh [CASE...]`, which also runs by hand after `make -C rdp`. Unprivileged, as in the suite, they log in as the account that runs them. As root they make two test accounts and add the cases of a locked, an expired and a `nologin` account, which no unprivileged run can make; those three have not run yet. A run takes about 30 seconds.
