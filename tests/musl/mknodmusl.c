@@ -14,7 +14,8 @@
  * none of the five, EPERM for a directory, both before a null path's EFAULT,
  * EEXIST for a name that exists, a symbolic link included, ENOENT and ENOTDIR
  * for a bad path, EROFS under /dev, and EPERM for a device node from a caller
- * who is not root, who may make a FIFO. A device node on /dev/shm, which is
+ * who is not root, who may make a FIFO and the character device 0:0, an
+ * overlay's whiteout. A device node on /dev/shm, which is
  * nodev, does not open (EACCES).
  *
  * The program runs as root, since it mounts a tmpfs and makes device nodes.
@@ -241,6 +242,9 @@ static int refusals(void)
         }
         if (!refused(mknod(MNT "/u", S_IFCHR | 0600, makedev(1, 3)), EPERM)) {
             _exit(3);
+        }
+        if (mknod(MNT "/w", S_IFCHR | 0600, 0) != 0) {
+            _exit(5);
         }
         _exit(mknod(MNT "/u", S_IFIFO | 0600, 0) == 0 ? 0 : 4);
     }

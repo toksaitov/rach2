@@ -156,8 +156,11 @@ and checks that
 reports each as one.
 .Sh ERRORS
 The errors are checked in this order: the kind, the path, the name's
-existence, a read-only mount, the parent's write permission, and a
-device node's privilege.
+existence, a read-only mount, the parent's write permission, a device
+node's privilege, and the device policy a container's manager set, which
+may refuse a device by its kind and number.
+The character device 0:0, which an overlay keeps for a name it hides,
+needs no privilege and asks no policy.
 .Bl -tag -width "[ENAMETOOLONG]"
 .It Bq Er EACCES
 Search permission on an ancestor or write permission on the parent
@@ -202,8 +205,9 @@ was given a relative path and a
 that is not open on a directory.
 .It Bq Er EPERM
 .Fa mode
-has the type bits of a directory, a device node was asked for by a
-caller whose effective user ID is not 0, or the file system cannot
+has the type bits of a directory, a device node other than the character
+device 0:0 was asked for by a caller whose effective user ID is not 0 or
+was refused by the device policy, or the file system cannot
 keep the kind: a device node on KRFFS, any kind but a regular file on
 FAT32 and exFAT.
 .It Bq Er EROFS

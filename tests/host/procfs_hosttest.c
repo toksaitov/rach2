@@ -3344,6 +3344,27 @@ static void killed_read(int (*gen)(struct procfs_text *t, int pid), int want, co
           what);
 }
 
+/** Read process 13's environ, as a description opened on it reads it, for
+ * `killed_read`: the bytes read. */
+static int environ_read(struct procfs_text *t, int pid)
+{
+    struct procfs_file file;
+    struct open_file ofd;
+    fd_entry_t e;
+    char out[64];
+
+    (void)t;
+    (void)pid;
+    k_memset(&file, 0, sizeof(file));
+    k_memset(&ofd, 0, sizeof(ofd));
+    k_memset(&e, 0, sizeof(e));
+    file.origin_file = SYNTH_PROC_ENVIRON;
+    file.mm = reading->mm;
+    e.priv = &file;
+    e.ofd = &ofd;
+    return procfs_strings_read(&e, (char __user *)out, sizeof(out));
+}
+
 /**
  * While another thread holds a process's regions' lock to write, as its own
  * mmap or fault would, a read of its stat, statm or status takes no
@@ -3410,7 +3431,7 @@ static void reads_while_write_held(void)
     killed_read(procfs_gen_numa_maps, -EINTR,
                 "a numa_maps read of it that SIGKILL ends returns EINTR");
     killed_read(procfs_gen_cmdline, 0, "a cmdline read of it that SIGKILL ends is empty");
-    killed_read(procfs_gen_environ, 0, "an environ read of it that SIGKILL ends is empty");
+    killed_read(environ_read, 0, "an environ read of it that SIGKILL ends is empty");
     host_held_wait = NULL;
     host_killed = NULL;
     host_read_begin = NULL;
