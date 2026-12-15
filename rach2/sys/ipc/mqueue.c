@@ -1575,6 +1575,14 @@ static int mqfs_remount(struct vfs_mount *mnt, uint32_t flags, const char *optio
     return options && *options ? -EINVAL : 0;
 }
 
+/** Judge an option: mqueue has none. */
+static int mqfs_option(const char *key, const char *value)
+{
+    (void)key;
+    (void)value;
+    return -EINVAL;
+}
+
 static const struct vfs_ops mqfs_ops = {
     mqfs_lookup,
     0, /* lookup_rest */
@@ -1634,5 +1642,5 @@ static const struct vfs_ops mqfs_ops = {
     0, /* umount_begin */
 };
 
-const struct vfs_type vfs_mqueue_type = {"mqueue", mqfs_mount, &mqfs_ops,      0, 1, 0, 0, 0,
-                                         0,        0,          VFS_DIRECT_NONE};
+const struct vfs_type vfs_mqueue_type = {"mqueue", mqfs_mount,      &mqfs_ops,  0, 1, 0, 0, 0, 0,
+                                         0,        VFS_DIRECT_NONE, mqfs_option};

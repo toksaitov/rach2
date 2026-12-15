@@ -57,6 +57,14 @@ void vfs_mount_place_set(struct vfs_mount *m, const char *path);
  * sees. */
 int vfs_mount_ns_id(const struct vfs_mount *m);
 
+/** An id for `vfs_mount_view_move` that no namespace has. */
+#define VFS_NO_VIEW (~0u)
+
+/** Have the mount namespace of id `id` see `m` in place of the one that does,
+ * or none for VFS_NO_VIEW. 0, or -ENOMEM with nothing changed, which a move
+ * to VFS_NO_VIEW or back to a namespace that saw it never gives. */
+int vfs_mount_view_move(struct vfs_mount *m, uint32_t id);
+
 /** Take `m` from the view of the namespace that sees it, as an unmount does:
  * it leaves its peer group, and the namespace's table has changed. */
 void vfs_mount_unsee(struct vfs_mount *m);
@@ -69,8 +77,8 @@ void vfs_mount_unsee(struct vfs_mount *m);
  * no one left receive from where it did. */
 void vfs_mount_leave(struct vfs_mount *m, int slave);
 
-/** Give the bind `top`, not yet active, binds of the mounts the caller sees
- * below the place `full`, a place on `from` or below it, each where it is
+/** Give the bind `top`, not yet active, binds of the mounts below the place
+ * `full` that the namespace which sees `from` sees, each where it is
  * below `top`. The mount `skip`, NULL for none, and an unbindable one are
  * left out with what is below them; `all` takes the unbindable ones too.
  * 0, or -ENOMEM with some made, for the caller to give up the whole
@@ -90,12 +98,20 @@ void vfs_tree_abort(struct vfs_mount *top);
 
 /** Move the mount `m`, with what is below it, onto the node `covered` of
  * `parent`, NULL for a name of a synthetic directory, at the place `path`,
- * and copy it to the mounts that receive from `parent`. The caller has made
+ * and copy it to the mounts that receive from `parent`. The namespace that
+ * sees `parent` sees the tree from then on. The caller has made
  * the checks and holds the covered node's lock. 0, or -ENOMEM with nothing
  * moved. May sleep once the tree has moved. */
 int vfs_tree_move(struct vfs_mount *m, struct vfs_mount *parent, void *covered, const char *path);
 
-/** Whether the tree the caller sees at `m` has an unbindable mount in it. */
+/** Link the mount `top` through `tree_next` to the mounts below it that the
+ * namespace which sees it sees, each after the one it is on, or with a zero
+ * `rec` to none. The list is good until the caller sleeps or calls another
+ * function here but `vfs_mount_propagation` of the same tree. */
+void vfs_tree_list(struct vfs_mount *top, int rec);
+
+/** Whether the tree at `m`, as the namespace that sees it sees it, has an
+ * unbindable mount in it. */
 int vfs_tree_unbindable(const struct vfs_mount *m);
 
 /** What holds `m` besides the binds of its file system and the mounts on

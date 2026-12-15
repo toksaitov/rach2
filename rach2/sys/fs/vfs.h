@@ -75,15 +75,17 @@
 /* The mount(2) flags this kernel honours or records, with Linux's values.
  * The wrappers below enforce MS_RDONLY; execve enforces MS_NOSUID and
  * MS_NOEXEC, and open MS_NODEV, with EACCES for a device node.
- * MS_SYNCHRONOUS and MS_DIRSYNC make ext2 put each metadata write on the
- * medium before the next. The access-time flags and MS_SILENT are recorded
- * and change nothing. Any other flag is EINVAL. */
+ * MS_NOSYMFOLLOW makes the walk refuse a symbolic link it would follow on
+ * the mount, with ELOOP. MS_SYNCHRONOUS and MS_DIRSYNC make ext2 put each
+ * metadata write on the medium before the next. The access-time flags and
+ * MS_SILENT are recorded and change nothing. Any other flag is EINVAL. */
 #define VFS_MS_RDONLY      0x0001u
 #define VFS_MS_NOSUID      0x0002u
 #define VFS_MS_NODEV       0x0004u
 #define VFS_MS_NOEXEC      0x0008u
 #define VFS_MS_SYNCHRONOUS 0x0010u
 #define VFS_MS_DIRSYNC     0x0080u
+#define VFS_MS_NOSYMFOLLOW 0x0100u
 #define VFS_MS_NOATIME     0x0400u
 #define VFS_MS_NODIRATIME  0x0800u
 #define VFS_MS_SILENT      0x8000u
@@ -581,6 +583,10 @@ struct vfs_type {
     int dir_seeks_bytes;
     /* What the type's regular files take of O_DIRECT: a VFS_DIRECT_ value. */
     int direct_io;
+    /* Whether the type takes the mount option `key`, with the text `value`
+     * or NULL for a bare one: 0 or -EINVAL, which fsconfig(2) answers at
+     * once. NULL for a type that judges its options at the mount alone. */
+    int (*option)(const char *key, const char *value);
 };
 
 /* How a file system renders one of its options to the mount tables. */
@@ -638,6 +644,9 @@ struct vfs_mount {
      * but the permanent mounts is where the boot put them. */
     int on_parent;
     uint32_t refs;
+    /* Of `refs`, those of the fspick(2) contexts on the base of its file
+     * system, which an unmount does not find busy. */
+    uint32_t picks;
     uint32_t inprogress;
     /* The namespace lock (`vfs_ns_lock`), and the queue on which an
      * unmount waits for `inprogress` to drain. */
@@ -785,10 +794,13 @@ struct vfs_ref {
  * the descriptor's mount in the caller's namespace, for a mount operation;
  * COVER moves on to the root of the last mount stacked over the descriptor's
  * node, as Linux's lock_mount and an unmount's final lookup do; SOURCE takes
- * a file whose name was removed, for a bind's source. */
+ * a file whose name was removed, for a bind's source; and TREE, with MOUNT,
+ * takes a mount of a detached tree too (`vfs_mount_detached`). With MOUNT
+ * and VFS_WALK_NOFOLLOW the link itself is the answer. */
 #define VFS_WALK_MOUNT    0x20
 #define VFS_WALK_COVER    0x40
 #define VFS_WALK_SOURCE   0x80
+#define VFS_WALK_TREE     0x400
 
 /* openat2(2)'s RESOLVE_ restrictions, with Linux's values, which
  * `vfs_resolve_scoped` applies to its walk. BENEATH and IN_ROOT scope the
@@ -1641,20 +1653,114 @@ void vfs_pivot_done(void);
  */
 int vfs_do_bind(const char *source, const char *target, int rec);
 
+/* A place a mount call names: the absolute path `path` or, when that is
+ * NULL, what the caller's descriptor `fd` is open on; with `nofollow` a
+ * symbolic link at the end of the path is not followed. */
+struct vfs_place {
+    const char *path;
+    int fd;
+    int nofollow;
+};
+
+/** Hold what `at` names in `out`, as `vfs_resolve_fd` does with `flags` and
+ * with the descriptor's copy in `*kept`. -EBADF for a descriptor that is
+ * not open, or the errors of `vfs_resolve_fd`. */
+int vfs_place_resolve(const struct vfs_place *at, int flags, struct vfs_ref *out,
+                      struct fd_kept **kept);
+
 /**
- * mount(2) with MS_MOVE: the mount whose root `source` names, with every
+ * open_tree(2) with OPEN_TREE_CLONE: a bind of the place `source`, with the
+ * mounts below it when `rec` is nonzero, placed nowhere, as the root of the
+ * detached namespace `ns` (`mntns_detached`), into `*made`. The caller
+ * holds `ns`, and opens the mount before it lets go of it. 0 or the errors
+ * of `vfs_do_bind` for its source.
+ */
+int vfs_tree_open(const struct vfs_place *source, int rec, struct mntns *ns,
+                  struct vfs_mount **made);
+
+/**
+ * The file system fsconfig(2)'s FSCONFIG_CMD_CREATE makes: a mount of the
+ * type mount(2) knows as `type`, from `source` with the VFS_MS_ `flags` of
+ * a file system and `options`, that has no place and that no namespace
+ * sees, into `*base`, with a reference that `vfs_fs_put` gives back. 0, or
+ * the errors `vfs_do_mount` gives for its type, source and options.
+ */
+int vfs_fs_make(const char *type, const char *source, uint32_t flags, const char *options,
+                struct vfs_mount **base);
+
+/** The base of the file system `m` shows, with a reference for fspick(2),
+ * which keeps the file system and lets its mounts be unmounted. */
+struct vfs_mount *vfs_fs_pick(struct vfs_mount *m);
+
+/** Give back the reference of `vfs_fs_make`, or with `picked` that of
+ * `vfs_fs_pick`; the last of a file system no mount shows unmounts it. May
+ * sleep. */
+void vfs_fs_put(struct vfs_mount *base, int picked);
+
+/** fsmount(2): a mount of the whole file system of `base`, with the mount
+ * flags `flags`, as the root of the detached namespace `ns`, into `*made`.
+ * 0, -ENOMEM or -ENOSPC. */
+int vfs_fs_mount(struct vfs_mount *base, uint32_t flags, struct mntns *ns, struct vfs_mount **made);
+
+/** FSCONFIG_CMD_RECONFIGURE: change the flags `mask` of the file system of
+ * `base` to those of `flags`, and give it `options`, through every mount
+ * that shows it. The errors of `vfs_remount`. May sleep. */
+int vfs_fs_reconfigure(struct vfs_mount *base, uint32_t flags, uint32_t mask, const char *options);
+
+/** Whether the type mount(2) knows as `type` is there: 0, with the function
+ * that judges its options in `*option`, NULL for one that judges them all
+ * at the mount, or -ENODEV. */
+int vfs_type_options(const char *type, int (**option)(const char *key, const char *value));
+
+/** Whether `m` is in a detached tree, one no process's namespace sees
+ * (`mntns_detached`). */
+int vfs_mount_detached(const struct vfs_mount *m);
+
+/** The last close of the descriptor of the detached namespace `ns`: give
+ * back its reference, which unmounts what is still in it. May sleep. */
+void vfs_tree_closed(struct mntns *ns);
+
+/** Register fsopen(2), fsconfig(2), fsmount(2), fspick(2), open_tree(2),
+ * move_mount(2) and mount_setattr(2) (mountapi.c), at boot. */
+void mountapi_start(void);
+
+/* What mount_setattr(2) asks of a mount: the mount flags to set and to
+ * clear, the VFS_MS_ propagation type or 0, and whether of the mounts below
+ * it too. */
+struct vfs_attr_change {
+    uint32_t set;
+    uint32_t clear;
+    uint32_t propagation;
+    int rec;
+};
+
+/**
+ * mount_setattr(2) on the mount `m`, of the caller's namespace or a
+ * detached tree: every mount changes or none. 0; 1 with nothing changed
+ * when what a path names changed since `st`; -EPERM when the change clears
+ * a flag of VFS_MS_LOCKED and the caller is not `privileged`; -EBUSY when a
+ * mount made read-only has a description open for writing; or -ENOMEM. May
+ * sleep.
+ */
+int vfs_mount_setattr(struct vfs_mount *m, const struct vfs_attr_change *ch, int privileged,
+                      const struct vfs_stamp *st);
+
+/**
+ * mount(2) with MS_MOVE and move_mount(2): the mount whose root `source`
+ * names, with every
  * mount the caller sees below it, goes from its place to the one `target`
  * names, where it may cover another mount, the root's among them, and to
  * the same place wherever the target's mounts are passed on. What has files
  * or a working directory in it keeps them, and getcwd(2) gives the new path.
  * Returns 0 or a negative errno: the resolver's errors; EINVAL for a source
- * that is no mount's root, is the root of the tree of mounts, is on a shared
- * mount, or is one the caller's user namespace was given, for a target of
- * the other kind of file, and for an unbindable mount that a shared target
- * would pass on; ELOOP for a target inside the source; EBUSY for a target
- * where a mount is being made; ENOSPC and ENOMEM.
+ * that is no mount's root, is the root of the tree of mounts, is below the
+ * root of a detached tree, is on a shared mount, or is one the caller's user
+ * namespace was given, for a target of the other kind of file, and for an
+ * unbindable mount that a shared target would pass on; ELOOP for a target
+ * inside the source; EBUSY for a target where a mount is being made; ENOSPC
+ * and ENOMEM.
  */
-int vfs_do_move(const char *source, const char *target);
+int vfs_do_move(const struct vfs_place *source, const struct vfs_place *target);
 
 /**
  * mount(2) with MS_REMOUNT and MS_BIND: the flags of the mount `m` alone

@@ -127,6 +127,9 @@ struct mntns {
     /* The changes of its table of mounts so far, which a poll of
      * /proc/PID/mountinfo compares with what it saw, and where it waits. */
     uint32_t changes;
+    /* Nonzero for the namespace of a tree of mounts that is in no process's
+     * view yet, Linux's anonymous one (`mntns_detached`). */
+    int detached;
     /* The list of the live mount namespaces but the first. */
     struct mntns *next;
     struct mntns *prev;
@@ -197,6 +200,15 @@ struct mntns *mntns_of_id(uint32_t id);
 
 /** The user namespace that owns `ns`. */
 struct userns *mntns_owner(const struct mntns *ns);
+
+/**
+ * A mount namespace with no mounts and no processes, owned as the caller's
+ * is and charged to no one, for a tree of mounts that open_tree(2) or
+ * fsmount(2) makes outside every view. The descriptor of the tree holds it,
+ * and the end of it (`ns_put`) unmounts what move_mount(2) has not taken
+ * elsewhere. NULL when the heap has no room.
+ */
+struct mntns *mntns_detached(void);
 
 /** Count a change of the table of mounts of the namespace of id `id`, and
  * wake who polls it; nothing for an id no namespace has yet. */

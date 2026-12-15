@@ -13,6 +13,12 @@
 /* fd.c compares a mount's type with the KRFFS root's; no row mounts one. */
 const struct vfs_type vfs_krffs_type = {0};
 
+/** Not reached: no description here has a detached tree of mounts. */
+void vfs_tree_closed(struct mntns *ns)
+{
+    (void)ns;
+}
+
 /** The last close of a description: release the handle and put the node. */
 void vfs_desc_close(struct vfs_mount *mount, void *node, void *handle)
 {

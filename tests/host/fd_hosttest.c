@@ -512,6 +512,12 @@ void vfs_ns_unlock(struct vfs_mount *mnt)
     depth--;
 }
 
+/** Not reached: no description here has a detached tree of mounts. */
+void vfs_tree_closed(struct mntns *ns)
+{
+    (void)ns;
+}
+
 /** A file system's close, which has nothing to release. */
 void vfs_desc_close(struct vfs_mount *mnt, void *node, void *handle)
 {

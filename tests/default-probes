@@ -207,6 +207,9 @@ musl/mountpropmusl
 # /proc/PID/mountinfo of other namespaces and roots, its poll, and long text in
 # it and in environ.
 musl/mountinfomusl
+# The calls that make a mount in steps: a tmpfs written before it has a place,
+# made read-only and moved there; copies of trees; attributes; and refusals.
+musl/mountapimusl
 # memfd_create, its descriptor and name, and each seal.
 musl/memfdmusl
 # Memory seals, remote advice and release, cache counts and secret memory.

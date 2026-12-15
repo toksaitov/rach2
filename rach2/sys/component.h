@@ -27,8 +27,9 @@
  */
 
 /** Register what the kernel's own files add through the same points, the
- * namespaces' /proc/sys files (`ns_start`, proc/ns.h) and /proc/PID/oom_score
- * (`mem_start`, mm/pressure.h), then start each part below, in the order of
+ * namespaces' /proc/sys files (`ns_start`, proc/ns.h), /proc/PID/oom_score
+ * (`mem_start`, mm/pressure.h) and the calls that make a mount in steps
+ * (`mountapi_start`, fs/vfs.h), then start each part below, in the order of
  * this list. */
 void components_start(void);
 
