@@ -321,10 +321,9 @@ static void mount_state_set(struct vfs_mount *m, int state)
     vfs_seq_end();
 }
 
-void vfs_replay(int magic, uint64_t seq, struct vfs_mount *xdev)
+void vfs_replay(int magic, struct vfs_mount *xdev)
 {
     current_proc->walk_replay = VFS_REPLAY_ON | (magic ? VFS_REPLAY_MAGIC : 0u);
-    current_proc->walk_replay_seq = seq;
     current_proc->walk_replay_mnt = xdev;
 }
 
@@ -1864,13 +1863,16 @@ static int walk_root_moved(const struct walk_rules *rules, const struct vfs_ref 
 }
 
 /**
- * Whether the walk under `rules` may take `..` from `cur`, whose root is
- * `root`: -EXDEV for a walk through the anchor's real path, which met a `..`
- * the text did not have, and at the anchor under BENEATH; -EAGAIN for a
- * scoped walk once a rename or a mount has moved the walk sequence.
+ * Whether the walk under `rules`, checked by `wc`, may take `..` from `cur`,
+ * whose root is `root`: -EXDEV for a walk through the anchor's real path,
+ * which met a `..` the text did not have, and at the anchor under BENEATH;
+ * for a scoped walk, -EAGAIN once something has changed what a path names
+ * since the attempt began, which the check of the walk's answer turns into
+ * another attempt (`walk_answer`), so that the `..` never climbs past the
+ * anchor by a path that no longer exists; else 0.
  */
 static int walk_dotdot_ok(const struct walk_rules *rules, const struct vfs_ref *cur,
-                          const struct vfs_ref *root)
+                          const struct vfs_ref *root, const struct walk_check *wc)
 {
     if (!rules->scoped) {
         return 0;
@@ -1879,7 +1881,7 @@ static int walk_dotdot_ok(const struct walk_rules *rules, const struct vfs_ref *
                          cur->node == root->node)) {
         return -EXDEV;
     }
-    return vfs_seq_still(rules->scope->seq) ? 0 : -EAGAIN;
+    return walk_check_ok(wc) ? 0 : -EAGAIN;
 }
 
 /** Look `name` up in `dir` as the walk under `rules` does: from the name
@@ -1893,17 +1895,12 @@ static int walk_lookup(const struct walk_rules *rules, struct vfs_mount *mnt, vo
 
 /**
  * The end of a walk under `rules` on `mnt` that found its node: -EXDEV under
- * NO_XDEV off the walk's mount, -EAGAIN for a replay once the walk
- * sequence has moved, else 0.
+ * NO_XDEV off the walk's mount, else 0.
  */
 static int walk_end_ok(const struct walk_rules *rules, struct vfs_mount *mnt)
 {
     if ((rules->resolve & VFS_RESOLVE_NO_XDEV) && mnt != rules->xdev) {
         return -EXDEV;
-    }
-    if (rules->replay && !vfs_seq_still(current_proc->walk_replay_seq)) {
-        current_proc->walk_replay |= VFS_REPLAY_TRIPPED;
-        return -EAGAIN;
     }
     return 0;
 }
@@ -3469,7 +3466,7 @@ begin:
             if (walk_root_moved(&rules, &root, WALK_GATE_DOTDOT)) {
                 goto restart;
             }
-            rc = walk_dotdot_ok(&rules, &cur, &root);
+            rc = walk_dotdot_ok(&rules, &cur, &root, &wc);
             if (rc != 0) {
                 goto out_err;
             }

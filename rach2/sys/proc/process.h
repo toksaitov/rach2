@@ -323,9 +323,8 @@ struct process {
     uint64_t cred_id;
     /* While an openat2 opens the path its checked walk found, the walks of
      * the open replay that walk (`vfs_replay`): VFS_REPLAY_* bits, 0 at every
-     * other time, and the walk sequence the replay must still see. */
+     * other time. */
     uint32_t walk_replay;
-    uint64_t walk_replay_seq;
     /* NO_XDEV's mount during the replay, held by the open, or NULL. */
     struct vfs_mount *walk_replay_mnt;
     /* The changes of what a path names this thread has begun and not ended

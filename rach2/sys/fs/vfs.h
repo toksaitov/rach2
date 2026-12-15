@@ -945,15 +945,13 @@ int vfs_resolve_real(const char *path, int flags, struct vfs_ref *out, char *rea
  * The walk of an openat2(2) path. `anchor` is the directory the call names,
  * held by the caller, where a relative path starts and, for BENEATH and
  * IN_ROOT, the root of the walk; `anchor_real` is its path from the
- * caller's root, `anchor_len` bytes, as `vfs_resolve_real` gives it, and
- * `seq` the walk sequence (`vfs_seq_read`, walkseq.h) when the call began.
+ * caller's root, `anchor_len` bytes, as `vfs_resolve_real` gives it.
  */
 struct vfs_scope {
     uint32_t resolve; /* VFS_RESOLVE_* */
     struct vfs_ref anchor;
     const char *anchor_real;
     uint32_t anchor_len;
-    uint64_t seq;
 };
 
 /**
@@ -965,18 +963,20 @@ struct vfs_scope {
  *
  * Under BENEATH, `..` at the anchor and a link whose target is absolute are
  * -EXDEV; under IN_ROOT, `..` at the anchor stays there and an absolute
- * target starts at the anchor. A scoped walk's `..` is -EAGAIN once a
- * rename or a mount has changed the tree since `seq`, since it may then
- * have climbed past the anchor by a path that no longer exists, as Linux
- * answers. NO_SYMLINKS makes every link the walk would follow -ELOOP,
- * NO_MAGICLINKS every link of /proc to an object (a descriptor, a working
- * directory, a root, a program or a namespace), and a scoped walk answers
- * such a link -EXDEV. NO_XDEV is -EXDEV at any step onto another mount than
- * the one the walk started on: a mount crossed downward or by `..`, a
- * nameless mount entered, an absolute link to a root on another mount.
- * CACHED is -EAGAIN for a name of a type that keeps its names in the name
- * cache when the cache does not have it, or of a type on a device that does
- * not. The checks run in Linux's order: ELOOP before EXDEV.
+ * target starts at the anchor. A scoped walk takes a `..` only while
+ * nothing has changed what a path names since its attempt began, and
+ * otherwise goes again from its start, so it never climbs past the anchor
+ * by a path that no longer exists; Linux answers -EAGAIN there and leaves
+ * the retry to the caller. NO_SYMLINKS makes every link the walk would
+ * follow -ELOOP, NO_MAGICLINKS every link of /proc to an object (a
+ * descriptor, a working directory, a root, a program or a namespace), and
+ * a scoped walk answers such a link -EXDEV. NO_XDEV is -EXDEV at any step
+ * onto another mount than the one the walk started on: a mount crossed
+ * downward or by `..`, a nameless mount entered, an absolute link to a root
+ * on another mount. CACHED is -EAGAIN for a name of a type that keeps its
+ * names in the name cache when the cache does not have it, or of a type on
+ * a device that does not. The checks run in Linux's order: ELOOP before
+ * EXDEV.
  *
  * `flags` takes VFS_WALK_NOFOLLOW, VFS_WALK_LOCK and VFS_WALK_CREATE, whose
  * missing name goes in `leaf`, of VFS_NAME_MAX + 1 bytes.
@@ -994,18 +994,22 @@ void vfs_mounts_changed(void);
 /**
  * Make every walk of the calling thread a replay of the walk an openat2
  * checked, until `vfs_replay_end`: the path it is given is the real path
- * that walk took, with no `..` and no link but those of /proc to an object,
- * which `magic` allows, so a replay that meets another link, or finds the
- * walk sequence moved from `seq`, answers -EAGAIN instead of going where
- * the checked walk did not. A non-NULL `xdev`, which the caller keeps held,
- * is the mount NO_XDEV preserves, including when a descriptor link changes
- * its target before the replay follows it.
+ * that walk took, whose page keeps the node the walk reached, or the parent
+ * of a last name it may create, as its start (`path_buf_set_dir`), so that
+ * the replay goes on from that node and no change elsewhere can show it
+ * another file. It may follow no link but those of /proc to an object,
+ * which `magic` allows; one that meets another link, which only a change of
+ * that last name puts there, answers -EAGAIN instead of going where the
+ * checked walk did not. A non-NULL `xdev`, which the caller keeps held, is
+ * the mount NO_XDEV preserves, including when a descriptor link changes its
+ * target before the replay follows it.
  */
-void vfs_replay(int magic, uint64_t seq, struct vfs_mount *xdev);
+void vfs_replay(int magic, struct vfs_mount *xdev);
 
 /**
  * End the calling thread's replay (`vfs_replay`). Returns 1 when a walk of
- * the replay answered -EAGAIN, so the caller may walk again, and 0 if not.
+ * the replay met a link it may not follow and answered -EAGAIN, so the
+ * caller may walk again, and 0 if not.
  */
 int vfs_replay_end(void);
 
