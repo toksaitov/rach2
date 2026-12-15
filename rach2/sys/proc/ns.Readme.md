@@ -51,7 +51,7 @@ A UTS namespace has its own host and domain names, a copy of its parent's when i
 
 An IPC namespace tags each System V object and POSIX message queue with the namespace it was made in, and a lookup finds only the caller's namespace's (`rach2/sys/ipc/sysv.c`, `rach2/sys/ipc/mqueue.c`). Its end removes its semaphore sets and message queues, takes away the names of its POSIX message queues, and marks its shared memory segments for removal; a segment goes once no process has it attached, and a queue with its last descriptor (`ipc_ns_gone`).
 
-A cgroup namespace holds as its root the group its maker was in at `unshare` or `clone` (`struct cgroupns`), counted until the namespace ends, and the cgroup tree takes it as the top of the paths it shows the namespace's processes (`cgroup_ns_root` in `rach2/sys/proc/cgroup/cgroup.c`). Making one needs `CAP_SYS_ADMIN` in the caller's user namespace, so an ordinary user makes one with a user namespace of its own; `setns` to one needs `CAP_SYS_ADMIN` in its owner and in the caller's namespace. The first's link is `cgroup:[4026531835]`, as on Linux.
+A cgroup namespace holds as its root the group its maker was in at `unshare` or `clone` (`struct cgroupns`), counted until the namespace ends, and `/proc/PID/cgroup` and a cgroup2 mount made in the namespace begin their paths from it (`cgroup_ns_root` in `rach2/sys/proc/cgroup/cgroup.c`). Making one needs `CAP_SYS_ADMIN` in the caller's user namespace, so an ordinary user makes one with a user namespace of its own; `setns` to one needs `CAP_SYS_ADMIN` in its owner and in the caller's namespace. The first's link is `cgroup:[4026531835]`, as on Linux.
 
 ## Limits
 

@@ -99,8 +99,10 @@ A UTS namespace has a copy of its parent's host and domain names; see
 An IPC namespace has its own System V objects and POSIX message queues,
 none at first, which end with it.
 .It Dv CLONE_NEWCGROUP
-A cgroup namespace has as its root the cgroup its maker is in, which the
-paths of the cgroup tree its processes see begin from.
+A cgroup namespace has as its root the cgroup its maker is in: its
+processes read their paths in
+.Pa /proc/ Ns Ar pid Ns Pa /cgroup
+from it, and a cgroup2 file system they mount shows the tree below it.
 .Pa /proc/ Ns Ar pid Ns Pa /ns/cgroup
 names it; the first is
 .Ql cgroup:[4026531835] .
