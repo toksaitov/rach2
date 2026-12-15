@@ -13,6 +13,7 @@
 
 #include "ns.h"
 #include "pidfd.h"
+#include "cgroup/cgroup.h"
 #include "tgroup.h"
 #include "../fs/fd.h"
 #include "../fs/file.h"
@@ -79,10 +80,11 @@ struct mntns init_mntns = {{1, 0xF0000000u, NS_MNT, NULL}, 0, 0, 0, NULL, NULL,
 struct netns init_netns = {{1, 0xF0000098u, NS_NET, NULL}, NULL};
 struct utsns init_utsns = {{1, 0xEFFFFFFEu, NS_UTS, NULL}, "rach2", "(none)"};
 struct ipcns init_ipcns = {{1, 0xEFFFFFFFu, NS_IPC, NULL}, NULL};
+struct cgroupns init_cgroupns = {{1, 0xEFFFFFFBu, NS_CGROUP, NULL}, NULL};
 
 /* The set of the first namespaces, which a record without a set uses. */
-static struct nsset init_nsset = {1,           &init_mntns, &init_netns,
-                                  &init_utsns, &init_ipcns, &init_pidns};
+static struct nsset init_nsset = {1,           &init_mntns, &init_netns,   &init_utsns,
+                                  &init_ipcns, &init_pidns, &init_cgroupns};
 
 /* The inode number the next namespace made is given. */
 static uint32_t next_inum = NS_FIRST_DYNAMIC;
@@ -95,16 +97,18 @@ static struct mntns *mnt_list;
 /* The live user namespaces but the first, which `userns_charged` counts. */
 static struct userns *user_list;
 
-static const char *const kind_names[NS_KINDS] = {"user", "pid", "mnt", "net", "uts", "ipc"};
+static const char *const kind_names[NS_KINDS] = {"user", "pid", "mnt",   "net",
+                                                 "uts",  "ipc", "cgroup"};
 
-static const uint32_t kind_flags[NS_KINDS] = {CLONE_NEWUSER, CLONE_NEWPID, CLONE_NEWNS,
-                                              CLONE_NEWNET,  CLONE_NEWUTS, CLONE_NEWIPC};
+static const uint32_t kind_flags[NS_KINDS] = {CLONE_NEWUSER,  CLONE_NEWPID, CLONE_NEWNS,
+                                              CLONE_NEWNET,   CLONE_NEWUTS, CLONE_NEWIPC,
+                                              CLONE_NEWCGROUP};
 
 /** Whether `c` is one of the first namespaces, which are never freed. */
 static int ns_first(const struct ns_common *c)
 {
     return c == &init_userns.c || c == &init_pidns.c || c == &init_mntns.c || c == &init_netns.c ||
-           c == &init_utsns.c || c == &init_ipcns.c;
+           c == &init_utsns.c || c == &init_ipcns.c || c == &init_cgroupns.c;
 }
 
 /** Take a reference to `c`. */
@@ -177,6 +181,9 @@ void ns_put(struct ns_common *c)
     case NS_IPC:
         ipc_ns_gone((struct ipcns *)c);
         break;
+    case NS_CGROUP:
+        cgroup_put(((struct cgroupns *)c)->root);
+        break;
     default:
         break;
     }
@@ -235,6 +242,18 @@ struct utsns *proc_utsns(const process_t *p)
 struct ipcns *proc_ipcns(const process_t *p)
 {
     return proc_nsset(p)->ipc;
+}
+
+struct cgroupns *proc_cgroupns(const process_t *p)
+{
+    return proc_nsset(p)->cgroup;
+}
+
+/** The root of the cgroup hierarchy `p` sees, borrowed, or NULL for the
+ * hierarchy's own (`cgroup_register_namespace`). The big lock is held. */
+static struct cgroup *cgroupns_root_of(const struct process *p)
+{
+    return proc_cgroupns(p)->root;
 }
 
 /* ---- ids ---- */
@@ -1193,6 +1212,7 @@ static void nsset_put(struct nsset *s)
     ns_put(&s->uts->c);
     ns_put(&s->ipc->c);
     ns_put(&s->pid_children->c);
+    ns_put(&s->cgroup->c);
     kfree(s);
 }
 
@@ -1257,6 +1277,7 @@ void ns_start(void)
 {
     int rc = sysctl_register(&max_user_def);
 
+    cgroup_register_namespace(cgroupns_root_of);
     if (rc != 0) {
         klog(KLOG_ERR, "ns", "refused: user/max_user_namespaces: %d", rc);
     }
@@ -1380,11 +1401,13 @@ static struct nsset *nsset_copy(const struct nsset *from, uint32_t flags, struct
     s->uts = from->uts;
     s->ipc = from->ipc;
     s->pid_children = from->pid_children;
+    s->cgroup = from->cgroup;
     ns_get(&s->mnt->c);
     ns_get(&s->net->c);
     ns_get(&s->uts->c);
     ns_get(&s->ipc->c);
     ns_get(&s->pid_children->c);
+    ns_get(&s->cgroup->c);
     if (flags & CLONE_NEWNS) {
         struct mntns *m = mntns_new(from->mnt, owner, uid, err);
 
@@ -1446,6 +1469,18 @@ static struct nsset *nsset_copy(const struct nsset *from, uint32_t flags, struct
         }
         ns_put(&s->pid_children->c);
         s->pid_children = pn;
+    }
+    if (flags & CLONE_NEWCGROUP) {
+        struct cgroupns *g = ns_new(sizeof(*g), NS_CGROUP, owner);
+
+        if (!g) {
+            *err = -ENOMEM;
+            goto fail;
+        }
+        g->root = cgroup_member(current_proc);
+        cgroup_get(g->root);
+        ns_put(&s->cgroup->c);
+        s->cgroup = g;
     }
     return s;
 fail:
@@ -1908,6 +1943,9 @@ struct ns_common *ns_of(const process_t *p, int kind)
     case NS_IPC:
         c = &proc_ipcns(p)->c;
         break;
+    case NS_CGROUP:
+        c = &proc_cgroupns(p)->c;
+        break;
     default:
         return NULL;
     }
@@ -2006,6 +2044,10 @@ static int32_t setns_commit(process_t *self, struct ns_common *const ns[NS_KINDS
         case NS_UTS:
             ns_put(&set->uts->c);
             set->uts = (struct utsns *)c;
+            break;
+        case NS_CGROUP:
+            ns_put(&set->cgroup->c);
+            set->cgroup = (struct cgroupns *)c;
             break;
         default:
             ns_put(&set->ipc->c);

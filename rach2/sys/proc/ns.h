@@ -12,8 +12,9 @@
  * maps user and group ids and scopes privilege; a PID namespace numbers its
  * processes from 1; a mount namespace has its own mount table; a network
  * namespace its own sockets and no interface; a UTS namespace its own host
- * and domain names; and an IPC namespace its own System V objects and POSIX
- * message queues. See ns.Readme.md.
+ * and domain names; an IPC namespace its own System V objects and POSIX
+ * message queues; and a cgroup namespace its own root of the cgroup
+ * hierarchy, below which its processes see their groups. See ns.Readme.md.
  *
  * A process's ids, privilege checks and file owners stay the kernel's, those
  * of the first namespaces, throughout; a user namespace changes what the
@@ -21,13 +22,14 @@
  * the first namespace of that kind.
  */
 
-#define NS_USER  0
-#define NS_PID   1
-#define NS_MNT   2
-#define NS_NET   3
-#define NS_UTS   4
-#define NS_IPC   5
-#define NS_KINDS 6
+#define NS_USER   0
+#define NS_PID    1
+#define NS_MNT    2
+#define NS_NET    3
+#define NS_UTS    4
+#define NS_IPC    5
+#define NS_CGROUP 6
+#define NS_KINDS  7
 
 /* The id extents a map of a user namespace may have, as /proc/PID/uid_map
  * takes them since Linux 4.15; and those a map keeps in the namespace's
@@ -152,6 +154,16 @@ struct ipcns {
     struct vfs_mount *mq; /* the namespace's private mqueue mount */
 };
 
+struct cgroup;
+
+struct cgroupns {
+    struct ns_common c;
+    /* The group its maker was in when it was made, held, which its
+     * processes see as the root of the hierarchy; NULL in the first, whose
+     * root is the hierarchy's. */
+    struct cgroup *root;
+};
+
 /* The namespaces of a process besides its user and PID namespaces, shared by
  * the processes that inherit them and changed by a copy, as Linux's nsproxy
  * is: `pid_children` is the PID namespace its next children are made in. */
@@ -162,6 +174,7 @@ struct nsset {
     struct utsns *uts;
     struct ipcns *ipc;
     struct pidns *pid_children;
+    struct cgroupns *cgroup;
 };
 
 /* The first namespace of each kind, static and never freed. */
@@ -171,6 +184,7 @@ extern struct mntns init_mntns;
 extern struct netns init_netns;
 extern struct utsns init_utsns;
 extern struct ipcns init_ipcns;
+extern struct cgroupns init_cgroupns;
 
 /** The namespaces of `p`, the first of their kinds where `p` has none of
  * its own. */
@@ -193,6 +207,7 @@ struct mntns *mntns_get(struct mntns *ns);
 struct netns *proc_netns(const process_t *p);
 struct utsns *proc_utsns(const process_t *p);
 struct ipcns *proc_ipcns(const process_t *p);
+struct cgroupns *proc_cgroupns(const process_t *p);
 
 /**
  * Whether `p` has privilege in the user namespace `ns`, NULL for the first,
@@ -482,8 +497,9 @@ void ns_reaper_gone(const process_t *p);
 #define CLONE_NEWUSER   0x10000000u
 #define CLONE_NEWPID    0x20000000u
 #define CLONE_NEWNET    0x40000000u
-#define CLONE_NEW_ANY \
-    (CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET)
+#define CLONE_NEW_ANY                                                                          \
+    (CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET | \
+     CLONE_NEWCGROUP)
 
 /**
  * The namespace of kind `kind` of the process `p`, with a reference the

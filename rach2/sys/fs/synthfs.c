@@ -931,7 +931,7 @@ static int synth_pid_file(struct comp name, int task)
 
 /* The names of /proc/<pid>/ns's links, in the order of proc/ns.h's NS_
  * kinds. */
-static const char *const ns_names[] = {"user", "pid", "mnt", "net", "uts", "ipc"};
+static const char *const ns_names[] = {"user", "pid", "mnt", "net", "uts", "ipc", "cgroup"};
 
 const char *synth_ns_name(int kind)
 {
