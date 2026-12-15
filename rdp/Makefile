@@ -72,7 +72,20 @@ CAPTURE_LIB = $(BUILD)/librdpcapture.a
 
 OBJECTS = $(CAPTURE_OBJ) $(BUILD)/capture/capdump.o $(TOOL_OBJ)
 
-.PHONY: all capture clean
+GRAPHICS_CASES = ../tests/system/rdp/graphics
+
+.PHONY: all capture clean graphics-cases
+
+graphics-cases: $(BUILD)/damage-case $(BUILD)/encoder-case $(BUILD)/desktop-case
+
+$(BUILD)/damage-case: $(GRAPHICS_CASES)/damage.c $(CAPTURE_LIB)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+$(BUILD)/encoder-case: $(GRAPHICS_CASES)/encoder.c $(CAPTURE_LIB)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+$(BUILD)/desktop-case: $(GRAPHICS_CASES)/desktop.c $(CAPTURE_LIB)
+	$(CC) $(CFLAGS) -I ../tests/graphics/screencast -o $@ $^ $(LDLIBS)
 
 all: capture
 
