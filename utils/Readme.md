@@ -39,6 +39,8 @@ On a boot with `rach2.console=term` ([the kernel command line](../rach2/cmdline.
 
 `init` reads optional `/etc/vconsole.conf` once before the first console session. It applies the keymaps, repeat and Num Lock settings with kbd's tools, with their standard input on `/dev/console`; after a failed command it tries the US map, since a failed map load can leave partial changes. A missing file keeps the kernel's defaults. The assignments and limits are in [vconsole.conf(5)](../man/man5/vconsole.conf.5); `vconsole.c` reads them without a shell and forms the argument vectors.
 
+A NixOS root takes its `/sbin/init` from [`nix-init/`](nix-init/Readme.md) instead: a static x86-64 program that makes the early mounts, binds the store and the homes from the data partition and starts the NixOS generation its record names as process 1.
+
 ### Accounts
 
 * [login(1)](../man/man1/login.1) asks for a name and a password at the console and starts the account's shell.

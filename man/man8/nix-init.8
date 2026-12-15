@@ -1,0 +1,185 @@
+.Dd December 16, 2026
+.Dt NIX-INIT 8
+.Os
+.Sh NAME
+.Nm nix-init
+.Nd start a NixOS generation as process 1 from a root image
+.Sh SYNOPSIS
+.Nm /sbin/init
+.Sh DESCRIPTION
+.Nm
+is process 1 of a NixOS system whose root is an ext2 image on the data
+partition, booted with
+.Ql rach2.rootimage=SPEC:/PATH ,
+under which the kernel leaves the partition mounted at
+.Pa /data .
+It is that image's
+.Pa /sbin/init .
+It makes the early mounts that a NixOS generation expects and the kernel
+has not made, binds the store and the homes from the data partition,
+reads the record that names the generation, and executes the generation's
+.Pa init ,
+NixOS's stage 2, in its own place, so that the generation runs as
+process 1.
+.Pp
+The steps, in order:
+.Bl -enum
+.It
+Read and check the record,
+.Pa /etc/rach2/generation .
+.It
+Check that
+.Pa /data/nix/store
+is a directory.
+.It
+Mount a tmpfs on
+.Pa /run
+with
+.Dv MS_NOSUID ,
+.Dv MS_NODEV ,
+.Dv MS_STRICTATIME
+and
+.Ql mode=755,size=25% ,
+and another on
+.Pa /run/keys
+with
+.Dv MS_NOSUID ,
+.Dv MS_NODEV
+and
+.Ql mode=750 .
+.It
+Bind
+.Pa /data/nix
+on
+.Pa /nix
+and
+.Pa /data/home
+on
+.Pa /home .
+.It
+Check the generation: a directory, reached through
+.Pa /nix ,
+whose
+.Pa init
+is an executable regular file, and which has no
+.Pa prepare-root ,
+the stage 2 of a generation built for an initrd, whose
+.Pa init
+is systemd itself.
+.It
+Execute
+.Pa PATH/init
+with that path as its first argument, its own further arguments after
+it, and the environment the kernel gave it.
+.El
+.Pp
+Each mount point that is missing is made, with mode 0755.
+When any step fails,
+.Nm
+writes one line on the console, waits ten seconds so that it can be
+read, and restarts the machine with
+.Xr reboot 2 ,
+so that the boot loader chooses again.
+It never starts a shell.
+It never exits: a restart the kernel refuses is asked for again after
+the same pause.
+.Pp
+Run as any other process,
+.Nm
+changes nothing and exits with status 2.
+.Ss The record
+.Pa /etc/rach2/generation
+is exactly one line: the generation's store path and a newline, with no
+other byte.
+The path is
+.Pa /nix/store/HASH-NAME ,
+where HASH is 32 characters of Nix's base-32 alphabet,
+.Ql 0123456789abcdfghijklmnpqrsvwxyz ,
+and NAME is 1 to 211 letters, digits and
+.Ql +-._?=
+that does not begin with a dot, so the file has at most 256 bytes.
+It is a generation's top level, as
+.Ql readlink /nix/var/nix/profiles/system-N-link
+prints it, built with
+.Ql boot.initrd.enable = false .
+.Pp
+A writer puts the line in a new file in
+.Pa /etc/rach2 ,
+flushes it, renames it over the record and flushes the directory, so
+that a power cut leaves the old record or the new one; a record cut
+short has no newline and is refused.
+The record is not a root of Nix's garbage collector, so the writer keeps
+the generation it names alive, as a link of the system profile does.
+.Sh FILES
+.Bl -tag -width /etc/rach2/generation
+.It Pa /etc/rach2/generation
+The record, on the root image.
+.It Pa /data/nix
+The store and Nix's state, bound on
+.Pa /nix .
+.It Pa /data/home
+The homes, bound on
+.Pa /home .
+.El
+.Sh EXIT STATUS
+As process 1,
+.Nm
+does not exit.
+Run as any other process, it exits with status 2.
+.Sh DIAGNOSTICS
+Before the generation starts:
+.Dl nix-init: starting PATH/init
+.Pp
+A fault is one line,
+.Ql nix-init: REASON: DETAIL; restarting ,
+where REASON and DETAIL are one of:
+.Bl -tag -width "bad generation"
+.It Li no record
+.Ql /etc/rach2/generation: ERROR :
+the record cannot be opened or read.
+.It Li bad record
+.Ql /etc/rach2/generation:
+and
+.Ql empty ,
+.Ql longer than a store path ,
+.Ql no newline at its end ,
+.Ql more than one line
+or
+.Ql not a store path .
+.It Li no store
+.Ql /data/nix/store: ERROR :
+the store is not there or is not a directory, as when the boot did not
+come through
+.Ql rach2.rootimage= .
+.It Li cannot mount
+.Ql TARGET: ERROR
+for a tmpfs or a mount point that cannot be made, and
+.Ql SOURCE on TARGET: ERROR
+for a bind.
+.It Li no generation
+.Ql PATH: ERROR
+or
+.Ql PATH/init: ERROR :
+the generation or its
+.Pa init
+is not there, is of the wrong type, or cannot be executed.
+.It Li bad generation
+.Ql PATH: built for an initrd, so its init is systemd .
+.It Li cannot start
+.Ql PATH/init: ERROR :
+.Xr execve 2
+failed, as it does when the interpreter on the script's first line is not
+in the store.
+.El
+.Pp
+.Ql nix-init: restart: ERROR
+says that the kernel refused the restart.
+Run as any other process:
+.Dl nix-init: not process 1; it is the first program of a NixOS root
+.Sh SEE ALSO
+.Xr execve 2 ,
+.Xr mount 2 ,
+.Xr reboot 2 ,
+.Xr disk 7 ,
+.Xr bootctl 8 ,
+.Xr init 8
