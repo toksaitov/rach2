@@ -6622,7 +6622,7 @@
         {"assertion_id": "unknown-device", "checks": "the nodes of 4000:70000 and 8:1, numbers no device has, fail to open with ENXIO", "source": "program"},
         {"assertion_id": "kind-before-path", "checks": "with a null path, a directory kind fails with EPERM and an unknown kind with EINVAL before the path's EFAULT, which a FIFO gets", "source": "program"},
         {"assertion_id": "refusals", "checks": "an unknown kind EINVAL, a directory EPERM, an existing name or symbolic link EEXIST, a missing parent ENOENT, a parent that is a file ENOTDIR, and a name under /dev EROFS", "source": "program"},
-        {"assertion_id": "nonroot-device", "checks": "a caller of uid 1000 gets EPERM for a device node and makes a FIFO", "source": "program"},
+        {"assertion_id": "nonroot-device", "checks": "a caller of uid 1000 gets EPERM for a device node and makes a FIFO and the character device 0:0, an overlay's whiteout", "source": "program"},
         {"assertion_id": "nodev-eacces", "checks": "a device node made on /dev/shm, which is nodev, fails to open with EACCES and is removed", "source": "program"},
         {"assertion_id": "unmount", "checks": "the tmpfs unmounts", "source": "program"}
       ],

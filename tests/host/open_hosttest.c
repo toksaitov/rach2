@@ -23,6 +23,7 @@
  *   the end of another thread's call, and a dup2 whose source is closed
  *   while the replacement of its target sleeps;
  * - the errors of an open, a dup and a dup2 that get no descriptor;
+ * - the device policy mknod asks, and what it makes without asking;
  * - an unlink and a rename on the KRFFS root of a file an open is
  *   installing or a program runs from;
  * - the release of a program's file that lost its name, under the root's
@@ -6383,6 +6384,58 @@ static void dac_capabilities(void)
     proc.cap_lost[0] = 0;
 }
 
+/* The device policy of `mknod_policy_row`: what it answers, how often it was
+ * asked, and for what. */
+static struct {
+    int answer;
+    int asked;
+    int block;
+    uint32_t major;
+    uint32_t minor;
+    unsigned access;
+} policy;
+
+/** The device policy, as devfs asks one that is set. */
+int devfs_check(int block, uint32_t major, uint32_t minor, unsigned access)
+{
+    policy.asked++;
+    policy.block = block;
+    policy.major = major;
+    policy.minor = minor;
+    policy.access = access;
+    return policy.answer;
+}
+
+/**
+ * mknod asks the device policy of a device alone, with the number its wide
+ * encoding names and the right to make nodes, after it has refused a caller
+ * who is not root, and answers what the policy does: a refusal is -EPERM and
+ * no policy 0. The character device 0:0, an overlay's whiteout, is made by
+ * anyone and asks nothing.
+ */
+static void mknod_policy_row(void)
+{
+    uint32_t uid = proc.euid, dev = (4000u << 8) | (70000u & 0xFFu) | ((70000u & ~0xFFu) << 12);
+
+    proc.euid = 0;
+    proc.cap_lost[0] = 0;
+    check(mknod_policy(S_IFCHR, dev) == 0 && policy.asked == 1 && !policy.block &&
+              policy.major == 4000 && policy.minor == 70000 && policy.access == DEVFS_ACC_MKNOD,
+          "mknod asks the policy for the device's number and the right to make it");
+    policy.answer = -EPERM;
+    check(mknod_policy(S_IFBLK, 0x801) == -EPERM && policy.asked == 2 && policy.block &&
+              policy.major == 8 && policy.minor == 1,
+          "a policy that refuses a block device refuses its node");
+    check(mknod_policy(S_IFIFO, 0x801) == 0 && mknod_policy(0, 0x801) == 0 &&
+              mknod_policy(S_IFCHR, 0) == 0 && policy.asked == 2,
+          "a FIFO, a file and an overlay's whiteout ask no policy");
+    proc.euid = 1000;
+    check(mknod_policy(S_IFCHR, 0x103) == -EPERM && policy.asked == 2 &&
+              mknod_policy(S_IFCHR, 0) == 0,
+          "a caller who is not root makes a whiteout alone");
+    proc.euid = uid;
+}
+
 int main(int argc, char **argv)
 {
     mount.type = &mounted_type;
@@ -6403,6 +6456,11 @@ int main(int argc, char **argv)
     covered_cwd();
     open_permission_order();
     dac_capabilities();
+    mknod_policy_row();
+    if (argc == 2 && __builtin_strcmp(argv[1], "--mknod-policy-only") == 0) {
+        printf("open-hosttest: mknod policy: %s\n", failures ? "fail" : "pass");
+        return failures != 0;
+    }
     if (argc == 2 && __builtin_strcmp(argv[1], "--attribute-open-only") == 0) {
         truncation();
         read_only_order();

@@ -399,6 +399,13 @@ int wq_wait_event_sigflag(wait_queue_t *wq, wq_cond_fn cond, void *arg, const ch
     return model_sleep(wq, cond, arg);
 }
 
+/** A wait that no signal but SIGKILL ends, which the model never sends. */
+int wq_wait_event_killable(wait_queue_t *wq, wq_cond_fn cond, void *arg, const char *name)
+{
+    (void)name;
+    return model_sleep(wq, cond, arg);
+}
+
 /** Whether a signal ends the wait whose flag was set: 0 for each signal
  * `ignored` counts, which the kernel discards, and 1 after them. It reads
  * and changes the signal state, so it is asked under the big lock, and with
