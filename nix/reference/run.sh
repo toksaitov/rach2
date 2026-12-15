@@ -20,9 +20,9 @@
 # the guest's keyboard in turn, its keys joined by `+` and named as QEMU's
 # qcodes, such as `ctrl+alt+t`, `shift+a` or `ret`; `type` presses the keys of
 # TEXT, which is ASCII, on a US keyboard; `click` moves the pointer to pixel X,
-# Y of the 1366x768 screen and clicks its left button. `stop` shuts the guest down
-# and keeps its disk; `reset` removes the disk too, so that the next start is
-# a first boot.
+# Y of the 1366x768 screen and clicks its left button. `stop` shuts the guest
+# down and keeps its disk; `reset` removes the disk too, so that the next
+# start is a first boot.
 #
 # The guest reads the host's /nix/store through virtiofs, and writes to a disk
 # of its own. Its state is in `build/reference`, or the directory
