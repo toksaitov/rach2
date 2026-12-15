@@ -97,6 +97,14 @@ static process_t proc;
 static int udp_answer; /* what `udp_tx` answers */
 struct percpu cpu_table[NR_CPUS] = {{.current = &proc}};
 
+/** The log of a registration, which no row reads. */
+void klog(int level, const char *subsystem, const char *format, ...)
+{
+    (void)level;
+    (void)subsystem;
+    (void)format;
+}
+
 /** Every socket here is in the first network namespace. */
 int socket_outside(const struct socket *s)
 {

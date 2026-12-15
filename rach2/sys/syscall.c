@@ -264,6 +264,19 @@ void syscall_unlock(int abi, syscall_fn_t handler)
     }
 }
 
+#if defined(IA32_SYSCALL_TABLE_SIZE)
+/** Check the i386 number `nr` of a call for x86-64's i386 table: 0 when it
+ * is -1, for none, or a free entry; -EINVAL past the table, -EEXIST for one
+ * taken. */
+static int syscall_compat_free(int nr)
+{
+    if (nr >= IA32_SYSCALL_TABLE_SIZE) {
+        return -EINVAL;
+    }
+    return nr >= 0 && _ia32_syscall_table[nr] ? -EEXIST : 0;
+}
+#endif
+
 int syscall_register(const struct syscall_def *def)
 {
 #if defined(__x86_64__)
@@ -271,34 +284,30 @@ int syscall_register(const struct syscall_def *def)
 #else
     int nr = def->nr_i386;
 #endif
-#if defined(IA32_SYSCALL_TABLE_SIZE)
-    int compat = def->nr_i386;
-#else
-    int compat = -1;
-#endif
+    int rc;
 
-    if (nr >= SYSCALL_TABLE_SIZE || (nr < 0 && compat < 0)) {
+    if (nr >= SYSCALL_TABLE_SIZE) {
         return -EINVAL;
     }
     if (nr >= 0 && _syscall_table[nr]) {
         return -EEXIST;
     }
 #if defined(IA32_SYSCALL_TABLE_SIZE)
-    if (compat >= IA32_SYSCALL_TABLE_SIZE) {
-        return -EINVAL;
-    }
-    if (compat >= 0 && _ia32_syscall_table[compat]) {
-        return -EEXIST;
-    }
-    if (compat >= 0) {
+    rc = nr < 0 && def->nr_i386 < 0 ? -EINVAL : syscall_compat_free(def->nr_i386);
+    if (rc == 0 && def->nr_i386 >= 0) {
+        int compat = def->nr_i386;
+
         _ia32_syscall_table[compat] = def->compat ? def->compat : def->native;
         if (def->unlocked) {
             _ia32_syscall_unlocked[compat / 32] |= 1u << (compat % 32);
         }
     }
 #else
-    (void)compat;
+    rc = nr < 0 ? -EINVAL : 0;
 #endif
+    if (rc != 0) {
+        return rc;
+    }
     if (nr >= 0) {
         _syscall_table[nr] = def->native;
         if (def->unlocked) {
