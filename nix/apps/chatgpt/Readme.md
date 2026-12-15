@@ -9,3 +9,5 @@ Open ChatGPT from the Accessories menu. The `codex:` scheme returns the browser'
 ## Tests
 
 Run `sh ../prove-assistant.sh chatgpt` in a disposable graphical login. It launches the menu entry, checks the scheme registration, opens a local test link through it and starts the app again. Observe the window each time. The real callback, ChatGPT mode, attaching a file with the chooser and reopening a conversation require the owner's sign-in. Use a scratch text file for the attachment.
+
+The Linux guest opened the sign-in window from the Xfce menu and reopened it after a restart. It registered the `codex:` handler and created browser state in the desktop account.
