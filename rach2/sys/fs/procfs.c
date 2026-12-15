@@ -1740,10 +1740,9 @@ int procfs_fd_ref(const struct vpath *vp, struct vfs_ref *out, char *path, uint3
 }
 
 /**
- * Append to `t` the bytes of `mm` from `start` to `end`, at most 128 KiB, or,
- * when `to_nul` is set, through the first NUL among them, that NUL included:
- * the strings of a program's arguments or its environment, as its initial
- * stack has them.
+ * Append to `t` the bytes of `mm` from `start` to `end`, or, when `to_nul`
+ * is set, through the first NUL among them, that NUL included: the strings
+ * of a program's arguments, as its initial stack has them.
  *
  * The caller holds a user's count of `mm` for the reads, which may sleep,
  * bringing in a page of a file the process maps; the process may end, be
@@ -1758,9 +1757,6 @@ static void ap_memory(struct procfs_text *t, struct mm *mm, uintptr_t start, uin
 {
     char chunk[128];
 
-    if (end > start + 131072u) {
-        end = start + 131072u;
-    }
     while (start < end) {
         uintptr_t page_left = (uintptr_t)PAGE_SIZE - (start & ((uintptr_t)PAGE_SIZE - 1));
         uint32_t n =
@@ -1791,7 +1787,7 @@ static void ap_memory(struct procfs_text *t, struct mm *mm, uintptr_t start, uin
  * what it wrote, as on Linux. One whose last argument no longer ends in a
  * NUL has set a title over them, as setproctitle(3) and Perl's $0 do, which
  * may run on into the environment strings that follow them; then, as Linux
- * does (fs/proc/base.c, get_mm_cmdline), the title alone shows: the first
+ * does (fs/proc/base.c, get_mm_proctitle), the title alone shows: the first
  * page from the first argument, within the arguments and an environment
  * that follows them, up to its first NUL. A process with no address space,
  * or none of its arguments kept, shows its name as the one argument.
@@ -1837,31 +1833,6 @@ static int procfs_gen_cmdline(struct procfs_text *t, int pid)
     }
     if (t->len > 0) {
         ap_ch(t, '\0'); /* argv[0] terminator */
-    }
-    return t->len;
-}
-
-/** /proc/<pid>/environ: the environment strings of the initial stack, each
- * ended by a NUL; -EACCES for a caller `procfs_may_read_mem` refuses. */
-static int procfs_gen_environ(struct procfs_text *t, int pid)
-{
-    process_t *p = procfs_proc(pid);
-    struct mm *mm;
-
-    if (!p) {
-        return -ENOENT;
-    }
-    if (!procfs_may_read_mem(p)) {
-        return -EACCES;
-    }
-    mm = p->mm;
-    if (mm && mm->env_end > mm->env_start) {
-        uintptr_t start = mm->env_start;
-        uintptr_t end = mm->env_end;
-
-        mm_get(mm);
-        ap_memory(t, mm, start, end, 0);
-        procfs_mm_put(mm);
     }
     return t->len;
 }
@@ -8873,6 +8844,109 @@ static void procfs_close(fd_entry_t *e)
 static const struct file_ops procfs_file_ops = {
     procfs_read, procfs_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL, 0};
 
+static struct mm *procfs_mem_mm(const struct procfs_file *f);
+
+/**
+ * Whether the arguments of `mm`, on which the caller holds a user's count,
+ * are as the program was given them, in `*start` and `*end`: their last
+ * byte is the NUL of the last one. A program that set a title over them has
+ * it elsewhere (`procfs_gen_cmdline`). Reads memory, which may sleep.
+ */
+static int cmdline_whole(struct mm *mm, uintptr_t *start, uintptr_t *end)
+{
+    char last = '\0';
+
+    *start = mm->arg_start;
+    *end = mm->arg_end;
+    return paging_access(mm, *end - 1, &last, 1, PAGING_ACCESS_KILLABLE) != 0 || last == '\0';
+}
+
+/**
+ * Read /proc/<pid>/environ or cmdline at the description's offset, which
+ * moves past what is read, from the memory of the process as it is then and
+ * with no limit on its length, as Linux's `environ_read` and
+ * `get_mm_cmdline` do (fs/proc/base.c in 6.12): a collector that looks for
+ * the packages running programs use must see every string. The environment
+ * is that of the address space the open allowed, and empty once nothing
+ * runs in it; the arguments are those of the process's present one. A title
+ * set over the arguments, and the name of a process that has none, are read
+ * from a text (`procfs_gen_cmdline`). A page that cannot be read ends the
+ * file there. The bytes read, 0 at the end, -ESRCH for the arguments of a
+ * process that is gone, or -EFAULT when none could be copied.
+ */
+static int32_t procfs_strings_read(fd_entry_t *e, char __user *buf, uint32_t count)
+{
+    struct procfs_file *f = (struct procfs_file *)e->priv;
+    uint64_t off = e->ofd->offset;
+    uintptr_t start, end;
+    struct mm *mm;
+    uint32_t done = 0;
+    char piece[256];
+    int rc = 0;
+
+    if (f->origin_file == SYNTH_PROC_ENVIRON) {
+        mm = procfs_mem_mm(f);
+        if (!mm) {
+            return 0;
+        }
+        start = mm->env_start;
+        end = mm->env_end;
+    } else {
+        process_t *p = procfs_proc(procfs_held_pid(&f->own));
+
+        if (!p) {
+            return -ESRCH;
+        }
+        mm = p->mm;
+        if (!mm || mm->arg_end <= mm->arg_start) {
+            return procfs_read(e, buf, count);
+        }
+        mm_get(mm);
+        if (!cmdline_whole(mm, &start, &end)) {
+            procfs_mm_put(mm);
+            return procfs_read(e, buf, count);
+        }
+    }
+    if (end <= start || off >= end - start) {
+        procfs_mm_put(mm);
+        return 0;
+    }
+    start += (uintptr_t)off;
+    while (done < count && start < end) {
+        uint32_t n = count - done < sizeof(piece) ? count - done : (uint32_t)sizeof(piece);
+
+        if (n > end - start) {
+            n = (uint32_t)(end - start);
+        }
+        if (n > PAGE_SIZE - (start & (PAGE_SIZE - 1u))) {
+            n = (uint32_t)(PAGE_SIZE - (start & (PAGE_SIZE - 1u)));
+        }
+        if (paging_access(mm, start, piece, n, PAGING_ACCESS_KILLABLE) != 0) {
+            break;
+        }
+        if (copy_to_user(buf + done, piece, n) != 0) {
+            rc = -EFAULT;
+            break;
+        }
+        done += n;
+        start += n;
+    }
+    procfs_mm_put(mm);
+    e->ofd->offset = off + done;
+    return done > 0 ? (int32_t)done : rc;
+}
+
+static const struct file_ops procfs_strings_ops = {
+    procfs_strings_read, procfs_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL, 0};
+
+/** Whether `vp` is a file of a process whose reads go to the process's
+ * memory (`procfs_strings_read`), and so has no text at its open. */
+static int procfs_is_strings(const struct vpath *vp)
+{
+    return vp->kind == VNODE_PROC_FILE &&
+           (vp->procfile == SYNTH_PROC_ENVIRON || vp->procfile == SYNTH_PROC_CMDLINE);
+}
+
 /** Read the PCI config file afresh at every offset, including pread. */
 static int32_t procfs_pciconfig_read(fd_entry_t *e, char __user *buf, uint32_t count)
 {
@@ -12485,8 +12559,6 @@ static int procfs_gen_pid_file(struct procfs_text *t, int pid, const struct vpat
         return procfs_gen_statm(t, pid);
     case SYNTH_PROC_AUXV:
         return procfs_gen_auxv(t, pid);
-    case SYNTH_PROC_ENVIRON:
-        return procfs_gen_environ(t, pid);
     case SYNTH_PROC_PIDMOUNTS:
         return procfs_gen_mounts(t);
     case SYNTH_PROC_MOUNTINFO:
@@ -12811,6 +12883,84 @@ static int sysfs_read_refused(const struct vpath *vp, int flags)
     return !sysfs_file_may(sysfs_attr_mode(vp->sysent, vp->procfile), sysfs_open_acc(flags & ~3));
 }
 
+/** Judge the open of process `pid`'s environ or cmdline, whose reads go to
+ * its memory (`procfs_strings_read`): 0, with the address space of an
+ * environ held in `f`, taken before any sleep, as it was judged; -ENOENT for
+ * a process that is gone, or -EACCES (`procfs_may_read_mem`). */
+static int procfs_open_strings(struct procfs_file *f, const struct vpath *vp, int pid)
+{
+    process_t *p;
+
+    if (vp->procfile != SYNTH_PROC_ENVIRON) {
+        return 0;
+    }
+    p = procfs_proc(pid);
+    if (!p) {
+        return -ENOENT;
+    }
+    if (!procfs_may_read_mem(p)) {
+        return -EACCES;
+    }
+    if (p->mm) {
+        f->mm = p->mm;
+        mm_hold(f->mm);
+    }
+    return 0;
+}
+
+/** Note in `f` what the file `vp` of process `pid` is made from, with the
+ * generator's `key`, so that a later read can make it again. */
+static void procfs_note_origin(struct procfs_file *f, const struct vpath *vp, int pid, int key)
+{
+    const struct procfs_global *g = procfs_global_find(vp->kind, 0);
+
+    f->vp = *vp;
+    f->gen_pid = pid;
+    f->origin_pid = key;
+    f->origin_task = vp->tid != 0 ? procfs_resolve_pid(vp->pid, vp->pidns_ino) : 0;
+    if (g) {
+        f->origin_file = g->origin;
+    } else if (vp->kind == VNODE_PROC_SYS_FILE) {
+        f->origin_file = SYNTH_PROC_SYSCTL;
+    } else if (vp->kind == VNODE_SYS_FILE) {
+        f->origin_file = SYNTH_SYS_UEVENT;
+        f->origin_task = vp->sysent << 8 | vp->procfile;
+    } else {
+        f->origin_file = vp->procfile;
+    }
+}
+
+/** Fill the new `f` for an open of `vp`, a file of process `pid` when it is
+ * one of a process: its first text, unless its reads take none, and what it
+ * is made from. 0, or the open's error with nothing held. */
+static int procfs_open_text(struct procfs_file *f, const struct vpath *vp, int pid)
+{
+    struct procfs_text text;
+    int len, key = pid;
+
+    text.buf = NULL;
+    f->stale = procfs_is_strings(vp) ||
+               (vp->kind == VNODE_PROC_FILE && vp->procfile == SYNTH_PROC_SYSCALL);
+    if (procfs_is_strings(vp)) {
+        len = procfs_open_strings(f, vp, pid);
+    } else {
+        len = procfs_render(&text, vp, pid, &key);
+        if (len == -EPERM && f->stale) {
+            /* The ptrace check is the read's, as Linux's lock_trace. */
+            text.buf = NULL;
+            len = 0;
+        }
+    }
+    if (len < 0) {
+        return len;
+    }
+    f->data = text.buf;
+    f->len = len;
+    f->fresh = 1;
+    procfs_note_origin(f, vp, pid, key);
+    return 0;
+}
+
 /**
  * The checks of the flags are in the order that gives the errno of a
  * regular file that exists: O_CREAT with O_EXCL is -EEXIST first, then
@@ -12828,10 +12978,8 @@ int procfs_open(const struct vpath *vp, int flags)
 {
     int pid = 0;
     struct procfs_file *f = NULL;
-    const struct procfs_global *g;
-    struct procfs_text text;
     fd_entry_t *e;
-    int fd, len, key;
+    int fd, len;
 
     if (procfs_needs_pid(vp->kind)) {
         pid = procfs_resolve_id(vp);
@@ -12862,39 +13010,15 @@ int procfs_open(const struct vpath *vp, int flags)
     if (!f) {
         return -ENOMEM;
     }
-    key = pid;
-    f->stale = vp->kind == VNODE_PROC_FILE && vp->procfile == SYNTH_PROC_SYSCALL;
-    len = procfs_render(&text, vp, pid, &key);
-    if (len == -EPERM && f->stale) {
-        /* The ptrace check is the read's, as Linux's lock_trace. */
-        text.buf = NULL;
-        len = 0;
-    }
+    len = procfs_open_text(f, vp, pid);
     if (len < 0) {
         kfree(f);
         return len;
     }
-    f->data = text.buf;
-    f->len = len;
-    f->fresh = 1;
-    f->vp = *vp;
-    f->gen_pid = pid;
-    f->origin_pid = key;
-    f->origin_task = vp->tid != 0 ? procfs_resolve_pid(vp->pid, vp->pidns_ino) : 0;
-    g = procfs_global_find(vp->kind, 0);
-    if (g) {
-        f->origin_file = g->origin;
-    } else if (vp->kind == VNODE_PROC_SYS_FILE) {
-        f->origin_file = SYNTH_PROC_SYSCTL;
-    } else if (vp->kind == VNODE_SYS_FILE) {
-        f->origin_file = SYNTH_SYS_UEVENT;
-        f->origin_task = vp->sysent << 8 | vp->procfile;
-    } else {
-        f->origin_file = vp->procfile;
-    }
 
     fd = fd_alloc(current_proc->fds);
     if (fd < 0) {
+        mm_unhold(f->mm);
         kfree(f->data);
         kfree(f);
         return fd;
@@ -12903,7 +13027,7 @@ int procfs_open(const struct vpath *vp, int flags)
     e->type = FD_TYPE_PROC;
     e->node = NULL;
     e->sock = NULL;
-    e->ops = &procfs_file_ops;
+    e->ops = procfs_is_strings(vp) ? &procfs_strings_ops : &procfs_file_ops;
     e->priv = f;
     f->vp.pidns_ino = vp->pidns_ino;
     procfs_own(&f->own, vp, pid);
