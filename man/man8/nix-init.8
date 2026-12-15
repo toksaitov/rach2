@@ -15,9 +15,10 @@ under which the kernel leaves the partition mounted at
 .Pa /data .
 It is that image's
 .Pa /sbin/init .
-It makes the early mounts that a NixOS generation expects and the kernel
-has not made, binds the store and the homes from the data partition,
-reads the record that names the generation, and executes the generation's
+It reads the record that names the generation, makes a root in memory when
+the generation asks for one, makes the early mounts that a NixOS generation
+expects and the kernel has not made, binds the store and the homes from the
+data partition, and executes the generation's
 .Pa init ,
 NixOS's stage 2, in its own place, so that the generation runs as
 process 1.
@@ -25,12 +26,40 @@ process 1.
 The steps, in order:
 .Bl -enum
 .It
+Check that the root is mounted writable.
+The kernel mounts an image read-only when its check at the mount met a
+fault.
+.It
 Read and check the record,
-.Pa /etc/rach2/generation .
+.Pa /etc/rach2/generation ,
+or
+.Pa /etc/rach2/generation.NAME
+when the boot line has
+.Ql rach2.generation=NAME ,
+NAME being
+.Ql candidate
+or
+.Ql fallback .
 .It
 Check that
 .Pa /data/nix/store
-is a directory.
+is a directory, and bind
+.Pa /data/nix
+on
+.Pa /nix .
+.It
+Check the generation: a directory, reached through
+.Pa /nix ,
+whose
+.Pa init
+is an executable regular file, and which has no
+.Pa prepare-root ,
+the stage 2 of a generation built for an initrd, whose
+.Pa init
+is systemd itself.
+.It
+Make the root in memory, when the generation has the file
+.Pa rach2-root .
 .It
 Mount a tmpfs on
 .Pa /run
@@ -49,23 +78,9 @@ and
 .Ql mode=750 .
 .It
 Bind
-.Pa /data/nix
-on
-.Pa /nix
-and
 .Pa /data/home
 on
 .Pa /home .
-.It
-Check the generation: a directory, reached through
-.Pa /nix ,
-whose
-.Pa init
-is an executable regular file, and which has no
-.Pa prepare-root ,
-the stage 2 of a generation built for an initrd, whose
-.Pa init
-is systemd itself.
 .It
 Execute
 .Pa PATH/init
@@ -87,9 +102,16 @@ the same pause.
 Run as any other process,
 .Nm
 changes nothing and exits with status 2.
-.Ss The record
+.Ss The records
 .Pa /etc/rach2/generation
-is exactly one line: the generation's store path and a newline, with no
+names the generation a boot starts, and
+.Pa generation.candidate
+and
+.Pa generation.fallback
+beside it those that a boot line may name in its place.
+.Xr rach2-generation 8
+writes all three.
+Each is exactly one line: the generation's store path and a newline, with no
 other byte.
 The path is
 .Pa /nix/store/HASH-NAME ,
@@ -110,10 +132,58 @@ that a power cut leaves the old record or the new one; a record cut
 short has no newline and is refused.
 The record is not a root of Nix's garbage collector, so the writer keeps
 the generation it names alive, as a link of the system profile does.
+.Ss The root in memory
+A generation whose top level has the file
+.Pa rach2-root
+gets a root that is built again at every boot.
+The file's first line is
+.Ql size=N ,
+N being a number followed by
+.Ql K ,
+.Ql M ,
+.Ql G
+or
+.Ql % ,
+the most memory the root may take; each other line is
+.Ql dir PATH
+or
+.Ql file PATH ,
+a path kept from one boot to the next, absolute, shorter than 256 bytes and
+with no empty,
+.Ql \&.
+or
+.Ql ..
+part.
+The file has less than 8192 bytes, and every line is judged before anything
+is mounted.
+.Pp
+.Nm
+mounts a tmpfs of that size, makes it the root with
+.Xr pivot_root 2 ,
+with the kernel's mounts and
+.Pa /data
+in it, and leaves the image at
+.Pa /image .
+It then binds
+.Pa /etc/rach2
+and each path the file names from the same path of the image, where it
+makes one that is missing.
+Whatever else the system writes outside
+.Pa /data ,
+.Pa /nix
+and
+.Pa /home
+is gone at the next boot.
+A generation without the file has the image as its root, and all that is
+written there lasts.
 .Sh FILES
 .Bl -tag -width /etc/rach2/generation
 .It Pa /etc/rach2/generation
 The record, on the root image.
+.It Pa /etc/rach2/generation.candidate , /etc/rach2/generation.fallback
+The records one boot takes in its place.
+.It Pa /image
+The root image, under a root in memory.
 .It Pa /data/nix
 The store and Nix's state, bound on
 .Pa /nix .
@@ -129,14 +199,21 @@ Run as any other process, it exits with status 2.
 .Sh DIAGNOSTICS
 Before the generation starts:
 .Dl nix-init: starting PATH/init
+and before that, for a root in memory:
+.Dl nix-init: root in memory, size=N; the image is at /image
 .Pp
 A fault is one line,
 .Ql nix-init: REASON: DETAIL; restarting ,
 where REASON and DETAIL are one of:
 .Bl -tag -width "bad generation"
+.It Li no root
+.Ql /: ERROR :
+the image is mounted read-only.
 .It Li no record
-.Ql /etc/rach2/generation: ERROR :
-the record cannot be opened or read.
+.Ql /etc/rach2/generation: ERROR ,
+with the name of the record this boot takes: it cannot be opened or read;
+or
+.Ql /proc/cmdline: ERROR .
 .It Li bad record
 .Ql /etc/rach2/generation:
 and
@@ -145,7 +222,9 @@ and
 .Ql no newline at its end ,
 .Ql more than one line
 or
-.Ql not a store path .
+.Ql not a store path ;
+or
+.Ql rach2.generation= names neither candidate nor fallback .
 .It Li no store
 .Ql /data/nix/store: ERROR :
 the store is not there or is not a directory, as when the boot did not
@@ -164,7 +243,12 @@ the generation or its
 .Pa init
 is not there, is of the wrong type, or cannot be executed.
 .It Li bad generation
-.Ql PATH: built for an initrd, so its init is systemd .
+.Ql PATH: built for an initrd, so its init is systemd ;
+or
+.Ql PATH/rach2-root:
+and
+.Ql empty, cut short or too long
+or the line that is wrong.
 .It Li cannot start
 .Ql PATH/init: ERROR :
 .Xr execve 2
@@ -179,7 +263,9 @@ Run as any other process:
 .Sh SEE ALSO
 .Xr execve 2 ,
 .Xr mount 2 ,
+.Xr pivot_root 2 ,
 .Xr reboot 2 ,
 .Xr disk 7 ,
 .Xr bootctl 8 ,
-.Xr init 8
+.Xr init 8 ,
+.Xr rach2-generation 8

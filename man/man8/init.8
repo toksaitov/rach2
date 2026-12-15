@@ -516,6 +516,8 @@ before the first service and waits for it, which clears GRUB's
 on the boot partition, so that the disk's menu goes on booting the saved
 default, as Ubuntu's boot clears it; a failure is reported and the boot
 goes on.
+On the fallback of a machine whose candidate boots a root image the flag
+stays, since the system on that image clears it.
 .Pp
 The same builds, on a boot whose line has
 .Ql rach2.slot=candidate ,
@@ -549,6 +551,16 @@ the check does not mend leaves the volume read-only and the boot goes on;
 so does a failure of
 .Nm bootctl ,
 which is reported.
+.Pp
+On a boot whose line has
+.Ql rach2.slot=fallback
+and which found no such volume,
+.Nm
+then runs
+.Ql bootctl return ,
+which checks a root image that did not come up, and restarts the machine
+when it succeeds, so that a machine whose power was cut goes back to the
+system on the image with nobody there.
 .Pp
 Every build applies the image's kernel settings as procps's
 .Ql sysctl --system
@@ -812,6 +824,11 @@ init: fsck: /dev/diskNpM on POINT: read-only and with errors (UUID UUID)
 init: fsck: restarting into recovery's e2fsck -p
 init: fsck: bootctl fsck failed (status 0xN); the volume stays read-only
 .Ed
+.Pp
+The restart after
+.Ql bootctl return
+mended a root image is reported as:
+.Dl init: return: restarting into the candidate's root image
 .Pp
 Each mount of
 .Pa /etc/fstab ,
