@@ -5,9 +5,11 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <time.h>
 #include <unistd.h>
 
+#include <linux/dma-buf.h>
 #include <pipewire/pipewire.h>
 #include <spa/param/video/format-utils.h>
 #include <drm_fourcc.h>
@@ -50,6 +52,7 @@ struct pipewire_capture {
     int ready;
     int fresh;
     int resize;
+    int fence;
 };
 
 /** Read the local monotonic clock when the producer has no time stamp. */
@@ -149,14 +152,13 @@ static int get_picture(const struct pipewire_capture *p, const struct spa_buffer
 {
     const struct spa_meta_header *header;
     const struct spa_data *d;
-    uint32_t i;
 
     memset(f, 0, sizeof(*f));
     f->memfd = f->fence_fd = -1;
     f->width = p->format.size.width;
     f->height = p->format.size.height;
     f->format = p->format.format == SPA_VIDEO_FORMAT_BGRx ? RDP_FORMAT_XRGB8888 : RDP_FORMAT_XBGR8888;
-    if (!f->width || !f->height || !buf->n_datas || buf->n_datas > RDP_CAPTURE_MAX_PLANES)
+    if (!f->width || !f->height || buf->n_datas != 1)
         return 0;
     header = spa_buffer_find_meta_data(buf, SPA_META_Header, sizeof(*header));
     if (header && (header->flags & (SPA_META_HEADER_FLAG_CORRUPTED | SPA_META_HEADER_FLAG_GAP)))
@@ -164,22 +166,19 @@ static int get_picture(const struct pipewire_capture *p, const struct spa_buffer
     f->time_ns = header && header->pts > 0 ? (uint64_t)header->pts : monotonic_ns();
     d = buf->datas;
     if (d->type == SPA_DATA_DmaBuf && p->dmabuf) {
+        if (d->fd < 0 || d->fd > INT32_MAX || !d->chunk || !d->chunk->size ||
+            d->chunk->stride <= 0 || (uint64_t)d->chunk->offset + d->mapoffset > UINT32_MAX ||
+            (d->chunk->flags & SPA_CHUNK_FLAG_CORRUPTED))
+            return 0;
         f->kind = RDP_FRAME_DMABUF;
         f->modifier = p->format.modifier;
-        f->nplanes = buf->n_datas;
-        for (i = 0; i < buf->n_datas; i++, d++) {
-            if (d->type != SPA_DATA_DmaBuf || d->fd < 0 || d->fd > INT32_MAX ||
-                !d->chunk || !d->chunk->size || d->chunk->stride <= 0 ||
-                (uint64_t)d->chunk->offset + d->mapoffset > UINT32_MAX ||
-                (d->chunk->flags & SPA_CHUNK_FLAG_CORRUPTED))
-                return 0;
-            f->plane[i].fd = (int)d->fd;
-            f->plane[i].offset = d->chunk->offset + d->mapoffset;
-            f->plane[i].pitch = d->chunk->stride;
-        }
+        f->nplanes = 1;
+        f->plane[0].fd = (int)d->fd;
+        f->plane[0].offset = d->chunk->offset + d->mapoffset;
+        f->plane[0].pitch = d->chunk->stride;
         return 1;
     }
-    if (buf->n_datas != 1 || !d->data || !d->chunk ||
+    if (!d->data || !d->chunk ||
         (d->type != SPA_DATA_MemFd && d->type != SPA_DATA_MemPtr) ||
         d->chunk->stride < (int32_t)(f->width * 4) || d->chunk->offset > d->maxsize ||
         d->chunk->size > d->maxsize - d->chunk->offset ||
@@ -322,6 +321,8 @@ static void capture_close(struct rdp_capture *cap)
         pw_context_destroy(p->context);
     if (p->main)
         pw_main_loop_destroy(p->main);
+    if (p->fence >= 0)
+        close(p->fence);
     free(p->reference);
     free(p);
 }
@@ -389,6 +390,7 @@ static int capture_open(const char *arg, struct rdp_capture **out)
     if (!p)
         return -ENOMEM;
     p->base.ops = &rdp_capture_pipewire;
+    p->fence = -1;
     p->main = pw_main_loop_new(NULL);
     if (!p->main)
         goto fail;
@@ -485,6 +487,16 @@ static int capture_request(struct rdp_capture *cap, int full)
     return pw_loop_signal_event(p->loop, p->wake);
 }
 
+/** Export the producer's write fence when the DMA-BUF exporter supports it. */
+static int export_fence(int fd)
+{
+    struct dma_buf_export_sync_file sync = {.flags = DMA_BUF_SYNC_READ, .fd = -1};
+
+    if (ioctl(fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &sync) == 0)
+        return sync.fd;
+    return -1;
+}
+
 /** Lend a stable snapshot, or the DMA-BUF still held by the consumer. */
 static int capture_acquire(struct rdp_capture *cap, struct rdp_frame *frame)
 {
@@ -511,6 +523,8 @@ static int capture_acquire(struct rdp_capture *cap, struct rdp_frame *frame)
         f.stride = f.width * 4;
     } else {
         p->lent = p->latest;
+        p->fence = export_fence(f.plane[0].fd);
+        f.fence_fd = p->fence;
         free(p->reference);
         p->reference = NULL;
         p->reference_size = 0;
@@ -537,6 +551,9 @@ static void capture_release(struct rdp_capture *cap, struct rdp_frame *frame, in
 
     if (!p->busy)
         return;
+    if (p->fence >= 0)
+        close(p->fence);
+    p->fence = -1;
     p->lent = NULL;
     p->busy = 0;
     if (!sent) {
