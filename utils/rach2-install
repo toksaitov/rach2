@@ -2195,7 +2195,8 @@ menu_desktops() { # menu_desktops DIR
 # by it, then the console with no desktop, then
 # the submenu "Advanced options" with the previous kernel, the text mode's
 # entry, defined only on BIOS, and recovery, and the recordfail lines and the
-# saved default's tests that go with it, `set fallback` naming the submenu, a
+# saved default's tests that go with it, the function that sets recordfail and
+# gives an entry the words of a root image, `set fallback` naming the submenu, a
 # second time for a menu with the kiosk's entry, and exported for the test
 # that opens the submenu, which makes its default the previous kernel when
 # GRUB falls back to it. The entries are
@@ -2230,6 +2231,20 @@ set_update_menu() { # set_update_menu BOOT DESKTOPS
         kiosk_title = "Rach2 showing only ${rach2_kiosk}"
         kiosk_if = "if [ -n \"${rach2_kiosk}\" ]; then"
         sub_if = "if [ -z \"${fallback}\" ]; then set default=fallback; else set fallback=0; fi"
+        mark = "function rach2_candidate {\n" \
+               "    set recordfail=1\n" \
+               "    set rach2_image=\n" \
+               "    if [ -n \"${rach2_rootimage}\" ]; then\n" \
+               "        set rach2_image=\"rach2.rootimage=${rach2_rootimage}\"\n" \
+               "        if [ -n \"${rach2_generation}\" ]; then\n" \
+               "            set recordfail=generation\n" \
+               "            set rach2_image=\"${rach2_image} rach2.generation=${rach2_generation}\"\n" \
+               "            set rach2_generation=\n" \
+               "            save_env rach2_generation\n" \
+               "        fi\n" \
+               "    fi\n" \
+               "    save_env recordfail\n" \
+               "}\n"
     }
     # nodesk: L with every rach2.desktop word taken off.
     function nodesk(l) {
@@ -2237,10 +2252,13 @@ set_update_menu() { # set_update_menu BOOT DESKTOPS
             l = substr(l, 1, RSTART - 1) substr(l, RSTART + RLENGTH)
         return l
     }
-    # own: L, a boot line of the candidate, with rach2.desktop=W alone,
-    # right after its rach2.slot word.
+    # own: L, a boot line of the candidate, with the variable that names a
+    # root image first and rach2.desktop=W alone, right after its rach2.slot
+    # word.
     function own(l, w) {
         l = nodesk(l)
+        if (!index(l, "${rach2_image}"))
+            sub(/[ \t]\/boot\/kernel/, "&" " ${rach2_image}", l)
         if (match(l, /[ \t]rach2\.slot=candidate/))
             l = substr(l, 1, RSTART + RLENGTH - 1) " rach2.desktop=" w substr(l, RSTART + RLENGTH)
         return l
@@ -2249,7 +2267,7 @@ set_update_menu() { # set_update_menu BOOT DESKTOPS
     # gfxpayload G, indented by IND.
     function entry(title, id, l, w, g, ind) {
         printf "%smenuentry \"%s\" --id %s {\n", ind, title, id
-        printf "%s    set recordfail=1\n%s    save_env recordfail\n", ind, ind
+        printf "%s    rach2_candidate\n", ind
         printf "%s    %s\n%s    %s\n", ind, line["candidate", "search"], ind, own(l, w)
         printf "%s    if [ \"$grub_platform\" = pc ]; then set gfxpayload=%s; fi\n", ind, g
         printf "%s    boot\n%s}\n", ind, ind
@@ -2258,6 +2276,9 @@ set_update_menu() { # set_update_menu BOOT DESKTOPS
     { t = trim($0) }
     t == kiosk_if { have_kiosk_if = 1; next }
     t == "export fallback" { have_export = 1; next }
+    t ~ /^export rach2_(rootimage|generation)$/ { next }
+    t == "function rach2_candidate {" { infn = 1 }
+    infn { fn = fn $0 "\n"; if ($0 ~ /^}/) infn = 0; next }
     insub && !inentry && t == sub_if { have_sub_if = 1; next }
     insub && !inentry && t == pc_if { pc = 1; next }
     insub && !inentry && t == "fi" { pc = 0; next }
@@ -2317,6 +2338,7 @@ set_update_menu() { # set_update_menu BOOT DESKTOPS
         if (have == want && sub_ids == " fallback text recovery" &&
             fallback_line == "set fallback=" (ns + 1) && etitle[console_id] == console_title &&
             etitle["text"] == text_title && text_pc && have_sub_if && have_export &&
+            fn == mark && index(line["candidate", "boot"], " ${rach2_image} ") &&
             (!kiosk || (have_kiosk_if && etitle["kiosk"] == kiosk_title)))
             exit 10
         if (line["candidate", "boot"] == "" || line["candidate", "search"] == "" ||
@@ -2333,6 +2355,9 @@ set_update_menu() { # set_update_menu BOOT DESKTOPS
         print "# The layout of the menu tools/image/mkdisk_grub.sh writes, whose comments"
         print "# say why; rach2-install --update made it from this machine'"'"'s own menu."
         print ""
+        print "export rach2_rootimage"
+        print "export rach2_generation"
+        print mark
         for (i = 1; i <= nd; i++) {
             if (d[i] == "kiosk") {
                 print kiosk_if
@@ -3533,6 +3558,19 @@ root is written and its archive still says an update is in progress; run the upd
     if [ -n "$update_console" ] || [ -n "$update_i915" ]; then
         set_update_console "${update_disk}p1" "${update_console:+1}" \
             "${update_i915:-0}"
+    fi
+
+    # The update wrote the root partition, so the candidate must boot it and
+    # not a root image on the data partition, which an administrator names
+    # again once this root is committed.
+    update_image_root=$(bootctl --target "${update_disk}p1" status |
+        sed -n 's/^bootctl: root image: //p')
+    if [ -n "$update_image_root" ]; then
+        bootctl --target "${update_disk}p1" image none > /dev/null ||
+            die "the new root is on the disk, but the candidate still boots the root image \
+$update_image_root, and no trial was armed"
+        say "the candidate boots the new root and no longer the root image; \
+bootctl image $update_image_root, from the new root, makes it boot that again"
     fi
 
     # One trial boot of the new root. The saved default is still recovery, so a

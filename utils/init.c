@@ -3933,8 +3933,9 @@ static void apply_sysctl(void)
  * before it gets here is not booted again (bootctl(8)). Only a boot from a
  * kernel slot of the disk's menu, whose line has `rach2.slot=candidate` or
  * `rach2.slot=fallback`, does it, through `bootctl booted`, which writes
- * nothing when the flag is not set; init waits for it and says when it
- * failed.
+ * nothing when the flag is not set, and leaves it on the fallback of a
+ * machine whose candidate boots a root image: that image's own system clears
+ * it once it has come up. init waits for it and says when it failed.
  */
 static void clear_recordfail(void)
 {
@@ -4086,6 +4087,48 @@ static void check_unclean_volumes(void)
 }
 #endif
 
+#ifndef INIT_RECOVERY
+/**
+ * On the fallback's boot, let `bootctl return` check the root image of a
+ * candidate that did not come up, and restart into it when the check mended
+ * it, so that a machine whose power was cut goes back to its system with
+ * nobody there. `bootctl` says why when the machine stays, and says nothing
+ * when the candidate has no root image. It runs after
+ * `check_unclean_volumes`, since the image lies on one of those volumes.
+ */
+static void return_to_image(void)
+{
+    char *argv[3];
+    int status;
+    pid_t pid;
+
+    if (!boot_line_has("rach2.slot=fallback")) {
+        return;
+    }
+    pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "init: return: cannot fork; the fallback stays\n");
+        return;
+    }
+    if (pid == 0) {
+        argv[0] = (char *)"bootctl";
+        argv[1] = (char *)"return";
+        argv[2] = 0;
+        execve(BOOTCTL_PROGRAM, argv, environ);
+        _exit(127);
+    }
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            return;
+        }
+    }
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        fprintf(stderr, "init: return: restarting into the candidate's root image\n");
+        shutdown_handler(SIGTERM);
+    }
+}
+#endif
+
 /* Set when this boot's messages are kept off the console. */
 static int quiet_boot;
 
@@ -4145,7 +4188,9 @@ static void quiet_messages(void)
  * menu then clears GRUB's `recordfail` (`clear_recordfail`), and sends the
  * machine to recovery's check when the kernel left a volume read-only for
  * e2fsck (`check_unclean_volumes`); the order lets the restart take the saved
- * default and not the fallback.
+ * default and not the fallback. Last, a fallback that runs because the
+ * candidate's root image did not come up checks that image
+ * (`return_to_image`).
  */
 static void set_up(void)
 {
@@ -4178,6 +4223,7 @@ static void set_up(void)
 #else
     clear_recordfail();
     check_unclean_volumes();
+    return_to_image();
 #endif
 }
 
