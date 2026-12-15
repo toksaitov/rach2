@@ -28,7 +28,8 @@ while one that crosses it writes the sectors before it.
 .Pp
 The control node,
 .Pa /dev/loop-control ,
-is owned by root with mode 0600, major number 10, and minor number 237, as on Linux.
+is owned by root with mode 0600, major number 10, and minor number 237,
+as on Linux.
 Only root can attach a file.
 The node accepts one command per write:
 .Bl -tag -width Ds
@@ -124,6 +125,15 @@ with its backing file in
 and of
 .Pa /proc/partitions ,
 as on Linux.
+The attach sends the uevent
+.Ql add
+of
+.Pa /block/loopN ,
+and the detach
+.Ql remove ,
+before the call that makes it returns; a detach the last close makes
+sends it a moment later
+.Pq Xr sysfs 5 .
 .Pp
 An attached file must be regular and have a positive length that is a
 whole number of sectors.
@@ -208,6 +218,7 @@ wrote its buffers.
 .Sh SEE ALSO
 .Xr mount 2 ,
 .Xr disk 4 ,
+.Xr sysfs 5 ,
 .Xr loopctl 8 ,
 .Xr losetup 8 ,
 .Xr mount 8
