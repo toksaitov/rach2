@@ -38,7 +38,7 @@ sh nix/reference/run.sh click 13 13      # the menu
 
 At boot Rach2 shows the login window, which asks an account's name and password; the account's Xfce follows, and the window is back when the user logs out. Root, a system account and an account with a locked password do not log in there. A boot with `rach2.desktop=console` on the kernel's line starts no login window and leaves the screen to the console's login, where root and `test` log in with the development passwords of `krffs/shadow`. Over SSH, root takes the keys of `krffs/authorized_keys` and `test` those of `krffs/test_authorized_keys`, which `krffs/gen_demo_key.sh` writes, as on every image of the tree; a tree without them gives the public halves of `krffs/rach2_demo_ed25519` and `krffs/rach2_test_ed25519`.
 
-Alt+Shift moves to the next keyboard, of US, Russian and Kyrgyz. The menu's Language, Язык in Russian and Тил in Kyrgyz, under Settings, sets the account's language for its next login; `rach2-language` is the same from a shell. The wallpaper and the theme are the GNU root's, and Xfce's Desktop settings choose among its six paintings.
+Alt+Shift moves to the next keyboard, of US, Russian and Kyrgyz. The menu's Language, under Settings and named in the session's language, sets the account's language for its next login; `rach2-language` is the same from a shell. The wallpaper and the theme are the GNU root's, and Xfce's Desktop settings choose among its six paintings.
 
 ### Vendors' programs
 
@@ -118,7 +118,7 @@ The desktop takes the GNU root's defaults as they are, from `vendor/gnu/desktops
 
 glibc's locales are `en_US.UTF-8`, `ru_RU.UTF-8` and Kyrgyz, which glibc defines in UTF-8 alone as `ky_KG`; localedef also names it `ky_KG.utf8`, which `ky_KG.UTF-8` finds. A user's language is kept by AccountsService, where display managers keep it, and an account sets its own there without a password. `rach2-language` sets it, and its `--session` prints the variables the launcher exports: `LANG`, and `LANGUAGE`, which orders gettext's catalogues. Kyrgyz is `ky:ru`, so that a program with no Kyrgyz catalogue shows Russian, as a reader of Kyrgyz expects, before English. Of the desktop's programs only GTK has Kyrgyz; Xfce 4.20, labwc and zenity have Russian and no Kyrgyz, so a Kyrgyz session shows Russian but for GTK's own words.
 
-The keyboards are `services.xserver.xkb`'s `us,ru,kg` with `grp:alt_shift_toggle`, which labwc takes from `XKB_DEFAULT_LAYOUT` and `XKB_DEFAULT_OPTIONS`. xkb's Kyrgyz layout is the Russian one with Ө, Ң and Ү on the keys of `-`, `=` and `\`. Noto Sans and DejaVu draw every letter of both.
+The keyboards are `services.xserver.xkb`'s `us,ru,kg` with `grp:alt_shift_toggle`, which labwc takes from `XKB_DEFAULT_LAYOUT` and `XKB_DEFAULT_OPTIONS`. xkb's Kyrgyz layout is the Russian one with Kyrgyz's own letters, U+04E9, U+04A3 and U+04AF, on the keys of `-`, `=` and `\`. Noto Sans and DejaVu draw every letter of both.
 
 ### Programs of other distributions
 
