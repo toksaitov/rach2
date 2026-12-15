@@ -116,4 +116,10 @@ $(IMAGES_DIR)/rach2-tailscale.iso: $(METAL_KERNEL) $(TAILSCALE_IMAGE) tools/imag
                                    $(BINFIND) $(SHA256TOOL)
 	RACH2_ARCH=$(ARCH) sh tools/image/mkiso.sh rach2-tailscale
 rach2-tailscale-iso: $(IMAGES_DIR)/rach2-tailscale.iso
-.PHONY: tailscale rach2-tailscale-image rach2-tailscale-iso
+# The stick: the ISO and an empty volume labelled RACH2, where the node finds
+# and keeps its identity.
+TAILSCALE_STICK = $(IMAGES_DIR)/rach2-tailscale-stick.img
+rach2-tailscale-stick: $(TAILSCALE_STICK)
+$(TAILSCALE_STICK): $(IMAGES_DIR)/rach2-tailscale.iso tools/image/mkstick.sh $(MKEXFATFIXTURE) $(MKMBR) $(STICKCHECK)
+	sh tools/image/mkstick.sh $(IMAGES_DIR)/rach2-tailscale.iso $@ $(MKEXFATFIXTURE) $(MKMBR) $(STICKCHECK) empty
+.PHONY: tailscale rach2-tailscale-image rach2-tailscale-iso rach2-tailscale-stick
