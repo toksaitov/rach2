@@ -1,0 +1,213 @@
+.Dd December 16, 2026
+.Dt TAILSCALED 8
+.Os
+.Sh NAME
+.Nm tailscaled ,
+.Nm tailscale-node
+.Nd Tailscale node daemon, and its start on a system in RAM
+.Sh SYNOPSIS
+.Nm tailscaled
+.Fl -tun Ns = Ns Cm userspace-networking
+.Op Fl -statedir Ns = Ns Ar directory
+.Op Fl -state Ns = Ns Ar file
+.Op Fl -socket Ns = Ns Ar path
+.Op Fl -port Ns = Ns Ar port
+.Op Fl -socks5-server Ns = Ns Ar address
+.Op Fl -outbound-http-proxy-listen Ns = Ns Ar address
+.Op Fl -no-logs-no-support
+.Nm tailscale-node
+.Cm start | stop | run
+.Sh DESCRIPTION
+.Nm tailscaled
+makes the machine a node of a Tailscale network.
+It keeps the node's keys, talks to the control server, which says who the
+peers are and what each may reach, and carries the encrypted packets,
+directly between two machines where their networks allow it and through a
+relay where they do not.
+.Xr tailscale 1
+logs the node in and asks for its state.
+The program is the vendor's static build, unmodified.
+.Pp
+With
+.Fl -tun Ns = Ns Cm userspace-networking
+the daemon has a TCP/IP stack of its own and needs no network interface.
+It takes a connection that a peer opens to the node, if the tailnet's
+policy allows it, and makes one to the same port of 127.0.0.1, so the SSH
+server of the system answers a peer as it answers the local network, and
+sees the connection come from 127.0.0.1.
+A program of the system reaches a peer through the proxies that
+.Fl -socks5-server
+and
+.Fl -outbound-http-proxy-listen
+open, which may share an address, or by
+.Ql tailscale nc .
+.Pp
+.Fl -no-logs-no-support
+keeps the daemon from sending its log to Tailscale.
+.Ss The node of a RAM system
+.Nm tailscale-node
+runs the daemon on an image whose root is in RAM, such as
+.Ql rach2-tailscale ,
+and keeps the node's identity on a volume, so that after a reboot the
+machine is the same node with the same SSH host keys.
+.Bl -tag -width Ds
+.It Cm start
+Start the node if it is not running, and return.
+.It Cm stop
+Stop it and unmount the volume.
+.It Cm run
+Be the node, in the foreground.
+.El
+.Pp
+.Xr init 8
+starts it on a boot with
+.Ql rach2.ip=none :
+it runs
+.Ql ifup -a ,
+and
+.Pa /etc/network/if-up.d/tailscale
+calls
+.Ql tailscale-node start
+once
+.Ql eth0
+is up.
+On a boot where the kernel configures the network, or where Wi-Fi is the
+only one, nothing calls it, and a person or a script does.
+.Pp
+The node does the following, in order.
+.Bl -enum
+.It
+It waits up to
+.Va wait
+seconds for a volume labelled
+.Va volume ,
+FAT, exFAT or any other file system that
+.Xr blkid 1
+names and the kernel mounts, and mounts it on
+.Pa /var/lib/rach2-state
+for root alone.
+Without one that can be written, the node keeps its state in
+.Pa /var/lib/tailscale ,
+in RAM, and is a new machine to the tailnet after each boot.
+.It
+It moves the clock forward if it is behind the day the programs were
+published or the node's last login, since the daemon refuses a
+certificate that is not yet valid.
+.Xr ntpd 1
+then sets the exact time from the servers in
+.Pa /etc/ntp.conf .
+.It
+It copies the SSH host keys of the volume to
+.Pa /etc/dropbear ,
+and to the volume those it lacks, made now if the system has none.
+.It
+It unpacks the programs into a tmpfs on
+.Pa /opt/tailscale .
+.It
+It runs the daemon, and starts it again two seconds after it ends.
+Its UDP port is 41641, and both proxies are on 127.0.0.1 port 1055.
+.It
+It logs the node in, if it is not.
+With
+.Pa authkey
+on the volume nobody is asked, and the file is removed after the login.
+Otherwise the console shows
+.Ql tailscale: to let this machine in, open Ar address ,
+and the node waits until a person has opened the address and approved the
+machine.
+.El
+.Ss Entropy
+The daemon makes keys from
+.Xr getrandom 2 ,
+which fails with
+.Er EIO
+on a processor with neither RDSEED nor RDRAND.
+QEMU's default processor has neither, so a virtual machine needs
+.Ql -cpu max
+or another model with one.
+.Ss The GNU system
+The GNU root has both programs, and nothing starts the daemon.
+Root starts it with
+.Dl mkdir -p /var/lib/tailscale
+.Dl tailscaled --tun=userspace-networking --statedir=/var/lib/tailscale
+and logs in with
+.Ql tailscale up --accept-dns=false .
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /etc/rach2/tailscale.conf
+The settings of
+.Nm tailscale-node :
+.Ql volume= Ns Ar label ,
+.Ql RACH2
+by default, and
+.Ql wait= Ns Ar seconds ,
+20 by default.
+.It Pa /var/lib/rach2-state/rach2/tailscale/
+The directory
+.Pa rach2/tailscale
+of the volume, which the first start makes.
+The names below are in it.
+.It Pa tailscaled.state
+The node's keys.
+Whoever reads the file can be this machine in the tailnet.
+.It Pa ssh/
+Dropbear's host keys.
+.It Pa clock
+An empty file, whose time is that of the last login.
+.It Pa node.conf
+The owner's, and optional:
+.Ql login-server= Ns Ar URL ,
+for a control server other than Tailscale's, and
+.Ql hostname= Ns Ar name .
+Both are read at a login only.
+.It Pa authkey
+The owner's, and optional: an auth key, removed once it was used.
+.It Pa ca.pem
+The owner's, and optional: the certificates the daemon trusts in place of
+the system's, for a control server with one of its own.
+.It Pa /etc/ssl/certs/ca-certificates.crt
+The certificates it trusts otherwise.
+.It Pa /var/run/tailscale/tailscaled.sock
+The daemon's socket, by which
+.Xr tailscale 1
+reaches it.
+.It Pa /var/run/tailscale/node.pid
+The process ID of
+.Nm tailscale-node .
+.It Pa /var/log/services
+The log of
+.Nm tailscale-node
+and, on a RAM system, of the daemon.
+.El
+.Sh EXAMPLES
+Write the login beforehand, on a Mac where the volume is mounted, so that
+the machine comes up with nobody beside it:
+.Bd -literal -offset indent
+mkdir -p /Volumes/RACH2/rach2/tailscale
+pbpaste > /Volumes/RACH2/rach2/tailscale/authkey
+.Ed
+.Pp
+Give the machine a new identity, at its console:
+.Bd -literal -offset indent
+tailscale logout
+kill $(cat /var/run/tailscale/node.pid); sleep 3
+rm -r /var/lib/rach2-state/rach2/tailscale/ssh
+rm /var/lib/rach2-state/rach2/tailscale/tailscaled.state
+reboot
+.Ed
+.Sh SEE ALSO
+.Xr ifup 1 ,
+.Xr ntpd 1 ,
+.Xr tailscale 1 ,
+.Xr console 4 ,
+.Xr random 4 ,
+.Xr dropbear 8 ,
+.Xr init 8
+.Sh CAVEATS
+A FAT or exFAT volume keeps no owners or modes.
+The mount gives its files to root alone while the system runs; anyone who
+holds the stick can read the node's keys.
+Remove a lost stick's machine from the tailnet.
+.Pp
+On every kernel but the read-only one the volume may be a disk's.
+The kernel of the metal images writes to USB sticks only.

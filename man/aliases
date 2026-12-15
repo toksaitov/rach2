@@ -462,6 +462,7 @@ sysinfo 2 uname
 syslogd 8 busybox-sysklogd
 tac 1 busybox-coreutils
 tail 1 busybox-coreutils
+tailscale-node 8 tailscaled
 tar 1 busybox-archival
 taskset 1 busybox-util-linux
 tcpsvd 1 busybox-networking
