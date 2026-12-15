@@ -404,6 +404,11 @@ void terminate_current_process(int32_t signo)
     (void)signo;
 }
 
+/** Nothing: memory is never short, so no fault finds itself without a
+ * frame. */
+void mem_oom_fault(void)
+{}
+
 /* The one region of the fault-race rows, in the space whose regions are
  * `race_space`, or NULL for none. */
 static vma_t *race_vma;
