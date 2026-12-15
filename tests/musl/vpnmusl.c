@@ -269,7 +269,7 @@ static int req_answer(struct req *r, void *buf, int size)
  * negative errno it gives, or -1000 for none. errno is set to the error. */
 static int req_ask(struct req *r)
 {
-    unsigned buf[1024];
+    unsigned buf[1024] = {0};
     struct nlmsghdr *h = (struct nlmsghdr *)buf;
     int n, error;
 
@@ -385,7 +385,7 @@ static void route_read(const struct nlmsghdr *h, struct route *out)
 static int route_get(int family, const void *dst, unsigned mark, struct route *out)
 {
     unsigned char rtm[12] = {0};
-    unsigned buf[1024];
+    unsigned buf[1024] = {0};
     struct nlmsghdr *h = (struct nlmsghdr *)buf;
     unsigned alen = family == AF_INET6 ? 16u : 4u;
     struct req r;
@@ -1173,7 +1173,7 @@ static void lookups(void)
  * rule at `priority`. */
 static int heard_deletion(int s, unsigned priority)
 {
-    unsigned buf[1024];
+    unsigned buf[1024] = {0};
     const struct nlmsghdr *h = (const struct nlmsghdr *)buf;
     int n = (int)recv(s, buf, sizeof(buf), MSG_DONTWAIT);
 
@@ -1189,8 +1189,9 @@ static void rules_deleted(void)
     int s = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
 
     begin("rule-notify");
-    memset(&me, 0, sizeof(me));
     me.nl_family = AF_NETLINK;
+    me.nl_pad = 0;
+    me.nl_pid = 0; /* a port id of the kernel's choosing */
     me.nl_groups = RTMGRP_IPV4_RULE;
     if (s < 0 || bind(s, (struct sockaddr *)&me, sizeof(me)) != 0 ||
         rule_req(RTM_DELRULE, 0, AF_INET, &ts_default) != 0 || !heard_deletion(s, 5230)) {
