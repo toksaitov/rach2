@@ -51,7 +51,7 @@ struct obj {
     unsigned gen;   /* the generation of its last write */
     long long size; /* a file's size after its last change */
     unsigned far;   /* the slots a file was written at, a bit each */
-    int target;     /* a hard link's file */
+    int target;     /* a hard link's file, -1 once the file was replaced */
     int synced;     /* the host holds its path to its synced state */
 };
 
@@ -196,7 +196,8 @@ static long length(void)
 }
 
 /** The digest of file `k` from its open `fd`, over the chunks it may hold
- * bytes in. */
+ * bytes in, ascending, each once: those below FLAT, the first slot among
+ * them, and the slots past FLAT it was written at. */
 static unsigned long file_digest(int k, int fd)
 {
     long long chunks[FLAT / CHUNK + NSLOT];
@@ -205,7 +206,7 @@ static unsigned long file_digest(int k, int fd)
     for (n = 0; n < FLAT / CHUNK; n++)
         chunks[n] = n;
     for (s = 0; s < NSLOT; s++)
-        if (obj[k].far & (1u << s))
+        if ((obj[k].far & (1u << s)) && SLOT[s] >= FLAT / CHUNK)
             chunks[n++] = SLOT[s];
     return digest(fd, obj[k].size, chunks, n);
 }
@@ -235,6 +236,7 @@ static void sync_up(int k)
 static void note(int k)
 {
     char p[192], target[4096];
+    struct stat st;
     int fd;
     long n;
 
@@ -245,7 +247,10 @@ static void note(int k)
         say("ext2cut: synced l %s %ld %08lx\n", p, n, crc32(0, target, (unsigned long)n));
     } else {
         fd = open(p, O_RDONLY);
-        require(fd >= 0, p);
+        require(fd >= 0 && fstat(fd, &st) == 0, p);
+        if (st.st_size != obj[k].size)
+            fail("%s holds %lld bytes, where its writes left %lld", p, (long long)st.st_size,
+                 obj[k].size);
         say("ext2cut: synced f %s %lld %08lx\n", p, obj[k].size, file_digest(k, fd));
         require(close(fd) == 0, p);
     }
@@ -471,11 +476,12 @@ static void op_lengthen(void)
 }
 
 /** Write a file's next generation under a second name and rename it over
- * the first, synced before now and then, as an editor saves. */
+ * the first, synced before now and then, as an editor saves. Its hard links
+ * keep the old inode, and stand for the file no more. */
 static void op_replace(void)
 {
     char p[192], q[200];
-    int k = any('f', NULL), fd, ok;
+    int k = any('f', NULL), fd, ok, j;
     long len = length();
 
     if (k < 0)
@@ -495,6 +501,9 @@ static void op_replace(void)
     unsync(k);
     require(close(fd) == 0, q);
     require(rename(q, p) == 0, q);
+    for (j = 0; j < MAXOBJ; j++)
+        if (obj[j].kind == 'h' && obj[j].target == k)
+            obj[j].target = -1;
     obj[k].gen++;
     obj[k].size = len;
     obj[k].far = 0;

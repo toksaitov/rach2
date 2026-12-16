@@ -93,10 +93,10 @@ SHARED_VALUE = (b"shared " * 40)[:200]
 # The machine and its volume, as each case changes them: the guest's memory
 # in MiB and its processors; the virtio queue's size, or QEMU's; the disk's
 # bus, virtio or ahci; the volume's features, the root's or the data
-# partition's, its size in MiB and its blocks to a group, or mke2fs's; and
-# how many files of /x share an attribute block.
+# partition's, its size in MiB, its blocks to a group and its inodes, or
+# mke2fs's; and how many files of /x share an attribute block.
 SHAPE = {"memory": 256, "cpus": 2, "queue": 0, "bus": "virtio", "volume": "root",
-         "mib": VOLUME_MIB, "group": 0, "share": 0}
+         "mib": VOLUME_MIB, "group": 0, "inodes": 0, "share": 0}
 
 # Each case: the kernel's arguments for the load, and its shape where it
 # differs from SHAPE.
@@ -143,6 +143,8 @@ def make_volume(work, path, shape):
         argv += ["-O", PROFILE]
     if shape["group"]:
         argv += ["-g", str(shape["group"])]
+    if shape["inodes"]:
+        argv += ["-N", str(shape["inodes"])]
     run(argv + [path, "%dM" % shape["mib"]])
     if shape["share"]:
         share_block(work, path, shape["share"])
@@ -274,11 +276,17 @@ def run_case(name, work, kernel, seed, patient, more, changes, jobs):
         raise Failed("e2fsck -fn exits %d on the volume unmounted: %s"
                      % (p.returncode, p.stdout.decode("latin-1").splitlines()[-1]))
     with open(os.path.join(work, "replay.out"), "w") as out:
-        p = subprocess.run([sys.executable, "-B", "-I", os.path.join(HERE, "replay.py"),
-                            "--seed", str(seed), "--jobs", str(jobs), work],
-                           stdout=subprocess.PIPE,
-                           stderr=subprocess.STDOUT, check=False)
-        text = p.stdout.decode("latin-1")
+        # Its own group, so that an end of this script ends its pool too.
+        p = subprocess.Popen([sys.executable, "-B", "-I", os.path.join(HERE, "replay.py"),
+                              "--seed", str(seed), "--jobs", str(jobs), work],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             start_new_session=True)
+        try:
+            text = p.communicate()[0].decode("latin-1")
+        finally:
+            if p.poll() is None:
+                os.killpg(p.pid, signal.SIGTERM)
+                p.wait()
         out.write(text)
     sys.stdout.write("".join("  " + line + "\n" for line in text.splitlines()))
     if p.returncode != 0:

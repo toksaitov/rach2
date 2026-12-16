@@ -14,6 +14,7 @@
 extern char cmdline[4096];
 
 void require(int ok, const char *what);
+void fail(const char *fmt, ...) __attribute__((format(printf, 1, 2), noreturn));
 long opt(const char *key, long dflt);
 void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void change(const char *path);
