@@ -150,7 +150,7 @@ The check of one user, `check.py`, passed again on the Xfce desktop at that comm
 
 With the wheel fix of #6339, Firefox answered every turn of the wheel in the private Xfce desktop. The session accumulated fractional turns separately on both axes. A new connection started with empty remainders.
 
-Thunar's detailed list and `less` in Foot scrolled down, up, right and left.
+Thunar's detailed list, `less` in Foot, and a file with long lines in VS Code scrolled down, up, right and left.
 
 The machine was the installed Rach2 desktop of the first user-test round, in QEMU under KVM on the testing host, with four virtual processors and 8 GiB. The trial used the rebuilt `rdp-session` on an overlay of that disk. The client was FreeRDP 3.34.0 at 1366x768 over unshaped TCP. The server used software x264 with AVC444v2.
 
