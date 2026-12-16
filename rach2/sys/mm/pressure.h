@@ -172,6 +172,11 @@ void mem_charge_to(int id, uint32_t pages);
 /** `uncharge` of the registered controller, nothing for an `id` of 0. */
 void mem_uncharge(int id, uint32_t pages);
 
+/** Whether a victim that `mem_oom_kill_in` or `mem_oom_kill_all_in` ended
+ * is still exiting among the processes for which `member` answers nonzero,
+ * every process for a NULL `member`, with the big lock held. */
+int mem_oom_dying_in(int (*member)(const struct process *p, const void *arg), const void *arg);
+
 /**
  * Choose a victim as `mem_oom_fault` does, among the processes for which
  * `member` answers nonzero, every process for a NULL `member`, and end it,

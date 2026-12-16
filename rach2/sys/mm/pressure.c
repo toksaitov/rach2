@@ -411,6 +411,18 @@ static int oom_dying(const process_t *p)
            !p->uninterruptible;
 }
 
+int mem_oom_dying_in(int (*member)(const struct process *p, const void *arg), const void *arg)
+{
+    const process_t *p;
+
+    for (p = proc_list; p; p = p->next) {
+        if (oom_dying(p) && (!member || member(p, arg))) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int mem_oom_kill_in(int (*member)(const struct process *p, const void *arg), const void *arg,
                     const struct process **victim)
 {
@@ -419,10 +431,8 @@ int mem_oom_kill_in(int (*member)(const struct process *p, const void *arg), con
     int64_t best = 0;
     size_t total = frame_total_count();
 
-    for (p = proc_list; p; p = p->next) {
-        if (oom_dying(p) && (!member || member(p, arg))) {
-            return 1;
-        }
+    if (mem_oom_dying_in(member, arg)) {
+        return 1;
     }
     for (p = proc_list; p; p = p->next) {
         const process_t *t = signal_process_target(p) ? oom_candidate(p) : NULL;

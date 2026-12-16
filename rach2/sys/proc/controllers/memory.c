@@ -236,6 +236,7 @@ static int group_oom(struct memcg *over)
 
     if (over->oom_group) {
         killed = mem_oom_kill_all_in(in_group, over->group);
+        rc = killed != 0 || mem_oom_dying_in(in_group, over->group);
         flags = spin_lock_irqsave(&memcg_lock);
         if (killed) {
             event(over, EV_OOM);
@@ -245,7 +246,6 @@ static int group_oom(struct memcg *over)
             event(over, EV_OOM_KILL);
         }
         spin_unlock_irqrestore(&memcg_lock, flags);
-        rc = 1;
     } else {
         rc = mem_oom_kill_in(in_group, over->group, &victim);
         flags = spin_lock_irqsave(&memcg_lock);
@@ -518,10 +518,15 @@ static int32_t limit_write(struct cgroup *group, const char *buf, uint32_t count
     return (int32_t)count;
 }
 
-/** Set memory.max. A limit below the present charge reclaims the file
- * cache and then ends a victim inside the group at once, as Linux's
- * memory_max_write, and the faults after it end more until the charge
- * fits. */
+/**
+ * Set memory.max. A limit below the present charge reclaims the file cache
+ * and ends victims inside the group, one at a time, each after the last has
+ * exited, until the charge fits, no victim is left to end or a signal comes
+ * for the writer, as Linux's memory_max_write loops, so that a group whose
+ * processes no longer fault does not stay above its limit. With the big
+ * lock held, which the wait for a victim gives up as a fault's does
+ * (`mem_oom_fault`).
+ */
 static int32_t max_write(struct cgroup *g, void *s, const void *buf, uint32_t n)
 {
     struct memcg *over;
@@ -531,9 +536,13 @@ static int32_t max_write(struct cgroup *g, void *s, const void *buf, uint32_t n)
     if (rc < 0) {
         return rc;
     }
-    over = reclaim_until(rec_of(g), 0);
-    if (over) {
-        (void)group_oom(over);
+    for (;;) {
+        over = reclaim_until(rec_of(g), 0);
+        if (!over || !group_oom(over) || signal_pending()) {
+            break;
+        }
+        current_proc->sched_yielded = 1;
+        schedule();
     }
     return rc;
 }
