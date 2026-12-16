@@ -23,6 +23,10 @@ flushes buffered file system writes to stable storage.
 For each active mount with a device that is still present and admits an
 operation, it runs the file system's sync operation, writes the device's
 dirty buffers, and, if those writes succeed, flushes the device.
+On a virtiofs share, which has no device, it runs the sync operation too,
+which asks the host's daemon to write its volume back; it leaves out a
+.Cm fuse
+mount, whose daemon may be any user's.
 It then writes every dirty page of the disk-backed KRFFS window.
 The page-cache flush does nothing when KRFFS is a direct RAM module.
 .Pp
@@ -38,7 +42,13 @@ flushes everything
 .Fn sync
 does, where Linux flushes only the file system
 .Fa fd
+is on, and also writes back a
+.Cm fuse
+mount that
+.Fa fd
 is on.
+A failure of the sync operation of a file system without a device is
+returned.
 For a descriptor of a file of a mounted file system it then reports a
 write-back error recorded on that file system, as described below, with
 a record of its own, so that

@@ -241,7 +241,7 @@ The kernel then keeps the size, modification time and change time of a
 regular file it knows, taking no later value of them from the daemon, and
 sends the times with
 .Dv FUSE_SETATTR
-before the pages' writes end.
+after the pages at a close or a sync.
 The pages go to the daemon at
 .Xr fsync 2 ,
 at every close, before a change of size,
@@ -249,7 +249,9 @@ at every close, before a change of size,
 .Dv FOPEN_DIRECT_IO
 or
 .Xr fallocate 2 ,
-at the unmount, when the dirty pages of all mounts pass 1/64 of memory,
+at
+.Xr syncfs 2
+and the unmount, when the dirty pages of all mounts pass 1/64 of memory,
 and when reclaim finds memory short.
 A write the daemon refuses is reported once: the next close returns
 .Er ENOSPC
@@ -258,6 +260,9 @@ or
 and each description's next
 .Xr fsync 2
 returns the error, as on any other file system; the pages stay, clean.
+Direct I/O that had to write pages back first fails with their error.
+Times the daemon refuses are reported the same way, and sent again at the
+next sync or close of a file still open for writing.
 A write-back after the connection ends fails the same way.
 .Ss Passthrough
 A daemon that takes
