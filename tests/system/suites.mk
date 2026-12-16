@@ -1989,7 +1989,7 @@ $(ARCH_BUILD)/utils/sbin/cgroup2-limits-guest: tests/system/limits/check.c
 $(ARCH_BUILD)/utils/sbin/containers-guest: tests/system/containers/runtime/check.c
 $(ARCH_BUILD)/utils/sbin/containers-probe: tests/system/containers/runtime/probe.c
 $(ARCH_BUILD)/utils/sbin/devbpf-guest: tests/cases/machine/devbpf_guest.c
-$(ARCH_BUILD)/utils/sbin/ext2cut-guest: tests/system/ext2cut/load.c
+$(ARCH_BUILD)/utils/sbin/ext2cut-guest: $(addprefix tests/system/ext2cut/,load.c ops.c cut.h)
 $(ARCH_BUILD)/utils/sbin/fuse-guest: $(addprefix tests/system/fuse/core/,check.c user.c check.h wire.h)
 $(ARCH_BUILD)/utils/sbin/fuse-cache-guest: \
     $(addprefix tests/system/fuse/cache/,check.c attrs.c cache.h) tests/system/fuse/core/wire.h

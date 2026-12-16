@@ -4,9 +4,10 @@
 A run directory, which check.py makes, holds base.img, the volume as it was
 before the run; disk.img, the volume after it; log, every write and flush the
 guest sent the disk, in the format of Linux's dm-log-writes as QEMU's
-blklogwrites driver writes it; load, the load's arguments; and notes, the
-lines in which the guest said a file was synced or about to be removed or
-moved, each with the size the log had when the host read the line.
+blklogwrites driver writes it; and notes, the lines in which the guest said a
+file or a symbolic link was synced, with its size and the digest of its bytes,
+or was about to change or go, each with the size the log had when the host
+read the line.
 
 A cut at entry C of the log keeps every write before the last flush F before
 C, and of the writes between F and C each with a chance drawn for the cut, as
@@ -18,13 +19,14 @@ at a random point between flushes, all from one seed, which is printed.
 The volume each cut leaves is judged by e2fsck -fn and by reading it here:
 e2fsck may find only what ext2.Readme.md allows after a stop, counts and
 bitmaps above what is used and inodes no name reaches; every file the load
-named reads back its own bytes or is empty; and every file synced before the
-cut is there with its bytes. A file is synced before the cut when the entry
-that held its flush is before C, which the size of the log at its note
-bounds, and its removal had not begun, which the size at the note before the
-removal bounds, since the guest waits for the host's answer there. A synced
-file that moves must be there under its old name until its move begins, and
-under its old name or its new one from then on.
+named holds its own bytes or none, every symbolic link its own target and
+every attribute its own value; and every file synced before the cut is there
+with its bytes. A file is synced before the cut when the entry that held its
+flush is before C, which the size of the log at its note bounds, and its
+change had not begun, which the size at the note before the change bounds,
+since the guest waits for the host's answer there. The load of tree.c names
+a file by its path; that of ops.c by the first part of its name, which each
+record of its bytes, of its target and of its attributes repeats.
 
 The replay is checked first: with every write kept, the volume must equal
 disk.img. The first failed cut is then made smaller, its kept writes one at a
@@ -46,6 +48,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import zlib
 
 LOG_FLUSH = 1
 LOG_FUA = 2
@@ -58,9 +61,15 @@ FILE_BYTES = 2500
 MIX_BYTES = b"mix\n"
 # The directories to a directory, when the load's arguments name no other.
 GROUP = 250
-# The most bytes of a file of load.c's fill, whose name and line are fill.N.
-FILL_BYTES = 1024 * 1024
-FILL = re.compile(r"/fill\.(\d+)")
+# The digest's chunk, load.c's CHUNK, and the record of ops.c's files.
+CHUNK = 4096
+RECORD = 32
+# What ops.c names: its files, links, symbolic links and directories, a
+# letter for the process, a dot and a number in hex, which is the name of
+# its bytes, then suffixes.
+OPS_NAME = re.compile(r"([a-h]\.[0-9a-f]+)(\.[a-z0-9]+)*")
+OPS_RECORD = re.compile(rb"([a-h]\.[0-9a-f]{6}) [0-9a-f]{4} ([0-9a-f]{12}) *\n")
+SHARED_VALUE = (b"shared " * 40)[:200]
 # The cuts of each kind between two flushes, and the most cuts of a run: a
 # run with more flushes than that allows is cut between flushes drawn by the
 # seed.
@@ -210,9 +219,40 @@ class Volume:
         return "a directory, file or reserved block"
 
 
+def digest_of(chunks, size):
+    """The digest load.c's `digest` makes of a file of `size` bytes whose
+    chunks, by number, are `chunks`: the CRC-32 over each chunk below the
+    size that holds a byte other than zero, its number as 8 bytes
+    little-endian and then its bytes up to the size."""
+    crc = 0
+    for c in sorted(chunks):
+        at = c * CHUNK
+        if at >= size:
+            continue
+        data = chunks[c][:min(CHUNK, size - at)]
+        if data.count(0) == len(data):
+            continue
+        crc = zlib.crc32(struct.pack("<Q", c), crc)
+        crc = zlib.crc32(data, crc)
+    return crc
+
+
+def ops_value(name, size):
+    """The value ops.c gives an attribute of the file whose bytes are named
+    `name`, `size` bytes long."""
+    unit = ("own %s.%06x " % (name[0], int(name[2:], 16))).encode()
+    return (unit * (size // len(unit) + 1))[:size]
+
+
+def ops_target(name, size):
+    """The target ops.c gives the symbolic link `name`, `size` bytes."""
+    unit = (name + ":").encode()
+    return (unit * (size // len(unit) + 1))[:size]
+
+
 class Reader:
     """Reads the names and files of the volume `img`, a bytes-like image, as
-    the load made them, and lists what is wrong with them."""
+    the loads made them, and lists what is wrong with them."""
 
     def __init__(self, img, vol, group=GROUP):
         self.img = img
@@ -220,9 +260,12 @@ class Reader:
         self.group = group
         self.faults = []
         self.seen = set()
+        if vol.bsize != CHUNK:
+            raise ValueError("the volume's block is %d bytes, not %d" % (vol.bsize, CHUNK))
 
     def inode(self, ino):
-        """The mode, size, links and block pointers of inode `ino`."""
+        """The mode, size, links, block pointers, i_blocks and attribute
+        block of inode `ino`, or None past the volume's."""
         v = self.vol
         if ino < 1 or ino > v.inodes:
             return None
@@ -230,8 +273,13 @@ class Reader:
         at = v.groups[g][2] * v.bsize + k * v.isize
         mode, _, size = struct.unpack_from("<HHI", self.img, at)
         links = struct.unpack_from("<H", self.img, at + 26)[0]
+        blocks = struct.unpack_from("<I", self.img, at + 28)[0]
         ptrs = struct.unpack_from("<15I", self.img, at + 40)
-        return mode, size, links, ptrs
+        acl = struct.unpack_from("<I", self.img, at + 104)[0]
+        high = struct.unpack_from("<I", self.img, at + 108)[0]
+        if mode & 0xF000 == 0x8000:
+            size |= high << 32
+        return mode, size, links, ptrs, blocks, acl
 
     def block(self, b):
         """The bytes of block `b`, zeros for a hole."""
@@ -242,18 +290,44 @@ class Reader:
             raise ValueError("block %d is past the volume" % b)
         return self.img[b * bs:(b + 1) * bs]
 
+    def mapped(self, ptrs, size):
+        """The blocks a file with pointers `ptrs` names below `size` bytes,
+        through every level of pointer blocks, by number in the file."""
+        per = self.vol.bsize // 4
+        need = (size + self.vol.bsize - 1) // self.vol.bsize
+        out = {}
+
+        def walk(b, level, first):
+            if b == 0 or first >= need:
+                return
+            if level == 0:
+                out[first] = b
+                return
+            span = per ** (level - 1)
+            for n, child in enumerate(struct.unpack_from("<%dI" % per, self.block(b), 0)):
+                walk(child, level - 1, first + n * span)
+
+        for n in range(12):
+            walk(ptrs[n], 0, n)
+        walk(ptrs[12], 1, 12)
+        walk(ptrs[13], 2, 12 + per)
+        walk(ptrs[14], 3, 12 + per + per * per)
+        return out
+
     def data(self, ptrs, size):
-        """The first `size` bytes of a file with pointers `ptrs`, through its
-        direct and single indirect blocks."""
+        """The first `size` bytes of a file of few blocks with pointers
+        `ptrs`, zeros for its holes."""
         bs = self.vol.bsize
+        blocks = self.mapped(ptrs, size)
         need = (size + bs - 1) // bs
-        blocks = list(ptrs[:12])
-        if need > 12:
-            ind = self.block(ptrs[12])
-            blocks += list(struct.unpack_from("<%dI" % (bs // 4), ind, 0))
-        if need > len(blocks):
-            raise ValueError("a file of %d bytes needs a double indirect block" % size)
-        return b"".join(self.block(b) for b in blocks[:need])[:size]
+        if need > 4096:
+            raise ValueError("a file of %d bytes is read whole" % size)
+        return b"".join(self.block(blocks.get(n, 0)) for n in range(need))[:size]
+
+    def chunks(self, ptrs, size):
+        """The blocks a file names below its size, by number, with their
+        bytes."""
+        return {n: self.block(b) for n, b in self.mapped(ptrs, size).items()}
 
     def entries(self, ino):
         """The names of directory `ino`, as (name, inode) pairs."""
@@ -275,11 +349,33 @@ class Reader:
                 at += rec
         return out
 
+    def target(self, node):
+        """The target of the symbolic link whose inode is `node`."""
+        mode, size, links, ptrs, blocks, acl = node
+        if blocks - (self.vol.bsize // 512 if acl else 0) == 0:
+            return struct.pack("<15I", *ptrs)[:size]
+        return self.block(ptrs[0])[:size]
+
+    def attributes(self, acl):
+        """The attributes of the block `acl`, as (name, value) pairs."""
+        b = self.block(acl)
+        if struct.unpack_from("<I", b, 0)[0] != 0xEA020000:
+            raise ValueError("attribute block %d has no header" % acl)
+        out = []
+        at = 32
+        while at + 16 <= len(b) and struct.unpack_from("<I", b, at)[0] != 0:
+            n, index, offs, _, size = struct.unpack_from("<BBHII", b, at)
+            name = b[at + 16:at + 16 + n].decode("latin-1")
+            if offs + size > len(b):
+                raise ValueError("attribute block %d has a value past its end" % acl)
+            out.append(("%d:%s" % (index, name), b[offs:offs + size]))
+            at += (16 + n + 3) & ~3
+        return out
+
     def expect(self, path):
-        """The contents the load gives the file at `path`, those of the file
-        it names synced first, or None when the load makes no file there; for
-        a file of the fill, the most it writes, of which the file holds the
-        first."""
+        """The bytes the load of tree.c writes to the file at `path`, b""
+        for a file empty by design, None when the load makes no file there,
+        and "ops" with the name of the bytes for a file of ops.c."""
         m = re.fullmatch(r"/t(\d+)/(\d+)/(\d+)/f", path)
         if m and int(m.group(3)) // self.group == int(m.group(2)):
             return (pattern("t", int(m.group(1)), int(m.group(3))),)
@@ -287,34 +383,54 @@ class Reader:
         if m:
             return (pattern("k", int(m.group(1)), int(m.group(2))),)
         if path == "/mix/x.tmp":
-            return (MIX_BYTES,)
-        m = re.fullmatch(r"/size/([fp])\.(\d+)", path)
-        if m and m.group(1) == "f":
-            return sized(int(m.group(2)))
+            return MIX_BYTES
+        if re.fullmatch(r"/fill|/s[01]/fill\.\d{4}|/x/x\.[0-9a-f]+", path):
+            return b""
+        if path == "/ballast":
+            return "ballast"
+        m = re.fullmatch(r"/(s[01]|p\d)(/[a-h]\.[0-9a-f]+(\.[a-z0-9]+)*)?/" + OPS_NAME.pattern,
+                         path)
         if m:
-            whole = pattern("p", 0, int(m.group(2)))
-            return (whole, whole[:-1])
-        if re.fullmatch(r"/size/between\.\d+", path):
-            return (b"",)
-        m = FILL.fullmatch(path)
-        if m:
-            line = ("fill %s\n" % m.group(1)).encode()
-            return ((line * (FILL_BYTES // len(line) + 1))[:FILL_BYTES],)
-        m = re.match(r"/(?:old|new)/(x\.)?(\d+)", path)
-        if m:
-            i = int(m.group(2))
-            if path == "/old/x.%d" % i and i % 6 == 4:
-                return (pattern("x", 0, i),)
-            if path == moved_from(i):
-                return (pattern("m", 0, i),) + ((pattern("x", 0, i),) if i % 6 == 4 else ())
-            if path == moved_to(i):
-                return (pattern("m", 0, i),)
+            return ("ops", OPS_NAME.fullmatch(path.rsplit("/", 1)[1]).group(1))
         return None
+
+    def foreign(self, path, name, chunks, size):
+        """The first record of the file of ops.c at `path`, whose bytes are
+        named `name`, that is neither zeros nor its own, or None."""
+        for n in sorted(chunks):
+            data = chunks[n]
+            for k in range(0, min(len(data), size - n * CHUNK) - RECORD + 1, RECORD):
+                rec = data[k:k + RECORD]
+                if rec.count(0) == RECORD:
+                    continue
+                m = OPS_RECORD.fullmatch(rec)
+                if (not m or m.group(1).decode() != "%s.%06x" % (name[0], int(name[2:], 16))
+                        or int(m.group(2), 16) != n * CHUNK + k):
+                    return "%s holds at byte %d bytes not its own: %r" % (path, n * CHUNK + k, rec)
+        return None
+
+    def check_attributes(self, path, child, acl, name):
+        """List the attributes of `path`, inode `child`, in block `acl`, that
+        hold another file's value."""
+        try:
+            pairs = self.attributes(acl)
+        except ValueError as why:
+            self.faults.append("%s, inode %d: %s" % (path, child, why))
+            return
+        for key, value in pairs:
+            if key == "1:s" and value == SHARED_VALUE:
+                continue
+            if name is not None and value == ops_value(name, len(value)):
+                continue
+            self.faults.append("%s, inode %d, has the attribute %s of a value not its own: %r"
+                               % (path, child, key, value[:24]))
 
     def walk(self, ino=2, path=""):
         """Check every file below directory `ino`: each the load named holds
-        its own bytes or none, and each directory is one the load makes.
-        Return the files found, by path, with their inode."""
+        its own bytes or none, each symbolic link its own target and each
+        directory is one the load makes. Return the files and links found,
+        by path, with their inode, size, digest and whether they hold their
+        own bytes."""
         found = {}
         for name, child in self.entries(ino):
             p = path + "/" + name
@@ -322,20 +438,20 @@ class Reader:
             if node is None:
                 self.faults.append("%s names inode %d, past the volume's" % (p, child))
                 continue
-            mode, size, links, ptrs = node
+            mode, size, links, ptrs, blocks, acl = node
             kind = mode & 0xF000
             if mode == 0 or links == 0:
                 # e2fsck says so in its own words.
                 continue
             if kind == 0x4000:
-                if not re.fullmatch(r"/lost\+found|/keep|/mix|/size|/t\d+(/\d+(/\d+)?)?|/old|/new|"
-                                    r"/new/\d+(/a(/b)?)?|" + MOVED_DIR, p):
+                if not re.fullmatch(r"/lost\+found|/keep|/mix|/t\d+(/\d+(/\d+)?)?|/s[01]|/p\d|"
+                                    r"/x|/(s[01]|p\d)/" + OPS_NAME.pattern, p):
                     self.faults.append("%s is a directory the load makes nowhere" % p)
                     continue
                 if child in self.seen:
-                    if re.fullmatch(MOVED_DIR, p):
-                        # Both names stay until the old one goes, which
-                        # e2fsck reports.
+                    if re.fullmatch(r"/(s[01]|p\d)/" + OPS_NAME.pattern, p):
+                        # A rename between directories keeps both names
+                        # until the old one goes, which e2fsck reports.
                         continue
                     self.faults.append("%s names directory %d, named before" % (p, child))
                     continue
@@ -350,13 +466,41 @@ class Reader:
                 if want is None:
                     self.faults.append("%s is a file the load makes nowhere" % p)
                     continue
+                if want == "ballast":
+                    continue
+                shared = re.fullmatch(r"/x/(x\.[0-9a-f]+)", p)
+                if isinstance(want, tuple):
+                    chunks = self.chunks(ptrs, size)
+                    fault = self.foreign(p, want[1], chunks, size)
+                    if fault:
+                        self.faults.append("%s, inode %d: %s" % (p, child, fault))
+                    if acl:
+                        self.check_attributes(p, child, acl, want[1])
+                    found[p] = (child, size, digest_of(chunks, size), fault is None)
+                    continue
                 got = self.data(ptrs, size)
                 if FILL.fullmatch(p):
                     want = (want[0][:size],)
                 if size != 0 and got not in want:
                     self.faults.append("%s, inode %d, holds %d bytes that are not its own: %r"
                                        % (p, child, size, got[:24]))
-                found[p] = (child, size, got == want[0])
+                if acl:
+                    self.check_attributes(p, child, acl, shared.group(1) if shared else None)
+                found[p] = (child, size, digest_of({0: got}, size) if size <= CHUNK else None,
+                            got == want)
+            elif kind == 0xA000:
+                m = re.fullmatch(r"/(s[01]|p\d)(/[a-h]\.[0-9a-f]+(\.[a-z0-9]+)*)?/(%s)"
+                                 % OPS_NAME.pattern, p)
+                if not m:
+                    self.faults.append("%s is a symbolic link the load makes nowhere" % p)
+                    continue
+                own = OPS_NAME.fullmatch(p.rsplit("/", 1)[1]).group(1)
+                got = self.target(node)
+                ok = got == ops_target(own, len(got)) and len(got) == size
+                if not ok:
+                    self.faults.append("%s, inode %d, links to %d bytes not its own: %r"
+                                       % (p, child, size, got[:24]))
+                found[p] = (child, size, zlib.crc32(got), ok)
             else:
                 self.faults.append("%s is inode %d of mode 0%o" % (p, child, mode))
         return found
@@ -388,11 +532,14 @@ def judge_fsck(output):
     inode, since the free of a directory and of its parent go back with no
     order between them; and e2fsck counts its `..` as a name of a live
     parent, whose count the rmdir lowered, so the parent's count may be below
-    e2fsck's by as many such directories. A directory renamed into another may
-    have both names and a `..` naming the parent it left, as ext2.Readme.md
-    lets a stop leave: e2fsck then counts the second name of the directory,
-    and the `..` as a name of the parent it left, whose count the rename may
-    have lowered."""
+    e2fsck's by as many such directories. A file's size may be behind its
+    blocks, and its i_blocks on either side of them, as the check of
+    ext2.Readme.md keeps such a file. A directory of ops.c renamed into
+    another may have both names and a `..` naming the parent it left, as
+    ext2.Readme.md lets a stop leave: e2fsck then counts the second name of
+    the directory, and the `..` as a name of the parent it left, whose count
+    the rename may have lowered. An attribute block's count may be above the
+    inodes that name it, never below."""
     bad = []
     unconnected = {int(n) for n in
                    re.findall(r"^Unconnected directory inode (\d+) \(", output, re.M)}
@@ -401,13 +548,14 @@ def judge_fsck(output):
                                 r"<The NULL inode> \(0\)\.", output, re.M):
         if int(n) in unconnected:
             orphans[int(parent)] = orphans.get(int(parent), 0) + 1
-    for p, parent in re.findall(r"^'\.\.' in (.*) \(\d+\) is .* \((\d+)\), should be "
-                                r".* \(\d+\)\.", output, re.M):
-        if re.fullmatch(MOVED_DIR, p) and int(parent) != 0:
+    moved = r"/(s[01]|p\d)/" + OPS_NAME.pattern
+    for p, n, parent in re.findall(r"^'\.\.' in (.*) \((\d+)\) is .* \((\d+)\), should be "
+                                   r".* \(\d+\)\.", output, re.M):
+        if re.fullmatch(moved, p) and int(parent) != 0:
             orphans[int(parent)] = orphans.get(int(parent), 0) + 1
-    for p, n in re.findall(r"^Entry '.*' in .* \(\d+\) is a link to directory (.*) "
-                           r"\((\d+)\)\.", output, re.M):
-        if re.fullmatch(MOVED_DIR, p):
+    for name, p, n in re.findall(r"^Entry '(.*)' in .* \(\d+\) is a link to directory (.*) "
+                                 r"\((\d+)\)\.", output, re.M):
+        if re.fullmatch(moved, p) and OPS_NAME.fullmatch(name):
             orphans[int(n)] = orphans.get(int(n), 0) + 1
     for line in output.splitlines():
         line = line.rstrip()
@@ -423,7 +571,9 @@ def judge_fsck(output):
         if m and int(m.group(2)) + orphans.get(int(m.group(1)), 0) >= int(m.group(3)):
             continue
         m = re.fullmatch(r"Inode (\d+), i_(size|blocks) is (\d+), should be (\d+)\.  Fix\? no", line)
-        if m and int(m.group(3)) < int(m.group(4)):
+        if m and (m.group(2) == "blocks" or int(m.group(3)) < int(m.group(4))):
+            # A truncate's cleared pointer block goes before its inode, so
+            # i_blocks may be on either side of the pointers.
             continue
         m = re.fullmatch(r"Unconnected directory inode (\d+) \(.*\)", line)
         if m:
@@ -438,11 +588,15 @@ def judge_fsck(output):
             continue
         m = re.fullmatch(r"'\.\.' in (.*) \(\d+\) is .* \((\d+)\), should be .* \(\d+\)\."
                          r"(\s*Fix\? no)?", line)
-        if m and re.fullmatch(MOVED_DIR, m.group(1)) and int(m.group(2)) != 0:
+        if m and re.fullmatch(moved, m.group(1)) and int(m.group(2)) != 0:
             continue
-        m = re.fullmatch(r"Entry '.*' in .* \(\d+\) is a link to directory (.*) \(\d+\)\."
+        m = re.fullmatch(r"Entry '(.*)' in .* \(\d+\) is a link to directory (.*) \(\d+\)\."
                          r"(\s*Clear\? no)?", line)
-        if m and re.fullmatch(MOVED_DIR, m.group(1)):
+        if m and re.fullmatch(moved, m.group(2)) and OPS_NAME.fullmatch(m.group(1)):
+            continue
+        m = re.fullmatch(r"Extended attribute block (\d+) has reference count (\d+), "
+                         r"should be (\d+)\.  Fix\? no", line)
+        if m and int(m.group(2)) > int(m.group(3)):
             continue
         m = re.fullmatch(r"(Block|Inode) bitmap differences: (.*)", line)
         if m and freed_only(m.group(2)):
@@ -458,40 +612,26 @@ class Run:
         self.work = work
         self.seed = seed
         self.entries, self.log = parse(os.path.join(work, "log"))
-        with open(os.path.join(work, "load")) as f:
-            m = re.search(r"\bcut\.group=(\d+)", f.read())
-        self.group = int(m.group(1)) if m else GROUP
-        self.notes = []
         with open(os.path.join(work, "notes")) as f:
-            for line in f:
-                what, kind, r, i, size = line.split()
-                self.notes.append((what, kind, int(r), int(i), int(size)))
+            self.notes = [tuple(line.split()) for line in f]
         self.synced = self.windows()
 
     def windows(self):
-        """Each synced file's paths and the cuts C, from `need` to `until`,
-        at which it must be there under one of them with its bytes: until its
-        move begins its old path alone, and then that or the new one."""
-        removed = {}
-        for what, kind, r, i, size in self.notes:
-            if what != "synced":
-                removed[(kind, r, i)] = prefix(self.entries, size)
+        """Each synced file's kind, path, size and digest, and the cuts C,
+        from `need` to `until`, at which it must be there so."""
         out = []
-        for what, kind, r, i, size in self.notes:
-            if what != "synced":
-                continue
-            if kind == "m":
-                path = moved_from(i)
-            elif kind == "t":
-                path = "/t%d/%d/%d/f" % (r, i // self.group, i)
-            else:
-                path = "/keep/%d.%d" % (r, i)
-            need = prefix(self.entries, size)
-            until = removed.get((kind, r, i), len(self.entries))
-            out.append(((path,), need, until))
-            if kind == "m" and (kind, r, i) in removed:
-                out.append(((path, moved_to(i)), until + 1, len(self.entries)))
-        return out
+        open_ = {}
+        for note in self.notes:
+            if note[0] == "synced":
+                _, kind, path, size, crc, at = note
+                open_.setdefault(path, []).append(len(out))
+                out.append([kind, path, int(size), int(crc, 16), prefix(self.entries, int(at)),
+                            len(self.entries)])
+            elif note[0] == "change":
+                _, path, at = note
+                for n in open_.pop(path, []):
+                    out[n][5] = prefix(self.entries, int(at))
+        return [tuple(w) for w in out]
 
     def cuts(self):
         """The cuts, each (C, F, kept): the entry C before which the power
@@ -587,15 +727,16 @@ def judge_image(path, img, synced, cut):
         faults.append("the volume cannot be read: %s" % why)
         found = {}
     kept = 0
-    for names, need, until in synced:
+    for kind, name, size, crc, need, until in synced:
         if need <= cut <= until:
             kept += 1
-            there = [name for name in names if name in found]
-            if not there:
-                faults.append("%s, synced, is not there" % " or ".join(names))
-            elif not any(found[name][2] for name in there):
-                faults.append("%s, synced, holds %d bytes not its own"
-                              % (there[0], found[there[0]][1]))
+            if name not in found:
+                faults.append("%s, synced, is not there" % name)
+                continue
+            _, got, sum_, own = found[name]
+            if got != size or sum_ != crc or not own:
+                faults.append("%s, synced with %d bytes, holds %d bytes %s"
+                              % (name, size, got, "of another digest" if own else "not its own"))
     return faults, kept
 
 

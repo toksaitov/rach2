@@ -1,15 +1,16 @@
 /*
- * load.c: process 1 of the ext2cut cases, the load whose writes the host logs
- * and then cuts at points of: many directories with a small file each, made
- * and removed, some synced and named on the console, beside a loop of
- * temporary files made and removed in turn; or, with `cut.check`, the mount
- * of a volume a cut left, which the kernel checks, and its fill.
+ * load.c: process 1 of the ext2cut cases, which runs the load whose writes
+ * the host logs and then cuts at points of: either many directories with a
+ * small file each, made and removed, some synced and named on the console,
+ * beside a loop of temporary files made and removed in turn; or, with
+ * cut.load=ops, the operations of ops.c by several processes.
  */
 
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,7 +21,8 @@
 #include <termios.h>
 #include <unistd.h>
 
-#define VOLUME     "/v"
+#include "cut.h"
+
 #define FILE_BYTES 2500
 #define GROUP      250 /* the directories to a directory, without `cut.group=` */
 
@@ -33,10 +35,13 @@
 #define SIZE_LARGE 0x80000000LL
 #define FILL_BYTES (1024 * 1024)
 
-static char cmdline[4096];
+char cmdline[4096];
+/* A pipe holding one byte, which a process takes to write a line of the
+ * console and, for a change, to read the host's answer to it. */
+static int token[2];
 
 /** End the load: say what failed, and power off. */
-static void require(int ok, const char *what)
+void require(int ok, const char *what)
 {
     if (!ok) {
         dprintf(1, "ext2cut: fail: %s: %s\n", what, strerror(errno));
@@ -47,13 +52,16 @@ static void require(int ok, const char *what)
 
 /**
  * The value of the kernel's argument `key`, such as `cut.n=`, as a number,
- * or `dflt` when the command line has none.
+ * or `dflt` when the command line has none. The last of several counts, so
+ * that words added after a case's own change them.
  */
-static long opt(const char *key, long dflt)
+long opt(const char *key, long dflt)
 {
-    char *p = strstr(cmdline, key);
+    char *p, *last = NULL;
 
-    return p ? strtol(p + strlen(key), NULL, 10) : dflt;
+    for (p = strstr(cmdline, key); p != NULL; p = strstr(p + 1, key))
+        last = p;
+    return last ? strtol(last + strlen(key), NULL, 10) : dflt;
 }
 
 /**
@@ -104,6 +112,115 @@ static void host_answer(void)
     while (c != '\n');
 }
 
+/** Take the console from the other processes of the load. */
+static void take(void)
+{
+    char c;
+
+    require(read(token[0], &c, 1) == 1, "take the console");
+}
+
+/** Give the console back. */
+static void give(void)
+{
+    require(write(token[1], "c", 1) == 1, "give the console");
+}
+
+/** Write a line of the console, whole, among the load's processes. */
+void say(const char *fmt, ...)
+{
+    va_list ap;
+
+    take();
+    va_start(ap, fmt);
+    vdprintf(1, fmt, ap);
+    va_end(ap);
+    give();
+}
+
+/**
+ * Tell the host that the file at `path`, synced and named before, is about to
+ * change or go, and wait for its answer: a cut from then on need not find it
+ * as it was synced.
+ */
+void change(const char *path)
+{
+    take();
+    dprintf(1, "ext2cut: change %s\n", path);
+    host_answer();
+    give();
+}
+
+/** The CRC-32 of zlib, which Python's zlib.crc32 computes too, of `len`
+ * bytes at `buf` after `crc`. */
+unsigned long crc32(unsigned long crc, const void *buf, unsigned long len)
+{
+    static unsigned long table[256];
+    const unsigned char *p = buf;
+    unsigned long k;
+    int j;
+
+    if (table[1] == 0)
+        for (k = 0; k < 256; k++) {
+            unsigned long c = k;
+
+            for (j = 0; j < 8; j++)
+                c = c & 1 ? 0xEDB88320UL ^ (c >> 1) : c >> 1;
+            table[k] = c;
+        }
+    crc ^= 0xFFFFFFFFUL;
+    while (len--)
+        crc = table[(crc ^ *p++) & 0xFF] ^ (crc >> 8);
+    return crc ^ 0xFFFFFFFFUL;
+}
+
+/**
+ * The digest of the open file `fd` of `size` bytes, which replay.py makes of
+ * the file a cut left: the CRC-32 over each of the CHUNK-byte chunks
+ * numbered in `chunks`, ascending, that lies below the size and holds a
+ * byte other than zero, its number as 8 bytes little-endian and then its
+ * bytes up to the size. `chunks` must name every chunk the file may hold
+ * bytes in.
+ */
+unsigned long digest(int fd, long long size, const long long *chunks, int n)
+{
+    static char buf[CHUNK];
+    unsigned long crc = 0;
+    unsigned char num[8];
+    int i, b;
+
+    for (i = 0; i < n; i++) {
+        long long at = chunks[i] * CHUNK;
+        long want = size - at < CHUNK ? (long)(size - at) : CHUNK;
+        long k;
+
+        if (at >= size)
+            continue;
+        require(pread(fd, buf, want, at) == want, "read back for the digest");
+        for (k = 0; k < want && buf[k] == 0; k++)
+            ;
+        if (k == want)
+            continue;
+        for (b = 0; b < 8; b++)
+            num[b] = (unsigned char)(chunks[i] >> (8 * b));
+        crc = crc32(crc, num, 8);
+        crc = crc32(crc, buf, (unsigned long)want);
+    }
+    return crc;
+}
+
+/** Name the tree's file `path`, of the bytes of `kind`, `r` and `i`, as
+ * synced, with its digest. */
+static void note_synced(const char *path)
+{
+    static const long long first = 0;
+    int fd = open(path, O_RDONLY);
+
+    require(fd >= 0, path);
+    say("ext2cut: synced f %s %d %08lx\n", path, FILE_BYTES, digest(fd, FILE_BYTES, &first, 1));
+    require(close(fd) == 0, path);
+}
+
 /**
  * The loop of temporary files beside the tree, as a program with a database
  * makes them, until killed: a file of O_TMPFILE written and closed, and a
@@ -133,9 +250,9 @@ static void temporary(void)
  * Round `r` of the tree: `n` directories, `per` to a directory above them,
  * each with a file; every `every`th file synced with the directories above
  * it, and a kept file beside each synced with itself alone; then each
- * removed, from the last back when `back` is set. The console names each
- * synced file after its sync, and each synced tree file before its removal,
- * which waits for the host's answer.
+ * removed. The console names each synced file after its sync, with its
+ * digest, and each synced tree file before its removal, which waits for the
+ * host's answer.
  */
 static void tree(long r, long n, long every, long per, int back)
 {
@@ -159,31 +276,28 @@ static void tree(long r, long n, long every, long per, int back)
             sync_dir(group);
             sync_dir(top);
             sync_dir(VOLUME);
-            dprintf(1, "ext2cut: synced t %ld %ld\n", r, i);
+            note_synced(path);
         }
         if (i % every == every / 2) {
             snprintf(path, sizeof(path), VOLUME "/keep/%ld.%ld", r, i);
             put(path, 'k', r, i, 1);
-            dprintf(1, "ext2cut: synced k %ld %ld\n", r, i);
+            note_synced(path);
         }
     }
-    dprintf(1, "ext2cut: made %ld\n", r);
-    for (k = 0; k < n; k++) {
-        i = back ? n - 1 - k : k;
-        snprintf(group, sizeof(group), "%s/%ld", top, i / per);
+    say("ext2cut: made %ld\n", r);
+    for (i = 0; i < n; i++) {
+        snprintf(group, sizeof(group), "%s/%ld", top, i / GROUP);
         snprintf(dir, sizeof(dir), "%s/%ld", group, i);
         snprintf(path, sizeof(path), "%s/f", dir);
-        if (i % every == every - 1) {
-            dprintf(1, "ext2cut: remove t %ld %ld\n", r, i);
-            host_answer();
-        }
+        if (i % every == every - 1)
+            change(path);
         require(unlink(path) == 0, path);
         require(rmdir(dir) == 0, dir);
         if (back ? i % per == 0 : i % per == per - 1 || i == n - 1)
             require(rmdir(group) == 0, group);
     }
     require(rmdir(top) == 0, top);
-    dprintf(1, "ext2cut: removed %ld\n", r);
+    say("ext2cut: removed %ld\n", r);
 }
 
 /** Make the directory `dir` and, with `deep`, one in it and one in that,
@@ -431,15 +545,11 @@ static void large(void)
 
 /**
  * Mount the volume, the whole of the first disk, run the load that the
- * kernel's arguments name, then unmount the volume and power off: `moves`
- * of `cut.moves=` things when that is given, `tails` of `cut.sizes=` files
- * and `large` when that is, and otherwise `cut.n=`
- * directories a round for `cut.rounds=` rounds, with `cut.every=` between
- * synced files, `cut.group=` directories to the directory above, removed
- * from the last back when `cut.back` is given, and the temporary files
- * beside them when `cut.mix` is; or, with `cut.check`, mount the volume as
- * it is and no more (`check_mount`). The console does not echo the host's
- * answers, which would split its lines.
+ * kernel's arguments name, then unmount the volume and power off. With
+ * cut.load=ops it is ops.c's; else `cut.n=` directories a round for
+ * `cut.rounds=` rounds, with `cut.every=` between synced files and the
+ * temporary files beside them when `cut.mix` is given. The console does not
+ * echo the host's answers, which would split its lines.
  */
 int main(void)
 {
@@ -454,8 +564,7 @@ int main(void)
     fd = open("/proc/cmdline", O_RDONLY);
     require(fd >= 0 && read(fd, cmdline, sizeof(cmdline) - 1) >= 0 && close(fd) == 0,
             "/proc/cmdline");
-    if (strstr(cmdline, "cut.check") != NULL)
-        check_mount();
+    require(pipe(token) == 0 && write(token[1], "c", 1) == 1, "the console's token");
     n = opt("cut.n=", 1000);
     rounds = opt("cut.rounds=", 2);
     every = opt("cut.every=", 50);
@@ -469,30 +578,27 @@ int main(void)
     }
     require(mkdir(VOLUME, 0755) == 0 && mount("/dev/disk0", VOLUME, "ext2", 0, NULL) == 0,
             "mount the volume");
-    require(mkdir(VOLUME "/keep", 0755) == 0 && mkdir(VOLUME "/mix", 0755) == 0, "mkdir");
-    sync();
-    dprintf(1, "ext2cut: ready\n");
-    if (strstr(cmdline, "cut.mix") != NULL) {
-        mix = fork();
-        require(mix >= 0, "fork");
-        if (mix == 0)
-            temporary();
+    if (strstr(cmdline, "cut.load=ops") != NULL) {
+        ops_load();
+    } else {
+        require(mkdir(VOLUME "/keep", 0755) == 0 && mkdir(VOLUME "/mix", 0755) == 0, "mkdir");
+        sync();
+        say("ext2cut: ready\n");
+        if (strstr(cmdline, "cut.mix") != NULL) {
+            mix = fork();
+            require(mix >= 0, "fork");
+            if (mix == 0)
+                temporary();
+        }
+        for (r = 0; r < rounds; r++)
+            tree(r, n, every);
+        if (mix > 0)
+            require(kill(mix, SIGKILL) == 0 && waitpid(mix, NULL, 0) == mix, "end the loop");
     }
-    if (moved > 0)
-        moves(moved);
-    if (sized > 0) {
-        require(mkdir(VOLUME "/size", 0755) == 0, "mkdir");
-        tails(sized);
-        large();
-    }
-    for (r = 0; moved == 0 && sized == 0 && r < rounds; r++)
-        tree(r, n, every, per, strstr(cmdline, "cut.back") != NULL);
-    if (mix > 0)
-        require(kill(mix, SIGKILL) == 0 && waitpid(mix, NULL, 0) == mix, "end the loop");
     sync();
-    dprintf(1, "ext2cut: done\n");
+    say("ext2cut: done\n");
     require(umount(VOLUME) == 0, "unmount the volume");
-    dprintf(1, "ext2cut: unmounted\n");
+    say("ext2cut: unmounted\n");
     reboot(RB_POWER_OFF);
     require(0, "power off");
     return 1;

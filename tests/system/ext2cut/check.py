@@ -60,6 +60,7 @@ import re
 import select
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -74,34 +75,36 @@ BUILD = os.path.join(REPO, "build/x86_64")
 KERNEL = os.path.join(BUILD, "rach2/kernel")
 ROOT = os.path.join(BUILD, "images/ext2cut-test.krffs")
 SILENCE = 300
+# Where the guest mounts the volume, load.c's VOLUME.
+GUEST_MOUNT = "/v"
 VOLUME_MIB = 64
 # The installed root's features, as tools/image/mkext2.sh makes its volume.
 PROFILE = ("sparse_super,large_file,filetype,^dir_index,resize_inode,^ext_attr,^has_journal,"
            "^extent,^64bit,^flex_bg,^metadata_csum,^huge_file,^dir_nlink,extra_isize")
+# The features and inode ratio of the Lenovo's data partition, which
+# rach2-install makes with `mke2fs -t ext2 -T huge`.
+DATA = ("sparse_super,large_file,filetype,dir_index,resize_inode,ext_attr,^has_journal,"
+        "^extent,^64bit,^flex_bg,^metadata_csum,^huge_file,^dir_nlink,extra_isize")
 UUID = "6315e2c0-7000-4000-8000-000000006315"
+# The value of the attribute that the files of /x share in one block, as
+# replay.py knows it.
+SHARED_VALUE = (b"shared " * 40)[:200]
 
-# Each case: the kernel's arguments for the load, the guest's memory in MiB,
-# its processors and the entries of the disk's queue, or 0 for QEMU's own.
+# The machine and its volume, as each case changes them: the guest's memory
+# in MiB and its processors; the virtio queue's size, or QEMU's; the disk's
+# bus, virtio or ahci; the volume's features, the root's or the data
+# partition's, its size in MiB and its blocks to a group, or mke2fs's; and
+# how many files of /x share an attribute block.
+SHAPE = {"memory": 256, "cpus": 2, "queue": 0, "bus": "virtio", "volume": "root",
+         "mib": VOLUME_MIB, "group": 0, "share": 0}
+
+# Each case: the kernel's arguments for the load, and its shape where it
+# differs from SHAPE.
 CASES = {
-    "tree": ("cut.n=1000 cut.rounds=2 cut.every=50", 256, 2, 0),
-    "mix": ("cut.n=600 cut.rounds=2 cut.every=40 cut.mix", 256, 2, 0),
-    "names": ("cut.n=1000 cut.rounds=2 cut.every=1002 cut.group=500 cut.back", 1024, 2, 4),
-    "names-mix": ("cut.n=1000 cut.rounds=2 cut.every=1002 cut.group=500 cut.back cut.mix",
-                  1024, 2, 4),
-    "moves": ("cut.moves=180", 256, 2, 0),
-    "sizes": ("cut.sizes=24", 256, 2, 0),
-}
-
-# The features of the cases on another volume: without `large_file`, which
-# mke2fs sets for the size of the resize inode.
-PROFILES = {
-    "sizes": PROFILE.replace("large_file", "^large_file").replace("resize", "^resize"),
-}
-
-# Each case of a volume a cut left: its image beside this script, compressed
-# by xz, and the directories to a directory of the load that made it.
-IMAGES = {
-    "mount": ("cut-6315-2255.img.xz", 500),
+    "tree": ("cut.n=1000 cut.rounds=2 cut.every=50", {}),
+    "mix": ("cut.n=600 cut.rounds=2 cut.every=40 cut.mix", {}),
+    "ops": ("cut.load=ops cut.procs=4 cut.ops=300 cut.fill0=300 cut.fill1=600",
+            {"volume": "data", "share": 4}),
 }
 
 
@@ -117,42 +120,92 @@ def accel():
     return "kvm" if os.access("/dev/kvm", os.R_OK | os.W_OK) else "tcg"
 
 
-def make_volume(path, profile=PROFILE):
-    """Make at `path` the volume, of features `profile`, a case starts
-    from."""
-    env = dict(os.environ, E2FSPROGS_FAKE_TIME="1700000000", LC_ALL="C")
-    subprocess.run(["mke2fs", "-q", "-F", "-t", "ext2", "-b", "4096", "-I", "256", "-O", profile,
-                    "-U", UUID, "-E", "hash_seed=" + UUID, path, "%dM" % VOLUME_MIB],
-                   env=env, check=True, stdin=subprocess.DEVNULL)
+def run(argv, **kw):
+    """Run a tool of e2fsprogs with its output kept; raise Failed when it
+    fails."""
+    env = dict(os.environ, E2FSPROGS_FAKE_TIME="1700000000", LC_ALL="C",
+               E2FSCK_CONFIG="/dev/null")
+    p = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, check=False, **kw)
+    if p.returncode != 0:
+        raise Failed("%s exits %d: %s" % (argv[0], p.returncode,
+                                           p.stdout.decode("latin-1").strip()[-300:]))
+    return p.stdout.decode("latin-1")
 
 
-def boot(work, kernel, case, patient, logged=True):
-    """Boot the load of `case`, its words and machine as in CASES, on the
-    volume of `work`, and keep its arguments in `load` for replay.py and its
-    notes, each line of the guest's that names a file with the size the log
-    had when it was read, and its writes in the log unless `logged` is
-    false. Return the guest's lines. Raise Failed when the load does not end
-    with the volume unmounted."""
-    words, memory, cpus, queue = case
-    with open(os.path.join(work, "load"), "w") as load:
-        load.write(words + "\n")
-    disk = os.path.join(work, "disk.img")
-    log = os.path.join(work, "log")
-    if logged:
-        open(log, "wb").close()
-        drive = ["-blockdev", "driver=file,filename=%s,node-name=disk" % disk,
-                 "-blockdev", "driver=file,filename=%s,node-name=log" % log,
-                 "-blockdev", "driver=blklogwrites,file=disk,log=log,log-sector-size=512,"
-                              "node-name=cut"]
+def make_volume(work, path, shape):
+    """Make at `path` the volume a case of `shape` starts from."""
+    argv = ["mke2fs", "-q", "-F", "-t", "ext2", "-b", "4096", "-I", "256", "-U", UUID,
+            "-E", "hash_seed=" + UUID]
+    if shape["volume"] == "data":
+        argv += ["-O", DATA, "-i", "65536"]
     else:
-        drive = ["-blockdev", "driver=file,filename=%s,node-name=cut" % disk]
-    argv = ["qemu-system-x86_64", "-accel", accel(), "-cpu", "max", "-m", str(memory),
-            "-smp", str(cpus), "-nodefaults", "-display", "none", "-no-reboot",
+        argv += ["-O", PROFILE]
+    if shape["group"]:
+        argv += ["-g", str(shape["group"])]
+    run(argv + [path, "%dM" % shape["mib"]])
+    if shape["share"]:
+        share_block(work, path, shape["share"])
+
+
+def share_block(work, path, n):
+    """Give the volume at `path` the files /x/x.0 to /x/x.N-1, N being `n`
+    in hex, which share one attribute block, as Linux's ext2 shares the
+    blocks of equal attributes and Rach2's never does."""
+    value = os.path.join(work, "value")
+    empty = os.path.join(work, "empty")
+    with open(value, "wb") as f:
+        f.write(SHARED_VALUE)
+    open(empty, "wb").close()
+    cmds = ["mkdir x"] + ["write %s x/x.%x" % (empty, k) for k in range(n)]
+    cmds += ["ea_set -f %s x/x.0 user.s" % value]
+    script = os.path.join(work, "debugfs.in")
+    with open(script, "w") as f:
+        f.write("\n".join(cmds) + "\n")
+    run(["debugfs", "-w", "-f", script, path])
+    acl = re.search(r"File ACL: (\d+)", run(["debugfs", "-R", "stat x/x.0", path]))
+    if not acl or acl.group(1) == "0":
+        raise Failed("debugfs gave /x/x.0 no attribute block")
+    block = int(acl.group(1))
+    with open(script, "w") as f:
+        f.write("".join("sif x/x.%x file_acl %d\nsif x/x.%x blocks 8\n" % (k, block, k)
+                        for k in range(1, n)))
+    run(["debugfs", "-w", "-f", script, path])
+    with open(path, "r+b") as f:
+        f.seek(block * 4096 + 4)
+        f.write(struct.pack("<I", n))
+    run(["e2fsck", "-fn", path])
+    for name in (value, empty, script):
+        os.unlink(name)
+
+
+def inside(path):
+    """The path the guest names, /v/NAME, as a path of the volume, /NAME."""
+    return path[len(GUEST_MOUNT):] if path.startswith(GUEST_MOUNT + "/") else path
+
+
+def boot(work, kernel, words, shape, patient):
+    """Boot the load on the volume of `work` and keep its notes, each line
+    of the guest's that names a file with the size the log had when it was
+    read. Raise Failed when the load does not end with the volume
+    unmounted."""
+    log = os.path.join(work, "log")
+    open(log, "wb").close()
+    if shape["bus"] == "ahci":
+        disk = ["-device", "ahci,id=ahci", "-device", "ide-hd,drive=cut,bus=ahci.0"]
+    else:
+        disk = ["-device", "virtio-blk-pci,drive=cut" +
+                (",queue-size=%d" % shape["queue"] if shape["queue"] else "")]
+    argv = ["qemu-system-x86_64", "-accel", accel(), "-cpu", "max", "-m", str(shape["memory"]),
+            "-smp", str(shape["cpus"]), "-nodefaults", "-display", "none", "-no-reboot",
             "-serial", "stdio", "-monitor", "none", "-kernel", kernel, "-initrd", ROOT,
-            "-append", "console=ttyS0 panic=-1 " + words] + drive + \
-        ["-device", "virtio-blk-pci,drive=cut" + (",queue-size=%d" % queue if queue else "")]
-    console = open(os.path.join(work, "console"), "ab")
-    notes = open(os.path.join(work, "notes"), "a")
+            "-append", "console=ttyS0 panic=-1 " + words,
+            "-blockdev", "driver=file,filename=%s,node-name=disk" % os.path.join(work, "disk.img"),
+            "-blockdev", "driver=file,filename=%s,node-name=log" % log,
+            "-blockdev", "driver=blklogwrites,file=disk,log=log,log-sector-size=512,"
+                         "node-name=cut"] + disk
+    console = open(os.path.join(work, "console"), "wb")
+    notes = open(os.path.join(work, "notes"), "w")
     qemu = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT)
     said = []
@@ -174,13 +227,17 @@ def boot(work, kernel, case, patient, logged=True):
                     continue
                 said.append(line)
                 word = line.split()
-                if word[1] in ("synced", "remove", "move"):
+                if word[1] == "synced" and len(word) == 6:
                     size = os.stat(log).st_size
-                    notes.write("%s %s %s %s %d\n" % (word[1], word[2], word[3], word[4], size))
+                    notes.write("synced %s %s %s %s %d\n"
+                                % (word[2], inside(word[3]), word[4], word[5], size))
                     notes.flush()
-                    if word[1] != "synced":
-                        qemu.stdin.write(b"g\n")
-                        qemu.stdin.flush()
+                elif word[1] == "change" and len(word) == 3:
+                    size = os.stat(log).st_size
+                    notes.write("change %s %d\n" % (inside(word[2]), size))
+                    notes.flush()
+                    qemu.stdin.write(b"g\n")
+                    qemu.stdin.flush()
     finally:
         if qemu.poll() is None:
             qemu.kill()
@@ -195,12 +252,20 @@ def boot(work, kernel, case, patient, logged=True):
     return said
 
 
-def run_case(name, work, kernel, seed, patient):
-    """Run case `name` in the directory `work`; raise Failed on a fault."""
+def run_case(name, work, kernel, seed, patient, more, changes, jobs):
+    """Run case `name` in the directory `work`, with the kernel's arguments
+    `more` added and the shape's `changes` made; raise Failed on a fault."""
+    words, own = CASES[name]
+    shape = dict(SHAPE, **own)
+    shape.update(changes)
+    words = "%s cut.seed=%d %s" % (words, seed, more)
+    with open(os.path.join(work, "case"), "w") as f:
+        f.write("%s: %s; %s\n" % (name, words.strip(),
+                                    ", ".join("%s=%s" % kv for kv in sorted(shape.items()))))
     base = os.path.join(work, "base.img")
-    make_volume(base, PROFILES.get(name, PROFILE))
+    make_volume(work, base, shape)
     shutil.copyfile(base, os.path.join(work, "disk.img"))
-    boot(work, kernel, CASES[name], patient)
+    boot(work, kernel, words, shape, patient)
     p = subprocess.run(["e2fsck", "-fn", os.path.join(work, "disk.img")],
                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                        stderr=subprocess.STDOUT, check=False,
@@ -210,7 +275,8 @@ def run_case(name, work, kernel, seed, patient):
                      % (p.returncode, p.stdout.decode("latin-1").splitlines()[-1]))
     with open(os.path.join(work, "replay.out"), "w") as out:
         p = subprocess.run([sys.executable, "-B", "-I", os.path.join(HERE, "replay.py"),
-                            "--seed", str(seed), work], stdout=subprocess.PIPE,
+                            "--seed", str(seed), "--jobs", str(jobs), work],
+                           stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, check=False)
         text = p.stdout.decode("latin-1")
         out.write(text)
@@ -298,6 +364,9 @@ def main(argv):
     keep = patient = False
     kernel = KERNEL
     seed = 6315
+    more = ""
+    changes = {}
+    jobs = 4
     args = list(argv)
     while args and args[0].startswith("--"):
         opt = args.pop(0)
@@ -312,12 +381,22 @@ def main(argv):
             kernel = os.path.abspath(args.pop(0))
         elif opt == "--seed":
             seed = int(args.pop(0))
+        elif opt == "--words":
+            more += " " + args.pop(0)
+        elif opt == "--jobs":
+            jobs = int(args.pop(0))
+        elif opt == "--shape":
+            key, _, value = args.pop(0).partition("=")
+            if key not in SHAPE:
+                args = []
+                break
+            changes[key] = value if isinstance(SHAPE[key], str) else int(value)
         else:
             args = []
             break
-    if not args or any(a not in CASES and a not in IMAGES for a in args):
-        print("usage: check.py [--keep] [--patient] [--kernel FILE] [--seed S] CASE ...",
-              file=sys.stderr)
+    if not args or any(a not in CASES for a in args):
+        print("usage: check.py [--keep] [--patient] [--kernel FILE] [--seed S] [--jobs N]\n"
+              "           [--words WORDS] [--shape KEY=VALUE] CASE ...", file=sys.stderr)
         return 2
     for path in (kernel, ROOT):
         if not os.path.isfile(path):
@@ -329,10 +408,7 @@ def main(argv):
     for name in args:
         work = tempfile.mkdtemp(prefix="rach2-ext2cut-%s." % name, dir=scratch)
         try:
-            if name in IMAGES:
-                run_image_case(name, work, kernel, patient)
-            else:
-                run_case(name, work, kernel, seed, patient)
+            run_case(name, work, kernel, seed, patient, more, changes, jobs)
         except (Failed, OSError, subprocess.CalledProcessError) as why:
             print("ext2cut: %s: kept %s" % (name, work))
             print("ext2cut: %s: fail: %s" % (name, why), flush=True)
