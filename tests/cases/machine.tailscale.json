@@ -5,7 +5,7 @@
   "cases": [
     {
       "case_id": "machine.tailscale.ram-ssh",
-      "behavior": "the metal system with Tailscale in its RAM root: its node enrols from a stick, takes SSH from the peer the policy allows and drops the other's, reaches out, keeps its identity through a reboot and a lost clock, and is a new machine once its state is lost",
+      "behavior": "the metal system with Tailscale in its RAM root: its node enrols from a stick, takes SSH from the peer the policy allows and drops the other's, reaches out, carries 16 MiB each way through the allowed peer whole, keeps its identity through a reboot and a lost clock, and is a new machine once its state is lost",
       "units": ["tailscale", "vendor/tailscale/tailscale-node"],
       "domain": "machine",
       "architectures": ["i686", "x86_64"],
@@ -21,6 +21,7 @@
         {"step_id": "allowed", "stage": "execute", "machine": "guest", "does": "log in through the allowed peer and compare the guest's boot_id with the one read by QEMU's forward"},
         {"step_id": "denied", "stage": "execute", "machine": "guest", "does": "try a login through the denied peer and read the guest's log of dropped packets"},
         {"step_id": "outbound", "stage": "execute", "machine": "guest", "does": "fetch the allowed peer's page from the guest with `tailscale nc` and through the node's HTTP proxy"},
+        {"step_id": "copy", "stage": "execute", "machine": "guest", "does": "copy 16 MiB of random bytes each way through the allowed peer, summed at each end"},
         {"step_id": "reboot", "stage": "execute", "machine": "guest", "does": "reboot the guest, boot it again on the same stick and log in through the allowed peer"},
         {"step_id": "clock", "stage": "execute", "machine": "guest", "does": "set the guest's clock to 2001, start the node again and log in through the allowed peer"},
         {"step_id": "lost", "stage": "execute", "machine": "guest", "does": "take the node's state and host keys off the stick, boot again, approve the address the console shows and log in"},
@@ -73,6 +74,8 @@
         {"assertion_id": "filter", "checks": "the guest's own filter logged the denied peer's packets as dropped", "source": "scenario"},
         {"assertion_id": "nc", "checks": "`tailscale nc` in the guest gets the page of the allowed peer's web server", "source": "scenario"},
         {"assertion_id": "proxy", "checks": "wget in the guest gets the same page through the node's HTTP proxy", "source": "scenario"},
+        {"assertion_id": "copy-up", "checks": "16 MiB of random bytes sent from the client through the allowed peer have the same SHA-256 in the guest as at the client", "source": "scenario"},
+        {"assertion_id": "copy-down", "checks": "16 MiB of random bytes sent from the guest through the allowed peer have the same SHA-256 at the client as in the guest", "source": "scenario"},
         {"assertion_id": "reboot", "checks": "after a reboot a login through the allowed peer passes the check of the guest's first host key and reads another boot_id", "source": "scenario"},
         {"assertion_id": "reboot-node", "checks": "after the reboot the tailnet has the same node, its number, address and key unchanged, and no other", "source": "scenario"},
         {"assertion_id": "clock-moved", "checks": "with the clock at 2001 the node moves it forward before it starts", "source": "scenario"},
