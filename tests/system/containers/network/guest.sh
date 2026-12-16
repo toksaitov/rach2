@@ -3,8 +3,9 @@
 # outside, the bridge's DNS, outgoing NAT, isolation between networks and of
 # an internal one, a daemon's restart, and removal that leaves the host's
 # routes, rules and tables, a tailnet's among them, as they were. Where
-# Tailscale runs, its tailscale0 is the tailnet; elsewhere the script makes
-# one as Tailscale would. check.py puts lib.sh before it.
+# Tailscale is up, with its routes in table 52, tailscale0 is the tailnet;
+# elsewhere the script makes one as Tailscale would, beside a daemon that is
+# not signed in. check.py puts lib.sh before it.
 # shellcheck disable=SC2016 # until_ok expands its argument itself
 
 F=/etc/rach2/docker-fixture
@@ -64,7 +65,7 @@ done
 read -r peer_port _ < /run/nk-peer
 
 # A tailnet's interface, routes, rule and table, as Tailscale makes them.
-if ip link show tailscale0 > /dev/null 2>&1; then
+if ip route show table 52 2> /dev/null | grep -q ' dev tailscale0'; then
     ts=tailscale0
     ts_addr=100.100.100.100
 else
