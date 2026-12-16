@@ -62,6 +62,17 @@ requests()
         on && /Requests submitted:/ { print $NF; exit }' /sys/kernel/debug/dri/*/i915_engine_info
 }
 
+# window: wait for the login window in front, and for the scope of its session.
+# systemd starts the scope after the account's manager, and a restart of the
+# window before that leaves a scope with no process, which counts as failed.
+window()
+{
+    until [ "$(front)" = greeter ] &&
+        systemctl is-active -q "session-$(loginctl show-seat seat0 -P ActiveSession).scope"; do
+        sleep 1
+    done
+}
+
 # login: type the name and the password at the window. The window starts at
 # the password once it remembers an account, and does not take wtype's Enter
 # there, though it does a keyboard's, so it is first made to forget. One that
@@ -70,12 +81,12 @@ requests()
 login()
 {
     for _ in 1 2 3 4 5; do
-        until [ "$(front)" = greeter ]; do sleep 1; done
+        window
         if [ -s "$last" ]; then
             unlink "$last"
             systemctl restart desktop-greeter
             sleep 1
-            until [ "$(front)" = greeter ]; do sleep 1; done
+            window
         fi
         sleep 3
         systemd-run -q --uid=greeter --wait --pipe --collect \
