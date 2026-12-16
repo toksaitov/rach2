@@ -129,3 +129,18 @@ The first WSL rehearsal used payload `1fda1b3dec`. Staging the disk took 328 s. 
 | Final restore through poweroff | 16 |
 
 The eight trial notices allow up to 80 minutes with the goes and notices in order. The 35 GiB transfer takes about six minutes at the plan's measured wire rate before filesystem writes are counted. Allow two to two and a half hours after the payload is on MAC for the released-system checks, the notices, the boots, the pressure and desktop checks, the application scripts and the return. The physical timing and GPU measurements must come from the visit itself.
+
+### Workloads
+
+The second assembly, `c7a5cc29be`, needed 39,873,396 KiB and 530,247 inodes before the extra working space and the reserve. At the plan's 137 GiB partition size, the available-space threshold is about 45.9 GiB. Staging and checking the WSL disk took 402 s.
+
+* The corrected pressure check took 221 s through the fallback. All 18 samples had process 1 alive. All 20 SSH probes passed. Each group's peak and cap were 1,922,875,392 bytes, with 116, 118, 120 and 122 kills. All named `tail`. The fixture presents `tail` as a BusyBox applet, so the script gives the workload's executable its own name before measuring it.
+* The console returned in 36 s with the service restart, two journal records and an independent SSH session of `test`.
+* Docker and Tailscale returned in 224 s. The ordinary Docker fixture reached removal, the storage and limits check had 41 passes, the network check had 26, and Docker's containers, images and volumes were empty. Tailscale said `Logged out.`
+* The desktop returned in 79 s. Login, OpenGL with llvmpipe, the portals and relogin passed. Playback used 216 periods with no short or missed ones. QEMU's silent input recorded 144,000 frames.
+* RDP returned in 43 s. The client got the private desktop through the software encoder, refused a bad password, sent input, clipboard and sound, resized and reconnected to its unsaved text after the connection process was killed. A fresh SSH connection worked.
+* The everyday programs' root returned in 64 s. Its generation needed zero paths imported. The space check refused the oversized reserve without running the install command, then accepted the 1 GiB reserve.
+* IDEA, CLion, Rider and pip passed their batch proofs. The first Rider attempt inherited root's runtime directory and was refused there. The batch launcher now drops root's session environment before switching accounts.
+* Both JDKs passed as `test` and `desktop`, and Blender's save, reopen and CPU render passed. That batch boot returned in 49 s.
+
+The WSL evidence is in the testing copy's `build/runs/visit-6318-2`, `build/runs/visit-6318-3` and `build/runs/visit-6318-pressure`. The workload run restored both fixture slots by digest in 18 s. The pressure retry did so in 21 s. The pointer-driven login in the application retry stayed at the greeter and that disposable guest was stopped. The application rehearsal now uses the desktop trial's keyboard login.
