@@ -726,12 +726,15 @@ void vfs_tree_closed(struct mntns *ns)
 
 /* No row mounts, so what `mount_privileged` asks is never reached. */
 struct mntns init_mntns;
+
+/** Return the fixture's initial mount namespace for every process. */
 struct mntns *proc_mntns(const process_t *p)
 {
     (void)p;
     return &init_mntns;
 }
-/** Not reached either. */
+
+/** Deny namespace owner privilege in the fixture. */
 int ns_owner_privileged(const process_t *p, const struct ns_common *c)
 {
     (void)p;
@@ -2345,12 +2348,13 @@ uint32_t procfs_ino_console(void)
     return 0;
 }
 
-/** The inode number of /proc/filesystems, which no row reads: 0. */
+/** The inode number of /proc/devices, which no row reads: 0. */
 uint32_t procfs_ino_devices(void)
 {
     return 0;
 }
 
+/** The inode number of /proc/filesystems, which no row reads: 0. */
 uint32_t procfs_ino_filesystems(void)
 {
     return 0;

@@ -993,6 +993,8 @@ static void make_ns(int *ns, int *nl)
     }
 }
 
+/** Check bridge operation across network namespaces. Takes the common
+ * probe arguments and returns 0 on success or 1 when a check fails. */
 int main(int argc, char **argv, char **envp)
 {
     probe_args(argc, argv);
