@@ -990,7 +990,9 @@ static int prepare_held(struct hp_context *c, struct hp_check *check, int fd, si
 /**
  * Prepare the checks whose indices the pipe `queue` gives, as worker `job`:
  * each in a slot of c->slots when that is set, its entry published as
- * WORK/check.INDEX.json. Run in a child process; return its exit status.
+ * WORK/check.INDEX.json. A check that cannot be prepared does not keep the
+ * worker from the ones after it, so that one run names each broken check. Run
+ * in a child process; return its exit status.
  */
 static int prepare_worker(struct hp_context *c, struct inventory *inventory, int queue, size_t job)
 {
@@ -1003,17 +1005,22 @@ static int prepare_worker(struct hp_context *c, struct inventory *inventory, int
     snprintf(c->work, sizeof c->work, "%s", work);
     uint32_t index;
     ssize_t n;
+    int bad = 0;
     while ((n = read(queue, &index, sizeof index)) == (ssize_t)sizeof index) {
         if ((c->stop && *c->stop) || index >= inventory->count)
             return 1;
         struct hp_check *check = &inventory->checks[index];
         char path[4096];
-        if (prepare_held(c, check, fd, job) ||
-            hp_path(path, sizeof path, "%s/../check.%u.json", c->work, (unsigned)index) ||
-            hp_publish(path, check->entry))
+        if (prepare_held(c, check, fd, job)) {
+            fprintf(stderr, "host preparation: not prepared: %s\n",
+                    json_text(check->entry, "assertion_id"));
+            bad = 1;
+        } else if (hp_path(path, sizeof path, "%s/../check.%u.json", c->work, (unsigned)index) ||
+                   hp_publish(path, check->entry)) {
             return 1;
+        }
     }
-    return n == 0 ? 0 : 1;
+    return n == 0 ? bad : 1;
 }
 
 /**
@@ -1057,15 +1064,22 @@ static int feed_workers(struct hp_context *c, struct inventory *inventory, int q
 }
 
 /**
- * Wait for the `started` workers of `workers`, and stop the others with
- * SIGTERM once one fails, `bad` is set on entry or a stop is asked for.
+ * Wait for the `started` workers of `workers`, and stop them with SIGTERM when
+ * `bad` is set on entry or once a stop is asked for.
  *
  * Return 0 when every worker exited with status 0, or -1.
  */
 static int wait_workers(struct hp_context *c, pid_t *workers, size_t started, int bad)
 {
+    int halt = bad;
     for (size_t left = started, stopped = 0; left;) {
         int status;
+        if (!stopped && (halt || (c->stop && *c->stop))) {
+            for (size_t i = 0; i < started; i++)
+                if (workers[i] > 0)
+                    kill(workers[i], SIGTERM);
+            stopped = 1;
+        }
         pid_t pid = waitpid(-1, &status, 0);
         if (pid < 0 && errno != EINTR)
             return -1;
@@ -1075,12 +1089,6 @@ static int wait_workers(struct hp_context *c, pid_t *workers, size_t started, in
                 left--;
                 bad |= !WIFEXITED(status) || WEXITSTATUS(status);
             }
-        if (!stopped && (bad || (c->stop && *c->stop))) {
-            for (size_t i = 0; i < started; i++)
-                if (workers[i] > 0)
-                    kill(workers[i], SIGTERM);
-            stopped = 1;
-        }
     }
     return bad ? -1 : 0;
 }
@@ -1110,8 +1118,8 @@ static int collect_entries(struct hp_context *c, struct inventory *inventory)
 /**
  * Prepare the checks of `inventory` in up to c->jobs child processes, which
  * take the checks' indices from one pipe in order, and replace each check's
- * entry with the one its worker published. The first worker to fail stops the
- * others. Return 0, or -1.
+ * entry with the one its worker published. A check that fails leaves the
+ * others to be prepared. Return 0, or -1.
  */
 static int prepare_parallel(struct hp_context *c, struct inventory *inventory)
 {
