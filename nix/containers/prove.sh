@@ -178,8 +178,15 @@ published=$(docker port "$server" 8080/tcp)
     /bin/busybox wget -qO- "http://$outside:$peer_port/source")" = "$outgoing" ] ||
     fail "the outside peer did not see a masqueraded source"
 docker run --rm --name "$client" --network "$inside" "$base" /bin/sh -ec '
-    ! /bin/busybox ip route | /bin/busybox grep -q "^default "
-    ! /bin/busybox nslookup "$1" 127.0.0.11
+    routes=$(/bin/busybox ip route)
+    if printf "%s\n" "$routes" | /bin/busybox grep -q "^default "; then
+        echo "docker-proof: the internal network has a default route" >&2
+        exit 1
+    fi
+    if /bin/busybox nslookup "$1" 127.0.0.11; then
+        echo "docker-proof: the internal network resolves an outside name" >&2
+        exit 1
+    fi
 ' sh "$server" || fail "the internal network reached outside its bridge"
 nft list table ip docker-bridges | grep -F "$bridge" >/dev/null ||
     fail "nftables did not show the bridge rules"
