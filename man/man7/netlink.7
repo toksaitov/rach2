@@ -83,6 +83,8 @@ take effect together, with a new generation, or leave the previous
 ruleset in place.
 An unnamed table deletion flushes a family, or the ruleset when the family
 is unspecified.
+A rule deletion that names a table and no chain removes the rules of every
+chain of the table, and keeps its chains and sets.
 The same namespace and capability checks apply.
 .Pp
 A socket of protocol
