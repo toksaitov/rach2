@@ -644,7 +644,8 @@ struct vfs_mount {
      * Linux's `mnt_mounts` does. `listed_on` is the mount whose list holds
      * this one: its parent, or NULL once that record is freed with this one
      * still on it. Changed with `parent` (`mount_attach` in vfs.c), under
-     * the big lock. */
+     * the big lock and the mount table's lock, under which the cached walk
+     * reads the list. */
     struct vfs_mount *children;
     struct vfs_mount *children_last;
     uint32_t nameless; /* of `children`, those that cover no node */
@@ -655,7 +656,8 @@ struct vfs_mount {
     /* The next mount in the chain of the hash that finds a mount by its
      * parent and the node it covers (`vfs_mount_chain`), as Linux's
      * `lookup_mnt` does, and the link that points at this one, NULL while
-     * it covers no node. Changed with `covered`, under the big lock. */
+     * it covers no node. Changed with `covered`, under the big lock and the
+     * mount table's lock, under which the cached walk reads the chain. */
     struct vfs_mount *hash_next;
     struct vfs_mount **hash_at;
     /* Its place, the path of what it covers from the root of the mount
