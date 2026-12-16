@@ -616,6 +616,18 @@ SUMMARY = re.compile(r"\S+: (\*+ WARNING: Filesystem still has errors \*+|"
                      r"\d+/\d+ files \(.*\), \d+/\d+ blocks)$")
 
 
+def unfinished(status, output):
+    """Why e2fsck -fn, which exited with `status` and wrote `output`, did
+    not finish its check, or None: it ends with 0, or 4 for errors it left,
+    once its pass 5 has begun. A checker killed or stopped earlier may have
+    reported no fault yet."""
+    if status not in (0, 4):
+        return "e2fsck -fn exits %d" % status
+    if not re.search(r"^Pass 5: ", output, re.M):
+        return "e2fsck -fn exits %d before its pass 5" % status
+    return None
+
+
 def freed_only(text):
     """Whether a bitmap's differences, `text`, are only numbers it marks used
     that nothing uses, each -N or -(N--M)."""
@@ -1007,8 +1019,9 @@ def judge_image(path, img, synced, moved, cut, named=None, flush=-1, group=GROUP
             return True
 
     faults = ["e2fsck: " + line for line in judge_fsck(output, moved, lost)]
-    if p.returncode not in (0, 4):
-        faults.append("e2fsck -fn exits %d" % p.returncode)
+    why = unfinished(p.returncode, output)
+    if why:
+        faults.append(why)
     faults += read
     kept = 0
     for kind, names, times, size, crc, need, until in synced:

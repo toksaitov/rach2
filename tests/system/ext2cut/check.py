@@ -49,7 +49,9 @@ replay.py knows when each file must be on the disk as it was synced, and
 under which names; and before it renames a directory, so that the directory
 may have both names from then on. The guest unmounts the volume and powers
 off; e2fsck -fn must then find the volume clean, and replay.py judges the
-cuts, for the cases of ops.c a cut after each write among them.
+cuts, for the cases of ops.c a cut after each write among them. Every run of
+e2fsck -fn must end with 0, or 4 for the faults it left, once its pass 5 has
+begun.
 
 The case `mount` boots instead a volume one such cut left, kept beside this
 script, and mounts it writable, as the installed system mounts its volumes at
@@ -442,19 +444,16 @@ def run_case(name, work, kernel, seed, patient, more, changes, jobs, kills, arch
     trap = make_volume(work, base, shape)
     shutil.copyfile(base, os.path.join(work, "disk.img"))
     boot(work, kernel, words, shape, patient, arch=arch, trap=trap)
-    p = subprocess.run(["e2fsck", "-fn", os.path.join(work, "disk.img")],
-                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                       stderr=subprocess.STDOUT, check=False,
-                       env=dict(os.environ, LC_ALL="C", E2FSCK_CONFIG="/dev/null"))
-    if trap is not None and p.returncode in (0, 4):
+    status, output = e2fsck(os.path.join(work, "disk.img"))
+    if trap is not None:
         # The stop keeps the error bit for e2fsck, and the frees the mount
         # kept leave their blocks taken, as a cut may.
-        bad = replay.judge_fsck(p.stdout.decode("latin-1"))
+        bad = replay.judge_fsck(output)
         if bad:
             raise Failed("e2fsck -fn on the volume unmounted: %s" % bad[0])
-    elif p.returncode != 0:
+    elif status != 0:
         raise Failed("e2fsck -fn exits %d on the volume unmounted: %s"
-                     % (p.returncode, p.stdout.decode("latin-1").splitlines()[-1]))
+                     % (status, output.splitlines()[-1]))
     with open(os.path.join(work, "replay.out"), "w") as out:
         # Its own group, so that an end of this script ends its pool too, and
         # each of its processes held to JUDGE_MEMORY.
@@ -476,14 +475,25 @@ def run_case(name, work, kernel, seed, patient, more, changes, jobs, kills, arch
         raise Failed(last[len("replay: fail: "):] if last.startswith("replay: fail: ") else last)
 
 
-def fsck(path):
-    """The lines of e2fsck -fn on the volume at `path` that a stop may not
-    leave, as replay.py judges them, and the inodes it finds no name
-    reaches."""
+def e2fsck(path):
+    """The status and output of e2fsck -fn on the volume at `path`. Raise
+    Failed when it did not finish its check (replay.py's `unfinished`)."""
     p = subprocess.run(["e2fsck", "-fn", path], stdin=subprocess.DEVNULL,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False,
                        env=dict(os.environ, LC_ALL="C", E2FSCK_CONFIG="/dev/null"))
     output = p.stdout.decode("latin-1")
+    why = replay.unfinished(p.returncode, output)
+    if why:
+        raise Failed("%s on %s: %s" % (why, os.path.basename(path),
+                                       output.strip()[-300:]))
+    return p.returncode, output
+
+
+def fsck(path):
+    """The lines of e2fsck -fn on the volume at `path` that a stop may not
+    leave, as replay.py judges them, and the inodes it finds no name
+    reaches."""
+    _, output = e2fsck(path)
     orphans = re.findall(r"^Unattached (?:zero-length )?inode (\d+)|"
                          r"^Unconnected directory inode (\d+)", output, re.M)
     return replay.judge_fsck(output), {int(a or b) for a, b in orphans}
@@ -678,10 +688,7 @@ def run_rename_case(name, work, kernel, patient):
         sub = os.path.join(work, image[:-len(".img.xz")])
         cut = unpack(image, sub)
         disk = os.path.join(sub, "disk.img")
-        p = subprocess.run(["e2fsck", "-fn", cut], stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False,
-                           env=dict(os.environ, LC_ALL="C", E2FSCK_CONFIG="/dev/null"))
-        found = SETTLE.search(p.stdout.decode("latin-1"))
+        found = SETTLE.search(e2fsck(cut)[1])
         if not found:
             raise Failed("%s: e2fsck -fn finds no directory for the check to settle" % image)
         before = names(cut)
