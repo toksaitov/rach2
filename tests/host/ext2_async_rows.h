@@ -549,6 +549,179 @@ static void async_late_stop_row(void)
           "and e2fsck finds those blocks marked used with nothing using them, and the error");
 }
 
+/** The bytes of block `blk` in the captured write `i`, or NULL when the
+ * write does not cover it. */
+static const unsigned char *async_write_block(int i, uint64_t blk)
+{
+    uint64_t from = wlog_lba[i] / 8, to = (wlog_lba[i] + wlog_count[i] - 1) / 8;
+
+    if (blk < from || blk > to || !wlog_data[i] || wlog_lba[i] % 8 != 0) {
+        return 0;
+    }
+    return wlog_data[i] + (blk - from) * 4096;
+}
+
+/** Whether the directory block `d` has an entry named `name`. */
+static int async_block_names(const unsigned char *d, const char *name)
+{
+    uint32_t at = 0, len = (uint32_t)strlen(name);
+
+    while (at + 8 <= 4096) {
+        uint32_t rec = d[at + 4] | d[at + 5] << 8;
+
+        if (rec < 8) {
+            return 0;
+        }
+        if ((d[at] | d[at + 1] | d[at + 2] | d[at + 3]) && d[at + 6] == len &&
+            memcmp(d + at + 8, name, len) == 0) {
+            return 1;
+        }
+        at += rec;
+    }
+    return 0;
+}
+
+/**
+ * On a mount that writes back, a synced file renamed into a directory made
+ * a moment before beside it, whose name and the file's old one share the
+ * root's block: the rename orders the removal after the new path, that
+ * block first (`path_commit`), and then writes the block at once for the
+ * removal (`dir_commit`), which takes an image of it. The table block that
+ * lowers the file's count must reach the device after the root's block
+ * without the old name with a flush between, though the removal went dirty
+ * after the first order on that block, or a loss of power leaves the old
+ * name over a count of one.
+ */
+static void async_rename_newdir_row(void)
+{
+    static unsigned char data[4096];
+    uint64_t root = 0, table = 0;
+    uint32_t slot = 0;
+    void *f, *d = 0;
+    int i, rc, err, gone = -1, lowered = -1, flushed = 0;
+
+    if (!flush_row_mount()) {
+        flush_row_end();
+        return;
+    }
+    (void)debugfs_numbers("stat /", "(0):", &root, 1);
+    memset(data, 0x4e, sizeof(data));
+    f = make_file(mnt.root, "moved", &rc);
+    if (f) {
+        table = node_table_lba(f, &slot) / 8;
+    }
+    check(f && root != 0 && write_at(f, data, sizeof(data), 0) == 0 && OPS->sync(&mnt) == 0,
+          "a file made, written and synced in the root");
+    if (f && OPS->mkdir(&mnt, mnt.root, "fresh", 0755) == 0) {
+        d = walk("/fresh", &err);
+    }
+    wlog_reset();
+    wlog_capture = 1;
+    check(d && OPS->rename(&mnt, mnt.root, "moved", d, "moved") == 0 && OPS->sync(&mnt) == 0,
+          "a directory made beside it, the file renamed into it and the volume synced");
+    for (i = 0; i < wlog_n; i++) {
+        const unsigned char *r = async_write_block(i, root);
+        const unsigned char *t = async_write_block(i, table);
+
+        if (gone < 0 && r && async_block_names(r, "fresh") && !async_block_names(r, "moved")) {
+            gone = i;
+        }
+        if (lowered < 0 && t && (t[slot + 26] | t[slot + 27] << 8) == 1) {
+            lowered = i;
+        }
+    }
+    for (i = 0; i < flush_n; i++) {
+        flushed = flushed || (gone < flush_log[i] && flush_log[i] <= lowered);
+    }
+    if (gone < 0 || lowered < 0 || !flushed) {
+        printf("  the root's block without the old name at write %d, the lowered count at %d, "
+               "%d flushes\n",
+               gone, lowered, flush_n);
+    }
+    check(gone >= 0 && lowered > gone && flushed && !wlog_overflow,
+          "the lowered count reaches the device after the removal, with a flush between");
+    wlog_capture = 0;
+    wlog_reset();
+    if (d) {
+        OPS->put(&mnt, d);
+    }
+    if (f) {
+        OPS->put(&mnt, f);
+    }
+    flush_row_end();
+}
+
+/**
+ * On a mount that writes back, two synced files of one directory block and
+ * one table block removed one after the other, with a flush of the disk
+ * between, as another process's fsync makes: each removal writes the
+ * root's block at once (`dir_commit`), and the table block, dirty since the
+ * first, waits for that block from the first removal on. The table block
+ * that frees the second file must still reach the device after the root's
+ * block without its name with a flush between, though the first removal's
+ * write of that block is on the medium already, or a loss of power leaves
+ * the name on a freed inode.
+ */
+static void async_unlink_pair_row(void)
+{
+    static unsigned char data[4096];
+    uint64_t root = 0, table = 0, other = 0;
+    uint32_t slot = 0, slot2 = 0;
+    void *a, *b;
+    int i, rc, gone = -1, freed = -1, flushed = 0;
+
+    if (!flush_row_mount()) {
+        flush_row_end();
+        return;
+    }
+    (void)debugfs_numbers("stat /", "(0):", &root, 1);
+    memset(data, 0x51, sizeof(data));
+    a = make_file(mnt.root, "first", &rc);
+    b = a ? make_file(mnt.root, "second", &rc) : 0;
+    if (b) {
+        other = node_table_lba(a, &slot2) / 8;
+        table = node_table_lba(b, &slot) / 8;
+    }
+    check(b && root != 0 && table == other && write_at(a, data, sizeof(data), 0) == 0 &&
+              write_at(b, data, sizeof(data), 0) == 0 && OPS->sync(&mnt) == 0,
+          "two files of one table block made, written and synced in the root");
+    if (a) {
+        OPS->put(&mnt, a);
+    }
+    if (b) {
+        OPS->put(&mnt, b);
+    }
+    wlog_reset();
+    wlog_capture = 1;
+    check(b && OPS->unlink(&mnt, mnt.root, "first") == 0 && bcache_flush(&dev) == 0 &&
+              OPS->unlink(&mnt, mnt.root, "second") == 0 && OPS->sync(&mnt) == 0,
+          "the first removed, the disk flushed, the second removed and the volume synced");
+    for (i = 0; i < wlog_n; i++) {
+        const unsigned char *r = async_write_block(i, root);
+        const unsigned char *t = async_write_block(i, table);
+
+        if (gone < 0 && r && !async_block_names(r, "second")) {
+            gone = i;
+        }
+        if (freed < 0 && t && (t[slot + 26] | t[slot + 27] << 8) == 0) {
+            freed = i;
+        }
+    }
+    for (i = 0; i < flush_n; i++) {
+        flushed = flushed || (gone < flush_log[i] && flush_log[i] <= freed);
+    }
+    if (gone < 0 || freed < 0 || !flushed) {
+        printf("  the root's block without the second name at write %d, its inode freed at %d, "
+               "%d flushes\n",
+               gone, freed, flush_n);
+    }
+    check(gone >= 0 && freed > gone && flushed && !wlog_overflow,
+          "the second inode is freed on the device after its name, with a flush between");
+    wlog_capture = 0;
+    wlog_reset();
+    flush_row_end();
+}
+
 /** The rows that count the disk's flushes on a mount that writes back. */
 static void async_flush_rows(void)
 {
@@ -559,6 +732,8 @@ static void async_flush_rows(void)
     async_late_space_row();
     async_late_remount_row();
     async_late_stop_row();
+    async_rename_newdir_row();
+    async_unlink_pair_row();
 }
 
 /**
