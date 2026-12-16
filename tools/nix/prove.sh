@@ -6,8 +6,9 @@
 # It makes a cache, keys and clients of its own under TMPDIR, serves them on
 # a port of the loopback, and installs from them into stores of its own, as a
 # client that trusts only the keys it is given. The packages are GNU hello
-# and what it needs, from NixOS's cache, and three built here: one that may
-# be public, one private, and one that needs the private one. It prints
+# and what it needs, from NixOS's cache, and five built here: one that may be
+# public, two more with the same contents, one private, and one that needs the
+# private one. It prints
 # `prove: pass: CASE` for each case, and stops at the first that fails.
 #
 # Usage: prove.sh
@@ -15,10 +16,12 @@
 set -eu
 
 repo=$(cd "$(dirname "$0")/../.." && pwd)
-work='' finished='' silent=''
+work='' finished='' silent='' relay=''
 stop() {
     status=$?
-    [ -z "$silent" ] || kill "$silent" 2> /dev/null || :
+    for server in $silent $relay; do
+        kill "$server" 2> /dev/null || :
+    done
     if [ -n "$work" ]; then
         python3 -B "$repo/tools/nix/cache.py" serve stop > /dev/null 2>&1 || :
         chmod -R u+w "$work"
@@ -79,6 +82,24 @@ install() {
         --option connect-timeout 5 --option download-attempts 1 "$@" "$path"
 }
 
+# port FILE PID: wait until the server PID has written its port to FILE, and
+# print it.
+port() {
+    while [ ! -s "$1" ]; do
+        kill -0 "$2" 2> /dev/null || fail 'a server of the proof did not start'
+        sleep 0.1
+    done
+    cat "$1"
+}
+
+# shim PROGRAM: make a stand-in for PROGRAM from standard input, in a directory
+# of its own, $work/shim-PROGRAM, for the front of a PATH.
+shim() {
+    mkdir -p "$work/shim-$1"
+    cat > "$work/shim-$1/$1"
+    chmod +x "$work/shim-$1/$1"
+}
+
 # build NAME TEXT [PATH]: build a package with the file TEXT that needs PATH.
 build() {
     nix-build --no-out-link -E "derivation {
@@ -106,9 +127,64 @@ cache serve start > "$work/out" || fail 'the server did not start'
 # The fill, stopped and begun again.
 refused 'and a reserve of' python3 -B "$repo/tools/nix/cache.py" -r 99999999 fill "$hello"
 pass 'a download that would not leave the reserve is refused'
-timeout -s INT 1.5 python3 -B "$repo/tools/nix/cache.py" -r 1 fill "$hello" > "$work/out" 2>&1 || :
+# The relay passes on NixOS's cache and holds the first archive of more than
+# 1 MiB at its half, so that the fill is stopped in the middle of it. It writes
+# a line for each request that asks for the rest of a file.
+python3 -c 'import http.server, sys, threading, time, urllib.error, urllib.request
+first = threading.Lock()
+class Relay(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        rest = self.headers.get("Range")
+        ask = urllib.request.Request("https://cache.nixos.org" + self.path,
+            headers={"User-Agent": "nix-cache-fill", **({"Range": rest} if rest else {})})
+        try: answer = urllib.request.urlopen(ask, timeout=60)
+        except urllib.error.HTTPError as error: answer = error
+        with answer: data = answer.read()
+        self.send_response(answer.status)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if rest: print(self.path.split("/")[-1], rest, file=sys.stderr, flush=True)
+        if len(data) > 1 << 20 and first.acquire(blocking=False):
+            self.wfile.write(data[:len(data) // 2])
+            self.wfile.flush()
+            time.sleep(3600)
+        self.wfile.write(data)
+    def log_message(self, *rest): pass
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Relay)
+print(server.server_port, flush=True)
+server.serve_forever()' > "$work/relayport" 2> "$work/rests" &
+relay=$!
+RACH2_NIX_UPSTREAM=http://127.0.0.1:$(port "$work/relayport" "$relay")
+export RACH2_NIX_UPSTREAM
+python3 -B "$repo/tools/nix/cache.py" -r 1 fill "$hello" > "$work/out" 2>&1 &
+fill=$!
+# The held archive is the one left in .partial once the others are in.
+held=''
+while :; do
+    kill -0 "$fill" 2> /dev/null || fail 'the fill ended before it was stopped'
+    before=$held
+    held=$(find "$work/cache/.partial" -name '*.nar' -size +0 -exec wc -c {} + 2> /dev/null) || :
+    [ -z "$held" ] || [ "$held" != "$before" ] || break
+    sleep 1
+done
+kill -INT "$fill"
+status=0
+wait "$fill" || status=$?
+[ "$status" -eq 130 ] || fail "the stopped fill ended with status $status"
+part=$(find "$work/cache/.partial" -name '*.nar' -size +0)
+[ "$(echo "$part" | wc -l)" -eq 1 ] || fail "not one partial archive: $part"
+size=$(wc -c < "$part" | tr -d ' ')
+digits=$(basename "$part" .nar)
+[ ! -e "$work/cache/$digits.narinfo" ] || fail 'the path whose archive was cut is published'
 cache fill "$hello" > "$work/out" 2>&1 || fail 'the fill did not go on'
-pass "the fill goes on after it was stopped: $(tail -n 1 "$work/out")"
+grep -q "bytes=$size-\$" "$work/rests" || fail "the rest after byte $size was not asked for"
+whole=$(sed -n 's/^FileSize: //p' "$work/cache/$digits.narinfo")
+[ "$size" -lt "$whole" ] || fail "the archive was whole at $size bytes when the fill was stopped"
+kill "$relay"
+relay=''
+unset RACH2_NIX_UPSTREAM
+cache check > "$work/out" 2>&1 || fail 'check finds a fault after the stopped fill'
+pass "a fill stopped at byte $size of $whole goes on from there: $(tail -n 1 "$work/out")"
 
 refused 'vendor-proof is not on the list' cache pull "$mixed"
 grep -q 'rach2-mixed-proof needs it' "$work/out" || fail 'the user of the private path is not named'
@@ -122,6 +198,23 @@ nix --extra-experimental-features nix-command store verify -r --store "$work/cli
     --option trusted-public-keys "$nixos $first" "$good" > "$work/out" 2>&1 ||
     fail 'the installed paths do not verify'
 pass 'a clean client installs the project'"'"'s package and NixOS'"'"'s, and verifies them'
+
+# Two new paths of the same contents, and xargs running the export once for
+# each, as it does for a list too long for one command.
+one=$(build "rach2-twin-one" "$tag")
+two=$(build "rach2-twin-two" "$tag")
+shim xargs << EOF
+#!/bin/sh
+exec $(command -v xargs) -n 1 "\$@"
+EOF
+PATH=$work/shim-xargs:$PATH cache pull "$one" "$two" > "$work/out" 2>&1 ||
+    fail 'two paths of the same contents did not come'
+for twin in "$one" "$two"; do
+    sed -n 's/^URL: //p' "$work/cache/$(basename "$twin" | cut -c1-32).narinfo"
+    install twins "$nixos $first" "$url" "$twin" > "$work/out" 2>&1 || fail "$twin is not served"
+done > "$work/urls"
+[ "$(sort -u "$work/urls" | wc -l)" -eq 1 ] || fail 'the two paths have an archive each'
+pass 'two paths of the same contents, exported apart, share one archive'
 
 refused 'signature' install stranger "$nixos" "$url" "$good"
 pass 'a client without the key refuses the package'
@@ -201,19 +294,45 @@ for name in sys.argv[1:]:
 }
 listing=$work/cache/$(basename "$hello" | cut -c1-32).ls
 cp "$listing" "$work/listing"
+space -r 1 "$hello" 2> "$work/out" || fail 'the space check failed on hello'
+plain=$(figure)
 squeeze "$work/cache/"*.ls
 space -r 1 "$good" 2> "$work/out" || fail 'the space check failed on compressed listings'
 [ "$(figure)" = "$need" ] || fail "compressed listings gave $(figure), plain ones $need"
 if grep -q 'no listing' "$work/out"; then fail 'a compressed listing was not read'; fi
-for fault in compressed plain; do
+for fault in compressed plain inner; do
     cp "$work/listing" "$work/part"
-    [ "$fault" = plain ] || squeeze "$work/part"
-    head -c $(($(wc -c < "$work/part") / 2)) "$work/part" > "$listing"
+    [ "$fault" != compressed ] || squeeze "$work/part"
+    if [ "$fault" = inner ]; then
+        # Cut after the first object inside it, so that it ends with a brace.
+        sed 's/}.*/}/' "$work/part" > "$listing"
+    else
+        head -c $(($(wc -c < "$work/part") / 2)) "$work/part" > "$listing"
+    fi
     space -r 1 "$hello" 2> "$work/out" || fail "the space check failed on a cut $fault listing"
     grep -q "no listing of 1 paths, the first $(basename "$hello")" "$work/out" ||
         fail "a cut $fault listing was read"
+    least=$(figure)
+    if [ "${least% *}" -lt "${plain% *}" ] || [ "${least#* }" -lt "${plain#* }" ]; then
+        fail "a cut $fault listing gave $least, the whole one $plain"
+    fi
 done
-pass 'compressed listings count as plain ones do, and a cut one counts as none'
+pass 'compressed listings count as plain ones do, and a cut one for the most its path may take'
+# A store or a volume that does not answer.
+shim nix-store << 'EOF'
+#!/bin/sh
+exit 1
+EOF
+shim df << EOF
+#!/bin/sh
+case \$1 in *i*) exit 1 ;; esac
+exec $(command -v df) "\$@"
+EOF
+rm -f "$work/ran"
+PATH=$work/shim-nix-store:$PATH refused 'cannot ask Nix' space -r 1 "$good" -- touch "$work/ran"
+PATH=$work/shim-df:$PATH refused 'cannot read the inodes' space -r 1 "$good" -- touch "$work/ran"
+[ ! -e "$work/ran" ] || fail 'the command ran without an answer from the store or the volume'
+pass 'a store that fails and a volume whose inodes cannot be read are refused'
 # A cache that leaves the first request for a listing without an answer, and
 # one that nobody serves.
 cp "$work/listing" "$listing"
@@ -231,11 +350,7 @@ server = http.server.ThreadingHTTPServer(("127.0.0.1", 0),
 print(server.server_port, flush=True)
 server.serve_forever()' "$work/cache" > "$work/port" &
 silent=$!
-while [ ! -s "$work/port" ]; do
-    kill -0 "$silent" 2> /dev/null || fail 'the silent server did not start'
-    sleep 0.1
-done
-sh "$repo/tools/nix/space.sh" -u http://127.0.0.1:1 -u "http://127.0.0.1:$(cat "$work/port")" \
+sh "$repo/tools/nix/space.sh" -u http://127.0.0.1:1 -u "http://127.0.0.1:$(port "$work/port" "$silent")" \
     -R "$work/space" -r 1 "$good" 2> "$work/out" || fail 'the space check failed on a silent cache'
 [ "$(grep -c 'no answer from http://127.0.0.1:1$' "$work/out")" -eq 1 ] ||
     fail 'the cache that is off is not named once'
