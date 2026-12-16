@@ -140,6 +140,11 @@ struct netdev *socket_iface6(const socket_t *s, int ifindex)
     return ifindex > 0 && !s->ns ? netdev_by_index(ifindex) : NULL;
 }
 
+/**
+ * The interfaces leave before what their frames fill is dropped: a frame
+ * that comes between the two regions could otherwise leave a fragment, a
+ * path MTU or a connection that names the namespace after it is freed.
+ */
 void net_ns_gone(struct netns *ns)
 {
     socket_t *s;
@@ -151,12 +156,16 @@ void net_ns_gone(struct netns *ns)
         }
     }
     tcp_ns_gone(ns, &net_gone);
-    ip_loop_ns_gone(ns);
-    ct_ns_gone(ns);
-    nft_ns_gone(ns);
     net_unlock(flags);
     unix_ns_gone(ns);
     netdev_ns_gone(ns);
+    flags = net_lock();
+    ip_loop_ns_gone(ns);
+    ip_frag_ns_gone(ns);
+    ip_pmtu_ns_gone(ns);
+    ct_ns_gone(ns);
+    nft_ns_gone(ns);
+    net_unlock(flags);
 }
 
 /** Whether `s` is one of the sockets of `family` and `type` asked for, or

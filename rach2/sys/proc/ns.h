@@ -608,8 +608,9 @@ void ns_start(void);
 
 /** The end of the network namespace `ns`: its sockets and connections,
  * which have no reference to it, move to a namespace no process is in,
- * nothing is closed, and the datagrams on their way to it are dropped
- * (network/socket/socket.c). */
+ * nothing is closed, its interfaces leave it, and the datagrams on their way
+ * to it, its unfinished ones, its path MTUs, its tracked connections and its
+ * filter's rules are dropped (network/socket/socket.c). */
 void net_ns_gone(struct netns *ns);
 
 /** The `lo` of `ns`, a new network namespace, down and with no address, as

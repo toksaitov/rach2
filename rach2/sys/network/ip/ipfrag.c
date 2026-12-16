@@ -315,6 +315,17 @@ void ip_frag_tick(void)
     }
 }
 
+void ip_frag_ns_gone(const struct netns *ns)
+{
+    int i;
+
+    for (i = 0; i < IP_FRAG_QUEUES; i++) {
+        if (ip_frag_queues[i].used && ip_frag_queues[i].ns == ns) {
+            ip_frag_free(&ip_frag_queues[i]);
+        }
+    }
+}
+
 /** Return the next service deadline for the stopped idle tick. */
 uint32_t ip_frag_idle_ticks(void)
 {
