@@ -261,7 +261,8 @@ void tg_set_shares(struct task_group *tg, unsigned long shares)
 
 /**
  * Move `p`'s entity to the queue of the group `fair_task_group` names, on
- * its processor, as Linux's sched_move_task (core.c:9012) with
+ * its processor, and let go of `sched_lock`, which the caller took with
+ * the interrupt flag `flags`, as Linux's sched_move_task (core.c:9012) with
  * task_change_group_fair (fair.c:13430). A thread not yet placed is left
  * for its first `fair_set_task_rq`. A queued entity is dequeued and
  * enqueued again, except one whose dequeue was delayed, which the move
@@ -271,15 +272,12 @@ void tg_set_shares(struct task_group *tg, unsigned long shares)
  * other's; a real-time thread's entity is only pointed at the new queue,
  * as Linux's set_task_rq does for a class without task_change_group.
  */
-void tg_move_task(struct process *p, struct task_group *tg)
+static void tg_requeue(struct process *p, uint32_t flags)
 {
     struct sched_entity *se = &p->se;
     int queued, delayed, running, fair, cpu = p->cpu;
     uint64_t kick = 0;
-    uint32_t flags;
 
-    flags = sched_lock_take();
-    p->sched_task_group = tg;
     if (!se->cfs_rq || se->cfs_rq->tg == fair_task_group(p)) {
         sched_lock_give(flags);
         return;
@@ -324,4 +322,24 @@ void tg_move_task(struct process *p, struct task_group *tg)
     if (kick) {
         sched_kick_cpus(kick);
     }
+}
+
+/** Set `p`'s autogroup's group and move its entity; the contract is in
+ * autogroup.h. */
+void tg_move_task(struct process *p, struct task_group *tg)
+{
+    uint32_t flags = sched_lock_take();
+
+    p->sched_task_group = tg;
+    tg_requeue(p, flags);
+}
+
+/** Set `p`'s CPU controller's group and move its entity; the contract is
+ * in autogroup.h. */
+void tg_set_cgroup(struct process *p, struct task_group *tg)
+{
+    uint32_t flags = sched_lock_take();
+
+    p->cgroup_task_group = tg;
+    tg_requeue(p, flags);
 }

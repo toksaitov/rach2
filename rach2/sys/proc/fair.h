@@ -523,8 +523,10 @@ int fair_resched(int cpu);
  * (set_task_rq), for a thread on no fair queue. */
 void fair_set_task_rq(struct process *p, int cpu);
 
-/** The group whose queue `p` joins: its autogroup's while
- * `fair_groups_enabled` is set, else the root group. */
+/** The group whose queue `p` joins: the CPU controller's group of its
+ * cgroup when it has one (`cgroup_task_group`), else its autogroup's while
+ * `fair_groups_enabled` is set, else the root group, as Linux's autogroup
+ * applies only to a thread in the root cpu cgroup. */
 struct task_group *fair_task_group(struct process *p);
 
 /** Set a queue to empty, owned by `tg` on processor `cpu`. */
