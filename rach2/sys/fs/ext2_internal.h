@@ -444,6 +444,13 @@ struct ext2_writeback {
 /* The inodes a mount keeps note of as freed last (`ext2_freed`). */
 #define EXT2_FREED 8
 
+/* The blocks a mount may keep freed with their bits still set
+ * (`ext2_late_free`), and the free blocks past the reserved ones below which
+ * it keeps none, so that a decision of ENOSPC near the end of the volume
+ * meets none kept. */
+#define EXT2_LATE      64
+#define EXT2_LATE_ROOM (4 * EXT2_LATE)
+
 /* An inode freed with its bit cleared in the cache, and the count of marks
  * at which its bitmap's cache block last went dirty then (`bcache_dirtied`);
  * an `ino` of 0 is no note. While the block keeps that count the cleared
@@ -527,6 +534,12 @@ struct ext2_mount {
      * `count_lock`. */
     struct ext2_turn turns[EXT2_FREED];
     uint32_t turn_next;
+    /* The `lates` blocks of small frees not yet made, whose pointers are
+     * stored cleared, and the tick of the first, under `count_lock`: their
+     * bits are set and the free counts leave them out (`ext2_late_free`). */
+    uint32_t late[EXT2_LATE];
+    uint32_t lates;
+    uint64_t late_born;
     int valid_cleared; /* the superblock's valid bit was cleared by this mount */
     /* Why the volume may only be read, which a remount cannot change, or
      * NULL for a volume read-only because it was asked to be. */
@@ -555,7 +568,7 @@ struct ext2_mount {
     struct sleep_lock batch;
     struct sleep_lock group_locks[EXT2_GROUP_LOCKS];
     struct sleep_lock super;
-    /* Keeps `free_blocks`, `free_inodes`, `freed`, `alloc_hint`,
+    /* Keeps `free_blocks`, `free_inodes`, `freed`, `late`, `alloc_hint`,
      * `next_generation`, `state`, `compat` and `ro_compat`
      * (`ext2_count_blocks` and the functions beside it). A 32-bit one of
      * them may be read alone as a single word, which is current at some
@@ -828,6 +841,9 @@ void ext2_group_fetch(struct ext2_mount *em, uint32_t hint);
 int ext2_alloc_block(struct ext2_mount *em, uint32_t hint, uint32_t *out);
 void ext2_block_unwind(struct ext2_mount *em, uint32_t b);
 int ext2_punch_free(struct ext2_mount *em, struct ext2_node *n, struct punch_list *list);
+int ext2_late_free(struct ext2_mount *em);
+int ext2_blocks_fit(struct ext2_mount *em, uint64_t need);
+void ext2_late_old(struct ext2_mount *em, uint64_t before);
 void ext2_gd_fetch(struct ext2_mount *em, uint32_t g);
 
 /* ext2_batch.c */

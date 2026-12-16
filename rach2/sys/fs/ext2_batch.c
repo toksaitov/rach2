@@ -1246,15 +1246,15 @@ static int writeback_missing(struct ext2_mount *em, const struct ext2_node *n,
 
 /** Whether the blocks the write of `count` bytes at `offset` of `n` lacks,
  * data and pointer blocks, fit the free count, less the reserved blocks for
- * a caller that is not privileged: 0, -ENOSPC, or the errors of
- * `writeback_missing`. */
+ * a caller that is not privileged (`ext2_blocks_fit`): 0, -ENOSPC, or the
+ * errors of `writeback_missing`. */
 int ext2_writeback_space(struct ext2_mount *em, struct ext2_node *n, uint64_t offset,
                          uint32_t count)
 {
     uint32_t first = (uint32_t)(offset >> em->block_shift);
     uint32_t last = (uint32_t)((offset + count - 1) >> em->block_shift);
     uint32_t base = 0, span = 1, slot;
-    uint64_t need = 0, free;
+    uint64_t need = 0;
     int level = 0;
 
     for (slot = 0; slot < EXT2_NDIR + 3 && base <= last; slot++) {
@@ -1277,9 +1277,7 @@ int ext2_writeback_space(struct ext2_mount *em, struct ext2_node *n, uint64_t of
             if (rc != 0) {
                 return rc;
             }
-            free = ext2_free_blocks(em);
-            if (need > free ||
-                (!ext2_may_use_reserved() && need > 0 && free - need < em->r_blocks)) {
+            if (!ext2_blocks_fit(em, need)) {
                 return -ENOSPC;
             }
         }

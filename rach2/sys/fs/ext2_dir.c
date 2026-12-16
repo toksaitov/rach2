@@ -1615,16 +1615,14 @@ static int dir_grow(struct ext2_mount *em, struct ext2_node *d, const char *name
     uint32_t name_len = (uint32_t)k_strlen(name);
     uint32_t index = (uint32_t)(d->size >> em->block_shift);
     uint32_t b;
-    uint64_t off, free;
+    uint64_t off;
     uint8_t head[8];
     int rc, fresh;
 
     if (d->size + em->block_size > 0xFFFFFFFFu) {
         return -EFBIG;
     }
-    free = ext2_free_blocks(em);
-    if (1 + ext2_pointer_levels(em, index) > free ||
-        (!ext2_may_use_reserved() && free - (1 + ext2_pointer_levels(em, index)) < em->r_blocks)) {
+    if (!ext2_blocks_fit(em, 1 + (uint64_t)ext2_pointer_levels(em, index))) {
         return -ENOSPC;
     }
     rc = ext2_map_alloc(em, d, index, &b, &fresh);

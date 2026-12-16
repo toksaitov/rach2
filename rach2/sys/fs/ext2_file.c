@@ -861,7 +861,8 @@ static void punch_settle(struct ext2_mount *em, const struct punch_list *list)
  * under `n`'s lock. First up to PUNCH_BLOCKS pointers are cleared from the
  * end and the inode stored, all dirtied `first`, their blocks collected on
  * the caller's stack; then those blocks are freed a group at a time with
- * their bitmaps and descriptors dirtied `after` (`ext2_punch_free`). The cache
+ * their bitmaps and descriptors dirtied `after`, or a few kept for a later
+ * free (`ext2_punch_free`). The cache
  * writes every `first` block before any `after` one, whichever path writes
  * (bcache.h), so no pointer on the disk names a block whose bit is clear;
  * two punches of two files keep that by the same two classes and share

@@ -1882,10 +1882,11 @@ static uint32_t overhead_blocks(const struct ext2_mount *em)
 
 /**
  * The `statfs` of `vfs_ops`: the volume's size, free and reserved blocks and
- * inodes. The size leaves out the blocks of the volume's own structures
- * (`overhead_blocks`), as Linux's ext2 does under its default `bsddf`, so
- * `df` counts as used only what files and directories take, as `du` does.
- * Always 0.
+ * inodes, the kept frees among the free (`ext2_late_free`), read as one
+ * word with no lock. The size leaves out the blocks of the volume's own
+ * structures (`overhead_blocks`), as Linux's ext2 does under its default
+ * `bsddf`, so `df` counts as used only what files and directories take, as
+ * `du` does. Always 0.
  */
 static int ext2_statfs(struct vfs_mount *mnt, struct vfs_statfs *st)
 {
@@ -1895,7 +1896,7 @@ static int ext2_statfs(struct vfs_mount *mnt, struct vfs_statfs *st)
     st->magic = EXT2_SUPER_MAGIC;
     st->bsize = em->block_size;
     st->blocks = em->blocks > overhead ? em->blocks - overhead : 0;
-    st->bfree = ext2_free_blocks(em);
+    st->bfree = ext2_free_blocks(em) + em->lates;
     st->reserved = em->r_blocks;
     st->files = em->inodes;
     st->ffree = ext2_free_inodes(em);
@@ -2080,7 +2081,8 @@ static int nodes_settle(struct ext2_mount *em, int owner)
 
 /**
  * The work of `sync`: the batch drained, the final puts left on `em->reap`
- * done, every marked node stored (`nodes_settle`, by the gate's owner when
+ * done, the kept frees made (`ext2_late_free`), every marked node stored
+ * (`nodes_settle`, by the gate's owner when
  * `owner` is set) on a mount that writes,
  * and, on one that keeps its state, the superblock's free counts and state
  * left dirty under `em->super`, then the device's dirty buffers written and
@@ -2109,6 +2111,11 @@ static int sync_volume(struct vfs_mount *mnt, int *settle, int owner)
     *settle = 0;
     rc = ext2_writeback_drain(em);
     em_reap(em);
+    if (rc == 0) {
+        int late = ext2_late_free(em);
+
+        rc = late < 0 ? late : 0;
+    }
     if (rc == 0 && ext2_writes(em)) {
         *settle = nodes_settle(em, owner);
     }
@@ -2149,7 +2156,8 @@ static int ext2_sync(struct vfs_mount *mnt)
  * once its first byte is as old as `before`, as
  * Linux's flusher writes an inode's pages back once the inode has been
  * dirty for `dirty_expire_centisecs` (`wb_check_old_data_flush`,
- * fs/fs-writeback.c). The drain writes only what the cache must free for
+ * fs/fs-writeback.c), and the kept frees made once the first is as old
+ * (`ext2_late_old`). The drain writes only what the cache must free for
  * its copies (`bcache_reserve`), and the cache's write-back of the rest is
  * the flusher's. A mount that a fault made read-only (`ext2_mark_error`)
  * drains the writes it accepted before, as Linux's flusher writes the dirty
@@ -2165,6 +2173,9 @@ static int ext2_writeback_old(struct vfs_mount *mnt, uint64_t before)
     struct ext2_mount *em = ext2_em_of(mnt);
     int rc;
 
+    if (ext2_writes(em)) {
+        ext2_late_old(em, before);
+    }
     if (!ext2_writes(em) || !ext2_batch_pending(em) || em->wb->born > before) {
         return 0;
     }
