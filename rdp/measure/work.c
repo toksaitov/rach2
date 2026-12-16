@@ -40,15 +40,20 @@ static double ms(int64_t from, int64_t to)
 
 /**
  * Wait for what follows an input sent since view_watch, first for a change
- * and then for rest, and take the shots. Returns NULL after a message.
+ * and then for rest, and take the shots. *rested is 0 when the area still
+ * changed at the limit, so that the last shot is no answer at rest, and 1
+ * otherwise. Returns NULL after a message.
  */
-static struct shot *settle(struct view *v, int64_t quiet, size_t *count)
+static struct shot *settle(struct view *v, int64_t quiet, size_t *count, int *rested)
 {
     struct shot *shots;
 
-    if (view_change(v, PATIENCE) == 0 && view_rest(v, quiet, PATIENCE) > 0)
+    *rested = 1;
+    if (view_change(v, PATIENCE) == 0 && view_rest(v, quiet, PATIENCE) > 0) {
         fprintf(stderr, "measure: rest: the area still changed after %d s\n",
                 (int)(PATIENCE / SEC));
+        *rested = 0;
+    }
     shots = view_take(v, count);
     if (!shots)
         fprintf(stderr, "measure: the connection ended, its size changed or memory ran out\n");
@@ -56,10 +61,24 @@ static struct shot *settle(struct view *v, int64_t quiet, size_t *count)
 }
 
 /**
+ * Count an input whose answer did not come to rest. Returns whether it is
+ * one, which is then left out of every time, since its last picture says
+ * nothing of what correct or sharp is.
+ */
+static int unsettled(int rested, struct result *r)
+{
+    r->asked++;
+    if (!rested)
+        r->unsettled++;
+    return !rested;
+}
+
+/**
  * Time one answer. The first shot is the area before the input and the last
  * is the answer at rest, which says what correct is.
  */
-static void answer_read(const struct shot *shots, size_t count, int64_t sent, struct result *r)
+static void answer_read(const struct shot *shots, size_t count, int rested, int64_t sent,
+                        struct result *r)
 {
     const struct plane *before = &shots[0].part[0];
     const struct plane *final = &shots[count - 1].part[0];
@@ -67,7 +86,8 @@ static void answer_read(const struct shot *shots, size_t count, int64_t sent, st
     int shown = 0;
     size_t i;
 
-    r->asked++;
+    if (unsettled(rested, r))
+        return;
     if (count < 2 || picture_changed(before, final, &where) < ANSWER)
         return;
     r->answered++;
@@ -109,16 +129,17 @@ int work_point(struct view *view, const struct plan *plan, struct result *r)
         struct shot *shots;
         size_t count;
         int64_t sent;
+        int rested;
 
         if (begin(view, plan) != 0)
             return -1;
         /* Steps with no common factor, so that the places spread. */
         sent = view_move(view, plan->in.x + (int)((i + 1) * 197 % (size_t)plan->in.w),
                          plan->in.y + (int)((i + 1) * 131 % (size_t)plan->in.h));
-        shots = settle(view, plan->quiet, &count);
+        shots = settle(view, plan->quiet, &count, &rested);
         if (!shots)
             return -1;
-        answer_read(shots, count, sent, r);
+        answer_read(shots, count, rested, sent, r);
         shots_free(shots, count);
     }
     return 0;
@@ -132,12 +153,13 @@ int work_type(struct view *view, const struct plan *plan, struct result *r)
         struct shot *shots;
         size_t count;
         int64_t sent;
+        int rested;
 
         if (i % LINE == 0) {
             if (begin(view, plan) != 0)
                 return -1;
             view_key(view, '\n');
-            shots = settle(view, plan->quiet, &count);
+            shots = settle(view, plan->quiet, &count, &rested);
             if (!shots)
                 return -1;
             shots_free(shots, count);
@@ -145,10 +167,10 @@ int work_type(struct view *view, const struct plan *plan, struct result *r)
         if (begin(view, plan) != 0)
             return -1;
         sent = view_key(view, (char)('a' + i * 7 % 26));
-        shots = settle(view, plan->quiet, &count);
+        shots = settle(view, plan->quiet, &count, &rested);
         if (!shots)
             return -1;
-        answer_read(shots, count, sent, r);
+        answer_read(shots, count, rested, sent, r);
         shots_free(shots, count);
     }
     return 0;
@@ -189,16 +211,19 @@ static int scrolled(const struct plane *p, const struct marker *column, long *at
  * Read one scroll: its first moved picture, the frames of its motion and,
  * from the picture that first stands at the end, the time to sharp text.
  */
-static int scroll_read(const struct shot *shots, size_t count, int64_t sent,
+static int scroll_read(const struct shot *shots, size_t count, int rested, int64_t sent,
                        const struct marker *column, const struct plan *plan, struct result *r)
 {
     const struct plane *final = &shots[count - 1].part[0];
     struct area all = {0, 0, plan->in.w, plan->in.h};
-    struct place *places = malloc(count * sizeof(*places));
+    struct place *places;
     size_t seen = 0;
     size_t stop;
     size_t i;
 
+    if (unsettled(rested, r))
+        return 0;
+    places = malloc(count * sizeof(*places));
     if (!places)
         return -1;
     for (i = 0; i < count; i++) {
@@ -208,7 +233,6 @@ static int scroll_read(const struct shot *shots, size_t count, int64_t sent,
         else
             r->unread++;
     }
-    r->asked++;
     for (i = 1; i < seen && labs(places[i].at - places[0].at) < MOVED; i++)
         continue;
     if (i < seen) {
@@ -245,6 +269,7 @@ int work_scroll(struct view *view, const struct plan *plan, struct result *r)
         int64_t sent = 0;
         int k;
         int status;
+        int rested;
 
         if (begin(view, plan) != 0)
             return -1;
@@ -254,10 +279,10 @@ int work_scroll(struct view *view, const struct plan *plan, struct result *r)
             sent = k == 0 ? t : sent;
             view_until(view, sent + (k + 1) * SEC / plan->rate);
         }
-        shots = settle(view, plan->quiet, &count);
+        shots = settle(view, plan->quiet, &count, &rested);
         if (!shots)
             return -1;
-        status = scroll_read(shots, count, sent, &column, plan, r);
+        status = scroll_read(shots, count, rested, sent, &column, plan, r);
         shots_free(shots, count);
         if (status != 0)
             return -1;
@@ -275,10 +300,10 @@ struct path {
  * Read one drag. A picture's lag is the time since the pointer first was
  * where the window now is; the window may stand a pixel or two short.
  */
-static int drag_read(const struct shot *shots, size_t count, const struct path *path, int cell,
-                     struct result *r)
+static int drag_read(const struct shot *shots, size_t count, int rested, const struct path *path,
+                     int cell, struct result *r)
 {
-    struct place *places = malloc(count * sizeof(*places));
+    struct place *places;
     long end = path->step[path->count - 1].at;
     long way = end < 0 ? -1 : 1;
     long last = 0;
@@ -287,9 +312,11 @@ static int drag_read(const struct shot *shots, size_t count, const struct path *
     size_t k;
     size_t i;
 
+    if (unsettled(rested, r))
+        return 0;
+    places = malloc(count * sizeof(*places));
     if (!places)
         return -1;
-    r->asked++;
     for (i = 0; i < count; i++) {
         const struct plane *p = &shots[i].part[0];
         struct area row = {0, p->h / 2 - cell, p->w, 1};
@@ -371,6 +398,7 @@ int work_drag(struct view *view, const struct plan *plan, struct result *r)
         int from = plan->grab_x + (right ? 0 : far);
         struct shot *shots;
         size_t count;
+        int rested;
 
         view_move(view, from, plan->grab_y);
         view_button(view, from, plan->grab_y, 1);
@@ -381,9 +409,9 @@ int work_drag(struct view *view, const struct plan *plan, struct result *r)
             break;
         }
         drag_move(view, plan, from, right ? far : -far, &path);
-        shots = settle(view, plan->quiet, &count);
+        shots = settle(view, plan->quiet, &count, &rested);
         view_button(view, from + (right ? far : -far), plan->grab_y, 0);
-        status = shots ? drag_read(shots, count, &path, home.cell, r) : -1;
+        status = shots ? drag_read(shots, count, rested, &path, home.cell, r) : -1;
         shots_free(shots, count);
     }
     free(path.step);

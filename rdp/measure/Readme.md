@@ -70,6 +70,7 @@ Each line begins `measure: WORKLOAD:`. A time is given as its median, its 95th a
 * Distinct frames: pictures in which the page, the window or the clip had moved. A picture sent twice counts once, whatever the codec says. Their rate is over the time watched: for `scroll` and `drag` from a motion's first distinct frame to its last, since the time before the first is the delay, and for `video` the whole time.
 * Freezes: the times with no new distinct frame that are over 250 ms, and those over a second, counted apart. For `video` the time before its first new frame and the time after its last count too. Frame to frame lists only the times between two distinct frames.
 * Frames never shown: the numbers the clip skipped between two that were shown, across its loop from frame 1799 to frame 0 too. A step back skips none.
+* An input whose picture still changes after 10 s has no picture at rest to say what correct and sharp are. It is counted as left out, and none of its times is used.
 * Window behind the pointer: from the moment the pointer was at a place to the picture that shows the window there.
 * Client, codec and traffic: what the connection used. No address, name or password is written anywhere.
 

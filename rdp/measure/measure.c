@@ -63,6 +63,9 @@ static void print_result(const char *work, const struct result *r)
 
     if (r->asked)
         printf("measure: %s: %zu of %zu inputs answered\n", work, r->answered, r->asked);
+    if (r->unsettled)
+        printf("measure: %s: %zu inputs left out, their picture never at rest\n", work,
+               r->unsettled);
     print_series(work, "input to first correct picture", &r->answer);
     print_series(work, "input to sharp text", &r->sharp);
     print_series(work, "window behind the pointer", &r->lag);
