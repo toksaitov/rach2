@@ -228,6 +228,118 @@
       "native": {"plan": "host"}
     },
     {
+      "case_id": "host.nix-boot.kept",
+      "behavior": "a power cut with removed files held open on the data partition and in the root image leaves them for e2fsck, the next start arms recovery's check, and the next restart mends both once and comes back to the generation published meanwhile",
+      "units": ["nix/boot", "nix/activation/rach2-generation.sh", "nix-init", "bootctl", "init-recovery"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["nix-boot", "kept"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "debugfs", "e2fsck", "sfdisk"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its disk, both of which the program keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "the start after the cut runs no recovery and arms the check; the restart runs e2fsck -p on the data partition and the image, each with status 1, then bootctl checked; the start after it has no check at the mount, the saved files are whole, nothing is armed, and e2fsck -fn finds the data partition and the image clean", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1200000000, "ceiling_us": 3600000000}, "gap": {"floor_us": 1000000, "initial_us": 1200000000, "ceiling_us": 3600000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 2000, "memory_bytes": 1342177280, "disk_bytes": 1073741824, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "installer-disk", "node": "images/installer-test.disk", "per_architecture": true},
+        {"name": "nix-init", "node": "nix-init/nix-init", "per_architecture": true},
+        {"name": "busybox", "node": "vendor/busybox/busybox", "per_architecture": true},
+        {"name": "bootctl", "node": "utils/sbin/bootctl", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.nix-boot.kept-metal",
+      "behavior": "the same on the installed metal root, whose init runs bootctl booted, on the root and the data partition",
+      "units": ["nix/boot", "nix/activation/rach2-generation.sh", "nix-init", "bootctl", "init-recovery", "init-metal"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["nix-boot", "kept_metal"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "debugfs", "e2fsck", "sfdisk"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its disk, both of which the program keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "the start after the cut arms the check with no restart; the next restart mends the root and the data partition with status 1, the start after it has no check at the mount, the saved files are whole and e2fsck -fn finds the data partition clean", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1200000000, "ceiling_us": 3600000000}, "gap": {"floor_us": 1000000, "initial_us": 1200000000, "ceiling_us": 3600000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 2000, "memory_bytes": 1342177280, "disk_bytes": 1073741824, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "installer-disk", "node": "images/installer-test.disk", "per_architecture": true},
+        {"name": "nix-init", "node": "nix-init/nix-init", "per_architecture": true},
+        {"name": "busybox", "node": "vendor/busybox/busybox", "per_architecture": true},
+        {"name": "bootctl", "node": "utils/sbin/bootctl", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.nix-boot.kept-cut",
+      "behavior": "a repair cut off as it begins and as e2fsck mends is armed again, and a check cut off three times in a row is not armed again",
+      "units": ["nix/boot", "nix/activation/rach2-generation.sh", "nix-init", "bootctl", "init-recovery"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["nix-boot", "kept_cut"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "debugfs", "e2fsck", "sfdisk"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its disk, both of which the program keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "after each of the first two cuts the check is armed again and the third run mends the volume; after three cuts of a new run the system says nothing is armed and starts with no detour", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1200000000, "ceiling_us": 3600000000}, "gap": {"floor_us": 1000000, "initial_us": 1200000000, "ceiling_us": 3600000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 2000, "memory_bytes": 1342177280, "disk_bytes": 1073741824, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "installer-disk", "node": "images/installer-test.disk", "per_architecture": true},
+        {"name": "nix-init", "node": "nix-init/nix-init", "per_architecture": true},
+        {"name": "busybox", "node": "vendor/busybox/busybox", "per_architecture": true},
+        {"name": "bootctl", "node": "utils/sbin/bootctl", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.nix-boot.kept-refused",
+      "behavior": "a volume whose resize inode only a person may make again is checked once, left, and then not checked again until e2fsck -f -y has mended it",
+      "units": ["nix/boot", "nix/activation/rach2-generation.sh", "nix-init", "bootctl", "init-recovery"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["nix-boot", "kept_refused"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "debugfs", "e2fsck", "sfdisk"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its disk, both of which the program keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "recovery's e2fsck -p ends with status 4, bootctl checked records the volume and the machine restarts into the generation; the next starts arm nothing and say the volume was left; after e2fsck -fy the saved files are whole", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1200000000, "ceiling_us": 3600000000}, "gap": {"floor_us": 1000000, "initial_us": 1200000000, "ceiling_us": 3600000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 2000, "memory_bytes": 1342177280, "disk_bytes": 1073741824, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "installer-disk", "node": "images/installer-test.disk", "per_architecture": true},
+        {"name": "nix-init", "node": "nix-init/nix-init", "per_architecture": true},
+        {"name": "busybox", "node": "vendor/busybox/busybox", "per_architecture": true},
+        {"name": "bootctl", "node": "utils/sbin/bootctl", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
       "case_id": "host.nix-boot.cut-publish",
       "behavior": "power is cut before each step of publishing a generation that reaches the disk",
       "units": ["nix/boot", "nix/activation/rach2-generation.sh", "nix-init", "bootctl"],

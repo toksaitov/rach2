@@ -1,4 +1,4 @@
-.Dd December 10, 2026
+.Dd December 17, 2026
 .Dt INIT 8
 .Os
 .Sh NAME
@@ -237,6 +237,26 @@ it stays up.
 .Xr bootctl 8 Ns 's
 .Cm fsck
 writes that token on a one-boot entry, as below.
+With
+.Ql rach2.fsckimage= Ns Ar UUID : Ns Ar /PATH
+it then mounts the partition of that UUID, unless its check left faults,
+on
+.Pa /tmp/data
+and runs
+.Ql e2fsck -p
+on the ext2 file system in the file
+.Ar PATH ,
+a root image.
+With
+.Ql rach2.fsckreturn ,
+which
+.Ql bootctl booted
+writes for volumes the kernel mounted writable with something kept for
+e2fsck, it runs
+.Ql bootctl checked
+with the volumes left at status 4 or above, or with none, and restarts the
+machine whatever the checks found; a check that could not find or read a
+volume records nothing, and counts as a run the power cut off.
 Its console session is a shell without a login, since the image has no
 accounts of the machine's; see
 .Xr recovery 7 .
@@ -555,6 +575,11 @@ the check does not mend leaves the volume read-only and the boot goes on;
 so does a failure of
 .Nm bootctl ,
 which is reported.
+A volume that the kernel's check mounted writable, with orphan inodes or
+lost blocks kept for e2fsck, needs no restart at once:
+.Ql bootctl booted ,
+above, which runs after the mounts, has the next restart run the same check
+once and restart whatever it finds.
 .Pp
 On a boot whose line has
 .Ql rach2.slot=fallback
@@ -815,9 +840,12 @@ Recovery's check of the volumes
 .Ql rach2.fsck=
 names ends with one of:
 .Bd -literal -offset indent
+init: e2fsck: UUIDS: checking after an unclean stop, then restarting
 init: e2fsck: UUIDS: checked; restarting
 init: e2fsck: UUID: no volume of this UUID checked below status 4
 init: e2fsck: UUIDS: not every volume checked; recovery stays up
+init: e2fsck: UUIDS: not every volume mended; restarting all the same
+init: e2fsck: bootctl checked failed (status 0xN)
 .Ed
 .Pp
 A volume the kernel left read-only for e2fsck, and the restart into

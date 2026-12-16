@@ -1,4 +1,4 @@
-.Dd December 16, 2026
+.Dd December 17, 2026
 .Dt RACH2-GENERATION 8
 .Os
 .Sh NAME
@@ -72,7 +72,10 @@ A candidate whose boot did not come up, when the image's own record is what
 runs, is dropped and noted as failed.
 Then the mark that the boot entry set is cleared with
 .Ql bootctl booted ,
-last, so that a power cut before it starts a generation that has passed.
+last, so that a power cut before it starts a generation that has passed;
+the same command has the next restart mend what this boot's mounts kept for
+e2fsck
+.Pq Xr bootctl 8 .
 On a boot whose line lacks
 .Ql rach2.slot=candidate
 nothing is recorded.
