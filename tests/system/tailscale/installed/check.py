@@ -9,8 +9,9 @@ the installed disk that the cases relay and direct start from, unless DIR has
 that of the same generation. The case gnu starts from the GNU test disk. The
 last line of a case is its verdict, `tailscale-installed: CASE: pass` or
 `tailscale-installed: CASE: fail: WHY`, which names the directory kept. A
-machine that says nothing for generations.SILENCE seconds fails its case,
-unless --patient leaves its end to whoever runs the script.
+machine that says nothing for generations.SILENCE seconds fails its case, and
+the enrolment and the connections to the node have limits of their own,
+unless --patient leaves the end of a stuck case to whoever runs the script.
 """
 
 import base64
@@ -33,6 +34,7 @@ import check as generations  # noqa: E402
 
 TAILNET = REPO / "build/tests/system/tailscale/tailnet"
 SITE_LOOKUP = "getent ahostsv4 site.test | grep -q '^192\\.0\\.2\\.5 '"
+BOOT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
 class Machine(generations.Machine):
@@ -69,6 +71,18 @@ def require(condition, detail):
         raise generations.Failed(detail)
 
 
+def limit(*words):
+    """Return `words`, a program's own limit on a wait, unless --patient
+    leaves the end of a stuck case to whoever runs the script."""
+    return words if Machine.silence is not None else ()
+
+
+def boot_id(said, where):
+    """Return the boot ID that `said` is, whole, from `where`."""
+    require(BOOT_ID.fullmatch(said.strip()), f"{where} gave the boot ID {said!r}")
+    return said.strip()
+
+
 def reject_other_interface(machine):
     """Check that a tailnet source arriving on a site link hits the drop rule."""
     rule = "nft list chain ip filter ts-input"
@@ -101,7 +115,8 @@ def ready(machine, peer):
     """Wait for the enrolled node or open a connection on the direct-only path."""
     if machine.direct:
         machine.do(f"until ip -color=never route get {peer} | grep -q 'dev tailscale0'; do sleep 1; done")
-        machine.do(f"curl -fsS --connect-timeout 20 http://{peer}/ | grep -Fx 'hello from the tailnet'")
+        machine.do(f"curl -fsS {' '.join(limit('--connect-timeout', '20'))} http://{peer}/ | "
+                   "grep -Fx 'hello from the tailnet'")
     else:
         machine.do("tailscale wait")
 
@@ -125,7 +140,8 @@ def check(machine, work):
     machine.put("/run/authkey", (work / "authkey").read_bytes())
     machine.do("systemctl restart tailscaled")
     machine.do("tailscale up --login-server=https://10.0.2.100 --auth-key=file:/run/authkey "
-               "--hostname=installed --timeout=30s; result=$?; rm -f /run/authkey; (exit \"$result\")")
+               f"--hostname=installed {' '.join(limit('--timeout=30s'))}; result=$?; "
+               "rm -f /run/authkey; (exit \"$result\")")
     print("tailscale-installed: enrolled", flush=True)
     _, _, admin, allowed, denied = machine.ports
     peer = output(TAILNET, "ask", str(admin), "/peer")
@@ -160,18 +176,21 @@ def check(machine, work):
     require(key_line, host_key)
     (work / "known_hosts").write_text(f"installed {key_line.group()}\n")
     ssh = ["ssh", "-F", "/dev/null", "-i", key, "-o", "BatchMode=yes", "-o",
-           "StrictHostKeyChecking=yes", "-o", "HostKeyAlias=installed", "-o",
-           "ConnectTimeout=15", "-o", f"UserKnownHostsFile={work / 'known_hosts'}"]
+           "StrictHostKeyChecking=yes", "-o", "HostKeyAlias=installed",
+           *limit("-o", "ConnectTimeout=15"), "-o", f"UserKnownHostsFile={work / 'known_hosts'}"]
     boot_cmd = "cat /proc/sys/kernel/random/boot_id"
     remote = [*ssh, "-p", str(allowed), "root@127.0.0.1", boot_cmd]
-    boot = output(*remote)
-    require(boot in machine.do(boot_cmd), "SSH read another boot ID")
+    boot = boot_id(output(*remote), "SSH")
+    require(boot_id(machine.do(boot_cmd), "the console") == boot, "SSH read another boot ID")
     print("tailscale-installed: SSH from the allowed peer", flush=True)
     if not machine.direct:
         refused = subprocess.run([*ssh, "-p", str(denied), "root@127.0.0.1", boot_cmd],
                                  capture_output=True, text=True, check=False)
-        require(refused.returncode != 0, "SSH accepted the denied peer")
-        machine.do("journalctl -b -u tailscaled --no-pager | grep -F 'Drop: TCP{' | grep -F 'no rules matched'")
+        require(refused.returncode != 0 and not refused.stdout.strip(),
+                f"SSH accepted the denied peer: {refused.stdout}")
+        # The node's own word that its filter dropped the connection.
+        machine.do("until journalctl -b -u tailscaled --no-pager | grep -F 'Drop: TCP{' | "
+                   "grep -qF 'no rules matched'; do sleep 1; done")
         reject_other_interface(machine)
         print("tailscale-installed: denied peer and site-link source", flush=True)
     machine.do("ip link set eth0 down && ip -4 addr flush dev eth0 scope global && "
@@ -192,8 +211,10 @@ def check(machine, work):
     machine.up()
     machine.login()
     ready(machine, peer)
-    reboot = output(*remote)
-    require(reboot != boot and reboot in machine.do(boot_cmd), "SSH did not read the new boot ID")
+    reboot = boot_id(output(*remote), "SSH after the reboot")
+    require(reboot != boot, "SSH read the boot ID of the boot before")
+    require(boot_id(machine.do(boot_cmd), "the console after the reboot") == reboot,
+            "SSH read another boot ID after the reboot")
     require(output(TAILNET, "ask", str(admin), "/nodes") == node, "the node identity changed on reboot")
     machine.do("printf 'nameserver 127.0.0.1\\n' | resolvconf -m 0 -a test-site; systemctl stop tailscaled")
     machine.do("! ip link show tailscale0 && ! ip -4 rule show | grep -q 'lookup 52' && "
@@ -221,7 +242,8 @@ def check_gnu(machine, work):
     machine.do(lease)
     machine.do(SITE_LOOKUP)
     machine.do("tailscale up --login-server=https://10.0.2.100 --auth-key=file:/run/authkey "
-               "--hostname=installed-gnu --timeout=30s; result=$?; rm -f /run/authkey; (exit \"$result\")")
+               f"--hostname=installed-gnu {' '.join(limit('--timeout=30s'))}; result=$?; "
+               "rm -f /run/authkey; (exit \"$result\")")
     machine.do("cp /etc/resolv.conf /run/resolv-on && " + lease +
                " && cmp /run/resolv-on /etc/resolv.conf")
     machine.do("printf 'nameserver 127.0.0.1\\nsearch changed.test\\n' | "
