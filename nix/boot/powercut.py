@@ -52,11 +52,12 @@ def rollback():
 
 def healthy(generation, before, taken):
     """The plan of recording that `generation` passed, which ran from the
-    record `taken`, when `before` is the running generation's record."""
+    record `taken`, when `before` is the running generation's record. The
+    health record is written before the candidate goes."""
     return [("bootctl generation", {}),
             *put("previous", before), *put("running", generation), *put("fallback", before),
-            *([(RECORDS_STEP, {"candidate": None})] if taken == "candidate" else []),
             (NEW_STEP, {}), (RECORDS_STEP, {}),
+            *([(RECORDS_STEP, {"candidate": None})] if taken == "candidate" else []),
             ("bootctl booted", {}), (RECORDS_STEP, {"previous": None})]
 
 
@@ -113,12 +114,12 @@ def settled(before, name, found):
     """Say what is wrong with the state `found` once the boot of `name` after a
     cut has passed, or return None: `name` runs, the generation that ran when
     the command began is the fallback unless it is the one that runs, nothing
-    else is recorded, and each record has its pin."""
+    else is recorded, each record has its pin, and no other pin is left."""
     want = {"running": name, "candidate": None, "previous": None,
             "fallback": before["fallback"] if name == before["running"] else before["running"]}
     for key, value in want.items():
         if found[key] != value:
             return "%s is %s after the checks and not %s" % (key, found[key], value)
-        if value and found["pin " + key] != value:
+        if found["pin " + key] != value:
             return "the pin of %s is %s and not %s" % (key, found["pin " + key], value)
     return None
