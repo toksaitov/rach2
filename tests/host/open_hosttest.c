@@ -1169,6 +1169,21 @@ int vfs_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
     return arg->op == VFS_XATTR_LIST ? 0 : -EOPNOTSUPP;
 }
 
+/** No attribute here is a file's capabilities. */
+int filecap_named(const char *name)
+{
+    (void)name;
+    return 0;
+}
+
+/** This type's open cuts nothing, so the truncation always follows it. */
+int vfs_open_cut(const struct vfs_mount *mnt, void *opened)
+{
+    (void)mnt;
+    (void)opened;
+    return 0;
+}
+
 /** Return an open identity distinct from the node. */
 int vfs_open_node(struct vfs_mount *mnt, void *at, int flags, void **out)
 {
