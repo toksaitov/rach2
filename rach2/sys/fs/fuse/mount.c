@@ -250,6 +250,7 @@ static int fuse_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags
     if (!fs) {
         return -ENOMEM;
     }
+    wait_queue_init(&fs->dirs);
     fs->conn = fuse_device_conn((int)o.fd);
     if (!fs->conn) {
         kfree(fs);
@@ -287,6 +288,7 @@ static int fuse_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags
     mnt->priv = fs;
     mnt->show_options = show_options;
     mnt->names_by_upcall = 1;
+    fuse_conn_set_notify(fs->conn, fuse_notify, fs);
     if (!fs->default_permissions) {
         mnt->permission = daemon_judges;
     }
@@ -302,8 +304,10 @@ static void fuse_umount_begin(struct vfs_mount *mnt)
 }
 
 /**
- * End the mounted use of the connection, after the VFS has put its root. A
- * fuseblk mount first sends DESTROY and waits for its answer, as Linux's
+ * End the mounted use of the connection, after the VFS has put its root. The
+ * names kept go first, which returns the daemon its lookup references with
+ * FORGET, and the connection's notifications stop reaching the mount. A
+ * fuseblk mount then sends DESTROY and waits for its answer, as Linux's
  * `fuse_send_destroy` does, so that a daemon such as ntfs-3g has written
  * its volume back before the unmount returns.
  */
@@ -312,6 +316,8 @@ static void fuse_unmount(struct vfs_mount *mnt)
     struct fuse_fs *fs = mnt->priv;
     struct fuse_args args = {0};
 
+    fuse_conn_set_notify(fs->conn, NULL, NULL);
+    fuse_names_drop(fs);
     if (fs->destroy && fuse_conn_minor(fs->conn) != 0) {
         fuse_call(fs->conn, FUSE_DESTROY, 0, &args);
     }
@@ -437,6 +443,7 @@ int fuse_mount_register(void)
     fuse_ops.flush = fuse_flush;
     fuse_ops.map = fuse_map;
     fuse_ops.umount_begin = fuse_umount_begin;
+    fuse_cache_register();
     rc = vfs_register_type(&fuse_type);
     return rc ? rc : vfs_register_type(&fuseblk_type);
 }
