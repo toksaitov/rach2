@@ -20,11 +20,14 @@
  * directory's name, with the subsystem CLASS or BUS.
  *
  * The program runs as root, since it mounts a tmpfs for the loop device's
- * file and writes the uevent files. Given `machine=native`, it leaves out
- * the TUN, the writes of every uevent file, which reach the machine's udev
- * and its desktop, and the node's group and mode, which udev sets as it
- * hears the loop device's uevents. It prints `UEVDEVMUSL OK` and exits 0
- * on success, and prints `UEVDEVMUSL FAIL (detail)` and exits 1 otherwise.
+ * file, in a mount namespace of its own on a directory that mkdtemp makes,
+ * and writes the uevent files. A failure once the file is attached detaches
+ * it, since the attach asks for no autoclear. Given `machine=native`, it
+ * leaves out the TUN, the writes of every uevent file, which reach the
+ * machine's udev and its desktop, and the node's group and mode, which udev
+ * sets as it hears the loop device's uevents. It prints `UEVDEVMUSL OK` and
+ * exits 0 on success, and prints `UEVDEVMUSL FAIL (detail)` and exits 1
+ * otherwise.
  * It writes etude's report records (probe_report.h) for the case
  * ETUDE_CASE names, an assertion for each check, as `assertion_id` lists
  * them; a failed check fails its assertion and leaves those after it not
@@ -36,6 +39,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <net/if.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,9 +53,6 @@
 
 #include "../probe_args.h"
 #include "../probe_report.h"
-
-#define MNT  "/tmp/uevdevmusl"
-#define BACK MNT "/back"
 
 /* Linux's uapi, which the musl build has no headers for: <linux/netlink.h>,
  * <linux/loop.h> and <linux/if_tun.h>, the parts used here. */
@@ -87,7 +88,13 @@ static const char *const assertion_id[] = {"classes",     "subsystems", "loop-ad
                                            "loop-remove", "net",        "trigger"};
 
 static unsigned int reported;
-static int mounted;
+/* The directory of the tmpfs of the loop device's file, and the file; and
+ * whether the program made the directory and has the tmpfs mounted there. */
+static char mnt[] = "/tmp/uevdevmusl.XXXXXX";
+static char back_path[sizeof(mnt) + 5];
+static int made, mounted;
+/* The loop device's descriptor while the file is attached to it, or -1. */
+static int attached = -1;
 /* The uevent files the trigger's walk wrote. */
 static unsigned int written;
 
@@ -110,9 +117,15 @@ static int fail(const char *what)
         report_notrun(assertion_id[reported++], "an earlier check failed");
     }
     report_end();
+    if (attached >= 0) {
+        ioctl(attached, LOOP_CLR_FD);
+        attached = -1;
+    }
     if (mounted) {
-        umount2(MNT, MNT_DETACH);
-        rmdir(MNT);
+        umount2(mnt, MNT_DETACH);
+    }
+    if (made) {
+        rmdir(mnt);
     }
     return 1;
 }
@@ -373,7 +386,7 @@ static int is_loop(const struct uevent *u, int n)
 }
 
 /**
- * Attach a file of a tmpfs mounted on MNT to a free loop device, whose
+ * Attach a file of a tmpfs mounted on `mnt` to a free loop device, whose
  * number goes into `*n`, `*dev` and `*back` the descriptors of its node and
  * the file, and check its "add": 0, or 1 after the failure is reported.
  */
@@ -383,14 +396,16 @@ static int loop_attach(int sock, int *n, int *dev, int *back)
     struct uevent u;
     int ctl;
 
-    if (mkdir(MNT, 0700) != 0 && errno != EEXIST) {
-        return fail("mkdir " MNT);
+    if (unshare(CLONE_NEWNS) != 0 || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0 ||
+        !(made = mkdtemp(mnt) != NULL)) {
+        return fail("a directory of its own in a mount namespace of its own");
     }
-    if (mount("uevdevmusl", MNT, "tmpfs", 0, "size=1m") != 0) {
-        return fail("mount a tmpfs on " MNT);
+    if (mount("uevdevmusl", mnt, "tmpfs", 0, "size=1m") != 0) {
+        return fail("mount a tmpfs on its directory");
     }
     mounted = 1;
-    *back = open(BACK, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    snprintf(back_path, sizeof(back_path), "%s/back", mnt);
+    *back = open(back_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     ctl = open("/dev/loop-control", O_RDWR | O_CLOEXEC);
     *n = ctl < 0 ? -1 : ioctl(ctl, LOOP_CTL_GET_FREE);
     if (*back < 0 || ftruncate(*back, 65536) != 0 || *n < 0) {
@@ -402,6 +417,7 @@ static int loop_attach(int sock, int *n, int *dev, int *back)
     if (*dev < 0 || ioctl(*dev, LOOP_SET_FD, *back) != 0) {
         return fail("LOOP_SET_FD");
     }
+    attached = *dev;
     snprintf(head, sizeof(head), "add@/block/loop%d", *n);
     snprintf(path, sizeof(path), "/sys/class/block/loop%d", *n);
     if (wait_for(sock, head, &u) != 0 || !is_loop(&u, *n) || !dev_is_node(path, node)) {
@@ -454,9 +470,13 @@ static int loop_detach(int sock, int n, int dev, int back, int native)
         (!native && (chown(node, (uid_t)-1, 6) != 0 || chmod(node, 0640) != 0))) {
         return fail("a watch of the loop device's node, and its group and mode");
     }
-    if (ioctl(dev, LOOP_CLR_FD) != 0 || close(dev) != 0 || close(back) != 0 ||
-        !closed_write(in, wd) || wait_for(sock, head, &u) != 0 || !is_loop(&u, n) ||
-        lstat(path, &st) == 0 || errno != ENOENT) {
+    if (ioctl(dev, LOOP_CLR_FD) != 0) {
+        return fail(head);
+    }
+    attached = -1;
+    if (close(dev) != 0 || close(back) != 0 || !closed_write(in, wd) ||
+        wait_for(sock, head, &u) != 0 || !is_loop(&u, n) || lstat(path, &st) == 0 ||
+        errno != ENOENT) {
         return fail(head);
     }
     close(in);
@@ -493,10 +513,14 @@ static int loop(int sock, int native)
     if (loop_detach(sock, n, dev, back, native)) {
         return 1;
     }
-    if (umount2(MNT, 0) != 0 || rmdir(MNT) != 0) {
-        return fail("unmount " MNT);
+    if (umount2(mnt, 0) != 0) {
+        return fail("unmount the tmpfs");
     }
     mounted = 0;
+    if (rmdir(mnt) != 0) {
+        return fail("remove the tmpfs's directory");
+    }
+    made = 0;
     held();
     return 0;
 }
