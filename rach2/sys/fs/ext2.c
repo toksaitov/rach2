@@ -4420,7 +4420,7 @@ int ext2_attr_set(struct vfs_mount *mnt, struct ext2_node *n, int index,
 
 /** The user attributes' names of node `n`, and with `acl` the names of its
  * POSIX ACLs, into `value` of `size` bytes (`ext2_xattr_list`). */
-static int attr_list(struct ext2_mount *em, struct ext2_node *n, int acl, void *value,
+static int attr_list(struct ext2_mount *em, struct ext2_node *n, int flags, void *value,
                      uint32_t size)
 {
     uint8_t *raw = NULL;
@@ -4429,7 +4429,7 @@ static int attr_list(struct ext2_mount *em, struct ext2_node *n, int acl, void *
     sleep_lock_take(&n->xattr_lock);
     rc = n->fenced ? -EIO : attr_read(em, n, &raw);
     if (!rc)
-        rc = ext2_xattr_list(raw, em->block_size, acl, value, size);
+        rc = ext2_xattr_list(raw, em->block_size, flags, value, size);
     sleep_lock_give(&n->xattr_lock);
     kfree(raw);
     return rc;
@@ -4437,14 +4437,16 @@ static int attr_list(struct ext2_mount *em, struct ext2_node *n, int acl, void *
 
 /**
  * The index under which an attribute block keeps the full name `*name`,
- * which moves past its prefix, `user.` or `security.`; 0 for any other.
+ * which moves past its namespace prefix. 0 for an unsupported name.
  */
 static int attr_index(const char **name)
 {
     static const struct {
         const char *prefix;
         int index;
-    } spaces[] = {{"user.", EXT2_XATTR_USER}, {"security.", EXT2_XATTR_SECURITY}};
+    } spaces[] = {{"user.", EXT2_XATTR_USER},
+                  {"trusted.", EXT2_XATTR_TRUSTED},
+                  {"security.", EXT2_XATTR_SECURITY}};
     uint32_t i, at;
 
     for (i = 0; i < sizeof(spaces) / sizeof(spaces[0]); i++) {
@@ -4459,8 +4461,8 @@ static int attr_index(const char **name)
 }
 
 /** The extended attribute operation, admitted and locked for shutdown.
- * Kernel buffers only; user. and security. attributes of regular files and
- * directories are supported, and the POSIX ACLs, system.posix_acl_access and
+ * Kernel buffers only. Regular files and directories take user., security.
+ * and trusted. attributes. POSIX ACLs, system.posix_acl_access and
  * system.posix_acl_default, of every type but a symbolic link where the
  * mount keeps them (`ext2_acl_xattr`). Other names return -EOPNOTSUPP. A
  * fenced node (`n->fenced`) is -EIO under its lock, before its attribute
@@ -4493,7 +4495,11 @@ static int ext2_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
         return op >= VFS_XATTR_SET ? -EPERM : -ENODATA;
     em_enter_node(em, n);
     if (op == VFS_XATTR_LIST) {
-        rc = attr_list(em, n, mnt->sb_posixacl, arg->value, arg->size);
+        int flags = mnt->sb_posixacl ? EXT2_XATTR_LIST_ACL : 0;
+
+        if (current_proc && proc_privileged(current_proc))
+            flags |= EXT2_XATTR_LIST_TRUSTED;
+        rc = attr_list(em, n, flags, arg->value, arg->size);
     } else if (op == VFS_XATTR_GET) {
         rc = ext2_attr_get(em, n, index, name, arg->value, arg->size);
     } else {

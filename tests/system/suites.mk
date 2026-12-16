@@ -1941,7 +1941,7 @@ $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
 # measured against a copy of the store on a guest's disk. They are the cases
 # of tests/cases/host.virtiofs.json, each a case of
 # tests/system/virtiofs/run.sh, whose guests boot the RAM roots made below.
-SOLE_INITS = cgroup2 cgroup2-limits containers devbpf fuse fuse-cache virtiofs virtiofs-store
+SOLE_INITS = cgroup2 cgroup2-limits containers devbpf fuse fuse-cache overlay virtiofs virtiofs-store
 SOLE_GUESTS = $(addprefix $(ARCH_BUILD)/utils/sbin/,$(SOLE_INITS:%=%-guest) containers-probe)
 $(ARCH_BUILD)/utils/sbin/cgroup2-guest: tests/cases/machine/cgroup2_guest.c
 $(ARCH_BUILD)/utils/sbin/cgroup2-limits-guest: tests/system/limits/check.c
@@ -1951,6 +1951,7 @@ $(ARCH_BUILD)/utils/sbin/devbpf-guest: tests/cases/machine/devbpf_guest.c
 $(ARCH_BUILD)/utils/sbin/fuse-guest: $(addprefix tests/system/fuse/core/,check.c user.c check.h wire.h)
 $(ARCH_BUILD)/utils/sbin/fuse-cache-guest: \
     $(addprefix tests/system/fuse/cache/,check.c attrs.c cache.h) tests/system/fuse/core/wire.h
+$(ARCH_BUILD)/utils/sbin/overlay-guest: tests/system/containers/overlay/check.c
 $(ARCH_BUILD)/utils/sbin/virtiofs-guest: tests/system/virtiofs/check.c
 $(ARCH_BUILD)/utils/sbin/virtiofs-store-guest: tests/system/virtiofs/store.c
 $(SOLE_GUESTS): $(LIBC_STAMP)
@@ -2001,11 +2002,12 @@ $(IMAGES_DIR)/nix-init/%.disk: tests/system/nixinit_disk.sh $(NIXINIT_BIN) $(BUS
 
 # `tests/run nix-generations`: the real NixOS on a copy of the installer's
 # disk, installed from its metal root: a generation fetched from a cache on
-# this host, switched to, kept and rolled back; one that fails its checks, one
-# damaged on the disk, a cache out of reach and a full disk; a root in memory;
-# the power cut in a transfer, before each step of a publication and of a
-# health record and at points of a first boot; and the Lenovo's trial. They are
-# the cases of tests/cases/host.nix-generations.json, each a case of
+# this host, switched to, kept and rolled back; one that fails its checks
+# while the login window waits, and while somebody is signed in; one damaged
+# on the disk, a cache out of reach and a full disk; a root in memory; the
+# power cut in a transfer, before each step of a publication and of a health
+# record and at points of a first boot; and the Lenovo's trial. They are the
+# cases of tests/cases/host.nix-generations.json, each a case of
 # tests/system/generations/check.py on what mk/nix-system.mk has it prepare.
 
 # `tests/run nix-containers`: containers run by Docker and by containerd on a

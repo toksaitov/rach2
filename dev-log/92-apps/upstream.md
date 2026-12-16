@@ -309,3 +309,14 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: garcon-gtk and the Whisker Menu set the icon theme's search path to what it is before a menu is loaded, which has GTK read the themes again, by the two patches in the commits that add them. Geany, Mines, Chess and Sudoku then had their icons in the Whisker Menu, and Geany and Sudoku in the desktop's.
 * Status: unreported.
 * Next: check the `gtk-3-24` branch, and propose that it compare the directory's device and inode with its time.
+
+## nixpkgs' Steam leaves out the 32-bit libXrandr that the bootstrap's updater needs for its window
+
+* Project: nixpkgs at `39b5f66b5e5b`, its `steam` 1.0.0.87 (`pkgs/by-name/st/steam/package.nix`), with Valve's `steam_1.0.0.87.tar.gz`, SHA-256 `649375d2f9377f8009aaf3e2ff09978041eb9114897d9c5a3886f1d82e27ba1f`, whose `bootstraplinux_ubuntu12_32.tar.xz`, SHA-256 `fba17e3c7550bfcd35bc7f60e04a0f7ba4dad21ce8c8a5704d257c37ce1c9c36`, holds the updater `ubuntu12_32/steam`, SHA-256 `edae4158ad600e1f2fff711cd2335dc377eb12afbfbbf0048f9485565c1c177b`, built on 24 June 2026.
+* Fails: at Steam's first start the updater downloads and unpacks 505 MB with its progress printed to the journal and no window, so the screen shows nothing for minutes. The updater's child for its window opens it only when `dlopen` finds the 32-bit `libX11.so.6`, `libGLX.so` and `libXrandr.so.2`; otherwise it chooses the console without a message (the check at `0x2cadc0` of the updater, which returns false at `0x2cae1a`, `0x2cba8b` and `0x2cbb34`, and the child's choice at `0x2c4721`). The FHS environment's 32-bit libraries are `multiPkgs` (`package.nix:75`), which have no libXrandr, and the bootstrap's own runtime has none either. The second download, made by the client the first one installed, has the full runtime with its libXrandr and shows its window.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 6294), first on the Linux reference by the user test's run (task 6284), then on Rach2 in QEMU, where `updateui_child.txt` says `Using update UI: console` and the child had mapped libX11 and libGLX but no libXrandr.
+* Reproduction: start Steam of nixpkgs' module for an account that never had it, in a graphical session, and read `~/.local/share/Steam/logs/updateui_child.txt`, or the journal, for `Using update UI:`.
+* Evidence: `nix/apps/steam/default.nix`, the comment on `extraLibraries`; `nix/apps/steam/Readme.md`, Results.
+* Rach2: `nix/apps/steam` adds `libxrandr` to the environment's `extraLibraries`, with which the first download's window shows 11 s after the menu, in the commit that adds it.
+* Status: unreported.
+* Next: check nixpkgs' master for a 32-bit libXrandr in `multiPkgs`, then send that as a patch, with Valve's silent fallback to the console as the reason.

@@ -313,7 +313,7 @@
     },
     {
       "case_id": "machine.shutdown.init-death",
-      "behavior": "a SIGKILL to init from inside its namespace leaves it alive, and on the next boot of the copy a pid 1 that exits by itself halts all four processors with interrupts off and leaves the disk dirty",
+      "behavior": "a SIGKILL to init from inside its namespace leaves it alive, and on the next boot of the copy a pid 1 that exits by itself panics the kernel, which with panic=0 halts all four processors with interrupts off and leaves the disk dirty",
       "units": ["shutdown"],
       "domain": "machine",
       "architectures": ["i686", "x86_64"],
@@ -326,12 +326,12 @@
         {"step_id": "fsck", "stage": "execute", "does": "run fsck.krffs on the copy, which must be dirty"}
       ],
       "machines": [
-        {"machine_id": "fixture", "qemu": {"kernel": "kernel", "initrd": null, "disks": ["shutdown-disk"], "cpu": "max", "processors": 4, "memory_bytes": 134217728, "firmware": "direct", "devices": [], "boot_options": ["rach2.fsdisk"]}, "console": "serial", "qmp": true, "helper": false, "critical": "init (pid 1) exited; halting"}
+        {"machine_id": "fixture", "qemu": {"kernel": "kernel", "initrd": null, "disks": ["shutdown-disk"], "cpu": "max", "processors": 4, "memory_bytes": 134217728, "firmware": "direct", "devices": [], "boot_options": ["rach2.fsdisk", "panic=0"]}, "console": "serial", "qmp": true, "helper": false, "critical": "panic: stopped: init (pid 1) exited"}
       ],
       "assertions": [
         {"assertion_id": "four-online", "checks": "the kernel says smp: processors: 4 online of 4", "source": "scenario"},
         {"assertion_id": "init-survives-kill", "checks": "the shell goes on after the SIGKILL to init and prints STILLHERE", "source": "scenario"},
-        {"assertion_id": "init-died", "checks": "the kernel says init (pid 1) exited; halting", "source": "scenario"},
+        {"assertion_id": "init-died", "checks": "the kernel says panic: stopped: init (pid 1) exited", "source": "scenario"},
         {"assertion_id": "four-halted", "checks": "QEMU says that the machine runs, and all four processors have halted with interrupts off", "source": "scenario"},
         {"assertion_id": "ended-by-quit", "checks": "the machine runs until QMP's quit ends it", "source": "scenario"},
         {"assertion_id": "fsck-dirty", "checks": "fsck.krffs exits 0 and calls the copy not cleanly unmounted", "source": "scenario"}

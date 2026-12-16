@@ -154,7 +154,7 @@ static bool rescue_mode = false;
  * boot, and on a boot whose root has no /sbin/init (the test image). It
  * decides what the end of an init process does: under the shell, the shell
  * runs again, which the test harness relies on; with /sbin/init as PID 1,
- * the end of init halts the machine (`panic_init_died`). */
+ * the end of init is a panic (`panic_init_died`). */
 bool debug_shell_is_home = false;
 
 /* The process parked in a read of the console, or NULL; while one is, the
@@ -166,7 +166,7 @@ static void check_strings(void);
 /* sys/syscall_proc.c calls these three too, and declares them itself. */
 void shell_loop(void);
 void shell_reset_input(void);
-void panic_init_died(uint32_t pid); /* never returns */
+void panic_init_died(void); /* never returns */
 static void process_command(const char *cmd);
 static void timer_handler(isr_params_t *params);
 static bool str_equal(const char *a, const char *b);
@@ -1140,7 +1140,7 @@ void terminate_current_process(int32_t signo)
 
     if (is_init) {
         if (!debug_shell_is_home) {
-            panic_init_died(pid); /* never returns */
+            panic_init_died(); /* never returns */
         }
         init_end_line(pid, current_proc->tg->exit_code);
         console_puts("Init process exited. Returning to kernel debug shell.");
@@ -2295,27 +2295,20 @@ static void refuse_contradictory_boot_line(void)
 }
 
 /**
- * Halt the machine because init `pid` has ended. Never returns.
+ * Panic because init has ended, as Linux does. Never returns.
  *
  * On a normal boot /sbin/init is PID 1 and runs for as long as the machine
  * does; once it exits or is killed, nothing reaps orphans and no login is
  * left, so the kernel stops here rather than run the debug shell, which
- * authenticates nobody. `rach2.rescue` asks for that shell on purpose. Called
- * on every path that ends init (`terminate_current_process` here, and
+ * authenticates nobody. `rach2.rescue` asks for that shell on purpose. The
+ * panic restarts the machine after `panic_timeout` seconds, by which a trial
+ * of a system whose init cannot run gives way to the fallback. Called on
+ * every path that ends init (`terminate_current_process` here, and
  * sys/syscall_proc.c) when the debug shell is not the supervisor.
  */
-void panic_init_died(uint32_t pid)
+void panic_init_died(void)
 {
-    arch_irq_disable();
-    sched_disable();
-    smp_stop_others();
-    klog(KLOG_CRIT, "panic",
-         "init (pid %d) exited; halting "
-         "(boot rach2.rescue for the debug shell)\n",
-         (int)pid);
-    for (;;) {
-        arch_stop();
-    }
+    k_panic("init (pid 1) exited");
 }
 
 /**
@@ -2326,13 +2319,13 @@ void panic_init_died(uint32_t pid)
  * /sbin/init is the only program the kernel starts as a real init. A real
  * init owns no controlling terminal and gives the console to the login
  * sessions it starts, as getty does; a bare shell started here would neither
- * take the console nor survive its own exit, which would halt the machine.
+ * take the console nor survive its own exit, which would be a panic.
  *
  * A lookup that fails for any other reason, an I/O error or a loop of
- * symbolic links, halts the machine, and so does an init that is there and
- * does not load (a bad ELF, or no memory). The machine has a root and an
- * init on it, and the shell the caller would reach authenticates nobody, so
- * a damaged disk must not be a way to a root prompt.
+ * symbolic links, halts the machine, and an init that is there and does not
+ * load (a bad ELF, or no memory) panics it, as on Linux. The machine has a
+ * root and an init on it, and the shell the caller would reach authenticates
+ * nobody, so a damaged disk must not be a way to a root prompt.
  *
  * The screen changes hands before init starts. What follows on it is the
  * login prompt and what the person at it runs, so the kernel's records go to
@@ -2397,12 +2390,7 @@ static void boot_init_process(void)
     init_argv[1] = NULL;
     exec_program(1, init_argv);
 
-    klog(KLOG_CRIT, "panic",
-         "%s present but failed to load; halting "
-         "(boot rach2.rescue for the debug shell)\n",
-         init_path);
-    sched_disable();
-    boot_stop();
+    k_panic("/sbin/init is present but failed to load");
 }
 
 /* The page cache's backing over the RAM-disk module, for `rach2.fswindow`:
@@ -5026,7 +5014,7 @@ static void start_virtio(void)
  *
  * A normal boot then halts when no root is mounted (`refuse_unmounted_root`),
  * and otherwise starts /sbin/init as PID 1 (`boot_init_process`), which does
- * not return while init runs; the end of init halts the machine
+ * not return while init runs; the end of init is a panic
  * (`panic_init_died`), so a normal machine does not reach the debug shell.
  * `boot_init_process` returns only when the root has no /sbin/init (the test
  * image), having halted on a lookup that failed for any other reason; that

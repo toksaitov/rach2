@@ -119,6 +119,20 @@ A boot that fails one keeps its mark, and the machine restarts when nobody
 is signed in: after a candidate into the generation that ran before it, and
 after the image's own record into the fallback system of the disk
 .Pq Xr bootctl 8 , Sx Root image .
+Somebody is signed in when
+.Xr loginctl 1
+lists a session of class
+.Ql user ,
+.Ql user-early
+or another whose class begins with
+.Ql user ,
+of an account other than
+.Ql rach2-health ,
+as a login at the console, at the desktop or by
+.Xr ssh 1
+with a terminal makes.
+The login window's sessions are of other classes and do not count.
+While somebody is, the machine stays up, and the checks say who.
 .Sh ENVIRONMENT
 .Bl -tag -width RACH2_BOOTCTL
 .It Ev RACH2_BOOTCTL

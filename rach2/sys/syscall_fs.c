@@ -26,6 +26,7 @@
 #include "proc/ns.h"
 #include "proc/filecap.h"
 #include "fs/permission.h"
+#include "fs/overlay/overlay.h"
 #include "proc/elf.h"
 #include "proc/uimage.h"
 #include "proc/wait_queue.h"
@@ -5566,6 +5567,16 @@ static int open_install_kind(const struct vfs_ref *ref, struct open_file *ofd, c
     return 0;
 }
 
+/** Record the upper inode if the open copied an overlay file up. */
+static void open_copy_up_ino(const struct vfs_ref *ref, struct open_file *ofd)
+{
+    struct vfs_stat st;
+
+    if (overlay_map_upper(ref->mnt, ofd->fhandle) && vfs_getattr(ref->mnt, ref->node, &st) == 0) {
+        ofd->ino = st.ino;
+    }
+}
+
 /**
  * The descriptor for an opened node, in the slot `fd` the open reserved,
  * with `name`, the path without its leading slash, recorded for a node of a
@@ -5629,6 +5640,7 @@ static int32_t open_install(struct vfs_ref *ref, int fd, const char *name, int f
         vfs_ref_release(ref);
         return rc;
     }
+    open_copy_up_ino(ref, entry->ofd);
     entry->ofd->vmnt = ref->mnt;
     vfs_wb_err_sample(ref->mnt, &entry->ofd->wb_seen, &entry->ofd->sb_seen);
     entry->ofd->ino_seen = vfs_ino_err_sample(ref->mnt, entry->ofd->ino);
@@ -9143,7 +9155,8 @@ static int32_t file_read_plain(struct open_file *ofd, char __user *buf, uint32_t
         return r;
     }
     big = !bkl_held();
-    paged = vfs_mount_base(ofd->vmnt)->type == &vfs_ext2_type;
+    paged = vfs_mount_base(ofd->vmnt)->type == &vfs_ext2_type ||
+            overlay_map_upper(ofd->vmnt, ofd->fhandle);
     if (big) {
         bkl_enter();
     }

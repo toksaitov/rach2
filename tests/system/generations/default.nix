@@ -4,11 +4,12 @@
 #
 #   g1  what the disk is installed with
 #   g2  g1 with more packages, so that a switch to it fetches store paths
-#   g3  g2 whose checks never pass, so that its boot is marked as failed
+#   g3  g2 whose checks never pass, so that its boot is marked as failed,
+#       with a login window, and somebody signed in when a case says so
 #   g4  g1 with its root in memory, made again at each boot
 #   l1  g1 for a trial on the Lenovo, which goes back to the GNU root by
 #       itself once its checks have passed
-#   l3  g3 for the same trial
+#   l3  g3 without its sessions, for the same trial
 #
 # `nix-build tests/system/generations -A g2` builds one.
 let
@@ -90,11 +91,51 @@ let
       rach2.health.checks.broken = "false";
       rach2.health.timeout = args.lib.mkForce 30;
     };
+  # The sessions that wait when the checks of g3 fail: the desktop's login
+  # window, a session of class greeter, which is nobody signed in; and, while
+  # /var/lib/rach2-test/signed-in is there, a session of `test`, who is. Each
+  # is a unit's PAM session, as a login makes one. The checks also say on the
+  # console what they did, so that a case reads it without a login of its own,
+  # which would count as somebody signed in.
+  sessions =
+    { pkgs, ... }:
+    let
+      session = user: class: {
+        description = "A session of class ${class}";
+        wantedBy = [ "multi-user.target" ];
+        after = [ "systemd-user-sessions.service" ];
+        environment.XDG_SESSION_CLASS = class;
+        serviceConfig = {
+          Type = "exec";
+          User = user;
+          PAMName = "login";
+          ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
+        };
+      };
+    in
+    {
+      users.users.greeter = {
+        isSystemUser = true;
+        group = "greeter";
+      };
+      users.groups.greeter = { };
+      systemd.services.rach2-test-greeter = session "greeter" "greeter";
+      systemd.services.rach2-test-person = session "test" "user" // {
+        unitConfig.ConditionPathExists = "/var/lib/rach2-test/signed-in";
+      };
+      systemd.services.rach2-health.serviceConfig.StandardError = "journal+console";
+    };
 in
 {
   g1 = generation "g1" (_: { });
   g2 = generation "g2" more;
-  g3 = generation "g3" broken;
+  g3 = generation "g3" (
+    args:
+    args.lib.mkMerge [
+      (broken args)
+      (sessions args)
+    ]
+  );
   g4 = generation "g4" (_: {
     rach2.root.inMemory = true;
     rach2.root.keep.directories = [ "/var/lib/rach2-test" ];

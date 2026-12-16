@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""check.py: run Docker's limits, storage or networks on Rach2 and judge them.
+"""check.py: run container storage, limits or network checks on Rach2.
 
 Boots an overlay of DISK, which run.sh builds from a generation of the console
 system with ../../../../nix/containers, through the Machine of
@@ -12,7 +12,7 @@ the daemons, the containers and the kernel count, never the time they took.
 
 Usage: python3 -I tests/system/containers/docker/check.py [--keep] NAME DISK
 
-NAME is `docker` or `network`. Prints `NAME: pass` or `NAME: fail: WHY
+NAME is `docker`, `network` or `overlay`. Prints `NAME: pass` or `NAME: fail: WHY
 (DIR)`, and the status is 0 on a pass. A failed run's directory is kept, with
 its console in `console`; `--keep` keeps a passed one's too.
 """
@@ -27,7 +27,7 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", "..", ".."))
-NAMES = ("docker", "network")
+NAMES = ("docker", "network", "overlay")
 # The data partition's start in DISK, as tests/system/systemd/mkdisk.sh puts it.
 OFFSET = 1048576
 
@@ -75,7 +75,7 @@ def main(args):
     keep = "--keep" in args
     args = [a for a in args if a != "--keep"]
     if len(args) != 2 or args[0] not in NAMES:
-        print("usage: check.py [--keep] docker|network DISK", file=sys.stderr)
+        print("usage: check.py [--keep] docker|network|overlay DISK", file=sys.stderr)
         return 2
     name, disk = args
     sd = systemd_check()

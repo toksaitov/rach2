@@ -43,6 +43,7 @@
 #include "lib/kerrno.h"
 #include "lib/kirq.h"
 #include "lib/ksignal.h"
+#include "fs/overlay/overlay.h"
 #include "fs/fd.h"
 #include "fs/file.h"
 #include "fs/pathbuf.h"
@@ -248,7 +249,7 @@ extern void shell_loop(void);
 
 extern void shell_reset_input(void);
 
-extern void panic_init_died(uint32_t pid);
+extern void panic_init_died(void);
 
 static void sig_post_own(process_t *t, int signo, const struct k_siginfo *info);
 static void sig_recalc(void);
@@ -595,7 +596,7 @@ int32_t exit_current(int32_t code)
 #endif
 
     if (is_init && !debug_shell_is_home) {
-        panic_init_died(exiting_pid); /* never returns */
+        panic_init_died(); /* never returns */
     }
 
     if (!is_init) {
@@ -8912,7 +8913,7 @@ static int32_t mmap_file(fd_entry_t *e, int shared, struct map_source *src)
     if (rc != 0) {
         return rc;
     }
-    disk = e->ofd->vmnt->type == &vfs_ext2_type;
+    disk = e->ofd->vmnt->type == &vfs_ext2_type || overlay_map_upper(e->ofd->vmnt, e->ofd->fhandle);
     if (shared && !sh && !disk && (src->prot & VM_PROT_WRITE)) {
         return -ENODEV;
     }
