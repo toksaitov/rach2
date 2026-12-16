@@ -51,8 +51,10 @@ export WAYLAND_DISPLAY=wayland-0
 wlr-randr --output HEADLESS-1 --custom-mode 1366x768
 "$bin/pattern" -f > "$out/pattern.log" 2>&1 &
 pattern=$!
-"$bin/desktop-case" wayland default > "$out/readback.log" 2>&1
+status=0
+"$bin/desktop-case" wayland default > "$out/readback.log" 2>&1 || status=$?
 cat "$out/readback.log"
+[ "$status" -eq 0 ] || exit "$status"
 grep -qx 'pattern: drawing 1366x768 fullscreen' "$out/pattern.log"
 if [ "$node" != software ]; then
     grep -i 'GL renderer.*Intel' "$out/compositor.log"
