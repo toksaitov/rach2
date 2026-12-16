@@ -31,7 +31,13 @@ let
     ];
     text = "space=${space}/libexec/space.sh\n" + builtins.readFile ./rach2-profile.sh;
   };
+  page = pkgs.runCommand "rach2-profile-page" { } ''
+    install -Dm644 ${../../man/man1/rach2-profile.1} $out/share/man/man1/rach2-profile.1
+  '';
 in
 {
-  environment.systemPackages = [ profile ];
+  environment.systemPackages = [
+    profile
+    page
+  ];
 }
