@@ -43,7 +43,7 @@ struct cpu_state {
     uint32_t period_us;    /* cpu.max's period */
     uint64_t period_end;   /* the monotonic time the period ends, ns */
     uint64_t used;         /* the time run in the period, ns, with the debt
-                            * of the last carried in */
+                            * of the earlier ones carried in */
     int throttled;         /* `used` has reached `quota_ns` */
     int ran;               /* the group was charged in this period */
     uint64_t throttled_at; /* the monotonic time `throttled` was set, ns */
@@ -173,24 +173,36 @@ static void period_count(struct cpu_state *s, uint64_t end)
     s->ran = 0;
 }
 
-/** Start the next period of `s` once the monotonic time `now` has passed
- * its end, with the time run past the last quota carried in as a debt of
- * at most one quota, so that a tick's overrun is paid back, as Linux's
- * runtime_remaining goes below 0. With `sched_lock` held. */
+/**
+ * Start the next period of `s` once the monotonic time `now` has passed its
+ * end, with the time run past the quotas of the periods that have ended
+ * carried in whole as a debt, which each period's quota pays, so that a
+ * tick's overrun of a quota shorter than the tick is paid back over as many
+ * periods as it takes, as Linux's runtime_remaining stays below 0 until
+ * the refills cover it. A period whose quota the debt takes whole starts
+ * throttled, and counts as a period the group ran in. With `sched_lock`
+ * held.
+ */
 static void period_roll(struct cpu_state *s, uint64_t now)
 {
-    uint64_t period = (uint64_t)s->period_us * 1000u;
+    uint64_t period = (uint64_t)s->period_us * 1000u, ended;
 
     if (now < s->period_end) {
         return;
     }
     period_count(s, s->period_end);
-    s->period_end = now >= s->period_end + period ? now + period : s->period_end + period;
-    s->used = s->used > s->quota_ns ? s->used - s->quota_ns : 0;
-    if (s->used > s->quota_ns) {
-        s->used = s->quota_ns;
+    ended = 1u + tick_div64(now - s->period_end, period, NULL);
+    s->period_end = ended > 1u ? now + period : s->period_end + period;
+    if (ended > tick_div64(s->used, s->quota_ns, NULL)) {
+        s->used = 0;
+    } else {
+        s->used -= ended * s->quota_ns;
     }
-    s->throttled = 0;
+    s->throttled = s->used >= s->quota_ns;
+    if (s->throttled) {
+        s->throttled_at = s->period_end - period;
+        s->ran = 1;
+    }
 }
 
 /** Charge `ns` of `thread`'s run time to its group and each above it that
@@ -258,32 +270,36 @@ static int throttle_over(void *arg)
 
 /**
  * The park of a thread whose group ran its quota: wait to the end of the
- * period, then let the thread go back to user mode, which charges it
- * again. Returns 1 when it waited, 0 when the period had ended already.
- * With the big lock held, at the thread's return to user mode.
+ * period, and of each period after it whose quota the group's debt takes
+ * whole (`period_roll`), then let the thread go back to user mode, which
+ * charges it again. Returns 1 when it waited, 0 when the period had ended
+ * already. With the big lock held, at the thread's return to user mode.
  */
 int cpu_park(void)
 {
     struct process *self = current_proc;
     uint64_t end, now, due;
     uint32_t irq;
+    int waited = 0;
 
     if (!self->cgroup_throttle) {
         return 0;
     }
-    irq = sched_lock_take();
-    end = throttle_end(cgroup_member(self));
-    self->cgroup_throttle = 0;
-    sched_lock_give(irq);
-    now = (uint64_t)rtc_monotonic_ns();
-    if (end <= now) {
-        return 0;
+    for (;;) {
+        irq = sched_lock_take();
+        end = throttle_end(cgroup_member(self));
+        self->cgroup_throttle = 0;
+        sched_lock_give(irq);
+        now = (uint64_t)rtc_monotonic_ns();
+        if (end <= now || signal_kill_pending()) {
+            return waited;
+        }
+        due = tick_count() + tick_div64(end - now, TICK_NS, NULL) + 1u;
+        self->wakeup_tick = due;
+        (void)wq_wait_event_killable(&throttle_wq, throttle_over, &due, "throttle_cfs_rq");
+        self->wakeup_tick = 0;
+        waited = 1;
     }
-    due = tick_count() + tick_div64(end - now, TICK_NS, NULL) + 1u;
-    self->wakeup_tick = due;
-    (void)wq_wait_event_killable(&throttle_wq, throttle_over, &due, "throttle_cfs_rq");
-    self->wakeup_tick = 0;
-    return 1;
 }
 
 /** cpu.weight. */
