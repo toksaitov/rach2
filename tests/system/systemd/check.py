@@ -63,6 +63,7 @@ class Machine:
         self.seen = 0
         self.heard = 0.0
         self.qemu = None
+        self.reader = None
         self.script = os.path.join(work, "script")
         open(self.script, "wb").close()
         self.disk = os.path.join(work, "disk.qcow2")
@@ -84,7 +85,8 @@ class Machine:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             cwd=self.work)
         self.heard = time.monotonic()
-        threading.Thread(target=self.listen, args=(self.qemu,), daemon=True).start()
+        self.reader = threading.Thread(target=self.listen, args=(self.qemu,), daemon=True)
+        self.reader.start()
 
     def stuck(self):
         """Whether the console has been silent for longer than a live machine is."""
@@ -155,11 +157,15 @@ class Machine:
             raise Failed("; ".join(bad) or "the script stopped, status %d" % status)
 
     def ended(self):
-        """Wait until the machine has switched itself off."""
+        """Wait until the machine has switched itself off and what it printed
+        has been read to its end."""
         while self.qemu.poll() is None:
             if self.stuck():
                 raise Failed("%d s of silence before the power went off" % self.silence)
             time.sleep(0.05)
+        self.reader.join(self.silence)
+        if self.reader.is_alive():
+            raise Failed("the console did not end %d s after the power went off" % self.silence)
 
     def cut(self):
         """Take the power away."""
