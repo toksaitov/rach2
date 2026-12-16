@@ -13267,6 +13267,33 @@ static void fstat_synth(fd_entry_t *entry, struct kstat *kst)
     }
 }
 
+/** The name under /dev of the device `entry` is open on, the console's
+ * two, /dev/console and /dev/tty, among them; NULL for one on no device. */
+static const char *fd_dev_name(fd_entry_t *entry)
+{
+    if (entry->type == FD_TYPE_CONSOLE) {
+        return !entry->ofd || entry->ofd->tty_console ? "console" : "tty";
+    }
+    return entry->type == FD_TYPE_DEVICE ? devfs_fd_name(entry) : NULL;
+}
+
+/** Fill `kst`, zeroed with the boot times, for the console's descriptor
+ * `entry`: what a stat of its node under /dev gives. */
+static void fstat_console(fd_entry_t *entry, struct kstat *kst)
+{
+    const char *name = fd_dev_name(entry);
+    uint32_t mode = 020666, rdev = 0, ino = 0; /* S_IFCHR | 0666 */
+
+    (void)devfs_stat(name, &mode, &rdev, &ino);
+    (void)devfs_owner(name, &kst->st_uid, &kst->st_gid);
+    kst->st_mode = mode;
+    kst->st_nlink = 1;
+    kst->st_blksize = 4096;
+    kst->st_dev = DEVFS_FSID;
+    kst->st_rdev = rdev;
+    kst->st_ino = ino;
+}
+
 /**
  * Fill `kst` with the attributes of what the descriptor `entry` is open on,
  * for fstat64, for fstatat64 and statx with AT_EMPTY_PATH, and for a
@@ -13394,14 +13421,7 @@ static int32_t fstat_fill_attrs(fd_entry_t *entry, struct kstat *kst)
             kst->st_mode = 0100644; /* S_IFREG | 0644 */
         }
     } else if (entry->type == FD_TYPE_CONSOLE) {
-        uint32_t cmode = 0, crdev = 0, cino = 0;
-        (void)devfs_stat("console", &cmode, &crdev, &cino);
-        kst->st_mode = 020666; /* S_IFCHR | 0666 */
-        kst->st_nlink = 1;
-        kst->st_blksize = 4096;
-        kst->st_dev = DEVFS_FSID;
-        kst->st_rdev = crdev;
-        kst->st_ino = cino;
+        fstat_console(entry, kst);
     } else if (entry->type == FD_TYPE_SYNTH_DIR || entry->type == FD_TYPE_SYNTH_PATH) {
         fstat_synth(entry, kst);
     } else if (entry->type == FD_TYPE_PTS) {
@@ -15786,8 +15806,9 @@ long sys_fchmodat2(isr_params_t *params)
  * fchmod of the descriptor `entry` when it is on no file of a file system:
  * a pty slave stores the bits on the pty under the owner-or-root rule
  * (-EBADF when the pty is gone), a directory made under /dev on the entry
- * (`chmod_made`), and any other has fixed metadata, which root's request
- * leaves as it is and anyone else's is -EPERM.
+ * (`chmod_made`), a device on its node (`chmod_dev`), and any other has
+ * fixed metadata, which root's request leaves as it is and anyone else's is
+ * -EPERM.
  */
 static int32_t fchmod_synth(fd_entry_t *entry, uint32_t mode)
 {
@@ -15797,8 +15818,8 @@ static int32_t fchmod_synth(fd_entry_t *entry, uint32_t mode)
     if (synth_fd_made(entry)) {
         return chmod_made(synth_fd_made(entry), mode);
     }
-    if (entry->type == FD_TYPE_DEVICE && devfs_fd_name(entry)) {
-        return chmod_dev(devfs_fd_name(entry), mode);
+    if (fd_dev_name(entry)) {
+        return chmod_dev(fd_dev_name(entry), mode);
     }
     if (entry->type == FD_TYPE_PTS) {
         struct pts_node *pt = pts_node_at(pty_slave_index(entry));
@@ -16090,9 +16111,10 @@ long sys_fchown(isr_params_t *params)
 /**
  * chown_fd of a descriptor on no file of a file system: a /dev or /proc
  * node opened with O_PATH by `chown_synth`, a /proc/PID/fd/N link so opened
- * by `chown_proc_link`, a directory made under /dev by `chown_made`, a pty
- * slave on the pty (`chown_pty`), -EBADF when the pty is gone, and every
- * other kind with the fixed owner its fstat gives (`chown_fixed`).
+ * by `chown_proc_link`, a directory made under /dev by `chown_made`, a
+ * device by `chown_dev`, a pty slave on the pty (`chown_pty`), -EBADF when
+ * the pty is gone, and every other kind with the fixed owner its fstat gives
+ * (`chown_fixed`).
  */
 static int32_t chown_fd_synth(fd_entry_t *entry, uint32_t uid, uint32_t gid)
 {
@@ -16113,8 +16135,8 @@ static int32_t chown_fd_synth(fd_entry_t *entry, uint32_t uid, uint32_t gid)
     if (synth_fd_made(entry)) {
         return chown_made(synth_fd_made(entry), uid, gid);
     }
-    if (entry->type == FD_TYPE_DEVICE && devfs_fd_name(entry)) {
-        return chown_dev(devfs_fd_name(entry), uid, gid);
+    if (fd_dev_name(entry)) {
+        return chown_dev(fd_dev_name(entry), uid, gid);
     }
     if (entry->type == FD_TYPE_PTS) {
         struct pts_node *pt = pts_node_at(pty_slave_index(entry));
