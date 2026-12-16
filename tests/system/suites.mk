@@ -1972,11 +1972,12 @@ $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
 # what the disk had not flushed: a load of many directories with a small file
 # each, made and removed, some synced, and the same with temporary files made
 # and removed in turn beside it, then both with hundreds of new names still in
-# the cache when the removals begin, on a volume whose writes and flushes QEMU
-# logs, cut before and after its flushes with the writes after the last flush
-# kept in part, and each cut judged by e2fsck -fn and the bytes of the synced
-# files; and the next mount and a fill of a volume one such cut left, which the
-# kernel's check must repair. They are the cases of
+# the cache when the removals begin, and synced files moved by rename and by
+# link into directories made a moment before, on a volume whose writes and
+# flushes QEMU logs, cut before and after its flushes with the writes after
+# the last flush kept in part, and each cut judged by e2fsck -fn and the bytes
+# of the synced files; and the next mount and a fill of a volume one such cut
+# left, which the kernel's check must repair. They are the cases of
 # tests/cases/host.ext2cut.json, each a case of tests/system/ext2cut/check.py,
 # whose guest boots the RAM root made below.
 SOLE_INITS = cgroup2 cgroup2-limits containers devbpf ext2cut fuse fuse-cache fuse-io fuse-uring \

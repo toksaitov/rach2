@@ -178,6 +178,71 @@ static void tree(long r, long n, long every, long per, int back)
     dprintf(1, "ext2cut: removed %ld\n", r);
 }
 
+/** Make the directory `dir` and, with `deep`, one in it and one in that,
+ * whose path replaces `dir`'s. */
+static void make_new(char *dir, size_t size, int deep)
+{
+    size_t n;
+
+    require(mkdir(dir, 0755) == 0, dir);
+    for (n = 0; deep && n < 2; n++) {
+        strncat(dir, n ? "/b" : "/a", size - strlen(dir) - 1);
+        require(mkdir(dir, 0755) == 0, dir);
+    }
+}
+
+/**
+ * Move `n` things made and synced in the directory old into directories
+ * made a moment before, with no sync from the first move to the last. Thing
+ * `i` goes by way `i % 6`: a file renamed into a new directory (0) or into
+ * the last of three nested ones (1); given a second name there by `link`,
+ * its first removed (2, 3); given one in a nested directory, and another
+ * file renamed over its first (4); and a directory with a file in it
+ * renamed into a nested one (5). The console names each before its move,
+ * which waits for the host's answer: from then on the file may be under
+ * either name, and must be under one of them.
+ */
+static void moves(long n)
+{
+    char from[64], to[96], other[64], file[96];
+    long i;
+    int way;
+
+    require(mkdir(VOLUME "/old", 0755) == 0 && mkdir(VOLUME "/new", 0755) == 0, "mkdir");
+    for (i = 0; i < n; i++) {
+        snprintf(from, sizeof(from), VOLUME "/old/%ld", i);
+        snprintf(file, sizeof(file), "%s%s", from, i % 6 == 5 ? "/f" : "");
+        if (i % 6 == 5)
+            require(mkdir(from, 0755) == 0, from);
+        put(file, 'm', 0, i, 0);
+    }
+    sync();
+    for (i = 0; i < n; i++)
+        dprintf(1, "ext2cut: synced m 0 %ld\n", i);
+    for (i = 0; i < n; i++) {
+        way = (int)(i % 6);
+        snprintf(from, sizeof(from), VOLUME "/old/%ld", i);
+        snprintf(to, sizeof(to), VOLUME "/new/%ld", i);
+        dprintf(1, "ext2cut: move m 0 %ld\n", i);
+        host_answer();
+        make_new(to, sizeof(to), way != 0 && way != 2);
+        strncat(to, way == 5 ? "/d" : "/f", sizeof(to) - strlen(to) - 1);
+        if (way < 2 || way == 5) {
+            require(rename(from, to) == 0, to);
+            continue;
+        }
+        require(link(from, to) == 0, to);
+        if (way == 4) {
+            snprintf(other, sizeof(other), VOLUME "/old/x.%ld", i);
+            put(other, 'x', 0, i, 0);
+            require(rename(other, from) == 0, from);
+        } else {
+            require(unlink(from) == 0, from);
+        }
+    }
+    dprintf(1, "ext2cut: moved\n");
+}
+
 /** Whether the volume is mounted read-only, by /proc/mounts. */
 static int read_only(void)
 {
@@ -270,17 +335,18 @@ static void check_mount(void)
 
 /**
  * Mount the volume, the whole of the first disk, run the load that the
- * kernel's arguments name, `cut.n=` directories a round for `cut.rounds=`
- * rounds, with `cut.every=` between synced files, `cut.group=` directories
- * to the directory above, removed from the last back when `cut.back` is
- * given, and the temporary files beside them when `cut.mix` is, then
- * unmount the volume and power off; or, with `cut.check`, mount the volume
- * as it is and no more (`check_mount`). The console does not echo the
- * host's answers, which would split its lines.
+ * kernel's arguments name, then unmount the volume and power off: `moves`
+ * of `cut.moves=` things when that is given, and otherwise `cut.n=`
+ * directories a round for `cut.rounds=` rounds, with `cut.every=` between
+ * synced files, `cut.group=` directories to the directory above, removed
+ * from the last back when `cut.back` is given, and the temporary files
+ * beside them when `cut.mix` is; or, with `cut.check`, mount the volume as
+ * it is and no more (`check_mount`). The console does not echo the host's
+ * answers, which would split its lines.
  */
 int main(void)
 {
-    long n, rounds, every, per, r;
+    long n, rounds, every, per, moved, r;
     pid_t mix = -1;
     struct termios tty;
     int fd;
@@ -297,6 +363,7 @@ int main(void)
     rounds = opt("cut.rounds=", 2);
     every = opt("cut.every=", 50);
     per = opt("cut.group=", GROUP);
+    moved = opt("cut.moves=", 0);
     require(n > 0 && rounds > 0 && every > 1 && per > 0, "the load's arguments");
     if (tcgetattr(0, &tty) == 0) {
         tty.c_lflag &= ~(tcflag_t)ECHO;
@@ -313,7 +380,9 @@ int main(void)
         if (mix == 0)
             temporary();
     }
-    for (r = 0; r < rounds; r++)
+    if (moved > 0)
+        moves(moved);
+    for (r = 0; moved == 0 && r < rounds; r++)
         tree(r, n, every, per, strstr(cmdline, "cut.back") != NULL);
     if (mix > 0)
         require(kill(mix, SIGKILL) == 0 && waitpid(mix, NULL, 0) == mix, "end the loop");

@@ -10,11 +10,13 @@ syncs some and says so on the console, and in the case `mix` runs a loop of
 temporary files beside them. In the cases `names` and `names-mix` hundreds of
 new names still wait in the cache when the removals begin, from the last name
 back, and a short queue keeps the disk's requests small, so that a removal's
-write has a long way of blocks before it. Each time the guest names a synced file, and
-before it removes one, which waits for the host's answer, this script notes
-how far the log had come, so that replay.py knows when each file must be on
-the disk. The guest unmounts the volume and powers off; e2fsck -fn must then
-find the volume clean, and replay.py judges the cuts.
+write has a long way of blocks before it. The case `moves` moves synced files
+and directories into directories made a moment before, by rename and by link,
+with no sync between. Each time the guest names a synced file, and before it
+removes or moves one, which waits for the host's answer, this script notes how
+far the log had come, so that replay.py knows when each file must be on the
+disk, and where. The guest unmounts the volume and powers off; e2fsck -fn must
+then find the volume clean, and replay.py judges the cuts.
 
 The case `mount` boots instead a volume one such cut left, kept beside this
 script, and mounts it writable, as the installed system mounts its volumes at
@@ -83,6 +85,7 @@ CASES = {
     "names": ("cut.n=1000 cut.rounds=2 cut.every=1002 cut.group=500 cut.back", 1024, 2, 4),
     "names-mix": ("cut.n=1000 cut.rounds=2 cut.every=1002 cut.group=500 cut.back cut.mix",
                   1024, 2, 4),
+    "moves": ("cut.moves=180", 256, 2, 0),
 }
 
 # Each case of a volume a cut left: its image beside this script, compressed
@@ -160,11 +163,11 @@ def boot(work, kernel, case, patient, logged=True):
                     continue
                 said.append(line)
                 word = line.split()
-                if word[1] in ("synced", "remove"):
+                if word[1] in ("synced", "remove", "move"):
                     size = os.stat(log).st_size
                     notes.write("%s %s %s %s %d\n" % (word[1], word[2], word[3], word[4], size))
                     notes.flush()
-                    if word[1] == "remove":
+                    if word[1] != "synced":
                         qemu.stdin.write(b"g\n")
                         qemu.stdin.flush()
     finally:

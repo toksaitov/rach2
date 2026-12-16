@@ -5,8 +5,8 @@ A run directory, which check.py makes, holds base.img, the volume as it was
 before the run; disk.img, the volume after it; log, every write and flush the
 guest sent the disk, in the format of Linux's dm-log-writes as QEMU's
 blklogwrites driver writes it; load, the load's arguments; and notes, the
-lines in which the guest said a file was synced or about to be removed, each
-with the size the log had when the host read the line.
+lines in which the guest said a file was synced or about to be removed or
+moved, each with the size the log had when the host read the line.
 
 A cut at entry C of the log keeps every write before the last flush F before
 C, and of the writes between F and C each with a chance drawn for the cut, as
@@ -22,7 +22,9 @@ named reads back its own bytes or is empty; and every file synced before the
 cut is there with its bytes. A file is synced before the cut when the entry
 that held its flush is before C, which the size of the log at its note
 bounds, and its removal had not begun, which the size at the note before the
-removal bounds, since the guest waits for the host's answer there.
+removal bounds, since the guest waits for the host's answer there. A synced
+file that moves must be there under its old name until its move begins, and
+under its old name or its new one from then on.
 
 The replay is checked first: with every write kept, the volume must equal
 disk.img. The first failed cut is then made smaller, its kept writes one at a
@@ -70,6 +72,22 @@ def pattern(kind, r, i):
     """The bytes of the load's file of `kind`, round `r` and number `i`."""
     line = ("%s %d %d\n" % (kind, r, i)).encode()
     return (line * (FILE_BYTES // len(line) + 1))[:FILE_BYTES]
+
+
+# The directories `moves` of load.c moves: thing i, when i % 6 is 5.
+MOVED_DIR = r"/old/\d+|/new/\d+/a/b/d"
+
+
+def moved_from(i):
+    """The path of the synced file of thing `i` of the load's `moves` before
+    its move."""
+    return "/old/%d%s" % (i, "/f" if i % 6 == 5 else "")
+
+
+def moved_to(i):
+    """Its path after the move."""
+    way = i % 6
+    return "/new/%d%s%s" % (i, "" if way in (0, 2) else "/a/b", "/d/f" if way == 5 else "/f")
 
 
 class Entry:
@@ -239,21 +257,31 @@ class Reader:
         return out
 
     def expect(self, path):
-        """The bytes the load writes to the file at `path`, or None when the
-        load makes no file there; for a file of the fill, the most it
-        writes, of which the file holds the first."""
+        """The contents the load gives the file at `path`, those of the file
+        it names synced first, or None when the load makes no file there; for
+        a file of the fill, the most it writes, of which the file holds the
+        first."""
         m = re.fullmatch(r"/t(\d+)/(\d+)/(\d+)/f", path)
         if m and int(m.group(3)) // self.group == int(m.group(2)):
-            return pattern("t", int(m.group(1)), int(m.group(3)))
+            return (pattern("t", int(m.group(1)), int(m.group(3))),)
         m = re.fullmatch(r"/keep/(\d+)\.(\d+)", path)
         if m:
-            return pattern("k", int(m.group(1)), int(m.group(2)))
+            return (pattern("k", int(m.group(1)), int(m.group(2))),)
         if path == "/mix/x.tmp":
-            return MIX_BYTES
+            return (MIX_BYTES,)
         m = FILL.fullmatch(path)
         if m:
             line = ("fill %s\n" % m.group(1)).encode()
-            return (line * (FILL_BYTES // len(line) + 1))[:FILL_BYTES]
+            return ((line * (FILL_BYTES // len(line) + 1))[:FILL_BYTES],)
+        m = re.match(r"/(?:old|new)/(x\.)?(\d+)", path)
+        if m:
+            i = int(m.group(2))
+            if path == "/old/x.%d" % i and i % 6 == 4:
+                return (pattern("x", 0, i),)
+            if path == moved_from(i):
+                return (pattern("m", 0, i),) + ((pattern("x", 0, i),) if i % 6 == 4 else ())
+            if path == moved_to(i):
+                return (pattern("m", 0, i),)
         return None
 
     def walk(self, ino=2, path=""):
@@ -273,10 +301,15 @@ class Reader:
                 # e2fsck says so in its own words.
                 continue
             if kind == 0x4000:
-                if not re.fullmatch(r"/lost\+found|/keep|/mix|/t\d+(/\d+(/\d+)?)?", p):
+                if not re.fullmatch(r"/lost\+found|/keep|/mix|/t\d+(/\d+(/\d+)?)?|/old|/new|"
+                                    r"/new/\d+(/a(/b)?)?|" + MOVED_DIR, p):
                     self.faults.append("%s is a directory the load makes nowhere" % p)
                     continue
                 if child in self.seen:
+                    if re.fullmatch(MOVED_DIR, p):
+                        # Both names stay until the old one goes, which
+                        # e2fsck reports.
+                        continue
                     self.faults.append("%s names directory %d, named before" % (p, child))
                     continue
                 self.seen.add(child)
@@ -288,11 +321,11 @@ class Reader:
                     continue
                 got = self.data(ptrs, size)
                 if FILL.fullmatch(p):
-                    want = want[:size]
-                if size != 0 and got != want:
+                    want = (want[0][:size],)
+                if size != 0 and got not in want:
                     self.faults.append("%s, inode %d, holds %d bytes that are not its own: %r"
                                        % (p, child, size, got[:24]))
-                found[p] = (child, size, got == want)
+                found[p] = (child, size, got == want[0])
             else:
                 self.faults.append("%s is inode %d of mode 0%o" % (p, child, mode))
         return found
@@ -324,7 +357,11 @@ def judge_fsck(output):
     inode, since the free of a directory and of its parent go back with no
     order between them; and e2fsck counts its `..` as a name of a live
     parent, whose count the rmdir lowered, so the parent's count may be below
-    e2fsck's by as many such directories."""
+    e2fsck's by as many such directories. A directory renamed into another may
+    have both names and a `..` naming the parent it left, as ext2.Readme.md
+    lets a stop leave: e2fsck then counts the second name of the directory,
+    and the `..` as a name of the parent it left, whose count the rename may
+    have lowered."""
     bad = []
     unconnected = {int(n) for n in
                    re.findall(r"^Unconnected directory inode (\d+) \(", output, re.M)}
@@ -333,6 +370,14 @@ def judge_fsck(output):
                                 r"<The NULL inode> \(0\)\.", output, re.M):
         if int(n) in unconnected:
             orphans[int(parent)] = orphans.get(int(parent), 0) + 1
+    for p, parent in re.findall(r"^'\.\.' in (.*) \(\d+\) is .* \((\d+)\), should be "
+                                r".* \(\d+\)\.", output, re.M):
+        if re.fullmatch(MOVED_DIR, p) and int(parent) != 0:
+            orphans[int(parent)] = orphans.get(int(parent), 0) + 1
+    for p, n in re.findall(r"^Entry '.*' in .* \(\d+\) is a link to directory (.*) "
+                           r"\((\d+)\)\.", output, re.M):
+        if re.fullmatch(MOVED_DIR, p):
+            orphans[int(n)] = orphans.get(int(n), 0) + 1
     for line in output.splitlines():
         line = line.rstrip()
         if line == "" or line.startswith(FIXED) or SUMMARY.match(line):
@@ -360,6 +405,14 @@ def judge_fsck(output):
                          r"<The NULL inode> \(0\)\.(\s*Fix\? no)?", line)
         if m and int(m.group(1)) in unconnected:
             continue
+        m = re.fullmatch(r"'\.\.' in (.*) \(\d+\) is .* \((\d+)\), should be .* \(\d+\)\."
+                         r"(\s*Fix\? no)?", line)
+        if m and re.fullmatch(MOVED_DIR, m.group(1)) and int(m.group(2)) != 0:
+            continue
+        m = re.fullmatch(r"Entry '.*' in .* \(\d+\) is a link to directory (.*) \(\d+\)\."
+                         r"(\s*Clear\? no)?", line)
+        if m and re.fullmatch(MOVED_DIR, m.group(1)):
+            continue
         m = re.fullmatch(r"(Block|Inode) bitmap differences: (.*)", line)
         if m and freed_only(m.group(2)):
             continue
@@ -385,20 +438,28 @@ class Run:
         self.synced = self.windows()
 
     def windows(self):
-        """Each synced file's path and the cuts C, from `need` to `until`,
-        at which it must be there with its bytes."""
+        """Each synced file's paths and the cuts C, from `need` to `until`,
+        at which it must be there under one of them with its bytes: until its
+        move begins its old path alone, and then that or the new one."""
         removed = {}
         for what, kind, r, i, size in self.notes:
-            if what == "remove":
+            if what != "synced":
                 removed[(kind, r, i)] = prefix(self.entries, size)
         out = []
         for what, kind, r, i, size in self.notes:
             if what != "synced":
                 continue
-            path = "/t%d/%d/%d/f" % (r, i // self.group, i) if kind == "t" else "/keep/%d.%d" % (r, i)
+            if kind == "m":
+                path = moved_from(i)
+            elif kind == "t":
+                path = "/t%d/%d/%d/f" % (r, i // self.group, i)
+            else:
+                path = "/keep/%d.%d" % (r, i)
             need = prefix(self.entries, size)
             until = removed.get((kind, r, i), len(self.entries))
-            out.append((path, need, until))
+            out.append(((path,), need, until))
+            if kind == "m" and (kind, r, i) in removed:
+                out.append(((path, moved_to(i)), until + 1, len(self.entries)))
         return out
 
     def cuts(self):
@@ -495,13 +556,15 @@ def judge_image(path, img, synced, cut):
         faults.append("the volume cannot be read: %s" % why)
         found = {}
     kept = 0
-    for name, need, until in synced:
+    for names, need, until in synced:
         if need <= cut <= until:
             kept += 1
-            if name not in found:
-                faults.append("%s, synced, is not there" % name)
-            elif not found[name][2]:
-                faults.append("%s, synced, holds %d bytes not its own" % (name, found[name][1]))
+            there = [name for name in names if name in found]
+            if not there:
+                faults.append("%s, synced, is not there" % " or ".join(names))
+            elif not any(found[name][2] for name in there):
+                faults.append("%s, synced, holds %d bytes not its own"
+                              % (there[0], found[there[0]][1]))
     return faults, kept
 
 
