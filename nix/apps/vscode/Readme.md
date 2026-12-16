@@ -8,8 +8,6 @@ Open Visual Studio Code from Development, or run `code [FILE | FOLDER]`. The bro
 
 For Russian menus, run `code --install-extension /etc/rach2/vscode-language-pack-ru.vsix`, select Russian with Configure Display Language and restart Code. Microsoft publishes no Kyrgyz language pack. [Russian Language Pack](https://marketplace.visualstudio.com/items?itemName=MS-CEINTL.vscode-language-pack-ru)
 
-The launcher drops capabilities inherited from the desktop session before starting Code. This allows the file chooser service to inspect the process's root directory and leaves Electron's sandbox in its default mode.
-
 ## Results
 
 On the Linux reference Code built the edited Git project with GNU make in the integrated terminal and printed 48. Source Control showed the changed line, and the edit survived reopening the folder. The Russian menus and file chooser drew, and the editor kept a saved font size across restart. Firefox's local `vscode:` link opened the requested file after Code's confirmation. The update check offered a download and the installed launcher still reported 1.150.0.

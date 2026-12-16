@@ -27,7 +27,7 @@ let
   '';
   qtLib = "${qt}/usr/lib/x86_64-linux-gnu";
   package = pkgs.runCommand "videolan-vlc-r113292-upstream" {
-    nativeBuildInputs = [ pkgs.dpkg pkgs.makeWrapper ];
+    nativeBuildInputs = [ pkgs.dpkg ];
     srcs = [
       (amd64 "libvlc-bin" "5f4ef1464cdfee500732ac2d0fe57cdcf3ccb6229c9baf53782d608237ca3321")
       (amd64 "libvlc5" "243a6f206d4abd6d29c5beece12be8675cc0d6962a6a1136e058aa635ff73379")
@@ -48,14 +48,12 @@ let
     ln -s usr/lib/x86_64-linux-gnu "$out/lib"
     ln -s usr/share "$out/share"
     test -x "$out/usr/bin/vlc"
-    makeWrapper ${pkgs.util-linux}/bin/setpriv "$out/bin/vlc" \
-      --add-flags "--ambient-caps=-all -- $out/usr/bin/vlc"
   '';
 in
 {
   rach2.apps.vlc = {
     inherit package;
-    program = "bin/vlc";
+    program = "usr/bin/vlc";
     arguments = [ "--no-embedded-video" "--vout=wl_shm,any" ];
     environment = {
       VLC_LIB_PATH = "${package}/lib/vlc";
