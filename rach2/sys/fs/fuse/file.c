@@ -44,7 +44,9 @@ struct fuse_dir {
  *
  * A regular file takes its I/O mode (`fuse_file_io_open`), as Linux's
  * `fuse_finish_open` does; an open that the mode refuses is -EIO, and its
- * handle is released without a wait.
+ * handle is released without a wait. With the writeback cache, a handle
+ * that may write joins the node's writers (`fuse_wb_open`), and a cut
+ * drops the node's dirty pages too.
  */
 int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
 {
@@ -71,6 +73,7 @@ int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
             kfree(f);
             return -EIO;
         }
+        fuse_wb_open(f);
         *handle = f;
         fuse_hold(mnt, n);
         return 0;
@@ -109,10 +112,14 @@ int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
         kfree(f);
         return -EIO;
     }
+    if (!dir) {
+        fuse_wb_open(f);
+    }
     f->cut = cut && !f->no_release;
     if (f->cut) {
         n->attr.size = 0;
         fuse_attr_changed(n);
+        fuse_cache_cut(n, 0);
     }
     if (!dir && (f->cut || !(f->daemon_flags & FUSE_OPEN_KEEP_CACHE))) {
         fuse_cache_drop(n, 0, 0);
@@ -137,8 +144,10 @@ static void release_done(void *node)
  * in the daemon's own thread: its munmap reaps the mappings other processes
  * left (`vm_file_reap`), and a wait there for its own answer would never
  * end. The node's hold goes when the request ends (`release_done`), or at
- * once when none is sent. The file's I/O mode goes first, and with it the
- * handle on a backing file.
+ * once when none is sent. With the writeback cache the node is written
+ * back first, as Linux's `fuse_release` writes the inode, for writes that
+ * raced with the close's flush. The file's I/O mode goes next, and with it
+ * the handle on a backing file.
  */
 void fuse_release(struct vfs_mount *mnt, void *handle)
 {
@@ -148,6 +157,7 @@ void fuse_release(struct vfs_mount *mnt, void *handle)
     struct fuse_release_in in;
     uint32_t op = n->type == FUSE_MODE_DIR ? FUSE_RELEASEDIR : FUSE_RELEASE;
 
+    fuse_wb_release(f);
     fuse_file_io_release(f);
     k_memset(&in, 0, sizeof(in));
     in.fh = f->fh;
@@ -223,6 +233,20 @@ static int direct(const struct fuse_file *f)
     return (f->flags & FUSE_O_DIRECT) || (f->daemon_flags & FUSE_OPEN_DIRECT);
 }
 
+/** Write back the dirty pages of the node of `f` before a direct read or
+ * write moves its bytes past them, as Linux writes a range back before
+ * direct I/O: 0, or -EINTR for a fatal signal; a failure of the write-back
+ * is recorded for fsync and close. */
+static int direct_settle(struct fuse_file *f)
+{
+    int rc = 0;
+
+    if (f->node->dirty_count) {
+        rc = fuse_writeback(f->node, f);
+    }
+    return rc == -EINTR ? rc : 0;
+}
+
 /** Read through the cache of pages, straight from the daemon for a file
  * that moves its bytes past it, or from the backing file of a passthrough
  * file, as Linux's `fuse_file_read_iter`: FOPEN_DIRECT_IO before
@@ -231,6 +255,7 @@ int32_t fuse_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count
 {
     struct fuse_file *f = handle;
     int user = user_span_ok((uintptr_t)buf, count);
+    int rc;
 
     (void)mnt;
     if (!count) {
@@ -240,19 +265,13 @@ int32_t fuse_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count
         return fuse_backing_read(f, buf, count, offset);
     }
     if (direct(f) || f->node->type != FUSE_MODE_REG) {
-        return fuse_direct_read(f, buf, count, offset, user);
+        rc = direct_settle(f);
+        return rc ? rc : fuse_direct_read(f, buf, count, offset, user);
     }
     return fuse_cache_read(f, buf, count, offset, user);
 }
 
-/**
- * Send one write with all payload bytes resident before queueing. What the
- * daemon took reaches the pages kept, or for a direct write drops theirs,
- * and the file's size grows to its end; the node counts a change, so that
- * attributes asked before it do not replace the size, as Linux's
- * `fuse_write_update_attr` does.
- */
-static int write_part(struct fuse_file *f, const void *buf, uint32_t size, uint64_t offset)
+int fuse_write_through(struct fuse_file *f, const void *buf, uint32_t size, uint64_t offset)
 {
     struct fuse_node *n = f->node;
     struct fuse_conn *fc = n->fs->conn;
@@ -301,24 +320,36 @@ static int write_part(struct fuse_file *f, const void *buf, uint32_t size, uint6
     return rc;
 }
 
+/** Write through the backing file of a passthrough file, into the pages of
+ * the writeback cache, or to the daemon in WRITEs of at most its max_write,
+ * as Linux's `fuse_file_write_iter` chooses. */
 int32_t fuse_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
                    uint64_t offset)
 {
     struct fuse_file *f = handle;
     uint32_t done = 0, limit = fuse_conn_max_write(f->node->fs->conn);
+    int rc;
 
     (void)mnt;
     if (f->backing && !(f->daemon_flags & FUSE_OPEN_DIRECT)) {
         return fuse_backing_write(f, buf, count, offset);
     }
+    if (fuse_wb_on(f->node)) {
+        if (!direct(f)) {
+            return fuse_wb_write(f, buf, count, offset);
+        }
+        rc = direct_settle(f);
+        if (rc != 0) {
+            return rc;
+        }
+    }
     while (done < count) {
         uint32_t size = count - done;
-        int rc;
 
         if (size > limit) {
             size = limit;
         }
-        rc = write_part(f, (const char *)buf + done, size, offset + done);
+        rc = fuse_write_through(f, (const char *)buf + done, size, offset + done);
         if (rc < 0) {
             return done ? (int32_t)done : rc;
         }
@@ -357,17 +388,37 @@ int fuse_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_
     return fuse_set_attrs(f->node, f, what, &st);
 }
 
+/** The close-time flush: with the writeback cache, the node's dirty pages
+ * and times written back and an error of any write-back since the last
+ * report answered, before FLUSH, which FOPEN_NOFLUSH then does not stop,
+ * as Linux's `fuse_flush`. */
 int fuse_flush(struct vfs_mount *mnt, void *handle, const void *owner)
 {
     struct fuse_file *f = handle;
+    struct fuse_node *n = f->node;
     struct fuse_args args = {0};
     uint64_t in[3] = {0, 0, 0};
     int rc;
 
     (void)mnt;
     (void)owner;
-    if (f->node->type == FUSE_MODE_DIR || (f->daemon_flags & FUSE_OPEN_NOFLUSH) ||
-        f->node->fs->no_flush) {
+    if (n->type == FUSE_MODE_DIR) {
+        return 0;
+    }
+    if (fuse_wb_on(n)) {
+        rc = fuse_writeback(n, f);
+        if (rc == -EINTR) {
+            return rc;
+        }
+        (void)fuse_wb_times(n, f);
+        rc = fuse_wb_report(n);
+        if (rc != 0) {
+            return rc;
+        }
+    } else if (f->daemon_flags & FUSE_OPEN_NOFLUSH) {
+        return 0;
+    }
+    if (n->fs->no_flush) {
         return 0;
     }
     in[0] = f->fh;
@@ -381,7 +432,12 @@ int fuse_flush(struct vfs_mount *mnt, void *handle, const void *owner)
     return rc;
 }
 
-/** Send FSYNC or FSYNCDIR, with the data-only bit for fdatasync. */
+/** Send FSYNC or FSYNCDIR, with the data-only bit for fdatasync; with the
+ * writeback cache, after the node's dirty pages and times have gone, as
+ * Linux's `fuse_fsync` writes them, a failure of that write-back being the
+ * answer. The report clears the error close would give, as Linux's
+ * `file_check_and_advance_wb_err` does; the VFS reports the file's error
+ * sequence to each description once. */
 static int sync_handle(struct fuse_file *f, uint32_t datasync)
 {
     struct fuse_args args = {0};
@@ -393,6 +449,16 @@ static int sync_handle(struct fuse_file *f, uint32_t datasync)
     int *none = dir ? &f->node->fs->no_fsyncdir : &f->node->fs->no_fsync;
     int rc;
 
+    if (!dir && fuse_wb_on(f->node)) {
+        rc = fuse_writeback(f->node, f);
+        f->node->wb_error = 0;
+        if (rc == 0) {
+            rc = fuse_wb_times(f->node, f);
+        }
+        if (rc != 0) {
+            return rc;
+        }
+    }
     if (*none) {
         return 0;
     }
@@ -469,6 +535,10 @@ int fuse_fallocate(struct vfs_mount *mnt, void *handle, uint32_t mode, uint64_t 
     if (n->fs->no_fallocate ||
         (mode & ~(FUSE_FALLOC_KEEP_SIZE | FUSE_FALLOC_PUNCH_HOLE | FUSE_FALLOC_ZERO_RANGE))) {
         return -EOPNOTSUPP;
+    }
+    rc = direct_settle(f);
+    if (rc != 0) {
+        return rc;
     }
     k_memset(&in, 0, sizeof(in));
     in.fh = f->fh;

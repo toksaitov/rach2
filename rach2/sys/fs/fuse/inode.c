@@ -93,7 +93,7 @@ void fuse_put(struct vfs_mount *mnt, void *node)
             n->next->link = n->link;
         }
         fuse_made_drop(n);
-        fuse_cache_drop(n, 0, 0);
+        fuse_cache_free(n);
         forget(n->fs, n->id, n->lookups);
         kfree(n);
         n = parent;
@@ -322,6 +322,13 @@ int fuse_attr_take(struct fuse_node *n, const struct fuse_attr *attr, uint64_t s
     if (rc != 0) {
         return rc;
     }
+    if (known && fuse_wb_on(n)) {
+        fresh.size = old.size;
+        fresh.mtime_sec = old.mtime_sec;
+        fresh.mtime_nsec = old.mtime_nsec;
+        fresh.ctime_sec = old.ctime_sec;
+        fresh.ctime_nsec = old.ctime_nsec;
+    }
     if (st) {
         *st = fresh;
     }
@@ -447,21 +454,55 @@ static void export_attr(struct fuse_setattr_in *in, const struct vfs_stat *st, i
     }
 }
 
-/** Set attributes with SETATTR, through the open handle `f` when it is not
+/** Take what a SETATTR of the fields `what` of `st` set on a file of the
+ * writeback cache, whose size and times the kernel keeps: its pages are cut
+ * at a new size, dirty ones too, and the times are those asked, as Linux's
+ * `fuse_do_setattr` takes them. */
+static void wb_set(struct fuse_node *n, int what, const struct vfs_stat *st)
+{
+    if (what & VFS_SET_SIZE) {
+        n->attr.size = st->size;
+        fuse_cache_cut(n, st->size);
+    }
+    if (what & VFS_SET_MTIME) {
+        n->attr.mtime_sec = st->mtime_sec;
+        n->attr.mtime_nsec = st->mtime_nsec;
+    }
+    if (what & VFS_SET_CTIME) {
+        n->attr.ctime_sec = st->ctime_sec;
+        n->attr.ctime_nsec = st->ctime_nsec;
+    }
+}
+
+/**
+ * Set attributes with SETATTR, through the open handle `f` when it is not
  * NULL, and take the reply's. A change of a regular file's size drops its
- * pages, as Linux's `fuse_do_setattr` does. */
+ * pages, as Linux's `fuse_do_setattr` does. With the writeback cache, a
+ * truncation holds the node's write-backs off until it ends, so that no
+ * WRITE of a page past the new end follows it, and any other change writes
+ * the dirty pages back first, so that their WRITEs do not undo it.
+ */
 int fuse_set_attrs(struct fuse_node *n, struct fuse_file *f, int what, const struct vfs_stat *st)
 {
     struct fuse_setattr_in in;
     struct vfs_stat after;
     uint64_t size = n->attr.size;
-    int rc = fuse_permission(n->fs);
+    int wb = fuse_wb_on(n), rc = fuse_permission(n->fs);
 
     if (rc != 0) {
         return rc;
     }
     if (what & VFS_SET_FLAGS) {
         return -EOPNOTSUPP;
+    }
+    if (wb && (what & VFS_SET_SIZE)) {
+        rc = fuse_wb_lock(n);
+    } else if (wb) {
+        rc = fuse_writeback(n, f);
+        rc = rc == -EINTR ? rc : 0;
+    }
+    if (rc != 0) {
+        return rc;
     }
     k_memset(&in, 0, sizeof(in));
     export_attr(&in, st, what, fuse_conn_userns(n->fs->conn));
@@ -471,10 +512,31 @@ int fuse_set_attrs(struct fuse_node *n, struct fuse_file *f, int what, const str
     }
     fuse_attr_changed(n);
     rc = attr_call(n, FUSE_SETATTR, &in, sizeof(in), &after, n->attr_version);
-    if (rc == 0 && n->type == FUSE_MODE_REG && after.size != size) {
+    if (rc == 0 && wb) {
+        wb_set(n, what, st);
+    } else if (rc == 0 && n->type == FUSE_MODE_REG && after.size != size) {
         fuse_cache_drop(n, 0, 0);
     }
+    if (wb && (what & VFS_SET_SIZE)) {
+        fuse_wb_unlock(n);
+    }
     return rc;
+}
+
+int fuse_times_send(struct fuse_node *n, struct fuse_file *f)
+{
+    struct fuse_setattr_in in;
+    struct vfs_stat after;
+    int what = VFS_SET_MTIME | (fuse_conn_minor(n->fs->conn) >= 23 ? VFS_SET_CTIME : 0);
+
+    k_memset(&in, 0, sizeof(in));
+    export_attr(&in, &n->attr, what, fuse_conn_userns(n->fs->conn));
+    if (f) {
+        in.valid |= FUSE_ATTR_FH;
+        in.fh = f->fh;
+    }
+    fuse_attr_changed(n);
+    return attr_call(n, FUSE_SETATTR, &in, sizeof(in), &after, n->attr_version);
 }
 
 int fuse_setattr(struct vfs_mount *mnt, void *node, int what, const struct vfs_stat *st)
