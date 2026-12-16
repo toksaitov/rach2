@@ -2,6 +2,7 @@
 
 #include "overlay.h"
 
+#include "../posixacl.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
@@ -388,6 +389,123 @@ struct ovl_create {
     const char *target;
 };
 
+#define OVL_SGID 02000u
+
+/** The default ACL of upper directory `dir` into `a`, empty for none or for
+ * a file system that keeps none. 0, or -errno. */
+static int default_acl(struct ovl_fs *fs, void *dir, struct posix_acl *a)
+{
+    struct vfs_xattr arg = {VFS_XATTR_GET, POSIX_ACL_DEFAULT_NAME, NULL, 0, 0};
+    int rc;
+
+    a->count = 0;
+    a->e = NULL;
+    rc = vfs_xattr(fs->work.mnt, dir, &arg);
+    if (rc == -ENODATA || rc == -EOPNOTSUPP || rc == 0) {
+        return 0;
+    }
+    if (rc < 0) {
+        return rc;
+    }
+    arg.size = (uint32_t)rc;
+    arg.value = kmalloc(arg.size);
+    if (!arg.value) {
+        return -ENOMEM;
+    }
+    rc = vfs_xattr(fs->work.mnt, dir, &arg);
+    if (rc >= 0) {
+        rc = posix_acl_from_xattr(arg.value, (uint32_t)rc, a);
+    }
+    kfree(arg.value);
+    return rc;
+}
+
+/** Set the ACL `a` under the attribute `name` of the staged `node`, whose
+ * lock the caller holds; nothing for an empty one. 0, or -errno. */
+static int stage_acl(struct ovl_fs *fs, void *node, const char *name, const struct posix_acl *a)
+{
+    struct vfs_xattr arg = {VFS_XATTR_SET, NULL, NULL, 0, 0};
+    int rc;
+
+    if (!a->count) {
+        return 0;
+    }
+    arg.name = name;
+    arg.size = (uint32_t)posix_acl_to_xattr(a, NULL, 0);
+    arg.value = kmalloc(arg.size);
+    if (!arg.value) {
+        return -ENOMEM;
+    }
+    rc = posix_acl_to_xattr(a, arg.value, arg.size);
+    if (rc >= 0) {
+        rc = vfs_xattr(fs->work.mnt, node, &arg);
+    }
+    kfree(arg.value);
+    return rc < 0 ? rc : 0;
+}
+
+/**
+ * Give `stage`, made in the work directory with `mode`, which no umask has
+ * touched, for a name in upper directory `dir`, what a creation in `dir`
+ * itself gives a new inode: the ACLs `dir`'s default ACL gives, with the mode
+ * they fit (`posix_acl_inherit`), as Linux's `ovl_create_over_whiteout` sets
+ * them on its temporary file, and the group of a setgid `dir`, which passes
+ * the bit on to a directory, as `inode_init_owner` gives them. A symbolic
+ * link takes the group alone. Without a default ACL on `dir` the stage keeps
+ * the mode and ACLs the work directory gave it. 0, or -errno.
+ */
+static int stage_inherit(struct ovl_fs *fs, void *dir, void *stage, uint32_t mode)
+{
+    struct vfs_ref ref;
+    struct vfs_stat parent, st;
+    struct posix_acl_new acls;
+    uint32_t type = mode & OVL_TYPE;
+    int what = 0, rc;
+
+    ref.mnt = fs->work.mnt;
+    ref.node = stage;
+    rc = vfs_getattr(ref.mnt, dir, &parent);
+    if (!rc) {
+        rc = vfs_getattr(ref.mnt, stage, &st);
+    }
+    acls.access.count = 0;
+    acls.access.e = NULL;
+    if (!rc && type != OVL_LINK) {
+        rc = default_acl(fs, dir, &acls.dflt);
+    } else {
+        acls.dflt.count = 0;
+        acls.dflt.e = NULL;
+    }
+    vfs_node_lock(&ref);
+    if (!rc && acls.dflt.count) {
+        uint32_t m = mode;
+
+        rc = posix_acl_inherit(&acls, &m);
+        if (!rc) {
+            rc = stage_acl(fs, stage, POSIX_ACL_ACCESS_NAME, &acls.access);
+        }
+        if (!rc) {
+            rc = stage_acl(fs, stage, POSIX_ACL_DEFAULT_NAME, &acls.dflt);
+        }
+        st.mode = (st.mode & ~07777u) | (m & 07777u);
+        what |= VFS_SET_MODE;
+    }
+    if (!rc && (parent.mode & OVL_SGID)) {
+        st.gid = parent.gid;
+        what |= VFS_SET_GID;
+        if (type == OVL_DIR) {
+            st.mode |= OVL_SGID;
+            what |= VFS_SET_MODE;
+        }
+    }
+    if (!rc && what) {
+        rc = vfs_setattr(ref.mnt, stage, what, &st);
+    }
+    vfs_node_unlock(&ref);
+    posix_acl_new_free(&acls);
+    return rc;
+}
+
 /** Create an entry, preserving a lower name's suppression on failure. */
 static int make_entry(struct vfs_mount *mnt, void *parent, const struct ovl_create *make,
                       void **result)
@@ -432,8 +550,11 @@ static int make_entry(struct vfs_mount *mnt, void *parent, const struct ovl_crea
     }
     if (rc == 1) {
         rc = ovl_stage(fs, temp, mode, make->rdev, make->target, &stage);
-        if (!rc && (mode & OVL_TYPE) == OVL_DIR) {
-            rc = set_opaque(fs, stage);
+        if (!rc) {
+            rc = stage_inherit(fs, upper.node, stage, mode);
+            if (!rc && (mode & OVL_TYPE) == OVL_DIR) {
+                rc = set_opaque(fs, stage);
+            }
             if (rc) {
                 ovl_unstage(fs, temp, mode, stage);
             }
