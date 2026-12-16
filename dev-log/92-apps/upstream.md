@@ -35,6 +35,28 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Status: unreported.
 * Next: check FreeRDP's current master, and whether the change that a skipped frame held reaches the next one.
 
+## FreeRDP's server asks a client without Soft-Sync for a UDP tunnel that it does not serve
+
+* Project: FreeRDP 3.34.2, as in the first entry.
+* Fails: a server set to offer a tunnel sends the multitransport request also to a client that has UDP but not Soft-Sync, and has made no tunnel for it. `multitransport_server_request_mode()` returns `MT_REQUEST_WAIT` there (`libfreerdp/core/multitransport_server.c:333`), under a comment that no tunnel is offered. The client sends its first datagrams to a port where nothing answers for it, and the connection sequence stands until the client gives up.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 92-37), by reading, while writing the server's UDP transport.
+* Reproduction: connect a client that announces `TRANSPORT_TYPE_UDP_FECR` and not `SOFTSYNC_TCP_TO_UDP` to a server with `FreeRDP_SupportMultitransport` on. FreeRDP's own client announces both.
+* Evidence: the lines above. The case `udp_declined` of `tests/system/rdp/tcp/cases.sh` checks that Rach2's server does not ask.
+* Rach2: `vendor/freerdp/udp-offer.patch` returns `MT_REQUEST_NONE` when the program has an `Offer` callback.
+* Status: unreported.
+* Next: check FreeRDP's current master, then send the one-line change for the library's own listener too.
+
+## FreeRDP's client deletes a shared directory with what came into it meanwhile
+
+* Project: FreeRDP 3.34.2, as in the first entry.
+* Fails: a server that removes an empty directory of a shared drive can remove files with it. `drive_file_set_disposition_information()` looks whether the directory is empty when it is marked (`channels/drive/client/drive_file.c:789`), and `drive_file_free()` removes it at the close with `winpr_RemoveDirectory_RecursiveW()` (`:375`), so that a file made between the two is lost. With `FILE_DELETE_ON_CLOSE` (`:368`) nothing looks at all, and a directory that is full goes whole.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 92-37), by reading, while writing the drives of the RDP server.
+* Reproduction: missing. A server that opens a full directory of the drive with `FILE_DELETE_ON_CLOSE` and closes it shows the second case.
+* Evidence: the lines above.
+* Rach2: `rdp-files` removes a directory only when a list made for that shows it empty, and by the disposition, never by `FILE_DELETE_ON_CLOSE`. The window between the client's look and the close stays.
+* Status: unreported.
+* Next: check FreeRDP's current master, then send the change to `RemoveDirectoryW()`, which refuses a directory that is not empty.
+
 ## Claude Desktop stays blank after the keyring prompt of its first start
 
 * Project: Claude Desktop 19.28495.1 for Debian amd64, `claude-desktop_19.28495.1_amd64.deb`, SHA-256 `ee0369ee509df6869a6181ea3cf25d0815a8fb802899ab5951b262e468f5b011`, with nixpkgs' gnome-keyring 50.0 and the prompter of gcr 3.41.2.
