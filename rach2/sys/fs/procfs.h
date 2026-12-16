@@ -220,6 +220,12 @@ uint32_t procfs_ns_ino(int pid, int kind);
  * link's text, and for an open for writing. */
 int procfs_open_ns(int pid, int kind, int flags);
 
+struct ns_common;
+/** Process `pid`'s namespace of `kind` in `*out`, with a reference the
+ * caller drops with `ns_put`, as following /proc/<pid>/ns/<kind> reaches
+ * it: 0, or -ENOENT or -EACCES as for the link's text, with `*out` NULL. */
+int procfs_ns_hold(int pid, int kind, struct ns_common **out);
+
 /**
  * The file /proc/<pid>/exe reaches, which the resolver goes on from: the
  * mount and the node of the program's file the process's address space keeps
