@@ -3262,7 +3262,7 @@ static int32_t filter_get(const struct socket *sock, uintptr_t optval_ptr, uintp
 static int32_t sock_timeo_set(struct socket *sock, int optname, uintptr_t optval_ptr, int optlen)
 {
     int64_t tv[2];
-    uint64_t ticks;
+    uint64_t ticks = 0;
     int32_t r = sock_timeo_get(optname, optval_ptr, (uint32_t)optlen, tv);
 
     if (r == 0) {
@@ -4224,6 +4224,7 @@ static int32_t put_rx_control4(const struct socket *sock, const struct net_rxinf
         uint8_t pi[IN_PKTINFO_LEN];
         uint32_t spec = pktinfo_spec_dst(info->dst.v4, info->ifindex);
 
+        k_memset(pi, 0, sizeof(pi));
         SC_WLE32(pi, info->ifindex);
         SC_WBE32(pi + 4, spec);
         SC_WBE32(pi + 8, info->dst.v4);

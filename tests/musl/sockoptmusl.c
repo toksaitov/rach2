@@ -818,6 +818,7 @@ static void req_start(struct req *r, int type, int flags, const void *fixed, uns
     r->type = (unsigned short)type;
     r->flags = (unsigned short)(NLM_F_REQUEST | NLM_F_ACK | flags);
     r->seq = nl_seq++;
+    r->pid = 0; /* the kernel's port */
     memcpy(r->body, fixed, len);
 }
 
