@@ -1200,6 +1200,15 @@ int vfs_open_cut(const struct vfs_mount *mnt, void *opened)
     return 0;
 }
 
+/** This type has no flush, so a close sends nothing before the release. */
+int vfs_flush(struct vfs_mount *mnt, void *handle, const void *owner)
+{
+    (void)mnt;
+    (void)handle;
+    (void)owner;
+    return 0;
+}
+
 /** Return an open identity distinct from the node. */
 int vfs_open_node(struct vfs_mount *mnt, void *at, int flags, void **out)
 {
