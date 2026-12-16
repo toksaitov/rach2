@@ -24,8 +24,11 @@ console()
 {
     test "$(cat /proc/1/comm)" = systemd
     systemctl is-system-running --wait
-    systemctl is-active console-getty sshd systemd-udevd systemd-logind
-    local unit=rach2-visit-restart first
+    local unit first
+    for unit in console-getty sshd systemd-udevd systemd-logind; do
+        systemctl is-active "$unit"
+    done
+    unit=rach2-visit-restart
     systemd-run --unit="$unit" --property=Type=oneshot --remain-after-exit \
         /run/current-system/sw/bin/echo RACH2-VISIT-START
     first=$(systemctl show "$unit" -P InvocationID)
