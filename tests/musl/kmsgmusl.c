@@ -14,8 +14,9 @@
  * \xNN. `write-default`: without a priority it has that of a user's warning.
  * `writev`: a vector is one record. `write-long`: 1025 bytes are EINVAL.
  * `poll`: poll waits at the end and a record written by a child ends the
- * wait. `permission`: without CAP_SYSLOG an open to read is EPERM, for user
- * 1000, or its NEW when a native run gives `ids=OLD:NEW,...`
+ * wait, while the child's pipe, whose hangup would end it too, stays open.
+ * `permission`: without CAP_SYSLOG an open to read is EPERM, for user 1000,
+ * or its NEW when a native run gives `ids=OLD:NEW,...`
  * (tests/native/Readme.md).
  *
  * It prints "KMSGMUSL OK" and exits 0, or prints "KMSGMUSL FAIL (check)"
@@ -108,36 +109,53 @@ static int wake_poll(pid_t parent, const char *marker)
     return out < 0 || write(out, marker, len) != (ssize_t)len;
 }
 
-/** Whether poll sleeps at the end of `fd` and the first record after
- * waking is the child's marker. The child's pipe closes if it cannot write. */
+/** Whether poll sleeps at the end of `fd`, wakes for the log alone and the
+ * first record after waking is the child's marker. The child holds its end
+ * of `done` open until the parent has looked, so that the pipe's hangup
+ * cannot end the poll in place of the log's wakeup; it closes the pipe at
+ * once if it cannot write. */
 static int poll_wakes(int fd)
 {
     struct pollfd p[2];
     struct record r;
-    char marker[64];
-    int done[2], held, st;
+    char marker[64], c;
+    int done[2], ack[2], held, st;
     pid_t parent = getpid(), pid, ended;
 
     snprintf(marker, sizeof(marker), "kmsgmusl: woken by child of %d", (int)parent);
     if (lseek(fd, 0, SEEK_END) != 0 || pipe(done) != 0) {
         return 0;
     }
+    if (pipe(ack) != 0) {
+        close(done[0]);
+        close(done[1]);
+        return 0;
+    }
     pid = fork();
     if (pid == 0) {
         close(done[0]);
-        _exit(wake_poll(parent, marker));
+        close(ack[1]);
+        if (wake_poll(parent, marker)) {
+            _exit(1);
+        }
+        while (read(ack[0], &c, 1) < 0 && errno == EINTR) {
+        }
+        _exit(0);
     }
     close(done[1]);
+    close(ack[0]);
     if (pid < 0) {
         close(done[0]);
+        close(ack[1]);
         return 0;
     }
     p[0].fd = fd;
     p[0].events = POLLIN;
     p[1].fd = done[0];
     p[1].events = 0;
-    held = poll(p, 2, -1) > 0 && p[0].revents == POLLIN && next(fd, &r) == 0 &&
+    held = poll(p, 2, -1) > 0 && p[0].revents == POLLIN && p[1].revents == 0 && next(fd, &r) == 0 &&
            strcmp(r.text, marker) == 0;
+    close(ack[1]);
     close(done[0]);
     if (!held) {
         kill(pid, SIGKILL);
