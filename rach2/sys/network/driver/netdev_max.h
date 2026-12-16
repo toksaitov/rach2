@@ -7,7 +7,8 @@
 
 /* How many cards the probe brings up. Each card that comes up is an
  * interface, named `eth0` upward in the order the probe finds them and
- * numbered from 1, since Linux reserves index 0 for "any". */
+ * numbered from 2, since `lo` has index 1 and 0 stands for "any", as on
+ * Linux. */
 #define NETDEV_CARDS 4
 
 /* How many interfaces the kernel keeps at once, `lo` aside: the cards and
