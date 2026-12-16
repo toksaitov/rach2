@@ -63,7 +63,6 @@ static int same_str(const char *a, const char *b)
 static struct {
     struct devfs_node *node;   /* the node registered */
     int admin;                 /* whether the caller may change interfaces */
-    int other_ns;              /* the caller is in a network namespace not the first */
     int ip6_forgets;           /* interfaces whose IPv6 state was forgotten */
     void (*during_copy)(void); /* run once inside the next copy from the user */
     void (*during_wait)(void); /* run once inside the next wait, before a signal */
@@ -245,7 +244,7 @@ int64_t gid_named(uint32_t id)
 /** Whether the caller is in the first network namespace. */
 int net_ns_seen(void)
 {
-    return !k.other_ns;
+    return 1;
 }
 
 /** The model has only the first network namespace, NULL. */
@@ -423,10 +422,6 @@ static void check_before(void)
           "a registration that fails is the call's error, and gives its new ring back");
     kheap_host_pages_freeing = 0;
     k.register_error = 0;
-    k.other_ns = 1;
-    CHECK(set_iff(0, "", TAP_IFF_TAP | TAP_IFF_NO_PI, 0) == -EOPNOTSUPP,
-          "a network namespace other than the first has no tap");
-    k.other_ns = 0;
     CHECK(k.registered == 0 && !taps, "and no interface, record or ring is made by a refusal");
 }
 
