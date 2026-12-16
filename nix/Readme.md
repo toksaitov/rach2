@@ -263,7 +263,7 @@ On the reference, `compat/example.nix` works: Debian's xterm 398-1 for amd64, st
 * The desktop has no settings of the keyboard, the mouse or accessibility, since Xfce's work on X11 alone. The keyboards are those of [Languages and keyboards](#languages-and-keyboards), and labwc takes a touchpad's settings from the `<libinput>` section of `~/.config/xfce4/labwc/rc.xml`.
 * The hashes of the development passwords, from `krffs/shadow`, are in the store, which every account reads.
 * The installed system's switches, power cuts and checks have run together in QEMU, with the console's system of `systemd/console.nix`, but not yet on the Lenovo.
-* A health check that fails while somebody is signed in leaves the machine up, marked as failed; its next boot starts what ran before.
+* A health check that fails while somebody is signed in, or while logind does not say who is, leaves the machine up, marked as failed; its next boot starts what ran before.
 
 ## Tests
 
