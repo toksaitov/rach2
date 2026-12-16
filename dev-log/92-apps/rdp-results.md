@@ -4,7 +4,7 @@ The figures of Rach2's RDP server, each with its machine, line, client and comma
 
 ## The Linux reference, 2026-12-16
 
-Text typed over a line of 60 ms, 5 Mbit/s and 1% loss is answered, and the picture goes on with no freeze of a second. It does not always recover: the server's default codec can lose letters for good once its rate has fallen (#6283).
+Text typed over a line of 60 ms, 5 Mbit/s and 1% loss is answered, and the picture goes on with no freeze of a second. At the commit measured here it did not always recover: the server's default codec lost letters for good once its rate had fallen. That is fixed, and measured in the next section (#6283).
 
 * Machine: the NixOS guest of `nix/reference/run.sh`, Linux 6.18.67 under KVM on the testing host, 8 processors, 8 GiB.
 * Server: `rdpd` as root, its connections as `nobody`, at `82f8d59c99`, with the memory desktop and OpenH264 in software. It sends 30 frames a second at most.
@@ -31,3 +31,21 @@ The times are those of the answered letters alone.
 * At 1366x768 AVC444v2 draws a coloured strip 12 pixels wide at the right edge, on any line (#6282).
 
 Not measured here: scrolling, dragging and video, which the memory desktop has none of.
+
+## Letters that a skipped picture lost, 2026-12-16
+
+With the fix of #6283 every letter typed over the same line reaches the client's screen with AVC444v2. OpenH264 had skipped pictures to hold its rate, and the server counted them as sent ([upstream.md](upstream.md#freerdps-openh264-encoder-passes-off-a-skipped-picture-as-a-coded-one)).
+
+* Machine: the testing host's WSL itself, Linux 6.18.58, and not the NixOS guest above: `rdpd` as an ordinary user in a network namespace of its own, with `line.sh` there, so that the loss again meets the server's own TCP.
+* Client, line and commands: as above, 1366x768. After each run a new connection with the same codec was compared with the last picture of the first.
+
+| Server | Line | Letters answered | Median ms | p95 | p99 | Most |
+|---|---|---|---:|---:|---:|---:|
+| before the fix | 5% loss | 98 of 120 | 104.7 | 413.2 | 806.9 | 806.9 |
+| fixed, six runs | 5% loss | 720 of 720 | 108.9 to 172.1 | 194.1 to 479.2 | 393.7 to 508.1 | 511.6 |
+| fixed | 1% loss | 1000 of 1000 | 112.6 | 123.8 | 235.0 | 414.2 |
+| fixed, AVC420 | 5% loss | 120 of 120 | 74.0 | 357.6 | 508.7 | 636.4 |
+
+* After each of the fixed AVC444v2 runs the new connection showed the same picture.
+* A seventh run over 5% loss typed nothing: its client's connection never reached `rdpd`.
+* AVC444v2 now never skips a picture, so over a full line the acknowledgements alone hold its frames back. The memory desktop has no motion to measure that with.

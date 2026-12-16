@@ -31,7 +31,7 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Found: 2026-12-16, on the testing host, by `rdp/measure/try.sh desktop`, whose clip of 6 frames a second showed 2.
 * Reproduction: as above, with a moving picture of much detail, and the client's `/gfx:AVC444,frame-ack:off`.
 * Evidence: of 122 surface commands in 20 s, two in three had a stream of length 0, with AVC444v2 and with AVC420. With `/codec:h264:rate-control:cqp`, under which the encoder skips nothing, all 121 frames of the clip were shown.
-* Rach2: `try.sh` starts the shadow server with that option. Rach2's own server must not count a skipped frame as sent.
+* Rach2: `try.sh` starts the shadow server with that option. What Rach2's own server does about a skipped frame is in the next entry.
 * Status: unreported.
 * Next: check FreeRDP's current master, and whether the change that a skipped frame held reaches the next one.
 
@@ -45,6 +45,28 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: the login window unlocks the account's login keyring with the login password, or creates it, before the session starts, in the commit that adds `unlock_keyring` to `nix/desktop/login.py`; a session from the login window never meets the prompt. A session with no password still does.
 * Status: unreported.
 * Next: run the daemon with `G_MESSAGES_DEBUG=all` to see why it leaves the second prompt unperformed, and whether Claude asked for the collection twice; then report to the project at fault.
+
+## FreeRDP's OpenH264 encoder passes off a skipped picture as a coded one
+
+* Project: FreeRDP 3.34.2, as in the first entry, with OpenH264 2.7.0, `openh264-2.7.0.tar.gz`, SHA-256 `5178775c8b440073e70920e97d195efff721c0e56d0a78cc82c919e95d54924d`.
+* Fails: what a skipped picture changed never reaches the client. `openh264_compress()` sets `bEnableFrameSkip` for a variable rate (`libfreerdp/codec/h264_openh264.c:285`) and returns 1 with a length of 0 for a picture that OpenH264 skipped (`:416`). It never sets `compressDropped`, so `avc420_compress()` does not return its 2, and it does not read `compressDropDisabled`, by which `avc444_compress()` asks that neither view be skipped (`libfreerdp/codec/h264.c:673`). Both functions then keep the skipped picture as the last one sent, so that a later call with the same damage finds no change. OpenH264 skips the picture after one that overran the rate, which in AVC444 is often the other view of the same frame: the client draws old luma with new chroma or the reverse.
+* Found: 2026-12-16, on the testing host, in milestone 92, by typing over a line of 60 ms, 5 Mbit/s and 5% loss, where 48 of 120 letters never appeared.
+* Reproduction: `tests/system/rdp/tcp/cases.sh skipped_frames` with FreeRDP built without `openh264-skip.patch`. It failed in each of six runs.
+* Evidence: `dev-log/92-apps/rdp-results.md`, and `vendor/freerdp/openh264-skip.patch`.
+* Rach2: the patch sets the one flag and obeys the other, and the server sends a skipped frame's damage again, in the commit that adds the patch.
+* Status: unreported.
+* Next: check FreeRDP's current master, then send the patch. The entry above is the same fault as the shadow server meets it.
+
+## FreeRDP's server gives a channel's chunk its own length for the message's
+
+* Project: FreeRDP 3.34.2, as in the first entry.
+* Fails: a message of several chunks from the client ends the server's clipboard. `WTSProcessChannelData()` writes the chunk's length in each `CHANNEL_PDU_HEADER` (`libfreerdp/core/server.c:593`), while `ChannelPduTracker_poll()` takes the first one's for the whole message's and refuses a chunk whose length differs (`libfreerdp/utils/channel_pdu_tracker.c`), as the shorter last one's does. The clipboard's thread then ends, and the connection has no clipboard any more. The RAIL and device channels of the server read through the same function.
+* Found: 2026-12-16, on the testing host, in milestone 92, by pasting 2004 characters in a case of the RDP server.
+* Reproduction: `tests/system/rdp/tcp/cases.sh clipboard` with FreeRDP built without `channel-length.patch`.
+* Evidence: the server logs `totalLength 1600 changed to 818 midway, discarding` and `CheckEventHandle failed with error 13!`; `vendor/freerdp/channel-length.patch`.
+* Rach2: the patch writes the message's length, in the commit that adds it.
+* Status: unreported.
+* Next: check FreeRDP's current master, then send the patch.
 
 ## VLC crashes in native QML when a clip opens on the Linux reference
 
