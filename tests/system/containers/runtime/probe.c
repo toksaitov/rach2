@@ -254,6 +254,7 @@ static int expected_mount(const char *point)
         "/sys/fs/cgroup",
         "/proc/acpi",
         "/proc/asound",
+        "/proc/interrupts",
         "/proc/kcore",
         "/proc/keys",
         "/proc/latency_stats",
@@ -261,6 +262,7 @@ static int expected_mount(const char *point)
         "/proc/timer_stats",
         "/proc/sched_debug",
         "/sys/firmware",
+        "/sys/devices/virtual/powercap",
         "/proc/scsi",
         "/proc/bus",
         "/proc/fs",
@@ -315,6 +317,26 @@ static void read_only(const char *path)
     }
 }
 
+/** Want the /proc/self/fd link of an O_PATH descriptor of `path` to name
+ * `path`, from the container's root. */
+static void path_link_is(const char *path)
+{
+    char link[32], got[256];
+    ssize_t n;
+    int fd = open(path, O_PATH | O_CLOEXEC);
+
+    want(fd >= 0, path);
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    n = readlink(link, got, sizeof got - 1);
+    want(n > 0, link);
+    got[n] = 0;
+    if (strcmp(got, path) != 0) {
+        dprintf(2, "probe: %s: the link of %s names %s\n", mode, path, got);
+        exit(FAILED);
+    }
+    close(fd);
+}
+
 /** Only the mounts the configuration names, read-only where it says so. */
 static int probe_mounts(void)
 {
@@ -330,6 +352,9 @@ static int probe_mounts(void)
     if (stat("/proc/kcore", &st) == 0) {
         want(S_ISCHR(st.st_mode) && st.st_rdev == makedev(1, 3), "/proc/kcore masked by /dev/null");
     }
+    want(stat("/proc/interrupts", &st) == 0 && S_ISCHR(st.st_mode) && st.st_rdev == makedev(1, 3),
+         "/proc/interrupts masked by /dev/null");
+    path_link_is("/proc/uptime");
     d = opendir("/proc/acpi");
     if (d != NULL) {
         while ((e = readdir(d)) != NULL) {
