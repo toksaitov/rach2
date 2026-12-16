@@ -1,4 +1,5 @@
-# The programs of the user test's half on the Lenovo, its accounts and Docker.
+# The programs of the user test's half on the Lenovo, its accounts, Docker,
+# the remote desktop and Tailscale.
 # The modules of IDEA, Rider and CLion bring what each builds with. ../prepare.sh
 # adds this file to the machine's configuration.
 {
@@ -15,5 +16,11 @@
     ../../../../nix/apps/vlc
     ../../../../nix/containers
     ../system/accounts.nix
+    ../system/remote.nix
   ];
+
+  # The GPU encodes the remote desktop, and the owner may approve the machine
+  # on the tailnet.
+  rach2.rdp.renderNode = "/dev/dri/renderD128";
+  rach2.tailscale.enable = true;
 }

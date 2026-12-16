@@ -1,4 +1,5 @@
-# The programs of the user test's half in QEMU, its accounts and Docker.
+# The programs of the user test's half in QEMU, its accounts, Docker
+# and the remote desktop.
 # ../prepare.sh adds this file to the machine's configuration.
 {
   imports = [
@@ -10,5 +11,6 @@
     ../../../../nix/containers
     ../../../../nix/python
     ../system/accounts.nix
+    ../system/remote.nix
   ];
 }

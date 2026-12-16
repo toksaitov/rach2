@@ -18,7 +18,7 @@
 #     machine/qemu.nix and machine/lenovo.nix, to the configuration and
 #     switches to it;
 #   * gives `desktop`, `second` and `test` a password each, and `second`
-#     another for the remote desktop where the machine has rdp-cred;
+#     another for the remote desktop, whose certificate it makes;
 #   * makes the test's files with make.sh and puts them into the homes;
 #   * lets `desktop` reach `second` over SSH with a key;
 #   * installs the tools of `desktop`'s own profile;
@@ -183,11 +183,13 @@ on 'umask 077
     for u in desktop second test; do
         getent shadow $u | cut -d: -f2 > /root/user-test/$u
     done'
-if on 'command -v rdp-cred > /dev/null'; then
-    awk '$1 == "second-rdp" { print $2 }' "$secrets" | with 'rdp-cred add -s second'
-else
-    echo "user-test: the machine has no rdp-cred: no remote desktop is set up"
-fi
+on 'umask 077
+    mkdir -p /var/lib/rdp && cd /var/lib/rdp || exit 1
+    test -s cert.pem && test -s key.pem ||
+        openssl req -x509 -newkey rsa:2048 -nodes -days 90 -subj /CN=rach2-user-test \
+            -keyout key.pem -out cert.pem 2> /dev/null'
+awk '$1 == "second-rdp" { print $2 }' "$secrets" | with 'rdp-cred add -s second'
+on 'systemctl restart rdpd && systemctl is-active --quiet rdpd' || fail "rdpd does not run"
 
 say "files: put into the homes"
 tar -C "$work/files" -cf - . |

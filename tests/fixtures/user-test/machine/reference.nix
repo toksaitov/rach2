@@ -8,6 +8,7 @@
 let
   # What an evaluation of nix/reference reads, with the files that the build
   # writes outside version control where there are any.
+  rdp = import ../../../../nix/rdp-server/sources.nix lib;
   tree = lib.fileset.toSource {
     root = ../../../..;
     fileset = lib.fileset.unions [
@@ -17,10 +18,18 @@ let
       (lib.fileset.maybeMissing ../../../../krffs/shadow)
       (lib.fileset.maybeMissing ../../../../krffs/test_authorized_keys)
       ../../../../man/man1
+      ../../../../man/man7
       ../../../../man/man8
       ../../../../nix
+      ../../../../tools/nix/space.sh
       ../../../../vendor/gnu/desktop
       ../../../../vendor/gnu/desktops
+      ../../../../vendor/tailscale/LICENSE
+      ../../../../vendor/tailscale/PATENTS
+      ../../../../vendor/tailscale/third-party.txt
+      rdp.pins
+      rdp.freerdp
+      rdp.server
       ../.
     ];
   };

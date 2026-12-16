@@ -28,6 +28,7 @@ let
       ../../tests/fixtures/user-test
       ../../tests/system/rdp/clients/memory.nix
       ../../tests/system/rdp/clients/xfce.nix
+      ../../tests/system/installed-desktop/check.nix
       ../../tests/system/installed-desktop/everyday.nix
       ../../tools/nix/space.sh
       ../../utils
