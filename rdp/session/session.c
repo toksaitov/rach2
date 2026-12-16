@@ -101,6 +101,8 @@ static void drop_conn(struct session *s, uint32_t reason)
     if (s->desktop) {
         s->desktop->ops->clip_left(s->desktop);
         s->desktop->ops->reset_input(s->desktop);
+    } else if (s->desk) {
+        memdesk_reset_input(s->desk);
     }
     rdp_msg_buf_reset(&s->clip_in);
 }

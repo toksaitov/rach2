@@ -61,6 +61,7 @@ struct memdesk {
     size_t clip_len;
     int shift_l, shift_r, ctrl_l, ctrl_r, caps;
     uint32_t buttons;
+    uint32_t high; /* a UTF-16 high surrogate typed, which waits for its low one */
     int tone;
     uint64_t mic_bytes; /* of the client's microphone, received so far */
     int events;
@@ -249,22 +250,35 @@ static int utf8(uint32_t c, char *out)
     return 4;
 }
 
-/** Write `len` bytes to `name` under the state directory, through a rename. */
+/**
+ * Write `len` bytes to `name` under the state directory, through a rename;
+ * a file that cannot be written whole is removed and the old one kept.
+ */
 static void write_state_file(struct memdesk *d, const char *name, const char *data, size_t len)
 {
     char path[PATH_MAX + 32], tmp[PATH_MAX + 48];
-    int fd;
+    size_t done = 0;
+    ssize_t n;
+    int fd, ok;
 
     snprintf(path, sizeof(path), "%s/%s", d->statedir, name);
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
     fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (fd < 0)
         return;
-    if (write(fd, data, len) != (ssize_t)len || close(fd) != 0) {
-        unlink(tmp);
-        return;
+    while (done < len) {
+        n = write(fd, data + done, len - done);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            break;
+        done += (size_t)n;
     }
-    rename(tmp, path);
+    ok = done == len;
+    if (close(fd) != 0)
+        ok = 0;
+    if (!ok || rename(tmp, path) != 0)
+        unlink(tmp);
 }
 
 /** The page as UTF-8, in a buffer of malloc(3). */
@@ -409,13 +423,19 @@ void memdesk_set_layout(struct memdesk *d, const char *layout)
     save_state(d);
 }
 
-/** Add characters to the page. */
+/**
+ * Add characters to the page, one Unicode scalar each: a surrogate or a code
+ * past U+10FFFF, which UTF-8 cannot carry, goes in as U+FFFD.
+ */
 static void insert(struct memdesk *d, const uint32_t *codes, size_t n)
 {
+    size_t i;
+
     if (n > MAX_TEXT - d->len)
         n = MAX_TEXT - d->len;
-    memcpy(d->text + d->len, codes, n * sizeof(*codes));
-    d->len += n;
+    for (i = 0; i < n; i++)
+        d->text[d->len++] =
+            (codes[i] >= 0xd800 && codes[i] <= 0xdfff) || codes[i] > 0x10ffff ? 0xfffd : codes[i];
 }
 
 /** Paste the clipboard's text at the end of the page. */
@@ -524,9 +544,25 @@ void memdesk_key(struct memdesk *d, unsigned key, int down)
     save_state(d);
 }
 
-/** A character typed by its code. */
+/**
+ * A character typed by its code, a UTF-16 unit as RDP sends it: a high
+ * surrogate waits for the low one that follows it, and the two are one
+ * character; a surrogate without its other half is dropped.
+ */
 void memdesk_char(struct memdesk *d, uint32_t code)
 {
+    uint32_t high = d->high;
+
+    d->high = 0;
+    if (code >= 0xd800 && code <= 0xdbff) {
+        d->high = code;
+        return;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) {
+        if (!high)
+            return;
+        code = 0x10000 + ((high - 0xd800) << 10) + (code - 0xdc00);
+    }
     if (code == '\r')
         code = '\n';
     if (code == '\b') {
@@ -562,6 +598,14 @@ void memdesk_pointer(struct memdesk *d, int32_t x, int32_t y, uint32_t buttons, 
                                                                : COLOR_MIDDLE;
     draw_mark(d, &d->marks[d->nmarks++]);
     save_state(d);
+}
+
+/** Let go of the keys and buttons that the client that left held. */
+void memdesk_reset_input(struct memdesk *d)
+{
+    d->shift_l = d->shift_r = d->ctrl_l = d->ctrl_r = 0;
+    d->buttons = 0;
+    d->high = 0;
 }
 
 /** Take the client's Caps Lock. */
