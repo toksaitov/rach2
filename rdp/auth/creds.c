@@ -27,6 +27,8 @@
 const struct rdp_perm_name rdp_perm_names[] = {
     {"microphone", RDP_PERM_MICROPHONE},
     {"screen", RDP_PERM_SCREEN},
+    {"files", RDP_PERM_FILES},
+    {"drives", RDP_PERM_DRIVES},
     {NULL, 0},
 };
 

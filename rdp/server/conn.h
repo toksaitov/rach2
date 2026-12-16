@@ -6,6 +6,7 @@
 #ifndef RDP_SERVER_CONN_H
 #define RDP_SERVER_CONN_H
 
+#include <pthread.h>
 #include <stdint.h>
 
 #include <freerdp/freerdp.h>
@@ -13,13 +14,16 @@
 #include <freerdp/server/audin.h>
 #include <freerdp/server/cliprdr.h>
 #include <freerdp/server/disp.h>
+#include <freerdp/server/rdpdr.h>
 #include <freerdp/server/rdpgfx.h>
 #include <freerdp/server/rdpsnd.h>
 #include <freerdp/server/udp.h>
+#include <winpr/shell.h>
 #include <winpr/wtsapi.h>
 
 #include "capture.h"
 #include "proto.h"
+#include "wire.h"
 
 /* The frames sent without an acknowledgement, at least and at most. */
 #define CONN_MIN_IN_FLIGHT 1
@@ -86,15 +90,73 @@ struct graphics {
     uint64_t frames_dropped; /* captures given back unsent */
 };
 
-/** The clipboard, which joins the client's and the session's. */
+/* The lists of copied files kept, so that a transfer outlives the next copy. */
+#define CLIP_LISTS   4
+/* The questions of the client's that may wait for the session, and the
+ * pieces of files it may wait for. */
+#define CLIP_WAITS   8
+#define CLIP_FETCHES 32
+
+/** A piece of a desktop's file that the client asked for. */
+struct clip_fetch {
+    uint32_t id;     /* what rdp-files answers with, 0 when free */
+    uint32_t stream; /* what the client wants in the answer */
+    uint32_t list, entry;
+    uint64_t offset;
+    uint32_t want, got;
+    uint8_t *data; /* NULL when the client asked for the length */
+};
+
+/**
+ * The clipboard, which joins the client's and the session's. The channel's
+ * thread and the connection's share it under `lock`.
+ */
 struct clip {
     CliprdrServerContext *ctx;
+    pthread_mutex_t lock;
     int opened;
-    int ready;               /* the client sent its capabilities */
-    int client_has_text;     /* the client's last format list offered text */
-    int asked_client;        /* a request to the client is out */
-    int client_waits;        /* the client asked for the session's text */
-    struct rdp_msg_buf text; /* the session's text being gathered */
+    uint32_t ways;  /* RDP_CLIP_IN, RDP_CLIP_OUT, from rdpd */
+    uint32_t kinds; /* RDP_CLIP_* that may pass */
+
+    /* What the client copied. */
+    uint32_t client_kinds;
+    uint32_t image_format, files_format; /* the client's numbers of them */
+    int image_is_png;
+    uint32_t wanted;          /* the kinds still to ask it for, one at a time, */
+    uint32_t asked;           /* the one it was asked for, */
+    int stale;                /* and whether it has copied anew since */
+    uint32_t list[CLIP_LISTS]; /* its lists that rdp-files shows, the newest first */
+    char *names;              /* the newest's, as the session gets them */
+
+    /* What the desktop copied. */
+    uint32_t serial;            /* which copy it is */
+    int ours;                   /* the client's clipboard has it */
+    uint32_t waits[CLIP_WAITS]; /* the formats the client waits for, in order */
+    int nwaits;
+    struct rdp_msg_buf data; /* being gathered from the session */
+    struct {
+        uint32_t id;     /* rdp-files' list, 0 for none */
+        uint32_t serial; /* the copy it is of */
+    } copy[CLIP_LISTS];  /* the newest first */
+    struct {
+        uint32_t id, serial;
+    } locked[CLIP_LISTS]; /* the client's names of the copies it holds */
+    FILEDESCRIPTORW *descriptors; /* of the list being gathered from rdp-files */
+    uint32_t ndescriptors;
+    int copying; /* the client waits for that list */
+    struct clip_fetch fetch[CLIP_FETCHES];
+};
+
+/** rdp-files, the user's program that shows the client's files, and the
+ * drives that it asks for. */
+struct files {
+    int sock; /* to rdp-files, or -1 */
+    HANDLE event;
+    uint32_t next_id; /* of the questions to it */
+    RdpdrServerContext *drives;
+    int drives_tried;
+    pthread_mutex_t lock;     /* of the list of questions */
+    struct drive_ask *asks;   /* those the client has yet to answer */
 };
 
 /** The sound to the client, and the microphone from it. */
@@ -192,6 +254,7 @@ struct conn {
 
     struct graphics graphics;
     struct clip clip;
+    struct files files;
     struct sound sound;
     struct disp disp;
     struct link link;
@@ -226,6 +289,38 @@ int clip_init(struct conn *c);
 int clip_open(struct conn *c);
 void clip_free(struct conn *c);
 int clip_from_session(struct conn *c, const struct rdp_msg *m);
+void clip_ask_client(struct conn *c);
+void clip_offer_session(struct conn *c);
+void clip_answer_client(struct conn *c, const void *data, size_t len);
+
+/* channels/clipfiles.c; the first two are called with the clipboard's lock held */
+void clipfiles_list(struct conn *c, const void *data, size_t len);
+void clipfiles_copy(struct conn *c, const void *uris, size_t len);
+void clipfiles_reply(struct conn *c, const struct rdp_msg *m);
+void clipfiles_asked(struct conn *c, const struct rdp_file_ask *q);
+void clipfiles_lost(struct conn *c);
+void clipfiles_init(CliprdrServerContext *ctx);
+void clipfiles_free(struct conn *c);
+
+/* channels/image.c */
+int image_available(void);
+int image_dib_to_png(const void *dib, size_t len, uint8_t **png, size_t *png_len);
+int image_png_to_dib(const void *png, size_t len, uint8_t **dib, size_t *dib_len);
+
+/* redirect/redirect.c */
+int files_start(struct conn *c);
+HANDLE files_event(struct conn *c);
+void files_poll(struct conn *c);
+int files_send(struct conn *c, uint32_t type, uint32_t flags, const void *head, size_t hlen,
+               const void *body, size_t len);
+void files_reply(struct conn *c, uint32_t id, int error, uint64_t value, uint64_t other,
+                 const void *data, size_t len);
+size_t files_put_entry(uint8_t *out, size_t room, uint64_t size, int64_t mtime_ns, int dir,
+                       int readonly, const char *path);
+void drives_open(struct conn *c);
+void files_close(struct conn *c);
+int64_t files_time(uint64_t filetime);
+uint64_t files_filetime(int64_t ns);
 
 /* channels/sound.c */
 int sound_init(struct conn *c);

@@ -42,11 +42,12 @@ enum rdp_msg_type {
     RDP_MSG_RESIZE,     /* c->s: struct rdp_msg_resize */
     RDP_MSG_FRAME,      /* s->c: struct rdp_msg_frame, its buffer's descriptors */
     RDP_MSG_CURSOR,     /* s->c: struct rdp_msg_cursor, then the image */
-    RDP_MSG_CLIP_OFFER, /* both: the sender's clipboard has text now */
-    RDP_MSG_CLIP_ASK,   /* both: send your clipboard's text */
-    RDP_MSG_CLIP_TEXT,  /* both: the text, UTF-8, in pieces */
+    RDP_MSG_CLIP_OFFER, /* both: struct rdp_msg_clip, what the sender's clipboard has */
+    RDP_MSG_CLIP_ASK,   /* both: struct rdp_msg_clip, the one kind wanted of it */
+    RDP_MSG_CLIP_DATA,  /* both: struct rdp_msg_clip, then that kind, in pieces */
     RDP_MSG_AUDIO,      /* s->c: PCM, 48 kHz, two channels, 16 bits, little-endian */
     RDP_MSG_MIC,        /* c->s: the client's microphone, PCM, 48 kHz, one channel, 16 bits */
+    RDP_MSG_FILES,      /* c->s: the socket that the session's rdp-files gets */
     RDP_MSG_BYE,        /* both: struct rdp_msg_bye, the end of the connection */
                         /* Between rdpd, a connection and the UDP relay rdp-udp (u). */
     RDP_MSG_UDP_OFFER,  /* c->d: struct rdp_msg_udp_offer, a tunnel wanted */
@@ -68,8 +69,11 @@ struct rdp_msg_hdr {
 struct rdp_msg_setup {
     uint32_t fps; /* the connection's frame ceiling, 30 or 60 */
     uint32_t udp; /* 1 when the connection may ask for a UDP tunnel */
+    uint32_t clip; /* RDP_CLIP_IN and RDP_CLIP_OUT, the ways the clipboard works */
     char hostname[64];
 };
+#define RDP_CLIP_IN  0x1 /* from the client to the desktop */
+#define RDP_CLIP_OUT 0x2 /* from the desktop to the client */
 
 /* The longest user and domain names, in UTF-8 with their terminators. */
 #define RDP_NAME_MAX 256
@@ -94,6 +98,8 @@ struct rdp_msg_checked {
 /* What an enrolled user may do beyond a private desktop. */
 #define RDP_PERM_MICROPHONE 0x1 /* the client's microphone reaches the desktop */
 #define RDP_PERM_SCREEN     0x2 /* attach to the machine's own screen */
+#define RDP_PERM_FILES      0x4 /* files are copied and pasted, not text and pictures alone */
+#define RDP_PERM_DRIVES     0x8 /* the drives the client shares reach the desktop */
 
 /** What the client asked for, when the connection asks for its session. */
 struct rdp_msg_attach {
@@ -121,6 +127,25 @@ struct rdp_msg_hello {
 };
 #define RDP_HELLO_AUDIO 0x1 /* the client plays sound */
 #define RDP_HELLO_CLIP  0x2 /* the client shares its clipboard */
+
+/* The kinds of what a clipboard holds. A picture is a PNG file. Files are named
+ * by lines of UTF-8: those of the desktop by the file URIs its programs gave,
+ * those of the client by their paths in the directory of rdp-files. */
+#define RDP_CLIP_TEXT  0x1
+#define RDP_CLIP_IMAGE 0x2
+#define RDP_CLIP_FILES 0x4
+
+/* The most of each kind that either side passes, in bytes. */
+#define RDP_CLIP_TEXT_MAX  (1u << 20)
+#define RDP_CLIP_IMAGE_MAX (32u << 20)
+#define RDP_CLIP_FILES_MAX (1u << 20)
+
+/** What a clipboard offers, as bits, or the one kind asked for or sent. An
+ * asker has one question out at a time, and an answer with nothing after this
+ * says that there is none. */
+struct rdp_msg_clip {
+    uint32_t kind;
+};
 
 /* rdp_msg_key.flags */
 #define RDP_KEY_UP        0x1
@@ -276,6 +301,15 @@ struct rdp_msg_path {
  */
 int rdp_msg_send(int sock, uint32_t type, const void *body, size_t len, const int *fds, int nfds);
 
+/**
+ * Send a message whose body is the `hlen` bytes of `head` and then `body`,
+ * which follow each other in the pieces of a long one. `flags` is the last
+ * piece's: RDP_MSG_MORE when the caller sends the rest itself. Returns as
+ * rdp_msg_send().
+ */
+int rdp_msg_send_head(int sock, uint32_t type, uint32_t flags, const void *head, size_t hlen,
+                      const void *body, size_t len);
+
 /** A received message: the header, the body, and the descriptors, which the
  * caller owns and closes. */
 struct rdp_msg {
@@ -306,11 +340,12 @@ struct rdp_msg_buf {
     uint8_t *data;
     size_t len;
     size_t max; /* the most it may grow to */
+    uint32_t over; /* it passed that, and its other pieces are dropped */
 };
 
 /**
  * Add a piece to `buf`. Returns 1 when the piece was the last, 0 when more
- * follow, -E2BIG when the whole would pass buf->max, -ENOMEM.
+ * follow, -E2BIG at the last of a whole that passed buf->max, or -ENOMEM.
  */
 int rdp_msg_gather(struct rdp_msg_buf *buf, const struct rdp_msg *msg);
 

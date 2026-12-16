@@ -25,9 +25,12 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <openssl/crypto.h>
 
 #include "auth.h"
+#include "become.h"
 #include "choice.h"
 #include "listen.h"
 #include "proto.h"
@@ -75,7 +78,9 @@ struct options {
     const char *libexec;
     const char *rundir;
     const char *pidfile;
+    const char *pam; /* the PAM service of the sessions, or NULL for none */
     uint32_t fps;
+    uint32_t clip; /* RDP_CLIP_IN and RDP_CLIP_OUT */
     enum udp_mode udp;
 };
 
@@ -162,15 +167,20 @@ static int creds_refresh(int force)
     return 1;
 }
 
-/** End the connections whose users lost their credentials. */
+/** End the connections whose users lost their credentials, or a permission
+ * that the connection was given. */
 static void enforce_revocations(void)
 {
     int i;
 
     for (i = 0; i < RDPD_MAX_CONNS; i++) {
         struct conn *c = &conns[i];
+        const struct rdp_cred *cred;
 
-        if (c->pid > 0 && c->authed && !rdp_creds_find(&creds, c->user)) {
+        if (c->pid <= 0 || !c->authed)
+            continue;
+        cred = rdp_creds_find(&creds, c->user);
+        if (!cred || (c->perms & ~cred->perms)) {
             fprintf(stderr, "rdpd: revoke: ending %s's connection from %s\n", c->user, c->peer);
             kill(c->pid, SIGTERM);
         }
@@ -191,18 +201,6 @@ static void conn_send(struct conn *c, uint32_t type, const void *body, size_t le
         close(c->ctl);
         c->ctl = -1;
     }
-}
-
-/** Close every descriptor from `low` up, in a child before exec. */
-static void close_from(int low)
-{
-    long max = sysconf(_SC_OPEN_MAX);
-    int fd;
-
-    if (max < 0 || max > 65536)
-        max = 65536;
-    for (fd = low; fd < max; fd++)
-        close(fd);
 }
 
 /** The path of a program of the libexec directory, in a static buffer. */
@@ -233,7 +231,7 @@ static void drop_to_connuser(const int *fds, int n)
     for (i = 0; i < n; i++)
         if (dup2(high[i], 3 + i) < 0)
             _exit(127);
-    close_from(3 + n);
+    rdp_close_from(3 + n);
     if (geteuid() == 0) {
         struct passwd *pw = getpwnam(opt.connuser);
 
@@ -357,6 +355,7 @@ static void accept_client(int lfd)
     memset(&setup, 0, sizeof(setup));
     setup.fps = opt.fps;
     setup.udp = udp_count > 0;
+    setup.clip = opt.clip;
     snprintf(setup.hostname, sizeof(setup.hostname), "%s", hostname);
     conn_send(c, RDP_MSG_SETUP, &setup, sizeof(setup), NULL, 0);
     conn_send(c, RDP_MSG_PEM, cert_pem, cert_len, NULL, 0);
@@ -433,50 +432,37 @@ static int make_dir(const char *path, mode_t mode, uid_t uid, gid_t gid)
 }
 
 /**
- * In the child of a new session: become the user, with the session's
- * listening socket on 3, and run rdp-session.
+ * In the child of a new session that PAM and logind are to know: run
+ * rdp-login for the client at `addr`, with the listening socket on 3.
  */
-static void exec_session(const struct passwd *pw, int lfd, const char *runtime)
+static void exec_login(const struct passwd *pw, int lfd, const char *runtime, const uint8_t *addr)
 {
+    char host[INET6_ADDRSTRLEN] = "", program[PATH_MAX];
     int null = open("/dev/null", O_RDWR);
-    char env_home[PATH_MAX + 8], env_user[80], env_logname[80], env_shell[PATH_MAX + 8],
-        env_rt[PATH_MAX + 20];
-    char *envp[8];
+    struct in6_addr a;
 
+    memcpy(&a, addr, sizeof(a));
+    if (IN6_IS_ADDR_V4MAPPED(&a))
+        inet_ntop(AF_INET, addr + 12, host, sizeof(host));
+    else
+        inet_ntop(AF_INET6, addr, host, sizeof(host));
     if (null < 0 || dup2(null, 0) < 0 || dup2(null, 1) < 0 || dup2(lfd, 3) < 0)
         _exit(127);
-    close_from(4);
+    rdp_close_from(4);
     setsid();
-    if (geteuid() == 0 && (initgroups(pw->pw_name, pw->pw_gid) < 0 || setgid(pw->pw_gid) < 0 ||
-                           setuid(pw->pw_uid) < 0)) {
-        fprintf(stderr, "rdpd: cannot become %s: %s\n", pw->pw_name, strerror(errno));
-        _exit(127);
-    }
-    if (chdir(pw->pw_dir) < 0 && chdir("/") < 0)
-        _exit(127);
-    snprintf(env_home, sizeof(env_home), "HOME=%s", pw->pw_dir);
-    snprintf(env_user, sizeof(env_user), "USER=%s", pw->pw_name);
-    snprintf(env_logname, sizeof(env_logname), "LOGNAME=%s", pw->pw_name);
-    snprintf(env_shell, sizeof(env_shell), "SHELL=%s", pw->pw_shell);
-    snprintf(env_rt, sizeof(env_rt), "XDG_RUNTIME_DIR=%s", runtime);
-    envp[0] = env_home;
-    envp[1] = env_user;
-    envp[2] = env_logname;
-    envp[3] = env_shell;
-    envp[4] = env_rt;
-    envp[5] = (char *)"PATH=/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin";
-    envp[6] = (char *)"XDG_SESSION_TYPE=wayland";
-    envp[7] = NULL;
-    execle(libexec_path("rdp-session"), "rdp-session", "-d", opt.desktop, (char *)NULL, envp);
-    fprintf(stderr, "rdpd: %s: %s\n", libexec_path("rdp-session"), strerror(errno));
+    snprintf(program, sizeof(program), "%s", libexec_path("rdp-session"));
+    execl(libexec_path("rdp-login"), "rdp-login", "-s", opt.pam, "-p", program, "-d", opt.desktop,
+          "-r", runtime, "-h", host, pw->pw_name, (char *)NULL);
+    fprintf(stderr, "rdpd: %s: %s\n", libexec_path("rdp-login"), strerror(errno));
     _exit(127);
 }
 
 /**
- * Start a session for `pw`: a listening socket at `path`, which the session
- * takes, and its runtime directory. Returns 0 or -errno.
+ * Start a session for `pw`, whose client is at `addr`: a listening socket at
+ * `path`, which the session takes, and its runtime directory. Returns 0 or
+ * -errno.
  */
-static int start_session(const struct passwd *pw, const char *path)
+static int start_session(const struct passwd *pw, const char *path, const uint8_t *addr)
 {
     struct sockaddr_un sa;
     char runtime[PATH_MAX];
@@ -485,7 +471,8 @@ static int start_session(const struct passwd *pw, const char *path)
     pid_t pid;
 
     /* The user's own /run/user/UID when it is there; an unprivileged rdpd,
-     * a test's, keeps it under its own run directory. */
+     * a test's, keeps it under its own run directory. rdp-login makes one for
+     * each session, and in this one only where there is no logind. */
     snprintf(runtime, sizeof(runtime), "/run/user/%u", (unsigned)pw->pw_uid);
     if (strcmp(opt.desktop, "xfce") == 0 || geteuid() != 0 || stat(runtime, &st) < 0 ||
         st.st_uid != pw->pw_uid) {
@@ -514,7 +501,9 @@ static int start_session(const struct passwd *pw, const char *path)
 
         sigemptyset(&none);
         sigprocmask(SIG_SETMASK, &none, NULL);
-        exec_session(pw, lfd, runtime);
+        if (opt.pam && geteuid() == 0)
+            exec_login(pw, lfd, runtime, addr);
+        rdp_session_become(pw, lfd, runtime, libexec_path("rdp-session"), opt.desktop, NULL);
     }
     close(lfd);
     if (pid < 0) {
@@ -532,7 +521,7 @@ static int start_session(const struct passwd *pw, const char *path)
  * so whatever answers there is the user's session. Returns the connected
  * socket or -errno.
  */
-static int reach_session(const struct passwd *pw)
+static int reach_session(const struct passwd *pw, const uint8_t *addr)
 {
     struct sockaddr_un sa;
     char path[PATH_MAX];
@@ -555,7 +544,7 @@ static int reach_session(const struct passwd *pw)
         if (err != -ENOENT && err != -ECONNREFUSED)
             return err;
         if (tries == 0) {
-            err = start_session(pw, path);
+            err = start_session(pw, path, addr);
             if (err)
                 return err;
         }
@@ -593,7 +582,7 @@ static void handle_attach(struct conn *c, const struct rdp_msg *m)
         conn_send(c, RDP_MSG_ATTACHED, &a, sizeof(a), NULL, 0);
         return;
     }
-    fd = reach_session(pw);
+    fd = reach_session(pw, c->addr);
     if (fd < 0) {
         snprintf(a.reason, sizeof(a.reason), "no session: %s", strerror(-fd));
         fprintf(stderr, "rdpd: connection %d: %s: %s\n", (int)c->pid, c->user, a.reason);
@@ -777,7 +766,7 @@ static void usage(void)
 {
     fprintf(stderr, "usage: rdpd -c CERT -k KEY [-a ADDR] [-p PORT] [-f CREDENTIALS] [-u USER]\n"
                     "            [-d DESKTOP] [-L LIBEXEC] [-r RUNDIR] [-P PIDFILE] [-F 30|60]\n"
-                    "            [-U off|auto|on]\n");
+                    "            [-U off|auto|on] [-C both|in|out|off] [-S SERVICE]\n");
     exit(2);
 }
 
@@ -809,7 +798,8 @@ static void parse_options(int argc, char **argv)
     opt.rundir = "/run/rdp";
     opt.pidfile = NULL;
     opt.fps = 30;
-    while ((o = getopt(argc, argv, "a:p:c:k:f:u:d:L:r:P:F:U:")) != -1) {
+    opt.clip = RDP_CLIP_IN | RDP_CLIP_OUT;
+    while ((o = getopt(argc, argv, "a:p:c:k:f:u:d:L:r:P:F:U:C:S:")) != -1) {
         switch (o) {
         case 'a':
             opt.addr = optarg;
@@ -845,6 +835,21 @@ static void parse_options(int argc, char **argv)
             if (strcmp(optarg, "30") != 0 && strcmp(optarg, "60") != 0)
                 usage();
             opt.fps = (uint32_t)atoi(optarg);
+            break;
+        case 'C':
+            if (strcmp(optarg, "both") == 0)
+                opt.clip = RDP_CLIP_IN | RDP_CLIP_OUT;
+            else if (strcmp(optarg, "in") == 0)
+                opt.clip = RDP_CLIP_IN;
+            else if (strcmp(optarg, "out") == 0)
+                opt.clip = RDP_CLIP_OUT;
+            else if (strcmp(optarg, "off") == 0)
+                opt.clip = 0;
+            else
+                usage();
+            break;
+        case 'S':
+            opt.pam = optarg;
             break;
         case 'U':
             if (strcmp(optarg, "off") == 0)

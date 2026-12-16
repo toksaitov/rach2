@@ -23,12 +23,15 @@
 #include <xkbcommon/xkbcommon.h>
 
 #include "keymap.h"
+#include "cliptypes.h"
 #include "virtual-keyboard-client.h"
 #include "wlr-data-control-client.h"
 #include "wlr-virtual-pointer-client.h"
 
-#define CLIP_LIMIT (1U << 20)
-#define TEXT_MIME "text/plain;charset=utf-8"
+/* The programs that may wait for the client's clipboard at once. */
+#define PASTES      8
+/* How long a program of the desktop's may keep silent while it is read. */
+#define SILENT_MS   10000
 
 struct text {
     char *data;
@@ -49,11 +52,26 @@ struct desktop {
     struct zwlr_data_control_device_v1 *clipboard;
     struct zwlr_data_control_offer_v1 *offer;
     struct zwlr_data_control_source_v1 *source;
-    const char *mime;
-    struct text local, remote, incoming;
-    int clipin, clipout, sound;
-    int remote_ready;
-    size_t written;
+
+    /* The desktop's clipboard, whose one read at a time comes by clipin. */
+    uint32_t local;               /* RDP_CLIP_* that its owner offers, */
+    const char *mime[CLIP_TYPES]; /* and the type it has each by */
+    uint32_t offered, reading;    /* the kinds being noted, and the kind being read */
+    struct text incoming;
+    int clipin;
+    uint32_t heard_ms; /* when clipin last had something */
+
+    /* The client's clipboard, by the types the programs may ask for. */
+    uint32_t remote;        /* RDP_CLIP_* it offers, */
+    uint32_t ready, wanted; /* those that came, and those to be asked for */
+    struct text have[CLIP_TYPES];
+    struct {
+        int fd; /* -1 when free */
+        int type;
+        size_t written;
+    } paste[PASTES];
+
+    int sound;
     int events;
     struct xkb_context *xkb;
     struct xkb_state *state;
@@ -307,21 +325,22 @@ static int desktop_children(struct rdp_desktop *base)
     return 0;
 }
 
-/** Prefer UTF-8 whenever the local selection offers text. */
+/** Note each type of the selection that has a kind, the better of two. */
 static void offer_type(void *data, struct zwlr_data_control_offer_v1 *offer, const char *mime)
 {
     struct desktop *d = data;
+    int i = clip_type_find(mime);
 
     (void)offer;
-    if (strcmp(mime, TEXT_MIME) == 0)
-        d->mime = TEXT_MIME;
-    else if (!d->mime && strcmp(mime, "text/plain") == 0)
-        d->mime = "text/plain";
+    if (i < 0)
+        return;
+    d->offered |= clip_types[i].kind;
+    d->mime[i] = clip_types[i].mime;
 }
 
 static const struct zwlr_data_control_offer_v1_listener offer_listener = {.offer = offer_type};
 
-/** Begin discovering the format of the new selection. */
+/** Begin discovering the formats of the new selection. */
 static void data_offer(void *data, struct zwlr_data_control_device_v1 *device,
                        struct zwlr_data_control_offer_v1 *offer)
 {
@@ -331,30 +350,33 @@ static void data_offer(void *data, struct zwlr_data_control_device_v1 *device,
     if (d->offer)
         zwlr_data_control_offer_v1_destroy(d->offer);
     d->offer = offer;
-    d->mime = NULL;
+    d->offered = 0;
+    memset(d->mime, 0, sizeof(d->mime));
     zwlr_data_control_offer_v1_add_listener(offer, &offer_listener, d);
 }
 
-/** Fetch selection text over a pipe without waiting for its owner. */
+/** End the read of the desktop's clipboard; `keep` what came of it. */
+static void end_fetch(struct desktop *d, int keep)
+{
+    close_fd(&d->clipin);
+    if (!keep)
+        clear_text(&d->incoming);
+    if (d->reading)
+        d->events |= RDP_DESKTOP_FETCHED;
+    d->reading = 0;
+}
+
+/** The desktop's clipboard has another owner, unless it is the client. */
 static void selection(void *data, struct zwlr_data_control_device_v1 *device,
                       struct zwlr_data_control_offer_v1 *offer)
 {
     struct desktop *d = data;
-    int p[2];
 
     (void)device;
-    close_fd(&d->clipin);
-    clear_text(&d->incoming);
-    clear_text(&d->local);
-    if (d->source || !offer || !d->mime || pipe2(p, O_CLOEXEC) < 0)
-        return;
-    if (fcntl(p[0], F_SETFL, O_NONBLOCK) == 0 && watch(d, p[0], EPOLLIN) == 0) {
-        d->clipin = p[0];
-        zwlr_data_control_offer_v1_receive(offer, d->mime, p[1]);
-    } else {
-        close(p[0]);
-    }
-    close(p[1]);
+    end_fetch(d, 0);
+    d->local = d->source || !offer ? 0 : d->offered;
+    if (!d->source)
+        d->events |= RDP_DESKTOP_CLIP;
 }
 
 /** The compositor can revoke its clipboard object at shutdown. */
@@ -372,33 +394,61 @@ static const struct zwlr_data_control_device_v1_listener clipboard_listener = {
     .finished = clipboard_finished,
 };
 
-/** Serve the remote selection to an application when it pastes. */
+/** Close the pipes of the programs that wait for `kinds`. */
+static void end_pastes(struct desktop *d, uint32_t kinds)
+{
+    int i;
+
+    for (i = 0; i < PASTES; i++)
+        if (d->paste[i].fd >= 0 && (clip_types[d->paste[i].type].kind & kinds))
+            close_fd(&d->paste[i].fd);
+}
+
+/** A program pastes the client's clipboard: ask for the kind it wants, or go
+ * on to give it what came before. */
 static void source_send(void *data, struct zwlr_data_control_source_v1 *source,
                         const char *mime, int fd)
 {
     struct desktop *d = data;
+    int type = clip_type_find(mime), i;
+    uint32_t kind = type < 0 ? 0 : clip_types[type].kind;
 
-    (void)source;
-    (void)mime;
-    close_fd(&d->clipout);
-    d->written = 0;
-    if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0 ||
-        (d->remote_ready && watch(d, fd, EPOLLOUT) < 0))
+    for (i = 0; i < PASTES && d->paste[i].fd >= 0; i++)
+        ;
+    if (source != d->source || !(kind & d->remote) || i == PASTES ||
+        fcntl(fd, F_SETFL, O_NONBLOCK) < 0 ||
+        ((d->ready & kind) && watch(d, fd, EPOLLOUT) < 0)) {
         close(fd);
-    else
-        d->clipout = fd;
+        return;
+    }
+    d->paste[i].fd = fd;
+    d->paste[i].type = type;
+    d->paste[i].written = 0;
+    if (!(d->ready & kind)) {
+        d->wanted |= kind;
+        d->events |= RDP_DESKTOP_WANTED;
+    }
 }
 
-/** Give up the selection after another application has taken it. */
+/** Forget the client's clipboard. */
+static void clear_remote(struct desktop *d)
+{
+    int i;
+
+    end_pastes(d, ~0u);
+    for (i = 0; i < CLIP_TYPES; i++)
+        clear_text(&d->have[i]);
+    d->remote = d->ready = d->wanted = 0;
+}
+
+/** Give up the selection after another program has taken it. */
 static void source_cancel(void *data, struct zwlr_data_control_source_v1 *source)
 {
     struct desktop *d = data;
 
     if (source == d->source) {
         d->source = NULL;
-        d->remote_ready = 0;
-        close_fd(&d->clipout);
-        clear_text(&d->remote);
+        clear_remote(d);
     }
     zwlr_data_control_source_v1_destroy(source);
 }
@@ -408,93 +458,161 @@ static const struct zwlr_data_control_source_v1_listener source_listener = {
     .cancelled = source_cancel,
 };
 
-/** Claim the selection before the client has sent its advertised text. */
-static void desktop_clip_offer(struct rdp_desktop *base)
+/** Claim the selection for the kinds the client has, before any of it comes. */
+static void desktop_clip_offer(struct rdp_desktop *base, uint32_t kinds)
 {
     struct desktop *d = (struct desktop *)base;
+    int i;
 
     if (!d->clipboard)
         return;
     if (d->source)
         source_cancel(d, d->source);
+    if (!kinds)
+        return;
+    d->remote = kinds;
     d->source = zwlr_data_control_manager_v1_create_data_source(d->clips);
     zwlr_data_control_source_v1_add_listener(d->source, &source_listener, d);
-    zwlr_data_control_source_v1_offer(d->source, TEXT_MIME);
-    zwlr_data_control_source_v1_offer(d->source, "text/plain");
+    for (i = 0; i < CLIP_TYPES; i++)
+        if (clip_types[i].kind & kinds)
+            zwlr_data_control_source_v1_offer(d->source, clip_types[i].mime);
     zwlr_data_control_device_v1_set_selection(d->clipboard, d->source);
 }
 
-/** Complete a remote selection and wake an application already pasting it. */
-static void desktop_paste(struct rdp_desktop *base, const char *text, size_t len)
+/** The kinds to ask the client for, which this forgets. */
+static uint32_t desktop_clip_wanted(struct rdp_desktop *base)
 {
     struct desktop *d = (struct desktop *)base;
-    char *copy;
+    uint32_t wanted = d->wanted;
 
-    if (!d->source || d->remote_ready || len > CLIP_LIMIT)
+    d->wanted = 0;
+    return wanted;
+}
+
+/** One kind of the client's clipboard came: give it to the programs that wait. */
+static void desktop_paste(struct rdp_desktop *base, uint32_t kind, const char *data, size_t len)
+{
+    struct desktop *d = (struct desktop *)base;
+    int i;
+
+    if (!(d->remote & kind) || (d->ready & kind))
         return;
-    copy = malloc(len + 1);
-    if (!copy)
-        len = 0;
-    if (len)
-        memcpy(copy, text, len);
-    d->remote = (struct text){copy, len};
-    d->remote_ready = 1;
-    if (d->clipout >= 0 && watch(d, d->clipout, EPOLLOUT) < 0)
-        close_fd(&d->clipout);
+    for (i = 0; i < CLIP_TYPES; i++)
+        if (clip_types[i].kind == kind)
+            d->have[i].data = clip_type_make(i, data, len, &d->have[i].len);
+    d->ready |= kind;
+    for (i = 0; i < PASTES; i++)
+        if (d->paste[i].fd >= 0 && clip_types[d->paste[i].type].kind == kind &&
+            watch(d, d->paste[i].fd, EPOLLOUT) < 0)
+            close_fd(&d->paste[i].fd);
 }
 
-/** Return the current complete local clipboard text, owned by the desktop. */
-static const char *desktop_clipboard(struct rdp_desktop *base, size_t *len)
+/** The kinds the desktop's programs copied. */
+static uint32_t desktop_clipboard(struct rdp_desktop *base)
+{
+    return ((struct desktop *)base)->local;
+}
+
+/** Read one kind of the desktop's clipboard over a pipe, without waiting for
+ * the program that owns it. */
+static void desktop_clip_fetch(struct rdp_desktop *base, uint32_t kind)
 {
     struct desktop *d = (struct desktop *)base;
+    int p[2], i, type = -1;
 
-    *len = d->local.len;
-    return d->local.data;
+    end_fetch(d, 0);
+    d->reading = kind;
+    for (i = CLIP_TYPES - 1; i >= 0; i--)
+        if (clip_types[i].kind == kind && d->mime[i])
+            type = i;
+    if (!(d->local & kind) || type < 0 || pipe2(p, O_CLOEXEC) < 0) {
+        end_fetch(d, 0);
+        return;
+    }
+    if (fcntl(p[0], F_SETFL, O_NONBLOCK) == 0 && watch(d, p[0], EPOLLIN) == 0) {
+        d->clipin = p[0];
+        d->heard_ms = event_time();
+        zwlr_data_control_offer_v1_receive(d->offer, d->mime[type], p[1]);
+    } else {
+        close(p[0]);
+        end_fetch(d, 0);
+    }
+    close(p[1]);
 }
 
-/** Accumulate the local selection up to the protocol's text limit. */
+/** Give what the last read brought to the caller. */
+static char *desktop_clip_data(struct rdp_desktop *base, size_t *len)
+{
+    struct desktop *d = (struct desktop *)base;
+    char *data = d->incoming.data;
+
+    *len = d->incoming.len;
+    d->incoming = (struct text){0};
+    return data;
+}
+
+/** Keep the client's text and picture if they came, and nothing else of its
+ * clipboard. */
+static void desktop_clip_left(struct rdp_desktop *base)
+{
+    struct desktop *d = (struct desktop *)base;
+    uint32_t keep = d->ready & (RDP_CLIP_TEXT | RDP_CLIP_IMAGE);
+    struct text have[CLIP_TYPES];
+    int i;
+
+    if (d->remote == keep)
+        return;
+    for (i = 0; i < CLIP_TYPES; i++)
+        if (clip_types[i].kind & keep) {
+            have[i] = d->have[i];
+            d->have[i] = (struct text){0};
+        }
+    desktop_clip_offer(base, keep);
+    for (i = 0; i < CLIP_TYPES; i++)
+        if (clip_types[i].kind & keep)
+            d->have[i] = have[i];
+    d->ready = keep;
+}
+
+/** Accumulate the desktop's clipboard up to what its kind may have. */
 static void read_selection(struct desktop *d)
 {
-    char buf[8192], *text;
+    static char buf[65536];
+    char *data;
     ssize_t n = read(d->clipin, buf, sizeof(buf));
 
     if (n < 0 && (errno == EAGAIN || errno == EINTR))
         return;
-    if (n > 0 && d->incoming.len + (size_t)n <= CLIP_LIMIT) {
-        text = realloc(d->incoming.data, d->incoming.len + (size_t)n);
-        if (text) {
-            memcpy(text + d->incoming.len, buf, (size_t)n);
-            d->incoming.data = text;
+    d->heard_ms = event_time();
+    if (n > 0 && d->incoming.len + (size_t)n <= clip_limit(d->reading)) {
+        data = realloc(d->incoming.data, d->incoming.len + (size_t)n);
+        if (data) {
+            memcpy(data + d->incoming.len, buf, (size_t)n);
+            d->incoming.data = data;
             d->incoming.len += (size_t)n;
             return;
         }
     }
-    close_fd(&d->clipin);
-    if (n == 0) {
-        d->local = d->incoming;
-        d->incoming = (struct text){0};
-        d->events |= RDP_DESKTOP_CLIP;
-    }
-    clear_text(&d->incoming);
+    if (n > 0)
+        fprintf(stderr, "rdp-session: clipboard: what the desktop copied is too large\n");
+    end_fetch(d, n == 0);
 }
 
-/** Drain the remote selection a pipeful at a time. */
-static void write_selection(struct desktop *d)
+/** Give a program the client's clipboard a pipeful at a time. */
+static void write_selection(struct desktop *d, int i)
 {
-    ssize_t n;
+    const struct text *t = &d->have[d->paste[i].type];
+    ssize_t n = 0;
 
-    if (d->written == d->remote.len) {
-        close_fd(&d->clipout);
-        return;
+    if (d->paste[i].written < t->len) {
+        n = write(d->paste[i].fd, t->data + d->paste[i].written, t->len - d->paste[i].written);
+        if (n < 0 && (errno == EAGAIN || errno == EINTR))
+            return;
     }
-    n = write(d->clipout, d->remote.data + d->written, d->remote.len - d->written);
-
-    if (n < 0 && (errno == EAGAIN || errno == EINTR))
-        return;
     if (n > 0)
-        d->written += (size_t)n;
-    if (n <= 0 || d->written == d->remote.len)
-        close_fd(&d->clipout);
+        d->paste[i].written += (size_t)n;
+    if (n <= 0 || d->paste[i].written == t->len)
+        close_fd(&d->paste[i].fd);
 }
 
 /** Bind only the private seat and the interfaces the bridge uses. */
@@ -534,11 +652,11 @@ static int desktop_dispatch(struct rdp_desktop *base)
     int wayland = wl_display_get_fd(d->display);
     struct epoll_event ev[4];
     struct epoll_event io = {.events = EPOLLIN, .data.fd = wayland};
-    int n, i;
+    int n, i, k, events;
+
     n = epoll_wait(base->fd, ev, 4, 0);
     if (n < 0)
         return errno == EINTR ? 0 : -errno;
-    d->events = 0;
     for (i = 0; i < n; i++) {
         int fd = ev[i].data.fd;
 
@@ -547,11 +665,14 @@ static int desktop_dispatch(struct rdp_desktop *base)
             return -EPIPE;
         if (fd == d->clipin)
             read_selection(d);
-        else if (fd == d->clipout)
-            write_selection(d);
         else if (fd == d->sound)
             d->events |= RDP_DESKTOP_AUDIO;
+        for (k = 0; k < PASTES; k++)
+            if (fd == d->paste[k].fd)
+                write_selection(d, k);
     }
+    if (d->clipin >= 0 && event_time() - d->heard_ms > SILENT_MS)
+        end_fetch(d, 0);
     if (wl_display_flush(d->display) < 0) {
         if (errno != EAGAIN)
             return -EPIPE;
@@ -559,7 +680,9 @@ static int desktop_dispatch(struct rdp_desktop *base)
     }
     if (epoll_ctl(base->fd, EPOLL_CTL_MOD, wayland, &io) < 0)
         return -errno;
-    return d->events;
+    events = d->events;
+    d->events = 0;
+    return events;
 }
 
 /** Read available interleaved signed 16-bit stereo PCM. */
@@ -593,9 +716,7 @@ static void desktop_close(struct rdp_desktop *base)
     close_fd(&base->fd);
     close_fd(&d->sound);
     close_fd(&d->clipin);
-    close_fd(&d->clipout);
-    clear_text(&d->local);
-    clear_text(&d->remote);
+    clear_remote(d);
     clear_text(&d->incoming);
     xkb_state_unref(d->state);
     xkb_context_unref(d->xkb);
@@ -614,8 +735,12 @@ static const struct rdp_desktop_ops desktop_ops = {
     .resize = desktop_resize,
     .reset_input = reset_input,
     .clipboard = desktop_clipboard,
+    .clip_fetch = desktop_clip_fetch,
+    .clip_data = desktop_clip_data,
     .clip_offer = desktop_clip_offer,
+    .clip_wanted = desktop_clip_wanted,
     .paste = desktop_paste,
+    .clip_left = desktop_clip_left,
     .audio = desktop_audio,
 };
 
@@ -695,12 +820,14 @@ static int connect_desktop(struct desktop *d)
 int rdp_desktop_start(struct rdp_desktop **out)
 {
     struct desktop *d = calloc(1, sizeof(*d));
-    int err;
+    int err, i;
 
     if (!d)
         return -ENOMEM;
     d->base.ops = &desktop_ops;
-    d->sound = d->clipin = d->clipout = -1;
+    d->sound = d->clipin = -1;
+    for (i = 0; i < PASTES; i++)
+        d->paste[i].fd = -1;
     d->base.fd = epoll_create1(EPOLL_CLOEXEC);
     d->xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
     err = d->base.fd < 0 || !d->xkb ? -ENOMEM : launch(d);

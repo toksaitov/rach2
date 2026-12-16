@@ -25,8 +25,9 @@ static int usage(void)
 {
     fprintf(stderr, "usage: rdp-cred [-f FILE] [-p PIDFILE] add [-s] USER\n"
                     "       rdp-cred [-f FILE] [-p PIDFILE] revoke USER\n"
-                    "       rdp-cred [-f FILE] [-p PIDFILE] allow|deny USER microphone|screen\n"
-                    "       rdp-cred [-f FILE] list\n");
+                    "       rdp-cred [-f FILE] [-p PIDFILE] allow|deny USER PERMISSION\n"
+                    "       rdp-cred [-f FILE] list\n"
+                    "permissions: microphone, screen, files, drives\n");
     return 2;
 }
 
