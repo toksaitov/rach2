@@ -532,6 +532,7 @@ in
             XDG_CURRENT_DESKTOP = "XFCE";
           };
           serviceConfig = {
+            Type = "exec";
             User = "%i";
             PAMName = "desktop-session";
             WorkingDirectory = "~";

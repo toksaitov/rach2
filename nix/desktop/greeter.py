@@ -31,10 +31,7 @@ def power(method):
 
 def submit(name, password):
     """Ask the login service to log `name` in with `password`."""
-    said = loginwindow.check("login " + name, password)
-    if said is None:
-        loginwindow.last_name(LAST, name)
-    return said
+    return loginwindow.check("login " + name, password, lambda: loginwindow.last_name(LAST, name))
 
 
 def main():
