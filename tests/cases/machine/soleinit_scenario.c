@@ -67,6 +67,12 @@ static const struct sole {
       {"files", "fuse cache: O_TMPFILE, the umask and fallocate passed"},
       {"truncate", "fuse cache: O_TRUNC carried by OPEN passed"},
       {"unmount", "FUSE CACHE OK"}}},
+    {"machine.fuse.uring",
+     "FUSE RING FAIL: ",
+     {{"device", "fuse ring: device integrity and lifetime passed"},
+      {"registration", "fuse ring: registrations and revocation passed"},
+      {"ring", "fuse ring: ring integrity and lifetime passed"},
+      {"unmount", "FUSE RING OK"}}},
     {"machine.containers.runtime",
      "RUNTIME FAIL: ",
      {{"user", "RUNTIME user: ok"},
@@ -100,6 +106,22 @@ static void part(struct lc *l, struct etude_case_machine *m, const struct sole *
               why[0] != '\0' ? why : "the machine ended before this part did");
 }
 
+/** Keep the guest's FUSE transport measurements in the scenario log. */
+static void fuse_ring_figures(struct lc *l)
+{
+    static const char *const keys[] = {
+        "fuse ring: device 4096 bytes: ", "fuse ring: device 131072 bytes: ",
+        "fuse ring: device daemon: ",     "fuse ring: ring 4096 bytes: ",
+        "fuse ring: ring 131072 bytes: ", "fuse ring: ring daemon: "};
+    char values[256];
+    size_t i;
+
+    for (i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        if (lc_text(l, "guest.1.console", keys[i], 0, values, sizeof(values)))
+            fprintf(stderr, "%s%s\n", keys[i], values);
+    }
+}
+
 /** Run the case's check in QEMU. libetude-case stops the machine on every
  * exit. */
 int etude_scenario(struct etude_case *c)
@@ -129,6 +151,8 @@ int etude_scenario(struct etude_case *c)
         if (lc_ok(&l) && lc_end(&l, guest, &end))
             lc_assert(&l, "power-off", end.end == ETUDE_END_SHUTDOWN,
                       "the machine did not power off");
+        if (strcmp(s->id, "machine.fuse.uring") == 0)
+            fuse_ring_figures(&l);
     }
     return lc_finish(&l);
 }
