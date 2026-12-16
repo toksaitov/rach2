@@ -1236,8 +1236,9 @@ int vfs_mount_view_new(struct vfs_mount *m);
  * every mount the caller sees below it does. VFS_MS_SHARED puts a mount in a
  * peer group, its own when it is in none; VFS_MS_SLAVE leaves it receiving
  * from the group it was in; VFS_MS_PRIVATE and VFS_MS_UNBINDABLE cut it off,
- * and the last refuses a bind of it too. 0, or -ENOMEM with nothing changed
- * (vfs_prop.c).
+ * and the last refuses a bind of it too. A change counts as one of the
+ * mount table of `m`'s namespace, which wakes its pollers (`mntns_touch`).
+ * 0, or -ENOMEM with nothing changed (vfs_prop.c).
  */
 int vfs_mount_propagation(struct vfs_mount *m, uint32_t type, int rec);
 
