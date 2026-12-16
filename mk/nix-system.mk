@@ -30,7 +30,7 @@ NIX_PACKAGES = build/nix/packages
 # The disks and the client that the cases of tests/system/rdp/clients use.
 NIX_RDP = build/nix/rdp
 
-.PHONY: nix-system nix-root nix-boot-check nix-release-check \
+.PHONY: nix-system nix-root nix-release nix-boot-check nix-release-check \
         nix-release-real-check nix-systemd-check nix-containers-check \
         nix-generations-check nix-tailscale-check nix-packages-check nix-desktop \
         nix-desktop-check nix-rdp-check nix-x86_64
@@ -49,6 +49,12 @@ nix-root: nix-system nix-init
 	@mkdir -p $(IMAGES_DIR)
 	sh nix/boot/mkroot.sh $(ARCH_BUILD)/nix-init/nix-init \
 	    "$$(readlink -f $(NIX_SYSTEM))" $(NIX_ROOT_IMAGE) $(NIX_ROOT_SIZE)
+
+# What tools/flow/release.sh installs on a machine, of the system that
+# NIX_MODULES names: the image with the list of the generation's store paths,
+# their sizes and what Nix has of them.
+nix-release: nix-root
+	sh nix/boot/closure.sh "$$(readlink -f $(NIX_SYSTEM))" $(NIX_ROOT_IMAGE) $(IMAGES_DIR)/nixos
 
 # NIX_CASES names some of the cases; all of them run without it.
 nix-boot-check: nix-x86_64 nix-init busybox utils rach2 $(E2FSCK_BIN) \
