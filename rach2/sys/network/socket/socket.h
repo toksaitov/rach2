@@ -750,8 +750,9 @@ uint16_t socket_tcp_hold(struct socket *sock, uint32_t offset, const uint8_t *da
  * before them is filled, and wake a reader. */
 void socket_tcp_release(struct socket *sock, uint32_t n);
 /**
- * Wait for stream bytes, the peer's FIN or the connection's end, as long as
- * SO_RCVTIMEO allows, and copy up to `len` bytes to `buf`, or SOCK_EAGAIN
+ * Wait for stream bytes, the peer's FIN or the connection's end, until
+ * `deadline`, which the call took once at its start (`socket_deadline`), and
+ * copy up to `len` bytes to `buf`, or SOCK_EAGAIN
  * when the time ran out first. Returns the count copied; 0 at the end of input,
  * the FIN with nothing buffered or a block a shutdown detached; with
  * nothing buffered on a reset or closed connection, the error recorded for
@@ -760,7 +761,7 @@ void socket_tcp_release(struct socket *sock, uint32_t n);
  * can no longer be brought in after the wait. With `peek` the bytes stay in
  * the ring for the next receive (MSG_PEEK), and the window does not change.
  */
-int socket_tcp_recv(struct socket *sock, uint8_t *buf, int len, int peek);
+int socket_tcp_recv(struct socket *sock, uint8_t *buf, int len, int peek, uint64_t deadline);
 /** `socket_tcp_recv` without the wait (MSG_DONTWAIT): SOCK_EAGAIN where it
  * would wait. */
 int socket_tcp_try_recv(struct socket *sock, uint8_t *buf, int len, int peek);
@@ -780,10 +781,10 @@ uint32_t socket_tcp_buffer(struct socket *sock, uint32_t off);
  * (MSG_WAITALL), until more than `have` bytes are queued: 1 when they are;
  * 0 when the input ended, the connection closed or has an error, or the
  * socket has no connection, which the receive leaves for the next call;
- * SOCK_EAGAIN when SO_RCVTIMEO's time ran out; -EINTR or the wait's error
- * on a signal.
+ * SOCK_EAGAIN when the receive's `deadline`, the one its first wait had,
+ * passed; -EINTR or the wait's error on a signal.
  */
-int socket_tcp_wait_more(struct socket *sock, uint32_t have);
+int socket_tcp_wait_more(struct socket *sock, uint32_t have, uint64_t deadline);
 /** Wake every waiter of `sock` on the peer's FIN or the connection's end. */
 void socket_tcp_fin(struct socket *sock);
 

@@ -1193,11 +1193,10 @@ void socket_tcp_release(struct socket *sock, uint32_t n)
  * too, so the ring is judged again after it, and bytes another reader took
  * meanwhile send this one back to the wait instead of reading as the end
  * of input. */
-int socket_tcp_recv(struct socket *sock, uint8_t *buf, int len, int peek)
+int socket_tcp_recv(struct socket *sock, uint8_t *buf, int len, int peek, uint64_t deadline)
 {
     struct tcb *tcb;
     uint32_t avail, copy_len;
-    uint64_t deadline;
     int rc;
 
     if (!sock)
@@ -1207,7 +1206,6 @@ int socket_tcp_recv(struct socket *sock, uint8_t *buf, int len, int peek)
     if (sock->tcb->state == TCP_LISTEN)
         return -ENOTCONN;
 
-    deadline = socket_deadline(sock, 0);
     for (;;) {
         rc = socket_wait(sock, tcp_recv_ready, sock, deadline);
         if (rc < 0) {
@@ -1375,7 +1373,7 @@ static int tcp_more_ready(void *arg)
            tcb->state == TCP_CLOSED || tcb->so_error != 0;
 }
 
-int socket_tcp_wait_more(struct socket *sock, uint32_t have)
+int socket_tcp_wait_more(struct socket *sock, uint32_t have, uint64_t deadline)
 {
     struct tcp_more m;
     int rc;
@@ -1384,7 +1382,7 @@ int socket_tcp_wait_more(struct socket *sock, uint32_t have)
         return 0;
     m.sock = sock;
     m.have = have;
-    rc = socket_wait(sock, tcp_more_ready, &m, socket_deadline(sock, 0));
+    rc = socket_wait(sock, tcp_more_ready, &m, deadline);
     if (rc < 0) {
         return rc;
     }
