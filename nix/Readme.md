@@ -38,6 +38,18 @@ sh nix/reference/run.sh click 13 13      # the menu
 
 At boot Rach2 shows the login window, which asks an account's name and password; the account's Xfce follows, and the window is back when the user logs out. Root, a system account and an account with a locked password do not log in there. A boot with `rach2.desktop=console` on the kernel's line starts no login window and leaves the screen to the console's login, where root and `test` log in with the development passwords of `krffs/shadow`. Over SSH, root takes the keys of `krffs/authorized_keys` and `test` those of `krffs/test_authorized_keys`, which `krffs/gen_demo_key.sh` writes, as on every image of the tree; a tree without them gives the public halves of `krffs/rach2_demo_ed25519` and `krffs/rach2_test_ed25519`.
 
+`make ARCH=x86_64 nix-desktop`, on the testing host, writes a disk with this system, and [run.sh](../tests/system/installed-desktop/run.sh) boots it on Rach2 in QEMU and works it from a shell as `reference/run.sh` works the reference:
+
+```sh
+t=tests/system/installed-desktop/run.sh
+sh $t start                    # to the login window
+sh $t login                    # test, its password typed at the window
+sh $t app xfce4-terminal       # a program in that desktop
+sh $t shot build/tmp/screen.png
+sh $t ssh journalctl -b -p err
+sh $t stop
+```
+
 Alt+Shift moves to the next keyboard, of US, Russian and Kyrgyz. The menu's Language, under Settings and named in the session's language, sets the account's language for its next login; `rach2-language` is the same from a shell. The wallpaper and the theme are the GNU root's, and Xfce's Desktop settings choose among its six paintings. The theme is dark, and so is the colour scheme that programs read from the desktop, by which LibreOffice chooses its icons; a light theme picked in Appearance sets no preference, which programs take as light.
 
 A double click in the file manager opens a PDF in Firefox; a document, Microsoft's among them, in LibreOffice where its module is added; a video or a sound in VLC where its module is added, and otherwise in mpv, which plays in one window; an archive in File Roller, which lists its files; a text or a script in Mousepad; and a folder in the file manager. An executable file, an AppImage among them, runs instead. These are `xdg.mime.defaultApplications` in `desktop/default.nix`. A type they do not name takes the default of the type it descends from, as C source takes text's, unless a program's entry names it, as Calc's names CSV. mpv is set to draw in software where there is no GPU, which it otherwise refuses with a black picture.
