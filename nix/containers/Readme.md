@@ -20,7 +20,7 @@ For everyday use, log in as `test` and run `docker info`. Only that development 
 
 On the Linux reference, Docker 29.10.1 and containerd 2.4.1 passed the fixture with native snapshots and cgroup v2. The second build reused both the RUN and COPY steps and gave the same image ID. The outside peer saw the source translated to the host's address. The container restarted after dockerd and read its saved volume. Removing the test networks removed their bridge interfaces and nftables rules.
 
-On Rach2, [the engine check](../../tests/system/containers/runtime/Readme.md) runs containers through Docker and containerd on native snapshots, with no network: exec, the daemons' restarts, a named volume and a build. `prove.sh` passes its pull and build there and stops at its first network step, where `ip link add` with `netns` answers `Invalid "netns" value`.
+On Rach2, [the engine check](../../tests/system/containers/runtime/Readme.md) runs containers through Docker and containerd on native snapshots, with no network: exec, the daemons' restarts, a named volume and a build. `prove.sh` passes there whole, and [the checks of limits, storage and networks](../../tests/system/containers/docker/Readme.md) pass beside it.
 
 ## Interfaces
 
