@@ -213,6 +213,7 @@ static void ip_deliver_path(const uint8_t *data, uint16_t total_len, int to_broa
     if (!ip_hooks_rx(NET_HOOK_LOCAL_IN, &data, &total_len, &mark, ct)) {
         return;
     }
+    ip_rx_mark = mark;
     hdr_len = (uint16_t)((data[0] & 0x0F) * 4);
     src_ip = read32be(data + 12);
     dst_ip = read32be(data + 16);

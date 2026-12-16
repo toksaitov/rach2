@@ -285,9 +285,10 @@ struct netns;
  * leaves NULL, so that what the stack sends of its own on the way, a
  * neighbour's solicitation, is not judged as the socket's.
  *
- * `rx_mark` is the mark of the datagram `ip_rx` is receiving: the one the
- * loopback backlog kept, or 0 from a card, as the hooks of PRE_ROUTING
- * leave it, which the hooks of LOCAL_IN see.
+ * `rx_mark` is the mark of the datagram `ip_rx` or `ip6_rx` is receiving: the
+ * one the loopback backlog kept, or 0 from a card, as the hooks of PRE_ROUTING
+ * leave it, which the hooks of LOCAL_IN see, and then as those leave it,
+ * which a socket's filter reads (SKF_AD_MARK).
  *
  * Each is set only with interrupts off, and back to what it was before
  * interrupts are on again.
