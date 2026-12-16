@@ -6,6 +6,22 @@
 
 struct netns;
 struct socket;
+struct genl_msg;
+struct nlattr;
+
+/** Read a nonempty terminated object name with no embedded NUL. */
+const char *nft_name(const struct nlattr *attr);
+
+/** Return whether two object names are equal. */
+int nft_equal(const char *a, const char *b);
+
+/** Append a network-order integer attribute to an nf_tables reply. */
+void nft_put64(struct genl_msg *msg, unsigned attr, uint64_t n);
+void nft_put32(struct genl_msg *msg, unsigned attr, uint32_t n);
+
+/** Start an nf_tables reply using the nfgenmsg header. */
+void nft_reply_begin(struct genl_msg *msg, unsigned type, uint8_t family, uint32_t seq,
+                     uint16_t flags);
 
 #define NFNL_SUBSYS_NFTABLES 10u
 
