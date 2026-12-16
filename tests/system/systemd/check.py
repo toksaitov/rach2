@@ -112,10 +112,10 @@ class Machine:
         self.expect("assword: ")
         with open(PASSWORD, encoding="ascii") as f:
             self.type(f.read().strip())
-        self.expect("[#] ")
+        self.expect(r"\]#")
         self.type("exec env -i PATH=$PATH TERM=dumb HOME=/root PS1= bash --norc --noediting")
-        self.type("stty -echo; export SYSTEMD_PAGER=cat SYSTEMD_COLORS=0; echo READY")
-        self.expect("(?m)^READY$")
+        self.type("stty -echo; export SYSTEMD_PAGER=cat SYSTEMD_COLORS=0; echo REA''DY")
+        self.expect("READY\n")
 
     def do(self, line):
         """Run a line in the shell; returns what it printed and its status."""
