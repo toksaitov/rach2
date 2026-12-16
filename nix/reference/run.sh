@@ -224,10 +224,12 @@ case $command in
         done
         # The unit lasts while any of its processes do, so that a launcher
         # that exits once its program has started, as Code's does, does not
-        # take the program down with it.
+        # take the program down with it. The login shell puts the system's
+        # language in place of the session's, which the user's systemd has.
         guest "systemd-run -q --user --machine=desktop@ --collect \
             -p ExitType=cgroup -- \
-            /run/current-system/sw/bin/bash -lc 'exec \"\$@\"' app $line" < /dev/null
+            /run/current-system/sw/bin/bash -lc 'export \"\$(systemctl --user show-environment |
+            grep ^LANG=)\"; exec \"\$@\"' app $line" < /dev/null
         ;;
     shot)
         [ "$#" -eq 1 ] || fail "shot needs a file"
