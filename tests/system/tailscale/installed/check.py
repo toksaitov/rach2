@@ -111,6 +111,35 @@ def reject_other_interface(machine):
         machine.do("ip link del site-in; kill $site; wait $site; rm -f /run/tailnet-site-pid", None)
 
 
+def literal(text):
+    """Return an extended regular expression that matches `text` alone."""
+    return "".join(c if c.isalnum() or c == ":" else f"[{c}]" for c in text)
+
+
+def endpoint(address):
+    """Return an extended regular expression for `address` and a port, as
+    Tailscale's filter writes them in a record of a packet."""
+    return literal(f"[{address}]" if ":" in address else address) + ":"
+
+
+def denial(machine, node):
+    """Return a command that waits for tailscaled's record of its filter
+    dropping a TCP packet of the denied peer to port 22 of the node, the
+    address the tailnet dials, among the records after this call."""
+    status = json.loads(machine.do("tailscale status --json"))
+    sources = [address for peer in (status.get("Peer") or {}).values()
+               if peer.get("HostName") == "denied" for address in peer.get("TailscaleIPs") or ()]
+    require(sources, f"the node has no address of the denied peer: {status.get('Peer')}")
+    target = node.splitlines()[-1].split()[1]
+    shown = machine.do("journalctl -b -u tailscaled -n 1 --show-cursor --no-pager")
+    cursor = re.search(r"(?m)^-- cursor: (\S+)$", shown)
+    require(cursor, f"tailscaled's journal gave no cursor: {shown}")
+    record = ("Drop: TCP[{](" + "|".join(endpoint(a) for a in sources) + ")[0-9]+ > " +
+              endpoint(target) + "22[}] [0-9]+ no rules matched")
+    return (f"until journalctl -u tailscaled --after-cursor={shlex.quote(cursor[1])} --no-pager | "
+            f"grep -qE {shlex.quote(record)}; do sleep 1; done")
+
+
 def ready(machine, peer):
     """Wait for the enrolled node or open a connection on the direct-only path."""
     if machine.direct:
@@ -184,13 +213,13 @@ def check(machine, work):
     require(boot_id(machine.do(boot_cmd), "the console") == boot, "SSH read another boot ID")
     print("tailscale-installed: SSH from the allowed peer", flush=True)
     if not machine.direct:
+        dropped = denial(machine, node)
         refused = subprocess.run([*ssh, "-p", str(denied), "root@127.0.0.1", boot_cmd],
                                  capture_output=True, text=True, check=False)
         require(refused.returncode != 0 and not refused.stdout.strip(),
                 f"SSH accepted the denied peer: {refused.stdout}")
-        # The node's own word that its filter dropped the connection.
-        machine.do("until journalctl -b -u tailscaled --no-pager | grep -F 'Drop: TCP{' | "
-                   "grep -qF 'no rules matched'; do sleep 1; done")
+        # The node's own word that its filter dropped this connection.
+        machine.do(dropped)
         reject_other_interface(machine)
         print("tailscale-installed: denied peer and site-link source", flush=True)
     machine.do("ip link set eth0 down && ip -4 addr flush dev eth0 scope global && "
