@@ -14,7 +14,7 @@ On the Linux reference Firefox handed the language links to the installed Telegr
 
 On Rach2, on the installed system's desktop in QEMU, the script passed. Telegram opened on its welcome window, and Start Messaging offered to sign in by QR code, phone number or passkey. The language links offered the Russian pack, 99% complete, and the Kyrgyz one, 28%, and the Kyrgyz menus were still there after a restart. A language link that starts Telegram only opens its window, and a second click shows the offer. The Linux reference does the same.
 
-On the Lenovo, on 2026-12-17, the script passed with the same offers, and Kyrgyz was kept after a restart. Telegram fetches a language pack after it is applied: the Russian one showed some 25 seconds later, the Kyrgyz one within 3.
+On the Lenovo, on 2026-12-17, the script passed with the same offers, and Kyrgyz was kept after a restart. Telegram fetches a language pack once it is applied, so the window changes its language some seconds later.
 
 ## Tests
 

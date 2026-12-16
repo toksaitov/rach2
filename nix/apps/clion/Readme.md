@@ -13,3 +13,5 @@ Run `sh nix/apps/jetbrains/prove.sh clion BUILD/clion-project` from the desktop,
 In the Linux reference, the Nova backend started with ICU available and CLion opened its English User Agreement. The in-IDE case follows the owner's acceptance and activation. `sh nix/apps/jetbrains/prove-toolchains.sh clion` built and ran both revisions, and GDB stopped in the Debug build and read `value = 42`.
 
 On Rach2 in QEMU, with 8 GiB, CLion opened the same English User Agreement within 45 seconds, with its Nova backend started beside it, 1.1 GiB and 0.7 GiB resident, and both ended on Exit. `prove-toolchains.sh clion` built and ran both revisions, and GDB stopped in the Debug build at the print line and read `value = 42`.
+
+On the Lenovo, on 2026-12-17, `prove-toolchains.sh clion` passed, and CLion opened the User Agreement, holding 1.0 GiB resident a minute after its start, with 0.6 GiB more in its backend.

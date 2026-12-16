@@ -22,4 +22,6 @@ In the Linux reference, `unityhub` opened its English software terms as the desk
 
 On Rach2 in QEMU, Hub 4.0.3 opened its English software terms within 40 seconds, holding 0.26 GiB resident, with its icon in the panel's tray. Agree stays off until the terms are scrolled to the end, and Disagree ends the Hub. Its translations are English, French, German, Japanese, Korean, Russian, Spanish and Chinese, simplified and traditional.
 
+On the Lenovo, on 2026-12-17, the Hub opened its software terms. `check-editor.sh` found 69 GiB free on the data partition and named `Mesa Intel(R) HD Graphics 4400 (HSW GT2)` with OpenGL 4.6. No terms were accepted and no Editor was installed.
+
 At the Lenovo sitting, the owner signs in, installs the selected Editor and opens a small 3D project. Add a cube to the scene, enter and leave Play mode, save the scene, close the Editor and reopen the project. Build a Linux player for that scene and run it. Record the renderer, peak storage during installation, memory use and whether the saved project reopened.
