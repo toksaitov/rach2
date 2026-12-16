@@ -266,26 +266,31 @@ for row do
             fi
             ;;
         user-test)
-            {
-                units desktop-greeter rdpd docker tailscaled &&
+            # rdpd waits for the certificate that prepare.sh makes.
+            if {
+                units desktop-greeter docker tailscaled &&
                     remote 'grep -qx lenovo /etc/user-test' &&
                     sh tests/fixtures/user-test/prepare.sh lenovo sh "$driver" ssh &&
                     remote "rach2-bootctl status | grep -qx 'bootctl: next_entry: candidate'"
-            } > "$out/$row.check" 2>&1 || result=1
-            # The restart the tester makes, which must start the same root.
-            restart 'systemctl reboot' "$row-again"
-            start
-            # shellcheck disable=SC2016 # the guest's shell expands it
-            {
-                remote "grep -w 'rach2.slot=trialroot' /proc/cmdline &&
-                    test \"\$(readlink -f /run/current-system)\" = '$(cat "$payload/$row.generation")'" &&
-                    units desktop-greeter rdpd docker &&
-                    remote 'for u in desktop second test; do
-                            test "$(getent shadow $u | cut -d: -f2)" = "$(cat /root/user-test/$u)"
-                        done && echo "visit: user-test: the restart kept the passwords"' &&
-                    remote "rach2-bootctl status | grep -qxF 'bootctl: next_entry: empty (a trial was consumed)'" &&
-                    echo 'visit: user-test: the restart started the trial root again'
-            } >> "$out/$row.check" 2>&1 || result=1
+            } > "$out/$row.check" 2>&1; then
+                # The restart the tester makes, which must start the same root.
+                restart 'systemctl reboot' "$row-again"
+                start
+                remote 'test -e /run/current-system' || control=bootctl reboot=reboot
+                # shellcheck disable=SC2016 # the guest's shell expands it
+                {
+                    remote "grep -w 'rach2.slot=trialroot' /proc/cmdline &&
+                        test \"\$(readlink -f /run/current-system)\" = '$(cat "$payload/$row.generation")'" &&
+                        units desktop-greeter rdpd docker &&
+                        remote 'for u in desktop second test; do
+                                test "$(getent shadow $u | cut -d: -f2)" = "$(cat /root/user-test/$u)"
+                            done && echo "visit: user-test: the restart kept the passwords"' &&
+                        remote "rach2-bootctl status | grep -qxF 'bootctl: next_entry: empty (a trial was consumed)'" &&
+                        echo 'visit: user-test: the restart started the trial root again'
+                } >> "$out/$row.check" 2>&1 || result=1
+            else
+                result=1
+            fi
             ;;
         rdp)
             units desktop-greeter rdpd > "$out/$row.check" 2>&1 || result=1
