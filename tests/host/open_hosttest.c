@@ -2714,6 +2714,22 @@ int procfs_open_ns(int pid, int kind, int flags)
     return -ENOENT;
 }
 
+/** No row's mount is nsfs, so no namespace is held through it. */
+const struct vfs_type vfs_nsfs_type = {.name = "nsfs"};
+
+/** Nothing: the model's namespaces are the first ones. */
+void ns_get(struct ns_common *c)
+{
+    (void)c;
+}
+
+/** NULL: the model has no file of a namespace. */
+struct ns_common *nsfs_node_ns(void *node)
+{
+    (void)node;
+    return NULL;
+}
+
 /** No proc data file has a private mode in the model. */
 uint32_t procfs_owner_mode(int procfile)
 {
