@@ -24,18 +24,21 @@ struct netdev_link_args;
  * RTM_GETNEIGH, RTM_GETRULE (Linux's three rules), RTM_GETQDISC (`noqueue` on
  * each interface) and RTM_GETNETCONF; and, for one object, RTM_GETLINK by an
  * interface's index or name, RTM_GETROUTE for a destination (`ip route get`)
- * and RTM_GETNETCONF by an index. The changes RTM_NEWLINK and RTM_SETLINK (an
- * interface up or down, its MTU, link mode and operstate), RTM_NEWADDR,
- * RTM_DELADDR, RTM_NEWROUTE, RTM_DELROUTE, RTM_NEWNEIGH and RTM_DELNEIGH are
- * made for a privileged caller through the operations the ioctls use, and
- * refused with EPERM for any other; an MTU out of the interface's range is
- * EINVAL. RTM_NEWLINK and RTM_SETLINK move an interface to the network
- * namespace IFLA_NET_NS_PID or IFLA_NET_NS_FD names (`netdev_move`).
- * A RTM_NEWLINK with NLM_F_CREATE that names no interface there is makes one
- * of the kind its IFLA_LINKINFO names, through the kinds of link registered
- * (`netdev_register_link_kind`, netdev.h), and RTM_DELLINK removes one a
- * kind made; any other kind, and any other interface, is EOPNOTSUPP.
- * Another request is answered with an NLMSG_ERROR of EOPNOTSUPP. Each
+ * and RTM_GETNETCONF by an index; RTM_GETNEIGH of the family AF_BRIDGE lists
+ * the bridges' forwarding databases. The changes RTM_NEWLINK and RTM_SETLINK
+ * (an interface up or down, its MTU, link mode and operstate, the station
+ * address of one a kind made, and with IFLA_MASTER the bridge it is a port
+ * of), RTM_NEWADDR, RTM_DELADDR, RTM_NEWROUTE, RTM_DELROUTE, RTM_NEWNEIGH
+ * and RTM_DELNEIGH are made for a privileged caller through the operations
+ * the ioctls use, and refused with EPERM for any other; an MTU out of the
+ * interface's range is EINVAL. RTM_NEWLINK and RTM_SETLINK move an interface
+ * to the network namespace IFLA_NET_NS_PID or IFLA_NET_NS_FD names
+ * (`netdev_move`). A RTM_NEWLINK with NLM_F_CREATE that names no interface
+ * there is makes one of the kind its IFLA_LINKINFO names, through the kinds
+ * of link registered (`netdev_register_link_kind`, netdev.h), "veth" and
+ * "bridge" among them, and RTM_DELLINK removes one a kind made; any other
+ * kind, and any other interface, is EOPNOTSUPP. Another request is answered
+ * with an NLMSG_ERROR of EOPNOTSUPP. Each
  * request is about the caller's network namespace, its interfaces and its
  * own addresses, neighbours, routes and rules, the caller's being the
  * namespace the socket was made in.
@@ -48,8 +51,8 @@ struct netdev_link_args;
  * RTNLGRP_IPV6_IFADDR, an IPv6 address's again when its state or lifetimes
  * change; RTM_NEWROUTE and RTM_DELROUTE in RTNLGRP_IPV4_ROUTE and
  * RTNLGRP_IPV6_ROUTE; and RTM_NEWNDUSEROPT in RTNLGRP_ND_USEROPT with each
- * RDNSS and DNSSL option of a router advertisement. No interface is ever
- * removed, so no RTM_DELLINK is sent, and neighbours are not announced. A
+ * RDNSS and DNSSL option of a router advertisement. An interface's removal
+ * sends no RTM_DELLINK, and neighbours are not announced. A
  * socket whose queue of notifications would pass NL_NOTIFY_QUEUE_MAX bytes
  * misses the next one and its next receive fails with ENOBUFS, unless it
  * set NETLINK_NO_ENOBUFS.

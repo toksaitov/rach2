@@ -204,6 +204,22 @@ Linux's 25 eight-byte words, the rest 0, which
 prints, and
 .Dv IFLA_STATS
 with the same counters cut to their low 32 bits, as Linux cuts them.
+An interface a kind made has
+.Dv IFLA_LINKINFO
+with the kind in
+.Dv IFLA_INFO_KIND ,
+and a
+.Xr veth 4
+end
+.Dv IFLA_LINK ,
+its peer's index; a port of a
+.Xr bridge 4
+has
+.Dv IFLA_MASTER ,
+the bridge's index, and
+.Dv IFLA_INFO_SLAVE_KIND
+in its
+.Dv IFLA_LINKINFO .
 Without it, the one message of the interface whose index the
 .Vt struct ifinfomsg
 names, or with an index of 0, whose name an
@@ -398,6 +414,11 @@ or an
 attribute names it, and none for the proxy table, which this kernel does
 not have.
 For
+.Dv AF_BRIDGE
+(7), the rows of the bridges' forwarding databases, as
+.Xr bridge 4
+describes them.
+For
 .Dv AF_INET6
 or any, each entry of IPv6's neighbour cache, with its
 .Dv NDA_LLADDR
@@ -437,6 +458,17 @@ in the change mask, and set its MTU to
 .Dv IFLA_MTU ,
 from 68 to 1500 on a card and only 65536 on
 .Li lo .
+An interface a kind made takes
+.Dv IFLA_ADDRESS
+as its station address: six bytes, else
+.Er EINVAL ,
+of a unicast address, else
+.Er EADDRNOTAVAIL .
+.Dv IFLA_MASTER
+makes the interface a port of the bridge of that index, or with 0 of
+none, as
+.Xr bridge 4
+describes.
 .Dv IFLA_LINKMODE
 is a one-byte policy: 0 for the default, 1 for userspace authorization.
 A running link in mode 1 starts dormant, and
@@ -489,9 +521,17 @@ names in
 as
 .Ql ip link add NAME type KIND
 asks, or remove one a kind made.
-No kind is built in yet, so each is
+The kinds are
+.Ql veth ,
+a pair of interfaces
+.Pq Xr veth 4 ,
+and
+.Ql bridge
+.Pq Xr bridge 4 ;
+another is
 .Er EOPNOTSUPP ,
-as Linux answers a type it has no module for.
+as Linux answers a type it has no module for, and so is the removal of
+an interface no kind made.
 .Dv NLM_F_EXCL
 with an interface of the name there is
 .Er EEXIST ,
@@ -701,9 +741,11 @@ sends one for each.
 .Pp
 A caller without privilege is refused each with
 .Er EPERM .
-Each request is about the caller's network namespace: its interfaces,
-addresses, neighbours, routes, rules and tables, which another namespace
-does not see.
+Each request is about the network namespace its socket was made in,
+which the socket keeps while it is open, so that a program that made a
+socket in a container's namespace and went back still works on the
+container's: its interfaces, addresses, neighbours, routes, rules and
+tables, which another namespace does not see.
 In a namespace other than the first, privilege in the user namespace that
 owns it is enough, and its own
 .Ql lo ,
@@ -769,7 +811,7 @@ with sequence number and port id 0:
 .Dv RTM_NEWLINK
 when an interface goes up or down, its card's link does, or its MTU,
 link mode or operational state changes.
-No interface is ever removed, so
+An interface's removal is not announced:
 .Dv RTM_DELLINK
 is never sent.
 .It Dv RTNLGRP_IPV4_IFADDR No (5) , Dv RTNLGRP_IPV6_IFADDR No (9)
@@ -841,6 +883,8 @@ reports the kernel.
 .Xr send 2 ,
 .Xr setsockopt 2 ,
 .Xr socket 2 ,
+.Xr bridge 4 ,
+.Xr veth 4 ,
 .Xr proc 5 ,
 .Xr sysfs 5 ,
 .Xr genetlink 7 ,
