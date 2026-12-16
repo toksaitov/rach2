@@ -107,6 +107,24 @@ chord()
         \;) echo semicolon ;;
         =) echo equal ;;
         \') echo apostrophe ;;
+        '!') echo shift+1 ;;
+        @) echo shift+2 ;;
+        '#') echo shift+3 ;;
+        '$') echo shift+4 ;;
+        %) echo shift+5 ;;
+        ^) echo shift+6 ;;
+        '*') echo shift+8 ;;
+        '(') echo shift+9 ;;
+        ')') echo shift+0 ;;
+        +) echo shift+equal ;;
+        '[') echo bracket_left ;;
+        ']') echo bracket_right ;;
+        '{') echo shift+bracket_left ;;
+        '}') echo shift+bracket_right ;;
+        '?') echo shift+slash ;;
+        '~') echo shift+grave_accent ;;
+        '`') echo grave_accent ;;
+        \\) echo backslash ;;
         *) fail "type: no key for '$1'" ;;
     esac
 }
