@@ -14,9 +14,10 @@
 # since an earlier default. It runs labwc with xfce4-session as its primary
 # client, so that logging out of Xfce ends the compositor. Run again with
 # --session, as that client, it gives the user's systemd and D-Bus the
-# session's variables, marks a dark theme as dark for the portals, starts the
-# target that stands for a graphical session, under which the portals run,
-# runs xfce4-session and, once the user has logged out, stops that target.
+# session's variables, marks a dark theme as dark for the portals, puts the
+# keyboard's mark on a panel made before it, starts the target that stands
+# for a graphical session, under which the portals run, runs xfce4-session
+# and, once the user has logged out, stops that target.
 
 set -eu
 
@@ -29,6 +30,7 @@ if [ "${1:-}" = --session ]; then
         XDG_CONFIG_DIRS XDG_DATA_DIRS XDG_MENU_PREFIX DESKTOP_SESSION \
         LANG LANGUAGE LC_MESSAGES GDK_BACKEND QT_QPA_PLATFORM
     /etc/xdg/rach2-xfce/dark-scheme
+    /etc/xdg/rach2-xfce/keyboard-mark
     systemctl --user start nixos-fake-graphical-session.target
     # The panel loads its plugins one at a time, and the PulseAudio plugin's
     # load waits for the notification server, which D-Bus starts at its

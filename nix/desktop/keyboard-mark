@@ -1,0 +1,44 @@
+#!/bin/sh
+#
+# keyboard-mark: put the keyboard's mark on the top panel of an account whose
+# panel was made before the mark existed, once.
+#
+# Usage: keyboard-mark
+#
+# Every Xfce session runs it on its own session bus before xfce4-session:
+# rach2-xfce at the machine and rdp-xfce over the remote desktop, which keeps
+# its settings apart. A panel that the session makes from the defaults has
+# the mark already, so an account with no panel yet is only noted as done;
+# one whose panel-1 has no mark gets it before the clock, or last. The note,
+# a file beside the panel's settings, keeps the mark from coming back once
+# the user has removed it. It always exits 0.
+
+note=${XDG_CONFIG_HOME:-$HOME/.config}/xfce4/panel/rach2-keyboard-mark
+[ -e "$note" ] && exit 0
+
+if xfconf-query -c xfce4-panel -p /panels > /dev/null 2>&1; then
+    props=$(xfconf-query -c xfce4-panel -l -v 2> /dev/null) || exit 0
+    if ! printf '%s\n' "$props" | grep -q '^/plugins/plugin-[0-9]* *rach2-keyboard$'; then
+        ids=$(xfconf-query -c xfce4-panel -p /panels/panel-1/plugin-ids 2> /dev/null |
+            grep -x '[0-9][0-9]*') || exit 0
+        last=$(printf '%s\n' "$props" | sed -n 's,^/plugins/plugin-\([0-9][0-9]*\)[ /].*,\1,p' |
+            sort -n | tail -n 1)
+        new=$((${last:-0} + 1))
+        clock=$(printf '%s\n' "$props" |
+            sed -n 's,^/plugins/plugin-\([0-9][0-9]*\) *clock$,\1,p' | head -n 1)
+        set --
+        for id in $ids; do
+            [ "$id" = "$clock" ] && set -- "$@" -t int -s "$new"
+            set -- "$@" -t int -s "$id"
+        done
+        case " $* " in
+            *" $new "*) ;;
+            *) set -- "$@" -t int -s "$new" ;;
+        esac
+        xfconf-query -c xfce4-panel -p "/plugins/plugin-$new" -n -t string -s rach2-keyboard &&
+            xfconf-query -c xfce4-panel -p /panels/panel-1/plugin-ids --force-array "$@" ||
+            exit 0
+    fi
+fi
+mkdir -p "${note%/*}" && : > "$note"
+exit 0

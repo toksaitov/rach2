@@ -140,6 +140,8 @@ A desktop begins on the layout the client names, which its keymap adds
 when the system lacks it, and keeps the layout in use when a client of
 the same layout connects again.
 The client's Caps Lock and Num Lock change no layout.
+The Xfce desktop's panel shows the layout in use, and a click on it moves
+to the next.
 Characters an input method types arrive as they are.
 The desktop has sound and the client's size, which follows a window the
 client resizes.
@@ -278,12 +280,12 @@ it is
 .It Pa rdp-keyboard
 In an Xfce session's runtime directory, the layout in use by xkb's
 name, as
-.Ql ru .
+.Ql ru ,
+which the panel shows.
 The session's
 .Nm rdp-session
-takes
-.Dv SIGUSR1
-as a wish for the next layout.
+moves to the next layout on
+.Dv SIGUSR1 .
 .El
 .Sh EXIT STATUS
 .Nm

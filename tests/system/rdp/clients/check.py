@@ -303,7 +303,7 @@ def xfce(guest, encoder="software"):
 
 def keyboard(guest):
     """Type by scan codes in each of the system's keyboards, which Alt+Shift
-    and the session's SIGUSR1 switch, and require the file the panel's mark
+    and a click on the panel's mark switch, and require the file the mark
     reads to name the one in use: after a client's lock sync, which keeps
     it, after a reconnection, and for clients of each layout, one of which
     the system lacks and the keymap adds. Each connection leaves its text
@@ -321,16 +321,17 @@ def keyboard(guest):
         """Connect a client of the Windows layout `layout` and run `commands`."""
         guest.client("frame", *commands, options=("/size:1366x768", f"/kbd:layout:{layout}"))
 
-    next_layout = "run " + shlex.join([*guest.ssh, f"pkill -USR1 -u {USER} -x rdp-session"])
+    # The mark, between the volume and the clock, left of the user's name.
+    panel_mark = "click 1231 13"
     # qwe, then Russian and Kyrgyz after Alt+Shift and Shift+Alt, with Caps
-    # Lock on from the client for one key, then the session's next layout.
+    # Lock on from the client for one key, then the next after a click.
     client("0x0409", "pixel 550 375 ffffff", "click 550 375", select,
            "key 0x10 0x11 0x12", mark("us"), switch, mark("ru"), "key 0x10 0x11 0x12",
            "locks caps", "key 0x10", "locks", mark("ru"), "chord 0x2a 0x38", mark("kg"),
            "key 0x0c 0x0d 0x2b", switch, mark("us"), "key 0x10", select, COPY,
            "expect-clip qwe\u0439\u0446\u0443\u0419\u04e9\u04a3\u04afq",
-           next_layout, mark("ru"))
-    print("rdp-installed: Alt+Shift, the mark's signal and a lock sync switch the keyboards")
+           panel_mark, mark("ru"))
+    print("rdp-installed: Alt+Shift and the panel's mark switch the keyboards, a lock sync not")
     # A client of the same layout finds Russian in use, and one of another
     # layout begins on its own, the keymap adding German.
     client("0x0409", mark("ru"), "key 0x10", switch, mark("kg"), switch, mark("us"),

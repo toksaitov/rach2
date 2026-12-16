@@ -1043,8 +1043,8 @@ static const struct rdp_desktop_ops desktop_ops = {
 /**
  * Tell the desktop's programs, by RACH2_KEYBOARD, the file that names the
  * layout in use, which the panel's mark shows, and, by RACH2_KEYBOARD_PID,
- * this process, which takes SIGUSR1 as a wish for the next layout. Without
- * a runtime directory there is no file.
+ * this process, which moves to the next layout on SIGUSR1. Without a
+ * runtime directory there is no file.
  */
 static void keyboard_mark(struct desktop *d)
 {

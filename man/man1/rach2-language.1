@@ -1,4 +1,4 @@
-.Dd December 16, 2026
+.Dd December 17, 2026
 .Dt RACH2-LANGUAGE 1
 .Os
 .Sh NAME
@@ -44,6 +44,15 @@ The languages are:
 .Pp
 A program with no Kyrgyz catalogue shows Russian, and one with neither
 shows English.
+.Pp
+The keyboards are the same in every language: US English, Russian and
+Kyrgyz.
+Alt+Shift moves to the next, as does a click on the mark at the right of
+the top panel, which shows the one in use as EN, RU or KG.
+Over the remote desktop, where Alt is Option on a Mac, the session begins
+on the client's own layout, as
+.Xr rdpd 8
+says.
 .Sh ENVIRONMENT
 .Bl -tag -width Ds
 .It Ev LANG
@@ -65,4 +74,5 @@ It exits 1 when the window was closed without a choice or
 AccountsService did not save it, and 2 after a wrong command line.
 .Sh SEE ALSO
 .Xr zenity 1 ,
-.Xr desktop 7
+.Xr desktop 7 ,
+.Xr rdpd 8
