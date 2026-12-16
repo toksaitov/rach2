@@ -1001,13 +1001,20 @@ static int32_t dsp_space(struct dsp_chan *c, uint32_t bytes, uintptr_t arg)
     return copy_to_user((void __user *)arg, &info, sizeof(info)) != 0 ? -EFAULT : 0;
 }
 
-/** GETOPTR's and GETIPTR's answer for direction `c`: the bytes played or
+/**
+ * GETOPTR's and GETIPTR's answer for direction `c`: the bytes played or
  * recorded since the open, the periods ended since the last call, and the
- * device's position's offset in the buffer. */
+ * offset in the buffer of the next byte the driver takes or adds. Playback's
+ * offset runs ahead of the bytes played by what the mix holds, as Linux's
+ * does by the hardware's delay (snd_pcm_oss_get_ptr, sound/core/oss/pcm_oss.c):
+ * alsa-lib's OSS plugin counts the room and the data by it, which must be
+ * what poll, GETOSPACE and GETISPACE count. Silence played for want of data
+ * and frames dropped for want of room do not move it.
+ */
 static int32_t dsp_ptr(struct dsp *d, struct dsp_chan *c, uintptr_t arg)
 {
     struct dsp_count_info info;
-    uint32_t frame, pos = 0;
+    uint32_t frame, next, pos = 0;
     uint32_t flags;
 
     if (!c->ring) {
@@ -1020,9 +1027,10 @@ static int32_t dsp_ptr(struct dsp *d, struct dsp_chan *c, uintptr_t arg)
     flags = spin_lock_irqsave(&d->lock);
     info.blocks = (int)c->blocks;
     c->blocks = 0;
+    next = (c == &d->rec ? c->head + c->used : c->head) % c->size;
     spin_unlock_irqrestore(&d->lock, flags);
     info.bytes = (int)(c->bytes + pos * frame);
-    info.ptr = (int)(pos % (c->size / frame) * frame);
+    info.ptr = (int)(next - next % frame);
     return copy_to_user((void __user *)arg, &info, sizeof(info)) != 0 ? -EFAULT : 0;
 }
 
