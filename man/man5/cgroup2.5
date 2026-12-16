@@ -77,6 +77,10 @@ Write a list of controller names prefixed by
 or
 .Li -
 to change them in one operation.
+A write that would show a controller's file in a child under the name of
+a cgroup already there fails with
+.Er EEXIST
+and changes nothing.
 .It Pa cgroup.stat
 Counts the visible descendants and the removed descendants still held.
 .It Pa cpu.stat
