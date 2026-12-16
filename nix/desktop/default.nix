@@ -34,10 +34,14 @@ let
     ]
   );
 
-  # The six wallpapers of the GNU root, at the path its Xfce defaults name.
+  # The six wallpapers of the GNU root and the links Xfce's selector lists.
   wallpapers = pkgs.runCommand "rach2-wallpapers" { } ''
-    mkdir -p $out/share/backgrounds
+    mkdir -p $out/share/backgrounds/xfce
     cp -r ${gnuDesktop + "/usr/share/backgrounds/rach2"} $out/share/backgrounds/rach2
+    cp -P ${gnuDesktop + "/usr/share/backgrounds/xfce"}/rach2-*.jpg $out/share/backgrounds/xfce/
+    for picture in $out/share/backgrounds/xfce/rach2-*.jpg; do
+        test -f "$picture"
+    done
   '';
 
   # The theme Rach2: Greybird's dark theme with its blue turned to the
@@ -189,7 +193,7 @@ let
     '';
 
   launcher = pkgs.writeShellScript "rach2-xfce" ''
-    export XDG_DATA_DIRS="${data}/share''${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}"
+    export XDG_DATA_DIRS="${data}/share:/usr/share''${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}"
     exec ${pkgs.runtimeShell} ${./rach2-xfce} "$@"
   '';
 
@@ -461,9 +465,11 @@ in
             gpu-sw=yes
           '';
         };
-        # The GNU root's Xfce defaults name the wallpaper by this path.
-        systemd.tmpfiles.settings.rach2-desktop."/usr/share/backgrounds/rach2"."L+".argument =
-          "${wallpapers}/share/backgrounds/rach2";
+        # The defaults and the selector save paths that survive a generation switch.
+        systemd.tmpfiles.settings.rach2-desktop = {
+          "/usr/share/backgrounds/rach2"."L+".argument = "${wallpapers}/share/backgrounds/rach2";
+          "/usr/share/backgrounds/xfce"."L+".argument = "${wallpapers}/share/backgrounds/xfce";
+        };
 
         users.users.desktop = {
           isNormalUser = true;
