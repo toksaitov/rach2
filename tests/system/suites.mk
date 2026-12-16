@@ -1974,7 +1974,34 @@ $(IMAGES_DIR)/nix-init/%.disk: tests/system/nixinit_disk.sh $(NIXINIT_BIN) $(BUS
 # before each step of a publication and of a health record; and a root in
 # memory. They are the cases of tests/cases/host.nix-boot.json, each a case of
 # nix/boot/check.py.
-build/tests/cases/host/nixboot: tests/cases/host/nixboot.c \
+
+# `tests/run nix-systemd`: systemd as process 1 of a NixOS with a console and
+# no desktop: every unit started at the login; udev's devices and a rule for a
+# keyboard plugged in later; logind's sessions at the console and over SSH;
+# services, sockets, paths and timers started, supervised and stopped, and the
+# journal; some seventy settings that restrict a unit, each by what a process
+# of it can then do; a delegated cgroup; the manager's own re-execution; and a
+# power off in order, with the boot after it. They are the cases of
+# tests/cases/host.nix-systemd.json, each a case of
+# tests/system/systemd/check.py on a disk that mk/nix-system.mk has Nix build.
+
+# `tests/run nix-generations`: the real NixOS on a copy of the installer's
+# disk, installed from its metal root: a generation fetched from a cache on
+# this host, switched to, kept and rolled back; one that fails its checks, one
+# damaged on the disk, a cache out of reach and a full disk; a root in memory;
+# the power cut in a transfer, before each step of a publication and of a
+# health record and at points of a first boot; and the Lenovo's trial. They are
+# the cases of tests/cases/host.nix-generations.json, each a case of
+# tests/system/generations/check.py on what mk/nix-system.mk has it prepare.
+
+# `tests/run nix-containers`: containers run by Docker and by containerd on a
+# NixOS with a console: pulls from a registry on the machine, output and exit
+# status, a shell in a running container, a volume and a restart policy
+# through a restart of the daemon, a build, and nothing left at the end. It is
+# the case of tests/cases/host.nix-containers.json, by
+# tests/system/containers/runtime/engine/check.py on a disk that
+# mk/nix-system.mk has Nix build.
+build/tests/cases/host/nixcheck: tests/cases/host/nixcheck.c \
     tests/cases/host/native.c tests/cases/host/native.h \
     $(filter-out tests/cases/host/host.c tests/cases/host/sanitizer_tool.c tools/etude/json.c utils/sha256.c,$(ETUDE_HOSTCASE_SRC))
 	@mkdir -p $(@D)

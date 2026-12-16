@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "family_id": "host.nix-containers",
+  "summary": "containers that Docker and containerd run on Rach2 under systemd",
+  "cases": [
+    {
+      "case_id": "host.nix-containers.engine",
+      "behavior": "Docker and containerd pull, run, enter, restart, build and remove containers on native snapshots",
+      "units": ["nix/containers", "tests/system/containers/runtime/engine/check.py"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["nix-containers", "engine"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its overlay of the disk, both of which the program keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "every check of guest.sh passes: for Docker a pull by digest from a registry on the machine, output and exit status, docker exec with input and with a terminal, a volume and a restart policy through the daemon's restart, a build whose step's file is in the image, and no container left; for containerd a pull, output and exit status, ctr task exec, a task that outlives the daemon's restart, status 137 after a kill, and nothing left", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "gap": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 4563402752, "disk_bytes": 4294967296, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "containers-disk", "node": "nix/containers.disk", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    }
+  ]
+}
