@@ -18,6 +18,9 @@
 # keyboard's mark on a panel made before it, starts the target that stands
 # for a graphical session, under which the portals run, runs xfce4-session
 # and, once the user has logged out, stops that target.
+# Once the panel has loaded, it leaves the mark that seat0 shows the session
+# for the boot's check of the desktop: the file rach2-shown.ID, ID being the
+# logind session's, in the runtime directory.
 
 set -eu
 
@@ -38,6 +41,29 @@ if [ "${1:-}" = --session ]; then
     (dbus-send --session --print-reply --dest=org.freedesktop.DBus \
         /org/freedesktop/DBus org.freedesktop.DBus.StartServiceByName \
         string:org.freedesktop.Notifications uint32:0 > /dev/null 2>&1 &)
+    # Labwc starts this client once its screens are up. The panel loads its
+    # windows as it takes its name on the bus, and answers a call of its own
+    # interface only after that. It is asked each second while the bus is
+    # there.
+    mark=${XDG_RUNTIME_DIR:-}/rach2-shown.${XDG_SESSION_ID:-}
+    if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -n "${XDG_SESSION_ID:-}" ]; then
+        (
+            while said=$(dbus-send --session --print-reply --dest=org.freedesktop.DBus \
+                /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.xfce.Panel); do
+                case $said in
+                    *"boolean true"*)
+                        if dbus-send --session --print-reply --dest=org.xfce.Panel \
+                            /org/xfce/Panel org.freedesktop.DBus.Properties.GetAll \
+                            string:org.xfce.Panel; then
+                            : > "$mark"
+                            exit 0
+                        fi
+                        ;;
+                esac
+                sleep 1
+            done
+        ) > /dev/null 2>&1 &
+    fi
     status=0
     xfce4-session || status=$?
     # Stopped while the compositor still runs: a portal that loses its display

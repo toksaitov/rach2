@@ -34,6 +34,26 @@ def submit(name, password):
     return loginwindow.check("login " + name, password, lambda: loginwindow.last_name(LAST, name))
 
 
+def mark_shown(window):
+    """Leave, once `window` has drawn itself, the mark by which the boot's
+    check of the desktop knows that seat0 shows it: a file named by this
+    logind session in the account's runtime directory (default.nix)."""
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    session = os.environ.get("XDG_SESSION_ID")
+
+    def drawn(widget, _cr):
+        widget.disconnect_by_func(drawn)
+        try:
+            with open(os.path.join(runtime, "rach2-shown." + session), "w", encoding="ascii"):
+                pass
+        except OSError as e:
+            print("rach2-greeter: shown: %s" % e, file=sys.stderr, flush=True)
+        return False
+
+    if runtime and session:
+        window.connect_after("draw", drawn)
+
+
 def main():
     """Show the window on the whole screen until the account's session takes
     the seat, which stops the greeter."""
@@ -42,6 +62,7 @@ def main():
     window = loginwindow.Window("Log In", submit, power_buttons=True)
     window.name.set_text(loginwindow.last_name(LAST))
     window.fullscreen()
+    mark_shown(window)
     window.show_all()
     window.focus()
     Gtk.main()
