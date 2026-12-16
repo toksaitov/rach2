@@ -925,7 +925,8 @@ static int env_line_changed(const uint8_t *line, uint32_t len,
  *
  * The block is newline-terminated lines, comments and variables, followed by
  * a '#' pad with no newline in it, so everything up to the last newline is
- * the line region.
+ * the line region. A line is added only where the first sector has room for
+ * it, so the second is all '#' and the write of the first is the change.
  */
 int bootslot_env_edit(struct bootslot *bs, const struct bootslot_env_change *changes, int count,
                       char *err, size_t errlen)
@@ -969,8 +970,8 @@ int bootslot_env_edit(struct bootslot *bs, const struct bootslot_env_change *cha
         }
         keylen = strlen(changes[c].key);
         len = strlen(changes[c].value);
-        if (n + keylen + 1 + len + 1 > ENV_BYTES) {
-            return fail(err, errlen, "the environment block overflows");
+        if (n + keylen + 1 + len + 1 > BOOTSLOT_SECTOR) {
+            return fail(err, errlen, "the environment block's first sector has no room for it");
         }
         memcpy(out + n, changes[c].key, keylen);
         n += (uint32_t)keylen;

@@ -232,7 +232,7 @@ int bootslot_write_menu(struct bootslot *bs, const uint8_t *text, uint32_t size,
  * imposes no policy on which keys may be set; the caller decides that, because
  * the allowlist belongs with the tool a person types at, not with the
  * library. Fails for a block without GRUB's header line and for a line that
- * does not fit the block.
+ * does not fit the block's first sector.
  */
 int bootslot_env_set(struct bootslot *bs, const char *key, const char *value, char *err,
                      size_t errlen);
@@ -258,9 +258,11 @@ struct bootslot_env_change {
  * write of the environment block, preserving every other line.
  *
  * The block's lines fit its first sector, so a power cut leaves all of the
- * changes or none. Returns 0, or -1 with `err` set for a block that does not
- * read, lacks GRUB's header or a line, has no room for the new lines, or
- * does not read back as written.
+ * changes or none. A line that would pass that sector fails the call with
+ * nothing written; a block that another tool filled further can still lose
+ * lines, in a write of two sectors. Returns 0, or -1 with `err` set for a
+ * block that does not read, lacks GRUB's header or a line, has no room for
+ * the new lines, or does not read back as written.
  */
 int bootslot_env_edit(struct bootslot *bs, const struct bootslot_env_change *changes, int count,
                       char *err, size_t errlen);

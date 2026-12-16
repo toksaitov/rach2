@@ -108,6 +108,11 @@
  * `rach2_repairs`, since one cut can damage both and the image is judged only
  * once its partition is mended; a boot that came up removes the two, and they
  * stop at RETURNS_MAX and REPAIRS_MAX.
+ *
+ * Everything the block has for a boot fits its first sector, so that a power
+ * cut leaves all of a change or none (bootslot.h). What can grow longer, the
+ * list of the volumes that recovery's check left with faults, is a comment in
+ * the menu slot.
  */
 
 #include <errno.h>
@@ -209,22 +214,22 @@ static int dev_write(void *ctx, uint32_t lba, uint32_t count, const void *buf)
 #define RETURNS_MAX 3
 #define REPAIRS_MAX 1
 
-/* The environment block's keys of recovery's check of the volumes that were
- * mounted writable with something kept for e2fsck. CHECK_KEY is `armed-N`
- * until the menu boots the N-th run of the check and `ran-N` from then until
- * the run has ended, so that a run the power cut off is known. LEFT_KEY lists
- * the volumes a run ended on and left with faults, which no later run takes
- * until a boot finds their error bit clear. */
+/* The environment block's key of recovery's check of the volumes that were
+ * mounted writable with something kept for e2fsck: `armed-N` until the menu
+ * boots the N-th run of the check and `ran-N` from then until the run has
+ * ended, so that a run the power cut off is known. */
 #define CHECK_KEY "rach2_fsck"
-#define LEFT_KEY  "rach2_fsck_left"
 
 /* How many runs of the check in a row may be cut off before its volumes are
  * left for a person. */
 #define CHECKS_MAX 3
 
-/* Room for a list of volumes: eight UUIDs, each with its comma or the NUL. */
+/* Room for a list of volumes, each UUID with its comma or the NUL: the eight
+ * that one run of the check takes, whose boot line has room for no more, and
+ * the 64 that the runs before may have left with faults. */
 #define UUID_LEN 36
 #define LIST_MAX (8 * (UUID_LEN + 1))
+#define LEFT_MAX (64 * (UUID_LEN + 1))
 
 static char cmdline[512];
 static int cmdline_ready;
@@ -596,6 +601,151 @@ static int fsck_block(uint32_t *from, uint32_t *to)
     return menu_block(FSCK_BEGIN, FSCK_END, from, to);
 }
 
+/** Write `menu` to the menu slot; 0, or -1 having said why not. */
+static int menu_store(void)
+{
+    if (bootslot_write_menu(&bs, menu, menu_len, errbuf, sizeof(errbuf)) != 0) {
+        fprintf(stderr, "bootctl: %s\n", errbuf);
+        return -1;
+    }
+    return 0;
+}
+
+/** Whether `s` begins with an ext2 UUID as `blkid` prints it, in lower
+ *  case. */
+static int uuid_at(const char *s)
+{
+    int i;
+
+    for (i = 0; i < UUID_LEN; i++) {
+        if ((i == 8 || i == 13 || i == 18 || i == 23)
+                ? s[i] != '-'
+                : !((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f'))) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/** The UUID after the one at `p` in a list separated by commas, or its end. */
+static const char *list_next(const char *p)
+{
+    return p[UUID_LEN] == ',' ? p + UUID_LEN + 1 : p + UUID_LEN;
+}
+
+/** Where `uuid` is in `list`, UUIDs separated by commas; NULL when it is
+ *  not there. */
+static char *list_find(char *list, const char *uuid)
+{
+    char *p;
+
+    for (p = list; strlen(p) >= UUID_LEN; p += UUID_LEN + 1) {
+        if (strncmp(p, uuid, UUID_LEN) == 0) {
+            return p;
+        }
+        if (p[UUID_LEN] == '\0') {
+            break;
+        }
+    }
+    return NULL;
+}
+
+/** Add the UUID at `uuid` to `list`, of `size` bytes, unless it is there.
+ *  Returns 0, or -1 when the list is full and lacks it. */
+static int list_add(char *list, size_t size, const char *uuid)
+{
+    size_t n = strlen(list);
+
+    if (list_find(list, uuid) != NULL) {
+        return 0;
+    }
+    if (n + 1 + UUID_LEN >= size) {
+        return -1;
+    }
+    sprintf(list + n, "%s%.*s", n > 0 ? "," : "", UUID_LEN, uuid);
+    return 0;
+}
+
+/** Take `uuid` out of `list`, if it is there. */
+static void list_drop(char *list, const char *uuid)
+{
+    char *p = list_find(list, uuid);
+
+    if (p == NULL) {
+        return;
+    }
+    if (p[UUID_LEN] == ',') {
+        memmove(p, p + UUID_LEN + 1, strlen(p + UUID_LEN + 1) + 1);
+    } else {
+        *(p > list ? p - 1 : p) = '\0';
+    }
+}
+
+/* How the menu slot's line begins that lists the volumes a run of recovery's
+ * check ended on and left with faults, which no later run takes until a boot
+ * finds their error bit clear. A menu staged with `config` loses it, which
+ * costs one more run. */
+static const char LEFT_BEGIN[] = "# bootctl fsck: left with faults: ";
+
+/** Put the volumes of the line LEFT_BEGIN of `menu` in `list`, as far as they
+ *  are UUIDs, since a cut write can leave a part of the line. */
+static void left_load(char list[LEFT_MAX])
+{
+    const char *p = (const char *)menu + menu_line(0, LEFT_BEGIN), *end;
+
+    list[0] = '\0';
+    end = (const char *)menu + menu_len;
+    for (p += p < end ? strlen(LEFT_BEGIN) : 0; end - p >= UUID_LEN && uuid_at(p);
+         p += UUID_LEN + 1) {
+        if (list_add(list, LEFT_MAX, p) != 0 || end - p == UUID_LEN || p[UUID_LEN] != ',') {
+            return;
+        }
+    }
+}
+
+/**
+ * Put `list` in the line LEFT_BEGIN of `menu`, which `menu_store` or
+ * `write_fsck_menu` then writes, in place of the line there was; an empty
+ * list leaves none. Returns 0, or -1 having said why: it does not fit the
+ * slot.
+ */
+static int left_put(const char *list)
+{
+    uint32_t from = menu_line(0, LEFT_BEGIN), to = from;
+
+    while (to < menu_len && menu[to++] != '\n') {
+    }
+    memmove(menu + from, menu + to, menu_len - to);
+    menu_len -= to - from;
+    if (list[0] == '\0') {
+        return 0;
+    }
+    /* A newline before the line, one after it, and sprintf's NUL. */
+    if (menu_len + strlen(LEFT_BEGIN) + strlen(list) + 3 > bs.menu.size) {
+        fprintf(stderr,
+                "bootctl: the menu with the volumes recovery's check left does not fit the "
+                "%u-byte slot\n",
+                (unsigned)bs.menu.size);
+        return -1;
+    }
+    if (menu_len > 0 && menu[menu_len - 1] != '\n') {
+        menu[menu_len++] = '\n';
+    }
+    menu_len += (uint32_t)sprintf((char *)menu + menu_len, "%s%s\n", LEFT_BEGIN, list);
+    return 0;
+}
+
+/** Print the volumes that recovery's check left with faults, if any. */
+static void print_left(void)
+{
+    static char list[LEFT_MAX];
+
+    left_load(list);
+    if (list[0] != '\0') {
+        printf("bootctl: recovery's check left faults on: %s\n", list);
+    }
+}
+
 /** Print what `rach2.rootimage=` the trial block in `menu` names, as
  *  `bootctl: trial root: SPEC:/PATH`; nothing when it has no block. */
 static void print_trial_root(void)
@@ -731,12 +881,10 @@ static int cmd_status(void)
     if (env_value(env, CHECK_KEY, value, sizeof(value))) {
         print_env(env, CHECK_KEY, 0);
     }
-    if (env_value(env, LEFT_KEY, value, sizeof(value))) {
-        print_env(env, LEFT_KEY, 0);
-    }
     if (bs.have_menu && menu_load() == 0) {
         print_trial_root();
         print_fsck_check();
+        print_left();
     }
     print_booted();
     print_slot_size();
@@ -1550,26 +1698,16 @@ static int return_changes(struct bootslot_env_change *changes, const char *key, 
  *  lower case and separated by commas; says why not. */
 static int fsck_list_ok(const char *list)
 {
-    size_t i, at = 0;
+    const char *p = list;
 
-    for (i = 0;; i++, at++) {
-        char c = list[i];
-
-        if (at == 36 && (c == ',' || c == '\0')) {
-            if (c == '\0') {
-                return 1;
-            }
-            at = (size_t)-1;
-            continue;
-        }
-        if (at == 36 || c == '\0' ||
-            ((at == 8 || at == 13 || at == 18 || at == 23)
-                 ? c != '-'
-                 : !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))) {
-            fprintf(stderr, "bootctl: '%s' is not ext2 UUIDs separated by commas\n", list);
-            return 0;
-        }
+    while (uuid_at(p) && p[UUID_LEN] == ',') {
+        p += UUID_LEN + 1;
     }
+    if (uuid_at(p) && p[UUID_LEN] == '\0') {
+        return 1;
+    }
+    fprintf(stderr, "bootctl: '%s' is not ext2 UUIDs separated by commas\n", list);
+    return 0;
 }
 
 /**
@@ -1790,11 +1928,7 @@ static int forget_fsck(void)
     }
     memmove(menu + from, menu + to, menu_len - to);
     menu_len -= to - from;
-    if (bootslot_write_menu(&bs, menu, menu_len, errbuf, sizeof(errbuf)) != 0) {
-        fprintf(stderr, "bootctl: %s\n", errbuf);
-        return -1;
-    }
-    return 0;
+    return menu_store();
 }
 
 /* Where an installed system has the data partition, which holds the root
@@ -1833,53 +1967,10 @@ static void ext2_uuid(const uint8_t *sb, char uuid[UUID_LEN + 1])
     }
 }
 
-/** Where `uuid` is in `list`, UUIDs separated by commas; NULL when it is
- *  not there. */
-static char *list_find(char *list, const char *uuid)
-{
-    char *p;
-
-    for (p = list; strlen(p) >= UUID_LEN; p += UUID_LEN + 1) {
-        if (strncmp(p, uuid, UUID_LEN) == 0) {
-            return p;
-        }
-        if (p[UUID_LEN] == '\0') {
-            break;
-        }
-    }
-    return NULL;
-}
-
-/** Add the UUID at `uuid` to `list`, of LIST_MAX bytes, unless it is there
- *  or the list is full. */
-static void list_add(char *list, const char *uuid)
-{
-    size_t n = strlen(list);
-
-    if (list_find(list, uuid) == NULL && n + 1 + UUID_LEN < LIST_MAX) {
-        sprintf(list + n, "%s%.*s", n > 0 ? "," : "", UUID_LEN, uuid);
-    }
-}
-
-/** Take `uuid` out of `list`, if it is there. */
-static void list_drop(char *list, const char *uuid)
-{
-    char *p = list_find(list, uuid);
-
-    if (p == NULL) {
-        return;
-    }
-    if (p[UUID_LEN] == ',') {
-        memmove(p, p + UUID_LEN + 1, strlen(p + UUID_LEN + 1) + 1);
-    } else {
-        *(p > list ? p - 1 : p) = '\0';
-    }
-}
-
 /* What this boot's mounts kept for e2fsck. */
 struct kept {
     char list[LIST_MAX];            /* the volumes recovery is to check */
-    char left[LIST_MAX];            /* those it left with faults */
+    char left[LEFT_MAX];            /* those it left with faults */
     char data[UUID_LEN + 1];        /* the volume on DATA_POINT, or empty */
     char image_uuid[UUID_LEN + 1];  /* the root image's, when it is to be checked */
     char image[ROOT_IMAGE_MAX + 1]; /* and its path on the data partition */
@@ -1917,7 +2008,8 @@ static int kept_judge(struct kept *k, const char *name, const uint8_t *sb, char 
  * A volume mounted read-only is init's, which restarts for it at once
  * (`cmd_fsck`). A bind mount has its volume's source, so a source may come
  * more than once. The image waits while its volume is one that recovery's
- * check left with faults, since recovery mounts only a mended volume.
+ * check left with faults, since recovery mounts only a mended volume. A
+ * volume past the eight of one run waits for the run after it.
  */
 static void kept_volumes(struct kept *k)
 {
@@ -1939,9 +2031,9 @@ static void kept_volumes(struct kept *k)
             strcpy(k->data, uuid);
         }
         if (list_find(seen, uuid) == NULL && kept_judge(k, source, sb, uuid)) {
-            list_add(k->list, uuid);
+            (void)list_add(k->list, sizeof(k->list), uuid);
         }
-        list_add(seen, uuid);
+        (void)list_add(seen, sizeof(seen), uuid);
     }
     if (f != NULL) {
         fclose(f);
@@ -1956,13 +2048,13 @@ static void kept_volumes(struct kept *k)
     if (ext2_super(path, sb) && kept_judge(k, path, sb, uuid)) {
         strcpy(k->image_uuid, uuid);
         strcpy(k->image, path + strlen(DATA_POINT));
-        list_add(k->list, k->data);
+        (void)list_add(k->list, sizeof(k->list), k->data);
     }
 }
 
 /**
- * Write the menu's block that boots recovery once, as the `run`-th run in a
- * row, to check what `k` names and restart whatever it finds. A trial armed
+ * Write `menu` with the block that boots recovery once, as the `run`-th run in
+ * a row, to check what `k` names and restart whatever it finds. A trial armed
  * for the next boot goes first, and so does a repair that has made recovery
  * the saved default. The block's first line has no time, so that a volume
  * found read-only meanwhile is still checked at once. Returns 0, or -1 having
@@ -1974,7 +2066,7 @@ static int write_kept_menu(const struct kept *k, int run)
     char serial[10], test[128], ran[32];
     size_t used;
 
-    if (menu_load() != 0 || trial_tokens(tokens, &used) != 0) {
+    if (trial_tokens(tokens, &used) != 0) {
         return -1;
     }
     strcpy(words, " rach2.fsckreturn");
@@ -2005,51 +2097,59 @@ static int write_kept_menu(const struct kept *k, int run)
  *
  * A run that ended has removed CHECK_KEY (`cmd_checked`), so each stop of the
  * machine costs one run at most, and a volume that a run left with faults is
- * in LEFT_KEY and costs no more. A run the power cut off left `ran-N`, and
- * the next is armed as N + 1; after CHECKS_MAX of them the volumes are left
- * like those, so that a check that never ends cannot make every restart a
- * long one.
+ * in the menu's line of them and costs no more. A run the power cut off left
+ * `ran-N`, and the next is armed as N + 1; after CHECKS_MAX of them the
+ * volumes are left like those, so that a check that never ends cannot make
+ * every restart a long one. When the line has no room for one of them, the
+ * last `ran-N` stays, which has the same effect. A disk with no menu slot gets
+ * no check.
  */
 static void arm_kept(const uint8_t *env)
 {
     static struct kept k;
-    struct bootslot_env_change changes[2] = {{CHECK_KEY, NULL}, {LEFT_KEY, NULL}};
-    char state[16], was[LIST_MAX], armed[16];
-    int run = 1;
+    static char was[LEFT_MAX];
+    struct bootslot_env_change change = {CHECK_KEY, NULL};
+    char state[16], armed[16];
+    const char *p;
+    int run = 1, full = 0;
 
+    if (!bs.have_menu || menu_load() != 0) {
+        return;
+    }
     (void)env_value(env, CHECK_KEY, state, sizeof(state));
-    (void)env_value(env, LEFT_KEY, was, sizeof(was));
-    strcpy(k.left, was);
+    left_load(k.left);
+    strcpy(was, k.left);
     kept_volumes(&k);
     if (sscanf(state, "armed-%d", &run) != 1 && sscanf(state, "ran-%d", &run) == 1) {
         run++;
     }
     if (k.list[0] != '\0' && (run < 1 || run > CHECKS_MAX)) {
-        const char *p;
-
         fprintf(stderr,
                 "bootctl: recovery's check of %s did not end %d times; it is not armed "
                 "again\n",
                 k.list, CHECKS_MAX);
-        for (p = k.list; *p != '\0'; p += p[UUID_LEN] == ',' ? UUID_LEN + 1 : UUID_LEN) {
-            list_add(k.left, p);
+        for (p = k.list; *p != '\0'; p = list_next(p)) {
+            full |= list_add(k.left, sizeof(k.left), p);
         }
         if (k.image[0] != '\0') {
-            list_add(k.left, k.image_uuid);
+            full |= list_add(k.left, sizeof(k.left), k.image_uuid);
         }
         k.list[0] = '\0';
+        change.value = full ? state : NULL;
+    }
+    if (left_put(k.left) != 0) {
+        return;
     }
     if (k.list[0] != '\0') {
         if (write_kept_menu(&k, run) != 0) {
             return;
         }
         snprintf(armed, sizeof(armed), "armed-%d", run);
-        changes[0].value = armed;
+        change.value = armed;
+    } else if (strcmp(was, k.left) != 0 && menu_store() != 0) {
+        return;
     }
-    changes[1].value = k.left[0] != '\0' ? k.left : NULL;
-    if ((strcmp(state, changes[0].value ? changes[0].value : "") != 0 ||
-         strcmp(was, k.left) != 0) &&
-        env_change(changes, 2) != 0) {
+    if (strcmp(state, change.value ? change.value : "") != 0 && env_change(&change, 1) != 0) {
         return;
     }
     if (k.list[0] != '\0') {
@@ -2061,28 +2161,39 @@ static void arm_kept(const uint8_t *env)
 
 /**
  * End a run of recovery's check that `arm_kept` armed, for recovery's init:
- * remove CHECK_KEY and add the volumes of `list`, which the run left with
- * faults, if any, to LEFT_KEY, in one write. Returns 0, or 1 having said why
- * not.
+ * add the volumes of `list`, which the run left with faults, if any, to the
+ * menu's line of them, and then remove CHECK_KEY. When one cannot be recorded
+ * nothing is changed, so that the run counts as one that did not end and
+ * CHECKS_MAX bounds it. Returns 0, or 1 having said why not.
  */
 static int cmd_checked(const char *list)
 {
-    static uint8_t env[BOOTSLOT_ENV_BYTES];
-    struct bootslot_env_change changes[2] = {{CHECK_KEY, NULL}, {LEFT_KEY, NULL}};
-    char left[LIST_MAX];
+    static char left[LEFT_MAX];
+    struct bootslot_env_change change = {CHECK_KEY, NULL};
     const char *p;
 
-    if ((list && !fsck_list_ok(list)) || open_slot() != 0 || env_load(env) != 0) {
+    if ((list && !fsck_list_ok(list)) || open_slot() != 0) {
         return 1;
     }
-    (void)env_value(env, LEFT_KEY, left, sizeof(left));
-    for (p = list; p != NULL && *p != '\0'; p += p[UUID_LEN] == ',' ? UUID_LEN + 1 : UUID_LEN) {
-        list_add(left, p);
+    if (list) {
+        if (menu_load() != 0) {
+            return 1;
+        }
+        left_load(left);
+        for (p = list; *p != '\0'; p = list_next(p)) {
+            if (list_add(left, sizeof(left), p) != 0) {
+                fprintf(stderr,
+                        "bootctl: checked: more than %d volumes have faults; none of these is "
+                        "recorded, and the check counts as one that did not end\n",
+                        LEFT_MAX / (UUID_LEN + 1));
+                return 1;
+            }
+        }
+        if (left_put(left) != 0 || menu_store() != 0) {
+            return 1;
+        }
     }
-    if (left[0] != '\0') {
-        changes[1].value = left;
-    }
-    if (env_change(changes, 2) != 0) {
+    if (env_change(&change, 1) != 0) {
         return 1;
     }
     if (list) {
