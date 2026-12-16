@@ -3,8 +3,10 @@
  * own.
  *
  * The refusals come first: a file that is not a directory is ENOTDIR, a missing
- * path ENOENT, /proc and /dev EINVAL, and a caller who is not root EPERM, after
- * the path's own errors; chroot("/") changes nothing. A child that chroots into
+ * path ENOENT, a directory below /proc EINVAL, and a caller who is not root
+ * EPERM, after the path's own errors; chroot("/") changes nothing. A child
+ * that chroots into /proc itself reads its files as /self and stays there on
+ * "..", as rtkit-daemon needs. A child that chroots into
  * a directory of mode 0700 and takes another uid fails chdir("/") with
  * EACCES. A child that chroots into a KRFFS directory under /tmp keeps its
  * working directory there, under its path from the new root; reads the root's
@@ -24,11 +26,9 @@
  *
  * Prints "CHROOTMUSL OK" on success and "CHROOTMUSL FAIL (detail)" otherwise.
  * etude's report (probe_report.h), for the case ETUDE_CASE names, has an
- * assertion for each row in order: `jail`, `refusals`, `chroot-root`,
- * `eperm-nonroot`, `private-root`, `krffs-root`, `moved-cwd`, `tmpfs-root`,
- * `busy-krffs`, `busy-tmpfs` and `cleanup`. The first failure fails its
- * assertion and leaves the rest not run; the copy exec'd inside writes no
- * record.
+ * assertion for each row, in the order of main's list. The first failure
+ * fails its assertion and leaves the rest not run; the copy exec'd inside
+ * writes no record.
  * The other uid and gid are 1000, or the NEW of 1000 when a native run gives
  * `ids=OLD:NEW,...` (tests/native/Readme.md).
  */
@@ -209,6 +209,25 @@ static int build_jail(void)
     return 0;
 }
 
+/** The status of a child whose root is /proc, which finds its files there
+ * and nothing above: 0, or the step that failed. */
+static int proc_root(void)
+{
+    pid_t pid = fork();
+
+    if (pid == 0) {
+        if (chroot("/proc") != 0 || chdir("/") != 0 || !cwd_is("/")) {
+            _exit(2);
+        }
+        if (access("/self/stat", R_OK) != 0 || access("/../self/stat", R_OK) != 0 ||
+            access("../../uptime", R_OK) != 0) {
+            _exit(3);
+        }
+        _exit(refused(access("/proc", F_OK), ENOENT) ? 0 : 4);
+    }
+    return child_status(pid);
+}
+
 /**
  * Check the refusals, in Linux's order, and that chroot("/") changes nothing.
  * Returns 0, or 1 after printing the failure.
@@ -219,8 +238,13 @@ static int refusals(void)
     int st;
 
     if (!refused(chroot(SELF), ENOTDIR) || !refused(chroot("/chrootmusl-none"), ENOENT) ||
-        !refused(chroot("/proc"), EINVAL) || !refused(chroot("/dev"), EINVAL)) {
+        !refused(chroot("/proc/self"), EINVAL) || !refused(chroot("/proc/sys"), EINVAL)) {
         return fail("the refusals");
+    }
+    report_held();
+    st = proc_root();
+    if (st != 0) {
+        return fail_step("a root of /proc", st);
     }
     report_held();
     if (chdir(JAIL "/dir") != 0 || chroot("/") != 0 || !cwd_is(JAIL "/dir") ||
@@ -465,9 +489,9 @@ static int held(int failed)
  */
 int main(int argc, char **argv)
 {
-    static const char *const ids[] = {"jail",         "refusals",   "chroot-root", "eperm-nonroot",
-                                      "private-root", "krffs-root", "moved-cwd",   "tmpfs-root",
-                                      "busy-krffs",   "busy-tmpfs", "cleanup"};
+    static const char *const ids[] = {"jail",          "refusals",     "proc-root",  "chroot-root",
+                                      "eperm-nonroot", "private-root", "krffs-root", "moved-cwd",
+                                      "tmpfs-root",    "busy-krffs",   "busy-tmpfs", "cleanup"};
     unsigned i;
 
     probe_args(argc, argv);

@@ -33,7 +33,11 @@
  * with uid 0 and its own, keeps CAP_SETUID and CAP_SYS_ADMIN ambient and
  * execs an image that holds them alone; that image calls setuid(0) and execs
  * one of root, which has every capability again, as Linux gives a root
- * image its bounding set, but under no_new_privs only the two it held.
+ * image its bounding set, but under no_new_privs only the two it held. User
+ * 1000 execs a copy of this program whose security.capability gives it
+ * CAP_SETPCAP and CAP_NET_RAW, as NixOS's wrapper of gnome-keyring-daemon
+ * has CAP_IPC_LOCK: the image holds the two alone, and none under
+ * no_new_privs, on a nosuid mount, or once root has written to the file.
  *
  * The calls go through syscall by number, since musl has no wrapper.
  *
@@ -59,13 +63,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -76,6 +83,9 @@
 #define VERSION_3 0x20080522u
 #define HIGH_WORD 0x1FFu /* capabilities 32 to 40 */
 #define SECRET    "/tmp/capmusl.secret"
+#define FILE_DIR  "/tmp/capmusl.files" /* a tmpfs of the file rows' own */
+#define FILE_COPY FILE_DIR "/capmusl"
+#define FILE_CAPS "security.capability"
 
 /* The capabilities the inheritable and ambient rows name, as bits of the
  * sets' first word. */
@@ -152,6 +162,9 @@ enum {
     EXEC_AMBIENT_USER,
     EXEC_AMBIENT_ROOT,
     EXEC_AMBIENT_NNP,
+    EXEC_FILE,
+    EXEC_FILE_NOSUID,
+    FILE_WRITTEN,
     TRACEME,
     TRACEME_LEADER,
     OWN_EXE,
@@ -198,6 +211,9 @@ static const struct {
     {"exec-ambient-root", "an exec of root after an ambient exec did not give every capability"},
     {"exec-ambient-nnp",
      "an exec of root under no_new_privs after an ambient exec gave capabilities it lacked"},
+    {"exec-file", "an exec of a file with capabilities did not give user 1000 those alone"},
+    {"exec-file-nosuid", "a file on a nosuid mount gave its capabilities"},
+    {"file-written", "a write to a file left its capabilities"},
     {"traceme", "a child with capabilities made a parent without them its tracer"},
     {"traceme-leader", "a privileged child made its tracer a parent whose live thread was not"},
     {"own-exe", "a thread without capabilities could not read its own process's exe link"},
@@ -768,6 +784,15 @@ static int ambient_user_image(const struct cap_data *d)
            status_set_is("CapAmb", "0000000000000001");
 }
 
+/** Whether `d` is of an ordinary user's image that has what FILE_COPY's
+ * attribute gives alone, run as a secure one. */
+static int file_image(const struct cap_data *d)
+{
+    return geteuid() != 0 && d[0].effective == (SETPCAP | NET_RAW) &&
+           d[0].permitted == (SETPCAP | NET_RAW) && d[0].inheritable == 0 && d[1].effective == 0 &&
+           d[1].permitted == 0 && getauxval(AT_SECURE) == 1;
+}
+
 /**
  * The image an exec row runs, which judges its sets by `mode`: "all",
  * "none", "undumpable" for every capability in an image that is not
@@ -779,9 +804,11 @@ static int ambient_user_image(const struct cap_data *d)
  * `ambient_root_finds`: "amb-setuid" and "amb-setuid-nnp" for CAP_SETUID and
  * CAP_SYS_ADMIN alone and a uid that is not 0, then setuid(0) and the exec of
  * "amb-root" or "amb-root-nnp", every capability or those two alone, with
- * uid 0 and the two ambient. It kills the process `other` names first, when
- * it names one. Its exit status: 0 when the image is as `mode` says; for
- * "ambient" the row of `ambient_rows` that failed otherwise.
+ * uid 0 and the two ambient; "file", CAP_SETPCAP and CAP_NET_RAW alone,
+ * effective and permitted, a uid that is not 0, and AT_SECURE. It kills the
+ * process `other` names first, when it names one. Its exit status: 0 when
+ * the image is as `mode` says; for "ambient" the row of `ambient_rows` that
+ * failed otherwise.
  */
 static int judge_image(const char *mode, const char *other)
 {
@@ -803,6 +830,9 @@ static int judge_image(const char *mode, const char *other)
     }
     if (strncmp(mode, "amb-", 4) == 0) {
         return ambient_root_stage(mode, d, found);
+    }
+    if (strcmp(mode, "file") == 0) {
+        return !(found && file_image(d));
     }
     if (strcmp(mode, "kept") == 0) {
         return !(found && none_of(d) && prctl(PR_GET_PDEATHSIG, &sig, 0, 0, 0) == 0 &&
@@ -1080,11 +1110,97 @@ static int call_rows(void)
 }
 
 /**
+ * Copy this program to FILE_COPY, on a tmpfs mounted at FILE_DIR, and give
+ * the copy CAP_SETPCAP and CAP_NET_RAW, permitted and effective, as setcap
+ * writes them. Returns 1, or 0 on failure.
+ */
+static int make_file(void)
+{
+    static const unsigned caps[5] = {0x02000001u, SETPCAP | NET_RAW, 0, 0, 0};
+    static char buf[4096];
+    int in = open("/proc/self/exe", O_RDONLY);
+    int out, ok;
+    ssize_t n = -1;
+
+    mkdir(FILE_DIR, 0755);
+    ok = in >= 0 && mount("tmpfs", FILE_DIR, "tmpfs", 0, "mode=755") == 0;
+    out = ok ? open(FILE_COPY, O_WRONLY | O_CREAT | O_TRUNC, 0755) : -1;
+    while (out >= 0 && (n = read(in, buf, sizeof(buf))) > 0) {
+        if (write(out, buf, (size_t)n) != n) {
+            break;
+        }
+    }
+    if (in >= 0) {
+        close(in);
+    }
+    if (out >= 0) {
+        close(out);
+    }
+    return out >= 0 && n == 0 && chmod(FILE_COPY, 0755) == 0 &&
+           setxattr(FILE_COPY, FILE_CAPS, caps, sizeof(caps), 0) == 0;
+}
+
+/** Whether FILE_COPY, run by user 1000, under no_new_privs when `nnp` says
+ * so, finds its sets as `mode` says (`judge_image`). */
+static int file_finds(int nnp, const char *mode)
+{
+    pid_t pid = fork();
+    int status;
+
+    if (pid == 0) {
+        if (setgid((gid_t)probe_id(1000)) != 0 || setuid((uid_t)probe_id(1000)) != 0 ||
+            (nnp && prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)) {
+            _exit(2);
+        }
+        execl(FILE_COPY, "capmusl", mode, "0", (char *)NULL);
+        _exit(3);
+    }
+    return pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+           WEXITSTATUS(status) == 0;
+}
+
+/** Add a byte to FILE_COPY as root; whether the write left no attribute. */
+static int file_written(void)
+{
+    int fd = open(FILE_COPY, O_WRONLY | O_APPEND);
+    int ok = fd >= 0 && write(fd, "", 1) == 1;
+
+    if (fd >= 0) {
+        close(fd);
+    }
+    return ok && getxattr(FILE_COPY, FILE_CAPS, NULL, 0) == -1 && errno == ENODATA;
+}
+
+/**
+ * Run the rows of a file with capabilities and remove what they made.
+ * Returns the check that failed, or 0.
+ */
+static int file_rows(void)
+{
+    int failed = 0;
+
+    if (!make_file() || !file_finds(0, "file") || !file_finds(1, "none")) {
+        failed = EXEC_FILE;
+    } else if (mount(NULL, FILE_DIR, NULL, MS_REMOUNT | MS_NOSUID, NULL) != 0 ||
+               !file_finds(0, "none")) {
+        failed = EXEC_FILE_NOSUID;
+    } else if (mount(NULL, FILE_DIR, NULL, MS_REMOUNT, NULL) != 0 || !file_finds(0, "file") ||
+               !file_written() || !file_finds(0, "none")) {
+        failed = FILE_WRITTEN;
+    }
+    umount(FILE_DIR);
+    rmdir(FILE_DIR);
+    return failed;
+}
+
+/**
  * Run the rows of the execs, the traceme and a thread's own exe link.
  * Returns 0, or 1 after the failure is printed.
  */
 static int later_rows(void)
 {
+    int row;
+
     if (!exec_finds(0, 0, "all")) {
         return fail(EXEC_ALL);
     }
@@ -1108,6 +1224,10 @@ static int later_rows(void)
     }
     if (!ambient_root_finds(1)) {
         return fail(EXEC_AMBIENT_NNP);
+    }
+    row = file_rows();
+    if (row != 0) {
+        return fail(row);
     }
     if (!traceme_refused()) {
         return fail(TRACEME);
