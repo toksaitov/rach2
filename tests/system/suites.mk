@@ -2054,11 +2054,13 @@ $(IMAGES_DIR)/nix-init/%.disk: tests/system/nixinit_disk.sh $(NIXINIT_BIN) $(BUS
 # `tests/run nix-boot`: a made-up NixOS on a copy of the installer's disk,
 # booted through GRUB as an installed machine starts: a generation published,
 # tried once, kept and rolled back; bootctl's commands and the text entry with
-# a root image named; a candidate and a running generation that do not come
-# up; power cut with the data partition or the root image left unfit, with
-# removed files held open, which the next restart mends through recovery, and
-# before each step of a publication and of a health record; and a root in
-# memory. They are the cases of tests/cases/host.nix-boot.json, each a case of
+# a root image named; a candidate, a fallback and a running generation that do
+# not come up; power cut with the data partition, the root image or both left
+# unfit, with removed files held open, which the next restart mends through
+# recovery, and before each step of a publication and of a health record; the
+# hour between two checks and the volumes a check left; a record that is not
+# written and a boot line that does not read; and a root in memory. They are
+# the cases of tests/cases/host.nix-boot.json, each a case of
 # nix/boot/check.py.
 
 # `tests/run nix-release`: the step of a release that installs the NixOS

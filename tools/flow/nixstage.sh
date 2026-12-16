@@ -229,6 +229,7 @@ restore()
         [ -z "$older" ] || pin fallback "$older"
         put generation.fallback "$older"
         put generation.candidate ''
+        put generation.previous ''
         close_image
     fi
     rm -rf $before

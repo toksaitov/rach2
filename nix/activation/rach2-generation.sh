@@ -17,20 +17,24 @@
 #   generation.candidate  the one a switch published, tried for one boot
 #   generation.fallback   the one that ran before the running one
 #
-# Each is pinned apart by a link of its name under PINS, a root of Nix's
-# garbage collector, so that all three stay bootable whatever happens to the
-# system profile's links. /etc/rach2/health says how the last judged boots
-# went, a line each: `healthy PATH TIME` and `failed PATH TIME`.
+# and, while the running one changes, generation.previous, the one that ran
+# until then, which no boot takes. Each is pinned apart by a link of its name
+# under PINS, a root of Nix's garbage collector, so that all stay bootable
+# whatever happens to the system profile's links. /etc/rach2/health says how
+# the last judged boots went, a line each: `healthy PATH TIME` and `failed PATH
+# TIME`.
 #
 # The order of the writes is what a power cut tests. A generation is
 # published in four steps, each on the disk before the next: its store paths,
 # its pin, its record, and last the key of GRUB's block that takes the record
 # for one boot (`bootctl generation candidate`). Cut anywhere before the
-# last, the next boot starts the running generation. A candidate that passed
-# is adopted in the same way: the generation that ran before it becomes the
-# fallback, then the candidate the running one, and only then is the mark of
-# a failed boot cleared. Cut between, the next boot starts whichever of the
-# two the running record names, and both have passed.
+# last, the next boot starts the running generation. A candidate or a fallback
+# that passed is adopted in the same way: the generation that ran before it is
+# kept as the previous one, then the new one becomes the running one and the
+# previous one the fallback, then the mark of a failed boot is cleared, and
+# last the previous record goes. Cut between, the next boot starts whichever of
+# the two the running record names, and both have passed; that boot's
+# judgement finds the previous record and ends the exchange.
 #
 # RACH2_BOOTCTL names the bootctl to run, bootctl by default; NixOS's
 # bootctl is systemd's, another program. Exit 0 on success, 1 having said why
@@ -64,22 +68,30 @@ record_file() {
 }
 
 # write_file FILE: replace FILE, in RECORDS, by standard input, so that a
-# power cut leaves the old file or the new one, whole.
+# power cut leaves the old file or the new one, whole. At the end of a pipe it
+# runs in a shell of its own, which is all that `die` ends there, so the caller
+# must end when it fails.
 write_file() {
     { cat > "$RECORDS/.new" && sync "$RECORDS/.new" && mv -f "$RECORDS/.new" "$1" &&
         sync "$RECORDS"; } || die "$1 could not be written"
 }
 
-# put NAME PATH: pin PATH as NAME, then write it as record NAME. A directory
-# of pins just made is named in its parent only once the parent is written:
-# a cut before that leaves the directory on the disk with no name, which
-# e2fsck -p will not mend.
-put() {
+# pin NAME PATH: keep PATH from the garbage collector as NAME. The link is
+# renamed into place, since `ln -f` removes the old one before it makes the
+# new. A directory of pins just made is named in its parent only once the
+# parent is written: a cut before that leaves the directory on the disk with no
+# name, which e2fsck -p will not mend.
+pin() {
     { [ -d "$PINS" ] || { mkdir -p "$PINS" && sync "$PINS" "${PINS%/*}"; }; } ||
         die "$PINS could not be made"
-    { ln -sfn "$2" "$PINS/$1" && sync "$PINS"; } ||
+    { ln -sfn "$2" "$PINS/.new" && mv -fT "$PINS/.new" "$PINS/$1" && sync "$PINS"; } ||
         die "$2 could not be kept from the garbage collector as $1"
-    printf '%s\n' "$2" | write_file "$(record_file "$1")"
+}
+
+# put NAME PATH: pin PATH as NAME, then write it as record NAME.
+put() {
+    pin "$1" "$2"
+    printf '%s\n' "$2" | write_file "$(record_file "$1")" || exit 1
 }
 
 # drop NAME: remove record NAME, then its pin.
@@ -88,22 +100,30 @@ drop() {
         die "the record $1 could not be removed"
 }
 
+# read_line: read the boot line into `line`, once, since a later read that
+# failed would be taken for a line without the word that is looked for.
+read_line() {
+    line=$(cat /proc/cmdline) || die "/proc/cmdline does not read"
+    [ -n "$line" ] || die "/proc/cmdline is empty"
+}
+
 # boot_word PREFIX: print what follows PREFIX in the last word of the boot
 # line that begins with it.
 boot_word() {
-    # shellcheck disable=SC2013 # the line's words are wanted, not its lines
-    for w in $(cat /proc/cmdline); do
+    for w in $line; do
         case $w in "$1"*) echo "${w#"$1"}" ;; esac
     done | tail -n 1
 }
 
 # armed: print `candidate` or `fallback` when the next boot takes that
-# record, `tried` when a boot took one and nothing judged it, or `none`.
+# record, `tried` and that name when a boot took one and nothing judged it, or
+# `none`. A bootctl that gives no name armed the candidate.
 armed() {
     a=$("$BOOTCTL" generation) || die "bootctl does not say what is armed"
     case $a in
         *": absent") echo none ;;
-        *": empty"*) echo tried ;;
+        *": empty"*": fallback") echo tried fallback ;;
+        *": empty"*) echo tried candidate ;;
         *) echo "${a##*: }" ;;
     esac
 }
@@ -114,6 +134,7 @@ on_image() {
 
 need_image() {
     [ "$(id -u)" = 0 ] || die "only root may do this"
+    read_line
     on_image || die "this system was not started from a root image"
     { exec 9> "$LOCK" && flock 9; } || die "$LOCK could not be locked"
 }
@@ -130,11 +151,39 @@ check_generation() {
         die "$1 was built for an initrd; its configuration needs boot.initrd.enable = false"
 }
 
+# adopt PATH: make PATH, which passed, the running generation, and the one
+# that ran before it the fallback. `settle` ends what a power cut leaves of it.
+adopt() {
+    [ "$1" != "$running" ] || return 0
+    put previous "$running"
+    put running "$1"
+    put fallback "$running"
+}
+
+# settle: end an exchange that a power cut, or a step that failed, left once
+# the new running generation had its record, and set `adopted` when there was
+# one. Left before that, it has not begun for a boot.
+settle() {
+    adopted=
+    old=$(record previous)
+    { [ -n "$old" ] && [ "$old" != "$(record running)" ]; } || return 0
+    put fallback "$old"
+    adopted=1
+}
+
+# forget_previous: drop the previous record, once the exchange is ended and
+# nothing is left to judge by it.
+forget_previous() {
+    [ -z "$(record previous)" ] || drop previous
+}
+
 publish() {
     need_image
     new=$(readlink -f "$1") || die "$1 is not there"
     check_generation "$new"
+    settle
     "$BOOTCTL" generation none > /dev/null || die "bootctl could not take back the last candidate"
+    forget_previous
     if [ "$new" = "$(record running)" ]; then
         drop candidate
         echo "rach2-generation: $new is the running generation; the next boot starts it"
@@ -151,9 +200,12 @@ it passes its checks"
 
 # The judgement of this boot. A candidate or a fallback that ran becomes the
 # running generation; it is adopted once, while GRUB's block has the empty key
-# of a record that was tried. A candidate that was tried, when the image's own
-# record is what runs now, did not come up, and is dropped; so is one whose
-# publishing was cut off before it was armed.
+# of a record that was tried. One that was tried, when the image's own record
+# is what runs now, did not come up. A previous record that `settle` found to
+# be another's than the running one says that the tried one was adopted
+# already, before a cut or a step that failed: whatever arms a record drops it
+# first. A candidate that was tried is dropped, and so is one whose publishing
+# was cut off before it was armed, or that a rollback took the place of.
 healthy() {
     need_image
     [ "$(boot_word rach2.slot=)" = candidate ] || {
@@ -162,45 +214,52 @@ healthy() {
     }
     name=$(boot_word rach2.generation=)
     state=$(armed) || exit 1
+    settle
     running=$(record running)
     now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     failed=$(sed -n 's/^failed //p' "$RECORDS/health" 2> /dev/null)
-    this=$(record "${name:-candidate}")
-    case ${name:-running}:$state in
-        candidate:tried)
-            [ "$this" = "$running" ] || put fallback "$running"
-            put running "$this"
-            drop candidate
+    [ -n "$adopted" ] || case ${name:-running}:$state in
+        candidate:tried* | fallback:tried*)
+            this=$(record "$name")
+            [ -n "$this" ] || die "the record $name, which this boot took, is not there"
+            adopt "$this"
             ;;
-        fallback:tried)
-            put running "$this"
-            [ "$this" = "$running" ] || put fallback "$running"
-            ;;
-        running:tried)
+        running:tried*)
+            this=$(record "${state#tried }")
             [ -z "$this" ] || {
                 failed="$this $now"
                 echo "rach2-generation: $this did not come up; $running runs"
-                drop candidate
             }
             ;;
-        running:none) [ -z "$this" ] || drop candidate ;;
+    esac
+    case ${name:-running}:$state in
+        candidate:tried* | running:tried* | running:none)
+            [ -z "$(record candidate)" ] || drop candidate
+            ;;
     esac
     running=$(record running)
+    # The image's first generation has no pin yet, and a cut in an exchange can
+    # have left the running record with the other's.
+    [ "$(readlink "$PINS/running")" = "$running" ] || pin running "$running"
     [ "${failed%% *}" != "$running" ] || failed=
     {
         echo "healthy $running $now"
         [ -z "$failed" ] || echo "failed $failed"
-    } | write_file "$RECORDS/health"
-    # Last, since it clears the mark that this boot is not proved.
+    } | write_file "$RECORDS/health" || exit 1
+    # After the records, since it clears the mark that this boot is not proved.
     "$BOOTCTL" booted || die "bootctl could not clear the mark of a failed boot"
+    # And this after the mark, since a boot that finds both judges by it.
+    forget_previous
     echo "rach2-generation: healthy: $running"
 }
 
 rollback() {
     need_image
+    settle
     old=$(record fallback)
     [ -n "$old" ] || die "there is no fallback generation"
     check_generation "$old"
+    forget_previous
     "$BOOTCTL" generation fallback > /dev/null || die "bootctl did not arm the fallback"
     echo "rach2-generation: the next boot tries $old once, and $(record running) after it unless \
 it passes its checks"
@@ -214,13 +273,16 @@ cancel() {
 }
 
 status() {
+    read_line
     on_image || die "this system was not started from a root image"
+    state=$(armed) || exit 1
     for name in running candidate fallback; do
         path=$(record "$name")
         echo "$name: ${path:-none}"
     done
     echo "booted: $(n=$(boot_word rach2.generation=); echo "${n:-running}")"
-    echo "next boot: $(a=$(armed); case $a in none | tried) echo running ;; *) echo "$a" ;; esac)"
+    case $state in none | tried*) state=running ;; esac
+    echo "next boot: $state"
     [ ! -f "$RECORDS/health" ] || cat "$RECORDS/health"
 }
 
