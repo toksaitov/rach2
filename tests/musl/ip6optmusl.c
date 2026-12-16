@@ -40,9 +40,10 @@
  * solicitation for fe80::1 that it starts raises eth0's transmitted packets
  * in /proc/net/dev and Icmp6OutNeighborSolicits in /proc/net/snmp6.
  *
- * Last, in a network namespace of its own, whose `lo` carries no IPv6, a
- * UDP socket's join of ff02::114 naming eth0's index, or index 0, and an
- * IPV6_MULTICAST_IF of eth0's index are ENODEV.
+ * Last, in a network namespace of its own, which has no card, a UDP
+ * socket's join of ff02::114 naming eth0's index, which is the first
+ * namespace's, or index 0, and an IPV6_MULTICAST_IF of eth0's index are
+ * ENODEV.
  *
  * Datagrams over ::1 and the copies of a group's datagrams go round the
  * loopback backlog in the order they were sent, so an absence is judged by the
