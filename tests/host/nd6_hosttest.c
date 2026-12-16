@@ -226,6 +226,18 @@ int frag6_output(struct netdev *out, const uint8_t *via, const uint8_t *src, con
     return 0;
 }
 
+/** Send no ICMPv6 error. */
+void icmp6_error(struct netdev *nd, const uint8_t *dgram, uint16_t len, uint8_t type, uint8_t code,
+                 uint32_t param)
+{
+    (void)nd;
+    (void)dgram;
+    (void)len;
+    (void)type;
+    (void)code;
+    (void)param;
+}
+
 /** Nothing waits on an answer in this model. */
 void icmp6_unreach_local(const uint8_t *dgram, uint16_t len)
 {
