@@ -228,6 +228,12 @@ static int entry_call(struct vfs_mount *mnt, struct fuse_node *dir, uint32_t op,
  * without FUSE_PARALLEL_DIROPS gets one at a time in a directory. A miss
  * advises the next read of the directory to use READDIRPLUS, as Linux's
  * `fuse_advise_use_readdirplus` does.
+ *
+ * "." is the directory itself, and ".." its held parent, or the root for
+ * the root, as Linux's walk takes the dentry's parent and never asks the
+ * daemon: a daemon of the low-level API, such as an AppImage's runtime,
+ * has no entry "..", and answers ENOENT. Only a directory removed while
+ * held, which has no parent here, asks the daemon for "..".
  */
 int fuse_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node)
 {
@@ -236,6 +242,19 @@ int fuse_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node)
     struct fuse_args args = {0};
     int rc, locked;
 
+    n = !dot_name(name)      ? NULL
+        : name[1] == '\0'    ? d
+        : d->parent          ? d->parent
+        : d->id == FUSE_ROOT ? d
+                             : NULL;
+    if (n) {
+        rc = fuse_permission(d->fs);
+        if (rc == 0) {
+            fuse_hold(mnt, n);
+            *node = n;
+        }
+        return rc;
+    }
     if (!dot_name(name)) {
         rc = fuse_permission(d->fs);
         if (rc != 0) {

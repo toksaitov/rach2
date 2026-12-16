@@ -2,8 +2,9 @@
  * Check what a FUSE mount keeps between requests, in a disposable RAM boot:
  * names, absent names, attributes, pages and link targets, the daemon's
  * notifications that drop or fill them, READDIRPLUS's lookup references
- * matched by forgets, asynchronous reads, transfers past 128 KiB and
- * lookups at once in one directory; attrs.c checks the attributes. The
+ * matched by forgets, asynchronous reads, transfers past 128 KiB, lookups
+ * at once in one directory, and `..`, which asks the daemon nothing;
+ * attrs.c checks the attributes. The
  * daemon is a child that counts what reaches it in memory it shares with
  * init, which checks the counts.
  */
@@ -675,6 +676,26 @@ static void check_notify(void)
     dprintf(1, "fuse cache: STORE, RETRIEVE, INVAL_INODE, INVAL_ENTRY and DELETE passed\n");
 }
 
+/** `..` in a directory of the mount names its parent with no LOOKUP, as
+ * Linux's walk takes the parent it holds: this daemon, as one of the
+ * low-level API does, answers a LOOKUP of ".." with ENOENT. */
+static void check_dotdot(void)
+{
+    struct stat root, st;
+    uint32_t lookups;
+
+    require(stat(PLACE, &root) == 0 && stat(PLACE "/d", &st) == 0 && stat(PLACE "/f", &st) == 0,
+            "stat the root, d and f");
+    lookups = sh->ops[FUSE_LOOKUP];
+    require(stat(PLACE "/d/..", &st) == 0 && st.st_ino == root.st_ino, "d/.. is the root");
+    require(stat(PLACE "/d/../f", &st) == 0 && st.st_size == FILE_SIZE, "stat d/../f");
+    require(chdir(PLACE "/d") == 0 && stat("../f", &st) == 0 && st.st_size == FILE_SIZE &&
+                chdir("/") == 0,
+            "stat ../f from d");
+    require(sh->ops[FUSE_LOOKUP] == lookups, ".. costs no LOOKUP");
+    dprintf(1, "fuse cache: .. in the mount passed\n");
+}
+
 /** READDIRPLUS: one listing keeps every name with a reference each, which
  * the names give back by FORGET once the daemon drops them. */
 static void check_readdirplus(void)
@@ -801,6 +822,7 @@ int main(void)
     require((sh->init_flags & OFFERED) == OFFERED && sh->init_readahead == 128u * 1024u,
             "INIT offers the caching flags and a readahead");
     check_names();
+    check_dotdot();
     check_pages();
     check_notify();
     check_readdirplus();
