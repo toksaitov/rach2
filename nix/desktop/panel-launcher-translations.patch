@@ -1,0 +1,111 @@
+--- a/plugins/launcher/launcher.c
++++ b/plugins/launcher/launcher.c
+@@ -558,10 +558,8 @@
+   if (!g_file_load_contents (src_file, NULL, &contents, &length, NULL, error))
+     return FALSE;
+ 
+-  /* note that we don't load the key file with preserving the translations
+-   * and comments, this way we save a small desktop file in the user's language */
+   key_file = g_key_file_new ();
+-  if (!g_key_file_load_from_data (key_file, contents, length, 0, error))
++  if (!g_key_file_load_from_data (key_file, contents, length, G_KEY_FILE_KEEP_TRANSLATIONS, error))
+     goto err1;
+ 
+   /* store the source uri in the desktop file for restore purposes */
+@@ -583,6 +581,83 @@
+ }
+ 
+ 
++/**
++ * Restore translations to a panel copy that still matches its source.
++ *
++ * The old panel wrote only the translations for the language it was running
++ * in. Reproduce its serialized copy with the localized keys still present in
++ * the copy. A byte comparison keeps edits to any field or comment intact.
++ * Leave the file in place when the source is gone or the copy cannot be
++ * read or replaced.
++ */
++static void
++launcher_plugin_item_restore_translations (GFile *file)
++{
++  g_autoptr(GKeyFile) copy = g_key_file_new ();
++  g_autoptr(GKeyFile) source = g_key_file_new ();
++  g_autoptr(GFile) source_file = NULL;
++  g_autofree gchar *contents = NULL;
++  g_autofree gchar *etag = NULL;
++  g_autofree gchar *uri = NULL;
++  g_autofree gchar *path = NULL;
++  g_autofree gchar *dir = NULL;
++  g_autofree gchar *full = NULL;
++  g_autofree gchar *reduced = NULL;
++  g_auto(GStrv) groups = NULL;
++  gsize length, full_length, reduced_length;
++
++  if (g_file_query_file_type (file, G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL) != G_FILE_TYPE_REGULAR
++      || !g_file_load_contents (file, NULL, &contents, &length, &etag, NULL)
++      || !g_key_file_load_from_data (copy, contents, length, G_KEY_FILE_KEEP_TRANSLATIONS, NULL))
++    return;
++
++  uri = g_key_file_get_string (copy, G_KEY_FILE_DESKTOP_GROUP, "X-XFCE-Source", NULL);
++  if (uri == NULL || !g_str_has_prefix (uri, "file:"))
++    return;
++  source_file = g_file_new_for_uri (uri);
++  path = g_file_get_path (source_file);
++  if (path == NULL)
++    return;
++  dir = g_path_get_dirname (path);
++  if (!g_str_equal (dir, "/run/current-system/sw/share/applications")
++      && !(g_str_has_prefix (dir, "/nix/store/") && g_str_has_suffix (dir, "/share/applications")))
++    return;
++
++  /* The store may have collected the generation that supplied this entry. */
++  if (!g_file_test (path, G_FILE_TEST_IS_REGULAR))
++    {
++      g_autofree gchar *name = g_file_get_basename (source_file);
++
++      g_free (path);
++      path = g_build_filename ("/run/current-system/sw/share/applications", name, NULL);
++    }
++  if (!g_file_test (path, G_FILE_TEST_IS_REGULAR)
++      || !g_key_file_load_from_file (source, path, G_KEY_FILE_KEEP_TRANSLATIONS, NULL))
++    return;
++
++  g_key_file_set_string (source, G_KEY_FILE_DESKTOP_GROUP, "X-XFCE-Source", uri);
++  full = g_key_file_to_data (source, &full_length, NULL);
++  groups = g_key_file_get_groups (source, NULL);
++  for (guint i = 0; groups[i] != NULL; i++)
++    {
++      g_auto(GStrv) keys = g_key_file_get_keys (source, groups[i], NULL, NULL);
++
++      for (guint j = 0; keys[j] != NULL; j++)
++        {
++          if (strchr (keys[j], '[') != NULL
++              && !g_key_file_has_key (copy, groups[i], keys[j], NULL))
++            g_key_file_remove_key (source, groups[i], keys[j], NULL);
++        }
++    }
++  reduced = g_key_file_to_data (source, &reduced_length, NULL);
++  if (reduced_length < full_length && reduced_length == length
++      && memcmp (reduced, contents, length) == 0)
++    g_file_replace_contents (file, full, full_length, etag, FALSE,
++                             G_FILE_CREATE_REPLACE_DESTINATION, NULL, NULL, NULL);
++}
++
++
++
+ static GarconMenuItem *
+ launcher_plugin_item_load (LauncherPlugin *plugin,
+                            const gchar *str,
+@@ -678,7 +753,11 @@
+ 
+   /* load the file from the disk */
+   if (item == NULL)
+-    item = garcon_menu_item_new (src_file);
++    {
++      if (g_file_has_prefix (src_file, plugin->config_directory))
++        launcher_plugin_item_restore_translations (src_file);
++      item = garcon_menu_item_new (src_file);
++    }
+ 
+   g_object_unref (G_OBJECT (src_file));
+ 

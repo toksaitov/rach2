@@ -118,7 +118,10 @@ let
   # name makes it one of the project's own packages, which the cache serves.
   xfcePanel = (pkgs.xfce4-panel.override { inherit garcon; }).overrideAttrs (old: {
     pname = "rach2-xfce4-panel";
-    patches = (old.patches or [ ]) ++ [ ./panel-keyboard.patch ];
+    patches = (old.patches or [ ]) ++ [
+      ./panel-keyboard.patch
+      ./panel-launcher-translations.patch
+    ];
   });
 
   # The GNU root's panel less its Wi-Fi button, whose window this system
