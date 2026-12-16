@@ -2,13 +2,15 @@
  * synthmntmusl: check that each mount of devpts, proc and sysfs is one of its
  * own, with its options, and that other mounts go beneath it.
  *
- * The program works in a mount namespace of its own, made private, on a
- * tmpfs at /tmp/synthmnt. The checks of devpts follow what a container's
- * runtime and Nix's sandbox do: a devpts of their own with numbers from 0, a
- * ptmx beside it, and the slave opened from the master. Those of proc are of
- * hidepid= and subset=, which systemd gives a service, and those of sysfs of
- * the attributes a service writes, which a read-only mount refuses. The
- * errors are those of Linux 6.12's fs/devpts/inode.c and fs/proc/root.c.
+ * The program works in a mount namespace of its own, made private, on a tmpfs
+ * at /tmp/synthmnt, under a tmpfs of the namespace's own at /tmp, so that it
+ * makes and removes nothing on the machine's file systems. The checks of devpts
+ * follow what a container's runtime and Nix's sandbox do: a devpts of their own
+ * with numbers from 0, a ptmx beside it, and the slave opened from the master.
+ * Those of proc are of hidepid= and subset=, which systemd gives a service, and
+ * those of sysfs of the attributes a service writes, which a read-only mount
+ * refuses. The errors are those of Linux 6.12's fs/devpts/inode.c and
+ * fs/proc/root.c.
  *
  * It must run as root. It prints `SYNTHMNTMUSL OK` and exits 0 on success,
  * and prints `SYNTHMNTMUSL FAIL (detail)` and exits 1 otherwise; the
@@ -589,18 +591,14 @@ int main(void)
     for (i = 0; i < sizeof(assertion_id) / sizeof(assertion_id[0]); i++) {
         report_plan(assertion_id[i]);
     }
-    if (mkdir(TOP, 0755) != 0 && errno != EEXIST) {
-        return fail("the directory");
-    }
     if (unshare(CLONE_NEWNS) != 0 || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0 ||
-        at("tmpfs", TOP, 0, NULL) != 0) {
+        at("tmpfs", "/tmp", 0, NULL) != 0 || at("tmpfs", TOP, 0, NULL) != 0) {
         rc = fail("a namespace of its own");
     } else {
         rc = instances() || terminals() || beside() || covered() || hidden() || processes() ||
              systems() || devices() || namespaces();
         umount2(TOP, MNT_DETACH);
     }
-    rmdir(TOP);
     if (rc) {
         return 1;
     }
