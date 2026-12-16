@@ -46,7 +46,10 @@
  *
  * It prints "VETHMUSL OK" and exits 0 when every part held, or prints
  * "VETHMUSL FAIL (part: detail: errno N)" for each failed part and exits
- * 1. It removes what it made on every path.
+ * 1. It removes what it made on every path, and only that: a pair of the
+ * first namespace whose making failed, as EEXIST fails for a name there
+ * already, is not the probe's, and the parts that would use it are failed
+ * untried.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -123,6 +126,12 @@ static unsigned seq = 1; /* the next request's sequence number */
 static int failures;     /* the parts that failed */
 static const char *part; /* the part under way */
 static int part_failed;  /* whether the part under way has failed */
+
+/* The pairs the probe made with an end in the first namespace and has not
+ * removed, by these bits of their ends there. */
+#define MADE_VH0 1u
+#define MADE_VH1 2u
+static unsigned made;
 
 static const unsigned char mac_h[6] = {2, 0x91, 0, 0, 0, 1};
 static const unsigned char mac_c[6] = {2, 0x91, 0, 0, 0, 2};
@@ -509,6 +518,19 @@ static int udp_got(int s, const char *ip, int len, int fill)
 /* The parts.                                                         */
 /* ------------------------------------------------------------------ */
 
+/** Begin the part `name`, which uses the pair vh0 and vc0: 1, or 0 once
+ * the part has failed untried, when the probe did not make the pair. */
+static int begin_with_pair(const char *name)
+{
+    begin(name);
+    if (!(made & MADE_VH0)) {
+        errno = 0;
+        miss("not tried, since the pair vh0 and vc0 was not made");
+        return 0;
+    }
+    return 1;
+}
+
 /** The part `veth-make`, as the head of this file says. */
 static void veth_make(void)
 {
@@ -520,6 +542,7 @@ static void veth_make(void)
         miss("the pair vh0 and vc0 was not made");
         return;
     }
+    made |= MADE_VH0;
     if (link_get(nl_first, "vh0", &h) != 0 || h.mtu != 1400 || memcmp(h.mac, mac_h, 6) != 0 ||
         strcmp(h.kind, "veth") != 0) {
         miss("vh0 is not a veth of MTU 1400 with its address");
@@ -575,7 +598,9 @@ static void veth_carrier(void)
 {
     struct link h, c;
 
-    begin("veth-carrier");
+    if (!begin_with_pair("veth-carrier")) {
+        return;
+    }
     if (link_up(nl_first, "vh0", 1) != 0 || link_get(nl_first, "vh0", &h) != 0) {
         miss("vh0 did not come up");
     } else if (!(h.flags & IFF_UP) || (h.flags & IFF_RUNNING)) {
@@ -595,7 +620,9 @@ static void veth_udp(void)
     struct link h, c;
     int a = -1, b = -1;
 
-    begin("veth-udp");
+    if (!begin_with_pair("veth-udp")) {
+        return;
+    }
     if (link_get(nl_first, "vh0", &h) != 0 || addr_add(nl_first, h.index, "10.91.0.1") != 0 ||
         link_get(nl_other, "vc0", &c) != 0 || addr_add(nl_other, c.index, "10.91.0.2") != 0) {
         miss("the addresses were not given");
@@ -630,7 +657,9 @@ static void veth_mtu(void)
     int a = -1, b = -1;
     long drops = -1;
 
-    begin("veth-mtu");
+    if (!begin_with_pair("veth-mtu")) {
+        return;
+    }
     if (enter(other) == 0 && set_mtu("vc0", 1280) == 0) {
         b = udp_bound("10.91.0.2", 9102);
         drops = rx_drops("vc0");
@@ -663,7 +692,9 @@ static void veth_address(void)
 {
     struct ifreq ifr;
 
-    begin("veth-address");
+    if (!begin_with_pair("veth-address")) {
+        return;
+    }
     memset(&ifr, 0, sizeof(ifr));
     if (link_mac(nl_other, "vc0", mac_c2) != 0) {
         miss("vc0's address was not changed");
@@ -682,10 +713,15 @@ static void veth_del(void)
 {
     struct link l;
 
-    begin("veth-del");
+    if (!begin_with_pair("veth-del")) {
+        return;
+    }
     if (link_del(nl_first, "vh0") != 0) {
         miss("vh0 was not removed");
-    } else if (link_get(nl_first, "vh0", &l) == 0 || link_get(nl_other, "vc0", &l) == 0) {
+        return;
+    }
+    made &= ~MADE_VH0;
+    if (link_get(nl_first, "vh0", &l) == 0 || link_get(nl_other, "vc0", &l) == 0) {
         miss("an end of the pair stayed");
     }
 }
@@ -700,20 +736,29 @@ static void veth_ns(void)
         miss("the pair vh1 and vc1 was not made");
         return;
     }
+    made |= MADE_VH1;
     close(nl_other);
     nl_other = -1;
     close(other);
     other = -1;
     if (link_get(nl_first, "vh1", &l) == 0) {
         miss("vh1 stayed after B ended");
+    } else {
+        made &= ~MADE_VH1;
     }
 }
 
-/** Remove what a failed part left in the first namespace. */
+/** Remove the ends of the first namespace that the probe made and a failed
+ * part left there, and no other. */
 static void tidy(void)
 {
-    link_del(nl_first, "vh0");
-    link_del(nl_first, "vh1");
+    if (made & MADE_VH0) {
+        link_del(nl_first, "vh0");
+    }
+    if (made & MADE_VH1) {
+        link_del(nl_first, "vh1");
+    }
+    made = 0;
 }
 
 int main(int argc, char **argv, char **envp)
