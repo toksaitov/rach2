@@ -487,17 +487,14 @@ static void tcb_init(struct tcb *tcb)
 }
 
 /**
- * The MTUs of the path `tcb` takes, IP header included: the path's, which a
- * fragmentation-needed report or a Packet Too Big may have lowered below
- * the interface's (`ip_path_mtu`, `ip6_path_mtu`), and in `*link` the
- * interface's, for IPv6 the link's (`nd6_link_mtu`). A datagram to this
- * machine goes round the loopback backlog, whose MTU is `lo`'s. With no route
- * an IPv6 path counts as the least MTU, which keeps a retransmission small
- * enough for any path, and an IPv4 path as a card's largest, 1500.
+ * `tcp_mtus` in the connection's network namespace and under its mark,
+ * `ip_ns` and `ip_mark`, which that sets: the route is the one
+ * `tcp_ip_tx`'s segments take.
  */
-static uint32_t tcp_mtus(const struct tcb *tcb, uint32_t *link)
+static uint32_t tcp_route_mtus(const struct tcb *tcb, uint32_t *link)
 {
-    uint32_t dst = tcb->remote_ip.v4, via;
+    uint32_t dst = tcb->remote_ip.v4;
+    struct netdev_rt row;
     uint8_t via6[16];
     struct netdev *nd;
 
@@ -515,13 +512,37 @@ static uint32_t tcp_mtus(const struct tcb *tcb, uint32_t *link)
         *link = NETDEV_LOOPBACK_MTU;
         return NETDEV_LOOPBACK_MTU;
     }
-    nd = netdev_route_on(dst, tcb->ifindex, &via);
+    nd = netdev_route_lookup_mark(dst, tcb->ifindex, ip_mark, &row);
     if (!nd) {
         *link = NETDEV_ETH_MTU_MAX;
         return NETDEV_ETH_MTU_MAX;
     }
     *link = nd->mtu;
     return ip_path_mtu(nd, dst);
+}
+
+/**
+ * The MTUs of the path `tcb` takes, IP header included: the path's, which a
+ * fragmentation-needed report or a Packet Too Big may have lowered below
+ * the interface's (`ip_path_mtu`, `ip6_path_mtu`), and in `*link` the
+ * interface's, for IPv6 the link's (`nd6_link_mtu`). A datagram to this
+ * machine goes round the loopback backlog, whose MTU is `lo`'s. With no route
+ * an IPv6 path counts as the least MTU, which keeps a retransmission small
+ * enough for any path, and an IPv4 path as a card's largest, 1500.
+ */
+static uint32_t tcp_mtus(const struct tcb *tcb, uint32_t *link)
+{
+    uint32_t flags = net_lock(), mtu;
+    const struct netns *was = ip_ns;
+    uint32_t was_mark = ip_mark;
+
+    ip_ns = tcb->ns;
+    ip_mark = tcb->mark;
+    mtu = tcp_route_mtus(tcb, link);
+    ip_ns = was;
+    ip_mark = was_mark;
+    net_unlock(flags);
+    return mtu;
 }
 
 /** The segment size an MTU of `mtu` bytes leaves room for on `tcb`'s
@@ -1391,7 +1412,7 @@ static void tcp_blackhole(struct tcb *tcb)
 
     if (tcp_mtu_probing == 0 || tcb->rto_backoff < TCP_RETRIES1 || tcb->refused_since != 0 ||
         tcb->state < TCP_ESTABLISHED || tcb->snd_mss <= floor || sent_end - tcb->snd_una <= floor ||
-        net_addr_link_down(tcb->remote_ip, tcb->ifindex)) {
+        net_addr_link_down(tcb->ns, tcb->mark, tcb->remote_ip, tcb->ifindex)) {
         return;
     }
     mss = tcb->mtup_on ? tcb->snd_mss / 2u : TCP_BASE_MSS;
@@ -1818,8 +1839,10 @@ static int tcp_recover_send(struct tcb *tcb)
  * In a SACK recovery, send again the holes below the highest range the
  * peer reported, from `retx_nxt`, while the pipe leaves a segment's room
  * in the congestion window (RFC 6675, section 5, step (C)), each counted
- * in TCPFastRetrans. Returns 1 when the driver refused a segment, which
- * the tick's pump sends again, else 0.
+ * in TCPFastRetrans. The first, owed while `fast_pending` is set, goes
+ * whatever the pipe holds (step (4.3)). `retx_nxt` moves only past what the
+ * driver took. Returns 1 when the driver refused a segment, which the
+ * tick's pump sends again, else 0.
  */
 static int tcp_sack_send(struct tcb *tcb)
 {
@@ -1841,13 +1864,14 @@ static int tcp_sack_send(struct tcb *tcb)
                 seq = tcb->sack_end[i];
             }
         }
-        if ((int32_t)(seq - high) >= 0 || pipe + tcb->snd_mss > tcb->cwnd) {
+        if ((int32_t)(seq - high) >= 0 || (!tcb->fast_pending && pipe + tcb->snd_mss > tcb->cwnd)) {
             return 0;
         }
         n = tcp_resend(tcb, seq, hole_end - seq);
         if (n < 0) {
             return 1;
         }
+        tcb->fast_pending = 0;
         if (n == 0) {
             return 0;
         }
@@ -1880,6 +1904,7 @@ static void tcp_enter_rto_recovery(struct tcb *tcb)
     tcb->cwnd = tcb->snd_mss;
     tcb->sack_count = 0;
     tcb->sack_recovery = 0;
+    tcb->fast_pending = 0; /* the resend below begins with that hole */
     tcb->recovering = TCP_RECOVER_RTO;
     tcb->recover = sent_end;
     tcb->retx_nxt = tcb->snd_una;
@@ -1900,7 +1925,8 @@ static void tcp_enter_rto_recovery(struct tcb *tcb)
  * the network, each further duplicate adds a segment, and a partial
  * acknowledgement sends the next hole again (counted in TCPRenoRecovery).
  * With them it is the threshold, and the holes below the highest range go
- * again as the pipe leaves room (`tcp_sack_send`), new data after them
+ * again, the first at once and the others as the pipe leaves room
+ * (`tcp_sack_send`, which also owes a refused one), new data after them
  * (TCPSackRecovery). Each resend counts in TCPFastRetrans. The
  * acknowledgement of everything sent before the loss ends the recovery at
  * the threshold.
@@ -1922,10 +1948,8 @@ static void tcp_enter_fast_recovery(struct tcb *tcb)
     if (tcb->sack_recovery) {
         net_mib.tcp_sack_recovery++;
         tcb->cwnd = new_ss;
-        n = tcp_resend(tcb, tcb->snd_una, tcb->sack_start[0] - tcb->snd_una);
-        tcb->fast_pending = n < 0;
-        tcb->retx_nxt = tcb->snd_una + (n > 0 ? (uint32_t)n : 0u);
-        net_mib.tcp_fast_retrans += n > 0;
+        tcb->fast_pending = 1;
+        tcb->retx_nxt = tcb->snd_una;
         (void)tcp_sack_send(tcb);
         return;
     }
@@ -1985,14 +2009,15 @@ void tcp_path_mtu(uint32_t local_ip, uint32_t remote_ip, uint16_t local_port, ui
 }
 
 /**
- * Send what a connection can: first the hole a fast recovery owes when the
- * driver refused its resend (`fast_pending`), then the holes a SACK
- * recovery sends again (`tcp_sack_send`) or the data a timeout's recovery
- * sends again, then new data. Returns 1 when the driver refused a segment.
+ * Send what a connection can: first the hole a fast recovery without SACK
+ * ranges owes when the driver refused its resend (`fast_pending`), then the
+ * holes a SACK recovery sends again (`tcp_sack_send`) or the data a timeout's
+ * recovery sends again, then new data. Returns 1 when the driver refused a
+ * segment.
  */
 static int tcp_send_more(struct tcb *tcb)
 {
-    if (tcb->fast_pending) {
+    if (tcb->fast_pending && !tcb->sack_recovery) {
         if (tcp_resend(tcb, tcb->snd_una, tcb->snd_mss) < 0) {
             return 1;
         }
@@ -2480,7 +2505,7 @@ static int tcp_tick_pump(struct tcb *tcb)
     if (tcp_send_more(tcb) != 1 || tcb->refused_since == 0) {
         return 0;
     }
-    if (net_addr_link_down(tcb->remote_ip, tcb->ifindex)) {
+    if (net_addr_link_down(tcb->ns, tcb->mark, tcb->remote_ip, tcb->ifindex)) {
         tcb->refused_since = TCP_NOW() + 1;
         return 0;
     }
@@ -3169,11 +3194,12 @@ int tcp_listen(struct socket *sock, uint16_t port)
  * The connection is opened from the address the socket bound, or else from
  * the one `ip_source` gives: 127.0.0.1 to 127/8, and otherwise the address of
  * the interface the route to the peer leaves by, the only address the answer
- * can come back to. An address in 127/8 to a peer that is not this machine
- * is refused, since no card may send from one. A socket bound to a card with
- * SO_BINDTODEVICE takes its source, route and MTU from that card's routes
- * alone (`netdev_route_on`), and its segments leave by that card; an IPv6
- * peer whose scope names another card is -EINVAL, as on Linux.
+ * can come back to. That route, like every later one of the connection, is
+ * the one the socket's SO_MARK chooses. An address in 127/8 to a peer that is
+ * not this machine is refused, since no card may send from one. A socket bound
+ * to a card with SO_BINDTODEVICE takes its source, route and MTU from that
+ * card's routes alone (`netdev_route_on`), and its segments leave by that
+ * card; an IPv6 peer whose scope names another card is -EINVAL, as on Linux.
  */
 int tcp_connect(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port)
 {
@@ -3188,7 +3214,8 @@ int tcp_connect(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port)
         return -EINVAL; /* a link's scope other than the card bound to */
     }
     flags = net_lock();
-    rc = net_addr_source_in(sock->ns, sock->local_ip, dst_ip, sock->bound_device, &from);
+    rc =
+        net_addr_source_in(sock->ns, sock->mark, sock->local_ip, dst_ip, sock->bound_device, &from);
     if (rc < 0) {
         net_unlock(flags);
         return rc;
@@ -5237,6 +5264,7 @@ static uint16_t tcp_filter(const struct socket *sock, net_addr_t dst, const uint
     pkt.protocol = (uint16_t)(dst.family == AF_INET6 ? 0x86DD : 0x0800);
     pkt.ifindex = socket_rx_ifindex();
     pkt.hatype = 1;
+    pkt.mark = ip_rx_mark;
     keep = sock_filter_run(sock->filter, &pkt);
     if (keep == 0) {
         return 0;

@@ -76,29 +76,38 @@ int net_addr_local_in(const struct netns *ns, net_addr_t a, int dgram)
     return local;
 }
 
-int net_addr_source_in(const struct netns *ns, net_addr_t bound, net_addr_t dst, int ifindex,
-                       net_addr_t *src)
+int net_addr_source_in(const struct netns *ns, uint32_t mark, net_addr_t bound, net_addr_t dst,
+                       int ifindex, net_addr_t *src)
 {
     const struct netns *was = ip_ns;
+    uint32_t was_mark = ip_mark;
     int rc;
 
     ip_ns = ns;
+    ip_mark = mark;
     rc = net_addr_source(bound, dst, ifindex, src);
     ip_ns = was;
+    ip_mark = was_mark;
     return rc;
 }
 
-int net_addr_link_down(net_addr_t dst, int ifindex)
+int net_addr_link_down(const struct netns *ns, uint32_t mark, net_addr_t dst, int ifindex)
 {
+    const struct netns *was = ip_ns;
+    uint32_t was_mark = ip_mark;
+    struct netdev_rt row;
     struct netdev *nd;
     uint8_t via[16];
-    uint32_t via4;
 
+    ip_ns = ns;
+    ip_mark = mark;
     if (dst.family == AF_INET6) {
         nd = ip6_route(dst.v6, ifindex ? ifindex : (int)dst.scope, via);
     } else {
-        nd = ip_is_local(dst.v4) ? 0 : netdev_route_on(dst.v4, ifindex, &via4);
+        nd = ip_is_local(dst.v4) ? 0 : netdev_route_lookup_mark(dst.v4, ifindex, mark, &row);
     }
+    ip_ns = was;
+    ip_mark = was_mark;
     return nd && !nd->loopback && !netdev_running(nd);
 }
 

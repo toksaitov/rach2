@@ -283,6 +283,9 @@ static int encoder_open(enum path path, const struct rdp_encoder_ops *ops,
     h->views = c->codec == RDP_CODEC_AVC420 ? 1 : 2;
     h->width = h->views == 1 ? c->width : (c->width + 15) & ~15u;
     h->height = h->views == 1 ? c->height : (c->height + 15) & ~15u;
+    /* AVC444v2's V half starts at half the width rounded up to 32. */
+    if (c->codec == RDP_CODEC_AVC444V2)
+        h->width = (c->width + 31) & ~31u;
     rc = path == SOFTWARE ? 0 : open_device(h);
     if (!rc)
         rc = open_codec(h);
@@ -539,7 +542,7 @@ static int encoder_encode(struct rdp_encoder *enc, const struct rdp_frame *src, 
     struct h264 *h = (struct h264 *)enc;
     const struct rdp_encoder_config *c = &h->config;
     unsigned i, code = 0;
-    int key, refine, rc, small = (int)(c->bitrate / c->fps / 64);
+    int key, refine, rc, small = (int)rdp_small_bytes(c->bitrate, c->fps);
 
     memset(out, 0, sizeof(*out));
     h->time = (struct rdp_encode_time){0};
@@ -587,9 +590,9 @@ static int encoder_encode(struct rdp_encoder *enc, const struct rdp_frame *src, 
             goto fail;
         if (h->last[i])
             view_rows(h, i, 1);
-        /* A refinement under a 64th of the frame's share found little left
-         * to code; for the encoder that does not say the quantizer, the
-         * size alone counts. */
+        /* A refinement under rdp_small_bytes() found little left to code;
+         * for the encoder that does not say the quantizer, the size alone
+         * counts. */
         if (refine)
             h->fine[i] = h->qp[i] <= RDP_SHARP_QP && h->packet[i]->size < small;
         else if (h->qp[i] > RDP_SHARP_QP || (h->qp[i] < 0 && h->packet[i]->size >= small))

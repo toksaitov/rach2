@@ -55,6 +55,13 @@ int net_ns_seen(void)
     return 1;
 }
 
+/** Own every address: no row receives a datagram. */
+int net_addr_local(net_addr_t a)
+{
+    (void)a;
+    return 1;
+}
+
 /** Do nothing: no row ends the namespace. */
 void unix_ns_gone(const struct netns *ns)
 {
@@ -427,7 +434,7 @@ static void shutdown_rows(void)
     k_memset(&tcp, 0, sizeof(tcp));
     tcp.type = SOCK_STREAM;
     CHECK(socket_tcp_try_recv(&tcp, buf, sizeof(buf), 0) == -ENOTCONN &&
-              socket_tcp_recv(&tcp, buf, sizeof(buf), 0) == -ENOTCONN,
+              socket_tcp_recv(&tcp, buf, sizeof(buf), 0, 0) == -ENOTCONN,
           "a read of a stream that never connected is ENOTCONN");
     CHECK(socket_poll(&tcp, (short)(POLLIN | POLLOUT | POLLRDHUP), NULL) ==
               (short)(POLLHUP | POLLOUT),
@@ -437,7 +444,7 @@ static void shutdown_rows(void)
     CHECK(socket_tcp_try_recv(&tcp, buf, sizeof(buf), 0) == -ECONNRESET,
           "shut for receiving, it reads a recorded error first");
     CHECK(socket_tcp_try_recv(&tcp, buf, sizeof(buf), 0) == 0 &&
-              socket_tcp_recv(&tcp, buf, sizeof(buf), 0) == 0,
+              socket_tcp_recv(&tcp, buf, sizeof(buf), 0, 0) == 0,
           "and then the end of input, with or without a wait");
     CHECK(socket_poll(&tcp, (short)(POLLIN | POLLOUT | POLLRDHUP), NULL) ==
               (short)(POLLHUP | POLLOUT | POLLIN | POLLRDHUP),

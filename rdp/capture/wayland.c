@@ -33,6 +33,7 @@ struct wayland_capture {
     int fd;
     uint8_t *pixels;
     size_t size;
+    uint8_t *reference; /* of size bytes: the picture last given back unsent */
     uint32_t want_output;
     uint32_t output_id;
     uint32_t shm_format; /* of the buffer, as the compositor named it */
@@ -45,6 +46,7 @@ struct wayland_capture {
     int lent;
     int flip;
     int waiting_damage;
+    int compare; /* the copy under way is whole; compare it with reference */
     unsigned failures;
 };
 
@@ -74,8 +76,10 @@ static void free_buffer(struct wayland_capture *w)
         munmap(w->pixels, w->size);
     if (w->fd >= 0)
         close(w->fd);
+    free(w->reference);
     w->buffer = NULL;
     w->pixels = NULL;
+    w->reference = NULL;
     w->fd = -1;
 }
 
@@ -94,7 +98,11 @@ static uint32_t frame_format(uint32_t shm_format)
     return 0;
 }
 
-/** Allocate a writable buffer with the layout the compositor requested. */
+/**
+ * Allocate a writable buffer with the layout the compositor requested.
+ * Returns 0 when the buffer of the last copy has that layout and is kept,
+ * 1 when a new one was made, or -errno.
+ */
 static int make_buffer(struct wayland_capture *w, uint32_t shm_format, uint32_t width,
                        uint32_t height, uint32_t stride)
 {
@@ -138,10 +146,25 @@ static int make_buffer(struct wayland_capture *w, uint32_t shm_format, uint32_t 
         .format = format,
         .stride = stride,
     };
+    return 1;
+}
+
+/** Keep a copy of the picture in the buffer, to compare the next with. */
+static int keep_reference(struct wayland_capture *w)
+{
+    if (!w->reference && !(w->reference = malloc(w->size)))
+        return -ENOMEM;
+    memcpy(w->reference, w->pixels, w->size);
     return 0;
 }
 
-/** Give the compositor a buffer, asking it to wait for damage when possible. */
+/**
+ * Give the compositor a buffer, asking it to wait for damage when nothing
+ * is owed. A picture given back unsent left damage that must reach the
+ * client though nothing changes again, so the copy after it is taken at
+ * once, and what changed since that picture, still in the buffer, is found
+ * by comparing the two: a copy that does not wait reports no damage.
+ */
 static void on_buffer(void *data, struct zwlr_screencopy_frame_v1 *copy, uint32_t shm_format,
                       uint32_t width, uint32_t height, uint32_t stride)
 {
@@ -154,7 +177,10 @@ static void on_buffer(void *data, struct zwlr_screencopy_frame_v1 *copy, uint32_
     }
     if (w->last_width != width || w->last_height != height || w->last_format != w->frame.format)
         rdp_damage_full(&w->damage);
-    w->waiting_damage = !w->damage.full;
+    if (!w->damage.full && w->damage.n && (rc > 0 || keep_reference(w) < 0))
+        rdp_damage_full(&w->damage);
+    w->compare = !w->damage.full && w->damage.n;
+    w->waiting_damage = !w->damage.full && !w->damage.n;
     if (w->waiting_damage)
         zwlr_screencopy_frame_v1_copy_with_damage(copy, w->buffer);
     else
@@ -217,6 +243,9 @@ static void on_ready(void *data, struct zwlr_screencopy_frame_v1 *copy, uint32_t
         w->failed = ENOMEM;
         return;
     }
+    if (w->compare)
+        rdp_damage_compare(&w->damage, &w->frame, w->reference, w->frame.stride);
+    w->compare = 0;
     w->frame.time_ns = sec * 1000000000u + nsec;
     w->failures = 0;
     w->ready = 1;
@@ -230,6 +259,7 @@ static void on_failed(void *data, struct zwlr_screencopy_frame_v1 *copy)
     zwlr_screencopy_frame_v1_destroy(copy);
     w->copy = NULL;
     w->waiting_damage = 0;
+    w->compare = 0;
     rdp_damage_full(&w->damage);
     if (++w->failures > 2)
         w->failed = EIO;
@@ -435,7 +465,10 @@ static int capture_request(struct rdp_capture *cap, int full)
     return -w->failed;
 }
 
-/** Lend the picture and the damage collected up to its completion. */
+/**
+ * Lend the picture and the damage collected up to its completion. What is
+ * asked while it is lent, a whole picture, holds for the next.
+ */
 static int capture_acquire(struct rdp_capture *cap, struct rdp_frame *frame)
 {
     struct wayland_capture *w = (struct wayland_capture *)cap;
@@ -447,15 +480,17 @@ static int capture_acquire(struct rdp_capture *cap, struct rdp_frame *frame)
         frame->flags |= RDP_FRAME_RESIZE;
     frame->seq = ++w->serial;
     rdp_damage_set_frame(&w->damage, frame);
+    memset(&w->damage, 0, sizeof(w->damage));
     w->ready = w->requested = 0;
     w->lent = 1;
     return 0;
 }
 
-/** Return the buffer; an unsent picture keeps its damage for the next copy. */
+/** Return the buffer; an unsent picture gives its damage to the next copy. */
 static void capture_release(struct rdp_capture *cap, struct rdp_frame *frame, int sent)
 {
     struct wayland_capture *w = (struct wayland_capture *)cap;
+    int i;
 
     if (!w->lent)
         return;
@@ -464,7 +499,11 @@ static void capture_release(struct rdp_capture *cap, struct rdp_frame *frame, in
         w->last_width = frame->width;
         w->last_height = frame->height;
         w->last_format = frame->format;
-        memset(&w->damage, 0, sizeof(w->damage));
+    } else {
+        if (frame->flags & RDP_FRAME_FULL)
+            rdp_damage_full(&w->damage);
+        for (i = 0; i < frame->ndamage; i++)
+            rdp_damage_add(&w->damage, frame->damage[i], frame->width, frame->height);
     }
     start_copy(w);
     flush(w);

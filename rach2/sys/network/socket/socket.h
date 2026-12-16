@@ -133,6 +133,7 @@ struct net_rxerror {
 struct net_rxinfo {
     net_addr_t dst;   /* the destination the datagram was sent to */
     uint32_t ifindex; /* the interface it came in on, 0 when not known */
+    uint32_t reply4;  /* IPv4: the local address a reply goes from, or 0 (`socket_rx_reply4`) */
     int16_t hlim;     /* its hop limit, or -1 when not known */
     int16_t tclass;   /* its traffic class, or -1 when not known */
     int64_t tsec;     /* when it was queued, by `rtc_realtime`: seconds */
@@ -454,6 +455,16 @@ void socket_take_options(struct socket *to, const struct socket *from);
 uint32_t socket_rx_ifindex(void);
 
 /**
+ * The local address a reply to the IPv4 datagram for `dst` that the IP layer
+ * is delivering goes from, as Linux's fib_compute_spec_dst chooses it: `dst`
+ * when it is an address of the network namespace `ip_ns`, else, for a
+ * broadcast, the first address of the interface it came in on, 0 when that
+ * has none. It is judged as the datagram comes, in its own namespace, and
+ * kept with it. Called with interrupts off.
+ */
+uint32_t socket_rx_reply4(uint32_t dst);
+
+/**
  * The deadline of a wait of a call on `sock`, taken once at the call's
  * start as Linux's sock_rcvtimeo and sock_sndtimeo take the limit: with
  * `send` SO_SNDTIMEO's, else SO_RCVTIMEO's. 0 for none, SOCK_TIMEO_NOW for
@@ -739,8 +750,9 @@ uint16_t socket_tcp_hold(struct socket *sock, uint32_t offset, const uint8_t *da
  * before them is filled, and wake a reader. */
 void socket_tcp_release(struct socket *sock, uint32_t n);
 /**
- * Wait for stream bytes, the peer's FIN or the connection's end, as long as
- * SO_RCVTIMEO allows, and copy up to `len` bytes to `buf`, or SOCK_EAGAIN
+ * Wait for stream bytes, the peer's FIN or the connection's end, until
+ * `deadline`, which the call took once at its start (`socket_deadline`), and
+ * copy up to `len` bytes to `buf`, or SOCK_EAGAIN
  * when the time ran out first. Returns the count copied; 0 at the end of input,
  * the FIN with nothing buffered or a block a shutdown detached; with
  * nothing buffered on a reset or closed connection, the error recorded for
@@ -749,7 +761,7 @@ void socket_tcp_release(struct socket *sock, uint32_t n);
  * can no longer be brought in after the wait. With `peek` the bytes stay in
  * the ring for the next receive (MSG_PEEK), and the window does not change.
  */
-int socket_tcp_recv(struct socket *sock, uint8_t *buf, int len, int peek);
+int socket_tcp_recv(struct socket *sock, uint8_t *buf, int len, int peek, uint64_t deadline);
 /** `socket_tcp_recv` without the wait (MSG_DONTWAIT): SOCK_EAGAIN where it
  * would wait. */
 int socket_tcp_try_recv(struct socket *sock, uint8_t *buf, int len, int peek);
@@ -769,10 +781,10 @@ uint32_t socket_tcp_buffer(struct socket *sock, uint32_t off);
  * (MSG_WAITALL), until more than `have` bytes are queued: 1 when they are;
  * 0 when the input ended, the connection closed or has an error, or the
  * socket has no connection, which the receive leaves for the next call;
- * SOCK_EAGAIN when SO_RCVTIMEO's time ran out; -EINTR or the wait's error
- * on a signal.
+ * SOCK_EAGAIN when the receive's `deadline`, the one its first wait had,
+ * passed; -EINTR or the wait's error on a signal.
  */
-int socket_tcp_wait_more(struct socket *sock, uint32_t have);
+int socket_tcp_wait_more(struct socket *sock, uint32_t have, uint64_t deadline);
 /** Wake every waiter of `sock` on the peer's FIN or the connection's end. */
 void socket_tcp_fin(struct socket *sock);
 

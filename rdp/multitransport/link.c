@@ -235,6 +235,12 @@ int link_blocked(struct conn *c)
     return c->peer->IsWriteBlocked(c->peer) || rdp_tcp_unsent(CLIENT_FD) > CONN_BACKLOG_BYTES;
 }
 
+/** Whether the client answers the questions that probe() asks. */
+static int can_probe(struct conn *c)
+{
+    return freerdp_settings_get_bool(c->ctx.settings, FreeRDP_NetworkAutoDetect);
+}
+
 /** Ask both paths a question, and give the tunnel up when only TCP answers. */
 static void probe(struct conn *c, uint64_t now)
 {
@@ -250,8 +256,7 @@ static void probe(struct conn *c, uint64_t now)
         c->bye = RDP_BYE_ERROR;
         return;
     }
-    if (now - l->probed_ns < PROBE_NS ||
-        !freerdp_settings_get_bool(c->ctx.settings, FreeRDP_NetworkAutoDetect))
+    if (now - l->probed_ns < PROBE_NS || !can_probe(c))
         return;
     l->probed_ns = now;
     /* The tunnel takes no round-trip request; the answer to an empty
@@ -301,7 +306,11 @@ void link_tick(struct conn *c)
     probe(c, now);
 }
 
-/** How long until link_tick() has something to do, in ns. */
+/**
+ * How long until link_tick() has something to do, in ns. A client without
+ * network autodetection is asked nothing, and its tunnel is never found
+ * silent, so only a blocked line needs a turn.
+ */
 uint64_t link_wait_ns(struct conn *c)
 {
     uint64_t now = conn_now_ns();
@@ -310,5 +319,7 @@ uint64_t link_wait_ns(struct conn *c)
         return UINT64_MAX;
     if (c->link.was_blocked)
         return 10000000ULL;
+    if (!can_probe(c))
+        return UINT64_MAX;
     return now - c->link.probed_ns < PROBE_NS ? PROBE_NS - (now - c->link.probed_ns) : 0;
 }

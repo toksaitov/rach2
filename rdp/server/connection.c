@@ -827,9 +827,12 @@ static DWORD loop_timeout(struct conn *c, uint64_t blocked_since)
  * Send the lent frame if the client can take it, else give it back unsent,
  * and ask the session for the next one when the client can take that. A
  * frame the encoder skipped is given back too, and its damage is asked for
- * again a frame's time later, whether or not anything new changes. Once the
- * picture stands still and what the client shows of it is coarse, ask for
- * the picture again, which the session sends at once, whole, to sharpen it.
+ * again a frame's time later, whether or not anything new changes. A request
+ * out that waits for a change is made one for the whole picture when the
+ * client needs that, since on a still desktop it would wait for ever. Once
+ * the picture stands still and what the client shows of it is coarse, ask
+ * for the picture again, which the session sends at once, whole, to sharpen
+ * it.
  */
 static void pump_frames(struct conn *c)
 {
@@ -855,6 +858,12 @@ static void pump_frames(struct conn *c)
             c->requested = 1;
             c->want_full = 0;
         }
+    } else if (c->requested && c->want_full && c->activated && !c->suppressed &&
+               !c->frame.lent) {
+        struct rdp_msg_request q = {.full = 1};
+
+        if (conn_send_session(c, RDP_MSG_REQUEST, &q, sizeof(q)) == 0)
+            c->want_full = 0;
     }
     if (c->activated && !c->suppressed && !c->sharpen_asked && !c->frame.lent &&
         now >= c->next_frame_ns && video_sharpen_ns(c, now) == 0) {

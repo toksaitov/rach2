@@ -102,8 +102,8 @@ struct nd6_entry {
  * fragmentation, so that no fragment of it can put out another. One the
  * link's MTU no longer passes when it leaves, since the MTU fell while it
  * waited, leaves in fragments of the link's MTU, as Linux's
- * ip6_finish_output cuts to the route's MTU, or is dropped when it may not
- * be cut. */
+ * ip6_finish_output cuts to the route's MTU, or, when it may not be cut, is
+ * dropped and answered with packet too big. */
 struct nd6_hold {
     struct netdev *out;
     uint8_t hop[IP6_ADDR_LEN];
@@ -118,7 +118,8 @@ struct nd6_conf {
     uint8_t secret_set;
 };
 
-/* What neighbour discovery keeps for one interface, by its index less 1. */
+/* What neighbour discovery keeps for one interface, by its slot less 1
+ * (`netdev_slot`). */
 struct nd6_if {
     struct nd6_conf conf;
     uint8_t started;       /* whether discovery runs, from up until down or disable */
@@ -717,32 +718,42 @@ static int xmit(struct netdev *out, const uint8_t *mac, const uint8_t *dgram, ui
     return 0;
 }
 
-/** Send the datagrams held for `e`, whose station address is now known. */
+/** Send the datagrams held for `e`, whose station address is now known. Each
+ * leaves its slot first, since the answer to one past the MTU may itself be
+ * held and take a slot. Outside the first network namespace there is no
+ * answer, as nothing there sends IPv6 (`ip6_tx_opts`). */
 static void release(struct nd6_entry *e)
 {
     int i;
 
     for (i = 0; i < ND6_HOLD_SLOTS; i++) {
-        struct nd6_hold *h = &hold6[i];
+        struct nd6_hold h = hold6[i];
+        const uint8_t *d = h.data;
+        uint32_t cut;
 
-        if (h->len && h->out == e->nd && ip6_equal(h->hop, e->addr)) {
-            const uint8_t *d = h->data;
-            uint32_t cut = nd6_link_mtu(h->out);
-
-            if (h->mtu && h->mtu < cut) {
-                cut = h->mtu;
-            }
-            if (h->len <= cut) {
-                xmit(h->out, e->mac, d, (uint16_t)h->len);
-            } else if (h->mtu) {
-                frag6_output(h->out, h->hop, d + 8, d + 24, d[6], d + IP6_HDR_SIZE,
-                             (uint16_t)(h->len - IP6_HDR_SIZE), d[7],
-                             (uint8_t)(((d[0] & 0x0f) << 4) | (d[1] >> 4)), cut);
-            } else {
-                net_mib6.ip6_frag_fails++;
-            }
-            hold_free(h);
+        if (!h.len || h.out != e->nd || !ip6_equal(h.hop, e->addr)) {
+            continue;
         }
+        hold6[i].data = 0;
+        hold6[i].len = 0;
+        cut = nd6_link_mtu(h.out);
+        if (h.mtu && h.mtu < cut) {
+            cut = h.mtu;
+        }
+        if (h.len <= cut) {
+            xmit(h.out, e->mac, d, (uint16_t)h.len);
+        } else if (h.mtu) {
+            frag6_output(h.out, h.hop, d + 8, d + 24, d[6], d + IP6_HDR_SIZE,
+                         (uint16_t)(h.len - IP6_HDR_SIZE), d[7],
+                         (uint8_t)(((d[0] & 0x0f) << 4) | (d[1] >> 4)), cut);
+        } else {
+            net_mib6.ip6_frag_fails++;
+            if (!h.out->ns) {
+                icmp6_error(h.out, d, (uint16_t)(h.len > 0xffffu ? 0xffffu : h.len),
+                            ICMP6_PACKET_TOO_BIG, 0, cut < IP6_MTU_MIN ? IP6_MTU_MIN : cut);
+            }
+        }
+        kfree(h.data);
     }
 }
 

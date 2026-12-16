@@ -239,6 +239,21 @@ int32_t dgram_send(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port, co
     return dgram_send_opt(sock, dst_ip, dst_port, buf, len, 0);
 }
 
+/** Whether `dst` is a broadcast address in the network namespace of `sock`
+ * (`netconf_is_broadcast`), whose interfaces the datagram leaves by. */
+static int dgram_to_broadcast(const struct socket *sock, uint32_t dst)
+{
+    uint32_t flags = net_lock();
+    const struct netns *was = ip_ns;
+    int yes;
+
+    ip_ns = sock->ns;
+    yes = netconf_is_broadcast(dst);
+    ip_ns = was;
+    net_unlock(flags);
+    return yes;
+}
+
 /** `dgram_send` with sendmsg's control messages `opt`, NULL for none,
  * which `udp_tx` applies to an IPv6 datagram. */
 static int32_t dgram_send_opt(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port,
@@ -249,7 +264,7 @@ static int32_t dgram_send_opt(struct socket *sock, net_addr_t dst_ip, uint16_t d
     if (r < 0) {
         return r;
     }
-    if (dst_ip.family != AF_INET6 && !sock->broadcast && netconf_is_broadcast(dst_ip.v4)) {
+    if (dst_ip.family != AF_INET6 && !sock->broadcast && dgram_to_broadcast(sock, dst_ip.v4)) {
         return -EACCES;
     }
     if (len > (dst_ip.family == AF_INET6 ? UDP6_PAYLOAD_MAX : UDP_PAYLOAD_MAX)) {
@@ -1141,7 +1156,8 @@ static int raw6_tx(const struct socket *sock, struct raw6_route *to, uint8_t *ms
 /**
  * The route of a send of the raw IPv6 socket `sock` to the sockaddr_in6 of
  * `addrlen` bytes at `sa_ptr`, or with none to its peer, with sendmsg's
- * control messages `opt`, NULL for none, into `*to`, as `raw6_sendto` says.
+ * control messages `opt`, NULL for none, into `*to`, but for its hop limit, as
+ * `raw6_sendto` says.
  * Returns 0, the error of `sockaddr_in6_in`, or -EINVAL.
  */
 static int32_t raw6_route_of(const struct socket *sock, uintptr_t sa_ptr, int addrlen,
@@ -1182,7 +1198,6 @@ static int32_t raw6_route_of(const struct socket *sock, uintptr_t sa_ptr, int ad
         }
         k_memcpy(to->src, opt->src.v6, sizeof(to->src));
     }
-    to->hlim = opt && opt->hlim >= 0 ? (uint8_t)opt->hlim : socket_hops6(sock, to->dst, to->scope);
     to->opts = IP6_TXF_TCLASS(opt && opt->tclass >= 0 ? opt->tclass : sock->tclass6) |
                (sock->mloop6 ? IP6_TXF_LOOP : 0);
     return 0;
@@ -1251,6 +1266,7 @@ static int32_t raw6_sendto(struct socket *sock, const struct raw_msg *m, uintptr
         was_mark = ip_mark;
         ip_mark = opt && opt->marked ? opt->mark : sock->mark;
         ip_group = sock->group;
+        to.hlim = opt && opt->hlim >= 0 ? (uint8_t)opt->hlim : socket_hops6(sock, to.dst, to.scope);
         r = whole ? ip6_tx_whole(buf, (uint32_t)m->len, to.dst, to.scope)
                   : raw6_tx(sock, &to, buf, (uint16_t)m->len);
         ip_mark = was_mark;
@@ -1927,7 +1943,7 @@ static int32_t connect_echo(struct socket *sock, uintptr_t sa_ptr, int addrlen)
         return -EAFNOSUPPORT;
     }
     held = net_lock();
-    rc = net_addr_source_in(sock->ns, sock->local_ip, dst, sock->bound_device, &from);
+    rc = net_addr_source_in(sock->ns, sock->mark, sock->local_ip, dst, sock->bound_device, &from);
     if (rc == 0) {
         sock->remote_ip = dst;
         sock->remote_port = port;
@@ -2043,7 +2059,7 @@ static int32_t do_connect(int fd, uintptr_t sa_ptr, int addrlen)
     if (entry->sock->type == SOCK_DGRAM) {
         net_addr_t from;
         uint32_t held = net_lock();
-        rc = net_addr_source_in(entry->sock->ns, entry->sock->local_ip, dst_ip,
+        rc = net_addr_source_in(entry->sock->ns, entry->sock->mark, entry->sock->local_ip, dst_ip,
                                 entry->sock->bound_device, &from);
         if (rc < 0) {
             net_unlock(held);
@@ -2388,8 +2404,8 @@ static int32_t do_getsockname(int fd, uintptr_t sa_ptr, uintptr_t salen_ptr)
     if (entry->sock->tcb) {
         local_ip = entry->sock->tcb->local_ip;
     } else if (net_addr_any(entry->sock->local_ip) && entry->sock->connected) {
-        int rc = net_addr_source_in(entry->sock->ns, entry->sock->local_ip, entry->sock->remote_ip,
-                                    entry->sock->bound_device, &local_ip);
+        int rc = net_addr_source_in(entry->sock->ns, entry->sock->mark, entry->sock->local_ip,
+                                    entry->sock->remote_ip, entry->sock->bound_device, &local_ip);
         if (rc < 0) {
             net_unlock(flags);
             return rc;
@@ -3174,7 +3190,7 @@ static int sock_protocol(struct socket *sock)
         return netlink_protocol(sock);
     }
     if (sock->type == SOCK_RAW) {
-        return sock->protocol;
+        return sock_is_query(sock) ? IPPROTO_RAW : sock->protocol;
     }
     return sock->type == SOCK_STREAM ? IP_PROTO_TCP : IP_PROTO_UDP;
 }
@@ -3521,12 +3537,13 @@ static int32_t sock_value_set(struct socket *sock, int optname, uintptr_t optval
  * `optlen` holds one, as Linux's sk_setsockopt takes each:
  *
  * The flags SO_REUSEADDR, SO_BROADCAST, SO_KEEPALIVE, SO_OOBINLINE,
- * SO_PASSCRED, SO_RXQ_OVFL and the timestamps; SO_DEBUG, which needs
- * CAP_NET_ADMIN to set; and SO_REUSEPORT, but on a stream. The buffers,
+ * SO_PASSCRED, SO_RXQ_OVFL and, but on a stream, the timestamps; SO_DEBUG,
+ * which needs CAP_NET_ADMIN to set; and SO_REUSEPORT, but on a stream. The
+ * buffers,
  * SO_PRIORITY, SO_MARK and SO_LINGER (`sock_value_set`). SO_RCVTIMEO and
  * SO_SNDTIMEO, old and new (`sock_timeo_set`). The interface, by name or index.
- * A classic BPF filter, attached, detached or locked, but on a stream, whose
- * segments it would not see. SO_RCVLOWAT of 1, the only one kept, and
+ * A classic BPF filter, attached, detached or locked, which a stream runs on
+ * each segment (`tcp_filter`). SO_RCVLOWAT of 1, the only one kept, and
  * SO_BSDCOMPAT, which Linux ignores.
  *
  * Returns 0, -EINVAL for a value shorter than an int or out of range,
@@ -4429,26 +4446,11 @@ static int32_t put_tstamp(const struct socket *sock, const struct net_rxinfo *in
     return put_cmsg(control, controllen, used, SOL_SOCKET, type, out, len, mflags);
 }
 
-/** The local address a reply to an IPv4 datagram for `dst` that came in on
- * the interface of index `ifindex` goes from, as Linux's
- * fib_compute_spec_dst chooses it: `dst` when it is this machine's, else,
- * for a broadcast, the interface's own address, 0 when it has none. */
-static uint32_t pktinfo_spec_dst(uint32_t dst, uint32_t ifindex)
-{
-    struct netdev *nd;
-
-    if (net_addr_local(net_addr4(dst))) {
-        return dst;
-    }
-    nd = netdev_by_index((int)ifindex);
-    return nd ? nd->ip : 0;
-}
-
 /**
  * Write the IPv4 control messages the socket `sock` asked for about the
  * IPv4 datagram `info` describes, in the order of Linux's
  * ip_cmsg_recv_offset: IP_PKTINFO, a struct in_pktinfo of the interface it
- * came in on, the local address a reply goes from (`pktinfo_spec_dst`) and
+ * came in on, the local address a reply goes from (`reply4`), and
  * its destination; IP_TTL, an int; and IP_TOS, one byte. A datagram that
  * came by the loopback gives `lo`'s index, as Linux's does. Returns 0, or
  * -EFAULT.
@@ -4462,11 +4464,10 @@ static int32_t put_rx_control4(const struct socket *sock, const struct net_rxinf
 
     if (sock->rxopt4 & SOCK_RX4_PKTINFO) {
         uint8_t pi[IN_PKTINFO_LEN];
-        uint32_t spec = pktinfo_spec_dst(info->dst.v4, info->ifindex);
 
         k_memset(pi, 0, sizeof(pi));
         SC_WLE32(pi, info->ifindex);
-        SC_WBE32(pi + 4, spec);
+        SC_WBE32(pi + 4, info->reply4);
         SC_WBE32(pi + 8, info->dst.v4);
         r = put_cmsg(control, controllen, used, SOL_IP, IP_PKTINFO, pi, sizeof(pi), mflags);
     }
@@ -4818,7 +4819,8 @@ static uint32_t stream_copy(struct socket *sock, const struct kernel_iovec *iov,
  * buffer is queued and `target` bytes are taken: one, or the vector's whole
  * length with MSG_WAITALL (net/ipv4/tcp.c:2628). With nothing taken, the
  * wait, the end of input and -EAGAIN come first; with some taken, the call
- * returns them where it would wait without MSG_WAITALL, and with it on a
+ * returns them where it would wait without MSG_WAITALL, and with it once
+ * SO_RCVTIMEO's time, taken once for the whole call, has passed, on a
  * nonblocking socket, at the end of input, an error or a signal
  * (:2673-2712). The destination of each buffer, as much of it as the vector
  * takes, is checked and brought in for writing, which may sleep, and the
@@ -4838,6 +4840,7 @@ static int32_t stream_readv_locked(struct socket *sock, const struct kernel_iove
 {
     uint32_t i, n, want = 0, copied = 0, target;
     int peek = (flags & MSG_PEEK) != 0;
+    uint64_t deadline = socket_deadline(sock, 0);
     int32_t r;
 
     for (i = 0; i < iovlen; i++) {
@@ -4851,7 +4854,7 @@ static int32_t stream_readv_locked(struct socket *sock, const struct kernel_iove
                 break;
             }
             sleep_lock_give(&sock->recv_lock);
-            r = socket_tcp_wait_more(sock, peek ? copied : 0);
+            r = socket_tcp_wait_more(sock, peek ? copied : 0, deadline);
             sleep_lock_take(&sock->recv_lock);
             if (r <= 0) {
                 break;
@@ -4862,7 +4865,7 @@ static int32_t stream_readv_locked(struct socket *sock, const struct kernel_iove
             r = socket_tcp_try_recv(sock, (uint8_t *)0, 0, 1);
             if (r == SOCK_EAGAIN && !nonblock) {
                 sleep_lock_give(&sock->recv_lock);
-                r = socket_tcp_recv(sock, (uint8_t *)0, 0, 1);
+                r = socket_tcp_recv(sock, (uint8_t *)0, 0, 1, deadline);
                 sleep_lock_take(&sock->recv_lock);
                 if (r >= 0) {
                     continue;

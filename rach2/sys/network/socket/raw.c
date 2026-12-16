@@ -276,6 +276,7 @@ static void raw_queue(struct raw_binding *b, struct sock_dgram *meta, const uint
         pkt.protocol = (uint16_t)(b->v6 ? 0x86DD : 0x0800);
         pkt.ifindex = meta->info.ifindex;
         pkt.hatype = 1;
+        pkt.mark = ip_rx_mark;
         keep = sock_filter_run(b->sock->filter, &pkt);
         if (keep == 0) {
             return;
@@ -360,6 +361,7 @@ int raw_rx(uint8_t proto, const uint8_t *data, uint16_t total_len)
     meta.info.dst = net_addr4(((uint32_t)data[16] << 24) | ((uint32_t)data[17] << 16) |
                               ((uint32_t)data[18] << 8) | (uint32_t)data[19]);
     meta.info.ifindex = socket_rx_ifindex();
+    meta.info.reply4 = socket_rx_reply4(meta.info.dst.v4);
     meta.info.hlim = (int16_t)data[8];
     meta.info.tclass = (int16_t)data[1];
 
