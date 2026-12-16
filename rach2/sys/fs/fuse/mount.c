@@ -301,11 +301,33 @@ static int fuse_sync(struct vfs_mount *mnt)
     return rc == -ENOSYS ? 0 : rc;
 }
 
+/** Judge one option given through fsconfig(2), as the mount would judge it
+ * in its data string: 0 or -EINVAL. */
+static int fuse_option(const char *key, const char *value)
+{
+    char text[64];
+    struct fuse_options o;
+    uint32_t n = (uint32_t)k_strlen(key);
+
+    k_memset(&o, 0, sizeof(o));
+    if (n + (value ? k_strlen(value) + 1 : 0) >= sizeof(text)) {
+        return -EINVAL;
+    }
+    k_memcpy(text, key, n);
+    if (value) {
+        text[n++] = '=';
+        k_memcpy(text + n, value, k_strlen(value));
+        n += (uint32_t)k_strlen(value);
+    }
+    text[n] = '\0';
+    return mount_option(&o, text, text + n);
+}
+
 static struct vfs_ops fuse_ops;
-static const struct vfs_type fuse_type = {"fuse", fuse_mount, &fuse_ops,     1, 1, 0, 0, 0,
-                                          0,      0,          VFS_DIRECT_ANY};
-static const struct vfs_type fuseblk_type = {"fuseblk", fuse_mount, &fuse_ops,     1, 0, 0, 0, 0,
-                                             0,         0,          VFS_DIRECT_ANY};
+static const struct vfs_type fuse_type = {"fuse", fuse_mount,     &fuse_ops,  1, 1, 0, 0, 0, 0,
+                                          0,      VFS_DIRECT_ANY, fuse_option};
+static const struct vfs_type fuseblk_type = {
+    "fuseblk", fuse_mount, &fuse_ops, 1, 0, 0, 0, 0, 0, 0, VFS_DIRECT_ANY, fuse_option};
 
 int fuse_mount_register(void)
 {
