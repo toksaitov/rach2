@@ -106,7 +106,7 @@ A device is known by the node it was opened through (`inotify_desc_file`), in `/
 
 ## Limits
 
-* No backing reports `POLLPRI`, so a wait for it alone ends only at its timeout or a signal.
+* Four backings report `POLLPRI`: a table of mounts once the namespace's mounts change (`procfs_poll` in [../fs/procfs.c](../fs/procfs.c)), `/dev/kmsg` once its reader has fallen behind the kernel's log ([../fs/kmsg.c](../fs/kmsg.c)), a pty master in packet mode with status to read (`ptm_poll` in [../tty/pty.c](../tty/pty.c)), and a V4L2 device that is gone ([../media/v4l2.c](../media/v4l2.c)). No other does, a socket's urgent data among them, so a wait for `POLLPRI` alone on another ends only at its timeout or a signal.
 * A node of `/proc` or `/sys` can be watched with inotify and reports nothing, and a device node reports only its opens and closes.
 
 ## Tests
