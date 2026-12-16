@@ -106,7 +106,9 @@ and
 .Dv MS_RELATIME
 when none of them or
 .Dv MS_STRICTATIME
-is given, as on Linux, reads neither
+is given, as on Linux, ignores
+.Dv MS_REC ,
+as Linux does, reads neither
 .Fa source
 nor
 .Fa filesystemtype ,

@@ -14,6 +14,28 @@ struct userns *fuse_conn_userns(const struct fuse_conn *fc);
 uint32_t fuse_conn_minor(const struct fuse_conn *fc);
 uint32_t fuse_conn_max_write(const struct fuse_conn *fc);
 
+/** The most bytes one READ or WRITE moves, of the pages INIT settled. */
+uint32_t fuse_conn_max_io(const struct fuse_conn *fc);
+
+/** The readahead window INIT settled, in bytes, a whole number of pages. */
+uint32_t fuse_conn_readahead(const struct fuse_conn *fc);
+
+/** The INIT flags the daemon took of those offered: the first word, or
+ * with `second` the second, flags2. 0 before INIT ends. */
+uint32_t fuse_conn_flags(const struct fuse_conn *fc, int second);
+
+/**
+ * What a mount does with a notification of kind `code`, whose record of
+ * `len` bytes `body` holds, checked whole (`fuse_reply`): 0, or a negative
+ * errno, which the daemon's write returns. Called under the big lock from
+ * the daemon's write; it must not sleep.
+ */
+typedef int (*fuse_notify_fn)(void *argument, int code, const void *body, uint32_t len);
+
+/** Give the connection the mount that acts on its notifications, or NULL
+ * at the mount's end. */
+void fuse_conn_set_notify(struct fuse_conn *fc, fuse_notify_fn fn, void *argument);
+
 /** Count one more open description of /dev/fuse that serves `fc`. */
 void fuse_conn_device_add(struct fuse_conn *fc);
 
@@ -44,8 +66,26 @@ struct fuse_args {
  * success is the number of bytes filled in out, between min and max. */
 int fuse_call(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fuse_args *args);
 
+/**
+ * The two halves of `fuse_call`, so that one caller has several requests
+ * with the daemon at once, as Linux's readahead sends its READs: queue the
+ * request, waiting for room as `fuse_call` does, and return 0 with it in
+ * `*request`, or a negative errno; then `fuse_finish` waits for its reply,
+ * copies it to `args->out`, gives the request up and returns what
+ * `fuse_call` returns. Each request submitted is finished, in any order.
+ */
+int fuse_submit(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fuse_args *args,
+                struct fuse_request **request);
+int fuse_finish(struct fuse_conn *fc, struct fuse_request *request, const struct fuse_args *args);
+
 /** Send a request to which the daemon gives no reply, or return -errno. */
 int fuse_send(struct fuse_conn *fc, uint32_t op, uint64_t node, const void *in, uint32_t len);
+
+/** The same with the two buffers of `args`, and with the identity `unique`
+ * in place of the next one when it is not 0, as NOTIFY_REPLY bears the
+ * identity of the RETRIEVE it answers. */
+int fuse_send_as(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fuse_args *args,
+                 uint64_t unique);
 
 /** Return a daemon's lookup holds, batching with queued forgets at 7.16. */
 int fuse_forget(struct fuse_conn *fc, uint64_t node, uint64_t count);

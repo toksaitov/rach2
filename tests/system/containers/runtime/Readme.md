@@ -1,19 +1,20 @@
-# Containers run by runc
+# Containers run by runc, containerd and Docker
 
-`run.sh` boots a RAM root in QEMU whose process 1, `check.c`, runs OCI containers with [runc](../../../../vendor/runc/Readme.md) and judges what each is given and refused, with no network card, no systemd and no other daemon. The containers' root, `/ctr`, holds `probe.c` alone, which checks each part from inside and exits with the status the check expects. The machine powers off at the end, after `RUNTIME OK`, or at the first failure, after `RUNTIME FAIL:` and what failed.
+Two checks run containers on Rach2 and judge what each is given and refused. `run.sh` boots a RAM root in QEMU whose process 1, `check.c`, runs OCI containers with [runc](../../../../vendor/runc/Readme.md), with no network card, no systemd and no other daemon. The containers' root, `/ctr`, holds `probe.c` alone, which checks each part from inside and exits with the status the check expects. The machine powers off at the end, after `RUNTIME OK`, or at the first failure, after `RUNTIME FAIL:` and what failed. `engine/run.sh` boots the console system of [systemd](../../systemd/check.py) with the [Docker module](../../../../nix/containers/Readme.md) and its fixture, and `engine/guest.sh` runs containers there through Docker and through containerd's own client, `ctr`, on native snapshots and with no network.
 
 ## Running
 
 ```sh
 ARCH=x86_64 sh tests/system/containers/runtime/run.sh
 ARCH=i686 sh tests/system/containers/runtime/run.sh
+sh tests/system/containers/runtime/engine/run.sh [--keep]
 ```
 
-from the top of the tree. The script builds the kernel, the KRFFS tools, musl and runc of the architecture, compiles the two programs, and exits 0 when the machine powered off after `RUNTIME OK`. QEMU uses KVM where the host has it.
+from the top of the tree. `run.sh` builds the kernel, the KRFFS tools, musl and runc of the architecture, compiles the two programs, and exits 0 when the machine powered off after `RUNTIME OK`. `engine/run.sh` needs Nix and runs on x86-64 alone: it builds the kernel, nix-init and the generation, writes `build/nix/containers.disk` with the systemd check's `mkdisk.sh` when the generation changed, and boots an overlay of it through `engine/check.py`, which uses that check's machine. It prints `engine: pass`, or `engine: fail:` with the first `bad:` line and the directory kept with the console. QEMU uses KVM where the host has it.
 
 ## Results
 
-Measured on 2026-12-16: every part passes on both architectures, in under two seconds of the guest's time. runc warns once for each container that `keyctl` is absent, and goes on without a session keyring. Seven calls of the refusal part are not in the kernel and fail with `ENOSYS`: `init_module`, `delete_module`, `kexec_load`, `swapon`, `acct`, `iopl` and `ioperm`; the probe names each.
+Measured on 2026-12-16: every part of `run.sh` passes on both architectures, in under two seconds of the guest's time. runc warns once for each container that `keyctl` is absent, and goes on without a session keyring. Seven calls of the refusal part are not in the kernel and fail with `ENOSYS`: `init_module`, `delete_module`, `kexec_load`, `swapon`, `acct`, `iopl` and `ioperm`; the probe names each. The 28 checks of `engine/guest.sh` pass with Docker 29.10.1 and containerd 2.4.1. ctr reports after an `exec -t` of a command that ended at once that it cannot resize a stopped container, as it does on Linux.
 
 ## Design
 
@@ -34,6 +35,11 @@ Each part writes a bundle under `/run/bundles` from the configuration `runc spec
 
 After each container the check also finds its state directory and its cgroup gone.
 
+`engine/guest.sh` serves the fixture's pinned image from its registry on loopback and checks, in order:
+
+* Docker: the native snapshotter and systemd's cgroup v2, a pull by digest, a run's output and exit status, a container's process 1, `docker exec` with input and with a terminal, a container with the restart policy `unless-stopped` and a named volume started again by the restart of dockerd with its data, a new container that reads the volume after the first is removed with nothing left of it, a build whose `RUN` step's file is in the image, and no container left.
+* containerd, in a namespace of its own: a pull onto native snapshots, a run's output and exit status, a task held by its shim, `ctr task exec` with input and with a terminal, the task and its shim outliving containerd's restart, a kill's status 137, the shim ending with the task, and nothing left.
+
 ## Limits
 
-The containers run as the host's root, in no user namespace, and have no network but `lo`. containerd, Docker, their images and the limits of the cgroup controllers are proved on the installed system, not here.
+The containers run as the host's root, in no user namespace, and have no network but `lo`. Docker's networks, published ports and limits, and the fixture's `prove.sh`, which needs them, are not proved here.

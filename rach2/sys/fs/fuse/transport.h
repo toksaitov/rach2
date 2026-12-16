@@ -5,11 +5,15 @@
 
 #include "../../lib/kint.h"
 
-#define FUSE_MAJOR       7u
-#define FUSE_MINOR       47u
-#define FUSE_ROOT        1u
-#define FUSE_IO_MAX      32768u
-#define FUSE_MESSAGE_MAX (FUSE_IO_MAX + 4096u)
+#define FUSE_MAJOR             7u
+#define FUSE_MINOR             47u
+#define FUSE_ROOT              1u
+/* The most pages one READ or WRITE moves: Linux's default, and the most a
+ * daemon that sets FUSE_MAX_PAGES may ask for, `fuse_max_pages_limit`. */
+#define FUSE_DEFAULT_MAX_PAGES 32u
+#define FUSE_MAX_MAX_PAGES     256u
+#define FUSE_IO_MAX            (FUSE_MAX_MAX_PAGES * 4096u)
+#define FUSE_MESSAGE_MAX       (FUSE_IO_MAX + 4096u)
 
 struct fuse_conn;
 struct fuse_request;

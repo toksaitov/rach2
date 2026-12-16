@@ -109,6 +109,14 @@ let
     exec ${python}/bin/python3 ${./greeter.py}
   '';
 
+  # The players of a video or a sound: VLC where its module is added, and
+  # else mpv, the first that is installed being taken.
+  players = [
+    "vlc.desktop"
+    "mpv.desktop"
+  ];
+  editor = "org.xfce.mousepad.desktop";
+
   # What pam_systemd reads to make a graphical session on seat0, with no
   # virtual terminal.
   seat = class: {
@@ -124,6 +132,44 @@ let
     "systemd-logind.service"
     "systemd-user-sessions.service"
   ];
+
+  loginctl = "${config.systemd.package}/bin/loginctl";
+  systemctl = "${config.systemd.package}/bin/systemctl";
+
+  # What seat0 shows at boot: the login window, or the session of the
+  # automatic login. A switch starts every unit that graphical.target wants
+  # and that does not run, and a session and the login window each stop the
+  # other; so graphical.target wants this script, which starts one of them
+  # only while neither runs.
+  first =
+    if cfg.autologin == null then
+      "desktop-greeter.service"
+    else
+      "desktop-session@${cfg.autologin}.service";
+  seatStart = pkgs.writeShellScript "rach2-desktop-seat" ''
+    busy=$(${systemctl} list-units --plain --no-legend \
+        --state=active,activating,reloading \
+        desktop-greeter.service 'desktop-session@*.service')
+    [ -n "$busy" ] || exec ${systemctl} start --no-block ${first}
+  '';
+
+  # sessionEnd ACCOUNT: end the logind sessions that desktop-session@ACCOUNT
+  # made, unless its launcher returned 0, which a logout gives. pam_systemd
+  # moves the launcher and every program of the session into the session's
+  # scope, out of the service, so a stop of the service, or a launcher that
+  # fails, leaves them running on the account's bus, where the next login's
+  # xfce4-session finds the old one and ends at once. It waits until each
+  # session's programs are gone, so that the next login finds none of them.
+  sessionEnd = pkgs.writeShellScript "rach2-desktop-session-end" ''
+    [ "''${EXIT_CODE-}" = exited ] && [ "''${EXIT_STATUS-}" = 0 ] && exit 0
+    for id in $(${loginctl} show-user "$1" -p Sessions --value 2> /dev/null); do
+        [ "$(${loginctl} show-session "$id" -p Service --value)" = desktop-session ] || continue
+        scope=$(${loginctl} show-session "$id" -p Scope --value)
+        ${loginctl} terminate-session "$id"
+        # Wait for the scope's stop, which logind has begun.
+        [ -z "$scope" ] || ${systemctl} stop "$scope" 2> /dev/null || true
+    done
+  '';
 in
 {
   options.rach2.desktop = {
@@ -153,7 +199,12 @@ in
           enableXfwm = false;
           enableScreensaver = false;
         };
-        environment.xfce.excludePackages = [ pkgs.xfce4-panel ];
+        environment.xfce.excludePackages = [
+          pkgs.xfce4-panel
+          # Its picture and its controls are two windows under Wayland; mpv,
+          # below, plays in one.
+          pkgs.parole
+        ];
         programs.labwc.enable = true;
         programs.xwayland.enable = true;
         programs.firefox.enable = true;
@@ -177,7 +228,10 @@ in
 
         environment.systemPackages = [
           pkgs.adwaita-icon-theme-legacy
+          pkgs.file-roller
           pkgs.foot
+          # Without yt-dlp, which the wrapped mpv brings with 250 MB.
+          pkgs.mpv-unwrapped
           pkgs.slurp
           pkgs.swaylock
           pkgs.xdg-utils
@@ -187,6 +241,44 @@ in
           xfcePanel
         ];
         security.pam.services.swaylock = { };
+
+        # What a double click opens where more than one program names the type,
+        # since the choice then falls to the order of their entries' names, or
+        # where none does, as for a PDF, whose Firefox says nothing of it. NixOS
+        # writes a line for each type that a pattern matches in shared-mime-info.
+        # Every type that descends from text/plain comes to the text editor
+        # unless a program names that type itself, as LibreOffice names CSV; the
+        # scripts below descend from application/x-executable alone. Every type
+        # that descends from application/zip comes to File Roller unless a
+        # program names it, as LibreOffice names its documents.
+        xdg.mime = {
+          defaultApplications = {
+            "application/mxf" = players;
+            "application/ogg" = players;
+            "application/pdf" = "firefox.desktop";
+            # Media that mpv names outside audio/ and video/: playlists, cue
+            # sheets, streams and Matroska's generic type.
+            "application/sdp" = players;
+            "application/smil+xml" = players;
+            "application/vnd.apple.mpegurl" = players;
+            "application/vnd.ms-asf" = players;
+            "application/vnd.rn-realmedia" = players;
+            "application/x-cue" = players;
+            "application/x-matroska" = players;
+            "application/x-shorten" = players;
+            "application/zip" = "org.gnome.FileRoller.desktop";
+            "audio/*" = players;
+            "inode/directory" = "thunar.desktop";
+            "text/plain" = editor;
+            "text/x-*awk" = editor;
+            "text/x-csh" = editor;
+            "text/x-sed" = editor;
+            "text/x-shellscript" = editor;
+            "video/*" = players;
+          };
+          # Firefox among the programs that Open With recommends.
+          addedAssociations."application/pdf" = "firefox.desktop";
+        };
 
         environment.etc = {
           "xdg/rach2-xfce/labwc/rc.xml".source = defaults + "/labwc/rc.xml";
@@ -219,6 +311,12 @@ in
           '';
           "xdg/rach2-xfce/xfce4/helpers.rc".source = gnuDesktop + "/etc/xdg/rach2-desktop/xfce4/helpers.rc";
           "xdg/xdg-desktop-portal-wlr/XFCE".source = gnuXfce + "/root/etc/xdg/xdg-desktop-portal-wlr/XFCE";
+          # mpv refuses a renderer in software, Mesa's llvmpipe and lavapipe,
+          # unless told, and then shows a black picture on a machine with no
+          # GPU, as the reference and a QEMU guest are.
+          "mpv/mpv.conf".text = ''
+            gpu-sw=yes
+          '';
         };
         # The GNU root's Xfce defaults name the wallpaper by this path.
         systemd.tmpfiles.settings.rach2-desktop."/usr/share/backgrounds/rach2"."L+".argument =
@@ -302,14 +400,25 @@ in
             ExecStart = "${pkgs.util-linux}/bin/setpriv --inh-caps=-all --ambient-caps=-all -- ${pkgs.runtimeShell} -lc 'exec ${launcher}'";
             # What the session prints, by the launcher's name, not setpriv's.
             SyslogIdentifier = "rach2-xfce";
+            # As root, which may end any session.
+            ExecStopPost = "+${sessionEnd} %i";
           };
           restartIfChanged = false;
+        };
+
+        systemd.services.desktop-seat = {
+          description = "Login window or automatic login at boot";
+          wantedBy = [ "graphical.target" ];
+          unitConfig.ConditionKernelCommandLine = notConsole;
+          serviceConfig = {
+            Type = "oneshot";
+            ExecStart = seatStart;
+          };
         };
 
         # The login window, alone on a labwc that starts nothing else.
         systemd.services.desktop-greeter = {
           description = "Login window";
-          wantedBy = lib.optional (cfg.autologin == null) "graphical.target";
           wants = [ "dbus.socket" ];
           after = graphical ++ [ "desktop-login.socket" ];
           startLimitIntervalSec = 60;
@@ -353,15 +462,6 @@ in
         };
 
         systemd.defaultUnit = "graphical.target";
-      }
-      {
-        # The instance's name is evaluated even under mkIf.
-        systemd.services = lib.optionalAttrs (cfg.autologin != null) {
-          "desktop-session@${cfg.autologin}" = {
-            overrideStrategy = "asDropin";
-            wantedBy = [ "graphical.target" ];
-          };
-        };
       }
     ]
   );

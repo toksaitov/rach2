@@ -26,12 +26,14 @@
 # start is a first boot.
 #
 # The guest reads the host's /nix/store through virtiofs, and writes to a disk
-# of its own. Its state is in `build/reference`, or the directory
-# RACH2_REFERENCE names, so that two guests run side by side with two of them;
-# a file put in its `shared` is in the guest's /tmp/shared. Beside it are the
-# sockets: `serial`, with a root login on the guest's serial line and
-# `serial.log` as its record, `vnc` and `qmp`. RACH2_REFERENCE_VM=vm-novt
-# starts the guest whose kernel was built without virtual terminals.
+# of its own. Its first boot takes this host's time zone, as an installed
+# system takes the GNU root's. Its state is in `build/reference`, or the
+# directory RACH2_REFERENCE names, so that two guests run side by side with
+# two of them; a file put in its `shared` is in the guest's /tmp/shared.
+# Beside it are the sockets: `serial`, with a root login on the guest's serial
+# line and `serial.log` as its record, `vnc` and `qmp`.
+# RACH2_REFERENCE_VM=vm-novt starts the guest whose kernel was built without
+# virtual terminals.
 #
 # It needs Nix and /dev/kvm, and python3 for QMP. The exit status is 0 when
 # the command did its work, 1 when it failed and 2 for a wrong usage; `ssh`
@@ -158,7 +160,13 @@ start()
         -o "$state/vm" > /dev/null
 
     [ -f "$state/key" ] || ssh-keygen -q -t ed25519 -N '' -C reference -f "$state/key"
-    echo "f+ /etc/ssh/reference_keys 0644 root root - $(cat "$state/key.pub")" > "$state/tmpfiles"
+    {
+        echo "f+ /etc/ssh/reference_keys 0644 root root - $(cat "$state/key.pub")"
+        zone=$(readlink /etc/localtime) || zone=
+        case $zone in
+            */zoneinfo/?*) echo "L /etc/localtime - - - - /etc/zoneinfo/${zone##*/zoneinfo/}" ;;
+        esac
+    } > "$state/tmpfiles"
     python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])' > "$state/port"
     rm -f "$state/qmp" "$state/serial" "$state/vnc"
 

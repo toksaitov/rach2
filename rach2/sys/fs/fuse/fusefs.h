@@ -5,16 +5,26 @@
 
 #include "connection.h"
 #include "../vfs.h"
+#include "../../proc/wait_queue.h"
 
 #define FUSE_MODE_TYPE 0170000u
 #define FUSE_MODE_DIR  0040000u
 #define FUSE_MODE_REG  0100000u
 #define FUSE_MODE_LINK 0120000u
 
+/* The buckets of a mount's table of nodes by identity and of its cache of
+ * names, and the most names the cache keeps, the least recently used going
+ * first. Powers of two. */
+#define FUSE_NODE_BUCKETS 256u
+#define FUSE_NAME_BUCKETS 512u
+#define FUSE_NAMES_KEPT   4096u
+
+struct fuse_entry;
+
 struct fuse_fs {
     struct fuse_conn *conn;
     struct fuse_ctl *ctl;
-    struct fuse_node *nodes;
+    struct fuse_node *nodes[FUSE_NODE_BUCKETS]; /* by identity */
     uint32_t max_read;
     uint32_t uid, gid; /* mount owner, in the first user namespace */
     int allow_other;
@@ -26,6 +36,21 @@ struct fuse_fs {
      * handle, and its release is not sent; a flush or a sync succeeds; a
      * creation makes the file with MKNOD and opens it with OPEN. */
     int no_open, no_opendir, no_flush, no_fsync, no_fsyncdir, no_create;
+    /* Counts the changes of attributes, as Linux's `fc->attr_version`: a
+     * node changed here takes the next count, and a reply to a request
+     * sent before that change does not replace its attributes. */
+    uint64_t attr_version;
+    /* The cache of names: LOOKUP's answers, a node or none, each until its
+     * expiry, in buckets by directory and name and in order of use. */
+    struct fuse_entry *names[FUSE_NAME_BUCKETS];
+    struct fuse_entry *oldest, *newest;
+    uint32_t name_count;
+    /* Counts the changes of names, so that a LOOKUP's answer that a change
+     * may have overtaken while it slept is not kept. */
+    uint32_t names_epoch;
+    /* Where a lookup or a directory read waits for another in the same
+     * directory, which a daemon without FUSE_PARALLEL_DIROPS asks. */
+    wait_queue_t dirs;
 };
 
 /* The open flags CREATE sends, O_RDWR, O_CREAT and O_EXCL in Linux's
@@ -33,9 +58,11 @@ struct fuse_fs {
 #define FUSE_CREATE_ACCESS 02u
 #define FUSE_CREATE_NEW    0300u
 
+struct fuse_page;
+
 struct fuse_node {
     struct fuse_fs *fs;
-    struct fuse_node *next;
+    struct fuse_node *next; /* the bucket of `fs->nodes` */
     struct fuse_node **link;
     uint64_t id, generation;
     uint64_t lookups; /* reference count held at the daemon */
@@ -43,6 +70,22 @@ struct fuse_node {
     uint32_t type;
     struct fuse_node *parent; /* held, and set only for a named directory */
     struct fuse_file *made;   /* the handle CREATE opened, for the next open */
+    /* The attributes the daemon last gave, kept until `attr_until`, a
+     * monotonic time in nanoseconds; `attr_known` is 0 before the first.
+     * `attr.size` is the size reads go up to, which a write extends. */
+    struct vfs_stat attr;
+    int attr_known;
+    int64_t attr_until;
+    uint64_t attr_version; /* the count of `fs->attr_version` at its last change */
+    /* The pages of a regular file kept in memory (cache.c), and the count
+     * of changes that drop them, which a read that slept across one sees,
+     * so that it keeps nothing it read before the change. */
+    struct fuse_page *pages;
+    uint32_t page_count;
+    uint32_t pages_epoch;
+    char *link_target; /* a symbolic link's target, with FUSE_CACHE_SYMLINKS */
+    int dir_busy;      /* a lookup or a read of this directory is under way */
+    int advise_plus;   /* a lookup has missed here since the last READDIRPLUS */
     char name[VFS_NAME_MAX + 1];
 };
 
@@ -52,7 +95,11 @@ struct fuse_file {
     uint32_t flags, daemon_flags;
     int no_release; /* opened without a request, so released without one */
     struct fuse_dir *dir;
+    uint64_t next_read; /* where a sequential read goes on, for readahead */
 };
+
+/* The open flag that asks for direct I/O, O_DIRECT in x86's numbering. */
+#define FUSE_O_DIRECT 040000u
 
 /** Whether this user may access this mount, 0 or a negative errno. */
 int fuse_permission(struct fuse_fs *fs);
@@ -63,6 +110,17 @@ struct fuse_node *fuse_root(struct fuse_fs *fs);
 /** Take and drop VFS node holds. A final put returns the daemon's holds. */
 void fuse_hold(struct vfs_mount *mnt, void *node);
 void fuse_put(struct vfs_mount *mnt, void *node);
+
+/**
+ * Turn an entry the daemon gave, of LOOKUP, a creation or READDIRPLUS, for
+ * `name` in `dir`, into one live node held in `*node`, with one lookup
+ * reference more, and take its attributes, of a request sent at attribute
+ * count `version`. 0; -ENOENT for node 0; -EIO for a node whose type or
+ * generation changed or whose attributes are out of range, and -ENOMEM,
+ * either with the reference returned by FORGET.
+ */
+int fuse_take_entry(struct vfs_mount *mnt, struct fuse_node *dir, const char *name,
+                    const struct fuse_entry_out *out, uint64_t version, void **node);
 
 /** Look up a component, holding the returned node for the caller. */
 int fuse_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node);
@@ -147,5 +205,92 @@ void fuse_dir_free(struct fuse_file *file);
 
 /** Register the file system types at boot. */
 int fuse_mount_register(void);
+
+/** Find the node the daemon names `id` on `fs`, or NULL. Not held. */
+struct fuse_node *fuse_node_find(struct fuse_fs *fs, uint64_t id);
+
+/**
+ * Take the attributes `attr` of a reply to a request sent when
+ * `fs->attr_version` was `version`, valid `sec` seconds and `nsec`
+ * nanoseconds, as Linux's `fuse_change_attributes`: into `*st` when it is
+ * not NULL, and into the node's cache unless the node has changed since,
+ * which drops a regular file's pages that a change of its size or, with
+ * FUSE_AUTO_INVAL_DATA, of its modification time leaves stale. 0, or -EIO
+ * for attributes of another type or out of range.
+ */
+int fuse_attr_take(struct fuse_node *n, const struct fuse_attr *attr, uint64_t sec, uint32_t nsec,
+                   uint64_t version, struct vfs_stat *st);
+
+/** Mark the node changed here: its cached attributes expire, and a reply
+ * sent before the change does not replace them. */
+void fuse_attr_changed(struct fuse_node *n);
+
+/** Shorten the size kept of `n` to `size`, where a short READ sent at
+ * attribute count `version` found the end, unless the node has changed
+ * since, as Linux's `fuse_read_update_size`; the change is counted. */
+void fuse_read_update_size(struct fuse_node *n, uint64_t size, uint64_t version);
+
+/** Refresh the node's attributes from the daemon when they have expired:
+ * 0, or the error of GETATTR. */
+int fuse_attr_update(struct fuse_node *n);
+
+/** The monotonic time `sec` seconds and `nsec` nanoseconds from now, a
+ * daemon's validity, 0 for none, and the greatest time for one too long to
+ * count. */
+int64_t fuse_expiry(uint64_t sec, uint32_t nsec);
+
+/** Whether a time `fuse_expiry` gave is still to come. */
+int fuse_fresh(int64_t until);
+
+/**
+ * The cache of names, cache.c. `fuse_name_find` answers for `name` in the
+ * directory `dir`: 1 with the node held in `*node`, 0 for a name known to
+ * be absent, or -EAGAIN when the cache has no answer still valid.
+ * `fuse_name_keep` keeps `node`, which it holds, or NULL for an absence,
+ * until `until`, unless a change of names since `epoch` was counted.
+ * `fuse_name_drop` forgets the name, and `fuse_names_drop` every name of
+ * the mount; each counts a change of names.
+ */
+int fuse_name_find(struct fuse_node *dir, const char *name, struct fuse_node **node);
+void fuse_name_keep(struct fuse_node *dir, const char *name, struct fuse_node *node, int64_t until,
+                    uint32_t epoch);
+void fuse_name_drop(struct fuse_node *dir, const char *name);
+void fuse_names_drop(struct fuse_fs *fs);
+
+/** Forget every name kept in the directory `dir`, which rmdir removed. */
+void fuse_names_drop_dir(struct fuse_node *dir);
+
+/**
+ * The cache of pages, cache.c. `fuse_cache_read` reads `count` bytes at
+ * `offset` of the regular file open as `f` into `buf`, a user address when
+ * `user`, from the pages kept, reading the missing ones and a readahead
+ * window from the daemon into the cache, up to the file's size: the bytes
+ * read, or a negative errno when none was. `fuse_cache_written` puts the
+ * `len` bytes at `off` that a WRITE carried from the kernel buffer `buf`
+ * into the pages kept. `fuse_cache_drop` drops the pages that hold any byte
+ * of [from, to), every one for `to` 0, and counts a change of the pages.
+ */
+int32_t fuse_cache_read(struct fuse_file *f, void *buf, uint32_t count, uint64_t offset, int user);
+
+/** Read `count` bytes at `offset` of the file open as `f` straight from the
+ * daemon into `buf`, a user address when `user`, past the cache: the bytes
+ * the daemon gave up to its first short answer, or a negative errno. */
+int32_t fuse_direct_read(struct fuse_file *f, void *buf, uint32_t count, uint64_t offset, int user);
+void fuse_cache_written(struct fuse_node *n, const void *buf, uint32_t len, uint64_t off);
+void fuse_cache_drop(struct fuse_node *n, uint64_t from, uint64_t to);
+
+/** Register the cache's shrinker, which gives pages back to reclaim. */
+void fuse_cache_register(void);
+
+/** The notifications a mount acts on (`fuse_notify_fn`), with its `fs`. */
+int fuse_notify(void *fs, int code, const void *body, uint32_t len);
+
+/** Wait until no other lookup or read of the directory `n` is under way,
+ * for a daemon without FUSE_PARALLEL_DIROPS, as Linux's `fuse_lock_inode`
+ * takes the directory's mutex, and mark one so: 1, or -EINTR for a fatal
+ * signal; 0, with nothing marked, for a daemon that took the flag.
+ * `fuse_dir_unlock` ends what `fuse_dir_lock` answered `locked`. */
+int fuse_dir_lock(struct fuse_node *n);
+void fuse_dir_unlock(struct fuse_node *n, int locked);
 
 #endif /* _FUSE_FS_H_ */
