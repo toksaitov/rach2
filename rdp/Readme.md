@@ -24,7 +24,9 @@ build/rdp/rdpd -c cert.pem -k key.pem -a 127.0.0.1 -p 0 -f creds -r run -P rdpd.
 
 On the installed system set `rach2.rdp.enable = true` and switch to the new generation. Put the certificate chain and private key in `/var/lib/rdp/cert.pem` and `/var/lib/rdp/key.pem`, or set `rach2.rdp.certificate` and `rach2.rdp.key` to their absolute paths. Create `/var/lib/rdp` with mode 0700, keep the private key readable only by root, and use `rdp-cred add USER` as root to enrol a user. Run `systemctl start rdpd` after placing the files. On subsequent boots the listener starts whenever both files exist, before any local login. The firewall opens its TCP port only with `rach2.rdp.openFirewall = true` or an explicit firewall rule. A root in memory keeps `/var/lib/rdp`, including enrolments.
 
-The desktop for now is `memory`, a page drawn in memory: the bar names the user and the keyboard layout, typed text goes onto the page, each click leaves a mark of its button's colour (red, green, blue), Ctrl+C copies the page to the clipboard, Ctrl+V pastes the client's clipboard, F5 plays a tone, and Ctrl+Shift+Q logs out.
+On an installed system with the desktop enabled, each enrolled user gets a private Xfce session on a headless labwc output. Its keyboard, pointer, text clipboard and sound belong to that session. Disconnecting leaves its windows open. Set `rach2.rdp.renderNode = "/dev/dri/renderD128"` to try VA-API before software. The listener's connection account then uses the render group. The active codec and encoder are in `journalctl -b -u rdpd`.
+
+The standalone listener defaults to `memory`, a page drawn in memory. Its bar names the user and keyboard layout, typed text goes onto the page, each click leaves a mark of its button's colour (red, green, blue), Ctrl+C copies the page to the clipboard, Ctrl+V pastes the client's clipboard, F5 plays a tone, and Ctrl+Shift+Q logs out. Set `rach2.rdp.desktop = "memory"` to use it on an installed desktop.
 
 `rdp-capdump SOURCE ARG [COUNT [OUT.ppm]]` takes COUNT frames, one by default, from the capture source SOURCE opened with ARG, prints a line for each with its size, its damage and its time from the first, and writes the last as a PPM picture. `rdp-capdump memory 1366x768@60 120` takes two seconds of the memory desktop's test pattern.
 
@@ -54,7 +56,7 @@ The credentials file is `NAME:UID:HASH[:PERMS]` a line, as [rdp-cred(8)](../man/
 
 ## Sources and license
 
-`capture/wlr-screencopy-unstable-v1.xml` is the upstream wlr-protocols description, with its license in the file.
+The XML files in `capture/` are the upstream wlroots and wlr-protocols descriptions, with their licenses in the files.
 
 The protocol is FreeRDP's, 3.34.2, with OpenH264 2.7.0 for H.264 in software, built by [`vendor/freerdp/`](../vendor/freerdp/Readme.md) with four local patches, which its Readme describes. Both are pinned in `vendor/gnu/sources-extra.txt`. The memory desktop draws with GNU Unifont through [`term/unifont.c`](../term/unifont.c).
 
@@ -65,6 +67,8 @@ The protocol is FreeRDP's, 3.34.2, with OpenH264 2.7.0 for H.264 in software, bu
 `rdpd` accepts each client and starts `rdp-connection` for it, as the account `rdp` with no new privileges and its client on descriptor 3 and a control socket to `rdpd` on 4. `rdpd` sends it the certificate and key, and the connection speaks TLS, the protocol and the channels through FreeRDP, and is not dumpable. After the logon it asks `rdpd` for its user's session, and `rdpd` connects to the session's socket, `RUNDIR/sessions/UID`, in a directory only `rdpd` may enter, starting `rdp-session` as the user when nobody answers there, and hands the connection the connected socket. From then on the connection talks to the session alone; `rdpd`'s end of the control socket going away does not end it.
 
 A session outlives its connections. When a connection ends, the session keeps the desktop and waits; the next connection of the user takes it, and one that comes while another is attached replaces it, which then tells its client that another connection took the session. Killing a connection's process ends only that client's connection: `rdpd` reaps it, and the session takes the next. A session ends when its user logs out, and its connection tells the client so.
+
+For Xfce the session starts a compositor, a session bus and an audio sink as the enrolled user. Its sockets are in `RUNDIR/runtime-UID`, separate from the runtime directory of a local login. The compositor draws into memory. The session asks its capture source for the headless output and sends input to that compositor's virtual keyboard and pointer. Xfce's logout ends the compositor, and the session closes its connection and audio processes.
 
 ### Authentication
 
@@ -98,11 +102,13 @@ Keys, the pointer and the client's other input are read before frames on every t
 
 The PipeWire source needs pkg-config modules `libpipewire-0.3` and `libdrm`. The Wayland source needs `wayland-client` and `wayland-scanner`. Programs linking `librdpcapture.a` with the registry also link the libraries of the sources built into it.
 
+The Xfce bridge also needs `xkbcommon`. The installed generation supplies the session launcher and `wlr-randr` for display changes.
+
 The encoder and its measurement tool need pkg-config modules `libavcodec`, `libavutil`, `libva`, `libdrm`, `egl`, `glesv2` and `gbm`. FFmpeg must include `h264_vaapi` for hardware and `libx264` for software. The portal tool needs `gio-unix-2.0`.
 
 ## Limits
 
-* The desktop is the memory desktop. A user's real desktop, a compositor's or PipeWire's, comes through the capture interface's other sources, and the machine's own screen is refused even with the `screen` permission.
+* The Xfce session has a private output and playback sink. Microphone input is available to the memory desktop. The machine's own screen is refused even with the `screen` permission.
 * TCP only; FreeRDP's server UDP is not offered.
 * One session a user, and a user's connections take turns at it.
 * A client must take 32-bit colour or the graphics pipeline.
