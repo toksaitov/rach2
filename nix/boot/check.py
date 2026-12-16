@@ -490,6 +490,29 @@ def case_powercut_rollback(m):
     m.off()
 
 
+def case_badrollback(m):
+    """A rollback that does not come up is named as failed, and a candidate
+    that was never tried is not."""
+    m.install()
+    m.do("tool publish " + GEN["g2"])
+    m.reboot()
+    m.up("g2", "candidate")
+    m.healthy("g2")
+    m.do("tool publish " + GEN["g3"])
+    m.do("tool rollback")
+    m.reboot()
+    m.up("g1", "fallback")
+    m.reboot()
+    m.up("g2")
+    said = m.do("tool healthy")
+    if GEN["g1"] + " did not come up" not in said or GEN["g3"] in said:
+        raise Failed("healthy said: " + said)
+    m.status(running="g2", candidate="none", fallback="g1", next_boot="running")
+    if "failed " + GEN["g1"] not in m.do("cat /etc/rach2/health"):
+        raise Failed("the health record does not name the rollback")
+    m.off()
+
+
 def case_powercut_both(m):
     """Faults in the data partition and in the image on it are both mended, and
     the candidate published before the cut starts."""
@@ -770,6 +793,76 @@ def case_left_many(m):
         raise Failed("GRUB's block goes past its first sector: " + repr(block))
 
 
+def case_unwritten(m):
+    """A record that cannot be written ends its command before the next step."""
+    m.install()
+    m.do("mkdir /etc/rach2/.new")
+    said = m.do("tool publish %s; echo status=$?" % GEN["g2"])
+    if "generation.candidate could not be written" not in said or "status=1" not in said:
+        raise Failed("publish said: " + said)
+    m.status(running="g1", candidate="none", next_boot="running")
+    m.do("rmdir /etc/rach2/.new; tool publish " + GEN["g2"])
+    m.reboot()
+    m.up("g2", "candidate")
+    # First no record is written, and then all but the last, of the health: a
+    # file is not renamed over a directory.
+    for block, undo in (("mkdir /etc/rach2/.new", "rmdir /etc/rach2/.new"),
+                        ("rm -f /etc/rach2/health; mkdir -p /etc/rach2/health/.new",
+                         "rm -r /etc/rach2/health")):
+        m.do(block)
+        said = m.do("tool healthy; echo status=$?; bootctl status")
+        if ("could not be written" not in said or "status=1" not in said or
+                "recordfail: generation" not in said):
+            raise Failed("healthy said: " + said)
+        if undo.startswith("rmdir"):
+            m.status(running="g1", candidate="g2")
+        m.do(undo)
+    m.healthy("g2")
+    m.status(running="g2", candidate="none", fallback="g1")
+    # The same judgement again, of a rollback, whose two records change places
+    # once.
+    m.do("tool rollback")
+    m.reboot()
+    m.up("g1", "fallback")
+    m.do("rm -f /etc/rach2/health; mkdir -p /etc/rach2/health/.new")
+    if "could not be written" not in m.do("tool healthy"):
+        raise Failed("the health record was written over a directory")
+    m.do("rm -r /etc/rach2/health")
+    m.healthy("g1")
+    m.status(running="g1", fallback="g2", next_boot="running")
+    m.reboot()
+    m.up("g1")
+    m.off()
+
+
+def case_unread_line(m):
+    """A boot line that does not read, or not whole, starts and records
+    nothing."""
+    m.install()
+    m.do("tool publish " + GEN["g2"])
+    m.reboot()
+    m.up("g2", "candidate")
+    # Memory at the address 0 reads as an I/O error, a file that is empty or
+    # has no newline as a line cut short.
+    m.do("printf 'rach2.slot=candidate' > /etc/short; : > /etc/empty")
+    for path in ("/proc/1/mem", "/etc/empty", "/etc/short"):
+        m.type("unshare -m -p -f sh -c 'mount -o bind %s /proc/cmdline && exec /sbin/init' &"
+               % path)
+        m.expect("nix-init: no record: /proc/cmdline: [^\\n]*; restarting",
+                 never="nix-init: (starting|cannot|no generation|no store)")
+    over = "unshare -m sh -c 'mount -o bind %s /proc/cmdline && %s'"
+    for path in ("/proc/1/mem", "/etc/empty"):
+        for command in ("sh %s/rach2-generation.sh healthy" % TOOLS, "bootctl booted"):
+            said = m.do(over % (path, command + "; echo status=$?"))
+            if "status=1" not in said:
+                raise Failed("%s with the line from %s said: %s" % (command, path, said))
+        m.status(running="g1", candidate="g2", booted="candidate")
+    m.cut()
+    m.start()
+    m.up("g1")
+    m.off()
+
+
 def pinned(m, pair):
     """Fail when a record's generation has the pin of another, or, with `pair`,
     when g1 and g2 are not the running generation and the fallback, each with
@@ -842,6 +935,19 @@ def case_cut_healthy(m):
     """Power lost at each step of recording that a candidate passed."""
     m.install()
     cuts(m, ["tool publish " + GEN["g2"], "reboot", "healthy"], 10)
+    m.off()
+
+
+def case_cut_rollback(m):
+    """Power lost at each step of recording that a rollback passed: neither of
+    the two generations is lost."""
+    m.install()
+    for name in ("g2", "g1"):
+        m.do("tool publish " + GEN[name])
+        m.reboot()
+        m.up(name, "candidate")
+        m.healthy(name)
+    cuts(m, ["tool rollback", "reboot", "healthy"], 10, "fallback", True)
     m.off()
 
 

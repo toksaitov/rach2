@@ -42,6 +42,9 @@ The one that ran before the running one.
 .Pp
 Each is a line of its own file and a root of Nix's garbage collector, so
 that all three stay bootable whatever becomes of the system profile's links.
+While the running one changes, a fourth record,
+.Em previous ,
+keeps the one that ran until then; no boot takes it.
 .Pp
 The commands are:
 .Bl -tag -width Ds
@@ -68,14 +71,25 @@ A candidate becomes the running generation, and the one that ran before it
 the fallback; a fallback that was started by
 .Cm rollback
 changes places with the running one.
-A candidate whose boot did not come up, when the image's own record is what
-runs, is dropped and noted as failed.
+The one that ran before is written as the previous record first, so that a
+power cut in the exchange loses neither, and the next
+.Cm healthy ,
+.Cm publish
+or
+.Cm rollback
+ends what a cut left.
+A candidate or a fallback whose boot did not come up, when the image's own
+record is what runs, is noted as failed, and the candidate is dropped; the
+fallback stays.
 Then the mark that the boot entry set is cleared with
 .Ql bootctl booted ,
-last, so that a power cut before it starts a generation that has passed;
-the same command has the next restart mend what this boot's mounts kept for
-e2fsck
+after the records, so that a power cut before it starts a generation that has
+passed; the same command has the next restart mend what this boot's mounts
+kept for e2fsck
 .Pq Xr bootctl 8 .
+The previous record is dropped last.
+Run again on the same boot, the command changes the time in the health record
+and nothing else.
 On a boot whose line lacks
 .Ql rach2.slot=candidate
 nothing is recorded.
@@ -164,17 +178,23 @@ are kept with either kind of root.
 The running generation's store path, on the root image.
 .It Pa /etc/rach2/generation.candidate , /etc/rach2/generation.fallback
 The other two.
+.It Pa /etc/rach2/generation.previous
+The one that ran until a
+.Cm healthy
+that has not ended.
 .It Pa /etc/rach2/health
 .Ql healthy PATH TIME
 for the last boot that passed, and
 .Ql failed PATH TIME
-for the last candidate that did not, while it is not the running one.
+for the last candidate or fallback that did not, while it is not the running
+one.
 .It Pa /nix/var/nix/gcroots/rach2
 The links
 .Pa running ,
-.Pa candidate
-and
-.Pa fallback .
+.Pa candidate ,
+.Pa fallback
+and, beside its record,
+.Pa previous .
 .El
 .Sh EXIT STATUS
 0 on success, 1 having said why not on standard error, and 2 for a wrong
@@ -194,11 +214,20 @@ and
 .It rach2-generation: healthy: PATH
 PATH is the running generation and its mark is cleared.
 .It rach2-generation: PATH did not come up; PATH runs
-The candidate was tried and the boot after it took the running record.
+The candidate or the fallback was tried and the boot after it took the
+running record.
 .It rach2-generation: PATH was built for an initrd; its configuration needs boot.initrd.enable = false
 .It rach2-generation: this system was not started from a root image
 .It rach2-generation: PATH is recorded, but bootctl did not arm it; the next boot starts PATH
 .It rach2-generation: there is no fallback generation
+.It rach2-generation: FILE could not be written
+.It rach2-generation: PATH could not be kept from the garbage collector as NAME
+The disk refused a write.
+The command ends there, and what it was to do next, such as arming a boot or
+clearing the mark of a failed one, is not done.
+.It rach2-generation: /proc/cmdline does not read
+.It rach2-generation: /proc/cmdline is empty
+Which record this boot took is not known, so nothing is judged.
 .It rach2-health: this boot stays marked as failed: CHECK ...
 A line for each check that failed, with its reason, is before it in the
 journal.
