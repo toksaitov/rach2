@@ -73,21 +73,22 @@ static void window_close(struct ext2_window *w)
 }
 
 /**
- * Copy `len` bytes at byte `at` of directory `d` into `dst`: through window
- * `w` when it has a copy and the bytes lie inside one block, which a valid
- * entry's do, and by `ext2_read_data` otherwise, for a scan without a copy or a
- * corrupt record whose header runs past its block, a window without a copy
- * as for the latter. 0, or -EIO, with `w->unread` set when a read failed
- * (`ext2_read_data`).
+ * Point `*head` at the entry header at `at` in directory `d`: into window
+ * `w` when the header fits in its block, or into `raw` for a scan without a
+ * window or a malformed header that crosses a block. A header in the
+ * window also has its name there once its lengths have been checked.
+ * 0, or -EIO, with `w->unread` set when the read failed (`ext2_read_data`).
  */
-static int dir_bytes(struct ext2_mount *em, const struct ext2_node *d, struct ext2_window *w,
-                     uint32_t at, void *dst, uint32_t len)
+static int dir_header(struct ext2_mount *em, const struct ext2_node *d, struct ext2_window *w,
+                      uint32_t at, uint8_t raw[8], const uint8_t **head)
 {
     int64_t index = (int64_t)(at >> em->block_shift);
+    uint32_t in = at & (em->block_size - 1);
     int rc;
 
-    if (!w->data || (at & (em->block_size - 1)) + len > em->block_size) {
-        return ext2_read_data(em, d, at, dst, len, &w->unread);
+    if (!w->data || in + 8 > em->block_size) {
+        *head = raw;
+        return ext2_read_data(em, d, at, raw, 8, &w->unread);
     }
     if (w->index != index) {
         w->index = -1;
@@ -98,7 +99,7 @@ static int dir_bytes(struct ext2_mount *em, const struct ext2_node *d, struct ex
         }
         w->index = index;
     }
-    k_memcpy(dst, w->data + (at & (em->block_size - 1)), len);
+    *head = w->data + in;
     return 0;
 }
 
@@ -114,13 +115,15 @@ static int dir_bytes(struct ext2_mount *em, const struct ext2_node *d, struct ex
  * (`ext2_readdir`). An entry with inode 0 is
  * returned with that inode and no name, and the caller skips it. With window
  * `w` the entry is read from a copy of its block, which the caller must not
- * write while it scans.
+ * write while it scans. When `wanted` is nonzero the caller needs a name
+ * only for that inode, so the window need not copy the other names.
  */
 static int dir_scan_in(struct ext2_mount *em, const struct ext2_node *d, struct ext2_window *w,
-                       uint32_t *cursor, struct ext2_scan *sc)
+                       uint32_t *cursor, struct ext2_scan *sc, uint32_t wanted)
 {
     struct ext2_window none;
-    uint8_t head[8];
+    uint8_t raw[8];
+    const uint8_t *head;
     uint32_t at = *cursor;
     uint32_t in;
     int rc;
@@ -141,8 +144,8 @@ static int dir_scan_in(struct ext2_mount *em, const struct ext2_node *d, struct 
         ext2_mark_error(em);
         return -EIO;
     }
-    in = at % em->block_size;
-    rc = dir_bytes(em, d, w, at, head, 8);
+    in = at & (em->block_size - 1);
+    rc = dir_header(em, d, w, at, raw, &head);
     if (rc != 0) {
         sc->unread = w->unread;
         return rc;
@@ -159,10 +162,13 @@ static int dir_scan_in(struct ext2_mount *em, const struct ext2_node *d, struct 
         return -EIO;
     }
     if (sc->ino != 0) {
-        rc = dir_bytes(em, d, w, at + 8, sc->name, sc->name_len);
-        if (rc != 0) {
-            sc->unread = w->unread;
-            return rc;
+        if (head == raw) {
+            rc = ext2_read_data(em, d, at + 8, sc->name, sc->name_len, &sc->unread);
+            if (rc != 0) {
+                return rc;
+            }
+        } else if (wanted == 0 || sc->ino == wanted) {
+            k_memcpy(sc->name, head + 8, sc->name_len);
         }
     } else {
         sc->name_len = 0;
@@ -176,7 +182,7 @@ static int dir_scan_in(struct ext2_mount *em, const struct ext2_node *d, struct 
 static int dir_scan(struct ext2_mount *em, const struct ext2_node *d, uint32_t *cursor,
                     struct ext2_scan *sc)
 {
-    return dir_scan_in(em, d, 0, cursor, sc);
+    return dir_scan_in(em, d, 0, cursor, sc, 0);
 }
 
 /** Refuse directory inode `ino`, damaged as `why` says: logged, reported to
@@ -325,7 +331,7 @@ static int dir_find_block(struct ext2_mount *em, const struct ext2_node *d, stru
     }
     do {
         uint32_t here = cursor;
-        int got = dir_scan_in(em, d, w, &cursor, sc);
+        int got = dir_scan_in(em, d, w, &cursor, sc, 0);
 
         if (got <= 0) {
             if (hint) {
@@ -775,7 +781,7 @@ static int dir_name_of(struct ext2_mount *em, const struct ext2_node *d, uint32_
         bkl_exit();
     }
     window_open(em, &w);
-    while ((got = dir_scan_in(em, d, &w, &cursor, sc)) > 0) {
+    while ((got = dir_scan_in(em, d, &w, &cursor, sc, ino)) > 0) {
         if (sc->ino == ino && !names_equal(sc->name, ".") && !names_equal(sc->name, "..")) {
             break;
         }
@@ -1900,7 +1906,7 @@ static int dir_add(struct ext2_mount *em, struct ext2_node *d, const char *name,
             cursor += em->block_size;
             continue;
         }
-        got = here < limit ? dir_scan_in(em, d, &w, &cursor, &sc) : 0;
+        got = here < limit ? dir_scan_in(em, d, &w, &cursor, &sc, 0) : 0;
 
         if (got < 0) {
             window_close(&w);

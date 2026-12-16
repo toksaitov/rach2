@@ -130,7 +130,7 @@ static void hint_repair(uint64_t bytes)
 {
     const char *gone = "a_manual_page_of_some_length_700.3.gz";
     const char *kept = "a_manual_page_of_some_length_701.3.gz";
-    char name[16];
+    char name[32];
     void *d, *shadow, *node = 0;
     uint64_t ino;
     int rc;
@@ -164,6 +164,8 @@ static void hint_repair(uint64_t bytes)
         check(dcache_lookup(&mnt, shadow, "stale", &found) == -ENOENT &&
                   dcache_name_of(&mnt, shadow, node, name, sizeof(name)) == -ENOENT,
               "the remount forgets the duplicate name in both cache directions");
+        check(OPS->path(&mnt, node, name, sizeof(name)) == 0 && streq(name, "/large/durable"),
+              "the reverse lookup finds the surviving directory name");
         if (found) {
             OPS->put(&mnt, found);
         }
