@@ -7,21 +7,28 @@ volume as its only disk, behind QEMU's blklogwrites driver, which logs each
 write and each flush the guest sends the disk. The cases `tree` and `mix`
 make and remove many directories with a small file each on a volume of the
 installed root's features, the second with a loop of temporary files beside
-them. The cases of ops.c run four processes, each drawing operations from
-the seed: files written, grown, overwritten in place, truncated and replaced,
-with a block behind each level of pointer blocks; renames in a directory and
-between two, over a file and over an empty directory; hard links; short and
-long symbolic links; extended attributes, among them a block that files of
-the volume share, some of which go; O_TMPFILE files named or not; files
-removed while open; directories up to three deep, new ones among them into
-which synced files and directories move by rename and by link; with fsync,
-fdatasync, a directory's fsync and sync between. `ops` runs them on a volume
-of the data partition's features, `ops-root` on one of the root's behind a
-queue of 4, `ops-pressure` on an AHCI disk with 96 MiB of memory and a hog of
-40 MiB in it, the flusher waking every 50 ms, and `ops-moves` runs the moves
-alone. Each case has a shape of the machine and the volume (SHAPE): the
-guest's memory and processors, the disk's bus and queue, and the volume's
-features, size, groups and inodes.
+them. In the cases `names` and `names-mix` hundreds of new names still wait
+in the cache when the removals begin, from the last name back, and a short
+queue keeps the disk's requests small, so that a removal's write has a long
+way of blocks before it. The case `moves` moves synced files and directories
+into directories made a moment before, by rename and by link, with no sync
+between. The case `sizes` cuts synced files inside their block and makes them
+longer again, then syncs the file beside each, and takes two files past 2 GiB
+in two processes, on a volume without `large_file`. The cases of ops.c run
+four processes, each drawing operations from the seed: files written, grown,
+overwritten in place, truncated and replaced, with a block behind each level
+of pointer blocks; renames in a directory and between two, over a file and
+over an empty directory; hard links; short and long symbolic links; extended
+attributes, among them a block that files of the volume share, some of which
+go; O_TMPFILE files named or not; files removed while open; directories up to
+three deep, new ones among them into which synced files and directories move
+by rename and by link; with fsync, fdatasync, a directory's fsync and sync
+between. `ops` runs them on a volume of the data partition's features,
+`ops-root` on one of the root's behind a queue of 4, `ops-pressure` on an
+AHCI disk with 96 MiB of memory and a hog of 40 MiB in it, the flusher waking
+every 50 ms, and `ops-moves` runs the moves alone. Each case has a shape of
+the machine and the volume (SHAPE): the guest's memory and processors, the
+disk's bus and queue, and the volume's features, size, groups and inodes.
 
 Each time the guest names a synced file, with its size and the digest of its
 bytes, and before it changes one or moves it to another name, which waits for
@@ -32,6 +39,20 @@ may have both names from then on. The guest unmounts the volume and powers
 off; e2fsck -fn must then find the volume clean, and replay.py judges the
 cuts, for the cases of ops.c a cut after each write among them.
 
+The case `mount` boots instead a volume one such cut left, kept beside this
+script, and mounts it writable, as the installed system mounts its volumes at
+boot, so that the kernel's check runs first. The cut is one of a kernel that
+wrote inode tables before the bitmaps that mark their inodes and blocks
+(28bb37f6e, the load of `cut.n=1000 cut.rounds=2 cut.every=1002`, 500
+directories to a directory, removed from the last back, on a queue of 4,
+seed 6315, the cut at entry 2255): new directories whose names had not
+reached the disk have their inodes and blocks in use with their bits clear.
+The check must mount the volume writable with every file there with its
+bytes and leave only what a stop may leave, such inodes among them; then the
+guest fills the volume's inodes and blocks, which would give out again any
+the check left clear, and the volume is judged again, with the same inodes
+that no name reaches.
+
 Usage: python3 -I tests/system/ext2cut/check.py --list
        python3 -I tests/system/ext2cut/check.py [--keep] [--patient]
            [--kernel FILE] [--seed S] [--jobs N] [--kills] [--words WORDS]
@@ -41,7 +62,8 @@ The cases run in order; `--list` names them. Each prints `ext2cut: CASE:
 pass` or `ext2cut: CASE: fail: WHY`, and the status is 0 when all passed. A
 failed case's directory is kept, with the console, the log, the volume before
 and after, the notes and the case's words and shape, from which `replay.py
---seed S DIR` cuts again; `--keep` keeps the others too. `--kernel` boots
+--seed S DIR` cuts again, or for `mount` the console and the volume as the
+cut left it and as it is now; `--keep` keeps the others too. `--kernel` boots
 another kernel than the build's. `--seed` draws the load's operations and the
 cuts, 6315 unless given; `--jobs` is the replay's processes, 4 unless given;
 `--kills` adds a cut after each write that keeps every write before it.
@@ -57,7 +79,7 @@ debugfs. QEMU's accelerator is the one RACH2_QEMU_ACCEL names, or else KVM
 when /dev/kvm is there and TCG when not.
 """
 
-
+import lzma
 import os
 import re
 import select
@@ -88,6 +110,9 @@ PROFILE = ("sparse_super,large_file,filetype,^dir_index,resize_inode,^ext_attr,^
 # rach2-install makes with `mke2fs -t ext2 -T huge`.
 DATA = ("sparse_super,large_file,filetype,dir_index,resize_inode,ext_attr,^has_journal,"
         "^extent,^64bit,^flex_bg,^metadata_csum,^huge_file,^dir_nlink,extra_isize")
+# The root's features without `large_file`, which mke2fs sets for the size
+# of the resize inode, and so without that inode.
+SMALL = PROFILE.replace("large_file", "^large_file").replace("resize", "^resize")
 UUID = "6315e2c0-7000-4000-8000-000000006315"
 # The value of the attribute that the files of /x share in one block, as
 # replay.py knows it.
@@ -95,9 +120,9 @@ SHARED_VALUE = (b"shared " * 40)[:200]
 
 # The machine and its volume, as each case changes them: the guest's memory
 # in MiB and its processors; the virtio queue's size, or QEMU's; the disk's
-# bus, virtio or ahci; the volume's features, the root's or the data
-# partition's, its size in MiB, its blocks to a group and its inodes, or
-# mke2fs's; and how many files of /x share an attribute block.
+# bus, virtio or ahci; the volume's features, the root's, the data
+# partition's or SMALL, its size in MiB, its blocks to a group and its
+# inodes, or mke2fs's; and how many files of /x share an attribute block.
 SHAPE = {"memory": 256, "cpus": 2, "queue": 0, "bus": "virtio", "volume": "root",
          "mib": VOLUME_MIB, "group": 0, "inodes": 0, "share": 0}
 
@@ -113,11 +138,23 @@ MOVES = ("cut.load=ops cut.procs=4 cut.ops=200 cut.only=create,fsync,movenew,lin
 CASES = {
     "tree": ("cut.n=1000 cut.rounds=2 cut.every=50", {}, False),
     "mix": ("cut.n=600 cut.rounds=2 cut.every=40 cut.mix", {}, False),
+    "names": ("cut.n=1000 cut.rounds=2 cut.every=1002 cut.group=500 cut.back",
+              {"memory": 1024, "queue": 4}, False),
+    "names-mix": ("cut.n=1000 cut.rounds=2 cut.every=1002 cut.group=500 cut.back cut.mix",
+                  {"memory": 1024, "queue": 4}, False),
+    "moves": ("cut.moves=180", {}, False),
+    "sizes": ("cut.sizes=24", {"volume": "small"}, False),
     "ops": (OPS, {"volume": "data", "share": 4}, True),
     "ops-root": (OPS, {"queue": 4}, True),
     "ops-pressure": (OPS + " cut.hog=40 cut.flusher",
                      {"volume": "data", "share": 4, "memory": 96, "bus": "ahci"}, True),
     "ops-moves": (MOVES, {"volume": "data", "share": 4}, True),
+}
+
+# Each case of a volume a cut left: its image beside this script, compressed
+# by xz, and the directories to a directory of the load that made it.
+IMAGES = {
+    "mount": ("cut-6315-2255.img.xz", 500),
 }
 
 
@@ -153,7 +190,7 @@ def make_volume(work, path, shape):
     if shape["volume"] == "data":
         argv += ["-O", DATA, "-i", "65536"]
     else:
-        argv += ["-O", PROFILE]
+        argv += ["-O", SMALL if shape["volume"] == "small" else PROFILE]
     if shape["group"]:
         argv += ["-g", str(shape["group"])]
     if shape["inodes"]:
@@ -199,28 +236,33 @@ def inside(path):
     return path[len(GUEST_MOUNT):] if path.startswith(GUEST_MOUNT + "/") else path
 
 
-def boot(work, kernel, words, shape, patient):
+def boot(work, kernel, words, shape, patient, logged=True):
     """Boot the load on the volume of `work` and keep its notes, each line
     of the guest's that names a file with the size the log had when it was
-    read. Raise Failed when the load does not end with the volume
+    read, and its writes in the log unless `logged` is false. Return the
+    guest's lines. Raise Failed when the load does not end with the volume
     unmounted."""
+    disk = os.path.join(work, "disk.img")
     log = os.path.join(work, "log")
-    open(log, "wb").close()
     if shape["bus"] == "ahci":
-        disk = ["-device", "ahci,id=ahci", "-device", "ide-hd,drive=cut,bus=ahci.0"]
+        device = ["-device", "ahci,id=ahci", "-device", "ide-hd,drive=cut,bus=ahci.0"]
     else:
-        disk = ["-device", "virtio-blk-pci,drive=cut" +
-                (",queue-size=%d" % shape["queue"] if shape["queue"] else "")]
+        device = ["-device", "virtio-blk-pci,drive=cut" +
+                  (",queue-size=%d" % shape["queue"] if shape["queue"] else "")]
+    if logged:
+        open(log, "wb").close()
+        drive = ["-blockdev", "driver=file,filename=%s,node-name=disk" % disk,
+                 "-blockdev", "driver=file,filename=%s,node-name=log" % log,
+                 "-blockdev", "driver=blklogwrites,file=disk,log=log,log-sector-size=512,"
+                              "node-name=cut"]
+    else:
+        drive = ["-blockdev", "driver=file,filename=%s,node-name=cut" % disk]
     argv = ["qemu-system-x86_64", "-accel", accel(), "-cpu", "max", "-m", str(shape["memory"]),
             "-smp", str(shape["cpus"]), "-nodefaults", "-display", "none", "-no-reboot",
             "-serial", "stdio", "-monitor", "none", "-kernel", kernel, "-initrd", ROOT,
-            "-append", "console=ttyS0 panic=-1 " + words,
-            "-blockdev", "driver=file,filename=%s,node-name=disk" % os.path.join(work, "disk.img"),
-            "-blockdev", "driver=file,filename=%s,node-name=log" % log,
-            "-blockdev", "driver=blklogwrites,file=disk,log=log,log-sector-size=512,"
-                         "node-name=cut"] + disk
-    console = open(os.path.join(work, "console"), "wb")
-    notes = open(os.path.join(work, "notes"), "w")
+            "-append", "console=ttyS0 panic=-1 " + words] + drive + device
+    console = open(os.path.join(work, "console"), "ab")
+    notes = open(os.path.join(work, "notes"), "a")
     qemu = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT)
     said = []
@@ -354,7 +396,7 @@ def run_image_case(name, work, kernel, patient):
     for words in ("cut.check", "cut.check cut.fill"):
         console = os.path.join(work, "console")
         start = os.path.getsize(console) if os.path.exists(console) else 0
-        said = boot(work, kernel, (words, 256, 2, 0), patient, logged=False)
+        said = boot(work, kernel, words, SHAPE, patient, logged=False)
         with open(console, "rb") as f:
             f.seek(start)
             for line in f.read().decode("latin-1").splitlines():
@@ -421,7 +463,7 @@ def main(argv):
         else:
             args = []
             break
-    if not args or any(a not in CASES for a in args):
+    if not args or any(a not in CASES and a not in IMAGES for a in args):
         print("usage: check.py [--keep] [--patient] [--kernel FILE] [--seed S] [--jobs N]\n"
               "           [--kills] [--words WORDS] [--shape KEY=VALUE] CASE ...",
               file=sys.stderr)
@@ -436,7 +478,10 @@ def main(argv):
     for name in args:
         work = tempfile.mkdtemp(prefix="rach2-ext2cut-%s." % name, dir=scratch)
         try:
-            run_case(name, work, kernel, seed, patient, more, changes, jobs, kills)
+            if name in IMAGES:
+                run_image_case(name, work, kernel, patient)
+            else:
+                run_case(name, work, kernel, seed, patient, more, changes, jobs, kills)
         except (Failed, OSError, subprocess.CalledProcessError) as why:
             print("ext2cut: %s: kept %s" % (name, work))
             print("ext2cut: %s: fail: %s" % (name, why), flush=True)
