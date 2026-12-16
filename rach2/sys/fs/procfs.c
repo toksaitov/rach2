@@ -126,8 +126,9 @@
 #define PROCFS_O_CLOEXEC 02000000
 
 /* Inode namespace for /proc: the directory and the global files, then a
- * per-pid base. */
-#define PROCFS_INO_DIR           0x100u
+ * per-pid base. The directory is Linux's PROC_ROOT_INO, 1, by which runc's
+ * libpathrs knows the root of a proc mount and refuses any other. */
+#define PROCFS_INO_DIR           1u
 #define PROCFS_INO_CMDLINE       0x101u
 #define PROCFS_INO_DISK          0x102u
 #define PROCFS_INO_NETDIR        0x103u
