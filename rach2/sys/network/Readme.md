@@ -35,6 +35,10 @@ A driver implements `struct netdev_ops` (`driver/netdev.h`). `init(nd, nth)` bri
 
 ## Design
 
+### Packet filtering
+
+The nftables part keeps a ruleset for each network namespace. A netlink batch changes a copy and publishes it after every request in the batch succeeds. The active filter base chains at prerouting and input are ordered by priority, then by creation order. Each applies its policy. A drop ends the packet and an accept lets it reach the next chain.
+
 ### Connection tracking
 
 Connection tracking keeps the original and reply tuples for accepted TCP, UDP and ICMP echo traffic. IPv4 and IPv6 keys include the network namespace. Both directions are indexed by a hash, limited to 2048 live entries per namespace and 8192 on the machine. An entry is confirmed at the end of local input or post-routing. A TCP entry begins with a SYN and checks acknowledgements of the SYNs while it opens. An ICMP error is related to an entry when it quotes that entry's traffic and addresses its sender. An error neither creates nor refreshes an entry.
