@@ -53,11 +53,12 @@ CSS = """
 """
 
 
-def check(request, password):
+def check(request, password, authenticated=None):
     """Send `request`, `login NAME` or `check`, and then `password` to the
     supervisor, and return None when the password is right, else the line
     to show: the supervisor answers `accepted N` to the request and `ok` or
-    `denied` to the password."""
+    `denied` to the password. The installed system first answers
+    `authenticated`; call the given function and send `start` in reply."""
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.settimeout(20)
@@ -70,8 +71,17 @@ def check(request, password):
             f.write(password + "\n")
             f.flush()
             answer = f.readline().strip()
+            if answer == "authenticated" and authenticated is not None:
+                authenticated()
+                f.write("start\n")
+                f.flush()
+                answer = f.readline().strip()
     except OSError:
         return "The login service does not answer."
+    if answer == "failed":
+        return "The desktop session could not start."
+    if not answer:
+        return "The login service closed the connection."
     return None if answer == "ok" else WRONG
 
 

@@ -5,16 +5,17 @@
 systemd runs one instance for each connection to /run/rach2-login/control,
 as root, with the connected socket as standard input. It speaks the GNU
 root's protocol, which the window's loginwindow module uses: the window
-sends `login NAME`, the service answers `accepted 1`, the window sends the
-password, and the service answers `ok` or, after a wait, `denied`. Only the
-greeter account and root may ask. Root, a system account, an account with a
-locked or empty password and a wrong password are refused alike. On `ok` it
-unlocks the account's login keyring with the password, creating the keyring
-at the first login, and starts desktop-session@NAME.service, which stops the
-greeter; a session of the account that already runs, behind the window, is
-brought to the front. A request answered, a refusal or a wrong password among
-them, ends with status 0, so that systemd counts no failed unit for it; a
-session that systemd would not start, or an error, ends with another.
+sends `login NAME`, the service answers `accepted 1`, and the window sends
+the password. The service answers `denied` after a wait for a bad password.
+It answers `authenticated` for a good one, and the window confirms with
+`start` after saving the name. The service then starts or activates the
+session and answers `ok` or `failed`. Starting the session stops the window,
+so it may already have gone when the reply is sent.
+
+Only the greeter account and root may ask. Root, a system account, an account
+with a locked or empty password and a wrong password are refused alike.
+Before starting the session the service tries to unlock the login keyring
+with the password, creating it at the first login.
 """
 
 import os
@@ -115,7 +116,6 @@ def unlock_keyring(name, password):
         if pid is None:
             log("keyring: %s: no keyring daemon" % name)
             return
-        daemon = os.pidfd_open(pid)
         if not pam.authenticate(name, password, service=KEYRING,
                                 env={"XDG_RUNTIME_DIR": "/run/user/%d" % account.pw_uid}):
             log("keyring: %s: not unlocked" % name)
@@ -125,21 +125,57 @@ def unlock_keyring(name, password):
         if last:
             log("keyring: %s: not on the bus" % name)
             return
-        signal.pidfd_send_signal(daemon, signal.SIGTERM)
-        select.select([daemon], [], [])
+        daemon = os.pidfd_open(pid)
+        try:
+            if daemon_pid(account) == pid:
+                signal.pidfd_send_signal(daemon, signal.SIGTERM)
+                if not select.select([daemon], [], [], 2)[0]:
+                    log("keyring: %s: daemon still running" % name)
+                    return
+        finally:
+            os.close(daemon)
 
 
-def running_session(name):
+def prepare_keyring(name, password):
+    """Give keyring setup eight seconds, including its PAM and bus calls."""
+    child = subprocess.Popen([sys.executable, __file__, "--keyring", name],
+                             stdin=subprocess.PIPE, encoding="utf-8", start_new_session=True)
+    try:
+        child.communicate(password, timeout=8)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        child.wait()
+        log("keyring: %s: setup timed out" % name)
+
+
+def running_session(name, deadline):
     """Return logind's id of the desktop session that `name` has, or None."""
     def ask(*args):
         return subprocess.run(["loginctl", *args, "--value"], stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, text=True, check=False).stdout.split()
+                              stderr=subprocess.DEVNULL, text=True, check=False,
+                              timeout=max(0, deadline - time.monotonic())).stdout.split()
 
     for session in ask("show-user", name, "-p", "Sessions"):
         if ask("show-session", session, "-p", "Service") == ["desktop-session"] and \
                 ask("show-session", session, "-p", "State") != ["closing"]:
             return session
     return None
+
+
+def start_session(name):
+    """Return systemctl's status or that of an activation that failed."""
+    deadline = time.monotonic() + 15
+    session = running_session(name, deadline)
+    if session:
+        result = subprocess.run(["loginctl", "activate", session], check=False,
+                                timeout=max(0, deadline - time.monotonic()))
+        if result.returncode != 0:
+            return result.returncode
+    return subprocess.run(["systemctl", "start", "desktop-session@%s.service" % name],
+                          check=False, timeout=max(0, deadline - time.monotonic())).returncode
 
 
 def main():
@@ -174,17 +210,33 @@ def main():
         f.flush()
         return 0
     log("login: %s" % name)
-    f.write("ok\n")
+    try:
+        prepare_keyring(name, password)
+    except OSError as error:
+        log("keyring: %s: %s" % (name, error))
+    f.write("authenticated\n")
     f.flush()
-    unlock_keyring(name, password)
-    session = running_session(name)
-    status = subprocess.run(["systemctl", "start", "--no-block",
-                             "desktop-session@%s.service" % name], check=False).returncode
-    # Of a session that runs, the start has only stopped the window.
-    if session and status == 0:
-        return subprocess.run(["loginctl", "activate", session], check=False).returncode
+    if f.readline().strip() != "start":
+        return 0
+    try:
+        status = start_session(name)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        log("session: %s: %s" % (name, error))
+        status = 1
+    if status:
+        log("session: %s: start failed" % name)
+    try:
+        sock.sendall(b"failed\n" if status else b"ok\n")
+    except (BrokenPipeError, ConnectionResetError):
+        pass
     return status
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--keyring":
+        try:
+            unlock_keyring(sys.argv[2], sys.stdin.buffer.read().decode("utf-8"))
+        except (OSError, ValueError, IndexError) as error:
+            log("keyring: %s: %s" % (sys.argv[2], error))
+        sys.exit(0)
     sys.exit(main())
