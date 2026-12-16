@@ -41,6 +41,10 @@ struct fuse_dir {
  * A daemon that took FUSE_ATOMIC_O_TRUNC cuts the file itself at an OPEN
  * with O_TRUNC, so the file is empty here from then on, and the open's
  * truncation that follows sends no SETATTR (`fuse_truncate`).
+ *
+ * A regular file takes its I/O mode (`fuse_file_io_open`), as Linux's
+ * `fuse_finish_open` does; an open that the mode refuses is -EIO, and its
+ * handle is released without a wait.
  */
 int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
 {
@@ -60,8 +64,14 @@ int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
         return rc;
     }
     if (!dir && n->made) {
-        *handle = n->made;
+        f = n->made;
         n->made = NULL;
+        if (fuse_file_io_open(f) != 0) {
+            fuse_release_unheld(fs, n->id, f->fh);
+            kfree(f);
+            return -EIO;
+        }
+        *handle = f;
         fuse_hold(mnt, n);
         return 0;
     }
@@ -93,6 +103,12 @@ int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
     f->fh = out.fh;
     f->flags = in[0] & ~FUSE_O_TRUNC;
     f->daemon_flags = f->no_release ? FUSE_OPEN_KEEP_CACHE : out.flags;
+    f->backing_id = out.backing_id;
+    if (!dir && fuse_file_io_open(f) != 0) {
+        fuse_release_unheld(fs, n->id, f->fh);
+        kfree(f);
+        return -EIO;
+    }
     f->cut = cut && !f->no_release;
     if (f->cut) {
         n->attr.size = 0;
@@ -121,7 +137,8 @@ static void release_done(void *node)
  * in the daemon's own thread: its munmap reaps the mappings other processes
  * left (`vm_file_reap`), and a wait there for its own answer would never
  * end. The node's hold goes when the request ends (`release_done`), or at
- * once when none is sent.
+ * once when none is sent. The file's I/O mode goes first, and with it the
+ * handle on a backing file.
  */
 void fuse_release(struct vfs_mount *mnt, void *handle)
 {
@@ -131,6 +148,7 @@ void fuse_release(struct vfs_mount *mnt, void *handle)
     struct fuse_release_in in;
     uint32_t op = n->type == FUSE_MODE_DIR ? FUSE_RELEASEDIR : FUSE_RELEASE;
 
+    fuse_file_io_release(f);
     k_memset(&in, 0, sizeof(in));
     in.fh = f->fh;
     in.flags = f->flags;
@@ -144,19 +162,20 @@ void fuse_release(struct vfs_mount *mnt, void *handle)
     kfree(f);
 }
 
-int fuse_made_keep(struct fuse_node *n, uint64_t fh, uint32_t daemon_flags)
+int fuse_made_keep(struct fuse_node *n, const struct fuse_open_out *out)
 {
     struct fuse_file *f = kzalloc(sizeof(*f));
 
     if (!f) {
-        fuse_release_unheld(n->fs, n->id, fh);
+        fuse_release_unheld(n->fs, n->id, out->fh);
         return -ENOMEM;
     }
     fuse_made_drop(n);
     f->node = n;
-    f->fh = fh;
+    f->fh = out->fh;
     f->flags = FUSE_CREATE_ACCESS;
-    f->daemon_flags = daemon_flags;
+    f->daemon_flags = out->flags;
+    f->backing_id = out->backing_id;
     n->made = f;
     return 0;
 }
@@ -204,8 +223,10 @@ static int direct(const struct fuse_file *f)
     return (f->flags & FUSE_O_DIRECT) || (f->daemon_flags & FUSE_OPEN_DIRECT);
 }
 
-/** Read through the cache of pages, or straight from the daemon for a
- * file that moves its bytes past it, as Linux's `fuse_file_read_iter`. */
+/** Read through the cache of pages, straight from the daemon for a file
+ * that moves its bytes past it, or from the backing file of a passthrough
+ * file, as Linux's `fuse_file_read_iter`: FOPEN_DIRECT_IO before
+ * passthrough, and passthrough before O_DIRECT. */
 int32_t fuse_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count, uint64_t offset)
 {
     struct fuse_file *f = handle;
@@ -214,6 +235,9 @@ int32_t fuse_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count
     (void)mnt;
     if (!count) {
         return 0;
+    }
+    if (f->backing && !(f->daemon_flags & FUSE_OPEN_DIRECT)) {
+        return fuse_backing_read(f, buf, count, offset);
     }
     if (direct(f) || f->node->type != FUSE_MODE_REG) {
         return fuse_direct_read(f, buf, count, offset, user);
@@ -284,6 +308,9 @@ int32_t fuse_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_
     uint32_t done = 0, limit = fuse_conn_max_write(f->node->fs->conn);
 
     (void)mnt;
+    if (f->backing && !(f->daemon_flags & FUSE_OPEN_DIRECT)) {
+        return fuse_backing_write(f, buf, count, offset);
+    }
     while (done < count) {
         uint32_t size = count - done;
         int rc;
@@ -394,12 +421,21 @@ int fuse_fdatasync(struct vfs_mount *mnt, void *handle)
     return sync_handle(handle, 1);
 }
 
+/** Whether the file open as `handle` may be mapped, as Linux's
+ * `fuse_file_mmap` judges: a passthrough file maps its backing file
+ * (`fuse_map_backing`), any other file of a node in passthrough is
+ * -ENODEV, and a shared mapping of a file opened for direct I/O, or one
+ * that may be written, is -ENODEV too. */
 int fuse_map(struct vfs_mount *mnt, void *handle, int shared, uint32_t prot)
 {
     const struct fuse_file *f = handle;
 
     (void)mnt;
-    if (shared && ((f->daemon_flags & FUSE_OPEN_DIRECT) || (prot & VM_PROT_WRITE))) {
+    if (f->backing) {
+        return 0;
+    }
+    if (f->node->backing ||
+        (shared && ((f->daemon_flags & FUSE_OPEN_DIRECT) || (prot & VM_PROT_WRITE)))) {
         return -ENODEV;
     }
     return 0;

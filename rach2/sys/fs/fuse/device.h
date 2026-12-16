@@ -8,6 +8,7 @@
 struct fd_entry;
 struct fuse_conn;
 struct kernel_iovec;
+struct open_file;
 
 /** Register /dev/fuse at boot. */
 int fuse_device_register(void);
@@ -68,5 +69,14 @@ int32_t fuse_device_splice_read(struct fd_entry *e, struct fd_entry *out, uint32
  * the big kernel lock.
  */
 int32_t fuse_device_splice_write(struct fd_entry *in, struct fd_entry *e, uint32_t len);
+
+/**
+ * The description mmap maps in place of the FUSE file `e` is open on: for a
+ * file that passes through to a backing file, the description the daemon
+ * registered it by, as Linux's `fuse_passthrough_mmap` maps the backing
+ * file; NULL for any other descriptor. The file holds the description while
+ * it is open. Under the big kernel lock.
+ */
+struct open_file *fuse_map_backing(const struct fd_entry *e);
 
 #endif /* _FUSE_DEVICE_H_ */
