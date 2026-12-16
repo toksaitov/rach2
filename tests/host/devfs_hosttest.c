@@ -9,6 +9,7 @@
  * host-deps: tests/host/compat/spinlock_host.c
  * host-deps: rach2/sys/lib/crc32.c
  * host-deps: tests/host/compat/walkseq_host.c
+ * host-deps: rach2/sys/fs/posixacl.c tests/host/compat/ids_root.c
  *
  * The test includes the source whole. A stub of a call that no row should
  * reach fails the test through `unexpected`.
@@ -736,6 +737,18 @@ int main(void)
 void *kzalloc(size_t size)
 {
     return __builtin_calloc(1, size);
+}
+
+/** Allocate an ACL's entries from the host's heap. */
+void *kmalloc(size_t size)
+{
+    return __builtin_malloc(size);
+}
+
+/** Release an ACL's entries. */
+void kfree(void *ptr)
+{
+    __builtin_free(ptr);
 }
 
 /** Fail the test: a row reached a call it should not. Returns -EIO. */

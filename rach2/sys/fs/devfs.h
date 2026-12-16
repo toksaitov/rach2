@@ -21,6 +21,7 @@
 struct fd_entry;
 struct block_device;
 struct file_ops;
+struct vfs_xattr;
 
 /*
  * The st_dev of /dev and its devices. The KRFFS root's files report 0 and
@@ -117,6 +118,16 @@ uint32_t devfs_fd_mode(struct fd_entry *e);
  * until `devfs_setattr` gives it others. Returns 0, or -1 for no such device.
  */
 int devfs_owner(const char *name, uint32_t *uid, uint32_t *gid);
+
+/** Read or change the POSIX ACL of the device `name`, or list the name of
+ * the ACL when present. The caller holds the big lock and supplies kernel
+ * buffers. Returns the byte count or 0 on success, or a negative errno. */
+int devfs_node_xattr(const char *name, struct vfs_xattr *arg);
+
+/** Judge the requested access to the device `name` by its POSIX ACL.
+ * Returns 0, -EACCES on refusal, -EAGAIN for mode checks without an ACL,
+ * or an error. `real` selects real IDs for access(2). */
+int devfs_node_acl(const char *name, int want, int real);
 
 /** The owner and group of the device the descriptor `e` is open on, as
  * `devfs_owner` gives them; 0 and 0 for a descriptor not of a device. */
