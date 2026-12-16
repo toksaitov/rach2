@@ -20,10 +20,12 @@ Needs `make ARCH=x86_64 rach2`, qemu-system-x86_64 and qemu-img. It uses
 /dev/kvm when it is there, and RACH2_QEMU_ACCEL=tcg has it not.
 """
 
+import json
 import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -35,6 +37,8 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 KERNEL = os.path.join(REPO, "build/x86_64/rach2/kernel")
 PASSWORD = os.path.join(REPO, "krffs/rach2_demo_password")
 ROOT = "rach2.rootimage=GPTID=6e697873-7973-4d31-8000-000000000001,1:/nixos/root.ext2"
+SEAT_DEVICES = ("-device", "virtio-vga", "-device", "qemu-xhci,id=xhci",
+                "-device", "usb-kbd,bus=xhci.0")
 
 # Seconds without a byte on the console after which a machine counts as stuck:
 # more than the 90 that systemd gives a unit to start or to stop.
@@ -61,8 +65,8 @@ class Machine:
         subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw", "-b",
                         os.path.abspath(disk), self.disk], check=True)
 
-    def start(self, words=""):
-        """Switch the machine on, with `words` added to the kernel's line."""
+    def start(self, words="", devices=()):
+        """Boot with extra kernel arguments and QEMU device options."""
         accel = os.environ.get("RACH2_QEMU_ACCEL") or \
             ("kvm" if os.access("/dev/kvm", os.W_OK) else "tcg")
         self.qemu = subprocess.Popen(
@@ -72,7 +76,7 @@ class Machine:
              "-drive", "file=%s,format=qcow2,if=virtio" % self.disk,
              "-drive", "file=%s,format=raw,if=virtio,readonly=on" % self.script,
              "-nic", "user,model=virtio-net-pci", "-device", "virtio-rng-pci",
-             "-serial", "stdio"],
+             "-serial", "stdio", *devices],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.heard = time.monotonic()
         threading.Thread(target=self.listen, args=(self.qemu,), daemon=True).start()
@@ -162,7 +166,7 @@ def case_login(m):
         raise Failed("the system is: " + said)
 
 
-def run_script(m, name):
+def run_script(m, name, devices=()):
     """Boot with the guest script `name`, after what lib.sh gives it, log in,
     wait for the last unit to start and run it."""
     with open(m.script, "wb") as out:
@@ -172,10 +176,60 @@ def run_script(m, name):
         out.write(b"echo script: end\n")
         # A disk is whole sectors; the shell reads the rest as empty lines.
         out.write(b"\n" * (-out.tell() % 512))
-    m.start()
+    m.start(devices=devices)
     m.login()
     m.do("systemctl is-system-running --wait")
     m.check()
+
+
+def checked(m, line):
+    """Run a command that must succeed and return its output."""
+    said, status = m.do(line)
+    if status:
+        raise Failed("%s: status %d: %s" % (line, status, said))
+    return said
+
+
+def qmp(stream, command, **args):
+    """Send one monitor command and read its reply past any events."""
+    stream.write(json.dumps({"execute": command, "arguments": args}).encode() + b"\n")
+    while line := stream.readline():
+        reply = json.loads(line)
+        if "return" in reply:
+            return
+        if "error" in reply:
+            raise Failed("%s: %s" % (command, reply["error"]["desc"]))
+    raise Failed("%s: QEMU closed its monitor" % command)
+
+
+def case_udev(m):
+    """Find the boot devices and apply a rule to a USB keyboard added later."""
+    monitor = os.path.join(m.work, "qmp")
+    devices = SEAT_DEVICES + ("-audiodev", "none,id=silent", "-device", "intel-hda",
+                              "-device", "hda-duplex,audiodev=silent", "-qmp",
+                              "unix:%s,server=on,wait=off" % monitor)
+    run_script(m, "udev", devices)
+    rule = ('ACTION=="add", SUBSYSTEM=="input", KERNEL=="event*", OWNER="test", '
+            'GROUP="input", MODE="0640", SYMLINK+="rach2-udev-hot"')
+    checked(m, "mkdir -p /run/udev/rules.d && printf '%s\\n' " + shlex.quote(rule)
+            + " > /run/udev/rules.d/99-rach2-hot.rules && udevadm control --reload")
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.connect(monitor)
+        with connection.makefile("rwb", buffering=0) as stream:
+            hello = json.loads(stream.readline())
+            if "QMP" not in hello:
+                raise Failed("no greeting from QEMU's monitor")
+            qmp(stream, "qmp_capabilities")
+            qmp(stream, "device_add", driver="usb-kbd", bus="xhci.0", id="hot")
+            link = "/dev/rach2-udev-hot"
+            checked(m, "udevadm wait --timeout=infinity " + link)
+            node = checked(m, "readlink -f " + link)
+            if not re.fullmatch(r"/dev/input/event[0-9]+", node):
+                raise Failed("the new keyboard link points to " + node)
+            checked(m, f"test \"$(stat -Lc '%U:%G:%a' {link})\" = test:input:640")
+            checked(m, "udevadm info --query=property --name=%s | grep -qx ID_BUS=usb" % link)
+            qmp(stream, "device_del", id="hot")
+            checked(m, "udevadm wait --timeout=infinity --removed %s %s" % (node, link))
 
 
 def case_services(m):
