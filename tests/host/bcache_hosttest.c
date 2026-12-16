@@ -874,6 +874,45 @@ static void shared_rows(void)
     panic_row(sync_block_it, 0, "a sync while holding", "a write of a block the caller holds");
 }
 
+/**
+ * Check `bcache_settle` on `vast`: an `after` whose holder gives the count
+ * at which it went dirty is clean and in no place, and a sync then writes
+ * nothing of it; one given another count, a block of no place and a `first`
+ * stay dirty and are written by the sync.
+ */
+static void settle_rows(void)
+{
+    struct bbuf *b;
+    uint64_t at;
+
+    bcache_invalidate(&vast);
+    dirty_for(&vast, 50, 0, BCACHE_ORDER_AFTER);
+    at = bcache_dirtied(&vast, 50);
+    b = bcache_get(&vast, 50);
+    check(at != 0 && b && bcache_settle(b, at + 1) == 0 && b->dirty,
+          "an `after` given another count than its own stays dirty");
+    check(bcache_settle(b, at) == 1 && !b->dirty && b->order == 0,
+          "and given its own is clean and in no place");
+    bcache_release(b);
+    dirty_for(&vast, 51, 0, 0);
+    dirty_for(&vast, 52, 0, BCACHE_ORDER_FIRST);
+    b = bcache_get(&vast, 51);
+    check(bcache_settle(b, bcache_dirtied(&vast, 51)) == 0 && b->dirty,
+          "a block of no place stays dirty");
+    bcache_release(b);
+    b = bcache_get(&vast, 52);
+    check(bcache_settle(b, bcache_dirtied(&vast, 52)) == 0 && b->dirty, "and so does a `first`");
+    bcache_release(b);
+    writes_made = 0;
+    check(bcache_sync(&vast) == 0 && writes_made >= 1 && !dirty_now(&vast, 51) &&
+              !dirty_now(&vast, 52),
+          "and a sync writes them and not the settled block");
+    for (at = 0; at < (uint64_t)writes_made && at < 8; at++) {
+        check(writes_lba[at] != 50 * 8, "no write of the settled block");
+    }
+    bcache_invalidate(&vast);
+}
+
 /** Name blocks 40 and 41 of `last_rows` as those a sync writes last. */
 static int last_block(void *arg, uint64_t blk)
 {
@@ -2145,6 +2184,7 @@ static void writeback_rows(void)
 {
     owned_rows();
     shared_rows();
+    settle_rows();
     ordered_rows();
     ordered_flush_rows();
     flush_skip_rows();

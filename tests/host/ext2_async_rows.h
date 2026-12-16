@@ -306,12 +306,61 @@ static void async_temp_flush_row(void)
     flush_row_end();
 }
 
+/* The files `async_lock_flush_row` writes, each behind a lock file. */
+#define ASYNC_LOCKS 64
+
+/**
+ * The writes and flushes of files written as Nix writes a store path: a
+ * lock file made, the file made beside it and written, and the lock removed
+ * and dropped, ASYNC_LOCKS times. The lock's name is not the last added,
+ * since the file's comes after it, and its removal still waits in the
+ * cache, since the device never had it; its free leaves its inode's bit
+ * cleared in the bitmap, the next lock takes the inode back, and the bitmap
+ * then holds what the device holds and needs no write before the file's
+ * new inode. So the rounds send no flush, and at most one write each, the
+ * inode bitmap's, when the lock's free finds the file's set there. The
+ * flushes and writes are printed, as `ext2-flush: result:`.
+ */
+static void async_lock_flush_row(void)
+{
+    char name[40];
+    void *lock, *f;
+    int i, rc = 0, sent, made;
+
+    if (flush_row_mount()) {
+        sent = flushes_sent;
+        made = writes_made;
+        for (i = 0; rc == 0 && i < ASYNC_LOCKS; i++) {
+            snprintf(name, sizeof name, "path%d", i);
+            lock = make_file(mnt.root, "path.lock", &rc);
+            f = lock ? make_file(mnt.root, name, &rc) : 0;
+            if (f) {
+                rc = write_at(f, name, (uint32_t)strlen(name), 0);
+                OPS->put(&mnt, f);
+            }
+            if (lock) {
+                rc = rc == 0 ? OPS->unlink(&mnt, mnt.root, "path.lock") : rc;
+                OPS->put(&mnt, lock);
+            }
+        }
+        check(rc == 0, "64 files are each written behind a lock file");
+        sent = flushes_sent - sent;
+        made = writes_made - made;
+        printf("ext2-flush: result: 64 files behind lock files sent %d flushes and %d writes\n",
+               sent, made);
+        check(sent == 0 && made <= ASYNC_LOCKS,
+              "with no flush of the disk and at most one write a file");
+    }
+    flush_row_end();
+}
+
 /** The rows that count the disk's flushes on a mount that writes back. */
 static void async_flush_rows(void)
 {
     async_flush_row();
     async_names_flush_row();
     async_temp_flush_row();
+    async_lock_flush_row();
 }
 
 /**
