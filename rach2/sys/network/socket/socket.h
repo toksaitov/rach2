@@ -133,6 +133,7 @@ struct net_rxerror {
 struct net_rxinfo {
     net_addr_t dst;   /* the destination the datagram was sent to */
     uint32_t ifindex; /* the interface it came in on, 0 when not known */
+    uint32_t reply4;  /* IPv4: the local address a reply goes from, or 0 (`socket_rx_reply4`) */
     int16_t hlim;     /* its hop limit, or -1 when not known */
     int16_t tclass;   /* its traffic class, or -1 when not known */
     int64_t tsec;     /* when it was queued, by `rtc_realtime`: seconds */
@@ -452,6 +453,16 @@ void socket_take_options(struct socket *to, const struct socket *from);
  * card's index (`ip_rx_ifindex`), or `lo`'s, of its network namespace,
  * for one off the loopback backlog. Called with interrupts off. */
 uint32_t socket_rx_ifindex(void);
+
+/**
+ * The local address a reply to the IPv4 datagram for `dst` that the IP layer
+ * is delivering goes from, as Linux's fib_compute_spec_dst chooses it: `dst`
+ * when it is an address of the network namespace `ip_ns`, else, for a
+ * broadcast, the first address of the interface it came in on, 0 when that
+ * has none. It is judged as the datagram comes, in its own namespace, and
+ * kept with it. Called with interrupts off.
+ */
+uint32_t socket_rx_reply4(uint32_t dst);
 
 /**
  * The deadline of a wait of a call on `sock`, taken once at the call's

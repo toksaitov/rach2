@@ -54,6 +54,12 @@ uint32_t socket_rx_ifindex(void)
     return 1;
 }
 
+/** The address a reply goes from: the one the datagram was sent to. */
+uint32_t socket_rx_reply4(uint32_t dst)
+{
+    return dst;
+}
+
 /** The wall clock `sock_dgq_put` stamps a datagram with: the epoch, since
  * no test here reads a timestamp. */
 void rtc_realtime(int64_t *seconds, int64_t *nanoseconds)

@@ -594,6 +594,7 @@ int udp_rx(const uint8_t *iph, const uint8_t *data, uint16_t len)
 
     info.dst = net_addr4(dst);
     info.ifindex = socket_rx_ifindex();
+    info.reply4 = socket_rx_reply4(dst);
     info.hlim = (int16_t)iph[8];
     info.tclass = (int16_t)iph[1]; /* the type of service */
     return udp_rx_addr(net_addr4(src), net_addr4(dst), iph, data, len, &info);
@@ -618,6 +619,7 @@ int udp6_rx(int ifindex, const uint8_t *ip6h, const uint8_t *data, uint16_t len)
     }
     info.dst = net_addr6(dst, (uint32_t)ifindex);
     info.ifindex = (uint32_t)ifindex;
+    info.reply4 = 0;
     info.hlim = (int16_t)ip6h[7];
     info.tclass = (int16_t)(((ip6h[0] & 0x0f) << 4) | (ip6h[1] >> 4));
     return udp_rx_addr(net_addr6(src, (uint32_t)ifindex), net_addr6(dst, (uint32_t)ifindex), ip6h,

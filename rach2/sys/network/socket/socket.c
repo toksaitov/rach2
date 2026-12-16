@@ -358,6 +358,21 @@ uint32_t socket_rx_ifindex(void)
     return lo ? (uint32_t)lo->index : 1u;
 }
 
+uint32_t socket_rx_reply4(uint32_t dst)
+{
+    const struct netdev *nd;
+
+    if (net_addr_local(net_addr4(dst))) {
+        return dst;
+    }
+    if (ip_rx_ifindex != 0) {
+        nd = netdev_by_index(ip_rx_ifindex);
+    } else {
+        nd = ip_ns && ip_ns->lo ? ip_ns->lo : netdev_loopback();
+    }
+    return nd ? nd->ip : 0;
+}
+
 uint64_t socket_deadline(const struct socket *sock, int send)
 {
     uint64_t limit = send ? sock->sndtimeo : sock->rcvtimeo;

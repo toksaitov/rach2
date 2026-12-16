@@ -55,6 +55,13 @@ int net_ns_seen(void)
     return 1;
 }
 
+/** Own every address: no row receives a datagram. */
+int net_addr_local(net_addr_t a)
+{
+    (void)a;
+    return 1;
+}
+
 /** Do nothing: no row ends the namespace. */
 void unix_ns_gone(const struct netns *ns)
 {
