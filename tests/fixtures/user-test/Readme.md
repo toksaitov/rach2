@@ -22,6 +22,10 @@ On Rach2 the machine is an installed one in QEMU, whose disk `disk.py` makes:
 
 DIR/installed.disk has GRUB's menu, the recovery system, the small root as the fallback, and a data partition of 17.5 GiB with the system of `make nix-system`, started once, judged and kept. Each PATH is a path of this computer's store that the machine is to have too, so that it has not to download or build it: `nix-build tests/fixtures/user-test/machine/systems.nix` makes the system with the half's programs and those of U3 and U4. `tests/system/installed-desktop/run.sh` starts such a disk when `RACH2_DESKTOP_INSTALLED` names it. The test's plan gives the commands in their order.
 
+    python3 -I tests/fixtures/user-test/switch.py [-l LINUX | -k KERNEL] [-p] DIR DISK
+
+times U3's switch, GNOME Mines added to the system, on a fresh overlay of DISK in DIR: on Rach2 through the disk's own GRUB, with `-k` on another Rach2 kernel, and with `-l` on NixOS's Linux kernel, whose directory `nix-build nix/reference/installed.nix -o LINUX` makes, so that one disk is set beside itself on the two kernels. DIR/result.json has the five intervals of the switch (to the build plan, to system-path's build, to the first build after its links, to the activation and to the end), the processors' time in the kernel, in programs and idle, and the disk's flushes and writes, for the whole switch and for each interval, and the host's load meanwhile; with `-p`, Rach2's kernel profile and big-lock counts of each interval are DIR/profile.N. The header of the script has the rest.
+
 | In OUT | For | What it shows |
 |---|---|---|
 | `c/` | VS Code | a git tree with one commit, built by `make run` |
