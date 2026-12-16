@@ -62,6 +62,16 @@ let
         > $out/share/icons/Rach2/index.theme
   '';
 
+  # Xfce's panel, which takes the keyboard only once the pointer is on it, so
+  # that the dock, showing again when a window opens over a maximized one,
+  # leaves the keys to that window; panel-keyboard.patch says why. It takes
+  # the place of NixOS's panel, whose library the plugins load in it, and its
+  # name makes it one of the project's own packages, which the cache serves.
+  xfcePanel = pkgs.xfce4-panel.overrideAttrs (old: {
+    pname = "rach2-xfce4-panel";
+    patches = (old.patches or [ ]) ++ [ ./panel-keyboard.patch ];
+  });
+
   # The GNU root's panel less its Wi-Fi button, whose window this system
   # does not have.
   panel = pkgs.runCommand "rach2-xfce-panel.xml" { } ''
@@ -143,6 +153,7 @@ in
           enableXfwm = false;
           enableScreensaver = false;
         };
+        environment.xfce.excludePackages = [ pkgs.xfce4-panel ];
         programs.labwc.enable = true;
         programs.xwayland.enable = true;
         programs.firefox.enable = true;
@@ -173,6 +184,7 @@ in
           pkgs.xfce4-whiskermenu-plugin
           theme
           wallpapers
+          xfcePanel
         ];
         security.pam.services.swaylock = { };
 
