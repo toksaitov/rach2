@@ -2,12 +2,14 @@
  * mountapimusl: check the system calls that make a mount in steps: fsopen,
  * fsconfig, fsmount, fspick, open_tree, move_mount and mount_setattr.
  *
- * The program works in a mount namespace of its own, made private, on a
- * tmpfs at /tmp/mountapi. The first checks take the steps systemd takes for
- * a service's credentials: a tmpfs is made and written through its
- * descriptor before it has a place, made read-only, and moved into place.
- * The others copy and move trees, change mounts, and ask for what must be
- * refused, with the errors of Linux 6.12's fs/fsopen.c and fs/namespace.c.
+ * The program works in a mount namespace of its own, made private, on a tmpfs
+ * at /tmp/mountapi, under a tmpfs of the namespace's own at /tmp, so that it
+ * makes and removes nothing on the machine's file systems. The first checks
+ * take the steps systemd takes for a service's credentials: a tmpfs is made and
+ * written through its descriptor before it has a place, made read-only, and
+ * moved into place. The others copy and move trees, change mounts, and ask for
+ * what must be refused, with the errors of Linux 6.12's fs/fsopen.c and
+ * fs/namespace.c.
  *
  * It must run as root. It prints `MOUNTAPIMUSL OK` and exits 0 on success,
  * and prints `MOUNTAPIMUSL FAIL (detail)` and exits 1 otherwise; the
@@ -695,18 +697,14 @@ int main(void)
     for (i = 0; i < sizeof(assertion_id) / sizeof(assertion_id[0]); i++) {
         report_plan(assertion_id[i]);
     }
-    if (mkdir(TOP, 0755) != 0 && errno != EEXIST) {
-        return fail("the directory");
-    }
     if (unshare(CLONE_NEWNS) != 0 || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0 ||
-        tmpfs_at(TOP) != 0) {
+        mount("none", "/tmp", "tmpfs", 0, NULL) != 0 || tmpfs_at(TOP) != 0) {
         rc = fail("a namespace of its own");
     } else {
         rc = contexts() || trees() || attributes() || procs() || links() || refusals();
         chdir("/");
         umount2(TOP, MNT_DETACH);
     }
-    rmdir(TOP);
     if (rc) {
         return 1;
     }

@@ -3,13 +3,15 @@
  * they name, that they tell a poll of every change, and that they and
  * /proc/PID/environ give long text whole.
  *
- * The program works in a mount namespace of its own, made private, on a
- * tmpfs at /tmp/mountinfo. Children with a namespace or a root of their own
- * wait at a pipe while the program reads their tables. A poll of an open
- * table answers POLLERR and POLLPRI once after each change of its
- * namespace's mounts, as Linux's `mounts_poll` does (fs/proc_namespace.c),
- * to poll and to epoll, among them a set that takes the edges and that
- * another watches, as systemd watches the set of libmount's monitor.
+ * The program works in a mount namespace of its own, made private, on a tmpfs
+ * at /tmp/mountinfo, under a tmpfs of the namespace's own at /tmp, so that it
+ * makes and removes nothing on the machine's file systems. Children with a
+ * namespace or a root of their own wait at a pipe while the program reads their
+ * tables. A poll of an open table answers POLLERR and POLLPRI once after each
+ * change of its namespace's mounts, as Linux's `mounts_poll` does
+ * (fs/proc_namespace.c), to poll and to epoll, among them a set that takes the
+ * edges and that another watches, as systemd watches the set of libmount's
+ * monitor.
  *
  * It must run as root. It prints `MOUNTINFOMUSL OK` and exits 0 on success,
  * and prints `MOUNTINFOMUSL FAIL (detail)` and exits 1 otherwise; the
@@ -600,11 +602,8 @@ int main(int argc, char **argv)
     for (i = 0; i < sizeof(assertion_id) / sizeof(assertion_id[0]); i++) {
         report_plan(assertion_id[i]);
     }
-    if (mkdir(TOP, 0755) != 0 && errno != EEXIST) {
-        return fail("the directory");
-    }
     if (unshare(CLONE_NEWNS) != 0 || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0 ||
-        tmpfs(TOP) != 0) {
+        tmpfs("/tmp") != 0 || mkdir(TOP, 0755) != 0 || tmpfs(TOP) != 0) {
         rc = fail("a namespace of its own");
     } else {
         for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
@@ -614,7 +613,6 @@ int main(int argc, char **argv)
             tables() || notices() || epoll_notices() || fields() || process_files("/proc/self/exe");
         umount2(TOP, MNT_DETACH);
     }
-    rmdir(TOP);
     if (rc) {
         return 1;
     }

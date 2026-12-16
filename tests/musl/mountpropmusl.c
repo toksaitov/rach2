@@ -2,11 +2,12 @@
  * mountpropmusl: check how mounts are passed on between mounts that show one
  * place, how they move, and what an unmount takes with it.
  *
- * The program works in a mount namespace of its own, made private, on a
- * tmpfs at /tmp/mountprop, so that nothing it mounts is seen outside. It
- * reads the result in /proc/self/mountinfo and by the files themselves: a
- * file made in a mounted tmpfs is at the other mounts' paths too, or not.
- * The checks, named in `assertion_id`, follow Linux's
+ * The program works in a mount namespace of its own, made private, on a tmpfs
+ * at /tmp/mountprop, so that nothing it mounts is seen outside; /tmp is a
+ * tmpfs of the namespace's own, by which it makes and removes nothing on the
+ * machine's file systems. It reads the result in /proc/self/mountinfo and by
+ * the files themselves: a file made in a mounted tmpfs is at the other mounts'
+ * paths too, or not. The checks, named in `assertion_id`, follow Linux's
  * Documentation/filesystems/sharedsubtree.rst and the order of the errors in
  * fs/namespace.c.
  *
@@ -621,17 +622,14 @@ int main(void)
     for (i = 0; i < sizeof(assertion_id) / sizeof(assertion_id[0]); i++) {
         report_plan(assertion_id[i]);
     }
-    if (mkdir(TOP, 0755) != 0 && errno != EEXIST) {
-        return fail("the directory");
-    }
-    if (unshare(CLONE_NEWNS) != 0 || change("/", MS_REC | MS_PRIVATE) != 0) {
+    if (unshare(CLONE_NEWNS) != 0 || change("/", MS_REC | MS_PRIVATE) != 0 || tmpfs("/tmp") != 0 ||
+        mkdir(TOP, 0755) != 0) {
         rc = fail("a namespace of its own");
     } else {
         rc = groups() || binds() || unmounts() || moves() || children() || refusals();
         chdir("/");
         umount2(TOP, MNT_DETACH);
     }
-    rmdir(TOP);
     if (rc) {
         return 1;
     }
