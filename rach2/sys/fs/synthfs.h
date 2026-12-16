@@ -334,7 +334,7 @@ struct synth_owner {
     /* A descriptor's link's type and mode, which the last lookup set from
      * the descriptor's access (`procfs_fd_link_mode`); 0 for another node. */
     uint32_t mode;
-    uint64_t ino;             /* a held descriptor link's inode number */
+    uint32_t ino;             /* a held descriptor link's inode number */
     uint64_t serial;          /* lifetime of the kernel PID in node[2] */
     uint64_t detached;        /* 0 for the live inode, else its invalidation serial */
     struct synth_owner *next; /* the next kept owner */

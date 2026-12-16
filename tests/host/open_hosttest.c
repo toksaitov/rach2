@@ -2923,7 +2923,7 @@ int procfs_hides(const struct synth_view *v, int pid, uint32_t least, int use_re
 }
 
 /** No model descriptor has a proc link inode. */
-uint64_t procfs_fd_link_ino(const struct vpath *vp, int id)
+uint32_t procfs_fd_link_ino(const struct vpath *vp, int id)
 {
     (void)vp;
     (void)id;
@@ -2963,7 +2963,7 @@ int procfs_readlink_fd(int pid, int fd, char *buf, int cap)
 }
 
 /** The replacement task has an inode of its own. */
-uint64_t procfs_ino_node(const struct vpath *vp, int id)
+uint32_t procfs_ino_node(const struct vpath *vp, int id)
 {
     (void)vp;
     if (reused_pid && id == reused_pid)
@@ -3095,7 +3095,7 @@ int procfs_fd_writable(struct fd_entry *e)
 }
 
 /** No descriptor has an inode number of /proc. */
-uint64_t procfs_fd_ino(struct fd_entry *e)
+uint32_t procfs_fd_ino(struct fd_entry *e)
 {
     (void)e;
     return 0;
