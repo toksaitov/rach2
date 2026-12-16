@@ -1,4 +1,4 @@
-.Dd November 19, 2026
+.Dd December 16, 2026
 .Dt E2FSCK 8
 .Os
 .Sh NAME
@@ -232,6 +232,12 @@ intervention.
 Ask no questions.
 If further action is needed, describe the problem and include 4 in the
 exit status.
+With Rach2's
+.Pa /etc/e2fsck.conf ,
+this also reconnects to
+.Pa /lost+found
+an unconnected directory and an unattached inode, which a power cut leaves
+on a volume without a journal.
 .It Fl r
 Do nothing; retained for compatibility.
 .It Fl t
@@ -261,7 +267,10 @@ The recovery image's checker.
 .It Pa /proc/mounts
 The mount table.
 .It Pa /etc/e2fsck.conf
-Configuration file; absent from the recovery image.
+Configuration file.
+The recovery image and the GNU root have one that lets
+.Fl p
+reconnect what a power cut left without a name.
 .El
 .Sh EXIT STATUS
 The exit status is the sum of the applicable values:

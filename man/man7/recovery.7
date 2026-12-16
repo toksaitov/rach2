@@ -104,6 +104,15 @@ from 1 to 15,
 whose superblock has the ext2 magic, and reports
 .Dl init: e2fsck: /dev/diskNpM: status S
 Status 0 means clean, 1 repaired, 4 faults left and 8 an error.
+Recovery's
+.Pa /etc/e2fsck.conf ,
+which the GNU root has too, lets
+.Fl p
+reconnect to
+.Pa /lost+found
+a directory or file whose inode a power cut left on the disk without the
+entry that names it, which e2fsck otherwise leaves for a person; the
+reconnected file is named by its inode's number.
 With
 .Ql rach2.fsck= Ns Ar UUID Ns Op , Ns Ar UUID ...
 in its place, init checks only the partitions whose ext2 volume has one of
