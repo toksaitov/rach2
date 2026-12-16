@@ -29,7 +29,9 @@
  * sum reaches a socket, and one with a wrong checksum and no NEEDS_CSUM
  * does not. `vnet-gso`: a TCP connection made through the TUN takes 3000
  * bytes written as one TCPV4 GSO packet of segments of 1000, by a writev of
- * the header and the packet, as wireguard-go writes them.
+ * the header and the packet, as wireguard-go writes them, and a raw socket
+ * sees them come as three segments of 1000 bytes, each with its own length,
+ * sequence number and checksums, and PSH on the last alone.
  *
  * `rule-add`: Tailscale's IPv4 rules, 5210, 5230 and 5250 for its mark
  * 0x80000 under the mask 0xff0000 and 5270 to table 52, are added with
@@ -46,10 +48,11 @@
  * rule that makes the mark 0x1234 unreachable answers ENETUNREACH for it
  * alone. `rule-notify`: a socket of RTMGRP_IPV4_RULE hears a rule's
  * deletion, as Tailscale's monitor listens. `rule-del`: the rules and
- * routes go, a second deletion is ENOENT, and `ip rule` lists Linux's three
- * again. `rule6`: with the IPv6 rules, unmarked fd7a:115c:a1e0::1 takes the
- * TUN in table 52, and marked takes what the main table gave before the
- * rules, or the unreachable rule when it has nothing.
+ * routes go, so that the route dump shows none in table 52, a second
+ * deletion is ENOENT, and `ip rule` lists Linux's three again. `rule6`: with
+ * the IPv6 rules, unmarked fd7a:115c:a1e0::1 takes the TUN in table 52, and
+ * marked takes what the main table gave before the rules, or the
+ * unreachable rule when it has nothing; then the route goes the same way.
  *
  * The rule parts take the main table's default route, which QEMU's user
  * network gives, as the physical route. A part that an earlier failure
@@ -324,7 +327,7 @@ static unsigned msg_u32(const struct nlmsghdr *h, unsigned fixed, int type, unsi
 static int dump(int type, int family, void (*each)(const struct nlmsghdr *, void *), void *arg)
 {
     static unsigned buf[8192];
-    unsigned char fam[12] = {0};
+    unsigned char fam[16] = {0}; /* an ifinfomsg, or 12 bytes of it */
     struct req r;
     int count = 0;
 
@@ -719,8 +722,12 @@ static void many(void)
             close(fds[i]);
         }
     }
-    if (if_nametoindex("vpnmany00") != 0 || if_nametoindex("vpnmany19") != 0) {
-        miss("the TUNs were not removed at their close");
+    for (i = 0, ok = 1; i < N; i++) {
+        snprintf(name, sizeof(name), "vpnmany%02d", i);
+        ok &= if_nametoindex(name) == 0;
+    }
+    if (!ok) {
+        miss("the TUNs were not all removed at their close");
     }
 }
 
@@ -992,13 +999,38 @@ static int gso_received(int c, const unsigned char *want, int n)
     return at == n && memcmp(got, want, (size_t)n) == 0;
 }
 
+/** Read from the raw TCP socket `raw` the segments the GSO write of the 3000
+ * bytes of `data` from sequence number 1001 was cut into: NULL when they are
+ * three of 1000 bytes, whole and in order, or what was wrong. */
+static const char *gso_segments(int raw, const unsigned char *data)
+{
+    unsigned char seg[2048];
+    int i;
+
+    for (i = 0; i < 3; i++) {
+        if (recv(raw, seg, sizeof(seg), MSG_DONTWAIT) != 1040 || seg[0] != 0x45 ||
+            (seg[2] << 8 | seg[3]) != 1040 || ones(seg, 20, 0) != 0xffffu) {
+            return "a segment was not 1000 bytes behind a good IPv4 header";
+        }
+        if (get32be(seg + 24) != 1001u + (unsigned)i * 1000u ||
+            memcmp(seg + 40, data + i * 1000, 1000) != 0 || (seg[33] & 0x08) != (i == 2 ? 8 : 0)) {
+            return "a segment had another's sequence number, bytes or PSH";
+        }
+        if (ones(seg + 20, 1020, ones(seg + 12, 8, IPPROTO_TCP + 1020u)) != 0xffffu) {
+            return "a segment's TCP checksum was wrong";
+        }
+    }
+    return recv(raw, seg, sizeof(seg), MSG_DONTWAIT) == -1 ? 0 : "there were more than 3 segments";
+}
+
 /** The part `vnet-gso`, once the listener `l` on 100.64.7.1:4002 is made:
  * a handshake through the TUN, then 3000 bytes in one GSO write. */
 static void vnet_gso_on(int l)
 {
     static unsigned char pkt[4096], data[3000], buf[2048];
+    const char *why;
     unsigned server;
-    int n, c, i;
+    int n, c, i, raw;
 
     for (i = 0; i < (int)sizeof(data); i++) {
         data[i] = (unsigned char)(i * 13 + 5);
@@ -1015,11 +1047,17 @@ static void vnet_gso_on(int l)
         miss("the handshake through the TUN did not give a connection");
         return;
     }
+    raw = socket(AF_INET, SOCK_RAW, IPPROTO_TCP);
     n = tcp_build(pkt, 1001, server + 1, 0x18, data, sizeof(data)); /* PSH, ACK */
     if (vnet_write(pkt, n, VNET_F_NEEDS_CSUM, VNET_GSO_TCPV4, 1000, 16) != 10 + n) {
         miss("the GSO write of 3000 bytes was not taken whole");
     } else if (!gso_received(c, data, sizeof(data))) {
         miss("the connection did not receive the 3000 bytes of the GSO write");
+    } else if (raw < 0 || (why = gso_segments(raw, data)) != 0) {
+        miss(raw < 0 ? "no raw socket to see the segments with" : why);
+    }
+    if (raw >= 0) {
+        close(raw);
     }
     close(c);
 }
@@ -1110,12 +1148,13 @@ static void rules_added(void)
     }
 }
 
-/* What `route_seen` found in table 52 of the route dump. */
+/* What `route_seen` found in table 52 of the route dump: its routes, and
+ * whether the probe's IPv4 two are among them. */
 struct table_want {
-    int unicast, thrown;
+    int routes, unicast, thrown;
 };
 
-/** Note the routes of table 52 that the probe added. */
+/** Note the routes of table 52, and which of them the probe added. */
 static void route_seen(const struct nlmsghdr *h, void *arg)
 {
     struct table_want *w = (struct table_want *)arg;
@@ -1125,14 +1164,23 @@ static void route_seen(const struct nlmsghdr *h, void *arg)
     if (rt.table != TABLE_TS) {
         return;
     }
+    w->routes++;
     w->unicast |= rt.type == RTN_UNICAST && rt.dst_len == 24 && rt.oif == tun_index;
     w->thrown |= rt.type == RTN_THROW && rt.dst_len == 25 && rt.oif == 0;
+}
+
+/** The routes the dump of `family` shows in table 52, or -1. */
+static int table_routes(int family)
+{
+    struct table_want w = {0, 0, 0};
+
+    return dump(RTM_GETROUTE, family, route_seen, &w) < 0 ? -1 : w.routes;
 }
 
 /** The parts `table-route` to `lookup-unreachable`. */
 static void lookups(void)
 {
-    struct table_want w = {0, 0};
+    struct table_want w = {0, 0, 0};
 
     begin("table-route");
     if (route4_req(RTM_NEWROUTE, "192.0.2.0", 24, tun_index, RTN_UNICAST) != 0 ||
@@ -1208,6 +1256,9 @@ static void rules_deleted(void)
         route4_req(RTM_DELROUTE, "192.0.2.128", 25, 0, RTN_THROW)) {
         miss("the rules and routes were not deleted");
     }
+    if (table_routes(AF_INET) != 0) {
+        miss("the route dump still showed a route of table 52");
+    }
     if (rule_req(RTM_DELRULE, 0, AF_INET, &ts_default) != -ENOENT) {
         miss("a second deletion of the rule 5230 was not ENOENT");
     }
@@ -1238,6 +1289,9 @@ static void rules6(void)
         miss("the IPv6 rules and the route of table 52 were not added");
         return;
     }
+    if (table_routes(AF_INET6) != 1) {
+        miss("the route dump did not show the one IPv6 route of table 52");
+    }
     if (route_get(AF_INET6, dst, 0, &after) != 0 || after.oif != tun_index ||
         after.table != TABLE_TS) {
         miss("unmarked fd7a:115c:a1e0::1 did not take the TUN in table 52");
@@ -1248,6 +1302,9 @@ static void rules6(void)
     }
     if (ts_rules(RTM_DELRULE, AF_INET6) != 0 || route_req(RTM_DELROUTE, AF_INET6, &ts) != 0) {
         miss("the IPv6 rules and the route of table 52 were not deleted");
+    }
+    if (table_routes(AF_INET6) != 0) {
+        miss("the route dump still showed an IPv6 route of table 52");
     }
     all.n = 0;
     if (dump(RTM_GETRULE, AF_INET6, rule_seen, &all) != 2) {

@@ -6091,7 +6091,7 @@
         {"assertion_id": "vnet-offload", "checks": "TUNSETOFFLOAD takes TUN_F_CSUM, TUN_F_TSO4 and TUN_F_TSO6 and refuses TUN_F_USO4 and TUN_F_USO6 with EINVAL.", "source": "program"},
         {"assertion_id": "vnet-read", "checks": "A UDP datagram routed to the TUN's peer is read behind a virtio header of zeros.", "source": "program"},
         {"assertion_id": "vnet-csum", "checks": "A UDP datagram written with NEEDS_CSUM and its pseudo-header's sum reaches its socket, and one written with a wrong checksum and no NEEDS_CSUM does not.", "source": "program"},
-        {"assertion_id": "vnet-gso", "checks": "A TCP connection made through the TUN receives 3000 bytes written as one TCPV4 GSO packet of segments of 1000, by a writev of the header and the packet.", "source": "program"},
+        {"assertion_id": "vnet-gso", "checks": "A TCP connection made through the TUN receives 3000 bytes written as one TCPV4 GSO packet of segments of 1000, by a writev of the header and the packet, and a raw socket sees three segments of 1000 bytes with their own lengths, sequence numbers and IPv4 and TCP checksums, PSH on the last alone.", "source": "program"},
         {"assertion_id": "rule-add", "checks": "Tailscale's IPv4 rules 5210, 5230 and 5250 for the mark 0x80000 under the mask 0xff0000, and 5270 to table 52, are added with NLM_F_EXCL.", "source": "program"},
         {"assertion_id": "rule-excl", "checks": "The rule 5270 added again with NLM_F_EXCL is EEXIST.", "source": "program"},
         {"assertion_id": "rule-dump", "checks": "ip rule lists the four rules between Linux's three, with their marks, masks, tables and actions.", "source": "program"},
@@ -6101,8 +6101,8 @@
         {"assertion_id": "lookup-throw", "checks": "192.0.2.200 falls through table 52's throw route to the main table.", "source": "program"},
         {"assertion_id": "lookup-unreachable", "checks": "A rule that makes the mark 0x1234 unreachable answers ENETUNREACH for that mark and not for 0x1235, and is deleted.", "source": "program"},
         {"assertion_id": "rule-notify", "checks": "A socket of RTMGRP_IPV4_RULE hears RTM_DELRULE when the rule 5230 is deleted.", "source": "program"},
-        {"assertion_id": "rule-del", "checks": "The rules and the routes of table 52 are deleted, a second deletion of 5230 is ENOENT, and ip rule lists Linux's three rules again.", "source": "program"},
-        {"assertion_id": "rule6", "checks": "With Tailscale's IPv6 rules and a route of table 52, unmarked fd7a:115c:a1e0::1 takes the TUN, and marked takes what the main table gave before the rules, or ENETUNREACH from the unreachable rule; the rules and route are then deleted.", "source": "program"}
+        {"assertion_id": "rule-del", "checks": "The rules and the routes of table 52 are deleted, the route dump shows none there, a second deletion of 5230 is ENOENT, and ip rule lists Linux's three rules again.", "source": "program"},
+        {"assertion_id": "rule6", "checks": "With Tailscale's IPv6 rules and a route of table 52, unmarked fd7a:115c:a1e0::1 takes the TUN, and marked takes what the main table gave before the rules, or ENETUNREACH from the unreachable rule; the rules and route are then deleted, and the route dump, which showed the route, shows none in table 52.", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},
