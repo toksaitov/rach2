@@ -288,6 +288,14 @@ class Reader:
             size |= high << 32
         return mode, size, links, ptrs, blocks, acl
 
+    def generation(self, ino):
+        """The generation of inode `ino`, which each new inode of that number
+        draws afresh."""
+        v = self.vol
+        g, k = divmod(ino - 1, v.ipg)
+        return struct.unpack_from("<I", self.img,
+                                  v.groups[g][2] * v.bsize + k * v.isize + 100)[0]
+
     def block(self, b):
         """The bytes of block `b`, zeros for a hole."""
         bs = self.vol.bsize
@@ -529,7 +537,19 @@ def freed_only(text):
     return re.fullmatch(r"(\s*-(\d+|\(\d+--\d+\)))+\s*", text) is not None
 
 
-def judge_fsck(output, moved=frozenset()):
+def moved_dir(p, moved):
+    """Whether `p`, e2fsck's path of a directory, in which it writes ??? for
+    each name it could not find, is one of the paths in `moved`."""
+    if p in moved:
+        return True
+    if "???" not in p:
+        return False
+    pattern = re.compile("/".join("[^/]+" if part == "???" else re.escape(part)
+                                  for part in p.split("/")))
+    return any(pattern.fullmatch(m) for m in moved)
+
+
+def judge_fsck(output, moved=frozenset(), lost=None):
     """The lines of e2fsck -fn's `output` that a stop may not leave. A
     directory no name reaches, which pass 3 calls unconnected, is an rmdir
     whose free the stop kept from the disk, which the kernel's check gives a
@@ -543,8 +563,12 @@ def judge_fsck(output, moved=frozenset()):
     the cut, by any of the paths in `moved`, may have both names and a `..`
     naming the parent it left, as ext2.Readme.md lets a stop leave: e2fsck
     then counts the second name of the directory, and the `..` as a name of
-    the parent it left, whose count the rename may have lowered. An attribute block's count may be above the
-    inodes that name it, never below."""
+    the parent it left, whose count the rename may have lowered. e2fsck may
+    write ??? in such a path for a new directory whose name the medium lacks,
+    so such a directory must also be reached from the root by one of its
+    names, unless no flush before the stop had named it; `lost(n)` says
+    whether directory n lost every name a flush gave it. An attribute
+    block's count may be above the inodes that name it, never below."""
     bad = []
     unconnected = {int(n) for n in
                    re.findall(r"^Unconnected directory inode (\d+) \(", output, re.M)}
@@ -553,13 +577,17 @@ def judge_fsck(output, moved=frozenset()):
                                 r"<The NULL inode> \(0\)\.", output, re.M):
         if int(n) in unconnected:
             orphans[int(parent)] = orphans.get(int(parent), 0) + 1
+
+    def allowed(p, n):
+        return moved_dir(p, moved) and not (lost and lost(int(n)))
+
     for p, n, parent in re.findall(r"^'\.\.' in (.*) \((\d+)\) is .* \((\d+)\), should be "
                                    r".* \(\d+\)\.", output, re.M):
-        if p in moved and int(parent) != 0:
+        if allowed(p, n) and int(parent) != 0:
             orphans[int(parent)] = orphans.get(int(parent), 0) + 1
     for name, p, n in re.findall(r"^Entry '(.*)' in .* \(\d+\) is a link to directory (.*) "
                                  r"\((\d+)\)\.", output, re.M):
-        if p in moved and OPS_NAME.fullmatch(name):
+        if allowed(p, n) and OPS_NAME.fullmatch(name):
             orphans[int(n)] = orphans.get(int(n), 0) + 1
     for line in output.splitlines():
         line = line.rstrip()
@@ -590,13 +618,13 @@ def judge_fsck(output, moved=frozenset()):
                          r"<The NULL inode> \(0\)\.(\s*Fix\? no)?", line)
         if m and int(m.group(1)) in unconnected:
             continue
-        m = re.fullmatch(r"'\.\.' in (.*) \(\d+\) is .* \((\d+)\), should be .* \(\d+\)\."
+        m = re.fullmatch(r"'\.\.' in (.*) \((\d+)\) is .* \((\d+)\), should be .* \(\d+\)\."
                          r"(\s*Fix\? no)?", line)
-        if m and m.group(1) in moved and int(m.group(2)) != 0:
+        if m and allowed(m.group(1), m.group(2)) and int(m.group(3)) != 0:
             continue
-        m = re.fullmatch(r"Entry '(.*)' in .* \(\d+\) is a link to directory (.*) \(\d+\)\."
+        m = re.fullmatch(r"Entry '(.*)' in .* \(\d+\) is a link to directory (.*) \((\d+)\)\."
                          r"(\s*Clear\? no)?", line)
-        if m and m.group(2) in moved and OPS_NAME.fullmatch(m.group(1)):
+        if m and allowed(m.group(2), m.group(3)) and OPS_NAME.fullmatch(m.group(1)):
             continue
         m = re.fullmatch(r"Extended attribute block (\d+) has reference count (\d+), "
                          r"should be (\d+)\.  Fix\? no", line)
@@ -620,6 +648,7 @@ class Run:
             self.notes = [tuple(line.split()) for line in f]
         self.synced = self.windows()
         self.dirmoves = self.dir_moves()
+        self.named = self.named_dirs()
 
     def windows(self):
         """Each synced file's kind, paths, size and digest, and the cuts C,
@@ -663,6 +692,39 @@ class Run:
                 names |= {new + n[len(old):] for n in names if n.startswith(old + "/")}
                 out.append((prefix(self.entries, int(at)), frozenset(names)))
         return out
+
+    def named_dirs(self):
+        """The directories that a walk from the root reached at a flush, as
+        a map from inode and generation to the entry of the first such flush,
+        -1 for those on the volume before the log: from that flush on, a stop
+        may not take every name from the directory."""
+        with open(os.path.join(self.work, "base.img"), "rb") as f:
+            img = bytearray(f.read())
+        first = {}
+
+        def walk(at):
+            try:
+                reader = Reader(img, Volume(img))
+                todo, seen = [2], {2}
+                while todo:
+                    for _, child in reader.entries(todo.pop()):
+                        node = reader.inode(child)
+                        if child in seen or node is None or node[0] & 0xF000 != 0x4000 \
+                                or node[2] == 0:
+                            continue
+                        seen.add(child)
+                        todo.append(child)
+                        first.setdefault((child, reader.generation(child)), at)
+            except (ValueError, struct.error, IndexError):
+                pass
+
+        walk(-1)
+        for k, e in enumerate(self.entries):
+            if e.flush:
+                walk(k)
+            else:
+                img[e.disk:e.disk + e.length] = self.log[e.data:e.data + e.length]
+        return first
 
     def moved_at(self, cut):
         """The paths of the directories whose rename began before cut `cut`."""
@@ -745,7 +807,8 @@ class Image:
         undo = [(k, self.write(k)) for k in kept]
         try:
             faults, synced = judge_image(self.path, self.map, self.run.synced,
-                                         self.run.moved_at(cut), cut)
+                                         self.run.moved_at(cut), cut, self.run.named,
+                                         self.at)
             self.synced += synced
             return faults
         finally:
@@ -758,26 +821,43 @@ class Image:
         os.unlink(self.path)
 
 
-def judge_image(path, img, synced, moved, cut):
+def judge_image(path, img, synced, moved, cut, named=None, flush=-1):
     """The faults of the volume at `path`, `img` its bytes, at cut `cut`,
     `moved` the paths of the directories whose rename began before it:
     e2fsck's lines a stop may not leave, the files that hold other bytes, and
     the synced files not there with their bytes; and how many synced files
-    the cut had to keep."""
+    the cut had to keep. `named` maps the directories a flush named, by
+    inode and generation, to the first such flush, and the image holds every
+    write before entry `flush`."""
     env = dict(os.environ, LC_ALL="C", E2FSCK_CONFIG="/dev/null")
     p = subprocess.run(["e2fsck", "-fn", path], stdin=subprocess.DEVNULL,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, check=False)
     output = p.stdout.decode("latin-1")
-    faults = ["e2fsck: " + line for line in judge_fsck(output, moved)]
-    if p.returncode not in (0, 4):
-        faults.append("e2fsck -fn exits %d" % p.returncode)
+    reader = None
     try:
         reader = Reader(img, Volume(img), moved)
         found = reader.walk()
-        faults += reader.faults
+        read = reader.faults
     except (ValueError, struct.error, IndexError) as why:
-        faults.append("the volume cannot be read: %s" % why)
+        read = ["the volume cannot be read: %s" % why]
         found = {}
+
+    def lost(n):
+        # Whether directory `n`, which no walk from the root reached, had a
+        # name on the medium at a flush before the image's.
+        if reader is not None and n in reader.seen:
+            return False
+        if reader is None or named is None:
+            return True
+        try:
+            return named.get((n, reader.generation(n)), flush + 1) <= flush
+        except (struct.error, IndexError):
+            return True
+
+    faults = ["e2fsck: " + line for line in judge_fsck(output, moved, lost)]
+    if p.returncode not in (0, 4):
+        faults.append("e2fsck -fn exits %d" % p.returncode)
+    faults += read
     kept = 0
     for kind, names, size, crc, need, until in synced:
         if need <= cut <= until:
