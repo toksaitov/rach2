@@ -58,6 +58,7 @@ struct graphics {
     void *planar;           /* BITMAP_PLANAR_CONTEXT */
     struct rdp_encoder *hw; /* a GPU's encoder from rdp_encoders, or NULL */
     int hw_failed;          /* no GPU encoder serves this size */
+    const char *encoder_sent; /* the last encoder reported in the log */
     int keyframe;           /* the next H.264 picture must be an IDR */
 
     /* Flow control. Frame ids go up by one a frame. */

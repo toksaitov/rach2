@@ -184,6 +184,8 @@ and its connections log to standard error, one line an event:
 .It rdpd: connection Ar pid : No denied Ar user No from Ar address : Ar reason
 .It rdpd: session Ar pid : No started for Ar user
 .It rdp-connection: Ar pid user : No graphics pipeline Ar version , Ar codec
+.It rdp-connection: Ar pid user : No frames coded by Ar encoder
+The encoder that supplied a frame to the graphics pipeline.
 .It rdp-connection: Ar pid user : No frames: Ar figures
 The frames sent and given back unsent, the bytes, the smoothed round trip,
 the most frames in flight and the H.264 rate, every minute and at the end.
