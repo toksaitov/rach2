@@ -70,7 +70,9 @@ struct nft_set_query {
     uint8_t family;
 };
 
-/** Queue the definitions or elements of the sets matching this query.
+/** Queue the definitions or elements of the sets matching this query. One
+ * that is not a dump names a table and a set, and for elements their keys,
+ * of which a missing one is -ENOENT.
  * Return a negative errno, or the number of sets for which replies were
  * queued. The caller sends the multipart terminator. */
 int nft_set_dump(struct socket *sock, uint32_t port, struct nft_set *list,
