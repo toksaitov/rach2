@@ -24,6 +24,7 @@ let
       ]
     }:$PATH' $out/bin/rach2-language
     cp ${./rach2-language.desktop} $out/share/applications/rach2-language.desktop
+    install -Dm644 ${../../man/man1/rach2-language.1} $out/share/man/man1/rach2-language.1
   '';
 
   # Mozilla's Russian language pack for this Firefox; Mozilla makes none in
