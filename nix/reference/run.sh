@@ -43,6 +43,7 @@ set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
 state=${RACH2_REFERENCE:-$here/../../build/reference}
+patience=${RACH2_REFERENCE_PATIENCE:-60}
 
 # fail TEXT: say why the command ends, and end it.
 fail()
@@ -139,11 +140,14 @@ running()
 
 # guest COMMAND...: run COMMAND in the guest as root, or a login shell. It
 # reads standard input, so a caller whose command wants none gives /dev/null.
+# A host may stop all its guests for some ten seconds, as WSL does, so it
+# gives up only after RACH2_REFERENCE_PATIENCE seconds, 60 by default, with
+# no answer; `start`, which asks until there is one, gives up after 5.
 guest()
 {
     ssh -F /dev/null -i "$state/key" -p "$(cat "$state/port")" \
         -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-        -o LogLevel=ERROR -o ConnectTimeout=5 root@127.0.0.1 "$@"
+        -o LogLevel=ERROR -o ConnectTimeout="$patience" root@127.0.0.1 "$@"
 }
 
 start()
@@ -179,7 +183,7 @@ start()
 
     # A boot that has stopped shows in the serial log, so the wait ends with
     # QEMU or with the guest's answer.
-    until guest true < /dev/null 2> /dev/null; do
+    until (patience=5 && guest true) < /dev/null 2> /dev/null; do
         kill -0 "$vm" 2> /dev/null || {
             cat "$state/qemu.log" >&2
             fail "QEMU ended; see $state/serial.log"
