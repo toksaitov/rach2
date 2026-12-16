@@ -718,6 +718,9 @@ The third-party code of the repository, each with the version the build pins, it
 | e2fsprogs | 1.47.4 | GPL 2; its libraries LGPL 2, BSD-style and MIT-style | [vendor/e2fsprogs/Readme.md](../vendor/e2fsprogs/Readme.md) |
 | GRUB | 2.12-1ubuntu7.3 | GPL 3 or later | [vendor/grub/Readme.md](../vendor/grub/Readme.md) |
 | Tailscale | 1.106.5 | BSD 3-clause; its Go modules each their own | [vendor/tailscale/Readme.md](../vendor/tailscale/Readme.md) |
+| runc | 1.6.0 | Apache 2.0; linked with libseccomp, LGPL 2.1, and libpathrs, MPL 2.0 or LGPL 3.0 | [vendor/runc/Readme.md](../vendor/runc/Readme.md) |
+| FreeRDP | 3.34.2 | Apache 2.0 | [vendor/freerdp/Readme.md](../vendor/freerdp/Readme.md) |
+| OpenH264 | 2.7.0 | BSD 2-clause | [vendor/freerdp/Readme.md](../vendor/freerdp/Readme.md) |
 | libtsm | 4.8.0 | MIT, with a key encoder from foot under its MIT notice | [vendor/libtsm/Readme.md](../vendor/libtsm/Readme.md) |
 | wcwidth | libtsm 4.8.0's copy | MIT, with parts under Markus Kuhn's permissive notice | [vendor/libtsm/Readme.md](../vendor/libtsm/Readme.md) |
 | xkeyboard-config | Ubuntu 2.41-2ubuntu1.1 | MIT | [vendor/keymaps/Readme.md](../vendor/keymaps/Readme.md) |

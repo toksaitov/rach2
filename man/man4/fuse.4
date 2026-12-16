@@ -150,6 +150,16 @@ move bytes past the pages.
 With
 .Dv FUSE_CACHE_SYMLINKS
 a link's target stays with its pages.
+A daemon that takes
+.Dv FUSE_ATOMIC_O_TRUNC
+gets
+.Dv O_TRUNC
+in
+.Dv FUSE_OPEN
+and cuts the file there, and the pages go with it; any other gets a
+.Dv FUSE_SETATTR
+after its
+.Dv FUSE_OPEN .
 .Pp
 Reads go in requests of up to the
 .Va max_pages
