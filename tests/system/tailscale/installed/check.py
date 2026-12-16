@@ -32,7 +32,7 @@ class Machine(generations.Machine):
         for guest, host in ((443, control), (8443, relay)):
             net += f",guestfwd=tcp:10.0.2.100:{guest}-cmd:{TAILNET} pipe {host}"
         boot = ["-kernel", str(Path(generations.BUILD) / "rach2/kernel"), "-append",
-                "root=/dev/disk0p1 rach2.desktop=console"] if self.gnu else []
+                "rach2.root=ext2 rach2.desktop=console"] if self.gnu else []
         self.qemu = subprocess.Popen([
             "qemu-system-x86_64", "-nodefaults", "-display", "none", "-accel", "tcg",
             "-cpu", "max", "-m", "4G", "-smp", "4", *boot,
@@ -88,11 +88,12 @@ def reject_other_interface(machine):
 
 
 def ready(machine, peer):
-    """Wait for the enrolled node. With no relay, open a direct connection first."""
+    """Wait for the enrolled node or open a connection on the direct-only path."""
     if machine.direct:
         machine.do(f"until ip -color=never route get {peer} | grep -q 'dev tailscale0'; do sleep 1; done")
         machine.do(f"curl -fsS --connect-timeout 20 http://{peer}/ | grep -Fx 'hello from the tailnet'")
-    machine.do("tailscale wait")
+    else:
+        machine.do("tailscale wait")
 
 
 def check(machine, work):
