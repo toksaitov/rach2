@@ -63,7 +63,15 @@ cache has.
 Install Sage, which takes 4.6 GiB, only if the volume holds it:
 .Dl rach2-profile add nixpkgs#sage
 .Sh DIAGNOSTICS
+Progress and diagnostics go to standard error.
 .Bl -diag
+.It space: INSTALLABLE ...: counting
+The requested installables, before Nix evaluates them.
+.It space: N requested store paths: checking references
+The number of store paths Nix named for the installables, before following
+their references.
+.It space: N paths to install: counting space
+The number of paths the store lacks, before reading their file listings.
 .It space: N paths to install, M MiB to download
 What the store lacks of the packages.
 .It space: VOLUME: needs N MiB and a reserve of R, F MiB free; P files, Q free
