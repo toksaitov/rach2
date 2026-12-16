@@ -1352,16 +1352,18 @@ static void name_note(struct ext2_mount *em, struct ext2_node *d, const struct e
 
 /**
  * Whether the removal just made from directory `d`, in the cache block of
- * byte `off` of the volume, of the only name of `gone` may stay in the
+ * byte `off` of the volume, of the entry that names `gone` may stay in the
  * cache: `d`'s notes tell of that name (`name_note`), and the block keeps
  * the count of marks it had when the names went in, so neither a write nor
  * an image of it (`bcache_change`, which gives the block a new count) has
- * taken the name since, and the device has never had it. Nothing on the
- * device then names `gone`, so its count may fall and its inode go
- * without a write first; the block goes with the next write-back, as a
- * create's entry does. The note serves once, and a removal of a name not
- * noted, or of one whose node is NULL, clears them all. NULL for `gone`
- * is no. The caller holds the directory's lock and `gone`'s.
+ * taken the name since, and the device has never had it. The caller passes
+ * the node only when this was its one name before the operation: an unlink's
+ * inode then has no name on the device, so its count may fall and it may go
+ * without a write first, and a rename over a file has written the new name
+ * there already. The block goes with the next write-back, as a create's
+ * entry does. The note serves once, and a removal of a name not noted, or
+ * of one whose node is NULL, clears them all. NULL for `gone` is no. The
+ * caller holds the directory's lock and `gone`'s.
  */
 static int name_unwritten(struct ext2_mount *em, struct ext2_node *d, const struct ext2_node *gone,
                           uint64_t off)
@@ -1376,7 +1378,7 @@ static int name_unwritten(struct ext2_mount *em, struct ext2_node *d, const stru
         return 0;
     }
     d->named_ino[i] = 0;
-    return gone->nlink == 1 && d->named_blk == off >> BCACHE_BLOCK_SHIFT &&
+    return d->named_blk == off >> BCACHE_BLOCK_SHIFT &&
            bcache_dirtied(em->dev, d->named_blk) == dirtied;
 }
 
@@ -1737,9 +1739,9 @@ static int dir_add(struct ext2_mount *em, struct ext2_node *d, const char *name,
 /** Remove the entry `sc` at byte `at` of `d`, whose predecessor in its block
  * is at `prev_at`: the first in its block has its inode cleared, and any
  * other is merged into its predecessor's record, with WRITE_THROUGH, kept
- * in the cache when it is `gone`'s only name and the device never had it
- * (`name_unwritten`). `gone` is the node the entry names, or NULL. 0, or
- * -errno. */
+ * in the cache when `name_unwritten` proves the device never had it.
+ * `gone` is the node if this was its only name before the operation, or
+ * NULL to require the removal on the device. 0, or -errno. */
 static int dir_remove_at(struct ext2_mount *em, struct ext2_node *d, uint32_t at, uint32_t prev_at,
                          const struct ext2_scan *sc, struct ext2_node *gone)
 {
@@ -2418,7 +2420,7 @@ int ext2_unlink(struct vfs_mount *mnt, void *dir, const char *name)
     }
     rc = (n->mode & S_IFMT_) == S_IFDIR_ ? -EISDIR : links_commit(em, n);
     if (rc == 0) {
-        rc = dir_remove_at(em, d, at, prev, &sc, n);
+        rc = dir_remove_at(em, d, at, prev, &sc, n->nlink == 1 ? n : NULL);
     }
     if (rc == 0) {
         ext2_stamp(d, T_MTIME | T_CTIME);
@@ -2966,7 +2968,7 @@ static int rename_file(const struct ext2_rename_names *r, struct ext2_node *n,
     if (rc <= 0) {
         return rc < 0 ? rc : -ENOENT;
     }
-    rc = dir_remove_at(em, od, oat, oprev, &osc, 0);
+    rc = dir_remove_at(em, od, oat, oprev, &osc, victim && od == nd && n->nlink == 2 ? n : NULL);
     if (rc != 0) {
         return rc;
     }
