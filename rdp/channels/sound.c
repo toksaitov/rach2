@@ -83,7 +83,7 @@ int sound_init(struct conn *c)
     }
     snd->num_server_formats = 1;
     snd->src_format = &snd->server_formats[0];
-    snd->latency = 60;
+    snd->latency = RDP_AUDIO_BLOCK_MS;
     snd->Activated = on_snd_activated;
     c->sound.snd = snd;
     return 0;
