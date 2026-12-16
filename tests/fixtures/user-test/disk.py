@@ -22,7 +22,7 @@ build/x86_64/images/installer-test.disk build/x86_64/vendor/e2fsprogs/e2fsck`,
 and what tests/system/generations/check.py needs. The status is 0 when the disk
 is made, 1 when a step failed and 2 for a wrong usage.
 
-    RACH2_DESKTOP_DISK=DIR/installed.disk RACH2_DESKTOP=DIR \\
+    RACH2_DESKTOP_INSTALLED=DIR/installed.disk RACH2_DESKTOP=DIR \\
         sh tests/system/installed-desktop/run.sh start
 
 then starts a machine that writes to an overlay of it.
