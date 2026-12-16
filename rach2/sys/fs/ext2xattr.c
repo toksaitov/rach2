@@ -140,6 +140,8 @@ static const char *xa_prefix(uint32_t index, int acl)
 {
     if (index == EXT2_XATTR_USER)
         return "user.";
+    if (index == EXT2_XATTR_SECURITY)
+        return "security.";
     if (acl && index == EXT2_XATTR_ACL_ACCESS)
         return "system.posix_acl_access";
     if (acl && index == EXT2_XATTR_ACL_DEFAULT)
@@ -262,8 +264,8 @@ int ext2_xattr_edit(const uint8_t *b, uint8_t *out, uint32_t bytes, int index,
     uint32_t len = (uint32_t)k_strlen(name), p;
     int rc, found = 0;
 
-    if ((!len && index == EXT2_XATTR_USER) || len > 255 || index < 1 || index > 255 || flags < 0 ||
-        (flags & ~3))
+    if ((!len && (index == EXT2_XATTR_USER || index == EXT2_XATTR_SECURITY)) || len > 255 ||
+        index < 1 || index > 255 || flags < 0 || (flags & ~3))
         return -EINVAL;
     if (bytes < 1024 || bytes > 4096)
         return -EIO;

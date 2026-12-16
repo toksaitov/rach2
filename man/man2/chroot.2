@@ -129,10 +129,11 @@ the last one included, does not grant search permission.
 is outside the caller's memory.
 .It Bq Er EINVAL
 .Fa path
-names a directory of
-.Pa /dev
-or
+names a directory below the root of
+.Pa /dev ,
 .Pa /proc
+or
+.Pa /sys ,
 other than a
 .Pa fdinfo ,
 whose file systems take the rest of a path in one step, so the resolver

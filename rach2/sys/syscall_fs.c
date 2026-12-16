@@ -24,6 +24,7 @@
 #include "proc/sched.h"
 #include "proc/tgroup.h"
 #include "proc/ns.h"
+#include "proc/filecap.h"
 #include "fs/permission.h"
 #include "proc/elf.h"
 #include "proc/uimage.h"
@@ -3497,9 +3498,10 @@ static uint32_t write_setid_bits(uint32_t mode, uint32_t uid, uint32_t gid)
 }
 
 /**
- * Clear the set-id bits before changing a held file's data or size. The
- * caller holds the file's write and node locks where its type has them.
- * Returns 0, or the error of reading or storing the mode.
+ * Clear the set-id bits and remove the file capabilities before changing a
+ * held file's data or size; CAP_FSETID keeps the former alone. The caller
+ * holds the file's write and node locks where its type has them. Returns 0,
+ * or the error of reading or storing either.
  */
 static int write_kill_setid(struct open_file *ofd)
 {
@@ -3508,8 +3510,9 @@ static int write_kill_setid(struct open_file *ofd)
     uint32_t clear;
     int rc, big;
 
-    if (!current_proc->userns && cap_holds(current_proc, CAP_FSETID)) {
-        return 0;
+    rc = filecap_kill(mnt, ofd->vnode);
+    if (rc != 0 || (!current_proc->userns && cap_holds(current_proc, CAP_FSETID))) {
+        return rc;
     }
     rc = vfs_getattr(mnt, ofd->vnode, &st);
     if (rc != 0) {
@@ -8295,7 +8298,9 @@ static int xattr_prefix(const char *name, const char *prefix)
  * Check access to an attribute under the inode lock, as Linux's
  * xattr_permission and the capability module's cap_inode_setxattr and
  * cap_inode_removexattr do. The security namespace is read by anyone, and
- * changed only by a privileged caller, CAP_SYS_ADMIN's, as is the trusted
+ * changed only by a privileged caller, CAP_SYS_ADMIN's, or for a file's
+ * capabilities CAP_SETFCAP's in the first user namespace, which must give
+ * them in Linux's form (`filecap_check`), as is the trusted
  * namespace, which is read by such a caller alone and is -ENODATA to any
  * other; the system namespace is left to the type. Only regular files and
  * directories take user values, and a sticky directory permits its owner or
@@ -8310,6 +8315,11 @@ static int xattr_access(const struct vfs_ref *ref, const struct vfs_xattr *arg)
 
     if (arg->op == VFS_XATTR_LIST || xattr_prefix(arg->name, "system."))
         return 0;
+    if (write && filecap_named(arg->name)) {
+        if (current_proc->userns || !cap_holds(current_proc, CAP_SETFCAP))
+            return -EPERM;
+        return arg->op == VFS_XATTR_SET ? filecap_check(arg->value, arg->size) : 0;
+    }
     if (xattr_prefix(arg->name, "security."))
         return write && !cred_privileged() ? -EPERM : 0;
     if (xattr_prefix(arg->name, "trusted."))
@@ -10670,12 +10680,13 @@ long sys_fchdir(isr_params_t *params)
  * Whether the node `ref` holds may be a process's root: a directory, which
  * the KRFFS root is whatever its stored mode says, that the caller may
  * search, and a caller with CAP_SYS_CHROOT, checked in Linux's order.
- * A directory of /dev or /proc is EINVAL: those types take the rest
- * of a path in one call, and the resolver could not stop `..` inside it.
- * The exception is a /proc/PID/fdinfo the caller may read, which a
- * browser's sandbox enters to have a root that holds nothing once that
- * process has ended (`sys_chroot`). Returns 0, -ENOTDIR, -EACCES, -EPERM
- * or -EINVAL.
+ * The root of /dev, /proc or /sys may be one, as rtkit-daemon makes /proc
+ * its own, and the walk keeps a `..` there. A directory below it is EINVAL:
+ * those types take the rest of a path in one call, and the resolver could
+ * not stop `..` inside it. The exception is a /proc/PID/fdinfo the caller
+ * may read, which a browser's sandbox enters to have a root that holds
+ * nothing once that process has ended (`sys_chroot`). Returns 0, -ENOTDIR,
+ * -EACCES, -EPERM or -EINVAL.
  */
 static int32_t root_check(const struct vfs_ref *ref)
 {
@@ -10711,7 +10722,10 @@ static int32_t root_check(const struct vfs_ref *ref)
     if (rc == 0 && !cap_holds(current_proc, CAP_SYS_CHROOT)) {
         rc = -EPERM;
     }
-    return rc == 0 && vp && vp->kind != VNODE_PROC_FDINFO_DIR ? -EINVAL : rc;
+    if (rc == 0 && vp && vp->kind != VNODE_PROC_FDINFO_DIR && ref->node != ref->mnt->root) {
+        rc = -EINVAL;
+    }
+    return rc;
 }
 
 /**
@@ -10858,7 +10872,7 @@ long sys_chroot(isr_params_t *params)
     vfs_stamp_get(&st);
     if (rc == 0) {
         rc = root_check(&ref);
-        if (rc == 0 && vfs_synth_vpath(ref.mnt, ref.node)) {
+        if (rc == 0 && vfs_synth_vpath(ref.mnt, ref.node) && ref.node != ref.mnt->root) {
             struct vfs_ref empty;
 
             empty.mnt = vfs_memfd_mount();
@@ -15702,7 +15716,13 @@ static int32_t chown_vfs(const struct vfs_ref *ref, uint32_t uid, uint32_t gid, 
     }
     if (rc == 0) {
         *what = vfs_chown_plan(&vst, uid, gid);
-        rc = *what < 0 ? *what : vfs_setattr(ref->mnt, ref->node, *what, &vst);
+        rc = *what < 0 ? *what : 0;
+        if (rc == 0 && (vst.mode & S_IFMT) != S_IFDIR) {
+            rc = filecap_kill(ref->mnt, ref->node);
+        }
+        if (rc == 0) {
+            rc = vfs_setattr(ref->mnt, ref->node, *what, &vst);
+        }
     }
     vfs_node_unlock(ref);
     return rc;
