@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """disk.py: make the disk of the user test's QEMU half, an installed machine.
 
-Usage: python3 -I tests/fixtures/user-test/disk.py DIR
+Usage: python3 -I tests/fixtures/user-test/disk.py DIR [PATH...]
 
 The disk is DIR/installed.disk, a raw image that boots by its own GRUB. It has
 the menu of a machine whose GNU root offers Xfce, with the recovery system and
@@ -11,7 +11,11 @@ on it, put there by nix/boot/stage.sh. The script starts it once and does what
 nix/Readme.md tells a person to do under "On a machine": from the metal root it
 gives the candidate the root image, boots the new system, waits for its checks
 and commits it. What that start writes is in DIR/console. The disk is made
-anew by each run, in some three minutes.
+anew by each run, in some three minutes. Each PATH, a path of this computer's
+store, is put into the machine's with all it needs, so that prepare.sh has not
+to fetch it there: the system that `nix-build nix/system -A toplevel --arg
+modules '[ ./tests/fixtures/user-test/machine/qemu.nix ]'` builds saves it the
+programs.
 
 It needs `make ARCH=x86_64 nix-system nix-init rach2
 build/x86_64/images/installer-test.disk build/x86_64/vendor/e2fsprogs/e2fsck`,
@@ -92,8 +96,8 @@ def install(work, disk, system):
 
 def main(args):
     """Make the disk in the directory `args` names; returns the status."""
-    if len(args) != 1 or args[0].startswith("-"):
-        print("usage: disk.py DIR", file=sys.stderr)
+    if not args or args[0].startswith("-"):
+        print("usage: disk.py DIR [PATH...]", file=sys.stderr)
         return 2
     top = os.path.abspath(args[0])
     os.makedirs(top, exist_ok=True)
@@ -101,8 +105,9 @@ def main(args):
     work = tempfile.mkdtemp(prefix="disk.", dir=top)
     try:
         system = os.path.realpath(SYSTEM)
-        made = generations.build_disk(work, {"system": system}, "system", base=menu(work),
-                                      root="4G", size=DATA_MIB)
+        more = [os.path.realpath(path) for path in args[1:]]
+        made = generations.build_disk(work, {"system": system, **{path: path for path in more}},
+                                      "system", more, menu(work), "4G", DATA_MIB)
         install(work, made, system)
         os.replace(made, disk)
     except (generations.Failed, OSError) as e:
