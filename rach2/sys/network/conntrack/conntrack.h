@@ -104,9 +104,9 @@ int ct_nat_active(void);
  * failure. Process context with the big lock held. */
 int ct_snapshot(const struct netns *ns, int family, struct ct_row **rows);
 
-/** Remove one connection matching the directional tuple and optional ID.
- * Return 0 or -ENOENT. The caller holds net_lock. */
-int ct_delete(const struct netns *ns, const struct ct_tuple *tuple, uint32_t id);
+/** Remove one connection matching the directional tuple and *id, or of any
+ * ID with a NULL id. Return 0 or -ENOENT. The caller holds net_lock. */
+int ct_delete(const struct netns *ns, const struct ct_tuple *tuple, const uint32_t *id);
 
 /** Remove every connection belonging to the namespace under net_lock. */
 void ct_ns_gone(const struct netns *ns);

@@ -55,7 +55,7 @@ both.
 Each row carries both tuples, status, timeout, mark and identifier.
 A delete names a tuple and may include the identifier to match a
 particular incarnation of that tuple.
-A missing connection gives
+A missing connection, or one with another identifier, gives
 .Er ENOENT .
 .Pp
 The nftables subsystem reports its ruleset generation and lists its

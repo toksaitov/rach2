@@ -698,11 +698,11 @@ int ct_snapshot(const struct netns *ns, int family, struct ct_row **rows)
     return (int)n;
 }
 
-int ct_delete(const struct netns *ns, const struct ct_tuple *tuple, uint32_t id)
+int ct_delete(const struct netns *ns, const struct ct_tuple *tuple, const uint32_t *id)
 {
     struct ct_key *key = ct_find(ns, tuple, tick_count());
 
-    if (!key || (id && id != key->flow->id)) {
+    if (!key || (id && *id != key->flow->id)) {
         return -ENOENT;
     }
     ct_remove(key->flow);
