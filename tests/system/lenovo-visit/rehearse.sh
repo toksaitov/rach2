@@ -163,8 +163,8 @@ remote "cat > '$trial/release.kernel'" < "$base/release.kernel"
 remote "cat > '$trial/menu.before'" < "$base/menu.before"
 # Repeat a fixed check without rebuilding an unchanged disk and generation.
 if [ -n "${RACH2_VISIT_BASE:-}" ]; then
-    git -c tar.umask=0022 archive HEAD tests/system/lenovo-visit |
-        remote "tar -xf - -C '$trial'"
+    git -c tar.umask=0022 archive HEAD tests/system/lenovo-visit \
+        tests/system/installed-desktop/trial.sh | remote "tar -xf - -C '$trial'"
 fi
 remote 'bootctl fallback && bootctl env saved_entry fallback'
 
@@ -229,7 +229,8 @@ for row do
                         remote "bash '$guest' toolchains /run/toolchains" \
                             >> "$out/$row.check" 2>&1 || result=1
                         remote 'tar -cf - -C /run toolchains' > "$out/toolchains.tar"
-                        sh "$driver" login >> "$out/$row.check" 2>&1 || result=1
+                        remote "bash '$guest' desktop /run/desktop-login login" \
+                            < krffs/rach2_test_password >> "$out/$row.check" 2>&1 || result=1
                         for app in idea clion rider unityhub; do
                             case $app in
                                 idea) title='IntelliJ IDEA User Agreement' ;;
@@ -247,7 +248,8 @@ for row do
                     graphics-apps)
                         remote "bash '$guest' java_and_blender /run/graphics-apps" \
                             >> "$out/$row.check" 2>&1 || result=1
-                        sh "$driver" login >> "$out/$row.check" 2>&1 || result=1
+                        remote "bash '$guest' desktop /run/desktop-login login" \
+                            < krffs/rach2_test_password >> "$out/$row.check" 2>&1 || result=1
                         remote "bash '$guest' prism /run/prism" >> "$out/$row.check" 2>&1 || result=1
                         remote "bash '$guest' eevee /run/eevee llvmpipe" \
                             >> "$out/$row.check" 2>&1 || result=1

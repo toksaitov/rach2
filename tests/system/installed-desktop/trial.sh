@@ -3,7 +3,7 @@
 # trial.sh: use the installed system's desktop on a machine of its own and
 # judge it by what the machine counts.
 #
-# Usage: trial.sh PASSWORD
+# Usage: trial.sh PASSWORD [login]
 #
 # It runs on the machine, as root over SSH, on a system that has check.nix and
 # trial.nix beside the desktop, with guest.py beside it, at the login window.
@@ -15,6 +15,7 @@
 # pictures and the programs' output are in /root/trial. It sets no limit of
 # its own. The status is 0 when every step passed, and 1 at the first failure.
 #
+# The login operand drives the greeter and stops when the panel is ready.
 # RACH2_TRIAL_RENDERER is a pattern for the renderer that OpenGL must name, the
 # HD Graphics of the Lenovo by default; with `llvmpipe`, for a rehearsal in
 # QEMU, the GPU's counters and the video engine are left out, which it says.
@@ -100,6 +101,13 @@ healthy()
         systemctl --user --machine=test@ --failed --plain --no-legend)
     [ -z "$failed" ] || fail "failed units: $failed"
 }
+
+if [ "${2:-}" = login ]; then
+    step=login
+    login
+    pass
+    exit 0
+fi
 
 step=quiet
 for light in /sys/class/backlight/*/brightness; do
