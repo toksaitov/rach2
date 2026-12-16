@@ -23,16 +23,11 @@
 struct fuse_uring_cmd_req {
     uint64_t flags;
     uint64_t commit_id;
-    uint16_t qid;
-    uint8_t padding[6];
+    uint16_t qid; /* followed by six reserved bytes on the wire */
 };
 
 struct fuse_uring_header {
-    union {
-        struct fuse_in in;
-        struct fuse_out out;
-        char reserved[FUSE_URING_HEADER];
-    } message;
+    char message[FUSE_URING_HEADER]; /* fuse_in or fuse_out at offset zero */
     char operation[FUSE_URING_HEADER];
     uint64_t flags, commit_id;
     uint32_t size, padding; /* payload bytes */
@@ -147,7 +142,7 @@ static void buffer_copy(const struct fuse_uring_buffer *buf, void *dest, const v
         base = kmap_cpu(pin_phys(buf->pin, page++), &flags);
         if (dest) {
             k_memcpy((char *)dest + copied, base + offset, n);
-        } else {
+        } else if (source) {
             k_memcpy(base + offset, (const char *)source + copied, n);
         }
         kunmap_cpu(base, flags);
@@ -184,7 +179,7 @@ void fuse_uring_dispatch(struct fuse_conn *fc, unsigned int qid)
     }
     body = (const char *)(in + 1);
     k_memset(&header, 0, sizeof(header));
-    header.message.in = *in;
+    k_memcpy(header.message, in, sizeof(*in));
     header.commit_id = in->unique;
     header.size = in->len - (uint32_t)sizeof(*in) - head;
     k_memcpy(header.operation, body, head);
@@ -387,6 +382,7 @@ static int commit_entry(struct fuse_conn *fc, struct uring *ring, unsigned int q
 {
     struct fuse_uring_entry *entry;
     struct fuse_uring_header header;
+    struct fuse_out out;
 
     if (!id) {
         return -EINVAL;
@@ -403,11 +399,12 @@ static int commit_entry(struct fuse_conn *fc, struct uring *ring, unsigned int q
         return -EFAULT;
     }
     buffer_copy(&entry->header, &header, NULL, sizeof(header));
+    k_memcpy(&out, header.message, sizeof(out));
     if (header.size > payload_room(fc)) {
         header.size = 0;
-        header.message.out.error = -EIO;
+        out.error = -EIO;
     }
-    fuse_conn_uring_reply(fc, id, &header.message.out, header.size, reply_copy, &entry->payload);
+    fuse_conn_uring_reply(fc, id, &out, header.size, reply_copy, &entry->payload);
     entry->id = 0;
     entry->tag = tag;
     entry->waiting = 1;
