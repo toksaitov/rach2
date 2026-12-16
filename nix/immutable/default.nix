@@ -65,6 +65,9 @@ in
     (lib.mkIf config.hardware.bluetooth.enable {
       rach2.root.keep.directories = [ "/var/lib/bluetooth" ];
     })
+    (lib.mkIf config.rach2.rdp.enable {
+      rach2.root.keep.directories = [ "/var/lib/rdp" ];
+    })
     (lib.mkIf config.virtualisation.containerd.enable {
       rach2.root.keep.directories = [ "/var/lib/containerd" ];
     })
