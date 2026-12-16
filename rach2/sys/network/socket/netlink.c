@@ -3907,6 +3907,7 @@ static int32_t uevent_pass(struct netlink_state *from, const uint8_t *buf, uint3
     flags = net_lock();
     for (st = states; st; st = st->next) {
         int unicast = dst->pid != 0 && st->pid == dst->pid;
+        struct nl_dgram *was = st->tail;
 
         if (st->protocol != NETLINK_KOBJECT_UEVENT || st->seen != from->seen ||
             (!unicast &&
@@ -3922,8 +3923,10 @@ static int32_t uevent_pass(struct netlink_state *from, const uint8_t *buf, uint3
             }
             continue;
         }
-        st->tail->portid = from->pid;
-        k_memcpy(st->tail->cred, dst->cred, sizeof(st->tail->cred));
+        if (st->tail != was) { /* else its filter dropped the datagram */
+            st->tail->portid = from->pid;
+            k_memcpy(st->tail->cred, dst->cred, sizeof(st->tail->cred));
+        }
     }
     net_unlock(flags);
     return dst->pid != 0 && !found ? -ECONNREFUSED : (int32_t)len;
