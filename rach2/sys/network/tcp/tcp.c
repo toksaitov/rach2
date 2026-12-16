@@ -34,6 +34,7 @@
 #include "tcp.h"
 #include "rcvwnd.h"
 #include "../socket/socket.h"
+#include "../socket/sockfilter.h"
 #include "../ip/ip.h"
 #include "../ip6/ip6.h"
 #include "../ip6/nd6.h"
@@ -947,8 +948,10 @@ static uint8_t tcp_sack_option(const struct tcb *tcb, uint8_t *opt)
  * IP_MTU_DISCOVER of IPv4, and the type of service or traffic class without
  * its two ECN bits, as Linux's TCP keeps those for itself, a block with no
  * socket the defaults. Returns what `ip_tx_opts` or `ip6_tx_opts` returned,
- * or -ENETUNREACH, counted in OutNoRoutes, when the machine no longer has
- * `local_ip`.
+ * or -ENETUNREACH, counted in OutNoRoutes, when the connection's
+ * namespace no longer has `local_ip`; a segment a process sends comes with
+ * `ip_ns` the first namespace's, so the address is judged in the
+ * connection's.
  *
  * A connection keeps its address when the address goes, as on Linux, whose
  * route lookup for a source the machine lacks fails with ENETUNREACH: its
@@ -965,7 +968,9 @@ static int tcp_ip_tx(const struct tcb *tcb, net_addr_t local_ip, net_addr_t remo
     uint8_t was_tos = ip_tos;
     int rc;
 
+    ip_ns = tcb ? tcb->ns : was;
     if (!net_addr_local(local_ip)) {
+        ip_ns = was;
         if (local_ip.family == AF_INET6) {
             net_mib6.ip6_out_no_routes++;
         } else {
@@ -973,7 +978,6 @@ static int tcp_ip_tx(const struct tcb *tcb, net_addr_t local_ip, net_addr_t remo
         }
         return -ENETUNREACH;
     }
-    ip_ns = tcb ? tcb->ns : was;
     ip_mark = tcb ? tcb->mark : was_mark;
     ip_group = s ? s->group : NULL;
     if (remote_ip.family == AF_INET6) {
@@ -5214,6 +5218,33 @@ static int tcp_rx_syn_rcvd(struct tcb *tcb, uint8_t flags, uint32_t seq, uint32_
 }
 
 /**
+ * Run the filter of `sock` (SO_ATTACH_FILTER) over the segment of `len`
+ * bytes at `data`, its header of `hdr_len` bytes first, sent to `dst`, as
+ * Linux's tcp_filter runs sk_filter_trim_cap from the TCP header: the
+ * bytes of the segment to keep, never fewer than its header, or 0 to drop
+ * it. The IP header is not at hand here, so a load from SKF_NET_OFF finds
+ * nothing and ends the program with 0, which drops the segment.
+ */
+static uint16_t tcp_filter(const struct socket *sock, net_addr_t dst, const uint8_t *data,
+                           uint16_t len, uint16_t hdr_len)
+{
+    struct sock_filter_pkt pkt;
+    uint32_t keep;
+
+    k_memset(&pkt, 0, sizeof(pkt));
+    pkt.data = data;
+    pkt.len = len;
+    pkt.protocol = (uint16_t)(dst.family == AF_INET6 ? 0x86DD : 0x0800);
+    pkt.ifindex = socket_rx_ifindex();
+    pkt.hatype = 1;
+    keep = sock_filter_run(sock->filter, &pkt);
+    if (keep == 0) {
+        return 0;
+    }
+    return keep < hdr_len ? hdr_len : keep < len ? (uint16_t)keep : len;
+}
+
+/**
  * A segment shorter than the header, longer than TCP_SEG_MAX, with a bad
  * checksum, or with a header length below 20 bytes or past its end is
  * dropped. The checksum is computed against the address the segment was sent
@@ -5325,6 +5356,7 @@ static void tcp_rx_addr(net_addr_t src_ip, net_addr_t dst_ip, const uint8_t *dat
     struct tcb *conn_tcb;
     struct socket *conn_sock;
     struct socket *listen_sock;
+    struct sock_fprog_k *child_filter;
     uint32_t tw_isn = 0;
     int reopened = 0;
 
@@ -5345,6 +5377,12 @@ static void tcp_rx_addr(net_addr_t src_ip, net_addr_t dst_ip, const uint8_t *dat
     if (tcb && tcb->sock &&
         net_group_refuses_rx(tcb->sock->group, src_ip, dst_ip, IP_PROTO_TCP, data, len)) {
         return; /* the socket's cgroup refuses it, as Linux's tcp_filter drops it */
+    }
+    if (tcb && tcb->sock && tcb->sock->filter) {
+        len = tcp_filter(tcb->sock, dst_ip, data, len, hdr_len);
+        if (len == 0) {
+            return;
+        }
     }
     if (tcb) {
         tcb->segs_in++;
@@ -5407,12 +5445,21 @@ static void tcp_rx_addr(net_addr_t src_ip, net_addr_t dst_ip, const uint8_t *dat
         if (frame_free_count() <= mem_reserve_frames()) {
             return;
         }
+        /* The connection takes a copy of its listener's filter, as Linux's
+         * clone of the socket takes the program, or the SYN is dropped. */
+        child_filter = NULL;
+        if (tcb->sock && tcb->sock->filter &&
+            sock_filter_make(tcb->sock->filter->insns, tcb->sock->filter->len, &child_filter) !=
+                0) {
+            return;
+        }
         conn_tcb = tcb_alloc();
         if (conn_tcb && tcp_ring_alloc(conn_tcb) != 0) {
             tcb_free(conn_tcb);
             conn_tcb = 0;
         }
         if (!conn_tcb) {
+            sock_filter_free(child_filter);
             klog(KLOG_WARN, "tcp", "accept: no control block for a connection to port %d",
                  (int)dst_port);
             tcp_send_rst_unmatched(tcb->ifindex, dst_ip, src_ip, dst_port, src_port, flags, seq,
@@ -5421,6 +5468,7 @@ static void tcp_rx_addr(net_addr_t src_ip, net_addr_t dst_ip, const uint8_t *dat
         }
         conn_sock = socket_alloc(SOCK_STREAM);
         if (!conn_sock) {
+            sock_filter_free(child_filter);
             tcb_free(conn_tcb);
             klog(KLOG_WARN, "tcp", "accept: no socket for a connection to port %d", (int)dst_port);
             tcp_send_rst_unmatched(tcb->ifindex, dst_ip, src_ip, dst_port, src_port, flags, seq,
@@ -5432,6 +5480,7 @@ static void tcp_rx_addr(net_addr_t src_ip, net_addr_t dst_ip, const uint8_t *dat
         if (tcb->sock) {
             socket_take_options(conn_sock, tcb->sock);
         }
+        conn_sock->filter = child_filter;
 
         conn_tcb->family = tcb->family;
         conn_tcb->ns = tcb->ns;

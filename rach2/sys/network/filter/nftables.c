@@ -1022,7 +1022,9 @@ static int nft_add_rule(struct nft_config *config, struct nft_chain *chain,
     return 0;
 }
 
-/** Change the rules of one named chain in the batch's detached copy. */
+/** Change the rules of one named chain in the batch's detached copy, or with
+ * a delete that names no chain, as `nft flush table` sends, remove the rules
+ * of every chain of the table, as Linux's nf_tables_delrule does. */
 static int nft_change_rule(struct nft_config *config, const uint8_t *req, unsigned len, unsigned at)
 {
     const struct nlattr *attr[NFT_RULE_CHAIN_ID + 1];
@@ -1039,10 +1041,23 @@ static int nft_change_rule(struct nft_config *config, const uint8_t *req, unsign
     }
     table_name = nft_name(attr[NFT_RULE_TABLE]);
     chain_name = nft_name(attr[NFT_RULE_CHAIN]);
-    if (!table_name || !chain_name || attr[NFT_RULE_COMPAT] || attr[NFT_RULE_CHAIN_ID]) {
+    if (!table_name || attr[NFT_RULE_COMPAT] || attr[NFT_RULE_CHAIN_ID]) {
         return -EOPNOTSUPP;
     }
     table = *nft_table_slot(config, req[16], table_name);
+    if (!chain_name) {
+        if (req[4] == NFT_NEW_RULE) {
+            return -EINVAL;
+        }
+        if (!table) {
+            return -ENOENT;
+        }
+        for (chain = table->chains; chain; chain = chain->next) {
+            config->rules -= nft_free_rules(chain->rules);
+            chain->rules = NULL;
+        }
+        return 0;
+    }
     chain = table ? *nft_chain_slot(table, chain_name) : NULL;
     if (!chain) {
         return -ENOENT;

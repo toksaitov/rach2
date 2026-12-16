@@ -4,16 +4,51 @@
   modules ? [ ],
 }:
 let
-  nixos = import "${import ../lock}/nixos/lib/eval-config.nix" {
-    system = "x86_64-linux";
-    modules = [
-      ./module.nix
-      ./rach2.nix
-    ]
-    ++ modules;
+  nixpkgs = import ../lock;
+  lib = import "${nixpkgs}/lib";
+  rdp = import ../rdp-server/sources.nix lib;
+  tree = lib.fileset.toSource {
+    root = ../..;
+    fileset = lib.fileset.unions [
+      ../.
+      ../../krffs/rach2_demo_ed25519.pub
+      ../../krffs/rach2_test_ed25519.pub
+      (lib.fileset.maybeMissing ../../krffs/authorized_keys)
+      (lib.fileset.maybeMissing ../../krffs/shadow)
+      (lib.fileset.maybeMissing ../../krffs/test_authorized_keys)
+      ../../man/man8/rach2-containers.8
+      ../../tests/fixtures/user-test
+      ../../tests/system/rdp/clients/memory.nix
+      ../../tests/system/rdp/clients/xfce.nix
+      ../../tests/system/installed-desktop/everyday.nix
+      ../../utils
+      ../../vendor/gnu/desktop
+      ../../vendor/gnu/desktops/xfce
+      ../../vendor/tailscale/LICENSE
+      ../../vendor/tailscale/PATENTS
+      ../../vendor/tailscale/third-party.txt
+      rdp.pins
+      rdp.freerdp
+      rdp.server
+    ];
   };
+  modulePath =
+    module:
+    let
+      root = toString ../.. + "/";
+      path = toString module;
+      archived = "${tree}/${lib.removePrefix root path}";
+    in
+    if lib.hasPrefix root path && builtins.pathExists archived then archived else "${module}";
+  quoteModule = module: builtins.replaceStrings [ "\${" ] [ "\\\${" ] (builtins.toJSON (modulePath module));
+  seed = builtins.toFile "configuration.nix" (
+    "{\n  imports = [\n"
+    + lib.concatMapStrings (module: "    ${quoteModule module}\n") modules
+    + "  ];\n}\n"
+  );
 in
-{
-  inherit (nixos) config options pkgs;
-  inherit (nixos.config.system.build) toplevel;
-}
+# Programmatic generations can use module functions that have no source path.
+if lib.all builtins.isPath modules then
+  import "${tree}/nix/system/installed.nix" { inherit nixpkgs seed tree; }
+else
+  import ./eval.nix { inherit nixpkgs modules; }

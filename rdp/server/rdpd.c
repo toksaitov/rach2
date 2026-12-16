@@ -63,6 +63,7 @@ struct options {
     const char *libexec;
     const char *rundir;
     const char *pidfile;
+    uint32_t fps;
 };
 
 static struct options opt;
@@ -205,6 +206,7 @@ static const char *libexec_path(const char *name)
 static void exec_connection(int client, int ctl)
 {
     int null = open("/dev/null", O_RDWR);
+    const char *home = getenv("HOME");
 
     /* FreeRDP logs to stdout, which goes to rdpd's log with stderr. */
     if (null < 0 || dup2(null, 0) < 0 || dup2(2, 1) < 0)
@@ -219,6 +221,16 @@ static void exec_connection(int client, int ctl)
             fprintf(stderr, "rdpd: cannot become %s: %s\n", opt.connuser, strerror(errno));
             _exit(127);
         }
+        home = pw->pw_dir;
+    }
+    if (!home || !*home) {
+        struct passwd *pw = getpwuid(getuid());
+
+        home = pw && pw->pw_dir[0] ? pw->pw_dir : "/var/empty";
+    }
+    if (setenv("HOME", home, 1) < 0) {
+        fprintf(stderr, "rdpd: cannot set the connection's home: %s\n", strerror(errno));
+        _exit(127);
     }
     prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
     execl(libexec_path("rdp-connection"), "rdp-connection", (char *)NULL);
@@ -272,6 +284,7 @@ static void accept_client(int lfd)
     c->deny_at = 0;
     fprintf(stderr, "rdpd: connection %d: from %s\n", (int)pid, c->peer);
     memset(&setup, 0, sizeof(setup));
+    setup.fps = opt.fps;
     snprintf(setup.hostname, sizeof(setup.hostname), "%s", hostname);
     conn_send(c, RDP_MSG_SETUP, &setup, sizeof(setup), NULL, 0);
     conn_send(c, RDP_MSG_PEM, cert_pem, cert_len, NULL, 0);
@@ -402,7 +415,8 @@ static int start_session(const struct passwd *pw, const char *path)
     /* The user's own /run/user/UID when it is there; an unprivileged rdpd,
      * a test's, keeps it under its own run directory. */
     snprintf(runtime, sizeof(runtime), "/run/user/%u", (unsigned)pw->pw_uid);
-    if (geteuid() != 0 || stat(runtime, &st) < 0 || st.st_uid != pw->pw_uid) {
+    if (strcmp(opt.desktop, "xfce") == 0 || geteuid() != 0 || stat(runtime, &st) < 0 ||
+        st.st_uid != pw->pw_uid) {
         snprintf(runtime, sizeof(runtime), "%s/runtime-%u", opt.rundir, (unsigned)pw->pw_uid);
         err = make_dir(runtime, 0700, pw->pw_uid, pw->pw_gid);
         if (err)
@@ -599,7 +613,7 @@ static void reap(void)
 static void usage(void)
 {
     fprintf(stderr, "usage: rdpd -c CERT -k KEY [-a ADDR] [-p PORT] [-f CREDENTIALS] [-u USER]\n"
-                    "            [-d DESKTOP] [-L LIBEXEC] [-r RUNDIR] [-P PIDFILE]\n");
+                    "            [-d DESKTOP] [-L LIBEXEC] [-r RUNDIR] [-P PIDFILE] [-F 30|60]\n");
     exit(2);
 }
 
@@ -630,7 +644,8 @@ static void parse_options(int argc, char **argv)
     opt.desktop = "memory";
     opt.rundir = "/run/rdp";
     opt.pidfile = NULL;
-    while ((o = getopt(argc, argv, "a:p:c:k:f:u:d:L:r:P:")) != -1) {
+    opt.fps = 30;
+    while ((o = getopt(argc, argv, "a:p:c:k:f:u:d:L:r:P:F:")) != -1) {
         switch (o) {
         case 'a':
             opt.addr = optarg;
@@ -661,6 +676,11 @@ static void parse_options(int argc, char **argv)
             break;
         case 'P':
             opt.pidfile = optarg;
+            break;
+        case 'F':
+            if (strcmp(optarg, "30") != 0 && strcmp(optarg, "60") != 0)
+                usage();
+            opt.fps = (uint32_t)atoi(optarg);
             break;
         default:
             usage();

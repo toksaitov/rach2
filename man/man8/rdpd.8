@@ -16,6 +16,7 @@
 .Op Fl L Ar libexec
 .Op Fl r Ar rundir
 .Op Fl P Ar pidfile
+.Op Fl F Ar fps
 .Sh DESCRIPTION
 .Nm
 listens for RDP clients over TCP, from before anyone logs in at the
@@ -99,7 +100,9 @@ Clients check it, by a chain they trust or by its fingerprint.
 .It Fl d Ar desktop
 The desktop the sessions run:
 .Cm memory ,
-the default, a page of text drawn in memory, which the tests use.
+the standalone default, a page of text drawn in memory, or
+.Cm xfce ,
+a private headless session of the enrolled account on the installed system.
 .It Fl f Ar credentials
 The file of RDP credentials, by default
 .Pa /var/lib/rdp/credentials .
@@ -108,6 +111,8 @@ reads it again when it changes and on
 .Dv SIGHUP ,
 and refuses it while other users may read or write it or another user owns
 it.
+.It Fl F Ar fps
+Send at most 30 frames a second by default, or 60 when selected.
 .It Fl k Ar key
 The certificate's private key, in PEM.
 .It Fl L Ar libexec
@@ -184,6 +189,8 @@ and its connections log to standard error, one line an event:
 .It rdpd: connection Ar pid : No denied Ar user No from Ar address : Ar reason
 .It rdpd: session Ar pid : No started for Ar user
 .It rdp-connection: Ar pid user : No graphics pipeline Ar version , Ar codec
+.It rdp-connection: Ar pid user : No frames coded by Ar encoder
+The encoder that supplied a frame to the graphics pipeline.
 .It rdp-connection: Ar pid user : No frames: Ar figures
 The frames sent and given back unsent, the bytes, the smoothed round trip,
 the most frames in flight and the H.264 rate, every minute and at the end.

@@ -1502,24 +1502,32 @@ uint32_t procfs_ns_ino(int pid, int kind)
     return inum;
 }
 
-int procfs_open_ns(int pid, int kind, int flags)
+int procfs_ns_hold(int pid, int kind, struct ns_common **out)
 {
     process_t *p = procfs_proc(pid);
-    struct ns_common *c;
-    int fd;
 
+    *out = NULL;
     if (!p) {
         return -ENOENT;
     }
     if (!procfs_may_read_mem(p)) {
         return -EACCES;
     }
-    if ((flags & 3) != 0) {
-        return -EACCES;
+    *out = ns_of(p, kind);
+    return *out ? 0 : -ENOENT;
+}
+
+int procfs_open_ns(int pid, int kind, int flags)
+{
+    struct ns_common *c;
+    int fd = procfs_ns_hold(pid, kind, &c);
+
+    if (fd != 0) {
+        return fd;
     }
-    c = ns_of(p, kind);
-    if (!c) {
-        return -ENOENT;
+    if ((flags & 3) != 0) {
+        ns_put(c);
+        return -EACCES;
     }
     fd = nsfs_open(c, (uint32_t)flags);
     ns_put(c);

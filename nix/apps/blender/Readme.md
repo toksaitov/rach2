@@ -13,3 +13,5 @@ The Lenovo's HD 4400 has OpenGL 4.6 on Crocus in the Linux reference measurement
 ## Tests
 
 Run `sh prove.sh` with the module installed. It edits the startup scene, saves a `.blend`, renders a 64 by 64 frame in Cycles on the CPU, reopens the file, checks the edit and compares the pixels of the two PNGs. Both Russian and Kyrgyz appeared in the menus of the Linux guest. Some labels remain in English. Preferences, Interface, Translation selects the language.
+
+On Rach2's installed desktop in QEMU `prove.sh` passed. Blender 4.5.17 LTS first opens on its viewport under the Quick Setup splash. Russian and Kyrgyz appeared in its menus, again with some labels in English.

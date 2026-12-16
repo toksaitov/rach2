@@ -1,0 +1,48 @@
+# Run one private labwc output, D-Bus and audio server for the enrolled user.
+{ writeShellScript, coreutils, dbus, labwc, pulseaudio }:
+let
+  session = writeShellScript "rdp-xfce-session" ''
+    ${dbus}/bin/dbus-update-activation-environment WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP
+    exec xfce4-session
+  '';
+in
+writeShellScript "rdp-xfce" ''
+  set -eu
+  if [ "$#" -eq 0 ]; then
+    export XDG_STATE_HOME="$HOME/.local/state"
+    export TERM=dumb
+    . /etc/set-environment
+    for fragment in /etc/rach2/session.d/*; do
+      [ -r "$fragment" ] && . "$fragment"
+    done
+    export XDG_CONFIG_HOME="$HOME/.config/rdp-xfce"
+    export XDG_CACHE_HOME="$HOME/.cache/rdp-xfce"
+    export XDG_CONFIG_DIRS="/etc/xdg/rach2-xfce:$XDG_CONFIG_DIRS"
+    export XDG_CURRENT_DESKTOP=XFCE XDG_MENU_PREFIX=xfce- DESKTOP_SESSION=xfce
+    export GDK_BACKEND=wayland,x11 QT_QPA_PLATFORM=wayland
+    export PULSE_SERVER="unix:$XDG_RUNTIME_DIR/rdp-pulse" PULSE_RUNTIME_PATH="$XDG_RUNTIME_DIR"
+    exec ${dbus}/bin/dbus-run-session -- "$0" session
+  fi
+  export WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=pixman
+  export LABWC_UPDATE_ACTIVATION_ENV=0
+  # PulseAudio's config does not expand environment variables.
+  umask 077
+  ${coreutils}/bin/printf '%s\n' \
+    "load-module module-native-protocol-unix socket=$XDG_RUNTIME_DIR/rdp-pulse" \
+    'load-module module-null-sink sink_name=rdp rate=48000 channels=2' \
+    'set-default-sink rdp' > "$XDG_RUNTIME_DIR/rdp-pulse.pa"
+  ${pulseaudio}/bin/pulseaudio -nF "$XDG_RUNTIME_DIR/rdp-pulse.pa" \
+    --daemonize=no --use-pid-file=no --exit-idle-time=-1 >&2 &
+  (
+    for attempt in $(${coreutils}/bin/seq 50); do
+      if ${pulseaudio}/bin/pactl info >/dev/null 2>&1; then
+        exec ${pulseaudio}/bin/parec --device=rdp.monitor --raw \
+          --format=s16le --rate=48000 --channels=2 --latency-msec=20
+      fi
+      ${coreutils}/bin/sleep 0.1
+    done
+    echo 'rdp-xfce: the private audio server did not start' >&2
+  ) &
+  exec ${labwc}/bin/labwc \
+    --config-dir /etc/xdg/rach2-xfce/labwc --session ${session} >&2
+''

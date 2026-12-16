@@ -16,6 +16,7 @@
 #include <sys/timerfd.h>
 
 #include "capture.h"
+#include "damage.h"
 
 /* The largest side a memory desktop takes: RDP's own limit. */
 #define MEM_MAX_SIDE   8192
@@ -35,13 +36,6 @@ struct mem_buffer {
     size_t size;
 };
 
-/** The changed area waiting for the next frame. */
-struct mem_damage {
-    int full;
-    int n;
-    struct rdp_rect rect[RDP_CAPTURE_MAX_RECTS];
-};
-
 struct mem_capture {
     struct rdp_capture base;
     uint32_t width;
@@ -57,8 +51,8 @@ struct mem_capture {
     int resized;              /* the next frame has a new size */
     int lent;                 /* a frame is out */
     uint64_t seq;
-    struct mem_damage damage;
-    struct mem_damage lent_damage; /* the lent frame's, for an unsent release */
+    struct rdp_damage damage;
+    struct rdp_damage lent_damage; /* the lent frame's, for an unsent release */
     struct rdp_cursor cursor;
     int cursor_changed;
     uint32_t cursor_argb[MEM_CURSOR_MAX * MEM_CURSOR_MAX];
@@ -111,96 +105,8 @@ static void buffer_free(struct mem_buffer *b)
     b->size = 0;
 }
 
-/** Clip `r` to the desktop. Returns 0 when nothing of it is left. */
-static int clip(const struct mem_capture *m, struct rdp_rect *r)
-{
-    int64_t x1 = r->x, y1 = r->y;
-    int64_t x2 = x1 + r->w, y2 = y1 + r->h;
-
-    if (x1 < 0)
-        x1 = 0;
-    if (y1 < 0)
-        y1 = 0;
-    if (x2 > (int64_t)m->width)
-        x2 = m->width;
-    if (y2 > (int64_t)m->height)
-        y2 = m->height;
-    if (x1 >= x2 || y1 >= y2)
-        return 0;
-    r->x = (int32_t)x1;
-    r->y = (int32_t)y1;
-    r->w = (int32_t)(x2 - x1);
-    r->h = (int32_t)(y2 - y1);
-    return 1;
-}
-
-/** The smallest rectangle that holds both. */
-static struct rdp_rect bound(const struct rdp_rect *a, const struct rdp_rect *b)
-{
-    struct rdp_rect r;
-    int32_t x2 = a->x + a->w > b->x + b->w ? a->x + a->w : b->x + b->w;
-    int32_t y2 = a->y + a->h > b->y + b->h ? a->y + a->h : b->y + b->h;
-
-    r.x = a->x < b->x ? a->x : b->x;
-    r.y = a->y < b->y ? a->y : b->y;
-    r.w = x2 - r.x;
-    r.h = y2 - r.y;
-    return r;
-}
-
-/** Whether `outer` holds all of `inner`. */
-static int holds(const struct rdp_rect *outer, const struct rdp_rect *inner)
-{
-    return inner->x >= outer->x && inner->y >= outer->y &&
-           inner->x + inner->w <= outer->x + outer->w && inner->y + inner->h <= outer->y + outer->h;
-}
-
-/**
- * Add a clipped rectangle to `d`. A full list becomes one rectangle that
- * holds them all, which costs pixels but never loses a change.
- */
-static void damage_add(struct mem_damage *d, const struct rdp_rect *r)
-{
-    int i;
-
-    if (d->full)
-        return;
-    for (i = 0; i < d->n; i++) {
-        if (holds(&d->rect[i], r))
-            return;
-        if (holds(r, &d->rect[i])) {
-            d->rect[i] = d->rect[--d->n];
-            i--;
-        }
-    }
-    if (d->n == RDP_CAPTURE_MAX_RECTS) {
-        struct rdp_rect all = *r;
-
-        for (i = 0; i < d->n; i++)
-            all = bound(&all, &d->rect[i]);
-        d->rect[0] = all;
-        d->n = 1;
-        return;
-    }
-    d->rect[d->n++] = *r;
-}
-
-/** Add all of `from` to `to`. */
-static void damage_merge(struct mem_damage *to, const struct mem_damage *from)
-{
-    int i;
-
-    if (from->full) {
-        to->full = 1;
-        to->n = 0;
-        return;
-    }
-    for (i = 0; i < from->n; i++)
-        damage_add(to, &from->rect[i]);
-}
-
 /** Whether nothing has changed. */
-static int damage_empty(const struct mem_damage *d)
+static int damage_empty(const struct rdp_damage *d)
 {
     return !d->full && d->n == 0;
 }
@@ -316,8 +222,7 @@ static int set_size(struct mem_capture *m, uint32_t w, uint32_t h)
     m->width = w;
     m->height = h;
     m->stride = w * 4;
-    m->damage.full = 1;
-    m->damage.n = 0;
+    rdp_damage_full(&m->damage);
     return 0;
 }
 
@@ -415,17 +320,15 @@ static int mem_request(struct rdp_capture *cap, int full)
     struct mem_capture *m = (struct mem_capture *)cap;
 
     m->requested = 1;
-    if (full) {
-        m->damage.full = 1;
-        m->damage.n = 0;
-    }
+    if (full)
+        rdp_damage_full(&m->damage);
     if (frame_ready(m))
         wake(m);
     return 0;
 }
 
 /** Copy the changed rectangles of the canvas to the front buffer. */
-static void copy_front(struct mem_capture *m, const struct mem_damage *d)
+static void copy_front(struct mem_capture *m, const struct rdp_damage *d)
 {
     int i;
 
@@ -463,12 +366,7 @@ static int mem_acquire(struct rdp_capture *cap, struct rdp_frame *f)
     f->memfd = m->front.fd;
     f->mem_offset = 0;
     f->fence_fd = -1;
-    if (m->damage.full) {
-        f->flags |= RDP_FRAME_FULL;
-    } else {
-        f->ndamage = m->damage.n;
-        memcpy(f->damage, m->damage.rect, sizeof(f->damage[0]) * (size_t)m->damage.n);
-    }
+    rdp_damage_set_frame(&m->damage, f);
     if (m->resized)
         f->flags |= RDP_FRAME_RESIZE | RDP_FRAME_FULL;
     m->resized = 0;
@@ -490,7 +388,7 @@ static void mem_release(struct rdp_capture *cap, struct rdp_frame *f, int sent)
     m->lent = 0;
     if (!sent) {
         /* The front buffer already shows these changes; the client does not. */
-        damage_merge(&m->damage, &m->lent_damage);
+        rdp_damage_merge(&m->damage, &m->lent_damage);
         if (f->flags & RDP_FRAME_RESIZE)
             m->resized = 1;
     }
@@ -582,12 +480,9 @@ uint8_t *rdp_memory_pixels(struct rdp_capture *cap, uint32_t *width, uint32_t *h
 void rdp_memory_damage(struct rdp_capture *cap, const struct rdp_rect *rect)
 {
     struct mem_capture *m = (struct mem_capture *)cap;
-    struct rdp_rect r = *rect;
     int was_ready = frame_ready(m);
 
-    if (r.w <= 0 || r.h <= 0 || !clip(m, &r))
-        return;
-    damage_add(&m->damage, &r);
+    rdp_damage_add(&m->damage, *rect, m->width, m->height);
     if (!was_ready && frame_ready(m))
         wake(m);
 }

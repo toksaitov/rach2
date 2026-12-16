@@ -81,7 +81,22 @@ to change them in one operation.
 Counts the visible descendants and the removed descendants still held.
 .It Pa cpu.stat
 Reports inclusive scheduler runtime as
-.Li usage_usec .
+.Li usage_usec ,
+and, in a group given the
+.Li cpu
+controller and in the root,
+.Li nr_periods ,
+the periods of
+.Pa cpu.max
+the group ran in,
+.Li nr_throttled ,
+those it ran its quota in,
+.Li throttled_usec ,
+the time it waited for their ends, and
+.Li nr_bursts
+and
+.Li burst_usec ,
+which are 0.
 .It Pa /proc/PID/cgroup
 Reports
 .Li 0::

@@ -13,6 +13,8 @@ in
     ../desktop/logins.nix
     ../devices
     ../locales
+    ../rdp-server
+    ../tailscale
   ];
 
   system.stateVersion = "27.05";

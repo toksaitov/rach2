@@ -65,6 +65,7 @@
 #include "fs/name.h"
 #include "fs/walkseq.h"
 #include "block/usbdisk.h"
+#include "fs/nsfs.h"
 #include "fs/procfs.h"
 #include "fs/tmpfs.h"
 #include "mm/paging.h"
@@ -4083,20 +4084,48 @@ static int32_t proc_fd_open_from(const struct vpath *vp, process_t *p, fd_entry_
 static int32_t synth_path_reopen(const fd_entry_t *src, int flags);
 
 /**
+ * `proc_fd_open` of `src`, an end of a pipe that pipe(2) made, which the
+ * caller holds: a new descriptor of a new end of the pipe (`pipe_reopen`).
+ * Returns the descriptor, or a negative errno: -ENOTDIR for O_DIRECTORY,
+ * -EMFILE or -ENOMEM from the table, or -EINVAL for the access mode 3.
+ */
+static int32_t proc_fd_pipe(const fd_entry_t *src, int flags)
+{
+    int fd;
+    int32_t rc;
+
+    if (flags & O_DIRECTORY) {
+        return -ENOTDIR;
+    }
+    fd = fd_alloc(current_proc->fds);
+    if (fd < 0) {
+        return fd;
+    }
+    rc = pipe_reopen(fd_slot(current_proc->fds, fd), src, flags);
+    if (rc != 0) {
+        fd_free(current_proc->fds, fd);
+        return rc;
+    }
+    fd_install(current_proc->fds, fd);
+    return fd;
+}
+
+/**
  * open(2) of /proc/PID/fd/N, which /dev/fd/N, /dev/stdin, /dev/stdout and
  * /dev/stderr are for the caller, following the link to what the descriptor is
  * open on, as Linux does. A file or directory is opened again
  * (`proc_fd_reopen`), with its description held across the sleeps of that
  * open, since another thread may close the descriptor meanwhile, and so are
  * a device of /dev (`proc_fd_reopen_device`) and a file of /proc, /sys or
- * /dev that an O_PATH descriptor names (`synth_path_reopen`). Anything
- * else, a pipe, a socket or a terminal, has the descriptor's own
- * description shared with the new one (`proc_fd_share`), when the
- * descriptor has the access asked for and is no O_DIRECTORY open of what is
- * not a directory; Linux opens a pipe's other end for the other access, and
- * this answers EACCES. Returns
- * the new descriptor, or a negative errno: an error of `proc_fd_entry`,
- * -EACCES, -ENOTDIR, or the open's.
+ * /dev that an O_PATH descriptor names (`synth_path_reopen`). An end of a
+ * pipe that pipe(2) made gives a new end of the pipe for the access asked
+ * (`pipe_reopen`), as Linux opens the pipe's inode, so that the read end
+ * opens for writing too, as glibc's freopen of a stream on a pipe does.
+ * Anything else, a FIFO's end, a socket or a terminal, has the descriptor's
+ * own description shared with the new one (`proc_fd_share`), when the
+ * descriptor has the access asked for. An O_DIRECTORY open of what is not a
+ * directory is ENOTDIR. Returns the new descriptor, or a negative errno: an
+ * error of `proc_fd_entry`, -EACCES, -ENOTDIR, or the open's.
  */
 static int32_t proc_fd_open(const struct vpath *vp, int flags)
 {
@@ -4152,6 +4181,9 @@ static int32_t proc_fd_open_from(const struct vpath *vp, process_t *p, fd_entry_
     }
     if (src->type == FD_TYPE_SYNTH_PATH && src->priv && src->ofd && src->ofd->synth_mnt) {
         return synth_path_reopen(src, flags);
+    }
+    if (pipe_anonymous(src)) {
+        return proc_fd_pipe(src, flags);
     }
     if ((src->flags & FD_FLAG_PATH) || (acc != 1 && !(src->flags & FD_FLAG_READ)) ||
         (acc != 0 && !(src->flags & FD_FLAG_WRITE))) {
@@ -5211,6 +5243,36 @@ static int32_t open_device_allowed(int block, uint32_t rdev, int flags)
 }
 
 /**
+ * Open the file of a namespace that `ref` holds on a mount of nsfs, which a
+ * bind of /proc/PID/ns/KIND made, as an open of that link opens it: a
+ * descriptor of its own on the namespace (`nsfs_open`), with the walk's lock
+ * let go, `ref` released and the reservation `fd` given back. EEXIST for
+ * O_CREAT|O_EXCL, ENOTDIR for O_DIRECTORY, and EACCES for an open for
+ * writing, as for the link (`procfs_open_ns`).
+ */
+static int32_t open_nsfs(struct vfs_ref *ref, int fd, int flags)
+{
+    struct ns_common *c = nsfs_node_ns(ref->node);
+    int32_t rc;
+
+    vfs_walk_unlock(ref->mnt);
+    ns_get(c);
+    vfs_ref_release(ref);
+    fd_free(current_proc->fds, fd);
+    if ((flags & O_CREAT) && (flags & O_EXCL)) {
+        rc = -EEXIST;
+    } else if (flags & O_DIRECTORY) {
+        rc = -ENOTDIR;
+    } else if (flags & 3) {
+        rc = -EACCES;
+    } else {
+        rc = nsfs_open(c, (uint32_t)flags);
+    }
+    ns_put(c);
+    return rc;
+}
+
+/**
  * Open the FIFO, the socket file or the device node at `ref`, which name no
  * bytes of their own: 1 with the descriptor or the errno in `*result`, `ref`
  * and the walk's lock released, and the descriptor `fd` the open reserved
@@ -5248,6 +5310,10 @@ static int open_special(struct vfs_ref *ref, int fd, int flags, struct vfs_name 
     uint64_t ino;
     int32_t rc;
 
+    if (vfs_mount_base(mnt)->type == &vfs_nsfs_type) {
+        *result = open_nsfs(ref, fd, flags);
+        return 1;
+    }
     if (mnt_is_root(vfs_mount_base(mnt))) {
         krffs_node_t *node = ref->node;
 
@@ -9640,8 +9706,7 @@ static int32_t read_ready(fd_entry_t *entry, int fd, char __user *buf, uint32_t 
  * -EFAULT when any copy fails, as Linux's copy of a datagram into an
  * iov_iter fails whole (include/net/udp.h:381-385).
  */
-static int32_t dgram_spread(const struct kernel_iovec *iov, int iovcnt, const uint8_t *message,
-                            uint32_t n)
+int32_t dgram_spread(const struct kernel_iovec *iov, int iovcnt, const uint8_t *message, uint32_t n)
 {
     uint32_t offset = 0;
     int i;

@@ -273,8 +273,11 @@ bytes.
 The datagram is what the socket would queue, a UDP socket's from the UDP
 header, with Linux's negative offsets to the network and link-layer
 headers and its ancillary loads.
-A stream socket refuses it with
-.Er ENOPROTOOPT .
+On a TCP socket the program runs on each segment the socket is given,
+from the TCP header, a listener's on each SYN, and keeps at least the
+header; the network header is not at hand there, so a load from it ends
+the program with 0.
+A connection accepted takes a copy of its listener's program.
 .It Dv SO_DETACH_FILTER , SO_LOCK_FILTER
 Drop the program, or lock it as it is until the socket closes.
 A detach with no program fails with
@@ -371,6 +374,16 @@ lowered in the last ten minutes, by Linux's values:
 5, send every datagram without DF, in fragments past the interface's MTU
 whatever the path's.
 A TCP connection's segments follow it too.
+.It Dv IP_RECVERR
+Queue incoming ICMP errors on an IPv4 UDP socket, including an IPv6 UDP
+socket for its IPv4 traffic.
+A receive with
+.Dv MSG_ERRQUEUE
+reads the quote and the error as
+.Xr recv 2
+describes.
+Set or get an int, zero by default.
+Clearing the option discards the queue.
 .It Dv IP_OPTIONS
 .Fn getsockopt
 returns an empty value, a length of 0, since no socket keeps IP options,
@@ -386,7 +399,6 @@ and more than 40 bytes with
 Every other option of the level fails with
 .Er ENOPROTOOPT :
 .Dv IP_HDRINCL ,
-.Dv IP_RECVERR ,
 .Dv IP_MTU ,
 .Dv IP_FREEBIND ,
 .Dv IP_TRANSPARENT ,
@@ -442,6 +454,10 @@ On a socket of
 .Dv IPPROTO_ICMPV6 ,
 whose messages are always checked so, it reads as 2, and setting it is
 .Er EINVAL .
+.It Dv IPV6_RECVERR
+As
+.Dv IP_RECVERR
+for ICMPv6 errors on an IPv6 UDP socket.
 .It Dv IPV6_RECVPKTINFO , IPV6_RECVHOPLIMIT , IPV6_RECVTCLASS
 Set or get whether a
 .Xr recvmsg 2
@@ -459,8 +475,6 @@ Zero clears the option and any other value sets it.
 Every other option of the level fails with
 .Er ENOPROTOOPT ,
 .Dv IPV6_MTU_DISCOVER
-and
-.Dv IPV6_RECVERR
 among them.
 .Ss TCP options
 The following options use

@@ -387,9 +387,9 @@ func serve(dir string, ports []string) {
 	check(os.WriteFile(filepath.Join(dir, "authkey"), []byte(authKey+"\n"), 0o600))
 
 	plain, plainPort := listen("0")
-	secure, _ := listen(ports[0])
+	secure, securePort := listen(ports[0])
 	relay, relayPort := listen(ports[1])
-	admin, _ := listen(ports[2])
+	admin, adminPort := listen(ports[2])
 
 	t := &tailnet{derpPort: relayPort, changed: make(chan bool)}
 	if len(ports) == 6 {
@@ -406,6 +406,10 @@ func serve(dir string, ports []string) {
 		AllOnline:       true,
 	}
 	t.control.AltMapStream = t.stream
+	if os.Getenv("RACH2_TAILNET_MAGICDNS") == "1" {
+		t.control.MagicDNSDomain = "tailnet.test"
+		t.control.DNSConfig = &tailcfg.DNSConfig{Proxied: true, Domains: []string{"tailnet.test"}}
+	}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// testcontrol panics at a path it does not know.
 		if p := r.URL.Path; p != "/key" && p != "/ts2021" && p != "/generate_204" && !strings.HasPrefix(p, "/machine/") {
@@ -423,6 +427,7 @@ func serve(dir string, ports []string) {
 	derpHTTP := &http.Server{Handler: derpserver.Handler(derp), TLSNextProto: server.TLSNextProto}
 	go func() { check(derpHTTP.Serve(tls.NewListener(relay, config))) }()
 
+	var peerPorts [2]int
 	for i, name := range []string{"allowed", "denied"} {
 		peer := &tsnet.Server{
 			Dir: filepath.Join(dir, name), Hostname: name, AuthKey: authKey,
@@ -444,7 +449,8 @@ func serve(dir string, ports []string) {
 				io.WriteString(w, greeting)
 			}))
 		}
-		ln, _ := listen(ports[3+i])
+		ln, port := listen(ports[3+i])
+		peerPorts[i] = port
 		go t.forward(name, peer, ln)
 	}
 
@@ -477,6 +483,8 @@ func serve(dir string, ports []string) {
 			http.Error(w, "no machine was shown that address", http.StatusNotFound)
 		}
 	})
+	check(os.WriteFile(filepath.Join(dir, "ports"), []byte(fmt.Sprintf("%d %d %d %d %d\n",
+		securePort, relayPort, adminPort, peerPorts[0], peerPorts[1])), 0o600))
 	fmt.Println("tailnet: ready")
 	check(http.Serve(admin, mux))
 }

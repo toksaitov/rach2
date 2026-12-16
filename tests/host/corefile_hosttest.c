@@ -606,6 +606,14 @@ int vfs_setattr(struct vfs_mount *mnt, void *node, int what, const struct vfs_st
     return 0;
 }
 
+/** The model's open cuts nothing, so the truncation always follows it. */
+int vfs_open_cut(const struct vfs_mount *mnt, void *handle)
+{
+    (void)mnt;
+    (void)handle;
+    return 0;
+}
+
 /** The model has no extended attributes; keep the VFS default answers. */
 int vfs_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
 {
@@ -2249,6 +2257,23 @@ int32_t fifo_attach(struct fd_entry *e, const void *mnt, uint64_t ino, int flags
     return -ENXIO;
 }
 
+/** No row's descriptor is an end of a pipe that pipe(2) made: 0. */
+int pipe_anonymous(const struct fd_entry *e)
+{
+    (void)e;
+    return 0;
+}
+
+/** Open a pipe again through its descriptor's link, which no row does:
+ * -ENXIO. */
+int32_t pipe_reopen(struct fd_entry *e, const struct fd_entry *src, int flags)
+{
+    (void)e;
+    (void)src;
+    (void)flags;
+    return -ENXIO;
+}
+
 /** No row names a device: NULL. */
 const char *devfs_name_of(int block, uint32_t rdev)
 {
@@ -2403,6 +2428,34 @@ uint32_t sysfs_attr_mode(int node, int attr)
 const struct vfs_type vfs_procfs_type = {.name = "proc"};
 const struct vfs_type vfs_mqueue_type = {.name = "mqueue"};
 const struct vfs_type vfs_devfs_type = {.name = "devfs"};
+const struct vfs_type vfs_nsfs_type = {.name = "nsfs"};
+
+/** Nothing: no row's mount is nsfs, so no namespace is held. */
+void ns_get(struct ns_common *c)
+{
+    (void)c;
+}
+
+/** Nothing, as ns_get. */
+void ns_put(struct ns_common *c)
+{
+    (void)c;
+}
+
+/** NULL: no row has a file of a namespace. */
+struct ns_common *nsfs_node_ns(void *node)
+{
+    (void)node;
+    return NULL;
+}
+
+/** -ENOENT: no row opens a namespace. */
+int32_t nsfs_open(struct ns_common *c, uint32_t oflag)
+{
+    (void)c;
+    (void)oflag;
+    return -ENOENT;
+}
 const struct file_ops mq_ops = {0};
 const struct vfs_type vfs_debugfs_type = {"debugfs", 0, 0, 0, 1};
 

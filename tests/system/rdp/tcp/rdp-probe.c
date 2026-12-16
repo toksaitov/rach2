@@ -28,6 +28,7 @@
  *                          pile up at the server
  *   wheel N                turn the wheel N notches, down when positive
  *   clip TEXT              copy TEXT on the client
+ *   clip-read              wait until the server asked for the client's text
  *   expect-clip TEXT [MS]  wait until the server's clipboard reached TEXT
  *   pixel X Y RRGGBB [MS]  wait until the screen has that colour there,
  *                          each channel within 24
@@ -88,6 +89,7 @@ struct probe {
     char *clip_out;  /* the client's clipboard, UTF-8 */
     char *clip_in;   /* the server's, as last fetched */
     int clip_ready;  /* the server's channel said it is ready */
+    int clip_read;   /* the server fetched the text of the last copy */
     uint64_t frames; /* frames drawn */
     uint64_t reconnects;
     int ended; /* the server ended the connection */
@@ -151,12 +153,17 @@ static BOOL snd_set_volume(rdpsndDevicePlugin *d, UINT32 v)
     return TRUE;
 }
 
-/** Count what the server played. */
+/** Count audio packets that carry samples other than silence. */
 static UINT snd_play(rdpsndDevicePlugin *d, const BYTE *data, size_t size)
 {
+    size_t i;
+
     (void)d;
-    (void)data;
-    __atomic_add_fetch(&sound_bytes, size, __ATOMIC_SEQ_CST);
+    for (i = 0; i < size; i++)
+        if (data[i]) {
+            __atomic_add_fetch(&sound_bytes, size, __ATOMIC_SEQ_CST);
+            break;
+        }
     return CHANNEL_RC_OK;
 }
 
@@ -414,6 +421,8 @@ static UINT clip_server_request(CliprdrClientContext *clip, const CLIPRDR_FORMAT
         }
     }
     rc = clip->ClientFormatDataResponse(clip, &r);
+    if (w && rc == CHANNEL_RC_OK)
+        probe->clip_read = 1;
     free(w);
     return rc;
 }
@@ -615,6 +624,13 @@ static int mic_opened(const void *arg)
 static int clip_is(const void *arg)
 {
     return probe->clip_in && strcmp(probe->clip_in, arg) == 0;
+}
+
+/** Whether the server took the text the client offered. */
+static int clip_was_read(const void *arg)
+{
+    (void)arg;
+    return probe->clip_read;
 }
 
 /** Whether the client reconnected past the count in `arg`. */
@@ -863,7 +879,15 @@ static void cmd_clip(char **w, int n)
         fail("clip: the clipboard channel is not ready");
     free(probe->clip_out);
     probe->clip_out = strdup(w[1]);
+    probe->clip_read = 0;
     clip_send_list(probe->clip);
+}
+
+/** clip-read: wait for the server to fetch the client's clipboard text. */
+static void cmd_clip_read(char **w, int n)
+{
+    if (pump(clip_was_read, NULL, limit(w, n, 1)) != 1)
+        fail("the server did not read the clipboard");
 }
 
 /** expect-clip TEXT [MS]: wait for the server's clipboard; a last word of
@@ -1049,6 +1073,7 @@ static const struct command commands[] = {
     {"clicks", -1, 5, 5, cmd_clicks},
     {"wheel", -1, 2, 2, cmd_wheel},
     {"clip", 1, 2, 2, cmd_clip},
+    {"clip-read", -1, 1, 1, cmd_clip_read},
     {"expect-clip", 1, 2, 2, cmd_expect_clip},
     {"pixel", -1, 4, 5, cmd_pixel},
     {"size", -1, 3, 4, cmd_size},

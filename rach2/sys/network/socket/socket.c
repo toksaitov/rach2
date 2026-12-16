@@ -292,6 +292,7 @@ void socket_unref(struct socket *sock)
     }
     sock->in_use = 0;
     sock_dgq_flush(&sock->rq);
+    sock_dgq_flush(&sock->errq);
     net_unlock(flags);
     if (sock->group) {
         cgroup_put_late(sock->group); /* the tick may end a connection */
@@ -333,6 +334,7 @@ void socket_take_options(struct socket *to, const struct socket *from)
     to->hops6 = from->hops6;
     to->tclass6 = from->tclass6;
     to->pmtudisc = from->pmtudisc;
+    to->filter_locked = from->filter_locked;
     socket_set_group(to, from->group);
 }
 
@@ -1391,7 +1393,7 @@ static short socket_dgram_poll(struct socket *sock, short events)
         revents |= POLLHUP;
     }
     revents |= (short)(events & POLLOUT);
-    if (sock->so_error != 0) {
+    if (sock->so_error != 0 || sock->errq.count != 0) {
         revents |= POLLERR;
     }
     return revents;

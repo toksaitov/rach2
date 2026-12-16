@@ -16,6 +16,11 @@
     initrd.enable = false;
     modprobeConfig.enable = false;
     loader.grub.enable = false;
+    specialFileSystems = {
+      # The kernel supplies /dev and nix-init mounts /run/keys as tmpfs.
+      "/dev".enable = false;
+      "/run/keys".fsType = lib.mkForce "tmpfs";
+    };
   };
   systemd.services = {
     systemd-modules-load.enable = false;

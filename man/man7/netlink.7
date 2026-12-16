@@ -83,6 +83,8 @@ take effect together, with a new generation, or leave the previous
 ruleset in place.
 An unnamed table deletion flushes a family, or the ruleset when the family
 is unspecified.
+A rule deletion that names a table and no chain removes the rules of every
+chain of the table, and keeps its chains and sets.
 The same namespace and capability checks apply.
 .Pp
 A socket of protocol
@@ -775,9 +777,12 @@ is the rule's place; without it a rule takes one less than the second
 rule of its family.
 .Dv FRA_PROTOCOL
 names its maker.
-A rule that matches the TOS, a realm, a tunnel, an interface group, an L3
+A rule that matches the TOS, a nonzero realm, a tunnel, an interface group, an L3
 master device, users, an IP protocol, ports, DSCP or a flow label is
 .Er EOPNOTSUPP .
+A zero
+.Dv FRA_FLOW
+means no realm.
 With
 .Dv NLM_F_EXCL ,
 adding a rule that differs from one there only in its protocol is

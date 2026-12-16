@@ -111,8 +111,7 @@ static int ns_first(const struct ns_common *c)
            c == &init_utsns.c || c == &init_ipcns.c || c == &init_cgroupns.c;
 }
 
-/** Take a reference to `c`. */
-static void ns_get(struct ns_common *c)
+void ns_get(struct ns_common *c)
 {
     c->refs++;
 }

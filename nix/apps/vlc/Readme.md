@@ -12,6 +12,8 @@ Open VLC media player from Multimedia or run `vlc [FILE ...]`. Open File opens a
 
 On the Linux reference, VLC displayed moving video and the embedded subtitle, sought to another part of the clip, and played it again after quitting. The session's PipeWire monitor carried the 440 Hz audio. Russian menus were visible. The partial Kyrgyz catalog translated the Playback, Subtitle and Help labels and fell back to Russian for the window title.
 
+On Rach2, on the installed system's desktop in QEMU, the script passed: the picture moved in its window and in full screen, the jump and the subtitle worked, the 440 Hz tone reached the session's sink and the clip played again after a restart. The menus were Russian, with Home and Discover in English, and partly Kyrgyz in a Kyrgyz session.
+
 ## Tests
 
 Run `sh nix/apps/vlc/prove.sh` from the desktop with FFmpeg, PulseAudio client tools and Python 3 available. The script generates a clip with test video, a 440 Hz tone and an embedded subtitle. It checks the tone in the session's sink monitor during playback. Check that the picture and controls share one window. Press F to enter and leave full screen, seek, read the subtitle, quit and open the clip again.

@@ -47,6 +47,7 @@ in
     {
       rach2.root.keep = {
         directories = [
+          "/etc/nixos"
           "/root"
           "/var/lib/nixos" # the numbers of accounts and groups
           "/var/lib/rach2" # the SSH host keys, and credentials put there
@@ -63,6 +64,9 @@ in
     })
     (lib.mkIf config.hardware.bluetooth.enable {
       rach2.root.keep.directories = [ "/var/lib/bluetooth" ];
+    })
+    (lib.mkIf config.rach2.rdp.enable {
+      rach2.root.keep.directories = [ "/var/lib/rdp" ];
     })
     (lib.mkIf config.virtualisation.containerd.enable {
       rach2.root.keep.directories = [ "/var/lib/containerd" ];

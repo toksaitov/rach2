@@ -39,6 +39,10 @@ struct fuse_request {
     uint64_t interrupted; /* identity named by an INTERRUPT */
     int result;
     int noreply;
+    /* What a request sent in the background calls once it ends
+     * (`fuse_send_background`), with `done_argument`; NULL for none. */
+    void (*done)(void *argument);
+    void *done_argument;
     struct fuse_in in; /* request body follows in memory */
 };
 
@@ -51,6 +55,7 @@ struct fuse_conn {
     uint32_t max_write;
     uint32_t flags, flags2; /* what INIT offered and the daemon took */
     uint32_t max_pages;     /* of one READ or WRITE */
+    uint32_t pages_limit;   /* the most `max_pages` may be, the transport's */
     uint32_t max_readahead; /* bytes */
     int init_retried;
     uint32_t count;
@@ -164,9 +169,12 @@ static struct fuse_request *enqueue(struct fuse_conn *fc, uint32_t op, uint64_t 
     return r;
 }
 
-/** Remove a request, publish its result and give up the queue's reference. */
+/** Remove a request, publish its result, call its `done` and give up the
+ * queue's reference. */
 static void complete(struct fuse_conn *fc, struct fuse_request *r, int result)
 {
+    void (*done)(void *argument) = r->done;
+
     *r->link = r->next;
     if (r->next) {
         r->next->link = r->link;
@@ -176,6 +184,10 @@ static void complete(struct fuse_conn *fc, struct fuse_request *r, int result)
     r->state = FUSE_DONE;
     r->result = result;
     fc->count--;
+    r->done = NULL;
+    if (done) {
+        done(r->done_argument);
+    }
     request_put(r);
     wq_wake_all(&fc->clients);
 }
@@ -196,6 +208,9 @@ static void abort_with(struct fuse_conn *fc, int error)
     }
     wq_wake(&fc->device, WQ_HANGUP);
     wq_wake_all(&fc->clients);
+    if (fc->kick) {
+        fc->kick(fc->argument);
+    }
 }
 
 struct fuse_conn *fuse_conn_new(void (*kick)(void *), void *argument)
@@ -204,6 +219,7 @@ struct fuse_conn *fuse_conn_new(void (*kick)(void *), void *argument)
 
     if (fc) {
         fc->refs = 1;
+        fc->pages_limit = FUSE_MAX_MAX_PAGES;
         fc->limit = FUSE_REQUEST_LIMIT;
         fc->congestion = 3 * FUSE_REQUEST_LIMIT / 4;
         fc->userns = &init_userns;
@@ -389,6 +405,9 @@ static void init_limits(struct fuse_conn *fc, const struct fuse_init_out *out, u
     fc->max_pages = FUSE_DEFAULT_MAX_PAGES;
     if ((fc->flags & FUSE_MAX_PAGES) && len >= 30u && out->max_pages) {
         fc->max_pages = out->max_pages < FUSE_MAX_MAX_PAGES ? out->max_pages : FUSE_MAX_MAX_PAGES;
+    }
+    if (fc->max_pages > fc->pages_limit) {
+        fc->max_pages = fc->pages_limit;
     }
     fc->max_readahead =
         out->max_readahead < FUSE_READAHEAD_MAX ? out->max_readahead & ~4095u : FUSE_READAHEAD_MAX;
@@ -580,6 +599,22 @@ int fuse_reply(struct fuse_conn *fc, const struct fuse_out *out, const void *bod
     return answer(fc, r, out, body, len);
 }
 
+uint32_t fuse_reply_room(const struct fuse_request *r)
+{
+    if (r->in.opcode == FUSE_INIT) {
+        return (uint32_t)(sizeof(struct fuse_out) + sizeof(struct fuse_init_out));
+    }
+    return (uint32_t)sizeof(struct fuse_out) + r->max;
+}
+
+void fuse_conn_limit_pages(struct fuse_conn *fc, uint32_t pages)
+{
+    if (pages == 0) {
+        pages = 1;
+    }
+    fc->pages_limit = pages < FUSE_MAX_MAX_PAGES ? pages : FUSE_MAX_MAX_PAGES;
+}
+
 struct userns *fuse_conn_userns(const struct fuse_conn *fc)
 {
     return fc->userns;
@@ -746,6 +781,26 @@ int fuse_send_as(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct 
         r->in.unique = unique;
     }
     r->noreply = 1;
+    kick_transport(fc);
+    return 0;
+}
+
+int fuse_send_background(struct fuse_conn *fc, uint32_t op, uint64_t node,
+                         const struct fuse_args *args, void (*done)(void *argument), void *argument)
+{
+    struct fuse_request *r;
+
+    if (fc->state != FUSE_READY) {
+        return fc->error ? fc->error : -ENOTCONN;
+    }
+    r = enqueue(fc, op, node, args);
+    if (!r) {
+        return -ENOMEM;
+    }
+    r->min = args->min;
+    r->max = args->max;
+    r->done = done;
+    r->done_argument = argument;
     kick_transport(fc);
     return 0;
 }

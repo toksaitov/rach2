@@ -6,9 +6,10 @@ generation of ../../../nix/systemd/console.nix, in QEMU on the x86-64 kernel,
 logs in at the console as root and runs lines there, for most cases a guest
 script beside this file, whose `ok:` and `bad:` lines are its checks. A case
 judges the answers of systemd and of the kernel's files, never the time they
-took; a console that stays silent for SILENCE seconds ends it as stuck.
+took; a console that stays silent for SILENCE seconds ends it as stuck, unless
+`--patient` leaves the end of a stuck machine to whoever runs the script.
 
-Usage: python3 -I tests/system/systemd/check.py [--keep] DISK [CASE ...]
+Usage: python3 -I tests/system/systemd/check.py [--keep] [--patient] DISK [CASE ...]
 
 The cases are the functions below named case_*, all by default. Each prints
 `systemd: CASE: pass` or `systemd: CASE: fail: WHY`, and the status is 0 when
@@ -52,6 +53,9 @@ class Failed(Exception):
 class Machine:
     """An overlay of the disk and the QEMU that boots it."""
 
+    # The seconds of silence that end a machine as stuck, None for no end.
+    silence = SILENCE
+
     def __init__(self, work, disk):
         self.work = work
         self.log = os.path.join(work, "console")
@@ -77,9 +81,14 @@ class Machine:
              "-drive", "file=%s,format=raw,if=virtio,readonly=on" % self.script,
              "-nic", network, "-device", "virtio-rng-pci",
              "-serial", "stdio", *devices],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            cwd=self.work)
         self.heard = time.monotonic()
         threading.Thread(target=self.listen, args=(self.qemu,), daemon=True).start()
+
+    def stuck(self):
+        """Whether the console has been silent for longer than a live machine is."""
+        return self.silence is not None and time.monotonic() - self.heard > self.silence
 
     def listen(self, qemu):
         """Add what `qemu` prints to the text and the log, until it ends."""
@@ -105,8 +114,8 @@ class Machine:
                 return found
             if ended:
                 raise Failed("the machine ended before '%s'" % want)
-            if time.monotonic() - self.heard > SILENCE:
-                raise Failed("%d s of silence before '%s'" % (SILENCE, want))
+            if self.stuck():
+                raise Failed("%d s of silence before '%s'" % (self.silence, want))
             time.sleep(0.05)
 
     def type(self, line):
@@ -148,8 +157,8 @@ class Machine:
     def ended(self):
         """Wait until the machine has switched itself off."""
         while self.qemu.poll() is None:
-            if time.monotonic() - self.heard > SILENCE:
-                raise Failed("%d s of silence before the power went off" % SILENCE)
+            if self.stuck():
+                raise Failed("%d s of silence before the power went off" % self.silence)
             time.sleep(0.05)
 
     def cut(self):
@@ -206,17 +215,20 @@ def qmp(stream, command, **args):
 
 def case_udev(m):
     """Find the boot devices and apply a rule to a USB keyboard added later."""
-    monitor = os.path.join(m.work, "qmp")
+    # The socket is named from QEMU's directory, which is the case's, and from
+    # a descriptor of it here, since its whole path may be too long for one.
     devices = SEAT_DEVICES + ("-audiodev", "none,id=silent", "-device", "intel-hda",
                               "-device", "hda-duplex,audiodev=silent", "-qmp",
-                              "unix:%s,server=on,wait=off" % monitor)
+                              "unix:qmp,server=on,wait=off")
     run_script(m, "udev", devices)
     rule = ('ACTION=="add", SUBSYSTEM=="input", KERNEL=="event*", OWNER="test", '
             'GROUP="input", MODE="0640", SYMLINK+="rach2-udev-hot"')
     checked(m, "mkdir -p /run/udev/rules.d && printf '%s\\n' " + shlex.quote(rule)
             + " > /run/udev/rules.d/99-rach2-hot.rules && udevadm control --reload")
     with socket.socket(socket.AF_UNIX) as connection:
-        connection.connect(monitor)
+        here = os.open(m.work, os.O_RDONLY)
+        connection.connect("/proc/self/fd/%d/qmp" % here)
+        os.close(here)
         with connection.makefile("rwb", buffering=0) as stream:
             hello = json.loads(stream.readline())
             if "QMP" not in hello:
@@ -355,9 +367,11 @@ def main(args):
     """Run the cases `args` names; returns the exit status."""
     cases = {k[5:]: f for k, f in globals().items() if k.startswith("case_")}
     keep = "--keep" in args
-    args = [a for a in args if a != "--keep"]
+    if "--patient" in args:
+        Machine.silence = None
+    args = [a for a in args if a not in ("--keep", "--patient")]
     if not args or [a for a in args[1:] if a not in cases]:
-        print("usage: check.py [--keep] DISK [CASE ...]", file=sys.stderr)
+        print("usage: check.py [--keep] [--patient] DISK [CASE ...]", file=sys.stderr)
         return 2
     for f in (args[0], KERNEL, os.path.join(REPO, "krffs", PASSWORD["root"])):
         if not os.path.exists(f):

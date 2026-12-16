@@ -130,6 +130,19 @@ by default.
 .El
 .Sh FILES
 .Bl -tag -width Ds
+.It Pa /etc/nixos/configuration.nix
+The machine's configuration, with its installed modules in the
+.Va imports
+list.
+Add another module to that list and run
+.Ql nixos-rebuild build
+to build the configuration before switching.
+.It Pa /etc/nixos/system.nix
+The pinned system definition used by
+.Nm nixos-rebuild .
+Both files and the rest of
+.Pa /etc/nixos
+are kept with either kind of root.
 .It Pa /etc/rach2/generation
 The running generation's store path, on the root image.
 .It Pa /etc/rach2/generation.candidate , /etc/rach2/generation.fallback

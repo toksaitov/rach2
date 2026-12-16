@@ -521,6 +521,9 @@ void ns_reaper_gone(const process_t *p);
  */
 struct ns_common *ns_of(const process_t *p, int kind);
 
+/** Take a reference to `c`, which `ns_put` drops. */
+void ns_get(struct ns_common *c);
+
 /**
  * Drop a reference to `c`, which may be NULL. The last one frees the
  * namespace and does what the end of its kind does: a mount namespace's

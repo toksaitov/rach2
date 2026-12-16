@@ -732,6 +732,24 @@ int32_t fifo_attach(struct fd_entry *e, const void *mnt, uint64_t ino, int flags
     return -ENXIO;
 }
 
+/** No row opens a pipe's end again by its link, so none is one of
+ * pipe(2)'s for it: 0. */
+int pipe_anonymous(const struct fd_entry *e)
+{
+    (void)e;
+    return 0;
+}
+
+/** No row opens a pipe again through its descriptor's link. */
+int32_t pipe_reopen(struct fd_entry *e, const struct fd_entry *src, int flags)
+{
+    (void)e;
+    (void)src;
+    (void)flags;
+    check(0, "unexpected pipe reopen");
+    return -ENXIO;
+}
+
 /** The device row's /dev name, "dri/card0"; any other row fails. */
 const char *devfs_name_of(int block, uint32_t rdev)
 {
@@ -2694,6 +2712,22 @@ int procfs_open_ns(int pid, int kind, int flags)
     (void)kind;
     (void)flags;
     return -ENOENT;
+}
+
+/** No row's mount is nsfs, so no namespace is held through it. */
+const struct vfs_type vfs_nsfs_type = {.name = "nsfs"};
+
+/** Nothing: the model's namespaces are the first ones. */
+void ns_get(struct ns_common *c)
+{
+    (void)c;
+}
+
+/** NULL: the model has no file of a namespace. */
+struct ns_common *nsfs_node_ns(void *node)
+{
+    (void)node;
+    return NULL;
 }
 
 /** No proc data file has a private mode in the model. */

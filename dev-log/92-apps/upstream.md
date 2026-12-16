@@ -145,6 +145,116 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Status: unreported.
 * Next: try curl's current master, find the commit after 8.14.1 that brought it, then report it.
 
+## LibreOffice shows the language of LC_MESSAGES and passes over LANGUAGE
+
+* Project: LibreOffice 26.8.3 for Linux amd64, `LibreOffice_26.8.3_Linux_x86-64_deb.tar.gz`, SHA-256 `e7cd3538e85818ff9dd9bb65386769fde927011242aace5a144989f4000dcabf`, with its Russian interface pack, `LibreOffice_26.8.3_Linux_x86-64_deb_langpack_ru.tar.gz`, SHA-256 `bd272a153232dcfe7fadeffea235087939bce072458441d59285e70b0232b84e`.
+* Fails: LibreOffice takes the language of its menus from the locale of LC_MESSAGES and reads no further. With `LANG=ky_KG.UTF-8` it opens in English, though its Russian pack is installed, whether `LANGUAGE` is `ky:ru`, as gettext's programs read it to show Russian, or `ru` alone; with `LC_MESSAGES=ru_RU.UTF-8` beside the same `LANG` it opens in Russian whatever `LANGUAGE` says. The code that chooses the language is missing: LibreOffice's source was not read.
+* Found: 2026-12-16 on the testing host, in milestone 92 (#6291), in the Linux reference guest, while making LibreOffice follow a Kyrgyz session.
+* Reproduction: `sh nix/reference/run.sh start nix/apps/libreoffice/default.nix`, then in the session `env LANG=ky_KG.UTF-8 LANGUAGE=ru .../opt/libreoffice26.8/program/soffice --writer` opens in English, and `env LANG=ky_KG.UTF-8 LANGUAGE=ky:ru LC_MESSAGES=ru_RU.UTF-8 .../soffice --writer` in Russian, with Kyrgyz as the document's language.
+* Evidence: not kept in the tree; the environments were read from `/proc/PID/environ` of `soffice.bin` and the languages from pictures of the screen.
+* Rach2: the launcher sets `LC_MESSAGES` to the locale of the first language in `LANGUAGE` that LibreOffice has, by `rach2.apps.libreoffice.locales`, in the commit that adds `locales` to `nix/compat/default.nix`.
+* Status: unreported.
+* Next: find in LibreOffice's source where the language of the menus is chosen, in `desktop/source/app/langselect.cxx` and the locale backend of `shell/`, and whether it means to read `LANGUAGE`; check master; then report.
+
+## Firefox leaves its welcome page in English when it updates a language pack under it
+
+* Project: Firefox 162.0, nixpkgs' `firefox-unwrapped-162.0` at nixpkgs `39b5f66b5e5b`, with Mozilla's Russian language pack for it, `ru.xpi` of release 162.0, SHA-256 `0z/zcZmxU94IRutISFBLoLumXbzZ7znTz1UB5niGoNo=` in base64.
+* Fails: in a new profile whose Russian pack Firefox installed from its distribution directory as it started, the welcome page opens in Russian, and about a minute later its title and text turn English, and were still English half a minute after that, while the menus and the address bar stay Russian. In that minute the add-on update timer had replaced the pack in the profile with Mozilla's newer build of it for 162.0: the file grew from 638,089 to 638,158 bytes. With updates of the pack turned off, the page stayed Russian past two minutes. The code that leaves the page untranslated is missing: Firefox's source was not traced.
+* Found: 2026-12-16 on the testing host, in milestone 92 (#6291), in the Linux reference guest, in a Russian and in a Kyrgyz session, with Firefox started from the dock.
+* Reproduction: the reference with `nix/locales/default.nix` less its `updates_disabled` policy, a Russian session, no `~/.config/mozilla`; start Firefox and watch the welcome page for 90 s.
+* Evidence: not kept in the tree; the pack's size and mode in the profile's `extensions/`, `app.update.lastUpdateTime.addon-background-update-timer` in `prefs.js`, and pictures of the screen at 30 and 90 s.
+* Rach2: the system's policy turns off updates of the Russian pack, which changes with Firefox through Nix, in the commit that adds the pack to `nix/locales/default.nix`.
+* Status: unreported.
+* Next: reproduce on Mozilla's own build of the current release with a pack installed by hand and an update offered, and see whether the page follows the second `intl:app-locales-changed`; then report.
+
+## Telegram Desktop ends on a null pointer where no keymaps are installed
+
+* Project: Telegram Desktop 7.5.3 for Linux, from telegram.org, SHA-256 `41e235af345d56fc4196c83710d7dc1fc1b3297a56731c04c26ff5599bc916a5`, with the libxkbcommon it carries, whose version is missing.
+* Fails: the program ends on a null pointer as its first window opens when `/usr/share/X11/xkb` does not exist. Its own libxkbcommon looks for the keymaps there. The address, and the code that follows the null pointer, are missing.
+* Found: 2026-12-15 on the testing host, in milestone 92 (task 6054), on the Linux reference.
+* Reproduction: on a NixOS system with nix-ld and no `/usr/share/X11/xkb`, unpack the archive and start `Telegram` in a Wayland session.
+* Evidence: `nix/compat/default.nix`, the comment on `/usr/share/X11/xkb`. The trace of the crash was not kept.
+* Rach2: `nix/compat/default.nix` links `/usr/share/X11/xkb` to xkeyboard-config's keymaps, since `81dac8014` on the reference and `a8b3a1d90` in the system.
+* Status: unreported.
+* Next: take a backtrace with the link removed, try the current release, and report it with the failed load of the keymap named.
+
+## NixOS's Docker module leaves nft out of dockerd's path
+
+* Project: nixpkgs' source at `39b5f66b5e5b`, its module `nixos/modules/virtualisation/docker.nix`, with Docker 29.10.1.
+* Fails: with `virtualisation.docker.daemon.settings."firewall-backend" = "nftables"`, dockerd ends at its start with "failed to find nft tool". The unit's `path` has `kmod`, ZFS where it is the storage driver, and `extraPackages` (`docker.nix:233`), so the program that the setting needs is not found.
+* Found: 2026-12-15 on the testing host, in milestone 92 (task 6107), on the Linux reference.
+* Reproduction: enable Docker in a NixOS configuration with that setting and no `extraPackages`, and read `journalctl -u docker`.
+* Evidence: `nix/containers/default.nix`, and the module's lines above.
+* Rach2: `nix/containers/default.nix` sets `virtualisation.docker.extraPackages = [ pkgs.nftables ]`, since `6befaee74`.
+* Status: unreported.
+* Next: check nixpkgs' master, then propose that the module add `nftables` to the path when the setting asks for it.
+
+## Prism Launcher's AppImage looks for FUSE's helper in /usr/bin alone
+
+* Project: the AppImage runtime inside `PrismLauncher-Linux-x86_64.AppImage` of Prism Launcher 12.0.0, SHA-256 `272c0a3278a8035dd3fcee9dc124783cc27d4c8b9f820684704034b0786b6863`. The runtime's own version is missing.
+* Fails: the AppImage does not mount itself on a system whose `fusermount3` is not in `/usr/bin`. The FUSE library inside it tries `/usr/bin/fusermount3` and then `/usr/bin/fusermount`, and does not search `PATH`. It also opens the file for reading to see whether it is there, so a helper that users may execute but not read, as NixOS installs it, counts as missing.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 6292), on the Linux reference.
+* Reproduction: `sh nix/apps/prism/prove.sh appimage` on a system without the two links that `nix/compat/default.nix` makes; with them it passes.
+* Evidence: `nix/apps/prism/prove.sh`, and the comment on `programs.fuse.enable` in `nix/compat/default.nix`.
+* Rach2: `nix/compat/default.nix` links both names into `/usr/bin` and lets users read the helper, since `91f459c35`. `FUSERMOUNT_PROG` also names the helper to this runtime.
+* Status: unreported.
+* Next: find the runtime's version, check the AppImage project's current one, and propose a search of `PATH` with a test for execution in place of the open.
+
+## ctr reports a failed resize when a command with a terminal ends at once
+
+* Project: containerd 2.4.1, nixpkgs' source at `39b5f66b5e5b`, SHA-256 `wp4cP3kYm1k9ZPj9B37dQx8//1Ept8aIfZseob9Nyv0=` in base64.
+* Fails: `ctr task exec -t` sometimes prints an error, "resize pty", after the output of a command that ran well. It starts the process and then sets the terminal's size (`cmd/ctr/commands/tasks/exec.go:180`, `tasks_unix.go:50`), and logs an error when the process has ended in between. The exit status is right.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 6198).
+* Reproduction: `script -qec 'ctr task exec -t --exec-id e1 TASK /bin/busybox tty' /dev/null`, repeated; the complaint depends on which comes first. How often it comes is missing.
+* Evidence: `tests/system/containers/runtime/engine/guest.sh`, the comment on `ctr exec -t`. From the code, Linux has it too; it was not looked for there.
+* Rach2: nothing in the system. The check reads the first line alone.
+* Status: unreported.
+* Next: count it on Linux, then propose that `HandleConsoleResize` pass over an error that says the process is gone.
+
+## Parole shows a video in a second window on Wayland
+
+* Project: Parole 4.20.0, nixpkgs' source at `39b5f66b5e5b`, SHA-256 `I1wZsuZ/NM5bH6QTJpwd5WL9cIGNtkAxA2j5vhhdaTE=` in base64, under labwc 0.20.2.
+* Fails: a video opens in two windows, the bare picture in one and the controls in another behind it, whose own picture is black. Closing the picture says "GStreamer backend error: Output window was closed". Parole gives GStreamer's sink its window on X11 alone (`src/gst/parole-gst.c:429`), so on Wayland the sink opens a window of its own. The build option `ENABLE_WAYLAND` (`meson.build:90`) is used by no source file.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 6290), by the user test on the Linux reference.
+* Reproduction: open an MP4 file in Parole in a Wayland session.
+* Evidence: the tester's table on task 6295's issue on GitHub. The pictures are not kept in the tree.
+* Rach2: `nix/desktop/` opens a video in VLC, or in mpv where VLC is not installed, since `94cd26948`.
+* Status: unreported.
+* Next: check Parole's master for a sink that draws in a GTK widget, and otherwise report it.
+
+## xfce4-panel's hidden strip maps again and again under a resting pointer
+
+* Project: xfce4-panel 4.20.8, nixpkgs' source at `39b5f66b5e5b`, SHA-256 `Q+QV0NFM3vL92o6ApPI9qmkkmZiqyjo/Q+lRHLudtGg=` in base64, under labwc 0.20.2 with gtk-layer-shell 0.10.1.
+* Fails: while the dock is hidden and the pointer rests on the screen's bottom edge, the thin strip that waits for the pointer maps again about every 229 ms. The cause is missing.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 6285), with labwc's `--debug` log.
+* Reproduction: `sh nix/reference/run.sh start`, with labwc run with `--debug`; maximize a window, so that the dock hides, leave the pointer on the bottom edge and watch the log for `new layer_surface`.
+* Evidence: the tester's note on task 6285's issue on GitHub. It comes with and without `nix/desktop/panel-keyboard.patch`.
+* Rach2: nothing. The strip takes no keyboard, so no key is lost.
+* Status: unreported.
+* Next: trace the panel's enter and leave events against the maps, and measure what it costs in processor time before reporting it.
+
+## Prism Launcher's first start takes no language chosen in Quick Setup
+
+* Project: Prism Launcher 12.0.0, the portable release `PrismLauncher-Linux-Qt6-Portable-12.0.0.tar.gz`, SHA-256 `2a3e849fa41c1b19721c13d8b9a4058eb883ba75bcd8986982811fbb5b4390bb`.
+* Fails: with a fresh data directory, a language chosen in Quick Setup or in Settings is saved and its file downloaded, but the launcher stays in English until it starts again. `Language` is empty at the start, so `m_noLanguageSet` is still false when the index arrives (`launcher/translations/TranslationsModel.cpp:209`), and the change of the directory that the index's link raises comes after it and selects the empty language, which sets `m_noLanguageSet` for good (`:447`). From then on a change of the directory no longer reads it again (`:197`), so a downloaded `mmc_ru.qm` is never taken as the language's file and `selectLanguage` loads nothing. The order is Qt's: the poll after the link returns the inotify descriptor ready, and the queued success of the download is delivered first.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 92-33), on Rach2's installed desktop in QEMU, while recording Prism's languages.
+* Reproduction: start `prismlauncher --dir DIR` with DIR empty, choose русский on Quick Setup's first page, and finish it. The pages and the main window stay English; the log has `Got translation: "ru"` and no `Loading Application Language File`. Start it again with the same DIR and it is Russian.
+* Evidence: not kept in the tree. Under strace the index came by `openat(O_TMPFILE)` and `linkat`, then one `poll` returned the eventfd and the inotify descriptor both ready, and the log has `Got translations index!` before `Dir changed` and `Selected invalid language ""`.
+* Rach2: nothing. The Readme of `nix/apps/prism` says the language takes effect at the next start.
+* Status: unreported.
+* Next: check Prism's develop branch for a change to `indexReceived` or `translationDirChanged`, try the same steps on Linux, then report it with the order of events above.
+
+## portal-wlr can lose the left edge of merged screen damage
+
+* Project: xdg-desktop-portal-wlr 0.7.1, `xdg-desktop-portal-wlr_0.7.1.orig.tar.xz`, SHA-256 `209a73a6973f749425596bd242e9d4064177562975ef4d535697eb6788fa252c`.
+* Fails: `merge_damage` in `src/screencast/screencast_common.c:425` compares the first rectangle's x with the second rectangle's y when choosing the left edge. If the first begins at x=20 and the second at x=80, y=10, the merged rectangle starts at x=80 and misses the first rectangle.
+* Found: December 16, 2026, during the source inspection recorded in task #6074.
+* Reproduction: Start screen sharing on a wlroots compositor. Make more than four disjoint changes in one update so the fourth and fifth rectangles have the coordinates above. Compare the producer's video-damage metadata with the copied pixels.
+* Evidence: `vendor/gnu/portal-wlr/sources.txt` pins the archive. Its `src/screencast/wlr_screencast.c:206-209` merges each rectangle after the fourth into the fourth.
+* Rach2: `rdp/capture/pipewire.c` compares mapped frames with the preceding picture and marks DMA-BUF frames wholly changed. The direct compositor source receives the compositor's damage.
+* Status: unreported.
+* Next: Check the current upstream source and reproduce the metadata fault with a running compositor before reporting.
+
 ## gnome-keyring does not put a keyring made by PAM's unlock on the bus
 
 * Project: gnome-keyring 50.0, nixpkgs' `gnome-keyring-50.0.tar.xz`.
@@ -155,3 +265,14 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: `nix/desktop/login.py` starts the daemon a second time when the keyring it has unlocked is not on the bus.
 * Status: unreported.
 * Next: check gnome-keyring's main branch, then report it with the two places above.
+
+## alsa-lib's OSS plugin takes neither the buffer OSS grants nor the room its user waits for
+
+* Project: alsa-plugins 1.2.12, `alsa-plugins-1.2.12.tar.bz2`, SHA-256 `7bd8a83d304e8e2d86a25895d8dcb0ef0245a8df32e271959cdbdc6af39b66f2`, its `oss/pcm_oss.c`.
+* Fails: `oss_hw_params` asks for the fragments by `SNDCTL_DSP_SETFRAGMENT` and never reads with `SNDCTL_DSP_GETOSPACE` how many it was granted, so on a device that grants another count its positions wrap at the wrong place. The plugin also gives the device's descriptor to poll as it is and has no `poll_revents`: poll is ready with one fragment free, whatever `avail_min` is, and PipeWire in its interrupt mode, which waits until half the buffer is free, is woken again and again without writing.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 92-30), with PipeWire 1.6.12 on Rach2's `/dev/dsp`.
+* Reproduction: a PipeWire `api.alsa.pcm.sink` on `pcm.x { type oss }` with `api.alsa.disable-tsched = true` and 8 periods of 1024 frames; play 5 s of sound and read PipeWire's processor time, which was 4 to 5 s. With 3 periods, where Rach2 grants 5, the offsets disagree.
+* Evidence: the two figures above and the plugin's source. Not tried on Linux's OSS emulation.
+* Rach2: `nix/system/sound.nix` has PipeWire keep time by its own timers, and asks for 16 periods, which the kernel grants.
+* Status: unreported.
+* Next: check the project's master, try it on Linux's `snd-pcm-oss`, then report it.

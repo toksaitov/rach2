@@ -22,7 +22,11 @@ printf 'a-password\n' | build/rdp/rdp-cred -f creds -p rdpd.pid add -s "$(id -un
 build/rdp/rdpd -c cert.pem -k key.pem -a 127.0.0.1 -p 0 -f creds -r run -P rdpd.pid
 ```
 
-The desktop for now is `memory`, a page drawn in memory: the bar names the user and the keyboard layout, typed text goes onto the page, each click leaves a mark of its button's colour (red, green, blue), Ctrl+C copies the page to the clipboard, Ctrl+V pastes the client's clipboard, F5 plays a tone, and Ctrl+Shift+Q logs out.
+On the installed system set `rach2.rdp.enable = true` and switch to the new generation. Put the certificate chain and private key in `/var/lib/rdp/cert.pem` and `/var/lib/rdp/key.pem`, or set `rach2.rdp.certificate` and `rach2.rdp.key` to their absolute paths. Create `/var/lib/rdp` with mode 0700, keep the private key readable only by root, and use `rdp-cred add USER` as root to enrol a user. Run `systemctl start rdpd` after placing the files. On subsequent boots the listener starts whenever both files exist, before any local login. The firewall opens its TCP port only with `rach2.rdp.openFirewall = true` or an explicit firewall rule. A root in memory keeps `/var/lib/rdp`, including enrolments.
+
+On an installed system with the desktop enabled, each enrolled user gets a private Xfce session on a headless labwc output. Its keyboard, pointer, text clipboard and sound belong to that session. Disconnecting leaves its windows open. Set `rach2.rdp.renderNode = "/dev/dri/renderD128"` to try VA-API before software. The listener's connection account then uses the render group. The active codec and encoder are in `journalctl -b -u rdpd`.
+
+The standalone listener defaults to `memory`, a page drawn in memory. Its bar names the user and keyboard layout, typed text goes onto the page, each click leaves a mark of its button's colour (red, green, blue), Ctrl+C copies the page to the clipboard, Ctrl+V pastes the client's clipboard, F5 plays a tone, and Ctrl+Shift+Q logs out. Set `rach2.rdp.desktop = "memory"` to use it on an installed desktop.
 
 `rdp-capdump SOURCE ARG [COUNT [OUT.ppm]]` takes COUNT frames, one by default, from the capture source SOURCE opened with ARG, prints a line for each with its size, its damage and its time from the first, and writes the last as a PPM picture. `rdp-capdump memory 1366x768@60 120` takes two seconds of the memory desktop's test pattern.
 
@@ -38,11 +42,21 @@ The desktop for now is `memory`, a page drawn in memory: the bar names the user 
 
 The memory source, `memory`, is a desktop drawn in memory, `WIDTHxHEIGHT`, which whatever draws there changes with `rdp_memory_pixels`, `rdp_memory_damage` and `rdp_memory_cursor`; `WIDTHxHEIGHT@FPS` has it draw a moving test pattern FPS times a second.
 
+The `pipewire` source opens `NODE[@FD][,linear|,y-tiled]`. NODE is the video node number and FD is the already open PipeWire remote descriptor from the desktop's ScreenCast portal, inherited by the process. Omit FD to use the session's PipeWire remote. Without a modifier suffix the source asks for mapped RGB; with one it also offers that DMA-BUF layout. It holds the producer's newest complete buffer and borrows DMA-BUF planes until the frame is released. DMA-BUF capture exports the producer's write fence when the buffer supports it, and otherwise uses implicit synchronization. The source compares mapped RGB against the previous picture, so omissions or errors in the producer's damage cannot leave stale pixels. It sends a DMA-BUF picture with full damage. Cursor metadata, when the producer offers it, travels separately. [PipeWire video stream](https://docs.pipewire.org/video-play_8c-example.html)
+
+The `wayland` source uses the compositor's wlr-screencopy protocol and shared-memory buffers. Its argument is `default` for the first output, or a Wayland registry number. Add `+cursor` to have the compositor draw the cursor into the picture. A request waits for the compositor's completed buffer and, after the first copy, for its damage events. The source uses the coordinates of the damaged destination when an area moves. [wlr-screencopy protocol](https://github.com/swaywm/wlr-protocols/blob/master/unstable/wlr-screencopy-unstable-v1.xml)
+
+`rdp-portal memory|linear|y-tiled TOOL [ARG ...]` uses the desktop's ScreenCast portal to authorize a monitor and runs TOOL with `pipewire NODE@FD` inserted ahead of its arguments. The portal session stays open until TOOL exits. The tool can be `rdp-capdump` for raw capture or `rdp-encodebench` for H.264.
+
+`rdp-encodebench SOURCE ARG ENCODER 420|444|444v2 FPS FRAMES [OUT.h264]` writes one CSV row per desktop picture. Capture, conversion, encoding and the optional output sink are ages in microseconds from the producer's monotonic time stamp. Copy counts cover CPU download from a tiled surface and NV12 upload to VA. The summary gives process CPU time, output bytes, missed request slots and encoder fallbacks. `auto` tries the encoders in registry order and moves to the next one if coding fails. The resulting bitstreams are one Annex B sequence, including both views in decoding order for AVC444. The benchmark measures its local sink.
+
 [`session/proto.h`](session/proto.h) is the protocol between the three processes: one packet of a `SOCK_SEQPACKET` socket a message, with the descriptors it passes. A session's frames cross as descriptors of their memfds or GPU buffers, which the connection maps once and reuses; input, the cursor, the clipboard's text, sound and the microphone cross as messages.
 
 The credentials file is `NAME:UID:HASH[:PERMS]` a line, as [rdp-cred(8)](../man/man8/rdp-cred.8) gives it.
 
 ## Sources and license
+
+The XML files in `capture/` are the upstream wlroots and wlr-protocols descriptions, with their licenses in the files.
 
 The protocol is FreeRDP's, 3.34.2, with OpenH264 2.7.0 for H.264 in software, built by [`vendor/freerdp/`](../vendor/freerdp/Readme.md) with four local patches, which its Readme describes. Both are pinned in `vendor/gnu/sources-extra.txt`. The memory desktop draws with GNU Unifont through [`term/unifont.c`](../term/unifont.c).
 
@@ -54,6 +68,8 @@ The protocol is FreeRDP's, 3.34.2, with OpenH264 2.7.0 for H.264 in software, bu
 
 A session outlives its connections. When a connection ends, the session keeps the desktop and waits; the next connection of the user takes it, and one that comes while another is attached replaces it, which then tells its client that another connection took the session. Killing a connection's process ends only that client's connection: `rdpd` reaps it, and the session takes the next. A session ends when its user logs out, and its connection tells the client so.
 
+For Xfce the session starts a compositor, a session bus and an audio sink as the enrolled user. Its sockets are in `RUNDIR/runtime-UID`, separate from the runtime directory of a local login. The compositor draws into memory. The session asks its capture source for the headless output and sends input to that compositor's virtual keyboard and pointer. Xfce's logout ends the compositor, and the session closes its connection and audio processes.
+
 ### Authentication
 
 Only network-level authentication is offered, so that no desktop and no session exist for a client that has not proved the password. NTLMv2 proves a password with an HMAC keyed by the user's NT hash, which is MD4 of the password and cannot be had from the account's own password hash, so each user is enrolled with an RDP password whose NT hash `rdpd` keeps. The connection's FreeRDP gets the client's NTLMv2 response, and the local patch hands it, with the user's name and domain, the server's challenge and the client's blob, to a callback, which sends it to `rdpd`. `rdpd` computes the expected NTProofStr in [`auth/ntlm.c`](auth/ntlm.c), compares it in constant time and, when it matches, gives back the session base key alone, with which FreeRDP finishes CredSSP. A wrong answer is told a second later, and the third closes the connection. The connection then requires the delegated credentials to name the same user, and wipes the password they carry.
@@ -64,14 +80,18 @@ Only network-level authentication is offered, so that no desktop and no session 
 
 The connection offers the graphics pipeline ([MS-RDPEGFX]) and picks from the client's capability sets: AVC444v2 from version 10.1 on unless the client is a thin client or has AVC off, AVC444 on 10.0, AVC420 on 8.1 when the client has it and on 10.x thin clients, Progressive where AVC is off, and Planar on 8.0. H.264 comes from the first encoder of `rdp_encoders` that takes the frame, and else from FreeRDP's software coder over OpenH264. A client without the pipeline gets 32-bit bitmaps, compressed as Planar, in tiles of 64 pixels. FreeRDP's AVC444 coder puts a chroma-only frame in the second stream, which the wire wants first; the connection swaps them, and `dev-log/upstream.md` indexes the fault.
 
-The client's acknowledgements govern the frames. At most `in_flight_max` frames, between one and four, are unacknowledged at once; the connection asks its session for a frame only when one may be sent, the client's socket is not blocked and has under 512 KiB unsent, and at most 30 times a second. A capture that cannot be sent is given back unsent, its damage carried to the next, so that the picture sent is never an old one. A frame the encoder skips to keep its rate goes the same way, and is asked for again a frame's time later though nothing new changed, so that what it held is never lost; of an AVC444 frame's two views neither is ever skipped. Each acknowledgement times its frame. The smoothed round trip is compared with the link's best, the least round trip of a frame sent with no other in flight in the last ten seconds: when it exceeds twice the best by 80 ms, when the client reports more than two frames queued, or when TCP sent a segment again, the frames in flight and the H.264 rate drop by a step, at most every half second; while frames come back within 30 ms of the best, they rise slowly. The rate scales with the desktop's area, and carries over a resize in that proportion.
+The encoders take RGB and use limited-range BT.709. `vaapi-prime` imports a single linear or Intel Y-tiled XRGB8888 plane through legacy DRM PRIME and uses VA video processing for AVC420. `vaapi-egl` exports VA's NV12 surfaces through PRIME_2 and renders into their Y and UV planes. `vaapi-upload` converts on the CPU and uploads the NV12 surfaces. `software` converts on the CPU and codes with x264. Both CPU paths read linear DMA-BUFs under CPU-access synchronization and use EGL readback for tiled ones. `RDP_RENDER_NODE` selects the node for VA and EGL, by default `/dev/dri/renderD128`. [VA-API surface interfaces](https://intel.github.io/libva/group__api__core.html)
+
+AVC420 sends one picture at the desktop size, which must be even. AVC444 sends a luma view and a packed chroma view through the same H.264 encoder, with zero B-frames. The two views repeat the edge pixels out to the next whole macroblock. The RDP regions use the visible desktop dimensions. After an encoding error or a rate change, encoding begins again with an IDR. [AVC444v2 stream combination](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/781406c3-5e24-4f2b-b6ff-42b76bf64f6d)
+
+The client's acknowledgements govern the frames. At most `in_flight_max` frames, between one and four, are unacknowledged at once. The connection asks its session for a frame only when one may be sent, the client's socket is not blocked and has under 512 KiB unsent, and at most 30 times a second by default. `rdpd -F 60`, or `rach2.rdp.maxFrameRate = 60` on the installed system, raises that ceiling to 60. A capture that cannot be sent is given back unsent, its damage carried to the next, so that the picture sent is never an old one. A frame the encoder skips to keep its rate goes the same way, and is asked for again a frame's time later though nothing new changed, so that what it held is never lost; of an AVC444 frame's two views neither is ever skipped. Each acknowledgement times its frame. The smoothed round trip is compared with the link's best, the least round trip of a frame sent with no other in flight in the last ten seconds: when it exceeds twice the best by 80 ms, when the client reports more than two frames queued, or when TCP sent a segment again, the frames in flight and the H.264 rate drop by a step, at most every half second; while frames come back within 30 ms of the best, they rise slowly. The rate scales with the desktop's area, and carries over a resize in that proportion.
 
 Keys, the pointer and the client's other input are read before frames on every turn of the loop. The pointer's shape goes as a cursor, up to 96 pixels as a colour pointer and larger as a large pointer.
 
 ### Channels
 
-* Clipboard ([MS-RDPECLIP]): text in both directions as `CF_UNICODETEXT`. A copy on either side is offered to the other, and the text crosses only when the other side pastes.
-* Sound ([MS-RDPEA]): PCM at 48 kHz, two channels, 16 bits, to a client that plays it.
+* Clipboard ([MS-RDPECLIP]): text in both directions as `CF_UNICODETEXT`. The server offers local text to the client and sends it on request. The private Wayland desktop claims the selection when the client offers text and supplies it when a program pastes.
+* Sound ([MS-RDPEA]): PCM at 48 kHz, two channels, 16 bits, to a client that plays it. The private desktop skips silent packets.
 * Microphone ([MS-RDPEAI]): opened only for a user with the `microphone` permission, as PCM at 48 kHz, one channel, 16 bits.
 * Display control ([MS-RDPEDISP]): the client's primary monitor's size becomes the desktop's, its width rounded down to even; a side outside 200 to 8192 pixels leaves the size as it was.
 * Keyboard: the client's layout chooses the session's table, US English, Russian (0x0419) or Kyrgyz (0x0440), and characters an input method types arrive as Unicode.
@@ -80,9 +100,15 @@ Keys, the pointer and the client's other input are read before frames on every t
 
 `make -C rdp` builds `capture`, `server` and `probe`. The server needs the host's OpenSSL for `rdpd` and `rdp-cred`, and the staged FreeRDP for `rdp-connection` and the tests' programs, which find its libraries through their run path, `$ORIGIN/../vendor/freerdp/lib`. `make -C rdp freerdp` builds FreeRDP alone. `make -C rdp clean` removes `build/rdp/`.
 
+The PipeWire source needs pkg-config modules `libpipewire-0.3` and `libdrm`. The Wayland source needs `wayland-client` and `wayland-scanner`. Programs linking `librdpcapture.a` with the registry also link the libraries of the sources built into it.
+
+The Xfce bridge also needs `xkbcommon`. The installed generation supplies the session launcher and `wlr-randr` for display changes.
+
+The encoder and its measurement tool need pkg-config modules `libavcodec`, `libavutil`, `libva`, `libdrm`, `egl`, `glesv2` and `gbm`. FFmpeg must include `h264_vaapi` for hardware and `libx264` for software. The portal tool needs `gio-unix-2.0`.
+
 ## Limits
 
-* The desktop is the memory desktop. A user's real desktop, a compositor's or PipeWire's, comes through the capture interface's other sources, and the machine's own screen is refused even with the `screen` permission.
+* The Xfce session has a private output and playback sink. Microphone input is available to the memory desktop. The machine's own screen is refused even with the `screen` permission.
 * TCP only; FreeRDP's server UDP is not offered.
 * One session a user, and a user's connections take turns at it.
 * A client must take 32-bit colour or the graphics pipeline.
@@ -100,4 +126,4 @@ Keys, the pointer and the client's other input are read before frames on every t
 * Graphics: each codec, AVC444v2, AVC444, AVC420 by a thin client and by version 8.1, Progressive, Planar and bitmaps, draws the desktop; AVC444v2 keeps the colours at widths of 1366 and 1360 pixels, which are no multiples of 32; a burst of 200 clicks with the client not reading leaves the picture caught up; over a link of 120 ms and 200 kbit/s the picture follows the input and the server measures the delay; and at the lowest rate, where OpenH264 skips pictures, every mark clicked reaches the client, whose screen is then what a new connection shows.
 * Sessions: automatic reconnection after the connection's process is killed, an ordinary second logon, a connection that replaces another, a logout that ends the session and gives the next logon a fresh desktop, and a killed connection that leaves `rdpd` and the session alive with the work in it.
 
-The cases are `tests/system/rdp/tcp/cases.sh [CASE...]`, which also runs by hand after `make -C rdp`. Unprivileged, as in the suite, they log in as the account that runs them. As root they make two test accounts and add the cases of a locked, an expired and a `nologin` account, which no unprivileged run can make; those three have not run yet. A run takes about a minute.
+The cases are `tests/system/rdp/tcp/cases.sh [CASE...]`, which also runs by hand after `make -C rdp`. Unprivileged, as in the suite, they log in as the account that runs them. As root they make two test accounts and add the cases of a locked, an expired and a `nologin` account. All three passed in the NixOS reference guest at `8cccc5f376`. A run takes about a minute.
