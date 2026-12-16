@@ -1511,6 +1511,9 @@ void fair_clock(int cpu, uint64_t now, uint64_t task)
 
 struct task_group *fair_task_group(struct process *p)
 {
+    if (p->cgroup_task_group) {
+        return p->cgroup_task_group;
+    }
     if (fair_groups_enabled && p->sched_task_group) {
         return p->sched_task_group;
     }

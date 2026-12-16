@@ -109,6 +109,12 @@ void tg_set_shares(struct task_group *tg, unsigned long shares);
  * Takes sched_lock. */
 void tg_move_task(struct process *p, struct task_group *tg);
 
+/** Make `tg`, NULL for none, the group the CPU controller gives `p`, which
+ * `fair_task_group` takes before its autogroup's, and move `p`'s entity
+ * there, as Linux's sched_move_task does on a cgroup migration. Takes
+ * sched_lock. */
+void tg_set_cgroup(struct process *p, struct task_group *tg);
+
 /** What gives processor `cpu` its clocks by `fair_clock` before a group
  * change charges a thread there, called with sched_lock held; set by the
  * scheduler at boot. While it is NULL the hooks charge by the clocks last
