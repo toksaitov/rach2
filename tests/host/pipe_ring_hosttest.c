@@ -51,7 +51,7 @@ int main(void)
     p.buf = ring;
     p.size = PIPE_BUF_SIZE;
     p.head = 0;
-    p.tail = 0;
+    p.tail = p.held = 0;
     CHECK(pipe_available(&p) == 0);
     CHECK(pipe_free_space(&p) == PIPE_BUF_SIZE);
 
