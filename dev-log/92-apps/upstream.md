@@ -111,3 +111,14 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: the session holds no capability, as the entry above says, and the five programs open, in the same commit.
 * Status: unreported.
 * Next: check bubblewrap's main for a change to `acquire_privs()`, and propose that it lower an inherited ambient set, or name it in its message, in place of refusing.
+
+## xfce4-panel's autohiding panel takes the keyboard each time it shows under labwc
+
+* Project: xfce4-panel 4.20.8, nixpkgs' source at `39b5f66b5e5b`, SHA-256 `Q+QV0NFM3vL92o6ApPI9qmkkmZiqyjo/Q+lRHLudtGg=` in base64, under labwc 0.20.2 with gtk-layer-shell 0.10.1.
+* Fails: a window that becomes active over a maximized one does not get the keys, which go to the dock. The panel asks for on-demand keyboard interactivity (`panel/panel-window.c:716`), and with intelligent autohide on Wayland it hides while the active window is maximized and shows when another becomes active (`:3130`); it hides by unmapping its window (`:1928`), so each showing maps a new layer surface. labwc gives the keyboard to an on-demand layer surface of the top or overlay layer as it maps (`src/layers.c:421` and `:426`). A program started from the menu, the dock or labwc's own key, a dialog such as Writer's Save, Impress's slide show and a window just unmaximized all lose the keyboard to the dock until a click.
+* Found: 2026-12-16 on the testing host, in milestone 92, by task 6284's user test on the Linux reference, and traced in task 6285.
+* Reproduction: `sh nix/reference/run.sh start` without `panel-keyboard.patch`; start Firefox from the menu, which opens maximized, then a terminal from the menu, and type a command four seconds later. With labwc's `--debug`, the log shows `new layer_surface` and `interactive-on-demand` for the dock 0.39 s after the terminal's `[map]`. A command was lost in 2 of 2 starts from the menu and 2 of 2 by Super+Enter; Writer's Save As over a maximized Writer lost the name in 2 of 2, and Impress's slide show over a maximized Impress missed its Esc in 2 of 2.
+* Evidence: `nix/desktop/panel-keyboard.patch`. The logs and pictures of the check are not kept in the tree.
+* Rach2: the panel maps with no keyboard interactivity, asks for it on demand once the pointer enters it, so that a click gives a plugin's entry the keys, and gives the request up when it hides, by `nix/desktop/panel-keyboard.patch` in the commit that adds it. With it, over a maximized window, 8 of 8 terminals started from the menu, 8 of 8 from the dock and 8 of 8 by Super+Enter ran their command, and Writer's Save As took its name, Impress's slide show ended at Esc and an unmaximized Writer took its text, 8 of 8 each.
+* Status: unreported.
+* Next: check xfce4-panel's master for a change to the panel window's keyboard mode, then send the patch. The GNU root runs Debian's xfce4-panel under labwc 0.8.3 with the same dock, and was not tried.
