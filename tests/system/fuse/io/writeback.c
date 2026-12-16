@@ -1,9 +1,10 @@
 /*
  * Check FUSE's writeback cache from process 1 (check.c): writes kept in
- * pages and written back by fsync, close, the dirty limit and reclaim, a
- * failed write-back reported once, a truncation of dirty pages, and the
- * daemon's death with a page dirty. The daemon is a child that counts what
- * reaches it in memory it shares with init.
+ * pages and written back by fsync, close, syncfs, the dirty limit and
+ * reclaim, a failed write-back reported once and before direct I/O, times
+ * sent again after a failure, signals during a write-back, a truncation of
+ * dirty pages, and the daemon's death with a page dirty. The daemon is a
+ * child that counts what reaches it in memory it shares with init.
  */
 
 #define _GNU_SOURCE
@@ -17,6 +18,7 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -144,6 +146,10 @@ static void w_attr(const struct fuse_in *in)
 
     if (in->opcode == FUSE_SETATTR) {
         memcpy(&set, in + 1, sizeof(set));
+        if (sh->wb_fail_times && in->nodeid == NODE_W && (set.valid & FUSE_ATTR_MTIME)) {
+            wanswer(in, -EIO, NULL, 0);
+            return;
+        }
         if ((set.valid & FUSE_ATTR_SIZE) && in->nodeid == NODE_W) {
             require(set.size <= W_SIZE, "a size w can hold");
             memset((void *)(sh->wb + set.size), 0, W_SIZE - set.size);
@@ -264,7 +270,12 @@ static void wserve(void)
     const struct fuse_in *in = &wreq.in;
 
     for (;;) {
-        ssize_t n = read(wdev, wreq.wire, sizeof(wreq));
+        ssize_t n;
+
+        if (sh->wb_slow) {
+            usleep(5000);
+        }
+        n = read(wdev, wreq.wire, sizeof(wreq));
 
         if (n < 0 && errno == ENODEV) {
             _exit(0);
@@ -356,6 +367,110 @@ static void check_errors(void)
     require(fsync(other) == -1 && errno == EIO, "which fsync of another description sees");
     require(close(other) == 0, "close reports it once");
     dprintf(1, "fuse io: a failed write-back reported once passed\n");
+}
+
+/** Direct I/O beside a dirty page the daemon refuses: the read and the
+ * write fail with the write-back's error, where a READ would give the
+ * daemon's older bytes and a WRITE would go before the page's, and neither
+ * is sent. */
+static void check_direct(void)
+{
+    static unsigned char page[4096] __attribute__((aligned(4096)));
+    static unsigned char got[4096] __attribute__((aligned(4096)));
+    uint32_t reads, plain;
+    int fd = open(WPLACE "/w", O_RDWR), direct = open(WPLACE "/w", O_RDWR | O_DIRECT);
+
+    require(fd >= 0 && direct >= 0, "open w through the cache and directly");
+    memset(page, 'D', sizeof(page));
+    require(pwrite(fd, page, sizeof(page), 0) == sizeof(page) &&
+                pread(direct, got, sizeof(got), 0) == sizeof(got) &&
+                !memcmp(got, page, sizeof(page)),
+            "a direct read follows the dirty page's write-back");
+    sh->wb_fail = 1;
+    reads = sh->wb_reads;
+    plain = sh->wb_plain;
+    require(pwrite(fd, page, sizeof(page), 0) == sizeof(page) &&
+                pread(direct, got, sizeof(got), 0) == -1 && errno == EIO && sh->wb_reads == reads,
+            "a direct read ends with the write-back's error");
+    require(pwrite(fd, page, sizeof(page), 0) == sizeof(page) &&
+                pwrite(direct, got, sizeof(got), 0) == -1 && errno == EIO && sh->wb_plain == plain,
+            "and so does a direct write");
+    sh->wb_fail = 0;
+    require(close(fd) == -1 && errno == EIO && close(direct) == 0, "close reports it too, once");
+    dprintf(1, "fuse io: direct I/O after a failed write-back passed\n");
+}
+
+/** Times the daemon refuses: fsync and close report it, and the next fsync
+ * sends them again. */
+static void check_times(void)
+{
+    static unsigned char page[4096];
+    struct stat st;
+    uint32_t sent;
+    int fd = open(WPLACE "/w", O_RDWR);
+
+    require(fd >= 0 && pwrite(fd, page, sizeof(page), 0) == sizeof(page), "write w");
+    sent = sh->wb_settimes;
+    sh->wb_fail_times = 1;
+    require(fsync(fd) == -1 && errno == EIO, "fsync reports the times refused");
+    sh->wb_fail_times = 0;
+    require(fsync(fd) == 0 && sh->wb_settimes == sent + 1, "the next fsync sends them again");
+    require(fstat(fd, &st) == 0 && (uint64_t)st.st_mtime == sh->wb_mtime, "the daemon has them");
+    require(pwrite(fd, page, sizeof(page), 0) == sizeof(page), "write w again");
+    sh->wb_fail_times = 1;
+    require(close(fd) == -1 && errno == EIO, "close reports the times refused");
+    sh->wb_fail_times = 0;
+    fd = open(WPLACE "/w", O_RDONLY);
+    require(fd >= 0 && close(fd) == 0, "which no later close does");
+    dprintf(1, "fuse io: times sent again after a failure passed\n");
+}
+
+static volatile sig_atomic_t alarms;
+
+/** Count a tick of the timer. */
+static void on_alarm(int signo)
+{
+    (void)signo;
+    alarms++;
+}
+
+/** Signals during write-backs: a timer's tick a millisecond, with a daemon
+ * that leaves each request queued for five, takes no page away. fsync's own
+ * request may end with EINTR, as on Linux, with the pages written. Then
+ * syncfs reports the failures of the rows before, which no syncfs has, and
+ * writes a dirty page back. */
+static void check_signals(void)
+{
+    static unsigned char page[4096];
+    struct itimerval tick = {{0, 1000}, {0, 1000}}, none = {{0, 0}, {0, 0}};
+    struct sigaction act;
+    uint32_t i;
+    int fd = open(WPLACE "/w", O_RDWR), rc;
+
+    require(fd >= 0, "open w");
+    memset(&act, 0, sizeof(act));
+    act.sa_handler = on_alarm;
+    require(sigaction(SIGALRM, &act, NULL) == 0, "handle SIGALRM");
+    sh->wb_slow = 1;
+    for (i = 0; i < 32; i++) {
+        memset(page, (int)('a' + i % 26), sizeof(page));
+        require(pwrite(fd, page, sizeof(page), 0) == sizeof(page), "write under the timer");
+        alarms = 0;
+        require(setitimer(ITIMER_REAL, &tick, NULL) == 0, "start the timer");
+        rc = fsync(fd);
+        require(rc == 0 || errno == EINTR, "fsync under the timer");
+        require(setitimer(ITIMER_REAL, &none, NULL) == 0, "stop the timer");
+        require(alarms > 0 && !memcmp((const void *)sh->wb, page, sizeof(page)),
+                "a signal takes no dirty page away");
+    }
+    sh->wb_slow = 0;
+    require(fsync(fd) == 0, "no write-back failed");
+    require(syncfs(fd) == -1 && errno == EIO, "syncfs reports the failures before it");
+    memset(page, 'Y', sizeof(page));
+    require(pwrite(fd, page, sizeof(page), 0) == sizeof(page) && syncfs(fd) == 0, "syncfs of w");
+    require(!memcmp((const void *)sh->wb, page, sizeof(page)), "syncfs writes a dirty page back");
+    require(close(fd) == 0, "close w");
+    dprintf(1, "fuse io: write-backs under signals and syncfs passed\n");
 }
 
 /** A truncation within dirty pages: SETATTR cuts the daemon's file with no
@@ -543,6 +658,9 @@ void check_writeback(void)
     close(wdev);
     check_kept();
     check_errors();
+    check_direct();
+    check_times();
+    check_signals();
     check_truncation();
     check_pressure();
     check_death(daemon);

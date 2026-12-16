@@ -48,8 +48,15 @@ struct fuse_request {
      * (`fuse_send_background`), with `done_argument`; NULL for none. */
     void (*done)(void *argument);
     void *done_argument;
-    struct fuse_in in; /* request body follows in memory */
+    struct fuse_conn *spare_of; /* the connection whose spare this is, or NULL */
+    struct fuse_in in;          /* request body follows in memory */
 };
+
+/* The room of a connection's spare request: the input of any request a
+ * write-back sends and a page of data, and its reply, which a WRITE's and a
+ * SETATTR's fit. */
+#define FUSE_SPARE_IN    128u
+#define FUSE_SPARE_REPLY 128u
 
 struct fuse_conn {
     uint32_t refs;
@@ -67,6 +74,11 @@ struct fuse_conn {
      * and a backing file must lie on fewer. 0 without passthrough. */
     uint32_t stack_depth;
     void *backing; /* the table of backing files, passthrough.c's */
+    /* With FUSE_WRITEBACK_CACHE taken, the request a write-back uses when
+     * the heap has no room for another, and whether it is in use, so that
+     * dirty pages reach the daemon even then, as Linux's mempools see to. */
+    struct fuse_request *spare;
+    int spare_busy;
     int init_retried;
     uint32_t count;
     uint32_t limit, congestion;
@@ -103,13 +115,20 @@ static uint32_t wire_pid(const struct fuse_conn *fc)
     return 0;
 }
 
-/** Drop the caller's reference to a request. */
+/** Drop the caller's reference to a request. The last one frees it, or
+ * gives a connection's spare to the next write-back that waits for it. */
 static void request_put(struct fuse_request *r)
 {
-    if (--r->refs == 0) {
-        kfree(r->reply);
-        kfree(r);
+    if (--r->refs != 0) {
+        return;
     }
+    if (r->spare_of) {
+        r->spare_of->spare_busy = 0;
+        wq_wake_all(&r->spare_of->clients);
+        return;
+    }
+    kfree(r->reply);
+    kfree(r);
 }
 
 /** Return the first request the transport has yet to receive. */
@@ -138,31 +157,16 @@ static void kick_transport(struct fuse_conn *fc, struct fuse_request *r)
     }
 }
 
-/** Allocate and enqueue the request and its wire body. The queue takes the
- * initial reference. The identity field is shared by both architectures. */
-static struct fuse_request *enqueue(struct fuse_conn *fc, uint32_t op, uint64_t node,
-                                    const struct fuse_args *args)
+/** Put the request `r`, zeroed but for its reply's room, with its wire body
+ * at the end of the queue, which takes the initial reference. The identity
+ * field is shared by both architectures. */
+static void queue_request(struct fuse_conn *fc, struct fuse_request *r, uint32_t op, uint64_t node,
+                          const struct fuse_args *args)
 {
-    struct fuse_request *r;
-    char *wire;
     uint32_t len = args->len;
     uint32_t data_len = args->data_len;
+    char *wire;
 
-    if (fc->count >= FUSE_QUEUE_LIMIT || len > FUSE_MESSAGE_MAX - sizeof(r->in) ||
-        data_len > FUSE_MESSAGE_MAX - sizeof(r->in) - len) {
-        return NULL;
-    }
-    r = kzalloc(sizeof(*r) + len + data_len);
-    if (!r) {
-        return NULL;
-    }
-    if (args->max) {
-        r->reply = kmalloc(args->max);
-        if (!r->reply) {
-            kfree(r);
-            return NULL;
-        }
-    }
     r->refs = 1;
     r->first_arg = len;
     r->in.len = sizeof(r->in) + len + data_len;
@@ -178,13 +182,86 @@ static struct fuse_request *enqueue(struct fuse_conn *fc, uint32_t op, uint64_t 
     if (len) {
         k_memcpy(wire, args->in, len);
     }
-    if (data_len) {
+    if (args->fill) {
+        args->fill(args->fill_argument, wire + len);
+    } else if (data_len) {
         k_memcpy(wire + len, args->data, data_len);
     }
     r->link = fc->tail;
     *r->link = r;
     fc->tail = &r->next;
     fc->count++;
+}
+
+/** Allocate a request and queue it (`queue_request`): the request, or NULL
+ * for one too long, a full queue or no memory, with `args->fill` not
+ * called. */
+static struct fuse_request *enqueue(struct fuse_conn *fc, uint32_t op, uint64_t node,
+                                    const struct fuse_args *args)
+{
+    struct fuse_request *r;
+
+    if (fc->count >= FUSE_QUEUE_LIMIT ||
+        args->len > FUSE_MESSAGE_MAX - sizeof(r->in) ||
+        args->data_len > FUSE_MESSAGE_MAX - sizeof(r->in) - args->len) {
+        return NULL;
+    }
+    r = kzalloc(sizeof(*r) + args->len + args->data_len);
+    if (!r) {
+        return NULL;
+    }
+    if (args->max) {
+        r->reply = kmalloc(args->max);
+        if (!r->reply) {
+            kfree(r);
+            return NULL;
+        }
+    }
+    queue_request(fc, r, op, node, args);
+    return r;
+}
+
+/** Give the connection its spare request: 1, or 0 with no memory for it. */
+static int spare_make(struct fuse_conn *fc)
+{
+    if (!fc->spare) {
+        fc->spare =
+            kmalloc(sizeof(*fc->spare) + FUSE_SPARE_IN + FUSE_SPARE_DATA + FUSE_SPARE_REPLY);
+    }
+    return fc->spare != NULL;
+}
+
+/** Whether the spare request is free or the connection has ended. */
+static int spare_free(void *argument)
+{
+    const struct fuse_conn *fc = argument;
+
+    return fc->state == FUSE_DEAD || !fc->spare_busy;
+}
+
+/** Queue a write-back's request in the connection's spare once no other uses
+ * it: the request, or NULL when it does not fit or the connection has
+ * ended. May sleep. */
+static struct fuse_request *enqueue_spare(struct fuse_conn *fc, uint32_t op, uint64_t node,
+                                          const struct fuse_args *args)
+{
+    struct fuse_request *r = fc->spare;
+
+    if (!r || args->len > FUSE_SPARE_IN || args->data_len > FUSE_SPARE_DATA ||
+        args->max > FUSE_SPARE_REPLY) {
+        return NULL;
+    }
+    while (!spare_free(fc)) {
+        wq_wait_event_nointr(&fc->clients, spare_free, fc);
+    }
+    if (fc->state == FUSE_DEAD) {
+        return NULL;
+    }
+    fc->spare_busy = 1;
+    k_memset(r, 0, sizeof(*r));
+    r->spare_of = fc;
+    r->reply = (char *)(r + 1) + FUSE_SPARE_IN + FUSE_SPARE_DATA;
+    queue_request(fc, r, op, node, args);
     return r;
 }
 
@@ -278,6 +355,7 @@ void fuse_conn_put(struct fuse_conn *fc)
 {
     if (--fc->refs == 0) {
         fuse_backing_table_free(fc->backing);
+        kfree(fc->spare);
         wq_wake_free(&fc->device);
         if (fc->userns) {
             ns_put(&fc->userns->c);
@@ -466,7 +544,8 @@ static void end_interrupt(struct fuse_conn *fc, uint64_t unique, int canceled)
  * kernel offered and the daemon took, the ring transport only on a device
  * connection of protocol 7.42 or later, and passthrough only with a stack
  * depth Linux takes and without the writeback cache, as Linux's
- * `process_init_reply` drops it. */
+ * `process_init_reply` drops it. With no memory for the spare request the
+ * writeback cache is left off, and each write goes to the daemon at once. */
 static void init_flags(struct fuse_conn *fc, const struct fuse_init_out *out, uint32_t len)
 {
     uint32_t offered2 = FUSE_OFFERED2;
@@ -481,6 +560,9 @@ static void init_flags(struct fuse_conn *fc, const struct fuse_init_out *out, ui
         fc->stack_depth = out->max_stack_depth;
     } else {
         fc->flags2 &= ~FUSE_PASSTHROUGH;
+    }
+    if ((fc->flags & FUSE_WRITEBACK_CACHE) && !spare_make(fc)) {
+        fc->flags &= ~FUSE_WRITEBACK_CACHE;
     }
 }
 
@@ -800,6 +882,31 @@ static int request_room(void *argument)
     return fc->state == FUSE_DEAD || fc->count < fc->limit;
 }
 
+/** Whether SIGKILL is pending for the current thread or its process. */
+static int killed(void)
+{
+    return ((current_proc->sig_pending | current_proc->tg->pending) & KSIG_BIT(SIGKILL)) != 0;
+}
+
+/** The same for a wait that SIGKILL ends. */
+static int request_room_or_killed(void *argument)
+{
+    return request_room(argument) || killed();
+}
+
+/** Wait for room for one more request, as `how` says: 0 or -EINTR. */
+static int room_wait(struct fuse_conn *fc, enum fuse_wait how)
+{
+    if (how == FUSE_WAIT_SIGNAL) {
+        return wq_wait_event_as(&fc->clients, request_room, fc, "fuse_wait_room");
+    }
+    if (how == FUSE_WAIT_KILL) {
+        wq_wait_event_killable(&fc->clients, request_room_or_killed, fc, "fuse_wait_room");
+        return request_room(fc) ? 0 : -EINTR;
+    }
+    return wq_wait_event_nointr(&fc->clients, request_room, fc);
+}
+
 /** Whether the request has a result. */
 static int request_done(void *argument)
 {
@@ -812,15 +919,23 @@ static int request_done(void *argument)
  * client's death ends the wait even if the daemon gives no reply. */
 static int request_done_or_killed(void *argument)
 {
-    return request_done(argument) ||
-           ((current_proc->sig_pending | current_proc->tg->pending) & KSIG_BIT(SIGKILL)) != 0;
+    return request_done(argument) || killed();
 }
 
 /** Wait first for a reply or signal. Once the daemon has the request, send
- * INTERRUPT and wait for its answer to the original request or SIGKILL. */
-static int request_wait(struct fuse_conn *fc, struct fuse_request *r)
+ * INTERRUPT and wait for its answer to the original request or SIGKILL. A
+ * request that waits otherwise (`enum fuse_wait`) has no INTERRUPT. */
+static int request_wait(struct fuse_conn *fc, struct fuse_request *r, enum fuse_wait how)
 {
-    int rc = wq_wait_event_as(&fc->clients, request_done, r, "request_wait_answer");
+    int rc = 0;
+
+    if (how == FUSE_WAIT_WRITEBACK) {
+        wq_wait_event_nointr(&fc->clients, request_done, r);
+    } else if (how == FUSE_WAIT_KILL) {
+        wq_wait_event_killable(&fc->clients, request_done_or_killed, r, "request_wait_answer");
+    } else {
+        rc = wq_wait_event_as(&fc->clients, request_done, r, "request_wait_answer");
+    }
 
     if (rc != 0 && r->state != FUSE_DONE && r->state != FUSE_QUEUED) {
         interrupt_request(fc, r->in.unique);
@@ -846,13 +961,16 @@ int fuse_submit(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct f
         (args->max && !args->out)) {
         return -EINVAL;
     }
-    rc = wq_wait_event_as(&fc->clients, request_room, fc, "fuse_wait_room");
+    rc = room_wait(fc, args->wait);
     if (rc || fc->error) {
         return rc ? rc : fc->error;
     }
     r = enqueue(fc, op, node, args);
+    if (!r && args->wait == FUSE_WAIT_WRITEBACK) {
+        r = enqueue_spare(fc, op, node, args);
+    }
     if (!r) {
-        return -ENOMEM;
+        return fc->error ? fc->error : -ENOMEM;
     }
     r->min = args->min;
     r->max = args->max;
@@ -864,7 +982,7 @@ int fuse_submit(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct f
 
 int fuse_finish(struct fuse_conn *fc, struct fuse_request *r, const struct fuse_args *args)
 {
-    int rc = request_wait(fc, r);
+    int rc = request_wait(fc, r, args->wait);
 
     if (rc > 0) {
         if (args->out_user) {
