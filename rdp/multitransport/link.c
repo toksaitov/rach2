@@ -90,7 +90,7 @@ static BOOL on_tcp_answer(rdpAutoDetect *a, RDP_TRANSPORT_TYPE transport, UINT16
 }
 
 /** A client answered the question asked through the tunnel. */
-static BOOL on_udp_answer(rdpAutoDetect *a, RDP_TRANSPORT_TYPE transport, UINT16 type, UINT16 seq,
+static BOOL on_udp_answer(rdpAutoDetect *a, RDP_TRANSPORT_TYPE transport, UINT16 seq, UINT16 type,
                           UINT32 ms, UINT32 bytes)
 {
     struct conn *c = (struct conn *)a->context;
@@ -127,7 +127,7 @@ int link_init(struct conn *c, int udp)
     cb.LinkChanged = on_link_changed;
     cb.Offer = on_offer;
     a->RTTMeasureResponse = on_tcp_answer;
-    a->ClientBandwidthMeasureResult = on_udp_answer;
+    a->BandwidthMeasureResults = on_udp_answer;
     return freerdp_peer_set_udp_callbacks(c->peer, &cb, c) ? 0 : -1;
 }
 

@@ -48,11 +48,12 @@
         {"assertion_id": "udp-path-change", "checks": "a client whose datagrams come from another port comes back over TCP to its work in the same session", "source": "program"},
         {"assertion_id": "udp-loss", "checks": "with one datagram in twenty lost each way the picture follows the input and is a new connection's at the end", "source": "program"},
         {"assertion_id": "udp-avc-declined", "checks": "a client without AVC draws the desktop through the tunnel", "source": "program"},
+        {"assertion_id": "udp-idle", "checks": "a still desktop keeps its UDP connection, and the server measures the round trip through the tunnel", "source": "program"},
         {"assertion_id": "udp-choice", "checks": "the server tries UDP, then TCP, and then takes TCP where UDP lost a tenth of its datagrams", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},
-      "progress": [{"witness_id": "cases", "kind": "counter", "means": "a case of the script has ended", "limit": 35}],
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "a case of the script has ended", "limit": 37}],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 900000000, "ceiling_us": 3600000000}, "gap": {"floor_us": 1000000, "initial_us": 300000000, "ceiling_us": 900000000}, "stages": {}},
       "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 2000, "memory_bytes": 536870912, "disk_bytes": 67108864, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
