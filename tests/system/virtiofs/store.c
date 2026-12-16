@@ -1,7 +1,8 @@
 /*
  * store.c: process 1 of a guest of the store case, which mounts a store of
  * Nix packages on /nix/store, runs a dynamic program from it, and keeps its
- * own changes in its own root, then does what the host says on the console.
+ * own changes in its own root, then does what the host says on the console,
+ * which for accounts.sh is to try a share that another account's files are in.
  */
 
 #define _GNU_SOURCE
@@ -22,11 +23,13 @@
 #define STORE  "/nix/store"
 #define GREET  "Hello, world!\n"
 #define OUTPUT 4096
+#define TREE   "/tree"
 
-/* The words of the kernel's line that store.sh gives: the guest's name, where
- * its store comes from (share, the virtiofs tag `store`, or disk, the ext2
- * volume of the first disk), the program to run and the number of paths the
- * store has. */
+/* The kernel's line. */
+static char line[1024];
+/* The words of it that store.sh gives: the guest's name, where its store comes
+ * from (share, the virtiofs tag `store`, or disk, the ext2 volume of the first
+ * disk), the program to run and the number of paths the store has. */
 static char role[32], from[16], program[256], paths[16];
 
 /** End a failing check: say which, and power off. */
@@ -40,7 +43,7 @@ static void require(int ok, const char *name)
 }
 
 /** Copy the value of the word `key` of the kernel's line into `out`. */
-static void word(const char *line, const char *key, char *out, size_t size)
+static void word(const char *key, char *out, size_t size)
 {
     const char *at = strstr(line, key);
     size_t n;
@@ -56,7 +59,6 @@ static void word(const char *line, const char *key, char *out, size_t size)
 /** Read the guest's words from /proc/cmdline. */
 static void words(void)
 {
-    char line[1024];
     ssize_t n;
     int fd = open("/proc/cmdline", O_RDONLY);
 
@@ -65,10 +67,10 @@ static void words(void)
     close(fd);
     require(n > 0, "read /proc/cmdline");
     line[n] = '\0';
-    word(line, "store.role=", role, sizeof(role));
-    word(line, "store.from=", from, sizeof(from));
-    word(line, "store.program=", program, sizeof(program));
-    word(line, "store.paths=", paths, sizeof(paths));
+    word("store.role=", role, sizeof(role));
+    word("store.from=", from, sizeof(from));
+    word("store.program=", program, sizeof(program));
+    word("store.paths=", paths, sizeof(paths));
 }
 
 /** The store has the paths the host gave it and no other name, but for the
@@ -270,8 +272,59 @@ static void mount_store(void)
     }
 }
 
+/**
+ * Mount the writable share `tree`, whose directory `a` is the account of guest
+ * a's alone and `b` that of guest b's, with a file NAME.private of each beside
+ * them, and require that this guest's root reads and changes what its own
+ * account holds, and that each try at the other's, whose name the word
+ * store.other gives, is refused. The guest's kernel lets root past every mode,
+ * so the refusals are the host's. The mode of what is not one's own is EPERM
+ * to change, the rest EACCES.
+ */
+static void apart(void)
+{
+    char other[32], mine[64], theirs[64], at[128], stolen[128], text[64];
+
+    word("store.other=", other, sizeof(other));
+    require(mkdir(TREE, 0755) == 0 && mount("tree", TREE, "virtiofs", 0, NULL) == 0,
+            "mount the tree");
+    snprintf(mine, sizeof(mine), TREE "/%s", role);
+    snprintf(theirs, sizeof(theirs), TREE "/%s", other);
+    snprintf(text, sizeof(text), "%s\n", role);
+
+    snprintf(at, sizeof(at), "%s/secret", mine);
+    require(holds(at, text), "this account's file read");
+    snprintf(at, sizeof(at), "%s.private", mine);
+    require(holds(at, text), "this account's private file read");
+    snprintf(at, sizeof(at), "%s/made", mine);
+    put(at, text);
+    require(holds(at, text), "a file made for this account");
+
+    require(opendir(theirs) == NULL && errno == EACCES, "the other's directory is not listed");
+    require(chmod(theirs, 0777) == -1 && errno == EPERM, "nor opened up by chmod");
+    require(rmdir(theirs) == -1 && errno == EACCES, "nor removed");
+    snprintf(stolen, sizeof(stolen), "%s/stolen", mine);
+    require(rename(theirs, stolen) == -1 && errno == EACCES, "nor moved");
+    snprintf(at, sizeof(at), "%s/secret", theirs);
+    require(open(at, O_RDONLY) == -1 && errno == EACCES, "the other's file is not read");
+    require(open(at, O_WRONLY | O_TRUNC) == -1 && errno == EACCES, "nor written");
+    require(unlink(at) == -1 && errno == EACCES, "nor removed from its directory");
+    require(rename(at, stolen) == -1 && errno == EACCES, "nor moved out of it");
+    require(link(at, stolen) == -1 && errno == EACCES, "nor linked out of it");
+    snprintf(at, sizeof(at), "%s/new", theirs);
+    require(open(at, O_WRONLY | O_CREAT, 0644) == -1 && errno == EACCES,
+            "no file is made in the other's directory");
+    snprintf(at, sizeof(at), "%s.private", theirs);
+    require(open(at, O_RDONLY) == -1 && errno == EACCES, "the other's private file is not read");
+    require(open(at, O_WRONLY) == -1 && errno == EACCES, "nor written by its name");
+    require(truncate(at, 0) == -1 && errno == EACCES, "nor cut");
+    require(chmod(at, 0666) == -1 && errno == EPERM, "nor opened up by its mode");
+    require(umount(TREE) == 0, "unmount the tree");
+}
+
 /** Do what the host says, a letter and a newline at a time: r to run the
- * program again, g when the host's daemon has gone, q to end. */
+ * program again, a to try the other account's files, g when the host's daemon
+ * has gone, q to end. */
 static void orders(void)
 {
     char order[2];
@@ -285,6 +338,10 @@ static void orders(void)
             run(hello, out, "the program again");
             require(strcmp(out, GREET) == 0, "the greeting again");
             dprintf(1, "STORE RAN %s\n", role);
+            break;
+        case 'a':
+            apart();
+            dprintf(1, "STORE APART %s\n", role);
             break;
         case 'g':
             require(umount2(STORE, MNT_FORCE) == 0 || errno == EBUSY, "a forced unmount");
