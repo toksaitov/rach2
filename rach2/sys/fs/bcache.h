@@ -297,7 +297,9 @@ int bcache_settle(struct bbuf *b, uint64_t dirtied);
  * disk's cache, by any path; a write-through disk takes it only while it
  * answered a write without the flush since its last. What the block is
  * ordered after was perhaps written so, and only the flush puts it on the
- * medium first.
+ * medium first. A write of the block an order names that went dirty after
+ * the order's count asks for no flush: the block as it stood then went to
+ * the device in an earlier write.
  *
  * @return 0 with the order kept; -ENOSPC when the caller
  *         keeps BCACHE_TOKENS orders already, and -ENOMEM, for a caller
