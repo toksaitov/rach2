@@ -77,17 +77,20 @@ static void still_add(struct motion *m, int64_t from, int64_t to)
 }
 
 void motion_add(struct motion *m, const struct place *places, size_t count, long least,
-                int64_t until)
+                int64_t from, int64_t until)
 {
     int64_t last;
     long at;
     size_t seen = 0;
     size_t i;
 
-    if (count == 0)
+    if (count == 0) {
+        if (until > from)
+            still_add(m, from, until);
         return;
+    }
     at = places[0].at;
-    last = places[0].t;
+    last = until && from < places[0].t ? from : places[0].t;
     for (i = 1; i < count; i++) {
         if (labs(places[i].at - at) < least)
             continue;

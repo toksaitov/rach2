@@ -167,7 +167,7 @@ static void check_times(void)
         places[i].t = at_ms[i] * INT64_C(1000000);
         places[i].at = i * 10;
     }
-    motion_add(&m, places, 8, 2, 0);
+    motion_add(&m, places, 8, 2, 0, 0);
     check(m.frames == 7 && m.steps == 6 && m.interval.count == 6 && fabs(m.span - 1660.0) < 1e-6,
           "frames and the time they span");
     check(m.freezes == 1 && m.stops == 1, "a freeze and a stop");
@@ -175,9 +175,9 @@ static void check_times(void)
     memset(&m, 0, sizeof(m));
     for (i = 0; i < 8; i++)
         places[i].at = i % 2;
-    motion_add(&m, places, 8, 2, 0);
+    motion_add(&m, places, 8, 2, 0, 0);
     check(m.frames == 0, "a pixel's wavering is no motion");
-    motion_add(&m, places, 8, 1, INT64_C(5000000000));
+    motion_add(&m, places, 8, 1, 0, INT64_C(5000000000));
     check(m.stops == 2 && m.freezes == 1 && fabs(m.span - 5000.0) < 1e-6,
           "a stop that lasts to the end");
     check(m.frames == 7 && m.steps == 7 && m.interval.count == 6,
@@ -188,12 +188,21 @@ static void check_times(void)
         places[i].t = late_ms[i] * INT64_C(1000000);
         places[i].at = i;
     }
-    motion_add(&m, places, 4, 1, INT64_C(3100000000));
+    motion_add(&m, places, 4, 1, 0, INT64_C(3100000000));
     check(m.stops == 1 && m.freezes == 0 && fabs(m.span - 3100.0) < 1e-6,
           "a stop before the first new picture");
     check(m.frames == 3 && m.steps == 3 && m.interval.count == 2,
           "a stop before the first is no interval");
     series_free(&m.interval);
+    memset(&m, 0, sizeof(m));
+    motion_add(&m, places + 1, 3, 1, 0, INT64_C(3100000000));
+    check(m.stops == 1 && m.frames == 2 && fabs(m.span - 3100.0) < 1e-6,
+          "the time before the first usable picture is watched");
+    series_free(&m.interval);
+    memset(&m, 0, sizeof(m));
+    motion_add(&m, places, 0, 1, INT64_C(100000000), INT64_C(1500000000));
+    check(m.stops == 1 && m.frames == 0 && fabs(m.span - 1400.0) < 1e-6,
+          "no usable picture is one stop over the time watched");
     series_free(&s);
 }
 
