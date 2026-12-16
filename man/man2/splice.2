@@ -1,4 +1,4 @@
-.Dd November 11, 2026
+.Dd December 16, 2026
 .Dt SPLICE 2
 .Os
 .Sh NAME
@@ -123,7 +123,16 @@ stream alone, as on Linux.
 Descriptors that come with the bytes are closed.
 A socket has no offset to read at, and one given is
 .Er EINVAL .
-A source other than a pipe, a regular file or a socket is
+.Pp
+Between a pipe and
+.Pa /dev/fuse
+.Fn splice
+moves one whole message, a request into the pipe or a reply out of it, as
+.Xr fuse 4
+says.
+A source other than a pipe, a regular file, a socket or
+.Pa /dev/fuse
+is
 .Er EINVAL .
 .Pp
 .Fn tee
@@ -314,4 +323,5 @@ An offset is given for a pipe.
 .Sh SEE ALSO
 .Xr pipe 2 ,
 .Xr read 2 ,
-.Xr write 2
+.Xr write 2 ,
+.Xr fuse 4

@@ -1919,12 +1919,14 @@ $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
 # default_permissions and without; in another, the names, attributes, pages
 # and links the kernel keeps, by the daemon's counts of its requests, with the
 # notifications that drop them, READDIRPLUS, extended attributes and ACLs; in
-# a third, requests and replies spliced through pipes, and the backing files a
+# a third, requests and replies spliced through pipes, the backing files a
 # privileged daemon registers, with the reads, writes and mappings passed
-# through to them and what registration refuses; and in the fourth, ordinary
-# and ring delivery on identical direct I/O. They are the cases of
-# tests/cases/machine.fuse.json, with the checks in tests/system/fuse as their
-# /sbin/init.
+# through to them and what registration refuses, and the writeback cache's
+# dirty pages, written back at fsync, close, truncation, the dirty limit and
+# reclaim, with a failed write-back reported once and pages left at the
+# daemon's death; and in the fourth, ordinary and ring delivery on identical
+# direct I/O. They are the cases of tests/cases/machine.fuse.json, with the
+# checks in tests/system/fuse as their /sbin/init.
 
 # `tests/run containers`: runc's containers on the kernel alone, from process 1
 # of a machine of its own with no daemon: for each part a container whose only
