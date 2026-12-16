@@ -591,6 +591,11 @@ int cgroup_clone_into(struct process *child, int fd)
     return cgroup_fork_into(child, node->group);
 }
 
+void cgroup2_events_changed(struct cgroup *group)
+{
+    population_changed(group);
+}
+
 void cgroup2_file_changed(struct cgroup *group, const struct cgroup_file *file)
 {
     const struct cgroup_controller *c;
