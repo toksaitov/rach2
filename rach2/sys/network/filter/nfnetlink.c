@@ -103,12 +103,13 @@ static int nfnl_batch(struct socket *sock, uint32_t port, const uint8_t *buf, un
 /** Answer an entire send, honoring socket namespace and capability. */
 static int nfnl_receive(struct socket *sock, uint32_t port, const uint8_t *buf, unsigned len)
 {
+    const struct netns *ns = current_proc ? proc_netns(current_proc) : &init_netns;
     int rc = nfnl_validate(buf, len);
 
     if (rc || !len) {
         return rc;
     }
-    if (sock->ns != (net_ns_seen() ? NULL : proc_netns(current_proc)) || !net_admin()) {
+    if (sock->ns != (ns == &init_netns ? NULL : ns) || !net_admin()) {
         return netlink_ack(sock, buf, -EPERM, NULL, 0);
     }
     if (nfnl_word(buf + 4) == NFNL_BATCH_BEGIN) {
