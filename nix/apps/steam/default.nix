@@ -52,6 +52,12 @@ in
     # steam-run, which shares the wrapper's commands, runs other programs and
     # is not checked.
     package = pkgs.steam.override {
+      # The updater of Valve's bootstrap, a 32-bit program, draws its window
+      # with the 32-bit libX11, libGLX and libXrandr, and falls back to
+      # printing its progress where nobody sees it when one of them does not
+      # load. The environment has no 32-bit libXrandr, and the bootstrap's
+      # runtime none at all, so the first start's download showed nothing.
+      extraLibraries = p: [ p.libxrandr ];
       extraPreBwrapCmds = ''
         case ''${0##*/} in steam) ${check} || exit 1 ;; esac
       '';
