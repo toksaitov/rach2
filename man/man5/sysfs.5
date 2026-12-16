@@ -1,13 +1,19 @@
-.Dd November 19, 2026
+.Dd December 16, 2026
 .Dt SYSFS 5
 .Os
 .Sh NAME
 .Nm sysfs
 .Nd the devices, input devices, display devices, network interfaces, processors, firmware, clock, backlights and sleep states under /sys
 .Sh DESCRIPTION
-The kernel mounts a synthetic, read-only file system at
+The kernel mounts a synthetic file system at
 .Pa /sys ,
-as Linux mounts sysfs there, with the parts of Linux's tree that
+as Linux systems mount sysfs there, and
+.Xr mount 2
+mounts it elsewhere.
+Nothing in it can be made or removed, and through a read-only mount an
+attribute cannot be written,
+.Er EROFS .
+It has the parts of Linux's tree that
 BusyBox's
 .Ic lspci
 and
@@ -1967,6 +1973,7 @@ MODALIAS=pci:v00008086d00000A04sv000017AAsd00003978bc06sc00i00
 .Ed
 .Sh SEE ALSO
 .Xr busybox-util-linux 1 ,
+.Xr mount 2 ,
 .Xr backlight 4 ,
 .Xr drm 4 ,
 .Xr input 4 ,

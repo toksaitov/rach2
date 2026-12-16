@@ -154,7 +154,7 @@ A new package is a recipe in `packages/`, a row in `tests/system/agents/`, with 
 
 * The packages are x86-64 programs, and the layer installs them only in the x86-64 GNU root.
 * Claude Code's sandbox is off as shipped, and its shell commands run with the user's own rights until a person's settings turn it on.
-* A sandbox's network namespace has IPv4 on its loopback interface alone, so a sandboxed command reaches no IPv6 address, `::1` among them, and a `/dev/pts` mounted in it is the machine's own terminals, not a new set ([vfs.Readme.md](../../../rach2/sys/fs/vfs.Readme.md)).
+* A sandbox's network namespace has IPv4 on its loopback interface alone, so a sandboxed command reaches no IPv6 address, `::1` among them.
 * GitHub signs no file of `gh`'s release. Its build provenance attestations are checked by `gh attestation verify`, which needs a sign-in, so the recipe pins the digest the checksums file lists.
 * Meta signs neither manifest of Muse Code's release, so the recipe pins the digest the release manifest lists. Meta's terms let the person who fetched the program install and use it, and forbid giving it to anyone else: a root built with `muse` is not to be given away.
 * OpenCode has no sandbox at all: the model's commands run as the user who runs it, and with `--auto` without asking.

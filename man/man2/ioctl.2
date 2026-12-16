@@ -1,4 +1,4 @@
-.Dd November 22, 2026
+.Dd December 16, 2026
 .Dt IOCTL 2
 .Os
 .Sh NAME
@@ -450,6 +450,17 @@ Read an
 through
 .Fa arg .
 Nonzero locks the slave; zero unlocks it.
+.It Dv TIOCGPTPEER
+Open the slave and return its descriptor, with the open flags in
+.Fa arg ,
+such as
+.Dv O_RDWR
+and
+.Dv O_NOCTTY ,
+and with no path, so that a process that does not see the slave's devpts
+may open it.
+A locked slave is
+.Er EIO .
 .It Dv TIOCGWINSZ , TIOCSWINSZ
 Read or replace the slave's window size.
 A new size sends

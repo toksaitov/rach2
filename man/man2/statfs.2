@@ -1,4 +1,4 @@
-.Dd November 19, 2026
+.Dd December 16, 2026
 .Dt STATFS 2
 .Os
 .Sh NAME
@@ -118,7 +118,9 @@ Magic 0x9fa0, block unit 1024, and zero block counts.
 .It Pa /dev
 Magic 0x1373, block unit 1024, and zero block counts.
 .Pa /dev/pts
-is part of it.
+is part of it where no devpts is mounted there.
+.It devpts
+Magic 0x1cd1, block unit 1024, and zero block counts.
 .It Pa /sys
 Magic 0x62656572, block unit 1024, and zero block counts.
 .It mqueue

@@ -1,4 +1,4 @@
-.Dd November 20, 2026
+.Dd December 16, 2026
 .Dt PROC 5
 .Os
 .Sh NAME
@@ -37,6 +37,20 @@ the one file with a fixed buffer, is refused with
 .Er EOVERFLOW
 when it fills; a USB record longer than its 96-byte buffer is cut short,
 its newline possibly with it.
+.Pp
+A mount of proc may hide the processes the reader may not trace, with
+.Cm hidepid= ,
+and every file but the processes', with
+.Cm subset=pid ,
+as
+.Xr mount 2
+says.
+Beneath a hidden process's directory a call is
+.Er ENOENT ,
+or
+.Er EPERM
+with
+.Cm hidepid=noaccess .
 .Sh FILES
 .Bl -ohang
 .It Pa /proc/acpi/call
@@ -673,17 +687,20 @@ Opening the file issues no disk command.
 A report exceeding its fixed buffer bound is refused.
 .It Pa /proc/filesystems
 One file system type per line.
-The two synthetic file systems have the lines
-.Ql nodev devfs
+The first three have the lines
+.Ql nodev devfs ,
+.Ql nodev proc
 and
-.Ql nodev proc ,
+.Ql nodev devtmpfs ,
 with a tab between fields.
 Each remaining line is a type accepted for mounting after a tab, and
 after
 .Ql nodev
 for a type that stands on no device:
 .Ql nodev tmpfs ,
-.Ql nodev mqueue
+.Ql nodev mqueue ,
+.Ql nodev sysfs ,
+.Ql nodev devpts
 and
 .Ql nodev debugfs .
 .It Pa /proc/fs/lockwait
@@ -3515,6 +3532,7 @@ open with
 find the link itself, as on Linux.
 .El
 .Sh SEE ALSO
+.Xr mount 2 ,
 .Xr bootlog 4 ,
 .Xr sysfs 5 ,
 .Xr disk 7 ,
