@@ -7678,6 +7678,7 @@ static void orphan_reached_row(const char *img);
 static void orphan_free_parent_row(const char *img, long links);
 static void orphan_tree_row(const char *img, long links);
 static void orphan_full_row(const char *img, long ino);
+static void orphan_moved_row(const char *img, long links, int first);
 static void orphan_cleared_row(const char *img, long links);
 static void orphan_holes_row(const char *img, long links);
 static void orphan_adopted_row(const char *img, long ino, long links);
@@ -7715,6 +7716,10 @@ static void orphan_named_row(const char *img, long blk, long ino, long links);
  *   subdirectory whose name did not, must have the count set to 2 and its
  *   `..` to the root, so that an rmdir of /p frees no inode the kept
  *   directory names;
+ * - the orphan directory /o, which names x, whose `..` names /p, a directory
+ *   named from the root that does not name it, as a rename into a new
+ *   directory cut off before that one's name leaves it, must have the `..` of
+ *   x set to /o and /o's count to 3, whichever the check reaches first;
  * - an orphan directory whose only entry but . and .. names an inode
  *   zeroed with its bit clear must have the entry cleared and its count
  *   set to 0, as a second mount would find it;
@@ -7754,6 +7759,8 @@ static void orphan_rows(void)
     orphan_free_parent_row(img, links);
     orphan_tree_row(img, links);
     orphan_full_row(img, ino);
+    orphan_moved_row(img, links, 0);
+    orphan_moved_row(img, links, 1);
     orphan_cleared_row(img, links);
     orphan_holes_row(img, links);
     orphan_adopted_row(img, ino, links);
@@ -8135,6 +8142,34 @@ static void orphan_full_row(const char *img, long ino)
     snprintf(line, sizeof(line), "inode %ld: a directory no name reaches, its .. set to the root\n",
              w.fix[0][0]);
     check(strstr(check_log, line) != 0, "its `..` set to the root");
+}
+
+/** The rows of `orphan_rows` after the seventh: the orphan directory /o of
+ * two links, its name gone, which names x, made in /p, whose `..` names /p
+ * still; x is made before /o when `first` is set, so that the check reaches
+ * it as an orphan tree of its own. `links` is the root's count with neither. */
+static void orphan_moved_row(const char *img, long links, int first)
+{
+    char script[160], line[96];
+    uint64_t bytes = dirty_image(img, first ? "mkdir /p\nmkdir /p/x\nmkdir /o\n"
+                                            : "mkdir /o\nmkdir /p\nmkdir /p/x\n");
+    struct orphan_want w = {{{0, 2, 3}}, 1, 1, "p"};
+    long x = debugfs_number(img, "stat /p/x", "Inode: ");
+
+    w.fix[0][0] = debugfs_number(img, "stat /o", "Inode: ");
+    snprintf(
+        script, sizeof(script),
+        "link /p/x /o/x\nunlink /p/x\nsif /p links_count 2\nunlink /o\nsif / links_count %ld\n",
+        links + 1);
+    if (x <= 0 || w.fix[0][0] <= 0 || (x < w.fix[0][0]) != first || !debugfs_script(img, script)) {
+        check(0, "the orphan directories of the moved row are made");
+        return;
+    }
+    orphan_fix_on(img, bytes, &w,
+                  "a directory moved into an orphan one before its `..` mounts writable");
+    snprintf(line, sizeof(line), "inode %ld: its .. not the directory that names it, set to %ld\n",
+             x, w.fix[0][0]);
+    check(strstr(check_log, line) != 0, "its `..` set to the directory that names it");
 }
 
 /** The eighth row of `orphan_rows`: the orphan directory /od, its name
