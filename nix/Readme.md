@@ -60,7 +60,7 @@ A double click in the file manager opens a PDF in Firefox; a document, Microsoft
 
 ### Vendors' programs
 
-A vendor's program goes in through `rach2.apps.NAME`, which `compat/default.nix` defines: the vendor's build unpacked as it comes, the program in it, and the menu entry. The launcher `NAME` runs it through nix-ld, or with `fhs` in a file system of the usual layout, which a 32-bit program, `i386`, always gets. [compat/example.nix](compat/example.nix) installs two programs of Debian's that way:
+A vendor's program goes in through `rach2.apps.NAME`, which `compat/default.nix` defines: the vendor's build unpacked as it comes, the program in it, and the menu entry. The launcher `NAME` runs it through nix-ld, or with `fhs` in a file system of the usual layout, which a 32-bit program, `i386`, always gets. It also names GTK's settings schemas, without which GTK ends a program that opens a file dialog. [compat/example.nix](compat/example.nix) installs two programs of Debian's that way:
 
 ```nix
 rach2.apps.debian-xterm = {
@@ -188,7 +188,7 @@ A module that installs a program of Rach2's installs its page from `man/` beside
 
 `system.build.installBootLoader` is the program that a switch of generations runs to choose what boots next. On Rach2 it is `rach2-generation publish`; the reference, which QEMU boots by itself, has none.
 
-The desktop's launcher, `desktop/rach2-xfce`, sources each file of `/etc/rach2/session.d` in order before the compositor starts, so that a module gives every session a variable without touching the desktop: `locales/` puts the language there as `10-language` and the keyboards as `20-keyboard`.
+The desktop's launcher, `desktop/rach2-xfce`, sources each file of `/etc/rach2/session.d` in order before the compositor starts, so that a module gives every session a variable without touching the desktop: `locales/` puts the language there as `10-language` and the keyboards as `20-keyboard`, and the desktop itself as `30-mesa` the form of Mesa's shader cache, one set of database files in place of a file for each shader, whose renames each flush the disk.
 
 ## Design
 
