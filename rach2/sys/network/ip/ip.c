@@ -148,8 +148,9 @@ void ip_rx(const uint8_t *data, uint16_t len, int from_loopback)
         net_mib.ip_in_hdr_errors++;
         return;
     }
+    ct.looped = from_loopback;
     if (!ip_hooks_rx(NET_HOOK_PRE_ROUTING, &data, &total_len, &mark, &ct)) {
-        return;
+        goto done;
     }
     ip_rx_mark = mark;
     hdr_len = (uint16_t)((data[0] & 0x0F) * 4);
@@ -164,35 +165,39 @@ void ip_rx(const uint8_t *data, uint16_t len, int from_loopback)
         } else {
             net_mib.ip_in_addr_errors++;
         }
-        return;
+        goto done;
     }
 
     src_ip = read32be(data + 12);
 
     if (!from_loopback && (netdev_owns(src_ip) || (src_ip & 0xFF000000u) == 0x7F000000u)) {
         net_mib.ip_in_addr_errors++;
-        return;
+        goto done;
     }
 
     proto = data[9];
 
     if (to_broadcast && proto != IP_PROTO_UDP) {
         net_mib.ip_in_discards++;
-        return;
+        goto done;
     }
 
     if (read16be(data + 6) & (IP_MF | IP_FRAG_OFFSET)) {
         ip_frag_input(data, total_len, hdr_len, to_broadcast);
-        return;
+        goto done;
     }
     ip_deliver_path(data, total_len, to_broadcast, &ct);
+done:
+    kfree(ct.rewrite);
 }
 
 void ip_deliver(const uint8_t *data, uint16_t total_len, int to_broadcast)
 {
     struct ct_path ct = {0};
 
+    ct.looped = ip_rx_ifindex == 0;
     ip_deliver_path(data, total_len, to_broadcast, &ct);
+    kfree(ct.rewrite);
 }
 
 /** Pass one whole datagram through the input hooks to its protocol. */
@@ -856,7 +861,8 @@ static int ip_may_cut(int pmtudisc)
  * source in 127/8 and a destination that is not this machine's, or
  * -ENETUNREACH with no route. The caller holds net_lock.
  */
-static int ip_tx_route(uint32_t *src, uint32_t dst, int ifindex, struct netdev **out, uint32_t *hop)
+static int ip_tx_route(uint32_t *src, uint32_t dst, int ifindex, uint32_t mark, struct netdev **out,
+                       uint32_t *hop)
 {
     struct netdev_rt row;
     uint32_t selected = 0;
@@ -874,7 +880,7 @@ static int ip_tx_route(uint32_t *src, uint32_t dst, int ifindex, struct netdev *
                        : dst == 0xFFFFFFFFu ? netdev_source(*out, 0, NETDEV_SCOPE_LINK)
                                             : netdev_source(*out, dst, NETDEV_SCOPE_LINK);
         } else {
-            *out = netdev_route_lookup_mark(dst, ifindex, ip_mark, &row);
+            *out = netdev_route_lookup_mark(dst, ifindex, mark, &row);
             if (*out) {
                 *hop = row.gw ? row.gw : dst;
                 selected = row.src;
@@ -892,7 +898,7 @@ int ip_source_on(uint32_t dst, int ifindex, uint32_t *src)
 {
     struct netdev *out;
     uint32_t flags = net_lock(), hop, selected = 0;
-    int rc = ip_tx_route(&selected, dst, ifindex, &out, &hop);
+    int rc = ip_tx_route(&selected, dst, ifindex, ip_mark, &out, &hop);
 
     net_unlock(flags);
     if (!rc)
@@ -986,7 +992,7 @@ static int ip_tx_hooked(struct netdev *out, uint32_t hop, const uint8_t *payload
     if (verdict == NET_ACCEPT && to != dst) {
         uint32_t from = read32be(dg + 12);
 
-        r = ip_tx_route(&from, to, ifindex, &out, &hop);
+        r = ip_tx_route(&from, to, ifindex, pkt.mark, &out, &hop);
         if (r < 0) {
             goto done;
         }
@@ -1002,7 +1008,11 @@ static int ip_tx_hooked(struct netdev *out, uint32_t hop, const uint8_t *payload
     if (verdict != NET_ACCEPT) {
         r = verdict == NET_DROP ? -EPERM : 0;
     } else if (!out) {
+        uint32_t mark = ip_mark;
+
+        ip_mark = pkt.mark;
         r = ip_loop_put_parts(dg, pkt.len, 0, 0, 0);
+        ip_mark = mark;
         if (r != 0) {
             net_mib.ip_out_discards++;
         }
@@ -1011,6 +1021,7 @@ static int ip_tx_hooked(struct netdev *out, uint32_t hop, const uint8_t *payload
                          ip_may_cut(pmtudisc));
     }
 done:
+    kfree(ct.rewrite);
     if (dg != ip_tx_buf) {
         kfree(dg);
     }
@@ -1059,7 +1070,7 @@ int ip_tx_opts(uint32_t src, uint32_t dst_ip, uint8_t proto, const uint8_t *payl
         return -ENETUNREACH;
     }
 
-    r = ip_tx_route(&src, dst_ip, ifindex, &out, &route_ip);
+    r = ip_tx_route(&src, dst_ip, ifindex, ip_mark, &out, &route_ip);
     if (r < 0) {
         if (r == -ENETUNREACH)
             net_mib.ip_out_no_routes++;

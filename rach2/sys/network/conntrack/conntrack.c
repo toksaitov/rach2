@@ -3,12 +3,14 @@
 #include "conntrack.h"
 #include "../net_hook.h"
 #include "../net.h"
+#include "../nat/nat.h"
 #include "../core/byteorder.h"
 #include "../ip/ip.h"
 #include "../ip6/ip6.h"
 #include "../tcp/tcp.h"
 #include "../../lib/krandom.h"
 #include "../../lib/kerrno.h"
+#include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
 #include "../../timer.h"
 
@@ -19,6 +21,8 @@
 #define IPS_SEEN_REPLY  2u
 #define IPS_ASSURED     4u
 #define IPS_CONFIRMED   8u
+#define IPS_SRC_NAT     16u
+#define IPS_DST_NAT     32u
 
 struct ct_flow;
 
@@ -49,6 +53,7 @@ struct ct_flow {
     unsigned syn;        /* directions whose SYN has passed */
     unsigned ack;        /* directions whose SYN has been acknowledged */
     unsigned fin;        /* directions whose FIN has passed */
+    unsigned nat;        /* address or port bindings made in each direction */
     int seen_reply;
     int reset;
 };
@@ -56,6 +61,7 @@ struct ct_flow {
 static struct ct_key *buckets[CT_BUCKETS];
 static struct ct_domain *domains;
 static unsigned count;
+static unsigned translated;
 static unsigned sweep;
 static uint32_t salt;
 static uint32_t last_id;
@@ -127,6 +133,7 @@ static void ct_remove(struct ct_flow *f)
     if (f->next) {
         f->next->prev = f->prev;
     }
+    translated -= f->nat != 0;
     kfree(f);
     count--;
     if (--d->count == 0) {
@@ -205,7 +212,8 @@ static void ct_link(struct ct_flow *f, unsigned dir)
 
 /** Add an original and reply key, bounded per namespace and for the whole
  * machine. The caller supplies a live deadline before dropping the lock. */
-static struct ct_flow *ct_insert(const struct netns *ns, const struct ct_tuple *tuple)
+static struct ct_flow *ct_insert(const struct netns *ns, const struct ct_tuple *original,
+                                 const struct ct_tuple *reply, unsigned nat)
 {
     struct ct_flow *f;
     struct ct_domain *d;
@@ -227,8 +235,10 @@ static struct ct_flow *ct_insert(const struct netns *ns, const struct ct_tuple *
         last_id++;
     }
     f->id = last_id;
-    f->dir[0].tuple = *tuple;
-    ct_tuple_reverse(&f->dir[1].tuple, tuple);
+    f->nat = nat;
+    translated += nat != 0;
+    f->dir[0].tuple = *original;
+    f->dir[1].tuple = *reply;
     ct_link(f, 0);
     if (!ct_same(&f->dir[0].tuple, &f->dir[1].tuple)) {
         ct_link(f, 1);
@@ -257,19 +267,59 @@ static int ct_is_error(const struct ct_packet *p, const uint8_t *seg)
            seg[0] <= 4;
 }
 
-/** Resolve an ICMP error's quote. The source of the quoted packet must
- * be the error's destination. An error never creates or refreshes a flow. */
+/** Return the key for the other direction of a connection. */
+static struct ct_key *ct_other(struct ct_key *key)
+{
+    return &key->flow->dir[key == &key->flow->dir[0]];
+}
+
+/** Resolve an ICMP quote and return the key of the error's direction. */
 static struct ct_key *ct_related(const struct net_pkt *pkt, const struct ct_packet *p, uint64_t now)
 {
     const uint8_t *quote = pkt->data + p->offset + 8;
     struct ct_packet inner;
+    struct ct_tuple reverse;
+    struct ct_key *key;
 
     if (!ct_packet_valid(p, pkt->data) || ct_packet_header(&inner, quote, p->len - 8, 1) != 1 ||
         inner.tuple.family != p->tuple.family || !ip6_equal(inner.tuple.src, p->tuple.dst) ||
         ct_packet_tuple(&inner, quote, 1) != 1) {
         return NULL;
     }
-    return ct_find(pkt->ns, &inner.tuple, now);
+    if (pkt->ct && pkt->ct->keyed) {
+        return ct_find(pkt->ns, &pkt->ct->tuple, now);
+    }
+    ct_tuple_reverse(&reverse, &inner.tuple);
+    key = ct_find(pkt->ns, &reverse, now);
+    if (key) {
+        return key;
+    }
+    key = ct_find(pkt->ns, &inner.tuple, now);
+    return key ? ct_other(key) : NULL;
+}
+
+/** Find the directional key on the wire or saved before translation. A
+ * looped receive has already crossed both output hooks, so try its reverse. */
+static struct ct_key *ct_packet_key(const struct net_pkt *pkt, const struct ct_tuple *tuple,
+                                    uint64_t now)
+{
+    struct ct_key *key;
+    struct ct_tuple reverse;
+
+    if (pkt->ct && pkt->ct->keyed) {
+        return ct_find(pkt->ns, &pkt->ct->tuple, now);
+    }
+    if (pkt->ct && pkt->ct->nat) {
+        return NULL;
+    }
+    ct_tuple_reverse(&reverse, tuple);
+    if (pkt->ct && pkt->ct->looped) {
+        key = ct_find(pkt->ns, &reverse, now);
+        if (key) {
+            return ct_same(&reverse, tuple) ? key : ct_other(key);
+        }
+    }
+    return ct_find(pkt->ns, tuple, now);
 }
 
 /** Check the flags and the initial acknowledgement before classifying
@@ -322,7 +372,7 @@ static unsigned ct_classify(const struct net_pkt *pkt, struct ct_packet *p, stru
     if (rc < 0 || !ct_packet_valid(p, pkt->data)) {
         return CT_INVALID;
     }
-    *key = ct_find(pkt->ns, &p->tuple, now);
+    *key = ct_packet_key(pkt, &p->tuple, now);
     f = *key ? (*key)->flow : NULL;
     dir = f && *key == &f->dir[1];
     if ((p->tuple.proto == IP_PROTO_TCP && !ct_tcp_valid(f, dir, seg)) ||
@@ -361,6 +411,124 @@ void ct_set_mark(const struct net_pkt *pkt, uint32_t mark)
     }
 }
 
+int ct_nat_active(void)
+{
+    return translated != 0;
+}
+
+int ct_nat_replay(struct net_pkt *pkt, int source)
+{
+    struct ct_path *ct = pkt->ct;
+    struct ct_key *key, *other;
+    struct ct_packet p;
+    struct ct_tuple to, mapped;
+    unsigned state;
+    int rc;
+
+    if (!ct || ct->looped || (ct->nat & (source ? CT_NAT_SRC : CT_NAT_DST))) {
+        return 1;
+    }
+    state = ct_classify(pkt, &p, &key, tick_count());
+    if (!key) {
+        return state == CT_NEW ? 0 : 1;
+    }
+    other = ct_other(key);
+    if (!(key->flow->nat & (source == (key == &key->flow->dir[0]) ? CT_NAT_SRC : CT_NAT_DST))) {
+        return 1;
+    }
+    ct->tuple = key->tuple;
+    ct->keyed = 1;
+    if (state == CT_RELATED) {
+        rc = nat_error(pkt, &p, &other->tuple, source);
+        return rc ? rc : 1;
+    }
+    ct_tuple_reverse(&mapped, &other->tuple);
+    to = p.tuple;
+    if (source) {
+        k_memcpy(to.src, mapped.src, 16);
+        to.sport = mapped.sport;
+    } else {
+        k_memcpy(to.dst, mapped.dst, 16);
+        to.dport = mapped.dport;
+    }
+    if (to.proto == IP_PROTO_ICMP || to.proto == IP6_NH_ICMP6) {
+        to.sport = mapped.sport;
+    }
+    rc = nat_rewrite(pkt, &p, &to);
+    return rc ? rc : 1;
+}
+
+/** Test whether an endpoint choice would collide with an existing reply. */
+static int ct_nat_collision(const struct netns *ns, const struct ct_tuple *tuple, uint64_t now)
+{
+    struct ct_tuple reply;
+
+    ct_tuple_reverse(&reply, tuple);
+    return ct_find(ns, &reply, now) != NULL;
+}
+
+/** Choose a free TCP or UDP port or echo identifier for the new reply. */
+static int ct_nat_port(const struct netns *ns, struct ct_tuple *tuple, int source,
+                       const struct ct_nat_range *range, uint64_t now)
+{
+    int ports = tuple->proto == IP_PROTO_TCP || tuple->proto == IP_PROTO_UDP;
+    uint16_t *port = source || !ports ? &tuple->sport : &tuple->dport;
+    unsigned candidate, first, span, attempt;
+
+    if (range->ports && (!ports || range->last < range->first)) {
+        return -EINVAL;
+    }
+    if ((!range->ports || (*port >= range->first && *port <= range->last)) &&
+        !ct_nat_collision(ns, tuple, now)) {
+        return 0;
+    }
+    if (!range->ports && !source) {
+        return -EADDRINUSE;
+    }
+    first = range->ports ? range->first : ports ? 1024u : 0;
+    span = (range->ports ? range->last : 65535u) - first + 1;
+    candidate = first;
+    for (attempt = 0; attempt < span && attempt <= CT_MAX; attempt++, candidate++) {
+        *port = (uint16_t)candidate;
+        if (!ct_nat_collision(ns, tuple, now)) {
+            return 0;
+        }
+    }
+    return -EADDRINUSE;
+}
+
+int ct_nat_bind(struct net_pkt *pkt, int source, const struct ct_nat_range *range)
+{
+    struct ct_path *ct = pkt->ct;
+    struct ct_packet p;
+    struct ct_tuple to;
+    struct ct_key *key;
+    uint64_t now = tick_count();
+    unsigned flag = source ? CT_NAT_SRC : CT_NAT_DST;
+    int rc;
+
+    if (!ct || ct->looped || (ct->nat & flag) || ct_classify(pkt, &p, &key, now) != CT_NEW || key) {
+        return 0;
+    }
+    to = p.tuple;
+    if (range->address) {
+        k_memcpy(source ? to.src : to.dst, range->address, to.family == NET_HOOK_IPV4 ? 4 : 16);
+    }
+    rc = ct_nat_port(pkt->ns, &to, source, range, now);
+    if (rc) {
+        return rc;
+    }
+    rc = nat_rewrite(pkt, &p, &to);
+    if (rc) {
+        return rc;
+    }
+    if (!ct->nat) {
+        ct->tuple = p.tuple;
+    }
+    ct->nat |= flag;
+    return 1;
+}
+
 /** Advance the TCP opening and closing state after an accepted segment.
  * Returns the number of seconds to keep the refreshed entry. */
 static unsigned ct_tcp_refresh(struct ct_flow *f, unsigned dir, const uint8_t *seg)
@@ -391,6 +559,22 @@ static unsigned ct_tcp_refresh(struct ct_flow *f, unsigned dir, const uint8_t *s
     return f->seen_reply ? 60 : 120;
 }
 
+/** Index a new connection with the original tuple and the wire reply.
+ * A translated packet must have a binding before being sent or delivered. */
+static struct ct_flow *ct_confirm_new(const struct net_pkt *pkt, const struct ct_tuple *tuple,
+                                      uint64_t now)
+{
+    const struct ct_path *ct = pkt->ct;
+    const struct ct_tuple *original = ct && ct->nat ? &ct->tuple : tuple;
+    struct ct_tuple reply;
+
+    ct_tuple_reverse(&reply, tuple);
+    if (ct && ct->nat && (ct_find(pkt->ns, original, now) || ct_find(pkt->ns, &reply, now))) {
+        return NULL;
+    }
+    return ct_insert(pkt->ns, original, &reply, ct ? ct->nat : 0);
+}
+
 /** Confirm an accepted datagram at the end of LOCAL_IN or POST_ROUTING.
  * With no space the packet goes on and no entry is made. */
 static int ct_confirm(void *priv, struct net_pkt *pkt, int point)
@@ -407,9 +591,9 @@ static int ct_confirm(void *priv, struct net_pkt *pkt, int point)
     if (state != CT_NEW && state != CT_ESTABLISHED) {
         return NET_ACCEPT;
     }
-    f = key ? key->flow : ct_insert(pkt->ns, &p.tuple);
+    f = key ? key->flow : ct_confirm_new(pkt, &p.tuple, now);
     if (!f) {
-        return NET_ACCEPT;
+        return pkt->ct && pkt->ct->nat ? NET_DROP : NET_ACCEPT;
     }
     if (pkt->ct && pkt->ct->marked) {
         f->mark = pkt->ct->mark;
@@ -469,7 +653,9 @@ int ct_snapshot(const struct netns *ns, int family, struct ct_row **rows)
         out[n].tuple[1] = f->dir[1].tuple;
         out[n].id = f->id;
         out[n].mark = f->mark;
-        out[n].status = IPS_CONFIRMED | (f->seen_reply ? IPS_SEEN_REPLY : 0);
+        out[n].status = IPS_CONFIRMED | (f->seen_reply ? IPS_SEEN_REPLY : 0) |
+                        (f->nat & CT_NAT_SRC ? IPS_SRC_NAT : 0) |
+                        (f->nat & CT_NAT_DST ? IPS_DST_NAT : 0);
         if (f->ack == 3 || (f->dir[0].tuple.proto == IP_PROTO_UDP && f->seen_reply)) {
             out[n].status |= IPS_ASSURED;
         }

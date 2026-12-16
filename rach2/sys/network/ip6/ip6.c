@@ -313,8 +313,9 @@ static void ip6_input(struct netdev *nd, const uint8_t *data, uint32_t len, int 
         return;
     }
     len = (uint32_t)IP6_HDR_SIZE + plen;
+    ct.looped = !nd || looped;
     if (!ip6_hooks_rx(NET_HOOK_PRE_ROUTING, nd, &data, &len, &mark, &ct)) {
-        return;
+        goto done;
     }
     ip_rx_mark = mark;
     src = data + 8;
@@ -322,7 +323,7 @@ static void ip6_input(struct netdev *nd, const uint8_t *data, uint32_t len, int 
     if (ip6_is_multicast(src) ||
         (nd && !looped && (ip6_is_loopback(src) || ip6_is_loopback(dst) || netdev_owner6(src)))) {
         net_mib6.ip6_in_addr_errors++;
-        return;
+        goto done;
     }
     if (ip6_is_multicast(dst)) {
         net_mib6.ip6_in_mcast_pkts++;
@@ -335,13 +336,17 @@ static void ip6_input(struct netdev *nd, const uint8_t *data, uint32_t len, int 
         } else {
             net_mib6.ip6_in_addr_errors++;
         }
-        return;
+        goto done;
     }
     if (!ip6_hooks_rx(NET_HOOK_LOCAL_IN, nd, &data, &len, &mark, &ct)) {
-        return;
+        goto done;
     }
 
     ip6_walk(nd, data, len, IP6_HDR_SIZE, data[6], 6, 0);
+done:
+    ip_mark = mark;
+    kfree(ct.rewrite);
+    kfree(ct.rewrite);
 }
 
 /**
@@ -605,6 +610,7 @@ static int ip6_tx_hooked(struct netdev *out, uint8_t *via, const uint8_t *payloa
     struct net_pkt pkt;
     struct ct_path ct = {0};
     int verdict, r = 0;
+    uint32_t mark = ip_mark;
 
     if (!dg) {
         net_mib6.ip6_out_discards++;
@@ -629,6 +635,7 @@ static int ip6_tx_hooked(struct netdev *out, uint8_t *via, const uint8_t *payloa
         verdict = ip6_hook_back(&pkt, dg, room);
     }
     if (verdict == NET_ACCEPT && !ip6_equal(dg + 24, dst)) {
+        ip_mark = pkt.mark;
         if (opts & IP6_TXF_ONLINK) {
             k_memcpy(via, dg + 24, IP6_ADDR_LEN);
         } else {
@@ -649,9 +656,12 @@ static int ip6_tx_hooked(struct netdev *out, uint8_t *via, const uint8_t *payloa
     if (verdict != NET_ACCEPT) {
         r = verdict == NET_DROP ? -EPERM : 0;
     } else {
+        ip_mark = pkt.mark;
         r = ip6_out_whole(out, via, dg, pkt.len, (opts & IP6_TXF_LOOP) != 0);
     }
 done:
+    ip_mark = mark;
+    kfree(ct.rewrite);
     if (dg != ip6_tx_buf) {
         kfree(dg);
     }

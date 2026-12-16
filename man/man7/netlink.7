@@ -71,12 +71,18 @@ A rule can accept, drop, jump to a regular chain in its table, or return
 to the caller of a regular chain.
 A base chain that reaches its end or returns applies its policy.
 A drop ends the packet.
+NAT base chains support destination translation, source translation and
+masquerade.
+An accepted connection keeps its translation until the connection expires
+or is deleted.
 Changes sent between
 .Dv NFNL_MSG_BATCH_BEGIN
 and
 .Dv NFNL_MSG_BATCH_END
 take effect together, with a new generation, or leave the previous
 ruleset in place.
+An unnamed table deletion flushes a family, or the ruleset when the family
+is unspecified.
 The same namespace and capability checks apply.
 .Pp
 A socket of protocol
