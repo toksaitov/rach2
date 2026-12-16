@@ -66,13 +66,13 @@ and
 which makes a cgroup namespace where the kernel has one, make one whose
 root is the cgroup bubblewrap runs in.
 .It
-A network namespace that
+In a network namespace that
 .Fl -unshare-net
-makes has IPv4 alone on its loopback interface, and a command in it sends
-to 127/8 alone: it reaches no IPv6 address,
+makes, a raw or packet socket reaches nothing, so
+.Xr ping 1
+fails there; TCP and UDP reach 127/8 and
 .Ql ::1
-among them, and no address through an interface made or moved into the
-namespace.
+on its loopback interface.
 .It
 After
 .Fn pivot_root
