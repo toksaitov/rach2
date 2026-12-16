@@ -379,27 +379,32 @@ struct transport {
     uint64_t relay_in, relay_out;
 };
 
+/** Read the named series of a metrics report into `*value`. */
+static int metric(const char *text, const char *series, uint64_t *value)
+{
+    char prefix[96];
+    const char *line;
+
+    snprintf(prefix, sizeof(prefix), "\n%s ", series);
+    line = strstr(text, prefix);
+    return line != NULL && sscanf(line + strlen(prefix), "%" SCNu64, value) == 1;
+}
+
 /** Read the direct IPv4 data and DERP packet counters into `*t`. */
 static void counters(struct ts_case *s, struct transport *t)
 {
     struct net_run r;
 
-    direct(s,
-           "tailscale metrics print | awk '"
-           "/^tailscaled_inbound_packets_total\\{path=\"direct_ipv4\"\\} / {ip=$2} "
-           "/^tailscaled_outbound_packets_total\\{path=\"direct_ipv4\"\\} / {op=$2} "
-           "/^tailscaled_inbound_bytes_total\\{path=\"direct_ipv4\"\\} / {ib=$2} "
-           "/^tailscaled_outbound_bytes_total\\{path=\"direct_ipv4\"\\} / {ob=$2} "
-           "/^tailscaled_inbound_packets_total\\{path=\"derp\"\\} / {ir=$2} "
-           "/^tailscaled_outbound_packets_total\\{path=\"derp\"\\} / {or=$2} "
-           "END {if (ip==\"\" || op==\"\" || ib==\"\" || ob==\"\" || ir==\"\" || or==\"\") exit 1; "
-           "print ip, op, ib, ob, ir, or}'",
-           NULL, &r);
+    direct(s, "tailscale metrics print", NULL, &r);
     if (net_ok(&s->u) &&
         (!net_exited0(&r) ||
-         sscanf(r.out, "%" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNu64,
-                &t->in_packets, &t->out_packets, &t->in_bytes, &t->out_bytes, &t->relay_in,
-                &t->relay_out) != 6))
+         !metric(r.out, "tailscaled_inbound_packets_total{path=\"direct_ipv4\"}", &t->in_packets) ||
+         !metric(r.out, "tailscaled_outbound_packets_total{path=\"direct_ipv4\"}",
+                 &t->out_packets) ||
+         !metric(r.out, "tailscaled_inbound_bytes_total{path=\"direct_ipv4\"}", &t->in_bytes) ||
+         !metric(r.out, "tailscaled_outbound_bytes_total{path=\"direct_ipv4\"}", &t->out_bytes) ||
+         !metric(r.out, "tailscaled_inbound_packets_total{path=\"derp\"}", &t->relay_in) ||
+         !metric(r.out, "tailscaled_outbound_packets_total{path=\"derp\"}", &t->relay_out)))
         net_fail(&s->u, "the guest did not report its Tailscale data counters");
     net_run_free(&r);
 }
@@ -446,6 +451,13 @@ static void direct_copy(struct ts_case *s)
            after.out_bytes >= before.out_bytes &&
            after.out_bytes - before.out_bytes >= COPY_BYTES && after.relay_in == before.relay_in &&
            after.relay_out == before.relay_out;
+    if (held) {
+        fprintf(stderr,
+                "tailscale: direct udp: received %" PRIu64 " packets (%" PRIu64
+                " bytes), sent %" PRIu64 " packets (%" PRIu64 " bytes), no derp data\n",
+                after.in_packets - before.in_packets, after.in_bytes - before.in_bytes,
+                after.out_packets - before.out_packets, after.out_bytes - before.out_bytes);
+    }
     net_assert(&s->u, "direct-data", held,
                "direct UDP packets: in %" PRIu64 ", out %" PRIu64 "; DERP packets: in %" PRIu64
                ", out %" PRIu64,
