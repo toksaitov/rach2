@@ -1686,8 +1686,9 @@ static void ordered_rows(void)
               writes_lba[0] == 30 * 8 && writes_lba[writes_made - 1] == 40 * 8 &&
               !dirty_now(&vast, 31) && !dirty_now(&vast, 21) && dirty_now(&vast, 24),
           "an ordered table block is written after the blocks dirtied before it");
-    check(blockmax_flushes == 1 && writes_flushes[writes_made - 2] == 0 &&
-              writes_flushes[writes_made - 1] == 1 && writes_unflushed(writes_made),
+    check(blockmax_flushes == 1 && writes_made >= 2 && writes_made <= 8 &&
+              writes_flushes[writes_made - 2] == 0 && writes_flushes[writes_made - 1] == 1 &&
+              writes_unflushed(writes_made),
           "with one flush, between them and it, and none with a write");
     bcache_sync_last(&vast, 0, 0, 0);
     bcache_sync(&vast);
