@@ -250,7 +250,7 @@ static const struct row {
             {"unix-row", ROW_PLAIN},
             {"pci-link", ROW_PLAIN},
             {"pci-uevent", ROW_PLAIN},
-            {"mounts-sys-ro", ROW_PLAIN},
+            {"mounts-sys-rw", ROW_PLAIN},
             {"mountinfo", ROW_PLAIN},
             {"mountinfo-shm-device", ROW_PLAIN},
             {"hostname-write", ROW_PLAIN},
@@ -1238,7 +1238,7 @@ static int root_line(const char *buf, int n)
 
 /** /sys: the host bridge every machine here has at 00:00.0, its link in the
  * bus's list leading where Linux's does, and its uevent with the variables
- * lspci reads; the mount table listing /sys read-only; and mountinfo with
+ * lspci reads; the mount table listing /sys writable; and mountinfo with
  * each mount's id, parent and options, and the device stat gives. */
 static void sys_rows(void)
 {
@@ -1265,13 +1265,13 @@ static void sys_rows(void)
               contains(buf, n, join3(want, (int)sizeof(want), "\nPCI_SLOT_NAME=", slot, "\n")),
           "and its uevent has the class, the IDs and the slot lspci reads");
     n = slurp("/proc/mounts", buf, (int)sizeof(buf));
-    check("mounts-sys-ro", contains(buf, n, "\nsysfs /sys sysfs ro,"),
-          "/proc/mounts lists /sys, read-only");
+    check("mounts-sys-rw", contains(buf, n, "\nsysfs /sys sysfs rw,"),
+          "/proc/mounts lists /sys, writable");
     n = slurp("/proc/self/mountinfo", buf, (int)sizeof(buf));
     check("mountinfo",
           root_line(buf, n) && contains(buf, n, "\n3 1 0:6 / /proc rw,relatime - proc proc rw\n") &&
               contains(buf, n, "\n4 2 0:19 / /dev/shm rw,nosuid,nodev - tmpfs tmpfs rw\n") &&
-              contains(buf, n, "\n6 1 0:7 / /sys ro,nosuid,nodev,noexec - sysfs sysfs ro\n"),
+              contains(buf, n, "\n6 1 0:7 / /sys rw,nosuid,nodev,noexec - sysfs sysfs rw\n"),
           "/proc/self/mountinfo has each mount's id, parent, device and options");
     check("mountinfo-shm-device",
           syscall3(SYS_STAT, (long)"/dev/shm", (long)st, 0) == 0 && *(unsigned int *)st == 19,
@@ -3247,7 +3247,7 @@ static void print_rootmount(const char *b, int n)
 }
 
 /** Check /proc/mounts, read into `buf` of `cap` bytes: it ends in a newline
- * and a whole row and has the seven permanent mounts. Print the root's
+ * and a whole row and has the eight permanent mounts. Print the root's
  * line. */
 static void mounts_rows(char *buf, int cap)
 {
@@ -3260,11 +3260,12 @@ static void mounts_rows(char *buf, int cap)
               "/proc/mounts names /dev/mqueue");
     } else {
         check("mounts-permanent",
-              lines_in(buf, n) == 7 &&
+              lines_in(buf, n) == 8 &&
                   contains(buf, n, "mqueue /dev/mqueue mqueue rw,nosuid,nodev,noexec") &&
-                  contains(buf, n, "debugfs /sys/kernel/debug debugfs rw,nosuid,nodev,noexec"),
-              "/proc/mounts names the root, /dev, /proc, /dev/shm, /sys, /dev/mqueue and "
-              "/sys/kernel/debug");
+                  contains(buf, n, "debugfs /sys/kernel/debug debugfs rw,nosuid,nodev,noexec") &&
+                  contains(buf, n, "cgroup2 /sys/fs/cgroup cgroup2 rw,nosuid,nodev,noexec"),
+              "/proc/mounts names the root, /dev, /proc, /dev/shm, /sys, /dev/mqueue, "
+              "/sys/kernel/debug and /sys/fs/cgroup");
     }
     check("mounts-last-row", ends_with(buf, n, " 0 0\n"),
           "/proc/mounts's last line is a whole fstab row");

@@ -13,6 +13,7 @@
 #include "../lib/kint.h"
 
 struct vpath;
+struct synth_view;
 struct fd_entry;
 struct synth_owner;
 struct vfs_ref;
@@ -64,6 +65,16 @@ int procfs_resolve_pid(int pid, uint32_t pidns_ino);
  * IDs are each of the process's three, while the process is dumpable and
  * not privileged. 0 when there is no such process. */
 int procfs_may_read(int pid);
+
+/**
+ * Whether hidepid= of the proc mount of view `v` hides the process or
+ * thread `pid`, a kernel's id, from the caller, where the mount hides what
+ * `least` names, PROC_HIDE_NOACCESS for what is in its directory and
+ * PROC_HIDE_INVISIBLE for the directory: never from a caller who may trace
+ * it, nor, but for PROC_HIDE_PTRACEABLE, from one in the mount's group. As
+ * Linux's `has_pid_permissions`.
+ */
+int procfs_hides(const struct synth_view *v, int pid, uint32_t least, int use_real);
 
 /** `procfs_may_read`, judged with `use_real` by the caller's real user and
  * group IDs and with privilege only for a real user ID of 0, as access(2)'s
@@ -271,7 +282,7 @@ int procfs_own_fd_ref(int fd, struct vfs_ref *out, char *path, int how, struct f
 /** PID-directory enumeration: the pid in the caller's PID namespace of the
  * `n`th process it sees, counting from 0, one for each thread group, or -1
  * past the end. */
-int procfs_nth_pid(int n, uint32_t pidns_ino);
+int procfs_nth_pid(int n, const struct synth_view *v);
 
 /*
  * The inode numbers stat gives /proc and its files outside /proc/<pid>, one

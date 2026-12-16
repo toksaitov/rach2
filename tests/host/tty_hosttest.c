@@ -186,6 +186,29 @@ void kirq_restore(uint32_t flags)
     }
 }
 
+/** The device policy allows every terminal: 0. */
+int devfs_check(int block, uint32_t major, uint32_t minor, unsigned access)
+{
+    (void)block;
+    (void)major;
+    (void)minor;
+    (void)access;
+    return 0;
+}
+
+/** The kernel's number of the user `id` of the first user namespace: the
+ * same. */
+int64_t uid_named(uint32_t id)
+{
+    return id;
+}
+
+/** The kernel's number of the group `id`: the same. */
+int64_t gid_named(uint32_t id)
+{
+    return id;
+}
+
 /** The wait queue's wait, with interrupts off around it as the kernel's
  * wait has them. */
 int wq_wait_event(wait_queue_t *wq, wq_cond_fn cond, void *arg)
@@ -624,7 +647,7 @@ static void setup_pair(void)
     service_action = NULL;
     irq_enabled = 1;
     pty_init_pool();
-    CHECK(pty_alloc(0) == &pair, "production allocation initializes the pair");
+    CHECK(pty_alloc(&pts_system, 0) == &pair, "production allocation initializes the pair");
     pair.master_open = pair.slave_opens = 1;
     pair.slave.ldisc.tio.c_lflag &= ~(ICANON | ECHO | ISIG);
     clear(&master, sizeof(master));

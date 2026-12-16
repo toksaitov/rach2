@@ -169,6 +169,13 @@ int vfs_name_deleted(const struct vfs_name *name)
     return name->deleted;
 }
 
+void vfs_name_dir(const struct vfs_name *name, struct vfs_ref *dir)
+{
+    *dir = name->parent;
+    vfs_ref_hold(dir);
+    vfs_desc_open(dir->mnt);
+}
+
 /** Whether two held nodes of the same file system are the same inode. */
 static int same_node(struct vfs_mount *mnt, void *a, void *b)
 {
