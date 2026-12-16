@@ -8,7 +8,7 @@ On the NixOS system, set `rach2.tailscale.enable = true;` in a module and build 
 
 On the installed GNU system, run `touch /etc/rach2/tailscaled.enable` as root. init starts and supervises the daemon. Its log is in `/var/log/services`. Remove the file and run `killall -TERM tailscaled` to stop the service.
 
-Run `tailscale up` as root at the console. The owner opens the address it prints and approves the device. Use `tailscale status` to see the peers and `tailscale ping PEER` to see the transport. `tailscale down` disconnects the node while keeping its enrolment. `tailscale logout` removes its enrolment and requires another approval. On NixOS, `systemctl stop tailscaled` also stops the daemon, and `systemctl start tailscaled` starts it again.
+Run `tailscale up` as root at the console. The owner opens the address it prints and approves the device. Use `tailscale status` to see the peers and `tailscale ping PEER` to see the transport. After enrolment, `tailscale wait` returns when the node and its interface are ready. `tailscale down` disconnects the node while keeping its enrolment. `tailscale logout` removes its enrolment and requires another approval. On NixOS, `systemctl stop tailscaled` also stops the daemon, and `systemctl start tailscaled` starts it again.
 
 Before approving a machine on a real tailnet, install the owner's SSH keys and remove the development keys from the accounts that will be reachable. [The installed system](../Readme.md) describes the development login. Tailscale enrolment and OpenSSH host and user keys have separate lifetimes.
 
