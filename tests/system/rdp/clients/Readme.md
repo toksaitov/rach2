@@ -17,7 +17,7 @@ The rule has Nix build the two disks, the probe and the checks of [`graphics/`](
 
 The probe waits for the displayed frame and the selected channels. The check refuses a wrong password, a locked account, an expired account and a `nologin` account. The restored account types Russian and Kyrgyz text, copies it to the client and plays a tone. After killing that connection's process, the check opens a new SSH connection and verifies that the existing one and the remote user's work survived. It also checks that clients which decline AVC or the graphics pipeline see the same picture. It boots the same disk again and connects with the original certificate and enrolment. The guest powers off at the end of the run.
 
-That is the case `memory`. The case `xfce` boots the disk of `xfce.nix` and waits for the private panel, whose portals must give programs the dark colour scheme. The probe types into Mousepad, copies its unsaved text in both directions, plays a tone through the private session's audio sink, and resizes the headless output. The local greeter stays up.
+That is the case `memory`. The case `xfce` boots the disk of `xfce.nix` and waits for the private panel, whose portals must give programs the dark colour scheme. The probe types into Mousepad, copies its unsaved text in both directions, plays a tone through the private session's audio sink, and resizes the headless output. The local greeter stays up. With the `files` permission, a picture and files are then copied each way and checked where they are pasted, and a picture of over 32 MiB and a list of over 10000 files are copied each way, which the server refuses whole.
 
 ### Two users
 

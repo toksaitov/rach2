@@ -36,6 +36,7 @@ void cmd_clip_read(char **w, int n);
 void cmd_expect_clip(char **w, int n);
 void cmd_expect_image(char **w, int n);
 void cmd_expect_offer(char **w, int n);
+void cmd_expect_refusal(char **w, int n);
 void cmd_paste_files(char **w, int n);
 
 #endif

@@ -33,8 +33,8 @@
  *                          pile up at the server
  *   wheel N                turn the wheel N notches, down when positive
  *   clip TEXT              copy TEXT on the client
- *   clip-image W H RRGGBB  copy a picture, of that colour in its upper half
- *                          and black below
+ *   clip-image W H RRGGBB|noise  copy a picture, of that colour in its upper
+ *                          half and black below, or of noise
  *   clip-files PATH[=NAME]...  copy files and directories
  *   clip-read              wait until the server asked for what was copied
  *   expect-clip TEXT [MS]  wait until the server's clipboard reached TEXT
@@ -44,6 +44,8 @@
  *                          and with that colour there
  *   paste-files DIR [MS]   fetch the server's files into DIR; of one over
  *                          64 MiB the last MiB alone
+ *   expect-refusal image|files [MS]  ask for the server's picture or list of
+ *                          files and require it to refuse
  *   pixel X Y RRGGBB [MS]  wait until the screen has that colour there,
  *                          each channel within 24
  *   size W H [MS]          wait until the desktop is W by H
@@ -1150,6 +1152,7 @@ static const struct command commands[] = {
     {"expect-offer", -1, 2, 3, cmd_expect_offer},
     {"expect-image", -1, 6, 7, cmd_expect_image},
     {"paste-files", -1, 2, 3, cmd_paste_files},
+    {"expect-refusal", -1, 2, 3, cmd_expect_refusal},
     {"pixel", -1, 4, 5, cmd_pixel},
     {"size", -1, 3, 4, cmd_size},
     {"resize", -1, 3, 4, cmd_resize},
