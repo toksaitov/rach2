@@ -591,6 +591,29 @@ int cgroup_clone_into(struct process *child, int fd)
     return cgroup_fork_into(child, node->group);
 }
 
+void cgroup2_file_changed(struct cgroup *group, const struct cgroup_file *file)
+{
+    const struct cgroup_controller *c;
+    unsigned int i;
+    int m;
+
+    for (i = 0; controller_file(i, &c); i++) {
+        if (controller_file(i, &c) == file) {
+            break;
+        }
+    }
+    if (!controller_file(i, &c) || group->removed) {
+        return;
+    }
+    for (m = 0; m < vfs_mount_slots(); m++) {
+        struct vfs_mount *mnt = vfs_mount_at(m);
+
+        if (mnt && mnt->type == &cg2_type && vfs_mount_base(mnt) == mnt) {
+            inotify_file(mnt, node_ino(group, CG2_CONTROLLER_FILE + i), IN_MODIFY);
+        }
+    }
+}
+
 int cgroup2_fd_group(int fd, struct cgroup **out)
 {
     fd_entry_t *entry = fd_get(current_proc->fds, fd);
