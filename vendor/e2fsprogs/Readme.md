@@ -23,7 +23,13 @@ The build applies the patches [`patches/series`](patches/series) lists, in its o
 
 ### e2fsck's configuration
 
-[`e2fsck.conf`](e2fsck.conf) is the `/etc/e2fsck.conf` of the recovery image and the GNU root, the two systems that run `e2fsck -p` at boot. Its `[problems]` section lets `-p` reconnect to `/lost+found` an unconnected directory and an unattached inode, with the `..` such a directory then needs, which upstream leaves to a person. The kernel's ext2 driver, which keeps no journal, writes a new inode before the entry that names it, so a power cut between the two leaves exactly these, and without the file a machine stays in recovery after a cut that came seconds after `nix-env` made a directory. Every other problem keeps upstream's flags. The programs themselves are unchanged.
+[`e2fsck.conf`](e2fsck.conf) is the `/etc/e2fsck.conf` of the recovery image and the GNU root, the two systems that run `e2fsck -p` at boot. Its `[problems]` section lets `-p` mend three states that upstream leaves to a person, each of which a power cut leaves on the kernel's ext2, which keeps no journal:
+
+* An unconnected directory and an unattached inode, which `-p` reconnects to `/lost+found`, with the `..` such a directory then needs. The driver writes a new inode before the entry that names it, so a cut between the two leaves them, and without the file a machine stays in recovery after a cut that came seconds after `nix-env` made a directory.
+* A directory with two names, of which `-p` clears the entry it meets second as it reads the directories' blocks, and sets `..` to the directory of the name that stays. The driver writes a directory's new name before it removes the old one, so a cut in the middle of a rename leaves both; the kernel's check at the mount mends this itself, and the file matters for a volume that comes to recovery for another fault. Either name is a state the rename may leave.
+* An attribute block whose count is above the inodes that name it, which `-p` sets to their number. The driver writes a freed inode before the lowered count of the block it shared.
+
+Every other problem keeps upstream's flags, so `-p` still exits with status 4 on a pointer block that holds a file's bytes or a directory block that is not one, and a person runs `e2fsck -f -y`. The programs themselves are unchanged.
 
 ### Configuration
 
