@@ -65,6 +65,7 @@ struct uring {
     uint32_t cq_head;
     uint32_t cq_tail;
     uint32_t reserved; /* completion slots held by in-flight requests */
+    int submit_all;    /* IORING_SETUP_SUBMIT_ALL: a refused entry ends no batch */
 };
 
 static int async_available;
@@ -313,6 +314,7 @@ static struct uring *ring_new(const struct uring_params *p)
     }
     ring->queues = area_new(p->sq.extra + p->sq_entries * sizeof(uint32_t));
     ring->sqe_size = (p->flags & URING_SETUP_SQE128) ? 128u : sizeof(struct uring_sqe);
+    ring->submit_all = (p->flags & URING_SETUP_SUBMIT_ALL) != 0;
     ring->entries = area_new(p->sq_entries * ring->sqe_size);
     if (!ring->queues || !ring->entries) {
         ring_free(ring);
@@ -425,51 +427,88 @@ int uring_supported(uint8_t op)
            (async_available && (async_op(op) || op == URING_OP_URING_CMD));
 }
 
-/** Validate a device command and leave completion space for cancellation. */
-static int32_t run_cmd(struct uring *ring, const struct uring_sqe *sqe, const void *command,
-                       int *queued)
+/** `prep_sqe`'s checks of a data operation's flags, and of the fields a sync
+ * does not take. */
+static int32_t prep_data(const struct uring_sqe *sqe)
 {
-    if (ring->sqe_size != 128u || sqe->personality || sqe->ioprio || sqe->extra ||
-        (sqe->flags & ~URING_SQE_FIXED_FILE) || sqe->op_flags || sqe->buf_index) {
+    if (sqe->flags & ~URING_SQE_FIXED_FILE) {
         return -EINVAL;
     }
-    if (ring->reserved == ring->cq_entries) {
-        return -EAGAIN;
-    }
-    return uring_device_cmd(ring, &ring->resources, sqe, command, queued);
+    return sqe->opcode == URING_OP_FSYNC && (sqe->addr || sqe->off || sqe->len || sqe->buf_index ||
+                                             (sqe->op_flags & ~URING_FSYNC_DATASYNC))
+               ? -EINVAL
+               : 0;
 }
 
-/** Serve a copied entry, leaving a CQ slot open for pending cancellation. */
-static int32_t run_sqe(struct uring *ring, const struct uring_sqe *sqe, const void *command,
-                       int *queued)
+/** `prep_sqe`'s checks of the fields an asynchronous operation does not
+ * take: a poll's events fit in 16 bits, and a timeout's count is 1. */
+static int32_t prep_async(const struct uring_sqe *sqe)
 {
-    if (sqe->opcode == URING_OP_URING_CMD && async_available) {
-        return run_cmd(ring, sqe, command, queued);
+    if (sqe->opcode == URING_OP_POLL_ADD) {
+        return sqe->off || sqe->addr || sqe->len || sqe->op_flags > 0xffffu ? -EINVAL : 0;
+    }
+    if (sqe->opcode == URING_OP_TIMEOUT) {
+        return sqe->len != 1 || sqe->off || sqe->op_flags ? -EINVAL : 0;
+    }
+    return sqe->off || sqe->len || sqe->op_flags ? -EINVAL : 0;
+}
+
+/**
+ * Check the fields of a copied entry that need neither its file nor the
+ * caller's memory, as Linux's `io_init_req` and the operation's prep check
+ * them before it is served: 0, -EINVAL, or -EOPNOTSUPP for an operation the
+ * ring does not serve. The entry completes with the error, and `submit`
+ * ends the batch after it unless the ring was set up with
+ * IORING_SETUP_SUBMIT_ALL. A device command takes a 128-byte entry.
+ */
+static int32_t prep_sqe(const struct uring *ring, const struct uring_sqe *sqe)
+{
+    uint8_t op = sqe->opcode;
+
+    if (op == URING_OP_URING_CMD && async_available) {
+        return ring->sqe_size != 128u || sqe->personality || sqe->ioprio || sqe->extra ||
+                       (sqe->flags & ~URING_SQE_FIXED_FILE) || sqe->op_flags || sqe->buf_index
+                   ? -EINVAL
+                   : 0;
     }
     if (sqe->personality || sqe->ioprio || sqe->extra || sqe->addr3 || sqe->pad) {
         return -EINVAL;
     }
-    if (data_op(sqe->opcode)) {
-        return (sqe->flags & ~URING_SQE_FIXED_FILE) ? -EINVAL : uring_data(&ring->resources, sqe);
+    if (data_op(op)) {
+        return prep_data(sqe);
     }
     if (sqe->flags || sqe->buf_index) {
         return -EINVAL;
     }
-    if (async_available && async_op(sqe->opcode)) {
-        if ((sqe->opcode == URING_OP_POLL_ADD || sqe->opcode == URING_OP_TIMEOUT) &&
-            ring->reserved == ring->cq_entries) {
-            return -EAGAIN;
-        }
-        return uring_async_submit(ring, sqe, queued);
-    }
-    if (sqe->opcode == URING_OP_NOP) {
+    if (op == URING_OP_NOP) {
         return sqe->op_flags ? -EINVAL : 0;
     }
-    return -EOPNOTSUPP;
+    return async_available && async_op(op) ? prep_async(sqe) : -EOPNOTSUPP;
+}
+
+/** Serve a copied entry that `prep_sqe` passed, leaving a CQ slot open for
+ * pending cancellation. */
+static int32_t run_sqe(struct uring *ring, const struct uring_sqe *sqe, const void *command,
+                       int *queued)
+{
+    uint8_t op = sqe->opcode;
+
+    if ((op == URING_OP_URING_CMD || op == URING_OP_POLL_ADD || op == URING_OP_TIMEOUT) &&
+        ring->reserved == ring->cq_entries) {
+        return -EAGAIN;
+    }
+    if (op == URING_OP_URING_CMD) {
+        return uring_device_cmd(ring, &ring->resources, sqe, command, queued);
+    }
+    if (data_op(op)) {
+        return uring_data(&ring->resources, sqe);
+    }
+    return op == URING_OP_NOP ? 0 : uring_async_submit(ring, sqe, queued);
 }
 
 /** Consume the submitted range, reserving CQ space before an operation
- * sleeps. */
+ * sleeps. An entry `prep_sqe` refuses completes with its error and, unless
+ * the ring has `submit_all`, is the last of the batch, as on Linux. */
 static long submit(struct uring *ring, uint32_t count)
 {
     uint32_t tail = load_index(&ring->shared->sq_tail);
@@ -504,7 +543,13 @@ static long submit(struct uring *ring, uint32_t count)
         }
         ring->reserved++;
         queued = 0;
-        rc = run_sqe(ring, &sqe.base, sqe.extended + URING_CMD_OFFSET, &queued);
+        rc = prep_sqe(ring, &sqe.base);
+        if (rc == 0) {
+            rc = run_sqe(ring, &sqe.base, sqe.extended + URING_CMD_OFFSET, &queued);
+        } else if (!ring->submit_all) {
+            uring_complete(ring, sqe.base.user_data, rc);
+            break;
+        }
         if (!queued) {
             uring_complete(ring, sqe.base.user_data, rc);
         }

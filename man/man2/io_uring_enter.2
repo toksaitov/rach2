@@ -1,4 +1,4 @@
-.Dd December 16, 2026
+.Dd December 17, 2026
 .Dt IO_URING_ENTER 2
 .Os
 .Sh NAME
@@ -18,6 +18,15 @@ An invalid index in the submission array counts as dropped.
 For every valid index consumed, a completion carries the request's
 .Va user_data ,
 its result or negative errno, and the completion flags.
+An entry refused before it is served, for a field its operation does not
+take or for an operation the ring does not serve, completes with
+.Er EINVAL
+or
+.Er EOPNOTSUPP
+and is the last one consumed, unless the ring was set up with
+.Dv IORING_SETUP_SUBMIT_ALL ,
+which goes on past it.
+A request that fails once it is served ends no batch.
 A full completion queue stops submission until the caller advances its
 completion head.
 .Pp

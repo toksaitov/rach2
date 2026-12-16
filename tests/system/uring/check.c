@@ -52,10 +52,12 @@ static uint32_t *word(void *base, unsigned offset)
     return (void *)((char *)base + offset);
 }
 
-/** Create a ring and map the queues and entries using the published ABI. */
-static void open_ring(struct ring *r, unsigned count)
+/** Create a ring with the setup flags `flags` and map the queues and entries
+ * using the published ABI. */
+static void open_ring_flags(struct ring *r, unsigned count, unsigned flags)
 {
     memset(r, 0, sizeof(*r));
+    r->p.flags = flags;
     r->fd = (int)syscall(URING_SETUP, count, &r->p);
     require(r->fd >= 0, "setup");
     require(fcntl(r->fd, F_GETFD) == FD_CLOEXEC, "close on exec");
@@ -71,6 +73,12 @@ static void open_ring(struct ring *r, unsigned count)
     r->array = word(r->queues, r->p.sq.extra);
     r->dropped = word(r->queues, r->p.sq.payload);
     r->cqes = (void *)((char *)r->queues + r->p.cq.payload);
+}
+
+/** Create a ring with no setup flags, as `open_ring_flags` does. */
+static void open_ring(struct ring *r, unsigned count)
+{
+    open_ring_flags(r, count, 0);
 }
 
 /** Submit and optionally wait for a minimum number of CQEs. */
@@ -107,6 +115,27 @@ static void get(struct ring *r, uint64_t tag, int result)
     require(head != __atomic_load_n(r->cq_tail, __ATOMIC_ACQUIRE), "completion available");
     require(cqe->user_data == tag && cqe->res == result && cqe->flags == 0, "completion");
     __atomic_store_n(r->cq_head, head + 1, __ATOMIC_RELEASE);
+}
+
+/** Check that an entry refused before it is served, an unknown operation,
+ * completes with its error and ends the batch, as Linux's does, unless the
+ * ring has the setup flags `flags` with IORING_SETUP_SUBMIT_ALL. */
+static void refusal(unsigned flags)
+{
+    unsigned all = (flags & URING_SETUP_SUBMIT_ALL) != 0;
+    struct ring r;
+
+    open_ring_flags(&r, 2, flags);
+    put(&r, 255, 1);
+    put(&r, URING_OP_NOP, 2);
+    require(enter(&r, 2, 0) == (all ? 2 : 1) && *r.sq_head == (all ? 2u : 1u),
+            all ? "submit past a refused entry" : "end the batch at a refused entry");
+    get(&r, 1, -EOPNOTSUPP);
+    require(all || enter(&r, 1, 0) == 1, "submit the entry after the refused one");
+    get(&r, 2, 0);
+    close(r.fd);
+    munmap(r.queues, r.length);
+    munmap(r.sqes, r.p.sq_entries * sizeof(*r.sqes));
 }
 
 /** Check ABI layout, validation, back pressure and ring wraparound. */
@@ -160,6 +189,8 @@ static void queues(void)
     require(*r.cq_head == *r.cq_tail, "mapping after close");
     munmap(r.queues, r.length);
     munmap(r.sqes, r.p.sq_entries * sizeof(*r.sqes));
+    refusal(0);
+    refusal(URING_SETUP_SUBMIT_ALL);
 }
 
 /** Have the child submit to the inherited ring after the parent closes its

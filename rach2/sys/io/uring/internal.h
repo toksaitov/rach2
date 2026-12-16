@@ -29,8 +29,8 @@ int uring_async_start(void);
 /** Wake the worker after a poll notification or a command pin revocation. */
 void uring_async_kick(void);
 
-/** Serve an asynchronous operation. Set `*queued` when the worker owns its
- * CQE. */
+/** Serve an asynchronous operation whose fields `prep_sqe` in uring.c has
+ * checked. Set `*queued` when the worker owns its CQE. */
 int32_t uring_async_submit(struct uring *ring, const struct uring_sqe *sqe, int *queued);
 
 /** Remove the pending requests of a ring whose last file reference went. */
@@ -47,7 +47,8 @@ int32_t uring_resources_ctl(struct uring_resources *res, uint32_t op, uintptr_t 
 /** Release every object registered with the ring. May sleep. */
 void uring_resources_close(struct uring_resources *res);
 
-/** Serve a data request through the caller's or the ring's held file. */
+/** Serve a data request whose fields `prep_sqe` in uring.c has checked,
+ * through the caller's or the ring's held file. */
 int32_t uring_data(struct uring_resources *res, const struct uring_sqe *sqe);
 
 /** Serve a device command through a held file. */

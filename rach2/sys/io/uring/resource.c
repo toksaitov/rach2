@@ -497,10 +497,7 @@ int32_t uring_data(struct uring_resources *res, const struct uring_sqe *sqe)
         return -EBADF;
     }
     if (sqe->opcode == URING_OP_FSYNC) {
-        rc = sqe->addr || sqe->off || sqe->len || sqe->buf_index ||
-                     (sqe->op_flags & ~URING_FSYNC_DATASYNC)
-                 ? -EINVAL
-                 : fd_ring_sync(entry, (sqe->op_flags & URING_FSYNC_DATASYNC) != 0);
+        rc = fd_ring_sync(entry, (sqe->op_flags & URING_FSYNC_DATASYNC) != 0);
     } else if (sqe->op_flags) {
         rc = -EOPNOTSUPP;
     } else if (sqe->addr != (uintptr_t)sqe->addr ||
