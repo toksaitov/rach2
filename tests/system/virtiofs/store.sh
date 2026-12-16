@@ -72,7 +72,8 @@ now()
 
 # boot NAME FD FROM PATHS ARGS...: start guest NAME, whose console's input is
 # the descriptor FD, with its store of PATHS paths from FROM (share or disk)
-# and the further QEMU arguments ARGS.
+# and the further QEMU arguments ARGS. QEMU starts in the work directory,
+# from which ARGS name a share, so that its socket's path stays short.
 boot()
 {
     name=$1 fd=$2 from=$3 paths=$4
@@ -81,10 +82,10 @@ boot()
     mkfifo "$work/$name.in"
     : > "$work/$name.out"
     now > "$work/$name.start"
-    qemu-system-x86_64 -cpu max -m 256 -smp 2 -display none -serial stdio -monitor none \
-        -no-reboot -nic none -kernel "$kernel" -initrd "$image" \
+    (cd "$work" && exec qemu-system-x86_64 -cpu max -m 256 -smp 2 -display none -serial stdio \
+        -monitor none -no-reboot -nic none -kernel "$kernel" -initrd "$image" \
         -append "console=ttyS0 panic=-1 store.role=$name store.from=$from store.program=$hello/bin/hello store.paths=$paths" \
-        "$@" < "$work/$name.in" > "$work/$name.out" 2>&1 &
+        "$@") < "$work/$name.in" > "$work/$name.out" 2>&1 &
     echo $! > "$work/$name.qemu"
     eval "exec $fd> \"\$work/\$name.in\""
 }
@@ -127,7 +128,7 @@ guest()
     sh "$share" start "$work/share-$1" -s "$hello" "$mark" || fail "share $1 did not start"
     # shellcheck disable=SC2046
     boot "$1" "$2" share $(($(nix-store -qR "$hello" | wc -l) + 1)) -object memory-backend-memfd,id=mem,size=256M,share=on \
-        -machine memory-backend=mem $(sh "$share" qemu "$work/share-$1" store)
+        -machine memory-backend=mem $(sh "$share" qemu "share-$1" store)
     expect "$1" "STORE READY $1"
     echo $(($(now) - $(cat "$work/$1.start"))) > "$work/$1.ms"
 }

@@ -20,9 +20,11 @@
 # the host's root owns show as the guest's root's. `qemu` prints the
 # arguments that give the guest the device with the tag TAG; the guest's
 # memory must be shared, as `-object memory-backend-memfd,share=on` and
-# `-machine memory-backend=` give it. `stop` ends virtiofsd and lets the roots
-# go; the paths are collectable again once no other share or root holds
-# them.
+# `-machine memory-backend=` give it. They name the socket as STATE/socket,
+# with STATE as the caller wrote it: a socket's path has less than 108 bytes,
+# so a caller whose STATE lies deep starts QEMU in a directory near it and
+# names STATE from there. `stop` ends virtiofsd and lets the roots go; the
+# paths are collectable again once no other share or root holds them.
 #
 # The guest cannot write: virtiofsd refuses every change (--readonly), and
 # for store paths the binds are read-only and the files are not virtiofsd's.
@@ -73,13 +75,15 @@ listening()
     done
 }
 
-# start_dir STATE DIR: serve the directory DIR as it is.
+# start_dir STATE DIR: serve the directory DIR as it is. virtiofsd makes its
+# socket in STATE, its working directory, by a short relative path.
 start_dir()
 {
     [ -d "$2" ] || fail "no directory $2"
+    dir=$(cd "$2" && pwd)
     daemon=$(virtiofsd "$1")
-    "$daemon" --shared-dir "$2" --socket-path "$1/socket" --readonly --sandbox none \
-        --cache auto --log-level warn > "$1/virtiofsd.log" 2>&1 &
+    (cd "$1" && exec "$daemon" --shared-dir "$dir" --socket-path socket --readonly \
+        --sandbox none --cache auto --log-level warn) > "$1/virtiofsd.log" 2>&1 &
     echo $! > "$1/pid"
     listening "$1" $!
 }
@@ -129,7 +133,8 @@ start_store()
             mount -o remount,bind,ro "$at"
         done < "$state/closure"
         mount -o remount,bind,ro "$state/export"
-        exec "$daemon" --shared-dir "$state/export" --socket-path "$state/socket" --readonly \
+        cd "$state"
+        exec "$daemon" --shared-dir "$state/export" --socket-path socket --readonly \
             --sandbox chroot --rlimit-nofile 0 --cache auto --log-level warn \
             --translate-uid map:0:65534:1 --translate-gid map:0:65534:1
     ' share "$state" "$daemon" > "$state/virtiofsd.log" 2>&1 &
@@ -157,7 +162,6 @@ case $command in
         ;;
     qemu)
         [ $# -eq 1 ] || usage
-        state=$(cd "$state" && pwd)
         echo "-chardev socket,id=share-$1,path=$state/socket -device vhost-user-fs-pci,chardev=share-$1,tag=$1"
         ;;
     stop)

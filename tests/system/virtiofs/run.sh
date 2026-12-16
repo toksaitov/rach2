@@ -23,6 +23,7 @@ case ${1:-} in
 esac
 name=$1
 cd "$(dirname "$0")/../../.."
+repo=$PWD
 
 work=
 trap 'if [ -n "$work" ]; then sh tools/etude/virtiofs/share.sh stop "$work/share"; rm -rf "$work"; fi' EXIT
@@ -68,12 +69,13 @@ chmod 0755 "$tree/hello"
 
 sh tools/etude/virtiofs/share.sh start "$work/share" "$tree" || fail "the share did not start"
 mkfifo "$work/in" "$work/out"
+# QEMU starts in the work directory, which keeps the socket's path short.
 # shellcheck disable=SC2046
-"$qemu" -cpu max -m 256 -smp 2 -display none -serial stdio -monitor none \
-    -no-reboot -nic none -kernel "$build/rach2/kernel" -initrd "$build/images/virtiofs-test.krffs" \
-    -append 'console=ttyS0 panic=-1' \
+(cd "$work" && exec "$qemu" -cpu max -m 256 -smp 2 -display none -serial stdio -monitor none \
+    -no-reboot -nic none -kernel "$repo/$build/rach2/kernel" \
+    -initrd "$repo/$build/images/virtiofs-test.krffs" -append 'console=ttyS0 panic=-1' \
     -object memory-backend-memfd,id=mem,size=256M,share=on -machine memory-backend=mem \
-    $(sh tools/etude/virtiofs/share.sh qemu "$work/share" share) \
+    $(sh "$repo/tools/etude/virtiofs/share.sh" qemu share share)) \
     < "$work/in" > "$work/out" 2>&1 &
 qemu_pid=$!
 exec 3> "$work/in"
