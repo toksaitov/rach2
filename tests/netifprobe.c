@@ -671,7 +671,7 @@ static void packet_name(int fd, int index, int raw_fd)
         }
         return;
     }
-    set_name(index == 2 ? "eth1" : "eth0");
+    set_name(index == 3 ? "eth1" : "eth0");
     if (sys_ioctl(raw_fd, SIOCGIFHWADDR, ifr) != 0 || addr.sll_halen != 6 || addr.sll_hatype != 1) {
         fail("packet getsockname did not report an Ethernet address");
     }
@@ -846,14 +846,14 @@ static void packet_on_second(int raw_fd)
     }
 
     packet_name(on_second, 0, raw_fd);
-    set_packet_addr(&to, 2);
+    set_packet_addr(&to, 3);
     args[0] = (uint32_t)on_second;
     args[1] = (unsigned long)&to;
     args[2] = sizeof(to);
     if (socketcall(SC_BIND, args) != 0) {
         fail("the socket would not bind to the second interface");
     }
-    set_packet_addr(&to, 1);
+    set_packet_addr(&to, 2);
     args[0] = (uint32_t)on_first;
     args[1] = (unsigned long)&to;
     args[2] = sizeof(to);
@@ -861,8 +861,8 @@ static void packet_on_second(int raw_fd)
         fail("the socket would not bind to the first interface");
     }
 
-    packet_name(on_first, 1, raw_fd);
-    packet_name(on_second, 2, raw_fd);
+    packet_name(on_first, 2, raw_fd);
+    packet_name(on_second, 3, raw_fd);
     report_held();
 
     /* The reply goes to the sender the request names: the second card. */
@@ -893,7 +893,7 @@ static void packet_on_second(int raw_fd)
     arp[26] = (uint8_t)(SECOND_GW >> 8);
     arp[27] = (uint8_t)SECOND_GW;
 
-    set_packet_addr(&to, 2);
+    set_packet_addr(&to, 3);
     to.sll_halen = 6;
     for (i = 0; i < 6; i++) {
         to.sll_addr[i] = 0xff;
@@ -924,7 +924,7 @@ static void packet_on_second(int raw_fd)
     if (got < 0) {
         fail_n("the receive of the answer on the second interface failed", got);
     }
-    if (from.sll_ifindex != 2) {
+    if (from.sll_ifindex != 3) {
         fail_n("a datagram on the second interface claimed another", from.sll_ifindex);
     }
     if (from.sll_hatype != 1) {
@@ -951,7 +951,7 @@ static void packet_on_second(int raw_fd)
         if (socketcall(SC_RECVFROM, args) < 0) {
             break;
         }
-        if (from.sll_ifindex != 1) {
+        if (from.sll_ifindex != 2) {
             fail_n("the first interface's socket was given another interface's "
                    "traffic",
                    from.sll_ifindex);
@@ -1087,10 +1087,10 @@ static void second_down(void)
         fail("the gateway stopped answering when the second interface went down");
     }
     report_held();
-    if (link_flags(2) & (IFF_UP | IFF_RUNNING)) {
+    if (link_flags(3) & (IFF_UP | IFF_RUNNING)) {
         fail("the link dump reported the second interface up while it was down");
     }
-    if ((link_flags(1) & (IFF_UP | IFF_RUNNING)) != (IFF_UP | IFF_RUNNING)) {
+    if ((link_flags(2) & (IFF_UP | IFF_RUNNING)) != (IFF_UP | IFF_RUNNING)) {
         fail("the link dump reported the first interface down with the second");
     }
     report_held();
@@ -1100,7 +1100,7 @@ static void second_down(void)
     if (sys_ioctl(fd, SIOCSIFFLAGS, ifr) != 0) {
         fail("the second interface could not be brought back up");
     }
-    if (!(link_flags(2) & IFF_UP)) {
+    if (!(link_flags(3) & IFF_UP)) {
         fail("the link dump reported the second interface down once it was up");
     }
     report_held();
@@ -1492,8 +1492,8 @@ static void network_address(int fd)
  *
  * The descriptor is the one BusyBox's `udhcp_read_interface` opens,
  * AF_INET/SOCK_RAW/IPPROTO_RAW, on which a DHCP client makes only these
- * ioctls; a raw socket for TCP is EPROTONOSUPPORT. The machine reports
- * itself: eth0 is index 1 and index 1 is eth0, a name or index it lacks is
+ * ioctls; a raw socket of protocol 0 is EPROTONOSUPPORT. The machine reports
+ * itself: eth0 is index 2 and index 2 is eth0, a name or index it lacks is
  * ENODEV, and the card has an Ethernet address, 10.0.2.15/24 with the
  * subnet's broadcast address, an MTU of 1500 and the flags IFF_RUNNING,
  * IFF_MULTICAST and IFF_UP or IFF_BROADCAST. A machine booted with no
@@ -1578,8 +1578,8 @@ static void netif_main(void)
 
     /* What this machine says about itself. */
     set_name("eth0");
-    if (sys_ioctl(fd, SIOCGIFINDEX, ifr) != 0 || ifr[16] != 1) {
-        fail("the interface did not report index 1");
+    if (sys_ioctl(fd, SIOCGIFINDEX, ifr) != 0 || ifr[16] != 2) {
+        fail("the interface did not report index 2");
     }
     set_name("eth9");
     if (sys_ioctl(fd, SIOCGIFINDEX, ifr) != -ENODEV) {
@@ -1588,7 +1588,7 @@ static void netif_main(void)
     report_held();
     /* An index in, a name out. */
     set_name("");
-    ifr[16] = 1;
+    ifr[16] = 2;
     if (sys_ioctl(fd, SIOCGIFNAME, ifr) != 0) {
         fail("the interface's name did not read back from its index");
     }

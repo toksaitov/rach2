@@ -19,7 +19,7 @@
  * `ids=OLD:NEW,...` for the ordinary user 1000. With `machine=native` the
  * probe takes the interface of the default route when no `ifname` is given
  * (probe_netif.h), reads its index, and its address when no `addr` is
- * given, from the machine in place of 1 and 10.0.2.15, and leaves out the
+ * given, from the machine in place of 2 and 10.0.2.15, and leaves out the
  * discovers and their offers, which need a DHCP server on a network of their
  * own, and the receives that need a socket nothing else reaches.
  *
@@ -465,7 +465,7 @@ static void interface(int fd)
     unsigned char ifr[40];
 
     if_name = probe_ifname();
-    if_index = 1;
+    if_index = 2;
     self_ip = 0x0A00020Fu; /* 10.0.2.15 */
     gateway_ip = arg_ip(probe_arg("gateway", 0), 0x0A000202u);
     asked_ip = arg_ip(probe_arg("peer", 0), 0x0A000203u);
@@ -1136,7 +1136,7 @@ void probe_main(unsigned long *sp)
             if (ll[0] != AF_PACKET || ll[1] != 0) {
                 fail("offer-address", "the reported address was not a sockaddr_ll");
             }
-            if (ll[4] != 1 || ll[8] != 1 || ll[11] != 6) {
+            if (ll[4] != if_index || ll[8] != 1 || ll[11] != 6) {
                 fail("offer-address", "the reported address did not name this Ethernet interface");
             }
             /* The offer is broadcast, and a reader decides on this field. */
@@ -1228,7 +1228,7 @@ void probe_main(unsigned long *sp)
         if (senderlen != 20) {
             fail("true-length", "a packet socket did not report the true address length");
         }
-        if (sender[0] != AF_PACKET || sender[4] != 1 || sender[11] != 6) {
+        if (sender[0] != AF_PACKET || sender[4] != if_index || sender[11] != 6) {
             fail("truncated-address", "the address written was not this interface's sockaddr_ll");
         }
         if (sender[16] != 0xa5 || sender[17] != 0xa5) {
@@ -1271,7 +1271,7 @@ void probe_main(unsigned long *sp)
     {
         sll.sll_family = AF_PACKET;
         sll.sll_protocol = ETH_P_IP_BE;
-        sll.sll_ifindex = 1;
+        sll.sll_ifindex = if_index;
         sll.sll_halen = 6;
         for (i = 0; i < 6; i++) {
             sll.sll_addr[i] = 0xff;

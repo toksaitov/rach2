@@ -256,7 +256,7 @@ struct netdev {
      * `lo` and for a driver with one card, which keeps it in its statics. */
     void *dev;
     char name[NETDEV_NAME_SIZE]; /* NUL-terminated, at most 15 letters */
-    int index;                   /* 1 upward, as a packet socket binds to */
+    int index;                   /* 1 for `lo`, the others upward */
     /* The network namespace the interface is in, NULL for the first: set
      * before `netdev_register` and by `netdev_move`. A namespace's own `lo`
      * has its namespace (`netif_lo_of`). Its name is one of that
@@ -613,13 +613,18 @@ struct netdev *netdev_at(int n);
  * in the first network namespace while no interface is in another. */
 int netdev_listed(void);
 
+/* The index of every network namespace's `lo`, Linux's LOOPBACK_IFINDEX; the
+ * cards are numbered from the next. */
+#define NETDEV_LOOPBACK_INDEX 1
+
 /**
  * `lo`, the loopback interface, listed after the cards, or NULL before the
- * probe. It has 127.0.0.1/8 and is always up. A datagram to this machine
- * goes through the IP layer's loopback backlog (`ip_tx_from`), which counts it
- * as `lo`'s traffic, and never through `lo`'s `tx`, so no route names `lo`
- * and a frame a packet socket sends on it is dropped. An address, a route
- * or taking it down is refused, EOPNOTSUPP.
+ * probe. Its index is NETDEV_LOOPBACK_INDEX, and it has 127.0.0.1/8 and is
+ * always up. A datagram to this machine goes through the IP layer's loopback
+ * backlog (`ip_tx_from`), which counts it as `lo`'s traffic, and never
+ * through `lo`'s `tx`, so no route names `lo` and a frame a packet socket
+ * sends on it is dropped. An address, a route or taking it down is refused,
+ * EOPNOTSUPP.
  */
 struct netdev *netdev_loopback(void);
 
@@ -651,10 +656,10 @@ int net_ns_named(int by_fd, uint32_t id, const struct netns **to);
  * Move `nd` into the network namespace `to`, NULL for the first, as Linux's
  * dev_change_net_namespace: it is taken down, loses its addresses, routes,
  * neighbours and IPv6 state as `netdev_withdraw` takes them, and then
- * belongs to `to` alone; an interface of index 1, which a namespace's `lo`
- * has there, takes a new index. 0, or -EINVAL for a `lo` or an interface
- * marked `ns_local`, which stays, -EEXIST when `to` has an interface of its
- * name, or 0 at once when it is there already. The caller holds no lock.
+ * belongs to `to` alone, under the index it has. 0, or -EINVAL for a `lo` or
+ * an interface marked `ns_local`, which stays, -EEXIST when `to` has an
+ * interface of its name, or 0 at once when it is there already. The caller
+ * holds no lock.
  */
 int netdev_move(struct netdev *nd, const struct netns *to);
 

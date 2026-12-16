@@ -153,12 +153,13 @@ void netdev_loopback_init(struct netdev *nd, int index)
     nd->mtu = NETDEV_LOOPBACK_MTU;
 }
 
-/** Put `lo` after the cards the probe brought up. */
+/** Put `lo` after the cards the probe brought up. Its index is 1, as on Linux,
+ * where systemd and others name it by that number. */
 static void loopback_up(void)
 {
     struct netdev *nd = &ifaces[niface];
 
-    netdev_loopback_init(nd, niface + 1);
+    netdev_loopback_init(nd, NETDEV_LOOPBACK_INDEX);
     nd->ip = 0x7F000001u;
     nd->mask = 0xFF000000u;
     if (netdev_addr6_room(nd, 1)) {
@@ -469,7 +470,7 @@ int netdev_probe(void)
 
             k_memset(nd, 0, sizeof(*nd));
             nd->ops = drivers[i];
-            nd->index = niface + 1;
+            nd->index = NETDEV_LOOPBACK_INDEX + 1 + niface;
             nd->pci_key = -1;
             nd->mtu = NETDEV_ETH_MTU_MAX;
             name_iface(nd, niface);
@@ -811,15 +812,11 @@ void netdev_withdraw(struct netdev *nd)
     net_unlock(flags);
 }
 
-/** Put `nd`, stripped, in the namespace `to`, under a new index when it
- * has 1, which a namespace's `lo` has there. The caller holds net_lock. */
+/** Put `nd`, stripped, in the namespace `to`. The caller holds net_lock. */
 static void place(struct netdev *nd, const struct netns *to)
 {
     strip(nd);
     nd->ns = to;
-    if (to && nd->index == 1) {
-        nd->index = next_index++;
-    }
 }
 
 int netdev_move(struct netdev *nd, const struct netns *to)
@@ -834,9 +831,6 @@ int netdev_move(struct netdev *nd, const struct netns *to)
     }
     if (netdev_by_name_in(to, nd->name)) {
         return -EEXIST;
-    }
-    if (to && (next_index <= 0 || next_index == 0x7fffffff) && nd->index == 1) {
-        return -ENOSPC;
     }
     klog(KLOG_INFO, "net", "%s: moved to another network namespace", nd->name);
     flags = net_lock();

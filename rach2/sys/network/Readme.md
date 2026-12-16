@@ -63,7 +63,7 @@ A card's MTU is 1500 from the probe, or the largest a virtio device gives with `
 
 `netdev_probe` (`driver/netdev.c`) asks the drivers in the order of its table, RTL8139, e1000, RTL8168GU, virtio, each for its cards until it answers absent, and names the cards that come up `eth0` upward, with indexes from 1; on a machine with an RTL8139 and an e1000, `eth0` is the RTL8139, and a PC's card comes before a virtio device, so a machine that gives its virtio device to a guest keeps the card as `eth0`. A card that fails is stopped, since its bring-up may have enabled bus mastering, and its reason is logged as `net: absent: REASON` when no card came up. The probe goes on to the next card and driver, and gives a driver up after `NETDEV_CARDS` failures. `rach2.nicfail=N` makes the Nth card that came up, from zero, fail.
 
-After the cards comes `lo`, with the next index: 127.0.0.1/8 and ::1/128, Linux's loopback type 772 and MTU 65536, always up. The ioctls, netlink, `/proc/net/dev` and `/sys/class/net` list it, and no route uses it; its counters count the loopback backlog, and an IPv4 address, a route of either family or taking it down is `EOPNOTSUPP`.
+After the cards comes `lo`, whose index is 1 as on Linux, where systemd names it by that number, with the cards numbered from 2: 127.0.0.1/8 and ::1/128, Linux's loopback type 772 and MTU 65536, always up. The ioctls, netlink, `/proc/net/dev` and `/sys/class/net` list it, and no route uses it; its counters count the loopback backlog, and an IPv4 address, a route of either family or taking it down is `EOPNOTSUPP`.
 
 ### The drivers
 
