@@ -1152,16 +1152,17 @@ static int punch_free_now(struct ext2_mount *em, struct ext2_node *n, struct pun
  * behind every `first` block and a flush (`bit_turn`); Nix writes a byte
  * into each lock file after it removes the name, so each store path it adds
  * frees a block in the group it allocates from. Kept are the frees of a
- * mount that writes back, of a list the room left holds, while the volume
- * has more than EXT2_LATE_ROOM free blocks past the reserved ones. 1 with
- * the list emptied, -1 when the list would fit an empty room, or 0.
+ * mount that writes back and allocates (`ext2_allocates`), of a list the
+ * room left holds, while the volume has more than EXT2_LATE_ROOM free
+ * blocks past the reserved ones. 1 with the list emptied, -1 when the list
+ * would fit an empty room, or 0.
  */
 static int late_keep(struct ext2_mount *em, struct punch_list *list)
 {
     uint32_t flags, i;
     int kept = 0;
 
-    if (ext2_em_strict(em) || list->count > EXT2_LATE) {
+    if (ext2_em_strict(em) || !ext2_allocates(em) || list->count > EXT2_LATE) {
         return 0;
     }
     flags = spin_lock_irqsave(&em->count_lock);
@@ -1190,9 +1191,10 @@ static int late_keep(struct ext2_mount *em, struct punch_list *list)
  * stop leaves taken on the device, as e2fsck allows; it never lets a block
  * be taken while a pointer names it. Made by a sync, by the mount's
  * writeback once the first is old (`ext2_late_old`), when a free finds no
- * room, and before an ENOSPC. A mount that no longer writes drops them,
- * taken. The caller holds no group's lock. 1 after a free, 0 with none
- * kept, or the -errno of a failed device, whose blocks stay taken.
+ * room, and before an ENOSPC. A mount that no longer allocates, stopped by
+ * a fault or read-only, drops them, taken, as `ext2_late_drop` does. The
+ * caller holds no group's lock. 1 after a free, 0 with none kept, or the
+ * -errno of a failed device, whose blocks stay taken.
  */
 int ext2_late_free(struct ext2_mount *em)
 {
@@ -1206,13 +1208,25 @@ int ext2_late_free(struct ext2_mount *em)
     k_memcpy(blocks, em->late, em->lates * sizeof(uint32_t));
     em->lates = 0;
     spin_unlock_irqrestore(&em->count_lock, flags);
-    if (list.count == 0 || !ext2_writes(em)) {
+    if (list.count == 0 || !ext2_allocates(em)) {
         return 0;
     }
     list.blocks = blocks;
     list.cap = EXT2_LATE;
     rc = punch_free_now(em, NULL, &list);
     return rc != 0 ? rc : 1;
+}
+
+/** Drop the kept frees (`ext2_late_free`), their blocks left taken, before
+ * the check of a remount writable reads the bitmaps: the check frees a
+ * block nothing names, and a kept free made after it could clear the bit
+ * of a block given out again since. */
+void ext2_late_drop(struct ext2_mount *em)
+{
+    uint32_t flags = spin_lock_irqsave(&em->count_lock);
+
+    em->lates = 0;
+    spin_unlock_irqrestore(&em->count_lock, flags);
 }
 
 /** Make the kept frees (`ext2_late_free`) once the first is as old as the
