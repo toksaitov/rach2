@@ -3360,13 +3360,15 @@ static void synth_dir_name(int fd, const char *path)
 
 /**
  * Record `name`, a path as `ofd_record_path` takes it, in the description of
- * `fd`, a descriptor the open of a synthetic node made, when it is open on a
- * directory that the walk reached through a mount other than the system's
- * /dev, /proc and /sys (`permanent` 0): a bind of one of them or a proc
- * mounted elsewhere, as in a sandbox. Its link in /proc/PID/fd then names it
- * where the caller reached it, which bubblewrap reads back to find the mount
- * it made in mountinfo, and a name relative to it stays below that mount
- * (`fd_dir_path`). A directory of the system's own keeps the path its kind
+ * `fd`, a descriptor the open of a synthetic node made, when it is an O_PATH
+ * descriptor of a file, or open on a directory that the walk reached through
+ * a mount other than the system's /dev, /proc and /sys (`permanent` 0): a
+ * bind of one of them or a proc mounted elsewhere, as in a sandbox. Its link
+ * in /proc/PID/fd then names it where the caller reached it, which
+ * bubblewrap reads back to find the mount it made in mountinfo, a name
+ * relative to it stays below that mount (`fd_dir_path`), and a mount on it
+ * through the link goes there (`mount_fd_path`), as runc hides a container's
+ * /proc/interrupts. A directory of the system's own keeps the path its kind
  * gives.
  *
  * The path is kept from the root of the mount table, as a synthetic
@@ -3382,15 +3384,15 @@ static void synth_dir_name(int fd, const char *path)
  * source's description, whose name is the source's too. runc compares the
  * two names when it opens a mount point again after a mount.
  */
-static void synth_dir_record(int fd, const struct vpath *vp, int flags, int permanent,
-                             const char *name)
+static void synth_path_record(int fd, const struct vpath *vp, int flags, int permanent,
+                              const char *name)
 {
     fd_entry_t *e = fd >= 0 ? fd_slot(current_proc->fds, fd) : NULL;
     char *root, *full;
     uint32_t rl, dl;
 
-    if (!e || permanent || e->type != FD_TYPE_SYNTH_DIR || !e->ofd ||
-        synth_follows_link(vp, flags)) {
+    if (!e || !e->ofd || synth_follows_link(vp, flags) ||
+        (e->type != FD_TYPE_SYNTH_PATH && (permanent || e->type != FD_TYPE_SYNTH_DIR))) {
         return;
     }
     ofd_record_path(e->ofd, name[0] == '/' ? name + 1 : name);
@@ -5766,7 +5768,7 @@ static int open_found(struct vfs_ref *ref, const struct vfs_stat *dir, int flags
         rc = rc == 0 ? open_synth_node(ref, &vpc, flags) : rc;
         synth_mount_record(rc, ref, &vpc, flags);
         vfs_ref_release(ref);
-        synth_dir_record(rc, &vpc, flags, permanent, name);
+        synth_path_record(rc, &vpc, flags, permanent, name);
         return rc;
     }
     rc = (flags & (O_CREAT | O_EXCL)) == O_CREAT ? may_create_in_sticky(ref, dir) : 0;
@@ -12116,11 +12118,11 @@ static int32_t open_named(const char *name, int flags, uint32_t mode, int end)
 }
 
 /**
- * An O_PATH descriptor on the synthetic node `vp`, whose canonical path is
- * `name`, leading '/' stripped. A directory is FD_TYPE_SYNTH_DIR, as an open
- * of it makes, and anything else FD_TYPE_SYNTH_PATH, which keeps a copy of
- * `vp` for fstat and fstatfs, the owner a lookup last gave a /proc node
- * whose inode keeps it (`procfs_owner_keep`), and `name` for /proc/PID/fd.
+ * An O_PATH descriptor on the synthetic node `vp`. A directory is
+ * FD_TYPE_SYNTH_DIR, as an open of it makes, and anything else
+ * FD_TYPE_SYNTH_PATH, which keeps a copy of `vp` for fstat and fstatfs and
+ * the owner a lookup last gave a /proc node whose inode keeps it
+ * (`procfs_owner_keep`); the caller records its path (`synth_path_record`).
  * Nothing is opened: a device does not learn of it and a /proc file takes
  * no snapshot.
  *
@@ -12131,7 +12133,7 @@ static int32_t open_named(const char *name, int flags, uint32_t mode, int end)
  * anything but a directory is -ENOTDIR, and a node that is gone, a process
  * that exited among them, is -ENOENT.
  */
-static int32_t synth_open_path(const struct vpath *vp, const char *name, int flags)
+static int32_t synth_open_path(const struct vpath *vp, int flags)
 {
     int follow = !(flags & O_NOFOLLOW);
     struct kstat kst;
@@ -12169,7 +12171,6 @@ static int32_t synth_open_path(const struct vpath *vp, const char *name, int fla
     e->ops = NULL;
     e->priv = copy;
     e->dev = NULL;
-    ofd_record_path(e->ofd, name);
     e->flags = FD_FLAG_PATH | ((flags & O_CLOEXEC) ? FD_FLAG_CLOEXEC : 0);
     fd_install(current_proc->fds, fd);
     return fd;
@@ -12317,11 +12318,11 @@ static int32_t synth_path_install(struct vfs_ref *ref, const struct vpath *vp, c
     struct vpath vpc = *vp;
     int permanent = mount_permanent_at(ref->mnt);
     int32_t rc = vfs_proc_dir_owner(ref) ? synth_open_dir(&vpc, flags, vfs_proc_dir_owner(ref))
-                                         : synth_open_path(&vpc, name, flags);
+                                         : synth_open_path(&vpc, flags);
 
     synth_mount_record(rc, ref, &vpc, flags);
     vfs_ref_release(ref);
-    synth_dir_record(rc, &vpc, flags, permanent, name);
+    synth_path_record(rc, &vpc, flags, permanent, name);
     return rc;
 }
 
