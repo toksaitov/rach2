@@ -1916,11 +1916,12 @@ $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
 # its own: in one, the handshake, a device descriptor passed to the daemon, the
 # owner's gate, a pending read ended by each kind of abort, fuseblk's DESTROY,
 # and a passthrough file system that an ordinary user mounts with
-# default_permissions and without; in the other, the names, attributes, pages
+# default_permissions and without; in another, the names, attributes, pages
 # and links the kernel keeps, by the daemon's counts of its requests, with the
-# notifications that drop them, READDIRPLUS, extended attributes and ACLs.
-# They are the cases of tests/cases/machine.fuse.json, with the check.c of
-# tests/system/fuse/core and of tests/system/fuse/cache as their /sbin/init.
+# notifications that drop them, READDIRPLUS, extended attributes and ACLs;
+# and in the third, ordinary and ring delivery on identical direct I/O.
+# They are the cases of tests/cases/machine.fuse.json, with the checks in
+# tests/system/fuse as their /sbin/init.
 
 # `tests/run containers`: runc's containers on the kernel alone, from process 1
 # of a machine of its own with no daemon: for each part a container whose only
@@ -1943,7 +1944,7 @@ $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
 # store on a guest's disk. They are the cases of tests/cases/host.virtiofs.json,
 # each a case of tests/system/virtiofs/run.sh, whose guests boot the RAM roots
 # made below.
-SOLE_INITS = cgroup2 cgroup2-limits containers devbpf fuse fuse-cache overlay virtiofs virtiofs-store \
+SOLE_INITS = cgroup2 cgroup2-limits containers devbpf fuse fuse-cache fuse-uring overlay virtiofs virtiofs-store \
              virtiofs-write
 SOLE_GUESTS = $(addprefix $(ARCH_BUILD)/utils/sbin/,$(SOLE_INITS:%=%-guest) containers-probe)
 $(ARCH_BUILD)/utils/sbin/cgroup2-guest: tests/cases/machine/cgroup2_guest.c
@@ -1954,6 +1955,8 @@ $(ARCH_BUILD)/utils/sbin/devbpf-guest: tests/cases/machine/devbpf_guest.c
 $(ARCH_BUILD)/utils/sbin/fuse-guest: $(addprefix tests/system/fuse/core/,check.c user.c check.h wire.h)
 $(ARCH_BUILD)/utils/sbin/fuse-cache-guest: \
     $(addprefix tests/system/fuse/cache/,check.c attrs.c cache.h) tests/system/fuse/core/wire.h
+$(ARCH_BUILD)/utils/sbin/fuse-uring-guest: tests/system/fuse/uring/check.c \
+    tests/system/fuse/core/wire.h rach2/sys/io/uring/abi.h
 $(ARCH_BUILD)/utils/sbin/overlay-guest: tests/system/containers/overlay/check.c
 $(ARCH_BUILD)/utils/sbin/virtiofs-guest: tests/system/virtiofs/check.c
 $(ARCH_BUILD)/utils/sbin/virtiofs-store-guest: tests/system/virtiofs/store.c
