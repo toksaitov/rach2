@@ -846,19 +846,40 @@ void route6_ns_gone(const struct netns *ns)
     trim_table();
 }
 
-/** The interface of index `ifindex`, or NULL for one that does not exist. */
+/** The interface of index `ifindex` of the network namespace `ip_ns`, or
+ * NULL when that namespace has none. */
 static struct netdev *by_index(int ifindex)
 {
-    return netdev_by_index(ifindex);
+    struct netdev *nd = ip_ns && ifindex == 1 ? netif_lo_of(ip_ns) : netdev_by_index(ifindex);
+
+    return nd && nd->ns == ip_ns ? nd : 0;
+}
+
+/** The cards of `ip_ns`, as route6.h says. */
+int route6_cards_here(struct netdev **first)
+{
+    int i, n = 0;
+
+    if (first) {
+        *first = 0;
+    }
+    for (i = 0; i < netdev_count(); i++) {
+        if (netdev_at(i)->ns == ip_ns && n++ == 0 && first) {
+            *first = netdev_at(i);
+        }
+    }
+    return n;
 }
 
 /**
  * A group of interface scope, ff01::/16, and the reserved scopes 0 and 15
  * have no route, since no datagram to one may leave the machine, and `lo`
  * carries no multicast. A link-scoped destination with no interface named
- * has one only on a machine with one card, which is the link it means. Any
- * other unicast destination is the table's. An interface that is down or
- * has IPv6 disabled carries nothing, as `netdev_route` judges IPv4's.
+ * has one only in a namespace with one card, which is the link it means,
+ * and a group with none goes by the namespace's first card. An interface
+ * named is one of `ip_ns`'s. Any other unicast destination is the table's.
+ * An interface that is down or has IPv6 disabled carries nothing, as
+ * `netdev_route` judges IPv4's.
  */
 struct netdev *ip6_route(const uint8_t *dst, int ifindex, uint8_t *via)
 {
@@ -873,21 +894,25 @@ struct netdev *ip6_route(const uint8_t *dst, int ifindex, uint8_t *via)
 /** Resolve the route and next hop under the caller's net_lock. */
 static struct netdev *route_find(const uint8_t *dst, int ifindex, uint8_t *via)
 {
-    struct netdev *nd = 0;
+    struct netdev *nd = 0, *first;
 
     if (ip6_is_loopback(dst) || (!ip6_is_multicast(dst) && netdev_owner6(dst))) {
         nd = netdev_loopback();
     } else if (ip6_link_scoped(dst)) {
         if (ifindex != 0) {
             nd = by_index(ifindex);
-        } else if (netdev_count() == 1) {
-            nd = netdev_first();
+        } else if (route6_cards_here(&first) == 1) {
+            nd = first;
         }
     } else if (ip6_is_multicast(dst)) {
         int scope = dst[1] & 0x0f;
 
         if (scope != 0 && scope != 1 && scope != 15) {
-            nd = ifindex != 0 ? by_index(ifindex) : netdev_first();
+            if (ifindex != 0) {
+                nd = by_index(ifindex);
+            } else {
+                (void)route6_cards_here(&nd);
+            }
         }
     } else {
         nd = route6_lookup_mark(dst, ifindex, ip_mark, via);
