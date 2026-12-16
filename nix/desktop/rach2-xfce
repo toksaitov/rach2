@@ -28,21 +28,7 @@ if [ "${1:-}" = --session ]; then
         XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_SESSION_TYPE \
         XDG_CONFIG_DIRS XDG_DATA_DIRS XDG_MENU_PREFIX DESKTOP_SESSION \
         LANG LANGUAGE LC_MESSAGES GDK_BACKEND QT_QPA_PLATFORM
-    # The portals tell programs the colour scheme of the key below, which
-    # Xfce's Appearance dialog sets when the user picks a theme: prefer-dark
-    # for one named *-dark, and no preference for any other. Rach2's theme is
-    # dark under a plain name, so an account that keeps a dark theme and has
-    # no scheme of its own gets prefer-dark here. LibreOffice chooses its
-    # icons by it.
-    scheme=/org/gnome/desktop/interface/color-scheme
-    if [ -z "$(dconf read "$scheme" 2> /dev/null || :)" ]; then
-        theme=$(xfconf-query -c xsettings -p /Net/ThemeName 2> /dev/null || :)
-        case $(printf '%s' "$theme" | tr '[:upper:]' '[:lower:]') in
-            rach2 | *-dark | *-dark-*)
-                dconf write "$scheme" "'prefer-dark'" || :
-                ;;
-        esac
-    fi
+    /etc/xdg/rach2-xfce/dark-scheme
     systemctl --user start nixos-fake-graphical-session.target
     # The panel loads its plugins one at a time, and the PulseAudio plugin's
     # load waits for the notification server, which D-Bus starts at its

@@ -193,6 +193,12 @@ let
     exec ${pkgs.runtimeShell} ${./rach2-xfce} "$@"
   '';
 
+  # The step of every Xfce session, at the machine and over the remote
+  # desktop, that marks a dark theme as dark for the portals.
+  darkScheme = pkgs.writeShellScript "rach2-dark-scheme" ''
+    exec ${pkgs.runtimeShell} ${./dark-scheme}
+  '';
+
   # Labwc for the login window: one client, no menu, no key that starts a
   # program, and the desktop's theme and cursor.
   greeterConfig = pkgs.runCommand "rach2-greeter-labwc" { } ''
@@ -439,6 +445,7 @@ in
             </channel>
           '';
           "xdg/rach2-xfce/xfce4/helpers.rc".source = gnuDesktop + "/etc/xdg/rach2-desktop/xfce4/helpers.rc";
+          "xdg/rach2-xfce/dark-scheme".source = darkScheme;
           "xdg/xdg-desktop-portal-wlr/XFCE".source = gnuXfce + "/root/etc/xdg/xdg-desktop-portal-wlr/XFCE";
           # Mesa otherwise keeps each shader in a file of its own, written
           # beside its place and renamed into it. Some fifty of them at an
