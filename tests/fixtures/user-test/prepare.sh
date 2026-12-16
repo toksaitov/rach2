@@ -215,7 +215,9 @@ as desktop "nix profile add$packages"
 say "fetch: the catalogues"
 old=github:NixOS/nixpkgs/ac62194c3917d5f474c1a844b6fd6da2db95077d
 as desktop "nix flake prefetch $old && nix flake prefetch nixpkgs"
-as second "nix flake prefetch nixpkgs"
+# Each account keeps its own, so `second` gets a copy of what was unpacked.
+on "runuser -l desktop -c 'tar -C .cache -cf - nix' |
+    runuser -l second -c 'mkdir -p .cache && tar -C .cache -xf -'"
 
 # Each is built with the half's programs and not switched to. The links keep
 # them from a collection of garbage, which U2 runs before U3.

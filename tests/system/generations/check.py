@@ -835,21 +835,24 @@ def build_generations(work):
     return gens
 
 
-def build_disk(work, gens, first="g1", more=()):
+def build_disk(work, gens, first="g1", more=(), base=BASE_DISK, root="1G", size=None):
     """Build the installed machine's disk with generation `first` staged on it
-    and the closures of `more` in its store; returns its file."""
+    and the closures of `more` in its store; returns its file. `base` is the
+    disk it copies, `root` the root image's size, and `size` the data
+    partition's in MiB, without which it has SPARE_MIB free."""
     data = os.path.join(work, "data-" + first)
     disk = os.path.join(work, first + ".disk")
     os.makedirs(os.path.join(data, "home/alice"))
     run("sh", os.path.join(REPO, "nix/boot/stage.sh"), NIX_INIT, gens[first], data,
         "--no-check-sigs",
-        env=dict(os.environ, TMPDIR=work, NIX_ROOT_SIZE="1G", NIX_ROOT_ZONE=ZONE))
+        env=dict(os.environ, TMPDIR=work, NIX_ROOT_SIZE=root, NIX_ROOT_ZONE=ZONE))
     for name in more:
         run("nix", "--extra-experimental-features", "nix-command", "copy", "--no-check-sigs",
             "--to", "local?root=" + data, gens[name])
-    used = int(run("du", "-sm", "--apparent-size", data).split()[0])
-    size = used + used // 4 + SPARE_MIB
-    shutil.copy(BASE_DISK, disk)
+    if size is None:
+        used = int(run("du", "-sm", "--apparent-size", data).split()[0])
+        size = used + used // 4 + SPARE_MIB
+    shutil.copy(base, disk)
     start = os.path.getsize(disk)
     os.truncate(disk, start + (size + 1) * MIB)
     run("sfdisk", "-q", "--relocate", "gpt-bak-std", disk)

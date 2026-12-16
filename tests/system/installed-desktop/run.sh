@@ -38,9 +38,17 @@
 # `none` has a silent one. RACH2_DESKTOP_DISK names another disk, and
 # RACH2_DESKTOP_SEAT=none leaves out the graphics card, the keyboard, the
 # pointer and the sound card; its login window fails, and `start` returns.
+# RACH2_DESKTOP_INSTALLED names the disk of an installed machine, as
+# ../../fixtures/user-test/disk.py makes one: the machine starts it through its
+# own GRUB, so that `start` takes no WORD, and a restart leads back to GRUB's
+# menu instead of ending QEMU. RACH2_DESKTOP_NET has more options for QEMU's
+# network, such as `hostfwd=tcp:127.0.0.1:8080-:8080`, by which the host's port
+# 8080 reaches the machine's.
 #
-# RACH2_DESKTOP_GRUB=1 boots the disk's own loader and waits for SSH. In
-# this mode the boot menu supplies the kernel and its arguments.
+# RACH2_DESKTOP_GRUB=1 boots the loader of the disk that RACH2_DESKTOP_DISK
+# names, whose menu supplies the kernel and its arguments; `start` then waits
+# for SSH alone, and a restart ends QEMU.
+#
 # It needs qemu-system-x86_64, ssh and python3, and takes /dev/kvm when it is
 # there. The exit status is 0 when the command did its work, 1 when it failed
 # and 2 for a wrong usage; `ssh` gives the guest's own.
@@ -50,7 +58,12 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
 state=${RACH2_DESKTOP:-$repo/build/desktop}
-base=${RACH2_DESKTOP_DISK:-$repo/build/nix/desktop.disk}
+base=${RACH2_DESKTOP_INSTALLED:-${RACH2_DESKTOP_DISK:-$repo/build/nix/desktop.disk}}
+# The overlay names its disk from the state's directory, so by a whole path.
+case $base in
+    /*) ;;
+    *) base=$PWD/$base ;;
+esac
 kernel=${RACH2_DESKTOP_KERNEL:-$repo/build/x86_64/rach2/kernel}
 root=rach2.rootimage=GPTID=6e697873-7973-4d31-8000-000000000001,1:/nixos/root.ext2
 
@@ -84,16 +97,22 @@ overlay()
 start()
 {
     ! alive || fail "the machine already runs; stop it first"
-    case ${RACH2_DESKTOP_GRUB:-0} in
-        0)
-            [ -f "$kernel" ] || fail "$kernel: not built"
-            set -- -kernel "$kernel" -append "$root $*"
-            ;;
-        1)
-            [ "$#" -eq 0 ] || fail "GRUB supplies the kernel's arguments"
-            ;;
-        *) fail "RACH2_DESKTOP_GRUB must be 0 or 1" ;;
-    esac
+    if [ -n "${RACH2_DESKTOP_INSTALLED:-}" ]; then
+        [ $# -eq 0 ] || fail "an installed disk has the kernel's line in its menu"
+        set --
+    else
+        case ${RACH2_DESKTOP_GRUB:-0} in
+            0)
+                [ -f "$kernel" ] || fail "$kernel: not built"
+                set -- -no-reboot -kernel "$kernel" -append "$root $*"
+                ;;
+            1)
+                [ "$#" -eq 0 ] || fail "GRUB supplies the kernel's arguments"
+                set -- -no-reboot
+                ;;
+            *) fail "RACH2_DESKTOP_GRUB must be 0 or 1" ;;
+        esac
+    fi
     if [ ! -f "$state/key" ]; then
         (umask 077 && cp "$repo/krffs/rach2_demo_ed25519" "$state/key")
     fi
@@ -115,11 +134,11 @@ start()
     # QEMU runs in the state's directory, where `shot` finds its picture.
     cd "$state"
     # shellcheck disable=SC2086
-    setsid nohup qemu-system-x86_64 -nodefaults -no-reboot -display none \
+    setsid nohup qemu-system-x86_64 -nodefaults -display none \
         -accel $accel -m "${RACH2_DESKTOP_MEMORY:-8G}" -smp 4 "$@" \
         -drive file=disk.qcow2,format=qcow2,if=virtio \
         $seat -device virtio-rng-pci \
-        -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$(cat port)-:22" \
+        -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$(cat port)-:22${RACH2_DESKTOP_NET:+,$RACH2_DESKTOP_NET}" \
         -qmp unix:qmp,server=on,wait=off \
         -chardev socket,id=line,path=serial,server=on,wait=off,logfile=serial.log \
         -serial chardev:line ${RACH2_DESKTOP_DEVICES:-} \
