@@ -1024,6 +1024,55 @@ static void sack_recovery_rows(void)
     reset_all();
 }
 
+/**
+ * A SACK recovery whose first resend the driver refuses owes that hole
+ * alone: the refusal ends the attempt, and the next tick sends the hole
+ * once, as long as it is, then the next hole, each counted once in
+ * TCPFastRetrans, and a tick after it nothing more.
+ */
+static void sack_refused_row(void)
+{
+    struct socket sock;
+    struct tcb *conn;
+    uint32_t peer_seq = 13000, s0, b[4], fast_was, refused_was;
+    uint16_t lport;
+    static uint8_t bytes[10 * TCP_MSS];
+
+    reset_all();
+    peer_sack = 1;
+    conn = open_conn(&sock, 97, &peer_seq, &lport);
+    peer_sack = 0;
+    grow_window(&sock, conn, 97, lport, peer_seq, 12 * TCP_MSS);
+    s0 = conn->snd_una;
+    CHECK("ten segments go out to a peer that permits SACK",
+          conn->sack_ok && tcp_send(&sock, bytes, (int)sizeof(bytes)) == (int)sizeof(bytes) &&
+              n_segs == 10);
+    rx(97, lport, peer_seq, s0 + TCP_MSS, F_ACK, 65535, (const char *)0, 0);
+    fast_was = net_mib.tcp_fast_retrans;
+    refused_was = conn->tx_refused;
+    n_segs = 0;
+    b[0] = s0 + TCP_MSS + 600;
+    b[1] = s0 + 4 * TCP_MSS;
+    b[2] = s0 + 5 * TCP_MSS;
+    b[3] = s0 + 10 * TCP_MSS;
+    ip_tx_refuse = 1;
+    rx_sacks(97, lport, peer_seq, s0 + TCP_MSS, b, 2);
+    CHECK("the refused first resend of a SACK recovery is owed, and tried once",
+          n_segs == 0 && ip_tx_refuse == 0 && conn->tx_refused == refused_was + 1 &&
+              conn->sack_recovery && conn->fast_pending == 1 && conn->retx_nxt == s0 + TCP_MSS);
+    kernel_ticks++;
+    tcp_tick();
+    CHECK("the tick sends the first hole once, its 600 bytes alone, and then the second",
+          n_segs == 2 && read32be(segs[0].data + 4) == s0 + TCP_MSS &&
+              segs[0].len == TCP_HDR_SIZE + 600 && read32be(segs[1].data + 4) == s0 + 4 * TCP_MSS &&
+              segs[1].len == TCP_HDR_SIZE + TCP_MSS);
+    CHECK("each counted once", conn->fast_pending == 0 && net_mib.tcp_fast_retrans == fast_was + 2);
+    kernel_ticks++;
+    tcp_tick();
+    CHECK("and the next tick sends neither again", n_segs == 2);
+    reset_all();
+}
+
 static unsigned tick_until_sent(unsigned before, unsigned most);
 
 /** The bytes of payload of segment `k` this stack sent. */
@@ -2725,9 +2774,9 @@ static void blackhole_rows(void)
  *     it to the retransmission timer; and a connection whose driver refuses
  *     every transmit is given up after the bound rather than kept for ever;
  *   * the rows of peer_mss_row, window_scale_rows, sack_rows,
- *     sack_recovery_rows, nagle_rows, half_close_rows, ephemeral_rows,
- *     time_wait_rows, time_wait_more_rows, path_mtu_row, keepalive_rows,
- *     giveup_rows and blackhole_rows;
+ *     sack_recovery_rows, sack_refused_row, nagle_rows, half_close_rows,
+ *     ephemeral_rows, time_wait_rows, time_wait_more_rows, path_mtu_row,
+ *     keepalive_rows, giveup_rows and blackhole_rows;
  *   * a zero window that closes over a refused segment is flow control, not a
  *     continuing refusal: the connection is kept past the bound and the segment
  *     goes when the window reopens. A connection last in the list behind four
@@ -3658,6 +3707,7 @@ int main(void)
     window_scale_rows();
     sack_rows();
     sack_recovery_rows();
+    sack_refused_row();
     nagle_rows();
     half_close_rows();
     ephemeral_rows();
