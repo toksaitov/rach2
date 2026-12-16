@@ -251,23 +251,6 @@ static int32_t show_chr_uevent(void *obj, int arg, char *buf, uint32_t cap)
     return (int32_t)e.len;
 }
 
-/**
- * `active` of /sys/class/tty/console: the lines behind the console, as
- * Linux's show_cons_active lists them. Rach2's console is the screen and
- * COM1, which are no lines of their own in /dev, so it lists none, as a
- * Linux with no virtual terminal and no console= does; systemd then adds no
- * serial getty and takes /dev/console for itself.
- */
-static int32_t show_console_active(void *obj, int arg, char *buf, uint32_t cap)
-{
-    (void)obj;
-    (void)arg;
-    if (cap > 0) {
-        buf[0] = '\n';
-    }
-    return 1;
-}
-
 /** Take away what `chr_publish` made for `c`, in the order opposite to its
  * making, and free the record. */
 static void chr_unmake(struct chr_dev *c)
@@ -280,16 +263,14 @@ static void chr_unmake(struct chr_dev *c)
 
 /**
  * Publish the character device `name` of class `cls` with its numbers: its
- * directory below /sys/devices/virtual/CLASS with `dev`, `uevent`, a
- * `subsystem` link and, for the console, `active`; its links in
- * /sys/class/CLASS and /sys/dev/char; and its "add". Nothing for a device
- * whose driver made its /sys/dev/char link, as udmabuf makes its own, or
- * with a name past CHR_NAME_MAX.
+ * directory below /sys/devices/virtual/CLASS with `dev`, `uevent` and a
+ * `subsystem` link; its links in /sys/class/CLASS and /sys/dev/char; and
+ * its "add". Nothing for a device whose driver made its /sys/dev/char link,
+ * as udmabuf makes its own, or with a name past CHR_NAME_MAX.
  */
 static void chr_publish(const char *name, uint32_t major, uint32_t minor, int cls)
 {
     static const struct sysfs_attr dev_attr = {"dev", 0444u, show_chr_dev, NULL};
-    static const struct sysfs_attr active_attr = {"active", 0444u, show_console_active, NULL};
     char devno[16];
     struct chr_dev *c = NULL;
     int devchar = sysfs_anchor(SYSFS_DEV_CHAR, 0), parent, cdir, i, ok;
@@ -322,8 +303,7 @@ static void chr_publish(const char *name, uint32_t major, uint32_t minor, int cl
     c->dir = parent > 0 ? sysfs_add_dir(parent, leaf_of(name)) : parent;
     ok = c->dir > 0 && cdir > 0 && sysfs_add_attr(c->dir, &dev_attr, NULL, i) > 0 &&
          sysfs_add_uevent(c->dir, show_chr_uevent, NULL, i) > 0 &&
-         sysfs_add_link(c->dir, "subsystem", cdir) > 0 &&
-         (cls != CLASS_TTY || minor != 1 || sysfs_add_attr(c->dir, &active_attr, NULL, i) > 0);
+         sysfs_add_link(c->dir, "subsystem", cdir) > 0;
     if (ok) {
         c->class_link = sysfs_add_link(cdir, leaf_of(name), c->dir);
         ok = c->class_link > 0;
