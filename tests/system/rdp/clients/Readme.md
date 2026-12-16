@@ -1,30 +1,27 @@
 # The installed RDP listener
 
-`check.py` boots the installed system with the RDP service, the local greeter and a root in memory, and drives one remote desktop; `sessions.py` does it with two users at once. `memory.nix` creates two disposable accounts, enrols them with randomly generated RDP passwords and makes a test TLS certificate. `xfce.nix` uses the same fixture with the private Xfce desktop. The client forwards the guest's loopback port through SSH and pins that certificate.
+`check.py` boots the installed system with the RDP service, the local greeter and a root in memory, and drives its remote desktops. `memory.nix` creates two disposable accounts, enrols them with randomly generated RDP passwords and makes a test TLS certificate. `xfce.nix` uses the same fixture with the private Xfce desktop. The client forwards the guest's loopback port through SSH and pins that certificate.
 
 ## Running
 
-On the testing host, from the top of the tree:
+`tests/run installed-rdp` runs the four cases of [`host.installed-rdp.json`](../../../cases/host.installed-rdp.json) on x86-64. On the testing host, from the top of the tree, one of them or all:
 
 ```sh
-make ARCH=x86_64 nix-desktop NIX_MODULES="[ $PWD/tests/system/rdp/clients/memory.nix ]"
-tools=$(nix-build --no-out-link -E '(import (import ./nix/lock) { system = "x86_64-linux"; }).callPackage ./nix/rdp-server/package.nix { }' -A tools)
-python3 -I -u tests/system/rdp/clients/check.py "$tools/bin/rdp-probe"
+make ARCH=x86_64 nix-rdp-check NIX_CASES=memory
+make ARCH=x86_64 nix-rdp-check
 ```
+
+The rule has Nix build the two disks, the probe and the checks of [`graphics/`](../graphics/Readme.md) into `build/nix/rdp`, and runs `check.py` on them.
+
+### One user
 
 The probe waits for the displayed frame and the selected channels. The check refuses a wrong password, a locked account, an expired account and a `nologin` account. The restored account types Russian and Kyrgyz text, copies it to the client and plays a tone. After killing that connection's process, the check opens a new SSH connection and verifies that the existing one and the remote user's work survived. It also checks that clients which decline AVC or the graphics pipeline see the same picture. It boots the same disk again and connects with the original certificate and enrolment. The guest powers off at the end of the run.
 
-To check Xfce, build with `xfce.nix` and add `xfce` after the probe's path. The check waits for the private panel. The probe types into Mousepad, copies its unsaved text in both directions, plays a tone through the private session's audio sink, and resizes the headless output. The local greeter stays up.
+That is the case `memory`. The case `xfce` boots the disk of `xfce.nix` and waits for the private panel. The probe types into Mousepad, copies its unsaved text in both directions, plays a tone through the private session's audio sink, and resizes the headless output. The local greeter stays up.
 
 ### Two users
 
-With the disk of `xfce.nix`:
-
-```sh
-python3 -I -u tests/system/rdp/clients/sessions.py "$tools/bin/rdp-probe"
-```
-
-Each of two accounts has a client of its own, connected at the same time. The checks:
+The case `sessions`, whose checks are in `sessions.py`, uses the disk of `xfce.nix` too. Each of two accounts has a client of its own, connected at the same time. The checks:
 
 * logind has a remote session without a seat for each, with the desktop's processes in its scope and no capability left; neither user can open the other's runtime directory, compositor, sound server, bus or environment.
 * Keys, copied text and a tone reach only the desktop that they were for.
@@ -34,6 +31,10 @@ Each of two accounts has a client of its own, connected at the same time. The ch
 * A login at the machine's own screen goes on beside both, through a remote logout.
 
 A held client whose connection the server ends says that its `until` failed, which is what the check waits for. The run takes about a minute.
+
+### The capture and the encoders
+
+The case `graphics` boots nothing: it runs `damage-case` and `encoder-case`, the cases of [`graphics/`](../graphics/Readme.md) that need no desktop, built by Nix with the server.
 
 ### Other clients
 

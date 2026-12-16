@@ -4,10 +4,10 @@ These cases check desktop capture and the H.264 encoders through the RDP library
 
 ## Running
 
-Build the cases on Debian 13 with the dependencies of [the RDP library](../../../../rdp/Readme.md#building), then run either case by itself:
+The case `graphics` of `tests/run installed-rdp` runs the two that need no desktop, `damage-case` and `encoder-case`, as Nix builds them with the server. To run either by itself, build them on Debian 13 with the dependencies of [the RDP library](../../../../rdp/Readme.md#building); `graphics-cases` builds `desktop-case` too:
 
 ```sh
-make -C rdp capture graphics-cases
+make -C rdp capture headless-cases
 build/rdp/damage-case
 build/rdp/encoder-case
 ```

@@ -1,19 +1,15 @@
-#!/usr/bin/env python3
-"""Serve two remote users at once on the installed system in QEMU.
+"""sessions.py: two remote users at once on the installed system in QEMU, the
+case `sessions` of check.py.
 
-Build the disk with xfce.nix and pass rdp-probe as the only argument. Each user
-has a client of its own, at the same time, and the checks look from inside the
-guest at what one desktop can see of the other and at what a session leaves.
+Each user has a client of its own, at the same time, and the checks look from
+inside the guest at what one desktop can see of the other and at what a session
+leaves.
 """
 
-import os
 from pathlib import Path
 import signal
-import sys
-import tempfile
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from check import COPY, ROOT, Guest, editor, stop_on_signal, tone  # noqa: E402
+from check import COPY, editor, tone
 
 FIRST, SECOND = "rdptest", "rdptest2"
 SELECT = "chord 0x1d 0x1e"
@@ -249,42 +245,17 @@ def local(guest, one, two):
     passed("a local login beside two remote ones, and a remote logout beside it")
 
 
-def main():
-    """Run the checks and shut down the guest on exit."""
-    if len(sys.argv) != 2:
-        sys.exit(f"usage: {sys.argv[0]} RDP-PROBE")
-    probe = Path(sys.argv[1]).resolve()
-    if not os.access(probe, os.X_OK):
-        sys.exit(f"rdp-sessions: cannot execute {probe}")
-    signal.signal(signal.SIGHUP, stop_on_signal)
-    signal.signal(signal.SIGTERM, stop_on_signal)
-    scratch = ROOT / "build/tmp"
-    scratch.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="rdp-sessions.", dir=scratch) as directory:
-        guest = Guest(probe, Path(directory))
-        try:
-            guest.start()
-            one = Desk(guest, FIRST, guest.password)
-            two = Desk(guest, SECOND, guest.command("cat /run/rdp-fixture/password2"))
-            two.hold("frame")
-            one.client("frame")
-            separate(guest, one, two)
-            two.release()
-            tone(guest)
-            input_and_sound(guest, one, two)
-            files(guest, one, two)
-            restart(guest, one, two)
-            logout(guest, one, two)
-            local(guest, one, two)
-        except Exception as error:
-            if guest.master is not None and guest.ssh:
-                print(guest.command("journalctl -b --no-pager -o short-monotonic | tail -n 150"),
-                      file=sys.stderr)
-            print(f"rdp-sessions: fail: {getattr(error, 'output', '')}", file=sys.stderr)
-            raise
-        finally:
-            guest.stop()
-
-
-if __name__ == "__main__":
-    main()
+def both(guest):
+    """Run every group of checks on the guest, which has started."""
+    one = Desk(guest, FIRST, guest.password)
+    two = Desk(guest, SECOND, guest.command("cat /run/rdp-fixture/password2"))
+    two.hold("frame")
+    one.client("frame")
+    separate(guest, one, two)
+    two.release()
+    tone(guest)
+    input_and_sound(guest, one, two)
+    files(guest, one, two)
+    restart(guest, one, two)
+    logout(guest, one, two)
+    local(guest, one, two)

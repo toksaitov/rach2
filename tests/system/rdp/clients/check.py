@@ -5,9 +5,10 @@ Usage: python3 -I tests/system/rdp/clients/check.py [--patient] DIR [CASE ...]
 
 `memory` and `xfce` boot an overlay of the disk DIR/CASE.disk, which has the
 listener with the desktop of memory.nix or of xfce.nix, and connect DIR/rdp-probe
-to it through a private SSH forward. `graphics` boots nothing: it runs
-DIR/damage-case and DIR/encoder-case, the cases of ../graphics, on this host.
-All three run by default. Each prints `rdp-installed: CASE: pass` or
+to it through a private SSH forward. `sessions` boots xfce.disk too and serves
+two users at once. `graphics` boots nothing: it runs DIR/damage-case and
+DIR/encoder-case, the cases of ../graphics, on this host. All four run by
+default. Each prints `rdp-installed: CASE: pass` or
 `rdp-installed: CASE: fail: WHY`, and the status is 0 when all passed; a
 failure's journal, or the machine's log, goes to standard error. `--patient`,
 which the suite's runner gives every such script, changes nothing here.
@@ -311,8 +312,19 @@ def graphics(top):
         subprocess.run([top / name], stdin=subprocess.DEVNULL, check=True)
 
 
-# The parts of each case that boots a machine, in order.
-CASES = {"memory": (accounts, desktop, fallback, reboot), "xfce": (accounts, xfce)}
+def sessions(guest):
+    """Serve two users at once, as sessions.py beside this file does."""
+    sys.path.insert(0, str(HERE))
+    from sessions import both  # pylint: disable=import-outside-toplevel
+    both(guest)
+
+
+# The disk of each case that boots a machine, and its parts in order.
+CASES = {
+    "memory": ("memory.disk", (accounts, desktop, fallback, reboot)),
+    "xfce": ("xfce.disk", (accounts, xfce)),
+    "sessions": ("xfce.disk", (sessions,)),
+}
 
 
 def machine(top, name):
@@ -321,14 +333,17 @@ def machine(top, name):
     scratch = Path(os.environ.get("TMPDIR") or ROOT / "build/tmp")
     scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="rdp-installed.", dir=scratch) as directory:
-        guest = Guest(top / "rdp-probe", Path(directory), top / f"{name}.disk")
+        disk, parts = CASES[name]
+        guest = Guest(top / "rdp-probe", Path(directory), top / disk)
         try:
             guest.start()
-            for part in CASES[name]:
+            for part in parts:
                 part(guest)
-        except (OSError, RuntimeError, subprocess.CalledProcessError):
+        except (OSError, RuntimeError, subprocess.CalledProcessError) as why:
+            print(getattr(why, "output", None) or "", file=sys.stderr)
             if guest.master is not None and guest.ssh:
-                print(guest.command("journalctl -b -u rdpd --no-pager -o cat"),
+                print(guest.command("journalctl -b -u rdpd --no-pager -o cat; "
+                                    "journalctl -b --no-pager -o short-monotonic | tail -n 150"),
                       file=sys.stderr)
             else:
                 for log in (guest.state / "qemu.log", guest.state / "serial.log"):
@@ -344,7 +359,7 @@ def main(args):
     args = [a for a in args if a != "--patient"]
     names = (*CASES, "graphics")
     if not args or [a for a in args[1:] if a not in names]:
-        print("usage: check.py [--patient] DIR [memory | xfce | graphics ...]", file=sys.stderr)
+        print("usage: check.py [--patient] DIR [memory | xfce | sessions | graphics ...]", file=sys.stderr)
         return 2
     top = Path(args[0]).resolve()
     signal.signal(signal.SIGHUP, stop_on_signal)
