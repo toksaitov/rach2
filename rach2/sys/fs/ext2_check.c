@@ -751,23 +751,35 @@ static int check_entry(struct ext2_check *c, const struct ext2_node *n, uint32_t
 }
 
 /**
- * Read into `*up` the inode the `..` of directory `n` names, or 0 when its
- * first block does not begin with entries of `.` and `..`, a fault that
- * `check_dir` then names. 0, or the -errno of a failed read.
+ * Read into `*up` the inode the `..` of directory `n` names, and into `*at`
+ * the byte of the device that holds it, after a record of `.` of any size
+ * `check_dir` accepts; `*up` is 0 when the first block does not begin with
+ * entries of `.` and `..`, a fault that `check_dir` then names. 0, or the
+ * -errno of a failed read.
  */
-static int check_parent(struct ext2_check *c, const struct ext2_node *n, uint32_t *up)
+static int check_parent(struct ext2_check *c, const struct ext2_node *n, uint32_t *up, uint64_t *at)
 {
-    uint8_t raw[22]; /* `.` in a record of 12 bytes, then `..` to its name's end */
+    struct ext2_mount *em = c->em;
+    uint8_t raw[12]; /* an entry's header and the first bytes of its name */
+    uint32_t rec;
     int rc;
 
     *up = 0;
-    if (!ext2_data_block_ok(c->em, n->block[0])) {
+    *at = 0;
+    if (!ext2_data_block_ok(em, n->block[0])) {
         return 0;
     }
-    rc = ext2_read_bytes(c->em, READ_QUIET, 0, (uint64_t)n->block[0] * c->em->block_size, raw,
-                         sizeof(raw));
-    if (rc == 0 && ext2_le16(raw + 4) == 12 && raw[18] == 2 && raw[20] == '.' && raw[21] == '.') {
-        *up = ext2_le32(raw + 12);
+    *at = (uint64_t)n->block[0] * em->block_size;
+    rc = ext2_read_bytes(em, READ_QUIET, 0, *at, raw, 10);
+    rec = ext2_le16(raw + 4);
+    if (rc != 0 || raw[6] != 1 || raw[8] != '.' || rec < 12 || (rec & 3) != 0 ||
+        rec + 12 > em->block_size) {
+        return rc;
+    }
+    *at += rec;
+    rc = ext2_read_bytes(em, READ_QUIET, 0, *at, raw, 10);
+    if (rc == 0 && raw[6] == 2 && raw[8] == '.' && raw[9] == '.') {
+        *up = ext2_le32(raw);
     }
     return rc;
 }
@@ -779,12 +791,12 @@ static int check_up_ok(const struct ext2_mount *em, uint32_t ino)
     return ino == EXT2_ROOT_INO || (ino >= em->first_ino && ino <= em->inodes);
 }
 
-/** Record that the `..` of directory `n`, whose first block `check_dots`
- * judges, is to name directory `dir`. 0, or -EIO with the check's limit
- * recorded. */
-static int check_up_add(struct ext2_check *c, const struct ext2_node *n, uint32_t dir)
+/** Record that the `..` of directory `ino`, whose inode number is at byte
+ * `at` of the device, where `check_parent` or `check_dots` found it, is to
+ * name directory `dir`. 0, or -EIO with the check's limit recorded. */
+static int check_up_add(struct ext2_check *c, uint64_t at, uint32_t ino, uint32_t dir)
 {
-    struct ext2_fix *fix = check_fix_new(c, (uint64_t)n->block[0] * c->em->block_size + 12, n->ino);
+    struct ext2_fix *fix = check_fix_new(c, at, ino);
 
     if (!fix) {
         return -EIO;
@@ -833,16 +845,17 @@ static int check_extra(struct ext2_check *c, const struct ext2_node *n, uint32_t
     struct ext2_mount *em = c->em;
     struct ext2_fix *fix;
     uint32_t up, given;
+    uint64_t up_at;
 
     if (n->ino < em->first_ino) {
         return 0;
     }
-    rc = check_parent(c, n, &up);
+    rc = check_parent(c, n, &up, &up_at);
     if (rc != 0 || !check_up_ok(em, up)) {
         return rc;
     }
     if (c->root != 0 && (!seen || check_link_find(c, n->ino))) {
-        return up != dir ? check_up_add(c, n, dir) : 0;
+        return up != dir ? check_up_add(c, up_at, n->ino, dir) : 0;
     }
     if (c->root == 0 && !seen && up == dir) {
         return 0;
@@ -852,7 +865,7 @@ static int check_extra(struct ext2_check *c, const struct ext2_node *n, uint32_t
         return check_fault(c, n->ino, "a directory with two names and the .. of neither");
     }
     if (given != 0 && !seen) {
-        return check_up_add(c, n, dir);
+        return check_up_add(c, up_at, n->ino, dir);
     }
     fix = check_fix_new(c, c->at, n->ino);
     if (!fix) {
@@ -995,16 +1008,17 @@ static int check_child(struct ext2_check *c, uint32_t ino, uint32_t dir, uint32_
 }
 
 /**
- * Check entry `entry`, 0 or 1, of directory `ino`, read into `raw` with the
- * first two bytes of its name: `.` naming the directory, and `..` naming
- * `parent`, unless the check sets it to that (`check_extra`), as it does in an
- * orphan directory's tree, or any inode when `parent` is 0, an orphan
- * directory's, whose `..` is kept in its record and judged once every directory
- * is walked, by `check_child` when an entry names the directory and by
- * `check_orphan_parents` otherwise. 0, or -EIO with the fault recorded.
+ * Check entry `entry`, 0 or 1, of directory `ino`, at byte `at` of the device
+ * and read into `raw` with the first two bytes of its name: `.` naming the
+ * directory, and `..` naming `parent`, unless the check sets it to that
+ * (`check_extra`), as it does in an orphan directory's tree, or any inode when
+ * `parent` is 0, an orphan directory's, whose `..` is kept in its record with
+ * its place, since `.` may take more than 12 bytes, and judged once every
+ * directory is walked, by `check_child` when an entry names the directory and
+ * by `check_orphan_parents` otherwise. 0, or -EIO with the fault recorded.
  */
 static int check_dots(struct ext2_check *c, uint32_t ino, uint32_t parent, uint32_t entry,
-                      const uint8_t *raw)
+                      uint64_t at, const uint8_t *raw)
 {
     uint32_t eino = ext2_le32(raw), nlen = raw[6];
     struct ext2_link *link;
@@ -1025,6 +1039,7 @@ static int check_dots(struct ext2_check *c, uint32_t ino, uint32_t parent, uint3
     link = parent == 0 ? check_link_find(c, ino) : 0;
     if (link) {
         link->parent = eino;
+        link->up_at = at;
     }
     return 0;
 }
@@ -1116,7 +1131,7 @@ static int check_dir(struct ext2_check *c, uint32_t ino, uint32_t parent, int de
             if (entry < 2) {
                 rc = ext2_read_bytes(em, READ_QUIET, 0, at + 8, raw + 8, nlen < 2 ? nlen : 2);
                 if (rc == 0) {
-                    rc = check_dots(c, ino, parent, entry, raw);
+                    rc = check_dots(c, ino, parent, entry, at, raw);
                 }
                 if (rc != 0) {
                     return rc;
@@ -1359,10 +1374,7 @@ static int check_orphan_parent(struct ext2_check *c, const struct ext2_link *lin
         return check_fault(c, link->ino, "a hole in a directory");
     }
     if (links != 0 && link->parent != EXT2_ROOT_INO && !(up && up->dir)) {
-        rc = ext2_inode_check_load(em, link->ino, &c->node[0]);
-        if (rc == 0) {
-            rc = check_up_add(c, &c->node[0], EXT2_ROOT_INO);
-        }
+        rc = check_up_add(c, link->up_at, link->ino, EXT2_ROOT_INO);
     }
     if (rc == 0 && link->expect != links) {
         rc = check_count_add(c, link->ino, link->expect, links);
