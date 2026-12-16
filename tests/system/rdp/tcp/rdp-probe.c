@@ -109,7 +109,6 @@ struct probe {
     DispClientContext *disp;
     uint64_t frames; /* frames drawn */
     uint64_t reconnects;
-    int ended; /* the server ended the connection */
 };
 
 /* Counted on the channels' threads. */
@@ -594,10 +593,8 @@ int pump(int (*done)(const void *), const void *arg, uint64_t ms)
             return 1;
         if (now >= end)
             return 0;
-        if (freerdp_shall_disconnect_context(ctx)) {
-            probe->ended = 1;
+        if (freerdp_shall_disconnect_context(ctx))
             return -1;
-        }
         n = freerdp_get_event_handles(ctx, h, MAXIMUM_WAIT_OBJECTS);
         if (n == 0)
             return -1;
@@ -608,7 +605,6 @@ int pump(int (*done)(const void *), const void *arg, uint64_t ms)
                 probe->reconnects++;
                 continue;
             }
-            probe->ended = 1;
             return -1;
         }
     }
@@ -1244,8 +1240,8 @@ int main(int argc, char **argv)
     fprintf(stderr, "rdp-probe: connected\n");
     for (i = 0; i < ncmds; i++)
         run(cmds[i]);
-    if (!probe->ended)
-        freerdp_disconnect(instance);
+    /* Even after the server's end: only this stops the channels' threads. */
+    freerdp_disconnect(instance);
     freerdp_client_stop(ctx);
     freerdp_client_context_free(ctx);
     return 0;
