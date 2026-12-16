@@ -4443,7 +4443,7 @@ static int ext2_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
     struct ext2_mount *em = ext2_em_of(mnt);
     struct ext2_node *n = node;
     uint32_t type = n->mode & S_IFMT_;
-    int acl = op != VFS_XATTR_LIST ? ext2_acl_index(name) : 0;
+    int acl = op != VFS_XATTR_LIST ? posix_acl_index(name) : 0;
     int rc;
 
     if (acl) {

@@ -3,6 +3,7 @@
  * each of its files, rach2/sys/mm/shmem.c.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
+ * host-deps: rach2/sys/fs/posixacl.c tests/host/compat/ids_root.c
  *
  * The test includes both sources whole, with a pool of host pages for the
  * frames. A frame comes filled with 0xA5, as a real one comes with what its
@@ -29,7 +30,9 @@ static int fails;
         }                                                                   \
     } while (0)
 
-static process_t process;
+/* The umask is 0 but in the row of the ACLs, whose creations it masks. */
+static struct fs_struct process_fs;
+static process_t process = {.fs = &process_fs};
 struct percpu cpu_table[NR_CPUS] = {{.current = &process}};
 
 static unsigned service_points;
@@ -1244,6 +1247,95 @@ static void unnamed_links(void)
     tmpfs_put(&mnt, d);
 }
 
+/** Write the access ACL user::rw-,user:200:P,group::r--,mask::M,other::---
+ * in setfacl's form into `v`; its length. */
+static uint32_t acl_of(unsigned char *v, unsigned p, unsigned m)
+{
+    static const unsigned char tags[] = {0x01, 0x02, 0x04, 0x10, 0x20};
+    unsigned i;
+
+    k_memset(v, 0, 44);
+    v[0] = 2;
+    for (i = 0; i < 5; i++) {
+        unsigned char *e = v + 4 + i * 8;
+
+        e[0] = tags[i];
+        e[2] = (unsigned char)(i == 0 ? 6 : i == 1 ? p : i == 2 ? 4 : i == 3 ? m : 0);
+        k_memset(e + 4, i == 1 ? 0 : 0xFF, 4);
+        if (i == 1) {
+            e[4] = 200;
+        }
+    }
+    return 44;
+}
+
+/**
+ * POSIX ACLs, as Linux's tmpfs keeps them: an access ACL read back, listed
+ * before the attributes, its mask in the mode's group bits, judged for the
+ * named user and another, changed by chmod and taken away; refused to one who
+ * does not own the file, on a link, and as a default one on a file; a
+ * directory's default ACL given to what is made in it in place of the umask,
+ * which masks the rest.
+ */
+static void acls(void)
+{
+    static const char list[] = "system.posix_acl_access\0user.a";
+    unsigned char v[44], got[64];
+    struct vfs_stat st;
+    void *d, *n, *f = make(NULL, "acl", 0600);
+
+    CHECK(tmpfs_check_acl(&mnt, f, 4, 0) == -EAGAIN);
+    CHECK(xattr(f, VFS_XATTR_GET, POSIX_ACL_ACCESS_NAME, got, sizeof(got), 0) == -ENODATA);
+    CHECK(xattr(f, VFS_XATTR_SET, "user.a", "x", 1, 0) == 0);
+    CHECK(xattr(f, VFS_XATTR_SET, POSIX_ACL_ACCESS_NAME, v, acl_of(v, 6, 4), 0) == 0);
+    CHECK(xattr(f, VFS_XATTR_GET, POSIX_ACL_ACCESS_NAME, got, 0, 0) == 44);
+    CHECK(xattr(f, VFS_XATTR_GET, POSIX_ACL_ACCESS_NAME, got, sizeof(got), 0) == 44 &&
+          k_memcmp(got, v, 44) == 0);
+    CHECK(xattr(f, VFS_XATTR_LIST, NULL, got, sizeof(got), 0) == (int)sizeof(list) &&
+          k_memcmp(got, list, sizeof(list)) == 0);
+    CHECK(tmpfs_getattr(&mnt, f, &st) == 0 && st.mode == (T_IFREG | 0640u));
+    process.euid = process.egid = 200;
+    CHECK(tmpfs_check_acl(&mnt, f, 4, 0) == 0 && tmpfs_check_acl(&mnt, f, 2, 0) == -EACCES);
+    CHECK(xattr(f, VFS_XATTR_SET, POSIX_ACL_ACCESS_NAME, v, 44, 0) == -EPERM);
+    process.euid = process.egid = 300;
+    CHECK(tmpfs_check_acl(&mnt, f, 4, 0) == -EACCES);
+    process.euid = process.egid = 0;
+    st.mode = 0660;
+    CHECK(tmpfs_setattr(&mnt, f, VFS_SET_MODE, &st) == 0);
+    process.euid = process.egid = 200;
+    CHECK(tmpfs_check_acl(&mnt, f, 2, 0) == 0);
+    process.euid = process.egid = 0;
+    CHECK(xattr(f, VFS_XATTR_SET, POSIX_ACL_DEFAULT_NAME, v, 44, 0) == -EACCES);
+    CHECK(xattr(f, VFS_XATTR_REMOVE, POSIX_ACL_ACCESS_NAME, NULL, 0, 0) == 0);
+    CHECK(tmpfs_check_acl(&mnt, f, 4, 0) == -EAGAIN);
+    tmpfs_put(&mnt, f);
+    CHECK(tmpfs_unlink(&mnt, NULL, "acl") == 0);
+    CHECK(tmpfs_symlink(&mnt, NULL, "acll", "x") == 0);
+    CHECK(tmpfs_lookup(&mnt, NULL, "acll", &n) == 0);
+    CHECK(xattr(n, VFS_XATTR_SET, POSIX_ACL_ACCESS_NAME, v, 44, 0) == -EOPNOTSUPP);
+    tmpfs_put(&mnt, n);
+    CHECK(tmpfs_unlink(&mnt, NULL, "acll") == 0);
+
+    process_fs.umask = 077;
+    CHECK(tmpfs_mkdir(&mnt, NULL, "acld", 0755) == 0);
+    CHECK(tmpfs_lookup(&mnt, NULL, "acld", &d) == 0);
+    CHECK(tmpfs_getattr(&mnt, d, &st) == 0 && st.mode == (T_IFDIR | 0700u));
+    CHECK(xattr(d, VFS_XATTR_SET, POSIX_ACL_DEFAULT_NAME, v, acl_of(v, 6, 6), 0) == 0);
+    n = make(d, "f", 0666);
+    CHECK(tmpfs_getattr(&mnt, n, &st) == 0 && st.mode == (T_IFREG | 0660u));
+    CHECK(xattr(n, VFS_XATTR_GET, POSIX_ACL_ACCESS_NAME, got, sizeof(got), 0) == 44 &&
+          k_memcmp(got, v, 44) == 0);
+    tmpfs_put(&mnt, n);
+    CHECK(tmpfs_mkdir(&mnt, d, "s", 0777) == 0);
+    CHECK(tmpfs_lookup(&mnt, d, "s", &n) == 0);
+    CHECK(xattr(n, VFS_XATTR_GET, POSIX_ACL_DEFAULT_NAME, got, sizeof(got), 0) == 44);
+    tmpfs_put(&mnt, n);
+    CHECK(tmpfs_rmdir(&mnt, d, "s") == 0 && tmpfs_unlink(&mnt, d, "f") == 0);
+    tmpfs_put(&mnt, d);
+    CHECK(tmpfs_rmdir(&mnt, NULL, "acld") == 0);
+    process_fs.umask = 0;
+}
+
 /**
  * Mount with mode= and size= and check the root's mode and links, mount
  * again with no options, whose root is 01777, and run the rows on that
@@ -1274,6 +1366,7 @@ int main(void)
     sizes();
     flags();
     attributes();
+    acls();
     inodes();
     limit_options();
     allocation();

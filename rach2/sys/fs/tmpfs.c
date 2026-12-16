@@ -9,6 +9,7 @@
 #include "../irq.h"
 #include "fd.h"
 #include "krffs.h"
+#include "posixacl.h"
 #include "../mm/kheap.h"
 #include "../mm/paging.h"
 #include "../mm/shmem.h"
@@ -102,6 +103,7 @@ struct tmpfs_node {
     char *label;                /* a memfd's name, for /proc/PID/fd; NULL for a named file */
     struct secret_user *secret; /* memfd_secret's: its pages' count; or NULL */
     struct tmpfs_xattr *xattrs; /* in the order they were made */
+    struct posix_acl_new acl;   /* its access ACL and, for a directory, its default one */
     struct tmpfs_mount *tm;     /* the mount's state, which its space goes back to */
     int linkable;               /* an O_TMPFILE file a hard link may name, until one does */
 };
@@ -253,9 +255,29 @@ static struct tmpfs_node *new_node(struct vfs_mount *mnt, const struct tmpfs_nod
 static void discard(struct tmpfs_node *n)
 {
     ispace_give(n->tm, INODE_SPACE);
+    posix_acl_new_free(&n->acl);
     kfree(n->target);
     kfree(n->label);
     kfree(n);
+}
+
+/**
+ * `new_node` of `mode`, which no umask has been applied to, for a name or an
+ * O_TMPFILE file in `dir`: it takes the ACLs `dir`'s default ACL gives it,
+ * or loses the umask's bits where `dir` has none, as Linux's
+ * `simple_acl_create`.
+ */
+static struct tmpfs_node *new_child(struct vfs_mount *mnt, const struct tmpfs_node *dir,
+                                    uint32_t mode)
+{
+    struct tmpfs_node *n = new_node(mnt, dir, mode);
+
+    if (n && (posix_acl_copy(&n->acl.dflt, &dir->acl.dflt) != 0 ||
+              posix_acl_inherit(&n->acl, &n->mode) != 0)) {
+        discard(n);
+        return NULL;
+    }
+    return n;
 }
 
 /** The pages of memfd_secret the current process lets its user hold: its
@@ -335,6 +357,7 @@ static void settle(struct tmpfs_node *n)
             ispace_give(n->tm, xattr_space(xa));
             kfree(xa);
         }
+        posix_acl_new_free(&n->acl);
         ispace_give(n->tm, INODE_SPACE);
         kfree(n->target);
         kfree(n->label);
@@ -597,7 +620,9 @@ static int seals_allow_size(const struct tmpfs_node *n, uint64_t size)
  * forbid the size, or what `shmem_truncate` answers, and on success sets
  * the modification time. New inode flags with one outside FL_MODIFIABLE
  * are -EOPNOTSUPP, as Linux's shmem_fileattr_set answers, before anything
- * changes. Every call that succeeds sets the change time.
+ * changes. A change of the mode gives the access ACL its bits, as Linux's
+ * posix_acl_chmod, which cannot fail on an ACL this file system took. Every
+ * call that succeeds sets the change time.
  */
 static int tmpfs_setattr(struct vfs_mount *mnt, void *node, int what, const struct vfs_stat *st)
 {
@@ -630,6 +655,9 @@ static int tmpfs_setattr(struct vfs_mount *mnt, void *node, int what, const stru
     }
     if (what & VFS_SET_MODE) {
         n->mode = (n->mode & T_IFMT) | (st->mode & 07777u);
+        if (n->acl.access.count) {
+            (void)posix_acl_chmod_masq(&n->acl.access, n->mode);
+        }
     }
     if (what & VFS_SET_UID) {
         n->uid = st->uid;
@@ -835,7 +863,7 @@ static int make_node(struct vfs_mount *mnt, void *dir, const char *name, uint32_
     if (type == T_IFDIR || type == T_IFLNK) {
         return -EINVAL;
     }
-    n = new_node(mnt, d, type | (mode & 07777u));
+    n = new_child(mnt, d, type | (mode & 07777u));
     if (!n) {
         return -ENOSPC;
     }
@@ -911,7 +939,7 @@ static int tmpfs_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint3
     if (find(d, name)) {
         return -EEXIST;
     }
-    n = new_node(mnt, d, T_IFDIR | (mode & 07777u));
+    n = new_child(mnt, d, T_IFDIR | (mode & 07777u));
     if (!n) {
         return -ENOSPC;
     }
@@ -1198,7 +1226,7 @@ static int tmpfs_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int li
     if (removed(d)) {
         return -ENOENT;
     }
-    n = new_node(mnt, d, T_IFREG | (mode & 07777u));
+    n = new_child(mnt, d, T_IFREG | (mode & 07777u));
     if (!n) {
         return -ENOSPC;
     }
@@ -1780,6 +1808,7 @@ static int tmpfs_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flag
     root->refs = 1;
     tm->root = root;
     mnt->root = root;
+    mnt->sb_posixacl = 1;
     mnt->show_options = tmpfs_options;
     return 0;
 }
@@ -1943,11 +1972,29 @@ static struct tmpfs_xattr **xattr_find(struct tmpfs_node *n, const char *name)
     return link;
 }
 
+/** Add `name` with its NUL to the listing of `*used` bytes in `buf` of
+ * `size`, or only its length for a `size` of 0; 0, or -ERANGE when it does
+ * not fit. */
+static int list_name(const char *name, char *buf, uint32_t size, uint32_t *used)
+{
+    uint32_t len = (uint32_t)k_strlen(name) + 1u;
+
+    if (size != 0) {
+        if (size - *used < len) {
+            return -ERANGE;
+        }
+        k_memcpy(buf + *used, name, len);
+    }
+    *used += len;
+    return 0;
+}
+
 /**
  * The names of the attributes of `n`, each with its NUL, into `buf` of
- * `size` bytes, as Linux's simple_xattr_list gives them: those of the
- * trusted namespace only to a privileged caller, CAP_SYS_ADMIN's. Their
- * length; with `size` 0 the length alone, and -ERANGE when they do not fit.
+ * `size` bytes, as Linux's simple_xattr_list gives them: its ACLs' first,
+ * then the others', those of the trusted namespace only to a privileged
+ * caller, CAP_SYS_ADMIN's. Their length; with `size` 0 the length alone, and
+ * -ERANGE when they do not fit.
  */
 static int xattr_list(const struct tmpfs_node *n, char *buf, uint32_t size)
 {
@@ -1955,20 +2002,19 @@ static int xattr_list(const struct tmpfs_node *n, char *buf, uint32_t size)
     int trusted = current_proc && proc_privileged(current_proc);
     uint32_t used = 0;
 
+    if ((n->acl.access.count && list_name(POSIX_ACL_ACCESS_NAME, buf, size, &used) != 0) ||
+        (n->acl.dflt.count && list_name(POSIX_ACL_DEFAULT_NAME, buf, size, &used) != 0)) {
+        return -ERANGE;
+    }
     for (xa = n->xattrs; xa; xa = xa->next) {
         const char *rest;
-        uint32_t len = (uint32_t)k_strlen(xa->name) + 1u;
 
         if (!trusted && has_prefix(xa->name, "trusted.", &rest)) {
             continue;
         }
-        if (size != 0) {
-            if (size - used < len) {
-                return -ERANGE;
-            }
-            k_memcpy(buf + used, xa->name, len);
+        if (list_name(xa->name, buf, size, &used) != 0) {
+            return -ERANGE;
         }
-        used += len;
     }
     return (int)used;
 }
@@ -2027,13 +2073,57 @@ static int xattr_set(struct tmpfs_node *n, const struct vfs_xattr *arg)
 }
 
 /**
+ * getxattr, setxattr and removexattr of the ACL `index` of `n`, which Linux's
+ * tmpfs keeps beside the attributes and counts in no limit: a GET gives the
+ * xattr form, -ENODATA for none and -EOPNOTSUPP on a symbolic link, and a
+ * change is judged by `posix_acl_take`, fits the mode to a new access ACL
+ * (`posix_acl_update_mode`) and sets the change time, as simple_set_acl.
+ */
+static int acl_xattr(struct tmpfs_node *n, int index, const struct vfs_xattr *arg)
+{
+    struct posix_acl *kept = index == POSIX_ACL_ACCESS ? &n->acl.access : &n->acl.dflt;
+    struct posix_acl a;
+    int rc;
+
+    if (arg->op == VFS_XATTR_GET) {
+        if ((n->mode & T_IFMT) == T_IFLNK) {
+            return -EOPNOTSUPP;
+        }
+        return kept->count ? posix_acl_to_xattr(kept, arg->value, arg->size) : -ENODATA;
+    }
+    rc = posix_acl_take(arg, index, 1, n->mode, n->uid, &a);
+    if (rc == 0 && index == POSIX_ACL_ACCESS && a.count) {
+        rc = posix_acl_update_mode(&a, n->uid, n->gid, &n->mode);
+    }
+    if (rc != 0) {
+        posix_acl_free(&a);
+        return rc == 1 ? 0 : rc;
+    }
+    posix_acl_free(kept);
+    *kept = a;
+    stamp(n, STAMP_C);
+    return 0;
+}
+
+/** The `check_acl` of tmpfs. */
+static int tmpfs_check_acl(struct vfs_mount *mnt, void *node, int want, int use_real)
+{
+    const struct tmpfs_node *n = (const struct tmpfs_node *)node;
+
+    (void)mnt;
+    return n->acl.access.count
+               ? posix_acl_permission(n->uid, n->gid, &n->acl.access, (uint32_t)want, use_real)
+               : -EAGAIN;
+}
+
+/**
  * The `xattr` of tmpfs: the attributes of the user, trusted and security
  * namespaces on every kind of node, kept in memory as Linux's tmpfs keeps
- * them. The caller has checked the access, the namespace's rules among it,
- * and holds the node lock. A GET answers the value's length, -ERANGE when
- * `arg->size` is not 0 and is smaller, or -ENODATA; LIST answers as
- * `xattr_list`, SET and REMOVE as `xattr_set`; a name of another namespace
- * is -EOPNOTSUPP.
+ * them, and the POSIX ACLs (`acl_xattr`). The caller has checked the access,
+ * the namespace's rules among it, and holds the node lock. A GET answers the
+ * value's length, -ERANGE when `arg->size` is not 0 and is smaller, or
+ * -ENODATA; LIST answers as `xattr_list`, SET and REMOVE as `xattr_set`; a
+ * name of another namespace is -EOPNOTSUPP.
  */
 static int tmpfs_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
 {
@@ -2044,6 +2134,9 @@ static int tmpfs_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
     (void)mnt;
     if (arg->op == VFS_XATTR_LIST) {
         return xattr_list(n, (char *)arg->value, arg->size);
+    }
+    if (posix_acl_index(arg->name) != 0) {
+        return acl_xattr(n, posix_acl_index(arg->name), arg);
     }
     rc = xattr_name_ok(arg->name);
     if (rc != 0) {
@@ -2155,7 +2248,7 @@ static const struct vfs_ops tmpfs_ops = {
     0, /* uncache */
     0, /* phase */
     0, /* data_at */
-    0, /* check_acl */
+    tmpfs_check_acl,
     0, /* walk_attrs */
     0, /* unlink_absent */
     0, /* flush */
