@@ -105,9 +105,11 @@ nix-init|qemu,mke2fs|full||512|x86_64
 nix-boot|qemu,python3,mke2fs,debugfs,e2fsck,sfdisk|full||1280|x86_64
 nix-systemd|qemu,qemu-img,python3,ssh,nix-build,mke2fs,debugfs,sfdisk,unshare|full||4096|x86_64
 nix-generations|qemu,qemu-img,python3,nix-build,mke2fs,debugfs,sfdisk,unshare|full||4096|x86_64
-nix-containers|qemu,qemu-img,python3,nix-build,mke2fs,debugfs,sfdisk,unshare|full||4096|x86_64
+nix-packages|qemu,qemu-img,python3,nix-build,nix-store,mke2fs,debugfs,sfdisk,unshare|full||6144|x86_64
+nix-containers|qemu,qemu-img,python3,nix-build,mke2fs,debugfs,sfdisk,unshare,e2fsck|full||4096|x86_64
 installed-tailscale|qemu,qemu-img,python3,ssh,ssh-keygen,nix-build,mke2fs,debugfs,sfdisk,unshare|full||4096|x86_64
 installed-desktop|qemu,qemu-img,python3,ssh,nix-build,mke2fs,debugfs,sfdisk,unshare|full||4096|x86_64
+installed-rdp|qemu,qemu-img,python3,ssh,nix-build,mke2fs,debugfs,sfdisk,unshare|full||4096|x86_64
 bigmem|qemu|full||8320|x86_64
 memory|qemu|core||4096
 parts|qemu,mformat,mtype|core

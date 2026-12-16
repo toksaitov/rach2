@@ -1,6 +1,6 @@
 # Containers run by runc, containerd and Docker
 
-Two checks run containers on Rach2 and judge what each is given and refused. `tests/run containers` boots a RAM root in QEMU whose process 1, `check.c`, runs OCI containers with [runc](../../../../vendor/runc/Readme.md), with no network card, no systemd and no other daemon. The containers' root, `/ctr`, holds `probe.c` alone, which checks each part from inside and exits with the status the check expects. The machine powers off at the end, after `RUNTIME OK`, or at the first failure, after `RUNTIME FAIL:` and what failed. `tests/run nix-containers` boots the console system of [systemd](../../systemd/check.py) with the [Docker module](../../../../nix/containers/Readme.md) and its fixture, and `engine/guest.sh` runs containers there through Docker and through containerd's own client, `ctr`, on native snapshots and with no network.
+Two checks run containers on Rach2 and judge what each is given and refused. `tests/run containers` boots a RAM root in QEMU whose process 1, `check.c`, runs OCI containers with [runc](../../../../vendor/runc/Readme.md), with no network card, no systemd and no other daemon. The containers' root, `/ctr`, holds `probe.c` alone, which checks each part from inside and exits with the status the check expects. The machine powers off at the end, after `RUNTIME OK`, or at the first failure, after `RUNTIME FAIL:` and what failed. `tests/run nix-containers` boots the console system of [systemd](../../systemd/check.py) with the [Docker module](../../../../nix/containers/Readme.md) and its fixture, and in its case `engine`, `engine/guest.sh` runs containers there through Docker and through containerd's own client, `ctr`, on native snapshots and with no network. The suite's other cases are [the checks beside these](../docker/Readme.md).
 
 ## Running
 
@@ -9,10 +9,10 @@ ARCH=x86_64 tests/run containers
 ARCH=i686 tests/run containers
 RACH2_KERNEL=ia32 tests/run containers
 ARCH=x86_64 tests/run nix-containers
-make ARCH=x86_64 nix-containers-check
+make ARCH=x86_64 nix-containers-check NIX_CASES=engine
 ```
 
-from the top of the tree. The suite's one case, of [`machine.containers.json`](../../../cases/machine.containers.json), reads the line that ends each part and passes when the machine powers off after `RUNTIME OK`; with `RACH2_KERNEL=ia32` the 32-bit runc runs on the x86-64 kernel. `nix-containers` needs Nix and runs on x86-64 alone. Its preparation has Nix build the generation and writes `build/nix/containers.disk` with the systemd check's `mkdisk.sh` when the generation changed ([`nix-system.mk`](../../../../mk/nix-system.mk)), and its one case, of [`host.nix-containers.json`](../../../cases/host.nix-containers.json), boots an overlay of that disk through `engine/check.py`, which uses that check's machine. The last line runs the same script by hand: it prints `engine: pass`, or `engine: fail:` with the first `bad:` line and the directory kept with the console, and its QEMU uses KVM where the host has it.
+from the top of the tree. The one case of `containers`, of [`machine.containers.json`](../../../cases/machine.containers.json), reads the line that ends each part and passes when the machine powers off after `RUNTIME OK`; with `RACH2_KERNEL=ia32` the 32-bit runc runs on the x86-64 kernel. `nix-containers` needs Nix and runs on x86-64 alone. Its preparation has Nix build the generation and writes `build/nix/containers.disk` with the systemd check's `mkdisk.sh` when the generation changed ([`nix-system.mk`](../../../../mk/nix-system.mk)), and each case, of [`host.nix-containers.json`](../../../cases/host.nix-containers.json), boots an overlay of that disk through [`check.py`](../check.py), which uses that check's machine. The last line runs one case by hand: it prints `containers: engine: pass`, or `containers: engine: fail:` with the first `bad:` line and the directory kept with the console, and its QEMU uses KVM where the host has it.
 
 ## Results
 

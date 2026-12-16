@@ -2054,13 +2054,27 @@ $(IMAGES_DIR)/nix-init/%.disk: tests/system/nixinit_disk.sh $(NIXINIT_BIN) $(BUS
 # cases of tests/cases/host.nix-generations.json, each a case of
 # tests/system/generations/check.py on what mk/nix-system.mk has it prepare.
 
+# `tests/run nix-packages`: Nix's daemon for two accounts of a NixOS with a
+# console: who may reach it and what they may ask; a program installed, updated,
+# returned and removed in a profile of one's own; a restart of the daemon, an
+# install cut short and a collection beside running programs and a fetch, after
+# which the store and its database are whole; builds in the sandbox, as one ID
+# and as a range of them, and by the standard environment; and an installation
+# refused where the machine's volume, or the one that holds a guest's, would
+# keep less than its reserve. They are the cases of
+# tests/cases/host.nix-packages.json, each a case of
+# tests/system/nix/check.py on what mk/nix-system.mk has it prepare.
+
 # `tests/run nix-containers`: containers run by Docker and by containerd on a
 # NixOS with a console: pulls from a registry on the machine, output and exit
 # status, a shell in a running container, a volume and a restart policy
-# through a restart of the daemon, a build, and nothing left at the end. It is
-# the case of tests/cases/host.nix-containers.json, by
-# tests/system/containers/runtime/engine/check.py on a disk that
-# mk/nix-system.mk has Nix build.
+# through a restart of the daemon, and a build; limits, privileges, the changes
+# of layers, a load killed and a store filled past its reserve; published
+# ports, names and networks kept apart, with the host's routes and rules left
+# as they were; and containerd's overlay snapshotter beside its native one.
+# They are the cases of tests/cases/host.nix-containers.json, each a case of
+# tests/system/containers/check.py on a disk that mk/nix-system.mk has Nix
+# build.
 
 # `tests/run installed-tailscale`: Tailscale as an ordinary network interface
 # of an installed machine, on a tailnet of the case's own: a NixOS node reached
@@ -2079,11 +2093,23 @@ $(IMAGES_DIR)/nix-init/%.disk: tests/system/nixinit_disk.sh $(NIXINIT_BIN) $(BUS
 # and Russian menus and three keyboards; two accounts at once, the devices
 # with the one in front; a refused password and sessions that fail, with the
 # window back after each; a boot to the console; a login on the serial line
-# that leaves the screen to the window and the desktop; and a machine with no
-# graphics, sound or keyboard. They are the cases of
+# that leaves the screen to the window and the desktop; a machine with no
+# graphics, sound or keyboard; and Java, the toolchains of three IDEs, pip,
+# Blender and an AppImage, each used as an account uses it. They are
+# the cases of
 # tests/cases/host.installed-desktop.json, each a case of
 # tests/system/installed-desktop/check.py on a disk that mk/nix-system.mk has
 # Nix build.
+
+# `tests/run installed-rdp`: the remote desktops of the installed system, by a
+# FreeRDP client with its screen and sound in memory: logons taken and refused,
+# Russian and Kyrgyz text, the clipboard and sound, work kept through a lost
+# connection and the enrolment through a reboot; a private Xfce desktop beside
+# the local login window; two users at once, each closed to the other, with
+# their files and drives; and, with no machine, the capture's damage and the
+# encoders. They are the cases of tests/cases/host.installed-rdp.json, each a
+# case of tests/system/rdp/clients/check.py on what mk/nix-system.mk has Nix
+# build.
 build/tests/cases/host/nixcheck: tests/cases/host/nixcheck.c \
     tests/cases/host/native.c tests/cases/host/native.h \
     $(filter-out tests/cases/host/host.c tests/cases/host/sanitizer_tool.c tools/etude/json.c utils/sha256.c,$(ETUDE_HOSTCASE_SRC))

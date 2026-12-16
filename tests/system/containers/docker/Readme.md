@@ -1,19 +1,17 @@
 # Docker's limits, storage and networks
 
-Two checks run Docker on Rach2, in the console system of [systemd](../../systemd/check.py) with the [Docker module](../../../../nix/containers/Readme.md) and its fixture, and judge what the daemons, the containers and the kernel count. `docker/guest.sh` drives the limits and the store: memory, process and CPU limits, a pause, the refusals of devices and privileges, a two-stage build and its cache, the layers' removals, renames, links, owners and modes and a container's writes over them, a load killed while it unpacks, and the store filled to its reserve and past it, and it measures what each step costs the store. `network/guest.sh` drives the networks: ports published to the host and to a peer outside, the bridge's DNS, outgoing NAT, isolation between networks and of an internal one, a restart of dockerd, and removal that leaves the host's routes, rules and tables as they were, beside a tailnet's. `check.py` boots the disk for either, runs the script, powers the machine off from its shell and has e2fsck read the data file system it left.
+Two checks run Docker on Rach2, in the console system of [systemd](../../systemd/check.py) with the [Docker module](../../../../nix/containers/Readme.md) and its fixture, and judge what the daemons, the containers and the kernel count. `docker/guest.sh` drives the limits and the store: memory, process and CPU limits, a pause, the refusals of devices and privileges, a two-stage build and its cache, the layers' removals, renames, links, owners and modes and a container's writes over them, a load killed while it unpacks, and the store filled to its reserve and past it, and it measures what each step costs the store. `network/guest.sh` drives the networks: ports published to the host and to a peer outside, the bridge's DNS, outgoing NAT, isolation between networks and of an internal one, a restart of dockerd, and removal that leaves the host's routes, rules and tables as they were, beside a tailnet's. [`check.py`](../check.py) boots the disk for either, runs the script, powers the machine off from its shell and has e2fsck read the data file system it left.
 
 ## Running
 
+They are the cases `docker` and `network` of `tests/run nix-containers`. By hand, from the top of the tree:
+
 ```sh
-sh tests/system/containers/docker/run.sh [--keep]
-sh tests/system/containers/network/run.sh [--keep]
+make ARCH=x86_64 nix-containers-check NIX_CASES=docker
+make ARCH=x86_64 nix-containers-check NIX_CASES=network
 ```
 
-from the top of the tree. Each needs Nix and runs on x86-64 alone: it builds the kernel, nix-init and the generation, writes `build/nix/containers.disk` with the systemd check's `mkdisk.sh` when the generation changed, and boots an overlay of it under `build/tmp` through `docker/check.py`, which takes the script's name, `docker` or `network`, and the disk. It prints the script's `measure:` lines, then `docker: pass` or `network: pass`, or `fail:` with the `bad:` lines, an e2fsck fault or the script's stop, and the directory kept with the console. QEMU uses KVM where the host has it; `RACH2_QEMU_ACCEL=kvm` makes a run fail at once rather than fall back to TCG, which is ten times slower. The storage check writes some 13 GiB to the overlay, which it removes at the end.
-
-## Results
-
-Measured on 2026-12-16 with Docker 29.10.1 and containerd 2.4.1 on native snapshots: every check of both scripts passes, and e2fsck finds the data file system clean after each. An image of 192 MiB takes 395 MiB of the store once loaded, its compressed content and its unpacked snapshot; its build leaves 593 MiB with the build cache, and each start of a container copies the image, so that the store holds 396 MiB more while it runs. Removal and `docker image prune` give back all but a few KiB, and the killed and the failed load leave nothing once pruned. A container under `--cpus 0.25` used 488 ms of 20 periods of 100 ms.
+It needs Nix and runs on x86-64 alone: the rule builds the kernel, nix-init and the generation, and writes `build/nix/containers.disk` with the systemd check's `mkdisk.sh` when the generation changed. `check.py` boots an overlay of the disk under `TMPDIR`, prints the script's `measure:` lines, then `containers: CASE: pass`, or `containers: CASE: fail:` with the `bad:` lines, an e2fsck fault or the script's stop, and the directory kept with the console. QEMU uses KVM where the host has it; `RACH2_QEMU_ACCEL=kvm` makes a run fail at once rather than fall back to TCG, which is ten times slower. The storage check writes some 13 GiB to the overlay, which is removed at the end.
 
 ## Design
 
@@ -33,4 +31,4 @@ Each step of the store measures, by `df` and the cgroups of dockerd and containe
 
 ## Limits
 
-The Docker storage and network checks run on x86-64 in QEMU with native snapshots. The [standalone overlay check](../../../../rach2/sys/fs/overlay/Readme.md#tests) uses the same fixture disk to compare containerd's native and overlayfs snapshotters. A refusal across networks is judged after five seconds of the client's wait, since Docker drops what it refuses. Neither network path pings, since a container's raw sockets reach nothing ([rach2-containers(8)](../../../../man/man8/rach2-containers.8)).
+The Docker storage and network checks run on x86-64 in QEMU with native snapshots. The suite's case [`overlay`](../../../../rach2/sys/fs/overlay/Readme.md#tests) uses the same disk to compare containerd's native and overlayfs snapshotters. A refusal across networks is judged after five seconds of the client's wait, since Docker drops what it refuses. Neither network path pings, since a container's raw sockets reach nothing ([rach2-containers(8)](../../../../man/man8/rach2-containers.8)).
