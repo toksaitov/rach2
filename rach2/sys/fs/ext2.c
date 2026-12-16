@@ -2400,7 +2400,8 @@ static int nodes_unstored(struct ext2_mount *em)
  * Make a read-only mount writable, or one a fault stopped (EXT2_MODE_STOPPED),
  * whose operations under way `em_close` waited for: the only way a stop ends.
  * The writes the batch accepted before the fault (`ext2_mark_error`) are
- * drained, the final puts left on the list reaped, and every marked node stored
+ * drained, the final puts left on the list reaped, the kept frees dropped
+ * with their blocks taken (`ext2_late_drop`), and every marked node stored
  * (`nodes_settle`), a directory whose growth failed to store it among them,
  * with the mount writing for the purpose (`em->opening`), whether it was
  * stopped or read-only after a remount whose settle failed; then the final puts
@@ -2435,6 +2436,7 @@ static int remount_writable(struct ext2_mount *em)
     em->opening = 1;
     rc = ext2_writeback_drain(em);
     em_reap(em);
+    ext2_late_drop(em);
     if (rc == 0) {
         rc = nodes_settle(em, 1);
     }

@@ -844,6 +844,7 @@ int ext2_punch_free(struct ext2_mount *em, struct ext2_node *n, struct punch_lis
 int ext2_late_free(struct ext2_mount *em);
 int ext2_blocks_fit(struct ext2_mount *em, uint64_t need);
 void ext2_late_old(struct ext2_mount *em, uint64_t before);
+void ext2_late_drop(struct ext2_mount *em);
 void ext2_gd_fetch(struct ext2_mount *em, uint32_t g);
 
 /* ext2_batch.c */
