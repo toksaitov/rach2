@@ -5237,6 +5237,7 @@ static uint16_t tcp_filter(const struct socket *sock, net_addr_t dst, const uint
     pkt.protocol = (uint16_t)(dst.family == AF_INET6 ? 0x86DD : 0x0800);
     pkt.ifindex = socket_rx_ifindex();
     pkt.hatype = 1;
+    pkt.mark = ip_rx_mark;
     keep = sock_filter_run(sock->filter, &pkt);
     if (keep == 0) {
         return 0;

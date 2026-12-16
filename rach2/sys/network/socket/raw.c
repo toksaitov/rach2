@@ -276,6 +276,7 @@ static void raw_queue(struct raw_binding *b, struct sock_dgram *meta, const uint
         pkt.protocol = (uint16_t)(b->v6 ? 0x86DD : 0x0800);
         pkt.ifindex = meta->info.ifindex;
         pkt.hatype = 1;
+        pkt.mark = ip_rx_mark;
         keep = sock_filter_run(b->sock->filter, &pkt);
         if (keep == 0) {
             return;

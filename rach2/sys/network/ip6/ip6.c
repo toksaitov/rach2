@@ -288,8 +288,10 @@ void ip6_loop_rx(int ifindex, const uint8_t *data, uint32_t len)
  * What lies past the payload length, an Ethernet frame's padding, is not
  * the datagram's. One from the loopback backlog carries its sender's packet
  * mark (`ip_rx_mark`), and one from a card none; the mark PRE_ROUTING
- * leaves is the one LOCAL_IN sees and a forwarded datagram is routed by. A
- * datagram from a card for a unicast address that is not this machine's is
+ * leaves is the one LOCAL_IN sees and a forwarded datagram is routed by, and
+ * the one LOCAL_IN leaves is the one the sockets' filters read. No mark of a
+ * datagram received becomes one of a datagram sent (`ip_mark`). A datagram
+ * from a card for a unicast address that is not this machine's is
  * forwarded (`ip6_forward`).
  */
 static void ip6_input(struct netdev *nd, const uint8_t *data, uint32_t len, int looped)
@@ -341,10 +343,10 @@ static void ip6_input(struct netdev *nd, const uint8_t *data, uint32_t len, int 
     if (!ip6_hooks_rx(NET_HOOK_LOCAL_IN, nd, &data, &len, &mark, &ct)) {
         goto done;
     }
+    ip_rx_mark = mark;
 
     ip6_walk(nd, data, len, IP6_HDR_SIZE, data[6], 6, 0);
 done:
-    ip_mark = mark;
     kfree(ct.rewrite);
 }
 
