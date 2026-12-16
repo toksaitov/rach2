@@ -132,6 +132,17 @@ let
     patches = (old.patches or [ ]) ++ [ ./panel-rdp-playback.patch ];
   });
 
+  # labwc that moves its keyboards to the next layout on SIGUSR1, which the
+  # panel's mark sends at the machine; labwc-layout.patch says why. It takes
+  # the place of NixOS's everywhere, the remote desktop's and the login
+  # window's too.
+  labwcLayout = final: prev: {
+    labwc = prev.labwc.overrideAttrs (old: {
+      pname = "rach2-labwc";
+      patches = (old.patches or [ ]) ++ [ ./labwc-layout.patch ];
+    });
+  };
+
   # The GNU root's panel less its Wi-Fi button, whose window this system
   # does not have, and with the user menu's Switch User hidden, since no
   # display manager serves it. The menu's items are the actions plugin's
@@ -321,6 +332,7 @@ in
           pkgs.parole
         ];
         programs.labwc.enable = true;
+        nixpkgs.overlays = [ labwcLayout ];
         programs.xwayland.enable = true;
         programs.firefox.enable = true;
         hardware.graphics.enable = true;

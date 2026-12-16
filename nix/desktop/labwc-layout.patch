@@ -1,0 +1,101 @@
+Rach2's change to labwc 0.20.2: SIGUSR1 moves the keyboards to the keymap's
+next layout, the first after the last, as Alt+Shift does.
+
+labwc has no way for a program to choose the keyboard's layout, which is the
+compositor's alone: a virtual keyboard's keys change only that keyboard. The
+panel's mark of the layout sends the signal when it is clicked, to the process
+that LABWC_PID names, as labwc's own --reconfigure and --exit send theirs.
+labwc gives every client the new layout with the modifiers, so the mark then
+shows it.
+---
+--- a/docs/labwc.1.scd
++++ b/docs/labwc.1.scd
+@@ -26,6 +26,9 @@
+ killall -s <signal> labwc
+ ```
+ 
++Upon SIGUSR1 it moves the keyboards to the keymap's next layout, the first
++after the last, as a key bound to ISO_Next_Group does.
++
+ Each running instance of labwc sets the environment variable `LABWC_PID` to
+ its PID. This is useful for sending signals to a specific instance and is what
+ the `--exit` and `--reconfigure` options use.
+--- a/include/input/keyboard.h
++++ b/include/input/keyboard.h
+@@ -34,6 +34,7 @@
+ void keyboard_setup_handlers(struct keyboard *keyboard);
+ void keyboard_set_numlock(struct wlr_keyboard *keyboard);
+ void keyboard_update_layout(struct seat *seat, xkb_layout_index_t layout);
++void keyboard_next_layout(struct seat *seat);
+ void keyboard_cancel_keybind_repeat(struct keyboard *keyboard);
+ void keyboard_cancel_all_keybind_repeats(struct seat *seat);
+ 
+--- a/include/labwc.h
++++ b/include/labwc.h
+@@ -171,6 +171,7 @@
+ 	struct wl_event_source *sigint_source;
+ 	struct wl_event_source *sigterm_source;
+ 	struct wl_event_source *sigchld_source;
++	struct wl_event_source *sigusr1_source;
+ 
+ 	struct wlr_xdg_shell *xdg_shell;
+ 	struct wlr_layer_shell_v1 *layer_shell;
+--- a/src/input/keyboard.c
++++ b/src/input/keyboard.c
+@@ -733,6 +733,22 @@
+ 		kb->modifiers.latched, kb->modifiers.locked, layout);
+ }
+ 
++/*
++ * Move the keyboards to the keymap's next layout, the first after the last,
++ * as a key bound to ISO_Next_Group does. Every client learns it with the
++ * modifiers, the panel's mark of the layout too.
++ */
++void
++keyboard_next_layout(struct seat *seat)
++{
++	struct wlr_keyboard *kb = &seat->keyboard_group->keyboard;
++	xkb_layout_index_t n = kb->keymap ? xkb_keymap_num_layouts(kb->keymap) : 0;
++
++	if (n > 1) {
++		keyboard_update_layout(seat, (kb->modifiers.group + 1) % n);
++	}
++}
++
+ static void
+ reset_window_keyboard_layout_groups(void)
+ {
+--- a/src/server.c
++++ b/src/server.c
+@@ -144,6 +144,14 @@
+ 	return 0;
+ }
+ 
++/* A program such as the panel's mark of the layout asks for the next one. */
++static int
++handle_sigusr1(int signal, void *data)
++{
++	keyboard_next_layout(&server.seat);
++	return 0;
++}
++
+ static int
+ handle_sigchld(int signal, void *data)
+ {
+@@ -502,6 +510,8 @@
+ 		server.wl_event_loop, SIGTERM, handle_sigterm, server.wl_display);
+ 	server.sigchld_source = wl_event_loop_add_signal(
+ 		server.wl_event_loop, SIGCHLD, handle_sigchld, NULL);
++	server.sigusr1_source = wl_event_loop_add_signal(
++		server.wl_event_loop, SIGUSR1, handle_sigusr1, NULL);
+ 
+ 	/*
+ 	 * Prevent wayland clients that request the X11 clipboard but closing
+@@ -886,6 +896,7 @@
+ 	wl_event_source_remove(server.sigint_source);
+ 	wl_event_source_remove(server.sigterm_source);
+ 	wl_event_source_remove(server.sigchld_source);
++	wl_event_source_remove(server.sigusr1_source);
+ 
+ 	wl_display_destroy_clients(server.wl_display);
+ 
