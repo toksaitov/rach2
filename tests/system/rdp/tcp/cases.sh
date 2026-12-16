@@ -319,6 +319,30 @@ case_codecs() {
     done
 }
 
+# AVC444v2 lays its second picture out by the width rounded up to 32, which
+# 1366 and 1360 are not a multiple of. A server that takes the width itself
+# has the client read the red of a pixel some columns to its right: the page's
+# last columns take a wrong colour, and so do the odd columns of a mark, which
+# is 8 pixels wide, anywhere on the screen.
+case_widths() {
+    serve || return 1
+    n=0
+    for width in 1366 1360; do
+        n=$((n + 1))
+        set -- -e "frame" -e "size $width 768"
+        for x in 20 12 6 1; do
+            set -- "$@" -e "pixel $((width - x)) 400 1d2b3a"
+        done
+        set -- "$@" -e "click $((200 * n)) 300" -e "pixel $((200 * n)) 300 e03030" \
+            -e "pixel $((200 * n + 1)) 301 e03030" -e "click $((width - 4)) $((400 + 100 * n))" \
+            -e "pixel $((width - 1)) $((401 + 100 * n)) e03030" -e "pixel $((width - 1)) 400 1d2b3a"
+        probe "$width.log" "/size:${width}x768" "$@" ||
+            why "the colours at a width of $width went wrong; see $width.log" || return 1
+        [ "$(grep -c 'graphics pipeline.*, AVC444v2$' "$C/rdpd.log")" -eq "$n" ] ||
+            why "the server did not choose AVC444v2 at a width of $width" || return 1
+    done
+}
+
 case_backlog() {
     serve || return 1
     probe backlog.log "" -e "frame" -e "clicks 200 20 200 4" -e "pixel 816 200 e03030 30000" \
@@ -562,7 +586,7 @@ case_account_nologin() {
     kept_out "the account's shell refuses logins"
 }
 
-ALL="login keyboard_pointer unicode layouts clipboard sound microphone resize codecs backlog \
+ALL="login keyboard_pointer unicode layouts clipboard sound microphone resize codecs widths backlog \
 slow_link skipped_frames reconnect_automatic reconnect_ordinary replaced logout connection_killed wrong_password \
 unknown_user revoked account_made_again credentials_open certificate_refused \
 certificate_trusted screen_permission account_locked account_expired account_nologin"
