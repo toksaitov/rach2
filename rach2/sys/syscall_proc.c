@@ -1802,6 +1802,9 @@ static int32_t exec_script(struct exec_state *s)
             return s->prog.err;
         }
         rc = exec_shebang(s, &s->argc, exec_file_read, &s->prog);
+        if (rc == 0 && s->prog.err) {
+            rc = s->prog.err; /* the line's read failed: no script, no ENOEXEC */
+        }
         exec_file_close(&s->prog);
         mm_exe_close(s->mm);
         if (rc <= 0) {
