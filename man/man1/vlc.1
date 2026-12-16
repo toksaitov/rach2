@@ -1,4 +1,4 @@
-.Dd December 16, 2026
+.Dd December 17, 2026
 .Dt VLC 1
 .Os
 .Sh NAME
@@ -13,3 +13,10 @@ starts the VideoLAN media player.
 The Multimedia menu offers the same launcher.
 Open a file, seek with the time bar, and select an embedded or external
 subtitle track from the Subtitle menu.
+.Pp
+The launcher passes
+.Fl -no-hw-dec :
+the processor decodes every video, since VLC cannot draw subtitles on a
+picture that stays in the graphics card's memory.
+A subtitle track thus shows over any video, and a large video takes more of
+the processor than the card's decoder would.
