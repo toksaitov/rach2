@@ -144,6 +144,7 @@ struct dsp {
     uint32_t fragment; /* SETFRAGMENT's argument; 0 until one */
     uint32_t start;
     uint32_t given;
+    uint32_t taken; /* frames the driver has recorded since capture's start */
     uint32_t data_end;
 };
 
@@ -277,6 +278,7 @@ static void dsp_record(audio_stream_t *s, uint8_t *buf, size_t size)
     }
     n -= n % frame_bytes(s);
     ring_put(&d->rec, buf, n);
+    d->taken += (uint32_t)(size / frame_bytes(s));
     spin_unlock_irqrestore(&d->lock, flags);
 }
 
@@ -442,6 +444,18 @@ static int dsp_start(struct dsp *d)
     return rc;
 }
 
+/**
+ * The frames direction `c`, which runs, has moved since its start. Capture
+ * counts what the driver has handed over and not the device's position, up
+ * to a period further: a program reads as many frames as GETIPTR says were
+ * recorded, as alsa-lib's OSS plugin does, and takes a shorter read for a
+ * loss, and on Linux read and GETIPTR go by one pointer.
+ */
+static uint32_t dsp_position(struct dsp *d, struct dsp_chan *c)
+{
+    return c == &d->rec ? d->taken : c->drv->stream_position(&c->stream);
+}
+
 /** Start capture if it is stopped and the trigger allows it: 0, or the
  * driver's error. */
 static int dsp_record_start(struct dsp *d)
@@ -456,6 +470,7 @@ static int dsp_record_start(struct dsp *d)
         return 0;
     }
     c->running = 1;
+    d->taken = 0;
     rc = c->drv->stream_start(&c->stream);
     if (rc != 0) {
         c->running = 0;
@@ -475,7 +490,7 @@ static void dsp_halt(struct dsp *d, struct dsp_chan *c)
     if (!c->running) {
         return;
     }
-    c->bytes += c->drv->stream_position(&c->stream) * frame_bytes(&c->stream);
+    c->bytes += dsp_position(d, c) * frame_bytes(&c->stream);
     c->drv->stream_stop(&c->stream);
     c->running = 0;
     wq_wake(&d->wq, c == &d->rec ? WQ_DATA : WQ_ROOM);
@@ -1000,7 +1015,7 @@ static int32_t dsp_ptr(struct dsp *d, struct dsp_chan *c, uintptr_t arg)
     }
     frame = frame_bytes(&c->stream);
     if (c->running) {
-        pos = c->drv->stream_position(&c->stream);
+        pos = dsp_position(d, c);
     }
     flags = spin_lock_irqsave(&d->lock);
     info.blocks = (int)c->blocks;
