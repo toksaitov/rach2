@@ -812,6 +812,20 @@ struct process {
      * root group. Both change under `sched_lock`. */
     struct sched_entity se;
     struct task_group *sched_task_group;
+    /* The group the CPU controller puts the thread's entity in, which
+     * comes before its autogroup's, or NULL for none (proc/controllers/
+     * cpu.c); it changes under `sched_lock` (`tg_set_cgroup`). */
+    struct task_group *cgroup_task_group;
+    /* 1 while the thread's cgroup is frozen, which the freezer sets and
+     * clears under the big lock (freezer.c); 1 while its group has used
+     * the CPU time cpu.max gives it in the period, set and cleared under
+     * `sched_lock` (cpu.c). Either keeps the thread out of user mode, in
+     * the controllers' park at its return (`deliver_signals`). Each is a
+     * byte of its own, so that neither writer needs an atomic operation. */
+    volatile uint8_t cgroup_freeze;
+    volatile uint8_t cgroup_throttle;
+    /* 1 while the thread waits in the freezer's park (freezer.c). */
+    volatile uint8_t cgroup_parked;
     /* The set of cgroups the thread is in, which proc/cgroup/ keeps through
      * its hooks (proc_hooks.h); NULL until that part sets it, as in a
      * record a fork has just built. */
@@ -1771,6 +1785,28 @@ int64_t proc_wait_set(uint64_t tick, int64_t ns, uint32_t steps, int fresh);
  * as are the three calls after it.
  */
 void signal_post(process_t *target, int signo);
+
+/**
+ * Set the park of the cgroup controllers: `park` runs at each return to
+ * user mode of a thread whose `cgroup_freeze` or `cgroup_throttle` is set
+ * and that has no SIGKILL
+ * pending, with the big lock held and before any signal is taken, and
+ * returns nonzero when it slept, so that the return looks again. Called
+ * once at boot. Defined in syscall_proc.c, as are the two calls after it.
+ */
+void signal_set_park(int (*park)(void));
+
+/**
+ * Make `t` take the controllers' park soon, as a signal would: mark its
+ * signal work, end an interruptible wait it sleeps in, which then restarts
+ * its call after the park as after a signal with no handler, and interrupt
+ * it on the processor it runs on. While `cgroup_freeze` is set, the
+ * thread's interruptible waits end at once. Any context but an interrupt's.
+ */
+void signal_park_kick(process_t *t);
+
+/** Whether a SIGKILL is pending for the current thread or its process. */
+int signal_kill_pending(void);
 
 /**
  * Post `signo` to the process `target` is a thread of, with the siginfo
