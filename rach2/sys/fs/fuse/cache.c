@@ -524,7 +524,8 @@ uint32_t fuse_cache_take(struct fuse_node *n, uint32_t most, char *buf, uint32_t
         return 0;
     }
     *first = low->index;
-    for (k = 0, p = low; k < most && p && p->dirty; p = page_find(n, *first + ++k)) {
+    p = low;
+    for (k = 0; k < most && p && p->dirty; p = page_find(n, *first + ++k)) {
         va = kmap_cpu(p->phys, &flags);
         k_memcpy(buf + k * FUSE_PAGE, va, FUSE_PAGE);
         kunmap_cpu(va, flags);

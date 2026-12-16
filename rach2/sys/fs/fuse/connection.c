@@ -462,11 +462,12 @@ static void end_interrupt(struct fuse_conn *fc, uint64_t unique, int canceled)
     }
 }
 
-/** Take what INIT's reply `out`, `len` bytes long, settles about transfers:
- * the flags the kernel offered and the daemon took, the pages a request may
- * carry, the readahead window, the largest WRITE and the requests the daemon
- * takes at once. */
-static void init_limits(struct fuse_conn *fc, const struct fuse_init_out *out, uint32_t len)
+/** Take the flags INIT's reply `out`, `len` bytes long, settles: those the
+ * kernel offered and the daemon took, the ring transport only on a device
+ * connection of protocol 7.42 or later, and passthrough only with a stack
+ * depth Linux takes and without the writeback cache, as Linux's
+ * `process_init_reply` drops it. */
+static void init_flags(struct fuse_conn *fc, const struct fuse_init_out *out, uint32_t len)
 {
     uint32_t offered2 = FUSE_OFFERED2;
 
@@ -481,6 +482,14 @@ static void init_limits(struct fuse_conn *fc, const struct fuse_init_out *out, u
     } else {
         fc->flags2 &= ~FUSE_PASSTHROUGH;
     }
+}
+
+/** Take what INIT's reply `out`, `len` bytes long, settles about transfers:
+ * the flags (`init_flags`), the pages a request may carry, the readahead
+ * window, the largest WRITE and the requests the daemon takes at once. */
+static void init_limits(struct fuse_conn *fc, const struct fuse_init_out *out, uint32_t len)
+{
+    init_flags(fc, out, len);
     fc->max_pages = FUSE_DEFAULT_MAX_PAGES;
     if ((fc->flags & FUSE_MAX_PAGES) && len >= 30u && out->max_pages) {
         fc->max_pages = out->max_pages < FUSE_MAX_MAX_PAGES ? out->max_pages : FUSE_MAX_MAX_PAGES;
