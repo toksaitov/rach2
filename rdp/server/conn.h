@@ -124,8 +124,11 @@ struct clip {
     CliprdrServerContext *ctx;
     pthread_mutex_t lock;
     int opened;
-    uint32_t ways;  /* RDP_CLIP_IN, RDP_CLIP_OUT, from rdpd */
-    uint32_t kinds; /* RDP_CLIP_* that may pass */
+    int ready;            /* the client sent its first list of formats */
+    int early;            /* the desktop offered before then, */
+    uint32_t early_kinds; /* these kinds */
+    uint32_t ways;        /* RDP_CLIP_IN, RDP_CLIP_OUT, from rdpd */
+    uint32_t kinds;       /* RDP_CLIP_* that may pass */
 
     /* What the client copied. */
     uint32_t client_kinds;
