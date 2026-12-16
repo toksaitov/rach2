@@ -317,9 +317,10 @@ for a in $builds; do
     ARCH=$a
     [ -n "${SUITES:-}" ] || step make clean || echo "$a:build" >> "$out/failed"
 done
+# A make without -j runs one job, whatever the host has.
 for a in $builds; do
     ARCH=$a
-    grep -qx "$a:build" "$out/failed" || step make || echo "$a:build" >> "$out/failed"
+    grep -qx "$a:build" "$out/failed" || step make -j16 || echo "$a:build" >> "$out/failed"
     grep -qx "$a:build" "$out/failed" || built="$built $a"
 done
 # The architectures whose suites run: those of `tested` that built.
