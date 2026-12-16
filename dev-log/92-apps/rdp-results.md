@@ -199,4 +199,15 @@ The source was a fixed pseudorandom XRGB8888 picture in memory. Both sides of th
 | 32-bit | 1496x846 | 4.208 | 0.781 | 0.443 |
 | 32-bit | 2992x1692 | 16.338 | 3.774 | 2.197 |
 
-The Lenovo's earlier DMA-BUF run measured 1.5 ms for EGL conversion at 1366x768 with no CPU upload. It used the local desktop. The private desktop uses shared-memory capture. Its full-size measurements after the SSE2 change are needed to decide whether overlapping conversion and encoding or DMA-BUF capture is the shorter route to the frame-rate target. [Task 6390](https://github.com/toksaitov/rach2/issues/6390)
+The manager measured the first build on the Lenovo between 04:02 and 04:04, against `282e524e52` on the same headless Pixman desktop. Each row is a median of 20 pictures. An unrelated run used the machine at the same time.
+
+| Size | Terminal | Conversion before, ms | Conversion after, ms | VA upload after, KiB |
+| --- | --- | ---: | ---: | ---: |
+| 1496x846 | one number changes | 20.6 | 0.0 | 0 |
+| 1496x846 | scrolling | 34.1 | 10.3 | 1796 |
+| 2992x1692 | one number changes | 150.7 | 26.2 | 7302 |
+| 2992x1692 | scrolling | 199.7 | 51.2 | 7292 |
+
+At 2992x1692 the first build uploaded nearly a whole picture from the still terminal. The next build compares the actual RGB of consecutive shared-memory captures when the compositor reports broad damage. On WSL, labwc's headless Pixman backend drew a fixed checkerboard with changing position marks. The client damaged its whole surface on every redraw. All 18 pictures after the first two converted less than an eighth of the output, with no missed request slots in the 20-picture run. This used the software encoder.
+
+The Lenovo's earlier DMA-BUF run measured 1.5 ms for EGL conversion at 1366x768 with no CPU upload. It used the local desktop. The private desktop uses shared-memory capture. The Lenovo still needs to measure the refined damage and the pace of scrolling. DMA-BUF removes the full CPU conversion and upload, while overlapping the current stages can only hide the shorter one. [Task 6390](https://github.com/toksaitov/rach2/issues/6390)
