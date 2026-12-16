@@ -174,30 +174,38 @@ static void period_count(struct cpu_state *s, uint64_t end)
 }
 
 /**
- * Start the next period of `s` once the monotonic time `now` has passed its
- * end, with the time run past the quotas of the periods that have ended
- * carried in whole as a debt, which each period's quota pays, so that a
- * tick's overrun of a quota shorter than the tick is paid back over as many
- * periods as it takes, as Linux's runtime_remaining stays below 0 until
- * the refills cover it. A period whose quota the debt takes whole starts
- * throttled, and counts as a period the group ran in. With `sched_lock`
+ * Start the period of `s` that holds the monotonic time `now` once `now`
+ * has passed the end of the current one, the periods following each other
+ * at the period's length, as Linux's period timer runs, with the time run
+ * past the quotas of the periods that have ended carried in whole as a
+ * debt, which each period's quota pays, so that a tick's overrun of a quota
+ * shorter than the tick is paid back over as many periods as it takes, as
+ * Linux's runtime_remaining stays below 0 until the refills cover it. A
+ * period whose quota the debt takes whole is throttled from its start and
+ * counts as a period the group ran in: each that has ended is counted
+ * whole, and the one that holds `now` starts throttled. With `sched_lock`
  * held.
  */
 static void period_roll(struct cpu_state *s, uint64_t now)
 {
-    uint64_t period = (uint64_t)s->period_us * 1000u, ended;
+    uint64_t period = (uint64_t)s->period_us * 1000u, ended, whole, paid;
 
     if (now < s->period_end) {
         return;
     }
     period_count(s, s->period_end);
     ended = 1u + tick_div64(now - s->period_end, period, NULL);
-    s->period_end = ended > 1u ? now + period : s->period_end + period;
-    if (ended > tick_div64(s->used, s->quota_ns, NULL)) {
-        s->used = 0;
-    } else {
-        s->used -= ended * s->quota_ns;
+    whole = tick_div64(s->used, s->quota_ns, NULL);
+    /* The ended periods whose quotas the run and its debt took whole, of
+     * which `period_count` counted the first. */
+    paid = whole < ended ? whole : ended;
+    if (paid > 1u) {
+        s->nr_periods += (uint32_t)(paid - 1u);
+        s->nr_throttled += (uint32_t)(paid - 1u);
+        s->throttled_ns += (paid - 1u) * period;
     }
+    s->period_end += ended * period;
+    s->used = ended > whole ? 0 : s->used - ended * s->quota_ns;
     s->throttled = s->used >= s->quota_ns;
     if (s->throttled) {
         s->throttled_at = s->period_end - period;
