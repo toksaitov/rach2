@@ -258,11 +258,14 @@ case $command in
         ;;
     click)
         [ "$#" -eq 2 ] || fail "click needs X and Y"
-        # The tablet's axes run from 0 to 32767 across the screen.
-        x=$(($1 * 32767 / 1365))
+        # The tablet's axes run from 0 to 32767 across the screen. The pointer
+        # comes from a point beside the place, since a guest started anew
+        # drops a place equal to the one it read from the tablet at first.
         y=$(($2 * 32767 / 767))
-        move='{"type": "abs", "data": {"axis": "x", "value": '$x'}}, {"type": "abs", "data": {"axis": "y", "value": '$y'}}'
-        qmp input-send-event "events=[$move]" || fail "QEMU refused the pointer"
+        for x in $((($1 > 8 ? $1 - 8 : $1 + 8) * 32767 / 1365)) $(($1 * 32767 / 1365)); do
+            move='{"type": "abs", "data": {"axis": "x", "value": '$x'}}, {"type": "abs", "data": {"axis": "y", "value": '$y'}}'
+            qmp input-send-event "events=[$move]" || fail "QEMU refused the pointer"
+        done
         for down in true false; do
             qmp input-send-event "events=[{\"type\": \"btn\", \"data\": {\"down\": $down, \"button\": \"left\"}}]" ||
                 fail "QEMU refused the button"
