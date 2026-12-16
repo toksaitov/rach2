@@ -1,6 +1,11 @@
 <?xml version="1.0"?>
 <!-- Labwc defaults with the Rach2 theme's frames, Xfce's terminal and menu,
-     and four workspaces. -->
+     and four workspaces. A click on the bare desktop shows no menu of
+     labwc's: until xfdesktop draws, and wherever it does not, labwc's own
+     root menu would come, whose Exit ends the session at once. xfdesktop
+     has its own menu. The launcher replaces a copy in a home that holds a
+     former version of this file; add this version's digest to its list,
+     rc.xml.former beside it, before changing it. -->
 <labwc_config>
   <theme>
     <name>Rach2</name>
@@ -16,4 +21,12 @@
       <action name="Execute" command="xfce4-popup-whiskermenu"/>
     </keybind>
   </keyboard>
+  <mouse>
+    <default/>
+    <context name="Root">
+      <mousebind button="Left" action="Press"><action name="None"/></mousebind>
+      <mousebind button="Right" action="Press"><action name="None"/></mousebind>
+      <mousebind button="Middle" action="Press"><action name="None"/></mousebind>
+    </context>
+  </mouse>
 </labwc_config>
