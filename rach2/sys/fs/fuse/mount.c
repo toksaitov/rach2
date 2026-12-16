@@ -458,6 +458,11 @@ const struct vfs_ops *fuse_mount_ops(void)
     return &fuse_ops;
 }
 
+int fuse_mount_is(const struct vfs_mount *base)
+{
+    return base->type == &fuse_type || base->type == &fuseblk_type;
+}
+
 int fuse_mount_register(void)
 {
     int rc;

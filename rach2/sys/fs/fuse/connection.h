@@ -24,6 +24,21 @@ uint32_t fuse_conn_readahead(const struct fuse_conn *fc);
  * with `second` the second, flags2. 0 before INIT ends. */
 uint32_t fuse_conn_flags(const struct fuse_conn *fc, int second);
 
+/** The stacking depth a daemon that took FUSE_PASSTHROUGH gave at INIT,
+ * from 1 to FUSE_STACK_MOST, as Linux sets its superblock's
+ * `s_stack_depth`; 0 for a connection without passthrough, which INIT
+ * leaves off for a depth out of range and beside FUSE_WRITEBACK_CACHE. */
+uint32_t fuse_conn_stack_depth(const struct fuse_conn *fc);
+
+/** Where the connection keeps its table of backing files for passthrough
+ * (passthrough.c), NULL until the first is registered; its last put frees
+ * the table (`fuse_backing_table_free`). Under the big lock. */
+void **fuse_conn_backing(struct fuse_conn *fc);
+
+/** Give back every backing file of the table `table`, NULL for none, as the
+ * connection's last put does (passthrough.c). May sleep. */
+void fuse_backing_table_free(void *table);
+
 /**
  * What a mount does with a notification of kind `code`, whose record of
  * `len` bytes `body` holds, checked whole (`fuse_reply`): 0, or a negative

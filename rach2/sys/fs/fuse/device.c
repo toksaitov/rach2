@@ -1,7 +1,7 @@
 /* /dev/fuse passes complete requests and replies between kernel and daemon. */
 
 #include "device.h"
-#include "connection.h"
+#include "fusefs.h"
 
 #include "../devfs.h"
 #include "../file.h"
@@ -22,6 +22,12 @@
 /* FUSE_DEV_IOC_CLONE, _IOR(229, 0, uint32_t): serve the connection of the
  * descriptor whose number the argument holds through this one too. */
 #define FUSE_DEV_IOC_CLONE 0x8004e500u
+
+/* FUSE_DEV_IOC_BACKING_OPEN, _IOW(229, 1, struct fuse_backing_map), and
+ * FUSE_DEV_IOC_BACKING_CLOSE, _IOW(229, 2, uint32_t): register a backing
+ * file for passthrough, and take one out (passthrough.c). */
+#define FUSE_DEV_IOC_BACKING_OPEN  0x4010e501u
+#define FUSE_DEV_IOC_BACKING_CLOSE 0x4004e502u
 
 /* What one open file description of /dev/fuse serves: its own connection
  * from the open, or another description's after FUSE_DEV_IOC_CLONE. Its
@@ -180,10 +186,38 @@ static int32_t device_clone(fd_entry_t *e, uintptr_t arg)
     return 0;
 }
 
-/** The device's one ioctl, FUSE_DEV_IOC_CLONE. */
+/** FUSE_DEV_IOC_BACKING_OPEN and FUSE_DEV_IOC_BACKING_CLOSE: the backing
+ * file's identity or 0, -EFAULT, or `fuse_backing_open`'s and
+ * `fuse_backing_close`'s errors. */
+static int32_t device_backing(fd_entry_t *e, uint32_t request, uintptr_t arg)
+{
+    struct fuse_backing_map map;
+    uint32_t id;
+
+    if (request == FUSE_DEV_IOC_BACKING_CLOSE) {
+        if (get_user_u32(&id, arg) != 0) {
+            return -EFAULT;
+        }
+        return fuse_backing_close(dev_conn(e), (int32_t)id);
+    }
+    if (copy_from_user(&map, (const void __user *)arg, sizeof(map)) != 0) {
+        return -EFAULT;
+    }
+    return fuse_backing_open(dev_conn(e), &map);
+}
+
+/** The device's ioctls: FUSE_DEV_IOC_CLONE and the two of passthrough. */
 static int32_t device_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 {
-    return request == FUSE_DEV_IOC_CLONE ? device_clone(e, arg) : -ENOTTY;
+    switch (request) {
+    case FUSE_DEV_IOC_CLONE:
+        return device_clone(e, arg);
+    case FUSE_DEV_IOC_BACKING_OPEN:
+    case FUSE_DEV_IOC_BACKING_CLOSE:
+        return device_backing(e, request, arg);
+    default:
+        return -ENOTTY;
+    }
 }
 
 static const struct file_ops device_ops = {device_read,  device_write, device_poll, device_ioctl,

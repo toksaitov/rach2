@@ -24,7 +24,7 @@
      FUSE_READDIRPLUS_AUTO | FUSE_NO_OPEN_SUPPORT | FUSE_PARALLEL_DIROPS | FUSE_MAX_PAGES | \
      FUSE_CACHE_SYMLINKS | FUSE_NO_OPENDIR_SUPPORT | FUSE_EXPLICIT_INVAL_DATA |             \
      FUSE_ATOMIC_O_TRUNC | FUSE_POSIX_ACL)
-#define FUSE_OFFERED2   FUSE_HAS_EXPIRE_ONLY
+#define FUSE_OFFERED2   (FUSE_HAS_EXPIRE_ONLY | FUSE_PASSTHROUGH)
 #define FUSE_RING_MINOR 42u
 
 enum fuse_state { FUSE_NEW, FUSE_NEGOTIATING, FUSE_READY, FUSE_DEAD };
@@ -62,6 +62,11 @@ struct fuse_conn {
     uint32_t max_pages;     /* of one READ or WRITE */
     uint32_t pages_limit;   /* the most `max_pages` may be, the transport's */
     uint32_t max_readahead; /* bytes */
+    /* With FUSE_PASSTHROUGH taken, the depth the daemon gave, from 1 to
+     * FUSE_STACK_MOST: its mounts count as that many file systems stacked,
+     * and a backing file must lie on fewer. 0 without passthrough. */
+    uint32_t stack_depth;
+    void *backing; /* the table of backing files, passthrough.c's */
     int init_retried;
     uint32_t count;
     uint32_t limit, congestion;
@@ -272,6 +277,7 @@ int fuse_conn_unused(const struct fuse_conn *fc)
 void fuse_conn_put(struct fuse_conn *fc)
 {
     if (--fc->refs == 0) {
+        fuse_backing_table_free(fc->backing);
         wq_wake_free(&fc->device);
         if (fc->userns) {
             ns_put(&fc->userns->c);
@@ -469,6 +475,12 @@ static void init_limits(struct fuse_conn *fc, const struct fuse_init_out *out, u
     }
     fc->flags = out->flags & FUSE_OFFERED;
     fc->flags2 = (out->flags & FUSE_INIT_EXT) && len >= 36u ? out->flags2 & offered2 : 0;
+    if ((fc->flags2 & FUSE_PASSTHROUGH) && len >= 56u && out->max_stack_depth > 0 &&
+        out->max_stack_depth <= FUSE_STACK_MOST && !(fc->flags & FUSE_WRITEBACK_CACHE)) {
+        fc->stack_depth = out->max_stack_depth;
+    } else {
+        fc->flags2 &= ~FUSE_PASSTHROUGH;
+    }
     fc->max_pages = FUSE_DEFAULT_MAX_PAGES;
     if ((fc->flags & FUSE_MAX_PAGES) && len >= 30u && out->max_pages) {
         fc->max_pages = out->max_pages < FUSE_MAX_MAX_PAGES ? out->max_pages : FUSE_MAX_MAX_PAGES;
@@ -734,6 +746,16 @@ uint32_t fuse_conn_readahead(const struct fuse_conn *fc)
 uint32_t fuse_conn_flags(const struct fuse_conn *fc, int second)
 {
     return second ? fc->flags2 : fc->flags;
+}
+
+uint32_t fuse_conn_stack_depth(const struct fuse_conn *fc)
+{
+    return fc->stack_depth;
+}
+
+void **fuse_conn_backing(struct fuse_conn *fc)
+{
+    return &fc->backing;
 }
 
 void fuse_conn_set_notify(struct fuse_conn *fc, fuse_notify_fn fn, void *argument)

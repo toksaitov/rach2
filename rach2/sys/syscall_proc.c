@@ -43,6 +43,7 @@
 #include "lib/kerrno.h"
 #include "lib/kirq.h"
 #include "lib/ksignal.h"
+#include "fs/fuse/device.h"
 #include "fs/overlay/overlay.h"
 #include "fs/fd.h"
 #include "fs/file.h"
@@ -8897,16 +8898,27 @@ static uint32_t mmap_never(const fd_entry_t *e, int shared, int served)
  * A file of memfd_secret maps as `mmap_secret` says. The file's path is
  * built at each reading of /proc/PID/maps (`procfs_maps_names`), as Linux's
  * d_path at that read. A file on ext2 is aligned as MAP_THP_FILE, as
- * Linux's ext2 and ext4 align theirs.
+ * Linux's ext2 and ext4 align theirs. A FUSE file that passes through to a
+ * backing file maps that file in its place (`fuse_map_backing`), as
+ * Linux's `backing_file_mmap` does, keeping the noexec of the FUSE mount.
  */
 static int32_t mmap_file(fd_entry_t *e, int shared, struct map_source *src)
 {
+    struct open_file *via;
     struct shmem *sh;
     int disk;
     int32_t rc = filemap_check(e, shared, src->prot);
 
     if (rc != 0) {
         return rc;
+    }
+    via = fuse_map_backing(e);
+    if (via) {
+        fd_entry_t backing = *e;
+
+        backing.ofd = via;
+        src->prot |= mmap_never(e, shared, 0) & VM_PROT_NOEXEC;
+        return mmap_file(&backing, shared, src);
     }
     sh = (e->ofd->vmnt->type == &vfs_tmpfs_type) ? tmpfs_shmem(e->ofd->vnode) : NULL;
     rc = mmap_secret(e, sh, shared, src);

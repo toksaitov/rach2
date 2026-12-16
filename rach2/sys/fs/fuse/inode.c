@@ -592,7 +592,7 @@ static int create_open(struct vfs_mount *mnt, struct fuse_node *d, const char *n
         fuse_release_unheld(d->fs, out.entry.nodeid, out.open.fh);
         return rc == -ENOENT ? -EIO : rc;
     }
-    rc = fuse_made_keep(made, out.open.fh, out.open.flags);
+    rc = fuse_made_keep(made, &out.open);
     if (rc < 0) {
         fuse_put(mnt, made);
         return rc;

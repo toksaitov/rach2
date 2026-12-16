@@ -63,6 +63,7 @@ struct fuse_fs {
 #define FUSE_O_TMPFILE     020200000u /* Linux's O_TMPFILE on x86 */
 
 struct fuse_page;
+struct fuse_backing;
 
 struct fuse_node {
     struct fuse_fs *fs;
@@ -88,8 +89,14 @@ struct fuse_node {
     uint32_t page_count;
     uint32_t pages_epoch;
     char *link_target; /* a symbolic link's target, with FUSE_CACHE_SYMLINKS */
-    int dir_busy;      /* a lookup or a read of this directory is under way */
-    int advise_plus;   /* a lookup has missed here since the last READDIRPLUS */
+    /* The I/O mode of a regular file, as Linux's `fuse_inode` keeps it: the
+     * backing file every open of it passes through to, held, and the count
+     * of those opens; or the count of opens through the cache. One of the
+     * counts is 0 at all times (`fuse_file_io_open`). */
+    struct fuse_backing *backing;
+    uint32_t backing_opens, cached_opens;
+    int dir_busy;    /* a lookup or a read of this directory is under way */
+    int advise_plus; /* a lookup has missed here since the last READDIRPLUS */
     char name[VFS_NAME_MAX + 1];
 };
 
@@ -101,6 +108,13 @@ struct fuse_file {
     int cut;        /* OPEN cut the file, and the open has yet to take it */
     struct fuse_dir *dir;
     uint64_t next_read; /* where a sequential read goes on, for readahead */
+    int32_t backing_id; /* OPEN's or CREATE's, with FUSE_OPEN_PASSTHROUGH */
+    /* The I/O mode the open took (`fuse_file_io_open`): the backing file it
+     * passes through to, held, with a handle of its own opened on it, or
+     * `cached` for an open counted among its node's `cached_opens`. */
+    struct fuse_backing *backing;
+    void *backing_handle;
+    int cached;
 };
 
 /* The open flag that asks for direct I/O, O_DIRECT in x86's numbering. */
@@ -211,10 +225,11 @@ int fuse_fdatasync(struct vfs_mount *mnt, void *handle);
 /** Check whether the daemon's handle can be mapped in the requested mode. */
 int fuse_map(struct vfs_mount *mnt, void *handle, int shared, uint32_t prot);
 
-/** Keep the handle `fh` that CREATE opened on the new node `n` for the open
- * that follows, as Linux's `fuse_create_open` gives it to the file it
- * opens. 0, or -ENOMEM with the handle released. */
-int fuse_made_keep(struct fuse_node *n, uint64_t fh, uint32_t daemon_flags);
+/** Keep the handle `fh` that CREATE opened on the new node `n`, with the
+ * daemon's open flags and backing file, for the open that follows, as
+ * Linux's `fuse_create_open` gives it to the file it opens. 0, or -ENOMEM
+ * with the handle released. */
+int fuse_made_keep(struct fuse_node *n, const struct fuse_open_out *out);
 
 /** Release the handle CREATE opened on `n` that no open took, when the
  * node's last hold goes. */
@@ -315,6 +330,54 @@ void fuse_cache_register(void);
 
 /** The notifications a mount acts on (`fuse_notify_fn`), with its `fs`. */
 int fuse_notify(void *fs, int code, const void *body, uint32_t len);
+
+/**
+ * Passthrough, passthrough.c, as Linux's fs/fuse/passthrough.c and
+ * backing.c. `fuse_backing_open` registers the file the daemon's
+ * descriptor `map->fd` is open on for FUSE_DEV_IOC_BACKING_OPEN: its
+ * identity, above 0, or -EPERM for a connection without passthrough or a
+ * caller without CAP_SYS_ADMIN, -EINVAL for flags or padding, -EBADF,
+ * -EISDIR or -EINVAL for a descriptor that is not of a regular file,
+ * -ELOOP for a file on a mount stacked as deep as the connection's, or
+ * -ENOMEM. `fuse_backing_close` takes identity `id` out of the table for
+ * FUSE_DEV_IOC_BACKING_CLOSE: 0, -EPERM as above, -EINVAL for an id not
+ * above 0, or -ENOENT; the files open through it keep it. Under the big
+ * lock.
+ */
+int fuse_backing_open(struct fuse_conn *fc, const struct fuse_backing_map *map);
+int fuse_backing_close(struct fuse_conn *fc, int32_t id);
+
+/**
+ * Settle the I/O mode of the regular file `f`, just opened on its node, as
+ * Linux's `fuse_file_io_open`: with FUSE_OPEN_PASSTHROUGH it passes
+ * through to the backing file `f->backing_id` names, on a handle of its
+ * own opened with the open's flags; without it, it goes through the cache,
+ * unless FUSE_OPEN_DIRECT puts it past both. An open the daemon answered
+ * without a handle has no mode. A node is in one mode while it is open, and
+ * every passthrough open of it names one backing file: an open that breaks
+ * this, or names no backing file, is -EIO, which open(2) returns, as Linux
+ * calls it the daemon's mistake. 0, or -EIO with nothing taken. May sleep.
+ */
+int fuse_file_io_open(struct fuse_file *f);
+
+/** Give up what `fuse_file_io_open` took for `f`. May sleep. */
+void fuse_file_io_release(struct fuse_file *f);
+
+/** Read or write through the backing file of the passthrough file `f`, as
+ * Linux's `fuse_passthrough_read_iter` and `fuse_passthrough_write_iter`:
+ * the bytes moved or the backing file's error. A write extends the size
+ * kept of the node, expires its attributes and drops the pages it covers.
+ * May sleep. */
+int32_t fuse_backing_read(struct fuse_file *f, void *buf, uint32_t count, uint64_t offset);
+int32_t fuse_backing_write(struct fuse_file *f, const void *buf, uint32_t count, uint64_t offset);
+
+/** The depth of file systems stacked under the mount `mnt`, as Linux keeps
+ * a superblock's `s_stack_depth`: a FUSE mount with passthrough counts its
+ * connection's, an overlay one more than its deepest layer, any other 0. */
+uint32_t fuse_stack_depth(const struct vfs_mount *mnt);
+
+/** Whether the base mount `base` is of the type fuse or fuseblk. */
+int fuse_mount_is(const struct vfs_mount *base);
 
 /** Wait until no other lookup or read of the directory `n` is under way,
  * for a daemon without FUSE_PARALLEL_DIROPS, as Linux's `fuse_lock_inode`
