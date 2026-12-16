@@ -232,7 +232,7 @@ save()
         open_image
         mkdir $BEFORE.new/records || fail "the image's records could not be kept"
         for f in "$records"/generation "$records"/generation.* "$records"/health "$records"/release; do
-            [ ! -f "$f" ] || cp "$f" $BEFORE.new/records/ || fail "the image's records could not be kept"
+            ! there "$f" || cp "$f" $BEFORE.new/records/ || fail "the image's records could not be kept"
         done
         close_image
         [ -s $BEFORE.new/records/generation ] || fail "$image names no generation"
@@ -519,10 +519,11 @@ collect()
     { exec 9> /run/rach2-generation.lock && flock 9; } || fail "the generations could not be locked"
     mkdir -p $STAGE || fail "$STAGE could not be made"
     { [ -s /etc/rach2/generation ] && links $pins '*' | cut -d ' ' -f 2 > $STAGE/selected &&
-        cat /etc/rach2/generation >> $STAGE/selected &&
         readlink -f $profiles/system >> $STAGE/selected &&
         readlink -f /run/current-system >> $STAGE/selected; } || fail "what is selected could not be read"
-    cat /etc/rach2/generation.* >> $STAGE/selected 2> /dev/null
+    for f in /etc/rach2/generation /etc/rach2/generation.*; do
+        ! there "$f" || cat "$f" >> $STAGE/selected || fail "the record ${f##*/} does not read"
+    done
     readlink -f /run/booted-system >> $STAGE/selected
     links $profiles 'system-*-link' > $STAGE/now
     while read -r name target; do
