@@ -320,7 +320,7 @@ static void power_off(int present, uint8_t misc, uint32_t pmba, uint16_t pm1)
     model_pm1 = pm1;
     (void)board_init(&why);
     nwrites = 0;
-    power_board_off();
+    (void)power_board_off(0);
 }
 
 /**

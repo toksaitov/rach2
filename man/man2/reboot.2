@@ -23,7 +23,8 @@ The console displays
 .Ql halt: system halted .
 .It Dv RB_POWER_OFF
 Power off the machine.
-If the platform does not power off, halt instead.
+If the platform has not powered off once every way was asked, ask again
+every ten seconds; if there is no way to ask, halt instead.
 .It Dv RB_DISABLE_CAD
 Return success without changing state.
 Keyboard reboot is permanently disabled.

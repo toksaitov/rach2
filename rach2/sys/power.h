@@ -34,9 +34,11 @@ void power_prepare(int how);
  * the chipset's reset port 0xCF9 and the keyboard controller's pulse, in
  * that order, where `rach2.resetskip=N` leaves out the first N before the
  * pulse. No such request has a completion signal, so each is given a while
- * to act before the next. A machine still running after them all says so in
- * the log; it, and a machine asked to halt, logs `halt: system halted` and
- * parks the processor with interrupts off for good.
+ * to act before the next. A power off still running after them all says so
+ * in the log and makes its \_S5 and board writes again every ten seconds for
+ * good, since an emulator acts in its own time; one that found no way to ask,
+ * a restart still running after them all, and a machine asked to halt log
+ * `halt: system halted` and park the processor with interrupts off for good.
  *
  * Nothing here flushes a cache or unmounts a file system; the caller does
  * that before it decides the machine may stop.
