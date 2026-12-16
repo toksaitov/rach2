@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+#
+# trial.sh: use the installed system's desktop on a machine of its own and
+# judge it by what the machine counts.
+#
+# Usage: trial.sh PASSWORD
+#
+# It runs on the machine, as root over SSH, on a system that has check.nix and
+# trial.nix beside the desktop, with guest.py beside it, at the login window.
+# PASSWORD is the account test's. It first sets the speaker and the panel's
+# light to their lowest. Then it logs in at the window by the keyboard, sees
+# the desktop, OpenGL, Vulkan and the video engine drawn by the GPU, plays a
+# tone and records through PipeWire, uses the portals, logs out and logs in
+# again. Each step prints `trial: STEP: pass` or `trial: STEP: fail: WHY`; the
+# pictures and the programs' output are in /root/trial. It sets no limit of
+# its own. The status is 0 when every step passed, and 1 at the first failure.
+#
+# RACH2_TRIAL_RENDERER is a pattern for the renderer that OpenGL must name, the
+# HD Graphics of the Lenovo by default; with `llvmpipe`, for a rehearsal in
+# QEMU, the GPU's counters and the video engine are left out, which it says.
+
+set -u
+password=${1:?usage: trial.sh PASSWORD}
+renderer=${RACH2_TRIAL_RENDERER:-HD Graphics}
+here=$(cd "$(dirname "$0")" && pwd)
+out=/root/trial
+last=/var/lib/rach2-greeter/.cache/rach2-greeter/last
+mkdir -p "$out"
+step=start
+
+# fail TEXT: say which step failed and why, with a picture, and end.
+fail()
+{
+    echo "trial: $step: fail: $*"
+    inside "grim /tmp/trial-fail.png" > /dev/null 2>&1 && cp /tmp/trial-fail.png "$out/"
+    exit 1
+}
+
+pass()
+{
+    echo "trial: $step: pass${1:+: $1}"
+}
+
+# inside COMMAND: run a line in the desktop session of test.
+inside()
+{
+    systemd-run -q --user --machine=test@ --wait --pipe --collect -- \
+        /run/current-system/sw/bin/bash -lc "export WAYLAND_DISPLAY=wayland-0; $1" < /dev/null
+}
+
+# front: the account of the session in front of the seat.
+front()
+{
+    loginctl show-session "$(loginctl show-seat seat0 -P ActiveSession)" -P Name
+}
+
+# requests ENGINE: how many requests the GPU's engine has retired.
+requests()
+{
+    awk -v engine="$1" '$1 == engine { on = 1 }
+        on && /Requests submitted:/ { print $NF; exit }' /sys/kernel/debug/dri/*/i915_engine_info
+}
+
+# login: type the name and the password at the window. The window starts at
+# the password once it remembers an account, and does not take wtype's Enter
+# there, though it does a keyboard's, so it is first made to forget. One that
+# has just come up can miss the first keys, so after ten seconds another is
+# asked.
+login()
+{
+    for _ in 1 2 3 4 5; do
+        until [ "$(front)" = greeter ]; do sleep 1; done
+        if [ -s "$last" ]; then
+            unlink "$last"
+            systemctl restart desktop-greeter
+            sleep 1
+            until [ "$(front)" = greeter ]; do sleep 1; done
+        fi
+        sleep 3
+        systemd-run -q --uid=greeter --wait --pipe --collect \
+            -E XDG_RUNTIME_DIR="/run/user/$(id -u greeter)" -E WAYLAND_DISPLAY=wayland-0 -- \
+            /run/current-system/sw/bin/wtype -d 30 test -k Return "$password" -k Return < /dev/null
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            sleep 1
+            [ "$(front)" != test ] || break 2
+        done
+        systemctl restart desktop-greeter
+    done
+    [ "$(front)" = test ] || fail "the window did not log test in"
+    until pgrep -u test xfce4-panel > /dev/null && pgrep -u test -f xfce4-power-manager > /dev/null; do
+        systemctl is-active -q desktop-session@test || fail "the session ended"
+        sleep 1
+    done
+}
+
+# healthy: no unit of the system or of test has failed.
+healthy()
+{
+    failed=$(systemctl --failed --plain --no-legend
+        systemctl --user --machine=test@ --failed --plain --no-legend)
+    [ -z "$failed" ] || fail "failed units: $failed"
+}
+
+step=quiet
+for light in /sys/class/backlight/*/brightness; do
+    [ ! -e "$light" ] || echo 1 > "$light"
+done
+# SOUND_MIXER_WRITE_VOLUME, 1 of 100 on both sides.
+guest-python -c 'import fcntl, os, struct
+fcntl.ioctl(os.open("/dev/mixer", os.O_RDWR), 0xC0044D00, struct.pack("i", 0x0101))' ||
+    fail "the volume was not set"
+pass
+
+step=system
+state=$(systemctl is-system-running --wait)
+[ "$state" = running ] || fail "$state: $(systemctl --failed --plain --no-legend)"
+pass "$(readlink /run/current-system)"
+
+step=login
+login
+healthy
+inside "grim /tmp/trial-desktop.png" && cp /tmp/trial-desktop.png "$out/"
+pass
+
+step=opengl
+inside "eglinfo -B -p wayland" > "$out/eglinfo" 2>&1
+found=$(sed -n 's/^OpenGL.*renderer.*: //p' "$out/eglinfo" | sort -u | head -n 1)
+grep -q "$renderer" <<< "$found" || fail "the renderer is '$found'"
+pass "$found"
+
+if [ "$renderer" = llvmpipe ]; then
+    echo "trial: gpu, vulkan and video: left out: no GPU of Intel's"
+else
+    step=gpu
+    before=$(requests rcs0)
+    inside "timeout 10 es2gears_wayland" > "$out/es2gears" 2>&1
+    after=$(requests rcs0)
+    [ "$((after - before))" -gt 300 ] || fail "$((after - before)) requests in 10 s of drawing"
+    pass "$((after - before)) requests retired in 10 s; $(grep -o '[0-9.]* FPS' "$out/es2gears" | tail -n 1)"
+
+    step=vulkan
+    inside "vulkaninfo --summary" > "$out/vulkaninfo" 2>&1
+    grep -q "deviceName.*Intel" "$out/vulkaninfo" || fail "no Vulkan device of Intel's"
+    pass "$(sed -n 's/.*deviceName *= //p' "$out/vulkaninfo" | head -n 1)"
+
+    step=video
+    inside "vainfo --display wayland" > "$out/vainfo" 2>&1
+    grep -q "VAProfileH264Main.*VAEntrypointEncSlice" "$out/vainfo" || fail "no H.264 encoder"
+    grep -q "VAProfileH264Main.*VAEntrypointVLD" "$out/vainfo" || fail "no H.264 decoder"
+    pass
+fi
+
+step=play
+guest-python -c 'import math, struct, wave
+t = wave.open("/tmp/trial-tone.wav", "wb")
+t.setparams((2, 2, 48000, 0, "NONE", None))
+t.writeframes(b"".join(struct.pack("<hh", *[int(6000 * math.sin(i * math.pi * 880 / 48000))] * 2)
+                       for i in range(48000 * 5)))'
+inside "until wpctl inspect @DEFAULT_AUDIO_SINK@ | grep -q rach2-output; do sleep 1; done
+    pw-play /tmp/trial-tone.wav" || fail "pw-play: status $?"
+cat /proc/audio > "$out/audio-play"
+# The driver fills a period of 1120 frames at a time, 214 of them for the tone.
+queue=$(grep '^queue' "$out/audio-play")
+read -r periods underruns missed <<< "$(awk '/^queue/ {
+    for (i = 2; i < NF; i += 2) count[$i] = $(i + 1)
+    print count["periods"], count["underruns"], count["missed"] }' "$out/audio-play")"
+[ "$periods" -ge 210 ] && [ "$underruns" = 0 ] && [ "$missed" = 0 ] || fail "$queue"
+pass "$periods periods, none short and none missed"
+
+step=record
+inside "pw-record -n 144000 /tmp/trial-record.wav"
+cat /proc/audio > "$out/audio-record"
+guest-python -c 'import struct, sys, wave
+t = wave.open("/tmp/trial-record.wav")
+n = t.getnframes()
+v = struct.unpack("<%dh" % (n * t.getnchannels()), t.readframes(n))
+print("%d frames, from %d to %d" % (n, min(v), max(v)))
+sys.exit(n < 144000)' > "$out/record" || fail "$(cat "$out/record")"
+pass "$(cat "$out/record"); $(grep '^capture' "$out/audio-record")"
+
+step=portals
+for what in documents dark; do
+    inside "guest-python $here/guest.py $what" || fail "$what"
+done
+pass
+
+step=again
+inside "guest-python $here/guest.py keep 'from the first login'" || fail "the keyring took no secret"
+inside "xfce4-session-logout --logout"
+until [ "$(front)" = greeter ] && ! pgrep -u test xfce4-panel > /dev/null; do sleep 1; done
+login
+[ "$(inside "guest-python $here/guest.py kept")" = "from the first login" ] ||
+    fail "the keyring lost the secret"
+healthy
+inside "grim /tmp/trial-again.png" && cp /tmp/trial-again.png "$out/"
+pass
+echo "trial: passed"

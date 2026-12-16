@@ -170,6 +170,7 @@ def case_session(m):
     m.start()
     want("the system", m.root("systemctl is-system-running"), "running")
     m.run("login")
+    m.guest("dark")
     m.guest("keep", "from the first login")
     want("the secret", m.guest("kept"), "from the first login")
     m.settled()
