@@ -43,12 +43,20 @@ struct drive_ask {
     uint64_t sent_ns; /* when the last message of them went */
 };
 
-/** Nanoseconds since 1970 of a Windows file time, 0 for none. */
+/**
+ * Nanoseconds since 1970 of a Windows file time, or 0 for none and for one
+ * that nanoseconds since 1970 cannot hold, before 1678 or after 2262.
+ */
 int64_t files_time(uint64_t filetime)
 {
-    if (!filetime || filetime > INT64_MAX / 100)
+    int64_t since;
+
+    if (!filetime || filetime > (uint64_t)INT64_MAX)
         return 0;
-    return ((int64_t)filetime - EPOCH_100NS) * 100;
+    since = (int64_t)filetime - EPOCH_100NS;
+    if (since > INT64_MAX / 100 || since < INT64_MIN / 100)
+        return 0;
+    return since * 100;
 }
 
 /** The Windows file time of nanoseconds since 1970. */
