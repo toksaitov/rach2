@@ -22,15 +22,16 @@
  * Map a memory frame's buffer, reusing the mapping of a buffer seen before.
  * A session draws into the same few buffers, so each is mapped once.
  */
-static void *map_memfd(struct conn *c, int fd, size_t need)
+static void *map_memfd(struct conn *c, int fd, size_t need, int nv12)
 {
     struct stat st;
     void *p;
-    int i, slot;
+    int i, slot, first = nv12 ? 2 : 0, end = nv12 ? 3 : 2;
 
-    if (fstat(fd, &st) < 0 || (size_t)st.st_size < need)
+    if (fstat(fd, &st) < 0 || st.st_size < 0 || (uint64_t)st.st_size > SIZE_MAX ||
+        (size_t)st.st_size < need)
         return NULL;
-    for (i = 0; i < 2; i++)
+    for (i = first; i < end; i++)
         if (c->maps[i] && c->map_ids[i] == (uint64_t)st.st_ino &&
             c->map_sizes[i] == (size_t)st.st_size)
             return c->maps[i];
@@ -38,7 +39,11 @@ static void *map_memfd(struct conn *c, int fd, size_t need)
     if (p == MAP_FAILED)
         return NULL;
     /* The session draws into two buffers at most; the older mapping goes. */
-    if (!c->maps[0]) {
+    if (nv12) {
+        slot = 2;
+        if (c->maps[slot])
+            munmap(c->maps[slot], c->map_sizes[slot]);
+    } else if (!c->maps[0]) {
         slot = 0;
     } else if (!c->maps[1]) {
         slot = 1;
@@ -60,7 +65,7 @@ void frame_unmap_all(struct conn *c)
 {
     int i;
 
-    for (i = 0; i < 2; i++) {
+    for (i = 0; i < 3; i++) {
         if (c->maps[i])
             munmap(c->maps[i], c->map_sizes[i]);
         c->maps[i] = NULL;
@@ -151,10 +156,12 @@ int frame_map(struct conn *c, struct rdp_msg *m, struct conn_frame *fr)
     if (f->kind == RDP_FRAME_MEMORY) {
         uint8_t *base;
 
-        if (nfds < 1 || q->stride < q->width * 4 || q->mem_size < (uint64_t)q->stride * q->height)
+        if (nfds < 1 || nfds > 2 || q->stride < q->width * 4 ||
+            q->mem_size < (uint64_t)q->stride * q->height ||
+            q->mem_size > SIZE_MAX || q->mem_offset > SIZE_MAX - q->mem_size)
             goto fail;
         errno = 0;
-        base = map_memfd(c, m->fds[0], q->mem_offset + q->mem_size);
+        base = map_memfd(c, m->fds[0], q->mem_offset + q->mem_size, 0);
         if (!base) {
             err = errno ? -errno : -EINVAL;
             goto fail;
@@ -163,6 +170,18 @@ int frame_map(struct conn *c, struct rdp_msg *m, struct conn_frame *fr)
         close(m->fds[0]);
         m->fds[0] = -1;
         used = 1;
+        if (nfds == 2) {
+            size_t width = (q->width + 15) & ~15u, height = (q->height + 15) & ~15u;
+
+            if ((q->width | q->height) & 1)
+                goto fail;
+            f->nv12 = map_memfd(c, m->fds[1], width * height * 3 / 2, 1);
+            if (!f->nv12)
+                goto fail;
+            close(m->fds[1]);
+            m->fds[1] = -1;
+            used = 2;
+        }
     } else if (f->kind == RDP_FRAME_DMABUF) {
         if (q->nplanes < 1 || q->nplanes > RDP_CAPTURE_MAX_PLANES ||
             nfds < q->nplanes + (q->has_fence ? 1 : 0))
@@ -202,15 +221,15 @@ fail:
     return err;
 }
 
-/** Give a frame back to the session, sent or dropped, and close what it held. */
-void frame_release(struct conn *c, struct conn_frame *fr, int sent)
+/** Give a frame back, close its descriptors and return the send result. */
+int frame_release(struct conn *c, struct conn_frame *fr, int sent)
 {
     struct rdp_frame *f = &fr->f;
     struct rdp_msg_release r = {.seq = f->seq, .sent = (uint32_t)(sent != 0)};
     int i;
 
     if (!fr->lent)
-        return;
+        return 0;
     if (fr->map) {
         struct dma_buf_sync sync = {.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ};
 
@@ -227,6 +246,7 @@ void frame_release(struct conn *c, struct conn_frame *fr, int sent)
     f->nplanes = 0;
     f->fence_fd = -1;
     f->data = NULL;
+    f->nv12 = NULL;
     fr->lent = 0;
-    conn_send_session(c, RDP_MSG_RELEASE, &r, sizeof(r));
+    return conn_send_session(c, RDP_MSG_RELEASE, &r, sizeof(r));
 }

@@ -810,6 +810,8 @@ static DWORD loop_timeout(struct conn *c, uint64_t blocked_since)
         wait = l;
     if (blocked_since && wait > 10000000ULL)
         wait = 10000000ULL;
+    if (c->frame.lent && c->next_frame_ns > now && c->next_frame_ns - now < wait)
+        wait = c->next_frame_ns - now;
     if (c->activated && !c->requested && !c->frame.lent && !c->suppressed) {
         uint64_t g = video_wait_ns(c);
 
@@ -830,6 +832,25 @@ static DWORD loop_timeout(struct conn *c, uint64_t blocked_since)
 }
 
 /**
+ * The VA encoder no longer needs the RGB or NV12 shared memory. Give it
+ * back so the session can capture and convert one picture during encoding.
+ */
+void conn_prefetch_frame(void *opaque)
+{
+    struct conn *c = opaque;
+    struct rdp_msg_request q = {.prepare = 1};
+
+    if (!c->frame.lent || c->requested || c->want_full)
+        return;
+    if (frame_release(c, &c->frame, 1) < 0) {
+        c->bye = RDP_BYE_ERROR;
+        return;
+    }
+    if (conn_send_session(c, RDP_MSG_REQUEST, &q, sizeof(q)) == 0)
+        c->requested = 1;
+}
+
+/**
  * Send the lent frame if the client can take it, else give it back unsent,
  * and ask the session for the next one when the client can take that. A
  * frame the encoder skipped is given back too, and its damage is asked for
@@ -846,13 +867,23 @@ static void pump_frames(struct conn *c)
     int can = c->activated && !c->suppressed && video_can_send(c);
 
     if (c->frame.lent) {
-        int r = can ? video_send(c, &c->frame.f, c->frame.pass) : -EAGAIN;
+        struct rdp_frame frame = c->frame.f;
+        int r;
+
+        if (c->activated && !c->suppressed && now < c->next_frame_ns)
+            return;
+        r = can ? video_send(c, &frame, c->frame.pass) : -EAGAIN;
 
         if (r == -EAGAIN)
             c->graphics.frames_dropped++;
         else if (r < 0)
             c->bye = RDP_BYE_ERROR;
-        frame_release(c, &c->frame, r >= 0);
+        if (c->frame.lent)
+            frame_release(c, &c->frame, r >= 0);
+        else if (r < 0) {
+            c->graphics.keyframe = 1;
+            c->want_full = 1;
+        }
         if (can)
             c->next_frame_ns = now + 1000000000ULL / c->graphics.fps;
         can = can && video_can_send(c);

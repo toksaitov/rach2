@@ -198,9 +198,10 @@ struct rdp_msg_sync {
     uint32_t locks;
 };
 
-/** A request for a frame, as rdp_capture_ops.request(). */
+/** A frame request. A prepared memory frame carries a second fd for NV12. */
 struct rdp_msg_request {
     uint32_t full;
+    uint32_t prepare; /* supply a padded NV12 view alongside RGB when possible */
 };
 
 /** A frame given back, as rdp_capture_ops.release(). */

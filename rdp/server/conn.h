@@ -264,9 +264,9 @@ struct conn {
     int sharpen_asked;       /* a request for the picture again is out */
     struct conn_frame frame; /* the frame being sent, when lent */
     uint64_t next_frame_ns;  /* the earliest the next may go at the frame ceiling */
-    void *maps[2];           /* the session's buffers, mapped once */
-    size_t map_sizes[2];
-    uint64_t map_ids[2]; /* each buffer's inode */
+    void *maps[3];           /* two RGB buffers and the session's NV12 view */
+    size_t map_sizes[3];
+    uint64_t map_ids[3]; /* each buffer's inode */
 
     /* The pointer. */
     uint64_t cursor_serial;
@@ -292,7 +292,8 @@ void conn_log(struct conn *c, const char *fmt, ...) __attribute__((format(printf
 
 /* graphics/frame.c */
 int frame_map(struct conn *c, struct rdp_msg *m, struct conn_frame *frame);
-void frame_release(struct conn *c, struct conn_frame *frame, int sent);
+int frame_release(struct conn *c, struct conn_frame *frame, int sent);
+void conn_prefetch_frame(void *opaque);
 void frame_unmap_all(struct conn *c);
 
 /* graphics/gfx.c: the video, which FreeRDP calls graphics */

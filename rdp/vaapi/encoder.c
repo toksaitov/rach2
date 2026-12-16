@@ -72,6 +72,7 @@ struct h264 {
     int passes[2];  /* each view's refinements since it last changed */
     unsigned coded; /* the view coded last */
     uint64_t cpu_seq; /* sequence of the picture now in the CPU views */
+    int cpu_borrowed; /* the last conversion was supplied by the session */
     struct rdp_damage cpu_damage; /* pixels updated in the CPU views */
     struct upload_surface upload[UPLOAD_SURFACES];
     unsigned uploads, next_upload;
@@ -351,12 +352,13 @@ static int convert_cpu(struct h264 *h, const struct rdp_frame *src)
     const struct rdp_nv12 *aux = h->views == 2 ? &images[1] : NULL;
     struct rdp_damage damage = {0};
     unsigned i;
+    int borrowed = src->nv12 && h->path == UPLOAD && h->views == 1;
 
-    if (!h->cpu_seq || src->seq != h->cpu_seq + 1 || h->pts == 0)
+    if (!h->cpu_seq || src->seq != h->cpu_seq + 1 || h->pts == 0 || (!borrowed && h->cpu_borrowed))
         rdp_damage_full(&damage);
     else
         rdp_nv12_damage(&damage, src, h->width, h->height);
-    for (i = 0; i < h->views; i++) {
+    for (i = 0; !borrowed && i < h->views; i++) {
         AVFrame *f = h->cpu[i];
         int rc = av_frame_make_writable(f);
 
@@ -364,7 +366,9 @@ static int convert_cpu(struct h264 *h, const struct rdp_frame *src)
             return encode_error(rc);
         images[i] = (struct rdp_nv12){f->data[0], f->data[1], f->linesize[0], f->linesize[1]};
     }
-    if (damage.full) {
+    if (borrowed) {
+        h->time.converted = 0;
+    } else if (damage.full) {
         rdp_pack_nv12(src, h->config.codec, h->width, h->height, &images[0], aux);
         h->time.converted = (uint64_t)h->width * h->height;
     } else {
@@ -376,6 +380,7 @@ static int convert_cpu(struct h264 *h, const struct rdp_frame *src)
     for (i = 0; i < h->uploads; i++)
         rdp_damage_merge(&h->upload[i].pending, &damage);
     h->cpu_seq = src->seq;
+    h->cpu_borrowed = borrowed;
     h->cpu_damage = damage;
     return 0;
 }
@@ -387,9 +392,8 @@ static int coarser(int a, int b)
 }
 
 /** Compare or save only the changed part of the single AVC420 view. */
-static int view420_damage(const struct h264 *h, int keep)
+static int view420_damage(const struct h264 *h, const AVFrame *f, int keep)
 {
-    const AVFrame *f = h->cpu[0];
     const struct rdp_damage *d = &h->cpu_damage;
     unsigned i, plane;
 
@@ -418,14 +422,13 @@ static int view420_damage(const struct h264 *h, int keep)
  * Compare view i's CPU picture with the one last coded for it, or copy it
  * there when `keep`. Returns 1 when the two are the same.
  */
-static int view_rows(struct h264 *h, unsigned i, int keep)
+static int view_rows(struct h264 *h, unsigned i, const AVFrame *f, int keep)
 {
-    const AVFrame *f = h->cpu[i];
     uint8_t *last = h->last[i];
     unsigned y, rows = h->height * 3 / 2;
 
     if (h->views == 1 && !h->cpu_damage.full)
-        return view420_damage(h, keep);
+        return view420_damage(h, f, keep);
     for (y = 0; y < rows; y++, last += h->width) {
         const uint8_t *row = y < h->height ? f->data[0] + (size_t)y * f->linesize[0]
                                            : f->data[1] + (size_t)(y - h->height) * f->linesize[1];
@@ -580,7 +583,7 @@ static int upload420(struct h264 *h, AVFrame *gpu, const AVFrame *cpu, VASurface
 }
 
 /** Prepare input pictures and convert to NV12 along the selected path. */
-static int convert(struct h264 *h, const struct rdp_frame *src)
+static int convert(struct h264 *h, const struct rdp_frame *src, const AVFrame *main)
 {
     VASurfaceID surfaces[2];
     unsigned i;
@@ -600,8 +603,10 @@ static int convert(struct h264 *h, const struct rdp_frame *src)
             return encode_error(rc);
         surfaces[i] = (VASurfaceID)(uintptr_t)f->data[3];
         if (h->path == UPLOAD) {
+            const AVFrame *cpu = i ? h->cpu[i] : main;
+
             if (h->views == 1 && !h->no_direct_upload) {
-                rc = upload420(h, f, h->cpu[i], surfaces[i]);
+                rc = upload420(h, f, cpu, surfaces[i]);
                 if (!rc)
                     continue;
                 if (rc == -ENOMEM)
@@ -609,7 +614,7 @@ static int convert(struct h264 *h, const struct rdp_frame *src)
                 h->no_direct_upload = 1;
                 h->uploads = 0;
             }
-            rc = av_hwframe_transfer_data(f, h->cpu[i], 0);
+            rc = av_hwframe_transfer_data(f, cpu, 0);
             if (rc < 0)
                 return encode_error(rc);
             h->time.copied += (uint64_t)h->width * h->height * 3 / 2;
@@ -693,6 +698,8 @@ static int encoder_encode(struct rdp_encoder *enc, const struct rdp_frame *src, 
     const struct rdp_encoder_config *c = &h->config;
     unsigned i, code = 0;
     int key, refine, rc, small = (int)rdp_small_bytes(c->bitrate, c->fps);
+    AVFrame borrowed = {0};
+    const AVFrame *main = h->cpu[0];
 
     memset(out, 0, sizeof(*out));
     h->time = (struct rdp_encode_time){0};
@@ -705,18 +712,32 @@ static int encoder_encode(struct rdp_encoder *enc, const struct rdp_frame *src, 
         av_packet_unref(h->packet[i]);
     if (h->reset && (rc = open_codec(h)) < 0)
         goto fail;
+    if (h->path == UPLOAD && h->views == 1 && src->nv12) {
+        borrowed.format = AV_PIX_FMT_NV12;
+        borrowed.width = h->width;
+        borrowed.height = h->height;
+        borrowed.linesize[0] = borrowed.linesize[1] = h->width;
+        borrowed.data[0] = (uint8_t *)src->nv12;
+        borrowed.data[1] = borrowed.data[0] + (size_t)h->width * h->height;
+        main = &borrowed;
+    }
     key = h->pts == 0 || (flags & RDP_ENCODE_KEYFRAME);
     rc = wait_fence(src->fence_fd);
-    if (rc < 0 || (rc = convert(h, src)) < 0)
+    if (rc < 0 || (rc = convert(h, src, main)) < 0)
         goto fail;
     h->time.converted_ns = now_ns();
     for (i = 0; i < h->views; i++)
-        if (key || !h->last[i] || !view_rows(h, i, 0))
+        if (key || !h->last[i] || !view_rows(h, i, i ? h->cpu[i] : main, 0))
             code |= 1u << i;
     /* Without the last pictures, the caller says what is unchanged. */
     refine = !key && (flags & RDP_ENCODE_REFINE) && (!code || !h->last[0]);
     if (!code)
         code = 1u << unchanged_view(h, refine);
+    for (i = 0; i < h->views; i++)
+        if ((code & (1u << i)) && h->last[i])
+            view_rows(h, i, i ? h->cpu[i] : main, 1);
+    if (enc->input_done)
+        enc->input_done(enc->input_arg);
     /* libx264 takes a new rate, buffer and cap with the next picture. It
      * counts pictures at the views' rate, so one view alone is given the
      * rate of both. Within a buffer of one picture it keeps the top rows of
@@ -738,8 +759,6 @@ static int encoder_encode(struct rdp_encoder *enc, const struct rdp_frame *src, 
         rc = encode_view(h, i, i == 0 && key, &h->qp[i]);
         if (rc < 0)
             goto fail;
-        if (h->last[i])
-            view_rows(h, i, 1);
         /* A refinement under rdp_small_bytes() found little left to code;
          * for the encoder that does not say the quantizer, the size alone
          * counts. */

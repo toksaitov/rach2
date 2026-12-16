@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/mman.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/timerfd.h>
@@ -28,6 +29,10 @@
 #include "memdesk.h"
 #include "proto.h"
 #include "start.h"
+
+#ifdef RDP_HAVE_ENCODERS
+#include "convert.h"
+#endif
 
 #define LISTEN_FD     3
 /* The desktop's size before a client gives its own. */
@@ -58,6 +63,14 @@ struct session {
     struct rdp_frame lent;
     int lent_stale;    /* the source of that frame is closed */
     int asked;         /* the connection waits for a frame */
+    int prepare;       /* the connection asks for an AVC420 view */
+#ifdef RDP_HAVE_ENCODERS
+    int nv12_fd;       /* of the reusable NV12 view, or -1 */
+    uint8_t *nv12;
+    size_t nv12_size;
+    uint64_t nv12_seq; /* frame sequence converted into the view, or 0 */
+    unsigned nv12_width, nv12_height;
+#endif
     int dark;          /* the output went off, and no picture came since */
     uint64_t cursor_sent; /* the serial of the pointer image it has, or 0 */
     int audio_timer;
@@ -262,6 +275,60 @@ static void send_cursor(struct session *s)
     conn_send(s, RDP_MSG_CURSOR, &out, len, NULL, 0);
 }
 
+#ifdef RDP_HAVE_ENCODERS
+/** Free the session's converted picture after the connection gives it back. */
+static void free_nv12(struct session *s)
+{
+    if (s->nv12)
+        munmap(s->nv12, s->nv12_size);
+    if (s->nv12_fd >= 0)
+        close(s->nv12_fd);
+    s->nv12 = NULL;
+    s->nv12_fd = -1;
+    s->nv12_seq = 0;
+}
+
+/** Convert a picture before the connection needs it, or let it use RGB. */
+static int prepare_nv12(struct session *s, const struct rdp_frame *f)
+{
+    unsigned width = (f->width + 15) & ~15u, height = (f->height + 15) & ~15u;
+    size_t ysize = (size_t)width * height, size = ysize * 3 / 2;
+    struct rdp_damage damage = {0};
+    struct rdp_nv12 view;
+    int i;
+
+    if ((f->width | f->height) & 1)
+        return -1;
+    if (!s->nv12 || s->nv12_width != width || s->nv12_height != height) {
+        void *map;
+
+        free_nv12(s);
+        s->nv12_fd = memfd_create("rdp-nv12", MFD_CLOEXEC);
+        if (s->nv12_fd < 0 || ftruncate(s->nv12_fd, (off_t)size) < 0 ||
+            (map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, s->nv12_fd, 0)) == MAP_FAILED) {
+            free_nv12(s);
+            return -1;
+        }
+        s->nv12 = map;
+        s->nv12_size = size;
+        s->nv12_width = width;
+        s->nv12_height = height;
+    }
+    view = (struct rdp_nv12){s->nv12, s->nv12 + ysize, width, width};
+    if (!s->nv12_seq || f->seq != s->nv12_seq + 1)
+        rdp_damage_full(&damage);
+    else
+        rdp_nv12_damage(&damage, f, width, height);
+    if (damage.full)
+        rdp_pack_nv12(f, RDP_CODEC_AVC420, width, height, &view, NULL);
+    else
+        for (i = 0; i < damage.n; i++)
+            rdp_pack_nv12_rect(f, RDP_CODEC_AVC420, width, &view, NULL, &damage.rect[i]);
+    s->nv12_seq = f->seq;
+    return s->nv12_fd;
+}
+#endif
+
 /** Lend the ready frame to the connection. */
 static void send_frame(struct session *s)
 {
@@ -301,6 +368,14 @@ static void send_frame(struct session *s)
         m.mem_offset = f->mem_offset;
         m.mem_size = (uint64_t)f->stride * f->height;
         fds[nfds++] = f->memfd;
+#ifdef RDP_HAVE_ENCODERS
+        if (s->prepare && s->desktop) {
+            int fd = prepare_nv12(s, f);
+
+            if (fd >= 0)
+                fds[nfds++] = fd;
+        }
+#endif
     }
     m.ndamage = (uint32_t)f->ndamage;
     for (i = 0; i < f->ndamage; i++) {
@@ -499,9 +574,12 @@ static int conn_message(struct session *s, const struct rdp_msg *m)
         }
         break;
     case RDP_MSG_REQUEST:
-        if (rdp_msg_fits(m, sizeof(struct rdp_msg_request))) {
+        if (rdp_msg_fits(m, sizeof(uint32_t))) {
+            const struct rdp_msg_request *r = b;
+
             s->asked = 1;
-            s->cap->ops->request(s->cap, (int)((const struct rdp_msg_request *)b)->full);
+            s->prepare = rdp_msg_fits(m, sizeof(*r)) && r->prepare;
+            s->cap->ops->request(s->cap, (int)r->full);
         }
         break;
     case RDP_MSG_RELEASE:
@@ -807,6 +885,9 @@ int main(int argc, char **argv)
         return 2;
     }
     memset(&s, 0, sizeof(s));
+#ifdef RDP_HAVE_ENCODERS
+    s.nv12_fd = -1;
+#endif
     s.conn = -1;
     rdp_files_init(&s.files);
     s.audio_timer = -1;
@@ -841,6 +922,9 @@ int main(int argc, char **argv)
     reason = serve(&s, sfd);
     fprintf(stderr, "rdp-session: the desktop of %s ends\n", pw ? pw->pw_name : "?");
     drop_conn(&s, reason);
+#ifdef RDP_HAVE_ENCODERS
+    free_nv12(&s);
+#endif
     rdp_files_stop(&s.files);
     if (s.desktop) {
         s.desktop->ops->close(s.desktop);
