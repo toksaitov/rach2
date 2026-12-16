@@ -55,13 +55,13 @@ Card #6346 made this list at `a82fc0d78` on `milestone/92-apps` and brought it u
 * #6108, `docker-results.md`: the eight differences of its list, from `ip netns` to `ss`, and STP, VLANs, `brctl`'s ioctls and the missing `RTM_DELLINK` notice.
 * #6372: `docker pull`, `docker build` and pip ask for no space first, and `nix profile` and `nixos-rebuild` only through `rach2-profile`. Docker and pip name no size before they download, the final plan asks nothing of them, and rach2-containers(8) says what room to keep.
 * #6235: FUSE's POLL and IOCTL never reach the daemon.
+* #6379: FUSE's splice to and from `/dev/fuse` copies each message through the kernel's buffer, where Linux moves a reply's pages from the pipe. It works and costs only time (`rach2/sys/fs/fuse/device.c`).
 * #6205: no overlay over a virtiofs share, and a writable shared mapping on FUSE waits for writeback.
 * #6196, #6238: the proof of two accounts' guests on one store, `accounts.sh`, is no case of the suite: root runs it by hand on x86-64, and its accounts are bare user ids with no login. The collector's wait for the last guest is shown from one account.
 * #6102: `snd_sml`, the end of the last small segment, starts at 0 where Linux starts it at the connection's first sequence number, so a small write may wait for one acknowledgement when the data in flight crosses number 0.
 * #6211: FUSE over io_uring, writeback and passthrough hold nothing by the owner's decision, and the card's comparison with Linux and libfuse inventory did not run.
 * #6131: the proof of libfuse 2 and 3, fusermount3 and sshfs ran from a scratch root that is not in the tree.
 * #6292: an old AppImage that loads the system's `libfuse.so.2` does not mount, since nixpkgs dropped FUSE 2.
-* #6103: udev's access lists work on ext2 nodes alone.
 * #6172: sound is OSS, so `/sys/class/sound` has no ALSA `controlC0`.
 * #6325: the kernel does not read the options of an IPv4 reply.
 * #6213: the remote desktop over UDP stays off until a Microsoft client has tried it, and two users at once holds nothing.
@@ -84,6 +84,7 @@ Card #6346 made this list at `a82fc0d78` on `milestone/92-apps` and brought it u
 ## Settled
 
 * #6098: `/proc/PID/environ` and `cmdline` are read whole, 6a101f0e6.
+* #6103: udev's and logind's access lists work on devfs's device nodes too, which keep an access ACL until their removal, 86c8aff53.
 * #6190, #6193: activation leaves `/dev` to the kernel, 3e58c3c47.
 * #6294: a bind's making, move and unmount log nothing, 28bb37f6e.
 * #6297: Thunar's Home and Recent icons draw in colour, 389767441.
