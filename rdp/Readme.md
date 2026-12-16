@@ -91,7 +91,7 @@ Keys, the pointer and the client's other input are read before frames on every t
 ### Channels
 
 * Clipboard ([MS-RDPECLIP]): text in both directions as `CF_UNICODETEXT`. The server offers local text to the client and sends it on request. The private Wayland desktop claims the selection when the client offers text and supplies it when a program pastes.
-* Sound ([MS-RDPEA]): PCM at 48 kHz, two channels, 16 bits, to a client that plays it.
+* Sound ([MS-RDPEA]): PCM at 48 kHz, two channels, 16 bits, to a client that plays it. The private desktop skips silent packets.
 * Microphone ([MS-RDPEAI]): opened only for a user with the `microphone` permission, as PCM at 48 kHz, one channel, 16 bits.
 * Display control ([MS-RDPEDISP]): the client's primary monitor's size becomes the desktop's, its width rounded down to even; a side outside 200 to 8192 pixels leaves the size as it was.
 * Keyboard: the client's layout chooses the session's table, US English, Russian (0x0419) or Kyrgyz (0x0440), and characters an input method types arrive as Unicode.

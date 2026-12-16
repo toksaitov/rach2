@@ -194,6 +194,7 @@ static void update_audio(struct session *s)
 /** Bridge asynchronous Wayland events and complete PCM samples. */
 static int desktop_io(struct session *s)
 {
+    static const unsigned char silence[sizeof(s->pcm)];
     struct rdp_desktop *d = s->desktop;
     int events = d->ops->dispatch(d);
 
@@ -207,7 +208,7 @@ static int desktop_io(struct session *s)
         if (n > 0) {
             s->pcm_len += (size_t)n;
             if (s->pcm_len == sizeof(s->pcm)) {
-                if (s->conn_audio)
+                if (s->conn_audio && memcmp(s->pcm, silence, sizeof(s->pcm)) != 0)
                     conn_send(s, RDP_MSG_AUDIO, s->pcm, sizeof(s->pcm), NULL, 0);
                 s->pcm_len = 0;
             }
