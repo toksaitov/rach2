@@ -31,8 +31,10 @@
 # names, so that two machines run side by side with two of them: `serial`, a
 # socket with the console's login, `serial.log`, its record, `qmp`,
 # `sound.wav`, what the sound card played, and `port`, SSH's port.
-# RACH2_DESKTOP_KERNEL names another kernel than the tree's, and
-# RACH2_DESKTOP_DEVICES more options for QEMU.
+# RACH2_DESKTOP_KERNEL names another kernel than the tree's,
+# RACH2_DESKTOP_DEVICES more options for QEMU, and RACH2_DESKTOP_SOUND another
+# of its sound backends: the one that writes the file has no microphone, and
+# `none` has a silent one.
 #
 # It needs qemu-system-x86_64, ssh and python3, and takes /dev/kvm when it is
 # there. The exit status is 0 when the command did its work, 1 when it failed
@@ -98,7 +100,7 @@ start()
         -drive file=disk.qcow2,format=qcow2,if=virtio \
         -device virtio-vga,xres=1366,yres=768 -device qemu-xhci,id=xhci \
         -device usb-kbd,bus=xhci.0 -device usb-tablet,bus=xhci.0 \
-        -audiodev wav,id=sound,path=sound.wav -device intel-hda \
+        -audiodev "${RACH2_DESKTOP_SOUND:-wav,path=sound.wav},id=sound" -device intel-hda \
         -device hda-duplex,audiodev=sound -device virtio-rng-pci \
         -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$(cat port)-:22" \
         -qmp unix:qmp,server=on,wait=off \
@@ -120,23 +122,35 @@ start()
 }
 
 # login NAME PASSWORD: the window keeps the last name that logged in, and then
-# its cursor is at the password.
+# its cursor is at the password. A window that has just come up can miss the
+# first keys, so a password that starts no session within ten seconds is
+# typed again in place of what the field holds.
 login()
 {
     last=$(screen ssh 'systemctl is-active -q desktop-greeter || exit 1
         cat ~greeter/.cache/rach2-greeter/last 2> /dev/null || :' < /dev/null) ||
         fail "the login window does not run"
-    if [ "$last" != "$1" ]; then
-        [ -z "$last" ] || screen keys shift+tab ctrl+a
-        screen type "$1"
+    for _ in 1 2 3 4 5; do
+        if [ "$last" != "$1" ]; then
+            screen keys shift+tab ctrl+a
+            screen type "$1"
+            screen keys ret
+        fi
+        screen keys ctrl+a
+        screen type "$2"
         screen keys ret
-    fi
-    screen type "$2"
-    screen keys ret
-    echo "$1" > "$state/account"
-    screen ssh "until pgrep -u '$1' xfce4-panel > /dev/null; do
-        ! systemctl is-failed -q 'desktop-session@$1' || exit 1; sleep 1; done" < /dev/null ||
-        fail "the desktop of $1 did not start"
+        if screen ssh "for i in 0 1 2 3 4 5 6 7 8 9; do
+                systemctl show -P ActiveState 'desktop-session@$1' | grep -q '^act' && exit; sleep 1
+            done; exit 1" < /dev/null; then
+            echo "$1" > "$state/account"
+            screen ssh "until pgrep -u '$1' -x xfce4-panel > /dev/null ||
+                pgrep -u '$1' -f '[b]in/xfce4-panel' > /dev/null; do
+                systemctl is-active -q 'desktop-session@$1' || exit 1; sleep 1; done" < /dev/null ||
+                fail "the desktop of $1 ended before it was drawn"
+            return
+        fi
+    done
+    fail "the login window did not log $1 in"
 }
 
 app()
