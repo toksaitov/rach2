@@ -1,0 +1,17 @@
+# VLC
+
+The module installs VideoLAN's Ubuntu 26.04 amd64 build of VLC 4.0.0 RC1, revision r113292, with its notices and supplied plugins for local playback. It uses the binaries of VideoLAN's own PPA. VideoLAN distributes its Snap with strict confinement, which would require its Snap runtime. [VideoLAN Linux distributions](https://nightlies.videolan.org/)
+
+The Qt interface uses Ubuntu's Qt 6.10.2. The launcher runs its precompiled QML as bytecode, which avoids a crash when the player opens a clip on the Linux reference. It drops the desktop session's ambient capabilities before opening the file chooser. [Qt disk cache](https://doc.qt.io/qt-6.10/qmldiskcache.html)
+
+## Use
+
+Open VLC media player from Multimedia or run `vlc [FILE ...]`. Open File opens a clip. The player draws video in a separate Wayland window using shared memory. The time bar seeks and the Subtitle menu selects a track. The vendor ships Russian and Kyrgyz catalogs. The launcher uses the desktop session's language.
+
+## Results
+
+On the Linux reference, VLC displayed moving video and the embedded subtitle, sought to another part of the clip, and played it again after quitting. The session's PipeWire monitor carried the 440 Hz audio. Russian menus were visible. The partial Kyrgyz catalog translated the Playback, Subtitle and Help labels and fell back to Russian for the window title.
+
+## Tests
+
+Run `sh nix/apps/vlc/prove.sh` from the desktop with FFmpeg, PulseAudio client tools and Python 3 available. The script generates a clip with test video, a 440 Hz tone and an embedded subtitle. It checks the tone in the session's sink monitor during playback. Seek, read the subtitle, quit and open the clip again.
