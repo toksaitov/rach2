@@ -495,6 +495,19 @@ static int inodes(pid_t pid)
     return 0;
 }
 
+/** Kill the child `pid` and reap it, keeping errno; a `pid` below 1 names no
+ * child, and kill would take it for a group or for every process. */
+static void child_end(pid_t pid)
+{
+    int saved = errno;
+
+    if (pid > 0) {
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+    }
+    errno = saved;
+}
+
 /** A process's environment of VARS variables, read whole and in part, and
  * who the process is: its directory its user's, and its files root's, since
  * a process that changed its user ids is not dumpable. */
@@ -523,6 +536,9 @@ static int process_files(const char *self)
     argv[1] = (char *)"wait";
     argv[2] = NULL;
     pid = fork();
+    if (pid < 0) {
+        return fail("environ-whole");
+    }
     if (pid == 0) {
         dup2(up[1], 1);
         close(up[0]);
@@ -531,15 +547,15 @@ static int process_files(const char *self)
         _exit(1);
     }
     close(up[1]);
-    if (pid < 0 || read(up[0], &byte, 1) != 1 || (fd = table_open(pid, "environ")) < 0 ||
+    if (read(up[0], &byte, 1) != 1 || (fd = table_open(pid, "environ")) < 0 ||
         read_at(fd, back, size + 1, 0) != size || memcmp(back, text, size) != 0) {
-        kill(pid, SIGKILL);
+        child_end(pid);
         return fail("environ-whole");
     }
     report_held();
     if (read_at(fd, back, 5000, 200001) != 5000 || memcmp(back, text + 200001, 5000) != 0 ||
         read_at(fd, back, 16, (off_t)size) != 0) {
-        kill(pid, SIGKILL);
+        child_end(pid);
         return fail("environ-at");
     }
     close(fd);
@@ -549,14 +565,13 @@ static int process_files(const char *self)
     if (fd < 0 || table_of(fd) <= 0 || sscanf(table, "%d (%*[^)]) %*c %d", &i, &parent) != 2 ||
         i != pid || parent != getpid() || fstat(fd, &st) != 0 || st.st_uid != 0 ||
         stat(line, &st) != 0 || st.st_uid != 1234 || st.st_gid != 1235) {
-        kill(pid, SIGKILL);
+        child_end(pid);
         return fail("identity");
     }
     close(fd);
     report_held();
     i = inodes(pid);
-    kill(pid, SIGKILL);
-    waitpid(pid, NULL, 0);
+    child_end(pid);
     if (i != 0) {
         return 1;
     }
