@@ -2401,6 +2401,7 @@ uint32_t sysfs_attr_mode(int node, int attr)
 /** No row's mount is debugfs. */
 const struct vfs_type vfs_procfs_type = {.name = "proc"};
 const struct vfs_type vfs_mqueue_type = {.name = "mqueue"};
+const struct vfs_type vfs_devfs_type = {.name = "devfs"};
 const struct file_ops mq_ops = {0};
 const struct vfs_type vfs_debugfs_type = {"debugfs", 0, 0, 0, 1};
 
