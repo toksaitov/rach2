@@ -353,14 +353,15 @@ static int conn_message(struct session *s, const struct rdp_msg *m)
         if (rdp_msg_fits(m, sizeof(struct rdp_msg_resize))) {
             const struct rdp_msg_resize *r = b;
 
+            if (d) {
+                d->ops->resize(d, r->width, r->height);
+                break;
+            }
             if (s->lent_seq) {
                 s->cap->ops->release(s->cap, &s->lent, 0);
                 s->lent_seq = 0;
             }
-            if (d)
-                d->ops->resize(d, r->width, r->height);
-            else
-                memdesk_resize(s->desk, r->width, r->height);
+            memdesk_resize(s->desk, r->width, r->height);
         }
         break;
     case RDP_MSG_CLIP_OFFER:
@@ -500,8 +501,10 @@ static int serve(struct session *s, int sfd)
         if (p[1].revents) {
             int bits = s->cap->ops->dispatch(s->cap);
 
-            if (bits < 0)
+            if (bits < 0) {
+                fprintf(stderr, "rdp-session: capture: %s\n", strerror(-bits));
                 return 1;
+            }
             if (bits & RDP_CAPTURE_CURSOR)
                 send_cursor(s);
             if (bits & RDP_CAPTURE_FRAME)
@@ -571,7 +574,7 @@ int main(int argc, char **argv)
     fprintf(stderr, "rdp-session: the desktop of %s is up\n", pw ? pw->pw_name : "?");
     rc = serve(&s, sfd);
     fprintf(stderr, "rdp-session: the desktop of %s ends\n", pw ? pw->pw_name : "?");
-    drop_conn(&s, RDP_BYE_LOGOUT);
+    drop_conn(&s, rc ? RDP_BYE_ERROR : RDP_BYE_LOGOUT);
     if (s.desktop) {
         s.desktop->ops->close(s.desktop);
     } else {
