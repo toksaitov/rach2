@@ -1940,22 +1940,24 @@ static uint32_t way_look;
  * look, once: one that waits for nothing, which for an image means the
  * oldest of its block, puts its block into `out`, of `*n` blocks, when it
  * may be written with the request `flags` without a flush of the disk
- * before it and nobody holds it; one that waits is kept to read its waits
- * in turn, while `way_stack` has room.
+ * before it and nobody holds it. One that waits, and every image, is kept
+ * to read its waits and the image's newer ones in turn, while `way_stack`
+ * has room: what those wait for may be ready though the image itself still
+ * needs a flush before it.
  */
 static void way_meet(struct bbuf *p, uint32_t flags, uint64_t *out, int *n, int *sp)
 {
+    int waits;
+
     if (!p || p->seen == way_look) {
         return;
     }
     p->seen = way_look;
-    if (first_before(p)) {
-        if (*sp < WAY_STACK) {
-            way_stack[(*sp)++] = p;
-        }
-        return;
+    waits = first_before(p) != 0;
+    if ((waits || p->version) && *sp < WAY_STACK) {
+        way_stack[(*sp)++] = p;
     }
-    if (*n < WAY_LEVEL && p->holder == -1 &&
+    if (!waits && *n < WAY_LEVEL && p->holder == -1 &&
         !(follows(p) && flush_before(p, flags) && flush_due(p->dev, &p, 1))) {
         out[(*n)++] = p->blk;
     }
