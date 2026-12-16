@@ -4,6 +4,8 @@
 # This drives the boot and return. The visit document gives the interactive
 # checks and the parts that need the Lenovo. Logs are kept in the run directory.
 # RACH2_VISIT_BASE can name an earlier run's immutable disk for this payload.
+# RACH2_VISIT_WORKLOADS=1 also runs the pressure, Docker, desktop, toolchain
+# and batch application checks. Use the document for the other workloads.
 
 set -eu
 cd "$(dirname "$0")/../../.."
@@ -42,6 +44,8 @@ export RACH2_DESKTOP_SOUND=none
 trial=/data/trial/visit
 spec=/dev/disk0p5
 guest=$trial/tests/system/lenovo-visit/guest.sh
+load=
+workloads=${RACH2_VISIT_WORKLOADS:-0}
 
 # close: end this run's guest on exit, preserving its serial log.
 # shellcheck disable=SC2329 # called by the exit trap
@@ -62,6 +66,9 @@ with socket.socket(socket.AF_UNIX) as qmp:
     except (ConnectionError, FileNotFoundError):
         pass
 PY
+    fi
+    if [ -n "$load" ]; then
+        wait "$load" || :
     fi
 }
 trap close EXIT
@@ -89,6 +96,32 @@ units()
             exit 1
         }
         systemctl is-active $*"
+}
+
+# pressure: run the load while checking independent SSH connections.
+pressure()
+{
+    status=0
+    ssh "mkdir -p /sys/fs/cgroup &&
+        { mountpoint -q /sys/fs/cgroup || mount -t cgroup2 none /sys/fs/cgroup; } &&
+        sh '$trial/tests/system/lenovo-visit/pressure.sh'" > "$out/pressure.log" 2>&1 &
+    load=$!
+    sample=0
+    while [ "$sample" -lt 20 ]; do
+        if timeout 10 sh "$driver" ssh true; then
+            printf 'visit: pressure: ssh %s passed\n' "$sample"
+        else
+            printf 'visit: pressure: ssh %s failed\n' "$sample"
+            status=1
+        fi
+        sample=$((sample + 1))
+        sleep 10
+    done
+    wait "$load" || status=1
+    load=
+    cat "$out/pressure.log"
+    grep -qx 'press: PASS' "$out/pressure.log" || status=1
+    return "$status"
 }
 
 # restart COMMAND: wait for QEMU's -no-reboot exit, then save this boot's log.
@@ -131,23 +164,50 @@ for row do
         control=rach2-bootctl reboot='systemctl reboot'
     fi
     case $row in
+        pressure)
+            if [ "$workloads" = 1 ]; then pressure || result=1; fi
+            ;;
         console)
             ssh "bash '$guest' console /run/console" > "$out/$row.check" 2>&1 || result=1
-            cat "$out/$row.check"
             ;;
         services)
             units containerd docker tailscaled > "$out/$row.check" 2>&1 || result=1
-            cat "$out/$row.check"
+            if [ "$workloads" = 1 ]; then
+                ssh "bash '$guest' docker /run/docker-check" >> "$out/$row.check" 2>&1 || result=1
+                ssh 'tar -cf - -C /run docker-check' > "$out/docker.tar"
+            fi
             ;;
         desktop|everyday|ide|graphics-apps)
             units desktop-greeter > "$out/$row.check" 2>&1 || result=1
-            cat "$out/$row.check"
+            if [ "$workloads" = 1 ]; then
+                case $row in
+                    desktop)
+                        ssh "RACH2_TRIAL_RENDERER=llvmpipe bash '$guest' desktop /run/desktop-check" \
+                            < krffs/rach2_test_password >> "$out/$row.check" 2>&1 || result=1
+                        ssh 'tar -cf - -C /root trial' > "$out/desktop.tar"
+                        ;;
+                    everyday)
+                        ssh "bash '$guest' capacity /run/capacity 1024" \
+                            >> "$out/$row.check" 2>&1 || result=1
+                        ;;
+                    ide)
+                        ssh "bash '$guest' toolchains /run/toolchains" \
+                            >> "$out/$row.check" 2>&1 || result=1
+                        ssh 'tar -cf - -C /run toolchains' > "$out/toolchains.tar"
+                        ;;
+                    graphics-apps)
+                        ssh "bash '$guest' java_and_blender /run/graphics-apps" \
+                            >> "$out/$row.check" 2>&1 || result=1
+                        ssh 'tar -cf - -C /run graphics-apps' > "$out/graphics-apps.tar"
+                        ;;
+                esac
+            fi
             ;;
         rdp)
             units desktop-greeter rdpd > "$out/$row.check" 2>&1 || result=1
-            cat "$out/$row.check"
             ;;
     esac
+    if [ -f "$out/$row.check" ]; then cat "$out/$row.check"; fi
     ssh "$control config '$trial/menu.before'"
     restart "$reboot" "$row"
     start
