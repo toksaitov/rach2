@@ -15,6 +15,7 @@
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_vaapi.h>
+#include <libavutil/intreadwrite.h>
 #include <libavutil/opt.h>
 
 #include "convert.h"
@@ -23,6 +24,11 @@
 #include "vpp.h"
 
 #define MAX_SIDE 8192
+/* libx264's cap on a refinement's rate factor: from coarse to finer by
+ * REFINE_STEP a pass, down to REFINE_CAP. */
+#define REFINE_START 51
+#define REFINE_STEP  2
+#define REFINE_CAP   (RDP_SHARP_QP + 6)
 
 extern const struct rdp_encoder_ops rdp_encoder_va_prime;
 extern const struct rdp_encoder_ops rdp_encoder_va_egl;
@@ -48,6 +54,14 @@ struct h264 {
     struct rdp_vpp vpp;
     struct rdp_egl *egl;
     uint8_t *readback;
+    /* Each view's NV12 as last coded, its rows packed, on the paths whose
+     * pictures pass through the CPU; NULL on the others, which code every
+     * view of every frame. */
+    uint8_t *last[2];
+    int qp[2];      /* each view's quantizer when last coded, or -1 */
+    int fine[2];    /* each view refined as far as it goes, as in sharp */
+    int passes[2];  /* each view's refinements since it last changed */
+    unsigned coded; /* the view coded last */
     struct rdp_encode_time time;
 };
 
@@ -81,6 +95,7 @@ static void encoder_close(struct rdp_encoder *enc)
         av_frame_free(&h->cpu[i]);
         av_frame_free(&h->gpu[i]);
         av_packet_free(&h->packet[i]);
+        free(h->last[i]);
     }
     if (h->path == PRIME && h->vpp.display)
         rdp_vpp_close(&h->vpp);
@@ -125,7 +140,24 @@ static int open_device(struct h264 *h)
     return 0;
 }
 
-/** Configure the same non-reordering H.264 encoder for both views. */
+/**
+ * The size in bits of the rate control's buffer: half a second of the rate,
+ * or for a refinement, which codes one view, a frame's share of it, which
+ * caps the picture at that share.
+ */
+static int buffer_bits(const struct h264 *h, int refine)
+{
+    const struct rdp_encoder_config *c = &h->config;
+
+    return refine ? (int)(c->bitrate / c->fps) : (int)(c->bitrate / 2);
+}
+
+/**
+ * Configure the same non-reordering H.264 encoder for both views. At a bit
+ * rate libx264 codes at a constant rate factor, that of sharp text, within
+ * that rate; refinements need its cap on the rate factor, which only that
+ * mode has. VA-API codes at a constant bit rate.
+ */
 static int open_codec(struct h264 *h)
 {
     const struct rdp_encoder_config *c = &h->config;
@@ -150,19 +182,26 @@ static int open_codec(struct h264 *h)
     ctx->color_trc = AVCOL_TRC_BT709;
     ctx->max_b_frames = 0;
     ctx->gop_size = INT_MAX;
-    ctx->refs = 1;
-    ctx->bit_rate = c->bitrate;
+    /* A view's picture may follow one of the other view's; the second
+     * reference keeps its own last picture in reach. */
+    ctx->refs = h->path == SOFTWARE ? (int)h->views : 1;
+    ctx->bit_rate = h->path == SOFTWARE ? 0 : c->bitrate;
     ctx->thread_count = 1;
     if (c->bitrate) {
         ctx->rc_max_rate = c->bitrate;
-        ctx->rc_buffer_size = c->bitrate / 2;
+        ctx->rc_buffer_size = buffer_bits(h, 0);
+        /* Finer than sharp text spends the rate on nothing one sees, and
+         * keeps a refinement from ever coming out small. */
+        ctx->qmin = RDP_SHARP_QP;
     }
     av_opt_set_int(ctx->priv_data, "forced-idr", 1, 0);
     if (h->path == SOFTWARE) {
         av_opt_set(ctx->priv_data, "preset", "ultrafast", 0);
         av_opt_set(ctx->priv_data, "tune", "zerolatency", 0);
         av_opt_set_int(ctx->priv_data, "sc_threshold", 0, 0);
-        if (!c->bitrate)
+        if (c->bitrate)
+            av_opt_set_double(ctx->priv_data, "crf", RDP_SHARP_QP, 0);
+        else
             av_opt_set_int(ctx->priv_data, "qp", c->qp, 0);
     } else {
         ctx->hw_frames_ctx = av_buffer_ref(h->surfaces);
@@ -193,6 +232,7 @@ static int make_views(struct h264 *h)
     unsigned i;
 
     for (i = 0; i < h->views; i++) {
+        h->qp[i] = -1;
         h->packet[i] = av_packet_alloc();
         if (!h->packet[i])
             return -ENOMEM;
@@ -205,6 +245,8 @@ static int make_views(struct h264 *h)
             f->width = h->width;
             f->height = h->height;
             if (av_frame_get_buffer(f, 32) < 0)
+                return -ENOMEM;
+            if (!(h->last[i] = malloc((size_t)h->width * h->height * 3 / 2)))
                 return -ENOMEM;
         }
         if (h->path != SOFTWARE && !(h->gpu[i] = av_frame_alloc()))
@@ -295,6 +337,52 @@ static int convert_cpu(struct h264 *h, const struct rdp_frame *src)
     rdp_pack_nv12(src, h->config.codec, h->width, h->height, &images[0],
                   h->views == 2 ? &images[1] : NULL);
     return 0;
+}
+
+/** Return the coarser of two quantizers, or -1 when either is unknown. */
+static int coarser(int a, int b)
+{
+    return a < 0 || b < 0 ? -1 : a > b ? a : b;
+}
+
+/**
+ * Compare view i's CPU picture with the one last coded for it, or copy it
+ * there when `keep`. Returns 1 when the two are the same.
+ */
+static int view_rows(struct h264 *h, unsigned i, int keep)
+{
+    const AVFrame *f = h->cpu[i];
+    uint8_t *last = h->last[i];
+    unsigned y, rows = h->height * 3 / 2;
+
+    for (y = 0; y < rows; y++, last += h->width) {
+        const uint8_t *row = y < h->height ? f->data[0] + (size_t)y * f->linesize[0]
+                                           : f->data[1] + (size_t)(y - h->height) * f->linesize[1];
+
+        if (keep)
+            memcpy(last, row, h->width);
+        else if (memcmp(last, row, h->width) != 0)
+            return 0;
+    }
+    return 1;
+}
+
+/**
+ * Choose the one view to code when neither changed. A refinement takes the
+ * luma view until it is fine and then the chroma view, each in a run of its
+ * own, since a picture's first reference is the picture before it and only
+ * that one can be skipped over cheaply; otherwise the view coded last costs
+ * least to code again.
+ */
+static unsigned unchanged_view(const struct h264 *h, int refine)
+{
+    if (h->views == 1)
+        return 0;
+    if (refine && !h->fine[0])
+        return 0;
+    if (refine && !h->fine[1])
+        return 1;
+    return h->coded;
 }
 
 /** Finish a DMA-BUF CPU access begun with the matching sync. */
@@ -407,10 +495,15 @@ static int wait_fence(int fd)
     return (fence.revents & (POLLERR | POLLHUP | POLLNVAL)) ? -EIO : 0;
 }
 
-/** Send a view and read exactly its Annex B picture. */
-static int encode_view(struct h264 *h, unsigned i, int key)
+/**
+ * Send a view and read exactly its Annex B picture. Sets *qp to the
+ * picture's quantizer, or to -1 when the encoder does not report one.
+ */
+static int encode_view(struct h264 *h, unsigned i, int key, int *qp)
 {
     AVFrame *f = h->path == SOFTWARE ? h->cpu[i] : h->gpu[i];
+    const uint8_t *stats;
+    size_t size;
     int rc;
 
     f->pts = h->pts++;
@@ -427,17 +520,26 @@ static int encode_view(struct h264 *h, unsigned i, int key)
     if (h->packet[i]->pts != f->pts || h->packet[i]->size <= 0 ||
         (key && !(h->packet[i]->flags & AV_PKT_FLAG_KEY)))
         return -EIO;
+    /* libx264 reports the average quantizer, in lambda's units. */
+    stats = av_packet_get_side_data(h->packet[i], AV_PKT_DATA_QUALITY_STATS, &size);
+    *qp = !stats || size < 4 ? -1 : (int)((AV_RL32(stats) + FF_QP2LAMBDA / 2) / FF_QP2LAMBDA);
     return 0;
 }
 
-/** Check the shape, wait for completion, and encode each view in order. */
+/**
+ * Check the shape, wait for completion, and encode in order each view that
+ * changed, or one view when none did. Coding a view alone keeps it in a run
+ * whose pictures refer to each other: AVC444's views alternating through one
+ * stream would each refer to the other's picture, which shares nothing with
+ * it, and come out coded mostly within themselves at every frame.
+ */
 static int encoder_encode(struct rdp_encoder *enc, const struct rdp_frame *src, unsigned flags,
                           struct rdp_encoded *out)
 {
     struct h264 *h = (struct h264 *)enc;
     const struct rdp_encoder_config *c = &h->config;
-    unsigned i;
-    int key, rc;
+    unsigned i, code = 0;
+    int key, refine, rc, small = (int)(c->bitrate / c->fps / 64);
 
     memset(out, 0, sizeof(*out));
     h->time = (struct rdp_encode_time){0};
@@ -455,18 +557,54 @@ static int encoder_encode(struct rdp_encoder *enc, const struct rdp_frame *src, 
     if (rc < 0 || (rc = convert(h, src)) < 0)
         goto fail;
     h->time.converted_ns = now_ns();
+    for (i = 0; i < h->views; i++)
+        if (key || !h->last[i] || !view_rows(h, i, 0))
+            code |= 1u << i;
+    /* Without the last pictures, the caller says what is unchanged. */
+    refine = !key && (flags & RDP_ENCODE_REFINE) && (!code || !h->last[0]);
+    if (!code)
+        code = 1u << unchanged_view(h, refine);
+    /* libx264 takes a new rate, buffer and cap with the next picture. It
+     * counts pictures at the views' rate, so one view alone is given the
+     * rate of both. Within a buffer of one picture it keeps the top rows of
+     * a refinement coarse, since the rest of the picture looks costly from
+     * there, and they would stay so; the cap comes down over the passes, so
+     * that every row is coded finer in time. VA-API keeps what it opened
+     * with, so that its refinement is the plain picture again. */
+    if (h->path == SOFTWARE && c->bitrate) {
+        int cap = REFINE_START - REFINE_STEP * h->passes[code == 2];
+
+        h->codec->rc_max_rate = (int64_t)c->bitrate * (code == 3 ? 1 : h->views);
+        h->codec->rc_buffer_size = buffer_bits(h, refine);
+        av_opt_set_double(h->codec->priv_data, "crf_max",
+                          !refine ? 0 : cap > REFINE_CAP ? cap : REFINE_CAP, 0);
+    }
     for (i = 0; i < h->views; i++) {
-        rc = encode_view(h, i, i == 0 && key);
+        if (!(code & (1u << i)))
+            continue;
+        rc = encode_view(h, i, i == 0 && key, &h->qp[i]);
         if (rc < 0)
             goto fail;
+        if (h->last[i])
+            view_rows(h, i, 1);
+        /* A refinement under a 64th of the frame's share found little left
+         * to code; for the encoder that does not say the quantizer, the
+         * size alone counts. */
+        if (refine)
+            h->fine[i] = h->qp[i] <= RDP_SHARP_QP && h->packet[i]->size < small;
+        else if (h->qp[i] > RDP_SHARP_QP || (h->qp[i] < 0 && h->packet[i]->size >= small))
+            h->fine[i] = 0;
+        h->passes[i] = refine ? h->passes[i] + 1 : 0;
+        h->coded = i;
+        out->qp = coarser(out->qp, h->qp[i]);
+        out->stream[out->nstreams].data = h->packet[i]->data;
+        out->stream[out->nstreams++].size = h->packet[i]->size;
     }
     h->time.encoded_ns = now_ns();
     out->keyframe = !!(h->packet[0]->flags & AV_PKT_FLAG_KEY);
-    out->nstreams = h->views;
-    for (i = 0; i < h->views; i++) {
-        out->stream[i].data = h->packet[i]->data;
-        out->stream[i].size = h->packet[i]->size;
-    }
+    /* Bit 0 of code is the luma view and bit 1 the chroma view, as in LC. */
+    out->lc = h->views == 1 || code == 3 ? 0 : (int)code;
+    out->sharp = h->fine[0] && (h->views == 1 || h->fine[1]);
     return 0;
 
 fail:
@@ -474,7 +612,11 @@ fail:
     return rc;
 }
 
-/** Reconfigure rate control, keeping the old encoder if opening fails. */
+/**
+ * Reconfigure rate control. libx264 takes a new bit rate within its stream,
+ * from encode(); otherwise the encoder opens again, keeping the old one if
+ * that fails.
+ */
 static int encoder_rate(struct rdp_encoder *enc, uint32_t bitrate, uint32_t fps)
 {
     struct h264 *h = (struct h264 *)enc;
@@ -487,6 +629,8 @@ static int encoder_rate(struct rdp_encoder *enc, uint32_t bitrate, uint32_t fps)
         return 0;
     h->config.bitrate = bitrate;
     h->config.fps = fps;
+    if (h->path == SOFTWARE && old.bitrate && bitrate && old.fps == fps && !h->reset)
+        return 0;
     rc = open_codec(h);
     if (rc)
         h->config = old;
