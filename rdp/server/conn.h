@@ -64,7 +64,7 @@ struct graphics {
     void *progressive;      /* PROGRESSIVE_CONTEXT */
     void *planar;           /* BITMAP_PLANAR_CONTEXT */
     struct rdp_encoder *hw; /* a GPU's encoder from rdp_encoders, or NULL */
-    int hw_failed;          /* no GPU encoder serves this size */
+    int hw_next;            /* rdp_encoders' index of hw, or of the next to open */
     const char *encoder_sent; /* the last encoder reported in the log */
     uint32_t fps;           /* the frame ceiling from rdpd */
     int keyframe;           /* the next H.264 picture must be an IDR */

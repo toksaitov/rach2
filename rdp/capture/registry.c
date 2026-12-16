@@ -28,16 +28,19 @@ static const struct rdp_capture_ops *const sources[] = {
 };
 
 #ifdef RDP_HAVE_ENCODERS
-extern const struct rdp_encoder_ops rdp_encoder_va_prime;
 extern const struct rdp_encoder_ops rdp_encoder_va_egl;
+extern const struct rdp_encoder_ops rdp_encoder_va_prime;
 extern const struct rdp_encoder_ops rdp_encoder_va_upload;
 extern const struct rdp_encoder_ops rdp_encoder_software;
 #endif
 
+/* The GPU's paths best first, as the HD 4400 measured them: EGL keeps 60
+ * frames a second with the least of the processor, PRIME codes AVC420
+ * alone, and upload converts on the processor. x264 takes any frame. */
 const struct rdp_encoder_ops *const rdp_encoders[] = {
 #ifdef RDP_HAVE_ENCODERS
-    &rdp_encoder_va_prime,
     &rdp_encoder_va_egl,
+    &rdp_encoder_va_prime,
     &rdp_encoder_va_upload,
     &rdp_encoder_software,
 #endif

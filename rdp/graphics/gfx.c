@@ -496,7 +496,7 @@ static int gfx_reset(struct conn *c, uint32_t w, uint32_t h)
         g->hw->ops->close(g->hw);
         g->hw = NULL;
     }
-    g->hw_failed = 0;
+    g->hw_next = 0;
     g->keyframe = 1;
     g->coarse = 0;
     apply_rate(g);
@@ -579,11 +579,14 @@ static UINT16 codec_id(int codec)
 }
 
 /**
- * Code a frame with an encoder of rdp_encoders, opening one for this size
- * when none is open; a `pass` refines the picture the client has. Returns 1
- * with the command's extra filled and *out holding what the encoder said of
- * the picture, 0 when no such encoder serves it, -EAGAIN when the encoder
- * skipped it.
+ * Code a frame with an encoder of rdp_encoders, opening for this size the
+ * first from hw_next that takes it when none is open; a `pass` refines the
+ * picture the client has. An encoder that fails a picture is closed and the
+ * next in the list takes over at the next frame, from an IDR of the whole
+ * picture, except for a producer's fence that did not signal in time, which
+ * the same encoder waits for again. Returns 1 with the command's extra
+ * filled and *out holding what the encoder said of the picture, 0 when no
+ * such encoder serves it, -EAGAIN when the encoder skipped or failed it.
  */
 static int hw_encode(struct conn *c, const struct rdp_frame *f, const RECTANGLE_16 *r, int n,
                      int pass, struct rdp_encoded *out, RDPGFX_AVC420_BITMAP_STREAM *avc420,
@@ -592,9 +595,7 @@ static int hw_encode(struct conn *c, const struct rdp_frame *f, const RECTANGLE_
     struct graphics *g = &c->graphics;
     int i, err;
 
-    if (g->hw_failed)
-        return 0;
-    if (!g->hw) {
+    while (!g->hw) {
         struct rdp_encoder_config cfg = {
             .codec = g->codec == CODEC_AVC444V2 ? RDP_CODEC_AVC444V2
                      : g->codec == CODEC_AVC444 ? RDP_CODEC_AVC444
@@ -607,24 +608,27 @@ static int hw_encode(struct conn *c, const struct rdp_frame *f, const RECTANGLE_
             .bitrate = g->bitrate,
         };
 
-        for (i = 0; rdp_encoders[i]; i++)
-            if (rdp_encoders[i]->open(&cfg, &g->hw) == 0)
-                break;
-        if (!g->hw) {
-            g->hw_failed = 1;
+        if (!rdp_encoders[g->hw_next])
             return 0;
-        }
+        if (rdp_encoders[g->hw_next]->open(&cfg, &g->hw) != 0)
+            g->hw_next++;
     }
     err = g->hw->ops->encode(
         g->hw, f, (g->keyframe ? RDP_ENCODE_KEYFRAME : 0) | (pass ? RDP_ENCODE_REFINE : 0), out);
     if (err == -EAGAIN)
         return -EAGAIN;
     if (err < 0 || out->nstreams < 1) {
-        conn_log(c, "encoder %s failed", g->hw->ops->name);
+        /* The encoder codes its next picture as an IDR; the client must
+         * have it whole. */
+        g->keyframe = 1;
+        if (err == -ETIMEDOUT)
+            return -EAGAIN;
+        conn_log(c, "encoder %s failed: %s", g->hw->ops->name,
+                 strerror(err < 0 ? -err : EIO));
         g->hw->ops->close(g->hw);
         g->hw = NULL;
-        g->hw_failed = 1;
-        return 0;
+        g->hw_next++;
+        return -EAGAIN;
     }
     if (g->codec == CODEC_AVC420) {
         avc420->data = (BYTE *)out->stream[0].data;

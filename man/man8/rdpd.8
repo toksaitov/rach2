@@ -99,6 +99,12 @@ H.264 is coded through VA-API on the GPU of the render node that
 .Ev RDP_RENDER_NODE
 names, when that GPU can code the picture, and otherwise in software, by
 x264 or else by FreeRDP's coder.
+Of the GPU's three ways, the first that takes the picture codes it:
+pictures the desktop gives in GPU memory are converted by OpenGL ES into
+the encoder's, or by VA-API's video processing; pictures in memory are
+converted by the processor and uploaded.
+An encoder that fails a picture gives way to the next, from a picture
+coded whole.
 The client's acknowledgements limit the changes in flight to between one
 and four, as the frames' round trips and the client's queue allow.
 A picture that stands still after VA-API or x264 coded a change coarse is
