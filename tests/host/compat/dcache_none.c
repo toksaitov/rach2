@@ -13,3 +13,9 @@ int dcache_name_of(const struct vfs_mount *mnt, const void *dir, const void *nod
     (void)cap;
     return -ENOENT;
 }
+
+/** The model has no names to forget on `mnt`. */
+void dcache_forget_mount(struct vfs_mount *mnt)
+{
+    (void)mnt;
+}

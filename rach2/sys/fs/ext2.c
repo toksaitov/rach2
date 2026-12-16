@@ -4,6 +4,7 @@
  * and ext2.Readme.md.
  */
 
+#include "dcache.h"
 #include "ext2_internal.h"
 #include "walkseq.h"
 #include "../lib/kirq.h"
@@ -2409,8 +2410,10 @@ static int nodes_unstored(struct ext2_mount *em)
  * are held back (`em_hold`), and a node still marked refuses the check
  * (`nodes_unstored`), so that the check reads the volume the nodes leave; a
  * volume whose valid bit is clear or whose error bit is set is checked as a
- * writable mount checks it, the batch set up when the mount has none, the valid
- * bit cleared on the medium, and the mode set EXT2_MODE_RW under `em->super`.
+ * writable mount checks it. Forget the mount's cached names after the check,
+ * which may have cleared a name even if a later repair failed. Set up the
+ * batch when the mount has none, clear the valid bit on the medium, and
+ * set the mode to EXT2_MODE_RW under `em->super`.
  * A check that stops sets EXT2_MODE_RO and the VFS's read-only flag under
  * `em->super` instead, as a mount whose check stops does (`mount_mode`), before
  * the caller lets the held final puts go: a stopped mount would free their
@@ -2446,7 +2449,14 @@ static int remount_writable(struct ext2_mount *em)
         rc = nodes_unstored(em);
     }
     if (rc == 0 && (!(em->state & EXT2_VALID_FS) || (em->state & EXT2_ERROR_FS))) {
+        int big;
+
         rc = ext2_check_volume(em);
+        big = ext2_big_enter();
+        vfs_seq_begin();
+        dcache_forget_mount(em->mnt);
+        vfs_seq_end();
+        ext2_big_exit(big);
         if (rc > 0) {
             ext2_super_lock(em);
             em->mode = EXT2_MODE_RO;
