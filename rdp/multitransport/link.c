@@ -288,8 +288,10 @@ void link_tick(struct conn *c)
         return;
     if (!l->since_ns)
         l->since_ns = now;
-    if (l->was_blocked)
+    if (l->was_blocked) {
         l->blocked_ns += now - l->ticked_ns;
+        l->blocked_total_ns += now - l->ticked_ns;
+    }
     l->ticked_ns = now;
     l->was_blocked = link_blocked(c);
     channel_transport(c, c->graphics.channel_id, &to, &from);

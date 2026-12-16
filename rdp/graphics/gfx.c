@@ -21,6 +21,7 @@
 #include <freerdp/codec/progressive.h>
 #include <freerdp/codec/region.h>
 #include <freerdp/server/rdpgfx.h>
+#include <freerdp/server/udp.h>
 
 #include "conn.h"
 
@@ -46,6 +47,9 @@
 #define SHARPEN_IN_FLIGHT 2u
 /* The passes in flight at most, well within the 64 frames that sent_ns keeps. */
 #define SHARPEN_IN_FLIGHT_MAX 32u
+/* How often, with the client's acknowledgements suspended, TCP is asked
+ * again what it still holds of the frames, since no answer wakes the loop. */
+#define TCP_POLL_NS 5000000ULL
 
 /** The FreeRDP format of a capture format, which name the same bytes. */
 static UINT32 pixel_format(uint32_t format)
@@ -91,16 +95,74 @@ static void apply_rate(struct graphics *g)
         g->hw->ops->set_rate(g->hw, g->bitrate, g->fps);
 }
 
-/** TCP's count of segments sent again, which grows with loss. */
-static uint32_t retransmits(void)
+/** What TCP says of the client's connection. */
+struct tcp_line {
+    uint64_t rtt_ns;  /* the smoothed round trip, 0 before the first */
+    uint32_t retrans; /* segments sent again, which grows with loss */
+    int idle;         /* nothing waits to be sent or acknowledged */
+    int counted;      /* the kernel gave the fields below */
+    uint32_t unsent;  /* bytes written to the socket and not yet sent */
+    uint64_t sent;    /* bytes sent once, retransmissions aside */
+};
+
+/**
+ * Read TCP_INFO from the client's socket. A kernel older than Linux 4.19
+ * gives no count of bytes sent; `counted` is 0 then. Returns -1 when the
+ * socket gives not even the round trip and the retransmissions.
+ */
+static int tcp_line(struct tcp_line *t)
 {
     struct tcp_info ti;
     socklen_t len = sizeof(ti);
 
+    memset(&ti, 0, sizeof(ti));
     if (getsockopt(CLIENT_FD, IPPROTO_TCP, TCP_INFO, &ti, &len) < 0 ||
         len < offsetof(struct tcp_info, tcpi_total_retrans) + sizeof(ti.tcpi_total_retrans))
+        return -1;
+    t->rtt_ns = (uint64_t)ti.tcpi_rtt * 1000ULL;
+    t->retrans = ti.tcpi_total_retrans;
+    t->counted = len >= offsetof(struct tcp_info, tcpi_bytes_retrans) + sizeof(ti.tcpi_bytes_retrans);
+    t->unsent = t->counted ? ti.tcpi_notsent_bytes : 0;
+    t->sent = t->counted ? ti.tcpi_bytes_sent - ti.tcpi_bytes_retrans : 0;
+    t->idle = !ti.tcpi_unacked && !t->unsent;
+    return 0;
+}
+
+/**
+ * With the client's acknowledgements suspended, the frames TCP has not yet
+ * sent: the newest ones whose coded bytes, with a share for the framing of
+ * the channel and TLS, the bytes waiting in the socket cover. What waits is
+ * only theirs while the line is full, the only time it counts. Over the
+ * UDP tunnel, which says only whether it is blocked, none.
+ */
+static uint32_t frames_unsent(struct conn *c)
+{
+    struct graphics *g = &c->graphics;
+    struct tcp_line t;
+    uint64_t covered = 0;
+    uint32_t n = 0;
+
+    if (c->link.pictures_udp || tcp_line(&t) < 0)
         return 0;
-    return ti.tcpi_total_retrans;
+    while (covered < t.unsent && n < 64 && n < g->frame_id) {
+        uint32_t bytes = g->sent_bytes[(g->frame_id - n) % 64];
+
+        covered += bytes + bytes / 8;
+        n++;
+    }
+    return n;
+}
+
+/**
+ * The frames sent that the client has not yet taken: those it has not
+ * acknowledged or, with its acknowledgements suspended, those its transport
+ * has not yet sent.
+ */
+static uint32_t frames_out(struct conn *c)
+{
+    struct graphics *g = &c->graphics;
+
+    return g->acks_suspended ? frames_unsent(c) : g->frame_id - g->acked_id;
 }
 
 /**
@@ -123,12 +185,13 @@ static void measure(struct graphics *g, uint64_t rtt, int alone, uint64_t now)
 }
 
 /**
- * Adapt to the link after an acknowledgement: fewer frames in flight and a
- * lower rate when frames come back later than the link's best by more than
- * its own delay, when the client queues them or TCP sends again; more of
- * both, slowly, while frames come back at the link's best.
+ * Adapt to the link after an acknowledgement, or before a frame while they
+ * are suspended: fewer frames in flight and a lower rate when the round
+ * trip exceeds the link's best by more than its own delay, when the client
+ * or the line holds frames back (`held`) or TCP sends again (`lost`); more
+ * of both, slowly, while the round trip stays near the link's best.
  */
-static void adapt(struct conn *c, uint32_t queue_depth, int lost)
+static void adapt(struct conn *c, int held, int lost)
 {
     struct graphics *g = &c->graphics;
     static uint64_t last_change;
@@ -138,7 +201,7 @@ static void adapt(struct conn *c, uint32_t queue_depth, int lost)
 
     if (!g->rtt_min_ns || now - last_change < 500000000ULL)
         return;
-    if (lost || queue_depth > 2 || g->rtt_ns > 2 * g->rtt_min_ns + 80000000ULL) {
+    if (lost || held || g->rtt_ns > 2 * g->rtt_min_ns + 80000000ULL) {
         if (g->in_flight_max > CONN_MIN_IN_FLIGHT)
             g->in_flight_max--;
         g->bitrate = g->bitrate * 3 / 4 < min ? min : g->bitrate * 3 / 4;
@@ -153,22 +216,96 @@ static void adapt(struct conn *c, uint32_t queue_depth, int lost)
     last_change = now;
 }
 
-/** The client acknowledged a frame. */
+/**
+ * With the client's acknowledgements suspended, take the link's state from
+ * the transport before each frame, and adapt as an acknowledgement would.
+ * Over TCP: its smoothed round trip, the best of it while nothing waited,
+ * its retransmissions, and whether a byte written to it has waited unsent
+ * as long as a late frame's round trip. Over the UDP tunnel, which counts
+ * no retransmissions and lengthens its round trip by them: its smoothed
+ * round trip, and whether it held the frames back that long since the last.
+ */
+static void follow_line(struct conn *c, uint64_t now)
+{
+    struct graphics *g = &c->graphics;
+    uint64_t rtt, late;
+    int held = 0, lost = 0, idle;
+
+    /* Each transport measures a best of its own. */
+    if (g->followed != 1 + c->link.pictures_udp) {
+        g->followed = 1 + c->link.pictures_udp;
+        g->rtt_ns = g->rtt_min_ns = 0;
+        g->wait_ns = 0;
+        g->blocked_seen_ns = c->link.blocked_total_ns;
+    }
+    late = 2 * g->rtt_min_ns + LATE_NS;
+    if (c->link.pictures_udp) {
+        FreeRDP_UdpSendState s;
+
+        memset(&s, 0, sizeof(s));
+        s.size = sizeof(s);
+        if (!freerdp_peer_get_udp_send_state(c->peer, &s) || !s.rttMs)
+            return;
+        rtt = (uint64_t)s.rttMs * 1000000ULL;
+        idle = c->link.blocked_total_ns == g->blocked_seen_ns;
+        held = c->link.blocked_total_ns - g->blocked_seen_ns > late;
+        g->blocked_seen_ns = c->link.blocked_total_ns;
+    } else {
+        struct tcp_line t;
+
+        if (tcp_line(&t) < 0 || !t.rtt_ns)
+            return;
+        rtt = t.rtt_ns;
+        idle = t.idle;
+        lost = t.retrans != g->retrans;
+        g->retrans = t.retrans;
+        /* A wait ends once every byte TCP had been given when it began
+         * has gone; the next begins with what TCP has been given now. */
+        if (!t.unsent)
+            g->wait_ns = 0;
+        else if (!g->wait_ns || t.sent >= g->wait_pos) {
+            g->wait_ns = now;
+            g->wait_pos = t.sent + t.unsent;
+        }
+        held = g->wait_ns && now - g->wait_ns > late;
+    }
+    g->rtt_ns = rtt;
+    if (idle && (!g->rtt_min_ns || rtt < g->rtt_min_ns || now - g->rtt_min_at > LINK_AGE_NS)) {
+        g->rtt_min_ns = rtt;
+        g->rtt_min_at = now;
+    }
+    adapt(c, held, lost);
+}
+
+/** The client acknowledged a frame, or suspended its acknowledgements. */
 static UINT on_frame_ack(RdpgfxServerContext *ctx, const RDPGFX_FRAME_ACKNOWLEDGE_PDU *pdu)
 {
     struct conn *c = ctx->custom;
     struct graphics *g = &c->graphics;
-    static uint32_t last_retrans;
     uint64_t now = conn_now_ns();
-    uint32_t retrans = retransmits();
+    struct tcp_line t;
+    uint32_t share = g->bitrate / 8 / (g->fps ? g->fps : 30);
+    int lost = 0;
 
     link_heard(c, g->channel_id);
 
-    if (pdu->queueDepth == SUSPEND_FRAME_ACKNOWLEDGEMENT) {
-        g->acks_suspended = 1;
-        return CHANNEL_RC_OK;
+    /* Acknowledgements and the transport each measure a best of their own. */
+    if ((pdu->queueDepth == SUSPEND_FRAME_ACKNOWLEDGEMENT) != g->acks_suspended) {
+        g->acks_suspended = !g->acks_suspended;
+        g->rtt_ns = g->rtt_min_ns = 0;
+        g->followed = 0;
+        conn_log(c, "the client %s, at %u kbit/s",
+                 g->acks_suspended ? "suspends its frame acknowledgements"
+                                   : "acknowledges its frames again",
+                 g->bitrate / 1000);
     }
-    g->acks_suspended = 0;
+    if (g->acks_suspended)
+        return CHANNEL_RC_OK;
+    /* TCP's losses are not the tunnel's, whose own show in the delay. */
+    if (!c->link.pictures_udp && tcp_line(&t) == 0) {
+        lost = t.retrans != g->retrans;
+        g->retrans = t.retrans;
+    }
     if ((int32_t)(pdu->frameId - g->acked_id) > 0 && (int32_t)(g->frame_id - pdu->frameId) >= 0) {
         uint32_t i = pdu->frameId % 64;
 
@@ -178,9 +315,9 @@ static UINT on_frame_ack(RdpgfxServerContext *ctx, const RDPGFX_FRAME_ACKNOWLEDG
     }
     g->ever_acked = 1;
     g->last_ack_ns = now;
-    /* TCP's losses are not the tunnel's, whose own show in the delay. */
-    adapt(c, pdu->queueDepth, !c->link.pictures_udp && retrans != last_retrans);
-    last_retrans = retrans;
+    /* queueDepth counts the bytes the client has yet to decode
+     * ([MS-RDPEGFX] 2.2.2.13), 0 when it does not say. */
+    adapt(c, pdu->queueDepth > 2 * share, lost);
     return CHANNEL_RC_OK;
 }
 
@@ -346,7 +483,7 @@ static int using_gfx(struct conn *c)
 int video_can_send(struct conn *c)
 {
     struct graphics *g = &c->graphics;
-    uint32_t in_flight;
+    uint32_t out;
 
     if (link_blocked(c))
         return 0;
@@ -354,27 +491,27 @@ int video_can_send(struct conn *c)
         return 1;
     if (!g->caps_confirmed)
         return 0;
-    if (g->acks_suspended)
-        return 1;
-    in_flight = g->frame_id - g->acked_id;
-    if (in_flight < g->in_flight_max)
+    out = frames_out(c);
+    if (out < g->in_flight_max)
         return 1;
     /* Passes in flight hold back no change: it goes beside them. */
-    if ((int32_t)(g->acked_id - g->change_id) >= 0)
+    if (g->frame_id - g->change_id >= out)
         return 1;
-    return !g->ever_acked && conn_now_ns() - g->last_sent_ns >= ACK_STALL_NS;
+    return !g->acks_suspended && !g->ever_acked &&
+           conn_now_ns() - g->last_sent_ns >= ACK_STALL_NS;
 }
 
 /**
  * How long until the picture may be asked for again, to sharpen what the
  * client shows: 0 when it may be now, UINT64_MAX when it needs no sharpening
- * or waits for an acknowledgement, which wakes the loop itself. The first
- * pass waits until no change has come for SHARPEN_IDLE_NS and the client has
- * acknowledged the last; the passes then go at the frame ceiling, which the
- * caller keeps, with as many in flight as a round trip holds at that rate,
- * and no fewer than other frames or SHARPEN_IN_FLIGHT. The bytes in flight
- * stay within what the rate carries in a round trip, a pass at a time when
- * one is bigger, so that a change waits behind no queue on the link.
+ * or waits for an acknowledgement, which wakes the loop itself, and
+ * TCP_POLL_NS when it waits for TCP to send. The first pass waits until no
+ * change has come for SHARPEN_IDLE_NS and the client has taken the last, as
+ * frames_out() counts; the passes then go at the frame ceiling, which the
+ * caller keeps, with as many out as a round trip holds at that rate, and no
+ * fewer than other frames or SHARPEN_IN_FLIGHT. The bytes out stay within
+ * what the rate carries in a round trip, a pass at a time when one is
+ * bigger, so that a change waits behind no queue on the link.
  */
 uint64_t video_sharpen_ns(struct conn *c, uint64_t now)
 {
@@ -382,7 +519,8 @@ uint64_t video_sharpen_ns(struct conn *c, uint64_t now)
     uint64_t rtt = g->rtt_min_ns ? g->rtt_min_ns : g->rtt_ns;
     uint64_t most = rtt * (g->fps ? g->fps : 30) / 1000000000ULL + 1;
     uint64_t bytes = 0, round = g->bitrate / 8 * rtt / 1000000000ULL;
-    uint32_t id;
+    uint64_t wait = g->acks_suspended ? TCP_POLL_NS : UINT64_MAX;
+    uint32_t id, out;
 
     if (!using_gfx(c) || !g->caps_confirmed || !g->coarse || !g->hw || g->keyframe)
         return UINT64_MAX;
@@ -396,13 +534,12 @@ uint64_t video_sharpen_ns(struct conn *c, uint64_t now)
         most = SHARPEN_IN_FLIGHT;
     if (most > SHARPEN_IN_FLIGHT_MAX)
         most = SHARPEN_IN_FLIGHT_MAX;
-    if (g->acks_suspended)
-        return 0;
-    if ((int32_t)(g->acked_id - g->change_id) < 0 || g->frame_id - g->acked_id >= most)
-        return UINT64_MAX;
-    for (id = g->acked_id + 1; id != g->frame_id + 1; id++)
+    out = frames_out(c);
+    if (g->frame_id - g->change_id < out || out >= most)
+        return wait;
+    for (id = g->frame_id - out + 1; id != g->frame_id + 1; id++)
         bytes += g->sent_bytes[id % 64];
-    return bytes && bytes >= round ? UINT64_MAX : 0;
+    return bytes && bytes >= round ? wait : 0;
 }
 
 /** How long until video_can_send() may change without an event. */
@@ -412,6 +549,8 @@ uint64_t video_wait_ns(struct conn *c)
 
     if (link_blocked(c))
         return 10000000ULL;
+    if (using_gfx(c) && g->caps_confirmed && g->acks_suspended && !video_can_send(c))
+        return TCP_POLL_NS;
     if (using_gfx(c) && g->caps_confirmed && !g->ever_acked)
         return 100000000ULL;
     return 1000000000ULL;
@@ -700,6 +839,8 @@ static int gfx_send(struct conn *c, const struct rdp_frame *f, int full, int pas
             return -EIO;
         full = 1;
     }
+    if (g->acks_suspended)
+        follow_line(c, conn_now_ns());
     /* A pass refines what an encoder of ours coded before, and shows the
      * whole of it: outside the last changes too it may be finer now. */
     pass = pass && g->coarse && g->hw && !g->keyframe;
