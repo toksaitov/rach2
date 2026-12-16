@@ -57,7 +57,9 @@ struct netns;
  * The `n`th route of the network namespace `ns`, counting the implied
  * routes of each card first, then the table's, into `out`: 1, or 0 past
  * the last; `route6_at` reads the caller's namespace's (`net_ns_here`).
- * Call with interrupts off.
+ * A route of an interface that is down is left out, but for one of a type
+ * with no interface, which lookups take whatever its `lo` is. Call with
+ * interrupts off.
  */
 int route6_at_in(const struct netns *ns, int n, struct route6_row *out);
 int route6_at(int n, struct route6_row *out);

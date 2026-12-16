@@ -94,6 +94,13 @@ static void row_of(const struct route6 *r, struct route6_row *out, uint64_t now)
     }
 }
 
+/** Whether `type` is one of a route that has no interface. */
+static int typed(uint8_t type)
+{
+    return type != NETDEV_RTN_UNICAST && type != NETDEV_RTN_LOCAL;
+}
+
+/** The routes of `ns`, as route6.h says. */
 int route6_at_in(const struct netns *ns, int n, struct route6_row *out)
 {
     int i, a;
@@ -109,7 +116,8 @@ int route6_at_in(const struct netns *ns, int n, struct route6_row *out)
     for (i = 0; i < table_size; i++) {
         struct route6 *r = &table6[i];
 
-        if (!r->nd || r->nd->ns != ns || !r->nd->up || (r->expires && r->expires <= now))
+        if (!r->nd || r->nd->ns != ns || (!r->nd->up && !typed(r->type)) ||
+            (r->expires && r->expires <= now))
             continue;
         if (n-- != 0) {
             continue;
@@ -123,12 +131,6 @@ int route6_at_in(const struct netns *ns, int n, struct route6_row *out)
 int route6_at(int n, struct route6_row *out)
 {
     return route6_at_in(net_ns_here(), n, out);
-}
-
-/** Whether `type` is one of a route that has no interface. */
-static int typed(uint8_t type)
-{
-    return type != NETDEV_RTN_UNICAST && type != NETDEV_RTN_LOCAL;
 }
 
 /** The card of index `index` of the namespace `ns`, or NULL; `lo` has no
