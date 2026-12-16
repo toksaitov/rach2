@@ -33,4 +33,4 @@ Each step of the store measures, by `df` and the cgroups of dockerd and containe
 
 ## Limits
 
-The checks run on x86-64 in QEMU, on native snapshots, since the kernel has no overlay file system yet. A refusal across networks is judged after five seconds of the client's wait, since Docker drops what it refuses. Neither check pings, since a container's raw sockets reach nothing ([rach2-containers(8)](../../../../man/man8/rach2-containers.8)).
+The Docker storage and network checks run on x86-64 in QEMU with native snapshots. The [standalone overlay check](../../../../rach2/sys/fs/overlay/Readme.md#tests) uses the same fixture disk to compare containerd's native and overlayfs snapshotters. A refusal across networks is judged after five seconds of the client's wait, since Docker drops what it refuses. Neither network path pings, since a container's raw sockets reach nothing ([rach2-containers(8)](../../../../man/man8/rach2-containers.8)).
