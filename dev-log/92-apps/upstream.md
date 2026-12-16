@@ -386,3 +386,14 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: the kernel asks for the power-off again every ten seconds (`7240a80ca`), which helps a main loop that is late and not one that has lost its wake-up. `etude` refuses io_uring to every case and machine it starts (`posix_refuse_uring` in `tools/etude/posix/process.c`), and QEMU falls back to epoll without a message (`util/aio-posix.c`, `aio_context_setup`). The host's QEMU is unchanged. Under the same load, 42,667 boots started so, 21,334 on x86-64 and 21,333 on i686, all ended, the slowest 0.35 s after its first request.
 * Status: unreported.
 * Next: repeat it on current master, whose `util/fdmon-io_uring.c`, `util/aio-posix.c` and `util/async.c` of 2026-12-16 have no change to this path, and report it. 10.2.2 notifies the main loop when a block request is queued from another thread (`2ae361ef`), which leaves the handlers' polls out; an `aio_notify` or a submission after a processor thread's `aio_poll` would cover them.
+
+## xfdesktop's settings save a wallpaper where the desktop does not read it
+
+* Project: xfdesktop 4.20.1, Debian's `4.20.1-1`; the source read is `xfdesktop-4.20.1.tar.bz2` with SHA-256 `acccde849265bbf4093925ba847977b7abf70bb2977e4f78216570e887c157b8`, under labwc 0.8.3 with GTK 3.24.49.
+* Fails: on Wayland a wallpaper chosen in the Desktop settings does not reach the screen. The settings window names a monitor by `gdk_monitor_get_model` (`xfdesktop_get_monitor_name_from_gtk_widget`, `common/xfdesktop-common.c:112-123`) and saves under `/backdrop/screen0/monitorMODEL`, while the desktop names it by `xfw_monitor_get_connector` (`src/xfdesktop-backdrop-manager.c:169`) and reads `/backdrop/screen0/monitorCONNECTOR`.
+* Found: 2026-12-15 on the LENOVO, during the fix-up of 2026-12-14, when the owner chose a painting; traced to the source on 2026-12-17 in milestone 92 (task 6110).
+* Reproduction: in Debian 13, start labwc 0.8.3 with `WLR_BACKENDS=headless`, open `xfdesktop-settings` and click a picture. `xfconf-query -c xfce4-desktop -lv` shows it under `monitorUnknown` alone, and nothing under `monitorHEADLESS-1`.
+* Evidence: the source lines above, and the script the fix-up left on the LENOVO, recorded in `dev-log/fixups/2026-12-14-demo.md`.
+* Rach2: the GNU root's Xfce session runs `/usr/libexec/rach2-wallpaper-sync`, which copies each setting saved under a model to the connectors of that model's monitors. In the reproduction above with two outputs, a click on a painting then set it for both. The NixOS desktop has 4.20.3 and needs nothing.
+* Status: fixed upstream in 4.20.3, by ed26b06adde9e6c80f9f33316760f6d65861ee21.
+* Next: none; drop the script when the root's snapshot has 4.20.3 or later.
