@@ -250,6 +250,10 @@ struct fuse_page {
     uint32_t index;
     uintptr_t phys;
     int dirty; /* written here, with the writeback cache, and not yet sent */
+    /* In a WRITE the daemon has yet to answer (`fuse_cache_take`): the page
+     * stays, since the daemon may still give its older bytes, as a page
+     * under write-back stays on Linux. */
+    int sending;
 };
 
 static struct fuse_page **page_table;
@@ -348,12 +352,18 @@ static void page_free(struct fuse_page *p)
     kfree(p);
 }
 
-/** The least recently used page that is not dirty, or NULL. */
+/** Whether the daemon has the bytes of `p`, so that the page may go. */
+static int page_clean(const struct fuse_page *p)
+{
+    return !p->dirty && !p->sending;
+}
+
+/** The least recently used clean page, or NULL. */
 static struct fuse_page *page_oldest_clean(void)
 {
     struct fuse_page *p;
 
-    for (p = page_oldest; p && p->dirty; p = p->newer) {
+    for (p = page_oldest; p && !page_clean(p); p = p->newer) {
     }
     return p;
 }
@@ -441,8 +451,8 @@ static struct fuse_page *page_keep(struct fuse_node *n, uint32_t index, const vo
     return p;
 }
 
-/** Drop the pages of `n` from page `first` to page `last`, the dirty ones
- * too when `dirty` is set, and count a change of the pages. */
+/** Drop the clean pages of `n` from page `first` to page `last`, and every
+ * other one too when `dirty` is set, and count a change of the pages. */
 static void pages_drop(struct fuse_node *n, uint64_t first, uint64_t last, int dirty)
 {
     struct fuse_page *p, *sibling;
@@ -450,7 +460,7 @@ static void pages_drop(struct fuse_node *n, uint64_t first, uint64_t last, int d
     n->pages_epoch++;
     for (p = n->pages; p && last >= first; p = sibling) {
         sibling = p->sibling;
-        if (p->index >= first && p->index <= last && (dirty || !p->dirty)) {
+        if (p->index >= first && p->index <= last && (dirty || page_clean(p))) {
             page_free(p);
         }
     }
@@ -509,11 +519,10 @@ int fuse_cache_dirty(struct fuse_node *n, uint32_t index, uint32_t at, const voi
     return 0;
 }
 
-uint32_t fuse_cache_take(struct fuse_node *n, uint32_t most, char *buf, uint32_t *first)
+uint32_t fuse_cache_run(const struct fuse_node *n, uint32_t most, uint32_t *first)
 {
-    struct fuse_page *p, *low = NULL;
-    uint32_t k, flags;
-    char *va;
+    const struct fuse_page *p, *low = NULL;
+    uint32_t k;
 
     for (p = n->pages; p && n->dirty_count; p = p->sibling) {
         if (p->dirty && (!low || p->index < low->index)) {
@@ -525,17 +534,51 @@ uint32_t fuse_cache_take(struct fuse_node *n, uint32_t most, char *buf, uint32_t
     }
     *first = low->index;
     p = low;
-    for (k = 0; k < most && p && p->dirty; p = page_find(n, *first + ++k)) {
-        va = kmap_cpu(p->phys, &flags);
-        k_memcpy(buf + k * FUSE_PAGE, va, FUSE_PAGE);
-        kunmap_cpu(va, flags);
-        page_mark(p, 0);
-        if (*first + k == 0xffffffffu) {
-            k++;
+    for (k = 0; k < most && p && p->dirty; p = page_find(n, *first + k)) {
+        k++;
+        if (*first + k == 0) {
             break;
         }
     }
     return k;
+}
+
+void fuse_cache_take(struct fuse_node *n, uint32_t first, uint32_t pages, char *buf, uint32_t len)
+{
+    struct fuse_page *p;
+    uint32_t k, at, flags;
+    char *va;
+
+    for (k = 0; k < pages; k++) {
+        at = k * FUSE_PAGE;
+        p = page_find(n, first + k);
+        if (!p) {
+            if (buf && at < len) {
+                k_memset(buf + at, 0, len - at < FUSE_PAGE ? len - at : FUSE_PAGE);
+            }
+            continue;
+        }
+        if (buf && at < len) {
+            va = kmap_cpu(p->phys, &flags);
+            k_memcpy(buf + at, va, len - at < FUSE_PAGE ? len - at : FUSE_PAGE);
+            kunmap_cpu(va, flags);
+            p->sending = 1;
+        }
+        page_mark(p, 0);
+    }
+}
+
+void fuse_cache_sent(struct fuse_node *n, uint32_t first, uint32_t pages)
+{
+    struct fuse_page *p;
+    uint32_t k;
+
+    for (k = 0; k < pages; k++) {
+        p = page_find(n, first + k);
+        if (p) {
+            p->sending = 0;
+        }
+    }
 }
 
 int fuse_cache_over(void)
@@ -820,10 +863,10 @@ int32_t fuse_cache_read(struct fuse_file *f, void *buf, uint32_t count, uint64_t
 }
 
 /** Give back up to `want` frames of the least recently used clean pages,
- * for reclaim. A dirty page is never dropped; when clean ones do not give
- * enough, the writers write theirs back (`fuse_cache_over`), since a write
- * to the daemon from reclaim could wait on the daemon's own allocation.
- * Does not sleep. */
+ * for reclaim. A dirty page, or one being sent, is never dropped; when
+ * clean ones do not give enough, the writers write theirs back
+ * (`fuse_cache_over`), since a write to the daemon from reclaim could wait
+ * on the daemon's own allocation. Does not sleep. */
 static uint32_t cache_shrink(struct mem_shrinker *s, uint32_t want, int may_sleep)
 {
     struct fuse_page *p = page_oldest, *newer;
@@ -833,7 +876,7 @@ static uint32_t cache_shrink(struct mem_shrinker *s, uint32_t want, int may_slee
     (void)may_sleep;
     for (; freed < want && p; p = newer) {
         newer = p->newer;
-        if (!p->dirty) {
+        if (page_clean(p)) {
             page_free(p);
             freed++;
         }

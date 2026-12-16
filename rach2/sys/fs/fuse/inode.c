@@ -366,12 +366,12 @@ void fuse_read_update_size(struct fuse_node *n, uint64_t size, uint64_t version)
     }
 }
 
-/** Get or set attributes, taking the reply's as `fuse_attr_take` does with
- * `version`. The old reply ends at the device number. */
-static int attr_call(struct fuse_node *n, uint32_t op, const void *in, uint32_t len,
-                     struct vfs_stat *st, uint64_t version)
+/** Get or set attributes by the request `op` with the input and the wait
+ * `args` has, taking the reply's as `fuse_attr_take` does with `version`.
+ * The old reply ends at the device number. */
+static int attr_call(struct fuse_node *n, uint32_t op, struct fuse_args *args, struct vfs_stat *st,
+                     uint64_t version)
 {
-    struct fuse_args args = {0};
     struct fuse_attr_out out;
     struct fuse_conn *fc = n->fs->conn;
     int rc = fuse_conn_ready(fc);
@@ -379,24 +379,50 @@ static int attr_call(struct fuse_node *n, uint32_t op, const void *in, uint32_t 
     if (rc != 0) {
         return rc;
     }
-    args.in = in;
-    args.len = op == FUSE_GETATTR && fuse_conn_minor(fc) < 9 ? 0 : len;
-    args.out = &out;
-    args.min = fuse_conn_minor(fc) < 9 ? FUSE_COMPAT_ATTR_SIZE : sizeof(out);
-    args.max = args.min;
-    rc = fuse_call(fc, op, n->id, &args);
+    args->out = &out;
+    args->min = fuse_conn_minor(fc) < 9 ? FUSE_COMPAT_ATTR_SIZE : sizeof(out);
+    args->max = args->min;
+    rc = fuse_call(fc, op, n->id, args);
     return rc < 0 ? rc : fuse_attr_take(n, &out.attr, out.valid, out.valid_nsec, version, st);
+}
+
+/** Ask for the attributes of `n` with GETATTR, which has no body before
+ * minor 9. */
+static int attr_get(struct fuse_node *n, struct vfs_stat *st)
+{
+    struct fuse_args args = {0};
+    uint64_t in[2] = {0, 0};
+    int rc = fuse_conn_ready(n->fs->conn);
+
+    if (rc != 0) {
+        return rc;
+    }
+    args.in = in;
+    args.len = fuse_conn_minor(n->fs->conn) < 9 ? 0 : sizeof(in);
+    return attr_call(n, FUSE_GETATTR, &args, st, n->fs->attr_version);
+}
+
+/** Set the attributes of `n` that `in` names with SETATTR, waiting as `wait`
+ * says. */
+static int attr_set(struct fuse_node *n, const struct fuse_setattr_in *in, struct vfs_stat *st,
+                    enum fuse_wait wait)
+{
+    struct fuse_args args = {0};
+
+    args.in = in;
+    args.len = sizeof(*in);
+    args.wait = wait;
+    return attr_call(n, FUSE_SETATTR, &args, st, n->attr_version);
 }
 
 int fuse_attr_update(struct fuse_node *n)
 {
-    uint64_t in[2] = {0, 0};
     struct vfs_stat st;
 
     if (n->attr_known && fuse_fresh(n->attr_until)) {
         return 0;
     }
-    return attr_call(n, FUSE_GETATTR, in, sizeof(in), &st, n->fs->attr_version);
+    return attr_get(n, &st);
 }
 
 /** The node's attributes: those kept while they are valid, as Linux's
@@ -404,7 +430,6 @@ int fuse_attr_update(struct fuse_node *n)
 int fuse_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
 {
     struct fuse_node *n = node ? node : mnt->root;
-    uint64_t in[2] = {0, 0};
     int rc = fuse_permission(n->fs);
 
     if (rc != 0) {
@@ -414,7 +439,7 @@ int fuse_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
         *st = n->attr;
         return 0;
     }
-    return attr_call(n, FUSE_GETATTR, in, sizeof(in), st, n->fs->attr_version);
+    return attr_get(n, st);
 }
 
 /** Translate the selected VFS attributes to FUSE validity bits and IDs. */
@@ -496,13 +521,9 @@ int fuse_set_attrs(struct fuse_node *n, struct fuse_file *f, int what, const str
         return -EOPNOTSUPP;
     }
     if (wb && (what & VFS_SET_SIZE)) {
-        rc = fuse_wb_lock(n);
+        fuse_wb_lock(n);
     } else if (wb) {
-        rc = fuse_writeback(n, f);
-        rc = rc == -EINTR ? rc : 0;
-    }
-    if (rc != 0) {
-        return rc;
+        (void)fuse_writeback(n, f, 0); /* a failure leaves no WRITE to come */
     }
     k_memset(&in, 0, sizeof(in));
     export_attr(&in, st, what, fuse_conn_userns(n->fs->conn));
@@ -511,7 +532,7 @@ int fuse_set_attrs(struct fuse_node *n, struct fuse_file *f, int what, const str
         in.fh = f->fh;
     }
     fuse_attr_changed(n);
-    rc = attr_call(n, FUSE_SETATTR, &in, sizeof(in), &after, n->attr_version);
+    rc = attr_set(n, &in, &after, FUSE_WAIT_SIGNAL);
     if (rc == 0 && wb) {
         wb_set(n, what, st);
     } else if (rc == 0 && n->type == FUSE_MODE_REG && after.size != size) {
@@ -536,7 +557,7 @@ int fuse_times_send(struct fuse_node *n, struct fuse_file *f)
         in.fh = f->fh;
     }
     fuse_attr_changed(n);
-    return attr_call(n, FUSE_SETATTR, &in, sizeof(in), &after, n->attr_version);
+    return attr_set(n, &in, &after, FUSE_WAIT_WRITEBACK);
 }
 
 int fuse_setattr(struct vfs_mount *mnt, void *node, int what, const struct vfs_stat *st)

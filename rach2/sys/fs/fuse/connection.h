@@ -66,14 +66,36 @@ int fuse_conn_unused(const struct fuse_conn *fc);
 /** Wait for INIT, then return 0, -EINTR, or the error of initialization. */
 int fuse_conn_ready(struct fuse_conn *fc);
 
+/* What ends a wait for room or for an answer before the answer comes; the
+ * connection's end always does. */
+enum fuse_wait {
+    FUSE_WAIT_SIGNAL, /* a signal, which interrupts the request */
+    FUSE_WAIT_KILL,   /* SIGKILL alone */
+    /* Nothing, for the requests of a write-back, whose loss would lose what
+     * a write has already returned for, as Linux's write-back waits. Such a
+     * request also takes the connection's spare when the heap has no room
+     * for one of its own (`FUSE_SPARE_DATA`). */
+    FUSE_WAIT_WRITEBACK
+};
+
+/* The most bytes of `data` a write-back's request may carry and still be
+ * sent with no heap at all: a page. */
+#define FUSE_SPARE_DATA 4096u
+
 struct fuse_args {
     const void *in;
     uint32_t len;
     const void *data;
     uint32_t data_len;
+    /* When not NULL, puts the `data_len` bytes at `to` in place of a copy of
+     * `data`, called once the request has its memory and is sure to be
+     * queued. It must not sleep. */
+    void (*fill)(void *argument, char *to);
+    void *fill_argument;
     void *out;
     uint32_t min, max; /* success reply body size */
     int out_user;      /* copy out in the client's address space */
+    enum fuse_wait wait;
 };
 
 /** Send a request with up to two kernel buffers and wait for its reply.
