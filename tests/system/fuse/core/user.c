@@ -1006,19 +1006,28 @@ void user_exercise(int policy)
             policy ? "with" : "without");
 }
 
+/* The names the fuseblk mount keeps at its end, each of a node of its own,
+ * whose references fill more requests than the queue takes of others. */
+#define BLK_NAMES 3000u
+
 /** Serve a fuseblk mount, from after the mount, since a read before it is
- * EPERM: INIT, the root's attributes, and DESTROY, which says so on `told`
- * before its answer; then end at ENODEV. */
+ * EPERM: INIT, the root's attributes, LOOKUP of any name as a new file kept
+ * for long, and DESTROY, which says so on `told` before its answer, once
+ * every reference LOOKUP gave has come back; then end at ENODEV. */
 static void serve_blk(int fd, int told)
 {
     static union {
         struct fuse_in in;
         char wire[FUSE_MESSAGE_MAX + 4096];
     } request;
+    uint64_t given = 0, back = 0;
 
     for (;;) {
         ssize_t bytes = read(fd, request.wire, sizeof(request));
+        const uint64_t *body = (const uint64_t *)(&request.in + 1);
         struct fuse_attr_out out;
+        struct fuse_entry_out made;
+        uint32_t i;
 
         if (bytes < 0 && errno == ENODEV) {
             _exit(0);
@@ -1032,10 +1041,25 @@ static void serve_blk(int fd, int told)
             out.attr.mode = 040755;
             out.attr.nlink = 2;
             answer(fd, &request.in, 0, &out, sizeof(out));
+        } else if (request.in.opcode == FUSE_LOOKUP) {
+            memset(&made, 0, sizeof(made));
+            made.nodeid = 2 + given++;
+            made.entry_valid = made.attr_valid = 100000;
+            made.attr.ino = made.nodeid;
+            made.attr.mode = 0100644;
+            made.attr.nlink = 1;
+            answer(fd, &request.in, 0, &made, sizeof(made));
+        } else if (request.in.opcode == FUSE_FORGET) {
+            back += body[0];
+        } else if (request.in.opcode == FUSE_BATCH_FORGET) {
+            for (i = 0; i < (uint32_t)body[0]; i++) {
+                back += body[2 + 2 * i];
+            }
         } else if (request.in.opcode == FUSE_DESTROY) {
+            require(back == given, "FORGET of every name before DESTROY");
             require(write(told, "d", 1) == 1, "say DESTROY came");
             answer(fd, &request.in, 0, NULL, 0);
-        } else if (request.in.opcode != FUSE_FORGET && request.in.opcode != FUSE_BATCH_FORGET) {
+        } else {
             answer(fd, &request.in, -ENOSYS, NULL, 0);
         }
     }
@@ -1045,6 +1069,7 @@ void blk_exercise(void)
 {
     int control, loop, image, fd, told[2], status, n;
     char path[32], options[96], byte;
+    uint32_t i;
     struct stat st;
     pid_t daemon_pid;
 
@@ -1071,6 +1096,10 @@ void blk_exercise(void)
     close(told[1]);
     close(fd);
     require(stat("/f", &st) == 0 && S_ISDIR(st.st_mode), "stat the fuseblk root");
+    for (i = 0; i < BLK_NAMES; i++) {
+        snprintf(path, sizeof(path), "/f/n%u", i);
+        require(stat(path, &st) == 0 && S_ISREG(st.st_mode), "stat a name to keep");
+    }
     require(fcntl(told[0], F_SETFL, O_NONBLOCK) == 0 && read(told[0], &byte, 1) == -1 &&
                 errno == EAGAIN,
             "no DESTROY before the unmount");

@@ -193,6 +193,15 @@ static void queue_request(struct fuse_conn *fc, struct fuse_request *r, uint32_t
     fc->count++;
 }
 
+/** Whether the request `op` is queued whatever the queue's length: one that
+ * gives the daemon back a handle or a lookup, of which there are no more
+ * than the kernel held, and which nobody would send again. */
+static int gives_back(uint32_t op)
+{
+    return op == FUSE_FORGET || op == FUSE_BATCH_FORGET || op == FUSE_RELEASE ||
+           op == FUSE_RELEASEDIR;
+}
+
 /** Allocate a request and queue it (`queue_request`): the request, or NULL
  * for one too long, a full queue or no memory, with `args->fill` not
  * called. */
@@ -201,7 +210,7 @@ static struct fuse_request *enqueue(struct fuse_conn *fc, uint32_t op, uint64_t 
 {
     struct fuse_request *r;
 
-    if (fc->count >= FUSE_QUEUE_LIMIT ||
+    if ((fc->count >= FUSE_QUEUE_LIMIT && !gives_back(op)) ||
         args->len > FUSE_MESSAGE_MAX - sizeof(r->in) ||
         args->data_len > FUSE_MESSAGE_MAX - sizeof(r->in) - args->len) {
         return NULL;
