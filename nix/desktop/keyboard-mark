@@ -9,9 +9,10 @@
 # rach2-xfce at the machine and rdp-xfce over the remote desktop, which keeps
 # its settings apart. A panel that the session makes from the defaults has
 # the mark already, so an account with no panel yet is only noted as done;
-# one whose panel-1 has no mark gets it before the clock, or last. The note,
-# a file beside the panel's settings, keeps the mark from coming back once
-# the user has removed it. It always exits 0.
+# one whose panel-1 has no mark gets it where the defaults have it, after the
+# volume, or else before the clock, or last. The note, a file beside the
+# panel's settings, keeps the mark from coming back once the user has removed
+# it. It always exits 0.
 
 note=${XDG_CONFIG_HOME:-$HOME/.config}/xfce4/panel/rach2-keyboard-mark
 [ -e "$note" ] && exit 0
@@ -24,12 +25,20 @@ if xfconf-query -c xfce4-panel -p /panels > /dev/null 2>&1; then
         last=$(printf '%s\n' "$props" | sed -n 's,^/plugins/plugin-\([0-9][0-9]*\)[ /].*,\1,p' |
             sort -n | tail -n 1)
         new=$((${last:-0} + 1))
+        volume=$(printf '%s\n' "$props" |
+            sed -n 's,^/plugins/plugin-\([0-9][0-9]*\) *pulseaudio$,\1,p' | head -n 1)
         clock=$(printf '%s\n' "$props" |
             sed -n 's,^/plugins/plugin-\([0-9][0-9]*\) *clock$,\1,p' | head -n 1)
+        if [ -n "$volume" ] && printf '%s\n' "$ids" | grep -qx "$volume"; then
+            clock=
+        else
+            volume=
+        fi
         set --
         for id in $ids; do
             [ "$id" = "$clock" ] && set -- "$@" -t int -s "$new"
             set -- "$@" -t int -s "$id"
+            [ "$id" = "$volume" ] && set -- "$@" -t int -s "$new"
         done
         case " $* " in
             *" $new "*) ;;
