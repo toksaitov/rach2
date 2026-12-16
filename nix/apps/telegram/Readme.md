@@ -4,7 +4,7 @@ The module installs the Telegram Desktop project's Linux x64 build, version 7.5.
 
 ## Use
 
-Open Telegram Desktop from Internet or run `telegram-desktop`. A browser opens its `tg:` links with the same launcher. The launcher uses Telegram's switch for an externally installed desktop entry so that a first start does not replace the handler with a path into a particular generation. Update the application by updating its pin and switching to a new generation.
+Open Telegram Desktop from Internet or run `telegram-desktop`. A browser opens its `tg:`, `ton:` and `tonsite:` links with the same launcher. A file of the package's `externalupdater.d` names the program's path, which turns Telegram's own updater off, as a distribution's package does. Telegram then gives its window the id `org.telegram.desktop`, by which the panel's list of windows finds the menu entry of that name and its icon, and writes no menu entry of its own. At its first start it makes itself the handler of its links unless the handler's command is the one it would write, `telegram-desktop -- %u`, from the name it is started under; the launcher starts it under that name, and the menu entry runs that command, so that the menu entry stays the handler and no handler names a path into a particular generation. Update the application by updating its pin and switching to a new generation.
 
 Telegram offers Russian and a partial Kyrgyz translation through its translation platform. The link opens the language confirmation even before sign-in. [Russian pack](https://t.me/setlanguage/ru) [Kyrgyz pack](https://t.me/setlanguage/kyrgyzstan)
 
