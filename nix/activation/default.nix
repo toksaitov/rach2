@@ -121,10 +121,32 @@ let
       fi
       echo "rach2-health: this boot stays marked as failed:$failed" >&2
       ${lib.optionalString cfg.restart ''
+        # The account of somebody who is signed in, if anybody is: a session
+        # whose class begins with user, as user and user-early do. The login
+        # window and its manager have sessions of other classes, and the
+        # checks' own account, whose sessions may still be closing, is nobody.
+        person() {
+          for s in $(loginctl list-sessions --no-legend | awk '{ print $1 }'); do
+            class=$(loginctl show-session "$s" --property=Class --value) || continue
+            name=$(loginctl show-session "$s" --property=Name --value) || continue
+            case $class in
+              user*)
+                if [ "$name" != ${user} ]; then
+                  echo "$name"
+                  return
+                fi
+                ;;
+            esac
+          done
+        }
+
         # Somebody who is signed in can work, and may be mending it.
-        if [ -z "$(loginctl list-sessions --no-legend)" ]; then
+        someone=$(person)
+        if [ -z "$someone" ]; then
           echo "rach2-health: nobody is signed in; restarting" >&2
           systemctl reboot
+        else
+          echo "rach2-health: $someone is signed in; the machine stays up" >&2
         fi
       ''}
       exit 1
