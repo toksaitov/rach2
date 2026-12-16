@@ -59,7 +59,7 @@
  * range, an inode neither a regular file nor a directory whose pointers do not
  * match its size or its `i_blocks`, an attribute block of the wrong form or
  * named by more inodes than its count, a directory with two names and the
- * `..` of neither, a directory named below itself, a hole in a directory but an
+ * `..` of neither, a hole in a directory but an
  * empty orphan one, an entry naming an inode in a directory's block past its
  * size, a kept orphan directory whose `..` names anything but the root or a
  * directory of an orphan tree, or whose link count does not match its
@@ -789,23 +789,24 @@ static uint32_t check_given(const struct ext2_check *c, uint32_t ino)
 }
 
 /**
- * Judge whether the entry at `c->at` of directory `dir`, at `depth`, is one
- * name too many of the directory `n`. A rename writes the new name, then
- * `..`, and removes the old name last, so a stop leaves a directory with
- * both, and its `..` naming the directory of one of them: that name stays,
- * and of two in one directory the first. In the walk from the root the other
- * is recorded to be cleared (`check_fix_new`) without a walk of `n`, which
- * `check_settle` requires to have been reached by the name that stays; in an
- * orphan directory's, any name of a directory that walk reached. The entry
- * to which `check_settle` gave `n` stays, and its `..` is recorded to be set
- * to `dir`; a third name, which neither bears out, is a fault, and so is a
- * name of a directory above the entry, which `check_child` finds. 1 when the
- * entry is recorded to be cleared, 0 when `n` is to be judged by it, or -EIO
- * with the fault or the check's limit recorded or for a failed read.
+ * Judge whether the entry at `c->at` of directory `dir` is one name too many of
+ * the directory `n`. A rename writes the new name, then `..`, and removes the
+ * old name last, so a stop leaves a directory with both, and its `..` naming
+ * the directory of one of them: that name stays, and of two in one directory
+ * the first. In the walk from the root the other is recorded to be cleared
+ * (`check_fix_new`) without a walk of `n`, which `check_settle` requires to
+ * have been reached by the name that stays; in an orphan directory's, any name
+ * of a directory that walk reached. The entry to which `check_settle` gave `n`
+ * stays, and its `..` is recorded to be set to `dir`; a third name, which
+ * neither bears out, is a fault. Damage that no rename leaves is cleared so
+ * too, since the name that stays reaches the directory: its name below itself,
+ * one name twice in a directory, and a name of another type. 1 when the entry
+ * is recorded to be cleared, 0 when `n` is to be judged by it, or -EIO with the
+ * fault or the check's limit recorded or for a failed read.
  */
-static int check_extra(struct ext2_check *c, const struct ext2_node *n, uint32_t dir, int depth)
+static int check_extra(struct ext2_check *c, const struct ext2_node *n, uint32_t dir)
 {
-    int i, rc, seen = seen_test(c, n->ino);
+    int rc, seen = seen_test(c, n->ino);
     struct ext2_mount *em = c->em;
     struct ext2_link *link;
     struct ext2_fix *fix;
@@ -813,11 +814,6 @@ static int check_extra(struct ext2_check *c, const struct ext2_node *n, uint32_t
 
     if (n->ino < em->first_ino) {
         return 0;
-    }
-    for (i = 0; i < depth; i++) {
-        if (c->node[i].ino == n->ino) {
-            return 0;
-        }
     }
     rc = check_parent(c, n, &up);
     if (rc != 0 || (up != EXT2_ROOT_INO && up < em->first_ino) || up > em->inodes) {
@@ -929,7 +925,7 @@ static int check_child(struct ext2_check *c, uint32_t ino, uint32_t dir, uint32_
     type = n->mode & S_IFMT_;
     link = c->root != 0 ? check_link_find(c, ino) : 0;
     if (type == S_IFDIR_) {
-        rc = check_extra(c, n, dir, depth);
+        rc = check_extra(c, n, dir);
         if (rc != 0) {
             return rc;
         }

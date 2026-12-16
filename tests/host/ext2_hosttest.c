@@ -7908,7 +7908,7 @@ static void given_on(const char *img, uint64_t bytes, const char *const *path, i
  * names another directory: one that holds no entry for it, one such below
  * another, which takes the check a walk for each, and one no path reaches,
  * which holds the old name still. `blk` is /dir/sub's block and `to` /many's
- * inode. A directory named below itself is a fault.
+ * inode.
  */
 static void given_rows(const char *img, long blk, long to)
 {
@@ -7934,9 +7934,6 @@ static void given_rows(const char *img, long blk, long to)
     bytes = dirty_image(img, "link /dir/sub /many/twice\nsif /many links_count 3\nunlink /dir\n");
     given_on(img, bytes, moved, 1, 0,
              "and so has one whose old name is in a directory no path reaches");
-    bytes = dirty_image(img, "link /dir /dir/sub/up\n");
-    fault_on(img, bytes, "a directory with two parents",
-             "a directory named below itself mounts read-only");
 }
 
 /**
@@ -7966,6 +7963,9 @@ static void twice_rows(void)
     bytes = dirty_image(img, "link /dir/sub /dir/twice\n");
     twice_on(img, bytes, "/dir/twice", "/dir", 0,
              "a directory with two names in one loses the second, the volume writable");
+    bytes = dirty_image(img, "link /dir/sub /dir/sub/up\n");
+    twice_on(img, bytes, "/dir/sub/up", "/dir/sub", "/dir/sub/up",
+             "a directory named below itself loses that name, the volume writable");
     bytes = dirty_image(img, moved);
     poke_dotdot(img, blk, 11);
     fault_on(img, bytes, "a directory with two names and the .. of neither",
