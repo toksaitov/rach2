@@ -181,6 +181,7 @@ Does not hold, if the owner agrees: io_uring and FUSE over it; FUSE's writeback 
 * The programs, the game and the test files are installed before the user test starts, and both halves run together.
 * After the user test only failures are fixed, and the kernel's later fixes keep the root already copied to the Lenovo. A new wish goes to the next release.
 * The branch is rebased before the review, which also covers the fix-up of December 14, which no review has seen.
+* The review starts once the user test in QEMU has passed, and the Lenovo's steps and its half of the user test run beside it, since the owner's machine came back only at the end of the building; what they change is read as the review's last part, before the release. It runs in parts, one after the other at one head, because the reviewer's service ended three sessions on the power-cut tests.
 
 ## Time
 
