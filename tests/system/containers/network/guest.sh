@@ -12,10 +12,32 @@ F=/etc/rach2/docker-fixture
 export DOCKER_HOST=unix:///run/docker.sock DOCKER_CONFIG=/run/nk-docker
 mkdir -p "$DOCKER_CONFIG"
 
-# get NETWORK URL: what a client container on the network fetches, or
-# nothing when it cannot within five seconds.
+# get NETWORK URL: what a client container on the network fetches; when the
+# client ran and could not fetch it within five seconds, `unnamed` for a name
+# the network's DNS does not give, `unreached` for an address no connection
+# reaches, or `error: WHY` for another of wget's complaints; and `no client:
+# WHY` when the client never ran, so that a failed launch is no proof of
+# isolation.
 get() {
-    docker run --rm --network "$1" "$img" /bin/busybox wget -T 5 -qO- "$2" 2> /dev/null
+    local said
+    said=$(docker run --rm --network "$1" "$img" /bin/busybox sh -c '
+        echo client
+        if said=$(/bin/busybox wget -T 5 -qO- "$1" 2>&1); then
+            echo "$said"
+        else
+            echo "error: $said"
+        fi' get "$2" 2> /dev/null) || {
+        echo "no client: docker run's status $?"
+        return
+    }
+    case $said in
+        client) ;;
+        client?*) printf '%s\n' "${said#client?}" | sed \
+            -e 's/^error: wget: bad address .*/unnamed/' \
+            -e 's/^error: wget: download timed out$/unreached/' \
+            -e 's/^error: wget: can.t connect to remote host .*: \(Connection refused\|Connection timed out\|No route to host\|Network is unreachable\|Host is unreachable\)$/unreached/' ;;
+        *) echo "no client: $said" | head -n 1 ;;
+    esac
 }
 
 # until_up COMMAND: until_ok for as long as a daemon takes to start again,
@@ -112,28 +134,35 @@ is "the host's routes and tailnet stay beside the bridges" "$ts" \
     "$(ip route get "$ts_addr" | sed -n 's/.* dev \([^ ]*\).*/\1/p')"
 
 srv_ip=$(docker inspect -f '{{(index .NetworkSettings.Networks "nk-a").IPAddress}}' nk-srv)
-is "another network cannot reach the container" "" "$(get nk-c "http://$srv_ip:8080/")"
-is "another network's DNS does not name it" "" "$(get nk-c http://nk-srv:8080/)"
+is "another network cannot reach the container" unreached "$(get nk-c "http://$srv_ip:8080/")"
+is "another network's DNS does not name it" unnamed "$(get nk-c http://nk-srv:8080/)"
 docker network connect nk-c nk-srv
 is "a container connected to a second network is reached there" served \
     "$(get nk-c http://nk-srv:8080/)"
 docker network disconnect nk-c nk-srv
-is "and not once it is disconnected" "" "$(get nk-c http://nk-srv:8080/)"
+is "and not once it is disconnected" unnamed "$(get nk-c http://nk-srv:8080/)"
 
 docker run -d --name nk-in --network nk-i "$img" /bin/busybox sh -c \
     '/bin/busybox mkdir /www; echo inside > /www/index.html; exec /bin/busybox httpd -f -p 8080 -h /www' \
     > /dev/null
 until_ok 'docker exec nk-in /bin/busybox wget -qO- http://127.0.0.1:8080/'
 is "an internal network reaches its own containers" inside "$(get nk-i http://nk-in:8080/)"
-is "an internal network has no default route" "" \
-    "$(docker run --rm --network nk-i "$img" /bin/busybox ip route | grep '^default')"
-is "an internal network reaches nothing outside" "" \
+routes=$(docker run --rm --network nk-i "$img" /bin/busybox ip route)
+is "a container of the internal network lists its routes" 0 "$?"
+is "an internal network has its own route and no default route" "1 0" \
+    "$(printf '%s\n' "$routes" | grep -c ' dev eth0 ') $(printf '%s\n' "$routes" | grep -c '^default')"
+is "an internal network reaches nothing outside" unreached \
     "$(get nk-i "http://192.0.2.2:$peer_port/source")"
 docker rm -f nk-in > /dev/null
 
 started=$(docker inspect -f '{{.State.StartedAt}}' nk-srv)
+invocation=$(show docker InvocationID)
 systemctl restart docker
+is "systemctl restart docker" 0 "$?"
+is "a new invocation of docker runs" "new active" \
+    "$([ -n "$invocation" ] && [ "$(show docker InvocationID)" != "$invocation" ] && echo new) $(show docker ActiveState)"
 until_up '[ "$(docker inspect -f "{{.State.StartedAt}}" nk-srv)" != "'"$started"'" ]'
+is "the restart policy starts the container after dockerd's restart" 0 "$?"
 until_up 'curl -fsS -m 5 http://127.0.0.1:$(docker port nk-srv 8080/tcp | sed -n "s/^127\.0\.0\.1://p")/'
 is "the published port serves again after dockerd's restart" served \
     "$(curl -fsS -m 5 "http://127.0.0.1:$(docker port nk-srv 8080/tcp |

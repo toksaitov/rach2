@@ -87,6 +87,13 @@ stat_of() {
     awk -v k="$2" '$1 == k { print $2 }' "$1"
 }
 
+# cpu_counts CGROUP: the periods, the throttled periods and the usage in us of
+# the cgroup's cpu.stat, from one read.
+cpu_counts() {
+    awk '$1 == "nr_periods" { p = $2 } $1 == "nr_throttled" { t = $2 }
+        $1 == "usage_usec" { u = $2 } END { print p, t, u }' "$1/cpu.stat"
+}
+
 # fill NAME KIB: take KiB of the store with files NAME.N of at most 1 GiB,
 # saying so as each is made.
 fill() {
@@ -147,17 +154,18 @@ docker run -d --name dk-cpu --cpus 0.25 --network none "$img" \
 cpu=$(cg dk-cpu)
 is "the container's cpu.max" "25000 100000" "$(cat "$cpu/cpu.max")"
 # runc's own start runs before it writes cpu.max, so the time is judged
-# over 20 periods once the container is throttled.
+# over at least 20 periods once the container is throttled, by the changes
+# of the three counters, each pair read from one read of cpu.stat.
 until_up '[ "$(stat_of "$cpu/cpu.stat" nr_throttled)" -ge 5 ]'
-periods=$(stat_of "$cpu/cpu.stat" nr_periods)
-used=$(stat_of "$cpu/cpu.stat" usage_usec)
-until_up '[ "$(stat_of "$cpu/cpu.stat" nr_periods)" -ge $((periods + 20)) ]'
-periods=$(($(stat_of "$cpu/cpu.stat" nr_periods) - periods))
-used=$(($(stat_of "$cpu/cpu.stat" usage_usec) - used))
-measure "cpu 0.25: periods=$periods usage_usec=$used" \
-    "throttled=$(stat_of "$cpu/cpu.stat" nr_throttled) of $(stat_of "$cpu/cpu.stat" nr_periods)"
-is "a busy container is throttled in each period" yes \
-    "$([ "$(stat_of "$cpu/cpu.stat" nr_throttled)" -ge $((periods + 5)) ] && echo yes)"
+is "a busy container is throttled" 0 "$?"
+read -r p0 t0 u0 <<< "$(cpu_counts "$cpu")"
+until_up '[ "$(stat_of "$cpu/cpu.stat" nr_periods)" -ge $((p0 + 20)) ]'
+read -r p1 t1 u1 <<< "$(cpu_counts "$cpu")"
+periods=$((p1 - p0)) throttled=$((t1 - t0)) used=$((u1 - u0))
+measure "cpu 0.25: periods=$periods throttled=$throttled usage_usec=$used"
+is "20 periods pass" yes "$([ "$periods" -ge 20 ] && echo yes)"
+is "a busy container is throttled in its periods, within a fifth" yes \
+    "$([ $((throttled * 5)) -ge $((periods * 4)) ] && [ "$throttled" -le "$periods" ] && echo yes)"
 is "and uses its quarter of a processor's time, within a fifth" yes \
     "$([ "$used" -le $((periods * 30000)) ] && [ "$used" -ge $((periods * 20000)) ] && echo yes)"
 docker pause dk-cpu > /dev/null
@@ -219,6 +227,7 @@ cost build docker build --provenance=false --no-cache --progress=plain -t dk:pre
 is "a two-stage build" 0 "$?"
 first=$(docker image inspect -f '{{.Id}}' dk:prev)
 docker build --provenance=false --progress=plain -t dk:prev /run/dk-build > /run/dk-cache.log 2>&1
+is "the build again" 0 "$?"
 is "the build again gives the same image" "$first" "$(docker image inspect -f '{{.Id}}' dk:prev)"
 is "from the cache of its RUN and COPY" 2 \
     "$(awk '/ (RUN|COPY) / { step[$1] = 1 } / CACHED$/ && step[$1] { ++n } END { print n + 0 }' \
@@ -262,9 +271,14 @@ cost build-layers docker build --provenance=false --progress=plain -t dk:layers 
 is "a build of two layers" 0 "$?"
 is "a container sees the second layer over the first" "$want" "$(layers dk:layers)"
 docker save dk:layers -o /run/dk-layers.tar
+is "docker save" 0 "$?"
 docker image rm dk:layers > /dev/null
+is "docker image rm" 0 "$?"
 docker builder prune -af > /dev/null
+is "docker builder prune" 0 "$?"
+is "the image is gone before its load" "" "$(docker image ls -q dk:layers)"
 docker load -i /run/dk-layers.tar > /dev/null
+is "docker load" 0 "$?"
 is "and so once the layers are extracted from a save" "$want" "$(layers dk:layers)"
 
 # A container's writes to the image's files stay its own.
@@ -310,14 +324,25 @@ used_now() {
     df -k --output=used "$D" | tail -1 | tr -d ' '
 }
 b0=$(used_k)
+is "no image dk:big before the load" "" "$(docker image ls -q dk:big)"
+dockerd=$(show docker MainPID)
+containerd=$(show containerd MainPID)
 docker load -i /run/dk-big.tar > /dev/null 2>&1 &
 load=$!
 until_up '[ $(($(used_now) - b0)) -ge 225280 ] || ! kill -0 $load'
-is "the load is cut short" running "$(kill -0 "$load" 2> /dev/null && echo running)"
+is "the load passes 220 MiB and is cut short" "past running" \
+    "$([ $(($(used_now) - b0)) -ge 225280 ] && echo past) $(kill -0 "$load" 2> /dev/null && echo running)"
 systemctl kill -s KILL docker.service containerd.service
+is "systemctl kill" 0 "$?"
+until_ok '! kill -0 "$dockerd" && ! kill -0 "$containerd"'
+is "dockerd and containerd die" "0 dead" \
+    "$? $(kill -0 "$dockerd" 2> /dev/null || kill -0 "$containerd" 2> /dev/null || echo dead)"
 wait "$load"
+loaded=$?
+is "the load ends with its daemon, unfinished" failed "$([ "$loaded" -ne 0 ] && echo failed)"
 measure "killed load: kib=$(($(used_k) - b0))"
 systemctl restart containerd docker
+is "systemctl restart containerd docker" 0 "$?"
 until_up 'docker info'
 is "after the killed load the previous image and the volume are whole" whole "$(kept)"
 if [ -n "$(docker image ls -q dk:big)" ]; then
@@ -325,7 +350,8 @@ if [ -n "$(docker image ls -q dk:big)" ]; then
         "$(docker run --rm --network none dk:big /bin/busybox sha256sum -c /big.sum > /dev/null; echo $?)"
 fi
 docker load -i /run/dk-big.tar > /dev/null
-is "the load again" 0 "$(docker run --rm --network none dk:big /bin/busybox sha256sum -c /big.sum > /dev/null; echo $?)"
+is "the load again" 0 "$?"
+is "and its image runs whole" 0 "$(docker run --rm --network none dk:big /bin/busybox sha256sum -c /big.sum > /dev/null; echo $?)"
 docker image rm dk:big > /dev/null
 docker image prune -f > /dev/null
 measure "after the killed load, removal and prune: kib=$(($(used_k) - b0))"
