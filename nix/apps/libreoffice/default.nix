@@ -26,11 +26,11 @@ let
     done
     test -x "$out/opt/libreoffice26.8/program/soffice"
   '';
-  # The vendor's entries of the three programs, which name every type each one
+  # The vendor's entries of the six programs, which name every type each one
   # opens, Microsoft's among them, with this launcher and the icon's own path.
   entries = pkgs.runCommand "libreoffice-entries" { } ''
     mkdir -p "$out/share/applications"
-    for app in writer calc impress; do
+    for app in writer calc impress draw math base; do
       icon="${package}/usr/share/icons/hicolor/128x128/apps/libreoffice26.8-$app.png"
       test -e "$icon"
       sed -e 's/^Exec=libreoffice26\.8 /Exec=libreoffice /' \

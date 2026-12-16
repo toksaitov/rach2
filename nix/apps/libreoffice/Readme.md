@@ -4,7 +4,7 @@ The module installs The Document Foundation's LibreOffice 26.8.3 for Linux amd64
 
 ## Use
 
-Open LibreOffice, Writer, Calc or Impress from Office or run `libreoffice [FILE ...]`. The base release has English menus. The installed Russian pack can be selected in Tools, Options, Languages and Locales, General. Restart LibreOffice after a change. The vendor does not offer a Kyrgyz interface pack for this release.
+Open LibreOffice, Writer, Calc, Impress, Draw, Math or Base from Office, double-click a document in the file manager, or run `libreoffice [FILE ...]`. The six programs' entries are the vendor's, which name every type each one opens, Microsoft's Word, Excel and PowerPoint documents among them. The base release has English menus. The installed Russian pack can be selected in Tools, Options, Languages and Locales, General. Restart LibreOffice after a change. The vendor does not offer a Kyrgyz interface pack for this release.
 
 ## Results
 
