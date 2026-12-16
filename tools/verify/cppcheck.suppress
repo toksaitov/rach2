@@ -61,8 +61,11 @@ unusedStructMember:*tests/musl/mountapimusl.c
 
 # The FUSE cases' wire.h and the cache case's notifications and ACL hold
 # Linux's FUSE records and its ACL's xattr form, which the kernel reads and
-# writes whole; the members the cases do not set hold their offsets.
+# writes whole; the members the cases do not set hold their offsets. The
+# cache case's cache.h holds the page the daemon and the client share, whose
+# members one file sets and the other reads.
 unusedStructMember:*tests/system/fuse/core/wire.h
+unusedStructMember:*tests/system/fuse/cache/cache.h
 unusedStructMember:*tests/system/fuse/cache/check.c
 unusedStructMember:*tests/system/fuse/cache/attrs.c
 
