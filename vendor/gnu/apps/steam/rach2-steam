@@ -84,24 +84,30 @@ protected()
     fi
 }
 
-# Fail unless $1, once its links are followed, is on the data partition, or
-# would be made there when it does not exist yet.
+# Succeed when $1, once its links are followed, is on the data partition, or
+# would be made there when it does not exist yet; otherwise set why to say
+# where it leads.
 on_volume()
 {
-    there=$(readlink -m -- "$1") || die "$1 cannot be followed"
+    there=$(readlink -m -- "$1") || {
+        why="$1 cannot be followed"
+        return 1
+    }
     while [ ! -e "$there" ]; do
         there=$(dirname -- "$there")
     done
-    [ "$(stat -c %d -- "$there")" = "$(stat -c %d -- "$VOLUME")" ] ||
-        die "$1 leads to $there, which is not on the data partition at $VOLUME"
+    [ "$(stat -c %d -- "$there")" = "$(stat -c %d -- "$VOLUME")" ] || {
+        why="$1 leads to $there, which is not on the data partition at $VOLUME"
+        return 1
+    }
 }
 
-# Fail unless every directory the client downloads or installs to is on the
-# data partition.
+# Succeed when every directory the client downloads or installs to in the
+# Steam directory $1 is on the data partition; otherwise set why.
 destinations()
 {
     for part in '' /package /steamapps /steamapps/common /steamapps/downloading; do
-        on_volume "$steam$part"
+        on_volume "$1$part" || return 1
     done
 }
 
@@ -135,6 +141,14 @@ running()
     [ -n "$pid" ] && kill -0 "$pid" 2> /dev/null
 }
 
+# Succeed when the path $1 is the directory $2 or inside it, the links of
+# both followed.
+inside()
+{
+    case $(readlink -m -- "$1")/ in "$(readlink -m -- "$2")"/*) return 0 ;; esac
+    return 1
+}
+
 # Succeed when the directory $1 is a Steam directory of the user's own, with
 # the client's script and programs as Valve's bootstrap unpacks them, and the
 # user's home and $lib are not inside it.
@@ -144,32 +158,55 @@ library()
         [ "$(stat -c %u -- "$1")" != "$uid" ]; then
         return 1
     fi
-    for inner in "$(readlink -f -- "$HOME")" "$lib"; do
-        case $inner/ in "$1"/*) return 1 ;; esac
-    done
+    ! inside "$HOME" "$1" && ! inside "$lib" "$1"
 }
 
-# Move the Steam directory $1, found at an earlier place, to $steam. A move
-# across file systems copies to a name of its own and renames it whole, so
-# that one cut short leaves the source as it was and is begun again at the
-# next start. The source goes once the copy is on the disk.
+# Move the Steam directory $1, found at an earlier place, to $steam, and
+# undo the move when the client would download off the data partition from
+# there, since a link the directory holds may lead elsewhere from its new
+# place. A move across file systems copies to a stage of its own, a
+# directory .Steam.moving.XXXXXX in $lib, and renames the copy whole, so that
+# one cut short leaves the source as it was. The next start removes such a
+# stage, unless the source is in it, and begins again. The source goes once
+# the copy is on the disk.
 move()
 {
+    src=$(readlink -f -- "$1") || die "$1 cannot be followed"
+    if inside "$lib" "$src"; then
+        die "$1 holds $lib, so it cannot be moved into it"
+    fi
     if [ -d "$steam" ] && [ -n "$(ls -A -- "$steam")" ]; then
         die "both $1 and $steam hold a Steam directory; keep one of them"
     fi
-    rm -rf -- "$lib/.Steam.moving"
-    if [ "$(stat -c %d -- "$1")" = "$(stat -c %d -- "$lib")" ]; then
+    for old in "$lib"/.Steam.moving.??????; do
+        if [ -d "$old" ] && [ ! -L "$old" ] && ! inside "$src" "$old"; then
+            rm -rf -- "$old"
+        fi
+    done
+    if [ "$(stat -c %d -- "$src")" = "$(stat -c %d -- "$lib")" ]; then
         rmdir -- "$steam" 2> /dev/null || :
-        mv -T -- "$1" "$steam"
+        mv -T -- "$src" "$steam"
+        if ! destinations "$steam"; then
+            mv -T -- "$steam" "$src"
+            die "$1 was not moved: $why"
+        fi
     else
-        room "$(du -sk -- "$1" | awk '{ print $1 }')"
+        room "$(du -sk -- "$src" | awk '{ print $1 }')"
         echo "rach2-steam: moving $1 to $steam" >&2
-        cp -a -- "$1" "$lib/.Steam.moving"
+        stage=$(mktemp -d -- "$lib/.Steam.moving.XXXXXX")
+        trap 'rm -rf -- "$stage"' EXIT
+        trap 'exit 1' HUP INT TERM
+        cp -a -- "$src" "$stage/Steam"
         rmdir -- "$steam" 2> /dev/null || :
-        mv -T -- "$lib/.Steam.moving" "$steam"
+        mv -T -- "$stage/Steam" "$steam"
+        if ! destinations "$steam"; then
+            mv -T -- "$steam" "$stage/Steam"
+            die "$1 was not moved: $why"
+        fi
+        rmdir -- "$stage"
+        trap - EXIT HUP INT TERM
         sync -f -- "$steam"
-        rm -rf -- "$1"
+        rm -rf -- "$src"
     fi
 }
 
@@ -250,7 +287,7 @@ if [ -z "${bytes+set}" ] && running; then
 fi
 volume
 protected
-destinations
+destinations "$steam" || die "$why"
 if [ -n "${bytes+set}" ]; then
     room $(((bytes + 1023) / 1024))
     echo "rach2-steam: $lib has room for $bytes bytes and the reserve of $RESERVE_MIB MiB"
@@ -263,7 +300,11 @@ if [ -f "$link/ubuntu12_32/steamui.so" ]; then
 else
     room 0
 fi
+# One start at a time places the Steam directory: a second one waits here
+# until the first has moved it, and finds it in place. The client does not
+# keep the lock.
+exec 9< "$lib"
+flock 9 || die "$lib cannot be locked"
 place
-# A directory that was moved here may hold links of its own.
-destinations
+exec 9<&-
 exec /usr/bin/steam "$@"

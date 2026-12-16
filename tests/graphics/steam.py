@@ -430,7 +430,7 @@ class Case:
             pause(0.2)
         if not LINK.is_symlink() or os.readlink(LINK) != str(STEAM):
             raise Failed("%s is not a link to %s" % (LINK, STEAM))
-        if not (STEAM / "steam.sh").is_file() or (LIB / ".Steam.moving").exists():
+        if not (STEAM / "steam.sh").is_file() or any(LIB.glob(".Steam.moving.*")):
             raise Failed("the bootstrap did not move whole to %s" % STEAM)
         self.launch()
         self.signin("update")
