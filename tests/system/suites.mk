@@ -1931,17 +1931,20 @@ $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
 # tests/system/containers/runtime as the /sbin/init of its RAM root.
 #
 # `tests/run virtiofs`: the host's files and its store of Nix packages shared
-# with guests through virtiofs and the pinned virtiofsd: on each architecture,
-# a read-only share of a directory read, mapped, listed and run from, refused
-# every change, and left after its daemon dies under a waiting lookup; and on
-# x86-64, two guests running a program of Nix from one store, each through a
-# daemon of its own that holds a root of the host's collector, while the
-# collector deletes other paths, one going on when the other's daemon dies and
-# that one starting again, the paths freed after the last guest, and the share
-# measured against a copy of the store on a guest's disk. They are the cases
-# of tests/cases/host.virtiofs.json, each a case of
-# tests/system/virtiofs/run.sh, whose guests boot the RAM roots made below.
-SOLE_INITS = cgroup2 cgroup2-limits containers devbpf fuse fuse-cache overlay virtiofs virtiofs-store
+# with guests through virtiofs and the pinned virtiofsd: on each architecture, a
+# read-only share of a directory read, mapped, listed and run from, refused
+# every change, and left after its daemon dies under a waiting lookup, and a
+# writable share changed by the guest and the host at once, whose answered
+# writes outlive its daemon and a new device's mount; and on x86-64, two guests
+# running a program of Nix from one store, each through a daemon of its own that
+# holds a root of the host's collector, while the collector deletes other paths,
+# one going on when the other's daemon dies and that one starting again, the
+# paths freed after the last guest, and the share measured against a copy of the
+# store on a guest's disk. They are the cases of tests/cases/host.virtiofs.json,
+# each a case of tests/system/virtiofs/run.sh, whose guests boot the RAM roots
+# made below.
+SOLE_INITS = cgroup2 cgroup2-limits containers devbpf fuse fuse-cache overlay virtiofs virtiofs-store \
+             virtiofs-write
 SOLE_GUESTS = $(addprefix $(ARCH_BUILD)/utils/sbin/,$(SOLE_INITS:%=%-guest) containers-probe)
 $(ARCH_BUILD)/utils/sbin/cgroup2-guest: tests/cases/machine/cgroup2_guest.c
 $(ARCH_BUILD)/utils/sbin/cgroup2-limits-guest: tests/system/limits/check.c
@@ -1954,6 +1957,7 @@ $(ARCH_BUILD)/utils/sbin/fuse-cache-guest: \
 $(ARCH_BUILD)/utils/sbin/overlay-guest: tests/system/containers/overlay/check.c
 $(ARCH_BUILD)/utils/sbin/virtiofs-guest: tests/system/virtiofs/check.c
 $(ARCH_BUILD)/utils/sbin/virtiofs-store-guest: tests/system/virtiofs/store.c
+$(ARCH_BUILD)/utils/sbin/virtiofs-write-guest: tests/system/virtiofs/write.c
 $(SOLE_GUESTS): $(LIBC_STAMP)
 	@mkdir -p $(@D)
 	$(CROSS_PREFIX)gcc $(ARCH_CFLAGS) $(ARCH_LDFLAGS) -O2 -Wall -Wextra -Werror \

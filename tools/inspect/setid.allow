@@ -80,6 +80,11 @@ trusted file 0755:0:0 /sbin/init build/utils/sbin/virtiofs-store-guest
 sentinel /sbin/init 0755:0:0
 init virtiofs-store-guest
 
+manifest virtiofs-write-test
+trusted file 0755:0:0 /sbin/init build/utils/sbin/virtiofs-write-guest
+sentinel /sbin/init 0755:0:0
+init virtiofs-write-guest
+
 # The overlay fixture runs a single init from a RAM root.
 manifest overlay-test
 trusted file 0755:0:0 /sbin/init build/utils/sbin/overlay-guest
