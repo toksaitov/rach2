@@ -67,6 +67,7 @@ struct paste {
     struct paste *next;
     uint32_t id;
     int complete;
+    int refused;    /* a path climbs out of it with `..`, so it is shown empty */
     uint32_t count; /* that came, those left out too */
     struct pasted *file;
     size_t n;
@@ -1012,10 +1013,15 @@ static void handle_drive(const struct rdp_file_drive *m)
     pthread_mutex_unlock(&lock);
 }
 
-/** Whether a path of the client's can be shown: every name in it is one. */
+/**
+ * Whether a path of the client's can be shown: 1 when every name in it is one,
+ * 0 when one is empty, `.`, longer than a name may be or has a control
+ * character, and -1 when one is `..`, which would climb out of its list.
+ */
 static int good_path(const char *path)
 {
     const char *end;
+    int good = 1;
 
     for (;; path = end + 1) {
         const char *s;
@@ -1023,13 +1029,15 @@ static int good_path(const char *path)
 
         end = strchrnul(path, '/');
         len = (size_t)(end - path);
-        if (!len || len > 255 || (len <= 2 && strncmp(path, "..", len) == 0))
-            return 0;
+        if (len == 2 && strncmp(path, "..", 2) == 0)
+            return -1;
+        if (!len || len > 255 || (len == 1 && *path == '.'))
+            good = 0;
         for (s = path; s < end; s++)
             if ((unsigned char)*s < ' ' || *s == 0x7f)
-                return 0;
+                good = 0;
         if (!*end)
-            return 1;
+            return good;
     }
 }
 
@@ -1044,13 +1052,17 @@ static void free_paste(struct paste *p)
     free(p);
 }
 
-/** Add the files of a message to a list that nobody sees yet. */
+/**
+ * Add the files of a message to a list that nobody sees yet. A path with a
+ * `..` refuses the whole list, a path that cannot be shown is left out.
+ */
 static void add_pasted(struct paste *p, const uint8_t *data, size_t len)
 {
     while (len >= sizeof(struct rdp_file_entry)) {
         struct rdp_file_entry e;
         struct pasted *f;
         char *path;
+        int good;
 
         memcpy(&e, data, sizeof(e));
         if (e.len >= RDP_FILE_PATH || RDP_FILE_ENTRY_SIZE(e.len) > len)
@@ -1059,7 +1071,10 @@ static void add_pasted(struct paste *p, const uint8_t *data, size_t len)
         data += RDP_FILE_ENTRY_SIZE(e.len);
         len -= RDP_FILE_ENTRY_SIZE(e.len);
         p->count++;
-        if (!path || !good_path(path)) {
+        good = path ? good_path(path) : 0;
+        if (good < 0)
+            p->refused = 1;
+        if (good <= 0 || p->refused) {
             free(path);
             continue;
         }
@@ -1106,6 +1121,8 @@ static void handle_paste(const struct rdp_msg *m)
     if (p && !p->complete) {
         add_pasted(p, m->body + sizeof(*h), m->hdr.len - sizeof(*h));
         if (!(m->hdr.flags & RDP_MSG_MORE)) {
+            while (p->refused && p->n)
+                free(p->file[--p->n].path);
             if (p->n)
                 qsort(p->file, p->n, sizeof(p->file[0]), by_path);
             p->complete = 1;
