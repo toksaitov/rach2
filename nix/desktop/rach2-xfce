@@ -10,7 +10,8 @@
 # fragment of /etc/rach2/session.d in order, which may export variables for
 # the whole session, such as the user's language. It copies any missing labwc
 # default of /etc/xdg/rach2-xfce/labwc into ~/.config/xfce4/labwc, which the
-# user may then change, and runs labwc with xfce4-session as its primary
+# user may then change, and replaces a copy of rc.xml that nobody changed
+# since an earlier default. It runs labwc with xfce4-session as its primary
 # client, so that logging out of Xfce ends the compositor. Run again with
 # --session, as that client, it gives the user's systemd and D-Bus the
 # session's variables, marks a dark theme as dark for the portals, starts the
@@ -71,6 +72,15 @@ export MOZ_ENABLE_WAYLAND=1
 
 config=$XDG_CONFIG_HOME/xfce4/labwc
 mkdir -p "$config"
+# A copy of rc.xml that still holds a former default, which nobody changed,
+# takes the current one; rc.xml.former lists their digests.
+if [ -f "$config/rc.xml" ] && [ ! -L "$config/rc.xml" ]; then
+    sum=$(sha256sum "$config/rc.xml" 2> /dev/null || :)
+    sum=${sum%% *}
+    if [ -n "$sum" ] && grep -q "^$sum " "$defaults/labwc/rc.xml.former"; then
+        rm -f "$config/rc.xml"
+    fi
+fi
 for file in rc.xml environment autostart; do
     if [ ! -e "$config/$file" ] && [ ! -L "$config/$file" ]; then
         cp "$defaults/labwc/$file" "$config/$file"

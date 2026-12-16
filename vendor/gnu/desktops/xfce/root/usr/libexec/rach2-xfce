@@ -48,6 +48,15 @@ esac
 
 config=$XDG_CONFIG_HOME/xfce4/labwc
 mkdir -p "$config"
+# A copy of rc.xml that still holds a former default, which nobody changed,
+# takes the current one; rc.xml.former lists their digests.
+if [ -f "$config/rc.xml" ] && [ ! -L "$config/rc.xml" ]; then
+    sum=$(sha256sum "$config/rc.xml" 2> /dev/null || :)
+    sum=${sum%% *}
+    if [ -n "$sum" ] && grep -q "^$sum " "$defaults/labwc/rc.xml.former"; then
+        rm -f "$config/rc.xml"
+    fi
+fi
 for file in rc.xml environment autostart; do
     if [ ! -e "$config/$file" ] && [ ! -L "$config/$file" ]; then
         cp "$defaults/labwc/$file" "$config/$file"

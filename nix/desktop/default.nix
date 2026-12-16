@@ -381,6 +381,7 @@ in
 
         environment.etc = {
           "xdg/rach2-xfce/labwc/rc.xml".source = defaults + "/labwc/rc.xml";
+          "xdg/rach2-xfce/labwc/rc.xml.former".source = defaults + "/labwc/rc.xml.former";
           "xdg/rach2-xfce/labwc/environment".source = defaults + "/labwc/environment";
           "xdg/rach2-xfce/labwc/autostart".source = defaults + "/labwc/autostart";
           "xdg/rach2-xfce/xfce4/panel/default.xml".source = panel;
