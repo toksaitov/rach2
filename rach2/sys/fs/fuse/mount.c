@@ -261,7 +261,7 @@ static int fuse_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags
         kfree(fs);
         return -EINVAL;
     }
-    rc = fuse_conn_userns(fs->conn) == (struct userns *)ns_of(current_proc, NS_USER) ? 0 : -EINVAL;
+    rc = fuse_conn_userns(fs->conn) == proc_userns(current_proc) ? 0 : -EINVAL;
     if (!rc) {
         rc = take_subtype(mnt, &o);
     }
