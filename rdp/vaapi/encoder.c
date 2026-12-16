@@ -364,11 +364,15 @@ static int convert_cpu(struct h264 *h, const struct rdp_frame *src)
             return encode_error(rc);
         images[i] = (struct rdp_nv12){f->data[0], f->data[1], f->linesize[0], f->linesize[1]};
     }
-    if (damage.full)
+    if (damage.full) {
         rdp_pack_nv12(src, h->config.codec, h->width, h->height, &images[0], aux);
-    else
-        for (i = 0; i < (unsigned)damage.n; i++)
+        h->time.converted = (uint64_t)h->width * h->height;
+    } else {
+        for (i = 0; i < (unsigned)damage.n; i++) {
             rdp_pack_nv12_rect(src, h->config.codec, h->width, &images[0], aux, &damage.rect[i]);
+            h->time.converted += (uint64_t)damage.rect[i].w * damage.rect[i].h;
+        }
+    }
     for (i = 0; i < h->uploads; i++)
         rdp_damage_merge(&h->upload[i].pending, &damage);
     h->cpu_seq = src->seq;
@@ -554,6 +558,8 @@ static int upload420(struct h264 *h, AVFrame *gpu, const AVFrame *cpu, VASurface
         rdp_damage_full(&h->upload[i].pending);
     }
     d = &h->upload[i].pending;
+    h->time.upload = 1;
+    h->time.surface = id;
     if (!d->full && !d->n)
         return 0;
     mapped = av_frame_alloc();
@@ -607,6 +613,8 @@ static int convert(struct h264 *h, const struct rdp_frame *src)
             if (rc < 0)
                 return encode_error(rc);
             h->time.copied += (uint64_t)h->width * h->height * 3 / 2;
+            h->time.upload = 2;
+            h->time.surface = surfaces[i];
         }
     }
     if (h->path == PRIME)
