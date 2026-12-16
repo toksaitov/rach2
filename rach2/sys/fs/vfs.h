@@ -638,7 +638,26 @@ struct vfs_mount {
     void (*show_options)(const struct vfs_mount *, vfs_option_emit, void *);
     int state;
     struct vfs_mount *parent;
+    /* The mounts whose `parent` it is, oldest first, linked through
+     * `sibling` and `sibling_prev`, so that a walk of a tree reads the
+     * mounts on each of its mounts and not the whole table (vfs_prop.c), as
+     * Linux's `mnt_mounts` does. `listed_on` is the mount whose list holds
+     * this one: its parent, or NULL once that record is freed with this one
+     * still on it. Changed with `parent` (`mount_attach` in vfs.c), under
+     * the big lock. */
+    struct vfs_mount *children;
+    struct vfs_mount *children_last;
+    uint32_t nameless; /* of `children`, those that cover no node */
+    struct vfs_mount *sibling;
+    struct vfs_mount *sibling_prev;
+    struct vfs_mount *listed_on;
     void *covered;
+    /* The next mount in the chain of the hash that finds a mount by its
+     * parent and the node it covers (`vfs_mount_chain`), as Linux's
+     * `lookup_mnt` does, and the link that points at this one, NULL while
+     * it covers no node. Changed with `covered`, under the big lock. */
+    struct vfs_mount *hash_next;
+    struct vfs_mount **hash_at;
     /* Its place, the path of what it covers from the root of the mount
      * table, at most VFS_COVERED_PATH_MAX bytes: a string of the record
      * (vfs_tree.h). */

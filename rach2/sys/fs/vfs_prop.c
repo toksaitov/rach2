@@ -110,19 +110,21 @@ static int in_use(const struct vfs_mount *m)
 }
 
 /** Link the mount `top`, and the mounts below it that the namespace which
- * sees it sees, through `tree_next`, each after the one it is on. */
-static void tree_gather(struct vfs_mount *top)
+ * sees it sees, through `tree_next`, each after the one it is on. Of the
+ * mounts on `top` itself, with `dir`, only those at the place the first
+ * `len` bytes of `dir` name or below it, and what is on them, as Linux's
+ * `copy_tree` takes only the children of the source under its dentry: a
+ * bind of one directory then reads none of the other mounts on its mount. */
+static void tree_gather(struct vfs_mount *top, const char *dir, uint32_t len)
 {
     uint32_t id = (uint32_t)vfs_mount_ns_id(top);
-    struct vfs_mount *at, *last = top;
-    int i;
+    struct vfs_mount *at, *c, *last = top;
 
     top->tree_next = NULL;
     for (at = top; at; at = at->tree_next) {
-        for (i = 0; i < vfs_mount_slots(); i++) {
-            struct vfs_mount *c = vfs_mount_at(i);
-
-            if (c && c != top && c->parent == at && in_use(c) && idset_has(&c->ns_seen, id)) {
+        for (c = at->children; c; c = c->sibling) {
+            if (c != top && in_use(c) && idset_has(&c->ns_seen, id) &&
+                (at != top || !dir || place_in(c->covered_path, dir, len))) {
                 c->tree_next = NULL;
                 last->tree_next = c;
                 last = c;
@@ -133,7 +135,7 @@ static void tree_gather(struct vfs_mount *top)
 
 void vfs_tree_list(struct vfs_mount *top, int rec)
 {
-    tree_gather(top);
+    tree_gather(top, NULL, 0);
     if (!rec) {
         top->tree_next = NULL;
     }
@@ -569,15 +571,17 @@ static int spread_from(struct vfs_mount *top, struct vfs_mount *parent, void *co
     return rc;
 }
 
-/** The mount other than `m` at the place of `m` on its parent, or NULL. */
+/** The mount other than `m` at the place of `m` on its parent, or NULL:
+ * on the chain of that place in the hash, or for a nameless one among the
+ * mounts on the parent. */
 static struct vfs_mount *same_place(const struct vfs_mount *m)
 {
-    int i;
+    struct vfs_mount *c = !m->parent   ? NULL
+                          : m->covered ? vfs_mount_chain(m->parent, m->covered)
+                                       : m->parent->children;
 
-    for (i = 0; m->parent && i < vfs_mount_slots(); i++) {
-        struct vfs_mount *c = vfs_mount_at(i);
-
-        if (c && c != m && c->parent == m->parent && c->covered == m->covered && in_use(c) &&
+    for (; c; c = m->covered ? c->hash_next : c->sibling) {
+        if (c != m && c->parent == m->parent && c->covered == m->covered && in_use(c) &&
             (m->covered || place_is(c->covered_path, m->covered_path))) {
             return c;
         }
@@ -647,12 +651,11 @@ int vfs_tree_bind(struct vfs_mount *top, struct vfs_mount *from, const char *ful
     }
     k_memcpy(front, top->covered_path, vfs_place_len(top));
     front[vfs_place_len(top)] = '\0';
-    tree_gather(from);
+    tree_gather(from, full, len);
     from->twin = top;
     for (c = from->tree_next; c && rc == 0; c = c->tree_next) {
         c->twin = NULL;
-        if (!c->parent->twin || c == top || c == skip || (c->unbindable && !all) ||
-            (c->parent == from && !place_in(c->covered_path, full, len))) {
+        if (!c->parent->twin || c == top || c == skip || (c->unbindable && !all)) {
             continue;
         }
         n = vfs_mount_clone(c, c->parent->twin, c->covered,
@@ -807,7 +810,7 @@ int vfs_tree_move(struct vfs_mount *m, struct vfs_mount *parent, void *covered, 
     struct vfs_mount *t;
     int rc = was ? 0 : -ENOMEM;
 
-    tree_gather(m);
+    tree_gather(m, NULL, 0);
     for (t = m; t; t = t->tree_next) {
         t->place_next = t == m ? vfs_text_copy(path) : twin_place(m, t, path);
         rc = t->place_next ? rc : -ENOMEM;
@@ -848,16 +851,21 @@ int vfs_tree_move(struct vfs_mount *m, struct vfs_mount *parent, void *covered, 
 
 /* Unmounting. */
 
+/** A bind is never the base of another, so only a base's binds are
+ * searched for in the table. */
 uint32_t vfs_mount_users(const struct vfs_mount *m)
 {
     uint32_t n = m->refs - m->picks;
+    const struct vfs_mount *c;
     int i;
 
-    for (i = 0; i < vfs_mount_slots(); i++) {
-        const struct vfs_mount *c = vfs_mount_at(i);
-
+    for (c = m->children; c; c = c->sibling) {
+        n -= (uint32_t)(c != m && c->on_parent);
+    }
+    for (i = 0; !m->bind_of && i < vfs_mount_slots(); i++) {
+        c = vfs_mount_at(i);
         if (c && c != m) {
-            n -= (uint32_t)(c->bind_of == m) + (uint32_t)(c->parent == m && c->on_parent);
+            n -= (uint32_t)(c->bind_of == m);
         }
     }
     return n;
@@ -867,15 +875,14 @@ uint32_t vfs_mount_users(const struct vfs_mount *m)
  * of `m` is no such mount, and `*over` has it, or NULL. */
 static int has_mounts(const struct vfs_mount *m, struct vfs_mount **over)
 {
-    int i, n = 0;
+    struct vfs_mount *c;
+    int n = 0;
 
     if (over) {
         *over = NULL;
     }
-    for (i = 0; i < vfs_mount_slots(); i++) {
-        struct vfs_mount *c = vfs_mount_at(i);
-
-        if (!c || c->parent != m || vfs_mount_unseen(c)) {
+    for (c = m->children; c; c = c->sibling) {
+        if (vfs_mount_unseen(c)) {
             continue;
         }
         if (over && c->covered && c->covered == m->root) {
@@ -960,15 +967,13 @@ void vfs_umount_mark(struct vfs_mount *m)
  * its root, and it is not locked to a parent that stays. */
 static int asked_goes(const struct vfs_mount *q)
 {
-    int i;
+    const struct vfs_mount *c;
 
     if (q->locked && q->parent->mark != MARK_GOES) {
         return 0;
     }
-    for (i = 0; i < vfs_mount_slots(); i++) {
-        const struct vfs_mount *c = vfs_mount_at(i);
-
-        if (c && c->parent == q && !vfs_mount_unseen(c) && c->mark != MARK_GOES &&
+    for (c = q->children; c; c = c->sibling) {
+        if (!vfs_mount_unseen(c) && c->mark != MARK_GOES &&
             !(c->covered && c->covered == q->root)) {
             return 0;
         }
