@@ -4055,18 +4055,21 @@ static int32_t proc_fd_reopen_device(fd_entry_t *src, int flags)
 }
 
 static int32_t proc_fd_open_from(const struct vpath *vp, process_t *p, fd_entry_t *src, int flags);
+static int32_t synth_path_reopen(const fd_entry_t *src, int flags);
 
 /**
  * open(2) of /proc/PID/fd/N, which /dev/fd/N, /dev/stdin, /dev/stdout and
  * /dev/stderr are for the caller, following the link to what the descriptor
  * is open on, as Linux does. A file or directory is opened again
  * (`proc_fd_reopen`), with its description held across the sleeps of that
- * open, since another thread may close the descriptor meanwhile, and so is
- * a device of /dev (`proc_fd_reopen_device`). Anything else, a pipe, a
- * socket or a terminal, has the descriptor's own description shared with
- * the new one (`proc_fd_share`), when the descriptor has the access asked
- * for and is no O_DIRECTORY open of what is not a directory; Linux opens a
- * pipe's other end for the other access, and this answers EACCES. Returns
+ * open, since another thread may close the descriptor meanwhile, and so are
+ * a device of /dev (`proc_fd_reopen_device`) and a file of /proc, /sys or
+ * /dev that an O_PATH descriptor names (`synth_path_reopen`). Anything
+ * else, a pipe, a socket or a terminal, has the descriptor's own
+ * description shared with the new one (`proc_fd_share`), when the
+ * descriptor has the access asked for and is no O_DIRECTORY open of what is
+ * not a directory; Linux opens a pipe's other end for the other access, and
+ * this answers EACCES. Returns
  * the new descriptor, or a negative errno: an error of `proc_fd_entry`,
  * -EACCES, -ENOTDIR, or the open's.
  */
@@ -4121,6 +4124,9 @@ static int32_t proc_fd_open_from(const struct vpath *vp, process_t *p, fd_entry_
     }
     if (src->type == FD_TYPE_DEVICE && src->dev) {
         return proc_fd_reopen_device(src, flags);
+    }
+    if (src->type == FD_TYPE_SYNTH_PATH && src->priv && src->ofd && src->ofd->synth_mnt) {
+        return synth_path_reopen(src, flags);
     }
     if ((src->flags & FD_FLAG_PATH) || (acc != 1 && !(src->flags & FD_FLAG_READ)) ||
         (acc != 0 && !(src->flags & FD_FLAG_WRITE))) {
@@ -5627,6 +5633,35 @@ static int synth_read_only(const struct vfs_ref *ref, int flags)
     if ((flags & O_TRUNC) || vfs_sb_rdonly(ref->mnt))
         return -EROFS;
     return access_synth_ref(ref, vp, NULL, open_want(flags), 0, AT_EACCESS);
+}
+
+/**
+ * Open anew, with `flags`, the synthetic file that the O_PATH descriptor
+ * `src` names, as Linux's open of /proc/PID/fd/N opens its source's dentry
+ * again: the file's mode and owner are judged as an open of its path judges
+ * them (`access_synth_ref`), on the mount the descriptor was opened through,
+ * which the new description keeps. runc reads /proc/self/setgroups so,
+ * through the O_PATH descriptor libpathrs opened. A descriptor or a
+ * negative errno.
+ */
+static int32_t synth_path_reopen(const fd_entry_t *src, int flags)
+{
+    const struct synth_path *sp = (const struct synth_path *)src->priv;
+    struct vpath vp = sp->vp;
+    struct vfs_ref ref;
+    int32_t rc;
+
+    ref.mnt = src->ofd->synth_mnt;
+    ref.node = src->ofd->synth_node;
+    rc = synth_read_only(&ref, flags);
+    if (rc == 0) {
+        rc = access_synth_ref(&ref, &vp, NULL, open_want(flags), 0, AT_EACCESS);
+    }
+    if (rc == 0) {
+        rc = open_synth_node(&ref, &vp, flags);
+    }
+    synth_mount_record(rc, &ref, &vp, flags);
+    return rc;
 }
 
 /**
