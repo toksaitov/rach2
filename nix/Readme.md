@@ -64,7 +64,13 @@ From the Mac, start the guest in a shell of the testing host, as `tools/dev/test
 
 ### On a machine
 
-The system lives on the data partition of a machine that Rach2 is installed on, beside the installed GNU root, which stays the fallback. Its root is an ext2 image, `/data/nixos/root.ext2`, in which the system keeps `/etc`, `/var` and `/root`; its store is `/data/nix` and its homes `/data/home`. `make ARCH=x86_64 nix-root` builds the image for the generation it has just built, 4 GiB unless `NIX_ROOT_SIZE` says otherwise, in a sparse file. Once the generation's closure is in `/data/nix/store`, registered in the database under `/data/nix/var/nix`, and the image is in its place, the candidate is made to boot it, from the GNU root:
+The system lives on the data partition of a machine that Rach2 is installed on, beside the installed GNU root, which stays the fallback. Its root is an ext2 image, `/data/nixos/root.ext2`, in which the system keeps `/etc`, `/var` and `/root`; its store is `/data/nix` and its homes `/data/home`. `make ARCH=x86_64 nix-root` builds the image for the generation it has just built, 4 GiB unless `NIX_ROOT_SIZE` says otherwise, in a sparse file. On the machine, [boot/stage.sh](boot/stage.sh) puts it all in place from the GNU root, with Nix there: the generation's closure from the cache in `/data/nix/store`, registered in the database under `/data/nix/var/nix`, the system profile, `/data/home` and the image, which it builds with the nix-init program it is given:
+
+```sh
+sh nix/boot/stage.sh nix-init /nix/store/HASH-nixos-system-rach2-27.05pre-git /data --from http://MAC:8093
+```
+
+Then the candidate is made to boot the image, from the GNU root:
 
 ```sh
 bootctl fallback                        # the fallback gets this kernel
@@ -183,9 +189,11 @@ On the reference, `compat/example.nix` works: Debian's xterm 398-1 for amd64, st
 * Rach2's sound devices are OSS, and WirePlumber finds ALSA devices alone, so on Rach2 PipeWire has no sound device yet.
 * The panel's Switch User does nothing, since no display manager serves it.
 * The hashes of the development passwords, from `krffs/shadow`, are in the store, which every account reads.
-* The installed system's own switches, power cuts and checks have run on made-up generations in QEMU, and its checks on the reference, but not yet together on a machine.
+* The installed system's switches, power cuts and checks have run together in QEMU, with the console's system of `systemd/console.nix`, but not yet on the Lenovo.
 * A health check that fails while somebody is signed in leaves the machine up, marked as failed; its next boot starts what ran before.
 
 ## Tests
 
 `ARCH=x86_64 tests/run nix-boot` runs each case of [boot/check.py](boot/check.py) in QEMU as a case of [`host.nix-boot.json`](../tests/cases/host.nix-boot.json), and `make ARCH=x86_64 nix-boot-check` runs them by hand, one after another: it gives a copy of the installer's test disk a root image and a store of made-up generations, boots it through GRUB, and types at the console what a person would. `NIX_CASES='switch powercut'` runs some of the cases. `switch` publishes, adopts and rolls back, `commands` runs bootctl's other commands and finds the image still named, `textentry` boots the image from the submenu's entry, `badcandidate` and `failedmark` boot generations that do not come up, the cases named `powercut` end the machine and damage the data partition or the image, `cut_publish` and `cut_healthy` cut the power before each step that reaches the disk, and `memory` boots the root in memory twice. Under KVM each takes about half a minute, and the two that cut at each step several minutes.
+
+`python3 -I tests/system/generations/check.py` does the same with the real system, systemd as process 1, on the testing host, which has Nix: it builds the four generations of [its default.nix](../tests/system/generations/default.nix), stages the first on a copy of the installer's test disk with `boot/stage.sh`, serves the others from a binary cache of its own through `tools/nix/server.py`, and installs, fetches, switches, rolls back and cuts the power at the console. `--list` names its cases: a switch and a rollback, a generation that fails its checks, a candidate damaged on the disk and mended from the cache, a cache out of reach and a full disk, the root in memory, and power cuts in a transfer, before each step of publishing and of recording a boot that passed, and at points of a candidate's first boot, and `trial`, the Lenovo's trial as its step runs it, with the fallback the default and nothing committed. It needs what `nix-boot-check` needs, and `make ARCH=x86_64 nix-generations-check` runs it. Under TCG a case takes three to four minutes, and one that cuts the power eight to twelve.
