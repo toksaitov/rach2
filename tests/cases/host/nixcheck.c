@@ -94,6 +94,7 @@ int main(int argc, char **argv)
     if (s->made != NULL)
         run[n++] = made;
     run[n++] = argv[2];
+    run[n] = NULL;
     rc = native_run(&test, run);
     verdict(why, sizeof(why));
     snprintf(pass, sizeof(pass), "%s: %s: pass", s->says, argv[2]);
