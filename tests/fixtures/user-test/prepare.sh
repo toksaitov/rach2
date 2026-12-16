@@ -48,8 +48,9 @@
 # to the list, ./user-test.nix, a file of its own. The modules come from a
 # copy of this tree's, /root/user-test/tree. -t names the tree on the machine
 # that its configuration is made from, when that already imports one of
-# them: a module read from two places is defined twice. /root/user-test/system
-# has the changes that U3 and U4 make.
+# them: a module read from two places is defined twice. On a machine that a
+# release installed it is the directory that the link /etc/nixos/rach2 leads
+# to. /root/user-test/system has the changes that U3 and U4 make.
 #
 # The tester's side needs git and an ffmpeg with libx264, or Nix to get them.
 # The exit status is 0 when all was done, 1 when a step failed and 2 for a

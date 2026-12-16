@@ -105,7 +105,9 @@ reboot
 
 The new system checks itself at each boot (`rach2-health.service`). When `rach2-generation status` says `healthy` for the running generation, `rach2-bootctl commit` makes it the default. Until then each other boot starts the GNU root. `bootctl` is named `rach2-bootctl` in this system, and its page rach2-bootctl(8), since systemd has a `bootctl` of its own.
 
-The first boot puts `system.nix` and `configuration.nix` in `/etc/nixos`. `system.nix` gives `nixos-rebuild` the pinned system definition that was installed. Edit `configuration.nix` to change the machine. Its `imports` list includes the modules it was built with. To add a module, write it in `/etc/nixos` and add its path, such as `./local.nix`, to that list. Both kinds of root keep the directory and its edits through a reboot or a switch.
+`/etc/nixos` has the definition that `nixos-rebuild` builds. `configuration.nix` is the machine's own: the first boot puts it there, and nothing changes it afterwards but its administrator. To add a module, write it in `/etc/nixos` and add its path, such as `./local.nix`, to the `imports` list. The other three are the running generation's, links into the store that a release, a switch or a rollback replaces, so that a rebuild always uses the sources that came with the system: `system.nix`, the pinned definition; `release.nix`, the modules the release chose, which `configuration.nix` imports; and `rach2`, those sources. An administrator who wants other programs than the release's takes `./release.nix` out of the list and names modules such as `./rach2/nix/apps/java`. Both kinds of root keep the directory and its edits through a reboot or a switch.
+
+A release installs its own generation, without the administrator's additions, and leaves `configuration.nix` as it was; `nixos-rebuild boot && reboot` after it brings them back on the new sources.
 
 As root, run `rach2-profile system build` to build the configuration without switching. To try it at the next boot or return to the generation before, run:
 
@@ -167,6 +169,8 @@ Passwords are the configuration's then: `users.mutableUsers` is off, and one set
 | `system/module.nix` | what Rach2 and the reference share; a part that both run is imported here |
 | `system/rach2.nix` | what only Rach2 has: no Linux kernel, initrd, module loading or boot loader |
 | `system/default.nix` | the system for Rach2, `toplevel`, with `modules` to add to it |
+| `system/lenovo.nix` | what a release installs on the Lenovo: the desktop with every program of `apps/`, Docker, Tailscale, the remote desktop and pip |
+| `system/installed.nix` | what `/etc/nixos` of an installed machine has |
 | `boot/default.nix` | `rach2-bootctl`, `rach2-generation`, and the program a switch runs; the SSH host keys' place |
 | `boot/mkroot.sh` | builds the root image of a generation |
 | `activation/` | `rach2-generation`, which keeps the records ([rach2-generation(8)](../man/man8/rach2-generation.8)), and the checks of a boot: `rach2.health.units`, `checks`, `timeout` and `restart` |
