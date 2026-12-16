@@ -261,3 +261,4 @@ The bullets state only what the records show. A fact the records do not hold, su
 | e2fsck does not find a loop of directories that no path from the root reaches | e2fsprogs 1.47.4 | 92 | unreported | [92-apps/upstream.md](92-apps/upstream.md#e2fsck-does-not-find-a-loop-of-directories-that-no-path-from-the-root-reaches) |
 | QEMU's main loop on io_uring loses its wake-up when a processor thread polls | QEMU 10.2.1 | 92 | unreported | [92-apps/upstream.md](92-apps/upstream.md#qemus-main-loop-on-io_uring-loses-its-wake-up-when-a-processor-thread-polls) |
 | xfdesktop's settings save a wallpaper where the desktop does not read it | xfdesktop 4.20.1 | 92 | fixed upstream in 4.20.3 | [92-apps/upstream.md](92-apps/upstream.md#xfdesktops-settings-save-a-wallpaper-where-the-desktop-does-not-read-it) |
+| QEMU writes row padding into PPM screen dumps | QEMU 10.2.1 | 92 | patch sent | [92-apps/upstream.md](92-apps/upstream.md#qemu-writes-row-padding-into-ppm-screen-dumps) |

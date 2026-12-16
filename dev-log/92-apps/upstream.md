@@ -397,3 +397,14 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: the GNU root's Xfce session runs `/usr/libexec/rach2-wallpaper-sync`, which copies each setting saved under a model to the connectors of that model's monitors. In the reproduction above with two outputs, a click on a painting then set it for both. The NixOS desktop has 4.20.3 and needs nothing.
 * Status: fixed upstream in 4.20.3, by ed26b06adde9e6c80f9f33316760f6d65861ee21.
 * Next: none; drop the script when the root's snapshot has 4.20.3 or later.
+
+## QEMU writes row padding into PPM screen dumps
+
+* Project: QEMU 10.2.1, Ubuntu's `qemu-system-x86` 1:10.2.1+ds-1ubuntu3.4.
+* Fails: a PPM viewer shows a sheared image when the screen width is not a multiple of four. `ppm_save()` writes the full stride of each pixman row, including alignment bytes. The PPM header describes only the pixels. [QEMU 10.2.1 source](https://github.com/qemu/qemu/blob/v10.2.1/ui/ui-qmp-cmds.c#L292-L300).
+* Found: 2026-12-17 on the testing host, in milestone 92 (task 6355), while checking the Lenovo visit payload's login window in QEMU.
+* Reproduction: boot the payload's desktop root with `-device virtio-vga,xres=1366,yres=768`, wait for the login window and use QMP `screendump` in its default format. Read the P6 header and count the bytes that follow it.
+* Evidence: the header's 1366 by 768 pixels give 4098 bytes per row. The dump had 3,148,800 bytes after the header, or 4100 per row. Reading the rows with that stride showed the login window without the shear.
+* Rach2: the proof read the actual stride. The reference desktop's `shot` command in `nix/reference/run.sh` already requests PNG.
+* Status: patch sent upstream. [QEMU development list](https://lore-kernel.gnuweeb.org/qemu-devel/20261116155409.300888-1-chris.bainbridge@canonical.com/).
+* Next: check for the patch in the testing host's QEMU package when it is updated.
