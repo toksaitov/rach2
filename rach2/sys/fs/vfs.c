@@ -9823,11 +9823,40 @@ static int detached_by(const struct vfs_mount *c, const struct vfs_mount *m,
     return 0;
 }
 
+/** Mark for a lazy unmount `m` and the mounts below it whose chain of
+ * parents meets it before `root`, the mount of the caller's root
+ * (`detached_by`). With `old_root`, `m` a namespace's copy of the root that
+ * `root` is below, a mount `root` is below leaves its peer group and stays
+ * instead, as `pivot_hide` leaves it. */
+static void detach_mark(struct vfs_mount *m, const struct vfs_mount *root, int old_root)
+{
+    int i;
+
+    for (i = 0; i < mount_slots; i++) {
+        struct vfs_mount *c = mounts[i];
+
+        if (!c || c->state != VFS_ACTIVE || !vfs_mount_seen(c) || !detached_by(c, m, root)) {
+            continue;
+        }
+        if (old_root && vfs_mount_within(root, c)) {
+            vfs_mount_leave(c, 0);
+        } else {
+            vfs_umount_mark(c);
+        }
+    }
+}
+
 /** vfs_do_detach, with the copy a descriptor target keeps in `*kept`. The
  * mounts leave the caller's view, and their copies where the unmount is
  * passed on theirs, in one change of what paths name, and the
  * walk runs again when one came while the checks slept
- * (`vfs_stamp_still`). */
+ * (`vfs_stamp_still`).
+ *
+ * A target with no parent, a namespace's copy of the root, is taken only
+ * when the caller's root is below it, as pivot_root(".", ".") leaves it in
+ * a new namespace, where runc lets go of it: the mounts the caller's root is
+ * below leave their peer groups and stay, as `pivot_hide` leaves them, and
+ * the rest are detached. */
 static int detach_target(const char *path, int how, struct fd_kept **kept)
 {
     struct vfs_ref tref, cwd;
@@ -9838,7 +9867,7 @@ static int detach_target(const char *path, int how, struct fd_kept **kept)
     const char *target;
     int flags = WALK_UNMOUNT | VFS_WALK_MOUNT | VFS_WALK_COVER |
                 (how & VFS_UMOUNT_NOFOLLOW ? VFS_WALK_NOFOLLOW : 0);
-    int i, rc;
+    int rc, old_root;
 
 again:
     target = path;
@@ -9877,7 +9906,8 @@ again:
         *kept = NULL;
         goto again;
     }
-    if (!m->parent) {
+    old_root = !m->parent;
+    if (old_root && (m == root || !vfs_mount_within(root, m))) {
         return -EINVAL;
     }
     if (m->state != VFS_ACTIVE) {
@@ -9887,13 +9917,7 @@ again:
         vfs_umount_begin(m);
     }
     klog(KLOG_INFO, "vfs", "detached: %s", log_path(m->covered_path));
-    for (i = 0; i < mount_slots; i++) {
-        struct vfs_mount *c = mounts[i];
-
-        if (c && c->state == VFS_ACTIVE && vfs_mount_seen(c) && detached_by(c, m, root)) {
-            vfs_umount_mark(c);
-        }
-    }
+    detach_mark(m, root, old_root);
     vfs_umount_take();
     vfs_reap_detached();
     return 0;
