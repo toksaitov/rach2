@@ -61,7 +61,7 @@ struct rdp_msg_hdr {
 /** What rdpd tells a new connection. Two PEM messages follow: the
  * certificate chain, then the key. */
 struct rdp_msg_setup {
-    uint32_t flags; /* none yet */
+    uint32_t fps; /* the connection's frame ceiling, 30 or 60 */
     char hostname[64];
 };
 

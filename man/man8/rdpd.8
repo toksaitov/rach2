@@ -16,6 +16,7 @@
 .Op Fl L Ar libexec
 .Op Fl r Ar rundir
 .Op Fl P Ar pidfile
+.Op Fl F Ar fps
 .Sh DESCRIPTION
 .Nm
 listens for RDP clients over TCP, from before anyone logs in at the
@@ -108,6 +109,8 @@ reads it again when it changes and on
 .Dv SIGHUP ,
 and refuses it while other users may read or write it or another user owns
 it.
+.It Fl F Ar fps
+Send at most 30 frames a second by default, or 60 when selected.
 .It Fl k Ar key
 The certificate's private key, in PEM.
 .It Fl L Ar libexec
