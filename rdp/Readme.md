@@ -44,7 +44,7 @@ The credentials file is `NAME:UID:HASH[:PERMS]` a line, as [rdp-cred(8)](../man/
 
 ## Sources and license
 
-The protocol is FreeRDP's, 3.34.2, with OpenH264 2.7.0 for H.264 in software, built by [`vendor/freerdp/`](../vendor/freerdp/Readme.md) with three local patches, which its Readme describes. Both are pinned in `vendor/gnu/sources-extra.txt`. The memory desktop draws with GNU Unifont through [`term/unifont.c`](../term/unifont.c).
+The protocol is FreeRDP's, 3.34.2, with OpenH264 2.7.0 for H.264 in software, built by [`vendor/freerdp/`](../vendor/freerdp/Readme.md) with four local patches, which its Readme describes. Both are pinned in `vendor/gnu/sources-extra.txt`. The memory desktop draws with GNU Unifont through [`term/unifont.c`](../term/unifont.c).
 
 ## Design
 
@@ -97,7 +97,7 @@ Keys, the pointer and the client's other input are read before frames on every t
 * Logon and refusals: a logon reaches the desktop; a wrong password, a user without a credential, a revoked credential (which also ends the live connection), an account made again, a credentials file others can read, an untrusted or wrongly pinned certificate (before any password is sent), and the machine's screen with and without the permission are each refused with no desktop.
 * Input: keys, Shift, Backspace and the wheel, the three buttons' marks, Unicode typing in Russian and Kyrgyz, and the Russian and Kyrgyz layouts by scan code.
 * Channels: the clipboard both ways, sound, the microphone refused and then allowed, and a resize.
-* Graphics: each codec, AVC444v2, AVC444, AVC420 by a thin client and by version 8.1, Progressive, Planar and bitmaps, draws the desktop; a burst of 200 clicks with the client not reading leaves the picture caught up; over a link of 120 ms and 200 kbit/s the picture follows the input and the server measures the delay; and at the lowest rate, where OpenH264 skips pictures, every mark clicked reaches the client, whose screen is then what a new connection shows.
+* Graphics: each codec, AVC444v2, AVC444, AVC420 by a thin client and by version 8.1, Progressive, Planar and bitmaps, draws the desktop; AVC444v2 keeps the colours at widths of 1366 and 1360 pixels, which are no multiples of 32; a burst of 200 clicks with the client not reading leaves the picture caught up; over a link of 120 ms and 200 kbit/s the picture follows the input and the server measures the delay; and at the lowest rate, where OpenH264 skips pictures, every mark clicked reaches the client, whose screen is then what a new connection shows.
 * Sessions: automatic reconnection after the connection's process is killed, an ordinary second logon, a connection that replaces another, a logout that ends the session and gives the next logon a fresh desktop, and a killed connection that leaves `rdpd` and the session alive with the work in it.
 
 The cases are `tests/system/rdp/tcp/cases.sh [CASE...]`, which also runs by hand after `make -C rdp`. Unprivileged, as in the suite, they log in as the account that runs them. As root they make two test accounts and add the cases of a locked, an expired and a `nologin` account, which no unprivileged run can make; those three have not run yet. A run takes about a minute.

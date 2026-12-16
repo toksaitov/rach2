@@ -64,7 +64,7 @@ freerdp: $(FREERDP_STAMP)
 # The script removes the stage first, so the stamp is written after it.
 $(FREERDP_STAMP): ../vendor/freerdp/build_freerdp.sh ../vendor/freerdp/ntlm-session-key.patch \
                   ../vendor/freerdp/openh264-skip.patch ../vendor/freerdp/channel-length.patch \
-                  ../vendor/gnu/sources-extra.txt
+                  ../vendor/freerdp/avc444v2-width.patch ../vendor/gnu/sources-extra.txt
 	sh ../vendor/freerdp/build_freerdp.sh
 	touch $@
 
