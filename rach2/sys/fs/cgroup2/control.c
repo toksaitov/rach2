@@ -6,6 +6,7 @@
 #include "../krffs.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstd.h"
+#include "../../proc/controllers/controllers.h"
 #include "../../proc/ns.h"
 #include "../../proc/process.h"
 #include "../../proc/sched.h"
@@ -124,6 +125,8 @@ int32_t cgroup2_read_control(struct cgroup_node *node, void *buf, uint32_t count
 {
     struct cgroup *group = node->group;
     struct read_text out;
+    uint32_t periods, throttled;
+    uint64_t throttled_usec;
 
     out.buf = buf;
     out.left = count;
@@ -157,6 +160,15 @@ int32_t cgroup2_read_control(struct cgroup_node *node, void *buf, uint32_t count
     case CG2_CPU_STAT:
         text_put(&out, "usage_usec ");
         text_num(&out, usage_usec(group));
+        if (cpu_bandwidth_stat(group, &periods, &throttled, &throttled_usec) == 0) {
+            text_put(&out, "nr_periods ");
+            text_num(&out, periods);
+            text_put(&out, "nr_throttled ");
+            text_num(&out, throttled);
+            text_put(&out, "throttled_usec ");
+            text_num(&out, throttled_usec);
+            text_put(&out, "nr_bursts 0\nburst_usec 0\n"); /* no cpu.max.burst */
+        }
         break;
     default:
         return -EINVAL;
