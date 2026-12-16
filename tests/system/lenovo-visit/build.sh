@@ -39,13 +39,13 @@ build()
     modules='['
     for module do modules="$modules $module"; done
     modules="$modules ]"
-    make ARCH=x86_64 nix-root NIX_SYSTEM="$out/$name.system" \
+    make -s ARCH=x86_64 nix-root NIX_SYSTEM="$out/$name.system" \
         NIX_ROOT_IMAGE="$work/$name.ext2" NIX_MODULES="$modules"
     readlink -f "$out/$name.system" > "$out/$name.generation"
     sha256sum "$work/$name.ext2" | cut -d ' ' -f 1 > "$out/$name.sha256"
 }
 
-make ARCH=x86_64 rach2
+make -s ARCH=x86_64 rach2
 build console "$PWD/nix/systemd/console.nix"
 build services "$here/services.nix"
 build desktop "$desktop/check.nix" "$desktop/trial.nix"
@@ -63,15 +63,15 @@ nix --extra-experimental-features nix-command copy --no-check-sigs \
 chmod 1775 "$work/shared/nix/store"
 du -sk "$work/shared/nix" | cut -f 1 > "$out/store.kib"
 
-mkdir "$work/images"
-for name in $names; do mv "$work/$name.ext2" "$work/images/$(cat "$out/$name.sha256")"; done
-du -sk "$work/images" | cut -f 1 > "$out/images.kib"
+mkdir "$work/r"
+for name in $names; do mv "$work/$name.ext2" "$work/r/$(cat "$out/$name.sha256")"; done
+du -sk "$work/r" | cut -f 1 > "$out/images.kib"
 # Allow 3 GiB for the container state, and leave Debian's ext2 reserve alone.
 echo "$(($(cat "$out/store.kib") + $(cat "$out/images.kib") + 3145728))" > "$out/required.kib"
 tar --sparse --numeric-owner --owner=0 --group=0 --mode=go-w \
     -cf "$out/store.tar" -C "$work/shared" nix
 tar --sparse --numeric-owner --owner=0 --group=0 --mode=go-w \
-    -cf "$out/images.tar" -C "$work" images
+    -cf "$out/images.tar" -C "$work" r
 tar --numeric-owner --owner=0 --group=0 --mode=go-w -cf "$out/checks.tar" \
     tests/system/lenovo-visit tests/system/systemd/lib.sh \
     tests/system/containers/docker/guest.sh tests/system/containers/network/guest.sh \
