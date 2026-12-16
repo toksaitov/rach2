@@ -350,10 +350,11 @@ static void tree(long r, long n, long every, long per, int back)
 /**
  * Round `r` of the lock files: `n` files, `per` to a directory, each made as
  * Nix makes a store path, a lock file opened beside it, the file written and
- * closed, the lock removed and then closed; every `every`th file synced with
- * the directories above it. Then each file removed, from the last back when
- * `back` is set, as a collection removes them. The console names each synced
- * file after its sync and before its removal, as `tree` does.
+ * closed, the lock removed, given a byte that tells a waiter it is stale, and
+ * then closed; every `every`th file synced with the directories above it. Then
+ * each file removed, from the last back when `back` is set, as a collection
+ * removes them. The console names each synced file after its sync and before
+ * its removal, as `tree` does.
  */
 static void locks(long r, long n, long every, long per, int back)
 {
@@ -374,7 +375,7 @@ static void locks(long r, long n, long every, long per, int back)
         fd = open(lock, O_CREAT | O_WRONLY, 0600);
         require(fd >= 0, lock);
         put(path, 'l', r, i, synced);
-        require(unlink(lock) == 0 && close(fd) == 0, lock);
+        require(unlink(lock) == 0 && write(fd, "d", 1) == 1 && close(fd) == 0, lock);
         if (synced) {
             sync_dir(group);
             sync_dir(top);
