@@ -3020,8 +3020,8 @@ static int typed_route(uint8_t type)
 
 /** Apply an IPv6 route to the named interface, or resolve its gateway; a
  * route of a type with no interface goes on `lo`, whatever RTA_OIF says, as
- * Linux puts it there. Unspecified delete selectors match any route in the
- * selected table. */
+ * Linux puts it there, and its deletion with RTA_OIF finds it only by `lo`.
+ * Unspecified delete selectors match any route in the selected table. */
 static int32_t route6_change(const uint8_t *req, uint16_t type, uint16_t flags, uint32_t body)
 {
     struct route6_row row = {0};
@@ -3049,7 +3049,10 @@ static int32_t route6_change(const uint8_t *req, uint16_t type, uint16_t flags, 
     if (typed_route(row.type)) {
         if (gw)
             return -EINVAL;
-        nd = del ? 0 : netif_lo_of(net_ns_here());
+        if (del && at && !(nd = len == 4 ? dev_of_index(get32(at)) : 0))
+            return -ENODEV;
+        if (!del)
+            nd = netif_lo_of(net_ns_here());
     } else if (at) {
         nd = len == 4 ? dev_of_index(get32(at)) : 0;
         if (!nd)
@@ -3081,15 +3084,47 @@ static int supported_route(const uint8_t *req, uint32_t body)
     return !kind || kind == RTN_UNICAST || typed_route(kind);
 }
 
+/** The interface `*nd` an IPv4 route request `req` for `r` is for, as
+ * `route_change` says: the namespace's `lo` for an addition of a type with
+ * no interface, NULL for a deletion that names none, else `route_dev`'s.
+ * Returns 0 or the request's error. */
+static int32_t route4_dev(const uint8_t *req, uint32_t body, const struct netdev_rt *r, int del,
+                          struct netdev **nd)
+{
+    uint16_t len;
+    const uint8_t *oif = req_attr(req, body, 12, RTA_OIF, &len);
+
+    *nd = 0;
+    if (typed_route(r->type)) {
+        if (!del && (r->gw || oif))
+            return -EINVAL;
+        if (del && oif)
+            return -ESRCH;
+        if (!del && !(*nd = netif_lo_of(net_ns_here())))
+            return -ENODEV;
+        return 0;
+    }
+    if (del && !oif) {
+        return 0;
+    }
+    *nd = route_dev(req, body, r->gw);
+    if (!*nd) {
+        return -ENODEV;
+    }
+    return (*nd)->loopback ? -EOPNOTSUPP : 0;
+}
+
 /** RTM_NEWROUTE and RTM_DELROUTE: the default route of an interface, which
  * is its gateway, the route a subnet implies, which is there while its
  * address is, and any other route, which goes in its table: the main for
  * none, the local, or a numbered one. A route of a type with no interface
- * names neither an interface nor a gateway. Returns 0 or a negative errno:
- * -ENODEV for no interface, -EOPNOTSUPP on `lo` or for a type this stack
- * does not keep, -EINVAL for a prefix past 32 or an interface or gateway of
- * a route that can have none, or that of the change. A request of AF_INET6
- * is `route6_change`'s. */
+ * names neither an interface nor a gateway, so that a deletion of one that
+ * names an interface finds none, as Linux's fib_nh_match. Returns 0 or a
+ * negative errno: -ENODEV for no interface, -EOPNOTSUPP on `lo` or for a
+ * type this stack does not keep, -EINVAL for a prefix past 32 or an
+ * interface or gateway of a route that can have none, -ESRCH for no such
+ * route, or that of the change. A request of AF_INET6 is `route6_change`'s.
+ */
 static int32_t route_change(const uint8_t *req, uint16_t type, uint16_t flags, uint32_t body)
 {
     struct netdev_rt r = {0};
@@ -3099,7 +3134,6 @@ static int32_t route_change(const uint8_t *req, uint16_t type, uint16_t flags, u
     uint32_t dst_len = body >= 12 ? req[NLMSG_HDRLEN + 1] : 0;
     uint16_t len;
     const uint8_t *prio = req_attr(req, body, 12, RTA_PRIORITY, &len);
-    const uint8_t *oif = req_attr(req, body, 12, RTA_OIF, &len);
 
     if (body < 12) {
         return -EINVAL;
@@ -3115,22 +3149,9 @@ static int32_t route_change(const uint8_t *req, uint16_t type, uint16_t flags, u
     r.mask = dst_len == 0 || dst_len > 32 ? 0 : 0xFFFFFFFFu << (32 - dst_len);
     r.type = req[NLMSG_HDRLEN + 7];
     r.table = route_table(req, body);
-    if (typed_route(r.type)) {
-        if (!del && (r.gw || oif))
-            return -EINVAL;
-        nd = del ? 0 : netif_lo_of(net_ns_here());
-        if (!del && !nd)
-            return -ENODEV;
-    } else if (del && !oif) {
-        nd = 0;
-    } else {
-        nd = route_dev(req, body, r.gw);
-        if (!nd) {
-            return -ENODEV;
-        }
-        if (nd->loopback) {
-            return -EOPNOTSUPP;
-        }
+    rc = route4_dev(req, body, &r, del, &nd);
+    if (rc) {
+        return rc;
     }
     if (dst_len > 32) {
         return -EINVAL;
