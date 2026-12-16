@@ -1003,10 +1003,14 @@ def case_cut_pinned(m):
     m.cut()
     m.start()
     m.up("g1")
-    m.do("tool publish " + GEN["g3"])
+    said = m.do("tool publish %s; echo status=$?" % GEN["g3"])
+    if "status=0" not in said:
+        raise Failed("publish said: " + said)
     state = look(m)[1]
-    if state["pin running"] != "g1" or state["previous"] or state["pin previous"]:
+    if (state["pin running"] != "g1" or state["previous"] or state["pin previous"] or
+            state["candidate"] != "g3" or state["pin candidate"] != "g3"):
         raise Failed("after the publish the records and pins are %s" % state)
+    m.status(running="g1", candidate="g3", next_boot="candidate")
     m.off()
 
 
