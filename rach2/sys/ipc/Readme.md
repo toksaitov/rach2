@@ -80,8 +80,7 @@ The `mqueue` file system (`vfs_mqueue_type`) lists the queues of the IPC namespa
 
 ## Limits
 
-* A pipe write is not atomic at any size: a blocking write copies what fits and then waits, so concurrent writers can interleave even writes of at most `PIPE_BUF` bytes (4096 in musl's `limits.h`), which POSIX requires to be atomic.
-* `splice` copies bytes where Linux moves pages, and reads no socket.
+* `splice` copies bytes where Linux moves pages. Into a pipe it reads a regular file, another pipe, a socket or a FUSE device, and any other source is `EINVAL`.
 * Nothing collects descriptors in flight, so a socket sent over itself and never received is not reclaimed. `MSG_OOB` is `EOPNOTSUPP`.
 * The 64 places of each System V table are shared by every IPC namespace. `msgrcv` with `MSG_COPY` is `ENOSYS`, and `SHM_LOCK` and `SHM_UNLOCK` do nothing.
 * `mq_notify` refuses `SIGEV_THREAD`.
