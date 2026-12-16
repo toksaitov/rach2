@@ -2,4 +2,4 @@
 # CPU and the freezer, for rach2/sources.mk, which every architecture
 # compiles.
 
-CONTROLLERS_C_SRC = sys/proc/controllers/controllers.c
+CONTROLLERS_C_SRC = sys/proc/controllers/controllers.c sys/proc/controllers/pids.c
