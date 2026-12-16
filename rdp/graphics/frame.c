@@ -67,13 +67,37 @@ void frame_unmap_all(struct conn *c)
     }
 }
 
-/** Wait for a GPU frame's fence, at most 100 ms, so that its pixels are done. */
-static void wait_fence(int fd)
+/** Wait up to 100 ms for the producer, returning 1 when the buffer can be read. */
+static int fence_ready(int fd)
 {
     struct pollfd p = {.fd = fd, .events = POLLIN};
 
-    if (fd >= 0)
-        poll(&p, 1, 100);
+    return fd < 0 || (poll(&p, 1, 100) == 1 && (p.revents & POLLIN) &&
+                      !(p.revents & (POLLERR | POLLHUP | POLLNVAL)));
+}
+
+/** Map a linear GPU frame for software codecs after the producer is done. */
+static void map_linear_frame(struct conn_frame *fr)
+{
+    struct rdp_frame *f = &fr->f;
+    struct dma_buf_sync sync = {.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ};
+    uint64_t size = (uint64_t)f->plane[0].offset + (uint64_t)f->plane[0].pitch * f->height;
+    int fd = f->plane[0].fd;
+    void *map;
+
+    if (size > SIZE_MAX || !fence_ready(f->fence_fd))
+        return;
+    map = mmap(NULL, (size_t)size, PROT_READ, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED)
+        return;
+    if (ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync) < 0) {
+        munmap(map, (size_t)size);
+        return;
+    }
+    fr->map = map;
+    fr->map_size = (size_t)size;
+    f->data = (uint8_t *)map + f->plane[0].offset;
+    f->stride = f->plane[0].pitch;
 }
 
 /**
@@ -140,8 +164,6 @@ int frame_map(struct conn *c, struct rdp_msg *m, struct conn_frame *fr)
         m->fds[0] = -1;
         used = 1;
     } else if (f->kind == RDP_FRAME_DMABUF) {
-        size_t size;
-
         if (q->nplanes < 1 || q->nplanes > RDP_CAPTURE_MAX_PLANES ||
             nfds < q->nplanes + (q->has_fence ? 1 : 0))
             goto fail;
@@ -161,21 +183,8 @@ int frame_map(struct conn *c, struct rdp_msg *m, struct conn_frame *fr)
         /* A linear buffer of one plane is read in place by the software
          * codecs; any other goes only to a GPU's encoder. */
         if (f->nplanes == 1 && f->modifier == RDP_MODIFIER_LINEAR &&
-            f->plane[0].pitch >= f->width * 4) {
-            struct dma_buf_sync sync = {.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ};
-
-            size = (size_t)f->plane[0].offset + (size_t)f->plane[0].pitch * f->height;
-            fr->map = mmap(NULL, size, PROT_READ, MAP_SHARED, f->plane[0].fd, 0);
-            if (fr->map == MAP_FAILED) {
-                fr->map = NULL;
-            } else {
-                fr->map_size = size;
-                wait_fence(f->fence_fd);
-                ioctl(f->plane[0].fd, DMA_BUF_IOCTL_SYNC, &sync);
-                f->data = (uint8_t *)fr->map + f->plane[0].offset;
-                f->stride = f->plane[0].pitch;
-            }
-        }
+            f->plane[0].pitch >= f->width * 4)
+            map_linear_frame(fr);
     } else {
         goto fail;
     }
