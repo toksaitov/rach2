@@ -527,17 +527,17 @@ int socket_outside(const struct socket *s);
 struct netdev;
 
 /** The interface of index `ifindex` that the AF_INET6 socket `s` may name,
- * or NULL for none: the machine's, in the first network namespace; none in
- * another, whose one interface, its `lo`, carries no IPv6, so that a socket
- * there neither joins a group nor sends by an interface of the machine's.
- * 0 and negative indexes name nothing. */
+ * or NULL for none: one of the socket's network namespace, index 1 being
+ * that namespace's `lo`, so that a socket neither joins a group nor sends
+ * by an interface of another namespace. 0 and negative indexes name
+ * nothing. */
 struct netdev *socket_iface6(const struct socket *s, int ifindex);
 
 /** Whether the socket `s` reaches the address `a`: any, for a socket of the
- * first network namespace; else any IPv4 address, which its namespace's own
- * interfaces and routes carry or refuse, 127/8 only while its namespace's
- * `lo` has its address and, with `up`, is up, as a send needs and a bind
- * does not; no IPv6 address. */
+ * first network namespace; else any address its namespace's own interfaces
+ * and routes carry or refuse, but for 127/8 only while its namespace's `lo`
+ * has its IPv4 address and ::1 only while it has ::1, each, with `up`, while
+ * `lo` is up, as a send needs and a bind does not. */
 int socket_ns_reaches(const struct socket *s, net_addr_t a, int up);
 
 /* One datagram or raw socket, copied out for /proc/net/udp, raw and their

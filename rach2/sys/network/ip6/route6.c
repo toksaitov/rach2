@@ -874,7 +874,8 @@ int route6_cards_here(struct netdev **first)
 }
 
 /**
- * A group of interface scope, ff01::/16, and the reserved scopes 0 and 15
+ * ::1 and an address of `ip_ns`'s go by that namespace's `lo`. A group of
+ * interface scope, ff01::/16, and the reserved scopes 0 and 15
  * have no route, since no datagram to one may leave the machine, and `lo`
  * carries no multicast. A link-scoped destination with no interface named
  * has one only in a namespace with one card, which is the link it means,
@@ -899,7 +900,7 @@ static struct netdev *route_find(const uint8_t *dst, int ifindex, uint8_t *via)
     struct netdev *nd = 0, *first;
 
     if (ip6_is_loopback(dst) || (!ip6_is_multicast(dst) && netdev_owner6(dst))) {
-        nd = netdev_loopback();
+        nd = netif_lo_of(ip_ns);
     } else if (ip6_link_scoped(dst)) {
         if (ifindex != 0) {
             nd = by_index(ifindex);

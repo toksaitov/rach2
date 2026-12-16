@@ -281,12 +281,17 @@ struct netdev *netif_ns_lo_new(const struct netns *ns)
     return nd;
 }
 
+/** Bring the namespace's `lo` up or down, as netdev.h says. */
 void netif_ns_lo_set_up(struct netdev *nd, int up)
 {
     nd->up = up;
     if (up && nd->ip == 0) {
         nd->ip = 0x7F000001u;
         nd->mask = 0xFF000000u;
+    }
+    if (up && !nd6_disabled(nd) && !netdev_addr6_of(nd, ip6_loopback)) {
+        (void)netconf_add_address6(nd, ip6_loopback, 128, NETDEV_A6_PERMANENT,
+                                   NETDEV_LIFETIME_FOREVER, NETDEV_LIFETIME_FOREVER);
     }
 }
 

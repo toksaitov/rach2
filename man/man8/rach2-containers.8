@@ -116,7 +116,10 @@ and
 .Fl -blkio-weight ,
 do not apply.
 .Pp
-A container reaches its networks by IPv4 alone.
+Docker's IPv6 networks, which
+.Fl -ipv6
+makes, have not been tried, though a container's network namespace
+carries IPv6 as the machine's does.
 Its raw and packet sockets reach nothing:
 .Xr ping 1
 in a container fails with

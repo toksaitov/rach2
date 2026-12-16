@@ -582,12 +582,13 @@ struct netdev *netif_ns_lo(void);
 
 /** The `lo` of the network namespace `ns`: `netdev_loopback` for NULL, the
  * first, and the namespace's own otherwise. That one has index 1, reaches
- * 127/8 while it is up with an address, and is not among the machine's
- * interfaces that `netdev_at` lists. */
+ * 127/8 while it is up with an address and ::1 while it is up, and is not
+ * among the machine's interfaces that `netdev_at` lists. */
 struct netdev *netif_lo_of(const struct netns *ns);
 
 /** Bring the namespace `lo` `nd` up or down. Up gives it 127.0.0.1/8 when it
- * has no address, as Linux does; down keeps the address. */
+ * has no IPv4 address and ::1 when IPv6 is not disabled on it
+ * (`nd6_disabled`), as Linux's inetdev and addrconf do; down keeps both. */
 void netif_ns_lo_set_up(struct netdev *nd, int up);
 
 /** Whether the caller may change its network namespace's interfaces: it
@@ -996,8 +997,8 @@ struct netdev_addr6 *netdev_addr6_of(struct netdev *nd, const uint8_t *addr);
  * and so a destination `nd` accepts and a source it may send from. */
 int netdev_holds6(struct netdev *nd, const uint8_t *addr);
 
-/** The interface, a card's or `lo`, that holds `addr` as `netdev_holds6`
- * judges, or NULL. */
+/** The interface of the network namespace `ip_ns`, a card's or its `lo`,
+ * that is up and holds `addr` as `netdev_holds6` judges, or NULL. */
 struct netdev *netdev_owner6(const uint8_t *addr);
 
 /**

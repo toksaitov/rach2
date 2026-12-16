@@ -12,6 +12,7 @@
  * host-deps: rach2/sys/network/socket/dgq.c
  * host-deps: tests/host/compat/fd_flat.c
  * host-deps: rach2/sys/network/socket/sockfilter.c rach2/sys/tick.c
+ * host-deps: tests/host/compat/ip_tx_none.c
  * host-cflags: -Wno-int-to-pointer-cast
  *
  * User pointers are offsets in an arena, preserving the 32-bit syscall ABI
