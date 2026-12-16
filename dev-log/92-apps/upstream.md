@@ -134,6 +134,17 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Status: unreported.
 * Next: check the current Wayland output before sending a report to VideoLAN.
 
+## VLC draws no subtitle on a VA-API picture for a software video output
+
+* Project: VideoLAN's Ubuntu 26.04 VLC 4.0.0 RC1, revision r113292. The source tarball has SHA-256 `ec097f83b6c9c699bd522b0ac2abd4ef04efc38b90f2409c6d88173bebd9996a`.
+* Fails: a film that the GPU decodes plays without its subtitles when the video output is a software one. Such an output names no `subpicture_chromas`, so the core blends the subtitle into the decoder's picture before it converts the picture for the display (`src/video_output/video_output.c:1275-1295` and `:1344-1372`). The blend module has no routine for the VA-API chroma (`Open`, `modules/video_filter/blend.cpp:731-747`), and the core then shows the picture without the subtitle.
+* Found: 2026-12-17 on the LENOVO, whose HD 4400 decodes H.264 through the i965 driver, in milestone 92 (task 6250). The guest in QEMU has no such decoder, and the subtitle showed there.
+* Reproduction: on a machine with a VA-API decoder, run `vlc -vv --vout=wl_shm --hw-dec --sub-track=0 proof.mkv` with the clip of `nix/apps/vlc/prove.sh`. The run on the LENOVO used Rach2's own software output, `rach2_wl_shm`; the vendor's `wl_shm` was not tried.
+* Evidence: that run's log has `no matching alpha blending routine (chroma: YUVA -> VAOP)` and `blending YUVA to VAOP failed` 262 times each. With `--no-hw-dec` it has neither, and the subtitle shows.
+* Rach2: `nix/apps/vlc/default.nix` starts VLC with `--no-hw-dec`.
+* Status: unreported.
+* Next: repeat it with `wl_shm` on current master, and report it. Blending after the conversion when the decoder's chroma is opaque is one repair to propose.
+
 ## pam_systemd treats an empty default ambient set as none given
 
 * Project: systemd 262.2, nixpkgs' source at `39b5f66b5e5b`, SHA-256 `BNL7ah1mtw4G94Sbuj9RL7/XDliI3lZFi0XBeQcMtqg=` in base64.

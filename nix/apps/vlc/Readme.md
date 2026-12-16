@@ -18,6 +18,8 @@ On Rach2, on the installed system's desktop in QEMU, the script passed: the pict
 
 The launcher adds `rach2_wl_shm`, a software video output built against the same VLC source revision as the vendor's binaries. VLC scales the picture and supplies its placement. The output copies the picture at that placement into a window-sized Wayland shared-memory buffer and fills the exposed pixels with black. The vendor's outputs are available as fallbacks.
 
+The launcher turns hardware decoding off with `--no-hw-dec`. VLC draws a subtitle on the decoded picture before it converts it for a software output, and it cannot draw on a picture in VA-API's memory: the film plays and the subtitle is missing. On the Lenovo's four processor threads a 1920x1080 H.264 film at 30 frames a second takes 1.4 threads decoded in software and 1.0 on the GPU, since the output reads the picture back from the GPU either way. The option overrides the setting in VLC's preferences.
+
 ## Tests
 
-Run `sh nix/apps/vlc/prove.sh` from the desktop with FFmpeg, PulseAudio client tools and Python 3 available. The script generates 16:9 and 4:3 clips with test video, a 440 Hz tone and an embedded subtitle. It checks the tone in the session's sink monitor during playback. Check that the picture and controls share one window and that the borders stay black when it resizes. Press F to enter and leave full screen, seek, read the subtitle, quit and open the clip again.
+Run `sh nix/apps/vlc/prove.sh` from the desktop with FFmpeg, PulseAudio client tools and Python 3 available. The script generates 16:9 and 4:3 clips with test video, a 440 Hz tone and an embedded subtitle that comes up every five seconds. It checks the tone in the session's sink monitor during playback. Check that the picture and controls share one window and that the borders stay black when it resizes. Press F to enter and leave full screen, seek, read the subtitle, quit and open the clip again.

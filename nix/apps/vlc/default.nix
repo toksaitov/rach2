@@ -80,6 +80,8 @@ in
       "--vout=rach2_wl_shm,wl_shm,any"
       # Resizing to the video's dimensions can move the controls off screen.
       "--no-qt-video-autoresize"
+      # VLC cannot draw subtitles on a picture that stays in the GPU's memory.
+      "--no-hw-dec"
     ];
     environment = {
       VLC_PLUGIN_PATH = "${letterbox}/lib/vlc/plugins";

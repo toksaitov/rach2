@@ -7,11 +7,12 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 work=$(mktemp -d "${TMPDIR:-/tmp}/rach2-vlc.XXXXXX")
-cat > "$work/captions.srt" <<'SRT'
-1
-00:00:02,000 --> 00:01:27,000
-Rach2 subtitle proof
-SRT
+# A track turned on in the middle of a caption shows from the next one.
+python3 - > "$work/captions.srt" <<'PY'
+for n, start in enumerate(range(2, 87, 5), 1):
+    print("%d\n00:%02d:%02d,000 --> 00:%02d:%02d,800\nRach2 subtitle proof\n"
+          % (n, start // 60, start % 60, (start + 4) // 60, (start + 4) % 60))
+PY
 ffmpeg -nostdin -loglevel error -f lavfi -i testsrc2=size=384x216:rate=24 \
     -f lavfi -i sine=frequency=440 -i "$work/captions.srt" -t 90 \
     -c:v libx264 -preset ultrafast -c:a aac -c:s srt "$work/proof.mkv"
