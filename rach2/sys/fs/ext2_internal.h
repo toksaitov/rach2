@@ -424,6 +424,19 @@ struct ext2_writeback {
  * that, which the mount's record holds; a power of two. */
 #define EXT2_NODE_FIRST 64
 
+/* The inodes a mount keeps note of as freed last (`ext2_freed`). */
+#define EXT2_FREED 8
+
+/* An inode freed with its bit cleared in the cache, and the count of marks
+ * at which its bitmap's cache block last went dirty then (`bcache_dirtied`);
+ * an `ino` of 0 is no note. While the block keeps that count the cleared
+ * bit is not on the device, and an allocation may take the inode back
+ * without a write of the bitmap first (ext2_alloc.c, `freed_take`). */
+struct ext2_freed {
+    uint32_t ino;
+    uint64_t dirtied;
+};
+
 /* A mounted volume, from the heap, at `mnt->priv`. */
 struct ext2_mount {
     block_device_t *dev;
@@ -462,6 +475,10 @@ struct ext2_mount {
     int opening;
     /* The free counts, kept equal to the sums of the descriptors'. */
     uint64_t free_blocks, free_inodes;
+    /* The notes of the last EXT2_FREED inodes freed, the oldest overwritten
+     * first at `freed_next`, under `count_lock`. */
+    struct ext2_freed freed[EXT2_FREED];
+    uint32_t freed_next;
     int valid_cleared; /* the superblock's valid bit was cleared by this mount */
     /* Why the volume may only be read, which a remount cannot change, or
      * NULL for a volume read-only because it was asked to be. */
@@ -490,10 +507,11 @@ struct ext2_mount {
     struct sleep_lock batch;
     struct sleep_lock group_locks[EXT2_GROUP_LOCKS];
     struct sleep_lock super;
-    /* Keeps `free_blocks`, `free_inodes`, `alloc_hint`, `next_generation`,
-     * `state`, `compat` and `ro_compat` (`ext2_count_blocks` and the
-     * functions beside it). A 32-bit one of them may be read alone as a
-     * single word, which is current at some moment of the read. */
+    /* Keeps `free_blocks`, `free_inodes`, `freed`, `alloc_hint`,
+     * `next_generation`, `state`, `compat` and `ro_compat`
+     * (`ext2_count_blocks` and the functions beside it). A 32-bit one of
+     * them may be read alone as a single word, which is current at some
+     * moment of the read. */
     struct spinlock count_lock;
     /* Keeps `writers`, `closing` and `holding`, which a writer
      * without the big lock changes or reads on its admission (`em_enter`). */
