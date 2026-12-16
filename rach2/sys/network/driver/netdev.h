@@ -550,8 +550,9 @@ int netdev_move(struct netdev *nd, const struct netns *to);
  * kind of link has a `dellink` or it is a TUN or TAP (`tap_ns_gone`), as
  * Linux deletes the virtual ones, and moved back to the first namespace
  * otherwise, a card under a name of `netdev_name_eth`'s when the first has
- * its own; the routes and rules of the namespace go with it
- * (`netdev_route_ns_gone`, `net_rule_ns_gone`). Called from `net_ns_gone`.
+ * its own; the routes, rules and IPv4 and IPv6 settings of the namespace go
+ * with it (`netdev_route_ns_gone`, `net_rule_ns_gone`, `netconf_ns_gone`,
+ * `nd6_ns_gone`). Called from `net_ns_gone`.
  */
 void netdev_ns_gone(const struct netns *ns);
 
@@ -633,6 +634,20 @@ struct netdev *netdev_route_lookup(uint32_t dst, int ifindex, struct netdev_rt *
  */
 struct netdev *netdev_route_lookup_mark(uint32_t dst, int ifindex, uint32_t mark,
                                         struct netdev_rt *row);
+
+/**
+ * Select the route of a datagram received by the interface of index `iif`
+ * from `src` to `dst`, which is not this machine's, with the packet mark
+ * `mark` the hooks of PRE_ROUTING left it, for forwarding, as Linux's
+ * ip_route_input_slow does: the rules of `ip_ns` match `iif`, `src` and the
+ * mark, and the tables they name are read as `netdev_route_lookup_mark`
+ * reads them. With a unicast route, returns its interface with the route in
+ * `*best`; otherwise NULL, with `best->type` the type of the route or rule
+ * that ended the lookup, NETDEV_RTN_BLACKHOLE, NETDEV_RTN_UNREACHABLE or
+ * NETDEV_RTN_PROHIBIT, or 0 when nothing covers `dst`. Takes net_lock.
+ */
+struct netdev *netdev_route_input(uint32_t dst, uint32_t src, int iif, uint32_t mark,
+                                  struct netdev_rt *best);
 
 /* The lookups `netdev_route` made, and those that found no route, which
  * /proc/net/stat/rt_cache reports. */
@@ -826,8 +841,9 @@ int netdev_on_link(const struct netdev *nd, uint32_t ip);
  * through `nd` gives, Linux's inet_select_addr: of `nd`'s primary
  * addresses of that scope or wider, the first whose subnet or peer prefix
  * holds `hop`, or the first of them when `hop` is 0 or none holds it; with
- * none, the first primary address of another interface, in order, of that
- * scope or wider and not of link scope; 0 with none at all.
+ * none, the first primary address of another interface of `nd`'s network
+ * namespace, in order, of that scope or wider and not of link scope; 0 with
+ * none at all.
  */
 uint32_t netdev_source(const struct netdev *nd, uint32_t hop, int scope);
 

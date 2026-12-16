@@ -27,7 +27,8 @@ static uint8_t icmp6_reply_buf[IP6_MTU - IP6_HDR_SIZE];
 static uint8_t icmp6_error_buf[8 + ICMP6_QUOTE_MAX];
 
 /* Errors leave at most one a second after a burst of six, as IPv4's do
- * (icmp.c), kept as a credit in ticks. */
+ * (icmp.c), kept as a credit in ticks. Packet Too Big is never limited, as
+ * Linux's icmpv6_ratemask leaves type 2 out. */
 #define ICMP6_ERROR_TICKS TICK_HZ
 #define ICMP6_ERROR_BURST (6 * ICMP6_ERROR_TICKS)
 static uint32_t icmp6_error_credit = ICMP6_ERROR_BURST;
@@ -59,6 +60,8 @@ static void icmp6_count_out(uint8_t type)
     net_mib6.icmp6_out_msgs++;
     if (type == ICMP6_DST_UNREACH) {
         net_mib6.icmp6_out_dest_unreachs++;
+    } else if (type == ICMP6_PACKET_TOO_BIG) {
+        net_mib6.icmp6_out_pkt_too_bigs++;
     } else if (type == ICMP6_TIME_EXCEEDED) {
         net_mib6.icmp6_out_time_excds++;
     } else if (type == ICMP6_PARAM_PROB) {
@@ -128,9 +131,13 @@ int icmp6_send_opts(const uint8_t *src, const uint8_t *dst, int ifindex, uint8_t
  * itself without end, and one to a group or for a datagram sent to a group
  * would be answered by every member at once. Parameter problems of code 2
  * and packet too big are the exceptions the RFC allows for a group; this
- * machine sends the first, from the source `ip6_source` chooses, since a
- * group is no source. A datagram this machine sent itself is answered from
- * the loopback backlog without the limit.
+ * machine sends the first. An error comes from the datagram's destination
+ * when that is ::1 or an address of this machine's, and otherwise, for a
+ * group or a datagram being forwarded, from the source `ip6_source` chooses.
+ * It goes by the route to the datagram's source, held to `nd` only when that
+ * source is link-scoped, as Linux's icmp6_send routes it. A datagram this
+ * machine sent itself is answered from the loopback backlog without the
+ * limit.
  */
 void icmp6_error(struct netdev *nd, const uint8_t *dgram, uint16_t len, uint8_t type, uint8_t code,
                  uint32_t param)
@@ -149,15 +156,16 @@ void icmp6_error(struct netdev *nd, const uint8_t *dgram, uint16_t len, uint8_t 
         (dgram[IP6_HDR_SIZE] < 128 || dgram[IP6_HDR_SIZE] == 137)) {
         return;
     }
-    if (nd && !icmp6_error_allowed()) {
+    if (nd && type != ICMP6_PACKET_TOO_BIG && !icmp6_error_allowed()) {
         return;
     }
     icmp6_error_buf[0] = type;
     icmp6_error_buf[1] = code;
     write32be(icmp6_error_buf + 4, param);
     k_memcpy(icmp6_error_buf + 8, dgram, quote);
-    icmp6_send(ip6_is_multicast(dst) ? 0 : dst, src, nd ? nd->index : 0, icmp6_error_buf,
-               (uint16_t)(8 + quote), IP6_HOP_LIMIT_DEFAULT);
+    icmp6_send(ip6_is_loopback(dst) || netdev_owner6(dst) ? dst : 0, src,
+               nd && ip6_link_scoped(src) ? nd->index : 0, icmp6_error_buf, (uint16_t)(8 + quote),
+               IP6_HOP_LIMIT_DEFAULT);
 }
 
 /**

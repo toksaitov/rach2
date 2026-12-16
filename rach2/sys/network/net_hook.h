@@ -24,14 +24,16 @@ struct netns;
  *   LOCAL_IN: a datagram for this machine before its protocol has it: in
  *     IPv4 a reassembled one whole (`ip_deliver`), in IPv6 each fragment,
  *     before the walk of its headers (`ip6_input`).
- *   FORWARD: a datagram for another machine that this one forwards; the
- *     forwarding path, which has none yet, runs it.
+ *   FORWARD: a datagram for another machine that this one forwards, once
+ *     routed and its TTL or hop limit lowered (`ip_forward`, `ip6_forward`),
+ *     with `in` and `out` both set.
  *   LOCAL_OUT, then POST_ROUTING: a datagram this machine sends, once
- *     routed and built whole in the send buffer, before it leaves
- *     (`ip_tx_opts` on a card, `ip6_tx_opts` on a card or `lo`). A
- *     datagram cut into fragments meets neither, and one IPv4 sends to
- *     this machine meets them only as PRE_ROUTING and LOCAL_IN when it
- *     comes off the loopback backlog.
+ *     routed and built whole, before it leaves and before it is cut into
+ *     fragments (`ip_tx_opts`, `ip6_tx_opts`), `out` being `lo`'s index for
+ *     one to this machine; POST_ROUTING also for a forwarded datagram,
+ *     after FORWARD. A sent datagram whose destination LOCAL_OUT changed is
+ *     routed again before POST_ROUTING, as Linux's ip_route_me_harder
+ *     routes it.
  */
 #define NET_HOOK_PRE_ROUTING  0
 #define NET_HOOK_LOCAL_IN     1
@@ -61,7 +63,10 @@ struct net_pkt {
                                off the loopback backlog */
     int out;                /* the card it leaves by, 0 on the receive path */
     uint32_t mark;          /* its packet mark: a sender's socket's
-                               (`ip_mark`), 0 on the receive path */
+                               (`ip_mark`), or on the receive path 0 or what
+                               a hook set at an earlier point; a hook may
+                               change it, and the route a received
+                               datagram takes reads it */
     const struct netns *ns; /* its namespace (`ip_ns`), NULL for the first */
 };
 
@@ -92,6 +97,11 @@ struct net_hook_ops {
  * or point out of range, or an `ops` already registered.
  */
 int net_hook_register(struct net_hook_ops *ops);
+
+/** Whether any hook is registered for `family` and `point`, so that a path
+ * that must gather a datagram into one buffer for the hooks does so only
+ * when one will read it. */
+int net_hook_any(int family, int point);
 
 /**
  * Run the hooks of `family` and `point` on `pkt` in priority order, until

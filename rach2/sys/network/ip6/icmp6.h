@@ -27,13 +27,18 @@
 #define ICMP6_ECHO_REPLY     129
 
 /* The codes of the errors this machine sends. Destination unreachable: no
- * route, a neighbour that did not answer, the port. Time exceeded: a
- * reassembly out of time. Parameter problem: an erroneous header field, a
- * next header it does not recognize, an option it does not recognize, and
- * a first fragment without the whole header chain (RFC 7112). */
+ * route, one a rule or route refuses, a source beyond the scope of the link
+ * the datagram would leave by, a neighbour that did not answer, the port.
+ * Time exceeded: a hop limit run out in forwarding, a reassembly out of
+ * time. Parameter problem: an erroneous header field, a next header it does
+ * not recognize, an option it does not recognize, and a first fragment
+ * without the whole header chain (RFC 7112). */
 #define ICMP6_DST_NOROUTE      0
+#define ICMP6_DST_ADMIN        1
+#define ICMP6_DST_SCOPE        2
 #define ICMP6_DST_ADDR         3
 #define ICMP6_DST_PORT         4
+#define ICMP6_TIME_HOPLIMIT    0
 #define ICMP6_TIME_REASM       1
 #define ICMP6_PARAM_HEADER     0
 #define ICMP6_PARAM_NEXTHEADER 1

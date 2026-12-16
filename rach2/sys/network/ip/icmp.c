@@ -196,6 +196,8 @@ static void icmp_refused(const uint8_t *data, uint16_t len)
  * The credit grows by a tick each tick, up to the burst, and an error costs
  * a second of it. Linux keeps a credit for each peer; this one is the
  * machine's, so a peer that spends it delays the errors to every other.
+ * Fragmentation needed is never limited, as Linux's icmpv4_mask_allow
+ * leaves it out, since path MTU discovery through a router waits on it.
  */
 static int icmp_error_allowed(void)
 {
@@ -214,21 +216,41 @@ static int icmp_error_allowed(void)
     return 1;
 }
 
-/** Send the error of `type` and `code` about `dgram`, `len` bytes, to its
- * source, as `icmp_unreachable` says. */
-static void icmp_error(uint8_t type, uint8_t code, const uint8_t *dgram, uint16_t len)
+/** Whether the datagram `dgram` of `len` bytes is an ICMP error, of a type
+ * RFC 1122 forbids an answer to: destination unreachable, source quench,
+ * redirect, time exceeded, parameter problem, or a type past the last
+ * Linux knows, which it treats as one. */
+static int icmp_is_error(const uint8_t *dgram, uint16_t len)
+{
+    uint16_t hdr = (uint16_t)((dgram[0] & 0x0F) * 4);
+    uint8_t type;
+
+    if (dgram[9] != IP_PROTO_ICMP || len < hdr + 1u) {
+        return 0;
+    }
+    type = dgram[hdr];
+    return type == ICMP_UNREACHABLE || type == 4 || type == 5 || type == ICMP_TIME_EXCEEDED ||
+           type == 12 || type > 18;
+}
+
+/** Send the error of `type` and `code`, whose bytes 4 to 7 are `info`,
+ * about `dgram`, `len` bytes, to its source, as `icmp_unreachable` says. */
+static void icmp_error(uint8_t type, uint8_t code, uint32_t info, const uint8_t *dgram,
+                       uint16_t len)
 {
     uint32_t src = read32be(dgram + 12);
     uint16_t quote = len < ICMP_QUOTE_MAX ? len : ICMP_QUOTE_MAX;
 
     if (src == 0 || (src & 0xF0000000u) == 0xE0000000u || netdev_is_broadcast(src) ||
-        (!ip_is_local(src) && !icmp_error_allowed())) {
+        (read16be(dgram + 6) & IP_FRAG_OFFSET) != 0 || icmp_is_error(dgram, len) ||
+        (!ip_is_local(src) && !(type == ICMP_UNREACHABLE && code == ICMP_FRAG_NEEDED) &&
+         !icmp_error_allowed())) {
         return;
     }
     icmp_error_buf[0] = type;
     icmp_error_buf[1] = code;
     write16be(icmp_error_buf + 2, 0);
-    write32be(icmp_error_buf + 4, 0);
+    write32be(icmp_error_buf + 4, info);
     k_memcpy(icmp_error_buf + 8, dgram, quote);
     write16be(icmp_error_buf + 2, ip_checksum(icmp_error_buf, (uint16_t)(8 + quote)));
     if (ip_tx(src, IP_PROTO_ICMP, icmp_error_buf, (uint16_t)(8 + quote), IP_TTL_DEFAULT) == 0) {
@@ -238,12 +260,17 @@ static void icmp_error(uint8_t type, uint8_t code, const uint8_t *dgram, uint16_
 
 void icmp_unreachable(const uint8_t *dgram, uint16_t len, uint8_t code)
 {
-    icmp_error(ICMP_UNREACHABLE, code, dgram, len);
+    icmp_error(ICMP_UNREACHABLE, code, 0, dgram, len);
 }
 
 void icmp_time_exceeded(const uint8_t *dgram, uint16_t len, uint8_t code)
 {
-    icmp_error(ICMP_TIME_EXCEEDED, code, dgram, len);
+    icmp_error(ICMP_TIME_EXCEEDED, code, 0, dgram, len);
+}
+
+void icmp_frag_needed(const uint8_t *dgram, uint16_t len, uint32_t mtu)
+{
+    icmp_error(ICMP_UNREACHABLE, ICMP_FRAG_NEEDED, mtu & 0xFFFFu, dgram, len);
 }
 
 /**

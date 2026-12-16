@@ -448,7 +448,9 @@ int synth_sys_count(void);
  * net_ctl_permissions and set_permissions give. */
 #define SYNTH_SYS_NET                    20
 #define SYNTH_SYS_USER                   52
-/* The entry of net/ipv4/ip_forward, which takes a write of 0. */
+/* The entry of net/ipv4/ip_forward, whose value is net/ipv4/conf/all's
+ * forwarding in the reader's network namespace, which procfs reads and
+ * writes through netconf.h. */
 #define SYNTH_SYS_IP_FORWARD             22
 /* The entries of fs/inotify's max_queued_events, max_user_instances and
  * max_user_watches, of vm/max_map_count, of kernel/overflowgid and
@@ -565,7 +567,8 @@ int synth_sys_count(void);
  * each, in this order, which procfs reads and writes through netconf.h. */
 #define SYNTH_SYS_IPV4_CONF              96
 #define SYNTH_IPV4_PROMOTE_SECONDARIES   0
-#define SYNTH_IPV4_KEYS                  1
+#define SYNTH_IPV4_FORWARDING            1
+#define SYNTH_IPV4_KEYS                  2
 /**
  * Whether `entry` is under net/ipv6/conf: 1 with the name of its directory
  * in `*dir`, `all`, `default` or an interface's, and in `*key` the
