@@ -26,6 +26,7 @@
 #include "vpp.h"
 
 #define MAX_SIDE 8192
+#define UPLOAD_SURFACES 8
 /* libx264's cap on a refinement's rate factor: from coarse to finer by
  * REFINE_STEP a pass, down to REFINE_CAP. */
 #define REFINE_START 51
@@ -38,6 +39,12 @@ extern const struct rdp_encoder_ops rdp_encoder_va_upload;
 extern const struct rdp_encoder_ops rdp_encoder_software;
 
 enum path { SOFTWARE, UPLOAD, PRIME, EXPORT };
+
+/** Damage still to copy into a reusable VA input surface. */
+struct upload_surface {
+    VASurfaceID id;
+    struct rdp_damage pending;
+};
 
 struct h264 {
     struct rdp_encoder base;
@@ -64,6 +71,10 @@ struct h264 {
     int fine[2];    /* each view refined as far as it goes, as in sharp */
     int passes[2];  /* each view's refinements since it last changed */
     unsigned coded; /* the view coded last */
+    uint64_t cpu_seq; /* sequence of the picture now in the CPU views */
+    struct upload_surface upload[UPLOAD_SURFACES];
+    unsigned uploads, next_upload;
+    int no_direct_upload;
     struct rdp_encode_time time;
 };
 
@@ -336,8 +347,14 @@ static int software_open(const struct rdp_encoder_config *config, struct rdp_enc
 static int convert_cpu(struct h264 *h, const struct rdp_frame *src)
 {
     struct rdp_nv12 images[2];
+    const struct rdp_nv12 *aux = h->views == 2 ? &images[1] : NULL;
+    struct rdp_damage damage = {0};
     unsigned i;
 
+    if (!h->cpu_seq || src->seq != h->cpu_seq + 1 || h->pts == 0)
+        rdp_damage_full(&damage);
+    else
+        rdp_nv12_damage(&damage, src, h->width, h->height);
     for (i = 0; i < h->views; i++) {
         AVFrame *f = h->cpu[i];
         int rc = av_frame_make_writable(f);
@@ -346,8 +363,14 @@ static int convert_cpu(struct h264 *h, const struct rdp_frame *src)
             return encode_error(rc);
         images[i] = (struct rdp_nv12){f->data[0], f->data[1], f->linesize[0], f->linesize[1]};
     }
-    rdp_pack_nv12(src, h->config.codec, h->width, h->height, &images[0],
-                  h->views == 2 ? &images[1] : NULL);
+    if (damage.full)
+        rdp_pack_nv12(src, h->config.codec, h->width, h->height, &images[0], aux);
+    else
+        for (i = 0; i < (unsigned)damage.n; i++)
+            rdp_pack_nv12_rect(src, h->config.codec, h->width, &images[0], aux, &damage.rect[i]);
+    for (i = 0; i < h->uploads; i++)
+        rdp_damage_merge(&h->upload[i].pending, &damage);
+    h->cpu_seq = src->seq;
     return 0;
 }
 
@@ -457,6 +480,67 @@ static int convert_dmabuf(struct h264 *h, const struct rdp_frame *src)
     return rc ? rc : end;
 }
 
+/** Account for the rectangle copied to both planes of a mapped VA surface. */
+static void copy_nv12(struct h264 *h, AVFrame *dst, const AVFrame *src, const struct rdp_rect *r)
+{
+    unsigned plane;
+
+    for (plane = 0; plane < 2; plane++) {
+        unsigned y = r->y >> plane, end = (r->y + r->h) >> plane;
+
+        for (; y < end; y++)
+            memcpy(dst->data[plane] + (size_t)y * dst->linesize[plane] + r->x,
+                   src->data[plane] + (size_t)y * src->linesize[plane] + r->x, r->w);
+    }
+    h->time.copied += (uint64_t)r->w * r->h * 3 / 2;
+}
+
+/**
+ * Bring a recycled VA input surface up to date via a direct write mapping.
+ * The frame pool only lends a surface once the codec has released it. New
+ * surfaces and those that fell out of the table get a complete image.
+ */
+static int upload420(struct h264 *h, AVFrame *gpu, const AVFrame *cpu, VASurfaceID id)
+{
+    struct rdp_rect whole = {0, 0, h->width, h->height};
+    struct rdp_damage *d;
+    AVFrame *mapped;
+    unsigned i;
+    int rc;
+
+    for (i = 0; i < h->uploads; i++)
+        if (h->upload[i].id == id)
+            break;
+    if (i == h->uploads) {
+        if (h->uploads < UPLOAD_SURFACES)
+            h->uploads++;
+        else {
+            i = h->next_upload;
+            h->next_upload = (i + 1) % UPLOAD_SURFACES;
+        }
+        h->upload[i].id = id;
+        rdp_damage_full(&h->upload[i].pending);
+    }
+    d = &h->upload[i].pending;
+    if (!d->full && !d->n)
+        return 0;
+    mapped = av_frame_alloc();
+    if (!mapped)
+        return -ENOMEM;
+    mapped->format = AV_PIX_FMT_NV12;
+    rc = av_hwframe_map(mapped, gpu, AV_HWFRAME_MAP_WRITE | AV_HWFRAME_MAP_DIRECT);
+    if (rc >= 0) {
+        if (d->full)
+            copy_nv12(h, mapped, cpu, &whole);
+        else
+            for (i = 0; i < (unsigned)d->n; i++)
+                copy_nv12(h, mapped, cpu, &d->rect[i]);
+        *d = (struct rdp_damage){0};
+    }
+    av_frame_free(&mapped);
+    return rc < 0 ? encode_error(rc) : 0;
+}
+
 /** Prepare input pictures and convert to NV12 along the selected path. */
 static int convert(struct h264 *h, const struct rdp_frame *src)
 {
@@ -478,6 +562,15 @@ static int convert(struct h264 *h, const struct rdp_frame *src)
             return encode_error(rc);
         surfaces[i] = (VASurfaceID)(uintptr_t)f->data[3];
         if (h->path == UPLOAD) {
+            if (h->views == 1 && !h->no_direct_upload) {
+                rc = upload420(h, f, h->cpu[i], surfaces[i]);
+                if (!rc)
+                    continue;
+                if (rc == -ENOMEM)
+                    return rc;
+                h->no_direct_upload = 1;
+                h->uploads = 0;
+            }
             rc = av_hwframe_transfer_data(f, h->cpu[i], 0);
             if (rc < 0)
                 return encode_error(rc);
@@ -629,6 +722,7 @@ static int encoder_encode(struct rdp_encoder *enc, const struct rdp_frame *src, 
 
 fail:
     h->reset = 1;
+    h->cpu_seq = 0;
     return rc;
 }
 

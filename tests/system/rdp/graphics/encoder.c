@@ -33,6 +33,68 @@
 #define PAGE_FPS    30
 #define PAGE_PASSES 32
 
+/** Compare whole and partial conversions in both RGB byte orders. */
+static void check_damage(void)
+{
+    enum { W = 65, H = 33, PW = PAD_W_2 + 8, PH = PAD_H, SIZE = PW * PH * 3 / 2 };
+    static const struct rdp_rect changes[] = {
+        {3, 5, 17, 3}, {64, 32, 1, 1}, {0, 31, 5, 2}, {63, 0, 2, 5}};
+    uint8_t pixels[H][W * 4 + 8];
+    uint8_t current[2][SIZE], whole[2][SIZE], scalar[SIZE];
+    struct rdp_nv12 live[2] = {{current[0], current[0] + PW * PH, PW, PW},
+                               {current[1], current[1] + PW * PH, PW, PW}};
+    struct rdp_nv12 ref[2] = {{whole[0], whole[0] + PW * PH, PW, PW},
+                              {whole[1], whole[1] + PW * PH, PW, PW}};
+    struct rdp_nv12 scalar_main = {scalar, scalar + PW * PH, PW, PW};
+    struct rdp_frame f = {
+        .data = &pixels[0][0], .stride = sizeof(pixels[0]), .width = W, .height = H};
+    uint32_t rng = 1234567;
+    unsigned layout, codec, step, x, y;
+
+    for (layout = 0; layout < 2; layout++) {
+        f.format = layout ? RDP_FORMAT_XBGR8888 : RDP_FORMAT_XRGB8888;
+        for (codec = RDP_CODEC_AVC420; codec <= RDP_CODEC_AVC444V2; codec++) {
+            unsigned width = codec == RDP_CODEC_AVC444V2 ? PAD_W_2 : PAD_W;
+            struct rdp_nv12 *live_aux = codec == RDP_CODEC_AVC420 ? NULL : &live[1];
+            struct rdp_nv12 *ref_aux = codec == RDP_CODEC_AVC420 ? NULL : &ref[1];
+
+            memset(current, 0x6b, sizeof(current));
+            memset(whole, 0x6b, sizeof(whole));
+            memset(scalar, 0x6b, sizeof(scalar));
+            for (y = 0; y < H; y++)
+                for (x = 0; x < sizeof(pixels[0]); x++) {
+                    rng = rng * 1664525u + 1013904223u;
+                    pixels[y][x] = rng >> 24;
+                }
+            rdp_pack_nv12(&f, codec, width, PH, &live[0], live_aux);
+            for (step = 0; step < sizeof(changes) / sizeof(changes[0]); step += 2) {
+                struct rdp_damage d = {0};
+                unsigned i;
+
+                f.ndamage = 2;
+                for (i = 0; i < 2; i++) {
+                    struct rdp_rect r = changes[step + i];
+
+                    f.damage[i] = r;
+                    for (y = r.y; y < (unsigned)(r.y + r.h); y++)
+                        for (x = 4 * r.x; x < (unsigned)(4 * (r.x + r.w)); x++)
+                            pixels[y][x] ^= 0xff;
+                }
+                rdp_nv12_damage(&d, &f, width, PH);
+                for (i = 0; i < (unsigned)d.n; i++)
+                    rdp_pack_nv12_rect(&f, codec, width, &live[0], live_aux, &d.rect[i]);
+                rdp_pack_nv12(&f, codec, width, PH, &ref[0], ref_aux);
+                assert(memcmp(current, whole, sizeof(current)) == 0);
+                if (codec == RDP_CODEC_AVC420) {
+                    rdp_pack_nv12(&f, RDP_CODEC_AVC444, width, PH, &scalar_main, &ref[1]);
+                    assert(memcmp(current[0], scalar, sizeof(scalar)) == 0);
+                    memset(whole[1], 0x6b, sizeof(whole[1]));
+                }
+            }
+        }
+    }
+}
+
 /** Check both header windows, their start codes and a truncated packet. */
 static void check_headers(void)
 {
@@ -384,12 +446,18 @@ int main(int argc, char **argv)
                                .fence_fd = -1,
                                .memfd = -1};
 
+    if (argc == 2 && strcmp(argv[1], "--damage") == 0) {
+        check_damage();
+        puts("rdp-graphics: conversion damage: pass");
+        return 0;
+    }
     check_headers();
     if (argc == 2 && strcmp(argv[1], "--headers") == 0) {
         puts("rdp-graphics: headers: pass");
         return 0;
     }
     assert(argc == 1);
+    check_damage();
     assert(setenv("RDP_RENDER_NODE", "/dev/null/rdp-unavailable", 1) == 0);
     av_log_set_level(AV_LOG_QUIET);
     paint(pixels);
