@@ -4,6 +4,7 @@
 #include "device.h"
 #include "fusefs.h"
 
+#include "../vfs_tree.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
@@ -17,6 +18,8 @@ struct fuse_options {
     uint32_t seen;
     int allow_other;
     int default_permissions;
+    const char *subtype; /* in the option text, `subtype_len` bytes */
+    uint32_t subtype_len;
 };
 
 #define HAS_FD       0x01u
@@ -68,6 +71,11 @@ static int mount_option(struct fuse_options *o, const char *p, const char *end)
     if (end - p == 19 && option_key(p, "default_permissions")) {
         o->default_permissions = 1;
         return 0;
+    }
+    if (option_key(p, "subtype=")) {
+        o->subtype = p + 8;
+        o->subtype_len = (uint32_t)(end - p - 8);
+        return o->subtype_len && o->subtype_len <= VFS_NAME_MAX ? 0 : -EINVAL;
     }
     if (option_key(p, "fd=")) {
         p += 3;
@@ -150,6 +158,20 @@ int fuse_permission(struct fuse_fs *fs)
     return -EACCES;
 }
 
+/** The judgement of access to a file of a mount without
+ * default_permissions, which Linux leaves to the daemon at each request:
+ * every mode and ACL check of the VFS passes. The owner check of
+ * `fuse_permission` still applies at each request, and an execute bit is
+ * still needed to run a regular file, which the VFS asks first. */
+static int daemon_judges(struct vfs_mount *mnt, void *node, int want, int use_real)
+{
+    (void)mnt;
+    (void)node;
+    (void)want;
+    (void)use_real;
+    return 0;
+}
+
 /** Export the mount owner and permission policy in the mount tables. */
 static void show_options(const struct vfs_mount *mnt, vfs_option_emit emit, void *out)
 {
@@ -187,8 +209,32 @@ static int assign_owner(struct fuse_fs *fs, const struct fuse_options *o)
     return 0;
 }
 
+/** Record the subtype of the option "subtype=" on `mnt` when the type's name
+ * gave none, as Linux's FUSE takes either. 0 or -ENOMEM. */
+static int take_subtype(struct vfs_mount *mnt, const struct fuse_options *o)
+{
+    char name[VFS_NAME_MAX + 1];
+    const char *copy;
+
+    if (!o->subtype || (mnt->subtype && mnt->subtype[0])) {
+        return 0;
+    }
+    k_memcpy(name, o->subtype, o->subtype_len);
+    name[o->subtype_len] = '\0';
+    copy = vfs_text_copy(name);
+    if (!copy) {
+        return -ENOMEM;
+    }
+    vfs_text_free(mnt->subtype);
+    mnt->subtype = copy;
+    return 0;
+}
+
 /** Attach a fresh device connection and send INIT without waiting for the
- * daemon. It may start serving only after its mount helper has returned. */
+ * daemon. It may start serving only after its mount helper has returned.
+ * The device must have been opened in the mounter's user namespace, as
+ * Linux's `fuse_fill_super` requires, so that a namespace's mount cannot
+ * serve IDs another namespace mapped. */
 static int fuse_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags,
                       const char *options)
 {
@@ -209,7 +255,13 @@ static int fuse_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags
         kfree(fs);
         return -EINVAL;
     }
-    rc = assign_owner(fs, &o);
+    rc = fuse_conn_userns(fs->conn) == (struct userns *)ns_of(current_proc, NS_USER) ? 0 : -EINVAL;
+    if (!rc) {
+        rc = take_subtype(mnt, &o);
+    }
+    if (!rc) {
+        rc = assign_owner(fs, &o);
+    }
     if (!rc && !(mnt->root = fuse_root(fs))) {
         rc = -ENOMEM;
     }
@@ -233,6 +285,10 @@ static int fuse_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags
     fs->max_read = o.max_read && o.max_read < FUSE_IO_MAX ? o.max_read : FUSE_IO_MAX;
     mnt->priv = fs;
     mnt->show_options = show_options;
+    mnt->names_by_upcall = 1;
+    if (!fs->default_permissions) {
+        mnt->permission = daemon_judges;
+    }
     return 0;
 }
 
@@ -284,7 +340,10 @@ static int fuse_statfs(struct vfs_mount *mnt, struct vfs_statfs *st)
     return 0;
 }
 
-/** Ask a daemon with SYNCFS for the volume's write-through barrier. */
+/** Ask a daemon with SYNCFS for the volume's write-through barrier, on a
+ * transport that asks for it. /dev/fuse does not, as on Linux, where only
+ * virtiofs sets `sync_fs`: sync(2) of every user would otherwise wait for
+ * any user's daemon. Writes reach the daemon before they return. */
 static int fuse_sync(struct vfs_mount *mnt)
 {
     struct fuse_fs *fs = mnt->priv;
@@ -292,13 +351,17 @@ static int fuse_sync(struct vfs_mount *mnt)
     struct fuse_args args = {0};
     int rc;
 
-    if (fuse_conn_minor(fs->conn) < 36) {
+    if (!fs->sync_fs || fuse_conn_minor(fs->conn) < 34) {
         return 0;
     }
     args.in = &in;
     args.len = sizeof(in);
     rc = fuse_call(fs->conn, FUSE_SYNCFS, FUSE_ROOT, &args);
-    return rc == -ENOSYS ? 0 : rc;
+    if (rc == -ENOSYS) {
+        fs->sync_fs = 0;
+        rc = 0;
+    }
+    return rc;
 }
 
 /** Judge one option given through fsconfig(2), as the mount would judge it
@@ -324,10 +387,10 @@ static int fuse_option(const char *key, const char *value)
 }
 
 static struct vfs_ops fuse_ops;
-static const struct vfs_type fuse_type = {"fuse", fuse_mount,     &fuse_ops,  1, 1, 0, 0, 0, 0,
+static const struct vfs_type fuse_type = {"fuse", fuse_mount,     &fuse_ops,  0, 1, 0, 0, 0, 0,
                                           0,      VFS_DIRECT_ANY, fuse_option};
 static const struct vfs_type fuseblk_type = {
-    "fuseblk", fuse_mount, &fuse_ops, 1, 0, 0, 0, 0, 0, 0, VFS_DIRECT_ANY, fuse_option};
+    "fuseblk", fuse_mount, &fuse_ops, 0, 0, 0, 0, 0, 0, 0, VFS_DIRECT_ANY, fuse_option};
 
 int fuse_mount_register(void)
 {
