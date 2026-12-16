@@ -28,6 +28,11 @@ in
       default = 3389;
       description = "TCP port of the listener.";
     };
+    maxFrameRate = lib.mkOption {
+      type = lib.types.enum [ 30 60 ];
+      default = 30;
+      description = "Maximum number of frames each connection can send in a second.";
+    };
     openFirewall = lib.mkEnableOption "the remote desktop TCP port in the firewall";
   };
 
@@ -59,6 +64,7 @@ in
           "-c" cfg.certificate
           "-k" cfg.key
           "-p" (toString cfg.port)
+          "-F" (toString cfg.maxFrameRate)
           "-P" "/run/rdpd.pid"
         ] ++ lib.optionals (cfg.listenAddress != null) [ "-a" cfg.listenAddress ])}
       '';

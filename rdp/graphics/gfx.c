@@ -80,7 +80,7 @@ static void apply_rate(struct graphics *g)
     if (g->h264)
         h264_context_set_option(g->h264, H264_CONTEXT_OPTION_BITRATE, g->bitrate);
     if (g->hw)
-        g->hw->ops->set_rate(g->hw, g->bitrate, CONN_MAX_FPS);
+        g->hw->ops->set_rate(g->hw, g->bitrate, g->fps);
 }
 
 /** TCP's count of segments sent again, which grows with loss. */
@@ -535,7 +535,7 @@ static int hw_encode(struct conn *c, const struct rdp_frame *f, const RECTANGLE_
             .width = f->width,
             .height = f->height,
             .format = f->format,
-            .fps = CONN_MAX_FPS,
+            .fps = g->fps,
             .bitrate = g->bitrate,
         };
 
@@ -633,7 +633,7 @@ static int gfx_send(struct conn *c, const struct rdp_frame *f, int full)
                                         H264_SCREEN_CONTENT_REAL_TIME);
                 h264_context_set_option(g->h264, H264_CONTEXT_OPTION_RATECONTROL,
                                         H264_RATECONTROL_VBR);
-                h264_context_set_option(g->h264, H264_CONTEXT_OPTION_FRAMERATE, CONN_MAX_FPS);
+                h264_context_set_option(g->h264, H264_CONTEXT_OPTION_FRAMERATE, g->fps);
                 h264_context_set_option(g->h264, H264_CONTEXT_OPTION_BITRATE, g->bitrate);
             } else if (g->keyframe && !h264_context_reset(g->h264, f->width, f->height)) {
                 return -EIO;

@@ -63,6 +63,7 @@ struct options {
     const char *libexec;
     const char *rundir;
     const char *pidfile;
+    uint32_t fps;
 };
 
 static struct options opt;
@@ -272,6 +273,7 @@ static void accept_client(int lfd)
     c->deny_at = 0;
     fprintf(stderr, "rdpd: connection %d: from %s\n", (int)pid, c->peer);
     memset(&setup, 0, sizeof(setup));
+    setup.fps = opt.fps;
     snprintf(setup.hostname, sizeof(setup.hostname), "%s", hostname);
     conn_send(c, RDP_MSG_SETUP, &setup, sizeof(setup), NULL, 0);
     conn_send(c, RDP_MSG_PEM, cert_pem, cert_len, NULL, 0);
@@ -599,7 +601,7 @@ static void reap(void)
 static void usage(void)
 {
     fprintf(stderr, "usage: rdpd -c CERT -k KEY [-a ADDR] [-p PORT] [-f CREDENTIALS] [-u USER]\n"
-                    "            [-d DESKTOP] [-L LIBEXEC] [-r RUNDIR] [-P PIDFILE]\n");
+                    "            [-d DESKTOP] [-L LIBEXEC] [-r RUNDIR] [-P PIDFILE] [-F 30|60]\n");
     exit(2);
 }
 
@@ -630,7 +632,8 @@ static void parse_options(int argc, char **argv)
     opt.desktop = "memory";
     opt.rundir = "/run/rdp";
     opt.pidfile = NULL;
-    while ((o = getopt(argc, argv, "a:p:c:k:f:u:d:L:r:P:")) != -1) {
+    opt.fps = 30;
+    while ((o = getopt(argc, argv, "a:p:c:k:f:u:d:L:r:P:F:")) != -1) {
         switch (o) {
         case 'a':
             opt.addr = optarg;
@@ -661,6 +664,11 @@ static void parse_options(int argc, char **argv)
             break;
         case 'P':
             opt.pidfile = optarg;
+            break;
+        case 'F':
+            if (strcmp(optarg, "30") != 0 && strcmp(optarg, "60") != 0)
+                usage();
+            opt.fps = (uint32_t)atoi(optarg);
             break;
         default:
             usage();
