@@ -48,6 +48,7 @@ sh $t app xfce4-terminal       # a program in that desktop
 sh $t shot build/tmp/screen.png
 sh $t ssh journalctl -b -p err
 sh $t stop
+sh $t reset                    # a new overlay, which a disk built again needs
 ```
 
 The same run.sh starts an installed disk, as `tests/fixtures/user-test/disk.py` makes one, on NixOS's Linux kernel in place of Rach2, when `RACH2_DESKTOP_LINUX` names the directory that `nix-build nix/reference/installed.nix` makes: that file's initrd mounts the data partition and the root image as Rach2's kernel does and starts nix-init, so that one disk is measured on both kernels. Its header gives the words of the menu's entry that Linux's line needs.
