@@ -28,9 +28,24 @@ Three accounts are used: `desktop` sits at the machine, `second` is another ordi
 
 ### QEMU on WSL (#6208)
 
-* The machine: the installed system of the branch's head on a disk of its own, as the suite of `tests/system/installed-desktop/` (#6194) makes it, under KVM, with 4 processors, 8 GiB of memory, `virtio-vga-gl`, sound, and user networking that reaches the outside and forwards host ports of 127.0.0.1 to the machine's 22, 3389 and 8080. It boots from its disk through GRUB, with no `-kernel`.
+* The machine: the installed system of the branch's head on a disk of its own, which starts through its own GRUB, under KVM, with 4 processors, 8 GiB of memory, `virtio-vga`, sound, and user networking that reaches the outside and gives the machine's ports 22, 3389 and 8080 to 127.0.0.1 on the host. [disk.py](../../tests/fixtures/user-test/disk.py) makes the disk in some three minutes, with the half's programs in its store, and `run.sh` of `tests/system/installed-desktop/` starts and drives the machine:
+
+```sh
+make ARCH=x86_64 nix-system nix-init rach2 \
+    build/x86_64/images/installer-test.disk build/x86_64/vendor/e2fsprogs/e2fsck
+nix-build nix/system -A toplevel -o build/user-test/programs \
+    --arg modules '[ ./tests/fixtures/user-test/machine/qemu.nix ]'
+export RACH2_DESKTOP=$PWD/build/user-test/machine RACH2_DESKTOP_FORWARD="3389 8080"
+export RACH2_DESKTOP_DISK=$RACH2_DESKTOP/installed.disk
+python3 -I tests/fixtures/user-test/disk.py $RACH2_DESKTOP build/user-test/programs
+sh tests/system/installed-desktop/run.sh start
+```
+
 * Its disk: once the programs are in, less than 4 GiB above the reserve is free, so that U2's last step asks for more than fits.
 * Keys and pointer go through QMP, the screen comes by `screendump`. `nix/reference/run.sh` does both, with its `keys`, `type`, `click` and `shot`, for any QEMU whose QMP socket is the file `qmp` in the directory that `RACH2_REFERENCE` names (#6110). `type` takes ASCII alone: Russian and Kyrgyz are typed by `keys`, after Alt+Shift. Look before typing: the menu opens some seconds after the desktop is drawn, and a program takes keys once its window is there. The first click on an icon at the edge of a file manager's window scrolls it, so bring it into full view before a double click.
+* Read a line before pressing Enter. The testing host now and then holds a whole guest for a second or more (#6200), and QEMU keeps only 16 events of the keyboard, so that keys typed meanwhile are lost. It comes most when another guest works hard, so nothing else of the tester's runs during the hour.
+* A picture holds the machine for a quarter of a second: take none while something is timed. QMP serves one program at a time.
+* A login on the machine's serial line takes the screen from the desktop, which then stands still. `loginctl list-sessions` names the desktop's session, and `loginctl activate` gives the screen back. SSH does no such thing.
 * The remote desktop's client runs on the host, as [rdp/measure](../../rdp/measure/Readme.md) describes under "A client to use by hand".
 
 ### The Lenovo (#6209)

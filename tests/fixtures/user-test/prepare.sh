@@ -107,6 +107,17 @@ as()
     on "runuser -l $1 -c '$2'"
 }
 
+# fetch COMMAND [ARG...]: run a COMMAND that downloads, three times at most,
+# since a server may close a connection before the end.
+fetch()
+{
+    "$@" && return
+    echo "user-test: fetch: failed, once more" >&2
+    "$@" && return
+    echo "user-test: fetch: failed, a last time" >&2
+    "$@"
+}
+
 scratch=${TMPDIR:-$top/build/tmp}
 mkdir -p "$scratch"
 work=$(mktemp -d "$scratch/user-test.XXXXXX")
@@ -210,11 +221,11 @@ packages=
 for tool in $tools; do
     packages="$packages nixpkgs#$tool"
 done
-as desktop "nix profile add$packages"
+fetch as desktop "nix profile add$packages"
 
 say "fetch: the catalogues"
 old=github:NixOS/nixpkgs/ac62194c3917d5f474c1a844b6fd6da2db95077d
-as desktop "nix flake prefetch $old && nix flake prefetch nixpkgs"
+fetch as desktop "nix flake prefetch $old && nix flake prefetch nixpkgs"
 # Each account keeps its own, so `second` gets a copy of what was unpacked.
 on "runuser -l desktop -c 'tar -C .cache -cf - nix' |
     runuser -l second -c 'mkdir -p .cache && tar -C .cache -xf -'"
@@ -239,12 +250,12 @@ done
 configure
 
 say "fetch: BusyBox's image"
-on 'docker pull -q busybox:1.37'
+fetch on 'docker pull -q busybox:1.37'
 
 if [ "$half" = qemu ]; then
     say "fetch: Prism's AppImage"
     image=PrismLauncher-Linux-x86_64.AppImage
-    as desktop "cd user-test && curl -fsSLO https://github.com/PrismLauncher/PrismLauncher/releases/download/12.0.0/$image &&
+    fetch as desktop "cd user-test && curl -fsSLO https://github.com/PrismLauncher/PrismLauncher/releases/download/12.0.0/$image &&
         echo 272c0a3278a8035dd3fcee9dc124783cc27d4c8b9f820684704034b0786b6863  $image | sha256sum -c -"
 fi
 

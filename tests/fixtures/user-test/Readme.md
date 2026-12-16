@@ -16,6 +16,12 @@ does that itself, and readies a machine with the NixOS system for its half of th
     sh ../../../nix/reference/run.sh start machine/reference.nix machine/qemu.nix
     sh prepare.sh qemu sh ../../../nix/reference/run.sh ssh
 
+On Rach2 the machine is an installed one in QEMU, whose disk `disk.py` makes:
+
+    python3 -I tests/fixtures/user-test/disk.py DIR [PATH...]
+
+DIR/installed.disk has GRUB's menu, the recovery system, the small root as the fallback, and a data partition of 18 GiB with the system of `make nix-system`, started once, judged and kept. Each PATH is a path of this computer's store that the machine is to have too, such as the system with the half's programs, so that nothing has to download them. `tests/system/installed-desktop/run.sh` starts such a disk when `RACH2_DESKTOP_DISK` names it. The test's plan gives the commands in their order.
+
 | In OUT | For | What it shows |
 |---|---|---|
 | `c/` | VS Code | a git tree with one commit, built by `make run` |
