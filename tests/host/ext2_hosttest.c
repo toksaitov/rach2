@@ -6626,7 +6626,6 @@ static int check_accepts(const char *img, uint64_t bytes, int counts_written)
 {
     static const char *const counts[] = {
         "a link count that does not match its names",
-        "a directory link count that does not match its entries",
         "named twice with one link",
     };
     int ok, faulted, i;
@@ -7678,7 +7677,7 @@ static void orphan_parent_row(const char *img, long ino, long links);
 static void orphan_reached_row(const char *img);
 static void orphan_free_parent_row(const char *img, long links);
 static void orphan_tree_row(const char *img, long links);
-static void orphan_full_row(const char *img);
+static void orphan_full_row(const char *img, long ino);
 static void orphan_cleared_row(const char *img, long links);
 static void orphan_holes_row(const char *img, long links);
 static void orphan_adopted_row(const char *img, long ino, long links);
@@ -7711,9 +7710,11 @@ static void orphan_named_row(const char *img, long blk, long ino, long links);
  *   rm -rf of the tree cut off before either count reached the disk leaves
  *   them, must have both counts set to 0;
  * - an orphan directory holding a name whose `..` names /p, an empty
- *   directory named from the root, must stop the check, since no operation
- *   leaves it and an rmdir of /p would free an inode the kept directory
- *   names;
+ *   directory named from the root, as a stop leaves a new directory whose
+ *   entry reached the disk before its own name, with its count raised for a
+ *   subdirectory whose name did not, must have the count set to 2 and its
+ *   `..` to the root, so that an rmdir of /p frees no inode the kept
+ *   directory names;
  * - an orphan directory whose only entry but . and .. names an inode
  *   zeroed with its bit clear must have the entry cleared and its count
  *   set to 0, as a second mount would find it;
@@ -7752,7 +7753,7 @@ static void orphan_rows(void)
     orphan_reached_row(img);
     orphan_free_parent_row(img, links);
     orphan_tree_row(img, links);
-    orphan_full_row(img);
+    orphan_full_row(img, ino);
     orphan_cleared_row(img, links);
     orphan_holes_row(img, links);
     orphan_adopted_row(img, ino, links);
@@ -8112,17 +8113,28 @@ static void orphan_tree_row(const char *img, long links)
                   "an rm -rf of a tree cut off mounts writable, each directory's count set to 0");
 }
 
-/** The seventh row of `orphan_rows`: the orphan directory /p/od, which
- * names /dir/big.bin as f, its name gone and /p's count lowered, whose
- * `..` names /p. */
-static void orphan_full_row(const char *img)
+/** The seventh row of `orphan_rows`: the orphan directory /p/od of three
+ * links, which names /dir/big.bin, inode `ino` of one link, as f, its name
+ * gone and /p's count lowered, whose `..` names /p. */
+static void orphan_full_row(const char *img, long ino)
 {
-    fault_row(img,
-              "mkdir /p\nmkdir /p/od\nln /dir/big.bin /p/od/f\nunlink /p/od\n"
-              "sif /p links_count 2\n",
-              "an orphan directory whose .. names no orphan directory",
-              "an orphan directory holding a name whose .. names a named directory mounts "
-              "read-only");
+    char line[96];
+    uint64_t bytes = dirty_image(img, "mkdir /p\nmkdir /p/od\nln /dir/big.bin /p/od/f\n");
+    struct orphan_want w = {{{0, 3, 2}, {0, 1, 2}}, 2, 1, "p"};
+
+    w.fix[0][0] = debugfs_number(img, "stat /p/od", "Inode: ");
+    w.fix[1][0] = ino;
+    if (w.fix[0][0] <= 0 ||
+        !debugfs_script(img, "sif /p/od links_count 3\nunlink /p/od\nsif /p links_count 2\n")) {
+        check(0, "the orphan directory of the full row is made");
+        return;
+    }
+    orphan_fix_on(img, bytes, &w,
+                  "an orphan directory holding a name whose .. names a named directory mounts "
+                  "writable");
+    snprintf(line, sizeof(line), "inode %ld: a directory no name reaches, its .. set to the root\n",
+             w.fix[0][0]);
+    check(strstr(check_log, line) != 0, "its `..` set to the root");
 }
 
 /** The eighth row of `orphan_rows`: the orphan directory /od, its name
