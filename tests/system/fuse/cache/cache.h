@@ -68,7 +68,8 @@ struct shared {
     uint64_t forgets[NODES]; /* references given back by FORGET */
     uint32_t read_max;       /* the largest READ asked */
     uint32_t write_max;      /* the largest WRITE sent */
-    uint32_t read_queued;    /* READs read while another request waited */
+    uint32_t hold_read;      /* hold the next READ of "f" at 0 for the next */
+    uint32_t read_parallel;  /* READs of "f" at 0 and past it met at the daemon */
     uint32_t keep_cache;     /* OPEN answers FOPEN_KEEP_CACHE */
     uint32_t mtime;          /* the file "f"'s modification time */
     uint32_t init_flags;     /* the flags INIT offered */
@@ -89,6 +90,9 @@ struct shared {
     uint32_t made_flags;     /* the open flags CREATE or TMPFILE carried */
     uint32_t write_flags;    /* the open flags the last WRITE carried */
     uint32_t write_handle;   /* the handle it went through */
+    uint32_t writes;         /* the WRITEs of "f" logged below, up to 8 */
+    uint32_t write_at[8];    /* each one's offset */
+    uint32_t write_len[8];   /* and length */
     unsigned char content[FILE_SIZE];
 };
 

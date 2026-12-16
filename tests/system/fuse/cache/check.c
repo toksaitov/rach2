@@ -13,7 +13,6 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <poll.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -218,21 +217,17 @@ static void do_lookup(const struct fuse_in *in)
     answer(in, 0, &out, sizeof(out));
 }
 
-/** READ: the bytes of "f", or of "g" or "acl"; a READ that finds another
- * request waiting behind it is counted, as only asynchronous reads make
- * one. */
-static void do_read(const struct fuse_in *in)
+/* The READ of "f" at 0 the daemon holds, and its arguments. */
+static struct fuse_in held_read;
+static struct fuse_io_in held_io;
+
+/** Answer the READ `in`, with the arguments `io_in`: the bytes of "f", or
+ * of "g" or "acl". */
+static void read_answer(const struct fuse_in *in, const struct fuse_io_in *io_in)
 {
-    struct fuse_io_in io;
-    struct pollfd p = {0};
+    struct fuse_io_in io = *io_in;
     uint32_t len = 0;
 
-    memcpy(&io, in + 1, sizeof(io));
-    p.fd = dev;
-    p.events = POLLIN;
-    if (poll(&p, 1, 0) == 1) {
-        sh->read_queued++;
-    }
     if (io.size > sh->read_max) {
         sh->read_max = io.size;
     }
@@ -249,6 +244,32 @@ static void do_read(const struct fuse_in *in)
         memcpy(answer_buf, (in->nodeid == NODE_G ? "gee\n" : "acl\n") + io.offset, len);
     }
     answer(in, 0, answer_buf, len);
+}
+
+/** READ. When asked, the READ of "f" at 0 is held until the READ that
+ * follows it in the same transfer comes, as only READs sent at once can,
+ * and both are answered then. */
+static void do_read(const struct fuse_in *in)
+{
+    struct fuse_io_in io;
+
+    memcpy(&io, in + 1, sizeof(io));
+    if (sh->hold_read && in->nodeid == NODE_F && !held_read.unique) {
+        require(io.offset == 0, "the held READ is the transfer's first");
+        held_read = *in;
+        held_io = io;
+        return;
+    }
+    if (held_read.unique) {
+        require(in->opcode == FUSE_READ && in->nodeid == NODE_F &&
+                    io.offset == held_io.offset + held_io.size,
+                "the next request is the transfer's next READ");
+        sh->read_parallel++;
+        sh->hold_read = 0;
+        read_answer(&held_read, &held_io);
+        held_read.unique = 0;
+    }
+    read_answer(in, &io);
 }
 
 /** WRITE: into "f"'s bytes, or of "new", which keeps none. */
@@ -271,6 +292,11 @@ static void do_write(const struct fuse_in *in)
     if (io.size > sh->write_max) {
         sh->write_max = io.size;
     }
+    if (sh->writes < 8) {
+        sh->write_at[sh->writes] = (uint32_t)io.offset;
+        sh->write_len[sh->writes] = io.size;
+    }
+    sh->writes++;
     memcpy((void *)(sh->content + io.offset), (const char *)(in + 1) + sizeof(io), io.size);
     out[0] = io.size;
     answer(in, 0, out, sizeof(out));
@@ -811,13 +837,16 @@ static void check_transfers(void)
 
     require(fd >= 0 && cached >= 0, "open f directly and through the cache");
     read_at(cached, buf, 4096, 0, "read a page to keep");
+    settle();
     reads = sh->ops[FUSE_READ];
+    sh->hold_read = 1;
     read_at(fd, buf, FILE_SIZE, 0, "read all of f directly");
     require(served(buf, 0, FILE_SIZE), "a direct read gives the daemon's bytes");
     require(sh->ops[FUSE_READ] == reads + FILE_SIZE / (MAX_PAGES * 4096u) &&
                 sh->read_max == MAX_PAGES * 4096u,
             "a direct read goes in READs of MAX_PAGES pages");
-    require(sh->read_queued > 0, "FUSE_ASYNC_READ sends READs at once");
+    require(sh->read_parallel == 1 && sh->hold_read == 0,
+            "FUSE_ASYNC_READ sends a transfer's next READ while the first is held");
     memset(buf, 0xAA, sizeof(buf));
     sh->read_fail = 1;
     require(pread(fd, buf, FILE_SIZE, 0) == -1 && errno == EIO, "the first READ's error");
@@ -828,8 +857,14 @@ static void check_transfers(void)
     for (i = 0; i < FILE_SIZE; i++) {
         buf[i] = (unsigned char)(i * 13u);
     }
+    sh->writes = 0;
     require(pwrite(fd, buf, 300 * 1024, 0) == 300 * 1024, "write 300 KiB directly");
-    require(sh->write_max == MAX_PAGES * 4096u, "a direct write goes in WRITEs of MAX_PAGES pages");
+    require(sh->write_max == MAX_PAGES * 4096u && sh->writes == 2 && sh->write_at[0] == 0 &&
+                sh->write_len[0] == MAX_PAGES * 4096u && sh->write_at[1] == MAX_PAGES * 4096u &&
+                sh->write_len[1] == 300 * 1024 - MAX_PAGES * 4096u,
+            "a direct write goes in WRITEs of MAX_PAGES pages and the rest");
+    require(!memcmp((const void *)sh->content, buf, 300 * 1024),
+            "the daemon has every byte of the direct write");
     reads = sh->ops[FUSE_READ];
     read_at(cached, buf, 4096, 0, "read the page a direct write covered");
     require(served(buf, 0, 4096) && buf[1] == 13 && sh->ops[FUSE_READ] > reads,
