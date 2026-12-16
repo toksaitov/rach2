@@ -9,7 +9,8 @@ Usage: guest-python guest.py documents
        guest-python guest.py kept
 
 `documents` gives a file and a directory to the document portal and works on
-both through its FUSE mount. `choose` opens the portal's file chooser and
+both through its FUSE mount, in a private directory of its own in the home,
+which it removes, with the portal's entries, however it ends. `choose` opens the portal's file chooser and
 waits until a user picks FILE there. `dark` says whether the settings portal
 tells programs of a dark desktop. `keep` stores TEXT as a secret in the
 account's login keyring, and `kept` prints it. The exit status is 0 when the
@@ -18,7 +19,9 @@ standard error.
 """
 
 import os
+import shutil
 import sys
+import tempfile
 
 from gi.repository import Gio, GLib
 
@@ -48,31 +51,55 @@ def write(path, text, mode="w"):
         f.write(text)
 
 
-def add(method, signature, path, *rest):
-    """Give `path` to the document portal and return its directory there."""
+def documents_call(method, signature, values, files=None):
+    """Call a method of the document portal; returns its answer."""
+    return bus.call_with_unix_fd_list_sync(
+        PORTAL + "Documents", "/org/freedesktop/portal/documents", PORTAL + "Documents",
+        method, GLib.Variant(signature, values), None, 0, -1, files, None)
+
+
+def add(method, signature, path, ids, *rest):
+    """Give `path` to the document portal, append its document's id to `ids`
+    and return its directory there."""
     files = Gio.UnixFDList.new()
     fd = os.open(path, os.O_PATH)
     files.append(fd)
     os.close(fd)
-    answer = bus.call_with_unix_fd_list_sync(
-        PORTAL + "Documents", "/org/freedesktop/portal/documents", PORTAL + "Documents",
-        method, GLib.Variant(signature, (0, *rest, False, False)), None, 0, -1, files, None)
-    return "%s/doc/%s" % (os.environ["XDG_RUNTIME_DIR"], answer[0].unpack()[0])
+    answer = documents_call(method, signature, (0, *rest, False, False), files)
+    ids.append(answer[0].unpack()[0])
+    return "%s/doc/%s" % (os.environ["XDG_RUNTIME_DIR"], ids[-1])
 
 
 def documents():
-    """Use a file and a directory through the document portal."""
-    home = os.path.expanduser("~/Documents")
-    os.makedirs(home, exist_ok=True)
+    """Use a file and a directory through the document portal, in a fresh
+    directory that only the account reaches; remove the documents and the
+    directory on every exit."""
+    home = tempfile.mkdtemp(prefix=".guest-documents.", dir=os.path.expanduser("~"))
+    ids = []
+    try:
+        use_documents(home, ids)
+    finally:
+        for doc in ids:
+            try:
+                documents_call("Delete", "(s)", (doc,))
+            except GLib.Error as e:
+                print("documents: the portal kept %s: %s" % (doc, e.message), file=sys.stderr)
+        shutil.rmtree(home)
+
+
+def use_documents(home, ids):
+    """Give a file and a directory of `home` to the portal, keeping their ids
+    in `ids`, and check what a write, a create, a rename and a removal
+    through it do to them."""
     write(home + "/one.txt", "first\n")
-    given = add("Add", "(hbb)", home + "/one.txt")
+    given = add("Add", "(hbb)", home + "/one.txt", ids)
     want("the file given", os.listdir(given), ["one.txt"])
     want("its text", read(given + "/one.txt"), "first\n")
     write(given + "/one.txt", "cut\n")
     write(given + "/one.txt", "more\n", "a")
     want("the file written through the portal", read(home + "/one.txt"), "cut\nmore\n")
 
-    given = add("AddNamed", "(haybb)", home, b"new.txt\0")
+    given = add("AddNamed", "(haybb)", home, ids, b"new.txt\0")
     want("a directory with no file yet", os.listdir(given), [])
     write(given + "/new.txt", "made\n", "x")
     want("the file made through the portal", read(home + "/new.txt"), "made\n")
