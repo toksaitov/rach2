@@ -1247,24 +1247,27 @@ static int32_t ids_named(uint32_t *v, int n, int gid)
 }
 
 /**
- * What an exec's credentials change beside the ids, as Linux's exec does:
- * the new image's address space `mm` is dumpable unless the image runs with
- * ids its caller lacks (`secure`), its effective or file-system ids moved
- * (`ids_moved`), its permitted set has a capability its caller's lacked
- * (`grew`), or an image it loaded is one the caller may not read
- * (`unreadable`), whose bytes a core file or a tracer's attach would give
- * the caller, as Linux's `would_dump` has it. A secure exec, or one that
- * moved those ids or grew the permitted set, clears the parent-death signal
- * too, as Linux's `commit_creds` clears it; a secure exec lowers a soft
- * RLIMIT_STACK above 8 MiB to 8 MiB. The flag is set before the address
- * space is installed, so no other process sees the image dumpable while it
- * runs with new ids.
+ * What an exec's credentials change beside the ids, as Linux's exec does.
+ * Called once the process has its new ids. The new image's address space
+ * `mm` is dumpable unless the image runs with an effective id other than the
+ * real one, its effective or file-system ids moved (`ids_moved`), its
+ * permitted set has a capability its caller's lacked (`grew`), or an image it
+ * loaded is one the caller may not read (`unreadable`), whose bytes a core
+ * file or a tracer's attach would give the caller, as Linux's `would_dump`
+ * has it. An exec whose set-id bits were ignored is thus dumpable, though it
+ * is secure (`secure`, AT_SECURE). A secure exec, or one that moved those ids
+ * or grew the permitted set, clears the parent-death signal, as Linux's
+ * `commit_creds` clears it; a secure exec lowers a soft RLIMIT_STACK above
+ * 8 MiB to 8 MiB. The flag is set before the address space is installed, so
+ * no other process sees the image dumpable while it runs with new ids.
  */
 static void exec_privileges(struct mm *mm, int secure, int unreadable, int ids_moved, int grew)
 {
+    const process_t *p = current_proc;
     int moved = ids_moved || grew;
+    int apart = p->euid != p->ruid || p->egid != p->rgid;
 
-    mm->dumpable = secure || moved || unreadable ? 0u : 1u;
+    mm->dumpable = apart || moved || unreadable ? 0u : 1u;
     if (secure || moved) {
         current_proc->pdeath_signal = 0;
     }

@@ -2232,10 +2232,10 @@ static void rule_name(const uint8_t *req, uint32_t body, uint16_t type, char *na
  * match, as `rule_asked` lists them: -EOPNOTSUPP, or 0. */
 static int32_t rule_unmatched(const uint8_t *req, uint32_t body)
 {
-    static const uint16_t unmatched[] = {
-        FRA_FLOW,        FRA_TUN_ID,      FRA_L3MDEV,   FRA_UID_RANGE, FRA_IP_PROTO,
-        FRA_SPORT_RANGE, FRA_DPORT_RANGE, FRA_DSCP,     FRA_FLOWLABEL, FRA_FLOWLABEL_MASK,
-        FRA_SPORT_MASK,  FRA_DPORT_MASK,  FRA_DSCP_MASK};
+    static const uint16_t unmatched[] = {FRA_TUN_ID,     FRA_L3MDEV,      FRA_UID_RANGE,
+                                         FRA_IP_PROTO,   FRA_SPORT_RANGE, FRA_DPORT_RANGE,
+                                         FRA_DSCP,       FRA_FLOWLABEL,   FRA_FLOWLABEL_MASK,
+                                         FRA_SPORT_MASK, FRA_DPORT_MASK,  FRA_DSCP_MASK};
     const uint8_t *at;
     uint16_t len;
     unsigned i;
@@ -2247,6 +2247,10 @@ static int32_t rule_unmatched(const uint8_t *req, uint32_t body)
         if (req_attr(req, body, 12, unmatched[i], &len)) {
             return -EOPNOTSUPP;
         }
+    }
+    at = req_attr(req, body, 12, FRA_FLOW, &len);
+    if (at && (len != 4 || get32(at) != 0)) {
+        return -EOPNOTSUPP;
     }
     at = req_attr(req, body, 12, FRA_SUPPRESS_IFGROUP, &len);
     return at && (len != 4 || get32(at) != 0xFFFFFFFFu) ? -EOPNOTSUPP : 0;
@@ -2277,7 +2281,7 @@ static int32_t rule_prefix(const uint8_t *req, uint32_t body, uint16_t type, uin
  * no FRA_FWMASK compares every bit, as on Linux. Returns 0, -EAFNOSUPPORT
  * for a family but IPv4's and IPv6's, -EINVAL for a prefix longer than its
  * family's addresses or an address of the wrong length, or -EOPNOTSUPP for
- * a selector this stack does not match: a TOS, a realm, a tunnel id, an
+ * a selector this stack does not match: a TOS, a nonzero realm, a tunnel id, an
  * interface group, an L3 master device, a range of users or ports, an IP
  * protocol, DSCP or a flow label.
  */

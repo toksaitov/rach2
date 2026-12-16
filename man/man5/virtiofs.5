@@ -1,0 +1,104 @@
+.Dd December 16, 2026
+.Dt VIRTIOFS 5
+.Os
+.Sh NAME
+.Nm virtiofs
+.Nd a directory of the host, shared with a virtual machine
+.Sh SYNOPSIS
+.Nm mount
+.Fl t Cm virtiofs
+.Op Fl o Cm ro
+.Ar tag
+.Ar directory
+.Sh DESCRIPTION
+A
+.Cm virtiofs
+mount shows a directory that the host serves to the virtual machine
+through a virtio file system device, as QEMU gives it with
+.Ql -device vhost-user-fs-pci,chardev= Ns Ar id Ns ,tag= Ns Ar tag
+and a daemon on the host, such as virtiofsd, serves it.
+The source of the mount is the device's
+.Ar tag ,
+of at most 36 bytes.
+The kernel speaks to the daemon in the protocol of
+.Xr fuse 4 ,
+and keeps names, attributes and pages as a FUSE mount does.
+The guest's memory must be shared with the daemon, as QEMU's
+.Ql -object memory-backend-memfd,share=on
+and
+.Ql -machine memory-backend=
+make it.
+.Pp
+Each device appears as
+.Pa /sys/bus/virtio/devices/virtio Ns Ar N ,
+bound to
+.Ql virtiofs ,
+and the kernel logs a line that begins
+.Ql virtiofs: bound
+with its tag and its queues.
+A device without a tag or a request queue, or whose tag another device
+has, is refused.
+.Pp
+The mount is the device's alone: a second mount of the same tag is
+.Er EBUSY ;
+a bind mount shows the first elsewhere.
+The type takes no option; the flags of
+.Xr mount 2
+apply, and
+.Dv MS_RDONLY
+makes the kernel refuse every change before it reaches the daemon.
+Root owns the mount, every user may reach it, and the kernel judges access
+by the mode bits the daemon reports, as Linux's virtiofs does.
+.Xr sync 2
+asks the daemon to write the volume back.
+.Pp
+The call waits for the daemon's first answer before it returns, so a
+daemon that does not answer keeps the caller waiting; a signal ends the
+wait and the mount with
+.Er EINTR .
+A request the daemon never answers keeps its caller waiting until
+.Dv SIGKILL ;
+.Xr umount2 2
+with
+.Dv MNT_FORCE
+ends every waiting request with
+.Er ECONNABORTED
+and every later one with
+.Er ENOTCONN .
+The unmount resets the device, so that nothing sent before it is answered
+after it, and the next mount starts the device again.
+.Ss Errors
+.Bl -tag -width ECONNABORTED
+.It Bq Er EINVAL
+No device has the tag, or an option was given.
+.It Bq Er EBUSY
+The device is mounted already.
+.It Bq Er EIO
+The device's queues could not be started again after an unmount.
+.It Bq Er EINTR
+A signal came before the daemon's first answer.
+.It Bq Er ECONNABORTED
+A forced unmount ended a request in flight.
+.It Bq Er ENOTCONN
+The mount's connection has ended.
+.El
+.Sh EXAMPLES
+On the host, serve a directory read-only and start the guest with it:
+.Bd -literal -offset indent
+virtiofsd --shared-dir /srv/share --socket-path /tmp/share.sock \e
+    --readonly --sandbox none &
+qemu-system-x86_64 -m 1G \e
+    -object memory-backend-memfd,id=mem,size=1G,share=on \e
+    -machine memory-backend=mem \e
+    -chardev socket,id=fs,path=/tmp/share.sock \e
+    -device vhost-user-fs-pci,chardev=fs,tag=share ...
+.Ed
+.Pp
+In the guest:
+.Bd -literal -offset indent
+mount -t virtiofs -o ro share /mnt
+.Ed
+.Sh SEE ALSO
+.Xr mount 2 ,
+.Xr umount2 2 ,
+.Xr fuse 4

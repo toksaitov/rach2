@@ -41,9 +41,13 @@ The supported types are
 .Ql pstore ,
 .Ql proc ,
 .Ql sysfs ,
-.Ql devpts
+.Ql devpts ,
+.Ql devtmpfs
 and
-.Ql devtmpfs .
+.Ql virtiofs ,
+whose source is the tag of a virtio file system device, as
+.Xr virtiofs 5
+describes.
 .Dv MS_RDONLY ,
 .Dv MS_NOSUID ,
 .Dv MS_NOEXEC ,
@@ -965,4 +969,5 @@ There is no current process.
 .Xr debugfs 5 ,
 .Xr proc 5 ,
 .Xr tmpfs 5 ,
+.Xr virtiofs 5 ,
 .Xr mount 8

@@ -12,6 +12,8 @@ Telegram offers Russian and a partial Kyrgyz translation through its translation
 
 On the Linux reference Firefox handed the language links to the installed Telegram handler. The welcome screen switched to Russian and Kyrgyz. Telegram reported the Kyrgyz pack as 28% complete and kept it after quitting and reopening from Internet.
 
+On Rach2, on the installed system's desktop in QEMU, the script passed. Telegram opened on its welcome window, and Start Messaging offered to sign in by QR code, phone number or passkey. The language links offered the Russian pack, 99% complete, and the Kyrgyz one, 28%, and the Kyrgyz menus were still there after a restart. A language link that starts Telegram only opens its window, and a second click shows the offer. The Linux reference does the same.
+
 ## Tests
 
 In a disposable desktop session, run `sh nix/apps/slack/prove.sh telegram-desktop`. Open the app, select Start Messaging and check that sign-in is offered. Follow the local `tg:` test link in the browser, quit and reopen the app. Sending text and a picture to Saved Messages, inspecting them from the phone and choosing a file to send wait for the owner's sign-in.

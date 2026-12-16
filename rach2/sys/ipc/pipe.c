@@ -2187,41 +2187,38 @@ static void fifo_unopen(pipe_t *p, int reads, int writes)
 }
 
 /**
- * A blocking open waits for the other end's count of opens to change, not
- * for an end of that kind to be open, so an open of the other end that
- * closes again while this one sleeps still ends the wait, as Linux's
- * counters have it. The counts change under the pipe's lock, which the
- * wait gives back, as Linux's `fifo_open` holds `pipe->mutex` and lets it
- * go in `wait_for_partner` (fs/pipe.c:1081-1100 and 1140 in 6.12); the
- * open's count in `files` keeps the pipe while it waits, and becomes its
- * description's.
+ * Make the fresh descriptor `e` an end of `p` for the access `flags` asks,
+ * the open having counted itself in the pipe's `files`, which becomes the
+ * description's, as Linux's `fifo_open` does once it has the pipe. Only a
+ * FIFO's open waits for the other end or fails with ENXIO for want of a
+ * reader, since Linux's skips both for a pipe of pipefs. A blocking open
+ * waits for the other end's count of opens to change, not for an end of
+ * that kind to be open, so an open of the other end that closes again while
+ * this one sleeps still ends the wait, as Linux's counters have it. The
+ * counts change under the pipe's lock, which the wait gives back, as
+ * Linux's `fifo_open` holds `pipe->mutex` and lets it go in
+ * `wait_for_partner` (fs/pipe.c:1081-1100 and 1140 in 6.12); the open's
+ * count in `files` keeps the pipe while it waits. Returns 0, or -ENXIO or
+ * -EINTR with the open's count let go.
  */
-int32_t fifo_attach(fd_entry_t *e, const void *mnt, uint64_t ino, int flags)
+static int32_t pipe_attach(fd_entry_t *e, pipe_t *p, int flags)
 {
     int acc = flags & 3;
     int nonblock = (flags & O_NONBLOCK_FLAG) != 0;
     int reads = acc != 1;
     int writes = acc != 0;
-    pipe_t *p;
 
-    if (acc == 3) {
-        return -EINVAL;
-    }
-    p = fifo_get(mnt, ino);
-    if (!p) {
-        return -ENOMEM;
-    }
     pipe_lock(p, NULL);
     p->read_open += reads;
     p->write_open += writes;
-    if (acc == 1 && nonblock && p->read_open == 0) {
+    if (p->fifo && acc == 1 && nonblock && p->read_open == 0) {
         fifo_unopen(p, reads, writes);
         return -ENXIO;
     }
     p->read_opens += (uint32_t)reads;
     p->write_opens += (uint32_t)writes;
     wq_wake_all(&p->open_wq);
-    if (!nonblock && acc != 2 && (acc == 0 ? !p->write_open : !p->read_open)) {
+    if (p->fifo && !nonblock && acc != 2 && (acc == 0 ? !p->write_open : !p->read_open)) {
         struct fifo_wait w;
 
         w.p = p;
@@ -2253,6 +2250,39 @@ int32_t fifo_attach(fd_entry_t *e, const void *mnt, uint64_t ino, int flags)
     }
     pipe_unlock(p, NULL);
     return 0;
+}
+
+int32_t fifo_attach(fd_entry_t *e, const void *mnt, uint64_t ino, int flags)
+{
+    pipe_t *p;
+
+    if ((flags & 3) == 3) {
+        return -EINVAL;
+    }
+    p = fifo_get(mnt, ino);
+    if (!p) {
+        return -ENOMEM;
+    }
+    return pipe_attach(e, p, flags);
+}
+
+int pipe_anonymous(const fd_entry_t *e)
+{
+    return pipe_is(e) && !((const pipe_t *)e->priv)->fifo;
+}
+
+int32_t pipe_reopen(fd_entry_t *e, const fd_entry_t *src, int flags)
+{
+    pipe_t *p = (pipe_t *)src->priv;
+    uint32_t irq;
+
+    if ((flags & 3) == 3) {
+        return -EINVAL;
+    }
+    irq = spin_lock_irqsave(&pipes_lock);
+    p->files++;
+    spin_unlock_irqrestore(&pipes_lock, irq);
+    return pipe_attach(e, p, flags);
 }
 
 /**

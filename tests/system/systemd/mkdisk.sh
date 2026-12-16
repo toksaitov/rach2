@@ -3,11 +3,11 @@
 # mkdisk.sh: build a disk that Rach2 boots a NixOS generation from, as an
 # installed machine's data partition holds one.
 #
-# Usage: mkdisk.sh NIX-INIT GENERATION DISK
+# Usage: mkdisk.sh NIX-INIT GENERATION DISK [GIB]
 #
-# DISK is a sparse raw image of 16 GiB with one GPT partition, the data
-# partition: the generation's closure in /nix/store, registered in the
-# database under /nix/var/nix, the homes' directory, and the root image
+# DISK is a sparse raw image of GIB GiB, 16 by default, with one GPT partition,
+# the data partition: the generation's closure in /nix/store, registered in
+# the database under /nix/var/nix, the homes' directory, and the root image
 # /nixos/root.ext2 that starts GENERATION by the file NIX-INIT. The partition's
 # disk has the GUID below, by which check.py names the image on the kernel's
 # line. A boot writes to the disk, so check.py boots a qcow2 overlay of it.
@@ -19,12 +19,14 @@
 
 set -eu
 
-[ $# -eq 3 ] || { echo "usage: mkdisk.sh NIX-INIT GENERATION DISK" >&2; exit 2; }
+usage() { echo "usage: mkdisk.sh NIX-INIT GENERATION DISK [GIB]" >&2; exit 2; }
+[ $# -eq 3 ] || [ $# -eq 4 ] || usage
 repo=$(cd "$(dirname "$0")/../../.." && pwd)
-init=$1 generation=$2 disk=$3
+init=$1 generation=$2 disk=$3 gib=${4:-16}
+case $gib in ""|*[!0-9]*) usage ;; esac
 guid=6e697873-7973-4d31-8000-000000000001
 # The partition begins at 1 MiB, and the last MiB is the backup table's.
-data_mib=16382
+data_mib=$((gib * 1024 - 2))
 
 # The features of the ext2 volumes Rach2's driver writes, as
 # tools/image/mkext2.sh gives them.

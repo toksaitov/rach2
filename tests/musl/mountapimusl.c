@@ -486,7 +486,7 @@ static int tree_changed(void)
 }
 
 /** Change the file system of TOP/s through fspick, and unmount it while the
- * context is open. */
+ * context is open; then pick /dev's. */
 static int picked(void)
 {
     int fs = (int)syscall(NR_FSPICK, AT_FDCWD, TOP "/s", 1);
@@ -500,6 +500,14 @@ static int picked(void)
     }
     if (umount(TOP "/s/in") != 0 || umount(TOP "/s") != 0 || close(fs) != 0) {
         return fail("its unmount");
+    }
+    /* /dev's type has another name than mount(2) knows it by. */
+    fs = (int)syscall(NR_FSPICK, AT_FDCWD, "/dev", 1);
+    if (fs < 0 || fs_config(fs, SET_FLAG, "rw", NULL, 0) != 0 ||
+        fs_config(fs, SET_STRING, "mode", "755", 0) != 0 ||
+        !refused(fs_config(fs, SET_STRING, "nosuch", "1", 0), EINVAL) ||
+        fs_config(fs, RECONFIGURE, NULL, NULL, 0) != 0 || close(fs) != 0) {
+        return fail("the file system of /dev picked");
     }
     report_held();
     return 0;

@@ -1,7 +1,8 @@
 /*
- * soleinit_scenario.c: judge a check that is process 1 of a RAM root and the
- * only program there, as the cgroup2 and devbpf cases have one
- * (tests/cases/machine.cgroup2.json, tests/cases/machine.devbpf.json).
+ * soleinit_scenario.c: judge a check that is process 1 of a RAM root of its
+ * own, as the cgroup2, devbpf, fuse and containers cases have one
+ * (tests/cases/machine.cgroup2.json, machine.devbpf.json, machine.fuse.json
+ * and machine.containers.json).
  *
  * Such a check prints a line as each of its parts passes and powers the
  * machine off after the last. One that fails names what failed on a line of
@@ -12,7 +13,7 @@
 
 #include "lifecycle.h"
 
-#define MAX_PARTS 7
+#define MAX_PARTS 12
 
 /* A case: the start of the line that names a failure, and its parts in
  * order, each an assertion and the line that its pass prints. */
@@ -27,6 +28,12 @@ static const struct sole {
      {{"membership", "cgroup2: membership and manager restart passed"},
       {"delegation", "cgroup2: delegation passed"},
       {"kill", "CGROUP2 OK"}}},
+    {"machine.cgroup2.limits",
+     "LIMITS FAIL: ",
+     {{"pids", "limits: pids passed"},
+      {"memory", "limits: memory passed"},
+      {"cpu", "limits: cpu passed"},
+      {"freezer", "LIMITS OK"}}},
     {"machine.devbpf.devices",
      "DEVBPF FAIL: ",
      {{"refusals", "devbpf: checker refusals passed"},
@@ -36,6 +43,42 @@ static const struct sole {
       {"replacement", "devbpf: replacement passed"},
       {"child", "devbpf: child passed"},
       {"detach", "DEVBPF OK"}}},
+    {"machine.fuse.core",
+     "FUSE FAIL: ",
+     {{"handshake", "fuse: INIT and reply validation passed"},
+      {"transport", "fuse: descriptor passing, owner gate and interprocess I/O passed"},
+      {"control-abort", "fuse: descriptor passing, owner gate and interprocess I/O passed"},
+      {"fuseblk", "fuse: fuseblk sends DESTROY at the unmount"},
+      {"default-permissions", "fuse: an ordinary user's mount with default_permissions passed"},
+      {"daemon-permissions", "fuse: an ordinary user's mount without default_permissions passed"},
+      {"unmount", "FUSE OK"}}},
+    {"machine.fuse.cache",
+     "FUSE CACHE FAIL: ",
+     {{"names", "fuse cache: names, absent names, attributes and links passed"},
+      {"pages", "fuse cache: pages, readahead, write-through and mappings passed"},
+      {"notifications", "fuse cache: STORE, RETRIEVE, INVAL_INODE, INVAL_ENTRY and DELETE passed"},
+      {"readdirplus", "fuse cache: READDIRPLUS and its references passed"},
+      {"transfers", "fuse cache: transfers of MAX_PAGES and asynchronous reads passed"},
+      {"parallel-lookups", "fuse cache: lookups at once in one directory passed"},
+      {"attributes", "fuse cache: extended attributes passed"},
+      {"acls", "fuse cache: ACLs of two users and two namespaces across a change of owner passed"},
+      {"files", "fuse cache: O_TMPFILE, the umask and fallocate passed"},
+      {"truncate", "fuse cache: O_TRUNC carried by OPEN passed"},
+      {"unmount", "FUSE CACHE OK"}}},
+    {"machine.containers.runtime",
+     "RUNTIME FAIL: ",
+     {{"user", "RUNTIME user: ok"},
+      {"capabilities", "RUNTIME capabilities: ok"},
+      {"namespaces", "RUNTIME namespaces: ok"},
+      {"mounts", "RUNTIME mounts: ok"},
+      {"network", "RUNTIME network: ok"},
+      {"terminal", "RUNTIME terminal: ok"},
+      {"signals", "RUNTIME signals: ok"},
+      {"exit", "RUNTIME exit: ok"},
+      {"seccomp", "RUNTIME seccomp: ok"},
+      {"devices", "RUNTIME devices: ok"},
+      {"refused", "RUNTIME refused: ok"},
+      {"cleanup", "RUNTIME OK"}}},
 };
 
 /** Wait for part `i` of `s` in the console past `*at` and report its

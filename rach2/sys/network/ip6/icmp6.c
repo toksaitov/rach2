@@ -12,6 +12,8 @@
 #include "mld6.h"
 #include "../ip/icmp.h"
 #include "../tcp/tcp.h"
+#include "../udp/udp.h"
+#include "../socket/socket.h"
 #include "../core/byteorder.h"
 #include "../driver/netdev.h"
 #include "../../mm/kheap.h"
@@ -212,6 +214,51 @@ static void icmp6_too_big(struct netdev *nd, const uint8_t *msg, uint16_t len)
     ip6_pmtu_lower(qdst, ifindex, read32be(msg + 4));
 }
 
+/** Report an ICMPv6 error that quotes the IPv6 and UDP headers, with
+ * the first fragment header when the datagram was fragmented. */
+static void icmp6_udp_error(struct netdev *nd, const uint8_t *src, const uint8_t *dst,
+                            const uint8_t *msg, uint16_t len)
+{
+    static const unsigned unreachable[] = {ENETUNREACH,  EACCES, EHOSTUNREACH, EHOSTUNREACH,
+                                           ECONNREFUSED, EACCES, EACCES};
+    const uint8_t *q = msg + 8;
+    uint32_t scope = nd ? (uint32_t)nd->index : 0;
+    uint16_t off = IP6_HDR_SIZE;
+    struct net_rxerror err;
+    uint8_t proto;
+
+    if (len < 8 + off + UDP_HDR_SIZE || (q[0] >> 4) != 6 || !ip6_equal(q + 8, dst)) {
+        return;
+    }
+    proto = q[6];
+    if (proto == IP6_NH_FRAGMENT) {
+        if (len < 8 + off + IP6_FRAG_HDR_SIZE + UDP_HDR_SIZE ||
+            (read16be(q + off + 2) & IP6_FRAG_OFFSET) != 0) {
+            return;
+        }
+        proto = q[off];
+        off += IP6_FRAG_HDR_SIZE;
+    }
+    if (proto != IP6_NH_UDP) {
+        return;
+    }
+    k_memset(&err, 0, sizeof(err));
+    err.origin = NET_ERR_ICMP6;
+    err.type = msg[0];
+    err.code = msg[1];
+    err.error = EPROTO;
+    if (err.type == ICMP6_DST_UNREACH && err.code < sizeof(unreachable) / sizeof(unreachable[0])) {
+        err.error = unreachable[err.code];
+    } else if (err.type == ICMP6_TIME_EXCEEDED) {
+        err.error = EHOSTUNREACH;
+    } else if (err.type == ICMP6_PACKET_TOO_BIG) {
+        err.error = EMSGSIZE;
+        err.info = read32be(msg + 4);
+    }
+    udp_error(net_addr6(dst, scope), net_addr6(q + 24, scope), net_addr6(src, scope), q + off,
+              (uint16_t)(len - 8 - off), &err);
+}
+
 /** The error goes from the sender's own address to itself, so it takes no
  * share of the limit on errors to other hosts. */
 void icmp6_unreach_local(const uint8_t *dgram, uint16_t len)
@@ -245,6 +292,9 @@ void icmp6_rx(struct netdev *nd, const uint8_t *src, const uint8_t *dst, uint8_t
     if (len < 4 || ip6_checksum(src, dst, IP6_NH_ICMP6, data, len) != 0) {
         net_mib6.icmp6_in_errors++;
         return;
+    }
+    if (data[0] >= ICMP6_DST_UNREACH && data[0] <= ICMP6_PARAM_PROB) {
+        icmp6_udp_error(nd, src, dst, data, len);
     }
     switch (data[0]) {
     case ICMP6_DST_UNREACH:

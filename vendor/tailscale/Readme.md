@@ -1,6 +1,6 @@
 # Tailscale
 
-Tailscale joins a person's machines into one private network, a tailnet, over encrypted WireGuard connections, whatever networks they are on. Rach2 stages the vendor's own static build of `tailscaled` and `tailscale`, unmodified, for i686 and x86-64, and runs it in userspace mode, which needs no network interface. A package here adds it to any image that runs from RAM, with a script that keeps the machine's identity on a USB stick, so that the owner reaches the machine by SSH from another network and finds the same machine after each reboot. The GNU root has the two programs. [tailscale(1)](../../man/man1/tailscale.1) and [tailscaled(8)](../../man/man8/tailscaled.8) describe them.
+Tailscale joins a person's machines into one private network, a tailnet, over encrypted WireGuard connections, whatever networks they are on. Rach2 stages the vendor's own static build of `tailscaled` and `tailscale`, unmodified, for i686 and x86-64, and runs it in userspace mode, which needs no network interface. A package here adds it to any image that runs from RAM, with a script that keeps the machine's identity on a USB stick, so that the owner reaches the machine by SSH from another network and finds the same machine after each reboot. The two programs also run with a kernel interface on [the installed systems](../../nix/tailscale/Readme.md). [tailscale(1)](../../man/man1/tailscale.1) and [tailscaled(8)](../../man/man8/tailscaled.8) describe them.
 
 ## Use
 
@@ -80,7 +80,6 @@ Change `VERSION`, `RELEASED` and both digests in `build_tailscale.sh`, and take 
 
 * Whoever holds the stick can read the node's keys, since FAT and exFAT keep no owners and the volume is not encrypted. Remove a lost stick's machine from the tailnet.
 * In userspace mode the system's own programs reach a peer only through `tailscale nc` or the proxies on 127.0.0.1 port 1055, and Dropbear sees every peer as 127.0.0.1.
-* Nothing starts the daemon on the GNU root, where it has not been run.
 * The tests use a private control server and QEMU guests.
 
 ## Tests

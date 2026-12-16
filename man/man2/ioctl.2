@@ -831,7 +831,9 @@ with an ifreq, a name and an IPv4 address, for each interface that has an
 address, and sets its length to the bytes filled; with no buffer it sets the
 length all of them would take.
 .Dv SIOCGIFNAME
-takes an interface index and returns its name.
+takes an interface index and returns its name;
+.Li lo
+has the index 1 and the cards those from 2, as on Linux.
 The other queries select the interface by name:
 .Dv SIOCGIFINDEX ,
 .Dv SIOCGIFHWADDR ,

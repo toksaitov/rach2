@@ -49,6 +49,7 @@ struct shmem;
 #define VIRTIO_ID_INPUT   18
 #define VIRTIO_ID_VSOCK   19
 #define VIRTIO_ID_SOUND   25
+#define VIRTIO_ID_FS      26
 
 /* The MSI-X entry number that means no vector (virtio 1.2, 4.1.5.1.2). */
 #define VIRTIO_NO_VECTOR 0xFFFFu

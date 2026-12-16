@@ -2027,7 +2027,7 @@ COLLECTION_TOOLS = build/tests/cases/host/host_checks_scenario \
     build/tests/cases/host/style build/tests/cases/host/usbchecks \
     build/tests/cases/host/krffscheck build/tests/cases/host/pure64check \
     build/tests/cases/host/esctest2 build/tests/cases/host/rdptcp \
-    build/tests/cases/host/nixboot \
+    build/tests/cases/host/nixcheck \
     build/tests/cases/machine/agent_server \
     build/tests/cases/gnu/sntpserver build/tests/system/fakeapi_test \
     build/tests/cases/netguest/nettput-host \

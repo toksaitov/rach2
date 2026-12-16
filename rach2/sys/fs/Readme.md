@@ -8,6 +8,7 @@ The file system layer is the part of the kernel between the system calls on file
 * [tmpfs.Readme.md](tmpfs.Readme.md): tmpfs, `/dev/shm`, and the files of `memfd_create(2)`.
 * [synthfs.Readme.md](synthfs.Readme.md): `/dev`, the raw disk windows, `/proc` and `/sys`.
 * [debugfs.Readme.md](debugfs.Readme.md): debugfs at `/sys/kernel/debug`, the files the kernel's subsystems register for test programs.
+* [fuse/Readme.md](fuse/Readme.md): FUSE, `/dev/fuse` and its mounts; [virtiofs/Readme.md](virtiofs/Readme.md): virtiofs, FUSE's protocol over a virtio device.
 * [../proc/ns.Readme.md](../proc/ns.Readme.md): nsfs (`nsfs.c`), the files of namespaces that a bind of `/proc/PID/ns/KIND` shows and keeps.
 * [lock.Readme.md](lock.Readme.md): the advisory locks of `fcntl(2)` and `flock(2)`.
 * [../ipc/Readme.md](../ipc/Readme.md): the POSIX message queues at `/dev/mqueue`.

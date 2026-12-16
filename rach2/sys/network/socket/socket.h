@@ -79,6 +79,20 @@
 #define SOCK_RX4_PKTINFO 0x1
 #define SOCK_RX4_TOS     0x2
 
+/* The address families whose ICMP errors a UDP socket queues. */
+#define SOCK_ERR_V4 0x1
+#define SOCK_ERR_V6 0x2
+
+/* Linux's sock_extended_err fields for a queued ICMP error. */
+struct net_rxerror {
+    uint32_t error;
+    uint8_t origin, type, code, pad;
+    uint32_t info, data;
+};
+
+#define NET_ERR_ICMP  2
+#define NET_ERR_ICMP6 3
+
 /* The bits of `sockflags`: SO_DEBUG, SO_OOBINLINE and SO_PASSCRED as a
  * socket of any family keeps them, though only a netlink socket's receives
  * carry credentials (`rxopt`); TCP_NODELAY and TCP_CORK of a stream
@@ -144,7 +158,8 @@ struct net_txopt {
  * its `len` bytes follow the record. A UDP datagram keeps its sender in
  * `src` and `port`; a raw one its IP source in `src`; a packet socket's its
  * link address in `lladdr`, `pkttype` and `llproto`, and its interface in
- * `info.ifindex`. A datagram of no bytes is a datagram.
+ * `info.ifindex`. An error record holds the original destination in `src`
+ * and `port`, the ICMP sender in `info.dst` and the error in `error`.
  */
 struct sock_dgram {
     struct sock_dgram *next;
@@ -155,6 +170,7 @@ struct sock_dgram {
     uint8_t lladdr[6];
     uint8_t pkttype;
     uint16_t llproto;
+    struct net_rxerror error;
 };
 
 /*
@@ -343,6 +359,8 @@ typedef struct socket {
      * own beside its registration, under the same budget. `rcvbuf` is
      * SO_RCVBUF, the bytes a datagram socket's queue may hold. */
     struct sock_dgq rq;
+    struct sock_dgq errq; /* the UDP error queue */
+    uint8_t recverr;      /* SOCK_ERR_V4 and SOCK_ERR_V6 */
     int rcvbuf;
 
     /* IP_MTU_DISCOVER, an IP_PMTUDISC_* value: whether an IPv4 datagram

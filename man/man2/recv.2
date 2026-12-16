@@ -491,6 +491,34 @@ pointers and lengths and control messages aligned to 4 bytes, through
 the i386 numbers or
 .Xr socketcall 2 ,
 and gets it back, as on Linux.
+.Ss UDP error queue
+With
+.Dv MSG_ERRQUEUE ,
+.Fn recvmsg
+and
+.Fn recvmmsg
+read an ICMP error queued by
+.Dv IP_RECVERR
+or
+.Dv IPV6_RECVERR .
+The data is the original datagram payload quoted by the error, and
+.Va msg_name
+names the original destination, including its port.
+A control message of level
+.Dv IPPROTO_IP
+or
+.Dv IPPROTO_IPV6
+and type
+.Dv IP_RECVERR
+or
+.Dv IPV6_RECVERR
+holds a
+.Vt struct sock_extended_err
+followed by the address that sent the error.
+The error queue is separate from received datagrams, and an empty queue
+returns
+.Er EAGAIN
+without waiting.
 .Sh RETURN VALUES
 On success,
 .Fn recv ,

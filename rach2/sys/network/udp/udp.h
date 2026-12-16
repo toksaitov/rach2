@@ -21,6 +21,7 @@
 
 struct socket;
 struct net_txopt;
+struct net_rxerror;
 
 /**
  * Give the UDP datagram of `len` bytes at `data`, header included, whose
@@ -39,12 +40,13 @@ struct net_txopt;
  */
 int udp_rx(const uint8_t *iph, const uint8_t *data, uint16_t len);
 
-/** Give ECONNREFUSED as the pending error to each socket of `ip_ns` on
- * `local_port` connected to `remote_ip`:`remote_port`, which answered with a
- * port unreachable, and wake its waiters. An unconnected socket is not
- * told, as Linux tells none without IP_RECVERR. Called with interrupts off,
- * from `icmp_rx`. */
-void udp_refused(uint16_t local_port, uint32_t remote_ip, uint16_t remote_port);
+/**
+ * Report an ICMP error quoting `len` bytes of a UDP datagram at `data`
+ * from `local` to `remote`. `offender` sent the error. Called with the
+ * network lock held in the datagram's namespace.
+ */
+void udp_error(net_addr_t local, net_addr_t remote, net_addr_t offender, const uint8_t *data,
+               uint16_t len, const struct net_rxerror *error);
 
 /**
  * Send the `plen` bytes at `payload` as a datagram from `sock` to

@@ -11,11 +11,14 @@ authority
 bootline
 bootpart
 bus
+cgroup2
 conload
 console
+containers
 crash
 cred-persist
 default
+devbpf
 dgram
 dhcp
 disk-q35
@@ -37,6 +40,7 @@ fault
 fdlock
 fpu
 frag6
+fuse
 gnu
 gpucompat
 ia32

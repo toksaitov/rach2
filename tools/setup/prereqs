@@ -200,6 +200,15 @@ need unshare
 probe unshare --version
 admin apt-get install -y util-linux
 
+# The suites nix-systemd, nix-generations, nix-containers and
+# installed-tailscale boot systems that Nix builds from nixpkgs
+# (nix/Readme.md), and virtiofs shares the store with its guests
+# (tools/etude/virtiofs/Readme.md). The daemon's install makes an account for
+# each builder and asks before each step.
+need nix nix-build nix-store
+probe @TOOL@ --version
+manual curl -L https://nixos.org/nix/install -o nix-install && sh nix-install --daemon
+
 need ip
 probe ip -V
 admin apt-get install -y iproute2

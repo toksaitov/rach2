@@ -54,6 +54,40 @@ trusted file 0755:0:0 /sbin/init build/utils/sbin/devbpf-guest
 sentinel /sbin/init 0755:0:0
 init devbpf-guest
 
+# So do the limits, fuse and virtiofs fixtures.
+manifest cgroup2-limits-test
+trusted file 0755:0:0 /sbin/init build/utils/sbin/cgroup2-limits-guest
+sentinel /sbin/init 0755:0:0
+init cgroup2-limits-guest
+
+manifest fuse-test
+trusted file 0755:0:0 /sbin/init build/utils/sbin/fuse-guest
+sentinel /sbin/init 0755:0:0
+init fuse-guest
+
+manifest fuse-cache-test
+trusted file 0755:0:0 /sbin/init build/utils/sbin/fuse-cache-guest
+sentinel /sbin/init 0755:0:0
+init fuse-cache-guest
+
+manifest virtiofs-test
+trusted file 0755:0:0 /sbin/init build/utils/sbin/virtiofs-guest
+sentinel /sbin/init 0755:0:0
+init virtiofs-guest
+
+manifest virtiofs-store-test
+trusted file 0755:0:0 /sbin/init build/utils/sbin/virtiofs-store-guest
+sentinel /sbin/init 0755:0:0
+init virtiofs-store-guest
+
+# The containers fixture starts runc as root, and runc the containers' program.
+manifest containers-test
+trusted file 0755:0:0 /sbin/init build/utils/sbin/containers-guest
+trusted file 0755:0:0 /usr/bin/runc build/vendor/runc/runc
+trusted file 0755:0:0 /ctr/probe build/utils/sbin/containers-probe
+sentinel /sbin/init 0755:0:0
+init containers-guest
+
 # The watchdog diagnostic image has three root-run tools and no set-id files.
 manifest watchdog
 trusted file 0755:0:0 /watchdogprobe build/tests/watchdogprobe

@@ -6,7 +6,8 @@
   rach2.desktop.enable = false;
   programs.nix-ld.enable = lib.mkForce false;
   hardware.graphics.enable32Bit = lib.mkForce false;
-  # The kernel has no nftables yet, which the firewall loads its rules into.
+  # Left out with the desktop, so that a unit that fails is not the packet
+  # filter's; ../system/module.nix has the firewall.
   networking.firewall.enable = false;
   # For finding which call a unit that fails met.
   environment.systemPackages = [ pkgs.strace ];
