@@ -691,6 +691,27 @@ void mem_shrinker_register(struct mem_shrinker *s)
 {
     (void)s;
 }
+
+/** 0: no memory controller charges a frame. */
+int mem_charge(uint32_t pages)
+{
+    (void)pages;
+    return 0;
+}
+
+/** Nothing: no frame has a charge to move. */
+void mem_charge_to(int id, uint32_t pages)
+{
+    (void)id;
+    (void)pages;
+}
+
+/** Nothing: no frame has a charge to give back. */
+void mem_uncharge(int id, uint32_t pages)
+{
+    (void)id;
+    (void)pages;
+}
 #endif
 
 /* ---- the frames, the address spaces and the processes ---- */
