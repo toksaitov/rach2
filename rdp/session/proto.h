@@ -18,7 +18,7 @@
  */
 
 #define RDP_MSG_MAX_BODY 65536
-#define RDP_MSG_MAX_FDS  4
+#define RDP_MSG_MAX_FDS  5 /* four DMA-BUF planes and their producer fence */
 #define RDP_MSG_MORE     0x1 /* rdp_msg_hdr.flags: a piece that another follows */
 
 /* The types. The comment says who sends it to whom: rdpd (d), a connection

@@ -546,13 +546,12 @@ static int hw_encode(struct conn *c, const struct rdp_frame *f, const RECTANGLE_
             g->hw_failed = 1;
             return 0;
         }
-        conn_log(c, "frames coded by %s", g->hw->ops->name);
     }
     err = g->hw->ops->encode(g->hw, f, g->keyframe ? RDP_ENCODE_KEYFRAME : 0, &out);
     if (err == -EAGAIN)
         return -EAGAIN;
     if (err < 0 || out.nstreams < 1) {
-        conn_log(c, "%s failed; the software codes the frames", g->hw->ops->name);
+        conn_log(c, "encoder %s failed", g->hw->ops->name);
         g->hw->ops->close(g->hw);
         g->hw = NULL;
         g->hw_failed = 1;
@@ -748,6 +747,14 @@ static int gfx_send(struct conn *c, const struct rdp_frame *f, int full)
     if (error != CHANNEL_RC_OK) {
         err = -EIO;
         goto out;
+    }
+    if (g->codec >= CODEC_AVC444V2 && g->codec <= CODEC_AVC420) {
+        const char *encoder = hw ? g->hw->ops->name : "software (OpenH264)";
+
+        if (!g->encoder_sent || strcmp(g->encoder_sent, encoder) != 0) {
+            conn_log(c, "frames coded by %s", encoder);
+            g->encoder_sent = encoder;
+        }
     }
     g->sent_alone[(g->frame_id + 1) % 64] = g->frame_id == g->acked_id && !g->acks_suspended;
     g->frame_id++;

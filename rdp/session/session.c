@@ -99,7 +99,7 @@ static void send_cursor(struct session *s)
     } out;
     size_t len = sizeof(out.m);
 
-    if (s->conn < 0 || s->cap->ops->cursor(s->cap, &c) < 0)
+    if (s->conn < 0 || !s->cap->ops->cursor || s->cap->ops->cursor(s->cap, &c) < 0)
         return;
     memset(&out.m, 0, sizeof(out.m));
     out.m.serial = c.serial;
@@ -123,30 +123,46 @@ static void send_cursor(struct session *s)
 static void send_frame(struct session *s)
 {
     struct rdp_msg_frame m;
-    int i;
+    const struct rdp_frame *f = &s->lent;
+    int fds[RDP_MSG_MAX_FDS], nfds = 0, i;
 
     if (s->conn < 0 || s->lent_seq || s->cap->ops->acquire(s->cap, &s->lent) < 0)
         return;
     memset(&m, 0, sizeof(m));
-    m.seq = s->lent.seq;
-    m.time_ns = s->lent.time_ns;
-    m.width = s->lent.width;
-    m.height = s->lent.height;
-    m.format = s->lent.format;
-    m.flags = s->lent.flags;
-    m.kind = (uint32_t)s->lent.kind;
-    m.stride = s->lent.stride;
-    m.mem_offset = s->lent.mem_offset;
-    m.mem_size = (uint64_t)s->lent.stride * s->lent.height;
-    m.ndamage = (uint32_t)s->lent.ndamage;
-    for (i = 0; i < s->lent.ndamage; i++) {
-        m.damage[i][0] = s->lent.damage[i].x;
-        m.damage[i][1] = s->lent.damage[i].y;
-        m.damage[i][2] = s->lent.damage[i].w;
-        m.damage[i][3] = s->lent.damage[i].h;
+    m.seq = f->seq;
+    m.time_ns = f->time_ns;
+    m.width = f->width;
+    m.height = f->height;
+    m.format = f->format;
+    m.flags = f->flags;
+    m.kind = (uint32_t)f->kind;
+    if (f->kind == RDP_FRAME_DMABUF) {
+        m.nplanes = (uint32_t)f->nplanes;
+        m.modifier = f->modifier;
+        for (i = 0; i < f->nplanes; i++) {
+            m.offset[i] = f->plane[i].offset;
+            m.pitch[i] = f->plane[i].pitch;
+            fds[nfds++] = f->plane[i].fd;
+        }
+        if (f->fence_fd >= 0) {
+            m.has_fence = 1;
+            fds[nfds++] = f->fence_fd;
+        }
+    } else {
+        m.stride = f->stride;
+        m.mem_offset = f->mem_offset;
+        m.mem_size = (uint64_t)f->stride * f->height;
+        fds[nfds++] = f->memfd;
     }
-    s->lent_seq = s->lent.seq;
-    conn_send(s, RDP_MSG_FRAME, &m, sizeof(m), &s->lent.memfd, 1);
+    m.ndamage = (uint32_t)f->ndamage;
+    for (i = 0; i < f->ndamage; i++) {
+        m.damage[i][0] = f->damage[i].x;
+        m.damage[i][1] = f->damage[i].y;
+        m.damage[i][2] = f->damage[i].w;
+        m.damage[i][3] = f->damage[i].h;
+    }
+    s->lent_seq = f->seq;
+    conn_send(s, RDP_MSG_FRAME, &m, sizeof(m), fds, nfds);
 }
 
 /** Start or stop the sound's clock as the tone and the connection allow. */
