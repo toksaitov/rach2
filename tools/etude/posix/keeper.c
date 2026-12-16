@@ -94,6 +94,8 @@ static void case_child(const struct keeper_args *k, int go, int status)
         _exit(127);
     if (s->cwd != NULL && chdir(s->cwd) != 0)
         goto fail;
+    if (s->no_uring)
+        posix_refuse_uring();
     execve(s->argv[0], s->argv, s->envp);
 fail:
     e = errno;

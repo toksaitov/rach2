@@ -104,6 +104,17 @@ int posix_proc_read(FILE *f, char *buf, size_t size);
 int posix_subreaper(void);
 
 /**
+ * Refuse io_uring to this process and every program it starts, on Linux, and
+ * do nothing elsewhere: io_uring_setup(2) fails with EPERM, as under
+ * `kernel.io_uring_disabled`. QEMU 10.2 and later then run their main loop on
+ * epoll. On io_uring the main loop of QEMU 10.2.1 can lose its wake-up while
+ * a guest resets its disk, and the machine then outlasts its power-off.
+ * Without CAP_SYS_ADMIN this sets no_new_privs, under which a set-user-ID
+ * program runs as its caller. A kernel without filters refuses nothing.
+ */
+void posix_refuse_uring(void);
+
+/**
  * Sample process `id`: the processor time of it and of the children it has
  * reaped, in microseconds, and its resident memory.
  *
