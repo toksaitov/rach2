@@ -434,6 +434,13 @@ in
           '';
           "xdg/rach2-xfce/xfce4/helpers.rc".source = gnuDesktop + "/etc/xdg/rach2-desktop/xfce4/helpers.rc";
           "xdg/xdg-desktop-portal-wlr/XFCE".source = gnuXfce + "/root/etc/xdg/xdg-desktop-portal-wlr/XFCE";
+          # Mesa otherwise keeps each shader in a file of its own, written
+          # beside its place and renamed into it. Some fifty of them at an
+          # account's first login each cost a flush of the disk while the
+          # desktop's other programs wait for theirs.
+          "rach2/session.d/30-mesa".text = ''
+            export MESA_DISK_CACHE_DATABASE=true
+          '';
           # mpv refuses a renderer in software, Mesa's llvmpipe and lavapipe,
           # unless told, and then shows a black picture on a machine with no
           # GPU, as the reference and a QEMU guest are.
