@@ -13,6 +13,7 @@
 
 #include "capture.h"
 #include "convert.h"
+#include "headers.h"
 
 #define WIDTH   66
 #define HEIGHT  34
@@ -31,6 +32,37 @@
 #define PAGE_RATE   250000
 #define PAGE_FPS    30
 #define PAGE_PASSES 32
+
+/** Check both header windows, their start codes and a truncated packet. */
+static void check_headers(void)
+{
+    static const uint8_t sps[] = {0, 0, 0, 1, 0x67};
+    static const uint8_t pps[] = {0, 0, 0, 1, 0x68};
+    static const uint8_t idr[] = {0, 0, 0, 1, 0x65};
+    uint8_t packet[43 + 30 + sizeof(idr)];
+
+    memset(packet, 0x80, sizeof(packet));
+    memcpy(packet, sps, sizeof(sps));
+    memcpy(packet + 43, pps, sizeof(pps));
+    memcpy(packet + 43 + 29, idr, sizeof(idr));
+    assert(strcmp(rdp_h264_header_error(packet, 43 + 29 + sizeof(idr)),
+                  "h.264 sps exceeds 39 bytes") == 0);
+    assert(rdp_h264_header_error(packet, 0));
+
+    memset(packet + 39, 0x80, sizeof(packet) - 39);
+    memcpy(packet + 39, pps, sizeof(pps));
+    memcpy(packet + 39 + 30, idr, sizeof(idr));
+    assert(strcmp(rdp_h264_header_error(packet, 39 + 30 + sizeof(idr)),
+                  "h.264 pps exceeds 29 bytes") == 0);
+    assert(rdp_h264_header_error(packet, 39 + 30 + sizeof(idr) - 1));
+    memcpy(packet + 39 + 29, idr, sizeof(idr));
+    assert(!rdp_h264_header_error(packet, 39 + 29 + sizeof(idr)));
+    memcpy(packet + 39 + 29, idr + 1, sizeof(idr) - 1);
+    assert(!rdp_h264_header_error(packet, 39 + 29 + sizeof(idr) - 1));
+    assert(rdp_h264_header_error(packet + 1, 39 + 29 + sizeof(idr) - 2));
+    packet[39] = 0x80;
+    assert(rdp_h264_header_error(packet, 39 + 29 + sizeof(idr) - 1));
+}
 
 /** Paint separate red and blue fields and a dark bottom edge. */
 static void paint(uint8_t *pixels)
@@ -340,8 +372,8 @@ static void check_refine(enum rdp_codec codec)
     avcodec_free_context(&decoder);
 }
 
-/** Check conversion, both layouts, recovery from bad input, and refinement. */
-int main(void)
+/** Check headers alone, or also test conversion, recovery and refinement. */
+int main(int argc, char **argv)
 {
     uint8_t pixels[WIDTH * HEIGHT * 4] = {0};
     struct rdp_frame source = {.width = WIDTH,
@@ -353,6 +385,12 @@ int main(void)
                                .fence_fd = -1,
                                .memfd = -1};
 
+    check_headers();
+    if (argc == 2 && strcmp(argv[1], "--headers") == 0) {
+        puts("rdp-graphics: headers: pass");
+        return 0;
+    }
+    assert(argc == 1);
     assert(setenv("RDP_RENDER_NODE", "/dev/null/rdp-unavailable", 1) == 0);
     av_log_set_level(AV_LOG_QUIET);
     paint(pixels);
