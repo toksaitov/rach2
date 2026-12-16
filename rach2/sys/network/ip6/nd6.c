@@ -732,14 +732,17 @@ static int xmit(struct netdev *out, const uint8_t *mac, const uint8_t *dgram, ui
     return 0;
 }
 
-/** Send the datagrams held for `e`, whose station address is now known. Each
- * leaves its slot first, since the answer to one past the MTU may itself be
- * held and take a slot. Outside the first network namespace there is no
- * answer, as nothing there sends IPv6 (`ip6_tx_opts`). */
+/** Send the datagrams held for `e`, whose station address is now known, in
+ * the network namespace of `e`'s interface, whatever namespace `ip_ns`
+ * names, as `fail` answers them. Each leaves its slot first, since the
+ * answer to one past the MTU, a Packet Too Big, may itself be held and take
+ * a slot. */
 static void release(struct nd6_entry *e)
 {
+    const struct netns *was = ip_ns;
     int i;
 
+    ip_ns = e->nd->ns;
     for (i = 0; i < ND6_HOLD_SLOTS; i++) {
         struct nd6_hold h = hold6[i];
         const uint8_t *d = h.data;
@@ -762,13 +765,12 @@ static void release(struct nd6_entry *e)
                          (uint8_t)(((d[0] & 0x0f) << 4) | (d[1] >> 4)), cut);
         } else {
             net_mib6.ip6_frag_fails++;
-            if (!h.out->ns) {
-                icmp6_error(h.out, d, (uint16_t)(h.len > 0xffffu ? 0xffffu : h.len),
-                            ICMP6_PACKET_TOO_BIG, 0, cut < IP6_MTU_MIN ? IP6_MTU_MIN : cut);
-            }
+            icmp6_error(h.out, d, (uint16_t)(h.len > 0xffffu ? 0xffffu : h.len),
+                        ICMP6_PACKET_TOO_BIG, 0, cut < IP6_MTU_MIN ? IP6_MTU_MIN : cut);
         }
         kfree(h.data);
     }
+    ip_ns = was;
 }
 
 /** Resolution of `e` failed: answer each datagram held for it with an
