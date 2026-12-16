@@ -246,3 +246,4 @@ The bullets state only what the records show. A fact the records do not hold, su
 | ctr reports a failed resize when a command with a terminal ends at once | containerd 2.4.1 | 92 | unreported | [92-apps/upstream.md](92-apps/upstream.md#ctr-reports-a-failed-resize-when-a-command-with-a-terminal-ends-at-once) |
 | Parole shows a video in a second window on Wayland | Parole 4.20.0 | 92 | unreported | [92-apps/upstream.md](92-apps/upstream.md#parole-shows-a-video-in-a-second-window-on-wayland) |
 | xfce4-panel's hidden strip maps again and again under a resting pointer | xfce4-panel 4.20.8, labwc 0.20.2 | 92 | unreported | [92-apps/upstream.md](92-apps/upstream.md#xfce4-panels-hidden-strip-maps-again-and-again-under-a-resting-pointer) |
+| Prism Launcher's first start takes no language chosen in Quick Setup | Prism Launcher 12.0.0 | 92 | unreported | [92-apps/upstream.md](92-apps/upstream.md#prism-launchers-first-start-takes-no-language-chosen-in-quick-setup) |
