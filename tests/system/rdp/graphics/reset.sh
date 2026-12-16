@@ -76,21 +76,21 @@ fi
 "$@" "$encoder" "$codec" "$fps" "$frames" "$out/reset.h264" >"$out/reset.csv" 2>"$out/reset.log" &
 bench_pid=$!
 
-# Hang the ring once a second of pictures is coded, at most 30 s from now,
-# and only while the encoder still runs: a hang with no encoder proves nothing.
-i=0
-while coded && [ "$count" -lt "$fps" ] && [ "$i" -lt 150 ] && kill -0 "$bench_pid" 2>/dev/null; do
+# Hang the ring once a second of pictures is coded, and only while the
+# encoder still runs: a hang with no encoder proves nothing, so an encoder that
+# ends first fails the case, and the runner's time limit ends one that stalls.
+while coded && [ "$count" -lt "$fps" ] && kill -0 "$bench_pid" 2>/dev/null; do
     sleep 0.2
-    i=$((i + 1))
 done
 coded
 before=$count
-hang=skipped
-if [ "$before" -ge "$fps" ] && kill -0 "$bench_pid" 2>/dev/null; then
-    hang=0
-    "$bin/ring-hang" -e bsd >"$out/hang.log" 2>&1 || hang=$?
-    cat "$out/hang.log"
+if [ "$before" -lt "$fps" ] || ! kill -0 "$bench_pid" 2>/dev/null; then
+    echo "rdp-graphics: reset: fail: $encoder ended after $before pictures, before the hang" >&2
+    exit 1
 fi
+hang=0
+"$bin/ring-hang" -e bsd >"$out/hang.log" 2>&1 || hang=$?
+cat "$out/hang.log"
 coded
 reset_end=$count
 bench=0
@@ -110,13 +110,15 @@ case $last in
 '' | *': recovered, '*) ;;
 *) recovered=no ;;
 esac
-# A picture that failed is made good by an IDR; with none failed none is due.
+# The first picture coded after each run of failed ones is an IDR, since one
+# that refers to a picture the client never got shows nothing good.
+dependent=$(grep ': frame [0-9]*: .*: recovered, ' "$out/reset.log" | grep -vc ', idr 1$' || :)
 result=pass
 if [ "$hang" != 0 ] || [ "$bench" != 0 ] || [ "$total" -le "$reset_end" ] ||
-    [ "$recovered" != yes ] || { [ "$failed" != 0 ] && [ -z "$idr" ]; }; then
+    [ "$recovered" != yes ] || [ "$dependent" != 0 ]; then
     result=fail
 fi
-printf 'rdp-graphics: reset: %s: ring-hang status %s, %s status %s, pictures %s before the hang and %s after the reset, of %s; first IDR after the hang: %s; slowest picture %s ms; failed pictures %s, the last recovered: %s; vcs0 resets %s, then %s\n' \
+printf 'rdp-graphics: reset: %s: ring-hang status %s, %s status %s, pictures %s before the hang and %s after the reset, of %s; first IDR after the hang: %s; slowest picture %s ms; failed pictures %s, the last recovered: %s, recoveries without an IDR: %s; vcs0 resets %s, then %s\n' \
     "$result" "$hang" "$encoder" "$bench" "$before" "$((total - reset_end))" "$total" \
-    "${idr:-none}" "$slowest" "$failed" "$recovered" "$(resets "$out/reset.gpu-before")" "$(resets "$out/reset.gpu-after")"
+    "${idr:-none}" "$slowest" "$failed" "$recovered" "$dependent" "$(resets "$out/reset.gpu-before")" "$(resets "$out/reset.gpu-after")"
 [ "$result" = pass ]
