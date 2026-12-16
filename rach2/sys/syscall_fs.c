@@ -6115,7 +6115,9 @@ static int32_t mount_text(char *out, uintptr_t from, const char *none)
 }
 
 /** mount(2) with MS_REMOUNT: the target's path and, without MS_BIND, the
- * data, copied from the caller for `remount_at`. */
+ * data, copied from the caller for `remount_at`. MS_REC is dropped, as
+ * Linux's `path_mount` drops it from a remount, which containerd gives with
+ * the remount that makes a recursive bind read-only. */
 static int32_t remount_call(const isr_params_t *params, uint32_t flags)
 {
     char *data = kmalloc(MOUNT_TEXT_MAX);
@@ -6131,8 +6133,8 @@ static int32_t remount_call(const isr_params_t *params, uint32_t flags)
     }
     if (n == 0) {
         n = remount_at(
-            tpath, atime_flags(flags & ~(uint32_t)(MS_REMOUNT | MS_BIND)), (flags & MS_BIND) != 0,
-            data,
+            tpath, atime_flags(flags & ~(uint32_t)(MS_REMOUNT | MS_BIND | MS_REC)),
+            (flags & MS_BIND) != 0, data,
             !(flags & (VFS_MS_NOATIME | VFS_MS_NODIRATIME | VFS_MS_RELATIME | MS_STRICTATIME)));
         path_buf_put(tpath);
     }
