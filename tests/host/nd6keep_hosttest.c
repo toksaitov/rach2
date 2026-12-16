@@ -77,6 +77,19 @@ struct netdev *netdev_loopback(void)
     return &lo;
 }
 
+/** The model has only the first network namespace, NULL. */
+const struct netns *net_ns_here(void)
+{
+    return 0;
+}
+
+/** The model's first namespace's `lo`. */
+struct netdev *netif_lo_of(const struct netns *ns)
+{
+    (void)ns;
+    return netdev_loopback();
+}
+
 /** Every card of the model has its link. */
 int netdev_running(const struct netdev *nd)
 {

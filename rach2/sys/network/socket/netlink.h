@@ -28,14 +28,15 @@ struct socket;
  * RTM_DELADDR, RTM_NEWROUTE, RTM_DELROUTE, RTM_NEWNEIGH and RTM_DELNEIGH are
  * made for a privileged caller through the operations the ioctls use, and
  * refused with EPERM for any other; an MTU out of the interface's range is
- * EINVAL, and a new name, which an interface here cannot take, EOPNOTSUPP.
+ * EINVAL. RTM_NEWLINK and RTM_SETLINK move an interface to the network
+ * namespace IFLA_NET_NS_PID or IFLA_NET_NS_FD names (`netdev_move`).
  * A RTM_NEWLINK with NLM_F_CREATE that names no interface there is makes one
  * of the kind its IFLA_LINKINFO names, through the kinds of link registered
  * (`netdev_register_link_kind`, netdev.h), and RTM_DELLINK removes one a
  * kind made; any other kind, and any other interface, is EOPNOTSUPP.
- * Another request is answered with an NLMSG_ERROR of EOPNOTSUPP. In a network
- * namespace other than the first, a dump is empty and any other request finds
- * no interface.
+ * Another request is answered with an NLMSG_ERROR of EOPNOTSUPP. Each
+ * request is about the caller's network namespace, its interfaces and its
+ * own addresses, neighbours, routes and rules.
  *
  * A socket joins multicast groups by its bind's `nl_groups`, groups 1 to
  * 32, and by NETLINK_ADD_MEMBERSHIP, and hears of the first namespace's
