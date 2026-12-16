@@ -222,8 +222,11 @@ int fuse_device_is(const struct fd_entry *e)
 
 struct fuse_conn *fuse_device_conn(int fd)
 {
-    fd_entry_t *e = fd_get(current_proc->fds, fd);
+    return fuse_device_entry_conn(fd_get(current_proc->fds, fd));
+}
 
+struct fuse_conn *fuse_device_entry_conn(const struct fd_entry *e)
+{
     if (!fuse_device_is(e) ||
         (e->flags & (FD_FLAG_READ | FD_FLAG_WRITE)) != (FD_FLAG_READ | FD_FLAG_WRITE)) {
         return NULL;

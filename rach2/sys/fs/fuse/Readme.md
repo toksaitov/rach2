@@ -10,6 +10,8 @@ FUSE lets a process serve a file system through the character device `/dev/fuse`
 
 `device.h` gives the system calls what is particular to `/dev/fuse`: `fuse_device_is`, and `fuse_device_writev` and `fuse_device_readv`, which take one whole message from a vector or scatter one into it, since a daemon's message may not be split across calls.
 
+The device can negotiate `FUSE_OVER_IO_URING` from protocol 7.42. On a ring with 128-byte submission entries, `IORING_OP_URING_CMD` takes the device or its registered file slot. `FUSE_IO_URING_CMD_REGISTER` supplies two iovecs, a request header and a payload buffer, and the processor's queue number. The payload buffer must hold the greater of 8192 bytes and the negotiated maximum transfer. One entry per online processor enables ring delivery. A completion with result 0 gives the daemon the request and its commit ID. `FUSE_IO_URING_CMD_COMMIT_AND_FETCH` takes a reply from that same entry, identified by queue and commit ID, and arms it for the next request. The shared header and command layouts are in the [Linux FUSE UAPI header](https://github.com/torvalds/linux/blob/v6.14/include/uapi/linux/fuse.h).
+
 ## Sources and license
 
 The wire values and layouts follow [Linux's FUSE UAPI header](https://github.com/torvalds/linux/blob/master/include/uapi/linux/fuse.h). [Linux's FUSE overview](https://docs.kernel.org/filesystems/fuse/fuse.html) describes the connection, interrupt and abort rules.
@@ -19,6 +21,8 @@ The wire values and layouts follow [Linux's FUSE UAPI header](https://github.com
 Each open of the device makes a connection, kept in the description's `struct fuse_dev`. Duplicates and passed descriptors share it, and `FUSE_DEV_IOC_CLONE` points a fresh description at the connection of a mounted one, as libfuse's threads with `clone_fd` ask. The connection counts its descriptions; the close of the last one aborts it. A mount takes a reference of its own, and the last mount release withdraws its control directory. A control file that is still open keeps its own reference.
 
 The big kernel lock protects the queues, the request state, the node table and the caches. The scheduler gives it back while either side sleeps. Dequeue takes a transport reference before a user copy can sleep. Replies match a delivered request by its connection-local identity. They enter a kernel buffer, then the client copies data in its own address space. A late reply to a canceled request finds no matching identity. Lookup references are returned with FORGET or BATCH_FORGET after the last kernel hold on a node.
+
+`uring.c` pins the daemon's header and payload pages when it registers an entry. The pins count against the daemon's locked memory limit and the ring's system-wide page budget. Delivery on the calling processor's queue fills the registered pages before publishing the completion. A commit copies its payload straight into the request's reply buffer. INIT, INTERRUPT, FORGET, NOTIFY_REPLY and requests outside the ring's supported sizes or operations go through `/dev/fuse`, which also takes all notifications. The device serves all requests before the queues are ready. Loss of the last entry in a queue returns its undelivered requests to the device. A request delivered on the ring ends with ECONNABORTED if its entry disappears. Closing the ring releases its entries. Abort completes waiting commands with ENOTCONN, and withdrawal of a pinned mapping completes them with EFAULT.
 
 INIT offers what Linux's FUSE offers for caching and transfers, and the connection keeps what the daemon took: a readahead window of up to 128 KiB, requests of up to `max_pages` pages, 32 unless the daemon asks for up to 256 with FUSE_MAX_PAGES, and WRITEs of up to that size with FUSE_BIG_WRITES. A daemon that takes FUSE_ATOMIC_O_TRUNC, as the document portal does, gets O_TRUNC in OPEN and cuts the file there; any other gets a SETATTR after OPEN.
 
@@ -49,6 +53,7 @@ An abort, by the last device close, the control file or a forced unmount (`umoun
 * The kernel never sends ACCESS, since the VFS's access check cannot tell `access(2)` from a walk's search check, nor LSEEK or COPY_FILE_RANGE, nor DESTROY to a `fuse` mount, which Linux too sends only to `fuseblk` and virtiofs.
 * CREATE carries O_RDWR, O_CREAT and O_EXCL in place of the open's own flags, which the VFS's create does not pass, and is sent from minor 12 on.
 * Without `default_permissions` the VFS still checks that only the owner changes a file's mode or owner.
+* The ring uses the 7.42 registration and commit commands with dedicated payload buffers. Buffer pools and direct registration of the client's pages are unavailable.
 
 ## Tests
 

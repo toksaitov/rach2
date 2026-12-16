@@ -1,6 +1,7 @@
 /* The FUSE request queue, negotiation, cancellation and reply validation. */
 
 #include "connection.h"
+#include "uring.h"
 
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
@@ -23,7 +24,8 @@
      FUSE_READDIRPLUS_AUTO | FUSE_NO_OPEN_SUPPORT | FUSE_PARALLEL_DIROPS | FUSE_MAX_PAGES | \
      FUSE_CACHE_SYMLINKS | FUSE_NO_OPENDIR_SUPPORT | FUSE_EXPLICIT_INVAL_DATA |             \
      FUSE_ATOMIC_O_TRUNC | FUSE_POSIX_ACL)
-#define FUSE_OFFERED2 FUSE_HAS_EXPIRE_ONLY
+#define FUSE_OFFERED2   FUSE_HAS_EXPIRE_ONLY
+#define FUSE_RING_MINOR 42u
 
 enum fuse_state { FUSE_NEW, FUSE_NEGOTIATING, FUSE_READY, FUSE_DEAD };
 
@@ -33,10 +35,13 @@ struct fuse_request {
     struct fuse_request *next;
     struct fuse_request **link;
     enum fuse_request_state state;
-    uint32_t refs;        /* one at each of the queue, caller and transport */
-    uint32_t min, max;    /* success reply body size */
-    void *reply;          /* kernel copy, never an address in the client */
-    uint64_t interrupted; /* identity named by an INTERRUPT */
+    uint32_t refs;         /* one at each of the queue, caller and transport */
+    uint32_t min, max;     /* success reply body size */
+    uint32_t first_arg;    /* bytes in the first argument of the wire body */
+    uint32_t op_size;      /* bytes in the operation header on the ring */
+    unsigned int ring_qid; /* CPU index plus one, or 0 for the device */
+    void *reply;           /* kernel copy, never an address in the client */
+    uint64_t interrupted;  /* identity named by an INTERRUPT */
     int result;
     int noreply;
     /* What a request sent in the background calls once it ends
@@ -65,6 +70,7 @@ struct fuse_conn {
     struct pidns *pidns;
     struct fuse_request *first;
     struct fuse_request **tail;
+    struct fuse_uring ring;
     wait_queue_t device;
     wait_queue_t clients;
     void (*kick)(void *);
@@ -106,14 +112,21 @@ static struct fuse_request *first_queued(const struct fuse_conn *fc)
 {
     struct fuse_request *r;
 
-    for (r = fc->first; r && r->state != FUSE_QUEUED; r = r->next) {
+    for (r = fc->first; r && (r->state != FUSE_QUEUED || r->ring_qid); r = r->next) {
     }
     return r;
 }
 
 /** Wake a device reader, and tell a transport that has a worker of its own. */
-static void kick_transport(struct fuse_conn *fc)
+static void kick_transport(struct fuse_conn *fc, struct fuse_request *r)
 {
+    if (r && !r->noreply && (fc->flags2 & FUSE_OVER_IO_URING)) {
+        r->ring_qid = fuse_uring_route(fc, &r->in, r->first_arg, r->max, &r->op_size);
+        if (r->ring_qid) {
+            fuse_uring_dispatch(fc, r->ring_qid - 1u);
+            return;
+        }
+    }
     wq_wake(&fc->device, WQ_DATA);
     if (fc->kick) {
         fc->kick(fc->argument);
@@ -146,6 +159,7 @@ static struct fuse_request *enqueue(struct fuse_conn *fc, uint32_t op, uint64_t 
         }
     }
     r->refs = 1;
+    r->first_arg = len;
     r->in.len = sizeof(r->in) + len + data_len;
     r->in.opcode = op;
     r->in.unique = ++fc->unique;
@@ -206,6 +220,7 @@ static void abort_with(struct fuse_conn *fc, int error)
     while (fc->first) {
         complete(fc, fc->first, -ECONNABORTED);
     }
+    fuse_uring_abort(fc);
     wq_wake(&fc->device, WQ_HANGUP);
     wq_wake_all(&fc->clients);
     if (fc->kick) {
@@ -279,13 +294,13 @@ static int queue_init(struct fuse_conn *fc, int extended)
     in.minor = FUSE_MINOR;
     in.max_readahead = FUSE_READAHEAD_MAX;
     in.flags = FUSE_OFFERED | (extended ? FUSE_INIT_EXT : 0);
-    in.flags2 = extended ? FUSE_OFFERED2 : 0;
+    in.flags2 = extended ? FUSE_OFFERED2 | (fc->devices ? FUSE_OVER_IO_URING : 0) : 0;
     args.in = &in;
     args.len = extended ? sizeof(in) : 16u;
     if (!enqueue(fc, FUSE_INIT, 0, &args)) {
         return -ENOMEM;
     }
-    kick_transport(fc);
+    kick_transport(fc, NULL);
     return 0;
 }
 
@@ -375,6 +390,53 @@ static struct fuse_request *request_by_id(const struct fuse_conn *fc, uint64_t u
     return r;
 }
 
+struct fuse_uring *fuse_conn_uring(struct fuse_conn *fc)
+{
+    return &fc->ring;
+}
+
+int fuse_conn_uring_status(const struct fuse_conn *fc)
+{
+    if (fc->state == FUSE_DEAD) {
+        return -ENOTCONN;
+    }
+    if (fc->state != FUSE_READY) {
+        return -EAGAIN;
+    }
+    return (fc->flags2 & FUSE_OVER_IO_URING) ? 0 : -EOPNOTSUPP;
+}
+
+const struct fuse_in *fuse_conn_uring_take(struct fuse_conn *fc, unsigned int qid,
+                                           uint32_t *op_size)
+{
+    struct fuse_request *r;
+
+    for (r = fc->first; r; r = r->next) {
+        if (r->state == FUSE_QUEUED && r->ring_qid == qid + 1u) {
+            r->state = FUSE_DELIVERED;
+            *op_size = r->op_size;
+            return &r->in;
+        }
+    }
+    return NULL;
+}
+
+void fuse_conn_uring_fallback(struct fuse_conn *fc, unsigned int qid)
+{
+    struct fuse_request *r;
+    int wake = 0;
+
+    for (r = fc->first; r; r = r->next) {
+        if (r->state == FUSE_QUEUED && r->ring_qid == qid + 1u) {
+            r->ring_qid = 0;
+            wake = 1;
+        }
+    }
+    if (wake) {
+        wq_wake(&fc->device, WQ_DATA);
+    }
+}
+
 /** Release an interrupt that the daemon might answer only through the
  * original request. On local cancellation, still deliver a pending one. */
 static void end_interrupt(struct fuse_conn *fc, uint64_t unique, int canceled)
@@ -400,8 +462,13 @@ static void end_interrupt(struct fuse_conn *fc, uint64_t unique, int canceled)
  * takes at once. */
 static void init_limits(struct fuse_conn *fc, const struct fuse_init_out *out, uint32_t len)
 {
+    uint32_t offered2 = FUSE_OFFERED2;
+
+    if (fc->devices && fc->minor >= FUSE_RING_MINOR && !fc->init_retried) {
+        offered2 |= FUSE_OVER_IO_URING;
+    }
     fc->flags = out->flags & FUSE_OFFERED;
-    fc->flags2 = (out->flags & FUSE_INIT_EXT) && len >= 36u ? out->flags2 & FUSE_OFFERED2 : 0;
+    fc->flags2 = (out->flags & FUSE_INIT_EXT) && len >= 36u ? out->flags2 & offered2 : 0;
     fc->max_pages = FUSE_DEFAULT_MAX_PAGES;
     if ((fc->flags & FUSE_MAX_PAGES) && len >= 30u && out->max_pages) {
         fc->max_pages = out->max_pages < FUSE_MAX_MAX_PAGES ? out->max_pages : FUSE_MAX_MAX_PAGES;
@@ -470,7 +537,7 @@ static void interrupt_request(struct fuse_conn *fc, uint64_t unique)
 
     if (r) {
         r->interrupted = unique;
-        kick_transport(fc);
+        kick_transport(fc, NULL);
     }
 }
 
@@ -593,10 +660,34 @@ int fuse_reply(struct fuse_conn *fc, const struct fuse_out *out, const void *bod
         return -ENOENT;
     }
     r = request_by_id(fc, out->unique);
-    if (!r || r->state != FUSE_DELIVERED) {
+    if (!r || r->state != FUSE_DELIVERED || r->ring_qid) {
         return -ENOENT;
     }
     return answer(fc, r, out, body, len);
+}
+
+void fuse_conn_uring_reply(struct fuse_conn *fc, uint64_t id, const struct fuse_out *out,
+                           uint32_t size, void (*copy)(void *, void *, uint32_t), void *source)
+{
+    struct fuse_request *r = request_by_id(fc, id);
+    int result;
+
+    if (!r || r->state != FUSE_DELIVERED || !r->ring_qid) {
+        return;
+    }
+    if (out->unique != id || out->error > 0 || out->error < -4095 || (out->error && size) ||
+        (!out->error && (size < r->min || size > r->max))) {
+        result = -EIO;
+    } else if (out->error) {
+        result = out->error;
+    } else {
+        result = (int)size;
+        if (size) {
+            copy(source, r->reply, size);
+        }
+    }
+    end_interrupt(fc, id, 0);
+    complete(fc, r, result);
 }
 
 uint32_t fuse_reply_room(const struct fuse_request *r)
@@ -735,7 +826,7 @@ int fuse_submit(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct f
     r->min = args->min;
     r->max = args->max;
     r->refs++;
-    kick_transport(fc);
+    kick_transport(fc, r);
     *request = r;
     return 0;
 }
@@ -781,7 +872,7 @@ int fuse_send_as(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct 
         r->in.unique = unique;
     }
     r->noreply = 1;
-    kick_transport(fc);
+    kick_transport(fc, NULL);
     return 0;
 }
 
@@ -801,7 +892,7 @@ int fuse_send_background(struct fuse_conn *fc, uint32_t op, uint64_t node,
     r->max = args->max;
     r->done = done;
     r->done_argument = argument;
-    kick_transport(fc);
+    kick_transport(fc, r);
     return 0;
 }
 
@@ -866,7 +957,7 @@ int fuse_forget(struct fuse_conn *fc, uint64_t node, uint64_t count)
     body->items[i].node = node;
     body->items[i].count = count;
     r->in.len += sizeof(body->items[0]);
-    kick_transport(fc);
+    kick_transport(fc, NULL);
     return 0;
 }
 

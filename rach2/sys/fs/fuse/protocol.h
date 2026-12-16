@@ -73,6 +73,7 @@
 
 /* The second word, flags2, the bits above 31 of Linux's 64-bit flags. */
 #define FUSE_HAS_EXPIRE_ONLY (1u << 3)
+#define FUSE_OVER_IO_URING   (1u << 9)
 
 /* The notifications a daemon writes with identity 0, by their code in the
  * error field. */

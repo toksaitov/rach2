@@ -23,7 +23,7 @@ The asynchronous worker serves one-shot poll requests and relative monotonic tim
 * Setup supports ordinary shared queues, `CQSIZE`, `CLAMP`, `SUBMIT_ALL` and `SQE128`. The submission depth is at most 32768 and the completion depth at most 65536.
 * NOP, regular-file reads and writes, their vector and fixed-buffer forms, file sync, one-shot poll and its removal, relative timeouts, timeout removal, and cancellation by user tag are served. Poll targets are regular files, pipes, Internet sockets and eventfds. Timeouts use no completion-count condition.
 * There is no SQ polling, I/O polling, linked submission, multishot poll, resource update or asynchronous file I/O worker. An unsupported opcode completes with `EOPNOTSUPP`. The probe reports the operations available on the running kernel.
-* Registered file slots hold regular files or holes. Fixed-buffer I/O has a 1 MiB per-buffer limit and refuses direct I/O. FUSE uses its ordinary device transport.
+* Registered file slots hold regular files, FUSE device files or holes. Fixed-buffer I/O has a 1 MiB per-buffer limit and refuses direct I/O. `URING_CMD` uses 128-byte entries and serves [FUSE registration and replies](../../fs/fuse/Readme.md#interfaces).
 
 ## Tests
 

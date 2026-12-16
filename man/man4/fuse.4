@@ -132,6 +132,37 @@ from
 or
 .Dv FUSE_FSYNCDIR
 stops those requests on the mount the same way.
+.Ss Ring transport
+From protocol 7.42 a daemon can take
+.Dv FUSE_OVER_IO_URING
+in the extended INIT exchange.
+Use
+.Dv IORING_OP_URING_CMD
+with 128-byte submission entries.
+.Dv FUSE_IO_URING_CMD_REGISTER
+takes a queue number and a pair of iovecs containing the request header
+area and a payload buffer.
+The payload must hold the greater of 8192 bytes and the negotiated
+maximum transfer size.
+The kernel pins both ranges until the entry is released.
+.Pp
+Register at least one entry per online processor.
+A successful completion means the entry contains a request.
+.Dv FUSE_IO_URING_CMD_COMMIT_AND_FETCH
+takes the queue and commit ID, reads the reply from the registered entry,
+and makes it available for the next request.
+The reply payload size goes in the ring entry header.
+The daemon continues to serve INIT, interrupts, forgets, notifications
+and requests the ring cannot carry through
+.Pa /dev/fuse .
+A pending command completes with
+.Er ENOTCONN
+after a connection abort, or
+.Er EFAULT
+when its memory is unmapped.
+Closing the ring withdraws its entries and ends their delivered requests
+with
+.Er ECONNABORTED .
 .Ss What the kernel keeps
 A name stays for the entry validity the daemon gives, and so does an
 absent name, a

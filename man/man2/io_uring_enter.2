@@ -51,6 +51,13 @@ An offset of -1 uses the description's current position.
 .Dv IOSQE_FIXED_FILE
 selects a registered slot for these file operations.
 .Pp
+.Dv IORING_OP_URING_CMD
+serves
+.Xr fuse 4
+commands on rings created with
+.Dv IORING_SETUP_SQE128 .
+The target can be a registered file slot.
+.Pp
 .Dv IORING_OP_POLL_ADD
 returns one readiness result from a regular file, pipe, Internet socket
 or eventfd.
@@ -63,8 +70,9 @@ completes with
 and
 .Dv IORING_OP_ASYNC_CANCEL
 find a pending request by its tag.
-A request canceled by these operations, exec or thread exit completes with
+A request canceled by these operations completes with
 .Er ECANCELED .
+Exec and thread exit also cancel pending polls and timeouts.
 An unsupported opcode completes with
 .Er EOPNOTSUPP .
 .Sh RETURN VALUES
