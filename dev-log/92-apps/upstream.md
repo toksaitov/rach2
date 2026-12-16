@@ -144,3 +144,14 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: `tools/nix/space.sh` leaves out `--retry` and asks again itself, in the commit that adds this entry.
 * Status: unreported.
 * Next: try curl's current master, find the commit after 8.14.1 that brought it, then report it.
+
+## gnome-keyring does not put a keyring made by PAM's unlock on the bus
+
+* Project: gnome-keyring 50.0, nixpkgs' `gnome-keyring-50.0.tar.xz`.
+* Fails: a login keyring that `pam_gnome_keyring` creates through the control socket of a running daemon is listed in the Secret Service's `Collections` but has no object on the bus, so `CreateItem` on it, and on the alias `default`, is `UnknownMethod: Object does not exist at path`. `gkd_secret_service_init_collections` registers the collections found as the service starts (`daemon/dbus/gkd-secret-service.c:944`), and `control_unlock_login` (`daemon/control/gkd-control-server.c:79`) creates one later without `gkd_secret_service_emit_collection_created`, which would register it.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 92-30), after the first login of an account on Rach2, and then alike on NixOS's own Linux kernel.
+* Reproduction: as an account with no `~/.local/share/keyrings`, have the session bus start `org.freedesktop.secrets`, authenticate through a PAM stack of `pam_unix` and `pam_gnome_keyring`, and ask `busctl --user get-property org.freedesktop.secrets /org/freedesktop/secrets/collection/login org.freedesktop.Secret.Collection Locked`.
+* Evidence: the error above on both kernels, also after a log out and a login with the same daemon still running.
+* Rach2: `nix/desktop/login.py` starts the daemon a second time when the keyring it has unlocked is not on the bus.
+* Status: unreported.
+* Next: check gnome-keyring's main branch, then report it with the two places above.
