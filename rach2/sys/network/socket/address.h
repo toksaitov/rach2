@@ -29,7 +29,8 @@ void net_addr_to6(net_addr_t a, uint8_t *out);
 int net_addr_local(net_addr_t a);
 /** Choose a usable source and route for dst, respecting a bound source and
  * the card of index `ifindex` a socket is bound to with SO_BINDTODEVICE, 0
- * for any, which an IPv6 `dst` with a scope of its own does not consult.
+ * for any, which an IPv6 `dst` with a scope of its own does not consult,
+ * by the routes of the network namespace `ip_ns` and the mark `ip_mark`.
  * Returns zero or a negative errno before a transport allocates state.
  * The caller holds net_lock. */
 int net_addr_source(net_addr_t bound, net_addr_t dst, int ifindex, net_addr_t *src);
@@ -42,13 +43,15 @@ struct netns;
 int net_addr_local_in(const struct netns *ns, net_addr_t a, int dgram);
 
 /** `net_addr_source` with the routes and addresses of the network namespace
- * `ns`, NULL for the first, as a socket made there connects. The caller
- * holds net_lock. */
-int net_addr_source_in(const struct netns *ns, net_addr_t bound, net_addr_t dst, int ifindex,
-                       net_addr_t *src);
-/** Whether the card a datagram to `dst` leaves by, among the routes of the
+ * `ns`, NULL for the first, and the packet mark `mark`, as a socket made
+ * there with that SO_MARK connects, so that the source is the one of the
+ * route its datagrams take. The caller holds net_lock. */
+int net_addr_source_in(const struct netns *ns, uint32_t mark, net_addr_t bound, net_addr_t dst,
+                       int ifindex, net_addr_t *src);
+/** Whether the card a datagram to `dst` from the network namespace `ns`
+ * with the packet mark `mark` leaves by, among the routes of the
  * card of index `ifindex` alone when it is not 0, reports its link down,
  * so that what it refuses says nothing of the path; 0 for an address no
  * card routes to and for one of this machine's. The caller holds net_lock. */
-int net_addr_link_down(net_addr_t dst, int ifindex);
+int net_addr_link_down(const struct netns *ns, uint32_t mark, net_addr_t dst, int ifindex);
 #endif

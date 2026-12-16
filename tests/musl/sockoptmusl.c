@@ -56,7 +56,9 @@
  * an IPv6 UDP socket. `mark-lookup`: under a rule that makes the mark
  * 0x1234 unreachable for both families, a datagram to the TUN's peer is
  * sent unmarked and ENETUNREACH with SO_MARK 0x1234 or a control message of
- * it, on IPv4 and IPv6, and a control message of 0x80000 sends.
+ * it, on IPv4 and IPv6, and a control message of 0x80000 sends; a connect
+ * of a UDP or TCP socket of mark 0x1234 is ENETUNREACH, and one of a TCP
+ * socket of mark 0x80000 sends its SYN.
  * `mark-privilege`: a child that gave up root by setuid is EPERM for
  * SO_MARK, its control message, SO_PRIORITY 7 and SO_RCVBUFFORCE and
  * EACCES for SO_DEBUG, but reads the mark and sets SO_PRIORITY 6; its exit
@@ -1061,6 +1063,20 @@ static void peers(struct sockaddr_in *to4, struct sockaddr_in6 *to6)
     inet_pton(AF_INET6, TUN6_PEER, &to6->sin6_addr);
 }
 
+/** Begin to connect a nonblocking TCP socket with the mark `mark` to the
+ * peer `to`: the errno, EINPROGRESS once the SYN has left. */
+static int connect_marked(int mark, const struct sockaddr_in *to)
+{
+    int t = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0), err;
+
+    if (t < 0 || seti(t, SOL_SOCKET, SO_MARK, mark) != 0) {
+        return -1;
+    }
+    err = connect(t, (const struct sockaddr *)to, sizeof(*to)) == 0 ? 0 : errno;
+    close(t);
+    return err;
+}
+
 /** The row `mark-lookup`. */
 static int mark_lookup(void)
 {
@@ -1089,6 +1105,11 @@ static int mark_lookup(void)
         send_one(u, &to4, sizeof(to4)) != ENETUNREACH ||
         send_one(u6, &to6, sizeof(to6)) != ENETUNREACH) {
         return fail("mark-lookup: SO_MARK was not routed by");
+    }
+    if (connect(u, (const struct sockaddr *)&to4, sizeof(to4)) == 0 || errno != ENETUNREACH ||
+        connect_marked(ODD_MARK, &to4) != ENETUNREACH ||
+        connect_marked(TS_MARK, &to4) != EINPROGRESS) {
+        return fail("mark-lookup: a connect was not routed by its socket's mark");
     }
     rules_remove();
     if (send_one(u, &to4, sizeof(to4)) != 0) {
