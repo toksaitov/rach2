@@ -4979,14 +4979,16 @@ static void sig_wake(process_t *t, uint64_t bits)
 /** Whether the current thread has signal work, as Linux 6.12.115's
  * recalc_sigpending judges it (kernel/signal.c:157-178): a signal it does
  * not block, pending for it or for its process, a stop of its process it
- * has not taken, or its tracer's PTRACE_INTERRUPT. These are what
+ * has not taken, its tracer's PTRACE_INTERRUPT, or a freeze of its cgroup,
+ * as Linux's JOBCTL_TRAP_FREEZE. These are what
  * `signal_pending` looks at. With interrupts off, under `sig_lock`. */
 static int sig_work_now(void)
 {
     process_t *self = current_proc;
 
     return ((self->sig_pending | self->tg->pending) & ~self->sig_blocked) != 0 ||
-           (self->tg->stop && !self->stop_seen) || (self->ptrace & PT_INTERRUPT);
+           (self->tg->stop && !self->stop_seen) || (self->ptrace & PT_INTERRUPT) ||
+           self->cgroup_freeze;
 }
 
 /** Recompute the current thread's signal-work flag with interrupts off
@@ -5649,6 +5651,8 @@ static int sig_dequeue(uint64_t wanted, struct k_siginfo *info);
  * Linux's sig_ignored does, since its tracer sees each signal at a
  * signal-delivery stop, where a wait it cut short is restarted. Blocking
  * syscall loops call this on the thread's stack with the big lock held. A
+ * freeze of the thread's cgroup ends the wait too, as Linux's freezer
+ * marks TIF_SIGPENDING, and the call restarts after the thaw. A
  * group stop not yet taken also ends the wait, as Linux 6.12.115's pending
  * job control does (kernel/signal.c:157-164). Before a wait goes back to
  * sleep, discard the ignored signals it passed over, from the thread and
@@ -5677,7 +5681,7 @@ int signal_pending(void)
     }
     flags = sig_irq_save();
     if ((current_proc->ptrace & PT_INTERRUPT) ||
-        (current_proc->tg->stop && !current_proc->stop_seen)) {
+        (current_proc->tg->stop && !current_proc->stop_seen) || current_proc->cgroup_freeze) {
         sig_irq_restore(flags);
         return 1;
     }
@@ -6953,6 +6957,46 @@ static int group_stop_taken(void)
     return 1;
 }
 
+/* The park of the cgroup controllers (`signal_set_park`), or NULL. */
+static int (*park_hook)(void);
+
+void signal_set_park(int (*park)(void))
+{
+    park_hook = park;
+}
+
+int signal_kill_pending(void)
+{
+    return current_proc && (sig_pending_now() & KSIG_BIT(SIGKILL)) != 0;
+}
+
+void signal_park_kick(process_t *t)
+{
+    uint32_t flags = sig_irq_save();
+
+    if (t->cgroup_freeze) {
+        t->sig_woken = 1;
+    }
+    proc_work_set(t, WORK_SIGNAL);
+    sched_mb();
+    if (t->state == PROC_BLOCKED || t != current_proc) {
+        sched_wake_signal(t);
+    }
+    sig_irq_restore(flags);
+}
+
+/** Take the park of the cgroup controllers when the current thread has one
+ * and no SIGKILL is pending, which ends the process first. Returns 1 when
+ * the thread slept there, so that its return looks at everything again. */
+static int park_taken(void)
+{
+    if (!(current_proc->cgroup_freeze || current_proc->cgroup_throttle) || !park_hook ||
+        signal_kill_pending()) {
+        return 0;
+    }
+    return park_hook();
+}
+
 /**
  * Take SIGKILL off the current thread's pending set and its process's as
  * the thread acts on it, as Linux 6.12.115's `get_signal` takes it off the
@@ -7013,9 +7057,11 @@ static void sig_act_default(int signo)
  * after the frame has the handler. A thread whose process is stopped parks
  * here first; a traced one reports the stop to its tracer instead and looks
  * at the stop again when it resumes, so one its tracer detached meanwhile
- * parks, as Linux's detach leaves a tracee to its group's stop. The records
- * of ended threads are freed here too, a point every running process passes
- * where none of them is in use.
+ * parks, as Linux's detach leaves a tracee to its group's stop. Before
+ * either, a thread its cgroup froze or throttled waits in the controllers'
+ * park (`park_taken`), as Linux's get_signal enters do_freezer_trap. The
+ * records of ended threads are freed here too, a point every running
+ * process passes where none of them is in use.
  *
  * After signal work, `signal_restart` reads the live result and orig_nr to
  * restart a call or give it EINTR, after the tracer has made its changes. A
@@ -7054,7 +7100,7 @@ void deliver_signals(isr_params_t *tf)
         uint32_t handler_flags;
         int signo;
 
-        if (group_stop_taken()) {
+        if (park_taken() || group_stop_taken()) {
             signal_work = 1;
             continue;
         }
@@ -7124,8 +7170,8 @@ int signal_return_work(const isr_params_t *tf)
         return 0;
     }
     return proc_dead_threads != 0 || p->restart_due || (p->ptrace & (PT_START | PT_INTERRUPT)) ||
-           p->sigmask_saved || p->sig_woken || p->tick_sigs || p->tg->stop ||
-           (sig_pending_now() & ~p->sig_blocked) != 0;
+           p->sigmask_saved || p->sig_woken || p->tick_sigs || p->tg->stop || p->cgroup_freeze ||
+           p->cgroup_throttle || (sig_pending_now() & ~p->sig_blocked) != 0;
 }
 
 /**
