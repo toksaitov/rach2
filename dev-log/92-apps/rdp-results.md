@@ -85,4 +85,6 @@ At `16360093c9`, the server sent silent PCM from the idle sink. The client count
 
 The same Foot typing workload ran through an SSH forward on the isolated Tailscale fixture with the kernel built at `2b0ae2c746`. The guest's ping identified DERP in the relayed case. In the direct case it found the UDP endpoint and the fixture stopped DERP before the client connected. Each run answered 12 of 12 letters. The direct median and p95 were 19.3 and 30.7 ms. Over DERP they were 47.1 and 50.9 ms. These figures include the SSH forward and the Tailscale path.
 
+In a separate boot for each path, the direct video run read 184 distinct frames in 9.9 seconds of motion, or 18.4 frames/s, with a longest interval of 111 ms. The DERP run read 29 distinct frames in 1.8 seconds of observed motion, or 15.2 frames/s within that interval, in its ten-second watch. Its longest interval between those frames was 310 ms. Neither run showed a torn picture.
+
 The matched Windows runs await sign-in. The targets require Windows' figures for the same client and workloads. GPU encoding, the Microsoft client matrix, scrolling and dragging remain to be tried.
