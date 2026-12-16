@@ -1,0 +1,12 @@
+[Xfce Panel]
+Type=X-XFCE-PanelPlugin
+Name=Keyboard layout
+Name[ru]=Раскладка клавиатуры
+Name[ky]=Баскычтоптун тили
+Comment=Keyboard layout: Alt+Shift or a click switches to the next
+Comment[ru]=Раскладка клавиатуры: Alt+Shift или щелчок переключает на следующую
+Comment[ky]=Баскычтоптун тили: Alt+Shift же чыкылдатуу кийинкисине которот
+Icon=input-keyboard
+X-XFCE-Module=rach2-keyboard
+X-XFCE-Internal=true
+X-XFCE-API=2.0

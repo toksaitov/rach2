@@ -132,6 +132,28 @@ let
     patches = (old.patches or [ ]) ++ [ ./panel-rdp-playback.patch ];
   });
 
+  # The panel's mark of the keyboard layout in use, which a click moves to the
+  # next; keyboard.c says from whom it learns the layout. It runs in the
+  # patched panel's process, against whose library it is built.
+  keyboardMark =
+    pkgs.runCommandCC "rach2-xfce4-keyboard-plugin"
+      {
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = [
+          xfcePanel
+          pkgs.gtk3
+          pkgs.wayland
+        ];
+      }
+      ''
+        plugins=$out/lib/xfce4/panel/plugins
+        mkdir -p $plugins $out/share/xfce4/panel/plugins
+        $CC -shared -fPIC -O2 -Wall -Wextra -Werror -o $plugins/librach2-keyboard.so \
+            ${./keyboard.c} \
+            $(pkg-config --cflags --libs libxfce4panel-2.0 gtk+-wayland-3.0 wayland-client)
+        cp ${./rach2-keyboard.desktop} $out/share/xfce4/panel/plugins/rach2-keyboard.desktop
+      '';
+
   # labwc that moves its keyboards to the next layout on SIGUSR1, which the
   # panel's mark sends at the machine; labwc-layout.patch says why. It takes
   # the place of NixOS's everywhere, the remote desktop's and the login
@@ -143,10 +165,11 @@ let
     });
   };
 
-  # The GNU root's panel less its Wi-Fi button, whose window this system
-  # does not have, and with the user menu's Switch User hidden, since no
-  # display manager serves it. The menu's items are the actions plugin's
-  # defaults of Xfce 4.20, in their order.
+  # The GNU root's panel with the keyboard's mark in place of its Wi-Fi
+  # button, whose window this system does not have, between the volume and
+  # the clock, and with the user menu's Switch User hidden, since no display
+  # manager serves it. The menu's items are the actions plugin's defaults of
+  # Xfce 4.20, in their order.
   actions = lib.concatMapStrings (item: ''\n        <value type="string" value="${item}"/>'') [
     "+lock-screen"
     "-switch-user"
@@ -161,11 +184,12 @@ let
     "+logout"
   ];
   panel = pkgs.runCommand "rach2-xfce-panel.xml" { } ''
-    sed -e '/<value type="int" value="20"\/>/d' \
-        -e '/<property name="plugin-20"/,/^    <\/property>/d' \
+    sed -e '/<property name="plugin-20"/,/^    <\/property>/c\    <property name="plugin-20" type="string" value="rach2-keyboard"/>' \
         -e 's|^\(    <property name="plugin-10" type="string" value="actions"\)/>$|\1>\n      <property name="items" type="array">${actions}\n      </property>\n    </property>|' \
         ${defaults + "/xfce4/panel/default.xml"} > $out
     ! grep -q 'rach2-wifi' $out
+    grep -q '<value type="int" value="20"/>' $out
+    grep -q '<property name="plugin-20" type="string" value="rach2-keyboard"/>' $out
     grep -q '"-switch-user"' $out
   '';
 
@@ -212,6 +236,10 @@ let
   # desktop, that marks a dark theme as dark for the portals.
   darkScheme = pkgs.writeShellScript "rach2-dark-scheme" ''
     exec ${pkgs.runtimeShell} ${./dark-scheme}
+  '';
+  # And the one that puts the keyboard's mark on a panel made without it.
+  keyboardStep = pkgs.writeShellScript "rach2-keyboard-mark" ''
+    exec ${pkgs.runtimeShell} ${./keyboard-mark}
   '';
 
   # Labwc for the login window: one client, no menu, no key that starts a
@@ -371,6 +399,7 @@ in
           pkgs.swaylock
           pkgs.xdg-utils
           garcon
+          keyboardMark
           pulsePlugin
           theme
           wallpapers
@@ -462,6 +491,7 @@ in
           '';
           "xdg/rach2-xfce/xfce4/helpers.rc".source = gnuDesktop + "/etc/xdg/rach2-desktop/xfce4/helpers.rc";
           "xdg/rach2-xfce/dark-scheme".source = darkScheme;
+          "xdg/rach2-xfce/keyboard-mark".source = keyboardStep;
           "xdg/xdg-desktop-portal-wlr/XFCE".source = gnuXfce + "/root/etc/xdg/xdg-desktop-portal-wlr/XFCE";
           # Mesa otherwise keeps each shader in a file of its own, written
           # beside its place and renamed into it. Some fifty of them at an

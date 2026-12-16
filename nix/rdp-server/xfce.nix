@@ -6,6 +6,8 @@ let
     # Programs learn from the portals of this bus that the theme is dark, as
     # at the machine, whose settings this session does not read.
     /etc/xdg/rach2-xfce/dark-scheme
+    # The keyboard's mark, on a panel made before it, as at the machine.
+    /etc/xdg/rach2-xfce/keyboard-mark
     exec xfce4-session
   '';
 in
