@@ -603,13 +603,14 @@ static uint32_t caller_umask(void)
     return current_proc && current_proc->fs ? current_proc->fs->umask & 0777u : 0u;
 }
 
-/** The mode a creation of `mode` gives the daemon: the type and the bits
- * the caller's umask leaves, since the mount takes modes unmasked
- * (`sb_posixacl`) and the kernel masks them for the daemon, as Linux's FUSE
- * does when the daemon has not taken FUSE_DONT_MASK. */
-static uint32_t masked(uint32_t mode)
+/** The mode a creation of `mode` on the connection `fc` gives the daemon.
+ * The mount takes modes unmasked (`sb_posixacl`), so the kernel takes away
+ * the bits of the caller's umask, as Linux's FUSE does, unless the daemon
+ * took FUSE_DONT_MASK, which then has the mode as asked and applies the
+ * umask that each creation also carries itself. */
+static uint32_t masked(const struct fuse_conn *fc, uint32_t mode)
 {
-    return mode & ~caller_umask();
+    return fuse_conn_flags(fc, 0) & FUSE_DONT_MASK ? mode : mode & ~caller_umask();
 }
 
 int fuse_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, uint32_t rdev,
@@ -623,7 +624,7 @@ int fuse_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
     if (rc != 0) {
         return rc;
     }
-    in[0] = masked(mode);
+    in[0] = masked(d->fs->conn, mode);
     in[1] = rdev;
     in[2] = caller_umask();
     args.in = in;
@@ -658,7 +659,7 @@ static int create_open(struct vfs_mount *mnt, struct fuse_node *d, const char *n
     k_memset(&in, 0, sizeof(in));
     in.flags = fuse_handle_flags(flags) |
                (name ? FUSE_CREATE_NEW : FUSE_O_TMPFILE | ((uint32_t)flags & FUSE_O_EXCL));
-    in.mode = masked(mode & 07777u) | FUSE_MODE_REG;
+    in.mode = masked(d->fs->conn, mode & 07777u) | FUSE_MODE_REG;
     in.umask = caller_umask();
     args.in = &in;
     args.len = sizeof(in);
@@ -739,7 +740,7 @@ int fuse_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
     struct fuse_args args = {0};
     uint32_t in[2] = {0, 0};
 
-    in[0] = masked(mode & 07777u);
+    in[0] = masked(d->fs->conn, mode & 07777u);
     in[1] = caller_umask();
     args.in = in;
     args.len = sizeof(in);
