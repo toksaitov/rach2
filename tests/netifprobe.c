@@ -683,7 +683,8 @@ static void packet_name(int fd, int index, int raw_fd)
 }
 
 /** SO_BINDTODEVICE on `fd`: "eth1" is set and read back, "eth9" is ENODEV
- * and leaves "eth1", and an empty name clears it. */
+ * and leaves "eth1", and an empty name clears it, after which the length read
+ * back is 0, as on Linux. */
 static void device_option(int fd)
 {
     unsigned long args[5], len;
@@ -706,7 +707,7 @@ static void device_option(int fd)
             fail("SO_BINDTODEVICE did not read back");
         }
         if (i == 2) {
-            if (len != 1 || name[0]) {
+            if (len != 0) {
                 fail("SO_BINDTODEVICE did not clear");
             }
         } else if (len != 5 || name[0] != 'e' || name[1] != 't' || name[2] != 'h' ||
