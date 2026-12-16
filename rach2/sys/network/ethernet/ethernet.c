@@ -20,22 +20,6 @@
 /* TX assembly buffer at file scope: the kernel keeps no large stack frames. */
 static uint8_t eth_tx_frame[ETH_HDR_SIZE + ETH_MTU];
 
-/**
- * The EtherType is the big-endian 16-bit field at bytes 12 and 13 of the
- * header. ARP and IP are given the payload alone, the bytes after the
- * header, and the packet sockets the whole frame, since the addresses in
- * the header are part of what they report. The packet sockets see each ARP,
- * IPv4 and IPv6 frame first and whatever its destination, since `ip_rx` drops
- * what is not addressed to this machine, which is every reply a DHCP client
- * waits for. Every frame on an interface that is down is dropped, since
- * `ethernet_tx` would send no reply. On an interface of IP datagrams (`l3`)
- * the header stands in for none, so the counts leave it out, and ARP is not
- * given what comes, as Linux's arp_rcv drops it on an IFF_NOARP device.
- * The frame is taken in its interface's network namespace, which `ip_ns`
- * names while it is given to ARP and IP. A frame a bridge's port receives
- * is offered to the port's packet sockets and given to the bridge, as
- * Linux's rx_handler takes it.
- */
 /** Whether the frame at `data` was sent to `nd`'s own station address, or
  * came by an interface of IP datagrams, which has none (`ip_rx_to_host`). */
 static int to_host(const struct netdev *nd, const uint8_t *data)
@@ -47,6 +31,22 @@ static int to_host(const struct netdev *nd, const uint8_t *data)
     return nd->l3 || i == 6;
 }
 
+/**
+ * The EtherType is the big-endian 16-bit field at bytes 12 and 13 of the
+ * header. ARP and IP are given the payload alone, the bytes after the
+ * header, and the packet sockets the whole frame, since the addresses in
+ * the header are part of what they report. The packet sockets see each frame
+ * first, whatever its type and destination, since `ip_rx` drops what is not
+ * addressed to this machine, which is every reply a DHCP client waits for.
+ * Every frame on an interface that is down is dropped, since `ethernet_tx`
+ * would send no reply. On an interface of IP datagrams (`l3`) the header
+ * stands in for none, so the counts leave it out, and ARP is not given what
+ * comes, as Linux's arp_rcv drops it on an IFF_NOARP device. The frame is
+ * taken in its interface's network namespace, which `ip_ns` names while it
+ * is given to ARP and IP. A frame a bridge's port receives is offered to the
+ * port's packet sockets and given to the bridge, as Linux's rx_handler takes
+ * it.
+ */
 void ethernet_rx(struct netdev *nd, const uint8_t *data, uint16_t len)
 {
     const struct netns *ns;
@@ -67,11 +67,8 @@ void ethernet_rx(struct netdev *nd, const uint8_t *data, uint16_t len)
     nd->rx_bytes += nd->l3 ? (uint32_t)(len - ETH_HDR_SIZE) : len;
 
     etype = (uint16_t)(((uint16_t)data[12] << 8) | data[13]);
+    packet_rx(nd, etype < ETH_TYPE_MIN ? ETH_TYPE_802_2 : etype, data, len);
     if (nd->master) {
-        if (etype == ETH_TYPE_PAE || etype == ETH_TYPE_ARP || etype == ETH_TYPE_IP ||
-            etype == ETH_TYPE_IPV6) {
-            packet_rx(nd, etype, data, len);
-        }
         nd->master->link_kind->port_rx(nd->master, nd, data, len);
         return;
     }
@@ -79,17 +76,12 @@ void ethernet_rx(struct netdev *nd, const uint8_t *data, uint16_t len)
     ip_ns = nd->ns;
 
     switch (etype) {
-    case ETH_TYPE_PAE:
-        packet_rx(nd, etype, data, len);
-        break;
     case ETH_TYPE_ARP:
-        packet_rx(nd, etype, data, len);
         if (!nd->l3) {
             arp_rx(nd, data + ETH_HDR_SIZE, (uint16_t)(len - ETH_HDR_SIZE));
         }
         break;
     case ETH_TYPE_IP:
-        packet_rx(nd, etype, data, len);
         was = ip_rx_ifindex;
         was_host = ip_rx_to_host;
         ip_rx_ifindex = nd->index;
@@ -99,7 +91,6 @@ void ethernet_rx(struct netdev *nd, const uint8_t *data, uint16_t len)
         ip_rx_to_host = was_host;
         break;
     case ETH_TYPE_IPV6:
-        packet_rx(nd, etype, data, len);
         was = ip_rx_ifindex;
         was_host = ip_rx_to_host;
         ip_rx_ifindex = nd->index;

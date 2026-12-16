@@ -335,6 +335,8 @@ static int32_t not_a_socket(const fd_entry_t *entry)
 
 #define IPPROTO_ICMP 1
 
+#define IPPROTO_UDP 17
+
 #define IPPROTO_ICMPV6 58
 
 /* setsockopt(2)/getsockopt(2) at the IP level: the hop limit a socket's
@@ -348,6 +350,7 @@ static int32_t not_a_socket(const fd_entry_t *entry)
  * AF_INET6 socket keeps (socket.h), and the control message types a
  * receive answers with and a send takes: IPV6_PKTINFO, IPV6_HOPLIMIT and
  * IPV6_TCLASS. */
+#define IPV6_CHECKSUM       7
 #define IPV6_UNICAST_HOPS   16
 #define IPV6_MULTICAST_IF   17
 #define IPV6_MULTICAST_HOPS 18
@@ -620,15 +623,6 @@ static void sock_fd_flags(fd_entry_t *entry, uint32_t flags)
     }
 }
 
-/** Whether a packet socket may take the EtherType type, in host order: 0,
- * which a socket opened before its bind has, or one of IPv4, ARP, IPv6 and
- * EAPOL, the types this stack has frames for. */
-static int packet_type_ok(uint16_t type)
-{
-    return type == 0 || type == ETH_TYPE_IP || type == ETH_TYPE_ARP || type == ETH_TYPE_IPV6 ||
-           type == ETH_TYPE_PAE;
-}
-
 /** Whether `protocol` is 0 or the IP protocol of stream or datagram `type`,
  * TCP's or UDP's, the two an IPv4 or IPv6 socket of those types may name. */
 static int ip_protocol_ok(int type, int protocol)
@@ -638,13 +632,11 @@ static int ip_protocol_ok(int type, int protocol)
 
 /**
  * Check the kind of socket socket(2) is asked to make, `domain`, `*type` and
- * `protocol`: AF_INET with TCP, UDP or SOCK_RAW (ICMP, or the ioctl-only
- * descriptor of IPPROTO_RAW), AF_INET6 with TCP, UDP, raw ICMPv6 or raw
- * IPv6, either with SOCK_DGRAM and ICMP or ICMPv6, AF_PACKET with
- * SOCK_DGRAM, and
- * AF_NETLINK with SOCK_RAW or SOCK_DGRAM, which are one thing, since the
- * kernel's answers are datagrams: `*type` is set to SOCK_DGRAM for it, and
- * `netlink_raw` keeps the one asked for, which SO_TYPE reports. An
+ * `protocol`: AF_INET and AF_INET6 with TCP, UDP or SOCK_RAW of any protocol
+ * from 1 to 255, either with SOCK_DGRAM and ICMP or ICMPv6, and AF_PACKET
+ * and AF_NETLINK with SOCK_RAW or SOCK_DGRAM. Those last two keep their
+ * frames and answers as datagrams: `*type` is set to SOCK_DGRAM for them, and
+ * the socket's `made_raw` keeps the one asked for, which SO_TYPE reports. An
  * ICMP datagram socket (raw.h) is made as a raw one: `*type` is set to
  * SOCK_RAW and `*echo` to 1, and any caller may open it. The other raw and
  * packet forms need a privileged caller (-EPERM); a netlink protocol
@@ -652,24 +644,25 @@ static int ip_protocol_ok(int type, int protocol)
  * family, -EPROTONOSUPPORT, -ESOCKTNOSUPPORT or -EINVAL for a type or a
  * protocol the family does not have.
  *
- * The families are IPv4, IPv6, packet and netlink. IPv4 has
- * two raw sockets, and the protocol tells them apart. IPPROTO_RAW is the
+ * The families are IPv4, IPv6, packet and netlink. IPv4's IPPROTO_RAW is the
  * query descriptor: a DHCP client opens it and does nothing with it but use
  * the interface ioctls (BusyBox's `udhcp_read_interface`), so here it is a
  * descriptor that takes ioctls and closes, and fails to send or receive,
- * since this stack has no raw IP path. IPPROTO_ICMP is the socket `ping` and
- * `traceroute` send and receive on. AF_INET6's IPPROTO_RAW is Linux's: it
+ * since this stack sends no IPv4 header a caller wrote. AF_INET6's
+ * IPPROTO_RAW is Linux's: it
  * sends datagrams the caller built whole, header included, and receives
  * nothing. A packet socket reads every frame of its
  * protocol the machine receives and sends frames the IP layer never saw,
- * which is why it and the raw sockets need privilege. Its protocol is in
- * network byte order, as Linux takes it: one `packet_type_ok` allows, or 0
+ * which is why it and the raw sockets need privilege. Its protocol is an
+ * EtherType in network byte order, as Linux takes it, ETH_P_ALL for all, or 0
  * for none yet, as `arping` opens one before its bind gives ARP.
  */
 static int32_t socket_kind(int domain, int *type, int protocol, int *echo)
 {
+    int inet = domain == AF_INET || domain == AF_INET6;
+
     *echo = 0;
-    if (domain != AF_INET && domain != AF_INET6 && domain != AF_PACKET && domain != AF_NETLINK) {
+    if (!inet && domain != AF_PACKET && domain != AF_NETLINK) {
         return -EAFNOSUPPORT;
     }
     if (*type == SOCK_DGRAM && ((domain == AF_INET && protocol == IPPROTO_ICMP) ||
@@ -678,49 +671,23 @@ static int32_t socket_kind(int domain, int *type, int protocol, int *echo)
         *echo = 1;
         return 0;
     }
-    if (domain == AF_INET6) {
-        if (*type == SOCK_RAW) {
-            if (protocol != IPPROTO_ICMPV6 && protocol != IPPROTO_RAW)
-                return -EPROTONOSUPPORT;
-            if (!current_proc || !proc_capable(current_proc, CAP_NET_RAW))
-                return -EPERM;
-        } else if (*type == SOCK_STREAM || *type == SOCK_DGRAM) {
-            if (!ip_protocol_ok(*type, protocol))
-                return -EPROTONOSUPPORT;
-        } else
-            return -ESOCKTNOSUPPORT;
-        return 0;
+    if (*type != SOCK_RAW && *type != SOCK_DGRAM && *type != SOCK_STREAM) {
+        return domain == AF_INET ? -EINVAL : -ESOCKTNOSUPPORT;
     }
-    if (domain == AF_NETLINK) {
-        if (*type != SOCK_RAW && *type != SOCK_DGRAM) {
+    if (inet && *type != SOCK_RAW) {
+        return ip_protocol_ok(*type, protocol) ? 0 : -EPROTONOSUPPORT;
+    }
+    if (inet && (protocol <= 0 || protocol > 255)) {
+        return protocol == 0 ? -EPROTONOSUPPORT : -EINVAL;
+    }
+    if (domain != AF_NETLINK && (!current_proc || !proc_capable(current_proc, CAP_NET_RAW))) {
+        return -EPERM;
+    }
+    if (!inet) {
+        if (*type == SOCK_STREAM) {
             return -ESOCKTNOSUPPORT;
         }
         *type = SOCK_DGRAM;
-        return 0;
-    }
-    if (domain == AF_INET && *type == SOCK_RAW) {
-        if (protocol != IPPROTO_RAW && protocol != IPPROTO_ICMP) {
-            return -EPROTONOSUPPORT;
-        }
-        if (!current_proc || !proc_capable(current_proc, CAP_NET_RAW)) {
-            return -EPERM;
-        }
-    } else if (*type != SOCK_DGRAM && *type != SOCK_STREAM) {
-        return -EINVAL;
-    } else if (domain == AF_INET && !ip_protocol_ok(*type, protocol)) {
-        return -EPROTONOSUPPORT;
-    }
-    if (domain == AF_PACKET) {
-        if (!current_proc || !proc_capable(current_proc, CAP_NET_RAW)) {
-            return -EPERM;
-        }
-        if (*type != SOCK_DGRAM) {
-            return -ESOCKTNOSUPPORT;
-        }
-        /* x86 holds the network-order protocol byte-swapped. */
-        if (!packet_type_ok((uint16_t)((uint16_t)protocol >> 8 | (uint16_t)protocol << 8))) {
-            return -EINVAL;
-        }
     }
     return 0;
 }
@@ -761,9 +728,11 @@ static int32_t do_socket(int domain, int type, int protocol)
             socket_unref(sock);
             return opened;
         }
-        sock->netlink_raw = made == SOCK_RAW;
     }
-    if (type == SOCK_RAW && (protocol == IPPROTO_ICMP || domain == AF_INET6)) {
+    if (domain == AF_NETLINK || domain == AF_PACKET) {
+        sock->made_raw = made == SOCK_RAW;
+    }
+    if (type == SOCK_RAW && (protocol != IPPROTO_RAW || domain == AF_INET6)) {
         int reg;
 
         sock->protocol = (uint16_t)protocol;
@@ -1006,9 +975,6 @@ static int32_t do_bind(int fd, uintptr_t sa_ptr, int addrlen)
                             ((uint32_t)sll[SOCKADDR_LL_IFINDEX + 2] << 16) |
                             ((uint32_t)sll[SOCKADDR_LL_IFINDEX + 3] << 24));
         proto = SC_BE16(sll + SOCKADDR_LL_PROTOCOL);
-        if (!packet_type_ok(proto)) {
-            return -EINVAL;
-        }
         r = packet_bind(entry->sock, (int)ifindex);
         if (r != 0) {
             return r;
@@ -1054,8 +1020,9 @@ static int32_t do_bind(int fd, uintptr_t sa_ptr, int addrlen)
  * `opt`, NULL for none: IP_PKTINFO's interface, which must exist, and its
  * source, which must be this machine's, IP_TTL, IP_TOS and SO_MARK, as
  * Linux's raw_sendmsg takes them. Returns 0 or the error of `ip_tx_opts`,
- * -ENODEV for an interface that does not exist, or -EINVAL for a source
- * that is not local. The caller holds `net_lock`.
+ * -ENODEV for an interface that does not exist, -EINVAL for a source
+ * that is not local, or -EACCES for a UDP message to a broadcast address
+ * without SO_BROADCAST. The caller holds `net_lock`.
  */
 static int raw4_tx(const struct socket *sock, uint32_t dst, uint8_t *msg, uint16_t len,
                    const struct net_txopt *opt)
@@ -1069,6 +1036,9 @@ static int raw4_tx(const struct socket *sock, uint32_t dst, uint8_t *msg, uint16
             return -ENODEV;
         }
         oif = opt->ifindex;
+    }
+    if (sock->protocol == IPPROTO_UDP && !sock->broadcast && netconf_is_broadcast(dst)) {
+        return -EACCES;
     }
     if (opt && opt->src.family == AF_INET && opt->src.v4 != 0) {
         if (!net_addr_local(opt->src)) {
@@ -1087,67 +1057,115 @@ static int raw4_tx(const struct socket *sock, uint32_t dst, uint8_t *msg, uint16
     return r;
 }
 
-/**
- * Send the ICMPv6 message of `len` bytes at `buf_ptr` from the raw socket
- * `sock` to the sockaddr_in6 at `sa_ptr`, in the scope of its scope id, or
- * with no address from a connected ICMP datagram socket to its peer.
- * The kernel sums the message, as Linux does for ICMPv6 whatever the
- * caller wrote, since the pseudo-header holds the source it chooses. The
- * socket's IPv6 options apply as they do to UDP (`udp_tx`): a group is sent
- * to with IPV6_MULTICAST_HOPS, 1 unless set, by IPV6_MULTICAST_IF when its
- * address has no scope, and any other address with IPV6_UNICAST_HOPS; the
- * class is IPV6_TCLASS; and sendmsg's control messages `opt`, NULL for
- * none, go before them. A message past the path MTU leaves in fragments.
- * A socket of IPPROTO_RAW sends instead the datagram at `buf_ptr` whole,
- * toward the address, as `ip6_tx_whole` says, whatever the options.
- *
- * An ICMP datagram socket sends only an echo request, with its own
- * identifier written in, and none once shutdown(2) shuts its sending half
- * (`raw_echo_send`).
- *
- * Returns `len`, the error of `sockaddr_in6_in`, or the error of `icmp6_send`
- * or `ip6_tx_whole` that `dgram_sent` reports, -EINVAL for a message too
- * short to hold its checksum, or from an ICMP datagram socket one that is no
- * echo request, -EPIPE from an ICMP datagram socket shut for sending, a
- * source in `opt` that is not this machine's or an interface that disagrees
- * with the address's scope, -EMSGSIZE past the largest payload, 65535
- * bytes, or past one 1500-byte datagram for IPPROTO_RAW, -ENOMEM when no
- * block holds a message past `raw_send_buf`, or -EFAULT. The copy runs with
- * interrupts on, and the send under the network lock, as an IPv4 raw send
- * does.
- */
-static int32_t raw6_sendto(struct socket *sock, uintptr_t buf_ptr, int len, uintptr_t sa_ptr,
-                           int addrlen, const struct net_txopt *opt)
+/* A raw send's message: the `count` buffers of the copied vector `iov`, each
+ * checked as it is copied, `len` bytes in all. */
+struct raw_msg {
+    const struct kernel_iovec *iov;
+    uint32_t count;
+    int len;
+};
+
+/** Copy the buffers of `m`, in order, to `buf`, which holds `m->len` bytes.
+ * Returns 0 or -EFAULT. */
+static int32_t raw_msg_copy(const struct raw_msg *m, uint8_t *buf)
 {
-    uint8_t dst[16], src[16];
-    uint8_t *buf = raw_send_buf;
-    uint32_t netflags;
-    int whole = sock->protocol == IPPROTO_RAW;
-    int scope, r, tclass;
+    uint32_t i;
+
+    for (i = 0; i < m->count; i++) {
+        uint32_t n = (uint32_t)m->iov[i].iov_len;
+
+        if (n != 0 && copy_from_user(buf, (const void __user *)m->iov[i].iov_base, n) != 0) {
+            return -EFAULT;
+        }
+        buf += n;
+    }
+    return 0;
+}
+
+/* Where an IPv6 raw message goes and how: its source, :: for the route's, its
+ * destination, the interface's index or 0, the hop limit and the IP6_TXF_*. */
+struct raw6_route {
+    uint8_t src[16];
+    uint8_t dst[16];
+    int scope;
+    uint8_t hlim;
+    int opts;
+};
+
+/**
+ * Send the `len` bytes at `msg` from the raw IPv6 socket `sock` by `to`, under
+ * the socket's protocol. ICMPv6's checksum is always written, and another
+ * protocol's at the offset IPV6_CHECKSUM gave, as Linux's
+ * rawv6_push_pending_frames writes it: over the source, so the source is
+ * chosen first. Returns as `ip6_tx_opts` does, or -EINVAL for a message that
+ * ends before its checksum. The caller holds `net_lock`.
+ */
+static int raw6_tx(const struct socket *sock, struct raw6_route *to, uint8_t *msg, uint16_t len)
+{
+    int off = sock->csum6;
+    uint16_t sum;
+
+    if (sock->protocol == IPPROTO_ICMPV6) {
+        return icmp6_send_opts(to->src, to->dst, to->scope, msg, len, to->hlim, to->opts);
+    }
+    if (off >= 0) {
+        if (off + 2 > (int)len) {
+            return -EINVAL;
+        }
+        if (ip6_is_unspecified(to->src)) {
+            uint8_t via[16];
+            struct netdev *out = ip6_route(to->dst, to->scope, via);
+            int r = out ? ip6_source(out, to->dst, to->src) : -ENETUNREACH;
+
+            if (r != 0) {
+                return r;
+            }
+        }
+        write16be(msg + off, 0);
+        sum = ip6_checksum(to->src, to->dst, (uint8_t)sock->protocol, msg, len);
+        if (sum == 0 && sock->protocol == IPPROTO_UDP) {
+            sum = 0xffff; /* 0 says there is none (RFC 8200, 8.1) */
+        }
+        write16be(msg + off, sum);
+    }
+    return ip6_tx_opts(to->src, to->dst, to->scope, (uint8_t)sock->protocol, msg, len, to->hlim,
+                       to->opts);
+}
+
+/**
+ * The route of a send of the raw IPv6 socket `sock` to the sockaddr_in6 of
+ * `addrlen` bytes at `sa_ptr`, or with none to its peer, with sendmsg's
+ * control messages `opt`, NULL for none, into `*to`, as `raw6_sendto` says.
+ * Returns 0, the error of `sockaddr_in6_in`, or -EINVAL.
+ */
+static int32_t raw6_route_of(const struct socket *sock, uintptr_t sa_ptr, int addrlen,
+                             const struct net_txopt *opt, struct raw6_route *to)
+{
+    int r;
 
     if (sa_ptr) {
-        r = sockaddr_in6_in(sa_ptr, addrlen, dst, &scope);
+        r = sockaddr_in6_in(sa_ptr, addrlen, to->dst, &to->scope);
         if (r != 0) {
             return r;
         }
     } else {
-        net_addr_to6(sock->remote_ip, dst);
-        scope = (int)sock->remote_ip.scope;
+        net_addr_to6(sock->remote_ip, to->dst);
+        to->scope = (int)sock->remote_ip.scope;
     }
-    if (!scope) {
-        scope = sock->bound_device; /* SO_BINDTODEVICE, for any destination */
+    if (!to->scope) {
+        to->scope = sock->bound_device; /* SO_BINDTODEVICE, for any destination */
     }
     if (opt && opt->ifindex) {
-        if (scope && scope != opt->ifindex) {
+        if (to->scope && to->scope != opt->ifindex) {
             return -EINVAL;
         }
-        scope = opt->ifindex;
-    } else if (!scope && ip6_is_multicast(dst)) {
-        scope = sock->mif6;
+        to->scope = opt->ifindex;
+    } else if (!to->scope && ip6_is_multicast(to->dst)) {
+        to->scope = sock->mif6;
     }
-    net_addr_to6(sock->local_ip, src);
+    net_addr_to6(sock->local_ip, to->src);
     if (sock->local_ip.family != AF_INET6) {
-        k_memset(src, 0, sizeof(src));
+        k_memset(to->src, 0, sizeof(to->src));
     }
     if (opt && opt->src.family == AF_INET6 && !net_addr_any(opt->src)) {
         net_addr_t from = opt->src;
@@ -1156,39 +1174,79 @@ static int32_t raw6_sendto(struct socket *sock, uintptr_t buf_ptr, int len, uint
         if (!net_addr_local(from)) {
             return -EINVAL;
         }
-        k_memcpy(src, opt->src.v6, sizeof(src));
+        k_memcpy(to->src, opt->src.v6, sizeof(to->src));
     }
-    tclass = opt && opt->tclass >= 0 ? opt->tclass : sock->tclass6;
-    if (len < 4) {
+    to->hlim = opt && opt->hlim >= 0 ? (uint8_t)opt->hlim : socket_hops6(sock, to->dst, to->scope);
+    to->opts = IP6_TXF_TCLASS(opt && opt->tclass >= 0 ? opt->tclass : sock->tclass6) |
+               (sock->mloop6 ? IP6_TXF_LOOP : 0);
+    return 0;
+}
+
+/**
+ * Send the message `m` from the raw IPv6 socket
+ * `sock` to the sockaddr_in6 at `sa_ptr`, in the scope of its scope id, or
+ * with no address from a connected socket to its peer.
+ * The kernel sums an ICMPv6 message, as Linux does whatever the
+ * caller wrote, since the pseudo-header holds the source it chooses, and
+ * another where IPV6_CHECKSUM asks (`raw6_tx`). The
+ * socket's IPv6 options apply as they do to UDP (`udp_tx`): a group is sent
+ * to with IPV6_MULTICAST_HOPS, 1 unless set, by IPV6_MULTICAST_IF when its
+ * address has no scope, and any other address with IPV6_UNICAST_HOPS; the
+ * class is IPV6_TCLASS; and sendmsg's control messages `opt`, NULL for
+ * none, go before them. A message past the path MTU leaves in fragments.
+ * A socket of IPPROTO_RAW sends instead the datagram `m` whole,
+ * toward the address, as `ip6_tx_whole` says, whatever the options.
+ *
+ * An ICMP datagram socket sends only an echo request, with its own
+ * identifier written in, and none once shutdown(2) shuts its sending half
+ * (`raw_echo_send`).
+ *
+ * Returns the bytes sent, the error of `sockaddr_in6_in`, or the error of
+ * `raw6_tx` or `ip6_tx_whole` that `dgram_sent` reports, -EINVAL for a message
+ * too short to hold its checksum, or from an ICMP datagram socket one that is
+ * no echo request, -EPIPE from an ICMP datagram socket shut for sending, a
+ * source in `opt` that is not this machine's or an interface that disagrees
+ * with the address's scope, -EMSGSIZE past the largest payload, 65535
+ * bytes, or past one 1500-byte datagram for IPPROTO_RAW, -ENOMEM when no
+ * block holds a message past `raw_send_buf`, or -EFAULT. The copy runs with
+ * interrupts on, and the send under the network lock, as an IPv4 raw send
+ * does.
+ */
+static int32_t raw6_sendto(struct socket *sock, const struct raw_msg *m, uintptr_t sa_ptr,
+                           int addrlen, const struct net_txopt *opt)
+{
+    struct raw6_route to;
+    uint8_t *buf = raw_send_buf;
+    uint32_t netflags, was_mark;
+    int whole = sock->protocol == IPPROTO_RAW;
+    int32_t r = raw6_route_of(sock, sa_ptr, addrlen, opt, &to);
+
+    if (r != 0) {
+        return r;
+    }
+    if (m->len < 4 && (whole || sock->protocol == IPPROTO_ICMPV6)) {
         return -EINVAL;
     }
-    if (len > (whole ? (int)IP6_MTU : (int)IP6_PAYLOAD_MAX)) {
+    if (m->len > (whole ? (int)IP6_MTU : (int)IP6_PAYLOAD_MAX)) {
         return -EMSGSIZE;
     }
-    if (len > (int)sizeof(raw_send_buf)) {
-        buf = kmalloc((size_t)len);
+    if (m->len > (int)sizeof(raw_send_buf)) {
+        buf = kmalloc((size_t)m->len);
         if (!buf) {
             return -ENOMEM;
         }
     }
-    if (copy_from_user(buf, (const void __user *)buf_ptr, (uint32_t)len) != 0) {
-        r = -EFAULT;
-    } else if ((r = raw_echo_send(sock, buf, len, ICMP6_ECHO_REQUEST)) >= 0) {
-        uint32_t was_mark;
-
+    r = raw_msg_copy(m, buf);
+    if (r == 0) {
+        r = raw_echo_send(sock, buf, m->len, ICMP6_ECHO_REQUEST);
+    }
+    if (r >= 0) {
         netflags = net_lock();
         was_mark = ip_mark;
         ip_mark = opt && opt->marked ? opt->mark : sock->mark;
         ip_group = sock->group;
-        if (whole) {
-            r = ip6_tx_whole(buf, (uint32_t)len, dst, scope);
-        } else {
-            uint8_t hlim =
-                opt && opt->hlim >= 0 ? (uint8_t)opt->hlim : socket_hops6(sock, dst, scope);
-
-            r = icmp6_send_opts(src, dst, scope, buf, (uint16_t)len, hlim,
-                                IP6_TXF_TCLASS(tclass) | (sock->mloop6 ? IP6_TXF_LOOP : 0));
-        }
+        r = whole ? ip6_tx_whole(buf, (uint32_t)m->len, to.dst, to.scope)
+                  : raw6_tx(sock, &to, buf, (uint16_t)m->len);
         ip_mark = was_mark;
         ip_group = NULL;
         net_unlock(netflags);
@@ -1196,7 +1254,111 @@ static int32_t raw6_sendto(struct socket *sock, uintptr_t buf_ptr, int len, uint
     if (buf != raw_send_buf) {
         kfree(buf);
     }
-    return dgram_sent(r, (int32_t)len);
+    return dgram_sent(r, (int32_t)m->len);
+}
+
+/**
+ * Send the message `m` from the raw or ICMP datagram socket `sock` to the
+ * sockaddr of `addrlen` bytes at `sa_ptr`, or with none to its peer, with
+ * sendmsg's control messages `opt`, NULL for none: an AF_INET6 one as
+ * `raw6_sendto` says, and an IPv4 one by `raw4_tx`. Returns the bytes sent or
+ * -errno, as `do_sendto_opt` says.
+ */
+static int32_t raw_sendto(struct socket *sock, const struct raw_msg *m, uintptr_t sa_ptr,
+                          int addrlen, const struct net_txopt *opt)
+{
+    uint8_t raw_sa[SOCKADDR_IN_LEN];
+    uint8_t *msg = raw_send_buf;
+    uint32_t raw_dst = sock->remote_ip.v4;
+    int32_t r;
+
+    if (!sa_ptr && !sock->connected) {
+        return -EDESTADDRREQ;
+    }
+    if (sa_ptr && addrlen < SOCKADDR_MIN) {
+        return -EINVAL;
+    }
+    if (sock->family == AF_INET6) {
+        return raw6_sendto(sock, m, sa_ptr, addrlen, opt);
+    }
+    if (sa_ptr) {
+        k_memset(raw_sa, 0, sizeof(raw_sa));
+        if (copy_from_user(raw_sa, (const void __user *)sa_ptr, SOCKADDR_MIN) != 0) {
+            return -EFAULT;
+        }
+        if ((uint16_t)((uint16_t)raw_sa[0] | ((uint16_t)raw_sa[1] << 8)) != AF_INET) {
+            return -EAFNOSUPPORT;
+        }
+        raw_dst = SC_BE32(raw_sa + 4);
+    }
+    if (m->len > IP_PAYLOAD_MAX) {
+        return -EMSGSIZE;
+    }
+    if (m->len > (int)sizeof(raw_send_buf)) {
+        msg = kmalloc((size_t)m->len);
+        if (!msg) {
+            return -ENOMEM;
+        }
+    }
+    r = raw_msg_copy(m, msg);
+    if (r == 0) {
+        r = raw_echo_send(sock, msg, m->len, ICMP_ECHO_REQUEST);
+    }
+    if (r >= 0) {
+        uint32_t netflags = net_lock();
+
+        if (r > 0) {
+            write16be(msg + 2, ip_checksum(msg, (uint16_t)m->len));
+        }
+        r = raw4_tx(sock, raw_dst, msg, (uint16_t)m->len, opt);
+        raw_count_sent(sock, r, msg, m->len);
+        net_unlock(netflags);
+    }
+    if (msg != raw_send_buf) {
+        kfree(msg);
+    }
+    return dgram_sent(r, (int32_t)m->len);
+}
+
+/**
+ * Send the `len` bytes at `data` from the packet socket `sock` by the
+ * sockaddr_ll of `addrlen` bytes at `sa_ptr`: a payload to its hardware
+ * address under its protocol, or the socket's when that is 0, by its
+ * interface, or the bound one when that is 0. A SOCK_RAW socket sends a whole
+ * frame, and may leave the address out (packet.h). Returns the bytes sent,
+ * -EINVAL for an address shorter than a sockaddr_ll or than the hardware
+ * address it claims, -EMSGSIZE, -EFAULT, or the error of `packet_send`.
+ */
+static int32_t packet_sendto(struct socket *sock, const uint8_t *data, uint32_t len,
+                             uintptr_t sa_ptr, int addrlen)
+{
+    uint8_t sll[SOCKADDR_LL_LEN];
+    struct packet_dest dst;
+    uint16_t proto;
+
+    if (len > ETH_MTU + (sock->made_raw ? ETH_HDR_SIZE : 0u)) {
+        return -EMSGSIZE;
+    }
+    k_memset(sll, 0, sizeof(sll));
+    if (sa_ptr || !sock->made_raw) {
+        if (addrlen < SOCKADDR_LL_LEN) {
+            return -EINVAL;
+        }
+        if (copy_from_user(sll, (const void __user *)sa_ptr, SOCKADDR_LL_LEN) != 0) {
+            return -EFAULT;
+        }
+        if (sll[SOCKADDR_LL_HALEN] > addrlen - SOCKADDR_LL_ADDR) {
+            return -EINVAL;
+        }
+    }
+    proto = SC_BE16(sll + SOCKADDR_LL_PROTOCOL);
+    if (proto == 0) {
+        proto = sock->protocol;
+    }
+    dst.addr = sll + SOCKADDR_LL_ADDR;
+    dst.len = sizeof(sll) - SOCKADDR_LL_ADDR;
+    return (int32_t)packet_send(sock, (int)SC_LE32(sll + SOCKADDR_LL_IFINDEX), dst, proto, data,
+                                (uint16_t)len);
 }
 
 /**
@@ -1399,7 +1561,7 @@ int32_t sock_stream_sent(int32_t rc, int post)
  * one UDP datagram, sent in fragments past one frame: a larger one is
  * -EMSGSIZE before its length is cut to the 16 bits `udp_sendto` passes on.
  *
- * A raw socket sends the ICMP message the caller built, checksum included:
+ * A raw socket sends the message the caller built, checksum included:
  * this layer supplies the IPv4 header and rewrites nothing, since a program
  * sending a wrong checksum on purpose is testing something. An ICMP
  * datagram socket sends only an echo request, whose identifier and checksum
@@ -1418,13 +1580,10 @@ int32_t sock_stream_sent(int32_t rc, int post)
  * network lock against a receive
  * interrupt that would build a datagram in the same transmit buffers, the
  * rule of net.h, which `udp_tx` keeps for the same reason. A packet socket
- * sends an IP packet the caller built to the hardware address in its
- * sockaddr_ll, and this layer adds the Ethernet header and nothing else; an
- * interface index there is the one the frame leaves by, and 0 leaves the
- * choice to the bind. The stream, packet and UDP paths read the payload where
- * it lies, in the range `user_buffer_ok` checked, as `__force` casts mark.
- * `opt` is the control messages of a sendmsg(2) with one buffer, NULL for
- * none, which a UDP or raw IPv6 send applies.
+ * sends as `packet_sendto` says. The stream, packet and UDP paths read the
+ * payload where it lies, in the range `user_buffer_ok` checked, as `__force`
+ * casts mark. `opt` is the control messages of a sendmsg(2) with one buffer,
+ * NULL for none, which a UDP or raw IPv6 send applies.
  */
 static int32_t do_sendto_opt(int fd, uintptr_t buf_ptr, int len, int flags, uintptr_t sa_ptr,
                              int addrlen, const struct net_txopt *opt)
@@ -1452,60 +1611,15 @@ static int32_t do_sendto_opt(int fd, uintptr_t buf_ptr, int len, int flags, uint
     }
 
     if (entry->sock->type == SOCK_RAW) {
-        uint8_t raw_sa[SOCKADDR_IN_LEN];
-        uint8_t *msg;
-        uint32_t raw_dst;
-        int r, echo;
+        struct kernel_iovec one;
+        struct raw_msg msg;
 
-        if (!sa_ptr && !entry->sock->connected) {
-            return -EDESTADDRREQ;
-        }
-        if (sa_ptr && addrlen < SOCKADDR_MIN) {
-            return -EINVAL;
-        }
-        if (entry->sock->family == AF_INET6) {
-            return raw6_sendto(entry->sock, buf_ptr, len, sa_ptr, addrlen, opt);
-        }
-        if (sa_ptr) {
-            k_memset(raw_sa, 0, sizeof(raw_sa));
-            if (copy_from_user(raw_sa, (const void __user *)sa_ptr, SOCKADDR_MIN) != 0) {
-                return -EFAULT;
-            }
-            if ((uint16_t)((uint16_t)raw_sa[0] | ((uint16_t)raw_sa[1] << 8)) != AF_INET) {
-                return -EAFNOSUPPORT;
-            }
-            raw_dst = SC_BE32(raw_sa + 4);
-        } else {
-            raw_dst = entry->sock->remote_ip.v4;
-        }
-        if (len > IP_PAYLOAD_MAX) {
-            return -EMSGSIZE;
-        }
-        msg = raw_send_buf;
-        if (len > (int)sizeof(raw_send_buf)) {
-            msg = kmalloc((size_t)len);
-            if (!msg) {
-                return -ENOMEM;
-            }
-        }
-        if (copy_from_user(msg, (const void __user *)buf_ptr, (uint32_t)len) != 0) {
-            r = -EFAULT;
-        } else if ((echo = raw_echo_send(entry->sock, msg, len, ICMP_ECHO_REQUEST)) < 0) {
-            r = echo;
-        } else {
-            uint32_t netflags = net_lock();
-
-            if (echo) {
-                write16be(msg + 2, ip_checksum(msg, (uint16_t)len));
-            }
-            r = raw4_tx(entry->sock, raw_dst, msg, (uint16_t)len, opt);
-            raw_count_sent(entry->sock, r, msg, len);
-            net_unlock(netflags);
-        }
-        if (msg != raw_send_buf) {
-            kfree(msg);
-        }
-        return dgram_sent(r, (int32_t)len);
+        one.iov_base = buf_ptr;
+        one.iov_len = (unsigned long)len;
+        msg.iov = &one;
+        msg.count = 1;
+        msg.len = len;
+        return raw_sendto(entry->sock, &msg, sa_ptr, addrlen, opt);
     }
 
     if (entry->sock->type == SOCK_STREAM) {
@@ -1518,33 +1632,8 @@ static int32_t do_sendto_opt(int fd, uintptr_t buf_ptr, int len, int flags, uint
     }
 
     if (entry->sock->family == AF_PACKET) {
-        uint8_t sll[SOCKADDR_LL_LEN];
-        struct packet_dest dst;
-        uint16_t proto;
-        int32_t ifindex;
-
-        if (len > ETH_MTU) {
-            return -EMSGSIZE;
-        }
-        if (addrlen < SOCKADDR_LL_LEN) {
-            return -EINVAL;
-        }
-        if (copy_from_user(sll, (const void __user *)sa_ptr, SOCKADDR_LL_LEN) != 0) {
-            return -EFAULT;
-        }
-        if (sll[SOCKADDR_LL_HALEN] > addrlen - SOCKADDR_LL_ADDR) {
-            return -EINVAL;
-        }
-        proto = SC_BE16(sll + SOCKADDR_LL_PROTOCOL);
-        if (proto == 0) {
-            proto = entry->sock->protocol;
-        }
-        ifindex = (int32_t)SC_LE32(sll + SOCKADDR_LL_IFINDEX);
-        dst.addr = sll + SOCKADDR_LL_ADDR;
-        dst.len = sizeof(sll) - SOCKADDR_LL_ADDR;
-        return (int32_t)packet_send(entry->sock, (int)ifindex, dst, proto,
-                                    (const uint8_t __force *)(const void __user *)buf_ptr,
-                                    (uint16_t)len);
+        return packet_sendto(entry->sock, (const uint8_t __force *)(const void __user *)buf_ptr,
+                             (uint32_t)len, sa_ptr, addrlen);
     }
 
     if (len > 0xFFFF) {
@@ -2698,6 +2787,7 @@ static int ipv6_option_known(int optname)
     case IPV6_RECVHOPLIMIT:
     case IPV6_RECVTCLASS:
     case IPV6_TCLASS:
+    case IPV6_CHECKSUM:
         return 1;
     default:
         return 0;
@@ -2725,9 +2815,12 @@ static uint8_t ipv6_rx_bit(int optname)
  * holds one. The hop limits and the class take -1 to 255, -1 for the
  * default (64 or the routers', 1, and 0); the loop 0 or 1; the multicast
  * interface an index the socket may name (`socket_iface6`), or 0, and when
- * the socket is bound to an interface, that one. Returns 0, -EINVAL for a
- * value shorter than an int or out of range, -ENODEV for an interface the
- * socket may not name, or the errors of `group6_change`.
+ * the socket is bound to an interface, that one. IPV6_CHECKSUM, on a raw
+ * socket, takes the even offset of the checksum in its messages, or -1 for
+ * none; an ICMPv6 one's is not the caller's to choose. Returns 0, -EINVAL for
+ * a value shorter than an int or out of range, -ENODEV for an interface the
+ * socket may not name, -ENOPROTOOPT for IPV6_CHECKSUM on another socket, or
+ * the errors of `group6_change`.
  */
 static int32_t ipv6_set(struct socket *sock, int optname, uintptr_t optval_ptr, int optlen, int val)
 {
@@ -2769,6 +2862,15 @@ static int32_t ipv6_set(struct socket *sock, int optname, uintptr_t optval_ptr, 
         }
         sock->mif6 = val;
         return 0;
+    case IPV6_CHECKSUM:
+        if (sock->type != SOCK_RAW) {
+            return -ENOPROTOOPT;
+        }
+        if (sock->protocol == IPPROTO_ICMPV6 || (val > 0 && (val & 1))) {
+            return -EINVAL;
+        }
+        sock->csum6 = val < 0 ? -1 : val;
+        return 0;
     default:
         if (val) {
             sock->rxopt |= ipv6_rx_bit(optname);
@@ -2782,7 +2884,7 @@ static int32_t ipv6_set(struct socket *sock, int optname, uintptr_t optval_ptr, 
 /** The value getsockopt reports for the option `optname` of SOL_IPV6,
  * which `ipv6_option_known` names, on the AF_INET6 socket `sock`, into
  * `*val`. Returns 0, or -ENOPROTOOPT for a join or a leave, which are set
- * and not read. */
+ * and not read, or for IPV6_CHECKSUM on a socket that is not raw. */
 static int32_t ipv6_get(const struct socket *sock, int optname, int *val)
 {
     switch (optname) {
@@ -2800,6 +2902,12 @@ static int32_t ipv6_get(const struct socket *sock, int optname, int *val)
         return 0;
     case IPV6_MULTICAST_IF:
         *val = sock->mif6;
+        return 0;
+    case IPV6_CHECKSUM:
+        if (sock->type != SOCK_RAW) {
+            return -ENOPROTOOPT;
+        }
+        *val = sock->protocol == IPPROTO_ICMPV6 ? 2 : sock->csum6;
         return 0;
     case IPV6_RECVPKTINFO:
     case IPV6_RECVHOPLIMIT:
@@ -3464,7 +3572,7 @@ static int32_t sock_int_get(struct socket *sock, int optname, int *v)
 
     switch (optname) {
     case SO_TYPE:
-        *v = raw_echo_id(sock) >= 0 ? SOCK_DGRAM : sock->netlink_raw ? SOCK_RAW : sock->type;
+        *v = raw_echo_id(sock) >= 0 ? SOCK_DGRAM : sock->made_raw ? SOCK_RAW : sock->type;
         break;
     case SO_ERROR:
         flags = net_lock();
@@ -5009,17 +5117,69 @@ static int32_t sendmsg_gather(const struct kernel_iovec *iov, uint32_t count, ui
 }
 
 /**
+ * Send the `count` buffers of the copied vector `iov` as one message from the
+ * socket of `entry`, which is no stream, to the address of `namelen` bytes at
+ * `name_ptr`, or with none to its peer, with sendmsg's control messages `opt`,
+ * NULL for none. Returns the bytes sent, -EMSGSIZE past the family's largest
+ * message, -ENOMEM, -EFAULT, or the error of the family's send.
+ */
+static int32_t send_gathered(fd_entry_t *entry, const struct kernel_iovec *iov, uint32_t count,
+                             uintptr_t name_ptr, int namelen, const struct net_txopt *opt)
+{
+    struct socket *sock = entry->sock;
+    uint8_t *gathered = NULL;
+    uint32_t i, total = 0;
+    int32_t rc;
+
+    if (sock->type == SOCK_RAW) {
+        struct raw_msg msg;
+
+        for (i = 0; i < count; i++) {
+            if (iov[i].iov_len > 0xFFFFu - total) {
+                return -EMSGSIZE;
+            }
+            total += (uint32_t)iov[i].iov_len;
+        }
+        msg.iov = iov;
+        msg.count = count;
+        msg.len = (int)total;
+        return raw_sendto(sock, &msg, name_ptr, namelen, opt);
+    }
+    rc = sendmsg_gather(iov, count, sock->family == AF_NETLINK ? NETLINK_SEND_MAX : 0xFFFFu,
+                        &gathered, &total);
+    if (rc == 0 && sock->family == AF_NETLINK) {
+        rc = netlink_send_held(sock, gathered, total, name_ptr, namelen);
+    } else if (rc == 0 && sock->family == AF_PACKET) {
+        rc = packet_sendto(sock, gathered, total, name_ptr, namelen);
+    } else if (rc == 0) {
+        rc = udp_sendto(entry, gathered, (int)total, name_ptr, namelen, opt);
+    }
+    kfree(gathered);
+    return rc;
+}
+
+int32_t socket_writev(fd_entry_t *entry, const struct kernel_iovec *iov, int count)
+{
+    if (sock_is_query(entry->sock)) {
+        return -EOPNOTSUPP;
+    }
+    if (cut_off(entry->sock)) {
+        return -ENETUNREACH;
+    }
+    return send_gathered(entry, iov, (uint32_t)count, 0, 0, 0);
+}
+
+/**
  * sendmsg(2) on an AF_INET, AF_INET6, packet or netlink socket: the
  * caller's buffers in order, as one send. A stream sends them one after
- * another and stops at the first that goes short; a UDP or netlink socket
- * gathers up to IOV_MAX_LOCAL, Linux's 1024, into one datagram, of at most
- * 65535 bytes or `NETLINK_SEND_MAX`; a raw or packet socket takes one
- * buffer. On a UDP or raw socket of either family the control messages
- * apply to this send alone (`get_tx_control`); on another socket they are
- * passed over. Returns the bytes sent, a stream's count before a failure,
- * or -errno: -EMSGSIZE for too many buffers or bytes, -EOPNOTSUPP for more
- * than one buffer on a raw or packet socket, -ENOMEM for a vector past
- * eight buffers or the gathered datagram, or an error of `get_tx_control`.
+ * another and stops at the first that goes short; another socket
+ * gathers up to IOV_MAX_LOCAL, Linux's 1024, into one message, of at most
+ * 65535 bytes or `NETLINK_SEND_MAX`. On a UDP or raw socket of either family
+ * the control messages apply to this send alone (`get_tx_control`); on another
+ * socket they are passed over. Returns the bytes sent, a stream's count before
+ * a failure, or -errno: -EMSGSIZE for too many buffers or bytes, -ENOMEM for a
+ * vector past eight buffers or the gathered message, an error of
+ * `get_tx_control`, or the send's.
  */
 static int32_t do_sendmsg(int fd, uintptr_t msg_ptr, int flags)
 {
@@ -5027,11 +5187,10 @@ static int32_t do_sendmsg(int fd, uintptr_t msg_ptr, int flags)
     struct net_txopt txopt;
     const struct net_txopt *opt = 0;
     struct kernel_iovec local[8], *iov = local;
-    uint8_t *gathered = NULL;
     fd_entry_t *entry;
     struct socket *sock;
     uintptr_t iov_user, name_ptr;
-    uint32_t iovlen, namelen, i, total = 0;
+    uint32_t iovlen, namelen, i;
     int32_t rc;
 
     if (msghdr_get(&hdr, msg_ptr) != 0) {
@@ -5071,24 +5230,14 @@ static int32_t do_sendmsg(int fd, uintptr_t msg_ptr, int flags)
             rc = -EFAULT;
         }
     }
-    if (rc == 0 &&
-        (iovlen == 1 || sock->type != SOCK_DGRAM ||
-         (sock->family != AF_INET && sock->family != AF_INET6 && sock->family != AF_NETLINK))) {
-        rc = iovlen > 1 ? -EOPNOTSUPP
-                        : do_sendto_opt(fd, iovlen ? iov[0].iov_base : 0u,
-                                        iovlen ? (int)USER_RW_LEN(iov[0].iov_len) : 0, flags,
-                                        name_ptr, (int)namelen, opt);
-        goto out;
-    }
-    rc = sendmsg_gather(iov, iovlen, sock->family == AF_NETLINK ? NETLINK_SEND_MAX : 0xFFFFu,
-                        &gathered, &total);
-    if (rc == 0 && sock->family == AF_NETLINK) {
-        rc = netlink_send_held(sock, gathered, total, name_ptr, (int)namelen);
+    if (rc == 0 && sock_is_query(sock)) {
+        rc = -EOPNOTSUPP;
+    } else if (rc == 0 && iovlen == 1) {
+        rc = do_sendto_opt(fd, iov[0].iov_base, (int)USER_RW_LEN(iov[0].iov_len), flags, name_ptr,
+                           (int)namelen, opt);
     } else if (rc == 0) {
-        rc = udp_sendto(entry, gathered, (int)total, name_ptr, (int)namelen, opt);
+        rc = send_gathered(entry, iov, iovlen, name_ptr, (int)namelen, opt);
     }
-out:
-    kfree(gathered);
     if (iov != local) {
         kfree(iov);
     }

@@ -6186,6 +6186,40 @@
       "native": {"plan": "none", "class": "network", "reason": "the probe turns IPv6 forwarding on in the machine's own namespace and makes TUNs and routes there, beside the interfaces a running machine's connection uses"}
     },
     {
+      "case_id": "guest.default.rawmusl",
+      "behavior": "The sockets below the transports carry what a DHCP client asks of them: raw sockets of UDP and of other protocols, IPV6_CHECKSUM, packet sockets with the link header for frames of every type, and a vector written to any of them as one message.",
+      "units": ["default", "musl/rawmusl"],
+      "domain": "guest",
+      "architectures": ["i686", "x86_64"],
+      "workload": {"arguments": [], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}, "qemu": {"kernel": "kernel", "initrd": "test-image", "disks": [], "cpu": "max", "processors": 1, "memory_bytes": 268435456, "firmware": "direct", "devices": ["virtio-net-pci"], "boot_options": []}},
+      "execution": {"program": "rawmusl", "stdin": null, "role": "ordinary", "privileges": "root for the raw and packet sockets and the TAP interface", "isolation": [], "children": "none", "cleanup": "the probe's sockets and its TAP close with it"},
+      "assertions": [
+        {"assertion_id": "kinds", "checks": "SOCK_RAW takes the protocols 1, 6, 17, 47, 253 and 255 of both families and refuses 0 with EPROTONOSUPPORT, and a packet socket reports the type it was made as.", "source": "program"},
+        {"assertion_id": "udp4", "checks": "A UDP header and payload given to sendmsg in two buffers on a raw IPPROTO_UDP socket reach a UDP socket on 127.0.0.1 as one datagram, which the raw socket reads back behind its IPv4 header.", "source": "program"},
+        {"assertion_id": "udp6", "checks": "The same on ::1 with IPV6_CHECKSUM 6, which the kernel fills in; the raw socket reads the message back without its IPv6 header.", "source": "program"},
+        {"assertion_id": "checksum6", "checks": "An odd IPV6_CHECKSUM and any on an ICMPv6 socket are EINVAL, one on a UDP socket ENOPROTOOPT, a message that ends before its checksum EINVAL, and one whose sum is wrong reaches a socket that checks none and not one that does.", "source": "program"},
+        {"assertion_id": "other", "checks": "A message of protocol 253 reaches a raw socket of it over IPv4 and over IPv6.", "source": "program"},
+        {"assertion_id": "frame-in", "checks": "A frame of EtherType 0x88b5 written into a TAP reaches an ETH_P_ALL socket of SOCK_RAW whole, with its type in sll_protocol, and one of SOCK_DGRAM bound to 0x88b5 without its header.", "source": "program"},
+        {"assertion_id": "filter", "checks": "A filter that loads the EtherType from byte 12 passes a frame of 0x88b5 to a SOCK_RAW socket and drops one of 0x88b6.", "source": "program"},
+        {"assertion_id": "frame-out", "checks": "writev of an Ethernet header and a payload on a bound SOCK_RAW socket leaves as one frame with the source address given; one of 13 bytes is EINVAL and one past the MTU EMSGSIZE.", "source": "program"},
+        {"assertion_id": "one-datagram", "checks": "writev of two buffers on a connected UDP socket sends one datagram, and writev on a raw socket, which has no peer, is EDESTADDRREQ.", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 120000000, "ceiling_us": 600000000}, "stages": {"boot": {"floor_us": 1000000, "initial_us": 60000000, "ceiling_us": 300000000}}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 402653184, "disk_bytes": 0, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "rawmusl", "node": "tests/musl/rawmusl", "per_architecture": true},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "etude-guest", "node": "tools/etude/guest/etude-guest", "per_architecture": true},
+        {"name": "test-image", "node": "images/test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "none", "class": "network", "reason": "the probe makes a TAP beside the interfaces a running machine's connection uses, and its raw sockets would read that machine's own UDP over the loopback"}
+    },
+    {
       "case_id": "guest.default.vethmusl",
       "behavior": "veth pairs join the first network namespace to a container's, as a host of containers makes them through NETLINK_ROUTE: their names, MTUs and station addresses, the carrier of both ends, datagrams between the namespaces, and the removal of a pair with either end or with the namespace of one.",
       "units": ["default", "musl/vethmusl"],

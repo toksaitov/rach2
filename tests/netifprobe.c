@@ -1564,9 +1564,9 @@ static void netif_main(void)
     report_held();
     args[0] = AF_INET;
     args[1] = SOCK_RAW;
-    args[2] = 6;
+    args[2] = 0;
     if (socketcall(SC_SOCKET, args) != -EPROTONOSUPPORT) {
-        fail("a raw socket for a protocol this stack does not carry was not refused");
+        fail("a raw socket of no protocol was not refused");
     }
     report_held();
     if (probe_native()) {

@@ -383,12 +383,13 @@ void tcp_rx(uint32_t src, uint32_t dst, const uint8_t *data, uint16_t len)
 }
 
 /** Count a datagram offered to the raw sockets. */
-void raw_rx(uint8_t proto, const uint8_t *data, uint16_t len)
+int raw_rx(uint8_t proto, const uint8_t *data, uint16_t len)
 {
     (void)proto;
     (void)data;
     (void)len;
     to_raw++;
+    return 0;
 }
 
 /* ARP as the send rows see it: every address resolves while `arp_known` is

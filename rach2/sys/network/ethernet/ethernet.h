@@ -6,11 +6,11 @@
 /*
  * ethernet: the link layer between the drivers and ARP, IPv4 and IPv6. A
  * received frame is offered to the packet sockets and given to ARP, IPv4 or
- * IPv6 by its EtherType; a frame sent gets its 14-byte header and goes to its
- * interface's driver.
+ * IPv6 by its EtherType; a frame sent gets its 14-byte header, but for one a
+ * packet socket made whole, and goes to its interface's driver.
  *
- * Every frame that arrives or leaves passes `ethernet_rx` or
- * `ethernet_tx`, so this layer keeps each interface's counters (`struct
+ * Every frame that arrives or leaves passes `ethernet_rx`, `ethernet_tx` or
+ * `ethernet_tx_frame`, so this layer keeps each interface's counters (`struct
  * netdev`), which /proc/net/dev reads. They are 32 bits and wrap, as
  * Linux's do on a 32-bit machine. A frame a driver refused to send is
  * counted by `ethernet_tx`, and a driver reports a frame it could not take
@@ -31,6 +31,11 @@
 #define ETH_TYPE_PAE  0x888e
 #define ETH_TYPE_IPV6 0x86DD
 
+/* The smallest EtherType: a smaller value in the header's field is the length
+ * of an IEEE 802.3 frame, whose type is then Linux's ETH_P_802_2. */
+#define ETH_TYPE_MIN   0x0600
+#define ETH_TYPE_802_2 0x0004
+
 /* The interface a frame arrived on, or whose counters are asked about. */
 struct netdev;
 
@@ -40,11 +45,10 @@ struct netdev;
  *
  * A frame shorter than the header is dropped, and so is every frame while an
  * administrator has `nd` down; each counts as a receive drop. The rest count as
- * received. An ARP, IPv4 or IPv6 frame is offered whole to the packet sockets
- * (`packet_rx`) and its payload given to `arp_rx`, `ip_rx` or `ip6_rx`; a frame
- * of another EtherType is counted and goes nowhere. On a bridge's port the
- * frame is offered to the packet sockets and given whole to the bridge
- * (`port_rx`, netdev.h) instead. Called with interrupts off,
+ * received, and each is offered whole to the packet sockets (`packet_rx`),
+ * whatever its EtherType. An ARP, IPv4 or IPv6 frame's payload is then given to
+ * `arp_rx`, `ip_rx` or `ip6_rx`; on a bridge's port the whole frame is given to
+ * the bridge (`port_rx`, netdev.h) instead. Called with interrupts off,
  * from a driver's interrupt handler or, for a card the tick pumps, from the
  * tick.
  */
@@ -81,7 +85,8 @@ int ethernet_tx(struct netdev *out, const uint8_t *dst_mac, uint16_t ethertype,
 /**
  * Hand the whole frame of `len` bytes at `frame`, header included, to
  * `out`'s driver as it stands, as a bridge forwards a frame it received or
- * sends its own on a port: `ethernet_tx`'s checks and counts on the frame's
+ * sends its own on a port, and as a packet socket made with SOCK_RAW sends the
+ * frame its program built: `ethernet_tx`'s checks and counts on the frame's
  * own EtherType, and its answers, `NETDEV_TX_DROPPED` also for a frame
  * shorter than the header. The frame is not copied, so it may be the
  * buffer `ethernet_tx` builds in. Interrupts off.

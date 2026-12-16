@@ -555,6 +555,16 @@ int32_t raw_seek_resolve(uint64_t cur, uint64_t size, long long delta, int whenc
 long sys_lseek(isr_params_t *params);
 
 /**
+ * Send the `count` buffers of the copied vector `iov` as one message from the
+ * socket of `entry`, which is no stream, to its peer or, for a packet socket
+ * of SOCK_RAW, by its bound interface: write(2) and writev(2) on one, as
+ * Linux's sock_write_iter sends a vector. Returns the bytes sent, -EDESTADDRREQ
+ * with no peer, -EINVAL on a packet socket of SOCK_DGRAM, or the error of
+ * sendmsg(2).
+ */
+int32_t socket_writev(fd_entry_t *entry, const struct kernel_iovec *iov, int count);
+
+/**
  * Whether `sock` is the query descriptor: the raw socket socket(2) makes of
  * AF_INET, SOCK_RAW and IPPROTO_RAW, which stores no protocol. A DHCP client
  * opens one only to ask the interface ioctls about the machine, and it sends

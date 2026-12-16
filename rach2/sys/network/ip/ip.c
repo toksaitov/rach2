@@ -208,6 +208,7 @@ static void ip_deliver_path(const uint8_t *data, uint16_t total_len, int to_broa
     uint32_t src_ip, dst_ip;
     uint8_t proto;
     uint32_t mark = ip_rx_mark;
+    int raw;
 
     if (!ip_hooks_rx(NET_HOOK_LOCAL_IN, &data, &total_len, &mark, ct)) {
         return;
@@ -217,7 +218,7 @@ static void ip_deliver_path(const uint8_t *data, uint16_t total_len, int to_broa
     dst_ip = read32be(data + 16);
     proto = data[9];
 
-    raw_rx(proto, data, total_len);
+    raw = raw_rx(proto, data, total_len);
 
     switch (proto) {
     case IP_PROTO_ICMP:
@@ -235,7 +236,11 @@ static void ip_deliver_path(const uint8_t *data, uint16_t total_len, int to_broa
         tcp_rx(src_ip, dst_ip, data + hdr_len, (uint16_t)(total_len - hdr_len));
         break;
     default:
-        net_mib.ip_in_unknown_protos++;
+        if (raw) {
+            net_mib.ip_in_delivers++;
+        } else {
+            net_mib.ip_in_unknown_protos++;
+        }
         break;
     }
 }

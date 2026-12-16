@@ -433,6 +433,15 @@ closed, and the machine reports each group with MLD.
 .Fn getsockopt
 of either fails with
 .Er ENOPROTOOPT .
+.It Dv IPV6_CHECKSUM
+On a raw socket, set or get the even offset of the checksum in its messages,
+or \-1, the default, for none.
+The kernel then writes the checksum of each message the socket sends and
+gives it no message whose checksum is wrong.
+On a socket of
+.Dv IPPROTO_ICMPV6 ,
+whose messages are always checked so, it reads as 2, and setting it is
+.Er EINVAL .
 .It Dv IPV6_RECVPKTINFO , IPV6_RECVHOPLIMIT , IPV6_RECVTCLASS
 Set or get whether a
 .Xr recvmsg 2
@@ -600,6 +609,8 @@ a hop limit or class is outside \-1 through 255, or a loop other than 0 or
 1;
 .Dv IPV6_MULTICAST_IF
 names an interface other than the one the socket is bound to;
+.Dv IPV6_CHECKSUM
+is odd, or is set on a raw ICMPv6 socket;
 .Dv IPV6_V6ONLY
 is changed after the socket is bound; a join or a leave names an address
 that is no group.

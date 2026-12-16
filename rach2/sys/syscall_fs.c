@@ -1620,15 +1620,17 @@ static int32_t write_allowed(const fd_entry_t *entry)
  * checked that the descriptor was opened for writing, as Linux does. A stream
  * socket's send copies from the user buffer itself and sleeps for room in
  * its ring unless the description is non-blocking, and its EPIPE posts
- * SIGPIPE when `sigpipe` is set (`sock_stream_sent`). A datagram socket sends
+ * SIGPIPE when `sigpipe` is set (`sock_stream_sent`). A UDP socket sends
  * to the peer it connected to, -EDESTADDRREQ without one, and a datagram
- * past 65535 bytes is -EMSGSIZE; a socket of another type is -EOPNOTSUPP.
+ * past 65535 bytes is -EMSGSIZE; a raw, packet or netlink socket sends as
+ * `socket_writev` says.
  * A file of a mount or of the KRFFS root is `file_write`'s. The framebuffer
  * has operations of its own (display/fbdev.c), and the console is
  * `console_write`'s.
  */
 static int32_t write_entry(fd_entry_t *entry, const char __user *buf, size_t requested, int sigpipe)
 {
+    struct kernel_iovec one;
     uint32_t count;
     int32_t rc;
 
@@ -1666,7 +1668,8 @@ static int32_t write_entry(fd_entry_t *entry, const char __user *buf, size_t req
                                 entry->ofd && (entry->ofd->status_flags & OFD_NONBLOCK)),
                 sigpipe);
         }
-        if (entry->sock->type == SOCK_DGRAM) {
+        if (entry->sock->type == SOCK_DGRAM &&
+            (entry->sock->family == AF_INET || entry->sock->family == AF_INET6)) {
             if (!entry->sock->connected) {
                 return -EDESTADDRREQ;
             }
@@ -1679,7 +1682,9 @@ static int32_t write_entry(fd_entry_t *entry, const char __user *buf, size_t req
             return dgram_send(entry->sock, entry->sock->remote_ip, entry->sock->remote_port,
                               (const uint8_t __force *)buf, (uint16_t)count);
         }
-        return -EOPNOTSUPP;
+        one.iov_base = (__force uintptr_t)buf;
+        one.iov_len = count;
+        return socket_writev(entry, &one, 1);
     }
 
     if (entry->type == FD_TYPE_CONSOLE) {
@@ -2069,7 +2074,8 @@ static uint32_t iov_prefix(struct kernel_iovec *iov, int count, int into);
  * (`console_writev`) or a pty slave (`pty_slave_writev`), under its write
  * lock, to a pty master, under the pair's lock (`pty_master_writev`), or
  * to a pipe end as one write
- * (`pipe_writev`), a Unix socket as one send (`unix_writev`), a tap as
+ * (`pipe_writev`), a Unix socket as one send (`unix_writev`), another
+ * socket that is no stream as one message (`socket_writev`), a tap as
  * one frame (`tap_writev`), /dev/kmsg as one record (`kmsg_writev`), or
  * /dev/fuse as one reply (`fuse_device_writev`).
  * `entry` is held and open for writing, and `count` is in
@@ -2091,7 +2097,9 @@ static long writev_whole(fd_entry_t *entry, uintptr_t addr, int count)
     } else if (rc > 0 && fuse_device_is(entry)) {
         rc = fuse_device_writev(entry, iov, count, (uint32_t)rc);
     } else if (rc > 0) {
-        if (entry->type == FD_TYPE_CONSOLE) {
+        if (entry->type == FD_TYPE_SOCKET) {
+            rc = socket_writev(entry, iov, count);
+        } else if (entry->type == FD_TYPE_CONSOLE) {
             rc = console_writev(entry, iov, count);
         } else if (pty_slave_tty(entry)) {
             rc = pty_slave_writev(entry, iov, count);
@@ -2119,9 +2127,9 @@ static long writev_whole(fd_entry_t *entry, uintptr_t addr, int count)
  * end (`iov_file_write`). A terminal, the console or a pty slave, and a
  * pty master import the vector once and hold their write lock across it,
  * as Linux's tty_write holds atomic_write_lock over its iterator, and a
- * pipe end takes it as one write, as Linux's
- * `pipe_write` takes it; /dev/kmsg makes one record of it; a Unix socket
- * sends the vector as one send, as Linux's sock_write_iter does, and
+ * pipe end takes it as one write, as Linux's `pipe_write` takes it;
+ * /dev/kmsg makes one record of it; a Unix socket, and any other that is no
+ * stream, sends the vector as one send, as Linux's sock_write_iter does, and
  * /dev/fuse takes it as one reply, as Linux's fuse_dev_write does
  * (`writev_whole`). Otherwise elements are written in order
  * (`writev_elements`). The vector is checked whole first
@@ -2153,7 +2161,9 @@ static long writev(int fd, uintptr_t iov_user, int iovcnt)
     entry = fd_get(current_proc->fds, fd);
     if (entry && (entry->type == FD_TYPE_PTM || entry->type == FD_TYPE_UNIX || pipe_is(entry) ||
                   tap_is(entry) || fuse_device_is(entry) || entry->type == FD_TYPE_CONSOLE ||
-                  pty_slave_tty(entry) || kmsg_is(entry))) {
+                  pty_slave_tty(entry) || kmsg_is(entry) ||
+                  (entry->type == FD_TYPE_SOCKET && entry->sock && !entry->ops &&
+                   entry->sock->type != SOCK_STREAM))) {
         return writev_whole(entry, iov_user, iovcnt);
     }
     if (iov_mount_file(entry)) {

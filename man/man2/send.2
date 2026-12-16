@@ -48,9 +48,7 @@ subcall 16 or the direct call, number 370, sends the buffers of
 in order, to
 .Fa msg_name
 when it is set: a stream sends them one after another and stops at the
-first that goes short; a UDP or netlink socket gathers them into one
-datagram; a raw or packet socket takes one buffer, and more fail with
-.Er EOPNOTSUPP .
+first that goes short; any other socket gathers them into one datagram.
 A message of more than 1024 buffers fails with
 .Er EMSGSIZE ,
 as on Linux.
@@ -279,15 +277,15 @@ When the slots are full, the datagram that has waited longest is
 discarded.
 .Ss Raw and packet sockets
 Flags do not affect raw or packet sends.
-A raw ICMP send requires an explicit IPv4 destination.
-The caller supplies the ICMP message, including its checksum; the
+A raw IPv4 send requires an explicit destination.
+The caller supplies the message, including its checksum; the
 kernel adds the IPv4 header and uses the socket's
 .Dv IP_TTL ,
 .Dv IP_TOS
 and
 .Dv SO_MARK ,
 or those the control messages give.
-The ICMP message may contain at most 65515 bytes, leaving room for the
+The message may contain at most 65515 bytes, leaving room for the
 20-byte IPv4 header; one past the route's MTU leaves in fragments under the
 socket's
 .Dv IP_MTU_DISCOVER ,
@@ -297,18 +295,21 @@ Larger messages return
 before routing or queueing, including on loopback.
 An ioctl-only raw socket cannot send.
 .Pp
-A raw ICMPv6 send takes a
+A raw IPv6 send takes a
 .Vt sockaddr_in6
 of at least 24 bytes, whose scope id names the interface a link-local
 address or a group of link scope is reached by; with one card, 0 names
 it.
-The kernel computes the message's checksum over the IPv6 pseudo-header,
-whatever the caller wrote, as Linux does, and sends it with the hop
+The kernel computes an ICMPv6 message's checksum over the IPv6
+pseudo-header, whatever the caller wrote, as Linux does, and another
+message's where the socket's
+.Dv IPV6_CHECKSUM
+says, and sends it with the hop
 limit 1 to a group, or the socket's
 .Dv IP_TTL
 to another address.
-The message may contain at most 65535 bytes, and no fewer than the four
-of its header; one past the path MTU, the link's 1500 bytes or the less
+The message may contain at most 65535 bytes, and an ICMPv6 one no fewer than
+the four of its header; one past the path MTU, the link's 1500 bytes or the less
 a router advertises, or less after a Packet Too Big, or 65536 bytes for
 ::1 and this machine's own addresses, leaves in fragments.
 A socket of
@@ -327,17 +328,23 @@ second apart go unanswered, the socket receives an ICMPv6 address
 unreachable, type 1 and code 3, from this machine.
 .Pp
 An
-.Dv AF_PACKET
-datagram send requires a 20-byte
+.Dv AF_PACKET , SOCK_DGRAM
+send requires a 20-byte
 .Vt sockaddr_ll
 with a six-byte destination hardware address.
-The protocol must be IPv4 or ARP; a zero protocol uses the socket's
-protocol.
+A zero protocol uses the socket's protocol.
 A nonzero interface index selects a registered interface.
 Index zero uses the socket's bound interface, or the first interface
 when none is bound.
-The payload must contain 1 through 1500 bytes.
+The payload must contain at least one byte and at most the interface's MTU.
 The kernel adds the Ethernet header.
+.Pp
+An
+.Dv AF_PACKET , SOCK_RAW
+send gives a whole frame, its 14-byte Ethernet header included, which leaves
+as it is, whatever source address the header names.
+The address may be left out, and only its interface index is used.
+On a TUN the send gives the datagram alone.
 .Pp
 x86-64 has no
 .Nm send
@@ -384,15 +391,15 @@ It also checks an empty datagram.
 .Sh ERRORS
 .Bl -tag -width "[EDESTADDRREQ]"
 .It Bq Er EACCES
-A UDP broadcast was attempted without
+A UDP broadcast, from a UDP or a raw socket, was attempted without
 .Dv SO_BROADCAST .
 .It Bq Er EAFNOSUPPORT
-A raw ICMP destination has an address family other than
+A raw IPv4 destination has an address family other than
 .Dv AF_INET ,
-or a raw ICMPv6 one other than
+or a raw IPv6 one other than
 .Dv AF_INET6 .
 .It Bq Er EADDRNOTAVAIL
-The interface a raw ICMPv6 datagram leaves by has no IPv6 address to
+The interface a raw IPv6 datagram leaves by has no IPv6 address to
 send from.
 .It Bq Er EAGAIN
 A nonblocking stream send found no buffer space or a handshake still under
@@ -410,8 +417,7 @@ unreachable.
 .It Bq Er ECONNRESET
 A pending TCP error reports that the connection was reset.
 .It Bq Er EDESTADDRREQ
-An unconnected UDP socket was given no destination, or a raw ICMP
-socket was given no destination or fewer than eight address bytes.
+An unconnected UDP socket or a raw socket was given no destination.
 .It Bq Er EFAULT
 The payload or required address cannot be read, the length exceeds
 the signed 32-bit range, or the
@@ -420,10 +426,13 @@ argument array cannot be read.
 .It Bq Er EINTR
 A signal interrupted a stream send waiting for buffer space.
 .It Bq Er EINVAL
-A supplied UDP address is shorter than eight bytes, a packet address
-is shorter than 20 bytes, its hardware-address length is not six, or
-its effective protocol is none of IPv4, ARP and IPv6; a raw ICMPv6
-address is shorter than 24 bytes, or its message shorter than four; a
+A supplied UDP or raw address is shorter than eight bytes, a packet address
+is shorter than 20 bytes or than the hardware address it claims, or
+its effective protocol is zero; a packet frame is shorter than its header; a
+raw IPv6 address is shorter than 24 bytes, an ICMPv6 message shorter than
+four, or a message ends before its
+.Dv IPV6_CHECKSUM ;
+a
 link-local IPv6 destination names no interface on a machine with more
 than one card; a UDP socket bound to an address in 127/8 sends to an
 address that is not the machine's; a control message's length is
@@ -440,17 +449,17 @@ or an interface that disagrees with the destination's scope id; or a UDP
 socket's control message is of level
 .Dv SOL_UDP .
 .It Bq Er EMSGSIZE
-A message has more than 1024 buffers, a UDP payload exceeds 65507 bytes over IPv4 or 65527 over IPv6, a raw ICMP
-message exceeds 65515 bytes, an IPv4 datagram past its route's MTU is sent
+A message has more than 1024 buffers, a UDP payload exceeds 65507 bytes over IPv4 or 65527 over IPv6,
+a raw IPv4 message exceeds 65515 bytes, an IPv4 datagram past its route's MTU is sent
 under
 .Dv IP_PMTUDISC_DO
 or
 .Dv IP_PMTUDISC_PROBE ,
-a raw ICMPv6 message exceeds 65535 bytes, an IPv6 datagram sent whole
+a raw IPv6 message exceeds 65535 bytes, an IPv6 datagram sent whole
 exceeds 1500 bytes or its path MTU, or a packet payload is empty or
 exceeds the interface's MTU, 1500 bytes.
 .It Bq Er ENETDOWN
-A packet send has no interface through which to transmit.
+A packet send has no interface through which to transmit, or one that is down.
 .It Bq Er ENETUNREACH
 No route exists for an IPv4 or IPv6 datagram, or a pending TCP error
 reports that the connection timed out while its local address was gone.
@@ -475,8 +484,8 @@ The kernel has no memory for the vector or the gathered datagram.
 .Fa fd
 does not refer to a socket.
 .It Bq Er EOPNOTSUPP
-The socket is ioctl-only, a raw ICMP send requested a broadcast
-destination, or a raw or packet socket was given more than one buffer.
+The socket is ioctl-only, or a raw send of a protocol other than UDP
+requested a broadcast destination.
 .It Bq Er EPERM
 A
 .Dv SO_MARK
