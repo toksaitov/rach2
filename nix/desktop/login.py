@@ -11,9 +11,10 @@ greeter account and root may ask. Root, a system account, an account with a
 locked or empty password and a wrong password are refused alike. On `ok` it
 unlocks the account's login keyring with the password, creating the keyring
 at the first login, and starts desktop-session@NAME.service, which stops the
-greeter. A request answered, a refusal or a wrong password among them, ends
-with status 0, so that systemd counts no failed unit for it; a session that
-systemd would not start, or an error, ends with another.
+greeter; a session of the account that already runs, behind the window, is
+brought to the front. A request answered, a refusal or a wrong password among
+them, ends with status 0, so that systemd counts no failed unit for it; a
+session that systemd would not start, or an error, ends with another.
 """
 
 import os
@@ -128,6 +129,19 @@ def unlock_keyring(name, password):
         select.select([daemon], [], [])
 
 
+def running_session(name):
+    """Return logind's id of the desktop session that `name` has, or None."""
+    def ask(*args):
+        return subprocess.run(["loginctl", *args, "--value"], stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, text=True, check=False).stdout.split()
+
+    for session in ask("show-user", name, "-p", "Sessions"):
+        if ask("show-session", session, "-p", "Service") == ["desktop-session"] and \
+                ask("show-session", session, "-p", "State") != ["closing"]:
+            return session
+    return None
+
+
 def main():
     """Answer one request of the window and return the exit status.
 
@@ -163,8 +177,13 @@ def main():
     f.write("ok\n")
     f.flush()
     unlock_keyring(name, password)
-    return subprocess.run(["systemctl", "start", "--no-block",
-                           "desktop-session@%s.service" % name], check=False).returncode
+    session = running_session(name)
+    status = subprocess.run(["systemctl", "start", "--no-block",
+                             "desktop-session@%s.service" % name], check=False).returncode
+    # Of a session that runs, the start has only stopped the window.
+    if session and status == 0:
+        return subprocess.run(["loginctl", "activate", session], check=False).returncode
+    return status
 
 
 if __name__ == "__main__":
