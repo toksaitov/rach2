@@ -162,6 +162,9 @@ musl/vpnmusl
 # Interfaces, addresses, routes and rules of a network namespace's own, a
 # TUN made in one, and interfaces moved between them.
 musl/netnsmusl
+# Datagrams of both families forwarded between two TUNs, the forwarding
+# sysctls of a namespace, and the ICMP errors of a datagram that cannot go on.
+musl/fwdmusl
 # /dev/vhost-net driven as QEMU's vhost=on drives it, on a tap of its own.
 musl/vhostmusl
 # AF_UNIX: pairs, descriptors and credentials in messages, and names in the
