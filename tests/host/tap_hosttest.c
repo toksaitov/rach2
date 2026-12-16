@@ -75,6 +75,7 @@ static struct {
     uint16_t rx_type;     /* the last one's EtherType */
     uint8_t rx_first;     /* and its first byte after the header */
     uint8_t got[4][1514]; /* the last frames received, frame n in got[n % 4] */
+    int got_len[4];       /* the bytes of each kept in got, at most 1514 */
     int wakes, carrier, set_ups, last_up, locks;
 } k;
 
@@ -151,7 +152,8 @@ void ethernet_rx(struct netdev *nd, const uint8_t *data, uint16_t len)
     k.rx_len = len;
     k.rx_type = (uint16_t)(data[12] << 8 | data[13]);
     k.rx_first = len > ETH_HDR_SIZE ? data[ETH_HDR_SIZE] : 0;
-    k_memcpy(k.got[(k.rx - 1) % 4], data, len < 1514 ? len : 1514);
+    k.got_len[(k.rx - 1) % 4] = len < 1514 ? len : 1514;
+    k_memcpy(k.got[(k.rx - 1) % 4], data, (size_t)k.got_len[(k.rx - 1) % 4]);
 }
 
 /** Open a bracket of the stack's lock, counted. */
@@ -883,13 +885,34 @@ static uint32_t ones(const uint8_t *p, uint32_t n, uint32_t sum)
     return sum;
 }
 
-/** Whether the TCP segment over IPv4 at `f`, an Ethernet frame, has a
- * header checksum and a TCP checksum that add up. */
-static int sums_good(const uint8_t *f)
+/** Frame `n`, counted from 0 as k.rx counts them, when what k.got kept of it
+ * holds an IPv4 header of 20 bytes and the whole of the packet its total
+ * length gives, with a TCP header; NULL otherwise. */
+static const uint8_t *tcp_frame(int n)
 {
-    const uint8_t *ip = f + ETH_HDR_SIZE;
-    uint32_t total = (uint32_t)(ip[2] << 8 | ip[3]), tcp = total - 20u;
+    const uint8_t *f = k.got[n % 4], *ip = f + ETH_HDR_SIZE;
+    uint32_t total;
 
+    if (k.got_len[n % 4] < ETH_HDR_SIZE + 40 || ip[0] != 0x45) {
+        return NULL;
+    }
+    total = (uint32_t)(ip[2] << 8 | ip[3]);
+    return total >= 40u && ETH_HDR_SIZE + total <= (uint32_t)k.got_len[n % 4] ? f : NULL;
+}
+
+/** Whether the TCP segment over IPv4 in frame `n` has a header checksum and
+ * a TCP checksum that add up: 1 or 0, and -1 when `tcp_frame` does not give
+ * the frame, whose sums are not read. */
+static int sums_good(int n)
+{
+    const uint8_t *f = tcp_frame(n), *ip;
+    uint32_t tcp;
+
+    if (f == NULL) {
+        return -1;
+    }
+    ip = f + ETH_HDR_SIZE;
+    tcp = (uint32_t)(ip[2] << 8 | ip[3]) - 20u;
     return ones(ip, 20, 0) == 0xFFFFu && ones(ip + 20, tcp, ones(ip + 12, 8, 6u + tcp)) == 0xFFFFu;
 }
 
@@ -978,13 +1001,16 @@ static int segments_good(int rx)
     for (i = 0; i < 3; i++) {
         uint32_t want = i < 2 ? 1000u : 500u, seq;
 
-        f = k.got[(rx + i) % 4] + ETH_HDR_SIZE;
+        if ((f = tcp_frame(rx + i)) == NULL) {
+            return 0;
+        }
+        f += ETH_HDR_SIZE;
         seq = (uint32_t)f[24] << 24 | (uint32_t)f[25] << 16 | (uint32_t)f[26] << 8 | f[27];
         ok &= (uint32_t)(f[2] << 8 | f[3]) == 40u + want;
         ok &= f[4] == 0x12 && f[5] == 0x34 + i;
         ok &= seq == 0xFFFFFC00u + (uint32_t)i * 1000u;
         ok &= (f[33] & 0x08) == (i == 2 ? 0x08 : 0) && (f[33] & 0x80) == (i == 0 ? 0x80 : 0);
-        ok &= f[40] == (uint8_t)(i * 1000 * 7) && sums_good(f - ETH_HDR_SIZE);
+        ok &= f[40] == (uint8_t)(i * 1000 * 7) && sums_good(rx + i) == 1;
     }
     return ok;
 }
@@ -1001,12 +1027,12 @@ static void check_vnet_writes(struct tap *t)
     k_memset(h, 0, sizeof(h));
     rx = k.rx;
     CHECK(gso_write(h, 100) == 150 && k.rx == rx + 1 && k.rx_len == 14 + 140 &&
-              k.rx_type == ETH_TYPE_IP && !sums_good(k.got[rx % 4]),
+              k.rx_type == ETH_TYPE_IP && sums_good(rx) == 0,
           "a header of zeros gives the packet as it is");
     h[0] = VNET_F_NEEDS_CSUM;
     h[6] = 20;
     h[8] = 16;
-    CHECK(gso_write(h, 101) == 151 && k.rx == rx + 2 && sums_good(k.got[(rx + 1) % 4]),
+    CHECK(gso_write(h, 101) == 151 && k.rx == rx + 2 && sums_good(rx + 1) == 1,
           "NEEDS_CSUM has the TCP checksum filled in");
     h[1] = VNET_GSO_TCPV4;
     h[4] = 0xE8; /* a GSO size of 1000 */
@@ -1015,7 +1041,7 @@ static void check_vnet_writes(struct tap *t)
     CHECK(gso_write(h, 2500) == 2550 && k.rx == rx + 3 && segments_good(rx),
           "a GSO write of 2500 bytes is 3 segments, each whole");
     rx = k.rx;
-    CHECK(gso_write(h, 1000) == 1050 && k.rx == rx + 1 && sums_good(k.got[rx % 4]),
+    CHECK(gso_write(h, 1000) == 1050 && k.rx == rx + 1 && sums_good(rx) == 1,
           "and a packet no longer than its GSO size is one, its checksum filled in");
     errors = t->nd.rx_errors;
     h[1] = 3; /* VIRTIO_NET_HDR_GSO_UDP */
