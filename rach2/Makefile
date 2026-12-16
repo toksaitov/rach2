@@ -210,18 +210,21 @@ $(C_OBJECTS) : $(BUILD)/%.o : %.c
 	$(CC) $(CFLAGS) $(if $(filter $(PANIC_OBJECT),$@),-DRACH2_HEAD_H='"$(abspath $(HEAD_H))"') -o $@ -c $<
 
 # The commit the kernel is built from, which the panic's report names
-# (sys/panic.c): the head's first twelve digits, and a `+` after them when
-# the kernel's sources or the shared makefiles differ from it. The file is
-# written only when that changes, so that a new commit compiles panic.c
-# alone again and links the kernel again; the flag that names the file is
-# panic.c's alone, so that the configuration's fingerprint stays as it is.
-# It waits for the fingerprint, whose purge of the tree would remove it.
+# (sys/panic.c): the first twelve digits of the last one that changed the
+# kernel's sources, the shared makefiles or ACPICA, so that a commit of
+# anything else gives the same kernel, and a `+` after them when the sources
+# or the makefiles differ from the head's. The file is written only when that
+# changes, so that such a commit compiles panic.c alone again and links the
+# kernel again; the flag that names the file is panic.c's alone, so that the
+# configuration's fingerprint stays as it is. It waits for the fingerprint,
+# whose purge of the tree would remove it.
 HEAD_H = $(BUILD)/head.h
 PANIC_OBJECT = $(BUILD)/sys/panic.o
 $(PANIC_OBJECT) : $(HEAD_H)
 $(HEAD_H) : $(CONFIG) FORCE
 	@mkdir -p $(dir $@); \
-	head=$$(git rev-parse --short=12 HEAD 2>/dev/null) || head=unknown; \
+	head=$$(git log -1 --abbrev=12 --format=%h HEAD -- . ../mk ../vendor/acpica 2>/dev/null); \
+	head=$${head:-unknown}; \
 	if [ "$$head" != unknown ] && ! git diff --quiet HEAD -- . ../mk 2>/dev/null; then \
 	    head="$$head+"; \
 	fi; \
