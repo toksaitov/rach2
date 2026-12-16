@@ -687,7 +687,7 @@ int ptrace_tracer_privileged(const process_t *t)
  * execve either, which sets the ids of its new image according to the tracer
  * the thread has (`exec_ids` in syscall_proc.c); Linux makes the attach wait
  * for the exec instead. No caller may attach to a thread of its own process, a
- * thread with no address space, init, or a thread already traced. ATTACH sends
+ * thread with no address space, or a thread already traced. ATTACH sends
  * the thread SIGSTOP; SEIZE takes the options in `opts` and stops nothing. 0,
  * -EPERM, or -EINVAL for an option SEIZE does not have.
  */
@@ -696,7 +696,7 @@ static int ptrace_attach(process_t *t, int seize, unsigned long opts)
     struct k_siginfo info;
     uint32_t flags;
 
-    if (t->tg == current_proc->tg || t->mm == NULL || t->tgid == 1 || (t->ptrace & PT_TRACED)) {
+    if (t->tg == current_proc->tg || t->mm == NULL || (t->ptrace & PT_TRACED)) {
         return -EPERM;
     }
     if (!group_privileged(current_proc->tg) && t->exec_ws != NULL) {
