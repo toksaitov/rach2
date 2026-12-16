@@ -282,17 +282,18 @@ static void writer(int who)
 /**
  * Check `both` and `log` as the guest's writers and the host's left them:
  * each guest record whole at its place; each of the host's records, after
- * the guest's, whole and named for its place; every line of `log` whole,
- * each writer's in order, the guest's all there, and the host's as many as
- * the host wrote, which it gave as `lines`.
+ * the guest's, whole, at its place and of the host's last round, which the
+ * count of its lines, `lines`, gives, since it writes whole rounds; every
+ * line of `log` whole, each writer's in order, the guest's all there, and
+ * the host's as many as the host wrote.
  */
 static void check_together(long lines)
 {
     static char both[(WRITERS + 1) * RECORDS * RECORD];
     static char text[LOG_BYTES];
-    char rec[RECORD], name[8];
+    char rec[RECORD], name[24];
     int next[WRITERS] = {0};
-    long host_next = 0, round = 0;
+    long host_next = 0;
     size_t n = slurp(PLACE "/both", both, sizeof(both)), at;
     int i, w;
 
@@ -305,13 +306,13 @@ static void check_together(long lines)
                     "a guest record of both");
         }
     }
+    errno = 0;
+    require(lines > 0 && lines % RECORDS == 0, "the host's lines are whole rounds");
+    snprintf(name, sizeof(name), "h%ld", lines / RECORDS - 1);
     for (i = 0; i < RECORDS; i++) {
-        char *r = both + (size_t)(WRITERS * RECORDS + i) * RECORD;
-        int place = -1;
-
-        require(sscanf(r, "h%ld %d\n", &round, &place) == 2 && place == i &&
-                    r[RECORD - 1u] == '\n' && r[RECORD - 2u] == '.',
-                "a host record of both");
+        record(rec, name, i);
+        require(memcmp(both + (size_t)(WRITERS * RECORDS + i) * RECORD, rec, RECORD) == 0,
+                "a host record of both, of the host's last round");
     }
     n = slurp(PLACE "/log", text, sizeof(text));
     require(n < sizeof(text), "log's size");
@@ -409,6 +410,23 @@ static int sleeps_in(pid_t pid, const char *name)
     return strcmp(wchan, name) == 0;
 }
 
+/** Wait until the child `pid` sleeps in the wait named `name`; fail as
+ * `what` when it ends first, with its exit status as the error. */
+static void wait_asleep(pid_t pid, const char *name, const char *what)
+{
+    int status;
+    pid_t got;
+
+    while (!sleeps_in(pid, name)) {
+        got = waitpid(pid, &status, WNOHANG);
+        if (got != 0) {
+            errno = got == pid && WIFEXITED(status) ? WEXITSTATUS(status) : errno;
+            require(0, what);
+        }
+        sched_yield();
+    }
+}
+
 /** Whether `durable` holds its first `count` records and nothing else. */
 static int durable_is(int count)
 {
@@ -457,9 +475,7 @@ static void daemon_dies(void)
         record(rec, "d", DURABLE);
         _exit(write(fd, rec, RECORD) < 0 ? errno : 0);
     }
-    while (!sleeps_in(pid, "request_wait_answer")) {
-        sched_yield();
-    }
+    wait_asleep(pid, "request_wait_answer", "the late writer waits for the dead daemon");
     host("unplug");
     require(waitpid(pid, &status, 0) == pid && WIFEXITED(status), "the late writer's end");
     errno = WEXITSTATUS(status);

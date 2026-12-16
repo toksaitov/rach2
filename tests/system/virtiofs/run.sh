@@ -31,7 +31,12 @@ cd "$(dirname "$0")/../../.."
 repo=$PWD
 
 work=
-trap 'if [ -n "$work" ]; then
+qemu_pid=
+trap 'if [ -n "$qemu_pid" ]; then
+    kill "$qemu_pid" 2> /dev/null || :
+    wait "$qemu_pid" 2> /dev/null || :
+fi
+if [ -n "$work" ]; then
     sh tools/etude/virtiofs/share.sh stop "$work/share" || fail "keeping share state in $work"
     rm -rf "$work"
 fi' EXIT
@@ -106,6 +111,7 @@ while IFS= read -r line; do
 done < "$work/out"
 exec 3>&-
 wait "$qemu_pid" || :
+qemu_pid=
 grep -q '^VIRTIOFS OK' "$work/console" ||
     fail "$(grep '^VIRTIOFS FAIL' "$work/console" | head -n 1)"
 echo "virtiofs: $name: pass"
