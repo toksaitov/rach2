@@ -573,7 +573,10 @@ static int hw_encode(struct conn *c, const struct rdp_frame *f, const RECTANGLE_
     return 1;
 }
 
-/** Send a frame through the graphics pipeline. Returns 0 or -errno. */
+/**
+ * Send a frame through the graphics pipeline. Returns 0, -EAGAIN when the
+ * encoder skipped the frame and its damage must come again, or -errno.
+ */
 static int gfx_send(struct conn *c, const struct rdp_frame *f, int full)
 {
     struct graphics *g = &c->graphics;
@@ -669,6 +672,13 @@ static int gfx_send(struct conn *c, const struct rdp_frame *f, int full)
 
                 avc444.bitstream[0] = avc444.bitstream[1];
                 avc444.bitstream[1] = empty;
+            }
+            /* A view without a stream is lost to the client, and the encoder
+             * may hold it as coded: start again from a whole picture. */
+            if (!avc444.bitstream[0].length || (avc444.LC == 0 && !avc444.bitstream[1].length)) {
+                g->keyframe = 1;
+                err = -EAGAIN;
+                goto out;
             }
             avc444.cbAvc420EncodedBitstream1 = avc420_size(&avc444.bitstream[0]);
             cmd.extra = &avc444;
