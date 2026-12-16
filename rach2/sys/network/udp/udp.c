@@ -351,19 +351,57 @@ static int udp_rx_addr(net_addr_t src_ip, net_addr_t dst_ip, const uint8_t *nh, 
     return 0;
 }
 
-void udp_refused(uint16_t local_port, uint32_t remote_ip, uint16_t remote_port)
+void udp_error(net_addr_t local, net_addr_t remote, net_addr_t offender, const uint8_t *data,
+               uint16_t len, const struct net_rxerror *error)
 {
+    uint16_t local_port, remote_port, udp_len;
+    unsigned option = remote.family == AF_INET6 ? SOCK_ERR_V6 : SOCK_ERR_V4;
+    struct socket *s = NULL;
     const udp_binding_t *b;
 
-    for (b = bindings; b; b = b->next) {
-        struct socket *s = b->sock;
+    if (len < UDP_HDR_SIZE) {
+        return;
+    }
+    local_port = read16be(data);
+    remote_port = read16be(data + 2);
+    udp_len = read16be(data + 4);
+    if (udp_len < UDP_HDR_SIZE) {
+        return;
+    }
+    for (b = udp_ports[local_port] ? bindings : NULL; b; b = b->next) {
+        struct socket *cand = b->sock;
 
-        if (b->port == local_port && s && s->connected && s->ns == ip_ns &&
-            net_addr_equal(s->remote_ip, net_addr4(remote_ip)) && s->remote_port == remote_port) {
-            s->so_error = ECONNREFUSED;
-            wq_wake(&s->waiters, WQ_DATA);
+        if (b->port != local_port || !cand || !socket_address_matches(cand, local)) {
+            continue;
+        }
+        if (cand->connected) {
+            if (net_addr_equal(cand->remote_ip, remote) && cand->remote_port == remote_port) {
+                s = cand;
+                break;
+            }
+        } else if (!s || (net_addr_any(s->local_ip) && !net_addr_any(cand->local_ip))) {
+            s = cand;
         }
     }
+    if (!s ||
+        (error->error == EMSGSIZE && option == SOCK_ERR_V4 && s->pmtudisc == IP_PMTUDISC_DONT)) {
+        return;
+    }
+    if (s->recverr & option) {
+        struct sock_dgram meta;
+        uint16_t size = len < udp_len ? len : udp_len;
+
+        k_memset(&meta, 0, sizeof(meta));
+        meta.src = remote;
+        meta.port = remote_port;
+        meta.info.dst = offender;
+        meta.error = *error;
+        sock_dgq_put(&s->errq, s->rcvbuf, &meta, data + UDP_HDR_SIZE, size - UDP_HDR_SIZE);
+    } else if (!s->connected || error->error != ECONNREFUSED) {
+        return;
+    }
+    s->so_error = (int)error->error;
+    wq_wake(&s->waiters, WQ_DATA);
 }
 
 /**

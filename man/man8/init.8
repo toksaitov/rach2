@@ -93,6 +93,10 @@ Where the image has
 it supervises that script, which starts udevd and seatd, and an ordinary
 user's Weston and sound session when asked; see
 .Xr desktop 7 .
+If the installed GNU system has
+.Pa /etc/rach2/tailscaled.enable ,
+it supervises the node daemon described in
+.Xr tailscaled 8 .
 While
 .Pa /etc/ntp.conf
 has a line

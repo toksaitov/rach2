@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+"""OpenSSH and ordinary sockets on an installed Rach2 tailnet node."""
+
+import base64
+import os
+import re
+from pathlib import Path
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[3]
+sys.path.insert(0, str(HERE.parents[1] / "generations"))
+import check as generations  # noqa: E402
+
+TAILNET = REPO / "build/tests/system/tailscale/tailnet"
+SITE_LOOKUP = "getent ahostsv4 site.test | grep -q '^192\\.0\\.2\\.5 '"
+
+
+class Machine(generations.Machine):
+    """The installed disk with an isolated connection to the test tailnet."""
+
+    def start(self):
+        control, relay, _, _, _ = self.ports
+        net = "user,model=virtio-net-pci,restrict=" + ("off" if self.direct else "on")
+        for guest, host in ((443, control), (8443, relay)):
+            net += f",guestfwd=tcp:10.0.2.100:{guest}-cmd:{TAILNET} pipe {host}"
+        boot = ["-kernel", str(Path(generations.BUILD) / "rach2/kernel"), "-append",
+                "rach2.root=ext2 rach2.desktop=console"] if self.gnu else []
+        self.qemu = subprocess.Popen([
+            "qemu-system-x86_64", "-nodefaults", "-display", "none", "-accel", "tcg",
+            "-cpu", "max", "-m", "4G", "-smp", "4", *boot,
+            "-drive", f"file={self.disk},format=qcow2,if=virtio", "-nic", net,
+            "-device", "virtio-rng-pci", "-serial", "stdio"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.heard = time.monotonic()
+        threading.Thread(target=self.listen, args=(self.qemu,), daemon=True).start()
+
+    def put(self, path, content):
+        """Write bytes to a guest file owned by root."""
+        encoded = base64.b64encode(content).decode("ascii")
+        self.do(f"(umask 077; echo {shlex.quote(encoded)} | base64 -d > {shlex.quote(path)})")
+
+
+def output(*args):
+    """Run a host command and return its output."""
+    return subprocess.check_output(args, text=True).strip()
+
+
+def require(condition, detail):
+    """Report an assertion with the value that failed it."""
+    if not condition:
+        raise generations.Failed(detail)
+
+
+def reject_other_interface(machine):
+    """Check that a tailnet source arriving on a site link hits the drop rule."""
+    rule = "nft list chain ip filter ts-input"
+    count = r"ip saddr 100\.64\.0\.0/10.*counter packets (\d+).*drop"
+    before = re.search(count, machine.do(rule))
+    require(before, "missing the tailnet source drop rule")
+    machine.do("unshare -n sh -c 'echo ready >/run/tailnet-site-pid; exec sleep infinity' & "
+               "site=$!; until test -s /run/tailnet-site-pid; do kill -0 $site || break; sleep 1; done; "
+               "test -s /run/tailnet-site-pid")
+    try:
+        machine.do("ip link add site-in address 02:00:00:00:00:01 type veth peer name site-out && "
+                   "ip link set site-out netns $site && "
+                   "ip addr add 192.0.2.1/24 dev site-in && ip link set site-in up")
+        machine.do("nsenter -t $site -n ip addr add 100.65.0.1/32 dev site-out && "
+                   "nsenter -t $site -n ip link set site-out up && "
+                   "nsenter -t $site -n ip route add 192.0.2.1/32 dev site-out && "
+                   "nsenter -t $site -n ip neigh add 192.0.2.1 lladdr 02:00:00:00:00:01 "
+                   "nud permanent dev site-out")
+        send = ("import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); "
+                "s.sendto(b'site', ('192.0.2.1', 5333))")
+        machine.do("nsenter -t $site -n python3 -c " + shlex.quote(send))
+        after = re.search(count, machine.do(rule))
+        require(after and int(after[1]) == int(before[1]) + 1,
+                "the tailnet source did not hit the site link drop rule")
+    finally:
+        machine.do("ip link del site-in; kill $site; wait $site; rm -f /run/tailnet-site-pid", None)
+
+
+def ready(machine, peer):
+    """Wait for the enrolled node or open a connection on the direct-only path."""
+    if machine.direct:
+        machine.do(f"until ip -color=never route get {peer} | grep -q 'dev tailscale0'; do sleep 1; done")
+        machine.do(f"curl -fsS --connect-timeout 20 http://{peer}/ | grep -Fx 'hello from the tailnet'")
+    else:
+        machine.do("tailscale wait")
+
+
+def check(machine, work):
+    """Enroll, reach the node and check its identity and shutdown."""
+    machine.start()
+    machine.metal()
+    machine.type(f"bootctl fallback && bootctl image {generations.SPEC}:{generations.IMAGE} && "
+                 "bootctl trial candidate && reboot")
+    machine.up()
+    machine.login()
+    machine.do("python3 -I /etc/rach2-test/udp-errors.py")
+    print("tailscale-installed: UDP error queues", flush=True)
+    machine.do('test "$(stat -c %a /var/lib/tailscale)" = 700')
+    machine.do("systemctl start dnsmasq && systemctl is-active dnsmasq && "
+               "printf 'nameserver 127.0.0.1\\n' | resolvconf -m 0 -a test-site")
+    machine.do(SITE_LOOKUP)
+    print("tailscale-installed: site resolver before enrolment", flush=True)
+    machine.put("/var/lib/tailscale/test-ca.pem", (work / "ca.pem").read_bytes())
+    machine.put("/run/authkey", (work / "authkey").read_bytes())
+    machine.do("systemctl restart tailscaled")
+    machine.do("tailscale up --login-server=https://10.0.2.100 --auth-key=file:/run/authkey "
+               "--hostname=installed --timeout=30s; result=$?; rm -f /run/authkey; (exit \"$result\")")
+    print("tailscale-installed: enrolled", flush=True)
+    _, _, admin, allowed, denied = machine.ports
+    peer = output(TAILNET, "ask", str(admin), "/peer")
+    node = output(TAILNET, "ask", str(admin), "/nodes")
+    for family in ("-4", "-6"):
+        routes = machine.do(f"ip -color=never {family} route show table 52")
+        require("dev tailscale0" in routes, f"{family} table 52: {routes}")
+        rules = machine.do(f"ip -color=never {family} rule show")
+        require("lookup 52" in rules and "fwmark 0x80000/0xff0000" in rules, f"{family} rules: {rules}")
+    machine.do(f"ip -color=never route get {peer} | grep -q 'dev tailscale0'")
+    machine.do(f"ip -color=never route get {peer} mark 0x80000 | grep -q 'dev eth0'")
+    machine.do(SITE_LOOKUP)
+    machine.do(f"curl -fsS http://{peer}/ | grep -Fx 'hello from the tailnet'")
+    machine.do("getent ahostsv4 allowed.tailnet.test")
+    machine.do("curl -fsS http://allowed.tailnet.test/ | grep -Fx 'hello from the tailnet'")
+    if machine.direct:
+        transport = machine.do("tailscale ping --c=20 --until-direct=true allowed.tailnet.test")
+        endpoint = rf" via (?:\[[^\]]+\]|[0-9.]+):{machine.udp_port}\b"
+        require(re.search(endpoint, transport), transport)
+        output(TAILNET, "ask", str(admin), "/stop-relay")
+        print("tailscale-installed: relay closed", flush=True)
+    else:
+        transport = machine.do("tailscale ping --c=1 --until-direct=false allowed.tailnet.test")
+        require("via DERP(test)" in transport, transport)
+    key = work / "ssh"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key], check=True)
+    machine.do("install -d -m 700 /root/.ssh")
+    machine.put("/root/.ssh/authorized_keys", key.with_suffix(".pub").read_bytes())
+    machine.do("systemctl restart sshd")
+    host_key = machine.do("cat /var/lib/rach2/ssh/ssh_host_ed25519_key.pub")
+    key_line = re.search(r"(?m)^ssh-ed25519 [A-Za-z0-9+/=]+", host_key)
+    require(key_line, host_key)
+    (work / "known_hosts").write_text(f"installed {key_line.group()}\n")
+    ssh = ["ssh", "-F", "/dev/null", "-i", key, "-o", "BatchMode=yes", "-o",
+           "StrictHostKeyChecking=yes", "-o", "HostKeyAlias=installed", "-o",
+           "ConnectTimeout=15", "-o", f"UserKnownHostsFile={work / 'known_hosts'}"]
+    boot_cmd = "cat /proc/sys/kernel/random/boot_id"
+    remote = [*ssh, "-p", str(allowed), "root@127.0.0.1", boot_cmd]
+    boot = output(*remote)
+    require(boot in machine.do(boot_cmd), "SSH read another boot ID")
+    print("tailscale-installed: SSH from the allowed peer", flush=True)
+    if not machine.direct:
+        refused = subprocess.run([*ssh, "-p", str(denied), "root@127.0.0.1", boot_cmd],
+                                 capture_output=True, text=True, check=False)
+        require(refused.returncode != 0, "SSH accepted the denied peer")
+        machine.do("journalctl -b -u tailscaled --no-pager | grep -F 'Drop: TCP{' | grep -F 'no rules matched'")
+        reject_other_interface(machine)
+        print("tailscale-installed: denied peer and site-link source", flush=True)
+    machine.do("ip link set eth0 down && ip -4 addr flush dev eth0 scope global && "
+               "! ip -4 addr show dev eth0 scope global | grep -q 'inet '")
+    machine.do("ip link set eth0 up && systemctl restart dhcpcd")
+    machine.do(f"tailscale ping --c=20 --until-direct=false {peer}")
+    machine.do(SITE_LOOKUP + " && getent ahostsv4 allowed.tailnet.test")
+    require(output(*remote) == boot, "SSH failed after reacquiring the lease")
+    print("tailscale-installed: lease reacquired", flush=True)
+    machine.do("systemctl restart tailscaled")
+    ready(machine, peer)
+    require(output(TAILNET, "ask", str(admin), "/nodes") == node, "the node identity changed")
+    require(output(*remote) == boot, "SSH failed after daemon restart")
+    print("tailscale-installed: original node after daemon restart", flush=True)
+    machine.checked()
+    machine.do("rach2-bootctl commit")
+    machine.reboot()
+    machine.up()
+    machine.login()
+    ready(machine, peer)
+    reboot = output(*remote)
+    require(reboot != boot and reboot in machine.do(boot_cmd), "SSH did not read the new boot ID")
+    require(output(TAILNET, "ask", str(admin), "/nodes") == node, "the node identity changed on reboot")
+    machine.do("printf 'nameserver 127.0.0.1\\n' | resolvconf -m 0 -a test-site; systemctl stop tailscaled")
+    machine.do("! ip link show tailscale0 && ! ip -4 rule show | grep -q 'lookup 52' && "
+               "! ip -6 rule show | grep -q 'lookup 52' && ! grep -q 100.100.100.100 /etc/resolv.conf && "
+               + SITE_LOOKUP)
+    machine.off()
+
+
+def check_gnu(machine, work):
+    """Exercise the GNU service switch and its lease scripts on the GNU root."""
+    machine.start()
+    machine.metal()
+    machine.type("exec env -i PATH=$PATH TERM=dumb HOME=/root PS1= bash --norc --noediting")
+    machine.type("stty -echo; echo REA''DY")
+    machine.expect("READY\n")
+    machine.put("/run/test-ca.pem", (work / "ca.pem").read_bytes())
+    machine.put("/run/authkey", (work / "authkey").read_bytes())
+    machine.do("cat /run/test-ca.pem >> /etc/ssl/certs/ca-certificates.crt && "
+               "touch /etc/rach2/tailscaled.enable")
+    machine.do("until tailscale status --json >/run/tailscale-status; do sleep 1; done")
+    machine.do('test "$(stat -c %a /var/lib/tailscale)" = 700')
+    machine.do("printf 'site.test 192.0.2.5\\n' >/run/tailnet-site; "
+               "busybox dnsd -i 127.0.0.1 -c /run/tailnet-site >/run/tailnet-dns.log 2>&1 &")
+    lease = "printf 'nameserver 127.0.0.1\\n' | /usr/share/udhcpc/resolv.script eth0.dhcp"
+    machine.do(lease)
+    machine.do(SITE_LOOKUP)
+    machine.do("tailscale up --login-server=https://10.0.2.100 --auth-key=file:/run/authkey "
+               "--hostname=installed-gnu --timeout=30s; result=$?; rm -f /run/authkey; (exit \"$result\")")
+    machine.do("cp /etc/resolv.conf /run/resolv-on && " + lease +
+               " && cmp /run/resolv-on /etc/resolv.conf")
+    machine.do("printf 'nameserver 127.0.0.1\\nsearch changed.test\\n' | "
+               "/usr/share/udhcpc/resolv.script eth0.dhcp; "
+               "until grep -q '^search changed.test' /etc/resolv.pre-tailscale-backup.conf && "
+               "grep -q '100.100.100.100' /etc/resolv.conf; do sleep 1; done")
+    machine.do(SITE_LOOKUP + " && getent ahostsv4 allowed.tailnet.test")
+    machine.do("rm /etc/rach2/tailscaled.enable && killall -TERM tailscaled && "
+               "while pidof tailscaled >/dev/null; do sleep 1; done")
+    machine.do("! ip link show tailscale0 && ! grep -q 100.100.100.100 /etc/resolv.conf && "
+               "grep -q '^search changed.test' /etc/resolv.conf && " + SITE_LOOKUP)
+    machine.type("poweroff -f")
+    machine.expect("Stopping the system. Goodbye!")
+    machine.qemu.wait()
+
+
+def main():
+    """Build a disposable installed generation and run one transport case."""
+    if len(sys.argv) != 2 or sys.argv[1] not in ("direct", "relay", "gnu"):
+        sys.exit("usage: check.py direct | relay | gnu")
+    case = sys.argv[1]
+    direct = case == "direct"
+    root = REPO / "build/tmp"
+    root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="tailscale-installed.", dir=root) as tmp:
+        work = Path(tmp)
+        gens = {}
+        if case == "gnu":
+            disk = Path(generations.BUILD) / "images/gnu-test.disk"
+        else:
+            link = work / "generation"
+            subprocess.run(["nix-build", HERE, "-o", link], check=True)
+            gens = {"installed": str(link.resolve())}
+            disk = generations.build_disk(work, gens, "installed")
+        print("tailscale-installed: prepared disk", flush=True)
+        command = [TAILNET, "serve", work, "0", "0", "0", "0", "0"]
+        udp_port = 0
+        if direct:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                udp.bind(("127.0.0.1", 0))
+                udp_port = udp.getsockname()[1]
+                command.append(str(udp_port))
+        with (work / "tailnet.log").open("w+") as log:
+            fixture = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=log, text=True,
+                                       env=dict(os.environ, RACH2_TAILNET_MAGICDNS="1"))
+            machine = None
+            try:
+                require(fixture.stdout.readline().strip() == "tailnet: ready", "tailnet did not start")
+                machine = Machine(work, disk, gens, None)
+                machine.ports = [int(port) for port in (work / "ports").read_text().split()]
+                machine.direct = direct
+                machine.udp_port = udp_port
+                machine.gnu = case == "gnu"
+                if machine.gnu:
+                    check_gnu(machine, work)
+                else:
+                    check(machine, work)
+                print(f"tailscale-installed: {case}: pass", flush=True)
+            except (generations.Failed, subprocess.CalledProcessError) as err:
+                if machine and machine.qemu:
+                    ready = machine.text.find("READY\n")
+                    if machine.qemu.poll() is None and ready != -1:
+                        if machine.gnu:
+                            machine.do("cat /etc/resolv.conf; tail -n 40 /var/log/services", None)
+                        else:
+                            machine.do("cat /etc/resolv.conf; resolvconf -l; "
+                                       "journalctl -b -u dnsmasq -u tailscaled --no-pager -n 40", None)
+                    print(machine.text[max(ready, 0):], file=sys.stderr)
+                log.seek(0)
+                print(log.read(), file=sys.stderr)
+                sys.exit(f"tailscale-installed: {err}")
+            finally:
+                if machine:
+                    machine.cut()
+                fixture.terminate()
+                fixture.wait()
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda number, frame: sys.exit(128 + number))
+    main()
