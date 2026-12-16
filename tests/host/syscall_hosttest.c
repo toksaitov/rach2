@@ -2211,6 +2211,42 @@ int ip6_tx_whole(const uint8_t *dg, uint32_t len, const uint8_t *dst, int ifinde
     return -EINVAL;
 }
 
+/** No row sends on a raw IPv6 socket of another protocol: no route. */
+struct netdev *ip6_route(const uint8_t *dst, int ifindex, uint8_t *via)
+{
+    (void)dst;
+    (void)ifindex;
+    (void)via;
+    CHECK(0, "no row routes an IPv6 datagram");
+    return 0;
+}
+
+/** No row chooses an IPv6 source: -ENETUNREACH. */
+int ip6_source(const struct netdev *out, const uint8_t *dst, uint8_t *src)
+{
+    (void)out;
+    (void)dst;
+    (void)src;
+    CHECK(0, "no row chooses an IPv6 source");
+    return -ENETUNREACH;
+}
+
+/** No row sends an IPv6 datagram: -EINVAL. */
+int ip6_tx_opts(const uint8_t *src, const uint8_t *dst, int ifindex, uint8_t nh,
+                const uint8_t *payload, uint16_t plen, uint8_t hlim, int opts)
+{
+    (void)src;
+    (void)dst;
+    (void)ifindex;
+    (void)nh;
+    (void)payload;
+    (void)plen;
+    (void)hlim;
+    (void)opts;
+    CHECK(0, "no row sends an IPv6 datagram");
+    return -EINVAL;
+}
+
 /** No row sends an ICMPv6 message: -EINVAL. */
 int icmp6_send_opts(const uint8_t *src, const uint8_t *dst, int ifindex, uint8_t *msg, uint16_t len,
                     uint8_t hlim, int opts)
