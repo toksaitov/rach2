@@ -5310,6 +5310,121 @@ static int rename_guarded(struct vfs_mount *mnt, void *olddir, const char *oldna
     return (to & VFS_FL_APPEND) || guard_entry(mnt, newdir, newname);
 }
 
+/** Whether a mount covers a node of the file system `base` shows, so that a
+ * rename there may move its place. Under the big lock. */
+static int places_on(const struct vfs_mount *base)
+{
+    int i;
+
+    for (i = 0; i < mount_slots; i++) {
+        const struct vfs_mount *c = vfs_mount_at(i);
+
+        if (c && c->state == VFS_ACTIVE && c->covered && c->parent &&
+            mount_base(c->parent) == base) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/** Whether mount `d` is `c` or a mount below it in the tree. */
+static int mount_below(const struct vfs_mount *d, const struct vfs_mount *c)
+{
+    int depth;
+
+    for (depth = 0; d && depth < 256; d = d->parent, depth++) {
+        if (d == c) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/**
+ * With `moved` set, bring up to date the places of the mounts below a directory
+ * that a rename on the file system `base` shows has moved: each mount that
+ * covers a node of it
+ * and whose place, as its parent gives the covered node's path
+ * (`vfs_node_path`), is no longer the one it records takes that path, and each
+ * mount below it, whose place begins with the old one, the same new front. The
+ * tables, the gathering of a recursive bind and the propagation read the
+ * places as text, where Linux reads the dentries a rename moves. A place whose
+ * path cannot be had, or would be too long, stays. Takes the big lock.
+ */
+static void places_renamed(struct vfs_mount *base, int moved)
+{
+    char *now = moved ? kmalloc(VFS_COVERED_PATH_MAX) : NULL;
+    int big = !bkl_held();
+    int i, j;
+
+    if (!now) {
+        return;
+    }
+    if (big) {
+        bkl_enter();
+    }
+    for (i = 0; i < mount_slots; i++) {
+        struct vfs_mount *c = vfs_mount_at(i);
+        const char *was;
+        uint32_t len, tail;
+        int rc;
+
+        if (!c || c->state != VFS_ACTIVE || !c->covered || !c->parent ||
+            mount_base(c->parent) != base) {
+            continue;
+        }
+        /* The path may sleep, which lets the big lock go: the hold keeps c. */
+        vfs_mount_get(c);
+        rc = vfs_node_path(c->parent, c->covered, now, VFS_COVERED_PATH_MAX);
+        if (rc != 0 || c->state != VFS_ACTIVE || streq(now, c->covered_path)) {
+            reap_if_detached(c, vfs_mount_put(c));
+            continue;
+        }
+        was = vfs_text_copy(c->covered_path);
+        len = was ? (uint32_t)k_strlen(was) : 0;
+        for (j = 0; was && j < mount_slots; j++) {
+            struct vfs_mount *d = vfs_mount_at(j);
+            const char *place;
+
+            if (!d || !mount_below(d, c) ||
+                (!streq(d->covered_path, was) && !path_under(d->covered_path, was, len))) {
+                continue;
+            }
+            tail = (uint32_t)k_strlen(d->covered_path + len);
+            if (k_strlen(now) + tail >= VFS_COVERED_PATH_MAX) {
+                continue;
+            }
+            place = vfs_text_join(now, d->covered_path + len);
+            if (place) {
+                vfs_mount_place_set(d, place);
+            }
+        }
+        vfs_text_free(was);
+        reap_if_detached(c, vfs_mount_put(c));
+    }
+    if (big) {
+        bkl_exit();
+    }
+    kfree(now);
+}
+
+/** Whether the rename of `oldname` in `olddir`, or with `swap` the exchange
+ * with `newname` in `newdir`, moves a directory of a file system that a
+ * mount covers a node of (`places_renamed`). */
+static int rename_moves_places(struct vfs_mount *mnt, void *olddir, const char *oldname,
+                               void *newdir, const char *newname, int swap)
+{
+    struct vfs_stat st;
+
+    if (!places_on(mount_base(mnt))) {
+        return 0;
+    }
+    if (watched_entry(mnt, olddir, oldname, &st) == 0 && watched_isdir(&st)) {
+        return 1;
+    }
+    return swap && watched_entry(mnt, newdir, newname, &st) == 0 && watched_isdir(&st);
+}
+
 /**
  * The rename of `vfs_rename` and `vfs_rename_flags`: with `flags` 0 the
  * type's `rename`, and otherwise its `rename_flags`, which a type without
@@ -5327,7 +5442,7 @@ static int rename_names(struct vfs_mount *mnt, void *olddir, const char *oldname
                         const char *newname, uint32_t flags)
 {
     struct vfs_stat moved, replaced, from, to;
-    int watched, had_target = 0, same;
+    int watched, had_target = 0, same, moves_places;
     int swap = (flags & VFS_RENAME_EXCHANGE) != 0;
     void *victim;
     int rc;
@@ -5351,6 +5466,7 @@ static int rename_names(struct vfs_mount *mnt, void *olddir, const char *oldname
         had_target =
             watched_entry(mnt, newdir, newname, &replaced) == 0 && replaced.ino != moved.ino;
     }
+    moves_places = rename_moves_places(mnt, olddir, oldname, newdir, newname, swap);
     name_change_at(mnt, 1);
     same = vfs_name_same(mnt, olddir, oldname, newdir, newname);
     dcache_forget(mount_base(mnt), olddir, oldname);
@@ -5375,8 +5491,11 @@ static int rename_names(struct vfs_mount *mnt, void *olddir, const char *oldname
         } else {
             vfs_name_rename(mnt, olddir, oldname, newdir, newname);
         }
+    } else {
+        moves_places = 0;
     }
     vfs_name_change_end();
+    places_renamed(mount_base(mnt), moves_places);
     if (rc == 0 && watched) {
         uint32_t cookie = inotify_cookie();
         uint32_t isdir = watched_isdir(&moved);
