@@ -138,6 +138,7 @@ static int record(struct run *run, const struct rdp_frame *frame, uint64_t acqui
     struct rdp_encoded encoded;
     struct rdp_encode_time time;
     size_t bytes = 0;
+    uint64_t pixels = 0;
     int rc, i;
 
     rc = encode(run, frame, &encoded);
@@ -165,12 +166,16 @@ static int record(struct run *run, const struct rdp_frame *frame, uint64_t acqui
     }
     if (run->stream && fflush(run->stream))
         return -EIO;
+    for (i = 0; i < frame->ndamage; i++)
+        pixels += (uint64_t)frame->damage[i].w * frame->damage[i].h;
     printf("%" PRIu64 ",%s,%s,%u,%u,%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRIu64
-           ",%" PRIu64 ",%zu,%d\n", frame->seq, run->active->ops->name,
+           ",%" PRIu64 ",%zu,%d,%u,%d,%" PRIu64 ",%" PRIu64 ",%u,%u\n",
+           frame->seq, run->active->ops->name,
            frame->kind == RDP_FRAME_DMABUF ? "dmabuf" : "memory", frame->width, frame->height,
            age(acquired, frame->time_ns), age(time.converted_ns, frame->time_ns),
            age(time.encoded_ns, frame->time_ns), run->stream ? age(now_ns(), frame->time_ns) : -1,
-           time.downloaded, time.copied, bytes, encoded.keyframe);
+           time.downloaded, time.copied, bytes, encoded.keyframe, frame->flags, frame->ndamage,
+           pixels, time.converted, time.upload, time.surface);
     /* A test reads the rows while the run goes on. */
     if (fflush(stdout))
         return -EIO;
@@ -186,7 +191,9 @@ static int measure(struct run *run, unsigned count)
     struct rusage usage;
     unsigned i;
 
-    puts("frame,encoder,source,width,height,capture_us,convert_us,encode_us,sink_us,download_bytes,upload_bytes,bitstream_bytes,idr");
+    puts("frame,encoder,source,width,height,capture_us,convert_us,encode_us,sink_us,download_bytes,"
+         "upload_bytes,bitstream_bytes,idr,frame_flags,damage_rects,damage_pixels,converted_pixels,"
+         "upload_mode,va_surface");
     fflush(stdout);
     for (i = 0; i < count; i++) {
         struct timespec wake = {next / 1000000000u, next % 1000000000u};
