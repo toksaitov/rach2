@@ -28,7 +28,7 @@ struct nl_message {
 /** Open a socket of the given family, type and protocol. */
 static int open_socket(int family, int type, int proto)
 {
-    unsigned long a[] = {family, type, proto};
+    const unsigned long a[] = {family, type, proto};
 
     return (int)sock_call(SC_SOCKET, a);
 }
@@ -58,7 +58,7 @@ static int bind_loop(int fd, int family, unsigned port)
 {
     unsigned char address[28];
     int len = loop_address(address, family, port);
-    unsigned long a[] = {fd, (unsigned long)address, len};
+    const unsigned long a[] = {fd, (unsigned long)address, len};
 
     return (int)sock_call(SC_BIND, a);
 }
@@ -66,10 +66,11 @@ static int bind_loop(int fd, int family, unsigned port)
 /** Send and receive one byte on a UDP pair. */
 static int exchange(int from, int to, int family, unsigned port)
 {
-    unsigned char address[28], byte = 42, readback = 0;
+    unsigned char address[28], byte = 42;
+    volatile unsigned char readback = 0;
     int len = loop_address(address, family, port);
-    unsigned long send[] = {from, (unsigned long)&byte, 1, 0, (unsigned long)address, len};
-    unsigned long recv[] = {to, (unsigned long)&readback, 1, 0};
+    const unsigned long send[] = {from, (unsigned long)&byte, 1, 0, (unsigned long)address, len};
+    const unsigned long recv[] = {to, (unsigned long)&readback, 1, 0};
 
     return sock_call(SC_SENDTO, send) == 1 && sock_call(SC_RECV, recv) == 1 && readback == byte;
 }
@@ -116,7 +117,7 @@ static int source_port(const struct nl_message *m, unsigned tuple, unsigned port
 /** Send one request to the kernel and return its byte count or error. */
 static long send_message(int fd, const struct nl_message *m)
 {
-    unsigned long args[] = {fd, (unsigned long)m, m->len, 0};
+    const unsigned long args[] = {fd, (unsigned long)m, m->len, 0};
 
     return sock_call(SC_SEND, args);
 }
@@ -124,7 +125,7 @@ static long send_message(int fd, const struct nl_message *m)
 /** Receive a complete message, with the expected sequence number. */
 static int recv_message(int fd, struct nl_message *m, unsigned seq)
 {
-    unsigned long args[] = {fd, (unsigned long)m, sizeof(*m), 0};
+    const unsigned long args[] = {fd, (unsigned long)m, sizeof(*m), 0};
     long n = sock_call(SC_RECV, args);
 
     return n >= 20 && n == m->len && m->seq == seq;
@@ -178,7 +179,7 @@ static int dump(int fd, int family, struct nl_message *match)
 /** Delete one dumped flow and require the given acknowledgement error. */
 static int delete_flow(int fd, struct nl_message *m, int error)
 {
-    struct nl_message ack;
+    struct nl_message ack = {0};
     unsigned value;
 
     m->type = CT_DELETE;
@@ -217,9 +218,9 @@ static int check_tcp(int nl)
     int client = open_socket(AF_INET, SOCK_STREAM, 0);
     int server = open_socket(AF_INET, SOCK_STREAM, 0);
     int len = loop_address(address, AF_INET, SERVER_PORT);
-    unsigned long listen[] = {server, 1};
-    unsigned long connect[] = {client, (unsigned long)address, len};
-    unsigned long accept[] = {server, 0, 0};
+    const unsigned long listen[] = {server, 1};
+    const unsigned long connect[] = {client, (unsigned long)address, len};
+    const unsigned long accept[] = {server, 0, 0};
     struct nl_message row;
     int peer = -1, ok;
 

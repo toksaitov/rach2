@@ -121,7 +121,7 @@ static void table_message(struct table *m, unsigned type, unsigned flags)
 /** Send one netlink datagram and receive its next result. */
 static long send_request(int fd, const void *data, unsigned len)
 {
-    unsigned long a[] = {fd, (unsigned long)data, len, 0};
+    const unsigned long a[] = {fd, (unsigned long)data, len, 0};
 
     return sock_call(SC_SEND, a);
 }
@@ -129,7 +129,7 @@ static long send_request(int fd, const void *data, unsigned len)
 /** Receive a bounded message, returning its length or a negative error. */
 static long receive(int fd, unsigned char *data, unsigned len)
 {
-    unsigned long a[] = {fd, (unsigned long)data, len, 0};
+    const unsigned long a[] = {fd, (unsigned long)data, len, 0};
 
     return sock_call(SC_RECV, a);
 }
@@ -421,20 +421,14 @@ static int flush_chain(int fd)
 /** Send a loopback datagram to a bound socket of one family. */
 static int send_loop(int fd, unsigned family, unsigned char value, int bind)
 {
-    unsigned char addr[28] = {0};
-    unsigned len = family == 2 ? 16 : 28;
-    unsigned long destination[] = {fd, (unsigned long)addr, len};
-    unsigned long packet[] = {fd, (unsigned long)&value, 1, 0, (unsigned long)addr, len};
+    static const unsigned char addr4[16] = {2, 0, 0x9e, 0x47, 127, 0, 0, 1};
+    static const unsigned char addr6[28] = {10, 0, 0x9e, 0x47, 0, 0, 0, 0, 0, 0, 0, 0,
+                                            0,  0, 0,    0,    0, 0, 0, 0, 0, 0, 0, 1};
+    const unsigned char *addr = family == 2 ? addr4 : addr6;
+    unsigned len = family == 2 ? sizeof(addr4) : sizeof(addr6);
+    const unsigned long destination[] = {fd, (unsigned long)addr, len};
+    const unsigned long packet[] = {fd, (unsigned long)&value, 1, 0, (unsigned long)addr, len};
 
-    addr[0] = (unsigned char)family;
-    addr[2] = 0x9e;
-    addr[3] = 0x47;
-    if (family == 2) {
-        addr[4] = 127;
-        addr[7] = 1;
-    } else {
-        addr[23] = 1;
-    }
     if (bind) {
         return sock_call(SC_BIND, destination) == 0;
     }
@@ -444,8 +438,8 @@ static int send_loop(int fd, unsigned family, unsigned char value, int bind)
 /** Read one queued datagram, or return -EAGAIN when no datagram is ready. */
 static int loop_byte(int fd, int flags)
 {
-    unsigned char byte;
-    unsigned long a[] = {fd, (unsigned long)&byte, 1, flags};
+    volatile unsigned char byte = 0;
+    const unsigned long a[] = {fd, (unsigned long)&byte, 1, flags};
     long result = sock_call(SC_RECV, a);
 
     return result == 1 ? byte : (int)result;
@@ -456,8 +450,8 @@ static int loop_byte(int fd, int flags)
  * after changing the policy to accept must be the one sent afterwards. */
 static int check_policy(int nl)
 {
-    unsigned long inet[] = {2, 2, 0};
-    unsigned long inet6[] = {10, 2, 0};
+    const unsigned long inet[] = {2, 2, 0};
+    const unsigned long inet6[] = {10, 2, 0};
     int v4 = (int)sock_call(SC_SOCKET, inet);
     int v6 = (int)sock_call(SC_SOCKET, inet6);
     int ok = v4 >= 0 && v6 >= 0 && send_loop(v4, 2, 0, 1) && send_loop(v6, 10, 0, 1) &&
@@ -473,8 +467,8 @@ static int check_policy(int nl)
 /** With policy accept, install a dropping rule, then remove it again. */
 static int check_rule(int nl)
 {
-    unsigned long inet[] = {2, 2, 0};
-    unsigned long inet6[] = {10, 2, 0};
+    const unsigned long inet[] = {2, 2, 0};
+    const unsigned long inet6[] = {10, 2, 0};
     int v4 = (int)sock_call(SC_SOCKET, inet);
     int v6 = (int)sock_call(SC_SOCKET, inet6);
     int ok = v4 >= 0 && v6 >= 0 && send_loop(v4, 2, 0, 1) && send_loop(v6, 10, 0, 1) &&
@@ -628,7 +622,7 @@ static int setup_nat(int nl)
 static int nat_bind(int fd, unsigned port, unsigned host)
 {
     unsigned char addr[16] = {2, 0, 0x9e, 0, 127, 0, 0, 1};
-    unsigned long a[] = {fd, (unsigned long)addr, sizeof(addr)};
+    const unsigned long a[] = {fd, (unsigned long)addr, sizeof(addr)};
 
     addr[3] = (unsigned char)port;
     addr[7] = (unsigned char)host;
@@ -638,28 +632,30 @@ static int nat_bind(int fd, unsigned port, unsigned host)
 /** Send one byte to the returned peer and check its translated source. */
 static int nat_reply(int server, int client, int barrier)
 {
-    unsigned char peer[16], from[16], byte;
+    volatile unsigned char peer[16] = {0}, from[16] = {0};
+    volatile unsigned char received = 0;
+    unsigned char answer = 'A';
     unsigned len = sizeof(peer);
-    unsigned long receive_peer[] = {server, (unsigned long)&byte, 1,
-                                    0x40,   (unsigned long)peer,  (unsigned long)&len};
-    unsigned long reply[] = {server, (unsigned long)&byte, 1, 0, (unsigned long)peer, sizeof(peer)};
-    unsigned long receive_reply[] = {client, (unsigned long)&byte, 1,
-                                     0x40,   (unsigned long)from,  (unsigned long)&len};
+    const unsigned long receive_peer[] = {server, (unsigned long)&received, 1,
+                                          0x40,   (unsigned long)peer,      (unsigned long)&len};
+    const unsigned long reply[] = {server, (unsigned long)&answer, 1,
+                                   0,      (unsigned long)peer,    sizeof(peer)};
+    const unsigned long receive_reply[] = {client, (unsigned long)&received, 1,
+                                           0x40,   (unsigned long)from,      (unsigned long)&len};
 
-    if (sock_call(SC_RECVFROM, receive_peer) != 1 || byte != 'Q' || peer[7] != 1) {
+    if (sock_call(SC_RECVFROM, receive_peer) != 1 || received != 'Q' || peer[7] != 1) {
         return 0;
     }
-    byte = 'A';
     return sock_call(SC_SENDTO, reply) == 1 && send_loop(barrier, 10, '6', 0) &&
            loop_byte(barrier, 0) == '6' && sock_call(SC_RECVFROM, receive_reply) == 1 &&
-           byte == 'A' && from[2] == 0x9e && from[3] == 0x47;
+           received == 'A' && from[2] == 0x9e && from[3] == 0x47;
 }
 
 /** Exercise a new UDP binding and its replay after removing the rule. */
 static int check_nat(int nl)
 {
-    unsigned long inet[] = {2, 2, 0};
-    unsigned long inet6[] = {10, 2, 0};
+    const unsigned long inet[] = {2, 2, 0};
+    const unsigned long inet6[] = {10, 2, 0};
     int client = (int)sock_call(SC_SOCKET, inet);
     int server = (int)sock_call(SC_SOCKET, inet);
     int barrier = (int)sock_call(SC_SOCKET, inet6);
@@ -684,8 +680,8 @@ static int check_nat(int nl)
  * and destination port in its restored UDP quote. */
 static int nat_read_error(int raw)
 {
-    unsigned char data[64];
-    unsigned long args[] = {raw, (unsigned long)data, sizeof(data), 0x40};
+    volatile unsigned char data[64] = {0};
+    const unsigned long args[] = {raw, (unsigned long)data, sizeof(data), 0x40};
 
     long size = sock_call(SC_RECV, args);
     return size >= 56 && data[19] == 2 && data[20] == 3 && data[21] == 3 && data[43] == 2 &&
@@ -695,9 +691,9 @@ static int nat_read_error(int raw)
 /** An unreachable translated port quotes the datagram the client sent. */
 static int check_nat_error(int nl)
 {
-    unsigned long inet[] = {2, 2, 0};
-    unsigned long inet6[] = {10, 2, 0};
-    unsigned long icmp[] = {2, 3, 1};
+    const unsigned long inet[] = {2, 2, 0};
+    const unsigned long inet6[] = {10, 2, 0};
+    const unsigned long icmp[] = {2, 3, 1};
     int client = (int)sock_call(SC_SOCKET, inet);
     int raw = (int)sock_call(SC_SOCKET, icmp);
     int barrier = (int)sock_call(SC_SOCKET, inet6);
@@ -746,7 +742,7 @@ void probe_main(unsigned long *sp)
 {
     static const char passed[] = "NFTPROBE OK\n";
     static const char failed[] = "NFTPROBE FAIL\n";
-    unsigned long socket[] = {16, 2, 12};
+    const unsigned long socket[] = {16, 2, 12};
     unsigned initial, added;
     int fd = (int)sock_call(SC_SOCKET, socket);
     int ok, pass = 0;
