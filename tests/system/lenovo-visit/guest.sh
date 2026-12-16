@@ -121,18 +121,26 @@ toolchains()
     return "$status"
 }
 
-# ide_window PROGRAM TITLE: inspect the first window without accepting terms.
+# ide_window PROGRAM TITLE [AFTER]: inspect the window without accepting terms.
+# AFTER gives the seconds from launch to the memory sample.
 ide_window()
 (
-    local app=$1 title=$2 unit=visit-$1 panel probe
+    local app=$1 title=$2 unit=visit-$1 after=${3:-0} panel probe started remaining
     probe=$tree/tests/native/deskprobe.py
     panel=$(pgrep -ou test xfce4-panel)
     trap 'systemctl --user --machine=test@ stop "$unit" || :' EXIT
+    started=$(date +%s)
     systemd-run --quiet --user --machine=test@ --unit="$unit" --collect \
         -p ExitType=cgroup -- /run/current-system/sw/bin/bash -lc 'exec "$@"' visit "$app"
     while systemctl --user --machine=test@ is-active --quiet "$unit"; do
         python3 "$probe" run "$panel" python3 "$probe" toplevels > "$out/windows"
         if grep -F "$title" "$out/windows"; then
+            remaining=$((after - $(date +%s) + started))
+            if [ "$remaining" -gt 0 ]; then
+                sleep "$remaining"
+                python3 "$probe" run "$panel" python3 "$probe" toplevels > "$out/windows"
+                grep -F "$title" "$out/windows"
+            fi
             ps -u test -o pid,rss,etimes,comm --sort=-rss > "$out/processes"
             cat "$out/processes"
             exit 0
