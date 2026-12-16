@@ -213,6 +213,7 @@ awk '$1 != "second-rdp" { print $1 ":" $2 }' "$secrets" | with chpasswd
 # U4's system reads the hashes, since its configuration sets the passwords.
 # shellcheck disable=SC2016 # the machine's shell expands it
 on 'umask 077
+    mkdir -p /root/user-test || exit 1
     for u in desktop second test; do
         getent shadow $u | cut -d: -f2 > /root/user-test/$u
     done'
