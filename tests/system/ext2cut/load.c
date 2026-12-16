@@ -20,6 +20,7 @@
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -435,15 +436,19 @@ static int read_only(void)
 /**
  * Fill the volume: empty files fill.N in its root until no inode is left,
  * then each file in turn with FILL_BYTES of its line, "fill N", repeated,
- * until no block is. An inode or a block in use whose bit is clear is so
- * given out a second time, which the host finds.
+ * until no block is. ext2 decides ENOSPC for a whole write, so a write it
+ * refuses is tried again as one block, and a file that takes no more blocks,
+ * where the next one needs a pointer block too, ends the fill only when no
+ * block is free. An inode or a block in use whose bit is clear is so given
+ * out a second time, which the host finds.
  */
 static void fill(void)
 {
     static char buf[FILL_BYTES];
+    struct statvfs sv;
     char path[64], line[32];
     long names, k, bytes = 0;
-    int fd, len, at, full = 0;
+    int fd, len, at, most;
 
     for (names = 0;; names++) {
         snprintf(path, sizeof(path), VOLUME "/fill.%ld", names);
@@ -454,27 +459,39 @@ static void fill(void)
         }
         require(close(fd) == 0, path);
     }
-    for (k = 0; k < names && !full; k++) {
+    require(statvfs(VOLUME, &sv) == 0, "statvfs");
+    if (sv.f_ffree != 0)
+        fail("the fill's creates ended with %llu inodes free", (unsigned long long)sv.f_ffree);
+    for (k = 0; k < names; k++) {
         snprintf(path, sizeof(path), VOLUME "/fill.%ld", k);
         len = snprintf(line, sizeof(line), "fill %ld\n", k);
         for (at = 0; at < FILL_BYTES; at++)
             buf[at] = line[at % len];
         fd = open(path, O_WRONLY);
         require(fd >= 0, path);
-        for (at = 0; at < FILL_BYTES;) {
-            ssize_t n = write(fd, buf + at, FILL_BYTES - at < 65536 ? FILL_BYTES - at : 65536);
+        for (at = 0, most = 65536; at < FILL_BYTES;) {
+            ssize_t n = write(fd, buf + at, FILL_BYTES - at < most ? FILL_BYTES - at : most);
 
+            if (n < 0 && errno == ENOSPC && most > SIZE_BLOCK) {
+                most = SIZE_BLOCK;
+                continue;
+            }
             if (n < 0) {
                 require(errno == ENOSPC, path);
-                full = 1;
                 break;
             }
             at += (int)n;
             bytes += n;
         }
         require(close(fd) == 0, path);
+        if (at < FILL_BYTES) {
+            require(statvfs(VOLUME, &sv) == 0, "statvfs");
+            if (sv.f_bfree == 0)
+                break;
+        }
     }
-    require(full, "the volume did not fill");
+    if (k == names)
+        fail("the volume did not fill: %llu blocks free", (unsigned long long)sv.f_bfree);
     dprintf(1, "ext2cut: filled %ld names and %ld bytes\n", names, bytes);
 }
 
