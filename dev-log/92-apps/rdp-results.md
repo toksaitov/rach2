@@ -50,3 +50,20 @@ With the fix of #6283 every letter typed over the same line reaches the client's
 * In the NixOS guest of the section above, at `26dc35b54c`, the 5% line then showed 1440 of 1440 letters in twelve runs, and each new connection the same picture (#6290). The medians were 108.8 to 119.7 ms. One letter waited 4.4 s and one 1.6 s; the cause was not traced. The server before the fix, in the same guest, showed 72 of 85 before its client's connection ended.
 * A seventh run over 5% loss typed nothing: its client's connection never reached `rdpd`.
 * AVC444v2 now never skips a picture, so over a full line the acknowledgements alone hold its frames back. The memory desktop has no motion to measure that with.
+
+## The installed listener in QEMU, 2026-12-16
+
+On Rach2 under KVM on the testing host, four virtual processors and 8 GiB, the NixOS listener started with the local greeter up. `tests/system/rdp/clients/check.py` used `rdp-probe` on FreeRDP 3.34.2. The server refused a wrong password, a locked account, an expired account and an account with a `nologin` shell before starting a session. The restored account typed Russian and Kyrgyz text, copied it into the client and played a tone. After `SIGKILL` to the connection process, the existing and a fresh SSH connection both worked. A new RDP connection found the same text in the same session. Clients asking for Progressive or 32-bit bitmaps saw the same mark in their pictures. After booting the same disk again with a fresh root in memory, the original password and certificate worked without enrolling the user again.
+
+The separate timing run at `650af5198` used `rdp-measure` on FreeRDP 3.34.0, TCP, 1366x768, AVC444v2 and OpenH264. It typed 100 letters per row with `rdp-measure -q 40 -n 100 type`. A private bridge joined the client to a second virtio network device through a TAP interface, without a TCP relay between them. The impaired run put netem on the client's link and the TAP, each with 30 ms delay, 5 Mbit/s and 1% loss. The two directions dropped 3 and 5 packets at the 30 fps ceiling and 4 and 3 packets at the 60 fps ceiling.
+
+| Frame ceiling | Line | Letters answered | Median ms | p95 | p99 | Most |
+|---:|---|---:|---:|---:|---:|---:|
+| 30 | unshaped | 100 of 100 | 50.7 | 58.7 | 95.9 | 267.7 |
+| 30 | 60 ms, 5 Mbit/s, 1% loss each way | 100 of 100 | 112.1 | 261.8 | 772.4 | 1349.8 |
+| 60 | unshaped | 100 of 100 | 53.5 | 77.9 | 232.5 | 247.2 |
+| 60 | 60 ms, 5 Mbit/s, 1% loss each way | 100 of 100 | 111.8 | 168.0 | 196.8 | 205.9 |
+
+Each row is one run. The unshaped and impaired lines at each ceiling used the same memory desktop. These runs measure typing and client decode. Motion, GPU encoding, Tailscale and the Windows comparison are still open. The versions read on the client machines were Windows Remote Desktop Connection 10.0.26100.8875 and Windows App for Mac 11.4.5 (3151). Neither connection was run.
+
+The TCP relay also passed 25 letters on the 60 ms line after `line.sh -t` was fixed to open its socket relative to scratch. Its median was 121.8 ms and its p95 was 141.4 ms. Those losses met the relay's connection, so the row is separate from the table.

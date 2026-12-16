@@ -9,9 +9,10 @@ in
     listenAddress = "127.0.0.1";
   };
   rach2.desktop.autologin = lib.mkForce null;
+  rach2.root.inMemory = true;
   users.users.rdptest = {
     isNormalUser = true;
-    initialHashedPassword = "$6$x$x";
+    hashedPassword = "$6$x$x";
   };
   environment.systemPackages = [ pkgs.shadow ];
 
@@ -34,8 +35,10 @@ in
         openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=rach2-rdp-test \
           -keyout /var/lib/rdp/key.pem -out /var/lib/rdp/cert.pem
       fi
-      openssl rand -hex 16 > /run/rdp-fixture/password
-      rdp-cred add -s rdptest < /run/rdp-fixture/password
+      if [ ! -s /var/lib/rdp/credentials ]; then
+        openssl rand -hex 16 > /run/rdp-fixture/password
+        rdp-cred add -s rdptest < /run/rdp-fixture/password
+      fi
       openssl x509 -in /var/lib/rdp/cert.pem -noout -fingerprint -sha256 \
         > /run/rdp-fixture/fingerprint
     '';

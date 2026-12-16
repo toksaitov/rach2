@@ -8,6 +8,7 @@ argument. The boot and the SSH forward are private to this invocation.
 import os
 from pathlib import Path
 import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -38,19 +39,21 @@ class Guest:
         self.master = None
         self.ssh = []
         self.port = spare_port()
+        self.password = None
 
     def driver(self, *args):
         """Run a command of the installed desktop's driver."""
-        subprocess.run(["sh", DRIVER, *args], env=self.env, check=True)
+        subprocess.run(["sh", DRIVER, *args], env=self.env, stdin=subprocess.DEVNULL, check=True)
 
     def command(self, command):
         """Run a command in the guest over the retained SSH connection."""
-        return subprocess.check_output([*self.ssh, command], cwd=self.state, text=True).strip()
+        return subprocess.check_output([*self.ssh, command], cwd=self.state,
+                                       stdin=subprocess.DEVNULL, text=True).strip()
 
     def start(self):
         """Boot to the local greeter and forward the guest's loopback RDP."""
         self.driver("start")
-        ssh = ["ssh", "-i", str(self.state / "key"), "-o", "BatchMode=yes",
+        ssh = ["ssh", "-F", "/dev/null", "-i", str(self.state / "key"), "-o", "BatchMode=yes",
                "-o", "StrictHostKeyChecking=no", "-o",
                f"UserKnownHostsFile={self.state / 'known_hosts'}", "-p",
                (self.state / "port").read_text().strip()]
@@ -60,11 +63,12 @@ class Guest:
             [*ssh, "-MN", "-o", "ExitOnForwardFailure=yes", "-o",
              "PermitLocalCommand=yes", "-o", "LocalCommand=echo ready",
              "-L", f"127.0.0.1:{self.port}:127.0.0.1:3389", *route],
-            cwd=self.state, stdout=subprocess.PIPE, text=True)
+            cwd=self.state, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
         if self.master.stdout.readline().strip() != "ready":
             raise RuntimeError("the SSH port forward did not start")
         self.command("systemctl is-active rdpd desktop-greeter")
-        self.password = self.command("cat /run/rdp-fixture/password")
+        if self.password is None:
+            self.password = self.command("cat /run/rdp-fixture/password")
         self.fingerprint = self.command("cat /run/rdp-fixture/fingerprint").split("=", 1)[1]
         print("rdp-installed: listener ready before a local login")
 
@@ -74,6 +78,7 @@ class Guest:
             if self.master is not None:
                 self.master.terminate()
                 self.master.wait()
+                self.master = None
         finally:
             self.driver("stop")
 
@@ -150,6 +155,23 @@ def fallback(guest):
     print("rdp-installed: progressive and bitmap fallbacks passed")
 
 
+def reboot(guest):
+    """Use the same password and certificate after a new memory root boots."""
+    fingerprint = guest.fingerprint
+    guest.stop()
+    guest.start()
+    guest.command('test "$(findmnt -no FSTYPE /)" = tmpfs && test ! -e /run/rdp-fixture/password')
+    if guest.fingerprint != fingerprint:
+        raise RuntimeError("the server certificate changed across the reboot")
+    guest.client("frame")
+    print("rdp-installed: certificate and enrolment survived a memory-root reboot")
+
+
+def stop_on_signal(signum, _frame):
+    """Unwind the case so its guest and forwarding process are stopped."""
+    sys.exit(128 + signum)
+
+
 def main():
     """Run the installed listener's case and shut down its guest on exit."""
     if len(sys.argv) != 2:
@@ -157,6 +179,8 @@ def main():
     probe = Path(sys.argv[1]).resolve()
     if not os.access(probe, os.X_OK):
         sys.exit(f"rdp-installed: cannot execute {probe}")
+    signal.signal(signal.SIGHUP, stop_on_signal)
+    signal.signal(signal.SIGTERM, stop_on_signal)
     scratch = ROOT / "build/tmp"
     scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="rdp-installed.", dir=scratch) as directory:
@@ -166,6 +190,7 @@ def main():
             accounts(guest)
             desktop(guest)
             fallback(guest)
+            reboot(guest)
         except (OSError, RuntimeError, subprocess.CalledProcessError):
             for name in ("qemu.log", "serial.log"):
                 log = guest.state / name
