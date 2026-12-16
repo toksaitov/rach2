@@ -1,0 +1,52 @@
+Rach2's change to xfce4-panel 4.20.8: the panel's layer surface maps with no
+keyboard interactivity and asks for it on demand only once the pointer has
+entered the panel, until the panel next hides.
+
+labwc 0.20.2 gives the keyboard to an on-demand layer surface of the top or
+overlay layer as it maps (handle_map in src/layers.c). An intelligently
+autohiding panel hides while a maximized window is active and maps again when
+another window becomes active, so without this change a window that opens
+over a maximized one, or a window just unmaximized, loses the keyboard to the
+panel.
+---
+--- a/panel/panel-window.c
++++ b/panel/panel-window.c
+@@ -713,7 +713,8 @@
+   if (gtk_layer_is_supported ())
+     {
+       gtk_layer_init_for_window (GTK_WINDOW (window));
+-      gtk_layer_set_keyboard_mode (GTK_WINDOW (window), GTK_LAYER_SHELL_KEYBOARD_MODE_ON_DEMAND);
++      /* no keyboard until the pointer comes, see panel_window_enter_notify_event () */
++      gtk_layer_set_keyboard_mode (GTK_WINDOW (window), GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
+       gtk_layer_set_exclusive_zone (GTK_WINDOW (window), -1);
+       gtk_layer_set_namespace (GTK_WINDOW (window), "xfce4-panel");
+     }
+@@ -1164,6 +1165,18 @@
+ {
+   PanelWindow *window = PANEL_WINDOW (widget);
+ 
++#ifdef HAVE_GTK_LAYER_SHELL
++  /* A compositor may give the keyboard to an on-demand layer surface as it
++   * maps, as labwc does in the top layer, and an autohiding panel maps each
++   * time it shows: when a window that is not maximized becomes active over
++   * a maximized one, the panel would take the keyboard from it. So the
++   * panel maps with no keyboard, asks for it on demand once the pointer is
++   * on it, so that a click gives a plugin's entry the keys, and asks no
++   * more when it hides, see panel_window_hide (). */
++  if (gtk_layer_is_supported ())
++    gtk_layer_set_keyboard_mode (GTK_WINDOW (widget), GTK_LAYER_SHELL_KEYBOARD_MODE_ON_DEMAND);
++#endif
++
+   /* update autohide status */
+   if (event->detail != GDK_NOTIFY_INFERIOR
+       && window->autohide_block == 0)
+@@ -2139,6 +2152,9 @@
+   window->do_not_restart_on_unmap = TRUE;
+ 
+   GTK_WIDGET_CLASS (panel_window_parent_class)->hide (widget);
++
++  /* map again with no keyboard, see panel_window_enter_notify_event () */
++  gtk_layer_set_keyboard_mode (GTK_WINDOW (widget), GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
+ }
+ 
+ 
