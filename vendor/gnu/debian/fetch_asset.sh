@@ -21,7 +21,9 @@ asset()
     source=$file
     if [ ! -f "$file" ]; then
         part=$(mktemp "$file.part.XXXXXX")
-        curl -sSfL --retry 3 -o "$part" "$3"
+        # A connection below 10 kB/s for 30 s is given up and tried again.
+        curl -sSfL --connect-timeout 30 --speed-limit 10000 --speed-time 30 --retry 5 \
+            -o "$part" "$3"
         source=$part
     fi
     make -s -C "$REPO" build/tools/verify/sha256 || return 1
