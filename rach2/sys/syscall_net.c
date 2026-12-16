@@ -642,7 +642,8 @@ static int ip_protocol_ok(int type, int protocol)
  * IPv6, either with SOCK_DGRAM and ICMP or ICMPv6, AF_PACKET with
  * SOCK_DGRAM, and
  * AF_NETLINK with SOCK_RAW or SOCK_DGRAM, which are one thing, since the
- * kernel's answers are datagrams: `*type` is set to SOCK_DGRAM for it. An
+ * kernel's answers are datagrams: `*type` is set to SOCK_DGRAM for it, and
+ * `netlink_raw` keeps the one asked for, which SO_TYPE reports. An
  * ICMP datagram socket (raw.h) is made as a raw one: `*type` is set to
  * SOCK_RAW and `*echo` to 1, and any caller may open it. The other raw and
  * packet forms need a privileged caller (-EPERM); a netlink protocol
@@ -731,6 +732,7 @@ static int32_t do_socket(int domain, int type, int protocol)
     struct socket *sock;
     fd_entry_t *entry;
     int echo;
+    int made = type;
     int32_t rc = socket_kind(domain, &type, protocol, &echo);
     int fd;
 
@@ -755,6 +757,7 @@ static int32_t do_socket(int domain, int type, int protocol)
             socket_unref(sock);
             return opened;
         }
+        sock->netlink_raw = made == SOCK_RAW;
     }
     if (type == SOCK_RAW && (protocol == IPPROTO_ICMP || domain == AF_INET6)) {
         int reg;
@@ -3453,7 +3456,7 @@ static int32_t sock_int_get(struct socket *sock, int optname, int *v)
 
     switch (optname) {
     case SO_TYPE:
-        *v = raw_echo_id(sock) >= 0 ? SOCK_DGRAM : sock->type;
+        *v = raw_echo_id(sock) >= 0 ? SOCK_DGRAM : sock->netlink_raw ? SOCK_RAW : sock->type;
         break;
     case SO_ERROR:
         flags = net_lock();
