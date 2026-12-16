@@ -1,12 +1,14 @@
 /*
  * nixcheck.c: a case of one of the scripts that boot a NixOS on Rach2 in QEMU
- * and type at its console, or that share the host's files and store with
- * guests. The arguments name the suite and the script's case, which is the
- * case host.SUITE.NAME, NAME having a dash where the script's has an
- * underscore (tests/cases/host.nix-boot.json, host.nix-systemd.json,
+ * and type at its console, that share the host's files and store with
+ * guests, or that cut the power at points of a logged run of a load. The
+ * arguments name the suite and the script's case, which is the case
+ * host.SUITE.NAME, NAME having a dash where the script's has an underscore
+ * (tests/cases/host.nix-boot.json, host.nix-systemd.json,
  * host.nix-generations.json, host.nix-containers.json,
- * host.installed-tailscale.json, host.installed-desktop.json and
- * host.virtiofs.json); the script's pass is the case's assertion.
+ * host.installed-tailscale.json, host.installed-desktop.json,
+ * host.virtiofs.json and host.ext2cut.json); the script's pass is the case's
+ * assertion.
  *
  * A Python script waits for a machine as long as it runs, --patient being
  * given, so that the bounds of the case are etude's alone; a shell script,
@@ -39,6 +41,7 @@ static const struct script {
     {"installed-desktop", "tests/system/installed-desktop/check.py", "build/nix/desktop-check.disk",
      1, "desktop"},
     {"virtiofs", "tests/system/virtiofs/run.sh", NULL, 1, "virtiofs"},
+    {"ext2cut", "tests/system/ext2cut/check.py", NULL, 1, "ext2cut"},
 };
 
 /** Copy the last line the script printed, its verdict, into `why` of `size`
