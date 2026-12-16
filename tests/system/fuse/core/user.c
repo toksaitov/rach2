@@ -160,7 +160,7 @@ static void entry(int fd, const struct fuse_in *in, const char *rel)
 }
 
 /** Answer 0 or the errno of a backing call that returned `rc`. */
-static void status(int fd, const struct fuse_in *in, int rc)
+static void answer_rc(int fd, const struct fuse_in *in, int rc)
 {
     answer(fd, in, rc == 0 ? 0 : -errno, NULL, 0);
 }
@@ -289,7 +289,7 @@ static void do_remove(int fd, const struct fuse_in *in, size_t bytes)
 
     child(rel, in->nodeid, name_at(in, bytes, 0));
     backing(full, rel);
-    status(fd, in, in->opcode == FUSE_RMDIR ? rmdir(full) : unlink(full));
+    answer_rc(fd, in, in->opcode == FUSE_RMDIR ? rmdir(full) : unlink(full));
 }
 
 /** Give every node at or below `from` its path below `to`. */
