@@ -1,0 +1,121 @@
+.Dd December 16, 2026
+.Dt PACKAGES 7
+.Os
+.Sh NAME
+.Nm packages
+.Nd install, update and remove programs on the installed system
+.Sh DESCRIPTION
+The installed NixOS system keeps its packages in one store,
+.Pa /nix/store ,
+which Nix's daemon fills for every account.
+Each account has a profile of its own, the programs it installed, in
+.Pa ~/.nix-profile/bin ,
+which its
+.Ev PATH
+and the desktop's menu read.
+An account installs and removes its own programs without root's password,
+and another account's programs do not change with them.
+A package is fetched once, from the package cache on the Mac or from
+NixOS's, and checked against its signature; two accounts that install the
+same one share it.
+The programs that the system's configuration names are root's to change;
+.Xr rach2-generation 8
+has those steps.
+.Ss Installing
+.Dl nix profile add nixpkgs#geany
+.Pp
+.Ql nixpkgs
+is the catalogue the system was built from, which the store holds, so the
+command downloads only the package.
+The first install from it may take a minute or more, while Nix writes down
+how the package and all it depends on are built; later ones take seconds.
+.Pp
+To install only when the store's volume holds the package and its reserve,
+before anything is downloaded:
+.Dl rach2-profile add nixpkgs#sage
+.Pp
+.Xr rach2-profile 1
+says what it counts.
+.Pp
+Another catalogue, such as an older revision, is added to the account's own
+registry, which comes before the system's:
+.Dl nix registry add nixpkgs github:NixOS/nixpkgs/REVISION
+.Dl nix registry remove nixpkgs
+.Ss Updating, going back and removing
+.Bl -tag -width Ds
+.It Ic nix profile upgrade geany
+Install the version the catalogue has now; a program already open goes on
+running the old one.
+.Ql nix profile upgrade --all
+updates every program.
+.It Ic nix profile rollback
+Return to the profile as it was before the last change.
+.Ql nix profile history
+lists the versions, and
+.Ql nix profile rollback --to N
+returns to one of them.
+.It Ic nix profile remove geany
+Take the program out of the profile.
+.It Ic nix profile list
+Show what the profile has.
+.El
+.Ss Freeing space
+A profile's earlier versions keep their programs.
+.Ql nix profile wipe-history
+forgets them, and
+.Ql nix profile wipe-history --older-than 30d
+those older than a month.
+Then root collects what nothing uses any more:
+.Dl df -h /nix
+.Dl nix-collect-garbage
+.Dl df -h /nix
+.Pp
+The collector keeps every profile's versions, the system's generations, and
+every package that a running program uses, as its executable, a library it
+loaded, a file it holds open, a path in its environment or its directory;
+those go at a collection after the program has ended.
+It does not take a package that is being installed.
+.Ql nix-collect-garbage --delete-older-than 30d
+also forgets the system profile's and root's versions older than a month.
+.Ss Building
+A package that no cache has is built on the machine, in a sandbox: with IDs
+no account has, a terminal and a process space of its own, none of the
+accounts' files, and no network.
+A build that asks for no sandbox is refused, and an account cannot turn the
+sandbox off.
+.Ss After an interruption
+An install that Ctrl-C, the end of the daemon or a power cut stops leaves
+nothing half installed: the path it was fetching is not valid, and the next
+install of it fetches it again.
+The profile is changed in one step, after the package is in.
+A restart of the daemon, as a switch to new settings of Nix makes, lets the
+installs that run finish.
+Root checks the store and the database against what they record, and fetches
+again what differs:
+.Dl nix-store --verify --check-contents
+.Dl nix-store --verify --check-contents --repair
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa ~/.nix-profile
+The account's profile, a link to
+.Pa ~/.local/state/nix/profiles/profile .
+.It Pa /etc/nix/nix.conf
+The daemon's settings, from the system's configuration.
+.It Pa /etc/nix/cache.conf
+The Mac's address, where the machine has one.
+.It Pa /etc/nix/registry.json
+The system's catalogue.
+.El
+.Sh DIAGNOSTICS
+.Bl -diag
+.It warning: ignoring the client-specified setting 'NAME', because it is a restricted setting and you are not a trusted user
+Only root changes the daemon's settings.
+.It error: derivation 'PATH' has '__noChroot' set, but that's not allowed when 'sandbox' is 'true'
+A build that asks for no sandbox.
+.It error: user 'NAME' is not allowed to connect to the Nix daemon
+In the daemon's journal: a system account.
+.El
+.Sh SEE ALSO
+.Xr rach2-profile 1 ,
+.Xr services 7 ,
+.Xr rach2-generation 8

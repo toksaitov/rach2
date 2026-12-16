@@ -17,7 +17,9 @@ let
       (lib.fileset.maybeMissing ../../krffs/shadow)
       (lib.fileset.maybeMissing ../../krffs/test_authorized_keys)
       ../../man/man1/rach2-language.1
+      ../../man/man1/rach2-profile.1
       ../../man/man1/tailscale.1
+      ../../man/man7/packages.7
       ../../man/man8/bootctl.8
       ../../man/man8/nix-init.8
       ../../man/man8/rach2-containers.8

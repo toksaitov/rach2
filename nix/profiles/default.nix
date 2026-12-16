@@ -51,4 +51,10 @@
     };
   };
   systemd.services.nix-daemon.serviceConfig.Delegate = "yes";
+
+  environment.systemPackages = [
+    (pkgs.runCommand "rach2-packages-page" { } ''
+      install -Dm644 ${../../man/man7/packages.7} $out/share/man/man7/packages.7
+    '')
+  ];
 }
