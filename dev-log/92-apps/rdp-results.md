@@ -172,3 +172,16 @@ The GPU draws a desktop that has no screen, so the private desktop can be drawn 
 * The render ring retired 3 requests for the first check and 49 for the second, with no reset.
 
 The first run of the second check failed in our own capture: wlroots offers a GLES buffer red first, and the `wayland` source took blue first alone. The source takes both since 55252a88d8. The RDP server's Xfce still sets `WLR_RENDERER=pixman` (`nix/rdp-server/xfce.nix`), so no remote desktop has met the fault.
+
+## Windows App's first picture, 2026-12-17
+
+At 02:38 Windows App 11.4.5 (3151) on macOS dropped its connection to the Lenovo as the first picture arrived. The manager recorded the original server, `e9edab1f91`, with rdp-probe. All 44 AVC444v2 commands had the substream lengths, LC bits and regions specified by MS-RDPEGFX. The GPU's first PPS started 43 bytes after the SPS start code, past the app's 39-byte search window. In the software run the app passed VideoToolbox a sample of 104,834 bytes for an 86,207-byte IDR. The recorded libx264 stream decoded when the two views were passed to VideoToolbox one at a time. [Task 6383](https://github.com/toksaitov/rach2/issues/6383)
+
+At 03:02 the manager repeated the recordings on the Lenovo trial with the package from `282e524e52`. The commands carried one AVC420 picture apiece, and the Mac decoder check, with the app's parameter-set search, decoded every picture. The SPS and PPS sizes include their start codes.
+
+| Encoder | Requested | Visible | Coded | SPS bytes | PPS bytes | Decoded |
+| --- | --- | --- | --- | ---: | ---: | ---: |
+| VA upload | 1496x827 | 1496x826 | 1504x832 | 32 | 8 | 4 of 4 |
+| VA upload | 1280x720 | 1280x720 | 1280x720 | 32 | 8 | 4 of 4 |
+| libx264 | 1496x827 | 1496x826 | 1504x832 | 31 | 8 | 12 of 12 |
+| libx264 | 1280x720 | 1280x720 | 1280x720 | 31 | 8 | 7 of 7 |
