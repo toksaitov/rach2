@@ -42,6 +42,7 @@ enum vnode_kind {
     VNODE_PROC_NET_ARP,       /* /proc/net/arp: the address cache */
     VNODE_PROC_NET_TCP,       /* /proc/net/tcp: the connection pool */
     VNODE_PROC_FILESYSTEMS,   /* /proc/filesystems: what mount(2) accepts */
+    VNODE_PROC_DEVICES,       /* /proc/devices: the major numbers in use */
     VNODE_PROC_LOOP,          /* /proc/loop: the files attached to devices */
     VNODE_PROC_INTERRUPTS,    /* /proc/interrupts: the count on each vector */
     VNODE_PROC_CONSOLE,       /* /proc/console: the serial receive path's counters */
@@ -203,6 +204,7 @@ const char *synth_ns_name(int kind);
 /* /proc/<pid>/autogroup, the id and nice value of the process's session
  * group, whose nice value a write sets. */
 #define SYNTH_PROC_AUTOGROUP     78
+#define SYNTH_PROC_DEVICES       79
 
 /* The pid of /proc/self and /dev/fd, which procfs takes as the caller's
  * (`procfs_resolve_pid`), and the tid of /proc/thread-self, which it takes
