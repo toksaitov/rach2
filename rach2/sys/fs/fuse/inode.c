@@ -610,7 +610,7 @@ static uint32_t caller_umask(void)
  * umask that each creation also carries itself. */
 static uint32_t masked(const struct fuse_conn *fc, uint32_t mode)
 {
-    return fuse_conn_flags(fc, 0) & FUSE_DONT_MASK ? mode : mode & ~caller_umask();
+    return (fuse_conn_flags(fc, 0) & FUSE_DONT_MASK) ? mode : mode & ~caller_umask();
 }
 
 int fuse_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, uint32_t rdev,
