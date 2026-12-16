@@ -44,7 +44,8 @@ The same `LINK/bin` has what it takes to use a remote desktop as a person does, 
 
 ```sh
 PATH=$PWD/LINK/bin:$PATH
-export DISPLAY=:7
+mkdir -p build/rdp-client
+export DISPLAY=:7 HOME=$PWD/build/rdp-client
 Xvfb :7 -screen 0 1400x800x24 -nolisten tcp &
 openbox &
 sdl-freerdp /v:HOST /u:USER /size:1280x720 /cert:tofu -multitransport /from-stdin:force < PASSWORD-FILE &
@@ -54,6 +55,11 @@ scrot -o picture.png
 ```
 
 `/from-stdin` reads the password from a file of the user's alone, so that no command line shows it. The window needs openbox, or it gets no keys. `xfreerdp` showed the desktop here and passed no key or click on. Put `line.sh` with its options before `sdl-freerdp` to use the desktop over a poor line.
+
+* FreeRDP keeps the servers' certificates under `HOME`, so the client has one of its own. `/cert:tofu` says that a new server's key "has changed", and goes on.
+* A wrong password leaves the client's own window, with "Logon failed" in it.
+* To paste what the remote desktop copied, start `xterm -xrm '*selectToClipboard: true'` on the same screen and press Shift+Insert in it.
+* A user has one desktop, so `rdp-measure` takes it from the window, whose client ends. It is the same desktop when the window connects again.
 
 ## Results
 
