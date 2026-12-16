@@ -11,13 +11,13 @@
 # the two rounds byte-identical, and writes manifest.txt recording the
 # container digest, the snapshot identifier, every package the install
 # added with its version, the three GRUB packages' .deb digests, the tool
-# version, each command's module list, the two embedded configurations'
-# digests, and each output's size and digest. The container digest and the
-# snapshot identifier name the regeneration's inputs exactly; a future run
-# with the same two produces the same bytes without depending on what the
-# archive holds that day. Replacing the committed artifacts and manifest is a
-# reviewed change, and the GRUB suites must pass on the result before it
-# lands.
+# version, each command's module list, the digests of the two files the
+# embedded configurations come from, and each output's size and digest. The
+# container digest and the snapshot identifier name the regeneration's inputs
+# exactly; a future run with the same two produces the same bytes without
+# depending on what the archive holds that day. Replacing the committed
+# artifacts and manifest is a reviewed change, and the GRUB suites must pass
+# on the result before it lands.
 #
 # Usage: sh vendor/grub/regen_grub.sh
 #
@@ -41,8 +41,14 @@ command -v docker >/dev/null 2>&1 || {
     exit 1
 }
 
-EMBED="$REPO/tools/image/grub-embed.cfg"
-EFI_EMBED="$REPO/tools/image/grub-efi-embed.cfg"
+# The two configurations are kept with their comments in tools/image/, and
+# what the images embed is a copy of each without its comment and blank lines,
+# made below.
+EMBED_SRC="$REPO/tools/image/grub-embed.cfg"
+EFI_EMBED_SRC="$REPO/tools/image/grub-efi-embed.cfg"
+CFG_DIR="$REPO/build/grub-regen/cfg"
+EMBED="$CFG_DIR/grub-embed.cfg"
+EFI_EMBED="$CFG_DIR/grub-efi-embed.cfg"
 # Every BIOS core can start a kernel by Multiboot and by Multiboot 2, and has
 # the driver that sets a graphics mode through the video BIOS (VBE), so that a
 # menu entry can hand the kernel a framebuffer, as the EFI image does from the
@@ -137,8 +143,8 @@ round() {
     make -s -C "$REPO" build/tools/verify/sha256 || exit 1
     {
         cat "$out/manifest.head"
-        printf 'embed-cfg %s\n' "$("$SHA" "$EMBED" | awk '{print $1}')"
-        printf 'efi-embed-cfg %s\n' "$("$SHA" "$EFI_EMBED" | awk '{print $1}')"
+        printf 'embed-cfg %s\n' "$("$SHA" "$EMBED_SRC" | awk '{print $1}')"
+        printf 'efi-embed-cfg %s\n' "$("$SHA" "$EFI_EMBED_SRC" | awk '{print $1}')"
         for a in $ARTIFACTS; do
             printf 'artifact %s %s %s\n' "$a" \
                 "$(wc -c < "$out/$a" | tr -d ' ')" \
@@ -148,16 +154,23 @@ round() {
     rm -f "$out/manifest.head"
 }
 
-# GRUB reads the two embedded configurations with its rescue parser, where a
-# quote mark in a comment or a missing command loses the recovery path with no
-# message, so cfgcheck checks both before any image is built from them.
+R1="$REPO/build/grub-regen/round1"
+R2="$REPO/build/grub-regen/round2"
+rm -rf "$REPO/build/grub-regen"
+
+# GRUB runs an embedded configuration with its rescue parser, which has no
+# comments and prints an error for every line that begins with a hash mark,
+# on the screen before the menu. So the images embed each file without its
+# comment and blank lines. A quote mark or a missing command in what is
+# embedded loses the recovery path with no message, so cfgcheck checks the
+# copies, the very text the images embed, before any image is built.
+mkdir -p "$CFG_DIR"
+sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d' "$EMBED_SRC" > "$EMBED"
+sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d' "$EFI_EMBED_SRC" > "$EFI_EMBED"
 make -s -C "$REPO" build/tools/inspect/cfgcheck
 "$REPO/build/tools/inspect/cfgcheck" grubembed "$EMBED"
 "$REPO/build/tools/inspect/cfgcheck" grubefi "$EFI_EMBED"
 
-R1="$REPO/build/grub-regen/round1"
-R2="$REPO/build/grub-regen/round2"
-rm -rf "$REPO/build/grub-regen"
 echo "regen_grub: round 1"
 round "$R1"
 echo "regen_grub: round 2"
