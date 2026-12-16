@@ -457,10 +457,17 @@ such as
 .Dv O_RDWR
 and
 .Dv O_NOCTTY ,
-and with no path, so that a process that does not see the slave's devpts
+without a walk, so that a process that does not see the slave's devpts
 may open it.
+The descriptor names the slave in the devpts the master was opened
+through, so that a bind mount of
+.Pa /proc/self/fd/ Ns Ar N
+reaches it.
 A locked slave is
 .Er EIO .
+.It Dv TCGETS , TCSETS , TCSETSW , TCSETSF
+Read or set the slave's termios, as do their termios2 and termio
+kin, as on Linux.
 .It Dv TIOCGWINSZ , TIOCSWINSZ
 Read or replace the slave's window size.
 A new size sends

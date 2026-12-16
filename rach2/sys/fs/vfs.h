@@ -1302,6 +1302,15 @@ const struct vfs_type *vfs_type_at(int idx);
  * walk may sleep. */
 int vfs_pts_beside(const struct vfs_ref *dir);
 
+/** The node of the slave numbered `number` in the devpts whose ptmx a
+ * master was opened through on `mnt`, held in `out`, and in `*path` its path
+ * from the root of the mount table, from the heap, or NULL with no room: on
+ * `mnt` itself for a devpts, or at "pts/N" from the root of any other, as
+ * Linux's `devpts_ptmx_path` finds the peer's mount for TIOCGPTPEER. 0, or a
+ * negative errno with nothing held, -ENOENT when no devpts holds the name.
+ * Not under a mount's lock: the walk may sleep. */
+int vfs_pts_peer(struct vfs_mount *mnt, int number, struct vfs_ref *out, char **path);
+
 /* The most types `vfs_register_type` adds to the built-in ones. */
 #define VFS_REGISTERED_TYPES 16
 
