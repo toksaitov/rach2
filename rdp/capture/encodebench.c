@@ -171,6 +171,9 @@ static int record(struct run *run, const struct rdp_frame *frame, uint64_t acqui
            age(acquired, frame->time_ns), age(time.converted_ns, frame->time_ns),
            age(time.encoded_ns, frame->time_ns), run->stream ? age(now_ns(), frame->time_ns) : -1,
            time.downloaded, time.copied, bytes, encoded.keyframe);
+    /* A test reads the rows while the run goes on. */
+    if (fflush(stdout))
+        return -EIO;
     run->written += bytes;
     return 0;
 }
@@ -184,6 +187,7 @@ static int measure(struct run *run, unsigned count)
     unsigned i;
 
     puts("frame,encoder,source,width,height,capture_us,convert_us,encode_us,sink_us,download_bytes,upload_bytes,bitstream_bytes,idr");
+    fflush(stdout);
     for (i = 0; i < count; i++) {
         struct timespec wake = {next / 1000000000u, next % 1000000000u};
         struct rdp_frame frame;
