@@ -3,8 +3,8 @@
  * it as an unprivileged account with the client's socket and a control
  * socket to rdpd; it speaks the protocol with FreeRDP, forwards the
  * client's NTLMv2 response to rdpd to check, and once the client has logged
- * on carries frames, input, the pointer, sound and the clipboard between the
- * client and the user's session.
+ * on carries frames, input, the pointer, sound, the clipboard and the client's
+ * files between the client and the user's session.
  */
 
 #define _GNU_SOURCE
@@ -130,6 +130,7 @@ static int read_setup(struct conn *c, char **cert, char **key)
                 goto fail;
             c->graphics.fps = s->fps;
             c->link.enabled = s->udp != 0;
+            c->clip.ways = s->clip & (RDP_CLIP_IN | RDP_CLIP_OUT);
             continue;
         }
         if (c->msg->hdr.type != RDP_MSG_PEM || !c->graphics.fps)
@@ -406,7 +407,7 @@ static void session_dispatch(struct conn *c, struct rdp_msg *m)
         break;
     case RDP_MSG_CLIP_OFFER:
     case RDP_MSG_CLIP_ASK:
-    case RDP_MSG_CLIP_TEXT:
+    case RDP_MSG_CLIP_DATA:
         clip_from_session(c, m);
         break;
     case RDP_MSG_AUDIO:
@@ -472,10 +473,10 @@ static int attach(struct conn *c)
     h.width = q.width;
     h.height = q.height;
     h.layout = q.layout;
-    h.flags = RDP_HELLO_AUDIO | RDP_HELLO_CLIP;
+    h.flags = RDP_HELLO_AUDIO | (c->clip.ways ? RDP_HELLO_CLIP : 0);
     memcpy(h.client, q.client, sizeof(h.client));
     if (conn_send_session(c, RDP_MSG_HELLO, &h, sizeof(h)) < 0 ||
-        conn_send_session(c, RDP_MSG_REQUEST, &req, sizeof(req)) < 0)
+        conn_send_session(c, RDP_MSG_REQUEST, &req, sizeof(req)) < 0 || files_start(c) < 0)
         return -1;
     c->requested = 1;
     deadline = conn_now_ns() + (uint64_t)ANSWER_MS * 1000000ULL;
@@ -548,6 +549,7 @@ static BOOL on_activate(freerdp_peer *peer)
         sound_open(c);
     if (c->clip.ctx && !c->clip.opened)
         clip_open(c);
+    drives_open(c);
     return TRUE;
 }
 
@@ -701,6 +703,9 @@ static BOOL conn_context_new(freerdp_peer *peer, rdpContext *context)
     c->peer = peer;
     c->ctl = CTL_FD;
     c->sess = -1;
+    c->files.sock = -1;
+    c->files.next_id = 1;
+    pthread_mutex_init(&c->files.lock, NULL);
     c->msg = malloc(sizeof(*c->msg));
     if (!c->msg)
         return FALSE;
@@ -726,6 +731,7 @@ static void conn_context_free(freerdp_peer *peer, rdpContext *context)
     disp_free(c);
     sound_free(c);
     clip_free(c);
+    files_close(c);
     video_free(c);
     if (c->vcm && c->vcm != INVALID_HANDLE_VALUE)
         WTSCloseServer(c->vcm);
@@ -891,6 +897,8 @@ static void serve(struct conn *c)
             h[n++] = ev;
         if ((ev = sound_event(c)))
             h[n++] = ev;
+        if ((ev = files_event(c)))
+            h[n++] = ev;
         status = WaitForMultipleObjects(n, h, FALSE, loop_timeout(c, blocked_since));
         if (status == WAIT_FAILED)
             break;
@@ -907,6 +915,7 @@ static void serve(struct conn *c)
         coreinput_poll(c);
         if (video_poll(c) < 0 || sound_poll(c) < 0)
             break;
+        files_poll(c);
         link_tick(c);
         if (c->bye)
             break;
@@ -1034,6 +1043,7 @@ int main(void)
     }
     c = (struct conn *)peer->context;
     c->graphics.fps = setup.graphics.fps;
+    c->clip.ways = setup.clip.ways;
     if (configure(peer, cert, key) < 0 || link_init(c, setup.link.enabled) < 0)
         goto out;
     c->ctl_event = CreateFileDescriptorEventA(NULL, FALSE, FALSE, c->ctl, WINPR_FD_READ);

@@ -7,6 +7,7 @@
 
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <math.h>
 #include <poll.h>
@@ -21,10 +22,12 @@
 #include <sys/timerfd.h>
 
 #include "capture.h"
+#include "cliptypes.h"
 #include "desktop.h"
 #include "keymap.h"
 #include "memdesk.h"
 #include "proto.h"
+#include "start.h"
 
 #define LISTEN_FD     3
 /* The desktop's size before a client gives its own. */
@@ -51,7 +54,15 @@ struct session {
     uint64_t audio_phase; /* samples of the tone played */
     unsigned char pcm[AUDIO_FRAMES * 2 * sizeof(int16_t)];
     size_t pcm_len;
+
+    /* The client's clipboard, of which one kind at a time is asked for. */
+    uint32_t clip_wanted;
+    uint32_t clip_asked;
+    int clip_stale; /* the client copied anew since it was asked */
     struct rdp_msg_buf clip_in;
+    uint32_t clip_out; /* the kind of the desktop's that the client waits for */
+
+    struct rdp_files files; /* what shows the client's files */
 };
 
 static struct rdp_msg msg;
@@ -79,8 +90,10 @@ static void drop_conn(struct session *s, uint32_t reason)
     s->conn_audio = 0;
     s->conn_clip = 0;
     s->cursor_sent = 0;
+    s->clip_wanted = s->clip_asked = s->clip_out = 0;
+    s->clip_stale = 0;
     if (s->desktop) {
-        s->desktop->ops->paste(s->desktop, NULL, 0);
+        s->desktop->ops->clip_left(s->desktop);
         s->desktop->ops->reset_input(s->desktop);
     }
     rdp_msg_buf_reset(&s->clip_in);
@@ -98,6 +111,103 @@ static void conn_send(struct session *s, uint32_t type, const void *body, size_t
         fprintf(stderr, "rdp-session: the connection: %s\n", strerror(-err));
         drop_conn(s, 0);
     }
+}
+
+/** Tell the connection what the desktop's clipboard has. */
+static void send_offer(struct session *s)
+{
+    struct rdp_msg_clip m = {0};
+    size_t len;
+
+    if (!s->conn_clip)
+        return;
+    if (s->desktop)
+        m.kind = s->desktop->ops->clipboard(s->desktop);
+    else if (memdesk_clipboard(s->desk, &len) && len)
+        m.kind = RDP_CLIP_TEXT;
+    conn_send(s, RDP_MSG_CLIP_OFFER, &m, sizeof(m), NULL, 0);
+}
+
+/** Send one kind of the desktop's clipboard, or nothing of it. */
+static void send_clip(struct session *s, uint32_t kind, const char *data, size_t len)
+{
+    struct rdp_msg_clip m = {kind};
+    int err;
+
+    if (s->conn < 0)
+        return;
+    err = rdp_msg_send_head(s->conn, RDP_MSG_CLIP_DATA, 0, &m, sizeof(m), data, len);
+    if (err) {
+        fprintf(stderr, "rdp-session: the connection: %s\n", strerror(-err));
+        drop_conn(s, 0);
+    }
+}
+
+/** Ask for the next kind wanted of the client's clipboard. */
+static void ask_clip(struct session *s)
+{
+    struct rdp_msg_clip m;
+
+    if (s->conn < 0 || s->clip_asked || !s->clip_wanted)
+        return;
+    m.kind = s->clip_wanted & -s->clip_wanted;
+    s->clip_wanted &= ~m.kind;
+    s->clip_asked = m.kind;
+    s->clip_stale = 0;
+    conn_send(s, RDP_MSG_CLIP_ASK, &m, sizeof(m), NULL, 0);
+}
+
+/**
+ * The client copied something. Its text is asked for at once, so that it can
+ * be pasted after the client has left; the rest when a program wants it.
+ */
+static void client_copied(struct session *s, uint32_t kinds)
+{
+    s->clip_stale = 1;
+    s->clip_wanted = kinds & RDP_CLIP_TEXT;
+    if (s->desktop)
+        s->desktop->ops->clip_offer(s->desktop, kinds);
+    ask_clip(s);
+}
+
+/** A piece of what the client's clipboard was asked for came. */
+static void client_data(struct session *s, const struct rdp_msg *m)
+{
+    const char *data;
+    size_t len = 0;
+    int r;
+
+    s->clip_in.max = sizeof(struct rdp_msg_clip) + RDP_CLIP_IMAGE_MAX;
+    r = rdp_msg_gather(&s->clip_in, m);
+    if (r == 0)
+        return;
+    data = (const char *)s->clip_in.data + sizeof(struct rdp_msg_clip);
+    if (r == 1 && s->clip_in.len > sizeof(struct rdp_msg_clip))
+        len = s->clip_in.len - sizeof(struct rdp_msg_clip);
+    if (s->clip_asked && !s->clip_stale) {
+        if (s->desktop)
+            s->desktop->ops->paste(s->desktop, s->clip_asked, len ? data : NULL, len);
+        else if (s->clip_asked == RDP_CLIP_TEXT)
+            memdesk_paste_source(s->desk, len ? data : "", len);
+    }
+    rdp_msg_buf_reset(&s->clip_in);
+    s->clip_asked = 0;
+    ask_clip(s);
+}
+
+/** The client wants one kind of the desktop's clipboard. */
+static void client_asks(struct session *s, uint32_t kind)
+{
+    const char *text;
+    size_t len;
+
+    if (s->desktop) {
+        s->clip_out = kind;
+        s->desktop->ops->clip_fetch(s->desktop, kind);
+        return;
+    }
+    text = memdesk_clipboard(s->desk, &len);
+    send_clip(s, kind, text, kind == RDP_CLIP_TEXT ? len : 0);
 }
 
 /** Send the pointer, with its image when the connection lacks it. */
@@ -200,8 +310,21 @@ static int desktop_io(struct session *s)
 
     if (events < 0)
         return events;
-    if ((events & RDP_DESKTOP_CLIP) && s->conn_clip)
-        conn_send(s, RDP_MSG_CLIP_OFFER, NULL, 0, NULL, 0);
+    if (events & RDP_DESKTOP_CLIP)
+        send_offer(s);
+    if ((events & RDP_DESKTOP_FETCHED) && s->clip_out) {
+        size_t len;
+        char *data = d->ops->clip_data(d, &len);
+        uint32_t kind = s->clip_out;
+
+        s->clip_out = 0;
+        send_clip(s, kind, data, len);
+        free(data);
+    }
+    if (events & RDP_DESKTOP_WANTED) {
+        s->clip_wanted |= d->ops->clip_wanted(d);
+        ask_clip(s);
+    }
     if (events & RDP_DESKTOP_AUDIO) {
         ssize_t n = d->ops->audio(d, s->pcm + s->pcm_len, sizeof(s->pcm) - s->pcm_len);
 
@@ -246,25 +369,15 @@ static int desk_events(struct session *s)
     e = memdesk_events(s->desk);
 
     if (e & MEMDESK_COPIED)
-        conn_send(s, RDP_MSG_CLIP_OFFER, NULL, 0, NULL, 0);
+        send_offer(s);
     if (e & MEMDESK_TONE)
         update_audio(s);
     return (e & MEMDESK_LOGOUT) != 0;
 }
 
-/** Borrow the current text from the active desktop. */
-static const char *clipboard(struct session *s, size_t *len)
-{
-    if (s->desktop)
-        return s->desktop->ops->clipboard(s->desktop, len);
-    return memdesk_clipboard(s->desk, len);
-}
-
 /** Take a connection's hello: its size, layout and wishes. */
 static void handle_hello(struct session *s, const struct rdp_msg_hello *h)
 {
-    size_t clip_len;
-
     if (s->desktop) {
         if (s->width != (int)h->width || s->height != (int)h->height)
             s->desktop->ops->resize(s->desktop, h->width, h->height);
@@ -277,9 +390,7 @@ static void handle_hello(struct session *s, const struct rdp_msg_hello *h)
     s->conn_audio = (h->flags & RDP_HELLO_AUDIO) != 0;
     s->conn_clip = (h->flags & RDP_HELLO_CLIP) != 0;
     send_cursor(s);
-    clipboard(s, &clip_len);
-    if (clip_len && s->conn_clip)
-        conn_send(s, RDP_MSG_CLIP_OFFER, NULL, 0, NULL, 0);
+    send_offer(s);
     if (s->desk)
         update_audio(s);
 }
@@ -366,27 +477,20 @@ static int conn_message(struct session *s, const struct rdp_msg *m)
         }
         break;
     case RDP_MSG_CLIP_OFFER:
-        if (d)
-            d->ops->clip_offer(d);
-        conn_send(s, RDP_MSG_CLIP_ASK, NULL, 0, NULL, 0);
+        if (rdp_msg_fits(m, sizeof(struct rdp_msg_clip)))
+            client_copied(s, ((const struct rdp_msg_clip *)b)->kind);
         break;
-    case RDP_MSG_CLIP_ASK: {
-        size_t len;
-        const char *text = clipboard(s, &len);
-
-        conn_send(s, RDP_MSG_CLIP_TEXT, text, len, NULL, 0);
+    case RDP_MSG_CLIP_ASK:
+        if (rdp_msg_fits(m, sizeof(struct rdp_msg_clip)))
+            client_asks(s, ((const struct rdp_msg_clip *)b)->kind);
         break;
-    }
-    case RDP_MSG_CLIP_TEXT:
-        s->clip_in.max = 1 << 20;
-        if (rdp_msg_gather(&s->clip_in, m) == 1) {
-            if (d)
-                d->ops->paste(d, (const char *)s->clip_in.data, s->clip_in.len);
-            else
-                memdesk_paste_source(s->desk, (const char *)s->clip_in.data, s->clip_in.len);
-            rdp_msg_buf_reset(&s->clip_in);
-        } else if (!(m->hdr.flags & RDP_MSG_MORE)) {
-            rdp_msg_buf_reset(&s->clip_in);
+    case RDP_MSG_CLIP_DATA:
+        client_data(s, m);
+        break;
+    case RDP_MSG_FILES:
+        if (m->hdr.nfds == 1) {
+            rdp_files_give(&s->files, m->fds[0]);
+            msg.fds[0] = -1;
         }
         break;
     case RDP_MSG_MIC:
@@ -463,7 +567,8 @@ static int serve(struct session *s, int sfd)
         p[n++].events = POLLIN;
         p[n].fd = s->conn;
         p[n++].events = POLLIN;
-        if (poll(p, (nfds_t)(s->conn >= 0 ? n : n - 1), -1) < 0) {
+        /* A read of the desktop's clipboard is given up in time. */
+        if (poll(p, (nfds_t)(s->conn >= 0 ? n : n - 1), s->clip_out ? 1000 : -1) < 0) {
             if (errno == EINTR)
                 continue;
             return 1;
@@ -474,6 +579,7 @@ static int serve(struct session *s, int sfd)
             if (read(sfd, &sig, sizeof(sig)) == sizeof(sig)) {
                 if (sig.ssi_signo != SIGCHLD)
                     return 0;
+                rdp_files_reap(&s->files);
                 if (s->desktop && s->desktop->ops->children(s->desktop))
                     return 0;
             }
@@ -545,6 +651,7 @@ int main(int argc, char **argv)
     }
     memset(&s, 0, sizeof(s));
     s.conn = -1;
+    rdp_files_init(&s.files);
     s.audio_timer = -1;
     signal(SIGPIPE, SIG_IGN);
     sigemptyset(&mask);
@@ -576,6 +683,7 @@ int main(int argc, char **argv)
     rc = serve(&s, sfd);
     fprintf(stderr, "rdp-session: the desktop of %s ends\n", pw ? pw->pw_name : "?");
     drop_conn(&s, rc ? RDP_BYE_ERROR : RDP_BYE_LOGOUT);
+    rdp_files_stop(&s.files);
     if (s.desktop) {
         s.desktop->ops->close(s.desktop);
     } else {

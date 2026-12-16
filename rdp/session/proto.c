@@ -13,25 +13,27 @@
 
 #include "proto.h"
 
-/** Send one packet: the header, `len` bytes of body, and `nfds` descriptors. */
-static int send_packet(int sock, const struct rdp_msg_hdr *hdr, const void *body, size_t len,
-                       const int *fds, int nfds)
+/** Send one packet: the header, the body in two parts, and `nfds` descriptors. */
+static int send_packet(int sock, const struct rdp_msg_hdr *hdr, const void *head, size_t hlen,
+                       const void *body, size_t len, const int *fds, int nfds)
 {
     union {
         struct cmsghdr align;
         char buf[CMSG_SPACE(sizeof(int) * RDP_MSG_MAX_FDS)];
     } control;
-    struct iovec iov[2];
+    struct iovec iov[3];
     struct msghdr mh;
     ssize_t n;
 
     memset(&mh, 0, sizeof(mh));
     iov[0].iov_base = (void *)hdr;
     iov[0].iov_len = sizeof(*hdr);
-    iov[1].iov_base = (void *)body;
-    iov[1].iov_len = len;
+    iov[1].iov_base = (void *)head;
+    iov[1].iov_len = hlen;
+    iov[2].iov_base = (void *)body;
+    iov[2].iov_len = len;
     mh.msg_iov = iov;
-    mh.msg_iovlen = len ? 2 : 1;
+    mh.msg_iovlen = 3;
     if (nfds > 0) {
         struct cmsghdr *cm;
 
@@ -49,7 +51,7 @@ static int send_packet(int sock, const struct rdp_msg_hdr *hdr, const void *body
     while (n < 0 && errno == EINTR);
     if (n < 0)
         return -errno;
-    if ((size_t)n != sizeof(*hdr) + len)
+    if ((size_t)n != sizeof(*hdr) + hlen + len)
         return -EMSGSIZE;
     return 0;
 }
@@ -70,12 +72,39 @@ int rdp_msg_send(int sock, uint32_t type, const void *body, size_t len, const in
         hdr.flags = piece < len ? RDP_MSG_MORE : 0;
         hdr.len = (uint32_t)piece;
         hdr.nfds = (uint32_t)nfds;
-        err = send_packet(sock, &hdr, p, piece, fds, nfds);
+        err = send_packet(sock, &hdr, NULL, 0, p, piece, fds, nfds);
         if (err)
             return err;
         p += piece;
         len -= piece;
         nfds = 0;
+    } while (len > 0);
+    return 0;
+}
+
+/** Send a message whose body begins with `head`, in pieces when it is long. */
+int rdp_msg_send_head(int sock, uint32_t type, uint32_t flags, const void *head, size_t hlen,
+                      const void *body, size_t len)
+{
+    const uint8_t *p = body;
+    struct rdp_msg_hdr hdr;
+
+    if (hlen > RDP_MSG_MAX_BODY)
+        return -EINVAL;
+    do {
+        size_t piece = len > RDP_MSG_MAX_BODY - hlen ? RDP_MSG_MAX_BODY - hlen : len;
+        int err;
+
+        hdr.type = type;
+        hdr.flags = piece < len ? RDP_MSG_MORE : flags;
+        hdr.len = (uint32_t)(hlen + piece);
+        hdr.nfds = 0;
+        err = send_packet(sock, &hdr, head, hlen, p, piece, NULL, 0);
+        if (err)
+            return err;
+        p += piece;
+        len -= piece;
+        hlen = 0;
     } while (len > 0);
     return 0;
 }
@@ -181,8 +210,10 @@ int rdp_msg_gather(struct rdp_msg_buf *buf, const struct rdp_msg *msg)
 {
     size_t need = buf->len + msg->hdr.len;
 
-    if (need > buf->max)
-        return -E2BIG;
+    if (buf->over || need > buf->max) {
+        buf->over = msg->hdr.flags & RDP_MSG_MORE;
+        return buf->over ? 0 : -E2BIG;
+    }
     if (msg->hdr.len) {
         uint8_t *p = realloc(buf->data, need ? need : 1);
 
@@ -201,4 +232,5 @@ void rdp_msg_buf_reset(struct rdp_msg_buf *buf)
     free(buf->data);
     buf->data = NULL;
     buf->len = 0;
+    buf->over = 0;
 }

@@ -1,0 +1,1297 @@
+/*
+ * files.c: rdp-files, the user's program that shows the files of the client
+ * connected to the session: its shared drives under drives/ and the files it
+ * copied under clipboard/, in a FUSE file system that only the user enters.
+ * It also reads the desktop's files that the client pastes.
+ *
+ * The session starts it with the connection's socket on descriptor 3 and it
+ * ends with that socket. One thread receives; the threads that serve the file
+ * system ask the connection and wait for their answers; one more reads the
+ * desktop's files, apart from the first, since such a file may lie on a
+ * drive shown here.
+ */
+
+#define _GNU_SOURCE
+#define FUSE_USE_VERSION 35
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <fuse.h>
+
+#include "cache.h"
+#include "local.h"
+#include "proto.h"
+#include "wire.h"
+
+#define SOCK       3
+/* The pieces of one read or write that are on their way at once. */
+#define PIECES     4
+/* How long the client may keep silent before a question fails. */
+#define SILENT_S   60
+/* The lists of copied files that are kept, above what the connection keeps. */
+#define MAX_COPIES 8
+
+/** A question to the connection that waits for its answer. */
+struct ask {
+    struct ask *next;
+    uint32_t id;
+    int done;
+    int error;
+    uint64_t value, other;
+    uint8_t *data;
+    size_t len;
+    time_t heard; /* when a part of the answer last came */
+};
+
+/** A file or directory that the client copied. */
+struct pasted {
+    char *path;     /* from the list's top, with slashes */
+    uint32_t index; /* its place in the client's list */
+    int dir;
+    uint64_t size; /* UINT64_MAX until it is asked for */
+    int64_t mtime_ns;
+};
+
+/** A list of them, in the order of their paths once it is complete. */
+struct paste {
+    struct paste *next;
+    uint32_t id;
+    int complete;
+    uint32_t count; /* that came, those left out too */
+    struct pasted *file;
+    size_t n;
+};
+
+/** A drive of the client's. */
+struct drive {
+    struct drive *next;
+    uint32_t id;
+    char name[256];
+};
+
+/** What a path in the file system names. */
+struct place {
+    enum { TOP, DRIVES, DRIVE, CLIPBOARD, PASTE } kind;
+    uint32_t id;      /* the drive's or the list's */
+    const char *rest; /* the path in it, "" for its top */
+};
+
+/** An open file: of a drive, or of a list. */
+struct handle {
+    struct handle *next; /* of those that write */
+    struct place at;     /* without its path */
+    uint32_t handle;     /* the client's number, or the place in its list */
+    int writes;
+    uint64_t size; /* the file's, as the writes here left it */
+    char path[];
+};
+
+/** Work for the thread that reads the desktop's files. */
+struct job {
+    struct job *next;
+    uint32_t type;           /* RDP_FILE_COPY or RDP_FILE_FETCH */
+    struct rdp_file_ask ask; /* of a fetch */
+    uint32_t id, gone;       /* of a copy */
+    char *uris;
+    size_t len;
+};
+
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t answered;  /* an answer came, or a part of one */
+static pthread_cond_t job_ready = PTHREAD_COND_INITIALIZER;
+static struct ask *asks;
+static uint32_t next_id = 1;
+static struct drive *drives;
+static struct paste *pastes;
+static struct handle *writers;
+static struct job *jobs, **last_job = &jobs;
+static struct fuse *fs; /* NULL when nothing could be mounted */
+static time_t started;
+
+/** Seconds of the monotonic clock. */
+static time_t now_s(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec;
+}
+
+/** Put a question to the connection, with its path or data after it. The
+ * answer is had by finish_ask(). Returns NULL without memory. */
+static struct ask *start_ask(struct rdp_file_ask *q, const void *data, size_t len)
+{
+    struct ask *a = calloc(1, sizeof(*a));
+
+    if (!a)
+        return NULL;
+    pthread_mutex_lock(&lock);
+    a->id = q->id = next_id++ & 0x7fffffff;
+    a->heard = now_s();
+    a->next = asks;
+    asks = a;
+    pthread_mutex_unlock(&lock);
+    if (rdp_msg_send_head(SOCK, RDP_FILE_ASK, 0, q, sizeof(*q), data, len) < 0) {
+        pthread_mutex_lock(&lock);
+        a->done = 1;
+        a->error = EIO;
+        pthread_mutex_unlock(&lock);
+    }
+    return a;
+}
+
+/**
+ * Wait for an answer and free the question. Its data goes to *data, for the
+ * caller to free, when that is wanted. Returns 0 or -errno, -EINTR when the
+ * program that waits was interrupted.
+ */
+static int finish_ask(struct ask *a, uint64_t *value, uint64_t *other, uint8_t **data, size_t *len)
+{
+    struct ask **p;
+    int err;
+
+    if (!a)
+        return -ENOMEM;
+    pthread_mutex_lock(&lock);
+    while (!a->done) {
+        struct timespec until;
+
+        clock_gettime(CLOCK_MONOTONIC, &until);
+        until.tv_sec++;
+        pthread_cond_timedwait(&answered, &lock, &until);
+        if (!a->done && (fuse_interrupted() || now_s() - a->heard > SILENT_S)) {
+            a->error = fuse_interrupted() ? EINTR : ETIMEDOUT;
+            break;
+        }
+    }
+    for (p = &asks; *p != a; p = &(*p)->next)
+        ;
+    *p = a->next;
+    pthread_mutex_unlock(&lock);
+    err = -a->error;
+    if (value)
+        *value = a->value;
+    if (other)
+        *other = a->other;
+    if (data && !err) {
+        *data = a->data;
+        *len = a->len;
+        a->data = NULL;
+    }
+    free(a->data);
+    free(a);
+    return err;
+}
+
+/** Ask something of a path on a drive and wait. Returns 0 or -errno. */
+static int ask_path(struct rdp_file_ask *q, const char *path, uint64_t *value, uint64_t *other)
+{
+    return finish_ask(start_ask(q, path, strlen(path) + 1), value, other, NULL, NULL);
+}
+
+/** List a directory of a drive for the cache. */
+int cache_fetch(uint32_t drive, const char *path, uint8_t **data, size_t *len)
+{
+    struct rdp_file_ask q = {.op = RDP_FILE_LIST, .drive = drive};
+
+    return finish_ask(start_ask(&q, path, strlen(path) + 1), NULL, NULL, data, len);
+}
+
+/** Find the drive of a name, with the lock held. */
+static struct drive *find_drive(const char *name, size_t len)
+{
+    struct drive *d;
+
+    for (d = drives; d; d = d->next)
+        if (strlen(d->name) == len && memcmp(d->name, name, len) == 0)
+            return d;
+    return NULL;
+}
+
+/** Find a complete list by its number, with the lock held. */
+static struct paste *find_paste(uint32_t id)
+{
+    struct paste *p;
+
+    for (p = pastes; p; p = p->next)
+        if (p->id == id)
+            return p->complete ? p : NULL;
+    return NULL;
+}
+
+/** Find what a path names down to its drive or list. Returns 0 or -ENOENT. */
+static int locate(const char *path, struct place *at)
+{
+    static const char drives_dir[] = "/drives", clip_dir[] = "/clipboard";
+    const char *name, *end;
+    char *rest;
+    int err = 0;
+
+    memset(at, 0, sizeof(*at));
+    at->rest = "";
+    if (strcmp(path, "/") == 0)
+        at->kind = TOP;
+    else if (strcmp(path, drives_dir) == 0)
+        at->kind = DRIVES;
+    else if (strcmp(path, clip_dir) == 0)
+        at->kind = CLIPBOARD;
+    else if (strncmp(path, drives_dir, sizeof(drives_dir) - 1) == 0 &&
+             path[sizeof(drives_dir) - 1] == '/')
+        at->kind = DRIVE;
+    else if (strncmp(path, clip_dir, sizeof(clip_dir) - 1) == 0 &&
+             path[sizeof(clip_dir) - 1] == '/')
+        at->kind = PASTE;
+    else
+        return -ENOENT;
+    if (at->kind != DRIVE && at->kind != PASTE)
+        return 0;
+    name = path + (at->kind == DRIVE ? sizeof(drives_dir) : sizeof(clip_dir));
+    end = strchrnul(name, '/');
+    at->rest = *end ? end + 1 : end;
+    pthread_mutex_lock(&lock);
+    if (at->kind == DRIVE) {
+        struct drive *d = find_drive(name, (size_t)(end - name));
+
+        err = d ? 0 : -ENOENT;
+        at->id = d ? d->id : 0;
+    } else {
+        at->id = (uint32_t)strtoul(name, &rest, 10);
+        err = rest == end && *name >= '1' && *name <= '9' && find_paste(at->id) ? 0 : -ENOENT;
+    }
+    pthread_mutex_unlock(&lock);
+    return err;
+}
+
+/** Find a path on a drive. A place elsewhere is not to be changed: -EROFS. */
+static int locate_drive(const char *path, struct place *at)
+{
+    int err = locate(path, at);
+
+    if (err)
+        return err;
+    return at->kind == DRIVE ? 0 : -EROFS;
+}
+
+/** Order the files of a list by path. */
+static int by_path(const void *a, const void *b)
+{
+    return strcmp(((const struct pasted *)a)->path, ((const struct pasted *)b)->path);
+}
+
+/** Find a file of a list, with the lock held. */
+static struct pasted *find_pasted(uint32_t id, const char *path)
+{
+    struct paste *p = find_paste(id);
+    struct pasted key = {.path = (char *)path};
+
+    return p ? bsearch(&key, p->file, p->n, sizeof(key), by_path) : NULL;
+}
+
+/** Fill in what every file here has in common. */
+static void fill_stat(struct stat *st, int dir, int readonly, uint64_t size, int64_t mtime_ns)
+{
+    memset(st, 0, sizeof(*st));
+    st->st_mode = dir ? S_IFDIR | (readonly ? 0500 : 0700) : S_IFREG | (readonly ? 0400 : 0600);
+    st->st_nlink = 1;
+    st->st_uid = getuid();
+    st->st_gid = getgid();
+    st->st_size = (off_t)(dir ? 0 : size);
+    st->st_blocks = (st->st_size + 511) / 512;
+    st->st_blksize = RDP_FILE_CHUNK;
+    if (!mtime_ns)
+        mtime_ns = (int64_t)started * 1000000000;
+    st->st_mtim.tv_sec = mtime_ns / 1000000000;
+    st->st_mtim.tv_nsec = mtime_ns % 1000000000;
+    if (st->st_mtim.tv_nsec < 0) {
+        st->st_mtim.tv_sec--;
+        st->st_mtim.tv_nsec += 1000000000;
+    }
+    st->st_atim = st->st_ctim = st->st_mtim;
+}
+
+/** The attributes of a file of a list, whose length the client may have to be
+ * asked for. Its mode lets the owner write, though nobody can here, since a
+ * copy of it takes the mode with it. */
+static int stat_pasted(const struct place *at, struct stat *st)
+{
+    struct rdp_file_ask q = {.op = RDP_FILE_PASTED, .drive = at->id};
+    struct pasted *f, copy;
+    uint64_t size;
+    int err;
+
+    pthread_mutex_lock(&lock);
+    f = find_pasted(at->id, at->rest);
+    if (f)
+        copy = *f;
+    pthread_mutex_unlock(&lock);
+    if (!f)
+        return -ENOENT;
+    if (!copy.dir && copy.size == UINT64_MAX) {
+        q.handle = copy.index;
+        err = finish_ask(start_ask(&q, NULL, 0), &size, NULL, NULL, NULL);
+        if (err)
+            return err;
+        copy.size = size;
+        pthread_mutex_lock(&lock);
+        f = find_pasted(at->id, at->rest);
+        if (f)
+            f->size = size;
+        pthread_mutex_unlock(&lock);
+    }
+    fill_stat(st, copy.dir, 0, copy.size, copy.mtime_ns);
+    return 0;
+}
+
+/** Find a file that is open for writing, with the lock held. */
+static struct handle *find_writer(uint32_t drive, const char *path)
+{
+    struct handle *h;
+
+    for (h = writers; h; h = h->next)
+        if (h->at.id == drive && strcmp(h->path, path) == 0)
+            return h;
+    return NULL;
+}
+
+/** Set the length of a file that is open for writing, or let it `grow`. */
+static void size_writers(uint32_t drive, const char *path, uint64_t size, int grow)
+{
+    struct handle *h;
+
+    pthread_mutex_lock(&lock);
+    for (h = writers; h; h = h->next)
+        if (h->at.id == drive && strcmp(h->path, path) == 0 && (!grow || h->size < size))
+            h->size = size;
+    pthread_mutex_unlock(&lock);
+}
+
+/** The attributes of a file of a drive. The client's list may lag behind what
+ * was written, and a shorter length would have the next append overwrite it. */
+static int stat_drive(const struct place *at, struct stat *st)
+{
+    struct cache_entry e;
+    struct handle *h;
+    int err = cache_find(at->id, at->rest, &e);
+
+    if (err)
+        return err;
+    pthread_mutex_lock(&lock);
+    h = find_writer(at->id, at->rest);
+    if (h)
+        e.size = h->size;
+    pthread_mutex_unlock(&lock);
+    fill_stat(st, e.dir, e.readonly && !e.dir, e.size, e.mtime_ns);
+    return 0;
+}
+
+static int files_getattr(const char *path, struct stat *st, struct fuse_file_info *fi)
+{
+    struct place at;
+    int err = locate(path, &at);
+
+    (void)fi;
+    if (err)
+        return err;
+    if (!at.rest[0]) {
+        fill_stat(st, 1, at.kind != DRIVE, 0, 0);
+        return 0;
+    }
+    return at.kind == PASTE ? stat_pasted(&at, st) : stat_drive(&at, st);
+}
+
+/** What readdir passes to each_entry(). */
+struct filling {
+    void *buf;
+    fuse_fill_dir_t fill;
+};
+
+/** Add an entry of a drive's directory to a listing. */
+static void each_entry(void *arg, const struct cache_entry *e)
+{
+    struct filling *f = arg;
+
+    f->fill(f->buf, e->name, NULL, 0, 0);
+}
+
+/** List the files directly in a directory of a list. */
+static void list_pasted(const struct place *at, struct filling *f)
+{
+    size_t len = strlen(at->rest), i;
+    struct paste *p = find_paste(at->id);
+
+    for (i = 0; p && i < p->n; i++) {
+        const char *name = p->file[i].path;
+
+        if (len) {
+            if (strncmp(name, at->rest, len) != 0 || name[len] != '/')
+                continue;
+            name += len + 1;
+        }
+        if (!strchr(name, '/'))
+            f->fill(f->buf, name, NULL, 0, 0);
+    }
+}
+
+static int files_readdir(const char *path, void *buf, fuse_fill_dir_t fill, off_t offset,
+                         struct fuse_file_info *fi, enum fuse_readdir_flags flags)
+{
+    struct filling f = {buf, fill};
+    struct place at;
+    struct paste *p;
+    struct drive *d;
+    char name[16];
+    int err = locate(path, &at);
+
+    (void)offset;
+    (void)fi;
+    (void)flags;
+    if (err)
+        return err;
+    fill(buf, ".", NULL, 0, 0);
+    fill(buf, "..", NULL, 0, 0);
+    if (at.kind == TOP) {
+        fill(buf, "drives", NULL, 0, 0);
+        fill(buf, "clipboard", NULL, 0, 0);
+        return 0;
+    }
+    if (at.kind == DRIVE)
+        return cache_each(at.id, at.rest, each_entry, &f);
+    pthread_mutex_lock(&lock);
+    if (at.kind == DRIVES) {
+        for (d = drives; d; d = d->next)
+            fill(buf, d->name, NULL, 0, 0);
+    } else if (at.kind == CLIPBOARD) {
+        for (p = pastes; p; p = p->next) {
+            snprintf(name, sizeof(name), "%u", p->id);
+            if (p->complete)
+                fill(buf, name, NULL, 0, 0);
+        }
+    } else {
+        list_pasted(&at, &f);
+    }
+    pthread_mutex_unlock(&lock);
+    return 0;
+}
+
+/** Remember an open file, which has `size` bytes. Returns 0 or -ENOMEM. */
+static int keep_handle(struct fuse_file_info *fi, const struct place *at, uint32_t handle,
+                       int writes, uint64_t size)
+{
+    struct handle *h = calloc(1, sizeof(*h) + strlen(at->rest) + 1), *same;
+
+    if (!h)
+        return -ENOMEM;
+    h->at = *at;
+    h->at.rest = NULL;
+    h->handle = handle;
+    h->writes = writes;
+    strcpy(h->path, at->rest);
+    if (writes) {
+        pthread_mutex_lock(&lock);
+        same = find_writer(at->id, h->path);
+        h->size = same ? same->size : size;
+        h->next = writers;
+        writers = h;
+        pthread_mutex_unlock(&lock);
+    }
+    fi->fh = (uintptr_t)h;
+    return 0;
+}
+
+/** Open a file of a drive with RDP_OPEN_* `flags`. */
+static int open_drive(const struct place *at, uint32_t flags, struct fuse_file_info *fi)
+{
+    struct rdp_file_ask q = {.op = RDP_FILE_OPEN, .drive = at->id, .flags = flags};
+    struct cache_entry e = {.size = 0};
+    uint64_t handle = 0;
+    int err = 0;
+
+    if ((flags & RDP_OPEN_WRITE) && !(flags & RDP_OPEN_CREATE))
+        err = cache_find(at->id, at->rest, &e);
+    if (!err)
+        err = ask_path(&q, at->rest, &handle, NULL);
+    if (err)
+        return err;
+    err = keep_handle(fi, at, (uint32_t)handle, (flags & RDP_OPEN_WRITE) != 0, e.size);
+    if (err) {
+        struct rdp_file_ask c = {.op = RDP_FILE_CLOSE, .drive = at->id};
+
+        c.handle = (uint32_t)handle;
+        (void)finish_ask(start_ask(&c, NULL, 0), NULL, NULL, NULL, NULL);
+    }
+    return err;
+}
+
+static int files_open(const char *path, struct fuse_file_info *fi)
+{
+    int mode = fi->flags & O_ACCMODE;
+    struct pasted *f;
+    struct place at;
+    uint32_t index = 0;
+    int err = locate(path, &at);
+
+    if (err)
+        return err;
+    if (at.kind == DRIVE)
+        return open_drive(&at,
+                          (mode != O_WRONLY ? RDP_OPEN_READ : 0) |
+                              (mode != O_RDONLY ? RDP_OPEN_WRITE : 0),
+                          fi);
+    if (mode != O_RDONLY)
+        return -EROFS;
+    pthread_mutex_lock(&lock);
+    f = find_pasted(at.id, at.rest);
+    if (f)
+        index = f->index;
+    pthread_mutex_unlock(&lock);
+    return f ? keep_handle(fi, &at, index, 0, 0) : -ENOENT;
+}
+
+static int files_create(const char *path, mode_t mode, struct fuse_file_info *fi)
+{
+    struct place at;
+    int err = locate_drive(path, &at);
+
+    (void)mode;
+    if (err)
+        return err;
+    err = open_drive(&at, RDP_OPEN_READ | RDP_OPEN_WRITE | RDP_OPEN_CREATE, fi);
+    if (!err)
+        cache_put(at.id, at.rest, 0);
+    else if (err == -EEXIST)
+        cache_forget(at.id, at.rest);
+    return err;
+}
+
+static int files_release(const char *path, struct fuse_file_info *fi)
+{
+    struct handle *h = (struct handle *)(uintptr_t)fi->fh;
+    struct rdp_file_ask q = {.op = RDP_FILE_CLOSE, .drive = h->at.id, .handle = h->handle};
+    struct handle **p;
+
+    (void)path;
+    if (h->at.kind == DRIVE)
+        (void)finish_ask(start_ask(&q, NULL, 0), NULL, NULL, NULL, NULL);
+    if (h->writes) {
+        pthread_mutex_lock(&lock);
+        for (p = &writers; *p != h; p = &(*p)->next)
+            ;
+        *p = h->next;
+        pthread_mutex_unlock(&lock);
+    }
+    free(h);
+    return 0;
+}
+
+/** Read or write in pieces, some of them on their way at once. Returns the
+ * bytes done, or -errno when there are none. */
+static int transfer(const struct handle *h, uint32_t op, char *in, const char *out, size_t size,
+                    uint64_t offset)
+{
+    struct ask *a[PIECES];
+    size_t want[PIECES], sent = 0, done = 0;
+    int first = 0, n = 0, err = 0, ended = 0;
+
+    while ((!ended && sent < size) || n) {
+        uint64_t value = 0;
+        uint8_t *data = NULL;
+        size_t len = 0;
+        int r;
+
+        while (!ended && sent < size && n < PIECES) {
+            struct rdp_file_ask q = {.op = op, .drive = h->at.id, .handle = h->handle};
+            int i = (first + n++) % PIECES;
+
+            want[i] = size - sent < RDP_FILE_CHUNK ? size - sent : RDP_FILE_CHUNK;
+            q.offset = offset + sent;
+            q.size = want[i];
+            a[i] = start_ask(&q, out ? out + sent : NULL, out ? want[i] : 0);
+            sent += want[i];
+        }
+        r = finish_ask(a[first], &value, NULL, &data, &len);
+        if (out)
+            len = (size_t)value;
+        if (!r && len > want[first])
+            r = -EIO;
+        if (!ended && !r) {
+            if (in)
+                memcpy(in + done, data, len);
+            done += len;
+        } else if (!ended) {
+            err = r;
+        }
+        ended |= r || len < want[first];
+        free(data);
+        first = (first + 1) % PIECES;
+        n--;
+    }
+    return done || !err ? (int)done : err;
+}
+
+static int files_read(const char *path, char *buf, size_t size, off_t offset,
+                      struct fuse_file_info *fi)
+{
+    const struct handle *h = (const struct handle *)(uintptr_t)fi->fh;
+
+    (void)path;
+    return transfer(h, h->at.kind == DRIVE ? RDP_FILE_READ : RDP_FILE_PASTED, buf, NULL, size,
+                    (uint64_t)offset);
+}
+
+static int files_write(const char *path, const char *buf, size_t size, off_t offset,
+                       struct fuse_file_info *fi)
+{
+    const struct handle *h = (const struct handle *)(uintptr_t)fi->fh;
+    int n = transfer(h, RDP_FILE_WRITE, NULL, buf, size, (uint64_t)offset);
+
+    (void)path;
+    if (n > 0) {
+        size_writers(h->at.id, h->path, (uint64_t)offset + (uint64_t)n, 1);
+        cache_grow(h->at.id, h->path, (uint64_t)offset + (uint64_t)n);
+    }
+    return n;
+}
+
+static int files_truncate(const char *path, off_t size, struct fuse_file_info *fi)
+{
+    struct rdp_file_ask q = {.op = RDP_FILE_SIZE, .size = (uint64_t)size};
+    struct place at;
+    int err = locate_drive(path, &at);
+
+    (void)fi;
+    if (err)
+        return err;
+    q.drive = at.id;
+    err = ask_path(&q, at.rest, NULL, NULL);
+    if (!err) {
+        size_writers(at.id, at.rest, (uint64_t)size, 0);
+        cache_size(at.id, at.rest, (uint64_t)size);
+    }
+    return err;
+}
+
+/** A time for the client, or INT64_MIN for one that stays. */
+static int64_t time_ns(const struct timespec *ts)
+{
+    struct timespec now;
+
+    if (ts->tv_nsec == UTIME_OMIT)
+        return INT64_MIN;
+    if (ts->tv_nsec == UTIME_NOW) {
+        clock_gettime(CLOCK_REALTIME, &now);
+        ts = &now;
+    }
+    return (int64_t)ts->tv_sec * 1000000000 + ts->tv_nsec;
+}
+
+static int files_utimens(const char *path, const struct timespec ts[2], struct fuse_file_info *fi)
+{
+    struct rdp_file_ask q = {.op = RDP_FILE_TIMES};
+    struct place at;
+    int err = locate_drive(path, &at);
+
+    (void)fi;
+    if (err)
+        return err;
+    q.drive = at.id;
+    q.atime_ns = time_ns(&ts[0]);
+    q.mtime_ns = time_ns(&ts[1]);
+    err = ask_path(&q, at.rest, NULL, NULL);
+    if (!err && q.mtime_ns != INT64_MIN)
+        cache_time(at.id, at.rest, q.mtime_ns);
+    return err;
+}
+
+/** The client's files have no owner or mode here: a change of mode is let
+ * pass, so that a copy that keeps modes does not fail. */
+static int files_chmod(const char *path, mode_t mode, struct fuse_file_info *fi)
+{
+    struct place at;
+
+    (void)mode;
+    (void)fi;
+    return locate_drive(path, &at);
+}
+
+/** Nor can they be given away. */
+static int files_chown(const char *path, uid_t uid, gid_t gid, struct fuse_file_info *fi)
+{
+    struct place at;
+    int err = locate_drive(path, &at);
+
+    (void)fi;
+    if (err)
+        return err;
+    return (uid == (uid_t)-1 || uid == getuid()) && (gid == (gid_t)-1 || gid == getgid())
+               ? 0
+               : -EPERM;
+}
+
+static int files_mkdir(const char *path, mode_t mode)
+{
+    struct rdp_file_ask q = {.op = RDP_FILE_MKDIR};
+    struct place at;
+    int err = locate_drive(path, &at);
+
+    (void)mode;
+    if (err)
+        return err;
+    q.drive = at.id;
+    err = ask_path(&q, at.rest, NULL, NULL);
+    if (!err)
+        cache_put(at.id, at.rest, 1);
+    return err;
+}
+
+/** Remove a directory, after a look that it is empty: FreeRDP's client may
+ * take what is in it as well. */
+static int files_rmdir(const char *path)
+{
+    struct rdp_file_ask q = {.op = RDP_FILE_RMDIR};
+    struct place at;
+    int err = locate_drive(path, &at);
+
+    if (err)
+        return err;
+    if (!at.rest[0])
+        return -EBUSY;
+    err = cache_empty(at.id, at.rest);
+    if (err)
+        return err;
+    q.drive = at.id;
+    err = ask_path(&q, at.rest, NULL, NULL);
+    cache_forget(at.id, at.rest);
+    return err;
+}
+
+static int files_unlink(const char *path)
+{
+    struct rdp_file_ask q = {.op = RDP_FILE_UNLINK};
+    struct place at;
+    int err = locate_drive(path, &at);
+
+    if (err)
+        return err;
+    q.drive = at.id;
+    err = ask_path(&q, at.rest, NULL, NULL);
+    cache_forget(at.id, at.rest);
+    return err;
+}
+
+static int files_rename(const char *from, const char *to, unsigned flags)
+{
+    struct rdp_file_ask q = {.op = RDP_FILE_RENAME};
+    struct place a, b;
+    size_t n, m;
+    char *both;
+    int err = locate_drive(from, &a);
+
+    if (!err)
+        err = locate_drive(to, &b);
+    if (err)
+        return err;
+    if (a.id != b.id)
+        return -EXDEV;
+    if (!a.rest[0] || !b.rest[0])
+        return -EBUSY;
+    if (flags & ~(unsigned)RENAME_NOREPLACE)
+        return -EINVAL;
+    n = strlen(a.rest) + 1;
+    m = strlen(b.rest) + 1;
+    both = malloc(n + m);
+    if (!both)
+        return -ENOMEM;
+    memcpy(both, a.rest, n);
+    memcpy(both + n, b.rest, m);
+    q.drive = a.id;
+    q.flags = !(flags & RENAME_NOREPLACE);
+    err = finish_ask(start_ask(&q, both, n + m), NULL, NULL, NULL, NULL);
+    free(both);
+    cache_forget(a.id, a.rest);
+    cache_forget(b.id, b.rest);
+    return err;
+}
+
+static int files_statfs(const char *path, struct statvfs *st)
+{
+    struct rdp_file_ask q = {.op = RDP_FILE_SPACE};
+    struct place at;
+    uint64_t size = 0, avail = 0;
+    int err = locate(path, &at);
+
+    if (err)
+        return err;
+    if (at.kind == DRIVE) {
+        q.drive = at.id;
+        err = ask_path(&q, "", &size, &avail);
+    }
+    memset(st, 0, sizeof(*st));
+    st->f_bsize = st->f_frsize = 4096;
+    st->f_blocks = size / 4096;
+    st->f_bfree = st->f_bavail = avail / 4096;
+    st->f_namemax = 255;
+    return err;
+}
+
+/** Let the kernel keep what it was told of a file for a second. */
+static void *files_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
+{
+    (void)conn;
+    cfg->entry_timeout = 1;
+    cfg->attr_timeout = 1;
+    cfg->negative_timeout = 0;
+    cfg->nullpath_ok = 0;
+    return NULL;
+}
+
+static const struct fuse_operations ops = {
+    .getattr = files_getattr,
+    .readdir = files_readdir,
+    .open = files_open,
+    .create = files_create,
+    .release = files_release,
+    .read = files_read,
+    .write = files_write,
+    .truncate = files_truncate,
+    .utimens = files_utimens,
+    .chmod = files_chmod,
+    .chown = files_chown,
+    .mkdir = files_mkdir,
+    .rmdir = files_rmdir,
+    .unlink = files_unlink,
+    .rename = files_rename,
+    .statfs = files_statfs,
+    .init = files_init,
+};
+
+/** Answer the connection. */
+static void reply(uint32_t id, int error, uint64_t value, const void *data, size_t len, int more)
+{
+    struct rdp_file_reply r = {.id = id, .error = error, .value = value};
+
+    rdp_msg_send_head(SOCK, RDP_FILE_REPLY, more ? RDP_MSG_MORE : 0, &r, sizeof(r), data, len);
+}
+
+/** A drive came or went. */
+static void handle_drive(const struct rdp_file_drive *m)
+{
+    struct drive *d, **p;
+    char name[sizeof(m->name)], *s;
+    int n;
+
+    memcpy(name, m->name, sizeof(name));
+    name[sizeof(name) - 1] = '\0';
+    for (s = name; *s; s++)
+        if (*s == '/' || (unsigned char)*s < ' ')
+            *s = '_';
+    if (!name[0] || strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+        strcpy(name, "drive");
+    cache_drop(m->id);
+    pthread_mutex_lock(&lock);
+    for (p = &drives; *p && (*p)->id != m->id; p = &(*p)->next)
+        ;
+    if (*p) {
+        d = *p;
+        *p = d->next;
+        free(d);
+    }
+    if (m->present && (d = calloc(1, sizeof(*d)))) {
+        d->id = m->id;
+        snprintf(d->name, sizeof(d->name), "%s", name);
+        for (n = 2; find_drive(d->name, strlen(d->name)); n++)
+            snprintf(d->name, sizeof(d->name), "%.240s (%d)", name, n);
+        d->next = drives;
+        drives = d;
+    }
+    pthread_mutex_unlock(&lock);
+}
+
+/** Whether a path of the client's can be shown: every name in it is one. */
+static int good_path(const char *path)
+{
+    const char *end;
+
+    for (;; path = end + 1) {
+        const char *s;
+        size_t len;
+
+        end = strchrnul(path, '/');
+        len = (size_t)(end - path);
+        if (!len || len > 255 || (len <= 2 && strncmp(path, "..", len) == 0))
+            return 0;
+        for (s = path; s < end; s++)
+            if ((unsigned char)*s < ' ' || *s == 0x7f)
+                return 0;
+        if (!*end)
+            return 1;
+    }
+}
+
+/** Free a list. */
+static void free_paste(struct paste *p)
+{
+    size_t i;
+
+    for (i = 0; i < p->n; i++)
+        free(p->file[i].path);
+    free(p->file);
+    free(p);
+}
+
+/** Add the files of a message to a list that nobody sees yet. */
+static void add_pasted(struct paste *p, const uint8_t *data, size_t len)
+{
+    while (len >= sizeof(struct rdp_file_entry)) {
+        struct rdp_file_entry e;
+        struct pasted *f;
+        char *path;
+
+        memcpy(&e, data, sizeof(e));
+        if (e.len >= RDP_FILE_PATH || RDP_FILE_ENTRY_SIZE(e.len) > len)
+            return;
+        path = strndup((const char *)data + sizeof(e), e.len);
+        data += RDP_FILE_ENTRY_SIZE(e.len);
+        len -= RDP_FILE_ENTRY_SIZE(e.len);
+        p->count++;
+        if (!path || !good_path(path)) {
+            free(path);
+            continue;
+        }
+        if (p->n % 64 == 0) {
+            f = realloc(p->file, (p->n + 64) * sizeof(*f));
+            if (!f) {
+                free(path);
+                return;
+            }
+            p->file = f;
+        }
+        f = &p->file[p->n++];
+        f->path = path;
+        f->index = p->count - 1;
+        f->dir = e.dir != 0;
+        f->size = e.size;
+        f->mtime_ns = e.mtime_ns;
+    }
+}
+
+/** A part of a list of the client's files came, or a list is to go. */
+static void handle_paste(const struct rdp_msg *m)
+{
+    const struct rdp_file_paste *h = (const void *)m->body;
+    struct paste *p, **at;
+
+    pthread_mutex_lock(&lock);
+    for (at = &pastes; *at && (*at)->id != h->id; at = &(*at)->next)
+        ;
+    p = *at;
+    if (h->gone) {
+        if (p) {
+            *at = p->next;
+            free_paste(p);
+        }
+        pthread_mutex_unlock(&lock);
+        return;
+    }
+    if (!p && (p = calloc(1, sizeof(*p)))) {
+        p->id = h->id;
+        p->next = pastes;
+        pastes = p;
+    }
+    if (p && !p->complete) {
+        add_pasted(p, m->body + sizeof(*h), m->hdr.len - sizeof(*h));
+        if (!(m->hdr.flags & RDP_MSG_MORE)) {
+            if (p->n)
+                qsort(p->file, p->n, sizeof(p->file[0]), by_path);
+            p->complete = 1;
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    if (!(m->hdr.flags & RDP_MSG_MORE))
+        reply(h->id, fs && p && p->n ? 0 : EOPNOTSUPP, 0, NULL, 0, 0);
+}
+
+/** A part of an answer came: add it to its question, if that still waits. */
+static void handle_reply(const struct rdp_msg *m)
+{
+    const struct rdp_file_reply *r = (const void *)m->body;
+    size_t len = m->hdr.len - sizeof(*r);
+    struct ask *a;
+
+    pthread_mutex_lock(&lock);
+    for (a = asks; a && a->id != r->id; a = a->next)
+        ;
+    if (a && !a->done) {
+        uint8_t *data = len ? realloc(a->data, a->len + len) : a->data;
+
+        a->heard = now_s();
+        if (data || !len) {
+            if (len)
+                memcpy(data + a->len, m->body + sizeof(*r), len);
+            a->data = data;
+            a->len += len;
+        }
+        a->error = data || !len ? r->error : ENOMEM;
+        a->value = r->value;
+        a->other = r->other;
+        a->done = a->error || !(m->hdr.flags & RDP_MSG_MORE);
+        pthread_cond_broadcast(&answered);
+    }
+    pthread_mutex_unlock(&lock);
+}
+
+/** Give the reader of the desktop's files something to do. */
+static void add_job(const struct job *j)
+{
+    struct job *copy = malloc(sizeof(*copy));
+
+    if (!copy) {
+        free(j->uris);
+        return;
+    }
+    *copy = *j;
+    copy->next = NULL;
+    pthread_mutex_lock(&lock);
+    *last_job = copy;
+    last_job = &copy->next;
+    pthread_cond_signal(&job_ready);
+    pthread_mutex_unlock(&lock);
+}
+
+/** A part of the URIs of a desktop's copy came; they are read when all have. */
+static void handle_copy(const struct rdp_msg *m)
+{
+    static struct rdp_msg_buf in;
+    struct job j = {.type = RDP_FILE_COPY};
+    struct rdp_file_paste h;
+    int r;
+
+    in.max = sizeof(h) + RDP_CLIP_FILES_MAX;
+    r = rdp_msg_gather(&in, m);
+    if (r == 0)
+        return;
+    if (r > 0 && in.len >= sizeof(h)) {
+        memcpy(&h, in.data, sizeof(h));
+        j.id = h.id;
+        j.gone = h.gone;
+        j.len = in.len - sizeof(h);
+        j.uris = strndup((const char *)in.data + sizeof(h), j.len);
+        if (j.uris)
+            add_job(&j);
+    }
+    rdp_msg_buf_reset(&in);
+}
+
+/** List what a copy names for the connection, and keep the list. */
+static void make_copy(struct local_copy *copies, const struct job *j)
+{
+    struct local_copy *c = NULL;
+    uint8_t *out;
+    size_t used = 0, room = RDP_MSG_MAX_BODY - sizeof(struct rdp_file_reply), f;
+    int i, err;
+
+    for (i = 0; i < MAX_COPIES; i++)
+        if (copies[i].id == (j->gone ? j->id : 0))
+            c = &copies[i];
+    if (j->gone) {
+        if (c)
+            local_copy_free(c);
+        return;
+    }
+    out = malloc(room);
+    err = c && out ? local_copy_make(c, j->id, j->uris, strlen(j->uris)) : -ENOMEM;
+    for (f = 0; !err && f < c->n; f++) {
+        struct rdp_file_entry e = {0};
+        size_t len = strlen(c->file[f].name), all = RDP_FILE_ENTRY_SIZE(len);
+
+        if (used + all > room) {
+            reply(j->id, 0, 0, out, used, 1);
+            used = 0;
+        }
+        e.size = c->file[f].size;
+        e.mtime_ns = c->file[f].mtime_ns;
+        e.dir = (uint32_t)c->file[f].dir;
+        e.len = (uint32_t)len;
+        memset(out + used, 0, all);
+        memcpy(out + used, &e, sizeof(e));
+        memcpy(out + used + sizeof(e), c->file[f].name, len);
+        used += all;
+    }
+    reply(j->id, -err, 0, out, err ? 0 : used, 0);
+    free(out);
+}
+
+/** Read a piece of a file of a copy for the connection, or give its length. */
+static void read_copy(struct local_copy *copies, const struct rdp_file_ask *q)
+{
+    static uint8_t buf[RDP_FILE_CHUNK];
+    struct local_copy *c = NULL;
+    long n;
+    int i;
+
+    for (i = 0; i < MAX_COPIES; i++)
+        if (copies[i].id && copies[i].id == q->drive)
+            c = &copies[i];
+    if (!c || q->handle >= c->n || q->size > sizeof(buf)) {
+        reply(q->id, ESTALE, 0, NULL, 0, 0);
+        return;
+    }
+    n = q->size ? local_copy_read(c, q->handle, q->offset, buf, q->size) : 0;
+    reply(q->id, n < 0 ? (int)-n : 0, c->file[q->handle].size, buf, n > 0 ? (size_t)n : 0, 0);
+}
+
+/** The thread that reads the desktop's files. */
+static void *reader(void *arg)
+{
+    static struct local_copy copies[MAX_COPIES];
+    int i;
+
+    (void)arg;
+    for (i = 0; i < MAX_COPIES; i++)
+        copies[i].fd = -1;
+    for (;;) {
+        struct job *j;
+
+        pthread_mutex_lock(&lock);
+        while (!jobs)
+            pthread_cond_wait(&job_ready, &lock);
+        j = jobs;
+        jobs = j->next;
+        if (!jobs)
+            last_job = &jobs;
+        pthread_mutex_unlock(&lock);
+        if (j->type == RDP_FILE_COPY)
+            make_copy(copies, j);
+        else
+            read_copy(copies, &j->ask);
+        free(j->uris);
+        free(j);
+    }
+    return NULL;
+}
+
+/**
+ * The thread that receives. When the connection ends it takes the file system
+ * away, whatever is open there, and the program ends with it.
+ */
+static void *receiver(void *arg)
+{
+    static struct rdp_msg m;
+
+    (void)arg;
+    while (rdp_msg_recv(SOCK, &m) > 0) {
+        rdp_msg_close_fds(&m);
+        if (m.hdr.type == RDP_FILE_REPLY && rdp_msg_fits(&m, sizeof(struct rdp_file_reply))) {
+            handle_reply(&m);
+        } else if (m.hdr.type == RDP_FILE_DRIVE &&
+                   rdp_msg_fits(&m, sizeof(struct rdp_file_drive))) {
+            handle_drive((const void *)m.body);
+        } else if (m.hdr.type == RDP_FILE_PASTE &&
+                   rdp_msg_fits(&m, sizeof(struct rdp_file_paste))) {
+            handle_paste(&m);
+        } else if (m.hdr.type == RDP_FILE_COPY) {
+            handle_copy(&m);
+        } else if (m.hdr.type == RDP_FILE_FETCH && rdp_msg_fits(&m, sizeof(struct rdp_file_ask))) {
+            struct job j = {.type = RDP_FILE_FETCH};
+
+            memcpy(&j.ask, m.body, sizeof(j.ask));
+            add_job(&j);
+        }
+    }
+    if (fs)
+        fuse_unmount(fs);
+    _exit(0);
+}
+
+/** A signal ends the connection's socket, and the receiver does the rest. */
+static void on_signal(int sig)
+{
+    (void)sig;
+    shutdown(SOCK, SHUT_RDWR);
+}
+
+/** Take away what an rdp-files that was killed left at `dir`. */
+static void clear_mount(const char *dir)
+{
+    struct stat st;
+    pid_t pid;
+
+    if (stat(dir, &st) == 0 || errno != ENOTCONN)
+        return;
+    pid = fork();
+    if (pid == 0) {
+        execlp("fusermount3", "fusermount3", "-uqz", dir, (char *)NULL);
+        _exit(127);
+    }
+    if (pid > 0)
+        waitpid(pid, NULL, 0);
+}
+
+/** Mount the file system at `dir`. Returns 0 or -1 with a line in the log. */
+static int mount_files(char *dir)
+{
+    char name[] = "rdp-files", opt[] = "-o",
+         opts[] = "fsname=rdp-client,subtype=rdp,default_permissions";
+    char *argv[] = {name, opt, opts, NULL};
+    struct fuse_args args = FUSE_ARGS_INIT(3, argv);
+
+    clear_mount(dir);
+    if (mkdir(dir, 0700) < 0 && errno != EEXIST) {
+        fprintf(stderr, "rdp-files: %s: %s\n", dir, strerror(errno));
+        return -1;
+    }
+    fs = fuse_new(&args, &ops, sizeof(ops), NULL);
+    fuse_opt_free_args(&args);
+    if (fs && fuse_mount(fs, dir) < 0) {
+        fuse_destroy(fs);
+        fs = NULL;
+    }
+    if (!fs)
+        fprintf(stderr, "rdp-files: %s: cannot be mounted; the client's files are not shown\n",
+                dir);
+    return fs ? 0 : -1;
+}
+
+/** rdp-files DIRECTORY, with the connection on descriptor 3. */
+int main(int argc, char **argv)
+{
+    struct fuse_loop_config loop = {.clone_fd = 0, .max_idle_threads = 10};
+    struct sigaction sa = {.sa_handler = on_signal};
+    pthread_condattr_t attr;
+    pthread_t thread;
+
+    if (argc != 2 || fcntl(SOCK, F_GETFD) < 0) {
+        fprintf(stderr, "rdp-files: rdp-session starts this program\n");
+        return 2;
+    }
+    fcntl(SOCK, F_SETFD, FD_CLOEXEC);
+    started = time(NULL);
+    signal(SIGPIPE, SIG_IGN);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&answered, &attr);
+    mount_files(argv[1]);
+    if (pthread_create(&thread, NULL, reader, NULL) != 0)
+        return 1;
+    /* Without the file system the desktop's files still go to the client. */
+    if (!fs)
+        receiver(NULL);
+    if (pthread_create(&thread, NULL, receiver, NULL) != 0)
+        return 1;
+    fuse_loop_mt(fs, &loop);
+    /* Someone else unmounted it: what the client copies is no longer shown. */
+    for (;;)
+        pause();
+}

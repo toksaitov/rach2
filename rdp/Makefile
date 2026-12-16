@@ -21,7 +21,7 @@ include ../mk/deps.mk
 CC ?= cc
 CFLAGS = -std=gnu11 -O2 -g -Wall -Wextra -Wshadow -Wstrict-prototypes -Wmissing-prototypes \
          -Wformat-security -Werror=implicit-function-declaration $(DEPFLAGS) \
-         -I capture -I damage -I auth -I session -I input -I tcp -I udp -I ../term
+         -I capture -I damage -I auth -I session -I input -I tcp -I udp -I redirect -I multisession -I ../term
 
 FREERDP_DIR   = $(BUILDROOT)/vendor/freerdp
 FREERDP_STAMP = $(FREERDP_DIR)/.stamp
@@ -99,24 +99,48 @@ $(BUILD)/rdp-portal: $(BUILD)/capture/portal.o
 	$(CC) -o $@ $^ $(shell $(PKG_CONFIG) --libs gio-unix-2.0)
 endif
 
+# What follows needs the host's libfuse, libpng and libpam, and is left out
+# where they are not installed: the client's files in the session, pictures on
+# the clipboard, and sessions known to logind.
+ifeq ($(shell $(PKG_CONFIG) --exists fuse3 && echo yes),yes)
+EXTRA_PROGRAMS += $(BUILD)/rdp-files
+FILES_OBJ = $(BUILD)/redirect/files.o $(BUILD)/redirect/cache.o $(BUILD)/redirect/local.o
+$(BUILD)/redirect/files.o: CFLAGS += $(shell $(PKG_CONFIG) --cflags fuse3)
+$(BUILD)/rdp-files: $(FILES_OBJ) $(BUILD)/session/proto.o
+	$(CC) -o $@ $^ $(shell $(PKG_CONFIG) --libs fuse3) -lpthread
+endif
+ifeq ($(shell $(PKG_CONFIG) --exists libpng && echo yes),yes)
+$(BUILD)/channels/image.o: CFLAGS += -DRDP_HAVE_PNG $(shell $(PKG_CONFIG) --cflags libpng)
+IMAGE_LIBS = $(shell $(PKG_CONFIG) --libs libpng)
+endif
+ifeq ($(shell $(PKG_CONFIG) --exists pam && echo yes),yes)
+EXTRA_PROGRAMS += $(BUILD)/rdp-login
+LOGIN_OBJ = $(BUILD)/multisession/login.o $(BUILD)/multisession/clean.o \
+            $(BUILD)/multisession/become.o
+$(BUILD)/rdp-login: $(LOGIN_OBJ)
+	$(CC) -o $@ $^ $(shell $(PKG_CONFIG) --libs pam)
+endif
+
 CAPTURE_OBJ = $(CAPTURE_SRC:%.c=$(BUILD)/%.o) $(WAYLAND_OBJ)
 CAPTURE_LIB = $(BUILD)/librdpcapture.a
 
 PROTO_OBJ = $(BUILD)/session/proto.o
 AUTH_OBJ  = $(BUILD)/auth/ntlm.o $(BUILD)/auth/creds.o
 RDPD_OBJ  = $(BUILD)/server/rdpd.o $(BUILD)/tcp/tcp.o $(BUILD)/udp/listen.o \
-            $(BUILD)/udp/choice.o $(PROTO_OBJ) $(AUTH_OBJ)
+            $(BUILD)/udp/choice.o $(BUILD)/multisession/become.o $(PROTO_OBJ) $(AUTH_OBJ)
 RELAY_OBJ = $(BUILD)/udp/relay.o $(BUILD)/udp/syn.o $(PROTO_OBJ)
 CRED_OBJ  = $(BUILD)/auth/rdp-cred.o $(AUTH_OBJ)
 SESSION_OBJ = $(BUILD)/session/session.o $(BUILD)/session/desktop.o $(BUILD)/session/memdesk.o \
+              $(BUILD)/session/cliptypes.o $(BUILD)/redirect/start.o \
               $(BUILD)/input/keymap.o $(BUILD)/term/unifont.o $(PROTO_OBJ) $(DESKTOP_OBJ)
 CONN_SRC  = server/connection.c graphics/frame.c graphics/gfx.c \
-            channels/clip.c channels/sound.c channels/disp.c \
+            channels/clip.c channels/clipfiles.c channels/image.c channels/sound.c \
+            channels/disp.c redirect/redirect.c \
             multitransport/link.c multitransport/coreinput.c
 CONN_OBJ  = $(CONN_SRC:%.c=$(BUILD)/%.o) $(BUILD)/tcp/tcp.o $(PROTO_OBJ)
 
 PROGRAMS = $(BUILD)/rdpd $(BUILD)/rdp-cred $(BUILD)/rdp-session $(BUILD)/rdp-connection \
-           $(BUILD)/rdp-udp
+           $(BUILD)/rdp-udp $(EXTRA_PROGRAMS)
 
 GRAPHICS_CASES = ../tests/system/rdp/graphics
 
@@ -134,9 +158,9 @@ $(BUILD)/desktop-case: $(GRAPHICS_CASES)/desktop.c $(CAPTURE_LIB)
 	$(CC) $(CFLAGS) -I ../tests/graphics/screencast -o $@ $^ $(LDLIBS)
 
 OBJECTS = $(CAPTURE_OBJ) $(BUILD)/capture/capdump.o $(RDPD_OBJ) $(RELAY_OBJ) $(CRED_OBJ) $(SESSION_OBJ) \
-          $(CONN_OBJ) $(TOOL_OBJ)
+          $(CONN_OBJ) $(TOOL_OBJ) $(FILES_OBJ) $(LOGIN_OBJ)
 
-PROBE_SRC = ../tests/system/rdp/tcp/rdp-probe.c
+PROBE_SRC = ../tests/system/rdp/tcp/rdp-probe.c ../tests/system/rdp/tcp/probe-clip.c
 RELAY_SRC = ../tests/system/rdp/tcp/rdp-relay.c
 
 .PHONY: all capture server probe freerdp clean
@@ -185,10 +209,10 @@ $(BUILD)/rdp-session: $(SESSION_OBJ) $(CAPTURE_LIB)
 	$(CC) -o $@ $^ $(LDLIBS) -lm
 
 $(BUILD)/rdp-connection: $(CONN_OBJ) $(CAPTURE_LIB) $(FREERDP_STAMP)
-	$(CC) -o $@ $(CONN_OBJ) $(CAPTURE_LIB) $(FREERDP_LIBS) $(LDLIBS) -lm
+	$(CC) -o $@ $(CONN_OBJ) $(CAPTURE_LIB) $(FREERDP_LIBS) $(IMAGE_LIBS) $(LDLIBS) -lm
 
-$(BUILD)/rdp-probe: $(PROBE_SRC) $(FREERDP_STAMP)
-	$(CC) $(CFLAGS) $(FREERDP_CFLAGS) -MF $(BUILD)/rdp-probe.d -o $@ $(PROBE_SRC) \
+$(BUILD)/rdp-probe: $(PROBE_SRC) ../tests/system/rdp/tcp/probe.h $(FREERDP_STAMP)
+	$(CC) $(filter-out -MMD -MP,$(CFLAGS)) $(FREERDP_CFLAGS) -o $@ $(PROBE_SRC) \
 	    -L $(FREERDP_DIR)/lib -Wl,-rpath,'$$ORIGIN/../vendor/freerdp/lib' -lfreerdp-client3 -lfreerdp3 \
 	    -lwinpr3 -lpthread
 
