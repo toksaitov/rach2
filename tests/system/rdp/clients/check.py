@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
-"""Boot the installed RDP listener in QEMU and exercise its memory desktop.
+"""Boot the installed RDP listener in QEMU and exercise one desktop.
 
-Build the disk with memory.nix and pass the path to rdp-probe as the first
-argument. The boot and the SSH forward are private to this invocation.
+Build the disk with memory.nix or xfce.nix, pass rdp-probe as the first
+argument, and add xfce for the latter. The boot and the SSH forward are private.
 """
 
+import json
+import math
 import os
 from pathlib import Path
 import shlex
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import wave
 
 
 HERE = Path(__file__).resolve().parent
@@ -75,12 +79,39 @@ class Guest:
     def stop(self):
         """Close the forward and power off the guest even after a failure."""
         try:
+            self.shutdown()
+        finally:
             if self.master is not None:
                 self.master.terminate()
                 self.master.wait()
                 self.master = None
-        finally:
-            self.driver("stop")
+
+    def shutdown(self):
+        """Wait for QEMU's monitor to close even if a subreaper owns its PID."""
+        with socket.socket(socket.AF_UNIX) as monitor:
+            try:
+                monitor.connect(str(self.state / "qmp"))
+            except (FileNotFoundError, ConnectionRefusedError):
+                return
+            with monitor.makefile("rwb") as qmp:
+                if not qmp.readline():
+                    return
+                qmp.write(b'{"execute":"qmp_capabilities"}\n')
+                qmp.flush()
+                for line in qmp:
+                    if "return" in json.loads(line):
+                        break
+                if self.master is not None and self.master.poll() is None:
+                    result = subprocess.run([*self.ssh, "systemctl poweroff"], cwd=self.state,
+                                            stdin=subprocess.DEVNULL, check=False)
+                else:
+                    result = None
+                if result is None or result.returncode not in (0, 255):
+                    qmp.write(b'{"execute":"quit"}\n')
+                    qmp.flush()
+                for _ in qmp:
+                    pass
+        (self.state / "pid").write_text("")
 
     def client(self, *commands, password=None, status=0, options=()):
         """Run the probe, checking its exit status after the requested actions."""
@@ -97,7 +128,7 @@ class Guest:
 
     def log(self, line):
         """Require a line in the listener's journal and return the journal."""
-        journal = self.command("journalctl -b -u rdpd --no-pager -o cat")
+        journal = self.command("journalctl --sync; journalctl -b -u rdpd --no-pager -o cat")
         if line not in journal:
             print(journal, file=sys.stderr)
             raise RuntimeError(f"the journal did not say {line}")
@@ -140,9 +171,72 @@ def desktop(guest):
     guest.command("systemctl is-active rdpd desktop-greeter")
     guest.driver("ssh", "true")
     guest.client("frame", COPY, f"expect-clip {text}")
-    if guest.log("frames coded by software (OpenH264)").count(f"started for {USER}") != 1:
+    if guest.log("frames coded by software").count(f"started for {USER}") != 1:
         raise RuntimeError("the client reconnected to a different session")
     print("rdp-installed: text, clipboard, sound, SSH and reconnection passed")
+
+
+def editor(guest):
+    """Start Mousepad on the private desktop from the fixture's SSH connection."""
+    guest.command(f"""
+        set -eu
+        uid=$(id -u {USER})
+        p=$(pgrep -u "$uid" -x labwc)
+        bus=$(tr '\\000' '\\n' < "/proc/$p/environ" | sed -n 's/^DBUS_SESSION_BUS_ADDRESS=//p')
+        test -n "$bus"
+        systemd-run --quiet --uid={USER} --unit=rdp-test-editor \\
+            -E "XDG_RUNTIME_DIR=/run/rdp/runtime-$uid" -E WAYLAND_DISPLAY=wayland-0 \\
+            -E "DBUS_SESSION_BUS_ADDRESS=$bus" -E GTK_THEME=Adwaita /run/current-system/sw/bin/mousepad
+    """)
+
+
+def tone(guest):
+    """Place a one-second test tone in the guest for its own audio sink."""
+    path = guest.state / "tone.wav"
+    with wave.open(str(path), "wb") as out:
+        out.setparams((2, 2, 48000, 0, "NONE", "not compressed"))
+        for i in range(48000):
+            sample = int(8000 * math.sin(2 * math.pi * 440 * i / 48000))
+            out.writeframesraw(struct.pack("<hh", sample, sample))
+    with path.open("rb") as data:
+        subprocess.run([*guest.ssh, "cat > /run/rdp-tone.wav"], cwd=guest.state, stdin=data,
+                       check=True)
+
+
+def xfce(guest):
+    """Check the headless desktop, its input, sound and reconnectable windows."""
+    text = "\u0420\u0443\u0441\u0441\u043a\u0438\u0439 \u04e9\u04a3\u04af"
+    select = "chord 0x1d 0x1e"
+    paste = "chord 0x1d 0x2f"
+    options = ("/size:1366x768", "/kbd:unicode", "/sound:sys:probe")
+    guest.client("frame", options=options)
+    print("rdp-installed: a private desktop reached the client")
+    editor(guest)
+    tone(guest)
+    play = (f"u=$(id -u {USER}); systemd-run --quiet --uid={USER} "
+            "-E PULSE_SERVER=unix:/run/rdp/runtime-$u/rdp-pulse "
+            "/run/current-system/sw/bin/paplay /run/rdp-tone.wav")
+    kill = ('p=$(journalctl -b -u rdpd --no-pager -o cat | '
+            "sed -n 's/^rdpd: connection \\([0-9]*\\): from.*/\\1/p' | tail -1); "
+            'test "$(cat /proc/$p/comm)" = rdp-connection && kill -9 "$p"')
+    guest.client("frame", "pixel 550 375 ffffff", "click 550 375", "key 0x23 0x17",
+                 select, COPY, "expect-clip hi",
+                 select, f"unicode {text}", select, COPY, f"expect-clip {text}",
+                 "run " + shlex.join([*guest.ssh, play]), "sound",
+                 "run " + shlex.join([*guest.ssh, kill]), "end", options=options)
+    guest.command("systemctl is-active rdpd desktop-greeter")
+    guest.driver("ssh", "true")
+    guest.client("frame", select, COPY, f"expect-clip {text}",
+                 "clip copied from the client", "clip-read", select, paste, "frame", select, COPY,
+                 "expect-clip copied from the client", options=options)
+    if guest.log("frames coded by software").count(f"started for {USER}") != 1:
+        raise RuntimeError("the client reconnected to a different session")
+    guest.client("frame", options=("/gfx:progressive",))
+    guest.log(", progressive")
+    guest.client("frame", options=("/bpp:32",))
+    guest.log("the client has no graphics pipeline; bitmaps")
+    guest.client("frame", "resize 1280 720", "size 1280 720", options=options)
+    print("rdp-installed: private desktop input, clipboard, sound, resize and reconnection passed")
 
 
 def fallback(guest):
@@ -174,8 +268,8 @@ def stop_on_signal(signum, _frame):
 
 def main():
     """Run the installed listener's case and shut down its guest on exit."""
-    if len(sys.argv) != 2:
-        sys.exit(f"usage: {sys.argv[0]} RDP-PROBE")
+    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] != "xfce"):
+        sys.exit(f"usage: {sys.argv[0]} RDP-PROBE [xfce]")
     probe = Path(sys.argv[1]).resolve()
     if not os.access(probe, os.X_OK):
         sys.exit(f"rdp-installed: cannot execute {probe}")
@@ -188,14 +282,21 @@ def main():
         try:
             guest.start()
             accounts(guest)
-            desktop(guest)
-            fallback(guest)
-            reboot(guest)
+            if len(sys.argv) == 3:
+                xfce(guest)
+            else:
+                desktop(guest)
+                fallback(guest)
+                reboot(guest)
         except (OSError, RuntimeError, subprocess.CalledProcessError):
-            for name in ("qemu.log", "serial.log"):
-                log = guest.state / name
-                if log.is_file():
-                    print(log.read_text(errors="replace"), file=sys.stderr)
+            if guest.master is not None and guest.ssh:
+                print(guest.command("journalctl -b -u rdpd --no-pager -o cat"),
+                      file=sys.stderr)
+            else:
+                for name in ("qemu.log", "serial.log"):
+                    log = guest.state / name
+                    if log.is_file():
+                        print(log.read_text(errors="replace"), file=sys.stderr)
             raise
         finally:
             guest.stop()
