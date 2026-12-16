@@ -29,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import wave
+import zlib
 
 
 HERE = Path(__file__).resolve().parent
@@ -299,6 +300,142 @@ def xfce(guest):
     print("rdp-installed: private desktop input, clipboard, sound, resize and reconnection passed")
 
 
+def png_make(width, height, rows):
+    """A PNG file of 8-bit RGB `rows`, each of width * 3 bytes, stored with
+    little compression, so that noise makes it as large as its pixels."""
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data +
+                struct.pack(">I", zlib.crc32(kind + data)))
+    raw = b"".join(b"\0" + row for row in rows)
+    return (b"\x89PNG\r\n\x1a\n" +
+            chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress(raw, 1)) + chunk(b"IEND", b""))
+
+
+def png_read(data):
+    """The width, the height and the rows of RGB pixels of an 8-bit PNG file
+    of RGB or RGBA without interlacing, as libpng writes the server's."""
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise RuntimeError(f"the pasted picture is no PNG: {len(data)} bytes")
+    at, idat = 8, b""
+    while at < len(data):
+        size, kind = struct.unpack(">I4s", data[at:at + 8])
+        body = data[at + 8:at + 8 + size]
+        if kind == b"IHDR":
+            width, height, depth, colour, _, _, interlace = struct.unpack(">IIBBBBB", body)
+        elif kind == b"IDAT":
+            idat += body
+        at += 12 + size
+    if depth != 8 or colour not in (2, 6) or interlace:
+        raise RuntimeError(f"the pasted PNG is of depth {depth} and colour type {colour}")
+    step = 3 if colour == 2 else 4
+    raw, rows, above = zlib.decompress(idat), [], bytearray(width * step)
+    for y in range(height):
+        line = raw[y * (width * step + 1):(y + 1) * (width * step + 1)]
+        kind, row = line[0], bytearray(line[1:])
+        for i, value in enumerate(row):
+            a = row[i - step] if i >= step else 0
+            b = above[i]
+            c = above[i - step] if i >= step else 0
+            if kind == 1:
+                value += a
+            elif kind == 2:
+                value += b
+            elif kind == 3:
+                value += (a + b) // 2
+            elif kind == 4:
+                p = a + b - c
+                value += a if abs(p - a) <= min(abs(p - b), abs(p - c)) else \
+                    b if abs(p - b) <= abs(p - c) else c
+            row[i] = value & 0xff
+        rows.append(b"".join(bytes(row[i:i + 3]) for i in range(0, len(row), step)))
+        above = row
+    return width, height, rows
+
+
+def clipboard(guest):
+    """Copy a picture and files each way, and require a picture over 32 MiB
+    and a list of over 10000 files each way to be refused whole."""
+    options = ("/size:1366x768",)
+    top = guest.state
+
+    def desktop(script, out=None):
+        """The probe's `serve` of a script in the user's desktop, which stops
+        at its first failure, with its output in the file `out`."""
+        line = shlex.join([*guest.ssh, f"/run/as {USER} sh -ec {shlex.quote(script)}"])
+        return "serve " + line + (f" > {shlex.quote(str(out))}" if out else "")
+
+    def copy(path, mime):
+        """Have a program of the user's desktop copy the guest's file `path`."""
+        guest.command(f"/run/as {USER} sh -ec 'wl-copy -t {mime} < {path} > /dev/null 2>&1'")
+
+    def put(path, data):
+        """Write a file of the guest that its users may read."""
+        subprocess.run([*guest.ssh, f"cat > {path}; chmod 644 {path}"], cwd=top, input=data,
+                       check=True)
+
+    paste_png = ("until wl-paste -l | grep -qx image/png; do sleep 0.2; done; "
+                 "wl-paste -t image/png")
+    guest.command(f"rdp-cred -p /run/rdpd.pid allow {USER} files")
+
+    guest.client("frame", "clip-image 64 48 c03020",
+                 desktop(paste_png, top / "pasted.png"), options=options)
+    width, height, rows = png_read((top / "pasted.png").read_bytes())
+    if (width, height, rows[10][30:33], rows[40][30:33]) != (64, 48, b"\xc0\x30\x20", b"\0\0\0"):
+        raise RuntimeError(f"the client's picture was pasted as {width}x{height}, "
+                           f"{rows[10][30:33].hex()} above and {rows[40][30:33].hex()} below")
+    guest.client("frame", "clip-image 4000 3000 noise",
+                 desktop(paste_png + " | wc -c", top / "refused"), options=options)
+    if (top / "refused").read_text().strip() != "0":
+        raise RuntimeError("the desktop pasted a picture of the client's over 32 MiB")
+    guest.log("the client's picture is too large")
+    print("rdp-installed: a picture from the client, and one over 32 MiB refused")
+
+    put("/run/rdp-picture.png", png_make(80, 60, [
+        (b"\x20\x50\xa0" if y < 30 else b"\0\0\0") * 80 for y in range(60)]))
+    copy("/run/rdp-picture.png", "image/png")
+    guest.client("frame", "expect-image 80 60 10 10 2050a0", "expect-image 80 60 10 50 000000",
+                 options=options)
+    put("/run/rdp-noise.png", png_make(3500, 3500, [os.urandom(3500 * 3) for _ in range(3500)]))
+    copy("/run/rdp-noise.png", "image/png")
+    guest.client("frame", "expect-refusal image", options=options)
+    print("rdp-installed: a picture from the desktop, and one over 32 MiB refused")
+
+    (top / "letter.txt").write_text("from the client\n")
+    guest.client("frame", f"clip-files {top / 'letter.txt'}", desktop(
+        "until wl-paste -l | grep -qx text/uri-list; do sleep 0.2; done\n"
+        "f=$(wl-paste -t text/uri-list | tr -d '\\r' | sed 's,^file://,,')\n"
+        "cat \"$f\"", top / "letter.pasted"), options=options)
+    if (top / "letter.pasted").read_text() != "from the client\n":
+        raise RuntimeError("the desktop pasted the client's file with other contents")
+    many = top / "many"
+    many.mkdir()
+    for i in range(10001):
+        (many / str(i)).touch()
+    guest.client("frame", f"clip-files {many}", "clip-read",
+                 "serve " + shlex.join([*guest.ssh, "until journalctl -b -u rdpd -o cat | "
+                                        "grep -q \"the client's list of files cannot be taken\"; "
+                                        "do sleep 0.2; done"]), options=options)
+    print("rdp-installed: files from the client, and a list of 10001 refused")
+
+    guest.command(f"""/run/as {USER} sh -ec 'mkdir -p "$HOME/out/d" "$HOME/many"
+        echo from the desktop > "$HOME/out/a.txt"
+        echo below > "$HOME/out/d/b.txt"
+        cd "$HOME/many" && seq 10001 | xargs touch'""")
+    guest.command(f"""/run/as {USER} sh -ec 'printf "file://%s/out/a.txt\\r\\nfile://%s/out/d\\r\\n" \\
+        "$HOME" "$HOME" | wl-copy -t text/uri-list > /dev/null 2>&1'""")
+    pasted = top / "from-desktop"
+    pasted.mkdir()
+    guest.client("frame", f"paste-files {pasted}", options=options)
+    if ((pasted / "a.txt").read_text(), (pasted / "d/b.txt").read_text()) != (
+            "from the desktop\n", "below\n"):
+        raise RuntimeError("the client pasted the desktop's files with other contents")
+    guest.command(f"""/run/as {USER} sh -ec 'printf "file://%s/many\\r\\n" "$HOME" |
+        wl-copy -t text/uri-list > /dev/null 2>&1'""")
+    guest.client("frame", "expect-refusal files", options=options)
+    print("rdp-installed: files from the desktop, and a list of 10002 refused")
+
+
 def fallback(guest):
     """Require pixels from both a non-AVC graphics client and a bitmap client."""
     guest.client("frame", "click 300 300", "pixel 300 300 e03030",
@@ -342,7 +479,7 @@ def sessions(guest):
 # The disk of each case that boots a machine, and its parts in order.
 CASES = {
     "memory": ("memory.disk", (accounts, desktop, fallback, reboot)),
-    "xfce": ("xfce.disk", (accounts, xfce)),
+    "xfce": ("xfce.disk", (accounts, xfce, clipboard)),
     "sessions": ("xfce.disk", (sessions,)),
 }
 

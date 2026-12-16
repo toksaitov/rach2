@@ -402,12 +402,14 @@ void cmd_clip(char **w, int n)
     copied(KIND_TEXT);
 }
 
-/** clip-image W H RRGGBB: copy a picture on the client, of that colour in its
- * upper half and black in its lower one. */
+/** clip-image W H RRGGBB|noise: copy a picture on the client, of that colour
+ * in its upper half and black in its lower one, or of noise, which no coder
+ * makes smaller. */
 void cmd_clip_image(char **w, int n)
 {
     unsigned width = (unsigned)atoi(w[1]), height = (unsigned)atoi(w[2]), x, y;
-    uint32_t c = (uint32_t)strtoul(w[3], NULL, 16);
+    uint32_t c = (uint32_t)strtoul(w[3], NULL, 16), seed = 1;
+    int noise = strcmp(w[3], "noise") == 0;
     BITMAPINFOHEADER h = {.biSize = sizeof(h), .biPlanes = 1, .biBitCount = 32};
 
     (void)n;
@@ -420,9 +422,15 @@ void cmd_clip_image(char **w, int n)
     h.biWidth = (LONG)width;
     h.biHeight = (LONG)height;
     memcpy(dib, &h, sizeof(h));
-    for (y = height - height / 2; y < height; y++) /* from the bottom up */
-        for (x = 0; x < width; x++)
+    for (y = noise ? 0 : height - height / 2; y < height; y++) { /* from the bottom up */
+        for (x = 0; x < width; x++) {
+            if (noise) {
+                seed = seed * 1103515245u + 12345u;
+                c = seed >> 8;
+            }
             memcpy(dib + sizeof(h) + ((size_t)y * width + x) * 4, &c, 4);
+        }
+    }
     copied(KIND_IMAGE);
 }
 
@@ -560,16 +568,39 @@ static int idle(const void *arg)
 }
 
 /** Wait for the kind, ask the server for a format of it once it answered for
- * the text, and wait for that. */
-static void fetch(char **w, int n, int at, int kind, const uint32_t *format)
+ * the text, and wait for the answer, which is 1 for what was asked for and 2
+ * for a refusal. Returns the answer. */
+static int ask_for(char **w, int n, int at, int kind, const uint32_t *format)
 {
     if (pump(offers_one, &kind, limit(w, n, at)) != 1)
         fail("%s: the server offers the kinds %#x", w[0], (unsigned)offered);
     if (pump(idle, NULL, limit(w, n, at)) != 1)
         fail("%s: the server owes an answer", w[0]);
     ask(*format);
-    if (pump(answered, NULL, limit(w, n, at)) != 1 || answer != 1)
+    if (pump(answered, NULL, limit(w, n, at)) != 1)
+        fail("%s: the server did not answer", w[0]);
+    return answer;
+}
+
+/** Fetch a kind, as ask_for() does, and fail when it was refused. */
+static void fetch(char **w, int n, int at, int kind, const uint32_t *format)
+{
+    if (ask_for(w, n, at, kind, format) != 1)
         fail("%s: the server gave none", w[0]);
+}
+
+/** expect-refusal image|files [MS]: ask for the picture or the list of files
+ * that the server offers, and require it to refuse, as it does past its
+ * limits. */
+void cmd_expect_refusal(char **w, int n)
+{
+    static const uint32_t image = CF_DIB;
+    int files = strcmp(w[1], "files") == 0;
+
+    if (!files && strcmp(w[1], "image") != 0)
+        fail("expect-refusal: %s is neither image nor files", w[1]);
+    if (ask_for(w, n, 2, files ? KIND_FILES : KIND_IMAGE, files ? &files_format : &image) != 2)
+        fail("expect-refusal: the server gave its %s", w[1]);
 }
 
 /** expect-image W H X Y RRGGBB [MS]: fetch the server's picture and check its
