@@ -19127,9 +19127,12 @@ static long splice_file(const isr_params_t *params, fd_entry_t *in, fd_entry_t *
  * argument 3, which moves past them, or at and past the description's. A
  * regular file to a pipe reads what fits in the pipe from the offset at
  * argument 1, or from and past the description's (`copy_from_file`). A
- * socket to a pipe receives what fits in the pipe (`splice_socket`). A
- * pipe end is waited on unless SPLICE_F_NONBLOCK or its description's
- * O_NONBLOCK; the other flags change nothing.
+ * socket to a pipe receives what fits in the pipe (`splice_socket`).
+ * /dev/fuse to a pipe moves one whole request, and a pipe to /dev/fuse one
+ * whole reply, as a FUSE daemon's read and write of the device do
+ * (`fuse_device_splice_read`, `fuse_device_splice_write`). A pipe end is
+ * waited on unless SPLICE_F_NONBLOCK or its description's O_NONBLOCK; the
+ * other flags change nothing.
  *
  * The call runs without the big lock, as read(2) and write(2) do, and
  * takes it for a move to or from anything but a pipe (`splice_file`): pipe
@@ -19346,6 +19349,13 @@ static long splice_file(const isr_params_t *params, fd_entry_t *in, fd_entry_t *
 
     if (in->ops == &mq_ops || out->ops == &mq_ops)
         return splice_queue(in, out, uoff_in, uoff_out, nonblock);
+    if (pipe_is(in) && fuse_device_is(out)) {
+        return uoff_out ? -EINVAL : fuse_device_splice_write(in, out, len);
+    }
+    if (pipe_is(out) && fuse_device_is(in)) {
+        return uoff_in ? -EINVAL
+                       : fuse_device_splice_read(in, out, len, nonblock || copy_nonblock(out));
+    }
     if (pipe_is(in)) {
         return splice_from_pipe(in, out, fd_out, uoff_out, len, nonblock);
     }

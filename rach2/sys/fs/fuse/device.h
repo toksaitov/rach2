@@ -43,4 +43,30 @@ int32_t fuse_device_writev(struct fd_entry *e, const struct kernel_iovec *iov, i
 int32_t fuse_device_readv(struct fd_entry *e, const struct kernel_iovec *iov, int count,
                           uint32_t total);
 
+/**
+ * splice(2) from the /dev/fuse descriptor `e` to the pipe of the write end
+ * `out`, for at most `len` bytes: one whole request, as Linux's
+ * `fuse_dev_splice_read` puts a request in a pipe, after the pipe's room is
+ * waited for unless `nonblock`. A request larger than `len` ends as a read
+ * too short for it does; one larger than the pipe's room ends with EIO, and
+ * so does the splice. The request is in the pipe before it counts as
+ * delivered, so a reply cannot overtake it, and the pipe holds a copy:
+ * nothing in it refers to the request once the splice returns. The
+ * request's length or a negative errno. Called under the big kernel lock;
+ * it may sleep.
+ */
+int32_t fuse_device_splice_read(struct fd_entry *e, struct fd_entry *out, uint32_t len,
+                                int nonblock);
+
+/**
+ * splice(2) of `len` bytes from the pipe of the read end `in` to the
+ * /dev/fuse descriptor `e`: one whole reply, which the pipe must hold
+ * already, as Linux's `fuse_dev_splice_write` takes it without waiting.
+ * The bytes are copied out of the pipe and taken from it whatever the
+ * reply's answer. `len`, or -EINVAL for a length outside a message or a
+ * pipe that holds fewer bytes, -ENOMEM, or the reply's error. Called under
+ * the big kernel lock.
+ */
+int32_t fuse_device_splice_write(struct fd_entry *in, struct fd_entry *e, uint32_t len);
+
 #endif /* _FUSE_DEVICE_H_ */
