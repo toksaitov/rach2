@@ -123,6 +123,8 @@ file 0755 /bin/mke2fs build/vendor/e2fsprogs/mke2fs
 # e2fsprogs' checker, resizer and tuner beside mke2fs, as Debian has them
 # in /sbin; the overlay links fsck.ext2 and e2label to them.
 file 0755 /sbin/e2fsck build/vendor/e2fsprogs/e2fsck
+# What e2fsck -p may mend after a power cut, beside upstream's list.
+file 0644 /etc/e2fsck.conf vendor/e2fsprogs/e2fsck.conf
 file 0755 /sbin/resize2fs build/vendor/e2fsprogs/resize2fs
 file 0755 /sbin/tune2fs build/vendor/e2fsprogs/tune2fs
 file 0755 /sbin/dumpe2fs build/vendor/e2fsprogs/dumpe2fs

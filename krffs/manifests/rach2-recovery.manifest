@@ -72,6 +72,8 @@ dir 0755 /sbin
 # programs of e2fsprogs here, since checking, resizing and making the data
 # partition are the uses recovery has for it.
 file 0755 /sbin/e2fsck build/vendor/e2fsprogs/e2fsck
+# What e2fsck -p may mend after a power cut, beside upstream's list.
+file 0644 /etc/e2fsck.conf vendor/e2fsprogs/e2fsck.conf
 file 0755 /sbin/resize2fs build/vendor/e2fsprogs/resize2fs
 file 0755 /sbin/mke2fs build/vendor/e2fsprogs/mke2fs
 # The recovery system starts a shell on the console without a login: the
