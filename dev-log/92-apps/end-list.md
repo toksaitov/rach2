@@ -37,7 +37,7 @@ Card #6346 made this list at `a82fc0d78` on `milestone/92-apps` and brought it u
 
 ## Left for later
 
-* #6071, #6084 with #6091 and #6092: open, for the owner's sign-ins. By the plan they hold nothing and move to the milestone that ends with the final sitting, with the real tailnet, the phone's remote desktop, the programs' sign-ins and agreements, the Unity Editor, Minecraft's play and Counter-Strike 2 (`user-test.md`).
+* #6071, #6084 with #6091 and #6092: open, for the owner's sign-ins. By the plan they hold nothing and move to the milestone that ends with the final sitting, with the real tailnet, the phone's remote desktop, the programs' sign-ins and agreements, the Unity Editor and Counter-Strike 2 (`user-test.md`). Minecraft's demo needs no account and is no part of them: U17 of the user test on the LENOVO plays it, with its saved world and its frame rate, and holds the release.
 * #6203: the remote desktop's comparison with Windows' targets waits for Windows' figures (#6071). `rdp/measure` was not tried on Windows or MAC.
 * #6348: a change of the system still sends about 4,000 flushes, against Linux's 27. Some 720 are removals of Nix's lock files by unlink, which can share only with a proof for every block that the device never had the name, which the cache does not keep; some 830 are creates and mkdirs that grow a directory behind a pointer block, written at once, since a pointer block's rules do not wait for a directory's entries.
 * #6334: starting a container takes 5.4 s, waiting for containerd's and dockerd's own syncs at nearly three flushes each, and the first login takes 4.2 s.
