@@ -64,11 +64,12 @@ struct fuse_fs {
     struct vfs_mount *mnt; /* the base mount, which a write-back error is recorded on */
 };
 
-/* The open flags CREATE sends, O_RDWR, O_CREAT and O_EXCL in Linux's
- * numbering, since the VFS's create carries none of the open's. */
-#define FUSE_CREATE_ACCESS 02u
-#define FUSE_CREATE_NEW    0300u
-#define FUSE_O_TMPFILE     020200000u /* Linux's O_TMPFILE on x86 */
+/* The open flags that make a file, in x86's numbering: O_CREAT and O_EXCL,
+ * which CREATE always sends, since the VFS has found the name absent and
+ * opens again a file another has made meanwhile, and O_TMPFILE. */
+#define FUSE_O_EXCL     0200u
+#define FUSE_CREATE_NEW (0100u | FUSE_O_EXCL)
+#define FUSE_O_TMPFILE  020200000u
 
 struct fuse_page;
 struct fuse_backing;
@@ -82,7 +83,10 @@ struct fuse_node {
     uint32_t refs;    /* holds in this kernel */
     uint32_t type;
     struct fuse_node *parent; /* held, and set only for a named directory */
-    struct fuse_file *made;   /* the handle CREATE opened, for the next open */
+    /* The handle CREATE or TMPFILE opened, for the open that made the file,
+     * and the thread of that open, by its record's `serial`. */
+    struct fuse_file *made;
+    uint64_t made_by;
     /* The attributes the daemon last gave, kept until `attr_until`, a
      * monotonic time in nanoseconds; `attr_known` is 0 before the first.
      * `attr.size` is the size reads go up to, which a write extends. */
@@ -178,12 +182,15 @@ int fuse_path(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap);
 
 /** Create a node or directory, returning one hold when requested. */
 int fuse_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, void **node);
+
+/** Make the regular file `name`, or one with no name for a NULL `name`, for
+ * an open with `flags`, whose `fuse_open` by the same thread then takes the
+ * handle the daemon gave (vfs_ops' `create_open`). */
+int fuse_create_open(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, int flags,
+                     void **node);
 int fuse_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode);
 int fuse_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, uint32_t rdev,
                void **node);
-
-/** Make a regular file with no name, for O_TMPFILE. */
-int fuse_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int linkable, void **node);
 
 /** Remove a directory entry with the corresponding daemon operation. */
 int fuse_unlink(struct vfs_mount *mnt, void *dir, const char *name);
@@ -244,20 +251,26 @@ int fuse_fdatasync(struct vfs_mount *mnt, void *handle);
 /** Check whether the daemon's handle can be mapped in the requested mode. */
 int fuse_map(struct vfs_mount *mnt, void *handle, int shared, uint32_t prot);
 
-/** Keep the handle `fh` that CREATE opened on the new node `n`, with the
- * daemon's open flags and backing file, for the open that follows, as
- * Linux's `fuse_create_open` gives it to the file it opens. 0, or -ENOMEM
- * with the handle released. */
-int fuse_made_keep(struct fuse_node *n, const struct fuse_open_out *out);
+/** The open flags a handle opened with `flags` keeps and its requests
+ * carry: without those of the open alone, the ones that make or cut the
+ * file among them. */
+uint32_t fuse_handle_flags(int flags);
+
+/** Keep the handle `out` gives that CREATE opened with `flags` on the new
+ * node `n`, with the daemon's open flags and backing file, for the open of
+ * the calling thread that made the file, as Linux's `fuse_create_open`
+ * gives it to the file it opens. 0, or -ENOMEM with the handle released. */
+int fuse_made_keep(struct fuse_node *n, int flags, const struct fuse_open_out *out);
 
 /** Release the handle CREATE opened on `n` that no open took, when the
  * node's last hold goes. */
 void fuse_made_drop(struct fuse_node *n);
 
-/** Send RELEASE of the handle `fh` of the node `id`, which no file holds,
- * without waiting: a daemon's reply to it is refused with ENOENT, which
- * libfuse takes for an interrupted request. */
-void fuse_release_unheld(struct fuse_fs *fs, uint64_t id, uint64_t fh);
+/** Send RELEASE of the handle `fh` of the node `id`, opened with the open
+ * flags `flags`, which no file holds, without waiting: a daemon's reply to
+ * it is refused with ENOENT, which libfuse takes for an interrupted
+ * request. */
+void fuse_release_unheld(struct fuse_fs *fs, uint64_t id, uint64_t fh, uint32_t flags);
 
 /** The node held by an open handle. */
 void *fuse_handle_node(void *handle);

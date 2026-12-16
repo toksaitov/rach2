@@ -510,7 +510,7 @@ int fuse_mount_register(void)
     fuse_ops.map = fuse_map;
     fuse_ops.umount_begin = fuse_umount_begin;
     fuse_ops.fallocate = fuse_fallocate;
-    fuse_ops.tmpfile = fuse_tmpfile;
+    fuse_ops.create_open = fuse_create_open;
     fuse_ops.xattr = fuse_xattr;
     fuse_ops.check_acl = fuse_check_acl;
     fuse_cache_register();

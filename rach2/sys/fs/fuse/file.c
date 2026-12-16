@@ -11,7 +11,7 @@
 
 /* The open flags OPEN does not carry, O_CREAT, O_EXCL and O_NOCTTY in x86's
  * numbering, and O_TRUNC, which it carries with FUSE_ATOMIC_O_TRUNC. */
-#define FUSE_OPEN_PATH_FLAGS (00100u | 00200u | 00400u)
+#define FUSE_OPEN_PATH_FLAGS (FUSE_CREATE_NEW | 00400u)
 #define FUSE_O_TRUNC         01000u
 
 /* The bytes of records one READDIR or READDIRPLUS asks for, a page, as
@@ -31,12 +31,39 @@ struct fuse_dir {
     int plus;             /* the records are READDIRPLUS's */
 };
 
+uint32_t fuse_handle_flags(int flags)
+{
+    uint32_t bits = (uint32_t)flags & ~(FUSE_OPEN_PATH_FLAGS | FUSE_O_TRUNC);
+
+    return (bits & FUSE_O_TMPFILE) == FUSE_O_TMPFILE ? bits & ~FUSE_O_TMPFILE : bits;
+}
+
+/** The handle CREATE opened on `n` for this open with `flags`, which is the
+ * caller's from here, or NULL. Only the thread whose open made the file
+ * takes it, so that no other open gets a handle with that one's flags; a
+ * handle the thread's own failed open left behind is released. */
+static struct fuse_file *made_take(struct fuse_node *n, int flags)
+{
+    struct fuse_file *f = n->made;
+
+    if (!f || !current_proc || n->made_by != current_proc->serial) {
+        return NULL;
+    }
+    if (f->flags != fuse_handle_flags(flags)) {
+        fuse_made_drop(n);
+        return NULL;
+    }
+    n->made = NULL;
+    return f;
+}
+
 /**
  * Open a daemon handle with OPEN or OPENDIR, or take the one CREATE opened
- * on the node. A daemon that answers ENOSYS needs no handle for any file,
- * or any directory, of the mount: the open succeeds with handle 0 and no
- * release, and the request is not sent again, as Linux's `fuse_file_open`
- * treats it and libfuse's FUSE_CAP_NO_OPEN daemons expect.
+ * on the node for this open (`made_take`). A daemon that answers ENOSYS
+ * needs no handle for any file, or any directory, of the mount: the open
+ * succeeds with handle 0 and no release, and the request is not sent again,
+ * as Linux's `fuse_file_open` treats it and libfuse's FUSE_CAP_NO_OPEN
+ * daemons expect.
  *
  * A daemon that took FUSE_ATOMIC_O_TRUNC cuts the file itself at an OPEN
  * with O_TRUNC, so the file is empty here from then on, and the open's
@@ -65,11 +92,10 @@ int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
     if (rc != 0) {
         return rc;
     }
-    if (!dir && n->made) {
-        f = n->made;
-        n->made = NULL;
+    f = dir ? NULL : made_take(n, flags);
+    if (f) {
         if (fuse_file_io_open(f) != 0) {
-            fuse_release_unheld(fs, n->id, f->fh);
+            fuse_release_unheld(fs, n->id, f->fh, f->flags);
             kfree(f);
             return -EIO;
         }
@@ -108,7 +134,7 @@ int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
     f->daemon_flags = f->no_release ? FUSE_OPEN_KEEP_CACHE : out.flags;
     f->backing_id = out.backing_id;
     if (!dir && fuse_file_io_open(f) != 0) {
-        fuse_release_unheld(fs, n->id, f->fh);
+        fuse_release_unheld(fs, n->id, f->fh, f->flags);
         kfree(f);
         return -EIO;
     }
@@ -172,40 +198,41 @@ void fuse_release(struct vfs_mount *mnt, void *handle)
     kfree(f);
 }
 
-int fuse_made_keep(struct fuse_node *n, const struct fuse_open_out *out)
+int fuse_made_keep(struct fuse_node *n, int flags, const struct fuse_open_out *out)
 {
     struct fuse_file *f = kzalloc(sizeof(*f));
 
     if (!f) {
-        fuse_release_unheld(n->fs, n->id, out->fh);
+        fuse_release_unheld(n->fs, n->id, out->fh, fuse_handle_flags(flags));
         return -ENOMEM;
     }
     fuse_made_drop(n);
     f->node = n;
     f->fh = out->fh;
-    f->flags = FUSE_CREATE_ACCESS;
+    f->flags = fuse_handle_flags(flags);
     f->daemon_flags = out->flags;
     f->backing_id = out->backing_id;
     n->made = f;
+    n->made_by = current_proc ? current_proc->serial : 0;
     return 0;
 }
 
 void fuse_made_drop(struct fuse_node *n)
 {
     if (n->made) {
-        fuse_release_unheld(n->fs, n->id, n->made->fh);
+        fuse_release_unheld(n->fs, n->id, n->made->fh, n->made->flags);
         kfree(n->made);
         n->made = NULL;
     }
 }
 
-void fuse_release_unheld(struct fuse_fs *fs, uint64_t id, uint64_t fh)
+void fuse_release_unheld(struct fuse_fs *fs, uint64_t id, uint64_t fh, uint32_t flags)
 {
     struct fuse_release_in in;
 
     k_memset(&in, 0, sizeof(in));
     in.fh = fh;
-    in.flags = FUSE_CREATE_ACCESS;
+    in.flags = flags;
     fuse_send(fs->conn, FUSE_RELEASE, id, &in, sizeof(in));
 }
 

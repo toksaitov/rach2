@@ -499,6 +499,14 @@ struct vfs_ops {
     /* Whether `open` itself cut the file of `handle` for O_TRUNC, as a
      * file server may; the open's `truncate` follows all the same. */
     int (*open_cut)(void *handle);
+    /* Make a file as `create` does, or for a NULL `name` as `tmpfile` does,
+     * for an open(2) with `flags`, in place of both, on a type whose server
+     * makes a file and opens it in one request, which those flags must
+     * reach, as Linux's `atomic_open`. The `open` of the node by the same
+     * thread, with the same flags but for O_TRUNC, follows. NULL for any
+     * other type (`vfs_create_open`, `vfs_tmpfile`). */
+    int (*create_open)(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, int flags,
+                       void **node);
 };
 
 /* Whether a mount with no device is synced (`nodev_sync`): never, which is
@@ -2178,25 +2186,29 @@ void vfs_unpin(struct vfs_mount *mnt, void *token);
  * for a type without `readdir`, or the type's error. */
 int vfs_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor, struct vfs_dirent *ent);
 /*
- * Each wrapper that makes or removes a name, `vfs_create`, `vfs_mkdir`,
- * `vfs_link`, `vfs_symlink`, `vfs_mknod`, `vfs_unlink_name`, `vfs_rmdir`
- * and the renames, is one change of what paths name
+ * Each wrapper that makes or removes a name, `vfs_create`, `vfs_create_open`,
+ * `vfs_mkdir`, `vfs_link`, `vfs_symlink`, `vfs_mknod`, `vfs_unlink_name`,
+ * `vfs_rmdir` and the renames, is one change of what paths name
  * (`vfs_name_change_begin`), with the name cache's entries for the name
  * forgotten inside it, so that a walk that read the directory before, a
- * negative answer among them, starts again. A caller that sets the new
- * node's mode or owner after it is made holds a change of its own around
- * both (`node_make` in syscall_fs.c).
+ * negative answer among them, starts again. A caller that sets the new node's
+ * mode or owner after it is made holds a change of its own around both
+ * (`node_make` in syscall_fs.c).
  */
 
 /** The type's create of the regular file `name` in `dir`, held in `*node`:
  * 0, -EROFS for a type without `create`, or the type's error. */
 int vfs_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, void **node);
-/** The type's `tmpfile`: a regular file of `mode` with no name, on the
- * file system of the directory `dir`, held in `*node`, which a link may name
- * only when `linkable`, as O_TMPFILE makes. 0, -EROFS on a read-only mount,
- * -EPERM when `dir` is immutable, -EOPNOTSUPP for a type without `tmpfile`,
- * or the type's error. */
-int vfs_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int linkable, void **node);
+/** `vfs_create` for an open(2) with `flags`, whose `vfs_open_node` follows:
+ * the type's `create_open`, or its `create` for a type without one. */
+int vfs_create_open(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, int flags,
+                    void **node);
+/** The type's `tmpfile`, or its `create_open`: a regular file of `mode` with
+ * no name, on the file system of the directory `dir`, held in `*node`, for
+ * an open(2) with `flags`, as O_TMPFILE makes, which a link may name unless
+ * they hold O_EXCL. 0, -EROFS on a read-only mount, -EPERM when `dir` is
+ * immutable, -EOPNOTSUPP for a type without either, or the type's error. */
+int vfs_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int flags, void **node);
 /** The type's `uncache` of bytes [`offset`, `offset` + `len`) of the file
  * the open handle `handle` holds, after an O_DIRECT read or write; nothing
  * on a type without it or a mount whose device has gone. */

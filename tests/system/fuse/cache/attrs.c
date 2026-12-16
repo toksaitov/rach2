@@ -54,6 +54,8 @@ int attrs_of(uint64_t id, struct fuse_attr *a)
     } else if (id == NODE_T) {
         a->mode = 0100000 | sh->made_mode;
         a->nlink = 0;
+    } else if (id == NODE_N) {
+        a->mode = 0100644;
     } else if (id == NODE_M) {
         a->mode = 0040000 | sh->dir_mode;
         a->nlink = 2;
@@ -191,8 +193,9 @@ static void do_fallocate(const struct fuse_in *in)
     answer(in, 0, NULL, 0);
 }
 
-/** TMPFILE and MKDIR: record the mode and umask asked, and answer with the
- * new node, and TMPFILE with an open handle too. */
+/** CREATE, TMPFILE and MKDIR: record the mode, the umask and the open flags
+ * asked, and answer with the new node, CREATE and TMPFILE with an open
+ * handle too. */
 static void do_make(const struct fuse_in *in)
 {
     const uint32_t *body = (const uint32_t *)(in + 1);
@@ -202,11 +205,12 @@ static void do_make(const struct fuse_in *in)
     } out;
 
     memset(&out, 0, sizeof(out));
-    if (in->opcode == FUSE_TMPFILE) {
+    if (in->opcode != FUSE_MKDIR) {
+        sh->made_flags = body[0];
         sh->made_mode = body[1];
         sh->made_umask = body[2];
-        entry(NODE_T, &out.entry);
-        out.open.fh = NODE_T;
+        entry(in->opcode == FUSE_TMPFILE ? NODE_T : NODE_N, &out.entry);
+        out.open.fh = MADE_HANDLE;
         answer(in, 0, &out, sizeof(out));
         return;
     }
@@ -233,6 +237,7 @@ int attrs_serve(const struct fuse_in *in)
     case FUSE_FALLOCATE:
         do_fallocate(in);
         return 1;
+    case FUSE_CREATE:
     case FUSE_TMPFILE:
     case FUSE_MKDIR:
         do_make(in);
@@ -392,6 +397,36 @@ static void check_acl(void)
                "passed\n");
 }
 
+/** An open that makes a file gives CREATE, or TMPFILE, its own flags, and
+ * the handle that comes back serves that open alone: its WRITEs carry
+ * O_APPEND, and those of another open of the file its own flags, through a
+ * handle of its own. */
+static void check_created(void)
+{
+    uint32_t opens = sh->ops[FUSE_OPEN];
+    int fd = open(PLACE "/new", O_CREAT | O_WRONLY | O_APPEND, 0644), other;
+
+    require(fd >= 0 && sh->ops[FUSE_CREATE] == 1 && sh->ops[FUSE_OPEN] == opens,
+            "CREATE makes and opens a file");
+    require((sh->made_flags & (O_ACCMODE | O_CREAT | O_EXCL | O_APPEND)) ==
+                (O_WRONLY | O_CREAT | O_EXCL | O_APPEND),
+            "CREATE carries the open's access mode and O_APPEND");
+    require(write(fd, "a", 1) == 1 && sh->write_handle == MADE_HANDLE &&
+                (sh->write_flags & (O_ACCMODE | O_APPEND)) == (O_WRONLY | O_APPEND),
+            "a WRITE of the new file carries O_APPEND");
+    other = open(PLACE "/new", O_RDWR);
+    require(other >= 0 && sh->ops[FUSE_OPEN] == opens + 1 && pwrite(other, "b", 1, 0) == 1 &&
+                sh->write_handle == NODE_N && !(sh->write_flags & O_APPEND),
+            "another open has a handle and flags of its own");
+    require(close(other) == 0 && close(fd) == 0, "close the new file");
+    fd = open(PLACE, O_TMPFILE | O_EXCL | O_RDWR | O_APPEND, 0600);
+    require(fd >= 0 && (sh->made_flags & O_APPEND) && (sh->made_flags & O_EXCL) &&
+                (sh->made_flags & O_TMPFILE) == O_TMPFILE,
+            "TMPFILE carries O_APPEND and O_EXCL");
+    close(fd);
+    dprintf(1, "fuse cache: the flags of an open that makes a file passed\n");
+}
+
 /** O_TMPFILE and mkdir carry the mode less the umask, and the umask;
  * fallocate punches a hole the cache forgets, and a mode FALLOCATE does
  * not carry is EOPNOTSUPP. */
@@ -431,4 +466,5 @@ void check_attrs(void)
     check_xattrs();
     check_acl();
     check_files();
+    check_created();
 }

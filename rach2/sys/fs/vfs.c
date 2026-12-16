@@ -5121,19 +5121,27 @@ static void name_change_at(struct vfs_mount *mnt, int first)
     }
 }
 
-int vfs_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, void **node)
+/** The body of `vfs_create`, and of `vfs_create_open` when `flags` is not
+ * NULL. */
+static int create_named(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode,
+                        const int *flags, void **node)
 {
+    const struct vfs_ops *ops = mnt->type->ops;
     int rc;
 
     walk_gate(WALK_GATE_EFFECT);
     if (vfs_mount_gone(mnt)) {
         return -EIO;
     }
-    if (mount_rdonly(mnt) || !mnt->type->ops->create) {
+    if (mount_rdonly(mnt) || !ops->create) {
         return -EROFS;
     }
     name_change_at(mnt, 1);
-    rc = mnt->type->ops->create(mount_base(mnt), dir, name, mode, node);
+    if (flags && ops->create_open) {
+        rc = ops->create_open(mount_base(mnt), dir, name, mode, *flags, node);
+    } else {
+        rc = ops->create(mount_base(mnt), dir, name, mode, node);
+    }
     name_change_at(mnt, 0);
     dcache_forget(mount_base(mnt), dir, name);
     vfs_name_change_end();
@@ -5143,8 +5151,21 @@ int vfs_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
     return rc;
 }
 
-int vfs_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int linkable, void **node)
+int vfs_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, void **node)
 {
+    return create_named(mnt, dir, name, mode, NULL, node);
+}
+
+int vfs_create_open(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, int flags,
+                    void **node)
+{
+    return create_named(mnt, dir, name, mode, &flags, node);
+}
+
+int vfs_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int flags, void **node)
+{
+    const struct vfs_ops *ops = mnt->type->ops;
+
     if (vfs_mount_gone(mnt)) {
         return -EIO;
     }
@@ -5154,10 +5175,13 @@ int vfs_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int linkable, v
     if (guard_node(mnt, dir) & VFS_FL_IMMUTABLE) {
         return -EPERM; /* inode_permission's rule for MAY_WRITE */
     }
-    if (!mnt->type->ops->tmpfile) {
+    if (ops->create_open) {
+        return ops->create_open(mount_base(mnt), dir, NULL, mode, flags, node);
+    }
+    if (!ops->tmpfile) {
         return -EOPNOTSUPP;
     }
-    return mnt->type->ops->tmpfile(mount_base(mnt), dir, mode, linkable, node);
+    return ops->tmpfile(mount_base(mnt), dir, mode, !(flags & VFS_O_EXCL), node);
 }
 
 void vfs_uncache(struct vfs_mount *mnt, void *handle, uint64_t offset, uint64_t len)
@@ -6058,6 +6082,7 @@ static const struct vfs_ops krffs_ops = {
     0,                           /* map */
     0,                           /* umount_begin */
     0,                           /* open_cut */
+    0,                           /* create_open */
 };
 
 /* The mount of the KRFFS root, which `kfs_halted` turns read-only. */
@@ -7148,6 +7173,7 @@ static const struct vfs_ops devfs_vops = {
     0, /* map */
     0, /* umount_begin */
     0, /* open_cut */
+    0, /* create_open */
 };
 
 static const struct vfs_ops procfs_vops = {
@@ -7208,6 +7234,7 @@ static const struct vfs_ops procfs_vops = {
     0, /* map */
     0, /* umount_begin */
     0, /* open_cut */
+    0, /* create_open */
 };
 
 static const struct vfs_ops sysfs_vops = {
@@ -7268,6 +7295,7 @@ static const struct vfs_ops sysfs_vops = {
     0, /* map */
     0, /* umount_begin */
     0, /* open_cut */
+    0, /* create_open */
 };
 
 /** The constructor of a synthetic mount: its root is a node of the directory

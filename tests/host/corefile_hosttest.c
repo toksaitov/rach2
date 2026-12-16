@@ -645,10 +645,24 @@ int vfs_unlink_name(struct vfs_mount *mnt, void *dir, const char *name, int miss
     return -ENOENT;
 }
 
-/** Make "core", which must be of mode 0600 in the working directory. */
+/** Fail the row: nothing here makes a file but by an open. */
 int vfs_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, void **node)
 {
     (void)mnt;
+    (void)dir;
+    (void)name;
+    (void)mode;
+    (void)node;
+    check(0, "unexpected create");
+    return -EROFS;
+}
+
+/** Make "core", which must be of mode 0600 in the working directory. */
+int vfs_create_open(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, int flags,
+                    void **node)
+{
+    (void)mnt;
+    (void)flags;
     check(dir == &cwd_node && __builtin_strcmp(name, "core") == 0 && mode == 0600u,
           "the dump makes core, of mode 0600, in the working directory");
     core_made = 1;

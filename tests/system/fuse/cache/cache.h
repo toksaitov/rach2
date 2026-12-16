@@ -40,7 +40,8 @@
 
 /* The nodes: the file "f" kept long, the file "g" kept never, the
  * directory "d" of ENTRIES files "e000" on, the link "l" to "f", the file
- * "acl" with an ACL, the file O_TMPFILE makes and the directory "m". */
+ * "acl" with an ACL, the file O_TMPFILE makes, the directory "m" and the
+ * file "new" CREATE makes. */
 #define NODE_F     2u
 #define NODE_G     3u
 #define NODE_D     4u
@@ -48,6 +49,7 @@
 #define NODE_A     6u
 #define NODE_T     7u
 #define NODE_M     8u
+#define NODE_N     9u
 #define NODE_E     16u
 #define ENTRIES    300u
 #define NODES      (NODE_E + ENTRIES)
@@ -55,6 +57,9 @@
 #define MAX_PAGES  64u
 #define LONG_VALID 100000u
 #define RETRIEVE   0x7777u
+
+/* The handle CREATE and TMPFILE give, which no OPEN does. */
+#define MADE_HANDLE 1000u
 
 /* What the daemon counts and serves, in memory shared with init. */
 struct shared {
@@ -80,6 +85,10 @@ struct shared {
     uint32_t falloc_mode;    /* the mode of the last FALLOCATE */
     uint32_t hold_release;   /* the next RELEASE waits for the next request */
     uint32_t release_late;   /* a held RELEASE was answered, and taken */
+    uint32_t read_fail;      /* answer the READ of "f" at 0 with EIO */
+    uint32_t made_flags;     /* the open flags CREATE or TMPFILE carried */
+    uint32_t write_flags;    /* the open flags the last WRITE carried */
+    uint32_t write_handle;   /* the handle it went through */
     unsigned char content[FILE_SIZE];
 };
 
