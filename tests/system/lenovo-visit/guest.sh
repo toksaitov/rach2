@@ -19,6 +19,15 @@ inside()
         /run/current-system/sw/bin/bash -lc 'exec "$@"' visit "$@"
 }
 
+# account USER COMMAND...: run a batch proof without the SSH root's session.
+account()
+{
+    local user=$1
+    shift
+    env -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR -u XDG_SESSION_ID \
+        runuser -u "$user" -- "$@"
+}
+
 # console: check systemd and its services, then a restart and the journal.
 console()
 {
@@ -100,11 +109,11 @@ toolchains()
     local ide status=0
     record_store '-(idea|clion|rider|unityhub)-[0-9].*-upstream$'
     for ide in idea clion rider; do
-        runuser -u test -- sh "$tree/nix/apps/jetbrains/prove-toolchains.sh" "$ide" \
+        account test sh "$tree/nix/apps/jetbrains/prove-toolchains.sh" "$ide" \
             > "$out/$ide.log" 2>&1 || status=1
         grep -qx "ide-proof: $ide builds and runs both revisions" "$out/$ide.log" || status=1
     done
-    runuser -u test -- sh "$tree/nix/python/prove.sh" > "$out/pip.log" 2>&1 || status=1
+    account test sh "$tree/nix/python/prove.sh" > "$out/pip.log" 2>&1 || status=1
     grep -qx 'pip-proof: interpreter, file and index wheels, upgrade, removal and recreation passed' \
         "$out/pip.log" || status=1
     return "$status"
@@ -149,13 +158,13 @@ java_and_blender()
         for version in 8 25; do
             local spec=$version
             [[ $version != 8 ]] || spec=1.8
-            runuser -u "$user" -- "with-java$version" python3 "$tree/nix/apps/java/prove.py" "$spec" \
+            account "$user" "with-java$version" python3 "$tree/nix/apps/java/prove.py" "$spec" \
                 > "$out/java-$user-$version.log" 2>&1 || status=1
             grep -qx "java-proof: $spec: compile, run and debug passed" \
                 "$out/java-$user-$version.log" || status=1
         done
     done
-    runuser -u test -- sh "$tree/nix/apps/blender/prove.sh" > "$out/blender.log" 2>&1 || status=1
+    account test sh "$tree/nix/apps/blender/prove.sh" > "$out/blender.log" 2>&1 || status=1
     grep -qx 'blender-proof: save, reopen and cpu render passed' "$out/blender.log" || status=1
     return "$status"
 }
