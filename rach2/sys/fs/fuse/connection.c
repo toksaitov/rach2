@@ -478,7 +478,7 @@ static int notify_name_whole(const void *body, uint32_t len, uint32_t head)
  * STORE of its header and the bytes it counts, and INVAL_ENTRY and DELETE
  * of a parent, a name length and a name ending in NUL; INVAL_ENTRY's flags
  * may hold only FUSE_EXPIRE_ONLY. The mount acts on it (`fuse_notify_fn`):
- * 0, or its error, -ENOENT for a node or a name it does not keep. A
+ * 0, or its error, -ENOENT for a node it does not hold. A
  * notification with no mount to act on is -ENOENT, a POLL 0. Any other kind
  * or a broken record is -EINVAL.
  */

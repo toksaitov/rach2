@@ -83,7 +83,7 @@ an INIT request larger than the buffer ends the connection, and the read is
 .Er EMSGSIZE .
 A write or
 .Xr writev 2
-gives one whole reply, its vector gathered into one message of at most 36
+gives one whole reply, its vector gathered into one message of at most 1028
 KiB.
 A nonblocking read with no pending request returns
 .Er EAGAIN .
@@ -92,11 +92,26 @@ An invalid reply header returns
 A reply with a stale identity returns
 .Er ENOENT .
 A message with identity 0 and a positive error is a notification:
-.Dv FUSE_NOTIFY_INVAL_INODE ,
+.Dv FUSE_NOTIFY_INVAL_INODE
+expires a node's attributes and, from an offset of 0 or more, drops its
+pages in the range;
 .Dv FUSE_NOTIFY_INVAL_ENTRY
 and
 .Dv FUSE_NOTIFY_DELETE
-are taken, and any other is
+drop a name and expire its directory's attributes;
+.Dv FUSE_NOTIFY_STORE
+puts bytes into a file's pages;
+.Dv FUSE_NOTIFY_RETRIEVE
+has the kernel send the bytes it keeps back in
+.Dv FUSE_NOTIFY_REPLY
+under the identity the daemon gave; and
+.Dv FUSE_NOTIFY_POLL
+is taken.
+A node the kernel does not hold, or a
+.Dv FUSE_NOTIFY_DELETE
+whose name names another node, is
+.Er ENOENT ;
+any other kind, or a record that is not whole, is
 .Er EINVAL .
 .Pp
 A daemon that answers
@@ -114,6 +129,43 @@ from
 or
 .Dv FUSE_FSYNCDIR
 stops those requests on the mount the same way.
+.Ss What the kernel keeps
+A name stays for the entry validity the daemon gives, and so does an
+absent name, a
+.Dv FUSE_LOOKUP
+answered with node 0; attributes stay for the attribute validity.
+The pages of a regular file stay until an open whose answer lacks
+.Dv FOPEN_KEEP_CACHE ,
+a change of the file's size, a change of its modification time under
+.Dv FUSE_AUTO_INVAL_DATA ,
+a notification, or reclaim.
+A write goes to the daemon at once and updates the pages kept.
+.Dv FOPEN_DIRECT_IO
+and
+.Dv O_DIRECT
+move bytes past the pages.
+With
+.Dv FUSE_CACHE_SYMLINKS
+a link's target stays with its pages.
+.Pp
+Reads go in requests of up to the
+.Va max_pages
+pages INIT settles, 32 by default and at most 256, several at once under
+.Dv FUSE_ASYNC_READ ,
+and reads in order take up to 128 KiB ahead.
+A directory is read a page at a time, with
+.Dv FUSE_READDIRPLUS
+under
+.Dv FUSE_DO_READDIRPLUS ,
+whose entries the kernel takes as answers of
+.Dv FUSE_LOOKUP ,
+each with its reference, but
+.Ql \&. ,
+.Ql \&..
+and node 0.
+Without
+.Dv FUSE_PARALLEL_DIROPS
+the lookups and reads of one directory go to the daemon one at a time.
 .Ss The end of a connection
 The close of the last description, a write to
 .Pa abort
