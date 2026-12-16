@@ -449,6 +449,21 @@ struct ext2_freed {
 };
 
 /* A mounted volume, from the heap, at `mnt->priv`. */
+/* A directory whose name the medium may lack: `ino`, made or since renamed in
+ * directory `dir` on a mount that writes back, by an entry in the cache block
+ * `blk`, in place at the mark `at` (`bcache_marks`), or ~0 until it is
+ * written. See `path_commit`. */
+struct ext2_newdir {
+    struct ext2_newdir *next;
+    uint32_t ino, dir, blk;
+    uint64_t at;
+};
+
+/* The chains of a mount's new directories, a power of two, and how many it
+ * keeps before it looks for the first time for those the medium has. */
+#define EXT2_NEWDIR_HASH  256
+#define EXT2_NEWDIR_SWEEP 256
+
 struct ext2_mount {
     block_device_t *dev;
     struct vfs_mount *mnt;
@@ -558,6 +573,16 @@ struct ext2_mount {
     int shared_lost;
     int device_writes; /* writes of the whole device under way */
     int device_lost;   /* one of them took over `shared_lost` */
+    /* The directories whose names the medium may lack, by inode number; a
+     * directory not here has its whole path on the medium. `newdir_sweep` is
+     * the count at which an added one has those on the medium dropped
+     * (`newdirs_sweep`). `linked_at` is the mark at which the last `link` to
+     * a file with a name was in place. All four under `newdir_lock`, a
+     * spinlock, under which nothing calls the cache or the heap. */
+    struct ext2_newdir *newdirs[EXT2_NEWDIR_HASH];
+    uint32_t newdir_count, newdir_sweep;
+    uint64_t linked_at;
+    struct spinlock newdir_lock;
 };
 
 /* ---- bytes off the volume, through the cache ---- */
@@ -722,6 +747,8 @@ void ext2_put(struct vfs_mount *mnt, void *node);
 int ext2_block_at(struct ext2_mount *em, const struct ext2_node *n, uint32_t index, uint32_t *out);
 int ext2_read_data(struct ext2_mount *em, const struct ext2_node *n, uint64_t off, void *dst,
                    uint32_t len, int *unread);
+void ext2_newdir_drop(struct ext2_mount *em, uint32_t ino);
+void ext2_newdirs_free(struct ext2_mount *em);
 void ext2_device_write_begin(struct ext2_mount *em);
 void ext2_device_write_end(struct ext2_mount *em);
 int ext2_em_write_out(struct vfs_mount *mnt);

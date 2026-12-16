@@ -376,6 +376,8 @@ static void em_locks_init(struct ext2_mount *em)
     spin_lock_init(&em->count_lock, "ext2 counts");
     spin_lock_init(&em->admit_lock, "ext2 admission");
     spin_lock_init(&em->share_lock, "ext2 shared lists");
+    spin_lock_init(&em->newdir_lock, "ext2 new names");
+    em->newdir_sweep = EXT2_NEWDIR_SWEEP;
     wait_queue_init(&em->node_wq);
     em->reap = 0;
     em->reap_count = 0;
@@ -2670,6 +2672,7 @@ static void ext2_unmount(struct vfs_mount *mnt)
         (void)ext2_writeback_error(em, -EIO);
     }
     nodes_free(em);
+    ext2_newdirs_free(em);
     mnt->priv = 0;
     ext2_writeback_free(em->wb);
     kfree(em->gd);
@@ -3599,6 +3602,9 @@ int ext2_release_inode(struct ext2_mount *em, struct ext2_node *n)
     vfs_ino_err_forget(em->mnt, n->ino);
     if (n->fenced) {
         return -EIO;
+    }
+    if (was_dir) {
+        ext2_newdir_drop(em, n->ino);
     }
     if ((n->mode & S_IFMT_) == S_IFREG_ || was_dir ||
         ((n->mode & S_IFMT_) == S_IFLNK_ && !ext2_fast_link(em, n))) {

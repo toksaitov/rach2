@@ -364,6 +364,15 @@ uint64_t bcache_dirtied(block_device_t *dev, uint64_t block)
     return 0;
 }
 
+/** Return 0: the device has every name, as `bcache_dirtied` says. */
+uint64_t bcache_entry_pending(block_device_t *dev, uint64_t upto, uint64_t *block)
+{
+    (void)dev;
+    (void)upto;
+    *block = ~(uint64_t)0;
+    return 0;
+}
+
 /** No row reads a file into page frames, which `read_frames` alone does. */
 int block_read_frames(block_device_t *dev, uint64_t lba, uint32_t count, const uintptr_t *frames)
 {
