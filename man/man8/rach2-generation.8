@@ -255,8 +255,11 @@ clearing the mark of a failed one, is not done.
 Which record this boot took is not known, so nothing is judged: a line cut
 short of the newline that ends it may lack the very word that says.
 .It rach2-generation: the record NAME does not read
+.It rach2-generation: the record NAME is not one store path and its newline
 .It rach2-generation: /etc/rach2 does not read
-A record is there and cannot be read.
+A record is there and cannot be read, or holds what
+.Xr nix-init 8
+would not start.
 The command ends before it changes a record or a pin, since a record taken for
 missing would have the others changed by it.
 .It rach2-generation: the pin NAME could not be removed

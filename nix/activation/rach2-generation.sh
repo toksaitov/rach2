@@ -57,21 +57,53 @@ die() {
 
 # record NAME: print the store path in record NAME, `running` being the
 # image's own, and nothing for a record that is not there. One that is there
-# and does not read ends the command, which would otherwise take it for one
-# that is not there and change the others by that; since it runs in a shell of
-# its own, the caller writes `x=$(record NAME) || exit 1`. [ -e ] is false as
-# well for a name whose inode does not read, so a name the directory lists is
-# there.
+# and does not read, or is not one store path and its newline as nix-init(8)
+# reads it, ends the command, which would otherwise take it for one that is not
+# there or for a generation and change the others by that; since it runs in a
+# shell of its own, the caller writes `x=$(record NAME) || exit 1`. [ -e ] is
+# false as well for a name whose inode does not read, so a name the directory
+# lists is there.
 record() {
     f=$(record_file "$1")
     if [ -e "$f" ]; then
-        cat "$f" || die "the record $1 does not read"
-    else
-        names=$(ls -a "$RECORDS") || die "$RECORDS does not read"
-        case $NL$names$NL in
-            *"$NL${f##*/}$NL"*) die "the record $1 does not read" ;;
+        r=$(cat "$f" && echo .) || die "the record $1 does not read"
+        r=${r%.}
+        case $r in
+            *"$NL") r=${r%"$NL"} ;;
+            *) die "the record $1 is not one store path and its newline" ;;
         esac
+        store_path "$r" || die "the record $1 is not one store path and its newline"
+        echo "$r"
+    elif listed "$f"; then
+        die "the record $1 does not read"
     fi
+}
+
+# listed FILE: whether RECORDS lists the name of FILE, a record in it.
+listed() {
+    names=$(ls -a "$RECORDS") || die "$RECORDS does not read"
+    case $NL$names$NL in
+        *"$NL${1##*/}$NL"*) return 0 ;;
+    esac
+    return 1
+}
+
+# store_path PATH: whether PATH is a store path as nix-init(8) takes one:
+# /nix/store/, a hash of 32 characters of Nix's base-32 alphabet, a dash and a
+# name of 1 to 211 letters, digits and `+-._?=` that does not begin with a dot.
+store_path() {
+    base=${1#/nix/store/}
+    hash=${base%%-*}
+    rest=${base#*-}
+    [ "/nix/store/$hash-$rest" = "$1" ] && [ ${#hash} -eq 32 ] && [ ${#rest} -le 211 ] || return 1
+    case $hash in
+        *[!0123456789abcdfghijklmnpqrsvwxyz]*) return 1 ;;
+    esac
+    case $rest in
+        "" | .* | *[!0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+._?=-]*)
+            return 1
+            ;;
+    esac
 }
 
 record_file() {
@@ -175,9 +207,8 @@ need_image() {
 check_generation() {
     case $1 in
         /nix/store/*/*) die "$1 is inside a store path and not one" ;;
-        /nix/store/?*-?*) ;;
-        *) die "$1 is not a store path" ;;
     esac
+    store_path "$1" || die "$1 is not a store path"
     { [ -f "$1/init" ] && [ -x "$1/init" ]; } || die "$1 has no init to start"
     [ ! -e "$1/prepare-root" ] ||
         die "$1 was built for an initrd; its configuration needs boot.initrd.enable = false"
