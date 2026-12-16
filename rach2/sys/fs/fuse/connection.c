@@ -32,6 +32,7 @@ struct fuse_request {
 
 struct fuse_conn {
     uint32_t refs;
+    uint32_t devices; /* open descriptions of /dev/fuse that serve it */
     enum fuse_state state;
     int error; /* negative errno of the ended connection */
     uint32_t minor;
@@ -162,7 +163,10 @@ static void complete(struct fuse_conn *fc, struct fuse_request *r, int result)
     wq_wake_all(&fc->clients);
 }
 
-/** End negotiation and all outstanding requests, waking every waiter. */
+/** End negotiation and all outstanding requests, waking every waiter. A
+ * request under way ends with ECONNABORTED and a later one with `error`, as
+ * Linux's `fuse_abort_conn` ends its lists and `fuse_get_req` refuses a
+ * request on a connection that is no longer connected. */
 static void abort_with(struct fuse_conn *fc, int error)
 {
     if (fc->state == FUSE_DEAD) {
@@ -171,7 +175,7 @@ static void abort_with(struct fuse_conn *fc, int error)
     fc->state = FUSE_DEAD;
     fc->error = error;
     while (fc->first) {
-        complete(fc, fc->first, error);
+        complete(fc, fc->first, -ECONNABORTED);
     }
     wq_wake(&fc->device, WQ_HANGUP);
     wq_wake_all(&fc->clients);
@@ -200,6 +204,21 @@ struct fuse_conn *fuse_conn_new(void (*kick)(void *), void *argument)
 void fuse_conn_get(struct fuse_conn *fc)
 {
     fc->refs++;
+}
+
+void fuse_conn_device_add(struct fuse_conn *fc)
+{
+    fc->devices++;
+}
+
+uint32_t fuse_conn_device_drop(struct fuse_conn *fc)
+{
+    return --fc->devices;
+}
+
+int fuse_conn_unused(const struct fuse_conn *fc)
+{
+    return fc->state == FUSE_NEW && fc->refs == 1 && fc->devices == 1;
 }
 
 void fuse_conn_put(struct fuse_conn *fc)
@@ -398,23 +417,54 @@ static void interrupt_request(struct fuse_conn *fc, uint64_t unique)
     }
 }
 
-int fuse_reply(struct fuse_conn *fc, const struct fuse_out *out, const void *body, uint32_t len)
+#define FUSE_NAME_LIMIT         1024u /* Linux's FUSE_NAME_MAX */
+#define FUSE_NOTIFY_INVAL_INODE 2
+#define FUSE_NOTIFY_INVAL_ENTRY 3
+#define FUSE_NOTIFY_DELETE      6
+
+/**
+ * Take a notification, a message of the daemon with no identity whose error
+ * field names its kind. The kernel caches no attributes, names or pages, so
+ * the three that drop cached state find nothing to drop and succeed once
+ * their records are whole, as Linux's do for a node it has no inode of:
+ * INVAL_INODE of 24 bytes, and INVAL_ENTRY and DELETE of a parent, a name
+ * length and a name ending in NUL. Any other kind is -EINVAL.
+ */
+static int notify(int32_t code, const void *body, uint32_t len)
 {
-    struct fuse_request *r;
+    const uint32_t *word = body;
+    uint32_t head = code == FUSE_NOTIFY_DELETE ? 24u : 16u;
+    uint32_t name;
+
+    switch (code) {
+    case FUSE_NOTIFY_INVAL_INODE:
+        return len == 24u ? 0 : -EINVAL;
+    case FUSE_NOTIFY_INVAL_ENTRY:
+    case FUSE_NOTIFY_DELETE:
+        if (len < head) {
+            return -EINVAL;
+        }
+        name = word[head / 4u - 2u]; /* the parent, then the child for DELETE */
+        if (name > FUSE_NAME_LIMIT || len != head + name + 1u ||
+            ((const char *)body)[head + name] != '\0') {
+            return -EINVAL;
+        }
+        return 0;
+    default:
+        return -EINVAL;
+    }
+}
+
+/** Finish the delivered request `r` with the reply `out` and its `len` body
+ * bytes, which `fuse_reply` checked: 0, or -EINVAL for a body outside the
+ * size the request takes. An INTERRUPT's EAGAIN asks again for a request
+ * still outstanding. */
+static int answer(struct fuse_conn *fc, struct fuse_request *r, const struct fuse_out *out,
+                  const void *body, uint32_t len)
+{
     uint64_t interrupted;
     int result;
 
-    if (out->len != sizeof(*out) + len || len > FUSE_MESSAGE_MAX - sizeof(*out) || out->error > 0 ||
-        out->error < -4095 || (out->error && len)) {
-        return -EINVAL;
-    }
-    if (fc->state == FUSE_NEW || fc->state == FUSE_DEAD) {
-        return -ENOENT;
-    }
-    r = request_by_id(fc, out->unique);
-    if (!r || r->state != FUSE_DELIVERED) {
-        return -ENOENT;
-    }
     if (r->in.opcode == FUSE_INIT) {
         if (!out->error && (len < 8 || len > sizeof(struct fuse_init_out))) {
             return -EINVAL;
@@ -439,6 +489,29 @@ int fuse_reply(struct fuse_conn *fc, const struct fuse_out *out, const void *bod
         interrupt_request(fc, interrupted);
     }
     return 0;
+}
+
+int fuse_reply(struct fuse_conn *fc, const struct fuse_out *out, const void *body, uint32_t len)
+{
+    struct fuse_request *r;
+
+    if (out->len != sizeof(*out) + len || len > FUSE_MESSAGE_MAX - sizeof(*out)) {
+        return -EINVAL;
+    }
+    if (out->unique == 0 && out->error > 0) {
+        return fc->state == FUSE_READY ? notify(out->error, body, len) : -EINVAL;
+    }
+    if (out->error > 0 || out->error < -4095 || (out->error && len)) {
+        return -EINVAL;
+    }
+    if (fc->state == FUSE_NEW || fc->state == FUSE_DEAD) {
+        return -ENOENT;
+    }
+    r = request_by_id(fc, out->unique);
+    if (!r || r->state != FUSE_DELIVERED) {
+        return -ENOENT;
+    }
+    return answer(fc, r, out, body, len);
 }
 
 struct userns *fuse_conn_userns(const struct fuse_conn *fc)

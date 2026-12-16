@@ -5617,6 +5617,19 @@ static void ap_mangled(struct procfs_text *t, const char *s)
     }
 }
 
+/** Append the type of the mount `m`, with its subtype after a dot where
+ * mount(2) named one, as Linux's `show_type` gives "fuse.sshfs". */
+static void ap_mount_type(struct procfs_text *t, const struct vfs_mount *m)
+{
+    const char *sub = vfs_mount_base(m)->subtype;
+
+    ap_str(t, m->type->name);
+    if (sub && sub[0]) {
+        ap_ch(t, '.');
+        ap_mangled(t, sub);
+    }
+}
+
 /**
  * Render /proc/PID/mounts for the view `v` in the six-field fstab shape `df`
  * and `mount` parse: the root, then /dev and /proc, which are real mounts to
@@ -5640,7 +5653,7 @@ static int procfs_gen_mounts(struct procfs_text *t, const struct mount_view *v)
         ap_ch(t, ' ');
         ap_mangled(t, point);
         ap_ch(t, ' ');
-        ap_str(t, m->type->name);
+        ap_mount_type(t, m);
         ap_ch(t, ' ');
         ap_mount_options(t, m);
         ap_str(t, " 0 0\n");
@@ -5785,7 +5798,7 @@ static int procfs_gen_mountinfo(struct procfs_text *t, const struct mount_view *
                       (int)(sizeof(mount_words) / sizeof(mount_words[0])));
         ap_propagation(t, m, v);
         ap_str(t, " - ");
-        ap_str(t, m->type->name);
+        ap_mount_type(t, m);
         ap_ch(t, ' ');
         ap_mangled(t, procfs_mount_source(i, m));
         ap_str(t, vfs_sb_rdonly(m) ? " ro" : " rw");

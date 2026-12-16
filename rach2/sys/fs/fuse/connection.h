@@ -14,6 +14,18 @@ struct userns *fuse_conn_userns(const struct fuse_conn *fc);
 uint32_t fuse_conn_minor(const struct fuse_conn *fc);
 uint32_t fuse_conn_max_write(const struct fuse_conn *fc);
 
+/** Count one more open description of /dev/fuse that serves `fc`. */
+void fuse_conn_device_add(struct fuse_conn *fc);
+
+/** Count one description fewer and return how many are left; the device
+ * aborts the connection when none is. */
+uint32_t fuse_conn_device_drop(struct fuse_conn *fc);
+
+/** Whether `fc` is a fresh device's alone: not started, held by nothing but
+ * the one description that opened it, which FUSE_DEV_IOC_CLONE may then
+ * give another connection. */
+int fuse_conn_unused(const struct fuse_conn *fc);
+
 /** Wait for INIT, then return 0, -EINTR, or the error of initialization. */
 int fuse_conn_ready(struct fuse_conn *fc);
 
