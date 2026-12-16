@@ -4764,7 +4764,8 @@
         {"assertion_id": "dev-dir", "checks": "A descriptor of /dev reports the directory and refuses I/O.", "source": "program"},
         {"assertion_id": "nofollow-self", "checks": "O_NOFOLLOW opens the link /proc/self itself.", "source": "program"},
         {"assertion_id": "nofollow-fd-link", "checks": "O_NOFOLLOW opens a descriptor link of /proc/self/fd itself.", "source": "program"},
-        {"assertion_id": "proc-self-followed", "checks": "Without O_NOFOLLOW, /proc/self is followed to the process's directory.", "source": "program"}
+        {"assertion_id": "proc-self-followed", "checks": "Without O_NOFOLLOW, /proc/self is followed to the process's directory.", "source": "program"},
+        {"assertion_id": "synth-reopened", "checks": "An O_PATH descriptor of /dev/null, /proc/meminfo or /proc/self/stat opens again by its link in /proc/self/fd and does I/O, O_DIRECTORY there is ENOTDIR, and one of the link /proc/self is ELOOP.", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},

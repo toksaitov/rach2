@@ -4059,8 +4059,8 @@ static int32_t synth_path_reopen(const fd_entry_t *src, int flags);
 
 /**
  * open(2) of /proc/PID/fd/N, which /dev/fd/N, /dev/stdin, /dev/stdout and
- * /dev/stderr are for the caller, following the link to what the descriptor
- * is open on, as Linux does. A file or directory is opened again
+ * /dev/stderr are for the caller, following the link to what the descriptor is
+ * open on, as Linux does. A file or directory is opened again
  * (`proc_fd_reopen`), with its description held across the sleeps of that
  * open, since another thread may close the descriptor meanwhile, and so are
  * a device of /dev (`proc_fd_reopen_device`) and a file of /proc, /sys or
@@ -4562,8 +4562,6 @@ static int krffs_stamp_new_node(krffs_node_t *node, const krffs_node_t *parent, 
     }
     return 0;
 }
-
-static int synth_is_link(const struct vpath *vp);
 
 /**
  * Whether `name` is the literal `lit`, byte for byte.
@@ -5587,6 +5585,7 @@ static int32_t open_install(struct vfs_ref *ref, int fd, const char *name, int f
 }
 
 static int synth_is_block(const struct vpath *vp);
+static int synth_is_link(const struct vpath *vp);
 
 /**
  * The open of the synthetic node `vp` a resolution arrived at, for
