@@ -124,6 +124,44 @@ let
     "systemd-logind.service"
     "systemd-user-sessions.service"
   ];
+
+  loginctl = "${config.systemd.package}/bin/loginctl";
+  systemctl = "${config.systemd.package}/bin/systemctl";
+
+  # What seat0 shows at boot: the login window, or the session of the
+  # automatic login. A switch starts every unit that graphical.target wants
+  # and that does not run, and a session and the login window each stop the
+  # other; so graphical.target wants this script, which starts one of them
+  # only while neither runs.
+  first =
+    if cfg.autologin == null then
+      "desktop-greeter.service"
+    else
+      "desktop-session@${cfg.autologin}.service";
+  seatStart = pkgs.writeShellScript "rach2-desktop-seat" ''
+    busy=$(${systemctl} list-units --plain --no-legend \
+        --state=active,activating,reloading \
+        desktop-greeter.service 'desktop-session@*.service')
+    [ -n "$busy" ] || exec ${systemctl} start --no-block ${first}
+  '';
+
+  # sessionEnd ACCOUNT: end the logind sessions that desktop-session@ACCOUNT
+  # made, unless its launcher returned 0, which a logout gives. pam_systemd
+  # moves the launcher and every program of the session into the session's
+  # scope, out of the service, so a stop of the service, or a launcher that
+  # fails, leaves them running on the account's bus, where the next login's
+  # xfce4-session finds the old one and ends at once. It waits until each
+  # session's programs are gone, so that the next login finds none of them.
+  sessionEnd = pkgs.writeShellScript "rach2-desktop-session-end" ''
+    [ "''${EXIT_CODE-}" = exited ] && [ "''${EXIT_STATUS-}" = 0 ] && exit 0
+    for id in $(${loginctl} show-user "$1" -p Sessions --value 2> /dev/null); do
+        [ "$(${loginctl} show-session "$id" -p Service --value)" = desktop-session ] || continue
+        scope=$(${loginctl} show-session "$id" -p Scope --value)
+        ${loginctl} terminate-session "$id"
+        # Wait for the scope's stop, which logind has begun.
+        [ -z "$scope" ] || ${systemctl} stop "$scope" 2> /dev/null || true
+    done
+  '';
 in
 {
   options.rach2.desktop = {
@@ -302,14 +340,25 @@ in
             ExecStart = "${pkgs.util-linux}/bin/setpriv --inh-caps=-all --ambient-caps=-all -- ${pkgs.runtimeShell} -lc 'exec ${launcher}'";
             # What the session prints, by the launcher's name, not setpriv's.
             SyslogIdentifier = "rach2-xfce";
+            # As root, which may end any session.
+            ExecStopPost = "+${sessionEnd} %i";
           };
           restartIfChanged = false;
+        };
+
+        systemd.services.desktop-seat = {
+          description = "Login window or automatic login at boot";
+          wantedBy = [ "graphical.target" ];
+          unitConfig.ConditionKernelCommandLine = notConsole;
+          serviceConfig = {
+            Type = "oneshot";
+            ExecStart = seatStart;
+          };
         };
 
         # The login window, alone on a labwc that starts nothing else.
         systemd.services.desktop-greeter = {
           description = "Login window";
-          wantedBy = lib.optional (cfg.autologin == null) "graphical.target";
           wants = [ "dbus.socket" ];
           after = graphical ++ [ "desktop-login.socket" ];
           startLimitIntervalSec = 60;
@@ -353,15 +402,6 @@ in
         };
 
         systemd.defaultUnit = "graphical.target";
-      }
-      {
-        # The instance's name is evaluated even under mkIf.
-        systemd.services = lib.optionalAttrs (cfg.autologin != null) {
-          "desktop-session@${cfg.autologin}" = {
-            overrideStrategy = "asDropin";
-            wantedBy = [ "graphical.target" ];
-          };
-        };
       }
     ]
   );
