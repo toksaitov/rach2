@@ -210,12 +210,28 @@ static int32_t register_buffers(struct uring_resources *res, uintptr_t arg, uint
     return 0;
 }
 
+/** Whether the caller cleared the probe header and every supplied record. */
+static int probe_empty(const struct uring_probe *p, const struct uring_probe_op *ops,
+                       uint32_t count)
+{
+    uint32_t i;
+
+    if (p->last_op || p->ops_len || p->reserved || p->pad[0] || p->pad[1] || p->pad[2]) {
+        return 0;
+    }
+    for (i = 0; i < count; i++) {
+        if (ops[i].op || ops[i].reserved || ops[i].flags || ops[i].pad) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /** Return the operation probe after checking the caller's zeroed buffer. */
 static int32_t probe(uintptr_t arg, uint32_t count)
 {
     struct uring_probe *p;
     struct uring_probe_op *ops;
-    unsigned char *bytes;
     uint32_t i, len;
     int32_t rc = -EFAULT;
 
@@ -227,15 +243,12 @@ static int32_t probe(uintptr_t arg, uint32_t count)
     if (!p) {
         return -ENOMEM;
     }
-    bytes = (unsigned char *)p;
+    ops = (void *)(p + 1);
     if (copy_from_user(p, (const void __user *)arg, len) == 0) {
-        for (i = 0; i < len; i++) {
-            if (bytes[i]) {
-                kfree(p);
-                return -EINVAL;
-            }
+        if (!probe_empty(p, ops, count)) {
+            kfree(p);
+            return -EINVAL;
         }
-        ops = (void *)(p + 1);
         p->last_op = URING_OP_WRITE;
         p->ops_len = (uint8_t)(count > URING_OP_WRITE + 1 ? URING_OP_WRITE + 1 : count);
         for (i = 0; i < p->ops_len; i++) {

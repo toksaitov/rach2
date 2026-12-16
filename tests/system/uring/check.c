@@ -209,7 +209,7 @@ static void file_io(void)
     struct ring r;
     struct uring_sqe sqe = {0};
     char first[] = "abcdef", second[] = "12";
-    struct iovec vec[2] = {{first, 3}, {second, 2}};
+    const struct iovec vec[2] = {{first, 3}, {second, 2}};
     struct iovec fixed[2];
     char *mem;
     int file, files[2];
@@ -318,7 +318,7 @@ static void asynchronous(void)
 {
     struct ring r;
     struct uring_sqe sqe = {0};
-    int64_t immediate[2] = {0};
+    const int64_t immediate[2] = {0};
     int pipefd[2], sync[2], status;
     pid_t child;
 
@@ -406,7 +406,7 @@ static void exit_pending(void)
 /** Expire an extended wait independently of requests on the ring. */
 static void enter_timeout(void)
 {
-    int64_t immediate[2] = {0};
+    const int64_t immediate[2] = {0};
     struct uring_getevents arg = {.ts = (uintptr_t)immediate};
     struct ring r;
 

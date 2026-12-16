@@ -424,7 +424,7 @@ static int32_t run_sqe(struct uring *ring, const struct uring_sqe *sqe, int *que
         return -EINVAL;
     }
     if (data_op(sqe->opcode)) {
-        return sqe->flags & ~URING_SQE_FIXED_FILE ? -EINVAL : uring_data(&ring->resources, sqe);
+        return (sqe->flags & ~URING_SQE_FIXED_FILE) ? -EINVAL : uring_data(&ring->resources, sqe);
     }
     if (sqe->flags || sqe->buf_index) {
         return -EINVAL;
