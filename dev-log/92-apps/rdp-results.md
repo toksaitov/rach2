@@ -7,7 +7,7 @@ The figures of Rach2's RDP server, each with its machine, line, client and comma
 Text typed over a line of 60 ms, 5 Mbit/s and 1% loss is answered, and the picture goes on with no freeze of a second. It does not always recover: the server's default codec can lose letters for good once its rate has fallen (#6283).
 
 * Machine: the NixOS guest of `nix/reference/run.sh`, Linux 6.18.67 under KVM on the testing host, 8 processors, 8 GiB.
-* Server: `rdpd` as root, its connections as `nobody`, at `c6d64f0529`, with the memory desktop and OpenH264 in software. It sends 30 frames a second at most.
+* Server: `rdpd` as root, its connections as `nobody`, at `82f8d59c99`, with the memory desktop and OpenH264 in software. It sends 30 frames a second at most.
 * Client: `rdp-measure` on FreeRDP 3.34.0, over TCP, 1366x768. The server chose AVC444v2, except where a row says AVC420.
 * Line: `line.sh` as root, so that netem delays, slows and loses the packets of the server's own TCP. Each way has half the delay and the whole loss.
 
