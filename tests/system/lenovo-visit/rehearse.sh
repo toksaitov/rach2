@@ -5,7 +5,8 @@
 # checks and the parts that need the Lenovo. Logs are kept in the run directory.
 # RACH2_VISIT_BASE can name an earlier run's immutable disk for this payload.
 # RACH2_VISIT_WORKLOADS=1 also runs the pressure, Docker, desktop, toolchain
-# and batch application checks. Use the document for the other workloads.
+# and batch application checks. RACH2_VISIT_RDP_PROBE names the independent
+# client built on this host, for the private desktop check.
 
 set -eu
 cd "$(dirname "$0")/../../.."
@@ -205,6 +206,10 @@ for row do
             ;;
         rdp)
             units desktop-greeter rdpd > "$out/$row.check" 2>&1 || result=1
+            if [ -n "${RACH2_VISIT_RDP_PROBE:-}" ]; then
+                python3 -B -I "$here/rdp-check.py" "$RACH2_VISIT_RDP_PROBE" "$RACH2_DESKTOP" \
+                    >> "$out/$row.check" 2>&1 || result=1
+            fi
             ;;
     esac
     if [ -f "$out/$row.check" ]; then cat "$out/$row.check"; fi
