@@ -7,6 +7,7 @@
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,11 +39,7 @@
 #define ABORT_OFFSET   (3u * PAYLOAD)
 
 struct ring_header {
-    union {
-        struct fuse_in in;
-        struct fuse_out out;
-        char space[128];
-    } header;
+    char header[128];
     char operation[128];
     uint64_t flags, id;
     uint32_t size, pad;
@@ -52,12 +49,11 @@ struct ring_header {
 struct command {
     uint64_t flags, id;
     uint16_t qid;
-    uint8_t pad[6];
 };
 
 union submission {
-    struct uring_sqe sqe;
     char bytes[128];
+    struct uring_sqe sqe;
 };
 
 struct entry {
@@ -187,7 +183,7 @@ static void command(struct daemon *d, unsigned qid, unsigned op, uint64_t id, st
     entry.sqe.user_data = qid;
     entry.sqe.addr = (uintptr_t)vec;
     entry.sqe.len = vec ? 2 : 0;
-    memcpy(entry.bytes + 48, &cmd, sizeof(cmd));
+    memcpy(entry.bytes + 48, &cmd, offsetof(struct command, qid) + sizeof(cmd.qid));
     submit(d, &entry);
 }
 
@@ -277,8 +273,9 @@ static struct request take(struct daemon *d, int life)
         require(cqe.res == 0 && cqe.user_data < 2, "receive ring request");
         r.qid = (int)cqe.user_data;
         e = &d->entries[r.qid];
-        r.in = e->header->header.in;
-        require(e->header->id == r.in.unique && e->header->flags == 0 && e->header->size <= PAYLOAD,
+        memcpy(&r.in, e->header->header, sizeof(r.in));
+        require(e->header->id == r.in.unique && e->header->flags == 0 &&
+                    e->header->size <= PAYLOAD && e->header->pad == 0 && e->header->reserved == 0,
                 "decode the registered header");
         r.arg = e->header->operation;
         r.data = e->payload;
@@ -300,7 +297,7 @@ static void reply(struct daemon *d, const struct request *r, const void *buf, ui
         struct entry *e = &d->entries[r->qid];
 
         out.len = size;
-        e->header->header.out = out;
+        memcpy(e->header->header, &out, sizeof(out));
         e->header->size = size;
         if (size) {
             memcpy(e->payload, buf, size);
