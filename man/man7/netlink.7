@@ -66,6 +66,10 @@ and connection state, use comparisons, mask-and-xor operations and route
 lookups, set packet and connection marks, and count packets and bytes.
 Sets match exact keys or intervals, including concatenated field ranges.
 Verdict maps return an action for the matched key.
+A request for elements that is not a dump names its set and keys and is
+answered with the element each key matches, or with
+.Er ENOENT
+at the first key that matches none.
 At each hook base chains run in increasing priority.
 A rule can accept, drop, jump to a regular chain in its table, or return
 to the caller of a regular chain.

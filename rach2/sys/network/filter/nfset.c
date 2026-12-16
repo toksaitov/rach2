@@ -136,11 +136,11 @@ static int set_in_range(const struct nft_set *set, const struct nft_elem *elem, 
     return 1;
 }
 
-const struct nft_verdict *nft_set_lookup(const struct nft_set *set, const uint8_t *key, int *hit)
+/** Find the member that holds a key, or NULL. */
+static const struct nft_elem *set_holder(const struct nft_set *set, const uint8_t *key)
 {
     const struct nft_elem *elem, *floor = NULL;
 
-    *hit = 0;
     for (elem = set->elements; elem; elem = elem->next) {
         int order = set_compare(elem->first, key, set->key_len);
 
@@ -148,15 +148,24 @@ const struct nft_verdict *nft_set_lookup(const struct nft_set *set, const uint8_
             break;
         }
         if (elem->ranged ? set_in_range(set, elem, key) : !order && !elem->end_marker) {
-            *hit = 1;
-            return nft_set_map(set) ? &elem->verdict : NULL;
+            return elem;
         }
         floor = elem;
     }
     /* Single-field intervals use a lower endpoint and an exclusive end
      * marker. A marker and start at the same key are sorted in that order. */
-    *hit = (set->flags & SET_INTERVAL) && !(set->flags & SET_CONCAT) && floor && !floor->end_marker;
+    if ((set->flags & SET_INTERVAL) && !(set->flags & SET_CONCAT) && floor && !floor->end_marker) {
+        return floor;
+    }
     return NULL;
+}
+
+const struct nft_verdict *nft_set_lookup(const struct nft_set *set, const uint8_t *key, int *hit)
+{
+    const struct nft_elem *elem = set_holder(set, key);
+
+    *hit = elem != NULL;
+    return elem && nft_set_map(set) ? &elem->verdict : NULL;
 }
 
 /** Release a list of set members and adjust the namespace's count. */
@@ -647,6 +656,72 @@ static int set_reply_element(const struct set_reply *reply, const struct nft_set
     return rc ? rc : netlink_proto_reply(reply->sock, reply->port, msg.data, msg.len);
 }
 
+/** Queue every member of a set. */
+static int set_dump_elements(const struct set_reply *reply, const struct nft_set *set)
+{
+    const struct nft_elem *elem;
+    int rc = 0;
+
+    for (elem = set->elements; elem && !rc; elem = elem->next) {
+        rc = set_reply_element(reply, set, elem);
+    }
+    return rc;
+}
+
+/** Find the member that a decoded key, range or end marker selects. As on
+ * Linux, a key inside an interval selects the interval's start, and the
+ * same key with the end flag selects the marker that closes it. */
+static const struct nft_elem *set_select(const struct nft_set *set, const struct nft_elem *want)
+{
+    const struct nft_elem *elem;
+
+    if (want->end_marker) {
+        for (elem = set->elements; elem; elem = elem->next) {
+            int order = set_compare(elem->first, want->first, set->key_len);
+
+            if (order > 0 || (!order && elem->end_marker)) {
+                break;
+            }
+        }
+        return elem && elem->end_marker ? elem : NULL;
+    }
+    elem = set_holder(set, want->first);
+    if (elem && want->ranged && !(elem->ranged && set_in_range(set, elem, want->last))) {
+        return NULL;
+    }
+    return elem;
+}
+
+/** Queue one reply for each requested key, or -ENOENT at a missing one. */
+static int set_get_elements(const struct set_reply *reply, const struct nft_set *set,
+                            const struct nlattr *list)
+{
+    const uint8_t *data = nla_data(list);
+    unsigned left = nla_len(list);
+
+    while (left) {
+        const struct nlattr *entry;
+        const struct nft_elem *elem;
+        struct nft_elem want;
+        int rc = set_entry(&data, &left, &entry);
+
+        if (rc) {
+            return rc;
+        }
+        k_memset(&want, 0, sizeof(want));
+        rc = set_element_read(set, entry, &want, 0);
+        if (rc) {
+            return rc;
+        }
+        elem = set_select(set, &want);
+        rc = elem ? set_reply_element(reply, set, elem) : -ENOENT;
+        if (rc) {
+            return rc;
+        }
+    }
+    return 0;
+}
+
 int nft_set_dump(struct socket *sock, uint32_t port, struct nft_set *list,
                  const struct nft_set_query *query)
 {
@@ -670,23 +745,24 @@ int nft_set_dump(struct socket *sock, uint32_t port, struct nft_set *list,
     if ((attr[1] && !owner) || (attr[2] && !name)) {
         return -EINVAL;
     }
+    if (!reply.flags && (!owner || !name || (req[4] == NFT_GET_SET_ELEM && !attr[3]))) {
+        return -EINVAL;
+    }
     if (owner && !nft_equal(owner, query->table)) {
         return 0;
     }
     for (; list; list = list->next) {
-        int rc = 0;
+        int rc;
 
         if (name && !nft_equal(list->name, name)) {
             continue;
         }
         if (req[4] == NFT_GET_SET) {
             rc = set_reply(&reply, list);
+        } else if (reply.flags) {
+            rc = set_dump_elements(&reply, list);
         } else {
-            const struct nft_elem *elem;
-
-            for (elem = list->elements; elem && !rc; elem = elem->next) {
-                rc = set_reply_element(&reply, list, elem);
-            }
+            rc = set_get_elements(&reply, list, attr[3]);
         }
         if (rc) {
             return rc;

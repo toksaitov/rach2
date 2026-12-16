@@ -583,12 +583,12 @@ static int nft_get_tables(struct socket *sock, uint32_t port, const uint8_t *req
     return dump ? nft_reply(sock, port, NLMSG_DONE, NFNL_F_MULTI, seq, NULL) : -ENOENT;
 }
 
-/** List set definitions or the elements in one matching set. */
+/** List set definitions and elements, or answer for one named set. */
 static int nft_get_sets(struct socket *sock, uint32_t port, const uint8_t *req, unsigned len,
                         const struct nft_config *c)
 {
     const struct nft_table *table;
-    unsigned count = 0;
+    unsigned dump = (nfnl_word(req + 6) & NFNL_F_DUMP) == NFNL_F_DUMP;
 
     for (table = c ? c->tables : NULL; table; table = table->next) {
         int rc;
@@ -608,12 +608,14 @@ static int nft_get_sets(struct socket *sock, uint32_t port, const uint8_t *req, 
         if (rc < 0) {
             return rc;
         }
-        count += (unsigned)rc;
+        if (rc && !dump) {
+            return 0;
+        }
     }
-    if ((nfnl_word(req + 6) & NFNL_F_DUMP) == NFNL_F_DUMP) {
+    if (dump) {
         return nft_reply(sock, port, NLMSG_DONE, NFNL_F_MULTI, nfnl_dword(req + 8), NULL);
     }
-    return count ? 0 : -ENOENT;
+    return -ENOENT;
 }
 
 int nft_request(struct socket *sock, uint32_t port, const uint8_t *req, unsigned len)
