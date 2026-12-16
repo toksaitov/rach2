@@ -48,6 +48,11 @@ closes them.
 Make the write end's writes packets, Linux's packet mode.
 Each write is a packet, a page of 4096 bytes at most, so that a write of
 more is a packet for each page; a later write never joins it.
+As on Linux, a write's first bytes, its count modulo 4096, still join the
+newest buffer when a write made without
+.Dv O_DIRECT
+filled it and they fit in its page; they are then part of that buffer
+and no packet.
 A read that reaches a packet returns after it, with no more than that
 packet's bytes after those of earlier buffers, and a read whose count is
 less than the packet takes the count and drops the rest of the packet.
