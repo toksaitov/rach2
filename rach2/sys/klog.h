@@ -263,8 +263,9 @@ void klog_boot_progress_tick(void);
 
 /**
  * End the boot's progress line: draw its bar full and close the line, when
- * the boot showed one. The kernel calls it once, before it starts init;
- * from then on the screen shows records by their level alone.
+ * the boot showed one. The kernel calls it before it starts init, and before
+ * the debug shell of a rescue boot or of a boot with no init; from then on
+ * the screen shows records by their level alone. A second call does nothing.
  */
 void klog_boot_progress_end(void);
 
