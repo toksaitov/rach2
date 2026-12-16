@@ -556,6 +556,20 @@ in
           restartIfChanged = false;
         };
 
+        # A boot is good only while seat0 serves the login window or a
+        # session, as desktop-seat starts one, unless its line asks for the
+        # console or the machine has no graphics card for a seat.
+        rach2.health.checks.desktop = ''
+          grep -qw rach2.desktop=console /proc/cmdline && return 0
+          set -- /dev/dri/card*
+          [ -e "$1" ] || return 0
+          [ -n "$(systemctl list-units --plain --no-legend --state=active \
+            desktop-greeter.service 'desktop-session@*.service')" ] || {
+            echo "seat0 has neither the login window nor a session"
+            return 1
+          }
+        '';
+
         systemd.services.desktop-seat = {
           description = "Login window or automatic login at boot";
           wantedBy = [ "graphical.target" ];
