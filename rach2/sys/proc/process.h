@@ -956,8 +956,8 @@ struct process {
      * cache and the name cache must not enter a file system (fs/vfs.h's
      * `vfs_ns_held_by_caller`); and the bytes it has written to ext2 files
      * since it last had to write the cache back (`em_balance`), and the
-     * block device of a write-back it owes once the change of names it is
-     * inside ends, or NULL (fs/name.h, `vfs_name_change_end`). */
+     * block device of a write-back it owes once the changes of what a path
+     * names it is inside end, or NULL (fs/walkseq.h, `vfs_seq_end`). */
     uint32_t disk_waits;
     int file_locks;
     uint32_t fs_written;

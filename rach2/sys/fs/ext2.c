@@ -2873,7 +2873,7 @@ int ext2_em_sync(struct ext2_mount *em)
  * each task by its own rate: a drain runs on whoever comes next, and a
  * program that exits or logs a line would otherwise write what others
  * dirtied, for seconds. Inside a change of names (`vfs_seq_mine`) the
- * write-back is put off to the change's end (`vfs_name_change_end`), since
+ * write-back is put off to the change's end (`vfs_seq_end`), since
  * every walk of a path waits while one is under way, and a stat of another
  * process waited seconds. The operation that called it is done in the
  * cache, so a failed write is not its failure; the cache records it against

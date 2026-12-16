@@ -36,7 +36,10 @@
 void vfs_seq_begin(void);
 
 /** End the change `vfs_seq_begin` began, on every exit path of it, and
- * wake the waiters of `vfs_seq_wait` when it was the last under way. */
+ * wake the waiters of `vfs_seq_wait` when it was the last under way. The
+ * end of the thread's last change runs the write-back a file system put off
+ * to it (`fs_writeback` in process.h), with the big lock let go, and then
+ * may sleep. */
 void vfs_seq_end(void);
 
 /** The sequence into `*seq`, less the calling thread's own moves: 1 when
