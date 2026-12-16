@@ -88,7 +88,7 @@
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},
-      "progress": [{"witness_id": "stage", "kind": "step", "means": "a step of the manifest has ended", "limit": 12}],
+      "progress": [{"witness_id": "stage", "kind": "step", "means": "a step of the manifest has ended", "limit": 13}],
       "bounds": {"case": {"floor_us": 5000000, "initial_us": 1800000000, "ceiling_us": 3600000000}, "gap": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1200000000}, "stages": {"prepare": {"floor_us": 100000, "initial_us": 60000000, "ceiling_us": 300000000}, "boot": {"floor_us": 1000000, "initial_us": 120000000, "ceiling_us": 360000000}, "cleanup": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}}},
       "resources": {"cpu_millis": 3000, "cpu_ceiling_millis": 4000, "memory_bytes": 1207959552, "disk_bytes": 4429185024, "locks": [], "ports": 6, "loop_devices": 0},
       "prepare": [
