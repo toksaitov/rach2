@@ -252,11 +252,26 @@ static double distance(AVCodecContext *decoder, const struct rdp_encoded *encode
 }
 
 /**
+ * Check the size under which a coded picture is small, in bytes: at 3
+ * Mbit/s and 30 frames a second a frame's share is 12,500 bytes, and an
+ * eighth of it 1,562.
+ */
+static void check_small(void)
+{
+    assert(rdp_small_bytes(3000000, 30) == 1562);
+    assert(rdp_small_bytes(3000000, 60) == 781);
+    assert(rdp_small_bytes(3000000, 0) == 1562);
+    assert(rdp_small_bytes(PAGE_RATE, PAGE_FPS) == 130);
+}
+
+/**
  * Code a page of text and a new one over it, as a window opens, then the
  * new one again as refinements: the first within its share of the rate, the
  * whole picture sharp in PAGE_PASSES, its luma nearer the page than the
- * coarse one. The grey page changes only AVC444's luma view, which is coded
- * alone. Then halve the rate, which libx264 takes without an IDR.
+ * coarse one. A pass is sharp only at RDP_SHARP_QP or finer and under
+ * rdp_small_bytes(), and an AVC420 pass that is both is sharp. The grey
+ * page changes only AVC444's luma view, which is coded alone. Then halve
+ * the rate, which libx264 takes without an IDR.
  */
 static void check_refine(enum rdp_codec codec)
 {
@@ -279,7 +294,7 @@ static void check_refine(enum rdp_codec codec)
     struct rdp_encoder *encoder = NULL;
     struct rdp_encoded encoded;
     double coarse = 0, now = 0, d;
-    size_t most = 0, total = 0;
+    size_t most = 0, total = 0, small = rdp_small_bytes(PAGE_RATE, PAGE_FPS);
     int i, qp = -1;
 
     assert(ops && decoder);
@@ -300,6 +315,10 @@ static void check_refine(enum rdp_codec codec)
         assert(encoder->ops->encode(encoder, &source, RDP_ENCODE_REFINE, &encoded) == 0);
         assert(!encoded.keyframe && encoded.qp >= 0 && encoded.nstreams == 1);
         assert(i > 0 || encoded.stream[0].size <= PAGE_RATE / PAGE_FPS / 8);
+        if (codec == RDP_CODEC_AVC420)
+            assert(encoded.sharp == (encoded.qp <= RDP_SHARP_QP && encoded.stream[0].size < small));
+        else if (encoded.sharp)
+            assert(encoded.qp <= RDP_SHARP_QP && encoded.stream[0].size < small);
         most = encoded.stream[0].size > most ? encoded.stream[0].size : most;
         total += encoded.stream[0].size;
         if ((d = distance(decoder, &encoded, luma)) >= 0) {
@@ -338,6 +357,7 @@ int main(void)
     av_log_set_level(AV_LOG_QUIET);
     paint(pixels);
     chroma(&source);
+    check_small();
     check_encoder(RDP_CODEC_AVC420, &source, 30);
     check_encoder(RDP_CODEC_AVC444, &source, 30);
     check_encoder(RDP_CODEC_AVC444V2, &source, 60);
