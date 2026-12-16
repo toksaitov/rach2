@@ -585,13 +585,23 @@ static const char *find_font(void)
     return "/usr/share/term/unifont.font";
 }
 
-/** Handle one signal and return its RDP_BYE_* reason, or zero to keep serving. */
+/**
+ * Handle one signal and return its RDP_BYE_* reason, or zero to keep serving.
+ * SIGUSR1 moves the desktop to its next keyboard layout and SIGCHLD reaps;
+ * the others end the session.
+ */
 static int session_signal(struct session *s, int sfd)
 {
     struct signalfd_siginfo sig;
 
     if (read(sfd, &sig, sizeof(sig)) != sizeof(sig))
         return 0;
+    if (sig.ssi_signo == SIGUSR1) {
+        /* The panel's mark was clicked: the next keyboard layout. */
+        if (s->desktop)
+            s->desktop->ops->next_layout(s->desktop);
+        return 0;
+    }
     if (sig.ssi_signo != SIGCHLD)
         return RDP_BYE_CLOSED;
     rdp_files_reap(&s->files);
@@ -756,6 +766,7 @@ int main(int argc, char **argv)
     sigaddset(&mask, SIGINT);
     sigaddset(&mask, SIGHUP);
     sigaddset(&mask, SIGCHLD);
+    sigaddset(&mask, SIGUSR1);
     sigprocmask(SIG_BLOCK, &mask, NULL);
     sfd = signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
     if (sfd < 0)

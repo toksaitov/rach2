@@ -17,7 +17,10 @@ struct rdp_desktop_ops {
     int (*dispatch)(struct rdp_desktop *);
     /* Service child exits and return the launcher's RDP_BYE_* reason, or zero while it runs. */
     int (*children)(struct rdp_desktop *);
+    /* Install the keymap of the system's layouts and the client's xkb layout. */
     void (*layout)(struct rdp_desktop *, const char *);
+    /* Go on to the keymap's next layout, as the panel's mark asks. */
+    void (*next_layout)(struct rdp_desktop *);
     void (*key)(struct rdp_desktop *, unsigned, int);
     void (*unicode)(struct rdp_desktop *, uint32_t);
     void (*locks)(struct rdp_desktop *, uint32_t);
