@@ -43,6 +43,7 @@ struct ts_case {
     char node[256];    /* the first node, `ID ADDRESS KEY` */
     char boot_id[128]; /* the boot_id last read through the allowed peer */
     unsigned runs;     /* the host tools run, to name their evidence */
+    const char *shell; /* the client's script the next login runs in, or NULL */
 };
 
 /** Give a name of its own to the evidence of a tool run for `what`. */
@@ -86,9 +87,10 @@ static void set_up(struct ts_case *s, const char *what, const char *command, con
 }
 
 /**
- * Run `command` as root through the peer whose port is `to`. The client
- * checks the guest's host key against its file `hosts`, or takes it into that
- * file when `fresh` is nonzero.
+ * Run `command` as root through the peer whose port is `to`, by the client
+ * machine's shell script s->shell with the SSH command as "$@", or by
+ * itself when that is NULL. The client checks the guest's host key against
+ * its file `hosts`, or takes it into that file when `fresh` is nonzero.
  */
 static void login(struct ts_case *s, enum port to, const char *hosts, int fresh,
                   const char *command, struct net_run *r)
@@ -114,7 +116,11 @@ static void login(struct ts_case *s, enum port to, const char *hosts, int fresh,
                     NULL};
 
     snprintf(file, sizeof(file), "UserKnownHostsFile=%s", hosts);
-    net_host(&s->u, argv, evidence(s, to == DENIED ? "denied" : "allowed", name), r);
+    evidence(s, to == DENIED ? "denied" : "allowed", name);
+    if (s->shell != NULL)
+        net_ssh_shell(&s->u, argv, s->shell, name, r);
+    else
+        net_host(&s->u, argv, name, r);
 }
 
 /** Wait until Dropbear answers on port `to`. */
@@ -292,6 +298,62 @@ static void outbound(struct ts_case *s)
     net_run_free(&r);
 }
 
+/* The bytes of the copy each way, 16 MiB. */
+#define COPY "16777216"
+
+/** Say whether the first lines of `a` and `b` begin with the same SHA-256,
+ * 64 hexadecimal digits, and give the first in `sum`. */
+static int same_sum(const char *a, const char *b, char sum[80])
+{
+    char other[80];
+
+    net_copy_line(a, sum, 80);
+    net_copy_line(b, other, sizeof(other));
+    return strlen(sum) >= 64 && strspn(sum, "0123456789abcdef") == 64 &&
+           strncmp(sum, other, 64) == 0;
+}
+
+/** Give the line after the first of `text`, or NULL when it has none. */
+static const char *next_line(const char *text)
+{
+    const char *end = text != NULL ? strchr(text, '\n') : NULL;
+
+    return end != NULL ? end + 1 : NULL;
+}
+
+/**
+ * Copy 16 MiB of random bytes each way through the allowed peer and compare
+ * the SHA-256 that each end takes: the client machine makes the bytes it
+ * sends and sums them as they go, through a FIFO beside the session, and
+ * sums what comes down; the guest sums what it takes and what it sends.
+ * Only the sums cross the client's console channel.
+ */
+static void copy(struct ts_case *s)
+{
+    struct net_run r;
+    char sum[80], line[160];
+
+    net_step(&s->u, "copy");
+    s->shell = "f=/tmp/etude-copy.$$; rm -f $f $f.sum; mkfifo $f || exit 1; "
+               "sha256sum < $f > $f.sum & "
+               "head -c " COPY " /dev/urandom | tee $f | \"$@\"; s=$?; "
+               "wait; cat $f.sum; rm -f $f $f.sum; exit $s";
+    login(s, ALLOWED, "known", 0, "sha256sum", &r);
+    net_assert(&s->u, "copy-up", net_exited0(&r) && same_sum(r.out, next_line(r.out), sum),
+               "the guest's and the client's sums differ: %s", said(&r, line, sizeof(line)));
+    net_run_free(&r);
+    s->shell = "\"$@\" | sha256sum";
+    login(s, ALLOWED, "known", 0,
+          "head -c " COPY " /dev/urandom > /tmp/down && sha256sum < /tmp/down >&2 && "
+          "cat /tmp/down; s=$?; rm -f /tmp/down; exit $s",
+          &r);
+    s->shell = NULL;
+    net_assert(&s->u, "copy-down", net_exited0(&r) && same_sum(r.err, r.out, sum),
+               "the guest's sum [%s] is not the client's [%s]",
+               net_copy_line(r.err, line, sizeof(line)), sum);
+    net_run_free(&r);
+}
+
 /** Run `command`, which ends the machine, wait for its end and require it to
  * be `want`. The login may end with the machine, so its exit says nothing. */
 static void end_guest(struct ts_case *s, const char *command, enum etude_end want)
@@ -398,6 +460,7 @@ int etude_scenario(struct etude_case *c)
     enrol(&s);
     peers(&s);
     outbound(&s);
+    copy(&s);
     restarts(&s);
     lost(&s);
     net_step(&s.u, "power-off");
