@@ -397,7 +397,7 @@ static int loop_attach(int sock, int *n, int *dev, int *back)
     int ctl;
 
     if (unshare(CLONE_NEWNS) != 0 || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0 ||
-        !(made = mkdtemp(mnt) != NULL)) {
+        !(made = (mkdtemp(mnt) != NULL))) {
         return fail("a directory of its own in a mount namespace of its own");
     }
     if (mount("uevdevmusl", mnt, "tmpfs", 0, "size=1m") != 0) {

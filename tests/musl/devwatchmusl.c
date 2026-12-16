@@ -165,7 +165,8 @@ static int made_node(void)
     int in = inotify_init1(IN_NONBLOCK), dev = inotify_init1(IN_NONBLOCK), fd, wd, dwd;
 
     if (unshare(CLONE_NEWNS) != 0 || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0 ||
-        !(made = mkdtemp(mnt) != NULL) || !(mounted = mount("tmpfs", mnt, "tmpfs", 0, NULL) == 0)) {
+        !(made = (mkdtemp(mnt) != NULL)) ||
+        !(mounted = (mount("tmpfs", mnt, "tmpfs", 0, NULL) == 0))) {
         return fail("a tmpfs of its own");
     }
     snprintf(node, sizeof(node), "%s/n", mnt);
