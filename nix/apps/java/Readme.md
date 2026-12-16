@@ -13,3 +13,5 @@ With Python 3 installed, run `with-java8 python3 prove.py 1.8` and `with-java25 
 Both builds compiled and ran the program in the Linux guest. Each debugger stopped on the print statement and read the local variable as 42. Switching the reference desktop account from 8 to 25 kept Temurin 25 selected for the other account.
 
 Rach2's installed desktop in QEMU gave the same results for both releases, both users and the switch.
+
+On the Lenovo, on 2026-12-17, the script passed for both releases and both users.

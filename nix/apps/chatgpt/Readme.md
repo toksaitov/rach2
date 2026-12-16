@@ -13,3 +13,5 @@ Run `sh ../prove-assistant.sh chatgpt` in a disposable graphical login. It launc
 The Linux guest opened the sign-in window from the Xfce menu and reopened it after a restart. It registered the `codex:` handler and created browser state in the desktop account.
 
 On Rach2's installed desktop in QEMU the script passed. The first start shows the Sign in to ChatGPT window, whose Continue to sign in opens Firefox at OpenAI's sign-in page. The test link raised the window to Continue signing in with your browser, Ctrl+Q quit it cleanly, and the next start showed the sign-in window again. Started with `LANG=ru_RU.UTF-8 LANGUAGE=ru` the window is in Russian. The bundle has no Kyrgyz.
+
+On the Lenovo, on 2026-12-17, the script passed: the sign-in window opened, took the test link and opened again after Ctrl+Q.
