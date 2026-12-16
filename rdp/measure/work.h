@@ -23,6 +23,7 @@ struct plan {
 struct result {
     size_t asked;         /* inputs that should have had an answer */
     size_t answered;      /* those that had one */
+    size_t unsettled;     /* those whose picture still changed at the limit, left out */
     struct series answer; /* from an input to its first correct picture */
     struct series sharp;  /* from that input until the answer's text is sharp */
     struct series text;   /* from the end of a motion until the text is sharp */
