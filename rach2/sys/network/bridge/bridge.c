@@ -375,7 +375,7 @@ static struct bridge *bridge_take(void)
  * returns whether there is one. */
 static int option(const uint8_t *data, uint32_t len, uint16_t type, uint32_t *v)
 {
-    uint16_t n;
+    uint16_t n = 0;
     const uint8_t *at = data ? netlink_attr(data, len, type, &n) : 0;
 
     *v = 0;

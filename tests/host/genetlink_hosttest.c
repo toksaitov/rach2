@@ -136,6 +136,41 @@ int netdev_set_mtu(struct netdev *nd, uint32_t mtu)
     nd->mtu = mtu;
     return 0;
 }
+/** The first namespace, the model's only one. */
+struct netns init_netns;
+/** Every process of the model is in the first namespace. */
+struct ns_common *ns_of(const process_t *p, int kind)
+{
+    (void)p;
+    (void)kind;
+    return &init_netns.c;
+}
+/** The model counts no namespace's references. */
+void ns_put(struct ns_common *c)
+{
+    (void)c;
+}
+/** The model's requests act in its one namespace with no loan. */
+int net_ns_lend(struct netns *ns)
+{
+    (void)ns;
+    return 0;
+}
+/** End no loan; `net_ns_lend` makes none. */
+void net_ns_return(void)
+{}
+/** The model has no bridge to join. */
+int netdev_set_master(struct netdev *port, struct netdev *master)
+{
+    (void)port;
+    (void)master;
+    return -EOPNOTSUPP;
+}
+/** The model has no bridge to tell. */
+void netdev_port_changed(struct netdev *port)
+{
+    (void)port;
+}
 /** The model registers no kind of link. */
 const struct netdev_link_kind *netdev_link_kind_find(const char *name, uint32_t len)
 {

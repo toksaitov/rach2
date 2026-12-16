@@ -1186,3 +1186,11 @@ int net_addr_source(net_addr_t bound, net_addr_t dst, int ifindex, net_addr_t *s
     *src = net_addr_any(bound) ? net_addr4(ip_source(dst.v4)) : bound;
     return 0;
 }
+
+/** Choose a source as `net_addr_source` does; the model has one namespace. */
+int net_addr_source_in(const struct netns *ns, net_addr_t bound, net_addr_t dst, int ifindex,
+                       net_addr_t *src)
+{
+    (void)ns;
+    return net_addr_source(bound, dst, ifindex, src);
+}
