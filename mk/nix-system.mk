@@ -18,8 +18,10 @@ NIX_GENERATIONS = build/nix/generations
 # The installed disk that the cases of tests/system/tailscale/installed start
 # from.
 NIX_TAILSCALE = build/nix/tailscale
-# The disk that starts the system with its desktop.
+# The disk that starts the system with its desktop, and its size in GiB,
+# which a program's first start may need larger, as Steam's does.
 NIX_DESKTOP = build/nix/desktop
+NIX_DESKTOP_SIZE = 16
 # The disk and the caches that the cases of tests/system/nix start from.
 NIX_PACKAGES = build/nix/packages
 
@@ -101,12 +103,13 @@ nix-containers-check: nix-x86_64 rach2 $(NIX_CONTAINERS).disk
 	python3 -I tests/system/containers/runtime/engine/check.py $(NIX_CONTAINERS).disk
 
 # The disk of the system with its desktop, which tests/system/installed-desktop
-# boots, written anew when Nix has built another generation.
+# boots, written anew when Nix has built another generation or the size has
+# changed.
 nix-desktop: nix-system nix-init rach2
-	new=$$(readlink -f $(NIX_SYSTEM)); \
-	[ "$$(cat $(NIX_DESKTOP).made 2>/dev/null)" = "$$new" ] && [ -e $(NIX_DESKTOP).disk ] || { \
+	new=$$(readlink -f $(NIX_SYSTEM)); made="$$new $(NIX_DESKTOP_SIZE)"; \
+	[ "$$(cat $(NIX_DESKTOP).made 2>/dev/null)" = "$$made" ] && [ -e $(NIX_DESKTOP).disk ] || { \
 	    sh tests/system/systemd/mkdisk.sh $(ARCH_BUILD)/nix-init/nix-init "$$new" \
-	        $(NIX_DESKTOP).disk && echo "$$new" > $(NIX_DESKTOP).made; }
+	        $(NIX_DESKTOP).disk $(NIX_DESKTOP_SIZE) && echo "$$made" > $(NIX_DESKTOP).made; }
 
 # The package manager for two accounts; needs Nix. NIX_CASES as above.
 nix-packages-check: nix-x86_64 rach2 $(NIX_PACKAGES)/record.json
