@@ -1842,8 +1842,10 @@ $(SELFBUILD_PROBES): tests/default-probes
 # the case's own: the node enrols with an auth key from a USB stick, takes SSH
 # from the peer the policy allows and drops the other's, reaches a peer's web
 # server, keeps its address and its SSH host key through a reboot and a clock
-# set to 2001, and without its state is a new machine, which a person approves.
-# It is the case of tests/cases/machine.tailscale.json.
+# set to 2001, and without its state is a new machine, which a person approves;
+# a second case copies 16 MiB each way over direct UDP and checks the digests
+# and the transport counters.
+# These are the cases of tests/cases/machine.tailscale.json.
 #
 # The tailnet's program is made of Tailscale's own packages; build_tailnet.sh
 # brings the pinned Go toolchain and the modules once, into build/cache/go.
