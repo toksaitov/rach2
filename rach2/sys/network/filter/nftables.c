@@ -1223,6 +1223,27 @@ static int nft_chain_depth(struct nft_table *table, struct nft_chain *chain, uns
     return chain->depth;
 }
 
+/** Check the jumps of the maps that no rule uses, which a later batch may
+ * bind. The rules that use a map have checked its jumps. */
+static int nft_check_maps(struct nft_table *table)
+{
+    const struct nft_set *set;
+    struct nft_jump_check check;
+
+    check.table = table;
+    check.left = NFT_JUMP_MAX + 1;
+    check.longest = 1;
+    check.nat_ops = 0;
+    for (set = table->sets; set; set = set->next) {
+        int rc = set->uses ? 0 : nft_set_jumps(set, nft_check_jump, &check);
+
+        if (rc) {
+            return rc;
+        }
+    }
+    return 0;
+}
+
 /** Recheck references after all changes, before the ruleset becomes visible. */
 static int nft_check(struct nft_config *config)
 {
@@ -1231,6 +1252,7 @@ static int nft_check(struct nft_config *config)
 
     for (table = config->tables; table; table = table->next) {
         struct nft_set *set;
+        int rc;
 
         for (set = table->sets; set; set = set->next) {
             set->uses = 0;
@@ -1249,6 +1271,10 @@ static int nft_check(struct nft_config *config)
             }
         }
         nft_sets_commit(&table->sets, &config->set_count);
+        rc = nft_check_maps(table);
+        if (rc) {
+            return rc;
+        }
     }
     return 0;
 }
