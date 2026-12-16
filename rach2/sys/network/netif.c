@@ -107,14 +107,74 @@ static void put_be32(uint8_t *p, uint32_t v)
     p[3] = (uint8_t)v;
 }
 
+/* The network namespaces lent to processes for the length of a call
+ * (`net_ns_lend`): a netlink socket's, to the process that writes a request
+ * on it. A process may sleep inside the call, so each has a slot of its
+ * own; `ns_lent_count` counts the slots in use, so that while none is lent
+ * no caller looks at them. */
+#define NET_NS_LENT_MAX 16
+static struct {
+    const process_t *p;
+    struct netns *ns;
+} ns_lent[NET_NS_LENT_MAX];
+static int ns_lent_count;
+
+/** The network namespace the caller acts in: the one lent to it, else its
+ * own. */
+static struct netns *ns_acting(void)
+{
+    int i;
+
+    for (i = 0; ns_lent_count && current_proc && i < NET_NS_LENT_MAX; i++) {
+        if (ns_lent[i].p == current_proc) {
+            return ns_lent[i].ns;
+        }
+    }
+    return proc_netns(current_proc);
+}
+
+int net_ns_lend(struct netns *ns)
+{
+    int i;
+
+    if (!current_proc || ns == ns_acting()) {
+        return 0;
+    }
+    for (i = 0; i < NET_NS_LENT_MAX && ns_lent[i].p; i++) {
+    }
+    if (i == NET_NS_LENT_MAX) {
+        return -EBUSY;
+    }
+    ns_lent[i].ns = ns;
+    ns_lent[i].p = current_proc;
+    ns_lent_count++;
+    return 1;
+}
+
+void net_ns_return(void)
+{
+    int i;
+
+    for (i = 0; ns_lent_count && i < NET_NS_LENT_MAX; i++) {
+        if (ns_lent[i].p == current_proc) {
+            ns_lent[i].p = 0;
+            ns_lent[i].ns = 0;
+            ns_lent_count--;
+            return;
+        }
+    }
+}
+
 int net_ns_seen(void)
 {
-    return proc_netns(current_proc) == &init_netns;
+    return ns_acting() == &init_netns;
 }
 
 const struct netns *net_ns_here(void)
 {
-    return net_ns_seen() ? 0 : proc_netns(current_proc);
+    struct netns *ns = ns_acting();
+
+    return ns == &init_netns ? 0 : ns;
 }
 
 int netdev_seen_count(void)
@@ -186,7 +246,7 @@ int net_ns_named(int by_fd, uint32_t id, const struct netns **to)
 
 struct netdev *netif_ns_lo(void)
 {
-    return current_proc ? proc_netns(current_proc)->lo : 0;
+    return current_proc ? ns_acting()->lo : 0;
 }
 
 struct netdev *netif_lo_of(const struct netns *ns)
@@ -235,9 +295,8 @@ int net_admin(void)
     if (!current_proc) {
         return 0;
     }
-    return net_ns_seen()
-               ? proc_capable(current_proc, CAP_NET_ADMIN)
-               : ns_capable(current_proc, proc_netns(current_proc)->c.owner, CAP_NET_ADMIN);
+    return net_ns_seen() ? proc_capable(current_proc, CAP_NET_ADMIN)
+                         : ns_capable(current_proc, ns_acting()->c.owner, CAP_NET_ADMIN);
 }
 
 /**

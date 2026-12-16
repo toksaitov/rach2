@@ -36,7 +36,8 @@ struct socket;
  * kind made; any other kind, and any other interface, is EOPNOTSUPP.
  * Another request is answered with an NLMSG_ERROR of EOPNOTSUPP. Each
  * request is about the caller's network namespace, its interfaces and its
- * own addresses, neighbours, routes and rules.
+ * own addresses, neighbours, routes and rules, the caller's being the
+ * namespace the socket was made in.
  *
  * A socket joins multicast groups by its bind's `nl_groups`, groups 1 to
  * 32, and by NETLINK_ADD_MEMBERSHIP, and hears of the first namespace's
@@ -166,7 +167,10 @@ void netlink_nd_useropt(const struct netdev *nd, const uint8_t *src, const uint8
 void netlink_name(struct socket *sock, uint8_t *sa);
 
 /** Take the netlink messages of `buf`, `len` bytes the caller copied in, and
- * queue the answers of those with NLM_F_REQUEST; returns `len`, or -ENOMEM.
+ * queue the answers of those with NLM_F_REQUEST, made in the network
+ * namespace the socket was made in, which it holds while it is open, as on
+ * Linux, whatever the writer's (`net_ns_lend`); returns `len`, -ENOMEM, or
+ * -EBUSY when that namespace could not be lent.
  * The messages end at one shorter than a header or longer than the bytes
  * left, and what follows is ignored, as Linux ignores it: iproute2's ip sends
  * a request in a buffer longer than the request, with zeros after it. An

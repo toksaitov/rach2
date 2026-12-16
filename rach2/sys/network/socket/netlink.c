@@ -25,6 +25,7 @@
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
+#include "../../proc/ns.h"
 #include "../../proc/process.h"
 #include "../../proc/wait_queue.h"
 #include "../../timer.h"
@@ -287,6 +288,10 @@ struct netlink_state {
     /* Whether the socket was made in the first network namespace, whose
      * sockets alone are sent notifications, of its own interfaces. */
     int seen;
+    /* The network namespace the socket was made in, with a reference that
+     * its close drops, as Linux's socket keeps its net: each request
+     * written on it is answered there (`net_ns_lend`). */
+    struct netns *ns;
     /* Whether a notification dropped for room is kept from failing the next
      * receive, NETLINK_NO_ENOBUFS. */
     int no_enobufs;
@@ -416,6 +421,7 @@ int netlink_open(struct socket *sock, int protocol)
     st->protocol = protocol;
     st->sock = sock;
     st->seen = net_ns_seen();
+    st->ns = current_proc ? (struct netns *)ns_of(current_proc, NS_NET) : &init_netns;
     flags = net_lock();
     st->next = states;
     states = st;
@@ -459,6 +465,7 @@ void netlink_close(struct socket *sock)
         st->extra_groups = g->next;
         kfree(g);
     }
+    ns_put(&st->ns->c);
     kfree(st);
 }
 
@@ -3680,12 +3687,13 @@ int32_t netlink_send(struct socket *sock, const uint8_t *buf, uint32_t len)
     return netlink_send_to(sock, buf, len, 0);
 }
 
-int32_t netlink_send_to(struct socket *sock, const uint8_t *buf, uint32_t len,
-                        const struct nl_dest *dst)
+/** `netlink_send_to` for the state `st` of `sock`, in the namespace the
+ * caller acts in. */
+static int32_t send_in(struct socket *sock, struct netlink_state *st, const uint8_t *buf,
+                       uint32_t len, const struct nl_dest *dst)
 {
     struct nl_build *b;
     uint32_t at = 0;
-    struct netlink_state *st = state_of(sock);
     int failed;
 
     if (!st->bound) {
@@ -3735,6 +3743,23 @@ int32_t netlink_send_to(struct socket *sock, const uint8_t *buf, uint32_t len,
     failed = b->failed;
     kfree(b);
     return failed ? -ENOMEM : (int32_t)len;
+}
+
+int32_t netlink_send_to(struct socket *sock, const uint8_t *buf, uint32_t len,
+                        const struct nl_dest *dst)
+{
+    struct netlink_state *st = state_of(sock);
+    int lent = net_ns_lend(st->ns);
+    int32_t rc;
+
+    if (lent < 0) {
+        return lent;
+    }
+    rc = send_in(sock, st, buf, len, dst);
+    if (lent) {
+        net_ns_return();
+    }
+    return rc;
 }
 
 int netlink_pending(struct socket *sock)
