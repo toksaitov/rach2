@@ -394,6 +394,53 @@ void *fuse_handle_node(void *handle)
     return f->node;
 }
 
+/* fallocate(2)'s modes FALLOCATE carries, as Linux's FUSE takes them. */
+#define FUSE_FALLOC_KEEP_SIZE  0x01u
+#define FUSE_FALLOC_PUNCH_HOLE 0x02u
+#define FUSE_FALLOC_ZERO_RANGE 0x10u
+
+int fuse_fallocate(struct vfs_mount *mnt, void *handle, uint32_t mode, uint64_t offset,
+                   uint64_t len)
+{
+    struct fuse_file *f = handle;
+    struct fuse_node *n = f->node;
+    struct fuse_fallocate_in in;
+    struct fuse_args args = {0};
+    int rc = fuse_permission(n->fs);
+
+    (void)mnt;
+    if (rc != 0) {
+        return rc;
+    }
+    if (n->fs->no_fallocate ||
+        (mode & ~(FUSE_FALLOC_KEEP_SIZE | FUSE_FALLOC_PUNCH_HOLE | FUSE_FALLOC_ZERO_RANGE))) {
+        return -EOPNOTSUPP;
+    }
+    k_memset(&in, 0, sizeof(in));
+    in.fh = f->fh;
+    in.offset = offset;
+    in.length = len;
+    in.mode = mode;
+    args.in = &in;
+    args.len = sizeof(in);
+    fuse_attr_changed(n);
+    rc = fuse_call(n->fs->conn, FUSE_FALLOCATE, n->id, &args);
+    if (rc == -ENOSYS) {
+        n->fs->no_fallocate = 1;
+        return -EOPNOTSUPP;
+    }
+    if (rc < 0) {
+        return rc;
+    }
+    if (mode & (FUSE_FALLOC_PUNCH_HOLE | FUSE_FALLOC_ZERO_RANGE)) {
+        fuse_cache_drop(n, offset, offset + len);
+    }
+    if (!(mode & FUSE_FALLOC_KEEP_SIZE) && offset + len > n->attr.size) {
+        n->attr.size = offset + len;
+    }
+    return 0;
+}
+
 void fuse_dir_free(struct fuse_file *f)
 {
     if (f->dir) {

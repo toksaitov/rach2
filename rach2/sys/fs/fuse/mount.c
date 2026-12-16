@@ -160,15 +160,18 @@ int fuse_permission(struct fuse_fs *fs)
 
 /** The judgement of access to a file of a mount without
  * default_permissions, which Linux leaves to the daemon at each request:
- * every mode and ACL check of the VFS passes. The owner check of
- * `fuse_permission` still applies at each request, and an execute bit is
- * still needed to run a regular file, which the VFS asks first. */
+ * every mode and ACL check of the VFS passes, unless the daemon took
+ * FUSE_POSIX_ACL, which turns default_permissions on, as Linux's
+ * `process_init_reply` does. The owner check of `fuse_permission` still
+ * applies at each request, and an execute bit is still needed to run a
+ * regular file, which the VFS asks first. */
 static int daemon_judges(struct vfs_mount *mnt, void *node, int want, int use_real)
 {
-    (void)mnt;
-    (void)node;
-    (void)want;
-    (void)use_real;
+    const struct fuse_fs *fs = mnt->priv;
+
+    if (fuse_conn_flags(fs->conn, 0) & FUSE_POSIX_ACL) {
+        return fuse_may_access(mnt, node, want, use_real);
+    }
     return 0;
 }
 
@@ -288,6 +291,7 @@ static int fuse_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags
     mnt->priv = fs;
     mnt->show_options = show_options;
     mnt->names_by_upcall = 1;
+    mnt->sb_posixacl = 1;
     fuse_conn_set_notify(fs->conn, fuse_notify, fs);
     if (!fs->default_permissions) {
         mnt->permission = daemon_judges;
@@ -444,6 +448,10 @@ int fuse_mount_register(void)
     fuse_ops.flush = fuse_flush;
     fuse_ops.map = fuse_map;
     fuse_ops.umount_begin = fuse_umount_begin;
+    fuse_ops.fallocate = fuse_fallocate;
+    fuse_ops.tmpfile = fuse_tmpfile;
+    fuse_ops.xattr = fuse_xattr;
+    fuse_ops.check_acl = fuse_check_acl;
     fuse_cache_register();
     rc = vfs_register_type(&fuse_type);
     return rc ? rc : vfs_register_type(&fuseblk_type);

@@ -182,6 +182,25 @@ struct fuse_create_in {
     uint32_t flags, mode, umask, open_flags;
 };
 
+/* GETXATTR's and LISTXATTR's request, and their answer to a size of 0. */
+struct fuse_getxattr_in {
+    uint32_t size, padding;
+};
+
+struct fuse_getxattr_out {
+    uint32_t size, padding;
+};
+
+/* SETXATTR's request without FUSE_SETXATTR_EXT, before its name and value. */
+struct fuse_setxattr_in {
+    uint32_t size, flags;
+};
+
+struct fuse_fallocate_in {
+    uint64_t fh, offset, length;
+    uint32_t mode, padding;
+};
+
 struct fuse_release_in {
     uint64_t fh;
     uint32_t flags, release_flags;
