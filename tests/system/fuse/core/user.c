@@ -1012,15 +1012,17 @@ void user_exercise(int policy)
 
 /** Serve a fuseblk mount, from after the mount, since a read before it is
  * EPERM: INIT, the root's attributes, LOOKUP of any name as a new file kept
- * for long, and DESTROY, which says so on `told` before its answer, once
- * every reference LOOKUP gave has come back; then end at ENODEV. */
-static void serve_blk(int fd, int told)
+ * for long, and DESTROY, which says so on `told` once every reference
+ * LOOKUP gave has come back, and answers only once a byte comes on `hold`;
+ * then end at ENODEV. */
+static void serve_blk(int fd, int told, int hold)
 {
     static union {
         struct fuse_in in;
         char wire[FUSE_MESSAGE_MAX + 4096];
     } request;
     uint64_t given = 0, back = 0;
+    char byte;
 
     for (;;) {
         ssize_t bytes = read(fd, request.wire, sizeof(request));
@@ -1058,6 +1060,7 @@ static void serve_blk(int fd, int told)
         } else if (request.in.opcode == FUSE_DESTROY) {
             require(back == given, "FORGET of every name before DESTROY");
             require(write(told, "d", 1) == 1, "say DESTROY came");
+            require(read(hold, &byte, 1) == 1, "wait for the judge to let DESTROY's answer go");
             answer(fd, &request.in, 0, NULL, 0);
         } else {
             answer(fd, &request.in, -ENOSYS, NULL, 0);
@@ -1065,13 +1068,30 @@ static void serve_blk(int fd, int told)
     }
 }
 
+/** Whether process `pid` sleeps in the wait `name`, by /proc/PID/wchan. */
+static int sleeps_in(pid_t pid, const char *name)
+{
+    char path[64], wchan[64];
+    ssize_t n;
+    int fd;
+
+    snprintf(path, sizeof(path), "/proc/%d/wchan", (int)pid);
+    fd = open(path, O_RDONLY);
+    require(fd >= 0, path);
+    n = read(fd, wchan, sizeof(wchan) - 1);
+    close(fd);
+    require(n >= 0, path);
+    wchan[n] = '\0';
+    return strcmp(wchan, name) == 0;
+}
+
 void blk_exercise(void)
 {
-    int control, loop, image, fd, told[2], status, n;
+    int control, loop, image, fd, told[2], hold[2], status, n;
     char path[32], options[96], byte;
     uint32_t i;
     struct stat st;
-    pid_t daemon_pid;
+    pid_t daemon_pid, unmounter;
 
     require(mkdir("/blk", 0755) == 0 && mount("img", "/blk", "tmpfs", 0, NULL) == 0, "image tmpfs");
     image = open("/blk/img", O_CREAT | O_RDWR, 0600);
@@ -1083,7 +1103,7 @@ void blk_exercise(void)
     loop = open(path, O_RDWR);
     require(loop >= 0 && ioctl(loop, LOOP_SET_FD, image) == 0, "attach the image");
     fd = open("/dev/fuse", O_RDWR);
-    require(fd >= 0 && pipe(told) == 0, "device and pipe for fuseblk");
+    require(fd >= 0 && pipe(told) == 0 && pipe(hold) == 0, "device and pipes for fuseblk");
     snprintf(options, sizeof(options), "fd=%d,rootmode=40000,user_id=0,group_id=0,blksize=4096",
              fd);
     require(mount(path, "/f", "fuseblk", 0, options) == 0, "mount fuseblk");
@@ -1091,9 +1111,11 @@ void blk_exercise(void)
     require(daemon_pid >= 0, "fork the fuseblk daemon");
     if (daemon_pid == 0) {
         close(told[0]);
-        serve_blk(fd, told[1]);
+        close(hold[1]);
+        serve_blk(fd, told[1], hold[0]);
     }
     close(told[1]);
+    close(hold[0]);
     close(fd);
     require(stat("/f", &st) == 0 && S_ISDIR(st.st_mode), "stat the fuseblk root");
     for (i = 0; i < BLK_NAMES; i++) {
@@ -1103,10 +1125,21 @@ void blk_exercise(void)
     require(fcntl(told[0], F_SETFL, O_NONBLOCK) == 0 && read(told[0], &byte, 1) == -1 &&
                 errno == EAGAIN,
             "no DESTROY before the unmount");
-    require(umount("/f") == 0, "unmount fuseblk");
-    require(read(told[0], &byte, 1) == 1 && byte == 'd', "DESTROY answered before umount returned");
+    unmounter = fork();
+    require(unmounter >= 0, "fork the unmounter");
+    if (unmounter == 0) {
+        _exit(umount("/f") == 0 ? 0 : errno);
+    }
+    require(fcntl(told[0], F_SETFL, 0) == 0 && read(told[0], &byte, 1) == 1 && byte == 'd',
+            "DESTROY comes at the unmount");
+    while (!sleeps_in(unmounter, "request_wait_answer")) {
+        require(waitpid(unmounter, &status, WNOHANG) == 0, "umount waits for DESTROY's answer");
+    }
+    require(write(hold[1], "a", 1) == 1, "let DESTROY's answer go");
+    require(waitpid(unmounter, &status, 0) == unmounter && status == 0, "unmount fuseblk");
     require(waitpid(daemon_pid, &status, 0) == daemon_pid && status == 0, "fuseblk daemon ends");
     close(told[0]);
+    close(hold[1]);
     require(ioctl(loop, LOOP_CLR_FD, 0) == 0, "detach the image");
     close(loop);
     close(control);
