@@ -16,6 +16,7 @@
 
 static int failures;
 
+/** Print a check's result and count it when it failed. */
 static void check(int ok, const char *what)
 {
     printf("measure-check: %s: %s\n", what, ok ? "ok" : "FAILED");
@@ -71,6 +72,11 @@ static void blur(const uint8_t *from, uint8_t *to)
     }
 }
 
+/**
+ * Check that a marker is read with its number, place and cell size, sharp and
+ * blurred, at three sizes, and that noise has none. `a` and `b` are scratch
+ * pictures of W by H.
+ */
 static void check_markers(uint8_t *a, uint8_t *b)
 {
     static const int cells[] = {8, 10, 16};
@@ -102,6 +108,12 @@ static void check_markers(uint8_t *a, uint8_t *b)
     check(marker_find(&sharp, all, 0, &m) != 0, "no marker in noise");
 }
 
+/**
+ * Check what changed between two pictures, the share of the change that a
+ * third shows, and the structural similarity of a picture with itself, with a
+ * blur of it and with a block of it lost. `a`, `b` and `c` are scratch
+ * pictures of W by H.
+ */
 static void check_pictures(uint8_t *a, uint8_t *b, uint8_t *c)
 {
     struct plane before = {a, W, H, W};
@@ -129,6 +141,10 @@ static void check_pictures(uint8_t *a, uint8_t *b, uint8_t *c)
     check(picture_ssim(&final, &now, all) < 0.5, "a lost block is unlike");
 }
 
+/**
+ * Check the quantiles of a series and the frames, freezes and stops of a
+ * motion.
+ */
 static void check_times(void)
 {
     /* Frames 40 ms apart, then gaps of 300 ms and of 1200 ms. */
@@ -165,6 +181,9 @@ static void check_times(void)
     series_free(&s);
 }
 
+/**
+ * Run the checks. Exits 0 when all passed, 1 when one failed, 2 without memory.
+ */
 int main(void)
 {
     uint8_t *a = malloc((size_t)W * H);
