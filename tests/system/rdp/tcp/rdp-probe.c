@@ -62,6 +62,8 @@
  *                          of 16 pixels at most 16 stray by more than 96,
  *                          which a lost letter or mark exceeds
  *   until FILE TEXT        wait until a line of FILE, a log, holds TEXT
+ *   quiet FILE TEXT        the same, and fail if the server's sound played
+ *                          meanwhile
  *   run COMMAND            run a shell command and fail when it fails
  *   serve COMMAND          the same, serving the connection meanwhile, for
  *                          one that needs the client's clipboard or drives
@@ -1040,6 +1042,17 @@ static void cmd_until(char **w, int n)
         fail("until: %s does not say %s", w[1], w[2]);
 }
 
+/** quiet FILE TEXT: serve the connection until the log says it, as `until`
+ * does, and fail if the server played something meanwhile. */
+static void cmd_quiet(char **w, int n)
+{
+    uint64_t seen = __atomic_load_n(&sound_bytes, __ATOMIC_SEQ_CST);
+
+    cmd_until(w, n);
+    if (bytes_past(&seen))
+        fail("quiet: the server played something");
+}
+
 /** run COMMAND: run a shell command, and fail when it fails. */
 static void cmd_run(char **w, int n)
 {
@@ -1147,6 +1160,7 @@ static const struct command commands[] = {
     {"save", -1, 2, 2, cmd_save},
     {"like", -1, 2, 2, cmd_like},
     {"until", 2, 3, 3, cmd_until},
+    {"quiet", 2, 3, 3, cmd_quiet},
     {"run", 1, 2, 2, cmd_run},
     {"serve", 1, 2, 2, cmd_serve},
     {"core-input", -1, 1, 2, cmd_core_input},
