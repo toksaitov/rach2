@@ -42,7 +42,7 @@ def debug(directory):
             send(b"print answer")
             assert b"answer = 42" in expect(b"main[1] ")
             send(b"cont")
-            assert b"42" in expect(b"The application exited")
+            assert b"42" in expect(b"The application exited\n")
             debugger.stdin.close()
         finally:
             if debugger.poll() is None:

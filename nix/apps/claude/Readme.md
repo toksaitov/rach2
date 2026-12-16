@@ -15,3 +15,5 @@ Run `sh ../prove-assistant.sh claude-desktop` in a disposable graphical login fr
 In the Linux guest, logged in through the login window, Claude's first start drew its welcome page with no prompt, and Get started showed its Sign In window, with Google and email, from claude.ai. After a log out and a new login it read its key from the login keyring and drew the welcome page again. The `claude:` handler is registered. The sign-in itself and the cases after it wait for the owner's sign-in on the Lenovo.
 
 On Rach2's installed desktop in QEMU, logged in through the login window, the script passed. The first start drew the welcome page with no prompt, Get started showed the Sign In window, the window took typing after the test link, Ctrl+Q quit it and the next start drew the welcome page again. Started with `LANG=ru_RU.UTF-8 LANGUAGE=ru` the welcome page is in Russian. The bundle's Chromium locales have no Kyrgyz.
+
+On the Lenovo, on 2026-12-17, the script passed: the welcome page opened, took the test link and opened again after Ctrl+Q.
