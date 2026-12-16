@@ -1254,7 +1254,11 @@ static int order_after(struct ext2_mount *em, uint64_t blk)
  * mount wrote the bytes through already. 0; -EROFS without a write once a
  * write on the device has failed, as a strict mount's next write is, so
  * that an operation in progress stops there; or a write's -errno, with the
- * block still dirty.
+ * block still dirty. Each failure is a failed write of the device, as is a
+ * strict mount's of the entry itself, after which the mount writes nothing
+ * more (`ext2_failed`): a caller that undoes in memory a count it raised and
+ * stored before the entry changed leaves the cache, which a later sync may
+ * write, with the raised count, which the names do not exceed.
  *
  * DIR_NOW writes the block to the device, after the blocks it waits for
  * (`bcache_sync_block_ordered`), as Linux's `ext2_handle_dirsync` writes a
