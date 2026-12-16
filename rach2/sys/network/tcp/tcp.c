@@ -948,8 +948,10 @@ static uint8_t tcp_sack_option(const struct tcb *tcb, uint8_t *opt)
  * IP_MTU_DISCOVER of IPv4, and the type of service or traffic class without
  * its two ECN bits, as Linux's TCP keeps those for itself, a block with no
  * socket the defaults. Returns what `ip_tx_opts` or `ip6_tx_opts` returned,
- * or -ENETUNREACH, counted in OutNoRoutes, when the machine no longer has
- * `local_ip`.
+ * or -ENETUNREACH, counted in OutNoRoutes, when the connection's
+ * namespace no longer has `local_ip`; a segment a process sends comes with
+ * `ip_ns` the first namespace's, so the address is judged in the
+ * connection's.
  *
  * A connection keeps its address when the address goes, as on Linux, whose
  * route lookup for a source the machine lacks fails with ENETUNREACH: its
@@ -966,7 +968,9 @@ static int tcp_ip_tx(const struct tcb *tcb, net_addr_t local_ip, net_addr_t remo
     uint8_t was_tos = ip_tos;
     int rc;
 
+    ip_ns = tcb ? tcb->ns : was;
     if (!net_addr_local(local_ip)) {
+        ip_ns = was;
         if (local_ip.family == AF_INET6) {
             net_mib6.ip6_out_no_routes++;
         } else {
@@ -974,7 +978,6 @@ static int tcp_ip_tx(const struct tcb *tcb, net_addr_t local_ip, net_addr_t remo
         }
         return -ENETUNREACH;
     }
-    ip_ns = tcb ? tcb->ns : was;
     ip_mark = tcb ? tcb->mark : was_mark;
     ip_group = s ? s->group : NULL;
     if (remote_ip.family == AF_INET6) {
