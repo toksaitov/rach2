@@ -13,6 +13,10 @@
  * edges and that another watches, as systemd watches the set of libmount's
  * monitor.
  *
+ * Its child that waits is user 1000 and group 1001, or their NEWs when a
+ * native run gives `ids=OLD:NEW,...` (tests/native/Readme.md), which the
+ * program passes to the child it executes.
+ *
  * It must run as root. It prints `MOUNTINFOMUSL OK` and exits 0 on success,
  * and prints `MOUNTINFOMUSL FAIL (detail)` and exits 1 otherwise; the
  * namespace's end takes the mounts. It writes etude's report records
@@ -511,13 +515,15 @@ static void child_end(pid_t pid)
 }
 
 /** A process's environment of VARS variables, read whole and in part, and
- * who the process is: its directory its user's, and its files root's, since
- * a process that changed its user ids is not dumpable. */
+ * who the process is: its directory its user's and group's, user 1000's and
+ * group 1001's as a native run maps them, and its files root's, since a
+ * process that changed its user ids is not dumpable. */
 static int process_files(const char *self)
 {
     size_t size = (size_t)VARS * VAR_BYTES;
     char *text = malloc(size), *back = malloc(size + 1), *env[VARS + 1];
-    char *argv[3], line[32];
+    char *argv[5], line[32], uid[24], gid[24];
+    long user = probe_id(1000), group = probe_id(1001);
     int up[2], fd, i, parent;
     struct stat st;
     pid_t pid;
@@ -534,9 +540,13 @@ static int process_files(const char *self)
         env[i][VAR_BYTES - 1] = '\0';
     }
     env[VARS] = NULL;
+    snprintf(uid, sizeof(uid), "%ld", user);
+    snprintf(gid, sizeof(gid), "%ld", group);
     argv[0] = (char *)"mountinfomusl";
     argv[1] = (char *)"wait";
-    argv[2] = NULL;
+    argv[2] = uid;
+    argv[3] = gid;
+    argv[4] = NULL;
     pid = fork();
     if (pid < 0) {
         return fail("environ-whole");
@@ -566,7 +576,7 @@ static int process_files(const char *self)
     snprintf(line, sizeof(line), "/proc/%d", (int)pid);
     if (fd < 0 || table_of(fd) <= 0 || sscanf(table, "%d (%*[^)]) %*c %d", &i, &parent) != 2 ||
         i != pid || parent != getpid() || fstat(fd, &st) != 0 || st.st_uid != 0 ||
-        stat(line, &st) != 0 || st.st_uid != 1234 || st.st_gid != 1235) {
+        stat(line, &st) != 0 || (long)st.st_uid != user || (long)st.st_gid != group) {
         child_end(pid);
         return fail("identity");
     }
@@ -588,15 +598,15 @@ int main(int argc, char **argv)
     unsigned i;
     int rc;
 
-    if (argc > 1 && strcmp(argv[1], "wait") == 0) {
-        setgid(1235);
-        setuid(1234);
-        if (write(1, "r", 1) != 1) {
+    if (argc == 4 && strcmp(argv[1], "wait") == 0) {
+        if (setgid((gid_t)atol(argv[3])) != 0 || setuid((uid_t)atol(argv[2])) != 0 ||
+            write(1, "r", 1) != 1) {
             return 1;
         }
         pause();
         return 0;
     }
+    probe_args(argc, argv);
     setvbuf(stdout, NULL, _IONBF, 0);
     report_begin(report_case(environ, "guest.default.mountinfomusl"));
     for (i = 0; i < sizeof(assertion_id) / sizeof(assertion_id[0]); i++) {

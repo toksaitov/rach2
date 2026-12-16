@@ -11,6 +11,9 @@
  * what must be refused, with the errors of Linux 6.12's fs/fsopen.c and
  * fs/namespace.c.
  *
+ * User 1000 is the NEW of 1000 when a native run gives `ids=OLD:NEW,...`
+ * (tests/native/Readme.md).
+ *
  * It must run as root. It prints `MOUNTAPIMUSL OK` and exits 0 on success,
  * and prints `MOUNTAPIMUSL FAIL (detail)` and exits 1 otherwise; the
  * namespace's end takes the mounts. It writes etude's report records
@@ -622,7 +625,7 @@ static int as_user(void)
     struct attr a = attr_of(ATTR_NOSUID, 0);
     int fd;
 
-    if (setgid(1000) != 0 || setuid(1000) != 0) {
+    if (setgid((gid_t)probe_id(1000)) != 0 || setuid((uid_t)probe_id(1000)) != 0) {
         return 2;
     }
     if (!refused(fs_open("tmpfs", 0), EPERM) || !refused(fs_mount(0, 0, 0), EPERM) ||
@@ -687,11 +690,12 @@ static int refusals(void)
     return 0;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     unsigned i;
     int rc;
 
+    probe_args(argc, argv);
     setvbuf(stdout, NULL, _IONBF, 0);
     report_begin(report_case(environ, "guest.default.mountapimusl"));
     for (i = 0; i < sizeof(assertion_id) / sizeof(assertion_id[0]); i++) {

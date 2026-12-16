@@ -56,8 +56,8 @@ case musl/mapmusl.krffs root:krffs -- musl/mapmusl
 case musl/memcallmusl ids:65534 -- musl/memcallmusl
 case musl/memfdmusl root:krffs -- musl/memfdmusl
 case musl/mknodmusl root:krffs ids:1000 -- musl/mknodmusl
-case musl/mountapimusl -- musl/mountapimusl
-case musl/mountinfomusl -- musl/mountinfomusl
+case musl/mountapimusl ids:1000 -- musl/mountapimusl
+case musl/mountinfomusl ids:1000,1001 -- musl/mountinfomusl
 case musl/mountpropmusl -- musl/mountpropmusl
 # Left out: the address, route, link and neighbour changes.
 case musl/netlinkmusl -- musl/netlinkmusl machine=native
@@ -127,5 +127,5 @@ case musl/wchanmusl ids:1000 -- musl/wchanmusl
 case musl/pidfdmusl -- musl/pidfdmusl
 case musl/privatefilemusl -- musl/privatefilemusl
 case musl/splicesockmusl -- musl/splicesockmusl
-case musl/synthmntmusl -- musl/synthmntmusl
+case musl/synthmntmusl ids:1000,1001 -- musl/synthmntmusl
 case musl/wakelatmusl alone -- musl/wakelatmusl 64 3

@@ -14,7 +14,9 @@
  * \xNN. `write-default`: without a priority it has that of a user's warning.
  * `writev`: a vector is one record. `write-long`: 1025 bytes are EINVAL.
  * `poll`: poll waits at the end and a record written by a child ends the
- * wait. `permission`: without CAP_SYSLOG an open to read is EPERM.
+ * wait. `permission`: without CAP_SYSLOG an open to read is EPERM, for user
+ * 1000, or its NEW when a native run gives `ids=OLD:NEW,...`
+ * (tests/native/Readme.md).
  *
  * It prints "KMSGMUSL OK" and exits 0, or prints "KMSGMUSL FAIL (check)"
  * and exits 1.
@@ -139,7 +141,7 @@ static int refused(void)
     pid_t pid = fork();
 
     if (pid == 0) {
-        if (setgid(1000) != 0 || setuid(1000) != 0) {
+        if (setgid((gid_t)probe_id(1000)) != 0 || setuid((uid_t)probe_id(1000)) != 0) {
             _exit(2);
         }
         _exit(open("/dev/kmsg", O_RDONLY) == -1 && errno == EPERM ? 0 : 1);
