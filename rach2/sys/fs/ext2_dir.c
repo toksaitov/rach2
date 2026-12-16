@@ -1633,7 +1633,7 @@ static int inode_new(struct ext2_mount *em, const struct ext2_node *dir, uint32_
  * (`ext2_acl_init`). On a failure `acls` is empty.
  */
 static int inode_new_acl(struct ext2_mount *em, struct ext2_node *dir, uint32_t mode, int store,
-                         struct ext2_node **out, struct ext2_acl_new *acls)
+                         struct ext2_node **out, struct posix_acl_new *acls)
 {
     int rc = ext2_acl_inherit(em, dir, &mode, acls);
 
@@ -1641,7 +1641,7 @@ static int inode_new_acl(struct ext2_mount *em, struct ext2_node *dir, uint32_t 
         rc = inode_new(em, dir, mode, store, out);
     }
     if (rc != 0) {
-        ext2_acl_new_free(acls);
+        posix_acl_new_free(acls);
     }
     return rc;
 }
@@ -1785,7 +1785,7 @@ int ext2_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mod
 {
     struct ext2_mount *em = ext2_em_of(mnt);
     struct ext2_node *d = dir ? dir : mnt->root;
-    struct ext2_acl_new acls;
+    struct posix_acl_new acls;
     struct ext2_node *n;
     struct ext2_scan sc;
     uint32_t at, prev;
@@ -1852,7 +1852,7 @@ int ext2_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int linkable, 
 {
     struct ext2_mount *em = ext2_em_of(mnt);
     struct ext2_node *d = dir ? dir : mnt->root;
-    struct ext2_acl_new acls;
+    struct posix_acl_new acls;
     struct ext2_node *n;
     int rc;
 
@@ -1877,7 +1877,7 @@ int ext2_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int linkable, 
     if (rc == 0) {
         rc = ext2_acl_init(mnt, n, &acls);
     } else {
-        ext2_acl_new_free(&acls);
+        posix_acl_new_free(&acls);
     }
     if (rc != 0) {
         inode_abandon(em, n);
@@ -1906,7 +1906,7 @@ int ext2_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
 {
     struct ext2_mount *em = ext2_em_of(mnt);
     struct ext2_node *d = dir ? dir : mnt->root;
-    struct ext2_acl_new acls;
+    struct posix_acl_new acls;
     struct ext2_node *n;
     struct ext2_scan sc;
     uint32_t type = mode & S_IFMT_;
@@ -2046,7 +2046,7 @@ int ext2_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
 {
     struct ext2_mount *em = ext2_em_of(mnt);
     struct ext2_node *d = dir ? dir : mnt->root;
-    struct ext2_acl_new acls;
+    struct posix_acl_new acls;
     struct ext2_node *n;
     struct ext2_scan sc;
     uint32_t at, prev, b = 0;
