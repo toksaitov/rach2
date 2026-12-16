@@ -448,7 +448,6 @@ struct ext2_freed {
     uint64_t dirtied;
 };
 
-/* A mounted volume, from the heap, at `mnt->priv`. */
 /* A directory whose name the medium may lack: `ino`, made or since renamed in
  * directory `dir` on a mount that writes back, by an entry in the cache block
  * `blk`, in place at the mark `at` (`bcache_marks`), or ~0 until it is
@@ -464,6 +463,7 @@ struct ext2_newdir {
 #define EXT2_NEWDIR_HASH  256
 #define EXT2_NEWDIR_SWEEP 256
 
+/* A mounted volume, from the heap, at `mnt->priv`. */
 struct ext2_mount {
     block_device_t *dev;
     struct vfs_mount *mnt;
