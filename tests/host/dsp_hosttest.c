@@ -716,8 +716,9 @@ static void row_blocking(void)
     check(put(2048, 10000) == 10000, "a write of more than the buffer completes");
     check(waits > 0 && m.ticks == 6, "it waited for the six periods played");
     check(dspdev_ioctl(&entry, DSP_GETOPTR, (uintptr_t)&optr) == 0, "GETOPTR succeeds");
-    check(optr.bytes == 6 * 1024 && optr.blocks == 6 && optr.ptr == 2 * 1024,
-          "six periods played, the position in the third");
+    check(optr.bytes == 6 * 1024 && optr.blocks == 6, "six periods played");
+    check(optr.ptr == (12048 + ospace().bytes) % 4096,
+          "the offset is the one GETOSPACE counts the room from");
     check(dspdev_ioctl(&entry, DSP_GETOPTR, (uintptr_t)&optr) == 0 && optr.blocks == 0,
           "GETOPTR counts periods since the last");
     check(odelay() == 12048 - 6 * 1024, "the rest is queued");
@@ -996,6 +997,10 @@ static void row_reading(void)
           "five periods recorded, the position in the second of the buffer");
     check(dspdev_ioctl(&entry, DSP_GETIPTR, (uintptr_t)&iptr) == 0 && iptr.blocks == 0,
           "GETIPTR counts periods since the last");
+    cap.position += 100; /* the device is inside a period it has not handed over */
+    check(dspdev_ioctl(&entry, DSP_GETIPTR, (uintptr_t)&iptr) == 0 && iptr.bytes == 5 * 1024,
+          "GETIPTR counts no frame that a read does not have yet");
+    cap.position -= 100;
     close_dsp();
     check(cap.stops == 1, "the close stops the stream");
 }

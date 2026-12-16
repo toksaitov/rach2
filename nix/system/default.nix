@@ -6,6 +6,7 @@
 let
   nixpkgs = import ../lock;
   lib = import "${nixpkgs}/lib";
+  rdp = import ../rdp-server/sources.nix lib;
   tree = lib.fileset.toSource {
     root = ../..;
     fileset = lib.fileset.unions [
@@ -17,6 +18,8 @@ let
       (lib.fileset.maybeMissing ../../krffs/test_authorized_keys)
       ../../man/man8/rach2-containers.8
       ../../tests/fixtures/user-test
+      ../../tests/system/rdp/clients/memory.nix
+      ../../tests/system/rdp/clients/xfce.nix
       ../../tests/system/installed-desktop/everyday.nix
       ../../utils
       ../../vendor/gnu/desktop
@@ -24,6 +27,9 @@ let
       ../../vendor/tailscale/LICENSE
       ../../vendor/tailscale/PATENTS
       ../../vendor/tailscale/third-party.txt
+      rdp.pins
+      rdp.freerdp
+      rdp.server
     ];
   };
   modulePath =

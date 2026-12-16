@@ -6,7 +6,7 @@ The Qt interface uses Ubuntu's Qt 6.10.2. The launcher runs its precompiled QML 
 
 ## Use
 
-Open VLC media player from Multimedia or run `vlc [FILE ...]`. Open File opens a clip. The picture and its controls share one window, which keeps its size when a clip opens. Move the pointer over the picture to show the controls, click the time bar to seek, and press F to enter or leave full screen. The speech bubble opens Languages and tracks, where you select a subtitle track. The vendor ships Russian and Kyrgyz catalogs. The launcher uses the desktop session's language and prefers Wayland shared-memory output so playback works on the reference guest without a GPU.
+Open VLC media player from Multimedia or run `vlc [FILE ...]`. Open File opens a clip. The picture and its controls share one window, which keeps its size when a clip opens. The picture stays centered, with black borders where its shape differs from the window's. Move the pointer over the picture to show the controls, click the time bar to seek, and press F to enter or leave full screen. The speech bubble opens Languages and tracks, where you select a subtitle track. The vendor ships Russian and Kyrgyz catalogs. The launcher uses the desktop session's language.
 
 ## Results
 
@@ -14,6 +14,10 @@ On the Linux reference, VLC displayed moving video and the embedded subtitle, so
 
 On Rach2, on the installed system's desktop in QEMU, the script passed: the picture moved in its window and in full screen, the jump and the subtitle worked, the 440 Hz tone reached the session's sink and the clip played again after a restart. The menus were Russian, with Home and Discover in English, and partly Kyrgyz in a Kyrgyz session.
 
+## Design
+
+The launcher adds `rach2_wl_shm`, a software video output built against the same VLC source revision as the vendor's binaries. VLC scales the picture and supplies its placement. The output copies the picture at that placement into a window-sized Wayland shared-memory buffer and fills the exposed pixels with black. The vendor's outputs are available as fallbacks.
+
 ## Tests
 
-Run `sh nix/apps/vlc/prove.sh` from the desktop with FFmpeg, PulseAudio client tools and Python 3 available. The script generates a clip with test video, a 440 Hz tone and an embedded subtitle. It checks the tone in the session's sink monitor during playback. Check that the picture and controls share one window. Press F to enter and leave full screen, seek, read the subtitle, quit and open the clip again.
+Run `sh nix/apps/vlc/prove.sh` from the desktop with FFmpeg, PulseAudio client tools and Python 3 available. The script generates 16:9 and 4:3 clips with test video, a 440 Hz tone and an embedded subtitle. It checks the tone in the session's sink monitor during playback. Check that the picture and controls share one window and that the borders stay black when it resizes. Press F to enter and leave full screen, seek, read the subtitle, quit and open the clip again.

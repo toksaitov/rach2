@@ -198,12 +198,13 @@ A
 the bytes played since the open, silence among them, wrapping; the periods
 played since the last
 .Dv SNDCTL_DSP_GETOPTR ;
-and the play position's offset in the buffer.
+and the offset in the buffer of the next byte the mix takes, which is ahead of
+the bytes played by what the mix holds.
 .It Dv SNDCTL_DSP_GETIPTR
 The same for recording: the bytes recorded since the open, those dropped
 among them, the periods recorded since the last
 .Dv SNDCTL_DSP_GETIPTR ,
-and the record position's offset in the buffer.
+and the offset in the buffer at which the next byte recorded goes.
 .It Dv SNDCTL_DSP_GETCAPS
 .Dv DSP_CAP_REALTIME
 and

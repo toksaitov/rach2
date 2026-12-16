@@ -88,12 +88,35 @@ let
     } > $icons/index.theme
   '';
 
+  # The library of the desktop's menus, which watches the links to the
+  # programs' entries, so that a program installed or removed while a session
+  # is open comes into its menus or goes; garcon-links.patch says why. The
+  # panel loads the Whisker Menu in its own process, where the library of one
+  # name is loaded once, so each package that uses it there gets this one, and
+  # so does xfdesktop, for the menu of the desktop's background.
+  garcon = pkgs.garcon.overrideAttrs (old: {
+    pname = "rach2-garcon";
+    patches = (old.patches or [ ]) ++ [ ./garcon-links.patch ];
+  });
+  xfdesktop = (pkgs.xfdesktop.override { inherit garcon; }).overrideAttrs {
+    pname = "rach2-xfdesktop";
+  };
+  whiskerMenu =
+    (pkgs.xfce4-whiskermenu-plugin.override {
+      inherit garcon;
+      xfce4-panel = xfcePanel;
+    }).overrideAttrs
+      (old: {
+        pname = "rach2-xfce4-whiskermenu-plugin";
+        patches = (old.patches or [ ]) ++ [ ./whisker-icons.patch ];
+      });
+
   # Xfce's panel, which takes the keyboard only once the pointer is on it, so
   # that the dock, showing again when a window opens over a maximized one,
   # leaves the keys to that window; panel-keyboard.patch says why. It takes
   # the place of NixOS's panel, whose library the plugins load in it, and its
   # name makes it one of the project's own packages, which the cache serves.
-  xfcePanel = pkgs.xfce4-panel.overrideAttrs (old: {
+  xfcePanel = (pkgs.xfce4-panel.override { inherit garcon; }).overrideAttrs (old: {
     pname = "rach2-xfce4-panel";
     patches = (old.patches or [ ]) ++ [ ./panel-keyboard.patch ];
   });
@@ -268,7 +291,9 @@ in
           enableScreensaver = false;
         };
         environment.xfce.excludePackages = [
+          pkgs.garcon
           pkgs.xfce4-panel
+          pkgs.xfdesktop
           # Its picture and its controls are two windows under Wayland; mpv,
           # below, plays in one.
           pkgs.parole
@@ -303,10 +328,12 @@ in
           pkgs.slurp
           pkgs.swaylock
           pkgs.xdg-utils
-          pkgs.xfce4-whiskermenu-plugin
+          garcon
           theme
           wallpapers
+          whiskerMenu
           xfcePanel
+          xfdesktop
         ];
         security.pam.services.swaylock = { };
 

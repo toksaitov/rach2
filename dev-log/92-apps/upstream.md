@@ -90,6 +90,17 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Status: unreported.
 * Next: reproduce with the matching Qt on Ubuntu and check a newer VideoLAN build before reporting the generated QML fault.
 
+## VLC's Wayland shared-memory output leaves the window transparent beside the picture
+
+* Project: VideoLAN's Ubuntu 26.04 VLC 4.0.0 RC1, revision r113292. The source tarball has SHA-256 `ec097f83b6c9c699bd522b0ac2abd4ef04efc38b90f2409c6d88173bebd9996a`.
+* Fails: `modules/video_output/wayland/shm.c:174` sizes the Wayland viewport to the fitted picture and leaves the rest of the window's video area undrawn. It also discards the placement's offsets. The Qt interface's transparent surface puts the controls over whatever is behind the window in that area.
+* Found: 2026-12-16 in the milestone 92 user test on the Linux reference guest in QEMU. Reproduced on the installed Rach2 desktop in QEMU.
+* Reproduction: open the user test's `clip.mp4` in VLC with `--vout=wl_shm`, then resize the window to a different aspect ratio. A 4:3 picture exposes the same area in full screen on a widescreen display.
+* Evidence: [issue #6303](https://github.com/toksaitov/rach2/issues/6303) records the first window, the maximized window and reopening the clip. The file manager and Firefox showed through the borders.
+* Rach2: `nix/apps/vlc/letterbox.c` adds a video output that fills the whole window with the fitted picture and black borders, using the vendor's VLC binaries as supplied.
+* Status: unreported.
+* Next: check the current Wayland output before sending a report to VideoLAN.
+
 ## pam_systemd treats an empty default ambient set as none given
 
 * Project: systemd 262.2, nixpkgs' source at `39b5f66b5e5b`, SHA-256 `BNL7ah1mtw4G94Sbuj9RL7/XDliI3lZFi0XBeQcMtqg=` in base64.
@@ -232,3 +243,69 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: nothing. The strip takes no keyboard, so no key is lost.
 * Status: unreported.
 * Next: trace the panel's enter and leave events against the maps, and measure what it costs in processor time before reporting it.
+
+## Prism Launcher's first start takes no language chosen in Quick Setup
+
+* Project: Prism Launcher 12.0.0, the portable release `PrismLauncher-Linux-Qt6-Portable-12.0.0.tar.gz`, SHA-256 `2a3e849fa41c1b19721c13d8b9a4058eb883ba75bcd8986982811fbb5b4390bb`.
+* Fails: with a fresh data directory, a language chosen in Quick Setup or in Settings is saved and its file downloaded, but the launcher stays in English until it starts again. `Language` is empty at the start, so `m_noLanguageSet` is still false when the index arrives (`launcher/translations/TranslationsModel.cpp:209`), and the change of the directory that the index's link raises comes after it and selects the empty language, which sets `m_noLanguageSet` for good (`:447`). From then on a change of the directory no longer reads it again (`:197`), so a downloaded `mmc_ru.qm` is never taken as the language's file and `selectLanguage` loads nothing. The order is Qt's: the poll after the link returns the inotify descriptor ready, and the queued success of the download is delivered first.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 92-33), on Rach2's installed desktop in QEMU, while recording Prism's languages.
+* Reproduction: start `prismlauncher --dir DIR` with DIR empty, choose русский on Quick Setup's first page, and finish it. The pages and the main window stay English; the log has `Got translation: "ru"` and no `Loading Application Language File`. Start it again with the same DIR and it is Russian.
+* Evidence: not kept in the tree. Under strace the index came by `openat(O_TMPFILE)` and `linkat`, then one `poll` returned the eventfd and the inotify descriptor both ready, and the log has `Got translations index!` before `Dir changed` and `Selected invalid language ""`.
+* Rach2: nothing. The Readme of `nix/apps/prism` says the language takes effect at the next start.
+* Status: unreported.
+* Next: check Prism's develop branch for a change to `indexReceived` or `translationDirChanged`, try the same steps on Linux, then report it with the order of events above.
+
+## portal-wlr can lose the left edge of merged screen damage
+
+* Project: xdg-desktop-portal-wlr 0.7.1, `xdg-desktop-portal-wlr_0.7.1.orig.tar.xz`, SHA-256 `209a73a6973f749425596bd242e9d4064177562975ef4d535697eb6788fa252c`.
+* Fails: `merge_damage` in `src/screencast/screencast_common.c:425` compares the first rectangle's x with the second rectangle's y when choosing the left edge. If the first begins at x=20 and the second at x=80, y=10, the merged rectangle starts at x=80 and misses the first rectangle.
+* Found: December 16, 2026, during the source inspection recorded in task #6074.
+* Reproduction: Start screen sharing on a wlroots compositor. Make more than four disjoint changes in one update so the fourth and fifth rectangles have the coordinates above. Compare the producer's video-damage metadata with the copied pixels.
+* Evidence: `vendor/gnu/portal-wlr/sources.txt` pins the archive. Its `src/screencast/wlr_screencast.c:206-209` merges each rectangle after the fourth into the fourth.
+* Rach2: `rdp/capture/pipewire.c` compares mapped frames with the preceding picture and marks DMA-BUF frames wholly changed. The direct compositor source receives the compositor's damage.
+* Status: unreported.
+* Next: Check the current upstream source and reproduce the metadata fault with a running compositor before reporting.
+
+## gnome-keyring does not put a keyring made by PAM's unlock on the bus
+
+* Project: gnome-keyring 50.0, nixpkgs' `gnome-keyring-50.0.tar.xz`.
+* Fails: a login keyring that `pam_gnome_keyring` creates through the control socket of a running daemon is listed in the Secret Service's `Collections` but has no object on the bus, so `CreateItem` on it, and on the alias `default`, is `UnknownMethod: Object does not exist at path`. `gkd_secret_service_init_collections` registers the collections found as the service starts (`daemon/dbus/gkd-secret-service.c:944`), and `control_unlock_login` (`daemon/control/gkd-control-server.c:79`) creates one later without `gkd_secret_service_emit_collection_created`, which would register it.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 92-30), after the first login of an account on Rach2, and then alike on NixOS's own Linux kernel.
+* Reproduction: as an account with no `~/.local/share/keyrings`, have the session bus start `org.freedesktop.secrets`, authenticate through a PAM stack of `pam_unix` and `pam_gnome_keyring`, and ask `busctl --user get-property org.freedesktop.secrets /org/freedesktop/secrets/collection/login org.freedesktop.Secret.Collection Locked`.
+* Evidence: the error above on both kernels, also after a log out and a login with the same daemon still running.
+* Rach2: `nix/desktop/login.py` starts the daemon a second time when the keyring it has unlocked is not on the bus.
+* Status: unreported.
+* Next: check gnome-keyring's main branch, then report it with the two places above.
+
+## alsa-lib's OSS plugin takes neither the buffer OSS grants nor the room its user waits for
+
+* Project: alsa-plugins 1.2.12, `alsa-plugins-1.2.12.tar.bz2`, SHA-256 `7bd8a83d304e8e2d86a25895d8dcb0ef0245a8df32e271959cdbdc6af39b66f2`, its `oss/pcm_oss.c`.
+* Fails: `oss_hw_params` asks for the fragments by `SNDCTL_DSP_SETFRAGMENT` and never reads with `SNDCTL_DSP_GETOSPACE` how many it was granted, so on a device that grants another count its positions wrap at the wrong place. The plugin also gives the device's descriptor to poll as it is and has no `poll_revents`: poll is ready with one fragment free, whatever `avail_min` is, and PipeWire in its interrupt mode, which waits until half the buffer is free, is woken again and again without writing.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 92-30), with PipeWire 1.6.12 on Rach2's `/dev/dsp`.
+* Reproduction: a PipeWire `api.alsa.pcm.sink` on `pcm.x { type oss }` with `api.alsa.disable-tsched = true` and 8 periods of 1024 frames; play 5 s of sound and read PipeWire's processor time, which was 4 to 5 s. With 3 periods, where Rach2 grants 5, the offsets disagree.
+* Evidence: the two figures above and the plugin's source. Not tried on Linux's OSS emulation.
+* Rach2: `nix/system/sound.nix` has PipeWire keep time by its own timers, and asks for 16 periods, which the kernel grants.
+* Status: unreported.
+* Next: check the project's master, try it on Linux's `snd-pcm-oss`, then report it.
+
+## garcon does not see a directory of entries change when a link on its path is replaced
+
+* Project: garcon 4.20.0, nixpkgs' source at `39b5f66b5e5b`, SHA-256 `MeZkDb2QgGMaloO6Nwlj9JmZByepd6ERqpAWqrVv1xw=` in base64.
+* Fails: a menu does not load again when a directory of programs' entries becomes another directory. garcon watches each one with `g_file_monitor()` (`garcon/garcon-menu.c:1998`), which follows the links of the path to the directory they lead to at that moment. A change of a Nix profile or of a NixOS system replaces a link, `~/.local/state/nix/profiles/profile` or `/run/current-system`, and leaves the old directory as it is, so no event comes. The first program of an account does show, since its directory was not there before.
+* Found: 2026-12-16 on the testing host, in milestone 92, by task 6300's user test on the Linux reference, and traced in task 6304.
+* Reproduction: `sh nix/reference/run.sh start` without `garcon-links.patch`; as `desktop`, `nix profile add` one program with a menu entry, open the menu, add a second one and look for it in the menu. As task 6300's tester reports it, the second and the third were missing until the next login, and a removed one stayed.
+* Evidence: `nix/desktop/garcon-links.patch`. The pictures of the check are not kept in the tree.
+* Rach2: garcon watches each link on the path too, and when one is replaced it empties its cache of entries and asks for the menu to be loaded again, by `nix/desktop/garcon-links.patch` in the commit that adds it. With it, in an open session on the reference, a second and a third program came into the menu 5 s after the installation, the first went when it was removed, one that a switch of the system added came and went with it, an entry with the same name and other contents showed the new ones, and an account whose profile was there at its login saw the same.
+* Status: unreported.
+* Next: check garcon's master for a change to the monitors, then send the patch. nixpkgs has a patch of the same purpose for GLib, `glib-appinfo-watch.patch`, which names the profiles' directories; garcon's names none.
+
+## GTK keeps an icon theme when a link leads to another directory of the same time
+
+* Project: GTK 3.24.52.
+* Fails: an icon that a newly installed program brings is not found by a program that is running. GTK looks every five seconds at most whether a theme's directory has changed, and compares only its modification time (`gtk/gtkicontheme.c:2768`). Every directory of a Nix store has the same time, so a profile's `share/icons/hicolor` that a link now leads to elsewhere passes for the old one.
+* Found: 2026-12-16 on the testing host, in milestone 92, by task 6304 on the Linux reference.
+* Reproduction: in the reference, with a program in the account's profile that has an icon, log in, `nix profile add` Geany, and open the menu of the desktop's background for the first time, with xfdesktop built on a garcon that does not refresh the icons then. Geany's entry had a blank icon.
+* Evidence: `nix/desktop/garcon-links.patch` and `nix/desktop/whisker-icons.patch`. The picture is not kept in the tree.
+* Rach2: garcon-gtk and the Whisker Menu set the icon theme's search path to what it is before a menu is loaded, which has GTK read the themes again, by the two patches in the commits that add them. Geany, Mines, Chess and Sudoku then had their icons in the Whisker Menu, and Geany and Sudoku in the desktop's.
+* Status: unreported.
+* Next: check the `gtk-3-24` branch, and propose that it compare the directory's device and inode with its time.

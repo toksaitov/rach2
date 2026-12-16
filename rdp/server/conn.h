@@ -20,8 +20,6 @@
 #include "capture.h"
 #include "proto.h"
 
-/* The most frames a second the connection sends. */
-#define CONN_MAX_FPS       30
 /* The frames sent without an acknowledgement, at least and at most. */
 #define CONN_MIN_IN_FLIGHT 1
 #define CONN_MAX_IN_FLIGHT 4
@@ -58,6 +56,8 @@ struct graphics {
     void *planar;           /* BITMAP_PLANAR_CONTEXT */
     struct rdp_encoder *hw; /* a GPU's encoder from rdp_encoders, or NULL */
     int hw_failed;          /* no GPU encoder serves this size */
+    const char *encoder_sent; /* the last encoder reported in the log */
+    uint32_t fps;           /* the frame ceiling from rdpd */
     int keyframe;           /* the next H.264 picture must be an IDR */
 
     /* Flow control. Frame ids go up by one a frame. */
@@ -131,7 +131,7 @@ struct conn {
     int requested;           /* a request is out */
     int want_full;           /* the next request asks for a whole frame */
     struct conn_frame frame; /* the frame being sent, when lent */
-    uint64_t next_frame_ns;  /* the earliest the next may go, by CONN_MAX_FPS */
+    uint64_t next_frame_ns;  /* the earliest the next may go at the frame ceiling */
     void *maps[2];           /* the session's buffers, mapped once */
     size_t map_sizes[2];
     uint64_t map_ids[2]; /* each buffer's inode */

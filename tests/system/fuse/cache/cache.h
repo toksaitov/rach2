@@ -78,6 +78,8 @@ struct shared {
     uint32_t dir_mode;       /* the mode MKDIR asked, 0 before */
     uint32_t dir_umask;      /* the umask MKDIR carried */
     uint32_t falloc_mode;    /* the mode of the last FALLOCATE */
+    uint32_t hold_release;   /* the next RELEASE waits for the next request */
+    uint32_t release_late;   /* a held RELEASE was answered, and taken */
     unsigned char content[FILE_SIZE];
 };
 

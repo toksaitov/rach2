@@ -39,6 +39,10 @@ struct fuse_request {
     uint64_t interrupted; /* identity named by an INTERRUPT */
     int result;
     int noreply;
+    /* What a request sent in the background calls once it ends
+     * (`fuse_send_background`), with `done_argument`; NULL for none. */
+    void (*done)(void *argument);
+    void *done_argument;
     struct fuse_in in; /* request body follows in memory */
 };
 
@@ -165,9 +169,12 @@ static struct fuse_request *enqueue(struct fuse_conn *fc, uint32_t op, uint64_t 
     return r;
 }
 
-/** Remove a request, publish its result and give up the queue's reference. */
+/** Remove a request, publish its result, call its `done` and give up the
+ * queue's reference. */
 static void complete(struct fuse_conn *fc, struct fuse_request *r, int result)
 {
+    void (*done)(void *argument) = r->done;
+
     *r->link = r->next;
     if (r->next) {
         r->next->link = r->link;
@@ -177,6 +184,10 @@ static void complete(struct fuse_conn *fc, struct fuse_request *r, int result)
     r->state = FUSE_DONE;
     r->result = result;
     fc->count--;
+    r->done = NULL;
+    if (done) {
+        done(r->done_argument);
+    }
     request_put(r);
     wq_wake_all(&fc->clients);
 }
@@ -770,6 +781,26 @@ int fuse_send_as(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct 
         r->in.unique = unique;
     }
     r->noreply = 1;
+    kick_transport(fc);
+    return 0;
+}
+
+int fuse_send_background(struct fuse_conn *fc, uint32_t op, uint64_t node,
+                         const struct fuse_args *args, void (*done)(void *argument), void *argument)
+{
+    struct fuse_request *r;
+
+    if (fc->state != FUSE_READY) {
+        return fc->error ? fc->error : -ENOTCONN;
+    }
+    r = enqueue(fc, op, node, args);
+    if (!r) {
+        return -ENOMEM;
+    }
+    r->min = args->min;
+    r->max = args->max;
+    r->done = done;
+    r->done_argument = argument;
     kick_transport(fc);
     return 0;
 }

@@ -106,23 +106,41 @@ int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
     return 0;
 }
 
+/** The end of a RELEASE or RELEASEDIR: put the hold on `node` that the
+ * request kept, as Linux keeps the inode until the answer, so that no
+ * FORGET of the node reaches the daemon before the RELEASE has ended. */
+static void release_done(void *node)
+{
+    fuse_put(NULL, node);
+}
+
+/**
+ * Release the handle `handle` with RELEASE, or RELEASEDIR for a directory,
+ * sent in the background (`fuse_send_background`), as Linux's
+ * `fuse_file_release` sends it, since the last reference to a file may go
+ * in the daemon's own thread: its munmap reaps the mappings other processes
+ * left (`vm_file_reap`), and a wait there for its own answer would never
+ * end. The node's hold goes when the request ends (`release_done`), or at
+ * once when none is sent.
+ */
 void fuse_release(struct vfs_mount *mnt, void *handle)
 {
     struct fuse_file *f = handle;
+    struct fuse_node *n = f->node;
     struct fuse_args args = {0};
     struct fuse_release_in in;
-    uint32_t op = f->node->type == FUSE_MODE_DIR ? FUSE_RELEASEDIR : FUSE_RELEASE;
+    uint32_t op = n->type == FUSE_MODE_DIR ? FUSE_RELEASEDIR : FUSE_RELEASE;
 
     k_memset(&in, 0, sizeof(in));
     in.fh = f->fh;
     in.flags = f->flags;
     args.in = &in;
     args.len = sizeof(in);
-    if (!f->no_release) {
-        fuse_call(f->node->fs->conn, op, f->node->id, &args);
+    if (f->no_release ||
+        fuse_send_background(n->fs->conn, op, n->id, &args, release_done, n) != 0) {
+        fuse_put(mnt, n);
     }
     fuse_dir_free(f);
-    fuse_put(mnt, f->node);
     kfree(f);
 }
 

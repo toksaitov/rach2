@@ -81,6 +81,20 @@ int fuse_finish(struct fuse_conn *fc, struct fuse_request *request, const struct
 /** Send a request to which the daemon gives no reply, or return -errno. */
 int fuse_send(struct fuse_conn *fc, uint32_t op, uint64_t node, const void *in, uint32_t len);
 
+/**
+ * Send a request whose reply nobody waits for, as Linux sends RELEASE in
+ * the background (`fuse_file_put`): the daemon answers it as any other, and
+ * its answer, or the connection's end, calls `done` with `argument`, when
+ * `done` is not NULL, and frees it. Neither INIT nor room under the
+ * connection's limit is waited for, since the caller may be the daemon
+ * itself, dropping the last reference to a client's file. 0; or -ENOTCONN
+ * or the connection's error before INIT's answer and after the end, or
+ * -ENOMEM, with `done` not called.
+ */
+int fuse_send_background(struct fuse_conn *fc, uint32_t op, uint64_t node,
+                         const struct fuse_args *args, void (*done)(void *argument),
+                         void *argument);
+
 /** The same with the two buffers of `args`, and with the identity `unique`
  * in place of the next one when it is not 0, as NOTIFY_REPLY bears the
  * identity of the RETRIEVE it answers. */
