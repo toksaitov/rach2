@@ -270,12 +270,17 @@ for row do
             if {
                 units desktop-greeter docker tailscaled &&
                     remote 'grep -qx lenovo /etc/user-test' &&
+                    prepared=$(date +%s) &&
                     sh tests/fixtures/user-test/prepare.sh lenovo sh "$driver" ssh &&
+                    echo "visit: user-test: prepared in $(($(date +%s) - prepared)) s" &&
                     remote "rach2-bootctl status | grep -qx 'bootctl: next_entry: candidate'"
             } > "$out/$row.check" 2>&1; then
                 # The restart the tester makes, which must start the same root.
+                again=$(date +%s)
                 restart 'systemctl reboot' "$row-again"
                 start
+                echo "visit: user-test: the restart answered SSH in $(($(date +%s) - again)) s" \
+                    >> "$out/$row.check"
                 remote 'test -e /run/current-system' || control=bootctl reboot=reboot
                 # shellcheck disable=SC2016 # the guest's shell expands it
                 {
