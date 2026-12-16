@@ -7,13 +7,14 @@ Usage: rdp-check.py RDP-PROBE QEMU-STATE
 The first form connects to the rehearsal's guest in QEMU. The second runs on
 the Lenovo itself, as root, and requires the pictures to be coded by ENCODER,
 the name the server logs for each connection, with the GPU's video engine
-retiring requests while the picture is still and while a terminal scrolls,
-whose two pictures 2 s apart must differ.
+retiring requests while the picture is still and while a terminal scrolls
+bars of white and black, a point of which must turn from one to the other and
+back, and again 2 s later.
 """
 
 from pathlib import Path
+import shlex
 import sys
-import time
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "rdp/clients"))
@@ -46,27 +47,58 @@ class Here(Guest):
         self.install_as()
 
 
-def retired():
-    """Return the requests that the GPU's video engine has retired."""
-    for path in sorted(Path("/sys/kernel/debug/dri").glob("*/i915_engine_info")):
-        engine = None
-        for line in path.read_text().splitlines():
-            if line and not line[0].isspace():
-                engine = line.split()[0]
-            elif engine == "vcs0" and "retired:" in line:
-                return int(line.split()[-1])
+ENGINES = "/sys/kernel/debug/dri/*/i915_engine_info"
+
+# A terminal's script that scrolls bars of eight lines, white and black,
+# without end, so that a point of the terminal turns from one to the other only
+# as it scrolls. Grey keeps its colour through any codec's matrix, and the
+# values sought, white and black at studio range, lie within the probe's slack
+# of full range too.
+BARS = (r'while :; do for c in "255;255;255" "0;0;0"; do i=0; while [ $i -lt 8 ]; do '
+        r'printf "\033[48;2;%sm\033[K\n" "$c"; i=$((i + 1)); done; done; done')
+WHITE, BLACK = "pixel 300 400 ebebeb", "pixel 300 400 101010"
+
+
+def retired(text):
+    """Return the requests that the GPU's video engine has retired, from the
+    engines' states that ENGINES gives."""
+    engine = None
+    for line in text.splitlines():
+        if line.startswith("/sys/"):
+            engine = None
+        elif line and not line[0].isspace():
+            engine = line.split()[0]
+        elif engine == "vcs0" and "retired:" in line:
+            return int(line.split()[-1])
     raise RuntimeError("the kernel lists no video engine")
 
 
-def coded(guest, encoder, what, *commands):
-    """Connect for `commands`, and require the video engine to retire requests
-    and the server to log that this connection's pictures are coded by
-    `encoder`, which it logs once for each connection."""
+def engines():
+    """Return the engines' states now, each file after its path."""
+    return "".join(f"{path}\n{path.read_text()}"
+                   for path in sorted(Path("/sys/kernel/debug/dri").glob("*/i915_engine_info")))
+
+
+def snapshot(name):
+    """Return a probe command that keeps the engines' states in the file
+    `name` of the probe's directory, while it serves the connection."""
+    return f"serve for f in {ENGINES}; do echo \"$f\"; cat \"$f\"; done > {name}"
+
+
+def coded(guest, encoder, what, *commands, during=None):
+    """Connect for `commands`, and require the video engine to retire requests,
+    over the whole connection or between the two snapshots that `during`
+    names, and the server to log that this connection's pictures are coded
+    by `encoder`, which it logs once for each connection."""
     line = f"frames coded by {encoder}"
     lines = guest.log("").count(line)
-    before = retired()
+    before = retired(engines())
     guest.client(*commands, options=("/size:1366x768", "/kbd:unicode"))
-    count = retired() - before
+    if during:
+        first, last = (retired((guest.state / name).read_text()) for name in during)
+        count = last - first
+    else:
+        count = retired(engines()) - before
     print(f"rdp-installed: {what}: the video engine retired {count} requests", flush=True)
     if count <= 0:
         raise RuntimeError(f"{what}: the video engine did nothing")
@@ -80,16 +112,13 @@ def hardware(guest, encoder):
     # A terminal of its own, not one more window of the account's terminal
     # server, so that its PID is the one to stop.
     pid = guest.command(f"/run/as {USER} xfce4-terminal --disable-server --maximize "
-                        "-x sh -c 'while :; do date +%N; done' > /dev/null 2>&1 < /dev/null "
-                        "& echo $!")
+                        f"-x sh -c {shlex.quote(BARS)} > /dev/null 2>&1 < /dev/null & echo $!")
     try:
-        time.sleep(3)
-        guest.command(f"test \"$(cat /proc/{pid}/comm)\" = xfce4-terminal")
-        coded(guest, encoder, "motion", "frame", "wait 8000", "save motion-1.ppm", "wait 2000",
-              "save motion-2.ppm")
-        first, second = ((guest.state / f"motion-{n}.ppm").read_bytes() for n in (1, 2))
-        if first == second:
-            raise RuntimeError("motion: two pictures 2 s apart are the same; nothing scrolled")
+        # The engine's requests are counted from the first bar seen to the
+        # last turn, which comes 2 s after the one before it.
+        coded(guest, encoder, "motion", "frame", WHITE, snapshot("engines-1"), BLACK, WHITE,
+              "wait 2000", BLACK, WHITE, snapshot("engines-2"), "save motion.ppm",
+              during=("engines-1", "engines-2"))
     finally:
         guest.command(f"test \"$(cat /proc/{pid}/comm)\" != xfce4-terminal || kill {pid}")
     xfce(guest, encoder)
