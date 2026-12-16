@@ -341,8 +341,10 @@ struct ext2_dir_handle {
 
 /* `ext2_write_bytes`'s ways to write on a mount with `sync` or `dirsync`
  * (`ext2_em_strict`): through to the medium; through to the device without its
- * flush, which a later flush covers; and through to the medium on any
- * mount, for the superblock's counts and state. 0, and the first two on any
+ * flush, which a later flush covers; and to the medium on any mount before
+ * the call returns, for the superblock's counts and state and an attribute's
+ * block and inode, on a mount that writes back after what the block waits
+ * for in the cache (`durable_write`). 0, and the first two on any
  * other mount, leave the bytes dirty in the cache for `sync`. On any mount
  * WRITE_FIRST and WRITE_AFTER leave them dirty in the cache's two classes,
  * a `first` block reaching the device before any `after` one (bcache.h):

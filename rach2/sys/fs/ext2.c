@@ -2959,13 +2959,14 @@ void ext2_node_share_group(struct ext2_mount *em, struct ext2_node *n, uint32_t 
 /**
  * Write through or mark dirty the held buffer `b`, just changed by
  * `ext2_write_owned` for `owner`, as the way `sync` (WRITE_WAY's bits), the
- * pointer level `level` and the kind `kind` of its request say. 0, or the
- * -errno of a write through.
+ * pointer level `level` and the kind `kind` of its request say. On a mount
+ * that writes back no way writes here: WRITE_DURABLE too leaves `b` dirty,
+ * for `durable_write` once it is let go. 0, or the -errno of a write through.
  */
 static int write_mark(struct ext2_mount *em, struct bbuf *b, uint32_t owner, int sync, int level,
                       int kind)
 {
-    if (sync == WRITE_DURABLE || (sync == WRITE_THROUGH && ext2_em_strict(em))) {
+    if ((sync == WRITE_DURABLE || sync == WRITE_THROUGH) && ext2_em_strict(em)) {
         return bcache_write(b);
     }
     if (sync == WRITE_UNFLUSHED && ext2_em_strict(em)) {
@@ -2991,6 +2992,27 @@ static int write_mark(struct ext2_mount *em, struct bbuf *b, uint32_t owner, int
     return 0;
 }
 
+/**
+ * Put the cache block `blk`, which a WRITE_DURABLE on a mount that writes back
+ * has just left dirty, on the medium: written after everything it waits for
+ * (`bcache_sync_block`), then the disk flushed. A `bcache_write` of the held
+ * buffer would not do: it writes the whole block ahead of its waits and leaves
+ * it clean, and a block of an inode table holds other inodes, whose bits and
+ * first blocks may be in the cache still and whose names wait for it. The
+ * caller holds no buffer. 0, -EROFS after a failed write of the device, as
+ * `bcache_write` answers, or the -errno of the write or the flush.
+ */
+static int durable_write(struct ext2_mount *em, uint64_t blk)
+{
+    int rc;
+
+    if (em->dev->flags & BLOCK_WRITE_FAILED) {
+        return -EROFS;
+    }
+    rc = bcache_sync_block(em->dev, blk);
+    return rc == 0 ? bcache_flush(em->dev) : rc;
+}
+
 int ext2_write_owned(struct ext2_mount *em, uint32_t owner, uint64_t off, const void *src,
                      uint32_t len, int sync)
 {
@@ -3009,6 +3031,7 @@ int ext2_write_owned(struct ext2_mount *em, uint32_t owner, uint64_t off, const 
         uint32_t at = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1);
         uint32_t take = BCACHE_BLOCK_BYTES - at;
         struct bbuf *b;
+        int later;
 
         if (take > len) {
             take = len;
@@ -3039,8 +3062,12 @@ int ext2_write_owned(struct ext2_mount *em, uint32_t owner, uint64_t off, const 
             k_memset(b->data + at, 0, take);
         }
         (void)ext2_writeback_copy(em, (uint32_t)blk, at, b->data + at, take, 1);
+        later = sync == WRITE_DURABLE && !ext2_em_strict(em);
         rc = write_mark(em, b, owner, sync, level, kind);
         bcache_release(b);
+        if (rc == 0 && later) {
+            rc = durable_write(em, blk);
+        }
         off += take;
         len -= take;
     }
