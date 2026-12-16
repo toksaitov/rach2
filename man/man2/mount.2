@@ -1,4 +1,4 @@
-.Dd December 16, 2026
+.Dd December 17, 2026
 .Dt MOUNT 2
 .Os
 .Sh NAME
@@ -498,18 +498,24 @@ The mount tables show it as
 .El
 .Ss Argument checks and mounting
 The handler checks for a current process and privilege before copying
-any strings.
-It copies the source, then the target, makes the target absolute,
-then copies the type, refuses a type the caller may not mount with
-.Er EPERM ,
-and copies the options.
+any strings, and refuses a null target with
+.Er EFAULT .
+A new mount copies the source, the type and the options, then the target,
+which it makes absolute; it then refuses a null type with
+.Er EINVAL
+and a type the caller may not mount with
+.Er EPERM .
+A remount copies the options, unless
+.Dv MS_BIND
+is given, then the target.
+A bind or a move refuses a null source with
+.Er EINVAL ,
+then copies the target, then the source.
+A change of propagation checks its flags, then copies the target.
 The source, the target, the type and the options are each at most 4096 bytes
 with the terminating null byte.
-A null source is
-.Ql none ,
-and a null type is
-.Er EINVAL
-where the type is read.
+A null source of a new mount is
+.Ql none .
 A relative target is joined to the current working directory, and an
 empty one is
 .Er ENOENT .
