@@ -103,7 +103,9 @@ runs
 .Ql e2fsck -f -n DEVICE .
 On a nonzero status it reports
 .Ql e2fsck -f -p DEVICE
-as the repair command, without running it.
+as the repair command, and
+.Ql e2fsck -f -y DEVICE
+for what that leaves at status 4, without running either.
 .Pp
 .Xr growroot 8
 first runs
