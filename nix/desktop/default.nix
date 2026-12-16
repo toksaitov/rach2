@@ -109,6 +109,13 @@ let
     exec ${python}/bin/python3 ${./greeter.py}
   '';
 
+  # The players of a video or a sound: VLC where its module is added, and
+  # else mpv, the first that is installed being taken.
+  players = [
+    "vlc.desktop"
+    "mpv.desktop"
+  ];
+
   # What pam_systemd reads to make a graphical session on seat0, with no
   # virtual terminal.
   seat = class: {
@@ -191,7 +198,12 @@ in
           enableXfwm = false;
           enableScreensaver = false;
         };
-        environment.xfce.excludePackages = [ pkgs.xfce4-panel ];
+        environment.xfce.excludePackages = [
+          pkgs.xfce4-panel
+          # Its picture and its controls are two windows under Wayland; mpv,
+          # below, plays in one.
+          pkgs.parole
+        ];
         programs.labwc.enable = true;
         programs.xwayland.enable = true;
         programs.firefox.enable = true;
@@ -215,7 +227,10 @@ in
 
         environment.systemPackages = [
           pkgs.adwaita-icon-theme-legacy
+          pkgs.file-roller
           pkgs.foot
+          # Without yt-dlp, which the wrapped mpv brings with 250 MB.
+          pkgs.mpv-unwrapped
           pkgs.slurp
           pkgs.swaylock
           pkgs.xdg-utils
@@ -225,6 +240,28 @@ in
           xfcePanel
         ];
         security.pam.services.swaylock = { };
+
+        # What a double click opens where more than one program names the type,
+        # since the choice then falls to the order of their entries' names, or
+        # where none does, as for a PDF, whose Firefox says nothing of it. Every
+        # type that descends from text/plain comes to the text editor unless a
+        # program names that type itself, as LibreOffice names CSV.
+        xdg.mime = {
+          defaultApplications = {
+            "application/mxf" = players;
+            "application/ogg" = players;
+            "application/pdf" = "firefox.desktop";
+            "application/vnd.ms-asf" = players;
+            "application/vnd.rn-realmedia" = players;
+            "application/zip" = "org.gnome.FileRoller.desktop";
+            "audio/*" = players;
+            "inode/directory" = "thunar.desktop";
+            "text/plain" = "org.xfce.mousepad.desktop";
+            "video/*" = players;
+          };
+          # Firefox among the programs that Open With recommends.
+          addedAssociations."application/pdf" = "firefox.desktop";
+        };
 
         environment.etc = {
           "xdg/rach2-xfce/labwc/rc.xml".source = defaults + "/labwc/rc.xml";

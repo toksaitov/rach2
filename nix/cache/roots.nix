@@ -43,6 +43,7 @@ let
   names = [
     "blender"
     "docker"
+    "file-roller"
     "firefox"
     "freerdp"
     "gcc"
@@ -53,6 +54,7 @@ let
     "labwc"
     "libreoffice"
     "mesa"
+    "mpv-unwrapped"
     "nix"
     "nix-ld"
     "noto-fonts"

@@ -1,6 +1,7 @@
 blender /nix/store/lwc1gy7jqqh5mzkl6c8351kip490iyhh-blender-5.3.1
 docker /nix/store/7y12labrfh7n8hab2npzjrpxz6j4552m-docker-29.10.1
 docker /nix/store/3x86jyr6kdgi7k2xp4146b4wqcm2hyds-docker-29.10.1-man
+file-roller /nix/store/jwkhfq9qzx3dp22fzqp6r54lv8za3djj-file-roller-44.7
 firefox /nix/store/3hhwn9jd7fnbppyc1ma5xhjyrnngwayh-firefox-162.0
 freerdp /nix/store/15f5d6rjil7z9wd0v7n8xawwfjv4w4rz-freerdp-3.34.0
 gcc /nix/store/2kc8y3acq22x2s36q52haxkagvvkj8ag-gcc-wrapper-16.2.0
@@ -14,6 +15,8 @@ labwc /nix/store/5sqxv4kvxcdlp1rcysvaq923vx69ncx0-labwc-0.20.2
 labwc /nix/store/2x4wlbvp58vigcf0ih3axfkjvqpn81kl-labwc-0.20.2-man
 libreoffice /nix/store/nck1qsciqxvi3khsixi7ykfw78zdapp9-libreoffice-26.8.3.1-wrapped
 mesa /nix/store/xq7vx5p6n47gg3w1xl40933ki5pg0jzp-mesa-26.3.2
+mpv-unwrapped /nix/store/20fcxqk596pnfac7dw5bq0acnqm91njx-mpv-0.42.0
+mpv-unwrapped /nix/store/h0vv6kagpy5yyxhyd2i37q0fd0fqfkk0-mpv-0.42.0-man
 nix /nix/store/p07jmsy872xlppipmmbr85aayc51rani-nix-2.35.6
 nix /nix/store/wr9ndr2cziwsw8f73ch3x72amlpp12xz-nix-2.35.6-man
 nix-ld /nix/store/lfqvi32d63yr8fgpm6ndvnba6xscxg64-nix-ld-2.0.7
