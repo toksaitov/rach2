@@ -580,8 +580,11 @@ static int writeback_prepare_data(struct ext2_mount *em, uint32_t owner, uint32_
  * bytes copied into the data image, and the size and times raised. Reads
  * see the piece at once, since `ext2_read_bytes` looks in the images first. The
  * bitmaps, descriptors and superblock it changes are listed among `n`'s
- * shared blocks (`ext2_node_share`). The caller holds `em->batch` and the
- * locks of the reservations' groups.
+ * shared blocks (`ext2_node_share`), after the batch counts the inode, so
+ * that whoever finds the list under `em->share_lock` finds the batch pending
+ * too, and leaves the list until the drain has put what it stands for in the
+ * cache (`node_blocks_write`, `ext2_device_write_begin`). The caller holds
+ * `em->batch` and the locks of the reservations' groups.
  */
 static void writeback_commit(struct ext2_mount *em, struct ext2_node *n, uint64_t offset,
                              const uint8_t *src, uint32_t len, struct ext2_write_plan *plan)
@@ -589,6 +592,14 @@ static void writeback_commit(struct ext2_mount *em, struct ext2_node *n, uint64_
     struct ext2_writeback *wb = em->wb;
     int i;
 
+    if (plan->node_index == wb->count) {
+        uint32_t flags = spin_lock_irqsave(&wb->lock);
+
+        wb->nodes[plan->node_index] = n;
+        wb->count++;
+        spin_unlock_irqrestore(&wb->lock, flags);
+        ext2_node_ref(n, 1);
+    }
     for (i = 0; i < plan->allocs; i++) {
         struct ext2_reservation *r = &plan->reservations[i];
         uint8_t *gd = em->gd + r->group * 32;
@@ -612,14 +623,6 @@ static void writeback_commit(struct ext2_mount *em, struct ext2_node *n, uint64_
         LE32_PUT(plan->feature->data + 1024 + 100,
                  ext2_feature_add(em, &em->ro_compat, EXT2_RO_LARGE_FILE));
         plan->feature->dirty = 1;
-    }
-    if (plan->node_index == wb->count) {
-        uint32_t flags = spin_lock_irqsave(&wb->lock);
-
-        wb->nodes[plan->node_index] = n;
-        wb->count++;
-        spin_unlock_irqrestore(&wb->lock, flags);
-        ext2_node_ref(n, 1);
     }
     n->block[plan->root_slot] = plan->root;
     n->blocks += (uint32_t)plan->allocs * 8;

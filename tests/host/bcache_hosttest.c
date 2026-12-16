@@ -1000,6 +1000,57 @@ static int table_names_7(void *arg, uint64_t blk, uint64_t owner)
     return (blk == 40 || blk == 42) && owner == 7;
 }
 
+/* What `table_names_by` answers for owner 7's blocks. */
+static int names_7 = BCACHE_NAMES_NEW;
+
+/** Answer `names_7` for owner 7's blocks in blocks 40 and 42, else 0. */
+static int table_names_by(void *arg, uint64_t blk, uint64_t owner)
+{
+    return table_names_7(arg, blk, owner) ? names_7 : 0;
+}
+
+/**
+ * Check on `vast` made a write-through disk the flush before a table block
+ * whose file an fsync has written: the data block is answered without the
+ * flush while its names are new, and they are old (BCACHE_NAMES_OLD) when the
+ * table block is written, which has one flush before it all the same. A
+ * dirty block of the owner stays behind then, as one overwritten in place,
+ * and a block of another owner written without the flush asks for none.
+ */
+static void names_old_rows(void)
+{
+    bcache_invalidate(&vast);
+    bcache_sync_last(&vast, table_block, table_names_by, 0);
+    vast.flags |= BLOCK_WRITE_THROUGH;
+    check(bcache_flush(&vast) == 0, "a flush covers what came before");
+    names_7 = BCACHE_NAMES_NEW;
+    dirty_for(&vast, 50, 7, 0);
+    dirty_for(&vast, 40, 0, 0);
+    writes_made = 0;
+    blockmax_flushes = 0;
+    check(bcache_sync_owned(&vast, 7) == 0 && writes_made == 1 && blockmax_flushes == 0,
+          "a file's new block is written without the flush");
+    names_7 = BCACHE_NAMES_OLD;
+    check(bcache_sync_block(&vast, 40) == 0 && writes_made == 2 && writes_lba[1] == 40 * 8 &&
+              writes_flushes[1] == 1 && blockmax_flushes == 1,
+          "and its table block has the flush before it once its names are old");
+
+    dirty_for(&vast, 51, 7, 0);
+    dirty_for(&vast, 52, 9, 0);
+    dirty_for(&vast, 40, 0, 0);
+    check(bcache_flush(&vast) == 0 && bcache_sync_owned(&vast, 9) == 0,
+          "another owner's block is written without the flush");
+    writes_made = 0;
+    blockmax_flushes = 0;
+    check(bcache_sync_block(&vast, 40) == 0 && writes_made == 1 && blockmax_flushes == 0 &&
+              dirty_now(&vast, 51),
+          "the table block needs no flush for it, and leaves the block overwritten in place");
+    vast.flags &= ~BLOCK_WRITE_THROUGH;
+    bcache_sync(&vast);
+    bcache_sync_last(&vast, 0, 0, 0);
+    bcache_invalidate(&vast);
+}
+
 /**
  * Check the order of a block written last against what it names, on `vast`,
  * whose blocks 40 and 42 are such blocks and name owner 7's blocks.
@@ -2100,6 +2151,7 @@ static void writeback_rows(void)
     last_rows();
     waiting_rows();
     follow_rows();
+    names_old_rows();
     pointer_order_rows();
     pointer_wait_rows();
     reserve_rows();

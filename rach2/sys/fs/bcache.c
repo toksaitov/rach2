@@ -1124,12 +1124,13 @@ static int block_last(const struct bbuf *b)
 }
 
 /** Whether the block `t` of the class `block_last` names may name blocks
- * tagged `owner` (`bcache_sync_last`). */
+ * tagged `owner` (`bcache_sync_last`): 0, BCACHE_NAMES_NEW, or
+ * BCACHE_NAMES_OLD when the device has been given all of them. */
 static int last_names(const struct bbuf *t, uint64_t owner)
 {
     block_device_t *dev = t->dev;
 
-    return !dev->sync_names || dev->sync_names(dev->sync_last_arg, t->blk, owner);
+    return dev->sync_names ? dev->sync_names(dev->sync_last_arg, t->blk, owner) : BCACHE_NAMES_NEW;
 }
 
 /** Whether `b` names other blocks, which reach the device before it: a
@@ -1210,7 +1211,8 @@ struct block_class {
     int level;
     int order;
     int entry;
-    int last; /* a block its device writes last (`block_last`) */
+    int last;    /* a block its device writes last (`block_last`) */
+    int written; /* answered by the disk, and not flushed since (`unflushed`) */
 };
 
 /** Fill `c` with the class of the dirty block `d`. */
@@ -1222,12 +1224,18 @@ static void class_of(const struct bbuf *d, struct block_class *c)
     c->order = d->order;
     c->entry = d->entry;
     c->last = block_last(d);
+    c->written = 0;
 }
 
 /** The rules of `must_precede` for a block of class `c` of `b`'s device
- * and another block than `b`. */
+ * and another block than `b`. An owner's block the disk has answered and not
+ * flushed precedes a block written last that names the owner at all: the
+ * file system counts a block written once it is answered, and calls the
+ * names old (BCACHE_NAMES_OLD) while a loss of power can still take it. */
 static int class_precedes(const struct block_class *c, const struct bbuf *b, int last)
 {
+    int names;
+
     if (c->dirtied > b->touched || c->entry) {
         return 0;
     }
@@ -1238,7 +1246,8 @@ static int class_precedes(const struct block_class *c, const struct bbuf *b, int
         return 0;
     }
     if (last) {
-        return c->owner == 0 || last_names(b, c->owner);
+        names = c->owner == 0 ? BCACHE_NAMES_NEW : last_names(b, c->owner);
+        return names == BCACHE_NAMES_NEW || (names && c->written);
     }
     if (b->order == BCACHE_ORDER_AFTER) {
         return 0;
@@ -1570,6 +1579,7 @@ static void unflushed_note(const struct bbuf *b, uint64_t seq)
     int i;
 
     class_of(b, &c);
+    c.written = 1;
     for (i = 0; i < UNFLUSHED_MAX; i++) {
         struct unflushed *e = &unflushed[i];
 

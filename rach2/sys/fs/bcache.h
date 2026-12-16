@@ -354,12 +354,16 @@ int bcache_flush(block_device_t *dev);
 /**
  * Name the blocks of `dev` that point at others, such as ext2's inode
  * tables, which a sync writes after every other: `last(arg, blk)` is 1 for
- * such a block, and NULL names none. `names(arg, blk, owner)` is 1 when that
- * block may point at the blocks tagged `owner` (`bcache_dirty_owned`); NULL
- * says yes to every owner.
+ * such a block, and NULL names none. `names(arg, blk, owner)` says whether
+ * that block may point at the blocks tagged `owner` (`bcache_dirty_owned`):
+ * 0 when it points at none; BCACHE_NAMES_NEW when it may point at one the
+ * device has not been given; and BCACHE_NAMES_OLD when every one it points at
+ * was written, so that the owner's dirty blocks, overwritten in place, need
+ * not go first, but those written since the last flush still need one before
+ * the block. NULL says BCACHE_NAMES_NEW to every owner.
  *
  * Such a block reaches the device, by any path, only after every dirty
- * block it may name: one of the device that is not of the class, not an
+ * block it may name as new: one of the device that is not of the class, not an
  * `after`, shared or of an owner it names, and dirty since before the
  * block's last mark. A write of the device that fails so keeps every such
  * block marked since off the device, and the `after` blocks that wait for
@@ -376,6 +380,8 @@ int bcache_flush(block_device_t *dev);
  * caller clears them before `arg` goes, which waits for a walk that runs
  * them.
  */
+#define BCACHE_NAMES_NEW 1
+#define BCACHE_NAMES_OLD 2
 void bcache_sync_last(block_device_t *dev, int (*last)(void *arg, uint64_t blk),
                       int (*names)(void *arg, uint64_t blk, uint64_t owner), void *arg);
 

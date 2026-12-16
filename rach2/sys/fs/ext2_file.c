@@ -1309,8 +1309,10 @@ int ext2_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_
  * `n->writing` shows the blocks to other callers until they are written:
  * they wait for it (`node_writes_wait`) before they count on them, and find
  * a failure recorded when they wake. The list and the count change under
- * `em->share_lock`. The caller holds the big lock and has no batch
- * pending, since what the list names may be in its images. 0, or -errno.
+ * `em->share_lock`. The caller holds the big lock and has drained the batch;
+ * while another writer has filled it since, the list stays, since the blocks
+ * it stands for may be in the images, and a table block drained after them
+ * would find no list and not wait for them (`table_names`). 0, or -errno.
  */
 static int node_blocks_write(struct ext2_mount *em, struct ext2_node *n)
 {
@@ -1320,7 +1322,9 @@ static int node_blocks_write(struct ext2_mount *em, struct ext2_node *n)
     int i, rc = 0, last;
 
     k_memcpy(shared, n->shared, sizeof(shared));
-    n->nshared = 0;
+    if (!ext2_batch_pending(em)) {
+        n->nshared = 0;
+    }
     n->writing++;
     spin_unlock_irqrestore(&em->share_lock, flags);
     for (i = 0; rc == 0 && i < count; i++) {
