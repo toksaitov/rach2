@@ -2648,10 +2648,10 @@ static int table_names(void *arg, uint64_t blk, uint64_t owner)
     uint32_t flags;
     int names;
 
-    if (owner == 0 || owner > em->inodes) {
+    if (owner == 0) {
         return BCACHE_NAMES_NEW;
     }
-    if (ext2_inode_offset(em, (uint32_t)owner) >> BCACHE_BLOCK_SHIFT != blk) {
+    if (owner > em->inodes || ext2_inode_offset(em, (uint32_t)owner) >> BCACHE_BLOCK_SHIFT != blk) {
         return 0;
     }
     flags = spin_lock_irqsave(&em->share_lock);
@@ -2660,6 +2660,30 @@ static int table_names(void *arg, uint64_t blk, uint64_t owner)
         (m && table_listed(m)) || ((!m || m->lost_list) && (em->shared_lost || em->device_lost));
     spin_unlock_irqrestore(&em->share_lock, flags);
     return names ? BCACHE_NAMES_NEW : BCACHE_NAMES_OLD;
+}
+
+/**
+ * The inodes whose slots lie in the table block `blk` (`block_in_table`),
+ * from `*first` on, `*count` of them: the only owners `table_names` may say
+ * the block names, which bound the cache's look for what it waits for
+ * (`bcache_sync_owners`). 1, or 0 for a block outside every table. The
+ * cache asks only on a volume of 4 KiB blocks, where its block is the
+ * volume's, and the call reads only what the mount fixed.
+ */
+static int table_owners(void *arg, uint64_t blk, uint64_t *first, uint64_t *count)
+{
+    const struct ext2_mount *em = arg;
+    uint64_t per = BCACHE_BLOCK_BYTES / em->inode_size, at;
+    uint32_t g;
+
+    if (!block_in_table(arg, blk)) {
+        return 0;
+    }
+    g = ((uint32_t)blk - em->first_data) / em->bpg;
+    at = (blk - ext2_le32(em->gd + g * 32 + 8)) * per;
+    *first = (uint64_t)g * em->ipg + at + 1;
+    *count = at + per <= em->ipg ? per : em->ipg - at;
+    return 1;
 }
 
 /** The `unmount` of `vfs_ops`: the mount's nodes, batch, descriptors and
@@ -3976,6 +4000,7 @@ int ext2_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags, const
         mnt->show_options = ext2_options;
         if (em->block_size == BCACHE_BLOCK_BYTES) {
             bcache_sync_last(dev, block_in_table, table_names, em);
+            bcache_sync_owners(dev, table_owners);
         }
     }
     return rc;

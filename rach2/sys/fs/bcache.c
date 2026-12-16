@@ -60,6 +60,7 @@ struct dirty_list {
 };
 
 static int version_done(const struct bbuf *v);
+static int block_last(const struct bbuf *b);
 static void version_free(struct bbuf *v);
 
 /* The cache's spinlock, as the comment at the top of the file says. */
@@ -131,6 +132,11 @@ static struct bbuf *empties;      /* the buffers keyed to nothing */
 static uint32_t nempties;         /* how many */
 static struct dirty_list dirties; /* the dirty buffers but the firsts */
 static struct dirty_list firsts;  /* the dirty buffers of the first class */
+/* The index of what a block that names others may wait for (`kin_of`): the
+ * shared buffers, and the owned ones by the owner's number. */
+#define KIN_BUCKETS 4096
+static struct dirty_list kin_shared;
+static struct dirty_list kin_owned[KIN_BUCKETS];
 static uint32_t ndirty;           /* how many */
 static uint64_t marks;            /* counts the dirty marks, for `dirtied` and `touched` */
 static struct bbuf *kernel_held;  /* held with no process current */
@@ -481,6 +487,92 @@ static struct dirty_list *dirty_list_of(const struct bbuf *b)
     return b->order == BCACHE_ORDER_FIRST ? &firsts : &dirties;
 }
 
+/*
+ * The index of the classes. A block that names others, a table block or a
+ * pointer block, waits for the dirty blocks the rules of the classes put
+ * before it (`must_precede`), and of the list of the other classes only one
+ * of no place, no directory's entries and not of the class written last can
+ * be such a block: a shared one, or one of an owner the block may name. The
+ * index keeps those on a list of the shared and on a bucket of the owner's
+ * number, latest first, so that a look along a block's way reads the shared
+ * and the buckets of its owners (`kin_owners`) and not every dirty block:
+ * a tree of thousands of files has a table block for every few of them, and
+ * a walk of the whole list for each made a sync cost the square of the
+ * tree. A buffer's place changes with its class (`kin_update`). The lists
+ * and their links are `wb_lock`'s.
+ */
+
+/** The list of the index the dirty `b` belongs on, or NULL. */
+static struct dirty_list *kin_of(const struct bbuf *b)
+{
+    if (!b->dirty || b->order != 0 || b->entry || block_last(b)) {
+        return 0;
+    }
+    return b->owner == 0 ? &kin_shared : &kin_owned[b->owner % KIN_BUCKETS];
+}
+
+/** Put the dirty `b` on its list of the index (`kin_of`), if any, in its
+ * place by `dirtied`. */
+static void kin_link(struct bbuf *b)
+{
+    struct dirty_list *list = kin_of(b);
+    struct bbuf *prev = 0, *next;
+
+    b->kin = list;
+    if (!list) {
+        return;
+    }
+    for (next = list->head; next && next->dirtied > b->dirtied; next = next->kin_next) {
+        stat_visits++;
+        prev = next;
+    }
+    b->kin_prev = prev;
+    b->kin_next = next;
+    if (prev) {
+        prev->kin_next = b;
+    } else {
+        list->head = b;
+    }
+    if (next) {
+        next->kin_prev = b;
+    } else {
+        list->tail = b;
+    }
+}
+
+/** Take `b` off its list of the index, if any. */
+static void kin_unlink(struct bbuf *b)
+{
+    struct dirty_list *list = b->kin;
+
+    if (!list) {
+        return;
+    }
+    if (b->kin_prev) {
+        b->kin_prev->kin_next = b->kin_next;
+    } else {
+        list->head = b->kin_next;
+    }
+    if (b->kin_next) {
+        b->kin_next->kin_prev = b->kin_prev;
+    } else {
+        list->tail = b->kin_prev;
+    }
+    b->kin = 0;
+    b->kin_prev = 0;
+    b->kin_next = 0;
+}
+
+/** Move the dirty `b` to the list of the index its class now gives it,
+ * after a change of its owner, level, place or entries' mark. */
+static void kin_update(struct bbuf *b)
+{
+    if (kin_of(b) != b->kin) {
+        kin_unlink(b);
+        kin_link(b);
+    }
+}
+
 /** Put the dirty `b` on its list, once, in its place by `dirtied`: at the
  * head for a buffer that has just gone dirty. */
 static void dirty_link(struct bbuf *b)
@@ -505,9 +597,10 @@ static void dirty_link(struct bbuf *b)
     } else {
         list->tail = b;
     }
+    kin_link(b);
 }
 
-/** Take `b` off its dirty list. */
+/** Take `b` off its dirty list, and off the index. */
 static void dirty_unlink(struct bbuf *b)
 {
     struct dirty_list *list = dirty_list_of(b);
@@ -524,6 +617,7 @@ static void dirty_unlink(struct bbuf *b)
     }
     b->dirty_prev = 0;
     b->dirty_next = 0;
+    kin_unlink(b);
 }
 
 /** Mark `b` dirty, stamped with the next count of marks, and put it on its
@@ -1301,11 +1395,74 @@ static struct bbuf *earliest_before(const struct dirty_list *list, const struct 
     return 0;
 }
 
+/**
+ * The owners whose buckets of the index (`kin_of`) hold what the dirty block
+ * `b`, which names others, may wait for, from `*first` on; returns how many,
+ * at most KIN_BUCKETS, each bucket once. A pointer block waits for blocks of
+ * its own owner, or for shared ones alone when it is shared, and a block
+ * written last for those of the owners it may name (`last_names`), which
+ * the device bounds (`bcache_sync_owners`); without the bound, for every
+ * owner.
+ */
+static uint64_t kin_owners(const struct bbuf *b, int last, uint64_t *first)
+{
+    block_device_t *dev = b->dev;
+    uint64_t count;
+
+    if (!last) {
+        *first = b->owner;
+        return b->owner != 0;
+    }
+    if (!dev->sync_names) {
+        *first = 0;
+        return KIN_BUCKETS;
+    }
+    if (!dev->sync_owners || !dev->sync_owners(dev->sync_last_arg, b->blk, first, &count) ||
+        count > KIN_BUCKETS) {
+        *first = 0;
+        count = KIN_BUCKETS;
+    }
+    return count;
+}
+
+/** The earliest dirtied block of the list `kin` of the index that must
+ * reach the device before the dirty block `b` (`must_precede`) and went
+ * dirty before `best`, else `best`. */
+static struct bbuf *kin_earliest(const struct dirty_list *kin, const struct bbuf *b, int last,
+                                 struct bbuf *best)
+{
+    struct bbuf *d;
+
+    for (d = kin->tail; d && d->dirtied <= b->touched && (!best || d->dirtied < best->dirtied);
+         d = d->kin_prev) {
+        stat_visits++;
+        if (must_precede(d, b, last)) {
+            return d;
+        }
+    }
+    return best;
+}
+
+/** The earliest dirtied block of the other list than the firsts that must
+ * reach the device before the dirty block `b`, which names others, or NULL:
+ * the earliest of the index's shared list and of its owners' buckets
+ * (`kin_owners`). */
+static struct bbuf *kin_before(const struct bbuf *b, int last)
+{
+    struct bbuf *best = kin_earliest(&kin_shared, b, last, 0);
+    uint64_t first, i, count = kin_owners(b, last, &first);
+
+    for (i = 0; i < count; i++) {
+        best = kin_earliest(&kin_owned[(first + i) % KIN_BUCKETS], b, last, best);
+    }
+    return best;
+}
+
 /** A block that must reach the device before the dirty block `b`, or NULL:
  * what it waits for by orders (`order_before`), else the earliest dirtied
  * block of the classes' rules (`must_precede`). An `after` alone waits
- * only for the first class; a block that names others reads the other list
- * too. */
+ * only for the first class; a block that names others reads the index of
+ * the other list too (`kin_before`). */
 static struct bbuf *first_before(const struct bbuf *b)
 {
     struct bbuf *d, *e;
@@ -1320,7 +1477,7 @@ static struct bbuf *first_before(const struct bbuf *b)
     }
     last = block_last(b);
     d = earliest_before(&firsts, b, last);
-    e = names_blocks(b) ? earliest_before(&dirties, b, last) : 0;
+    e = names_blocks(b) ? kin_before(b, last) : 0;
     return !d || (e && e->dirtied < d->dirtied) ? e : d;
 }
 
@@ -1954,6 +2111,27 @@ static void way_meet(struct bbuf *p, uint64_t *out, int *n, int *sp)
     }
 }
 
+/** Meet on the way to `w`, a block that names others, every block of the
+ * index that must reach the device before it (`must_precede`, `kin_owners`,
+ * `way_meet`). */
+static void kin_meet(const struct bbuf *w, int last, uint64_t *out, int *n, int *sp)
+{
+    uint64_t first, k, count = kin_owners(w, last, &first);
+    struct bbuf *d;
+
+    for (k = 0; k <= count; k++) {
+        const struct dirty_list *kin =
+            k == count ? &kin_shared : &kin_owned[(first + k) % KIN_BUCKETS];
+
+        for (d = kin->tail; d && d->dirtied <= w->touched; d = d->kin_prev) {
+            stat_visits++;
+            if (must_precede(d, w, last)) {
+                way_meet(d, out, n, sp);
+            }
+        }
+    }
+}
+
 /**
  * Gather into `out` the blocks on the way to the dirty block `b`, at any
  * depth, that wait for nothing and may be written without a flush of the
@@ -1997,12 +2175,8 @@ static int way_level(struct bbuf *b, uint64_t *out)
                 way_meet(d, out, &n, &sp);
             }
         }
-        for (d = names_blocks(w) ? dirties.tail : 0; d && d->dirtied <= w->touched;
-             d = d->dirty_prev) {
-            stat_visits++;
-            if (must_precede(d, w, last)) {
-                way_meet(d, out, &n, &sp);
-            }
+        if (names_blocks(w)) {
+            kin_meet(w, last, out, &n, &sp);
         }
     }
     return n;
@@ -3269,6 +3443,7 @@ static int mark(struct bbuf *b, int tag, uint64_t owner, int level)
         b->owner = owner;
         b->level = level;
         b->entry = 0;
+        kin_update(b);
     }
     cache_unlock(flags);
     if (flusher_kick && (first || bcache_dirty_level() > 0)) {
@@ -3294,6 +3469,7 @@ void bcache_dirty_ordered(struct bbuf *b, int order)
     }
     if ((b->order == BCACHE_ORDER_FIRST) == (order == BCACHE_ORDER_FIRST)) {
         b->order = order;
+        kin_update(b);
     } else {
         dirty_unlink(b);
         b->order = order;
@@ -3324,6 +3500,7 @@ void bcache_dirty_entry(struct bbuf *b)
         return;
     }
     b->entry = 1;
+    kin_update(b);
     wb_give();
 }
 
@@ -4252,13 +4429,34 @@ int bcache_flush(block_device_t *dev)
 void bcache_sync_last(block_device_t *dev, int (*last)(void *arg, uint64_t blk),
                       int (*names)(void *arg, uint64_t blk, uint64_t owner), void *arg)
 {
+    struct bbuf *b;
     uint32_t flags;
 
     wb_take();
     flags = cache_lock();
     dev->sync_last = last;
     dev->sync_names = names;
+    dev->sync_owners = 0;
     dev->sync_last_arg = arg;
+    cache_unlock(flags);
+    for (b = dirties.head; b; b = b->dirty_next) {
+        stat_visits++;
+        if (b->dev == dev) {
+            kin_update(b);
+        }
+    }
+    wb_give();
+}
+
+/* Set under both locks, as `bcache_sync_last` sets the others. */
+void bcache_sync_owners(block_device_t *dev,
+                        int (*owners)(void *arg, uint64_t blk, uint64_t *first, uint64_t *count))
+{
+    uint32_t flags;
+
+    wb_take();
+    flags = cache_lock();
+    dev->sync_owners = owners;
     cache_unlock(flags);
     wb_give();
 }

@@ -55,6 +55,15 @@
  * dirty blocks in a full cache of 1024 reads the eight, at most twelve times
  * each, where a walk of the cache is 1024 reads.
  *
+ * The tree row stands for a sync of a tree of small files: 64 blocks written
+ * last, as inode tables, each naming the blocks of 15 owners, one block each,
+ * dirtied before them and filling the rest of the cache, synced one table
+ * block at a time. The look for what each waits for reads the shared dirty
+ * blocks and its own owners' (`bcache_sync_owners`), some 19 reads, and a
+ * table block's sync makes a few looks; a look that walked every dirty block
+ * read 35488 in all. The bound is eight looks of 19 reads a table block, and
+ * the count must be at least the 960 owners' blocks.
+ *
  * A buffer is a page of the kernel heap, whose region on i686 is 256 MiB
  * whatever the machine's memory, and on a machine of more than 2 GiB the
  * caches' memory share is larger than the heap. The cap row stands for a
@@ -115,6 +124,17 @@ extern unsigned long kheap_host_largest;
 #define FEW_DIRTY     8u
 #define FEW_MOST      (12u * FEW_DIRTY)
 #define FEW_LEAST     (2u * FEW_DIRTY)
+/* The tree row: TREE_TABLES blocks written last, 0 to 63, each naming the
+ * blocks of TREE_OWNERS owners, one block each, which fill the rest of the
+ * cache; each table block is synced alone. A look for what one waits for
+ * reads its owners' blocks, about TREE_LOOK reads a look, and a table
+ * block's sync makes a few looks; a walk of every dirty block for each look
+ * would read the cache's 1024 blocks several times for each table block. */
+#define TREE_TABLES   64u
+#define TREE_OWNERS   15u
+#define TREE_LOOK     (TREE_OWNERS + 4u)
+#define TREE_MOST     (TREE_TABLES * 8u * TREE_LOOK)
+#define TREE_LEAST    (TREE_TABLES * TREE_OWNERS)
 /* What the ATA disk takes in one request: a run of eight blocks. */
 #define RUN_SECTORS   64u
 /* The cap: half the kernel heap's pages. The cap row writes PAST_SHARE
@@ -133,7 +153,7 @@ process_t proc_a;
 struct percpu cpu_table[NR_CPUS] = {{.current = &proc_a}};
 static int fails;
 static uint32_t writes_made;
-static uint64_t hit_visits, miss_visits, sync_visits, batch_visits, few_visits;
+static uint64_t hit_visits, miss_visits, sync_visits, batch_visits, few_visits, tree_visits;
 
 /** Count a failed check and print `what`. */
 static void check(int ok, const char *what)
@@ -384,6 +404,65 @@ static void few_row(void)
     check(few_visits >= FEW_LEAST, "the counter counts the sync's two walks of the eight");
 }
 
+/** Whether `blk` is a table block of the tree row. */
+static int tree_last(void *arg, uint64_t blk)
+{
+    (void)arg;
+    return blk < TREE_TABLES;
+}
+
+/** Whether the table block `blk` names the blocks of `owner`: its own
+ *  TREE_OWNERS owners' and the shared ones. */
+static int tree_names(void *arg, uint64_t blk, uint64_t owner)
+{
+    (void)arg;
+    return owner == 0 || (owner - 1u) / TREE_OWNERS == blk;
+}
+
+/** The owners the table block `blk` names, from `*first` on. */
+static int tree_owners(void *arg, uint64_t blk, uint64_t *first, uint64_t *count)
+{
+    (void)arg;
+    *first = blk * TREE_OWNERS + 1u;
+    *count = TREE_OWNERS;
+    return 1;
+}
+
+/** Measure the syncs, one at a time, of TREE_TABLES table blocks dirtied
+ *  after the blocks of the owners they name, which fill the rest of the
+ *  cache: blocks 64 to 1023, one owner each, 1 to 960. */
+static void tree_row(void)
+{
+    uint64_t before, i;
+    int rc = 0;
+
+    check(bcache_invalidate(&disk) == 0, "the cache is emptied for the tree");
+    bcache_sync_last(&disk, tree_last, tree_names, 0);
+    bcache_sync_owners(&disk, tree_owners);
+    for (i = TREE_TABLES; i < CACHE_BUFFERS; i++) {
+        struct bbuf *b = bcache_get_blank(&disk, i);
+
+        if (!b) {
+            check(0, "a blank get of the tree is served");
+            return;
+        }
+        bcache_dirty_owned(b, i - TREE_TABLES + 1u);
+        bcache_release(b);
+    }
+    key_blocks(0, TREE_TABLES, 1);
+    before = bcache_stat_visits();
+    for (i = 0; i < TREE_TABLES; i++) {
+        rc = rc != 0 ? rc : bcache_sync_block(&disk, i);
+    }
+    tree_visits = bcache_stat_visits() - before;
+    check(rc == 0 && bcache_dirty_count() == 0,
+          "each table block's sync writes its owners' blocks and it, and so every block");
+    check(tree_visits <= TREE_MOST,
+          "a table block's sync reads its own owners' blocks, not every dirty block");
+    check(tree_visits >= TREE_LEAST, "the counter counts the owners' blocks the looks read");
+    bcache_sync_last(&disk, 0, 0, 0);
+}
+
 /** Write every block of the device through the cache, on a machine whose
  *  memory share is three times the cap, and require the cache to stop at
  *  the cap. */
@@ -436,13 +515,14 @@ int main(void)
     sync_row();
     batch_row();
     few_row();
+    tree_row();
     cap_row();
     region_row();
     printf("bcache_cost_hosttest: visits: a hit %llu, 1024 misses %llu, a sync of 1024 blocks "
-           "%llu, batched %llu, a sync of 8 of 1024 %llu\n",
+           "%llu, batched %llu, a sync of 8 of 1024 %llu, 64 table blocks synced alone %llu\n",
            (unsigned long long)hit_visits, (unsigned long long)miss_visits,
            (unsigned long long)sync_visits, (unsigned long long)batch_visits,
-           (unsigned long long)few_visits);
+           (unsigned long long)few_visits, (unsigned long long)tree_visits);
     if (fails == 0) {
         printf("bcache_cost_hosttest: result: pass: a get, a victim and a sync read what they "
                "need, and the cache stops at half the heap\n");
