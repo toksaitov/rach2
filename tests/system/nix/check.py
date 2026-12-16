@@ -647,20 +647,27 @@ def case_cc(m):
 
 
 def case_space(m):
-    """An installation that would not leave the volume its reserve is refused
-    before anything is downloaded, with the volume, what is needed and what
-    is free; one that fits goes in."""
+    """An installation or an update that would not leave the volume its
+    reserve is refused before anything is downloaded, with the volume, what
+    is needed and what is free; one that fits goes in."""
     m.start()
     m.login()
+    catalogue = "nix registry add catalogue path:$(readlink -f /etc/rach2-test/catalogue-%d)"
+    m.as_user("test", catalogue % 1 + " && rach2-profile add catalogue#greet")
+    want(m.as_user("test", "greet"), "^greet 1$", "the first catalogue")
+    m.as_user("test", catalogue % 2)
     asked = len(m.cache.asked)
-    for what in ("nixpkgs#figlet", m.path("tree")):
-        said, status = m.user("test", "rach2-profile -r 1000000 add " + what)
+    for what in ("add nixpkgs#figlet", "add " + m.path("tree"), "upgrade greet"):
+        said, status = m.user("test", "rach2-profile -r 1000000 " + what)
         if status != 1:
             raise Failed("%s: status %d: %s" % (what, status, said[-1500:]))
         want(said, r"space: /\S*: needs [0-9]+ MiB and a reserve of 1000000, [0-9]+ MiB free"
              r"; [0-9]+ files, [0-9]+ free: refused", what)
     if [a for a in m.cache.asked[asked:] if "/nar/" in a]:
         raise Failed("a refused install downloaded %s" % m.cache.asked[asked:])
+    want(m.as_user("test", "greet"), "^greet 1$", "greet after the refused update")
+    m.as_user("test", "rach2-profile upgrade --all")
+    want(m.as_user("test", "greet"), "^greet 2$", "the update")
     want(m.as_user("test", "rach2-profile check nixpkgs#figlet"),
          r"(?m)MiB free; [0-9]+ files, [0-9]+ free$", "the check")
     m.as_user("test", "rach2-profile add nixpkgs#figlet")
