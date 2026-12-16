@@ -6,12 +6,15 @@
 # It follows the references of PATHs through the caches' records to the store
 # paths that are not installed yet, and adds up what they take unpacked, from
 # the listing the cache has of each archive: every file in whole blocks, the
-# blocks that map a large file, directories, inodes, and the paths' rows in
-# Nix's database. Nix unpacks an archive as it arrives and keeps no packed
-# copy, so the only other temporary space is that of a path which Nix begins
-# again, for which the largest one is counted twice. Nothing is taken off for
-# the system or the generation the new one replaces, since both stay until
-# they are collected.
+# blocks that map a large file, directories, long symbolic links, inodes, and
+# the paths' rows in Nix's database. Nix unpacks an archive as it arrives and
+# keeps no packed copy, so the only other temporary space is that of a path
+# which Nix begins again, for which the largest one is counted twice. Nothing
+# is taken off for the system or the generation the new one replaces, since
+# both stay until they are collected.
+#
+# NixOS's cache keeps many listings compressed, and zstd reads them. A path
+# whose listing is missing or cannot be read is estimated from its size.
 #
 # With a COMMAND, it holds a lock while the command runs, so that two
 # installations cannot both count the same free space.
@@ -98,21 +101,65 @@ absent() {
     fi
 }
 
-# get SUFFIX DIR < NAMES: fetch the file HASH.SUFFIX of each name to DIR from
-# the first cache that has it.
+# get SUFFIX DIR [END] < NAMES: fetch the file HASH.SUFFIX of each name from the
+# first cache that has it, to DIR/HASH, with END after that. A file that a
+# cache does not have is no fault here; the caller looks at what came.
+#
+# curl ends at the first transfer that fails, since it would go on giving
+# requests to a connection that is dead, and what is left is asked for again
+# on a new one. Its own --retry is no help: with --parallel, curl 8.18 waits
+# for ever after it. A cache is given up after four tries in a row that bring
+# no answer, and is not asked again if it never gave one.
 get() {
     cut -c1-32 > "$work/want"
     for url in $urls; do
-        while read -r hash; do
-            [ -s "$2/$hash" ] || printf 'url = "%s/%s.%s"\noutput = "%s/%s"\n' \
-                "$url" "$hash" "$1" "$2" "$hash"
-        done < "$work/want" > "$work/curl"
-        [ -s "$work/curl" ] || break
-        # A cache without the file answers 404, which is no fault here; the
-        # caller looks at what came.
-        curl -s -f --compressed --parallel --parallel-max 32 --connect-timeout 10 \
-            --retry 4 ${netrc:+--netrc-file "$netrc"} --config "$work/curl" 2> /dev/null
+        cp "$work/want" "$work/left"
+        answered='' try=0
+        while [ -s "$work/left" ] && [ "$try" -lt 4 ]; do
+            [ "$try" -eq 0 ] || sleep "$try"
+            while read -r hash; do
+                printf 'url = "%s/%s.%s"\noutput = "%s/%s"\n' \
+                    "$url" "$hash" "$1" "$2" "$hash${3-}"
+            done < "$work/left" > "$work/curl"
+            curl -s --compressed --parallel --parallel-max 32 --fail-early \
+                --connect-timeout 10 --speed-limit 1 --speed-time 20 \
+                -w '%{exitcode} %{http_code} %{url_effective}\n' \
+                ${netrc:+--netrc-file "$netrc"} --config "$work/curl" \
+                > "$work/answers" 2> /dev/null
+            # 408, 429 and a fault of the server's ask the client to come again.
+            awk -v came="$work/came" -v none="$work/none" '
+                BEGIN { printf "" > came; printf "" > none }
+                $1 == 0 && $2 != 408 && $2 != 429 && $2 < 500 {
+                    sub(/.*\//, "", $3); sub(/[.].*/, "", $3)
+                    print $3 > ($2 == 200 ? came : none)
+                }' "$work/answers"
+            try=$((try + 1))
+            if [ -s "$work/came" ] || [ -s "$work/none" ]; then
+                answered=1 try=0
+            fi
+            without "$work/came" "$work/want"
+            without "$work/came" "$work/left"
+            without "$work/none" "$work/left"
+        done
+        if [ -s "$work/left" ] && [ -z "$answered" ]; then
+            echo "space: no answer from $url" >&2
+            kept=''
+            for other in $urls; do
+                [ "$other" = "$url" ] || kept="$kept $other"
+            done
+            urls=$kept
+        fi
     done
+    # What a failed transfer or an answer of another kind left is no file.
+    while read -r hash; do
+        rm -f "$2/$hash${3-}"
+    done < "$work/want"
+}
+
+# without NAMES FILE: take the lines of NAMES out of FILE.
+without() {
+    grep -v -x -F -f "$1" "$2" > "$work/rest"
+    mv "$work/rest" "$2"
 }
 
 : > "$work/all"
@@ -131,32 +178,70 @@ while [ -s "$work/next" ]; do
     mv "$work/refs" "$work/next"
 done
 
-get ls "$work/list" < "$work/all"
-
-# A line for each path: its blocks' KiB, its inodes, and the KiB to download.
-# Without a listing, a path's archive is taken to hold files of 8 KiB that
-# each waste half a block.
-while read -r name; do
-    hash=$(echo "$name" | cut -c1-32)
-    packed=$(sed -n 's/^FileSize: //p' "$work/info/$hash")
-    size=$(sed -n 's/^NarSize: //p' "$work/info/$hash")
-    if [ -s "$work/list/$hash" ]; then
-        tr '{' ',' < "$work/list/$hash" | tr ',' '\n' | sed -n '/^"size":[0-9]/p; /^"type":/p' |
-            awk -v packed="${packed:-0}" '
-                /^"type":"(directory|regular|symlink)"/ { files++ }
-                /^"type":"directory"/ { blocks++ }
-                /^"size":/ {
-                    sub(/^"size":/, ""); n = int(($0 + 4095) / 4096)
-                    blocks += n + (n > 12 ? int((n + 1023) / 1024) : 0)
-                }
-                END { printf "%.0f %.0f %.0f\n", blocks * 4, files, packed / 1024 }'
+# A listing that is compressed with Zstandard comes without a word of it in the
+# cache's answer, so curl leaves it as it is. Each listing is saved as HASH.zst,
+# and zstd writes HASH beside those that begin with its magic number.
+get ls "$work/list" .zst < "$work/all"
+magic=$(printf '(\265/\375')
+(cd "$work/list" && LC_ALL=C find . -type f -name '*.zst' \
+    -exec grep -l "^$magic" /dev/null {} +) > "$work/packed"
+if [ -s "$work/packed" ]; then
+    if command -v zstd > /dev/null 2>&1; then
+        (cd "$work/list" && xargs zstd -d -q -k) < "$work/packed" 2> /dev/null
     else
-        echo "space: no listing of $name; its files are estimated" >&2
-        awk -v size="$size" -v packed="${packed:-0}" 'BEGIN {
-            files = int(size / 8192) + 1
-            printf "%.0f %.0f %.0f\n", size / 1024 + files * 2, files, packed / 1024 }'
+        echo 'space: no zstd to read the compressed listings with' >&2
     fi
-done < "$work/all" > "$work/sizes"
+fi
+
+# A line for each path: its KiB in blocks, its inodes, and the KiB to download.
+# A path takes no less than its archive's size, whatever its listing says.
+# Without a listing that can be read to its end, its archive is taken to hold
+# files of 8 KiB that each waste half a block.
+LC_ALL=C awk -v info="$work/info/" -v list="$work/list/" '
+    # listed FILE: add up the listing in FILE, and return whether it is whole.
+    function listed(file, n, last) {
+        blocks = files = 0
+        RS = ","
+        while ((getline < file) > 0) {
+            if (last == "" && !/^[ \t\n]*[{]/) break
+            last = $0
+            if (/(^|[{])"type":"(directory|regular|symlink)"/) files++
+            if (/(^|[{])"type":"directory"/) blocks++
+            if (/(^|[{])"size":[0-9]/) {
+                sub(/^.*"size":/, ""); n = int(($0 + 4095) / 4096)
+                blocks += n + (n > 12 ? int((n + 1023) / 1024) : 0)
+            }
+            # An inode holds a link of up to 59 bytes itself.
+            if (/(^|[{])"target":"/) {
+                sub(/^.*"target":"/, ""); sub(/"[}]*$/, "")
+                if (length($0) > 59) blocks++
+            }
+        }
+        close(file)
+        RS = "\n"
+        return files > 0 && last ~ /[}][ \t\n]*$/
+    }
+    {
+        name = $0; hash = substr(name, 1, 32); size = packed = 0
+        while ((getline < (info hash)) > 0) {
+            if ($1 == "NarSize:") size = $2
+            if ($1 == "FileSize:") packed = $2
+        }
+        close(info hash)
+        if (listed(list hash) || listed(list hash ".zst")) {
+            kib = blocks * 4
+        } else {
+            if (!lacking++) first = name
+            files = int(size / 8192) + 1
+            kib = size / 1024 + files * 2
+        }
+        if (kib < size / 1024) kib = size / 1024
+        printf "%.0f %.0f %.0f\n", kib, files, packed / 1024
+    }
+    END {
+        if (lacking) printf "space: no listing of %d paths, the first %s; their files are estimated\n", \
+            lacking, first | "cat >&2"
+    }' "$work/all" > "$work/sizes" || fail 'cannot add up the listings'
 
 # 16 KiB for each path's rows in the database and its log.
 awk '{ kib += $1 + 16; files += $2; packed += $3; if ($1 > most) most = $1 }
