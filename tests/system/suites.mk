@@ -1971,7 +1971,8 @@ $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
 # `tests/run ext2cut`: ext2's order of writes through power cuts that lose
 # what the disk had not flushed: a load of many directories with a small file
 # each, made and removed, some synced, and the same with temporary files made
-# and removed in turn beside it, on a volume whose writes and flushes QEMU
+# and removed in turn beside it, then both with hundreds of new names still in
+# the cache when the removals begin, on a volume whose writes and flushes QEMU
 # logs, cut before and after its flushes with the writes after the last flush
 # kept in part, and each cut judged by e2fsck -fn and the bytes of the synced
 # files; and the next mount and a fill of a volume one such cut left, which the

@@ -4,9 +4,9 @@
 A run directory, which check.py makes, holds base.img, the volume as it was
 before the run; disk.img, the volume after it; log, every write and flush the
 guest sent the disk, in the format of Linux's dm-log-writes as QEMU's
-blklogwrites driver writes it; and notes, the lines in which the guest said a
-file was synced or about to be removed, each with the size the log had when
-the host read the line.
+blklogwrites driver writes it; load, the load's arguments; and notes, the
+lines in which the guest said a file was synced or about to be removed, each
+with the size the log had when the host read the line.
 
 A cut at entry C of the log keeps every write before the last flush F before
 C, and of the writes between F and C each with a chance drawn for the cut, as
@@ -54,6 +54,7 @@ WRITE_LOG_MAGIC = 0x6A736677736872
 # The bytes of a file the load writes, as load.c's `pattern` makes them.
 FILE_BYTES = 2500
 MIX_BYTES = b"mix\n"
+# The directories to a directory, when the load's arguments name no other.
 GROUP = 250
 # The most bytes of a file of load.c's fill, whose name and line are fill.N.
 FILL_BYTES = 1024 * 1024
@@ -373,6 +374,9 @@ class Run:
         self.work = work
         self.seed = seed
         self.entries, self.log = parse(os.path.join(work, "log"))
+        with open(os.path.join(work, "load")) as f:
+            m = re.search(r"\bcut\.group=(\d+)", f.read())
+        self.group = int(m.group(1)) if m else GROUP
         self.notes = []
         with open(os.path.join(work, "notes")) as f:
             for line in f:
@@ -391,7 +395,7 @@ class Run:
         for what, kind, r, i, size in self.notes:
             if what != "synced":
                 continue
-            path = "/t%d/%d/%d/f" % (r, i // GROUP, i) if kind == "t" else "/keep/%d.%d" % (r, i)
+            path = "/t%d/%d/%d/f" % (r, i // self.group, i) if kind == "t" else "/keep/%d.%d" % (r, i)
             need = prefix(self.entries, size)
             until = removed.get((kind, r, i), len(self.entries))
             out.append((path, need, until))
@@ -484,7 +488,7 @@ def judge_image(path, img, synced, cut):
     if p.returncode not in (0, 4):
         faults.append("e2fsck -fn exits %d" % p.returncode)
     try:
-        reader = Reader(img, Volume(img))
+        reader = Reader(img, Volume(img), RUN.group)
         found = reader.walk()
         faults += reader.faults
     except (ValueError, struct.error, IndexError) as why:

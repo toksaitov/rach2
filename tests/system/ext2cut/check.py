@@ -7,7 +7,10 @@ volume of the installed root's features as its only disk, behind QEMU's
 blklogwrites driver, which logs each write and each flush the guest sends the
 disk. The load makes and removes many directories with a small file each,
 syncs some and says so on the console, and in the case `mix` runs a loop of
-temporary files beside them. Each time the guest names a synced file, and
+temporary files beside them. In the cases `names` and `names-mix` hundreds of
+new names still wait in the cache when the removals begin, from the last name
+back, and a short queue keeps the disk's requests small, so that a removal's
+write has a long way of blocks before it. Each time the guest names a synced file, and
 before it removes one, which waits for the host's answer, this script notes
 how far the log had come, so that replay.py knows when each file must be on
 the disk. The guest unmounts the volume and powers off; e2fsck -fn must then
@@ -72,11 +75,14 @@ PROFILE = ("sparse_super,large_file,filetype,^dir_index,resize_inode,^ext_attr,^
            "^extent,^64bit,^flex_bg,^metadata_csum,^huge_file,^dir_nlink,extra_isize")
 UUID = "6315e2c0-7000-4000-8000-000000006315"
 
-# Each case: the kernel's arguments for the load, the guest's memory in MiB
-# and its processors.
+# Each case: the kernel's arguments for the load, the guest's memory in MiB,
+# its processors and the entries of the disk's queue, or 0 for QEMU's own.
 CASES = {
-    "tree": ("cut.n=1000 cut.rounds=2 cut.every=50", 256, 2),
-    "mix": ("cut.n=600 cut.rounds=2 cut.every=40 cut.mix", 256, 2),
+    "tree": ("cut.n=1000 cut.rounds=2 cut.every=50", 256, 2, 0),
+    "mix": ("cut.n=600 cut.rounds=2 cut.every=40 cut.mix", 256, 2, 0),
+    "names": ("cut.n=1000 cut.rounds=2 cut.every=1002 cut.group=500 cut.back", 1024, 2, 4),
+    "names-mix": ("cut.n=1000 cut.rounds=2 cut.every=1002 cut.group=500 cut.back cut.mix",
+                  1024, 2, 4),
 }
 
 # Each case of a volume a cut left: its image beside this script, compressed
@@ -106,12 +112,16 @@ def make_volume(path):
                    env=env, check=True, stdin=subprocess.DEVNULL)
 
 
-def boot(work, kernel, words, memory, cpus, patient, logged=True):
-    """Boot the load on the volume of `work` and keep its notes, each line
-    of the guest's that names a file with the size the log had when it was
-    read, and its writes in the log unless `logged` is false. Return the
-    guest's lines. Raise Failed when the load does not end with the volume
-    unmounted."""
+def boot(work, kernel, case, patient, logged=True):
+    """Boot the load of `case`, its words and machine as in CASES, on the
+    volume of `work`, and keep its arguments in `load` for replay.py and its
+    notes, each line of the guest's that names a file with the size the log
+    had when it was read, and its writes in the log unless `logged` is
+    false. Return the guest's lines. Raise Failed when the load does not end
+    with the volume unmounted."""
+    words, memory, cpus, queue = case
+    with open(os.path.join(work, "load"), "w") as load:
+        load.write(words + "\n")
     disk = os.path.join(work, "disk.img")
     log = os.path.join(work, "log")
     if logged:
@@ -126,7 +136,7 @@ def boot(work, kernel, words, memory, cpus, patient, logged=True):
             "-smp", str(cpus), "-nodefaults", "-display", "none", "-no-reboot",
             "-serial", "stdio", "-monitor", "none", "-kernel", kernel, "-initrd", ROOT,
             "-append", "console=ttyS0 panic=-1 " + words] + drive + \
-        ["-device", "virtio-blk-pci,drive=cut"]
+        ["-device", "virtio-blk-pci,drive=cut" + (",queue-size=%d" % queue if queue else "")]
     console = open(os.path.join(work, "console"), "ab")
     notes = open(os.path.join(work, "notes"), "a")
     qemu = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -173,11 +183,10 @@ def boot(work, kernel, words, memory, cpus, patient, logged=True):
 
 def run_case(name, work, kernel, seed, patient):
     """Run case `name` in the directory `work`; raise Failed on a fault."""
-    words, memory, cpus = CASES[name]
     base = os.path.join(work, "base.img")
     make_volume(base)
     shutil.copyfile(base, os.path.join(work, "disk.img"))
-    boot(work, kernel, words, memory, cpus, patient)
+    boot(work, kernel, CASES[name], patient)
     p = subprocess.run(["e2fsck", "-fn", os.path.join(work, "disk.img")],
                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                        stderr=subprocess.STDOUT, check=False,
@@ -241,7 +250,7 @@ def run_image_case(name, work, kernel, patient):
     for words in ("cut.check", "cut.check cut.fill"):
         console = os.path.join(work, "console")
         start = os.path.getsize(console) if os.path.exists(console) else 0
-        said = boot(work, kernel, words, 256, 2, patient, logged=False)
+        said = boot(work, kernel, (words, 256, 2, 0), patient, logged=False)
         with open(console, "rb") as f:
             f.seek(start)
             for line in f.read().decode("latin-1").splitlines():

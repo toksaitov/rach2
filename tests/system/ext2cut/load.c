@@ -22,7 +22,7 @@
 
 #define VOLUME     "/v"
 #define FILE_BYTES 2500
-#define GROUP      250
+#define GROUP      250 /* the directories to a directory, without `cut.group=` */
 #define FILL_BYTES (1024 * 1024)
 
 static char cmdline[4096];
@@ -122,24 +122,25 @@ static void temporary(void)
 }
 
 /**
- * Round `r` of the tree: `n` directories, GROUP to a directory above them,
+ * Round `r` of the tree: `n` directories, `per` to a directory above them,
  * each with a file; every `every`th file synced with the directories above
  * it, and a kept file beside each synced with itself alone; then each
- * removed. The console names each synced file after its sync, and each
- * synced tree file before its removal, which waits for the host's answer.
+ * removed, from the last back when `back` is set. The console names each
+ * synced file after its sync, and each synced tree file before its removal,
+ * which waits for the host's answer.
  */
-static void tree(long r, long n, long every)
+static void tree(long r, long n, long every, long per, int back)
 {
     char top[64], group[96], dir[128], path[160];
-    long i;
+    long i, k;
 
     snprintf(top, sizeof(top), VOLUME "/t%ld", r);
     require(mkdir(top, 0755) == 0, top);
     for (i = 0; i < n; i++) {
         int synced = i % every == every - 1;
 
-        snprintf(group, sizeof(group), "%s/%ld", top, i / GROUP);
-        if (i % GROUP == 0)
+        snprintf(group, sizeof(group), "%s/%ld", top, i / per);
+        if (i % per == 0)
             require(mkdir(group, 0755) == 0, group);
         snprintf(dir, sizeof(dir), "%s/%ld", group, i);
         require(mkdir(dir, 0755) == 0, dir);
@@ -159,8 +160,9 @@ static void tree(long r, long n, long every)
         }
     }
     dprintf(1, "ext2cut: made %ld\n", r);
-    for (i = 0; i < n; i++) {
-        snprintf(group, sizeof(group), "%s/%ld", top, i / GROUP);
+    for (k = 0; k < n; k++) {
+        i = back ? n - 1 - k : k;
+        snprintf(group, sizeof(group), "%s/%ld", top, i / per);
         snprintf(dir, sizeof(dir), "%s/%ld", group, i);
         snprintf(path, sizeof(path), "%s/f", dir);
         if (i % every == every - 1) {
@@ -169,7 +171,7 @@ static void tree(long r, long n, long every)
         }
         require(unlink(path) == 0, path);
         require(rmdir(dir) == 0, dir);
-        if (i % GROUP == GROUP - 1 || i == n - 1)
+        if (back ? i % per == 0 : i % per == per - 1 || i == n - 1)
             require(rmdir(group) == 0, group);
     }
     require(rmdir(top) == 0, top);
@@ -269,15 +271,16 @@ static void check_mount(void)
 /**
  * Mount the volume, the whole of the first disk, run the load that the
  * kernel's arguments name, `cut.n=` directories a round for `cut.rounds=`
- * rounds, with `cut.every=` between synced files and the temporary files
- * beside them when `cut.mix` is given, then unmount the volume and power off;
- * or, with `cut.check`, mount the volume as it is and no more
- * (`check_mount`). The console does not echo the host's answers, which would
- * split its lines.
+ * rounds, with `cut.every=` between synced files, `cut.group=` directories
+ * to the directory above, removed from the last back when `cut.back` is
+ * given, and the temporary files beside them when `cut.mix` is, then
+ * unmount the volume and power off; or, with `cut.check`, mount the volume
+ * as it is and no more (`check_mount`). The console does not echo the
+ * host's answers, which would split its lines.
  */
 int main(void)
 {
-    long n, rounds, every, r;
+    long n, rounds, every, per, r;
     pid_t mix = -1;
     struct termios tty;
     int fd;
@@ -293,7 +296,8 @@ int main(void)
     n = opt("cut.n=", 1000);
     rounds = opt("cut.rounds=", 2);
     every = opt("cut.every=", 50);
-    require(n > 0 && rounds > 0 && every > 1, "the load's arguments");
+    per = opt("cut.group=", GROUP);
+    require(n > 0 && rounds > 0 && every > 1 && per > 0, "the load's arguments");
     if (tcgetattr(0, &tty) == 0) {
         tty.c_lflag &= ~(tcflag_t)ECHO;
         tcsetattr(0, TCSANOW, &tty);
@@ -310,7 +314,7 @@ int main(void)
             temporary();
     }
     for (r = 0; r < rounds; r++)
-        tree(r, n, every);
+        tree(r, n, every, per, strstr(cmdline, "cut.back") != NULL);
     if (mix > 0)
         require(kill(mix, SIGKILL) == 0 && waitpid(mix, NULL, 0) == mix, "end the loop");
     sync();
