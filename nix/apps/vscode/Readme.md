@@ -12,6 +12,8 @@ For Russian menus, run `code --install-extension /etc/rach2/vscode-language-pack
 
 On the Linux reference Code built the edited Git project with GNU make in the integrated terminal and printed 48. Source Control showed the changed line, and the edit survived reopening the folder. The Russian menus and file chooser drew, and the editor kept a saved font size across restart. Firefox's local `vscode:` link opened the requested file after Code's confirmation. The update check offered a download and the installed launcher still reported 1.150.0.
 
+On Rach2, on the installed system's desktop in QEMU, the script passed. Code opened from Development in about 20 seconds on its welcome page, which offers a sign-in and goes on without one. The edit, the build in the terminal, the Source Control diff and the reopened folder were as on Linux, as were the font size and the Russian menus after a restart and Firefox's `vscode:` link. The update check offered an update and opened Microsoft's download page in Firefox. Signing in to GitHub or Copilot waits for the owner.
+
 ## Tests
 
 Run `sh nix/apps/vscode/prove.sh` in a disposable desktop session with Git, a C compiler and GNU make. The menu, folder chooser, editor, integrated terminal and source control work on one small Git tree. Use the script's folder, confirm the edit after opening it again, and check the app's Russian menu and a setting after a restart. Use the browser's local `vscode:` link dispatch without signing in.

@@ -51,6 +51,8 @@ On 16 December 2026 the 312 paths of `roots` needed 1,199, and NixOS's cache had
 
 `space.sh` asked for 569 MiB and 15,602 files for git. The installation took 427 MiB and those files; the rest of the figure is mostly Python, the largest path, counted a second time. For TeX Live whole, 5,170 paths whose archives unpack to 5,990 MiB, it asked for 7,354 MiB and 269,304 files, in a minute on the testing host from NixOS's cache alone.
 
+On Rach2 in QEMU, `space.sh` added the five programs of [everyday.nix](../../tests/system/installed-desktop/everyday.nix) to an installed desktop that had none of them. It counted 96 paths and 40,128 files in 8 seconds and asked for 4,026 MiB, and the installation took about 3,100. With 3,828 MiB free, and again with a reserve of 6,000 MiB, it refused, and nothing was downloaded.
+
 ## Interfaces
 
 * `roots.nix` names the packages, at the nixpkgs that [lock](../lock) pins. `sh tools/nix/roots.sh` has the testing host evaluate it and writes `roots`, a line `NAME PATH` for each store path.
