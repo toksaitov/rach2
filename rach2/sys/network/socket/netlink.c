@@ -2625,9 +2625,11 @@ static int32_t link_set_apply(const uint8_t *req, struct netdev *nd, const struc
  * IFF_UP in the change mask, a bridge to join, or none for 0, by IFLA_MASTER
  * (`netdev_set_master`), a link mode by IFLA_LINKMODE and an operstate by
  * IFLA_OPERSTATE (`link_policy_asked`), in Linux's order. The request is
- * checked whole before anything changes, but for the move, the name and the
- * bridge, whose refusal changes nothing either. Returns 0, -ENODEV for no
- * such interface, -EINVAL for an
+ * checked whole before anything changes, the new name and the bridge in the
+ * namespace the move puts the interface in (`netdev_move_ok`,
+ * `netdev_rename_ok`, `netdev_master_ok`), so that a refused name or bridge
+ * leaves the interface where it was, with its configuration. Returns 0,
+ * -ENODEV for no such interface, -EINVAL for an
  * MTU out of the interface's range or an IFLA_MTU not four bytes long,
  * -EOPNOTSUPP for the machine's `lo` taken down, since it is always up, and
  * an IFLA_MASTER that names no interface, and the errors of
@@ -2666,6 +2668,14 @@ static int32_t link_change(const uint8_t *req, uint32_t body)
     }
     rc = link_policy_asked(req, body, nd, &mode, &oper, &policy);
     if (rc) {
+        return rc;
+    }
+    if (!move) {
+        to = nd->ns;
+    }
+    if ((move && (rc = netdev_move_ok(nd, to)) != 0) ||
+        (a && (rc = netdev_rename_ok(nd, to, (const char *)a, len)) != 0) ||
+        (set.master_attr && (rc = netdev_master_ok(nd, set.master, to)) != 0)) {
         return rc;
     }
     if (move && (rc = netdev_move(nd, to)) != 0) {

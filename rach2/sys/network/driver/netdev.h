@@ -481,6 +481,12 @@ int netdev_link_args_up(const struct netdev_link_args *a);
  */
 int netdev_set_master(struct netdev *port, struct netdev *master);
 
+/** Whether `port`, once in the network namespace `to`, may join `master`,
+ * NULL to leave its bridge, as `netdev_set_master` judges it there: 0, or
+ * its error but the kind's, with nothing changed. */
+int netdev_master_ok(const struct netdev *port, const struct netdev *master,
+                     const struct netns *to);
+
 /** Tell the bridge of `port`, if it has one, that `port` changed
  * (`port_changed`). */
 void netdev_port_changed(struct netdev *port);
@@ -663,6 +669,10 @@ int net_ns_named(int by_fd, uint32_t id, const struct netns **to);
  */
 int netdev_move(struct netdev *nd, const struct netns *to);
 
+/** Whether `netdev_move` would move `nd` to `to`: 0, or the error it would
+ * return, with nothing changed. */
+int netdev_move_ok(const struct netdev *nd, const struct netns *to);
+
 /**
  * The network namespace `ns` ends: each interface in it is removed when its
  * kind of link has a `dellink` or it is a TUN or TAP (`tap_ns_gone`), as
@@ -831,8 +841,10 @@ uint32_t netdev_default_gateway(const struct netdev *nd);
  * Host-scope routes survive link down. Call under net_lock. */
 void netdev_route_flush(struct netdev *nd, int all);
 
-/** Remove routes whose specified source has ceased to be local. */
-void netdev_route_lost_source(uint32_t ip);
+/** Remove the added routes of the network namespace `ns` whose preferred
+ * source is `ip`, once no interface of `ns` has that address: another
+ * namespace may have it too, and keeps its routes. Call under net_lock. */
+void netdev_route_lost_source(const struct netns *ns, uint32_t ip);
 
 /** Remove the IPv4 and IPv6 routes of the network namespace `ns`, which has
  * ended, those of its `lo` among them. Call under net_lock. */
@@ -1185,6 +1197,13 @@ static __inline__ int netdev_name_ok(const char *name, uint32_t len)
  * the caller sees has. Process context, no net_lock.
  */
 int netdev_rename(struct netdev *nd, const char *name, uint32_t len);
+
+/** Whether `nd` may take the name of `len` bytes at `name` once it is in
+ * the network namespace `to`, as `netdev_rename` judges it there: 0, or its
+ * error, with nothing changed. An interface that `netdev_move` takes to
+ * another namespace goes down, so only one that stays is -EBUSY while up. */
+int netdev_rename_ok(const struct netdev *nd, const struct netns *to, const char *name,
+                     uint32_t len);
 
 /** Name `nd` `ethN` for the lowest N no listed interface has, as Linux's
  * dev_alloc_name gives "eth%d", for a card that comes after the probe. */
