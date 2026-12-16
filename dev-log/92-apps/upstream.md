@@ -364,3 +364,14 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: nothing. Rach2's stream sockets queue a small send whole and give a reader every queued write up to one with descriptors, as Linux's do (`rach2/sys/ipc/unix.c`, `send_conn` and `recv_stream`), so which of the two orders labwc sees depends only on when Code's requests reach it, and either is allowed.
 * Status: unreported.
 * Next: repeat the relay's steps with a current Chromium under labwc, find the code in Chromium's Wayland window that commits a frame of the old size with the new geometry, and report it to Chromium. A labwc that keeps the size it set for a maximized view, in place of the committed one at `src/xdg.c:359-360`, would hide the fault; it was not tried.
+
+## e2fsck does not find a loop of directories that no path from the root reaches
+
+* Project: e2fsprogs 1.47.4, `vendor/e2fsprogs/e2fsprogs-1.47.4.tar.gz`, SHA-256 `da274408bebbfd13a5a2fc3cfc66e3ffff17c48534673aa67f88d49b99123b96`.
+* Fails: two directories that name each other, with each one's `..` naming the other and no entry outside them, pass pass 3 as connected, so neither `-p` nor `-y` reconnects them and their files stay out of reach. `check_directory` marks each directory it climbs through as done and stops at the first one marked already (`e2fsck/pass3.c:309`), on the assumption that a marked directory was found connected; a loop's own start is marked by the same climb, so the climb stops there. It offers `PR_3_LOOPED_DIR` only on its second try (`:322` and `:346`), which starts once a climb passes 2048 levels, and a loop never gets that deep. `e2fsck -fn` reports only the link count that the loop's `..` makes wrong.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 6328), while proving that Rach2's ext2 check at the mount still stops on a directory named twice by damage rather than by a stopped rename.
+* Reproduction: `mke2fs -t ext2 -b 4096 IMG 16M`; with `debugfs -w IMG`: `mkdir a`, `mkdir a/d`, `mkdir a/d/x`; set the inode number of `..` in `a/d`'s first block, at byte 12, to `a/d/x`'s; then `ln a/d a/d/x/d` and `unlink a/d`. `e2fsck -fn IMG` prints `Inode N ref count is 2, should be 3` and nothing of the loop, and `e2fsck -fy IMG` changes that count alone.
+* Evidence: missing from the tree; the images and the outputs were scratch of the task.
+* Rach2: nothing in e2fsck. The kernel's check at the mount stops at such a loop, `a directory with two parents`, and mounts the volume read-only; `bootctl` arms recovery's `e2fsck -p` once within the hour, so the machine does not restart for ever, but the volume stays read-only until a person removes an entry of the loop by hand.
+* Status: unreported.
+* Next: check e2fsprogs' master for a change to `check_directory`, then report it with the reproduction above. A fix keeps a second bitmap of the directories on the current climb, as the loop pass does, from its first step.
