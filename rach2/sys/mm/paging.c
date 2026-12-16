@@ -1429,7 +1429,7 @@ void paging_huge_mapped(pte_t leaf, int delta)
     spin_unlock_irqrestore(&huge_maps_lock, flags);
 }
 
-/** Drop one reference of each of the HUGE_PAGES frames from `base`. */
+/* The frame allocator's lock, defined below with the allocator. */
 static struct spinlock frame_lock;
 
 /** Mark the frames of the huge page at `base`, whose references are the
@@ -1465,6 +1465,7 @@ static int table_charge(const pte_t *table)
     return 0;
 }
 
+/** Drop one reference of each of the HUGE_PAGES frames from `base`. */
 static void huge_unref(uintptr_t base)
 {
     uint32_t i;
