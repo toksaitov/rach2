@@ -315,6 +315,14 @@ in
         };
         security.rtkit.enable = true;
 
+        # XApp's portal, which nixpkgs' Xfce adds, ends with the session as the
+        # others do; its own unit does not say so.
+        systemd.user.services.xdg-desktop-portal-xapp = {
+          overrideStrategy = "asDropin";
+          partOf = [ "graphical-session.target" ];
+          after = [ "graphical-session.target" ];
+        };
+
         # The GNU root's choice: the gtk backend, and portal-wlr for the screen,
         # which asks with slurp which output to share.
         xdg.portal.config.xfce = {
@@ -403,9 +411,13 @@ in
           '';
           "xdg/rach2-xfce/xfce4/xfconf/xfce-perchannel-xml/xfce4-session.xml".text = ''
             <?xml version="1.0" encoding="UTF-8"?>
-            <!-- Lock Screen runs swaylock, through xflock4. -->
+            <!-- Lock Screen runs swaylock, through xflock4. A logout runs
+                 nothing of Xfce's own, whose default has the session's
+                 programs killed together, the compositor among them, before
+                 rach2-xfce has stopped the portals. -->
             <channel name="xfce4-session" version="1.0">
               <property name="general" type="empty">
+                <property name="WaylandLogoutCommand" type="string" value="true"/>
                 <property name="LockCommand" type="string" value="swaylock -f -c 121729"/>
               </property>
             </channel>
