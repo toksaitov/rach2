@@ -57,9 +57,9 @@ Card #6346 made this list at `a82fc0d78` on `milestone/92-apps` and brought it u
 * #6235: FUSE's POLL and IOCTL never reach the daemon.
 * #6379: FUSE's splice to and from `/dev/fuse` copies each message through the kernel's buffer, where Linux moves a reply's pages from the pipe. It works and costs only time (`rach2/sys/fs/fuse/device.c`).
 * #6205: no overlay over a virtiofs share, and a writable shared mapping on FUSE waits for writeback.
-* #6196, #6238: the proof of two accounts' guests on one store, `accounts.sh`, is no case of the suite: root runs it by hand on x86-64, and its accounts are bare user ids with no login. The collector's wait for the last guest is shown from one account.
+* #6196, #6238: the proof of two accounts' guests on one store, `accounts.sh`, is no case of the suite: root runs it by hand on x86-64, and its accounts are bare user ids with no login. The collector's wait for the last guest is shown from one account. The end review's finding 43 (#6376) asks for a case of collection and the last root's release with guests of two accounts: a second account's guest needs root or `newuidmap`, and no account of the testing host has either, so no case of the suite can start one. The final plan asks only that test guests share one store, which `store.sh` proves.
 * #6102: `snd_sml`, the end of the last small segment, starts at 0 where Linux starts it at the connection's first sequence number, so a small write may wait for one acknowledgement when the data in flight crosses number 0.
-* #6211: FUSE over io_uring, writeback and passthrough hold nothing by the owner's decision, and the card's comparison with Linux and libfuse inventory did not run.
+* #6211: FUSE over io_uring, writeback and passthrough hold nothing by the owner's decision, and the card's comparison with Linux and libfuse inventory did not run. The end review's finding 44 (#6376) asks for a target that runs the inventory's applicable cases; the final plan asks for no inventory, so the target waits with the comparison.
 * #6131: the proof of libfuse 2 and 3, fusermount3 and sshfs ran from a scratch root that is not in the tree.
 * #6292: an old AppImage that loads the system's `libfuse.so.2` does not mount, since nixpkgs dropped FUSE 2.
 * #6172: sound is OSS, so `/sys/class/sound` has no ALSA `controlC0`.
