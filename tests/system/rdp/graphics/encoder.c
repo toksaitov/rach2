@@ -129,9 +129,8 @@ static void decode(AVCodecContext *decoder, enum rdp_codec codec, const struct r
         assert(avcodec_send_packet(decoder, packet) == 0);
         assert(avcodec_receive_frame(decoder, f) == 0);
         assert(f->pict_type != AV_PICTURE_TYPE_B);
-        /* AVC420's one view has lc 0 and AVC444's one view does not. */
-        assert(f->width == (encoded->nstreams == 1 && !encoded->lc ? WIDTH : pad_w));
-        assert(f->height == (encoded->nstreams == 1 && !encoded->lc ? HEIGHT : PAD_H));
+        assert(f->width == pad_w);
+        assert(f->height == PAD_H);
         if (i == 0 && encoded->lc != 2) {
             assert(f->color_range == AVCOL_RANGE_MPEG);
             assert(f->colorspace == AVCOL_SPC_BT709);

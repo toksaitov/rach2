@@ -277,10 +277,10 @@ static BOOL on_logon(freerdp_peer *peer, const SEC_WINNT_AUTH_IDENTITY *identity
     return ok;
 }
 
-/** Clamp a size the client asked for to what the desktop takes. */
-static uint32_t clamp_size(uint32_t v, uint32_t lo, uint32_t hi)
+/** Clamp and round a client dimension to an even desktop size for AVC420. */
+static uint32_t desktop_size(uint32_t v)
 {
-    return v < lo ? lo : v > hi ? hi : v;
+    return v < 200 ? 200 : v > 8192 ? 8192 : v & ~1U;
 }
 
 /** Handle the session's pointer: its image, its place and whether it shows. */
@@ -448,8 +448,8 @@ static int attach(struct conn *c)
     int r;
 
     memset(&q, 0, sizeof(q));
-    q.width = clamp_size(freerdp_settings_get_uint32(s, FreeRDP_DesktopWidth), 200, 8192);
-    q.height = clamp_size(freerdp_settings_get_uint32(s, FreeRDP_DesktopHeight), 200, 8192);
+    q.width = desktop_size(freerdp_settings_get_uint32(s, FreeRDP_DesktopWidth));
+    q.height = desktop_size(freerdp_settings_get_uint32(s, FreeRDP_DesktopHeight));
     q.layout = freerdp_settings_get_uint32(s, FreeRDP_KeyboardLayout);
     if (shell && strcmp(shell, "screen") == 0)
         q.flags |= RDP_ATTACH_SCREEN;
