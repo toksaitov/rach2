@@ -132,7 +132,8 @@ static struct virtiofs_req *req_make(struct virtiofs *v, const struct fuse_in *m
             return NULL;
         }
     }
-    for (i = 0, left = out_len; i < out; i++) {
+    left = out_len;
+    for (i = 0; i < out; i++) {
         uint32_t len = left < VFS_PAGE ? left : VFS_PAGE;
 
         k_memcpy(r->page[i], from, len);
@@ -205,7 +206,8 @@ static void answer(struct virtiofs *v, struct virtiofs_req *r)
             fail_sent(v, r->unique, -ENOMEM);
             return;
         }
-        for (i = r->out_pages, at = 0; at < out->len; i++) {
+        i = r->out_pages;
+        for (at = 0; at < out->len; i++) {
             uint32_t n = out->len - at < VFS_PAGE ? out->len - at : VFS_PAGE;
 
             k_memcpy((char *)whole + at, r->page[i], n);
