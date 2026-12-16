@@ -20,6 +20,7 @@ struct fuse_fs {
     int allow_other;
     int default_permissions;
     int sync_fs; /* the transport asks for SYNCFS, as virtiofs does */
+    int destroy; /* DESTROY ends the mount, as Linux sends it for fuseblk */
     /* Set once the daemon has answered ENOSYS to the request, which Linux
      * then never sends again: an open or a directory's open needs no
      * handle, and its release is not sent; a flush or a sync succeeds; a
