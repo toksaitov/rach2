@@ -3172,7 +3172,10 @@ uint64_t ext2_inode_offset(const struct ext2_mount *em, uint32_t ino)
  * Set the superblock's `large_file` read-only-compatible flag, written
  * through. e2fsck expects it once a regular file reaches 2 GiB, and the
  * flag is set before the inode that needs it is stored, so a stop between
- * the two leaves a volume e2fsck finds no fault in. 0, or -errno.
+ * the two leaves a volume e2fsck finds no fault in. It is set in memory only
+ * once block 0 in the cache has it: the write may sleep, and whoever finds it
+ * in memory, without `em->super`, stores a large inode that waits for nothing
+ * more than what is dirty by then. 0, or -errno.
  */
 static int large_file_flag(struct ext2_mount *em)
 {
@@ -3180,8 +3183,11 @@ static int large_file_flag(struct ext2_mount *em)
     int rc;
 
     ext2_super_lock(em);
-    LE32_PUT(raw, ext2_feature_add(em, &em->ro_compat, EXT2_RO_LARGE_FILE));
+    LE32_PUT(raw, em->ro_compat | EXT2_RO_LARGE_FILE);
     rc = ext2_write_bytes(em, 1024 + 100, raw, 4, WRITE_THROUGH | WRITE_KIND(READ_SUPER));
+    if (rc == 0) {
+        (void)ext2_feature_add(em, &em->ro_compat, EXT2_RO_LARGE_FILE);
+    }
     ext2_super_unlock(em);
     return rc;
 }

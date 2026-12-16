@@ -576,8 +576,9 @@ static int writeback_prepare_data(struct ext2_mount *em, uint32_t owner, uint32_
  * Commit a planned piece, with no I/O and nothing that can fail: the
  * reserved blocks taken in their bitmap and descriptor images and in the
  * free count, the pointer path and the inode's pointers and `i_blocks` set,
- * the superblock's `large_file` flag set, the inode held by the batch, the
- * bytes copied into the data image, and the size and times raised. Reads
+ * the superblock's `large_file` flag set in its image, and in memory by the
+ * drain alone, the inode held by the batch, the bytes copied into the data
+ * image, and the size and times raised. Reads
  * see the piece at once, since `ext2_read_bytes` looks in the images first. The
  * bitmaps, descriptors and superblock it changes are listed among `n`'s
  * shared blocks (`ext2_node_share`), after the batch counts the inode, so
@@ -620,8 +621,7 @@ static void writeback_commit(struct ext2_mount *em, struct ext2_node *n, uint64_
     }
     if (plan->feature) {
         ext2_node_share(em, n, 0);
-        LE32_PUT(plan->feature->data + 1024 + 100,
-                 ext2_feature_add(em, &em->ro_compat, EXT2_RO_LARGE_FILE));
+        LE32_PUT(plan->feature->data + 1024 + 100, em->ro_compat | EXT2_RO_LARGE_FILE);
         plan->feature->dirty = 1;
     }
     n->block[plan->root_slot] = plan->root;
@@ -933,7 +933,10 @@ static void drain_inode_marks(struct ext2_mount *em, const struct ext2_image *im
  * is copied under its group's lock, once a free's cleared bits in the
  * cache's block are on the device (`ext2_bitmap_turn`), so that the set bits
  * of the image are not marked `after`, behind the pointer and table blocks
- * that name their blocks. No buffer is held
+ * that name their blocks. The `large_file` flag is set in memory after its
+ * stage, once block 0 in the cache has it, as `large_file_flag` sets it: a
+ * file the batch does not hold is stored with no wait for a flag that only an
+ * image has. No buffer is held
  * across a sync, which may reach a backing file. Changed inode fields are
  * kept in `inode_dirty`, a bit per node, across a failed drain; each mark is
  * published under `em->share_lock` only after its table image is dirty in
@@ -1026,6 +1029,9 @@ static int drain_stages(struct ext2_mount *em, struct ext2_node **held, int *hel
             }
             if (rc != 0) {
                 goto fail;
+            }
+            if (wb->stage == WB_FEATURE) {
+                (void)ext2_feature_add(em, &em->ro_compat, EXT2_RO_LARGE_FILE);
             }
         }
     }
