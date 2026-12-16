@@ -24,6 +24,7 @@ does that itself, and readies a machine with the NixOS system for its half of th
 | `dotnet/` | Rider | the same in C#, for .NET 10, with no package to download |
 | `container/` | Docker | a two-stage image whose page counts its visits in the volume `/visits` |
 | `system/accounts.nix` | the installed system | a second ordinary account, `second` |
+| `system/remote.nix` | the installed system | the remote desktop of U8, on every address |
 | `system/mines.nix` | a new system | GNOME Mines in every user's menu |
 | `system/memory.nix` | a system that forgets | the root in memory, with the passwords' hashes taken from `/root/user-test/`, where the plan has the tester put them |
 | `system/broken.nix` | a system that fails | an SSH server that ends at once, so that the health check cannot pass |
