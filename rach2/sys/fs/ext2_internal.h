@@ -245,6 +245,11 @@ struct ext2_node {
      * lookup found a name in, kept under its lock, as Linux keeps
      * `i_dir_start_lookup` (fs/ext2/dir.c:356 and 395). */
     uint32_t lookup_from;
+    /* The inode of the directory that a file's last lookup, creation, link
+     * or rename named it in, or 0: where `ext2_path` looks first for the
+     * file's name, which it checks, before it walks the volume. One word,
+     * set and read without a lock. */
+    uint32_t parent_hint;
     /* Entry changes, under the directory lock; not stored on disk. */
     uint64_t dir_version;
     /* EXT2_MARKED when a field `inode_encode` writes changed in memory and
