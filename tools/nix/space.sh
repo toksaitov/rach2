@@ -14,7 +14,8 @@
 # both stay until they are collected.
 #
 # NixOS's cache keeps many listings compressed, and zstd reads them. A path
-# whose listing is missing or cannot be read is estimated from its size.
+# whose listing is missing or cannot be read to its end counts for the most
+# files and blocks that an archive of its size can hold.
 #
 # With a COMMAND, it holds a lock while the command runs, so that two
 # installations cannot both count the same free space.
@@ -89,11 +90,13 @@ fi
 
 # absent: pass on the names of the input that the store does not hold whole.
 # Nix tells a path that an interrupted installation left from a valid one.
+# It fails when Nix does, since no answer would read as nothing to install.
 absent() {
     if command -v nix-store > /dev/null 2>&1; then
-        sed 's|^|/nix/store/|' |
-            xargs nix-store ${root:+--store "$root"} --check-validity --print-invalid |
-            sed 's|^/nix/store/||'
+        sed 's|^|/nix/store/|' > "$work/asked" || return 1
+        xargs nix-store ${root:+--store "$root"} --check-validity --print-invalid \
+            < "$work/asked" > "$work/invalid" || return 1
+        sed 's|^/nix/store/||' "$work/invalid"
     else
         while read -r name; do
             [ -e "$root/nix/store/$name" ] || echo "$name"
@@ -166,13 +169,15 @@ without() {
 while [ -s "$work/next" ]; do
     sort -u "$work/next" | absent > "$work/new" || fail 'cannot ask Nix what is installed'
     grep -v -x -F -f "$work/all" "$work/new" > "$work/next"
+    [ $? -le 1 ] || fail "cannot write in $work"
     [ -s "$work/next" ] || break
-    cat "$work/next" >> "$work/all"
+    cat "$work/next" >> "$work/all" || fail "cannot write in $work"
     get narinfo "$work/info" < "$work/next"
     while read -r name; do
         info=$work/info/$(echo "$name" | cut -c1-32)
         grep -q -x -F "StorePath: /nix/store/$name" "$info" 2> /dev/null ||
             fail "no cache has $name"
+        grep -q '^NarSize: [0-9][0-9]*$' "$info" || fail "the record of $name has no size"
         sed -n 's/^References: *//p' "$info" | tr ' ' '\n' | sed '/^$/d'
     done < "$work/next" > "$work/refs" || exit 2
     mv "$work/refs" "$work/next"
@@ -198,16 +203,25 @@ fi
 
 # A line for each path: its KiB in blocks, its inodes, and the KiB to download.
 # A path takes no less than its archive's size, whatever its listing says.
-# Without a listing that can be read to its end, its archive is taken to hold
-# files of 8 KiB that each waste half a block.
+# A listing is whole when the braces outside its strings close; what it lacks is
+# not known otherwise, since a cut can fall after any object inside it. Without
+# a whole one the path counts for the most that its archive's size allows: an
+# empty file takes 160 bytes of an archive, and a directory, the least that has
+# a block, 168.
 LC_ALL=C awk -v info="$work/info/" -v list="$work/list/" '
     # listed FILE: add up the listing in FILE, and return whether it is whole.
-    function listed(file, n, last) {
-        blocks = files = 0
+    function listed(file, n, i, depth, quoted, rest, piece) {
+        blocks = files = depth = quoted = 0
         RS = ","
         while ((getline < file) > 0) {
-            if (last == "" && !/^[ \t\n]*[{]/) break
-            last = $0
+            if (files + depth == 0 && !/^[ \t\n]*[{]/) break
+            rest = $0
+            gsub(/\\./, "", rest)
+            n = split(rest, piece, "\"")
+            for (i = 1; i <= n; i++) {
+                if (i > 1) quoted = !quoted
+                if (!quoted) depth += gsub(/[{]/, "", piece[i]) - gsub(/[}]/, "", piece[i])
+            }
             if (/(^|[{])"type":"(directory|regular|symlink)"/) files++
             if (/(^|[{])"type":"directory"/) blocks++
             if (/(^|[{])"size":[0-9]/) {
@@ -222,7 +236,7 @@ LC_ALL=C awk -v info="$work/info/" -v list="$work/list/" '
         }
         close(file)
         RS = "\n"
-        return files > 0 && last ~ /[}][ \t\n]*$/
+        return files > 0 && depth == 0 && !quoted
     }
     {
         name = $0; hash = substr(name, 1, 32); size = packed = 0
@@ -235,33 +249,43 @@ LC_ALL=C awk -v info="$work/info/" -v list="$work/list/" '
             kib = blocks * 4
         } else {
             if (!lacking++) first = name
-            files = int(size / 8192) + 1
-            kib = size / 1024 + files * 2
+            files = int(size / 160) + 1
+            kib = size / 1024 + int(size / 168 + 1) * 4
         }
         if (kib < size / 1024) kib = size / 1024
         printf "%.0f %.0f %.0f\n", kib, files, packed / 1024
     }
     END {
-        if (lacking) printf "space: no listing of %d paths, the first %s; their files are estimated\n", \
+        if (lacking) printf "space: no listing of %d paths, the first %s; they count for the most their size allows\n", \
             lacking, first | "cat >&2"
     }' "$work/all" > "$work/sizes" || fail 'cannot add up the listings'
 
 # 16 KiB for each path's rows in the database and its log.
 awk '{ kib += $1 + 16; files += $2; packed += $3; if ($1 > most) most = $1 }
      END { printf "%.0f %.0f %.0f\n", kib + most, files, packed }' \
-    "$work/sizes" > "$work/total"
-read -r need files packed < "$work/total"
+    "$work/sizes" > "$work/total" || fail 'cannot add up the paths'
+read -r need files packed < "$work/total" || fail 'cannot add up the paths'
 
 # holds DIR INODES: say what the volume of DIR has, and fail when it has not
-# the space, or the inodes when INODES is not empty.
+# the space, or the inodes when INODES is not empty. A volume whose figures
+# cannot be read ends the script. One that says it has 0 inodes in all, or
+# `-`, makes them as they are needed. df names its columns in the user's
+# language, but for LC_ALL.
 holds() {
-    df -Pk "$1" > "$work/df" || fail "cannot read the volume of $1"
-    df -Pi "$1" > "$work/dfi" 2> /dev/null || : > "$work/dfi"
+    LC_ALL=C df -Pk "$1" > "$work/df" || fail "cannot read the volume of $1"
+    : > "$work/dfi"
+    if [ -n "$2" ]; then
+        LC_ALL=C df -Pi "$1" > "$work/dfi" || fail "cannot read the inodes of the volume of $1"
+    fi
     awk -v need="$need" -v files="$files" -v reserve="$reserve" -v inodes="$2" '
         FNR == 1 { counts = $2 == "Inodes"; next }
         FILENAME ~ /df$/ { size = $2; free = $4; mount = $6; next }
-        counts && $2 > 0 { has = $2; spare = $4 }
+        counts { has = $2; spare = $4 }
         END {
+            if (size !~ /^[0-9]+$/ || free !~ /^-?[0-9]+$/) exit 2
+            if (inodes != "" && has !~ /^([0-9]+|-)$/) exit 2
+            if (has > 0 && spare !~ /^-?[0-9]+$/) exit 2
+            has += 0
             keep = reserve == "" ? size / 20 : reserve * 1024
             if (reserve == "" && keep < 1048576) keep = 1048576
             printf "space: %s: needs %.0f MiB and a reserve of %.0f, %.0f MiB free", \
@@ -271,6 +295,11 @@ holds() {
             print bad ? ": refused" : ""
             exit bad
         }' "$work/df" "$work/dfi" >&2
+    case $? in
+        0) return 0 ;;
+        1) return 1 ;;
+        *) fail "cannot read the figures of the volume of $1" ;;
+    esac
 }
 
 store=$root/nix/store
