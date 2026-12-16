@@ -16,6 +16,15 @@ All five original cases passed. The power-cut counts are listed by seed; plain k
 | `names-mix` | 7,998 | 7,998 | 7,998 | 21,646 |
 | `moves` | 7,782 | 7,782 | 7,782 | 3,041 |
 
+The `ops` load and judge came from [#6319](https://github.com/toksaitov/rach2/issues/6319) at `5f92dd2e37`. The seed also chooses guest operations, so each seed has its own write history. Each of the following replays passed.
+
+| `ops` seed | Power cuts | Plain kills |
+| --- | ---: | ---: |
+| 1 | 6,732 | 3,570 |
+| 2 | 6,954 | 3,835 |
+| 3 | 7,080 | 3,731 |
+| 4 | 6,786 | 3,801 |
+
 ## Small volumes
 
 The candidate mounts ext2 with 1 KiB or 2 KiB blocks read-only because the buffer cache writes a whole 4 KiB buffer. Two dependent metadata blocks in one buffer cannot be written in order. This rule is independent of inode size, `filetype` and `sparse_super`. All eight mount probes returned `EROFS` from `mkdir`: 1 KiB and 2 KiB blocks crossed with 128-byte and 256-byte inodes on both architectures, with `filetype` and `sparse_super` disabled. The kernel logged the block-size rule in each boot. The requested `ops` seeds 1 to 3 could not run on those shapes.
