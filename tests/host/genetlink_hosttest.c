@@ -110,6 +110,31 @@ int netdev_move(struct netdev *nd, const struct netns *to)
     (void)to;
     return -EINVAL;
 }
+/** The model has no other namespace to move an interface to. */
+int netdev_move_ok(const struct netdev *nd, const struct netns *to)
+{
+    (void)nd;
+    (void)to;
+    return -EINVAL;
+}
+/** The model's bridge has its answer from `netdev_set_master`. */
+int netdev_master_ok(const struct netdev *port, const struct netdev *master, const struct netns *to)
+{
+    (void)port;
+    (void)master;
+    (void)to;
+    return 0;
+}
+/** The model's rename has its answer from `netdev_rename`. */
+int netdev_rename_ok(const struct netdev *nd, const struct netns *to, const char *name,
+                     uint32_t len)
+{
+    (void)nd;
+    (void)to;
+    (void)name;
+    (void)len;
+    return 0;
+}
 /** The model has no process or descriptor that names a namespace. */
 int net_ns_named(int by_fd, uint32_t id, const struct netns **to)
 {
