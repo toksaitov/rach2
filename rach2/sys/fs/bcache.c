@@ -2766,6 +2766,61 @@ uint64_t bcache_dirtied(block_device_t *dev, uint64_t blk)
     return dirtied;
 }
 
+/** The earliest dirtied of `dev`'s directory blocks on `list` that went dirty
+ * at `upto` or before, or NULL. `wb_lock` is held. */
+static const struct bbuf *entry_oldest(const struct dirty_list *list, const block_device_t *dev,
+                                       uint64_t upto)
+{
+    const struct bbuf *b;
+
+    for (b = list->tail; b && b->dirtied <= upto; b = b->dirty_prev) {
+        stat_visits++;
+        if (b->dev == dev && b->entry) {
+            return b;
+        }
+    }
+    return 0;
+}
+
+/* The dirty lists run from the earliest mark, so the first block found on
+ * each is its oldest; a write the disk answered without its flush is looked
+ * for only when no dirty block is left. A block written in two classes may
+ * have held entries at either. */
+uint64_t bcache_entry_pending(block_device_t *dev, uint64_t upto, uint64_t *blk)
+{
+    const struct bbuf *b, *f;
+    uint64_t at = 0;
+    uint32_t flags;
+    int i;
+
+    *blk = ~(uint64_t)0;
+    wb_take();
+    b = entry_oldest(&dirties, dev, upto);
+    f = entry_oldest(&firsts, dev, upto);
+    if (!b || (f && f->dirtied < b->dirtied)) {
+        b = f;
+    }
+    if (b) {
+        *blk = b->blk;
+        at = b->dirtied;
+    }
+    flags = cache_lock();
+    if (dev->writes_lost > dev->writes_flushed) {
+        at = 1;
+    }
+    for (i = 0; i < UNFLUSHED_MAX; i++) {
+        const struct unflushed *e = &unflushed[i];
+
+        if (e->dev == dev && (e->c.entry || e->mixed) && e->c.dirtied <= upto &&
+            (at == 0 || e->c.dirtied < at)) {
+            at = e->c.dirtied;
+        }
+    }
+    cache_unlock(flags);
+    wb_give();
+    return at;
+}
+
 int bcache_copy_cached(block_device_t *dev, uint64_t blk, uint32_t offset, void *out,
                        uint32_t count)
 {

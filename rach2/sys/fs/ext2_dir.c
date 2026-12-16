@@ -1093,6 +1093,222 @@ static int dir_commit(struct ext2_mount *em, uint64_t off, uint32_t len, int how
     return rc;
 }
 
+/*
+ * The names a removal leaves. An old name goes to the device at once
+ * (DIR_NOW), so the names that stay must be on the medium before it, each
+ * directory of their paths included, or a stop between leaves a file or a
+ * directory with no path to it. A rename to another directory may put the
+ * new name below directories whose own names are in the cache still, so a
+ * mount that writes back keeps a record of each directory from its `mkdir`
+ * until the medium has its name (`struct ext2_newdir`), and the removal of
+ * the old name is ordered after each on the new path (`path_commit`). Of a
+ * file with several names the mount keeps the mark of the last `link` alone,
+ * and the removal of one first writes the directory blocks dirty since
+ * before it (`links_commit`), which finds none once they are written.
+ */
+
+/** Where the record of directory `ino` hangs in its chain, or the chain's
+ * end. The caller holds `em->newdir_lock`. */
+static struct ext2_newdir **newdir_link(struct ext2_mount *em, uint32_t ino)
+{
+    struct ext2_newdir **link = &em->newdirs[ino & (EXT2_NEWDIR_HASH - 1u)];
+
+    while (*link && (*link)->ino != ino) {
+        link = &(*link)->next;
+    }
+    return link;
+}
+
+/** Give back to the heap the records of the list `e`, off their chains. */
+static void newdirs_reap(struct ext2_newdir *e)
+{
+    while (e) {
+        struct ext2_newdir *next = e->next;
+
+        kfree(e);
+        e = next;
+    }
+}
+
+/**
+ * Drop the record of every directory whose name is on the medium, and of all
+ * with `all`. A directory's path was in place before any name below it, so
+ * one mark tells for every record, with no look at the directories above:
+ * the mark of the oldest directory block the medium lacks
+ * (`bcache_entry_pending`), read first, since it only grows. The next sweep
+ * comes once the records left have doubled, so that each costs a constant
+ * share of the sweeps.
+ */
+static void newdirs_sweep(struct ext2_mount *em, int all)
+{
+    struct ext2_newdir *gone = 0;
+    uint64_t blk, pending = all ? 0 : bcache_entry_pending(em->dev, ~(uint64_t)0, &blk);
+    uint32_t flags = spin_lock_irqsave(&em->newdir_lock);
+    uint32_t i;
+
+    for (i = 0; i < EXT2_NEWDIR_HASH; i++) {
+        struct ext2_newdir **link = &em->newdirs[i];
+
+        while (*link) {
+            struct ext2_newdir *e = *link;
+
+            if (all || (e->at != ~(uint64_t)0 && (pending == 0 || e->at < pending))) {
+                *link = e->next;
+                e->next = gone;
+                gone = e;
+                em->newdir_count--;
+            } else {
+                link = &e->next;
+            }
+        }
+    }
+    em->newdir_sweep =
+        em->newdir_count < EXT2_NEWDIR_SWEEP / 2 ? EXT2_NEWDIR_SWEEP : em->newdir_count * 2;
+    spin_unlock_irqrestore(&em->newdir_lock, flags);
+    newdirs_reap(gone);
+}
+
+/** Free the records of the mount's new directories, at its unmount. */
+void ext2_newdirs_free(struct ext2_mount *em)
+{
+    newdirs_sweep(em, 1);
+}
+
+/** Record the new directory `ino`, not named yet, whose name `newdir_named`
+ * notes once it is written. Nothing on a strict mount, which writes each name
+ * through. 0, or -ENOMEM. */
+static int newdir_add(struct ext2_mount *em, uint32_t ino)
+{
+    struct ext2_newdir *e, **link;
+    uint32_t flags;
+    int full;
+
+    if (ext2_em_strict(em)) {
+        return 0;
+    }
+    e = kzalloc(sizeof(*e));
+    if (!e) {
+        return -ENOMEM;
+    }
+    e->ino = ino;
+    e->at = ~(uint64_t)0;
+    flags = spin_lock_irqsave(&em->newdir_lock);
+    link = &em->newdirs[ino & (EXT2_NEWDIR_HASH - 1u)];
+    e->next = *link;
+    *link = e;
+    full = ++em->newdir_count >= em->newdir_sweep;
+    spin_unlock_irqrestore(&em->newdir_lock, flags);
+    if (full) {
+        newdirs_sweep(em, 0);
+    }
+    return 0;
+}
+
+/** Note that directory `ino`, when it has a record, is now named in directory
+ * `dir` by an entry in the cache block `blk`, just written there. A renamed
+ * directory with no record needs none: its old path is on the medium and goes
+ * after the new one. */
+static void newdir_named(struct ext2_mount *em, uint32_t ino, uint32_t dir, uint64_t blk)
+{
+    uint64_t at = bcache_marks();
+    uint32_t flags = spin_lock_irqsave(&em->newdir_lock);
+    struct ext2_newdir *e = *newdir_link(em, ino);
+
+    if (e) {
+        e->dir = dir;
+        e->blk = (uint32_t)blk;
+        e->at = at;
+    }
+    spin_unlock_irqrestore(&em->newdir_lock, flags);
+}
+
+/** Drop the record of directory `ino`, which is freed, so that the next
+ * directory of its number starts with none. */
+void ext2_newdir_drop(struct ext2_mount *em, uint32_t ino)
+{
+    uint32_t flags = spin_lock_irqsave(&em->newdir_lock);
+    struct ext2_newdir **link = newdir_link(em, ino), *e = *link;
+
+    if (e) {
+        *link = e->next;
+        e->next = 0;
+        em->newdir_count--;
+    }
+    spin_unlock_irqrestore(&em->newdir_lock, flags);
+    newdirs_reap(e);
+}
+
+/**
+ * Order after the names of the directories on the path of directory `d`, `d`
+ * itself first, the operation's later changes, for a rename that is about to
+ * remove a name outside `d` of what it has just named in `d`. The records
+ * give the path as far up as the medium may lack it, so no directory is read
+ * and no lock of one is taken. Orders past those the cache keeps are writes
+ * (`order_after`). 0, or -errno.
+ */
+static int path_commit(struct ext2_mount *em, const struct ext2_node *d)
+{
+    uint32_t ino = d->ino;
+    int depth, rc = 0;
+
+    if (ext2_em_strict(em)) {
+        return 0;
+    }
+    for (depth = 0; rc == 0 && depth < PATH_DEPTH; depth++) {
+        uint32_t flags = spin_lock_irqsave(&em->newdir_lock);
+        const struct ext2_newdir *e = *newdir_link(em, ino);
+        uint32_t blk = e ? e->blk : 0;
+
+        ino = e ? e->dir : 0;
+        spin_unlock_irqrestore(&em->newdir_lock, flags);
+        if (ino == 0) {
+            break;
+        }
+        rc = order_after(em, blk);
+    }
+    return rc;
+}
+
+/** Note that a `link` gave a file that had a name another, just written. */
+static void link_note(struct ext2_mount *em)
+{
+    uint64_t at = bcache_marks();
+    uint32_t flags = spin_lock_irqsave(&em->newdir_lock);
+
+    em->linked_at = at;
+    spin_unlock_irqrestore(&em->newdir_lock, flags);
+}
+
+/**
+ * Put on the medium the names that `n`, whose lock the caller holds, keeps
+ * when the caller removes one of several, before that removal: every
+ * directory block dirty since before the last `link` on the mount, each
+ * after what it waits for, then the disk flushed. Those blocks hold the names
+ * of `n` and of each directory above them, since a later rename of one takes
+ * its new path to the medium itself. Nothing for a file with one name, or
+ * when the medium has the blocks. 0, or -errno.
+ */
+static int links_commit(struct ext2_mount *em, const struct ext2_node *n)
+{
+    uint64_t upto, blk;
+    uint32_t flags;
+    int rc = 0;
+
+    if (ext2_em_strict(em) || (n->mode & S_IFMT_) == S_IFDIR_ || n->nlink < 2) {
+        return 0;
+    }
+    flags = spin_lock_irqsave(&em->newdir_lock);
+    upto = em->linked_at;
+    spin_unlock_irqrestore(&em->newdir_lock, flags);
+    while (rc == 0 && upto != 0 && bcache_entry_pending(em->dev, upto, &blk) != 0) {
+        if (blk == ~(uint64_t)0) {
+            return bcache_flush(em->dev); /* covers every write before it: all of them */
+        }
+        rc = bcache_sync_block_ordered(em->dev, blk);
+    }
+    return rc;
+}
+
 /**
  * Note in directory `d` the entry just written there for `n`, bytes
  * [off, off + len) of the volume: `n`, the entry's cache block and the
@@ -1170,6 +1386,9 @@ static int name_commit(struct ext2_mount *em, struct ext2_node *d, struct ext2_n
     }
     rc = dir_commit(em, off, len, how);
     name_note(em, d, n, off, len, rc == 0 ? how : DIR_NOW);
+    if (rc == 0 && (n->mode & S_IFMT_) == S_IFDIR_) {
+        newdir_named(em, n->ino, d->ino, off >> BCACHE_BLOCK_SHIFT);
+    }
     return rc;
 }
 
@@ -2146,9 +2365,10 @@ int ext2_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
  * holder shares, under its lock (`child_take`). The inode goes with its last
  * name when nothing else holds it, and at the last put otherwise, its count
  * of zero stored meanwhile, so that after a crash e2fsck and the check read
- * it as deleted (`child_unlinked`). Once the entry is gone the call has
- * happened, and a failed store of the times or of the count fails nothing
- * (`child_drop_link`). The batch is drained first. The caller holds the
+ * it as deleted (`child_unlinked`). A file with other names loses this one
+ * after those are on the medium (`links_commit`). Once the entry is gone the
+ * call has happened, and a failed store of the times or of the count fails
+ * nothing (`child_drop_link`). The batch is drained first. The caller holds the
  * directory's lock. 0, -ENOENT, -EISDIR, -EROFS, or -errno.
  */
 int ext2_unlink(struct vfs_mount *mnt, void *dir, const char *name)
@@ -2176,7 +2396,10 @@ int ext2_unlink(struct vfs_mount *mnt, void *dir, const char *name)
     if (rc != 0) {
         return rc;
     }
-    rc = (n->mode & S_IFMT_) == S_IFDIR_ ? -EISDIR : dir_remove_at(em, d, at, prev, &sc, n);
+    rc = (n->mode & S_IFMT_) == S_IFDIR_ ? -EISDIR : links_commit(em, n);
+    if (rc == 0) {
+        rc = dir_remove_at(em, d, at, prev, &sc, n);
+    }
     if (rc == 0) {
         ext2_stamp(d, T_MTIME | T_CTIME);
         (void)ext2_inode_times_later(em, d);
@@ -2278,6 +2501,9 @@ int ext2_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
         if (rc == 0) {
             ext2_node_size_set(n, em->block_size);
             rc = ext2_inode_store(em, n);
+        }
+        if (rc == 0) {
+            rc = newdir_add(em, n->ino);
         }
         if (rc == 0) {
             rc = dir_add(em, d, name, n, 2, DIR_BACK);
@@ -2397,6 +2623,9 @@ static int link_add(struct ext2_mount *em, struct ext2_node *d, const char *name
         ext2_node_nlink_set(n, n->nlink - 1);
         n->unlinked = n->nlink == 0;
         return rc;
+    }
+    if (!first) {
+        link_note(em);
     }
     n->linkable = 0;
     ext2_stamp(d, T_MTIME | T_CTIME);
@@ -2588,22 +2817,24 @@ struct ext2_rename_names {
 };
 
 /**
- * The rename of directory `n` from `r->oldname` in `r->od` to `r->newname` in
- * `r->nd`, over the empty directory `victim` at `nsc`, `nat` and `nprev` when
- * it is not NULL, for `ext2_rename`, whose caller holds every lock: the victim
- * removed as rmdir removes it, the new parent's count lowered for the victim's
- * `..`, then the new entry, then, when the parents differ, the new parent's
- * count raised and ordered before what follows (`inode_commit`) and `..`
- * rewritten, then the old entry removed and the old parent's count lowered when
- * the parents differ. So a stop leaves no count below its names. Within one
- * parent the count falls by one, for the victim; between two, the new parent's
- * is unchanged with a victim and the old parent's falls by one, as Linux's
- * `ext2_rename` leaves `new_dir` with a target and drops `old_dir`
- * (fs/ext2/namei.c:354-396). A failed store of a count or of times after an
- * entry change is on the device fails nothing: the node keeps its mark, which
- * its next store settles. 0, -ENOENT, -EMLINK when the parents differ, there is
- * no victim and the new parent's count would pass 65000, as Linux tests it only
- * when the new name is no directory (fs/namei.c:5090-5093), or -errno.
+ * The rename of directory `n` from `r->oldname` in `r->od` to `r->newname`
+ * in `r->nd`, over the empty directory `victim` at `nsc`, `nat` and `nprev`
+ * when it is not NULL, for `ext2_rename`, whose caller holds every lock:
+ * the victim removed as rmdir removes it, the new parent's count lowered
+ * for the victim's `..`, then the new entry, then, when the parents differ,
+ * the new parent's count raised and ordered before what follows
+ * (`inode_commit`) and `..` rewritten, then the old entry removed, after
+ * the whole path of the new one (`path_commit`), and the old parent's count
+ * lowered when the parents differ. So a stop leaves no count below its
+ * names. Within one parent the count falls by one, for the victim; between
+ * two, the new parent's is unchanged with a victim and the old parent's
+ * falls by one, as Linux's `ext2_rename` leaves `new_dir` with a target and
+ * drops `old_dir` (fs/ext2/namei.c:354-396). A failed store of a count or
+ * of times after an entry change is on the device fails nothing: the node
+ * keeps its mark, which its next store settles. 0, -ENOENT, -EMLINK when
+ * the parents differ, there is no victim and the new parent's count would
+ * pass 65000, as Linux tests it only when the new name is no directory
+ * (fs/namei.c:5090-5093), or -errno.
  */
 static int rename_dir(const struct ext2_rename_names *r, struct ext2_node *n,
                       struct ext2_node *victim, const struct ext2_scan *nsc, uint32_t nat,
@@ -2647,6 +2878,10 @@ static int rename_dir(const struct ext2_rename_names *r, struct ext2_node *n,
             ext2_node_nlink_set(nd, nd->nlink - 1);
             return rc;
         }
+        rc = path_commit(em, nd);
+        if (rc != 0) {
+            return rc;
+        }
     }
     rc = dir_find(em, od, r->oldname, &oat, &oprev, &osc);
     if (rc <= 0) {
@@ -2665,7 +2900,9 @@ static int rename_dir(const struct ext2_rename_names *r, struct ext2_node *n,
  * not NULL, for `ext2_rename`, whose caller holds every lock: the count
  * raised and stored, the new entry written (`dir_add`) or the victim's
  * pointed at `n` (`dir_replace`) after it, the victim's count lowered as
- * unlink lowers it, the old entry removed and the count lowered again. A
+ * unlink lowers it, the old entry removed and the count lowered again. The
+ * old entry goes after the whole path of the new one (`path_commit`), and a
+ * victim with other names loses this one after those (`links_commit`). A
  * failed store of a count or of times after an entry change is on the
  * device fails nothing: the node keeps its mark, which its next store
  * settles, so a rename whose entries both changed succeeds. 0, -ENOENT, or
@@ -2681,6 +2918,10 @@ static int rename_file(const struct ext2_rename_names *r, struct ext2_node *n,
     uint32_t oat, oprev;
     int rc;
 
+    rc = victim ? links_commit(em, victim) : 0;
+    if (rc != 0) {
+        return rc;
+    }
     ext2_node_nlink_set(n, n->nlink + 1);
     ext2_stamp(n, T_CTIME);
     rc = ext2_inode_store(em, n);
@@ -2696,6 +2937,10 @@ static int rename_file(const struct ext2_rename_names *r, struct ext2_node *n,
     }
     if (victim) {
         child_drop_link(em, victim);
+    }
+    rc = od != nd ? path_commit(em, nd) : 0;
+    if (rc != 0) {
+        return rc;
     }
     rc = dir_find(em, od, r->oldname, &oat, &oprev, &osc);
     if (rc <= 0) {
