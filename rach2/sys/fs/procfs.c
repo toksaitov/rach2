@@ -1642,42 +1642,18 @@ int procfs_link_target(const struct vpath *vp, struct vfs_ref *out, char *buf, i
     return rc;
 }
 
-static char *mount_root_path(const process_t *p);
-
 /**
- * Write into `path`, within `cap` bytes, the mount-table path of a synthetic
- * file that `owner` opened by `name`, its path from the root of `owner`:
- * the root's own path goes in front, so that a file opened after chroot or
- * pivot_root is named as the mounts are. 0, -ENOMEM or -ENAMETOOLONG.
+ * Write the mount-table path of the node `ref` that the descriptor `fd`
+ * names into `path`, within `cap` bytes. A file is named by its entry, and
+ * one whose entry was removed by the name it had, which only `source`, a
+ * bind's source, accepts, as Linux binds a file it reaches through a
+ * descriptor whatever became of its name; otherwise -ENOENT. A synthetic
+ * node is named by the path its open recorded from the root of the mount
+ * table (`synth_path_record`), so that a chroot or pivot_root since does not
+ * move it.
  */
-static int synth_file_path(const process_t *owner, const char *name, char *path, uint32_t cap)
-{
-    char *prefix = mount_root_path(owner);
-    uint32_t pl, nl = (uint32_t)k_strlen(name);
-
-    if (!prefix) {
-        return -ENOMEM;
-    }
-    pl = (uint32_t)k_strlen(prefix);
-    if (pl + nl >= cap) {
-        kfree(prefix);
-        return -ENAMETOOLONG;
-    }
-    k_memcpy(path, prefix, pl);
-    k_memcpy(path + pl, name, nl + 1);
-    kfree(prefix);
-    return 0;
-}
-
-/**
- * Write the mount-table path of the node `ref` that the descriptor `fd` of
- * `owner` names into `path`, within `cap` bytes. A file is named by its
- * entry, and one whose entry was removed by the name it had, which only
- * `source`, a bind's source, accepts, as Linux binds a file it reaches
- * through a descriptor whatever became of its name; otherwise -ENOENT.
- */
-static int mount_fd_path(const process_t *owner, const fd_entry_t *fd, const struct vfs_ref *ref,
-                         char *path, uint32_t cap, int source)
+static int mount_fd_path(const fd_entry_t *fd, const struct vfs_ref *ref, char *path, uint32_t cap,
+                         int source)
 {
     const struct open_file *file = fd->ofd;
     struct vfs_mount *mnt = ref->mnt;
@@ -1693,10 +1669,6 @@ static int mount_fd_path(const process_t *owner, const fd_entry_t *fd, const str
 
             synth_dir_path(sd->kind, sd->pid, sd->tid, path, (int)cap);
             return 0;
-        }
-        /* A directory's path is the mount table's (synth_dir_record). */
-        if (name && fd->type != FD_TYPE_SYNTH_DIR) {
-            return synth_file_path(owner, name, path, cap);
         }
     } else if (file->name) {
         if (!mnt->type->file_locked) {
@@ -1774,7 +1746,7 @@ static int fd_ref_in(const process_t *owner, int procfd, struct vfs_ref *out, ch
             if (rc == 0) {
                 vfs_ref_hold(out);
                 if (path) {
-                    rc = mount_fd_path(owner, fd, out, path, VFS_PATH_MAX, how == PROCFS_FD_SOURCE);
+                    rc = mount_fd_path(fd, out, path, VFS_PATH_MAX, how == PROCFS_FD_SOURCE);
                 }
                 if (rc != 0) {
                     vfs_ref_release(out);
@@ -3786,7 +3758,19 @@ static void anon_target(struct procfs_text *t, const fd_entry_t *e)
     ap_str(t, e->priv ? ((const struct anon_obj *)e->priv)->name : "[unknown]");
 }
 
+static char *mount_root_path(const process_t *p);
 static const char *path_seen(const char *path, const char *prefix);
+
+/** Append to `t` the path `path`, from the root of the mount table, as the
+ * reader sees it from its root, and whole when it is outside that root. */
+static void table_path_target(struct procfs_text *t, const char *path)
+{
+    char *prefix = mount_root_path(current_proc);
+    const char *seen = path_seen(path, prefix ? prefix : "");
+
+    ap_str(t, seen ? seen : path);
+    kfree(prefix);
+}
 
 /**
  * Append to `t` the /proc link target of the synthetic directory `e`: the
@@ -3799,11 +3783,7 @@ static void synth_dir_target(struct procfs_text *t, const fd_entry_t *e)
     char path[64];
 
     if (e->ofd && e->ofd->dirpath) {
-        char *prefix = mount_root_path(current_proc);
-        const char *seen = path_seen(e->ofd->dirpath, prefix ? prefix : "");
-
-        ap_str(t, seen ? seen : e->ofd->dirpath);
-        kfree(prefix);
+        table_path_target(t, e->ofd->dirpath);
     } else if (sd) {
         synth_dir_path(sd->kind, sd->pid, sd->tid, path, (int)sizeof(path));
         ap_str(t, path);
@@ -3976,7 +3956,7 @@ int procfs_readlink_fd(int pid, int fd, char *buf, int cap)
         proc_file_target(t, e);
         break;
     case FD_TYPE_SYNTH_PATH:
-        ap_str(t, e->ofd && e->ofd->dirpath ? e->ofd->dirpath : "/");
+        table_path_target(t, e->ofd && e->ofd->dirpath ? e->ofd->dirpath : "/");
         break;
     case FD_TYPE_FRAMEBUFFER:
     case FD_TYPE_MOUSE:
