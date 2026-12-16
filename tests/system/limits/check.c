@@ -632,12 +632,19 @@ static int sleeps_in(pid_t pid, const char *name)
     return strcmp(buf, name) == 0;
 }
 
-/** Wait until the child `pid` sleeps in the wait `name`; it must not end
- * first. */
-static void wait_asleep(pid_t pid, const char *name)
+/** Wait until the child `pid` sleeps in the wait `name`; fail as `what`
+ * when it ends first, with its exit status as the error. */
+static void wait_asleep(pid_t pid, const char *name, const char *what)
 {
+    int status;
+    pid_t got;
+
     while (!sleeps_in(pid, name)) {
-        check(waitpid(pid, NULL, WNOHANG) == 0, name);
+        got = waitpid(pid, &status, WNOHANG);
+        if (got != 0) {
+            errno = got == pid && WIFEXITED(status) ? WEXITSTATUS(status) : errno;
+            fail(what);
+        }
         usleep(1000);
     }
 }
@@ -654,7 +661,7 @@ static void stays_frozen(const pid_t *pids, int n, const char *what)
     int i;
 
     for (i = 0; i < n; i++) {
-        wait_asleep(pids[i], "do_freezer_trap");
+        wait_asleep(pids[i], "do_freezer_trap", what);
         sched_counts(pids[i], &ns[i], &switches[i]);
     }
     usleep(50000);
@@ -686,7 +693,7 @@ static void check_freezer(void)
     loop = start_in(g, count_loop, 0);
     rd = start_in(g, reader, pipefd[0]);
     wait_past(0, 0);
-    wait_asleep(rd, "pipe_read");
+    wait_asleep(rd, "pipe_read", "the reader sleeps in its read before the freeze");
     notify = inotify_init1(IN_NONBLOCK);
     check(notify >= 0, "inotify");
     check(inotify_add_watch(notify, ev, IN_MODIFY) >= 0, "watch cgroup.events");
