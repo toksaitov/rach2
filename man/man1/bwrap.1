@@ -68,10 +68,11 @@ root is the cgroup bubblewrap runs in.
 .It
 A network namespace that
 .Fl -unshare-net
-makes has its loopback interface alone, with IPv4 alone: a command in it
-reaches no IPv6 address,
+makes has IPv4 alone on its loopback interface, and a command in it sends
+to 127/8 alone: it reaches no IPv6 address,
 .Ql ::1
-among them, and no interface can be moved into it.
+among them, and no address through an interface made or moved into the
+namespace.
 .It
 After
 .Fn pivot_root

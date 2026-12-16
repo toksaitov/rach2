@@ -1,4 +1,4 @@
-.Dd November 20, 2026
+.Dd December 16, 2026
 .Dt TAP 4
 .Os
 .Sh NAME
@@ -208,6 +208,18 @@ When the last descriptor of the open closes, the interface loses its
 carrier and its queued frames and, unless
 .Dv TUNSETPERSIST
 keeps it, is removed with its addresses, routes and neighbours.
+.Pp
+.Dv TUNSETIFF
+looks the name up, and makes the interface, in the caller's network
+namespace, so that a container's daemon makes its TUN inside the
+container.
+An interface moved to another namespace, as
+.Xr netlink 7
+moves it, keeps its descriptor, and a frame written is received in the
+namespace it is in.
+When that namespace ends the interface is removed, persistent or not, as
+Linux removes it, and its descriptor's reads, writes and requests are
+.Er EBADFD .
 .Ss Requests
 .Bl -tag -width TUNGETVNETHDRSZ
 .It Dv TUNGETFEATURES
@@ -284,7 +296,6 @@ The interfaces take the slots of the 64 the kernel has besides
 One queue.
 A read never leaves a checksum or a segmentation to the reader, and a
 write cuts TCP packets alone, not UDP ones.
-Interfaces are made only in the first network namespace.
 Without
 .Dv IFF_VNET_HDR
 a frame written is at most 1514 bytes, a TUN's datagram 1500, where Linux
@@ -361,9 +372,6 @@ is taken, or the first not taken gives a name that exists.
 Every interface of the kernel's is taken.
 .It Er ENOTTY
 An unknown request.
-.It Er EOPNOTSUPP
-.Dv TUNSETIFF
-in a network namespace other than the first.
 .It Er EPERM
 .Dv TUNSETIFF
 without

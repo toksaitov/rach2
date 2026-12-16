@@ -1,4 +1,4 @@
-.Dd November 14, 2026
+.Dd December 16, 2026
 .Dt UNSHARE 2
 .Os
 .Sh NAME
@@ -65,9 +65,10 @@ the parent's, and none of them can be unmounted or moved there by itself.
 A descriptor keeps the mount it was opened through, after the namespace
 ends too.
 .It Dv CLONE_NEWNET
-A network namespace has one interface, its own
+A network namespace starts with one interface, its own
 .Ql lo
-of index 1, down and with no address, as on Linux.
+of index 1, down and with no address, as on Linux, Linux's rules and no
+routes.
 A process with privilege in the namespace's user namespace brings it up
 with
 .Dv SIOCSIFFLAGS
@@ -76,8 +77,20 @@ or
 which gives it 127.0.0.1/8 when it has no address, or adds that address
 with
 .Dv RTM_NEWADDR .
-Its TCP and UDP sockets then reach 127/8 within the namespace alone, and any
-other address, IPv6 included, fails with
+It makes TUN and TAP interfaces there with
+.Xr tap 4 ,
+and moves interfaces in and out with
+.Dv RTM_NEWLINK ,
+as
+.Xr netlink 7
+says; they have the addresses, neighbours, routes and rules given there,
+which no other namespace sees, and when the namespace ends the TUN and TAP
+interfaces made or moved into it are removed and the others go back to
+the first namespace.
+A datagram a TUN or TAP of the namespace receives is delivered to the
+namespace's sockets.
+Its TCP and UDP sockets send to 127/8 within the namespace alone, and to
+any other address, IPv6 included, fail with
 .Er ENETUNREACH ,
 as does a raw socket's send.
 An IPv6 socket there names no interface: a group join,
@@ -89,8 +102,9 @@ interface and a scope id fail with
 .Pa /proc/net
 and
 .Pa /sys/class/net
-show it nothing, and the routing socket shows it its
-.Ql lo .
+show it its interfaces but its
+.Ql lo ,
+and the routing socket shows it all of them.
 Unix sockets of the abstract namespace are its own.
 .It Dv CLONE_NEWUTS
 A UTS namespace has a copy of its parent's host and domain names; see
@@ -269,7 +283,7 @@ A user or PID namespace would be nested past the limit.
 .Sh STANDARDS
 These are Linux calls.
 Linux also has time namespaces, which this kernel has not, and its
-network namespaces have IPv6 on their loopback interface and take
-interfaces moved into them, where one here has IPv4 on its
+network namespaces have IPv6 on their loopback interface and send by their
+routes, where one here has IPv4 on its
 .Ql lo
-alone.
+alone and sends to 127/8 alone.
