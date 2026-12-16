@@ -8049,20 +8049,27 @@ static int resolve_fd_path(const struct vfs_ref *start, const char *path, int fl
 }
 
 /** Walk to the place `at`, with the flags of `resolve_fd_path` and its
- * answers; a descriptor's own number is taken as a link of /proc to it
- * is. */
+ * answers; a descriptor's own number is taken as a link of /proc to it is.
+ * No path is walked for one, so the stamp a walk would leave with the thread
+ * is the sequence from before the object was taken. */
 static int place_walk(const struct vfs_place *at, int flags, struct vfs_ref *ref,
                       struct walk_record *record, struct fd_walk *fw)
 {
     struct vfs_ref object;
+    uint64_t seq;
     int rc;
 
     if (at->path) {
         return resolve_fd_path(NULL, at->path, flags | (at->nofollow ? VFS_WALK_NOFOLLOW : 0), ref,
                                record, fw);
     }
+    vfs_seq_wait(&seq);
     rc = procfs_own_fd_ref(at->fd, &object, fw->path, fd_how(flags), &fw->kept);
-    return rc != 0 ? rc : fd_walk_end(&object, flags, ref, fw);
+    if (rc == 0) {
+        rc = fd_walk_end(&object, flags, ref, fw);
+    }
+    vfs_stamp_set(seq, 1);
+    return rc;
 }
 
 int vfs_resolve_fd(const char *path, int flags, struct vfs_ref *out, char *fd_path,
