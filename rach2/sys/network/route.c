@@ -952,13 +952,13 @@ void netdev_route_ns_gone(const struct netns *ns)
     route6_ns_gone(ns);
 }
 
-void netdev_route_lost_source(uint32_t ip)
+void netdev_route_lost_source(const struct netns *ns, uint32_t ip)
 {
     int i;
-    if (!ip || netdev_owns(ip))
+    if (!ip || owned(ns, ip))
         return;
     for (i = 0; i < added_room; i++) {
-        if (added[i].nd && added[i].row.prefsrc == ip)
+        if (added[i].nd && added[i].nd->ns == ns && added[i].row.prefsrc == ip)
             added_remove(i);
     }
     added_trim();

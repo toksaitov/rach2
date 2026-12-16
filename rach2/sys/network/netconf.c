@@ -794,7 +794,7 @@ static void addr_remove_aliases(struct netdev *nd, int a)
         if (nd->mask2[i] == mask && (netdev_addr_dst(nd, i) & mask) == prefix) {
             uint32_t old = nd->ip2[i];
             addr_erase_extra(nd, i);
-            netdev_route_lost_source(old);
+            netdev_route_lost_source(nd->ns, old);
         }
     }
 }
@@ -806,7 +806,7 @@ static void addr_unlink(struct netdev *nd)
     uint32_t old = nd->ip;
     addr_remove_aliases(nd, -1);
     nd->ip = 0;
-    netdev_route_lost_source(old);
+    netdev_route_lost_source(nd->ns, old);
     nd->ip = old;
     if (!nd->naddr2)
         netdev_route_flush(nd, 1);
@@ -936,7 +936,7 @@ int netconf_del_address(struct netdev *nd, uint32_t ip, uint32_t mask, const uin
         uint32_t old = nd->ip2[i];
         addr_remove_aliases(nd, i);
         addr_erase_extra(nd, i);
-        netdev_route_lost_source(old);
+        netdev_route_lost_source(nd->ns, old);
         (void)netdev_addr4_room(nd, 0);
     }
     net_unlock(flags);
