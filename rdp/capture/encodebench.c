@@ -133,7 +133,8 @@ static int encode(struct run *run, const struct rdp_frame *frame, struct rdp_enc
  * picture. Returns 0, 1 when the named encoder failed the picture and the
  * run goes on, or -errno.
  */
-static int record(struct run *run, const struct rdp_frame *frame, uint64_t acquired)
+static int record(struct run *run, const struct rdp_frame *frame, uint64_t requested,
+                  uint64_t acquired)
 {
     struct rdp_encoded encoded;
     struct rdp_encode_time time;
@@ -169,13 +170,13 @@ static int record(struct run *run, const struct rdp_frame *frame, uint64_t acqui
     for (i = 0; i < frame->ndamage; i++)
         pixels += (uint64_t)frame->damage[i].w * frame->damage[i].h;
     printf("%" PRIu64 ",%s,%s,%u,%u,%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRIu64
-           ",%" PRIu64 ",%zu,%d,%u,%d,%" PRIu64 ",%" PRIu64 ",%u,%u\n",
+           ",%" PRIu64 ",%zu,%d,%u,%d,%" PRIu64 ",%" PRIu64 ",%u,%u,%" PRId64 "\n",
            frame->seq, run->active->ops->name,
            frame->kind == RDP_FRAME_DMABUF ? "dmabuf" : "memory", frame->width, frame->height,
            age(acquired, frame->time_ns), age(time.converted_ns, frame->time_ns),
            age(time.encoded_ns, frame->time_ns), run->stream ? age(now_ns(), frame->time_ns) : -1,
            time.downloaded, time.copied, bytes, encoded.keyframe, frame->flags, frame->ndamage,
-           pixels, time.converted, time.upload, time.surface);
+           pixels, time.converted, time.upload, time.surface, age(frame->time_ns, requested));
     /* A test reads the rows while the run goes on. */
     if (fflush(stdout))
         return -EIO;
@@ -193,20 +194,21 @@ static int measure(struct run *run, unsigned count)
 
     puts("frame,encoder,source,width,height,capture_us,convert_us,encode_us,sink_us,download_bytes,"
          "upload_bytes,bitstream_bytes,idr,frame_flags,damage_rects,damage_pixels,converted_pixels,"
-         "upload_mode,va_surface");
+         "upload_mode,va_surface,request_to_ready_us");
     fflush(stdout);
     for (i = 0; i < count; i++) {
         struct timespec wake = {next / 1000000000u, next % 1000000000u};
         struct rdp_frame frame;
-        uint64_t now;
+        uint64_t now, requested;
         int rc;
 
         clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &wake, NULL);
+        requested = now_ns();
         rc = next_frame(run, &frame);
         if (rc)
             return rc;
         now = now_ns();
-        rc = record(run, &frame, now);
+        rc = record(run, &frame, requested, now);
         run->capture->ops->release(run->capture, &frame, rc == 0);
         if (rc < 0)
             return rc;
