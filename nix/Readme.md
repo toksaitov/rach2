@@ -50,6 +50,8 @@ sh $t ssh journalctl -b -p err
 sh $t stop
 ```
 
+The same run.sh starts an installed disk, as `tests/fixtures/user-test/disk.py` makes one, on NixOS's Linux kernel in place of Rach2, when `RACH2_DESKTOP_LINUX` names the directory that `nix-build nix/reference/installed.nix` makes: that file's initrd mounts the data partition and the root image as Rach2's kernel does and starts nix-init, so that one disk is measured on both kernels. Its header gives the words of the menu's entry that Linux's line needs.
+
 Alt+Shift moves to the next keyboard, of US, Russian and Kyrgyz. The menu's Language, under Settings and named in the session's language, sets the account's language for its next login; `rach2-language` is the same from a shell. The wallpaper and the theme are the GNU root's, and Xfce's Desktop settings choose among its six paintings. The theme is dark, and so is the colour scheme that programs read from the desktop, by which LibreOffice chooses its icons; a light theme picked in Appearance sets no preference, which programs take as light.
 
 The dock's launcher hints follow the session's language, with Russian where Kyrgyz is missing. Xfce keeps all translations in new launcher copies and restores them to older copies of system entries that still match their source. The order and settings of the buttons stay as the account set them.

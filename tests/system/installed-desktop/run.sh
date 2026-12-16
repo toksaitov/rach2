@@ -41,9 +41,16 @@
 # RACH2_DESKTOP_INSTALLED names the disk of an installed machine, as
 # ../../fixtures/user-test/disk.py makes one: the machine starts it through its
 # own GRUB, so that `start` takes no WORD, and a restart leads back to GRUB's
-# menu instead of ending QEMU. RACH2_DESKTOP_NET has more options for QEMU's
-# network, such as `hostfwd=tcp:127.0.0.1:8080-:8080`, by which the host's port
-# 8080 reaches the machine's.
+# menu instead of ending QEMU. RACH2_DESKTOP_LINUX names, with it, a directory
+# that `nix-build ../../../nix/reference/installed.nix` made, whose NixOS Linux
+# kernel and initrd then start the same disk in place of its GRUB and Rach2,
+# with each WORD added to Linux's line; the system's activation needs the
+# words `rach2.rootimage=`, `rach2.boot=` and `rach2.slot=` of the menu's entry.
+# RACH2_DESKTOP_KERNEL with it starts that Rach2 kernel in place of the menu's,
+# with the WORDs as its line, which then needs every word of the entry.
+# RACH2_DESKTOP_NET has more options for QEMU's network, such as
+# `hostfwd=tcp:127.0.0.1:8080-:8080`, by which the host's port 8080 reaches the
+# machine's.
 #
 # RACH2_DESKTOP_GRUB=1 boots the loader of the disk that RACH2_DESKTOP_DISK
 # names, whose menu supplies the kernel and its arguments; `start` then waits
@@ -97,7 +104,16 @@ overlay()
 start()
 {
     ! alive || fail "the machine already runs; stop it first"
-    if [ -n "${RACH2_DESKTOP_INSTALLED:-}" ]; then
+    if [ -n "${RACH2_DESKTOP_INSTALLED:-}" ] && [ -n "${RACH2_DESKTOP_LINUX:-}" ]; then
+        # QEMU runs in the state's directory.
+        linux=$(cd "$RACH2_DESKTOP_LINUX" && pwd)
+        [ -f "$linux/bzImage" ] && [ -f "$linux/initrd" ] || fail "$linux: no bzImage and initrd"
+        set -- -kernel "$linux/bzImage" -initrd "$linux/initrd" -append "console=ttyS0,115200n8 $*"
+    elif [ -n "${RACH2_DESKTOP_INSTALLED:-}" ] && [ -n "${RACH2_DESKTOP_KERNEL:-}" ]; then
+        [ -f "$kernel" ] || fail "$kernel: not built"
+        kernel=$(cd "$(dirname "$kernel")" && pwd)/$(basename "$kernel")
+        set -- -kernel "$kernel" -append "$*"
+    elif [ -n "${RACH2_DESKTOP_INSTALLED:-}" ]; then
         [ $# -eq 0 ] || fail "an installed disk has the kernel's line in its menu"
         set --
     else
