@@ -206,6 +206,7 @@ static const char *libexec_path(const char *name)
 static void exec_connection(int client, int ctl)
 {
     int null = open("/dev/null", O_RDWR);
+    const char *home = getenv("HOME");
 
     /* FreeRDP logs to stdout, which goes to rdpd's log with stderr. */
     if (null < 0 || dup2(null, 0) < 0 || dup2(2, 1) < 0)
@@ -220,6 +221,16 @@ static void exec_connection(int client, int ctl)
             fprintf(stderr, "rdpd: cannot become %s: %s\n", opt.connuser, strerror(errno));
             _exit(127);
         }
+        home = pw->pw_dir;
+    }
+    if (!home || !*home) {
+        struct passwd *pw = getpwuid(getuid());
+
+        home = pw && pw->pw_dir[0] ? pw->pw_dir : "/var/empty";
+    }
+    if (setenv("HOME", home, 1) < 0) {
+        fprintf(stderr, "rdpd: cannot set the connection's home: %s\n", strerror(errno));
+        _exit(127);
     }
     prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
     execl(libexec_path("rdp-connection"), "rdp-connection", (char *)NULL);
