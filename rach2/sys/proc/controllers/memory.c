@@ -21,6 +21,13 @@
  * MEMCG_IDS - 1, and fit the frame allocator's 16-bit charges. */
 #define MEMCG_IDS 16384u
 
+/* The passes of the file cache's reclaim a group's limit asks for before
+ * it ends a victim, the pages each asks for past the shortfall, and the
+ * most it asks for. */
+#define RECLAIM_PASSES 8
+#define RECLAIM_BATCH  256u
+#define RECLAIM_MOST   65536u
+
 /* memory.events, in the order the file gives them. */
 #define EV_LOW            0
 #define EV_HIGH           1
@@ -252,24 +259,57 @@ static int group_oom(struct memcg *over)
     return rc != 0;
 }
 
-/** `oom` of mem_charge_ops: a fault refused for a group's limit ends a
- * victim inside the group; one with no victim to end waits and retries, as
+/**
+ * Drop pages of the file cache, which stay charged to the group that read
+ * them, until `pages` more fit `m` and each record above it, as Linux's
+ * try_charge reclaims before it ends a victim; at most RECLAIM_PASSES
+ * passes, each asking for what the first record over its limit is short of
+ * and RECLAIM_BATCH pages more. Returns the record still over its limit,
+ * or NULL. With the big lock held.
+ */
+static struct memcg *reclaim_until(struct memcg *m, uint64_t pages)
+{
+    struct memcg *over;
+    uint64_t short_by;
+    uint32_t flags;
+    int pass;
+
+    for (pass = 0;; pass++) {
+        flags = spin_lock_irqsave(&memcg_lock);
+        over = over_limit(m, pages);
+        short_by = over ? over->usage + pages - over->max : 0;
+        spin_unlock_irqrestore(&memcg_lock, flags);
+        if (!over || pass == RECLAIM_PASSES ||
+            !mem_reclaim_cache(short_by < RECLAIM_MOST ? (uint32_t)short_by + RECLAIM_BATCH
+                                                       : RECLAIM_MOST)) {
+            return over;
+        }
+    }
+}
+
+/** `oom` of mem_charge_ops: a fault refused for a group's limit reclaims
+ * the file cache and then ends a victim inside the group; one with no
+ * victim to end, or that the reclaim made room for, waits and retries, as
  * Linux's does. */
 static int mc_oom(void)
 {
-    struct memcg *over;
+    struct memcg *over, *m;
     uint32_t flags;
 
     if (!ids) {
         return 0;
     }
+    m = rec_of(cgroup_member(current_proc));
     flags = spin_lock_irqsave(&memcg_lock);
-    over = over_limit(rec_of(cgroup_member(current_proc)), 1);
+    over = over_limit(m, 1);
     spin_unlock_irqrestore(&memcg_lock, flags);
     if (!over) {
         return 0;
     }
-    (void)group_oom(over);
+    over = reclaim_until(m, 1);
+    if (over) {
+        (void)group_oom(over);
+    }
     return 1;
 }
 
@@ -478,25 +518,22 @@ static int32_t limit_write(struct cgroup *group, const char *buf, uint32_t count
     return (int32_t)count;
 }
 
-/** Set memory.max. A limit below the present charge ends a victim inside
- * the group at once, as Linux's memory_max_write, and the faults after it
- * end more until the charge fits. */
+/** Set memory.max. A limit below the present charge reclaims the file
+ * cache and then ends a victim inside the group at once, as Linux's
+ * memory_max_write, and the faults after it end more until the charge
+ * fits. */
 static int32_t max_write(struct cgroup *g, void *s, const void *buf, uint32_t n)
 {
-    struct memcg *m = rec_of(g);
+    struct memcg *over;
     int32_t rc = limit_write(g, buf, n, V_MAX);
-    uint32_t flags;
-    int over;
 
     (void)s;
     if (rc < 0) {
         return rc;
     }
-    flags = spin_lock_irqsave(&memcg_lock);
-    over = m->max != CTL_MAX && m->usage > m->max;
-    spin_unlock_irqrestore(&memcg_lock, flags);
+    over = reclaim_until(rec_of(g), 0);
     if (over) {
-        (void)group_oom(m);
+        (void)group_oom(over);
     }
     return rc;
 }

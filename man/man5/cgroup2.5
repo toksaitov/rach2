@@ -130,8 +130,9 @@ The period is 1000 to 1000000 and the quota at least 1000.
 The bytes charged to the cgroup and its descendants, and the most since
 the cgroup was made.
 .It Pa memory.max
-The charge past which a page fault in the cgroup ends a process in it,
-chosen as the global choice chooses, or
+The charge past which a page fault in the cgroup drops pages of the file
+cache and then ends a process in it, chosen as the global choice chooses,
+or
 .Li max .
 A number takes a
 .Li K ,
