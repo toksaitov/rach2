@@ -65,7 +65,7 @@ make -s -C "$WORK/openh264-$OPENH264_VERSION" -j"$JOBS" USE_ASM=No BUILDTYPE=Rel
 echo "freerdp: building FreeRDP $FREERDP_VERSION"
 tar xzf "$FREERDP_TAR" -C "$WORK"
 SRC="$WORK/freerdp-$FREERDP_VERSION"
-for change in ntlm-session-key openh264-skip; do
+for change in ntlm-session-key openh264-skip channel-length; do
     (cd "$SRC" && patch -s -p1 <"$SCRIPT_DIR/$change.patch")
 done
 PKG_CONFIG_PATH="$STAGE/lib/pkgconfig" cmake -S "$SRC" -B "$WORK/build" -G Ninja \
