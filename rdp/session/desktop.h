@@ -30,10 +30,10 @@ struct rdp_desktop_ops {
     void (*resize)(struct rdp_desktop *, unsigned, unsigned, unsigned);
     /* Turn the output on, at the size last asked. */
     void (*wake)(struct rdp_desktop *);
-    /* Connect again to a compositor that dropped the session and runs on,
-     * with a new `capture`; the keymap, its layout and the locks stay. On
-     * failure, a negative errno, `capture` is NULL and only reconnect(),
-     * children() and close() may follow. */
+    /* Connect again to a compositor that dropped the session and runs on.
+     * The keymap, layout, locks and client's clipboard offer stay. On
+     * failure, a negative errno, the capture and Wayland devices are closed.
+     * A layout switch or client departure can still update the saved state. */
     int (*reconnect)(struct rdp_desktop *);
     void (*reset_input)(struct rdp_desktop *);
     /* The kinds, RDP_CLIP_*, that the desktop's programs copied. */
