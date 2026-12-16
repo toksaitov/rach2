@@ -2,16 +2,20 @@
 { writeShellScript, coreutils, dbus, labwc, pulseaudio }:
 writeShellScript "rdp-xfce" ''
   set -eu
-  export PATH=/run/current-system/sw/bin:"$PATH"
+  if [ "$#" -eq 0 ]; then
+    exec ${dbus}/bin/dbus-run-session -- "$0" session
+  fi
+  export XDG_STATE_HOME="$HOME/.local/state"
+  export TERM=dumb
+  . /etc/set-environment
   for fragment in /etc/rach2/session.d/*; do
     [ -r "$fragment" ] && . "$fragment"
   done
   export XDG_CONFIG_HOME="$HOME/.config/rdp-xfce"
   export XDG_CACHE_HOME="$HOME/.cache/rdp-xfce"
-  export XDG_CONFIG_DIRS="/etc/xdg/rach2-xfce:/etc/xdg"
-  export XDG_DATA_DIRS="/run/current-system/sw/share"
+  export XDG_CONFIG_DIRS="/etc/xdg/rach2-xfce:$XDG_CONFIG_DIRS"
   export XDG_CURRENT_DESKTOP=XFCE XDG_MENU_PREFIX=xfce- DESKTOP_SESSION=xfce
-  export LANG="''${LANG:-C.UTF-8}"
+  export GDK_BACKEND=wayland,x11 QT_QPA_PLATFORM=wayland
   export WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=pixman
   export LABWC_UPDATE_ACTIVATION_ENV=0
   export PULSE_SERVER="unix:$XDG_RUNTIME_DIR/rdp-pulse" PULSE_RUNTIME_PATH="$XDG_RUNTIME_DIR"
@@ -33,6 +37,6 @@ writeShellScript "rdp-xfce" ''
     done
     echo 'rdp-xfce: the private audio server did not start' >&2
   ) &
-  exec ${dbus}/bin/dbus-run-session -- ${labwc}/bin/labwc \
+  exec ${labwc}/bin/labwc \
     --config-dir /etc/xdg/rach2-xfce/labwc --session xfce4-session >&2
 ''
