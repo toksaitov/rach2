@@ -88,3 +88,60 @@ The same Foot typing workload ran through an SSH forward on the isolated Tailsca
 In a separate boot for each path, the direct video run read 184 distinct frames in 9.9 seconds of motion, or 18.4 frames/s, with a longest interval of 111 ms. The DERP run read 29 distinct frames in 1.8 seconds of observed motion, or 15.2 frames/s within that interval, in its ten-second watch. Its longest interval between those frames was 310 ms. Neither run showed a torn picture.
 
 The matched Windows runs await sign-in. The targets require Windows' figures for the same client and workloads. GPU encoding, the Microsoft client matrix, scrolling and dragging remain to be tried.
+
+## UDP against TCP over the same line, 2026-12-16
+
+The two carry text equally fast while nothing is lost. Over 5% loss each way the slowest letters wait less by UDP: the p95 was lower in each of three rounds, and the median was the same.
+
+* Machine: the testing host's WSL itself, `rdpd` in a network namespace with `line.sh` there, so that the loss meets the server's own TCP and its own datagrams.
+* Server: at `4cb4cb0d73`, the memory desktop with AVC444v2, `-U on`.
+* Client: `rdp-measure` linked with the FreeRDP 3.34.2 of the server's package, since the one its own build pins has no UDP; 1366x768, `/multitransport:udp` for UDP and `-multitransport` for TCP.
+* Line: 60 ms round trip and 5 Mbit/s, with the loss given here in each direction: `line.sh -d 60 -r 5000 -l LOSS`.
+
+The first two rounds typed 100 letters a run, the third 90 on a new desktop. Every letter was answered. Each cell has the three rounds in order.
+
+| Loss | Transport | Median ms | p95 | p99 | Most |
+|---:|---|---|---|---|---|
+| 0% | TCP | 108, 110, 110 | 115, 117, 118 | 131, 138, 128 | 183, 142, 128 |
+| 0% | UDP | 111, 111, 110 | 125, 120, 117 | 131, 142, 129 | 136, 158, 129 |
+| 1% | TCP | 112, 113, 109 | 161, 214, 123 | 182, 299, 170 | 192, 512, 170 |
+| 1% | UDP | 108, 113, 112 | 114, 174, 171 | 181, 254, 257 | 190, 257, 257 |
+| 5% | TCP | 111, 116, 111 | 385, 317, 469 | 467, 680, 738 | 581, 690, 738 |
+| 5% | UDP | 112, 114, 111 | 253, 265, 291 | 340, 315, 759 | 480, 565, 759 |
+
+By the server's own count, over 5% loss 96, 76 and 106 frames in a thousand came late by TCP and 96, 48 and 63 by UDP. At 1% the rounds differ more than the transports do.
+
+These connections were never still for long. The server of this section did not hear the client's answers to its questions through the tunnel and ended a connection by UDP after six seconds without a change on the screen; `b6ae6d2b14` fixes that, and the case `udp_idle` checks it.
+
+## UDP on the installed system and through Tailscale, 2026-12-16
+
+UDP works on the installed system, for input as for pictures, and through a tailnet, directly and by a DERP relay. On a path with no added delay it is no faster than TCP there.
+
+* Server: Rach2 under KVM on the testing host at `b6ae6d2b14`, with `rach2.rdp.udp = "on"` and `openFirewall`. The client was FreeRDP 3.34.2.
+* With the private Xfce desktop, `rdp-probe` typed into Mousepad, copied the text and clicked. The log named the tunnel for the pictures, their answers, the keyboard and the pointer. A client with `-multitransport` then used TCP alone.
+* The tailnet was the private one of the tests, with the client's end as a program on the host that passes TCP and UDP on to the guest. The guest's ping found the direct path in one case and the relay in the other. The guest's `tailscale0` had an MTU of 1280 bytes.
+* Each run typed 80 letters on the memory desktop with `rdp-measure -q 100 -n 80 type`, 1366x768, AVC444v2, TCP and UDP in turn. Every letter was answered. Each cell has the three runs in order.
+
+| Path | Transport | Median ms | p95 | Most |
+|---|---|---|---|---|
+| direct | TCP | 23.8, 23.4, 24.4 | 25.0, 24.6, 37.2 | 30.2, 28.5, 50.3 |
+| direct | UDP | 24.2, 24.9, 23.8 | 26.4, 28.8, 31.0 | 224.0, 30.8, 224.0 |
+| DERP | TCP | 22.2, 23.6, 24.5 | 24.4, 27.0, 26.0 | 99.3, 40.1, 28.6 |
+| DERP | UDP | 23.6, 24.8, 24.0 | 27.8, 27.7, 25.3 | 72.1, 31.5, 27.7 |
+
+* The largest datagram was 1232 bytes each way in all six runs by UDP, which is what an MTU of 1280 leaves on IPv6, and `rdp-udp` dropped none.
+* One letter in each of two direct runs by UDP waited 224 ms. The cause was not traced.
+* Both ends were on one machine, so these runs say nothing of a relay that is far away.
+* No Microsoft client has tried the tunnel. UDP stays off by default until one has.
+
+## Two users at once, 2026-12-16
+
+At `3792f69a1e`, `tests/system/rdp/clients/sessions.py` passed on the installed system in QEMU with the private Xfce desktop: two accounts, each with a client of its own, both connected, and the local greeter up.
+
+* Each had a logind session, runtime directory, bus, compositor and sound server of its own, which the other could not open.
+* Keys, copied text and a tone reached only the desktop they were for.
+* Copied files and shared drives appeared only with the permission, for their own user, and went when it was taken back.
+* A restart of `rdpd` kept both desktops. A logout left no process, mount or directory of its session, and the other desktop kept its work.
+* A user logged in at the machine's own screen while both were connected.
+
+The check of one user, `check.py`, passed again on the Xfce desktop at that commit and on the memory desktop at `b6ae6d2b14`.
