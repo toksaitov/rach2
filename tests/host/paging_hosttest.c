@@ -456,6 +456,20 @@ int mem_may_take(int user_page)
     return 1;
 }
 
+/** 0: no memory controller charges a frame. */
+int mem_charge(uint32_t pages)
+{
+    (void)pages;
+    return 0;
+}
+
+/** Nothing: no frame has a charge to give back. */
+void mem_uncharge(int id, uint32_t pages)
+{
+    (void)id;
+    (void)pages;
+}
+
 /* The fault address the handler reads, which the fault rows set. */
 static uint32_t fault_cr2;
 
