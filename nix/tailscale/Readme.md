@@ -21,3 +21,7 @@ The NixOS daemon uses the system's resolver configuration. With openresolv it re
 ## Sources and license
 
 The two programs are the same static amd64 binaries [the GNU system stages](../../vendor/tailscale/Readme.md#sources-and-license). Keep the archive pin in `package.nix` with the vendor recipe's amd64 pin. The package installs the BSD license, patent notice and the bundled packages' licenses in `share/tailscale`.
+
+## Tests
+
+[The installed-network cases](../../tests/system/tailscale/installed/Readme.md) run in QEMU against an isolated control server. They need no sign-in to the owner's tailnet.
