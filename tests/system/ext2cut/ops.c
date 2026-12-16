@@ -7,7 +7,10 @@
  * attributes, among them a block shared by several files; O_TMPFILE files
  * named later or never; files removed while open; with fsync, fdatasync, a
  * directory's fsync and sync between, and, when asked, a nearly full volume
- * and memory pressure that makes the cache write back by itself.
+ * and memory pressure that makes the cache write back by itself; files added
+ * as Nix adds store paths, behind a lock file whose removal frees a block;
+ * and an end that has ext2 keep frees through a remount, an ENOSPC and a
+ * mount stopped by a fault.
  */
 
 #define _GNU_SOURCE
@@ -19,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/wait.h>
@@ -420,6 +424,56 @@ static void op_create(void)
         return;
     }
     require(close(fd) == 0, p);
+}
+
+/**
+ * Make file `k`, a free slot, as Nix adds a store path: a lock file beside
+ * it first, then the file, synced one time in `odds`, then the lock's name
+ * removed and a byte written into it, so that its close frees a block. Each
+ * free is one ext2 keeps while the volume has room (ext2.Readme.md). ENOSPC
+ * gives the file up.
+ */
+static void lock_round(int k, long odds)
+{
+    char p[192], lock[200];
+    int l, fd, ok;
+
+    obj[k] = (struct obj){'f', "", place(), next_id++, 1, 0, 0, -1, 0};
+    snprintf(obj[k].name, sizeof(obj[k].name), "%c.%x", who, obj[k].id);
+    path(k, p, sizeof(p));
+    snprintf(lock, sizeof(lock), "%s.lock", p);
+    l = open(lock, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (!done(l, 0, lock)) {
+        obj[k].kind = 0;
+        return;
+    }
+    fd = open(p, O_CREAT | O_EXCL | O_WRONLY, 0644);
+    if (done(fd, 0, p)) {
+        ok = put_records(fd, obj[k].id, obj[k].gen, 0, RECORD * (1 + pick(128)));
+        resize(k, fd);
+        if (ok && pick(odds) == 0) {
+            require(fsync(fd) == 0, p);
+            sync_up(k);
+            require(close(fd) == 0, p);
+            note(k);
+        } else {
+            require(close(fd) == 0, p);
+        }
+    } else {
+        obj[k].kind = 0;
+    }
+    require(unlink(lock) == 0, lock);
+    (void)done(write(l, "d", 1), 0, lock);
+    require(close(l) == 0, lock);
+}
+
+/** Add one to eight files in a row as Nix adds store paths. */
+static void op_lock(void)
+{
+    int n = 1 + (int)pick(8), k;
+
+    while (n-- > 0 && (k = fresh()) >= 0)
+        lock_round(k, 4);
 }
 
 /** Make a file with a block at offset 0 and behind some of the pointer
@@ -1139,6 +1193,7 @@ static struct {
     {"sync", 3, op_sync},
     {"unfill", 1, op_unfill},
     {"unshare", 2, op_unshare},
+    {"lock", 4, op_lock},
 };
 
 #define NOPS ((int)(sizeof(OPS) / sizeof(OPS[0])))
@@ -1263,6 +1318,123 @@ static long count_shared(void)
     return n;
 }
 
+/* The blocks past the reserved ones a volume must have free for ext2 to
+ * keep a free, EXT2_LATE_ROOM of ext2_internal.h. */
+#define LATE_ROOM 256
+
+/** Add `n` files as Nix does (`lock_round`), each synced one time in 16,
+ * and forget those not synced, so that the slots last. */
+static void rounds(int n)
+{
+    int k;
+
+    while (n-- > 0 && (k = fresh()) >= 0) {
+        lock_round(k, 16);
+        if (!obj[k].synced)
+            obj[k].kind = 0;
+    }
+}
+
+/** Append to /v/ballast until the volume has `room` blocks free past the
+ * reserved ones, or until ENOSPC when `room` is below 0. ext2 decides ENOSPC
+ * for a whole write, so a write it refuses is halved down to a block. */
+static void fill_to(long long room)
+{
+    static char buf[1 << 20];
+    struct statvfs sv;
+    long long want, most = sizeof(buf);
+    long rc;
+    int fd = open(VOLUME "/ballast", O_CREAT | O_WRONLY | O_APPEND, 0644);
+
+    require(fd >= 0, "ballast");
+    memset(buf, 'b', sizeof(buf));
+    for (;;) {
+        require(statvfs(VOLUME, &sv) == 0, "statvfs");
+        want = room < 0 ? most : ((long long)sv.f_bavail - room) * (long long)sv.f_frsize;
+        if (want <= 0)
+            break;
+        rc = write(fd, buf, want < most ? (size_t)want : (size_t)most);
+        if (rc < 0 && errno == ENOSPC && most > 4096) {
+            most /= 2;
+            continue;
+        }
+        if (rc < 0 && errno == ENOSPC)
+            break;
+        require(rc > 0, "write the ballast");
+    }
+    require(close(fd) == 0, "ballast");
+}
+
+/** Remount the volume with `flags` and the `errors=` policy of the load,
+ * and say so. */
+static void remount(unsigned long flags)
+{
+    const char *errors = strstr(cmdline, "cut.trap") != NULL ? "errors=remount-ro" : NULL;
+
+    require(mount("/dev/disk0", VOLUME, "ext2", MS_REMOUNT | flags, errors) == 0,
+            flags & MS_RDONLY ? "remount read-only" : "remount writable");
+    say("ext2cut: remounted %s\n", flags & MS_RDONLY ? "read-only" : "writable");
+}
+
+/**
+ * The end of the load under `cut.coda`, by the first process once the others
+ * have ended, for the frees ext2 keeps (ext2.Readme.md): a hundred files
+ * added as Nix adds them, more than the 64 frees a mount keeps; a remount
+ * read-only and back, and a hundred more; the volume filled to leave a few
+ * kept frees above ext2's room, forty files, and then filled to ENOSPC,
+ * which must make the kept frees and take their blocks, and the ballast cut
+ * back; and under `cut.trap`, thirty files, a failed read of the inode table
+ * block of /trap, which the host fails once and which stops the mount with
+ * frees kept, a sync of the stopped mount, a remount writable, and thirty
+ * files more.
+ */
+static void coda(long seed)
+{
+    struct statvfs sv;
+    struct stat st;
+    long long was;
+    char q[64];
+    int fd;
+
+    require(procs < 8, "cut.coda with eight processes");
+    me = procs;
+    who = (char)('a' + procs);
+    rng = (unsigned long long)seed * 0x9E3779B97F4A7C15ULL + (unsigned long long)procs + 1;
+    snprintf(area[0], sizeof(area[0]), VOLUME "/s0");
+    snprintf(area[1], sizeof(area[1]), VOLUME "/s1");
+    snprintf(area[2], sizeof(area[2]), VOLUME "/p%ld", procs);
+    snprintf(q, sizeof(q), VOLUME "/p%ld", procs);
+    if (!done(mkdir(q, 0755), 0, q))
+        snprintf(area[2], sizeof(area[2]), VOLUME "/s1");
+    rounds(100);
+    remount(MS_RDONLY);
+    fd = open(VOLUME "/s0/ro", O_CREAT | O_WRONLY, 0644);
+    require(fd < 0 && errno == EROFS, "a create on the volume read-only");
+    remount(0);
+    rounds(100);
+    was = stat(VOLUME "/ballast", &st) == 0 ? (long long)st.st_size : 0;
+    fill_to(LATE_ROOM + 48);
+    rounds(40);
+    fill_to(-1);
+    /* statfs counts kept frees free, so blocks free here are frees ENOSPC
+     * left kept. */
+    require(statvfs(VOLUME, &sv) == 0, "statvfs");
+    say("ext2cut: filled, %llu blocks free\n", (unsigned long long)sv.f_bfree);
+    require(sv.f_bfree < 8, "the kept frees made at ENOSPC");
+    require(truncate(VOLUME "/ballast", was) == 0, "cut the ballast back");
+    if (strstr(cmdline, "cut.trap") == NULL)
+        return;
+    rounds(30);
+    require(stat(VOLUME "/trap", &st) < 0 && errno == EIO, "the failed read of /trap");
+    fd = open(VOLUME "/s0/stopped", O_CREAT | O_WRONLY, 0644);
+    require(fd < 0 && errno == EROFS, "a create on the stopped mount");
+    sync();
+    say("ext2cut: stopped\n");
+    remount(0);
+    require(stat(VOLUME "/trap", &st) == 0, "/trap after the remount");
+    rounds(30);
+}
+
 /**
  * The load of cut.load=ops: `cut.procs=` processes of `cut.ops=` operations
  * each, drawn from `cut.seed=`, on two shared directories, /v/s0 and /v/s1,
@@ -1271,7 +1443,7 @@ static long count_shared(void)
  * volume nearly full; `cut.hog=` MiB of memory taken and given back without
  * end, and `cut.flusher`, which has the flusher write back every 50 ms,
  * make the cache write by itself. `cut.only=` narrows the operations to
- * those it names.
+ * those it names. `cut.coda` ends the load with `coda`.
  */
 void ops_load(void)
 {
@@ -1334,5 +1506,7 @@ void ops_load(void)
     }
     if (hogger > 0)
         require(kill(hogger, SIGKILL) == 0 && waitpid(hogger, NULL, 0) == hogger, "end the hog");
+    if (strstr(cmdline, "cut.coda") != NULL)
+        coda(seed);
     say("ext2cut: ops done\n");
 }

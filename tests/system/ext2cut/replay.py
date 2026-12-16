@@ -427,7 +427,7 @@ class Reader:
                 return [pattern("m", 0, i), pattern("x", 0, i)]
             if path in (moved_from(i), moved_to(i)):
                 return pattern("m", 0, i)
-        if re.fullmatch(r"/fill|/s[01]/fill\.\d{4}|/x/x\.[0-9a-f]+", path):
+        if re.fullmatch(r"/fill|/s[01]/fill\.\d{4}|/x/x\.[0-9a-f]+|/trap", path):
             return b""
         if path == "/ballast":
             return "ballast"
