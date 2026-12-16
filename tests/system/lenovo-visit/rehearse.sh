@@ -229,11 +229,29 @@ for row do
                         remote "bash '$guest' toolchains /run/toolchains" \
                             >> "$out/$row.check" 2>&1 || result=1
                         remote 'tar -cf - -C /run toolchains' > "$out/toolchains.tar"
+                        sh "$driver" login >> "$out/$row.check" 2>&1 || result=1
+                        for app in idea clion rider unityhub; do
+                            case $app in
+                                idea) title='IntelliJ IDEA User Agreement' ;;
+                                clion) title='CLion User Agreement' ;;
+                                rider) title='JetBrains Rider User Agreement' ;;
+                                unityhub) title='Unity Hub 4.0.3' ;;
+                            esac
+                            remote "bash '$guest' ide_window /run/ide-$app '$app' '$title'" \
+                                >> "$out/$row.check" 2>&1 || result=1
+                        done
+                        remote "bash '$guest' unity /run/unity" >> "$out/$row.check" 2>&1 || result=1
+                        remote 'tar -cf - -C /run ide-idea ide-clion ide-rider ide-unityhub unity' \
+                            > "$out/ide-desktop.tar"
                         ;;
                     graphics-apps)
                         remote "bash '$guest' java_and_blender /run/graphics-apps" \
                             >> "$out/$row.check" 2>&1 || result=1
-                        remote 'tar -cf - -C /run graphics-apps' > "$out/graphics-apps.tar"
+                        sh "$driver" login >> "$out/$row.check" 2>&1 || result=1
+                        remote "bash '$guest' prism /run/prism" >> "$out/$row.check" 2>&1 || result=1
+                        remote "bash '$guest' eevee /run/eevee llvmpipe" \
+                            >> "$out/$row.check" 2>&1 || result=1
+                        remote 'tar -cf - -C /run graphics-apps prism eevee' > "$out/graphics-apps.tar"
                         ;;
                 esac
             fi
