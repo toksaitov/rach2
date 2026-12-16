@@ -96,13 +96,6 @@ A driver that makes its own, as udmabuf does, keeps it.
 .It Pa /sys/class/ Ns Ar CLASS Ns Pa / Ns Ar NAME
 .It Pa /sys/dev/char/ Ns Ar MAJOR : Ns Ar MINOR
 Links to that directory.
-.It Pa /sys/class/tty/console/active
-The lines behind the console, as Linux lists them: an empty line, since
-the screen and COM1 behind
-.Pa /dev/console
-are no line of
-.Pa /dev ,
-so that systemd's getty generator adds no serial getty.
 .It Pa /sys/class/video4linux/video Ns Ar N
 .It Pa /sys/dev/char/81: Ns Ar N
 Links to a camera's node directory, below its device's or

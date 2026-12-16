@@ -308,7 +308,8 @@ static int classes(void)
         a.st_ino != b.st_ino) {
         return fail("/sys/class/mem/null");
     }
-    if (read_text("/sys/class/tty/console/active", text, sizeof(text)) < 0 ||
+    /* An empty `active` would send systemd to /dev for the console. */
+    if (access("/sys/class/tty/console/active", F_OK) == 0 ||
         !link_names("/sys/class/tty/console/subsystem", "tty")) {
         return fail("/sys/class/tty/console");
     }
