@@ -12,6 +12,10 @@
 #include "capture.h"
 #include "encoder.h"
 
+/* Pictures a named encoder may fail one after another before the run ends.
+ * The encoder codes an IDR after each, as it does in the server. */
+#define FAILURES 3
+
 struct run {
     struct rdp_capture *capture;
     const struct rdp_encoder_ops *encoder;
@@ -21,6 +25,8 @@ struct run {
     uint64_t late;
     uint64_t written;
     int fallback;
+    int failed;  /* pictures the named encoder failed */
+    int failing; /* of those, the ones since the last it coded */
 };
 
 /** Read CLOCK_MONOTONIC in nanoseconds. */
@@ -121,7 +127,11 @@ static int encode(struct run *run, const struct rdp_frame *frame, struct rdp_enc
     return rc;
 }
 
-/** Write both views in decoding order and record the stage ages of the picture. */
+/**
+ * Write both views in decoding order and record the stage ages of the
+ * picture. Returns 0, 1 when the named encoder failed the picture and the
+ * run goes on, or -errno.
+ */
 static int record(struct run *run, const struct rdp_frame *frame, uint64_t acquired)
 {
     struct rdp_encoded encoded;
@@ -130,8 +140,18 @@ static int record(struct run *run, const struct rdp_frame *frame, uint64_t acqui
     int rc, i;
 
     rc = encode(run, frame, &encoded);
+    if (rc && run->encoder && rc != -ENOMEM && ++run->failing < FAILURES) {
+        fprintf(stderr, "rdp-encodebench: frame %" PRIu64 ": %s: %s\n", frame->seq,
+                run->encoder->name, strerror(-rc));
+        run->failed++;
+        return 1;
+    }
     if (rc)
         return rc;
+    if (run->failing)
+        fprintf(stderr, "rdp-encodebench: frame %" PRIu64 ": %s: recovered, idr %d\n",
+                frame->seq, run->encoder->name, encoded.keyframe);
+    run->failing = 0;
     rc = rdp_encode_time(run->active, &time);
     if (rc)
         return rc;
@@ -176,7 +196,7 @@ static int measure(struct run *run, unsigned count)
         now = now_ns();
         rc = record(run, &frame, now);
         run->capture->ops->release(run->capture, &frame, rc == 0);
-        if (rc)
+        if (rc < 0)
             return rc;
         next += interval;
         now = now_ns();
@@ -190,10 +210,11 @@ static int measure(struct run *run, unsigned count)
     if (getrusage(RUSAGE_SELF, &usage) == 0)
         fprintf(stderr, "rdp-encodebench: result: %u frames, %" PRIu64 " us elapsed, "
                         "%ld.%06ld user s, %ld.%06ld system s, %" PRIu64 " bytes, "
-                        "%" PRIu64 " missed slots, %d fallbacks\n",
+                        "%" PRIu64 " missed slots, %d fallbacks, %d failed pictures\n",
                 count, (now_ns() - start) / 1000, (long)usage.ru_utime.tv_sec,
                 (long)usage.ru_utime.tv_usec, (long)usage.ru_stime.tv_sec,
-                (long)usage.ru_stime.tv_usec, run->written, run->late, run->fallback);
+                (long)usage.ru_stime.tv_usec, run->written, run->late, run->fallback,
+                run->failed);
     return 0;
 }
 
