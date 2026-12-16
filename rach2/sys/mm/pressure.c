@@ -204,6 +204,23 @@ uint32_t mem_reclaim(void)
     return got;
 }
 
+/** The caller holds the big lock and is marked as reclaiming, as in
+ * `mem_reclaim`. */
+uint32_t mem_reclaim_cache(uint32_t want)
+{
+    uint32_t got;
+
+    if (current_proc) {
+        current_proc->reclaiming++;
+    }
+    got = filecache_shrink(want);
+    if (current_proc) {
+        current_proc->reclaiming--;
+    }
+    reclaimed_frames += got;
+    return got;
+}
+
 int mem_short(void)
 {
     return !in_interrupt() && frame_free_count() < low_mark();

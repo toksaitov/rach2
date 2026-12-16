@@ -139,8 +139,9 @@ int mem_short(void);
  * uncharge: give back `pages` frames charged to `id`, from any context,
  *   with the frame allocator's lock held.
  * oom: for a refused fault, with the big lock: 1 when the calling process's
- *   group is at its limit and a victim inside it has been chosen, or is
- *   still exiting; 0 to leave the fault to the machine's own path.
+ *   group is at its limit and the file cache's reclaim has made room, or a
+ *   victim inside it has been chosen or is still exiting; 0 to leave the
+ *   fault to the machine's own path.
  */
 struct mem_charge_ops {
     int (*charge)(uint32_t pages);
@@ -148,6 +149,15 @@ struct mem_charge_ops {
     void (*uncharge)(int id, uint32_t pages);
     int (*oom)(void);
 };
+
+/**
+ * Drop up to `want` clean pages of the file cache, the least recently used
+ * first, whatever the free count: the reclaim a memory group's limit asks
+ * for before it ends a victim, since the cache's pages stay charged to the
+ * group that read them, as Linux's try_to_free_mem_cgroup_pages. The pages
+ * may be any group's. Returns the frames freed. With the big lock held.
+ */
+uint32_t mem_reclaim_cache(uint32_t want);
 
 /** Register the controller's charges at boot, and make the frame
  * allocator's table of the charge of each frame. Returns 0 or -ENOMEM. */
