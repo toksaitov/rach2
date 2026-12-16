@@ -32,9 +32,12 @@
 # socket with the console's login, `serial.log`, its record, `qmp`,
 # `sound.wav`, what the sound card played, and `port`, SSH's port.
 # RACH2_DESKTOP_KERNEL names another kernel than the tree's,
+# RACH2_DESKTOP_MEMORY another size of its memory than 8G,
 # RACH2_DESKTOP_DEVICES more options for QEMU, and RACH2_DESKTOP_SOUND another
 # of its sound backends: the one that writes the file has no microphone, and
-# `none` has a silent one.
+# `none` has a silent one. RACH2_DESKTOP_DISK names another disk, and
+# RACH2_DESKTOP_SEAT=none leaves out the graphics card, the keyboard, the
+# pointer and the sound card; its login window fails, and `start` returns.
 #
 # It needs qemu-system-x86_64, ssh and python3, and takes /dev/kvm when it is
 # there. The exit status is 0 when the command did its work, 1 when it failed
@@ -45,7 +48,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
 state=${RACH2_DESKTOP:-$repo/build/desktop}
-base=$repo/build/nix/desktop.disk
+base=${RACH2_DESKTOP_DISK:-$repo/build/nix/desktop.disk}
 kernel=${RACH2_DESKTOP_KERNEL:-$repo/build/x86_64/rach2/kernel}
 root=rach2.rootimage=GPTID=6e697873-7973-4d31-8000-000000000001,1:/nixos/root.ext2
 
@@ -92,16 +95,19 @@ start()
     accel="tcg -cpu max"
     [ ! -w /dev/kvm ] || accel="kvm -cpu host"
 
+    seat="-device virtio-vga,xres=1366,yres=768 -device qemu-xhci,id=xhci
+        -device usb-kbd,bus=xhci.0 -device usb-tablet,bus=xhci.0
+        -audiodev ${RACH2_DESKTOP_SOUND:-wav,path=sound.wav},id=sound
+        -device intel-hda -device hda-duplex,audiodev=sound"
+    [ "${RACH2_DESKTOP_SEAT:-}" != none ] || seat=
+
     # QEMU runs in the state's directory, where `shot` finds its picture.
     cd "$state"
     # shellcheck disable=SC2086
     setsid nohup qemu-system-x86_64 -nodefaults -no-reboot -display none \
-        -accel $accel -m 8G -smp 4 -kernel "$kernel" -append "$root $*" \
+        -accel $accel -m "${RACH2_DESKTOP_MEMORY:-8G}" -smp 4 -kernel "$kernel" -append "$root $*" \
         -drive file=disk.qcow2,format=qcow2,if=virtio \
-        -device virtio-vga,xres=1366,yres=768 -device qemu-xhci,id=xhci \
-        -device usb-kbd,bus=xhci.0 -device usb-tablet,bus=xhci.0 \
-        -audiodev "${RACH2_DESKTOP_SOUND:-wav,path=sound.wav},id=sound" -device intel-hda \
-        -device hda-duplex,audiodev=sound -device virtio-rng-pci \
+        $seat -device virtio-rng-pci \
         -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$(cat port)-:22" \
         -qmp unix:qmp,server=on,wait=off \
         -chardev socket,id=line,path=serial,server=on,wait=off,logfile=serial.log \
@@ -116,15 +122,16 @@ start()
         sleep 1
     done
     screen ssh 'systemctl is-system-running --wait || systemctl --failed --no-legend
-        until systemctl is-active -q desktop-greeter || grep -q rach2.desktop=console /proc/cmdline
-        do sleep 1; done' < /dev/null
+        until systemctl is-active -q desktop-greeter || systemctl is-failed -q desktop-greeter ||
+            grep -q rach2.desktop=console /proc/cmdline; do sleep 1; done' < /dev/null
     echo "desktop: started: ssh on 127.0.0.1 port $(cat port), the rest in $state"
 }
 
 # login NAME PASSWORD: fill in the window's two fields, each found by a click,
 # since the step before the name by Shift+Tab is the Shut Down button. A window
-# that has just come up can miss the first keys, so a password that starts no
-# session within ten seconds is typed again in place of what the fields hold.
+# that has just come up can miss the first keys, so a password that brings no
+# session of the account to the front within ten seconds is typed again in
+# place of what the fields hold.
 login()
 {
     screen ssh 'systemctl is-active -q desktop-greeter' < /dev/null ||
@@ -138,7 +145,8 @@ login()
         screen type "$2"
         screen keys ret
         if screen ssh "for i in 0 1 2 3 4 5 6 7 8 9; do
-                systemctl show -P ActiveState 'desktop-session@$1' | grep -q '^act' && exit; sleep 1
+                front=\$(loginctl show-seat seat0 -P ActiveSession)
+                [ \"\$(loginctl show-session \"\$front\" -P Name)\" = '$1' ] && exit; sleep 1
             done; exit 1" < /dev/null; then
             echo "$1" > "$state/account"
             screen ssh "until pgrep -u '$1' xfce4-panel > /dev/null; do
@@ -150,6 +158,9 @@ login()
     fail "the login window did not log $1 in"
 }
 
+# app COMMAND...: start it as the session's menu would. A login shell gives it
+# the account's PATH, and puts the system's language in place of the session's,
+# which the user's systemd still has.
 app()
 {
     line=
@@ -158,7 +169,8 @@ app()
     done
     screen ssh "systemd-run -q --user --machine=$(cat "$state/account")@ --collect \
         -p ExitType=cgroup -- \
-        /run/current-system/sw/bin/bash -lc 'exec \"\$@\"' app $line" < /dev/null
+        /run/current-system/sw/bin/bash -lc 'export \"\$(systemctl --user show-environment |
+            grep ^LANG=)\"; exec \"\$@\"' app $line" < /dev/null
 }
 
 stop()

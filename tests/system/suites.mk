@@ -2027,6 +2027,18 @@ $(IMAGES_DIR)/nix-init/%.disk: tests/system/nixinit_disk.sh $(NIXINIT_BIN) $(BUS
 # They are the cases of tests/cases/host.installed-tailscale.json, each a case
 # of tests/system/tailscale/installed/check.py on a disk that mk/nix-system.mk
 # has it prepare, or on the GNU test disk.
+
+# `tests/run installed-desktop`: the installed system's desktop, used by its
+# keyboard and pointer: a login, a logout and a second login with the
+# keyring's secret kept; sound played, recorded and turned down; files and
+# settings through the portals, and Debian's programs from the menu; Kyrgyz
+# and Russian menus and three keyboards; two accounts at once, the devices
+# with the one in front; a refused password and sessions that fail, with the
+# window back after each; a boot to the console; and a machine with no
+# graphics, sound or keyboard. They are the cases of
+# tests/cases/host.installed-desktop.json, each a case of
+# tests/system/installed-desktop/check.py on a disk that mk/nix-system.mk has
+# Nix build.
 build/tests/cases/host/nixcheck: tests/cases/host/nixcheck.c \
     tests/cases/host/native.c tests/cases/host/native.h \
     $(filter-out tests/cases/host/host.c tests/cases/host/sanitizer_tool.c tools/etude/json.c utils/sha256.c,$(ETUDE_HOSTCASE_SRC))

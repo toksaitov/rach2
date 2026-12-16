@@ -1,0 +1,207 @@
+{
+  "schema_version": 1,
+  "family_id": "host.installed-desktop",
+  "summary": "the installed system's desktop on Rach2, used by its keyboard and pointer and judged by its own answers and by what its sound card played",
+  "cases": [
+    {
+      "case_id": "host.installed-desktop.session",
+      "behavior": "an account logs in at the window, keeps a secret, logs out and finds the secret at its second login",
+      "units": ["nix/desktop", "nix-init", "tests/system/installed-desktop/check.py"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["installed-desktop", "session"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3", "ssh"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its overlay of the disk, whose directory it keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "the system and the account's services are up with no failed unit; the keyring takes a secret without asking; the login window comes back after the logout; and the second login's keyring has the secret unlocked", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "gap": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 4563402752, "disk_bytes": 4294967296, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "desktop-check-disk", "node": "nix/desktop-check.disk", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.installed-desktop.sound",
+      "behavior": "a program plays and another records through PipeWire, and the panel's slider sets the volume",
+      "units": ["nix/desktop", "nix-init", "tests/system/installed-desktop/check.py"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["installed-desktop", "sound"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3", "ssh"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its overlay of the disk, whose directory it keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "what QEMU's sound card played holds the tone at its pitch and for no less than eight tenths of its length; a click on the middle of the panel's slider sets the sink's volume near a half; and with a silent microphone a recording of two seconds is whole", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "gap": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 4563402752, "disk_bytes": 4294967296, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "desktop-check-disk", "node": "nix/desktop-check.disk", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.installed-desktop.programs",
+      "behavior": "programs reach files and settings through the portals, and another distribution's programs run unchanged",
+      "units": ["nix/desktop", "nix-init", "tests/system/installed-desktop/check.py"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["installed-desktop", "programs"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3", "ssh"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its overlay of the disk, whose directory it keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "a file and a directory given to the document portal are read, written, renamed and removed through its FUSE mount; the settings portal says the desktop is dark; the file chooser returns the file a user types; Debian's xterm starts from the menu; and its 32-bit eglinfo finds a renderer", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "gap": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 4563402752, "disk_bytes": 4294967296, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "desktop-check-disk", "node": "nix/desktop-check.disk", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.installed-desktop.languages",
+      "behavior": "a user changes the language of the desktop and types on three keyboards",
+      "units": ["nix/desktop", "nix-init", "tests/system/installed-desktop/check.py"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["installed-desktop", "languages"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3", "ssh"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its overlay of the disk, whose directory it keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "after each choice in the language window the next session has Kyrgyz, then Russian; and a file with a Kyrgyz name, saved from the editor, holds the English, Russian and Kyrgyz words typed", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "gap": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 4563402752, "disk_bytes": 4294967296, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "desktop-check-disk", "node": "nix/desktop-check.disk", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.installed-desktop.accounts",
+      "behavior": "two accounts have a graphical session each",
+      "units": ["nix/desktop", "nix-init", "tests/system/installed-desktop/check.py"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["installed-desktop", "accounts"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3", "ssh"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its overlay of the disk, whose directory it keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "the sound device, the card and the keys belong to the account in front; and a login at the window to an account whose session already runs brings that session, with its open windows, to the front", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "gap": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 4563402752, "disk_bytes": 4294967296, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "desktop-check-disk", "node": "nix/desktop-check.disk", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.installed-desktop.recovery",
+      "behavior": "a refused password and a session that fails lead back to the login window",
+      "units": ["nix/desktop", "nix-init", "tests/system/installed-desktop/check.py"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["installed-desktop", "recovery"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3", "ssh"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its overlay of the disk, whose directory it keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "a wrong password is refused with no unit failed; a session without its compositor's files, and one whose compositor is killed, end at the login window; and the login after each reaches the desktop", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "gap": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 4563402752, "disk_bytes": 4294967296, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "desktop-check-disk", "node": "nix/desktop-check.disk", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.installed-desktop.console",
+      "behavior": "a boot that asks for the console has it and no login window",
+      "units": ["nix/desktop", "nix-init", "tests/system/installed-desktop/check.py"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["installed-desktop", "console"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3", "ssh"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its overlay of the disk, whose directory it keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "root and the ordinary account log in on the serial line with the development passwords, and the ordinary account over SSH with its key", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "gap": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 4563402752, "disk_bytes": 4294967296, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "desktop-check-disk", "node": "nix/desktop-check.disk", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.installed-desktop.bare",
+      "behavior": "a machine with no graphics, sound, keyboard or pointer still runs",
+      "units": ["nix/desktop", "nix-init", "tests/system/installed-desktop/check.py"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["installed-desktop", "bare"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3", "ssh"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its overlay of the disk, whose directory it keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "the login window's unit is the only one that failed, root reaches the machine over SSH, and root logs in on the serial line", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "gap": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 4563402752, "disk_bytes": 4294967296, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "desktop-check-disk", "node": "nix/desktop-check.disk", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    }
+  ]
+}

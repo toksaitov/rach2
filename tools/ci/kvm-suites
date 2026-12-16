@@ -37,9 +37,10 @@
 # The nix-boot suite restarts a machine through GRUB at each step of a
 # publication, some hundred boots in its two longest cases. nix-generations
 # does the same with systemd as process 1, where a case takes three minutes
-# under TCG and its longest half an hour; nix-systemd, nix-containers and
-# installed-tailscale boot the same system, whose units, or Docker's and
-# containerd's shims and builds, run on four processors.
+# under TCG and its longest half an hour; nix-systemd, nix-containers,
+# installed-tailscale and installed-desktop boot the same system, whose units,
+# Docker's and containerd's shims and builds, or desktop drawn by llvmpipe,
+# run on four processors.
 # The netguest suite boots its FreeBSD and Debian gateways under Rach2's KVM
 # inside a guest its Readme gives KVM; with Rach2 under TCG the FreeBSD
 # guest is emulated twice and its cases lost the guest in the release's run
@@ -176,6 +177,7 @@ nix-systemd
 nix-generations
 nix-containers
 installed-tailscale
+installed-desktop
 host
 etudeexec
 ext2stop

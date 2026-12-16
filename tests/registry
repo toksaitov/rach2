@@ -104,6 +104,7 @@ nix-systemd|qemu,qemu-img,python3,ssh,nix-build,mke2fs,debugfs,sfdisk,unshare|fu
 nix-generations|qemu,qemu-img,python3,nix-build,mke2fs,debugfs,sfdisk,unshare|full||4096|x86_64
 nix-containers|qemu,qemu-img,python3,nix-build,mke2fs,debugfs,sfdisk,unshare|full||4096|x86_64
 installed-tailscale|qemu,qemu-img,python3,ssh,ssh-keygen,nix-build,mke2fs,debugfs,sfdisk,unshare|full||4096|x86_64
+installed-desktop|qemu,qemu-img,python3,ssh,nix-build,mke2fs,debugfs,sfdisk,unshare|full||4096|x86_64
 bigmem|qemu|full||8320|x86_64
 memory|qemu|core||4096
 parts|qemu,mformat,mtype|core
