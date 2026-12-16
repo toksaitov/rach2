@@ -927,10 +927,11 @@ static int cut_off(const struct socket *s)
  * any other is -EADDRNOTAVAIL, as on Linux. A sockaddr shorter than the 8
  * bytes read is -EINVAL, and nothing past what the caller declared is read.
  * A TCP or UDP socket of a network namespace other than the first binds to
- * any, to an IPv4 address of its namespace's interfaces, or to 127/8 while
- * its `lo` has an address (`socket_ns_reaches`, `net_addr_local_in`), and
- * any other is -EADDRNOTAVAIL; a raw or packet socket there binds, and
- * nothing is delivered to it.
+ * any, to an address of either family of its namespace's interfaces, to
+ * 127/8 while its `lo` has 127.0.0.1 or to ::1 while `lo` has ::1
+ * (`socket_ns_reaches`, `net_addr_local_in`), and any other is
+ * -EADDRNOTAVAIL; a raw or packet socket there binds, and nothing is
+ * delivered to it.
  *
  * A packet socket binds to an interface and has no port: the address is a
  * sockaddr_ll, and the bind is what puts the socket in the delivery table. A

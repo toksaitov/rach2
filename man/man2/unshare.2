@@ -74,8 +74,9 @@ with
 .Dv SIOCSIFFLAGS
 or
 .Dv RTM_NEWLINK ,
-which gives it 127.0.0.1/8 when it has no address, or adds that address
-with
+which gives it 127.0.0.1/8 when it has no IPv4 address and
+.Ql ::1/128
+unless IPv6 is disabled on it, or adds either address with
 .Dv RTM_NEWADDR .
 It makes TUN and TAP interfaces there with
 .Xr tap 4 ,
@@ -89,16 +90,22 @@ interfaces made or moved into it are removed and the others go back to
 the first namespace.
 A datagram a TUN or TAP of the namespace receives is delivered to the
 namespace's sockets.
-Its TCP and UDP sockets send to 127/8 within the namespace alone, and to
-any other address, IPv6 included, fail with
-.Er ENETUNREACH ,
-as does a raw socket's send.
-An IPv6 socket there names no interface: a group join,
+Its TCP and UDP sockets of either family bind, connect and send by the
+namespace's own interfaces, addresses, routes and rules: to 127/8 while its
+.Ql lo
+has 127.0.0.1, to
+.Ql ::1
+while it has that address, and to any other address through the
+namespace's other interfaces, such as a veth end on a bridge.
+An IPv6 socket there names the namespace's interfaces alone: a group join,
 .Dv IPV6_MULTICAST_IF ,
 an
 .Dv IPV6_PKTINFO
-interface and a scope id fail with
+interface and a scope id that name another namespace's interface fail with
 .Er ENODEV .
+A raw or packet socket there, an ICMP datagram socket among them, binds
+but receives nothing, and its connect and send fail with
+.Er ENETUNREACH .
 .Pa /proc/net
 and
 .Pa /sys/class/net
@@ -283,7 +290,4 @@ A user or PID namespace would be nested past the limit.
 .Sh STANDARDS
 These are Linux calls.
 Linux also has time namespaces, which this kernel has not, and its
-network namespaces have IPv6 on their loopback interface and send by their
-routes, where one here has IPv4 on its
-.Ql lo
-alone and sends to 127/8 alone.
+network namespaces carry raw and packet sockets, which one here does not.
