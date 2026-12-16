@@ -58,8 +58,9 @@ class Desk:
             raise RuntimeError(f"the held client of {self.user} went wrong")
 
     def run(self, command):
-        """Run a shell command in this user's desktop and return its output."""
-        return self.guest.command(f"/run/as {self.user} sh -c {quote(command)}")
+        """Run a shell command in this user's desktop and return its output. It
+        stops at its first failure, so that each line of a script is a check."""
+        return self.guest.command(f"/run/as {self.user} sh -ec {quote(command)}")
 
     def fails(self, command, reason):
         """Require a shell command in this user's desktop to fail, saying why."""
