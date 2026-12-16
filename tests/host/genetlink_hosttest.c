@@ -185,6 +185,14 @@ int nd6_conf_get(int which, int key, int32_t *value)
     *value = 0;
     return 0;
 }
+/** No IPv4 forwarding option is enabled in this model. */
+int netconf4_conf_get(int which, int key, int32_t *value)
+{
+    (void)which;
+    (void)key;
+    *value = 0;
+    return 0;
+}
 /** Model arp_forget with no addresses, routes or sockets. */
 int arp_forget(struct netdev *nd, uint32_t ip)
 {

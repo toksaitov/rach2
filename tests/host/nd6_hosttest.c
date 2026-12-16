@@ -54,6 +54,12 @@ struct netdev *netdev_at(int n)
     return n == 0 ? &eth0 : n == 1 ? &wlan0 : 0;
 }
 
+/** The model's interface of index `index`, of its only namespace. */
+struct netdev *netdev_seen_by_index(int index)
+{
+    return netdev_by_index(index);
+}
+
 /** The first card. */
 struct netdev *netdev_first(void)
 {
