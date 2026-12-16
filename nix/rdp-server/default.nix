@@ -26,7 +26,16 @@ in
     port = lib.mkOption {
       type = lib.types.ints.between 1 65535;
       default = 3389;
-      description = "TCP port of the listener.";
+      description = "Port of the listener, TCP and, where udp has it, UDP.";
+    };
+    udp = lib.mkOption {
+      type = lib.types.enum [ "off" "auto" "on" ];
+      default = "off";
+      description = ''
+        Whether a client that can is offered a UDP tunnel for its pictures and
+        input: never, when the earlier connections on its path speak for it,
+        or always.
+      '';
     };
     maxFrameRate = lib.mkOption {
       type = lib.types.enum [ 30 60 ];
@@ -44,7 +53,7 @@ in
       example = "/dev/dri/renderD128";
       description = "The DRM render node for VA-API encoding. Null selects software.";
     };
-    openFirewall = lib.mkEnableOption "the remote desktop TCP port in the firewall";
+    openFirewall = lib.mkEnableOption "the remote desktop port in the firewall";
   };
 
   config = lib.mkIf cfg.enable {
@@ -55,6 +64,8 @@ in
       group = if cfg.renderNode != null then "render" else "rdp";
     };
     networking.firewall.allowedTCPPorts = lib.optional cfg.openFirewall cfg.port;
+    networking.firewall.allowedUDPPorts =
+      lib.optional (cfg.openFirewall && cfg.udp != "off") cfg.port;
 
     systemd.services.rdpd = {
       description = "Remote Desktop Protocol listener";
@@ -81,6 +92,7 @@ in
           "-p" (toString cfg.port)
           "-F" (toString cfg.maxFrameRate)
           "-d" cfg.desktop
+          "-U" cfg.udp
           "-P" "/run/rdpd.pid"
         ] ++ lib.optionals (cfg.listenAddress != null) [ "-a" cfg.listenAddress ])}
       '';

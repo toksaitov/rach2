@@ -17,10 +17,12 @@
 .Op Fl r Ar rundir
 .Op Fl P Ar pidfile
 .Op Fl F Ar fps
+.Op Fl U Cm off | auto | on
 .Sh DESCRIPTION
 .Nm
-listens for RDP clients over TCP, from before anyone logs in at the
-machine.
+listens for RDP clients over TCP, and for their datagrams over UDP where
+.Fl U
+has it, from before anyone logs in at the machine.
 Each client gets a process of its own,
 .Nm rdp-connection ,
 which runs as an unprivileged account and speaks TLS, the protocol and
@@ -76,6 +78,20 @@ and four, as the frames' round trips and the client's queue allow.
 While the link can take no frame, the connection asks the session for
 none; the next it sends is the desktop as it is then, never an older
 picture.
+Where
+.Fl U
+has it, a client that can is offered a UDP tunnel beside its TCP
+connection.
+Once the tunnel is ready the pictures go through it, and so do the keys
+and the pointer of a client that has the Core Input channel.
+Another process,
+.Nm rdp-udp ,
+owns the UDP port and hands each client's datagrams to its connection.
+A tunnel that fails before the pictures moved leaves the connection on
+TCP.
+One that fails later ends the connection; the client connects again and
+finds its desktop, over TCP.
+.Pp
 Keys and the pointer are served before frames.
 Keys follow the layout the client names: US English, Russian or Kyrgyz,
 and characters an input method types arrive as they are.
@@ -117,14 +133,17 @@ Send at most 30 frames a second by default, or 60 when selected.
 The certificate's private key, in PEM.
 .It Fl L Ar libexec
 The directory of
-.Nm rdp-connection
+.Nm rdp-connection ,
+.Nm rdp-session
 and
-.Nm rdp-session ;
+.Nm rdp-udp ;
 by default the directory of
 .Nm
 itself.
 .It Fl p Ar port
-The TCP port, 3389 by default.
+The port, 3389 by default, of TCP and of UDP where
+.Fl U
+has it.
 Port 0 lets the kernel choose one, which the log names.
 .It Fl P Ar pidfile
 Write the process ID here, for
@@ -132,6 +151,18 @@ Write the process ID here, for
 .It Fl r Ar rundir
 The run directory, by default
 .Pa /run/rdp .
+.It Fl U Cm off | auto | on
+Offer clients UDP never, which is the default, always, or as the path's
+earlier connections speak for it.
+A path is a user and the address the client connects from.
+With
+.Cm auto
+the first connection on a path tries UDP, the next one TCP, and each
+after them the one whose pictures were answered sooner, with fewer late
+and the line held back less.
+A measurement counts for a day.
+After a tunnel failed the path stays on TCP for a minute, and twice as
+long after each further failure, up to an hour.
 .It Fl u Ar user
 The account the connections run as when
 .Nm
@@ -194,11 +225,28 @@ The encoder that supplied a frame to the graphics pipeline.
 .It rdp-connection: Ar pid user : No frames: Ar figures
 The frames sent and given back unsent, the bytes, the smoothed round trip,
 the most frames in flight and the H.264 rate, every minute and at the end.
+.It rdpd: connection Ar pid : No UDP offered: Ar reason
+.It rdpd: connection Ar pid : No TCP alone: Ar reason
+The choice for this connection, and what it rests on.
+.It rdp-connection: Ar pid user : No UDP: Ar state
+The tunnel was offered, the client's first datagram came, the client
+proved its cookie, the tunnel is ready, or it is lost.
+.It rdp-connection: Ar pid user : No the pictures go by UDP
+.It rdp-connection: Ar pid user : No the keyboard comes by Ar way
+.It rdp-connection: Ar pid user : No the pointer comes by Ar way
+The way is the main connection, Core Input over TCP or Core Input over
+UDP.
+.It rdp-connection: Ar pid user : No path: Ar figures
+What a transport measured: its frames, how soon they were answered, how
+many came late, how long the line was held back, and both round trips.
+.It rdp-udp: connection Ar pid : Ar figures
+The datagrams each way and the largest of them.
 .El
 .Sh SEE ALSO
 .Xr rdp-cred 8
 .Sh STANDARDS
 [MS-RDPBCGR], [MS-CSSP], [MS-NLMP], [MS-RDPEGFX], [MS-RDPEA],
-[MS-RDPEAI], [MS-RDPECLIP] and [MS-RDPEDISP], Microsoft's open
-specifications of the protocol, its security, graphics, sound, microphone,
-clipboard and display control.
+[MS-RDPEAI], [MS-RDPECLIP], [MS-RDPEDISP], [MS-RDPECI], [MS-RDPEMT],
+[MS-RDPEUDP] and [MS-RDPEUDP2], Microsoft's open specifications of the
+protocol, its security, graphics, sound, microphone, clipboard, display
+control, input channel and UDP transport.

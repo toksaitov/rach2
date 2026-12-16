@@ -1,6 +1,6 @@
 # The RDP server
 
-`rdp/` serves a desktop over Microsoft's Remote Desktop Protocol. The protocol, TLS, network-level authentication, compression and rate control run in user programs, on Linux now and on Rach2 alike: [rdpd(8)](../man/man8/rdpd.8), a small service that listens before anyone logs in, keeps the users' RDP credentials and starts their sessions; one unprivileged process for each connection, built on the pinned [FreeRDP](../vendor/freerdp/Readme.md); and one session for each user, which keeps the desktop between connections. The desktop's frames come through the capture interface of [`capture/capture.h`](capture/capture.h), whose sources are a compositor, PipeWire, or a desktop drawn in memory, and its pictures are coded by the encoders the same header describes.
+`rdp/` serves a desktop over Microsoft's Remote Desktop Protocol. The protocol, TLS, network-level authentication, compression and rate control run in user programs, on Linux now and on Rach2 alike: [rdpd(8)](../man/man8/rdpd.8), a small service that listens before anyone logs in, keeps the users' RDP credentials and starts their sessions; one unprivileged process for each connection and one for the UDP port, built on the pinned [FreeRDP](../vendor/freerdp/Readme.md); and one session for each user, which keeps the desktop between connections. The desktop's frames come through the capture interface of [`capture/capture.h`](capture/capture.h), whose sources are a compositor, PipeWire, or a desktop drawn in memory, and its pictures are coded by the encoders the same header describes.
 
 ## Use
 
@@ -25,6 +25,8 @@ build/rdp/rdpd -c cert.pem -k key.pem -a 127.0.0.1 -p 0 -f creds -r run -P rdpd.
 On the installed system set `rach2.rdp.enable = true` and switch to the new generation. Put the certificate chain and private key in `/var/lib/rdp/cert.pem` and `/var/lib/rdp/key.pem`, or set `rach2.rdp.certificate` and `rach2.rdp.key` to their absolute paths. Create `/var/lib/rdp` with mode 0700, keep the private key readable only by root, and use `rdp-cred add USER` as root to enrol a user. Run `systemctl start rdpd` after placing the files. On subsequent boots the listener starts whenever both files exist, before any local login. The firewall opens its TCP port only with `rach2.rdp.openFirewall = true` or an explicit firewall rule. A root in memory keeps `/var/lib/rdp`, including enrolments.
 
 On an installed system with the desktop enabled, each enrolled user gets a private Xfce session on a headless labwc output. Its keyboard, pointer, text clipboard and sound belong to that session. Disconnecting leaves its windows open. Set `rach2.rdp.renderNode = "/dev/dri/renderD128"` to try VA-API before software. The listener's connection account then uses the render group. The active codec and encoder are in `journalctl -b -u rdpd`.
+
+`rach2.rdp.udp` decides whether a client that can is offered UDP for its pictures and input: `"off"`, the default, `"auto"`, which measures both transports on each client's path and takes the better, or `"on"`. With `openFirewall` it opens the UDP port too. `"off"` is the one to compare the others with.
 
 The standalone listener defaults to `memory`, a page drawn in memory. Its bar names the user and keyboard layout, typed text goes onto the page, each click leaves a mark of its button's colour (red, green, blue), Ctrl+C copies the page to the clipboard, Ctrl+V pastes the client's clipboard, F5 plays a tone, and Ctrl+Shift+Q logs out. Set `rach2.rdp.desktop = "memory"` to use it on an installed desktop.
 
@@ -58,7 +60,7 @@ The credentials file is `NAME:UID:HASH[:PERMS]` a line, as [rdp-cred(8)](../man/
 
 The XML files in `capture/` are the upstream wlroots and wlr-protocols descriptions, with their licenses in the files.
 
-The protocol is FreeRDP's, 3.34.2, with OpenH264 2.7.0 for H.264 in software, built by [`vendor/freerdp/`](../vendor/freerdp/Readme.md) with four local patches, which its Readme describes. Both are pinned in `vendor/gnu/sources-extra.txt`. The memory desktop draws with GNU Unifont through [`term/unifont.c`](../term/unifont.c).
+The protocol is FreeRDP's, 3.34.2, with OpenH264 2.7.0 for H.264 in software, built by [`vendor/freerdp/`](../vendor/freerdp/Readme.md) with five local patches, which its Readme describes. Both are pinned in `vendor/gnu/sources-extra.txt`. The memory desktop draws with GNU Unifont through [`term/unifont.c`](../term/unifont.c).
 
 ## Design
 
@@ -88,6 +90,18 @@ The client's acknowledgements govern the frames. At most `in_flight_max` frames,
 
 Keys, the pointer and the client's other input are read before frames on every turn of the loop. The pointer's shape goes as a cursor, up to 96 pixels as a colour pointer and larger as a large pointer.
 
+### UDP
+
+A client may carry its dynamic channels through a UDP tunnel beside the TCP connection ([MS-RDPEMT]), in which a lost packet holds back less than TCP's: RDP-UDP2, version 3 of the transport, with TLS inside and every lost datagram sent again. FreeRDP speaks all of it. Offered a tunnel, the client repeats a random cookie's hash in its first datagram and the cookie itself under TLS, so that no other client can take the tunnel. Once both sides have it, Soft-Sync moves all the open channels at once, the graphics pipeline and Core Input ([MS-RDPECI]) among them. The clipboard, the sound and the logon stay on TCP, and so does the input of a client without Core Input. The log names the transport that each kind came by as it came.
+
+`rdp-udp` owns the UDP port, as the same unprivileged account as the connections. `rdpd` binds the port beside each TCP socket, starts `rdp-udp` with the first tunnel, and for each tunnel makes a socket pair, one end for the connection and one for `rdp-udp` with the cookie's hash and the client's address. [`udp/relay.c`](udp/relay.c) reads of a datagram only the hash in a first one, takes it only from the address of the TCP client, and then goes by its source; it answers from the address the client wrote to. A connection never holds the shared port, and the program that reads strangers' datagrams holds no key.
+
+A datagram is at most 1,232 bytes, which is what IPv6 leaves of the 1,280 bytes that a tunnel such as Tailscale's carries; IPv4 would leave 1,252. The client and the server agree on the size in datagrams as long as that, so that a path which cannot carry them fails before anything uses it. Datagrams go with Don't Fragment set. A client that sends longer ones is read up to 2,304 bytes.
+
+The channels cannot move back. A tunnel refused or lost before Soft-Sync leaves the connection on TCP as it was. One lost after it takes the pictures with it: the connection asks both paths a question every two seconds, gives up a tunnel that has been silent for four while TCP answers, and ends, and the client connects again to the same desktop. A change of the client's address or port counts as a loss, since RDP-UDP2 names no connection that could be found again. `rdpd` then keeps the path, a user at an address, on TCP: for a minute, and twice as long after each further failure, up to an hour.
+
+With `-U auto`, [`udp/choice.c`](udp/choice.c) chooses. Each connection reports how long its frames took to be answered, how many came late and how much of the time the line was held back. The first connection on a path tries UDP, the second TCP, and then the one that measured better is taken, and left only for one that is better by a fifth. One frame in a thousand late, or a thousandth of the time held back, weighs as much as a millisecond on every frame. A measurement lasts a day.
+
 ### Channels
 
 * Clipboard ([MS-RDPECLIP]): text in both directions as `CF_UNICODETEXT`. The server offers local text to the client and sends it on request. The private Wayland desktop claims the selection when the client offers text and supplies it when a program pastes.
@@ -109,7 +123,7 @@ The encoder and its measurement tool need pkg-config modules `libavcodec`, `liba
 ## Limits
 
 * The Xfce session has a private output and playback sink. Microphone input is available to the memory desktop. The machine's own screen is refused even with the `screen` permission.
-* TCP only; FreeRDP's server UDP is not offered.
+* UDP is off unless it is asked for. It has been tried with FreeRDP's client alone, which has no Core Input; the tests' client adds it. Only the reliable tunnel is offered, and only to a client that has Soft-Sync.
 * One session a user, and a user's connections take turns at it.
 * A client must take 32-bit colour or the graphics pipeline.
 * The microphone is taken only as 48 kHz mono PCM, and sound is sent only as 48 kHz stereo PCM; a client with neither gets none.
@@ -118,12 +132,13 @@ The encoder and its measurement tool need pkg-config modules `libavcodec`, `liba
 
 ## Tests
 
-`tests/run rdp` runs the server's cases over TCP on the loopback, the assertions of [`host.rdp.json`](../tests/cases/host.rdp.json), each with an `rdpd` of its own, a test certificate and a credential made for the run. `rdp-probe`, a FreeRDP client with a screen, sound card and microphone in memory, logs in with FreeRDP's own command line and runs a script of actions and checks; `rdp-relay` makes a slow link. The cases:
+`tests/run rdp` runs the server's cases on the loopback, the assertions of [`host.rdp.json`](../tests/cases/host.rdp.json), each with an `rdpd` of its own, a test certificate and a credential made for the run. `rdp-probe`, a FreeRDP client with a screen, sound card and microphone in memory, logs in with FreeRDP's own command line and runs a script of actions and checks; `rdp-relay` makes a slow link, and loses, cuts and counts what TCP and UDP carry over it. The cases:
 
 * Logon and refusals: a logon reaches the desktop; a wrong password, a user without a credential, a revoked credential (which also ends the live connection), an account made again, a credentials file others can read, an untrusted or wrongly pinned certificate (before any password is sent), and the machine's screen with and without the permission are each refused with no desktop.
 * Input: keys, Shift, Backspace and the wheel, the three buttons' marks, Unicode typing in Russian and Kyrgyz, and the Russian and Kyrgyz layouts by scan code.
 * Channels: the clipboard both ways, sound, the microphone refused and then allowed, and a resize.
 * Graphics: each codec, AVC444v2, AVC444, AVC420 by a thin client and by version 8.1, Progressive, Planar and bitmaps, draws the desktop; AVC444v2 keeps the colours at widths of 1366 and 1360 pixels, which are no multiples of 32; a burst of 200 clicks with the client not reading leaves the picture caught up; over a link of 120 ms and 200 kbit/s the picture follows the input and the server measures the delay; and at the lowest rate, where OpenH264 skips pictures, every mark clicked reaches the client, whose screen is then what a new connection shows.
 * Sessions: automatic reconnection after the connection's process is killed, an ordinary second logon, a connection that replaces another, a logout that ends the session and gives the next logon a fresh desktop, and a killed connection that leaves `rdpd` and the session alive with the work in it.
+* UDP: the pictures, their answers, the keyboard and the pointer each go through the tunnel, by the server's account and by the relay's count; a client that declines UDP or cannot move is served over TCP; datagrams refused, cut off before and after the channels moved, or sent from another port leave the client with its work, over TCP; one datagram in twenty lost leaves the picture whole; a client without AVC; and the choice after a connection by each transport.
 
-The cases are `tests/system/rdp/tcp/cases.sh [CASE...]`, which also runs by hand after `make -C rdp`. Unprivileged, as in the suite, they log in as the account that runs them. As root they make two test accounts and add the cases of a locked, an expired and a `nologin` account. All three passed in the NixOS reference guest at `8cccc5f376`. A run takes about a minute.
+The cases are `tests/system/rdp/tcp/cases.sh [CASE...]`, which also runs by hand after `make -C rdp`. Unprivileged, as in the suite, they log in as the account that runs them. As root they make two test accounts and add the cases of a locked, an expired and a `nologin` account, and of a link of 1,280 bytes between two network namespaces, over IPv4 and IPv6, on which no datagram is too long and none is sent in fragments. All three passed in the NixOS reference guest at `8cccc5f376`. A run takes about a minute.

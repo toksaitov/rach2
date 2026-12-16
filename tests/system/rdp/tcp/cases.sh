@@ -1,8 +1,8 @@
 #!/bin/sh
 #
-# cases.sh: the RDP server's cases over TCP on Linux. Each case starts rdpd
-# from build/rdp/ on the loopback, with a certificate and a credentials file
-# of the run's own, drives it with rdp-probe, a FreeRDP client, and judges
+# cases.sh: the RDP server's cases over TCP and UDP on Linux. Each case starts
+# rdpd from build/rdp/ on the loopback, with a certificate and a credentials
+# file of the run's own, drives it with rdp-probe, a FreeRDP client, and judges
 # what the client saw and what rdpd logged.
 #
 # Usage: tests/system/rdp/tcp/cases.sh [CASE...]
@@ -10,7 +10,8 @@
 # With no CASE it runs every case. Unprivileged, the cases log in as the
 # account that runs them, with a password made for the run, since such an
 # rdpd serves only its own user; as root they make the accounts rdptest1 and
-# rdptest2, and add the cases of a locked, an expired and a nologin account.
+# rdptest2, and add the cases of a locked, an expired and a nologin account
+# and of a link whose MTU is 1280 bytes, which takes two network namespaces.
 # A case prints `rdp-tcp: pass: CASE` or `rdp-tcp: fail: CASE: DETAIL`, and a
 # failed case keeps its directory, which the last line names. The exit
 # status is 0 when every case passed, 1 when one failed and 2 for a CASE
@@ -29,6 +30,7 @@ W=
 RDPD=
 RELAY=
 MADE=
+NETNS=
 KEEP=
 FAILS=0
 
@@ -45,6 +47,9 @@ KG_KEYS=$(printf '\323\251\322\243\322\257')
 CTRL_C="chord 0x1d 0x2e"
 CTRL_V="chord 0x1d 0x2f"
 LOGOUT="chord 0x1d 0x2a 0x10"
+
+# The client's option to take a UDP tunnel and move its channels there.
+TAKE_UDP=/multitransport:udp
 
 # stop_server: end rdpd and the sessions it started, which outlive it, and
 # the relay of a slow link.
@@ -70,6 +75,9 @@ cleanup() {
     for u in $MADE; do
         userdel -r "$u" 2>/dev/null
     done
+    for ns in $NETNS; do
+        ip netns del "$ns" 2>/dev/null
+    done
     if [ -n "$W" ] && [ -z "$KEEP" ]; then
         rm -rf "$W"
     elif [ -n "$W" ]; then
@@ -80,7 +88,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-for prog in rdpd rdp-cred rdp-connection rdp-session rdp-probe rdp-relay; do
+for prog in rdpd rdp-cred rdp-connection rdp-udp rdp-session rdp-probe rdp-relay; do
     if [ ! -x "$BIN/$prog" ]; then
         echo "rdp-tcp: $BIN/$prog is missing; run make -C rdp" >&2
         exit 1
@@ -119,8 +127,10 @@ sessions() {
 
 # slow_link DELAY KBITS: put a relay with that delay each way and that rate
 # between the clients and rdpd, until the case ends; PORT is then its port.
+# What is written to LINK changes the link, as rdp-relay.c lists.
 slow_link() {
-    "$BIN/rdp-relay" "$PORT" "$1" "$2" 2>"$C/relay.log" &
+    LINK=$C/link
+    "$BIN/rdp-relay" "$PORT" "$1" "$2" "$LINK" 2>"$C/relay.log" &
     RELAY=$!
     i=0
     while ! grep -q '^rdp-relay: listening' "$C/relay.log"; do
@@ -180,11 +190,13 @@ cred() {
     "$BIN/rdp-cred" -f "$C/creds" -p "$C/rdpd.pid" "$@" >/dev/null
 }
 
-# start_server: rdpd on the loopback at a port the kernel chooses.
+# start_server: rdpd on the loopback, or at HOST in the network namespace
+# SERVER_NS, at a port the kernel chooses, with UDP as the case wants it.
 start_server() {
     # shellcheck disable=SC2086
-    env -u HOME "$BIN/rdpd" -c "$W/cert.pem" -k "$W/key.pem" -a 127.0.0.1 -p 0 -f "$C/creds" \
-        -r "$C/run" -P "$C/rdpd.pid" $CONN_USER 2>"$C/rdpd.log" &
+    ${SERVER_NS:+ip netns exec $SERVER_NS} env -u HOME "$BIN/rdpd" -c "$W/cert.pem" \
+        -k "$W/key.pem" -a "$HOST" -p 0 -f "$C/creds" -r "$C/run" -P "$C/rdpd.pid" -U "$UDP" \
+        $CONN_USER 2>"$C/rdpd.log" &
     RDPD=$!
     i=0
     while ! grep -q '^rdpd: listening on' "$C/rdpd.log"; do
@@ -199,9 +211,14 @@ start_server() {
 probe() {
     log=$1
     extra=$2
+    case $HOST in
+    *:*) server="[$HOST]" ;;
+    *) server=$HOST ;;
+    esac
     shift 2
     # shellcheck disable=SC2086
-    HOME=$W/home "$BIN/rdp-probe" ${RDP_PATIENT:+-p} "$@" -- /v:127.0.0.1 /port:"$PORT" /u:"$PUSER" \
+    HOME=$W/home ${CLIENT_NS:+ip netns exec $CLIENT_NS} "$BIN/rdp-probe" ${RDP_PATIENT:+-p} "$@" \
+        -- /v:"$server" /port:"$PORT" /u:"$PUSER" \
         /p:"$PPASS" $CERT /sec:nla $extra >"$C/$log" 2>&1
 }
 
@@ -540,6 +557,205 @@ case_screen_permission() {
     logged "serves no screen of the machine" || why "rdpd logged no refusal"
 }
 
+# udp_serve MODE [DELAY KBITS]: serve with rdpd's UDP in that mode, behind a
+# relay with that delay and rate.
+udp_serve() {
+    UDP=$1
+    serve || return 1
+    slow_link "${2:-5}" "${3:-20000}"
+}
+
+# count NAME FIELD: what the relay counted under NAME: the bytes of 1 TCP up,
+# 2 TCP down, 3 UDP up and 4 UDP down, the largest datagram 5 up and 6 down.
+count() {
+    sed -n "s/^rdp-relay: $1: tcp \([0-9 ]*\) udp \([0-9 ]*\) largest \([0-9 ]*\)\$/\1 \2 \3/p" \
+        "$C/relay.log" | cut -d ' ' -f "$2"
+}
+
+# The pictures, their answers, the keyboard and the pointer each go through
+# the tunnel, by the server's account of each channel and by the relay's count
+# of the bytes; a client without Core Input keeps its input on TCP.
+case_udp_transports() {
+    udp_serve on || return 1
+    probe udp.log "$TAKE_UDP" -c -e "frame" -e "core-input" \
+        -e "until $C/rdpd.log the pictures go by UDP" -e "key 0x23 0x17" -e "wait 500" \
+        -e "until $C/rdpd.log the keyboard comes by Core Input over UDP" \
+        -e "run echo count before >$LINK" -e "clicks 60 20 200 13" -e "pixel 787 200 e03030" \
+        -e "wait 300" -e "run echo count marks >$LINK" -e "wait 100" -e "$CTRL_C" \
+        -e "expect-clip hi" || why "the client with a tunnel went wrong; see udp.log" || return 1
+    for line in "the pictures' answers come by UDP" "the pointer comes by Core Input over UDP" \
+        "protocol version 0x0101"; do
+        logged "$line" || why "rdpd did not log: $line" || return 1
+    done
+    [ "$(count marks 3)" -gt "$(count marks 1)" ] && [ "$(count marks 4)" -gt "$(count marks 2)" ] ||
+        why "TCP carried more than the tunnel; see relay.log" || return 1
+    probe plain.log "$TAKE_UDP" -e "frame" -e "click 300 300" -e "pixel 300 300 e03030" \
+        -e "key 0x1e" -e "wait 300" || why "the client without Core Input failed; see plain.log" || return 1
+    logged "the keyboard comes by the main connection" ||
+        why "rdpd did not see the main connection's keyboard"
+}
+
+# With UDP off no client is offered it, one that cannot move its channels is
+# not asked, and one that declines it stays on TCP.
+case_udp_declined() {
+    udp_serve off || return 1
+    probe off.log "$TAKE_UDP" -c -e "frame" -e "run echo count off >$LINK" -e "wait 100" ||
+        why "the client failed with UDP off; see off.log" || return 1
+    [ "$(count off 3)" -eq 0 ] && ! logged "UDP offered" || why "UDP was offered though it is off" ||
+        return 1
+    stop_server
+    rm -f "$LINK"
+    udp_serve on || return 1
+    probe unable.log "" -e "frame" || why "the client without Soft-Sync failed; see unable.log" ||
+        return 1
+    ! logged "UDP offered" || why "a client that cannot move was asked to" || return 1
+    probe tcp.log /multitransport:tcp-only -e "frame" -e "click 300 300" -e "pixel 300 300 e03030" ||
+        why "the client that declined UDP failed; see tcp.log" || return 1
+    ! logged "go by UDP" || why "the pictures went by UDP"
+}
+
+# A network that drops every datagram: the client works over TCP, and its
+# next connection is not kept waiting for UDP.
+case_udp_refused() {
+    udp_serve auto || return 1
+    echo "udp off" >"$LINK"
+    probe refused.log "$TAKE_UDP" -e "frame" -e "click 300 300" -e "pixel 300 300 e03030" \
+        -e "until $C/rdpd.log the UDP tunnel failed" ||
+        why "the client did not go on over TCP; see refused.log" || return 1
+    probe next.log "$TAKE_UDP" -e "frame" || why "the next connection failed; see next.log" ||
+        return 1
+    logged "TCP alone: a tunnel failed on this path" || why "UDP was offered again at once"
+}
+
+# The network starts to drop datagrams while the tunnel is being made: the
+# connection goes on over TCP as it was.
+case_udp_lost_before() {
+    udp_serve on 150 || return 1
+    (
+        await "the client's first datagram came" && echo "udp off" >"$LINK"
+    ) &
+    cutter=$!
+    probe before.log "$TAKE_UDP" -c -e "frame" -e "click 300 300" -e "pixel 300 300 e03030" \
+        -e "until $C/rdpd.log UDP: lost" -e "click 400 300" -e "pixel 400 300 e03030" ||
+        why "the client did not go on over TCP; see before.log" || return 1
+    wait "$cutter"
+    ! logged "the pictures go by UDP" || why "the pictures moved before the loss; nothing was shown" ||
+        return 1
+    [ "$(connections | wc -l)" -eq 1 ] || why "the client had to connect again"
+}
+
+# interrupted LINE: LINE, written to the relay once the pictures go by UDP,
+# ends the tunnel; the client comes back by itself, over TCP, to its work.
+interrupted() {
+    udp_serve auto || return 1
+    probe after.log "$TAKE_UDP /auto-reconnect" -c -e "frame" -e "core-input" \
+        -e "until $C/rdpd.log the pictures go by UDP" -e "key 0x25 0x12 0x12 0x19" -e "wait 500" \
+        -e "run echo $1 >$LINK" -e "reconnected 30000" -e "frame" -e "$CTRL_C" \
+        -e "expect-clip keep" -e "click 300 300" -e "pixel 300 300 e03030" ||
+        why "the client did not come back to its work; see after.log" || return 1
+    logged "TCP alone: a tunnel failed on this path" || why "the client came back to UDP" ||
+        return 1
+    [ "$(sessions | wc -l)" -eq 1 ] || why "a second session was started"
+}
+
+case_udp_lost_after() {
+    interrupted "udp off"
+}
+
+case_udp_path_change() {
+    interrupted "port"
+}
+
+# One datagram in twenty is lost each way: what was sent still arrives whole.
+case_udp_loss() {
+    udp_serve on 20 || return 1
+    echo "loss 50" >"$LINK"
+    probe loss.log "$TAKE_UDP" -c -e "frame" -e "until $C/rdpd.log the pictures go by UDP" \
+        -e "core-input" -e "clicks 60 20 200 13" -e "pixel 787 200 e03030" \
+        -e "clicks 60 20 260 13" -e "pixel 787 260 e03030" -e "clicks 60 20 320 13" \
+        -e "pixel 787 320 e03030" -e "wait 2000" -e "save $C/loss.ppm" ||
+        why "the picture did not follow the input; see loss.log" || return 1
+    ! logged "UDP: silent" || why "the tunnel was given up" || return 1
+    echo "loss 0" >"$LINK"
+    probe new.log "" -e "frame" -e "like $C/loss.ppm" ||
+        why "the client had another picture than the desktop's; see new.log"
+}
+
+case_udp_avc_declined() {
+    udp_serve on || return 1
+    probe avc.log "$TAKE_UDP /gfx:progressive" -c -e "frame" \
+        -e "until $C/rdpd.log the pictures go by UDP" -e "click 300 300" \
+        -e "pixel 300 300 e03030" || why "the client without AVC went wrong; see avc.log" ||
+        return 1
+    logged "graphics pipeline .*, progressive" || why "the server did not choose progressive"
+}
+
+# rdpd tries each transport on a path once, measures it, and then takes the
+# better: here UDP, which loses a tenth of its datagrams, after which TCP is.
+case_udp_choice() {
+    udp_serve auto 10 || return 1
+    n=0
+    for want in "UDP offered: UDP is not measured" "TCP alone: TCP is not measured" \
+        "TCP alone: TCP measured no worse"; do
+        n=$((n + 1))
+        [ "$n" -ne 1 ] || echo "loss 100" >"$LINK"
+        [ "$n" -ne 2 ] || echo "loss 0" >"$LINK"
+        set -- -e "frame" -e "wait 1000"
+        for x in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 \
+            32 33 34 35 36 37 38 39 40; do
+            set -- "$@" -e "click $((x * 20)) $((n * 100))" -e "frame"
+        done
+        probe "$n.log" "$TAKE_UDP" "$@" || why "connection $n failed; see $n.log" || return 1
+        i=0
+        until [ "$(grep -c ': the connection ends' "$C/rdpd.log")" -eq "$n" ]; do
+            tick 100 || why "connection $n did not end" || return 1
+        done
+        [ "$(grep -c "$want" "$C/rdpd.log")" -eq 1 ] || why "rdpd did not log: $want" || return 1
+    done
+}
+
+# A link with an MTU of 1280 bytes, as a TUN device of Tailscale has: no
+# datagram of either side is more than the 1252 bytes it leaves on IPv4 or the
+# 1232 on IPv6, and none is sent in fragments.
+case_udp_mtu() {
+    [ "$(id -u)" -eq 0 ] || return 2
+    SERVER_NS=rdps$$
+    CLIENT_NS=rdpc$$
+    NETNS="$SERVER_NS $CLIENT_NS"
+    ip netns add $SERVER_NS && ip netns add $CLIENT_NS &&
+        ip -n $SERVER_NS link add eth0 mtu 1280 type veth peer name eth0 netns $CLIENT_NS mtu 1280 &&
+        ip -n $SERVER_NS addr add 192.0.2.1/24 dev eth0 &&
+        ip -n $CLIENT_NS addr add 192.0.2.2/24 dev eth0 &&
+        ip -n $SERVER_NS addr add 2001:db8::1/64 dev eth0 nodad &&
+        ip -n $CLIENT_NS addr add 2001:db8::2/64 dev eth0 nodad &&
+        ip -n $SERVER_NS link set eth0 up && ip -n $CLIENT_NS link set eth0 up ||
+        why "the network namespaces cannot be made" || return 1
+    UDP=on
+    for spec in "192.0.2.1 1252" "2001:db8::1 1232"; do
+        HOST=${spec% *}
+        serve || return 1
+        probe "mtu${spec#* }.log" "$TAKE_UDP" -c -e "frame" -e "core-input" \
+            -e "until $C/rdpd.log the pictures go by UDP" -e "clicks 60 20 200 13" \
+            -e "pixel 787 200 e03030" || why "the client at $HOST went wrong; see mtu${spec#* }.log" ||
+            return 1
+        await "^rdp-udp: connection .* datagrams in" || why "rdp-udp logged no figures" || return 1
+        for way in in out; do
+            size=$(sed -n "s/^rdp-udp: .* $way, the largest \([0-9]*\).*/\1/p" "$C/rdpd.log")
+            [ "$size" -gt 1000 ] && [ "$size" -le "${spec#* }" ] ||
+                why "the largest datagram $way is $size bytes at $HOST" || return 1
+        done
+        stop_server
+    done
+    for ns in $NETNS; do
+        made=$(ip netns exec "$ns" cat /proc/net/snmp /proc/net/snmp6 | awk '
+            $1 == "Ip:" && !n { n = split($0, h); next }
+            $1 == "Ip:" { for (i = 1; i <= n; i++) if (h[i] == "FragCreates") s += $i }
+            $1 == "Ip6FragCreates" { s += $2 }
+            END { print s + 0 }')
+        [ "$made" -eq 0 ] || why "$made fragments were sent" || return 1
+    done
+}
+
 # kept_out REASON: rdpd refused the case's user for REASON with no desktop,
 # and lets the same user in now that the account is as it was.
 kept_out() {
@@ -589,7 +805,8 @@ case_account_nologin() {
 ALL="login keyboard_pointer unicode layouts clipboard sound microphone resize codecs widths backlog \
 slow_link skipped_frames reconnect_automatic reconnect_ordinary replaced logout connection_killed wrong_password \
 unknown_user revoked account_made_again credentials_open certificate_refused \
-certificate_trusted screen_permission account_locked account_expired account_nologin"
+certificate_trusted screen_permission udp_transports udp_declined udp_refused udp_lost_before \
+udp_lost_after udp_path_change udp_loss udp_avc_declined udp_choice udp_mtu account_locked account_expired account_nologin"
 
 if [ $# -eq 0 ]; then
     # shellcheck disable=SC2086
@@ -608,6 +825,10 @@ for name in "$@"; do
     PUSER=$USER_A
     PPASS=$PASS_A
     CERT=/cert:ignore
+    HOST=127.0.0.1
+    UDP=off
+    SERVER_NS=
+    CLIENT_NS=
     REASON=
     "case_$name"
     rc=$?

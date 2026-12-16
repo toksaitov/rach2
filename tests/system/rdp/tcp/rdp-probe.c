@@ -47,6 +47,7 @@
  *                          FILE, one that save wrote, does: in each square
  *                          of 16 pixels at most 16 stray by more than 96,
  *                          which a lost letter or mark exceeds
+ *   until FILE TEXT        wait until a line of FILE, a log, holds TEXT
  *   run COMMAND            run a shell command and fail when it fails
  *   core-input [MS]        wait until the server took the Core Input channel
  *   reconnected [MS]       wait until the client reconnected by itself
@@ -1170,6 +1171,29 @@ static void cmd_like(char **w, int n)
     free(rgb);
 }
 
+/** Whether a line of the file holds the text; `arg` is the two names. */
+static int file_says(const void *arg)
+{
+    char *const *w = arg;
+    char line[1024];
+    FILE *f = fopen(w[0], "r");
+    int found = 0;
+
+    while (f && !found && fgets(line, sizeof(line), f))
+        found = strstr(line, w[1]) != NULL;
+    if (f)
+        fclose(f);
+    return found;
+}
+
+/** until FILE TEXT: serve the connection until the log says it. */
+static void cmd_until(char **w, int n)
+{
+    (void)n;
+    if (pump(file_says, w + 1, limit(w, 0, 0)) != 1)
+        fail("until: %s does not say %s", w[1], w[2]);
+}
+
 /** run COMMAND: run a shell command, and fail when it fails. */
 static void cmd_run(char **w, int n)
 {
@@ -1242,6 +1266,7 @@ static const struct command commands[] = {
     {"nomic", -1, 2, 2, cmd_nomic},
     {"save", -1, 2, 2, cmd_save},
     {"like", -1, 2, 2, cmd_like},
+    {"until", 2, 3, 3, cmd_until},
     {"run", 1, 2, 2, cmd_run},
     {"core-input", -1, 1, 2, cmd_core_input},
     {"reconnected", -1, 1, 2, cmd_reconnected},

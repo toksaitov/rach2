@@ -1,11 +1,12 @@
 /*
- * rdptcp.c: the RDP server's cases over TCP, as the case host.rdp.tcp. Each
- * assertion is a case of tests/system/rdp/tcp/cases.sh, which starts rdpd on
- * the loopback and drives it with a FreeRDP client; its pass is that case's.
+ * rdptcp.c: the RDP server's cases over TCP and UDP, as the case
+ * host.rdp.tcp. Each assertion is a case of tests/system/rdp/tcp/cases.sh,
+ * which starts rdpd on the loopback and drives it with a FreeRDP client; its
+ * pass is that case's.
  *
  * The script's waits end with what they wait for or with the process they
  * wait on, RDP_PATIENT being set, so that the bounds of the case are etude's
- * alone. The three cases that only root can run are not among them.
+ * alone. The four cases that only root can run are not among them.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,6 +43,15 @@ static const char *const cases[] = {
     "certificate_refused",
     "certificate_trusted",
     "screen_permission",
+    "udp_transports",
+    "udp_declined",
+    "udp_refused",
+    "udp_lost_before",
+    "udp_lost_after",
+    "udp_path_change",
+    "udp_loss",
+    "udp_avc_declined",
+    "udp_choice",
 };
 
 static struct native_case test;
