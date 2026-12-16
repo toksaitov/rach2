@@ -188,8 +188,15 @@ let
             in
             "${language} | ${language}_*) export LC_MESSAGES=${lib.escapeShellArg locale}; break ;;"
           ) config.locales;
+          # GTK ends a program whose file dialog finds no settings schemas. A
+          # program of NixOS's own names them in its wrapper; a vendor's gets
+          # those of the GTK it runs with here, also when it is started by what
+          # has no such wrapper around it, as the user's systemd.
           exports =
-            lib.concatStrings (
+            ''
+              export XDG_DATA_DIRS="''${XDG_DATA_DIRS:-/usr/local/share:/usr/share}:${pkgs.glib.getSchemaDataDirPath pkgs.gtk3}"
+            ''
+            + lib.concatStrings (
               lib.mapAttrsToList (k: v: "export ${k}=${lib.escapeShellArg v}\n") config.environment
             )
             + lib.optionalString (config.locales != [ ]) ''
