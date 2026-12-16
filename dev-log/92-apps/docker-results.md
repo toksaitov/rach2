@@ -4,11 +4,13 @@ Docker's limits, store and networks on Rach2, with the same store measured on th
 
 ## The machines, 2026-12-16
 
-* Rach2: the x86-64 kernel at `942e3f42c`, with the checks of `6dcedd68d`, in the console system with Docker's module and its fixture. QEMU with KVM on the testing host, 4 processors, 4 GiB. The store is `/data`, ext2 with blocks of 4 KiB, about 16 GiB, of which 13.2 GiB were free.
+* Rach2: the x86-64 kernel with the repairs below but ext2's, and the checks before the layers' case, in the console system with Docker's module and its fixture. QEMU with KVM on the testing host, 4 processors, 4 GiB. The store is `/data`, ext2 with blocks of 4 KiB, about 16 GiB, of which 13.2 GiB were free.
 * The Linux reference: NixOS 27.05 on Linux 6.18.67, in QEMU with KVM on the same host, 8 processors, 8 GiB, through `nix/reference/run.sh start nix/containers/default.nix nix/containers/fixture.nix`. The store is the root, ext4, 63 GiB. The same `docker/guest.sh` ran there as root with `FILL=no`, with `D` set to the state directory, once on native snapshots and twice on overlay, by `rach2.containers.snapshotter = "overlayfs"` on a new disk.
 * Docker 29.10.1, containerd 2.4.1, runc 1.6.0 on both.
 
-Every check passed: on Rach2 those of both scripts with the fills, and e2fsck found the data file system clean after each run; on the reference the 35 checks of `docker/guest.sh` without the fills, in each of the three runs.
+Every check passed: on Rach2 those of both scripts with the fills, and e2fsck found the data file system clean after each run; on the reference the 35 checks of `docker/guest.sh` without the fills, in each of the three runs of the table below, and the 41 of it with the layers' case, below, once on native snapshots and once on overlay.
+
+Both scripts passed on Rach2 again at `2c0bfd245`, with the layers' case and the ext2 repair below, on a generation that also carries its configuration and a source tree, 159,149 inodes in use on `/data` against 62,696. The store's figures were those of the table within 0.2%. The daemons' CPU was 0.6 to 2.7 times the table's, with the network check and a build of mine beside it on the host, so the table keeps the first run's.
 
 ## The store
 
@@ -25,12 +27,21 @@ Each step's KiB left in the store, the most it held at once, sampled every 100 m
 | load it from `docker save` | 395040, 395044, 1768 ms | 394644, 394644, 1361 ms | 393308, 393312, 1612 ms; 393312, 393316, 1288 ms |
 | the store at the end, KiB and inodes | 948, 22 | 896, 38 | 900, 38; 416, 13 |
 
-* Rach2's store takes what Linux's takes on the same snapshots, within 2% at each step and 0.2% at each step of the big image, and gives it all back at the end but less than 1 MiB.
+* Rach2's store takes what Linux's takes on the same snapshots, within 2% at each step and 0.2% at each step of the big image, and gives it all back at the end but about 1 MiB.
 * On native snapshots a running container of the big image held 387 MiB, twice its 192 MiB layer, until it was removed; on overlay it held 0.1 to 0.2 MiB. The small build left 4.3 MiB on native and 0.2 to 0.3 MiB on overlay. That is what overlay saves: the copies at each container's start and at each step of a build.
 * Overlay saves nothing on the big build, 576 to 580 MiB, three times its layer, or on a load, 384 to 386 MiB, twice its layer: the compressed content and the unpacked snapshot.
 * The daemons' CPU on Rach2 was 1.1 to 2.6 times Linux's on the same snapshots, the most at the small build and start. On overlay it varied from run to run: 9.8 s and then 0.2 s for the small start, 12.6 s and then 6.0 s for the big build, against 1.8 s on native. The cause was not traced, since the choice below does not turn on it.
 
 The choice: Rach2 runs on native snapshots, the module's default. The kernel's overlay (#6105, 92-27) has not merged, and the plan accepts plain copies for the release. Native costs the image's size twice for each running container and a few MiB for each build step; [rach2-containers(8)](../../man/man8/rach2-containers.8) says what room to keep. Once the overlay merges, `rach2.containers.snapshotter = "overlayfs"` and this table measured again on Rach2 will show whether it saves there what it saves on Linux.
+
+## The layers
+
+An image whose second layer removes a file, empties a directory and fills it again, renames a file and changes an owner and a setuid mode, over two hard links of its first, shows a container the second layer over the first on Rach2 and on both of Linux's snapshotters: as built, and again once extracted from `docker save` with no build cache left. A container's writes, a removal, a rename and a `user.` attribute on the image's files stay in the container, `docker diff` lists them, and the image keeps its own.
+
+* The build left 6176 KiB on Rach2 and 6120 KiB on Linux's native snapshots, and 416 to 544 KiB on overlay.
+* A layer carries no `user.` extended attribute, on Linux either: the tar of a RUN that set one held none for the file. The case sets one in a container instead.
+* On overlay, a write in the second layer through one of two hard links made in the first split them: the image held two files, one with the write. Native snapshots kept them one file. Linux's overlay does so with `index=off`, which containerd mounts, so the case writes through neither.
+* Shared mappings are not tried: the image has no program that maps a file. On native snapshots a container's file is a file of the store's ext2.
 
 ## A load cut short and a store out of room, on Rach2
 
@@ -52,14 +63,15 @@ The choice: Rach2 runs on native snapshots, the module's default. The kernel's o
 
 ## Kernel faults the checks found
 
-Each was traced on Rach2 to the call that failed, where the same use worked on the Linux reference, and fixed on the task's branch.
+Each was traced on Rach2 to the call that failed, where the same use worked on the Linux reference, and is on `milestone/92-apps` by the commit named.
 
-* `c72748408`: a network namespace bound to a file ended with its last process, and a tree attached under a shared bind of a directory onto itself was copied into itself, which doubled the path of every mount under it. Namespaces now have a file system of their own, as Linux's nsfs, and an attached tree gets no copy of itself.
-* `e75250fa8`: a netlink `sendmsg` in any namespace but the first was refused with ENETUNREACH, so nft's batch in a container's namespace was never carried out.
-* `f17777230`: `SO_ATTACH_FILTER` on a TCP socket was refused with ENOPROTOOPT, so Docker could not keep a published port, which it holds behind a filter that drops everything until its rules stand. TCP now runs the filter on each segment, and an accepted connection gets a copy of its listener's.
-* `72e7f1fab`: TCP judged a segment's source address in the namespace of whatever sent it, not in its connection's, so every segment a container sent from its own address was refused. TCP between a container and anything over its veth hung; loopback worked. The base kernel failed alike.
-* `a90d187ec`: a rule delete that names a table and no chain, which `nft flush table` sends, was refused with EOPNOTSUPP, so Docker deleted and made its tables again at each start. It now removes the rules of every chain of the table.
-* `942e3f42c`: `cpu.stat` held only `usage_usec`. It now gives `nr_periods`, `nr_throttled` and `throttled_usec` as Linux does, with `nr_bursts` and `burst_usec` at 0.
+* `8a6262fa4`: a network namespace bound to a file ended with its last process, and a tree attached under a shared bind of a directory onto itself was copied into itself, which doubled the path of every mount under it. Namespaces now have a file system of their own, as Linux's nsfs, and an attached tree gets no copy of itself.
+* `397dd253c`: a netlink `sendmsg` in any namespace but the first was refused with ENETUNREACH, so nft's batch in a container's namespace was never carried out.
+* `c6d327eb8`: `SO_ATTACH_FILTER` on a TCP socket was refused with ENOPROTOOPT, so Docker could not keep a published port, which it holds behind a filter that drops everything until its rules stand. TCP now runs the filter on each segment, and an accepted connection gets a copy of its listener's.
+* `4b20827cd`: TCP judged a segment's source address in the namespace of whatever sent it, not in its connection's, so every segment a container sent from its own address was refused. TCP between a container and anything over its veth hung; loopback worked. The base kernel failed alike.
+* `658ebde92`: a rule delete that names a table and no chain, which `nft flush table` sends, was refused with EOPNOTSUPP, so Docker deleted and made its tables again at each start. It now removes the rules of every chain of the table.
+* `9e8ebd2df`: `cpu.stat` held only `usage_usec`. It now gives `nr_periods`, `nr_throttled` and `throttled_usec` as Linux does, with `nr_bursts` and `burst_usec` at 0.
+* `dae6dacde`: ext2 found a regular file's path by walking the volume from its root, about 6 s on a data partition that holds the Nix store, and runc reads the path of a descriptor three times for each of a container's binds, so each start took a minute once the generation carried a source tree. A file's node now keeps the directory that last named it, which is looked in first; the walk is left for a file that directory no longer names.
 
 ## Differences from Linux left for later
 
