@@ -605,8 +605,8 @@ static int32_t cache_fill(struct fuse_file *f, uint32_t first, uint32_t in, uint
         kfree(bounce);
         return got;
     }
-    if (short_read && version == n->attr_version && pos + (uint32_t)got < n->attr.size) {
-        n->attr.size = pos + (uint32_t)got;
+    if (short_read) {
+        fuse_read_update_size(n, pos + (uint32_t)got, version);
     }
     if (epoch == n->pages_epoch) {
         for (k = 0; k * FUSE_PAGE < (uint32_t)got; k++) {

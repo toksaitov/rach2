@@ -332,6 +332,14 @@ void fuse_attr_changed(struct fuse_node *n)
     n->attr_until = 0;
 }
 
+void fuse_read_update_size(struct fuse_node *n, uint64_t size, uint64_t version)
+{
+    if (n->attr_version == version && size < n->attr.size) {
+        n->attr_version = ++n->fs->attr_version;
+        n->attr.size = size;
+    }
+}
+
 /** Get or set attributes, taking the reply's as `fuse_attr_take` does with
  * `version`. The old reply ends at the device number. */
 static int attr_call(struct fuse_node *n, uint32_t op, const void *in, uint32_t len,
