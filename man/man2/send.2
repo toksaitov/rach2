@@ -466,9 +466,16 @@ reports that the connection timed out while its local address was gone.
 .It Bq Er ENOBUFS
 The link layer cannot accept a packet socket's frame.
 A UDP or raw datagram that a full queue loses is sent as far as the
-caller can tell: the call returns its length, as on Linux without
-.Dv IP_RECVERR ,
-which this kernel does not have.
+caller can tell: the call returns its length whether
+.Dv IP_RECVERR
+or
+.Dv IPV6_RECVERR
+is set or not, where Linux fails it with
+.Er ENOBUFS
+when the option is set.
+The option queues the ICMP errors that come back, as
+.Xr setsockopt 2
+says, and none for a datagram the queue lost.
 .It Bq Er ENODEV
 A packet destination, the
 .Dv IP_PKTINFO
