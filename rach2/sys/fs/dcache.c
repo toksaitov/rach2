@@ -557,6 +557,7 @@ void *dcache_forget_victim(struct vfs_mount *mnt, void *dir, const char *name)
     return node;
 }
 
+/** Copy a positive entry's name under the cache lock. See dcache.h. */
 int dcache_name_of(const struct vfs_mount *mnt, const void *dir, const void *node, char *name,
                    uint32_t cap)
 {
