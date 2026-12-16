@@ -14,7 +14,9 @@ C, and of the writes between F and C each with a chance drawn for the cut, as
 a disk with a volatile cache keeps them when its power is cut: what a flush
 answered is on the medium, and of what came after it any part may be. The
 cuts are taken at each flush, just before it and a few writes after it, and
-at a random point between flushes, all from one seed, which is printed.
+at a random point between flushes, all from one seed, which is printed. With
+`--kills`, a cut after each write also keeps every write before it, as a stop
+of the kernel or a kill of QEMU leaves the disk.
 
 The volume each cut leaves is judged by e2fsck -fn and by reading it here:
 e2fsck may find only what ext2.Readme.md allows after a stop, counts and
@@ -36,7 +38,7 @@ disk.img. The first failed cut is then made smaller, its kept writes one at a
 time, and the writes it drops are tried one at a time back, to name the block
 written too early and the block it needed first.
 
-Usage: python3 -I replay.py [--seed S] [--jobs N] [--most M] DIR
+Usage: python3 -I replay.py [--seed S] [--jobs N] [--most M] [--kills] DIR
 
 The last line is `replay: pass: ...` or `replay: fail: ...`, and the status 0
 or 1.
@@ -71,6 +73,8 @@ RECORD = 32
 # letter for the process, a dot and a number in hex, which is the name of
 # its bytes, then suffixes.
 OPS_NAME = re.compile(r"([a-h]\.[0-9a-f]+)(\.[a-z0-9]+)*")
+# An area of ops.c and the directories of its load in it, nested.
+OPS_DIRS = r"/(s[01]|p\d)(/[a-h]\.[0-9a-f]+(\.[a-z0-9]+)*)*"
 OPS_RECORD = re.compile(rb"([a-h]\.[0-9a-f]{6}) [0-9a-f]{4} ([0-9a-f]{12}) *\n")
 SHARED_VALUE = (b"shared " * 40)[:200]
 # The cuts of each kind between two flushes, and the most cuts of a run: a
@@ -257,10 +261,10 @@ class Reader:
     """Reads the names and files of the volume `img`, a bytes-like image, as
     the loads made them, and lists what is wrong with them."""
 
-    def __init__(self, img, vol, group=GROUP):
+    def __init__(self, img, vol, moved=frozenset()):
         self.img = img
         self.vol = vol
-        self.group = group
+        self.moved = moved
         self.faults = []
         self.seen = set()
         if vol.bsize != CHUNK:
@@ -391,8 +395,7 @@ class Reader:
             return b""
         if path == "/ballast":
             return "ballast"
-        m = re.fullmatch(r"/(s[01]|p\d)(/[a-h]\.[0-9a-f]+(\.[a-z0-9]+)*)?/" + OPS_NAME.pattern,
-                         path)
+        m = re.fullmatch(OPS_DIRS + "/" + OPS_NAME.pattern, path)
         if m:
             return ("ops", OPS_NAME.fullmatch(path.rsplit("/", 1)[1]).group(1))
         return None
@@ -447,12 +450,12 @@ class Reader:
                 # e2fsck says so in its own words.
                 continue
             if kind == 0x4000:
-                if not re.fullmatch(r"/lost\+found|/keep|/mix|/t\d+(/\d+(/\d+)?)?|/s[01]|/p\d|"
-                                    r"/x|/(s[01]|p\d)/" + OPS_NAME.pattern, p):
+                if not re.fullmatch(r"/lost\+found|/keep|/mix|/t\d+(/\d+(/\d+)?)?|/x|" + OPS_DIRS,
+                                    p):
                     self.faults.append("%s is a directory the load makes nowhere" % p)
                     continue
                 if child in self.seen:
-                    if re.fullmatch(r"/(s[01]|p\d)/" + OPS_NAME.pattern, p):
+                    if p in self.moved:
                         # A rename between directories keeps both names
                         # until the old one goes, which e2fsck reports.
                         continue
@@ -492,8 +495,7 @@ class Reader:
                 found[p] = (child, size, digest_of({0: got}, size) if size <= CHUNK else None,
                             got == want)
             elif kind == 0xA000:
-                m = re.fullmatch(r"/(s[01]|p\d)(/[a-h]\.[0-9a-f]+(\.[a-z0-9]+)*)?/(%s)"
-                                 % OPS_NAME.pattern, p)
+                m = re.fullmatch(OPS_DIRS + "/" + OPS_NAME.pattern, p)
                 if not m:
                     self.faults.append("%s is a symbolic link the load makes nowhere" % p)
                     continue
@@ -527,7 +529,7 @@ def freed_only(text):
     return re.fullmatch(r"(\s*-(\d+|\(\d+--\d+\)))+\s*", text) is not None
 
 
-def judge_fsck(output):
+def judge_fsck(output, moved=frozenset()):
     """The lines of e2fsck -fn's `output` that a stop may not leave. A
     directory no name reaches, which pass 3 calls unconnected, is an rmdir
     whose free the stop kept from the disk, which the kernel's check gives a
@@ -537,11 +539,11 @@ def judge_fsck(output):
     parent, whose count the rmdir lowered, so the parent's count may be below
     e2fsck's by as many such directories. A file's size may be behind its
     blocks, and its i_blocks on either side of them, as the check of
-    ext2.Readme.md keeps such a file. A directory of ops.c renamed into
-    another may have both names and a `..` naming the parent it left, as
-    ext2.Readme.md lets a stop leave: e2fsck then counts the second name of
-    the directory, and the `..` as a name of the parent it left, whose count
-    the rename may have lowered. An attribute block's count may be above the
+    ext2.Readme.md keeps such a file. A directory whose rename began before
+    the cut, by any of the paths in `moved`, may have both names and a `..`
+    naming the parent it left, as ext2.Readme.md lets a stop leave: e2fsck
+    then counts the second name of the directory, and the `..` as a name of
+    the parent it left, whose count the rename may have lowered. An attribute block's count may be above the
     inodes that name it, never below."""
     bad = []
     unconnected = {int(n) for n in
@@ -551,14 +553,13 @@ def judge_fsck(output):
                                 r"<The NULL inode> \(0\)\.", output, re.M):
         if int(n) in unconnected:
             orphans[int(parent)] = orphans.get(int(parent), 0) + 1
-    moved = r"/(s[01]|p\d)/" + OPS_NAME.pattern
     for p, n, parent in re.findall(r"^'\.\.' in (.*) \((\d+)\) is .* \((\d+)\), should be "
                                    r".* \(\d+\)\.", output, re.M):
-        if re.fullmatch(moved, p) and int(parent) != 0:
+        if p in moved and int(parent) != 0:
             orphans[int(parent)] = orphans.get(int(parent), 0) + 1
     for name, p, n in re.findall(r"^Entry '(.*)' in .* \(\d+\) is a link to directory (.*) "
                                  r"\((\d+)\)\.", output, re.M):
-        if re.fullmatch(moved, p) and OPS_NAME.fullmatch(name):
+        if p in moved and OPS_NAME.fullmatch(name):
             orphans[int(n)] = orphans.get(int(n), 0) + 1
     for line in output.splitlines():
         line = line.rstrip()
@@ -591,11 +592,11 @@ def judge_fsck(output):
             continue
         m = re.fullmatch(r"'\.\.' in (.*) \(\d+\) is .* \((\d+)\), should be .* \(\d+\)\."
                          r"(\s*Fix\? no)?", line)
-        if m and re.fullmatch(moved, m.group(1)) and int(m.group(2)) != 0:
+        if m and m.group(1) in moved and int(m.group(2)) != 0:
             continue
         m = re.fullmatch(r"Entry '(.*)' in .* \(\d+\) is a link to directory (.*) \(\d+\)\."
                          r"(\s*Clear\? no)?", line)
-        if m and re.fullmatch(moved, m.group(2)) and OPS_NAME.fullmatch(m.group(1)):
+        if m and m.group(2) in moved and OPS_NAME.fullmatch(m.group(1)):
             continue
         m = re.fullmatch(r"Extended attribute block (\d+) has reference count (\d+), "
                          r"should be (\d+)\.  Fix\? no", line)
@@ -618,6 +619,7 @@ class Run:
         with open(os.path.join(work, "notes")) as f:
             self.notes = [tuple(line.split()) for line in f]
         self.synced = self.windows()
+        self.dirmoves = self.dir_moves()
 
     def windows(self):
         """Each synced file's kind, paths, size and digest, and the cuts C,
@@ -647,13 +649,39 @@ class Run:
                                 len(self.entries)])
         return [tuple(w) for w in out]
 
-    def cuts(self):
+    def dir_moves(self):
+        """For each directory's rename, in order, the entry its note was read
+        at and the paths each directory renamed so far may have: both names of
+        each rename, and the paths below a directory renamed later under its
+        new name."""
+        out = []
+        names = set()
+        for note in self.notes:
+            if note[0] == "dirmove":
+                _, old, new, at = note
+                names |= {old, new}
+                names |= {new + n[len(old):] for n in names if n.startswith(old + "/")}
+                out.append((prefix(self.entries, int(at)), frozenset(names)))
+        return out
+
+    def moved_at(self, cut):
+        """The paths of the directories whose rename began before cut `cut`."""
+        moved = frozenset()
+        for at, names in self.dirmoves:
+            if at > cut:
+                break
+            moved = names
+        return moved
+
+    def cuts(self, kills=False):
         """The cuts, each (C, F, kept): the entry C before which the power
         goes, the last flush F before it, -1 when there is none, and the
         entries after F that the disk kept, each with a chance drawn for the
         cut. Between two flushes come PER_FLUSH cuts at the later flush,
         PER_FLUSH a few writes after the earlier one, and PER_FLUSH at a
-        random write between."""
+        random write between. With `kills`, a cut after each write keeps
+        every write before it too, as a stop of the kernel or a kill of QEMU
+        leaves the disk."""
         rng = random.Random(self.seed)
         flushes = [k for k, e in enumerate(self.entries) if e.flush]
         ends = flushes + [len(self.entries)]
@@ -671,6 +699,14 @@ class Run:
                     p = rng.random()
                     out.append((writes[j] + 1 if j < len(writes) - 1 else f, last,
                                 [k for k in writes[:j + 1] if rng.random() < p]))
+        self.kills = 0
+        last = -1
+        for k, e in enumerate(self.entries if kills else []):
+            if e.flush:
+                last = k
+                continue
+            out.append((k + 1, last, list(range(last + 1, k + 1))))
+            self.kills += 1
         out.sort(key=lambda cut: (cut[1], cut[0]))
         return out
 
@@ -708,7 +744,8 @@ class Image:
         left as it was."""
         undo = [(k, self.write(k)) for k in kept]
         try:
-            faults, synced = judge_image(self.path, self.map, self.run.synced, cut)
+            faults, synced = judge_image(self.path, self.map, self.run.synced,
+                                         self.run.moved_at(cut), cut)
             self.synced += synced
             return faults
         finally:
@@ -721,8 +758,9 @@ class Image:
         os.unlink(self.path)
 
 
-def judge_image(path, img, synced, cut):
-    """The faults of the volume at `path`, `img` its bytes, at cut `cut`:
+def judge_image(path, img, synced, moved, cut):
+    """The faults of the volume at `path`, `img` its bytes, at cut `cut`,
+    `moved` the paths of the directories whose rename began before it:
     e2fsck's lines a stop may not leave, the files that hold other bytes, and
     the synced files not there with their bytes; and how many synced files
     the cut had to keep."""
@@ -730,11 +768,11 @@ def judge_image(path, img, synced, cut):
     p = subprocess.run(["e2fsck", "-fn", path], stdin=subprocess.DEVNULL,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, check=False)
     output = p.stdout.decode("latin-1")
-    faults = ["e2fsck: " + line for line in judge_fsck(output)]
+    faults = ["e2fsck: " + line for line in judge_fsck(output, moved)]
     if p.returncode not in (0, 4):
         faults.append("e2fsck -fn exits %d" % p.returncode)
     try:
-        reader = Reader(img, Volume(img), RUN.group)
+        reader = Reader(img, Volume(img), moved)
         found = reader.walk()
         faults += reader.faults
     except (ValueError, struct.error, IndexError) as why:
@@ -837,6 +875,7 @@ def main(argv):
     seed = 6315
     jobs = 4
     most = 3
+    kills = False
     args = list(argv)
     while args and args[0].startswith("--"):
         opt = args.pop(0)
@@ -846,10 +885,12 @@ def main(argv):
             jobs = int(args.pop(0))
         elif opt == "--most":
             most = int(args.pop(0))
+        elif opt == "--kills":
+            kills = True
         else:
             args = []
     if len(args) != 1:
-        print("usage: replay.py [--seed S] [--jobs N] [--most M] DIR", file=sys.stderr)
+        print("usage: replay.py [--seed S] [--jobs N] [--most M] [--kills] DIR", file=sys.stderr)
         return 2
     run = Run(args[0], seed)
     entries = run.entries
@@ -867,7 +908,7 @@ def main(argv):
     if not same:
         print("replay: fail: with every write kept, the volume differs from the disk")
         return 1
-    cuts = run.cuts()
+    cuts = run.cuts(kills)
     share = (len(cuts) + jobs - 1) // jobs
     parts = [(n, cuts[n * share:(n + 1) * share], most) for n in range(jobs)]
     global RUN  # pylint: disable=global-statement
@@ -876,8 +917,8 @@ def main(argv):
         done = pool.map(work_on, parts)
     failed = [x for part, _ in done for x in part]
     synced = sum(n for _, n in done)
-    print("replay: %d cuts between %d of the %d flushes, %d synced files kept in them"
-          % (len(cuts), run.spans, flushes, synced))
+    print("replay: %d cuts between %d of the %d flushes, %d of them after each write, "
+          "%d synced files kept in them" % (len(cuts), run.spans, flushes, run.kills, synced))
     if not failed:
         print("replay: pass: %d cuts, seed %d" % (len(cuts), seed))
         return 0

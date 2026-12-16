@@ -38,6 +38,8 @@
 #define MAXFILL  2048
 #define MAXSHARE 8
 #define NAREA    3
+/* The most directories of ours from an area down to a file. */
+#define MAXDEPTH 3
 
 /* The first chunk behind the single, the double and the triple indirect
  * block, with blocks of 4 KiB. */
@@ -63,6 +65,7 @@ static unsigned next_id = 1;
 static char who;
 static long procs, me, nfill[2], nshare;
 static unsigned char filled[2][MAXFILL];
+static unsigned char unshared[MAXSHARE];
 
 /** The next number of the process's generator, xorshift64*. */
 static unsigned long long draw(void)
@@ -315,6 +318,47 @@ static void stay(int k, const struct obj *was)
     moving(k, &failed);
 }
 
+/** The directories of ours from the area down to object `k`, `k` among
+ * them when it is one. */
+static int depth(int k)
+{
+    int n = 0;
+
+    for (; k >= 0; k = obj[k].parent)
+        n += obj[k].kind == 'd';
+    return n;
+}
+
+/** The levels of directories at and below directory `k`, 1 for one that
+ * holds none. */
+static int height(int k)
+{
+    int j, h, most = 1;
+
+    for (j = 0; j < MAXOBJ; j++) {
+        if (obj[j].kind != 'd' || obj[j].parent != k)
+            continue;
+        h = 1 + height(j);
+        if (h > most)
+            most = h;
+    }
+    return most;
+}
+
+/** A parent for directory `k`, or for a new one when `k` is -1: an area,
+ * or now and then a directory of ours that `k` does not hold and under which
+ * the tree stays within MAXDEPTH. */
+static int dir_place(int k)
+{
+    int d = pick(2) ? any('d', NULL) : -1;
+
+    if (d >= 0 && k >= 0 && below(d, k))
+        d = -1;
+    if (d >= 0 && depth(d) + (k >= 0 ? height(k) : 1) > MAXDEPTH)
+        d = -1;
+    return d >= 0 ? d : -1 - (int)pick(NAREA);
+}
+
 /** Whether object `k` is a file with no hard link to it. */
 static int unlinked(int k)
 {
@@ -516,11 +560,11 @@ static void op_lengthen(void)
 /** Write a file's next generation under a second name and rename it over
  * the first, synced before now and then, as an editor saves. Its hard links
  * keep the old inode, and the first of them stands for the old file from
- * then on. */
-static void op_replace(void)
+ * then on. Nothing happens when `k` is -1. */
+static void replace(int k)
 {
     char p[192], q[200];
-    int k = any('f', NULL), fd, ok, j, heir = -1;
+    int fd, ok, j, heir = -1;
     long len = length();
 
     if (k < 0)
@@ -569,6 +613,12 @@ static void op_replace(void)
     }
 }
 
+/** Replace one of the files, as `replace` does. */
+static void op_replace(void)
+{
+    replace(any('f', NULL));
+}
+
 /** Rename a file, a symlink or a directory in its directory, or into
  * another. */
 static void op_rename(void)
@@ -584,7 +634,7 @@ static void op_rename(void)
     path(k, p, sizeof(p));
     was = obj[k];
     if (pick(2))
-        obj[k].parent = obj[k].kind == 'd' ? -1 - (int)pick(NAREA) : place();
+        obj[k].parent = obj[k].kind == 'd' ? dir_place(k) : place();
     at = (size_t)snprintf(obj[k].name, sizeof(obj[k].name), "%c.%x", who, obj[k].id);
     if (pick(2))
         snprintf(obj[k].name + at, sizeof(obj[k].name) - at, ".r%lx", pick(256));
@@ -593,6 +643,8 @@ static void op_rename(void)
         obj[k] = was;
         return;
     }
+    if (obj[k].kind == 'd')
+        dir_move(p, q);
     moving(k, &was);
     if (!done(rename(p, q), 0, q))
         stay(k, &was);
@@ -605,19 +657,115 @@ static void op_rename_over_dir(void)
     struct obj was;
     int e = any('d', empty), m = any('d', NULL);
 
-    if (e < 0 || m < 0 || e == m)
+    if (e < 0 || m < 0 || e == m || below(e, m) || depth(e) - 1 + height(m) > MAXDEPTH)
         return;
     path(m, p, sizeof(p));
     path(e, q, sizeof(q));
     was = obj[m];
     obj[m].parent = obj[e].parent;
     memcpy(obj[m].name, obj[e].name, sizeof(obj[m].name));
+    dir_move(p, q);
     moving(m, &was);
     if (!done(rename(p, q), 0, q)) {
         stay(m, &was);
         return;
     }
     obj[e].kind = 0;
+}
+
+/** Whether object `k` is synced. */
+static int is_synced(int k)
+{
+    return obj[k].synced;
+}
+
+/** Sync file `k` and the directories above it, and name it synced. */
+static void sync_file(int k)
+{
+    char p[192];
+    int fd;
+
+    path(k, p, sizeof(p));
+    fd = open(p, O_RDONLY);
+    require(fd >= 0 && fsync(fd) == 0 && close(fd) == 0, p);
+    sync_up(k);
+    note(k);
+}
+
+/** Make one or two new directories, the second in the first, and with no
+ * sync between move a synced file into the last: by rename, by a link and
+ * the removal of the old name, or by a link and a new file renamed over the
+ * old name; or rename a directory of ours there. A stop must leave the file
+ * a path, which the medium may lack for every new directory on it. */
+static void op_movenew(void)
+{
+    char p[192], q[192];
+    struct obj was;
+    int way = (int)pick(4), n = 1 + (int)pick(2), top, k, i, j, last = -1;
+
+    k = way == 3 ? any('d', NULL) : any('f', is_synced);
+    if (k < 0 && way != 3) {
+        k = any('f', NULL);
+        if (k >= 0)
+            sync_file(k);
+    }
+    if (k < 0)
+        return;
+    if (way == 3) {
+        if (height(k) + n > MAXDEPTH)
+            n = MAXDEPTH - height(k);
+        if (n < 1)
+            return;
+        top = -1 - (int)pick(NAREA);
+    } else {
+        top = place();
+        if (top >= 0 && depth(top) + n > MAXDEPTH)
+            top = -1 - (int)pick(NAREA);
+    }
+    for (i = 0; i < n; i++) {
+        j = fresh();
+        if (j < 0)
+            return;
+        obj[j] = (struct obj){'d', "", i ? last : top, next_id++, 0, 0, 0, -1, 0};
+        snprintf(obj[j].name, sizeof(obj[j].name), "%c.%x", who, obj[j].id);
+        path(j, q, sizeof(q));
+        if (!done(mkdir(q, 0755), 0, q)) {
+            obj[j].kind = 0;
+            return;
+        }
+        last = j;
+    }
+    path(k, p, sizeof(p));
+    was = obj[k];
+    obj[k].parent = last;
+    path(k, q, sizeof(q));
+    if (way == 0 || way == 3) {
+        if (way == 3)
+            dir_move(p, q);
+        moving(k, &was);
+        if (!done(rename(p, q), 0, q))
+            stay(k, &was);
+    } else if (way == 1) {
+        if (!done(link(p, q), EMLINK, q)) {
+            obj[k] = was;
+            return;
+        }
+        moving(k, &was);
+        require(unlink(p) == 0, p);
+    } else {
+        obj[k] = was;
+        j = fresh();
+        if (j < 0)
+            return;
+        obj[j] = (struct obj){'h', "", last, obj[k].id, 0, 0, 0, k, 0};
+        snprintf(obj[j].name, sizeof(obj[j].name), "%c.%x.l%x", who, obj[k].id, next_id++);
+        path(j, q, sizeof(q));
+        if (!done(link(p, q), EMLINK, q)) {
+            obj[j].kind = 0;
+            return;
+        }
+        replace(k);
+    }
 }
 
 /** Give a file another name, in its directory or another. */
@@ -770,7 +918,7 @@ static void op_xattr_shared(void)
     char unit[24];
     int n;
 
-    if (nshare == 0 || k % procs != me)
+    if (nshare == 0 || k % procs != me || unshared[k])
         return;
     snprintf(p, sizeof(p), VOLUME "/x/x.%lx", k);
     if (pick(2)) {
@@ -862,7 +1010,7 @@ static void op_remove_open(void)
     held[h] = fd;
 }
 
-/** Make a directory in an area. */
+/** Make a directory in an area, or now and then in one of ours. */
 static void op_mkdir(void)
 {
     char p[192];
@@ -870,7 +1018,7 @@ static void op_mkdir(void)
 
     if (k < 0)
         return;
-    obj[k] = (struct obj){'d', "", -1 - (int)pick(NAREA), next_id++, 0, 0, 0, -1, 0};
+    obj[k] = (struct obj){'d', "", dir_place(-1), next_id++, 0, 0, 0, -1, 0};
     snprintf(obj[k].name, sizeof(obj[k].name), "%c.%x", who, obj[k].id);
     path(k, p, sizeof(p));
     if (!done(mkdir(p, 0755), 0, p))
@@ -945,6 +1093,20 @@ static void op_unfill(void)
     filled[a][i] = 1;
 }
 
+/** Remove one of the files of /x that share an attribute block, which
+ * lowers the block's count as the inode goes. */
+static void op_unshare(void)
+{
+    char p[64];
+    long k = pick(nshare);
+
+    if (nshare == 0 || k % procs != me || unshared[k])
+        return;
+    snprintf(p, sizeof(p), VOLUME "/x/x.%lx", k);
+    require(unlink(p) == 0, p);
+    unshared[k] = 1;
+}
+
 /* The operations, by the name cut.only= takes, with their weight in the
  * draw. */
 static struct {
@@ -961,6 +1123,7 @@ static struct {
     {"replace", 5, op_replace},
     {"rename", 8, op_rename},
     {"overdir", 2, op_rename_over_dir},
+    {"movenew", 4, op_movenew},
     {"link", 4, op_link},
     {"unlink", 5, op_unlink},
     {"unlinklink", 3, op_unlink_link},
@@ -975,6 +1138,7 @@ static struct {
     {"fsync", 5, op_fsync},
     {"sync", 3, op_sync},
     {"unfill", 1, op_unfill},
+    {"unshare", 2, op_unshare},
 };
 
 #define NOPS ((int)(sizeof(OPS) / sizeof(OPS[0])))

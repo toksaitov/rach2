@@ -178,6 +178,19 @@ void move(const char *from, const char *to)
     give();
 }
 
+/**
+ * Tell the host that the directory at `from` is about to be renamed to `to`,
+ * and wait for its answer: a cut from then on may find it under both names,
+ * with a `..` that names the parent it left.
+ */
+void dir_move(const char *from, const char *to)
+{
+    take();
+    dprintf(1, "ext2cut: dirmove %s %s\n", from, to);
+    host_answer();
+    give();
+}
+
 /** The CRC-32 of zlib, which Python's zlib.crc32 computes too, of `len`
  * bytes at `buf` after `crc`. */
 unsigned long crc32(unsigned long crc, const void *buf, unsigned long len)
