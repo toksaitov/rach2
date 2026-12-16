@@ -125,7 +125,10 @@ int socket_ns_reaches(const socket_t *s, net_addr_t a, int up)
     if (!s->ns) {
         return 1;
     }
-    return lo && lo->ip && (lo->up || !up) && a.family == AF_INET && IP_IS_LOOPBACK(a.v4);
+    if (a.family != AF_INET) {
+        return 0;
+    }
+    return !IP_IS_LOOPBACK(a.v4) || (lo && lo->ip && (lo->up || !up));
 }
 
 struct netdev *socket_iface6(const socket_t *s, int ifindex)

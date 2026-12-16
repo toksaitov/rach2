@@ -364,8 +364,9 @@ typedef struct socket {
     void *netlink;
     /* The network namespace the socket was made in (proc/ns.h): NULL for
      * the first, whose interfaces are the machine's, and for every netlink
-     * socket; `net_gone` in socket.c once its namespace has ended. A socket
-     * of another reaches only its namespace's `lo` (`socket_ns_reaches`). */
+     * socket, which keeps its own (netlink.c); `net_gone` in socket.c once
+     * its namespace has ended. A socket of another reaches what
+     * `socket_ns_reaches` allows, by its namespace's interfaces. */
     const struct netns *ns;
     /* The mark its datagrams and segments carry, Linux's SO_MARK, which a
      * send puts in `ip_mark` (ip.h) for the route lookup and the packet
@@ -465,10 +466,10 @@ void socket_init(void);
  */
 struct socket *socket_alloc(int type);
 
-/** Whether `s` was made in a network namespace other than the first, whose
- * one interface is its own `lo`. A raw socket of one takes nothing and
- * sends nothing; a TCP or UDP socket binds, connects and sends only as
- * `socket_ns_reaches` allows (`do_bind` and the rest in syscall_net.c). */
+/** Whether `s` was made in a network namespace other than the first. A raw
+ * or packet socket of one takes nothing and sends nothing; a TCP or UDP
+ * socket binds, connects and sends only as `socket_ns_reaches` allows
+ * (`do_bind` and the rest in syscall_net.c). */
 int socket_outside(const struct socket *s);
 
 struct netdev;
@@ -481,8 +482,10 @@ struct netdev;
 struct netdev *socket_iface6(const struct socket *s, int ifindex);
 
 /** Whether the socket `s` reaches the address `a`: any, for a socket of the
- * first network namespace; else 127/8 only, while its namespace's `lo` has
- * its address and, with `up`, is up, as a send needs and a bind does not. */
+ * first network namespace; else any IPv4 address, which its namespace's own
+ * interfaces and routes carry or refuse, 127/8 only while its namespace's
+ * `lo` has its address and, with `up`, is up, as a send needs and a bind
+ * does not; no IPv6 address. */
 int socket_ns_reaches(const struct socket *s, net_addr_t a, int up);
 
 /* One datagram or raw socket, copied out for /proc/net/udp, raw and their

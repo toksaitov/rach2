@@ -63,6 +63,31 @@ int net_addr_source(net_addr_t bound, net_addr_t dst, int ifindex, net_addr_t *s
     return 0;
 }
 
+int net_addr_local_in(const struct netns *ns, net_addr_t a, int dgram)
+{
+    uint32_t flags = net_lock();
+    const struct netns *was = ip_ns;
+    int local;
+
+    ip_ns = ns;
+    local = net_addr_local(a) || (dgram && a.family == AF_INET && netdev_is_broadcast(a.v4));
+    ip_ns = was;
+    net_unlock(flags);
+    return local;
+}
+
+int net_addr_source_in(const struct netns *ns, net_addr_t bound, net_addr_t dst, int ifindex,
+                       net_addr_t *src)
+{
+    const struct netns *was = ip_ns;
+    int rc;
+
+    ip_ns = ns;
+    rc = net_addr_source(bound, dst, ifindex, src);
+    ip_ns = was;
+    return rc;
+}
+
 int net_addr_link_down(net_addr_t dst, int ifindex)
 {
     struct netdev *nd;

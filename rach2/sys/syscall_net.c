@@ -856,8 +856,7 @@ static int32_t bind_inet(struct socket *sock, net_addr_t ip, uint16_t port)
 {
     int rc;
 
-    if (!net_addr_any(ip) && !net_addr_local(ip) &&
-        !(ip.family == AF_INET && sock->type == SOCK_DGRAM && netdev_is_broadcast(ip.v4))) {
+    if (!net_addr_any(ip) && !net_addr_local_in(sock->ns, ip, sock->type == SOCK_DGRAM)) {
         return -EADDRNOTAVAIL;
     }
 
@@ -930,7 +929,8 @@ static int cut_off(const struct socket *s)
  * any other is -EADDRNOTAVAIL, as on Linux. A sockaddr shorter than the 8
  * bytes read is -EINVAL, and nothing past what the caller declared is read.
  * A TCP or UDP socket of a network namespace other than the first binds to
- * any or to 127/8 while its `lo` has an address (`socket_ns_reaches`), and
+ * any, to an IPv4 address of its namespace's interfaces, or to 127/8 while
+ * its `lo` has an address (`socket_ns_reaches`, `net_addr_local_in`), and
  * any other is -EADDRNOTAVAIL; a raw or packet socket there binds, and
  * nothing is delivered to it.
  *
@@ -1821,7 +1821,7 @@ static int32_t connect_echo(struct socket *sock, uintptr_t sa_ptr, int addrlen)
         return -EAFNOSUPPORT;
     }
     held = net_lock();
-    rc = net_addr_source(sock->local_ip, dst, sock->bound_device, &from);
+    rc = net_addr_source_in(sock->ns, sock->local_ip, dst, sock->bound_device, &from);
     if (rc == 0) {
         sock->remote_ip = dst;
         sock->remote_port = port;
@@ -1937,7 +1937,8 @@ static int32_t do_connect(int fd, uintptr_t sa_ptr, int addrlen)
     if (entry->sock->type == SOCK_DGRAM) {
         net_addr_t from;
         uint32_t held = net_lock();
-        rc = net_addr_source(entry->sock->local_ip, dst_ip, entry->sock->bound_device, &from);
+        rc = net_addr_source_in(entry->sock->ns, entry->sock->local_ip, dst_ip,
+                                entry->sock->bound_device, &from);
         if (rc < 0) {
             net_unlock(held);
             return rc;
@@ -2281,8 +2282,8 @@ static int32_t do_getsockname(int fd, uintptr_t sa_ptr, uintptr_t salen_ptr)
     if (entry->sock->tcb) {
         local_ip = entry->sock->tcb->local_ip;
     } else if (net_addr_any(entry->sock->local_ip) && entry->sock->connected) {
-        int rc = net_addr_source(entry->sock->local_ip, entry->sock->remote_ip,
-                                 entry->sock->bound_device, &local_ip);
+        int rc = net_addr_source_in(entry->sock->ns, entry->sock->local_ip, entry->sock->remote_ip,
+                                    entry->sock->bound_device, &local_ip);
         if (rc < 0) {
             net_unlock(flags);
             return rc;
