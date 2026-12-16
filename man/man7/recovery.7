@@ -108,11 +108,21 @@ Recovery's
 .Pa /etc/e2fsck.conf ,
 which the GNU root has too, lets
 .Fl p
-reconnect to
+mend three states a power cut leaves, which e2fsck otherwise leaves for a
+person: a directory or file whose inode is on the disk without the entry
+that names it, which goes to
 .Pa /lost+found
-a directory or file whose inode a power cut left on the disk without the
-entry that names it, which e2fsck otherwise leaves for a person; the
-reconnected file is named by its inode's number.
+named by its inode's number; a directory stopped in its rename with both
+its names on the disk, of which one stays and
+.Pa ..
+follows it; and an extended attribute block whose count is above the
+inodes that name it.
+On a fault that upstream's
+.Fl p
+leaves for a person, such as an indirect block that holds a file's bytes,
+it ends with status 4, and
+.Ql e2fsck -f -y DEVICE
+at recovery's prompt answers yes to every question.
 With
 .Ql rach2.fsck= Ns Ar UUID Ns Op , Ns Ar UUID ...
 in its place, init checks only the partitions whose ext2 volume has one of
