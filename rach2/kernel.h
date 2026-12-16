@@ -27,8 +27,8 @@ void init_end_line(uint32_t pid, int32_t status);
  * dumpable, its soft RLIMIT_CORE allows a page, and no other thread has begun
  * to end it or an exec; the parent's waitpid then sees WCOREDUMP when the
  * whole file was written. The process's other threads end too, and the
- * parent sees a death by `signo` (WIFSIGNALED). The end of init halts the
- * machine (`panic_init_died`) unless the debug shell supervises, which then
+ * parent sees a death by `signo` (WIFSIGNALED). The end of init is a
+ * panic (`panic_init_died`) unless the debug shell supervises, which then
  * runs again.
  *
  * May be called with interrupts on or off. Returns at once, doing nothing,
