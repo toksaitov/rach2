@@ -3,7 +3,7 @@
 #ifndef RDP_CONVERT_H
 #define RDP_CONVERT_H
 
-#include "capture.h"
+#include "damage.h"
 
 /** One writable NV12 image, whose Y and UV planes have separate strides. */
 struct rdp_nv12 {
@@ -12,6 +12,15 @@ struct rdp_nv12 {
     unsigned y_stride;
     unsigned uv_stride;
 };
+
+/** Expand visible damage to complete chroma samples and include edge padding. */
+void rdp_nv12_damage(struct rdp_damage *damage, const struct rdp_frame *frame,
+                     unsigned width, unsigned height);
+
+/** Update the NV12 views within the even rectangle, including padded edges. */
+void rdp_pack_nv12_rect(const struct rdp_frame *frame, enum rdp_codec codec, unsigned width,
+                        const struct rdp_nv12 *main, const struct rdp_nv12 *aux,
+                        const struct rdp_rect *rect);
 
 /**
  * Convert RGB to limited-range BT.709. The output extends the right and
