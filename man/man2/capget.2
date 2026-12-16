@@ -305,9 +305,6 @@ names no thread.
 .Xr setfsuid 2 ,
 .Xr proc 5
 .Sh STANDARDS
-The calls, the five sets and their rules are Linux's.
-Files have no capabilities: an exec reads no
-.Ql security.capability
-attribute, and gives an image only what its IDs and the ambient set give.
+The calls, the five sets, file capabilities and their rules are Linux's.
 Most capabilities count only in the first user namespace, where Linux
 asks for many in the user namespace that owns the object.
