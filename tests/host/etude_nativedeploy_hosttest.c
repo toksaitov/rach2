@@ -232,7 +232,7 @@ static void script_write(const char *target, const char *script)
     snprintf(d.c.kernel_sha, sizeof(d.c.kernel_sha), "%s", ARCHIVE);
     sent[0] = '\0';
     if (nd_run(&d) != 0 || !nd_identity(&d, guard, sizeof(guard)) ||
-        strncmp(sent, guard, strlen(guard)) || (end = strstr(sent, "exec \"$dest/tree/")) == NULL) {
+        strncmp(sent, guard, strlen(guard)) || (end = strstr(sent, "private=; ")) == NULL) {
         fprintf(stderr, "etude-nativedeploy-test: the run's command has no setup\n");
         exit(2);
     }

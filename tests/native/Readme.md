@@ -75,7 +75,7 @@ The external echo peer remains the Mac's prepared `hostpeer echo PORT 0`, bound 
 
 ### Owner-side deployment
 
-`make build/tools/dev/native-deploy build/tools/dev/native-hostpeer` builds the Mac's C deployment helper and its external peer. It starts only the configured SSH client and the prepared `native-hostpeer` executable, with structured arguments. It neither runs a host shell nor interprets test output. Deployment starts only after the reviewed candidate passes its complete virtual-machine run; this helper builds no candidate and changes no boot slot.
+`make build/tools/dev/native-deploy build/tools/dev/native-hostpeer` builds the Mac's C deployment helper and its external peer. It starts only the configured SSH client and the prepared `native-hostpeer` executable, with structured arguments. It neither runs a host shell nor interprets test output. Deployment starts only after the reviewed candidate passes its complete virtual-machine run; this helper builds no candidate and changes no boot slot. It runs on the Mac alone, except against a guest on its own computer's loopback, 127.0.0.1, as the release's check on the testing host runs it.
 
 `make native-assets` also writes `prepared.tar.gz` and `prepared.tar.gz.sha256` beside the prepared directory. The local preparation record identifies that exact archive. The helper checks both archive digests and the supplied maps digest before connecting, requires a private SSH key, and records the supplied host, the Lenovo's station address, slot, kernel digest, target and process identities in a new absolute LOGS directory. Its interface is:
 
