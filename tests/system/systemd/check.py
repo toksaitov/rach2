@@ -163,8 +163,8 @@ def case_login(m):
 
 
 def run_script(m, name):
-    """Boot with the guest script `name`, after what lib.sh gives it, log in
-    and run it."""
+    """Boot with the guest script `name`, after what lib.sh gives it, log in,
+    wait for the last unit to start and run it."""
     with open(m.script, "wb") as out:
         for part in ("lib.sh", name + ".sh"):
             with open(os.path.join(HERE, part), "rb") as f:
@@ -174,6 +174,7 @@ def run_script(m, name):
         out.write(b"\n" * (-out.tell() % 512))
     m.start()
     m.login()
+    m.do("systemctl is-system-running --wait")
     m.check()
 
 
