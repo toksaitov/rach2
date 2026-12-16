@@ -117,6 +117,17 @@ whose name names another node, is
 any other kind, or a record that is not whole, is
 .Er EINVAL .
 .Pp
+.Xr splice 2
+moves whole messages between
+.Pa /dev/fuse
+and a pipe: a splice from the device puts one request in the pipe, and a
+request larger than the room the pipe has ends with
+.Er EIO ;
+a splice to the device takes one reply, which the pipe must already hold
+whole, or it is
+.Er EINVAL .
+The bytes are copied, as a read or a write would copy them.
+.Pp
 A daemon that answers
 .Dv FUSE_OPEN
 or
@@ -125,6 +136,9 @@ with
 .Er ENOSYS
 is not asked to open again: files and directories open with no handle and
 are not released.
+Every close of a descriptor of a file sends
+.Dv FUSE_FLUSH ,
+and close returns its error.
 .Er ENOSYS
 from
 .Dv FUSE_FLUSH ,
@@ -173,7 +187,8 @@ The pages of a regular file stay until an open whose answer lacks
 a change of the file's size, a change of its modification time under
 .Dv FUSE_AUTO_INVAL_DATA ,
 a notification, or reclaim.
-A write goes to the daemon at once and updates the pages kept.
+A write goes to the daemon at once and updates the pages kept, unless the
+daemon takes the writeback cache, below.
 .Dv FOPEN_DIRECT_IO
 and
 .Dv O_DIRECT
@@ -210,6 +225,83 @@ and node 0.
 Without
 .Dv FUSE_PARALLEL_DIROPS
 the lookups and reads of one directory go to the daemon one at a time.
+.Ss The writeback cache
+A daemon that takes
+.Dv FUSE_WRITEBACK_CACHE
+has writes to a regular file kept in dirty pages, which go to it later as
+.Dv FUSE_WRITE
+with
+.Dv FUSE_WRITE_CACHE
+in its
+.Va write_flags ,
+through the handle of a writable open of the file.
+A write into part of a page that holds bytes of the file reads the page
+first.
+The kernel then keeps the size, modification time and change time of a
+regular file it knows, taking no later value of them from the daemon, and
+sends the times with
+.Dv FUSE_SETATTR
+before the pages' writes end.
+The pages go to the daemon at
+.Xr fsync 2 ,
+at every close, before a change of size,
+.Dv O_DIRECT ,
+.Dv FOPEN_DIRECT_IO
+or
+.Xr fallocate 2 ,
+at the unmount, when the dirty pages of all mounts pass 1/64 of memory,
+and when reclaim finds memory short.
+A write the daemon refuses is reported once: the next close returns
+.Er ENOSPC
+or
+.Er EIO ,
+and each description's next
+.Xr fsync 2
+returns the error, as on any other file system; the pages stay, clean.
+A write-back after the connection ends fails the same way.
+.Ss Passthrough
+A daemon that takes
+.Dv FUSE_PASSTHROUGH
+with a
+.Va max_stack_depth
+of 1 or 2, and not the writeback cache, may register backing files with
+the
+.Dv FUSE_DEV_IOC_BACKING_OPEN
+ioctl, whose argument is a
+.Vt struct fuse_backing_map
+naming one of its descriptors, and which returns the file's identity.
+An answer to
+.Dv FUSE_OPEN
+or
+.Dv FUSE_CREATE
+with
+.Dv FOPEN_PASSTHROUGH
+and that identity has the kernel read, write and map the file by the
+backing file, past the daemon and its pages.
+Every open of a node passes through to the same backing file while any is
+open; an open of the node that does not, or one that names another file,
+is
+.Er EIO .
+.Dv FUSE_DEV_IOC_BACKING_CLOSE
+drops an identity; the opens already made keep the file.
+Both ioctls are
+.Er EPERM
+for a caller without
+.Dv CAP_SYS_ADMIN
+in the first user namespace or on a connection without passthrough.
+A registration is
+.Er EBADF
+for a descriptor that is not open,
+.Er EISDIR
+for a directory,
+.Er EINVAL
+for any other file that is not regular or a map with flags, and
+.Er ELOOP
+for a file whose own stack of FUSE and overlay mounts is as deep as the
+connection's
+.Va max_stack_depth ;
+the close of an identity that is not registered is
+.Er ENOENT .
 .Ss Attributes and files
 Extended attributes go to the daemon.
 The POSIX ACLs
@@ -270,5 +362,6 @@ first and waits for its answer.
 .Sh SEE ALSO
 .Xr fuse3 1 ,
 .Xr mount 2 ,
+.Xr splice 2 ,
 .Xr umount2 2 ,
 .Xr fusectl 5
