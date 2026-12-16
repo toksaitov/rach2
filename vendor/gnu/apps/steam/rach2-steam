@@ -84,11 +84,38 @@ protected()
     fi
 }
 
+# Fail unless $1, once its links are followed, is on the data partition, or
+# would be made there when it does not exist yet.
+on_volume()
+{
+    there=$(readlink -m -- "$1") || die "$1 cannot be followed"
+    while [ ! -e "$there" ]; do
+        there=$(dirname -- "$there")
+    done
+    [ "$(stat -c %d -- "$there")" = "$(stat -c %d -- "$VOLUME")" ] ||
+        die "$1 leads to $there, which is not on the data partition at $VOLUME"
+}
+
+# Fail unless every directory the client downloads or installs to is on the
+# data partition.
+destinations()
+{
+    for part in '' /package /steamapps /steamapps/common /steamapps/downloading; do
+        on_volume "$steam$part"
+    done
+}
+
 # Fail unless the data partition has the reserve free and $1 KiB beside it;
 # with $2 set to warn, say so and go on.
 room()
 {
     have=$(free_kib "$VOLUME")
+    case $have in
+        '' | *[!0-9]*) die "the free space of the data partition at $VOLUME cannot be read" ;;
+    esac
+    case $1 in
+        '' | *[!0-9]*) die "the size of what is to be moved cannot be read" ;;
+    esac
     need=$(($1 + RESERVE_MIB * 1024))
     if [ "$have" -lt "$need" ]; then
         if [ "${2:-}" = warn ]; then
@@ -108,10 +135,24 @@ running()
     [ -n "$pid" ] && kill -0 "$pid" 2> /dev/null
 }
 
+# Succeed when the directory $1 is a Steam directory of the user's own, with
+# the client's script and programs as Valve's bootstrap unpacks them, and the
+# user's home and $lib are not inside it.
+library()
+{
+    if [ ! -f "$1/steam.sh" ] || [ ! -d "$1/ubuntu12_32" ] ||
+        [ "$(stat -c %u -- "$1")" != "$uid" ]; then
+        return 1
+    fi
+    for inner in "$(readlink -f -- "$HOME")" "$lib"; do
+        case $inner/ in "$1"/*) return 1 ;; esac
+    done
+}
+
 # Move the Steam directory $1, found at an earlier place, to $steam. A move
 # across file systems copies to a name of its own and renames it whole, so
 # that one cut short leaves the source as it was and is begun again at the
-# next start.
+# next start. The source goes once the copy is on the disk.
 move()
 {
     if [ -d "$steam" ] && [ -n "$(ls -A -- "$steam")" ]; then
@@ -127,6 +168,7 @@ move()
         cp -a -- "$1" "$lib/.Steam.moving"
         rmdir -- "$steam" 2> /dev/null || :
         mv -T -- "$lib/.Steam.moving" "$steam"
+        sync -f -- "$steam"
         rm -rf -- "$1"
     fi
 }
@@ -134,15 +176,19 @@ move()
 # Make $link, the place Valve's script keeps the Steam directory, a link to
 # $steam on the data partition: take a directory of an earlier start there,
 # follow a library that was moved, and point ~/.steam/steam, which Valve's
-# script starts from, at the same directory.
+# script starts from, at the same directory. The link is followed from its
+# own directory, not from where Steam was started, and what it names is moved
+# only when it is a Steam directory.
 place()
 {
     if [ -L "$link" ]; then
-        was=$(readlink -- "$link")
-        if [ "$was" != "$steam" ] && [ ! -e "$steam" ] && [ -d "$was" ]; then
-            move "$was"
-        elif [ "$was" != "$steam" ] && [ -e "$was" ]; then
-            echo "rach2-steam: $link pointed at $was, which stays as it is" >&2
+        was=$(readlink -f -- "$link") || was=
+        if [ -e "$was" ] && [ "$was" != "$(readlink -f -- "$steam")" ]; then
+            if [ ! -e "$steam" ] && library "$was"; then
+                move "$was"
+            else
+                echo "rach2-steam: $link pointed at $was, which stays as it is" >&2
+            fi
         fi
     elif [ -d "$link" ]; then
         move "$link"
@@ -176,8 +222,10 @@ case "${1:-}" in
         ;;
     --check)
         [ "$#" -le 2 ] || usage
-        case "${2:-0}" in '' | *[!0-9]*) usage ;; esac
-        bytes=${2:-0}
+        case "${2:-0}" in *[!0-9]*) usage ;; esac
+        # The shell counts in 64 bits and reads a leading 0 as octal.
+        bytes=$(printf '%s\n' "${2:-0}" | sed 's/^0*\(.\)/\1/')
+        [ "${#bytes}" -le 18 ] || die "$bytes bytes are more than any disk holds"
         shift $#
         ;;
     --dialog)
@@ -186,6 +234,9 @@ case "${1:-}" in
         ;;
 esac
 [ "$(id -u)" != 0 ] || die "Steam runs as an ordinary user, not as root"
+case $RESERVE_MIB in
+    *[!0-9]* | 0?* | ??????????*) die "RACH2_STEAM_RESERVE_MIB is $RESERVE_MIB, not a size in MiB" ;;
+esac
 uid=$(id -u)
 user=$(id -un)
 lib=$TOP/$user
@@ -199,6 +250,7 @@ if [ -z "${bytes+set}" ] && running; then
 fi
 volume
 protected
+destinations
 if [ -n "${bytes+set}" ]; then
     room $(((bytes + 1023) / 1024))
     echo "rach2-steam: $lib has room for $bytes bytes and the reserve of $RESERVE_MIB MiB"
@@ -212,4 +264,6 @@ else
     room 0
 fi
 place
+# A directory that was moved here may hold links of its own.
+destinations
 exec /usr/bin/steam "$@"
