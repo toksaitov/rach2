@@ -180,6 +180,7 @@ int devbpf_run(const struct devbpf_code *code, const uint32_t ctx[3],
     uint32_t skb[SKB_WORDS], pc = 0;
 
     k_memset(r, 0, sizeof(r));
+    k_memset(stack, 0, sizeof(stack));
     if (code->packet) {
         k_memset(skb, 0, sizeof(skb));
         skb[SKB_LEN] = pkt->hdr_len + pkt->len;

@@ -800,7 +800,7 @@ static long map_create(const uint8_t *a)
     long rc;
 
     for (i = 20; i < ATTR_SIZE; i++) {
-        if (a[i] != 0 && (i < 28 || i >= 28 + NAME_SIZE)) {
+        if ((i < 28 || i >= 28 + NAME_SIZE) && a[i] != 0) {
             return -EINVAL;
         }
     }
