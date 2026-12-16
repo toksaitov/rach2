@@ -283,6 +283,7 @@ static int fuse_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags
         mnt->flags |= VFS_MS_NODEV | VFS_MS_NOSUID;
     }
     fs->max_read = o.max_read && o.max_read < FUSE_IO_MAX ? o.max_read : FUSE_IO_MAX;
+    fs->destroy = dev != NULL;
     mnt->priv = fs;
     mnt->show_options = show_options;
     mnt->names_by_upcall = 1;
@@ -300,11 +301,20 @@ static void fuse_umount_begin(struct vfs_mount *mnt)
     fuse_conn_abort(fs->conn);
 }
 
-/** End the mounted use of the connection, after the VFS has put its root. */
+/**
+ * End the mounted use of the connection, after the VFS has put its root. A
+ * fuseblk mount first sends DESTROY and waits for its answer, as Linux's
+ * `fuse_send_destroy` does, so that a daemon such as ntfs-3g has written
+ * its volume back before the unmount returns.
+ */
 static void fuse_unmount(struct vfs_mount *mnt)
 {
     struct fuse_fs *fs = mnt->priv;
+    struct fuse_args args = {0};
 
+    if (fs->destroy && fuse_conn_minor(fs->conn) != 0) {
+        fuse_call(fs->conn, FUSE_DESTROY, 0, &args);
+    }
     fuse_conn_abort(fs->conn);
     fuse_control_remove(fs->ctl);
     fuse_conn_put(fs->conn);
