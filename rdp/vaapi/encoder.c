@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <poll.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -21,6 +22,7 @@
 #include "convert.h"
 #include "egl.h"
 #include "encoder.h"
+#include "headers.h"
 #include "vpp.h"
 
 #define MAX_SIDE 8192
@@ -210,7 +212,14 @@ static int open_codec(struct h264 *h)
             return -ENOMEM;
         }
         av_opt_set_int(ctx->priv_data, "async_depth", 1, 0);
-        av_opt_set(ctx->priv_data, "rc_mode", c->bitrate ? "CBR" : "CQP", 0);
+        rc = av_opt_set(ctx->priv_data, "rc_mode", c->bitrate ? "CBR" : "CQP", 0);
+        /* Timing SEI adds HRD fields to the SPS when coding at CBR. */
+        if (rc >= 0)
+            rc = av_opt_set(ctx->priv_data, "sei", "-timing", 0);
+        if (rc < 0) {
+            avcodec_free_context(&ctx);
+            return encode_error(rc);
+        }
         if (!c->bitrate)
             av_opt_set_int(ctx->priv_data, "qp", c->qp, 0);
     }
@@ -523,6 +532,14 @@ static int encode_view(struct h264 *h, unsigned i, int key, int *qp)
     if (h->packet[i]->pts != f->pts || h->packet[i]->size <= 0 ||
         (key && !(h->packet[i]->flags & AV_PKT_FLAG_KEY)))
         return -EIO;
+    if (f->pts == 0) {
+        const char *error = rdp_h264_header_error(h->packet[i]->data, h->packet[i]->size);
+
+        if (error) {
+            fprintf(stderr, "rdp: %s: %s\n", h->base.ops->name, error);
+            return -EPROTO;
+        }
+    }
     /* libx264 reports the average quantizer, in lambda's units. */
     stats = av_packet_get_side_data(h->packet[i], AV_PKT_DATA_QUALITY_STATS, &size);
     *qp = !stats || size < 4 ? -1 : (int)((AV_RL32(stats) + FF_QP2LAMBDA / 2) / FF_QP2LAMBDA);

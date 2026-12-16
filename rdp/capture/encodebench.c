@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -227,15 +228,15 @@ static unsigned number(const char *arg, unsigned limit)
     return *end || !n || n > limit ? 0 : (unsigned)n;
 }
 
-/** rdp-encodebench SOURCE ARG ENCODER 420|444|444v2 FPS FRAMES [OUT.h264] */
+/** Measure the named capture and encoder, optionally at a bit rate. */
 int main(int argc, char **argv)
 {
     const struct rdp_capture_ops *capture;
     struct run run = {0};
     unsigned count;
-    int rc;
+    int rc, next = 7;
 
-    if (argc < 7 || argc > 8)
+    if (argc < 7)
         goto usage;
     capture = rdp_capture_find(argv[1]);
     if (strcmp(argv[3], "auto") != 0)
@@ -249,12 +250,19 @@ int main(int argc, char **argv)
     run.cfg.fps = number(argv[5], 240);
     run.cfg.qp = 22;
     count = number(argv[6], 100000);
+    if (argc > next && strcmp(argv[next], "-b") == 0) {
+        if (argc <= ++next)
+            goto usage;
+        run.cfg.bitrate = number(argv[next++], INT_MAX);
+        if (run.cfg.bitrate < 1000)
+            goto usage;
+    }
     if (!capture || (!run.encoder && strcmp(argv[3], "auto")) || !run.cfg.codec || !run.cfg.fps ||
-        !count)
+        !count || argc > next + 1)
         goto usage;
     rc = capture->open(argv[2], &run.capture);
-    if (!rc && argc == 8) {
-        run.stream = fopen(argv[7], "wb");
+    if (!rc && argc > next) {
+        run.stream = fopen(argv[next], "wb");
         if (!run.stream)
             rc = -errno;
     }
@@ -271,6 +279,7 @@ int main(int argc, char **argv)
     return rc != 0;
 
 usage:
-    fputs("usage: rdp-encodebench source arg encoder 420|444|444v2 fps frames [out.h264]\n", stderr);
+    fputs("usage: rdp-encodebench source arg encoder 420|444|444v2 fps frames"
+          " [-b bits-per-second] [out.h264]\n", stderr);
     return 2;
 }
