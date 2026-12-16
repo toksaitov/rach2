@@ -493,6 +493,15 @@ int bcache_state(block_device_t *dev, uint64_t blk);
  */
 int bcache_order(block_device_t *dev, uint64_t blk);
 
+/**
+ * The count of marks at which `dev`'s block `blk` last went dirty, or 0 when
+ * it is clean, absent or its last write failed. A write cleans the block,
+ * and its next mark gives a greater count, so a caller that alone dirties
+ * the block, under a lock of its own, learns from a count that has not
+ * changed that the block was not written between its two looks.
+ */
+uint64_t bcache_dirtied(block_device_t *dev, uint64_t blk);
+
 /** Copy a resident buffer's bytes [offset, offset + count) into `out`
  * without a disk read, a wait or a hold. Return 1, or 0 for an absent,
  * discarded or busy buffer or a range outside its valid bytes. The state
