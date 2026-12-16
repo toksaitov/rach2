@@ -3556,7 +3556,9 @@ static int order_open(struct bbuf *t, block_device_t *dev, uint64_t blk, uint64_
  * the block's buffer, so that a shrink does not give it back to the heap
  * while the order names it; a buffer keyed to another block meanwhile was
  * written, which the waits tell by its key (`wait_way`). A second order on
- * one block takes the later mark while the block is not on the device.
+ * one block takes the later mark, on the device or not, since a change
+ * after it flushes only for a write of the block that went dirty by its
+ * mark (`needs_unflushed`).
  *
  * An order on a block already on the device, clean or gone from the cache,
  * is kept too, with no buffer: the changes after it still wait for it, met,
@@ -3594,9 +3596,7 @@ int bcache_order_after(block_device_t *dev, uint64_t blk)
             t->waiters++;
             tk->t = t;
         }
-        if (t) {
-            tk->k = marks;
-        }
+        tk->k = marks;
     } else if (p->bcache_ntokens == BCACHE_TOKENS) {
         rc = -ENOSPC;
     } else {
@@ -3692,13 +3692,13 @@ static int waits_room(struct bbuf *b, uint32_t more, struct bcache_waits *spare,
 }
 
 /** Add the wait on `t`, keyed to block `blk` of `dev`, as it stood at mark
- * `k`, to `b`, which has room, or take the later mark for one it has, and
- * mark in `t` the bytes it needs when they are the newest, `t`'s own and
- * no image's. A `t` of NULL is an order met already: `b` keeps a wait on
- * the block with no buffer, for `bcache_sync_waiting`, unless it waits on
- * the block already. A wait on a buffer keyed to the block since replaces
- * one on the buffer it had before, which was written. `cache_spin` and
- * `wb_lock` are held. */
+ * `k`, to `b`, which has room, or take the later mark for one it has, met
+ * or not, which `needs_unflushed` compares, and mark in `t` the bytes it
+ * needs when they are the newest, `t`'s own and no image's. A `t` of NULL
+ * is an order met already: `b` keeps a wait on the block with no buffer,
+ * for `bcache_sync_waiting`, unless it waits on the block already. A wait
+ * on a buffer keyed to the block since replaces one on the buffer it had
+ * before, which was written. `cache_spin` and `wb_lock` are held. */
 static void wait_add(struct bbuf *b, struct bbuf *t, block_device_t *dev, uint64_t blk, uint64_t k)
 {
     struct bcache_wait *w;
@@ -3716,7 +3716,7 @@ static void wait_add(struct bbuf *b, struct bbuf *t, block_device_t *dev, uint64
             w->t = t;
             w->k = k;
             t->waiters++;
-        } else if (t && w->k < k) {
+        } else if (w->k < k) {
             w->k = k;
         }
         break;
