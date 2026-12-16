@@ -445,9 +445,9 @@ static int udp_tx6(const struct socket *sock, net_addr_t from, net_addr_t dst, u
  * The shared transmit buffer is filled and sent under `net_lock`, since a
  * sender in an interrupt must not enter it at the same time (net.h); a
  * datagram past it is built in a block of the caller's own, which IP
- * fragments. The datagram is sent in the socket's network namespace
- * (`ip_ns`), with its mark (`ip_mark`), or the one SO_MARK's control
- * message gave this send.
+ * fragments. The datagram is routed, its source chosen, and sent in the
+ * socket's network namespace (`ip_ns`), with its mark (`ip_mark`), or the
+ * one SO_MARK's control message gave this send.
  */
 int udp_tx(const struct socket *sock, net_addr_t dst_ip, uint16_t dst_port, const uint8_t *payload,
            uint16_t plen, const struct net_txopt *opt)
@@ -474,6 +474,11 @@ int udp_tx(const struct socket *sock, net_addr_t dst_ip, uint16_t dst_port, cons
     }
 
     flags = net_lock();
+    was = ip_ns;
+    was_mark = ip_mark;
+    was_tos = ip_tos;
+    ip_ns = sock->ns;
+    ip_mark = opt && opt->marked ? opt->mark : sock->mark;
 
     if (dst_ip.family == AF_INET6) {
         r = udp_route6(sock, &dst_ip, opt, &from);
@@ -481,6 +486,8 @@ int udp_tx(const struct socket *sock, net_addr_t dst_ip, uint16_t dst_port, cons
         r = udp_route4(sock, dst_ip, opt, &from, &oif);
     }
     if (r < 0) {
+        ip_ns = was;
+        ip_mark = was_mark;
         net_unlock(flags);
         if (buf != udp_tx_buf) {
             kfree(buf);
@@ -493,11 +500,6 @@ int udp_tx(const struct socket *sock, net_addr_t dst_ip, uint16_t dst_port, cons
     write16be(buf + 6, 0x0000);
     k_memcpy(buf + UDP_HDR_SIZE, payload, plen);
 
-    was = ip_ns;
-    was_mark = ip_mark;
-    was_tos = ip_tos;
-    ip_ns = sock->ns;
-    ip_mark = opt && opt->marked ? opt->mark : sock->mark;
     if (dst_ip.family == AF_INET6) {
         r = udp_tx6(sock, from, dst_ip, buf, udp_len, opt);
     } else {

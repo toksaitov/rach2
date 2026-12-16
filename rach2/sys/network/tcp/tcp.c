@@ -3180,7 +3180,7 @@ int tcp_connect(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port)
         return -EINVAL; /* a link's scope other than the card bound to */
     }
     flags = net_lock();
-    rc = net_addr_source(sock->local_ip, dst_ip, sock->bound_device, &from);
+    rc = net_addr_source_in(sock->ns, sock->local_ip, dst_ip, sock->bound_device, &from);
     if (rc < 0) {
         net_unlock(flags);
         return rc;

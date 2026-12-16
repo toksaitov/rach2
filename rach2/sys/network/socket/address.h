@@ -24,7 +24,8 @@ int net_addr_equal(net_addr_t a, net_addr_t b);
 /** Write an IPv6 address or the mapped form of an IPv4 address; IPv4's
  * unspecified address is written as ::. */
 void net_addr_to6(net_addr_t a, uint8_t *out);
-/** Whether the address belongs to this machine and is usable now. */
+/** Whether the address belongs to this machine and is usable now, among
+ * the addresses of the network namespace `ip_ns` (ip.h). */
 int net_addr_local(net_addr_t a);
 /** Choose a usable source and route for dst, respecting a bound source and
  * the card of index `ifindex` a socket is bound to with SO_BINDTODEVICE, 0
@@ -32,6 +33,19 @@ int net_addr_local(net_addr_t a);
  * Returns zero or a negative errno before a transport allocates state.
  * The caller holds net_lock. */
 int net_addr_source(net_addr_t bound, net_addr_t dst, int ifindex, net_addr_t *src);
+
+struct netns;
+
+/** `net_addr_local` among the addresses of the network namespace `ns`, NULL
+ * for the first, as a socket made there judges a bind; for a datagram
+ * socket, `dgram` nonzero, a broadcast address of `ns` counts too. */
+int net_addr_local_in(const struct netns *ns, net_addr_t a, int dgram);
+
+/** `net_addr_source` with the routes and addresses of the network namespace
+ * `ns`, NULL for the first, as a socket made there connects. The caller
+ * holds net_lock. */
+int net_addr_source_in(const struct netns *ns, net_addr_t bound, net_addr_t dst, int ifindex,
+                       net_addr_t *src);
 /** Whether the card a datagram to `dst` leaves by, among the routes of the
  * card of index `ifindex` alone when it is not 0, reports its link down,
  * so that what it refuses says nothing of the path; 0 for an address no
