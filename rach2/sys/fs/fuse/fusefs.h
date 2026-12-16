@@ -225,6 +225,11 @@ int fuse_attr_take(struct fuse_node *n, const struct fuse_attr *attr, uint64_t s
  * sent before the change does not replace them. */
 void fuse_attr_changed(struct fuse_node *n);
 
+/** Shorten the size kept of `n` to `size`, where a short READ sent at
+ * attribute count `version` found the end, unless the node has changed
+ * since, as Linux's `fuse_read_update_size`; the change is counted. */
+void fuse_read_update_size(struct fuse_node *n, uint64_t size, uint64_t version);
+
 /** Refresh the node's attributes from the daemon when they have expired:
  * 0, or the error of GETATTR. */
 int fuse_attr_update(struct fuse_node *n);
