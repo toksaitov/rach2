@@ -20,4 +20,6 @@ Set the three checked directories in the Hub under Settings, Projects and Instal
 
 In the Linux reference, `unityhub` opened its English software terms as the desktop user. The program registered both URL schemes and also opened when started by the executable named in its generated desktop entry. The terms gate Projects, Installs and the language setting. Keep the reference without an Editor.
 
+On Rach2 in QEMU, Hub 4.0.3 opened its English software terms within 40 seconds, holding 0.26 GiB resident, with its icon in the panel's tray. Agree stays off until the terms are scrolled to the end, and Disagree ends the Hub. Its translations are English, French, German, Japanese, Korean, Russian, Spanish and Chinese, simplified and traditional.
+
 At the Lenovo sitting, the owner signs in, installs the selected Editor and opens a small 3D project. Add a cube to the scene, enter and leave Play mode, save the scene, close the Editor and reopen the project. Build a Linux player for that scene and run it. Record the renderer, peak storage during installation, memory use and whether the saved project reopened.
