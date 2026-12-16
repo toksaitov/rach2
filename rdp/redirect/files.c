@@ -210,11 +210,11 @@ static int ask_path(struct rdp_file_ask *q, const char *path, uint64_t *value, u
 }
 
 /** List a directory of a drive for the cache. */
-int cache_fetch(uint32_t drive, const char *path, uint8_t **data, size_t *len)
+int cache_fetch(uint32_t drive, const char *path, uint8_t **data, size_t *len, uint64_t *count)
 {
     struct rdp_file_ask q = {.op = RDP_FILE_LIST, .drive = drive};
 
-    return finish_ask(start_ask(&q, path, strlen(path) + 1), NULL, NULL, data, len);
+    return finish_ask(start_ask(&q, path, strlen(path) + 1), count, NULL, data, len);
 }
 
 /** Find the drive of a name, with the lock held. */
