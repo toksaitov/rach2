@@ -465,7 +465,10 @@ static int capture_request(struct rdp_capture *cap, int full)
     return -w->failed;
 }
 
-/** Lend the picture and the damage collected up to its completion. */
+/**
+ * Lend the picture and the damage collected up to its completion. What is
+ * asked while it is lent, a whole picture, holds for the next.
+ */
 static int capture_acquire(struct rdp_capture *cap, struct rdp_frame *frame)
 {
     struct wayland_capture *w = (struct wayland_capture *)cap;
@@ -477,15 +480,17 @@ static int capture_acquire(struct rdp_capture *cap, struct rdp_frame *frame)
         frame->flags |= RDP_FRAME_RESIZE;
     frame->seq = ++w->serial;
     rdp_damage_set_frame(&w->damage, frame);
+    memset(&w->damage, 0, sizeof(w->damage));
     w->ready = w->requested = 0;
     w->lent = 1;
     return 0;
 }
 
-/** Return the buffer; an unsent picture keeps its damage for the next copy. */
+/** Return the buffer; an unsent picture gives its damage to the next copy. */
 static void capture_release(struct rdp_capture *cap, struct rdp_frame *frame, int sent)
 {
     struct wayland_capture *w = (struct wayland_capture *)cap;
+    int i;
 
     if (!w->lent)
         return;
@@ -494,7 +499,11 @@ static void capture_release(struct rdp_capture *cap, struct rdp_frame *frame, in
         w->last_width = frame->width;
         w->last_height = frame->height;
         w->last_format = frame->format;
-        memset(&w->damage, 0, sizeof(w->damage));
+    } else {
+        if (frame->flags & RDP_FRAME_FULL)
+            rdp_damage_full(&w->damage);
+        for (i = 0; i < frame->ndamage; i++)
+            rdp_damage_add(&w->damage, frame->damage[i], frame->width, frame->height);
     }
     start_copy(w);
     flush(w);
