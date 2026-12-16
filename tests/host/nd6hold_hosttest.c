@@ -6,6 +6,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/lib/ksha256.c
  * host-deps: tests/host/compat/kheap_host.c
+ * host-deps: tests/host/compat/ip_tx_none.c
  *
  * The neighbour cache holds a few datagrams while it solicits a hop's
  * address. A datagram of 6000 bytes leaves a card of MTU 1500 as five

@@ -23,6 +23,7 @@
 #include "../core/byteorder.h"
 #include "../ethernet/ethernet.h"
 #include "../driver/netdev.h"
+#include "../ip/ip.h"
 #include "../socket/netlink.h"
 
 /* The low half of the tick count, enough for the intervals here, which
@@ -588,6 +589,22 @@ static int link_local(const struct netdev *nd, uint8_t *out)
 }
 
 /**
+ * Send the `len` bytes of `nd6_msg` from `src` to `dst` by `nd`, with a hop
+ * limit of 255 and the IP6_TXF_* of `opts`, in `nd`'s network namespace
+ * whatever namespace `ip_ns` names, since the timers that send most of
+ * these run in no namespace's context. Called with interrupts off.
+ */
+static void nd6_send(struct netdev *nd, const uint8_t *src, const uint8_t *dst, uint16_t len,
+                     int opts)
+{
+    const struct netns *was = ip_ns;
+
+    ip_ns = nd->ns;
+    icmp6_send_opts(src, dst, nd->index, nd6_msg, len, 255, opts);
+    ip_ns = was;
+}
+
+/**
  * Solicit `target` on `nd`: to its solicited-node group, or to `target`
  * itself when `unicast`, from `src`, with our link-layer address; or for
  * duplicate detection, a NULL `src`, from :: with a nonce and no address.
@@ -606,9 +623,8 @@ static void send_ns(struct netdev *nd, const uint8_t *target, const uint8_t *src
         ip6_solicited_node(target, dst);
     }
     if (src) {
-        icmp6_send_opts(src, dst, nd->index, nd6_msg,
-                        (uint16_t)(24 + put_lladdr(nd6_msg + 24, OPT_SLLA, nd)), 255,
-                        unicast ? IP6_TXF_ONLINK : 0);
+        nd6_send(nd, src, dst, (uint16_t)(24 + put_lladdr(nd6_msg + 24, OPT_SLLA, nd)),
+                 unicast ? IP6_TXF_ONLINK : 0);
         return;
     }
     nd6_msg[24] = OPT_NONCE;
@@ -616,7 +632,7 @@ static void send_ns(struct netdev *nd, const uint8_t *target, const uint8_t *src
     nd6_random(nd6_msg + 26, 6);
     k_memcpy(ni->nonce[ni->next_nonce], nd6_msg + 26, 6);
     ni->next_nonce = (uint8_t)((ni->next_nonce + 1) % NONCES);
-    icmp6_send_opts(0, dst, nd->index, nd6_msg, 32, 255, IP6_TXF_UNSPEC);
+    nd6_send(nd, 0, dst, 32, IP6_TXF_UNSPEC);
 }
 
 /** Advertise our `target` on `nd` to `dst`, ff02::1 when NULL, solicited
@@ -635,9 +651,8 @@ static void send_na(struct netdev *nd, const uint8_t *target, const uint8_t *dst
         nd6_msg[4] |= NA_ROUTER;
     }
     k_memcpy(nd6_msg + 8, target, IP6_ADDR_LEN);
-    icmp6_send_opts(target, dst ? dst : ip6_all_nodes, nd->index, nd6_msg,
-                    (uint16_t)(24 + put_lladdr(nd6_msg + 24, OPT_TLLA, nd)), 255,
-                    dst ? IP6_TXF_ONLINK : 0);
+    nd6_send(nd, target, dst ? dst : ip6_all_nodes,
+             (uint16_t)(24 + put_lladdr(nd6_msg + 24, OPT_TLLA, nd)), dst ? IP6_TXF_ONLINK : 0);
 }
 
 /** Solicit routers from `nd`'s link-local address. */
@@ -645,8 +660,7 @@ static void send_rs(struct netdev *nd, const uint8_t *src)
 {
     k_memset(nd6_msg, 0, 16);
     nd6_msg[0] = ND6_ROUTER_SOLICIT;
-    icmp6_send_opts(src, all_routers, nd->index, nd6_msg,
-                    (uint16_t)(8 + put_lladdr(nd6_msg + 8, OPT_SLLA, nd)), 255, 0);
+    nd6_send(nd, src, all_routers, (uint16_t)(8 + put_lladdr(nd6_msg + 8, OPT_SLLA, nd)), 0);
 }
 
 /* ---- The neighbour cache ---- */
@@ -758,12 +772,15 @@ static void release(struct nd6_entry *e)
 }
 
 /** Resolution of `e` failed: answer each datagram held for it with an
- * address unreachable, and leave it FAILED. */
+ * address unreachable, in the network namespace of `e`'s interface, which
+ * sent it, and leave it FAILED. */
 static void fail(struct nd6_entry *e)
 {
+    const struct netns *was = ip_ns;
     int i;
 
     e->state = ND6_FAILED;
+    ip_ns = e->nd->ns;
     k_memset(e->mac, 0, 6);
     for (i = 0; i < ND6_HOLD_SLOTS; i++) {
         struct nd6_hold *h = &hold6[i];
@@ -775,6 +792,7 @@ static void fail(struct nd6_entry *e)
             hold_free(h);
         }
     }
+    ip_ns = was;
 }
 
 /**

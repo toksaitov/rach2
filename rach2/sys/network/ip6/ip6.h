@@ -349,8 +349,8 @@ struct netdev *ip6_route_find(const uint8_t *dst, int ifindex, uint8_t *via);
  * without being fragmented: the link's MTU, `nd6_link_mtu` for a card and
  * NETDEV_LOOPBACK_MTU for the loopback backlog, or less when a Packet Too
  * Big has lowered the destination's within the last ten minutes
- * (`ip6_pmtu_lower`); 0 for a NULL `out`. A link-scoped destination is
- * told apart by `out`.
+ * (`ip6_pmtu_lower`) in the network namespace `ip_ns`; 0 for a NULL `out`.
+ * A link-scoped destination is told apart by `out`.
  */
 uint32_t ip6_path_mtu(const struct netdev *out, const uint8_t *dst);
 
@@ -358,11 +358,24 @@ uint32_t ip6_path_mtu(const struct netdev *out, const uint8_t *dst);
  * Take the MTU `mtu` a Packet Too Big reported for the path to `dst`, of
  * the scope `ifindex` for a link-scoped destination, as RFC 8201 says: an
  * MTU below 1280 counts as 1280, and the path's estimate only falls, never
- * rises, until it ages out ten minutes after it last fell. The table holds
+ * rises, until it ages out ten minutes after it last fell. The path is the
+ * network namespace `ip_ns`'s, which received the report. The table holds
  * `PMTU6_ENTRIES` destinations, and a new one takes the place of the one
  * that would age out first. Called with interrupts off, from `icmp6_rx`.
  */
 void ip6_pmtu_lower(const uint8_t *dst, int ifindex, uint32_t mtu);
+
+struct netns;
+
+/** Forget the path MTUs of the network namespace `ns`, which has ended, so
+ * that a namespace made at its address later starts with none. Called with
+ * interrupts off. */
+void ip6_pmtu_ns_gone(const struct netns *ns);
+
+/** Free the reassemblies of the network namespace `ns`, which has ended, so
+ * that no timeout answers through it and no namespace made at its address
+ * later completes one. Called with interrupts off. */
+void ip6_frag_ns_gone(const struct netns *ns);
 
 /** Run the layer's timers, once a tick, from the timer interrupt:
  * reassemblies that ran out of time (`frag6_tick`), and neighbour

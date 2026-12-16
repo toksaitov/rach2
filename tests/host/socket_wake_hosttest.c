@@ -94,6 +94,18 @@ void ip_pmtu_ns_gone(const struct netns *ns)
 }
 
 /** Do nothing: no row ends the namespace. */
+void ip6_frag_ns_gone(const struct netns *ns)
+{
+    (void)ns;
+}
+
+/** Do nothing: no row ends the namespace. */
+void ip6_pmtu_ns_gone(const struct netns *ns)
+{
+    (void)ns;
+}
+
+/** Do nothing: no row ends the namespace. */
 void ct_ns_gone(const struct netns *ns)
 {
     (void)ns;
