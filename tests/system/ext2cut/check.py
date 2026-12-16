@@ -87,13 +87,14 @@ of #6317 (da86039c5, seed 1), `nested-SEED-ENTRY.img.xz`; and one volume of
 damage that no stop leaves but that the check settles too,
 `damage-below.img.xz`, a directory named again below itself. Each must mount
 writable with every directory the root reaches named once, its `..` naming
-that directory's parent, every count matching its names, every inode that a
-name reached before still reached with the same bytes, and nothing for e2fsck
--fn but what a stop may leave; and so must the volume of a kill before each
-write of that mount, which cuts its repair short. Two volumes of damage that
-the check does not settle must still mount read-only: `damage-loop.img.xz`,
-two directories naming each other with no path from the root, and
-`damage-dotdot.img.xz`, a directory named in two whose `..` names a third.
+that directory's parent and the root's the root, every count matching its
+names, the root's among them, every inode that a name reached before still
+reached with the same bytes, and nothing for e2fsck -fn but what a stop may
+leave; and so must the volume of a kill before each write of that mount,
+which cuts its repair short. Two volumes of damage that the check does not
+settle must still mount read-only: `damage-loop.img.xz`, two directories
+naming each other with no path from the root, and `damage-dotdot.img.xz`, a
+directory named in two whose `..` names a third.
 
 Usage: python3 -I tests/system/ext2cut/check.py --list
        python3 -I tests/system/ext2cut/check.py [--keep] [--patient]
@@ -633,8 +634,9 @@ def judge_names(before, after):
     """What is wrong with the names of a volume after a mount, `after`,
     read by `names`, against those before it, `before`: an inode reached
     before and not after, or changed; a directory with other than one name,
-    or whose `..` does not name the directory of its name; a link count
-    that does not match the names."""
+    or whose `..` does not name the directory of its name, or a root whose
+    `..` does not name itself; a link count that does not match the names,
+    the root's among them."""
     named0, _, nodes0 = before
     named, dotdot, nodes = after
     bad = []
@@ -661,6 +663,12 @@ def judge_names(before, after):
             want = len(where)
         if links != want:
             bad.append("inode %d has a link count of %d and %d names" % (ino, links, want))
+    # The root has no entry of its own: its `..` names itself.
+    if nodes[2][1] != 2 + subdirs.get(2, 0):
+        bad.append("the root has a link count of %d and %d subdirectories"
+                   % (nodes[2][1], subdirs.get(2, 0)))
+    if dotdot.get(2) != 2:
+        bad.append("the root's .. is %s" % dotdot.get(2))
     return bad
 
 
