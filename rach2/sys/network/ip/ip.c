@@ -22,6 +22,7 @@
 #include "../ip6/ip6.h"
 #include "../net.h"
 #include "../net_hook.h"
+#include "../conntrack/conntrack.h"
 #include "../netconf.h"
 #include "../../proc/ns.h"
 #include "../../proc/process.h"
@@ -64,7 +65,8 @@ uint16_t ip_checksum(const uint8_t *buf, uint16_t len)
  * replace with its own copy and its own mark. Returns whether the datagram
  * goes on.
  */
-static int ip_hooks_rx(int point, const uint8_t **data, uint16_t *len, uint32_t *mark)
+static int ip_hooks_rx(int point, const uint8_t **data, uint16_t *len, uint32_t *mark,
+                       struct ct_path *ct)
 {
     struct net_pkt pkt;
 
@@ -74,6 +76,7 @@ static int ip_hooks_rx(int point, const uint8_t **data, uint16_t *len, uint32_t 
     pkt.in = ip_rx_ifindex;
     pkt.out = 0;
     pkt.mark = *mark;
+    pkt.ct = ct;
     pkt.ns = ip_ns;
     if (net_hook_run(NET_HOOK_IPV4, point, &pkt) != NET_ACCEPT) {
         return 0;
@@ -84,7 +87,12 @@ static int ip_hooks_rx(int point, const uint8_t **data, uint16_t *len, uint32_t 
     return 1;
 }
 
-static void ip_forward(const uint8_t *data, uint16_t len, uint32_t mark);
+/** Route a received datagram that is destined for another machine. */
+static void ip_forward(const uint8_t *data, uint16_t len, uint32_t mark, struct ct_path *ct);
+
+/** Pass one whole datagram through the input hooks to its protocol. */
+static void ip_deliver_path(const uint8_t *data, uint16_t len, int to_broadcast,
+                            struct ct_path *ct);
 
 /**
  * A broadcast is given to UDP and to nothing else: a DHCP server may answer
@@ -108,6 +116,7 @@ void ip_rx(const uint8_t *data, uint16_t len, int from_loopback)
     uint16_t total_len, hdr_len;
     uint32_t src_ip, dst_ip, mark = from_loopback ? ip_rx_mark : 0;
     int to_broadcast;
+    struct ct_path ct = {0};
 
     bkl_assert_held();
     net_mib.ip_in_receives++;
@@ -139,7 +148,7 @@ void ip_rx(const uint8_t *data, uint16_t len, int from_loopback)
         net_mib.ip_in_hdr_errors++;
         return;
     }
-    if (!ip_hooks_rx(NET_HOOK_PRE_ROUTING, &data, &total_len, &mark)) {
+    if (!ip_hooks_rx(NET_HOOK_PRE_ROUTING, &data, &total_len, &mark, &ct)) {
         return;
     }
     ip_rx_mark = mark;
@@ -151,7 +160,7 @@ void ip_rx(const uint8_t *data, uint16_t len, int from_loopback)
         if ((dst_ip & 0xF0000000u) == 0xE0000000u) {
             /* a group no socket here can join */
         } else if (!from_loopback) {
-            ip_forward(data, total_len, mark);
+            ip_forward(data, total_len, mark, &ct);
         } else {
             net_mib.ip_in_addr_errors++;
         }
@@ -176,17 +185,26 @@ void ip_rx(const uint8_t *data, uint16_t len, int from_loopback)
         ip_frag_input(data, total_len, hdr_len, to_broadcast);
         return;
     }
-    ip_deliver(data, total_len, to_broadcast);
+    ip_deliver_path(data, total_len, to_broadcast, &ct);
 }
 
 void ip_deliver(const uint8_t *data, uint16_t total_len, int to_broadcast)
+{
+    struct ct_path ct = {0};
+
+    ip_deliver_path(data, total_len, to_broadcast, &ct);
+}
+
+/** Pass one whole datagram through the input hooks to its protocol. */
+static void ip_deliver_path(const uint8_t *data, uint16_t total_len, int to_broadcast,
+                            struct ct_path *ct)
 {
     uint16_t hdr_len;
     uint32_t src_ip, dst_ip;
     uint8_t proto;
     uint32_t mark = ip_rx_mark;
 
-    if (!ip_hooks_rx(NET_HOOK_LOCAL_IN, &data, &total_len, &mark)) {
+    if (!ip_hooks_rx(NET_HOOK_LOCAL_IN, &data, &total_len, &mark, ct)) {
         return;
     }
     hdr_len = (uint16_t)((data[0] & 0x0F) * 4);
@@ -940,6 +958,7 @@ static int ip_tx_hooked(struct netdev *out, uint32_t hop, const uint8_t *payload
     uint32_t len = (uint32_t)IP_HDR_SIZE + plen, room, dst = read32be(ip_tx_buf + 16), to;
     uint8_t *dg = len <= ETH_MTU ? ip_tx_buf : kmalloc(len);
     struct net_pkt pkt;
+    struct ct_path ct = {0};
     int verdict, r = 0;
 
     if (!dg) {
@@ -957,6 +976,7 @@ static int ip_tx_hooked(struct netdev *out, uint32_t hop, const uint8_t *payload
     pkt.in = 0;
     pkt.out = out ? out->index : lo ? lo->index : 0;
     pkt.mark = ip_mark;
+    pkt.ct = &ct;
     pkt.ns = ip_ns;
     verdict = net_hook_run(NET_HOOK_IPV4, NET_HOOK_LOCAL_OUT, &pkt);
     if (verdict == NET_ACCEPT) {
@@ -1150,7 +1170,7 @@ static uint8_t ip_fwd_bufs[NR_CPUS][ETH_MTU];
  * leaves as `ip_out_whole` sends it, cut into fragments past the MTU. No
  * redirect is sent for a datagram that leaves by the card it came in by.
  */
-static void ip_forward(const uint8_t *data, uint16_t len, uint32_t mark)
+static void ip_forward(const uint8_t *data, uint16_t len, uint32_t mark, struct ct_path *ct)
 {
     struct netdev *in = ip_rx_ifindex ? netdev_by_index(ip_rx_ifindex) : 0;
     uint32_t hlen = (uint32_t)(data[0] & 0x0F) * 4u, room, mtu;
@@ -1185,6 +1205,7 @@ static void ip_forward(const uint8_t *data, uint16_t len, uint32_t mark)
     pkt.in = in->index;
     pkt.out = out->index;
     pkt.mark = mark;
+    pkt.ct = ct;
     pkt.ns = ip_ns;
     verdict = net_hook_run(NET_HOOK_IPV4, NET_HOOK_FORWARD, &pkt);
     if (verdict == NET_ACCEPT) {

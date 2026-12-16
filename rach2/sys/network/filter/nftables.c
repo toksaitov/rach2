@@ -64,12 +64,12 @@
 #define NFT_HOOK_DEV      3u
 #define NFT_HOOK_DEVS     4u
 
-#define NFT_NAME_MAX      256u
 #define NFT_DATA_MAX      256u
 #define NFT_TABLE_MAX     64u
 #define NFT_NS_MAX        128u
 #define NFT_CHAIN_MAX     256u
 #define NFT_RULE_MAX      1024u
+#define NFT_JUMP_MAX      16u
 #define NFT_RULE_WIRE_MAX 2048u
 #define NLMSG_DONE        3u
 
@@ -88,11 +88,12 @@ struct nft_rule {
 struct nft_chain {
     struct nft_chain *next;
     struct nft_chain *hook_next;
-    const struct nft_table *table;
+    struct nft_table *table;
     struct nft_rule *rules;
     uint64_t handle;
     int point; /* -1 for a chain with no hook */
     int32_t priority;
+    int depth; /* longest path through jumps, including this chain */
     uint8_t policy;
     char name[NFT_NAME_MAX];
 };
@@ -140,7 +141,7 @@ static unsigned nft_free_rules(struct nft_rule *rule)
     while (rule) {
         struct nft_rule *next = rule->next;
 
-        kfree(rule->program);
+        nft_program_put(rule->program);
         kfree(rule);
         rule = next;
         count++;
@@ -177,11 +178,7 @@ static int nft_copy_rules(struct nft_rule **link, const struct nft_rule *old)
         k_memcpy(rule, old, size);
         rule->next = NULL;
         rule->echo_at = 0;
-        rule->program = nft_program_copy(old->program);
-        if (!rule->program) {
-            kfree(rule);
-            return -ENOMEM;
-        }
+        nft_program_hold(rule->program);
         *link = rule;
         link = &rule->next;
     }
@@ -434,7 +431,7 @@ static int nft_reply_chain(struct socket *sock, uint32_t port, const struct nft_
 static int nft_reply_rule(struct socket *sock, uint32_t port, const struct nft_chain *chain,
                           const struct nft_rule *rule, uint32_t seq, uint16_t flags)
 {
-    uint8_t buffer[NFT_RULE_WIRE_MAX + NFT_DATA_MAX + 576];
+    uint8_t buffer[NFT_RULE_WIRE_MAX + NFT_DATA_MAX + 1344];
     struct genl_msg msg;
     int rc;
 
@@ -444,7 +441,7 @@ static int nft_reply_rule(struct socket *sock, uint32_t port, const struct nft_c
     (void)nla_put_string(&msg, NFT_RULE_TABLE, chain->table->name);
     (void)nla_put_string(&msg, NFT_RULE_CHAIN, chain->name);
     nft_put64(&msg, NFT_RULE_HANDLE, rule->handle);
-    (void)nla_put(&msg, NFT_RULE_EXPRESSIONS | NLA_F_NESTED, rule->wire, rule->expr_len);
+    nft_program_dump(rule->program, &msg, NFT_RULE_EXPRESSIONS, rule->wire);
     if (rule->userdata_len) {
         (void)nla_put(&msg, NFT_RULE_USERDATA, rule->wire + rule->expr_len, rule->userdata_len);
     }
@@ -689,8 +686,7 @@ static int nft_change_table(struct nft_config *c, const uint8_t *req, unsigned l
     return 0;
 }
 
-/** Read a base chain's hook and effective priority. As long as the IP
- * paths omit output and forwarding hooks, accept only input base chains. */
+/** Read a filter base chain's hook and effective priority. */
 static int nft_chain_hook(struct nft_chain *new, const struct nlattr *hook, const char *type)
 {
     const struct nlattr *attr[NFT_HOOK_DEVS + 1];
@@ -705,8 +701,7 @@ static int nft_chain_hook(struct nft_chain *new, const struct nlattr *hook, cons
         return -EINVAL;
     }
     point = read32be(nla_data(attr[NFT_HOOK_NUM]));
-    if (attr[NFT_HOOK_DEV] || attr[NFT_HOOK_DEVS] ||
-        (point != NET_HOOK_PRE_ROUTING && point != NET_HOOK_LOCAL_IN)) {
+    if (attr[NFT_HOOK_DEV] || attr[NFT_HOOK_DEVS] || point >= NET_HOOK_POINTS) {
         return -EOPNOTSUPP;
     }
     new->point = (int)point;
@@ -1025,23 +1020,112 @@ static int nft_apply(struct nft_config *config, const uint8_t *req, unsigned len
     }
 }
 
-/** Evaluate a base chain's rules in order, falling through to its policy. */
-static int nft_chain_verdict(const struct nft_chain *chain, const struct net_pkt *pkt,
-                             unsigned family)
+struct nft_jump_check {
+    struct nft_table *table;
+    unsigned left;
+    int longest;
+};
+
+static int nft_chain_depth(struct nft_table *table, struct nft_chain *chain, unsigned left);
+
+/** Check that a jump stays in the table and reaches a regular chain. */
+static int nft_check_jump(void *arg, const char *name)
+{
+    struct nft_jump_check *check = arg;
+    struct nft_chain *target = *nft_chain_slot(check->table, name);
+    int depth;
+
+    if (!target || target->point >= 0) {
+        return -ENOENT;
+    }
+    depth = nft_chain_depth(check->table, target, check->left);
+    if (depth < 0) {
+        return depth;
+    }
+    if (check->longest <= depth) {
+        check->longest = depth + 1;
+    }
+    return 0;
+}
+
+/** Measure the longest jump path, rejecting loops and excessive nesting. */
+static int nft_chain_depth(struct nft_table *table, struct nft_chain *chain, unsigned left)
 {
     const struct nft_rule *rule;
+    struct nft_jump_check check;
 
+    if (!left || chain->depth < 0 || (unsigned)chain->depth > left) {
+        return -ELOOP;
+    }
+    if (chain->depth) {
+        return chain->depth;
+    }
+    chain->depth = -1;
+    check.table = table;
+    check.left = left - 1;
+    check.longest = 1;
     for (rule = chain->rules; rule; rule = rule->next) {
-        int verdict = nft_program_run(rule->program, pkt, family);
+        int rc = nft_program_jumps(rule->program, nft_check_jump, &check);
 
-        if (verdict == NFT_VERDICT_RETURN) {
-            break;
+        if (rc) {
+            return rc;
         }
-        if (verdict != NFT_VERDICT_NEXT) {
+    }
+    chain->depth = check.longest;
+    return chain->depth;
+}
+
+/** Recheck references after all changes, before the ruleset becomes visible. */
+static int nft_check(struct nft_config *config)
+{
+    struct nft_table *table;
+    struct nft_chain *chain;
+
+    for (table = config->tables; table; table = table->next) {
+        for (chain = table->chains; chain; chain = chain->next) {
+            chain->depth = 0;
+        }
+        for (chain = table->chains; chain; chain = chain->next) {
+            int depth = nft_chain_depth(table, chain, NFT_JUMP_MAX + 1);
+
+            if (depth < 0) {
+                return depth;
+            }
+        }
+    }
+    return 0;
+}
+
+/** Evaluate a base chain, saving the next rule at each jump. A return or
+ * the end of a regular chain resumes the caller, or applies the policy. */
+static int nft_chain_verdict(const struct nft_chain *chain, struct net_pkt *pkt, unsigned family)
+{
+    const struct nft_rule *stack[NFT_JUMP_MAX], *rule = chain->rules;
+    unsigned depth = 0;
+
+    for (;;) {
+        const char *jump;
+        int verdict = rule ? nft_program_run(rule->program, pkt, family, chain->point, &jump)
+                           : NFT_VERDICT_RETURN;
+
+        switch (verdict) {
+        case NFT_VERDICT_NEXT:
+            rule = rule->next;
+            break;
+        case NFT_VERDICT_RETURN:
+            if (!depth) {
+                return chain->policy;
+            }
+            rule = stack[--depth];
+            break;
+        case NFT_VERDICT_JUMP:
+            stack[depth++] = rule->next;
+            rule = (*nft_chain_slot(chain->table, jump))->rules;
+            break;
+        default:
             return verdict;
         }
     }
-    return chain->policy;
 }
 
 /** Order base chains by hook priority, using creation order for ties. */
@@ -1172,6 +1256,10 @@ int nft_batch(struct socket *sock, uint32_t port, const uint8_t *begin, const ui
             break;
         }
     }
+    if (!rc) {
+        rc = nft_check(config);
+        req = begin;
+    }
     if (rc) {
         nft_free(config);
     } else {
@@ -1204,8 +1292,14 @@ void nft_start(void)
     static struct net_hook_ops ops[] = {
         {nft_packet, &ipv4, NET_HOOK_IPV4, NET_HOOK_PRE_ROUTING, 0, NULL},
         {nft_packet, &ipv4, NET_HOOK_IPV4, NET_HOOK_LOCAL_IN, 0, NULL},
+        {nft_packet, &ipv4, NET_HOOK_IPV4, NET_HOOK_FORWARD, 0, NULL},
+        {nft_packet, &ipv4, NET_HOOK_IPV4, NET_HOOK_LOCAL_OUT, 0, NULL},
+        {nft_packet, &ipv4, NET_HOOK_IPV4, NET_HOOK_POST_ROUTING, 0, NULL},
         {nft_packet, &ipv6, NET_HOOK_IPV6, NET_HOOK_PRE_ROUTING, 0, NULL},
-        {nft_packet, &ipv6, NET_HOOK_IPV6, NET_HOOK_LOCAL_IN, 0, NULL}};
+        {nft_packet, &ipv6, NET_HOOK_IPV6, NET_HOOK_LOCAL_IN, 0, NULL},
+        {nft_packet, &ipv6, NET_HOOK_IPV6, NET_HOOK_FORWARD, 0, NULL},
+        {nft_packet, &ipv6, NET_HOOK_IPV6, NET_HOOK_LOCAL_OUT, 0, NULL},
+        {nft_packet, &ipv6, NET_HOOK_IPV6, NET_HOOK_POST_ROUTING, 0, NULL}};
     unsigned i;
 
     for (i = 0; i < sizeof(ops) / sizeof(ops[0]); i++) {

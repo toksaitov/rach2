@@ -37,7 +37,9 @@ A driver implements `struct netdev_ops` (`driver/netdev.h`). `init(nd, nth)` bri
 
 ### Packet filtering
 
-The nftables part keeps a ruleset for each network namespace. A netlink batch changes a copy and publishes it after every request in the batch succeeds. The active filter base chains at prerouting and input are ordered by priority, then by creation order. Rules in each chain run in order. Each rule has its own 64-byte register file, and a failed comparison moves on to the next rule. A chain that reaches its end or returns applies its policy. A drop ends the packet and an accept lets it reach the next chain.
+The nftables part keeps a ruleset for each network namespace. A netlink batch changes a copy and publishes it after every request in the batch succeeds. IPv4, IPv6 and inet filter base chains can run at each of the five IP hooks, ordered by priority, then by creation order. Rules in each chain run in order. Each rule has its own 64-byte register file, and a failed comparison moves on to the next rule. A jump enters a regular chain in the same table. Its return or end resumes the caller; the end or return of a base chain applies its policy. The batch checks jump targets and rejects loops and paths deeper than sixteen jumps. A drop ends the packet and an accept lets it reach the next base chain.
+
+A rule can read network and transport fields, look up a destination's route type or the existence of a route towards the source, and read or set packet and connection marks. The connection mark of a first packet is kept with the datagram until confirmation. Counters keep packet and byte totals across unrelated batches and report them in rule dumps.
 
 ### Connection tracking
 
