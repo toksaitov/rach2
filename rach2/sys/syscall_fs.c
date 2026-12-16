@@ -23277,12 +23277,15 @@ static int synth_sysvipc_dirent(int n, char *name, uint64_t *ino, uint8_t *dtype
 }
 
 /** The `n`th entry of /dev past "." and "..", as `synth_dirent_at` lists
- * it: the named mounts on the caller's mount namespace's /dev, the system's
- * or its copy, the descriptors' links, the directories of synthfs's table
- * present now and the devices of devfs. */
-static int synth_dev_dirent(int n, char *name, uint64_t *ino, uint8_t *dtype)
+ * it: the named mounts on `mnt`, the mount whose root the listed directory
+ * is, which a lookup there enters (`mount_named_at`), or, for a directory
+ * whose descriptor kept no mount, on the caller's mount namespace's /dev;
+ * then the descriptors' links, the directories of synthfs's table present
+ * now and the devices of devfs. */
+static int synth_dev_dirent(const struct vfs_mount *mnt, int n, char *name, uint64_t *ino,
+                            uint8_t *dtype)
 {
-    const struct vfs_mount *dev = vfs_mount_seen_as(vfs_mount_at(1), 0);
+    const struct vfs_mount *dev = mnt ? mnt : vfs_mount_seen_as(vfs_mount_at(1), 0);
     const char *dn = NULL;
     uint32_t dino = 0;
     uint32_t dmode = 0;
@@ -23336,25 +23339,28 @@ static int synth_dev_dirent(int n, char *name, uint64_t *ino, uint8_t *dtype)
 }
 
 /**
- * The `n`th entry of /dev past "." and "..", or of the directory of its
- * table in `row` when `row` is not negative, or of the directory made under
- * /dev that `made` is when it is above 0: first the entries
- * `synth_dev_dirent` or `synth_dev_dir_dirent` gives, then those root made
- * there (`devtree_dirent`). 1, or 0 past the last.
+ * The `n`th entry of the directory `sd` of /dev: of /dev on the mount `mnt`
+ * as `synth_dev_dirent` lists it, of the directory of its table whose row is
+ * in `sd->pid`, or of the directory made under /dev whose id is there. First
+ * the entries `synth_dev_dirent` or `synth_dev_dir_dirent` gives, then those
+ * root made there (`devtree_dirent`). 1, or 0 past the last.
  */
-static int synth_dev_any_dirent(int row, int made, int n, char *name, uint64_t *ino, uint8_t *dtype)
+static int synth_dev_any_dirent(const struct synth_dir *sd, const struct vfs_mount *mnt, int n,
+                                char *name, uint64_t *ino, uint8_t *dtype)
 {
     const char *mn;
     uint32_t mino;
+    int row = sd->kind == VNODE_DEV_SUBDIR ? sd->pid : -1;
+    int made = sd->kind == VNODE_DEV_MADE ? sd->pid : 0;
     int table = 0, parent = made > 0 ? made : row >= 0 ? DEVTREE_ROW(row) : DEVTREE_ROOT;
 
     if (made <= 0) {
         if (row >= 0 ? synth_dev_dir_dirent(row, n, name, ino, dtype)
-                     : synth_dev_dirent(n, name, ino, dtype)) {
+                     : synth_dev_dirent(mnt, n, name, ino, dtype)) {
             return 1;
         }
         while (row >= 0 ? synth_dev_dir_dirent(row, table, name, ino, dtype)
-                        : synth_dev_dirent(table, name, ino, dtype)) {
+                        : synth_dev_dirent(mnt, table, name, ino, dtype)) {
             table++;
         }
     }
@@ -23512,14 +23518,17 @@ static int synth_small_proc_dirent(const struct synth_dir *sd, int n, char *name
 
 /**
  * The entry at position `*pos` of a synthetic directory, from the directory
- * descriptor's record `sd`, its kind, pid and tid: fills name/ino/dtype and
- * returns 1, or 0 past the end. "." and ".." are at 0 and 1 of every
+ * descriptor's record `sd`, its kind, pid and tid, and the mount `mnt` it
+ * was opened on, or NULL: fills name/ino/dtype and returns 1, or 0 past the
+ * end. "." and ".." are at 0 and 1 of every
  * directory. The n-th entry is at position n, except in a process's `fd` and
  * `fdinfo` directories, where a descriptor is at its number plus 2 and the
  * entry is the first at `*pos` or after it (`synth_proc_dirent`); `*pos` is
  * set to the position of the entry given.
  *
- * /dev lists first the mounts that stand in it by name, /dev/shm; then
+ * /dev lists first the mounts that stand in it by name on `mnt`, as
+ * /dev/shm and /dev/mqueue do on the system's, and none on a devtmpfs
+ * mounted anew, as a lookup there finds none; then
  * `log`, the link to the syslog daemon's socket; then the caller's
  * descriptors, `fd` and the three standard ones (`synth_classify`), each
  * with the inode lstat reports for it; then the directories of synthfs's
@@ -23536,8 +23545,8 @@ static int synth_small_proc_dirent(const struct synth_dir *sd, int n, char *name
  * a mount with subset=pid keeps alone, then a directory for each process the
  * mount does not hide. The other directories have functions of their own.
  */
-static int synth_dirent_at(const struct synth_dir *sd, int *pos, char *name, uint64_t *ino,
-                           uint8_t *dtype)
+static int synth_dirent_at(const struct synth_dir *sd, const struct vfs_mount *mnt, int *pos,
+                           char *name, uint64_t *ino, uint8_t *dtype)
 {
     int kind = sd->kind;
     int n = *pos;
@@ -23559,14 +23568,8 @@ static int synth_dirent_at(const struct synth_dir *sd, int *pos, char *name, uin
     }
     n -= 2;
 
-    if (kind == VNODE_DEV_DIR) {
-        return synth_dev_any_dirent(-1, 0, n, name, ino, dtype);
-    }
-    if (kind == VNODE_DEV_SUBDIR) {
-        return synth_dev_any_dirent(sd->pid, 0, n, name, ino, dtype);
-    }
-    if (kind == VNODE_DEV_MADE) {
-        return synth_dev_any_dirent(-1, sd->pid, n, name, ino, dtype);
+    if (kind == VNODE_DEV_DIR || kind == VNODE_DEV_SUBDIR || kind == VNODE_DEV_MADE) {
+        return synth_dev_any_dirent(sd, mnt, n, name, ino, dtype);
     }
     switch (kind) {
     case VNODE_PROC_IRQ_DIR:
@@ -23729,7 +23732,7 @@ static int32_t synth_getdents(fd_entry_t *e, char *buf, uint32_t count, int form
     struct vfs_dirent de;
     uint8_t dtype;
 
-    while (synth_dirent_at(sd, &idx, de.name, &de.ino, &dtype)) {
+    while (synth_dirent_at(sd, e->ofd->synth_mnt, &idx, de.name, &de.ino, &dtype)) {
         long n;
 
         de.type = dtype;
