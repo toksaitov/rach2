@@ -879,19 +879,19 @@ def case_unread_line(m):
     m.do("tool publish " + GEN["g2"])
     m.reboot()
     m.up("g2", "candidate")
-    # Memory at the address 0 reads as an I/O error, a file that is empty or
-    # has no newline as a line cut short: this boot's own, cut before its
-    # generation and slot, which whole would name a boot of the image's own
-    # record that is not the candidate's.
+    # Memory at the address 0 reads as an I/O error, a file that is empty, has
+    # only a newline or has no newline as a line cut short: this boot's own,
+    # cut before its generation and slot, which whole would name a boot of the
+    # image's own record that is not the candidate's.
     m.do("sed 's/ rach2.generation=.*//' /proc/cmdline | tr -d '\\n' > /etc/short;"
-         " : > /etc/empty")
-    for path in ("/proc/1/mem", "/etc/empty", "/etc/short"):
+         " : > /etc/empty; echo > /etc/newline")
+    for path in ("/proc/1/mem", "/etc/empty", "/etc/newline", "/etc/short"):
         m.type("unshare -m -p -f sh -c 'mount -o bind %s /proc/cmdline && exec /sbin/init' &"
                % path)
         m.expect("nix-init: no record: /proc/cmdline: [^\\n]*; restarting",
                  never="nix-init: (starting|cannot|no generation|no store)")
     over = "unshare -m sh -c 'mount -o bind %s /proc/cmdline && %s'"
-    for path in ("/proc/1/mem", "/etc/empty", "/etc/short"):
+    for path in ("/proc/1/mem", "/etc/empty", "/etc/newline", "/etc/short"):
         for command in ("sh %s/rach2-generation.sh healthy" % TOOLS, "bootctl booted"):
             said = m.do(over % (path, command + "; echo status=$?"))
             if "status=1" not in said:
