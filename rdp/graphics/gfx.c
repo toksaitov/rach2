@@ -190,8 +190,9 @@ static void measure(struct graphics *g, uint64_t rtt, int alone, uint64_t now)
  * trip exceeds the link's best by more than its own delay, when the client
  * or the line holds frames back (`held`) or TCP sends again (`lost`); more
  * of both, slowly, while the round trip stays near the link's best.
+ * Returns whether it changed them.
  */
-static void adapt(struct conn *c, int held, int lost)
+static int adapt(struct conn *c, int held, int lost)
 {
     struct graphics *g = &c->graphics;
     static uint64_t last_change;
@@ -200,7 +201,7 @@ static void adapt(struct conn *c, int held, int lost)
     uint32_t min = scaled_rate(RATE_MIN, g->width, g->height);
 
     if (!g->rtt_min_ns || now - last_change < 500000000ULL)
-        return;
+        return 0;
     if (lost || held || g->rtt_ns > 2 * g->rtt_min_ns + 80000000ULL) {
         if (g->in_flight_max > CONN_MIN_IN_FLIGHT)
             g->in_flight_max--;
@@ -210,20 +211,24 @@ static void adapt(struct conn *c, int held, int lost)
             g->in_flight_max++;
         g->bitrate = g->bitrate + g->bitrate / 16 > max ? max : g->bitrate + g->bitrate / 16;
     } else {
-        return;
+        return 0;
     }
     apply_rate(g);
     last_change = now;
+    return 1;
 }
 
 /**
  * With the client's acknowledgements suspended, take the link's state from
- * the transport before each frame, and adapt as an acknowledgement would.
- * Over TCP: its smoothed round trip, the best of it while nothing waited,
- * its retransmissions, and whether a byte written to it has waited unsent
- * as long as a late frame's round trip. Over the UDP tunnel, which counts
- * no retransmissions and lengthens its round trip by them: its smoothed
- * round trip, and whether it held the frames back that long since the last.
+ * the transport before each frame and while TCP holds one back, and adapt
+ * as an acknowledgement would. Over TCP: its smoothed round trip, the best
+ * of it, its retransmissions, and whether a byte written to it has waited
+ * unsent as long as a late frame's round trip. Over the UDP tunnel, which
+ * counts no retransmissions and lengthens its round trip by them: its
+ * smoothed round trip, and whether it held the frames back that long since
+ * the last. The first round trip is the best until a lower one comes, since
+ * a busy line may never be idle; an idle one replaces an old best. A wait
+ * that ran late counts until adapt() has acted on it.
  */
 static void follow_line(struct conn *c, uint64_t now)
 {
@@ -236,6 +241,7 @@ static void follow_line(struct conn *c, uint64_t now)
         g->followed = 1 + c->link.pictures_udp;
         g->rtt_ns = g->rtt_min_ns = 0;
         g->wait_ns = 0;
+        g->held = 0;
         g->blocked_seen_ns = c->link.blocked_total_ns;
     }
     late = 2 * g->rtt_min_ns + LATE_NS;
@@ -270,11 +276,12 @@ static void follow_line(struct conn *c, uint64_t now)
         held = g->wait_ns && now - g->wait_ns > late;
     }
     g->rtt_ns = rtt;
-    if (idle && (!g->rtt_min_ns || rtt < g->rtt_min_ns || now - g->rtt_min_at > LINK_AGE_NS)) {
+    if (!g->rtt_min_ns || rtt < g->rtt_min_ns || (idle && now - g->rtt_min_at > LINK_AGE_NS)) {
         g->rtt_min_ns = rtt;
         g->rtt_min_at = now;
     }
-    adapt(c, held, lost);
+    held = held || g->held;
+    g->held = held && !adapt(c, held, lost);
 }
 
 /** The client acknowledged a frame, or suspended its acknowledgements. */
@@ -497,6 +504,9 @@ int video_can_send(struct conn *c)
     /* Passes in flight hold back no change: it goes beside them. */
     if (g->frame_id - g->change_id >= out)
         return 1;
+    /* TCP holds a change back: how long it waits counts. */
+    if (g->acks_suspended)
+        follow_line(c, conn_now_ns());
     return !g->acks_suspended && !g->ever_acked &&
            conn_now_ns() - g->last_sent_ns >= ACK_STALL_NS;
 }
