@@ -64,6 +64,7 @@ Card #6346 made this list at `a82fc0d78` on `milestone/92-apps` and brought it u
 * #6292: an old AppImage that loads the system's `libfuse.so.2` does not mount, since nixpkgs dropped FUSE 2.
 * #6172: sound is OSS, so `/sys/class/sound` has no ALSA `controlC0`.
 * #6325: the kernel does not read the options of an IPv4 reply.
+* #6379: a UDP or raw send that a full driver queue loses returns its length with `IP_RECVERR` or `IPV6_RECVERR` set too, where Linux fails it with `ENOBUFS` (`dgram_sent` in `rach2/sys/syscall_net.c`, send(2)).
 * #6213: the remote desktop over UDP stays off until a Microsoft client has tried it, and two users at once holds nothing.
 * #6282: AVC444's and AVC420's last columns are slightly off at a width of 1366, within tolerance, and `avc444v2-width.patch` goes with FreeRDP's next release.
 * #6367: the private Xfce desktop has no recording source for the client's microphone, which reaches only the memory desktop; the final plan does not ask for it.
