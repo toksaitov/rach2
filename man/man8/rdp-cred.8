@@ -1,4 +1,4 @@
-.Dd December 16, 2026
+.Dd December 17, 2026
 .Dt RDP-CRED 8
 .Os
 .Sh NAME
@@ -48,6 +48,12 @@ whose process ID the
 .Ar pidfile
 holds, which reads the file again at once.
 .Pp
+.Nm
+asks for the password before it reads the file, and reads, changes and
+writes the file under a lock on
+.Ar file Ns .lock ,
+so that two at once lose neither change.
+.Pp
 The commands are:
 .Bl -tag -width Ds
 .It Cm add Oo Fl s Oc Ar user
@@ -57,7 +63,7 @@ a local account, or give it a new password.
 The password is asked twice on a terminal, or read once from the standard
 input with
 .Fl s .
-It must be eight characters or more.
+It must be eight characters or more, and 511 bytes or fewer.
 A new password keeps the user's permissions.
 .It Cm revoke Ar user
 Remove the user's credential.
@@ -92,6 +98,10 @@ process ID, by default
 .El
 .Sh FILES
 .Bl -tag -width Ds
+.It Pa /var/lib/rdp/credentials.lock
+The lock that one
+.Nm
+at a time holds while it changes the file.
 .It Pa /var/lib/rdp/credentials
 One line a user,
 .Ar name : Ns Ar uid : Ns Ar hash Ns Op : Ns Ar permissions ,
