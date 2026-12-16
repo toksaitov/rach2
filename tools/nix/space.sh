@@ -203,41 +203,130 @@ fi
 
 # A line for each path: its KiB in blocks, its inodes, and the KiB to download.
 # A path takes no less than its archive's size, whatever its listing says.
-# A listing is whole when the braces outside its strings close; what it lacks is
-# not known otherwise, since a cut can fall after any object inside it. Without
-# a whole one the path counts for the most that its archive's size allows: an
-# empty file takes 160 bytes of an archive, and a directory, the least that has
-# a block, 168.
+# A listing counts only when it is one whole JSON text, read string by string,
+# so that a comma or a brace in a name or a link's target is no delimiter; what
+# it lacks is not known otherwise, since a cut can fall after any object inside
+# it. Without one the path counts for the most that its archive's size allows:
+# an empty file takes 160 bytes of an archive, and a directory, the least that
+# has a block, 168.
 LC_ALL=C awk -v info="$work/info/" -v list="$work/list/" '
+    BEGIN { BACK = sprintf("%c", 1); QUOTE = sprintf("%c", 2) }
+
     # listed FILE: add up the listing in FILE, and return whether it is whole.
-    function listed(file, n, i, depth, quoted, rest, piece) {
-        blocks = files = depth = quoted = 0
-        RS = ","
-        while ((getline < file) > 0) {
-            if (files + depth == 0 && !/^[ \t\n]*[{]/) break
-            rest = $0
-            gsub(/\\./, "", rest)
-            n = split(rest, piece, "\"")
-            for (i = 1; i <= n; i++) {
-                if (i > 1) quoted = !quoted
-                if (!quoted) depth += gsub(/[{]/, "", piece[i]) - gsub(/[}]/, "", piece[i])
-            }
-            if (/(^|[{])"type":"(directory|regular|symlink)"/) files++
-            if (/(^|[{])"type":"directory"/) blocks++
-            if (/(^|[{])"size":[0-9]/) {
-                sub(/^.*"size":/, ""); n = int(($0 + 4095) / 4096)
-                blocks += n + (n > 12 ? int((n + 1023) / 1024) : 0)
-            }
-            # An inode holds a link of up to 59 bytes itself.
-            if (/(^|[{])"target":"/) {
-                sub(/^.*"target":"/, ""); sub(/"[}]*$/, "")
-                if (length($0) > 59) blocks++
+    # A line has whole strings, since JSON has no newline inside one; the
+    # escapes of a backslash and a quote become BACK and QUOTE first, so that
+    # every quote left ends or begins a string.
+    function listed(file,   line, piece, n, i, tok, k, j) {
+        blocks = files = depth = done = 0
+        want = "value"
+        good = 1
+        while (good && (getline line < file) > 0) {
+            if (index(line, BACK) || index(line, QUOTE)) good = 0
+            gsub(/\\\\/, BACK, line)
+            gsub(/\\"/, QUOTE, line)
+            n = split(line, piece, "\"")
+            if (n % 2 == 0) good = 0
+            for (i = 1; good && i <= n; i++) {
+                if (i % 2 == 0) {
+                    text(piece[i])
+                    continue
+                }
+                gsub(/[][{}:,]/, " & ", piece[i])
+                gsub(/\r/, " ", piece[i])
+                k = split(piece[i], tok, " ")
+                for (j = 1; good && j <= k; j++) token(tok[j])
             }
         }
         close(file)
-        RS = "\n"
-        return files > 0 && depth == 0 && !quoted
+        return good && done && files > 0
     }
+
+    # value: say whether a value may come next.
+    function value() {
+        return want == "value" || want == "value]"
+    }
+
+    # ended: a value has ended, the whole text when it is outside all else.
+    function ended() {
+        if (depth == 0) {
+            done = 1
+            want = "end"
+        } else {
+            want = "next"
+        }
+    }
+
+    # text S: take the string S, without its quotes, as a key or a value. Its
+    # length in bytes is at most its length with each escape counted as the
+    # bytes of what it stands for, three for a \u of one UTF-16 unit. Of an
+    # object, the members "type" and "target" are strings and "size" a whole
+    # number; a file of such a name is a key whose value is an object.
+    function text(s,   t, bytes) {
+        bytes = length(s)
+        if (index(s, "\\")) {
+            t = s
+            bytes -= 3 * gsub(/\\u[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]/, "", t)
+            bytes -= gsub(/\\[bfnrt]/, "", t)
+            bytes -= gsub("\\\\/", "", t)
+            if (index(t, "\\")) good = 0
+        }
+        if (want == "key" || want == "key}") {
+            mkey[depth] = s
+            want = "colon"
+        } else if (!value()) {
+            good = 0
+        } else {
+            if (kind[depth] == "{") {
+                if (mkey[depth] == "size") good = 0
+                if (mkey[depth] == "type") mtype[depth] = s
+                if (mkey[depth] == "target") mtarget[depth] = bytes
+            }
+            ended()
+        }
+    }
+
+    # token T: take T, a token outside strings.
+    function token(t,   n) {
+        if (t == "{" || t == "[") {
+            if (!value()) good = 0
+            kind[++depth] = t
+            mkey[depth] = mtype[depth] = ""
+            msize[depth] = mtarget[depth] = 0
+            want = t == "{" ? "key}" : "value]"
+        } else if (t == "}" || t == "]") {
+            if (depth == 0 || kind[depth] != (t == "}" ? "{" : "[") ||
+                (want != "next" && want != (t == "}" ? "key}" : "value]"))) {
+                good = 0
+                return
+            }
+            if (mtype[depth] ~ /^(directory|regular|symlink)$/) files++
+            if (mtype[depth] == "directory") blocks++
+            n = int((msize[depth] + 4095) / 4096)
+            blocks += n + (n > 12 ? int((n + 1023) / 1024) : 0)
+            # An inode holds a link of up to 59 bytes itself.
+            if (mtarget[depth] > 59) blocks++
+            depth--
+            ended()
+        } else if (t == ":") {
+            if (want != "colon") good = 0
+            want = "value"
+        } else if (t == ",") {
+            if (want != "next") good = 0
+            want = kind[depth] == "{" ? "key" : "value"
+        } else if (!value() || t !~ /^(-?(0|[1-9][0-9]*)([.][0-9]+)?([eE][-+]?[0-9]+)?|true|false|null)$/) {
+            good = 0
+        } else {
+            if (kind[depth] == "{") {
+                if (mkey[depth] == "type" || mkey[depth] == "target") good = 0
+                if (mkey[depth] == "size") {
+                    if (t !~ /^(0|[1-9][0-9]*)$/) good = 0
+                    msize[depth] = t + 0
+                }
+            }
+            ended()
+        }
+    }
+
     {
         name = $0; hash = substr(name, 1, 32); size = packed = 0
         while ((getline < (info hash)) > 0) {
