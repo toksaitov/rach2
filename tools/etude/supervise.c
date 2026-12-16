@@ -179,13 +179,16 @@ int etude_supervise_host(struct etude_supervisor *s, const struct etude_exec_spe
 {
     struct etude_supervised *a =
         attempt_new(s, spec->attempt_id, ETUDE_SUPERVISED_HOST, wd, ETUDE_STAGE_EXECUTE);
+    struct etude_exec_spec es = *spec;
     int e;
 
     if (a == NULL) {
         errno = ENOMEM;
         return -1;
     }
-    if (etude_exec_start(s->ex, spec, &a->proc) != 0) {
+    /* A case's script may start a QEMU of its own. */
+    es.no_uring = 1;
+    if (etude_exec_start(s->ex, &es, &a->proc) != 0) {
         e = errno;
         attempt_release(a);
         errno = e;

@@ -35,6 +35,7 @@
  * preserving the read error when closing the stream changes errno.
  * Three hundred sequential child reports must leave room for a final live
  * descendant, which cleanup must end even with POSIX interfaces alone.
+ * With `no_uring`, a case on Linux must be refused an io_uring.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -357,6 +358,18 @@ static int check_start(void)
     return bad != 0;
 }
 
+/** Give 1 when the host refuses io_uring_setup(2) with EPERM, and 0 when the
+ * call reaches a ring's checks, which fail for a ring of no entries, or the
+ * host is not Linux. */
+static int uring_refused(void)
+{
+#if defined(__linux__)
+    return syscall(425, 0, NULL) < 0 && errno == EPERM;
+#else
+    return 0;
+#endif
+}
+
 /** Run as the case's program in mode `mode`, with `token` naming it. */
 static int run_case(const char *mode, const char *token, const char *arg)
 {
@@ -396,6 +409,8 @@ static int run_case(const char *mode, const char *token, const char *arg)
         return open(arg, O_WRONLY | O_CREAT, 0644) < 0;
     } else if (strcmp(mode, "clean") == 0) {
         return check_start();
+    } else if (strcmp(mode, "uring") == 0) {
+        return uring_refused() == atoi(arg) ? 0 : 1;
     } else if (strcmp(mode, "keep") == 0) {
         keep_busy(token);
     } else if (strcmp(mode, "hold") == 0) {
@@ -965,6 +980,40 @@ static void test_reaper(struct etude_exec *ex)
 }
 
 /**
+ * Run a case that asks for an io_uring, with `no_uring` and without it: with
+ * it, Linux must refuse the ring; without it, the case must find what this
+ * process finds.
+ */
+static void test_uring(struct etude_exec *ex)
+{
+    struct want w = {"uring", "x", NULL, LONG_GRACE, 0, EXITED, 0, EXITED, 0, CONFIRMED};
+    struct etude_exec_spec s;
+    struct attempt a;
+    int on;
+
+    for (on = 0; on < 2; on++) {
+        memset(&a, 0, sizeof(a));
+        a.w = w;
+        a.w.token = on ? "x" : "y";
+        a.w.arg = uring_refused() ? "1" : "0";
+#if defined(__linux__)
+        if (on)
+            a.w.arg = "1";
+#endif
+        spec_for(&s, &a, 0);
+        s.no_uring = on;
+        CHECK(etude_exec_start(ex, &s, &a.p) == 0, a.w.token);
+        if (a.p == NULL)
+            continue;
+        while (etude_exec_wait(ex, -1) != a.p)
+            ;
+        a.done = 1;
+        check_attempt(&a);
+        etude_proc_free(a.p);
+    }
+}
+
+/**
  * Start an attempt that must not run: refused by its registration, or with
  * a program that does not exist. Neither its program nor its process may be
  * left.
@@ -1354,6 +1403,7 @@ int main(int argc, char **argv)
     test_many_reports(ex, 1);
     test_posix_only(ex, 1);
     test_reaper(ex);
+    test_uring(ex);
     test_unrun(ex);
     test_held_keeper(ex);
     test_sample(ex);

@@ -749,6 +749,7 @@ int etude_qemu_start(struct etude_qemu *q, const struct etude_machine_spec *spec
     es.grace_us = spec->grace_us;
     es.reg = spec->reg;
     es.reg_ctx = spec->reg_ctx;
+    es.no_uring = 1;
     if (etude_exec_start(q->ex, &es, &m->proc) != 0) {
         m->proc = NULL;
         goto fail;
