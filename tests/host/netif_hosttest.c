@@ -704,20 +704,22 @@ static void device_option(void)
     CHECK(do_setsockopt(3, SOL_SOCKET, SO_BINDTODEVICE, 16, 1) == 0, "clear device");
     SC_WLE32(user + 8, 16);
     CHECK(do_getsockopt(3, SOL_SOCKET, SO_BINDTODEVICE, 32, 8) == 0, "read cleared device");
-    CHECK(!sock.bound_device && SC_LE32(user + 8) == 1 && !user[32], "device is clear");
+    CHECK(!sock.bound_device && SC_LE32(user + 8) == 0, "device is clear");
 }
 
 /**
  * Set and read a stream's keepalive options: SO_KEEPALIVE as set, the
  * keepalive values the /proc/sys defaults until set and as set after,
  * values out of Linux's range refused with EINVAL and the value kept, and
- * TCP_USER_TIMEOUT in milliseconds. A datagram socket keeps none of the
- * TCP options and reads them as 0.
+ * TCP_USER_TIMEOUT in milliseconds. A datagram socket has none of the TCP
+ * options, as on Linux.
  */
 static void keepalive_options(void)
 {
     int type = sock.type;
+    uint16_t family = sock.family;
 
+    sock.family = AF_INET;
     sock.type = SOCK_STREAM;
     SC_WLE32(user + 8, 4);
     CHECK(do_getsockopt(3, IPPROTO_TCP, TCP_KEEPIDLE, 32, 8) == 0 && SC_LE32(user + 32) == 7200,
@@ -751,9 +753,10 @@ static void keepalive_options(void)
           "user timeout reads back");
     sock.type = SOCK_DGRAM;
     SC_WLE32(user + 8, 4);
-    CHECK(do_getsockopt(3, IPPROTO_TCP, TCP_KEEPIDLE, 32, 8) == 0 && SC_LE32(user + 32) == 0,
+    CHECK(do_getsockopt(3, IPPROTO_TCP, TCP_KEEPIDLE, 32, 8) == -ENOPROTOOPT,
           "a datagram socket keeps no TCP option");
     sock.type = type;
+    sock.family = family;
     sock.keepalive = sock.keepidle = sock.keepintvl = sock.keepcnt = 0;
     sock.user_timeout = 0;
 }

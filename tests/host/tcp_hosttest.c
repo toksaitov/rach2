@@ -1917,6 +1917,7 @@ static void first_probe_rows(void)
     reset_all();
     conn = open_conn(&sock, 113, &peer_seq, &lport);
     sock.user_timeout = 5000;
+    sock.sockflags |= SOCK_F_NODELAY;
     conn->rto = TCP_MS(6000);
     first = (uint32_t)kernel_ticks;
     CHECK("first probe: 100 bytes go at 0", tcp_send(&sock, bytes, 100) == 100 && n_segs == 1);
@@ -1940,6 +1941,7 @@ static void first_probe_rows(void)
     reset_all();
     conn = open_conn(&sock, 114, &peer_seq, &lport);
     sock.user_timeout = 5000;
+    sock.sockflags |= SOCK_F_NODELAY;
     conn->rto = TCP_MS(6000);
     first = (uint32_t)kernel_ticks;
     CHECK("first probe: 50 bytes go at 0", tcp_send(&sock, bytes, 50) == 50 && n_segs == 1);
@@ -2226,6 +2228,7 @@ static void sent_history_rows(void)
 
     reset_all();
     conn = open_conn(&sock, 118, &peer_seq, &lport);
+    sock.sockflags |= SOCK_F_NODELAY;
     sock.user_timeout = 5000;
     conn->rto = TCP_MS(6000);
     first = (uint32_t)kernel_ticks;
@@ -2369,6 +2372,7 @@ static void sent_refused_rows(void)
 
     reset_all();
     conn = open_conn(&sock, 123, &peer_seq, &lport);
+    sock.sockflags |= SOCK_F_NODELAY;
     sock.user_timeout = 5000;
     conn->rto = TCP_MS(6000);
     first = (uint32_t)kernel_ticks;
