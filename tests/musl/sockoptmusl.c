@@ -9,23 +9,11 @@
  * and IP_TTL 64; a new TCP socket reads TCP_NODELAY and TCP_CORK 0,
  * TCP_MAXSEG 536 and SO_SNDBUF 16384.
  *
- * `refusals`: UDP_SEGMENT and UDP_GRO, set and get, IP_MULTICAST_TTL,
- * SO_DONTROUTE, TCP_NODELAY on a UDP socket, SO_REUSEPORT and IP_RECVERR
+ * `refusals`: UDP_SEGMENT and UDP_GRO, set and get, IP_RECVERR,
+ * IP_MULTICAST_TTL, SO_DONTROUTE, TCP_NODELAY on a UDP socket, SO_REUSEPORT
  * on a TCP one, a set of TCP_MAXSEG and a get of SO_RCVBUFFORCE are
  * ENOPROTOOPT; a sendmsg with a UDP_SEGMENT control message is EINVAL, a
  * time limit of 1000000 microseconds EDOM, and IP_TTL 0 EINVAL.
- *
- * `recverr`: an unconnected UDP socket with IP_RECVERR, which reads back
- * 1, sends "probe" to a port of 127.0.0.1 that no socket binds; poll gives
- * POLLERR, and a receive with MSG_ERRQUEUE gives "probe", MSG_ERRQUEUE,
- * the destination, and a control message of SOL_IP and IP_RECVERR with
- * ECONNREFUSED from ICMP, type 3, code 3, from 127.0.0.1. Then SO_ERROR is
- * 0 and another such receive EAGAIN. A socket without the option that sent
- * the same before it has no POLLERR and SO_ERROR 0. An error that came
- * while the option was on is gone once it is turned off: SO_ERROR reads
- * ECONNREFUSED and MSG_ERRQUEUE is EAGAIN. The same over IPv6 with
- * IPV6_RECVERR to ::1 gives SOL_IPV6 and IPV6_RECVERR, ICMPv6, type 1 and
- * code 4, from ::1.
  *
  * `readback`: SO_SNDBUF 1000 reads 4608 and SO_RCVBUF 100000 reads 200000;
  * IP_TOS 0x10 reads back, in one byte when asked for one, and sets
@@ -101,7 +89,6 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -162,7 +149,6 @@
 #define PORT_REUSE 47104
 #define PORT_OVFL  47105
 #define PORT_TCP   47106
-#define PORT_DEAD  47107
 #define PORT_PEER  5555
 
 /* The tailnet's addresses: the TUN's and its peer's. */
@@ -349,14 +335,14 @@ static int refusals(void)
         !get_refused(u, SOL_UDP, UDP_SEGMENT_OPT) || !get_refused(u, SOL_UDP, UDP_GRO_OPT)) {
         return fail("refusals: UDP_SEGMENT or UDP_GRO");
     }
-    if (seti(u, IPPROTO_IP, IP_MULTICAST_TTL, 2) != ENOPROTOOPT ||
+    if (seti(u, IPPROTO_IP, IP_RECVERR, 1) != ENOPROTOOPT ||
+        seti(u, IPPROTO_IP, IP_MULTICAST_TTL, 2) != ENOPROTOOPT ||
         seti(u, SOL_SOCKET, SO_DONTROUTE, 1) != ENOPROTOOPT ||
         seti(u, IPPROTO_TCP, TCP_NODELAY, 1) != ENOPROTOOPT ||
         !get_refused(u, SOL_SOCKET, SO_RCVBUFFORCE)) {
         return fail("refusals: an option not carried out was taken");
     }
     if (seti(t, SOL_SOCKET, SO_REUSEPORT, 1) != ENOPROTOOPT ||
-        seti(t, IPPROTO_IP, IP_RECVERR, 1) != ENOPROTOOPT ||
         seti(t, IPPROTO_TCP, TCP_MAXSEG, 1000) != ENOPROTOOPT) {
         return fail("refusals: a TCP option not carried out was taken");
     }
@@ -371,127 +357,6 @@ static int refusals(void)
     report_held();
     close(u);
     close(t);
-    return 0;
-}
-
-/* Linux's struct sock_extended_err, which musl's headers lack. */
-struct ext_err {
-    unsigned int ee_errno;
-    unsigned char ee_origin, ee_type, ee_code, ee_pad;
-    unsigned int ee_info, ee_data;
-};
-
-/**
- * The checks of `recverr` on the UDP socket `fd`, which keeps its errors,
- * after it sent "probe" to `to`, of `tolen` bytes, a port nobody binds:
- * POLLERR, then the error from the receive with MSG_ERRQUEUE, a control
- * message of the socket's family's IP_RECVERR or IPV6_RECVERR with
- * ECONNREFUSED of ICMP's port unreachable or ICMPv6's from `to`'s address,
- * then SO_ERROR 0 and nothing more. 0, or 1 after `fail`.
- */
-static int errqueue_check(int fd, const void *to, socklen_t tolen)
-{
-    struct sockaddr_in6 name, off;
-    struct pollfd p;
-    struct msghdr msg;
-    struct iovec iov;
-    struct cmsghdr *c;
-    struct ext_err ee;
-    int v6 = tolen == sizeof(struct sockaddr_in6);
-
-    p.fd = fd;
-    p.events = 0;
-    if (poll(&p, 1, -1) != 1 || !(p.revents & POLLERR)) {
-        return fail("recverr: no POLLERR");
-    }
-    iov.iov_base = data;
-    iov.iov_len = sizeof(data);
-    memset(&msg, 0, sizeof(msg));
-    memset(&name, 0, sizeof(name));
-    msg.msg_name = &name;
-    msg.msg_namelen = sizeof(name);
-    msg.msg_iov = &iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = control;
-    msg.msg_controllen = sizeof(control);
-    if (recvmsg(fd, &msg, MSG_ERRQUEUE) != 5 || memcmp(data, "probe", 5) != 0 ||
-        !(msg.msg_flags & MSG_ERRQUEUE) || msg.msg_namelen != tolen ||
-        memcmp(&name, to, tolen) != 0) {
-        return fail("recverr: the datagram or its destination");
-    }
-    c = CMSG_FIRSTHDR(&msg);
-    if (!c || c->cmsg_level != (v6 ? IPPROTO_IPV6 : IPPROTO_IP) ||
-        c->cmsg_type != (v6 ? IPV6_RECVERR : IP_RECVERR) ||
-        c->cmsg_len != CMSG_LEN(sizeof(ee) + tolen)) {
-        return fail("recverr: the control message");
-    }
-    memcpy(&ee, CMSG_DATA(c), sizeof(ee));
-    memset(&off, 0, sizeof(off));
-    memcpy(&off, CMSG_DATA(c) + sizeof(ee), tolen);
-    ((struct sockaddr_in *)&name)->sin_port = 0;
-    if (ee.ee_errno != ECONNREFUSED || ee.ee_origin != (v6 ? 3 : 2) || ee.ee_type != (v6 ? 1 : 3) ||
-        ee.ee_code != (v6 ? 4 : 3) || memcmp(&off, &name, tolen) != 0) {
-        return fail("recverr: the error or who reported it");
-    }
-    if (geti(fd, SOL_SOCKET, SO_ERROR) != 0 || recvmsg(fd, &msg, MSG_ERRQUEUE) != -1 ||
-        errno != EAGAIN) {
-        return fail("recverr: the error stayed");
-    }
-    return 0;
-}
-
-/** The row `recverr`. */
-static int recverr(void)
-{
-    int u = socket(AF_INET, SOCK_DGRAM, 0), quiet = socket(AF_INET, SOCK_DGRAM, 0);
-    int u6 = socket(AF_INET6, SOCK_DGRAM, 0);
-    struct sockaddr_in6 to6;
-    struct sockaddr_in to;
-    struct pollfd p;
-
-    if (u < 0 || quiet < 0 || u6 < 0) {
-        return fail("recverr: socket");
-    }
-    address(&to, htonl(INADDR_LOOPBACK), PORT_DEAD);
-    if (seti(u, IPPROTO_IP, IP_RECVERR, 1) != 0 || geti(u, IPPROTO_IP, IP_RECVERR) != 1) {
-        return fail("recverr: IP_RECVERR");
-    }
-    if (sendto(quiet, "probe", 5, 0, (struct sockaddr *)&to, sizeof(to)) != 5 ||
-        sendto(u, "probe", 5, 0, (struct sockaddr *)&to, sizeof(to)) != 5) {
-        return fail("recverr: sendto");
-    }
-    if (errqueue_check(u, &to, sizeof(to)) != 0) {
-        return 1;
-    }
-    p.fd = quiet;
-    p.events = 0;
-    if (poll(&p, 1, 0) != 0 || geti(quiet, SOL_SOCKET, SO_ERROR) != 0) {
-        return fail("recverr: a socket without IP_RECVERR was told");
-    }
-    if (sendto(u, "probe", 5, 0, (struct sockaddr *)&to, sizeof(to)) != 5) {
-        return fail("recverr: sendto");
-    }
-    p.fd = u;
-    if (poll(&p, 1, -1) != 1 || seti(u, IPPROTO_IP, IP_RECVERR, 0) != 0 ||
-        recv(u, data, sizeof(data), MSG_ERRQUEUE) != -1 || errno != EAGAIN ||
-        geti(u, SOL_SOCKET, SO_ERROR) != ECONNREFUSED) {
-        return fail("recverr: turning IP_RECVERR off kept its error");
-    }
-    memset(&to6, 0, sizeof(to6));
-    to6.sin6_family = AF_INET6;
-    to6.sin6_port = htons(PORT_DEAD);
-    to6.sin6_addr = in6addr_loopback;
-    if (seti(u6, IPPROTO_IPV6, IPV6_RECVERR, 1) != 0 ||
-        sendto(u6, "probe", 5, 0, (struct sockaddr *)&to6, sizeof(to6)) != 5) {
-        return fail("recverr: IPV6_RECVERR");
-    }
-    if (errqueue_check(u6, &to6, sizeof(to6)) != 0) {
-        return 1;
-    }
-    report_held();
-    close(u);
-    close(quiet);
-    close(u6);
     return 0;
 }
 
@@ -1435,11 +1300,10 @@ static int wildcard_rows(void)
 static void plan(void)
 {
     static const char *const ids[] = {
-        "defaults",        "refusals",       "recverr",     "readback",   "rcvtimeo",
-        "sendmsg-buffers", "reuseport",      "rxq-ovfl",    "pktinfo-lo", "pktinfo-card",
-        "reply-source",    "tun-setup",      "pktinfo-tun", "reply-tun",  "mark-readback",
-        "mark-lookup",     "mark-privilege", "nodelay",     "cork",       "maxseg",
-        "linger"};
+        "defaults",       "refusals",    "readback",   "rcvtimeo",      "sendmsg-buffers",
+        "reuseport",      "rxq-ovfl",    "pktinfo-lo", "pktinfo-card",  "reply-source",
+        "tun-setup",      "pktinfo-tun", "reply-tun",  "mark-readback", "mark-lookup",
+        "mark-privilege", "nodelay",     "cork",       "maxseg",        "linger"};
     unsigned i;
 
     report_begin(report_case(environ, "guest.default.sockoptmusl"));
@@ -1452,10 +1316,9 @@ int main(void)
 {
     plan();
     atexit(rules_remove);
-    if (defaults() != 0 || refusals() != 0 || recverr() != 0 || readback() != 0 ||
-        rcvtimeo() != 0 || buffers() != 0 || reuseport() != 0 || rxq_ovfl() != 0 ||
-        wildcard_rows() != 0 || mark_readback() != 0 || mark_lookup() != 0 ||
-        mark_privilege() != 0 || tcp_rows() != 0) {
+    if (defaults() != 0 || refusals() != 0 || readback() != 0 || rcvtimeo() != 0 ||
+        buffers() != 0 || reuseport() != 0 || rxq_ovfl() != 0 || wildcard_rows() != 0 ||
+        mark_readback() != 0 || mark_lookup() != 0 || mark_privilege() != 0 || tcp_rows() != 0) {
         return 1;
     }
     report_end();

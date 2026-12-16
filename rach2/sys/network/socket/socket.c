@@ -292,7 +292,6 @@ void socket_unref(struct socket *sock)
     }
     sock->in_use = 0;
     sock_dgq_flush(&sock->rq);
-    sock_dgq_flush(&sock->errq);
     net_unlock(flags);
     if (sock->group) {
         cgroup_put_late(sock->group); /* the tick may end a connection */
@@ -516,65 +515,6 @@ void socket_udp_deliver_info(struct socket *sock, net_addr_t src_ip, uint16_t sr
         return;
     }
     wq_wake(&sock->waiters, WQ_DATA);
-}
-
-/**
- * The error is queued only while the two queues together are within the
- * budget, as Linux's sock_queue_err_skb charges it to the receive memory.
- */
-void socket_udp_error(struct socket *sock, const struct sock_icmp_err *e)
-{
-    uint8_t keep = e->ee.ee_origin == SO_EE_ORIGIN_ICMP6 ? SOCK_RECVERR6 : SOCK_RECVERR4;
-
-    if (sock->recverr & keep) {
-        uint32_t len = (uint32_t)sizeof(e->ee) + e->len;
-        struct sock_dgram meta, *d = NULL;
-
-        k_memset(&meta, 0, sizeof(meta));
-        meta.src = e->offender;
-        meta.port = e->remote_port;
-        meta.info.dst = e->remote;
-        meta.info.hlim = -1;
-        meta.info.tclass = -1;
-        if (sock->rq.held + sock->errq.held + (uint32_t)sizeof(*d) + len <=
-            (uint32_t)sock->rcvbuf) {
-            d = sock_dgq_put(&sock->errq, sock->rcvbuf, &meta, NULL, len);
-        }
-        if (d) {
-            k_memcpy(SOCK_DGRAM_DATA(d), &e->ee, sizeof(e->ee));
-            k_memcpy(SOCK_DGRAM_DATA(d) + sizeof(e->ee), e->payload, e->len);
-        }
-    } else if (!e->fatal || !sock->connected) {
-        return;
-    }
-    sock->so_error = (int)e->ee.ee_errno;
-    wq_wake(&sock->waiters, WQ_DATA);
-}
-
-struct sock_dgram *socket_err_pop(struct socket *sock)
-{
-    uint32_t flags = net_lock();
-    struct sock_dgram *d = sock_dgq_pop(&sock->errq);
-
-    if (d) {
-        struct sock_ee next;
-
-        sock->so_error = 0;
-        if (sock->errq.head) {
-            k_memcpy(&next, SOCK_DGRAM_DATA(sock->errq.head), sizeof(next));
-            sock->so_error = (int)next.ee_errno;
-        }
-    }
-    net_unlock(flags);
-    return d;
-}
-
-void socket_err_purge(struct socket *sock)
-{
-    uint32_t flags = net_lock();
-
-    sock_dgq_flush(&sock->errq);
-    net_unlock(flags);
 }
 
 /** The wait predicate of a datagram receive: a datagram waits, whatever the
@@ -1451,7 +1391,7 @@ static short socket_dgram_poll(struct socket *sock, short events)
         revents |= POLLHUP;
     }
     revents |= (short)(events & POLLOUT);
-    if (sock->so_error != 0 || sock->errq.count != 0) {
+    if (sock->so_error != 0) {
         revents |= POLLERR;
     }
     return revents;

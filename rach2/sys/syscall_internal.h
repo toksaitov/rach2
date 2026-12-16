@@ -613,15 +613,6 @@ int32_t readv_dgram(fd_entry_t *entry, const struct kernel_iovec *iov, int iovcn
                     net_addr_t *src_ip, uint16_t *src_port, int peek, int32_t *whole);
 
 /**
- * Copy the `n` bytes of a datagram at `message` into the buffers of the
- * copied vector `iov` of `iovcnt` elements, in order: the bytes copied, or
- * -EFAULT when any copy fails, as Linux's copy of a datagram into an
- * iov_iter fails whole (include/net/udp.h:381-385).
- */
-int32_t dgram_spread(const struct kernel_iovec *iov, int iovcnt, const uint8_t *message,
-                     uint32_t n);
-
-/**
  * Read the stream socket of `entry` into the `iovlen` buffers of the copied
  * vector `iov`, which iov_import has checked and cut, as Linux's
  * tcp_recvmsg reads an iov_iter, for readv(2), recv(2), recvfrom(2) and

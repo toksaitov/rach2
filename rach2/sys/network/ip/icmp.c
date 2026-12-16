@@ -50,7 +50,6 @@
 #include "../ip6/icmp6.h"
 #include "../../mm/kheap.h"
 #include "../socket/raw.h"
-#include "../socket/socket.h"
 
 /* The echo reply being sent and the kernel's request, each sized for one
  * frame's datagram; a larger one is built in a block of the heap. */
@@ -171,69 +170,24 @@ void icmp_count_out(uint8_t type)
     }
 }
 
-/* The error a destination unreachable of each code up to 15 gives a UDP
- * socket, and whether it is fatal to a connected one without IP_RECVERR:
- * Linux's icmp_err_convert. */
-static const struct {
-    uint8_t err;
-    uint8_t fatal;
-} icmp_unreach_errors[16] = {
-    {ENETUNREACH, 0},  {EHOSTUNREACH, 0}, {ENOPROTOOPT, 1},  {ECONNREFUSED, 1},
-    {EMSGSIZE, 0},     {EOPNOTSUPP, 0},   {ENETUNREACH, 1},  {EHOSTDOWN, 1},
-    {ENONET, 1},       {ENETUNREACH, 1},  {EHOSTUNREACH, 1}, {ENETUNREACH, 0},
-    {EHOSTUNREACH, 0}, {EHOSTUNREACH, 1}, {EHOSTUNREACH, 1}, {EHOSTUNREACH, 1},
-};
-
 /**
- * Pass an error from `src_ip` about a UDP datagram to UDP (`udp_icmp_error`):
- * the datagram it quotes says which of this machine's ports sent it and to
- * which peer. A destination unreachable gives its code's error, or for a
- * fragmentation needed EMSGSIZE and the MTU; a time exceeded EHOSTUNREACH;
- * a parameter problem EPROTO and the octet it points at, as Linux's
- * __udp4_lib_err gives them. A quote too short to hold the UDP header, of
- * another protocol, or a destination unreachable past code 15 is ignored.
+ * Pass a port unreachable to UDP: the datagram it quotes says which of this
+ * machine's ports sent it and to which peer. A quote too short to hold the
+ * ports, or of another protocol, is ignored.
  */
-static void icmp_udp_error(uint32_t src_ip, const uint8_t *data, uint16_t len)
+static void icmp_refused(const uint8_t *data, uint16_t len)
 {
     const uint8_t *q = data + 8;
-    struct sock_icmp_err e;
     uint16_t ihl;
 
     if (len < 8 + 20) {
         return;
     }
     ihl = (uint16_t)((q[0] & 0x0F) * 4);
-    if (ihl < 20 || len < 8 + ihl + 8 || q[9] != IP_PROTO_UDP) {
+    if (ihl < 20 || len < 8 + ihl + 4 || q[9] != IP_PROTO_UDP) {
         return;
     }
-    k_memset(&e, 0, sizeof(e));
-    e.ee.ee_origin = SO_EE_ORIGIN_ICMP;
-    e.ee.ee_type = data[0];
-    e.ee.ee_code = data[1];
-    if (data[0] == ICMP_UNREACHABLE && data[1] == ICMP_FRAG_NEEDED) {
-        e.ee.ee_errno = EMSGSIZE;
-        e.ee.ee_info = read16be(data + 6);
-        e.fatal = -1;
-    } else if (data[0] == ICMP_UNREACHABLE && data[1] < 16) {
-        e.ee.ee_errno = icmp_unreach_errors[data[1]].err;
-        e.fatal = icmp_unreach_errors[data[1]].fatal;
-    } else if (data[0] == ICMP_TIME_EXCEEDED) {
-        e.ee.ee_errno = EHOSTUNREACH;
-    } else if (data[0] == ICMP_PARAM_PROB) {
-        e.ee.ee_errno = EPROTO;
-        e.ee.ee_info = data[4];
-        e.fatal = 1;
-    } else {
-        return;
-    }
-    e.offender = net_addr4(src_ip);
-    e.local = net_addr4(read32be(q + 12));
-    e.local_port = read16be(q + ihl);
-    e.remote = net_addr4(read32be(q + 16));
-    e.remote_port = read16be(q + ihl + 2);
-    e.payload = q + ihl + 8;
-    e.len = (uint16_t)(len - 8 - ihl - 8);
-    udp_icmp_error(&e);
+    udp_refused(read16be(q + ihl), read32be(q + 16), read16be(q + ihl + 2));
 }
 
 /**
@@ -276,7 +230,7 @@ static int icmp_is_error(const uint8_t *dgram, uint16_t len)
     }
     type = dgram[hdr];
     return type == ICMP_UNREACHABLE || type == 4 || type == 5 || type == ICMP_TIME_EXCEEDED ||
-           type == ICMP_PARAM_PROB || type > 18;
+           type == 12 || type > 18;
 }
 
 /** Send the error of `type` and `code`, whose bytes 4 to 7 are `info`,
@@ -383,12 +337,10 @@ void icmp_rx(uint32_t src_ip, uint32_t dst_ip, uint8_t ttl, const uint8_t *data,
         if (reply != icmp_reply_buf) {
             kfree(reply);
         }
-    } else if (data[0] == ICMP_UNREACHABLE || data[0] == ICMP_TIME_EXCEEDED ||
-               data[0] == ICMP_PARAM_PROB) {
-        if (data[0] == ICMP_UNREACHABLE && data[1] == ICMP_FRAG_NEEDED && len >= 36) {
-            icmp_too_big(data, len);
-        }
-        icmp_udp_error(src_ip, data, len);
+    } else if (data[0] == ICMP_UNREACHABLE && data[1] == ICMP_FRAG_NEEDED && len >= 36) {
+        icmp_too_big(data, len);
+    } else if (data[0] == ICMP_UNREACHABLE && data[1] == ICMP_PORT_UNREACH) {
+        icmp_refused(data, len);
     } else if (data[0] == ICMP_ECHO_REPLY) {
         uint16_t id = read16be(data + 4);
         uint16_t seq = read16be(data + 6);
