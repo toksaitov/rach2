@@ -53,7 +53,7 @@ sh tests/system/installed-desktop/run.sh start
 
 ### The Lenovo (#6209)
 
-* A trial root of the head, booted once, after the checks of its boot. The owner's data and the installed system stay as they are, and nothing is switched: a trial root starts from a word of its boot line, which no generation of a switch can arm, so its system is built with the half's programs. On the testing host, in a clean checkout of the head, `sh tests/system/lenovo-visit/build.sh COMMIT user-test` makes the kernel, the root and the store that holds its programs in `build/nix/lenovo-visit/COMMIT+user-test`, in some minutes when the store has the programs. The loop checks the space, stages the payload and arms the row `user-test` with `arm.sh` as steps 4 to 6 of [lenovo-visit.md](lenovo-visit.md) say, with that row for `row`, and returns as its steps 7 and 8 say once the rounds are over and the owner has had the look of the next section; the return comes before the release's install, #6228. `rehearse.sh PAYLOAD RUN user-test` rehearses all of it on a disk in QEMU.
+* A trial root of the head, booted once, after the checks of its boot. The owner's data and the installed system stay as they are, and nothing is switched: a trial root starts from a word of its boot line, which no generation of a switch can arm, so its system is built with the half's programs. On the testing host, in a clean checkout of the head, `NIX_ROOT_ZONE=Asia/Bishkek sh tests/system/lenovo-visit/build.sh COMMIT user-test` makes the kernel, the root and the store that holds its programs in `build/nix/lenovo-visit/COMMIT+user-test`, in some minutes when the store has the programs. The zone is the Lenovo's, UTC+6: a root shows the time of the zone it was built with, and the testing host's own, Asia/Almaty, is UTC+5. The loop checks the space, stages the payload and arms the row `user-test` with `arm.sh` as steps 4 to 6 of [lenovo-visit.md](lenovo-visit.md) say, with that row for `row`, and returns as its steps 7 and 8 say once the rounds are over and the owner has had the look of the next section; the return comes before the release's install, #6228. `rehearse.sh PAYLOAD RUN user-test` rehearses all of it on a disk in QEMU.
 * Announced on #6209 ten minutes before it starts, since it takes the screen and plays sound. The volume stays at `mixer vol 1`, and sound is judged by the stream's counters, not by ear.
 * Keys by `tests/native/deskprobe.py keys`, the pointer by wlr-virtual-pointer as `tests/graphics/zoom.py` drives it, the screen by wlr-screencopy, where the desktop lets them; otherwise by the way #6194 used, which the round names. Blender's view and the player's eyes in Minecraft turn with the pointer's relative motion, and not when it is put at a place.
 * The remote desktop's client is Microsoft's Windows App on the Mac, as #6203 drove it. Where that needs a hand, `rdp-measure look`, `type` and `video`, built on the Mac by `make -C rdp/measure`, take its place, and the look of the Windows App goes to the owner's list.
@@ -103,18 +103,18 @@ Each scenario names its pictures. They are files `build/user-test/ROUND/HALF/NAM
 |---|---|---|---:|---:|
 | U1 | Starting and logging in | R1, R2, R4 | 3 | 2 |
 | U2 | A program for one user: install, update, return, remove | R1 | 6 | |
-| U3 | A new system, back to the old one, and one that fails | R2 | 7 | |
+| U3 | A new system, back to the old one, and one that fails | R2 | 6 | |
 | U4 | A system that forgets what it was not told | R2 | 5 | |
 | U5 | Russian, Kyrgyz and the keyboards | R9 | 4 | 2 |
 | U6 | A directory of another account, mounted by a user | R3 | 4 | 2 |
 | U7 | Into the machine over Tailscale and SSH | R4, R6 | 3 | 3 |
-| U8 | The remote desktop | R7 | 6 | 8 |
+| U8 | The remote desktop | R7, R9 | 7 | 9 |
 | U9 | A container | R5 | 5 | 3 |
 | U10 | VS Code and pip | R8 | 5 | |
 | U11 | LibreOffice | R8, R9 | 6 | |
 | U12 | Java 8 and Java 25 | R8 | 3 | |
 | U13 | IntelliJ IDEA | R8 | | 6 |
-| U14 | Rider and CLion | R8 | | 8 |
+| U14 | Rider and CLion | R8 | | 7 |
 | U15 | VLC | R8, R9 | | 4 |
 | U16 | Blender | R8 | | 6 |
 | U17 | Minecraft's demo in Prism | R8 | | 6 |
@@ -170,8 +170,8 @@ Q. `rach2.root.inMemory` makes the root again at each start. `nix/Readme.md` say
 
 ### U5: Russian, Kyrgyz and the keyboards
 
-* Steps: as `desktop`, choose Russian in the menu's Language, log out, log in. Open the panel's menu and the file manager. Open a text editor, switch the keyboards with Alt+Shift, which goes from English to Russian, to Kyrgyz and back to English, and type the two lines of `text.utf8`, Kyrgyz and Russian. Save under a Russian file name and open it again from the file manager. Q: then choose Kyrgyz and log in once more, and open LibreOffice and VS Code for a look at their menus. L: stay in Russian, in which U13 to U20 open.
-* Sees: the desktop's own menus in the chosen language after the new login, with Russian where Kyrgyz is missing, and no boxes in place of letters. Of the desktop only GTK has Kyrgyz: a Kyrgyz session is Russian but for such words as the one for Name in a window that saves. The panel or the typing shows which keyboard is on. Both lines are right, the three letters that Kyrgyz adds among them. The file's name and text come back. Each program shows the languages that its page under `nix/apps/` records for it. LibreOffice follows a Russian session by itself; VS Code is English until the account installs the Russian extension that its page names.
+* Steps: as `desktop`, choose Russian in the menu's Language, log out, log in. Open the panel's menu and the file manager. Open a text editor, switch the keyboards with Alt+Shift, which goes from English to Russian, to Kyrgyz and back to English, and type the two lines of `text.utf8`, Kyrgyz and Russian. Switch once more by a click on the panel's language mark, and press Caps Lock twice between two words. Save under a Russian file name and open it again from the file manager. Q: then choose Kyrgyz and log in once more, and open LibreOffice and VS Code for a look at their menus. L: stay in Russian, in which U13 to U20 open.
+* Sees: the desktop's own menus in the chosen language after the new login, with Russian where Kyrgyz is missing, and no boxes in place of letters. Of the desktop only GTK has Kyrgyz: a Kyrgyz session is Russian but for such words as the one for Name in a window that saves. The panel's mark shows EN, RU or KG, the keyboard that is on, and follows Alt+Shift and a click alike; Caps Lock leaves the language as it was. Both lines are right, the three letters that Kyrgyz adds among them. The file's name and text come back. Each program shows the languages that its page under `nix/apps/` records for it. LibreOffice follows a Russian session by itself; VS Code is English until the account installs the Russian extension that its page names.
 * Pictures: `u5-ru-menu`, `u5-ky-menu` (Q), `u5-typed`.
 
 ### U6: a directory of another account, mounted by a user
@@ -212,14 +212,14 @@ At a login window with nobody logged in. The account is `second`, with the passw
 * Steps:
   1. Connect with a wrong password.
   2. Connect with the right one. Q: over the poor line, `sh rdp/measure/line.sh -d 60 -r 5000 -l 1 -t 127.0.0.1:PORT` before the client, which then connects to 10.92.0.1:PORT. L: over the local network.
-  3. Open a text editor, type a line and do not save it. Drag the window around, open Firefox and scroll a long page. L: play `clip.mp4`.
+  3. Open a text editor, type a line and do not save it. Below it, switch the keyboard with Alt+Shift, which is Option+Shift on a Mac, to Russian and type the Russian line of `text.utf8`, then to Kyrgyz and type the Kyrgyz one, and back to English; switch once by a click on the panel's language mark, and press Caps Lock twice between two words. L: from Windows App in its default keyboard mode, Scancode. Drag the window around, open Firefox and scroll a long page. L: play `clip.mp4`.
   4. Kill the client, with `kill -9` (L: by Force Quit). Connect again, now over the good line.
   5. Copy the unsaved line, and paste it on the client's side (Q: in an `xterm` on the client's screen, as that page says).
   6. In a terminal, `printf '\033[?25l'; cat > /dev/null`, and from the client's machine `rdp-measure -r X,Y,W,H -n 50 type`, with the terminal's inside for `-r`, since the panel's clock would count as an answer. Q: over each line. L: `video` too, with its own clip. It takes the desktop from the client, whose window ends with the reason; connect again.
   7. Log out from the desktop's menu.
-* Sees: the wrong password gets no picture of any desktop. The right one gets a whole desktop within seconds, though nobody ever logged in at the machine, and the machine's own screen still shows the login window and nothing of `second`'s. Letters follow the keys. A moved window and a scrolled page may blur over the poor line and are sharp when they stop; nothing stays torn or grey. The second connection finds the same windows and the unsaved line. On the Lenovo the server's journal says that the GPU encoded, the clip is smooth and its sound arrives; in QEMU it says that software did. The logout ends the connection and leaves the login window.
+* Sees: the wrong password gets no picture of any desktop. The right one gets a whole desktop within seconds, though nobody ever logged in at the machine, and the machine's own screen still shows the login window and nothing of `second`'s. Letters follow the keys. A moved window and a scrolled page may blur over the poor line and are sharp when they stop; nothing stays torn or grey. The remote session switches English, Russian and Kyrgyz as the machine does, and its panel's mark shows EN, RU or KG with the letters that arrive, after Caps Lock too. The second connection finds the same windows and the unsaved lines, with the mark and the keys still in agreement. On the Lenovo the server's journal says that the GPU encoded, the clip is smooth and its sound arrives; in QEMU it says that software did. The logout ends the connection and leaves the login window.
 * Time: connection to desktop, each time; the two medians of `rdp-measure` and its freezes over a second.
-* Pictures: `u8-refused`, `u8-remote`, `u8-local-screen`, `u8-returned`.
+* Pictures: `u8-refused`, `u8-remote`, `u8-languages` (the typed lines, taken while the mark shows KG), `u8-local-screen`, `u8-returned`.
 * Tried in #6300, when the server had a page of text for a desktop: steps 1, 2 and 4 to 7, with Ctrl+C for the copy and Ctrl+Shift+Q for the log out. The desktop came in 1.4 s over the poor line and 0.4 s over the good one, and a letter took 108 ms and 44 ms. Not tried: the windows, the scrolling, the desktop's menu and the line of the journal that names the GPU or the software.
 
 ### U9: a container
