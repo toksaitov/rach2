@@ -714,6 +714,38 @@ def case_kept_refused(m):
     m.off()
 
 
+def env_block(m):
+    """GRUB's environment block, as the disk has it."""
+    with open(m.disk, "rb") as f:
+        disk = f.read(m.data_at)
+    at = disk.index(b"# GRUB Environment Block\n")
+    return disk[at:at + 1024]
+
+
+def case_left_many(m):
+    """Nine volumes that recovery's check left are all recorded, outside GRUB's
+    block; more than there is room for leave the check's state as it was."""
+    m.install()
+    hold(m, m.do, "/data")
+    m.cut()
+    kept_start(m)
+    m.do("uuids() { for i in $(seq $1); do printf '%08x-0000-0000-0000-000000000000,' $i; done"
+         " | sed 's/,$//'; }")
+    said = m.do("bootctl checked $(uuids 300); echo status=$?; bootctl status")
+    if "status=1" not in said or "rach2_fsck: armed-1" not in said or "check left" in said:
+        raise Failed("more than there is room for: " + said[-600:])
+    said = m.do("bootctl checked $(uuids 9); echo status=$?; bootctl status")
+    want = ",".join("%08x-0000-0000-0000-000000000000" % i for i in range(1, 10))
+    if ("status=0" not in said or "rach2_fsck:" in said or
+            "bootctl: recovery's check left faults on: %s\n" % want not in said):
+        raise Failed("nine volumes: " + said)
+    m.do("bootctl image %s:/%s; bootctl env rach2_kiosk %s" % (SPEC, "i" * 40, "k" * 64))
+    m.off()
+    block = env_block(m)
+    if block[512:] != b"#" * 512 or b"00000009-" in block:
+        raise Failed("GRUB's block goes past its first sector: " + repr(block))
+
+
 def pinned(m, pair):
     """Fail when a record's generation has the pin of another, or, with `pair`,
     when g1 and g2 are not the running generation and the fallback, each with
