@@ -478,6 +478,9 @@ static int attach(struct conn *c)
     h.width = q.width;
     h.height = q.height;
     h.layout = q.layout;
+    h.scale = freerdp_settings_get_uint32(s, FreeRDP_DesktopScaleFactor);
+    if (h.scale < RDP_SCALE_NONE || h.scale > RDP_SCALE_MAX)
+        h.scale = RDP_SCALE_NONE;
     h.flags = RDP_HELLO_AUDIO | (c->clip.ways ? RDP_HELLO_CLIP : 0);
     memcpy(h.client, q.client, sizeof(h.client));
     if (conn_send_session(c, RDP_MSG_HELLO, &h, sizeof(h)) < 0 ||

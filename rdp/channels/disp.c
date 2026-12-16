@@ -10,7 +10,7 @@
 
 #include "conn.h"
 
-/** The client's layout: pass its primary monitor's size to the session. */
+/** Pass the client's primary monitor's size and scale to the session. */
 static UINT on_layout(DispServerContext *ctx, const DISPLAY_CONTROL_MONITOR_LAYOUT_PDU *pdu)
 {
     struct conn *c = ctx->custom;
@@ -25,6 +25,9 @@ static UINT on_layout(DispServerContext *ctx, const DISPLAY_CONTROL_MONITOR_LAYO
         /* [MS-RDPEDISP] 2.2.2.2.1: the width is even, 200 to 8192. */
         r.width = m->Width & ~1u;
         r.height = m->Height;
+        r.scale = m->DesktopScaleFactor >= RDP_SCALE_NONE && m->DesktopScaleFactor <= RDP_SCALE_MAX
+                      ? m->DesktopScaleFactor
+                      : RDP_SCALE_NONE;
         if (r.width < 200 || r.width > 8192 || r.height < 200 || r.height > 8192)
             return CHANNEL_RC_OK;
         conn_send_session(c, RDP_MSG_RESIZE, &r, sizeof(r));

@@ -50,6 +50,7 @@ struct session {
     int conn_audio;    /* the connection plays sound */
     int conn_clip;     /* the connection shares its clipboard */
     int width, height; /* the size of the last frame */
+    uint32_t scale;    /* the scale in percent the last client asked */
     uint64_t lent_seq; /* the frame lent to it, or 0 */
     struct rdp_frame lent;
     uint64_t cursor_sent; /* the serial of the pointer image it has, or 0 */
@@ -409,14 +410,15 @@ static int desk_events(struct session *s)
 static void handle_hello(struct session *s, const struct rdp_msg_hello *h)
 {
     if (s->desktop) {
-        if (s->width != (int)h->width || s->height != (int)h->height)
-            s->desktop->ops->resize(s->desktop, h->width, h->height);
+        if (s->width != (int)h->width || s->height != (int)h->height || s->scale != h->scale)
+            s->desktop->ops->resize(s->desktop, h->width, h->height, h->scale);
         s->desktop->ops->layout(s->desktop, rdp_layout_name(h->layout));
     } else {
-        if (h->width && h->height && memdesk_resize(s->desk, h->width, h->height) < 0)
+        if (h->width && h->height && memdesk_resize(s->desk, h->width, h->height, h->scale) < 0)
             fprintf(stderr, "rdp-session: cannot take the size %ux%u\n", h->width, h->height);
         memdesk_set_layout(s->desk, rdp_layout_name(h->layout));
     }
+    s->scale = h->scale;
     s->conn_audio = (h->flags & RDP_HELLO_AUDIO) != 0;
     s->conn_clip = (h->flags & RDP_HELLO_CLIP) != 0;
     send_cursor(s);
@@ -495,15 +497,16 @@ static int conn_message(struct session *s, const struct rdp_msg *m)
         if (rdp_msg_fits(m, sizeof(struct rdp_msg_resize))) {
             const struct rdp_msg_resize *r = b;
 
+            s->scale = r->scale;
             if (d) {
-                d->ops->resize(d, r->width, r->height);
+                d->ops->resize(d, r->width, r->height, r->scale);
                 break;
             }
             if (s->lent_seq) {
                 s->cap->ops->release(s->cap, &s->lent, 0);
                 s->lent_seq = 0;
             }
-            memdesk_resize(s->desk, r->width, r->height);
+            memdesk_resize(s->desk, r->width, r->height, r->scale);
         }
         break;
     case RDP_MSG_CLIP_OFFER:

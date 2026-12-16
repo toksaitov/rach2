@@ -21,7 +21,7 @@
         {"assertion_id": "clipboard-ways", "checks": "a clipboard of one way takes or gives text that way alone, and one that is off neither", "source": "program"},
         {"assertion_id": "sound", "checks": "the client hears the desktop's sound", "source": "program"},
         {"assertion_id": "microphone", "checks": "the server opens the microphone only once the credential allows it, and takes a second of it", "source": "program"},
-        {"assertion_id": "resize", "checks": "the desktop takes the client's new size, and draws and takes clicks in it", "source": "program"},
+        {"assertion_id": "resize", "checks": "the desktop takes the client's new size, and draws and takes clicks in it, and a new scale at the same size", "source": "program"},
         {"assertion_id": "codecs", "checks": "AVC444v2, AVC444, AVC420 by a thin client and by version 8.1, Progressive, Planar and bitmaps each draw the desktop, and the server chose the one asked for", "source": "program"},
         {"assertion_id": "widths", "checks": "at 1366 and 1360 pixels wide, no multiples of 32, AVC444v2 draws the page to its last column and a mark in its own colour", "source": "program"},
         {"assertion_id": "backlog", "checks": "after a burst of 200 clicks with the client not reading, the picture catches up", "source": "program"},

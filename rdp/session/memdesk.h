@@ -50,8 +50,11 @@ void memdesk_reset_input(struct memdesk *d);
 /** The client's lock keys, RDP_LOCK_*. */
 void memdesk_locks(struct memdesk *d, uint32_t locks);
 
-/** Change the size to the client's and draw again. Returns 0 or -errno. */
-int memdesk_resize(struct memdesk *d, uint32_t width, uint32_t height);
+/**
+ * Change the size to the client's and draw again; the scale, in percent, is
+ * recorded but the page is drawn at one size. Returns 0 or -errno.
+ */
+int memdesk_resize(struct memdesk *d, uint32_t width, uint32_t height, uint32_t scale);
 
 /** Set the desktop's clipboard to text from the client, UTF-8. */
 void memdesk_paste_source(struct memdesk *d, const char *text, size_t len);
