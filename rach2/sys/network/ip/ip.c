@@ -266,8 +266,10 @@ static uint8_t ip_hold_frag_buf[ETH_MTU];
  * fragment of it can put out another. The card's MTU may fall while a
  * datagram waits, as when its device is bound again with a smaller limit;
  * the datagram then leaves in fragments of the card's MTU, as Linux's
- * ip_finish_output cuts what the route's MTU no longer passes, unless its
- * sender forbade fragments, when it is dropped and counted in FragFails. A
+ * ip_finish_output cuts what the route's MTU no longer passes, unless it may
+ * not be cut, its sender having forbidden fragments or it being forwarded
+ * with DF, when it is dropped, counted in FragFails and answered with
+ * fragmentation needed, as Linux's ip_fragment answers it. A
  * slot is free when its length is 0, or once its datagram has waited longer
  * than any reply takes, IP_HOLD_TICKS, three seconds; `since` is the tick
  * the datagram was put in. A held datagram is a copy on the heap, its
@@ -299,7 +301,7 @@ static void ip_hold_free(struct ip_hold *h)
  * and `plen` bytes at `payload`
  * for `hop` on `out`, in a free slot, or in place of the one held longest
  * when none is free; `mtu` is the most its fragments may be when it leaves,
- * or 0 for one whose sender forbade fragments. A datagram put out of its slot
+ * or 0 for one that may not be cut. A datagram put out of its slot
  * counts in `arp_stats`: as `res_failed` when it was past its wait, as
  * `unres_discards` when it was not. A datagram no memory holds is dropped,
  * as a send promises no delivery.
@@ -345,29 +347,46 @@ static void ip_hold_put(struct netdev *out, uint32_t hop, const uint8_t *hdr,
     h->datagram = copy;
 }
 
+/** Send the held datagram `h`, taken out of its slot, by `nd` to `mac`, as
+ * `ip_hold_resolved` says. */
+static void ip_hold_send(struct netdev *nd, const uint8_t *mac, const struct ip_hold *h)
+{
+    uint32_t cut = h->mtu && h->mtu < nd->mtu ? h->mtu : nd->mtu;
+    const struct netns *was = ip_ns;
+
+    if (h->len <= cut) {
+        ethernet_tx(nd, mac, ETH_TYPE_IP, h->datagram, h->len);
+    } else if (h->mtu) {
+        uint16_t hlen = (uint16_t)((h->datagram[0] & 0x0F) * 4);
+
+        ip_fragment_to(nd, mac, h->datagram, h->datagram + hlen, (uint16_t)(h->len - hlen), cut,
+                       ip_hold_frag_buf);
+    } else {
+        net_mib.ip_frag_fails++;
+        ip_ns = nd->ns;
+        icmp_frag_needed(h->datagram, h->len, cut);
+        ip_ns = was;
+    }
+}
+
+/** Each datagram leaves its slot before it is sent, since the answer to one
+ * may itself be held, and take the slot put in longest ago. */
 void ip_hold_resolved(struct netdev *nd, uint32_t hop, const uint8_t *mac)
 {
     int i;
 
     for (i = 0; i < IP_HOLD_SLOTS; i++) {
-        struct ip_hold *h = &ip_hold[i];
-        uint32_t cut = h->mtu && h->mtu < nd->mtu ? h->mtu : nd->mtu;
+        struct ip_hold h = ip_hold[i];
 
-        if (h->len != 0 && h->out == nd && h->hop == hop) {
-            if (((uint32_t)kernel_ticks - h->since) > IP_HOLD_TICKS) {
-                /* past its wait: dropped */
-            } else if (h->len <= cut) {
-                ethernet_tx(nd, mac, ETH_TYPE_IP, h->datagram, h->len);
-            } else if (h->mtu) {
-                uint16_t hlen = (uint16_t)((h->datagram[0] & 0x0F) * 4);
-
-                ip_fragment_to(nd, mac, h->datagram, h->datagram + hlen, (uint16_t)(h->len - hlen),
-                               cut, ip_hold_frag_buf);
-            } else {
-                net_mib.ip_frag_fails++;
-            }
-            ip_hold_free(h);
+        if (h.len == 0 || h.out != nd || h.hop != hop) {
+            continue;
         }
+        ip_hold[i].datagram = 0;
+        ip_hold[i].len = 0;
+        if ((uint32_t)kernel_ticks - h.since <= IP_HOLD_TICKS) {
+            ip_hold_send(nd, mac, &h);
+        }
+        kfree(h.datagram);
     }
 }
 
@@ -671,8 +690,8 @@ static void ip_header(uint8_t *buf, uint16_t total_len, uint16_t id, uint16_t fr
  * `dst_ip` or on an interface of IP datagrams (`l3`), which has no ARP, else
  * to the next hop's from ARP. On a miss the datagram is held and an ARP
  * request goes out; `mtu` is the most its fragments may be should the
- * card's MTU fall below it while it waits, or 0 when its sender forbade
- * fragments (`ip_hold_put`). Returns 0, -EMSGSIZE or -ENOBUFS, as
+ * card's MTU fall below it while it waits, or 0 when it may not be cut
+ * (`ip_hold_put`). Returns 0, -EMSGSIZE or -ENOBUFS, as
  * `ip_tx_opts` says.
  */
 static int ip_emit(struct netdev *out, uint32_t route_ip, uint32_t dst_ip, const uint8_t *buf,
@@ -810,6 +829,9 @@ static int ip_fragment(struct netdev *out, uint32_t route_ip, uint32_t src, uint
  * one frame when it is within `mtu` (`ip_emit`), else, when `may_cut` is set
  * and it does not carry DF, in fragments of `mtu`, which a datagram held for
  * ARP is cut into when it leaves; else it is dropped, counted in FragFails.
+ * DF on one within `mtu` that this machine sends forbids nothing while
+ * `may_cut` is set, since the sender's IP_PMTUDISC_* value decides; the
+ * caller clears `may_cut` for one it forwards with DF.
  * The fragments are built in `ip_tx_buf`, so a datagram there is copied out
  * first. Returns 0, -EMSGSIZE or -ENOBUFS, as `ip_tx_opts` says.
  */
@@ -1189,7 +1211,8 @@ static uint8_t ip_fwd_bufs[NR_CPUS][ETH_MTU];
  * What passes is copied, its TTL lowered and its checksum made again, and
  * meets the hooks of FORWARD, then of POST_ROUTING, each of which may change
  * it or its mark; it counts in ForwDatagrams once FORWARD has passed it, and
- * leaves as `ip_out_whole` sends it, cut into fragments past the MTU. No
+ * leaves as `ip_out_whole` sends it, cut into fragments past the MTU unless
+ * DF is set, also when the MTU falls while it waits for ARP. No
  * redirect is sent for a datagram that leaves by the card it came in by.
  */
 static void ip_forward(const uint8_t *data, uint16_t len, uint32_t mark, struct ct_path *ct)
@@ -1245,7 +1268,8 @@ static void ip_forward(const uint8_t *data, uint16_t len, uint32_t mark, struct 
             net_mib.ip_frag_fails++;
             icmp_frag_needed(dg, (uint16_t)pkt.len, mtu);
         } else {
-            (void)ip_out_whole(out, row.gw ? row.gw : read32be(dg + 16), dg, pkt.len, mtu, 1);
+            (void)ip_out_whole(out, row.gw ? row.gw : read32be(dg + 16), dg, pkt.len, mtu,
+                               !(read16be(dg + 6) & IP_DF));
         }
     }
     if (dg != ip_fwd_buf) {
