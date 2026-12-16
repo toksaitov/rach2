@@ -32,7 +32,9 @@ finish()
 {
     [ -n "$work" ] || return 0
     for pid in "$work"/*.qemu; do
-        [ -f "$pid" ] && kill "$(cat "$pid")" 2> /dev/null || :
+        [ -f "$pid" ] || continue
+        kill "$(cat "$pid")" 2> /dev/null || :
+        wait "$(cat "$pid")" 2> /dev/null || :
     done
     stopped=0
     for state in "$work"/share-*; do

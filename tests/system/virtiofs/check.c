@@ -242,6 +242,23 @@ static int sleeps_in(pid_t pid, const char *name)
     return strcmp(wchan, name) == 0;
 }
 
+/** Wait until the child `pid` sleeps in the wait named `name`; fail as
+ * `what` when it ends first, with its exit status as the error. */
+static void wait_asleep(pid_t pid, const char *name, const char *what)
+{
+    int status;
+    pid_t got;
+
+    while (!sleeps_in(pid, name)) {
+        got = waitpid(pid, &status, WNOHANG);
+        if (got != 0) {
+            errno = got == pid && WIFEXITED(status) ? WEXITSTATUS(status) : errno;
+            require(0, what);
+        }
+        sched_yield();
+    }
+}
+
 /** Whether a line of /proc/mounts names the tag. */
 static int tag_mounted(void)
 {
@@ -277,9 +294,7 @@ static void daemon_goes(void)
     if (pid == 0) {
         _exit(open(PLACE "/late", O_RDONLY) < 0 ? errno : 0);
     }
-    while (!sleeps_in(pid, "request_wait_answer")) {
-        sched_yield();
-    }
+    wait_asleep(pid, "request_wait_answer", "the reader waits for the gone daemon");
     require(umount2(PLACE, MNT_FORCE) == 0 || errno == EBUSY, "a forced unmount");
     require(waitpid(pid, &status, 0) == pid, "wait for the reader");
     if (!WIFEXITED(status) || (WEXITSTATUS(status) != ECONNABORTED &&

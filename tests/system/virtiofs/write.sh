@@ -48,7 +48,10 @@ qemu_pid=
 finish()
 {
     [ -n "$work" ] || return 0
-    [ -z "$qemu_pid" ] || kill "$qemu_pid" 2> /dev/null || :
+    if [ -n "$qemu_pid" ]; then
+        kill "$qemu_pid" 2> /dev/null || :
+        wait "$qemu_pid" 2> /dev/null || :
+    fi
     [ -z "$writer" ] || kill "$writer" 2> /dev/null || :
     stopped=0
     for state in "$work"/one "$work"/two; do
@@ -180,7 +183,8 @@ with open(sys.argv[3], 'w') as f:
     writer=$!
 }
 
-# step_apart: stop the host's writer, and find every record and line whole.
+# step_apart: stop the host's writer, and find every record and line whole,
+# the host's records those of its last round, which its count of lines gives.
 step_apart()
 {
     : > "$work/apart"
@@ -188,15 +192,15 @@ step_apart()
     writer=
     py "
 lines = int(open(sys.argv[2]).read())
+need(lines > 0 and lines % 64 == 0, 'the host wrote %d lines, not whole rounds' % lines)
+last = lines // 64 - 1
 both = text('both')
 need(len(both) == 320 * 4096, 'both has %d bytes' % len(both))
 for w in range(4):
     for i in range(64):
         need(both[(w * 64 + i) * 4096:][:4096] == record(b'g%d' % w, i), 'both g%d %d' % (w, i))
 for i in range(64):
-    r = both[(256 + i) * 4096:][:4096]
-    m = re.match(rb'h(\d+) (\d+)\n', r)
-    need(m and int(m.group(2)) == i and r == record(b'h' + m.group(1), i), 'both h %d' % i)
+    need(both[(256 + i) * 4096:][:4096] == record(b'h%d' % last, i), 'both h%d %d' % (last, i))
 nxt = [0, 0, 0, 0]
 host = 0
 data = text('log')
