@@ -15,17 +15,19 @@ EGL_PLATFORM_GBM = 0x31D7
 EGL_PLATFORM_SURFACELESS = 0x31DD
 EGL_OPENGL_ES_API = 0x30A0
 EGL_SURFACE_TYPE = 0x3033
-EGL_PBUFFER_BIT = 1
 EGL_RENDERABLE_TYPE = 0x3040
 EGL_OPENGL_ES3_BIT = 0x40
-EGL_RED_SIZE, EGL_GREEN_SIZE, EGL_BLUE_SIZE, EGL_ALPHA_SIZE = range(0x3024, 0x3020, -1)
-EGL_WIDTH, EGL_HEIGHT = 0x3057, 0x3056
 EGL_CONTEXT_CLIENT_VERSION = 0x3098
 GL_RENDERER = 0x1F01
 GL_SCISSOR_TEST = 0x0C11
 GL_COLOR_BUFFER_BIT = 0x4000
 GL_RGBA = 0x1908
 GL_UNSIGNED_BYTE = 0x1401
+GL_RGBA8 = 0x8058
+GL_FRAMEBUFFER = 0x8D40
+GL_RENDERBUFFER = 0x8D41
+GL_COLOR_ATTACHMENT0 = 0x8CE0
+GL_FRAMEBUFFER_COMPLETE = 0x8CD5
 
 
 def api(library, signatures):
@@ -55,19 +57,35 @@ def pattern(gl):
     return pixels.raw == (expected[0] + expected[1]) * h + (expected[2] + expected[3]) * h
 
 
+def target(gl):
+    """Bind a renderbuffer of the pattern's size as the context's target."""
+    names = (c_uint * 1)()
+    gl.glGenRenderbuffers(1, names)
+    gl.glBindRenderbuffer(GL_RENDERBUFFER, names[0])
+    gl.glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, WIDTH, HEIGHT)
+    buffer = names[0]
+    gl.glGenFramebuffers(1, names)
+    gl.glBindFramebuffer(GL_FRAMEBUFFER, names[0])
+    gl.glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, buffer)
+    if gl.glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE:
+        raise RuntimeError("GLES did not complete the framebuffer")
+
+
 def draw(platform, device):
-    """Open a pbuffer on the chosen EGL platform and return its renderer and readback."""
+    """Draw on the chosen EGL platform and return its renderer and readback.
+
+    The context has no surface: Mesa's GBM platform offers window configs
+    alone, so a pbuffer is refused there on every GPU.
+    """
     ints = POINTER(c_int)
     egl = api("libEGL.so.1", [
         ("eglGetPlatformDisplay", c_void_p, c_uint, c_void_p, c_void_p),
         ("eglInitialize", c_uint, c_void_p, ints, ints),
         ("eglBindAPI", c_uint, c_uint),
         ("eglChooseConfig", c_uint, c_void_p, ints, POINTER(c_void_p), c_int, ints),
-        ("eglCreatePbufferSurface", c_void_p, c_void_p, c_void_p, ints),
         ("eglCreateContext", c_void_p, c_void_p, c_void_p, c_void_p, ints),
         ("eglMakeCurrent", c_uint, c_void_p, c_void_p, c_void_p, c_void_p),
         ("eglDestroyContext", c_uint, c_void_p, c_void_p),
-        ("eglDestroySurface", c_uint, c_void_p, c_void_p),
         ("eglTerminate", c_uint, c_void_p),
     ])
     gl = api("libGLESv2.so.2", [
@@ -78,26 +96,29 @@ def draw(platform, device):
         ("glClear", None, c_uint),
         ("glReadPixels", None, c_int, c_int, c_int, c_int, c_uint, c_uint, c_void_p),
         ("glGetError", c_uint),
+        ("glGenRenderbuffers", None, c_int, POINTER(c_uint)),
+        ("glBindRenderbuffer", None, c_uint, c_uint),
+        ("glRenderbufferStorage", None, c_uint, c_uint, c_int, c_int),
+        ("glGenFramebuffers", None, c_int, POINTER(c_uint)),
+        ("glBindFramebuffer", None, c_uint, c_uint),
+        ("glFramebufferRenderbuffer", None, c_uint, c_uint, c_uint, c_uint),
+        ("glCheckFramebufferStatus", c_uint, c_uint),
     ])
     display = egl.eglGetPlatformDisplay(platform, device, None)
     if not display or not egl.eglInitialize(display, None, None):
         raise RuntimeError("EGL did not initialize")
-    context = surface = None
+    context = None
     try:
-        attrs = (c_int * 13)(
-            EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
-            EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE,
-        )
+        attrs = (c_int * 5)(EGL_SURFACE_TYPE, 0, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_NONE)
         config, count = c_void_p(), c_int()
         if not (egl.eglBindAPI(EGL_OPENGL_ES_API) and
                 egl.eglChooseConfig(display, attrs, byref(config), 1, byref(count)) and count.value):
-            raise RuntimeError("EGL has no RGBA pbuffer config")
-        surface = egl.eglCreatePbufferSurface(
-            display, config, (c_int * 5)(EGL_WIDTH, WIDTH, EGL_HEIGHT, HEIGHT, EGL_NONE))
+            raise RuntimeError("EGL has no GLES 3 config")
         context = egl.eglCreateContext(
             display, config, None, (c_int * 3)(EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE))
-        if not surface or not context or not egl.eglMakeCurrent(display, surface, surface, context):
-            raise RuntimeError("EGL did not bind the pbuffer")
+        if not context or not egl.eglMakeCurrent(display, None, None, context):
+            raise RuntimeError("EGL did not bind a context without a surface")
+        target(gl)
         renderer = gl.glGetString(GL_RENDERER)
         if not renderer:
             raise RuntimeError("GLES did not name its renderer")
@@ -106,8 +127,6 @@ def draw(platform, device):
         egl.eglMakeCurrent(display, None, None, None)
         if context:
             egl.eglDestroyContext(display, context)
-        if surface:
-            egl.eglDestroySurface(display, surface)
         egl.eglTerminate(display)
 
 
