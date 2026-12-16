@@ -30,15 +30,19 @@ accounts=org.freedesktop.Accounts
 # account: print the object path of this account in AccountsService.
 account()
 {
-    busctl --system call $accounts /org/freedesktop/Accounts $accounts \
-        FindUserById x "$(id -u)" | sed -n 's/^o "\(.*\)"$/\1/p'
+    reply=$(busctl --system call $accounts /org/freedesktop/Accounts $accounts \
+        FindUserById x "$(id -u)") || return 1
+    object=$(printf '%s\n' "$reply" | sed -n 's/^o "\(\/[^"]*\)"$/\1/p')
+    [ -n "$object" ] || return 1
+    printf '%s\n' "$object"
 }
 
 # saved: print the locale saved for this account, or nothing.
 saved()
 {
-    busctl --system get-property $accounts "$(account)" $accounts.User \
-        Language | sed -n 's/^s "\(.*\)"$/\1/p'
+    object=$(account) || return 1
+    reply=$(busctl --system get-property $accounts "$object" $accounts.User Language) || return 1
+    printf '%s\n' "$reply" | sed -n 's/^s "\(.*\)"$/\1/p'
 }
 
 case ${1:-} in
@@ -59,7 +63,7 @@ case ${1:-} in
         ;;
 esac
 
-current=$(saved) || current=
+current=$(saved) || exit 1
 [ -n "$current" ] || current=${LANG:-en_US.UTF-8}
 rows=$(echo "$languages" | while read -r name order title; do
     if [ "$name" = "$current" ]; then echo TRUE; else echo FALSE; fi
@@ -78,7 +82,8 @@ choice=$(IFS='
     --width=360 --height=330 --hide-column=2 --print-column=2 \
     --column="" --column=Locale --column="$column" $rows) || exit 1
 [ -n "$choice" ] || exit 1
-busctl --system call $accounts "$(account)" $accounts.User SetLanguage s "$choice"
+object=$(account) || exit 1
+busctl --system call $accounts "$object" $accounts.User SetLanguage s "$choice" || exit 1
 zenity --info --width=360 --title="Language / Язык / Тил" \
     --text="Log out and log in again to see the new language.
 Выйдите из системы и войдите снова.
