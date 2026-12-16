@@ -438,9 +438,38 @@ static int fd_locks_by_node(const fd_entry_t *e)
 }
 
 /**
- * Drop the record locks of the calling thread's descriptor table on what `e`
- * is open on, when `e` is one of the table's descriptors, as POSIX has every
- * close do; the table owns them for every thread and process that shares it
+ * The flush of a close of the descriptor `e`, a file of a mount whose type
+ * has one, FUSE's FLUSH among them, as Linux's `filp_flush` has every close
+ * do before the record locks go (`vfs_flush`), with the closing table as
+ * the owner of the locks. Under the big lock, taken unless the caller holds
+ * it. 0, or the error close(2) returns, the descriptor closed all the same.
+ */
+static int fd_close_flush(const fd_entry_t *e)
+{
+    int held = bkl_held(), rc;
+
+    if (!held) {
+        bkl_enter();
+    }
+    rc = vfs_flush(e->ofd->vmnt, e->ofd->fhandle, current_proc->fds);
+    if (!held) {
+        bkl_exit();
+    }
+    return rc;
+}
+
+/** Whether a close of `e` has a flush to make (`fd_close_flush`). */
+static int fd_flushes(const fd_entry_t *e)
+{
+    return e->type == FD_TYPE_FILE && e->ofd && e->ofd->vmnt &&
+           vfs_mount_base(e->ofd->vmnt)->type->ops->flush != NULL;
+}
+
+/**
+ * Flush what `e` is open on (`fd_close_flush`) and drop the record locks of
+ * the calling thread's descriptor table on it, when `e` is one of the
+ * table's descriptors, as POSIX has every close do; the table owns them for
+ * every thread and process that shares it
  * (`lock.h`), so a close by any of them drops them all. The copy of an entry
  * a file mapping or a message in flight keeps drops neither record locks
  * nor queue notifications. With `installed` set, the caller has claimed
@@ -454,23 +483,26 @@ static int fd_locks_by_node(const fd_entry_t *e)
  * (`fd_locks_by_node`), which a KRFFS write moves under it. A caller that
  * runs beside a lock command of another sharer marks the descriptor
  * closing under the table's lock first, which the command reads after it
- * sets its lock (`fd_lock_still_open`).
+ * sets its lock (`fd_lock_still_open`). 0, or the flush's error.
  */
-static void fd_close_locks(const fd_entry_t *e, int installed)
+static int fd_close_locks(const fd_entry_t *e, int installed)
 {
     struct lock_key key;
-    int big, locks = lock_any();
+    int big, locks = lock_any(), flushes = fd_flushes(e), rc = 0;
 
-    if ((!locks && e->ops != &mq_ops) || !e->ofd || (e->flags & FD_FLAG_PATH) || !current_proc ||
-        (!installed && !fd_in_table(current_proc->fds, e)))
-        return;
+    if ((!locks && !flushes && e->ops != &mq_ops) || !e->ofd || (e->flags & FD_FLAG_PATH) ||
+        !current_proc || (!installed && !fd_in_table(current_proc->fds, e)))
+        return 0;
+    if (flushes) {
+        rc = fd_close_flush(e);
+    }
     if (e->ops == &mq_ops) {
         bkl_enter();
         mq_flush(e);
         bkl_exit();
     }
     if (!locks)
-        return;
+        return rc;
     big = fd_locks_by_node(e);
     if (big) {
         bkl_enter();
@@ -480,6 +512,7 @@ static void fd_close_locks(const fd_entry_t *e, int installed)
     if (big) {
         bkl_exit();
     }
+    return rc;
 }
 
 /**
@@ -547,7 +580,7 @@ void fd_release_backing(fd_entry_t *e)
     if (!e) {
         return;
     }
-    fd_close_locks(e, 0);
+    (void)fd_close_locks(e, 0);
     fd_release_objects(e);
 }
 
@@ -7782,22 +7815,23 @@ static void fd_teardown(fd_table_t *table, int fd, fd_entry_t *e)
  * (`fd_lock_still_open`). An epoll_wait holds only its set's descriptor,
  * since a registration polls through its own copy of the descriptor it was
  * made of (io/epoll.c), as Linux's epoll takes no reference to what it
- * watches. Runs without the big lock but where a step needs it. 0, or
- * -EBADF.
+ * watches. Runs without the big lock but where a step needs it. 0, -EBADF,
+ * or the error of the file's flush, with the descriptor closed all the
+ * same, as Linux's close returns `filp_flush`'s.
  */
 static int32_t close_fd(int fd)
 {
     fd_table_t *table = current_proc->fds;
     fd_entry_t *e;
-    int rc = fd_close_claim(table, fd, &e);
+    int rc = fd_close_claim(table, fd, &e), flushed = 0;
 
     if (rc >= 0) {
-        fd_close_locks(e, 1);
+        flushed = fd_close_locks(e, 1);
     }
     if (rc == 1) {
         fd_teardown(table, fd, e);
     }
-    return rc < 0 ? rc : 0;
+    return rc < 0 ? rc : flushed;
 }
 
 /**
@@ -7870,7 +7904,8 @@ long sys_close_range(isr_params_t *params)
     return 0;
 }
 
-/** close(2) takes fd. Returns 0 or -EBADF (`close_fd`). Closing 0, 1 or 2 is
+/** close(2) takes fd. Returns 0, -EBADF, or the error of the file's flush,
+ * the descriptor closed all the same (`close_fd`). Closing 0, 1 or 2 is
  * legal; a shell or daemon closes one and opens again onto the freed
  * (lowest) number to redirect it. */
 long sys_close(isr_params_t *params)
@@ -10099,7 +10134,7 @@ static int32_t dup_clear(int fd, const fd_entry_t *nw)
     int rc = fd_dup_swap(current_proc->fds, fd, nw, &e);
 
     if (rc == 0 && e) {
-        fd_close_locks(e, 1);
+        (void)fd_close_locks(e, 1);
     }
     if (rc == 0) {
         fd_gone_release();
