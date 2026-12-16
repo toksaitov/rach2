@@ -11071,6 +11071,7 @@ static void time_rows(void)
 }
 
 #include "ext2_async_rows.h"
+#include "ext2_dir_hint_rows.h"
 
 /* The options that run some rows alone, each with the rows it runs. */
 static const struct {
@@ -11087,6 +11088,8 @@ static const struct {
     {"--groups-only", group_rows},
     {"--writes-only", write_lock_rows},
     {"--names-only", names_rows},
+    {"--dir-hints-only", dir_hint_rows},
+    {"--dir-scale-only", dir_hint_scale_row},
     {"--times-only", time_rows},
     {"--cache-partial-only", cache_partial_row},
     {"--xattr-only", xattr_rows},
@@ -11278,6 +11281,7 @@ int main(int argc, char **argv)
     group_rows();
     write_lock_rows();
     names_rows();
+    dir_hint_rows();
     fence_rows();
     long_finish(pids);
 
