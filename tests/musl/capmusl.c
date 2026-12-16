@@ -82,10 +82,15 @@
 /* _LINUX_CAPABILITY_VERSION_3, whose data is two cap_data: bits 0-31, 32-63. */
 #define VERSION_3 0x20080522u
 #define HIGH_WORD 0x1FFu /* capabilities 32 to 40 */
-#define SECRET    "/tmp/capmusl.secret"
-#define FILE_DIR  "/tmp/capmusl.files" /* a tmpfs of the file rows' own */
-#define FILE_COPY FILE_DIR "/capmusl"
 #define FILE_CAPS "security.capability"
+
+/* The file only user 1000 may read, which mkstemp makes, and the directory of
+ * the file rows' own tmpfs, which mkdtemp makes, with this program's copy on
+ * the tmpfs: names that nothing else has, so that the program writes and
+ * removes no file it did not make. */
+static char secret[] = "/tmp/capmusl.secret.XXXXXX";
+static char file_dir[] = "/tmp/capmusl.files.XXXXXX";
+static char file_copy[sizeof(file_dir) + 8];
 
 /* The capabilities the inheritable and ambient rows name, as bits of the
  * sets' first word. */
@@ -409,7 +414,7 @@ static int dropped(void)
     if (binds_low_port() != 0) {
         return 5;
     }
-    fd = open(SECRET, O_RDONLY);
+    fd = open(secret, O_RDONLY);
     if (fd >= 0 || errno != EACCES) {
         return 6;
     }
@@ -696,15 +701,19 @@ static int version_ends_page(void)
     return ok;
 }
 
-/** Make the file only user 1000 may read. Returns 1, or 0 on failure. */
+/** Make the file only user 1000 may read, `secret`. Returns 1, or 0 on
+ * failure, when `secret` names no file. */
 static int make_secret(void)
 {
-    int fd = open(SECRET, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int fd = mkstemp(secret);
     int ok = fd >= 0 && write(fd, "secret\n", 7) == 7 &&
              fchown(fd, (uid_t)probe_id(1000), (gid_t)probe_id(1000)) == 0;
 
     if (fd >= 0) {
         close(fd);
+        if (!ok) {
+            unlink(secret);
+        }
     }
     return ok;
 }
@@ -784,7 +793,7 @@ static int ambient_user_image(const struct cap_data *d)
            status_set_is("CapAmb", "0000000000000001");
 }
 
-/** Whether `d` is of an ordinary user's image that has what FILE_COPY's
+/** Whether `d` is of an ordinary user's image that has what file_copy's
  * attribute gives alone, run as a secure one. */
 static int file_image(const struct cap_data *d)
 {
@@ -1110,7 +1119,7 @@ static int call_rows(void)
 }
 
 /**
- * Copy this program to FILE_COPY, on a tmpfs mounted at FILE_DIR, and give
+ * Copy this program to file_copy, on the tmpfs mounted at file_dir, and give
  * the copy CAP_SETPCAP and CAP_NET_RAW, permitted and effective, as setcap
  * writes them. Returns 1, or 0 on failure.
  */
@@ -1119,12 +1128,10 @@ static int make_file(void)
     static const unsigned caps[5] = {0x02000001u, SETPCAP | NET_RAW, 0, 0, 0};
     static char buf[4096];
     int in = open("/proc/self/exe", O_RDONLY);
-    int out, ok;
+    int out;
     ssize_t n = -1;
 
-    mkdir(FILE_DIR, 0755);
-    ok = in >= 0 && mount("tmpfs", FILE_DIR, "tmpfs", 0, "mode=755") == 0;
-    out = ok ? open(FILE_COPY, O_WRONLY | O_CREAT | O_TRUNC, 0755) : -1;
+    out = in >= 0 ? open(file_copy, O_WRONLY | O_CREAT | O_EXCL, 0755) : -1;
     while (out >= 0 && (n = read(in, buf, sizeof(buf))) > 0) {
         if (write(out, buf, (size_t)n) != n) {
             break;
@@ -1136,11 +1143,11 @@ static int make_file(void)
     if (out >= 0) {
         close(out);
     }
-    return out >= 0 && n == 0 && chmod(FILE_COPY, 0755) == 0 &&
-           setxattr(FILE_COPY, FILE_CAPS, caps, sizeof(caps), 0) == 0;
+    return out >= 0 && n == 0 && chmod(file_copy, 0755) == 0 &&
+           setxattr(file_copy, FILE_CAPS, caps, sizeof(caps), 0) == 0;
 }
 
-/** Whether FILE_COPY, run by user 1000, under no_new_privs when `nnp` says
+/** Whether file_copy, run by user 1000, under no_new_privs when `nnp` says
  * so, finds its sets as `mode` says (`judge_image`). */
 static int file_finds(int nnp, const char *mode)
 {
@@ -1152,44 +1159,55 @@ static int file_finds(int nnp, const char *mode)
             (nnp && prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)) {
             _exit(2);
         }
-        execl(FILE_COPY, "capmusl", mode, "0", (char *)NULL);
+        execl(file_copy, "capmusl", mode, "0", (char *)NULL);
         _exit(3);
     }
     return pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
            WEXITSTATUS(status) == 0;
 }
 
-/** Add a byte to FILE_COPY as root; whether the write left no attribute. */
+/** Add a byte to file_copy as root; whether the write left no attribute. */
 static int file_written(void)
 {
-    int fd = open(FILE_COPY, O_WRONLY | O_APPEND);
+    int fd = open(file_copy, O_WRONLY | O_APPEND);
     int ok = fd >= 0 && write(fd, "", 1) == 1;
 
     if (fd >= 0) {
         close(fd);
     }
-    return ok && getxattr(FILE_COPY, FILE_CAPS, NULL, 0) == -1 && errno == ENODATA;
+    return ok && getxattr(file_copy, FILE_CAPS, NULL, 0) == -1 && errno == ENODATA;
 }
 
 /**
- * Run the rows of a file with capabilities and remove what they made.
- * Returns the check that failed, or 0.
+ * Run the rows of a file with capabilities, on a tmpfs of their own in a
+ * private mount namespace, which the program keeps from then on, and remove
+ * the directory they made. Returns the check that failed, or 0.
  */
 static int file_rows(void)
 {
-    int failed = 0;
+    int failed = 0, made, mounted = 0;
 
-    if (!make_file() || !file_finds(0, "file") || !file_finds(1, "none")) {
+    made = unshare(CLONE_NEWNS) == 0 && mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) == 0 &&
+           mkdtemp(file_dir) != NULL;
+    if (made) {
+        snprintf(file_copy, sizeof(file_copy), "%s/capmusl", file_dir);
+        mounted = mount("tmpfs", file_dir, "tmpfs", 0, "mode=755") == 0;
+    }
+    if (!mounted || !make_file() || !file_finds(0, "file") || !file_finds(1, "none")) {
         failed = EXEC_FILE;
-    } else if (mount(NULL, FILE_DIR, NULL, MS_REMOUNT | MS_NOSUID, NULL) != 0 ||
+    } else if (mount(NULL, file_dir, NULL, MS_REMOUNT | MS_NOSUID, NULL) != 0 ||
                !file_finds(0, "none")) {
         failed = EXEC_FILE_NOSUID;
-    } else if (mount(NULL, FILE_DIR, NULL, MS_REMOUNT, NULL) != 0 || !file_finds(0, "file") ||
+    } else if (mount(NULL, file_dir, NULL, MS_REMOUNT, NULL) != 0 || !file_finds(0, "file") ||
                !file_written() || !file_finds(0, "none")) {
         failed = FILE_WRITTEN;
     }
-    umount(FILE_DIR);
-    rmdir(FILE_DIR);
+    if (mounted) {
+        umount2(file_dir, MNT_DETACH);
+    }
+    if (made) {
+        rmdir(file_dir);
+    }
     return failed;
 }
 
@@ -1257,7 +1275,7 @@ int main(int argc, char **argv)
         return fail(MAKE_SECRET);
     }
     row = in_dropped_child();
-    unlink(SECRET);
+    unlink(secret);
     if (row != 0) {
         return fail(DROPPED_CHILD + row - 1);
     }
