@@ -9,25 +9,27 @@ root is done, so that what runs is the build's fetch, the step `system` and
 the close. The small metal root stands in for the GNU root. The system
 installed is made up: a BusyBox shell as process 1, a Dropbear for SSH,
 programs named nix-store, nix-env, systemctl and journalctl that do the
-little the step asks of them, and the tree's own rach2-generation and
-bootctl. Standing in for the world outside are `ssh`, which takes the host
-`testing` to a shell here that sees the made-up store as /nix/store; `gh`;
-and in the repository testing.sh, board.sh, sweep.sh and native-deploy.
+little the step asks of them, with a database that is a file of digests, and
+the tree's own rach2-generation and bootctl. Standing in for the world outside
+are `ssh`, which takes the host `testing` to a shell here that sees the made-up
+store as /nix/store; `gh`; and in the repository testing.sh, board.sh, sweep.sh
+and native-deploy.
 
 With --real the cases run the same step with what a release gives a machine:
-the GNU root of `make machine`, on an AHCI disk, the NixOS systems of
-release_check.nix, which Nix builds as `make nix-root` does, the native
-cases that tools/flow/machines names, and their deployment. testing.sh then
-runs the release's own build command in this tree, the copy of the system
-comes from this host's /nix/store, and only GitHub and the steps up to the
-GNU root's commit are made up. A system is built once for all cases.
+the GNU root of `make machine`, on an AHCI disk, the NixOS system of the
+modules that tools/flow/machines names, as it is or with one of those in
+release/ beside this file, the commands, the units and the native cases that
+it names, and their deployment. testing.sh then runs the release's own build
+command in this tree, the copy of the system comes from this host's
+/nix/store, and only GitHub and the steps up to the GNU root's commit are made
+up. A system is built once for all cases.
 
 Usage: python3 -I nix/boot/release_check.py [--real] [--keep] [--patient] [CASE ...]
 
 The cases are the functions below named case_*, all by default; `--list`
 names them. Output, exit status and needs are check.py's, with git, perl,
 ssh, and a kernel that gives an ordinary user a mount namespace; --real also
-needs Nix, the whole GNU build and 40 GiB of disk. A case takes two local
+needs Nix, the whole GNU build and 120 GiB of disk. A case takes two local
 ports that the system picks, one of TCP and one of UDP. `--patient` leaves the
 end of a machine that does not answer to whoever runs the script; the release
 itself still gives a boot and its checks ten minutes each.
@@ -61,15 +63,15 @@ MILESTONE = 99
 IMAGE = check.SPEC + ":" + check.IMAGE
 
 # The size of the data partition of a --real machine.
-REAL_DATA_MIB = 24576
+REAL_DATA_MIB = 65536
 
 TOOLS = "/nix/store/zyxwvsrqpnmlkjihgfdcba9876543210-tools"
 
 # What a made-up system does: `good` passes everything; `dead` has an init
 # that cannot start; `sick` fails its checks; `gone` fails them and restarts the
 # machine, its journal left on the root image; `case` fails its native case;
-# `once` does not come up after its first boot.
-KINDS = ("good", "dead", "sick", "case", "once", "good2", "gone")
+# `once` does not come up after its first boot; `bare` lacks a service.
+KINDS = ("good", "dead", "sick", "case", "once", "good2", "gone", "bare")
 
 
 def system(kind):
@@ -82,15 +84,17 @@ INIT = """#!@TOOLS@/bin/sh
 export PATH=@TOOLS@/bin
 ln -sfn @TOOLS@/bin /bin
 mkdir -p /root/.ssh /etc/dropbear /run
+ln -sfn @SELF@ /run/current-system
 chmod 700 /root /root/.ssh
 echo 'root:x:0:0::/root:/bin/sh' > /etc/passwd
 echo 'root:x:0:' > /etc/group
 echo /bin/sh > /etc/shells
 cp @TOOLS@/key.pub /root/.ssh/authorized_keys
 chmod 600 /root/.ssh/authorized_keys
-echo x >> /var/boots
-echo "system @KIND@ up, boot $(wc -l < /var/boots)"
-if [ @KIND@ = once ] && [ "$(wc -l < /var/boots)" -gt 1 ]; then reboot -f; fi
+echo x >> /var/boots.@KIND@
+echo "system @KIND@ up, boot $(wc -l < /var/boots.@KIND@)"
+if [ @KIND@ = once ] && [ "$(wc -l < /var/boots.@KIND@)" -gt 1 ]; then reboot -f; fi
+[ @KIND@ != bare ] || echo inactive > /run/made-up.service
 trap 'sync; reboot -f' TERM
 dropbearmulti dropbear -R -s
 if [ @KIND@ = gone ]; then
@@ -115,24 +119,63 @@ PROGRAMS = {
     "bootctl": 'echo "bootctl: this is systemd\'s" >&2; exit 1',
     "rach2-generation": "RACH2_BOOTCTL=rach2-bootctl; export RACH2_BOOTCTL\n"
                         "exec sh @TOOLS@/rach2-generation.sh \"$@\"",
-    "systemctl": "[ -f /run/health-failed ] && echo failed || { echo active; exit 1; }",
+    "systemctl": """case $1 in
+    is-active)
+        for u; do :; done
+        is=active
+        [ ! -f "/run/$u" ] || is=$(cat "/run/$u")
+        [ "$2" = --quiet ] || echo "$is"
+        [ "$is" = active ] || exit 3 ;;
+    *) [ -f /run/health-failed ] && echo failed || { echo active; exit 1; } ;;
+esac""",
     "journalctl": "[ \"$1\" != -D ] || exec cat \"$2/made-up\"\n"
                   "echo 'the journal of a made-up system'; cat /run/health-failed 2> /dev/null",
+    "made-up-program": "echo made up",
     # The native case: it needs the new system's boot line, and `case` fails.
     "made-up-case": "grep -q rach2.rootimage= /proc/cmdline && "
                     "! grep -q system-case$ /etc/rach2/generation",
-    # A database of lines `PATH DIGEST`, the digest of the files' contents.
+    # A database of lines `PATH DIGEST`, the digest of the files' contents,
+    # from a registration as Nix writes it. While /nix/fault is there, the
+    # database does not answer and no path can be read.
     "nix-store": """db=/nix/var/nix/db/registered
+fault() { [ ! -e /nix/fault ] || { echo 'error: made-up: the database is malformed' >&2; exit 1; }; }
+dump() { cd "$1" && find . -type f | sort | xargs cat; }
 case $1 in
-    --load-db) mkdir -p /nix/var/nix/db; cat >> $db ;;
+    --load-db)
+        mkdir -p /nix/var/nix/db
+        awk 'skip > 0 { skip--; next }
+            { n++ }
+            n == 1 { path = $0 }
+            n == 2 { print path, $0 }
+            n == 5 { skip = $1; n = 0 }' >> $db ;;
     --verify-path)
+        fault
         shift
         for p in "$@"; do
-            d=$(cd "$p" && find . -type f | sort | xargs cat | sha256sum | cut -d ' ' -f 1)
+            d=$(dump "$p" | sha256sum | cut -d ' ' -f 1)
             grep -qx "$p $d" $db || { echo "path '$p' was modified" >&2; exit 1; }
         done ;;
+    --dump) fault; dump "$2" ;;
+    --gc)
+        n=0
+        for p in /nix/store/*-nixos-system-*; do
+            for l in /nix/var/nix/gcroots/rach2/* /nix/var/nix/profiles/system-*-link; do
+                [ "$(readlink "$l")" != "$p" ] || continue 2
+            done
+            p=${p##*/}
+            rm -rf "/nix/store/${p:?}" && n=$((n + 1))
+        done
+        echo "$n store paths deleted, 0.0 MiB freed" ;;
 esac""",
-    "nix-env": '[ "$1 $3" = "-p --set" ] && mkdir -p "${2%/*}" && ln -sfn "$4" "$2"',
+    "nix-env": """[ "$1 $3" = "-p --set" ] || exit 1
+mkdir -p "${2%/*}"
+n=1
+while [ -L "$2-$n-link" ]; do
+    [ "$(readlink "$2-$n-link")" != "$4" ] || break
+    n=$((n + 1))
+done
+ln -sfn "$4" "$2-$n-link" && ln -sfn "${2##*/}-$n-link" "$2"
+""",
 }
 
 # The outside world, as programs found first on the release's PATH.
@@ -206,7 +249,12 @@ ssh -i krffs/rach2_demo_ed25519 -o BatchMode=yes -o StrictHostKeyChecking=no \\
 [ ! -e @WORK@/first ] || { echo "first: made to fail"; exit 1; }
 """,
 }
-SELECT = "lenovo system nixos\nlenovo system-cases made-up\nlenovo system-target /data/native"
+SELECT = """lenovo system nixos
+lenovo system-modules Makefile
+lenovo system-programs made-up-program
+lenovo system-units made-up.service
+lenovo system-cases made-up
+lenovo system-target /data/native"""
 
 
 # What stands in the repository of a --real run in the place of STUBS' files.
@@ -245,9 +293,9 @@ lenovo netconsole 0
 """,
 }
 
-# The release's build command, with the modules of one kind of system given
-# to each make, its products linked into TOP/built/KIND, where the next build
-# of that kind finds them.
+# The release's build command, which names its modules itself; the module of
+# one kind of system is added to them. Its products are copied to
+# TOP/built/KIND, where the next build of that kind finds them.
 BUILD_SH = """#!/bin/sh
 set -e
 kind=$(cat @TOP@/kind)
@@ -256,8 +304,16 @@ if [ ! -f "$kept/whole" ]; then
     cd @REPO@
     out=build/x86_64
     rm -f $out/images/nixos* $out/images/release.sha256 $out/images/os-real-gnu.ext2.gz
+    module=$PWD/nix/boot/release/$kind.nix
     make() {
-        command make "$@" NIX_MODULES="[ @REPO@/nix/systemd/console.nix (import @REPO@/nix/boot/release_check.nix).$kind ]"
+        for a; do
+            shift
+            case $a in
+                NIX_MODULES=*) [ ! -f "$module" ] || a="${a% ]} $module ]" ;;
+            esac
+            set -- "$@" "$a"
+        done
+        command make "$@"
     }
     begun=$(date +%s)
     eval "$1"
@@ -393,8 +449,13 @@ class Release:
         self.make_store()
         self.make_repo(select)
         self.m = self.machine()
-        self.m.start()
-        self.wait_for("the GNU root", lambda: self.ask("echo up") == "up")
+        try:
+            self.m.start()
+            self.wait_for("the GNU root", lambda: self.ask("echo up") == "up")
+        except BaseException:
+            # The caller has no release yet through which it could.
+            self.m.cut()
+            raise
 
     def fill(self, text):
         """Put this run's names into a template."""
@@ -434,7 +495,7 @@ class Release:
                 os.symlink("busybox", tools + "/bin/" + name)
         for kind in KINDS:
             top = base + os.path.basename(system(kind))
-            text = self.fill(INIT).replace("@KIND@", kind)
+            text = self.fill(INIT).replace("@KIND@", kind).replace("@SELF@", system(kind))
             if kind == "dead":
                 text = "#!/nix/store/gone\n"
             write(top + "/init", text, 0o755)
@@ -504,21 +565,23 @@ class Release:
         top = system(kind)
         write(out + "images/nixos.system", top + "\n")
         closure = registered = ""
-        for path in (TOOLS, top):
+        for path, needs in ((TOOLS, []), (top, [TOOLS])):
             at = self.work + "/store/" + os.path.basename(path)
-            closure += "%s\t%s\n" % (run("du", "-sk", at).split()[0], path)
+            closure += "%s %d %s\n" % (run("du", "-sk", at).split()[0],
+                                      len(run("find", at).split()), path)
             said = run("sh", "-c", "cd \"$1\" && find . -type f | LC_ALL=C sort | xargs cat | sha256sum",
                        "sh", at)
-            registered += "%s %s\n" % (path, said.split()[0])
+            registered += "\n".join([path, said.split()[0], "0", "", str(len(needs)), *needs]) + "\n"
         write(out + "images/nixos.closure", closure)
         write(out + "images/nixos.registration", registered)
         run("sh", os.path.join(REPO, "nix/boot/mkroot.sh"), check.NIX_INIT, top,
             out + "images/nixos-root.ext2", "48M")
+        write(out + "images/nixos.image", "%d\n" % (48 * 1024))
         run("gzip", out + "images/nixos-root.ext2")
         names = ["rach2/kernel", "rach2-recovery/kernel", "utils/sbin/bootctl",
                  "images/rach2-recovery-with-key.krffs", "images/os-real-gnu.ext2",
                  "tests/native/prepared.tar.gz", "images/nixos.system", "images/nixos.closure",
-                 "images/nixos.registration", "images/nixos-root.ext2.gz"]
+                 "images/nixos.registration", "images/nixos.image", "images/nixos-root.ext2.gz"]
         write(out + "images/release.sha256",
               "".join("%s  %s\n" % (digest(out + n), n) for n in names))
 
@@ -568,23 +631,23 @@ class Release:
         with open(path, encoding="utf-8") as f:
             return f.read()
 
-    def ask(self, command):
+    def ask(self, command, seconds=60):
         """Run a command on the machine; None when it does not answer, or has
         not ended in a minute, as a connection that a restart cut never does."""
         try:
-            done = self.ssh_run(command)
+            done = self.ssh_run(command, seconds)
         except subprocess.TimeoutExpired:
             return None
         return None if done.returncode == 255 else done.stdout.decode(errors="replace").strip()
 
-    def ssh_run(self, command):
-        """Run a command on the machine by ssh, for a minute at most."""
+    def ssh_run(self, command, seconds):
+        """Run a command on the machine by ssh, for `seconds` at most."""
         return subprocess.run(
             [self.work + "/bin/ssh", "-i", self.repo + "/krffs/rach2_demo_ed25519", "-o",
              "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "LogLevel=ERROR", "-o",
              "UserKnownHostsFile=/dev/null", "-o", "StrictHostKeyChecking=no", "root@127.0.0.1",
              command], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, check=False, timeout=60)
+            stderr=subprocess.DEVNULL, check=False, timeout=seconds)
 
     def wait_for(self, what, test):
         """Wait for `test`, three minutes unless the run is patient."""
@@ -649,6 +712,34 @@ class Release:
             if want not in said:
                 raise Failed("no '%s' in: %s" % (want, said))
 
+    def selection(self):
+        """All that a release may change of what the machine has selected, read
+        on the GNU root: the image's records, its health and its release, the
+        pins, the system profile and the files beside the image."""
+        said = self.ask(
+            "mkdir -p /mnt/i && loopctl attach -r 3 /data/nixos/root.ext2 && "
+            "mount -t ext2 -o ro /dev/loop3 /mnt/i && "
+            "for f in /mnt/i/etc/rach2/generation* /mnt/i/etc/rach2/health /mnt/i/etc/rach2/release; "
+            "do echo \"$f:\"; cat $f; done; umount /mnt/i; loopctl detach 3; "
+            "for l in /data/nix/var/nix/gcroots/rach2/* /data/nix/var/nix/profiles/system*; "
+            "do echo \"$l $(readlink $l)\"; done; ls -A /data/nixos | grep -vx stage")
+        if not said or "/etc/rach2/generation:" not in said:
+            raise Failed("the selection does not read: " + str(said))
+        return said
+
+    def same(self, before):
+        """Fail unless the selection is `before`."""
+        now = self.selection()
+        if now != before:
+            raise Failed("the selection was:\n%s\nand is now:\n%s" % (before, now))
+
+    def edit(self):
+        """Change the machine's configuration as its administrator does."""
+
+    def rebuilds(self, kind):
+        """Fail unless the machine's configuration still has `edit`'s change
+        and gives the system `kind`, from that system's own sources."""
+
     def gnu_again(self):
         """Do what rach2-install --update does for the next release: give the
         candidate the GNU root back, boot it and commit it."""
@@ -695,12 +786,22 @@ class RealRelease(Release):
 
     def damage(self):
         # A unit's file, which no step but the check of the paths reads.
+        modules = " ".join(REPO + "/" + m for line in re.findall(
+            r"(?m)^lenovo system-modules (.+)$", real_select()) for m in line.split())
         top = run("nix-build", "--no-out-link", REPO + "/nix/system", "-A", "toplevel", "--arg",
-                  "modules", "[ %s/nix/systemd/console.nix (import %s/nix/boot/release_check.nix).good ]"
-                  % (REPO, REPO)).split()[-1]
+                  "modules", "[ %s ]" % modules).split()[-1]
         at = "/data" + re.search(r"/nix/store/\S+-unit-\S+", run("nix-store", "-qR", top)).group()
-        self.ask("mkdir -p %s && echo damaged > %s/damaged; sync" % (at, at))
+        self.ask("mkdir -p %s && echo damaged > %s/init; sync" % (at, at))
         return at
+
+    def edit(self):
+        self.ask("echo '# by the administrator' >> /etc/nixos/configuration.nix; sync")
+
+    def rebuilds(self, kind):
+        said = self.ask("tail -n 1 /etc/nixos/configuration.nix; "
+                        "nix eval --raw -f /etc/nixos/system.nix toplevel.outPath 2>&1", 1200)
+        if said != "# by the administrator\n" + self.path(kind):
+            raise Failed("the machine's configuration gives " + str(said))
 
 
 def real_select():
@@ -747,15 +848,73 @@ def case_copycut(r):
 
 def case_damaged(r):
     """A path the machine holds already is not the build's: it is refused and
-    removed, and -r copies it again and passes."""
+    stays, since another system may need it, and -r puts a copy in its place
+    and passes."""
     r.build("good")
     r.proved()
     at = r.damage()
     r.fails("do not hash as the build's")
-    if r.ask("ls -d %s || echo gone" % at) != "gone":
-        raise Failed("the damaged path is still there")
+    if r.ask("cat %s/init" % at) != "damaged":
+        raise Failed("the damaged path did not stay")
     r.passes("-r")
     r.on_new("good")
+    if r.ask("cat %s/init" % at) in (None, "damaged"):
+        raise Failed("the damaged path was not replaced")
+
+
+def case_unverified(r):
+    """Nix cannot verify the paths, as with a database that does not answer:
+    none is taken for damaged and none is removed, and -r passes once it
+    can."""
+    r.build("good")
+    r.proved()
+    r.ask("mkdir -p /data/nix && touch /data/nix/fault; sync")
+    r.fails("could not be verified")
+    if len((r.ask("ls /data/nix/store") or "").split()) != 2:
+        raise Failed("the store lost a path")
+    r.ask("rm /data/nix/fault; sync")
+    r.passes("-r")
+    r.on_new("good")
+
+
+def case_unmounted(r):
+    """The data partition is not mounted: the release stops before it writes
+    anything in the directory under it."""
+    r.build("good")
+    r.proved()
+    r.ask("umount /data")
+    status, last = r.release()
+    if status != 1 or "/data is no partition of a disk: not mounted" not in last:
+        raise Failed("the release ended %d: %s" % (status, last))
+    if r.ask("ls -A /data; echo end") != "end":
+        raise Failed("the release wrote under /data")
+    r.reboot()
+    r.on_gnu()
+    r.passes("-r")
+    r.on_new("good")
+
+
+def case_room(r):
+    """The data partition cannot take the whole install, its root image among
+    it: nothing is copied, and -r passes once it can."""
+    r.build("good")
+    r.proved()
+    r.ask("dd if=/dev/zero of=/data/home/fill bs=1M "
+          "count=$(($(df -Pk /data | awk 'NR == 2 { print $4 }') / 1024 - 60)); sync")
+    r.fails("the data partition can take")
+    if r.ask("ls /data/nix/store; echo end") != "end":
+        raise Failed("the release copied into a partition without room")
+    r.ask("rm /data/home/fill; sync")
+    r.passes("-r")
+    r.on_new("good")
+
+
+def case_lacks(r):
+    """Point 3, the trial is up and healthy: a service that the release selects
+    is not there."""
+    r.build("bare")
+    r.proved()
+    r.fails("lacks what the release selects: made-up.service is inactive")
 
 
 def case_trial(r):
@@ -816,24 +975,48 @@ def case_stopped(r):
 
 
 def case_next(r):
-    """A later release gives the image a new generation, and one that fails
-    gives the image its records back."""
+    """A later release gives the image a new generation. One that fails, before
+    its commit or at the reboot after it, leaves all that was selected as it
+    was, and one that passes collects the failed ones and an old generation."""
     r.build("good")
     r.proved()
     r.passes()
     r.ask("echo kept > /var/mine")
+    r.edit()
     r.gnu_again()
+    before = r.selection()
     r.build("case")
     r.proved()
     r.fails("failed: " + r.native)
-    said = r.ask("mkdir -p /mnt/i && loopctl attach -r 3 /data/nixos/root.ext2 && "
-                 "mount -t ext2 -o ro /dev/loop3 /mnt/i && "
-                 "head /mnt/i/etc/rach2/generation*; umount /mnt/i; loopctl detach 3")
-    if said != r.path("good"):
-        raise Failed("the image's records are not the ones before: " + str(said))
+    r.same(before)
+    r.build("once")
+    r.fails("the reboot after the commit: the machine came up on the GNU root", "-r")
+    r.same(before)
+    r.ask("ln -s %s /data/nix/var/nix/profiles/system-9-link; sync" % r.path("case"))
     r.build("good2")
     r.passes("-r")
     r.on_new("good2", "good")
+    if r.ask("cat /var/mine") != "kept":
+        raise Failed("the image was replaced")
+    left = r.ask("ls -d /nix/store/*-nixos-system-*; "
+                 "for l in /nix/var/nix/profiles/system-*-link; do readlink $l; done")
+    if sorted((left or "").split()) != sorted([r.path("good"), r.path("good2")] * 2):
+        raise Failed("the collection left " + str(left))
+    r.rebuilds("good2")
+
+
+def case_kept(r):
+    """The release ends right after the commit, and somebody works on the new
+    system: the release started again keeps that image and its files."""
+    r.build("good")
+    r.proved()
+    status, last = r.release(stop="the new system is committed")
+    if status == 0 or r.master() == r.sha:
+        raise Failed("the release was not stopped: " + last)
+    if r.ask("echo kept > /var/mine; sync; cat /proc/cmdline | grep -c rach2.rootimage=") != "1":
+        raise Failed("the machine does not run the new system")
+    r.passes()
+    r.on_new("good")
     if r.ask("cat /var/mine") != "kept":
         raise Failed("the image was replaced")
 
@@ -845,7 +1028,7 @@ def case_first(r):
     r.proved()
     write(r.work + "/first", "")
     r.fails("the command of lenovo system-first failed: first: made to fail")
-    if r.ask("ls -d /data/nix || echo none") != "none":
+    if r.ask("ls -d /data/nix/store || echo none") != "none":
         raise Failed("the system was copied before the command passed")
     os.remove(r.work + "/first")
     r.passes("-r")
@@ -897,6 +1080,10 @@ def main(args):
     real = "--real" in args
     patient = "--patient" in args
     names = [a for a in args if a not in ("--keep", "--real", "--patient")]
+    if real:
+        # These need a fault, a size or a lack that only the made-up system has.
+        for name in ("unverified", "room", "lacks"):
+            del cases[name]
     if names == ["--list"]:
         for name, f in cases.items():
             print("%-10s %s" % (name, " ".join(f.__doc__.split())))
