@@ -5,7 +5,7 @@ snapshot https://snapshot.ubuntu.com/ubuntu/20260825T013635Z
 package grub-pc-bin 2.12-1ubuntu7.3 deb-sha256 698d80bc51c0c593fbc829758365a0e4bce96819e2c8c754ae77dfe39b0388df
 package grub-efi-amd64-bin 2.12-1ubuntu7.3 deb-sha256 92ae3a846e799aea52e980e9761ac638ab79fc800e789928e9a6d713067e108e
 package grub-common 2.12-1ubuntu7.3 deb-sha256 464e7c3a9f261b2120a6755fbf753384669c666a5cc7cd571cf836d6da88373f
-installed ca-certificates 20260816ubuntu0.24.04.1
+installed ca-certificates 20261130ubuntu0.24.04.1
 installed distro-info-data 0.72-0ubuntu0.24.04.1
 installed dmsetup 2:1.02.185-3ubuntu3.2
 installed efibootmgr 18-1build2
@@ -31,11 +31,11 @@ installed libpython3.12-minimal 3.12.3-1ubuntu0.15
 installed libpython3.12-stdlib 3.12.3-1ubuntu0.15
 installed libreadline8t64 8.2-4build1
 installed libsqlite3-0 3.45.1-1ubuntu2.7
-installed libssl3t64 3.0.13-0ubuntu3.16
+installed libssl3t64 3.0.13-0ubuntu3.18
 installed lsb-release 12.0-2
 installed media-types 10.1.0
 installed netbase 6.4
-installed openssl 3.0.13-0ubuntu3.16
+installed openssl 3.0.13-0ubuntu3.18
 installed os-prober 1.81ubuntu4
 installed python-apt-common 2.7.7ubuntu5.2
 installed python3 3.12.3-0ubuntu2.1
