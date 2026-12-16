@@ -13,6 +13,7 @@ in
     ../desktop/logins.nix
     ../devices
     ../locales
+    ../tailscale
   ];
 
   system.stateVersion = "27.05";

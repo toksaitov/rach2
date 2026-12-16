@@ -259,10 +259,10 @@ dir 0755 /etc/ifplugd
 file 0755 /etc/ifplugd/ifplugd.action krffs/ifplugd.action
 file 0755 /sbin/ndwatch build/utils/ndwatch
 # Tailscale's daemon and its command, the vendor's own static build
-# (vendor/tailscale/Readme.md), with its notices. Nothing starts the daemon
-# here: tailscaled(8) has the command.
+# (vendor/tailscale/Readme.md), with its notices and the installed service.
 file 0755 /bin/tailscale build/vendor/tailscale/tailscale
 file 0755 /sbin/tailscaled build/vendor/tailscale/tailscaled
+file 0755 /usr/libexec/rach2-tailscaled nix/tailscale/gnu-service.sh
 dir 0755 /usr/share/tailscale
 file 0644 /usr/share/tailscale/LICENSE build/vendor/tailscale/LICENSE
 file 0644 /usr/share/tailscale/PATENTS build/vendor/tailscale/PATENTS
