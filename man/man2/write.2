@@ -176,13 +176,14 @@ does, except for an element of
 .Fn writev
 after one that wrote.
 .Pp
-A datagram socket must have a connected peer.
+A UDP socket must have a connected peer.
 Each write sends one datagram, with at most 65507 payload bytes over IPv4
 or 65527 over IPv6.
 A broadcast destination requires
 .Dv SO_BROADCAST .
-Other socket types return
-.Er EOPNOTSUPP .
+A write to a raw, packet or netlink socket sends one message, as
+.Xr send 2
+with no destination does.
 .Ss Devices
 Devices with a write operation use that operation.
 Whole-disk and partition nodes return
@@ -283,8 +284,8 @@ write lock across the vector, as Linux holds its position lock, so that a
 seek through a descriptor that shares the description comes before the
 call or after it, never between two buffers, and the end of the whole
 vector at the offset is checked under that hold.
+A socket that is no stream sends the vector as one datagram.
 Other vectors but a pipe's are a sequence of separate writes.
-On a datagram socket, each nonempty entry sends a separate datagram.
 Musl's buffered output uses
 .Fn writev .
 .Ss Positioned writes
@@ -556,7 +557,9 @@ A component of a loop-control attachment path is not a directory.
 .It Er ENXIO
 A raw disk window is not present.
 .It Er EOPNOTSUPP
-The socket type does not support this write path.
+The socket is a raw one of
+.Dv IPPROTO_RAW ,
+which takes only ioctls.
 .It Er EPERM
 A whole-disk or partition node was written on the ordinary kernel,
 a raw write was attempted without effective user ID 0,

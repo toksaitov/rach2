@@ -98,6 +98,7 @@ struct socket *socket_alloc(int type)
     sock->hops6 = -1;
     sock->mhops6 = 1;
     sock->mloop6 = 1;
+    sock->csum6 = -1;
     sock->rcvbuf = SOCK_RCVBUF_DEFAULT;
     sock->sndbuf = type == SOCK_STREAM ? SOCK_SNDBUF_STREAM : SOCK_SNDBUF_DEFAULT;
     sock->pmtudisc = IP_PMTUDISC_WANT;

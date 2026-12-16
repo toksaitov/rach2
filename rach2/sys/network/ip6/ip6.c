@@ -350,6 +350,45 @@ done:
 }
 
 /**
+ * Give the message at byte `off` of the datagram of `len` bytes at `dg`, of
+ * next header `nh`, to the raw sockets and then to its protocol, as `ip6_walk`
+ * says. One no protocol takes counts as delivered when a raw socket has that
+ * protocol; otherwise the sender hears that the next header, whose field is
+ * at byte `nhoff`, is unknown.
+ */
+static void ip6_deliver(struct netdev *nd, const uint8_t *dg, uint32_t len, uint32_t off,
+                        uint8_t nh, uint32_t nhoff)
+{
+    const uint8_t *dst = dg + 24, *msg = dg + off;
+    uint16_t mlen = (uint16_t)(len - off);
+    int ifindex;
+
+    if (nd) {
+        ifindex = nd->index;
+    } else if (netdev_owner6(dst)) {
+        ifindex = netdev_owner6(dst)->index;
+    } else {
+        ifindex = netdev_loopback() ? netdev_loopback()->index : 0;
+    }
+    if (!raw6_rx(ifindex, dg, nh, msg, mlen) && nh != IP6_NH_TCP && nh != IP6_NH_UDP &&
+        nh != IP6_NH_ICMP6) {
+        net_mib6.ip6_in_unknown_protos++;
+        ip6_param_problem(nd, dg, len, ICMP6_PARAM_NEXTHEADER, nhoff);
+        return;
+    }
+    net_mib6.ip6_in_delivers++;
+    if (nh == IP6_NH_TCP) {
+        tcp6_rx(ifindex, dg + 8, dst, msg, mlen);
+    } else if (nh == IP6_NH_UDP) {
+        if (udp6_rx(ifindex, dg, msg, mlen) < 0) {
+            icmp6_error(nd, dg, (uint16_t)(len > 1280 ? 1280 : len), ICMP6_DST_UNREACH, 4, 0);
+        }
+    } else if (nh == IP6_NH_ICMP6) {
+        icmp6_rx(nd, dg + 8, dst, dg[7], msg, mlen);
+    }
+}
+
+/**
  * The headers come one after another, each naming the next, until an
  * upper layer's or the end of the chain. Every extension header is a
  * multiple of 8 bytes and at least 8 long, so the walk moves forward at
@@ -360,9 +399,7 @@ done:
 void ip6_walk(struct netdev *nd, const uint8_t *dg, uint32_t len, uint32_t off, uint8_t nh,
               uint32_t nhoff, int reassembled)
 {
-    const uint8_t *dst = dg + 24;
     uint32_t hlen;
-    int ifindex;
 
     for (;;) {
         switch (nh) {
@@ -415,32 +452,8 @@ void ip6_walk(struct netdev *nd, const uint8_t *dg, uint32_t len, uint32_t off, 
         case IP6_NH_NONE:
             net_mib6.ip6_in_delivers++;
             return;
-        case IP6_NH_ICMP6:
-        case IP6_NH_TCP:
-        case IP6_NH_UDP:
-            if (nd) {
-                ifindex = nd->index;
-            } else if (netdev_owner6(dst)) {
-                ifindex = netdev_owner6(dst)->index;
-            } else {
-                ifindex = netdev_loopback() ? netdev_loopback()->index : 0;
-            }
-            net_mib6.ip6_in_delivers++;
-            raw6_rx(ifindex, dg, nh, dg + off, (uint16_t)(len - off));
-            if (nh == IP6_NH_TCP) {
-                tcp6_rx(ifindex, dg + 8, dst, dg + off, (uint16_t)(len - off));
-            } else if (nh == IP6_NH_UDP) {
-                if (udp6_rx(ifindex, dg, dg + off, (uint16_t)(len - off)) < 0) {
-                    uint16_t quote = (uint16_t)(len > 1280 ? 1280 : len);
-                    icmp6_error(nd, dg, quote, ICMP6_DST_UNREACH, 4, 0);
-                }
-            } else {
-                icmp6_rx(nd, dg + 8, dst, dg[7], dg + off, (uint16_t)(len - off));
-            }
-            return;
         default:
-            net_mib6.ip6_in_unknown_protos++;
-            ip6_param_problem(nd, dg, len, ICMP6_PARAM_NEXTHEADER, nhoff);
+            ip6_deliver(nd, dg, len, off, nh, nhoff);
             return;
         }
     }

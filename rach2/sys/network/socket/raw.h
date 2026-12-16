@@ -12,9 +12,10 @@ struct net_rxinfo;
 #define RAW_FILTER6_LEN 32
 
 /*
- * raw: AF_INET SOCK_RAW sockets of IPPROTO_ICMP, what `ping` and
- * `traceroute` are built on, and AF_INET6 ones of IPPROTO_ICMPV6, which
- * IPv6's `ping` is.
+ * raw: AF_INET and AF_INET6 SOCK_RAW sockets, of any one IP protocol:
+ * IPPROTO_ICMP, what `ping` and `traceroute` are built on, IPPROTO_ICMPV6,
+ * which IPv6's `ping` is, or IPPROTO_UDP, by which a DHCP client answers a
+ * server from an address of its own choice.
  *
  * An AF_INET raw socket receives whole IPv4 datagrams of one protocol, the
  * header included, because that is what the programs parse: busybox `ping`
@@ -29,16 +30,18 @@ struct net_rxinfo;
  * socket sees on Linux too without a promiscuous device: `ip_rx` has already
  * dropped everything else.
  *
- * A send takes an ICMP message the caller built, checksum included:
+ * A send takes a message the caller built, checksum included:
  * `sendto` (syscall_net.c) gives it to `ip_tx`, which supplies the IPv4
  * header. The checksum is not recomputed: it is the caller's, and a program
  * that sends a wrong one on purpose is testing something.
  *
- * An AF_INET6 raw socket receives the ICMPv6 message alone, without the
- * IPv6 header, as on Linux, with the source address and the interface it
- * came in on beside it (`raw_last_src6`). Its sends are summed by the
- * kernel: Linux computes an ICMPv6 checksum whatever the caller wrote,
- * since its pseudo-header has the source address the kernel chooses.
+ * An AF_INET6 raw socket receives the message alone, without the IPv6
+ * header, as on Linux, with the source address and the interface it
+ * came in on beside it (`raw_last_src6`). An ICMPv6 one's sends are summed
+ * by the kernel: Linux computes an ICMPv6 checksum whatever the caller
+ * wrote, since its pseudo-header has the source address the kernel chooses.
+ * One of another protocol is summed, and a message whose sum is wrong kept
+ * from it, once IPV6_CHECKSUM says where its checksum lies (`csum6`).
  *
  * Opening one is restricted to a privileged process (`proc_privileged`), as
  * on Linux, because it reads every datagram of its protocol the machine
@@ -129,9 +132,10 @@ void raw_unregister(struct socket *sock);
  * one whose budget is spent drops it, the newest, the first such drop
  * logged. Called with interrupts
  * off, from `ip_rx`, after the datagram has been accepted for this machine
- * and before the kernel's own handler for the protocol.
+ * and before the kernel's own handler for the protocol. Returns whether the
+ * namespace has a raw socket of the protocol, whether or not it took it.
  */
-void raw_rx(uint8_t proto, const uint8_t *data, uint16_t total_len);
+int raw_rx(uint8_t proto, const uint8_t *data, uint16_t total_len);
 
 /**
  * Offer the message of `len` bytes at `msg`, the payload of the IPv6 datagram
@@ -142,11 +146,13 @@ void raw_rx(uint8_t proto, const uint8_t *data, uint16_t total_len);
  * nor one whose checksum fails, which RFC 3542, 3.1, has the kernel check; an
  * ICMP datagram socket takes only its own echo replies, whatever its filter.
  * The hop limit and source are not checked, as on Linux: a reader of neighbor
- * discovery checks them itself. Each message keeps its source, destination, hop
+ * discovery checks them itself. A socket with an IPV6_CHECKSUM takes no message
+ * whose checksum fails. Each message keeps its source, destination, hop
  * limit and traffic class. Called with interrupts off, from `ip6_rx`, before
- * the kernel's own handler.
+ * the kernel's own handler. Returns whether the namespace has a raw socket of
+ * the protocol, whether or not it took the message.
  */
-void raw6_rx(int ifindex, const uint8_t *ip6h, uint8_t nh, const uint8_t *msg, uint16_t len);
+int raw6_rx(int ifindex, const uint8_t *ip6h, uint8_t nh, const uint8_t *msg, uint16_t len);
 
 /**
  * Set the ICMPv6 filter of the raw socket `sock` from the `len` bytes at

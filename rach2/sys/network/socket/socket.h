@@ -224,14 +224,14 @@ typedef struct socket {
      * order, or 0 for none. Linux takes it in network order at `socket` and
      * again in the `sockaddr_ll` at `bind`, where a nonzero one replaces it; a
      * socket whose protocol is 0 receives nothing, which is what a client
-     * that asked for nothing asked for. For an AF_INET raw socket,
-     * IPPROTO_ICMP, or 0 for the descriptor that takes only the interface
-     * ioctls. */
+     * that asked for nothing asked for. For a raw socket, the IP protocol,
+     * or 0 for AF_INET's descriptor that takes only the interface ioctls. */
     uint16_t protocol;
-    /* Whether a netlink socket was made as SOCK_RAW: its `type` is SOCK_DGRAM
-     * either way, as the two are one thing, and SO_TYPE reports the one it
-     * was made as. */
-    uint8_t netlink_raw;
+    /* Whether a netlink or packet socket was made as SOCK_RAW, which SO_TYPE
+     * reports: its `type` is SOCK_DGRAM either way. The two are one thing to
+     * netlink; a packet socket reads and sends its frames whole with it
+     * (packet.h). */
+    uint8_t made_raw;
 
     /* The hop limit of this socket's datagrams, IP_TTL_DEFAULT until the
      * IP_TTL option sets it, as traceroute does. A UDP send and a raw send
@@ -255,7 +255,9 @@ typedef struct socket {
      * interface a datagram to a group leaves by when its address names none, or
      * 0; `mloop6` IPV6_MULTICAST_LOOP, whether such a datagram also comes back
      * to this machine's members of the group; `rxopt` the SOCK_RX_* the
-     * receives answer with, of either family. `groups6` are the `ngroups6`
+     * receives answer with, of either family; `csum6` IPV6_CHECKSUM, where in
+     * a raw socket's messages the kernel writes and checks their checksum, -1
+     * for nowhere. `groups6` are the `ngroups6`
      * groups IPV6_JOIN_GROUP made the socket a member of, each holding one join
      * of the interface, which the socket's end gives back.
      */
@@ -265,6 +267,7 @@ typedef struct socket {
     uint8_t mloop6;
     uint8_t rxopt;
     int mif6;
+    int csum6;
     struct {
         uint8_t group[16];
         int ifindex;

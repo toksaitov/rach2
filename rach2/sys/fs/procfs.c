@@ -6956,11 +6956,11 @@ static void ap_u32_left(struct procfs_text *t, uint32_t v, int width)
  * socket (`packet_snapshot`), in Linux's columns, which `ss -0` reads.
  *
  * The socket's kernel address is zeros, as Linux shows it to a reader
- * without privilege, as wide as a pointer. The type is SOCK_DGRAM, the only
- * one; the protocol is the EtherType in hexadecimal; R, running, is 1 for a
- * socket with a protocol, which is offered frames, and 0 for one without;
- * and Rmem is the bytes queued to be read. A socket not yet bound is not
- * listed, where Linux lists every packet socket.
+ * without privilege, as wide as a pointer. The type is SOCK_DGRAM or
+ * SOCK_RAW; the protocol is the EtherType in hexadecimal; R, running, is 1
+ * for a socket with a protocol, which is offered frames, and 0 for one
+ * without; and Rmem is the bytes queued to be read. A socket not yet bound
+ * is not listed, where Linux lists every packet socket.
  */
 static int procfs_gen_netpacket(struct procfs_text *t)
 {
@@ -6978,7 +6978,7 @@ static int procfs_gen_netpacket(struct procfs_text *t)
         ap_ch(t, ' ');
         ap_u32_left(t, (uint32_t)rows[i].refs, 6);
         ap_ch(t, ' ');
-        ap_u32_left(t, SOCK_DGRAM, 4);
+        ap_u32_left(t, rows[i].raw ? SOCK_RAW : SOCK_DGRAM, 4);
         ap_ch(t, ' ');
         ap_xlow(t, rows[i].protocol, 4);
         ap_str(t, "   ");

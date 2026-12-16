@@ -45,6 +45,7 @@ struct kernel_cmsghdr;
 struct kernel_iovec;
 static int32_t stream_readv(struct fd_entry *entry, const struct kernel_iovec *iov, uint32_t iovlen,
                             int flags);
+static int32_t socket_writev(struct fd_entry *entry, const struct kernel_iovec *iov, int count);
 static int socketcall_nargs(int call);
 static int32_t socket_call(int call, unsigned long *args);
 static long sys_recvmmsg_time64(isr_params_t *params);
@@ -686,6 +687,16 @@ int ethernet_tx(struct netdev *nd, const uint8_t *dst, uint16_t type, const uint
     (void)data;
     (void)len;
     CHECK(0, "address query must not transmit");
+    return NETDEV_TX_OK;
+}
+
+/** Fail the row and return NETDEV_TX_OK: no row sends a frame. */
+int ethernet_tx_frame(struct netdev *nd, const uint8_t *frame, uint16_t len)
+{
+    (void)nd;
+    (void)frame;
+    (void)len;
+    CHECK(0, "address query must not transmit a frame");
     return NETDEV_TX_OK;
 }
 

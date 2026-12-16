@@ -1332,6 +1332,15 @@ int64_t rtc_boot_epoch(void)
 }
 
 /** No row's descriptor is a socket. */
+int32_t socket_writev(struct fd_entry *entry, const struct kernel_iovec *iov, int count)
+{
+    (void)entry;
+    (void)iov;
+    (void)count;
+    return -EOPNOTSUPP;
+}
+
+/** No row's descriptor is a socket. */
 void socket_ref(struct socket *sock)
 {
     (void)sock;

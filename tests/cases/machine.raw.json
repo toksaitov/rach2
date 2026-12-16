@@ -35,7 +35,7 @@
       ],
       "assertions": [
         {"assertion_id": "unprivileged-refused", "checks": "a child that drops to uid 1000 is refused a raw ICMP socket with EPERM", "source": "scenario"},
-        {"assertion_id": "protocol-refused", "checks": "a raw socket for TCP, a protocol with no raw path here, is refused with EPROTONOSUPPORT", "source": "scenario"},
+        {"assertion_id": "protocol-refused", "checks": "a raw socket of protocol 0 is refused with EPROTONOSUPPORT", "source": "scenario"},
         {"assertion_id": "echo-both", "checks": "two raw ICMP sockets open, the kernel's own ping reaches the gateway, and its echo reply arrives on both with the same length and bytes, an IPv4 ICMP datagram from the gateway", "source": "scenario"},
         {"assertion_id": "ttl-exceeded", "checks": "IP_TTL 1 on a datagram socket is accepted and read back, and a send off the subnet with it draws a time-exceeded message on both raw sockets", "source": "scenario"},
         {"assertion_id": "hdrincl-refused", "checks": "setting IP_HDRINCL on a raw socket is refused with ENOPROTOOPT", "source": "scenario"},
@@ -106,7 +106,7 @@
       ],
       "assertions": [
         {"assertion_id": "unprivileged-refused", "checks": "a child that drops to uid 1000 is refused a raw ICMP socket with EPERM", "source": "scenario"},
-        {"assertion_id": "protocol-refused", "checks": "a raw socket for TCP, a protocol with no raw path here, is refused with EPROTONOSUPPORT", "source": "scenario"},
+        {"assertion_id": "protocol-refused", "checks": "a raw socket of protocol 0 is refused with EPROTONOSUPPORT", "source": "scenario"},
         {"assertion_id": "raw-unreachable", "checks": "a raw ICMP socket opens with no route off the subnet, and a send to 8.8.8.8 fails with ENETUNREACH", "source": "scenario"},
         {"assertion_id": "dgram-unreachable", "checks": "a datagram socket opens, and a send to 8.8.8.8 fails with ENETUNREACH, since it takes the same route", "source": "scenario"}
       ],

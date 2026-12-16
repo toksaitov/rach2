@@ -5,8 +5,8 @@
  * included, and sends a message the caller built, with the header supplied
  * for it. The rows check what a working ping would not notice:
  *
- * * an ordinary user is refused one (EPERM), and a protocol with no path
- *   through this stack is refused too (EPROTONOSUPPORT);
+ * * an ordinary user is refused one (EPERM), and one of protocol 0 is
+ *   refused too (EPROTONOSUPPORT);
  * * a datagram reaches every raw socket, byte for byte the same, and the
  *   kernel's own ICMP still answers: a kernel that handed each datagram to
  *   one socket would pass a test with a single ping in it;
@@ -70,7 +70,6 @@ typedef unsigned char uint8_t;
 #define SOCK_RAW   3
 
 #define IPPROTO_ICMP 1
-#define IPPROTO_TCP  6
 #define IPPROTO_RAW  255
 
 #define SOL_IP     0
@@ -699,12 +698,12 @@ void probe_main(unsigned long *sp)
     check(((status >> 8) & 0xff) == 0, "an ordinary user was refused a raw socket");
     row_end();
 
-    /* A protocol with no path through this stack is refused. */
+    /* A raw socket names its protocol. */
     args[0] = AF_INET;
     args[1] = SOCK_RAW;
-    args[2] = IPPROTO_TCP;
+    args[2] = 0;
     check(socketcall(SC_SOCKET, args) == -EPROTONOSUPPORT,
-          "a raw socket for a protocol with no path here was refused");
+          "a raw socket of no protocol was refused");
     row_end();
 
     /* An address and no gateway: no route off the subnet, and no more rows. */

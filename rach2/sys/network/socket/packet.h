@@ -11,42 +11,39 @@ struct netdev;
 int packet_ifindex(struct socket *sock);
 
 /*
- * packet: AF_PACKET sockets of SOCK_DGRAM, the tap a DHCP client cannot work
- * without.
+ * packet: AF_PACKET sockets, the tap a DHCP client cannot work without.
  *
  * `ip_rx` drops every datagram not addressed to this machine, and every
  * datagram a DHCP client waits for is one of those: an offer arrives before
  * the machine owns the address it is being offered. So the client opens a
  * socket above the Ethernet layer instead, and this is that socket.
  *
- * `SOCK_DGRAM` on `AF_PACKET` means the link header is not the caller's
- * business in either direction. A receive delivers the payload, the same bytes
- * `ip_rx` or `arp_rx` would have been given. A send takes that payload and a
- * destination MAC in the `sockaddr_ll` and this layer prepends the header.
+ * The socket's type says whose the link header is. With `SOCK_DGRAM` a
+ * receive delivers the payload, the same bytes `ip_rx` or `arp_rx` would have
+ * been given, and a send takes that payload and a destination MAC in the
+ * `sockaddr_ll`, before which this layer puts the header. With `SOCK_RAW`,
+ * which the socket keeps in `made_raw`, a receive delivers the whole frame
+ * and a send takes one, both addresses and the EtherType in it the caller's.
+ * An interface of IP datagrams, a TUN, has no link header for either.
  *
- * A socket sees one EtherType, its protocol: IPv4 for a DHCP client, ARP for
- * `arping`, IPv6, or EAPOL for a Wi-Fi supplicant. Any other is refused at
- * `socket` and `bind` (syscall_net.c) rather than bound to a filter this does
- * not implement, and a socket whose protocol is 0 receives nothing, which is
- * Linux's rule and is what a caller that named no protocol asked for. The
- * kernel's own handlers still see every frame: a packet socket is offered a
- * copy of each before the handler runs, so ARP still answers and still fills
- * its cache while a client watches the same frames.
+ * A socket sees one EtherType, its protocol, such as IPv4 for a DHCP client,
+ * ARP for `arping` or EAPOL for a Wi-Fi supplicant, or every received frame
+ * with ETH_TYPE_ALL, Linux's ETH_P_ALL. One whose protocol is 0 receives
+ * nothing, which is Linux's rule and is what a caller that named no protocol
+ * asked for. Frames this machine sends are shown to none. The kernel's own
+ * handlers still see every frame: a packet socket is offered a copy of each
+ * before the handler runs, so ARP still answers and still fills its cache
+ * while a client watches the same frames.
  *
- * Opening one is restricted to a privileged process (`proc_privileged`). It
- * reads every IP frame the machine receives, including other people's TCP,
+ * Opening one is restricted to a privileged process (CAP_NET_RAW). It
+ * reads every frame the machine receives, including other people's TCP,
  * and it sends frames the IP layer never saw.
  */
 
 #define AF_PACKET 17
 
-/* The protocol argument of `socket(AF_PACKET, ...)` is in network byte order,
- * as Linux specifies, so these are the byte-swapped EtherTypes a little-endian
- * caller passes after `htons`. */
-#define PACKET_PROTO_IP   0x0008u
-#define PACKET_PROTO_ARP  0x0608u
-#define PACKET_PROTO_PAE  0x8e88u
-#define PACKET_PROTO_IPV6 0xDD86u
+/* The protocol of a socket that takes frames of every type, in host order. */
+#define ETH_TYPE_ALL 0x0003
 
 /* The `sockaddr_ll` a receive reports, and the two fields a reader decides on:
  * `sll_hatype` says the interface is Ethernet, and `sll_pkttype` says who the
@@ -88,6 +85,7 @@ void packet_dev_gone(int ifindex);
 struct packet_row {
     int refs;          /* the socket's references */
     uint16_t protocol; /* the EtherType, in host order, or 0 for none */
+    uint8_t raw;       /* whether the socket is SOCK_RAW */
     int ifindex;       /* the interface, or 0 for every one */
     uint32_t rmem;     /* bytes queued to be read */
     uint32_t uid;
@@ -109,14 +107,14 @@ int packet_snapshot(struct packet_row **rows);
 void packet_unbind(struct socket *sock);
 
 /**
- * Offer one received frame's payload to every bound socket that asked for it.
+ * Offer one received frame to every bound socket that asked for its type.
  *
  * Called with interrupts off, from `ethernet_rx`, with the interface the
  * frame arrived on, its EtherType (host order) and the whole frame, header
  * included, before the kernel's own handler for that type runs: before
  * `ip_rx` judges the destination address, and before `arp_rx` answers and
- * fills the cache. What is queued is the payload, whole, up to the
- * interface's MTU; the header is read for the sender's address and for who
+ * fills the cache. What is queued is the payload, whole, after its header for
+ * a SOCK_RAW socket; the header is read for the sender's address and for who
  * the frame was addressed to, which a reader is given with it, along with
  * the interface it came in on.
  *
@@ -173,7 +171,10 @@ struct packet_dest {
 /**
  * Send one payload under `ethertype` (host order). The destination buffer
  * `dst` holds at least six bytes for Ethernet. A TUN uses
- * no destination hardware address. A short destination gives -EINVAL.
+ * no destination hardware address. A short destination gives -EINVAL. A
+ * SOCK_RAW socket's `data` is the whole frame instead, for which `dst` and
+ * `ethertype` are not read, or on a TUN a datagram, whose own version goes
+ * before `ethertype`.
  *
  * The caller takes the EtherType from the `sockaddr_ll` it was given, falling
  * back to the socket's own protocol, so a program that names neither is told
@@ -183,8 +184,10 @@ struct packet_dest {
  * The interface is selected without an IP route lookup.
  *
  * Returns the bytes sent; -EMSGSIZE for an empty payload or one past the
- * interface's MTU, `nd->mtu`, -EINVAL for an EtherType other than IPv4, ARP and
- * IPv6, -ENODEV for an index no interface has, or -ENETDOWN with no interface.
+ * interface's MTU, `nd->mtu`, -EINVAL for an EtherType of 0 or a SOCK_RAW
+ * frame shorter than its header, -ENODEV for an index no interface has, or
+ * -ENETDOWN with no interface or one that is down, or -ENOBUFS for a frame
+ * its driver refused or a card without its link.
  * Takes `net_lock` itself, since the Ethernet transmit buffer is shared with
  * the receive interrupt.
  */

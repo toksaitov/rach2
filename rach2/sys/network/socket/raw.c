@@ -314,15 +314,16 @@ static int raw_echo_answer(const struct raw_binding *b, const uint8_t *msg, uint
  * the IP header, as Linux's icmp_rcv drops a message with a bad checksum
  * before a ping socket sees it; a raw socket takes the datagram whatever
  * its checksum, as on Linux. */
-void raw_rx(uint8_t proto, const uint8_t *data, uint16_t total_len)
+int raw_rx(uint8_t proto, const uint8_t *data, uint16_t total_len)
 {
     struct sock_dgram meta;
     struct raw_binding *b;
     uint32_t ihl;
+    int found = 0;
     int sum_ok = -1; /* the ICMP checksum's verdict, -1 until it is needed */
 
     if (total_len < IP_HDR_SIZE) {
-        return;
+        return 0;
     }
     ihl = (uint32_t)(data[0] & 0x0Fu) * 4u;
     k_memset(&meta, 0, sizeof(meta));
@@ -338,6 +339,7 @@ void raw_rx(uint8_t proto, const uint8_t *data, uint16_t total_len)
         if (b->v6 || b->proto != proto || b->sock->ns != ip_ns) {
             continue;
         }
+        found = 1;
         if (!b->echo) {
             raw_queue(b, &meta, data, total_len, data, total_len);
         } else if (ihl >= IP_HDR_SIZE && ihl <= total_len &&
@@ -350,6 +352,7 @@ void raw_rx(uint8_t proto, const uint8_t *data, uint16_t total_len)
             }
         }
     }
+    return found;
 }
 
 /** Whether `b`'s ICMPv6 filter blocks the message of `len` bytes at `msg`:
@@ -370,13 +373,15 @@ static int raw_filtered6(const struct raw_binding *b, const uint8_t *msg, uint16
  * As `raw_rx`, from `ip6_rx`; what is queued is the message alone, as an
  * AF_INET6 raw socket receives it on Linux. The filter is judged before the
  * message is queued, so that a message blocked costs no room and no drop,
- * and the ICMPv6 checksum is computed only once a socket would take it.
+ * and the checksum is computed only once a socket that asks for it would
+ * take the message: one of ICMPv6, or with an IPV6_CHECKSUM.
  */
-void raw6_rx(int ifindex, const uint8_t *ip6h, uint8_t nh, const uint8_t *msg, uint16_t len)
+int raw6_rx(int ifindex, const uint8_t *ip6h, uint8_t nh, const uint8_t *msg, uint16_t len)
 {
     struct sock_dgram meta;
     struct raw_binding *b;
-    int sum_ok = -1; /* the ICMPv6 checksum's verdict, -1 until it is needed */
+    int found = 0;
+    int sum_ok = -1; /* the checksum's verdict, -1 until it is needed */
 
     k_memset(&meta, 0, sizeof(meta));
     meta.src = net_addr6(ip6h + 8, (uint32_t)ifindex);
@@ -386,17 +391,25 @@ void raw6_rx(int ifindex, const uint8_t *ip6h, uint8_t nh, const uint8_t *msg, u
     meta.info.tclass = (int16_t)(((ip6h[0] & 0x0f) << 4) | (ip6h[1] >> 4));
 
     for (b = raws; b; b = b->next) {
-        if (!b->v6 || b->proto != nh || b->sock->ns != ip_ns || raw_filtered6(b, msg, len)) {
+        int summed = nh == IP6_NH_ICMP6 || b->sock->csum6 >= 0;
+
+        if (!b->v6 || b->proto != nh || b->sock->ns != ip_ns) {
             continue;
         }
-        if (nh == IP6_NH_ICMP6 && sum_ok < 0) {
-            sum_ok = len >= 4 && ip6_checksum(ip6h + 8, ip6h + 24, IP6_NH_ICMP6, msg, len) == 0;
+        found = 1;
+        if (raw_filtered6(b, msg, len)) {
+            continue;
         }
-        if (nh == IP6_NH_ICMP6 && !sum_ok) {
-            return;
+        if (summed && sum_ok < 0) {
+            sum_ok = (nh != IP6_NH_ICMP6 || len >= 4) &&
+                     ip6_checksum(ip6h + 8, ip6h + 24, nh, msg, len) == 0;
+        }
+        if (summed && !sum_ok) {
+            continue;
         }
         raw_queue(b, &meta, msg, len, ip6h, (uint32_t)(msg - ip6h) + len);
     }
+    return found;
 }
 
 void raw_consume(struct socket *sock)
