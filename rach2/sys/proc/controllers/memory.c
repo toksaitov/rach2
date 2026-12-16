@@ -139,13 +139,14 @@ static struct memcg *over_limit(struct memcg *m, uint64_t pages)
     return NULL;
 }
 
-/** Add `pages` to `m` and each record above it. Hold `memcg_lock`. */
+/** Add `pages` to `m` and each record above it, counting `high` at each
+ * whose memory.high the charge crosses, in its own counts and those above
+ * it (`event`), as Linux's reclaim_high counts it. Hold `memcg_lock`. */
 static void add(struct memcg *m, uint64_t pages)
 {
     for (; m; m = m->parent) {
         if (m->usage <= m->high && m->usage + pages > m->high) {
-            m->local[EV_HIGH]++;
-            m->events[EV_HIGH] += m->parent ? 1 : 0;
+            event(m, EV_HIGH);
         }
         m->usage += pages;
         if (m->usage > m->peak) {
