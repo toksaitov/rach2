@@ -3,7 +3,7 @@
 set -eu
 case ${1:-} in
     slack) scheme=slack link=slack://open ;;
-    telegram-desktop) scheme=tg link=tg://settings ;;
+    telegram-desktop) scheme=tg link='tg://setlanguage?lang=ru' ;;
     *) printf 'usage: %s slack|telegram-desktop\n' "$0" >&2; exit 2 ;;
 esac
 LC_ALL=C gio mime "x-scheme-handler/$scheme" |
@@ -19,8 +19,14 @@ printf '<!doctype html><title>Messenger proof</title><a href="%s">Open the deskt
 printf 'Open %s from the Internet menu and confirm its sign-in window.\n' "$1"
 if [ "$1" = slack ]; then
     printf 'Click Sign In to Slack. Check that the browser opens Slack sign-in. Stop there.\n'
+else
+    printf 'Choose Start Messaging and check that the app offers sign-in. Stop there.\n'
 fi
 printf 'Quit the app, open this file in the browser and follow its link.\n%s\n' "$work/link.html"
+if [ "$1" = telegram-desktop ]; then
+    printf 'Apply the Russian pack. Open https://t.me/setlanguage/kyrgyzstan and apply the Kyrgyz pack.\n'
+    printf 'Check the translated welcome screen before and after a restart.\n'
+fi
 printf 'Confirm the browser hands the link to the desktop app. Quit and reopen it from the menu.\n'
 printf 'Confirm the sign-in window is visible again. Quit it and type yes here.\n'
 read -r answer
