@@ -103,7 +103,127 @@
       "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "debugfs", "sfdisk", "ssh", "git", "perl", "unshare"], "features": {}},
       "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user with a user and mount namespace", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its disk and repository, which the program keeps after a failure"},
       "assertions": [
-        {"assertion_id": "passed", "checks": "the release fails for that reason and leaves master where it was, and the machine runs the GNU root, then and after another reboot; the path is removed, and the release started again copies it and passes", "source": "program"}
+        {"assertion_id": "passed", "checks": "the release fails for that reason and leaves master where it was, and the machine runs the GNU root, then and after another reboot; the path stays, and the release started again puts a copy in its place and passes", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 3600000000}, "gap": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 3600000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 2000, "memory_bytes": 1342177280, "disk_bytes": 2147483648, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "installer-disk", "node": "images/installer-test.disk", "per_architecture": true},
+        {"name": "nix-init", "node": "nix-init/nix-init", "per_architecture": true},
+        {"name": "busybox", "node": "vendor/busybox/busybox", "per_architecture": true},
+        {"name": "dropbear", "node": "vendor/dropbear/dropbearmulti", "per_architecture": true},
+        {"name": "bootctl", "node": "utils/sbin/bootctl", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.nix-release.unverified",
+      "behavior": "the system's Nix cannot verify the store paths it was given",
+      "units": ["tools/flow/release.sh", "tools/flow/nixstage.sh", "nix/boot", "nix/activation/rach2-generation.sh", "bootctl"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["nix-release", "unverified"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "debugfs", "sfdisk", "ssh", "git", "perl", "unshare"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user with a user and mount namespace", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its disk and repository, which the program keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "the release fails for that reason and leaves master where it was, and the machine runs the GNU root, then and after another reboot; no path is removed, and the release started again passes once Nix can", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 3600000000}, "gap": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 3600000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 2000, "memory_bytes": 1342177280, "disk_bytes": 2147483648, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "installer-disk", "node": "images/installer-test.disk", "per_architecture": true},
+        {"name": "nix-init", "node": "nix-init/nix-init", "per_architecture": true},
+        {"name": "busybox", "node": "vendor/busybox/busybox", "per_architecture": true},
+        {"name": "dropbear", "node": "vendor/dropbear/dropbearmulti", "per_architecture": true},
+        {"name": "bootctl", "node": "utils/sbin/bootctl", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.nix-release.unmounted",
+      "behavior": "the machine's data partition is not mounted",
+      "units": ["tools/flow/release.sh", "tools/flow/nixstage.sh", "nix/boot", "nix/activation/rach2-generation.sh", "bootctl"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["nix-release", "unmounted"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "debugfs", "sfdisk", "ssh", "git", "perl", "unshare"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user with a user and mount namespace", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its disk and repository, which the program keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "the release fails for that reason before it writes anything in the directory under the partition, master stays where it was, and the release started again passes once it is mounted", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 3600000000}, "gap": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 3600000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 2000, "memory_bytes": 1342177280, "disk_bytes": 2147483648, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "installer-disk", "node": "images/installer-test.disk", "per_architecture": true},
+        {"name": "nix-init", "node": "nix-init/nix-init", "per_architecture": true},
+        {"name": "busybox", "node": "vendor/busybox/busybox", "per_architecture": true},
+        {"name": "dropbear", "node": "vendor/dropbear/dropbearmulti", "per_architecture": true},
+        {"name": "bootctl", "node": "utils/sbin/bootctl", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.nix-release.room",
+      "behavior": "the data partition has room for the store paths and not for the root image with them",
+      "units": ["tools/flow/release.sh", "tools/flow/nixstage.sh", "nix/boot", "nix/activation/rach2-generation.sh", "bootctl"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["nix-release", "room"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "debugfs", "sfdisk", "ssh", "git", "perl", "unshare"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user with a user and mount namespace", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its disk and repository, which the program keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "the release fails for that reason and leaves master where it was, and the machine runs the GNU root, then and after another reboot; nothing is copied, and the release started again passes once there is room", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 3600000000}, "gap": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 3600000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 2000, "memory_bytes": 1342177280, "disk_bytes": 2147483648, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "installer-disk", "node": "images/installer-test.disk", "per_architecture": true},
+        {"name": "nix-init", "node": "nix-init/nix-init", "per_architecture": true},
+        {"name": "busybox", "node": "vendor/busybox/busybox", "per_architecture": true},
+        {"name": "dropbear", "node": "vendor/dropbear/dropbearmulti", "per_architecture": true},
+        {"name": "bootctl", "node": "utils/sbin/bootctl", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.nix-release.lacks",
+      "behavior": "the new system passes its checks without one of the services that the release selects",
+      "units": ["tools/flow/release.sh", "tools/flow/nixstage.sh", "nix/boot", "nix/activation/rach2-generation.sh", "bootctl"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["nix-release", "lacks"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "debugfs", "sfdisk", "ssh", "git", "perl", "unshare"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user with a user and mount namespace", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its disk and repository, which the program keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "the release fails for that reason and leaves master where it was, and the machine runs the GNU root, then and after another reboot", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},
@@ -305,7 +425,7 @@
     },
     {
       "case_id": "host.nix-release.next",
-      "behavior": "a later release gives an installed system a newer generation, after one that failed",
+      "behavior": "a later release gives an installed system a newer generation, after one that failed before its commit and one that failed at the reboot after it",
       "units": ["tools/flow/release.sh", "tools/flow/nixstage.sh", "nix/boot", "nix/activation/rach2-generation.sh", "bootctl"],
       "domain": "host",
       "architectures": ["x86_64"],
@@ -313,7 +433,37 @@
       "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "debugfs", "sfdisk", "ssh", "git", "perl", "unshare"], "features": {}},
       "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user with a user and mount namespace", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its disk and repository, which the program keeps after a failure"},
       "assertions": [
-        {"assertion_id": "passed", "checks": "the failed release gives the root image its records back, and the one that passes runs the newer generation with the older as its fallback and the image's own files kept", "source": "program"}
+        {"assertion_id": "passed", "checks": "each failed release leaves the image's records, its health, the release's name, the pins and the system profile as they were, and the one that passes runs the newer generation with the older as its fallback and the image's own files kept, with the failed generations and an old one collected", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 3600000000}, "gap": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 3600000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 2000, "memory_bytes": 1342177280, "disk_bytes": 2147483648, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "installer-disk", "node": "images/installer-test.disk", "per_architecture": true},
+        {"name": "nix-init", "node": "nix-init/nix-init", "per_architecture": true},
+        {"name": "busybox", "node": "vendor/busybox/busybox", "per_architecture": true},
+        {"name": "dropbear", "node": "vendor/dropbear/dropbearmulti", "per_architecture": true},
+        {"name": "bootctl", "node": "utils/sbin/bootctl", "per_architecture": true},
+        {"name": "e2fsck", "node": "vendor/e2fsprogs/e2fsck", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.nix-release.kept",
+      "behavior": "a release is stopped right after it committed the new system, and started again",
+      "units": ["tools/flow/release.sh", "tools/flow/nixstage.sh", "nix/boot", "nix/activation/rach2-generation.sh", "bootctl"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["nix-release", "kept"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "debugfs", "sfdisk", "ssh", "git", "perl", "unshare"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user with a user and mount namespace", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its disk and repository, which the program keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "the stopped release leaves master where it was, and the next one passes and keeps the root image with the files written to it since", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},
