@@ -6,7 +6,7 @@ The Qt interface uses Ubuntu's Qt 6.10.2. The launcher runs its precompiled QML 
 
 ## Use
 
-Open VLC media player from Multimedia or run `vlc [FILE ...]`. Open File opens a clip. The player draws video in a separate Wayland window using shared memory. The time bar seeks and the Subtitle menu selects a track. The vendor ships Russian and Kyrgyz catalogs. The launcher uses the desktop session's language.
+Open VLC media player from Multimedia or run `vlc [FILE ...]`. Open File opens a clip. The picture and its controls share one window. Move the pointer over the picture to show the controls, click the time bar to seek, and press F to enter or leave full screen. The speech bubble opens Languages and tracks, where you select a subtitle track. The vendor ships Russian and Kyrgyz catalogs. The launcher uses the desktop session's language and prefers Wayland shared-memory output so playback works on the reference guest without a GPU.
 
 ## Results
 
@@ -14,4 +14,4 @@ On the Linux reference, VLC displayed moving video and the embedded subtitle, so
 
 ## Tests
 
-Run `sh nix/apps/vlc/prove.sh` from the desktop with FFmpeg, PulseAudio client tools and Python 3 available. The script generates a clip with test video, a 440 Hz tone and an embedded subtitle. It checks the tone in the session's sink monitor during playback. Seek, read the subtitle, quit and open the clip again.
+Run `sh nix/apps/vlc/prove.sh` from the desktop with FFmpeg, PulseAudio client tools and Python 3 available. The script generates a clip with test video, a 440 Hz tone and an embedded subtitle. It checks the tone in the session's sink monitor during playback. Check that the picture and controls share one window. Press F to enter and leave full screen, seek, read the subtitle, quit and open the clip again.

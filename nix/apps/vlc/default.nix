@@ -54,7 +54,8 @@ in
   rach2.apps.vlc = {
     inherit package;
     program = "usr/bin/vlc";
-    arguments = [ "--no-embedded-video" "--vout=wl_shm,any" ];
+    # The reference guest needs shared-memory video output without a GPU.
+    arguments = [ "--vout=wl_shm,any" ];
     environment = {
       VLC_LIB_PATH = "${package}/lib/vlc";
       VLC_DATA_PATH = "${package}/share/vlc";
