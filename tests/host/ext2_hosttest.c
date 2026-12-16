@@ -7105,7 +7105,7 @@ static void entry_rows(void)
  * - a regular file's size or i_blocks behind its pointers is kept for
  *   e2fsck, counted, with the error bit set;
  * - each fault (a block claimed twice, a reached inode marked free, wrong
- *   link counts, a `..` that names no directory naming it, a directory's
+ *   link counts, two names and the `..` of neither, a directory's
  *   i_blocks that does not match its pointers, an entry of the wrong form, a
  *   block of the volume's tables marked free) is named and mounts read-only
  *   with the error bit set, so that nothing is allocated or freed before
@@ -7846,11 +7846,104 @@ static void twice_on(const char *img, uint64_t bytes, const char *other, const c
           "and the unmount leaves the volume valid and clean");
 }
 
+/** Check that the volume in `img`, dirty, mounts writable with the `..` of
+ * each of the `n` directories `path` set to the directory that names it, and
+ * that after the unmount the check of another mount finds nothing to set;
+ * with `clean`, that `e2fsck -fn` finds nothing either. */
+static void given_on(const char *img, uint64_t bytes, const char *const *path, int n, int clean,
+                     const char *what)
+{
+    char line[2][128], script[64];
+    int i, err, rc, ok;
+    void *node;
+
+    for (i = 0; i < n; i++) {
+        int end = (int)strlen(path[i]);
+        long ino, up;
+
+        snprintf(script, sizeof(script), "stat %s", path[i]);
+        ino = debugfs_number(img, script, "Inode: ");
+        while (path[i][end - 1] != '/') {
+            end--;
+        }
+        snprintf(script, sizeof(script), "stat %.*s", end - 1, path[i]);
+        up = debugfs_number(img, script, "Inode: ");
+        snprintf(line[i], sizeof(line[i]),
+                 "inode %ld: its .. not the directory that names it, set to %ld\n", ino, up);
+    }
+    use_image(img, bytes);
+    check_log[0] = 0;
+    rc = mount_rw();
+    ok = rc == 0 && (mnt.flags & VFS_MS_RDONLY) == 0;
+    for (i = 0; i < n; i++) {
+        ok = ok && strstr(check_log, line[i]) != 0;
+    }
+    if (!ok) {
+        printf("  mount %d, flags 0x%x, check: %s", rc, (unsigned)mnt.flags, check_log);
+    }
+    check(ok, what);
+    if (rc != 0) {
+        return;
+    }
+    for (i = 0; i < n; i++) {
+        node = walk(path[i], &err);
+        check(node != 0, "and the directory keeps its one name");
+        if (node) {
+            OPS->put(&mnt, node);
+        }
+    }
+    check(unmount_rw() == 0 && (!clean || (disk_state(img) == 1 && e2fsck_clean(img))),
+          "and the unmount leaves the volume as e2fsck accepts it");
+    check_log[0] = 0;
+    rc = mount_rw();
+    check(rc == 0 && (mnt.flags & VFS_MS_RDONLY) == 0 && !strstr(check_log, "set to"),
+          "and the next mount finds nothing more to set");
+    if (rc == 0) {
+        check(unmount_rw() == 0, "and unmounts");
+    }
+}
+
+/**
+ * The stops in a directory's rename that leave it one name and a `..` that
+ * names another directory: one that holds no entry for it, one such below
+ * another, which takes the check a walk for each, and one no path reaches,
+ * which holds the old name still. `blk` is /dir/sub's block and `to` /many's
+ * inode. A directory named below itself is a fault.
+ */
+static void given_rows(const char *img, long blk, long to)
+{
+    static const char *const one[] = {"/dir/sub"}, *const two[] = {"/dir/sub", "/dir/sub/in"},
+                             *const moved[] = {"/many/twice"};
+    uint64_t bytes = dirty_image(img, "");
+    long in;
+
+    poke_dotdot(img, blk, to);
+    given_on(img, bytes, one, 1, 1,
+             "a directory with one name and the `..` of another has it set, the volume writable");
+    bytes = dirty_image(img, "link /dir/sub /many/twice\nunlink /dir/sub\n");
+    given_on(img, bytes, moved, 1, 1, "and so has one moved whose parents' counts are behind it");
+    bytes = dirty_image(img, "mkdir /dir/sub/in\n");
+    in = debugfs_number(img, "blocks /dir/sub/in", "");
+    if (in <= 0) {
+        check(0, "the directory below the directory is made");
+        return;
+    }
+    poke_dotdot(img, blk, to);
+    poke_dotdot(img, in, to);
+    given_on(img, bytes, two, 2, 1, "and so has one below another, in a second walk");
+    bytes = dirty_image(img, "link /dir/sub /many/twice\nsif /many links_count 3\nunlink /dir\n");
+    given_on(img, bytes, moved, 1, 0,
+             "and so has one whose old name is in a directory no path reaches");
+    bytes = dirty_image(img, "link /dir /dir/sub/up\n");
+    fault_on(img, bytes, "a directory with two parents",
+             "a directory named below itself mounts read-only");
+}
+
 /**
  * The stops in a directory's rename that leave it two names: with its `..`
  * naming the parent it leaves, the one it moves to, and the one directory
- * that holds both names. A `..` that names no directory which names it is a
- * fault still, with one name and with two.
+ * that holds both names. With a `..` of neither it is a fault. Then those
+ * that leave it one name (`given_rows`).
  */
 static void twice_rows(void)
 {
@@ -7875,12 +7968,9 @@ static void twice_rows(void)
              "a directory with two names in one loses the second, the volume writable");
     bytes = dirty_image(img, moved);
     poke_dotdot(img, blk, 11);
-    fault_on(img, bytes, "a second entry that is not the parent",
+    fault_on(img, bytes, "a directory with two names and the .. of neither",
              "a directory with two names and a `..` of neither mounts read-only");
-    bytes = dirty_image(img, "");
-    poke_dotdot(img, blk, to);
-    fault_on(img, bytes, "a second entry that is not the parent",
-             "a directory with one name and the `..` of another mounts read-only");
+    given_rows(img, blk, to);
 }
 
 static void orphan_fix_on(const char *img, uint64_t bytes, const struct orphan_want *w,

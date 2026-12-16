@@ -28,7 +28,10 @@
  * inode, is cleared, and an entry whose type byte disagrees with its live
  * inode's mode gets the inode's type, as `e2fsck -p` repairs both in its
  * pass 2. A directory with two names, which a stop in its rename leaves, loses
- * the one its `..` does not bear out (`check_extra`). A link count that
+ * the one its `..` does not bear out (`check_extra`), and one with a single
+ * name and the `..` of a directory that does not name it, which the stop
+ * leaves when the old name never reached the disk, has its `..` set to the
+ * directory that names it (`check_settle`). A link count that
  * disagrees with the names the walk found, which a stop leaves when a name
  * reached the disk before or after the count of its inode or of a new
  * directory's parent, is set to those names, as `e2fsck -p` sets it in its pass
@@ -55,23 +58,24 @@
  * A fault stops the check at the first one met: a block claimed twice or out of
  * range, an inode neither a regular file nor a directory whose pointers do not
  * match its size or its `i_blocks`, an attribute block of the wrong form or
- * named by more inodes than its count, a directory whose `..` names no
- * directory that names it, a hole in a directory but an empty orphan one, an
- * entry naming an inode in a directory's block past its size, a kept orphan
- * directory whose `..` names anything but the root or a directory of an orphan
- * tree, or whose link count does not match its subdirectories, an empty one
- * whose `..` names no inode a volume can have, an entry of the wrong form or
- * naming a reserved inode, a link count of 0 that an entry names, a block of
- * the volume's tables or a reached inode the bitmap calls free. So does one of
- * the check's own limits, below. A check that stops has not compared the
- * bitmaps with the blocks files name, and the faults it stops at are the ones
- * under which a free could take a block or an inode something else still names:
- * a block claimed twice, an attribute block's count below its sharers, a named
- * inode with no link, an orphan directory's `..` naming an inode that an
- * unlink, an rmdir or a rename could free. So the volume mounts read-only, and
- * nothing is allocated, freed or reclaimed on it before `e2fsck` has run or a
- * later writable remount's check ends; a fault sets the error bit on the disk,
- * as Linux's `ext2_error` writes it before it makes a mount read-only.
+ * named by more inodes than its count, a directory with two names and the
+ * `..` of neither, a directory named below itself, a hole in a directory but an
+ * empty orphan one, an entry naming an inode in a directory's block past its
+ * size, a kept orphan directory whose `..` names anything but the root or a
+ * directory of an orphan tree, or whose link count does not match its
+ * subdirectories, an empty one whose `..` names no inode a volume can have, an
+ * entry of the wrong form or naming a reserved inode, a link count of 0 that an
+ * entry names, a block of the volume's tables or a reached inode the bitmap
+ * calls free. So does one of the check's own limits, below. A check that stops
+ * has not compared the bitmaps with the blocks files name, and the faults it
+ * stops at are the ones under which a free could take a block or an inode
+ * something else still names: a block claimed twice, an attribute block's count
+ * below its sharers, a named inode with no link, an orphan directory's `..`
+ * naming an inode that an unlink, an rmdir or a rename could free. So the
+ * volume mounts read-only, and nothing is allocated, freed or reclaimed on it
+ * before `e2fsck` has run or a later writable remount's check ends; a fault
+ * sets the error bit on the disk, as Linux's `ext2_error` writes it before it
+ * makes a mount read-only.
  *
  * The walk keeps its state on the heap rather than on the stack: the node
  * of each directory level, the hard links, the live orphans and the shared
@@ -93,16 +97,17 @@
  * the byte on the device of the entry, or of the inode's link count; the
  * inode the entry names, or whose count it is, and the entry's directory;
  * the type byte to write, or 0 to clear the entry's inode number, with
- * `extra` when it is one name too many of a directory (`check_extra`); and
- * for a count, `was` nonzero, the count to write (`links`) and the one
- * found. */
+ * `extra` when it is one name too many of a directory (`check_extra`); with
+ * `up`, the byte of the inode number of directory `ino`'s `..`, which is set
+ * to `dir`; and for a count, `was` nonzero, the count to write (`links`) and
+ * the one found. */
 struct ext2_fix {
     struct ext2_fix *next;
     uint64_t at;
     uint32_t ino, dir;
     uint32_t ft;
     uint32_t links, was;
-    int extra;
+    int extra, up;
 };
 
 /* An extended-attribute block whose header counts more than one reference:
@@ -120,10 +125,11 @@ struct ext2_attr {
  * attribute blocks counting more references than the inodes that name
  * them (`stale`), the chained records of `link` and the `attrs` entries of
  * `attr`; the entries to repair, in the order met, with their count
- * (`fixes`); the byte on the device of the entry `check_child` judges
- * (`at`); the orphan directory whose tree is being walked (`root`); the
- * inode of each directory level being walked; the set of reached inodes;
- * and one bitmap block.
+ * (`fixes`); the directories `check_settle` gave to the entry that names
+ * them against their `..`, by `ino` and `dir` (`given`); the byte on the
+ * device of the entry `check_child` judges (`at`); the orphan directory whose
+ * tree is being walked (`root`); the inode of each directory level being
+ * walked; the set of reached inodes; and one bitmap block.
  */
 struct ext2_check {
     struct ext2_mount *em;
@@ -132,12 +138,14 @@ struct ext2_check {
     int limit; /* `fault` is a limit of the check's, not of the volume */
     uint32_t lost, orphans, marked, iset, sized, stale, attrs, fixes;
     struct ext2_fix *fix, **fix_tail;
+    struct ext2_fix *given;
     uint64_t at;
     uint32_t root;
     int keep; /* the inode being marked keeps a mismatch for e2fsck */
     int past; /* and `check_level` met a pointer block past its size */
     int dir;  /* the inode being marked is a directory, its blocks past the size read */
     int link_nomem;
+    int unmarked; /* the walk bitmap is given back (`check_again`) */
     struct ext2_link *link[EXT2_CHECK_LINK_BUCKETS];
     struct ext2_attr attr[EXT2_CHECK_ATTRS];
     struct ext2_node node[EXT2_CHECK_DEPTH];
@@ -174,25 +182,38 @@ static struct ext2_check *check_state(struct ext2_mount *em)
     return c;
 }
 
-/** Free the check's state, inode set and entry repairs; the walk bitmap is
- * given back apart, by `fat_walk_release`. */
-static void check_state_free(struct ext2_check *c)
+/** Free the repairs of the list `fix`. */
+static void check_fix_free(struct ext2_fix *fix)
+{
+    struct ext2_fix *next;
+
+    for (; fix; fix = next) {
+        next = fix->next;
+        kfree(fix);
+    }
+}
+
+/** Free the records of the check's walk: its repairs and its links. */
+static void check_walk_free(struct ext2_check *c)
 {
     uint32_t i;
     struct ext2_link *link, *next;
-    struct ext2_fix *fix, *fnext;
 
-    for (fix = c->fix; fix; fix = fnext) {
-        fnext = fix->next;
-        kfree(fix);
-    }
-
+    check_fix_free(c->fix);
     for (i = 0; i < EXT2_CHECK_LINK_BUCKETS; i++) {
         for (link = c->link[i]; link; link = next) {
             next = link->next;
             kfree(link);
         }
     }
+}
+
+/** Free the check's state, inode set and records; the walk bitmap is given
+ * back apart, by `fat_walk_release`. */
+static void check_state_free(struct ext2_check *c)
+{
+    check_walk_free(c);
+    check_fix_free(c->given);
     kfree(c->seen);
     kfree(c);
 }
@@ -753,56 +774,115 @@ static int check_parent(struct ext2_check *c, const struct ext2_node *n, uint32_
     return rc;
 }
 
-/**
- * Judge whether the entry at `c->at` of directory `dir` is one name too many
- * of the directory `n`. A rename writes the new name, then `..`, and removes
- * the old name last, so a stop leaves a directory with both, and its `..`
- * naming the directory of one of them: that name stays, and of two in one
- * directory the first. In the walk from the root the other is recorded to
- * be cleared (`check_fix_new`) without a walk of `n`, which `check_extras`
- * requires to have been reached by the name that stays; in an orphan
- * directory's, any name of a directory that walk reached. 1 when the entry
- * is so recorded, 0 when `n` is to be judged by it, or -EIO with the
- * check's limit recorded or for a failed read.
- */
-static int check_extra(struct ext2_check *c, const struct ext2_node *n, uint32_t dir)
+/** Whether `check_settle` gave directory `ino` to its entry in a directory,
+ * returned, or 0. */
+static uint32_t check_given(const struct ext2_check *c, uint32_t ino)
 {
-    int rc, seen = seen_test(c, n->ino);
-    struct ext2_fix *fix;
-    uint32_t up;
+    const struct ext2_fix *fix;
 
-    if (n->ino < c->em->first_ino) {
+    for (fix = c->given; fix; fix = fix->next) {
+        if (fix->ino == ino) {
+            return fix->dir;
+        }
+    }
+    return 0;
+}
+
+/**
+ * Judge whether the entry at `c->at` of directory `dir`, at `depth`, is one
+ * name too many of the directory `n`. A rename writes the new name, then
+ * `..`, and removes the old name last, so a stop leaves a directory with
+ * both, and its `..` naming the directory of one of them: that name stays,
+ * and of two in one directory the first. In the walk from the root the other
+ * is recorded to be cleared (`check_fix_new`) without a walk of `n`, which
+ * `check_settle` requires to have been reached by the name that stays; in an
+ * orphan directory's, any name of a directory that walk reached. The entry
+ * to which `check_settle` gave `n` stays, and its `..` is recorded to be set
+ * to `dir`; a third name, which neither bears out, is a fault, and so is a
+ * name of a directory above the entry, which `check_child` finds. 1 when the
+ * entry is recorded to be cleared, 0 when `n` is to be judged by it, or -EIO
+ * with the fault or the check's limit recorded or for a failed read.
+ */
+static int check_extra(struct ext2_check *c, const struct ext2_node *n, uint32_t dir, int depth)
+{
+    int i, rc, seen = seen_test(c, n->ino);
+    struct ext2_mount *em = c->em;
+    struct ext2_link *link;
+    struct ext2_fix *fix;
+    uint32_t up, given;
+
+    if (n->ino < em->first_ino) {
         return 0;
     }
+    for (i = 0; i < depth; i++) {
+        if (c->node[i].ino == n->ino) {
+            return 0;
+        }
+    }
     rc = check_parent(c, n, &up);
-    if (rc != 0 || up == 0) {
+    if (rc != 0 || (up != EXT2_ROOT_INO && up < em->first_ino) || up > em->inodes) {
         return rc;
     }
     if (c->root != 0 ? !seen || check_link_find(c, n->ino) : !seen && up == dir) {
         return 0;
+    }
+    given = c->root == 0 && up != dir ? check_given(c, n->ino) : 0;
+    if (given != 0 && given != dir) {
+        return check_fault(c, n->ino, "a directory with two names and the .. of neither");
     }
     fix = check_fix_new(c, c->at, n->ino);
     if (!fix) {
         return -EIO;
     }
     fix->dir = dir;
+    if (given != 0 && !seen) {
+        fix->at = (uint64_t)n->block[0] * em->block_size + 12;
+        fix->up = 1;
+        return 0;
+    }
     fix->extra = 1;
+    link = c->root != 0 ? check_link_find(c, dir) : 0;
+    if (link) {
+        link->gone++;
+    }
     return 1;
 }
 
-/** Require each directory one of whose names the walk from the root would
- * clear (`check_extra`) to have been reached by another. 0, or -EIO with
- * the fault recorded. */
-static int check_extras(struct ext2_check *c)
+/**
+ * Settle each directory one of whose names the walk from the root would
+ * clear (`check_extra`) and which no other name reached: its `..` names a
+ * directory that does not name it, or that no path reaches. A stop leaves
+ * one when a rename took the directory from a parent before the name there,
+ * or the parent's own, reached the disk. The name that is there stays: it
+ * is given the directory (`c->given`), for a walk from the start
+ * (`check_again`), which then walks it and counts it in its parent. Each
+ * such walk reaches a level deeper, so that no more are made than the levels
+ * the check walks. With two such names nothing says which stays, a fault. 1
+ * when a name was given a directory, 0 when there is none, or -EIO with the
+ * fault recorded.
+ */
+static int check_settle(struct ext2_check *c)
 {
-    const struct ext2_fix *fix;
+    struct ext2_fix *fix, *other, **at = &c->fix;
+    int again = 0;
 
-    for (fix = c->fix; fix; fix = fix->next) {
-        if (fix->extra && !seen_test(c, fix->ino)) {
-            return check_fault(c, fix->ino, "a second entry that is not the parent");
+    while ((fix = *at) != 0) {
+        if (!fix->extra || seen_test(c, fix->ino)) {
+            at = &fix->next;
+            continue;
         }
+        for (other = fix->next; other; other = other->next) {
+            if (other->extra && other->ino == fix->ino) {
+                return check_fault(c, fix->ino, "a directory with two names and the .. of neither");
+            }
+        }
+        /* `fix_tail` may dangle; the next walk starts a new list. */
+        *at = fix->next;
+        fix->next = c->given;
+        c->given = fix;
+        again = 1;
     }
-    return 0;
+    return again;
 }
 
 /**
@@ -849,7 +929,7 @@ static int check_child(struct ext2_check *c, uint32_t ino, uint32_t dir, uint32_
     type = n->mode & S_IFMT_;
     link = c->root != 0 ? check_link_find(c, ino) : 0;
     if (type == S_IFDIR_) {
-        rc = check_extra(c, n, dir);
+        rc = check_extra(c, n, dir, depth);
         if (rc != 0) {
             return rc;
         }
@@ -903,7 +983,8 @@ static int check_child(struct ext2_check *c, uint32_t ino, uint32_t dir, uint32_
 /**
  * Check entry `entry`, 0 or 1, of directory `ino`, read into `raw` with the
  * first two bytes of its name: `.` naming the directory, and `..` naming
- * `parent`, or any inode when `parent` is 0, an orphan directory's, whose
+ * `parent`, unless the check sets it to that (`check_extra`), or any inode
+ * when `parent` is 0, an orphan directory's, whose
  * `..` is kept in its record and judged once every directory is walked, by
  * `check_child` when an entry names the directory and by
  * `check_orphan_parents` otherwise. 0, or -EIO with the fault recorded.
@@ -920,7 +1001,8 @@ static int check_dots(struct ext2_check *c, uint32_t ino, uint32_t parent, uint3
         }
         return 0;
     }
-    if ((parent != 0 && eino != parent) || nlen != 2 || raw[8] != '.' || raw[9] != '.') {
+    if ((parent != 0 && eino != parent && check_given(c, ino) != parent) || nlen != 2 ||
+        raw[8] != '.' || raw[9] != '.') {
         return check_fault(c, ino, "a second entry that is not the parent");
     }
     link = parent == 0 ? check_link_find(c, ino) : 0;
@@ -1258,14 +1340,14 @@ static int check_orphan_parent(struct ext2_check *c, const struct ext2_link *lin
         }
     } else if (link->holes) {
         return check_fault(c, link->ino, "a hole in a directory");
-    } else if (link->expect != 2 + link->subdirs) {
+    } else if (link->expect < 2 + link->subdirs || link->expect > 2 + link->subdirs + link->gone) {
         return check_fault(c, link->ino, "a directory link count that does not match its entries");
-    } else if (link->parent == EXT2_ROOT_INO) {
-        return 0;
     } else {
         up = check_link_find(c, link->parent);
-        if (up && up->dir) {
-            return 0;
+        if (link->parent == EXT2_ROOT_INO || (up && up->dir)) {
+            return link->expect != 2 + link->subdirs
+                       ? check_count_add(c, link->ino, link->expect, 2 + link->subdirs)
+                       : 0;
         }
     }
     return check_fault(c, link->ino, "an orphan directory whose .. names no orphan directory");
@@ -1310,7 +1392,8 @@ static void check_keep_parents(struct ext2_check *c, const struct ext2_link *lin
  * finds no orphan directory. It is kept as one that holds entries is.
  *
  * Any other is kept, its count, which must be two plus its subdirectories,
- * as it is, and its `..` must name the root or a directory of an orphan
+ * as it is, but for the names of directories the check clears in it, which
+ * leave the count, and its `..` must name the root or a directory of an orphan
  * tree (`check_orphan_dirs`), which keeps a record: inodes no path from the
  * root reaches, so that no unlink, rmdir or rename frees them while the
  * kept directory names them, and the root, which none frees. Anything else
@@ -1447,9 +1530,10 @@ static void check_node_links(struct ext2_mount *em, uint32_t ino, uint32_t links
  * through the cache, as the bitmaps' repairs are written, and log each:
  * `ext2: check: SOURCE: inode N: unused, its entry in directory D cleared`
  * for an inode number cleared, or `a directory with two names, the one in
- * directory D cleared`, `ext2: check: SOURCE: inode N: its entry in
- * directory D of another type, type set` for a type byte set, and `ext2:
- * check: SOURCE: inode N: link count W, set to L` for a count. 0, or the
+ * directory D cleared`, `ext2: check: SOURCE: inode N: its .. not the
+ * directory that names it, set to D` for a `..`, `ext2: check: SOURCE: inode N:
+ * its entry in directory D of another type, type set` for a type byte set, and
+ * `ext2: check: SOURCE: inode N: link count W, set to L` for a count. 0, or the
  * -errno of a failed write.
  */
 static int check_fixes(struct ext2_check *c)
@@ -1474,7 +1558,9 @@ static int check_fixes(struct ext2_check *c)
             continue;
         }
         if (fix->ft == 0) {
+            LE32_PUT(raw, fix->up ? fix->dir : 0);
             rc = ext2_write_bytes(em, fix->at, raw, 4, WRITE_THROUGH | WRITE_KIND(READ_DATA));
+            LE32_PUT(raw, 0);
         } else {
             raw[0] = (uint8_t)fix->ft;
             rc = ext2_write_bytes(em, fix->at + 7, raw, 1, WRITE_THROUGH | WRITE_KIND(READ_DATA));
@@ -1483,7 +1569,11 @@ static int check_fixes(struct ext2_check *c)
         if (rc != 0) {
             return rc;
         }
-        if (fix->extra) {
+        if (fix->up) {
+            klog(KLOG_WARN, "ext2",
+                 "check: %s: inode %d: its .. not the directory that names it, set to %d",
+                 em->mnt->source, (int)fix->ino, (int)fix->dir);
+        } else if (fix->extra) {
             klog(KLOG_WARN, "ext2",
                  "check: %s: inode %d: a directory with two names, the one in directory %d cleared",
                  em->mnt->source, (int)fix->ino, (int)fix->dir);
@@ -1597,45 +1687,17 @@ static int check_stopped(struct ext2_check *c, uint64_t free_blocks, uint64_t fr
 }
 
 /**
- * Check a volume whose valid bit is clear or whose error bit is set, at a
- * writable mount or remount, before it is written, as the section above
- * says: the structural blocks and the reserved inodes below `s_first_ino`
- * marked first, then the tree walked from the root, the orphans and their
- * entries, the link counts compared, and the bitmaps, the entries to repair
- * recorded on the way.
- *
- * Returns 0 when the check ends, and the volume may be mounted writable, as
- * Linux's ext2 mounts any volume it supports whatever its state
- * (`ext2_setup_super`): it writes the entries it repairs (`check_fixes`),
- * the bits it set of blocks files name and of live orphans and the
- * recounted free counts to the directories, the bitmaps, the descriptors
- * and the superblock, with the error bit set when blocks were
- * lost, inodes orphaned, an empty orphan directory's count set to 0 among
- * them, regular files or directories left with a size or `i_blocks` that
- * does not match their pointers or attribute blocks left counting inodes
- * that no longer name them.
- *
- * Returns 1 when the check stops, and the volume must stay read-only
- * (`check_stopped`): a fault is logged as `ext2: check: inode N: WHY` and
- * sets the error bit on the disk; a limit of the check's, its workspace
- * among them, is logged by name and leaves the state as it is. Either then
- * logs `ext2: SOURCE: read-only with errors, run e2fsck` or `ext2: SOURCE:
- * read-only unchecked, run e2fsck`. -errno when the device failed.
+ * Mark the structural blocks and the reserved inodes below `s_first_ino`,
+ * walk the tree from the root and settle the directories it left to their
+ * one name (`check_settle`). 1 when the walk is to be made again, 0, or
+ * -EIO with the fault recorded or for a failed read.
  */
-static int check_volume(struct ext2_mount *em)
+static int check_tree(struct ext2_check *c)
 {
-    struct ext2_check *c;
-    uint64_t free_blocks = em->free_blocks, free_inodes = em->free_inodes;
+    struct ext2_mount *em = c->em;
     uint32_t g, ino;
     int rc;
 
-    c = check_state(em);
-    if (!c) {
-        klog(KLOG_WARN, "ext2", "check: no memory for the %d KiB of workspace the volume needs",
-             (int)((fat_walk_bytes(em->blocks) + (em->inodes + 7) / 8 + sizeof(*c)) / 1024));
-        check_readonly(em, 1);
-        return 1;
-    }
     for (g = 0; g < em->groups; g++) {
         const uint8_t *gd = em->gd + g * 32;
         uint32_t lo = em->first_data + g * em->bpg, b;
@@ -1669,13 +1731,89 @@ static int check_volume(struct ext2_mount *em)
     if (rc == 0) {
         rc = check_dir(c, EXT2_ROOT_INO, EXT2_ROOT_INO, 0);
     }
-    if (rc == 0) {
-        rc = check_extras(c);
+    return rc != 0 ? rc : check_settle(c);
+}
+
+/**
+ * Make the check's state and both bitmaps what they were before the walk,
+ * but for the directories `check_settle` gave a name (`c->given`), for
+ * another. 0, or -EIO with the check's limit recorded when the memory of the
+ * block bitmap, which is given back and taken again, went elsewhere.
+ */
+static int check_again(struct ext2_check *c)
+{
+    struct ext2_mount *em = c->em;
+    struct ext2_fix *given = c->given;
+    uint8_t *seen = c->seen;
+
+    check_walk_free(c);
+    k_memset(c, 0, sizeof(*c));
+    k_memset(seen, 0, (em->inodes + 7) / 8);
+    c->em = em;
+    c->given = given;
+    c->seen = seen;
+    c->fix_tail = &c->fix;
+    fat_walk_release();
+    if (fat_walk_acquire(em->blocks) != 0) {
+        c->unmarked = 1;
+        return check_limit(c, 0, "no memory to walk the volume again");
+    }
+    return 0;
+}
+
+/**
+ * Check a volume whose valid bit is clear or whose error bit is set, at a
+ * writable mount or remount, before it is written, as the section above
+ * says: the structural blocks and the reserved inodes below `s_first_ino`
+ * marked first, then the tree walked from the root, the orphans and their
+ * entries, the link counts compared, and the bitmaps, the entries to repair
+ * recorded on the way.
+ *
+ * Returns 0 when the check ends, and the volume may be mounted writable, as
+ * Linux's ext2 mounts any volume it supports whatever its state
+ * (`ext2_setup_super`): it writes the entries it repairs (`check_fixes`),
+ * the bits it set of blocks files name and of live orphans and the
+ * recounted free counts to the directories, the bitmaps, the descriptors
+ * and the superblock, with the error bit set when blocks were
+ * lost, inodes orphaned, an empty orphan directory's count set to 0 among
+ * them, regular files or directories left with a size or `i_blocks` that
+ * does not match their pointers or attribute blocks left counting inodes
+ * that no longer name them.
+ *
+ * Returns 1 when the check stops, and the volume must stay read-only
+ * (`check_stopped`): a fault is logged as `ext2: check: inode N: WHY` and
+ * sets the error bit on the disk; a limit of the check's, its workspace
+ * among them, is logged by name and leaves the state as it is. Either then
+ * logs `ext2: SOURCE: read-only with errors, run e2fsck` or `ext2: SOURCE:
+ * read-only unchecked, run e2fsck`. -errno when the device failed.
+ */
+static int check_volume(struct ext2_mount *em)
+{
+    struct ext2_check *c;
+    uint64_t free_blocks = em->free_blocks, free_inodes = em->free_inodes;
+    uint32_t g;
+    int rc;
+
+    c = check_state(em);
+    if (!c) {
+        klog(KLOG_WARN, "ext2", "check: no memory for the %d KiB of workspace the volume needs",
+             (int)((fat_walk_bytes(em->blocks) + (em->inodes + 7) / 8 + sizeof(*c)) / 1024));
+        check_readonly(em, 1);
+        return 1;
+    }
+    rc = check_tree(c);
+    while (rc == 1) {
+        rc = check_again(c);
+        if (rc == 0) {
+            rc = check_tree(c);
+        }
     }
     if (rc == 0) {
         rc = check_bitmaps(c);
     }
-    fat_walk_release();
+    if (!c->unmarked) {
+        fat_walk_release();
+    }
     if (rc == -ENOMEM && c->link_nomem && !c->fault) {
         (void)check_limit(c, 0, "no memory to count the hard links and orphans");
     }
