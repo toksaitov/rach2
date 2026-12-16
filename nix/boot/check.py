@@ -664,33 +664,55 @@ def case_kept_refused(m):
     m.off()
 
 
-def cuts(m, command, outcomes, least):
+def pinned(m, pair):
+    """Fail when a record's generation has the pin of another, or, with `pair`,
+    when g1 and g2 are not the running generation and the fallback, each with
+    its pin."""
+    said = m.do("for n in running candidate fallback; do f=/etc/rach2/generation.$n;"
+                " [ $n != running ] || f=/etc/rach2/generation;"
+                " echo \"$n:$(cat $f 2> /dev/null):$(readlink /nix/var/nix/gcroots/rach2/$n)\";"
+                " done")
+    kept = {n: (path, pin) for n, path, pin in re.findall("(?m)^([a-z]+):(.*):(.*)$", said)}
+    for name, (path, pin) in kept.items():
+        if path and pin and path != pin:
+            raise Failed("the pin of %s is another's: %s" % (name, said))
+    if pair and (sorted(kept[n][0] for n in ("running", "fallback")) != [GEN["g1"], GEN["g2"]] or
+                 not kept["running"][1] or not kept["fallback"][1]):
+        raise Failed("g1 and g2 are not both kept: " + said)
+
+
+def cuts(m, command, least, record="candidate", pair=False):
     """Cut the power before each step of `command` in turn, until it runs to its
-    end, and after each cut see a generation of `outcomes` come up, pass and
-    stay. The state before each round is g1 running and g2 published or not,
-    as the caller's `command` needs. Fewer than `least` steps is a failure."""
+    end, and after each cut see one of g1 and g2 come up, pass and start
+    again at the boot after it. The state before each round is g1 running and
+    g2 published or not, as the caller's `command` needs, whose "reboot" starts
+    g2 from `record`. After each cut the records must be as `pinned` says.
+    Fewer than `least` cuts is a failure."""
     steps = 0
     while True:
         steps += 1
         for line in command[:-1]:
-            m.do(line) if line != "reboot" else (m.reboot(), m.up("g2", "candidate"))
+            m.do(line) if line != "reboot" else (m.reboot(), m.up("g2", record))
         m.type("set -- %s; cut %d \"$@\"" % (command[-1], steps))
-        if m.expect("(?m)^(CUT|UNCUT)$").group() == "UNCUT":
+        # A command that fails ends its shell with neither word.
+        if m.expect("(?m)^(CUT|UNCUT)$", never="(?m)^DONE$").group() == "UNCUT":
             m.expect("(?m)^DONE$")
             break
         m.cut()
         m.start()
         name = m.expect("generation (g[0-9]) up, pid 1, record").group(1)
         m.expect("\n")
-        if name not in outcomes:
+        if name not in ("g1", "g2"):
             raise Failed("step %d: generation %s came up" % (steps, name))
         said = m.do("tool healthy")
         if "healthy: " not in said:
             raise Failed("step %d: healthy said: %s" % (steps, said))
+        pinned(m, pair)
         m.reboot()
         again = m.expect("generation (g[0-9]) up, pid 1, record own").group(1)
-        if again not in outcomes:
-            raise Failed("step %d: generation %s stayed" % (steps, again))
+        if again != name:
+            raise Failed("step %d: generation %s passed, and then %s came up"
+                         % (steps, name, again))
         print("check:   cut at step %d: %s, then %s" % (steps, name, again), flush=True)
         # Back to g1 for the next round.
         m.healthy(again)
@@ -699,21 +721,21 @@ def cuts(m, command, outcomes, least):
             m.reboot()
             m.up("g1", "candidate")
             m.healthy("g1")
-    if steps < least:
+    if steps - 1 < least:
         raise Failed("only %d steps were cut" % (steps - 1))
 
 
 def case_cut_publish(m):
     """Power lost at each step of publishing a generation."""
     m.install()
-    cuts(m, ["publish " + GEN["g2"]], ("g1", "g2"), 6)
+    cuts(m, ["publish " + GEN["g2"]], 5)
     m.off()
 
 
 def case_cut_healthy(m):
     """Power lost at each step of recording that a candidate passed."""
     m.install()
-    cuts(m, ["tool publish " + GEN["g2"], "reboot", "healthy"], ("g1", "g2"), 11)
+    cuts(m, ["tool publish " + GEN["g2"], "reboot", "healthy"], 10)
     m.off()
 
 
@@ -758,7 +780,7 @@ def main(args):
     names = [a for a in args if a not in ("--keep", "--patient")]
     if names == ["--list"]:
         for name, f in cases.items():
-            print("%-18s %s" % (name, f.__doc__))
+            print("%-18s %s" % (name, " ".join(f.__doc__.split())))
         return 0
     if [n for n in names if n not in cases]:
         print("usage: check.py [--keep] [--patient] [--list | CASE ...]", file=sys.stderr)

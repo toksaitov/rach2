@@ -195,7 +195,7 @@
       "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3"], "features": {}},
       "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its overlay of the disk, both of which the program keeps after a failure"},
       "assertions": [
-        {"assertion_id": "passed", "checks": "after a cut before each of the steps that reach the disk, the old or the new generation starts, passes its checks and stays, with the store and the user's file whole", "source": "program"}
+        {"assertion_id": "passed", "checks": "after a cut before each of the steps that reach the disk, the old or the new generation starts and passes its checks, the same one starts at the boot after it, with the store and the user's file whole", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},
@@ -247,7 +247,7 @@
       "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3"], "features": {}},
       "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its overlay of the disk, both of which the program keeps after a failure"},
       "assertions": [
-        {"assertion_id": "passed", "checks": "after a cut before each of the steps that reach the disk, the old or the new generation starts, passes its checks and stays, with the store and the user's file whole", "source": "program"}
+        {"assertion_id": "passed", "checks": "after a cut before each of the steps that reach the disk, the old or the new generation starts and passes its checks, the same one starts at the boot after it, with the store and the user's file whole", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},

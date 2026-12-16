@@ -349,7 +349,7 @@
       "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "debugfs", "e2fsck", "sfdisk"], "features": {}},
       "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its disk, both of which the program keeps after a failure"},
       "assertions": [
-        {"assertion_id": "passed", "checks": "after every cut the old or the new generation starts, passes and stays, and at least five steps were cut", "source": "program"}
+        {"assertion_id": "passed", "checks": "after every cut the old or the new generation starts and passes, the same one starts at the boot after it, each record has its own pin, and at least five steps were cut", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},
@@ -377,7 +377,7 @@
       "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "debugfs", "e2fsck", "sfdisk"], "features": {}},
       "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its disk, both of which the program keeps after a failure"},
       "assertions": [
-        {"assertion_id": "passed", "checks": "after every cut the old or the new generation starts, passes and stays, and at least ten steps were cut", "source": "program"}
+        {"assertion_id": "passed", "checks": "after every cut the old or the new generation starts and passes, the same one starts at the boot after it, each record has its own pin, and at least ten steps were cut", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},
