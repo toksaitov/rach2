@@ -6,16 +6,17 @@
 # It follows the references of PATHs through the caches' records to the store
 # paths that are not installed yet, and adds up what they take unpacked, from
 # the listing the cache has of each archive: every file in whole blocks, the
-# blocks that map a large file, directories, long symbolic links, inodes, and
-# the paths' rows in Nix's database. Nix unpacks an archive as it arrives and
-# keeps no packed copy, so the only other temporary space is that of a path
-# which Nix begins again, for which the largest one is counted twice. Nothing
-# is taken off for the system or the generation the new one replaces, since
-# both stay until they are collected.
+# blocks that map a large file, directories by the names in them, long symbolic
+# links, inodes, and the paths' rows in Nix's database. Nix unpacks an archive
+# as it arrives and keeps no packed copy, so the only other temporary space is
+# that of a path which Nix begins again, for which the largest one is counted
+# twice. Nothing is taken off for the system or the generation the new one
+# replaces, since both stay until they are collected.
 #
 # NixOS's cache keeps many listings compressed, and zstd reads them. A path
-# whose listing is missing or cannot be read to its end counts for the most
-# files and blocks that an archive of its size can hold.
+# whose listing is missing, cannot be read to its end or has a part that is not
+# understood counts for the most files and blocks that an archive of its size
+# can hold.
 #
 # With a COMMAND, it holds a lock while the command runs, so that two
 # installations cannot both count the same free space.
@@ -206,9 +207,10 @@ fi
 # A listing counts only when it is one whole JSON text, read string by string,
 # so that a comma or a brace in a name or a link's target is no delimiter; what
 # it lacks is not known otherwise, since a cut can fall after any object inside
-# it. Without one the path counts for the most that its archive's size allows:
-# an empty file takes 160 bytes of an archive, and a directory, the least that
-# has a block, 168.
+# it. It must also say of each file what it is, in keys without an escape, as
+# Nix writes them. Without such a listing the path counts for the most that its
+# archive's size allows: an empty file takes 160 bytes of an archive, and a
+# directory, the least that has a block, 168.
 LC_ALL=C awk -v info="$work/info/" -v list="$work/list/" '
     BEGIN { BACK = sprintf("%c", 1); QUOTE = sprintf("%c", 2) }
 
@@ -241,6 +243,29 @@ LC_ALL=C awk -v info="$work/info/" -v list="$work/list/" '
         return good && done && files > 0
     }
 
+    # mapping N: the blocks that map a file of N blocks on ext2. Its inode names
+    # 12 of them, then a block that names 1024, a block that names 1024 such
+    # blocks, and one that names 1024 of those.
+    function mapping(n) {
+        n -= 12
+        if (n <= 0) return 0
+        n -= 1024
+        if (n <= 0) return 1
+        if (n <= 1048576) return 2 + int((n + 1023) / 1024)
+        n -= 1048576
+        return 1027 + int((n + 1048575) / 1048576) + int((n + 1023) / 1024)
+    }
+
+    # directory BYTES MOST: no fewer blocks than a directory takes whose
+    # entries have BYTES bytes in all and at most MOST each. No entry crosses a
+    # block, so ext2 leaves less than MOST at the end of one. ext4 takes more:
+    # it keeps 12 bytes of each block, splits a full one in two, to within half
+    # an entry, and has one more to find them by.
+    function directory(bytes, most,   n) {
+        n = bytes <= 4084 ? 1 : int(bytes / (2036 - 1.5 * most)) + 2
+        return n + mapping(n)
+    }
+
     # value: say whether a value may come next.
     function value() {
         return want == "value" || want == "value]"
@@ -258,9 +283,12 @@ LC_ALL=C awk -v info="$work/info/" -v list="$work/list/" '
 
     # text S: take the string S, without its quotes, as a key or a value. Its
     # length in bytes is at most its length with each escape counted as the
-    # bytes of what it stands for, three for a \u of one UTF-16 unit. Of an
-    # object, the members "type" and "target" are strings and "size" a whole
-    # number; a file of such a name is a key whose value is an object.
+    # bytes of what it stands for, three for a \u of one UTF-16 unit. Of a
+    # file, the members "type" and "target" are strings and "size" a whole
+    # number. A key of "entries" is a name, whose entry in the directory is 8
+    # bytes and the name, in whole words, and which no volume takes with more
+    # than 255 characters. Any other key may have no escape left, since it
+    # could spell one of these members.
     function text(s,   t, bytes) {
         bytes = length(s)
         if (index(s, "\\")) {
@@ -271,9 +299,17 @@ LC_ALL=C awk -v info="$work/info/" -v list="$work/list/" '
             if (index(t, "\\")) good = 0
         }
         if (want == "key" || want == "key}") {
+            if (role[depth] == "entries") {
+                bytes = int((bytes + 11) / 4) * 4
+                names[depth] += bytes
+                if (bytes > longest[depth]) longest[depth] = bytes
+                if (bytes > 1024) good = 0
+            } else if (index(s, "\\")) {
+                good = 0
+            }
             mkey[depth] = s
             want = "colon"
-        } else if (!value()) {
+        } else if (!value() || role[depth] == "entries") {
             good = 0
         } else {
             if (kind[depth] == "{") {
@@ -285,13 +321,46 @@ LC_ALL=C awk -v info="$work/info/" -v list="$work/list/" '
         }
     }
 
+    # part T: the role of the value that T begins: the "file" that is the root
+    # or a value of "entries", the "entries" of a file, or neither.
+    function part(t) {
+        if (role[depth] == "entries" || (depth == 1 && mkey[1] == "root")) {
+            if (t != "{") good = 0
+            return "file"
+        }
+        if (role[depth] == "file" && mkey[depth] == "entries") {
+            if (t != "{") good = 0
+            return "entries"
+        }
+        return ""
+    }
+
+    # add: add up the file whose object ends. What it lacks would count for
+    # nothing, so a file of no known type, or without the member that its type
+    # has, spoils the listing. An inode holds a link of up to 59 bytes itself.
+    function add(   n) {
+        files++
+        if (mtype[depth] == "directory" && names[depth] > 0) {
+            blocks += directory(names[depth], longest[depth])
+        } else if (mtype[depth] == "regular" && msize[depth] != "") {
+            n = int((msize[depth] + 4095) / 4096)
+            blocks += n + mapping(n)
+        } else if (mtype[depth] == "symlink" && mtarget[depth] != "") {
+            if (mtarget[depth] > 59) blocks++
+        } else {
+            good = 0
+        }
+    }
+
     # token T: take T, a token outside strings.
-    function token(t,   n) {
+    function token(t,   as) {
         if (t == "{" || t == "[") {
             if (!value()) good = 0
+            as = part(t)
             kind[++depth] = t
-            mkey[depth] = mtype[depth] = ""
-            msize[depth] = mtarget[depth] = 0
+            role[depth] = as
+            mkey[depth] = mtype[depth] = msize[depth] = mtarget[depth] = ""
+            names[depth] = longest[depth] = 0
             want = t == "{" ? "key}" : "value]"
         } else if (t == "}" || t == "]") {
             if (depth == 0 || kind[depth] != (t == "}" ? "{" : "[") ||
@@ -299,12 +368,12 @@ LC_ALL=C awk -v info="$work/info/" -v list="$work/list/" '
                 good = 0
                 return
             }
-            if (mtype[depth] ~ /^(directory|regular|symlink)$/) files++
-            if (mtype[depth] == "directory") blocks++
-            n = int((msize[depth] + 4095) / 4096)
-            blocks += n + (n > 12 ? int((n + 1023) / 1024) : 0)
-            # An inode holds a link of up to 59 bytes itself.
-            if (mtarget[depth] > 59) blocks++
+            if (role[depth] == "file") add()
+            if (role[depth] == "entries") {
+                # The entries `.` and `..` have 12 bytes each.
+                names[depth - 1] = names[depth] + 24
+                longest[depth - 1] = longest[depth]
+            }
             depth--
             ended()
         } else if (t == ":") {
@@ -316,6 +385,7 @@ LC_ALL=C awk -v info="$work/info/" -v list="$work/list/" '
         } else if (!value() || t !~ /^(-?(0|[1-9][0-9]*)([.][0-9]+)?([eE][-+]?[0-9]+)?|true|false|null)$/) {
             good = 0
         } else {
+            if (role[depth] == "entries") good = 0
             if (kind[depth] == "{") {
                 if (mkey[depth] == "type" || mkey[depth] == "target") good = 0
                 if (mkey[depth] == "size") {
