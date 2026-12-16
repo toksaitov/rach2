@@ -26,7 +26,7 @@ The store case on the testing host, with x86-64 guests under QEMU's TCG, shares 
 
 * `start` returns once virtiofsd listens, with status 0. Its `-w` comes before a directory alone, never before store paths. It fails, with status 1 and a line `share: DETAIL` on standard error, when STATE exists, a path is not in `/nix/store` or is a derivation, the closure holds a derivation, virtiofsd does not build, or it ends before it listens. A wrong usage is status 2.
 * `qemu` prints the device's arguments, `-chardev socket,id=share-TAG,...` and `-device vhost-user-fs-pci,...,tag=TAG,id=fs-TAG`, so that QMP's `device_del` names the device as `fs-TAG` and `chardev-remove` its socket as `share-TAG`.
-* `stop` ends virtiofsd, removes the roots, the socket and the export's mount point, and leaves STATE with virtiofsd's log for the caller to remove. It does nothing for a STATE that is not there.
+* `stop` checks the daemon's boot and start time and uses a Linux pidfd to signal it and wait for its exit before removing the roots, the socket and the export's mount point. A daemon that has already gone needs no signal. If its identity cannot be read or it does not exit, `stop` fails and keeps the roots. An old PID-only record needs manual cleanup after the caller confirms that its daemon has ended. On success STATE keeps virtiofsd's log for the caller to remove. It does nothing for a STATE that is not there.
 * `RACH2_VIRTIOFSD` names a virtiofsd to run in place of the pinned one, which `start` otherwise builds with `nix-build` and holds by the link STATE/virtiofsd.
 
 ## Design

@@ -96,11 +96,7 @@ while IFS= read -r line; do
             fi
             ;;
         *"VIRTIOFS STOP"*)
-            daemon=$(cat "$work/share/pid")
-            kill "$daemon"
-            while kill -0 "$daemon" 2> /dev/null; do
-                sleep 0.1
-            done
+            python3 -I "$repo/tools/etude/virtiofs/daemon.py" terminate "$work/share" SIGTERM
             printf 'k\n' >&3
             ;;
     esac

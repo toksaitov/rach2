@@ -215,11 +215,8 @@ need(host == lines, 'host lines %d of %d' % (host, lines))
 # step_kill: kill virtiofsd, and find every answered record of `durable`.
 step_kill()
 {
-    daemon=$(cat "$work/one/pid")
-    kill -KILL "$daemon"
-    while kill -0 "$daemon" 2> /dev/null; do
-        sleep 0.1
-    done
+    python3 -I "$repo/tools/etude/virtiofs/daemon.py" terminate "$work/one" SIGKILL ||
+        return 1
     py "durable(16)"
 }
 

@@ -158,7 +158,8 @@ expect b "STORE READY b"
 for name in a b; do
     eval "uid=\$uid_$name"
     for pid in "$work/$name.qemu" "$work/$name/store/pid" "$work/$name/tree/pid"; do
-        [ "$(stat -c %u "/proc/$(cat "$pid")")" = "$uid" ] || fail "${pid#"$work/"} is not $uid's"
+        read -r process _ < "$pid"
+        [ "$(stat -c %u "/proc/$process")" = "$uid" ] || fail "${pid#"$work/"} is not $uid's"
     done
 done
 echo "virtiofs: accounts: guests of users $uid_a and $uid_b run $hello/bin/hello from one store"
