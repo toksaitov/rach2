@@ -15,6 +15,7 @@
 #define PMTU_AGE     (600u * TICK_HZ)
 
 struct pmtu {
+    const struct netns *ns; /* the network namespace of the path (`ip_ns`) */
     uint32_t dst;
     uint32_t mtu;     /* bytes, IPv4 header included; 0 for a free entry */
     uint32_t expires; /* kernel_ticks at which the estimate ages out */
@@ -22,8 +23,8 @@ struct pmtu {
 
 static struct pmtu pmtu_table[PMTU_ENTRIES];
 
-/** The entry of `dst`, or NULL; an entry found aged out is freed on the
- * way. */
+/** The entry of `dst` in the namespace `ip_ns`, or NULL; an entry found
+ * aged out is freed on the way. */
 static struct pmtu *pmtu_find(uint32_t dst)
 {
     int i;
@@ -38,7 +39,7 @@ static struct pmtu *pmtu_find(uint32_t dst)
             e->mtu = 0;
             continue;
         }
-        if (e->dst == dst) {
+        if (e->dst == dst && e->ns == ip_ns) {
             return e;
         }
     }
@@ -91,6 +92,7 @@ void ip_pmtu_lower(uint32_t dst, uint32_t mtu)
             e = t;
         }
     }
+    e->ns = ip_ns;
     e->dst = dst;
     e->mtu = mtu;
     e->expires = (uint32_t)kernel_ticks + PMTU_AGE;
