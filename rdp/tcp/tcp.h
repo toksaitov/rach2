@@ -7,6 +7,7 @@
 #define RDP_TCP_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 /* The most listening sockets one address can give: IPv6 and IPv4. */
 #define RDP_TCP_MAX_LISTEN 4
@@ -27,6 +28,9 @@ void rdp_tcp_tune(int fd);
 
 /** Write the peer's address and port, as "ADDR:PORT", to `buf`. */
 void rdp_tcp_peer(int fd, char *buf, size_t size);
+
+/** The peer's address alone, an IPv4 one mapped into IPv6; zero if unknown. */
+void rdp_tcp_address(int fd, uint8_t addr[16]);
 
 /** The port a socket is bound to, which port 0 lets the kernel choose. */
 int rdp_tcp_port(int fd);

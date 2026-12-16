@@ -4,7 +4,11 @@
  * sound card and a microphone of its own, and a script of actions and
  * checks.
  *
- * Usage: rdp-probe [-p] [-e COMMAND]... [--] FREERDP-OPTIONS...
+ * Usage: rdp-probe [-p] [-c] [-e COMMAND]... [--] FREERDP-OPTIONS...
+ *
+ * With -c the client has the Core Input channel, which FreeRDP's client does
+ * not, and sends its keyboard and pointer there once the server takes it, as
+ * Windows' client does.
  *
  * The commands run in order once the client is connected; rdp-probe exits
  * 0 when every check passed, 1 at the first that failed, 2 when the
@@ -44,6 +48,7 @@
  *                          of 16 pixels at most 16 stray by more than 96,
  *                          which a lost letter or mark exceeds
  *   run COMMAND            run a shell command and fail when it fails
+ *   core-input [MS]        wait until the server took the Core Input channel
  *   reconnected [MS]       wait until the client reconnected by itself
  *   end [ERRINFO] [MS]     wait until the server ends the connection,
  *                          with that reason when given
@@ -67,6 +72,7 @@
 #include <freerdp/client/cmdline.h>
 #include <freerdp/client/disp.h>
 #include <freerdp/client/rdpsnd.h>
+#include <freerdp/dvc.h>
 #include <freerdp/freerdp.h>
 #include <freerdp/gdi/gdi.h>
 #include <freerdp/scancode.h>
@@ -103,7 +109,8 @@ static uint64_t mic_bytes;
 static struct probe *probe;
 static const char *cmds[MAX_COMMANDS];
 static int ncmds;
-static int patient; /* -p: the checks have no time limit */
+static int patient;    /* -p: the checks have no time limit */
+static int core_input; /* -c: the client has the Core Input channel */
 
 /** Milliseconds of the monotonic clock. */
 static uint64_t now_ms(void)
@@ -294,9 +301,147 @@ static UINT VCAPITYPE mic_entry(PFREERDP_AUDIN_DEVICE_ENTRY_POINTS ep)
     return ep->pRegisterAudinDevice(ep->plugin, &m->dev);
 }
 
+/* The Core Input channel ([MS-RDPECI]): once the server answered, the events
+ * that FreeRDP's client would send on the main connection go there. */
+
+#define CORE_INPUT "Microsoft::Windows::RDS::CoreInput"
+
+/** The channel's plug-in, the interfaces that FreeRDP calls first. */
+static struct core {
+    IWTSPlugin plugin;
+    IWTSListenerCallback listener;
+    IWTSVirtualChannelCallback callback;
+    IWTSVirtualChannel *channel;
+    rdpInput saved; /* the main connection's way, for when the channel goes */
+    int ready;
+} core;
+
+/** Send one event: its type and flags in a byte, then its fields. */
+static BOOL core_send(unsigned type, unsigned flags, const void *fields, size_t len)
+{
+    BYTE m[16] = {0x03, 0x03, 1, 0};
+
+    m[4] = (BYTE)(type << 5 | flags);
+    memcpy(m + 5, fields, len);
+    return core.channel->Write(core.channel, (ULONG)(5 + len), m, NULL) == CHANNEL_RC_OK;
+}
+
+/** The channel's flags of a key, from the main connection's. */
+static unsigned core_flags(UINT16 f)
+{
+    return (f & KBD_FLAGS_RELEASE ? 1u : 0) | (f & KBD_FLAGS_EXTENDED ? 2u : 0) |
+           (f & KBD_FLAGS_EXTENDED1 ? 4u : 0);
+}
+
+/** Send a key by its scan code. */
+static BOOL core_key(rdpInput *in, UINT16 flags, UINT8 code)
+{
+    (void)in;
+    return core_send(0, core_flags(flags), &code, 1);
+}
+
+/** Send a key by its character. */
+static BOOL core_unicode(rdpInput *in, UINT16 flags, UINT16 code)
+{
+    (void)in;
+    return core_send(4, core_flags(flags), &code, 2);
+}
+
+/** Send a pointer's event. */
+static BOOL core_mouse(rdpInput *in, UINT16 flags, UINT16 x, UINT16 y)
+{
+    UINT16 f[3] = {flags, x, y};
+
+    (void)in;
+    return core_send(1, 0, f, sizeof(f));
+}
+
+/** The server's answer: from now on the input goes by the channel. */
+static UINT core_received(IWTSVirtualChannelCallback *cb, wStream *s)
+{
+    rdpInput *in = probe->common.context.input;
+    const BYTE *p = Stream_ConstPointer(s);
+
+    (void)cb;
+    if (Stream_GetRemainingLength(s) < 4 || p[0] != 0x03 || p[1] != 0x02 || core.ready)
+        return CHANNEL_RC_OK;
+    core.saved = *in;
+    in->KeyboardEvent = core_key;
+    in->UnicodeKeyboardEvent = core_unicode;
+    in->MouseEvent = core_mouse;
+    __atomic_store_n(&core.ready, 1, __ATOMIC_SEQ_CST);
+    return CHANNEL_RC_OK;
+}
+
+/** The channel is open: ask the server to take input there. */
+static UINT core_open(IWTSVirtualChannelCallback *cb)
+{
+    static const BYTE request[16] = {0x03, 0x01, 0, 0, 0, 1, 0, 1};
+
+    (void)cb;
+    return core.channel->Write(core.channel, sizeof(request), request, NULL);
+}
+
+/** The channel went: the input goes by the main connection again. */
+static UINT core_closed(IWTSVirtualChannelCallback *cb)
+{
+    rdpInput *in = probe->common.context.input;
+
+    (void)cb;
+    if (__atomic_exchange_n(&core.ready, 0, __ATOMIC_SEQ_CST)) {
+        in->KeyboardEvent = core.saved.KeyboardEvent;
+        in->UnicodeKeyboardEvent = core.saved.UnicodeKeyboardEvent;
+        in->MouseEvent = core.saved.MouseEvent;
+    }
+    core.channel = NULL;
+    return CHANNEL_RC_OK;
+}
+
+/** The server opens the channel: take it. */
+static UINT core_accept(IWTSListenerCallback *l, IWTSVirtualChannel *channel, BYTE *data,
+                        BOOL *accept, IWTSVirtualChannelCallback **cb)
+{
+    (void)l;
+    (void)data;
+    core.channel = channel;
+    core.callback.OnDataReceived = core_received;
+    core.callback.OnOpen = core_open;
+    core.callback.OnClose = core_closed;
+    *accept = TRUE;
+    *cb = &core.callback;
+    return CHANNEL_RC_OK;
+}
+
+/** Listen for the server's opening of the channel. */
+static UINT core_initialize(IWTSPlugin *plugin, IWTSVirtualChannelManager *m)
+{
+    IWTSListener *listener = NULL;
+
+    (void)plugin;
+    core.listener.OnNewChannelConnection = core_accept;
+    return m->CreateListener(m, CORE_INPUT, 0, &core.listener, &listener);
+}
+
+/** The end of the plug-in, which is static. */
+static UINT core_terminated(IWTSPlugin *plugin)
+{
+    (void)plugin;
+    return CHANNEL_RC_OK;
+}
+
+/** The channel's entry, named by main() among the dynamic channels. */
+static UINT VCAPITYPE core_entry(IDRDYNVC_ENTRY_POINTS *ep)
+{
+    core.plugin.Initialize = core_initialize;
+    core.plugin.Terminated = core_terminated;
+    return ep->RegisterPlugin(ep, "coreinput", &core.plugin);
+}
+
 /** FreeRDP's lookup of add-ins: the probe's devices, then the built-in ones. */
 static PVIRTUALCHANNELENTRY addins(LPCSTR name, LPCSTR subsystem, LPCSTR type, DWORD flags)
 {
+    if (strcmp(name, "coreinput") == 0)
+        return (PVIRTUALCHANNELENTRY)core_entry;
     if (subsystem && strcmp(subsystem, "probe") == 0) {
         if (strcmp(name, "rdpsnd") == 0)
             return (PVIRTUALCHANNELENTRY)snd_entry;
@@ -631,6 +776,13 @@ static int clip_was_read(const void *arg)
 {
     (void)arg;
     return probe->clip_read;
+}
+
+/** Whether the server took the Core Input channel. */
+static int core_ready(const void *arg)
+{
+    (void)arg;
+    return __atomic_load_n(&core.ready, __ATOMIC_SEQ_CST);
 }
 
 /** Whether the client reconnected past the count in `arg`. */
@@ -1028,6 +1180,13 @@ static void cmd_run(char **w, int n)
         fail("run: exit %d", rc);
 }
 
+/** core-input [MS]: wait until the input goes by the Core Input channel. */
+static void cmd_core_input(char **w, int n)
+{
+    if (pump(core_ready, NULL, limit(w, n, 1)) != 1)
+        fail("the server did not take Core Input");
+}
+
 /** reconnected [MS]: wait until the client reconnected by itself. */
 static void cmd_reconnected(char **w, int n)
 {
@@ -1084,6 +1243,7 @@ static const struct command commands[] = {
     {"save", -1, 2, 2, cmd_save},
     {"like", -1, 2, 2, cmd_like},
     {"run", 1, 2, 2, cmd_run},
+    {"core-input", -1, 1, 2, cmd_core_input},
     {"reconnected", -1, 1, 2, cmd_reconnected},
     {"end", -1, 1, 3, cmd_end},
 };
@@ -1116,11 +1276,11 @@ static void run(const char *cmd)
 /** Print the usage and exit 3. */
 static void usage(void)
 {
-    fprintf(stderr, "usage: rdp-probe [-p] [-e COMMAND]... [--] FREERDP-OPTIONS...\n");
+    fprintf(stderr, "usage: rdp-probe [-p] [-c] [-e COMMAND]... [--] FREERDP-OPTIONS...\n");
     exit(3);
 }
 
-/** rdp-probe [-p] [-e COMMAND]... [--] FREERDP-OPTIONS... */
+/** rdp-probe [-p] [-c] [-e COMMAND]... [--] FREERDP-OPTIONS... */
 int main(int argc, char **argv)
 {
     RDP_CLIENT_ENTRY_POINTS ep;
@@ -1131,6 +1291,10 @@ int main(int argc, char **argv)
 
     if (i < argc && strcmp(argv[i], "-p") == 0) {
         patient = 1;
+        i++;
+    }
+    if (i < argc && strcmp(argv[i], "-c") == 0) {
+        core_input = 1;
         i++;
     }
     for (; i < argc && strcmp(argv[i], "-e") == 0; i += 2) {
@@ -1166,6 +1330,12 @@ int main(int argc, char **argv)
     if (status) {
         freerdp_client_settings_command_line_status_print(ctx->settings, status, fargc, fargv);
         return 3;
+    }
+    if (core_input) {
+        static const char *const channel[] = {"coreinput"};
+
+        if (!freerdp_client_add_dynamic_channel(ctx->settings, 1, channel))
+            return 2;
     }
     if (freerdp_client_start(ctx) != 0)
         return 2;

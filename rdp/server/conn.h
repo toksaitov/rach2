@@ -15,6 +15,7 @@
 #include <freerdp/server/disp.h>
 #include <freerdp/server/rdpgfx.h>
 #include <freerdp/server/rdpsnd.h>
+#include <freerdp/server/udp.h>
 #include <winpr/wtsapi.h>
 
 #include "capture.h"
@@ -23,6 +24,8 @@
 /* The frames sent without an acknowledgement, at least and at most. */
 #define CONN_MIN_IN_FLIGHT 1
 #define CONN_MAX_IN_FLIGHT 4
+/* The bytes the client may leave unread in the TCP socket before frames wait. */
+#define CONN_BACKLOG_BYTES (512 * 1024)
 
 struct conn;
 
@@ -38,6 +41,7 @@ struct conn_frame {
 struct graphics {
     RdpgfxServerContext *gfx;
     int gfx_opened;     /* the channel is open */
+    uint32_t channel_id; /* the dynamic channel's, 0 before it opens */
     int caps_confirmed; /* the codecs are chosen */
     int surface;        /* a surface exists for the current size */
     uint16_t surface_id;
@@ -73,6 +77,9 @@ struct graphics {
     uint64_t rtt_min_at;    /* when rtt_min_ns was measured; it ages out */
     uint64_t last_sent_ns;
     uint64_t last_ack_ns;
+    uint64_t delay_ns; /* from frames to their answers, summed since the last report */
+    uint32_t delays;   /* the frames in that sum, */
+    uint32_t late;     /* and those far behind the link's best */
     uint32_t bitrate;    /* what H.264 aims for, bits a second */
     uint64_t bytes_sent; /* of frames, for the log */
     uint64_t frames_sent;
@@ -106,6 +113,46 @@ struct sound {
 struct disp {
     DispServerContext *ctx;
     int tried;
+};
+
+/** How input came; link_input() names each in the log. */
+enum link_way { LINK_MAIN, LINK_CORE_TCP, LINK_CORE_UDP };
+enum link_kind { LINK_KEYBOARD, LINK_POINTER, LINK_KINDS };
+
+/** The connection's TCP and the UDP tunnel beside it. Times are conn_now_ns()'s. */
+struct link {
+    int enabled; /* rdpd has a UDP port */
+    int offered; /* rdpd gave this connection a tunnel's socket */
+    FreeRDP_UdpLinkState state;
+    int ending;        /* the connection ends, and the tunnel with it */
+    int reported_loss; /* rdpd knows that the tunnel failed */
+    int pictures_udp;  /* the pictures go to the client by UDP */
+    int answers_udp;   /* the client's answers to them come by UDP */
+    enum link_way way; /* how the input being handled came */
+    int came[LINK_KINDS]; /* 1 + the way each kind came last, 0 before */
+
+    /* The questions out to the client over each path, and what they found. */
+    uint16_t tcp_seq, udp_seq;
+    uint64_t probed_ns;
+    uint64_t tcp_asked_ns, udp_asked_ns; /* 0 when answered */
+    uint64_t tcp_answered_ns;            /* when the last question answered was asked */
+    uint64_t udp_heard_ns;               /* when anything last came through the tunnel */
+    uint64_t tcp_rtt_ns, udp_rtt_ns;     /* smoothed */
+
+    /* Since the last report to rdpd. */
+    uint64_t since_ns;
+    uint64_t blocked_ns; /* the time the line held as much as it should */
+    uint64_t ticked_ns;
+    int was_blocked;
+};
+
+/** The channel for the keyboard and the pointer beside the main connection. */
+struct coreinput {
+    HANDLE channel;
+    HANDLE event;
+    uint32_t id;
+    int tried;
+    int ready; /* the client asked for it and was answered */
 };
 
 /** One connection, FreeRDP's context first. */
@@ -147,10 +194,13 @@ struct conn {
     struct clip clip;
     struct sound sound;
     struct disp disp;
+    struct link link;
+    struct coreinput coreinput;
 };
 
 /* connection.c */
 uint64_t conn_now_ns(void);
+int conn_wait_msg(int fd, struct rdp_msg *m, int ms);
 int conn_send_session(struct conn *c, uint32_t type, const void *body, size_t len);
 void conn_log(struct conn *c, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 
@@ -184,6 +234,22 @@ HANDLE sound_event(struct conn *c);
 int sound_poll(struct conn *c);
 int sound_play(struct conn *c, const void *pcm, size_t len);
 void sound_free(struct conn *c);
+
+/* multitransport/link.c */
+int link_init(struct conn *c, int udp);
+void link_tick(struct conn *c);
+uint64_t link_wait_ns(struct conn *c);
+int link_blocked(struct conn *c);
+int link_heard(struct conn *c, uint32_t channel);
+void link_input(struct conn *c, enum link_kind kind);
+void link_lost(struct conn *c);
+void link_close(struct conn *c);
+
+/* multitransport/coreinput.c */
+void coreinput_open(struct conn *c);
+void coreinput_close(struct conn *c);
+HANDLE coreinput_event(struct conn *c);
+void coreinput_poll(struct conn *c);
 
 /* channels/disp.c */
 int disp_init(struct conn *c);

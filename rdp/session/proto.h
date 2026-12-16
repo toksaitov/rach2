@@ -48,6 +48,11 @@ enum rdp_msg_type {
     RDP_MSG_AUDIO,      /* s->c: PCM, 48 kHz, two channels, 16 bits, little-endian */
     RDP_MSG_MIC,        /* c->s: the client's microphone, PCM, 48 kHz, one channel, 16 bits */
     RDP_MSG_BYE,        /* both: struct rdp_msg_bye, the end of the connection */
+                        /* Between rdpd, a connection and the UDP relay rdp-udp (u). */
+    RDP_MSG_UDP_OFFER,  /* c->d: struct rdp_msg_udp_offer, a tunnel wanted */
+    RDP_MSG_UDP_ANSWER, /* d->c: struct rdp_msg_udp_answer, the tunnel's socket */
+    RDP_MSG_UDP_EXPECT, /* d->u: struct rdp_msg_udp_expect, the socket's other end */
+    RDP_MSG_PATH,       /* c->d: struct rdp_msg_path, what the connection measured */
 };
 
 /** The start of every message. */
@@ -62,6 +67,7 @@ struct rdp_msg_hdr {
  * certificate chain, then the key. */
 struct rdp_msg_setup {
     uint32_t fps; /* the connection's frame ceiling, 30 or 60 */
+    uint32_t udp; /* 1 when the connection may ask for a UDP tunnel */
     char hostname[64];
 };
 
@@ -227,6 +233,40 @@ enum rdp_bye_reason {
 /** The end of a connection, and why. */
 struct rdp_msg_bye {
     uint32_t reason;
+};
+
+/** A connection's wish for a UDP tunnel, by the hash of the cookie that its
+ * client repeats in the first datagram ([MS-RDPEUDP] 2.2.2.9). */
+struct rdp_msg_udp_offer {
+    uint8_t hash[32];
+};
+
+/** The answer: the connection's end of a SOCK_SEQPACKET pair comes with it
+ * when ok, and each message there is one datagram. */
+struct rdp_msg_udp_answer {
+    int32_t ok;
+    char reason[64]; /* why the connection stays on TCP, when not ok */
+};
+
+/** A client whose datagrams rdp-udp is to relay. The other end of the pair
+ * comes with it, and the route lasts until that end closes. */
+struct rdp_msg_udp_expect {
+    uint8_t hash[32];
+    uint8_t addr[16]; /* the client's address, an IPv4 one mapped into IPv6 */
+    uint32_t pid;     /* the connection's, for the log */
+};
+
+/** What a connection measured of its transports, sent when its tunnel fails
+ * and when it ends. */
+struct rdp_msg_path {
+    uint32_t udp;        /* the pictures went by UDP */
+    uint32_t failed;     /* the tunnel was lost, or never came up */
+    uint32_t frames;     /* the frames the figures below are of */
+    uint32_t delay_ms;   /* mean time from a frame's sending to its answer */
+    uint32_t late_pm;    /* thousandths of the frames answered late */
+    uint32_t blocked_pm; /* thousandths of the time the line held frames back */
+    uint32_t tcp_rtt_ms; /* the round trip by TCP, 0 when not measured */
+    uint32_t udp_rtt_ms; /* the same through the tunnel */
 };
 
 /**

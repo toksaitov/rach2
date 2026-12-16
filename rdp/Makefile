@@ -5,7 +5,7 @@
 #
 # `capture` builds the capture interface's library, librdpcapture.a, and
 # rdp-capdump, with the installed capture libraries. `server` builds rdpd,
-# rdp-cred, rdp-session and rdp-connection; rdpd and rdp-cred link the
+# rdp-cred, rdp-session, rdp-connection and rdp-udp; rdpd and rdp-cred link the
 # host's OpenSSL, and rdp-connection the pinned FreeRDP that
 # vendor/freerdp/build_freerdp.sh stages under build/vendor/freerdp/.
 # `probe` builds rdp-probe and rdp-relay, the client and the slow link of
@@ -21,7 +21,7 @@ include ../mk/deps.mk
 CC ?= cc
 CFLAGS = -std=gnu11 -O2 -g -Wall -Wextra -Wshadow -Wstrict-prototypes -Wmissing-prototypes \
          -Wformat-security -Werror=implicit-function-declaration $(DEPFLAGS) \
-         -I capture -I damage -I auth -I session -I input -I tcp -I ../term
+         -I capture -I damage -I auth -I session -I input -I tcp -I udp -I ../term
 
 FREERDP_DIR   = $(BUILDROOT)/vendor/freerdp
 FREERDP_STAMP = $(FREERDP_DIR)/.stamp
@@ -104,15 +104,19 @@ CAPTURE_LIB = $(BUILD)/librdpcapture.a
 
 PROTO_OBJ = $(BUILD)/session/proto.o
 AUTH_OBJ  = $(BUILD)/auth/ntlm.o $(BUILD)/auth/creds.o
-RDPD_OBJ  = $(BUILD)/server/rdpd.o $(BUILD)/tcp/tcp.o $(PROTO_OBJ) $(AUTH_OBJ)
+RDPD_OBJ  = $(BUILD)/server/rdpd.o $(BUILD)/tcp/tcp.o $(BUILD)/udp/listen.o \
+            $(BUILD)/udp/choice.o $(PROTO_OBJ) $(AUTH_OBJ)
+RELAY_OBJ = $(BUILD)/udp/relay.o $(BUILD)/udp/syn.o $(PROTO_OBJ)
 CRED_OBJ  = $(BUILD)/auth/rdp-cred.o $(AUTH_OBJ)
 SESSION_OBJ = $(BUILD)/session/session.o $(BUILD)/session/desktop.o $(BUILD)/session/memdesk.o \
               $(BUILD)/input/keymap.o $(BUILD)/term/unifont.o $(PROTO_OBJ) $(DESKTOP_OBJ)
 CONN_SRC  = server/connection.c graphics/frame.c graphics/gfx.c \
-            channels/clip.c channels/sound.c channels/disp.c
+            channels/clip.c channels/sound.c channels/disp.c \
+            multitransport/link.c multitransport/coreinput.c
 CONN_OBJ  = $(CONN_SRC:%.c=$(BUILD)/%.o) $(BUILD)/tcp/tcp.o $(PROTO_OBJ)
 
-PROGRAMS = $(BUILD)/rdpd $(BUILD)/rdp-cred $(BUILD)/rdp-session $(BUILD)/rdp-connection
+PROGRAMS = $(BUILD)/rdpd $(BUILD)/rdp-cred $(BUILD)/rdp-session $(BUILD)/rdp-connection \
+           $(BUILD)/rdp-udp
 
 GRAPHICS_CASES = ../tests/system/rdp/graphics
 
@@ -129,7 +133,7 @@ $(BUILD)/encoder-case: $(GRAPHICS_CASES)/encoder.c $(CAPTURE_LIB)
 $(BUILD)/desktop-case: $(GRAPHICS_CASES)/desktop.c $(CAPTURE_LIB)
 	$(CC) $(CFLAGS) -I ../tests/graphics/screencast -o $@ $^ $(LDLIBS)
 
-OBJECTS = $(CAPTURE_OBJ) $(BUILD)/capture/capdump.o $(RDPD_OBJ) $(CRED_OBJ) $(SESSION_OBJ) \
+OBJECTS = $(CAPTURE_OBJ) $(BUILD)/capture/capdump.o $(RDPD_OBJ) $(RELAY_OBJ) $(CRED_OBJ) $(SESSION_OBJ) \
           $(CONN_OBJ) $(TOOL_OBJ)
 
 PROBE_SRC = ../tests/system/rdp/tcp/rdp-probe.c
@@ -151,7 +155,8 @@ freerdp: $(FREERDP_STAMP)
 ifneq ($(FREERDP_STAMP),)
 $(FREERDP_STAMP): ../vendor/freerdp/build_freerdp.sh ../vendor/freerdp/ntlm-session-key.patch \
                   ../vendor/freerdp/openh264-skip.patch ../vendor/freerdp/channel-length.patch \
-                  ../vendor/freerdp/avc444v2-width.patch ../vendor/gnu/sources-extra.txt
+                  ../vendor/freerdp/avc444v2-width.patch ../vendor/freerdp/udp-offer.patch \
+                  ../vendor/gnu/sources-extra.txt
 	sh ../vendor/freerdp/build_freerdp.sh
 	touch $@
 endif
@@ -169,6 +174,9 @@ $(BUILD)/rdp-encodebench: $(BUILD)/capture/encodebench.o $(CAPTURE_LIB)
 
 $(BUILD)/rdpd: $(RDPD_OBJ)
 	$(CC) -o $@ $^ -lcrypto
+
+$(BUILD)/rdp-udp: $(RELAY_OBJ)
+	$(CC) -o $@ $^
 
 $(BUILD)/rdp-cred: $(CRED_OBJ)
 	$(CC) -o $@ $^ -lcrypto

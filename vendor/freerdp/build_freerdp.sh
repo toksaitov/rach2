@@ -7,11 +7,11 @@
 # vendor/gnu/fetch.sh downloads each once into vendor/gnu/downloads/ and
 # checks its digest. FreeRDP takes the patches beside this script,
 # which the Readme describes. The build has the server and its channels, the
-# client library that the tests' client links, WinPR's tools, OpenSSL for
-# TLS, and OpenH264; no client with a window, no sound system and no library
-# the server does not use, so that the host needs only a compiler, CMake,
-# Ninja, and OpenSSL's and zlib's headers. WinPR converts Unicode with its own
-# tables, which spares ICU.
+# client library that the tests' client links, the UDP transport of both,
+# WinPR's tools, OpenSSL for TLS, and OpenH264; no client with a window, no
+# sound system and no library the server does not use, so that the host needs
+# only a compiler, CMake, Ninja, and OpenSSL's and zlib's headers. WinPR
+# converts Unicode with its own tables, which spares ICU.
 #
 # The result is staged under build/vendor/freerdp/: bin/, include/, lib/ and
 # lib/pkgconfig/, with OpenH264's library and headers beside FreeRDP's, and
@@ -75,7 +75,7 @@ make -s -C "$WORK/openh264-$OPENH264_VERSION" -j"$JOBS" USE_ASM=No BUILDTYPE=Rel
 echo "freerdp: building FreeRDP $FREERDP_VERSION"
 tar xzf "$FREERDP_TAR" -C "$WORK"
 SRC="$WORK/freerdp-$FREERDP_VERSION"
-for change in ntlm-session-key openh264-skip channel-length avc444v2-width; do
+for change in ntlm-session-key openh264-skip channel-length avc444v2-width udp-offer; do
     (cd "$SRC" && patch -s -p1 <"$SCRIPT_DIR/$change.patch")
 done
 PKG_CONFIG_PATH="$STAGE/lib/pkgconfig" cmake -S "$SRC" -B "$WORK/build" -G Ninja \
@@ -86,6 +86,7 @@ PKG_CONFIG_PATH="$STAGE/lib/pkgconfig" cmake -S "$SRC" -B "$WORK/build" -G Ninja
     -DWITH_PLATFORM_SERVER=OFF -DWITH_SAMPLE=OFF \
     -DWITH_CLIENT=ON -DWITH_CLIENT_COMMON=ON -DWITH_CLIENT_SDL=OFF -DWITH_X11=OFF \
     -DWITH_WAYLAND=OFF -DWITH_CLIENT_INTERFACE=OFF \
+    -DWITH_RDPEUDP=ON -DWITH_RDPEUDP_SERVER=ON \
     -DWITH_OPENH264=ON -DWITH_FFMPEG=OFF -DWITH_SWSCALE=OFF -DWITH_DSP_FFMPEG=OFF \
     -DWITH_VIDEO_FFMPEG=OFF -DWITH_UNICODE_BUILTIN=ON -DWITH_JSON_DISABLED=ON \
     -DWITH_FUSE=OFF -DWITH_PCSC=OFF -DWITH_SMARTCARD_PCSC=OFF -DWITH_SMARTCARD_EMULATE=OFF \

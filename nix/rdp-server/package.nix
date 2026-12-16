@@ -54,7 +54,7 @@ stdenv.mkDerivation {
   '';
   installPhase = ''
     runHook preInstall
-    install -Dm755 -t "$out/libexec" build/rdp/{rdpd,rdp-session,rdp-connection}
+    install -Dm755 -t "$out/libexec" build/rdp/{rdpd,rdp-session,rdp-connection,rdp-udp}
     ln -s ${callPackage ./xfce.nix { }} "$out/libexec/rdp-xfce"
     install -Dm755 build/rdp/rdp-cred "$out/bin/rdp-cred"
     ln -s ../libexec/rdpd "$out/bin/rdpd"

@@ -23,7 +23,6 @@
 #include <freerdp/server/rdpgfx.h>
 
 #include "conn.h"
-#include "tcp.h"
 
 #define CLIENT_FD 3
 
@@ -36,8 +35,8 @@
 #define LINK_AGE_NS   10000000000ULL
 /* How long a client that never acknowledged waits for its next frame. */
 #define ACK_STALL_NS  2000000000ULL
-/* The bytes the client may leave unread in the socket before frames wait. */
-#define BACKLOG_BYTES (512 * 1024)
+/* A frame answered this long after twice the link's best round trip is late. */
+#define LATE_NS       100000000ULL
 
 /** The FreeRDP format of a capture format, which name the same bytes. */
 static UINT32 pixel_format(uint32_t format)
@@ -103,6 +102,10 @@ static uint32_t retransmits(void)
 static void measure(struct graphics *g, uint64_t rtt, int alone, uint64_t now)
 {
     g->rtt_ns = g->rtt_ns ? (7 * g->rtt_ns + rtt) / 8 : rtt;
+    g->delay_ns += rtt;
+    g->delays++;
+    if (g->rtt_min_ns && rtt > 2 * g->rtt_min_ns + LATE_NS)
+        g->late++;
     /* The best ages out, so that a link that became slower is seen. */
     if (alone && (!g->rtt_min_ns || rtt < g->rtt_min_ns || now - g->rtt_min_at > LINK_AGE_NS)) {
         g->rtt_min_ns = rtt;
@@ -150,6 +153,8 @@ static UINT on_frame_ack(RdpgfxServerContext *ctx, const RDPGFX_FRAME_ACKNOWLEDG
     uint64_t now = conn_now_ns();
     uint32_t retrans = retransmits();
 
+    link_heard(c, g->channel_id);
+
     if (pdu->queueDepth == SUSPEND_FRAME_ACKNOWLEDGEMENT) {
         g->acks_suspended = 1;
         return CHANNEL_RC_OK;
@@ -164,7 +169,8 @@ static UINT on_frame_ack(RdpgfxServerContext *ctx, const RDPGFX_FRAME_ACKNOWLEDG
     }
     g->ever_acked = 1;
     g->last_ack_ns = now;
-    adapt(c, pdu->queueDepth, retrans != last_retrans);
+    /* TCP's losses are not the tunnel's, whose own show in the delay. */
+    adapt(c, pdu->queueDepth, !c->link.pictures_udp && retrans != last_retrans);
     last_retrans = retrans;
     return CHANNEL_RC_OK;
 }
@@ -240,6 +246,13 @@ found:
     return CHANNEL_RC_OK;
 }
 
+/** The pipeline's channel was given its number. */
+static BOOL on_channel_id(RdpgfxServerContext *ctx, UINT32 id)
+{
+    ((struct conn *)ctx->custom)->graphics.channel_id = id;
+    return TRUE;
+}
+
 /** Make the pipeline's channel and the codecs that need no size. */
 int video_init(struct conn *c)
 {
@@ -250,6 +263,7 @@ int video_init(struct conn *c)
         return -1;
     g->gfx->rdpcontext = &c->ctx;
     g->gfx->custom = c;
+    g->gfx->ChannelIdAssigned = on_channel_id;
     g->gfx->CapsAdvertise = on_caps_advertise;
     g->gfx->FrameAcknowledge = on_frame_ack;
     g->gfx->QoeFrameAcknowledge = on_qoe_ack;
@@ -327,9 +341,7 @@ int video_can_send(struct conn *c)
     struct graphics *g = &c->graphics;
     uint32_t in_flight;
 
-    if (c->peer->IsWriteBlocked(c->peer))
-        return 0;
-    if (rdp_tcp_unsent(CLIENT_FD) > BACKLOG_BYTES)
+    if (link_blocked(c))
         return 0;
     if (!using_gfx(c))
         return 1;
@@ -348,7 +360,7 @@ uint64_t video_wait_ns(struct conn *c)
 {
     struct graphics *g = &c->graphics;
 
-    if (c->peer->IsWriteBlocked(c->peer) || rdp_tcp_unsent(CLIENT_FD) > BACKLOG_BYTES)
+    if (link_blocked(c))
         return 10000000ULL;
     if (using_gfx(c) && g->caps_confirmed && !g->ever_acked)
         return 100000000ULL;
