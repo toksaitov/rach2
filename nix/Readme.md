@@ -114,7 +114,7 @@ Passwords are the configuration's then: `users.mutableUsers` is off, and one set
 | `desktop/` | Xfce on labwc, its login window and the session of each account, PipeWire, WirePlumber and the portals; `rach2.desktop.enable`, on by default, and `rach2.desktop.autologin`, the account logged in at boot |
 | `desktop/logins.nix` | the development login over SSH and the console's passwords |
 | `locales/` | the three languages, their fonts and keyboards, and `rach2-language` |
-| `compat/` | nix-ld with the libraries of desktop programs, Mesa's 32-bit drivers, keymaps under `/usr/share`, and `rach2.apps` |
+| `compat/` | nix-ld with the libraries of desktop programs, Mesa's 32-bit drivers, keymaps under `/usr/share`, `fusermount` and `fusermount3` in `/usr/bin`, and `rach2.apps` |
 | `devices/` | what the Lenovo's hardware adds: its VA-API driver |
 | `reference/session.nix` | the reference's account in the session: `desktop`, logged in at boot, with sudo |
 | `reference/hide-vt.nix` | NixOS's kernel with its virtual terminals hidden |
@@ -173,6 +173,8 @@ The keyboards are `services.xserver.xkb`'s `us,ru,kg` with `grp:alt_shift_toggle
 
 nix-ld stands at `/lib64/ld-linux-x86-64.so.2`, which a program built elsewhere names as its loader, and runs it with the libraries of `programs.nix-ld.libraries`: nix-ld's own list, the libraries of a desktop program that `compat/` lists, and those of each `rach2.apps` program without `fhs`. NixOS's cache has no 32-bit nix-ld, so a 32-bit program runs with `fhs`, in bubblewrap's file system of the usual layout with `/lib/ld-linux.so.2`, the 32-bit libraries NixOS's cache has, and Mesa's 32-bit drivers, which `hardware.graphics.enable32Bit` installs. A program that carries its own copy of a library may also look for that library's data under `/usr/share`. The system supplies the keymaps at `/usr/share/X11/xkb`, without which Telegram 7.5.3 ends on a null pointer as its window opens.
 
+An AppImage is started by a double click in the file manager, once "Allow this file to run as a program" is set in the Permissions of its Properties. It mounts itself through FUSE as the user, with a library of its own that runs the set-user-ID helper `fusermount3` or `fusermount`, and the mount goes when the program ends. Prism's looks for the helper in `/usr/bin` alone and tries each name by opening the file for reading; others run `fusermount` from `PATH`. NixOS has only `fusermount3`, in `PATH`, and its users may execute but not read it. So `compat/` makes the helper readable, gives it the second name and links both into `/usr/bin`.
+
 On the reference, `compat/example.nix` works: Debian's xterm 398-1 for amd64, started by `xdg-open rach2-example://signed-in` from a terminal of the session, showed the link; Debian's `eglinfo` of mesa-utils-bin 9.0.0 for i386 named Mesa 26.3.2's llvmpipe.
 
 ## Limits
@@ -180,6 +182,7 @@ On the reference, `compat/example.nix` works: Debian's xterm 398-1 for amd64, st
 * The guest draws in software, with llvmpipe, and its sound goes nowhere.
 * Its Nix knows only the guest's own closure. Another path of the host's store can be read in `/nix/store` there, but is not installed.
 * `run.sh app` runs its command in a unit of the user's systemd, which ends with the command: a program that the command starts and leaves, as `xdg-open` does, ends with it. Start such a command from a terminal of the session.
+* An AppImage whose runtime loads the system's `libfuse.so.2`, as older ones do, does not mount itself: nixpkgs has removed FUSE 2.
 * Rach2's sound devices are OSS, and WirePlumber finds ALSA devices alone, so on Rach2 PipeWire has no sound device yet.
 * The panel's Switch User does nothing, since no display manager serves it.
 * The hashes of the development passwords, from `krffs/shadow`, are in the store, which every account reads.

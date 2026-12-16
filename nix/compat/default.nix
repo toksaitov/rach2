@@ -1,8 +1,8 @@
 # What programs built for other distributions expect of the system: a loader
 # at the usual path with the common libraries behind it, 32-bit graphics
-# drivers, keymaps under /usr/share, and `rach2.apps`, the one interface
-# through which a vendor's program is installed with its launcher and its
-# menu entry.
+# drivers, keymaps under /usr/share, FUSE's helper in /usr/bin by both of its
+# names, and `rach2.apps`, the one interface through which a vendor's program
+# is installed with its launcher and its menu entry.
 {
   config,
   lib,
@@ -205,12 +205,35 @@ in
     # Mesa's 32-bit drivers, for a 32-bit program in its file system.
     hardware.graphics.enable32Bit = true;
 
+    # An AppImage carries its own FUSE library, which runs the helper that
+    # mounts the image. Prism's looks for it in /usr/bin alone, and opens it
+    # for reading to see whether it is there; others run `fusermount` from
+    # PATH. NixOS has `fusermount3` alone, in PATH, for users to execute but
+    # not to read.
+    programs.fuse.enable = true;
+    security.wrappers = {
+      fusermount3.permissions = "a+rx";
+      fusermount = {
+        inherit (config.security.wrappers.fusermount3)
+          source
+          owner
+          group
+          setuid
+          permissions
+          ;
+      };
+    };
+
     environment.systemPackages = map (a: a.launcher) apps;
 
-    # A program that carries its own libxkbcommon looks for the keymaps where
-    # its distribution keeps them: without them Telegram's build ends on a
-    # null pointer as its window opens.
-    systemd.tmpfiles.settings.rach2-compat."/usr/share/X11/xkb"."L+".argument =
-      "${pkgs.xkeyboard-config}/share/X11/xkb";
+    systemd.tmpfiles.settings.rach2-compat = {
+      "/usr/bin/fusermount"."L+".argument = "${config.security.wrapperDir}/fusermount";
+      "/usr/bin/fusermount3"."L+".argument = "${config.security.wrapperDir}/fusermount3";
+
+      # A program that carries its own libxkbcommon looks for the keymaps where
+      # its distribution keeps them: without them Telegram's build ends on a
+      # null pointer as its window opens.
+      "/usr/share/X11/xkb"."L+".argument = "${pkgs.xkeyboard-config}/share/X11/xkb";
+    };
   };
 }
