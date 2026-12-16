@@ -8227,7 +8227,7 @@ static int xattr_ref(isr_params_t *params, int how, struct vfs_ref *ref)
         const struct vpath *vp = vfs_synth_vpath(ref->mnt, ref->node);
 
         if (vp && vp->kind == VNODE_PROC_FD_LINK) {
-            struct vfs_ref target;
+            struct vfs_ref target = {NULL, NULL};
             process_t *p;
             fd_entry_t src;
 
