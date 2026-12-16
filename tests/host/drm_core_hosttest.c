@@ -201,10 +201,10 @@ void drm_client_dev_unregister(struct drm_device *dev)
     client_unregisters++;
 }
 
-/** The device's last file closed: the open count is already 0. */
+/** The last file of the device's primary node closed: none is left. */
 void drm_client_dev_lastclose(struct drm_device *dev)
 {
-    CHECK("the console is told of the last close only", dev->open_count == 0);
+    CHECK("the console is told of the last close only", !drm_primary_open(dev));
     client_lastcloses++;
 }
 
