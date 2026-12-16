@@ -49,6 +49,11 @@ struct vfs_mount *vfs_mount_clone(struct vfs_mount *c, struct vfs_mount *parent,
  * name; the put may sleep only when nothing else holds the old node. */
 void vfs_mount_put_on(struct vfs_mount *m, struct vfs_mount *parent, void *covered);
 
+/** The first mount of the chain that holds those covering the node
+ * `covered` on `parent`, the rest through `hash_next`. The chain holds
+ * other pairs too, so the caller compares both. Under the big lock. */
+struct vfs_mount *vfs_mount_chain(const struct vfs_mount *parent, const void *covered);
+
 /** Give `m` the place `path`, which it takes over, as one step for a walk
  * without the big lock. */
 void vfs_mount_place_set(struct vfs_mount *m, const char *path);

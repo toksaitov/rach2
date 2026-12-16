@@ -179,6 +179,99 @@ static void mount_texts_free(struct vfs_mount *m)
     m->subtype = vfs_text_none;
 }
 
+/* The chains of the mounts that cover a node, by the pair of their parent
+ * and that node (`vfs_mount_chain`), so that a walk finds the mount it
+ * enters without a search of the table. A power of two. */
+#define MOUNT_HASH 1024u
+static struct vfs_mount *mount_hash[MOUNT_HASH];
+
+/** The head of the chain of the mounts covering `covered` on `parent`. */
+static struct vfs_mount **mount_chain(const struct vfs_mount *parent, const void *covered)
+{
+    uint32_t h = (uint32_t)((uintptr_t)parent >> 4) * 2654435761u +
+                 (uint32_t)((uintptr_t)covered >> 4) * 2246822519u;
+
+    return &mount_hash[h >> 22];
+}
+
+struct vfs_mount *vfs_mount_chain(const struct vfs_mount *parent, const void *covered)
+{
+    return *mount_chain(parent, covered);
+}
+
+/** Take `m` off its chain of the hash, if it is on one. */
+static void mount_unhash(struct vfs_mount *m)
+{
+    if (!m->hash_at) {
+        return;
+    }
+    *m->hash_at = m->hash_next;
+    if (m->hash_next) {
+        m->hash_next->hash_at = m->hash_at;
+    }
+    m->hash_next = NULL;
+    m->hash_at = NULL;
+}
+
+/** Take `m` off the list of children it is on, if it is on one. */
+static void mount_unlist(struct vfs_mount *m)
+{
+    struct vfs_mount *on = m->listed_on;
+
+    if (!on) {
+        return;
+    }
+    if (m->sibling_prev) {
+        m->sibling_prev->sibling = m->sibling;
+    } else {
+        on->children = m->sibling;
+    }
+    if (m->sibling) {
+        m->sibling->sibling_prev = m->sibling_prev;
+    } else {
+        on->children_last = m->sibling_prev;
+    }
+    on->nameless -= !m->covered;
+    m->sibling = NULL;
+    m->sibling_prev = NULL;
+    m->listed_on = NULL;
+}
+
+/** Put `m` on `parent`, or on none, over the node `covered`, or none: last
+ * on the parent's list of children when it was not on it already, and on
+ * the chain of the pair in the hash. Under the big lock. */
+static void mount_attach(struct vfs_mount *m, struct vfs_mount *parent, void *covered)
+{
+    struct vfs_mount **chain;
+
+    mount_unhash(m);
+    if (m->listed_on != parent || !m->covered != !covered) {
+        mount_unlist(m);
+    }
+    m->parent = parent;
+    m->covered = covered;
+    if (parent && m->listed_on != parent) {
+        m->sibling_prev = parent->children_last;
+        if (parent->children_last) {
+            parent->children_last->sibling = m;
+        } else {
+            parent->children = m;
+        }
+        parent->children_last = m;
+        parent->nameless += !covered;
+        m->listed_on = parent;
+    }
+    if (parent && covered) {
+        chain = mount_chain(parent, covered);
+        m->hash_next = *chain;
+        if (*chain) {
+            (*chain)->hash_at = &m->hash_next;
+        }
+        *chain = m;
+        m->hash_at = chain;
+    }
+}
+
 /** The record in slot `idx`, allocated if the slot is empty; NULL when the
  * heap has no room. The heap may sleep, so a record another caller put in
  * the slot meanwhile is taken instead. */
@@ -256,6 +349,11 @@ static void mount_release(struct vfs_mount *m)
     vfs_mount_leave(m, 0);
     vfs_mount_view_free(m);
     ino_errs_free(m);
+    mount_unhash(m);
+    mount_unlist(m);
+    while (m->children) {
+        mount_unlist(m->children);
+    }
     for (i = VFS_PERMANENT; i < mount_slots; i++) {
         if (mounts[i] == m) {
             flags = spin_lock_irqsave(&mount_table_lock);
@@ -727,13 +825,12 @@ static int mount_in_view(const struct vfs_mount *m)
  */
 static struct vfs_mount *mount_covering(struct vfs_mount *mnt, void *node)
 {
-    int i;
+    struct vfs_mount *m;
 
-    for (i = 1; i < mount_slots; i++) {
-        if (mounts[i] && mounts[i]->state != VFS_FREE && mounts[i]->state != VFS_MOUNTING &&
-            mounts[i]->parent == mnt && mounts[i]->covered && mounts[i]->covered == node &&
-            mount_in_view(mounts[i])) {
-            return mounts[i];
+    for (m = node ? *mount_chain(mnt, node) : NULL; m; m = m->hash_next) {
+        if (m->state != VFS_FREE && m->state != VFS_MOUNTING && m->parent == mnt &&
+            m->covered == node && mount_in_view(m)) {
+            return m;
         }
     }
     return 0;
@@ -813,14 +910,13 @@ static int mount_deep(const struct vfs_mount *m)
  * `len` spans several, as /sys/kernel/debug is from /sys's; or NULL. */
 static struct vfs_mount *mount_named_at(struct vfs_mount *mnt, const char *comp, uint32_t len)
 {
-    int i;
+    struct vfs_mount *m;
 
-    for (i = 1; i < mount_slots; i++) {
-        struct vfs_mount *m = mounts[i];
+    for (m = mnt->nameless ? mnt->children : NULL; m; m = m->sibling) {
         const char *name;
         uint32_t n;
 
-        if (!m || m->state != VFS_ACTIVE || m->parent != mnt || m->covered || !mount_in_view(m)) {
+        if (m->state != VFS_ACTIVE || m->covered || !mount_in_view(m)) {
             continue;
         }
         name = mount_entry_name(m);
@@ -862,30 +958,23 @@ int vfs_named_mount(const struct vfs_mount *parent, int n, const char **name, ui
 struct vfs_mount *vfs_leaf_mount(struct vfs_mount *mnt, void *node, const char *name)
 {
     void *found;
-    struct vfs_mount *m = mount_named(mnt, node, name);
-    int i;
+    struct vfs_mount *m = mount_named(mnt, node, name), *c;
 
     if (m) {
         return m;
     }
-    for (i = 1; i < mount_slots; i++) {
-        struct vfs_mount *child = mounts[i];
-
-        if (child && child->state != VFS_FREE && child->parent == mnt && child->covered) {
-            break;
-        }
+    for (c = mnt->children; c && !c->covered; c = c->sibling) {
     }
-    if (i == mount_slots) {
+    if (!c) {
         return NULL;
     }
     if (!mnt->type->ops->lookup ||
         mnt->type->ops->lookup(mount_base(mnt), node, name, &found) != 0) {
         return 0;
     }
-    for (i = 1; i < mount_slots; i++) {
-        if (mounts[i] && mounts[i]->state != VFS_FREE && mounts[i]->parent == mnt &&
-            mounts[i]->covered == found && mount_in_view(mounts[i])) {
-            m = mounts[i];
+    for (c = *mount_chain(mnt, found); c && !m; c = c->hash_next) {
+        if (c->state != VFS_FREE && c->parent == mnt && c->covered == found && mount_in_view(c)) {
+            m = c;
         }
     }
     if (mnt->type->ops->put) {
@@ -4226,7 +4315,7 @@ static void repoint_one(struct vfs_mount *mnt, const void *from, void *to)
             continue;
         }
         if (mounts[i]->parent == mnt && mounts[i]->covered == from) {
-            mounts[i]->covered = to;
+            mount_attach(mounts[i], mnt, to);
         }
     }
     if (mnt->root == from) {
@@ -7371,8 +7460,7 @@ static void install(int idx, const struct vfs_type *type, const char *path, cons
     m->dev = 0;
     m->flags = 0;
     m->mnt_rdonly = 0;
-    m->parent = parent;
-    m->covered = 0;
+    mount_attach(m, parent, NULL);
     m->seq = (uint32_t)idx;
     mount_texts_free(m);
     m->covered_path = vfs_text_copy(path);
@@ -7598,12 +7686,11 @@ int vfs_root_over_image(const struct vfs_type *type, struct block_device *dev, c
     spin_unlock_irqrestore(&mount_table_lock, flags);
     for (j = 1; j < VFS_PERMANENT; j++) {
         if (mounts[j] && mounts[j]->parent == old) {
-            mounts[j]->parent = m;
+            mount_attach(mounts[j], m, mounts[j]->covered);
         }
     }
-    old->parent = m;
+    mount_attach(old, m, NULL);
     old->on_parent = 1;
-    old->covered = 0;
     old->seq = ++mount_seq;
     vfs_mount_place_set(old, at);
     vfs_seq_end();
@@ -7977,12 +8064,11 @@ static int target_check(struct vfs_ref *tref, char *canon, int dir, const char *
 static int covered_already(const struct vfs_ref *tref, int nameless, const char *canon)
 {
     const void *covered = nameless ? NULL : tref->node;
-    int i;
+    const struct vfs_mount *m = covered ? *mount_chain(tref->mnt, covered) : tref->mnt->children;
 
-    for (i = 0; i < mount_slots; i++) {
-        if (mounts[i] && mounts[i]->state != VFS_FREE && mounts[i]->covered == covered &&
-            mounts[i]->parent == tref->mnt && vfs_mount_seen(mounts[i]) &&
-            (covered || streq(mounts[i]->covered_path, canon))) {
+    for (; m; m = covered ? m->hash_next : m->sibling) {
+        if (m->state != VFS_FREE && m->covered == covered && m->parent == tref->mnt &&
+            vfs_mount_seen(m) && (covered || streq(m->covered_path, canon))) {
             return 1;
         }
     }
@@ -8161,9 +8247,8 @@ static struct vfs_mount *mount_place(struct vfs_mount *parent, void *covered,
     m->flags = flags;
     m->mnt_rdonly = (flags & VFS_MS_RDONLY) != 0;
     m->state = VFS_MOUNTING;
-    m->parent = parent;
+    mount_attach(m, parent, covered);
     m->on_parent = parent != NULL;
-    m->covered = covered;
     mount_lock_init(m);
     m->claim = -1;
     m->seq = ++mount_seq;
@@ -8684,8 +8769,7 @@ void vfs_mount_put_on(struct vfs_mount *m, struct vfs_mount *parent, void *cover
     }
     vfs_mount_get(parent);
     vfs_seq_begin();
-    m->covered = covered;
-    m->parent = parent;
+    mount_attach(m, parent, covered);
     vfs_seq_end();
     if (was) {
         node_put(from, was);
@@ -8724,8 +8808,7 @@ struct vfs_mount *vfs_mount_clone(struct vfs_mount *c, struct vfs_mount *parent,
     m->type = c->type;
     m->flags = vfs_mount_flags(c);
     m->state = VFS_MOUNTING;
-    m->parent = parent;
-    m->covered = covered;
+    mount_attach(m, parent, covered);
     mount_lock_init(m);
     m->claim = -1;
     m->seq = ++mount_seq;
