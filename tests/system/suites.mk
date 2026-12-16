@@ -1461,7 +1461,8 @@ INSTALLER_DISK = $(IMAGES_DIR)/installer-test.disk
 # The disk's layout is in its recipe here, so the recipe's file is a
 # prerequisite.
 $(INSTALLER_DISK): $(DEMO_CREDS) $(KERNEL) $(RECOVERY_KERNEL) $(INSTALLER_EXT2) $(RECOVERY_IMAGE) \
-                   tools/image/mkdisk_grub.sh tests/system/suites.mk $(DISK_TOOLS) | rach2 rach2-recovery utils krffs
+                   tools/image/mkdisk_grub.sh tests/system/suites.mk $(DISK_TOOLS) $(GRUB_FILES) \
+                   | rach2 rach2-recovery utils krffs
 	@mkdir -p $(IMAGES_DIR)
 	RACH2_DISK_RECOVERY_MB=20 \
 	RACH2_DISK_EXT2_MB=64 \
@@ -1475,7 +1476,8 @@ $(INSTALLER_DISK): $(DEMO_CREDS) $(KERNEL) $(RECOVERY_KERNEL) $(INSTALLER_EXT2) 
 # conversion row updates it, and the grow suite takes its first 130 MiB for the
 # notebook's fixture.
 $(INSTALLER_MBR_DISK): $(DEMO_CREDS) $(KERNEL) $(RECOVERY_KERNEL) $(INSTALLER_EXT2) $(RECOVERY_IMAGE) \
-                       tools/image/mkdisk_grub.sh $(DISK_TOOLS) | rach2 rach2-recovery utils krffs
+                       tools/image/mkdisk_grub.sh $(DISK_TOOLS) $(GRUB_FILES) \
+                       | rach2 rach2-recovery utils krffs
 	@mkdir -p $(IMAGES_DIR)
 	RACH2_DISK_TABLE=mbr \
 	RACH2_DISK_BOOT_MB=64 \
@@ -1491,7 +1493,8 @@ $(INSTALLER_MBR_DISK): $(DEMO_CREDS) $(KERNEL) $(RECOVERY_KERNEL) $(INSTALLER_EX
 # every GUID table; the grow suite takes its first 130 MiB for the machine's
 # fixture.
 $(GROW_GPT_DISK): $(DEMO_CREDS) $(KERNEL) $(RECOVERY_KERNEL) $(INSTALLER_EXT2) $(RECOVERY_IMAGE) \
-                  tools/image/mkdisk_grub.sh $(DISK_TOOLS) | rach2 rach2-recovery utils krffs
+                  tools/image/mkdisk_grub.sh $(DISK_TOOLS) $(GRUB_FILES) \
+                  | rach2 rach2-recovery utils krffs
 	@mkdir -p $(IMAGES_DIR)
 	RACH2_DISK_BOOT_MB=64 \
 	RACH2_DISK_RECOVERY_MB=64 \
