@@ -653,7 +653,9 @@ void fuse_cache_written(struct fuse_node *n, const void *buf, uint32_t len, uint
  * max_read allow, several at once when the daemon took FUSE_ASYNC_READ, as
  * Linux sends a readahead's: the bytes the daemon gave before its first
  * short answer, which marks the end of the file, or the first READ's error.
- * `*short_read` is set when an answer was short.
+ * `*short_read` is set when an answer was short. The bytes of `dst` past
+ * those returned for an error or a short answer stay as they were, whatever
+ * the later READs of the batch answered.
  */
 static int32_t read_spans(struct fuse_file *f, uint64_t pos, char *dst, uint32_t len, int user,
                           int *short_read)
@@ -701,9 +703,10 @@ static int32_t read_spans(struct fuse_file *f, uint64_t pos, char *dst, uint32_t
         }
         batch = i;
         for (i = 0; i < batch; i++) {
-            int rc = fuse_finish(fc, sent[i], &args[i]);
+            int ended = error || *short_read;
+            int rc = fuse_finish(fc, sent[i], ended ? NULL : &args[i]);
 
-            if (error || *short_read) {
+            if (ended) {
                 continue;
             }
             if (rc < 0) {
@@ -724,6 +727,46 @@ int32_t fuse_direct_read(struct fuse_file *f, void *buf, uint32_t count, uint64_
     return read_spans(f, offset, buf, count, user, &short_read);
 }
 
+/** Put `len` zeros at `dst`, a user address when `user`: 0, or -EFAULT. */
+static int zeros_out(char *dst, uint32_t len, int user)
+{
+    static const char zeros[256];
+    uint32_t done, part;
+
+    if (!user) {
+        k_memset(dst, 0, len);
+        return 0;
+    }
+    for (done = 0; done < len; done += part) {
+        part = len - done < sizeof(zeros) ? len - done : (uint32_t)sizeof(zeros);
+        if (copy_to_user_left((char __user *)dst + done, zeros, part) != 0) {
+            return -EFAULT;
+        }
+    }
+    return 0;
+}
+
+/** The part of `cache_fill` without heap for the pages: up to `want` bytes
+ * at `pos` of the file open as `f`, and at most the `room` up to the first
+ * page kept, straight into `dst`. With the writeback cache a short answer is
+ * a hole here too. */
+static int32_t fill_direct(struct fuse_file *f, uint64_t pos, uint32_t want, uint32_t room,
+                           char *dst, int user)
+{
+    int short_read;
+    int32_t got;
+
+    want = want < room ? want : room;
+    got = read_spans(f, pos, dst, want, user, &short_read);
+    if (got < 0 || !short_read || !fuse_wb_on(f->node)) {
+        return got;
+    }
+    if (zeros_out(dst + got, want - (uint32_t)got, user) != 0) {
+        return got ? got : -EFAULT;
+    }
+    return (int32_t)want;
+}
+
 /**
  * Read the page `first` of the file open as `f`, at which `want` bytes of
  * the caller's read begin `in` bytes into the page, and the pages after it
@@ -731,7 +774,8 @@ int32_t fuse_direct_read(struct fuse_file *f, void *buf, uint32_t count, uint64_
  * kept and the end of the file, into the cache; copy the caller's part to
  * `dst`. Returns the bytes copied, 0 at the end of the file, or a negative
  * errno; without heap for the pages, the caller's part is read past the
- * cache. Pages read while a change of the file was counted are not kept,
+ * cache, up to the first page kept, which may hold bytes the daemon has yet
+ * to take. Pages read while a change of the file was counted are not kept,
  * since the answer may predate the change, and a short answer shortens the
  * file's size unless its attributes changed meanwhile; with the writeback
  * cache, whose size the kernel keeps, a short answer is a hole before bytes
@@ -765,7 +809,7 @@ static int32_t cache_fill(struct fuse_file *f, uint32_t first, uint32_t in, uint
     }
     bounce = kmalloc(pages * FUSE_PAGE);
     if (!bounce) {
-        return fuse_direct_read(f, dst, want, pos + in, user);
+        return fill_direct(f, pos + in, want, pages * FUSE_PAGE - in, dst, user);
     }
     got = read_spans(f, pos, bounce, pages * FUSE_PAGE, 0, &short_read);
     if (got < 0) {

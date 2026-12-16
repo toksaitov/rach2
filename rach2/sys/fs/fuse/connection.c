@@ -991,9 +991,9 @@ int fuse_submit(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct f
 
 int fuse_finish(struct fuse_conn *fc, struct fuse_request *r, const struct fuse_args *args)
 {
-    int rc = request_wait(fc, r, args->wait);
+    int rc = request_wait(fc, r, args ? args->wait : FUSE_WAIT_SIGNAL);
 
-    if (rc > 0) {
+    if (rc > 0 && args) {
         if (args->out_user) {
             uint32_t left =
                 (uint32_t)copy_to_user_left((void __user *)args->out, r->reply, (uint32_t)rc);

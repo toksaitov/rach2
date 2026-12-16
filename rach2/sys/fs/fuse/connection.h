@@ -109,7 +109,8 @@ int fuse_call(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fus
  * request, waiting for room as `fuse_call` does, and return 0 with it in
  * `*request`, or a negative errno; then `fuse_finish` waits for its reply,
  * copies it to `args->out`, gives the request up and returns what
- * `fuse_call` returns. Each request submitted is finished, in any order.
+ * `fuse_call` returns; for `args` NULL the reply is not wanted and is copied
+ * nowhere. Each request submitted is finished, in any order.
  */
 int fuse_submit(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fuse_args *args,
                 struct fuse_request **request);
