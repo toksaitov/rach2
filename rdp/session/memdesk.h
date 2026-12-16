@@ -35,11 +35,17 @@ void memdesk_set_layout(struct memdesk *d, const char *layout);
 /** A key, by its Linux key code, pressed or released. */
 void memdesk_key(struct memdesk *d, unsigned key, int down);
 
-/** A character typed by its code. */
+/**
+ * A character typed by its code, a UTF-16 unit: the two halves of a
+ * surrogate pair, one after the other, are one character.
+ */
 void memdesk_char(struct memdesk *d, uint32_t code);
 
 /** The pointer at (x, y) with `buttons` held, RDP_BUTTON_*, and the wheel. */
 void memdesk_pointer(struct memdesk *d, int32_t x, int32_t y, uint32_t buttons, int32_t wheel);
+
+/** Let go of every key and button held, as when the client leaves. */
+void memdesk_reset_input(struct memdesk *d);
 
 /** The client's lock keys, RDP_LOCK_*. */
 void memdesk_locks(struct memdesk *d, uint32_t locks);

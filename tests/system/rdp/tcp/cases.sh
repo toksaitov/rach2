@@ -37,9 +37,10 @@ FAILS=0
 # The texts the cases type, in UTF-8: "Privet, mir" in Russian, the Kyrgyz
 # capitals En with descender, straight U and barred O, the Russian keys Q, W
 # and E with Shift+Q after them, and the three Kyrgyz keys, minus, equals and
-# backslash.
+# backslash. GRIN, U+1F600, crosses RDP as two UTF-16 units.
 HELLO=$(printf '\320\237\321\200\320\270\320\262\320\265\321\202, \320\274\320\270\321\200')
 KG_CAPITALS=$(printf '\322\242\322\256\323\250')
+GRIN=$(printf '\360\237\230\200')
 RU_KEYS=$(printf '\320\271\321\206\321\203\320\231')
 KG_KEYS=$(printf '\323\251\322\243\322\257')
 
@@ -262,8 +263,8 @@ case_keyboard_pointer() {
 case_unicode() {
     serve || return 1
     probe unicode.log /kbd:unicode -e "frame" -e "unicode $HELLO" -e "key 0x1c" \
-        -e "unicode $KG_CAPITALS" -e "$CTRL_C" -e "expect-clip $HELLO
-$KG_CAPITALS" ||
+        -e "unicode $KG_CAPITALS$GRIN$GRIN" -e "key 0x0e" -e "$CTRL_C" -e "expect-clip $HELLO
+$KG_CAPITALS$GRIN" ||
         why "typed characters went wrong; see unicode.log"
 }
 
@@ -460,10 +461,12 @@ case_reconnect_automatic() {
 
 case_reconnect_ordinary() {
     serve || return 1
-    probe first.log "" -e "frame" -e "key 0x18 0x13" -e "click 300 300" -e "pixel 300 300 e03030" ||
-        why "the first connection failed; see first.log" || return 1
-    probe second.log "" -e "frame" -e "pixel 300 300 e03030" -e "$CTRL_C" -e "expect-clip or" ||
-        why "the second connection did not find the work; see second.log" || return 1
+    # The first client leaves with Ctrl held, which the second does not find.
+    probe first.log "" -e "frame" -e "key 0x18 0x13" -e "click 300 300" -e "pixel 300 300 e03030" \
+        -e "press 0x1d" || why "the first connection failed; see first.log" || return 1
+    probe second.log "" -e "frame" -e "pixel 300 300 e03030" -e "key 0x1f" -e "$CTRL_C" \
+        -e "expect-clip ors" ||
+        why "the second connection did not find the work as it was; see second.log" || return 1
     [ "$(sessions | wc -l)" -eq 1 ] || why "a second session was started"
 }
 
