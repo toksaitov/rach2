@@ -79,12 +79,14 @@ as()
 finish()
 {
     [ -n "$work" ] || return 0
+    stopped=0
     for name in a b; do
         [ ! -f "$work/$name.qemu" ] || kill "$(cat "$work/$name.qemu")" 2> /dev/null || :
         for state in store tree; do
-            [ ! -d "$work/$name/$state" ] || (as "$name" sh "$share" stop "$state") || :
+            [ ! -d "$work/$name/$state" ] || (as "$name" sh "$share" stop "$state") || stopped=1
         done
     done
+    [ "$stopped" -eq 0 ] || fail "keeping share state in $work"
     rm -rf "$work"
 }
 trap finish EXIT
