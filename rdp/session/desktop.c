@@ -863,11 +863,18 @@ static ssize_t desktop_audio(struct rdp_desktop *base, void *buf, size_t len)
 /** Drop the connections to the compositor and all that was made over them. */
 static void disconnect(struct desktop *d)
 {
+    void *proxies[] = {d->source, d->offer, d->clipboard, d->clips, d->pointer, d->pointers,
+                       d->unicode, d->keyboard, d->keys, d->seat, d->registry};
+    unsigned i;
+
     if (d->base.capture)
         d->base.capture->ops->close(d->base.capture);
     d->base.capture = NULL;
     end_fetch(d, 0);
     clear_remote(d);
+    for (i = 0; i < sizeof(proxies) / sizeof(proxies[0]); i++)
+        if (proxies[i])
+            wl_proxy_destroy(proxies[i]);
     if (d->display)
         wl_display_disconnect(d->display);
     d->display = NULL;
@@ -971,21 +978,22 @@ static int restore_keymap(struct desktop *d)
     return err;
 }
 
-/** Open the private display and install its input and clipboard devices. */
-static int connect_desktop(struct desktop *d)
+/** Open the private display and install its devices, trying up to attempts times. */
+static int connect_desktop(struct desktop *d, unsigned attempts)
 {
     const struct rdp_capture_ops *capture = rdp_capture_find("wayland");
     unsigned i;
 
     if (!capture || setenv("WAYLAND_DISPLAY", "wayland-0", 1) < 0)
         return -ENOTSUP;
-    for (i = 0; i < 200; i++) {
+    for (i = 0; i < attempts; i++) {
         if (desktop_children(&d->base))
             return -EPIPE;
         d->display = wl_display_connect(NULL);
         if (d->display)
             break;
-        usleep(50000);
+        if (i + 1 < attempts)
+            usleep(50000);
     }
     if (!d->display)
         return -ETIMEDOUT;
@@ -997,6 +1005,8 @@ static int connect_desktop(struct desktop *d)
     d->unicode = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(d->keys, d->seat);
     d->pointer = zwlr_virtual_pointer_manager_v1_create_virtual_pointer(d->pointers, d->seat);
     d->clipboard = zwlr_data_control_manager_v1_get_data_device(d->clips, d->seat);
+    if (!d->keyboard || !d->unicode || !d->pointer || !d->clipboard)
+        return -ENOMEM;
     zwlr_data_control_device_v1_add_listener(d->clipboard, &clipboard_listener, d);
     if (d->state && restore_keymap(d) < 0)
         return -EIO;
@@ -1011,9 +1021,13 @@ static int connect_desktop(struct desktop *d)
 static int desktop_reconnect(struct rdp_desktop *base)
 {
     struct desktop *d = (struct desktop *)base;
+    int err;
 
     disconnect(d);
-    return connect_desktop(d);
+    err = connect_desktop(d, 1);
+    if (err < 0)
+        disconnect(d);
+    return err;
 }
 
 static const struct rdp_desktop_ops desktop_ops = {
@@ -1082,7 +1096,7 @@ int rdp_desktop_start(struct rdp_desktop **out)
     d->xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
     err = d->base.fd < 0 || !d->xkb ? -ENOMEM : launch(d);
     if (!err)
-        err = connect_desktop(d);
+        err = connect_desktop(d, 200);
     if (err < 0) {
         desktop_close(&d->base);
         return err;

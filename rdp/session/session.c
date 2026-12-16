@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/signalfd.h>
@@ -43,9 +44,8 @@
 #define AUDIO_FRAMES  960
 #define AUDIO_BYTES   (AUDIO_FRAMES * 2 * sizeof(int16_t))
 #define AUDIO_TONE_HZ 440
-/* The vain tries in a row to connect again to a compositor that runs, after
- * which the desktop ends. */
-#define RECONNECTIONS 5
+/* The longest delay between attempts to reconnect to a live compositor. */
+#define RECONNECT_MAX_MS 32000
 /* The silent pieces sent after a sound, which fill the connection's block. */
 #define AUDIO_TAIL ((RDP_AUDIO_BLOCK_MS * (AUDIO_RATE / 1000) + AUDIO_FRAMES - 1) / AUDIO_FRAMES)
 
@@ -703,53 +703,46 @@ static int session_signal(struct session *s, int sfd)
 /**
  * Learn after a Wayland failure whether the desktop ended. The compositor
  * closes its clients before it exits, and the session bus still has to pass
- * on its status, for which this waits a second. Returns the RDP_BYE_* reason
- * of the end, or 0 when the compositor, and every program with it, runs on.
+ * on its status. Serve signals for up to delay_ms before trying again.
+ * Returns the RDP_BYE_* reason of the end, or 0 while the launcher lives.
  */
-static int wait_desktop(struct session *s, int sfd)
+static int wait_desktop(struct session *s, int sfd, int delay_ms)
 {
-    struct itimerspec limit = {.it_value.tv_sec = 1};
-    struct pollfd p[2] = {{.fd = sfd, .events = POLLIN}, {.events = POLLIN}};
-    int reason = s->desktop->ops->children(s->desktop);
-    int ready;
+    struct pollfd p = {.fd = sfd, .events = POLLIN};
+    struct timespec start, now;
+    int remaining = delay_ms;
 
-    if (reason)
-        return reason;
-    p[1].fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);
-    if (p[1].fd < 0)
-        return 0;
-    if (timerfd_settime(p[1].fd, 0, &limit, NULL) == 0) {
-        for (;;) {
-            ready = poll(p, 2, -1);
-            if (ready < 0 && errno == EINTR)
-                continue;
-            if (ready <= 0)
-                break;
-            if (p[0].revents & POLLIN)
-                reason = session_signal(s, sfd);
-            if (reason || p[1].revents || !(p[0].revents & POLLIN))
-                break;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    while (remaining > 0) {
+        int ready = poll(&p, 1, remaining);
+
+        if (!ready || (ready < 0 && errno != EINTR))
+            break;
+        if (ready > 0) {
+            int reason = session_signal(s, sfd);
+
+            if (reason)
+                return reason;
         }
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        remaining = delay_ms - ((now.tv_sec - start.tv_sec) * 1000 +
+                                (now.tv_nsec - start.tv_nsec) / 1000000);
     }
-    close(p[1].fd);
-    return reason;
+    return s->desktop->ops->children(s->desktop);
 }
 
 /**
  * Go on after the bridge to the compositor, or its capture, failed with
  * `err`. A desktop that still runs holds its user's unsaved work, so it is
  * connected to again, and a frame asked for before is asked of the new
- * capture; one that no try reaches ends, since no user could reach it
- * either. Returns 0, or the RDP_BYE_* reason the desktop ended.
+ * capture. Returns 0, or the RDP_BYE_* reason the desktop ended.
  */
 static int recover(struct session *s, int sfd, int err)
 {
-    int reason, vain = 0;
+    int reason, delay_ms = 1000;
 
-    while ((reason = wait_desktop(s, sfd)) == 0) {
-        fprintf(stderr, "rdp-session: the compositor: %s\n", strerror(-err));
-        if (vain++ == RECONNECTIONS)
-            return RDP_BYE_ERROR;
+    fprintf(stderr, "rdp-session: the compositor: %s\n", strerror(-err));
+    while ((reason = wait_desktop(s, sfd, delay_ms)) == 0) {
         s->lent_stale = s->lent_seq != 0;
         err = s->desktop->ops->reconnect(s->desktop);
         s->cap = s->desktop->capture;
@@ -759,6 +752,9 @@ static int recover(struct session *s, int sfd, int err)
                 s->cap->ops->request(s->cap, 1);
             return 0;
         }
+        fprintf(stderr, "rdp-session: reconnect: %s\n", strerror(-err));
+        if (delay_ms < RECONNECT_MAX_MS)
+            delay_ms *= 2;
     }
     return reason;
 }
