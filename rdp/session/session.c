@@ -36,7 +36,10 @@
 /* Sound goes in pieces of 20 ms at 48 kHz, two channels of 16 bits. */
 #define AUDIO_RATE    48000
 #define AUDIO_FRAMES  960
+#define AUDIO_BYTES   (AUDIO_FRAMES * 2 * sizeof(int16_t))
 #define AUDIO_TONE_HZ 440
+/* The silent pieces sent after a sound, which fill the connection's block. */
+#define AUDIO_TAIL ((RDP_AUDIO_BLOCK_MS * (AUDIO_RATE / 1000) + AUDIO_FRAMES - 1) / AUDIO_FRAMES)
 
 /** The session's state. */
 struct session {
@@ -52,7 +55,8 @@ struct session {
     uint64_t cursor_sent; /* the serial of the pointer image it has, or 0 */
     int audio_timer;
     uint64_t audio_phase; /* samples of the tone played */
-    unsigned char pcm[AUDIO_FRAMES * 2 * sizeof(int16_t)];
+    int audio_tail;       /* silent pieces still to send after a sound */
+    unsigned char pcm[AUDIO_BYTES];
     size_t pcm_len;
 
     /* The client's clipboard, of which one kind at a time is asked for. */
@@ -66,6 +70,7 @@ struct session {
 };
 
 static struct rdp_msg msg;
+static const unsigned char silence[AUDIO_BYTES];
 
 /** Send a message to the connection; a failure drops it. */
 static void conn_send(struct session *s, uint32_t type, const void *body, size_t len,
@@ -88,6 +93,7 @@ static void drop_conn(struct session *s, uint32_t reason)
     close(s->conn);
     s->conn = -1;
     s->conn_audio = 0;
+    s->audio_tail = 0;
     s->conn_clip = 0;
     s->cursor_sent = 0;
     s->clip_wanted = s->clip_asked = s->clip_out = 0;
@@ -288,23 +294,46 @@ static void send_frame(struct session *s)
     conn_send(s, RDP_MSG_FRAME, &m, sizeof(m), fds, nfds);
 }
 
-/** Start or stop the sound's clock as the tone and the connection allow. */
+/**
+ * Send one piece of sound, AUDIO_BYTES of PCM, to a connection that plays it.
+ * A silent piece goes only within AUDIO_TAIL pieces of the last sound, which
+ * fill the block the connection holds, so that the sound's end is heard at
+ * once and not before the next sound; a desktop at rest sends nothing.
+ */
+static void send_pcm(struct session *s, const void *pcm)
+{
+    if (memcmp(pcm, silence, AUDIO_BYTES) != 0)
+        s->audio_tail = AUDIO_TAIL;
+    else if (s->audio_tail > 0)
+        s->audio_tail--;
+    else
+        return;
+    if (s->conn_audio)
+        conn_send(s, RDP_MSG_AUDIO, pcm, AUDIO_BYTES, NULL, 0);
+}
+
+/**
+ * Start or stop the sound's clock as the tone and the connection allow. A
+ * stopped tone is followed by its tail of silence at once.
+ */
 static void update_audio(struct session *s)
 {
     struct itimerspec its;
+    int on = s->conn >= 0 && s->conn_audio && memdesk_tone(s->desk);
 
     memset(&its, 0, sizeof(its));
-    if (s->conn >= 0 && s->conn_audio && memdesk_tone(s->desk)) {
+    if (on) {
         its.it_interval.tv_nsec = 1000000000L / (AUDIO_RATE / AUDIO_FRAMES);
         its.it_value = its.it_interval;
     }
     timerfd_settime(s->audio_timer, 0, &its, NULL);
+    while (!on && s->audio_tail > 0)
+        send_pcm(s, silence);
 }
 
 /** Bridge asynchronous Wayland events and complete PCM samples. */
 static int desktop_io(struct session *s)
 {
-    static const unsigned char silence[sizeof(s->pcm)];
     struct rdp_desktop *d = s->desktop;
     int events = d->ops->dispatch(d);
 
@@ -331,8 +360,7 @@ static int desktop_io(struct session *s)
         if (n > 0) {
             s->pcm_len += (size_t)n;
             if (s->pcm_len == sizeof(s->pcm)) {
-                if (s->conn_audio && memcmp(s->pcm, silence, sizeof(s->pcm)) != 0)
-                    conn_send(s, RDP_MSG_AUDIO, s->pcm, sizeof(s->pcm), NULL, 0);
+                send_pcm(s, s->pcm);
                 s->pcm_len = 0;
             }
         }
@@ -356,7 +384,7 @@ static void send_audio(struct session *s)
         pcm[2 * i] = v;
         pcm[2 * i + 1] = v;
     }
-    conn_send(s, RDP_MSG_AUDIO, pcm, sizeof(pcm), NULL, 0);
+    send_pcm(s, pcm);
 }
 
 /** Act on what the desktop reported. Returns 1 when the user logged out. */

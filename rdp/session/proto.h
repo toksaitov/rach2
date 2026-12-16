@@ -128,6 +128,11 @@ struct rdp_msg_hello {
 #define RDP_HELLO_AUDIO 0x1 /* the client plays sound */
 #define RDP_HELLO_CLIP  0x2 /* the client shares its clipboard */
 
+/* A connection sends RDP_MSG_AUDIO's PCM to its client in blocks of this many
+ * milliseconds, and holds a block until it is full; a session follows each
+ * sound with as much silence, which pushes the sound's end out at once. */
+#define RDP_AUDIO_BLOCK_MS 60
+
 /* The kinds of what a clipboard holds. A picture is a PNG file. Files are named
  * by lines of UTF-8: those of the desktop by the file URIs its programs gave,
  * those of the client by their paths in the directory of rdp-files. */
