@@ -24,6 +24,17 @@ shim_of() {
     pgrep -f "containerd-shim-runc-v2 -namespace engine -id $1( |\$)"
 }
 
+# restart UNIT: restart the daemon of UNIT, and check that systemd says the
+# restart succeeded and that a new invocation of the unit runs.
+restart() {
+    local before
+    before=$(show "$1" InvocationID)
+    systemctl restart "$1"
+    is "systemctl restart $1" 0 "$?"
+    is "a new invocation of $1 runs" "new active" \
+        "$([ -n "$before" ] && [ "$(show "$1" InvocationID)" != "$before" ] && echo new) $(show "$1" ActiveState)"
+}
+
 # The fixture's registry on loopback, which serves the pinned image.
 python3 "$F/registry.py" 127.0.0.1 /run/engine-registry "$F/busybox" \
     > /run/engine-registry.log 2>&1 &
@@ -43,27 +54,31 @@ is "docker pull" 0 "$?"
 said=$(docker run --rm --network none "$img" /bin/busybox sh -c 'echo hello; exit 5')
 is "docker run's output and status" "hello 5" "$said $?"
 
+# The volume's value is written once, by docker exec, so that a container
+# that started on an empty volume could not show it.
+saved=$(cat /proc/sys/kernel/random/uuid)
 docker volume create engine-vol > /dev/null
 docker run -d --name engine-srv --network none --restart unless-stopped \
-    -v engine-vol:/state "$img" \
-    /bin/busybox sh -c 'echo saved > /state/value; exec /bin/busybox sleep 100000' > /dev/null
-until_ok 'docker exec engine-srv /bin/busybox test -s /state/value'
+    -v engine-vol:/state "$img" /bin/busybox sleep 100000 > /dev/null
+until_ok 'docker exec engine-srv /bin/busybox true'
 is "the container's process 1 is its command" "/bin/busybox sleep 100000 " \
     "$(docker exec engine-srv /bin/busybox cat /proc/1/cmdline | tr '\0' ' ')"
-is "docker exec reads the volume" saved "$(docker exec engine-srv /bin/busybox cat /state/value)"
+docker exec engine-srv /bin/busybox sh -c "echo $saved > /state/value"
+is "docker exec writes the volume" 0 "$?"
+is "docker exec reads the volume" "$saved" "$(docker exec engine-srv /bin/busybox cat /state/value)"
 said=$(printf 'echo typed\nexit 3\n' | docker exec -i engine-srv /bin/busybox sh)
 is "docker exec -i takes input" "typed 3" "$said $?"
 is "docker exec -t has a terminal" /dev/pts/0 \
     "$(docker exec -t engine-srv /bin/busybox tty | tr -d '\r')"
 started=$(docker inspect -f '{{.State.StartedAt}}' engine-srv)
-systemctl restart docker
+restart docker
 until_ok '[ "$(docker inspect -f "{{.State.Running}}" engine-srv)" = true ]'
 is "the restart policy starts the container after dockerd's restart" again \
     "$([ "$(docker inspect -f '{{.State.StartedAt}}' engine-srv)" != "$started" ] && echo again)"
-is "the volume keeps its data" saved "$(docker exec engine-srv /bin/busybox cat /state/value)"
+is "the volume keeps its data" "$saved" "$(docker exec engine-srv /bin/busybox cat /state/value)"
 docker rm -f engine-srv > /dev/null
 is "docker rm -f leaves no process" "" "$(pgrep -f 'sleep 100000')"
-is "a new container reads the named volume" saved \
+is "a new container reads the named volume" "$saved" \
     "$(docker run --rm --network none -v engine-vol:/state "$img" /bin/busybox cat /state/value)"
 docker volume rm engine-vol > /dev/null
 is "docker volume rm removes it" "" "$(docker volume ls -q -f name=engine-vol)"
@@ -95,7 +110,7 @@ is "ctr exec takes input" "typed 4" "$said $?"
 is "ctr exec -t has a terminal" /dev/pts/0 \
     "$(script -qec 'ctr -n engine task exec -t --exec-id e3 c2 /bin/busybox tty' /dev/null |
         sed -n 1p | tr -d '\r')"
-systemctl restart containerd
+restart containerd
 is "the task and its shim outlive containerd's restart" "RUNNING $pid $shim" \
     "$(task_state c2) $(ctr task ls | awk '$1 == "c2" { print $2 }') $(shim_of c2)"
 is "ctr exec after the restart" after "$(ctr task exec --exec-id e4 c2 /bin/busybox echo after)"
