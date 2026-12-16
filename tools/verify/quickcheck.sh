@@ -260,10 +260,12 @@ manual() {
     mancheck_arch i686 rach2/sys/arch/i686/systab.c:rach2/sys/syscall_net.c
     mancheck_arch x86_64 \
         rach2/sys/arch/x86_64/systab.c:rach2/sys/arch/x86_64/ia32_sysnr.h=rach2/sys/arch/x86_64/ia32_systab.c
+    # shellcheck disable=SC2046 # one argument a registering file
     (cd "$TREE" && "$WORK/mancheck" --calls man rach2/sys/arch/i686/sysnr.h \
         rach2/sys/arch/i686/systab.c rach2/sys/arch/x86_64/sysnr.h \
         rach2/sys/arch/x86_64/systab.c rach2/sys/arch/x86_64/ia32_sysnr.h \
-        rach2/sys/arch/x86_64/ia32_systab.c) >"$WORK/syscalls.md" 2>/dev/null
+        rach2/sys/arch/x86_64/ia32_systab.c $(grep -rl --include='*.c' 'struct syscall_def' \
+        rach2/sys | grep -v '^rach2/sys/syscall\.c$' | LC_ALL=C sort)) >"$WORK/syscalls.md" 2>/dev/null
     cmp -s "$WORK/syscalls.md" "$TREE/rach2/syscalls.md" ||
         echo 'rach2/syscalls.md: not what make syscalls writes; run it' >>"$OUT"
 }

@@ -58,9 +58,10 @@ Linux asks for a capability in each such place, and this kernel asks for
 .Dv CAP_SYS_ADMIN
 in every one.
 .Ss System call numbers
-On i686 the kernel registers the following 308 calls.
+On i686 the kernel registers the following 346 calls.
 .Bl -column "Number" "System call" -compact
 .It Sy Number Ta Sy System call
+.It 0 Ta Xr restart_syscall 2
 .It 1 Ta Xr exit 2
 .It 2 Ta Xr fork 2
 .It 3 Ta Xr read 2
@@ -96,9 +97,11 @@ On i686 the kernel registers the following 308 calls.
 .It 45 Ta Xr brk 2
 .It 52 Ta Xr umount2 2
 .It 54 Ta Xr ioctl 2
+.It 55 Ta Xr fcntl 2
 .It 57 Ta Xr setpgid 2
 .It 60 Ta Xr umask 2
 .It 61 Ta Xr chroot 2
+.It 62 Ta Xr ustat 2
 .It 63 Ta Xr dup2 2
 .It 64 Ta Xr getppid 2
 .It 65 Ta Xr getpgrp 2
@@ -126,6 +129,7 @@ On i686 the kernel registers the following 308 calls.
 .It 105 Ta Xr getitimer 2
 .It 106 Ta Xr stat 2
 .It 107 Ta Xr lstat 2
+.It 111 Ta Xr vhangup 2
 .It 114 Ta Xr wait4 2
 .It 116 Ta Xr sysinfo 2
 .It 117 Ta Xr ipc 2
@@ -139,7 +143,10 @@ On i686 the kernel registers the following 308 calls.
 .It 126 Ta Xr sigprocmask 2
 .It 132 Ta Xr getpgid 2
 .It 133 Ta Xr fchdir 2
+.It 135 Ta Xr sysfs 2
 .It 136 Ta Xr personality 2
+.It 138 Ta Xr setfsuid 2
+.It 139 Ta Xr setfsgid 2
 .It 140 Ta Xr llseek 2
 .It 142 Ta Xr newselect 2
 .It 143 Ta Xr flock 2
@@ -204,6 +211,8 @@ On i686 the kernel registers the following 308 calls.
 .It 212 Ta Xr chown32 2
 .It 213 Ta Xr setuid32 2
 .It 214 Ta Xr setgid32 2
+.It 215 Ta Xr setfsuid32 2
+.It 216 Ta Xr setfsgid32 2
 .It 217 Ta Xr pivot_root 2
 .It 218 Ta Xr mincore 2
 .It 219 Ta Xr madvise 2
@@ -248,7 +257,9 @@ On i686 the kernel registers the following 308 calls.
 .It 269 Ta Xr fstatfs64 2
 .It 270 Ta Xr tgkill 2
 .It 272 Ta Xr fadvise64_64 2
+.It 274 Ta Xr mbind 2
 .It 275 Ta Xr get_mempolicy 2
+.It 276 Ta Xr set_mempolicy 2
 .It 277 Ta Xr mq_open 2
 .It 278 Ta Xr mq_unlink 2
 .It 279 Ta Xr mq_timedsend 2
@@ -261,6 +272,7 @@ On i686 the kernel registers the following 308 calls.
 .It 291 Ta Xr inotify_init 2
 .It 292 Ta Xr inotify_add_watch 2
 .It 293 Ta Xr inotify_rm_watch 2
+.It 294 Ta Xr migrate_pages 2
 .It 295 Ta Xr openat 2
 .It 296 Ta Xr mkdirat 2
 .It 297 Ta Xr mknodat 2
@@ -282,6 +294,7 @@ On i686 the kernel registers the following 308 calls.
 .It 314 Ta Xr sync_file_range 2
 .It 315 Ta Xr tee 2
 .It 316 Ta Xr vmsplice 2
+.It 317 Ta Xr move_pages 2
 .It 318 Ta Xr getcpu 2
 .It 319 Ta Xr epoll_pwait 2
 .It 320 Ta Xr utimensat 2
@@ -311,10 +324,13 @@ On i686 the kernel registers the following 308 calls.
 .It 347 Ta Xr process_vm_readv 2
 .It 348 Ta Xr process_vm_writev 2
 .It 349 Ta Xr kcmp 2
+.It 351 Ta Xr sched_setattr 2
+.It 352 Ta Xr sched_getattr 2
 .It 353 Ta Xr renameat2 2
 .It 354 Ta Xr seccomp 2
 .It 355 Ta Xr getrandom 2
 .It 356 Ta Xr memfd_create 2
+.It 357 Ta Xr bpf 2
 .It 358 Ta Xr execveat 2
 .It 359 Ta Xr socket 2
 .It 360 Ta Xr socketpair 2
@@ -331,6 +347,7 @@ On i686 the kernel registers the following 308 calls.
 .It 371 Ta Xr recvfrom 2
 .It 372 Ta Xr recvmsg 2
 .It 373 Ta Xr shutdown 2
+.It 375 Ta Xr membarrier 2
 .It 376 Ta Xr mlock2 2
 .It 377 Ta Xr copy_file_range 2
 .It 378 Ta Xr preadv2 2
@@ -360,18 +377,39 @@ On i686 the kernel registers the following 308 calls.
 .It 418 Ta Xr mq_timedsend_time64 2
 .It 419 Ta Xr mq_timedreceive_time64 2
 .It 420 Ta Xr semtimedop_time64 2
+.It 422 Ta Xr futex_time64 2
 .It 424 Ta Xr pidfd_send_signal 2
+.It 425 Ta Xr io_uring_setup 2
+.It 426 Ta Xr io_uring_enter 2
+.It 427 Ta Xr io_uring_register 2
+.It 428 Ta Xr open_tree 2
+.It 429 Ta Xr move_mount 2
+.It 430 Ta Xr fsopen 2
+.It 431 Ta Xr fsconfig 2
+.It 432 Ta Xr fsmount 2
+.It 433 Ta Xr fspick 2
 .It 434 Ta Xr pidfd_open 2
 .It 435 Ta Xr clone3 2
 .It 436 Ta Xr close_range 2
+.It 437 Ta Xr openat2 2
 .It 438 Ta Xr pidfd_getfd 2
 .It 439 Ta Xr faccessat2 2
+.It 440 Ta Xr process_madvise 2
 .It 441 Ta Xr epoll_pwait2 2
+.It 442 Ta Xr mount_setattr 2
+.It 447 Ta Xr memfd_secret 2
+.It 448 Ta Xr process_mrelease 2
 .It 449 Ta Xr futex_waitv 2
+.It 450 Ta Xr set_mempolicy_home_node 2
+.It 451 Ta Xr cachestat 2
 .It 452 Ta Xr fchmodat2 2
+.It 454 Ta Xr futex_wake 2
+.It 455 Ta Xr futex_wait 2
+.It 456 Ta Xr futex_requeue 2
+.It 462 Ta Xr mseal 2
 .El
 .Pp
-On x86-64 the kernel registers the following 282 calls.
+On x86-64 the kernel registers the following 320 calls.
 .Bl -column "Number" "System call" -compact
 .It Sy Number Ta Sy System call
 .It 0 Ta Xr read 2
@@ -495,6 +533,8 @@ On x86-64 the kernel registers the following 282 calls.
 .It 119 Ta Xr setresgid 2
 .It 120 Ta Xr getresgid 2
 .It 121 Ta Xr getpgid 2
+.It 122 Ta Xr setfsuid 2
+.It 123 Ta Xr setfsgid 2
 .It 124 Ta Xr getsid 2
 .It 125 Ta Xr capget 2
 .It 126 Ta Xr capset 2
@@ -505,8 +545,10 @@ On x86-64 the kernel registers the following 282 calls.
 .It 131 Ta Xr sigaltstack 2
 .It 133 Ta Xr mknod 2
 .It 135 Ta Xr personality 2
+.It 136 Ta Xr ustat 2
 .It 137 Ta Xr statfs 2
 .It 138 Ta Xr fstatfs 2
+.It 139 Ta Xr sysfs 2
 .It 140 Ta Xr getpriority 2
 .It 141 Ta Xr setpriority 2
 .It 142 Ta Xr sched_setparam 2
@@ -520,6 +562,7 @@ On x86-64 the kernel registers the following 282 calls.
 .It 150 Ta Xr munlock 2
 .It 151 Ta Xr mlockall 2
 .It 152 Ta Xr munlockall 2
+.It 153 Ta Xr vhangup 2
 .It 154 Ta Xr modify_ldt 2
 .It 155 Ta Xr pivot_root 2
 .It 157 Ta Xr prctl 2
@@ -556,6 +599,7 @@ On x86-64 the kernel registers the following 282 calls.
 .It 213 Ta Xr epoll_create 2
 .It 217 Ta Xr getdents64 2
 .It 218 Ta Xr set_tid_address 2
+.It 219 Ta Xr restart_syscall 2
 .It 220 Ta Xr semtimedop 2
 .It 221 Ta Xr fadvise64 2
 .It 222 Ta Xr timer_create 2
@@ -571,6 +615,8 @@ On x86-64 the kernel registers the following 282 calls.
 .It 232 Ta Xr epoll_wait 2
 .It 233 Ta Xr epoll_ctl 2
 .It 234 Ta Xr tgkill 2
+.It 237 Ta Xr mbind 2
+.It 238 Ta Xr set_mempolicy 2
 .It 239 Ta Xr get_mempolicy 2
 .It 240 Ta Xr mq_open 2
 .It 241 Ta Xr mq_unlink 2
@@ -584,6 +630,7 @@ On x86-64 the kernel registers the following 282 calls.
 .It 253 Ta Xr inotify_init 2
 .It 254 Ta Xr inotify_add_watch 2
 .It 255 Ta Xr inotify_rm_watch 2
+.It 256 Ta Xr migrate_pages 2
 .It 257 Ta Xr openat 2
 .It 258 Ta Xr mkdirat 2
 .It 259 Ta Xr mknodat 2
@@ -605,6 +652,7 @@ On x86-64 the kernel registers the following 282 calls.
 .It 276 Ta Xr tee 2
 .It 277 Ta Xr sync_file_range 2
 .It 278 Ta Xr vmsplice 2
+.It 279 Ta Xr move_pages 2
 .It 280 Ta Xr utimensat 2
 .It 281 Ta Xr epoll_pwait 2
 .It 282 Ta Xr signalfd 2
@@ -635,27 +683,55 @@ On x86-64 the kernel registers the following 282 calls.
 .It 310 Ta Xr process_vm_readv 2
 .It 311 Ta Xr process_vm_writev 2
 .It 312 Ta Xr kcmp 2
+.It 314 Ta Xr sched_setattr 2
+.It 315 Ta Xr sched_getattr 2
 .It 316 Ta Xr renameat2 2
 .It 317 Ta Xr seccomp 2
 .It 318 Ta Xr getrandom 2
 .It 319 Ta Xr memfd_create 2
+.It 321 Ta Xr bpf 2
 .It 322 Ta Xr execveat 2
+.It 324 Ta Xr membarrier 2
 .It 325 Ta Xr mlock2 2
 .It 326 Ta Xr copy_file_range 2
 .It 327 Ta Xr preadv2 2
 .It 328 Ta Xr pwritev2 2
+.It 329 Ta Xr pkey_mprotect 2
+.It 330 Ta Xr pkey_alloc 2
+.It 331 Ta Xr pkey_free 2
 .It 332 Ta Xr statx 2
 .It 334 Ta Xr rseq 2
 .It 400 Ta Xr rach2_ping 2
 .It 424 Ta Xr pidfd_send_signal 2
+.It 425 Ta Xr io_uring_setup 2
+.It 426 Ta Xr io_uring_enter 2
+.It 427 Ta Xr io_uring_register 2
+.It 428 Ta Xr open_tree 2
+.It 429 Ta Xr move_mount 2
+.It 430 Ta Xr fsopen 2
+.It 431 Ta Xr fsconfig 2
+.It 432 Ta Xr fsmount 2
+.It 433 Ta Xr fspick 2
 .It 434 Ta Xr pidfd_open 2
 .It 435 Ta Xr clone3 2
 .It 436 Ta Xr close_range 2
+.It 437 Ta Xr openat2 2
 .It 438 Ta Xr pidfd_getfd 2
 .It 439 Ta Xr faccessat2 2
+.It 440 Ta Xr process_madvise 2
 .It 441 Ta Xr epoll_pwait2 2
+.It 442 Ta Xr mount_setattr 2
+.It 447 Ta Xr memfd_secret 2
+.It 448 Ta Xr process_mrelease 2
 .It 449 Ta Xr futex_waitv 2
+.It 450 Ta Xr set_mempolicy_home_node 2
+.It 451 Ta Xr cachestat 2
 .It 452 Ta Xr fchmodat2 2
+.It 453 Ta Xr map_shadow_stack 2
+.It 454 Ta Xr futex_wake 2
+.It 455 Ta Xr futex_wait 2
+.It 456 Ta Xr futex_requeue 2
+.It 462 Ta Xr mseal 2
 .El
 .Ss Socket operations
 The following operation numbers select calls through i686 system call 102,

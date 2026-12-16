@@ -1,8 +1,8 @@
 # The system calls
 
-This table lists the calls the two kernels and the x86-64 kernel's compat table register, one row a call, in name order. A name is the call's constant in `sysnr.h` without its `SYS_` prefix, in lower case. A number is the one a program puts in `eax` before `int 0x80` on i686, or in `rax` before `syscall` on x86-64, and is Linux's number for the call on that architecture. The compat column is the number a 32-bit program puts in `eax` before `int 0x80` on the x86-64 kernel, which is the i386 number and reaches the compat table of i386 calls. `none` marks a call a table does not register, and a number with no handler returns `ENOSYS`. The i686 kernel registers 335 calls, the x86-64 kernel 309, and its compat table 383. On i686 the socket operations, `accept` among them, are also reached through `socketcall`, whose page lists them. [syscalls(2)](../man/man2/syscalls.2) gives the registers that hold the arguments, and each call's page says where the call differs from Linux.
+This table lists the calls the two kernels and the x86-64 kernel's compat table register, one row a call, in name order. A name is the call's constant in `sysnr.h` without its `SYS_` prefix, in lower case. A number is the one a program puts in `eax` before `int 0x80` on i686, or in `rax` before `syscall` on x86-64, and is Linux's number for the call on that architecture. The compat column is the number a 32-bit program puts in `eax` before `int 0x80` on the x86-64 kernel, which is the i386 number and reaches the compat table of i386 calls. `none` marks a call a table does not register, and a number with no handler returns `ENOSYS`. The i686 kernel registers 346 calls, the x86-64 kernel 320, and its compat table 394. On i686 the socket operations, `accept` among them, are also reached through `socketcall`, whose page lists them. [syscalls(2)](../man/man2/syscalls.2) gives the registers that hold the arguments, and each call's page says where the call differs from Linux.
 
-`make syscalls` writes this file from `rach2/sys/arch/i686/systab.c`, `rach2/sys/arch/x86_64/systab.c` and `rach2/sys/arch/x86_64/ia32_systab.c`, with the numbers in `rach2/sys/arch/i686/sysnr.h`, `rach2/sys/arch/x86_64/sysnr.h` and `rach2/sys/arch/x86_64/ia32_sysnr.h`, and `tests/run style` fails when the file differs from what it writes.
+`make syscalls` writes this file from `rach2/sys/arch/i686/systab.c`, `rach2/sys/arch/x86_64/systab.c` and `rach2/sys/arch/x86_64/ia32_systab.c`, with the numbers in `rach2/sys/arch/i686/sysnr.h`, `rach2/sys/arch/x86_64/sysnr.h` and `rach2/sys/arch/x86_64/ia32_sysnr.h`, and from the rows that `rach2/sys/fs/mountapi.c`, `rach2/sys/io/uring/uring.c` and `rach2/sys/proc/device-bpf/bpf.c` give `syscall_register` at boot. `tests/run style` fails when the file differs from what it writes.
 
 | Call | i386 | x86-64 | compat | Page |
 |---|--:|--:|--:|---|
@@ -13,6 +13,7 @@ This table lists the calls the two kernels and the x86-64 kernel's compat table 
 | `alarm` | 27 | 37 | 27 | [setitimer(2)](../man/man2/setitimer.2) |
 | `arch_prctl` | none | 158 | 384 | [arch_prctl(2)](../man/man2/arch_prctl.2) |
 | `bind` | 361 | 49 | 361 | [bind(2)](../man/man2/bind.2) |
+| `bpf` | 357 | 321 | 357 | [bpf(2)](../man/man2/bpf.2) |
 | `brk` | 45 | 12 | 45 | [brk(2)](../man/man2/brk.2) |
 | `cachestat` | 451 | 451 | 451 | [cachestat(2)](../man/man2/cachestat.2) |
 | `capget` | 184 | 125 | 184 | [capget(2)](../man/man2/capget.2) |
@@ -74,7 +75,11 @@ This table lists the calls the two kernels and the x86-64 kernel's compat table 
 | `flock` | 143 | 73 | 143 | [flock(2)](../man/man2/flock.2) |
 | `fork` | 2 | 57 | 2 | [fork(2)](../man/man2/fork.2) |
 | `fremovexattr` | 237 | 199 | 237 | [getxattr(2)](../man/man2/getxattr.2) |
+| `fsconfig` | 431 | 431 | 431 | [fsconfig(2)](../man/man2/fsconfig.2) |
 | `fsetxattr` | 228 | 190 | 228 | [getxattr(2)](../man/man2/getxattr.2) |
+| `fsmount` | 432 | 432 | 432 | [fsmount(2)](../man/man2/fsmount.2) |
+| `fsopen` | 430 | 430 | 430 | [fsopen(2)](../man/man2/fsopen.2) |
+| `fspick` | 433 | 433 | 433 | [fspick(2)](../man/man2/fspick.2) |
 | `fstat` | none | 5 | 108 | [stat(2)](../man/man2/stat.2) |
 | `fstat64` | 197 | none | 197 | [stat(2)](../man/man2/stat.2) |
 | `fstatat64` | 300 | none | 300 | [stat(2)](../man/man2/stat.2) |
@@ -131,6 +136,9 @@ This table lists the calls the two kernels and the x86-64 kernel's compat table 
 | `inotify_init` | 291 | 253 | 291 | [inotify_init(2)](../man/man2/inotify_init.2) |
 | `inotify_init1` | 332 | 294 | 332 | [inotify_init(2)](../man/man2/inotify_init.2) |
 | `inotify_rm_watch` | 293 | 255 | 293 | [inotify_init(2)](../man/man2/inotify_init.2) |
+| `io_uring_enter` | 426 | 426 | 426 | [io_uring_enter(2)](../man/man2/io_uring_enter.2) |
+| `io_uring_register` | 427 | 427 | 427 | [io_uring_register(2)](../man/man2/io_uring_register.2) |
+| `io_uring_setup` | 425 | 425 | 425 | [io_uring_setup(2)](../man/man2/io_uring_setup.2) |
 | `ioctl` | 54 | 16 | 54 | [ioctl(2)](../man/man2/ioctl.2) |
 | `ioprio_get` | 290 | 252 | 290 | [ioprio_set(2)](../man/man2/ioprio_set.2) |
 | `ioprio_set` | 289 | 251 | 289 | [ioprio_set(2)](../man/man2/ioprio_set.2) |
@@ -170,6 +178,8 @@ This table lists the calls the two kernels and the x86-64 kernel's compat table 
 | `mmap2` | 192 | none | 192 | [brk(2)](../man/man2/brk.2) |
 | `modify_ldt` | none | 154 | 123 | [modify_ldt(2)](../man/man2/modify_ldt.2) |
 | `mount` | 21 | 165 | 21 | [mount(2)](../man/man2/mount.2) |
+| `mount_setattr` | 442 | 442 | 442 | [mount_setattr(2)](../man/man2/mount_setattr.2) |
+| `move_mount` | 429 | 429 | 429 | [move_mount(2)](../man/man2/move_mount.2) |
 | `move_pages` | 317 | 279 | 317 | [move_pages(2)](../man/man2/move_pages.2) |
 | `mprotect` | 125 | 10 | 125 | [brk(2)](../man/man2/brk.2) |
 | `mq_getsetattr` | 282 | 245 | 282 | [mq_open(2)](../man/man2/mq_open.2) |
@@ -202,6 +212,7 @@ This table lists the calls the two kernels and the x86-64 kernel's compat table 
 | `olduname` | none | none | 109 | [uname(2)](../man/man2/uname.2) |
 | `open` | 5 | 2 | 5 | [open(2)](../man/man2/open.2) |
 | `open_by_handle_at` | 342 | 304 | 342 | [name_to_handle_at(2)](../man/man2/name_to_handle_at.2) |
+| `open_tree` | 428 | 428 | 428 | [open_tree(2)](../man/man2/open_tree.2) |
 | `openat` | 295 | 257 | 295 | [open(2)](../man/man2/open.2) |
 | `openat2` | 437 | 437 | 437 | [openat2(2)](../man/man2/openat2.2) |
 | `pause` | 29 | 34 | 29 | [sigaction(2)](../man/man2/sigaction.2) |
