@@ -345,6 +345,7 @@ const struct vfs_type vfs_exfat_type = {"exfat", 0, 0, 0, 0};
 const struct vfs_type vfs_ext2_type = {"ext2", 0, 0, 0, 0};
 /* tmpfs's type, which no mount of the rows has. */
 const struct vfs_type vfs_tmpfs_type = {"tmpfs", 0, 0, 0, 0};
+const struct vfs_type vfs_devfs_type = {"devfs", 0, 0, 0, 0};
 static const struct vfs_type mounted_type = {0};
 /* A mounted type whose uses are serialised under its namespace lock, as
  * KRFFS volumes and ext2 are, for the attribute rows. */
