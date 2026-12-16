@@ -80,7 +80,7 @@ tar --sparse --numeric-owner --owner=0 --group=0 --mode=go-w \
     -cf "$out/store.tar" -C "$work/shared" nix
 tar --sparse --numeric-owner --owner=0 --group=0 --mode=go-w \
     -cf "$out/images.tar" -C "$work" r
-git archive --format=tar --output="$out/checks.tar" "$commit" \
+git -c tar.umask=0022 archive --format=tar --output="$out/checks.tar" "$commit" \
     tests/system/lenovo-visit tests/system/systemd/lib.sh \
     tests/system/containers/docker/guest.sh tests/system/containers/network/guest.sh \
     tests/system/installed-desktop/trial.sh tests/system/installed-desktop/guest.py \
