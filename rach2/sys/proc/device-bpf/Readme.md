@@ -5,7 +5,7 @@ This part gives [bpf(2)](../../../../man/man2/bpf.2) for the one kind of program
 ## Interfaces
 
 * `bpf(2)` takes `BPF_PROG_LOAD`, `BPF_PROG_ATTACH`, `BPF_PROG_DETACH`, `BPF_PROG_QUERY`, `BPF_PROG_GET_FD_BY_ID`, `BPF_PROG_GET_NEXT_ID` and `BPF_OBJ_GET_INFO_BY_FD`, on i686 as call 357 and on x86-64 as 321, with 357 for a 32-bit program, whose attributes have the same layout.
-* The part sets the device policy of [devfs](../../fs/devfs.h), which every open of a device and every `mknod` of one asks.
+* The part sets the device policy of [devfs](../../fs/devfs.h), which every open of a device and every `mknod` of one asks. An open of a device node of tmpfs or ext2 asks it before the device's own open, as Linux's `inode_permission` asks the device cgroup, so that a number the program refuses is `EPERM` whether or not a device has it.
 * It keeps each group's programs as a cgroup controller with no name and no files.
 * `devbpf.h` gives the checker and the interpreter, which nothing else calls.
 
