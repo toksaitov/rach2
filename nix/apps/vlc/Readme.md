@@ -14,6 +14,8 @@ On the Linux reference, VLC displayed moving video and the embedded subtitle, so
 
 On Rach2, on the installed system's desktop in QEMU, the script passed: the picture moved in its window and in full screen, the jump and the subtitle worked, the 440 Hz tone reached the session's sink and the clip played again after a restart. The menus were Russian, with Home and Discover in English, and partly Kyrgyz in a Kyrgyz session.
 
+On the Lenovo, on 2026-12-17, the script passed with hardware decoding turned off in VLC's settings, as the launcher now does. The subtitle showed in the window and maximized, the 4:3 picture stayed between black borders in the window and in full screen, and the tone reached the session's sink. The sound chip had played 228 periods at the last reading, none short or missed. With hardware decoding on, the film played there without its subtitle.
+
 ## Design
 
 The launcher adds `rach2_wl_shm`, a software video output built against the same VLC source revision as the vendor's binaries. VLC scales the picture and supplies its placement. The output copies the picture at that placement into a window-sized Wayland shared-memory buffer and fills the exposed pixels with black. The vendor's outputs are available as fallbacks.

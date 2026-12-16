@@ -12,6 +12,8 @@ On the Linux reference Slack opened its English sign-in window from Internet, op
 
 On Rach2, on the installed system's desktop in QEMU, the script passed: the English sign-in window, Slack's email sign-in in Firefox, the `slack:` link back to the app, and the app opened again from the menu.
 
+On the Lenovo, on 2026-12-17, the script passed with the same windows. The sign-in window came 6 seconds after the click in the menu.
+
 ## Tests
 
 In a disposable desktop session, run `sh nix/apps/slack/prove.sh slack`. Start the app from the menu, open the browser sign-in, and follow a local `slack:` link back to the app. Quit from File and reopen it. The authenticated callback, attachment chooser, sending a private message and reading it after reopening wait for the owner's sign-in.

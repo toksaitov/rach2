@@ -12,6 +12,8 @@ On the Linux reference, the Writer document, the Calc sheet and the Impress slid
 
 On Rach2, on the installed system's desktop in QEMU, the script passed. Writer opened a blank document under its welcome window, Calc under its tip of the day and Impress under its choice of templates. The three documents reopened with their text, their formula and their slide, Firefox showed the exported page, and after Russian was chosen in the options the menus came back in Russian.
 
+On the Lenovo, on 2026-12-17, the script passed. Writer's first window came 5 seconds after the click in the menu. The three documents reopened with their text, the formula's 48 and the slide, and Firefox showed the exported page.
+
 ## Tests
 
 With Python 3 and `pdftotext` available, run `sh nix/apps/libreoffice/prove.sh` from the desktop. Make and reopen a Writer document, a Calc sheet whose formula recalculates, and an Impress presentation. Check the layout of the exported PDF in a viewer. The script checks the saved text, the stored formula and its value, the slide title and the exported text.
