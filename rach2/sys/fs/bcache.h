@@ -299,7 +299,9 @@ int bcache_settle(struct bbuf *b, uint64_t dirtied);
  * ordered after was perhaps written so, and only the flush puts it on the
  * medium first. A write of the block an order names that went dirty after
  * the order's count asks for no flush: the block as it stood then went to
- * the device in an earlier write.
+ * the device in an earlier write. A later order on the same block, met or
+ * not, takes the later count, in the caller's orders and in the waits of
+ * the blocks it changes.
  *
  * @return 0 with the order kept; -ENOSPC when the caller
  *         keeps BCACHE_TOKENS orders already, and -ENOMEM, for a caller
