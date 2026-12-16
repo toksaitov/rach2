@@ -53,7 +53,10 @@
  *
  * It prints "BRIDGEMUSL OK" and exits 0 when every part held, or prints
  * "BRIDGEMUSL FAIL (part: detail: errno N)" for each failed part and exits
- * 1. It removes what it made on every path.
+ * 1. It removes what it made on every path, and only that: an interface of
+ * the first namespace whose making failed, as EEXIST fails for one there
+ * already, is not the probe's, and the parts that would use it are failed
+ * untried.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -156,6 +159,16 @@ static int failures;     /* the parts that failed */
 static const char *part; /* the part under way */
 static int part_failed;  /* whether the part under way has failed */
 
+/* The interfaces of the first namespace the probe made and has not removed,
+ * by these bits: the pairs by their host ends. */
+#define MADE_BM0   1u
+#define MADE_BM9   2u
+#define MADE_BH1   4u
+#define MADE_BH2   8u
+#define MADE_BH3   16u
+#define MADE_PORTS (MADE_BH1 | MADE_BH2 | MADE_BH3)
+static unsigned made;
+
 static const unsigned char mac_c1[6] = {2, 0x92, 0, 0, 0, 2};
 static const unsigned char mac_c2[6] = {2, 0x92, 0, 0, 0, 3};
 static const unsigned char mac_c3[6] = {2, 0x92, 0, 0, 0, 4};
@@ -184,6 +197,19 @@ static void miss(const char *what)
         failures++;
     }
     part_failed = 1;
+}
+
+/** Begin the part `name`, which uses the interfaces of the bits `need`: 1,
+ * or 0 once the part has failed untried, when the probe did not make them. */
+static int begin_with(const char *name, unsigned need)
+{
+    begin(name);
+    if ((made & need) != need) {
+        errno = 0;
+        miss("not tried, since the interfaces it uses were not made");
+        return 0;
+    }
+    return 1;
 }
 
 /** Go into the namespace of the descriptor `ns`: 0, or -1. */
@@ -700,10 +726,16 @@ static int tapped(int s, int pkttype)
 static void bridge_make(void)
 {
     struct link b;
+    int rc;
 
     begin("bridge-make");
-    if (bridge_add(nl_first, "bm0", 0) != 0 || link_get(nl_first, "bm0", &b) != 0) {
+    if (bridge_add(nl_first, "bm0", 0) != 0) {
         miss("bm0 was not made");
+        return;
+    }
+    made |= MADE_BM0;
+    if (link_get(nl_first, "bm0", &b) != 0) {
+        miss("bm0 was made but cannot be read");
         return;
     }
     if (strcmp(b.kind, "bridge") != 0 || b.mtu != 1500 || (b.mac[0] & 3) != 2) {
@@ -712,7 +744,10 @@ static void bridge_make(void)
     if (bridge_add(nl_first, "bm0", 0) != -EEXIST) {
         miss("a second bm0 was not EEXIST");
     }
-    if (bridge_add(nl_first, "bm9", 1) != -EOPNOTSUPP || link_index(nl_first, "bm9")) {
+    if ((rc = bridge_add(nl_first, "bm9", 1)) == 0) {
+        made |= MADE_BM9;
+    }
+    if (rc != -EOPNOTSUPP || link_index(nl_first, "bm9")) {
         miss("a bridge with a spanning tree was not EOPNOTSUPP");
     }
     if (link_move(nl_first, "bm0", c1) != -EINVAL) {
@@ -725,15 +760,18 @@ static void bridge_make(void)
 }
 
 /** Make the pair of the ends `host` and `peer`, whose namespace's netlink
- * socket is `nl`, join `host` to bm0 and bring both up. Returns 0, or -1
- * with the part missed. */
-static int port_make(const struct end *host, const struct end *peer, int nl)
+ * socket is `nl`, as the bit `bit` of `made`, join `host` to bm0 and bring
+ * both up. Returns 0, or -1 with the part missed. */
+static int port_make(const struct end *host, const struct end *peer, int nl, unsigned bit)
 {
     int br = link_index(nl_first, "bm0");
 
     if (veth_add(nl_first, host, peer) != 0) {
         miss("a pair was not made");
-    } else if (link_master(nl_first, host->name, br) != 0) {
+        return -1;
+    }
+    made |= bit;
+    if (link_master(nl_first, host->name, br) != 0) {
         miss("a port did not join bm0");
     } else if (link_up(nl_first, host->name) != 0 || link_up(nl, peer->name) != 0) {
         miss("a pair did not come up");
@@ -752,9 +790,11 @@ static void bridge_ports(void)
     struct link b, p;
     int br = link_index(nl_first, "bm0");
 
-    begin("bridge-ports");
-    if (!br || port_make(&h1, &p1, nl_c1) != 0 || port_make(&h2, &p2, nl_c2) != 0 ||
-        port_make(&h3, &p3, nl_first) != 0) {
+    if (!begin_with("bridge-ports", MADE_BM0)) {
+        return;
+    }
+    if (!br || port_make(&h1, &p1, nl_c1, MADE_BH1) != 0 ||
+        port_make(&h2, &p2, nl_c2, MADE_BH2) != 0 || port_make(&h3, &p3, nl_first, MADE_BH3) != 0) {
         return;
     }
     if (link_get(nl_first, "bh1", &p) != 0 || p.master != br ||
@@ -779,7 +819,9 @@ static void bridge_udp(void)
 {
     int a, b, h;
 
-    begin("bridge-udp");
+    if (!begin_with("bridge-udp", MADE_BM0 | MADE_PORTS)) {
+        return;
+    }
     if (addr_add(nl_first, "bm0", "10.92.0.1") != 0 || addr_add(nl_c1, "bc1", "10.92.0.2") != 0 ||
         addr_add(nl_c2, "bc2", "10.92.0.3") != 0) {
         miss("the addresses were not given");
@@ -805,10 +847,15 @@ static void bridge_udp(void)
 /** The part `bridge-learn`. */
 static void bridge_learn(void)
 {
-    int a = udp_bound(c1, "10.92.0.2", 9203), b = udp_bound(c2, "10.92.0.3", 9204);
-    int ip = tap("bc3", ETH_P_IP), arp = tap("bc3", ETH_P_ARP);
+    int a, b, ip, arp;
 
-    begin("bridge-learn");
+    if (!begin_with("bridge-learn", MADE_BM0 | MADE_PORTS)) {
+        return;
+    }
+    a = udp_bound(c1, "10.92.0.2", 9203);
+    b = udp_bound(c2, "10.92.0.3", 9204);
+    ip = tap("bc3", ETH_P_IP);
+    arp = tap("bc3", ETH_P_ARP);
     if (a < 0 || b < 0 || ip < 0 || arp < 0) {
         miss("the sockets were not made");
     } else {
@@ -837,7 +884,9 @@ static void bridge_fdb(void)
     int br = link_index(nl_first, "bm0"), h1 = link_index(nl_first, "bh1");
     int h2 = link_index(nl_first, "bh2"), n, i;
 
-    begin("bridge-fdb");
+    if (!begin_with("bridge-fdb", MADE_BM0 | MADE_PORTS)) {
+        return;
+    }
     n = fdb_dump(0, rows);
     if (n < 0) {
         miss("the dump failed");
@@ -866,7 +915,9 @@ static void bridge_leave(void)
     int br = link_index(nl_first, "bm0"), h2 = link_index(nl_first, "bh2"), n;
     struct link b, p;
 
-    begin("bridge-leave");
+    if (!begin_with("bridge-leave", MADE_BM0 | MADE_PORTS)) {
+        return;
+    }
     if (link_master(nl_first, "bh2", 0) != 0 || link_get(nl_first, "bh2", &p) != 0 || p.master) {
         miss("bh2 did not leave bm0");
     }
@@ -893,28 +944,42 @@ static void bridge_del(void)
     int h1 = link_index(nl_first, "bh1"), n;
     struct link p;
 
-    begin("bridge-del");
+    if (!begin_with("bridge-del", MADE_BM0 | MADE_PORTS)) {
+        return;
+    }
     shut(&nl_c1);
     shut(&c1);
     n = fdb_dump(0, rows);
     if (link_index(nl_first, "bh1") || n < 0 || fdb_any(rows, n, h1)) {
         miss("bh1 or its rows stayed after C1 ended");
+    } else {
+        made &= ~MADE_BH1;
     }
-    if (link_del(nl_first, "bm0") != 0 || link_index(nl_first, "bm0")) {
+    if (link_del(nl_first, "bm0") != 0) {
+        miss("bm0 was not removed");
+        return;
+    }
+    made &= ~MADE_BM0;
+    if (link_index(nl_first, "bm0")) {
         miss("bm0 was not removed");
     } else if (link_get(nl_first, "bh2", &p) != 0 || p.master) {
         miss("bh2 did not stay with no bridge");
     }
 }
 
-/** Remove what a failed part left in the first namespace. */
+/** Remove the interfaces of the first namespace that the probe made and a
+ * failed part left there, and no other. */
 static void tidy(void)
 {
-    link_del(nl_first, "bm0");
-    link_del(nl_first, "bm9");
-    link_del(nl_first, "bh1");
-    link_del(nl_first, "bh2");
-    link_del(nl_first, "bh3");
+    static const char *const names[] = {"bm0", "bm9", "bh1", "bh2", "bh3"};
+    unsigned i;
+
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (made & (1u << i)) {
+            link_del(nl_first, names[i]);
+        }
+    }
+    made = 0;
 }
 
 /** Make a namespace of the probe's own and come back to the first: its
