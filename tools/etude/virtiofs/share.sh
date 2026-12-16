@@ -128,7 +128,7 @@ start_store()
             mount --bind "$path" "$at"
             mount -o remount,bind,ro "$at"
         done < "$state/closure"
-        mount -o remount,ro "$state/export"
+        mount -o remount,bind,ro "$state/export"
         exec "$daemon" --shared-dir "$state/export" --socket-path "$state/socket" --readonly \
             --sandbox chroot --rlimit-nofile 0 --cache auto --log-level warn \
             --translate-uid map:0:65534:1 --translate-gid map:0:65534:1
