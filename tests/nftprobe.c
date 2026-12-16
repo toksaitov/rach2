@@ -3,19 +3,25 @@
 #include "probe.h"
 #include "probe_report.h"
 
-#define NFT_NEW_TABLE 0xa00u
-#define NFT_GET_TABLE 0xa01u
-#define NFT_DEL_TABLE 0xa02u
-#define NFT_NEW_CHAIN 0xa03u
-#define NFT_NEW_RULE  0xa06u
-#define NFT_GET_RULE  0xa07u
-#define NFT_DEL_RULE  0xa08u
-#define NFT_GET_GEN   0xa10u
-#define NFT_NEW_GEN   0xa0fu
-#define NFNL_BEGIN    16u
-#define NFNL_END      17u
-#define NLMSG_ERROR   2u
-#define NLMSG_DONE    3u
+#define NFT_NEW_TABLE    0xa00u
+#define NFT_GET_TABLE    0xa01u
+#define NFT_DEL_TABLE    0xa02u
+#define NFT_NEW_CHAIN    0xa03u
+#define NFT_NEW_RULE     0xa06u
+#define NFT_GET_RULE     0xa07u
+#define NFT_DEL_RULE     0xa08u
+#define NFT_DEL_CHAIN    0xa05u
+#define NFT_NEW_SET      0xa09u
+#define NFT_GET_SET      0xa0au
+#define NFT_NEW_SET_ELEM 0xa0cu
+#define NFT_GET_SET_ELEM 0xa0du
+#define NFT_DEL_SET_ELEM 0xa0eu
+#define NFT_GET_GEN      0xa10u
+#define NFT_NEW_GEN      0xa0fu
+#define NFNL_BEGIN       16u
+#define NFNL_END         17u
+#define NLMSG_ERROR      2u
+#define NLMSG_DONE       3u
 
 struct message {
     unsigned len;
@@ -435,6 +441,29 @@ static int send_loop(int fd, unsigned family, unsigned char value, int bind)
     return sock_call(SC_SENDTO, packet) == 1;
 }
 
+/** Bind IPv4 UDP to one fixed loopback port. */
+static int bind_host(int fd, unsigned port, unsigned host)
+{
+    unsigned char addr[16] = {2, 0, 0x9e, 0, 127, 0, 0, 1};
+    const unsigned long a[] = {fd, (unsigned long)addr, sizeof(addr)};
+
+    addr[3] = (unsigned char)port;
+    addr[7] = (unsigned char)host;
+    return sock_call(SC_BIND, a) == 0;
+}
+
+/** Send one byte from an IPv4 socket to a port of a loopback host. */
+static int send_host(int fd, unsigned port, unsigned host, unsigned char value)
+{
+    unsigned char addr[16] = {2, 0, 0x9e, 0, 127, 0, 0, 1};
+    const unsigned long packet[] = {fd, (unsigned long)&value, 1,
+                                    0,  (unsigned long)addr,   sizeof(addr)};
+
+    addr[3] = (unsigned char)port;
+    addr[7] = (unsigned char)host;
+    return sock_call(SC_SENDTO, packet) == 1;
+}
+
 /** Read one queued datagram, or return -EAGAIN when no datagram is ready. */
 static int loop_byte(int fd, int flags)
 {
@@ -464,20 +493,25 @@ static int check_policy(int nl)
     return ok;
 }
 
-/** With policy accept, install a dropping rule, then remove it again. */
+/** With policy accept, install a rule that drops what goes to 127.0.0.1 and
+ * lets a datagram from the same socket to 127.0.0.2 pass, then remove it. */
 static int check_rule(int nl)
 {
     const unsigned long inet[] = {2, 2, 0};
     const unsigned long inet6[] = {10, 2, 0};
     int v4 = (int)sock_call(SC_SOCKET, inet);
     int v6 = (int)sock_call(SC_SOCKET, inet6);
-    int ok = v4 >= 0 && v6 >= 0 && send_loop(v4, 2, 0, 1) && send_loop(v6, 10, 0, 1) &&
-             add_drop_rule(nl) && send_loop(v4, 2, 'D', 0) && send_loop(v6, 10, '6', 0) &&
-             loop_byte(v6, 0) == '6' && loop_byte(v4, 0x40) == -11 && flush_chain(nl) &&
-             send_loop(v4, 2, 'A', 0) && loop_byte(v4, 0) == 'A';
+    int other = (int)sock_call(SC_SOCKET, inet);
+    int ok = v4 >= 0 && v6 >= 0 && other >= 0 && send_loop(v4, 2, 0, 1) &&
+             bind_host(other, 0x47, 2) && send_loop(v6, 10, 0, 1) && add_drop_rule(nl) &&
+             send_loop(v4, 2, 'D', 0) && send_host(v4, 0x47, 2, 'P') && send_loop(v6, 10, '6', 0) &&
+             loop_byte(v6, 0) == '6' && loop_byte(v4, 0x40) == -11 &&
+             loop_byte(other, 0x40) == 'P' && flush_chain(nl) && send_loop(v4, 2, 'A', 0) &&
+             loop_byte(v4, 0) == 'A';
 
     syscall1(SYS_CLOSE, v4);
     syscall1(SYS_CLOSE, v6);
+    syscall1(SYS_CLOSE, other);
     return ok;
 }
 
@@ -618,17 +652,6 @@ static int setup_nat(int nl)
            nat_chain(nl, 1) && nat_masq(nl);
 }
 
-/** Bind IPv4 UDP to one fixed loopback port. */
-static int nat_bind(int fd, unsigned port, unsigned host)
-{
-    unsigned char addr[16] = {2, 0, 0x9e, 0, 127, 0, 0, 1};
-    const unsigned long a[] = {fd, (unsigned long)addr, sizeof(addr)};
-
-    addr[3] = (unsigned char)port;
-    addr[7] = (unsigned char)host;
-    return sock_call(SC_BIND, a) == 0;
-}
-
 /** Send one byte to the returned peer and check its translated source. */
 static int nat_reply(int server, int client, int barrier)
 {
@@ -651,7 +674,8 @@ static int nat_reply(int server, int client, int barrier)
            received == 'A' && peer[2] == 0x9e && peer[3] == 0x47;
 }
 
-/** Exercise a new UDP binding and its replay after removing the rule. */
+/** Exercise a new UDP binding and its replay after removing the rule. A
+ * datagram to a port the rule does not name keeps its destination. */
 static int check_nat(int nl)
 {
     const unsigned long inet[] = {2, 2, 0};
@@ -659,10 +683,13 @@ static int check_nat(int nl)
     int client = (int)sock_call(SC_SOCKET, inet);
     int server = (int)sock_call(SC_SOCKET, inet);
     int barrier = (int)sock_call(SC_SOCKET, inet6);
-    int ok = client >= 0 && server >= 0 && barrier >= 0 && nat_bind(server, 0x48, 1) &&
-             nat_bind(client, 0x44, 2) && send_loop(barrier, 10, 0, 1) && setup_nat(nl) &&
-             send_loop(client, 2, 'Q', 0) && send_loop(barrier, 10, '6', 0) &&
-             loop_byte(barrier, 0) == '6' && nat_reply(server, client, barrier);
+    int other = (int)sock_call(SC_SOCKET, inet);
+    int ok = client >= 0 && server >= 0 && barrier >= 0 && other >= 0 &&
+             bind_host(server, 0x48, 1) && bind_host(client, 0x44, 2) &&
+             bind_host(other, 0x49, 1) && send_loop(barrier, 10, 0, 1) && setup_nat(nl) &&
+             send_host(client, 0x49, 1, 'P') && send_loop(client, 2, 'Q', 0) &&
+             send_loop(barrier, 10, '6', 0) && loop_byte(barrier, 0) == '6' &&
+             loop_byte(other, 0x40) == 'P' && nat_reply(server, client, barrier);
 
     if (change(nl, NFT_DEL_TABLE, 0) && ok) {
         ok = send_loop(client, 2, 'Q', 0) && send_loop(barrier, 10, '6', 0) &&
@@ -670,6 +697,7 @@ static int check_nat(int nl)
     } else {
         ok = 0;
     }
+    syscall1(SYS_CLOSE, other);
     syscall1(SYS_CLOSE, barrier);
     syscall1(SYS_CLOSE, server);
     syscall1(SYS_CLOSE, client);
@@ -697,7 +725,7 @@ static int check_nat_error(int nl)
     int client = (int)sock_call(SC_SOCKET, inet);
     int raw = (int)sock_call(SC_SOCKET, icmp);
     int barrier = (int)sock_call(SC_SOCKET, inet6);
-    int ok = client >= 0 && raw >= 0 && barrier >= 0 && nat_bind(client, 0x45, 2) &&
+    int ok = client >= 0 && raw >= 0 && barrier >= 0 && bind_host(client, 0x45, 2) &&
              send_loop(barrier, 10, 0, 1) && setup_nat(nl) && send_loop(client, 2, 'Q', 0) &&
              send_loop(barrier, 10, '6', 0) && loop_byte(barrier, 0) == '6' && nat_read_error(raw);
 
@@ -733,6 +761,428 @@ static void nat_case(int nl, unsigned long *sp)
     syscall1(SYS_EXIT, ok ? 0 : 1);
 }
 
+struct request {
+    unsigned words[512]; /* netlink messages, the last one open */
+    unsigned len;        /* bytes used */
+    struct message *message;
+};
+
+/** Open a message of the IPv4 family after those the request holds. */
+static unsigned req_message(struct request *r, unsigned type, unsigned flags)
+{
+    r->message = (struct message *)(void *)(r->words + r->len / 4);
+    header(r->message, sizeof(*r->message), type, flags);
+    r->message->family = 2;
+    r->len += sizeof(*r->message);
+    return r->message->seq;
+}
+
+/** Append an attribute and its padding to the open message. A nest is one
+ * of no data, whose length req_close sets. Returns its offset. */
+static unsigned req_attr(struct request *r, unsigned type, const void *data, unsigned len)
+{
+    unsigned char *at = (unsigned char *)r->words + r->len;
+    unsigned start = r->len, step = (len + 7u) & ~3u, i;
+
+    for (i = 0; i < step; i++) {
+        at[i] = i >= 4 && i < len + 4 ? ((const unsigned char *)data)[i - 4] : 0;
+    }
+    at[0] = (unsigned char)(len + 4);
+    at[1] = (unsigned char)((len + 4) >> 8);
+    at[2] = (unsigned char)type;
+    r->len += step;
+    r->message->len += step;
+    return start;
+}
+
+/** End the nest at an offset after the attributes it holds. */
+static void req_close(struct request *r, unsigned start)
+{
+    unsigned char *at = (unsigned char *)r->words + start;
+
+    at[0] = (unsigned char)(r->len - start);
+    at[1] = (unsigned char)((r->len - start) >> 8);
+    at[3] = 0x80;
+}
+
+/** Append a string attribute with its NUL. */
+static void req_string(struct request *r, unsigned type, const char *text)
+{
+    unsigned len = 0;
+
+    while (text[len]) {
+        len++;
+    }
+    (void)req_attr(r, type, text, len + 1);
+}
+
+/** Append a network-order integer attribute. */
+static void req_integer(struct request *r, unsigned type, unsigned value)
+{
+    struct integer_attr attr;
+
+    put_integer(&attr, type, value);
+    (void)req_attr(r, type, attr.value, sizeof(attr.value));
+}
+
+/** Start a batch, whose sequence an error of its final checks carries. */
+static unsigned batch_begin(struct request *r)
+{
+    unsigned seq;
+
+    r->len = 0;
+    seq = req_message(r, NFNL_BEGIN, 1);
+    r->message->family = 0;
+    r->message->resource = 10u << 8;
+    return seq;
+}
+
+/** Send a batch and require one acknowledgement of a sequence and errno. */
+static int batch_end(int fd, struct request *r, unsigned seq, int error)
+{
+    (void)req_message(r, NFNL_END, 1);
+    r->message->family = 0;
+    return send_request(fd, r->words, r->len) == (long)r->len && ack(fd, seq, error);
+}
+
+/** Open a message about a set of the test's table. */
+static unsigned set_message(struct request *r, unsigned type, unsigned flags, const char *set)
+{
+    unsigned seq = req_message(r, type, flags);
+
+    req_string(r, 1, table_name);
+    req_string(r, 2, set);
+    return seq;
+}
+
+/** Append the creation of a set of 4-byte keys, or of a verdict map. */
+static unsigned set_create(struct request *r, const char *set, unsigned id, int map)
+{
+    unsigned seq = set_message(r, NFT_NEW_SET, 0x405, set);
+
+    req_integer(r, 3, map ? 8 : 0);
+    req_integer(r, 5, 4);
+    if (map) {
+        req_integer(r, 6, 0xffffff00u);
+        req_integer(r, 7, 4);
+    }
+    req_integer(r, 10, id);
+    return seq;
+}
+
+/** Append one element to the open message, with a jump for a map's. */
+static void set_element(struct request *r, unsigned key, const char *jump)
+{
+    unsigned list = req_attr(r, 3, 0, 0), entry = req_attr(r, 1, 0, 0);
+    unsigned value = req_attr(r, 1, 0, 0);
+
+    req_integer(r, 1, key);
+    req_close(r, value);
+    if (jump) {
+        unsigned verdict;
+
+        value = req_attr(r, 2, 0, 0);
+        verdict = req_attr(r, 2, 0, 0);
+        req_integer(r, 1, (unsigned)-3);
+        req_string(r, 2, jump);
+        req_close(r, verdict);
+        req_close(r, value);
+    }
+    req_close(r, entry);
+    req_close(r, list);
+}
+
+/** Find an attribute among the bytes given, or NULL, and its payload's
+ * length. */
+static const unsigned char *find_attr(const unsigned char *p, unsigned *len, unsigned type)
+{
+    unsigned left = *len;
+
+    while (p && left >= 4) {
+        unsigned size = p[0] | ((unsigned)p[1] << 8), step = (size + 3u) & ~3u;
+
+        if (size < 4 || step > left) {
+            break;
+        }
+        if (p[2] == type) {
+            *len = size - 4;
+            return p + 4;
+        }
+        p += step;
+        left -= step;
+    }
+    return 0;
+}
+
+/** Send a request that is not a dump and asks for an acknowledgement.
+ * Returns the length of its one reply, left in data, the negative errno of a
+ * refusal, 0 for success without a reply, or -1000 for anything else. */
+static long ask(int fd, struct request *r, unsigned char *data, unsigned size)
+{
+    unsigned seq = r->message->seq;
+    long n;
+
+    if (send_request(fd, r->words, r->len) != (long)r->len) {
+        return -1000;
+    }
+    n = receive(fd, data, size);
+    if (n < 20 || number(data) != n || number(data + 8) != seq) {
+        return -1000;
+    }
+    if (data[4] == NLMSG_ERROR && data[5] == 0) {
+        return (int)number(data + 16);
+    }
+    return ack(fd, seq, 0) ? n : -1000;
+}
+
+/** Ask for one element: 1 when the reply holds its key alone, 0 when there
+ * is no such element, or -1. */
+static int has_element(int fd, const char *set, unsigned key)
+{
+    struct request r;
+    struct integer_attr want;
+    unsigned char data[640];
+    const unsigned char *p;
+    unsigned len, i;
+    long n;
+
+    r.len = 0;
+    (void)set_message(&r, NFT_GET_SET_ELEM, 5, set);
+    set_element(&r, key, 0);
+    n = ask(fd, &r, data, sizeof(data));
+    if (n == -2) {
+        return 0;
+    }
+    if (n < 20 || data[4] != (NFT_NEW_SET_ELEM & 255)) {
+        return -1;
+    }
+    len = (unsigned)n - 20;
+    p = find_attr(data + 20, &len, 3);
+    p = find_attr(p, &len, 1);
+    p = find_attr(p, &len, 1);
+    p = find_attr(p, &len, 1);
+    put_integer(&want, 1, key);
+    for (i = 0; p && i < 4; i++) {
+        if (len != 4 || p[i] != want.value[i]) {
+            return -1;
+        }
+    }
+    return p ? 1 : -1;
+}
+
+/** Whether the input chain still holds a rule. */
+static int has_rule(int fd)
+{
+    struct rule_header query;
+    unsigned char done[32];
+
+    rule_header(&query, sizeof(query), NFT_GET_RULE, 0x301);
+    return send_request(fd, &query, sizeof(query)) == sizeof(query) &&
+           rule_reply(fd, query.header.seq) && receive(fd, done, sizeof(done)) == 20 &&
+           done[4] == NLMSG_DONE;
+}
+
+static int missed; /* whether a check of the sets case failed */
+
+/** Fail the open part for the reason given. */
+static void miss(const char *why)
+{
+    missed = 1;
+    report_miss(why);
+}
+
+/** A rule deletion with a chain name that lacks its NUL, and one that names
+ * its rule by a batch ID alone, are refused and flush nothing. */
+static void check_chain_name(int fd)
+{
+    struct request r;
+    unsigned seq;
+
+    report_part("chain-name");
+    if (!set_policy(fd, 1) || !add_drop_rule(fd)) {
+        miss("the chain and its rule were not made");
+        return;
+    }
+    (void)batch_begin(&r);
+    seq = req_message(&r, NFT_DEL_RULE, 5);
+    req_string(&r, 1, table_name);
+    (void)req_attr(&r, 2, "input", 5);
+    if (!batch_end(fd, &r, seq, -22) || !has_rule(fd)) {
+        miss("a malformed chain name was not EINVAL or flushed the table");
+    }
+    (void)batch_begin(&r);
+    seq = req_message(&r, NFT_DEL_RULE, 5);
+    req_string(&r, 1, table_name);
+    req_string(&r, 2, "input");
+    req_integer(&r, 9, 1);
+    if (!batch_end(fd, &r, seq, -95) || !has_rule(fd)) {
+        miss("a rule named by a batch ID was not EOPNOTSUPP or flushed its chain");
+    }
+    if (!flush_chain(fd)) {
+        miss("the chain was not flushed");
+    }
+}
+
+/** Two sets of one ID are refused together, and a set's name comes before
+ * the ID of another. Leaves sets `a`, empty, and `b`, of keys 5 and 6. */
+static void check_set_id(int fd)
+{
+    struct request r;
+    unsigned char data[640];
+    unsigned seq;
+
+    report_part("set-id");
+    (void)batch_begin(&r);
+    (void)set_create(&r, "a", 7, 0);
+    seq = set_create(&r, "b", 7, 0);
+    if (!batch_end(fd, &r, seq, -17)) {
+        miss("a second set with the same ID was not EEXIST");
+    }
+    r.len = 0;
+    (void)set_message(&r, NFT_GET_SET, 5, "a");
+    if (ask(fd, &r, data, sizeof(data)) != -2) {
+        miss("the refused batch left its first set");
+    }
+    (void)batch_begin(&r);
+    (void)set_create(&r, "a", 7, 0);
+    r.message->flags = 0x401;
+    (void)set_create(&r, "b", 8, 0);
+    r.message->flags = 0x401;
+    (void)set_message(&r, NFT_NEW_SET_ELEM, 0x401, "b");
+    req_integer(&r, 4, 7);
+    set_element(&r, 5, 0);
+    seq = set_message(&r, NFT_NEW_SET_ELEM, 0x405, "b");
+    set_element(&r, 6, 0);
+    if (!batch_end(fd, &r, seq, 0)) {
+        miss("two sets and their elements were not made");
+    } else if (has_element(fd, "b", 5) != 1 || has_element(fd, "a", 5) != 0) {
+        miss("an element of b went to the set whose ID it carried");
+    }
+}
+
+/** A request for one element answers with it alone, and for an absent key
+ * ENOENT. */
+static void check_element_get(int fd)
+{
+    report_part("element-get");
+    if (has_element(fd, "b", 5) != 1 || has_element(fd, "b", 6) != 1) {
+        miss("an element was not answered alone, with its key");
+    }
+    if (has_element(fd, "b", 9) != 0) {
+        miss("an absent key was not ENOENT");
+    }
+}
+
+/** Append the creation or removal of the regular chain `side`. */
+static void side_chain(struct request *r, unsigned type, unsigned flags)
+{
+    (void)req_message(r, type, flags);
+    req_string(r, 1, table_name);
+    req_string(r, 3, "side");
+}
+
+/** A map that no rule uses keeps the chain it jumps to, until a batch
+ * removes the element with the chain. */
+static void check_map_jump(int fd)
+{
+    struct request r;
+    unsigned seq;
+
+    report_part("map-jump");
+    (void)batch_begin(&r);
+    side_chain(&r, NFT_NEW_CHAIN, 0x401);
+    (void)set_create(&r, "m", 1, 1);
+    r.message->flags = 0x401;
+    seq = set_message(&r, NFT_NEW_SET_ELEM, 0x405, "m");
+    set_element(&r, 5, "side");
+    if (!batch_end(fd, &r, seq, 0)) {
+        miss("the chain and the map that jumps to it were not made");
+        return;
+    }
+    seq = batch_begin(&r);
+    side_chain(&r, NFT_DEL_CHAIN, 1);
+    if (!batch_end(fd, &r, seq, -2)) {
+        miss("the target of an unused map's jump was deleted");
+    }
+    (void)batch_begin(&r);
+    side_chain(&r, NFT_DEL_CHAIN, 1);
+    seq = set_message(&r, NFT_DEL_SET_ELEM, 5, "m");
+    set_element(&r, 5, 0);
+    if (!batch_end(fd, &r, seq, 0)) {
+        miss("the chain was not deleted with the element that jumps to it");
+    }
+}
+
+/** The largest set the kernel accepts, of 1408 bytes of attributes without
+ * the flags and key type that a reply adds, is listed. */
+static void check_set_size(int fd)
+{
+    static const unsigned char userdata[1376];
+    struct request r;
+    unsigned char data[2048];
+    unsigned seq;
+
+    report_part("set-size");
+    (void)batch_begin(&r);
+    seq = set_message(&r, NFT_NEW_SET, 0x405, "big");
+    req_integer(&r, 5, 4);
+    (void)req_attr(&r, 13, userdata, sizeof(userdata));
+    if (!batch_end(fd, &r, seq, 0)) {
+        miss("a set of 1408 bytes was not made");
+    }
+    r.len = 0;
+    (void)set_message(&r, NFT_GET_SET, 5, "big");
+    if (ask(fd, &r, data, sizeof(data)) < (long)(20 + 1408)) {
+        miss("a set of 1408 bytes was not listed");
+    }
+}
+
+/** Report the cases of sets, maps and the names in requests. */
+static void sets_case(int nl, unsigned long *sp)
+{
+    report_begin(report_case((char **)(sp + 2 + sp[0]), "guest.default.nftprobe-sets"));
+    if (nl < 0 || !change(nl, NFT_NEW_TABLE, 0x600)) {
+        static const char *const parts[] = {"chain-name", "set-id", "element-get", "map-jump",
+                                            "set-size"};
+        unsigned i;
+
+        for (i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
+            report_part(parts[i]);
+            miss("no table to work on");
+        }
+    } else {
+        check_chain_name(nl);
+        check_set_id(nl);
+        check_element_get(nl);
+        check_map_jump(nl);
+        check_set_size(nl);
+        (void)change(nl, NFT_DEL_TABLE, 0);
+    }
+    report_finish();
+    syscall1(SYS_CLOSE, nl);
+    syscall1(SYS_EXIT, missed);
+}
+
+/** Delete the table, and find it gone and the generation read just before
+ * the deletion changed. */
+static int check_delete(int fd)
+{
+    int ok;
+    unsigned before = generation(fd, &ok);
+
+    return ok && change(fd, NFT_DEL_TABLE, 0) && generation(fd, &ok) != before && ok &&
+           table_count(fd) == 0;
+}
+
+/** Run the case an argument chooses, `nat` or `sets`, which ends the probe. */
+static void chosen_case(int fd, unsigned long *sp)
+{
+    if (((const char *)sp[2])[0] == 'n') {
+        nat_case(fd, sp);
+    }
+    sets_case(fd, sp);
+}
+
 void probe_main(unsigned long *sp);
 
 PROBE_SP_ENTRY;
@@ -747,8 +1197,8 @@ void probe_main(unsigned long *sp)
     int fd = (int)sock_call(SC_SOCKET, socket);
     int ok, pass = 0;
 
-    if (sp[0] == 2 && ((const char *)sp[2])[0] == 'n') {
-        nat_case(fd, sp);
+    if (sp[0] == 2) {
+        chosen_case(fd, sp);
         return;
     }
     report_begin(report_case((char **)(sp + 2 + sp[0]), "guest.default.nftprobe"));
@@ -777,8 +1227,7 @@ void probe_main(unsigned long *sp)
             report_held();
             report_held();
             report_held();
-            pass = change(fd, NFT_DEL_TABLE, 0) && table_count(fd) == 0 &&
-                   generation(fd, &ok) != added && ok;
+            pass = check_delete(fd);
             if (pass) {
                 report_held();
                 report_end();
