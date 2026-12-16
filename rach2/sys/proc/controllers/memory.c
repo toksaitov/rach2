@@ -57,7 +57,9 @@
  * A group's charge, which outlives the group while frames are charged to it,
  * as a removed memory cgroup lingers in Linux. Counts and limits are in
  * pages. `memcg_lock` covers `usage`, `peak` and the events, which a charge
- * changes without the big lock; the big lock covers the rest.
+ * changes without the big lock, and the stores of the limits, which a charge
+ * reads under it and which i686 stores a half at a time; the big lock
+ * covers the rest.
  */
 struct memcg {
     struct memcg *parent;
@@ -614,11 +616,14 @@ static int parse_pages(const char *s, uint32_t len, uint64_t *out)
 static int32_t limit_write(struct cgroup *group, const char *buf, uint32_t count, int which)
 {
     uint64_t v;
+    uint32_t flags;
 
     if (!cgroup_parent(group) || parse_pages(buf, count, &v)) {
         return -EINVAL;
     }
+    flags = spin_lock_irqsave(&memcg_lock);
     *value_of(rec_of(group), which) = v;
+    spin_unlock_irqrestore(&memcg_lock, flags);
     return (int32_t)count;
 }
 
