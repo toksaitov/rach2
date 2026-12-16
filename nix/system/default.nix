@@ -17,6 +17,7 @@ let
       (lib.fileset.maybeMissing ../../krffs/test_authorized_keys)
       ../../man/man8/rach2-containers.8
       ../../tests/fixtures/user-test
+      ../../tests/system/installed-desktop/everyday.nix
       ../../utils
       ../../vendor/gnu/desktop
       ../../vendor/gnu/desktops/xfce
