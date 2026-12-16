@@ -116,11 +116,14 @@ class Part:
 
     def put(self, info, archive, listing):
         """Add a path: its archive, moved from the file archive, then its
-        listing, and last its record, which is what makes it exist."""
+        listing, and last its record, which is what makes it exist. Paths
+        with the same contents share one archive, named by its hash, which
+        the first of them moved."""
         (self.root / "nar").mkdir(exist_ok=True)
-        with open(archive, "rb") as data:
-            os.fsync(data.fileno())
-        Path(archive).replace(self.root / info.url)
+        if archive.exists() or not (self.root / info.url).exists():
+            with open(archive, "rb") as data:
+                os.fsync(data.fileno())
+            archive.replace(self.root / info.url)
         write(self.root / f"{info.hash}.ls", listing)
         write(self.root / f"{info.hash}.narinfo", info.data())
 
@@ -518,13 +521,26 @@ def refuse_private(own, rows):
         raise CacheError(f"refused: {len(bad)} paths may not be public; nothing was published")
 
 
+def follows(stream):
+    """Say whether another path follows in what `nix-store --export` wrote.
+    xargs runs it more than once for a long list, and each run ends what it
+    writes with a 0."""
+    while first := stream.read(1):
+        mark = int.from_bytes(first + NarReader(stream).take(7), "little")
+        if mark == 1:
+            return True
+        if mark:
+            raise CacheError("the testing host's export breaks its format")
+    return False
+
+
 def receive(names, rows, part):
     """Bring the archives of names from the testing host. Yield each path's
     record without a signature, its archive's file and its listing."""
     words = "\n".join(STORE + name for name in names)
     with on_host(f"xargs nix-store --export << 'END' | zstd -q -T4\n{words}\nEND\n") as out, \
             zstd.open(out, "rb") as stream:
-        while NarReader(stream).number() == 1:
+        while follows(stream):
             archive = PARTIAL / "incoming.nar"
             options = {zstd.CompressionParameter.compression_level: 9,
                        zstd.CompressionParameter.nb_workers: 8}
