@@ -47,6 +47,13 @@ int memory_register(void);
 /** Register the CPU controller (cpu.c). */
 int cpu_register(void);
 
+/** The figures of cpu.max for cpu.stat, Linux's cpu_extra_stat_show: the
+ * periods `group` ran in under a cap, those it ran its quota in, and the
+ * time it spent throttled, in microseconds. Returns 0, or -1 when the CPU
+ * controller is not enabled for the group, which then has no such lines. */
+int cpu_bandwidth_stat(struct cgroup *group, uint32_t *periods, uint32_t *throttled,
+                       uint64_t *throttled_usec);
+
 /** Register cgroup.freeze (freezer.c). */
 int freezer_register(void);
 
