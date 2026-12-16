@@ -89,6 +89,7 @@ static uint32_t procfs_ino_irqdir(void);
 static int procfs_irq_exists(int vector);
 static uint32_t procfs_ino_console(void);
 static uint32_t procfs_ino_filesystems(void);
+static uint32_t procfs_ino_devices(void);
 static uint32_t procfs_ino_netroute(void);
 static uint32_t procfs_ino_netarp(void);
 static uint32_t procfs_ino_nettcp(void);

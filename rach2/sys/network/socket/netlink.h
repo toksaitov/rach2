@@ -56,7 +56,8 @@ struct socket;
  * `ss` lists sockets with: for AF_INET the TCP, UDP or raw sockets in the
  * states asked for, as `struct inet_diag_msg`, the raw ones with their
  * protocol; for AF_UNIX the local sockets, as `struct unix_diag_msg` with the
- * name, the peer, the queues and the owner when asked; and for AF_INET6 none.
+ * name, the peer, the queues and the owner when asked, or the one whose
+ * inode number the request gives; and for AF_INET6 none.
  * Another family or protocol is answered with ENOENT, which is what Linux
  * answers when no module handles it, and a filter's bytecode is not run:
  * `ss` judges each socket by its filter again.
@@ -198,9 +199,13 @@ int32_t netlink_send_to(struct socket *sock, const uint8_t *buf, uint32_t len,
 
 /** Send the uevent of `len` bytes at `msg` to every NETLINK_KOBJECT_UEVENT
  * socket of the first network namespace in group 1, as Linux broadcasts
- * kobject uevents; a socket whose queue would pass NL_NOTIFY_QUEUE_MAX
+ * kobject uevents; a socket whose queue would pass its bound (netlink.c)
  * misses it, as a notification is missed. Takes net_lock. */
 void netlink_uevent(const uint8_t *msg, uint32_t len);
+
+/** The protocol `sock` was made with, NETLINK_ROUTE and the rest, which
+ * SO_PROTOCOL reads. */
+int netlink_protocol(struct socket *sock);
 
 /** The nl_groups of the sender's address of the datagram `sock` read or
  * peeked at last: the bit of the group it was sent to, as Linux's

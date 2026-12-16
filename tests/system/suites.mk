@@ -1842,8 +1842,10 @@ $(SELFBUILD_PROBES): tests/default-probes
 # the case's own: the node enrols with an auth key from a USB stick, takes SSH
 # from the peer the policy allows and drops the other's, reaches a peer's web
 # server, keeps its address and its SSH host key through a reboot and a clock
-# set to 2001, and without its state is a new machine, which a person approves.
-# It is the case of tests/cases/machine.tailscale.json.
+# set to 2001, and without its state is a new machine, which a person approves;
+# a second case copies 16 MiB each way over direct UDP and checks the digests
+# and the transport counters.
+# These are the cases of tests/cases/machine.tailscale.json.
 #
 # The tailnet's program is made of Tailscale's own packages; build_tailnet.sh
 # brings the pinned Go toolchain and the modules once, into build/cache/go.
@@ -1898,12 +1900,13 @@ $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
 # tests/cases/machine.cgroup2.json, and its RAM root is made below, whose
 # /sbin/init is tests/cases/machine/cgroup2_guest.c.
 
-# `tests/run devbpf`: the device programs of a cgroup, by bpf(2) from process 1
-# of a machine of its own: unsafe programs refused by the checker, the rule
-# runc writes for a device attached to a group, replaced as runc does on an
-# update, joined by a child group's own program and detached as systemd does,
-# with /dev/null and /dev/zero opened after each step by a process of the
-# group, as root and after setuid and execve. It is the case of
+# `tests/run devbpf`: the BPF programs of a cgroup, by bpf(2) from process 1 of
+# a machine of its own: unsafe programs refused by the checker, an array and
+# an LPM trie, packets counted and refused by address as systemd's programs do
+# it, the rule runc writes for a device attached to a group, replaced as runc
+# does on an update, joined by a child group's own program and detached as
+# systemd does, with /dev/null and /dev/zero opened after each step by a
+# process of the group, as root and after setuid and execve. It is the case of
 # tests/cases/machine.devbpf.json, with tests/cases/machine/devbpf_guest.c as
 # the /sbin/init of its RAM root.
 SOLE_INITS = cgroup2 devbpf
@@ -2217,9 +2220,10 @@ $(ETUDE_SCENARIO_DISK): krffs/manifests/etude-scenario.manifest $(MKDISK) \
 # the loopback by a FreeRDP client with a screen, a sound card and a microphone
 # in memory: the logons it takes and those it refuses, input and the Russian
 # and Kyrgyz layouts, the clipboard, sound, the microphone, a resize, each
-# codec, a backlog, a slow link, and a session kept through lost, replaced and
-# ended connections. It is the case of tests/cases/host.rdp.json, which etude
-# runs. rdp/Makefile builds the programs, and with them the pinned FreeRDP.
+# codec, widths that are no multiple of 32, a backlog, a slow link, and a
+# session kept through lost, replaced and ended connections. It is the case of
+# tests/cases/host.rdp.json, which etude runs. rdp/Makefile builds the programs,
+# and with them the pinned FreeRDP.
 RDP_PROGRAMS = $(addprefix build/rdp/,rdpd rdp-cred rdp-session rdp-connection rdp-probe rdp-relay)
 $(call together,$(RDP_PROGRAMS)): ask-the-sub-make | preflight
 	@$(MAKE) --no-print-directory -C rdp server probe

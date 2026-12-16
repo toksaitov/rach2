@@ -145,7 +145,9 @@ static void build_u32(uint32_t v)
 }
 
 /**
- * Build `<level>[seconds.microseconds] subsystem: text` and one newline.
+ * Build `<prio>[seconds.microseconds] subsystem: text` and one newline, or,
+ * with no subsystem, the text alone after the stamp. `prio` is the level,
+ * with a facility above its three bits for a program's record.
  *
  * The prefix is the form BusyBox's klogd reads, and the stamp Linux's, with
  * six digits after the point, which util-linux's dmesg reads as
@@ -164,7 +166,7 @@ static void build_u32(uint32_t v)
  * as the watchdog's does, can come in the middle of another record's build
  * on the same processor, whose interrupts are off.
  */
-static void klog_build(struct klog_record *r, int level, const char *subsystem, const char *format,
+static void klog_build(struct klog_record *r, int prio, const char *subsystem, const char *format,
                        va_list ap)
 {
     unsigned int me = arch_cpu_id();
@@ -179,10 +181,10 @@ static void klog_build(struct klog_record *r, int level, const char *subsystem, 
     sinks[me].left = KLOG_RECORD_MAX - 4;
     sinks[me].over = 0;
 
-    r->level = level;
+    r->level = prio & 7;
     r->kept = 0;
     build_putc('<');
-    build_u32((uint32_t)level);
+    build_u32((uint32_t)prio);
     build_putc('>');
     build_putc('[');
     build_u32(seconds);
@@ -194,9 +196,11 @@ static void klog_build(struct klog_record *r, int level, const char *subsystem, 
     build_putc(' ');
     r->body = (uint32_t)(sinks[me].at - r->text);
 
-    build_str(subsystem);
-    build_putc(':');
-    build_putc(' ');
+    if (subsystem) {
+        build_str(subsystem);
+        build_putc(':');
+        build_putc(' ');
+    }
     k_vprintf(build_putc, format, ap);
 
     while (sinks[me].at > r->text && sinks[me].at[-1] == ' ') {
@@ -245,6 +249,7 @@ struct ring_state {
     /* The sequence number, plus one, of the last kept record put in
      * (`defer_collect`), or 0. */
     uint32_t kept;
+    uint32_t evicted; /* records dropped, so the oldest's sequence number */
 };
 
 /* The ring's state, two copies: `ring_cur` names the one that holds, and an
@@ -317,6 +322,7 @@ static void ring_evict(struct ring_state *s, uint32_t want)
             s->oldest -= KLOG_RING_SIZE;
         }
         s->used -= n;
+        s->evicted++;
     }
 }
 
@@ -443,6 +449,56 @@ uint32_t klog_read_from(char *buf, uint32_t cap, uint32_t *at)
     ring_put(took);
     kirq_restore(flags);
     return n;
+}
+
+/** The byte `n` past the oldest the state `s` holds. */
+static char ring_byte(const struct ring_state *s, uint32_t n)
+{
+    uint32_t i = s->oldest + n;
+
+    return ring[i >= KLOG_RING_SIZE ? i - KLOG_RING_SIZE : i];
+}
+
+int klog_record(char *buf, uint32_t *at, uint32_t *seq)
+{
+    uint32_t flags = kirq_save();
+    int took = ring_get();
+    const struct ring_state *s = &ring_st[ring_cur];
+    uint32_t first = s->written - s->used;
+    int n = 0;
+
+    if ((int32_t)(*at - first) < 0) {
+        *at = first;
+        *seq = s->evicted;
+        n = -1;
+    } else if (*at != s->written) {
+        do {
+            buf[n] = ring_byte(s, *at - first + (uint32_t)n);
+        } while (buf[n++] != '\n' && n < KLOG_RECORD_MAX);
+        *at += (uint32_t)n;
+        ++*seq;
+    }
+    ring_put(took);
+    kirq_restore(flags);
+    return n;
+}
+
+void klog_seek(uint32_t to, uint32_t *at, uint32_t *seq)
+{
+    uint32_t flags = kirq_save();
+    int took = ring_get();
+    const struct ring_state *s = &ring_st[ring_cur];
+    uint32_t first = s->written - s->used, n = 0;
+
+    *seq = s->evicted;
+    while (n < s->used && (int32_t)(first + n - to) < 0) {
+        while (ring_byte(s, n++) != '\n') {
+        }
+        ++*seq;
+    }
+    *at = first + n;
+    ring_put(took);
+    kirq_restore(flags);
 }
 
 uint32_t klog_read(char *buf, uint32_t cap, uint32_t offset)
@@ -1222,10 +1278,10 @@ static void klog_leave(void)
 
 /**
  * Keep a record made where klog's shared state may not be written, built
- * from `level`, `subsystem`, `format` and `ap` in the next free slot. The
+ * from `prio`, `subsystem`, `format` and `ap` in the next free slot. The
  * caller has interrupts off; an NMI may come in.
  */
-static void defer_put(int level, const char *subsystem, const char *format, va_list ap)
+static void defer_put(int prio, const char *subsystem, const char *format, va_list ap)
 {
     unsigned int t, lost;
 
@@ -1238,7 +1294,7 @@ static void defer_put(int level, const char *subsystem, const char *format, va_l
             return;
         }
     } while (arch_atomic_cmpxchg(&defer_tail, t, t + 1u) != t);
-    klog_build(&deferred[t % KLOG_DEFER_MAX], level, subsystem, format, ap);
+    klog_build(&deferred[t % KLOG_DEFER_MAX], prio, subsystem, format, ap);
     k_barrier();
     defer_whole[t % KLOG_DEFER_MAX] = t + 1u;
 }
@@ -1390,6 +1446,9 @@ void klog_flush(void)
 }
 
 /**
+ * Build one record and deliver it, as `klog` says; `prio` and `subsystem` are
+ * `klog_build`'s.
+ *
  * The build runs with interrupts off because the formatter writes through
  * sink state that two callers cannot share. The destinations then run with
  * interrupts as this was entered, so a record raised by an interrupt handler
@@ -1412,22 +1471,16 @@ void klog_flush(void)
  * panic writes out every record the consoles have not had
  * (`console_flush_on_panic`, kernel/printk/printk.c:3449-3482).
  */
-void klog_v(int level, const char *subsystem, const char *format, va_list ap)
+static void klog_deliver(int prio, const char *subsystem, const char *format, va_list ap)
 {
     struct klog_record r;
     uint32_t flags;
     int nested, queued, i;
 
-    if (level < KLOG_CRIT) {
-        level = KLOG_CRIT;
-    }
-    if (level > KLOG_DEBUG) {
-        level = KLOG_DEBUG;
-    }
     klog_flush();
     flags = kirq_save();
     if (!klog_enter()) {
-        defer_put(level, subsystem, format, ap);
+        defer_put(prio, subsystem, format, ap);
         kirq_restore(flags);
         return;
     }
@@ -1442,12 +1495,12 @@ void klog_v(int level, const char *subsystem, const char *format, va_list ap)
         (void)defer_collect(defer_tail);
         if (defer_head != defer_tail && pending_full()) {
             klog_leave();
-            defer_put(level, subsystem, format, ap);
+            defer_put(prio, subsystem, format, ap);
             kirq_restore(flags);
             return;
         }
     }
-    klog_build(&r, level, subsystem, format, ap);
+    klog_build(&r, prio, subsystem, format, ap);
     queued = nested || pending_count() > 0;
     if (queued) {
         pending_put(&r, 0u);
@@ -1468,6 +1521,29 @@ void klog_v(int level, const char *subsystem, const char *format, va_list ap)
         klog_flush();
     }
     klog_leave();
+}
+
+void klog_v(int level, const char *subsystem, const char *format, va_list ap)
+{
+    if (level < KLOG_CRIT) {
+        level = KLOG_CRIT;
+    }
+    klog_deliver(level > KLOG_DEBUG ? KLOG_DEBUG : level, subsystem, format, ap);
+}
+
+/** `klog_deliver` with the arguments after the format. */
+static void klog_deliver_args(int prio, const char *format, ...)
+{
+    va_list ap;
+
+    va_start(ap, format);
+    klog_deliver(prio, NULL, format, ap);
+    va_end(ap);
+}
+
+void klog_user(uint32_t prio, const char *text)
+{
+    klog_deliver_args((int)prio, "%s", text);
 }
 
 void klog(int level, const char *subsystem, const char *format, ...)

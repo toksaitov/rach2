@@ -7,6 +7,7 @@
 
 #include "../../idle_timer.h"
 #include "netlink.h"
+#include "sockfilter.h"
 #include "genetlink.h"
 #include "socket.h"
 #include "../net.h"
@@ -244,10 +245,11 @@
 #define NL_DGRAM_MAX  (32768u - 320u)
 #define NL_MSG_MAX    512u
 
-/* Policy: the bytes of notifications a socket may have queued. One that
- * would pass it is dropped and the socket's next receive fails with ENOBUFS,
- * as Linux's does when its receive buffer, 208 KiB by default, is full. An
- * answer to a request is queued whatever is there. */
+/* Policy: the bytes of notifications a socket may have queued, unless it
+ * set SO_RCVBUF, whose value then bounds them, as Linux's receive buffer,
+ * 208 KiB by default, bounds them (`nl_queue_max`). One that would pass it
+ * is dropped and the socket's next receive fails with ENOBUFS. An answer to
+ * a request is queued whatever is there. */
 #define NL_NOTIFY_QUEUE_MAX 65536u
 
 /* A user option of a router advertisement as a message: the header, the
@@ -301,6 +303,13 @@ struct netlink_state {
 };
 
 static struct netlink_state *states;
+
+/** The bytes of notifications `st` may have queued: SO_RCVBUF's value when
+ * the socket set it, else NL_NOTIFY_QUEUE_MAX. */
+static uint32_t nl_queue_max(const struct netlink_state *st)
+{
+    return (st->sock->sockflags & SOCK_F_RCVBUF) ? (uint32_t)st->sock->rcvbuf : NL_NOTIFY_QUEUE_MAX;
+}
 
 /* An answer being built: the datagram so far, the request's sequence
  * number and the socket's port id, which every message of the answer
@@ -605,12 +614,28 @@ void netlink_name(struct socket *sock, uint8_t *sa)
 
 /** Queue a copy of the `len` bytes at `data` on `st` as one datagram sent
  * to the multicast `group`, 0 for an answer, and wake a reader; 0, or
- * -ENOMEM. The caller holds net_lock. */
+ * -ENOMEM. The socket's filter (sockfilter.h) may drop the datagram, which
+ * then counts as given, or keep only its first bytes, as Linux's sk_filter
+ * judges each answer and notification. The caller holds net_lock. */
 static int enqueue_group(struct netlink_state *st, const uint8_t *data, uint32_t len,
                          uint32_t group)
 {
-    struct nl_dgram *d = kmalloc(sizeof(*d) + len);
+    struct nl_dgram *d;
 
+    if (st->sock->filter) {
+        struct sock_filter_pkt pkt;
+        uint32_t keep;
+
+        k_memset(&pkt, 0, sizeof(pkt));
+        pkt.data = data;
+        pkt.len = len;
+        keep = sock_filter_run(st->sock->filter, &pkt);
+        if (keep == 0) {
+            return 0;
+        }
+        len = keep < len ? keep : len;
+    }
+    d = kmalloc(sizeof(*d) + len);
     if (!d) {
         return -ENOMEM;
     }
@@ -651,11 +676,14 @@ int netlink_proto_reply(struct socket *sock, uint32_t portid, const uint8_t *dat
     int rc = -ENOENT;
 
     if (st && (st->protocol == NETLINK_GENERIC || proto_of(st->protocol)) && st->pid == portid) {
+        struct nl_dgram *was = st->tail;
+
         rc = len <= NL_DGRAM_MAX ? enqueue(st, data, len) : -EMSGSIZE;
-        if (!rc) {
+        if (!rc && st->tail != was) {
             uint8_t *copy = (uint8_t *)(st->tail + 1);
             unsigned at;
 
+            len = st->tail->len; /* a filter may have cut it */
             for (at = 0; at + NLMSG_HDRLEN <= len;) {
                 unsigned size = get32(copy + at);
 
@@ -698,7 +726,7 @@ int netlink_proto_multicast(int protocol, uint32_t group, const uint8_t *data, u
         for (g = st->extra_groups; g && !joined; g = g->next) {
             joined = g->id == group;
         }
-        if (joined && (st->queued > NL_NOTIFY_QUEUE_MAX || len > NL_NOTIFY_QUEUE_MAX - st->queued ||
+        if (joined && (st->queued > nl_queue_max(st) || len > nl_queue_max(st) - st->queued ||
                        enqueue_group(st, data, len, group) != 0)) {
             rc = -ENOBUFS;
             if (!st->no_enobufs) {
@@ -734,7 +762,7 @@ int netlink_proto_unicast(int protocol, uint32_t portid, const uint8_t *data, un
         if (st->protocol != protocol || !portid || st->pid != portid) {
             continue;
         }
-        if (st->queued > NL_NOTIFY_QUEUE_MAX || len > NL_NOTIFY_QUEUE_MAX - st->queued ||
+        if (st->queued > nl_queue_max(st) || len > nl_queue_max(st) - st->queued ||
             enqueue(st, data, len) != 0) {
             rc = -ENOBUFS;
             if (!st->no_enobufs) {
@@ -845,7 +873,7 @@ static void notify(uint32_t group, int del, uint8_t *msg)
         if (st->protocol != NETLINK_ROUTE || !st->seen || !(st->groups & GROUP_BIT(group))) {
             continue;
         }
-        if (st->queued > NL_NOTIFY_QUEUE_MAX || len > NL_NOTIFY_QUEUE_MAX - st->queued ||
+        if (st->queued > nl_queue_max(st) || len > nl_queue_max(st) - st->queued ||
             enqueue_group(st, msg, len, group) != 0) {
             if (!st->no_enobufs) {
                 st->sock->so_error = ENOBUFS;
@@ -1136,9 +1164,6 @@ static struct netdev *link_asked(const uint8_t *req, uint32_t body)
             name_len = len - 4u;
         }
         attr += (len + 3u) & ~3u;
-    }
-    if (!net_ns_seen() && link_is(netif_ns_lo(), index, name, name_len)) {
-        return netif_ns_lo();
     }
     for (i = 0; i < n; i++) {
         struct netdev *nd = netdev_seen_at(i);
@@ -3092,8 +3117,9 @@ static void change_answer(struct nl_build *b, const uint8_t *req, uint16_t type,
  * reads it: forwarding, the reverse-path filter, which IPv6 has not,
  * multicast forwarding, proxy ARP or neighbour discovery, and the routes
  * through a link that is down. Each is 0, since this stack does none of
- * them, but IPv6's forwarding, which is `net.ipv6.conf.*.forwarding`
- * (`nd6_conf_get`).
+ * them, but forwarding, which is `net.ipv4.conf.*.forwarding`
+ * (`netconf4_conf_get`) or `net.ipv6.conf.*.forwarding` (`nd6_conf_get`)
+ * of the caller's network namespace.
  */
 static void netconf_msg(struct nl_build *b, uint8_t family, uint32_t index, uint16_t flags)
 {
@@ -3107,6 +3133,11 @@ static void netconf_msg(struct nl_build *b, uint8_t family, uint32_t index, uint
                            : index == NETCONFA_IFINDEX_DEFAULT ? ND6_CONF_DEFAULT
                                                                : (int)index,
                            ND6_FORWARDING, &forwarding);
+    } else {
+        (void)netconf4_conf_get(index == NETCONFA_IFINDEX_ALL       ? NETCONF4_CONF_ALL
+                                : index == NETCONFA_IFINDEX_DEFAULT ? NETCONF4_CONF_DEFAULT
+                                                                    : (int)index,
+                                NETCONF4_FORWARDING, &forwarding);
     }
     ncm[0] = family;
     msg_attr32(msg, NETCONFA_IFINDEX, index);
@@ -3161,16 +3192,6 @@ static void netconf_answer(struct nl_build *b, const uint8_t *req, uint16_t flag
         return;
     }
     netconf_msg(b, family == AF_INET6 ? AF_INET6 : AF_INET, index, 0);
-}
-
-/** Append `nd`'s link for RTM_GETLINK, else its addresses. */
-static void link_or_addrs(struct nl_build *b, uint16_t type, const struct netdev *nd)
-{
-    if (type == RTM_GETLINK) {
-        link_msg(b, nd, NLM_F_MULTI);
-    } else {
-        addr_msgs(b, nd);
-    }
 }
 
 /** Answer the NETLINK_ROUTE request of `type` and `flags`, whose header is
@@ -3256,9 +3277,6 @@ static void answer(struct nl_build *b, const uint8_t *req, uint16_t type, uint16
         if (netdev_seen_at(i)) {
             addr6_msgs(b, netdev_seen_at(i));
         }
-    }
-    if (!net_ns_seen() && netif_ns_lo() && (type == RTM_GETLINK || family != AF_INET6)) {
-        link_or_addrs(b, type, netif_ns_lo());
     }
     end_msg(b, 0, 0);
 }
@@ -3462,52 +3480,92 @@ static int diag_dgram(struct nl_build *b, int family, int type, uint32_t wanted)
     return 0;
 }
 
-/** Append the AF_UNIX sockets whose states are in the mask `wanted`, with
- * the attributes the mask `show` asks for; 0, or -ENOMEM. A path is given
- * with its NUL, as Linux keeps it; an abstract name has none. */
-static int diag_unix(struct nl_build *b, uint32_t wanted, uint32_t show)
+/** The state `ss` shows for the AF_UNIX socket `r`. */
+static uint8_t unix_diag_state(const struct unix_row *r)
 {
-    struct unix_row *rows;
+    return r->listening ? DIAG_LISTEN : r->connected ? DIAG_ESTABLISHED : DIAG_CLOSE;
+}
+
+/** Append the message on the AF_UNIX socket `r`, with the attributes the
+ * mask `show` asks for and the header's `flags`. A path is given with its
+ * NUL, as Linux keeps it; an abstract name has none. */
+static void diag_unix_row(struct nl_build *b, const struct unix_row *r, uint32_t show,
+                          uint16_t flags)
+{
     uint8_t msg[NL_MSG_MAX];
     uint8_t queues[8];
+    uint8_t *body = msg_start(b, msg, SOCK_DIAG_BY_FAMILY, flags, DIAG_UNIX_MSG_LEN);
+
+    body[0] = AF_UNIX;
+    body[1] = (uint8_t)r->type;
+    body[2] = unix_diag_state(r);
+    put32(body + 4, r->inode);
+    put32(body + 8, r->inode);
+    if ((show & UDIAG_SHOW_NAME) && r->name_len > 0) {
+        msg_attr(msg, UNIX_DIAG_NAME, r->path,
+                 (uint16_t)(r->path[0] ? r->name_len + 1 : r->name_len));
+    }
+    if ((show & UDIAG_SHOW_PEER) && r->peer != 0) {
+        msg_attr32(msg, UNIX_DIAG_PEER, r->peer);
+    }
+    if (show & UDIAG_SHOW_RQLEN) {
+        put32(queues, r->rqueue);
+        put32(queues + 4, r->wqueue);
+        msg_attr(msg, UNIX_DIAG_RQLEN, queues, 8);
+    }
+    if (show & UDIAG_SHOW_UID) {
+        msg_attr32(msg, UNIX_DIAG_UID, r->uid);
+    }
+    nl_append(b, msg);
+}
+
+/** Append the AF_UNIX sockets whose states are in the mask of the request
+ * `r`, a struct unix_diag_req; 0, or -ENOMEM. */
+static int diag_unix(struct nl_build *b, const uint8_t *r)
+{
+    struct unix_row *rows;
     int i, n = unix_snapshot(&rows);
 
     for (i = 0; i < n; i++) {
-        const struct unix_row *r = &rows[i];
-        uint8_t state = r->listening ? DIAG_LISTEN : r->connected ? DIAG_ESTABLISHED : DIAG_CLOSE;
-        uint8_t *body;
-
-        if (!(wanted & (1u << state))) {
-            continue;
+        if (get32(r + 4) & (1u << unix_diag_state(&rows[i]))) {
+            diag_unix_row(b, &rows[i], get32(r + 12), NLM_F_MULTI);
         }
-        body = msg_start(b, msg, SOCK_DIAG_BY_FAMILY, NLM_F_MULTI, DIAG_UNIX_MSG_LEN);
-        body[0] = AF_UNIX;
-        body[1] = (uint8_t)r->type;
-        body[2] = state;
-        put32(body + 4, r->inode);
-        put32(body + 8, r->inode);
-        if ((show & UDIAG_SHOW_NAME) && r->name_len > 0) {
-            msg_attr(msg, UNIX_DIAG_NAME, r->path,
-                     (uint16_t)(r->path[0] ? r->name_len + 1 : r->name_len));
-        }
-        if ((show & UDIAG_SHOW_PEER) && r->peer != 0) {
-            msg_attr32(msg, UNIX_DIAG_PEER, r->peer);
-        }
-        if (show & UDIAG_SHOW_RQLEN) {
-            put32(queues, r->rqueue);
-            put32(queues + 4, r->wqueue);
-            msg_attr(msg, UNIX_DIAG_RQLEN, queues, 8);
-        }
-        if (show & UDIAG_SHOW_UID) {
-            msg_attr32(msg, UNIX_DIAG_UID, r->uid);
-        }
-        nl_append(b, msg);
     }
     if (n < 0) {
         return -ENOMEM;
     }
     kfree(rows);
     return 0;
+}
+
+/** Append the one AF_UNIX socket the request `r` names by its inode number,
+ * as Linux's unix_diag_get_exact: 0, -EINVAL for inode 0, -ENOENT for no
+ * such socket, -ESTALE for a cookie (SO_COOKIE) of another, where all ones
+ * is any, or -ENOMEM. */
+static int diag_unix_one(struct nl_build *b, const uint8_t *r)
+{
+    uint32_t inode = get32(r + 8), low = get32(r + 16), high = get32(r + 20);
+    struct unix_row *rows;
+    int i, n, rc = -ENOENT;
+
+    if (inode == 0) {
+        return -EINVAL;
+    }
+    n = unix_snapshot(&rows);
+    if (n < 0) {
+        return -ENOMEM;
+    }
+    for (i = 0; i < n && rc == -ENOENT; i++) {
+        if (rows[i].inode != inode) {
+            continue;
+        }
+        rc = (low & high) == 0xFFFFFFFFu || (low == inode && high == 0) ? 0 : -ESTALE;
+        if (rc == 0) {
+            diag_unix_row(b, &rows[i], get32(r + 12), 0);
+        }
+    }
+    kfree(rows);
+    return rc;
 }
 
 /** The protocol of an inet request `r` of `body` bytes: the byte in the
@@ -3535,9 +3593,11 @@ static uint32_t diag_protocol(const uint8_t *r, uint32_t body)
  * is `req` and whose body of `body` bytes follows it: the dump and its end,
  * or ENOENT for a family or protocol with no sockets here, as Linux answers
  * one no module handles, or ENOMEM when the sockets could not be copied. A
- * type other than SOCK_DIAG_BY_FAMILY is EINVAL and a request that is not a
- * dump EOPNOTSUPP. In a network namespace other than the first the dump is
- * empty, since its sockets are in no table. */
+ * type other than SOCK_DIAG_BY_FAMILY is EINVAL. A request that is not a
+ * dump is for one socket, and is answered for AF_UNIX alone
+ * (`diag_unix_one`), with an acknowledgement when it asks for one; for
+ * another family it is EOPNOTSUPP. In a network namespace other than the
+ * first the dump is empty, since its sockets are in no table. */
 static void diag_answer(struct nl_build *b, const uint8_t *req, uint16_t type, uint16_t flags,
                         uint32_t body)
 {
@@ -3549,12 +3609,15 @@ static void diag_answer(struct nl_build *b, const uint8_t *req, uint16_t type, u
         end_msg(b, req, -EINVAL);
         return;
     }
-    if (!net_ns_seen()) {
-        end_msg(b, 0, 0);
+    if ((flags & NLM_F_DUMP) != NLM_F_DUMP) {
+        rc = r[0] == AF_UNIX && body >= DIAG_UNIX_REQ_LEN ? diag_unix_one(b, r) : -EOPNOTSUPP;
+        if (rc != 0 || (flags & NLM_F_ACK)) {
+            end_msg(b, req, rc);
+        }
         return;
     }
-    if ((flags & NLM_F_DUMP) != NLM_F_DUMP) {
-        end_msg(b, req, -EOPNOTSUPP);
+    if (!net_ns_seen()) {
+        end_msg(b, 0, 0);
         return;
     }
     if ((r[0] == AF_INET || r[0] == AF_INET6) && body >= DIAG_INET_REQ_LEN) {
@@ -3567,7 +3630,7 @@ static void diag_answer(struct nl_build *b, const uint8_t *req, uint16_t type, u
             rc = diag_dgram(b, r[0], SOCK_RAW, get32(r + 4));
         }
     } else if (r[0] == AF_UNIX && body >= DIAG_UNIX_REQ_LEN) {
-        rc = diag_unix(b, get32(r + 4), get32(r + 12));
+        rc = diag_unix(b, r);
     }
     end_msg(b, rc != 0 ? req : 0, rc);
 }
@@ -3575,7 +3638,7 @@ static void diag_answer(struct nl_build *b, const uint8_t *req, uint16_t type, u
 /**
  * Pass the datagram of `len` bytes at `buf` from the uevent socket `from`
  * to `dst`'s group or port, as `netlink_send_to` says; a socket whose
- * queue would pass NL_NOTIFY_QUEUE_MAX misses it and is told ENOBUFS.
+ * queue would pass its bound (`nl_queue_max`) misses it and is told ENOBUFS.
  */
 static int32_t uevent_pass(struct netlink_state *from, const uint8_t *buf, uint32_t len,
                            const struct nl_dest *dst)
@@ -3593,6 +3656,7 @@ static int32_t uevent_pass(struct netlink_state *from, const uint8_t *buf, uint3
     flags = net_lock();
     for (st = states; st; st = st->next) {
         int unicast = dst->pid != 0 && st->pid == dst->pid;
+        struct nl_dgram *was = st->tail;
 
         if (st->protocol != NETLINK_KOBJECT_UEVENT || st->seen != from->seen ||
             (!unicast &&
@@ -3600,7 +3664,7 @@ static int32_t uevent_pass(struct netlink_state *from, const uint8_t *buf, uint3
             continue;
         }
         found |= unicast;
-        if (st->queued > NL_NOTIFY_QUEUE_MAX || len > NL_NOTIFY_QUEUE_MAX - st->queued ||
+        if (st->queued > nl_queue_max(st) || len > nl_queue_max(st) - st->queued ||
             enqueue_group(st, buf, len, unicast ? 0 : dst->group) != 0) {
             if (!st->no_enobufs) {
                 st->sock->so_error = ENOBUFS;
@@ -3608,8 +3672,10 @@ static int32_t uevent_pass(struct netlink_state *from, const uint8_t *buf, uint3
             }
             continue;
         }
-        st->tail->portid = from->pid;
-        k_memcpy(st->tail->cred, dst->cred, sizeof(st->tail->cred));
+        if (st->tail != was) { /* else its filter dropped the datagram */
+            st->tail->portid = from->pid;
+            k_memcpy(st->tail->cred, dst->cred, sizeof(st->tail->cred));
+        }
     }
     net_unlock(flags);
     return dst->pid != 0 && !found ? -ECONNREFUSED : (int32_t)len;
@@ -3750,6 +3816,13 @@ uint32_t netlink_last_sender(struct socket *sock, int32_t cred[3])
     return st->last_portid;
 }
 
+int netlink_protocol(struct socket *sock)
+{
+    struct netlink_state *st = state_of(sock);
+
+    return st ? st->protocol : 0;
+}
+
 uint32_t netlink_last_group(struct socket *sock)
 {
     struct netlink_state *st = state_of(sock);
@@ -3772,7 +3845,7 @@ void netlink_uevent(const uint8_t *msg, uint32_t len)
             !(st->groups & GROUP_BIT(NL_UEVENT_GROUP_KERNEL))) {
             continue;
         }
-        if (st->queued > NL_NOTIFY_QUEUE_MAX || len > NL_NOTIFY_QUEUE_MAX - st->queued ||
+        if (st->queued > nl_queue_max(st) || len > nl_queue_max(st) - st->queued ||
             enqueue_group(st, msg, len, NL_UEVENT_GROUP_KERNEL) != 0) {
             if (!st->no_enobufs) {
                 st->sock->so_error = ENOBUFS;

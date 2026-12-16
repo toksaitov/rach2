@@ -23,7 +23,8 @@ struct ip_frag_piece {
 /* A datagram being reassembled. A queue is free when `used` is 0. */
 struct ip_frag_queue {
     int used;
-    int dead; /* given up for an overlap; drops the rest until it times out */
+    int dead;               /* given up for an overlap; drops the rest until it times out */
+    const struct netns *ns; /* the network namespace of its fragments (`ip_ns`) */
     uint32_t src, dst;
     uint16_t id;
     uint8_t proto;
@@ -89,9 +90,9 @@ static void ip_frag_free(struct ip_frag_queue *q)
 }
 
 /**
- * The queue of the datagram `id` of protocol `proto` from `src` to `dst`,
- * made when there is none. When every queue is in use, the one that would
- * time out first is given up for it.
+ * The queue of the datagram `id` of protocol `proto` from `src` to `dst` in
+ * the network namespace `ip_ns`, made when there is none. When every queue
+ * is in use, the one that would time out first is given up for it.
  */
 static struct ip_frag_queue *ip_frag_queue_of(uint32_t src, uint32_t dst, uint16_t id,
                                               uint8_t proto)
@@ -102,7 +103,8 @@ static struct ip_frag_queue *ip_frag_queue_of(uint32_t src, uint32_t dst, uint16
     for (i = 0; i < IP_FRAG_QUEUES; i++) {
         struct ip_frag_queue *t = &ip_frag_queues[i];
 
-        if (t->used && t->id == id && t->proto == proto && t->src == src && t->dst == dst) {
+        if (t->used && t->id == id && t->proto == proto && t->src == src && t->dst == dst &&
+            t->ns == ip_ns) {
             return t;
         }
     }
@@ -126,6 +128,7 @@ static struct ip_frag_queue *ip_frag_queue_of(uint32_t src, uint32_t dst, uint16
     q->used = 1;
     q->id = id;
     q->proto = proto;
+    q->ns = ip_ns;
     q->src = src;
     q->dst = dst;
     q->expires = (uint32_t)kernel_ticks + IP_FRAG_TIMEOUT_SECONDS * TICK_HZ;
@@ -299,11 +302,14 @@ void ip_frag_tick(void)
         }
         if (!q->dead && q->first && q->pieces && q->pieces->off == 0) {
             uint32_t n = q->pieces->len < 8 ? q->pieces->len : 8u;
+            const struct netns *was = ip_ns;
 
             k_memcpy(ip_frag_quote, q->first, q->hdr_len);
             k_memcpy(ip_frag_quote + q->hdr_len, (const uint8_t *)(q->pieces + 1), n);
             write16be(ip_frag_quote + 2, (uint16_t)(q->hdr_len + n));
+            ip_ns = q->ns;
             icmp_time_exceeded(ip_frag_quote, (uint16_t)(q->hdr_len + n), ICMP_TIME_REASM);
+            ip_ns = was;
         }
         ip_frag_free(q);
     }

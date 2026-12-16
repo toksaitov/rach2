@@ -34,11 +34,22 @@ static uint8_t eth_tx_frame[ETH_HDR_SIZE + ETH_MTU];
  * The frame is taken in its interface's network namespace, which `ip_ns`
  * names while it is given to ARP and IP.
  */
+/** Whether the frame at `data` was sent to `nd`'s own station address, or
+ * came by an interface of IP datagrams, which has none (`ip_rx_to_host`). */
+static int to_host(const struct netdev *nd, const uint8_t *data)
+{
+    int i;
+
+    for (i = 0; i < 6 && data[i] == nd->mac[i]; i++) {
+    }
+    return nd->l3 || i == 6;
+}
+
 void ethernet_rx(struct netdev *nd, const uint8_t *data, uint16_t len)
 {
     const struct netns *ns;
     uint16_t etype;
-    int was;
+    int was, was_host;
 
     bkl_assert_held();
     if (len < ETH_HDR_SIZE) {
@@ -70,16 +81,22 @@ void ethernet_rx(struct netdev *nd, const uint8_t *data, uint16_t len)
     case ETH_TYPE_IP:
         packet_rx(nd, etype, data, len);
         was = ip_rx_ifindex;
+        was_host = ip_rx_to_host;
         ip_rx_ifindex = nd->index;
+        ip_rx_to_host = to_host(nd, data);
         ip_rx(data + ETH_HDR_SIZE, (uint16_t)(len - ETH_HDR_SIZE), 0);
         ip_rx_ifindex = was;
+        ip_rx_to_host = was_host;
         break;
     case ETH_TYPE_IPV6:
         packet_rx(nd, etype, data, len);
         was = ip_rx_ifindex;
+        was_host = ip_rx_to_host;
         ip_rx_ifindex = nd->index;
+        ip_rx_to_host = to_host(nd, data);
         ip6_rx(nd, data + ETH_HDR_SIZE, (uint16_t)(len - ETH_HDR_SIZE));
         ip_rx_ifindex = was;
+        ip_rx_to_host = was_host;
         break;
     default:
         break;

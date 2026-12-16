@@ -7,6 +7,7 @@
  * host-deps: tests/host/compat/kheap_host.c
  * host-deps: rach2/sys/network/driver/netdev_room.c
  * host-deps: tests/host/compat/ip_tx_none.c
+ * host-deps: rach2/sys/network/socket/sockfilter.c
  */
 #include "../../rach2/sys/network/socket/netlink.c"
 
@@ -178,6 +179,14 @@ uint64_t tick_count(void)
 }
 /** No IPv6 forwarding option is enabled in this model. */
 int nd6_conf_get(int which, int key, int32_t *value)
+{
+    (void)which;
+    (void)key;
+    *value = 0;
+    return 0;
+}
+/** No IPv4 forwarding option is enabled in this model. */
+int netconf4_conf_get(int which, int key, int32_t *value)
 {
     (void)which;
     (void)key;
@@ -408,12 +417,6 @@ uint32_t netdev_source(const struct netdev *nd, uint32_t hop, int scope)
     (void)nd;
     (void)hop;
     (void)scope;
-    return 0;
-}
-
-/** Model netif_ns_lo with no addresses, routes or sockets. */
-struct netdev *netif_ns_lo(void)
-{
     return 0;
 }
 

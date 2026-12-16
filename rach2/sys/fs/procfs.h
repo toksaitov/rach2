@@ -324,6 +324,7 @@ uint32_t procfs_ino_loop(void);
 uint32_t procfs_ino_interrupts(void);
 uint32_t procfs_ino_console(void);
 uint32_t procfs_ino_filesystems(void);
+uint32_t procfs_ino_devices(void);
 uint32_t procfs_ino_netroute(void);
 uint32_t procfs_ino_netarp(void);
 uint32_t procfs_ino_nettcp(void);
@@ -349,9 +350,10 @@ int procfs_filesystem_at(int idx, const char **name);
  * the table. */
 uint32_t procfs_mount_id(const struct vfs_mount *m);
 
-/** The id of the /dev, /proc or /sys mount a file of device `dev`,
- * DEVFS_FSID, PROCFS_FSID or SYSFS_FSID, is on: `hint`'s when it is of that
- * type, else the first such mount the caller sees; 0 for another device. */
+/** The id of the /dev, /proc, /sys or devpts mount a file of device `dev`,
+ * DEVFS_FSID, PROCFS_FSID, SYSFS_FSID or an instance's `pts_dev`, is on:
+ * `hint`'s when its files are of that device, else the first such mount the
+ * caller sees; 0 for another device. */
 uint32_t procfs_synth_mount_id(uint64_t dev, const struct vfs_mount *hint);
 
 /** The inode of /proc/net/stat. */

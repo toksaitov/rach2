@@ -3,9 +3,10 @@
 
 Each case boots an overlay of one disk, which mkdisk.sh builds from a
 generation of ../../../nix/systemd/console.nix, in QEMU on the x86-64 kernel,
-logs in at the console as root and runs lines there. A case judges the
-answers of systemd and of the kernel's files, never the time they took; a
-console that stays silent for SILENCE seconds ends it as stuck.
+logs in at the console as root and runs lines there, for most cases a guest
+script beside this file, whose `ok:` and `bad:` lines are its checks. A case
+judges the answers of systemd and of the kernel's files, never the time they
+took; a console that stays silent for SILENCE seconds ends it as stuck.
 
 Usage: python3 -I tests/system/systemd/check.py [--keep] DISK [CASE ...]
 
@@ -21,6 +22,7 @@ Needs `make ARCH=x86_64 rach2`, qemu-system-x86_64 and qemu-img. It uses
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -28,8 +30,8 @@ import tempfile
 import threading
 import time
 
-REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
-    os.path.abspath(__file__)))))
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 KERNEL = os.path.join(REPO, "build/x86_64/rach2/kernel")
 PASSWORD = os.path.join(REPO, "krffs/rach2_demo_password")
 ROOT = "rach2.rootimage=GPTID=6e697873-7973-4d31-8000-000000000001,1:/nixos/root.ext2"
@@ -53,6 +55,8 @@ class Machine:
         self.seen = 0
         self.heard = 0.0
         self.qemu = None
+        self.script = os.path.join(work, "script")
+        open(self.script, "wb").close()
         self.disk = os.path.join(work, "disk.qcow2")
         subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw", "-b",
                         os.path.abspath(disk), self.disk], check=True)
@@ -66,6 +70,7 @@ class Machine:
              "-accel", accel, "-cpu", "host" if accel == "kvm" else "max", "-m", "4G",
              "-smp", "4", "-kernel", KERNEL, "-append", (ROOT + " " + words).strip(),
              "-drive", "file=%s,format=qcow2,if=virtio" % self.disk,
+             "-drive", "file=%s,format=raw,if=virtio,readonly=on" % self.script,
              "-nic", "user,model=virtio-net-pci", "-device", "virtio-rng-pci",
              "-serial", "stdio"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -118,11 +123,21 @@ class Machine:
         self.expect("READY\n")
 
     def do(self, line):
-        """Run a line in the shell; returns what it printed and its status."""
+        """Run a line in the shell; returns what it printed and its status.
+        It is all one line of input, since systemd drops what is typed ahead
+        when it resets the console."""
         begin = self.seen
-        self.type(line + "\necho \"DONE $?\"")
+        self.type("eval %s; echo \"DONE $?\"" % shlex.quote(line))
         done = self.expect(r"(?m)^DONE ([0-9]+)$")
         return self.text[begin:self.seen - len(done.group())].strip("\n"), int(done.group(1))
+
+    def check(self):
+        """Run the guest script, which the machine has as its second disk,
+        and judge its checks."""
+        said, status = self.do("cat /dev/disk1 > /run/script && bash /run/script < /dev/null")
+        bad = re.findall(r"(?m)^bad: .*", said)
+        if bad or status or "\nscript: end" not in said:
+            raise Failed("; ".join(bad) or "the script stopped, status %d" % status)
 
     def ended(self):
         """Wait until the machine has switched itself off."""
@@ -145,6 +160,72 @@ def case_login(m):
     said, _ = m.do("systemctl is-system-running --wait; systemctl --failed --no-legend")
     if said.split("\n")[0] != "running":
         raise Failed("the system is: " + said)
+
+
+def run_script(m, name):
+    """Boot with the guest script `name`, after what lib.sh gives it, log in,
+    wait for the last unit to start and run it."""
+    with open(m.script, "wb") as out:
+        for part in ("lib.sh", name + ".sh"):
+            with open(os.path.join(HERE, part), "rb") as f:
+                out.write(f.read())
+        out.write(b"echo script: end\n")
+        # A disk is whole sectors; the shell reads the rest as empty lines.
+        out.write(b"\n" * (-out.tell() % 512))
+    m.start()
+    m.login()
+    m.do("systemctl is-system-running --wait")
+    m.check()
+
+
+def case_services(m):
+    """Services, sockets, paths and timers start, stop and restart, and the
+    journal has what they say."""
+    run_script(m, "services")
+
+
+def case_restrict(m):
+    """Each restriction a unit asks for holds."""
+    run_script(m, "restrict")
+
+
+def case_delegate(m):
+    """A delegated group is its user's, and nothing outside it is."""
+    run_script(m, "delegate")
+
+
+def case_manager(m):
+    """systemd re-executes itself with services kept and mounts changing."""
+    run_script(m, "manager")
+
+
+def case_shutdown(m):
+    """A shutdown stops every service in order, leaves no process to kill and
+    no file system mounted, and the next boot finds nothing lost."""
+    run_script(m, "last")
+    m.type("systemctl poweroff")
+    m.ended()
+    said = re.sub(r"\x1b\[[0-9;]*m", "", m.text[m.seen:])
+    for want in ("Reached target System Power Off", "shutdown[1]: All filesystems unmounted",
+                 "shutdown: root: unmounted", "poweroff: powering off"):
+        if want not in said:
+            raise Failed("no '%s'" % want)
+    left = re.search(r"Sending SIGKILL to PID .*|Remaining process.*|"
+                     r"Unable to finalize remaining file systems.*", said)
+    if left:
+        raise Failed(left.group())
+    m.seen = len(m.text)
+    m.start()
+    m.login()
+    for line, want in (
+            ("cat /var/lib/last.stopped", "in order"),
+            ("journalctl -q -b -1 -u writes -o cat | grep -c Stopped", "1"),
+            ("journalctl -q -b -1 -u deaf -o cat | "
+             "grep -qF '(bash) with signal SIGKILL'; echo $?", "0"),
+            ("journalctl -q -b -1 -p err -o cat | grep -i 'corrupt\\|unclean'", "")):
+        said, _ = m.do(line)
+        if said != want:
+            raise Failed("%s: want '%s', got '%s'" % (line, want, said))
 
 
 def case_shell(m):

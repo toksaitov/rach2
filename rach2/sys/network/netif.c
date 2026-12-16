@@ -13,6 +13,7 @@
 #include "netif.h"
 #include "net.h"
 #include "netconf.h"
+#include "ip6/nd6.h"
 #include "rule.h"
 #include "driver/netdev.h"
 #include "arp/arp.h"
@@ -124,7 +125,7 @@ int netdev_seen_count(void)
     for (i = 0; i < netdev_listed(); i++) {
         n += netdev_at(i)->ns == ns;
     }
-    return n;
+    return n + (ns && ns->lo);
 }
 
 struct netdev *netdev_seen_at(int n)
@@ -138,7 +139,7 @@ struct netdev *netdev_seen_at(int n)
             return nd;
         }
     }
-    return 0;
+    return ns && n == 0 ? netif_lo_of(ns) : 0;
 }
 
 struct netdev *netdev_seen_by_index(int index)
@@ -183,11 +184,6 @@ int net_ns_named(int by_fd, uint32_t id, const struct netns **to)
     return 0;
 }
 
-struct netdev *netif_ns_lo(void)
-{
-    return current_proc ? proc_netns(current_proc)->lo : 0;
-}
-
 struct netdev *netif_lo_of(const struct netns *ns)
 {
     return ns ? ns->lo : netdev_loopback();
@@ -203,6 +199,15 @@ struct netdev *netif_ns_lo_new(const struct netns *ns)
         nd->ns = ns;
         flags = net_lock();
         if (net_rule_ns_start(ns) != 0) {
+            kfree(nd);
+            nd = 0;
+        } else if (netconf_ns_start(ns) != 0) {
+            net_rule_ns_gone(ns);
+            kfree(nd);
+            nd = 0;
+        } else if (nd6_ns_start(ns) != 0) {
+            netconf_ns_gone(ns);
+            net_rule_ns_gone(ns);
             kfree(nd);
             nd = 0;
         }

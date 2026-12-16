@@ -7,11 +7,10 @@ let
   '';
 in
 {
-  programs.fuse.enable = true;
   environment.systemPackages = [
     (pkgs.writeShellScriptBin "prism-appimage" ''
       unset APPIMAGE_EXTRACT_AND_RUN
-      export FUSERMOUNT_PROG=/run/wrappers/bin/fusermount3
+      unset FUSERMOUNT_PROG
       exec ${executable}/libexec/PrismLauncher.AppImage "$@"
     '')
   ];

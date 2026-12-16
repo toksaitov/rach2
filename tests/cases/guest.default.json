@@ -4696,6 +4696,40 @@
       "native": {"plan": "native", "fixtures": [{"fixture": "workspace"}, {"fixture": "root", "type": "ext2-dir"}, {"fixture": "ids", "count": 1}]}
     },
     {
+      "case_id": "guest.default.kmsgmusl",
+      "behavior": "/dev/kmsg gives the kernel log a record at a time, with Linux's text, places and errors, takes a line as one record, and wakes a reader that polls it.",
+      "units": ["default", "musl/kmsgmusl"],
+      "domain": "guest",
+      "architectures": ["i686", "x86_64"],
+      "workload": {"arguments": [], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}, "qemu": {"kernel": "kernel", "initrd": "test-image", "disks": [], "cpu": "max", "processors": 1, "memory_bytes": 134217728, "firmware": "direct", "devices": ["virtio-net-pci"], "boot_options": []}},
+      "execution": {"program": "kmsgmusl", "stdin": null, "role": "ordinary", "privileges": "root to read and write the log", "isolation": [], "children": "reaped", "cleanup": "none: the records stay in the log"},
+      "assertions": [
+        {"assertion_id": "record", "checks": "A read gives one record, its priority, sequence number, microseconds and flag, then its text and a newline, and the next read the record of the next number.", "source": "program"},
+        {"assertion_id": "short-read", "checks": "A buffer the record does not fit is EINVAL and takes nothing.", "source": "program"},
+        {"assertion_id": "seek", "checks": "SEEK_END leaves nothing to read, EAGAIN; SEEK_SET gives the oldest record again; an offset but 0 is ESPIPE and SEEK_CUR EINVAL.", "source": "program"},
+        {"assertion_id": "write", "checks": "A written line comes back with its priority, the user facility in place of the kernel's, and a backslash and a tab as \\x5c and \\x09.", "source": "program"},
+        {"assertion_id": "write-default", "checks": "A line with no priority is a user's warning.", "source": "program"},
+        {"assertion_id": "writev", "checks": "A vector is one record.", "source": "program"},
+        {"assertion_id": "write-long", "checks": "A write of 1025 bytes is EINVAL.", "source": "program"},
+        {"assertion_id": "poll", "checks": "poll waits at the end of the log, and a record a child writes ends the wait.", "source": "program"},
+        {"assertion_id": "permission", "checks": "An ordinary user's open to read is EPERM.", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 120000000, "ceiling_us": 600000000}, "stages": {"boot": {"floor_us": 1000000, "initial_us": 60000000, "ceiling_us": 300000000}}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 268435456, "disk_bytes": 0, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "kmsgmusl", "node": "tests/musl/kmsgmusl", "per_architecture": true},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "etude-guest", "node": "tools/etude/guest/etude-guest", "per_architecture": true},
+        {"name": "test-image", "node": "images/test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "native", "fixtures": [{"fixture": "workspace"}, {"fixture": "ids", "count": 1}]}
+    },
+    {
       "case_id": "guest.default.lchownmusl",
       "behavior": "lchown and fchownat with AT_SYMLINK_NOFOLLOW and AT_EMPTY_PATH change the owner of a file, a descriptor's file or the working directory as Linux does, and each flag error comes before the path is read. With no argument the rows run in the image root, and the link rows run only where symlink succeeds.",
       "units": ["default", "musl/lchownmusl"],
@@ -5275,6 +5309,51 @@
       ],
       "timing": [],
       "native": {"plan": "none", "class": "network", "reason": "the probe binds fixed UDP ports and joins and sends to a group on a card named eth0, which a running machine's other programs and its link would share; the Lenovo's IPv6 is proved by its own task, 23b"}
+    },
+    {
+      "case_id": "guest.default.sockoptmusl",
+      "behavior": "The socket options a remote desktop and Tailscale use are each carried out or refused with Linux's error: the buffers, time limits, linger and SO_REUSEPORT as set; UDP_SEGMENT, UDP_GRO and the options the stack does not carry out ENOPROTOOPT; sendmsg of 1024 buffers; SO_RXQ_OVFL's count; IP_PKTINFO, IP_TTL and IP_TOS on a wildcard socket for the loopback, the card and a TUN, and a reply's source chosen by IP_PKTINFO; SO_MARK read back, routed by and refused without privilege; and Nagle's algorithm off by TCP_NODELAY and held by TCP_CORK.",
+      "units": ["default", "musl/sockoptmusl"],
+      "domain": "guest",
+      "architectures": ["i686", "x86_64"],
+      "workload": {"arguments": [], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}, "qemu": {"kernel": "kernel", "initrd": "test-image", "disks": [], "cpu": "max", "processors": 1, "memory_bytes": 268435456, "firmware": "direct", "devices": ["virtio-net-pci"], "boot_options": []}},
+      "execution": {"program": "sockoptmusl", "stdin": null, "role": "ordinary", "privileges": "root for the TUN, its addresses, the rules and SO_MARK; a child gives root up to be refused", "isolation": [], "children": "reaped", "cleanup": "the probe deletes its rules at exit, and its TUN and sockets close with it"},
+      "assertions": [
+        {"assertion_id": "defaults", "checks": "A new UDP socket reads SO_SNDBUF and SO_RCVBUF 212992, SO_MARK, SO_PRIORITY, IP_TOS, IP_PKTINFO, SO_RXQ_OVFL and SO_REUSEPORT 0 and IP_TTL 64; a new TCP socket reads TCP_NODELAY and TCP_CORK 0, TCP_MAXSEG 536 and SO_SNDBUF 16384.", "source": "program"},
+        {"assertion_id": "refusals", "checks": "UDP_SEGMENT and UDP_GRO, set and get, IP_RECVERR, IP_MULTICAST_TTL, SO_DONTROUTE, TCP_NODELAY on a UDP socket, SO_REUSEPORT on a TCP one, a set of TCP_MAXSEG and a get of SO_RCVBUFFORCE are ENOPROTOOPT; a sendmsg with a UDP_SEGMENT control message is EINVAL, SO_RCVTIMEO of 1000000 microseconds EDOM, and IP_TTL 0 EINVAL.", "source": "program"},
+        {"assertion_id": "readback", "checks": "SO_SNDBUF 1000 reads 4608 and SO_RCVBUF 100000 reads 200000; IP_TOS 0x10 reads back, in one byte when asked for one, and makes SO_PRIORITY 6; IP_TTL 7 reads back and -1 gives back 64; SO_RCVTIMEO, SO_LINGER, SO_REUSEPORT, TCP_NODELAY and TCP_CORK read back as set.", "source": "program"},
+        {"assertion_id": "rcvtimeo", "checks": "A receive on an empty UDP socket with SO_RCVTIMEO of 0.2 s ends with EAGAIN.", "source": "program"},
+        {"assertion_id": "sendmsg-buffers", "checks": "A sendmsg of 64 buffers and one of 1024 each arrive as one datagram of their bytes in order, and one of 1025 is EMSGSIZE.", "source": "program"},
+        {"assertion_id": "reuseport", "checks": "Two UDP sockets with SO_REUSEPORT bind one port and a third without it is EADDRINUSE; each of eight datagrams from eight ports comes to exactly one of the two, and four from one port all come to one.", "source": "program"},
+        {"assertion_id": "rxq-ovfl", "checks": "A UDP socket of the smallest SO_RCVBUF with SO_RXQ_OVFL, sent ten datagrams of 1000 bytes, queues some and drops the rest; the first datagram queued after the queue is read carries SO_RXQ_OVFL of the count dropped.", "source": "program"},
+        {"assertion_id": "pktinfo-lo", "checks": "A socket bound to the wildcard address with IP_PKTINFO, IP_RECVTTL and IP_RECVTOS takes a datagram sent to 127.0.0.1 with TTL 9 and TOS 0x10 with IP_PKTINFO (lo's index, 127.0.0.1, 127.0.0.1), IP_TTL 9 and IP_TOS 0x10 of one byte, in that order and alone.", "source": "program"},
+        {"assertion_id": "pktinfo-card", "checks": "A datagram to eth0's address A gives the wildcard socket IP_PKTINFO (lo's index, A, A), as on Linux, and one to a socket bound to A alone the same.", "source": "program"},
+        {"assertion_id": "reply-source", "checks": "The wildcard socket's answer with IP_PKTINFO's source A comes from A, and its answer without it from 127.0.0.1.", "source": "program"},
+        {"assertion_id": "tun-setup", "checks": "A TUN, sockopt0, comes up with the tailnet address 100.101.102.103, whose peer is 100.64.0.2, and fd7a:115c:a1e0::1/64.", "source": "program"},
+        {"assertion_id": "pktinfo-tun", "checks": "A datagram written to the TUN from 100.64.0.2 with TTL 33 and TOS 0x20 comes to the wildcard socket with IP_PKTINFO (sockopt0's index, 100.101.102.103, 100.101.102.103), IP_TTL 33 and IP_TOS 0x20, and one to a socket bound to the tailnet address alone with the same.", "source": "program"},
+        {"assertion_id": "reply-tun", "checks": "The wildcard socket's answer with IP_PKTINFO's source 100.101.102.103, IP_TTL 5 and IP_TOS 0x28 is read from the TUN with that source, TTL and TOS.", "source": "program"},
+        {"assertion_id": "mark-readback", "checks": "As root, SO_MARK 0x80000 reads back on a UDP, a TCP and an IPv6 UDP socket.", "source": "program"},
+        {"assertion_id": "mark-lookup", "checks": "Under rules of both families that make the mark 0x1234 unreachable, a datagram to the TUN's peer is sent unmarked, is ENETUNREACH with SO_MARK 0x1234 or a control message of it on IPv4 and IPv6, and is sent with a control message of 0x80000; once the rules are deleted the marked socket sends again.", "source": "program"},
+        {"assertion_id": "mark-privilege", "checks": "A child that gave up root by setuid is EPERM for SO_MARK on IPv4 and IPv6, a control message of SO_MARK, SO_PRIORITY 7 and SO_RCVBUFFORCE, and EACCES for SO_DEBUG, but reads the mark and sets SO_PRIORITY 6.", "source": "program"},
+        {"assertion_id": "nodelay", "checks": "Over a loopback TCP connection with TCP_NODELAY, ten writes of a byte raise TCP_INFO's tcpi_data_segs_out by ten.", "source": "program"},
+        {"assertion_id": "cork", "checks": "With TCP_CORK, ten more writes of a byte raise it by at most one, and taking the cork off sends what it held: the peer reads all twenty bytes in order.", "source": "program"},
+        {"assertion_id": "maxseg", "checks": "TCP_MAXSEG of the connection is TCP_INFO's tcpi_snd_mss, and not the 536 of an unconnected socket.", "source": "program"},
+        {"assertion_id": "linger", "checks": "SO_LINGER on with 0 seconds has the close reset the connection: the peer's read is ECONNRESET.", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 120000000, "ceiling_us": 600000000}, "stages": {"boot": {"floor_us": 1000000, "initial_us": 60000000, "ceiling_us": 300000000}}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 402653184, "disk_bytes": 0, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "sockoptmusl", "node": "tests/musl/sockoptmusl", "per_architecture": true},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "etude-guest", "node": "tools/etude/guest/etude-guest", "per_architecture": true},
+        {"name": "test-image", "node": "images/test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "none", "class": "network", "reason": "the probe binds fixed UDP and TCP ports and makes a TUN and rules that route by mark, which a running machine's other programs and its tailnet would share"}
     },
     {
       "case_id": "guest.default.ndwatchmusl",
@@ -5980,6 +6059,45 @@
       ],
       "timing": [],
       "native": {"plan": "none", "class": "network", "reason": "the probe makes TUNs in the machine's own namespace and moves them, beside the interfaces a running machine's connection uses"}
+    },
+    {
+      "case_id": "guest.default.fwdmusl",
+      "behavior": "The stack forwards IPv4 and IPv6 datagrams between interfaces, as a host of containers forwards between their links and its own: the forwarding sysctls of each network namespace, the TTL or hop limit lowered, the route a rule chooses by the input interface, and the ICMP errors of a datagram that cannot go on.",
+      "units": ["default", "musl/fwdmusl"],
+      "domain": "guest",
+      "architectures": ["i686", "x86_64"],
+      "workload": {"arguments": [], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}, "qemu": {"kernel": "kernel", "initrd": "test-image", "disks": [], "cpu": "max", "processors": 1, "memory_bytes": 268435456, "firmware": "direct", "devices": ["virtio-net-pci"], "boot_options": []}},
+      "execution": {"program": "fwdmusl", "stdin": null, "role": "ordinary", "privileges": "root for the TUN interfaces, their routes, the forwarding sysctls and the network namespace", "isolation": [], "children": "none", "cleanup": "the probe's TUNs close with it, its namespace ends when it leaves it, and IPv6 forwarding of the first namespace goes back to 0"},
+      "assertions": [
+        {"assertion_id": "fwd6-off", "checks": "With net.ipv6.conf.all.forwarding 0, a datagram from 2001:db8:a::2 written into f6a to 2001:db8:b::2 does not leave by f6b and counts in Ip6InAddrErrors.", "source": "program"},
+        {"assertion_id": "fwd6-pass", "checks": "With it 1, the datagram leaves by f6b whole with its hop limit one lower, and Ip6OutForwDatagrams rises by one.", "source": "program"},
+        {"assertion_id": "fwd6-hoplimit", "checks": "One of hop limit 1 does not leave, and f6a carries a time exceeded of code 0 from 2001:db8:a::1 that quotes it; Ip6InHdrErrors rises.", "source": "program"},
+        {"assertion_id": "fwd6-unreach", "checks": "One to an unreachable route's prefix hears destination unreachable of code 0 and one to a prohibit route's of code 1; Ip6InNoRoutes rises by two.", "source": "program"},
+        {"assertion_id": "fwd6-toobig", "checks": "With f6b's MTU at 1280, one of 1400 bytes hears Packet Too Big with the MTU 1280 and does not leave; Ip6InTooBigErrors and Icmp6OutPktTooBigs rise by one.", "source": "program"},
+        {"assertion_id": "fwd6-scope", "checks": "One from fe80::2 hears destination unreachable of code 2, beyond scope, and does not leave by f6b.", "source": "program"},
+        {"assertion_id": "fwd4-off", "checks": "In a network namespace of the probe's own, whose ip_forward reads 0, a datagram from 10.81.0.2 written into f4a to 10.82.0.2 does not leave by f4b and counts in InAddrErrors.", "source": "program"},
+        {"assertion_id": "fwd4-sysctl", "checks": "A write of 1 to ip_forward makes conf/all, conf/default, conf/f4a and conf/f4b forwarding 1 and /proc/net/snmp's Forwarding 1.", "source": "program"},
+        {"assertion_id": "fwd4-pass", "checks": "The datagram leaves by f4b with its TTL one lower, its header checksum good and the rest unchanged; ForwDatagrams rises by one.", "source": "program"},
+        {"assertion_id": "fwd4-ttl", "checks": "One of TTL 1 does not leave, and f4a carries a time exceeded of code 0 from 10.81.0.1; InHdrErrors rises.", "source": "program"},
+        {"assertion_id": "fwd4-unreach", "checks": "One to an address with no route hears net unreachable and counts in IpExt's InNoRoutes; one to an unreachable route's prefix hears host unreachable, one to a prohibit route's code 13, and one to a blackhole route's nothing.", "source": "program"},
+        {"assertion_id": "fwd4-frag", "checks": "With f4b's MTU at 576, one of 1000 bytes with DF hears fragmentation needed with the MTU 576 and counts in FragFails, and the same without DF leaves by f4b in fragments of 572 and 448 bytes.", "source": "program"},
+        {"assertion_id": "fwd4-iif", "checks": "A rule of iif f4a to table 60, whose route to 10.87.0.0/16 is by f4b, forwards a datagram to 10.87.0.2 from f4a by f4b.", "source": "program"},
+        {"assertion_id": "fwd4-ns", "checks": "Back in the first namespace, ip_forward still reads 0 and /proc/net/snmp's Forwarding 2.", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 120000000, "ceiling_us": 600000000}, "stages": {"boot": {"floor_us": 1000000, "initial_us": 60000000, "ceiling_us": 300000000}}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 402653184, "disk_bytes": 0, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "fwdmusl", "node": "tests/musl/fwdmusl", "per_architecture": true},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "etude-guest", "node": "tools/etude/guest/etude-guest", "per_architecture": true},
+        {"name": "test-image", "node": "images/test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "none", "class": "network", "reason": "the probe turns IPv6 forwarding on in the machine's own namespace and makes TUNs and routes there, beside the interfaces a running machine's connection uses"}
     },
     {
       "case_id": "guest.default.unixmusl",

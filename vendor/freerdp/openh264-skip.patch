@@ -1,0 +1,61 @@
+diff --git a/libfreerdp/codec/h264_openh264.c b/libfreerdp/codec/h264_openh264.c
+--- a/libfreerdp/codec/h264_openh264.c
++++ b/libfreerdp/codec/h264_openh264.c
+@@ -214,6 +214,7 @@
+ 	sys = &((H264_CONTEXT_OPENH264*)h264->pSystemData)[0];
+ 	WINPR_ASSERT(sys);
+ 
++	h264->compressDropped = FALSE;
+ 	if (!sys->pEncoder)
+ 		return -1;
+ 
+@@ -282,7 +283,9 @@
+ 				sys->EncParamExt.iTargetBitrate = (int)h264->BitRate;
+ 				sys->EncParamExt.sSpatialLayers[0].iSpatialBitrate =
+ 				    sys->EncParamExt.iTargetBitrate;
+-				sys->EncParamExt.bEnableFrameSkip = 1;
++				/* a picture coded with skips on has the encoder skip the next one when it
++				 * took too many bits: the other view of an AVC444 pair, as often as not */
++				sys->EncParamExt.bEnableFrameSkip = !h264->compressDropDisabled;
+ 				break;
+ 
+ 			case H264_RATECONTROL_CQP:
+@@ -364,6 +367,23 @@
+ 					{
+ 						WLog_Print(h264->log, WLOG_ERROR,
+ 						           "Failed to set encoder framerate (status=%d)", status);
++						return status > 0 ? -status : status;
++					}
++				}
++
++				if (sys->EncParamExt.bEnableFrameSkip != !h264->compressDropDisabled)
++				{
++					sys->EncParamExt.bEnableFrameSkip = !h264->compressDropDisabled;
++
++					WINPR_ASSERT((*sys->pEncoder)->SetOption);
++					status = (*sys->pEncoder)
++					             ->SetOption(sys->pEncoder, ENCODER_OPTION_RC_FRAME_SKIP,
++					                         &sys->EncParamExt.bEnableFrameSkip);
++
++					if (status != cmResultSuccess)
++					{
++						WLog_Print(h264->log, WLOG_ERROR,
++						           "Failed to set encoder frame skip (status=%d)", status);
+ 						return status > 0 ? -status : status;
+ 					}
+ 				}
+@@ -415,6 +435,14 @@
+ 
+ 	*ppDstData = info.sLayerInfo[0].pBsBuf;
+ 	*pDstSize = 0;
++
++	if (info.eFrameType == videoFrameTypeSkip)
++	{
++		/* the rate control skipped the picture: there is no stream, and the caller's
++		 * change is not in the encoder's reference */
++		h264->compressDropped = TRUE;
++		return 0;
++	}
+ 
+ 	for (int i = 0; i < info.iLayerNum; i++)
+ 	{

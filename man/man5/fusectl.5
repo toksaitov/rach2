@@ -1,0 +1,25 @@
+.Dd December 16, 2026
+.Dt FUSECTL 5
+.Os
+.Sh NAME
+.Nm fusectl
+.Nd FUSE connection controls
+.Sh DESCRIPTION
+The
+.Cm fusectl
+file system can be mounted at
+.Pa /sys/fs/fuse/connections .
+It has a numbered directory for each mounted FUSE connection.
+The directory and its files belong to the mount owner.
+.Bl -tag -width congestion_threshold
+.It Pa waiting
+The number of requests queued or held by the transport.
+.It Pa abort
+Any nonempty write ends the connection and wakes its waiters.
+.It Pa max_background
+The connection's request admission limit.
+.It Pa congestion_threshold
+The recorded threshold for queued requests.
+.El
+.Sh SEE ALSO
+.Xr fuse 4

@@ -19,6 +19,7 @@
 #include "proc/smp.h"
 #include "lib/kirq.h"
 #include "proc/ns.h"
+#include "proc/cgroup/cgroup.h"
 #include "proc/sched.h"
 #include "proc/elf.h"
 #include "proc/uimage.h"
@@ -54,6 +55,7 @@
 #include "network/socket/netlink.h"
 #include "network/socket/packet.h"
 #include "network/socket/raw.h"
+#include "network/socket/sockfilter.h"
 #include "network/ethernet/ethernet.h"
 #include "network/netif.h"
 #include "network/driver/netdev.h"
@@ -376,29 +378,30 @@ static int32_t not_a_socket(const fd_entry_t *entry)
 /* msg_flags: the control messages did not all fit the caller's buffer. */
 #define MSG_CTRUNC 0x8
 
-#define SOL_IP 0
-
-#define IP_TTL 2
-
-/* IP_RECVTTL: a receive answers with the datagram's TTL, a control message
- * of SOL_IP and type IP_TTL holding an int. */
-#define IP_RECVTTL 12
-
-#define IP_HDRINCL 3
-
-#define IP_OPTIONS 4
-
-/* IP_MTU_DISCOVER: the IP_PMTUDISC_* of the socket's IPv4 datagrams
- * (ip.h). */
+/* The options of SOL_IP a socket of AF_INET, or one of AF_INET6 for its
+ * IPv4 traffic, keeps, by Linux's numbers: IP_TOS and IP_TTL, the type of
+ * service and the TTL of its datagrams and segments; IP_PKTINFO, IP_RECVTTL
+ * and IP_RECVTOS, with which a receive answers with a control message of
+ * SOL_IP and type IP_PKTINFO, IP_TTL or IP_TOS; IP_MTU_DISCOVER, an
+ * IP_PMTUDISC_* value (ip.h); IP_OPTIONS, which reads back empty and takes
+ * only none; and IP_HDRINCL, which is refused. */
+#define SOL_IP          0
+#define IP_TOS          1
+#define IP_TTL          2
+#define IP_HDRINCL      3
+#define IP_OPTIONS      4
+#define IP_PKTINFO      8
 #define IP_MTU_DISCOVER 10
+#define IP_RECVTTL      12
+#define IP_RECVTOS      13
 
-/* SO_RCVBUF: the bytes a datagram socket's receive queue may hold. */
-#define SO_RCVBUF 8
+/* struct in_pktinfo: the interface's index (4 bytes), the local address a
+ * reply goes from (4) and the datagram's destination (4). */
+#define IN_PKTINFO_LEN 12
 
-/* setsockopt levels and the one packet option that is answered. */
-#define SOL_PACKET 263
-
-#define PACKET_AUXDATA 8
+/* The level of UDP's options and control messages, UDP_SEGMENT and UDP_GRO
+ * among them, of which none is carried out. */
+#define SOL_UDP 17
 
 /* The first 8 bytes of a sockaddr: the sin_family, sin_port and sin_addr
  * that are read. */
@@ -748,6 +751,9 @@ static int32_t do_socket(int domain, int type, int protocol)
     if (domain != AF_NETLINK && proc_netns(current_proc) != &init_netns) {
         sock->ns = proc_netns(current_proc);
     }
+    if (domain == AF_INET || domain == AF_INET6) {
+        socket_set_group(sock, cgroup_member(current_proc));
+    }
     if (domain == AF_NETLINK) {
         int opened = netlink_open(sock, protocol);
 
@@ -1042,6 +1048,46 @@ static int32_t do_bind(int fd, uintptr_t sa_ptr, int addrlen)
 }
 
 /**
+ * Send the IPv4 payload of `len` bytes at `msg` from the raw AF_INET socket
+ * `sock` to `dst`, with the socket's TTL, type of service, mark, path MTU
+ * discovery and interface, and before them sendmsg's control messages
+ * `opt`, NULL for none: IP_PKTINFO's interface, which must exist, and its
+ * source, which must be this machine's, IP_TTL, IP_TOS and SO_MARK, as
+ * Linux's raw_sendmsg takes them. Returns 0 or the error of `ip_tx_opts`,
+ * -ENODEV for an interface that does not exist, or -EINVAL for a source
+ * that is not local. The caller holds `net_lock`.
+ */
+static int raw4_tx(const struct socket *sock, uint32_t dst, uint8_t *msg, uint16_t len,
+                   const struct net_txopt *opt)
+{
+    uint32_t src = sock->local_ip.v4, was_mark = ip_mark;
+    uint8_t was_tos = ip_tos;
+    int oif = sock->bound_device, r;
+
+    if (opt && opt->ifindex) {
+        if (!netdev_by_index(opt->ifindex)) {
+            return -ENODEV;
+        }
+        oif = opt->ifindex;
+    }
+    if (opt && opt->src.family == AF_INET && opt->src.v4 != 0) {
+        if (!net_addr_local(opt->src)) {
+            return -EINVAL;
+        }
+        src = opt->src.v4;
+    }
+    ip_mark = opt && opt->marked ? opt->mark : sock->mark;
+    ip_group = sock->group;
+    ip_tos = opt && opt->tclass >= 0 ? (uint8_t)opt->tclass : sock->tos;
+    r = ip_tx_opts(src, dst, (uint8_t)sock->protocol, msg, len,
+                   opt && opt->hlim >= 0 ? (uint8_t)opt->hlim : sock->ip_ttl, sock->pmtudisc, oif);
+    ip_mark = was_mark;
+    ip_group = NULL;
+    ip_tos = was_tos;
+    return r;
+}
+
+/**
  * Send the ICMPv6 message of `len` bytes at `buf_ptr` from the raw socket
  * `sock` to the sockaddr_in6 at `sa_ptr`, in the scope of its scope id, or
  * with no address from a connected ICMP datagram socket to its peer.
@@ -1128,7 +1174,12 @@ static int32_t raw6_sendto(struct socket *sock, uintptr_t buf_ptr, int len, uint
     if (copy_from_user(buf, (const void __user *)buf_ptr, (uint32_t)len) != 0) {
         r = -EFAULT;
     } else if ((r = raw_echo_send(sock, buf, len, ICMP6_ECHO_REQUEST)) >= 0) {
+        uint32_t was_mark;
+
         netflags = net_lock();
+        was_mark = ip_mark;
+        ip_mark = opt && opt->marked ? opt->mark : sock->mark;
+        ip_group = sock->group;
         if (whole) {
             r = ip6_tx_whole(buf, (uint32_t)len, dst, scope);
         } else {
@@ -1138,6 +1189,8 @@ static int32_t raw6_sendto(struct socket *sock, uintptr_t buf_ptr, int len, uint
             r = icmp6_send_opts(src, dst, scope, buf, (uint16_t)len, hlim,
                                 IP6_TXF_TCLASS(tclass) | (sock->mloop6 ? IP6_TXF_LOOP : 0));
         }
+        ip_mark = was_mark;
+        ip_group = NULL;
         net_unlock(netflags);
     }
     if (buf != raw_send_buf) {
@@ -1445,9 +1498,7 @@ static int32_t do_sendto_opt(int fd, uintptr_t buf_ptr, int len, int flags, uint
             if (echo) {
                 write16be(msg + 2, ip_checksum(msg, (uint16_t)len));
             }
-            r = ip_tx_opts(entry->sock->local_ip.v4, raw_dst, (uint8_t)entry->sock->protocol, msg,
-                           (uint16_t)len, entry->sock->ip_ttl, entry->sock->pmtudisc,
-                           entry->sock->bound_device);
+            r = raw4_tx(entry->sock, raw_dst, msg, (uint16_t)len, opt);
             raw_count_sent(entry->sock, r, msg, len);
             net_unlock(netflags);
         }
@@ -1706,16 +1757,21 @@ static int connect_done(void *arg)
 }
 
 /**
- * Wait out the handshake of a blocking connect on the stream socket `sock`.
- * Returns 0 once it is established, -EINTR on a signal, the error a
+ * Wait out the handshake of a blocking connect on the stream socket `sock`,
+ * for at most its SO_SNDTIMEO, as Linux's __inet_stream_connect waits.
+ * Returns 0 once it is established, -EINPROGRESS when the time limit ends
+ * the wait first, -EINTR on a signal, the error a
  * sharer's shutdown in SYN_SENT recorded, ECONNRESET, as Linux's
  * __inet_stream_connect returns sock_error, or -ECONNABORTED when none
  * was, and -ECONNREFUSED for a handshake that failed or timed out.
  */
 static int32_t connect_wait(struct socket *sock)
 {
-    int rc = wq_wait_event(&sock->waiters, connect_done, sock);
+    int rc = socket_wait(sock, connect_done, sock, socket_deadline(sock, 1));
 
+    if (rc == -EAGAIN) {
+        return -EINPROGRESS;
+    }
     if (rc < 0) {
         return rc;
     }
@@ -1999,6 +2055,7 @@ static int32_t do_accept(int fd, uintptr_t sa_ptr, uintptr_t salen_ptr, uint32_t
     struct socket *listen_sock;
     struct socket *conn_sock;
     int new_fd;
+    uint64_t deadline;
 
     if (flags & ~(uint32_t)(SOCK_CLOEXEC | SOCK_NONBLOCK)) {
         return -EINVAL;
@@ -2015,6 +2072,7 @@ static int32_t do_accept(int fd, uintptr_t sa_ptr, uintptr_t salen_ptr, uint32_t
         return -EINVAL;
     }
 
+    deadline = socket_deadline(listen_sock, 0);
     for (;;) {
         uint32_t held;
         int rc;
@@ -2026,7 +2084,7 @@ static int32_t do_accept(int fd, uintptr_t sa_ptr, uintptr_t salen_ptr, uint32_t
             listen_sock->accept_head == listen_sock->accept_tail) {
             return -EAGAIN;
         }
-        rc = wq_wait_event(&listen_sock->waiters, accept_ready, listen_sock);
+        rc = socket_wait(listen_sock, accept_ready, listen_sock, deadline);
         if (rc < 0) {
             return rc;
         }
@@ -2352,72 +2410,138 @@ static int32_t do_shutdown(int fd, int how)
     return rc;
 }
 
-/* Socket-option levels/names recognized by get/setsockopt. */
-#define SOL_SOCKET 1
-
-#define SO_REUSEADDR 2
-
-#define SO_TYPE 3
-
-#define SO_ERROR 4
-
-#define SO_BROADCAST 6
-
-#define SO_BINDTODEVICE 25
+/* The options of SOL_SOCKET, by Linux's numbers (asm-generic/socket.h);
+ * SO_RCVTIMEO, SO_SNDTIMEO and the timestamps are in syscall_internal.h.
+ * SO_GET_FILTER, which getsockopt reads, has SO_ATTACH_FILTER's number. */
+#define SOL_SOCKET        1
+#define SO_DEBUG          1
+#define SO_REUSEADDR      2
+#define SO_TYPE           3
+#define SO_ERROR          4
+#define SO_BROADCAST      6
+#define SO_SNDBUF         7
+#define SO_RCVBUF         8
+#define SO_KEEPALIVE      9
+#define SO_OOBINLINE      10
+#define SO_PRIORITY       12
+#define SO_LINGER         13
+#define SO_BSDCOMPAT      14
+#define SO_REUSEPORT      15
+#define SO_PASSCRED       16
+#define SO_PEERCRED       17
+#define SO_RCVLOWAT       18
+#define SO_SNDLOWAT       19
+#define SO_BINDTODEVICE   25
+#define SO_ATTACH_FILTER  26
+#define SO_DETACH_FILTER  27
+#define SO_GET_FILTER     SO_ATTACH_FILTER
+#define SO_ACCEPTCONN     30
+#define SO_SNDBUFFORCE    32
+#define SO_RCVBUFFORCE    33
+#define SO_MARK           36
+#define SO_PROTOCOL       38
+#define SO_DOMAIN         39
+#define SO_RXQ_OVFL       40
+#define SO_LOCK_FILTER    44
+#define SO_BPF_EXTENSIONS 48
+#define SO_COOKIE         57
+#define SO_PEERGROUPS     59
+#define SO_BINDTOIFINDEX  62
 
 #define IFNAMSIZ 16
 
-#define SO_KEEPALIVE 9
-
-#define SO_PASSCRED     16
+#define SCM_RIGHTS      1
 #define SCM_CREDENTIALS 2
+
+/* Linux's SKF_AD_MAX, which SO_BPF_EXTENSIONS reads: the ancillary loads of
+ * a socket filter are those of Linux (sockfilter.h). */
+#define SOCK_FILTER_EXTENSIONS 64
+
+/* What SO_PEERCRED gives on a socket of the network: no process, and the
+ * overflow user and group, as Linux's cred_to_ucred gives for no
+ * credentials. */
+#define PEERCRED_NOBODY 65534
 
 #define SOCK_RX_TSALL (SOCK_RX_TSTAMP | SOCK_RX_TSTAMPNS | SOCK_RX_TSNEW)
 
-#define IPPROTO_TCP 6
-
-#define TCP_NODELAY 1
-
-#define TCP_KEEPIDLE 4
-
-#define TCP_KEEPINTVL 5
-
-#define TCP_KEEPCNT 6
-
-#define TCP_QUICKACK 12
-
+/* The options of IPPROTO_TCP a stream keeps, by Linux's numbers. */
+#define IPPROTO_TCP      6
+#define TCP_NODELAY      1
+#define TCP_MAXSEG       2
+#define TCP_CORK         3
+#define TCP_KEEPIDLE     4
+#define TCP_KEEPINTVL    5
+#define TCP_KEEPCNT      6
+#define TCP_INFO         11
+#define TCP_QUICKACK     12
 #define TCP_USER_TIMEOUT 18
 
-/** Whether `optname` is one of the TCP options a stream socket keeps:
- * TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_KEEPCNT, TCP_QUICKACK and
- * TCP_USER_TIMEOUT. */
-static int tcp_option_kept(int optname)
+/* Linux's TCP_MSS_DEFAULT, what TCP_MAXSEG reads before a connection has
+ * agreed its own. */
+#define TCP_MSS_UNAGREED 536
+
+/** The SOCK_F_* bit (socket.h) that the flag `optname` of `level` keeps,
+ * or 0 for an option that is not one of them. */
+static uint16_t sock_flag_bit(int level, int optname)
 {
-    return optname == TCP_KEEPIDLE || optname == TCP_KEEPINTVL || optname == TCP_KEEPCNT ||
-           optname == TCP_QUICKACK || optname == TCP_USER_TIMEOUT;
+    if (level == IPPROTO_TCP) {
+        return optname == TCP_NODELAY ? SOCK_F_NODELAY : optname == TCP_CORK ? SOCK_F_CORK : 0;
+    }
+    switch (optname) {
+    case SO_DEBUG:
+        return SOCK_F_DEBUG;
+    case SO_OOBINLINE:
+        return SOCK_F_OOBINLINE;
+    case SO_PASSCRED:
+        return SOCK_F_PASSCRED;
+    case SO_RXQ_OVFL:
+        return SOCK_F_RXQ_OVFL;
+    case SO_REUSEPORT:
+        return SOCK_F_REUSEPORT;
+    default:
+        return 0;
+    }
 }
 
 /**
- * Keep the TCP option `optname` (`tcp_option_kept`) of the integer `val`
- * on the stream socket `sock`, with Linux's bounds: TCP_KEEPIDLE and
- * TCP_KEEPINTVL 1 to 32767 seconds, TCP_KEEPCNT 1 to 127, and
- * TCP_USER_TIMEOUT any count of milliseconds not negative, 0 for none.
- * TCP_QUICKACK takes any value and acts on the connection at once
- * (`tcp_quickack_set`). Returns 0, or -EINVAL for a value shorter than an
- * int or out of range. The connection reads the others at each tick
- * (tcp.h).
+ * setsockopt at IPPROTO_TCP on the stream socket `sock`, with `val` its int,
+ * by Linux's bounds: TCP_NODELAY, which on sends everything queued
+ * (`tcp_push`); TCP_CORK, whose end sends what it held, past Nagle's
+ * algorithm when TCP_NODELAY is on; TCP_KEEPIDLE and TCP_KEEPINTVL 1 to
+ * 32767 seconds, TCP_KEEPCNT 1 to 127, and TCP_USER_TIMEOUT any count of
+ * milliseconds not negative, 0 for none, which the connection reads at each
+ * tick (tcp.h); and TCP_QUICKACK, any value, which acts at once
+ * (`tcp_quickack_set`). Returns 0, -EINVAL for a value shorter than an int
+ * or out of range, or -ENOPROTOOPT for another option, TCP_MAXSEG among
+ * them, which is read and not set here.
  */
 static int32_t tcp_option_set(struct socket *sock, int optname, int optlen, int val)
 {
     int most = TCP_KEEPINTVL_MAX;
+    uint16_t bit = sock_flag_bit(IPPROTO_TCP, optname);
+    uint32_t flags;
 
+    if (optname != TCP_NODELAY && optname != TCP_CORK && optname != TCP_KEEPIDLE &&
+        optname != TCP_KEEPINTVL && optname != TCP_KEEPCNT && optname != TCP_QUICKACK &&
+        optname != TCP_USER_TIMEOUT) {
+        return -ENOPROTOOPT;
+    }
+    if (optlen < (int)sizeof(int)) {
+        return -EINVAL;
+    }
+    if (bit) {
+        flags = net_lock();
+        sock->sockflags = (uint16_t)(val ? sock->sockflags | bit : sock->sockflags & ~bit);
+        net_unlock(flags);
+        if (optname == TCP_NODELAY ? val != 0 : val == 0) {
+            tcp_push(sock, (sock->sockflags & SOCK_F_NODELAY) != 0);
+        }
+        return 0;
+    }
     if (optname == TCP_KEEPCNT) {
         most = TCP_KEEPCNT_MAX;
     } else if (optname == TCP_KEEPIDLE) {
         most = TCP_KEEPIDLE_MAX;
-    }
-    if (optlen < (int)sizeof(int)) {
-        return -EINVAL;
     }
     if (optname == TCP_QUICKACK) {
         tcp_quickack_set(sock, val);
@@ -2443,25 +2567,47 @@ static int32_t tcp_option_set(struct socket *sock, int optname, int optlen, int 
     return 0;
 }
 
-/** The TCP option `optname` (`tcp_option_kept`) of the stream socket
- * `sock` as getsockopt reads it: a keepalive value as the socket set it,
- * else the /proc/sys default it takes, TCP_QUICKACK as the connection's
- * mode gives it (`tcp_quickack_get`), and TCP_USER_TIMEOUT as set. */
-static int tcp_option_get(const struct socket *sock, int optname)
+/**
+ * The int option `optname` of IPPROTO_TCP of the stream socket `sock` as
+ * getsockopt reads it, into `*val`: TCP_NODELAY and TCP_CORK as set; a
+ * keepalive value as the socket set it, else the /proc/sys default it
+ * takes; TCP_QUICKACK as the connection's mode gives it
+ * (`tcp_quickack_get`); TCP_USER_TIMEOUT as set; and TCP_MAXSEG the
+ * connection's MSS, or Linux's 536 before it has one. Returns 0, or
+ * -ENOPROTOOPT for an option that is not one of these.
+ */
+static int32_t tcp_option_get(const struct socket *sock, int optname, int *val)
 {
-    if (optname == TCP_KEEPIDLE) {
-        return sock->keepidle ? sock->keepidle : tcp_keepalive_time;
+    uint32_t flags;
+
+    switch (optname) {
+    case TCP_NODELAY:
+    case TCP_CORK:
+        *val = (sock->sockflags & sock_flag_bit(IPPROTO_TCP, optname)) != 0;
+        return 0;
+    case TCP_KEEPIDLE:
+        *val = sock->keepidle ? sock->keepidle : tcp_keepalive_time;
+        return 0;
+    case TCP_KEEPINTVL:
+        *val = sock->keepintvl ? sock->keepintvl : tcp_keepalive_intvl;
+        return 0;
+    case TCP_KEEPCNT:
+        *val = sock->keepcnt ? sock->keepcnt : tcp_keepalive_probes;
+        return 0;
+    case TCP_QUICKACK:
+        *val = tcp_quickack_get(sock);
+        return 0;
+    case TCP_USER_TIMEOUT:
+        *val = (int)sock->user_timeout;
+        return 0;
+    case TCP_MAXSEG:
+        flags = net_lock();
+        *val = sock->tcb && sock->tcb->snd_mss ? sock->tcb->snd_mss : TCP_MSS_UNAGREED;
+        net_unlock(flags);
+        return 0;
+    default:
+        return -ENOPROTOOPT;
     }
-    if (optname == TCP_KEEPINTVL) {
-        return sock->keepintvl ? sock->keepintvl : tcp_keepalive_intvl;
-    }
-    if (optname == TCP_KEEPCNT) {
-        return sock->keepcnt ? sock->keepcnt : tcp_keepalive_probes;
-    }
-    if (optname == TCP_QUICKACK) {
-        return tcp_quickack_get(sock);
-    }
-    return (int)sock->user_timeout;
 }
 
 /**
@@ -2777,69 +2923,150 @@ uint32_t sock_tstamp_put(uint8_t bits, int64_t sec, int32_t nsec, int *type, uin
     return sock_timeo_put(wide ? SO_RCVTIMEO_NEW : SO_RCVTIMEO_OLD, tv, out);
 }
 
-/** Whether `optname` is one of the SOL_SOCKET flags `socket_flag_set` and
- * `socket_flag_get` keep. */
-static int socket_flag(int optname)
+/** Whether `name` is a SOL_SOCKET time limit, SO_RCVTIMEO or SO_SNDTIMEO,
+ * old or new. */
+static int sock_timeo_opt(int name)
 {
-    return optname == SO_BROADCAST || optname == SO_REUSEADDR || optname == SO_KEEPALIVE ||
-           optname == SO_PASSCRED || sock_tstamp_opt(optname);
+    return name == SO_RCVTIMEO_OLD || name == SO_SNDTIMEO_OLD || name == SO_RCVTIMEO_NEW ||
+           name == SO_SNDTIMEO_NEW;
 }
 
-/** setsockopt's SOL_SOCKET flags, SO_BROADCAST, SO_REUSEADDR, SO_KEEPALIVE,
- * SO_PASSCRED and the timestamp options, set from `val`; SO_PASSCRED counts
- * on a netlink socket alone, whose receives carry credentials here, and a
- * timestamp on a UDP, raw or packet socket (`put_rx_control`). Another
- * option is passed over. 0, or -EINVAL for a value shorter than an int. */
-static int32_t socket_flag_set(struct socket *sock, int optname, int val, int optlen)
+/** A time limit of SO_RCVTIMEO or SO_SNDTIMEO, seconds and microseconds,
+ * in ticks into `*ticks`, as Linux's sock_set_timeout keeps it: 0 for none,
+ * and SOCK_TIMEO_NOW for negative seconds, which wait not at all. Returns
+ * 0, or -EDOM for microseconds out of range. */
+static int32_t timeo_ticks(const int64_t tv[2], uint64_t *ticks)
 {
-    if (!socket_flag(optname)) {
-        return 0;
+    if (tv[1] < 0 || tv[1] >= 1000000) {
+        return -EDOM;
     }
-    if (optlen < (int)sizeof(int)) {
-        return -EINVAL;
-    }
-    if (sock_tstamp_opt(optname)) {
-        sock->rxopt = sock_tstamp_set(sock->rxopt, optname, val);
-    } else if (optname == SO_PASSCRED) {
-        if (sock->family == AF_NETLINK) {
-            sock->rxopt =
-                (uint8_t)(val ? sock->rxopt | SOCK_RX_CREDS : sock->rxopt & ~SOCK_RX_CREDS);
-        }
-    } else if (optname == SO_BROADCAST) {
-        sock->broadcast = val ? 1 : 0;
-    } else if (optname == SO_REUSEADDR) {
-        sock->reuseaddr = val ? 1 : 0;
-    } else {
-        sock->keepalive = val ? 1 : 0;
-    }
+    *ticks = tv[0] < 0 ? SOCK_TIMEO_NOW : tick_span(tv[0], (uint32_t)tv[1] * 1000u);
     return 0;
 }
 
-/** getsockopt's value of the SOL_SOCKET flag `optname`. */
-static int socket_flag_get(const struct socket *sock, int optname)
+/** The seconds and microseconds of the time limit `ticks` into `tv`, 0 for
+ * none and for no wait, as Linux's sock_get_timeout gives them. */
+static void timeo_timeval(uint64_t ticks, int64_t tv[2])
 {
-    if (sock_tstamp_opt(optname)) {
-        return sock_tstamp_get(sock->rxopt, optname);
+    uint32_t rem = 0;
+
+    tv[0] = 0;
+    tv[1] = 0;
+    if (ticks != SOCK_TIMEO_NOW && ticks != 0) {
+        tv[0] = (int64_t)tick_div(ticks, TICK_HZ, &rem);
+        tv[1] = (int64_t)rem * TICK_US;
     }
-    return optname == SO_BROADCAST   ? sock->broadcast
-           : optname == SO_REUSEADDR ? sock->reuseaddr
-           : optname == SO_KEEPALIVE ? sock->keepalive
-                                     : (sock->rxopt & SOCK_RX_CREDS) != 0;
+}
+
+/** SO_SNDBUF or SO_RCVBUF as Linux's __sock_set_sndbuf and
+ * __sock_set_rcvbuf keep it: `val`, at most `most` unless `force`, which
+ * takes a negative value as 0 instead, then doubled and at least `least`. */
+static int sock_buf_size(int val, int force, int most, int least)
+{
+    if (force) {
+        val = val < 0 ? 0 : val;
+    } else if ((uint32_t)val > (uint32_t)most) {
+        val = most;
+    }
+    if (val > 0x3FFFFFFF) {
+        val = 0x3FFFFFFF;
+    }
+    return val * 2 < least ? least : val * 2;
+}
+
+/** Whether the caller holds CAP_NET_RAW or CAP_NET_ADMIN in the user
+ * namespace that owns the network namespace of `sock`, as Linux's
+ * sockopt_ns_capable asks before SO_MARK and a SO_PRIORITY above 6. A
+ * netlink socket keeps no namespace here and takes the caller's. */
+static int sock_net_capable(const struct socket *sock)
+{
+    const struct netns *ns;
+    const struct userns *owner;
+
+    if (!current_proc) {
+        return 0;
+    }
+    ns = sock->family == AF_NETLINK ? proc_netns(current_proc) : sock->ns;
+    owner = ns ? ns->c.owner : NULL;
+    return ns_capable(current_proc, owner, CAP_NET_RAW) ||
+           ns_capable(current_proc, owner, CAP_NET_ADMIN);
+}
+
+/** Whether the caller holds CAP_NET_ADMIN in the first user namespace, as
+ * Linux's sockopt_capable asks before SO_DEBUG and the forced buffers. */
+static int sock_net_admin(void)
+{
+    return current_proc && proc_capable(current_proc, CAP_NET_ADMIN);
+}
+
+/** Linux's rt_tos2priority: the SO_PRIORITY an IP_TOS of `tos` gives, by
+ * its four bits of type of service: best effort 0, bulk 2, interactive
+ * bulk 4 and interactive 6. */
+static uint32_t tos_priority(uint8_t tos)
+{
+    static const uint8_t prio[16] = {0, 0, 0, 0, 2, 2, 2, 2, 6, 6, 6, 6, 4, 4, 4, 4};
+
+    return prio[(tos & 0x1Eu) >> 1];
+}
+
+/** The SO_PROTOCOL of `sock`: a stream's IPPROTO_TCP, a datagram socket's
+ * IPPROTO_UDP, and a raw, ping, packet or netlink socket's own, a packet
+ * socket's in network order, as Linux keeps it. */
+static int sock_protocol(struct socket *sock)
+{
+    if (sock->family == AF_PACKET) {
+        return (int)(((uint32_t)sock->protocol >> 8) | (((uint32_t)sock->protocol & 0xFFu) << 8));
+    }
+    if (sock->family == AF_NETLINK) {
+        return netlink_protocol(sock);
+    }
+    if (sock->type == SOCK_RAW) {
+        return sock->protocol;
+    }
+    return sock->type == SOCK_STREAM ? IP_PROTO_TCP : IP_PROTO_UDP;
+}
+
+/**
+ * Bind `sock` to the interface of index `index`, 0 for none, for
+ * SO_BINDTODEVICE and SO_BINDTOIFINDEX, as Linux's
+ * sock_bindtoindex_locked binds it, without asking that the index exist.
+ * Returns 0, -EINVAL for a negative index, or -EPERM for an unprivileged
+ * change of a binding the socket has, as Linux's CAP_NET_RAW check
+ * refuses it.
+ */
+static int32_t bind_index_set(struct socket *sock, int index)
+{
+    uint32_t flags;
+
+    if (sock->bound_device && index != sock->bound_device &&
+        (!current_proc || !proc_capable(current_proc, CAP_NET_RAW))) {
+        return -EPERM;
+    }
+    if (index < 0) {
+        return -EINVAL;
+    }
+    flags = net_lock();
+    if (sock->type == SOCK_STREAM) {
+        tcp_bind_device(sock, index);
+    } else {
+        sock->bound_device = index;
+    }
+    net_unlock(flags);
+    return 0;
 }
 
 /**
  * setsockopt's SO_BINDTODEVICE on `sock`: the interface whose name is at
  * `optval_ptr`, of which at most IFNAMSIZ of `optlen` bytes are read, or
- * none for an empty name. Returns 0, -EINVAL for no bytes, -EFAULT,
- * -ENODEV for an unknown interface, or -EPERM for an unprivileged change of
- * a binding the socket has, as Linux's CAP_NET_RAW check in
- * sock_bindtoindex_locked refuses it.
+ * none for an empty name, bound as `bind_index_set` binds an index.
+ * BusyBox passes a whole `struct ifreq`, whose name comes first. Returns
+ * 0, -EINVAL for no bytes, -EFAULT, -ENODEV for an unknown interface, or
+ * the errors of `bind_index_set`.
  */
 static int32_t bind_device_set(struct socket *sock, uintptr_t optval_ptr, int optlen)
 {
     char name[IFNAMSIZ];
     struct netdev *nd;
-    uint32_t flags;
     uint32_t take = (optlen < 0) ? 0u : (uint32_t)optlen;
 
     if (take == 0) {
@@ -2860,198 +3087,688 @@ static int32_t bind_device_set(struct socket *sock, uintptr_t optval_ptr, int op
             return -ENODEV;
         }
     }
-    if (sock->bound_device && (nd ? nd->index : 0) != sock->bound_device &&
-        (!current_proc || !proc_capable(current_proc, CAP_NET_RAW))) {
+    return bind_index_set(sock, nd ? nd->index : 0);
+}
+
+/**
+ * getsockopt's SO_BINDTODEVICE: the name of the interface `sock` is bound
+ * to, with its NUL, and that length at `optlen_ptr`, as Linux's
+ * sock_getbindtodevice gives it: a length of 0 and nothing written for a
+ * socket bound to none. `len` is the caller's length. Returns 0, -EINVAL for
+ * a length shorter than IFNAMSIZ on a bound socket, -ENODEV when its
+ * interface has gone, or -EFAULT.
+ */
+static int32_t bound_device_get(const struct socket *sock, uintptr_t optval_ptr,
+                                uintptr_t optlen_ptr, int32_t len)
+{
+    char name[IFNAMSIZ];
+    struct netdev *nd;
+    int32_t give = 0;
+
+    if (sock->bound_device) {
+        if (len < IFNAMSIZ) {
+            return -EINVAL;
+        }
+        nd = netdev_by_index(sock->bound_device);
+        if (!nd) {
+            return -ENODEV;
+        }
+        k_memset(name, 0, sizeof(name));
+        k_strncpy(name, nd->name, sizeof(name) - 1);
+        give = (int32_t)k_strlen(name) + 1;
+        if (!optval_ptr || copy_to_user((void __user *)optval_ptr, name, (uint32_t)give) != 0) {
+            return -EFAULT;
+        }
+    }
+    return copy_to_user((void __user *)optlen_ptr, &give, sizeof(give)) != 0 ? -EFAULT : 0;
+}
+
+/** The size of the caller's struct sock_fprog, a 16-bit count and a
+ * pointer: 8 bytes in an i386 call, Linux's compat_sock_fprog, else two of
+ * the kernel's words. */
+static uint32_t fprog_size(void)
+{
+#if defined(IA32_SYSCALL_TABLE_SIZE)
+    if (in_compat_syscall()) {
+        return 8u;
+    }
+#endif
+    return (uint32_t)(2 * sizeof(uintptr_t));
+}
+
+/**
+ * SO_ATTACH_FILTER on `sock`: read the caller's struct sock_fprog of
+ * `optlen` bytes at `optval_ptr` and the program it points to, check it
+ * (`sock_filter_make`) and put it in place of the socket's, as Linux's
+ * sk_attach_filter does. Returns 0, -EINVAL for a structure of another
+ * size, no program, more than SOCK_FILTER_MAX instructions or one the
+ * check refuses, -EPERM once SO_LOCK_FILTER is set, -ENOMEM or -EFAULT.
+ */
+static int32_t filter_attach(struct socket *sock, uintptr_t optval_ptr, int optlen)
+{
+    uint8_t fp[16];
+    uint32_t size = fprog_size(), count, flags;
+    uintptr_t prog_ptr;
+    struct sock_filter_insn *insns;
+    struct sock_fprog_k *prog, *old;
+    int32_t r;
+
+    if ((uint32_t)optlen != size) {
+        return -EINVAL;
+    }
+    if (!optval_ptr || copy_from_user(fp, (const void __user *)optval_ptr, size) != 0) {
+        return -EFAULT;
+    }
+    count = (uint32_t)fp[0] | (uint32_t)fp[1] << 8;
+    if (size == 8u) {
+        prog_ptr = (uintptr_t)SC_LE32(fp + 4);
+    } else {
+        k_memcpy(&prog_ptr, fp + sizeof(uintptr_t), sizeof(prog_ptr));
+    }
+    if (sock->filter_locked) {
         return -EPERM;
     }
-    flags = net_lock();
-    if (sock->type == SOCK_STREAM) {
-        tcp_bind_device(sock, nd ? nd->index : 0);
-    } else {
-        sock->bound_device = nd ? nd->index : 0; /* an empty name unbinds */
+    if (!prog_ptr || count == 0 || count > SOCK_FILTER_MAX) {
+        return -EINVAL;
     }
+    insns = kmalloc(count * sizeof(*insns));
+    if (!insns) {
+        return -ENOMEM;
+    }
+    if (copy_from_user(insns, (const void __user *)prog_ptr, count * sizeof(*insns)) != 0) {
+        kfree(insns);
+        return -EFAULT;
+    }
+    r = sock_filter_make(insns, count, &prog);
+    kfree(insns);
+    if (r != 0) {
+        return r;
+    }
+    flags = net_lock();
+    old = sock->filter;
+    sock->filter = prog;
     net_unlock(flags);
+    sock_filter_free(old);
     return 0;
 }
 
 /**
- * setsockopt: keep SO_BROADCAST, SO_REUSEADDR and SO_KEEPALIVE, the hop limit
- * IP_TTL (1 to 255), SO_BINDTODEVICE, an interface by name or none for an empty
- * name, SO_RCVBUF, which Linux doubles and bounds by SOCK_RCVBUF_MAX and
- * SOCK_RCVBUF_MIN, IP_MTU_DISCOVER, an IP_PMTUDISC_* value, IP_RECVTTL, which
- * has a receive report the TTL (`put_rx_control`), and on a stream socket the
- * keepalive's TCP_KEEPIDLE, TCP_KEEPINTVL and TCP_KEEPCNT, TCP_QUICKACK and
- * TCP_USER_TIMEOUT (`tcp_option_set`), and accept every other option with no
- * effect, so that the setup of a forking server that sets TCP_NODELAY
- * succeeds; failing them would
- * stop programs that set options a small stack has no use for. Returns 0, or
- * -EINVAL for a flag or hop limit shorter than an int, a hop limit,
- * IP_MTU_DISCOVER or TCP option out of range or a SO_BINDTODEVICE value of no
- * bytes, -ENODEV for an unknown interface, -EFAULT, or -ENOPROTOOPT for the two
- * options below.
+ * SO_DETACH_FILTER, or SO_LOCK_FILTER of the int `val`, on `sock`: the
+ * detach drops the program, and the lock, once on, keeps it as it is until
+ * the socket closes, as Linux's sk_detach_filter and SOCK_FILTER_LOCKED
+ * do. Returns 0, -ENOENT for a detach with no program, or -EPERM for a
+ * detach or an unlock of a locked socket.
+ */
+static int32_t filter_change(struct socket *sock, int optname, int val)
+{
+    struct sock_fprog_k *old;
+    uint32_t flags;
+
+    if (optname == SO_LOCK_FILTER) {
+        if (sock->filter_locked && !val) {
+            return -EPERM;
+        }
+        sock->filter_locked = (uint8_t)(val != 0);
+        return 0;
+    }
+    if (sock->filter_locked) {
+        return -EPERM;
+    }
+    flags = net_lock();
+    old = sock->filter;
+    sock->filter = NULL;
+    net_unlock(flags);
+    if (!old) {
+        return -ENOENT;
+    }
+    sock_filter_free(old);
+    return 0;
+}
+
+/**
+ * getsockopt's SO_GET_FILTER on `sock`, whose length, `len` at
+ * `optlen_ptr`, counts instructions, as Linux's sk_get_filter counts them:
+ * with no program the length is set to 0; with a length of 0, to the
+ * program's count; with one shorter than the program, -EINVAL; else the
+ * program is copied to `optval_ptr` and the length set to its count.
+ * Returns 0, -EINVAL, -ENOMEM or -EFAULT.
+ */
+static int32_t filter_get(const struct socket *sock, uintptr_t optval_ptr, uintptr_t optlen_ptr,
+                          int32_t len)
+{
+    struct sock_filter_insn *copy = NULL;
+    uint32_t flags, bytes = 0;
+    int32_t n, r = 0;
+
+    flags = net_lock();
+    n = sock->filter ? (int32_t)sock->filter->len : 0;
+    if (n > 0 && len >= n) {
+        bytes = (uint32_t)n * sizeof(*copy);
+        copy = kmalloc(bytes);
+        if (copy) {
+            k_memcpy(copy, sock->filter->insns, bytes);
+        }
+    }
+    net_unlock(flags);
+    if (n > 0 && len != 0) {
+        if (len < n) {
+            r = -EINVAL;
+        } else if (!copy) {
+            r = -ENOMEM;
+        } else if (!optval_ptr || copy_to_user((void __user *)optval_ptr, copy, bytes) != 0) {
+            r = -EFAULT;
+        }
+    }
+    kfree(copy);
+    if (r == 0 && copy_to_user((void __user *)optlen_ptr, &n, sizeof(n)) != 0) {
+        r = -EFAULT;
+    }
+    return r;
+}
+
+/** SO_RCVTIMEO or SO_SNDTIMEO, old or new, of `sock`: the caller's
+ * structure of `optlen` bytes at `optval_ptr` (`sock_timeo_get`) as ticks
+ * (`timeo_ticks`). Returns 0, -EINVAL for a short structure, -EDOM for
+ * microseconds out of range, or -EFAULT. */
+static int32_t sock_timeo_set(struct socket *sock, int optname, uintptr_t optval_ptr, int optlen)
+{
+    int64_t tv[2];
+    uint64_t ticks = 0;
+    int32_t r = sock_timeo_get(optname, optval_ptr, (uint32_t)optlen, tv);
+
+    if (r == 0) {
+        r = timeo_ticks(tv, &ticks);
+    }
+    if (r != 0) {
+        return r;
+    }
+    if (optname == SO_RCVTIMEO_OLD || optname == SO_RCVTIMEO_NEW) {
+        sock->rcvtimeo = ticks;
+    } else {
+        sock->sndtimeo = ticks;
+    }
+    return 0;
+}
+
+/**
+ * The SOL_SOCKET options of `sol_socket_set` that keep a value on `sock`,
+ * `val` the int at `optval_ptr`: the buffers, SO_SNDBUF and SO_RCVBUF,
+ * doubled and bounded (`sock_buf_size`), and their forced forms past the
+ * bound, which need CAP_NET_ADMIN; SO_PRIORITY, which needs CAP_NET_RAW or
+ * CAP_NET_ADMIN above 6, and SO_MARK, which needs either for any value
+ * (`sock_net_capable`); and SO_LINGER, a struct linger of two ints of the
+ * `optlen` bytes. Returns 0, -EPERM without the privilege, -EINVAL for a
+ * short struct linger, -EFAULT, or -ENOPROTOOPT for another option.
+ */
+static int32_t sock_value_set(struct socket *sock, int optname, uintptr_t optval_ptr, int optlen,
+                              int val)
+{
+    uint32_t flags;
+
+    switch (optname) {
+    case SO_SNDBUFFORCE:
+    case SO_RCVBUFFORCE:
+        if (!sock_net_admin()) {
+            return -EPERM;
+        }
+        /* fall through */
+    case SO_SNDBUF:
+    case SO_RCVBUF:
+        flags = net_lock();
+        if (optname == SO_SNDBUF || optname == SO_SNDBUFFORCE) {
+            sock->sndbuf =
+                sock_buf_size(val, optname == SO_SNDBUFFORCE, SOCK_SNDBUF_MAX, SOCK_SNDBUF_MIN);
+            sock->sockflags |= SOCK_F_SNDBUF;
+        } else {
+            sock->rcvbuf =
+                sock_buf_size(val, optname == SO_RCVBUFFORCE, SOCK_RCVBUF_MAX, SOCK_RCVBUF_MIN);
+            sock->sockflags |= SOCK_F_RCVBUF;
+        }
+        net_unlock(flags);
+        wq_wake_all(&sock->waiters);
+        return 0;
+    case SO_PRIORITY:
+        if ((val < 0 || val > 6) && !sock_net_capable(sock)) {
+            return -EPERM;
+        }
+        sock->priority = (uint32_t)val;
+        return 0;
+    case SO_MARK:
+        if (!sock_net_capable(sock)) {
+            return -EPERM;
+        }
+        flags = net_lock();
+        sock->mark = (uint32_t)val;
+        if (sock->type == SOCK_STREAM && sock->tcb) {
+            sock->tcb->mark = (uint32_t)val;
+        }
+        net_unlock(flags);
+        return 0;
+    case SO_LINGER: {
+        int ling[2];
+
+        if (optlen < (int)sizeof(ling)) {
+            return -EINVAL;
+        }
+        if (!optval_ptr ||
+            copy_from_user(ling, (const void __user *)optval_ptr, sizeof(ling)) != 0) {
+            return -EFAULT;
+        }
+        sock->linger = (uint32_t)ling[1];
+        sock->linger_on = ling[0] != 0;
+        return 0;
+    }
+    default:
+        return -ENOPROTOOPT;
+    }
+}
+
+/**
+ * setsockopt at SOL_SOCKET on `sock`, `val` the int at `optval_ptr` when
+ * `optlen` holds one, as Linux's sk_setsockopt takes each:
  *
- * Two options fail with -ENOPROTOOPT. A DHCP client sets PACKET_AUXDATA on a
- * packet socket so that it can be told the kernel has not checked a
- * datagram's UDP checksum; there is no such offload here and no ancillary
- * data at all, and a success would promise data that never arrives. With the
- * failure the client verifies the checksum itself, which is the outcome that
- * is true. IP_HDRINCL would hand the caller the IP header to fill in, and
- * accepting and ignoring it would send a datagram whose header the caller
- * did not write.
+ * The flags SO_REUSEADDR, SO_BROADCAST, SO_KEEPALIVE, SO_OOBINLINE,
+ * SO_PASSCRED, SO_RXQ_OVFL and the timestamps; SO_DEBUG, which needs
+ * CAP_NET_ADMIN to set; and SO_REUSEPORT, but on a stream. The buffers,
+ * SO_PRIORITY, SO_MARK and SO_LINGER (`sock_value_set`). SO_RCVTIMEO and
+ * SO_SNDTIMEO, old and new (`sock_timeo_set`). The interface, by name or index.
+ * A classic BPF filter, attached, detached or locked, but on a stream, whose
+ * segments it would not see. SO_RCVLOWAT of 1, the only one kept, and
+ * SO_BSDCOMPAT, which Linux ignores.
  *
- * The hop limit is kept, because traceroute is this option counted up: a
- * stack that accepted it and sent every probe with the same limit would be
- * answered at the first hop every time and look like a machine one hop from
- * everywhere. SO_BINDTODEVICE reads only the name's 16 bytes from the start
- * of whatever the caller passed, since BusyBox passes a whole `struct ifreq`.
- * A flag whose value is too short to read is -EINVAL rather than a flag set
- * to zero, and an int-sized value at a null pointer is -EFAULT rather than
- * accepted.
+ * Returns 0, -EINVAL for a value shorter than an int or out of range,
+ * -EACCES or -EPERM without the privilege, -EDOM for a time limit's
+ * microseconds out of range, the errors of the interface and the filter,
+ * -EFAULT, or -ENOPROTOOPT for an option that is not carried out:
+ * SO_SNDLOWAT, as on Linux, SO_RCVLOWAT above 1, SO_DONTROUTE, SO_NO_CHECK
+ * and the rest that Linux has and this stack does not, and an option that
+ * reads only, SO_TYPE, SO_ERROR, SO_ACCEPTCONN, SO_PROTOCOL, SO_DOMAIN,
+ * SO_PEERCRED and SO_COOKIE among them.
+ */
+static int32_t sol_socket_set(struct socket *sock, int optname, uintptr_t optval_ptr, int optlen,
+                              int val)
+{
+    uint16_t bit = sock_flag_bit(SOL_SOCKET, optname);
+    uint32_t flags;
+
+    if (optname == SO_BINDTODEVICE) {
+        return bind_device_set(sock, optval_ptr, optlen);
+    }
+    if (optlen < (int)sizeof(int)) {
+        return -EINVAL;
+    }
+    if (sock_timeo_opt(optname)) {
+        return sock_timeo_set(sock, optname, optval_ptr, optlen);
+    }
+    if (bit) {
+        if (optname == SO_DEBUG && val && !sock_net_admin()) {
+            return -EACCES;
+        }
+        if (optname == SO_REUSEPORT && sock->type == SOCK_STREAM) {
+            return -ENOPROTOOPT;
+        }
+        flags = net_lock();
+        sock->sockflags = (uint16_t)(val ? sock->sockflags | bit : sock->sockflags & ~bit);
+        if (optname == SO_PASSCRED && sock->family == AF_NETLINK) {
+            sock->rxopt =
+                (uint8_t)(val ? sock->rxopt | SOCK_RX_CREDS : sock->rxopt & ~SOCK_RX_CREDS);
+        }
+        net_unlock(flags);
+        return 0;
+    }
+    if (sock_tstamp_opt(optname)) {
+        if (sock->type == SOCK_STREAM) {
+            return -ENOPROTOOPT;
+        }
+        sock->rxopt = sock_tstamp_set(sock->rxopt, optname, val);
+        return 0;
+    }
+    switch (optname) {
+    case SO_REUSEADDR:
+        sock->reuseaddr = val != 0;
+        return 0;
+    case SO_BROADCAST:
+        sock->broadcast = val != 0;
+        return 0;
+    case SO_KEEPALIVE:
+        sock->keepalive = val != 0;
+        return 0;
+    case SO_BSDCOMPAT:
+        return 0;
+    case SO_RCVLOWAT:
+        return val >= 0 && val <= 1 ? 0 : -ENOPROTOOPT;
+    case SO_BINDTOIFINDEX:
+        return bind_index_set(sock, val);
+    case SO_ATTACH_FILTER:
+        return sock->type == SOCK_STREAM ? -ENOPROTOOPT : filter_attach(sock, optval_ptr, optlen);
+    case SO_DETACH_FILTER:
+    case SO_LOCK_FILTER:
+        return sock->type == SOCK_STREAM ? -ENOPROTOOPT : filter_change(sock, optname, val);
+    default:
+        return sock_value_set(sock, optname, optval_ptr, optlen, val);
+    }
+}
+
+/**
+ * The SOL_SOCKET options of `sol_socket_get` that are ints, into `*v`:
+ * SO_TYPE, SO_ERROR, read and cleared under the network lock, the flags
+ * kept apart from `sockflags`, SO_SNDBUF and SO_RCVBUF as kept,
+ * SO_PRIORITY, SO_MARK, SO_BINDTOIFINDEX, SO_ACCEPTCONN, SO_PROTOCOL,
+ * SO_DOMAIN, SO_LOCK_FILTER, SO_BPF_EXTENSIONS, and 1 for SO_RCVLOWAT and
+ * SO_SNDLOWAT. Returns 0, or -ENOPROTOOPT for another option.
+ */
+static int32_t sock_int_get(struct socket *sock, int optname, int *v)
+{
+    uint32_t flags;
+
+    switch (optname) {
+    case SO_TYPE:
+        *v = raw_echo_id(sock) >= 0 ? SOCK_DGRAM : sock->netlink_raw ? SOCK_RAW : sock->type;
+        break;
+    case SO_ERROR:
+        flags = net_lock();
+        if (sock->tcb) {
+            *v = (int)sock->tcb->so_error;
+            sock->tcb->so_error = 0;
+        } else {
+            *v = sock->so_error;
+            sock->so_error = 0;
+        }
+        net_unlock(flags);
+        break;
+    case SO_REUSEADDR:
+        *v = sock->reuseaddr;
+        break;
+    case SO_BROADCAST:
+        *v = sock->broadcast;
+        break;
+    case SO_KEEPALIVE:
+        *v = sock->keepalive;
+        break;
+    case SO_SNDBUF:
+        *v = sock->sndbuf;
+        break;
+    case SO_RCVBUF:
+        *v = sock->rcvbuf;
+        break;
+    case SO_PRIORITY:
+        *v = (int)sock->priority;
+        break;
+    case SO_MARK:
+        *v = (int)sock->mark;
+        break;
+    case SO_BINDTOIFINDEX:
+        *v = sock->bound_device;
+        break;
+    case SO_ACCEPTCONN:
+        *v = sock->listening != 0;
+        break;
+    case SO_PROTOCOL:
+        *v = sock_protocol(sock);
+        break;
+    case SO_DOMAIN:
+        *v = sock->family;
+        break;
+    case SO_LOCK_FILTER:
+        *v = sock->filter_locked;
+        break;
+    case SO_BPF_EXTENSIONS:
+        *v = SOCK_FILTER_EXTENSIONS;
+        break;
+    case SO_RCVLOWAT:
+    case SO_SNDLOWAT:
+        *v = 1;
+        break;
+    case SO_BSDCOMPAT:
+        *v = 0;
+        break;
+    default:
+        return -ENOPROTOOPT;
+    }
+    return 0;
+}
+
+/**
+ * The SOL_SOCKET option `optname` of `sock` as getsockopt reads it, into
+ * `out`, with its bytes in `*width`; `len` is the caller's length. An int
+ * for most: the flags, the timestamps and those of `sock_int_get`. SO_LINGER,
+ * a struct linger; the time limits in the caller's layout (`sock_timeo_put`);
+ * SO_PEERCRED a struct ucred of no process and the overflow ids, as Linux
+ * gives on a socket of the network; and SO_COOKIE the socket's inode number
+ * in 64 bits. Returns 0, -EINVAL for a SO_COOKIE length shorter than 8,
+ * -ENODATA for SO_PEERGROUPS, which no socket here has, or -ENOPROTOOPT.
+ */
+static int32_t sol_socket_get(struct socket *sock, int optname, int32_t len, uint8_t *out,
+                              uint32_t *width)
+{
+    uint16_t bit = sock_flag_bit(SOL_SOCKET, optname);
+    int v = 0;
+
+    if (sock_timeo_opt(optname)) {
+        int64_t tv[2];
+
+        timeo_timeval(optname == SO_RCVTIMEO_OLD || optname == SO_RCVTIMEO_NEW ? sock->rcvtimeo
+                                                                               : sock->sndtimeo,
+                      tv);
+        *width = sock_timeo_put(optname, tv, out);
+        return 0;
+    }
+    if (bit) {
+        v = (sock->sockflags & bit) != 0;
+    } else if (sock_tstamp_opt(optname)) {
+        v = sock_tstamp_get(sock->rxopt, optname);
+    } else if (sock_int_get(sock, optname, &v) != 0) {
+        switch (optname) {
+        case SO_LINGER: {
+            int ling[2];
+
+            ling[0] = sock->linger_on;
+            ling[1] = (int)sock->linger;
+            k_memcpy(out, ling, sizeof(ling));
+            *width = (uint32_t)sizeof(ling);
+            return 0;
+        }
+        case SO_PEERCRED: {
+            int32_t cred[3];
+
+            cred[0] = 0;
+            cred[1] = PEERCRED_NOBODY;
+            cred[2] = PEERCRED_NOBODY;
+            k_memcpy(out, cred, sizeof(cred));
+            *width = (uint32_t)sizeof(cred);
+            return 0;
+        }
+        case SO_COOKIE: {
+            uint64_t cookie = sock->inode;
+
+            if (len < (int32_t)sizeof(cookie)) {
+                return -EINVAL;
+            }
+            k_memcpy(out, &cookie, sizeof(cookie));
+            *width = (uint32_t)sizeof(cookie);
+            return 0;
+        }
+        case SO_PEERGROUPS:
+            return -ENODATA;
+        default:
+            return -ENOPROTOOPT;
+        }
+    }
+    k_memcpy(out, &v, sizeof(v));
+    *width = (uint32_t)sizeof(v);
+    return 0;
+}
+
+/**
+ * setsockopt at SOL_IP on `sock`, `val` the caller's int, or with fewer
+ * bytes its one byte, or with none 0, as Linux's do_ip_setsockopt reads
+ * them: IP_TOS, which on a stream keeps the ECN bits TCP owns and sets
+ * SO_PRIORITY as Linux does (`tos_priority`); IP_TTL, 1 to 255 or -1 for the
+ * default; IP_MTU_DISCOVER, an IP_PMTUDISC_* value; IP_PKTINFO, IP_RECVTTL
+ * and IP_RECVTOS, which have a receive report what they name
+ * (`put_rx_control`); and IP_OPTIONS, which takes no options, the only
+ * ones kept. Returns 0, -EINVAL for a value out of range, or -ENOPROTOOPT
+ * for IP options to set and for every other option, IP_HDRINCL, IP_RECVERR,
+ * IP_MTU, IP_FREEBIND, IP_TRANSPARENT and the multicast ones among them.
+ */
+static int32_t ip_option_set(struct socket *sock, int optname, int optlen, int val)
+{
+    uint8_t bit = 0;
+    uint32_t flags;
+
+    switch (optname) {
+    case IP_TOS:
+        flags = net_lock();
+        if (sock->type == SOCK_STREAM) {
+            val = (val & ~3) | (sock->tos & 3);
+        }
+        sock->tos = (uint8_t)val;
+        sock->priority = tos_priority((uint8_t)val);
+        net_unlock(flags);
+        return 0;
+    case IP_TTL:
+        if (optlen < 1 || (val != -1 && (val < 1 || val > 255))) {
+            return -EINVAL;
+        }
+        sock->ip_ttl = (uint8_t)(val < 0 ? IP_TTL_DEFAULT : val);
+        return 0;
+    case IP_MTU_DISCOVER:
+        if (val < IP_PMTUDISC_DONT || val > IP_PMTUDISC_OMIT) {
+            return -EINVAL;
+        }
+        sock->pmtudisc = (uint8_t)val;
+        return 0;
+    case IP_OPTIONS:
+        if (optlen > 40) {
+            return -EINVAL;
+        }
+        return optlen == 0 ? 0 : -ENOPROTOOPT;
+    case IP_RECVTTL:
+        sock->rxopt = (uint8_t)(val ? sock->rxopt | SOCK_RX_TTL : sock->rxopt & ~SOCK_RX_TTL);
+        return 0;
+    case IP_PKTINFO:
+        bit = SOCK_RX4_PKTINFO;
+        break;
+    case IP_RECVTOS:
+        bit = SOCK_RX4_TOS;
+        break;
+    default:
+        return -ENOPROTOOPT;
+    }
+    sock->rxopt4 = (uint8_t)(val ? sock->rxopt4 | bit : sock->rxopt4 & ~bit);
+    return 0;
+}
+
+/** The SOL_IP option `optname` of `sock` as getsockopt reads it, into
+ * `*val`, with its bytes in `*width`: what `ip_option_set` keeps, IP_TTL
+ * the default when none was set and IP_OPTIONS empty, of no bytes, since
+ * no socket keeps IP options: OpenSSH's server ends a connection whose
+ * socket reports any. Returns 0 or -ENOPROTOOPT. */
+static int32_t ip_option_get(const struct socket *sock, int optname, int *val, uint32_t *width)
+{
+    *width = (uint32_t)sizeof(int);
+    switch (optname) {
+    case IP_TOS:
+        *val = sock->tos;
+        return 0;
+    case IP_TTL:
+        *val = sock->ip_ttl;
+        return 0;
+    case IP_MTU_DISCOVER:
+        *val = sock->pmtudisc;
+        return 0;
+    case IP_OPTIONS:
+        *width = 0;
+        return 0;
+    case IP_RECVTTL:
+        *val = (sock->rxopt & SOCK_RX_TTL) != 0;
+        return 0;
+    case IP_PKTINFO:
+        *val = (sock->rxopt4 & SOCK_RX4_PKTINFO) != 0;
+        return 0;
+    case IP_RECVTOS:
+        *val = (sock->rxopt4 & SOCK_RX4_TOS) != 0;
+        return 0;
+    default:
+        return -ENOPROTOOPT;
+    }
+}
+
+/**
+ * setsockopt(2): the options a socket keeps and carries out, each refused
+ * as Linux refuses it, and every option this stack does not carry out
+ * refused with -ENOPROTOOPT, so that a program never takes for done what
+ * was not: Tailscale, for one, takes a success of UDP_SEGMENT for a kernel
+ * that cuts its sends. By level:
  *
- * A netlink socket's SOL_NETLINK options are `netlink_setsockopt`'s.
- *
- * An AF_INET6 socket keeps the IPv6 options `ipv6_set` takes, which its
- * UDP and raw datagrams honour, and a raw ICMPv6 one its filter
- * (`icmp6_filter_set`); either level's option on a socket of another
- * family is -ENOPROTOOPT.
+ * SOL_SOCKET on any socket (`sol_socket_set`); SOL_NETLINK on a netlink
+ * socket (`netlink_setsockopt`); SOL_ICMPV6's filter on a raw ICMPv6 socket
+ * (`icmp6_filter_set`); and on an AF_INET or AF_INET6 socket IPPROTO_TCP on
+ * a stream (`tcp_option_set`), SOL_IP on an AF_INET one and for the IPv4
+ * traffic of an AF_INET6 one that is not raw (`ip_option_set`), and
+ * SOL_IPV6 on an AF_INET6 one: IPV6_V6ONLY before the socket is bound, and
+ * the options `ipv6_set` keeps. Any other level, SOL_UDP and SOL_PACKET
+ * among them, is -ENOPROTOOPT: a DHCP client refused PACKET_AUXDATA checks
+ * each datagram's UDP checksum itself, which is what this stack needs, since
+ * it checks none for a packet socket. A negative length is -EINVAL, and an
+ * int-sized value at a null pointer -EFAULT.
  */
 static int32_t do_setsockopt(int fd, int level, int optname, uintptr_t optval_ptr, int optlen)
 {
     fd_entry_t *entry = fd_get(current_proc->fds, fd);
+    struct socket *sock;
     int val = 0;
 
     if (!entry || entry->type != FD_TYPE_SOCKET || !entry->sock) {
         return not_a_socket(entry);
     }
-    if (level == SOL_PACKET && optname == PACKET_AUXDATA) {
-        return -ENOPROTOOPT;
+    sock = entry->sock;
+    if (optlen < 0) {
+        return -EINVAL;
     }
-    (void)optname;
-    if (level == SOL_SOCKET && optname == SO_BINDTODEVICE) {
-        return bind_device_set(entry->sock, optval_ptr, optlen);
-    }
-
-    if (optlen >= (int)sizeof(int)) {
+    if (optlen >= (int)sizeof(int) && !(level == SOL_SOCKET && optname == SO_BINDTODEVICE)) {
         if (!optval_ptr ||
             copy_from_user(&val, (const void __user *)optval_ptr, sizeof(val)) != 0) {
             return -EFAULT;
         }
-    }
+    } else if (optlen >= 1 && level == SOL_IP) {
+        uint8_t byte;
 
-    if (level == SOL_NETLINK && entry->sock->family == AF_NETLINK) {
-        return netlink_setsockopt(entry->sock, optname, val, optlen);
-    }
-    if (level == SOL_IPV6 && ipv6_option_known(optname)) {
-        if (entry->sock->family != AF_INET6) {
-            return -ENOPROTOOPT;
+        if (!optval_ptr || copy_from_user(&byte, (const void __user *)optval_ptr, 1) != 0) {
+            return -EFAULT;
         }
-        return ipv6_set(entry->sock, optname, optval_ptr, optlen, val);
+        val = byte;
+    }
+    if (level == SOL_SOCKET) {
+        return sol_socket_set(sock, optname, optval_ptr, optlen, val);
+    }
+    if (level == SOL_NETLINK && sock->family == AF_NETLINK) {
+        return netlink_setsockopt(sock, optname, val, optlen);
     }
     if (level == SOL_ICMPV6 && optname == ICMP6_FILTER) {
-        return icmp6_filter_set(entry->sock, optval_ptr, optlen);
+        return icmp6_filter_set(sock, optval_ptr, optlen);
     }
-    if (level == SOL_IPV6 && optname == IPV6_V6ONLY) {
-        if (entry->sock->family != AF_INET6)
-            return -ENOPROTOOPT;
-        if (optlen < (int)sizeof(int) || entry->sock->local_port || entry->sock->tcb ||
-            !net_addr_any(entry->sock->local_ip))
-            return -EINVAL;
-        entry->sock->v6only = val != 0;
-        return 0;
-    }
-    if (level == SOL_IP && optname == IP_TTL) {
-        if (optlen < (int)sizeof(int)) {
-            return -EINVAL;
-        }
-        if (val < 1 || val > 255) {
-            return -EINVAL;
-        }
-        entry->sock->ip_ttl = (uint8_t)val;
-        return 0;
-    }
-    if (level == SOL_IP && optname == IP_HDRINCL) {
+    if (sock->family != AF_INET && sock->family != AF_INET6) {
         return -ENOPROTOOPT;
     }
-    if (level == SOL_IP && optname == IP_RECVTTL) {
-        if (optlen < (int)sizeof(int)) {
+    if (level == IPPROTO_TCP && sock->type == SOCK_STREAM) {
+        return tcp_option_set(sock, optname, optlen, val);
+    }
+    if (level == SOL_IP && (sock->family == AF_INET || sock->type != SOCK_RAW)) {
+        return ip_option_set(sock, optname, optlen, val);
+    }
+    if (level == SOL_IPV6 && sock->family == AF_INET6 && optname == IPV6_V6ONLY) {
+        if (optlen < (int)sizeof(int) || sock->local_port || sock->tcb ||
+            !net_addr_any(sock->local_ip)) {
             return -EINVAL;
         }
-        if (val) {
-            entry->sock->rxopt |= SOCK_RX_TTL;
-        } else {
-            entry->sock->rxopt &= (uint8_t)~SOCK_RX_TTL;
-        }
+        sock->v6only = val != 0;
         return 0;
     }
-    if (level == SOL_IP && optname == IP_MTU_DISCOVER) {
-        if (optlen < (int)sizeof(int)) {
-            return -EINVAL;
-        }
-        if (val < IP_PMTUDISC_DONT || val > IP_PMTUDISC_OMIT) {
-            return -EINVAL;
-        }
-        entry->sock->pmtudisc = (uint8_t)val;
-        return 0;
+    if (level == SOL_IPV6 && sock->family == AF_INET6 && ipv6_option_known(optname)) {
+        return ipv6_set(sock, optname, optval_ptr, optlen, val);
     }
-    if (level == SOL_SOCKET && optname == SO_RCVBUF) {
-        uint32_t flags;
-
-        if (optlen < (int)sizeof(int)) {
-            return -EINVAL;
-        }
-        if (val < 0 || val > SOCK_RCVBUF_MAX) {
-            val = SOCK_RCVBUF_MAX;
-        }
-        flags = net_lock();
-        entry->sock->rcvbuf = val * 2 < SOCK_RCVBUF_MIN ? SOCK_RCVBUF_MIN : val * 2;
-        net_unlock(flags);
-        return 0;
-    }
-
-    if (level == IPPROTO_TCP && tcp_option_kept(optname) && entry->sock->type == SOCK_STREAM) {
-        return tcp_option_set(entry->sock, optname, optlen, val);
-    }
-
-    if (level == SOL_SOCKET) {
-        return socket_flag_set(entry->sock, optname, val, optlen);
-    }
-    return 0;
-}
-
-/**
- * getsockopt's SO_BINDTODEVICE: the name of the interface `sock` is bound
- * to, with its NUL, or an empty name when it is bound to none, cut to the
- * caller's capacity at `optlen_ptr`, which is given back the bytes written.
- * Returns 0 or -EFAULT.
- */
-static int32_t bound_device_get(const struct socket *sock, uintptr_t optval_ptr,
-                                uintptr_t optlen_ptr)
-{
-    char name[IFNAMSIZ];
-    uint32_t olen, give;
-    struct netdev *nd = netdev_by_index(sock->bound_device);
-
-    k_memset(name, 0, sizeof(name));
-    if (nd) {
-        k_strncpy(name, nd->name, sizeof(name) - 1);
-    }
-    if (!optlen_ptr) {
-        return -EFAULT;
-    }
-    if (copy_from_user(&olen, (const void __user *)optlen_ptr, sizeof(olen)) != 0) {
-        return -EFAULT;
-    }
-    give = (uint32_t)k_strlen(name) + 1u;
-    if (give > olen) {
-        give = olen;
-    }
-    if (give > 0 && copy_to_user((void __user *)optval_ptr, name, give) != 0) {
-        return -EFAULT;
-    }
-    if (copy_to_user((void __user *)optlen_ptr, &give, sizeof(give)) != 0) {
-        return -EFAULT;
-    }
-    return 0;
+    return -ENOPROTOOPT;
 }
 
 /** getsockopt(SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS) of netlink socket
@@ -3079,121 +3796,92 @@ static int32_t netlink_memberships_get(struct socket *sock, uintptr_t optval_ptr
     return copy_to_user((void __user *)optlen_ptr, &need, sizeof(need)) != 0 ? -EFAULT : 0;
 }
 
-/** Whether `name` is a SOL_SOCKET time limit, SO_RCVTIMEO or SO_SNDTIMEO,
- * old or new. */
-static int sock_timeo_opt(int name)
-{
-    return name == SO_RCVTIMEO_OLD || name == SO_SNDTIMEO_OLD || name == SO_RCVTIMEO_NEW ||
-           name == SO_SNDTIMEO_NEW;
-}
-
-/** getsockopt: report the options programs read at setup: SO_ERROR (the
- * pending connection error, cleared by the read), SO_TYPE (the real socket
- * type), SO_REUSEADDR, SO_BROADCAST, SO_KEEPALIVE, SO_RCVBUF and
- * IP_MTU_DISCOVER as stored, a stream's keepalive values and
- * TCP_USER_TIMEOUT (`tcp_option_get`), SO_BINDTODEVICE as the interface
- * name, and IP_OPTIONS as empty, a result of width 0, since no socket keeps
- * IP options: OpenSSH's server ends a connection whose socket reports any. A
- * result is truncated to the caller's capacity, and the length written is
- * what was copied, less than an int for a caller that offered less.
- * SO_ERROR is read and cleared under the network lock, so the interrupt that
- * sets it cannot come between. The IPv6 options read back as `ipv6_get`
- * reports them, a raw ICMPv6 socket's filter as `icmp6_filter_get` does,
- * and a netlink socket's groups as `netlink_memberships_get` does.
- * SO_RCVTIMEO and SO_SNDTIMEO, old and new, read back as no limit, a zero
- * timeval in the caller's layout (`sock_timeo_put`), since these sockets
- * keep none. A null
- * value with a length of 0 asks only for the length, as on Linux. Returns
- * 0, -ENOPROTOOPT for IP_HDRINCL, for an IPv6 option of a socket of another
- * family or a join or leave, -EINVAL for a negative netlink length, or
- * -EFAULT. */
+/**
+ * getsockopt(2): the options `do_setsockopt` keeps, read back by the same
+ * levels, and those that are only read: SOL_SOCKET's (`sol_socket_get`),
+ * with SO_BINDTODEVICE's name (`bound_device_get`) and SO_GET_FILTER's
+ * program (`filter_get`); a netlink socket's groups
+ * (`netlink_memberships_get`); a raw ICMPv6 socket's filter
+ * (`icmp6_filter_get`); a stream's TCP options (`tcp_option_get`) and its
+ * struct tcp_info (`tcp_info_get`); SOL_IP's (`ip_option_get`), an int, or
+ * one byte for a caller that offered fewer than an int's and a value that
+ * fits, as Linux's do_ip_getsockopt answers; and SOL_IPV6's
+ * (`ipv6_get`). The caller's length is read first, and the result is cut
+ * to it and the length written back is what was copied. Returns 0,
+ * -EINVAL for a negative length, -ENOPROTOOPT for an option of no level
+ * here, or the errors of the readers, or -EFAULT.
+ */
 static int32_t do_getsockopt(int fd, int level, int optname, uintptr_t optval_ptr,
                              uintptr_t optlen_ptr)
 {
     fd_entry_t *entry = fd_get(current_proc->fds, fd);
+    struct socket *sock;
+    uint8_t out[TCP_INFO_SIZE];
+    uint32_t width = (uint32_t)sizeof(int), n;
+    int32_t len, r;
     int val = 0;
-    uint8_t tv[16];
-    const void *src = &val;
-    uint32_t olen, width = (uint32_t)sizeof(val);
 
     if (!entry || entry->type != FD_TYPE_SOCKET || !entry->sock) {
         return not_a_socket(entry);
     }
-    if (level == SOL_SOCKET && sock_timeo_opt(optname)) {
-        int64_t none[2];
-
-        none[0] = 0;
-        none[1] = 0;
-        width = sock_timeo_put(optname, none, tv);
-        src = tv;
-    } else if (level == SOL_IPV6 && optname == IPV6_V6ONLY) {
-        if (entry->sock->family != AF_INET6)
-            return -ENOPROTOOPT;
-        val = entry->sock->v6only;
-    } else if (level == SOL_IPV6 && ipv6_option_known(optname)) {
-        int32_t r;
-
-        if (entry->sock->family != AF_INET6) {
+    sock = entry->sock;
+    if (!optlen_ptr || copy_from_user(&len, (const void __user *)optlen_ptr, sizeof(len)) != 0) {
+        return -EFAULT;
+    }
+    if (len < 0) {
+        return -EINVAL;
+    }
+    k_memset(out, 0, sizeof(out));
+    if (level == SOL_SOCKET && optname == SO_BINDTODEVICE) {
+        return bound_device_get(sock, optval_ptr, optlen_ptr, len);
+    } else if (level == SOL_SOCKET && optname == SO_GET_FILTER) {
+        return filter_get(sock, optval_ptr, optlen_ptr, len);
+    } else if (level == SOL_SOCKET) {
+        r = sol_socket_get(sock, optname, len, out, &width);
+    } else if (level == SOL_NETLINK && sock->family == AF_NETLINK) {
+        if (optname != NETLINK_LIST_MEMBERSHIPS) {
             return -ENOPROTOOPT;
         }
-        r = ipv6_get(entry->sock, optname, &val);
-        if (r != 0) {
-            return r;
-        }
+        return netlink_memberships_get(sock, optval_ptr, optlen_ptr);
     } else if (level == SOL_ICMPV6 && optname == ICMP6_FILTER) {
-        return icmp6_filter_get(entry->sock, optval_ptr, optlen_ptr);
-    } else if (level == SOL_NETLINK && optname == NETLINK_LIST_MEMBERSHIPS &&
-               entry->sock->family == AF_NETLINK) {
-        return netlink_memberships_get(entry->sock, optval_ptr, optlen_ptr);
-    } else if (level == SOL_SOCKET && optname == SO_TYPE) {
-        val = raw_echo_id(entry->sock) >= 0 ? SOCK_DGRAM
-              : entry->sock->netlink_raw    ? SOCK_RAW
-                                            : entry->sock->type;
-    } else if (level == SOL_SOCKET && optname == SO_ERROR) {
-        uint32_t flags = net_lock();
-        if (entry->sock->tcb) {
-            val = (int)entry->sock->tcb->so_error;
-            entry->sock->tcb->so_error = 0;
-        } else {
-            val = entry->sock->so_error;
-            entry->sock->so_error = 0;
-        }
-        net_unlock(flags);
-    } else if (level == SOL_SOCKET && optname == SO_BINDTODEVICE) {
-        return bound_device_get(entry->sock, optval_ptr, optlen_ptr);
-    } else if (level == SOL_IP && optname == IP_TTL) {
-        val = (int)entry->sock->ip_ttl;
-    } else if (level == SOL_IP && optname == IP_HDRINCL) {
+        return icmp6_filter_get(sock, optval_ptr, optlen_ptr);
+    } else if (sock->family != AF_INET && sock->family != AF_INET6) {
         return -ENOPROTOOPT;
-    } else if (level == SOL_IP && optname == IP_RECVTTL) {
-        val = (entry->sock->rxopt & SOCK_RX_TTL) != 0;
-    } else if (level == SOL_IP && optname == IP_OPTIONS) {
-        width = 0;
-    } else if (level == SOL_IP && optname == IP_MTU_DISCOVER) {
-        val = entry->sock->pmtudisc;
-    } else if (level == SOL_SOCKET && optname == SO_RCVBUF) {
-        val = entry->sock->rcvbuf;
-    } else if (level == SOL_SOCKET && socket_flag(optname)) {
-        val = socket_flag_get(entry->sock, optname);
-    } else if (level == IPPROTO_TCP && tcp_option_kept(optname) &&
-               entry->sock->type == SOCK_STREAM) {
-        val = tcp_option_get(entry->sock, optname);
+    } else if (level == IPPROTO_TCP && sock->type == SOCK_STREAM && optname == TCP_INFO) {
+        tcp_info_get(sock, out);
+        width = TCP_INFO_SIZE;
+        r = 0;
+    } else if (level == IPPROTO_TCP && sock->type == SOCK_STREAM) {
+        r = tcp_option_get(sock, optname, &val);
+        k_memcpy(out, &val, sizeof(val));
+    } else if (level == SOL_IP && (sock->family == AF_INET || sock->type != SOCK_RAW)) {
+        r = ip_option_get(sock, optname, &val, &width);
+        if (r == 0 && width == sizeof(int) && len > 0 && len < (int32_t)sizeof(int) && val >= 0 &&
+            val <= 255) {
+            width = 1;
+            out[0] = (uint8_t)val;
+        } else {
+            k_memcpy(out, &val, sizeof(val));
+        }
+    } else if (level == SOL_IPV6 && sock->family == AF_INET6) {
+        if (optname == IPV6_V6ONLY) {
+            val = sock->v6only;
+            r = 0;
+        } else {
+            r = ipv6_option_known(optname) ? ipv6_get(sock, optname, &val) : -ENOPROTOOPT;
+        }
+        k_memcpy(out, &val, sizeof(val));
     } else {
-        val = 0; /* TCP_NODELAY and the rest: off or none */
+        return -ENOPROTOOPT;
     }
-    if (!optval_ptr || !optlen_ptr) {
+    if (r != 0) {
+        return r;
+    }
+    n = (uint32_t)len < width ? (uint32_t)len : width;
+    if (n > 0 && (!optval_ptr || copy_to_user((void __user *)optval_ptr, out, n) != 0)) {
         return -EFAULT;
     }
-    if (copy_from_user(&olen, (const void __user *)optlen_ptr, sizeof(olen)) != 0) {
-        return -EFAULT;
-    }
-    if (olen > width) {
-        olen = width;
-    }
-    if (olen > 0 && copy_to_user((void __user *)optval_ptr, src, olen) != 0) {
-        return -EFAULT;
-    }
-    if (copy_to_user((void __user *)optlen_ptr, &olen, sizeof(olen)) != 0) {
+    if (copy_to_user((void __user *)optlen_ptr, &n, sizeof(n)) != 0) {
         return -EFAULT;
     }
     return 0;
@@ -3406,9 +4094,10 @@ uint32_t sock_timeo_put(int name, const int64_t tv[2], uint8_t out[16])
 }
 
 /** Whether a receive on `sock` answers with control messages: an AF_INET6
- * UDP or raw socket that asked for one (IPV6_RECV*), an AF_INET one that
- * asked for IP_RECVTTL, a UDP, raw or packet socket that asked for a
- * timestamp, or an AF_NETLINK one with SO_PASSCRED. */
+ * UDP or raw socket that asked for one (IPV6_RECV*), an AF_INET one, or an
+ * AF_INET6 one for IPv4 traffic, that asked for IP_PKTINFO, IP_RECVTTL or
+ * IP_RECVTOS, a UDP, raw or packet socket that asked for a timestamp or
+ * SO_RXQ_OVFL, or an AF_NETLINK one with SO_PASSCRED. */
 static int rx_control(const struct socket *sock)
 {
     if (sock->type == SOCK_STREAM) {
@@ -3418,7 +4107,7 @@ static int rx_control(const struct socket *sock)
         return (sock->rxopt & SOCK_RX_CREDS) != 0;
     }
     return (sock->family == AF_INET6 || sock->family == AF_INET || sock->family == AF_PACKET) &&
-           sock->rxopt != 0;
+           (sock->rxopt != 0 || sock->rxopt4 != 0 || (sock->sockflags & SOCK_F_RXQ_OVFL));
 }
 
 /**
@@ -3511,17 +4200,72 @@ static int32_t put_tstamp(const struct socket *sock, const struct net_rxinfo *in
     return put_cmsg(control, controllen, used, SOL_SOCKET, type, out, len, mflags);
 }
 
+/** The local address a reply to an IPv4 datagram for `dst` that came in on
+ * the interface of index `ifindex` goes from, as Linux's
+ * fib_compute_spec_dst chooses it: `dst` when it is this machine's, else,
+ * for a broadcast, the interface's own address, 0 when it has none. */
+static uint32_t pktinfo_spec_dst(uint32_t dst, uint32_t ifindex)
+{
+    struct netdev *nd;
+
+    if (net_addr_local(net_addr4(dst))) {
+        return dst;
+    }
+    nd = netdev_by_index((int)ifindex);
+    return nd ? nd->ip : 0;
+}
+
 /**
- * Write the control messages the socket `sock` asked for (`rxopt`) about
- * the datagram a receive took, which `rx_last` describes, in the order
- * Linux writes them: first its timestamp, when asked for (`put_tstamp`);
- * then for an AF_INET socket IP_TTL, an int, when the
- * datagram's is known; for an AF_INET6 one IPV6_PKTINFO, its destination
- * and the interface it came in on, an IPv4 one's destination mapped, and
- * IPV6_HOPLIMIT and IPV6_TCLASS, each an int, when the datagram's are
- * known; for an AF_NETLINK one with SO_PASSCRED, SCM_CREDENTIALS, the
- * sender's struct ucred, all 0 for the kernel, as Linux gives a uevent.
- * Sets `*used` to the bytes of the buffer used. Returns 0, or -EFAULT.
+ * Write the IPv4 control messages the socket `sock` asked for about the
+ * IPv4 datagram `info` describes, in the order of Linux's
+ * ip_cmsg_recv_offset: IP_PKTINFO, a struct in_pktinfo of the interface it
+ * came in on, the local address a reply goes from (`pktinfo_spec_dst`) and
+ * its destination; IP_TTL, an int; and IP_TOS, one byte. A datagram that
+ * came by the loopback gives `lo`'s index, as Linux's does. Returns 0, or
+ * -EFAULT.
+ */
+static int32_t put_rx_control4(const struct socket *sock, const struct net_rxinfo *info,
+                               uintptr_t control, uint32_t controllen, uint32_t *used,
+                               unsigned int *mflags)
+{
+    int32_t r = 0;
+    int v;
+
+    if (sock->rxopt4 & SOCK_RX4_PKTINFO) {
+        uint8_t pi[IN_PKTINFO_LEN];
+        uint32_t spec = pktinfo_spec_dst(info->dst.v4, info->ifindex);
+
+        k_memset(pi, 0, sizeof(pi));
+        SC_WLE32(pi, info->ifindex);
+        SC_WBE32(pi + 4, spec);
+        SC_WBE32(pi + 8, info->dst.v4);
+        r = put_cmsg(control, controllen, used, SOL_IP, IP_PKTINFO, pi, sizeof(pi), mflags);
+    }
+    if (r == 0 && (sock->rxopt & SOCK_RX_TTL) && info->hlim >= 0) {
+        v = info->hlim;
+        r = put_cmsg(control, controllen, used, SOL_IP, IP_TTL, &v, sizeof(v), mflags);
+    }
+    if (r == 0 && (sock->rxopt4 & SOCK_RX4_TOS) && info->tclass >= 0) {
+        uint8_t tos = (uint8_t)info->tclass;
+
+        r = put_cmsg(control, controllen, used, SOL_IP, IP_TOS, &tos, sizeof(tos), mflags);
+    }
+    return r;
+}
+
+/**
+ * Write the control messages the socket `sock` asked for about the
+ * datagram a receive took, which `rx_last` describes, in the order Linux
+ * writes them: first its timestamp (`put_tstamp`) and SO_RXQ_OVFL, the
+ * datagrams the queue had dropped when it was queued, a 32-bit count, when that
+ * is not 0; then for an AF_INET6 socket IPV6_PKTINFO, its destination and the
+ * interface it came in on, an IPv4 one's destination mapped; then for an IPv4
+ * datagram the IPv4 ones (`put_rx_control4`), and for an IPv6 one IPV6_HOPLIMIT
+ * and IPV6_TCLASS, each an int, when the datagram's are known, as Linux's
+ * udpv6_recvmsg gives either kind. An AF_NETLINK socket with SO_PASSCRED gets
+ * SCM_CREDENTIALS, the sender's struct ucred, all 0 for the kernel, as Linux
+ * gives a uevent. Sets `*used` to the bytes of the buffer used. Returns 0, or
+ * -EFAULT.
  */
 static int32_t put_rx_control(struct socket *sock, uintptr_t control, uint32_t controllen,
                               uint32_t *used, unsigned int *mflags)
@@ -3531,12 +4275,6 @@ static int32_t put_rx_control(struct socket *sock, uintptr_t control, uint32_t c
     int v;
 
     *used = 0;
-    if (sock->family != AF_NETLINK && (sock->rxopt & SOCK_RX_TSTAMP)) {
-        r = put_tstamp(sock, info, control, controllen, used, mflags);
-        if (r != 0 || sock->family == AF_PACKET) {
-            return r;
-        }
-    }
     if (sock->family == AF_NETLINK) {
         int32_t cred[3];
 
@@ -3544,25 +4282,33 @@ static int32_t put_rx_control(struct socket *sock, uintptr_t control, uint32_t c
         return put_cmsg(control, controllen, used, SOL_SOCKET, SCM_CREDENTIALS, cred, sizeof(cred),
                         mflags);
     }
-    if (sock->family == AF_INET) {
-        if ((sock->rxopt & SOCK_RX_TTL) && info->hlim >= 0) {
-            v = info->hlim;
-            r = put_cmsg(control, controllen, used, SOL_IP, IP_TTL, &v, sizeof(v), mflags);
-        }
+    if (sock->rxopt & SOCK_RX_TSTAMP) {
+        r = put_tstamp(sock, info, control, controllen, used, mflags);
+    }
+    if (r == 0 && (sock->sockflags & SOCK_F_RXQ_OVFL) && info->drops != 0) {
+        uint32_t drops = info->drops;
+
+        r = put_cmsg(control, controllen, used, SOL_SOCKET, SO_RXQ_OVFL, &drops, sizeof(drops),
+                     mflags);
+    }
+    if (r != 0 || sock->family == AF_PACKET) {
         return r;
     }
-    if (sock->rxopt & SOCK_RX_PKTINFO) {
+    if (sock->family == AF_INET6 && (sock->rxopt & SOCK_RX_PKTINFO)) {
         uint8_t pi[IN6_PKTINFO_LEN];
 
         net_addr_to6(info->dst, pi);
         SC_WLE32(pi + 16, info->ifindex);
         r = put_cmsg(control, controllen, used, SOL_IPV6, IPV6_PKTINFO, pi, sizeof(pi), mflags);
     }
-    if (r == 0 && (sock->rxopt & SOCK_RX_HOPLIMIT) && info->hlim >= 0) {
+    if (r == 0 && info->dst.family == AF_INET) {
+        return put_rx_control4(sock, info, control, controllen, used, mflags);
+    }
+    if (r == 0 && sock->family == AF_INET6 && (sock->rxopt & SOCK_RX_HOPLIMIT) && info->hlim >= 0) {
         v = info->hlim;
         r = put_cmsg(control, controllen, used, SOL_IPV6, IPV6_HOPLIMIT, &v, sizeof(v), mflags);
     }
-    if (r == 0 && (sock->rxopt & SOCK_RX_TCLASS) && info->tclass >= 0) {
+    if (r == 0 && sock->family == AF_INET6 && (sock->rxopt & SOCK_RX_TCLASS) && info->tclass >= 0) {
         v = info->tclass;
         r = put_cmsg(control, controllen, used, SOL_IPV6, IPV6_TCLASS, &v, sizeof(v), mflags);
     }
@@ -3570,20 +4316,145 @@ static int32_t put_rx_control(struct socket *sock, uintptr_t control, uint32_t c
 }
 
 /**
- * Read the control messages of a sendmsg on the AF_INET6 socket `sock`, the
- * `controllen` bytes at `control`, into `opt`: IPV6_PKTINFO, a source
- * address, :: for none, and an interface, 0 for none; IPV6_HOPLIMIT and
- * IPV6_TCLASS, each an int from -1 to 255, -1 for the socket's. Messages
- * of another level are passed over, as they were before any was read.
- * Returns 0, -EINVAL for a header whose length is short or runs past the
- * buffer, a message of SOL_IPV6 of another type or the wrong size or a
- * value out of range, -ENODEV for an interface the socket may not name
+ * Read a control message of SOL_SOCKET of type `type` and `dlen` bytes at
+ * `data` of a sendmsg on `sock` into `opt`, as Linux's __sock_cmsg_send
+ * reads it: SO_MARK, a 32-bit mark for this send alone, which needs
+ * CAP_NET_RAW or CAP_NET_ADMIN (`sock_net_capable`); SCM_RIGHTS and
+ * SCM_CREDENTIALS, which a socket of the network passes over. Returns 0,
+ * -EPERM, -EINVAL for a mark of another size or another type, the
+ * timestamping and transmit time among them, or -EFAULT.
+ */
+static int32_t tx_control_socket(const struct socket *sock, int type, uintptr_t data, uint32_t dlen,
+                                 struct net_txopt *opt)
+{
+    uint32_t mark;
+
+    if (type == SCM_RIGHTS || type == SCM_CREDENTIALS) {
+        return 0;
+    }
+    if (type != SO_MARK) {
+        return -EINVAL;
+    }
+    if (!sock_net_capable(sock)) {
+        return -EPERM;
+    }
+    if (dlen != sizeof(mark)) {
+        return -EINVAL;
+    }
+    if (copy_from_user(&mark, (const void __user *)data, sizeof(mark)) != 0) {
+        return -EFAULT;
+    }
+    opt->mark = mark;
+    opt->marked = 1;
+    return 0;
+}
+
+/**
+ * Read a control message of SOL_IP of type `type` and `dlen` bytes at
+ * `data` of a sendmsg on an AF_INET socket into `opt`, as Linux's
+ * ip_cmsg_send reads it: IP_PKTINFO, a struct in_pktinfo whose interface,
+ * when not 0, and whose local address, when not 0, the send leaves by and
+ * from (`udp_tx`); IP_TTL, an int from 1 to 255; IP_TOS, an int or a byte
+ * from 0 to 255. Each must be its exact size. Returns 0, -EINVAL for
+ * another size, a value out of range or another type, IP_RETOPTS among
+ * them, since no IP options are sent, or -EFAULT.
+ */
+static int32_t tx_control_ip(int type, uintptr_t data, uint32_t dlen, struct net_txopt *opt)
+{
+    uint8_t buf[IN_PKTINFO_LEN];
+    uint32_t want = type == IP_PKTINFO ? IN_PKTINFO_LEN : (uint32_t)sizeof(int);
+    int v;
+
+    if (type == IP_TOS && dlen == 1) {
+        want = 1;
+    }
+    if ((type != IP_PKTINFO && type != IP_TTL && type != IP_TOS) || dlen != want) {
+        return -EINVAL;
+    }
+    if (copy_from_user(buf, (const void __user *)data, want) != 0) {
+        return -EFAULT;
+    }
+    if (type == IP_PKTINFO) {
+        opt->ifindex = (int)SC_LE32(buf);
+        opt->src = net_addr4(SC_BE32(buf + 4));
+        return 0;
+    }
+    if (want == 1) {
+        v = buf[0];
+    } else {
+        k_memcpy(&v, buf, sizeof(v));
+    }
+    if (type == IP_TTL) {
+        if (v < 1 || v > 255) {
+            return -EINVAL;
+        }
+        opt->hlim = (int16_t)v;
+    } else {
+        if (v < 0 || v > 255) {
+            return -EINVAL;
+        }
+        opt->tclass = (int16_t)v;
+    }
+    return 0;
+}
+
+/**
+ * Read a control message of SOL_IPV6 of type `type` and `dlen` bytes at
+ * `data` of a sendmsg on the AF_INET6 socket `sock` into `opt`:
+ * IPV6_PKTINFO, a source address, :: for none, and an interface, 0 for
+ * none; IPV6_HOPLIMIT and IPV6_TCLASS, each an int from -1 to 255, -1 for
+ * the socket's. Returns 0, -EINVAL for another type, a message too short or
+ * a value out of range, -ENODEV for an interface the socket may not name
  * (`socket_iface6`), or -EFAULT.
+ */
+static int32_t tx_control_ip6(const struct socket *sock, int type, uintptr_t data, uint32_t dlen,
+                              struct net_txopt *opt)
+{
+    uint8_t buf[IN6_PKTINFO_LEN];
+    uint32_t want = type == IPV6_PKTINFO ? IN6_PKTINFO_LEN : (uint32_t)sizeof(int);
+    int v;
+
+    if ((type != IPV6_PKTINFO && type != IPV6_HOPLIMIT && type != IPV6_TCLASS) || dlen < want) {
+        return -EINVAL;
+    }
+    if (copy_from_user(buf, (const void __user *)data, want) != 0) {
+        return -EFAULT;
+    }
+    if (type == IPV6_PKTINFO) {
+        opt->ifindex = (int)SC_LE32(buf + 16);
+        if (opt->ifindex != 0 && !socket_iface6(sock, opt->ifindex)) {
+            return -ENODEV;
+        }
+        opt->src = net_addr6(buf, 0);
+        return 0;
+    }
+    k_memcpy(&v, buf, sizeof(v));
+    if (v < -1 || v > 255) {
+        return -EINVAL;
+    }
+    if (type == IPV6_HOPLIMIT) {
+        opt->hlim = (int16_t)v;
+    } else {
+        opt->tclass = (int16_t)v;
+    }
+    return 0;
+}
+
+/**
+ * Read the control messages of a sendmsg on the AF_INET or AF_INET6
+ * datagram socket `sock`, the `controllen` bytes at `control`, into `opt`:
+ * SOL_SOCKET's (`tx_control_socket`), then SOL_IP's on an AF_INET socket
+ * (`tx_control_ip`) and SOL_IPV6's on an AF_INET6 one (`tx_control_ip6`).
+ * SOL_UDP's, UDP_SEGMENT among them, are refused on a UDP socket, since no
+ * send here is cut into segments, and a message of another level is passed
+ * over, as Linux passes it. Returns 0, -EINVAL for a header whose length is
+ * short or runs past the buffer, or the errors of the readers.
  */
 static int32_t get_tx_control(const struct socket *sock, uintptr_t control, uint32_t controllen,
                               struct net_txopt *opt)
 {
     uint32_t off = 0;
+    int udp = sock->type == SOCK_DGRAM; /* a ping socket is SOCK_RAW here */
 
     k_memset(opt, 0, sizeof(*opt));
     opt->src = net_addr4(0);
@@ -3591,9 +4462,9 @@ static int32_t get_tx_control(const struct socket *sock, uintptr_t control, uint
     opt->tclass = -1;
     while (control && controllen - off >= cmsg_hdr()) {
         struct kernel_cmsghdr hdr;
+        uintptr_t data;
         uint32_t dlen;
-        uint8_t data[IN6_PKTINFO_LEN];
-        int v;
+        int32_t r = 0;
 
         if (cmsg_get(&hdr, control + off) != 0) {
             return -EFAULT;
@@ -3601,36 +4472,19 @@ static int32_t get_tx_control(const struct socket *sock, uintptr_t control, uint
         if (hdr.cmsg_len < cmsg_hdr() || hdr.cmsg_len > controllen - off) {
             return -EINVAL;
         }
+        data = control + off + cmsg_hdr();
         dlen = (uint32_t)(hdr.cmsg_len - cmsg_hdr());
-        if (hdr.cmsg_level == SOL_IPV6) {
-            uint32_t want = hdr.cmsg_type == IPV6_PKTINFO ? IN6_PKTINFO_LEN : (uint32_t)sizeof(int);
-
-            if ((hdr.cmsg_type != IPV6_PKTINFO && hdr.cmsg_type != IPV6_HOPLIMIT &&
-                 hdr.cmsg_type != IPV6_TCLASS) ||
-                dlen < want) {
-                return -EINVAL;
-            }
-            if (copy_from_user(data, (const void __user *)(control + off + cmsg_hdr()), want) !=
-                0) {
-                return -EFAULT;
-            }
-            if (hdr.cmsg_type == IPV6_PKTINFO) {
-                opt->ifindex = (int)SC_LE32(data + 16);
-                if (opt->ifindex != 0 && !socket_iface6(sock, opt->ifindex)) {
-                    return -ENODEV;
-                }
-                opt->src = net_addr6(data, 0);
-            } else {
-                k_memcpy(&v, data, sizeof(v));
-                if (v < -1 || v > 255) {
-                    return -EINVAL;
-                }
-                if (hdr.cmsg_type == IPV6_HOPLIMIT) {
-                    opt->hlim = (int16_t)v;
-                } else {
-                    opt->tclass = (int16_t)v;
-                }
-            }
+        if (hdr.cmsg_level == SOL_SOCKET) {
+            r = tx_control_socket(sock, hdr.cmsg_type, data, dlen, opt);
+        } else if (hdr.cmsg_level == SOL_UDP && udp) {
+            r = -EINVAL;
+        } else if (hdr.cmsg_level == SOL_IP && sock->family == AF_INET) {
+            r = tx_control_ip(hdr.cmsg_type, data, dlen, opt);
+        } else if (hdr.cmsg_level == SOL_IPV6 && sock->family == AF_INET6) {
+            r = tx_control_ip6(sock, hdr.cmsg_type, data, dlen, opt);
+        }
+        if (r != 0) {
+            return r;
         }
         if (cmsg_align((uint32_t)hdr.cmsg_len) >= controllen - off) {
             break;
@@ -3925,10 +4779,10 @@ static int32_t recvmsg_dgram(fd_entry_t *entry, const struct kernel_msghdr *hdr,
  * `recvmsg`, not `read` so that it can look for `PACKET_AUXDATA` in the control
  * data, and finding none it verifies the UDP checksum itself. So the scatter
  * half is the whole of the work here. The control buffer is answered with a
- * length of zero, the true answer, but on an AF_INET6 UDP or raw socket that
- * asked for IPV6_PKTINFO, IPV6_HOPLIMIT or IPV6_TCLASS, or an AF_INET one that
- * asked for IP_RECVTTL (`put_rx_control`); a message that does not fit sets
- * MSG_CTRUNC, and the buffer is checked before the datagram is taken.
+ * length of zero, the true answer, but on a socket that asked for control
+ * messages (`rx_control`), which `put_rx_control` writes; a message that
+ * does not fit sets MSG_CTRUNC, and the buffer is checked before the
+ * datagram is taken.
  *
  * A datagram longer than the buffers is cut, and `msg_flags` says so with
  * MSG_TRUNC; with MSG_TRUNC in `flags` the call answers the datagram's whole
@@ -4097,27 +4951,84 @@ static int32_t sendmsg_stream(int fd, uintptr_t iov_user, uint32_t iovlen, int f
     return (int32_t)total;
 }
 
+/** The control messages of the sendmsg header `hdr` on `sock`, into
+ * `*txopt` with `*opt` pointing at it, or `*opt` NULL when none apply: on
+ * an AF_INET or AF_INET6 socket that is not a stream (`get_tx_control`).
+ * Returns 0, -EINVAL for a control length past 2^31 - 1, or the errors of
+ * `get_tx_control`. */
+static int32_t sendmsg_control(const struct socket *sock, const struct kernel_msghdr *hdr,
+                               struct net_txopt *txopt, const struct net_txopt **opt)
+{
+    int32_t rc;
+
+    *opt = 0;
+    if ((sock->family != AF_INET && sock->family != AF_INET6) || sock->type == SOCK_STREAM ||
+        !hdr->msg_control || hdr->msg_controllen == 0) {
+        return 0;
+    }
+    if (hdr->msg_controllen > 0x7FFFFFFFu) {
+        return -EINVAL;
+    }
+    rc = get_tx_control(sock, hdr->msg_control, (uint32_t)hdr->msg_controllen, txopt);
+    if (rc == 0) {
+        *opt = txopt;
+    }
+    return rc;
+}
+
+/** Gather the `count` buffers of the copied vector `iov` into one block
+ * of the heap, `*out`, with their bytes, at most `most`, in `*total`; the
+ * caller frees the block. Returns 0, -EMSGSIZE past `most`, -ENOMEM, or
+ * -EFAULT for a buffer that cannot be read. */
+static int32_t sendmsg_gather(const struct kernel_iovec *iov, uint32_t count, uint32_t most,
+                              uint8_t **out, uint32_t *total)
+{
+    uint32_t i, n = 0;
+
+    *out = NULL;
+    *total = 0;
+    for (i = 0; i < count; i++) {
+        if (iov[i].iov_len > most - n) {
+            return -EMSGSIZE;
+        }
+        n += (uint32_t)iov[i].iov_len;
+    }
+    *out = kmalloc(n ? n : 1u);
+    if (!*out) {
+        return -ENOMEM;
+    }
+    for (i = 0; i < count; i++) {
+        if (copy_from_user(*out + *total, (const void __user *)iov[i].iov_base, iov[i].iov_len) !=
+            0) {
+            return -EFAULT;
+        }
+        *total += (uint32_t)iov[i].iov_len;
+    }
+    return 0;
+}
+
 /**
- * sendmsg(2) on an AF_INET, packet or netlink socket: the caller's buffers in
- * order, as one send. A stream sends them one after another and stops at the
- * first that goes short; a UDP or netlink socket gathers at most eight into
- * one datagram, of at most 65535 bytes or `NETLINK_SEND_MAX`; a raw or packet
- * socket takes one buffer. On an AF_INET6 UDP or raw socket the control
- * messages IPV6_PKTINFO, IPV6_HOPLIMIT and IPV6_TCLASS apply to this send
- * alone (`get_tx_control`); elsewhere control messages carry nothing and
- * are ignored. Returns the bytes sent, a stream's count before a failure,
+ * sendmsg(2) on an AF_INET, AF_INET6, packet or netlink socket: the
+ * caller's buffers in order, as one send. A stream sends them one after
+ * another and stops at the first that goes short; a UDP or netlink socket
+ * gathers up to IOV_MAX_LOCAL, Linux's 1024, into one datagram, of at most
+ * 65535 bytes or `NETLINK_SEND_MAX`; a raw or packet socket takes one
+ * buffer. On a UDP or raw socket of either family the control messages
+ * apply to this send alone (`get_tx_control`); on another socket they are
+ * passed over. Returns the bytes sent, a stream's count before a failure,
  * or -errno: -EMSGSIZE for too many buffers or bytes, -EOPNOTSUPP for more
- * than one buffer on a raw or packet socket, or an error of
- * `get_tx_control`.
+ * than one buffer on a raw or packet socket, -ENOMEM for a vector past
+ * eight buffers or the gathered datagram, or an error of `get_tx_control`.
  */
 static int32_t do_sendmsg(int fd, uintptr_t msg_ptr, int flags)
 {
     struct kernel_msghdr hdr;
     struct net_txopt txopt;
     const struct net_txopt *opt = 0;
-    struct kernel_iovec iov[8];
-    uint8_t *gathered;
+    struct kernel_iovec local[8], *iov = local;
+    uint8_t *gathered = NULL;
     fd_entry_t *entry;
+    struct socket *sock;
     uintptr_t iov_user, name_ptr;
     uint32_t iovlen, namelen, i, total = 0;
     int32_t rc;
@@ -4129,6 +5040,7 @@ static int32_t do_sendmsg(int fd, uintptr_t msg_ptr, int flags)
     if (!entry || entry->type != FD_TYPE_SOCKET || !entry->sock) {
         return not_a_socket(entry);
     }
+    sock = entry->sock;
     name_ptr = hdr.msg_name;
     namelen = (uint32_t)hdr.msg_namelen;
     iov_user = hdr.msg_iov;
@@ -4136,68 +5048,49 @@ static int32_t do_sendmsg(int fd, uintptr_t msg_ptr, int flags)
         return -EMSGSIZE;
     }
     iovlen = (uint32_t)hdr.msg_iovlen;
-    if (cut_off(entry->sock)) {
+    if (cut_off(sock)) {
         return -ENETUNREACH;
     }
-    if (entry->sock->family == AF_INET6 && entry->sock->type != SOCK_STREAM && hdr.msg_control &&
-        hdr.msg_controllen > 0) {
-        if (hdr.msg_controllen > 0x7FFFFFFFu) {
-            return -EINVAL;
-        }
-        rc = get_tx_control(entry->sock, hdr.msg_control, (uint32_t)hdr.msg_controllen, &txopt);
-        if (rc != 0) {
-            return rc;
-        }
-        opt = &txopt;
+    rc = sendmsg_control(sock, &hdr, &txopt, &opt);
+    if (rc != 0) {
+        return rc;
     }
-    if (entry->sock->type == SOCK_STREAM) {
+    if (sock->type == SOCK_STREAM) {
         return sendmsg_stream(fd, iov_user, iovlen, flags);
     }
-    if (iovlen > sizeof(iov) / sizeof(iov[0])) {
-        return -EMSGSIZE;
+    if (iovlen > sizeof(local) / sizeof(local[0])) {
+        iov = kmalloc((size_t)iovlen * sizeof(*iov));
+        if (!iov) {
+            return -ENOMEM;
+        }
     }
-    for (i = 0; i < iovlen; i++) {
+    rc = 0;
+    for (i = 0; i < iovlen && rc == 0; i++) {
         if (iov_fetch(&iov[i], iov_user, i) != 0) {
-            return -EFAULT;
+            rc = -EFAULT;
         }
     }
-    if (iovlen == 1 || entry->sock->type != SOCK_DGRAM ||
-        (entry->sock->family != AF_INET && entry->sock->family != AF_INET6 &&
-         entry->sock->family != AF_NETLINK)) {
-        if (iovlen > 1) {
-            return -EOPNOTSUPP;
-        }
-        return do_sendto_opt(fd, iovlen ? iov[0].iov_base : 0u,
-                             iovlen ? (int)USER_RW_LEN(iov[0].iov_len) : 0, flags, name_ptr,
-                             (int)namelen, opt);
+    if (rc == 0 &&
+        (iovlen == 1 || sock->type != SOCK_DGRAM ||
+         (sock->family != AF_INET && sock->family != AF_INET6 && sock->family != AF_NETLINK))) {
+        rc = iovlen > 1 ? -EOPNOTSUPP
+                        : do_sendto_opt(fd, iovlen ? iov[0].iov_base : 0u,
+                                        iovlen ? (int)USER_RW_LEN(iov[0].iov_len) : 0, flags,
+                                        name_ptr, (int)namelen, opt);
+        goto out;
     }
-    for (i = 0; i < iovlen; i++) {
-        uint32_t most = entry->sock->family == AF_NETLINK ? NETLINK_SEND_MAX : 0xFFFFu;
-
-        if (iov[i].iov_len > most - total) {
-            return -EMSGSIZE;
-        }
-        total += (uint32_t)iov[i].iov_len;
-    }
-    gathered = kmalloc(total ? total : 1u);
-    if (!gathered) {
-        return -ENOMEM;
-    }
-    total = 0;
-    for (i = 0; i < iovlen; i++) {
-        if (copy_from_user(gathered + total, (const void __user *)iov[i].iov_base,
-                           iov[i].iov_len) != 0) {
-            kfree(gathered);
-            return -EFAULT;
-        }
-        total += (uint32_t)iov[i].iov_len;
-    }
-    if (entry->sock->family == AF_NETLINK) {
-        rc = netlink_send_held(entry->sock, gathered, total, name_ptr, (int)namelen);
-    } else {
+    rc = sendmsg_gather(iov, iovlen, sock->family == AF_NETLINK ? NETLINK_SEND_MAX : 0xFFFFu,
+                        &gathered, &total);
+    if (rc == 0 && sock->family == AF_NETLINK) {
+        rc = netlink_send_held(sock, gathered, total, name_ptr, (int)namelen);
+    } else if (rc == 0) {
         rc = udp_sendto(entry, gathered, (int)total, name_ptr, (int)namelen, opt);
     }
+out:
     kfree(gathered);
+    if (iov != local) {
+        kfree(iov);
+    }
     return rc;
 }
 

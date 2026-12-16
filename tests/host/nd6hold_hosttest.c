@@ -277,6 +277,25 @@ struct netdev *netdev_at(int n)
     return n == 0 ? &card : 0;
 }
 
+/** The model's interface of index `index`, of its only namespace. */
+struct netdev *netdev_seen_by_index(int index)
+{
+    return netdev_by_index(index);
+}
+
+/** The model has only the first network namespace, NULL. */
+const struct netns *net_ns_here(void)
+{
+    return 0;
+}
+
+/** The model has no `lo`. */
+struct netdev *netif_lo_of(const struct netns *ns)
+{
+    (void)ns;
+    return 0;
+}
+
 int netdev_count(void)
 {
     return 1;

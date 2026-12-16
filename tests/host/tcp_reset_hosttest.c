@@ -28,6 +28,7 @@
  * twelve bytes 00 to 0b, so the hash of every connection here is a constant
  * the test states.
  * host-deps: rach2/sys/tick.c
+ * host-deps: rach2/sys/network/net_hook.c
  */
 
 extern int printf(const char *fmt, ...);

@@ -5,12 +5,12 @@
 #
 # Both tarballs are pinned in vendor/gnu/sources-extra.txt, and
 # vendor/gnu/fetch.sh downloads each once into vendor/gnu/downloads/ and
-# checks its digest. FreeRDP takes ntlm-session-key.patch beside this
-# script. The build has the server and its channels, the client library
-# that the tests' client links, WinPR's tools, OpenSSL for TLS, and
-# OpenH264; no client with a window, no sound system and no library the
-# server does not use, so that the host needs only a compiler, CMake, Ninja,
-# and OpenSSL's and zlib's headers. WinPR converts Unicode with its own
+# checks its digest. FreeRDP takes the patches beside this script,
+# which the Readme describes. The build has the server and its channels, the
+# client library that the tests' client links, WinPR's tools, OpenSSL for
+# TLS, and OpenH264; no client with a window, no sound system and no library
+# the server does not use, so that the host needs only a compiler, CMake,
+# Ninja, and OpenSSL's and zlib's headers. WinPR converts Unicode with its own
 # tables, which spares ICU.
 #
 # The result is staged under build/vendor/freerdp/: bin/, include/, lib/ and
@@ -65,7 +65,9 @@ make -s -C "$WORK/openh264-$OPENH264_VERSION" -j"$JOBS" USE_ASM=No BUILDTYPE=Rel
 echo "freerdp: building FreeRDP $FREERDP_VERSION"
 tar xzf "$FREERDP_TAR" -C "$WORK"
 SRC="$WORK/freerdp-$FREERDP_VERSION"
-(cd "$SRC" && patch -s -p1 <"$SCRIPT_DIR/ntlm-session-key.patch")
+for change in ntlm-session-key openh264-skip channel-length avc444v2-width; do
+    (cd "$SRC" && patch -s -p1 <"$SCRIPT_DIR/$change.patch")
+done
 PKG_CONFIG_PATH="$STAGE/lib/pkgconfig" cmake -S "$SRC" -B "$WORK/build" -G Ninja \
     -DCMAKE_BUILD_TYPE=RelWithDebInfo \
     -DCMAKE_INSTALL_PREFIX="$STAGE" -DCMAKE_INSTALL_LIBDIR=lib \

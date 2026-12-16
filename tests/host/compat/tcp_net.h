@@ -133,8 +133,8 @@ uint32_t ip6_path_mtu(const struct netdev *nd, const uint8_t *dst)
 }
 
 /** Refuse IPv6 output, which these IPv4 fixtures never request. */
-int ip6_tx(const uint8_t *src, const uint8_t *dst, int scope, uint8_t nh, const uint8_t *data,
-           uint16_t len, uint8_t hops)
+int ip6_tx_opts(const uint8_t *src, const uint8_t *dst, int scope, uint8_t nh, const uint8_t *data,
+                uint16_t len, uint8_t hops, int opts)
 {
     (void)src;
     (void)dst;
@@ -143,7 +143,46 @@ int ip6_tx(const uint8_t *src, const uint8_t *dst, int scope, uint8_t nh, const 
     (void)data;
     (void)len;
     (void)hops;
+    (void)opts;
     return -ENETUNREACH;
+}
+
+/** The hop limit of an IPv6 send, which these fixtures never make. */
+uint8_t socket_hops6(const struct socket *sock, const uint8_t *dst, int scope)
+{
+    (void)sock;
+    (void)dst;
+    (void)scope;
+    return IP6_HOP_LIMIT_DEFAULT;
+}
+
+/** Give an accepted connection's socket its listener's options, as
+ * socket.c's `socket_take_options` gives them. */
+void socket_take_options(struct socket *to, const struct socket *from)
+{
+    to->keepalive = from->keepalive;
+    to->keepidle = from->keepidle;
+    to->keepintvl = from->keepintvl;
+    to->keepcnt = from->keepcnt;
+    to->user_timeout = from->user_timeout;
+    to->bound_device = from->bound_device;
+    to->reuseaddr = from->reuseaddr;
+    to->mark = from->mark;
+    to->rcvbuf = from->rcvbuf;
+    to->sndbuf = from->sndbuf;
+    to->priority = from->priority;
+    to->linger_on = from->linger_on;
+    to->linger = from->linger;
+    to->rcvtimeo = from->rcvtimeo;
+    to->sndtimeo = from->sndtimeo;
+    to->sockflags = from->sockflags;
+    to->rxopt = from->rxopt;
+    to->rxopt4 = from->rxopt4;
+    to->ip_ttl = from->ip_ttl;
+    to->tos = from->tos;
+    to->hops6 = from->hops6;
+    to->tclass6 = from->tclass6;
+    to->pmtudisc = from->pmtudisc;
 }
 
 #endif

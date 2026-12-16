@@ -6,7 +6,9 @@
 /*
  * ip: the IPv4 layer, which every ICMP, UDP and TCP message travels in. A
  * received datagram is checked, reassembled when it came in fragments
- * (ipfrag.c), and given to its protocol. A datagram sent has a 20-byte
+ * (ipfrag.c), and given to its protocol, or, when it is for another host
+ * and its card forwards, sent on toward that host (`ip_forward`, ip.c). A
+ * datagram sent has a 20-byte
  * header with no options, and leaves by its route, by broadcast, or round
  * the loopback backlog when it is addressed to this machine. One within its
  * path MTU carries DF, as Linux's path MTU discovery sends it; a larger
@@ -77,13 +79,15 @@ int ip_source_on(uint32_t dst, int ifindex, uint32_t *src);
  * ring.
  *
  * A datagram with a bad version, header length, total length or header
- * checksum is dropped, and so is one addressed to neither an address of an
- * interface nor a broadcast; an interface with no address holds none, so
- * 0.0.0.0 is nobody's. Options are skipped. A datagram from the wire is
- * also dropped when it is addressed to 127/8, as Linux drops it, or its
- * source is an address of this machine or in 127/8. A broadcast is given to
- * UDP alone. A fragment goes to `ip_frag_input`, which gives the datagram it
- * completes to `ip_deliver`, as an accepted whole datagram is given.
+ * checksum is dropped. One addressed to neither an address of an interface
+ * nor a broadcast is forwarded when it came from a card that forwards, as
+ * ip.c's `ip_forward` says, and dropped otherwise; an interface with no
+ * address holds none, so 0.0.0.0 is nobody's. Options are skipped. A
+ * datagram from the wire is also dropped when it is addressed to 127/8, as
+ * Linux drops it, or its source is an address of this machine or in 127/8.
+ * A broadcast is given to UDP alone. A fragment goes to `ip_frag_input`,
+ * which gives the datagram it completes to `ip_deliver`, as an accepted
+ * whole datagram is given.
  *
  * Each datagram counts in `net_mib` as received, and a dropped one by its
  * reason; a multicast datagram, for a group no socket here can join, counts
@@ -96,6 +100,11 @@ void ip_rx(const uint8_t *data, uint16_t len, int from_loopback);
  * IPv6, 0 for a datagram off the loopback backlog and outside a receive. A
  * TCP connection bound to a card takes segments that came by it alone. */
 extern int ip_rx_ifindex;
+
+/* Whether that frame was sent to the card's own station address, or came
+ * by an interface of IP datagrams (`l3`), Linux's PACKET_HOST: only such a
+ * datagram is forwarded. */
+extern int ip_rx_to_host;
 
 /**
  * Give the accepted, whole datagram of `total_len` bytes at `data` to its
@@ -178,24 +187,27 @@ int ip_tx_from(uint32_t src, uint32_t dst_ip, uint8_t proto, const uint8_t *payl
  * the path MTU (`ip_path_mtu`), or the interface's under
  * IP_PMTUDISC_INTERFACE and OMIT, leaves in fragments, each a multiple of 8
  * bytes of the payload but the last, all with one identification and none
- * with DF, counted in FragOKs and FragCreates. A whole datagram to a card
- * meets the packet hooks of LOCAL_OUT and POST_ROUTING (net_hook.h) before
- * it leaves.
+ * with DF, counted in FragOKs and FragCreates. Every datagram, to a card or
+ * to this machine, meets the packet hooks of LOCAL_OUT and POST_ROUTING
+ * (net_hook.h) whole, before it is cut into fragments or put on the
+ * loopback backlog, and one whose destination LOCAL_OUT changed is routed
+ * again.
  *
  * Returns 0 when the datagram left, went onto the loopback backlog, waits
  * for ARP, or a packet hook took it: a datagram send promises no delivery.
  * Returns -EPERM when a packet hook dropped it, as Linux's ip_local_out
- * does. Returns a negative errno
+ * does, or when the policy of the sending socket's cgroup (`ip_group`)
+ * refused it, as its ip_finish_output does. Returns a negative errno
  * for what the caller must hear about: -EMSGSIZE for a payload past
  * IP_PAYLOAD_MAX, or past the MTU under IP_PMTUDISC_DO or PROBE, counted
  * in FragFails; -ENETUNREACH for a destination with no route, -ENOBUFS when
  * no memory holds a datagram for the loopback backlog or the driver did not
  * take a frame; -EOPNOTSUPP for a broadcast of
  * anything but UDP; and -EINVAL for a datagram from 127/8 to an address
- * that is not this machine's, which no card may carry.
- * In a network namespace other than the first (`ip_ns`), only 127/8 is
- * reached, and only while the namespace's `lo` is up with its address;
- * anything else is -ENETUNREACH.
+ * that is not this machine's, which no card may carry. A datagram is sent in
+ * the network namespace `ip_ns`, by its interfaces, routes and rules; in a
+ * namespace other than the first, 127/8 is reached only while the
+ * namespace's `lo` is up with its address, and is -ENETUNREACH otherwise.
  *
  * A datagram is built in a buffer of this file's, so the caller has
  * interrupts off (`net_lock` in a system call).
@@ -209,18 +221,20 @@ struct netdev;
 /**
  * The largest datagram, header included, that may leave by `out` for `dst`
  * without being fragmented: `out`'s MTU, or less when a
- * fragmentation-needed report has lowered the path's estimate for `dst`
- * within the last ten minutes (`ip_pmtu_lower`); NETDEV_LOOPBACK_MTU for a
- * NULL `out`, the loopback backlog. Called with interrupts off.
+ * fragmentation-needed report has lowered the path's estimate for `dst` in
+ * the network namespace `ip_ns` within the last ten minutes
+ * (`ip_pmtu_lower`); NETDEV_LOOPBACK_MTU for a NULL `out`, the loopback
+ * backlog. Called with interrupts off.
  */
 uint32_t ip_path_mtu(const struct netdev *out, uint32_t dst);
 
 /**
  * Take the MTU `mtu` a fragmentation-needed report gave for the path to
- * `dst` (RFC 1191). An MTU below IP_PMTU_MIN counts as IP_PMTU_MIN, and the
- * path's estimate only falls, never rises, until it ages out ten minutes
- * after it last fell. The table holds 16 destinations, and a new one takes
- * the place of the one nearest its end. Called with interrupts off.
+ * `dst` in the network namespace `ip_ns` (RFC 1191). An MTU below
+ * IP_PMTU_MIN counts as IP_PMTU_MIN, and the path's estimate only falls,
+ * never rises, until it ages out ten minutes after it last fell. The table
+ * holds 16 destinations, and a new one takes the place of the one nearest
+ * its end. Called with interrupts off.
  */
 void ip_pmtu_lower(uint32_t dst, uint32_t mtu);
 
@@ -239,6 +253,7 @@ void ip_hold_resolved(struct netdev *nd, uint32_t hop, const uint8_t *mac);
  * off, from `arp_flush` and `arp_forget_dev`. */
 void ip_hold_forget(struct netdev *nd);
 
+struct cgroup;
 struct netns;
 
 /*
@@ -257,23 +272,45 @@ struct netns;
  * `mark` is the sending socket's mark, Linux's SO_MARK, which the route
  * lookups of IPv4 and IPv6 read (`netdev_route_lookup`, `route6_lookup`)
  * and a packet hook sees (net_hook.h); 0 for a socket with none and for a
- * datagram the stack makes itself. The sender sets it beside `ns`.
+ * datagram the stack makes itself. The sender sets it beside `ns`, and the
+ * loopback backlog keeps it with each datagram it holds.
  *
- * Both are set only with interrupts off, and back to what they were before
+ * `tos` is the type of service of the IPv4 datagrams the sender builds,
+ * Linux's IP_TOS, which `ip_header` writes; 0 for a socket with none and
+ * for a datagram the stack makes itself.
+ *
+ * `group` is the cgroup of the sending socket, whose policy judges the
+ * datagram (`net_group_refuses_tx`, net_hook.h), NULL for a datagram the stack
+ * makes itself. The sender sets it before its call, which takes it and
+ * leaves NULL, so that what the stack sends of its own on the way, a
+ * neighbour's solicitation, is not judged as the socket's.
+ *
+ * `rx_mark` is the mark of the datagram `ip_rx` is receiving: the one the
+ * loopback backlog kept, or 0 from a card, as the hooks of PRE_ROUTING
+ * leave it, which the hooks of LOCAL_IN see.
+ *
+ * Each is set only with interrupts off, and back to what it was before
  * interrupts are on again.
  */
 struct ip_tx_context {
     const struct netns *ns;
     uint32_t mark;
+    uint8_t tos;
+    struct cgroup *group;
+    uint32_t rx_mark;
 };
 
 /** The running processor's context. Called with interrupts off. */
 struct ip_tx_context *ip_tx_here(void);
 
-/* The running processor's namespace and mark, as `ip_tx_context` says; each
- * is an lvalue that a sender sets and puts back. */
-#define ip_ns   (ip_tx_here()->ns)
-#define ip_mark (ip_tx_here()->mark)
+/* The running processor's namespace, mark, type of service, socket's cgroup
+ * and receiving mark, as `ip_tx_context` says; each is an lvalue that a
+ * sender sets and puts back. */
+#define ip_ns      (ip_tx_here()->ns)
+#define ip_mark    (ip_tx_here()->mark)
+#define ip_tos     (ip_tx_here()->tos)
+#define ip_group   (ip_tx_here()->group)
+#define ip_rx_mark (ip_tx_here()->rx_mark)
 
 /** Drop the datagrams on the loopback backlog of the network namespace `ns`,
  * which has ended, so that none reaches a namespace made at its address

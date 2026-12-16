@@ -140,7 +140,7 @@ struct netdev;
 
 struct netns {
     struct ns_common c;
-    /* The namespace's own `lo` (netif_ns_lo), from the heap; NULL in the
+    /* The namespace's own `lo` (netif_lo_of), from the heap; NULL in the
      * first, whose interfaces are the machine's. */
     struct netdev *lo;
 };
@@ -423,8 +423,10 @@ void ns_release(process_t *p);
  * controls vhangup; CAP_SYS_RAWIO, with CAP_SYS_ADMIN, both in the first
  * user namespace, a write of an IOMMU group's type; CAP_CHECKPOINT_RESTORE,
  * as CAP_SYS_ADMIN does, a write of kernel/ns_last_pid; CAP_NET_ADMIN, held
- * in the first user namespace, a write of /proc/sys/net; CAP_SYS_RESOURCE
- * in a user namespace, a write of its /proc/sys/user limits. */
+ * in the first user namespace, a write of /proc/sys/net, and CAP_NET_RAW or
+ * CAP_NET_ADMIN, held in the user namespace that owns a socket's network
+ * namespace, its SO_MARK and a SO_PRIORITY above 6; CAP_SYS_RESOURCE in a
+ * user namespace, a write of its /proc/sys/user limits. */
 
 /** Word `i`, 0 or 1, of `p`'s permitted set: the stored one once a call has
  * changed its capabilities (`caps_own`), and before that every capability
@@ -608,9 +610,10 @@ void ns_start(void);
 void net_ns_gone(struct netns *ns);
 
 /** The `lo` of `ns`, a new network namespace, down and with no address, as
- * Linux makes one, from the heap, with the namespace's first routing rules:
- * the namespace frees it with `kfree` when it ends. NULL when memory is
- * short (network/netif.c). */
+ * Linux makes one, from the heap, with the namespace's first routing rules
+ * and its own IPv4 and IPv6 settings of `all` and `default`
+ * (`netconf_ns_start`, `nd6_ns_start`): the namespace frees it with `kfree`
+ * when it ends. NULL when memory is short (network/netif.c). */
 struct netdev *netif_ns_lo_new(const struct netns *ns);
 
 /** The end of the IPC namespace `ns`: its semaphore sets and message queues

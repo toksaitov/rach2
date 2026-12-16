@@ -72,6 +72,43 @@
 #define SOCK_RX_TSTAMPNS 0x40
 #define SOCK_RX_TSNEW    0x80
 
+/* The bits of `rxopt4`, the ancillary data an AF_INET socket's receives
+ * give beside IP_RECVTTL's: IP_PKTINFO, the interface a datagram came in
+ * on, the local address a reply goes from and its destination; and
+ * IP_RECVTOS, its type of service. */
+#define SOCK_RX4_PKTINFO 0x1
+#define SOCK_RX4_TOS     0x2
+
+/* The bits of `sockflags`: SO_DEBUG, SO_OOBINLINE and SO_PASSCRED as a
+ * socket of any family keeps them, though only a netlink socket's receives
+ * carry credentials (`rxopt`); TCP_NODELAY and TCP_CORK of a stream
+ * (`tcp_output`); whether SO_SNDBUF and SO_RCVBUF were set, which then
+ * bound a stream's queue and window; SO_RXQ_OVFL, with which a receive
+ * reports the datagrams the queue dropped (`drops`); and SO_REUSEPORT,
+ * with which UDP sockets of one owner share a port (`udp_bind`). */
+#define SOCK_F_DEBUG     0x001
+#define SOCK_F_OOBINLINE 0x002
+#define SOCK_F_PASSCRED  0x004
+#define SOCK_F_NODELAY   0x008
+#define SOCK_F_CORK      0x010
+#define SOCK_F_SNDBUF    0x020
+#define SOCK_F_RCVBUF    0x040
+#define SOCK_F_RXQ_OVFL  0x080
+#define SOCK_F_REUSEPORT 0x100
+
+/* Linux's default SO_SNDBUF of a datagram socket, `net.core.wmem_default`,
+ * and of a stream, `tcp_wmem`'s middle value; the most SO_SNDBUF takes,
+ * `wmem_max`, before it doubles it; and the least it leaves, Linux's
+ * SOCK_MIN_SNDBUF. */
+#define SOCK_SNDBUF_DEFAULT 212992
+#define SOCK_SNDBUF_STREAM  16384
+#define SOCK_SNDBUF_MAX     212992
+#define SOCK_SNDBUF_MIN     4608
+
+/* A time limit of SO_RCVTIMEO or SO_SNDTIMEO that waits not at all, as a
+ * negative one does on Linux; 0 is no limit. */
+#define SOCK_TIMEO_NOW 0xFFFFFFFFFFFFFFFFull
+
 /*
  * What the network layer saw of a datagram it delivered to a UDP or raw
  * socket, kept beside the datagram for the ancillary data of `recvmsg`.
@@ -85,17 +122,21 @@ struct net_rxinfo {
     int16_t tclass;   /* its traffic class, or -1 when not known */
     int64_t tsec;     /* when it was queued, by `rtc_realtime`: seconds */
     int32_t tnsec;    /* and nanoseconds */
+    uint32_t drops;   /* the socket's `drops` when it was queued */
 };
 
 /*
- * What one send asks beyond the socket's options: the IPV6_PKTINFO,
- * IPV6_HOPLIMIT and IPV6_TCLASS control messages of `sendmsg`.
+ * What one send asks beyond the socket's options: the control messages of
+ * `sendmsg`, IPV6_PKTINFO, IPV6_HOPLIMIT and IPV6_TCLASS, or IP_PKTINFO,
+ * IP_TTL and IP_TOS, and SO_MARK.
  */
 struct net_txopt {
     net_addr_t src; /* the source to send from; unspecified for the usual */
     int ifindex;    /* the interface to leave by, or 0 */
-    int16_t hlim;   /* the hop limit, or -1 for the socket's */
-    int16_t tclass; /* the traffic class, or -1 for the socket's */
+    int16_t hlim;   /* the hop limit or TTL, or -1 for the socket's */
+    int16_t tclass; /* the traffic class or type of service, -1 for the socket's */
+    uint32_t mark;  /* the mark, when `marked`, in place of the socket's */
+    uint8_t marked;
 };
 
 /*
@@ -155,7 +196,9 @@ void sock_dgq_flush(struct sock_dgq *q);
  * `len`, or -1 when `q` is empty. Called under `net_lock`. */
 int sock_dgq_peek(const struct sock_dgq *q, uint32_t offset, uint8_t *buf, int len);
 
-struct tcb; /* defined in tcp/tcp.h */
+struct cgroup;       /* defined in ../../proc/cgroup */
+struct tcb;          /* defined in tcp/tcp.h */
+struct sock_fprog_k; /* defined in sockfilter.h */
 
 typedef struct socket {
     struct socket *next; /* the list of live sockets */
@@ -329,11 +372,90 @@ typedef struct socket {
      * socket; `net_gone` in socket.c once its namespace has ended. A socket
      * of another reaches only its namespace's `lo` (`socket_ns_reaches`). */
     const struct netns *ns;
+    /* The cgroup whose policy judges what the socket sends and is given
+     * (`net_group_refuses_rx`, net_hook.h): that of the process that made it,
+     * which a move of the process does not change, as on Linux, or for a
+     * connection accepted its listener's. The socket holds a reference
+     * (`socket_set_group`). NULL for a family the policy does not judge. */
+    struct cgroup *group;
     /* The mark its datagrams and segments carry, Linux's SO_MARK, which a
      * send puts in `ip_mark` (ip.h) for the route lookup and the packet
      * hooks; 0 for none. A connection accepted takes its listener's. */
     uint32_t mark;
+
+    /* The other options the socket keeps (syscall_net.c): `rxopt4`, the
+     * SOCK_RX4_* bits; `tos`, IP_TOS, the type of service of its IPv4
+     * datagrams and segments; `sockflags`, the SOCK_F_* bits; `sndbuf`,
+     * SO_SNDBUF as Linux keeps it, doubled; `priority`, SO_PRIORITY, which
+     * orders nothing here, where no queue stands before a card's driver;
+     * `linger_on` and `linger`, SO_LINGER's switch and seconds, which a
+     * stream's last close obeys (`socket_close`); `rcvtimeo` and
+     * `sndtimeo`, SO_RCVTIMEO and SO_SNDTIMEO in ticks, 0 for none and
+     * SOCK_TIMEO_NOW for no wait (`socket_deadline`); and `filter`, the
+     * classic BPF program SO_ATTACH_FILTER gave, which every datagram must
+     * pass before it is queued (sockfilter.h), locked against change by
+     * SO_LOCK_FILTER with `filter_locked`. A connection accepted takes its
+     * listener's (`socket_take_options`). `drops` counts the datagrams its
+     * queue had no room for, which SO_RXQ_OVFL reports. */
+    uint8_t rxopt4;
+    uint8_t tos;
+    uint16_t sockflags;
+    uint8_t linger_on;
+    uint8_t filter_locked;
+    int sndbuf;
+    uint32_t priority;
+    uint32_t linger;
+    uint64_t rcvtimeo;
+    uint64_t sndtimeo;
+    struct sock_fprog_k *filter;
+    uint32_t drops;
 } socket_t;
+
+/** Have `sock`, which has none yet, belong to the cgroup `group`, holding a
+ * reference to it until the socket's end; NULL leaves it with none. The
+ * caller holds the big lock. */
+void socket_set_group(struct socket *sock, struct cgroup *group);
+
+/** Give `to`, the socket of a connection the listener `from` accepted, the
+ * options of `from` that a connection inherits on Linux: the keepalive and
+ * its values, the give-up, the interface, the mark, the buffers, the
+ * priority, the linger, the time limits, the flags, the hop limits, the
+ * class or type of service and the cgroup. The caller holds `net_lock`. */
+void socket_take_options(struct socket *to, const struct socket *from);
+
+/** The interface a datagram the IP layer is delivering came in on: the
+ * card's index (`ip_rx_ifindex`), or `lo`'s, of its network namespace,
+ * for one off the loopback backlog. Called with interrupts off. */
+uint32_t socket_rx_ifindex(void);
+
+/**
+ * The deadline of a wait of a call on `sock`, taken once at the call's
+ * start as Linux's sock_rcvtimeo and sock_sndtimeo take the limit: with
+ * `send` SO_SNDTIMEO's, else SO_RCVTIMEO's. 0 for none, SOCK_TIMEO_NOW for
+ * no wait, else the tick at which the wait ends.
+ */
+uint64_t socket_deadline(const struct socket *sock, int send);
+
+/**
+ * Wait on `sock`'s queue until `cond(arg)`, a signal, or the tick
+ * `deadline` (`socket_deadline`), and leave the wait's verdict to the
+ * caller's test of `cond`. Returns 0 when `cond` holds, -EAGAIN when the
+ * deadline passed first or there is no wait (SOCK_TIMEO_NOW), or -EINTR
+ * for a signal, which a wait with a limit does not restart, as Linux's
+ * sock_intr_errno gives -ERESTARTSYS only for a wait with none.
+ */
+int socket_wait(struct socket *sock, int (*cond)(void *), void *arg, uint64_t deadline);
+
+/**
+ * Before the last close of `sock` by a process, obey SO_LINGER as Linux's
+ * tcp_close does: a stream whose linger is on with 0 seconds is reset and
+ * its queued data dropped (`tcp_forget_queued`); with more, and no unread
+ * data, its FIN goes after the queued data and the close waits until the
+ * peer has acknowledged it, the time runs out or a signal comes. Then drop
+ * the reference (`socket_unref`). A process that is exiting does not wait,
+ * as Linux skips the wait for PF_EXITING.
+ */
+void socket_close(struct socket *sock);
 
 /** Whether a bound socket accepts a datagram at the canonical address: one
  * of the datagram's network namespace, `ip_ns`, bound to that address or to
@@ -446,7 +568,8 @@ void socket_unref(struct socket *sock);
  * Queue the UDP payload of `len` bytes at `data`, from `src_ip`:`src_port`,
  * whole, on `sock` and wake its readers. A datagram that finds the queue's
  * budget spent (`sock_dgq`), or that comes from other than the peer of a
- * connected socket, is dropped. Called with interrupts off, from `udp_rx`.
+ * connected socket, is dropped, the first counted in the socket's `drops`.
+ * Called with interrupts off, from `udp_rx`.
  */
 void socket_udp_deliver(struct socket *sock, net_addr_t src_ip, uint16_t src_port,
                         const uint8_t *data, uint16_t len);
@@ -498,9 +621,10 @@ int socket_try_recv(struct socket *sock, uint8_t *buf, int len, net_addr_t *src_
  * which nests.
  */
 
-/** Wait for a datagram. Returns 0, SOCK_RECV_SHUT when the socket was shut
- * for receiving and none is queued, or a negative errno: -EINTR on a
- * signal, or the socket's pending error, which this takes. */
+/** Wait for a datagram, as long as SO_RCVTIMEO allows (`socket_wait`).
+ * Returns 0, SOCK_RECV_SHUT when the socket was shut for receiving and none
+ * is queued, or a negative errno: -EAGAIN when the time ran out, -EINTR on
+ * a signal, or the socket's pending error, which this takes. */
 int socket_dgram_wait(struct socket *sock);
 
 /** Take the socket's pending error: its negative errno, or 0 for none. */
@@ -564,9 +688,10 @@ void socket_tcp_writable(struct socket *sock);
 /**
  * Queue the `len` bytes at `buf` on the stream, waiting for room in the send
  * ring as long as none is free, and for a connection still in its handshake
- * to be established, and return the count queued, never 0 for a nonzero
- * `len`. Returns SOCK_EAGAIN instead of waiting when `nonblock` is set,
- * -EINTR on a signal, the error recorded for a connection that has one, or
+ * to be established, each as long as SO_SNDTIMEO allows from the call's
+ * start, and return the count queued, never 0 for a nonzero `len`. Returns
+ * SOCK_EAGAIN instead of waiting when `nonblock` is set or when the time ran
+ * out, -EINTR on a signal, the error recorded for a connection that has one, or
  * for a socket a shutdown in SYN_SENT left with none, and -EPIPE for one
  * past its handshake and no longer in a sending state or shut for sending.
  * `buf` is a user buffer the caller has brought in (`user_buffer_ok`);
@@ -587,8 +712,9 @@ uint16_t socket_tcp_hold(struct socket *sock, uint32_t offset, const uint8_t *da
  * before them is filled, and wake a reader. */
 void socket_tcp_release(struct socket *sock, uint32_t n);
 /**
- * Wait for stream bytes, the peer's FIN or the connection's end, and copy up
- * to `len` bytes to `buf`. Returns the count copied; 0 at the end of input,
+ * Wait for stream bytes, the peer's FIN or the connection's end, as long as
+ * SO_RCVTIMEO allows, and copy up to `len` bytes to `buf`, or SOCK_EAGAIN
+ * when the time ran out first. Returns the count copied; 0 at the end of input,
  * the FIN with nothing buffered or a block a shutdown detached; with
  * nothing buffered on a reset or closed connection, the error recorded for
  * it or -ECONNRESET; -ENOTCONN for a stream that never connected; -EINTR;
@@ -616,7 +742,8 @@ uint32_t socket_tcp_buffer(struct socket *sock, uint32_t off);
  * (MSG_WAITALL), until more than `have` bytes are queued: 1 when they are;
  * 0 when the input ended, the connection closed or has an error, or the
  * socket has no connection, which the receive leaves for the next call;
- * -EINTR or the wait's error on a signal.
+ * SOCK_EAGAIN when SO_RCVTIMEO's time ran out; -EINTR or the wait's error
+ * on a signal.
  */
 int socket_tcp_wait_more(struct socket *sock, uint32_t have);
 /** Wake every waiter of `sock` on the peer's FIN or the connection's end. */

@@ -1,0 +1,293 @@
+/* /dev/fuse passes complete requests and replies between kernel and daemon. */
+
+#include "device.h"
+#include "connection.h"
+
+#include "../devfs.h"
+#include "../file.h"
+#include "../../lib/kerrno.h"
+#include "../../mm/kheap.h"
+#include "../../mm/usercopy.h"
+#include "../../proc/process.h"
+#include "../../proc/wait_queue.h"
+#include "../krffs.h"
+#include "../../syscall.h"
+#include "../../syscall_internal.h"
+
+#define POLLIN  0x001
+#define POLLOUT 0x004
+#define POLLERR 0x008
+
+/* FUSE_DEV_IOC_CLONE, _IOR(229, 0, uint32_t): serve the connection of the
+ * descriptor whose number the argument holds through this one too. */
+#define FUSE_DEV_IOC_CLONE 0x8004e500u
+
+/* What one open file description of /dev/fuse serves: its own connection
+ * from the open, or another description's after FUSE_DEV_IOC_CLONE. Its
+ * duplicates and passed copies share the record, so a clone moves them
+ * all. */
+struct fuse_dev {
+    struct fuse_conn *fc; /* one reference and one device count */
+};
+
+/** The connection the descriptor `e` of /dev/fuse serves. */
+static struct fuse_conn *dev_conn(const fd_entry_t *e)
+{
+    return ((const struct fuse_dev *)e->priv)->fc;
+}
+
+/** A read may proceed when the transport has work or has shut down. */
+static int device_readable(void *argument)
+{
+    return fuse_conn_readable(argument) != 0;
+}
+
+/** Take the next request of at most `room` bytes for `e`, sleeping for one
+ * unless the description is nonblocking. Return its length with the
+ * message and request in `*in` and `*r`, as `fuse_dequeue` gives them, and
+ * their connection in `*fcp`, or a negative errno. A description that has
+ * a request is past FUSE_DEV_IOC_CLONE, so its connection stays. */
+static int device_take(fd_entry_t *e, uint32_t room, const struct fuse_in **in,
+                       struct fuse_request **r, struct fuse_conn **fcp)
+{
+    int rc;
+
+    for (;;) {
+        *fcp = dev_conn(e);
+        rc = fuse_dequeue(*fcp, room, in, r);
+        if (rc != -EAGAIN || (e->ofd->status_flags & OFD_NONBLOCK)) {
+            return rc;
+        }
+        rc = wq_wait_event_as(fuse_conn_queue(*fcp), device_readable, *fcp, "fuse_dev_do_read");
+        if (rc) {
+            return rc;
+        }
+    }
+}
+
+/** Read one whole request. The transport reference that `device_take`
+ * returns spans the user copy, which can sleep while the original request
+ * is interrupted or aborted. */
+static int32_t device_read(fd_entry_t *e, char __user *buf, uint32_t count)
+{
+    const struct fuse_in *in;
+    struct fuse_request *r;
+    struct fuse_conn *fc;
+    int rc = device_take(e, count, &in, &r, &fc);
+    int error;
+
+    if (rc < 0) {
+        return rc;
+    }
+    error = copy_to_user(buf, in, (uint32_t)rc) ? -EFAULT : 0;
+    fuse_delivered(fc, r, error);
+    return error ? error : rc;
+}
+
+/** Hand a daemon's complete reply, copied into the kernel, to the
+ * connection: the bytes taken or a negative errno. */
+static int32_t device_reply(fd_entry_t *e, const struct fuse_out *out, uint32_t count)
+{
+    int rc = fuse_reply(dev_conn(e), out, out + 1, count - sizeof(*out));
+
+    return rc ? rc : (int32_t)count;
+}
+
+/** Copy a daemon's complete reply before looking up its identity. A user
+ * copy that sleeps keeps no pointer to an outstanding client request. */
+static int32_t device_write(fd_entry_t *e, const char __user *buf, uint32_t count)
+{
+    struct fuse_out *out;
+    int32_t rc;
+
+    if (count < sizeof(*out) || count > FUSE_MESSAGE_MAX) {
+        return -EINVAL;
+    }
+    out = kmalloc(count);
+    if (!out) {
+        return -ENOMEM;
+    }
+    rc = copy_from_user(out, buf, count) ? -EFAULT : device_reply(e, out, count);
+    kfree(out);
+    return rc;
+}
+
+/** Report queued work, room for replies, or the end of the transport. */
+static short device_poll(fd_entry_t *e, short events, struct wait_queue **wq)
+{
+    struct fuse_conn *fc = dev_conn(e);
+    int ready = fuse_conn_readable(fc);
+    short mask;
+
+    if (wq) {
+        *wq = fuse_conn_queue(fc);
+    }
+    if (ready < 0) {
+        return POLLERR;
+    }
+    mask = POLLOUT;
+    if (ready > 0) {
+        mask |= POLLIN;
+    }
+    return (short)(mask & events);
+}
+
+/** Give up the device count and reference of `fc`. The last device of a
+ * connection ends it, as Linux's `fuse_dev_release` does. */
+static void device_leave(struct fuse_conn *fc)
+{
+    if (fuse_conn_device_drop(fc) == 0) {
+        fuse_conn_abort(fc);
+    }
+    fuse_conn_put(fc);
+}
+
+/** The last close of an open file description leaves its connection. */
+static void device_close(fd_entry_t *e)
+{
+    struct fuse_dev *d = e->priv;
+
+    device_leave(d->fc);
+    kfree(d);
+}
+
+/**
+ * FUSE_DEV_IOC_CLONE: serve through `e` the connection of the descriptor
+ * whose number the caller's word at `arg` holds, as libfuse's clone_fd
+ * gives each worker thread a descriptor of its own. The source must be a
+ * /dev/fuse descriptor whose connection a mount has started, and `e` one
+ * that has served nothing yet, as on Linux. 0, -EFAULT, or -EINVAL.
+ */
+static int32_t device_clone(fd_entry_t *e, uintptr_t arg)
+{
+    struct fuse_dev *d = e->priv;
+    fd_entry_t *src;
+    uint32_t oldfd;
+
+    if (get_user_u32(&oldfd, arg) != 0) {
+        return -EFAULT;
+    }
+    src = oldfd <= 0x7fffffffu ? fd_get(current_proc->fds, (int)oldfd) : NULL;
+    if (!src || !fuse_device_is(src) || fuse_conn_readable(dev_conn(src)) == -EPERM ||
+        fuse_conn_readable(d->fc) != -EPERM || !fuse_conn_unused(d->fc)) {
+        return -EINVAL;
+    }
+    fuse_conn_get(dev_conn(src));
+    fuse_conn_device_add(dev_conn(src));
+    device_leave(d->fc);
+    d->fc = dev_conn(src);
+    return 0;
+}
+
+/** The device's one ioctl, FUSE_DEV_IOC_CLONE. */
+static int32_t device_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
+{
+    return request == FUSE_DEV_IOC_CLONE ? device_clone(e, arg) : -ENOTTY;
+}
+
+static const struct file_ops device_ops = {device_read,  device_write, device_poll, device_ioctl,
+                                           device_close, NULL,         NULL,        0};
+
+/** Allocate a fresh connection for an open file description. */
+static int32_t device_open(struct devfs_node *node, struct fd_entry *e, int flags)
+{
+    struct fuse_dev *d = kzalloc(sizeof(*d));
+
+    (void)node;
+    (void)flags;
+    if (!d) {
+        return -ENOMEM;
+    }
+    d->fc = fuse_conn_new(NULL, NULL);
+    if (!d->fc) {
+        kfree(d);
+        return -ENOMEM;
+    }
+    fuse_conn_device_add(d->fc);
+    e->priv = d;
+    return 0;
+}
+
+int fuse_device_register(void)
+{
+    static struct devfs_node node = {"fuse", 10, 229, 0666, &device_ops, device_open, NULL, 0};
+
+    return devfs_node_register(&node);
+}
+
+int fuse_device_is(const struct fd_entry *e)
+{
+    return e && e->ops == &device_ops;
+}
+
+struct fuse_conn *fuse_device_conn(int fd)
+{
+    fd_entry_t *e = fd_get(current_proc->fds, fd);
+
+    if (!fuse_device_is(e) ||
+        (e->flags & (FD_FLAG_READ | FD_FLAG_WRITE)) != (FD_FLAG_READ | FD_FLAG_WRITE)) {
+        return NULL;
+    }
+    fuse_conn_get(dev_conn(e));
+    return dev_conn(e);
+}
+
+int32_t fuse_device_writev(struct fd_entry *e, const struct kernel_iovec *iov, int count,
+                           uint32_t total)
+{
+    struct fuse_out *out;
+    uint32_t at = 0;
+    int32_t rc = 0;
+    int i;
+
+    if (total < sizeof(*out) || total > FUSE_MESSAGE_MAX) {
+        return -EINVAL;
+    }
+    out = kmalloc(total);
+    if (!out) {
+        return -ENOMEM;
+    }
+    for (i = 0; i < count && rc == 0; i++) {
+        if (iov[i].iov_len != 0 &&
+            copy_from_user((char *)out + at, (const void __user *)iov[i].iov_base,
+                           iov[i].iov_len) != 0) {
+            rc = -EFAULT;
+        }
+        at += (uint32_t)iov[i].iov_len;
+    }
+    if (rc == 0) {
+        rc = device_reply(e, out, total);
+    }
+    kfree(out);
+    return rc;
+}
+
+int32_t fuse_device_readv(struct fd_entry *e, const struct kernel_iovec *iov, int count,
+                          uint32_t total)
+{
+    const struct fuse_in *in;
+    struct fuse_request *r;
+    struct fuse_conn *fc;
+    const char *from;
+    uint32_t left;
+    int rc = device_take(e, total, &in, &r, &fc);
+    int error = 0;
+    int i;
+
+    if (rc < 0) {
+        return rc;
+    }
+    from = (const char *)in;
+    left = (uint32_t)rc;
+    for (i = 0; i < count && left && !error; i++) {
+        uint32_t n = iov[i].iov_len < left ? (uint32_t)iov[i].iov_len : left;
+
+        if (n && copy_to_user((void __user *)iov[i].iov_base, from, n) != 0) {
+            error = -EFAULT;
+        }
+        from += n;
+        left -= n;
+    }
+    fuse_delivered(fc, r, error);
+    return error ? error : rc;
+}

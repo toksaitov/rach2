@@ -1,0 +1,15 @@
+diff --git a/libfreerdp/core/server.c b/libfreerdp/core/server.c
+--- a/libfreerdp/core/server.c
++++ b/libfreerdp/core/server.c
+@@ -590,7 +590,10 @@
+ 			if (!size && (flags & CHANNEL_FLAG_LAST))
+ 				newFlags |= CHANNEL_FLAG_LAST;
+ 
+-			const CHANNEL_PDU_HEADER header = { .length = payloadLen, .flags = newFlags };
++			/* the length is the whole message's in each of its chunks, which is what
++			 * ChannelPduTracker checks */
++			const CHANNEL_PDU_HEADER header = { .length = WINPR_ASSERTING_INT_CAST(UINT32, t),
++				                                .flags = newFlags };
+ 
+ 			channel->offset += payloadLen;
+ 			if ((channel->total != t) || (channel->offset > t))

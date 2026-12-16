@@ -60,10 +60,11 @@ uint16_t ip_checksum(const uint8_t *buf, uint16_t len)
 
 /**
  * Run the packet hooks of `point` (net_hook.h) on the received datagram of
- * `*len` bytes at `*data`, which a hook may replace with its own copy.
- * Returns whether the datagram goes on.
+ * `*len` bytes at `*data`, with the packet mark `*mark`, which a hook may
+ * replace with its own copy and its own mark. Returns whether the datagram
+ * goes on.
  */
-static int ip_hooks_rx(int point, const uint8_t **data, uint16_t *len)
+static int ip_hooks_rx(int point, const uint8_t **data, uint16_t *len, uint32_t *mark)
 {
     struct net_pkt pkt;
 
@@ -72,15 +73,18 @@ static int ip_hooks_rx(int point, const uint8_t **data, uint16_t *len)
     pkt.room = 0xFFFFu;
     pkt.in = ip_rx_ifindex;
     pkt.out = 0;
-    pkt.mark = 0;
+    pkt.mark = *mark;
     pkt.ns = ip_ns;
     if (net_hook_run(NET_HOOK_IPV4, point, &pkt) != NET_ACCEPT) {
         return 0;
     }
     *data = pkt.data;
     *len = (uint16_t)pkt.len;
+    *mark = pkt.mark;
     return 1;
 }
+
+static void ip_forward(const uint8_t *data, uint16_t len, uint32_t mark);
 
 /**
  * A broadcast is given to UDP and to nothing else: a DHCP server may answer
@@ -102,7 +106,7 @@ void ip_rx(const uint8_t *data, uint16_t len, int from_loopback)
 {
     uint8_t ihl, proto;
     uint16_t total_len, hdr_len;
-    uint32_t src_ip, dst_ip;
+    uint32_t src_ip, dst_ip, mark = from_loopback ? ip_rx_mark : 0;
     int to_broadcast;
 
     bkl_assert_held();
@@ -135,15 +139,20 @@ void ip_rx(const uint8_t *data, uint16_t len, int from_loopback)
         net_mib.ip_in_hdr_errors++;
         return;
     }
-    if (!ip_hooks_rx(NET_HOOK_PRE_ROUTING, &data, &total_len)) {
+    if (!ip_hooks_rx(NET_HOOK_PRE_ROUTING, &data, &total_len, &mark)) {
         return;
     }
+    ip_rx_mark = mark;
     hdr_len = (uint16_t)((data[0] & 0x0F) * 4);
 
     dst_ip = read32be(data + 16);
     to_broadcast = netdev_is_broadcast(dst_ip);
     if (!netdev_owns(dst_ip) && !to_broadcast && !(from_loopback && IP_IS_LOOPBACK(dst_ip))) {
-        if ((dst_ip & 0xF0000000u) != 0xE0000000u) {
+        if ((dst_ip & 0xF0000000u) == 0xE0000000u) {
+            /* a group no socket here can join */
+        } else if (!from_loopback) {
+            ip_forward(data, total_len, mark);
+        } else {
             net_mib.ip_in_addr_errors++;
         }
         return;
@@ -175,8 +184,9 @@ void ip_deliver(const uint8_t *data, uint16_t total_len, int to_broadcast)
     uint16_t hdr_len;
     uint32_t src_ip, dst_ip;
     uint8_t proto;
+    uint32_t mark = ip_rx_mark;
 
-    if (!ip_hooks_rx(NET_HOOK_LOCAL_IN, &data, &total_len)) {
+    if (!ip_hooks_rx(NET_HOOK_LOCAL_IN, &data, &total_len, &mark)) {
         return;
     }
     hdr_len = (uint16_t)((data[0] & 0x0F) * 4);
@@ -193,8 +203,7 @@ void ip_deliver(const uint8_t *data, uint16_t total_len, int to_broadcast)
         break;
     case IP_PROTO_UDP:
         net_mib.ip_in_delivers++;
-        if (udp_rx(src_ip, dst_ip, data + hdr_len, (uint16_t)(total_len - hdr_len)) != 0 &&
-            !to_broadcast) {
+        if (udp_rx(data, data + hdr_len, (uint16_t)(total_len - hdr_len)) != 0 && !to_broadcast) {
             icmp_unreachable(data, total_len, ICMP_PORT_UNREACH);
         }
         break;
@@ -257,7 +266,8 @@ static void ip_hold_free(struct ip_hold *h)
 }
 
 /**
- * Keep the datagram of the IP header `hdr` and `plen` bytes at `payload`
+ * Keep the datagram of the IP header `hdr`, of the length its IHL gives,
+ * and `plen` bytes at `payload`
  * for `hop` on `out`, in a free slot, or in place of the one held longest
  * when none is free; `mtu` is the most its fragments may be when it leaves,
  * or 0 for one whose sender forbade fragments. A datagram put out of its slot
@@ -268,7 +278,8 @@ static void ip_hold_free(struct ip_hold *h)
 static void ip_hold_put(struct netdev *out, uint32_t hop, const uint8_t *hdr,
                         const uint8_t *payload, uint16_t plen, uint32_t mtu)
 {
-    uint16_t len = (uint16_t)(IP_HDR_SIZE + plen);
+    uint16_t hlen = (uint16_t)((hdr[0] & 0x0F) * 4);
+    uint16_t len = (uint16_t)(hlen + plen);
     uint8_t *copy = kmalloc(len);
 
     struct ip_hold *h = &ip_hold[0];
@@ -295,8 +306,8 @@ static void ip_hold_put(struct netdev *out, uint32_t hop, const uint8_t *hdr,
         net_mib.ip_out_discards++;
         return;
     }
-    k_memcpy(copy, hdr, IP_HDR_SIZE);
-    k_memcpy(copy + IP_HDR_SIZE, payload, plen);
+    k_memcpy(copy, hdr, hlen);
+    k_memcpy(copy + hlen, payload, plen);
     h->out = out;
     h->hop = hop;
     h->since = (uint32_t)kernel_ticks;
@@ -319,8 +330,10 @@ void ip_hold_resolved(struct netdev *nd, uint32_t hop, const uint8_t *mac)
             } else if (h->len <= cut) {
                 ethernet_tx(nd, mac, ETH_TYPE_IP, h->datagram, h->len);
             } else if (h->mtu) {
-                ip_fragment_to(nd, mac, h->datagram, h->datagram + IP_HDR_SIZE,
-                               (uint16_t)(h->len - IP_HDR_SIZE), cut, ip_hold_frag_buf);
+                uint16_t hlen = (uint16_t)((h->datagram[0] & 0x0F) * 4);
+
+                ip_fragment_to(nd, mac, h->datagram, h->datagram + hlen, (uint16_t)(h->len - hlen),
+                               cut, ip_hold_frag_buf);
             } else {
                 net_mib.ip_frag_fails++;
             }
@@ -359,6 +372,8 @@ struct loop_dgram {
     struct loop_dgram *next;
     const struct netns *ns; /* the namespace it is delivered in, `ip_ns` when put */
     int ifindex;            /* IPv6: the card it is received as by, 0 for `lo` */
+    uint32_t mark;          /* its packet mark, `ip_mark` when put, which its
+                               receive's hooks see */
     uint32_t len;           /* its bytes, which follow; 0 once `ip_loop_ns_gone` dropped it */
 };
 static struct loop_dgram *loop_first, *loop_last;
@@ -385,7 +400,7 @@ static struct {
     uint32_t squeezed;
 } loop_softnet[NR_CPUS];
 
-/* Each processor's namespace and mark (ip.h). */
+/* Each processor's namespace, mark and type of service (ip.h). */
 static struct ip_tx_context ip_tx_contexts[NR_CPUS];
 
 struct ip_tx_context *ip_tx_here(void)
@@ -403,26 +418,42 @@ static uint32_t loop_peak;
  * reply onto the backlog cannot drain it again from inside itself. */
 static int loop_draining;
 
+/** The first interface of the network namespace `ip_ns`, in the order
+ * `netdev_at` lists them, or NULL. */
+static struct netdev *ip_first_here(void)
+{
+    struct netdev *nd;
+    int i;
+
+    for (i = 0; i < netdev_count(); i++) {
+        nd = netdev_at(i);
+        if (nd->ns == ip_ns) {
+            return nd;
+        }
+    }
+    return 0;
+}
+
 /**
- * The interface a broadcast to `dst` leaves by: the card whose subnet `dst`
- * is the broadcast address of, or the first card for the limited broadcast,
- * 255.255.255.255, which names no card, and for an address no card's subnet
- * has. The limited broadcast is judged first, since it is also the subnet
- * broadcast of a card on 128.0.0.0/1.
+ * The interface a broadcast to `dst` leaves by, among those of `ip_ns`: the
+ * card whose subnet `dst` is the broadcast address of, or the first card for
+ * the limited broadcast, 255.255.255.255, which names no card, and for an
+ * address no card's subnet has. The limited broadcast is judged first,
+ * since it is also the subnet broadcast of a card on 128.0.0.0/1.
  */
 static struct netdev *ip_broadcast_iface(uint32_t dst)
 {
     int i;
 
     if (dst == 0xFFFFFFFFu) {
-        return netdev_first();
+        return ip_first_here();
     }
     for (i = 0; i < netdev_count(); i++) {
         struct netdev *nd = netdev_at(i);
 
         int a;
 
-        for (a = -1; a < nd->naddr2; a++) {
+        for (a = -1; a < nd->naddr2 && nd->ns == ip_ns; a++) {
             if (dst && (netdev_addr_local(nd, a, ADDR4_BROADCAST) == dst ||
                         netdev_addr_local(nd, a, ADDR4_SUBNET_BROADCAST) == dst))
                 return nd;
@@ -430,7 +461,7 @@ static struct netdev *ip_broadcast_iface(uint32_t dst)
     }
     {
         struct netdev *nd = netdev_added_local(dst, NETDEV_RT_BROADCAST);
-        return nd ? nd : netdev_first();
+        return nd ? nd : ip_first_here();
     }
 }
 
@@ -488,6 +519,7 @@ int ip_loop_put_parts(const uint8_t *hdr, uint32_t hlen, const uint8_t *payload,
     d->next = 0;
     d->ns = ip_ns;
     d->ifindex = ifindex;
+    d->mark = ip_mark;
     d->len = total_len;
     if (loop_last) {
         loop_last->next = d;
@@ -521,6 +553,7 @@ static int loop_put(const uint8_t *hdr, const uint8_t *payload, uint16_t plen)
 }
 
 int ip_rx_ifindex;
+int ip_rx_to_host;
 
 int ip_is_local(uint32_t ip)
 {
@@ -539,13 +572,14 @@ int ip_tx_from(uint32_t src, uint32_t dst_ip, uint8_t proto, const uint8_t *payl
 }
 
 /** Write a 20-byte header into `buf`: a datagram of `total_len` bytes with
- * the identification `id`, the flags and offset field `frag`, the hop limit
- * `ttl` and protocol `proto`, from `src` to `dst`, and its checksum. */
+ * the sender's type of service (`ip_tos`), the identification `id`, the
+ * flags and offset field `frag`, the hop limit `ttl` and protocol `proto`,
+ * from `src` to `dst`, and its checksum. */
 static void ip_header(uint8_t *buf, uint16_t total_len, uint16_t id, uint16_t frag, uint8_t ttl,
                       uint8_t proto, uint32_t src, uint32_t dst)
 {
     buf[0] = 0x45; /* version 4, IHL 5 */
-    buf[1] = 0x00; /* DSCP/ECN */
+    buf[1] = ip_tos;
     write16be(buf + 2, total_len);
     write16be(buf + 4, id);
     write16be(buf + 6, frag);
@@ -558,32 +592,32 @@ static void ip_header(uint8_t *buf, uint16_t total_len, uint16_t id, uint16_t fr
 }
 
 /**
- * Hand the datagram of `len` bytes in `ip_tx_buf` to `out`, toward
- * `route_ip`: to the all-ones station address for a broadcast to `dst_ip`
- * or on an interface of IP datagrams (`l3`), which has no ARP, else to the
- * next hop's from ARP. On a miss the datagram is held and an ARP request
- * goes out; `mtu` is the most its fragments may be should the
+ * Hand the datagram of `len` bytes at `buf`, at most `out`'s MTU, to `out`,
+ * toward `route_ip`: to the all-ones station address for a broadcast to
+ * `dst_ip` or on an interface of IP datagrams (`l3`), which has no ARP, else
+ * to the next hop's from ARP. On a miss the datagram is held and an ARP
+ * request goes out; `mtu` is the most its fragments may be should the
  * card's MTU fall below it while it waits, or 0 when its sender forbade
  * fragments (`ip_hold_put`). Returns 0, -EMSGSIZE or -ENOBUFS, as
  * `ip_tx_opts` says.
  */
-static int ip_emit(struct netdev *out, uint32_t route_ip, uint32_t dst_ip, uint16_t len,
-                   uint32_t mtu)
+static int ip_emit(struct netdev *out, uint32_t route_ip, uint32_t dst_ip, const uint8_t *buf,
+                   uint16_t len, uint32_t mtu)
 {
     static const uint8_t all_ones[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
     uint8_t dst_mac[6];
     const uint8_t *to = dst_mac;
+    uint16_t hlen = (uint16_t)((buf[0] & 0x0F) * 4);
     int sent;
 
-    if (netconf_is_broadcast(dst_ip) || out->l3) {
+    if (netdev_is_broadcast(dst_ip) || out->l3) {
         to = all_ones;
     } else if (!arp_lookup(out, route_ip, dst_mac)) {
-        ip_hold_put(out, route_ip, ip_tx_buf, ip_tx_buf + IP_HDR_SIZE,
-                    (uint16_t)(len - IP_HDR_SIZE), mtu);
+        ip_hold_put(out, route_ip, buf, buf + hlen, (uint16_t)(len - hlen), mtu);
         arp_request(out, route_ip);
         return 0;
     }
-    sent = ethernet_tx(out, to, ETH_TYPE_IP, ip_tx_buf, len);
+    sent = ethernet_tx(out, to, ETH_TYPE_IP, buf, len);
     if (sent == ETHERNET_TX_TOOLONG) {
         return -EMSGSIZE;
     }
@@ -594,33 +628,69 @@ static int ip_emit(struct netdev *out, uint32_t route_ip, uint32_t dst_ip, uint1
     return 0;
 }
 
+/** Overwrite with no-operations, in the header of `hlen` bytes at `h`, the
+ * options whose copied flag is clear, which only a datagram's first
+ * fragment carries (RFC 791), as Linux's ip_options_fragment does; the
+ * header keeps its length. */
+static void ip_options_later(uint8_t *h, uint32_t hlen)
+{
+    uint32_t i = IP_HDR_SIZE, olen;
+
+    while (i < hlen && h[i] != 0) {
+        if (h[i] == 1) {
+            i++;
+            continue;
+        }
+        if (i + 1 >= hlen || (olen = h[i + 1]) < 2 || olen > hlen - i) {
+            break;
+        }
+        if (!(h[i] & 0x80)) {
+            k_memset(h + i, 1, olen);
+        }
+        i += olen;
+    }
+}
+
 /**
  * Send the `plen` bytes at `payload` by `out` to the station address `mac`
  * in fragments of at most `mtu` bytes each, built in `buf`: the most payload
- * `mtu` leaves room for, a multiple of 8, 1480 bytes at 1500, each with MF
- * but the last. Each fragment's header is `hdr`'s, the 20 bytes of a
- * header without options, with its own length and offset. The first
- * fragment that cannot leave ends the send, counted in FragFails. Returns
- * 0, -EMSGSIZE or -ENOBUFS, as `ip_tx_opts` says.
+ * `mtu` leaves room for after the header, a multiple of 8, 1480 bytes at
+ * 1500 with no options, each with MF but the last. Each fragment's header is
+ * `hdr`'s, of the length its IHL gives, with its own length, offset and
+ * checksum and DF clear. The offsets count from `hdr`'s own and the last
+ * fragment keeps `hdr`'s MF, so that a fragment forwarded is cut again as
+ * RFC 791 cuts it; fragments after the first carry only the options to be
+ * copied (`ip_options_later`). The first fragment that cannot leave ends
+ * the send, counted in FragFails. Returns 0, -EMSGSIZE or -ENOBUFS, as
+ * `ip_tx_opts` says.
  */
 static int ip_fragment_to(struct netdev *out, const uint8_t *mac, const uint8_t *hdr,
                           const uint8_t *payload, uint16_t plen, uint32_t mtu, uint8_t *buf)
 {
-    uint32_t unit = (mtu - IP_HDR_SIZE) & ~7u;
+    uint32_t hlen = (uint32_t)(hdr[0] & 0x0F) * 4u;
+    uint32_t unit = (mtu - hlen) & ~7u;
+    uint16_t field = read16be(hdr + 6);
+    uint32_t base = (uint32_t)(field & IP_FRAG_OFFSET) * 8u;
+    uint8_t later[60];
     uint32_t off;
     int sent;
 
+    k_memcpy(later, hdr, hlen);
+    ip_options_later(later, hlen);
     for (off = 0; off < plen; off += unit) {
         uint32_t n = plen - off < unit ? plen - off : unit;
-        uint16_t frag = (uint16_t)(off >> 3);
+        uint16_t frag = (uint16_t)((base + off) >> 3);
 
-        if (off + n < plen) {
+        if (off + n < plen || (field & IP_MF)) {
             frag |= IP_MF;
         }
-        ip_header(buf, (uint16_t)(IP_HDR_SIZE + n), read16be(hdr + 4), frag, hdr[8], hdr[9],
-                  read32be(hdr + 12), read32be(hdr + 16));
-        k_memcpy(buf + IP_HDR_SIZE, payload + off, n);
-        sent = ethernet_tx(out, mac, ETH_TYPE_IP, buf, (uint16_t)(IP_HDR_SIZE + n));
+        k_memcpy(buf, off == 0 ? hdr : later, hlen);
+        write16be(buf + 2, (uint16_t)(hlen + n));
+        write16be(buf + 6, frag);
+        write16be(buf + 10, 0);
+        write16be(buf + 10, ip_checksum(buf, (uint16_t)hlen));
+        k_memcpy(buf + hlen, payload + off, n);
+        sent = ethernet_tx(out, mac, ETH_TYPE_IP, buf, (uint16_t)(hlen + n));
         if (sent != NETDEV_TX_OK) {
             net_mib.ip_frag_fails++;
             if (sent == ETHERNET_TX_TOOLONG) {
@@ -650,7 +720,7 @@ static int ip_fragment(struct netdev *out, uint32_t route_ip, uint32_t src, uint
     uint8_t hdr[IP_HDR_SIZE], mac[6];
 
     ip_header(hdr, (uint16_t)(IP_HDR_SIZE + plen), ip_id_counter++, 0, ttl, proto, src, dst_ip);
-    if (netconf_is_broadcast(dst_ip) || out->l3) {
+    if (netdev_is_broadcast(dst_ip) || out->l3) {
         return ip_fragment_to(out, all_ones, hdr, payload, plen, mtu, ip_tx_buf);
     }
     if (!arp_lookup(out, route_ip, mac)) {
@@ -659,6 +729,51 @@ static int ip_fragment(struct netdev *out, uint32_t route_ip, uint32_t src, uint
         return 0;
     }
     return ip_fragment_to(out, mac, hdr, payload, plen, mtu, ip_tx_buf);
+}
+
+/**
+ * Send the whole datagram of `len` bytes at `dg` by `out` toward `hop`: as
+ * one frame when it is within `mtu` (`ip_emit`), else, when `may_cut` is set
+ * and it does not carry DF, in fragments of `mtu`, which a datagram held for
+ * ARP is cut into when it leaves; else it is dropped, counted in FragFails.
+ * The fragments are built in `ip_tx_buf`, so a datagram there is copied out
+ * first. Returns 0, -EMSGSIZE or -ENOBUFS, as `ip_tx_opts` says.
+ */
+static int ip_out_whole(struct netdev *out, uint32_t hop, const uint8_t *dg, uint32_t len,
+                        uint32_t mtu, int may_cut)
+{
+    static const uint8_t all_ones[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    uint32_t hlen = (uint32_t)(dg[0] & 0x0F) * 4u, dst = read32be(dg + 16);
+    uint8_t mac[6], *copy = 0;
+    const uint8_t *to = mac;
+    int r;
+
+    if (len <= mtu) {
+        return ip_emit(out, hop, dst, dg, (uint16_t)len, may_cut ? mtu : 0);
+    }
+    if (!may_cut || (read16be(dg + 6) & IP_DF)) {
+        net_mib.ip_frag_fails++;
+        return -EMSGSIZE;
+    }
+    if (netdev_is_broadcast(dst) || out->l3) {
+        to = all_ones;
+    } else if (!arp_lookup(out, hop, mac)) {
+        ip_hold_put(out, hop, dg, dg + hlen, (uint16_t)(len - hlen), mtu);
+        arp_request(out, hop);
+        return 0;
+    }
+    if (dg == ip_tx_buf) {
+        copy = kmalloc(len);
+        if (!copy) {
+            net_mib.ip_out_discards++;
+            return -ENOBUFS;
+        }
+        k_memcpy(copy, dg, len);
+        dg = copy;
+    }
+    r = ip_fragment_to(out, to, dg, dg + hlen, (uint16_t)(len - hlen), mtu, ip_tx_buf);
+    kfree(copy);
+    return r;
 }
 
 /** Whether a sender's IP_PMTUDISC_* value `pmtudisc` lets its datagram be
@@ -729,41 +844,112 @@ uint32_t ip_source(uint32_t dst)
     return ip_source_on(dst, 0, &src) ? net_ip_addr : src;
 }
 
-/**
- * Run the packet hooks of LOCAL_OUT, then of POST_ROUTING (net_hook.h), on
- * the datagram of `*len` bytes in `ip_tx_buf` that leaves by `out`, whose
- * MTU is `mtu`. A datagram a hook changed is copied back, at most `mtu`
- * bytes, and `*len` set to its length. Returns NET_ACCEPT when it goes on,
- * NET_STOLEN when a hook took it, or NET_DROP when a hook dropped it or
- * gave it more bytes than its room.
- */
-static int ip_hooks_tx(struct netdev *out, uint32_t *len, uint32_t mtu)
+/** The MTU a datagram to `dst` leaving by `out`, NULL for the loopback
+ * backlog, is held to under the sender's IP_PMTUDISC_* value `pmtudisc`, as
+ * `ip_tx_opts` says. */
+static uint32_t ip_tx_mtu(const struct netdev *out, uint32_t dst, int pmtudisc)
 {
-    struct net_pkt pkt;
-    int verdict;
+    if (!out) {
+        return NETDEV_LOOPBACK_MTU;
+    }
+    if (pmtudisc == IP_PMTUDISC_INTERFACE || pmtudisc == IP_PMTUDISC_OMIT) {
+        return out->mtu;
+    }
+    return ip_path_mtu(out, dst);
+}
 
-    pkt.data = ip_tx_buf;
-    pkt.len = *len;
-    pkt.room = mtu < ETH_MTU ? mtu : ETH_MTU;
+/** Take back into `buf`, of `room` bytes, the datagram a hook gave `pkt` in
+ * a buffer of its own (net_hook.h), so that the path goes on in its own
+ * buffer: NET_ACCEPT, or NET_DROP for one past `room`. */
+static int ip_hook_back(struct net_pkt *pkt, uint8_t *buf, uint32_t room)
+{
+    if (pkt->data != buf) {
+        if (pkt->len > room) {
+            return NET_DROP;
+        }
+        k_memcpy(buf, pkt->data, pkt->len);
+        pkt->data = buf;
+    }
+    return NET_ACCEPT;
+}
+
+/**
+ * The send of `ip_tx_opts` while a packet hook of LOCAL_OUT or POST_ROUTING
+ * is registered, for the datagram whose header is built in `ip_tx_buf` and
+ * whose `plen` bytes of payload are at `payload`, routed by `out`, NULL for
+ * the loopback backlog, toward `hop`, under the sender's IP_PMTUDISC_*
+ * value `pmtudisc`. It is gathered whole, in `ip_tx_buf` when it fits a
+ * frame and in a block of the heap otherwise, so that the hooks see it
+ * before it is cut into fragments. LOCAL_OUT sees it leave by `out`, or by
+ * `lo` for this machine; a destination LOCAL_OUT changed is routed again
+ * from the same source and with the sender's card `ifindex`, as Linux's
+ * ip_route_me_harder routes it, and POST_ROUTING sees the interface of
+ * that route. The datagram then goes onto the loopback backlog or leaves as
+ * `ip_out_whole` sends it. Returns as `ip_tx_opts` does, and the error of
+ * the route taken again.
+ */
+static int ip_tx_hooked(struct netdev *out, uint32_t hop, const uint8_t *payload, uint16_t plen,
+                        int pmtudisc, int ifindex)
+{
+    struct netdev *lo = ip_ns ? ip_ns->lo : netdev_loopback();
+    uint32_t len = (uint32_t)IP_HDR_SIZE + plen, room, dst = read32be(ip_tx_buf + 16), to;
+    uint8_t *dg = len <= ETH_MTU ? ip_tx_buf : kmalloc(len);
+    struct net_pkt pkt;
+    int verdict, r = 0;
+
+    if (!dg) {
+        net_mib.ip_out_discards++;
+        return -ENOBUFS;
+    }
+    room = dg == ip_tx_buf ? ETH_MTU : len;
+    if (dg != ip_tx_buf) {
+        k_memcpy(dg, ip_tx_buf, IP_HDR_SIZE);
+    }
+    k_memcpy(dg + IP_HDR_SIZE, payload, plen);
+    pkt.data = dg;
+    pkt.len = len;
+    pkt.room = room;
     pkt.in = 0;
-    pkt.out = out->index;
+    pkt.out = out ? out->index : lo ? lo->index : 0;
     pkt.mark = ip_mark;
     pkt.ns = ip_ns;
     verdict = net_hook_run(NET_HOOK_IPV4, NET_HOOK_LOCAL_OUT, &pkt);
     if (verdict == NET_ACCEPT) {
+        verdict = ip_hook_back(&pkt, dg, room);
+    }
+    to = read32be(dg + 16);
+    if (verdict == NET_ACCEPT && to != dst) {
+        uint32_t from = read32be(dg + 12);
+
+        r = ip_tx_route(&from, to, ifindex, &out, &hop);
+        if (r < 0) {
+            goto done;
+        }
+        dst = to;
+        pkt.out = out ? out->index : lo ? lo->index : 0;
+    }
+    if (verdict == NET_ACCEPT) {
         verdict = net_hook_run(NET_HOOK_IPV4, NET_HOOK_POST_ROUTING, &pkt);
     }
+    if (verdict == NET_ACCEPT) {
+        verdict = ip_hook_back(&pkt, dg, room);
+    }
     if (verdict != NET_ACCEPT) {
-        return verdict;
-    }
-    if (pkt.data != ip_tx_buf) {
-        if (pkt.len > pkt.room) {
-            return NET_DROP;
+        r = verdict == NET_DROP ? -EPERM : 0;
+    } else if (!out) {
+        r = ip_loop_put_parts(dg, pkt.len, 0, 0, 0);
+        if (r != 0) {
+            net_mib.ip_out_discards++;
         }
-        k_memcpy(ip_tx_buf, pkt.data, pkt.len);
+    } else {
+        r = ip_out_whole(out, hop, dg, pkt.len, ip_tx_mtu(out, dst, pmtudisc),
+                         ip_may_cut(pmtudisc));
     }
-    *len = pkt.len;
-    return NET_ACCEPT;
+done:
+    if (dg != ip_tx_buf) {
+        kfree(dg);
+    }
+    return r;
 }
 
 /**
@@ -783,17 +969,21 @@ static int ip_hooks_tx(struct netdev *out, uint32_t *len, uint32_t mtu)
  * ARP is reported sent, since a datagram lost when no reply comes is not an
  * error a sender is told about. A frame `ethernet_tx` finds too long is
  * EMSGSIZE, which no retry passes, and a frame the driver refused is
- * ENOBUFS.
+ * ENOBUFS. With no packet hook to see it, a datagram is never gathered
+ * whole: its header and payload go onto the loopback backlog in two parts,
+ * and its fragments are cut from the payload where it lies.
  */
 int ip_tx_opts(uint32_t src, uint32_t dst_ip, uint8_t proto, const uint8_t *payload, uint16_t plen,
                uint8_t ttl, int pmtudisc, int ifindex)
 {
     uint32_t total_len = (uint32_t)IP_HDR_SIZE + plen;
     uint32_t route_ip, mtu;
+    struct cgroup *group = ip_group;
     uint16_t df;
     struct netdev *out;
-    int local, r;
+    int r;
 
+    ip_group = NULL; /* what is sent on the way is the stack's own */
     if (plen > IP_PAYLOAD_MAX) {
         klog(KLOG_WARN, "ip", "tx: payload of %d bytes is too large, refused", (int)plen);
         return -EMSGSIZE;
@@ -801,7 +991,7 @@ int ip_tx_opts(uint32_t src, uint32_t dst_ip, uint8_t proto, const uint8_t *payl
 
     net_mib.ip_out_requests++;
 
-    if (ip_ns && (!IP_IS_LOOPBACK(dst_ip) || !ip_ns->lo || !ip_ns->lo->up || !ip_ns->lo->ip)) {
+    if (ip_ns && IP_IS_LOOPBACK(dst_ip) && (!ip_ns->lo || !ip_ns->lo->up || !ip_ns->lo->ip)) {
         net_mib.ip_out_no_routes++;
         return -ENETUNREACH;
     }
@@ -812,41 +1002,172 @@ int ip_tx_opts(uint32_t src, uint32_t dst_ip, uint8_t proto, const uint8_t *payl
             net_mib.ip_out_no_routes++;
         return r;
     }
-    local = IP_IS_LOOPBACK(dst_ip) || netdev_owns(dst_ip);
-    if (!local && netconf_is_broadcast(dst_ip) && proto != IP_PROTO_UDP) {
+    if (out && netdev_is_broadcast(dst_ip) && proto != IP_PROTO_UDP) {
         klog(KLOG_WARN, "ip", "tx: refused to broadcast a datagram that is not UDP");
         return -EOPNOTSUPP;
     }
 
-    if (local) {
-        mtu = NETDEV_LOOPBACK_MTU;
-    } else if (pmtudisc == IP_PMTUDISC_INTERFACE || pmtudisc == IP_PMTUDISC_OMIT) {
-        mtu = out->mtu;
-    } else {
-        mtu = ip_path_mtu(out, dst_ip);
+    mtu = ip_tx_mtu(out, dst_ip, pmtudisc);
+    if (total_len > mtu && !ip_may_cut(pmtudisc)) {
+        net_mib.ip_frag_fails++;
+        return -EMSGSIZE;
     }
-    if (total_len > mtu) {
-        if (!ip_may_cut(pmtudisc)) {
-            net_mib.ip_frag_fails++;
-            return -EMSGSIZE;
-        }
-        return ip_fragment(out, route_ip, src, dst_ip, proto, payload, plen, ttl, mtu);
+    if (net_group_refuses_tx(group, net_addr4(src), net_addr4(dst_ip), proto, payload, plen)) {
+        return -EPERM;
     }
-
-    df = pmtudisc == IP_PMTUDISC_DONT || pmtudisc == IP_PMTUDISC_OMIT ||
+    df = total_len > mtu || pmtudisc == IP_PMTUDISC_DONT || pmtudisc == IP_PMTUDISC_OMIT ||
                  pmtudisc == IP_PMTUDISC_INTERFACE
              ? 0
              : IP_DF;
+    if (net_hook_any(NET_HOOK_IPV4, NET_HOOK_LOCAL_OUT) ||
+        net_hook_any(NET_HOOK_IPV4, NET_HOOK_POST_ROUTING)) {
+        ip_header(ip_tx_buf, (uint16_t)total_len, ip_id_counter++, df, ttl, proto, src, dst_ip);
+        return ip_tx_hooked(out, route_ip, payload, plen, pmtudisc, ifindex);
+    }
+    if (total_len > mtu) {
+        return ip_fragment(out, route_ip, src, dst_ip, proto, payload, plen, ttl, mtu);
+    }
     ip_header(ip_tx_buf, (uint16_t)total_len, ip_id_counter++, df, ttl, proto, src, dst_ip);
-    if (local) {
+    if (!out) {
         return loop_put(ip_tx_buf, payload, plen);
     }
     k_memcpy(ip_tx_buf + IP_HDR_SIZE, payload, plen);
-    r = ip_hooks_tx(out, &total_len, mtu);
-    if (r != NET_ACCEPT) {
-        return r == NET_DROP ? -EPERM : 0;
+    return ip_emit(out, route_ip, dst_ip, ip_tx_buf, (uint16_t)total_len,
+                   ip_may_cut(pmtudisc) ? mtu : 0);
+}
+
+/**
+ * The card the datagram of `len` bytes at `data`, received on `in` with the
+ * packet mark `mark`, is forwarded by, with its route in `row`, as
+ * `ip_forward` says; NULL, the datagram counted and answered, when it is
+ * a martian, has no route or one that refuses it, has run out of TTL, or
+ * is too long for the card with DF set.
+ */
+static struct netdev *ip_forward_route(struct netdev *in, const uint8_t *data, uint16_t len,
+                                       uint32_t mark, struct netdev_rt *row)
+{
+    uint32_t src = read32be(data + 12), dst = read32be(data + 16);
+    struct netdev *out;
+
+    if (src == 0 || IP_IS_LOOPBACK(src) || (src & 0xF0000000u) == 0xE0000000u ||
+        netdev_is_broadcast(src) || netdev_owns(src) || (dst >> 24) == 0 || IP_IS_LOOPBACK(dst)) {
+        net_mib.ip_in_addr_errors++;
+        return 0;
     }
-    return ip_emit(out, route_ip, dst_ip, (uint16_t)total_len, ip_may_cut(pmtudisc) ? mtu : 0);
+    out = netdev_route_input(dst, src, in->index, mark, row);
+    if (!out) {
+        if (row->type == NETDEV_RTN_PROHIBIT) {
+            icmp_unreachable(data, len, ICMP_PKT_FILTERED);
+        } else if (row->type == NETDEV_RTN_UNREACHABLE) {
+            icmp_unreachable(data, len, ICMP_HOST_UNREACH);
+        } else if (row->type != NETDEV_RTN_BLACKHOLE) {
+            net_mib.ip_in_no_routes++;
+            icmp_unreachable(data, len, ICMP_NET_UNREACH);
+        }
+        return 0;
+    }
+    if (data[8] <= 1) {
+        net_mib.ip_in_hdr_errors++;
+        icmp_time_exceeded(data, len, ICMP_TIME_TTL);
+        return 0;
+    }
+    if (len > out->mtu && (read16be(data + 6) & IP_DF)) {
+        net_mib.ip_frag_fails++;
+        icmp_frag_needed(data, len, out->mtu);
+        return 0;
+    }
+    return out;
+}
+
+/* The datagram being forwarded, a buffer for each processor: a copy of the
+ * one received, whose TTL and checksum change on the way through. */
+static uint8_t ip_fwd_bufs[NR_CPUS][ETH_MTU];
+#define ip_fwd_buf (ip_fwd_bufs[arch_cpu_id()])
+
+/**
+ * Forward the datagram of `len` bytes at `data`, received whole and valid
+ * by the card of index `ip_rx_ifindex` for an address that is not this
+ * machine's, with the packet mark `mark` PRE_ROUTING left it, as Linux's
+ * ip_route_input_slow and ip_forward do.
+ *
+ * The card must forward (`netconf4_forwarding`), else the datagram counts in
+ * InAddrErrors, as it did before forwarding was turned on; and the frame
+ * must have been sent to the card's own station address, since one sent to
+ * a group or to every station was not meant for a router. A martian, from
+ * 0.0.0.0, 127/8, a group, a broadcast or an address of this machine, or to
+ * 0/8 or 127/8, is dropped in InAddrErrors. The route is the one the rules
+ * choose for the card, the source and the mark (`netdev_route_input`): with
+ * none the source hears net unreachable, counted in InNoRoutes; a route or
+ * rule of type unreachable gives host unreachable, prohibit gives
+ * communication prohibited, and blackhole drops in silence. A TTL of 1 or 0
+ * gives time exceeded and counts in InHdrErrors. A datagram past the
+ * outgoing card's MTU with DF set gives fragmentation needed with that MTU,
+ * counted in FragFails.
+ *
+ * What passes is copied, its TTL lowered and its checksum made again, and
+ * meets the hooks of FORWARD, then of POST_ROUTING, each of which may change
+ * it or its mark; it counts in ForwDatagrams once FORWARD has passed it, and
+ * leaves as `ip_out_whole` sends it, cut into fragments past the MTU. No
+ * redirect is sent for a datagram that leaves by the card it came in by.
+ */
+static void ip_forward(const uint8_t *data, uint16_t len, uint32_t mark)
+{
+    struct netdev *in = ip_rx_ifindex ? netdev_by_index(ip_rx_ifindex) : 0;
+    uint32_t hlen = (uint32_t)(data[0] & 0x0F) * 4u, room, mtu;
+    struct netdev_rt row;
+    struct netdev *out;
+    struct net_pkt pkt;
+    uint8_t *dg;
+    int verdict;
+
+    if (!in || in->ns != ip_ns || !netconf4_forwarding(in)) {
+        net_mib.ip_in_addr_errors++;
+        return;
+    }
+    out = ip_rx_to_host ? ip_forward_route(in, data, len, mark, &row) : 0;
+    if (!out) {
+        return;
+    }
+    mtu = out->mtu;
+    dg = len <= ETH_MTU ? ip_fwd_buf : kmalloc(len);
+    if (!dg) {
+        net_mib.ip_in_discards++;
+        return;
+    }
+    room = dg == ip_fwd_buf ? ETH_MTU : len;
+    k_memcpy(dg, data, len);
+    dg[8]--;
+    write16be(dg + 10, 0);
+    write16be(dg + 10, ip_checksum(dg, (uint16_t)hlen));
+    pkt.data = dg;
+    pkt.len = len;
+    pkt.room = room;
+    pkt.in = in->index;
+    pkt.out = out->index;
+    pkt.mark = mark;
+    pkt.ns = ip_ns;
+    verdict = net_hook_run(NET_HOOK_IPV4, NET_HOOK_FORWARD, &pkt);
+    if (verdict == NET_ACCEPT) {
+        verdict = ip_hook_back(&pkt, dg, room);
+    }
+    if (verdict == NET_ACCEPT) {
+        net_mib.ip_forw_datagrams++;
+        verdict = net_hook_run(NET_HOOK_IPV4, NET_HOOK_POST_ROUTING, &pkt);
+    }
+    if (verdict == NET_ACCEPT) {
+        verdict = ip_hook_back(&pkt, dg, room);
+    }
+    if (verdict == NET_ACCEPT) {
+        if (pkt.len > mtu && (read16be(dg + 6) & IP_DF)) {
+            net_mib.ip_frag_fails++;
+            icmp_frag_needed(dg, (uint16_t)pkt.len, mtu);
+        } else {
+            (void)ip_out_whole(out, row.gw ? row.gw : read32be(dg + 16), dg, pkt.len, mtu, 1);
+        }
+    }
+    if (dg != ip_fwd_buf) {
+        kfree(dg);
+    }
 }
 
 uint32_t ip_loop_dropped(void)
@@ -917,6 +1238,7 @@ static void loop_deliver(unsigned cpu, int from)
 
     ip_rx_ifindex = 0;
     ip_ns = d->ns;
+    ip_rx_mark = d->mark;
     lo = d->len == 0 ? 0 : ip_ns ? ip_ns->lo : netdev_loopback();
     if (lo) {
         lo->rx_packets++;
@@ -930,6 +1252,7 @@ static void loop_deliver(unsigned cpu, int from)
         ip_rx(dg, (uint16_t)d->len, 1);
     }
     ip_ns = 0;
+    ip_rx_mark = 0;
     ip_rx_ifindex = was;
     loop_first = d->next;
     if (!loop_first) {

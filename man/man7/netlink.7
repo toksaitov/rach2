@@ -73,9 +73,21 @@ request's
 asks for them.
 Another family or protocol is answered with
 .Er ENOENT ,
-as Linux answers when no module handles it, and a request without
+as Linux answers when no module handles it.
+A request without
 .Dv NLM_F_DUMP
-with
+asks for one socket: for
+.Dv AF_UNIX
+the one whose inode number is
+.Fa udiag_ino ,
+.Er ENOENT
+when there is none and
+.Er ESTALE
+when
+.Fa udiag_cookie
+is neither its
+.Dv SO_COOKIE
+nor all ones, and for another family
 .Er EOPNOTSUPP .
 A TCP socket's message carries the timer
 .Xr ss 8 Ns 's
@@ -358,15 +370,17 @@ and the family
 or none, the IPv4 configuration of each interface, then of all, index -1,
 and of the default, index -2, as
 .Ql ip netconf
-prints it: forwarding, the reverse-path filter, multicast forwarding,
-proxy ARP and the routes through a link that is down, all off, since the
-stack does none of them; with
+prints it: forwarding, which is
+.Va net.ipv4.conf.*.forwarding
+in
+.Xr proc 5 ,
+and the reverse-path filter, multicast forwarding, proxy ARP and the
+routes through a link that is down, all off, since the stack does none of
+them; with
 .Dv AF_INET6
 or none, the same for IPv6, without the reverse-path filter, whose
 forwarding is
-.Va net.ipv6.conf.*.forwarding
-in
-.Xr proc 5 .
+.Va net.ipv6.conf.*.forwarding .
 Without it, the configuration its
 .Dv NETCONFA_IFINDEX
 attribute names, of IPv6 for

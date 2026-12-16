@@ -38,6 +38,10 @@
  *                          and took a second of it
  *   nomic MS               fail if the server opens the microphone in MS
  *   save FILE              write the screen as a PPM
+ *   like FILE              fail unless the screen shows what the picture in
+ *                          FILE, one that save wrote, does: in each square
+ *                          of 16 pixels at most 16 stray by more than 96,
+ *                          which a lost letter or mark exceeds
  *   run COMMAND            run a shell command and fail when it fails
  *   reconnected [MS]       wait until the client reconnected by itself
  *   end [ERRINFO] [MS]     wait until the server ends the connection,
@@ -72,6 +76,9 @@
 #define MAX_COMMANDS 256
 #define DEFAULT_MS   10000
 #define PIXEL_SLACK  24 /* the difference a channel of a pixel may have */
+#define LIKE_SIDE    16 /* the squares that `like` compares, */
+#define LIKE_SLACK   96 /* the difference past which a pixel of one strays, */
+#define LIKE_PIXELS  16 /* and how many may, at the edges of coded text */
 
 /** The client's state, FreeRDP's client context first. */
 struct probe {
@@ -944,6 +951,49 @@ static void cmd_save(char **w, int n)
     save_ppm(w[1]);
 }
 
+/** How many pixels of the square at (X, Y) of a picture stray on the screen. */
+static int strays(const uint8_t *rgb, int w, int h, int x0, int y0)
+{
+    int x, y, c, n = 0;
+
+    for (y = y0; y < h && y < y0 + LIKE_SIDE; y++)
+        for (x = x0; x < w && x < x0 + LIKE_SIDE; x++) {
+            const uint8_t *want = rgb + ((size_t)y * (size_t)w + (size_t)x) * 3;
+            long got = pixel_at(x, y);
+
+            for (c = 0; c < 3; c++)
+                if (got < 0 || labs(((got >> (16 - 8 * c)) & 0xff) - want[c]) > LIKE_SLACK) {
+                    n++;
+                    break;
+                }
+        }
+    return n;
+}
+
+/** like FILE: compare the screen with a picture that save_ppm() wrote. */
+static void cmd_like(char **w, int n)
+{
+    int pw = 0, ph = 0, x, y;
+    size_t size;
+    uint8_t *rgb;
+    FILE *f = fopen(w[1], "rb");
+
+    (void)n;
+    if (!f || fscanf(f, "P6 %d %d 255", &pw, &ph) != 2 || fgetc(f) != '\n' || pw <= 0 || ph <= 0 ||
+        pw > 8192 || ph > 8192)
+        fail("like: %s is not a picture", w[1]);
+    size = (size_t)pw * (size_t)ph * 3;
+    rgb = malloc(size);
+    if (!rgb || fread(rgb, 1, size, f) != size)
+        fail("like: %s is short", w[1]);
+    fclose(f);
+    for (y = 0; y < ph; y += LIKE_SIDE)
+        for (x = 0; x < pw; x += LIKE_SIDE)
+            if (strays(rgb, pw, ph, x, y) > LIKE_PIXELS)
+                fail("like: the screen at %d %d is not that of %s", x, y, w[1]);
+    free(rgb);
+}
+
 /** run COMMAND: run a shell command, and fail when it fails. */
 static void cmd_run(char **w, int n)
 {
@@ -1007,6 +1057,7 @@ static const struct command commands[] = {
     {"mic", -1, 1, 2, cmd_mic},
     {"nomic", -1, 2, 2, cmd_nomic},
     {"save", -1, 2, 2, cmd_save},
+    {"like", -1, 2, 2, cmd_like},
     {"run", 1, 2, 2, cmd_run},
     {"reconnected", -1, 1, 2, cmd_reconnected},
     {"end", -1, 1, 3, cmd_end},

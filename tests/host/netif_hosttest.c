@@ -11,6 +11,7 @@
  * host-deps: tests/host/compat/kheap_host.c rach2/sys/network/ip6/addr6.c
  * host-deps: rach2/sys/network/socket/dgq.c
  * host-deps: tests/host/compat/fd_flat.c
+ * host-deps: rach2/sys/network/socket/sockfilter.c rach2/sys/tick.c
  * host-cflags: -Wno-int-to-pointer-cast
  *
  * User pointers are offsets in an arena, preserving the 32-bit syscall ABI
@@ -182,6 +183,19 @@ int raw_register(struct socket *s, uint8_t proto, int echo)
     (void)echo;
     CHECK(0, "no row registers a raw socket");
     return -ENOBUFS;
+}
+
+/** The group of a new socket: none here. */
+struct cgroup *cgroup_member(const struct process *thread)
+{
+    (void)thread;
+    return NULL;
+}
+
+/** Leave a new socket without a group. */
+void socket_set_group(struct socket *s, struct cgroup *group)
+{
+    s->group = group;
 }
 
 /** No row makes an ICMP datagram socket. */
@@ -429,6 +443,35 @@ void tcp_quickack_set(struct socket *sock, int val)
     (void)val;
 }
 
+/** Send what a stream holds: no row sends on a stream. */
+void tcp_push(struct socket *sock, int force)
+{
+    (void)sock;
+    (void)force;
+}
+
+/** A stream's struct tcp_info: zeros, since no row reads one. */
+void tcp_info_get(const struct socket *sock, uint8_t out[TCP_INFO_SIZE])
+{
+    (void)sock;
+    k_memset(out, 0, TCP_INFO_SIZE);
+}
+
+/** The deadline of a socket's wait: none, since no row sets a time limit. */
+uint64_t socket_deadline(const struct socket *sock, int send)
+{
+    (void)sock;
+    (void)send;
+    return 0;
+}
+
+/** A socket's wait with no time limit: `wq_wait_event`, as socket.c's. */
+int socket_wait(struct socket *sock, int (*cond)(void *), void *arg, uint64_t deadline)
+{
+    (void)deadline;
+    return wq_wait_event(&sock->waiters, cond, arg);
+}
+
 /** Report TCP_QUICKACK as a fresh socket's 1: no row reads it. */
 int tcp_quickack_get(const struct socket *sock)
 {
@@ -674,20 +717,22 @@ static void device_option(void)
     CHECK(do_setsockopt(3, SOL_SOCKET, SO_BINDTODEVICE, 16, 1) == 0, "clear device");
     SC_WLE32(user + 8, 16);
     CHECK(do_getsockopt(3, SOL_SOCKET, SO_BINDTODEVICE, 32, 8) == 0, "read cleared device");
-    CHECK(!sock.bound_device && SC_LE32(user + 8) == 1 && !user[32], "device is clear");
+    CHECK(!sock.bound_device && SC_LE32(user + 8) == 0, "device is clear");
 }
 
 /**
  * Set and read a stream's keepalive options: SO_KEEPALIVE as set, the
  * keepalive values the /proc/sys defaults until set and as set after,
  * values out of Linux's range refused with EINVAL and the value kept, and
- * TCP_USER_TIMEOUT in milliseconds. A datagram socket keeps none of the
- * TCP options and reads them as 0.
+ * TCP_USER_TIMEOUT in milliseconds. A datagram socket has none of the TCP
+ * options, as on Linux.
  */
 static void keepalive_options(void)
 {
     int type = sock.type;
+    uint16_t family = sock.family;
 
+    sock.family = AF_INET;
     sock.type = SOCK_STREAM;
     SC_WLE32(user + 8, 4);
     CHECK(do_getsockopt(3, IPPROTO_TCP, TCP_KEEPIDLE, 32, 8) == 0 && SC_LE32(user + 32) == 7200,
@@ -721,9 +766,10 @@ static void keepalive_options(void)
           "user timeout reads back");
     sock.type = SOCK_DGRAM;
     SC_WLE32(user + 8, 4);
-    CHECK(do_getsockopt(3, IPPROTO_TCP, TCP_KEEPIDLE, 32, 8) == 0 && SC_LE32(user + 32) == 0,
+    CHECK(do_getsockopt(3, IPPROTO_TCP, TCP_KEEPIDLE, 32, 8) == -ENOPROTOOPT,
           "a datagram socket keeps no TCP option");
     sock.type = type;
+    sock.family = family;
     sock.keepalive = sock.keepidle = sock.keepintvl = sock.keepcnt = 0;
     sock.user_timeout = 0;
 }
@@ -1030,6 +1076,22 @@ void netlink_name(struct socket *sock, uint8_t *sa)
 {
     (void)sock;
     (void)sa;
+}
+
+/** NETLINK_ROUTE: no row opens a netlink socket. */
+int netlink_protocol(struct socket *sock)
+{
+    (void)sock;
+    return 0;
+}
+
+/** Whether `p` holds `cap`: as privileged, the first user namespace being
+ * the only one here. */
+int ns_capable(const process_t *p, const struct userns *ns, uint32_t cap)
+{
+    (void)ns;
+    (void)cap;
+    return proc_privileged(p);
 }
 
 /** No datagram came from a group: no row opens a netlink socket. */

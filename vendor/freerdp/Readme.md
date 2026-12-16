@@ -10,6 +10,12 @@ FreeRDP is a free implementation of Microsoft's Remote Desktop Protocol: its ser
 
 [`ntlm-session-key.patch`](ntlm-session-key.patch) lets a server check an NTLMv2 response in another process. FreeRDP's NTLM server needs the user's NT hash, from a SAM file or from a callback, inside the process that speaks to the client. The patch adds a third way: `SspiNtlmSessionKeyCallback`, a member of `freerdp_peer`, receives the user's name and domain, the server's challenge with the client's blob, and the client's NTProofStr, and returns the session base key or a refusal. WinPR's NTLM module calls it in place of computing the response itself (`ntlm_server_check_v2_response()` in `ntlm_compute.c`), CredSSP passes it from the peer to WinPR's NTLM settings (`credssp_auth.c`), and `sspi.h` and `sspi_winpr.c` carry it in `SEC_WINPR_NTLM_SETTINGS_V2`. `rdpd` keeps the verifiers and answers the callback, so that a connection's process never holds one; [rdp/'s Readme](../../rdp/Readme.md#design) describes it.
 
+[`openh264-skip.patch`](openh264-skip.patch) keeps what a skipped picture changed. To hold its bit rate OpenH264 may skip the picture after one that took too many bits. `avc420_compress()` and `avc444_compress()` expect a coder to say so in `compressDropped` and to skip nothing while `compressDropDisabled` is set, as each view of an AVC444 frame needs, but the OpenH264 coder did neither: it returned a skipped picture as a coded one of no bytes. The patch has `h264_openh264.c` do both, so that AVC420 returns 2 for a skipped picture, whose damage then comes again, and AVC444 always codes both views.
+
+[`channel-length.patch`](channel-length.patch) lets a client send a message of several chunks on a static channel, such as a clipboard text of over 800 characters. The server's `WTSProcessChannelData()` gave each chunk's header the chunk's own length, and `ChannelPduTracker_poll()`, which joins the chunks, takes it for the whole message's and refuses a last chunk that is shorter, upon which the clipboard's thread ends.
+
+[`avc444v2-width.patch`](avc444v2-width.patch) gives AVC444v2 its right colours at a width that is not a multiple of 32, such as 1366 or 1360. The second picture of a frame holds U in its left half and V in its right, and clients look for V at half the width rounded up to 32, where Windows servers put it; `avc444_compress()` put it at half the width itself. The patch codes both pictures at the rounded width and repeats each row's last pixel beyond the frame. It is FreeRDP's own commit `e4fb0c7200`, merged after 3.34.2, without its tests.
+
 FreeRDP's AVC444 encoder leaves a chroma-only frame in the second stream; the server swaps the streams itself, and the index of [faults in other projects' code](../../dev-log/upstream.md) records the fault.
 
 ## Building
@@ -18,11 +24,11 @@ FreeRDP's AVC444 encoder leaves a chroma-only frame in the second stream; the se
 make -C rdp freerdp
 ```
 
-[`build_freerdp.sh`](build_freerdp.sh) builds OpenH264 without assembly, then FreeRDP with CMake and Ninja: the server library and its channels, the client library without a window, WinPR, OpenSSL for TLS and OpenH264 for H.264, and no sound system, FFmpeg, ICU, Kerberos or smart card. The host needs a C and C++ compiler, CMake, Ninja, pkg-config, and OpenSSL's and zlib's headers. The work trees are under `build/vendor-work/freerdp/`, and the libraries, headers and tools are staged under `build/vendor/freerdp/`, each library finding the others by its run path. The stamp `build/vendor/freerdp/.stamp` depends on the script, the patch and the pins. A build takes about 15 seconds on the testing host's 32 cores.
+[`build_freerdp.sh`](build_freerdp.sh) builds OpenH264 without assembly, then FreeRDP with CMake and Ninja: the server library and its channels, the client library without a window, WinPR, OpenSSL for TLS and OpenH264 for H.264, and no sound system, FFmpeg, ICU, Kerberos or smart card. The host needs a C and C++ compiler, CMake, Ninja, pkg-config, and OpenSSL's and zlib's headers. The work trees are under `build/vendor-work/freerdp/`, and the libraries, headers and tools are staged under `build/vendor/freerdp/`, each library finding the others by its run path. The stamp `build/vendor/freerdp/.stamp` depends on the script, the patches and the pins. A build takes about 15 seconds on the testing host's 32 cores.
 
 ## Updating
 
-Change the pins in `sources-extra.txt` and the versions in the script, apply the patch to the new release and refresh it with `diff` from a pristine tree, check that the shadow server's and `avc444_compress()`'s handling of LC 2 still need the server's swap, and build. The patch's hunks follow FreeRDP's own NTLM code, so a release that changes `ntlm_compute.c` needs them read again.
+Change the pins in `sources-extra.txt` and the versions in the script, leave out `avc444v2-width.patch` once the release has its commit, apply the other patches to the new release and refresh them with `diff` from a pristine tree, check that the shadow server's and `avc444_compress()`'s handling of LC 2 still need the server's swap, and build. The hunks of `ntlm-session-key.patch` follow FreeRDP's own NTLM code, so a release that changes `ntlm_compute.c` needs them read again.
 
 ## Limits
 

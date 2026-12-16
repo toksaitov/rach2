@@ -13,7 +13,8 @@
 #        run.sh reset
 #
 # `start` builds the guest, with each MODULE added to it, boots it and returns
-# once ssh answers and the graphical session has its compositor. `ssh` runs
+# once ssh answers and the graphical session has its compositor, or, for a
+# MODULE that sets no automatic login, once the login window runs. `ssh` runs
 # COMMAND, or a shell, as root. `app` starts COMMAND in the graphical session
 # as the account `desktop` and returns, and its output goes to that account's
 # journal. `shot` writes a picture of the screen. `keys` presses each CHORD on
@@ -160,7 +161,8 @@ start()
         sleep 1
     done
     guest 'systemctl is-system-running --wait > /dev/null || systemctl --failed --no-legend
-        until [ -S /run/user/1001/wayland-0 ] || systemctl is-failed -q desktop-session@desktop; do sleep 1; done
+        until [ -S /run/user/1001/wayland-0 ] || systemctl is-active -q desktop-greeter ||
+            systemctl is-failed -q desktop-session@desktop; do sleep 1; done
         ! systemctl is-failed -q desktop-session@desktop' < /dev/null || fail "the graphical session did not start"
     echo "reference: started: ssh on 127.0.0.1 port $(cat "$state/port"), the rest in $state"
 }

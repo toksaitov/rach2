@@ -105,7 +105,9 @@ program of type
 .Dv BPF_PROG_TYPE_CGROUP_DEVICE
 attached to a cgroup judges each open and
 .Xr mknod 2
-of a device by its processes.
+of a device by its processes, and one of type
+.Dv BPF_PROG_TYPE_CGROUP_SKB
+each packet its sockets send or would be given.
 .Bl -tag -width "cgroup.subtree_control"
 .It Pa cpu.weight
 The share of the processors, 1 to 10000, default 100, which scales the
@@ -205,4 +207,5 @@ The boot mount enables this option.
 .Xr clone3 2 ,
 .Xr mount 2 ,
 .Xr proc 5 ,
-.Xr inotify 7
+.Xr inotify 7 ,
+.Xr services 7

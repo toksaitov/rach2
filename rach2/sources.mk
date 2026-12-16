@@ -190,6 +190,7 @@ C_SRC_SHARED = kernel.c \
     sys/fs/tmpfs.c \
     sys/fs/pathbuf.c \
     sys/fs/devfs.c \
+    sys/fs/kmsg.c \
     sys/fs/devtree.c \
     sys/fs/synthfs.c \
     sys/fs/synthopt.c \
@@ -290,6 +291,7 @@ C_SRC_SHARED = kernel.c \
     sys/network/socket/genetlink.c \
     sys/network/socket/packet.c \
     sys/network/socket/raw.c \
+    sys/network/socket/sockfilter.c \
     sys/lib/kctypes.c \
     sys/lib/kfmt.c \
     sys/lib/kstd.c \

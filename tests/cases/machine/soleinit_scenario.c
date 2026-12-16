@@ -12,7 +12,7 @@
 
 #include "lifecycle.h"
 
-#define MAX_PARTS 5
+#define MAX_PARTS 7
 
 /* A case: the start of the line that names a failure, and its parts in
  * order, each an assertion and the line that its pass prints. */
@@ -30,6 +30,8 @@ static const struct sole {
     {"machine.devbpf.devices",
      "DEVBPF FAIL: ",
      {{"refusals", "devbpf: checker refusals passed"},
+      {"maps", "devbpf: maps passed"},
+      {"packets", "devbpf: packets passed"},
       {"rule", "devbpf: rule passed"},
       {"replacement", "devbpf: replacement passed"},
       {"child", "devbpf: child passed"},

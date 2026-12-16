@@ -311,6 +311,18 @@ void net_rule_ns_gone(const struct netns *ns)
     (void)ns;
 }
 
+/** The model's namespaces keep no IPv4 settings of their own. */
+void netconf_ns_gone(const struct netns *ns)
+{
+    (void)ns;
+}
+
+/** The model's namespaces keep no IPv6 settings of their own. */
+void nd6_ns_gone(const struct netns *ns)
+{
+    (void)ns;
+}
+
 /** Put every model back to a state where nothing has happened, with `a`, `b`
  * and `c` as the verdicts of the three models' first cards. */
 static void reset(int a, int b, int c)

@@ -1,13 +1,16 @@
 /*
  * net_hook.h: the points on an IPv4 or IPv6 datagram's path where the parts
  * that filter, track, translate and forward datagrams register hooks, as
- * Linux's netfilter hooks are.
+ * Linux's netfilter hooks are; and the policy of the cgroup of a socket,
+ * which judges what the socket sends and is given.
  */
 #ifndef _NET_HOOK_H_
 #define _NET_HOOK_H_
 
 #include "../lib/kint.h"
+#include "socket/address.h"
 
+struct cgroup;
 struct netns;
 
 /* The address families a hook is registered for. */
@@ -24,14 +27,16 @@ struct netns;
  *   LOCAL_IN: a datagram for this machine before its protocol has it: in
  *     IPv4 a reassembled one whole (`ip_deliver`), in IPv6 each fragment,
  *     before the walk of its headers (`ip6_input`).
- *   FORWARD: a datagram for another machine that this one forwards; the
- *     forwarding path, which has none yet, runs it.
+ *   FORWARD: a datagram for another machine that this one forwards, once
+ *     routed and its TTL or hop limit lowered (`ip_forward`, `ip6_forward`),
+ *     with `in` and `out` both set.
  *   LOCAL_OUT, then POST_ROUTING: a datagram this machine sends, once
- *     routed and built whole in the send buffer, before it leaves
- *     (`ip_tx_opts` on a card, `ip6_tx_opts` on a card or `lo`). A
- *     datagram cut into fragments meets neither, and one IPv4 sends to
- *     this machine meets them only as PRE_ROUTING and LOCAL_IN when it
- *     comes off the loopback backlog.
+ *     routed and built whole, before it leaves and before it is cut into
+ *     fragments (`ip_tx_opts`, `ip6_tx_opts`), `out` being `lo`'s index for
+ *     one to this machine; POST_ROUTING also for a forwarded datagram,
+ *     after FORWARD. A sent datagram whose destination LOCAL_OUT changed is
+ *     routed again before POST_ROUTING, as Linux's ip_route_me_harder
+ *     routes it.
  */
 #define NET_HOOK_PRE_ROUTING  0
 #define NET_HOOK_LOCAL_IN     1
@@ -61,7 +66,10 @@ struct net_pkt {
                                off the loopback backlog */
     int out;                /* the card it leaves by, 0 on the receive path */
     uint32_t mark;          /* its packet mark: a sender's socket's
-                               (`ip_mark`), 0 on the receive path */
+                               (`ip_mark`), or on the receive path 0 or what
+                               a hook set at an earlier point; a hook may
+                               change it, and the route a received
+                               datagram takes reads it */
     const struct netns *ns; /* its namespace (`ip_ns`), NULL for the first */
 };
 
@@ -93,11 +101,51 @@ struct net_hook_ops {
  */
 int net_hook_register(struct net_hook_ops *ops);
 
+/** Whether any hook is registered for `family` and `point`, so that a path
+ * that must gather a datagram into one buffer for the hooks does so only
+ * when one will read it. */
+int net_hook_any(int family, int point);
+
 /**
  * Run the hooks of `family` and `point` on `pkt` in priority order, until
  * one gives a verdict other than NET_ACCEPT. Returns that verdict, or
  * NET_ACCEPT, at once when there are none. The caller holds net_lock.
  */
 int net_hook_run(int family, int point, struct net_pkt *pkt);
+
+/* A datagram or segment as the policy of a socket's cgroup sees it, in two
+ * parts: an IP header with no options, whose version, length, protocol and
+ * addresses are the packet's and whose other fields are 0, and what follows
+ * it. */
+struct net_group_pkt {
+    uint8_t hdr[40];
+    uint32_t hdr_len; /* 20 for IPv4, 40 for IPv6 */
+    const uint8_t *data;
+    uint32_t len;      /* the bytes at `data` */
+    uint16_t protocol; /* the EtherType, in host order */
+};
+
+/* The policy: whether the cgroup `group` lets a socket of its send `pkt`,
+ * or for `egress` 0 be given it. It runs with interrupts off and may not
+ * sleep. */
+typedef int (*net_group_fn)(struct cgroup *group, int egress, const struct net_group_pkt *pkt);
+
+/** Set the policy, or with NULL clear it. The caller has interrupts off. */
+void net_group_set(net_group_fn fn);
+
+/**
+ * Whether the policy refuses a socket of `group` to send the packet of
+ * protocol `proto` from `src` to `dst` with the `len` bytes at `data` after
+ * its IP header. 0 with no policy, and for a NULL `group`, that of what no
+ * process's socket sends. Linux asks the same of BPF_CGROUP_INET_EGRESS.
+ * The caller has interrupts off.
+ */
+int net_group_refuses_tx(struct cgroup *group, net_addr_t src, net_addr_t dst, uint8_t proto,
+                         const uint8_t *data, uint32_t len);
+
+/** As `net_group_refuses_tx`, for a packet a socket of `group` would be
+ * given, Linux's BPF_CGROUP_INET_INGRESS. */
+int net_group_refuses_rx(struct cgroup *group, net_addr_t src, net_addr_t dst, uint8_t proto,
+                         const uint8_t *data, uint32_t len);
 
 #endif

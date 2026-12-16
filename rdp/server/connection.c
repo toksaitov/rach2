@@ -796,7 +796,9 @@ static DWORD loop_timeout(struct conn *c, uint64_t blocked_since)
 
 /**
  * Send the lent frame if the client can take it, else give it back unsent,
- * and ask the session for the next one when the client can take that.
+ * and ask the session for the next one when the client can take that. A
+ * frame the encoder skipped is given back too, and its damage is asked for
+ * again a frame's time later, whether or not anything new changes.
  */
 static void pump_frames(struct conn *c)
 {
@@ -811,7 +813,7 @@ static void pump_frames(struct conn *c)
         else if (r < 0)
             c->bye = RDP_BYE_ERROR;
         frame_release(c, &c->frame, r >= 0);
-        if (r >= 0)
+        if (can)
             c->next_frame_ns = now + 1000000000ULL / CONN_MAX_FPS;
         can = can && video_can_send(c);
     }

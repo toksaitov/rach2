@@ -125,6 +125,7 @@ musl/tmpfilemusl
 musl/preadmusl
 musl/truncmusl
 musl/opathmusl
+musl/kmsgmusl
 musl/lchownmusl
 musl/direntmusl
 musl/statfsmusl
@@ -162,6 +163,9 @@ musl/vpnmusl
 # Interfaces, addresses, routes and rules of a network namespace's own, a
 # TUN made in one, and interfaces moved between them.
 musl/netnsmusl
+# Datagrams of both families forwarded between two TUNs, the forwarding
+# sysctls of a namespace, and the ICMP errors of a datagram that cannot go on.
+musl/fwdmusl
 # /dev/vhost-net driven as QEMU's vhost=on drives it, on a tap of its own.
 musl/vhostmusl
 # AF_UNIX: pairs, descriptors and credentials in messages, and names in the
@@ -170,6 +174,10 @@ musl/unixmusl
 # The IPv6 socket options, their control messages, raw ICMPv6's filter, and a
 # group joined on the card.
 musl/ip6optmusl
+# The socket options a remote desktop and Tailscale use, each carried out or
+# refused: IP_PKTINFO on the loopback, the card and a TUN, marks and their
+# privilege, Nagle and the cork.
+musl/sockoptmusl
 # ndwatch's router advertisements: the hop limit it requires, and its netlink
 # socket's overflow; and raw ICMPv6's checksum check.
 musl/ndwatchmusl

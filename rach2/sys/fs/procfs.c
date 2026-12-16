@@ -156,6 +156,7 @@
 #define PROCFS_INO_SLABINFO      0x11Du
 #define PROCFS_INO_SWAPS         0x11Eu
 #define PROCFS_INO_LOCKS         0x11Fu
+#define PROCFS_INO_DEVICES       0x120u
 #define PROCFS_INO_NET           0x120u /* and the other files of /proc/net after it, by slot */
 #define PROCFS_INO_ACPI          0x1F0u /* /proc/acpi */
 #define PROCFS_INO_ACPI_CALL     0x1F1u
@@ -225,6 +226,7 @@ static const struct procfs_global procfs_globals[] = {
     {VNODE_PROC_AUDIO, SYNTH_PROC_AUDIO, PROCFS_INO_AUDIO},
     {VNODE_PROC_USB, SYNTH_PROC_USB, PROCFS_INO_USB},
     {VNODE_PROC_FILESYSTEMS, SYNTH_PROC_FILESYSTEMS, PROCFS_INO_FILESYSTEMS},
+    {VNODE_PROC_DEVICES, SYNTH_PROC_DEVICES, PROCFS_INO_DEVICES},
     {VNODE_PROC_LOOP, SYNTH_PROC_LOOP, PROCFS_INO_LOOP},
     {VNODE_PROC_INTERRUPTS, SYNTH_PROC_INTERRUPTS, PROCFS_INO_INTERRUPTS},
     {VNODE_PROC_CONSOLE, SYNTH_PROC_CONSOLE, PROCFS_INO_CONSOLE}};
@@ -340,7 +342,10 @@ struct procfs_file {
      * (`procfs_read`); `fresh` while no read has used the text since it was
      * made, and `gen` counts the times it was made. `stale` when the open
      * made the text only for its checks, and the first read, at any
-     * offset, makes it again: /proc/<pid>/syscall's. */
+     * offset, makes it again: /proc/<pid>/syscall's, and a mount table's,
+     * which Linux makes at the read from the namespace the open took, so
+     * that a mount made between the open and the read is in it, as
+     * fusermount3's check of a mount from a namespace of its own needs. */
     struct vpath vp;
     int gen_pid;
     int fresh;
@@ -3614,6 +3619,8 @@ static const char *procfs_global_fd_path(int origin)
         return "/proc/usb";
     case SYNTH_PROC_FILESYSTEMS:
         return "/proc/filesystems";
+    case SYNTH_PROC_DEVICES:
+        return "/proc/devices";
     case SYNTH_PROC_LOOP:
         return "/proc/loop";
     case SYNTH_PROC_INTERRUPTS:
@@ -4168,6 +4175,11 @@ uint32_t procfs_ino_loop(void)
 uint32_t procfs_ino_filesystems(void)
 {
     return PROCFS_INO_FILESYSTEMS;
+}
+
+uint32_t procfs_ino_devices(void)
+{
+    return PROCFS_INO_DEVICES;
 }
 
 uint32_t procfs_ino_interrupts(void)
@@ -5648,6 +5660,19 @@ static void ap_mangled(struct procfs_text *t, const char *s)
     }
 }
 
+/** Append the type of the mount `m`, with its subtype after a dot where
+ * mount(2) named one, as Linux's `show_type` gives "fuse.sshfs". */
+static void ap_mount_type(struct procfs_text *t, const struct vfs_mount *m)
+{
+    const char *sub = vfs_mount_base(m)->subtype;
+
+    ap_str(t, m->type->name);
+    if (sub && sub[0]) {
+        ap_ch(t, '.');
+        ap_mangled(t, sub);
+    }
+}
+
 /**
  * Render /proc/PID/mounts for the view `v` in the six-field fstab shape `df`
  * and `mount` parse: the root, then /dev and /proc, which are real mounts to
@@ -5671,7 +5696,7 @@ static int procfs_gen_mounts(struct procfs_text *t, const struct mount_view *v)
         ap_ch(t, ' ');
         ap_mangled(t, point);
         ap_ch(t, ' ');
-        ap_str(t, m->type->name);
+        ap_mount_type(t, m);
         ap_ch(t, ' ');
         ap_mount_options(t, m);
         ap_str(t, " 0 0\n");
@@ -5712,24 +5737,28 @@ uint32_t procfs_mount_id(const struct vfs_mount *m)
     return (uint32_t)(vfs_mount_index(m) + 1);
 }
 
+/** Whether the files of the synthetic mount `m` are of device `dev`. */
+static int synth_mount_of(const struct vfs_mount *m, uint64_t dev)
+{
+    if (m->type == &vfs_devpts_type) {
+        return pts_dev(vfs_synth_view(m)->pts) == dev;
+    }
+    return (m->type == &vfs_devfs_type && dev == DEVFS_FSID) ||
+           (m->type == &vfs_procfs_type && dev == PROCFS_FSID) ||
+           (m->type == &vfs_sysfs_type && dev == SYSFS_FSID);
+}
+
 uint32_t procfs_synth_mount_id(uint64_t dev, const struct vfs_mount *hint)
 {
-    const struct vfs_type *type = dev == DEVFS_FSID    ? &vfs_devfs_type
-                                  : dev == PROCFS_FSID ? &vfs_procfs_type
-                                  : dev == SYSFS_FSID  ? &vfs_sysfs_type
-                                                       : NULL;
     int j;
 
-    if (!type) {
-        return 0;
-    }
-    if (hint && hint->type == type) {
+    if (hint && synth_mount_of(hint, dev)) {
         return procfs_mount_id(hint);
     }
     for (j = 0; j < vfs_mount_slots(); j++) {
         const struct vfs_mount *m = vfs_mount_at(j);
 
-        if (m && m->type == type && vfs_mount_seen(m)) {
+        if (m && synth_mount_of(m, dev) && vfs_mount_seen(m)) {
             return (uint32_t)j + 1u;
         }
     }
@@ -5816,7 +5845,7 @@ static int procfs_gen_mountinfo(struct procfs_text *t, const struct mount_view *
                       (int)(sizeof(mount_words) / sizeof(mount_words[0])));
         ap_propagation(t, m, v);
         ap_str(t, " - ");
-        ap_str(t, m->type->name);
+        ap_mount_type(t, m);
         ap_ch(t, ' ');
         ap_mangled(t, procfs_mount_source(i, m));
         ap_str(t, vfs_sb_rdonly(m) ? " ro" : " rw");
@@ -6261,6 +6290,76 @@ static int procfs_gen_filesystems(struct procfs_text *t)
     return t->nomem ? -1 : t->len;
 }
 
+/* The names Linux's drivers register the majors of character devices
+ * under, a terminal's one by one. 240 is this kernel's own, and the other
+ * majors from 234 to 254 are virtio consoles' ports (virtio_console.c). */
+static const struct {
+    uint16_t major;
+    const char *name;
+} procfs_char_majors[] = {
+    {1, "mem"},       {5, "/dev/tty"}, {5, "/dev/console"}, {5, "/dev/ptmx"}, {10, "misc"},
+    {13, "input"},    {14, "sound"},   {81, "video4linux"}, {89, "i2c"},      {136, "pts"},
+    {202, "cpu/msr"}, {226, "drm"},    {229, "hvc"},        {239, "aux"},     {240, "rach2"},
+    {242, "vfio"},    {254, "rtc"},
+};
+
+/** Append the line of the major `major` named `name`, as Linux's
+ * chrdev_show and blkdev_show write it: the number in three columns. */
+static void ap_major(struct procfs_text *t, uint32_t major, const char *name)
+{
+    ap_str(t, major < 10 ? "  " : major < 100 ? " " : "");
+    ap_int(t, (int)major);
+    ap_ch(t, ' ');
+    ap_str(t, name);
+    ap_ch(t, '\n');
+}
+
+/** Note the major of one character device (`devfs_each_char`) in the bits
+ * at `arg`. */
+static void procfs_major_met(const char *name, uint32_t major, uint32_t minor, void *arg)
+{
+    (void)name;
+    (void)minor;
+    if (major < 256) {
+        ((uint8_t *)arg)[major / 8] |= (uint8_t)(1u << (major % 8));
+    }
+}
+
+/** Render /proc/devices: the majors of the character devices /dev has and
+ * of the terminals of /dev/pts, then those of the block devices, each with
+ * its driver's name, by which systemd's DeviceAllow= names a class. */
+static int procfs_gen_devices(struct procfs_text *t)
+{
+    uint8_t met[32];
+    uint32_t major;
+    unsigned int i;
+
+    k_memset(met, 0, sizeof(met));
+    devfs_each_char(procfs_major_met, met);
+    procfs_major_met(NULL, 136, 0, met);
+    ap_str(t, "Character devices:\n");
+    for (major = 0; major < 256; major++) {
+        int named = 0;
+
+        if (!(met[major / 8] & (1u << (major % 8)))) {
+            continue;
+        }
+        for (i = 0; i < sizeof(procfs_char_majors) / sizeof(procfs_char_majors[0]); i++) {
+            if (procfs_char_majors[i].major == major) {
+                ap_major(t, major, procfs_char_majors[i].name);
+                named = 1;
+            }
+        }
+        if (!named) {
+            ap_major(t, major, "virtio-portsdev");
+        }
+    }
+    ap_str(t, "\nBlock devices:\n");
+    ap_major(t, 7, "loop");
+    ap_major(t, 240, "disk");
+    return t->nomem ? -1 : t->len;
+}
+
 /*
  * The network files, in the forms the programs that read them parse:
  * BusyBox's `route` reads eleven whitespace-separated fields with `fscanf`
@@ -6665,7 +6764,9 @@ static void ap_mib(struct procfs_text *t, uint32_t v)
  * stack has (`net_mib`), a line of names and a line of values for each
  * group, in Linux's order, which `nstat` reads by name.
  *
- * Forwarding 2 is "not a router". The retransmission bounds are Linux's
+ * Forwarding is 1, "a router", while the reader's network namespace's
+ * net/ipv4/conf/all forwarding is on, else 2, as Linux's
+ * snmp_seq_show_ipstats gives it. The retransmission bounds are Linux's
  * milliseconds; MaxConn is -1, since the number of connections has no fixed
  * limit, and CurrEstab counts ESTABLISHED and CLOSE_WAIT, as Linux does.
  */
@@ -6673,15 +6774,19 @@ static int procfs_gen_netsnmp(struct procfs_text *t)
 {
     const struct net_mib *m = &net_mib;
     struct tcp_counts tc;
+    int32_t forwarding = 0;
 
     tcp_count(&tc);
-    ap_str(t, "Ip: Forwarding DefaultTTL InReceives InHdrErrors InAddrErrors InUnknownProtos"
-              " InDiscards InDelivers OutRequests OutDiscards OutNoRoutes ReasmTimeout ReasmReqds"
-              " ReasmOKs ReasmFails FragOKs FragFails FragCreates\nIp: 2");
+    (void)netconf4_conf_get(NETCONF4_CONF_ALL, NETCONF4_FORWARDING, &forwarding);
+    ap_str(t, "Ip: Forwarding DefaultTTL InReceives InHdrErrors InAddrErrors ForwDatagrams"
+              " InUnknownProtos InDiscards InDelivers OutRequests OutDiscards OutNoRoutes"
+              " ReasmTimeout ReasmReqds ReasmOKs ReasmFails FragOKs FragFails FragCreates\nIp:");
+    ap_mib(t, forwarding ? 1u : 2u);
     ap_mib(t, IP_TTL_DEFAULT);
     ap_mib(t, m->ip_in_receives);
     ap_mib(t, m->ip_in_hdr_errors);
     ap_mib(t, m->ip_in_addr_errors);
+    ap_mib(t, m->ip_forw_datagrams);
     ap_mib(t, m->ip_in_unknown_protos);
     ap_mib(t, m->ip_in_discards);
     ap_mib(t, m->ip_in_delivers);
@@ -6732,21 +6837,24 @@ static int procfs_gen_netsnmp(struct procfs_text *t)
 }
 
 /**
- * Render /proc/net/netstat: of the TcpExt counters Linux keeps, the ones
- * this stack has (`net_mib`), a line of names and a line of values, in
- * Linux's order, which `nstat` reads by name: the segments of data received
- * again whole, the retransmission timeouts, the connections ended by data
- * no program will read, by a close with data unread and by the timeouts,
- * the connections that skipped TIME_WAIT for a full table of them, the
- * challenge acknowledgements and SYNs challenged, the answers to
- * unacceptable segments held back, the keepalive probes, and the probes of
- * a larger segment lost and taken.
+ * Render /proc/net/netstat: of the TcpExt counters Linux keeps, the ones this
+ * stack has (`net_mib`), a line of names and a line of values, in Linux's
+ * order, which `nstat` reads by name: the segments of data received again
+ * whole, the fast recoveries without SACK and with it and the segments they
+ * sent again, the retransmission timeouts, the connections ended by data no
+ * program will read, by a close with data unread and by the timeouts, the
+ * connections that skipped TIME_WAIT for a full table of them, the challenge
+ * acknowledgements and SYNs challenged, the answers to unacceptable segments
+ * held back, the keepalive probes, and the probes of a larger segment lost
+ * and taken. Of the IpExt counters, InNoRoutes, the datagrams this machine
+ * had no route to forward by.
  */
 static int procfs_gen_netnetstat(struct procfs_text *t)
 {
     const struct net_mib *m = &net_mib;
 
-    ap_str(t, "TcpExt: DelayedACKLost TCPTimeouts TCPAbortOnData TCPAbortOnClose "
+    ap_str(t, "TcpExt: DelayedACKLost TCPRenoRecovery TCPSackRecovery TCPFastRetrans "
+              "TCPTimeouts TCPAbortOnData TCPAbortOnClose "
               "TCPAbortOnTimeout TCPTimeWaitOverflow TCPChallengeACK TCPSYNChallenge "
               "TCPACKSkippedSynRecv "
               "TCPACKSkippedSeq TCPACKSkippedTimeWait TCPACKSkippedChallenge TCPKeepAlive "
@@ -6754,6 +6862,9 @@ static int procfs_gen_netnetstat(struct procfs_text *t)
               "TCPMTUPSuccess\n"
               "TcpExt:");
     ap_mib(t, m->tcp_delayed_ack_lost);
+    ap_mib(t, m->tcp_reno_recovery);
+    ap_mib(t, m->tcp_sack_recovery);
+    ap_mib(t, m->tcp_fast_retrans);
     ap_mib(t, m->tcp_timeouts);
     ap_mib(t, m->tcp_abort_on_data);
     ap_mib(t, m->tcp_abort_on_close);
@@ -6768,6 +6879,8 @@ static int procfs_gen_netnetstat(struct procfs_text *t)
     ap_mib(t, m->tcp_keepalive);
     ap_mib(t, m->tcp_mtup_fail);
     ap_mib(t, m->tcp_mtup_success);
+    ap_str(t, "\nIpExt: InNoRoutes\nIpExt:");
+    ap_mib(t, m->ip_in_no_routes);
     ap_ch(t, '\n');
     return t->len;
 }
@@ -6915,8 +7028,8 @@ static void ap_mib6(struct procfs_text *t, const char *name, uint32_t v)
 /**
  * Render /proc/net/snmp6: of the IPv6, ICMPv6 and UDP counters Linux keeps,
  * the ones this stack has (`net_mib6`), a line each, in Linux's order, which
- * `nstat` reads by name. Ip6OutForwDatagrams, Icmp6OutPktTooBigs and the
- * messages only a router sends are 0, since this machine forwards nothing.
+ * `nstat` reads by name. Router advertisements, redirects and listener
+ * queries are 0, since this machine sends none, even while it forwards.
  */
 static int procfs_gen_netsnmp6(struct procfs_text *t)
 {
@@ -6924,11 +7037,13 @@ static int procfs_gen_netsnmp6(struct procfs_text *t)
 
     ap_mib6(t, "Ip6InReceives", m->ip6_in_receives);
     ap_mib6(t, "Ip6InHdrErrors", m->ip6_in_hdr_errors);
+    ap_mib6(t, "Ip6InTooBigErrors", m->ip6_in_too_big_errors);
+    ap_mib6(t, "Ip6InNoRoutes", m->ip6_in_no_routes);
     ap_mib6(t, "Ip6InAddrErrors", m->ip6_in_addr_errors);
     ap_mib6(t, "Ip6InUnknownProtos", m->ip6_in_unknown_protos);
     ap_mib6(t, "Ip6InDiscards", m->ip6_in_discards);
     ap_mib6(t, "Ip6InDelivers", m->ip6_in_delivers);
-    ap_mib6(t, "Ip6OutForwDatagrams", 0);
+    ap_mib6(t, "Ip6OutForwDatagrams", m->ip6_out_forw_datagrams);
     ap_mib6(t, "Ip6OutRequests", m->ip6_out_requests);
     ap_mib6(t, "Ip6OutDiscards", m->ip6_out_discards);
     ap_mib6(t, "Ip6OutNoRoutes", m->ip6_out_no_routes);
@@ -6960,7 +7075,7 @@ static int procfs_gen_netsnmp6(struct procfs_text *t)
     ap_mib6(t, "Icmp6InRedirects", m->icmp6_in_redirects);
     ap_mib6(t, "Icmp6InMLDv2Reports", m->icmp6_in_mldv2_reports);
     ap_mib6(t, "Icmp6OutDestUnreachs", m->icmp6_out_dest_unreachs);
-    ap_mib6(t, "Icmp6OutPktTooBigs", 0);
+    ap_mib6(t, "Icmp6OutPktTooBigs", m->icmp6_out_pkt_too_bigs);
     ap_mib6(t, "Icmp6OutTimeExcds", m->icmp6_out_time_excds);
     ap_mib6(t, "Icmp6OutParmProblems", m->icmp6_out_parm_problems);
     ap_mib6(t, "Icmp6OutEchos", m->icmp6_out_echos);
@@ -11045,7 +11160,8 @@ static const int sysctl_ipv6_keys[SYNTH_IPV6_KEYS] = {
     ND6_RA_DEFRTR_METRIC, -1,           ND6_USE_TEMPADDR};
 
 /* The NETCONF4_ setting of each SYNTH_IPV4_ file. */
-static const int sysctl_ipv4_keys[SYNTH_IPV4_KEYS] = {NETCONF4_PROMOTE_SECONDARIES};
+static const int sysctl_ipv4_keys[SYNTH_IPV4_KEYS] = {NETCONF4_PROMOTE_SECONDARIES,
+                                                      NETCONF4_FORWARDING};
 
 typedef char ipv4_which_fits
     [(NETCONF4_CONF_ALL == ND6_CONF_ALL && NETCONF4_CONF_DEFAULT == ND6_CONF_DEFAULT) ? 1 : -1];
@@ -11197,6 +11313,35 @@ static int sysctl_ulong_text(struct procfs_text *t, int entry)
 }
 
 /**
+ * Append the value of the file `entry` of net/ipv4/conf, or of
+ * net/ipv4/ip_forward, which is conf/all/forwarding, of the reader's network
+ * namespace: 1 with `*rc` 0 or the negative errno `netconf4_conf_get` gives,
+ * or 0 for another entry.
+ */
+static int sysctl_ipv4_text(struct procfs_text *t, int entry, int *rc)
+{
+    const char *dir;
+    int32_t v = 0;
+    int key, which;
+
+    if (entry == SYNTH_SYS_IP_FORWARD) {
+        which = NETCONF4_CONF_ALL;
+        key = NETCONF4_FORWARDING;
+    } else if (synth_sys_ipv4(entry, &dir, &key) && key >= 0) {
+        which = sysctl_ipv6_which(dir);
+        key = sysctl_ipv4_keys[key];
+    } else {
+        return 0;
+    }
+    *rc = which == -ENODEV ? which : netconf4_conf_get(which, key, &v);
+    if (*rc == 0) {
+        ap_int(t, (int)v);
+        ap_ch(t, '\n');
+    }
+    return 1;
+}
+
+/**
  * The text a read of the /proc/sys file `entry` gives, appended to `t`.
  *
  * fs/file-nr is Linux's three figures: the open file descriptions, 0 for
@@ -11204,7 +11349,8 @@ static int sysctl_ulong_text(struct procfs_text *t, int entry)
  * drawn once, at its first read, and stays for the boot;
  * kernel/random/uuid is drawn anew for each read, as Linux draws it. Both
  * come from the kernel's generator, whatever its seed, since neither is a
- * key. A file of net/ipv6/conf is `sysctl_ipv6_text`'s. A file of user is
+ * key. A file of net/ipv6/conf is `sysctl_ipv6_text`'s, and one of
+ * net/ipv4/conf and ip_forward `sysctl_ipv4_text`'s. A file of user is
  * the user namespace `uns`'s, or the caller's when `uns` is NULL.
  *
  * Returns 0, or a negative errno: -EIO for a stable secret not written.
@@ -11216,23 +11362,12 @@ static int procfs_sysctl_text(struct procfs_text *t, int entry, struct userns *u
     uint8_t uuid[16];
     int i = sysctl_int(entry);
     const char *dir;
-    int key;
+    int key, rc;
 
     if (synth_sys_ipv6(entry, &dir, &key) && key >= 0) {
         return sysctl_ipv6_text(t, dir, key);
     }
-    if (synth_sys_ipv4(entry, &dir, &key) && key >= 0) {
-        int32_t v;
-        int which = sysctl_ipv6_which(dir), rc;
-
-        if (which == -ENODEV) {
-            return which;
-        }
-        rc = netconf4_conf_get(which, sysctl_ipv4_keys[key], &v);
-        if (rc == 0) {
-            ap_int(t, (int)v);
-            ap_ch(t, '\n');
-        }
+    if (sysctl_ipv4_text(t, entry, &rc)) {
         return rc;
     }
     if (sysctl_def_text(t, entry, uns) || sysctl_ns_text(t, entry, uns)) {
@@ -11540,9 +11675,10 @@ static int sysctl_ulong_store(int entry, unsigned long v, int *rc)
 
 /**
  * Store `v` in the file `entry` of net/ipv6/conf, through `nd6_conf_set`,
- * or of net/ipv4/conf, through `netconf4_conf_set`, with the result in
- * `*rc`: -ENODEV for an interface gone, and -EINVAL for a ra_defrtr_metric
- * of 0. Returns 1 for such a file, else 0.
+ * or of net/ipv4/conf, through `netconf4_conf_set`, or in net/ipv4/ip_forward,
+ * which is `all`'s forwarding, with the result in `*rc`: -ENODEV for an
+ * interface gone, and -EINVAL for a ra_defrtr_metric of 0. Returns 1 for
+ * such a file, else 0.
  */
 static int sysctl_conf_store(int entry, int32_t v, int *rc)
 {
@@ -11560,6 +11696,10 @@ static int sysctl_conf_store(int entry, int32_t v, int *rc)
     if (synth_sys_ipv4(entry, &dir, &key)) {
         which = sysctl_ipv6_which(dir);
         *rc = which == -ENODEV ? which : netconf4_conf_set(which, sysctl_ipv4_keys[key], v);
+        return 1;
+    }
+    if (entry == SYNTH_SYS_IP_FORWARD) {
+        *rc = netconf4_conf_set(NETCONF4_CONF_ALL, NETCONF4_FORWARDING, v);
         return 1;
     }
     return 0;
@@ -11892,10 +12032,7 @@ static int32_t sysctl_secret_write(fd_entry_t *e, const char *dir, const char __
  * `sysctl_secret_write`'s. Any other file is a number, which
  * `sysctl_num_write` takes as the file's handler does, and which a file of
  * `sysctl_ints` stores in its owner's variable, which the owner reads at
- * its next use. To net/ipv4/ip_forward 0, its value, is taken, and any
- * other value is -EINVAL, since the stack forwards nothing between
- * interfaces, where Linux would begin to. -EFAULT for a buffer the caller
- * cannot read.
+ * its next use. -EFAULT for a buffer the caller cannot read.
  */
 static int32_t procfs_sysctl_write(fd_entry_t *e, const char __user *buf, uint32_t count)
 {
@@ -12964,7 +13101,8 @@ static int procfs_needs_pid(int kind)
         VNODE_PROC_NET_ARP,       VNODE_PROC_NET_TCP,     VNODE_PROC_NET_FILE,
         VNODE_PROC_IRQ_FILE,      VNODE_SYS_FILE,         VNODE_PROC_SYSVIPC,
         VNODE_PROC_ACPI_CALL,     VNODE_PROC_FS_LOCKWAIT, VNODE_PROC_LOCKDEP,
-        VNODE_PROC_LOCKDEP_STATS, VNODE_PROC_ASOUND,      VNODE_PROC_BUS_INPUT};
+        VNODE_PROC_LOCKDEP_STATS, VNODE_PROC_ASOUND,      VNODE_PROC_BUS_INPUT,
+        VNODE_PROC_DEVICES};
     uint32_t i;
 
     for (i = 0; i < sizeof(global) / sizeof(global[0]); i++) {
@@ -13049,6 +13187,8 @@ static int procfs_gen_text(struct procfs_text *t, const struct vpath *vp, int pi
         len = procfs_gen_console(t);
     } else if (vp->kind == VNODE_PROC_FILESYSTEMS) {
         len = procfs_gen_filesystems(t);
+    } else if (vp->kind == VNODE_PROC_DEVICES) {
+        len = procfs_gen_devices(t);
     } else if (vp->kind == VNODE_PROC_NET_ROUTE) {
         len = procfs_gen_netroute(t);
     } else if (vp->kind == VNODE_PROC_NET_ARP) {
@@ -13233,7 +13373,7 @@ static int procfs_open_text(struct procfs_file *f, const struct vpath *vp, int p
     int len, key = pid;
 
     text.buf = NULL;
-    f->stale = procfs_is_strings(vp) ||
+    f->stale = procfs_is_strings(vp) || procfs_is_mounts(vp) ||
                (vp->kind == VNODE_PROC_FILE && vp->procfile == SYNTH_PROC_SYSCALL);
     if (procfs_is_strings(vp)) {
         len = procfs_open_strings(f, vp, pid);
