@@ -23293,13 +23293,14 @@ static int synth_sysvipc_dirent(int n, char *name, uint64_t *ino, uint8_t *dtype
     return 1;
 }
 
-/** The `n`th entry of /dev past "." and "..", as `synth_dirent_at` lists
- * it: the named mounts on the caller's mount namespace's /dev, the system's
- * or its copy, the descriptors' links, the directories of synthfs's table
- * present now and the devices of devfs. */
-static int synth_dev_dirent(int n, char *name, uint64_t *ino, uint8_t *dtype)
+/** The `n`th entry of the root of the devfs mount `dev` past "." and "..",
+ * as `synth_dirent_at` lists it: the named mounts on `dev`, the descriptors'
+ * links, the directories of synthfs's table present now and the devices of
+ * devfs. A fresh devtmpfs lists none of the system /dev's named mounts, as
+ * its lookup (`vfs_leaf_mount`) finds none of them. */
+static int synth_dev_dirent(const struct vfs_mount *dev, int n, char *name, uint64_t *ino,
+                            uint8_t *dtype)
 {
-    const struct vfs_mount *dev = vfs_mount_seen_as(vfs_mount_at(1), 0);
     const char *dn = NULL;
     uint32_t dino = 0;
     uint32_t dmode = 0;
@@ -23353,25 +23354,29 @@ static int synth_dev_dirent(int n, char *name, uint64_t *ino, uint8_t *dtype)
 }
 
 /**
- * The `n`th entry of /dev past "." and "..", or of the directory of its
- * table in `row` when `row` is not negative, or of the directory made under
- * /dev that `made` is when it is above 0: first the entries
- * `synth_dev_dirent` or `synth_dev_dir_dirent` gives, then those root made
- * there (`devtree_dirent`). 1, or 0 past the last.
+ * The `n`th entry past "." and ".." of the directory of /dev that `sd` is:
+ * the root of the devfs mount `dev` (VNODE_DEV_DIR), the directory of its
+ * table in `sd->pid` (VNODE_DEV_SUBDIR) or the directory made under /dev
+ * that `sd->pid` is (VNODE_DEV_MADE). First the entries `synth_dev_dirent`
+ * or `synth_dev_dir_dirent` gives, then those root made there
+ * (`devtree_dirent`). 1, or 0 past the last.
  */
-static int synth_dev_any_dirent(int row, int made, int n, char *name, uint64_t *ino, uint8_t *dtype)
+static int synth_dev_any_dirent(const struct synth_dir *sd, const struct vfs_mount *dev, int n,
+                                char *name, uint64_t *ino, uint8_t *dtype)
 {
     const char *mn;
     uint32_t mino;
+    int row = sd->kind == VNODE_DEV_SUBDIR ? sd->pid : -1;
+    int made = sd->kind == VNODE_DEV_MADE ? sd->pid : 0;
     int table = 0, parent = made > 0 ? made : row >= 0 ? DEVTREE_ROW(row) : DEVTREE_ROOT;
 
     if (made <= 0) {
         if (row >= 0 ? synth_dev_dir_dirent(row, n, name, ino, dtype)
-                     : synth_dev_dirent(n, name, ino, dtype)) {
+                     : synth_dev_dirent(dev, n, name, ino, dtype)) {
             return 1;
         }
         while (row >= 0 ? synth_dev_dir_dirent(row, table, name, ino, dtype)
-                        : synth_dev_dirent(table, name, ino, dtype)) {
+                        : synth_dev_dirent(dev, table, name, ino, dtype)) {
             table++;
         }
     }
@@ -23536,7 +23541,8 @@ static int synth_small_proc_dirent(const struct synth_dir *sd, int n, char *name
  * entry is the first at `*pos` or after it (`synth_proc_dirent`); `*pos` is
  * set to the position of the entry given.
  *
- * /dev lists first the mounts that stand in it by name, /dev/shm; then
+ * /dev, the root of the devfs mount `dev`, lists first the mounts that
+ * stand on `dev` by name, /dev/shm; then
  * `log`, the link to the syslog daemon's socket; then the caller's
  * descriptors, `fd` and the three standard ones (`synth_classify`), each
  * with the inode lstat reports for it; then the directories of synthfs's
@@ -23553,8 +23559,8 @@ static int synth_small_proc_dirent(const struct synth_dir *sd, int n, char *name
  * a mount with subset=pid keeps alone, then a directory for each process the
  * mount does not hide. The other directories have functions of their own.
  */
-static int synth_dirent_at(const struct synth_dir *sd, int *pos, char *name, uint64_t *ino,
-                           uint8_t *dtype)
+static int synth_dirent_at(const struct synth_dir *sd, const struct vfs_mount *dev, int *pos,
+                           char *name, uint64_t *ino, uint8_t *dtype)
 {
     int kind = sd->kind;
     int n = *pos;
@@ -23576,14 +23582,8 @@ static int synth_dirent_at(const struct synth_dir *sd, int *pos, char *name, uin
     }
     n -= 2;
 
-    if (kind == VNODE_DEV_DIR) {
-        return synth_dev_any_dirent(-1, 0, n, name, ino, dtype);
-    }
-    if (kind == VNODE_DEV_SUBDIR) {
-        return synth_dev_any_dirent(sd->pid, 0, n, name, ino, dtype);
-    }
-    if (kind == VNODE_DEV_MADE) {
-        return synth_dev_any_dirent(-1, sd->pid, n, name, ino, dtype);
+    if (kind == VNODE_DEV_DIR || kind == VNODE_DEV_SUBDIR || kind == VNODE_DEV_MADE) {
+        return synth_dev_any_dirent(sd, dev, n, name, ino, dtype);
     }
     switch (kind) {
     case VNODE_PROC_IRQ_DIR:
@@ -23726,6 +23726,17 @@ static long dirent_put(char *buf, uint32_t count, const struct vfs_dirent *de, u
     return copy_to_user((void __user *)buf, rec.bytes, len) == 0 ? (long)len : -EFAULT;
 }
 
+/** The devfs mount whose root the synthetic directory of `ofd` lists: the
+ * mount its open by path found, or, for a directory a followed magic link
+ * opened, the caller's /dev (the system's or its namespace's copy). */
+static const struct vfs_mount *synth_dev_mount(const struct open_file *ofd)
+{
+    if (ofd && ofd->synth_mnt && ofd->synth_mnt->type == &vfs_devfs_type) {
+        return ofd->synth_mnt;
+    }
+    return vfs_mount_seen_as(vfs_mount_at(1), 0);
+}
+
 /**
  * getdents64, getdents or old readdir, by `format`, on the synthetic
  * directory descriptor `e`: the records of the entries `synth_dirent_at`
@@ -23746,7 +23757,7 @@ static int32_t synth_getdents(fd_entry_t *e, char *buf, uint32_t count, int form
     struct vfs_dirent de;
     uint8_t dtype;
 
-    while (synth_dirent_at(sd, &idx, de.name, &de.ino, &dtype)) {
+    while (synth_dirent_at(sd, synth_dev_mount(e->ofd), &idx, de.name, &de.ino, &dtype)) {
         long n;
 
         de.type = dtype;
