@@ -4937,6 +4937,11 @@ int vfs_open_node(struct vfs_mount *mnt, void *node, int flags, void **handle)
     return 0;
 }
 
+int vfs_open_cut(const struct vfs_mount *mnt, void *handle)
+{
+    return mnt->type->ops->open_cut && mnt->type->ops->open_cut(handle);
+}
+
 void vfs_release(struct vfs_mount *mnt, void *handle)
 {
     if (mnt->type->ops->release) {
@@ -5940,6 +5945,7 @@ static const struct vfs_ops krffs_ops = {
     0,                           /* flush */
     0,                           /* map */
     0,                           /* umount_begin */
+    0,                           /* open_cut */
 };
 
 /* The mount of the KRFFS root, which `kfs_halted` turns read-only. */
@@ -7029,6 +7035,7 @@ static const struct vfs_ops devfs_vops = {
     0, /* flush */
     0, /* map */
     0, /* umount_begin */
+    0, /* open_cut */
 };
 
 static const struct vfs_ops procfs_vops = {
@@ -7088,6 +7095,7 @@ static const struct vfs_ops procfs_vops = {
     0, /* flush */
     0, /* map */
     0, /* umount_begin */
+    0, /* open_cut */
 };
 
 static const struct vfs_ops sysfs_vops = {
@@ -7147,6 +7155,7 @@ static const struct vfs_ops sysfs_vops = {
     0, /* flush */
     0, /* map */
     0, /* umount_begin */
+    0, /* open_cut */
 };
 
 /** The constructor of a synthetic mount: its root is a node of the directory

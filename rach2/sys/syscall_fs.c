@@ -5415,8 +5415,10 @@ static int open_root_node(struct vfs_ref *ref, int flags)
  * privilege, which a refused truncation leaves alone, and the pages of its
  * shared mappings let go. 0, the file system's error, the clear's, or
  * CALL_AGAIN with nothing cut when what the walk of stamp `st` found
- * changed before the lock was taken (`walk_handoff`). May sleep, and takes
- * `ofd` because the descriptor table may move meanwhile.
+ * changed before the lock was taken (`walk_handoff`), but never once the
+ * open itself has cut the file (`vfs_open_cut`), since another walk could
+ * cut a second one. May sleep, and takes `ofd` because the descriptor table
+ * may move meanwhile.
  */
 static int open_truncate(struct open_file *ofd, struct vfs_mount *mnt, const struct vfs_stamp *st)
 {
@@ -5424,7 +5426,7 @@ static int open_truncate(struct open_file *ofd, struct vfs_mount *mnt, const str
     int own = file_lock(ofd, &file);
     int rc, kill = 0;
 
-    rc = st ? walk_handoff(st) : 0;
+    rc = st && !vfs_open_cut(mnt, ofd->fhandle) ? walk_handoff(st) : 0;
     if (rc != 0) {
         file_unlock(&file, own);
         return rc;
