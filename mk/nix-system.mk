@@ -145,13 +145,15 @@ nix-rdp-check: nix-x86_64 rach2 $(NIX_RDP)/memory.disk $(NIX_RDP)/xfce.disk $(NI
 	python3 -I tests/system/rdp/clients/check.py $(NIX_RDP) $(NIX_CASES)
 
 # The disk of the system with its desktop, which tests/system/installed-desktop
-# boots, written anew when Nix has built another generation or the size has
-# changed.
-nix-desktop: nix-system nix-init rach2
-	new=$$(readlink -f $(NIX_SYSTEM)); made="$$new $(NIX_DESKTOP_SIZE)"; \
+# boots, written anew when its generation, size, boot program or builder
+# changes.
+nix-desktop: nix-system nix-init rach2 $(NIX_DISK_INPUTS)
+	set -e; new=$$(readlink -f $(NIX_SYSTEM)); inputs=$$(cksum $(NIX_DISK_INPUTS)); \
+	made="$$new $(NIX_DESKTOP_SIZE) $$inputs"; \
 	[ "$$(cat $(NIX_DESKTOP).made 2>/dev/null)" = "$$made" ] && [ -e $(NIX_DESKTOP).disk ] || { \
-	    sh tests/system/systemd/mkdisk.sh $(ARCH_BUILD)/nix-init/nix-init "$$new" \
-	        $(NIX_DESKTOP).disk $(NIX_DESKTOP_SIZE) && echo "$$made" > $(NIX_DESKTOP).made; }
+	    rm -f $(NIX_DESKTOP).made; \
+	    sh tests/system/systemd/mkdisk.sh $(NIXINIT_BIN) "$$new" \
+	        $(NIX_DESKTOP).disk $(NIX_DESKTOP_SIZE) && printf '%s\n' "$$made" > $(NIX_DESKTOP).made; }
 
 # The package manager for two accounts; needs Nix. NIX_CASES as above.
 nix-packages-check: nix-x86_64 rach2 $(NIX_PACKAGES)/record.json
