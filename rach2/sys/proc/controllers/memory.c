@@ -1,0 +1,698 @@
+/*
+ * memory.c: the memory controller, which charges each group the user frames
+ * its processes are given, refuses a frame past memory.max and then ends a
+ * victim inside the group, as Linux's mm/memcontrol.c does for anonymous
+ * memory without swap.
+ */
+
+#include "controllers.h"
+
+#include "../../fs/cgroup2/cgroup2.h"
+#include "../../lib/kerrno.h"
+#include "../../lib/spinlock.h"
+#include "../../mm/kheap.h"
+#include "../../mm/paging.h"
+#include "../../mm/pressure.h"
+#include "../../timer.h"
+#include "../process.h"
+#include "../sched.h"
+
+/* The most groups that may have memory records at once; ids are 1 to
+ * MEMCG_IDS - 1, and fit the frame allocator's 16-bit charges. */
+#define MEMCG_IDS 16384u
+
+/* memory.events, in the order the file gives them. */
+#define EV_LOW            0
+#define EV_HIGH           1
+#define EV_MAX            2
+#define EV_OOM            3
+#define EV_OOM_KILL       4
+#define EV_OOM_GROUP_KILL 5
+#define EV_COUNT          6
+
+/* The counts and limits `value_read` and `limit_write` name. */
+#define V_CURRENT  0
+#define V_PEAK     1
+#define V_MAX      2
+#define V_HIGH     3
+#define V_LOW      4
+#define V_MIN      5
+#define V_SWAP_MAX 6
+
+/*
+ * A group's charge, which outlives the group while frames are charged to it,
+ * as a removed memory cgroup lingers in Linux. Counts and limits are in
+ * pages. `memcg_lock` covers `usage`, `peak` and the events, which a charge
+ * changes without the big lock; the big lock covers the rest.
+ */
+struct memcg {
+    struct memcg *parent;
+    struct cgroup *group; /* NULL once the group is gone */
+    uint64_t usage;       /* frames charged here and below */
+    uint64_t peak;
+    uint64_t max, high, low, min, swap_max; /* CTL_MAX for none */
+    uint64_t events[EV_COUNT];              /* here and below */
+    uint64_t local[EV_COUNT];               /* here alone */
+    uint32_t oom_group;
+    uint16_t id;
+};
+
+/* A group's state: its record. */
+struct memory_state {
+    struct memcg *rec;
+};
+
+static const struct cgroup_controller memory_controller;
+
+/* The records by id, the id the next search for a free one starts at, and
+ * the records of removed groups not yet freed. */
+static struct memcg **ids;
+static uint32_t next_id = 1;
+static uint32_t dead;
+/* memory.events and memory.events.local, whose watchers a change wakes. */
+static const struct cgroup_file *events_file, *local_file;
+static struct spinlock memcg_lock = SPINLOCK_INIT_NAMED("memcg_lock");
+
+/** A live group's record. */
+static struct memcg *rec_of(const struct cgroup *group)
+{
+    return ((struct memory_state *)cgroup_state(group, &memory_controller))->rec;
+}
+
+/** Bytes for a count of pages. */
+static uint64_t bytes(uint64_t pages)
+{
+    return pages == CTL_MAX ? CTL_MAX : pages * PAGE_SIZE;
+}
+
+/** Count `ev` at `m` and each record above it but the root's, as Linux's
+ * memcg_memory_event, and at `m` alone in memory.events.local. Hold
+ * `memcg_lock`. */
+static void event(struct memcg *m, int ev)
+{
+    m->local[ev]++;
+    for (; m && m->parent; m = m->parent) {
+        m->events[ev]++;
+    }
+}
+
+/** Free the records of removed groups that hold no charge, with the big
+ * lock held. */
+static void reap(void)
+{
+    uint32_t i, flags;
+
+    for (i = 1; dead && i < MEMCG_IDS; i++) {
+        struct memcg *m;
+
+        flags = spin_lock_irqsave(&memcg_lock);
+        m = ids[i];
+        if (m && !m->group && m->usage == 0) {
+            ids[i] = NULL;
+            dead--;
+        } else {
+            m = NULL;
+        }
+        spin_unlock_irqrestore(&memcg_lock, flags);
+        kfree(m);
+    }
+}
+
+/** The first record at or above `m` whose group has the controller and
+ * would pass memory.max with `pages` more, or NULL. Hold `memcg_lock`, and
+ * the big lock or the scheduler lock. */
+static struct memcg *over_limit(struct memcg *m, uint64_t pages)
+{
+    for (; m; m = m->parent) {
+        if (m->group && m->max != CTL_MAX && m->usage + pages > m->max &&
+            cgroup_enabled(m->group, &memory_controller)) {
+            return m;
+        }
+    }
+    return NULL;
+}
+
+/** Add `pages` to `m` and each record above it. Hold `memcg_lock`. */
+static void add(struct memcg *m, uint64_t pages)
+{
+    for (; m; m = m->parent) {
+        if (m->usage <= m->high && m->usage + pages > m->high) {
+            m->local[EV_HIGH]++;
+            m->events[EV_HIGH] += m->parent ? 1 : 0;
+        }
+        m->usage += pages;
+        if (m->usage > m->peak) {
+            m->peak = m->usage;
+        }
+    }
+}
+
+/** `charge` of mem_charge_ops (pressure.h). The scheduler lock keeps the
+ * caller's group, and so its record, from going while the record is
+ * charged. */
+static int mc_charge(uint32_t pages)
+{
+    struct memcg *m, *over;
+    uint32_t irq, flags;
+    int id;
+
+    if (!current_proc || proc_is_kthread(current_proc) || !ids) {
+        return 0;
+    }
+    irq = sched_lock_take();
+    m = rec_of(cgroup_member(current_proc));
+    flags = spin_lock_irqsave(&memcg_lock);
+    over = over_limit(m, pages);
+    if (over) {
+        event(over, EV_MAX);
+        id = -1;
+    } else {
+        add(m, pages);
+        id = m->id;
+    }
+    spin_unlock_irqrestore(&memcg_lock, flags);
+    sched_lock_give(irq);
+    return id;
+}
+
+/** `charge_to` of mem_charge_ops. */
+static void mc_charge_to(int id, uint32_t pages)
+{
+    uint32_t flags = spin_lock_irqsave(&memcg_lock);
+
+    if (id > 0 && (uint32_t)id < MEMCG_IDS && ids[id]) {
+        add(ids[id], pages);
+    }
+    spin_unlock_irqrestore(&memcg_lock, flags);
+}
+
+/** `uncharge` of mem_charge_ops. */
+static void mc_uncharge(int id, uint32_t pages)
+{
+    uint32_t flags = spin_lock_irqsave(&memcg_lock);
+    struct memcg *m = id > 0 && (uint32_t)id < MEMCG_IDS ? ids[id] : NULL;
+
+    for (; m; m = m->parent) {
+        m->usage -= m->usage >= pages ? pages : m->usage;
+    }
+    spin_unlock_irqrestore(&memcg_lock, flags);
+}
+
+/** Whether `p`'s group is at or below the group `arg`. */
+static int in_group(const struct process *p, const void *arg)
+{
+    return cgroup_contains((const struct cgroup *)arg, cgroup_member(p));
+}
+
+/** Tell the watchers of memory.events at `m` and above it, with the big
+ * lock held. */
+static void events_changed(struct memcg *m)
+{
+    for (; m && m->group; m = m->parent) {
+        cgroup2_file_changed(m->group, events_file);
+        cgroup2_file_changed(m->group, local_file);
+    }
+}
+
+/**
+ * End a victim inside the group of `over`, whose limit is reached, as
+ * Linux's mem_cgroup_out_of_memory, or all of its processes with
+ * memory.oom.group, with the big lock held. Returns 0 when none may be
+ * ended, else 1, also while an earlier victim is still exiting.
+ */
+static int group_oom(struct memcg *over)
+{
+    const struct process *victim = NULL;
+    uint32_t flags;
+    unsigned int killed;
+    int rc;
+
+    if (over->oom_group) {
+        killed = mem_oom_kill_all_in(in_group, over->group);
+        flags = spin_lock_irqsave(&memcg_lock);
+        if (killed) {
+            event(over, EV_OOM);
+            event(over, EV_OOM_GROUP_KILL);
+        }
+        while (killed--) {
+            event(over, EV_OOM_KILL);
+        }
+        spin_unlock_irqrestore(&memcg_lock, flags);
+        rc = 1;
+    } else {
+        rc = mem_oom_kill_in(in_group, over->group, &victim);
+        flags = spin_lock_irqsave(&memcg_lock);
+        if (rc == 2) {
+            event(over, EV_OOM);
+            event(rec_of(cgroup_member(victim)), EV_OOM_KILL);
+        }
+        spin_unlock_irqrestore(&memcg_lock, flags);
+    }
+    events_changed(over);
+    return rc != 0;
+}
+
+/** `oom` of mem_charge_ops: a fault refused for a group's limit ends a
+ * victim inside the group; one with no victim to end waits and retries, as
+ * Linux's does. */
+static int mc_oom(void)
+{
+    struct memcg *over;
+    uint32_t flags;
+
+    if (!ids) {
+        return 0;
+    }
+    flags = spin_lock_irqsave(&memcg_lock);
+    over = over_limit(rec_of(cgroup_member(current_proc)), 1);
+    spin_unlock_irqrestore(&memcg_lock, flags);
+    if (!over) {
+        return 0;
+    }
+    (void)group_oom(over);
+    return 1;
+}
+
+static const struct mem_charge_ops charge_ops = {mc_charge, mc_charge_to, mc_uncharge, mc_oom};
+
+/** Give a new group a record and an id. Returns 0 or -ENOSPC when every
+ * id is taken. */
+static int memory_online(struct cgroup *group, void *state)
+{
+    struct memcg *m;
+    uint32_t i, flags;
+
+    reap();
+    m = kzalloc(sizeof(*m));
+    if (!m) {
+        return -ENOMEM;
+    }
+    m->group = group;
+    m->parent = cgroup_parent(group) ? rec_of(cgroup_parent(group)) : NULL;
+    m->max = m->high = m->swap_max = CTL_MAX;
+    flags = spin_lock_irqsave(&memcg_lock);
+    for (i = 0; i < MEMCG_IDS - 1u && ids[next_id]; i++) {
+        next_id = next_id + 1u < MEMCG_IDS ? next_id + 1u : 1u;
+    }
+    if (!ids[next_id]) {
+        m->id = (uint16_t)next_id;
+        ids[next_id] = m;
+        next_id = next_id + 1u < MEMCG_IDS ? next_id + 1u : 1u;
+    }
+    spin_unlock_irqrestore(&memcg_lock, flags);
+    if (!m->id) {
+        kfree(m);
+        return -ENOSPC;
+    }
+    ((struct memory_state *)state)->rec = m;
+    return 0;
+}
+
+/** Let a removed group's record go once no frame is charged to it. */
+static void memory_offline(struct cgroup *group, void *state)
+{
+    struct memcg *m = ((struct memory_state *)state)->rec;
+    uint32_t flags = spin_lock_irqsave(&memcg_lock);
+
+    (void)group;
+    m->group = NULL;
+    dead++;
+    spin_unlock_irqrestore(&memcg_lock, flags);
+    reap();
+}
+
+/** Append a count of pages as bytes and a newline. */
+static void put_bytes(struct ctl_text *t, uint64_t pages)
+{
+    ctl_max(t, bytes(pages));
+}
+
+/** The place of the count or limit `which` names in `m`. */
+static uint64_t *value_of(struct memcg *m, int which)
+{
+    switch (which) {
+    case V_CURRENT:
+        return &m->usage;
+    case V_PEAK:
+        return &m->peak;
+    case V_MAX:
+        return &m->max;
+    case V_HIGH:
+        return &m->high;
+    case V_LOW:
+        return &m->low;
+    case V_MIN:
+        return &m->min;
+    default:
+        return &m->swap_max;
+    }
+}
+
+/** Read one of the record's counts or limits, which `which` names. */
+static int32_t value_read(struct cgroup *group, void *buf, uint32_t count, uint64_t offset,
+                          int which)
+{
+    struct ctl_text t;
+    uint64_t v;
+    uint32_t flags = spin_lock_irqsave(&memcg_lock);
+
+    v = *value_of(rec_of(group), which);
+    spin_unlock_irqrestore(&memcg_lock, flags);
+    ctl_text_init(&t, buf, count, offset);
+    put_bytes(&t, v);
+    return (int32_t)t.used;
+}
+
+/** memory.current. */
+static int32_t current_read(struct cgroup *g, void *s, void *buf, uint32_t n, uint64_t off)
+{
+    (void)s;
+    return value_read(g, buf, n, off, V_CURRENT);
+}
+
+/** memory.peak. */
+static int32_t peak_read(struct cgroup *g, void *s, void *buf, uint32_t n, uint64_t off)
+{
+    (void)s;
+    return value_read(g, buf, n, off, V_PEAK);
+}
+
+/** memory.max. */
+static int32_t max_read(struct cgroup *g, void *s, void *buf, uint32_t n, uint64_t off)
+{
+    (void)s;
+    return value_read(g, buf, n, off, V_MAX);
+}
+
+/** memory.high. */
+static int32_t high_read(struct cgroup *g, void *s, void *buf, uint32_t n, uint64_t off)
+{
+    (void)s;
+    return value_read(g, buf, n, off, V_HIGH);
+}
+
+/** memory.low. */
+static int32_t low_read(struct cgroup *g, void *s, void *buf, uint32_t n, uint64_t off)
+{
+    (void)s;
+    return value_read(g, buf, n, off, V_LOW);
+}
+
+/** memory.min. */
+static int32_t min_read(struct cgroup *g, void *s, void *buf, uint32_t n, uint64_t off)
+{
+    (void)s;
+    return value_read(g, buf, n, off, V_MIN);
+}
+
+/** memory.swap.max. */
+static int32_t swap_max_read(struct cgroup *g, void *s, void *buf, uint32_t n, uint64_t off)
+{
+    (void)s;
+    return value_read(g, buf, n, off, V_SWAP_MAX);
+}
+
+/** memory.swap.current, memory.swap.peak and memory.zswap.current: there is
+ * no swap. */
+static int32_t zero_read(struct cgroup *g, void *s, void *buf, uint32_t n, uint64_t off)
+{
+    struct ctl_text t;
+
+    (void)g;
+    (void)s;
+    ctl_text_init(&t, buf, n, off);
+    ctl_put(&t, "0\n");
+    return (int32_t)t.used;
+}
+
+/**
+ * Read a size as Linux's memparse with "max": a decimal number with an
+ * optional K, M, G or T, or "max", and at most one newline; in pages,
+ * rounded down. 0 with the count in `*out`, or -EINVAL.
+ */
+static int parse_pages(const char *s, uint32_t len, uint64_t *out)
+{
+    uint64_t v;
+    uint32_t shift = 0;
+    char c;
+
+    if (len != 0 && s[len - 1] == '\n') {
+        len--;
+    }
+    c = len > 1 ? s[len - 1] : 0;
+    if (c == 'K' || c == 'k') {
+        shift = 10;
+    } else if (c == 'M' || c == 'm') {
+        shift = 20;
+    } else if (c == 'G' || c == 'g') {
+        shift = 30;
+    } else if (c == 'T' || c == 't') {
+        shift = 40;
+    }
+    if (ctl_parse_max(s, shift ? len - 1 : len, &v)) {
+        return -EINVAL;
+    }
+    if (v == CTL_MAX) {
+        *out = CTL_MAX;
+        return 0;
+    }
+    if (shift && v > (CTL_MAX >> shift)) {
+        v = CTL_MAX;
+    } else {
+        v <<= shift;
+    }
+    *out = v == CTL_MAX ? CTL_MAX : tick_div64(v, PAGE_SIZE, NULL);
+    return 0;
+}
+
+/** Store a limit `which` names from a write of `buf`. Returns the count
+ * written or -EINVAL; the root has no limits. */
+static int32_t limit_write(struct cgroup *group, const char *buf, uint32_t count, int which)
+{
+    uint64_t v;
+
+    if (!cgroup_parent(group) || parse_pages(buf, count, &v)) {
+        return -EINVAL;
+    }
+    *value_of(rec_of(group), which) = v;
+    return (int32_t)count;
+}
+
+/** Set memory.max. A limit below the present charge ends a victim inside
+ * the group at once, as Linux's memory_max_write, and the faults after it
+ * end more until the charge fits. */
+static int32_t max_write(struct cgroup *g, void *s, const void *buf, uint32_t n)
+{
+    struct memcg *m = rec_of(g);
+    int32_t rc = limit_write(g, buf, n, V_MAX);
+    uint32_t flags;
+    int over;
+
+    (void)s;
+    if (rc < 0) {
+        return rc;
+    }
+    flags = spin_lock_irqsave(&memcg_lock);
+    over = m->max != CTL_MAX && m->usage > m->max;
+    spin_unlock_irqrestore(&memcg_lock, flags);
+    if (over) {
+        (void)group_oom(m);
+    }
+    return rc;
+}
+
+/** Set memory.high. */
+static int32_t high_write(struct cgroup *g, void *s, const void *buf, uint32_t n)
+{
+    (void)s;
+    return limit_write(g, buf, n, V_HIGH);
+}
+
+/** Set memory.low. */
+static int32_t low_write(struct cgroup *g, void *s, const void *buf, uint32_t n)
+{
+    (void)s;
+    return limit_write(g, buf, n, V_LOW);
+}
+
+/** Set memory.min. */
+static int32_t min_write(struct cgroup *g, void *s, const void *buf, uint32_t n)
+{
+    (void)s;
+    return limit_write(g, buf, n, V_MIN);
+}
+
+/** Set memory.swap.max, which bounds nothing, there being no swap. */
+static int32_t swap_max_write(struct cgroup *g, void *s, const void *buf, uint32_t n)
+{
+    (void)s;
+    return limit_write(g, buf, n, V_SWAP_MAX);
+}
+
+/** memory.zswap.max: no bound. */
+static int32_t zswap_max_read(struct cgroup *g, void *s, void *buf, uint32_t n, uint64_t off)
+{
+    struct ctl_text t;
+
+    (void)g;
+    (void)s;
+    ctl_text_init(&t, buf, n, off);
+    ctl_put(&t, "max\n");
+    return (int32_t)t.used;
+}
+
+/** memory.zswap.writeback: on. */
+static int32_t zswap_writeback_read(struct cgroup *g, void *s, void *buf, uint32_t n, uint64_t off)
+{
+    struct ctl_text t;
+
+    (void)g;
+    (void)s;
+    ctl_text_init(&t, buf, n, off);
+    ctl_put(&t, "1\n");
+    return (int32_t)t.used;
+}
+
+/** Accept memory.zswap.max and memory.zswap.writeback, which change
+ * nothing, there being no swap. */
+static int32_t zswap_write(struct cgroup *g, void *s, const void *buf, uint32_t n)
+{
+    uint64_t v;
+
+    (void)s;
+    return cgroup_parent(g) && parse_pages(buf, n, &v) == 0 ? (int32_t)n : -EINVAL;
+}
+
+/** memory.events, or with `local` memory.events.local. */
+static int32_t events_text(struct cgroup *group, void *buf, uint32_t count, uint64_t offset,
+                           int local)
+{
+    static const char *const names[EV_COUNT] = {"low", "high",     "max",
+                                                "oom", "oom_kill", "oom_group_kill"};
+    struct memcg *m = rec_of(group);
+    uint64_t v[EV_COUNT];
+    struct ctl_text t;
+    uint32_t i, flags = spin_lock_irqsave(&memcg_lock);
+
+    for (i = 0; i < EV_COUNT; i++) {
+        v[i] = local ? m->local[i] : m->events[i];
+    }
+    spin_unlock_irqrestore(&memcg_lock, flags);
+    ctl_text_init(&t, buf, count, offset);
+    for (i = 0; i < EV_COUNT; i++) {
+        ctl_pair(&t, names[i], v[i]);
+    }
+    return (int32_t)t.used;
+}
+
+/** memory.events. */
+static int32_t events_read(struct cgroup *g, void *s, void *buf, uint32_t n, uint64_t off)
+{
+    (void)s;
+    return events_text(g, buf, n, off, 0);
+}
+
+/** memory.events.local. */
+static int32_t local_read(struct cgroup *g, void *s, void *buf, uint32_t n, uint64_t off)
+{
+    (void)s;
+    return events_text(g, buf, n, off, 1);
+}
+
+/** memory.oom.group. */
+static int32_t oom_group_read(struct cgroup *g, void *s, void *buf, uint32_t n, uint64_t off)
+{
+    struct ctl_text t;
+
+    (void)s;
+    ctl_text_init(&t, buf, n, off);
+    ctl_put(&t, rec_of(g)->oom_group ? "1\n" : "0\n");
+    return (int32_t)t.used;
+}
+
+/** Set memory.oom.group, 0 or 1. */
+static int32_t oom_group_write(struct cgroup *g, void *s, const void *buf, uint32_t n)
+{
+    uint64_t v;
+
+    (void)s;
+    if (!cgroup_parent(g) || ctl_parse_max(buf, n, &v) || v > 1) {
+        return -EINVAL;
+    }
+    rec_of(g)->oom_group = (uint32_t)v;
+    return (int32_t)n;
+}
+
+/** memory.stat: every charged frame is anonymous and active. */
+static int32_t stat_read(struct cgroup *g, void *s, void *buf, uint32_t n, uint64_t off)
+{
+    static const char *const zero[] = {
+        "file",          "kernel",      "kernel_stack", "pagetables",     "sock",
+        "shmem",         "file_mapped", "file_dirty",   "file_writeback", "inactive_anon",
+        "inactive_file", "active_file", "unevictable"};
+    struct ctl_text t;
+    uint64_t anon;
+    uint32_t i, flags = spin_lock_irqsave(&memcg_lock);
+
+    (void)s;
+    anon = bytes(rec_of(g)->usage);
+    spin_unlock_irqrestore(&memcg_lock, flags);
+    ctl_text_init(&t, buf, n, off);
+    ctl_pair(&t, "anon", anon);
+    for (i = 0; i < sizeof(zero) / sizeof(zero[0]); i++) {
+        ctl_pair(&t, zero[i], 0);
+    }
+    ctl_pair(&t, "active_anon", anon);
+    return (int32_t)t.used;
+}
+
+/* The files; memory_files[1] and [2] are memory.events and
+ * memory.events.local, which `events_changed` names. */
+static const struct cgroup_file memory_files[] = {
+    {"memory.current", 0444, current_read, NULL},
+    {"memory.events", 0444, events_read, NULL},
+    {"memory.events.local", 0444, local_read, NULL},
+    {"memory.high", 0644, high_read, high_write},
+    {"memory.low", 0644, low_read, low_write},
+    {"memory.max", 0644, max_read, max_write},
+    {"memory.min", 0644, min_read, min_write},
+    {"memory.oom.group", 0644, oom_group_read, oom_group_write},
+    {"memory.peak", 0444, peak_read, NULL},
+    {"memory.stat", 0444, stat_read, NULL},
+    {"memory.swap.current", 0444, zero_read, NULL},
+    {"memory.swap.max", 0644, swap_max_read, swap_max_write},
+    {"memory.swap.peak", 0444, zero_read, NULL},
+    {"memory.zswap.current", 0444, zero_read, NULL},
+    {"memory.zswap.max", 0644, zswap_max_read, zswap_write},
+    {"memory.zswap.writeback", 0644, zswap_writeback_read, zswap_write},
+};
+
+static const struct cgroup_controller memory_controller = {"memory",
+                                                           memory_files,
+                                                           sizeof(memory_files) /
+                                                               sizeof(memory_files[0]),
+                                                           sizeof(struct memory_state),
+                                                           memory_online,
+                                                           memory_offline,
+                                                           NULL,
+                                                           NULL,
+                                                           NULL,
+                                                           NULL,
+                                                           NULL,
+                                                           NULL,
+                                                           NULL,
+                                                           NULL};
+
+int memory_register(void)
+{
+    int rc;
+
+    ids = kzalloc(MEMCG_IDS * sizeof(*ids));
+    if (!ids) {
+        return -ENOMEM;
+    }
+    events_file = &memory_files[1];
+    local_file = &memory_files[2];
+    rc = cgroup_register(&memory_controller);
+    return rc ? rc : mem_charge_register(&charge_ops);
+}
