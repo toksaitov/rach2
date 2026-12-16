@@ -1092,6 +1092,55 @@ static int dir_commit(struct ext2_mount *em, uint64_t off, uint32_t len, int how
 }
 
 /**
+ * Note in directory `d` the entry just written there for `n`, bytes
+ * [off, off + len) of the volume: `n`, the entry's cache block and the
+ * count of marks at which the block last went dirty (`bcache_dirtied`),
+ * when the entry is the only name of a new inode, kept back (DIR_BACK), in
+ * one cache block that holds one block of the volume alone, on a mount
+ * that writes back. Any other entry clears the note, so that the note
+ * always tells of the last entry added to `d`: no other entry of `d` names
+ * `n` while it stands, since `n` had no name before it and any later one
+ * in `d` would have replaced it. See `name_unwritten`. The caller holds
+ * the directory's lock, which alone dirties the block.
+ */
+static void name_note(struct ext2_mount *em, struct ext2_node *d, const struct ext2_node *n,
+                      uint64_t off, uint32_t len, int how)
+{
+    uint64_t blk = off >> BCACHE_BLOCK_SHIFT;
+
+    d->named_dirtied = 0;
+    if (how == DIR_BACK && n->nlink == 1 && !ext2_em_strict(em) &&
+        em->block_size == BCACHE_BLOCK_BYTES && (off + len - 1) >> BCACHE_BLOCK_SHIFT == blk) {
+        d->named_ino = n->ino;
+        d->named_blk = (uint32_t)blk;
+        d->named_dirtied = bcache_dirtied(em->dev, blk);
+    }
+}
+
+/**
+ * Whether the removal just made from directory `d`, in the cache block of
+ * byte `off` of the volume, of the only name of `gone` may stay in the
+ * cache: `d`'s note tells of that name (`name_note`), and the block keeps
+ * the count of marks it had when the name went in, so neither a write nor
+ * an image of it (`bcache_change`, which gives the block a new count) has
+ * taken the name since, and the device has never had it. Nothing on the
+ * device then names `gone`, so its count may fall and its inode go
+ * without a write first; the block goes with the next write-back, as a
+ * create's entry does. The note serves once. NULL for `gone` is no. The
+ * caller holds the directory's lock and `gone`'s.
+ */
+static int name_unwritten(struct ext2_mount *em, struct ext2_node *d, const struct ext2_node *gone,
+                          uint64_t off)
+{
+    uint64_t dirtied = d->named_dirtied;
+
+    d->named_dirtied = 0;
+    return gone != 0 && dirtied != 0 && d->named_ino == gone->ino && gone->nlink == 1 &&
+           d->named_blk == off >> BCACHE_BLOCK_SHIFT &&
+           bcache_dirtied(em->dev, d->named_blk) == dirtied;
+}
+
+/**
  * Keep the change of bytes [off, off + len) of the volume, an entry just
  * written that names `n`, as `how` says (`dir_commit`), and on a mount that
  * writes back list its block among those `n`'s next `fsync` writes
@@ -1105,18 +1154,21 @@ static int dir_commit(struct ext2_mount *em, uint64_t off, uint32_t len, int how
  * it either way, and a list that overflows makes the `fsync` write the
  * whole device. 0, or as `dir_commit`.
  */
-static int name_commit(struct ext2_mount *em, struct ext2_node *n, uint64_t off, uint32_t len,
-                       int how)
+static int name_commit(struct ext2_mount *em, struct ext2_node *d, struct ext2_node *n,
+                       uint64_t off, uint32_t len, int how)
 {
     uint64_t blk = off >> BCACHE_BLOCK_SHIFT;
     uint64_t end = (off + len - 1) >> BCACHE_BLOCK_SHIFT;
+    int rc;
 
     if (!ext2_em_strict(em)) {
         for (; blk <= end; blk++) {
             ext2_node_share(em, n, (uint32_t)blk);
         }
     }
-    return dir_commit(em, off, len, how);
+    rc = dir_commit(em, off, len, how);
+    name_note(em, d, n, off, len, rc == 0 ? how : DIR_NOW);
+    return rc;
 }
 
 /**
@@ -1334,7 +1386,7 @@ static int dir_grow(struct ext2_mount *em, struct ext2_node *d, const char *name
     }
     d->add_from = index << em->block_shift;
     rc = dirent_write(em, off, n->ino, em->block_size, name, name_len, ftype);
-    return rc == 0 ? name_commit(em, n, off, dirent_len(name_len), how) : rc;
+    return rc == 0 ? name_commit(em, d, n, off, dirent_len(name_len), how) : rc;
 }
 
 /**
@@ -1413,7 +1465,7 @@ static int dir_add(struct ext2_mount *em, struct ext2_node *d, const char *name,
                                  (em->incompat & EXT2_INCOMPAT_FILETYPE) ? ftype : 0);
             rc = dirent_split(em, off, &sc, entry, used);
         }
-        return rc == 0 ? name_commit(em, n, off, sc.rec_len, how) : rc;
+        return rc == 0 ? name_commit(em, d, n, off, sc.rec_len, how) : rc;
     }
     window_close(&w);
     return dir_grow(em, d, name, n, ftype, how);
@@ -1421,10 +1473,12 @@ static int dir_add(struct ext2_mount *em, struct ext2_node *d, const char *name,
 
 /** Remove the entry `sc` at byte `at` of `d`, whose predecessor in its block
  * is at `prev_at`: the first in its block has its inode cleared, and any
- * other is merged into its predecessor's record, with WRITE_THROUGH. 0, or
+ * other is merged into its predecessor's record, with WRITE_THROUGH, kept
+ * in the cache when it is `gone`'s only name and the device never had it
+ * (`name_unwritten`). `gone` is the node the entry names, or NULL. 0, or
  * -errno. */
 static int dir_remove_at(struct ext2_mount *em, struct ext2_node *d, uint32_t at, uint32_t prev_at,
-                         const struct ext2_scan *sc)
+                         const struct ext2_scan *sc, struct ext2_node *gone)
 {
     uint64_t off;
     int rc = dir_settle(em, d);
@@ -1440,7 +1494,10 @@ static int dir_remove_at(struct ext2_mount *em, struct ext2_node *d, uint32_t at
         if (rc == 0) {
             rc = ext2_write_bytes(em, off, zero, 4, WRITE_THROUGH | WRITE_KIND(READ_DATA));
         }
-        return rc == 0 ? dir_commit(em, off, 4, DIR_NOW) : rc;
+        if (rc != 0) {
+            return rc;
+        }
+        return dir_commit(em, off, 4, name_unwritten(em, d, gone, off) ? DIR_BACK : DIR_NOW);
     } else {
         struct ext2_scan ps;
         uint32_t cursor = prev_at;
@@ -1456,7 +1513,10 @@ static int dir_remove_at(struct ext2_mount *em, struct ext2_node *d, uint32_t at
         }
         LE16_PUT(raw, ps.rec_len + sc->rec_len);
         rc = ext2_write_bytes(em, off + 4, raw, 2, WRITE_THROUGH | WRITE_KIND(READ_DATA));
-        return rc == 0 ? dir_commit(em, off + 4, 2, DIR_NOW) : rc;
+        if (rc != 0) {
+            return rc;
+        }
+        return dir_commit(em, off + 4, 2, name_unwritten(em, d, gone, off) ? DIR_BACK : DIR_NOW);
     }
 }
 
@@ -2064,7 +2124,7 @@ int ext2_unlink(struct vfs_mount *mnt, void *dir, const char *name)
     if (rc != 0) {
         return rc;
     }
-    rc = (n->mode & S_IFMT_) == S_IFDIR_ ? -EISDIR : dir_remove_at(em, d, at, prev, &sc);
+    rc = (n->mode & S_IFMT_) == S_IFDIR_ ? -EISDIR : dir_remove_at(em, d, at, prev, &sc, n);
     if (rc == 0) {
         ext2_stamp(d, T_MTIME | T_CTIME);
         (void)ext2_inode_times_later(em, d);
@@ -2231,7 +2291,7 @@ int ext2_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
         rc = -ENOTEMPTY;
     }
     if (rc == 0) {
-        rc = dir_remove_at(em, d, at, prev, &sc);
+        rc = dir_remove_at(em, d, at, prev, &sc, 0);
     }
     if (rc == 0) {
         ext2_node_nlink_set(c, 0);
@@ -2517,7 +2577,7 @@ static int rename_dir(const struct ext2_rename_names *r, struct ext2_node *n,
         return -EMLINK;
     }
     if (victim) {
-        rc = dir_remove_at(em, nd, nat, nprev, nsc);
+        rc = dir_remove_at(em, nd, nat, nprev, nsc, 0);
         if (rc != 0) {
             return rc;
         }
@@ -2549,7 +2609,7 @@ static int rename_dir(const struct ext2_rename_names *r, struct ext2_node *n,
     if (rc <= 0) {
         return rc < 0 ? rc : -ENOENT;
     }
-    rc = dir_remove_at(em, od, oat, oprev, &osc);
+    rc = dir_remove_at(em, od, oat, oprev, &osc, 0);
     if (rc == 0) {
         dir_lose_parent(em, od, od != nd);
     }
@@ -2630,7 +2690,7 @@ static int rename_file(const struct ext2_rename_names *r, struct ext2_node *n,
     if (rc <= 0) {
         return rc < 0 ? rc : -ENOENT;
     }
-    rc = dir_remove_at(em, od, oat, oprev, &osc);
+    rc = dir_remove_at(em, od, oat, oprev, &osc, 0);
     if (rc != 0) {
         return rc;
     }
