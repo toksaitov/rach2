@@ -25,8 +25,16 @@ struct rdp_desktop_ops {
     void (*unicode)(struct rdp_desktop *, uint32_t);
     void (*locks)(struct rdp_desktop *, uint32_t);
     void (*pointer)(struct rdp_desktop *, const struct rdp_msg_pointer *, int, int);
-    /* Width, height and the scale in percent of RDP_SCALE_NONE. */
+    /* Width, height and the scale in percent of RDP_SCALE_NONE. An output
+     * that is off is turned on. */
     void (*resize)(struct rdp_desktop *, unsigned, unsigned, unsigned);
+    /* Turn the output on, at the size last asked. */
+    void (*wake)(struct rdp_desktop *);
+    /* Connect again to a compositor that dropped the session and runs on,
+     * with a new `capture`; the keymap, its layout and the locks stay. On
+     * failure, a negative errno, `capture` is NULL and only reconnect(),
+     * children() and close() may follow. */
+    int (*reconnect)(struct rdp_desktop *);
     void (*reset_input)(struct rdp_desktop *);
     /* The kinds, RDP_CLIP_*, that the desktop's programs copied. */
     uint32_t (*clipboard)(struct rdp_desktop *);
