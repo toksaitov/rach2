@@ -7,23 +7,30 @@ volume as its only disk, behind QEMU's blklogwrites driver, which logs each
 write and each flush the guest sends the disk. The cases `tree` and `mix`
 make and remove many directories with a small file each on a volume of the
 installed root's features, the second with a loop of temporary files beside
-them. The cases of ops.c run several processes, each drawing operations from
-the seed: files written, grown, overwritten in place, truncated and removed,
+them. The cases of ops.c run four processes, each drawing operations from
+the seed: files written, grown, overwritten in place, truncated and replaced,
 with a block behind each level of pointer blocks; renames in a directory and
 between two, over a file and over an empty directory; hard links; short and
-long symbolic links; extended attributes, among them a block the volume's
-files share; O_TMPFILE files named or not; files removed while open; with
-fsync, fdatasync, a directory's fsync and sync between. Each case also has a
-shape of the machine and the volume (SHAPE): the guest's memory, the disk's
-bus and queue, and the volume's features, size, groups and inodes.
+long symbolic links; extended attributes, among them a block that files of
+the volume share, some of which go; O_TMPFILE files named or not; files
+removed while open; directories up to three deep, new ones among them into
+which synced files and directories move by rename and by link; with fsync,
+fdatasync, a directory's fsync and sync between. `ops` runs them on a volume
+of the data partition's features, `ops-root` on one of the root's behind a
+queue of 4, `ops-pressure` on an AHCI disk with 96 MiB of memory and a hog of
+40 MiB in it, the flusher waking every 50 ms, and `ops-moves` runs the moves
+alone. Each case has a shape of the machine and the volume (SHAPE): the
+guest's memory and processors, the disk's bus and queue, and the volume's
+features, size, groups and inodes.
 
 Each time the guest names a synced file, with its size and the digest of its
 bytes, and before it changes one or moves it to another name, which waits for
 the host's answer, this script notes how far the log had come, so that
 replay.py knows when each file must be on the disk as it was synced, and
-under which names. The guest unmounts the volume and
-powers off; e2fsck -fn must then find the volume clean, and replay.py judges
-the cuts.
+under which names; and before it renames a directory, so that the directory
+may have both names from then on. The guest unmounts the volume and powers
+off; e2fsck -fn must then find the volume clean, and replay.py judges the
+cuts, for the cases of ops.c a cut after each write among them.
 
 Usage: python3 -I tests/system/ext2cut/check.py --list
        python3 -I tests/system/ext2cut/check.py [--keep] [--patient]
@@ -94,13 +101,23 @@ SHARED_VALUE = (b"shared " * 40)[:200]
 SHAPE = {"memory": 256, "cpus": 2, "queue": 0, "bus": "virtio", "volume": "root",
          "mib": VOLUME_MIB, "group": 0, "inodes": 0, "share": 0}
 
-# Each case: the kernel's arguments for the load, and its shape where it
-# differs from SHAPE.
+# The load of ops.c: four processes of 300 operations each, with 300 and 600
+# names more in two of its directories, which then take 2 and 3 blocks; and
+# the same processes moving synced files alone.
+OPS = "cut.load=ops cut.procs=4 cut.ops=300 cut.fill0=300 cut.fill1=600"
+MOVES = ("cut.load=ops cut.procs=4 cut.ops=200 cut.only=create,fsync,movenew,link,unlink,"
+         "replace,rename,overdir,mkdir,rmdir,sync")
+
+# Each case: the kernel's arguments for the load, its shape where it differs
+# from SHAPE, and whether replay.py cuts it after each write too (--kills).
 CASES = {
-    "tree": ("cut.n=1000 cut.rounds=2 cut.every=50", {}),
-    "mix": ("cut.n=600 cut.rounds=2 cut.every=40 cut.mix", {}),
-    "ops": ("cut.load=ops cut.procs=4 cut.ops=300 cut.fill0=300 cut.fill1=600",
-            {"volume": "data", "share": 4}),
+    "tree": ("cut.n=1000 cut.rounds=2 cut.every=50", {}, False),
+    "mix": ("cut.n=600 cut.rounds=2 cut.every=40 cut.mix", {}, False),
+    "ops": (OPS, {"volume": "data", "share": 4}, True),
+    "ops-root": (OPS, {"queue": 4}, True),
+    "ops-pressure": (OPS + " cut.hog=40 cut.flusher",
+                     {"volume": "data", "share": 4, "memory": 96, "bus": "ahci"}, True),
+    "ops-moves": (MOVES, {"volume": "data", "share": 4}, True),
 }
 
 
@@ -254,7 +271,8 @@ def boot(work, kernel, words, shape, patient):
 def run_case(name, work, kernel, seed, patient, more, changes, jobs, kills):
     """Run case `name` in the directory `work`, with the kernel's arguments
     `more` added and the shape's `changes` made; raise Failed on a fault."""
-    words, own = CASES[name]
+    words, own, always = CASES[name]
+    kills = kills or always
     shape = dict(SHAPE, **own)
     shape.update(changes)
     words = "%s cut.seed=%d %s" % (words, seed, more)
