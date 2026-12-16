@@ -1604,9 +1604,13 @@ int vfs_do_umount(const char *target, int how);
  * target naming an outside working directory from its held reference,
  * since a pivot can leave its recorded path unreachable. A mount no
  * live namespace sees any more is unmounted once nothing holds it
- * (`vfs_reap_detached`). Returns 0 or a negative errno: the resolver's errors;
- * ENOTDIR and EINVAL as `vfs_do_umount` gives them; EINVAL for the root of
- * the mount table; and EBUSY for a mount that is not active.
+ * (`vfs_reap_detached`). A namespace's copy of the root is taken only when
+ * the caller's root is below it, as pivot_root(".", ".") leaves it; the
+ * mounts the caller's root is below then stay, out of their peer groups.
+ * Returns 0 or a negative errno: the resolver's errors; ENOTDIR and EINVAL
+ * as `vfs_do_umount` gives them; EINVAL for the root of the mount table and
+ * for a namespace's copy of it that is the caller's root or above none of
+ * it; and EBUSY for a mount that is not active.
  */
 int vfs_do_detach(const char *target, int how);
 
