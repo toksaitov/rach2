@@ -114,7 +114,7 @@ start()
         -serial chardev:line ${RACH2_DESKTOP_DEVICES:-} \
         > qemu.log 2>&1 < /dev/null &
     echo $! > pid
-    until screen ssh true < /dev/null 2> /dev/null; do
+    until RACH2_REFERENCE_PATIENCE=5 screen ssh true < /dev/null 2> /dev/null; do
         alive || {
             cat qemu.log >&2
             fail "QEMU ended; see $state/serial.log"
