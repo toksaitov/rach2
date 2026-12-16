@@ -530,6 +530,10 @@ static int conn_message(struct session *s, const struct rdp_msg *m)
         if (s->desk)
             memdesk_microphone(s->desk, m->hdr.len);
         break;
+    case RDP_MSG_CURSOR_AGAIN:
+        s->cursor_sent = 0;
+        send_cursor(s);
+        break;
     case RDP_MSG_BYE:
         drop_conn(s, 0);
         break;

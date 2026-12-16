@@ -553,6 +553,9 @@ static BOOL on_activate(freerdp_peer *peer)
     c->graphics.height = freerdp_settings_get_uint32(s, FreeRDP_DesktopHeight);
     if (!activated_ns)
         activated_ns = conn_now_ns();
+    /* The pointer that came before, the hello's among them, was not shown;
+     * the client needs its image again after every activation. */
+    (void)conn_send_session(c, RDP_MSG_CURSOR_AGAIN, NULL, 0);
     if (c->sound.snd && !c->sound.snd_opened)
         sound_open(c);
     if (c->clip.ctx && !c->clip.opened)
