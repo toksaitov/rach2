@@ -15,13 +15,12 @@
 #include "../../syscall.h"
 #include "../anon.h"
 #include "../poll.h"
-#include "abi.h"
+#include "../eventfd.h"
+#include "internal.h"
 
 #define URING_SQ_MAX   32768u
 #define URING_CQ_MAX   (2u * URING_SQ_MAX)
 #define URING_PAGE_MAX 8192u
-
-#define URING_OP_NOP 0u
 
 /* The heads and tails are separate from the kernel's authoritative counts. */
 struct uring_shared {
@@ -49,6 +48,7 @@ struct uring_area {
 struct uring {
     struct anon_obj anon;
     wait_queue_t wait;
+    struct uring_resources resources;
     struct uring_area *queues;
     struct uring_area *entries;
     struct uring_shared *shared;
@@ -61,8 +61,10 @@ struct uring {
     uint32_t sq_dropped;
     uint32_t cq_head;
     uint32_t cq_tail;
+    uint32_t reserved; /* completion slots held by in-flight requests */
 };
 
+static int async_available;
 static uint32_t area_pages;
 static struct spinlock area_lock;
 
@@ -83,7 +85,7 @@ static void publish_index(volatile uint32_t *index, uint32_t value)
 }
 
 /** Change the charge against the total mapping budget, under its lock. */
-static int area_charge(int pages)
+int uring_charge(int pages)
 {
     uint32_t flags = spin_lock_irqsave(&area_lock);
     uint32_t total = area_pages + pages;
@@ -112,7 +114,7 @@ static void area_put(void *obj)
     spin_unlock_irqrestore(&area_lock, flags);
     if (last) {
         kfree_pages(area->base, area->pages);
-        area_charge(-(int)area->pages);
+        uring_charge(-(int)area->pages);
         kfree(area);
     }
 }
@@ -124,7 +126,7 @@ static struct uring_area *area_new(uint32_t bytes)
     struct uring_area *area;
     uint32_t pages = (bytes + PAGE_SIZE - 1) / PAGE_SIZE;
 
-    if (!area_charge((int)pages)) {
+    if (!uring_charge((int)pages)) {
         return NULL;
     }
     area = kzalloc(sizeof(*area));
@@ -138,7 +140,7 @@ static struct uring_area *area_new(uint32_t bytes)
         }
         kfree(area);
     }
-    area_charge(-(int)pages);
+    uring_charge(-(int)pages);
     return NULL;
 }
 
@@ -227,7 +229,11 @@ static void ring_free(struct uring *ring)
 /** Release the last reference to the ring description. */
 static void uring_close(fd_entry_t *e)
 {
-    ring_free(e->priv);
+    struct uring *ring = e->priv;
+
+    uring_async_close(ring);
+    uring_resources_close(&ring->resources);
+    ring_free(ring);
 }
 
 static const struct file_ops uring_ops = {NULL,        NULL,       uring_poll, NULL,
@@ -270,7 +276,8 @@ static int layout(struct uring_params *p, uint32_t entries)
         return -EINVAL;
     }
     p->cq_entries = queue_size(cq_entries);
-    p->features = URING_FEAT_SINGLE_MMAP | URING_FEAT_NODROP;
+    p->features =
+        URING_FEAT_SINGLE_MMAP | URING_FEAT_NODROP | URING_FEAT_RW_CUR_POS | URING_FEAT_EXT_ARG;
     memset(&p->sq, 0, sizeof(p->sq));
     memset(&p->cq, 0, sizeof(p->cq));
     p->sq.head = offsetof(struct uring_shared, sq_head);
@@ -374,63 +381,104 @@ static int uring_lookup(int fd, struct uring **out)
     return 0;
 }
 
-/** Write a CQE into a slot reserved by the caller and wake completion
- * waiters. */
-static void complete(struct uring *ring, uint64_t data, int32_t result)
+void uring_complete(struct uring *ring, uint64_t data, int32_t result)
 {
     struct uring_cqe *cqe = &ring->cqes[ring->cq_tail & (ring->cq_entries - 1)];
 
+    ring->reserved--;
     cqe->user_data = data;
     cqe->res = result;
     cqe->flags = 0;
     ring->cq_tail++;
     publish_index(&ring->shared->cq_tail, ring->cq_tail);
     wq_wake(&ring->wait, WQ_DATA);
+    if (ring->resources.event &&
+        !(load_index(&ring->shared->cq_flags) & URING_CQ_EVENTFD_DISABLED)) {
+        eventfd_signal(ring->resources.event);
+    }
 }
 
-/** Serve a copied entry. Unsupported operations complete with an error. */
-static int32_t run_sqe(const struct uring_sqe *sqe)
+/** Whether the opcode uses a file data or synchronization operation. */
+static int data_op(uint8_t op)
 {
-    if (sqe->flags || sqe->personality) {
+    return (op >= URING_OP_READV && op <= URING_OP_WRITE_FIXED) || op == URING_OP_READ ||
+           op == URING_OP_WRITE;
+}
+
+/** Whether the opcode submits or cancels a request the worker can own. */
+static int async_op(uint8_t op)
+{
+    return op == URING_OP_POLL_ADD || op == URING_OP_POLL_REMOVE || op == URING_OP_TIMEOUT ||
+           op == URING_OP_TIMEOUT_REMOVE || op == URING_OP_ASYNC_CANCEL;
+}
+
+int uring_supported(uint8_t op)
+{
+    return op == URING_OP_NOP || data_op(op) || (async_available && async_op(op));
+}
+
+/** Serve a copied entry, leaving a CQ slot open for pending cancellation. */
+static int32_t run_sqe(struct uring *ring, const struct uring_sqe *sqe, int *queued)
+{
+    if (sqe->personality || sqe->ioprio || sqe->extra || sqe->addr3 || sqe->pad) {
         return -EINVAL;
     }
+    if (data_op(sqe->opcode)) {
+        return sqe->flags & ~URING_SQE_FIXED_FILE ? -EINVAL : uring_data(&ring->resources, sqe);
+    }
+    if (sqe->flags || sqe->buf_index) {
+        return -EINVAL;
+    }
+    if (async_available && async_op(sqe->opcode)) {
+        if ((sqe->opcode == URING_OP_POLL_ADD || sqe->opcode == URING_OP_TIMEOUT) &&
+            ring->reserved == ring->cq_entries) {
+            return -EAGAIN;
+        }
+        return uring_async_submit(ring, sqe, queued);
+    }
     if (sqe->opcode == URING_OP_NOP) {
-        return sqe->op_flags || sqe->buf_index || sqe->extra || sqe->addr3 || sqe->pad ? -EINVAL
-                                                                                       : 0;
+        return sqe->op_flags ? -EINVAL : 0;
     }
     return -EOPNOTSUPP;
 }
 
-/** Consume up to count entries, stopping when the bounded CQ has no room. */
+/** Consume the submitted range, reserving CQ space before an operation
+ * sleeps. */
 static long submit(struct uring *ring, uint32_t count)
 {
     uint32_t tail = load_index(&ring->shared->sq_tail);
     uint32_t available = tail - ring->sq_head;
-    struct uring_sqe sqe;
     uint32_t done = 0, index;
+    struct uring_sqe sqe;
+    int32_t rc;
+    int queued;
 
     if (available > ring->sq_entries) {
-        available = ring->sq_entries;
+        tail = ring->sq_head + ring->sq_entries;
     }
-    if (count > available) {
-        count = available;
-    }
-    while (done < count) {
-        if (cq_ready(ring) == ring->cq_entries) {
+    while (done < count && tail - ring->sq_head && tail - ring->sq_head <= ring->sq_entries) {
+        if (cq_ready(ring) + ring->reserved == ring->cq_entries) {
             return done ? (long)done : -EBUSY;
         }
         index = ((volatile uint32_t *)ring->array)[ring->sq_head & (ring->sq_entries - 1)];
-        if (index >= ring->sq_entries) {
-            ring->sq_dropped++;
-            publish_index(&ring->shared->sq_dropped, ring->sq_dropped);
-        } else {
+        if (index < ring->sq_entries) {
             memcpy(&sqe, &ring->sqes[index], sizeof(sqe));
-            complete(ring, sqe.user_data, run_sqe(&sqe));
         }
         ring->sq_head++;
         publish_index(&ring->shared->sq_head, ring->sq_head);
         wq_wake(&ring->wait, WQ_ROOM);
         done++;
+        if (index >= ring->sq_entries) {
+            ring->sq_dropped++;
+            publish_index(&ring->shared->sq_dropped, ring->sq_dropped);
+            continue;
+        }
+        ring->reserved++;
+        queued = 0;
+        rc = run_sqe(ring, &sqe, &queued);
+        if (!queued) {
+            uring_complete(ring, sqe.user_data, rc);
+        }
     }
     return done;
 }
@@ -448,33 +496,77 @@ static int wait_ready(void *arg)
     return cq_ready(wait->ring) >= wait->min;
 }
 
+/** Check and extract the mask and optional relative timeout of a CQ wait. */
+static int wait_args(uint32_t flags, uintptr_t arg, size_t size, struct poll_deadline *deadline)
+{
+    struct uring_getevents ext;
+    int64_t ts[2];
+
+    deadline->set = 0;
+    if (!(flags & URING_ENTER_EXT_ARG)) {
+        return arg && size != 8 ? -EINVAL : poll_mask_set(arg, (uint32_t)size);
+    }
+    if (size != sizeof(ext)) {
+        return -EINVAL;
+    }
+    if (copy_from_user(&ext, (const void __user *)arg, sizeof(ext)) != 0) {
+        return -EFAULT;
+    }
+    if (ext.min_wait_us) {
+        return -EINVAL;
+    }
+    if (ext.ts != (uintptr_t)ext.ts || ext.sigmask != (uintptr_t)ext.sigmask ||
+        (in_compat_syscall() && (ext.ts > 0xffffffffu || ext.sigmask > 0xffffffffu))) {
+        return -EFAULT;
+    }
+    if (ext.ts) {
+        if (copy_from_user(ts, (const void __user *)(uintptr_t)ext.ts, sizeof(ts)) != 0) {
+            return -EFAULT;
+        }
+        if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000) {
+            return -EINVAL;
+        }
+        poll_ts_deadline(ts[0], (uint32_t)ts[1], deadline);
+    }
+    return poll_mask_set((uintptr_t)ext.sigmask, ext.sigmask_size);
+}
+
 /** Submit entries and optionally wait on the CQ with a temporary signal
  * mask. */
 static long uring_enter(isr_params_t *params)
 {
     uint32_t flags = (uint32_t)SC_ARG(params, 3);
+    uint32_t requested = (uint32_t)SC_ARG(params, 1);
     struct uring_wait wait;
+    struct poll_deadline deadline;
     long done;
     int rc;
 
-    if (flags & ~URING_ENTER_GETEVENTS) {
+    if (flags & ~(URING_ENTER_GETEVENTS | URING_ENTER_EXT_ARG)) {
         return -EINVAL;
     }
     rc = uring_lookup((int)SC_ARG(params, 0), &wait.ring);
     if (rc != 0) {
         return rc;
     }
-    done = submit(wait.ring, (uint32_t)SC_ARG(params, 1));
-    if (done < 0 || !(flags & URING_ENTER_GETEVENTS)) {
+    done = submit(wait.ring, requested);
+    if (done < 0 || (uint32_t)done < requested || !(flags & URING_ENTER_GETEVENTS)) {
         return done;
     }
     wait.min = (uint32_t)SC_ARG(params, 2);
     if (wait.min > wait.ring->cq_entries) {
         wait.min = wait.ring->cq_entries;
     }
-    rc = poll_mask_set(SC_ARG(params, 4), (uint32_t)SC_ARG(params, 5));
+    rc = wait_args(flags, SC_ARG(params, 4), SC_ARG(params, 5), &deadline);
     if (rc == 0) {
-        rc = wq_wait_event_as(&wait.ring->wait, wait_ready, &wait, "io_cqring_wait");
+        if (deadline.set) {
+            rc = poll_wait_queue(&wait.ring->wait, wait_ready, &wait, &deadline, "io_cqring_wait");
+            if (rc >= 0) {
+                rc = rc == 0 && !cq_ready(wait.ring) ? -ETIME : 0;
+            }
+        } else {
+            rc = wq_wait_event_as(&wait.ring->wait, wait_ready, &wait, "io_cqring_wait");
+        }
         rc = poll_mask_done(done > 0 ? 0 : rc);
     }
     return done > 0 || rc == 0 ? done : rc;
@@ -487,7 +579,9 @@ static long uring_register(isr_params_t *params)
     struct uring *ring;
     int rc = uring_lookup((int)SC_ARG(params, 0), &ring);
 
-    return rc != 0 ? rc : -EINVAL;
+    return rc != 0 ? rc
+                   : uring_resources_ctl(&ring->resources, (uint32_t)SC_ARG(params, 1),
+                                         SC_ARG(params, 2), (uint32_t)SC_ARG(params, 3));
 }
 
 /** Register the fixed Linux call numbers on the native and compat tables. */
@@ -500,6 +594,7 @@ void uring_start(void)
     unsigned int i;
 
     spin_lock_init(&area_lock, "uring_area");
+    async_available = uring_async_start();
     for (i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
         (void)syscall_register(&calls[i]);
     }

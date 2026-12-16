@@ -3,15 +3,15 @@
 set -eu
 cd "$(dirname "$0")/../../.."
 ARCH=${ARCH:-i686}
-case $ARCH in
-    i686) build=build; musl=vendor/musl/install; flags=-m32; emulator='qemu-system-i386' ;;
-    x86_64)
-        build=build/x86_64
-        musl=$build/vendor-work/musl/install
-        flags='-m64 -Wl,-z,max-page-size=0x1000'
-        emulator='qemu-system-x86_64'
-        ;;
-    *) echo "uring: unsupported architecture $ARCH" >&2; exit 2 ;;
+guest=${1:-$ARCH}
+case $ARCH:$guest in
+    i686:i686) build=build; emulator='qemu-system-i386' ;;
+    x86_64:x86_64|x86_64:i686) build=build/x86_64; emulator='qemu-system-x86_64' ;;
+    *) echo "uring: unsupported kernel and guest architectures $ARCH/$guest" >&2; exit 2 ;;
+esac
+case $guest in
+    i686) musl=vendor/musl/install; flags=-m32 ;;
+    x86_64) musl=$build/vendor-work/musl/install; flags='-m64 -Wl,-z,max-page-size=0x1000' ;;
 esac
 
 work=
@@ -30,11 +30,12 @@ trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-make ARCH="$ARCH" rach2 musl krffs
+make ARCH="$ARCH" rach2
+make ARCH="$guest" musl krffs
 mkdir -p build/tmp
 work=$(mktemp -d "$PWD/build/tmp/rach2-uring.XXXXXX")
 # shellcheck disable=SC2086
-"$ARCH-elf-gcc" $flags -O2 -Wall -Wextra -Werror -static -nostdlib \
+"$guest-elf-gcc" $flags -O2 -Wall -Wextra -Werror -static -nostdlib \
     -isystem "$musl/include" -Wl,-z,noexecstack -o "$work/check" \
     "$musl/lib/crt1.o" "$musl/lib/crti.o" tests/system/uring/check.c \
     "$musl/lib/libc.a" -lgcc "$musl/lib/crtn.o"
