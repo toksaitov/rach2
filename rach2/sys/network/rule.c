@@ -47,8 +47,10 @@ static int prefix_match(const uint8_t *a, const uint8_t *p, int len)
     return 1;
 }
 
-/** Whether the interface of index `index` is named `name`; any is, for "". */
-static int named(int index, const char *name)
+/** Whether the interface of index `index` in the network namespace `ns` is
+ * named `name`; any is, for "". Index 1 is the namespace's own `lo` in a
+ * namespace but the first. */
+static int named(const struct netns *ns, int index, const char *name)
 {
     const struct netdev *nd;
     int i;
@@ -56,7 +58,7 @@ static int named(int index, const char *name)
     if (!name[0]) {
         return 1;
     }
-    nd = index ? netdev_by_index(index) : 0;
+    nd = !index ? 0 : ns && index == 1 ? netif_lo_of(ns) : netdev_by_index(index);
     if (!nd) {
         return 0;
     }
@@ -73,7 +75,8 @@ static int named(int index, const char *name)
 static int applies(const struct net_rule *r, const struct net_flow *fl)
 {
     static const uint8_t none[16];
-    int m = named(fl->iif, r->iif) && named(fl->oif, r->oif) && !((r->mark ^ fl->mark) & r->mask) &&
+    int m = named(fl->ns, fl->iif, r->iif) && named(fl->ns, fl->oif, r->oif) &&
+            !((r->mark ^ fl->mark) & r->mask) &&
             prefix_match(fl->src ? fl->src : none, r->src, r->src_len) &&
             prefix_match(fl->dst, r->dst, r->dst_len);
 
