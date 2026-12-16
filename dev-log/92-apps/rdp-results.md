@@ -205,9 +205,12 @@ The manager measured the first build on the Lenovo between 04:02 and 04:04, agai
 | --- | --- | ---: | ---: | ---: |
 | 1496x846 | one number changes | 20.6 | 0.0 | 0 |
 | 1496x846 | scrolling | 34.1 | 10.3 | 1796 |
-| 2992x1692 | one number changes | 150.7 | 26.2 | 7302 |
 | 2992x1692 | scrolling | 199.7 | 51.2 | 7292 |
 
-At 2992x1692 the first build uploaded nearly a whole picture from the still terminal. The next build compares the actual RGB of consecutive shared-memory captures when the compositor reports broad damage. On WSL, labwc's headless Pixman backend drew a fixed checkerboard with changing position marks. The client damaged its whole surface on every redraw. All 18 pictures after the first two converted less than an eighth of the output, with no missed request slots in the 20-picture run. This used the software encoder.
+The manager found a scrolling window behind the 2992x1692 still case and repeated that row at 04:08 with one changing number alone. The new build then converted 504 pixels and uploaded 756 bytes with each small change after the first two pictures. The medians were 3.9 ms for capture, under 0.1 ms for conversion and 23.5 ms for encoding.
 
-The Lenovo's earlier DMA-BUF run measured 1.5 ms for EGL conversion at 1366x768 with no CPU upload. It used the local desktop. The private desktop uses shared-memory capture. The Lenovo still needs to measure the refined damage and the pace of scrolling. DMA-BUF removes the full CPU conversion and upload, while overlapping the current stages can only hide the shorter one. [Task 6390](https://github.com/toksaitov/rach2/issues/6390)
+The next build compares the actual RGB of consecutive shared-memory captures when the compositor reports broad damage. On WSL, labwc's headless Pixman backend drew a fixed checkerboard with changing position marks. The client damaged its whole surface on every redraw. All 18 pictures after the first two converted less than an eighth of the output, with no missed request slots in the 20-picture run. This used the software encoder.
+
+The manager measured both builds on the Lenovo at 04:14. At 1496x846 both delivered 29.6 pictures a second on the still terminal. The earlier and later builds delivered 20.0 and 23.2 pictures a second on the moving terminal. At 2992x1692 they delivered 20.8 and 20.6 still, and 10.5 and 13.7 moving. The moving terminal repeated its text, so consecutive pictures sometimes differed little. The benchmark begins each capture at the beginning of its slot, and the ages of its stages start at the compositor's time stamp, after it waited for the repaint.
+
+In the server, the private session now captures and converts the next AVC420 picture while VA encodes the current one. The Lenovo's earlier DMA-BUF run measured 1.5 ms for EGL conversion at 1366x768 with no CPU upload. It used the local desktop. For motion that changes most of the output, DMA-BUF can also remove the remaining RGB capture and CPU upload. [Task 6390](https://github.com/toksaitov/rach2/issues/6390)
