@@ -2,6 +2,17 @@
 
 The format and the index of every milestone's faults are in [dev-log/upstream.md](../upstream.md).
 
+## xfce4-panel drops launcher translations when it copies an application entry
+
+* Project: xfce4-panel 4.20.8, nixpkgs' source at `39b5f66b5e5b`, SHA-256 `Q+QV0NFM3vL92o6ApPI9qmkkmZiqyjo/Q+lRHLudtGg=` in base64.
+* Fails: a launcher keeps the hints of the language in which it was added. `launcher_plugin_item_duplicate` in `plugins/launcher/launcher.c:564` loads the entry without `G_KEY_FILE_KEEP_TRANSLATIONS` and writes out the result. The panel loads that copy on later starts.
+* Found: 2026-12-16, QEMU, in the installed desktop's U5 user test at `c432b469e`, milestone 92.
+* Reproduction: log in to a new account in English, choose Russian in Language, log out and log in again. Hold the pointer over the dock's terminal or file manager. Its hint is still English while the menu uses the new language. The same happens when choosing Kyrgyz.
+* Evidence: issue #6332 and its picture, `build/user-test/round-1/qemu/faults/dock-hint-english.png` in the tester's copy.
+* Rach2: `nix/desktop/panel-launcher-translations.patch` keeps translations in new copies and restores them to unchanged copies of system entries.
+* Status: unreported.
+* Next: try the change on Xfce's master and send the change that keeps the translations upstream.
+
 ## FreeRDP's AVC444 encoder leaves a chroma-only frame in the second stream
 
 * Project: FreeRDP 3.34.2, `freerdp-3.34.2.tar.gz`, SHA-256 `190007b45a08cccc9a46cd1f792e7e67680a2c545398a3a9a3e99b142e64ba94`.
