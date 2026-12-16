@@ -43,12 +43,22 @@ The supported types are
 .Ql sysfs ,
 .Ql devpts ,
 .Ql devtmpfs ,
-.Ql overlay
+.Ql overlay ,
+.Ql fuse ,
+.Ql fuseblk ,
+.Ql fusectl ,
+.Ql cgroup2
 and
 .Ql virtiofs ,
 whose source is the tag of a virtio file system device, as
 .Xr virtiofs 5
 describes.
+.Xr fuse 4 ,
+.Xr fusectl 5
+and
+.Xr cgroup2 5
+describe the mounts of FUSE, of its control file system and of the group
+tree.
 .Pp
 An
 .Ql overlay
@@ -323,66 +333,11 @@ any string, conventionally
 or
 .Ql tmpfs ,
 and is recorded as given; nothing is claimed.
-Its root has mode 1777, or the octal mode an option
-.Ql mode=
-gives, and belongs to the caller, or to the user and the group the options
-.Ql uid=
-and
-.Ql gid=
-give.
-Its files hold at most the pages the option
-.Ql size=
-allows: bytes, with
-.Ql k ,
-.Ql m
-or
-.Ql g
-after them, or a percentage of the machine's memory with
-.Ql % ,
-rounded up to whole pages; a write past it fails with
-.Er ENOSPC ,
-.Ql size=0
-is no limit, and without the option the limit is half the machine's
-memory, as on Linux.
-.Ql nr_blocks=
-gives the same limit in pages, as a count with the units of
-.Ql nr_inodes= ,
-below; of the two options the later one given counts.
-.Xr statfs 2
-gives the limit as the blocks.
-It has at most the inodes the option
-.Ql nr_inodes=
-gives, the root's among them: a count, with
-.Ql k ,
-.Ql m ,
-.Ql g ,
-.Ql t ,
-.Ql p
-or
-.Ql e
-after it for a power of 1024; each node takes one, and so does each name
-of a file past its first, and an extended attribute 40 bytes and its name
-and value of the 1024 bytes each inode stands for, as on Linux.
-A node, name or attribute past the limit fails with
-.Er ENOSPC ,
-.Ql nr_inodes=0
-is no limit, and without the option the limit is half the machine's
-pages.
-.Xr statfs 2
-gives it as the inodes.
-A value of either option that is no number fails the mount with
+Its options, the root's mode and owner and the limits of its pages and
+inodes, and what a remount changes are as
+.Xr tmpfs 5
+says; an option that page does not list fails the mount with
 .Er EINVAL .
-The other options Linux's tmpfs takes are accepted and change nothing.
-A remount takes a new
-.Ql size=
-or
-.Ql nr_blocks=
-and
-.Ql nr_inodes= ,
-and changes neither and fails with
-.Er EINVAL
-when either is smaller than what the files hold, or sets a limit on a
-mount that has none, as on Linux; 0 lifts its limit for good.
 A file in memory reaches 16 TiB less a page on both architectures, as on
 Linux on i386; Linux on x86-64 allows more.
 .Pp
@@ -986,9 +941,11 @@ There is no current process.
 .Xr open_tree 2 ,
 .Xr pivot_root 2 ,
 .Xr console 4 ,
+.Xr fuse 4 ,
 .Xr loop 4 ,
 .Xr cgroup2 5 ,
 .Xr debugfs 5 ,
+.Xr fusectl 5 ,
 .Xr proc 5 ,
 .Xr tmpfs 5 ,
 .Xr virtiofs 5 ,
