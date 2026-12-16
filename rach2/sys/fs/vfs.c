@@ -4807,26 +4807,29 @@ int vfs_device_holds(block_device_t *dev)
     return held;
 }
 
-int vfs_sync_all(void)
+int vfs_sync_all(const struct vfs_mount *asked)
 {
-    int i;
+    const struct vfs_mount *base = asked ? vfs_mount_base(asked) : NULL;
+    int i, rc, answer = 0;
 
     for (i = 0; i < mount_slots; i++) {
         struct vfs_mount *m = mounts[i];
 
-        if (!m || m->state != VFS_ACTIVE || !m->dev || m->bind_of || vfs_mount_gone(m) ||
+        if (!m || m->state != VFS_ACTIVE || m->bind_of || vfs_mount_gone(m) ||
+            (!m->dev && m->nodev_sync != VFS_NODEV_SYNC &&
+             (m != base || m->nodev_sync == VFS_NODEV_NONE)) ||
             vfs_enter(m) != 0) {
             continue;
         }
-        if (m->type->ops->sync) {
-            m->type->ops->sync(m);
-        }
-        if (bcache_sync(m->dev) == 0) {
+        rc = m->type->ops->sync ? m->type->ops->sync(m) : 0;
+        if (!m->dev) {
+            answer = m == base ? rc : answer;
+        } else if (bcache_sync(m->dev) == 0) {
             (void)bcache_flush(m->dev);
         }
         vfs_leave(m);
     }
-    return 0;
+    return answer;
 }
 
 void vfs_writeback_all(uint64_t before, uint64_t since)

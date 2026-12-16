@@ -292,6 +292,7 @@ static int fuse_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags
     fs->destroy = dev != NULL;
     mnt->priv = fs;
     mnt->show_options = show_options;
+    mnt->nodev_sync = VFS_NODEV_SYNCFS;
     mnt->names_by_upcall = 1;
     mnt->sb_posixacl = 1;
     fuse_conn_set_notify(fs->conn, fuse_notify, fs);
@@ -338,6 +339,7 @@ int fuse_mount_conn(struct vfs_mount *mnt, struct fuse_conn *fc)
         return rc;
     }
     mnt->priv = fs;
+    mnt->nodev_sync = VFS_NODEV_SYNC;
     mnt->names_by_upcall = 1;
     mnt->sb_posixacl = 1;
     fuse_conn_set_notify(fc, fuse_notify, fs);
@@ -409,8 +411,9 @@ static int fuse_statfs(struct vfs_mount *mnt, struct vfs_statfs *st)
  * and close and do not stop an unmount, then ask a daemon with SYNCFS for
  * the volume's write-through barrier, on a transport that asks for it.
  * /dev/fuse does not, as on Linux, where only virtiofs sets `sync_fs`:
- * sync(2) of every user would otherwise wait for any user's daemon. Other
- * writes reach the daemon before they return. */
+ * sync(2) of every user would otherwise wait for any user's daemon, so
+ * sync(2) leaves a `fuse` mount out and syncfs(2) of one of its files comes
+ * here (`nodev_sync`). Other writes reach the daemon before they return. */
 static int fuse_sync(struct vfs_mount *mnt)
 {
     struct fuse_fs *fs = mnt->priv;

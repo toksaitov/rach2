@@ -8029,6 +8029,18 @@ int pc_sync_wait(void)
     }
 }
 
+/** The body of sync(2), and of syncfs(2) of a file of `asked`: what
+ * `vfs_sync_all` answers for that mount, 0 for NULL. */
+static int sync_all(const struct vfs_mount *asked)
+{
+    int rc;
+
+    filemap_sync_all();
+    rc = vfs_sync_all(asked);
+    (void)pc_sync_wait();
+    return rc;
+}
+
 /**
  * Flush all buffered file-system writes to stable storage (sync(2)).
  *
@@ -8045,9 +8057,7 @@ int pc_sync_wait(void)
 long sys_sync(isr_params_t *params)
 {
     (void)params;
-    filemap_sync_all();
-    vfs_sync_all();
-    (void)pc_sync_wait();
+    (void)sync_all(NULL);
     return 0;
 }
 
@@ -8059,13 +8069,16 @@ long sys_sync(isr_params_t *params)
  * BusyBox's `sync -f` call it. A descriptor of a file of a mount then
  * answers a write-back error its file system recorded since the
  * description's last syncfs looked, once, as Linux's syncfs reports the
- * superblock's `s_wb_err` (fs/sync.c:166, `vfs_syncfs_error`); any other
- * answers 0. -EBADF for a descriptor that is not open or was opened with
- * O_PATH, as on Linux.
+ * superblock's `s_wb_err` (fs/sync.c:166, `vfs_syncfs_error`), or the error
+ * of the file system's own sync on one with no device, a FUSE daemon's say;
+ * any other answers 0. -EBADF for a descriptor that is not open or was
+ * opened with O_PATH, as on Linux.
  */
 long sys_syncfs(isr_params_t *params)
 {
+    struct vfs_mount *mnt;
     fd_entry_t *e;
+    int rc, seen;
 
     if (!current_proc) {
         return -ESRCH;
@@ -8074,8 +8087,10 @@ long sys_syncfs(isr_params_t *params)
     if (!e || (e->flags & FD_FLAG_PATH)) {
         return -EBADF;
     }
-    (void)sys_sync(params);
-    return e->ofd && e->ofd->vmnt ? vfs_syncfs_error(e->ofd->vmnt, &e->ofd->sb_seen) : 0;
+    mnt = e->ofd ? e->ofd->vmnt : NULL;
+    rc = sync_all(mnt);
+    seen = mnt ? vfs_syncfs_error(mnt, &e->ofd->sb_seen) : 0;
+    return rc ? rc : seen;
 }
 
 /* The advice of posix_fadvise(2), as x86 numbers it. */

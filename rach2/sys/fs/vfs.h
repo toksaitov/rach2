@@ -501,6 +501,17 @@ struct vfs_ops {
     int (*open_cut)(void *handle);
 };
 
+/* Whether a mount with no device is synced (`nodev_sync`): never, which is
+ * right for a type that keeps nothing to write; by syncfs(2) of a file of it
+ * alone; or by sync(2) too. */
+#define VFS_NODEV_NONE   0
+#define VFS_NODEV_SYNCFS 1
+#define VFS_NODEV_SYNC   2
+
+/* The open flag that with O_TMPFILE makes a file no link may name, O_EXCL in
+ * x86's numbering. */
+#define VFS_O_EXCL 0200
+
 /* renameat2(2)'s flags, Linux's values. */
 #define VFS_RENAME_NOREPLACE 1u
 #define VFS_RENAME_EXCHANGE  2u
@@ -798,6 +809,9 @@ struct vfs_mount {
      * records: the process's own walks wait while a change is under way,
      * so it could never answer. */
     int names_by_upcall;
+    /* On a base mount with no device, which syncs run the type's `sync`, a
+     * VFS_NODEV_ value the type's mount sets. */
+    int nodev_sync;
     /* Optional, set on a base mount by its type: the judgement of the
      * `want` bits of the held node `node` that `vfs_may_access` asks of a
      * file of the mount in place of its mode, as FUSE without
@@ -1984,9 +1998,12 @@ int vfs_device_holds(block_device_t *dev);
 
 /** sync(2)'s half for the mounts: for every active mount, not a bind, with a
  * device that is still there, the type's `sync`, then the cache's dirty
- * buffers of the device and the device's own flush. Always 0, as sync(2)
- * is. */
-int vfs_sync_all(void);
+ * buffers of the device and the device's own flush; and for one with no
+ * device the type's `sync` when its `nodev_sync` asks for it. `asked` is the
+ * mount syncfs(2) names, or NULL for sync(2): the answer is what the `sync`
+ * of its file system gave when that has no device, and otherwise 0, as a
+ * device's failure is recorded for the caller to find. */
+int vfs_sync_all(const struct vfs_mount *asked);
 
 /** The flusher's half for the mounts (writeback.h): for every active mount
  * that `vfs_sync_all` syncs, the type's `writeback` of what has waited
