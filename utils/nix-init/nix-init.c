@@ -123,38 +123,6 @@ static int store_path(const char *s, size_t n)
 }
 
 /**
- * Put in `record` the path of the record this boot takes: the image's own, or
- * the one the last `rach2.generation=` word of the boot line names. Restarts
- * when that word names no record there can be, or the line does not read,
- * since the image's own would then start in place of the one asked for.
- */
-static void choose_record(char record[RECORD_MAX])
-{
-    char line[1024];
-    char *word, *next;
-    size_t n;
-    FILE *f = fopen("/proc/cmdline", "r");
-
-    if (f == NULL) {
-        restart_errno("no record", "/proc/cmdline", errno);
-    }
-    n = fread(line, 1, sizeof(line) - 1, f);
-    fclose(f);
-    line[n] = '\0';
-    strcpy(record, RECORD);
-    for (word = strtok_r(line, " \t\n", &next); word; word = strtok_r(NULL, " \t\n", &next)) {
-        if (strncmp(word, RECORD_WORD, sizeof(RECORD_WORD) - 1) != 0) {
-            continue;
-        }
-        word += sizeof(RECORD_WORD) - 1;
-        if (strcmp(word, "candidate") != 0 && strcmp(word, "fallback") != 0) {
-            restart("bad record", RECORD_WORD " names neither candidate nor fallback");
-        }
-        snprintf(record, RECORD_MAX, "%s.%s", RECORD, word);
-    }
-}
-
-/**
  * Read all of `path` into `buf`, of `size` bytes, and return how many bytes
  * it has, or `size` for a file that has as many or more. Restarts for
  * `reason` when it cannot be read.
@@ -188,6 +156,36 @@ static void restart_fault(const char *reason, const char *path, const char *faul
 
     snprintf(detail, sizeof(detail), "%s: %s", path, fault);
     restart(reason, detail);
+}
+
+/**
+ * Put in `record` the path of the record this boot takes: the image's own, or
+ * the one the last `rach2.generation=` word of the boot line names. Restarts
+ * when that word names no record there can be, or the line does not read to
+ * the newline the kernel ends it with, since the image's own would then start
+ * in place of the one asked for.
+ */
+static void choose_record(char record[RECORD_MAX])
+{
+    char line[1024];
+    char *word, *next;
+    size_t n = read_whole("no record", "/proc/cmdline", line, sizeof(line));
+
+    if (n == 0 || n == sizeof(line) || line[n - 1] != '\n') {
+        restart_fault("no record", "/proc/cmdline", "not a whole line");
+    }
+    line[n - 1] = '\0';
+    strcpy(record, RECORD);
+    for (word = strtok_r(line, " \t\n", &next); word; word = strtok_r(NULL, " \t\n", &next)) {
+        if (strncmp(word, RECORD_WORD, sizeof(RECORD_WORD) - 1) != 0) {
+            continue;
+        }
+        word += sizeof(RECORD_WORD) - 1;
+        if (strcmp(word, "candidate") != 0 && strcmp(word, "fallback") != 0) {
+            restart("bad record", RECORD_WORD " names neither candidate nor fallback");
+        }
+        snprintf(record, RECORD_MAX, "%s.%s", RECORD, word);
+    }
 }
 
 /**

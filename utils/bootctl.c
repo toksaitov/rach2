@@ -229,12 +229,14 @@ static int cmdline_ready;
  * machine short of memory, would otherwise be taken for a token that is not
  * there. A line longer than the buffer is cut to fit.
  *
- * @return 0 when the copy is there to read, -1 when the file does not open.
+ * @return 0 when the copy is there to read, -1 with errno set when the file
+ * does not open or read, or is empty.
  */
 static int cmdline_load(void)
 {
     FILE *f;
     size_t n;
+    int err;
 
     if (cmdline_ready) {
         return 0;
@@ -243,8 +245,14 @@ static int cmdline_load(void)
     if (!f) {
         return -1;
     }
+    errno = 0;
     n = fread(cmdline, 1, sizeof(cmdline) - 1, f);
+    err = ferror(f) || n == 0 ? (errno != 0 ? errno : EIO) : 0;
     fclose(f);
+    if (err != 0) {
+        errno = err;
+        return -1;
+    }
     cmdline[n] = '\0';
     cmdline_ready = 1;
     return 0;
