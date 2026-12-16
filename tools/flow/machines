@@ -81,6 +81,9 @@ lenovo netconsole 6666
 # its mounts, devices, terminals, sessions, users, namespaces and processes,
 # with the network's and the threads' beside them; the cases that judge the
 # GNU root itself, such as musl/callsmusl, stay with the native cases above.
+# `system-checks` are the verbs of tools/flow/nixcheck.sh that follow them on
+# that boot, before the commit: the system's own workloads, which need its
+# programs and services and run without a person, in minutes.
 # Without the first line a release does not install the system. A line
 # `lenovo system-first COMMAND` has the release run COMMAND, from the root of
 # the tree it installs, after the GNU root's install and before it copies the
@@ -91,3 +94,4 @@ lenovo netconsole 6666
 lenovo system nixos
 lenovo system-cases dirgrow loopdevprobe.ext2back loopprobe suidprobe sudoprobe tcptest udptest vhangprobe zombieprobe musl/devtest musl/devwatchmusl musl/epollmusl musl/inodechurnmusl musl/inotifymusl musl/loginmusl musl/mountapimusl musl/mountinfomusl musl/mountpropmusl musl/nsmusl musl/passwdmusl musl/pidfdmusl musl/proclinkmusl musl/ptymusl musl/schedmusl musl/seccompmusl musl/smpmusl musl/suidmusl musl/synthmntmusl musl/tcpsendrecv musl/threadmusl musl/ttymusl musl/uevdevmusl musl/unixmusl musl/wchanmusl
 lenovo system-target /data/native
+lenovo system-checks packages docker fuse apps
