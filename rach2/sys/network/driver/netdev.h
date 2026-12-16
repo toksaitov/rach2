@@ -447,12 +447,26 @@ int netdev_set_mtu(struct netdev *nd, uint32_t mtu);
 int netdev_count(void);
 
 /** Whether the caller is in the first network namespace, whose interfaces
- * and tables are the machine's (proc/ns.h). */
+ * and tables are the machine's (proc/ns.h), or acts in it (`net_ns_lend`). */
 int net_ns_seen(void);
 
 /** The caller's network namespace, NULL for the first and for a caller
- * with no process, as the interfaces' `ns` names it. */
+ * with no process, as the interfaces' `ns` names it: the one lent to it for
+ * the call (`net_ns_lend`), else its own. */
 const struct netns *net_ns_here(void);
+
+/**
+ * Lend the network namespace `ns` to the caller until `net_ns_return`, so
+ * that what it does meanwhile, `net_ns_here`, `net_ns_seen` and `net_admin`
+ * among it, is done in `ns`, as Linux answers a netlink request in its
+ * socket's namespace whatever the writer's. Returns 1 when lent, 0 when the
+ * caller acts in `ns` already or has no process and nothing was lent, or
+ * -EBUSY while sixteen processes each hold one (netif.c).
+ */
+int net_ns_lend(struct netns *ns);
+
+/** End the loan `net_ns_lend` made to the caller. */
+void net_ns_return(void);
 
 /**
  * The caller's network namespace's own `lo`, or NULL in the first, whose
