@@ -18,10 +18,6 @@
 /* The access bits of the open flags; a handle with either may write. */
 #define FUSE_O_ACCMODE 3u
 
-/* The most nodes one bucket's write-back in `fuse_writeback_all` takes up
- * again, while writers keep dirtying them. */
-#define FUSE_WB_TRIES 64u
-
 int fuse_wb_on(const struct fuse_node *n)
 {
     return n->type == FUSE_MODE_REG &&
@@ -143,19 +139,22 @@ static uint32_t wb_pages_most(const struct fuse_conn *fc)
     return bytes >= FUSE_PAGE ? bytes / FUSE_PAGE : 1u;
 }
 
-/** Write back the dirty pages of `n`, with the node's lock held: each run
- * of them goes in one WRITE, cut at the size the kernel keeps. A run the
- * heap has no room for goes a page at a time, which needs none
- * (`FUSE_SPARE_DATA`), so a page stays dirty only until its WRITE is
- * queued or the connection has ended. 0, or the first failure. */
+/** Write back the pages of `n` dirty when the call begins, with the node's
+ * lock held: each run of dirty pages goes in one WRITE, cut at the size the
+ * kernel keeps. A run the heap has no room for goes a page at a time, which
+ * needs none (`FUSE_SPARE_DATA`), so a page stays dirty only until its
+ * WRITE is queued or the connection has ended. A page writers dirty
+ * meanwhile goes only in the run of one marked, so that writers who keep
+ * on cannot hold the call. 0, or the first failure. */
 static int wb_pages(struct fuse_node *n, struct fuse_file *f)
 {
-    uint32_t most = wb_pages_most(n->fs->conn), budget = n->dirty_count;
+    uint32_t most = wb_pages_most(n->fs->conn);
     struct wb_run run;
     int rc, error = 0;
 
     run.node = n;
-    while (budget && (run.pages = fuse_cache_run(n, most < budget ? most : budget, &run.first))) {
+    (void)fuse_cache_mark(n);
+    while ((run.pages = fuse_cache_run(n, most, &run.first)) != 0) {
         uint64_t pos = (uint64_t)run.first * FUSE_PAGE, size = n->attr.size;
         struct fuse_file *w = wb_writer(n, f);
 
@@ -169,7 +168,6 @@ static int wb_pages(struct fuse_node *n, struct fuse_file *f)
             most = 1;
             continue;
         }
-        budget -= run.pages;
         if (!run.taken) {
             fuse_cache_take(n, run.first, run.pages, NULL, 0);
         }
@@ -220,21 +218,26 @@ int fuse_writeback(struct fuse_node *n, struct fuse_file *f, int times)
 
 int fuse_writeback_all(struct fuse_fs *fs)
 {
-    struct fuse_node *n;
-    uint32_t i, tries;
+    struct fuse_node *n, *next;
+    uint32_t i;
     int rc = 0, one;
 
     for (i = 0; i < FUSE_NODE_BUCKETS; i++) {
-        for (tries = 0; tries < FUSE_WB_TRIES; tries++) {
-            for (n = fs->nodes[i]; n && !n->dirty_count; n = n->next) {
-            }
-            if (!n) {
-                break;
-            }
+        /* A new node goes at the head of its bucket, and a held one stays
+         * in it, so the walk meets each node there when it began once. */
+        if ((n = fs->nodes[i]) != NULL) {
             n->refs++;
-            one = fuse_writeback(n, NULL, 1);
+        }
+        while (n) {
+            if (n->dirty_count || n->wb_busy || n->times_dirty) {
+                one = fuse_writeback(n, NULL, 1);
+                rc = rc ? rc : one;
+            }
+            if ((next = n->next) != NULL) {
+                next->refs++;
+            }
             fuse_put(NULL, n);
-            rc = rc ? rc : one;
+            n = next;
         }
     }
     return rc;

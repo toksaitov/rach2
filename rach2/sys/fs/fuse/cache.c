@@ -250,6 +250,9 @@ struct fuse_page {
     uint32_t index;
     uintptr_t phys;
     int dirty; /* written here, with the writeback cache, and not yet sent */
+    /* Dirty when the write-back under way began (`fuse_cache_mark`), which
+     * sends it before it ends. */
+    int towrite;
     /* In a WRITE the daemon has yet to answer (`fuse_cache_take`): the page
      * stays, since the daemon may still give its older bytes, as a page
      * under write-back stays on Linux. */
@@ -519,13 +522,25 @@ int fuse_cache_dirty(struct fuse_node *n, uint32_t index, uint32_t at, const voi
     return 0;
 }
 
+uint32_t fuse_cache_mark(struct fuse_node *n)
+{
+    struct fuse_page *p;
+    uint32_t marked = 0;
+
+    for (p = n->pages; p; p = p->sibling) {
+        p->towrite = p->dirty;
+        marked += (uint32_t)p->dirty;
+    }
+    return marked;
+}
+
 uint32_t fuse_cache_run(const struct fuse_node *n, uint32_t most, uint32_t *first)
 {
     const struct fuse_page *p, *low = NULL;
     uint32_t k;
 
     for (p = n->pages; p && n->dirty_count; p = p->sibling) {
-        if (p->dirty && (!low || p->index < low->index)) {
+        if (p->towrite && (!low || p->index < low->index)) {
             low = p;
         }
     }
@@ -546,25 +561,33 @@ uint32_t fuse_cache_run(const struct fuse_node *n, uint32_t most, uint32_t *firs
 void fuse_cache_take(struct fuse_node *n, uint32_t first, uint32_t pages, char *buf, uint32_t len)
 {
     struct fuse_page *p;
-    uint32_t k, at, flags;
+    uint32_t k, at, part, flags;
+    uint64_t pos;
     char *va;
 
     for (k = 0; k < pages; k++) {
         at = k * FUSE_PAGE;
+        part = buf && at < len ? (len - at < FUSE_PAGE ? len - at : FUSE_PAGE) : 0u;
         p = page_find(n, first + k);
         if (!p) {
-            if (buf && at < len) {
-                k_memset(buf + at, 0, len - at < FUSE_PAGE ? len - at : FUSE_PAGE);
+            if (part) {
+                k_memset(buf + at, 0, part);
             }
             continue;
         }
-        if (buf && at < len) {
+        p->towrite = 0;
+        if (part) {
             va = kmap_cpu(p->phys, &flags);
-            k_memcpy(buf + at, va, len - at < FUSE_PAGE ? len - at : FUSE_PAGE);
+            k_memcpy(buf + at, va, part);
             kunmap_cpu(va, flags);
             p->sending = 1;
         }
-        page_mark(p, 0);
+        /* A writer that grew the file into the page since `len` was fixed
+         * left bytes this WRITE does not carry. */
+        pos = (uint64_t)(first + k) * FUSE_PAGE + part;
+        if (!buf || part == FUSE_PAGE || n->attr.size <= pos) {
+            page_mark(p, 0);
+        }
     }
 }
 
