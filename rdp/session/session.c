@@ -119,6 +119,7 @@ static void drop_conn(struct session *s, uint32_t reason)
     close(s->conn);
     s->conn = -1;
     s->asked = 0;
+    s->prepare = 0;
     s->conn_audio = 0;
     s->audio_tail = 0;
     s->conn_clip = 0;
