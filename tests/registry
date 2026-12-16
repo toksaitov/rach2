@@ -97,6 +97,7 @@ cgroup2|qemu|core
 devbpf|qemu|core
 fuse|qemu|core
 containers|qemu|full||512
+virtiofs|qemu,python3,nix,nix-build,nix-store,unshare,mke2fs|full||512
 nix-init|qemu,mke2fs|full||512|x86_64
 nix-boot|qemu,python3,mke2fs,debugfs,e2fsck,sfdisk|full||1280|x86_64
 nix-systemd|qemu,qemu-img,python3,ssh,nix-build,mke2fs,debugfs,sfdisk,unshare|full||4096|x86_64

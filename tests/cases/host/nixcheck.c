@@ -1,13 +1,16 @@
 /*
  * nixcheck.c: a case of one of the scripts that boot a NixOS on Rach2 in QEMU
- * and type at its console. The arguments name the suite and the script's case,
- * which is the case host.SUITE.NAME, NAME having a dash where the script's has
- * an underscore (tests/cases/host.nix-boot.json, host.nix-systemd.json,
- * host.nix-generations.json, host.nix-containers.json and
- * host.installed-tailscale.json); the script's pass is the case's assertion.
+ * and type at its console, or that share the host's files and store with
+ * guests. The arguments name the suite and the script's case, which is the
+ * case host.SUITE.NAME, NAME having a dash where the script's has an
+ * underscore (tests/cases/host.nix-boot.json, host.nix-systemd.json,
+ * host.nix-generations.json, host.nix-containers.json,
+ * host.installed-tailscale.json and host.virtiofs.json); the script's pass is
+ * the case's assertion.
  *
- * A script waits for a machine as long as it runs, --patient being given, so
- * that the bounds of the case are etude's alone.
+ * A Python script waits for a machine as long as it runs, --patient being
+ * given, so that the bounds of the case are etude's alone; a shell script,
+ * whose name ends in .sh, always does.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,6 +36,7 @@ static const struct script {
      "build/nix/containers.disk", 0, "engine"},
     {"installed-tailscale", "tests/system/tailscale/installed/check.py", "build/nix/tailscale", 1,
      "tailscale-installed"},
+    {"virtiofs", "tests/system/virtiofs/run.sh", NULL, 1, "virtiofs"},
 };
 
 /** Copy the last line the script printed, its verdict, into `why` of `size`
@@ -61,6 +65,7 @@ int main(int argc, char **argv)
     char id[80], path[4096], made[4096], pass[80], why[400], *p;
     const char *run[9] = {"/usr/bin/env", "python3", "-B", "-I", path, "--patient"};
     const struct script *s = scripts;
+    size_t length;
     int rc, n = 6;
 
     while (argc == 3 && strcmp(s->suite, argv[1]) != 0)
@@ -77,6 +82,12 @@ int main(int argc, char **argv)
         (s->made != NULL && native_path(made, test.tree, s->made)) ||
         setenv("TMPDIR", test.work, 1) != 0)
         return 2;
+    length = strlen(s->path);
+    if (length > 3 && strcmp(s->path + length - 3, ".sh") == 0) {
+        run[1] = "sh";
+        run[2] = path;
+        n = 3;
+    }
     if (s->made != NULL)
         run[n++] = made;
     if (s->named)
