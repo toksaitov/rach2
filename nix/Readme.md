@@ -121,6 +121,10 @@ timedatectl set-timezone Europe/Berlin
 
 and it lasts, with either kind of root and through a switch of generations. The panel's clock follows within a minute; another program that runs already may show the old zone until it is started again. `time.timeZone = "Europe/Berlin"` in the configuration sets it for every machine that runs the generation, and `timedatectl` then refuses to change it. The GNU root, the fallback, keeps a zone of its own.
 
+### Programs of one account
+
+Each account installs, updates, returns and removes its own programs with Nix, without root's password, and root collects what nobody uses: [the package manager](profiles/Readme.md) and [packages(7)](../man/man7/packages.7).
+
 ### Services
 
 [The Tailscale module](tailscale/Readme.md) runs an enrolled machine as a tailnet peer and gives the procedure for enrolment and recovery.
@@ -167,13 +171,15 @@ Passwords are the configuration's then: `users.mutableUsers` is off, and one set
 | `compat/` | nix-ld with the libraries of desktop programs, Mesa's 32-bit drivers, keymaps under `/usr/share`, `fusermount` and `fusermount3` in `/usr/bin`, and `rach2.apps` |
 | `devices/` | what the Lenovo's hardware adds: its VA-API driver |
 | `rdp-server/` | RDP over TCP, with `rach2.rdp.enable`, certificate and key paths, a listen address, a port, `openFirewall`, and a choice of desktop and render node |
+| `profiles/` | the package manager: Nix's daemon, who may ask it what, its builds, and the catalogue ([Readme](profiles/Readme.md)) |
+| `space/` | `rach2-profile`, which refuses an install that would not leave the store's volume its reserve |
 | `reference/session.nix` | the reference's account in the session: `desktop`, logged in at boot, with sudo |
 | `reference/hide-vt.nix` | NixOS's kernel with its virtual terminals hidden |
 | `reference/kernel-novt.nix` | that kernel built without them |
 | `reference/default.nix` | the guests `vm` and `vm-novt`, with `modules` to add to them |
 | `apps/steam/` | nixpkgs' Steam, which refuses a first start with its directory off the data partition or less than 6144 MiB free there |
 
-A module that installs a program of Rach2's installs its page from `man/` beside it, so that `man` and `systemctl help` find it: `boot/` those of `rach2-bootctl`, `rach2-generation` and nix-init, `locales/` that of `rach2-language`, `tailscale/` those of `tailscale` and `tailscaled`, `containers/` rach2-containers(8) and `rdp-server/` those of `rdpd` and `rdp-cred`.
+A module that installs a program of Rach2's installs its page from `man/` beside it, so that `man` and `systemctl help` find it: `boot/` those of `rach2-bootctl`, `rach2-generation` and nix-init, `locales/` that of `rach2-language`, `tailscale/` those of `tailscale` and `tailscaled`, `containers/` rach2-containers(8), `rdp-server/` those of `rdpd` and `rdp-cred`, `profiles/` packages(7) and `space/` rach2-profile(1).
 
 `system.build.installBootLoader` is the program that a switch of generations runs to choose what boots next. On Rach2 it is `rach2-generation publish`; the reference, which QEMU boots by itself, has none.
 
@@ -184,8 +190,6 @@ The desktop's launcher, `desktop/rach2-xfce`, sources each file of `/etc/rach2/s
 NixOS has an option for a system in a container, which also has no kernel, but it turns udev and the hardware's services off too. `rach2.nix` sets the parts one by one, so that udev, Bluetooth or sound are chosen by their ordinary options.
 
 The guest reads the host's `/nix/store` through virtiofs and lays a writable directory of its own disk over it, so that nothing is copied to start it and what it installs stays on its disk. Every package it names is in NixOS's signed cache at the pin. A start that compiles one has left the pin or changed the package.
-
-`auto-optimise-store` stays off. It keeps a link to each file of the store in one directory, over 100,000 entries, and ext2 reads a directory from its start.
 
 ### Generations
 
@@ -256,3 +260,5 @@ On the reference, `compat/example.nix` works: Debian's xterm 398-1 for amd64, st
 `ARCH=x86_64 tests/run nix-systemd` boots the console system in QEMU once for each case of [check.py](../tests/system/systemd/check.py), the cases of [`host.nix-systemd.json`](../tests/cases/host.nix-systemd.json), and judges what systemd and the kernel's files answer there; `make ARCH=x86_64 nix-systemd-check` runs them by hand. The cases are `login`, the console's login with every unit started; `udev`, the boot's devices in udev's database and a rule applied to a keyboard plugged in later; `logind`, a user's sessions at the console and over SSH, which share a runtime directory and end; `services`, the DHCP client's lease and services, sockets, paths and timers started, supervised, restarted and stopped, and the journal; `restrict`, some seventy settings, each by what a process of the unit can then do; `delegate`, a service that divides its own group and may reach no other; `manager`, systemd re-executing itself while services run and mounts come and go; and `shutdown`, a power off that stops every service, leaves no process to kill and no file system mounted, and the boot after it. Most of the steps are the guest scripts beside it, since each case has a boot of its own.
 
 `ARCH=x86_64 tests/run nix-generations` runs cases like `nix-boot`'s with the real system, systemd as process 1, the cases of [`host.nix-generations.json`](../tests/cases/host.nix-generations.json). Its preparation, [check.py](../tests/system/generations/check.py) with `--prepare`, has Nix build the generations of [its default.nix](../tests/system/generations/default.nix), stages the first on a copy of the installer's test disk with `boot/stage.sh` and puts the others in a binary cache, all in `build/nix/generations`, and makes them again only when a generation changes. A case serves the cache through `tools/nix/server.py`, and installs, fetches, switches, rolls back and cuts the power at the console. `--list` names its cases: a switch and a rollback, a generation that fails its checks, a candidate damaged on the disk and mended from the cache, a cache out of reach and a full disk, the root in memory and its time zone, and power cuts in a transfer, before each step of publishing and of recording a boot that passed, and at points of a candidate's first boot, and `trial`, the Lenovo's trial as its step runs it, with the fallback the default and nothing committed. `make ARCH=x86_64 nix-generations-check` runs the cases by hand. Under TCG a case takes three to five minutes, one that cuts the power six to twelve, and `cut_healthy` half an hour.
+
+`make ARCH=x86_64 nix-packages-check` runs the package manager's cases, which [profiles/Readme.md](profiles/Readme.md#tests) describes.
