@@ -75,6 +75,11 @@ trusted file 0755:0:0 /sbin/init build/utils/sbin/fuse-uring-guest
 sentinel /sbin/init 0755:0:0
 init fuse-uring-guest
 
+manifest fuse-io-test
+trusted file 0755:0:0 /sbin/init build/utils/sbin/fuse-io-guest
+sentinel /sbin/init 0755:0:0
+init fuse-io-guest
+
 manifest virtiofs-test
 trusted file 0755:0:0 /sbin/init build/utils/sbin/virtiofs-guest
 sentinel /sbin/init 0755:0:0

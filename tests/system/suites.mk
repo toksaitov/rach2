@@ -1918,10 +1918,13 @@ $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
 # and a passthrough file system that an ordinary user mounts with
 # default_permissions and without; in another, the names, attributes, pages
 # and links the kernel keeps, by the daemon's counts of its requests, with the
-# notifications that drop them, READDIRPLUS, extended attributes and ACLs;
-# and in the third, ordinary and ring delivery on identical direct I/O.
-# They are the cases of tests/cases/machine.fuse.json, with the checks in
-# tests/system/fuse as their /sbin/init.
+# notifications that drop them, READDIRPLUS, extended attributes and ACLs; in
+# a third, requests and replies spliced through pipes, and the backing files a
+# privileged daemon registers, with the reads, writes and mappings passed
+# through to them and what registration refuses; and in the fourth, ordinary
+# and ring delivery on identical direct I/O. They are the cases of
+# tests/cases/machine.fuse.json, with the checks in tests/system/fuse as their
+# /sbin/init.
 
 # `tests/run containers`: runc's containers on the kernel alone, from process 1
 # of a machine of its own with no daemon: for each part a container whose only
@@ -1971,8 +1974,8 @@ $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
 # kept in part, and each cut judged by e2fsck -fn and the bytes of the synced
 # files. They are the cases of tests/cases/host.ext2cut.json, each a case of
 # tests/system/ext2cut/check.py, whose guest boots the RAM root made below.
-SOLE_INITS = cgroup2 cgroup2-limits containers devbpf ext2cut fuse fuse-cache fuse-uring overlay \
-             uring virtiofs virtiofs-store virtiofs-write
+SOLE_INITS = cgroup2 cgroup2-limits containers devbpf ext2cut fuse fuse-cache fuse-io fuse-uring \
+             overlay uring virtiofs virtiofs-store virtiofs-write
 SOLE_GUESTS = $(addprefix $(ARCH_BUILD)/utils/sbin/,$(SOLE_INITS:%=%-guest) containers-probe)
 $(ARCH_BUILD)/utils/sbin/cgroup2-guest: tests/cases/machine/cgroup2_guest.c
 $(ARCH_BUILD)/utils/sbin/cgroup2-limits-guest: tests/system/limits/check.c
@@ -1983,6 +1986,8 @@ $(ARCH_BUILD)/utils/sbin/ext2cut-guest: tests/system/ext2cut/load.c
 $(ARCH_BUILD)/utils/sbin/fuse-guest: $(addprefix tests/system/fuse/core/,check.c user.c check.h wire.h)
 $(ARCH_BUILD)/utils/sbin/fuse-cache-guest: \
     $(addprefix tests/system/fuse/cache/,check.c attrs.c cache.h) tests/system/fuse/core/wire.h
+$(ARCH_BUILD)/utils/sbin/fuse-io-guest: \
+    $(addprefix tests/system/fuse/io/,check.c writeback.c io.h) tests/system/fuse/core/wire.h
 $(ARCH_BUILD)/utils/sbin/fuse-uring-guest: tests/system/fuse/uring/check.c \
     tests/system/fuse/core/wire.h rach2/sys/io/uring/abi.h
 $(ARCH_BUILD)/utils/sbin/overlay-guest: tests/system/containers/overlay/check.c
