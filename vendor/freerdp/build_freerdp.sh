@@ -18,7 +18,8 @@
 # each library finds the others through its run path there. The work trees
 # are under build/vendor-work/freerdp/.
 #
-# Usage: vendor/freerdp/build_freerdp.sh
+# Usage: vendor/freerdp/build_freerdp.sh [FREERDP_TAR OPENH264_TAR]
+# The Nix build supplies both verified archives, FREERDP_STAGE and FREERDP_JOBS.
 #
 
 set -e
@@ -26,10 +27,10 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$SCRIPT_DIR/../.." && pwd)"
 WORK="$REPO/build/vendor-work/freerdp"
-STAGE="$REPO/build/vendor/freerdp"
+STAGE="${FREERDP_STAGE:-$REPO/build/vendor/freerdp}"
 FREERDP_VERSION=3.34.2
 OPENH264_VERSION=2.7.0
-JOBS="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
+JOBS="${FREERDP_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}"
 
 for tool in cmake ninja make cc c++ pkg-config patch; do
     if ! command -v "$tool" >/dev/null 2>&1; then
@@ -37,8 +38,14 @@ for tool in cmake ninja make cc c++ pkg-config patch; do
         exit 1
     fi
 done
-FREERDP_TAR="$(sh "$REPO/vendor/gnu/fetch.sh" --path freerdp)"
-OPENH264_TAR="$(sh "$REPO/vendor/gnu/fetch.sh" --path openh264)"
+case $# in
+    0)
+        FREERDP_TAR="$(sh "$REPO/vendor/gnu/fetch.sh" --path freerdp)"
+        OPENH264_TAR="$(sh "$REPO/vendor/gnu/fetch.sh" --path openh264)"
+        ;;
+    2) FREERDP_TAR=$1; OPENH264_TAR=$2 ;;
+    *) echo "freerdp: supply both archives or neither" >&2; exit 2 ;;
+esac
 case "$FREERDP_TAR:$OPENH264_TAR" in
 *"freerdp-$FREERDP_VERSION.tar.gz:"*"openh264-$OPENH264_VERSION.tar.gz") ;;
 *)
@@ -48,7 +55,10 @@ case "$FREERDP_TAR:$OPENH264_TAR" in
     ;;
 esac
 
-rm -rf "$WORK" "$STAGE"
+rm -rf "$WORK"
+if [ -z "${FREERDP_STAGE:-}" ]; then
+    rm -rf "$STAGE"
+fi
 mkdir -p "$WORK" "$STAGE"
 
 echo "freerdp: building OpenH264 $OPENH264_VERSION"

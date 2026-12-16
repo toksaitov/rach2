@@ -166,6 +166,7 @@ Passwords are the configuration's then: `users.mutableUsers` is off, and one set
 | `locales/` | the three languages, their fonts and keyboards, `rach2-language`, and Firefox's Russian pack with `firefox.js`, which asks Firefox for the session's languages |
 | `compat/` | nix-ld with the libraries of desktop programs, Mesa's 32-bit drivers, keymaps under `/usr/share`, `fusermount` and `fusermount3` in `/usr/bin`, and `rach2.apps` |
 | `devices/` | what the Lenovo's hardware adds: its VA-API driver |
+| `rdp-server/` | RDP over TCP, with `rach2.rdp.enable`, certificate and key paths, a listen address, a port and `openFirewall` |
 | `reference/session.nix` | the reference's account in the session: `desktop`, logged in at boot, with sudo |
 | `reference/hide-vt.nix` | NixOS's kernel with its virtual terminals hidden |
 | `reference/kernel-novt.nix` | that kernel built without them |
