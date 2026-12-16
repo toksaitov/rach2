@@ -13,6 +13,7 @@ The data partition holds the store under `nix/`, with `nix/store` and `nix/var` 
 * It makes the root in memory, when the generation has the file `rach2-root` ([The root in memory](#the-root-in-memory)).
 * It mounts a tmpfs on `/run` with `nosuid`, `nodev`, `strictatime` and `mode=755,size=25%`, and another on `/run/keys` with `nosuid`, `nodev` and `mode=750`, making each mount point that is missing.
 * It binds `/data/home` on `/home`.
+* It removes `/dev/log`, the kernel's link to where BusyBox's `syslogd` listens, since systemd keeps a link it finds there and its journal listens elsewhere. A failure is the line `nix-init: /dev/log stays: ERROR` and no more.
 * It says `nix-init: starting PATH/init` and executes `PATH/init`, with that path as its first argument, its own further arguments after it, and the environment the kernel gave it.
 
 Run as any other process, nix-init changes nothing, says `nix-init: not process 1; it is the first program of a NixOS root` and exits with status 2.

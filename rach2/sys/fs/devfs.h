@@ -362,7 +362,7 @@ int devfs_subdir_present(int row);
 #define DEVFS_SLOTS_SPARE   64
 /*
  * The inode of the registry's first slot. The inodes of DEVFS_FSID below it
- * are /dev's own: its directory, /dev/pts and /dev/log from 2, the
+ * are /dev's own: its directory and /dev/pts from 2, the
  * directories of /dev from 5 (synthfs.c), the table's devices and the disk
  * nodes from 16, /dev/cpu's directories from 0xF00 and the slaves of
  * /dev/pts from 0x1000 (syscall_fs.c), which stay below 0x1000 +
