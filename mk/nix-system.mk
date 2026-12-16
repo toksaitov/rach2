@@ -22,11 +22,14 @@ NIX_TAILSCALE = build/nix/tailscale
 # which a test that installs large programs or games sets larger.
 NIX_DESKTOP = build/nix/desktop
 NIX_DESKTOP_SIZE = 16
+# The same with what its check adds (tests/system/installed-desktop/check.nix).
+NIX_DESKTOP_CHECK = build/nix/desktop-check
 # The disk and the caches that the cases of tests/system/nix start from.
 NIX_PACKAGES = build/nix/packages
 
 .PHONY: nix-system nix-root nix-boot-check nix-systemd-check nix-containers-check \
-        nix-generations-check nix-tailscale-check nix-packages-check nix-desktop nix-x86_64
+        nix-generations-check nix-tailscale-check nix-packages-check nix-desktop \
+        nix-desktop-check nix-x86_64
 nix-x86_64:
 	@[ "$(ARCH)" = x86_64 ] || { echo "nix-system: needs ARCH=x86_64" >&2; exit 2; }
 
@@ -48,17 +51,19 @@ nix-boot-check: nix-x86_64 nix-init busybox utils rach2 $(E2FSCK_BIN) \
                 $(IMAGES_DIR)/installer-test.disk
 	python3 -I nix/boot/check.py $(NIX_CASES)
 
-# What the suites nix-systemd, nix-containers, nix-generations and
-# installed-tailscale start from (tests/system/suites.mk). Nix is asked each
-# time, and a disk is written anew when Nix has built another generation than
-# the one it holds, or when what starts the generation or makes the disk has
-# changed.
+# What the suites nix-systemd, nix-containers, nix-generations,
+# installed-tailscale and installed-desktop start from
+# (tests/system/suites.mk). Nix is asked each time, and a disk is written anew
+# when Nix has built another generation than the one it holds, or when what
+# starts the generation or makes the disk has changed.
 ifeq ($(ARCH),x86_64)
 NIX_DISK_INPUTS = $(NIXINIT_BIN) nix/boot/mkroot.sh tests/system/systemd/mkdisk.sh
 $(NIX_CONSOLE).disk: NIX_DISK_MODULES = systemd/console.nix
 $(NIX_CONTAINERS).disk: NIX_DISK_MODULES = systemd/console.nix containers/default.nix \
     containers/fixture.nix
-$(NIX_CONSOLE).disk $(NIX_CONTAINERS).disk: %.disk: ask-the-sub-make $(NIX_DISK_INPUTS)
+$(NIX_DESKTOP_CHECK).disk: NIX_DISK_MODULES = compat/example.nix \
+    ../tests/system/installed-desktop/check.nix
+$(NIX_CONSOLE).disk $(NIX_CONTAINERS).disk $(NIX_DESKTOP_CHECK).disk: %.disk: ask-the-sub-make $(NIX_DISK_INPUTS)
 	@mkdir -p $(@D)
 	nix-build nix/system -A toplevel -o $* \
 	    --arg modules '[ $(addprefix $(CURDIR)/nix/,$(NIX_DISK_MODULES)) ]'
@@ -81,7 +86,7 @@ $(NIX_PACKAGES)/record.json: ask-the-sub-make $(NIXINIT_BIN)
 	python3 -B -I tests/system/nix/check.py --prepare $(@D)
 else
 # A run of both architectures may ask an i686 make for them.
-$(NIX_CONSOLE).disk $(NIX_CONTAINERS).disk \
+$(NIX_CONSOLE).disk $(NIX_CONTAINERS).disk $(NIX_DESKTOP_CHECK).disk \
 $(addprefix $(NIX_GENERATIONS)/,generations.json g1.disk l1.disk) \
 $(addprefix $(NIX_TAILSCALE)/,generations.json installed.disk) \
 $(NIX_PACKAGES)/record.json: ask-the-sub-make
@@ -91,6 +96,9 @@ endif
 # NIX_CASES names some of the cases here too.
 nix-systemd-check: nix-x86_64 rach2 $(NIX_CONSOLE).disk
 	python3 -I tests/system/systemd/check.py $(NIX_CONSOLE).disk $(NIX_CASES)
+
+nix-desktop-check: nix-x86_64 rach2 $(NIX_DESKTOP_CHECK).disk
+	python3 -I tests/system/installed-desktop/check.py $(NIX_DESKTOP_CHECK).disk $(NIX_CASES)
 
 # Its cases relay and direct, or the one NIX_CASES names; the case gnu needs
 # the GNU test disk.
