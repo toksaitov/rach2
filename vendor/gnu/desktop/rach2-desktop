@@ -1020,6 +1020,7 @@ class Supervisor:
             if self.session:
                 self.stop_session()
                 log("rach2-desktop: session: stopped; SIGHUP starts it again")
+            self.login, self.greeted, self.left = None, False, False
             self.shown, self.shown_dev, self.dropped, self.lost = "", "", False, False
             self.override = self.weston_args = None
             if stop_gen is not None:
