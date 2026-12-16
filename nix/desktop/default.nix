@@ -529,6 +529,23 @@ in
           };
         };
 
+        # A login on the console, which logind puts on seat0 in front of the
+        # login window or the desktop, gives the seat back to them; front.py
+        # says why and to which session.
+        systemd.services.desktop-front = {
+          description = "Login window or desktop kept in front of seat0";
+          wantedBy = [ "graphical.target" ];
+          wants = [ "dbus.socket" ];
+          after = graphical;
+          before = [ "desktop-seat.service" ];
+          unitConfig.ConditionKernelCommandLine = notConsole;
+          environment.GI_TYPELIB_PATH = typelibs;
+          serviceConfig = {
+            ExecStart = "${python}/bin/python3 ${./front.py}";
+            Restart = "always";
+          };
+        };
+
         # The login window, alone on a labwc that starts nothing else.
         systemd.services.desktop-greeter = {
           description = "Login window";
