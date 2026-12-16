@@ -179,6 +179,31 @@
       "native": {"plan": "host"}
     },
     {
+      "case_id": "host.installed-desktop.line",
+      "behavior": "a login on the serial line, which logind puts on seat0, leaves the screen, the keys and the pointer to the login window and to a desktop, as a login over SSH does",
+      "units": ["nix/desktop", "nix-init", "tests/system/installed-desktop/check.py"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["installed-desktop", "line"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3", "ssh"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its overlay of the disk, whose directory it keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "root's login on the serial line is on seat0 and the window comes back in front of it and logs the ordinary account in; that account's login on the line and its login over SSH, which has no seat, leave its desktop in front, where a text editor takes typed words and saves them; and a text session put in front by loginctl, and the end of the line's login, leave the desktop in front and taking keys, with no failed unit", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "gap": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 4563402752, "disk_bytes": 4294967296, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "desktop-check-disk", "node": "nix/desktop-check.disk", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
       "case_id": "host.installed-desktop.bare",
       "behavior": "a machine with no graphics, sound, keyboard or pointer still runs",
       "units": ["nix/desktop", "nix-init", "tests/system/installed-desktop/check.py"],

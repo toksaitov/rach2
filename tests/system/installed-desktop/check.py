@@ -357,6 +357,22 @@ def case_recovery(m):
     m.settled()
 
 
+def test_ssh(m, line):
+    """Run a line of the shell as `test` over SSH, with its key, and return
+    its status and what it printed."""
+    key = os.path.join(m.work, "test-key")
+    shutil.copyfile(os.path.join(REPO, "krffs/rach2_test_ed25519"), key)
+    os.chmod(key, 0o600)
+    with open(os.path.join(m.work, "port"), encoding="ascii") as f:
+        port = f.read().strip()
+    done = subprocess.run(
+        ["ssh", "-F", "/dev/null", "-i", key, "-p", port, "-o", "IdentitiesOnly=yes", "-o",
+         "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+         "-o", "LogLevel=ERROR", "test@127.0.0.1", line],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
+    return done.returncode, done.stdout.decode(errors="replace").strip()
+
+
 class Console:
     """The login on the machine's serial line. A thread reads the line all the
     time, since the machine waits for a reader that stops."""
@@ -394,8 +410,9 @@ class Console:
                 self.more.wait()
             self.text = self.text[found.end():]
 
-    def login(self, name):
-        """Log in with the account's development password and say who it is."""
+    def login(self, name, stay=False):
+        """Log in with the account's development password and say who it is,
+        then log out unless `stay`."""
         self.line.sendall(b"\n")
         self.expect("login: ")
         self.line.sendall(name.encode() + b"\n")
@@ -406,6 +423,11 @@ class Console:
         self.expect(r"\]" + ("#" if name == "root" else r"\$"))
         self.line.sendall(b"echo I am $(id -un).\n")
         self.expect(r"I am %s\." % name)
+        if not stay:
+            self.logout()
+
+    def logout(self):
+        """End the shell of the login."""
         self.line.sendall(b"exit\n")
 
 
@@ -418,18 +440,53 @@ def case_console(m):
     console = Console(m)
     console.login("root")
     console.login("test")
-    key = os.path.join(m.work, "test-key")
-    shutil.copyfile(os.path.join(REPO, "krffs/rach2_test_ed25519"), key)
-    os.chmod(key, 0o600)
-    with open(os.path.join(m.work, "port"), encoding="ascii") as f:
-        port = f.read().strip()
-    done = subprocess.run(
-        ["ssh", "-F", "/dev/null", "-i", key, "-p", port, "-o", "IdentitiesOnly=yes", "-o",
-         "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-         "-o", "LogLevel=ERROR", "test@127.0.0.1", "id -un"],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
-    want("test over SSH", (done.returncode, done.stdout.decode(errors="replace").strip()),
+    want("test over SSH", test_ssh(m, "id -un"), (0, "test"))
+
+
+def case_line(m):
+    """A login on the serial line, which logind puts on seat0, leaves the
+    screen, the keys and the pointer to the login window and to a desktop, as
+    a login over SSH does, and they stay with them when it ends."""
+    front = ("[ \"$(loginctl show-session \"$(loginctl show-seat seat0 -P ActiveSession)\" "
+             "-P Id)\" = %s ]")
+    on_line = ("loginctl list-sessions --no-legend | "
+               "awk '$3 == \"%s\" && $7 == \"console\" { print $1 }'")
+    m.start()
+    window = m.root("loginctl show-seat seat0 -P ActiveSession")
+    console = Console(m)
+    console.login("root", stay=True)
+    want("the seat of root's login on the line", m.root("loginctl show-session $(%s) -P Seat" %
+                                                        (on_line % "root")), "seat0")
+    m.until(front % window)
+    # The window takes the name and the password.
+    m.run("login")
+    desktop = m.root("loginctl show-seat seat0 -P ActiveSession")
+    console.logout()
+
+    console.login("test", stay=True)
+    m.until(front % desktop)
+    want("test over SSH", test_ssh(m, "loginctl show-session \"$XDG_SESSION_ID\" -P Seat; id -un"),
          (0, "test"))
+    m.until(front % desktop)
+    m.settled()
+    m.run("app", "mousepad", "/home/test/line.txt")
+    m.window("Mousepad")
+    m.run("type", "beside the line")
+    m.run("keys", "ctrl+s")
+    m.until("grep -qs 'beside the line' /home/test/line.txt")
+
+    # A text session put in front gives the seat back at once, and the
+    # desktop keeps it when the line's login ends.
+    m.root("loginctl activate $(%s)" % (on_line % "test"))
+    m.until(front % desktop)
+    console.logout()
+    m.until("case $(loginctl show-session $(%s) -P State) in online | active) false;; esac" %
+            (on_line % "test"))
+    m.until(front % desktop)
+    m.run("type", " and after it")
+    m.run("keys", "ctrl+s")
+    m.until("grep -qs 'beside the line and after it' /home/test/line.txt")
+    m.healthy()
 
 
 def case_bare(m):
