@@ -1976,7 +1976,8 @@ include tests/native/native.mk
 # stamp of such a step whose entry `etude build -e` has removed. Either way,
 # a stamp whose product is gone is removed too: an i686 stamp is under
 # vendor/ and its product under build/, so removing build/ alone would leave
-# the step taken as done.
+# the step taken as done. Tailscale's and runc's stamps go when any of their
+# outputs does, since an image takes each of those files by name.
 STEP_STAMPS = $(LIBC_STAMP) $(BUSYBOX_STAMP) $(DROPBEAR_STAMP) $(TCC_STAMP) $(PDPMAKE_STAMP) \
               $(E2FSPROGS_STAMP) $(KBD_STAMP) $(LIBTSM_STAMP) $(LIBTSM_HOST_STAMP) $(MTOOLS_STAMP) \
               $(OPENSSL_STAMP) $(LIBNL_STAMP) $(HOSTAP_STAMP) $(IW_STAMP) $(ASSIGN_QEMU_STAMP) \
@@ -1990,8 +1991,8 @@ STEP_PRODUCTS = $(LIBC_STAMP):$(LIBC_A) $(BUSYBOX_STAMP):$(BUSYBOX_BIN) \
                 $(LIBNL_STAMP):$(LIBNL_STAGE)/lib/libnl-3.a \
                 $(HOSTAP_STAMP):$(HOSTAP_STAGE)/wpa_supplicant $(IW_STAMP):$(IW_STAGE)/iw \
                 $(ASSIGN_QEMU_STAMP):$(ASSIGN_QEMU) \
-                $(TAILSCALE_STAMP):$(TAILSCALE_STAGE)/tailscale.tar.xz \
-                $(RUNC_STAMP):$(RUNC_STAGE)/runc
+                $(foreach f,$(TAILSCALE_OUTPUTS),$(TAILSCALE_STAMP):$(f)) \
+                $(foreach f,$(RUNC_OUTPUTS),$(RUNC_STAMP):$(f))
 ifeq ($(DRY_RUN),)
 _ := $(shell $(foreach p,$(STEP_PRODUCTS),[ -s "$(lastword $(subst :, ,$(p)))" ] || \
         rm -f "$(firstword $(subst :, ,$(p)))";) :)
