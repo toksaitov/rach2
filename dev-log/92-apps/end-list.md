@@ -12,7 +12,6 @@ Card #6346 made this list at `a82fc0d78` on `milestone/92-apps` and brought it u
 * #6282, #6213, #6338: no run used a Microsoft client, and the plan's hold names Microsoft's clients. The owner's try after the user test (U8) is the first.
 * #6337: the encoder's passes that sharpen a still picture were not tried on the GPU's encoder, since VA-API does not start under WSL. #6258 on the LENOVO is their first run.
 * #6345: the rehearsal of writing the demo system's copy back to a disk, on MAC in QEMU, has not run. Doubt: it guards the owner's demo system, and the plan names it nowhere.
-* #6320, #6324: after an unclean stop the kernel's check keeps orphan inodes and lost blocks for e2fsck and mounts the volume writable with its error bit set. init sends only a read-only volume to recovery (`check_unclean_volumes`, `utils/init.c`). So the space stays taken and every later boot checks the volume again, until a person runs e2fsck; the data partition's check took 40.8 s in #6307. Doubt: nothing synced is lost.
 * #6335, #6344: a change of the system that adds one program takes 127 to 135 s at the head on a busy host. On a quiet disk that is 2.5 to 2.8 times Linux's time, where the cards asked for about a minute or twice Linux's. Doubt: the switch works; its slowness was the user test's fault in U3.
 * #6201: once, after a restart of the guest, the first login at the window did not finish in 5 minutes; the second worked at once. Not traced. Doubt: seen once.
 * #6294: once, Steam's second updater window was never drawn after Xwayland had restarted, and the screen stayed empty for 9 minutes. 13 tries did not repeat it. Doubt: seen once.
@@ -89,6 +88,7 @@ Card #6346 made this list at `a82fc0d78` on `milestone/92-apps` and brought it u
 * #6314: directories of `*at()` calls are named from the name cache, 8ef748fa3.
 * #6320: a file whose table block reached the disk ahead of its data, seen on master, is closed by the order's repairs, 15c7d3fd6 and 2a6635e77, whose 49 judged runs refuse bytes that are not a file's own.
 * #6324: recovery's `e2fsck -p` mends two names and a high attribute count, c64334e91, and `rach2-recover` names `-f -y`, aec9f24ac.
+* #6320, #6324: what the kernel's check keeps for e2fsck after an unclean stop is mended by the next restart, which passes once through recovery's `e2fsck -p`, 5a166fea5 (#6350); the starts after it have no check.
 * #6329: a power-off that QEMU outlasts is asked again every 10 s, 7240a80ca.
 * #6342: every case and machine that `etude` starts runs QEMU's main loop on epoll, 5b818203e, and no machine was left standing in 42,667 boots, where 6 of 25,903 were before.
 * #6343: an fsync shares its last flush with the end of the call, ff577a171, and a second order on a block takes the later count, c3faa3c58, without which a rename into a new directory lost the old name's removal at a cut. Its power-cut cases passed with both, and two host rows fail with either half of c3faa3c58 taken out.
