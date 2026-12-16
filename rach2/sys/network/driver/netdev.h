@@ -399,6 +399,21 @@ struct netdev_link_args {
     uint32_t flags, change;
 };
 
+/* The addresses a bridge learns at most, and the rows of its forwarding
+ * database at most: those, a local row for each port and one for itself. */
+#define NETDEV_FDB_LEARNED 128
+#define NETDEV_FDB_ROWS    (NETDEV_FDB_LEARNED + NETDEV_MAX + 1)
+
+/* A row of a bridge's forwarding database, as `bridge fdb show` lists it
+ * (`fdb`). */
+struct netdev_fdb_row {
+    uint8_t mac[6];
+    /* 1 for the address of the bridge or of a port, which never ages and
+     * brings a frame to the bridge itself; 0 for one learned. */
+    uint8_t local;
+    int index; /* the port the address is behind, or the bridge's own */
+};
+
 /*
  * A kind of link that `ip link add NAME type KIND` makes: a RTM_NEWLINK with
  * NLM_F_CREATE whose IFLA_LINKINFO names the kind in IFLA_INFO_KIND, as
@@ -419,7 +434,7 @@ struct netdev_link_kind {
      * errno. NULL for a kind whose interfaces stay. */
     int (*dellink)(struct netdev *nd);
     /* Take `port` as a port of `nd`, a bridge, or let it go; `port->master`
-     * is set before `enslave` and cleared after `release`. `enslave`
+     * is set before `enslave` and cleared before `release`. `enslave`
      * returns 0 or a negative errno. NULL for a kind that takes no ports. */
     int (*enslave)(struct netdev *nd, struct netdev *port);
     void (*release)(struct netdev *nd, struct netdev *port);
@@ -433,6 +448,10 @@ struct netdev_link_kind {
     /* The interface `nd` is linked to, a veth's peer, which IFLA_LINK
      * reports; NULL for a kind with none. */
     struct netdev *(*peer)(const struct netdev *nd);
+    /* Copy up to `max` rows of the forwarding database of `nd`, a bridge,
+     * to `rows` and return their number; NULL for a kind with none. Takes
+     * net_lock. */
+    int (*fdb)(const struct netdev *nd, struct netdev_fdb_row *rows, int max);
 };
 
 /**

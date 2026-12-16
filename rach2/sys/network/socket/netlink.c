@@ -138,6 +138,7 @@
 #define NDA_DST              1
 #define NDA_LLADDR           2
 #define NDA_IFINDEX          8
+#define NDA_MASTER           9
 #define NTF_PROXY            0x08u
 #define NTF_ROUTER           0x80u
 
@@ -202,7 +203,10 @@
 #define RTN_UNICAST            1
 #define NUD_REACHABLE          0x02u
 #define NUD_PERMANENT          0x80u
-#define RTPROT_STATIC          4
+
+/* The family of a bridge's forwarding database, Linux's AF_BRIDGE. */
+#define AF_BRIDGE     7
+#define RTPROT_STATIC 4
 
 /* Linux's uapi sock_diag.h, inet_diag.h and unix_diag.h: the request type,
  * the sizes of the requests and the messages, the attributes, and the
@@ -1243,6 +1247,64 @@ static void neigh6_msg(struct nl_build *b, const struct nd6_row *row)
     nl_append(b, msg);
 }
 
+/** Append the row `row` of the forwarding database of the bridge of index
+ * `master`, as Linux's fdb_fill_info: a local address is permanent, a
+ * learned one reachable. */
+static void fdb_msg(struct nl_build *b, const struct netdev_fdb_row *row, int master)
+{
+    uint8_t msg[NL_MSG_MAX];
+    uint8_t *ndm = msg_start(b, msg, RTM_NEWNEIGH, NLM_F_MULTI, 12);
+
+    ndm[0] = AF_BRIDGE;
+    put32(ndm + 4, (uint32_t)row->index);
+    put16(ndm + 8, row->local ? NUD_PERMANENT : NUD_REACHABLE);
+    msg_attr(msg, NDA_LLADDR, row->mac, 6);
+    msg_attr32(msg, NDA_MASTER, (uint32_t)master);
+    nl_append(b, msg);
+}
+
+/**
+ * Append the forwarding database of each bridge of the caller's namespace,
+ * which a dump of family AF_BRIDGE asks for, as Linux's rtnl_fdb_dump: a
+ * row's index is that of the port its address is behind, or the bridge's
+ * own. A request of an `ndmsg` alone or with one attribute, `body` 12 or 20
+ * bytes, keeps the rows of one port to its ndm_ifindex or NDA_IFINDEX and
+ * those of one bridge to NDA_MASTER; a longer one, the `ifinfomsg` of older
+ * iproute2, to its ifi_index and IFLA_MASTER.
+ */
+static void fdb_dump(struct nl_build *b, const uint8_t *req, uint32_t body)
+{
+    struct netdev_fdb_row rows[NETDEV_FDB_ROWS];
+    const uint8_t *msg = req + NLMSG_HDRLEN;
+    int ndm = body == 12 || body == 20;
+    uint32_t hdr = ndm ? 12u : 16u, port = body >= 8 ? get32(msg + 4) : 0, br = 0;
+    const uint8_t *at;
+    uint16_t len;
+    int i, k, m, n = netdev_seen_count();
+
+    at = body > hdr ? netlink_attr(msg + hdr, body - hdr, ndm ? NDA_MASTER : IFLA_MASTER, &len) : 0;
+    if (at && len >= 4) {
+        br = get32(at);
+    }
+    at = ndm && body > hdr ? netlink_attr(msg + hdr, body - hdr, NDA_IFINDEX, &len) : 0;
+    if (at && len >= 4) {
+        port = get32(at);
+    }
+    for (i = 0; i < n; i++) {
+        struct netdev *nd = netdev_seen_at(i);
+
+        if (!nd || !nd->link_kind || !nd->link_kind->fdb || (br && (uint32_t)nd->index != br)) {
+            continue;
+        }
+        m = nd->link_kind->fdb(nd, rows, NETDEV_FDB_ROWS);
+        for (k = 0; k < m; k++) {
+            if (!port || (uint32_t)rows[k].index == port) {
+                fdb_msg(b, &rows[k], nd->index);
+            }
+        }
+    }
+}
+
 /**
  * Append the neighbours a dump request `req` of `body` bytes asks for: of
  * IPv4 from a snapshot of the ARP cache, and of IPv6 from one of the
@@ -1293,6 +1355,18 @@ static void neigh_dump(struct nl_build *b, const uint8_t *req, uint32_t body)
             netdev_seen_by_index(rows6[k].ifindex)) {
             neigh6_msg(b, &rows6[k]);
         }
+    }
+}
+
+/** Append what a RTM_GETNEIGH dump `req` of `body` bytes asks for: the
+ * bridges' forwarding databases for the family AF_BRIDGE (`fdb_dump`),
+ * else the neighbours (`neigh_dump`). */
+static void getneigh_dump(struct nl_build *b, const uint8_t *req, uint32_t body)
+{
+    if (body >= 1 && req[NLMSG_HDRLEN] == AF_BRIDGE) {
+        fdb_dump(b, req, body);
+    } else {
+        neigh_dump(b, req, body);
     }
 }
 
@@ -3481,7 +3555,7 @@ static void answer(struct nl_build *b, const uint8_t *req, uint16_t type, uint16
         return;
     }
     if (type == RTM_GETNEIGH) {
-        neigh_dump(b, req, body);
+        getneigh_dump(b, req, body);
         end_msg(b, 0, 0);
         return;
     }
