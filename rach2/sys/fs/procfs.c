@@ -340,7 +340,10 @@ struct procfs_file {
      * (`procfs_read`); `fresh` while no read has used the text since it was
      * made, and `gen` counts the times it was made. `stale` when the open
      * made the text only for its checks, and the first read, at any
-     * offset, makes it again: /proc/<pid>/syscall's. */
+     * offset, makes it again: /proc/<pid>/syscall's, and a mount table's,
+     * which Linux makes at the read from the namespace the open took, so
+     * that a mount made between the open and the read is in it, as
+     * fusermount3's check of a mount from a namespace of its own needs. */
     struct vpath vp;
     int gen_pid;
     int fresh;
@@ -13253,7 +13256,7 @@ static int procfs_open_text(struct procfs_file *f, const struct vpath *vp, int p
     int len, key = pid;
 
     text.buf = NULL;
-    f->stale = procfs_is_strings(vp) ||
+    f->stale = procfs_is_strings(vp) || procfs_is_mounts(vp) ||
                (vp->kind == VNODE_PROC_FILE && vp->procfile == SYNTH_PROC_SYSCALL);
     if (procfs_is_strings(vp)) {
         len = procfs_open_strings(f, vp, pid);
