@@ -401,6 +401,9 @@ class Reader:
         m = re.fullmatch(r"/t(\d+)/(\d+)/(\d+)/f", path)
         if m and int(m.group(3)) // self.group == int(m.group(2)):
             return pattern("t", int(m.group(1)), int(m.group(3)))
+        m = re.fullmatch(r"/t(\d+)/(\d+)/(\d+)(\.lock)?", path)
+        if m and int(m.group(3)) // self.group == int(m.group(2)):
+            return b"" if m.group(4) else pattern("l", int(m.group(1)), int(m.group(3)))
         m = re.fullmatch(r"/keep/(\d+)\.(\d+)", path)
         if m:
             return pattern("k", int(m.group(1)), int(m.group(2)))

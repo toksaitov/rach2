@@ -7,7 +7,10 @@ volume as its only disk, behind QEMU's blklogwrites driver, which logs each
 write and each flush the guest sends the disk. The cases `tree` and `mix`
 make and remove many directories with a small file each on a volume of the
 installed root's features, the second with a loop of temporary files beside
-them. In the cases `names` and `names-mix` hundreds of new names still wait
+them. The case `locks` writes many files each behind a lock file, made before
+the file and removed after it, as Nix writes its store, so that each removal
+has newer names behind it in its block and frees an inode the next file
+takes. In the cases `names` and `names-mix` hundreds of new names still wait
 in the cache when the removals begin, from the last name back, and a short
 queue keeps the disk's requests small, so that a removal's write has a long
 way of blocks before it. The case `moves` moves synced files and directories
@@ -174,6 +177,7 @@ CASES = {
     "names-mix": ("cut.n=1000 cut.rounds=2 cut.every=1002 cut.group=500 cut.back cut.mix",
                   {"memory": 1024, "queue": 4}, False),
     "moves": ("cut.moves=180", {}, False),
+    "locks": ("cut.n=1000 cut.rounds=2 cut.every=50 cut.locks", {}, False),
     "sizes": ("cut.sizes=24", {"volume": "small"}, False),
     "ops": (OPS, {"volume": "data", "share": 4}, True),
     "ops-root": (OPS, {"queue": 4}, True),
