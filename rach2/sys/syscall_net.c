@@ -19,6 +19,7 @@
 #include "proc/smp.h"
 #include "lib/kirq.h"
 #include "proc/ns.h"
+#include "proc/cgroup/cgroup.h"
 #include "proc/sched.h"
 #include "proc/elf.h"
 #include "proc/uimage.h"
@@ -750,6 +751,9 @@ static int32_t do_socket(int domain, int type, int protocol)
     if (domain != AF_NETLINK && proc_netns(current_proc) != &init_netns) {
         sock->ns = proc_netns(current_proc);
     }
+    if (domain == AF_INET || domain == AF_INET6) {
+        socket_set_group(sock, cgroup_member(current_proc));
+    }
     if (domain == AF_NETLINK) {
         int opened = netlink_open(sock, protocol);
 
@@ -1073,10 +1077,12 @@ static int raw4_tx(const struct socket *sock, uint32_t dst, uint8_t *msg, uint16
         src = opt->src.v4;
     }
     ip_mark = opt && opt->marked ? opt->mark : sock->mark;
+    ip_group = sock->group;
     ip_tos = opt && opt->tclass >= 0 ? (uint8_t)opt->tclass : sock->tos;
     r = ip_tx_opts(src, dst, (uint8_t)sock->protocol, msg, len,
                    opt && opt->hlim >= 0 ? (uint8_t)opt->hlim : sock->ip_ttl, sock->pmtudisc, oif);
     ip_mark = was_mark;
+    ip_group = NULL;
     ip_tos = was_tos;
     return r;
 }
@@ -1173,6 +1179,7 @@ static int32_t raw6_sendto(struct socket *sock, uintptr_t buf_ptr, int len, uint
         netflags = net_lock();
         was_mark = ip_mark;
         ip_mark = opt && opt->marked ? opt->mark : sock->mark;
+        ip_group = sock->group;
         if (whole) {
             r = ip6_tx_whole(buf, (uint32_t)len, dst, scope);
         } else {
@@ -1183,6 +1190,7 @@ static int32_t raw6_sendto(struct socket *sock, uintptr_t buf_ptr, int len, uint
                                 IP6_TXF_TCLASS(tclass) | (sock->mloop6 ? IP6_TXF_LOOP : 0));
         }
         ip_mark = was_mark;
+        ip_group = NULL;
         net_unlock(netflags);
     }
     if (buf != raw_send_buf) {

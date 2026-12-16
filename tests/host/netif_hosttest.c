@@ -185,6 +185,19 @@ int raw_register(struct socket *s, uint8_t proto, int echo)
     return -ENOBUFS;
 }
 
+/** The group of a new socket: none here. */
+struct cgroup *cgroup_member(const struct process *thread)
+{
+    (void)thread;
+    return NULL;
+}
+
+/** Leave a new socket without a group. */
+void socket_set_group(struct socket *s, struct cgroup *group)
+{
+    s->group = group;
+}
+
 /** No row makes an ICMP datagram socket. */
 int raw_echo_id(struct socket *s)
 {

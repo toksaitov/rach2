@@ -23,6 +23,7 @@
  * The file is included, not linked, so each case can put the table back to its
  * initial state; the kernel has one boot per run and needs no such thing.
  * host-deps: rach2/sys/tick.c
+ * host-deps: rach2/sys/network/net_hook.c
  */
 
 extern int printf(const char *fmt, ...);

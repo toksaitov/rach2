@@ -6,6 +6,7 @@
  * host-deps: rach2/sys/network/socket/address.c rach2/sys/network/ip6/addr6.c
  * host-deps: rach2/sys/network/socket/dgq.c
  * host-deps: rach2/sys/network/socket/sockfilter.c
+ * host-deps: rach2/sys/network/net_hook.c
  *
  * A datagram of the protocol a socket registered is queued, whole, with its
  * source, on the socket's own queue, and wakes the socket for data alone, so
@@ -119,6 +120,20 @@ uint16_t ip_checksum(const uint8_t *buf, uint16_t len)
 uint16_t icmp_echo_id(void)
 {
     return next_id++;
+}
+
+/** Write a 16-bit field in network order, net_core.c's. */
+void write16be(uint8_t *p, uint16_t value)
+{
+    p[0] = (uint8_t)(value >> 8);
+    p[1] = (uint8_t)value;
+}
+
+/** Write a 32-bit field in network order. */
+void write32be(uint8_t *p, uint32_t value)
+{
+    write16be(p, (uint16_t)(value >> 16));
+    write16be(p + 2, (uint16_t)value);
 }
 
 /** Record the queue a receive wakes and the kinds of change it names; no
