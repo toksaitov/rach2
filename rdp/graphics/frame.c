@@ -143,9 +143,9 @@ int frame_map(struct conn *c, struct rdp_msg *m, struct conn_frame *fr)
         if (x < 0 || y < 0 || w <= 0 || h <= 0 || (uint32_t)x >= q->width ||
             (uint32_t)y >= q->height)
             continue;
-        if ((uint32_t)(x + w) > q->width)
+        if ((uint32_t)w > q->width - (uint32_t)x)
             w = (int32_t)q->width - x;
-        if ((uint32_t)(y + h) > q->height)
+        if ((uint32_t)h > q->height - (uint32_t)y)
             h = (int32_t)q->height - y;
         f->damage[f->ndamage].x = x;
         f->damage[f->ndamage].y = y;

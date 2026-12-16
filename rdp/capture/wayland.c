@@ -290,22 +290,44 @@ static int flip_picture(struct wayland_capture *w)
     return 0;
 }
 
-/** Check actual RGB when the compositor damaged at least half of the output. */
+/** Sample widely spaced pixels to recognize motion across the output. */
+static int widespread_motion(const struct rdp_frame *frame, const uint8_t *previous)
+{
+    unsigned i, j, changed = 0;
+
+    for (i = 0; i < 16; i++) {
+        unsigned y = (2 * i + 1) * frame->height / 32;
+
+        for (j = 0; j < 16; j++) {
+            unsigned x = (2 * j + 1) * frame->width / 32;
+            size_t at = (size_t)y * frame->stride + (size_t)x * 4;
+
+            if (memcmp(frame->data + at, previous + at, 3) != 0 && ++changed >= 16)
+                return 1;
+        }
+    }
+    return 0;
+}
+
+/** Check broad compositor damage when the pixels sampled mostly repeat. */
 static void refine_damage(struct wayland_capture *w)
 {
+    const uint8_t *previous;
     uint64_t pixels = 0;
     int i;
 
     if (w->previous < 0 || w->damage.full)
         return;
+    previous = w->buffers[w->previous].pixels;
     if (!w->compare) {
         for (i = 0; i < w->damage.n; i++)
             pixels += (uint64_t)w->damage.rect[i].w * w->damage.rect[i].h;
-        if (pixels * 2 < (uint64_t)w->frame.width * w->frame.height)
+        if (pixels * 2 < (uint64_t)w->frame.width * w->frame.height ||
+            widespread_motion(&w->frame, previous))
             return;
         w->damage.n = 0;
     }
-    rdp_damage_compare(&w->damage, &w->frame, w->buffers[w->previous].pixels, w->frame.stride);
+    rdp_damage_compare(&w->damage, &w->frame, previous, w->frame.stride);
 }
 
 /** Publish the completed picture. The compositor is done writing it. */
