@@ -41,6 +41,10 @@ Other namespaces fail with
 A value is an arbitrary sequence of bytes, including an empty sequence.
 An attribute name is at most 255 bytes, not counting its terminating NUL.
 The POSIX access ACL is the one attribute devfs device nodes store.
+A FUSE file system's daemon keeps its attributes, and its POSIX ACLs only
+when it takes them, as
+.Xr fuse 4
+says.
 File systems without attributes return an empty list and fail the
 other operations with
 .Er EOPNOTSUPP .
