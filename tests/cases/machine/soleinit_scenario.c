@@ -13,7 +13,7 @@
 
 #include "lifecycle.h"
 
-#define MAX_PARTS 12
+#define MAX_PARTS 14
 
 /* A case: the start of the line that names a failure, and its parts in
  * order, each an assertion and the line that its pass prints. */
@@ -55,6 +55,8 @@ static const struct sole {
     {"machine.fuse.cache",
      "FUSE CACHE FAIL: ",
      {{"names", "fuse cache: names, absent names, attributes and links passed"},
+      {"dotdot", "fuse cache: .. in the mount passed"},
+      {"release", "fuse cache: RELEASE in the background passed"},
       {"pages", "fuse cache: pages, readahead, write-through and mappings passed"},
       {"notifications", "fuse cache: STORE, RETRIEVE, INVAL_INODE, INVAL_ENTRY and DELETE passed"},
       {"readdirplus", "fuse cache: READDIRPLUS and its references passed"},
