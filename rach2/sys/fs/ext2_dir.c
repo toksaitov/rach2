@@ -1319,6 +1319,28 @@ static int dir_settle(struct ext2_mount *em, struct ext2_node *d)
 }
 
 /**
+ * Keep before an entry of directory `d` that is about to name `n` what it
+ * depends on: `d`'s inode (`dir_settle`) and, on a mount that writes back,
+ * `n`'s, stored first when it has changed past its last store
+ * (`inode_commit`), so that no stop leaves the name on a zeroed inode or on
+ * one with a count below its names. Both writers of a name come here before
+ * they change the entry, `dir_add` and `dir_replace`, whatever the
+ * operation: a new inode may wait in the cache still when a later operation
+ * gives it another name, as a directory made and then renamed does, whose
+ * rename changes nothing in its inode. The caller holds both locks. 0, or
+ * -errno with the entries untouched.
+ */
+static int name_settle(struct ext2_mount *em, struct ext2_node *d, struct ext2_node *n)
+{
+    int rc = dir_settle(em, d);
+
+    if (rc == 0 && n->unstored) {
+        rc = ext2_inode_store(em, n);
+    }
+    return rc == 0 ? inode_commit(em, n) : rc;
+}
+
+/**
  * Add `name` naming node `n` of file type `ftype` to directory `d` in a new
  * block at its end, for `dir_add`, which found no room:
  * the block allocated and written with one empty entry spanning it
@@ -1424,7 +1446,7 @@ static int dir_add(struct ext2_mount *em, struct ext2_node *d, const char *name,
     if (name_len == 0 || name_len > EXT2_NAME_MAX) {
         return -ENAMETOOLONG;
     }
-    rc = dir_settle(em, d);
+    rc = name_settle(em, d, n);
     if (rc != 0) {
         return rc;
     }
@@ -1520,6 +1542,40 @@ static int dir_remove_at(struct ext2_mount *em, struct ext2_node *d, uint32_t at
         }
         return dir_commit(em, off + 4, 2, name_unwritten(em, d, gone, off) ? DIR_BACK : DIR_NOW);
     }
+}
+
+/**
+ * Point the entry `sc` at byte `at` of `d` at node `n` in place of the inode
+ * it names, for a rename over a file: the inode number and the file type, 0
+ * on a volume without the filetype feature, go in one write of the entry's
+ * 8-byte header, as Linux's `ext2_set_link` sets both and commits them as
+ * one chunk (fs/ext2/dir.c:463-465 in Linux 6.12.115), so that no stop on a
+ * strict mount leaves the entry naming `n` with the old type, which e2fsck
+ * calls a fault when a link is renamed over a regular file. On a mount that
+ * writes back the entry waits for `n`'s inode (`name_settle`) and is on the
+ * device when the call returns, before the old inode loses its count. 0, or
+ * -errno.
+ */
+static int dir_replace(struct ext2_mount *em, struct ext2_node *d, uint32_t at,
+                       const struct ext2_scan *sc, struct ext2_node *n)
+{
+    uint64_t off;
+    uint8_t raw[8];
+    int rc = dir_block_at(em, d, at, &off);
+
+    if (rc == 0) {
+        rc = name_settle(em, d, n);
+    }
+    if (rc != 0) {
+        return rc;
+    }
+    dir_changed(d);
+    LE32_PUT(raw, n->ino);
+    LE16_PUT(raw + 4, sc->rec_len);
+    raw[6] = (uint8_t)sc->name_len;
+    raw[7] = (em->incompat & EXT2_INCOMPAT_FILETYPE) ? (uint8_t)ext2_ftype_of(n->mode) : 0;
+    rc = ext2_write_bytes(em, off, raw, 8, WRITE_THROUGH | WRITE_KIND(READ_DATA));
+    return rc == 0 ? dir_commit(em, off, 8, DIR_NOW) : rc;
 }
 
 /** Whether directory `d` has nothing but `.` and `..`, into `*empty`; 0, or
@@ -1933,9 +1989,6 @@ int ext2_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mod
     sleep_lock_subclass(0);
     rc = ext2_acl_init(mnt, n, &acls);
     if (rc == 0) {
-        rc = inode_commit(em, n);
-    }
-    if (rc == 0) {
         rc = dir_add(em, d, name, n, 1, DIR_BACK);
     }
     bcache_order_end();
@@ -2070,9 +2123,6 @@ int ext2_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
     rc = ext2_acl_init(mnt, n, &acls);
     if (rc == 0) {
         rc = ext2_inode_store(em, n);
-    }
-    if (rc == 0) {
-        rc = inode_commit(em, n);
     }
     if (rc == 0) {
         rc = dir_add(em, d, name, n, ext2_ftype_of(n->mode), DIR_BACK);
@@ -2230,9 +2280,6 @@ int ext2_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
             rc = ext2_inode_store(em, n);
         }
         if (rc == 0) {
-            rc = inode_commit(em, n);
-        }
-        if (rc == 0) {
             rc = dir_add(em, d, name, n, 2, DIR_BACK);
         }
         if (rc != 0) {
@@ -2339,9 +2386,6 @@ static int link_add(struct ext2_mount *em, struct ext2_node *d, const char *name
     n->unlinked = 0;
     ext2_stamp(n, T_CTIME);
     rc = ext2_inode_store(em, n);
-    if (rc == 0) {
-        rc = inode_commit(em, n);
-    }
     if (rc != 0) {
         ext2_node_nlink_set(n, n->nlink - 1);
         n->unlinked = n->nlink == 0;
@@ -2474,9 +2518,6 @@ int ext2_symlink(struct vfs_mount *mnt, void *dir, const char *name, const char 
     if (rc == 0) {
         ext2_node_size_set(n, tlen);
         rc = ext2_inode_store(em, n);
-    }
-    if (rc == 0) {
-        rc = inode_commit(em, n);
     }
     if (rc == 0) {
         rc = dir_add(em, d, name, n, 7, DIR_BACK);
@@ -2622,21 +2663,13 @@ static int rename_dir(const struct ext2_rename_names *r, struct ext2_node *n,
  * The rename of file `n` from `r->oldname` in `r->od` to `r->newname` in
  * `r->nd`, over the file `victim` whose entry is `nsc` at `nat` when it is
  * not NULL, for `ext2_rename`, whose caller holds every lock: the count
- * raised and ordered before what follows (`inode_commit`, which drains the
- * batch first when it holds `n`), the new entry written or the
- * victim's entry pointed at `n`, the
- * victim's count lowered as unlink lowers it, the old entry removed and the
- * count lowered again. A failed store of a count or of times after an entry
- * change is on the device fails nothing: the node keeps its mark, which its
- * next store settles, so a rename whose entries both changed succeeds. 0,
- * -ENOENT, or -errno.
- *
- * The victim's entry takes `n`'s inode number and file type, 0 on a volume
- * without the filetype feature, in one write of its 8-byte header, as
- * Linux's `ext2_set_link` sets both and commits them as one chunk
- * (fs/ext2/dir.c:463-465 in Linux 6.12.115), so that no stop on a strict
- * mount leaves the entry naming `n` with the victim's type, which e2fsck
- * calls a fault when a link is renamed over a regular file.
+ * raised and stored, the new entry written (`dir_add`) or the victim's
+ * pointed at `n` (`dir_replace`) after it, the victim's count lowered as
+ * unlink lowers it, the old entry removed and the count lowered again. A
+ * failed store of a count or of times after an entry change is on the
+ * device fails nothing: the node keeps its mark, which its next store
+ * settles, so a rename whose entries both changed succeeds. 0, -ENOENT, or
+ * -errno.
  */
 static int rename_file(const struct ext2_rename_names *r, struct ext2_node *n,
                        struct ext2_node *victim, const struct ext2_scan *nsc, uint32_t nat)
@@ -2651,42 +2684,18 @@ static int rename_file(const struct ext2_rename_names *r, struct ext2_node *n,
     ext2_node_nlink_set(n, n->nlink + 1);
     ext2_stamp(n, T_CTIME);
     rc = ext2_inode_store(em, n);
-    if (rc == 0) {
-        rc = inode_commit(em, n);
+    if (rc != 0) {
+        ext2_node_nlink_set(n, n->nlink - 1);
+        return rc;
     }
+    rc = victim ? dir_replace(em, nd, nat, nsc, n)
+                : dir_add(em, nd, r->newname, n, ext2_ftype_of(n->mode), DIR_ORDER);
     if (rc != 0) {
         ext2_node_nlink_set(n, n->nlink - 1);
         return rc;
     }
     if (victim) {
-        uint64_t off;
-        uint8_t raw[8];
-
-        rc = dir_block_at(em, nd, nat, &off);
-        if (rc == 0) {
-            rc = dir_settle(em, nd);
-        }
-        if (rc == 0) {
-            dir_changed(nd);
-            LE32_PUT(raw, n->ino);
-            LE16_PUT(raw + 4, nsc->rec_len);
-            raw[6] = (uint8_t)nsc->name_len;
-            raw[7] = (em->incompat & EXT2_INCOMPAT_FILETYPE) ? (uint8_t)ext2_ftype_of(n->mode) : 0;
-            rc = ext2_write_bytes(em, off, raw, 8, WRITE_THROUGH | WRITE_KIND(READ_DATA));
-        }
-        if (rc == 0) {
-            rc = dir_commit(em, off, 8, DIR_NOW);
-        }
-        if (rc != 0) {
-            return rc;
-        }
         child_drop_link(em, victim);
-    } else {
-        rc = dir_add(em, nd, r->newname, n, ext2_ftype_of(n->mode), DIR_ORDER);
-        if (rc != 0) {
-            ext2_node_nlink_set(n, n->nlink - 1);
-            return rc;
-        }
     }
     rc = dir_find(em, od, r->oldname, &oat, &oprev, &osc);
     if (rc <= 0) {
