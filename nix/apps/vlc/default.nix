@@ -54,8 +54,12 @@ in
   rach2.apps.vlc = {
     inherit package;
     program = "usr/bin/vlc";
-    # The reference guest needs shared-memory video output without a GPU.
-    arguments = [ "--vout=wl_shm,any" ];
+    arguments = [
+      # The reference guest needs shared-memory video output without a GPU.
+      "--vout=wl_shm,any"
+      # Resizing to the video's dimensions can move the controls off screen.
+      "--no-qt-video-autoresize"
+    ];
     environment = {
       VLC_LIB_PATH = "${package}/lib/vlc";
       VLC_DATA_PATH = "${package}/share/vlc";

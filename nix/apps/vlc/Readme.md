@@ -6,7 +6,7 @@ The Qt interface uses Ubuntu's Qt 6.10.2. The launcher runs its precompiled QML 
 
 ## Use
 
-Open VLC media player from Multimedia or run `vlc [FILE ...]`. Open File opens a clip. The picture and its controls share one window. Move the pointer over the picture to show the controls, click the time bar to seek, and press F to enter or leave full screen. The speech bubble opens Languages and tracks, where you select a subtitle track. The vendor ships Russian and Kyrgyz catalogs. The launcher uses the desktop session's language and prefers Wayland shared-memory output so playback works on the reference guest without a GPU.
+Open VLC media player from Multimedia or run `vlc [FILE ...]`. Open File opens a clip. The picture and its controls share one window, which keeps its size when a clip opens. Move the pointer over the picture to show the controls, click the time bar to seek, and press F to enter or leave full screen. The speech bubble opens Languages and tracks, where you select a subtitle track. The vendor ships Russian and Kyrgyz catalogs. The launcher uses the desktop session's language and prefers Wayland shared-memory output so playback works on the reference guest without a GPU.
 
 ## Results
 
