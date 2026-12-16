@@ -1976,7 +1976,8 @@ $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
 # file, as Nix writes its store, synced files moved by rename and by link into
 # directories made a moment before, synced files cut and made longer again and
 # two files taken past 2 GiB, and four processes drawing every operation whose
-# writes ext2 orders from a seed, on a volume whose writes and flushes QEMU
+# writes ext2 orders from a seed, then the frees ext2 keeps through a remount,
+# an ENOSPC and a stopped mount, on a volume whose writes and flushes QEMU
 # logs, cut before and after its flushes with the writes after the last flush
 # kept in part, the loads of the operations after each write too, and each cut
 # judged by e2fsck -fn and the bytes of the synced files under the names they

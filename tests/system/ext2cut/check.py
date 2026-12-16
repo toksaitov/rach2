@@ -27,13 +27,16 @@ symbolic links; extended attributes, among them a block that files of the
 volume share, some of which go; O_TMPFILE files named or not; files removed
 while open; directories up to three deep, new ones among them into which
 synced files and directories move by rename and by link; with fsync,
-fdatasync, a directory's fsync and sync between. `ops` runs them on a volume
-of the data partition's features, `ops-root` on one of the root's behind a
-queue of 4, `ops-pressure` on an AHCI disk with 96 MiB of memory and a hog of
-40 MiB in it, the flusher waking every 50 ms, and `ops-moves` runs the moves
-alone. Each case has a shape of the machine and the volume (SHAPE): the
-guest's memory and processors, the disk's bus and queue, and the volume's
-features, size, groups and inodes.
+fdatasync, a directory's fsync and sync between; and at their end one process
+adds files as Nix adds store paths through a remount read-only and back, a
+fill to ENOSPC and, in `ops-root`, a mount stopped by a failed read of the
+inode table block of /trap, so that ext2 keeps frees through each (`coda` of
+ops.c). `ops` runs them on a volume of the data partition's features,
+`ops-root` on one of the root's behind a queue of 4, `ops-pressure` on an
+AHCI disk with 96 MiB of memory and a hog of 40 MiB in it, the flusher waking
+every 50 ms, and `ops-moves` runs the moves alone. Each case has a shape of
+the machine and the volume (SHAPE): the guest's memory and processors, the
+disk's bus and queue, and the volume's features, size, groups and inodes.
 
 Each time the guest names a synced file, with its size and the digest of its
 bytes, and before it changes one or moves it to another name, which waits for
@@ -158,14 +161,18 @@ SHARED_VALUE = (b"shared " * 40)[:200]
 # in MiB and its processors; the virtio queue's size, or QEMU's; the disk's
 # bus, virtio or ahci; the volume's features, the root's, the data
 # partition's or SMALL, its size in MiB, its blocks to a group and its
-# inodes, or mke2fs's; and how many files of /x share an attribute block.
+# inodes, or mke2fs's; how many files of /x share an attribute block; and
+# whether the volume has /trap, whose inode table block QEMU fails the first
+# read of, so that ops.c's `coda` stops the mount there (`make_trap`), on a
+# volume of 8192 inodes unless `inodes` says otherwise.
 SHAPE = {"memory": 256, "cpus": 2, "queue": 0, "bus": "virtio", "volume": "root",
-         "mib": VOLUME_MIB, "group": 0, "inodes": 0, "share": 0}
+         "mib": VOLUME_MIB, "group": 0, "inodes": 0, "share": 0, "trap": 0}
 
 # The load of ops.c: four processes of 300 operations each, with 300 and 600
-# names more in two of its directories, which then take 2 and 3 blocks; and
-# the same processes moving synced files alone.
-OPS = "cut.load=ops cut.procs=4 cut.ops=300 cut.fill0=300 cut.fill1=600"
+# names more in two of its directories, which then take 2 and 3 blocks, and
+# the frees ext2 keeps at its end (`coda`); and the same processes moving
+# synced files alone.
+OPS = "cut.load=ops cut.procs=4 cut.ops=300 cut.fill0=300 cut.fill1=600 cut.coda"
 MOVES = ("cut.load=ops cut.procs=4 cut.ops=200 cut.only=create,fsync,movenew,link,unlink,"
          "replace,rename,overdir,mkdir,rmdir,sync")
 
@@ -182,7 +189,7 @@ CASES = {
     "locks": ("cut.n=1000 cut.rounds=2 cut.every=50 cut.locks", {}, False),
     "sizes": ("cut.sizes=24", {"volume": "small"}, False),
     "ops": (OPS, {"volume": "data", "share": 4}, True),
-    "ops-root": (OPS, {"queue": 4}, True),
+    "ops-root": (OPS, {"queue": 4, "trap": 1}, True),
     "ops-pressure": (OPS + " cut.hog=40 cut.flusher",
                      {"volume": "data", "share": 4, "memory": 96, "bus": "ahci"}, True),
     "ops-moves": (MOVES, {"volume": "data", "share": 4}, True),
@@ -236,7 +243,9 @@ def run(argv, **kw):
 
 
 def make_volume(work, path, shape):
-    """Make at `path` the volume a case of `shape` starts from."""
+    """Make at `path` the volume a case of `shape` starts from; return the
+    first sector of /trap's inode table block when the shape has /trap, or
+    None."""
     argv = ["mke2fs", "-q", "-F", "-t", "ext2", "-b", "4096", "-I", "256", "-U", UUID,
             "-E", "hash_seed=" + UUID]
     if shape["volume"] == "data":
@@ -247,9 +256,39 @@ def make_volume(work, path, shape):
         argv += ["-g", str(shape["group"])]
     if shape["inodes"]:
         argv += ["-N", str(shape["inodes"])]
+    elif shape["trap"]:
+        argv += ["-N", "8192"]
     run(argv + [path, "%dM" % shape["mib"]])
     if shape["share"]:
         share_block(work, path, shape["share"])
+    return make_trap(work, path) if shape["trap"] else None
+
+
+def make_trap(work, path):
+    """Give the volume at `path` the empty file /trap on its last inode and
+    return the first sector of 512 bytes of its inode table block. The load
+    must read that block first through /trap: the cache reads up to 32
+    blocks ahead of a run of misses and passes over a failed read ahead, so
+    the block lies far past the table blocks of the inodes the load uses."""
+    ino = int(re.search(r"^Inode count:\s+(\d+)$", run(["debugfs", "-R", "stats", path]),
+                        re.M).group(1))
+    script = os.path.join(work, "debugfs.in")
+    with open(script, "w") as f:
+        f.write("seti <%d>\nsif <%d> mode 0100644\nsif <%d> links_count 1\nln <%d> trap\n"
+                % (ino, ino, ino, ino))
+    run(["debugfs", "-w", "-f", script, path])
+    os.unlink(script)
+    # debugfs leaves the free counts to e2fsck, which exits 1 having fixed them.
+    p = subprocess.run(["e2fsck", "-fy", path], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, check=False,
+                       env=dict(os.environ, LC_ALL="C", E2FSCK_CONFIG="/dev/null"))
+    if p.returncode not in (0, 1):
+        raise Failed("e2fsck -fy exits %d after /trap was made" % p.returncode)
+    run(["e2fsck", "-fn", path])
+    at = re.search(r"located at block (\d+),", run(["debugfs", "-R", "imap <%d>" % ino, path]))
+    if not at:
+        raise Failed("debugfs does not place inode %d" % ino)
+    return int(at.group(1)) * 4096 // 512
 
 
 def share_block(work, path, n):
@@ -288,10 +327,11 @@ def inside(path):
     return path[len(GUEST_MOUNT):] if path.startswith(GUEST_MOUNT + "/") else path
 
 
-def boot(work, kernel, words, shape, patient, logged=True, arch="x86_64"):
+def boot(work, kernel, words, shape, patient, logged=True, arch="x86_64", trap=None):
     """Boot the load on the volume of `work` on `arch` and keep its notes,
     each line of the guest's that names a file with the size the log had
-    when it was read, and its writes in the log unless `logged` is false.
+    when it was read, and its writes in the log unless `logged` is false;
+    with `trap`, a sector, fail the first read that holds it with EIO.
     Return the guest's lines. Raise Failed when the load does not end with
     the volume unmounted."""
     disk = os.path.join(work, "disk.img")
@@ -301,14 +341,20 @@ def boot(work, kernel, words, shape, patient, logged=True, arch="x86_64"):
     else:
         device = ["-device", "virtio-blk-pci,drive=cut" +
                   (",queue-size=%d" % shape["queue"] if shape["queue"] else "")]
+    image = "image" if trap is not None else "disk" if logged else "cut"
+    drive = ["-blockdev", "driver=file,filename=%s,node-name=%s" % (disk, image)]
+    if trap is not None:
+        # blkdebug's rule waits for the event that the raw node above it sends.
+        drive += ["-blockdev", "driver=blkdebug,image=image,node-name=fails,"
+                               "inject-error.0.event=read_aio,inject-error.0.iotype=read,"
+                               "inject-error.0.sector=%d,inject-error.0.once=on,"
+                               "inject-error.0.errno=5" % trap,
+                  "-blockdev", "driver=raw,file=fails,node-name=%s" % ("disk" if logged else "cut")]
     if logged:
         open(log, "wb").close()
-        drive = ["-blockdev", "driver=file,filename=%s,node-name=disk" % disk,
-                 "-blockdev", "driver=file,filename=%s,node-name=log" % log,
-                 "-blockdev", "driver=blklogwrites,file=disk,log=log,log-sector-size=512,"
-                              "node-name=cut"]
-    else:
-        drive = ["-blockdev", "driver=file,filename=%s,node-name=cut" % disk]
+        drive += ["-blockdev", "driver=file,filename=%s,node-name=log" % log,
+                  "-blockdev", "driver=blklogwrites,file=disk,log=log,log-sector-size=512,"
+                               "node-name=cut"]
     build, program = ARCHES[arch]
     root = os.path.join(REPO, build, "images/ext2cut-test.krffs")
     argv = [program, "-accel", accel(), "-cpu", "max", "-m", str(shape["memory"]),
@@ -371,19 +417,25 @@ def run_case(name, work, kernel, seed, patient, more, changes, jobs, kills):
     kills = kills or always
     shape = dict(SHAPE, **own)
     shape.update(changes)
-    words = "%s cut.seed=%d %s" % (words, seed, more)
+    words = "%s cut.seed=%d%s %s" % (words, seed, " cut.trap" if shape["trap"] else "", more)
     with open(os.path.join(work, "case"), "w") as f:
         f.write("%s: %s; %s\n" % (name, words.strip(),
                                     ", ".join("%s=%s" % kv for kv in sorted(shape.items()))))
     base = os.path.join(work, "base.img")
-    make_volume(work, base, shape)
+    trap = make_volume(work, base, shape)
     shutil.copyfile(base, os.path.join(work, "disk.img"))
-    boot(work, kernel, words, shape, patient)
+    boot(work, kernel, words, shape, patient, trap=trap)
     p = subprocess.run(["e2fsck", "-fn", os.path.join(work, "disk.img")],
                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                        stderr=subprocess.STDOUT, check=False,
                        env=dict(os.environ, LC_ALL="C", E2FSCK_CONFIG="/dev/null"))
-    if p.returncode != 0:
+    if trap is not None and p.returncode in (0, 4):
+        # The stop keeps the error bit for e2fsck, and the frees the mount
+        # kept leave their blocks taken, as a cut may.
+        bad = replay.judge_fsck(p.stdout.decode("latin-1"))
+        if bad:
+            raise Failed("e2fsck -fn on the volume unmounted: %s" % bad[0])
+    elif p.returncode != 0:
         raise Failed("e2fsck -fn exits %d on the volume unmounted: %s"
                      % (p.returncode, p.stdout.decode("latin-1").splitlines()[-1]))
     with open(os.path.join(work, "replay.out"), "w") as out:

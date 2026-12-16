@@ -692,7 +692,10 @@ int main(void)
         tty.c_lflag &= ~(tcflag_t)ECHO;
         tcsetattr(0, TCSANOW, &tty);
     }
-    require(mkdir(VOLUME, 0755) == 0 && mount("/dev/disk0", VOLUME, "ext2", 0, NULL) == 0,
+    /* A trap's failed read stops the mount, which `errors=remount-ro` asks. */
+    require(mkdir(VOLUME, 0755) == 0 &&
+                mount("/dev/disk0", VOLUME, "ext2", 0,
+                      strstr(cmdline, "cut.trap") != NULL ? "errors=remount-ro" : NULL) == 0,
             "mount the volume");
     if (strstr(cmdline, "cut.load=ops") != NULL) {
         ops_load();
