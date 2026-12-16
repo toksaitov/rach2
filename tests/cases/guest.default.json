@@ -5950,6 +5950,37 @@
       "native": {"plan": "none", "class": "network", "reason": "the probe adds routing rules and routes that would take the traffic of the machine a native run reaches, by its default route"}
     },
     {
+      "case_id": "guest.default.netnsmusl",
+      "behavior": "A network namespace has interfaces, addresses, routes and rules of its own: a TUN made inside a child namespace, an interface moved between namespaces with ip link set DEV netns, and the namespace's interfaces removed when it ends.",
+      "units": ["default", "musl/netnsmusl"],
+      "domain": "guest",
+      "architectures": ["i686", "x86_64"],
+      "workload": {"arguments": [], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}, "qemu": {"kernel": "kernel", "initrd": "test-image", "disks": [], "cpu": "max", "processors": 1, "memory_bytes": 268435456, "firmware": "direct", "devices": ["virtio-net-pci"], "boot_options": []}},
+      "execution": {"program": "netnsmusl", "stdin": null, "role": "ordinary", "privileges": "root for the network namespace, the TUN interfaces and their moves", "isolation": [], "children": "reaped", "cleanup": "the probe's TUNs close with it, and its namespace ends with its child"},
+      "assertions": [
+        {"assertion_id": "ns-tun", "checks": "TUNSETIFF in a child namespace makes vpn0, which the child finds by if_nametoindex, its link dump and /proc/net/dev beside its lo and without eth0, and which the first namespace does not see and makes of its own.", "source": "program"},
+        {"assertion_id": "ns-addr", "checks": "The child gives vpn0 10.77.0.1/24 and sets it up; its address dump has the address and the first namespace's does not.", "source": "program"},
+        {"assertion_id": "ns-route", "checks": "The child's routes to 10.78.0.0/16 in its main table and 10.79.0.0/16 in table 52, with a rule of priority 100 to table 52, take vpn0 in ip route get, and ip rule lists the rule between Linux's three; the first namespace has neither route nor rule.", "source": "program"},
+        {"assertion_id": "ns-deliver", "checks": "A UDP datagram to 10.77.0.1 written into vpn0 reaches the child's socket bound to any address at its port, and not the first namespace's socket bound to the same.", "source": "program"},
+        {"assertion_id": "ns-move", "checks": "RTM_NEWLINK with IFLA_NET_NS_PID moves the TUN mv0 into the child, where it keeps its index, and IFLA_NET_NS_FD of the first namespace moves it back; moving lo is EINVAL.", "source": "program"},
+        {"assertion_id": "ns-gone", "checks": "When the child ends, mv1, moved into its namespace, and gone0, made there with TUNSETPERSIST, are removed; mv1's descriptor reads EBADFD and the first namespace makes an mv1 again.", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 120000000, "ceiling_us": 600000000}, "stages": {"boot": {"floor_us": 1000000, "initial_us": 60000000, "ceiling_us": 300000000}}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 402653184, "disk_bytes": 0, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "netnsmusl", "node": "tests/musl/netnsmusl", "per_architecture": true},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "etude-guest", "node": "tools/etude/guest/etude-guest", "per_architecture": true},
+        {"name": "test-image", "node": "images/test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "none", "class": "network", "reason": "the probe makes TUNs in the machine's own namespace and moves them, beside the interfaces a running machine's connection uses"}
+    },
+    {
       "case_id": "guest.default.unixmusl",
       "behavior": "AF_UNIX stream, datagram and sequenced-packet sockets carry bytes, messages, descriptors and credentials, bind and connect by path and abstract name, and wait, refuse and report as glibc and its programs expect of Linux.",
       "units": ["default", "musl/unixmusl"],
