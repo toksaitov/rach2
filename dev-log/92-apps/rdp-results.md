@@ -185,3 +185,18 @@ At 03:02 the manager repeated the recordings on the Lenovo trial with the packag
 | VA upload | 1280x720 | 1280x720 | 1280x720 | 32 | 8 | 4 of 4 |
 | libx264 | 1496x827 | 1496x826 | 1504x832 | 31 | 8 | 12 of 12 |
 | libx264 | 1280x720 | 1280x720 | 1280x720 | 31 | 8 | 7 of 7 |
+
+## Full-picture RGB conversion on WSL, 2026-12-17
+
+The CPU converter in #6390 uses one thread and processes AVC420 with SSE2 on both x86 builds. In WSL on the testing host, the 2992x1692 conversion took 2.873 ms with the 64-bit build and 3.774 ms with the 32-bit build. Splitting the rows between two threads saved 1.290 and 1.577 ms respectively on this host.
+
+The source was a fixed pseudorandom XRGB8888 picture in memory. Both sides of the comparison used GCC at `-O2`, with `gcc` for 64 bits and `i686-linux-gnu-gcc` for 32 bits. The old converter was from `712098e1bc`. Each figure is the median of 41 conversions after one warm-up. In the two-thread comparison a persistent worker converted the bottom half and both threads met at barriers before and after the picture. Times exclude capture, VA upload and encoding.
+
+| Build | Size | Old scalar, ms | SSE2, ms | SSE2 on two threads, ms |
+| --- | --- | ---: | ---: | ---: |
+| 64-bit | 1496x846 | 7.601 | 0.730 | 0.452 |
+| 64-bit | 2992x1692 | 29.110 | 2.873 | 1.583 |
+| 32-bit | 1496x846 | 4.208 | 0.781 | 0.443 |
+| 32-bit | 2992x1692 | 16.338 | 3.774 | 2.197 |
+
+The Lenovo's earlier DMA-BUF run measured 1.5 ms for EGL conversion at 1366x768 with no CPU upload. It used the local desktop. The private desktop uses shared-memory capture. Its full-size measurements after the SSE2 change are needed to decide whether overlapping conversion and encoding or DMA-BUF capture is the shorter route to the frame-rate target. [Task 6390](https://github.com/toksaitov/rach2/issues/6390)
