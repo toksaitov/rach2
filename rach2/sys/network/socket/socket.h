@@ -227,6 +227,10 @@ typedef struct socket {
      * IPPROTO_ICMP, or 0 for the descriptor that takes only the interface
      * ioctls. */
     uint16_t protocol;
+    /* Whether a netlink socket was made as SOCK_RAW: its `type` is SOCK_DGRAM
+     * either way, as the two are one thing, and SO_TYPE reports the one it
+     * was made as. */
+    uint8_t netlink_raw;
 
     /* The hop limit of this socket's datagrams, IP_TTL_DEFAULT until the
      * IP_TTL option sets it, as traceroute does. A UDP send and a raw send
