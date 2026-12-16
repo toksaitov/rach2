@@ -3969,6 +3969,9 @@ static struct bbuf *sync_next(block_device_t *dev, uint64_t blk, int pass,
  * (`write_ready`); the next scan comes after one flush. So a pass costs a
  * flush for each level of the waits among its blocks and not one for each
  * block that waits, as ext4's commit flushes once for the blocks it orders.
+ * A block left costs a look along its way and no request, so the scan
+ * gives `wb_lock` up after each, as the sort does, and a writer's ordered
+ * write does not wait for a scan of hundreds of them.
  * A scan that writes nothing ends the levels when it needed no flush, as
  * when what a block waits for is held, and when the scan before it wrote
  * nothing either, as when other writers keep adding what the blocks left
@@ -4032,8 +4035,12 @@ static int sync_batches(block_device_t *dev, int pass, struct sync_scope *scope,
                            : write_run(next, &last, how, scope);
             }
             if (rc == WRITE_LATER) {
+                int held = wb_out();
+
                 lv.later++;
                 from = batch[i] + 1;
+                sched_service_point();
+                wb_back(held);
                 continue;
             }
             if (rc < 0) {
