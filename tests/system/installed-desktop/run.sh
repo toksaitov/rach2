@@ -1,0 +1,202 @@
+#!/bin/sh
+#
+# run.sh: boot the installed system's desktop on Rach2 in QEMU and use it.
+#
+# Usage: run.sh start [WORD...]
+#        run.sh login [NAME [PASSWORD]]
+#        run.sh app COMMAND...
+#        run.sh ssh [COMMAND...]
+#        run.sh shot FILE.png
+#        run.sh keys CHORD...
+#        run.sh type TEXT
+#        run.sh click X Y
+#        run.sh stop
+#        run.sh reset
+#
+# `start` boots the disk build/nix/desktop.disk, which `make ARCH=x86_64
+# nix-desktop` writes, with each WORD added to the kernel's line, and returns
+# once the machine answers over SSH, every unit has started and the login
+# window runs; with the WORD `rach2.desktop=console` there is no window.
+# `login` types NAME, `test` by default, and its password at the window, and
+# returns once the account's desktop has its panel; any account but `test`
+# needs its PASSWORD. `app` starts COMMAND in the desktop of the account that
+# logged in last and returns; its output goes to that account's journal. `ssh`
+# runs COMMAND, or a shell, as root. `shot` writes a picture of the 1366x768
+# screen, and `keys`, `type` and `click` work the keyboard and the pointer, as
+# ../../../nix/reference/run.sh describes them. `stop` switches the machine
+# off and keeps what it wrote; `reset` also makes the next start a first boot.
+#
+# The machine writes to an overlay of the disk and never to the disk itself.
+# Everything of a machine is in build/desktop, or the directory RACH2_DESKTOP
+# names, so that two machines run side by side with two of them: `serial`, a
+# socket with the console's login, `serial.log`, its record, `qmp`,
+# `sound.wav`, what the sound card played, and `port`, SSH's port.
+# RACH2_DESKTOP_KERNEL names another kernel than the tree's, and
+# RACH2_DESKTOP_DEVICES more options for QEMU.
+#
+# It needs qemu-system-x86_64, ssh and python3, and takes /dev/kvm when it is
+# there. The exit status is 0 when the command did its work, 1 when it failed
+# and 2 for a wrong usage; `ssh` gives the guest's own.
+
+set -eu
+
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../../.." && pwd)
+state=${RACH2_DESKTOP:-$repo/build/desktop}
+base=$repo/build/nix/desktop.disk
+kernel=${RACH2_DESKTOP_KERNEL:-$repo/build/x86_64/rach2/kernel}
+root=rach2.rootimage=GPTID=6e697873-7973-4d31-8000-000000000001,1:/nixos/root.ext2
+
+# fail TEXT: say why the command ends, and end it.
+fail()
+{
+    echo "desktop: $*" >&2
+    exit 1
+}
+
+# screen COMMAND...: give the machine one of the reference driver's commands.
+screen()
+{
+    RACH2_REFERENCE=$state sh "$repo/nix/reference/run.sh" "$@"
+}
+
+# alive: whether this machine's QEMU runs.
+alive()
+{
+    [ -s "$state/pid" ] && kill -0 "$(cat "$state/pid")" 2> /dev/null
+}
+
+# overlay: give the machine the disk as it was written, in place of what the
+# machine made of it.
+overlay()
+{
+    [ -f "$base" ] || fail "$base: not built"
+    qemu-img create -q -f qcow2 -F raw -b "$base" "$state/disk.qcow2"
+}
+
+start()
+{
+    ! alive || fail "the machine already runs; stop it first"
+    [ -f "$kernel" ] || fail "$kernel: not built"
+    if [ ! -f "$state/key" ]; then
+        (umask 077 && cp "$repo/krffs/rach2_demo_ed25519" "$state/key")
+    fi
+    # An overlay of a disk that has been written anew since is of no use.
+    if [ ! -f "$state/disk.qcow2" ] || [ "$base" -nt "$state/key" ]; then
+        overlay
+        touch "$state/key"
+    fi
+    python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])' > "$state/port"
+    accel="tcg -cpu max"
+    [ ! -w /dev/kvm ] || accel="kvm -cpu host"
+
+    # QEMU runs in the state's directory, where `shot` finds its picture.
+    cd "$state"
+    # shellcheck disable=SC2086
+    setsid nohup qemu-system-x86_64 -nodefaults -no-reboot -display none \
+        -accel $accel -m 8G -smp 4 -kernel "$kernel" -append "$root $*" \
+        -drive file=disk.qcow2,format=qcow2,if=virtio \
+        -device virtio-vga,xres=1366,yres=768 -device qemu-xhci,id=xhci \
+        -device usb-kbd,bus=xhci.0 -device usb-tablet,bus=xhci.0 \
+        -audiodev wav,id=sound,path=sound.wav -device intel-hda \
+        -device hda-duplex,audiodev=sound -device virtio-rng-pci \
+        -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$(cat port)-:22" \
+        -qmp unix:qmp,server=on,wait=off \
+        -chardev socket,id=line,path=serial,server=on,wait=off,logfile=serial.log \
+        -serial chardev:line ${RACH2_DESKTOP_DEVICES:-} \
+        > qemu.log 2>&1 < /dev/null &
+    echo $! > pid
+    until screen ssh true < /dev/null 2> /dev/null; do
+        alive || {
+            cat qemu.log >&2
+            fail "QEMU ended; see $state/serial.log"
+        }
+        sleep 1
+    done
+    screen ssh 'systemctl is-system-running --wait || systemctl --failed --no-legend
+        until systemctl is-active -q desktop-greeter || grep -q rach2.desktop=console /proc/cmdline
+        do sleep 1; done' < /dev/null
+    echo "desktop: started: ssh on 127.0.0.1 port $(cat port), the rest in $state"
+}
+
+# login NAME PASSWORD: the window keeps the last name that logged in, and then
+# its cursor is at the password.
+login()
+{
+    last=$(screen ssh 'systemctl is-active -q desktop-greeter || exit 1
+        cat ~greeter/.cache/rach2-greeter/last 2> /dev/null || :' < /dev/null) ||
+        fail "the login window does not run"
+    if [ "$last" != "$1" ]; then
+        [ -z "$last" ] || screen keys shift+tab ctrl+a
+        screen type "$1"
+        screen keys ret
+    fi
+    screen type "$2"
+    screen keys ret
+    echo "$1" > "$state/account"
+    screen ssh "until pgrep -u '$1' xfce4-panel > /dev/null; do
+        ! systemctl is-failed -q 'desktop-session@$1' || exit 1; sleep 1; done" < /dev/null ||
+        fail "the desktop of $1 did not start"
+}
+
+app()
+{
+    line=
+    for word; do
+        line="$line '$(printf '%s' "$word" | sed "s/'/'\\\\''/g")'"
+    done
+    screen ssh "systemd-run -q --user --machine=$(cat "$state/account")@ --collect \
+        -p ExitType=cgroup -- \
+        /run/current-system/sw/bin/bash -lc 'exec \"\$@\"' app $line" < /dev/null
+}
+
+stop()
+{
+    alive || return 0
+    pid=$(cat "$state/pid")
+    # ssh fails when the guest drops it on the way down.
+    screen ssh poweroff < /dev/null 2> /dev/null || [ $? -eq 255 ] || kill "$pid"
+    while kill -0 "$pid" 2> /dev/null; do
+        sleep 1
+    done
+    : > "$state/pid"
+}
+
+usage()
+{
+    sed -n 's/^# Usage: /usage: /p; s/^#        run/       run/p' "$0" >&2
+    exit 2
+}
+
+command=${1:-}
+[ "$#" -eq 0 ] || shift
+mkdir -p "$state"
+state=$(cd "$state" && pwd)
+case $command in
+    start)
+        start "$@"
+        ;;
+    login)
+        name=${1:-test}
+        [ "$#" -eq 2 ] || [ "$name" = test ] || usage
+        login "$name" "${2:-$(cat "$repo/krffs/rach2_test_password")}"
+        ;;
+    app)
+        [ "$#" -gt 0 ] || usage
+        app "$@"
+        ;;
+    ssh | shot | keys | type | click)
+        alive || fail "the machine does not run"
+        screen "$command" "$@"
+        ;;
+    stop)
+        stop
+        ;;
+    reset)
+        stop
+        overlay
+        ;;
+    *)
+        usage
+        ;;
+esac
