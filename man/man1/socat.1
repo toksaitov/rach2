@@ -98,12 +98,6 @@ TCP segments leave with hop limit 64 and class 0, whatever the
 and
 .Ql ipv6-tclass
 options set.
-.It
-A network namespace other than the first has IPv4 alone on its loopback
-interface, so in Claude Code's sandbox
-.Nm socat
-listens and connects on 127.0.0.1 and not on
-.Ql ::1 .
 .El
 .Sh EXIT STATUS
 .Nm socat
