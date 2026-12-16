@@ -5659,6 +5659,9 @@
         {"assertion_id": "exec-ambient-user", "checks": "User 1000 in a user namespace of its own that maps its ids, keeping CAP_CHOWN alone inheritable and ambient, execs an image whose uid is not 0 and that holds CAP_CHOWN effective, permitted and ambient in capget, prctl and /proc/self/status.", "source": "program"},
         {"assertion_id": "exec-ambient-root", "checks": "User 1000 in a user namespace whose map root writes with uid 0 and 1000 keeps CAP_SETUID and CAP_SYS_ADMIN inheritable and ambient and execs an image of uid 1000 that holds the two alone; it calls setuid(0) and execs an image of uid 0 that holds every capability, effective and permitted, with the two still ambient.", "source": "program"},
         {"assertion_id": "exec-ambient-nnp", "checks": "The same under no_new_privs, set before the setuid(0): the image of uid 0 holds CAP_SETUID and CAP_SYS_ADMIN alone, effective, permitted and ambient, CapPrm 0000000000200080.", "source": "program"},
+        {"assertion_id": "exec-file", "checks": "User 1000 execs a copy of the program on a tmpfs whose security.capability gives CAP_SETPCAP and CAP_NET_RAW, effective: the image holds the two alone, effective and permitted, with AT_SECURE set, and under no_new_privs none.", "source": "program"},
+        {"assertion_id": "exec-file-nosuid", "checks": "The same image holds none from a mount with MS_NOSUID.", "source": "program"},
+        {"assertion_id": "file-written", "checks": "A write to the copy by root removes the attribute, and the image then holds none.", "source": "program"},
         {"assertion_id": "traceme", "checks": "PTRACE_TRACEME of a child with capabilities whose parent gave them up is EPERM.", "source": "program"},
         {"assertion_id": "traceme-leader", "checks": "PTRACE_TRACEME is EPERM when the parent's first thread ended with capabilities and its live thread gave them up.", "source": "program"},
         {"assertion_id": "own-exe", "checks": "A thread that gave up its capabilities reads its own process's exe link.", "source": "program"}
@@ -7465,7 +7468,8 @@
       "execution": {"program": "chrootmusl", "stdin": null, "role": "ordinary", "privileges": "any", "isolation": [], "children": "reaped", "cleanup": "the probe removes what it made"},
       "assertions": [
         {"assertion_id": "jail", "checks": "The KRFFS jail under /tmp is made, with a copy of the probe in it.", "source": "program"},
-        {"assertion_id": "refusals", "checks": "chroot is ENOTDIR for a file, ENOENT for a missing path, and EINVAL for /proc and /dev.", "source": "program"},
+        {"assertion_id": "refusals", "checks": "chroot is ENOTDIR for a file, ENOENT for a missing path, and EINVAL for /proc/self and /proc/sys.", "source": "program"},
+        {"assertion_id": "proc-root", "checks": "A child whose root is /proc reads its files by /self and /uptime, stays at the root on `..`, and has no /proc.", "source": "program"},
         {"assertion_id": "chroot-root", "checks": "chroot of / changes neither the working directory nor what paths find.", "source": "program"},
         {"assertion_id": "eperm-nonroot", "checks": "A caller of uid 1000 gets the path's own errors first, then EPERM.", "source": "program"},
         {"assertion_id": "private-root", "checks": "A child of another uid that enters a 0700 jail fails chdir of / with EACCES, and the jail is removed after.", "source": "program"},
