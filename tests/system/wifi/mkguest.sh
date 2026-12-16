@@ -83,7 +83,11 @@ fetch()
         fi
         mv "$file.part" "$file"
     fi
-    got="$("$SHA256" "$file" | awk '{print $1}')"
+    if ! got="$("$SHA256" "$file")"; then
+        echo "mkguest: $2: unchecked: ${file##*/}: the digest program failed" >&2
+        return 1
+    fi
+    got=${got%% *}
     if [ "$got" != "$4" ]; then
         rm -f "$file"
         echo "mkguest: $2: refused: sha256 $got, pinned $4" >&2

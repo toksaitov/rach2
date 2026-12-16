@@ -88,10 +88,13 @@ done
 GNUPGHOME="$WORK/gnupg"
 export GNUPGHOME
 
+# sha256_of FILE: print FILE's SHA-256 in hex, or fail when the digest
+# program cannot be built or cannot read FILE.
 sha256_of()
 {
     make -s -C "$REPO" build/tools/verify/sha256 || return 1
-    "$SHA" "$1" | awk '{print $1}'
+    sum=$("$SHA" "$1") || return 1
+    echo "${sum%% *}"
 }
 
 download()
@@ -104,11 +107,15 @@ download()
 }
 
 # get URL FILE SHA256: leave FILE with that digest, downloading it when it is
-# missing or has another.
+# missing or has another. A FILE whose digest cannot be read is kept.
 get()
 {
-    if [ -f "$2" ] && [ "$(sha256_of "$2")" = "$3" ]; then
-        return 0
+    if [ -f "$2" ]; then
+        if ! got="$(sha256_of "$2")"; then
+            echo "gnu: chromium: unchecked: $2: the digest program failed" >&2
+            return 1
+        fi
+        [ "$got" != "$3" ] || return 0
     fi
     rm -f "$2"
     download "$1" "$2.part" || {
@@ -117,7 +124,10 @@ get()
         return 1
     }
     mv "$2.part" "$2"
-    got="$(sha256_of "$2")"
+    if ! got="$(sha256_of "$2")"; then
+        echo "gnu: chromium: unchecked: $1: the digest program failed" >&2
+        return 1
+    fi
     if [ "$got" != "$3" ]; then
         rm -f "$2"
         echo "gnu: chromium: refused: $1: sha256 $got, expected $3" >&2
