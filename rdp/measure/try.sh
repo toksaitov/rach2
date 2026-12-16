@@ -154,7 +154,7 @@ try_desktop() {
             measure 127.0.0.1 -n 10 -g 240,199 drag
             ;;
         video)
-            [ -f "$OUT/clip.mp4" ] || rdp-clip 60 | ffmpeg -v error -i - -c:v libx264 \
+            [ -f "$OUT/clip.mp4" ] || rdp-clip | ffmpeg -v error -i - -c:v libx264 \
                 -pix_fmt yuv420p -b:v 4M "$OUT/clip.mp4"
             # First at a fifth of its speed, 6 frames a second, which this
             # server can send: every one of them must be counted.

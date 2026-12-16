@@ -13,7 +13,6 @@
 
 #define WIDTH  1280
 #define HEIGHT 720
-#define FPS    30
 
 /* The markers' cells, and the places of their corners. */
 #define CELL     16
@@ -48,7 +47,7 @@ static void grain_make(void)
 /** A scene that pans, with a textured ground and a disc that crosses it. */
 static void scene_draw(struct frame *f, int n)
 {
-    double t = n / (double)FPS;
+    double t = n / (double)CLIP_FPS;
     int cx = (int)(WIDTH / 2 + 480 * sin(t * 1.3));
     int cy = (int)(HEIGHT / 2 + 180 * sin(t * 1.9));
     int x;
@@ -98,18 +97,18 @@ static void marker_draw(struct frame *f, int top, int n)
 
 int main(int argc, char **argv)
 {
-    int seconds = argc > 1 ? atoi(argv[1]) : 60;
     struct frame *f = malloc(sizeof(*f));
     int n;
 
-    if (argc > 2 || seconds < 1 || seconds > 2000 || !f) {
-        fprintf(stderr, "usage: rdp-clip [SECONDS] > CLIP.y4m\n");
+    (void)argv;
+    if (argc > 1 || !f) {
+        fprintf(stderr, "usage: rdp-clip > CLIP.y4m\n");
         free(f);
         return 2;
     }
     grain_make();
-    printf("YUV4MPEG2 W%d H%d F%d:1 Ip A1:1 C420mpeg2\n", WIDTH, HEIGHT, FPS);
-    for (n = 0; n < seconds * FPS; n++) {
+    printf("YUV4MPEG2 W%d H%d F%d:1 Ip A1:1 C420mpeg2\n", WIDTH, HEIGHT, CLIP_FPS);
+    for (n = 0; n < CLIP_FRAMES; n++) {
         scene_draw(f, n);
         marker_draw(f, MARK_TOP, n);
         marker_draw(f, MARK_BOT, n);

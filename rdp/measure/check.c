@@ -197,6 +197,17 @@ static void check_times(void)
     series_free(&s);
 }
 
+/** Check the steps of the looping clip, across its end too. */
+static void check_clip(void)
+{
+    check(clip_ahead(5, 6) == 1 && clip_ahead(6, 6) == 0 && clip_ahead(5, 9) == 4,
+          "the clip's steps forward");
+    check(clip_ahead(CLIP_FRAMES - 2, 1) == 3 && clip_ahead(CLIP_FRAMES - 1, 0) == 1,
+          "the clip's steps across its loop");
+    check(clip_ahead(6, 5) == -1 && clip_ahead(1, CLIP_FRAMES - 2) == -1,
+          "the clip's steps back");
+}
+
 /**
  * Run the checks. Exits 0 when all passed, 1 when one failed, 2 without memory.
  */
@@ -213,6 +224,7 @@ int main(void)
     check_markers(a, b);
     check_pictures(a, b, c);
     check_times();
+    check_clip();
     free(a);
     free(b);
     free(c);

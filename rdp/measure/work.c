@@ -424,10 +424,14 @@ static int video_read(const struct shot *shots, size_t count, int cell, int64_t 
             r->torn++;
             continue;
         }
-        if (seen && top > places[seen - 1].at + 1)
-            r->skipped += (size_t)(top - places[seen - 1].at - 1);
-        if (seen && top == places[seen - 1].at)
-            continue;
+        if (seen) {
+            int ahead = clip_ahead((int)places[seen - 1].at, top);
+
+            if (ahead == 0)
+                continue;
+            if (ahead > 1)
+                r->skipped += (size_t)(ahead - 1);
+        }
         places[seen].t = shots[i].t;
         places[seen].at = top;
         seen++;

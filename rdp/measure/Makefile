@@ -39,7 +39,7 @@ $(BUILD)/rdp-clip: $(BUILD)/clip.o $(READ_OBJ)
 clip: $(BUILD)/clip.mp4
 
 $(BUILD)/clip.mp4: $(BUILD)/rdp-clip
-	$(BUILD)/rdp-clip 60 | ffmpeg -v error -y -i - -c:v libx264 -profile:v high \
+	$(BUILD)/rdp-clip | ffmpeg -v error -y -i - -c:v libx264 -profile:v high \
 	    -pix_fmt yuv420p -b:v 4M -g 60 -movflags +faststart $@.tmp.mp4
 	mv $@.tmp.mp4 $@
 
