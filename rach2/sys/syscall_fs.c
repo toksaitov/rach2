@@ -5174,6 +5174,21 @@ static int32_t open_special_refused(struct vfs_ref *ref, uint32_t type, int flag
     return rc;
 }
 
+/** The device program's judgement of an open with `flags` of the device
+ * node of number `rdev`, a block device's when `block`: EPERM for a number
+ * it refuses, whether or not a device has it, since Linux's inode_permission
+ * asks the device cgroup before the device's own open. 0 or -EPERM. */
+static int32_t open_device_allowed(int block, uint32_t rdev, int flags)
+{
+    static const unsigned access[4] = {DEVFS_ACC_READ, DEVFS_ACC_WRITE,
+                                       DEVFS_ACC_READ | DEVFS_ACC_WRITE,
+                                       DEVFS_ACC_READ | DEVFS_ACC_WRITE};
+    uint32_t major = (rdev >> 8) & 0xFFFu;
+    uint32_t minor = (rdev & 0xFFu) | ((rdev >> 12) & 0xFFF00u);
+
+    return devfs_check(block, major, minor, access[flags & 3]);
+}
+
 /**
  * Open the FIFO, the socket file or the device node at `ref`, which name no
  * bytes of their own: 1 with the descriptor or the errno in `*result`, `ref`
@@ -5188,7 +5203,8 @@ static int32_t open_special_refused(struct vfs_ref *ref, uint32_t type, int flag
  *
  * The checks are open's, in its order: O_CREAT|O_EXCL is EEXIST,
  * O_DIRECTORY is ENOTDIR, then the permission the access mode asks for; a
- * device node on a mount with MS_NODEV is EACCES, as on Linux. O_TRUNC is
+ * device node on a mount with MS_NODEV is EACCES, as on Linux, and a number
+ * the device program refuses EPERM (`open_device_allowed`). O_TRUNC is
  * ignored, and a read-only mount does not refuse an open for writing, since
  * nothing is written to the file. A socket file is ENXIO, as it is on Linux,
  * whose sockets are reached by connect(2).
@@ -5235,6 +5251,9 @@ static int open_special(struct vfs_ref *ref, int fd, int flags, struct vfs_name 
         return 0;
     }
     rc = open_special_refused(ref, type, flags);
+    if (rc == 0 && (type == S_IFCHR || type == S_IFBLK)) {
+        rc = open_device_allowed(type == S_IFBLK, rdev, flags);
+    }
     if (rc == 0 && type == S_IFIFO) {
         *result = open_fifo(ref, fd, ino, flags, name);
         return 1;
