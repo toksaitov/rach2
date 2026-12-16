@@ -426,10 +426,14 @@ class Machine:
 
     def whole(self):
         """Fail unless the store's database, its paths and the user's file are
-        as they were written."""
-        said = self.do("nix-store --verify 2>&1; cat %s" % NOTES)
-        if not said.endswith(NOTES_TEXT.strip()) or "error" in said or "warning" in said:
-            raise Failed("the store or the user's file is not whole: " + said)
+        as they were written: the verifier must succeed and say nothing of
+        a fault, and the file must hash to NOTES_TEXT's bytes."""
+        said = self.do("nix-store --verify 2>&1")
+        if "error" in said or "warning" in said:
+            raise Failed("the store is not whole: " + said)
+        said = self.do("sha256sum < %s" % NOTES)
+        if said.split()[:1] != [hashlib.sha256(NOTES_TEXT.encode()).hexdigest()]:
+            raise Failed("the user's file is not what was written: " + said)
         fetched = sorted(set(p for name in SERVED for p in self.cache.missing[name]))
         said = self.do("for p in %s; do nix-store --check-validity $p 2> /dev/null || continue;"
                        " nix-store --verify-path $p || echo BAD $p; done" % " ".join(fetched))
@@ -648,9 +652,26 @@ def case_memory(m):
     root image does, forgets at each boot what the configuration does not
     declare, and keeps what it declares and what it asks to keep, the machine
     ID and the time zone among it, which both kinds of root share."""
+
+    def holds(path, want, when):
+        """Fail unless the file `path` says `want`, and nothing else."""
+        said = m.do("cat " + path)
+        if said != want:
+            raise Failed("%s: %s says '%s' and not '%s'" % (when, path, said, want))
+
+    def root(want, when):
+        """Fail unless the root's file system is of the type `want`."""
+        said = m.do("stat -f -c %T /")
+        if said != want:
+            raise Failed("%s: the root is %s and not %s" % (when, said, want))
+
     m.install()
     m.zone(ZONE_SAID)
     m.do("mkdir -p /var/lib/rach2-test; echo image > /var/lib/rach2-test/image")
+    # The machine's identity is the image's, which g4 must keep.
+    machine_id = m.do("cat /etc/machine-id")
+    if not re.fullmatch("[0-9a-f]{32}", machine_id):
+        raise Failed("g1's machine ID is '%s'" % machine_id)
     m.switch("g4")
     m.reboot()
     m.expect("nix-init: root in memory, size=1G; the image is at /image", UNIT_FAILED)
@@ -660,11 +681,11 @@ def case_memory(m):
     m.checked()
     m.status(running="g4", fallback="g1")
     m.do(RUNNING)
-    said = m.do("stat -f -c %T /; cat /var/lib/rach2-test/image /etc/machine-id;"
-                " ls /etc/nix/cache.conf 2>&1", None)
-    if not said.startswith("tmpfs\nimage\n") or "No such" not in said:
-        raise Failed("the root is not in memory with what the image keeps: " + said)
-    machine_id = said.split("\n")[2]
+    root("tmpfs", "g4")
+    holds("/var/lib/rach2-test/image", "image", "g4")
+    holds("/etc/machine-id", machine_id, "g4")
+    if "No such" not in m.do("ls /etc/nix/cache.conf 2>&1", 2):
+        raise Failed("g4 has the image's /etc/nix/cache.conf")
     m.zone(ZONE_SAID)
     # The unit that keeps the zone has ended once the image has it.
     m.do("timedatectl set-timezone Asia/Kolkata;"
@@ -679,11 +700,14 @@ def case_memory(m):
     m.login()
     m.checked()
     m.do(RUNNING)
-    said = m.do("ls /etc/undeclared /opt 2>&1; cat /etc/rach2-test /var/lib/rach2-test/kept"
-                " /etc/machine-id", None)
-    for want in ("'/etc/undeclared': No such", "'/opt': No such", "\ng4\nkept\n" + machine_id):
+    root("tmpfs", "g4 again")
+    said = m.do("ls /etc/undeclared /opt 2>&1", 2)
+    for want in ("'/etc/undeclared': No such", "'/opt': No such"):
         if want not in said:
             raise Failed("no '%s' in: %s" % (want, said))
+    holds("/etc/rach2-test", "g4", "g4 again")
+    holds("/var/lib/rach2-test/kept", "kept", "g4 again")
+    holds("/etc/machine-id", machine_id, "g4 again")
     m.zone("/etc/zoneinfo/Asia/Kolkata\n+0530")
     m.do("rach2-generation rollback")
     m.reboot()
@@ -691,10 +715,11 @@ def case_memory(m):
         raise Failed("the rollback did not start g1")
     m.login()
     m.checked()
+    root("ext2", "the rollback")
+    holds("/var/lib/rach2-test/kept", "kept", "the rollback")
+    holds("/etc/machine-id", machine_id, "the rollback")
     # The image's own /etc kept what g4 removed only from memory.
-    said = m.do("stat -f -c %T /; cat /var/lib/rach2-test/kept; ls /etc/nix/cache.conf")
-    if not said.startswith("ext2"):
-        raise Failed("g1's root is not the image: " + said)
+    m.do("ls /etc/nix/cache.conf")
     m.zone("/etc/zoneinfo/Asia/Kolkata\n+0530")
     m.whole()
     m.off()
@@ -710,11 +735,16 @@ def case_cut_transfer(m):
             "n=0; for p in %s; do nix-store --check-validity $p 2> /dev/null || n=$((n + 1));"
             " done; echo LEFT $n" % " ".join(m.cache.missing["g2"])))[-1])
         at = {"first": 1, "middle": (left + 1) // 2, "last": left}[which]
+        # The archives at which the server cut the power, which must be only
+        # the one chosen: a machine that ended by itself is no cut.
+        hit = []
         m.cache.cut_at, m.cache.sent = at, 0
-        m.cache.on_cut = m.qemu.kill
+        m.cache.on_cut = lambda qemu=m.qemu, hit=hit: (hit.append(m.cache.sent), qemu.kill())
         m.type("nix-store --realise %s" % m.gens["g2"])
         m.ended()
         m.cache.on_cut = None
+        if hit != [at]:
+            raise Failed("archive %d: the machine stopped with the cuts %s" % (at, hit))
         if m.back(("g1",)) != "g1":
             raise Failed("archive %d: g1 did not start" % at)
         m.status(running="g1", candidate="none")
