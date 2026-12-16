@@ -2,7 +2,7 @@
 #
 # run.sh: run a case of the virtiofs suite from the top of the tree.
 #
-# Usage: run.sh share_i686 | share_x86_64 | store
+# Usage: run.sh share_i686 | share_x86_64 | write_i686 | write_x86_64 | store
 #
 # A share case boots a guest whose process 1 is check.c, which mounts a
 # read-only share of a small tree through virtiofsd and checks what the guest
@@ -11,15 +11,18 @@
 # left. The guest powers off after its result, VIRTIOFS OK or VIRTIOFS FAIL.
 # It needs `make ARCH=A rach2 build/images/virtiofs-test.krffs
 # build/utils/sbin/virtiofs-guest`, with build/x86_64 for x86-64, Nix and the
-# emulator of the architecture. The store case is store.sh. The last line is
-# `virtiofs: CASE: pass`, or `virtiofs: CASE: fail: DETAIL`.
+# emulator of the architecture. The write cases are write.sh, and the store
+# case is store.sh. The last line is `virtiofs: CASE: pass`, or
+# `virtiofs: CASE: fail: DETAIL`.
 
 set -eu
 case ${1:-} in
     share_i686) build=build; qemu="qemu-system-i386" ;;
     share_x86_64) build=build/x86_64; qemu="qemu-system-x86_64" ;;
+    write_i686) exec sh "$(dirname "$0")/write.sh" i686 ;;
+    write_x86_64) exec sh "$(dirname "$0")/write.sh" x86_64 ;;
     store) exec sh "$(dirname "$0")/store.sh" ;;
-    *) echo "usage: run.sh share_i686 | share_x86_64 | store" >&2; exit 2 ;;
+    *) echo "usage: run.sh share_i686 | share_x86_64 | write_i686 | write_x86_64 | store" >&2; exit 2 ;;
 esac
 name=$1
 cd "$(dirname "$0")/../../.."

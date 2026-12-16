@@ -56,6 +56,56 @@
       "native": {"plan": "host"}
     },
     {
+      "case_id": "host.virtiofs.write-i686",
+      "behavior": "a guest changes a writable share of a host directory through the virtio file system device and virtiofsd while the host changes it too: the host sees each change of the guest's at once, the guest sees the host's at its next open and once the second of their validity lapses, four writers of the guest's and one of the host's leave every record and appended line whole, and every write answered before virtiofsd is killed outlives the device's removal and the mount of a new device of the same tag",
+      "units": ["virtiofs", "tests/system/virtiofs/write.c", "tests/system/virtiofs/write.sh", "tests/system/virtiofs/run.sh", "tools/etude/virtiofs/share.sh"],
+      "domain": "host",
+      "architectures": ["i686"],
+      "workload": {"arguments": ["virtiofs", "write_i686"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-i386", "python3", "nix-build"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script stops its QEMU, its writer and both virtiofsd and removes its shares and scratch on every exit"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "every check of write.c and of write.sh passes: the guest's new files, a file of 1 MiB, a link, a hard link, a rename, a mode, a time, a truncation, removals and a patch are in the host's tree when the calls return, and read back through a new mount of the device; a file the host rewrote reads anew at the guest's next open, and the host's longer file, removal, new file, rename and the rewrite of a file the guest holds open show once their second has lapsed; the guest's 256 records and appended lines and the host's, written at once, are each whole and in order on both sides; the 16 records the guest was answered for are in the tree after virtiofsd is killed, the write that waited ends with ECONNABORTED or ENOTCONN when QMP's device_del takes the device out, the mount says ENOTCONN until it is unmounted, and a new device of the same tag mounts and holds the 16 records and the one written again", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1800000000}, "gap": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1800000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 2000, "memory_bytes": 402653184, "disk_bytes": 67108864, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "virtiofs-write-image", "node": "images/virtiofs-write-test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.virtiofs.write-x86-64",
+      "behavior": "a guest changes a writable share of a host directory through the virtio file system device and virtiofsd while the host changes it too: the host sees each change of the guest's at once, the guest sees the host's at its next open and once the second of their validity lapses, four writers of the guest's and one of the host's leave every record and appended line whole, and every write answered before virtiofsd is killed outlives the device's removal and the mount of a new device of the same tag",
+      "units": ["virtiofs", "tests/system/virtiofs/write.c", "tests/system/virtiofs/write.sh", "tests/system/virtiofs/run.sh", "tools/etude/virtiofs/share.sh"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["virtiofs", "write_x86_64"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "nix-build"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script stops its QEMU, its writer and both virtiofsd and removes its shares and scratch on every exit"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "every check of write.c and of write.sh passes: the guest's new files, a file of 1 MiB, a link, a hard link, a rename, a mode, a time, a truncation, removals and a patch are in the host's tree when the calls return, and read back through a new mount of the device; a file the host rewrote reads anew at the guest's next open, and the host's longer file, removal, new file, rename and the rewrite of a file the guest holds open show once their second has lapsed; the guest's 256 records and appended lines and the host's, written at once, are each whole and in order on both sides; the 16 records the guest was answered for are in the tree after virtiofsd is killed, the write that waited ends with ECONNABORTED or ENOTCONN when QMP's device_del takes the device out, the mount says ENOTCONN until it is unmounted, and a new device of the same tag mounts and holds the 16 records and the one written again", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1800000000}, "gap": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1800000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 2000, "memory_bytes": 402653184, "disk_bytes": 67108864, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "virtiofs-write-image", "node": "images/virtiofs-write-test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
       "case_id": "host.virtiofs.store",
       "behavior": "two guests run a dynamic program of Nix from one read-only share of its closure, each through a virtiofsd of its own that holds a root of the host's collector, while the collector deletes other paths; one guest goes on when the other's daemon dies, that guest starts again on a new one, the closure's paths are free once the last guest has gone, and the share is measured against a copy of the closure on each guest's disk",
       "units": ["virtiofs", "tests/system/virtiofs/store.c", "tests/system/virtiofs/store.sh", "tools/etude/virtiofs/share.sh", "nix/guest-store/mkstore.sh"],
