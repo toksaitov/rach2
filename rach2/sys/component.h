@@ -29,13 +29,14 @@
 /** Register what the kernel's own files add through the same points, the
  * namespaces' /proc/sys files (`ns_start`, proc/ns.h), /proc/PID/oom_score
  * (`mem_start`, mm/pressure.h) and the calls that make a mount in steps
- * (`mountapi_start`, fs/vfs.h), then start each part below, in the order of
- * this list. */
+ * (`mountapi_start`, fs/vfs.h), start kueventd (`sysfs_dev_start`,
+ * fs/sysfs_dev.h), then start each part below, in the order of this list. */
 void components_start(void);
 
 /* The starts, each in its part's directory. */
 void cgroup_start(void);      /* proc/cgroup/ */
 void controllers_start(void); /* proc/controllers/ */
+void device_bpf_start(void);  /* proc/device-bpf/ */
 void fuse_start(void);        /* fs/fuse/ */
 void virtiofs_start(void);    /* fs/virtiofs/ */
 void overlay_start(void);     /* fs/overlay/ */

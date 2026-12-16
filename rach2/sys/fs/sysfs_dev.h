@@ -1,0 +1,44 @@
+/*
+ * sysfs_dev.h: the devices udev finds in /sys beside the ones drivers
+ * publish themselves, and the uevents of those that come and go.
+ */
+#ifndef _SYSFS_DEV_H_
+#define _SYSFS_DEV_H_
+
+/*
+ * kueventd keeps /sys in step with the kernel's tables of devices, as
+ * Linux's driver core keeps it as each device is added and removed. Each
+ * pass compares the tables with what the last pass published and sends a
+ * uevent for each difference, "remove" for what went and "add" for what
+ * came, a disk's partitions after the disk and before it on the way out:
+ *
+ *   * the character devices of /dev that Linux puts in the classes tty,
+ *     mem, misc and sound, each a directory below
+ *     /sys/devices/virtual/CLASS with `dev`, `uevent` and a `subsystem`
+ *     link, linked from /sys/class/CLASS and /sys/dev/char, unless its
+ *     driver made its own;
+ *   * the disks, partitions and loop devices, linked from /sys/class/block,
+ *     "change" when a disk's size changes;
+ *   * the network interfaces, "move" when one is renamed;
+ *   * the radio switches, the backlights and the clock.
+ *
+ * Each fixed directory of these, which synthfs.c classifies, is given the
+ * `subsystem` link it lacks, and a backlight and the clock their `uevent`,
+ * by which udev's enumerator and libudev tell the subsystem of a device.
+ * A pass runs every 100 ms, as netlink's comparison does, at once on
+ * `sysfs_dev_kick`, and in the caller on `sysfs_dev_sync`.
+ */
+
+/** Make the first pass and start kueventd. Once, at boot, after the drivers
+ * have registered their devices. */
+void sysfs_dev_start(void);
+
+/** Make a pass now, in the caller, as a system call that attached or
+ * detached a device does before it returns, so that its caller's next
+ * `udevadm settle` waits for the uevent. Process context, no spinlock held. */
+void sysfs_dev_sync(void);
+
+/** Have kueventd make a pass soon. Any context. */
+void sysfs_dev_kick(void);
+
+#endif /* _SYSFS_DEV_H_ */

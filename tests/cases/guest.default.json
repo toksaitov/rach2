@@ -6803,6 +6803,38 @@
       "native": {"plan": "native", "fixtures": [{"fixture": "workspace"}]}
     },
     {
+      "case_id": "guest.default.uevdevmusl",
+      "behavior": "The devices udev reads have their classes, subsystem links and numbers in /sys, and a loop device's attach, change and detach, a TUN's coming and going and a write to any uevent file send their uevents, as Linux's do.",
+      "units": ["default", "musl/uevdevmusl"],
+      "domain": "guest",
+      "architectures": ["i686", "x86_64"],
+      "workload": {"arguments": [], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}, "qemu": {"kernel": "kernel", "initrd": "test-image", "disks": [], "cpu": "max", "processors": 1, "memory_bytes": 134217728, "firmware": "direct", "devices": ["virtio-net-pci"], "boot_options": []}},
+      "execution": {"program": "uevdevmusl", "stdin": null, "role": "ordinary", "privileges": "root to mount a tmpfs, attach a loop device, make a TUN and write the uevent files", "isolation": [], "children": "reaped", "cleanup": "the probe removes what it made"},
+      "assertions": [
+        {"assertion_id": "classes", "checks": "/sys/class/mem/null has dev 1:3, a uevent with its numbers and name and a subsystem link to mem, and /sys/dev/char/1:3 and /sys/devices/virtual/mem/null are the same directory; /sys/class/tty/console has active; loop-control is the misc device 10:237; and each device of the classes tty, mem, misc and sound links its class and has its node's numbers", "source": "program"},
+        {"assertion_id": "subsystems", "checks": "each interface of /sys/class/net links net, and rtc0 links rtc and has the dev and uevent of /dev/rtc0", "source": "program"},
+        {"assertion_id": "loop-add", "checks": "a file attached to a free loop device sends add@/block/loopN with SUBSYSTEM=block, its numbers, DEVNAME and DEVTYPE=disk, and puts loopN in /sys/class/block with its node's numbers and /sys/block/loopN's subsystem link to block", "source": "program"},
+        {"assertion_id": "loop-change", "checks": "change written to the loop device's uevent sends change@/block/loopN with its variables", "source": "program"},
+        {"assertion_id": "loop-remove", "checks": "the last close of the node reports IN_CLOSE_WRITE to a watch of it, the detach sends remove@/block/loopN with its variables and takes loopN out of /sys/class/block, the node keeps the group 6 and mode 0640 root gave it, and the tmpfs unmounts", "source": "program"},
+        {"assertion_id": "net", "checks": "a TUN named tunuev sends add@/class/net/tunuev with SUBSYSTEM=net and INTERFACE=tunuev, links net, and sends remove@/class/net/tunuev at its close", "source": "program"},
+        {"assertion_id": "trigger", "checks": "change written to the uevent of each directory of /sys/class/CLASS and /sys/bus/BUS/devices succeeds, or fails with ENOENT or ENODEV, as udevadm trigger allows, and sends change of a path that ends in the directory's name with SUBSYSTEM CLASS or BUS", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 120000000, "ceiling_us": 600000000}, "stages": {"boot": {"floor_us": 1000000, "initial_us": 60000000, "ceiling_us": 300000000}}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 268435456, "disk_bytes": 0, "locks": [], "ports": 0, "loop_devices": 1},
+      "prepare": [
+        {"name": "uevdevmusl", "node": "tests/musl/uevdevmusl", "per_architecture": true},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "etude-guest", "node": "tools/etude/guest/etude-guest", "per_architecture": true},
+        {"name": "test-image", "node": "images/test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "native", "fixtures": [{"fixture": "workspace"}]}
+    },
+    {
       "case_id": "guest.default.mountpropmusl",
       "behavior": "Mounts pass between shared, slave, private and unbindable mounts and between namespaces, move, and unmount with their copies, as on Linux.",
       "units": ["default", "musl/mountpropmusl"],

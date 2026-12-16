@@ -1297,6 +1297,14 @@ int loop_control_write(const char *buf, uint32_t count)
     return unexpected();
 }
 
+/** kueventd's pass, which a registration asks for and no row needs. */
+void sysfs_dev_kick(void)
+{}
+
+/** kueventd's pass in the caller, after a loop device's attach or detach. */
+void sysfs_dev_sync(void)
+{}
+
 /** The injected failure of frame allocations, which no row arms. */
 int paging_framefail_arm(uint32_t count)
 {
