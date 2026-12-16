@@ -53,7 +53,7 @@ sh tests/system/installed-desktop/run.sh start
 
 ### The Lenovo (#6209)
 
-* The trial boot of the head's installed system, after the checks of its boot. The owner's data and the installed system stay as they are.
+* A trial root of the head, booted once, after the checks of its boot. The owner's data and the installed system stay as they are, and nothing is switched: a trial root starts from a word of its boot line, which no generation of a switch can arm, so its system is built with the half's programs. On the testing host, in a clean checkout of the head, `sh tests/system/lenovo-visit/build.sh COMMIT user-test` makes the kernel, the root and the store that holds its programs in `build/nix/lenovo-visit/COMMIT+user-test`, in some minutes when the store has the programs. The loop checks the space, stages the payload and arms the row `user-test` with `arm.sh` as steps 4 to 6 of [lenovo-visit.md](lenovo-visit.md) say, with that row for `row`, and returns as its steps 7 and 8 say once the rounds are over and the owner has had the look of the next section; the return comes before the release's install, #6228. `rehearse.sh PAYLOAD RUN user-test` rehearses all of it on a disk in QEMU.
 * Announced on #6209 ten minutes before it starts, since it takes the screen and plays sound. The volume stays at `mixer vol 1`, and sound is judged by the stream's counters, not by ear.
 * Keys by `tests/native/deskprobe.py keys`, the pointer by wlr-virtual-pointer as `tests/graphics/zoom.py` drives it, the screen by wlr-screencopy, where the desktop lets them; otherwise by the way #6194 used, which the round names. Blender's view and the player's eyes in Minecraft turn with the pointer's relative motion, and not when it is put at a place.
 * The remote desktop's client is Microsoft's Windows App on the Mac, as #6203 drove it. Where that needs a hand, `rdp-measure look`, `type` and `video`, built on the Mac by `make -C rdp/measure`, take its place, and the look of the Windows App goes to the owner's list.
@@ -67,15 +67,15 @@ sh tests/fixtures/user-test/prepare.sh qemu sh tests/system/installed-desktop/ru
 sh tests/fixtures/user-test/prepare.sh lenovo ssh -i KEY root@LENOVO
 ```
 
-Its header says what the machine must have. A run that stops is repeated whole. What it prints at its end, the commit, the kernel, the running system, `df -h` and `free -m`, heads the round, and the tester adds the kernel's digest. Then the machine has:
+Its header says what the machine must have. On the Lenovo it switches nothing, since the trial root has the half's programs, and it arms that root once more, so that the restart before the hour starts it again; the boot after that is the installed system's. A run that stops is repeated whole. What it prints at its end, the commit, the kernel, the running system, `df -h` and `free -m`, heads the round, and the tester adds the kernel's digest. Then the machine has:
 
-* The half's programs, none of them started, the account `second` and Docker, in the system's configuration. QEMU: VS Code, LibreOffice, Java 8 and 25, Telegram, Slack and pip. The Lenovo: IDEA, Rider, CLion and what they build with, VLC, Blender, Prism, Unity Hub, ChatGPT, Claude and Steam. In `desktop`'s own profile: `sshfs`, and in QEMU `git`, `gcc` and `gnumake`.
+* The half's programs, none of them started, the account `second` and Docker, in the system's configuration, which on the Lenovo the trial root was built with. QEMU: VS Code, LibreOffice, Java 8 and 25, Telegram, Slack and pip. The Lenovo: IDEA, Rider, CLion and what they build with, VLC, Blender, Prism, Unity Hub, ChatGPT, Claude and Steam. In `desktop`'s own profile: `sshfs`, and in QEMU `git`, `gcc` and `gnumake`.
 * The test's files, which [make.sh](../../tests/fixtures/user-test/Readme.md) makes, in `~/user-test` of `desktop`, `container/` in `test`'s home, and `clip.mp4` in `second`'s.
 * A password of this round for each of the three accounts, and another of `second`'s for the remote desktop, `second-rdp`, with which it is enrolled. They are in `build/flow/user-test/passwords` on the tester's side, and go nowhere else, least of all into a comment. Their hashes are in `/root/user-test` on the machine, for U4.
 * A key with which `desktop` reaches `second` over SSH. The first connection still asks whether to trust `localhost`.
 * What the scenarios would download: the two catalogues of U2 for `desktop`, and the second one for `second`, since each account keeps its own; the systems of U3 and U4, built and not switched to; BusyBox's image for Docker; and in QEMU Prism's AppImage in `~/user-test`.
 
-By hand, on the Lenovo: the game's files, by an instance of Prism's that is started once in demo mode and deleted, and the restart, after which the hour begins at the login window. QEMU's machine restarts by itself.
+By hand, on the Lenovo: the game's files, by an instance of Prism's that is started once in demo mode and deleted, and the restart, `systemctl reboot` with everybody logged out, after which the hour begins at the login window of the same trial root. Each later start of that root during the rounds is armed again with `rach2-bootctl trial candidate` before it. QEMU's machine restarts by itself.
 
 ### Order
 

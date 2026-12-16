@@ -10,7 +10,7 @@ makes OUT in about five seconds.
 
     sh tests/fixtures/user-test/prepare.sh qemu|lenovo COMMAND...
 
-does that itself, and readies a machine with the NixOS system for its half of the test: the programs, the accounts and their passwords, the files in the homes, and what the scenarios would download. COMMAND reaches root's shell there, as `ssh root@HOST` does. The script's header has the rest. It can be tried on the Linux reference, which takes about four minutes once the store holds the programs:
+does that itself, and readies a machine with the NixOS system for its half of the test: the programs, the accounts and their passwords, the files in the homes, and what the scenarios would download. COMMAND reaches root's shell there, as `ssh root@HOST` does. The script's header has the rest. The Lenovo's half runs on a trial root, which boots once and cannot switch, so its programs are built into the root by the row `user-test` of `tests/system/lenovo-visit/build.sh`, whose `user-test.nix` imports `machine/lenovo.nix` and names the half in `/etc/user-test`; the script then adds no program, and arms the root again for its restart. It can be tried on the Linux reference, which takes about four minutes once the store holds the programs:
 
     cd tests/fixtures/user-test
     sh ../../../nix/reference/run.sh start machine/reference.nix machine/qemu.nix
