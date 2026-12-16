@@ -54,7 +54,7 @@ trusted file 0755:0:0 /sbin/init build/utils/sbin/devbpf-guest
 sentinel /sbin/init 0755:0:0
 init devbpf-guest
 
-# So do the limits and fuse fixtures.
+# So do the limits, fuse and virtiofs fixtures.
 manifest cgroup2-limits-test
 trusted file 0755:0:0 /sbin/init build/utils/sbin/cgroup2-limits-guest
 sentinel /sbin/init 0755:0:0
@@ -69,6 +69,16 @@ manifest fuse-cache-test
 trusted file 0755:0:0 /sbin/init build/utils/sbin/fuse-cache-guest
 sentinel /sbin/init 0755:0:0
 init fuse-cache-guest
+
+manifest virtiofs-test
+trusted file 0755:0:0 /sbin/init build/utils/sbin/virtiofs-guest
+sentinel /sbin/init 0755:0:0
+init virtiofs-guest
+
+manifest virtiofs-store-test
+trusted file 0755:0:0 /sbin/init build/utils/sbin/virtiofs-store-guest
+sentinel /sbin/init 0755:0:0
+init virtiofs-store-guest
 
 # The containers fixture starts runc as root, and runc the containers' program.
 manifest containers-test

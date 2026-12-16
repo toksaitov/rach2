@@ -1929,7 +1929,19 @@ $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
 # host refuses it, and nothing left of any at the end. It is the case of
 # tests/cases/machine.containers.json, with check.c of
 # tests/system/containers/runtime as the /sbin/init of its RAM root.
-SOLE_INITS = cgroup2 cgroup2-limits containers devbpf fuse fuse-cache
+#
+# `tests/run virtiofs`: the host's files and its store of Nix packages shared
+# with guests through virtiofs and the pinned virtiofsd: on each architecture,
+# a read-only share of a directory read, mapped, listed and run from, refused
+# every change, and left after its daemon dies under a waiting lookup; and on
+# x86-64, two guests running a program of Nix from one store, each through a
+# daemon of its own that holds a root of the host's collector, while the
+# collector deletes other paths, one going on when the other's daemon dies and
+# that one starting again, the paths freed after the last guest, and the share
+# measured against a copy of the store on a guest's disk. They are the cases
+# of tests/cases/host.virtiofs.json, each a case of
+# tests/system/virtiofs/run.sh, whose guests boot the RAM roots made below.
+SOLE_INITS = cgroup2 cgroup2-limits containers devbpf fuse fuse-cache virtiofs virtiofs-store
 SOLE_GUESTS = $(addprefix $(ARCH_BUILD)/utils/sbin/,$(SOLE_INITS:%=%-guest) containers-probe)
 $(ARCH_BUILD)/utils/sbin/cgroup2-guest: tests/cases/machine/cgroup2_guest.c
 $(ARCH_BUILD)/utils/sbin/cgroup2-limits-guest: tests/system/limits/check.c
@@ -1939,6 +1951,8 @@ $(ARCH_BUILD)/utils/sbin/devbpf-guest: tests/cases/machine/devbpf_guest.c
 $(ARCH_BUILD)/utils/sbin/fuse-guest: $(addprefix tests/system/fuse/core/,check.c user.c check.h wire.h)
 $(ARCH_BUILD)/utils/sbin/fuse-cache-guest: \
     $(addprefix tests/system/fuse/cache/,check.c attrs.c cache.h) tests/system/fuse/core/wire.h
+$(ARCH_BUILD)/utils/sbin/virtiofs-guest: tests/system/virtiofs/check.c
+$(ARCH_BUILD)/utils/sbin/virtiofs-store-guest: tests/system/virtiofs/store.c
 $(SOLE_GUESTS): $(LIBC_STAMP)
 	@mkdir -p $(@D)
 	$(CROSS_PREFIX)gcc $(ARCH_CFLAGS) $(ARCH_LDFLAGS) -O2 -Wall -Wextra -Werror \

@@ -1,0 +1,84 @@
+{
+  "schema_version": 1,
+  "family_id": "host.virtiofs",
+  "summary": "the host's files and its store of Nix packages shared with test guests through virtiofs",
+  "cases": [
+    {
+      "case_id": "host.virtiofs.share-i686",
+      "behavior": "a guest mounts a read-only share of a host directory through the virtio file system device and virtiofsd, reads, maps, lists and runs its files, is refused every change, and ends the mount when the daemon dies under a waiting lookup",
+      "units": ["virtiofs", "tests/system/virtiofs/check.c", "tests/system/virtiofs/run.sh", "tools/etude/virtiofs/share.sh"],
+      "domain": "host",
+      "architectures": ["i686"],
+      "workload": {"arguments": ["virtiofs", "share_i686"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-i386", "python3", "nix-build"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script stops its QEMU and its virtiofsd and removes its share and scratch on every exit, and lets go of the roots and the store paths it made"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "every check of check.c passes: a tag no device has and an option are EINVAL; a writable mount is refused each change by the host and a second mount of the tag is EBUSY; the read-only mount gives a file's text, attributes, link and statfs, a file of 3 MiB read in order, at offsets, past its end and directly, mapped privately and shared but not writable and shared, 300 names listed, and a program run; after the daemon dies a waiting lookup ends at a forced unmount, and a new mount fails or waits until SIGKILL ends it, with no mount left", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1800000000}, "gap": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1800000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 2000, "memory_bytes": 402653184, "disk_bytes": 67108864, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "virtiofs-image", "node": "images/virtiofs-test.krffs", "per_architecture": true},
+        {"name": "virtiofs-guest", "node": "utils/sbin/virtiofs-guest", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.virtiofs.share-x86-64",
+      "behavior": "a guest mounts a read-only share of a host directory through the virtio file system device and virtiofsd, reads, maps, lists and runs its files, is refused every change, and ends the mount when the daemon dies under a waiting lookup",
+      "units": ["virtiofs", "tests/system/virtiofs/check.c", "tests/system/virtiofs/run.sh", "tools/etude/virtiofs/share.sh"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["virtiofs", "share_x86_64"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "nix-build"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script stops its QEMU and its virtiofsd and removes its share and scratch on every exit, and lets go of the roots and the store paths it made"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "every check of check.c passes: a tag no device has and an option are EINVAL; a writable mount is refused each change by the host and a second mount of the tag is EBUSY; the read-only mount gives a file's text, attributes, link and statfs, a file of 3 MiB read in order, at offsets, past its end and directly, mapped privately and shared but not writable and shared, 300 names listed, and a program run; after the daemon dies a waiting lookup ends at a forced unmount, and a new mount fails or waits until SIGKILL ends it, with no mount left", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1800000000}, "gap": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1800000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 2000, "memory_bytes": 402653184, "disk_bytes": 67108864, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "virtiofs-image", "node": "images/virtiofs-test.krffs", "per_architecture": true},
+        {"name": "virtiofs-guest", "node": "utils/sbin/virtiofs-guest", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.virtiofs.store",
+      "behavior": "two guests run a dynamic program of Nix from one read-only share of its closure, each through a virtiofsd of its own that holds a root of the host's collector, while the collector deletes other paths; one guest goes on when the other's daemon dies, that guest starts again on a new one, the closure's paths are free once the last guest has gone, and the share is measured against a copy of the closure on each guest's disk",
+      "units": ["virtiofs", "tests/system/virtiofs/store.c", "tests/system/virtiofs/store.sh", "tools/etude/virtiofs/share.sh", "nix/guest-store/mkstore.sh"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["virtiofs", "store"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "nix", "nix-build", "nix-store", "unshare", "mke2fs"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script stops its QEMU and its virtiofsd and removes its share and scratch on every exit, and lets go of the roots and the store paths it made"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "every check of store.sh and of store.c in each guest passes: the store has the closure's paths and no other name; the program runs and greets, its loader lists libc from the store and maps it to run, and a writable shared map, a write, a new file or directory, a removal and chmod are refused with EROFS, the program staying the host's root's; each guest keeps its own machine identity, home and temporary file; the host deletes a free path and keeps the closure while two guests run; the other guest runs the program again after one's daemon dies, and that guest unmounts by force and starts again on a new share; the closure is deletable after the last guest and unchanged by Nix's check; and a guest runs the same from the copy on its disk", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1200000000, "ceiling_us": 3600000000}, "gap": {"floor_us": 1000000, "initial_us": 1200000000, "ceiling_us": 3600000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 805306368, "disk_bytes": 268435456, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "virtiofs-store-image", "node": "images/virtiofs-store-test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    }
+  ]
+}

@@ -75,6 +75,9 @@ typedef unsigned char uint8_t;
 #define EAGAIN       11
 #define EFAULT       14
 
+#define IPPROTO_TCP 6
+#define TCP_NODELAY 1
+
 #define PROT_NONE     0x0
 #define PROT_READ     0x1
 #define PROT_WRITE    0x2
@@ -1477,6 +1480,22 @@ static void tcp_recvmsg(int cs, int as)
     tcp_recv_span_eof(cs);
 }
 
+/** Have each write to the stream `s` go out at once as a segment of its own,
+ * which the rows on receive buffers count on: without TCP_NODELAY Nagle's
+ * algorithm joins small writes while one is unacknowledged. 1 on success. */
+static int tcp_nodelay(int s)
+{
+    unsigned long args[5];
+    int on = 1;
+
+    args[0] = (unsigned long)s;
+    args[1] = IPPROTO_TCP;
+    args[2] = TCP_NODELAY;
+    args[3] = (unsigned long)&on;
+    args[4] = sizeof(on);
+    return socketcall(SC_SETSOCKOPT, args) == 0;
+}
+
 /** A stream's bytes peeked at with MSG_PEEK stay in its ring: one byte
  * peeked, as Chromium checks a connection it keeps idle, and the read after
  * it gets the whole message from its first byte. recvmsg then reads the
@@ -1516,6 +1535,8 @@ static void tcp_peek(void)
     args[2] = 0;
     as = socketcall(SC_ACCEPT, args);
     if (as < 0)
+        fail("tcp accept for the peek");
+    if (!tcp_nodelay(as))
         fail("tcp accept for the peek");
     if (sys_write(as, msg, strlen(msg)) != (int)strlen(msg))
         fail("tcp write for the peek");

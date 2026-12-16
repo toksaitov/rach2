@@ -13,11 +13,11 @@
  * gets the same. A child traced by a helper that is uid 1000 too, and one
  * such a helper makes with CLONE_FS, sharing its directories and umask,
  * exec the copy with the argument `plain`, which must find every id 1000,
- * AT_SECURE 0 and itself dumpable. A child that is uid 1000 execs the
- * execute-only copy, mode 0111 (`/musl/suidmusl.xonly`), with the argument
- * `xonly`, which must find itself not dumpable, since its caller may not
- * read it; a helper that is uid 1000, tracing such a child, must get EIO
- * from PTRACE_PEEKTEXT at the exec's stop. The parent relays each status.
+ * AT_SECURE still 1, as on Linux, and itself dumpable. A child that is uid
+ * 1000 execs the execute-only copy, mode 0111 (`/musl/suidmusl.xonly`), with
+ * the argument `xonly`, which must find itself not dumpable, since its caller
+ * may not read it; a helper that is uid 1000, tracing such a child, must get
+ * EIO from PTRACE_PEEKTEXT at the exec's stop. The parent relays each status.
  *
  * Prints "SUIDMUSL OK" on success, "SUIDMUSL FAIL ..." otherwise. etude's
  * report (probe_report.h), for the case ETUDE_CASE names, comes from the
@@ -87,8 +87,8 @@ static int run_child(void)
 
 /**
  * Check, in a copy whose set-id bit the kernel ignored, that every uid is
- * 1000, AT_SECURE is 0 and the process is dumpable. Returns 0 when all hold,
- * and 1 after printing the failure.
+ * 1000, AT_SECURE is 1, as Linux leaves it, and the process is dumpable.
+ * Returns 0 when all hold, and 1 after printing the failure.
  */
 static int run_plain(void)
 {
@@ -98,8 +98,8 @@ static int run_plain(void)
         printf("SUIDMUSL FAIL (the set-id bit applied: e=%ld s=%ld)\n", (long)e, (long)s);
         return 1;
     }
-    if (getauxval(AT_SECURE) != 0 || prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != 1) {
-        printf("SUIDMUSL FAIL (AT_SECURE, or not dumpable, with the bit ignored)\n");
+    if (getauxval(AT_SECURE) != 1 || prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != 1) {
+        printf("SUIDMUSL FAIL (AT_SECURE not 1, or not dumpable, with the bit ignored)\n");
         return 1;
     }
     return 0;

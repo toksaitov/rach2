@@ -410,15 +410,22 @@ static int config_source(struct fs_context *fc, const char *value)
  * Give the context the option `key`, in the order Linux's
  * `vfs_parse_fs_param` tries one: a flag of every file system, one of the
  * type's own, judged at once where the type can (`option` of struct
- * vfs_type), or the source. An option of `cmd` that is neither a flag nor a
- * string is one no type here has.
+ * vfs_type), or the source. A file system that is already made gives its
+ * type itself, since mount(2) knows /dev's by another name than its own. An
+ * option of `cmd` that is neither a flag nor a string is one no type here
+ * has.
  */
 static int config_param(struct fs_context *fc, uint32_t cmd, const char *key, const char *value)
 {
     int (*option)(const char *key, const char *value) = NULL;
     int text = cmd == FSCONFIG_SET_FLAG || cmd == FSCONFIG_SET_STRING;
-    int rc = vfs_type_options(fc->type, &option);
+    int rc = 0;
 
+    if (fc->base) {
+        option = fc->base->type->option;
+    } else {
+        rc = vfs_type_options(fc->type, &option);
+    }
     if (rc != 0) {
         return rc;
     }
