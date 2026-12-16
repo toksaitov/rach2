@@ -26,4 +26,15 @@ Lower directories use Linux's `redirect_dir=off` behavior for renames. A rename 
 
 ## Tests
 
-The standalone check in `tests/system/containers/overlay/check.c` boots as process 1 from `overlay-test.krffs`. It exercises merged lookup, iteration and opacity, copy-up, attributes, a shared mapping, hard links, whiteouts and an unmount followed by a new mount. With a disposable ext2 disk attached it mounts that disk as the backing store. Otherwise it uses tmpfs.
+The standalone check in `tests/system/containers/overlay/check.c` boots as process 1 from `overlay-test.krffs`. It exercises merged lookup, iteration and opacity, copy-up, attributes, a shared mapping, hard links and whiteouts. It fills the upper file system during a copy and verifies that the lower file remains visible and the copy can be retried. It checks the names again after unmounting both the overlay and its ext2 backing store. With a disposable ext2 disk attached it mounts that disk as the backing store. Otherwise it uses tmpfs.
+
+Build the check with `make ARCH=x86_64 rach2 build/x86_64/images/overlay-test.krffs`. For i686 use `ARCH=i686` and the paths under `build/` without the `x86_64/` component.
+
+```sh
+qemu-system-x86_64 -cpu max -m 256 -smp 2 -display none -serial stdio \
+    -monitor none -no-reboot -nic none -kernel build/x86_64/rach2/kernel \
+    -initrd build/x86_64/images/overlay-test.krffs \
+    -append 'console=ttyS0 panic=1 rach2.diskdiag'
+```
+
+For the ext2 check add `-drive file=PATH,format=raw,if=ide`, where PATH is a disposable 16 MiB ext2 image made with 4096-byte blocks. Each successful guest prints `OVERLAY OK` and powers off.

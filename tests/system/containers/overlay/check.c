@@ -1,0 +1,236 @@
+/* Exercise an overlay mount as process 1, using disposable backing layers. */
+
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/reboot.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/xattr.h>
+#include <unistd.h>
+
+/** Report a failed operation and power off the guest. */
+static void require(int ok, const char *what)
+{
+    if (!ok) {
+        fprintf(stderr, "overlay: %s: %s\n", what, strerror(errno));
+        reboot(RB_POWER_OFF);
+        _exit(1);
+    }
+}
+
+/** Put text in a new fixture file. */
+static void make_file(const char *name, const char *text)
+{
+    int fd = open(name, O_CREAT | O_EXCL | O_WRONLY, 0640);
+
+    require(fd >= 0, name);
+    require(write(fd, text, strlen(text)) == (ssize_t)strlen(text), "write fixture");
+    require(close(fd) == 0, "close fixture");
+}
+
+/** Read and compare the entire contents of one fixture file. */
+static void read_file(const char *name, const char *text)
+{
+    char buf[32];
+    int fd = open(name, O_RDONLY);
+    ssize_t n;
+
+    require(fd >= 0, name);
+    n = read(fd, buf, sizeof(buf));
+    require(n == (ssize_t)strlen(text) && memcmp(buf, text, (size_t)n) == 0, "read fixture");
+    require(close(fd) == 0, "close reader");
+}
+
+/** Check that an overlay name is absent. */
+static void absent(const char *name)
+{
+    struct stat st;
+
+    require(lstat(name, &st) < 0 && errno == ENOENT, "name hidden");
+}
+
+static int disk;
+
+/** Mount the writable view with its upper and work on the same file system. */
+static void mount_view(void)
+{
+    const char *paths = "lowerdir=/back/near:/back/far,upperdir=/back/upper,workdir=/back/work";
+    const char *user =
+        "lowerdir=/back/near:/back/far,upperdir=/back/upper,workdir=/back/work,userxattr";
+
+    require(mount("overlay", "/merged", "overlay", 0, disk ? paths : user) == 0, "mount overlay");
+}
+
+/** Make two layers with a conflict and one opaque directory. */
+static void prepare(void)
+{
+    struct stat st;
+
+    disk = stat("/dev/disk0", &st) == 0;
+    require(mkdir("/back", 0755) == 0 && mkdir("/merged", 0755) == 0, "make mount points");
+    if (disk) {
+        require(mount("/dev/disk0", "/back", "ext2", 0, NULL) == 0, "mount ext2 backing");
+    } else {
+        require(mount("tmpfs", "/back", "tmpfs", 0, "size=2m") == 0, "mount tmpfs backing");
+    }
+    require(mkdir("/back/near", 0755) == 0 && mkdir("/back/far", 0755) == 0 &&
+                mkdir("/back/upper", 0755) == 0 && mkdir("/back/work", 0700) == 0,
+            "make layers");
+    require(mkdir("/back/near/sub", 0755) == 0 && mkdir("/back/far/sub", 0755) == 0,
+            "make merged directory");
+    require(mkdir("/back/near/opaque", 0755) == 0 && mkdir("/back/far/opaque", 0755) == 0,
+            "make opaque directory");
+    require(setxattr("/back/near/opaque", disk ? "trusted.overlay.opaque" : "user.overlay.opaque",
+                     "y", 1, 0) == 0,
+            "mark opaque");
+    make_file("/back/far/opaque/hidden", "hidden");
+    make_file("/back/far/sub/value", "far");
+    make_file("/back/far/sub/other", "other");
+    make_file("/back/near/sub/value", "near");
+    make_file("/back/near/move", "move");
+    require(setxattr("/back/near/sub/value", "user.check", "yes", 3, 0) == 0,
+            "set lower attribute");
+}
+
+/** Read the merged view and count each directory name once. */
+static void layers(void)
+{
+    struct statfs fs;
+    struct dirent *ent;
+    DIR *d;
+    int value = 0, other = 0, dots = 0;
+
+    require(statfs("/merged", &fs) == 0 && fs.f_type == 0x794c7630, "overlay magic");
+    read_file("/merged/sub/value", "near");
+    read_file("/merged/sub/other", "other");
+    absent("/merged/opaque/hidden");
+    d = opendir("/merged/sub");
+    require(d != NULL, "open merged directory");
+    while ((ent = readdir(d)) != NULL) {
+        value += strcmp(ent->d_name, "value") == 0;
+        other += strcmp(ent->d_name, "other") == 0;
+        dots += strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0;
+    }
+    require(closedir(d) == 0 && value == 1 && other == 1 && dots == 2, "list merged directory");
+    puts("overlay: merged lookup and listing");
+}
+
+/** Copy up a lower file and verify shared stores and hard-link identity. */
+static void copy_up(void)
+{
+    struct stat st, alias;
+    char attr[4], previous[4];
+    char *p;
+    int old = open("/merged/sub/value", O_RDONLY);
+    int fd = open("/merged/sub/value", O_RDWR);
+
+    require(old >= 0 && fd >= 0, "write open copies up");
+    require(fstat(fd, &st) == 0 && (st.st_mode & 0777) == 0640, "copy mode");
+    require(fgetxattr(fd, "user.check", attr, sizeof(attr)) == 3 && !memcmp(attr, "yes", 3),
+            "copy attribute");
+    p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    require(p != MAP_FAILED && !memcmp(p, "near", 4), "map copied file");
+    p[0] = 'b';
+    read_file("/merged/sub/value", "bear");
+    require(read(old, previous, sizeof(previous)) == 4 && !memcmp(previous, "near", 4) &&
+                close(old) == 0,
+            "old reader keeps lower file");
+    require(msync(p, 4096, MS_SYNC) == 0 && munmap(p, 4096) == 0, "sync shared mapping");
+    require(close(fd) == 0, "close copy");
+    read_file("/back/upper/sub/value", "bear");
+    read_file("/back/near/sub/value", "near");
+    require(link("/merged/sub/value", "/merged/alias") == 0, "link copied file");
+    require(stat("/merged/alias", &alias) == 0 && alias.st_ino == st.st_ino && alias.st_nlink == 2,
+            "hard-link identity");
+    puts("overlay: copy-up, metadata and shared mapping");
+}
+
+/** Exhaust the backing store during copy-up, then retry after remount. */
+static void interrupted_copy(void)
+{
+    static char bytes[16384];
+    struct statfs space;
+    struct stat st;
+    int fd, fill, retry;
+    size_t i;
+
+    memset(bytes, 'c', sizeof(bytes));
+    require(umount("/merged") == 0, "unmount to add copy fixture");
+    fd = open("/back/near/large", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    require(fd >= 0, "create large lower file");
+    for (i = 0; i < 32; i++) {
+        require(write(fd, bytes, sizeof(bytes)) == (ssize_t)sizeof(bytes), "write large fixture");
+    }
+    require(close(fd) == 0, "close large fixture");
+    require(statfs("/back", &space) == 0 && space.f_bfree > 32, "count backing blocks");
+    fill = open("/back/fill", O_RDWR | O_CREAT | O_EXCL, 0600);
+    require(fill >= 0 && fallocate(fill, 0, 0, (off_t)(space.f_bfree - 32) * space.f_bsize) == 0,
+            "reserve blocks beside the overlay");
+    mount_view();
+    require(open("/merged/large", O_RDWR) < 0 && errno == ENOSPC, "copy-up out of space");
+    absent("/back/upper/large");
+    require(stat("/merged/large", &st) == 0 && st.st_size == 32 * (off_t)sizeof(bytes),
+            "complete lower file after failed copy");
+    require(umount("/merged") == 0 && close(fill) == 0 && unlink("/back/fill") == 0,
+            "free the reserve and unmount");
+    mount_view();
+    retry = open("/merged/large", O_RDWR);
+    require(retry >= 0 && fstat(retry, &st) == 0 && st.st_size == 32 * (off_t)sizeof(bytes) &&
+                close(retry) == 0,
+            "copy file again after remount");
+    puts("overlay: failed copy leaves the lower file visible");
+}
+
+/** Rename and remove lower files, then remount and check the persisted view. */
+static void names(void)
+{
+    if (disk) {
+        require(rename("/merged/move", "/merged/moved") < 0 && errno == EXDEV,
+                "ext2 refuses rename requiring a whiteout");
+        read_file("/merged/move", "move");
+        absent("/merged/moved");
+        make_file("/merged/upper-only", "move");
+        require(rename("/merged/upper-only", "/merged/moved") == 0, "rename upper file");
+        require(unlink("/merged/move") == 0, "hide lower file on ext2");
+    } else {
+        require(rename("/merged/move", "/merged/moved") == 0, "rename lower file");
+    }
+    read_file("/merged/moved", "move");
+    absent("/merged/move");
+    require(unlink("/merged/sub/other") == 0, "whiteout lower file");
+    absent("/merged/sub/other");
+    require(umount("/merged") == 0, "unmount overlay");
+    if (disk) {
+        require(umount("/back") == 0 && mount("/dev/disk0", "/back", "ext2", 0, NULL) == 0,
+                "remount ext2 backing");
+    }
+    mount_view();
+    absent("/merged/move");
+    absent("/merged/sub/other");
+    read_file("/merged/moved", "move");
+    read_file("/merged/alias", "bear");
+    require(umount("/merged") == 0 && umount("/back") == 0, "unmount layers");
+    puts("overlay: whiteouts across a remount");
+}
+
+/** Run the layer, copy-up, and namespace checks, then stop the machine. */
+int main(void)
+{
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    prepare();
+    mount_view();
+    layers();
+    copy_up();
+    interrupted_copy();
+    names();
+    puts("OVERLAY OK");
+    reboot(RB_POWER_OFF);
+    return 1;
+}
