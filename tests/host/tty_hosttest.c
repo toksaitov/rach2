@@ -336,6 +336,39 @@ int vfs_consume_still(void)
     return 1;
 }
 
+/** A failure: no row opens a slave by TIOCGPTPEER, which names its node. */
+int vfs_pts_peer(struct vfs_mount *mnt, int number, struct vfs_ref *out, char **path)
+{
+    (void)mnt;
+    (void)number;
+    (void)out;
+    (void)path;
+    CHECK(0, "no slave is opened by TIOCGPTPEER");
+    return -ENOENT;
+}
+
+/** A failure: no row names a slave's node, so none holds one. */
+void vfs_ref_hold(const struct vfs_ref *r)
+{
+    (void)r;
+    CHECK(0, "no slave's node is held");
+}
+
+/** A failure: no row names a slave's node, so none releases one. */
+void vfs_ref_release(struct vfs_ref *r)
+{
+    (void)r;
+    CHECK(0, "no slave's node is released");
+}
+
+/** A failure: no row names a slave's node, so no description holds its
+ * mount. */
+void vfs_desc_open(struct vfs_mount *mnt)
+{
+    (void)mnt;
+    CHECK(0, "no description holds a devpts mount");
+}
+
 /** 1: every host address is user memory. A copy fails only as
  * `copy_failure` chooses. */
 int user_range_ok(uintptr_t addr, size_t len)

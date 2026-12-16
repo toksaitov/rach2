@@ -1223,6 +1223,13 @@ uint32_t devfs_fd_mode(struct fd_entry *e)
     return 0;
 }
 
+/** The number of a device descriptor, which no row has: 0. */
+uint32_t devfs_rdev(struct fd_entry *e)
+{
+    (void)e;
+    return 0;
+}
+
 /** No row's descriptor is a raw device: 0. */
 int devfs_fd_is_raw(struct fd_entry *e)
 {
