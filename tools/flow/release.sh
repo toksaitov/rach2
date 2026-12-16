@@ -313,15 +313,19 @@
 #   and state; names the image with `bootctl image` and arms one trial of the
 #   candidate. Only an image that a release made and did not come to commit is
 #   replaced. On that boot the system's own checks must pass, which clears
-#   the failure mark that the menu's entry set (nix/activation), each command
-#   of `lenovo system-programs` must be there and each unit of `lenovo
-#   system-units` active, and then the native cases of `lenovo system-cases`
-#   must pass, staged in `lenovo system-target`.
-#   The running system then commits itself, `bootctl booted` and `bootctl
-#   commit`, and gets an /etc/rach2/release of its own, with a line `system`
-#   that names its store path. An ordinary reboot must bring it up again, its
-#   checks passed, its commands and units there and that file as written, and
-#   only then is the step done.
+#   the failure mark that the menu's entry set (nix/activation);
+#   tools/flow/nixcheck.sh must find the boot running the generation itself,
+#   with the data partition's /nix and /home, and not only its record; each
+#   command of `lenovo system-programs` must be there and each unit of `lenovo
+#   system-units` active; and then the native cases of `lenovo system-cases`,
+#   staged in `lenovo system-target`, must pass, and the workloads of `lenovo
+#   system-checks`, each a verb of nixcheck.sh, which use the system's own
+#   programs, Docker and FUSE among them. The running system then commits
+#   itself, `bootctl booted` and `bootctl commit`, and gets an
+#   /etc/rach2/release of its own, with a line `system` that names its store
+#   path. An ordinary reboot must bring it up again, its checks passed, running
+#   the generation by nixcheck.sh, its commands and units there and that file
+#   as written, and only then is the step done.
 #   Whatever fails in the step, before the commit or after it, the release
 #   brings the machine back to the GNU root, with the fallback as the saved
 #   default, no root image named, and the image's records, the pins and the
@@ -3495,6 +3499,12 @@ stage_sh()
     lenovo "sh -s $*" < "$repo/tools/flow/nixstage.sh"
 }
 
+# check_sh VERB [ARG]: run tools/flow/nixcheck.sh on the machine.
+check_sh()
+{
+    lenovo "sh -s $*" < "$repo/tools/flow/nixcheck.sh"
+}
+
 # gnu_root: leave the machine on the GNU root, with the fallback slot as its
 # saved default, no root image for the candidate and no trial armed, so that
 # every later boot starts that root. A machine on the new system first gets
@@ -3636,10 +3646,11 @@ health_words()
 # system_up: wait until the boot of the new system that is under way has passed
 # its own checks (nix/activation), which the machine shows by clearing the mark
 # that its menu's entry set before it loaded the kernel, and is the generation
-# `top`. Fail once the checks have failed, the machine runs anything else, or
-# ten minutes have passed. A system that fails its checks with nobody signed in
-# restarts the machine, so the reason is then read from its root image's
-# journal, kept in STATE/system.journal.
+# `top` by its record and by what runs, with the store and the homes of the
+# data partition (nixcheck.sh running). Fail once the checks have failed, the
+# machine runs anything else, or ten minutes have passed. A system that fails
+# its checks with nobody signed in restarts the machine, so the reason is then
+# read from its root image's journal, kept in STATE/system.journal.
 system_up()
 {
     su_end=$(($(date +%s) + 600))
@@ -3661,6 +3672,8 @@ system_up()
             if printf '%s\n' "$said" | grep -qx 'mark absent'; then
                 printf '%s\n' "$said" | grep -qxF "running $top" ||
                     fail system "$1: the machine runs another generation than $top: $(printf '%s' "$said" | tr '\n' ' ')"
+                said=$(check_sh running "$top" 2>&1) ||
+                    fail system "$1: $(printf '%s' "$said" | tail -n 1)"
                 system_has "$1"
                 return 0
             fi
@@ -3767,6 +3780,13 @@ install_system()
         # shellcheck disable=SC2086 # the cases are words
         lenovo_failed "$c" $words | tr '\n' ' ')"
     say "system: the native cases passed in the run $id"
+    workloads=$(setting lenovo system-checks)
+    for c in $workloads; do
+        check_sh "$c" > "$state/nixcheck.log" 2>&1 ||
+            fail system "the workload $c failed: $(tail -n 1 "$state/nixcheck.log")"
+        cat "$state/nixcheck.log" >> "$state/log"
+    done
+    [ -z "$workloads" ] || say "system: the workloads passed: $workloads"
 
     # From the commit on, somebody may work on the system, whatever becomes of
     # this release, so its image is no longer one that a release may replace.
