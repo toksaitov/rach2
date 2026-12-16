@@ -2,6 +2,7 @@
 
 #define _GNU_SOURCE
 #include <errno.h>
+#include <sched.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
@@ -19,6 +20,10 @@
 
 #define CG  "/sys/fs/cgroup"
 #define MIB (1024L * 1024L)
+
+/* Counts the freezer's children keep in memory shared with process 1: two
+ * loops' passes, the signals taken and the reads done. */
+static volatile long *shared;
 
 /** Print the first error and stop the machine. */
 static void fail(const char *what)
@@ -365,6 +370,255 @@ static void check_memory(void)
     check(rmdir(g) == 0, "remove the memory group");
 }
 
+/** The number after "usage_usec " in the group's cpu.stat. */
+static long long usage(const char *path)
+{
+    char file[256];
+
+    snprintf(file, sizeof(file), "%s/cpu.stat", path);
+    return number(file, "usage_usec ");
+}
+
+/** Spin without end, on processor `cpu` alone when it is not negative. */
+static void burn(long cpu)
+{
+    volatile unsigned long n = 0;
+
+    if (cpu >= 0) {
+        cpu_set_t set;
+
+        CPU_ZERO(&set);
+        CPU_SET((int)cpu, &set);
+        if (sched_setaffinity(0, sizeof(set), &set) != 0) {
+            _exit(96);
+        }
+    }
+    for (;;) {
+        n++;
+    }
+}
+
+/** Make a group with the control file `file` set to `value`. */
+static void group_with(const char *path, const char *file, const char *value)
+{
+    char name[256];
+
+    group(path);
+    if (file) {
+        snprintf(name, sizeof(name), "%s/%s", path, file);
+        check(put(name, value) == 0, name);
+    }
+}
+
+/** End the processes of the group at path and remove it. */
+static void retire(const char *path)
+{
+    char file[256];
+
+    snprintf(file, sizeof(file), "%s/cgroup.kill", path);
+    check(put(file, "1\n") == 0, file);
+    drain(path);
+    reap_orphans();
+    check(rmdir(path) == 0, path);
+}
+
+/** Run a spinner in each of two groups until the second has run `usec` by
+ * the kernel's count, and return the first's run time then. */
+static long long race(const char *a, long cpu_a, const char *b, long cpu_b, long long usec)
+{
+    pid_t pa = start_in(a, burn, cpu_a), pb = start_in(b, burn, cpu_b);
+    long long ua;
+
+    while (usage(b) < usec) {
+        usleep(20000);
+    }
+    ua = usage(a);
+    kill(pa, SIGKILL);
+    kill(pb, SIGKILL);
+    reap(pa);
+    reap(pb);
+    return ua;
+}
+
+/** The CPU controller takes its settings, shares a processor by
+ * cpu.weight and cpu.idle, and caps a group's time by cpu.max. */
+static void check_cpu(void)
+{
+    char buf[64];
+    long long a, b;
+
+    group(CG "/c1");
+    get(CG "/c1/cpu.weight", buf, sizeof(buf));
+    check(strcmp(buf, "100\n") == 0, "cpu.weight starts at 100");
+    get(CG "/c1/cpu.max", buf, sizeof(buf));
+    check(strcmp(buf, "max 100000\n") == 0, "cpu.max starts at max 100000");
+    get(CG "/c1/cpu.weight.nice", buf, sizeof(buf));
+    check(strcmp(buf, "0\n") == 0, "cpu.weight.nice starts at 0");
+    check(put(CG "/c1/cpu.weight", "0\n") == -EINVAL, "cpu.weight refuses 0");
+    check(put(CG "/c1/cpu.weight", "10001\n") == -EINVAL, "cpu.weight refuses 10001");
+    check(put(CG "/c1/cpu.max", "500 100000\n") == -EINVAL, "cpu.max refuses a short quota");
+    check(put(CG "/c1/cpu.max", "max 2000000\n") == -EINVAL, "cpu.max refuses a long period");
+    check(put(CG "/c1/cpu.weight.nice", "-5\n") == 0, "set cpu.weight.nice");
+    check(number(CG "/c1/cpu.weight", NULL) == 305, "nice -5 is weight 305");
+    check(put(CG "/c1/cpu.max", "50000\n") == 0, "set cpu.max without a period");
+    get(CG "/c1/cpu.max", buf, sizeof(buf));
+    check(strcmp(buf, "50000 100000\n") == 0, "cpu.max keeps its period");
+    check(rmdir(CG "/c1") == 0, "remove the first cpu group");
+
+    group_with(CG "/w1", "cpu.weight", "100\n");
+    group_with(CG "/w3", "cpu.weight", "300\n");
+    a = race(CG "/w1", 0, CG "/w3", 0, 1500000);
+    b = usage(CG "/w3");
+    check(a * 2 < b && a * 9 > b * 2, "weight 300 runs three times as long as weight 100");
+    retire(CG "/w1");
+    retire(CG "/w3");
+    dprintf(1, "limits: cpu.weight %lld:%lld\n", a, b);
+
+    group_with(CG "/idle", "cpu.idle", "1\n");
+    group(CG "/busy");
+    a = race(CG "/idle", 0, CG "/busy", 0, 1000000);
+    b = usage(CG "/busy");
+    check(a * 10 < b, "an idle group yields the processor");
+    retire(CG "/idle");
+    retire(CG "/busy");
+    dprintf(1, "limits: cpu.idle %lld:%lld\n", a, b);
+
+    group_with(CG "/cap", "cpu.max", "20000 100000\n");
+    group(CG "/free");
+    a = race(CG "/cap", -1, CG "/free", -1, 1000000);
+    b = usage(CG "/free");
+    check(a * 10 < b * 4 && a * 10 > b, "cpu.max holds a group to a fifth of a processor");
+    retire(CG "/cap");
+    retire(CG "/free");
+    dprintf(1, "limits: cpu.max %lld:%lld\n", a, b);
+}
+
+/** Take a signal: count it. */
+static void on_usr1(int signo)
+{
+    (void)signo;
+    shared[2]++;
+}
+
+/** Count passes of a loop in shared slot `slot`, taking SIGUSR1. */
+static void count_loop(long slot)
+{
+    signal(SIGUSR1, on_usr1);
+    for (;;) {
+        shared[slot]++;
+    }
+}
+
+/** Block in a read of the descriptor `fd`, then mark the read done. */
+static void reader(long fd)
+{
+    char c;
+
+    if (read((int)fd, &c, 1) != 1) {
+        _exit(97);
+    }
+    shared[3] = 1;
+    for (;;) {
+        pause();
+    }
+}
+
+/** Wait until the control file at path holds `text`. */
+static void wait_for(const char *path, const char *text)
+{
+    char buf[256];
+
+    for (;;) {
+        get(path, buf, sizeof(buf));
+        if (strstr(buf, text)) {
+            return;
+        }
+        usleep(10000);
+    }
+}
+
+/** Wait until shared slot `slot` passes `than`. */
+static void wait_past(int slot, long than)
+{
+    while (shared[slot] <= than) {
+        usleep(10000);
+    }
+}
+
+/** cgroup.freeze keeps a group's threads out of user mode, a running one
+ * and one asleep in a read, holds their signals and reads until the thaw,
+ * takes a process moved in, lets SIGKILL end one, and reports the frozen
+ * state in cgroup.events, with an inotify change. */
+static void check_freezer(void)
+{
+    const char *g = CG "/frz", *ev = CG "/frz/cgroup.events";
+    pid_t loop, rd, late;
+    int pipefd[2], notify, status;
+    char buf[256];
+    long c;
+
+    shared = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    check(shared != MAP_FAILED, "shared memory");
+    group(g);
+    wait_for(ev, "frozen 0");
+    check(pipe(pipefd) == 0, "pipe");
+    loop = start_in(g, count_loop, 0);
+    rd = start_in(g, reader, pipefd[0]);
+    wait_past(0, 0);
+    notify = inotify_init1(IN_NONBLOCK);
+    check(notify >= 0, "inotify");
+    check(inotify_add_watch(notify, ev, IN_MODIFY) >= 0, "watch cgroup.events");
+
+    check(put(CG "/frz/cgroup.freeze", "1\n") == 0, "freeze");
+    wait_for(ev, "frozen 1");
+    check(read(notify, buf, sizeof(buf)) > 0, "cgroup.events posts the freeze");
+    c = shared[0];
+    usleep(50000);
+    check(shared[0] == c, "a frozen process does not run");
+    check(kill(loop, SIGUSR1) == 0, "signal the frozen process");
+    check(write(pipefd[1], "x", 1) == 1, "feed the frozen reader");
+    usleep(50000);
+    check(shared[2] == 0, "a frozen process takes no signal");
+    check(shared[3] == 0, "a frozen read does not return");
+    check(waitpid(loop, &status, WNOHANG) == 0, "a frozen process is no event to wait for");
+    late = start_in(CG, count_loop, 1);
+    wait_past(1, 0);
+    move(g, late);
+    wait_for(ev, "frozen 1");
+    c = shared[1];
+    usleep(50000);
+    check(shared[1] == c, "a process moved in freezes");
+
+    check(put(CG "/frz/cgroup.freeze", "0\n") == 0, "thaw");
+    wait_for(ev, "frozen 0");
+    wait_past(2, 0);
+    wait_past(3, 0);
+    wait_past(0, shared[0]);
+    wait_past(1, shared[1]);
+
+    check(put(CG "/frz/cgroup.freeze", "1\n") == 0, "freeze again");
+    wait_for(ev, "frozen 1");
+    check(kill(loop, SIGKILL) == 0, "kill a frozen process");
+    status = reap(loop);
+    check(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL, "SIGKILL ends a frozen process");
+    wait_for(ev, "frozen 1");
+    group(CG "/frz/sub");
+    wait_for(CG "/frz/sub/cgroup.events", "frozen 1");
+    kill(rd, SIGKILL);
+    kill(late, SIGKILL);
+    reap(rd);
+    reap(late);
+    drain(g);
+    wait_for(ev, "frozen 1");
+    check(put(CG "/frz/cgroup.freeze", "0\n") == 0, "thaw the empty group");
+    wait_for(CG "/frz/sub/cgroup.events", "frozen 0");
+    check(rmdir(CG "/frz/sub") == 0, "remove the frozen subgroup");
+    check(rmdir(g) == 0, "remove the freezer group");
+    close(notify);
+    close(pipefd[0]);
+    close(pipefd[1]);
+}
+
 int main(void)
 {
     int fd = open("/dev/console", O_RDWR);
@@ -376,11 +630,15 @@ int main(void)
             close(fd);
         }
     }
-    check(put(CG "/cgroup.subtree_control", "+pids +memory\n") == 0, "enable the controllers");
+    check(put(CG "/cgroup.subtree_control", "+cpu +memory +pids\n") == 0, "enable the controllers");
     check_pids();
     dprintf(1, "limits: pids passed\n");
     check_memory();
     dprintf(1, "limits: memory passed\n");
+    check_cpu();
+    dprintf(1, "limits: cpu passed\n");
+    check_freezer();
+    dprintf(1, "limits: freezer passed\n");
     dprintf(1, "LIMITS OK\n");
     reboot(RB_POWER_OFF);
     fail("power off");
