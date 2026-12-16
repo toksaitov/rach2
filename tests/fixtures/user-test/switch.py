@@ -3,16 +3,18 @@
 
 Usage: python3 -I tests/fixtures/user-test/switch.py [-l LINUX | -k KERNEL] [-p] DIR DISK
 
-It starts DISK, an installed disk that disk.py made, on a fresh overlay in DIR
-with ../../system/installed-desktop/run.sh: on Rach2 through the disk's own
-GRUB, or with -k on the Rach2 kernel KERNEL in place of the disk's, or with -l
-on the NixOS Linux kernel and initrd in the directory LINUX that `nix-build
+It makes DIR, which must not exist, and starts DISK, an installed disk that
+disk.py made, on a fresh overlay in it with
+../../system/installed-desktop/run.sh: on Rach2 through the disk's own GRUB,
+or with -k on the Rach2 kernel KERNEL in place of the disk's, or with -l on
+the NixOS Linux kernel and initrd in the directory LINUX that `nix-build
 nix/reference/installed.nix` made, each with the words of the disk's menu
 entry on its line. Once every unit has started and the machine
 has rested for a while, it adds system/mines.nix to /etc/nixos/configuration.nix
 and runs `nixos-rebuild switch`, each line of whose output it stamps with the
 host's clock as it comes. Then it checks that the new generation has GNOME
-Mines, switches the machine off and removes the overlay.
+Mines, switches the machine off and removes the overlay. It stops no machine
+and removes no overlay but the one it started in DIR.
 
 DIR/switch.log is the stamped output and DIR/result.json the figures: the five
 intervals of the switch, which begin at the start, the build plan, the start
@@ -70,13 +72,13 @@ class Machine:
         if kernel:
             self.env["RACH2_DESKTOP_KERNEL"] = kernel
         self.line = bool(linux or kernel)
+        self.started = False
 
     def start(self):
-        """Boot the disk on a fresh overlay and wait for its units."""
-        overlay = os.path.join(self.state, "disk.qcow2")
-        if os.path.exists(overlay):
-            os.remove(overlay)
+        """Boot the disk on a fresh overlay in the new directory and wait for
+        its units."""
         args = ["sh", RUN, "start"] + (LINE.split() if self.line else [])
+        self.started = True
         if subprocess.run(args, env=self.env, check=False).returncode != 0:
             raise Failed("the machine did not start")
 
@@ -122,7 +124,10 @@ class Machine:
         return answer["return"]
 
     def stop(self):
-        """Switch the machine off, wait for QEMU and remove the overlay."""
+        """Switch off the machine that start began, wait for its QEMU and
+        remove its overlay; nothing when start was not called."""
+        if not self.started:
+            return
         try:
             with open(os.path.join(self.state, "pid"), encoding="ascii") as f:
                 pid = int(f.read())
@@ -138,7 +143,10 @@ class Machine:
             time.sleep(1)
         if pid and alive(pid):
             os.kill(pid, 15)
-            time.sleep(2)
+            for _ in range(30):
+                if not alive(pid):
+                    break
+                time.sleep(1)
         overlay = os.path.join(self.state, "disk.qcow2")
         if os.path.exists(overlay):
             os.remove(overlay)
@@ -336,7 +344,12 @@ def main(args):
         print("usage: switch.py [-l LINUX | -k KERNEL] [-p] DIR DISK", file=sys.stderr)
         return 2
     state, image = (os.path.abspath(a) for a in args)
-    os.makedirs(state, exist_ok=True)
+    try:
+        os.makedirs(state)
+    except OSError as e:
+        print("switch: %s: %s; give a directory that does not exist" % (state, e.strerror),
+              file=sys.stderr)
+        return 2
     machine = Machine(state, image, linux, kernel)
     result = {"kernel": "linux" if linux else kernel or "rach2"}
     try:
