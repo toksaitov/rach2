@@ -1,37 +1,42 @@
 #!/bin/sh
 #
-# share.sh: give one QEMU guest a read-only virtiofs share through virtiofsd,
-# of a directory or of the closure of store paths.
+# share.sh: give one QEMU guest a virtiofs share through virtiofsd, of a
+# directory or of the closure of store paths.
 #
 # Usage: share.sh start STATE DIR
+#        share.sh start STATE -w DIR
 #        share.sh start STATE -s PATH...
 #        share.sh qemu STATE TAG
 #        share.sh stop STATE
 #
-# `start` serves DIR, or with -s exactly the closure of the store paths PATH,
-# which the guest mounts as its /nix/store, on the socket STATE/socket, and
-# returns once virtiofsd listens; STATE is a new directory of the caller's,
-# which keeps the share's state until `stop`. For store paths it first holds
-# a root of Nix's collector for each PATH in STATE/roots, so that the host
-# collects none of the closure while the guest may read it, then builds the
-# export in a mount namespace of its own: a tmpfs with a read-only bind of
-# each path of the closure and nothing else, so that the guest reaches no
-# other path, no profile, no key, no database and no daemon socket. Files
-# the host's root owns show as the guest's root's. `qemu` prints the
-# arguments that give the guest the device with the tag TAG; the guest's
-# memory must be shared, as `-object memory-backend-memfd,share=on` and
-# `-machine memory-backend=` give it. They name the socket as STATE/socket,
-# with STATE as the caller wrote it: a socket's path has less than 108 bytes,
-# so a caller whose STATE lies deep starts QEMU in a directory near it and
-# names STATE from there. `stop` ends virtiofsd and lets the roots go; the
-# paths are collectable again once no other share or root holds them.
+# `start` serves DIR read-only, with -w DIR writable, or with -s exactly the
+# closure of the store paths PATH, which the guest mounts as its /nix/store,
+# on the socket STATE/socket, and returns once virtiofsd listens; STATE is a
+# new directory of the caller's, which keeps the share's state until `stop`.
+# For store paths it first holds a root of Nix's collector for each PATH in
+# STATE/roots, so that the host collects none of the closure while the guest
+# may read it, then builds the export in a mount namespace of its own: a
+# tmpfs with a read-only bind of each path of the closure and nothing else,
+# so that the guest reaches no other path, no profile, no key, no database
+# and no daemon socket. Files the host's root owns show as the guest's
+# root's. `qemu` prints the arguments that give the guest the device with the
+# tag TAG and the QEMU ID fs-TAG, by which QMP's device_del takes it out; the
+# guest's memory must be shared, as `-object memory-backend-memfd,share=on`
+# and `-machine memory-backend=` give it. They name the socket as
+# STATE/socket, with STATE as the caller wrote it: a socket's path has less
+# than 108 bytes, so a caller whose STATE lies deep starts QEMU in a
+# directory near it and names STATE from there. `stop` ends virtiofsd and
+# lets the roots go; the paths are collectable again once no other share or
+# root holds them.
 #
-# The guest cannot write: virtiofsd refuses every change (--readonly), and
-# for store paths the binds are read-only and the files are not virtiofsd's.
-# It needs Nix, whose virtiofsd it builds from the pin, and for store paths
-# unshare(1) with user namespaces. RACH2_VIRTIOFSD names another virtiofsd.
-# The exit status is 0 when the command did its work, 1 when it failed and 2
-# for a wrong usage.
+# The guest cannot write but to a share of -w: virtiofsd refuses every change
+# (--readonly), and for store paths the binds are read-only and the files are
+# not virtiofsd's. A share of -w is for a disposable tree of a test's own,
+# which the guest changes as far as virtiofsd's account may; a store is never
+# served writable. It needs Nix, whose virtiofsd it builds from the pin, and
+# for store paths unshare(1) with user namespaces. RACH2_VIRTIOFSD names
+# another virtiofsd. The exit status is 0 when the command did its work, 1
+# when it failed and 2 for a wrong usage.
 
 set -eu
 
@@ -46,7 +51,7 @@ fail()
 
 usage()
 {
-    echo "usage: share.sh start STATE DIR | start STATE -s PATH... | qemu STATE TAG | stop STATE" >&2
+    echo "usage: share.sh start STATE [-w] DIR | start STATE -s PATH... | qemu STATE TAG | stop STATE" >&2
     exit 2
 }
 
@@ -75,14 +80,18 @@ listening()
     done
 }
 
-# start_dir STATE DIR: serve the directory DIR as it is. virtiofsd makes its
-# socket in STATE, its working directory, by a short relative path.
+# start_dir STATE DIR [ACCESS]: serve the directory DIR as it is, read-only,
+# or writable for an ACCESS of -w. virtiofsd makes its socket in STATE, its
+# working directory, by a short relative path.
 start_dir()
 {
     [ -d "$2" ] || fail "no directory $2"
     dir=$(cd "$2" && pwd)
+    access=--readonly
+    [ "${3:-}" != -w ] || access=
     daemon=$(virtiofsd "$1")
-    (cd "$1" && exec "$daemon" --shared-dir "$dir" --socket-path socket --readonly \
+    # shellcheck disable=SC2086
+    (cd "$1" && exec "$daemon" --shared-dir "$dir" --socket-path socket $access \
         --sandbox none --cache auto --log-level warn) > "$1/virtiofsd.log" 2>&1 &
     echo $! > "$1/pid"
     listening "$1" $!
@@ -155,6 +164,9 @@ case $command in
         if [ "$1" = -s ]; then
             shift
             start_store "$state" "$@"
+        elif [ "$1" = -w ]; then
+            [ $# -eq 2 ] || usage
+            start_dir "$state" "$2" -w
         else
             [ $# -eq 1 ] || usage
             start_dir "$state" "$1"
@@ -162,7 +174,7 @@ case $command in
         ;;
     qemu)
         [ $# -eq 1 ] || usage
-        echo "-chardev socket,id=share-$1,path=$state/socket -device vhost-user-fs-pci,chardev=share-$1,tag=$1"
+        echo "-chardev socket,id=share-$1,path=$state/socket -device vhost-user-fs-pci,chardev=share-$1,tag=$1,id=fs-$1"
         ;;
     stop)
         [ $# -eq 0 ] || usage
