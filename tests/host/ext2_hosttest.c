@@ -3347,17 +3347,19 @@ static void order_row_under(uint32_t buffers, int cross_calls, uint32_t first)
  * A mount without `sync` or `dirsync` writes back: creates and writes leave
  * the new inodes, the root's entries and the files' data dirty in the
  * cache, each entry ordered after the table block that holds its inode
- * (`inode_commit`), and send the device nothing. A remove of a name that
- * is not the last added (`name_unwritten`) writes the root's block at once,
+ * (`inode_commit`), and send the device nothing. A remove of a name the
+ * device has, here one a sync put there, writes the root's block at once,
  * as Linux's `ext2_handle_dirsync` writes a directory's pages
  * (`dir_commit`), and so first the table block its new names wait for, with
  * both inodes in use there, so that a stop never leaves an entry naming a
- * zeroed inode. The disk is flushed before the table block, which waits for
- * the bitmaps, and between it and the directory block, to keep that order
- * through power loss. An fsync writes the rest and flushes the disk, and
- * the volume unmounts clean. The device is marked write-through, so that a
- * write sent without `BLOCK_REQ_NOFLUSH` would count as a flush; the
- * removed file's inode and blocks are freed at its last put.
+ * zeroed inode. A remove of a new name the device never had writes nothing
+ * (`name_unwritten`), which `async_lock_flush_row` counts. The disk is
+ * flushed before the table block, which waits for the bitmaps, and between
+ * it and the directory block, to keep that order through power loss. An
+ * fsync writes the rest and flushes the disk, and the volume unmounts
+ * clean. The device is marked write-through, so that a write sent without
+ * `BLOCK_REQ_NOFLUSH` would count as a flush; the removed file's inode and
+ * blocks are freed at its last put.
  */
 static uint64_t node_table_lba(void *node, uint32_t *slot);
 
@@ -3411,12 +3413,15 @@ static void default_mount_row(void)
     memset(block, 0x5a, sizeof(block));
     f0 = wlog_n;
     g = make_file(mnt.root, "gone", &rc);
+    check(g && write_at(g, block, sizeof(block), 0) == 0 && wlog_n == f0,
+          "a create and a write of three blocks send the device nothing");
+    check(g && OPS->sync(&mnt) == 0, "and a sync puts the file's name on the device");
+    wlog_reset();
     f = g ? make_file(mnt.root, "plain", &rc) : 0;
-    check(f && g && write_at(f, block, sizeof(block), 0) == 0 &&
-              write_at(g, block, sizeof(block), 0) == 0 && wlog_n == f0,
-          "two creates and writes of three blocks to each send the device nothing");
+    check(f && write_at(f, block, sizeof(block), 0) == 0 && wlog_n == 0,
+          "a second create and write of three blocks send the device nothing");
     g1 = wlog_n;
-    check(g && OPS->unlink(&mnt, mnt.root, "gone") == 0, "and the remove of the older");
+    check(g && OPS->unlink(&mnt, mnt.root, "gone") == 0, "and the remove of the synced name");
     entries = inode_before_name(f, g1, wlog_n, root) && inode_before_name(g, g1, wlog_n, root);
     if (g) {
         OPS->put(&mnt, g);
@@ -3425,7 +3430,7 @@ static void default_mount_row(void)
     for (i = 0; i < wlog_n; i++) {
         entries = entries && wlog_count[i] % 8 == 0;
     }
-    check(entries, "the remove sends the table block of both new inodes, in use, before the "
+    check(entries, "the remove sends the table block of both inodes, in use, before the "
                    "root's entries, with a flush before each, on a mount without dirsync");
     flushes = flush_n;
     check(f && OPS->fsync(&mnt, 0) == 0 && wlog_n > 0 && flush_n > flushes,
