@@ -22,9 +22,15 @@ struct fuse_fs {
     int sync_fs; /* the transport asks for SYNCFS, as virtiofs does */
     /* Set once the daemon has answered ENOSYS to the request, which Linux
      * then never sends again: an open or a directory's open needs no
-     * handle, and its release is not sent; a flush or a sync succeeds. */
-    int no_open, no_opendir, no_flush, no_fsync, no_fsyncdir;
+     * handle, and its release is not sent; a flush or a sync succeeds; a
+     * creation makes the file with MKNOD and opens it with OPEN. */
+    int no_open, no_opendir, no_flush, no_fsync, no_fsyncdir, no_create;
 };
+
+/* The open flags CREATE sends, O_RDWR, O_CREAT and O_EXCL in Linux's
+ * numbering, since the VFS's create carries none of the open's. */
+#define FUSE_CREATE_ACCESS 02u
+#define FUSE_CREATE_NEW    0300u
 
 struct fuse_node {
     struct fuse_fs *fs;
@@ -35,6 +41,7 @@ struct fuse_node {
     uint32_t refs;    /* holds in this kernel */
     uint32_t type;
     struct fuse_node *parent; /* held, and set only for a named directory */
+    struct fuse_file *made;   /* the handle CREATE opened, for the next open */
     char name[VFS_NAME_MAX + 1];
 };
 
@@ -113,6 +120,20 @@ int fuse_fdatasync(struct vfs_mount *mnt, void *handle);
 
 /** Check whether the daemon's handle can be mapped in the requested mode. */
 int fuse_map(struct vfs_mount *mnt, void *handle, int shared, uint32_t prot);
+
+/** Keep the handle `fh` that CREATE opened on the new node `n` for the open
+ * that follows, as Linux's `fuse_create_open` gives it to the file it
+ * opens. 0, or -ENOMEM with the handle released. */
+int fuse_made_keep(struct fuse_node *n, uint64_t fh, uint32_t daemon_flags);
+
+/** Release the handle CREATE opened on `n` that no open took, when the
+ * node's last hold goes. */
+void fuse_made_drop(struct fuse_node *n);
+
+/** Send RELEASE of the handle `fh` of the node `id`, which no file holds,
+ * without waiting: a daemon's reply to it is refused with ENOENT, which
+ * libfuse takes for an interrupted request. */
+void fuse_release_unheld(struct fuse_fs *fs, uint64_t id, uint64_t fh);
 
 /** The node held by an open handle. */
 void *fuse_handle_node(void *handle);

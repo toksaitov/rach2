@@ -70,6 +70,7 @@ void fuse_put(struct vfs_mount *mnt, void *node)
         if (n->next) {
             n->next->link = n->link;
         }
+        fuse_made_drop(n);
         forget(n->fs, n->id, n->lookups);
         kfree(n);
         n = parent;
@@ -346,8 +347,75 @@ int fuse_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
     return entry_call(mnt, d, FUSE_MKNOD, &args, name, node);
 }
 
+/** Make and open a regular file with CREATE, keeping the daemon's handle on
+ * the new node for the open that follows (`fuse_made_keep`). 0 with the
+ * node held in `*node`, or a negative errno, ENOSYS when the daemon has no
+ * CREATE. */
+static int create_open(struct vfs_mount *mnt, struct fuse_node *d, const char *name, uint32_t mode,
+                       void **node)
+{
+    struct fuse_args args = {0};
+    struct fuse_create_in in;
+    struct {
+        struct fuse_entry_out entry;
+        struct fuse_open_out open;
+    } out;
+    void *made;
+    int rc;
+
+    k_memset(&in, 0, sizeof(in));
+    in.flags = FUSE_CREATE_ACCESS | FUSE_CREATE_NEW;
+    in.mode = (mode & 07777u) | FUSE_MODE_REG;
+    args.in = &in;
+    args.len = sizeof(in);
+    args.data = name;
+    args.data_len = (uint32_t)k_strlen(name) + 1;
+    args.out = &out;
+    args.min = sizeof(out);
+    args.max = sizeof(out);
+    rc = fuse_call(d->fs->conn, FUSE_CREATE, d->id, &args);
+    if (rc < 0) {
+        return rc;
+    }
+    rc = take_entry(mnt, d, name, &out.entry, &made);
+    if (rc < 0) {
+        fuse_release_unheld(d->fs, out.entry.nodeid, out.open.fh);
+        return rc;
+    }
+    rc = fuse_made_keep(made, out.open.fh, out.open.flags);
+    if (rc < 0) {
+        fuse_put(mnt, made);
+        return rc;
+    }
+    *node = made;
+    return 0;
+}
+
+/**
+ * Make a regular file with CREATE, which opens it too, as Linux does when
+ * an open makes a file; once the daemon has answered ENOSYS, or before
+ * minor 12, with MKNOD, as Linux falls back in `fuse_create_open`. A
+ * mknod(2) of a regular file comes here as well, and the handle no open
+ * takes is released with the node.
+ */
 int fuse_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, void **node)
 {
+    struct fuse_node *d = dir ? dir : mnt->root;
+    int rc = fuse_permission(d->fs);
+
+    if (rc == 0) {
+        rc = fuse_conn_ready(d->fs->conn);
+    }
+    if (rc == 0 && !d->fs->no_create && fuse_conn_minor(d->fs->conn) >= 12) {
+        rc = create_open(mnt, d, name, mode, node);
+        if (rc != -ENOSYS) {
+            return rc;
+        }
+    }
+    if (rc != 0 && rc != -ENOSYS) {
+        return rc;
+    }
+    d->fs->no_create = 1;
     return fuse_mknod(mnt, dir, name, (mode & 07777u) | FUSE_MODE_REG, 0, node);
 }
 
