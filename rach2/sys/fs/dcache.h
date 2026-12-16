@@ -23,11 +23,12 @@ struct vfs_mount;
  * keeps its answer out of the cache (`dcache_lookup`).
  *
  * The cache's lists and counts are under its own spinlock, placed in the
- * order vfs.Readme.md's Locks gives, held only while they change or a
- * found node gains a hold. `dcache_lookup_hit`, `dcache_count_hits` and
- * `dcache_counts` may run without the big lock; every other function runs
- * under it, since it calls the type's `lookup` or `put`, which may sleep
- * and come after the entry has left the lists.
+ * order vfs.Readme.md's Locks gives, held only while they change, a
+ * found node gains a hold or a name is copied. `dcache_lookup_hit`,
+ * `dcache_name_of`, `dcache_count_hits` and `dcache_counts` may run without
+ * the big lock; every other function runs under it, since it calls the
+ * type's `lookup` or `put`, which may sleep and come after the entry has
+ * left the lists.
  */
 
 #define DCACHE_LIMIT 8192u
@@ -70,6 +71,17 @@ void dcache_count_hits(uint32_t n);
  * type's lookup otherwise, as for "." and "..".
  */
 int dcache_lookup_cached(struct vfs_mount *mnt, void *dir, const char *name, void **node);
+
+/**
+ * The name of `node` in the directory `dir` of `mnt`, a mount's base, as a
+ * positive entry has it, into `name` of `cap` bytes with its NUL: the
+ * name's length, or -ENOENT when the cache has no such entry or the name
+ * does not fit. The name is a current one, since every mutator forgets the
+ * names it changes; a node with several names gives any one of them. Does
+ * not sleep, and may run without the big lock.
+ */
+int dcache_name_of(const struct vfs_mount *mnt, const void *dir, const void *node, char *name,
+                   uint32_t cap);
 
 /**
  * Forget the entry `name` of `dir` on `mnt`, a mount's base, around a
