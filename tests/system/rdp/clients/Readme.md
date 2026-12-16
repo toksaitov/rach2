@@ -4,7 +4,7 @@
 
 ## Running
 
-`tests/run installed-rdp` runs the four cases of [`host.installed-rdp.json`](../../../cases/host.installed-rdp.json) on x86-64. On the testing host, from the top of the tree, one of them or all:
+`tests/run installed-rdp` runs the five cases of [`host.installed-rdp.json`](../../../cases/host.installed-rdp.json) on x86-64. On the testing host, from the top of the tree, one of them or all:
 
 ```sh
 make ARCH=x86_64 nix-rdp-check NIX_CASES=memory
@@ -31,6 +31,16 @@ The case `sessions`, whose checks are in `sessions.py`, uses the disk of `xfce.n
 * A login at the machine's own screen goes on beside both, through a remote logout.
 
 A held client whose connection the server ends says that its `until` failed, which is what the check waits for. The run takes about a minute.
+
+### A screen's timer
+
+The case `idle`, whose checks are in `idle.py`, uses the disk of `xfce.nix` too. The power manager's settings of both an account at the machine and a remote one switch the screen off after one idle minute, the shortest it takes. `swayidle` in the remote desktop reports when its compositor has counted 65 idle seconds, so that the check reads no clock of its own.
+
+* The remote desktop keeps its output on, its connected client and the unsaved text in Mousepad.
+* The machine's own screen goes off, and a key brings back the picture from before, with the same compositor, panel and editor.
+* The remote desktop's output is switched off with `wlopm` and removed with `wlr-randr`, and the connections to its compositor are shut down. Each is done under a connected client, which then types on and copies what it typed, and with no client, after which the next one finds that text. The compositor, the panel and the editor are the same processes to the end.
+
+The run takes about three minutes.
 
 ### The capture and the encoders
 

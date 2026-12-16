@@ -82,6 +82,32 @@
       "native": {"plan": "host"}
     },
     {
+      "case_id": "host.installed-rdp.idle",
+      "behavior": "a remote desktop and its programs outlive a screen's timer, its output and its compositor's connections, and the machine's own screen goes dark and wakes",
+      "units": ["rdp", "nix/rdp-server", "tests/system/rdp/clients/check.py", "tests/system/rdp/clients/idle.py", "tests/system/rdp/clients/sessions.py", "tests/system/rdp/clients/xfce.nix"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["installed-rdp", "idle"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3", "ssh"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the clients and removes its overlay of the disk"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "with a timer of one minute in both, a remote desktop idle for longer keeps its output, its client and its unsaved text, while the machine's own screen goes off and a key brings its picture and programs back; and with the remote output switched off, then removed, and the compositor's connections shut down, each under a client and with none, the text can be copied, new text typed, and the compositor, the panel and the editor are the same processes", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "gap": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 4563402752, "disk_bytes": 8589934592, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "xfce-disk", "node": "nix/rdp/xfce.disk", "per_architecture": false},
+        {"name": "rdp-probe", "node": "nix/rdp/rdp-probe", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
       "case_id": "host.installed-rdp.graphics",
       "behavior": "the capture rebuilds a picture from the reported damage, and the encoders' pictures decode to what went in",
       "units": ["rdp", "nix/rdp-server", "tests/system/rdp/graphics/damage.c", "tests/system/rdp/graphics/encoder.c"],
