@@ -14,8 +14,9 @@
  * Every entry to the kernel takes the big lock (../proc/smp.h), so the stack
  * runs on one processor at a time, in one of two contexts. Its shared state
  * has no lock of its own: each layer builds an outgoing packet in a buffer of
- * its file (`eth_tx_frame`, `ip_tx_buf`, `tcp_tx_buf`, the ARP, ICMP and UDP
- * buffers), each driver has one transmit ring, and both contexts walk the
+ * its file (`eth_tx_frame`, `ip_tx_buf` and `ip6_tx_buf`, which are each
+ * processor's own, `tcp_tx_buf`, the ARP, ICMP and UDP buffers), each driver
+ * has one transmit ring, and both contexts walk the
  * lists of sockets and control blocks and the ARP cache.
  *
  *   * Interrupt context: a card's receive handler, which may answer with an
@@ -80,6 +81,8 @@ struct net_mib {
     uint32_t ip_in_receives;       /* every datagram a card or the loopback gave IP */
     uint32_t ip_in_hdr_errors;     /* a bad version, length or header checksum */
     uint32_t ip_in_addr_errors;    /* for another host, not a group, or a spoofed source */
+    uint32_t ip_forw_datagrams;    /* forwarded to another host (`ip_forward`) */
+    uint32_t ip_in_no_routes;      /* to be forwarded, with no route to its destination */
     uint32_t ip_in_unknown_protos; /* a protocol other than ICMP, UDP and TCP */
     uint32_t ip_in_discards;       /* a broadcast that is not UDP, or no memory */
     uint32_t ip_in_delivers;       /* handed to ICMP, UDP or TCP */
@@ -122,8 +125,13 @@ struct net_mib {
      * yet ended, of a segment outside the receive window, of one to a
      * connection in TIME_WAIT and of a challenge held back by
      * TCP_INVALID_RATELIMIT, the keepalive probes sent, and
-     * the probes of a larger segment lost and taken. */
+     * the probes of a larger segment lost and taken; and the fast
+     * recoveries without SACK and with it, and the segments they sent
+     * again. */
     uint32_t tcp_delayed_ack_lost;
+    uint32_t tcp_reno_recovery;
+    uint32_t tcp_sack_recovery;
+    uint32_t tcp_fast_retrans;
     uint32_t tcp_timeouts;
     uint32_t tcp_abort_on_data;
     uint32_t tcp_abort_on_close;

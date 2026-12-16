@@ -4,6 +4,8 @@
  * write lock, and the SIGPIPE of a writev to a TCP stream.
  *
  * host-deps: tests/host/compat/vfs_name_none.c tests/host/compat/devtree_none.c
+ * host-deps: tests/host/compat/filecap_none.c
+ * host-deps: tests/host/compat/overlay_none.c
  * host-deps: rach2/sys/fs/fd.c rach2/sys/lib/kstring.c
  * host-deps: rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/kirq_none.c
@@ -66,6 +68,9 @@ static void fd_holds_release(void);
 static long sys_ftruncate(isr_params_t *params);
 static long ksys_ftruncate(int fd, long long length);
 static long ksys_truncate(const char __user *upath, long long length);
+static int32_t fd_ring_rw(struct fd_entry *e, uintptr_t addr, uint32_t count, int64_t pos,
+                          int write, int vector);
+static int32_t fd_ring_sync(struct fd_entry *e, int data);
 static long ksys_pread64(int fd, char __user *buf, size_t count, long long pos);
 static long ksys_pwrite64(int fd, const char __user *buf, size_t count, long long pos);
 static long ksys_fadvise64(int fd, long long offset, long long len, uint32_t advice);
@@ -605,6 +610,23 @@ int vfs_setattr(struct vfs_mount *mnt, void *node, int what, const struct vfs_st
     return 0;
 }
 
+/** The model's open cuts nothing, so the truncation always follows it. */
+int vfs_open_cut(const struct vfs_mount *mnt, void *handle)
+{
+    (void)mnt;
+    (void)handle;
+    return 0;
+}
+
+/** The model's type has no flush, so a close sends nothing before release. */
+int vfs_flush(struct vfs_mount *mnt, void *handle, const void *owner)
+{
+    (void)mnt;
+    (void)handle;
+    (void)owner;
+    return 0;
+}
+
 /** The model has no extended attributes; keep the VFS default answers. */
 int vfs_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
 {
@@ -680,6 +702,27 @@ int vfs_ino_err_check(struct vfs_mount *mnt, uint64_t ino, uint32_t *seen)
 void vfs_leave(struct vfs_mount *mnt)
 {
     (void)mnt;
+}
+
+/** Not reached: no description here has a detached tree of mounts. */
+void vfs_tree_closed(struct mntns *ns)
+{
+    (void)ns;
+}
+
+/* No row mounts, so what `mount_privileged` asks is never reached. */
+struct mntns init_mntns;
+struct mntns *proc_mntns(const process_t *p)
+{
+    (void)p;
+    return &init_mntns;
+}
+/** Not reached either. */
+int ns_owner_privileged(const process_t *p, const struct ns_common *c)
+{
+    (void)p;
+    (void)c;
+    return 0;
 }
 
 /** Count the last close of the file's description. */
@@ -1134,6 +1177,23 @@ int input_mouse_present(void)
 void mouse_clear_packets(void)
 {}
 
+/** The device policy lets every row's device through. */
+int devfs_check(int block, uint32_t major, uint32_t minor, unsigned access)
+{
+    (void)block;
+    (void)major;
+    (void)minor;
+    (void)access;
+    return 0;
+}
+
+/** No row opens a ptmx by its entry, so no entry's directory is asked. */
+void vfs_name_dir(const struct vfs_name *name, struct vfs_ref *dir)
+{
+    (void)name;
+    (void)dir;
+}
+
 /** No row opens a /dev name: -ENOENT. */
 int devfs_open(const char *name, int flags)
 {
@@ -1185,6 +1245,13 @@ uint32_t devfs_fd_mode(struct fd_entry *e)
     return 0;
 }
 
+/** The number of a device descriptor, which no row has: 0. */
+uint32_t devfs_rdev(struct fd_entry *e)
+{
+    (void)e;
+    return 0;
+}
+
 /** No row's descriptor is a raw device: 0. */
 int devfs_fd_is_raw(struct fd_entry *e)
 {
@@ -1229,10 +1296,47 @@ int procfs_is_mem(const struct fd_entry *e)
 }
 
 /** No pseudo-terminal: NULL. */
-struct pty *pty_get(int index)
+struct pts_node *pts_node_at(int index)
 {
     (void)index;
     return NULL;
+}
+
+/** No pseudo-terminal. */
+void pts_numbers_of(int index, struct pts_numbers *out)
+{
+    (void)index;
+    (void)out;
+}
+
+/** The device of /dev, the only devpts there is. */
+uint32_t pts_dev(int id)
+{
+    (void)id;
+    return DEVFS_FSID;
+}
+
+/** No pseudo-terminal: -1. */
+int pts_nth(int pts, int n)
+{
+    (void)pts;
+    (void)n;
+    return -1;
+}
+
+/** No pseudo-terminal: -ENXIO. */
+int pty_open_master(int pts, int flags)
+{
+    (void)pts;
+    (void)flags;
+    return -ENXIO;
+}
+
+/** No devpts is mounted: 0. */
+int vfs_pts_beside(const struct vfs_ref *dir)
+{
+    (void)dir;
+    return 0;
 }
 
 /** No pseudo-terminal: -ENXIO. */
@@ -1250,6 +1354,15 @@ int64_t rtc_boot_epoch(void)
 }
 
 /** No row's descriptor is a socket. */
+int32_t socket_writev(struct fd_entry *entry, const struct kernel_iovec *iov, int count)
+{
+    (void)entry;
+    (void)iov;
+    (void)count;
+    return -EOPNOTSUPP;
+}
+
+/** No row's descriptor is a socket. */
 void socket_ref(struct socket *sock)
 {
     (void)sock;
@@ -1257,6 +1370,12 @@ void socket_ref(struct socket *sock)
 
 /** No row's descriptor is a socket. */
 void socket_unref(struct socket *sock)
+{
+    (void)sock;
+}
+
+/** No row's descriptor is a socket. */
+void socket_close(struct socket *sock)
 {
     (void)sock;
 }
@@ -1411,6 +1530,16 @@ int procfs_may_read_as(int pid, int use_real)
     return 0;
 }
 
+/** No mount of proc hides a process: 0. */
+int procfs_hides(const struct synth_view *v, int pid, uint32_t least, int use_real)
+{
+    (void)v;
+    (void)pid;
+    (void)least;
+    (void)use_real;
+    return 0;
+}
+
 /** No model descriptor has a proc link inode. */
 uint32_t procfs_fd_link_ino(const struct vpath *vp, int id)
 {
@@ -1522,9 +1651,10 @@ int procfs_readlink_exe(int pid, char *buf, int cap)
 }
 
 /** The inode number of a /proc/PID directory, which no row reads: 0. */
-uint32_t procfs_ino_pid(int pid)
+uint32_t procfs_ino_node(const struct vpath *vp, int id)
 {
-    (void)pid;
+    (void)vp;
+    (void)id;
     return 0;
 }
 
@@ -2140,6 +2270,23 @@ int32_t fifo_attach(struct fd_entry *e, const void *mnt, uint64_t ino, int flags
     return -ENXIO;
 }
 
+/** No row's descriptor is an end of a pipe that pipe(2) made: 0. */
+int pipe_anonymous(const struct fd_entry *e)
+{
+    (void)e;
+    return 0;
+}
+
+/** Open a pipe again through its descriptor's link, which no row does:
+ * -ENXIO. */
+int32_t pipe_reopen(struct fd_entry *e, const struct fd_entry *src, int flags)
+{
+    (void)e;
+    (void)src;
+    (void)flags;
+    return -ENXIO;
+}
+
 /** No row names a device: NULL. */
 const char *devfs_name_of(int block, uint32_t rdev)
 {
@@ -2185,6 +2332,11 @@ uint32_t procfs_ino_console(void)
 }
 
 /** The inode number of /proc/filesystems, which no row reads: 0. */
+uint32_t procfs_ino_devices(void)
+{
+    return 0;
+}
+
 uint32_t procfs_ino_filesystems(void)
 {
     return 0;
@@ -2288,6 +2440,35 @@ uint32_t sysfs_attr_mode(int node, int attr)
 /** No row's mount is debugfs. */
 const struct vfs_type vfs_procfs_type = {.name = "proc"};
 const struct vfs_type vfs_mqueue_type = {.name = "mqueue"};
+const struct vfs_type vfs_devfs_type = {.name = "devfs"};
+const struct vfs_type vfs_nsfs_type = {.name = "nsfs"};
+
+/** Nothing: no row's mount is nsfs, so no namespace is held. */
+void ns_get(struct ns_common *c)
+{
+    (void)c;
+}
+
+/** Nothing, as ns_get. */
+void ns_put(struct ns_common *c)
+{
+    (void)c;
+}
+
+/** NULL: no row has a file of a namespace. */
+struct ns_common *nsfs_node_ns(void *node)
+{
+    (void)node;
+    return NULL;
+}
+
+/** -ENOENT: no row opens a namespace. */
+int32_t nsfs_open(struct ns_common *c, uint32_t oflag)
+{
+    (void)c;
+    (void)oflag;
+    return -ENOENT;
+}
 const struct file_ops mq_ops = {0};
 const struct vfs_type vfs_debugfs_type = {"debugfs", 0, 0, 0, 1};
 

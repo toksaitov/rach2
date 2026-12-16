@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "family_id": "machine.overlay",
+  "summary": "The overlay file system over tmpfs and over ext2, from process 1 of a machine of its own",
+  "cases": [
+    {
+      "case_id": "machine.overlay.tmpfs",
+      "behavior": "an overlay whose layers are on tmpfs, mounted with userxattr, merges them, copies a file up on its first change, and keeps removed names hidden",
+      "units": ["overlay", "tests/system/containers/overlay/check.c"],
+      "domain": "machine",
+      "architectures": ["i686", "x86_64"],
+      "workload": {"arguments": [], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}},
+      "execution": {"program": "soleinit_scenario", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "none", "cleanup": "libetude-case stops the machine, whose RAM root holds all the check makes, and removes the scratch directory on success"},
+      "steps": [
+        {"step_id": "boot", "stage": "boot", "machine": "guest", "does": "boot the RAM root whose /sbin/init is the check"},
+        {"step_id": "check", "stage": "execute", "machine": "guest", "does": "read the line that ends each part of the check, and wait for the power-off after the last"}
+      ],
+      "machines": [
+        {"machine_id": "guest", "qemu": {"kernel": "kernel", "initrd": "overlay-image", "disks": [], "cpu": "max", "processors": 2, "memory_bytes": 268435456, "firmware": "direct", "devices": [], "boot_options": []}, "console": "serial", "qmp": true, "helper": false}
+      ],
+      "assertions": [
+        {"assertion_id": "lookup", "checks": "lookup and listing give the upper layers' names over the lower ones', once each, and an opaque directory hides those below it", "source": "scenario"},
+        {"assertion_id": "copy-up", "checks": "a first write, a change of metadata and a shared mapping copy the file up with its data and attributes, and the lower file is unchanged", "source": "scenario"},
+        {"assertion_id": "failed-copy", "checks": "a copy that finds the upper file system full fails and leaves the lower file visible, and succeeds once there is room", "source": "scenario"},
+        {"assertion_id": "whiteouts", "checks": "removed, renamed and replaced names stay so across a remount", "source": "scenario"},
+        {"assertion_id": "unmount", "checks": "the overlay and the file system under it are unmounted", "source": "scenario"},
+        {"assertion_id": "power-off", "checks": "process 1 powers the machine off after its last check", "source": "scenario"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "stage", "kind": "step", "means": "a step of the manifest has ended", "limit": 2}],
+      "bounds": {"case": {"floor_us": 5000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 90000000, "ceiling_us": 300000000}, "stages": {"prepare": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}, "boot": {"floor_us": 1000000, "initial_us": 90000000, "ceiling_us": 300000000}, "cleanup": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 2000, "memory_bytes": 402653184, "disk_bytes": 16777216, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "overlay-image", "node": "images/overlay-test.krffs", "per_architecture": true},
+        {"name": "soleinit_scenario", "node": "tests/cases/machine/soleinit_scenario", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "none", "class": "boot", "reason": "the check is process 1 and powers the machine off"}
+    },
+    {
+      "case_id": "machine.overlay.ext2",
+      "behavior": "an overlay whose layers are on an ext2 disk merges them, copies a file up on its first change, keeps removed names hidden after a remount from the disk, and recovers a whiteout that a crash left pending",
+      "units": ["overlay", "tests/system/containers/overlay/check.c"],
+      "domain": "machine",
+      "architectures": ["i686", "x86_64"],
+      "workload": {"arguments": [], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}},
+      "execution": {"program": "soleinit_scenario", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}, {"fixture": "disk", "names": ["overlay-disk"]}], "children": "none", "cleanup": "libetude-case stops the machine and removes the scratch directory, with its copy of the disk, on success"},
+      "steps": [
+        {"step_id": "boot", "stage": "boot", "machine": "guest", "does": "boot the RAM root whose /sbin/init is the check"},
+        {"step_id": "check", "stage": "execute", "machine": "guest", "does": "read the line that ends each part of the check, and wait for the power-off after the last"}
+      ],
+      "machines": [
+        {"machine_id": "guest", "qemu": {"kernel": "kernel", "initrd": "overlay-image", "disks": [{"name": "overlay-disk", "bus": "ide"}], "cpu": "max", "processors": 2, "memory_bytes": 268435456, "firmware": "direct", "devices": [], "boot_options": []}, "console": "serial", "qmp": true, "helper": false}
+      ],
+      "assertions": [
+        {"assertion_id": "lookup", "checks": "lookup and listing give the upper layers' names over the lower ones', once each, and an opaque directory hides those below it", "source": "scenario"},
+        {"assertion_id": "copy-up", "checks": "a first write, a change of metadata and a shared mapping copy the file up with its data and attributes, and the lower file is unchanged", "source": "scenario"},
+        {"assertion_id": "failed-copy", "checks": "a copy that finds the upper file system full fails and leaves the lower file visible, and succeeds once there is room", "source": "scenario"},
+        {"assertion_id": "whiteouts", "checks": "removed, renamed and replaced names stay so across a remount", "source": "scenario"},
+        {"assertion_id": "recovery", "checks": "a whiteout that a crash left pending hides its name from lookup and listing on a read-only mount, and on a writable one a directory takes the name and is removed", "source": "scenario"},
+        {"assertion_id": "unmount", "checks": "the overlay and the file system under it are unmounted", "source": "scenario"},
+        {"assertion_id": "power-off", "checks": "process 1 powers the machine off after its last check", "source": "scenario"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "stage", "kind": "step", "means": "a step of the manifest has ended", "limit": 2}],
+      "bounds": {"case": {"floor_us": 5000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 90000000, "ceiling_us": 300000000}, "stages": {"prepare": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}, "boot": {"floor_us": 1000000, "initial_us": 90000000, "ceiling_us": 300000000}, "cleanup": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 2000, "memory_bytes": 402653184, "disk_bytes": 50331648, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "overlay-image", "node": "images/overlay-test.krffs", "per_architecture": true},
+        {"name": "overlay-disk", "node": "tests/cases/overlay/backing.ext2", "per_architecture": false},
+        {"name": "soleinit_scenario", "node": "tests/cases/machine/soleinit_scenario", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "none", "class": "boot", "reason": "the check is process 1 and powers the machine off"}
+    }
+  ]
+}

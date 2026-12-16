@@ -1,0 +1,114 @@
+.Dd December 16, 2026
+.Dt RDP-CRED 8
+.Os
+.Sh NAME
+.Nm rdp-cred
+.Nd enrol and revoke the RDP credentials of local users
+.Sh SYNOPSIS
+.Nm
+.Op Fl f Ar file
+.Op Fl p Ar pidfile
+.Cm add
+.Op Fl s
+.Ar user
+.Nm
+.Op Fl f Ar file
+.Op Fl p Ar pidfile
+.Cm revoke
+.Ar user
+.Nm
+.Op Fl f Ar file
+.Op Fl p Ar pidfile
+.Cm allow | deny
+.Ar user
+.Cm microphone | screen | files | drives
+.Nm
+.Op Fl f Ar file
+.Cm list
+.Sh DESCRIPTION
+.Nm
+keeps the file of RDP credentials that
+.Xr rdpd 8
+checks a client's network-level authentication against.
+A credential is the NT hash of a password, which NTLMv2 needs and the
+account's own password hash cannot give, so a user who is to log in over
+RDP is enrolled with a password of its own.
+The hash is as good as the password to anyone who reads it: the file is
+written with mode 0600, and
+.Xr rdpd 8
+refuses a file other users may open.
+.Pp
+After a change,
+.Nm
+sends
+.Dv SIGHUP
+to the
+.Xr rdpd 8
+whose process ID the
+.Ar pidfile
+holds, which reads the file again at once.
+.Pp
+The commands are:
+.Bl -tag -width Ds
+.It Cm add Oo Fl s Oc Ar user
+Enrol
+.Ar user ,
+a local account, or give it a new password.
+The password is asked twice on a terminal, or read once from the standard
+input with
+.Fl s .
+It must be eight characters or more.
+A new password keeps the user's permissions.
+.It Cm revoke Ar user
+Remove the user's credential.
+.Xr rdpd 8
+ends the user's connections; the desktop stays, and a new enrolment of the
+user finds it again.
+.It Cm allow | deny Ar user Cm microphone
+Let the user's connections open the client's microphone, or stop them.
+.It Cm allow | deny Ar user Cm screen
+Let the user ask for the machine's own screen, or stop them.
+.It Cm allow | deny Ar user Cm files
+Let the user copy files between the client and the desktop, or leave the
+clipboard to text and pictures.
+.It Cm allow | deny Ar user Cm drives
+Mount in the user's desktop the drives that the client shares, or stop it.
+A permission that is denied ends the connections that were given it, and
+the next connection is without it.
+.It Cm list
+Print each enrolled user, with the permissions after it.
+.El
+.Pp
+The options are:
+.Bl -tag -width Ds
+.It Fl f Ar file
+The file of credentials, by default
+.Pa /var/lib/rdp/credentials .
+.It Fl p Ar pidfile
+The file of
+.Xr rdpd 8 Ns 's
+process ID, by default
+.Pa /run/rdpd.pid .
+.El
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /var/lib/rdp/credentials
+One line a user,
+.Ar name : Ns Ar uid : Ns Ar hash Ns Op : Ns Ar permissions ,
+the hash in 32 hexadecimal digits and the permissions separated by commas.
+A line that begins with
+.Ql #
+is a comment.
+.El
+.Sh EXIT STATUS
+.Nm
+exits 0 on success, 1 when the account, the password or the file is wrong,
+and 2 for a wrong command line.
+.Sh EXAMPLES
+Enrol a user and let them use their microphone:
+.Bd -literal -offset indent
+rdp-cred add alice
+rdp-cred allow alice microphone
+.Ed
+.Sh SEE ALSO
+.Xr rdpd 8

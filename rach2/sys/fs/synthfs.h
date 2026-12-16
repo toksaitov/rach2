@@ -2,6 +2,7 @@
 #define _SYNTHFS_H_
 
 #include "../lib/kint.h"
+#include "../network/driver/netdev_max.h"
 
 /*
  * synthfs: the classifier of the paths of the three synthetic namespaces,
@@ -21,7 +22,7 @@ enum vnode_kind {
     VNODE_DEV_DIR,       /* /dev */
     VNODE_DEV,           /* /dev/<name>: a character device */
     VNODE_PTS_DIR,       /* /dev/pts: the pty slave directory */
-    VNODE_PTS,           /* /dev/pts/N: a pty slave (pts_index = N) */
+    VNODE_PTS,           /* /dev/pts/N: a pty slave, or the ptmx of a devpts mount */
     VNODE_PROC_DIR,      /* /proc */
     VNODE_PROC_PID,      /* /proc/<pid> (or /proc/self) */
     VNODE_PROC_FD_DIR,   /* /proc/<pid>/fd */
@@ -41,6 +42,7 @@ enum vnode_kind {
     VNODE_PROC_NET_ARP,       /* /proc/net/arp: the address cache */
     VNODE_PROC_NET_TCP,       /* /proc/net/tcp: the connection pool */
     VNODE_PROC_FILESYSTEMS,   /* /proc/filesystems: what mount(2) accepts */
+    VNODE_PROC_DEVICES,       /* /proc/devices: the major numbers in use */
     VNODE_PROC_LOOP,          /* /proc/loop: the files attached to devices */
     VNODE_PROC_INTERRUPTS,    /* /proc/interrupts: the count on each vector */
     VNODE_PROC_CONSOLE,       /* /proc/console: the serial receive path's counters */
@@ -63,7 +65,6 @@ enum vnode_kind {
     VNODE_PROC_SLABINFO,      /* /proc/slabinfo: the kernel heap's size classes */
     VNODE_PROC_SWAPS,         /* /proc/swaps: the swap areas, of which there are none */
     VNODE_PROC_LOCKS,         /* /proc/locks: the advisory file locks held */
-    VNODE_DEV_LINK,           /* /dev/log: a link to the syslog daemon's socket */
     VNODE_PROC_SYSVIPC_DIR,   /* /proc/sysvipc: the System V objects' directory */
     VNODE_PROC_SYSVIPC,       /* /proc/sysvipc/{shm,sem,msg}, by `procfile` */
     VNODE_PROC_NET_STAT_DIR,  /* /proc/net/stat: the route and ARP counters' directory */
@@ -203,6 +204,7 @@ const char *synth_ns_name(int kind);
 /* /proc/<pid>/autogroup, the id and nice value of the process's session
  * group, whose nice value a write sets. */
 #define SYNTH_PROC_AUTOGROUP     78
+#define SYNTH_PROC_DEVICES       79
 
 /* The pid of /proc/self and /dev/fd, which procfs takes as the caller's
  * (`procfs_resolve_pid`), and the tid of /proc/thread-self, which it takes
@@ -217,6 +219,24 @@ static __inline__ int synth_dir_of_proc(int kind)
     return kind == VNODE_PROC_PID || kind == VNODE_PROC_FD_DIR || kind == VNODE_PROC_FDINFO_DIR ||
            kind == VNODE_PROC_TASK_DIR || kind == VNODE_PROC_NS_DIR;
 }
+
+/* What hidepid= of a mount of proc hides of another user's processes
+ * (`struct synth_view`), the values Linux's has. */
+#define PROC_HIDE_OFF        0u
+#define PROC_HIDE_NOACCESS   1u /* what is in their directories */
+#define PROC_HIDE_INVISIBLE  2u /* the directories too */
+#define PROC_HIDE_PTRACEABLE 4u /* any directory the caller may not trace */
+
+/* What one mount of proc or devpts shows, by its options and by who mounted
+ * it, which a lookup on the mount gives each classified path. All 0 for a
+ * path looked up on no mount, and for /dev and /sys. */
+struct synth_view {
+    uint32_t pidns_ino; /* proc: the number of its PID namespace */
+    uint32_t hidepid;   /* proc: PROC_HIDE_* */
+    uint32_t hide_gid;  /* proc: the group from which hidepid hides nothing */
+    uint32_t only_pids; /* proc: subset=pid, the processes alone */
+    int pts;            /* devpts: its instance (pty.h) */
+};
 
 /*
  * A classified path: its kind, and the coordinates of its node, each
@@ -233,7 +253,7 @@ struct vpath {
     int pid;        /* VNODE_PROC_*: SYNTH_PID_SELF for /proc/self */
     int procfd;     /* PROC_FD_LINK, PROC_FDINFO: the descriptor number; NS_LINK: the kind */
     int procfile;   /* PROC_FILE, NET_FILE, SYSVIPC: SYNTH_PROC_*; SYS_FILE: the attribute */
-    int pts_index;  /* VNODE_PTS: the pty slave number N in /dev/pts/N */
+    int pts_index;  /* VNODE_PTS: the node (`pts_node_at`), N in the system's /dev/pts/N */
     int tid;        /* VNODE_PROC_*: TID in /proc/<pid>/task/TID, SYNTH_PID_SELF
                      * for /proc/thread-self, or 0 */
     int sysent;     /* VNODE_PROC_SYS_*: the entry of the /proc/sys table; VNODE_SYS_*: the node */
@@ -242,7 +262,7 @@ struct vpath {
     int sysreg;     /* VNODE_SYS_LINK: the registered link (sysfs.h) the path ends on, or 0 */
     int links;      /* VNODE_SYS_*: the registered links the path went through, which
                      * count among a walk's links (VFS_LINK_MAX) */
-    uint32_t pidns_ino; /* PID namespace number of the proc mount */
+    struct synth_view view;
 };
 
 /** Whether `vp` is one of the text links to the caller in /proc's root:
@@ -255,6 +275,11 @@ static __inline__ int synth_self_link(const struct vpath *vp)
     }
     return vp->tid == 0 ? 1 : vp->tid == SYNTH_PID_SELF ? 2 : 0;
 }
+
+/** Whether the entry of /proc's root that `name` begins with, up to a slash
+ * or its end, is one a mount with subset=pid shows: a process's directory,
+ * `self` or `thread-self`. */
+int synth_proc_of_pids(const char *name);
 
 /**
  * Classify `path`, with or without its leading slash and with `.` and `..`
@@ -341,7 +366,7 @@ struct synth_dir {
     int pid;
     int used; /* 1 from its allocation; nothing reads it */
     int tid;
-    uint32_t pidns_ino;     /* namespace of the mounted proc root */
+    struct synth_view view; /* the mount's, as the open found it */
     struct synth_owner own; /* a /proc/PID/fd, fdinfo or task directory's
                                owner, which fstat and fchdir read */
 };
@@ -424,7 +449,9 @@ int synth_sys_count(void);
  * net_ctl_permissions and set_permissions give. */
 #define SYNTH_SYS_NET                    20
 #define SYNTH_SYS_USER                   52
-/* The entry of net/ipv4/ip_forward, which takes a write of 0. */
+/* The entry of net/ipv4/ip_forward, whose value is net/ipv4/conf/all's
+ * forwarding in the reader's network namespace, which procfs reads and
+ * writes through netconf.h. */
 #define SYNTH_SYS_IP_FORWARD             22
 /* The entries of fs/inotify's max_queued_events, max_user_instances and
  * max_user_watches, of vm/max_map_count, of kernel/overflowgid and
@@ -449,10 +476,10 @@ int synth_sys_count(void);
  * all interfaces, of the default for a new one, and of each interface the
  * caller sees, `lo`, the cards' and the radios', one directory for each of
  * the SYNTH_IPV6_IFACES slots an interface holds while it is there
- * (`netdev_slot`, NETDEV_MAX + 1 of them); and the files of each, in this
+ * (`netdev_slot`, NETDEV_SLOTS of them); and the files of each, in this
  * order, which procfs reads and writes through nd6.h. */
 #define SYNTH_SYS_IPV6_CONF              43
-#define SYNTH_IPV6_IFACES                5
+#define SYNTH_IPV6_IFACES                NETDEV_SLOTS
 #define SYNTH_IPV6_DIRS                  (2 + SYNTH_IPV6_IFACES)
 #define SYNTH_IPV6_ACCEPT_RA             0
 #define SYNTH_IPV6_AUTOCONF              1
@@ -541,7 +568,8 @@ int synth_sys_count(void);
  * each, in this order, which procfs reads and writes through netconf.h. */
 #define SYNTH_SYS_IPV4_CONF              96
 #define SYNTH_IPV4_PROMOTE_SECONDARIES   0
-#define SYNTH_IPV4_KEYS                  1
+#define SYNTH_IPV4_FORWARDING            1
+#define SYNTH_IPV4_KEYS                  2
 /**
  * Whether `entry` is under net/ipv6/conf: 1 with the name of its directory
  * in `*dir`, `all`, `default` or an interface's, and in `*key` the
@@ -573,6 +601,91 @@ int synth_sys_parent(int entry);
 
 /** The text of a file entry, NULL for a directory. */
 const char *synth_sys_text(int entry);
+
+/* The families of Linux's handlers of the numeric /proc/sys files, which
+ * decide how a write is read, what it returns and where it leaves the
+ * offset (kernel/sysctl.c): `proc_dointvec` with its `_minmax` and
+ * `_jiffies` forms, which take a sign; `proc_douintvec`, its `_minmax` and
+ * `proc_dou8vec_minmax`, which take none, return the whole count and leave
+ * the offset where it was; and `proc_doulongvec_minmax`, which takes no
+ * sign and counts as `proc_dointvec` does. */
+#define SYSCTL_INT   1
+#define SYSCTL_UINT  2
+#define SYSCTL_ULONG 3
+
+struct userns;
+
+/*
+ * A numeric /proc/sys file a part of the kernel adds from its own files
+ * (`sysctl_register`), read and written as Linux's handler of its `kind`
+ * reads and writes, and owned by root. A file under /proc/sys/user is a
+ * user namespace's, which a process privileged in that namespace writes,
+ * and one under /proc/sys/net a holder of CAP_NET_ADMIN writes, as procfs
+ * judges the files of the table (`sysctl_may`).
+ */
+struct sysctl_def {
+    /* Its path under /proc/sys, "user/max_user_namespaces": the directories
+     * the table lacks are made, and the last name is the file's. */
+    const char *path;
+    unsigned mode; /* 0644 for a file a write sets, 0444 for one only read */
+    int kind;      /* SYSCTL_INT, SYSCTL_UINT or SYSCTL_ULONG */
+    long min;      /* the least value a write may store */
+    long max;      /* the most */
+    /* The value now, for a reader of the user namespace `uns`, that of the
+     * /proc it reads through. */
+    long (*get)(struct userns *uns);
+    /* Store `v`, from `min` to `max`, for a writer of `uns`: 0 or a
+     * negative errno, which the write returns. NULL for a file only read. */
+    int (*set)(struct userns *uns, long v);
+};
+
+/* The most entries registered files and the directories they need take. */
+#define SYNTH_SYS_REGISTERED_MAX 128
+
+/**
+ * Add the file `def` describes to /proc/sys, with each directory of its
+ * path the table lacks; `def` is kept, and must last. Called at boot, before
+ * process 1 runs, from a part's start (component.h). Returns 0; -EEXIST for
+ * a path the table has, or a directory of its path that is a file; -EINVAL
+ * for an empty name, a mode with no read bit or a kind that is no
+ * SYSCTL_; or -ENOSPC past SYNTH_SYS_REGISTERED_MAX entries.
+ */
+int sysctl_register(const struct sysctl_def *def);
+
+/** The definition of the registered file entry `entry`, or NULL for an
+ * entry of the table or a directory. */
+const struct sysctl_def *synth_sys_def(int entry);
+
+struct procfs_text;
+
+/*
+ * A file of each /proc/<pid> and /proc/<pid>/task/<tid> that a part of the
+ * kernel adds from its own files (`proc_file_register`): its text is made
+ * at the open, as each of the table's is, read-only and of mode 0444.
+ */
+struct proc_file_def {
+    const char *name;
+    /* Append the text of the file of the process or thread `pid` to `t`,
+     * with the appenders of procfs.h. Returns 0, or a negative errno that
+     * the open returns. */
+    int (*show)(struct procfs_text *t, int pid);
+};
+
+/* The kinds of the registered files of a process: SYNTH_PROC_REGISTERED and
+ * up, in the order registered, past every SYNTH_PROC_ above. */
+#define SYNTH_PROC_REGISTERED     200
+#define SYNTH_PROC_REGISTERED_MAX 16
+
+/**
+ * Add the file `def` describes to each process's directory and each
+ * thread's; `def` is kept, and must last. Called at boot, before process 1
+ * runs, from a part's start (component.h). Returns 0, -EEXIST for a name a
+ * process's directory has, or -ENOSPC past SYNTH_PROC_REGISTERED_MAX.
+ */
+int proc_file_register(const struct proc_file_def *def);
+
+/** The definition of the registered file kind `procfile`, or NULL. */
+const struct proc_file_def *synth_proc_def(int procfile);
 
 /** The path in /proc/net of the file of origin `origin`: one that
  * `synth_net_file` gives, or SYNTH_PROC_NETSTAT_RT or SYNTH_PROC_NETSTAT_ARP,
@@ -832,12 +945,6 @@ void synth_sys_path(int node, int key, char *out, int cap);
  * writes it. Its length, or -ENOENT for a device or a target that is gone.
  * Both readlink(2) and the path walk read a /sys link through it. */
 int synth_sys_readlink(const struct vpath *vp, char *out, int cap);
-
-/* The target of /dev/log, where a syslog daemon binds its socket: a
- * directory every system image has writable, as systemd's /dev/log leads
- * under /run. BusyBox's syslogd follows the link before it binds, and a
- * client's connect and send follow it to the socket. */
-#define SYNTH_DEV_LOG_TARGET "/var/run/log"
 
 /* Whether a classified kind is a node of /dev, /proc or /sys. */
 #define VNODE_IS_SYNTH(kind) ((kind) != VNODE_KRFFS)

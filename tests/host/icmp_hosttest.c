@@ -10,7 +10,10 @@
 #include "network/ip/ip.h"
 #include "network/core/byteorder.h"
 #include "network/net.h"
+#include "network/socket/raw.h"
+#include "network/socket/socket.h"
 #include "network/tcp/tcp.h"
+#include "network/udp/udp.h"
 #include "lib/kstring.h"
 #include "proc/process.h"
 #include "proc/wait_queue.h"
@@ -99,7 +102,7 @@ void klog(int level, const char *subsystem, const char *format, ...)
     (void)format;
 }
 
-/** No checksum is checked by the receiving path in this model. */
+/** Accept every checksum in this model. */
 uint16_t ip_checksum(const uint8_t *buf, uint16_t len)
 {
     (void)buf;
@@ -236,12 +239,33 @@ static void frag_needed(uint8_t proto, uint16_t sport, uint32_t seq, uint16_t mt
 }
 
 /** No row receives a UDP error. */
-void udp_refused(uint16_t port, uint32_t ip, uint16_t peer)
+void udp_error(net_addr_t local, net_addr_t remote, net_addr_t offender, const uint8_t *data,
+               uint16_t len, const struct net_rxerror *error)
 {
-    (void)port;
-    (void)ip;
-    (void)peer;
+    (void)local;
+    (void)remote;
+    (void)offender;
+    (void)data;
+    (void)len;
+    (void)error;
     CHECK(0, "no UDP error");
+}
+
+/** No row receives an error about an ICMP socket. */
+void raw_icmp_error(net_addr_t local, const struct sock_dgram *quote, const uint8_t *msg,
+                    uint16_t len)
+{
+    (void)local;
+    (void)quote;
+    (void)msg;
+    (void)len;
+    CHECK(0, "no ICMP socket error");
+}
+
+/** No device is needed for this model's loopback. */
+uint32_t socket_rx_ifindex(void)
+{
+    return 0;
 }
 
 /** No ICMP datagram socket holds an echo identifier in this model. */

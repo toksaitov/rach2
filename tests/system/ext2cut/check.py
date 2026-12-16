@@ -1,0 +1,812 @@
+#!/usr/bin/env python3
+"""check.py: run a case of the ext2cut suite, ext2's order of writes through
+power cuts that lose what the disk had not flushed.
+
+A case boots Rach2 with a RAM root whose process 1 is load.c and a fresh ext2
+volume as its only disk, behind QEMU's blklogwrites driver, which logs each
+write and each flush the guest sends the disk. The cases `tree` and `mix`
+make and remove many directories with a small file each on a volume of the
+installed root's features, the second with a loop of temporary files beside
+them. The case `locks` writes many files each behind a lock file, made before
+the file and removed after it, then given a byte that tells a waiter it is
+stale, as Nix writes its store, so that each removal has newer names behind
+it in its block and frees an inode the next file takes, and a block whose
+free the mount keeps. In the cases `names` and `names-mix` hundreds of new
+names still wait in the cache when the removals begin, from the last name
+back, and a short queue keeps the disk's requests small, so that a removal's
+write has a long way of blocks before it. The case `moves` moves synced files
+and directories into directories made a moment before, by rename and by link,
+with no sync between. The case `sizes` cuts synced files inside their block
+and makes them longer again, then syncs the file beside each, and takes two
+files past 2 GiB in two processes, on a volume without `large_file`. The case
+`saves` syncs 300 files and saves each three times as an editor does, written
+to a second name and renamed over the first, with an fsync before the rename
+in every other save and a directory's fsync now and then; each file must be
+there at every cut from its first sync on, with one of its generations whole.
+The cases of ops.c run four processes, each drawing operations from the seed:
+files written, grown, overwritten in place, truncated and replaced, with a
+block behind each level of pointer blocks; renames in a directory and between
+two, over a file and over an empty directory; hard links; short and long
+symbolic links; extended attributes, among them a block that files of the
+volume share, some of which go; O_TMPFILE files named or not; files removed
+while open; directories up to three deep, new ones among them into which
+synced files and directories move by rename and by link; with fsync,
+fdatasync, a directory's fsync and sync between; and at their end one process
+adds files as Nix adds store paths through a remount read-only and back, a
+fill to ENOSPC and, in `ops-root`, a mount stopped by a failed read of the
+inode table block of /trap, so that ext2 keeps frees through each (`coda` of
+ops.c). `ops` runs them on a volume of the data partition's features,
+`ops-root` on one of the root's behind a queue of 4, `ops-pressure` on an
+AHCI disk with 96 MiB of memory and a hog of 40 MiB in it, the flusher waking
+every 50 ms, and `ops-moves` runs the moves alone. Each case has a shape of
+the machine and the volume (SHAPE): the guest's memory and processors, the
+disk's bus and queue, and the volume's features, size, groups and inodes.
+
+Each time the guest names a synced file, with its size and the digest of its
+bytes, and before it changes one or moves it to another name, which waits for
+the host's answer, this script notes how far the log had come, so that
+replay.py knows when each file must be on the disk as it was synced, and
+under which names; and before it renames a directory, so that the directory
+may have both names from then on. The guest unmounts the volume and powers
+off; e2fsck -fn must then find the volume clean, and replay.py judges the
+cuts, for the cases of ops.c a cut after each write among them.
+
+The case `mount` boots instead a volume one such cut left, kept beside this
+script, and mounts it writable, as the installed system mounts its volumes at
+boot, so that the kernel's check runs first. The cut is one of a kernel that
+wrote inode tables before the bitmaps that mark their inodes and blocks
+(28bb37f6e, the load of `cut.n=1000 cut.rounds=2 cut.every=1002`, 500
+directories to a directory, removed from the last back, on a queue of 4,
+seed 6315, the cut at entry 2255): new directories whose names had not
+reached the disk have their inodes and blocks in use with their bits clear.
+The check must mount the volume writable with every file there with its
+bytes and leave only what a stop may leave, such inodes among them; then the
+guest fills the volume's inodes and blocks, which would give out again any
+the check left clear, and the volume is judged again, with the same inodes
+that no name reaches.
+
+The cases `rename_i686` and `rename_x86_64` boot, on each architecture,
+volumes that a stop in the rename of a directory left with both its names,
+kept beside this script: cuts of #6319's load of many operations on the
+released kernel (090bd7d9e, the data partition's features, seeds 1 and 4),
+`rename-SEED-ENTRY.img.xz`, one renamed in its directory, one between two
+whose `..` names the new, one between two whose `..` names the old. Beside
+them are two volumes with the new name alone and the `..` of the old
+directory, which never named it, since the old name had not reached the disk:
+kills of that load's renames of directories on a kernel of #6317 (ded8e7ec0,
+seeds 1 and 3), `oldparent-SEED-ENTRY.img.xz`, the second with an old
+directory that no name reaches either; a volume with the new name alone in a
+new directory whose own name, and its parent's, had not reached the disk, a
+cut of #6319's load of directory moves on e3b3f5b8d (seed 1),
+`movein-SEED.img.xz`; a volume of nested mkdirs whose first directory holds
+the second while its own name had not reached the disk, a kill of the load of
+many operations narrowed to mkdir, create, movenew, fsync and sync on a kernel
+of #6317 (da86039c5, seed 1), `nested-SEED-ENTRY.img.xz`; and one volume of
+damage that no stop leaves but that the check settles too,
+`damage-below.img.xz`, a directory named again below itself. Each must mount
+writable with every directory the root reaches named once, its `..` naming
+that directory's parent, every count matching its names, every inode that a
+name reached before still reached with the same bytes, and nothing for e2fsck
+-fn but what a stop may leave; and so must the volume of a kill before each
+write of that mount, which cuts its repair short. Two volumes of damage that
+the check does not settle must still mount read-only: `damage-loop.img.xz`,
+two directories naming each other with no path from the root, and
+`damage-dotdot.img.xz`, a directory named in two whose `..` names a third.
+
+Usage: python3 -I tests/system/ext2cut/check.py --list
+       python3 -I tests/system/ext2cut/check.py [--keep] [--patient]
+           [--kernel FILE] [--seed S] [--jobs N] [--kills] [--words WORDS]
+           [--shape KEY=VALUE] CASE ...
+
+The cases run in order; `--list` names them. Each prints `ext2cut: CASE:
+pass` or `ext2cut: CASE: fail: WHY`, and the status is 0 when all passed. A
+failed case's directory is kept, with the console, the log, the volume before
+and after, the notes and the case's words and shape, from which `replay.py
+--seed S DIR` cuts again, or for `mount` the console and the volume as the
+cut left it and as it is now, and for a `rename` case those of each volume;
+`--keep` keeps the others too. `--kernel` boots another kernel than the
+build's. `--seed` draws the load's operations and the cuts, 6315 unless
+given; `--jobs` is the replay's processes, 4 unless given; `--kills` adds a
+cut after each write that keeps every write before it. `--words` adds the
+kernel's arguments of the load, which take the place of the case's own, and
+`--shape` changes one key of the shape, as `--shape queue=4` or `--shape
+bus=ahci`. `--arch i686` boots the cases on i686, with that build's kernel
+and root, but for those of a rename, which their names choose. A machine
+that says nothing for SILENCE seconds fails its case, unless `--patient`
+leaves the end of a stuck machine to whoever runs the script.
+
+It needs `make ARCH=x86_64 rach2 build/x86_64/images/ext2cut-test.krffs`,
+qemu-system-x86_64, mke2fs, e2fsck and, for a shared attribute block,
+debugfs, and for `rename_i686` and `--arch i686` `make ARCH=i686 rach2
+build/images/ext2cut-test.krffs` and qemu-system-i386. QEMU's accelerator is
+the one RACH2_QEMU_ACCEL names, or else KVM when /dev/kvm is there and TCG
+when not.
+"""
+
+import lzma
+import os
+import re
+import resource
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import zlib
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.dont_write_bytecode = True
+sys.path.insert(0, HERE)
+import replay  # noqa: E402  pylint: disable=wrong-import-position
+
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
+# Each architecture's build directory and QEMU.
+ARCHES = {"i686": ("build", "qemu-system-i386"), "x86_64": ("build/x86_64", "qemu-system-x86_64")}
+SILENCE = 300
+# The most address space of each process of replay.py, in bytes: a judge that
+# grows past it fails at once and does not take the host's memory.
+JUDGE_MEMORY = 8 << 30
+# Where the guest mounts the volume, load.c's VOLUME.
+GUEST_MOUNT = "/v"
+VOLUME_MIB = 64
+# The installed root's features, as tools/image/mkext2.sh makes its volume.
+PROFILE = ("sparse_super,large_file,filetype,^dir_index,resize_inode,^ext_attr,^has_journal,"
+           "^extent,^64bit,^flex_bg,^metadata_csum,^huge_file,^dir_nlink,extra_isize")
+# The features and inode ratio of the Lenovo's data partition, which
+# rach2-install makes with `mke2fs -t ext2 -T huge`.
+DATA = ("sparse_super,large_file,filetype,dir_index,resize_inode,ext_attr,^has_journal,"
+        "^extent,^64bit,^flex_bg,^metadata_csum,^huge_file,^dir_nlink,extra_isize")
+# The root's features without `large_file`, which mke2fs sets for the size
+# of the resize inode, and so without that inode.
+SMALL = PROFILE.replace("large_file", "^large_file").replace("resize", "^resize")
+UUID = "6315e2c0-7000-4000-8000-000000006315"
+# The value of the attribute that the files of /x share in one block, as
+# replay.py knows it.
+SHARED_VALUE = (b"shared " * 40)[:200]
+
+# The machine and its volume, as each case changes them: the guest's memory
+# in MiB and its processors; the virtio queue's size, or QEMU's; the disk's
+# bus, virtio or ahci; the volume's features, the root's, the data
+# partition's or SMALL, its size in MiB, its blocks to a group and its
+# inodes, or mke2fs's; how many files of /x share an attribute block; and
+# whether the volume has /trap, whose inode table block QEMU fails the first
+# read of, so that ops.c's `coda` stops the mount there (`make_trap`), on a
+# volume of 8192 inodes unless `inodes` says otherwise.
+SHAPE = {"memory": 256, "cpus": 2, "queue": 0, "bus": "virtio", "volume": "root",
+         "mib": VOLUME_MIB, "group": 0, "inodes": 0, "share": 0, "trap": 0}
+
+# The load of ops.c: four processes of 300 operations each, with 300 and 600
+# names more in two of its directories, which then take 2 and 3 blocks, and
+# the frees ext2 keeps at its end (`coda`); and the same processes moving
+# synced files alone.
+OPS = "cut.load=ops cut.procs=4 cut.ops=300 cut.fill0=300 cut.fill1=600 cut.coda"
+MOVES = ("cut.load=ops cut.procs=4 cut.ops=200 cut.only=create,fsync,movenew,link,unlink,"
+         "replace,rename,overdir,mkdir,rmdir,sync")
+
+# Each case: the kernel's arguments for the load, its shape where it differs
+# from SHAPE, and whether replay.py cuts it after each write too (--kills).
+CASES = {
+    "tree": ("cut.n=1000 cut.rounds=2 cut.every=50", {}, False),
+    "mix": ("cut.n=600 cut.rounds=2 cut.every=40 cut.mix", {}, False),
+    "names": ("cut.n=1000 cut.rounds=2 cut.every=1002 cut.group=500 cut.back",
+              {"memory": 1024, "queue": 4}, False),
+    "names-mix": ("cut.n=1000 cut.rounds=2 cut.every=1002 cut.group=500 cut.back cut.mix",
+                  {"memory": 1024, "queue": 4}, False),
+    "moves": ("cut.moves=180", {}, False),
+    "locks": ("cut.n=1000 cut.rounds=2 cut.every=50 cut.locks", {}, False),
+    "sizes": ("cut.sizes=24", {"volume": "small"}, False),
+    "saves": ("cut.saves=300", {}, True),
+    "ops": (OPS, {"volume": "data", "share": 4}, True),
+    "ops-root": (OPS, {"queue": 4, "trap": 1}, True),
+    "ops-pressure": (OPS + " cut.hog=40 cut.flusher",
+                     {"volume": "data", "share": 4, "memory": 96, "bus": "ahci"}, True),
+    "ops-moves": (MOVES, {"volume": "data", "share": 4}, True),
+}
+
+# Each case of a volume a cut left: its image beside this script, compressed
+# by xz, and the directories to a directory of the load that made it.
+IMAGES = {
+    "mount": ("cut-6315-2255.img.xz", 500),
+}
+
+# Each case of a directory's rename cut short: its architecture.
+RENAMES = {"rename_i686": "i686", "rename_x86_64": "x86_64"}
+# The volumes a stop in a rename or in nested mkdirs left, with the damage
+# the check settles as it settles them, and the damage that must stop the
+# check; and what e2fsck -fn says of each directory to be settled: its
+# second name, a `..` that does not name the directory of its one name, or
+# no name at all.
+STOPPED = ("rename-1-3609.img.xz", "rename-4-1812.img.xz", "rename-4-5307.img.xz",
+           "oldparent-1-48.img.xz", "oldparent-3-48.img.xz", "movein-1.img.xz",
+           "nested-1-245.img.xz", "damage-below.img.xz")
+DAMAGED = ("damage-loop.img.xz", "damage-dotdot.img.xz")
+SETTLE = re.compile(r"^(Entry .* is a link to directory .*|"
+                    r"'\.\.' in /.* \(\d+\) is .* \(\d+\), should be /.* \(\d+\)\.|"
+                    r"Unconnected directory inode \d+ \(was in .*\))$", re.M)
+
+
+class Failed(Exception):
+    """A case's failure, with its reason."""
+
+
+def accel():
+    """QEMU's accelerator for this host."""
+    named = os.environ.get("RACH2_QEMU_ACCEL")
+    if named:
+        return named
+    return "kvm" if os.access("/dev/kvm", os.R_OK | os.W_OK) else "tcg"
+
+
+def hold_judge():
+    """Hold the process about to run replay.py, and the pool it forks, to
+    JUDGE_MEMORY of address space each."""
+    resource.setrlimit(resource.RLIMIT_AS, (JUDGE_MEMORY, JUDGE_MEMORY))
+
+
+def run(argv, **kw):
+    """Run a tool of e2fsprogs with its output kept; raise Failed when it
+    fails."""
+    env = dict(os.environ, E2FSPROGS_FAKE_TIME="1700000000", LC_ALL="C",
+               E2FSCK_CONFIG="/dev/null")
+    p = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, check=False, **kw)
+    if p.returncode != 0:
+        raise Failed("%s exits %d: %s" % (argv[0], p.returncode,
+                                           p.stdout.decode("latin-1").strip()[-300:]))
+    return p.stdout.decode("latin-1")
+
+
+def make_volume(work, path, shape):
+    """Make at `path` the volume a case of `shape` starts from; return the
+    first sector of /trap's inode table block when the shape has /trap, or
+    None."""
+    argv = ["mke2fs", "-q", "-F", "-t", "ext2", "-b", "4096", "-I", "256", "-U", UUID,
+            "-E", "hash_seed=" + UUID]
+    if shape["volume"] == "data":
+        argv += ["-O", DATA, "-i", "65536"]
+    else:
+        argv += ["-O", SMALL if shape["volume"] == "small" else PROFILE]
+    if shape["group"]:
+        argv += ["-g", str(shape["group"])]
+    if shape["inodes"]:
+        argv += ["-N", str(shape["inodes"])]
+    elif shape["trap"]:
+        argv += ["-N", "8192"]
+    run(argv + [path, "%dM" % shape["mib"]])
+    if shape["share"]:
+        share_block(work, path, shape["share"])
+    return make_trap(work, path) if shape["trap"] else None
+
+
+def make_trap(work, path):
+    """Give the volume at `path` the empty file /trap on its last inode and
+    return the first sector of 512 bytes of its inode table block. The load
+    must read that block first through /trap: the cache reads up to 32
+    blocks ahead of a run of misses and passes over a failed read ahead, so
+    the block lies far past the table blocks of the inodes the load uses."""
+    ino = int(re.search(r"^Inode count:\s+(\d+)$", run(["debugfs", "-R", "stats", path]),
+                        re.M).group(1))
+    script = os.path.join(work, "debugfs.in")
+    with open(script, "w") as f:
+        f.write("seti <%d>\nsif <%d> mode 0100644\nsif <%d> links_count 1\nln <%d> trap\n"
+                % (ino, ino, ino, ino))
+    run(["debugfs", "-w", "-f", script, path])
+    os.unlink(script)
+    # debugfs leaves the free counts to e2fsck, which exits 1 having fixed them.
+    p = subprocess.run(["e2fsck", "-fy", path], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, check=False,
+                       env=dict(os.environ, LC_ALL="C", E2FSCK_CONFIG="/dev/null"))
+    if p.returncode not in (0, 1):
+        raise Failed("e2fsck -fy exits %d after /trap was made" % p.returncode)
+    run(["e2fsck", "-fn", path])
+    at = re.search(r"located at block (\d+),", run(["debugfs", "-R", "imap <%d>" % ino, path]))
+    if not at:
+        raise Failed("debugfs does not place inode %d" % ino)
+    return int(at.group(1)) * 4096 // 512
+
+
+def share_block(work, path, n):
+    """Give the volume at `path` the files /x/x.0 to /x/x.N-1, N being `n`
+    in hex, which share one attribute block, as Linux's ext2 shares the
+    blocks of equal attributes and Rach2's never does."""
+    value = os.path.join(work, "value")
+    empty = os.path.join(work, "empty")
+    with open(value, "wb") as f:
+        f.write(SHARED_VALUE)
+    open(empty, "wb").close()
+    cmds = ["mkdir x"] + ["write %s x/x.%x" % (empty, k) for k in range(n)]
+    cmds += ["ea_set -f %s x/x.0 user.s" % value]
+    script = os.path.join(work, "debugfs.in")
+    with open(script, "w") as f:
+        f.write("\n".join(cmds) + "\n")
+    run(["debugfs", "-w", "-f", script, path])
+    acl = re.search(r"File ACL: (\d+)", run(["debugfs", "-R", "stat x/x.0", path]))
+    if not acl or acl.group(1) == "0":
+        raise Failed("debugfs gave /x/x.0 no attribute block")
+    block = int(acl.group(1))
+    with open(script, "w") as f:
+        f.write("".join("sif x/x.%x file_acl %d\nsif x/x.%x blocks 8\n" % (k, block, k)
+                        for k in range(1, n)))
+    run(["debugfs", "-w", "-f", script, path])
+    with open(path, "r+b") as f:
+        f.seek(block * 4096 + 4)
+        f.write(struct.pack("<I", n))
+    run(["e2fsck", "-fn", path])
+    for name in (value, empty, script):
+        os.unlink(name)
+
+
+def inside(path):
+    """The path the guest names, /v/NAME, as a path of the volume, /NAME."""
+    return path[len(GUEST_MOUNT):] if path.startswith(GUEST_MOUNT + "/") else path
+
+
+def boot(work, kernel, words, shape, patient, logged=True, arch="x86_64", trap=None):
+    """Boot the load on the volume of `work` on `arch` and keep its notes,
+    each line of the guest's that names a file with the size the log had
+    when it was read, and its writes in the log unless `logged` is false;
+    with `trap`, a sector, fail the first read that holds it with EIO.
+    Return the guest's lines. Raise Failed when the load does not end with
+    the volume unmounted."""
+    disk = os.path.join(work, "disk.img")
+    log = os.path.join(work, "log")
+    if shape["bus"] == "ahci":
+        device = ["-device", "ahci,id=ahci", "-device", "ide-hd,drive=cut,bus=ahci.0"]
+    else:
+        device = ["-device", "virtio-blk-pci,drive=cut" +
+                  (",queue-size=%d" % shape["queue"] if shape["queue"] else "")]
+    image = "image" if trap is not None else "disk" if logged else "cut"
+    drive = ["-blockdev", "driver=file,filename=%s,node-name=%s" % (disk, image)]
+    if trap is not None:
+        # blkdebug's rule waits for the event that the raw node above it sends.
+        drive += ["-blockdev", "driver=blkdebug,image=image,node-name=fails,"
+                               "inject-error.0.event=read_aio,inject-error.0.iotype=read,"
+                               "inject-error.0.sector=%d,inject-error.0.once=on,"
+                               "inject-error.0.errno=5" % trap,
+                  "-blockdev", "driver=raw,file=fails,node-name=%s" % ("disk" if logged else "cut")]
+    if logged:
+        open(log, "wb").close()
+        drive += ["-blockdev", "driver=file,filename=%s,node-name=log" % log,
+                  "-blockdev", "driver=blklogwrites,file=disk,log=log,log-sector-size=512,"
+                               "node-name=cut"]
+    build, program = ARCHES[arch]
+    root = os.path.join(REPO, build, "images/ext2cut-test.krffs")
+    argv = [program, "-accel", accel(), "-cpu", "max", "-m", str(shape["memory"]),
+            "-smp", str(shape["cpus"]), "-nodefaults", "-display", "none", "-no-reboot",
+            "-serial", "stdio", "-monitor", "none", "-kernel", kernel, "-initrd", root,
+            "-append", "console=ttyS0 panic=-1 " + words] + drive + device
+    console = open(os.path.join(work, "console"), "ab")
+    notes = open(os.path.join(work, "notes"), "a")
+    qemu = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT)
+    said = []
+    pending = b""
+    try:
+        while True:
+            ready, _, _ = select.select([qemu.stdout], [], [], None if patient else SILENCE)
+            if not ready:
+                raise Failed("the machine said nothing for %d s" % SILENCE)
+            chunk = os.read(qemu.stdout.fileno(), 65536)
+            if not chunk:
+                break
+            console.write(chunk)
+            pending += chunk
+            *lines, pending = pending.split(b"\n")
+            for raw in lines:
+                line = raw.decode("latin-1").strip()
+                if not line.startswith("ext2cut: "):
+                    continue
+                said.append(line)
+                word = line.split()
+                if word[1] == "synced" and len(word) == 6:
+                    size = os.stat(log).st_size
+                    notes.write("synced %s %s %s %s %d\n"
+                                % (word[2], inside(word[3]), word[4], word[5], size))
+                    notes.flush()
+                elif word[1] in ("change", "move", "dirmove") and len(word) in (3, 4):
+                    size = os.stat(log).st_size
+                    notes.write("%s %s %d\n"
+                                % (word[1], " ".join(inside(w) for w in word[2:]), size))
+                    notes.flush()
+                    qemu.stdin.write(b"g\n")
+                    qemu.stdin.flush()
+    finally:
+        if qemu.poll() is None:
+            qemu.kill()
+        qemu.wait()
+        console.close()
+        notes.close()
+    for line in said:
+        if line.startswith("ext2cut: fail"):
+            raise Failed(line[len("ext2cut: "):])
+    if "ext2cut: unmounted" not in said:
+        raise Failed("the load did not unmount the volume; QEMU exits %d" % qemu.returncode)
+    return said
+
+
+def run_case(name, work, kernel, seed, patient, more, changes, jobs, kills, arch="x86_64"):
+    """Run case `name` in the directory `work` on `arch`, with the kernel's
+    arguments `more` added and the shape's `changes` made; raise Failed on a
+    fault."""
+    words, own, always = CASES[name]
+    kills = kills or always
+    shape = dict(SHAPE, **own)
+    shape.update(changes)
+    words = "%s cut.seed=%d%s %s" % (words, seed, " cut.trap" if shape["trap"] else "", more)
+    with open(os.path.join(work, "case"), "w") as f:
+        f.write("%s: %s; %s\n" % (name, words.strip(),
+                                    ", ".join("%s=%s" % kv for kv in sorted(shape.items()))))
+    base = os.path.join(work, "base.img")
+    trap = make_volume(work, base, shape)
+    shutil.copyfile(base, os.path.join(work, "disk.img"))
+    boot(work, kernel, words, shape, patient, arch=arch, trap=trap)
+    p = subprocess.run(["e2fsck", "-fn", os.path.join(work, "disk.img")],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, check=False,
+                       env=dict(os.environ, LC_ALL="C", E2FSCK_CONFIG="/dev/null"))
+    if trap is not None and p.returncode in (0, 4):
+        # The stop keeps the error bit for e2fsck, and the frees the mount
+        # kept leave their blocks taken, as a cut may.
+        bad = replay.judge_fsck(p.stdout.decode("latin-1"))
+        if bad:
+            raise Failed("e2fsck -fn on the volume unmounted: %s" % bad[0])
+    elif p.returncode != 0:
+        raise Failed("e2fsck -fn exits %d on the volume unmounted: %s"
+                     % (p.returncode, p.stdout.decode("latin-1").splitlines()[-1]))
+    with open(os.path.join(work, "replay.out"), "w") as out:
+        # Its own group, so that an end of this script ends its pool too, and
+        # each of its processes held to JUDGE_MEMORY.
+        p = subprocess.Popen([sys.executable, "-B", "-I", os.path.join(HERE, "replay.py"),
+                              "--seed", str(seed), "--jobs", str(jobs)]
+                             + (["--kills"] if kills else []) + [work],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             start_new_session=True, preexec_fn=hold_judge)
+        try:
+            text = p.communicate()[0].decode("latin-1")
+        finally:
+            if p.poll() is None:
+                os.killpg(p.pid, signal.SIGTERM)
+                p.wait()
+        out.write(text)
+    sys.stdout.write("".join("  " + line + "\n" for line in text.splitlines()))
+    if p.returncode != 0:
+        last = text.splitlines()[-1] if text else "replay.py said nothing"
+        raise Failed(last[len("replay: fail: "):] if last.startswith("replay: fail: ") else last)
+
+
+def fsck(path):
+    """The lines of e2fsck -fn on the volume at `path` that a stop may not
+    leave, as replay.py judges them, and the inodes it finds no name
+    reaches."""
+    p = subprocess.run(["e2fsck", "-fn", path], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False,
+                       env=dict(os.environ, LC_ALL="C", E2FSCK_CONFIG="/dev/null"))
+    output = p.stdout.decode("latin-1")
+    orphans = re.findall(r"^Unattached (?:zero-length )?inode (\d+)|"
+                         r"^Unconnected directory inode (\d+)", output, re.M)
+    return replay.judge_fsck(output), {int(a or b) for a, b in orphans}
+
+
+def files(path, group):
+    """The files of the volume at `path`, by path, each with its inode, size
+    and whether it holds its own bytes, and what is wrong with them."""
+    with open(path, "rb") as f:
+        img = f.read()
+    reader = replay.Reader(img, replay.Volume(img), group)
+    try:
+        return reader.walk(), reader.faults
+    except (ValueError, IndexError) as why:
+        return {}, ["the volume cannot be read: %s" % why]
+
+
+def run_image_case(name, work, kernel, patient, arch="x86_64"):
+    """Run the case `name` of IMAGES in the directory `work` on `arch`:
+    mount the volume once, as the installed system does at boot, and then
+    once to fill it, each time judging it; raise Failed on a fault."""
+    image, group = IMAGES[name]
+    disk = os.path.join(work, "disk.img")
+    with lzma.open(os.path.join(HERE, image)) as src, open(disk, "wb") as dst:
+        shutil.copyfileobj(src, dst)
+    shutil.copyfile(disk, os.path.join(work, "cut.img"))
+    bad, _ = fsck(disk)
+    if not any(re.match(r"(Block|Inode) bitmap differences: .*\+", line) for line in bad):
+        raise Failed("e2fsck -fn finds no bit clear in use on the image: %s" % bad)
+    before, faults = files(disk, group)
+    if faults:
+        raise Failed("the image: %s" % faults[0])
+    kept = None
+    for words in ("cut.check", "cut.check cut.fill"):
+        console = os.path.join(work, "console")
+        start = os.path.getsize(console) if os.path.exists(console) else 0
+        said = boot(work, kernel, words, SHAPE, patient, logged=False, arch=arch)
+        with open(console, "rb") as f:
+            f.seek(start)
+            for line in f.read().decode("latin-1").splitlines():
+                if "ext2: check" in line:
+                    print("  %s: %s" % (words, line.strip()))
+        if "ext2cut: mounted writable" not in said:
+            raise Failed("%s: the volume mounted read-only" % words)
+        bad, orphans = fsck(disk)
+        if bad:
+            raise Failed("%s: e2fsck -fn: %s" % (words, bad[0]))
+        # An inode or a block the check left clear goes to the fill.
+        if kept is not None and orphans != kept:
+            raise Failed("%s: the inodes no name reaches were %s, and are now %s"
+                         % (words, sorted(kept), sorted(orphans)))
+        kept = orphans
+        after, faults = files(disk, group)
+        if faults:
+            raise Failed("%s: %s" % (words, faults[0]))
+        for path, was in sorted(before.items()):
+            if after.get(path) != was:
+                raise Failed("%s: %s, inode %d of %d bytes, is now %s"
+                             % (words, path, was[0], was[1], after.get(path)))
+        filled = "".join("; " + x[len("ext2cut: "):] for x in said if "filled" in x)
+        print("  %s: %d files there with their bytes, %d inodes no name reaches%s"
+              % (words, len(before), len(orphans), filled))
+
+
+def blocks_of(reader, ptrs, size):
+    """The blocks that an inode's pointers `ptrs` name below `size` bytes,
+    by number in the file, through every level of pointer blocks."""
+    per = reader.vol.bsize // 4
+    need = (size + reader.vol.bsize - 1) // reader.vol.bsize
+    out = {}
+
+    def walk(b, level, first):
+        if b == 0 or first >= need:
+            return
+        if level == 0:
+            out[first] = b
+            return
+        span = per ** (level - 1)
+        for n, child in enumerate(struct.unpack_from("<%dI" % per, reader.block(b), 0)):
+            walk(child, level - 1, first + n * span)
+
+    for n in range(12):
+        walk(ptrs[n], 0, n)
+    for level in (1, 2, 3):
+        walk(ptrs[11 + level], level, 12 + sum(per ** k for k in range(1, level)))
+    return out
+
+
+def names(path):
+    """Read the volume at `path` from the root, as no load in particular
+    made it. Return each inode an entry reaches with the (directory, name)
+    of its entries; each directory's `..`; and each inode reached with its
+    mode, its link count and, but for a directory, the CRC of its size,
+    pointers and blocks."""
+    with open(path, "rb") as f:
+        img = f.read()
+    reader = replay.Reader(img, replay.Volume(img))
+    bs = reader.vol.bsize
+    named, dotdot, nodes = {}, {}, {}
+    seen, todo = {2}, [2]
+    while todo:
+        d = todo.pop()
+        _, size, _, ptrs = reader.inode(d)[:4]
+        for n, b in sorted(blocks_of(reader, ptrs, size).items()):
+            block = reader.block(b)
+            at = 0
+            while at < len(block):
+                ino, rec, length = struct.unpack_from("<IHB", block, at)
+                if rec < 8 or at + rec > bs:
+                    raise ValueError("directory %d has a bad record at byte %d" % (d, n * bs + at))
+                name = block[at + 8:at + 8 + length].decode("latin-1")
+                if name == "..":
+                    dotdot[d] = ino
+                elif ino != 0 and name != ".":
+                    named.setdefault(ino, []).append((d, name))
+                    if ino not in seen:
+                        seen.add(ino)
+                        if reader.inode(ino)[0] & 0xF000 == 0x4000:
+                            todo.append(ino)
+                at += rec
+    for ino in seen:
+        mode, size, links, ptrs = reader.inode(ino)[:4]
+        crc = 0
+        if mode & 0xF000 != 0x4000:
+            crc = zlib.crc32(struct.pack("<Q15I", size, *ptrs))
+            try:
+                for n, b in sorted(blocks_of(reader, ptrs, size).items()):
+                    crc = zlib.crc32(struct.pack("<Q", n) + reader.block(b), crc)
+            except ValueError:
+                # A file not synced may name a block past the volume.
+                crc = -crc - 1
+        nodes[ino] = (mode, links, crc)
+    return named, dotdot, nodes
+
+
+def judge_names(before, after):
+    """What is wrong with the names of a volume after a mount, `after`,
+    read by `names`, against those before it, `before`: an inode reached
+    before and not after, or changed; a directory with other than one name,
+    or whose `..` does not name the directory of its name; a link count
+    that does not match the names."""
+    named0, _, nodes0 = before
+    named, dotdot, nodes = after
+    bad = []
+    for ino, (mode, _, crc) in sorted(nodes0.items()):
+        if ino not in nodes:
+            bad.append("inode %d, named %s, is reached no more" % (ino, named0.get(ino)))
+        elif (nodes[ino][0], nodes[ino][2]) != (mode, crc):
+            bad.append("inode %d, named %s, has changed" % (ino, named0.get(ino)))
+    subdirs = {}
+    for ino, where in named.items():
+        if nodes[ino][0] & 0xF000 == 0x4000:
+            for d, _ in where:
+                subdirs[d] = subdirs.get(d, 0) + 1
+    for ino, where in sorted(named.items()):
+        mode, links, _ = nodes[ino]
+        if mode & 0xF000 == 0x4000:
+            want = 2 + subdirs.get(ino, 0)
+            if len(where) != 1:
+                bad.append("directory %d has %d names, %s" % (ino, len(where), where))
+            elif dotdot.get(ino) != where[0][0]:
+                bad.append("directory %d is named in %d and its .. is %s"
+                           % (ino, where[0][0], dotdot.get(ino)))
+        else:
+            want = len(where)
+        if links != want:
+            bad.append("inode %d has a link count of %d and %d names" % (ino, links, want))
+    return bad
+
+
+def unpack(image, work):
+    """Make `work` and write in it, as disk.img and cut.img, the volume
+    of `image`, a file beside this script compressed by xz. Return the
+    path of cut.img."""
+    os.makedirs(work)
+    disk = os.path.join(work, "disk.img")
+    with lzma.open(os.path.join(HERE, image)) as src, open(disk, "wb") as dst:
+        shutil.copyfileobj(src, dst)
+    cut = os.path.join(work, "cut.img")
+    shutil.copyfile(disk, cut)
+    return cut
+
+
+def run_rename_case(name, work, kernel, patient):
+    """Run the case `name` of RENAMES in the directory `work`: mount each
+    volume of STOPPED, and each volume of a kill in that mount's writes,
+    which must leave each directory the root reaches one name and a `..` that
+    names its parent, with all that the names reached; and each of DAMAGED,
+    which must mount read-only. Raise Failed on a fault."""
+    arch = RENAMES[name]
+    for image in STOPPED:
+        sub = os.path.join(work, image[:-len(".img.xz")])
+        cut = unpack(image, sub)
+        disk = os.path.join(sub, "disk.img")
+        p = subprocess.run(["e2fsck", "-fn", cut], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False,
+                           env=dict(os.environ, LC_ALL="C", E2FSCK_CONFIG="/dev/null"))
+        found = SETTLE.search(p.stdout.decode("latin-1"))
+        if not found:
+            raise Failed("%s: e2fsck -fn finds no directory for the check to settle" % image)
+        before = names(cut)
+        said = boot(sub, kernel, "cut.check", SHAPE, patient, arch=arch)
+        if "ext2cut: mounted writable" not in said:
+            raise Failed("%s: the volume mounted read-only" % image)
+        bad, _ = fsck(disk)
+        bad += judge_names(before, names(disk))
+        if bad:
+            raise Failed("%s: %s" % (image, bad[0]))
+        entries, log = replay.parse(os.path.join(sub, "log"))
+        writes = [k for k, e in enumerate(entries) if not e.flush]
+        for j in writes:
+            shutil.copyfile(cut, disk)
+            with open(disk, "r+b") as f:
+                for e in entries[:j]:
+                    if not e.flush:
+                        f.seek(e.disk)
+                        f.write(bytes(e.length) if e.data is None
+                                else log[e.data:e.data + e.length])
+            said = boot(sub, kernel, "cut.check", SHAPE, patient, logged=False, arch=arch)
+            if "ext2cut: mounted writable" not in said:
+                raise Failed("%s: a kill before write %d of the repair: the volume mounted "
+                             "read-only" % (image, j))
+            bad, _ = fsck(disk)
+            bad += judge_names(before, names(disk))
+            if bad:
+                raise Failed("%s: a kill before write %d of the repair: %s" % (image, j, bad[0]))
+        print("  %s: %s; settled, and after a kill before each of the repair's %d writes"
+              % (image, found.group(1), len(writes)))
+    for image in DAMAGED:
+        sub = os.path.join(work, image[:-len(".img.xz")])
+        unpack(image, sub)
+        said = boot(sub, kernel, "cut.check", SHAPE, patient, logged=False, arch=arch)
+        if "ext2cut: mounted read-only" not in said:
+            raise Failed("%s: the check did not stop at the damage" % image)
+        print("  %s: mounted read-only" % image)
+
+
+def main(argv):
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    signal.signal(signal.SIGHUP, lambda *_: sys.exit(129))
+    keep = patient = False
+    kernel = None
+    seed = 6315
+    more = ""
+    changes = {}
+    jobs = 4
+    kills = False
+    arch = "x86_64"
+    args = list(argv)
+    while args and args[0].startswith("--"):
+        opt = args.pop(0)
+        if opt == "--list":
+            print("\n".join(list(CASES) + list(IMAGES) + list(RENAMES)))
+            return 0
+        if opt == "--keep":
+            keep = True
+        elif opt == "--patient":
+            patient = True
+        elif opt == "--kernel":
+            kernel = os.path.abspath(args.pop(0))
+        elif opt == "--seed":
+            seed = int(args.pop(0))
+        elif opt == "--words":
+            more += " " + args.pop(0)
+        elif opt == "--jobs":
+            jobs = int(args.pop(0))
+        elif opt == "--kills":
+            kills = True
+        elif opt == "--arch":
+            arch = args.pop(0)
+            if arch not in ARCHES:
+                args = []
+                break
+        elif opt == "--shape":
+            key, _, value = args.pop(0).partition("=")
+            if key not in SHAPE:
+                args = []
+                break
+            changes[key] = value if isinstance(SHAPE[key], str) else int(value)
+        else:
+            args = []
+            break
+    if not args or any(a not in CASES and a not in IMAGES and a not in RENAMES for a in args):
+        print("usage: check.py [--keep] [--patient] [--kernel FILE] [--seed S] [--jobs N]\n"
+              "           [--kills] [--words WORDS] [--shape KEY=VALUE] [--arch ARCH] CASE ...",
+              file=sys.stderr)
+        return 2
+    for name in args:
+        build = ARCHES[RENAMES.get(name, arch)][0]
+        for path in (kernel or os.path.join(REPO, build, "rach2/kernel"),
+                     os.path.join(REPO, build, "images/ext2cut-test.krffs")):
+            if not os.path.isfile(path):
+                print("ext2cut: %s: fail: %s is not built" % (name, path))
+                return 1
+    scratch = os.environ.get("TMPDIR") or os.path.join(REPO, "build/tmp")
+    os.makedirs(scratch, exist_ok=True)
+    status = 0
+    for name in args:
+        work = tempfile.mkdtemp(prefix="rach2-ext2cut-%s." % name, dir=scratch)
+        try:
+            built = kernel or os.path.join(REPO, ARCHES[RENAMES.get(name, arch)][0],
+                                           "rach2/kernel")
+            if name in RENAMES:
+                run_rename_case(name, work, built, patient)
+            elif name in IMAGES:
+                run_image_case(name, work, built, patient, arch)
+            else:
+                run_case(name, work, built, seed, patient, more, changes, jobs, kills, arch)
+        except (Failed, OSError, subprocess.CalledProcessError) as why:
+            print("ext2cut: %s: kept %s" % (name, work))
+            print("ext2cut: %s: fail: %s" % (name, why), flush=True)
+            status = 1
+            continue
+        except BaseException:
+            print("ext2cut: %s: kept %s" % (name, work), flush=True)
+            raise
+        if keep:
+            print("ext2cut: %s: kept %s" % (name, work))
+        else:
+            shutil.rmtree(work)
+        print("ext2cut: %s: pass" % name, flush=True)
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

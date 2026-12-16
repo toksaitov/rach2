@@ -80,6 +80,7 @@
 #define SO_RCVBUFFORCE 33
 #define SO_PROTOCOL    38
 #define SO_DOMAIN      39
+#define SO_COOKIE      57
 
 #define SCM_RIGHTS      1
 #define SCM_CREDENTIALS 2
@@ -467,6 +468,11 @@ int unix_snapshot(struct unix_row **rows)
     spin_unlock_irqrestore(&table_lock, flags);
     *rows = out;
     return n;
+}
+
+int unix_is_stream(const fd_entry_t *e)
+{
+    return sock_of(e)->type == SOCK_STREAM;
 }
 
 uint32_t unix_inode(const fd_entry_t *e)
@@ -2008,7 +2014,8 @@ int32_t unix_setsockopt(fd_entry_t *e, int level, int name, uintptr_t val, uint3
         s->tstamp = sock_tstamp_set(s->tstamp, name, v);
         break;
     case SO_PRIORITY:
-        if ((v < 0 || v > 6) && !cred_privileged()) {
+        if ((v < 0 || v > 6) && !proc_capable(current_proc, CAP_NET_ADMIN) &&
+            !proc_capable(current_proc, CAP_NET_RAW)) {
             rc = -EPERM;
             break;
         }
@@ -2041,6 +2048,24 @@ int32_t unix_setsockopt(fd_entry_t *e, int level, int name, uintptr_t val, uint3
     return rc;
 }
 
+/** SO_COOKIE of `s`: its inode number in 64 bits, as the sockets of the
+ * network and NETLINK_SOCK_DIAG give theirs, for a caller with room for
+ * `given` bytes. Returns 0, -EINVAL for fewer than 8, or -EFAULT. */
+static int32_t cookie_get(const struct unix_sock *s, int32_t given, uintptr_t val,
+                          uintptr_t len_ptr)
+{
+    uint64_t cookie = s->inode;
+    uint32_t n = sizeof(cookie);
+
+    if (given < (int32_t)n) {
+        return -EINVAL;
+    }
+    return copy_to_user((void __user *)val, &cookie, n) != 0 ||
+                   copy_to_user((void __user *)len_ptr, &n, sizeof(n)) != 0
+               ? -EFAULT
+               : 0;
+}
+
 int32_t unix_getsockopt(fd_entry_t *e, int level, int name, uintptr_t val, uintptr_t len_ptr)
 {
     struct unix_sock *s = sock_of(e);
@@ -2059,6 +2084,9 @@ int32_t unix_getsockopt(fd_entry_t *e, int level, int name, uintptr_t val, uintp
     }
     if (given < 0) {
         return -EINVAL;
+    }
+    if (name == SO_COOKIE) {
+        return cookie_get(s, given, val, len_ptr);
     }
     saved = spin_lock_irqsave(&s->state_lock);
     spin_lock(&s->queue_lock);
@@ -2112,12 +2140,10 @@ int32_t unix_getsockopt(fd_entry_t *e, int level, int name, uintptr_t val, uintp
         break;
     case SO_RCVTIMEO_OLD:
     case SO_RCVTIMEO_NEW:
-        ticks_timeval(s->rcvtimeo, tv);
-        n = sock_timeo_put(name, tv, out);
-        break;
     case SO_SNDTIMEO_OLD:
     case SO_SNDTIMEO_NEW:
-        ticks_timeval(s->sndtimeo, tv);
+        ticks_timeval(
+            name == SO_RCVTIMEO_OLD || name == SO_RCVTIMEO_NEW ? s->rcvtimeo : s->sndtimeo, tv);
         n = sock_timeo_put(name, tv, out);
         break;
     default:
@@ -2223,8 +2249,9 @@ static int32_t get_rights(uintptr_t data, uint32_t n, struct unix_out *out)
 }
 
 /** The credentials of an SCM_CREDENTIALS message at `data` into `out`: the
- * sender's own process id, the thread group's and not a thread's, and ids,
- * unless it is privileged, as Linux checks them. They are given in the
+ * sender's own process id, the thread group's and not a thread's, unless it
+ * holds CAP_SYS_ADMIN, and ids, unless it holds CAP_SETUID or CAP_SETGID,
+ * as Linux's scm_check_creds checks them. They are given in the
  * sender's namespaces and kept as the kernel's ids. -EINVAL for an id of
  * -1 or one its user namespace does not map, -EPERM, -EFAULT. */
 static int32_t get_cred(uintptr_t data, struct unix_out *out)
@@ -2253,9 +2280,11 @@ static int32_t get_cred(uintptr_t data, struct unix_out *out)
     c.pid = pid_named(c.pid);
     c.uid = (uint32_t)uid;
     c.gid = (uint32_t)gid;
-    if (!proc_privileged(p) &&
-        (c.pid != p->tgid || (c.uid != p->ruid && c.uid != p->euid && c.uid != p->suid) ||
-         (c.gid != p->rgid && c.gid != p->egid && c.gid != p->sgid))) {
+    if ((c.pid != p->tgid && !proc_privileged(p)) ||
+        (c.uid != p->ruid && c.uid != p->euid && c.uid != p->suid &&
+         !proc_capable(p, CAP_SETUID)) ||
+        (c.gid != p->rgid && c.gid != p->egid && c.gid != p->sgid &&
+         !proc_capable(p, CAP_SETGID))) {
         if (locked) {
             bkl_exit();
         }

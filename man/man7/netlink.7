@@ -1,4 +1,4 @@
-.Dd November 10, 2026
+.Dd December 16, 2026
 .Dt NETLINK 7
 .Os
 .Sh NAME
@@ -37,6 +37,57 @@ events, as
 specifies.
 .Pp
 A socket of protocol
+.Dv NETLINK_NETFILTER
+(12) accepts the connection tracking subsystem's
+.Dv IPCTNL_MSG_CT_GET
+dump and
+.Dv IPCTNL_MSG_CT_DELETE .
+The caller must have
+.Dv CAP_NET_ADMIN
+in the user namespace that owns the socket's network namespace and must
+send from the socket's network namespace.
+A dump returns the live connections of
+.Dv AF_INET ,
+.Dv AF_INET6
+or, with
+.Dv AF_UNSPEC ,
+both.
+Each row carries both tuples, status, timeout, mark and identifier.
+A delete names a tuple and may include the identifier to match a
+particular incarnation of that tuple.
+A missing connection gives
+.Er ENOENT .
+.Pp
+The nftables subsystem reports its ruleset generation and lists its
+IPv4, IPv6 and inet tables, chains, rules, sets and set elements.
+Filter base chains at the five IP hooks take an accept or drop policy.
+Rules can read packet headers, interface names, protocol numbers, marks
+and connection state, use comparisons, mask-and-xor operations and route
+lookups, set packet and connection marks, and count packets and bytes.
+Sets match exact keys or intervals, including concatenated field ranges.
+Verdict maps return an action for the matched key.
+At each hook base chains run in increasing priority.
+A rule can accept, drop, jump to a regular chain in its table, or return
+to the caller of a regular chain.
+A base chain that reaches its end or returns applies its policy.
+A drop ends the packet.
+NAT base chains support destination translation, source translation and
+masquerade.
+An accepted connection keeps its translation until the connection expires
+or is deleted.
+Changes sent between
+.Dv NFNL_MSG_BATCH_BEGIN
+and
+.Dv NFNL_MSG_BATCH_END
+take effect together, with a new generation, or leave the previous
+ruleset in place.
+An unnamed table deletion flushes a family, or the ruleset when the family
+is unspecified.
+A rule deletion that names a table and no chain removes the rules of every
+chain of the table, and keeps its chains and sets.
+The same namespace and capability checks apply.
+.Pp
+A socket of protocol
 .Dv NETLINK_SOCK_DIAG
 (4) answers the dump request
 .Dv SOCK_DIAG_BY_FAMILY
@@ -73,9 +124,21 @@ request's
 asks for them.
 Another family or protocol is answered with
 .Er ENOENT ,
-as Linux answers when no module handles it, and a request without
+as Linux answers when no module handles it.
+A request without
 .Dv NLM_F_DUMP
-with
+asks for one socket: for
+.Dv AF_UNIX
+the one whose inode number is
+.Fa udiag_ino ,
+.Er ENOENT
+when there is none and
+.Er ESTALE
+when
+.Fa udiag_cookie
+is neither its
+.Dv SO_COOKIE
+nor all ones, and for another family
 .Er EOPNOTSUPP .
 A TCP socket's message carries the timer
 .Xr ss 8 Ns 's
@@ -204,6 +267,22 @@ Linux's 25 eight-byte words, the rest 0, which
 prints, and
 .Dv IFLA_STATS
 with the same counters cut to their low 32 bits, as Linux cuts them.
+An interface a kind made has
+.Dv IFLA_LINKINFO
+with the kind in
+.Dv IFLA_INFO_KIND ,
+and a
+.Xr veth 4
+end
+.Dv IFLA_LINK ,
+its peer's index; a port of a
+.Xr bridge 4
+has
+.Dv IFLA_MASTER ,
+the bridge's index, and
+.Dv IFLA_INFO_SLAVE_KIND
+in its
+.Dv IFLA_LINKINFO .
 Without it, the one message of the interface whose index the
 .Vt struct ifinfomsg
 names, or with an index of 0, whose name an
@@ -256,23 +335,38 @@ With
 .Dv NLM_F_DUMP ,
 an
 .Dv RTM_NEWROUTE
-message for each route of the main table: each interface's subnets but
-a /32's, reached on the link, its default route through its gateway when it has
-one, and the routes programs added, with
-.Dv RTA_PRIORITY
-for a metric; and each route of IPv6's table: the prefixes of the
-interfaces' addresses at metric 256, the prefixes routers advertise at 256
-and the routers themselves as default routes at 1024, with
-.Dv RTA_CACHEINFO
-giving the hundredths of a second left, and the routes programs added,
-each with its
+message for each route of the table the request's
 .Dv RTA_TABLE ,
-.Dv RTA_OIF ,
+or its
+.Fa rtm_table ,
+names, or of every table for none.
+IPv4's main table has each interface's subnets but a /32's, reached on
+the link, its default route through its gateway when it has one, and the
+routes programs added, with
+.Dv RTA_PRIORITY
+for a metric; IPv6's has the prefixes of the interfaces' addresses at
+metric 256, the prefixes routers advertise at 256 and the routers
+themselves as default routes at 1024, with
+.Dv RTA_CACHEINFO
+giving the hundredths of a second left, and the routes programs added.
+The local tables have a route for each address an interface holds, and
+for IPv4 its broadcasts; a numbered table has the routes programs added
+to it.
+Each route has its
+.Dv RTA_TABLE ,
+its type in
+.Fa rtm_type ,
+.Dv RTA_OIF
+but for an IPv4 route of a type with no interface,
 .Dv RTA_GATEWAY
 for a router, and the protocol that made it: 2 for an address's prefix,
 9 for a router's, 3 for one added by
 .Xr ioctl 2
 or netlink without one.
+A table past 255 is
+.Dv RT_TABLE_COMPAT ,
+252, in
+.Fa rtm_table .
 Without
 .Dv NLM_F_DUMP ,
 as
@@ -282,8 +376,13 @@ asks, one
 message for the address of the request's
 .Dv RTA_DST :
 a local route in the local table for an address an interface holds, and
-otherwise the unicast route the stack takes, with its interface, source
-address and gateway, marked
+otherwise the unicast route the stack takes for a datagram of the packet
+mark in
+.Dv RTA_MARK ,
+0 without one, from a socket bound to the interface of
+.Dv RTA_OIF ,
+with its table, interface, source address and gateway, and the mark,
+marked
 .Dv RTM_F_CLONED
 as Linux marks a route it looked up; an address nothing reaches is
 .Er ENETUNREACH .
@@ -299,10 +398,30 @@ choosing the card for a link-local one.
 .It Dv RTM_GETRULE
 With
 .Dv NLM_F_DUMP ,
-the three rules every Linux machine starts with, which are what a route
-lookup here amounts to: the local table at priority 0, the main table at
-32766 and the default table at 32767; and for IPv6 the two of Linux's,
-the local table at 0 and the main at 32766.
+an
+.Dv RTM_NEWRULE
+message for each rule of the request's family, IPv4's then IPv6's for
+.Dv AF_UNSPEC ,
+in the order a lookup reads them, with Linux's attributes:
+.Dv FRA_TABLE ,
+.Dv FRA_PRIORITY
+when it is not 0,
+.Dv FRA_FWMARK
+and
+.Dv FRA_FWMASK
+when it matches a mark,
+.Dv FRA_SUPPRESS_PREFIXLEN ,
+.Dv FRA_GOTO ,
+.Dv FRA_IIFNAME ,
+.Dv FRA_OIFNAME ,
+.Dv FRA_SRC
+and
+.Dv FRA_DST
+when it has them, and
+.Dv FRA_PROTOCOL .
+A namespace starts with Linux's rules: for IPv4 the local table at
+priority 0, the main table at 32766 and the default table at 32767, and
+for IPv6 the local table at 0 and the main at 32766, each of protocol 2.
 .It Dv RTM_GETQDISC
 With
 .Dv NLM_F_DUMP ,
@@ -318,15 +437,17 @@ and the family
 or none, the IPv4 configuration of each interface, then of all, index -1,
 and of the default, index -2, as
 .Ql ip netconf
-prints it: forwarding, the reverse-path filter, multicast forwarding,
-proxy ARP and the routes through a link that is down, all off, since the
-stack does none of them; with
+prints it: forwarding, which is
+.Va net.ipv4.conf.*.forwarding
+in
+.Xr proc 5 ,
+and the reverse-path filter, multicast forwarding, proxy ARP and the
+routes through a link that is down, all off, since the stack does none of
+them; with
 .Dv AF_INET6
 or none, the same for IPv6, without the reverse-path filter, whose
 forwarding is
-.Va net.ipv6.conf.*.forwarding
-in
-.Xr proc 5 .
+.Va net.ipv6.conf.*.forwarding .
 Without it, the configuration its
 .Dv NETCONFA_IFINDEX
 attribute names, of IPv6 for
@@ -356,6 +477,11 @@ or an
 attribute names it, and none for the proxy table, which this kernel does
 not have.
 For
+.Dv AF_BRIDGE
+(7), the rows of the bridges' forwarding databases, as
+.Xr bridge 4
+describes them.
+For
 .Dv AF_INET6
 or any, each entry of IPv6's neighbour cache, with its
 .Dv NDA_LLADDR
@@ -378,6 +504,17 @@ A dump ends with an
 message, and every message of a dump has
 .Dv NLM_F_MULTI .
 .Pp
+A request with either bit of
+.Dv NLM_F_DUMP
+is a dump, as on Linux.
+One that is not is answered with a message, or with an
+.Dv NLMSG_ERROR ,
+and with
+.Dv NLM_F_ACK
+the answer is followed by an
+.Dv NLMSG_ERROR
+of 0.
+.Pp
 A caller with privilege changes the configuration with the requests
 .Xr ip 8
 sends, which do what the interface requests of
@@ -395,6 +532,17 @@ in the change mask, and set its MTU to
 .Dv IFLA_MTU ,
 from 68 to 1500 on a card and only 65536 on
 .Li lo .
+An interface a kind made takes
+.Dv IFLA_ADDRESS
+as its station address: six bytes, else
+.Er EINVAL ,
+of a unicast address, else
+.Er EADDRNOTAVAIL .
+.Dv IFLA_MASTER
+makes the interface a port of the bridge of that index, or with 0 of
+none, as
+.Xr bridge 4
+describes.
 .Dv IFLA_LINKMODE
 is a one-byte policy: 0 for the default, 1 for userspace authorization.
 A running link in mode 1 starts dormant, and
@@ -410,13 +558,79 @@ but clears
 Administrative down or lost carrier reports down (2), and a carrier loss
 revokes the authorization in mode 1.
 Loopback does not accept these policy attributes.
+.Pp
+With
+.Dv IFLA_NET_NS_PID ,
+a process's ID, or
+.Dv IFLA_NET_NS_FD ,
+a descriptor of a network namespace's file such as
+.Pa /proc/ Ns Ar PID Ns Pa /ns/net ,
+the request first moves the interface into that process's or file's
+network namespace, as
+.Ql ip link set NAME netns PID
+asks.
+The interface goes down and loses its addresses, routes and neighbours,
+keeps its name and its index unless the namespace has an interface of the
+index, and is found only in its new namespace; a TUN or TAP stays
+attached to its descriptor.
+Moving
+.Ql lo ,
+or into a file not of a network namespace, is
+.Er EINVAL ;
+a name the namespace has is
+.Er EEXIST ,
+no such process
+.Er ESRCH ,
+a descriptor not open
+.Er EBADF ,
+and a caller without
+.Dv CAP_NET_ADMIN
+in the user namespace that owns the namespace
+.Er EPERM .
+.It Dv RTM_NEWLINK No with Dv NLM_F_CREATE , Dv RTM_DELLINK
+Make an interface of the kind its
+.Dv IFLA_LINKINFO
+names in
+.Dv IFLA_INFO_KIND ,
+as
+.Ql ip link add NAME type KIND
+asks, or remove one a kind made.
+The kinds are
+.Ql veth ,
+a pair of interfaces
+.Pq Xr veth 4 ,
+and
+.Ql bridge
+.Pq Xr bridge 4 ;
+another is
+.Er EOPNOTSUPP ,
+as Linux answers a type it has no module for, and so is the removal of
+an interface no kind made.
+.Dv NLM_F_EXCL
+with an interface of the name there is
+.Er EEXIST ,
+and a removal of an interface there is not
+.Er ENODEV .
 Another MTU or invalid policy value is
 .Er EINVAL ,
-and an
+and leaves the interface unchanged.
+A request that finds the interface by its index and gives another
 .Dv IFLA_IFNAME
-that would rename the interface
-.Er EOPNOTSUPP ;
-either leaves the interface unchanged.
+renames it, before any other change, as
+.Ql ip link set NAME name NEW
+asks: a name of 1 to 15 bytes without
+.Ql / ,
+.Ql \&:
+or white space, else
+.Er EINVAL ;
+.Er EBUSY
+while the interface is up,
+.Er EEXIST
+for a name another has, and
+.Er EOPNOTSUPP
+for
+.Ql lo .
+A rename is announced to the link group.
 .It Dv RTM_NEWADDR , RTM_DELADDR
 Give an interface the address in
 .Dv IFA_LOCAL
@@ -470,14 +684,117 @@ A direct, gateway or default route uses the interface in
 An IPv4 gateway must be reachable through a link route.
 .Dv RTA_PRIORITY
 is the metric, which defaults to 0 for IPv4 and 1024 for IPv6.
-A lookup takes the longest matching prefix and then the lowest metric.
+.Dv RTA_TABLE ,
+or
+.Fa rtm_table
+without it, names the table: the main for 0 or 254, the local for 255,
+or any other number, a table that holds the routes added to it.
+The local table takes a route of the type
+.Dv RTN_LOCAL ,
+or for IPv4
+.Dv RTN_BROADCAST ;
+another table a route of
+.Dv RTN_UNICAST
+or of a type with no interface and no gateway:
+.Dv RTN_BLACKHOLE ,
+.Dv RTN_UNREACHABLE ,
+.Dv RTN_PROHIBIT
+or
+.Dv RTN_THROW .
+Another type is
+.Er EOPNOTSUPP ,
+and an IPv4 route of a type with no interface that names an interface or
+a gateway, or an IPv6 one that names a gateway, is
+.Er EINVAL .
+A lookup reads the tables the rules choose; in each it takes the longest
+matching prefix and then the lowest metric.
+A throw route sends it on to the next rule, and the other types with no
+interface end it with no route.
 .Dv NLM_F_REPLACE
-replaces a matching route after validating the new one.
+replaces a matching route of the same table after validating the new one.
 A deletion can select an address-generated route as well as an added route.
-The supplied interface, prefix, gateway, protocol and metric must match.
+The supplied interface, prefix, gateway, protocol, metric and type must
+match, a type of 0 matching any.
 For IPv4 the scope also selects the route.
 A missing match returns
 .Er ESRCH .
+.It Dv RTM_NEWRULE , RTM_DELRULE
+Add the rule the request describes, after those of its priority, or
+remove the first that matches it.
+The header is a
+.Vt struct fib_rule_hdr :
+the family,
+.Dv AF_INET
+or
+.Dv AF_INET6 ,
+the prefix lengths of
+.Dv FRA_DST
+and
+.Dv FRA_SRC ,
+a TOS that must be 0, the table, and the action:
+.Dv FR_ACT_TO_TBL
+looks the route up in the table of
+.Dv FRA_TABLE ,
+or of the header without it;
+.Dv FR_ACT_GOTO
+goes on at the rule of the priority
+.Dv FRA_GOTO
+names, which must be past its own;
+.Dv FR_ACT_NOP
+goes on;
+.Dv FR_ACT_BLACKHOLE ,
+.Dv FR_ACT_UNREACHABLE
+and
+.Dv FR_ACT_PROHIBIT
+end the lookup with
+.Er EINVAL ,
+.Er ENETUNREACH
+and
+.Er EACCES .
+A rule applies to a datagram whose mark, and-ed with
+.Dv FRA_FWMASK ,
+equals
+.Dv FRA_FWMARK ,
+every bit counting when
+.Dv FRA_FWMASK
+is absent and the mark is not 0; whose addresses are in
+.Dv FRA_SRC
+and
+.Dv FRA_DST ;
+which came in by the interface named in
+.Dv FRA_IIFNAME ,
+.Ql lo
+for one this machine sends, and leaves by a socket bound to the one in
+.Dv FRA_OIFNAME ;
+or, with
+.Dv FIB_RULE_INVERT
+in the header's flags, to a datagram that is not all of these.
+A table's route of a prefix no longer than
+.Dv FRA_SUPPRESS_PREFIXLEN
+is passed over.
+.Dv FRA_PRIORITY
+is the rule's place; without it a rule takes one less than the second
+rule of its family.
+.Dv FRA_PROTOCOL
+names its maker.
+A rule that matches the TOS, a nonzero realm, a tunnel, an interface group, an L3
+master device, users, an IP protocol, ports, DSCP or a flow label is
+.Er EOPNOTSUPP .
+A zero
+.Dv FRA_FLOW
+means no realm.
+With
+.Dv NLM_F_EXCL ,
+adding a rule that differs from one there only in its protocol is
+.Er EEXIST .
+A deletion matches the action, table, mark, mask, prefixes, interfaces,
+protocol and
+.Dv FRA_SUPPRESS_PREFIXLEN
+it names, and the priority when
+.Dv FRA_PRIORITY
+is given; there being none is
+.Er ENOENT .
+Each rule added or removed is announced to its family's group.
 .It Dv RTM_NEWNEIGH , RTM_DELNEIGH
 Store the ARP mapping of
 .Dv NDA_DST
@@ -501,19 +818,30 @@ sends one for each.
 .Pp
 A caller without privilege is refused each with
 .Er EPERM .
-In a network namespace other than the first, whose one interface is its own
-.Ql lo
-of index 1, privilege in the user namespace that owns it is enough, a dump
-lists that
-.Ql lo
-alone, and a change is to it alone:
+Each request is about the network namespace its socket was made in,
+which the socket keeps while it is open, so that a program that made a
+socket in a container's namespace and went back still works on the
+container's: its interfaces, addresses, neighbours, routes, rules and
+tables, which another namespace does not see.
+In a namespace other than the first, privilege in the user namespace that
+owns it is enough, and its own
+.Ql lo ,
+of index 1, is listed after the interfaces made in it or moved into it.
 .Dv RTM_NEWLINK
-takes it up, giving it 127.0.0.1/8 when it has no address, or down, and
+takes that
+.Ql lo
+up, giving it 127.0.0.1/8 when it has no address, or down, and
 .Dv RTM_NEWADDR
 and
 .Dv RTM_DELADDR
-add and take away 127.0.0.1/8, its only address; any other change is
+add and take away 127.0.0.1/8, its only address; another address of it is
 .Er EOPNOTSUPP .
+A namespace starts with Linux's rules and no route but those of its
+.Ql lo ,
+and when it ends, the interfaces a kind or
+.Xr tap 4
+made in it are removed, and the others go back to the first namespace,
+renamed as a new card is named when their name is taken there.
 A request of a type the kernel does not know is answered with an
 .Dv NLMSG_ERROR
 of
@@ -560,7 +888,7 @@ with sequence number and port id 0:
 .Dv RTM_NEWLINK
 when an interface goes up or down, its card's link does, or its MTU,
 link mode or operational state changes.
-No interface is ever removed, so
+An interface's removal is not announced:
 .Dv RTM_DELLINK
 is never sent.
 .It Dv RTNLGRP_IPV4_IFADDR No (5) , Dv RTNLGRP_IPV6_IFADDR No (9)
@@ -575,8 +903,13 @@ ends, it is deprecated or a router renews it.
 .Dv RTM_NEWROUTE
 and
 .Dv RTM_DELROUTE
-when a route comes or goes, those an address or a router implies among
-them.
+when a route of any table comes or goes, those an address or a router
+implies among them.
+.It Dv RTNLGRP_IPV4_RULE No (8) , Dv RTNLGRP_IPV6_RULE No (19)
+.Dv RTM_NEWRULE
+and
+.Dv RTM_DELRULE
+when a request adds or removes a rule, sent at once.
 .It Dv RTNLGRP_ND_USEROPT No (20)
 .Dv RTM_NEWNDUSEROPT ,
 68, for each RDNSS (25) and DNSSL (31) option of a router advertisement:
@@ -597,9 +930,8 @@ heard within a tenth of a second, and one undone within that time is not
 heard.
 Neighbours are not announced.
 Only sockets of the first network namespace are sent these, and they are
-about its interfaces alone: a change to another namespace's
-.Ql lo
-is not announced.
+about its interfaces, addresses and routes alone: a change in another
+namespace is not announced.
 A socket with 64 KiB of notifications queued misses the next, and its next
 receive fails with
 .Er ENOBUFS ,
@@ -628,6 +960,8 @@ reports the kernel.
 .Xr send 2 ,
 .Xr setsockopt 2 ,
 .Xr socket 2 ,
+.Xr bridge 4 ,
+.Xr veth 4 ,
 .Xr proc 5 ,
 .Xr sysfs 5 ,
 .Xr genetlink 7 ,

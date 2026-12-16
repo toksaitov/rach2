@@ -72,7 +72,12 @@ go by the file-system user ID: a thread whose file-system user ID leaves
 loses them from its effective set, though its effective user ID stays
 0, and one that
 .Fn setfsuid
-returns to 0 has again those it has not given up.
+returns to 0 has again those of them its permitted set holds, as Linux's
+.Fn cap_task_fix_setuid
+moves them, unless
+.Dv SECBIT_NO_SETUID_FIXUP
+is set
+.Pq see Xr prctl 2 .
 A call of
 .Xr setuid 2
 and its kin that makes the file-system user ID the effective one, 0,
@@ -144,7 +149,3 @@ makes the file-system user ID the effective one again.
 .Xr proc 5
 .Sh STANDARDS
 The calls are Linux's, and their rules are those of Linux 6.12.
-The permitted set that
-.Xr capget 2
-reports is the capabilities the effective user ID gives and those of the
-effective set; Linux keeps it apart.

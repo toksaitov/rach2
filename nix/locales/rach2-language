@@ -1,0 +1,85 @@
+#!/bin/sh
+#
+# rach2-language: choose the language of the user's desktop, which the next
+# login shows.
+#
+# Usage: rach2-language
+#        rach2-language --session
+#
+# With no argument it shows the three languages in a window and saves the
+# chosen one as the account's language in AccountsService, where display
+# managers keep it, and says that it takes effect at the next login.
+# --session prints, as lines of the shell, the variables that the language
+# saved gives a session: LANG, and LANGUAGE, which orders gettext's
+# catalogues; nothing when none is saved. Kyrgyz falls back to Russian where a
+# program has no Kyrgyz catalogue, as a reader of Kyrgyz expects, and English
+# comes last for every language.
+#
+# The exit status is 0 when the language was saved or printed, 1 when the
+# window was closed or AccountsService did not answer.
+
+set -eu
+
+# The languages offered: locale, LANGUAGE, and the name in the language.
+languages='en_US.UTF-8 en English
+ru_RU.UTF-8 ru Русский
+ky_KG.UTF-8 ky:ru Кыргызча'
+
+accounts=org.freedesktop.Accounts
+
+# account: print the object path of this account in AccountsService.
+account()
+{
+    busctl --system call $accounts /org/freedesktop/Accounts $accounts \
+        FindUserById x "$(id -u)" | sed -n 's/^o "\(.*\)"$/\1/p'
+}
+
+# saved: print the locale saved for this account, or nothing.
+saved()
+{
+    busctl --system get-property $accounts "$(account)" $accounts.User \
+        Language | sed -n 's/^s "\(.*\)"$/\1/p'
+}
+
+case ${1:-} in
+    --session)
+        locale=$(saved) || exit 1
+        echo "$languages" | while read -r name order title; do
+            if [ "$name" = "$locale" ]; then
+                echo "export LANG=$name LANGUAGE=$order"
+            fi
+        done
+        exit 0
+        ;;
+    '')
+        ;;
+    *)
+        echo "usage: rach2-language [--session]" >&2
+        exit 2
+        ;;
+esac
+
+current=$(saved) || current=
+[ -n "$current" ] || current=${LANG:-en_US.UTF-8}
+rows=$(echo "$languages" | while read -r name order title; do
+    if [ "$name" = "$current" ]; then echo TRUE; else echo FALSE; fi
+    echo "$name"
+    echo "$title"
+done)
+# The window's words in the session's language.
+case ${LANG:-} in
+    ru*) ask='Язык меню после следующего входа:' column='Язык' ;;
+    ky*) ask='Кийинки кирүүдөн кийинки менюлардын тили:' column='Тил' ;;
+    *) ask='The language of the menus after the next login:' column='Language' ;;
+esac
+# shellcheck disable=SC2086 # one word for each cell of the list
+choice=$(IFS='
+'; zenity --list --radiolist --title="Language / Язык / Тил" --text="$ask" \
+    --width=360 --height=330 --hide-column=2 --print-column=2 \
+    --column="" --column=Locale --column="$column" $rows) || exit 1
+[ -n "$choice" ] || exit 1
+busctl --system call $accounts "$(account)" $accounts.User SetLanguage s "$choice"
+zenity --info --width=360 --title="Language / Язык / Тил" \
+    --text="Log out and log in again to see the new language.
+Выйдите из системы и войдите снова.
+Системадан чыгып, кайра кириңиз." || true

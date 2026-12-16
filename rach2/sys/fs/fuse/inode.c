@@ -1,0 +1,963 @@
+/* The lifetime, attributes and names of nodes named by a FUSE daemon. */
+
+#include "fusefs.h"
+
+#include "../../lib/kerrno.h"
+#include "../../lib/kstring.h"
+#include "../../mm/kheap.h"
+#include "../../proc/ns.h"
+
+/** Return 1 when two terminated names match. */
+static int same_name(const char *a, const char *b)
+{
+    while (*a && *a == *b) {
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
+/** Whether `name` is "." or "..", which the cache of names never keeps. */
+static int dot_name(const char *name)
+{
+    return name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'));
+}
+
+/** Tell the daemon that this kernel has given up its references to an ID. */
+static void forget(struct fuse_fs *fs, uint64_t id, uint64_t count)
+{
+    if (count && fuse_forget(fs->conn, id, count) == -ENOMEM) {
+        fuse_conn_abort(fs->conn);
+    }
+}
+
+/** The bucket of the mount's table of nodes that holds identity `id`. */
+static struct fuse_node **node_bucket(struct fuse_fs *fs, uint64_t id)
+{
+    return &fs->nodes[((uint32_t)id ^ (uint32_t)(id >> 32)) & (FUSE_NODE_BUCKETS - 1u)];
+}
+
+struct fuse_node *fuse_node_find(struct fuse_fs *fs, uint64_t id)
+{
+    struct fuse_node *n;
+
+    for (n = *node_bucket(fs, id); n && n->id != id; n = n->next) {
+    }
+    return n;
+}
+
+/** Allocate a node and add it to the mount's table of held identities. */
+static struct fuse_node *node_new(struct fuse_fs *fs, uint64_t id, uint32_t type)
+{
+    struct fuse_node **bucket = node_bucket(fs, id);
+    struct fuse_node *n = kzalloc(sizeof(*n));
+
+    if (!n) {
+        return NULL;
+    }
+    n->fs = fs;
+    n->id = id;
+    n->type = type;
+    n->refs = 1;
+    n->next = *bucket;
+    n->link = bucket;
+    if (n->next) {
+        n->next->link = &n->next;
+    }
+    *bucket = n;
+    return n;
+}
+
+struct fuse_node *fuse_root(struct fuse_fs *fs)
+{
+    return node_new(fs, FUSE_ROOT, FUSE_MODE_DIR);
+}
+
+void fuse_hold(struct vfs_mount *mnt, void *node)
+{
+    struct fuse_node *n = node;
+    (void)mnt;
+    n->refs++;
+}
+
+void fuse_put(struct vfs_mount *mnt, void *node)
+{
+    struct fuse_node *n = node;
+
+    (void)mnt;
+    while (n && --n->refs == 0) {
+        struct fuse_node *parent = n->parent;
+
+        *n->link = n->next;
+        if (n->next) {
+            n->next->link = n->link;
+        }
+        fuse_made_drop(n);
+        fuse_cache_free(n);
+        forget(n->fs, n->id, n->lookups);
+        kfree(n);
+        n = parent;
+    }
+}
+
+/** Update a held directory's path component, guarding against an invalid
+ * daemon reply introducing a loop in the parent references. */
+static int set_parent(struct vfs_mount *mnt, struct fuse_node *node, struct fuse_node *parent,
+                      const char *name)
+{
+    struct fuse_node *p, *old = node->parent;
+
+    for (p = parent; p; p = p->parent) {
+        if (p == node) {
+            return -EIO;
+        }
+    }
+    if (parent) {
+        fuse_hold(mnt, parent);
+        k_strncpy(node->name, name, sizeof(node->name));
+    }
+    node->parent = parent;
+    fuse_put(mnt, old);
+    return 0;
+}
+
+/** Validate an inode type before using the daemon's attributes in the VFS. */
+static int type_valid(uint32_t type)
+{
+    return type == 0010000u || type == 0020000u || type == FUSE_MODE_DIR || type == 0060000u ||
+           type == FUSE_MODE_REG || type == FUSE_MODE_LINK || type == 0140000u;
+}
+
+/** Convert a LOOKUP, creation or READDIRPLUS entry, of a request sent at
+ * attribute count `version`, into one live node and wire hold, with the
+ * node's attributes taken from it. */
+int fuse_take_entry(struct vfs_mount *mnt, struct fuse_node *dir, const char *name,
+                    const struct fuse_entry_out *out, uint64_t version, void **node)
+{
+    struct fuse_fs *fs = dir->fs;
+    struct fuse_node *n;
+    uint32_t type = out->attr.mode & FUSE_MODE_TYPE;
+    int rc = 0;
+
+    if (!out->nodeid) {
+        return -ENOENT;
+    }
+    n = fuse_node_find(fs, out->nodeid);
+    if (!type_valid(type) ||
+        (n && (n->type != type || (n->id != FUSE_ROOT && n->generation != out->generation)))) {
+        rc = -EIO;
+    } else if (!n && !(n = node_new(fs, out->nodeid, type))) {
+        rc = -ENOMEM;
+    } else {
+        if (n->lookups || n->id == FUSE_ROOT) {
+            fuse_hold(mnt, n);
+        }
+        n->lookups++;
+        n->generation = out->generation;
+        rc = fuse_attr_take(n, &out->attr, out->attr_valid, out->attr_valid_nsec, version, NULL);
+        if (rc == 0 && type == FUSE_MODE_DIR && n->id != FUSE_ROOT && !same_name(name, "..")) {
+            rc = set_parent(mnt, n, dir, name);
+        }
+        if (rc == 0 && node) {
+            *node = n;
+        } else {
+            fuse_put(mnt, n);
+        }
+        return rc;
+    }
+    forget(fs, out->nodeid, 1);
+    return rc;
+}
+
+/**
+ * Send a name operation, whose input `args` gives, that returns a newly
+ * held entry, and keep the name in the cache for as long as the daemon
+ * says; a LOOKUP of a node 0 is the name's absence, kept so too, and
+ * -ENOENT. A reply of a daemon before 7.9 ends early and leaves the rest of
+ * the entry 0. A name operation other than LOOKUP has dropped the name
+ * before it is sent, so that the change it counts lets the answer in.
+ */
+static int entry_call(struct vfs_mount *mnt, struct fuse_node *dir, uint32_t op,
+                      const struct fuse_args *args, const char *name, void **node)
+{
+    struct fuse_entry_out out;
+    struct fuse_args call = *args;
+    struct fuse_conn *fc = dir->fs->conn;
+    uint32_t epoch = dir->fs->names_epoch;
+    uint64_t version = dir->fs->attr_version;
+    void *n;
+    int rc = fuse_permission(dir->fs);
+
+    if (rc == 0) {
+        rc = fuse_conn_ready(fc);
+    }
+    if (rc != 0) {
+        return rc;
+    }
+    k_memset(&out, 0, sizeof(out));
+    call.out = &out;
+    call.min = fuse_conn_minor(fc) < 9 ? FUSE_COMPAT_ENTRY_SIZE : sizeof(out);
+    call.max = call.min;
+    rc = fuse_call(fc, op, dir->id, &call);
+    if (op != FUSE_LOOKUP) {
+        dir->attr_until = 0;
+    }
+    if (rc < 0) {
+        return rc;
+    }
+    if (!out.nodeid && op == FUSE_LOOKUP && !dot_name(name)) {
+        fuse_name_keep(dir, name, NULL, fuse_expiry(out.entry_valid, out.entry_valid_nsec), epoch);
+    }
+    rc = fuse_take_entry(mnt, dir, name, &out, version, &n);
+    if (rc < 0) {
+        return op != FUSE_LOOKUP && rc == -ENOENT ? -EIO : rc;
+    }
+    if (!dot_name(name)) {
+        fuse_name_keep(dir, name, n, fuse_expiry(out.entry_valid, out.entry_valid_nsec), epoch);
+    }
+    if (node) {
+        *node = n;
+    } else {
+        fuse_put(mnt, n);
+    }
+    return 0;
+}
+
+/**
+ * Look a name up in the cache of names, then with LOOKUP, which a daemon
+ * without FUSE_PARALLEL_DIROPS gets one at a time in a directory. A miss
+ * advises the next read of the directory to use READDIRPLUS, as Linux's
+ * `fuse_advise_use_readdirplus` does.
+ *
+ * "." is the directory itself, and ".." its held parent, or the root for
+ * the root, as Linux's walk takes the dentry's parent and never asks the
+ * daemon: a daemon of the low-level API, such as an AppImage's runtime,
+ * has no entry "..", and answers ENOENT. Only a directory removed while
+ * held, which has no parent here, asks the daemon for "..".
+ */
+int fuse_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node)
+{
+    struct fuse_node *d = dir ? dir : mnt->root;
+    struct fuse_node *n;
+    struct fuse_args args = {0};
+    int rc, locked;
+
+    n = !dot_name(name)      ? NULL
+        : name[1] == '\0'    ? d
+        : d->parent          ? d->parent
+        : d->id == FUSE_ROOT ? d
+                             : NULL;
+    if (n) {
+        rc = fuse_permission(d->fs);
+        if (rc == 0) {
+            fuse_hold(mnt, n);
+            *node = n;
+        }
+        return rc;
+    }
+    if (!dot_name(name)) {
+        rc = fuse_permission(d->fs);
+        if (rc != 0) {
+            return rc;
+        }
+        rc = fuse_name_find(d, name, &n);
+        if (rc > 0) {
+            *node = n;
+            return 0;
+        }
+        if (rc == 0) {
+            return -ENOENT;
+        }
+    }
+    locked = fuse_dir_lock(d);
+    if (locked < 0) {
+        return locked;
+    }
+    d->advise_plus = 1;
+    args.in = name;
+    args.len = (uint32_t)k_strlen(name) + 1;
+    rc = entry_call(mnt, d, FUSE_LOOKUP, &args, name, node);
+    fuse_dir_unlock(d, locked);
+    return rc;
+}
+
+/** Convert the attribute reply to the VFS format, checking its type, size
+ * and subsecond times. An unmapped ID stays outside the caller's identity. */
+static int import_attr(struct fuse_node *n, const struct fuse_attr *attr, struct vfs_stat *st)
+{
+    struct userns *ns = fuse_conn_userns(n->fs->conn);
+
+    if ((attr->mode & FUSE_MODE_TYPE) != n->type || attr->size > 0x7fffffffffffffffull ||
+        attr->atime_nsec >= 1000000000u || attr->mtime_nsec >= 1000000000u ||
+        attr->ctime_nsec >= 1000000000u) {
+        return -EIO;
+    }
+    k_memset(st, 0, sizeof(*st));
+    st->mode = attr->mode & 0177777u;
+    st->nlink = attr->nlink;
+    st->uid = (uint32_t)ns_uid_to_kernel(ns, attr->uid);
+    st->gid = (uint32_t)ns_gid_to_kernel(ns, attr->gid);
+    st->ino = attr->ino;
+    st->size = attr->size;
+    st->blocks = attr->blocks;
+    st->blocks_known = 1;
+    st->rdev = attr->rdev;
+    st->atime_sec = (int64_t)attr->atime;
+    st->mtime_sec = (int64_t)attr->mtime;
+    st->ctime_sec = (int64_t)attr->ctime;
+    st->atime_nsec = attr->atime_nsec;
+    st->mtime_nsec = attr->mtime_nsec;
+    st->ctime_nsec = attr->ctime_nsec;
+    return 0;
+}
+
+int fuse_attr_take(struct fuse_node *n, const struct fuse_attr *attr, uint64_t sec, uint32_t nsec,
+                   uint64_t version, struct vfs_stat *st)
+{
+    uint32_t flags = fuse_conn_flags(n->fs->conn, 0);
+    struct vfs_stat fresh, old = n->attr;
+    int known = n->attr_known;
+    int rc = import_attr(n, attr, &fresh);
+
+    if (rc != 0) {
+        return rc;
+    }
+    if (known && fuse_wb_on(n)) {
+        fresh.size = old.size;
+        fresh.mtime_sec = old.mtime_sec;
+        fresh.mtime_nsec = old.mtime_nsec;
+        fresh.ctime_sec = old.ctime_sec;
+        fresh.ctime_nsec = old.ctime_nsec;
+    }
+    if (st) {
+        *st = fresh;
+    }
+    if (version < n->attr_version) {
+        return 0;
+    }
+    n->attr = fresh;
+    n->attr_known = 1;
+    n->attr_until = fuse_expiry(sec, nsec);
+    if (known && n->type == FUSE_MODE_REG) {
+        if (old.size != fresh.size) {
+            fuse_cache_drop(n, fresh.size, 0);
+            if (!(flags & FUSE_EXPLICIT_INVAL_DATA)) {
+                fuse_cache_drop(n, 0, 0);
+            }
+        } else if ((flags & FUSE_AUTO_INVAL_DATA) &&
+                   (old.mtime_sec != fresh.mtime_sec || old.mtime_nsec != fresh.mtime_nsec)) {
+            fuse_cache_drop(n, 0, 0);
+        }
+    }
+    return 0;
+}
+
+void fuse_attr_changed(struct fuse_node *n)
+{
+    n->attr_version = ++n->fs->attr_version;
+    n->attr_until = 0;
+}
+
+void fuse_read_update_size(struct fuse_node *n, uint64_t size, uint64_t version)
+{
+    if (n->attr_version == version && size < n->attr.size) {
+        n->attr_version = ++n->fs->attr_version;
+        n->attr.size = size;
+    }
+}
+
+/** Get or set attributes, taking the reply's as `fuse_attr_take` does with
+ * `version`. The old reply ends at the device number. */
+static int attr_call(struct fuse_node *n, uint32_t op, const void *in, uint32_t len,
+                     struct vfs_stat *st, uint64_t version)
+{
+    struct fuse_args args = {0};
+    struct fuse_attr_out out;
+    struct fuse_conn *fc = n->fs->conn;
+    int rc = fuse_conn_ready(fc);
+
+    if (rc != 0) {
+        return rc;
+    }
+    args.in = in;
+    args.len = op == FUSE_GETATTR && fuse_conn_minor(fc) < 9 ? 0 : len;
+    args.out = &out;
+    args.min = fuse_conn_minor(fc) < 9 ? FUSE_COMPAT_ATTR_SIZE : sizeof(out);
+    args.max = args.min;
+    rc = fuse_call(fc, op, n->id, &args);
+    return rc < 0 ? rc : fuse_attr_take(n, &out.attr, out.valid, out.valid_nsec, version, st);
+}
+
+int fuse_attr_update(struct fuse_node *n)
+{
+    uint64_t in[2] = {0, 0};
+    struct vfs_stat st;
+
+    if (n->attr_known && fuse_fresh(n->attr_until)) {
+        return 0;
+    }
+    return attr_call(n, FUSE_GETATTR, in, sizeof(in), &st, n->fs->attr_version);
+}
+
+/** The node's attributes: those kept while they are valid, as Linux's
+ * `fuse_update_get_attr` gives them, or GETATTR's. */
+int fuse_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
+{
+    struct fuse_node *n = node ? node : mnt->root;
+    uint64_t in[2] = {0, 0};
+    int rc = fuse_permission(n->fs);
+
+    if (rc != 0) {
+        return rc;
+    }
+    if (n->attr_known && fuse_fresh(n->attr_until)) {
+        *st = n->attr;
+        return 0;
+    }
+    return attr_call(n, FUSE_GETATTR, in, sizeof(in), st, n->fs->attr_version);
+}
+
+/** Translate the selected VFS attributes to FUSE validity bits and IDs. */
+static void export_attr(struct fuse_setattr_in *in, const struct vfs_stat *st, int what,
+                        struct userns *ns)
+{
+    if (what & VFS_SET_MODE) {
+        in->valid |= FUSE_ATTR_MODE;
+        in->mode = st->mode;
+    }
+    if (what & VFS_SET_UID) {
+        in->valid |= FUSE_ATTR_UID;
+        in->uid = ns_uid_from_kernel(ns, st->uid);
+    }
+    if (what & VFS_SET_GID) {
+        in->valid |= FUSE_ATTR_GID;
+        in->gid = ns_gid_from_kernel(ns, st->gid);
+    }
+    if (what & VFS_SET_SIZE) {
+        in->valid |= FUSE_ATTR_SIZE;
+        in->size = st->size;
+    }
+    if (what & VFS_SET_ATIME) {
+        in->valid |= FUSE_ATTR_ATIME;
+        in->atime = (uint64_t)st->atime_sec;
+        in->atime_nsec = (uint32_t)st->atime_nsec;
+    }
+    if (what & VFS_SET_MTIME) {
+        in->valid |= FUSE_ATTR_MTIME;
+        in->mtime = (uint64_t)st->mtime_sec;
+        in->mtime_nsec = (uint32_t)st->mtime_nsec;
+    }
+    if (what & VFS_SET_CTIME) {
+        in->valid |= FUSE_ATTR_CTIME;
+        in->ctime = (uint64_t)st->ctime_sec;
+        in->ctime_nsec = (uint32_t)st->ctime_nsec;
+    }
+}
+
+/** Take what a SETATTR of the fields `what` of `st` set on a file of the
+ * writeback cache, whose size and times the kernel keeps: its pages are cut
+ * at a new size, dirty ones too, and the times are those asked, as Linux's
+ * `fuse_do_setattr` takes them. */
+static void wb_set(struct fuse_node *n, int what, const struct vfs_stat *st)
+{
+    if (what & VFS_SET_SIZE) {
+        n->attr.size = st->size;
+        fuse_cache_cut(n, st->size);
+    }
+    if (what & VFS_SET_MTIME) {
+        n->attr.mtime_sec = st->mtime_sec;
+        n->attr.mtime_nsec = st->mtime_nsec;
+    }
+    if (what & VFS_SET_CTIME) {
+        n->attr.ctime_sec = st->ctime_sec;
+        n->attr.ctime_nsec = st->ctime_nsec;
+    }
+}
+
+/**
+ * Set attributes with SETATTR, through the open handle `f` when it is not
+ * NULL, and take the reply's. A change of a regular file's size drops its
+ * pages, as Linux's `fuse_do_setattr` does. With the writeback cache, a
+ * truncation holds the node's write-backs off until it ends, so that no
+ * WRITE of a page past the new end follows it, and any other change writes
+ * the dirty pages back first, so that their WRITEs do not undo it.
+ */
+int fuse_set_attrs(struct fuse_node *n, struct fuse_file *f, int what, const struct vfs_stat *st)
+{
+    struct fuse_setattr_in in;
+    struct vfs_stat after;
+    uint64_t size = n->attr.size;
+    int wb = fuse_wb_on(n), rc = fuse_permission(n->fs);
+
+    if (rc != 0) {
+        return rc;
+    }
+    if (what & VFS_SET_FLAGS) {
+        return -EOPNOTSUPP;
+    }
+    if (wb && (what & VFS_SET_SIZE)) {
+        rc = fuse_wb_lock(n);
+    } else if (wb) {
+        rc = fuse_writeback(n, f);
+        rc = rc == -EINTR ? rc : 0;
+    }
+    if (rc != 0) {
+        return rc;
+    }
+    k_memset(&in, 0, sizeof(in));
+    export_attr(&in, st, what, fuse_conn_userns(n->fs->conn));
+    if (f) {
+        in.valid |= FUSE_ATTR_FH;
+        in.fh = f->fh;
+    }
+    fuse_attr_changed(n);
+    rc = attr_call(n, FUSE_SETATTR, &in, sizeof(in), &after, n->attr_version);
+    if (rc == 0 && wb) {
+        wb_set(n, what, st);
+    } else if (rc == 0 && n->type == FUSE_MODE_REG && after.size != size) {
+        fuse_cache_drop(n, 0, 0);
+    }
+    if (wb && (what & VFS_SET_SIZE)) {
+        fuse_wb_unlock(n);
+    }
+    return rc;
+}
+
+int fuse_times_send(struct fuse_node *n, struct fuse_file *f)
+{
+    struct fuse_setattr_in in;
+    struct vfs_stat after;
+    int what = VFS_SET_MTIME | (fuse_conn_minor(n->fs->conn) >= 23 ? VFS_SET_CTIME : 0);
+
+    k_memset(&in, 0, sizeof(in));
+    export_attr(&in, &n->attr, what, fuse_conn_userns(n->fs->conn));
+    if (f) {
+        in.valid |= FUSE_ATTR_FH;
+        in.fh = f->fh;
+    }
+    fuse_attr_changed(n);
+    return attr_call(n, FUSE_SETATTR, &in, sizeof(in), &after, n->attr_version);
+}
+
+int fuse_setattr(struct vfs_mount *mnt, void *node, int what, const struct vfs_stat *st)
+{
+    return fuse_set_attrs(node ? node : mnt->root, NULL, what, st);
+}
+
+int fuse_path(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
+{
+    const struct fuse_node *n = node;
+    uint32_t at = cap;
+
+    if (at < 2) {
+        return -ENAMETOOLONG;
+    }
+    buf[--at] = '\0';
+    for (; n && n != mnt->root; n = n->parent) {
+        uint32_t len = (uint32_t)k_strlen(n->name);
+
+        if (at <= len) {
+            return -ENAMETOOLONG;
+        }
+        at -= len;
+        k_memcpy(buf + at, n->name, len);
+        buf[--at] = '/';
+    }
+    if (!n) {
+        return -ENOENT;
+    }
+    if (at == cap - 1) {
+        buf[--at] = '/';
+    }
+    k_memmove(buf, buf + at, cap - at);
+    return 0;
+}
+
+/** The umask of the caller, which a creation sends the daemon. */
+static uint32_t caller_umask(void)
+{
+    return current_proc && current_proc->fs ? current_proc->fs->umask & 0777u : 0u;
+}
+
+/** The mode a creation of `mode` gives the daemon: the type and the bits
+ * the caller's umask leaves, since the mount takes modes unmasked
+ * (`sb_posixacl`) and the kernel masks them for the daemon, as Linux's FUSE
+ * does when the daemon has not taken FUSE_DONT_MASK. */
+static uint32_t masked(uint32_t mode)
+{
+    return mode & ~caller_umask();
+}
+
+int fuse_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, uint32_t rdev,
+               void **node)
+{
+    struct fuse_node *d = dir ? dir : mnt->root;
+    struct fuse_args args = {0};
+    uint32_t in[4] = {0, 0, 0, 0};
+    int rc = fuse_conn_ready(d->fs->conn);
+
+    if (rc != 0) {
+        return rc;
+    }
+    in[0] = masked(mode);
+    in[1] = rdev;
+    in[2] = caller_umask();
+    args.in = in;
+    args.len = fuse_conn_minor(d->fs->conn) < 12 ? 8u : sizeof(in);
+    args.data = name;
+    args.data_len = (uint32_t)k_strlen(name) + 1;
+    fuse_name_drop(d, name);
+    return entry_call(mnt, d, FUSE_MKNOD, &args, name, node);
+}
+
+/** Make and open a regular file with CREATE, or a file with no name with
+ * TMPFILE for a NULL `name`, keeping the daemon's handle on the new node
+ * for the open that follows (`fuse_made_keep`), and the name in the cache.
+ * 0 with the node held in `*node`, or a negative errno, ENOSYS when the
+ * daemon has no such request. */
+static int create_open(struct vfs_mount *mnt, struct fuse_node *d, const char *name, uint32_t mode,
+                       void **node)
+{
+    struct fuse_args args = {0};
+    struct fuse_create_in in;
+    struct {
+        struct fuse_entry_out entry;
+        struct fuse_open_out open;
+    } out;
+    uint32_t epoch;
+    uint64_t version = d->fs->attr_version;
+    void *made;
+    int rc;
+
+    k_memset(&in, 0, sizeof(in));
+    in.flags = name ? FUSE_CREATE_ACCESS | FUSE_CREATE_NEW : FUSE_CREATE_ACCESS | FUSE_O_TMPFILE;
+    in.mode = masked(mode & 07777u) | FUSE_MODE_REG;
+    in.umask = caller_umask();
+    args.in = &in;
+    args.len = sizeof(in);
+    args.data = name ? name : "/";
+    args.data_len = (uint32_t)k_strlen(args.data) + 1;
+    args.out = &out;
+    args.min = sizeof(out);
+    args.max = sizeof(out);
+    if (name) {
+        fuse_name_drop(d, name);
+    }
+    epoch = d->fs->names_epoch;
+    rc = fuse_call(d->fs->conn, name ? FUSE_CREATE : FUSE_TMPFILE, d->id, &args);
+    d->attr_until = 0;
+    if (rc < 0) {
+        return rc;
+    }
+    rc = fuse_take_entry(mnt, d, name ? name : "/", &out.entry, version, &made);
+    if (rc < 0) {
+        fuse_release_unheld(d->fs, out.entry.nodeid, out.open.fh);
+        return rc == -ENOENT ? -EIO : rc;
+    }
+    rc = fuse_made_keep(made, &out.open);
+    if (rc < 0) {
+        fuse_put(mnt, made);
+        return rc;
+    }
+    if (name) {
+        fuse_name_keep(d, name, made,
+                       fuse_expiry(out.entry.entry_valid, out.entry.entry_valid_nsec), epoch);
+    }
+    *node = made;
+    return 0;
+}
+
+/** O_TMPFILE with TMPFILE, as Linux's `fuse_tmpfile`: EOPNOTSUPP once the
+ * daemon has answered ENOSYS. Whether a link may name the file is the
+ * daemon's to judge. */
+int fuse_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int linkable, void **node)
+{
+    struct fuse_node *d = dir ? dir : mnt->root;
+    int rc = fuse_permission(d->fs);
+
+    (void)linkable;
+    if (rc == 0) {
+        rc = fuse_conn_ready(d->fs->conn);
+    }
+    if (rc != 0) {
+        return rc;
+    }
+    if (d->fs->no_tmpfile || fuse_conn_minor(d->fs->conn) < 37) {
+        return -EOPNOTSUPP;
+    }
+    rc = create_open(mnt, d, NULL, mode, node);
+    if (rc == -ENOSYS) {
+        d->fs->no_tmpfile = 1;
+        return -EOPNOTSUPP;
+    }
+    return rc;
+}
+
+/**
+ * Make a regular file with CREATE, which opens it too, as Linux does when
+ * an open makes a file; once the daemon has answered ENOSYS, or before
+ * minor 12, with MKNOD, as Linux falls back in `fuse_create_open`. A
+ * mknod(2) of a regular file comes here as well, and the handle no open
+ * takes is released with the node.
+ */
+int fuse_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, void **node)
+{
+    struct fuse_node *d = dir ? dir : mnt->root;
+    int rc = fuse_permission(d->fs);
+
+    if (rc == 0) {
+        rc = fuse_conn_ready(d->fs->conn);
+    }
+    if (rc == 0 && !d->fs->no_create && fuse_conn_minor(d->fs->conn) >= 12) {
+        rc = create_open(mnt, d, name, mode, node);
+        if (rc != -ENOSYS) {
+            return rc;
+        }
+    }
+    if (rc != 0 && rc != -ENOSYS) {
+        return rc;
+    }
+    d->fs->no_create = 1;
+    return fuse_mknod(mnt, dir, name, (mode & 07777u) | FUSE_MODE_REG, 0, node);
+}
+
+int fuse_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode)
+{
+    struct fuse_node *d = dir ? dir : mnt->root;
+    struct fuse_args args = {0};
+    uint32_t in[2] = {0, 0};
+
+    in[0] = masked(mode & 07777u);
+    in[1] = caller_umask();
+    args.in = in;
+    args.len = sizeof(in);
+    args.data = name;
+    args.data_len = (uint32_t)k_strlen(name) + 1;
+    fuse_name_drop(d, name);
+    return entry_call(mnt, d, FUSE_MKDIR, &args, name, NULL);
+}
+
+int fuse_symlink(struct vfs_mount *mnt, void *dir, const char *name, const char *target)
+{
+    struct fuse_node *d = dir ? dir : mnt->root;
+    struct fuse_args args = {0};
+
+    args.in = name;
+    args.len = (uint32_t)k_strlen(name) + 1;
+    args.data = target;
+    args.data_len = (uint32_t)k_strlen(target) + 1;
+    fuse_name_drop(d, name);
+    return entry_call(mnt, d, FUSE_SYMLINK, &args, name, NULL);
+}
+
+/** Add a hard link; the linked node's count of links changes, so its
+ * attributes expire. */
+int fuse_link(struct vfs_mount *mnt, void *dir, const char *name, void *node)
+{
+    struct fuse_node *d = dir ? dir : mnt->root;
+    struct fuse_node *n = node;
+    struct fuse_args args = {0};
+
+    args.in = &n->id;
+    args.len = sizeof(n->id);
+    args.data = name;
+    args.data_len = (uint32_t)k_strlen(name) + 1;
+    fuse_name_drop(d, name);
+    fuse_attr_changed(n);
+    return entry_call(mnt, d, FUSE_LINK, &args, name, NULL);
+}
+
+/** Read a link's target, from the node when the daemon took
+ * FUSE_CACHE_SYMLINKS and it was read before, as Linux keeps it in the
+ * link's page cache until the node's pages are invalidated. */
+int fuse_readlink(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
+{
+    struct fuse_node *n = node;
+    struct fuse_args args = {0};
+    int rc = fuse_permission(mnt->priv);
+    uint32_t len;
+    int i;
+
+    if (rc != 0 || !cap) {
+        return rc ? rc : -ENAMETOOLONG;
+    }
+    if (n->link_target) {
+        len = (uint32_t)k_strlen(n->link_target);
+        if (len >= cap) {
+            len = cap - 1;
+        }
+        k_memcpy(buf, n->link_target, len);
+        buf[len] = '\0';
+        return (int)len;
+    }
+    args.out = buf;
+    args.min = 1;
+    args.max = cap - 1;
+    rc = fuse_call(n->fs->conn, FUSE_READLINK, n->id, &args);
+    if (rc >= 0) {
+        for (i = 0; i < rc; i++) {
+            if (!buf[i]) {
+                return -EIO;
+            }
+        }
+        buf[rc] = '\0';
+        if ((fuse_conn_flags(n->fs->conn, 0) & FUSE_CACHE_SYMLINKS) && !n->link_target &&
+            (n->link_target = kmalloc((uint32_t)rc + 1u)) != NULL) {
+            k_memcpy(n->link_target, buf, (uint32_t)rc + 1u);
+        }
+    }
+    return rc;
+}
+
+/** Find a held directory by its current parent and name. */
+static struct fuse_node *find_dir(struct fuse_node *dir, const char *name)
+{
+    struct fuse_node *n;
+    uint32_t i;
+
+    for (i = 0; i < FUSE_NODE_BUCKETS; i++) {
+        for (n = dir->fs->nodes[i]; n; n = n->next) {
+            if (n->parent == dir && same_name(n->name, name)) {
+                return n;
+            }
+        }
+    }
+    return NULL;
+}
+
+/** The node the cache of names has for `name` in `dir`, held, or NULL. */
+static struct fuse_node *named(struct fuse_node *dir, const char *name)
+{
+    struct fuse_node *n;
+
+    return fuse_name_find(dir, name, &n) > 0 ? n : NULL;
+}
+
+/** Expire the attributes of `n`, which a change of names reached, and let
+ * the hold `named` gave go. */
+static void named_changed(struct vfs_mount *mnt, struct fuse_node *n)
+{
+    if (n) {
+        fuse_attr_changed(n);
+        fuse_put(mnt, n);
+    }
+}
+
+/** Remove one name and detach a directory's held path on success. The
+ * name leaves the cache before the request and again after it, so that no
+ * lookup answered meanwhile keeps it; the directory's and the removed
+ * node's attributes expire, and the names kept in a removed directory go. */
+static int remove_name(struct vfs_mount *mnt, struct fuse_node *dir, const char *name, uint32_t op)
+{
+    struct fuse_args args = {0};
+    struct fuse_node *n, *victim;
+    int rc = fuse_permission(dir->fs);
+
+    if (rc != 0) {
+        return rc;
+    }
+    victim = named(dir, name);
+    fuse_name_drop(dir, name);
+    args.in = name;
+    args.len = (uint32_t)k_strlen(name) + 1;
+    rc = fuse_call(dir->fs->conn, op, dir->id, &args);
+    fuse_name_drop(dir, name);
+    dir->attr_until = 0;
+    if (rc == 0 && op == FUSE_RMDIR) {
+        n = find_dir(dir, name);
+        if (n) {
+            fuse_names_drop_dir(n);
+            set_parent(mnt, n, NULL, NULL);
+        }
+    }
+    named_changed(mnt, victim);
+    return rc;
+}
+
+int fuse_unlink(struct vfs_mount *mnt, void *dir, const char *name)
+{
+    return remove_name(mnt, dir ? dir : mnt->root, name, FUSE_UNLINK);
+}
+
+int fuse_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
+{
+    return remove_name(mnt, dir ? dir : mnt->root, name, FUSE_RMDIR);
+}
+
+/** Update held directory paths after the daemon has committed a rename. */
+static void rename_paths(struct vfs_mount *mnt, struct fuse_node *old, const char *from,
+                         struct fuse_node *newdir, const char *to, uint32_t flags)
+{
+    struct fuse_node *moved = find_dir(old, from);
+    struct fuse_node *over = find_dir(newdir, to);
+
+    if (moved == over) {
+        return;
+    }
+    if (over) {
+        set_parent(mnt, over, NULL, NULL);
+    }
+    if (moved) {
+        set_parent(mnt, moved, newdir, to);
+    }
+    if (over && (flags & VFS_RENAME_EXCHANGE)) {
+        set_parent(mnt, over, old, from);
+    }
+}
+
+/** Rename with RENAME, or RENAME2 for flags. Both names leave the cache
+ * before the request and after it, and the attributes of both directories
+ * and of the two nodes the names named expire. */
+int fuse_rename_flags(struct vfs_mount *mnt, void *old, const char *from, void *newdir,
+                      const char *to, uint32_t flags)
+{
+    struct fuse_node *d = old ? old : mnt->root;
+    struct fuse_node *target = newdir ? newdir : mnt->root;
+    struct fuse_node *moved, *over;
+    char names[2 * (VFS_NAME_MAX + 1)];
+    struct fuse_args args = {0};
+    struct {
+        uint64_t dir;
+        uint32_t flags, padding;
+    } in;
+    uint32_t first = (uint32_t)k_strlen(from) + 1;
+    uint32_t second = (uint32_t)k_strlen(to) + 1;
+    int rc = fuse_permission(d->fs);
+
+    if (rc != 0) {
+        return rc;
+    }
+    rc = fuse_conn_ready(d->fs->conn);
+    if (rc != 0 || (flags && fuse_conn_minor(d->fs->conn) < 23)) {
+        return rc ? rc : -EINVAL;
+    }
+    in.dir = target->id;
+    in.flags = flags;
+    in.padding = 0;
+    k_memcpy(names, from, first);
+    k_memcpy(names + first, to, second);
+    args.in = &in;
+    args.len = flags ? sizeof(in) : sizeof(in.dir);
+    args.data = names;
+    args.data_len = first + second;
+    moved = named(d, from);
+    over = named(target, to);
+    fuse_name_drop(d, from);
+    fuse_name_drop(target, to);
+    rc = fuse_call(d->fs->conn, flags ? FUSE_RENAME2 : FUSE_RENAME, d->id, &args);
+    fuse_name_drop(d, from);
+    fuse_name_drop(target, to);
+    d->attr_until = 0;
+    target->attr_until = 0;
+    if (rc == 0) {
+        rename_paths(mnt, d, from, target, to, flags);
+    }
+    named_changed(mnt, moved);
+    named_changed(mnt, over);
+    return rc;
+}
+
+int fuse_rename(struct vfs_mount *mnt, void *old, const char *from, void *newdir, const char *to)
+{
+    return fuse_rename_flags(mnt, old, from, newdir, to, 0);
+}

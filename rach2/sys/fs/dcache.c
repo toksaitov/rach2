@@ -10,13 +10,23 @@
 
 #define DCACHE_BUCKETS 4096u /* a power of two, half the entries */
 
+struct dentry;
+
+/* An entry's place on a chain of `dirs` or of `nodes`. */
+struct chain_link {
+    struct dentry *next;
+    struct dentry **at; /* the link that points at the entry; NULL off a chain */
+};
+
 struct dentry {
     struct dentry *hnext; /* the bucket's chain; the list of `pending` once out */
     struct dentry *newer;
     struct dentry *older;
-    struct vfs_mount *mnt; /* a mount's base */
-    void *dir;             /* held */
-    void *node;            /* held; NULL for a negative entry */
+    struct chain_link by_dir;  /* on the chain of `dirs` of its directory */
+    struct chain_link by_node; /* on the chain of `nodes` of its node, if any */
+    struct vfs_mount *mnt;     /* a mount's base */
+    void *dir;                 /* held */
+    void *node;                /* held; NULL for a negative entry */
     uint32_t hash;
     uint32_t len;
     char name[1]; /* `len` bytes and a NUL */
@@ -29,6 +39,12 @@ struct dentry {
 static struct spinlock dcache_lock = SPINLOCK_INIT;
 
 static struct dentry *buckets[DCACHE_BUCKETS];
+/* The entries by their directory, for a forget of all of one directory's
+ * (`forget_where`), and the positive ones by their node, for the name of a
+ * directory in its parent (`dcache_name_of`), as Linux's dentries keep
+ * their children and their parent; so neither reads the whole cache. */
+static struct dentry *dirs[DCACHE_BUCKETS];
+static struct dentry *nodes[DCACHE_BUCKETS];
 static struct dentry *newest;
 static struct dentry *oldest;
 
@@ -80,6 +96,50 @@ static uint32_t hash_of(const void *dir, const char *name, uint32_t *len)
     return h;
 }
 
+/** The chain of `table`, `dirs` or `nodes`, for the pointer `key`. */
+static struct dentry **chain_of(struct dentry **table, const void *key)
+{
+    uint32_t h = (uint32_t)((uintptr_t)key >> 4) * 2654435761u;
+
+    return &table[(h ^ (h >> 16)) & (DCACHE_BUCKETS - 1)];
+}
+
+/** The link of `e` on the chains of `nodes`, with `by_node`, or of
+ * `dirs`. */
+static struct chain_link *link_of(struct dentry *e, int by_node)
+{
+    return by_node ? &e->by_node : &e->by_dir;
+}
+
+/** Put `e` first on `chain` by its link of `by_node`. */
+static void chain_push(struct dentry **chain, struct dentry *e, int by_node)
+{
+    struct chain_link *l = link_of(e, by_node);
+
+    l->next = *chain;
+    if (*chain) {
+        link_of(*chain, by_node)->at = &l->next;
+    }
+    *chain = e;
+    l->at = chain;
+}
+
+/** Take `e` off the chain it is on by its link of `by_node`, if any. */
+static void chain_drop(struct dentry *e, int by_node)
+{
+    struct chain_link *l = link_of(e, by_node);
+
+    if (!l->at) {
+        return;
+    }
+    *l->at = l->next;
+    if (l->next) {
+        link_of(l->next, by_node)->at = l->at;
+    }
+    l->next = 0;
+    l->at = 0;
+}
+
 /** The entry of `name` in `dir` of `mnt`, or NULL. */
 static struct dentry *find(const struct vfs_mount *mnt, const void *dir, const char *name,
                            uint32_t len, uint32_t h)
@@ -129,8 +189,8 @@ static void age_push(struct dentry *e)
     newest = e;
 }
 
-/** Take `e` out of the cache: its bucket, the list of ages and the counts.
- * Its holds stay until `release`. */
+/** Take `e` out of the cache: its bucket, the list of ages, its chains and
+ * the counts. Its holds stay until `release`. */
 static void take_out(struct dentry *e)
 {
     struct dentry **pp = &buckets[e->hash & (DCACHE_BUCKETS - 1)];
@@ -141,6 +201,8 @@ static void take_out(struct dentry *e)
     *pp = e->hnext;
     e->hnext = 0;
     age_unlink(e);
+    chain_drop(e, 0);
+    chain_drop(e, 1);
     entries--;
     if (!e->node) {
         negatives--;
@@ -266,12 +328,16 @@ static void keep(struct vfs_mount *mnt, void *dir, const char *name, uint32_t le
         e->name[i] = name[i];
     }
     e->name[len] = '\0';
+    e->by_node.next = 0;
+    e->by_node.at = 0;
     ops->hold(mnt, dir);
     if (node) {
         ops->hold(mnt, node);
+        chain_push(chain_of(nodes, node), e, 1);
     } else {
         negatives++;
     }
+    chain_push(chain_of(dirs, dir), e, 0);
     e->hnext = buckets[h & (DCACHE_BUCKETS - 1)];
     buckets[h & (DCACHE_BUCKETS - 1)] = e;
     age_push(e);
@@ -435,7 +501,8 @@ void dcache_forget(struct vfs_mount *mnt, void *dir, const char *name)
 }
 
 /** Take every entry of `mnt` for which `dir` is NULL or the directory out
- * of the cache, and put them. May sleep. */
+ * of the cache, and put them: a directory's from its chain of `dirs`, a
+ * mount's from the list of ages. May sleep. */
 static void forget_where(struct vfs_mount *mnt, const void *dir)
 {
     struct dentry *out = 0;
@@ -443,8 +510,8 @@ static void forget_where(struct vfs_mount *mnt, const void *dir)
     uint32_t flags = spin_lock_irqsave(&dcache_lock);
 
     generation++;
-    for (e = oldest; e; e = next) {
-        next = e->newer;
+    for (e = dir ? *chain_of(dirs, dir) : oldest; e; e = next) {
+        next = dir ? e->by_dir.next : e->newer;
         if (e->mnt == mnt && (!dir || e->dir == dir)) {
             take_out(e);
             e->hnext = out;
@@ -488,6 +555,30 @@ void *dcache_forget_victim(struct vfs_mount *mnt, void *dir, const char *name)
         release(e);
     }
     return node;
+}
+
+/** Copy a positive entry's name under the cache lock. See dcache.h. */
+int dcache_name_of(const struct vfs_mount *mnt, const void *dir, const void *node, char *name,
+                   uint32_t cap)
+{
+    struct dentry *e;
+    uint32_t flags, i;
+    int rc = -ENOENT;
+
+    if (!node || entries == 0) {
+        return -ENOENT;
+    }
+    flags = spin_lock_irqsave(&dcache_lock);
+    for (e = *chain_of(nodes, node); e && rc < 0; e = e->by_node.next) {
+        if (e->node == node && e->dir == dir && e->mnt == mnt && e->len < cap) {
+            for (i = 0; i <= e->len; i++) {
+                name[i] = e->name[i];
+            }
+            rc = (int)e->len;
+        }
+    }
+    spin_unlock_irqrestore(&dcache_lock, flags);
+    return rc;
 }
 
 void dcache_forget_dir(struct vfs_mount *mnt, void *key)

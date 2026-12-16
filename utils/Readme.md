@@ -39,7 +39,7 @@ On a boot with `rach2.console=term` ([the kernel command line](../rach2/cmdline.
 
 `init` reads optional `/etc/vconsole.conf` once before the first console session. It applies the keymaps, repeat and Num Lock settings with kbd's tools, with their standard input on `/dev/console`; after a failed command it tries the US map, since a failed map load can leave partial changes. A missing file keeps the kernel's defaults. The assignments and limits are in [vconsole.conf(5)](../man/man5/vconsole.conf.5); `vconsole.c` reads them without a shell and forms the argument vectors.
 
-A NixOS root takes its `/sbin/init` from [`nix-init/`](nix-init/Readme.md) instead: a static x86-64 program that makes the early mounts, binds the store and the homes from the data partition and starts the NixOS generation its record names as process 1.
+A NixOS root takes its `/sbin/init` from [`nix-init/`](nix-init/Readme.md) instead: a static x86-64 program that makes the early mounts, builds the root in memory when the generation asks for it, binds the store and the homes from the data partition and starts the NixOS generation its record names as process 1.
 
 ### Accounts
 
@@ -54,7 +54,7 @@ The BusyBox images take `su`, `passwd` and `login` from BusyBox's set-id build i
 
 ### Disks, boot and recovery
 
-* [bootctl(8)](../man/man8/bootctl.8) manages the boot partition from the running system: it installs a kernel for one trial boot and commits it, writes the boot menu and the GRUB environment block, boots a root image on the data partition once, and replaces GRUB's BIOS core image.
+* [bootctl(8)](../man/man8/bootctl.8) manages the boot partition from the running system: it installs a kernel for one trial boot and commits it, writes the boot menu and the GRUB environment block, boots a root image on the data partition once or from then on, lets the fallback go back to it after a repair, has the next restart run recovery's `e2fsck -p` on what a power cut left for it, and replaces GRUB's BIOS core image.
 * [reflash(8)](../man/man8/reflash.8) copies a stream of a declared length onto a raw device, or prints the SHA-256 of a range of one.
 * [diskctl(8)](../man/man8/diskctl.8) asks the kernel to read a disk's table again, prints the disk's identity, moves a GUID table's backup to the disk's last sectors, shortens an entry of a GUID table, makes entry 6 the data partition, and gives an MBR's first entry the type of an EFI system partition.
 * [growroot(8)](../man/man8/growroot.8) grows an ext2 partition and its file system into the free space after it, from the recovery system.

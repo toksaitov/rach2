@@ -314,6 +314,27 @@ void sysfs_remove(int handle)
     vfs_seq_end();
 }
 
+void sysfs_anchor_release(int node, int key)
+{
+    int h = sysfs_anchor_find(node, key), slot, own;
+
+    if (h <= 0) {
+        return;
+    }
+    own = h & SLOT_MASK;
+    for (slot = 0; slot < slots; slot++) {
+        if (nodes[slot] && (nodes[slot]->parent == own ||
+                            (nodes[slot]->kind == SYSFS_NODE_LINK && nodes[slot]->target == h))) {
+            return;
+        }
+    }
+    vfs_seq_begin();
+    kfree(nodes[own]);
+    nodes[own] = NULL;
+    gens[own]++;
+    vfs_seq_end();
+}
+
 int sysfs_node_kind(int handle)
 {
     struct sysfs_node *n = node_of(handle);

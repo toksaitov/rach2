@@ -1,4 +1,4 @@
-.Dd November 14, 2026
+.Dd December 16, 2026
 .Dt PRCTL 2
 .Os
 .Sh NAME
@@ -37,6 +37,16 @@ process, and a child that
 made with
 .Dv CLONE_VM ,
 share one, so what one of them sets the others read.
+.It Dv PR_GET_KEEPCAPS No (7)
+Return the keep-caps flag,
+.Dv SECBIT_KEEP_CAPS ,
+1 or 0.
+.It Dv PR_SET_KEEPCAPS No (8)
+Set the flag for a second argument of 1 and clear it for 0.
+While it is set, a change of the user IDs that leaves none of them 0
+keeps the permitted set, and empties only the effective one
+.Pq see Xr setuid 2 .
+An exec clears it.
 .It Dv PR_SET_NAME No (15)
 Set the caller's program name, which
 .Pa /proc/ Ns Ar pid Ns Pa /stat
@@ -63,6 +73,27 @@ bounding set, for good: no exec gives it again.
 The caller needs
 .Dv CAP_SETPCAP .
 A thread that holds the capability keeps it.
+.It Dv PR_GET_SECUREBITS No (27)
+Return the caller's secure bits.
+.It Dv PR_SET_SECUREBITS No (28)
+Make the second argument the caller's secure bits, Linux's four and
+their locks:
+.Dv SECBIT_NOROOT
+(0x01), under which an exec of user ID 0 gives no capability;
+.Dv SECBIT_NO_SETUID_FIXUP
+(0x04), under which a change of the user IDs leaves the capabilities as
+they are;
+.Dv SECBIT_KEEP_CAPS
+(0x10), the keep-caps flag; and
+.Dv SECBIT_NO_CAP_AMBIENT_RAISE
+(0x40), under which no capability may be raised ambient.
+The bit above each, 0x02, 0x08, 0x20 and 0x80, locks it: a locked bit
+keeps its value and its lock for good.
+The caller needs
+.Dv CAP_SETPCAP .
+A fork passes the bits on and an exec keeps them, but for
+.Dv SECBIT_KEEP_CAPS ;
+a new user namespace, or one joined, clears them.
 .It Dv PR_SET_TIMERSLACK No (29)
 Set the calling thread's timer slack, how many nanoseconds past the time
 it asks for a
@@ -205,6 +236,8 @@ EBX contains
 and ECX through EDI the second through fifth arguments.
 .Sh RETURN VALUES
 .Dv PR_GET_DUMPABLE ,
+.Dv PR_GET_KEEPCAPS ,
+.Dv PR_GET_SECUREBITS ,
 .Dv PR_CAPBSET_READ ,
 .Dv PR_GET_SECCOMP
 and
@@ -233,6 +266,12 @@ reads and drops capabilities of the bounding set, and
 .Pa tests/musl/capmusl.c
 raises, lowers and clears ambient capabilities and checks that an exec
 keeps them.
+.Pa tests/musl/isomusl.c
+sets the keep-caps flag and
+.Dv SECBIT_NOROOT
+with its lock, and checks them across
+.Xr setuid 2
+and an exec.
 .Sh ERRORS
 .Bl -tag -width "[EFAULT]"
 .It Bq Er EFAULT
@@ -244,17 +283,23 @@ waited for another thread's change of the address space and SIGKILL came
 first; the setting is as it was.
 .It Bq Er EINVAL
 .Fa option
-is none of those above, the signal is past 64, the dumpable value is
-neither 0 nor 1, or the arguments of the no_new_privs options are not as
+is none of those above, the signal is past 64, the dumpable or keep-caps
+value is neither 0 nor 1, or the arguments of the no_new_privs options are
+not as
 above, or a capability is past 40, or the ambient operation is none of the
 four or has an argument that must be 0 and is not.
 Every option Linux has and this kernel does not is refused this way, as
 Linux refuses an option it does not know.
 .It Bq Er EPERM
 .Dv PR_CAPBSET_DROP
+or
+.Dv PR_SET_SECUREBITS
 by a thread without
 .Dv CAP_SETPCAP ,
-or
+.Dv PR_SET_SECUREBITS
+that changes a locked bit, takes a lock off or sets an unknown bit,
+.Dv PR_SET_KEEPCAPS
+while its lock is set, or
 .Dv PR_CAP_AMBIENT_RAISE
 of a capability the thread does not hold or that is not in its
 inheritable set.

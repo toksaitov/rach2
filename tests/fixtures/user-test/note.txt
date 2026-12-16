@@ -1,0 +1,3 @@
+A harmless note for the user test of Rach2.
+Bread 12 som, tea 5 som, plov 25 som.
+What do they cost together?

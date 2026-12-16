@@ -24,14 +24,27 @@
 # drawing the camera's frames on the guest's processors: under TCG, alone,
 # its self-view changed by none of its 105,288 pixels between captures a
 # second apart, and its device test opened on the camera's question with the
-# video already started (issue 5997); igt, modetest and piglit are judged
-# against ref/debian, taken under KVM. i915fake and the guest suites stay
-# under TCG: they have no reference and draw nothing on llvmpipe, and judge
-# counts that the accelerator does not change.
+# video already started (issue 5997); steam with the client's update and its
+# sign-in window, a Chromium page, drawn on llvmpipe in the Xfce session;
+# igt, modetest and piglit are judged against ref/debian, taken under KVM.
+# i915fake and the guest suites stay under TCG: they have no reference and
+# draw nothing on llvmpipe, and judge counts that the accelerator does not
+# change.
 # The kvmclock suite judges the clock a KVM guest keeps, kvm-clock, which
 # an emulator does not give (tests/cases/guest.kvmclock.json).
 # The sched4 suite compares a sleeper's wait with Debian's in the same
 # four-processor profile, taken under KVM (tests/cases/guest.sched4.json).
+# The nix-boot suite restarts a machine through GRUB at each step of a
+# publication, some hundred boots in its two longest cases, and nix-release
+# through the boots of a release, which gives each ten minutes. nix-generations
+# does the same with systemd as process 1, where a case takes three minutes
+# under TCG and its longest half an hour; nix-systemd, nix-packages,
+# nix-containers, installed-tailscale, installed-desktop and installed-rdp boot
+# the same system, whose units, Nix's builds, Docker's and containerd's shims,
+# or desktops drawn by llvmpipe and pixman, run on four processors.
+# The ext2cut suite logs a guest's writes and judges its volume cut at some
+# thousands of places; five of its fifteen cases took 567 s under TCG, and the
+# loads were proved under KVM on both architectures (issues 6317, 6319, 6327).
 # The netguest suite boots its FreeBSD and Debian gateways under Rach2's KVM
 # inside a guest its Readme gives KVM; with Rach2 under TCG the FreeBSD
 # guest is emulated twice and its cases lost the guest in the release's run
@@ -155,6 +168,7 @@ games-native
 desktop
 obs
 zoom
+steam
 glmark2
 igt
 modetest
@@ -162,6 +176,16 @@ piglit
 kvmclock
 sched4
 netguest
+nix-boot
+nix-release
+nix-systemd
+nix-generations
+nix-packages
+nix-containers
+installed-tailscale
+installed-desktop
+installed-rdp
+ext2cut
 host
 etudeexec
 ext2stop

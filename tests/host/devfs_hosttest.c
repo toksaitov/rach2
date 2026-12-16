@@ -9,6 +9,7 @@
  * host-deps: tests/host/compat/spinlock_host.c
  * host-deps: rach2/sys/lib/crc32.c
  * host-deps: tests/host/compat/walkseq_host.c
+ * host-deps: rach2/sys/fs/posixacl.c tests/host/compat/ids_root.c
  *
  * The test includes the source whole. A stub of a call that no row should
  * reach fails the test through `unexpected`.
@@ -36,8 +37,9 @@ static void check(int ok, const char *what)
 }
 
 /** Count an open of a pty master. Returns descriptor 7. */
-int pty_open_master(int flags)
+int pty_open_master(int pts, int flags)
 {
+    (void)pts;
     (void)flags;
     master_calls++;
     return 7;
@@ -737,6 +739,18 @@ void *kzalloc(size_t size)
     return __builtin_calloc(1, size);
 }
 
+/** Allocate an ACL's entries from the host's heap. */
+void *kmalloc(size_t size)
+{
+    return __builtin_malloc(size);
+}
+
+/** Release an ACL's entries. */
+void kfree(void *ptr)
+{
+    __builtin_free(ptr);
+}
+
 /** Fail the test: a row reached a call it should not. Returns -EIO. */
 static int unexpected(void)
 {
@@ -850,6 +864,60 @@ int32_t wsim_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 }
 
 void wsim_close(fd_entry_t *e)
+{
+    (void)e;
+    unexpected();
+}
+
+/** The operations of /dev/kmsg, which no row opens. */
+int32_t kmsg_open(fd_entry_t *e, int flags)
+{
+    (void)e;
+    (void)flags;
+    return unexpected();
+}
+
+int32_t kmsg_read(fd_entry_t *e, char __user *buf, uint32_t count)
+{
+    (void)e;
+    (void)buf;
+    (void)count;
+    return unexpected();
+}
+
+int32_t kmsg_write(fd_entry_t *e, const char __user *buf, uint32_t count)
+{
+    (void)e;
+    (void)buf;
+    (void)count;
+    return unexpected();
+}
+
+short kmsg_poll(fd_entry_t *e, short events, struct wait_queue **wq)
+{
+    (void)e;
+    (void)events;
+    (void)wq;
+    return (short)unexpected();
+}
+
+int64_t kmsg_llseek(fd_entry_t *e, int64_t offset, int whence)
+{
+    (void)e;
+    (void)offset;
+    (void)whence;
+    return unexpected();
+}
+
+int32_t kmsg_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
+{
+    (void)e;
+    (void)request;
+    (void)arg;
+    return unexpected();
+}
+
+void kmsg_close(fd_entry_t *e)
 {
     (void)e;
     unexpected();
@@ -1296,6 +1364,14 @@ int loop_control_write(const char *buf, uint32_t count)
     (void)count;
     return unexpected();
 }
+
+/** kueventd's pass, which a registration asks for and no row needs. */
+void sysfs_dev_kick(void)
+{}
+
+/** kueventd's pass in the caller, after a loop device's attach or detach. */
+void sysfs_dev_sync(void)
+{}
 
 /** The injected failure of frame allocations, which no row arms. */
 int paging_framefail_arm(uint32_t count)

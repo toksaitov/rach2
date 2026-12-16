@@ -83,6 +83,7 @@ account|qemu|full
 large|qemu,mke2fs,e2fsck,mformat,hdiutil+newfs_exfat/mkfs.exfat+fsck.exfat|full||1536
 punch|qemu,mke2fs,debugfs,e2fsck|full||512
 ext2stop|qemu,mke2fs,e2fsck|full||256
+ext2cut|qemu,python3,mke2fs,e2fsck,debugfs|full||1024
 usb|qemu|core
 keyboard|qemu|full
 raw|qemu|full
@@ -93,6 +94,23 @@ stress-ahci|qemu|full
 default|qemu|core
 stress|qemu|full
 procfiles|qemu|full
+cgroup2|qemu|core
+devbpf|qemu|core
+fuse|qemu|core
+containers|qemu|full||512
+overlay|qemu,mke2fs|core||256
+uring|qemu|core||256
+virtiofs|qemu,python3,nix,nix-build,nix-store,unshare,mke2fs|full||512
+nix-init|qemu,mke2fs|full||512|x86_64
+nix-boot|qemu,python3,mke2fs,debugfs,e2fsck,sfdisk|full||1280|x86_64
+nix-release|qemu,python3,mke2fs,debugfs,sfdisk,ssh,git,perl,unshare|full||1280|x86_64
+nix-systemd|qemu,qemu-img,python3,ssh,nix-build,mke2fs,debugfs,sfdisk,unshare|full||4096|x86_64
+nix-generations|qemu,qemu-img,python3,nix-build,mke2fs,debugfs,sfdisk,unshare|full||4096|x86_64
+nix-packages|qemu,qemu-img,python3,nix-build,nix-store,mke2fs,debugfs,sfdisk,unshare|full||6144|x86_64
+nix-containers|qemu,qemu-img,python3,nix-build,mke2fs,debugfs,sfdisk,unshare,e2fsck|full||4096|x86_64
+installed-tailscale|qemu,qemu-img,python3,ssh,ssh-keygen,nix-build,mke2fs,debugfs,sfdisk,unshare|full||4096|x86_64
+installed-desktop|qemu,qemu-img,python3,ssh,nix-build,mke2fs,debugfs,sfdisk,unshare|full||4096|x86_64
+installed-rdp|qemu,qemu-img,python3,ssh,nix-build,mke2fs,debugfs,sfdisk,unshare|full||4096|x86_64
 bigmem|qemu|full||8320|x86_64
 memory|qemu|core||4096
 parts|qemu,mformat,mtype|core
@@ -104,6 +122,7 @@ smp|qemu|full||640
 clock|qemu|full||384|x86_64
 host|qemu|full||384
 esctest2|python3|full||512
+rdp|openssl,cmake,ninja,pkg-config,patch|full||512
 noentropy|qemu|full
 shutdown|qemu|full
 fatwrite|qemu,mformat,mcopy,mdir|core
@@ -127,6 +146,7 @@ etudeexec|qemu|full||512
 login|qemu|core
 man|qemu|core
 metal|qemu,ssh,mformat,mcopy,mmd,mke2fs,debugfs,e2fsck,python3|core
+tailscale|qemu,mformat|full||1024
 bootline|qemu,mke2fs|full
 servicelog|qemu,mke2fs|full
 acpid|qemu|full
@@ -183,6 +203,7 @@ desktops|qemu,python3|full||4096|x86_64
 camera|qemu,python3|full||4096|x86_64
 zoom|qemu,python3|full||8192|x86_64
 obs|qemu,python3,ffmpeg,ffprobe|full||4096|x86_64
+steam|qemu,python3|full||8192|x86_64
 vgpu|qemu|full||256
 browser|qemu|full|browser-test*|8192|x86_64
 gpucompat|qemu|full||640|i686

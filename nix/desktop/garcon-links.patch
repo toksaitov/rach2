@@ -1,0 +1,297 @@
+Rach2's change to garcon 4.20.0, the library of the desktop's menus: it
+watches each symbolic link on the way to a directory of programs' entries, as
+it watches the directory, and has the menu loaded again when one of them is
+replaced.
+
+A change of a Nix profile or of the system leaves the directories of the old
+one as they are and moves a link to the new one's, so without this change a
+program installed or removed while a session is open shows in its menu only
+after the next login. The entries of the new directory have the paths of the
+old one's, so the cache of entries is emptied too, and a lookup in it gives
+its caller a reference, since a menu may load in another thread meanwhile.
+garcon-gtk, which makes the menu of the desktop's background, has GTK read the
+icon themes again, whose directories' times do not change in a Nix store.
+---
+--- a/garcon/garcon-menu-item-cache.c
++++ b/garcon/garcon-menu-item-cache.c
+@@ -145,7 +145,8 @@
+  * @uri: URI to look for
+  * @desktop_id: desktop id to update
+  *
+- * Returns: (transfer none) (nullable): a #GarconMenuItem
++ * Returns: (transfer full) (nullable): a #GarconMenuItem, with a reference
++ * of the caller's own, since another thread may invalidate the cache
+  */
+ GarconMenuItem *
+ garcon_menu_item_cache_lookup (GarconMenuItemCache *cache,
+@@ -171,6 +172,7 @@
+     {
+       /* Update desktop id, if necessary */
+       garcon_menu_item_set_desktop_id (item, desktop_id);
++      g_object_ref (item);
+ 
+       /* Release item cache lock */
+       _item_cache_unlock (cache);
+@@ -188,6 +190,7 @@
+ 
+       /* The file has been loaded, add the item to the hash table */
+       g_hash_table_replace (cache->priv->items, g_strdup (uri), item);
++      g_object_ref (item);
+     }
+ 
+   /* Release item cache lock */
+--- a/garcon/garcon-menu.c
++++ b/garcon/garcon-menu.c
+@@ -174,6 +174,9 @@
+ static void
+ garcon_menu_monitor_app_dirs (GarconMenu *menu);
+ static void
++garcon_menu_monitor_app_dir_links (GarconMenu *menu,
++                                   GFile *dir);
++static void
+ garcon_menu_monitor_directory_dirs (GarconMenu *menu);
+ static void
+ garcon_menu_file_changed (GarconMenu *menu,
+@@ -200,6 +203,12 @@
+                              GFileMonitorEvent event_type,
+                              GFileMonitor *monitor);
+ static void
++garcon_menu_app_dir_link_changed (GarconMenu *menu,
++                                  GFile *file,
++                                  GFile *other_file,
++                                  GFileMonitorEvent event_type,
++                                  GFileMonitor *monitor);
++static void
+ garcon_menu_directory_file_changed (GarconMenu *menu,
+                                     GFile *file,
+                                     GFile *other_file,
+@@ -266,6 +275,7 @@
+ 
+ static guint menu_signals[LAST_SIGNAL];
+ static GQuark garcon_menu_file_quark;
++static GQuark garcon_menu_link_quark;
+ 
+ 
+ 
+@@ -333,6 +343,7 @@
+                   GARCON_TYPE_MENU_DIRECTORY);
+ 
+   garcon_menu_file_quark = g_quark_from_string ("garcon-menu-file-quark");
++  garcon_menu_link_quark = g_quark_from_string ("garcon-menu-link-quark");
+ }
+ 
+ 
+@@ -1363,6 +1374,8 @@
+           if (G_LIKELY (garcon_menu_node_tree_rule_matches (node, item)))
+             garcon_menu_item_pool_insert (menu->priv->pool, item);
+         }
++
++      g_object_unref (item);
+     }
+ }
+ 
+@@ -2041,6 +2054,10 @@
+   /* Monitor the app dirs */
+   garcon_menu_monitor_files (menu, dirs, garcon_menu_app_dir_changed);
+ 
++  /* Monitor the symbolic links that lead to them */
++  for (lp = dirs; lp != NULL; lp = lp->next)
++    garcon_menu_monitor_app_dir_links (menu, lp->data);
++
+   /* Release the allocated GFiles and free the list */
+   _garcon_g_list_free_full (dirs, g_object_unref);
+ 
+@@ -2050,7 +2067,108 @@
+ 
+ 
+ 
++static gint
++find_link_monitor (GFileMonitor *monitor,
++                   const gchar *path)
++{
++  return g_strcmp0 (g_object_get_qdata (G_OBJECT (monitor), garcon_menu_link_quark), path);
++}
++
++
++
++/* Monitor each symbolic link met on the way to an app dir. The monitor of
++ * the dir itself stays on the directory that the links led to when it was
++ * made, so it sees nothing when a link is replaced by one to another
++ * directory, as a change of a Nix profile does. */
+ static void
++garcon_menu_monitor_app_dir_links (GarconMenu *menu,
++                                   GFile *dir)
++{
++  GFileMonitor *monitor;
++  GFile *file;
++  const gchar *name;
++  gchar *done;
++  gchar *todo;
++  gchar *component;
++  gchar *path;
++  gchar *target;
++  gchar *rest;
++  gsize length;
++  guint n_links = 0;
++
++  g_return_if_fail (GARCON_IS_MENU (menu));
++  g_return_if_fail (menu->priv->parent == NULL);
++
++  todo = g_file_get_path (dir);
++  if (todo == NULL)
++    return;
++
++  /* "done" is the part of the path already walked, which has no links left,
++   * and "todo" the rest of it; the limit is the kernel's, against a loop */
++  done = g_strdup (G_DIR_SEPARATOR_S);
++  while (n_links < 40)
++    {
++      name = todo + strspn (todo, G_DIR_SEPARATOR_S);
++      if (*name == '\0')
++        break;
++
++      length = strcspn (name, G_DIR_SEPARATOR_S);
++      component = g_strndup (name, length);
++      path = g_build_filename (done, component, NULL);
++      target = g_file_read_link (path, NULL);
++
++      if (target == NULL)
++        {
++          /* No link: walk on below it */
++          rest = g_strdup (name + length);
++          g_free (done);
++          done = g_strdup (path);
++        }
++      else
++        {
++          ++n_links;
++
++          if (g_list_find_custom (menu->priv->monitors, path, (GCompareFunc) find_link_monitor) == NULL)
++            {
++              /* A file monitor watches the name in its directory, and so the
++               * link; g_file_monitor () would follow it */
++              file = g_file_new_for_path (path);
++              monitor = g_file_monitor_file (file, G_FILE_MONITOR_NONE, NULL, NULL);
++              if (monitor != NULL)
++                {
++                  g_object_set_qdata_full (G_OBJECT (monitor), garcon_menu_link_quark,
++                                           g_strdup (path), g_free);
++                  menu->priv->monitors = g_list_prepend (menu->priv->monitors, monitor);
++                  g_signal_connect_swapped (monitor, "changed",
++                                            G_CALLBACK (garcon_menu_app_dir_link_changed),
++                                            menu);
++                }
++              g_object_unref (file);
++            }
++
++          /* Walk the link's target, then what followed the link */
++          rest = g_strconcat (target, name + length, NULL);
++          if (g_path_is_absolute (target))
++            {
++              g_free (done);
++              done = g_strdup (G_DIR_SEPARATOR_S);
++            }
++        }
++
++      g_free (target);
++      g_free (path);
++      g_free (component);
++      g_free (todo);
++      todo = rest;
++    }
++
++  g_free (todo);
++  g_free (done);
++}
++
++
++
++static void
+ garcon_menu_monitor_directory_dirs (GarconMenu *menu)
+ {
+   GFileMonitor *monitor;
+@@ -2483,7 +2601,30 @@
+             }
+         }
+     }
++
++  g_mutex_unlock (&menu->priv->load_lock);
++}
++
++
++
++static void
++garcon_menu_app_dir_link_changed (GarconMenu *menu,
++                                  GFile *file,
++                                  GFile *other_file,
++                                  GFileMonitorEvent event_type,
++                                  GFileMonitor *monitor)
++{
++  g_return_if_fail (GARCON_IS_MENU (menu));
++  g_return_if_fail (menu->priv->parent == NULL);
+ 
++  g_mutex_lock (&menu->priv->load_lock);
++
++  /* The app dir is another directory now, whose files have the paths of the
++   * old one's, so no item of the cache can be trusted */
++  garcon_menu_debug (file, event_type, "link to app dir changed");
++  garcon_menu_item_cache_invalidate (menu->priv->cache);
++  garcon_menu_file_emit_reload_required (menu);
++
+   g_mutex_unlock (&menu->priv->load_lock);
+ }
+ 
+--- a/garcon-gtk/garcon-gtk-menu.c
++++ b/garcon-gtk/garcon-gtk-menu.c
+@@ -77,6 +77,8 @@
+ static void
+ garcon_gtk_menu_reload (GarconGtkMenu *menu);
+ static void
++garcon_gtk_menu_refresh_icons (GarconMenu *garcon_menu);
++static void
+ garcon_gtk_menu_load_cancel (gpointer data,
+                              GObject *garcon_menu);
+ 
+@@ -688,6 +690,23 @@
+ 
+ 
+ 
++/* Have GTK read the icon themes again. It does so by itself when the time of
++ * a theme's directory changes, but every directory of a Nix store has the
++ * same time, so a link that leads to another one there shows it nothing. */
++static void
++garcon_gtk_menu_refresh_icons (GarconMenu *garcon_menu)
++{
++  GtkIconTheme *icon_theme = gtk_icon_theme_get_default ();
++  gchar **path;
++  gint n_elements;
++
++  gtk_icon_theme_get_search_path (icon_theme, &path, &n_elements);
++  gtk_icon_theme_set_search_path (icon_theme, (const gchar **) path, n_elements);
++  g_strfreev (path);
++}
++
++
++
+ static GtkWidget *
+ garcon_gtk_menu_load_icon (const gchar *icon_name)
+ {
+@@ -1147,6 +1166,18 @@
+     {
+       menu->priv->menu = g_object_ref (garcon_menu);
+       g_object_weak_ref (G_OBJECT (menu->priv->menu), garcon_gtk_menu_load_cancel, menu);
++
++      /* once for a GarconMenu and for as long as it lives, since it may
++       * change while no GarconGtkMenu shows it; and now, for what changed
++       * before it was there */
++      if (g_signal_handler_find (menu->priv->menu, G_SIGNAL_MATCH_FUNC, 0, 0, NULL,
++                                 garcon_gtk_menu_refresh_icons, NULL) == 0)
++        {
++          g_signal_connect (menu->priv->menu, "reload-required",
++                            G_CALLBACK (garcon_gtk_menu_refresh_icons), NULL);
++          garcon_gtk_menu_refresh_icons (menu->priv->menu);
++        }
++
+       g_signal_connect_object (menu->priv->menu, "reload-required",
+                                G_CALLBACK (garcon_gtk_menu_reload), menu, G_CONNECT_SWAPPED);
+     }

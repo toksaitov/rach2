@@ -5,8 +5,9 @@
  * completion signal and the platform acts in its own time, so control
  * returning from one does not show that it was refused, only that the
  * machine has not stopped yet. Each path therefore waits before it reports,
- * and then reports what is known: that it asked, that it waited, and that it
- * is halting the processor instead.
+ * and then reports what is known: that it asked and that it waited. A reset
+ * still running after every way halts the processor instead; a power off
+ * that could ask goes on asking (`power_off`).
  */
 
 #include "acpi.h"
@@ -56,9 +57,14 @@
  * would only delay the next. */
 #define POWER_RESET_SPINS 2000000UL
 
-/* How long an asynchronous request is given to act, in idle loop iterations:
- * long enough that a machine that is going to stop has stopped. */
+/* How long an asynchronous request is given to act before the next way is
+ * tried, in idle loop iterations: some 4 ms on a 4 GHz processor, long enough
+ * for a chipset and not for an emulator on a busy host. */
 #define POWER_SETTLE_SPINS 20000000UL
+
+/* How long a power off that has asked every way it has waits before it asks
+ * again, in microseconds: ACPICA's ten seconds (`AcpiHwLegacySleep`). */
+#define POWER_OFF_AGAIN_US 10000000UL
 
 /**
  * Give an asynchronous request time to take effect. Returns if it did not.
@@ -83,8 +89,10 @@ static void power_reset_settle(void)
 }
 
 /**
- * Ask for the soft-off state the way ACPI defines it. Returns only if the
- * machine is still running, or the tables do not say how.
+ * Ask for the soft-off state the way ACPI defines it. Returns 1 if it wrote
+ * and the machine is still running, 0 if the tables do not say how. With
+ * `again` it writes as before and puts nothing in the log, for `power_off`'s
+ * later requests.
  *
  * The sleep types are \_S5's, which `acpi.c` found in the DSDT. Each PM1
  * control register is read, its sleep type field set and its enable bit
@@ -98,29 +106,33 @@ static void power_reset_settle(void)
  * registers and takes the sleep type and its enable in its sleep control
  * register.
  */
-static void power_acpi_s5(void)
+static int power_acpi_s5(int again)
 {
     const struct acpi_info *a = acpi_get();
     uint32_t pm1a = 0, pm1b = 0;
     int spin, has_b;
 
     if (!a->fadt || !a->s5) {
-        return;
+        return 0;
     }
     if (a->fadt_flags & ACPI_FADT_HW_REDUCED) {
         if (a->sleep_control.address == 0) {
-            return;
+            return 0;
         }
-        klog(KLOG_INFO, "poweroff", "acpi: sleep type %d to the sleep control register",
-             (int)a->slp_typa);
-        klog(KLOG_INFO, "poweroff", "powering off");
+        if (!again) {
+            klog(KLOG_INFO, "poweroff", "acpi: sleep type %d to the sleep control register",
+                 (int)a->slp_typa);
+            klog(KLOG_INFO, "poweroff", "powering off");
+        }
         (void)acpi_gas_write(&a->sleep_control, ((uint32_t)(a->slp_typa & 7u) << 2) | 0x20u);
         power_settle();
-        klog(KLOG_ERR, "poweroff", "acpi: the platform did not power off");
-        return;
+        if (!again) {
+            klog(KLOG_ERR, "poweroff", "acpi: the platform did not power off");
+        }
+        return 1;
     }
     if (acpi_gas_read(&a->pm1a_cnt, &pm1a) != 0) {
-        return;
+        return 0;
     }
     has_b = acpi_gas_read(&a->pm1b_cnt, &pm1b) == 0;
     if ((pm1a & ACPI_PM1_SCI_EN) == 0 && a->smi_cmd != 0 && a->smi_cmd <= 0xFFFFu &&
@@ -130,8 +142,11 @@ static void power_acpi_s5(void)
             (void)acpi_gas_read(&a->pm1a_cnt, &pm1a);
         }
     }
-    klog(KLOG_INFO, "poweroff", "acpi: sleep types %d and %d", (int)a->slp_typa, (int)a->slp_typb);
-    klog(KLOG_INFO, "poweroff", "powering off");
+    if (!again) {
+        klog(KLOG_INFO, "poweroff", "acpi: sleep types %d and %d", (int)a->slp_typa,
+             (int)a->slp_typb);
+        klog(KLOG_INFO, "poweroff", "powering off");
+    }
     pm1a = (pm1a & ~(ACPI_PM1_SLP_TYP | ACPI_PM1_SLP_EN)) |
            ((uint32_t)a->slp_typa << ACPI_PM1_SLP_TYP_POS);
     pm1b = (pm1b & ~(ACPI_PM1_SLP_TYP | ACPI_PM1_SLP_EN)) |
@@ -145,12 +160,16 @@ static void power_acpi_s5(void)
         (void)acpi_gas_write(&a->pm1b_cnt, pm1b | ACPI_PM1_SLP_EN);
     }
     power_settle();
-    klog(KLOG_ERR, "poweroff", "acpi: the platform did not power off; trying the board table");
+    if (!again) {
+        klog(KLOG_ERR, "poweroff", "acpi: the platform did not power off; trying the board table");
+    }
+    return 1;
 }
 
 /**
  * Ask the chipset to remove power with the board profile's sleep word.
- * Returns only if the machine is still running.
+ * Returns 1 if it wrote and the machine is still running, 0 if there is no
+ * profile to write by. With `again` it puts nothing in the log.
  *
  * The port is the PM1 control register `board_init` derived from the
  * chipset's own base register after its four checks, or 0 when no profile
@@ -158,19 +177,23 @@ static void power_acpi_s5(void)
  * on a line of its own, apart from "powering off", which the shutdown suite
  * reads.
  */
-static void power_board_off(void)
+static int power_board_off(int again)
 {
     uint16_t port = board_pm1_cnt_port();
 
     if (port == 0) {
-        klog(KLOG_ERR, "poweroff", "no board power controller; halting instead");
-        return;
+        if (!again) {
+            klog(KLOG_ERR, "poweroff", "no board power controller");
+        }
+        return 0;
     }
-    klog(KLOG_INFO, "poweroff", "board %s", board_name());
-    klog(KLOG_INFO, "poweroff", "powering off");
+    if (!again) {
+        klog(KLOG_INFO, "poweroff", "board %s", board_name());
+        klog(KLOG_INFO, "poweroff", "powering off");
+    }
     outw(port, board_sleep_word(board_current()));
     power_settle();
-    klog(KLOG_ERR, "poweroff", "the platform did not power off; halting instead");
+    return 1;
 }
 
 /** Wait, boundedly, for the keyboard controller to accept a command: 1 when
@@ -552,20 +575,54 @@ void power_prepare(int how)
 
 /**
  * Ask for the soft-off state through ACPICA, where `power_prepare` ran the
- * firmware's \_PTS(5). Returns only if the machine is still running, or
- * ACPICA did not write SLP_EN.
+ * firmware's \_PTS(5). Returns 1 if ACPICA wrote SLP_EN and the machine is
+ * still running, 0 if it did not write.
  *
  * ACPICA clears every status and disables every GPE before the write, as
  * Linux's acpi_power_off does, since a chipset wakes at once from a status
  * left set and enabled, as a press of the power button leaves PWRBTN_STS.
  */
-static void power_acpica_s5(void)
+static int power_acpica_s5(void)
 {
     if (acpica_power_off() != 0) {
-        return;
+        return 0;
     }
     power_settle();
     klog(KLOG_ERR, "poweroff", "acpica: the platform did not power off; trying \\_S5 itself");
+    return 1;
+}
+
+/**
+ * Power the machine off every way it has, and go on asking while it runs.
+ * Returns only when there was no way to ask.
+ *
+ * A machine still running after the writes has not shown that it refused
+ * them. QEMU takes the write of SLP_EN at once but powers the machine off
+ * from its main loop, and the processor runs on for as long as a busy host
+ * keeps that loop waiting, which can outlast the three settles here, some
+ * 13 ms on a 4 GHz processor. So the request stands: the \_S5 and board
+ * writes are made again, without a word in the log, every POWER_OFF_AGAIN_US,
+ * as ACPICA's own sleep waits ten seconds and writes SLP_EN again before it
+ * spins for good (`AcpiHwLegacySleep`), for a chipset that missed the first.
+ */
+static void power_off(void)
+{
+    int asked;
+
+    asked = power_acpica_s5();
+    asked |= power_acpi_s5(0);
+    asked |= power_board_off(0);
+    if (!asked) {
+        klog(KLOG_ERR, "poweroff", "no way to power off; halting instead");
+        return;
+    }
+    klog(KLOG_ERR, "poweroff", "the platform did not power off yet; asking again every %u s",
+         (unsigned)(POWER_OFF_AGAIN_US / 1000000UL));
+    for (;;) {
+        k_udelay((uint32_t)POWER_OFF_AGAIN_US);
+        (void)power_acpi_s5(1);
+        (void)power_board_off(1);
+    }
 }
 
 /**
@@ -621,9 +678,7 @@ void power_stop(int how)
     kvmclock_cpu_stop();
 
     if (how == POWER_OFF) {
-        power_acpica_s5();
-        power_acpi_s5();
-        power_board_off();
+        power_off();
     } else if (how == POWER_RESTART) {
         if (kcmdline_count("reboot") > 0) {
             reboot_linux();

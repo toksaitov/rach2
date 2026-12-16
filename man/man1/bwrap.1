@@ -1,4 +1,4 @@
-.Dd November 2, 2026
+.Dd December 16, 2026
 .Dt BWRAP 1
 .Os
 .Sh NAME
@@ -59,26 +59,20 @@ shows the release's own page, which describes every option.
 .Ss Rach2's limits
 .Bl -bullet
 .It
-There are no cgroup and time namespaces:
-.Fl -unshare-cgroup
-fails, and
+There is no time namespace, which bubblewrap does not ask for.
+.Fl -unshare-cgroup ,
+and
 .Fl -unshare-all ,
-which makes a cgroup namespace only where the kernel has one, goes on
-without it.
+which makes a cgroup namespace where the kernel has one, make one whose
+root is the cgroup bubblewrap runs in.
 .It
 A network namespace that
 .Fl -unshare-net
-makes has its loopback interface alone, with IPv4 alone: a command in it
-reaches no IPv6 address,
+makes has IPv4 alone on its loopback interface, and a command in it sends
+to 127/8 alone: it reaches no IPv6 address,
 .Ql ::1
-among them, and no interface can be moved into it.
-.It
-A
-.Ql devpts
-mounted in the sandbox shows the machine's own
-.Pa /dev/pts ,
-not a new set, so a command there sees every terminal of the machine,
-each with its own owner and mode.
+among them, and no address through an interface made or moved into the
+namespace.
 .It
 After
 .Fn pivot_root

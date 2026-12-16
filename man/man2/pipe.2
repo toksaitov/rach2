@@ -25,7 +25,9 @@ reports.
 Bytes are read in the order written.
 .Pp
 .Fn pipe2
-does the same, with flags applied to both ends.
+does the same, with flags applied to both ends, but
+.Dv O_DIRECT ,
+which applies to the write end alone.
 The permitted flags, declared in
 .In fcntl.h ,
 are:
@@ -42,6 +44,16 @@ Set the close-on-exec flag on both descriptors.
 A successful
 .Xr execve 2
 closes them.
+.It Dv O_DIRECT
+Make the write end's writes packets, Linux's packet mode.
+Each write is a packet, a page of 4096 bytes at most, so that a write of
+more is a packet for each page; a later write never joins it.
+A read that reaches a packet returns after it, with no more than that
+packet's bytes after those of earlier buffers, and a read whose count is
+less than the packet takes the count and drops the rest of the packet.
+.Xr fcntl 2 Ns 's
+.Dv F_SETFL
+sets and clears the flag on either end; only the write end's counts.
 .El
 .Pp
 Other flag bits are refused.
@@ -139,9 +151,10 @@ The two descriptors cannot be copied to user memory.
 .It Bq Er EINVAL
 .Fn pipe2
 was given a flag other than
-.Dv O_NONBLOCK
+.Dv O_NONBLOCK ,
+.Dv O_CLOEXEC
 or
-.Dv O_CLOEXEC .
+.Dv O_DIRECT .
 .It Bq Er EMFILE
 Two descriptors are not free below the process's descriptor limit.
 .It Bq Er ENFILE

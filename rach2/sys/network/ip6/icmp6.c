@@ -12,6 +12,9 @@
 #include "mld6.h"
 #include "../ip/icmp.h"
 #include "../tcp/tcp.h"
+#include "../udp/udp.h"
+#include "../socket/raw.h"
+#include "../socket/socket.h"
 #include "../core/byteorder.h"
 #include "../driver/netdev.h"
 #include "../../mm/kheap.h"
@@ -27,7 +30,8 @@ static uint8_t icmp6_reply_buf[IP6_MTU - IP6_HDR_SIZE];
 static uint8_t icmp6_error_buf[8 + ICMP6_QUOTE_MAX];
 
 /* Errors leave at most one a second after a burst of six, as IPv4's do
- * (icmp.c), kept as a credit in ticks. */
+ * (icmp.c), kept as a credit in ticks. Packet Too Big is never limited, as
+ * Linux's icmpv6_ratemask leaves type 2 out. */
 #define ICMP6_ERROR_TICKS TICK_HZ
 #define ICMP6_ERROR_BURST (6 * ICMP6_ERROR_TICKS)
 static uint32_t icmp6_error_credit = ICMP6_ERROR_BURST;
@@ -59,6 +63,8 @@ static void icmp6_count_out(uint8_t type)
     net_mib6.icmp6_out_msgs++;
     if (type == ICMP6_DST_UNREACH) {
         net_mib6.icmp6_out_dest_unreachs++;
+    } else if (type == ICMP6_PACKET_TOO_BIG) {
+        net_mib6.icmp6_out_pkt_too_bigs++;
     } else if (type == ICMP6_TIME_EXCEEDED) {
         net_mib6.icmp6_out_time_excds++;
     } else if (type == ICMP6_PARAM_PROB) {
@@ -128,9 +134,13 @@ int icmp6_send_opts(const uint8_t *src, const uint8_t *dst, int ifindex, uint8_t
  * itself without end, and one to a group or for a datagram sent to a group
  * would be answered by every member at once. Parameter problems of code 2
  * and packet too big are the exceptions the RFC allows for a group; this
- * machine sends the first, from the source `ip6_source` chooses, since a
- * group is no source. A datagram this machine sent itself is answered from
- * the loopback backlog without the limit.
+ * machine sends the first. An error comes from the datagram's destination
+ * when that is ::1 or an address of this machine's, and otherwise, for a
+ * group or a datagram being forwarded, from the source `ip6_source` chooses.
+ * It goes by the route to the datagram's source, held to `nd` only when that
+ * source is link-scoped, as Linux's icmp6_send routes it. A datagram this
+ * machine sent itself is answered from the loopback backlog without the
+ * limit.
  */
 void icmp6_error(struct netdev *nd, const uint8_t *dgram, uint16_t len, uint8_t type, uint8_t code,
                  uint32_t param)
@@ -149,15 +159,16 @@ void icmp6_error(struct netdev *nd, const uint8_t *dgram, uint16_t len, uint8_t 
         (dgram[IP6_HDR_SIZE] < 128 || dgram[IP6_HDR_SIZE] == 137)) {
         return;
     }
-    if (nd && !icmp6_error_allowed()) {
+    if (nd && type != ICMP6_PACKET_TOO_BIG && !icmp6_error_allowed()) {
         return;
     }
     icmp6_error_buf[0] = type;
     icmp6_error_buf[1] = code;
     write32be(icmp6_error_buf + 4, param);
     k_memcpy(icmp6_error_buf + 8, dgram, quote);
-    icmp6_send(ip6_is_multicast(dst) ? 0 : dst, src, nd ? nd->index : 0, icmp6_error_buf,
-               (uint16_t)(8 + quote), IP6_HOP_LIMIT_DEFAULT);
+    icmp6_send(ip6_is_loopback(dst) || netdev_owner6(dst) ? dst : 0, src,
+               nd && ip6_link_scoped(src) ? nd->index : 0, icmp6_error_buf, (uint16_t)(8 + quote),
+               IP6_HOP_LIMIT_DEFAULT);
 }
 
 /**
@@ -204,6 +215,64 @@ static void icmp6_too_big(struct netdev *nd, const uint8_t *msg, uint16_t len)
     ip6_pmtu_lower(qdst, ifindex, read32be(msg + 4));
 }
 
+/** Deliver an ICMPv6 error quoting UDP or ICMPv6. The quote must come
+ * from the address the error was sent to and include the upper-layer
+ * header, after the fragment header if there is one. */
+static void icmp6_socket_error(struct netdev *nd, const uint8_t *src, const uint8_t *dst,
+                               const uint8_t *msg, uint16_t len)
+{
+    static const unsigned unreachable[] = {ENETUNREACH,  EACCES, EHOSTUNREACH, EHOSTUNREACH,
+                                           ECONNREFUSED, EACCES, EACCES};
+    const uint8_t *q = msg + 8;
+    uint32_t scope = nd ? (uint32_t)nd->index : 0;
+    uint16_t off = IP6_HDR_SIZE;
+    struct sock_dgram quote;
+    struct net_rxerror *err = &quote.error;
+    uint8_t proto;
+    net_addr_t local;
+
+    if (len < 8 + off + 8 || (q[0] >> 4) != 6 || !ip6_equal(q + 8, dst)) {
+        return;
+    }
+    proto = q[6];
+    if (proto == IP6_NH_FRAGMENT) {
+        if (len < 8 + off + IP6_FRAG_HDR_SIZE + 8 ||
+            (read16be(q + off + 2) & IP6_FRAG_OFFSET) != 0) {
+            return;
+        }
+        proto = q[off];
+        off += IP6_FRAG_HDR_SIZE;
+    }
+    if (proto != IP6_NH_UDP && proto != IP6_NH_ICMP6) {
+        return;
+    }
+    k_memset(&quote, 0, sizeof(quote));
+    err->origin = NET_ERR_ICMP6;
+    err->type = msg[0];
+    err->code = msg[1];
+    err->error = EPROTO;
+    if (err->type == ICMP6_DST_UNREACH &&
+        err->code < sizeof(unreachable) / sizeof(unreachable[0])) {
+        err->error = unreachable[err->code];
+    } else if (err->type == ICMP6_TIME_EXCEEDED) {
+        err->error = EHOSTUNREACH;
+    } else if (err->type == ICMP6_PACKET_TOO_BIG) {
+        err->error = EMSGSIZE;
+        err->info = read32be(msg + 4);
+    } else if (err->type == ICMP6_PARAM_PROB) {
+        err->info = read32be(msg + 4);
+    }
+    local = net_addr6(dst, scope);
+    quote.src = net_addr6(q + 24, scope);
+    quote.info.dst = net_addr6(src, scope);
+    if (proto == IP6_NH_UDP) {
+        udp_error(local, quote.src, quote.info.dst, q + off, (uint16_t)(len - 8 - off), err);
+    } else {
+        quote.info.ifindex = nd ? scope : socket_rx_ifindex();
+        raw_icmp_error(local, &quote, q + off, (uint16_t)(len - 8 - off));
+    }
+}
+
 /** The error goes from the sender's own address to itself, so it takes no
  * share of the limit on errors to other hosts. */
 void icmp6_unreach_local(const uint8_t *dgram, uint16_t len)
@@ -237,6 +306,9 @@ void icmp6_rx(struct netdev *nd, const uint8_t *src, const uint8_t *dst, uint8_t
     if (len < 4 || ip6_checksum(src, dst, IP6_NH_ICMP6, data, len) != 0) {
         net_mib6.icmp6_in_errors++;
         return;
+    }
+    if (data[0] >= ICMP6_DST_UNREACH && data[0] <= ICMP6_PARAM_PROB) {
+        icmp6_socket_error(nd, src, dst, data, len);
     }
     switch (data[0]) {
     case ICMP6_DST_UNREACH:

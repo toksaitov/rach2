@@ -43,6 +43,8 @@ oldfsprobe
 openat2probe
 protectprobe
 sockettest
+conntrackprobe
+nftprobe
 # The YMM registers across switches, signals, an exec and ptrace, with XSAVE's
 # frame and register set; without AVX its rows say they did not run.
 xsaveprobe
@@ -125,6 +127,7 @@ musl/tmpfilemusl
 musl/preadmusl
 musl/truncmusl
 musl/opathmusl
+musl/kmsgmusl
 musl/lchownmusl
 musl/direntmusl
 musl/statfsmusl
@@ -142,6 +145,9 @@ musl/stackmusl
 musl/sockflagmusl
 # Capabilities, which Chromium's zygote gives up in each process it forks.
 musl/capmusl
+# Capabilities, groups, #! scripts and the cgroup namespace kept apart across
+# fork, setuid and exec, as a service manager starts its services.
+musl/isomusl
 # eventfd, and epoll's level-triggered, edge-triggered and one-shot reports;
 # timerfd's expirations, alone and through epoll.
 musl/epollmusl
@@ -153,6 +159,24 @@ musl/pselectmusl
 musl/netlinkmusl
 # inotify's events of a directory and a file, and its refusals.
 musl/inotifymusl
+# What a VPN daemon such as Tailscale asks of the stack: interfaces of
+# Linux's names, a TUN's virtio header, and rules that route by mark.
+musl/vpnmusl
+# Interfaces, addresses, routes and rules of a network namespace's own, a
+# TUN made in one, and interfaces moved between them.
+musl/netnsmusl
+# Datagrams of both families forwarded between two TUNs, the forwarding
+# sysctls of a namespace, and the ICMP errors of a datagram that cannot go on.
+musl/fwdmusl
+# veth pairs between the first namespace and one of the probe's own: names,
+# MTUs, addresses, the carrier, datagrams, and either end's removal.
+musl/vethmusl
+# A bridge whose ports are veth pairs to two of the probe's namespaces: its
+# MTU and address, datagrams, learning, its forwarding database and removal.
+musl/bridgemusl
+# The sockets below the transports, as a DHCP client uses them: raw ones of
+# any protocol, packet ones with the link header, and vectors written to them.
+musl/rawmusl
 # /dev/vhost-net driven as QEMU's vhost=on drives it, on a tap of its own.
 musl/vhostmusl
 # AF_UNIX: pairs, descriptors and credentials in messages, and names in the
@@ -161,6 +185,10 @@ musl/unixmusl
 # The IPv6 socket options, their control messages, raw ICMPv6's filter, and a
 # group joined on the card.
 musl/ip6optmusl
+# The socket options a remote desktop and Tailscale use, each carried out or
+# refused: IP_PKTINFO on the loopback, the card and a TUN, marks and their
+# privilege, Nagle and the cork.
+musl/sockoptmusl
 # ndwatch's router advertisements: the hop limit it requires, and its netlink
 # socket's overflow; and raw ICMPv6's checksum check.
 musl/ndwatchmusl
@@ -189,6 +217,27 @@ musl/tmpfsmusl
 # mknod's kinds on KRFFS and tmpfs: their types, a device node's number and
 # open, and the refusals in Linux's order.
 musl/mknodmusl
+# splice from a socket to a pipe and back: part of a stream, one message, waits,
+# signals, and descriptors replaced under a splice.
+musl/splicesockmusl
+# inotify on device nodes: opens and last closes, in /dev, on a tmpfs and of a
+# pseudo-terminal's slave.
+musl/devwatchmusl
+# The devices' classes, links and uevents that udev reads: a loop device's
+# and a TUN's uevents, and a write to every uevent file.
+musl/uevdevmusl
+# shared, slave, private and unbindable mounts, MS_MOVE, and unmounts that
+# propagation passes on.
+musl/mountpropmusl
+# /proc/PID/mountinfo of other namespaces and roots, its poll, and long text in
+# it and in environ.
+musl/mountinfomusl
+# The calls that make a mount in steps: a tmpfs written before it has a place,
+# made read-only and moved there; copies of trees; attributes; and refusals.
+musl/mountapimusl
+# The synthetic file systems a container mounts for itself: a devpts with its own
+# numbers and ptmx, a proc with hidepid= and subset=, a sysfs, and covers on them.
+musl/synthmntmusl
 # memfd_create, its descriptor and name, and each seal.
 musl/memfdmusl
 # Memory seals, remote advice and release, cache counts and secret memory.

@@ -12,6 +12,8 @@
 #include "packet.h"
 #include "raw.h"
 #include "../net.h"
+#include "../conntrack/conntrack.h"
+#include "../filter/nftables.h"
 #include "../ip/ip.h"
 #include "../ip6/ip6.h"
 #include "../udp/udp.h"
@@ -24,7 +26,10 @@
 #include "../../mm/paging.h"
 #include "../../ipc/unix.h"
 #include "../../proc/ns.h"
+#include "../../proc/cgroup/cgroup.h"
 #include "../driver/netdev.h"
+#include "../../timer.h"
+#include "sockfilter.h"
 
 /* The live sockets, each allocated from the heap when opened and freed
  * when its last reference goes. An incoming SYN allocates one from the
@@ -93,7 +98,9 @@ struct socket *socket_alloc(int type)
     sock->hops6 = -1;
     sock->mhops6 = 1;
     sock->mloop6 = 1;
+    sock->csum6 = -1;
     sock->rcvbuf = SOCK_RCVBUF_DEFAULT;
+    sock->sndbuf = type == SOCK_STREAM ? SOCK_SNDBUF_STREAM : SOCK_SNDBUF_DEFAULT;
     sock->pmtudisc = IP_PMTUDISC_WANT;
     sock->local_ip = sock->remote_ip = net_addr4(0);
     wait_queue_init(&sock->waiters);
@@ -122,7 +129,10 @@ int socket_ns_reaches(const socket_t *s, net_addr_t a, int up)
     if (!s->ns) {
         return 1;
     }
-    return lo && lo->ip && (lo->up || !up) && a.family == AF_INET && IP_IS_LOOPBACK(a.v4);
+    if (a.family != AF_INET) {
+        return 0;
+    }
+    return !IP_IS_LOOPBACK(a.v4) || (lo && lo->ip && (lo->up || !up));
 }
 
 struct netdev *socket_iface6(const socket_t *s, int ifindex)
@@ -142,8 +152,11 @@ void net_ns_gone(struct netns *ns)
     }
     tcp_ns_gone(ns, &net_gone);
     ip_loop_ns_gone(ns);
+    ct_ns_gone(ns);
+    nft_ns_gone(ns);
     net_unlock(flags);
     unix_ns_gone(ns);
+    netdev_ns_gone(ns);
 }
 
 /** Whether `s` is one of the sockets of `family` and `type` asked for, or
@@ -279,8 +292,156 @@ void socket_unref(struct socket *sock)
     }
     sock->in_use = 0;
     sock_dgq_flush(&sock->rq);
+    sock_dgq_flush(&sock->errq);
     net_unlock(flags);
+    if (sock->group) {
+        cgroup_put_late(sock->group); /* the tick may end a connection */
+    }
+    sock_filter_free(sock->filter);
     kfree(sock);
+}
+
+void socket_set_group(struct socket *sock, struct cgroup *group)
+{
+    if (group) {
+        cgroup_get(group);
+    }
+    sock->group = group;
+}
+
+void socket_take_options(struct socket *to, const struct socket *from)
+{
+    to->keepalive = from->keepalive;
+    to->keepidle = from->keepidle;
+    to->keepintvl = from->keepintvl;
+    to->keepcnt = from->keepcnt;
+    to->user_timeout = from->user_timeout;
+    to->bound_device = from->bound_device;
+    to->reuseaddr = from->reuseaddr;
+    to->mark = from->mark;
+    to->rcvbuf = from->rcvbuf;
+    to->sndbuf = from->sndbuf;
+    to->priority = from->priority;
+    to->linger_on = from->linger_on;
+    to->linger = from->linger;
+    to->rcvtimeo = from->rcvtimeo;
+    to->sndtimeo = from->sndtimeo;
+    to->sockflags = from->sockflags;
+    to->rxopt = from->rxopt;
+    to->rxopt4 = from->rxopt4;
+    to->ip_ttl = from->ip_ttl;
+    to->tos = from->tos;
+    to->hops6 = from->hops6;
+    to->tclass6 = from->tclass6;
+    to->pmtudisc = from->pmtudisc;
+    to->filter_locked = from->filter_locked;
+    socket_set_group(to, from->group);
+}
+
+uint32_t socket_rx_ifindex(void)
+{
+    const struct netdev *lo;
+
+    if (ip_rx_ifindex != 0) {
+        return (uint32_t)ip_rx_ifindex;
+    }
+    lo = ip_ns && ip_ns->lo ? ip_ns->lo : netdev_loopback();
+    return lo ? (uint32_t)lo->index : 1u;
+}
+
+uint64_t socket_deadline(const struct socket *sock, int send)
+{
+    uint64_t limit = send ? sock->sndtimeo : sock->rcvtimeo;
+
+    if (limit == 0 || limit == SOCK_TIMEO_NOW) {
+        return limit;
+    }
+    /* the tick under way is partial, so the wait ends a tick later */
+    return tick_count() + limit + 1u;
+}
+
+/* The wait of `socket_wait`: its condition, or the call's deadline. */
+struct socket_timed {
+    int (*cond)(void *);
+    void *arg;
+    uint64_t deadline;
+};
+
+/** The wait condition of `socket_wait`, `arg` its `struct socket_timed`:
+ * the caller's condition holds, or the deadline has passed. */
+static int socket_timed_ready(void *arg)
+{
+    struct socket_timed *t = (struct socket_timed *)arg;
+
+    return t->cond(t->arg) || (t->deadline != 0 && tick_count() >= t->deadline);
+}
+
+int socket_wait(struct socket *sock, int (*cond)(void *), void *arg, uint64_t deadline)
+{
+    struct socket_timed t;
+    int rc;
+
+    if (deadline == SOCK_TIMEO_NOW) {
+        return cond(arg) ? 0 : -EAGAIN;
+    }
+    if (deadline == 0) {
+        return wq_wait_event(&sock->waiters, cond, arg);
+    }
+    t.cond = cond;
+    t.arg = arg;
+    t.deadline = deadline;
+    current_proc->wakeup_tick = deadline;
+    rc = wq_wait_event(&sock->waiters, socket_timed_ready, &t);
+    current_proc->wakeup_tick = 0;
+    if (rc < 0) {
+        current_proc->restart_kind = RESTART_NONE;
+        return rc;
+    }
+    return cond(arg) ? 0 : -EAGAIN;
+}
+
+/** The wait predicate of a lingering close: the connection has left the
+ * states that wait for the peer's acknowledgement of the FIN, as Linux's
+ * sk_stream_closing judges, or has no block. */
+static int linger_done(void *arg)
+{
+    struct socket *sock = (struct socket *)arg;
+    struct tcb *tcb = sock->tcb;
+
+    return !tcb || (tcb->state != TCP_FIN_WAIT_1 && tcb->state != TCP_CLOSING &&
+                    tcb->state != TCP_LAST_ACK);
+}
+
+void socket_close(struct socket *sock)
+{
+    uint32_t flags;
+    int how = 0; /* 1 to reset, 2 to wait for the FIN's acknowledgement */
+    struct tcb *tcb;
+
+    if (!sock) {
+        return;
+    }
+    flags = net_lock();
+    tcb = sock->tcb;
+    if (sock->refcount == 1 && sock->type == SOCK_STREAM && sock->linger_on && !sock->listening &&
+        tcb && tcb->recv_tail == tcb->recv_head) {
+        if (sock->linger == 0) {
+            how = 1;
+        } else if (!current_proc->exit_begun &&
+                   (tcb->state == TCP_ESTABLISHED || tcb->state == TCP_CLOSE_WAIT)) {
+            how = 2;
+        }
+    }
+    net_unlock(flags);
+    if (how == 1) {
+        tcp_forget_queued(sock);
+    } else if (how == 2) {
+        uint64_t deadline = tick_count() + tick_span((int64_t)sock->linger, 0) + 1u;
+
+        (void)tcp_shutdown(sock, 0, 1);
+        (void)socket_wait(sock, linger_done, sock, deadline);
+    }
+    socket_unref(sock);
 }
 
 /**
@@ -344,7 +505,9 @@ void socket_udp_deliver_info(struct socket *sock, net_addr_t src_ip, uint16_t sr
         meta.info.hlim = -1;
         meta.info.tclass = -1;
     }
+    meta.info.drops = sock->drops;
     if (!sock_dgq_put(&sock->rq, sock->rcvbuf, &meta, data, len)) {
+        sock->drops++;
         if (src_ip.family == AF_INET6) {
             net_mib6.udp6_in_errors++;
         } else {
@@ -413,7 +576,7 @@ int socket_dgram_wait(struct socket *sock)
     int rc = socket_dgram_error(sock);
 
     if (rc == 0) {
-        rc = wq_wait_event(&sock->waiters, udp_recv_ready, sock);
+        rc = socket_wait(sock, udp_recv_ready, sock, socket_deadline(sock, 0));
     }
     if (rc == 0) {
         rc = socket_dgram_error(sock);
@@ -689,7 +852,7 @@ static int send_space_ready(void *arg)
         (tcb->state != TCP_ESTABLISHED && tcb->state != TCP_CLOSE_WAIT)) {
         return 1;
     }
-    return (TCP_RING_SIZE - (tcb->send_tail - tcb->send_ack)) > 0;
+    return tcp_send_room(tcb) > 0;
 }
 
 /** The wait predicate of a send on a connection still in its handshake:
@@ -762,9 +925,12 @@ static int tcp_dead_error(struct tcb *tcb, int fallback)
  */
 int socket_tcp_send(struct socket *sock, const uint8_t *buf, int len, int nonblock)
 {
+    uint64_t deadline;
+
     if (!sock) {
         return -1;
     }
+    deadline = socket_deadline(sock, 1);
     for (;;) {
         int rc, sent = tcp_send(sock, buf, len);
         if (sent == TCP_SEND_CONNECTING) {
@@ -774,7 +940,7 @@ int socket_tcp_send(struct socket *sock, const uint8_t *buf, int len, int nonblo
             if (nonblock) {
                 return SOCK_EAGAIN;
             }
-            rc = wq_wait_event(&sock->waiters, send_connect_ready, sock);
+            rc = socket_wait(sock, send_connect_ready, sock, deadline);
             if (rc < 0) {
                 return rc;
             }
@@ -802,7 +968,7 @@ int socket_tcp_send(struct socket *sock, const uint8_t *buf, int len, int nonblo
         if (nonblock) {
             return SOCK_EAGAIN;
         }
-        rc = wq_wait_event(&sock->waiters, send_space_ready, sock);
+        rc = socket_wait(sock, send_space_ready, sock, deadline);
         if (rc < 0) {
             return rc;
         }
@@ -1007,6 +1173,7 @@ int socket_tcp_recv(struct socket *sock, uint8_t *buf, int len, int peek)
 {
     struct tcb *tcb;
     uint32_t avail, copy_len;
+    uint64_t deadline;
     int rc;
 
     if (!sock)
@@ -1016,8 +1183,9 @@ int socket_tcp_recv(struct socket *sock, uint8_t *buf, int len, int peek)
     if (sock->tcb->state == TCP_LISTEN)
         return -ENOTCONN;
 
+    deadline = socket_deadline(sock, 0);
     for (;;) {
-        rc = wq_wait_event(&sock->waiters, tcp_recv_ready, sock);
+        rc = socket_wait(sock, tcp_recv_ready, sock, deadline);
         if (rc < 0) {
             return rc;
         }
@@ -1192,7 +1360,7 @@ int socket_tcp_wait_more(struct socket *sock, uint32_t have)
         return 0;
     m.sock = sock;
     m.have = have;
-    rc = wq_wait_event(&sock->waiters, tcp_more_ready, &m);
+    rc = socket_wait(sock, tcp_more_ready, &m, socket_deadline(sock, 0));
     if (rc < 0) {
         return rc;
     }
@@ -1225,7 +1393,7 @@ static short socket_dgram_poll(struct socket *sock, short events)
         revents |= POLLHUP;
     }
     revents |= (short)(events & POLLOUT);
-    if (sock->so_error != 0) {
+    if (sock->so_error != 0 || sock->errq.count != 0) {
         revents |= POLLERR;
     }
     return revents;
@@ -1316,7 +1484,7 @@ short socket_poll(struct socket *sock, short events, struct wait_queue **wq)
                 revents |= (short)(events & POLLOUT);
             }
         } else if ((tcb->state == TCP_ESTABLISHED || tcb->state == TCP_CLOSE_WAIT) &&
-                   (TCP_RING_SIZE - (tcb->send_tail - tcb->send_ack)) > 0) {
+                   tcp_send_room(tcb) > 0) {
             revents |= (short)(events & POLLOUT);
         }
         if (tcb->so_error != 0) {

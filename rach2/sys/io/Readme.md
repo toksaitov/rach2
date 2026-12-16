@@ -42,6 +42,8 @@ The `io/` directory has the system calls that wait until one of several descript
 
 The manual gives the user contracts, errors, timeout limits and differences from Linux: [poll(2)](../../../man/man2/poll.2), [select(2)](../../../man/man2/select.2), [epoll(2)](../../../man/man2/epoll.2), [eventfd(2)](../../../man/man2/eventfd.2), [timerfd(2)](../../../man/man2/timerfd.2), [timer_create(2)](../../../man/man2/timer_create.2) and [inotify_init(2)](../../../man/man2/inotify_init.2).
 
+[io_uring](uring/Readme.md) supplies shared submission and completion rings, the three io_uring calls, and their file I/O and wait operations.
+
 ### Inside the kernel
 
 * `file_ops.poll` (`fs/file.h`) reports a backing's readiness: the requested `POLLIN` and `POLLOUT` that are true now, `POLLERR` and `POLLHUP` always, and the wait queue whose wake means the answer may have changed, or NULL. `poll_fd` calls it under the big lock unless the table marks it `FILE_OPS_POLL_UNLOCKED`, or all its operations `FILE_OPS_UNLOCKED` (`file_poll_unlocked`): the pipes', the unix sockets', the eventfd's and the timerfd's read their state without it, each word once or under the object's spinlock, after naming their queue, as Linux's poll operations read it after `poll_wait` (fs/pipe.c:656-705, fs/eventfd.c:118-174, fs/timerfd.c:249-263). Without the method, `poll_fd` calls `socket_poll` for a network socket and `tty_poll` for the console, and reports a regular file, a directory, the framebuffer and the mouse ready at once. The rules of each backing are in [the ipc Readme](../ipc/Readme.md) for pipes, [the network Readme](../network/Readme.md) for sockets and poll(2) for the rest.
@@ -98,12 +100,14 @@ A process's POSIX timers are on `timers` in `struct tgroup`, by id from 0, at mo
 
 An instance (`struct inotify`) has a queue of events and a wait queue. Every watch of the machine is on one list (`watches`) and is found by the base mount of its file system (`vfs_mount_base`) and the inode number, a key an open file description has too, so no hook needs a path. `inotify_watches` counts the watches, and every path to a hook tests it first, so a machine with no watch pays one comparison per call. Each base mount counts the watches on its file system too (`inotify_watched`, kept by `vfs_mount_watches`), and the descriptor calls test that word for the description's file (`inotify_mount_watched`), as Linux's `fsnotify_sb_has_watchers` tests a superblock before any event (include/linux/fsnotify.h:34-37, 81): a read, an open or a last close of a file on a file system with no watch takes no big lock for inotify and records no name, though another file system has watches. `fs/vfs.c` reports what its namespace operations and `vfs_setattr` change (`inotify_child`, `inotify_file`, `inotify_gone`), and the descriptor calls in `syscall_fs.c` and `fs/fd.c` report reads, writes, truncations, opens and last closes through the open file description (`inotify_desc`). While a watch is on the file's file system, `open_done` records in the description the directory and last component of the name it was opened by (`open_record_parent`), so the directory's watches hear of those events under that name. The calls that change attributes, `chmod`, `chown` and `utimensat` in each form, tell the directory's watches themselves, since `vfs_setattr` has no name: through a path, `attr_told` finds the directory and the last component again (`named_parent`) and reports to it when that component is still the file; through a descriptor, `attr_told_desc` uses what the open recorded. A chown that names an owner or a group is `IN_ATTRIB` even when the file has them already, as on Linux. On the KRFFS boot root, whose changes do not pass through `vfs_setattr`, the same two tell the file's own watches as well.
 
+A device is known by the node it was opened through (`inotify_desc_file`), in `/dev` or made by `mknod` on another file system, which its description holds, so that the watch `udev` keeps on a disk hears `IN_CLOSE_WRITE` when a program that wrote it is done.
+
 `queue_event` drops an event equal to the last unread one, as Linux merges it. Past `inotify_max_queued_events` (16384), or when the heap has no room, it queues the one `IN_Q_OVERFLOW` record kept in the instance, so the overflow needs no memory. A read takes each record off the queue before it copies it. An unmount gives each watch on the mount `IN_UNMOUNT` and `IN_IGNORED` and frees it (`inotify_unmount`), since a watch keeps no reference to its mount. A user may have `inotify_max_user_instances` (128) instances and `inotify_max_user_watches` (8192) watches. The three limits start at Linux's defaults and are the files of `/proc/sys/fs/inotify`, which a privileged write sets; each is read where it applies, so a lower value refuses the next instance, watch or event and takes nothing away.
 
 ## Limits
 
 * No backing reports `POLLPRI`, so a wait for it alone ends only at its timeout or a signal.
-* A node of `/dev` or `/proc` can be watched with inotify and reports nothing.
+* A node of `/proc` or `/sys` can be watched with inotify and reports nothing, and a device node reports only its opens and closes.
 
 ## Tests
 
@@ -115,6 +119,7 @@ An instance (`struct inotify`) has a queue of events and a wait queue. Every wat
 * `tests/musl/pselectmusl.c`: `pselect6`'s three sets, a timeout, its errors, and its signal mask: a pending signal the mask unblocks ends the wait and its handler runs under the mask, a signal the mask blocks stays pending, a signal sent while the call sleeps ends it, and the mask before the call is back after each.
 * `tests/musl/epollmusl.c`: the eventfd counter; epoll's level-triggered, edge-triggered and one-shot reports, nesting and `ELOOP`, a fork's child that closed a nested set's number, reports in turn, an event a wait could not store, and the edges of AF_UNIX, pipe, UDP, TCP and pseudoterminal wakes.
 * `tests/musl/timerfdmusl.c`: reads, intervals, a disarmed timer, an absolute time already past, a timer waking an epoll wait, and settings of 200 days.
+* `tests/musl/devwatchmusl.c`: the opens and last closes of device nodes, in `/dev`, on a tmpfs and of a pseudo-terminal's slave.
 * `tests/musl/inotifymusl.c`: the events of a watched directory and a watched file through a file's life, reads, `FIONREAD`, `poll`, and the errors and flags of the watch calls.
 * `tests/musl/callsmusl.c`: a POSIX timer's signal and overrun, a deleted id, and timers on clocks of processor time.
 

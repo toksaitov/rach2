@@ -40,9 +40,11 @@
 # removed fails the build.
 #
 # Every node's times, and the volume's own, are one instant: the date of the
-# checkout's commit, or SOURCE_DATE_EPOCH when it is set, or 1 outside a
-# checkout. The inodes are 256 bytes, whose extra fields keep nanoseconds
-# and times past 2038; the nanoseconds are zero.
+# checkout's last commit of anything but nix/ and dev-log/, which give an
+# image nothing, so that a commit of those alone makes the same image; or
+# SOURCE_DATE_EPOCH when it is set, or 1 outside a checkout. The inodes are
+# 256 bytes, whose extra fields keep nanoseconds and times past 2038; the
+# nanoseconds are zero.
 #
 
 set -e
@@ -141,7 +143,7 @@ WORK=$(mktemp -d "$(dirname "$OUT")/.mkext2.XXXXXX") || exit 1
 # and the new one never fill the disk together; a stopped build leaves no image,
 # which the next make builds again.
 rm -f "$OUT"
-STAMP="${SOURCE_DATE_EPOCH:-$(git -C "$REPO" log -1 --format=%ct HEAD 2>/dev/null || true)}"
+STAMP="${SOURCE_DATE_EPOCH:-$(git -C "$REPO" log -1 --format=%ct HEAD -- . ':!nix' ':!dev-log' 2>/dev/null || true)}"
 case "$STAMP" in
     '' | *[!0-9]*) STAMP=1 ;;
 esac
@@ -238,8 +240,9 @@ fi
 # the change time being one no builder can set there, and the creation
 # time, which mke2fs takes from the clock: every node, the root and
 # lost+found among them, has the image's instant as each, with no
-# nanoseconds, so that one manifest and one commit make one image. What an
-# overlay added is root's.
+# nanoseconds, so that one manifest and one commit make one image. The
+# superblock's write time, which debugfs takes from its clock, is that
+# instant too. What an overlay added is root's.
 awk -v t="$STAMP" -v added="$ADDED" '
 function times(p,   i, f) {
     split("atime mtime ctime crtime", f, " ");
@@ -247,6 +250,10 @@ function times(p,   i, f) {
         printf "set_inode_field %s %s @%s\n", p, f[i], t;
         printf "set_inode_field %s %s_extra 0\n", p, f[i];
     }
+}
+BEGIN {
+    printf "set_current_time @%s\n", t;
+    printf "set_super_value wtime @%s\n", t;
 }
 $1 == "node" {
     printf "set_inode_field %s mode %s\n", $5, $2;
@@ -263,11 +270,13 @@ END {
     times("/");
     times("/lost+found");
 }' "$NODES" > "$SCRIPT"
+# What debugfs prints for commands it carried out.
+DONE='^debugfs|^Setting current time to '
 DBSTATUS=0
 debugfs -w -f "$SCRIPT" "$TMP" > "$WORK/debugfs.log" 2>&1 || DBSTATUS=$?
-if [ "$DBSTATUS" -ne 0 ] || grep -v '^debugfs' "$WORK/debugfs.log" | grep -q .; then
+if [ "$DBSTATUS" -ne 0 ] || grep -Ev "$DONE" "$WORK/debugfs.log" | grep -q .; then
     echo "mkext2: debugfs refused a command (status $DBSTATUS):" >&2
-    grep -v '^debugfs' "$WORK/debugfs.log" | head -3 >&2
+    grep -Ev "$DONE" "$WORK/debugfs.log" | head -3 >&2
     exit 1
 fi
 

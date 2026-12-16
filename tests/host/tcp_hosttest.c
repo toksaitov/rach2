@@ -23,6 +23,7 @@
  * The file is included, not linked, so each case can put the table back to its
  * initial state; the kernel has one boot per run and needs no such thing.
  * host-deps: rach2/sys/tick.c
+ * host-deps: rach2/sys/network/net_hook.c
  */
 
 extern int printf(const char *fmt, ...);
@@ -34,6 +35,7 @@ extern unsigned long kheap_host_largest; /* kheap_host.c: the largest kmalloc gr
 #include "../../rach2/sys/lib/kstring.h"
 #include "../../rach2/sys/network/tcp/tcp.h"
 #include "../../rach2/sys/network/driver/netdev.h"
+#include "../../rach2/sys/network/ip/ip.h"
 #include "../../rach2/sys/network/socket/socket.h"
 
 /* ---- the clock, and the layers above and below ---- */
@@ -325,9 +327,14 @@ uint32_t ip_source(uint32_t dst)
     return (dst & 0xFF000000u) == 0x7F000000u ? 0x7F000001u : net_ip_addr;
 }
 
-/* The namespace of the segment being sent or delivered: always the first,
- * the model's only one. */
-const struct netns *ip_ns;
+/** The send context of the model's one processor (ip.h): the first
+ * namespace, the model's only one, and no mark. */
+struct ip_tx_context *ip_tx_here(void)
+{
+    static struct ip_tx_context here;
+
+    return &here;
+}
 
 /** Send a segment from `src`, as ip_tx does. */
 int ip_tx_from(uint32_t src, uint32_t dst, uint8_t proto, const uint8_t *payload, uint16_t len,
@@ -414,13 +421,18 @@ static int peer_sack = 0;
 /* The words of NOP options a segment without SYN carries, as a peer's SACK
    blocks come and go. */
 static int peer_nops = 0;
+/* The SACK blocks, pairs of start and end, a segment without SYN carries,
+   at most three, as a peer that holds data past a hole reports it. */
+static uint32_t peer_sacks[6];
+static unsigned peer_sack_n = 0;
 
 /**
  * Give this stack a segment from the peer's port `sport` to `dport`, with the
  * numbers `seq` and `ack`, `flags`, `window` and the `plen` bytes of `payload`.
  * A SYN has the MSS option of `peer_mss`, the window scale of `peer_wscale`
  * unless it is -1, and the SACK-permitted option when `peer_sack` is set;
- * any other segment has `peer_nops` words of NOP options.
+ * any other segment has `peer_nops` words of NOP options, then the
+ * `peer_sack_n` SACK blocks of `peer_sacks` behind two NOPs.
  *
  * The checksum is computed as the sender computes it: the receiver verifies it
  * and drops a segment with a wrong one, and every case would then be checking
@@ -470,6 +482,17 @@ static void rx(uint16_t sport, uint16_t dport, uint32_t seq, uint32_t ack, uint8
             seg[hdr + i] = 1;
         }
         hdr = (uint16_t)(hdr + 4 * peer_nops);
+        seg[12] = (uint8_t)((hdr / 4) << 4);
+    }
+    if (!(flags & F_SYN) && peer_sack_n > 0) {
+        seg[hdr] = 1;
+        seg[hdr + 1] = 1;
+        seg[hdr + 2] = 5;
+        seg[hdr + 3] = (uint8_t)(2 + 8 * peer_sack_n);
+        for (i = 0; i < 2 * peer_sack_n; i++) {
+            write32be(seg + hdr + 4 + 4 * i, peer_sacks[i]);
+        }
+        hdr = (uint16_t)(hdr + 4 + 8 * peer_sack_n);
         seg[12] = (uint8_t)((hdr / 4) << 4);
     }
     for (i = 0; i < plen; i++) {
@@ -921,6 +944,149 @@ static void sack_rows(void)
               n_segs == 1 && (last_flags() & F_SYN) != 0 &&
                   (sent_option(segs[0].data, segs[0].len, 4) != 0) == sacking);
     }
+    reset_all();
+}
+
+/** Give the connection on the peer's `port` and `lport` an acknowledgement
+ * of `ack` with the `n` SACK blocks `blocks`. */
+static void rx_sacks(uint16_t port, uint16_t lport, uint32_t peer_seq, uint32_t ack,
+                     const uint32_t *blocks, unsigned n)
+{
+    unsigned k;
+
+    for (k = 0; k < 2 * n; k++) {
+        peer_sacks[k] = blocks[k];
+    }
+    peer_sack_n = n;
+    rx(port, lport, peer_seq, ack, F_ACK, 65535, (const char *)0, 0);
+    peer_sack_n = 0;
+}
+
+/**
+ * Check the sender's use of the peer's SACK blocks (RFC 6675): of a burst
+ * of ten segments the peer acknowledges the first and reports holding the
+ * third and fourth, which begins no recovery, two segments being no more
+ * than the duplicates' three less one; then also the sixth to the tenth,
+ * which begins a SACK recovery at once, on the second duplicate, counted in
+ * TCPSackRecovery and not in TCPRenoRecovery, with the window the
+ * threshold. It sends the two holes again, the second segment and the
+ * fifth, each once, in order, counted in TCPFastRetrans, and nothing the
+ * peer holds; and the acknowledgement of everything ends it at the
+ * threshold.
+ */
+static void sack_recovery_rows(void)
+{
+    struct socket sock;
+    struct tcb *conn;
+    uint32_t peer_seq = 12000, s0, b[4], sack_was, reno_was, fast_was;
+    uint16_t lport;
+    static uint8_t bytes[10 * TCP_MSS];
+
+    reset_all();
+    peer_sack = 1;
+    conn = open_conn(&sock, 96, &peer_seq, &lport);
+    peer_sack = 0;
+    CHECK("a connection whose peer permits SACK", conn->sack_ok);
+    grow_window(&sock, conn, 96, lport, peer_seq, 12 * TCP_MSS);
+    s0 = conn->snd_una;
+    CHECK("a burst of ten segments goes out whole",
+          tcp_send(&sock, bytes, (int)sizeof(bytes)) == (int)sizeof(bytes) && n_segs == 10);
+    rx(96, lport, peer_seq, s0 + TCP_MSS, F_ACK, 65535, (const char *)0, 0);
+    sack_was = net_mib.tcp_sack_recovery;
+    reno_was = net_mib.tcp_reno_recovery;
+    fast_was = net_mib.tcp_fast_retrans;
+    n_segs = 0;
+    b[0] = s0 + 2 * TCP_MSS;
+    b[1] = s0 + 4 * TCP_MSS;
+    rx_sacks(96, lport, peer_seq, s0 + TCP_MSS, b, 1);
+    CHECK("two segments held past the hole begin no recovery",
+          conn->recovering == 0 && n_segs == 0 && conn->sack_count == 1);
+    b[2] = s0 + 5 * TCP_MSS;
+    b[3] = s0 + 10 * TCP_MSS;
+    rx_sacks(96, lport, peer_seq, s0 + TCP_MSS, b, 2);
+    CHECK("seven begin a SACK recovery on the second duplicate",
+          conn->recovering == TCP_RECOVER_FAST && conn->sack_recovery &&
+              net_mib.tcp_sack_recovery == sack_was + 1 && net_mib.tcp_reno_recovery == reno_was);
+    CHECK("which sends the two holes again, the second segment and the fifth, in order",
+          n_segs == 2 && read32be(segs[0].data + 4) == s0 + TCP_MSS &&
+              segs[0].len == TCP_HDR_SIZE + TCP_MSS &&
+              read32be(segs[1].data + 4) == s0 + 4 * TCP_MSS &&
+              segs[1].len == TCP_HDR_SIZE + TCP_MSS);
+    CHECK("each counted in TCPFastRetrans, with the window the threshold",
+          net_mib.tcp_fast_retrans == fast_was + 2 && conn->cwnd == conn->ssthresh &&
+              conn->ssthresh == 9 * TCP_MSS / 2);
+    n_segs = 0;
+    rx_sacks(96, lport, peer_seq, s0 + TCP_MSS, b, 2);
+    CHECK("a further duplicate sends nothing the peer holds", n_segs == 0);
+    rx(96, lport, peer_seq, s0 + 10 * TCP_MSS, F_ACK, 65535, (const char *)0, 0);
+    CHECK("the acknowledgement of everything ends the recovery at the threshold",
+          conn->recovering == 0 && conn->sack_count == 0 && conn->cwnd == conn->ssthresh);
+    reset_all();
+}
+
+static unsigned tick_until_sent(unsigned before, unsigned most);
+
+/** The bytes of payload of segment `k` this stack sent. */
+static unsigned sent_payload(unsigned k)
+{
+    return segs[k].len - (unsigned)((segs[k].data[12] >> 4) * 4);
+}
+
+/**
+ * Check Nagle's algorithm and the cork: a short write with nothing in
+ * flight goes at once, and a second one waits while the first is
+ * unacknowledged, until its acknowledgement sends it; with TCP_NODELAY the
+ * second goes at once. Under TCP_CORK short writes wait even with nothing
+ * in flight, `tcp_push` once the cork is taken off sends them as one
+ * segment, a full segment goes at once, and the tick sends what the cork
+ * holds once the larger of the timeout and 200 ms has passed.
+ */
+static void nagle_rows(void)
+{
+    struct socket sock;
+    struct tcb *conn;
+    uint32_t peer_seq = 13000;
+    uint16_t lport;
+    unsigned waited;
+    static uint8_t full[TCP_MSS];
+
+    reset_all();
+    conn = open_conn(&sock, 97, &peer_seq, &lport);
+    CHECK("a short write with nothing in flight goes at once",
+          tcp_send(&sock, (const uint8_t *)"a", 1) == 1 && n_segs == 1);
+    CHECK("a second waits while the first is unacknowledged",
+          tcp_send(&sock, (const uint8_t *)"b", 1) == 1 && n_segs == 1);
+    rx(97, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
+    CHECK("and the acknowledgement sends it", n_segs >= 2 && sent_payload(n_segs - 1) == 1 &&
+                                                  segs[n_segs - 1].data[TCP_HDR_SIZE] == 'b');
+    rx(97, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
+    n_segs = 0;
+    sock.sockflags |= SOCK_F_NODELAY;
+    CHECK("with TCP_NODELAY two short writes go at once",
+          tcp_send(&sock, (const uint8_t *)"c", 1) == 1 &&
+              tcp_send(&sock, (const uint8_t *)"d", 1) == 1 && n_segs == 2);
+    rx(97, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
+    n_segs = 0;
+    sock.sockflags = SOCK_F_CORK;
+    CHECK("under TCP_CORK short writes wait with nothing in flight",
+          tcp_send(&sock, (const uint8_t *)"e", 1) == 1 &&
+              tcp_send(&sock, (const uint8_t *)"f", 1) == 1 && n_segs == 0);
+    sock.sockflags = 0;
+    tcp_push(&sock, 0);
+    CHECK("and the push once the cork is off sends them as one segment",
+          n_segs == 1 && sent_payload(0) == 2);
+    rx(97, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
+    n_segs = 0;
+    sock.sockflags = SOCK_F_CORK;
+    CHECK("a full segment goes at once under the cork",
+          tcp_send(&sock, full, TCP_MSS) == TCP_MSS && n_segs == 1);
+    rx(97, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
+    n_segs = 0;
+    CHECK("a short write under the cork waits",
+          tcp_send(&sock, (const uint8_t *)"g", 1) == 1 && n_segs == 0);
+    waited = tick_until_sent(0, 10 * TCP_RTO_MIN);
+    CHECK("until the tick sends it once the cork's ceiling has passed",
+          n_segs == 1 && waited >= TCP_RTO_MIN && waited >= conn->rto && waited <= conn->rto + 1);
     reset_all();
 }
 
@@ -1752,6 +1918,7 @@ static void first_probe_rows(void)
     reset_all();
     conn = open_conn(&sock, 113, &peer_seq, &lport);
     sock.user_timeout = 5000;
+    sock.sockflags |= SOCK_F_NODELAY;
     conn->rto = TCP_MS(6000);
     first = (uint32_t)kernel_ticks;
     CHECK("first probe: 100 bytes go at 0", tcp_send(&sock, bytes, 100) == 100 && n_segs == 1);
@@ -1775,6 +1942,7 @@ static void first_probe_rows(void)
     reset_all();
     conn = open_conn(&sock, 114, &peer_seq, &lport);
     sock.user_timeout = 5000;
+    sock.sockflags |= SOCK_F_NODELAY;
     conn->rto = TCP_MS(6000);
     first = (uint32_t)kernel_ticks;
     CHECK("first probe: 50 bytes go at 0", tcp_send(&sock, bytes, 50) == 50 && n_segs == 1);
@@ -2061,6 +2229,7 @@ static void sent_history_rows(void)
 
     reset_all();
     conn = open_conn(&sock, 118, &peer_seq, &lport);
+    sock.sockflags |= SOCK_F_NODELAY;
     sock.user_timeout = 5000;
     conn->rto = TCP_MS(6000);
     first = (uint32_t)kernel_ticks;
@@ -2204,6 +2373,7 @@ static void sent_refused_rows(void)
 
     reset_all();
     conn = open_conn(&sock, 123, &peer_seq, &lport);
+    sock.sockflags |= SOCK_F_NODELAY;
     sock.user_timeout = 5000;
     conn->rto = TCP_MS(6000);
     first = (uint32_t)kernel_ticks;
@@ -2554,9 +2724,10 @@ static void blackhole_rows(void)
  *     counted as sent; a permanent error counts the segment as sent and leaves
  *     it to the retransmission timer; and a connection whose driver refuses
  *     every transmit is given up after the bound rather than kept for ever;
- *   * the rows of peer_mss_row, window_scale_rows, sack_rows, half_close_rows,
- *     ephemeral_rows, time_wait_rows, time_wait_more_rows, path_mtu_row,
- *     keepalive_rows, giveup_rows and blackhole_rows;
+ *   * the rows of peer_mss_row, window_scale_rows, sack_rows,
+ *     sack_recovery_rows, nagle_rows, half_close_rows, ephemeral_rows,
+ *     time_wait_rows, time_wait_more_rows, path_mtu_row, keepalive_rows,
+ *     giveup_rows and blackhole_rows;
  *   * a zero window that closes over a refused segment is flow control, not a
  *     continuing refusal: the connection is kept past the bound and the segment
  *     goes when the window reopens. A connection last in the list behind four
@@ -3486,6 +3657,8 @@ int main(void)
     peer_mss_row();
     window_scale_rows();
     sack_rows();
+    sack_recovery_rows();
+    nagle_rows();
     half_close_rows();
     ephemeral_rows();
     range_rows();

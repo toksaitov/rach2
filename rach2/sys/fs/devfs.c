@@ -8,9 +8,13 @@
 #include "../klog.h"
 #include "../syscall.h"
 #include "devfs.h"
+#include "kmsg.h"
+#include "posixacl.h"
 #include "procfs.h"
 #include "synthfs.h"
+#include "sysfs_dev.h"
 #include "devtree.h"
+#include "vfs.h"
 #include "walkseq.h"
 
 #include "../block/loop.h"
@@ -606,6 +610,7 @@ struct devfs_owned {
     uint32_t uid;
     uint32_t gid;
     uint16_t mode; /* the nine permission bits */
+    struct posix_acl acl;
 };
 
 static struct devfs_owned owned[DEVFS_OWNED_MAX];
@@ -615,7 +620,7 @@ static struct spinlock owned_lock = SPINLOCK_INIT_NAMED("devfs_owned_lock");
 
 /** The record of `dev`, or NULL for a device that has none. The caller
  * holds `owned_lock` across the lookup and every read of the record. */
-static const struct devfs_owned *owned_of(const struct devfs_entry *dev)
+static struct devfs_owned *owned_of(const struct devfs_entry *dev)
 {
     int i;
 
@@ -627,18 +632,42 @@ static const struct devfs_owned *owned_of(const struct devfs_entry *dev)
     return NULL;
 }
 
+/** Find or reserve the ownership record of `dev`, with `owned_lock` held. */
+static struct devfs_owned *owned_take(const struct devfs_entry *dev)
+{
+    struct devfs_owned *o = owned_of(dev);
+    int i;
+
+    if (o)
+        return o;
+    for (i = 0; i < DEVFS_OWNED_MAX; i++) {
+        if (!owned[i].dev) {
+            o = &owned[i];
+            o->dev = dev;
+            o->uid = 0;
+            o->gid = 0;
+            o->mode = dev->mode;
+            return o;
+        }
+    }
+    return NULL;
+}
+
 /** Drop the record of `dev`, which a node registered anew does not keep. */
 static void owned_drop(const struct devfs_entry *dev)
 {
     uint32_t flags = spin_lock_irqsave(&owned_lock);
-    int i;
+    struct devfs_owned *o = owned_of(dev);
+    struct posix_acl old = {0, NULL};
 
-    for (i = 0; i < DEVFS_OWNED_MAX; i++) {
-        if (owned[i].dev == dev) {
-            owned[i].dev = NULL;
-        }
+    if (o) {
+        old = o->acl;
+        o->acl.count = 0;
+        o->acl.e = NULL;
+        o->dev = NULL;
     }
     spin_unlock_irqrestore(&owned_lock, flags);
+    posix_acl_free(&old);
 }
 
 /** The permission bits of `dev`: its record's, else its entry's. */
@@ -1126,7 +1155,11 @@ static int32_t loop_node_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 
     if (request != LOOP_SET_FD && request != LOOP_CONFIGURE) {
         rc = loop_ioctl(devfs_loop_index(e->dev), proc_privileged(current_proc), request, arg);
-        return rc == -ENOTTY ? dev_ioctl(e, request, arg) : rc;
+        if (rc == -ENOTTY) {
+            return dev_ioctl(e, request, arg);
+        }
+        sysfs_dev_sync(); /* a detach's remove before the call returns */
+        return rc;
     }
     if (!proc_privileged(current_proc)) {
         return -EPERM;
@@ -1157,6 +1190,7 @@ static int32_t loop_node_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
                               (file.flags & FD_FLAG_WRITE) && (e->flags & FD_FLAG_WRITE), flags);
     }
     fd_peek_drop(&file);
+    sysfs_dev_sync(); /* the device's add before the call returns */
     return rc;
 }
 
@@ -1164,6 +1198,7 @@ static int32_t loop_node_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 static void loop_node_close(fd_entry_t *e)
 {
     loop_node_closed(devfs_loop_index(e->dev));
+    sysfs_dev_kick(); /* an autoclear detaches it */
 }
 
 /** write of /dev/loop-control: one line of the commands above
@@ -1182,6 +1217,7 @@ static int32_t loopctl_write(fd_entry_t *entry, const char __user *buffer, uint3
         return -EFAULT;
     }
     rc = loop_control_write(line, count);
+    sysfs_dev_sync(); /* an attach's add or a detach's remove before the call returns */
     return rc < 0 ? (int32_t)rc : (int32_t)count;
 }
 
@@ -1240,13 +1276,13 @@ static const struct file_ops loopctl_ops = {dev_eof_read, loopctl_write, dev_pol
 /**
  * Read /dev/mem into `to`, or with `from` not NULL write it from `from`, at
  * the description's `raw_offset`, which moves past what was moved. /dev/mem
- * is the physical address space as a raw device of 4 GiB, which a
- * privileged caller reads and writes as Linux's with STRICT_DEVMEM:
+ * is the physical address space as a raw device of 4 GiB, which a caller
+ * holding CAP_SYS_RAWIO reads and writes as Linux's with STRICT_DEVMEM:
  * firmware's frames, a device's and those past the top of memory are the
  * caller's (`paging_frame_is_device`), and so is the first megabyte, which
  * the kernel loaded above it leaves to firmware. A transfer stops at 4 GiB
  * and at another frame of RAM, which the allocator owns. Returns the bytes
- * moved, -EPERM for a caller that is not privileged or a first frame of the
+ * moved, -EPERM for a caller without CAP_SYS_RAWIO or a first frame of the
  * allocator's, or -EFAULT or -ENOMEM when nothing was moved.
  *
  * The bytes pass through a buffer on the stack, so the temporary mapping is
@@ -1259,7 +1295,7 @@ static int32_t dev_mem_rw(fd_entry_t *e, char __user *to, const char __user *fro
     uint32_t done = 0;
     int write = from != NULL;
 
-    if (!proc_privileged(current_proc)) {
+    if (!proc_capable(current_proc, CAP_SYS_RAWIO)) {
         return -EPERM;
     }
     while (done < count && off + done < DEVMEM_SIZE) {
@@ -1329,10 +1365,10 @@ static const struct vm_device_ops dev_mem_vm_ops = {dev_mem_page, dev_mem_put, N
 
 /**
  * mmap of /dev/mem: a shared mapping of the frames from the page offset,
- * uncached, for a privileged caller, of the frames `dev_mem_rw` reaches,
- * all of them below 4 GiB. Its pages are mapped as they are touched. EINVAL
- * for a private mapping, EPERM for another caller or another frame, ENOMEM
- * with no memory for the region's record.
+ * uncached, for a caller holding CAP_SYS_RAWIO, of the frames `dev_mem_rw`
+ * reaches, all of them below 4 GiB. Its pages are mapped as they are touched.
+ * EINVAL for a private mapping, EPERM for another caller or another frame,
+ * ENOMEM with no memory for the region's record.
  */
 static int32_t dev_mem_mmap(fd_entry_t *e, struct vma *vma)
 {
@@ -1343,7 +1379,7 @@ static int32_t dev_mem_mmap(fd_entry_t *e, struct vma *vma)
     if (vma->type != VM_SHARED) {
         return -EINVAL;
     }
-    if (!proc_privileged(current_proc) || pages > DEVMEM_SIZE / PAGE_SIZE ||
+    if (!proc_capable(current_proc, CAP_SYS_RAWIO) || pages > DEVMEM_SIZE / PAGE_SIZE ||
         vma->pgoff > DEVMEM_SIZE / PAGE_SIZE - pages) {
         return -EPERM;
     }
@@ -1931,7 +1967,7 @@ static int32_t dev_rtc_alarm(uint32_t request, uintptr_t arg)
 
 /** The ioctls of /dev/rtc0 named before its request numbers; -ENOTTY for
  * another. RTC_RD_TIME is -EIO when the clock cannot be read, and
- * RTC_SET_TIME -EACCES for a caller that is not privileged and -EINVAL for a
+ * RTC_SET_TIME -EACCES for a caller without CAP_SYS_TIME and -EINVAL for a
  * month out of range, a year outside 2000 to 2099 or a time the clock
  * refuses. */
 static int32_t dev_rtc_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
@@ -1955,7 +1991,7 @@ static int32_t dev_rtc_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
         return dev_rtc_alarm(request, arg);
     }
     if (request == RTC_SET_TIME) {
-        if (!proc_privileged(current_proc)) {
+        if (!proc_capable(current_proc, CAP_SYS_TIME)) {
             return -EACCES;
         }
         if (copy_from_user(tm, (const void __user *)arg, sizeof(tm)) != 0) {
@@ -1996,6 +2032,9 @@ static const struct file_ops grubcore_ops = {
     dev_grubcore_read, dev_grubcore_write, dev_poll, dev_ioctl, dev_grubcore_close, NULL, NULL, 0};
 static const struct file_ops bootpart_ops = {
     dev_bootpart_read, dev_bootpart_write, dev_poll, dev_ioctl, dev_bootpart_close, NULL, NULL, 0};
+/* /dev/kmsg's are kmsg.c's. */
+static const struct file_ops kmsg_ops = {kmsg_read,  kmsg_write, kmsg_poll,   kmsg_ioctl,
+                                         kmsg_close, NULL,       kmsg_llseek, 0};
 static const struct file_ops bootlog_ops = {
     dev_bootlog_read, dev_sink_write, dev_poll, dev_ioctl, NULL, NULL, NULL, 0};
 static const struct file_ops diskwin_ops = {dev_disk_read,  dev_disk_write, dev_poll, dev_ioctl,
@@ -2050,9 +2089,11 @@ static struct disk *window_disk(const struct devfs_entry *dev)
 
 /*
  * The table of devices. The memory devices have Linux's numbers (major 1),
- * the terminals theirs (major 5) and the loop devices theirs (major 7), so
- * stat reports a faithful rdev; the rest are in the block Linux leaves for
- * local use, majors 240 and 254. A device with nothing to release has a
+ * the terminals theirs (major 5), the loop devices theirs (major 7) and
+ * loop-control, the radio switches and the sound devices theirs (majors 10
+ * and 14), so stat reports a faithful rdev and kueventd puts each in its
+ * class (sysfs_dev.h); the rest are in the block Linux leaves for local
+ * use, majors 240 and 254. A device with nothing to release has a
  * NULL close, and a descriptor's `dev` points at its entry, which fstat
  * reads. `mode` is the nine permission bits stat reports and open enforces,
  * the owner of every device being root:root: /dev/null, /dev/zero,
@@ -2082,6 +2123,7 @@ static const struct devfs_entry dev_table[] = {{"mem", 1, 1, 0, 0640, &mem_ops},
                                                {"full", 1, 7, 1, 0666, &full_ops},
                                                {"random", 1, 8, 0, 0666, &rand_ops},
                                                {"urandom", 1, 9, 0, 0666, &rand_ops},
+                                               {"kmsg", 1, 11, 0, 0644, &kmsg_ops},
                                                {"console", 5, 1, 0, 0666, NULL},
                                                {"tty", 5, 0, 0, 0666, NULL},
                                                {"ptmx", 5, 2, 0, 0666, NULL},
@@ -2092,7 +2134,7 @@ static const struct devfs_entry dev_table[] = {{"mem", 1, 1, 0, 0640, &mem_ops},
                                                {"loop1", 7, 1, 0, 0660, &loop_ops},
                                                {"loop2", 7, 2, 0, 0660, &loop_ops},
                                                {"loop3", 7, 3, 0, 0660, &loop_ops},
-                                               {"loop-control", 240, 36, 0, 0600, &loopctl_ops},
+                                               {"loop-control", 10, 237, 0, 0600, &loopctl_ops},
                                                {"framefail", 240, 37, 0, 0600, &framefail_ops},
                                                {"screenlog", 240, 38, 0, 0600, &screenlog_ops},
                                                {"wsim", 240, 39, 0, 0600, &wsim_ops},
@@ -2276,6 +2318,48 @@ int devfs_numbers(const char *path, uint32_t *major, uint32_t *minor)
     *major = dev->major;
     *minor = dev->minor;
     return 1;
+}
+
+void devfs_each_char(void (*fn)(const char *name, uint32_t major, uint32_t minor, void *arg),
+                     void *arg)
+{
+    const struct reg_slot *slot;
+    int i;
+
+    for (i = 0; i < DEVFS_NDEV; i++) {
+        if (devfs_type_bits(&dev_table[i]) == 0020000u && devfs_entry_present(&dev_table[i])) {
+            fn(dev_table[i].name, dev_table[i].major, dev_table[i].minor, arg);
+        }
+    }
+    for (slot = reg_head; slot; slot = slot->next) {
+        const struct devfs_node *node = slot->node;
+
+        if (node && !node->alias) {
+            fn(slot->name, slot->entry.major, slot->entry.minor, arg);
+        }
+    }
+}
+
+void devfs_owner_forget(const char *name)
+{
+    const struct reg_slot *slot;
+    int i;
+
+    for (i = 0; i < DEVFS_NDEV; i++) {
+        if (name_eq(dev_table[i].name, name)) {
+            owned_drop(&dev_table[i]);
+        }
+    }
+    for (i = 0; i < disk_node_count; i++) {
+        if (name_eq(disk_nodes[i].name, name)) {
+            owned_drop(&disk_nodes[i].entry);
+        }
+    }
+    for (slot = reg_head; slot; slot = slot->next) {
+        if (name_eq(slot->name, name)) {
+            owned_drop(&slot->entry);
+        }
+    }
 }
 
 /** The most bytes one discard gives disk `d`'s device, as `block_discard`
@@ -2675,14 +2759,17 @@ static void devfs_note_open(const struct devfs_entry *dev, fd_entry_t *e)
 
 /**
  * Give the descriptor e of the device dev the state of its own open: the
- * sound device's, an event device's, the radio simulator's, the radio
- * switches' or a registered node's (`devfs_node.open`). Returns 0, at once
- * for a device with no such state, or the open's negative errno.
+ * sound device's, the log's, an event device's, the radio simulator's, the
+ * radio switches' or a registered node's (`devfs_node.open`). Returns 0, at
+ * once for a device with no such state, or the open's negative errno.
  */
 static int32_t devfs_open_state(const struct devfs_entry *dev, fd_entry_t *e, int flags)
 {
     if (dev->ops == &dsp_ops) {
         return dspdev_open(e, flags);
+    }
+    if (dev->ops == &kmsg_ops) {
+        return kmsg_open(e, flags);
     }
     if (dev->ops == &wsim_ops) {
         return wsim_open(e);
@@ -2702,6 +2789,36 @@ static int32_t devfs_open_state(const struct devfs_entry *dev, fd_entry_t *e, in
     return 0;
 }
 
+/* The device policy (`devfs_set_policy`), or NULL for none. */
+static devfs_policy_fn devfs_policy;
+
+int devfs_set_policy(devfs_policy_fn fn)
+{
+    if (devfs_policy) {
+        return -EBUSY;
+    }
+    devfs_policy = fn;
+    return 0;
+}
+
+int devfs_check(int block, uint32_t major, uint32_t minor, unsigned access)
+{
+    return devfs_policy ? devfs_policy(block, major, minor, access) : 0;
+}
+
+/** Ask the device policy about an open of `dev` with the open flags
+ * `flags`: read for O_RDONLY, write for O_WRONLY, and both for O_RDWR and
+ * the access mode 3, as Linux's ACC_MODE asks (include/linux/fs.h). */
+static int devfs_open_check(const struct devfs_entry *dev, int flags)
+{
+    static const unsigned acc_mode[4] = {DEVFS_ACC_READ, DEVFS_ACC_WRITE,
+                                         DEVFS_ACC_READ | DEVFS_ACC_WRITE,
+                                         DEVFS_ACC_READ | DEVFS_ACC_WRITE};
+
+    return devfs_check(devfs_type_bits(dev) == 0060000u, dev->major, dev->minor,
+                       acc_mode[flags & 3]);
+}
+
 /**
  * /dev/tty follows POSIX: the console when the caller is in the console's
  * session, else the pty slave that has the caller's session, a slave
@@ -2712,7 +2829,7 @@ static int32_t devfs_open_state(const struct devfs_entry *dev, fd_entry_t *e, in
  * shell over a pty opens /dev/tty to set its foreground process group, and
  * given the console instead it would never see itself in the foreground and
  * would stop on SIGTTIN. O_CREAT|O_EXCL is refused before a descriptor or a
- * pty pair is made.
+ * pty pair is made, and so is what the device policy refuses.
  *
  * The entry is found by name before the descriptor is reserved, which may
  * sleep, and an open that consumes a walk's classification checks the
@@ -2724,7 +2841,7 @@ int devfs_open(const char *name, int flags)
 {
     const struct devfs_entry *dev;
     fd_entry_t *e;
-    int fd;
+    int fd, refused;
 
     dev = devfs_find(name);
     if (!dev) {
@@ -2736,8 +2853,12 @@ int devfs_open(const char *name, int flags)
     if (flags & DEVFS_O_DIRECTORY) {
         return -ENOTDIR;
     }
+    refused = devfs_open_check(dev, flags);
+    if (refused != 0) {
+        return refused;
+    }
     if (name_eq(name, "ptmx")) {
-        return pty_open_master(flags);
+        return pty_open_master(0, flags);
     }
 
     if (dev->ops == NULL && name_eq(name, "tty")) {
@@ -3169,6 +3290,7 @@ int32_t devfs_node_register(struct devfs_node *node)
     reg_slot_free--;
     owned_drop(&slot->entry);
     vfs_seq_end();
+    sysfs_dev_kick();
     return 0;
 }
 
@@ -3185,6 +3307,7 @@ void devfs_node_unregister(struct devfs_node *node)
         }
     }
     vfs_seq_end();
+    sysfs_dev_kick();
 }
 
 uint32_t devfs_fd_mode(struct fd_entry *e)
@@ -3234,34 +3357,117 @@ void devfs_fd_owner(struct fd_entry *e, uint32_t *uid, uint32_t *gid)
     }
 }
 
+int devfs_node_acl(const char *name, int want, int real)
+{
+    const struct devfs_entry *dev = devfs_find(name);
+    const struct devfs_owned *o;
+    uint32_t flags;
+    int rc;
+
+    if (!dev)
+        return -ENOENT;
+    flags = spin_lock_irqsave(&owned_lock);
+    o = owned_of(dev);
+    rc = o && o->acl.count ? posix_acl_permission(o->uid, o->gid, &o->acl, (uint32_t)want, real)
+                           : -EAGAIN;
+    spin_unlock_irqrestore(&owned_lock, flags);
+    return rc;
+}
+
+/** Read the access ACL of `dev` or list its name, under `owned_lock`. */
+static int devfs_acl_read(const struct devfs_entry *dev, int index, struct vfs_xattr *arg)
+{
+    const struct devfs_owned *o = owned_of(dev);
+    uint32_t len = sizeof(POSIX_ACL_ACCESS_NAME);
+
+    if (arg->op == VFS_XATTR_GET)
+        return index == POSIX_ACL_ACCESS && o && o->acl.count
+                   ? posix_acl_to_xattr(&o->acl, arg->value, arg->size)
+                   : -ENODATA;
+    if (!o || !o->acl.count)
+        return 0;
+    if (arg->size && arg->size < len)
+        return -ERANGE;
+    if (arg->size)
+        k_memcpy(arg->value, POSIX_ACL_ACCESS_NAME, len);
+    return (int)len;
+}
+
+/**
+ * Replace or remove the ACL of `dev`, with mode and ACL published together.
+ * The big lock keeps the device and its owner while the ACL is decoded.
+ * Allocation and freeing of an ACL run outside `owned_lock`.
+ */
+static int devfs_acl_write(const struct devfs_entry *dev, int index, const struct vfs_xattr *arg)
+{
+    struct posix_acl next, old = {0, NULL};
+    struct devfs_owned *o;
+    uint32_t mode = devfs_type_bits(dev) | dev_mode(dev);
+    uint32_t uid, gid, flags;
+    int rc;
+    int set = arg->op == VFS_XATTR_SET && arg->size != 0;
+
+    dev_owner(dev, &uid, &gid);
+    rc = posix_acl_take(arg, index, 1, mode, uid, &next);
+    if (!rc && next.count)
+        rc = posix_acl_update_mode(&next, uid, gid, &mode);
+    if (rc) {
+        posix_acl_free(&next);
+        return rc == 1 ? 0 : rc;
+    }
+    flags = spin_lock_irqsave(&owned_lock);
+    o = set ? owned_take(dev) : owned_of(dev);
+    if (o) {
+        old = o->acl;
+        o->acl = next;
+        o->mode = (uint16_t)(mode & 0777u);
+    } else if (set) {
+        rc = -ENOSPC;
+    }
+    spin_unlock_irqrestore(&owned_lock, flags);
+    if (!o)
+        posix_acl_free(&next);
+    posix_acl_free(&old);
+    return rc;
+}
+
+int devfs_node_xattr(const char *name, struct vfs_xattr *arg)
+{
+    const struct devfs_entry *dev = devfs_find(name);
+    int index = posix_acl_index(arg->name);
+    uint32_t flags;
+    int rc;
+
+    if (!dev)
+        return -ENOENT;
+    if (!index && arg->op != VFS_XATTR_LIST)
+        return -EOPNOTSUPP;
+    if (arg->op >= VFS_XATTR_SET)
+        return devfs_acl_write(dev, index, arg);
+    flags = spin_lock_irqsave(&owned_lock);
+    rc = devfs_acl_read(dev, index, arg);
+    spin_unlock_irqrestore(&owned_lock, flags);
+    return rc;
+}
+
 int32_t devfs_setattr(const char *name, uint32_t mode, uint32_t uid, uint32_t gid)
 {
     const struct devfs_entry *dev = name[0] != '\0' ? devfs_find(name) : NULL;
-    struct devfs_owned *o = NULL;
+    struct devfs_owned *o;
     uint32_t flags;
-    int i;
+    int rc = 0;
 
     if (!dev) {
         return -ENOENT;
     }
     flags = spin_lock_irqsave(&owned_lock);
-    for (i = 0; i < DEVFS_OWNED_MAX && !o; i++) {
-        if (owned[i].dev == dev) {
-            o = &owned[i];
-        }
-    }
-    for (i = 0; i < DEVFS_OWNED_MAX && !o; i++) {
-        if (!owned[i].dev) {
-            o = &owned[i];
-            o->dev = dev;
-            o->uid = 0;
-            o->gid = 0;
-            o->mode = dev->mode;
-        }
-    }
+    o = owned_take(dev);
     if (o) {
         if (mode != (uint32_t)-1) {
-            o->mode = (uint16_t)(mode & 0777u);
+            if (o->acl.count)
+                rc = posix_acl_chmod_masq(&o->acl, mode);
+            if (!rc)
+                o->mode = (uint16_t)(mode & 0777u);
         }
         if (uid != (uint32_t)-1) {
             o->uid = uid;
@@ -3271,7 +3477,7 @@ int32_t devfs_setattr(const char *name, uint32_t mode, uint32_t uid, uint32_t gi
         }
     }
     spin_unlock_irqrestore(&owned_lock, flags);
-    return o ? 0 : -ENOSPC;
+    return o ? rc : -ENOSPC;
 }
 
 void devfs_disk_withdraw(void)

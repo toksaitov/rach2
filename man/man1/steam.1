@@ -1,0 +1,133 @@
+.Dd December 16, 2026
+.Dt STEAM 1
+.Os
+.Sh NAME
+.Nm steam ,
+.Nm steamdeps
+.Nd Valve's launcher of the Steam client, and its check of Debian packages
+.Sh SYNOPSIS
+.Nm
+.Op Fl shutdown
+.Op Ar steam://address
+.Nm
+.Fl -reset
+.Nm steamdeps
+.Op Ar file
+.Sh DESCRIPTION
+.Nm
+is Valve's launcher of version 1.0.0.87, from Valve's Debian package
+.Ql steam-launcher ,
+unpacked unmodified.
+It installs the Steam client for the user who runs it, starts the client,
+which updates itself from Valve's servers and opens its sign-in window,
+and passes a
+.Ql steam:
+address to a client already running.
+.Pp
+The x86-64 GNU root has
+.Nm
+when it is built with the apps layer:
+.Ql make ARCH=x86_64 GNU_APPS=steam os-real-gnu-ext2 ,
+or
+.Ql GNU_APPS=all ,
+which the release to the installed machine uses.
+The menu entry
+.Dq Steam
+runs
+.Xr rach2-steam 1 ,
+which keeps the client and its games on the data partition mounted at
+.Pa /data
+and then runs
+.Nm .
+Run from a terminal,
+.Nm
+makes none of those checks, and its first start installs the client in
+the home directory, on the root's partition.
+.Pp
+On its first start
+.Nm
+unpacks the bootstrap that the package carries into
+.Pa ~/.local/share/Steam ,
+or
+.Pa $XDG_DATA_HOME/Steam ,
+links
+.Pa ~/.steam/steam
+and
+.Pa ~/.steam/root
+to it and runs
+.Pa steam.sh
+there.
+That script runs Valve's 32-bit bootstrapper, which needs only the
+root's i386 C library.
+The bootstrapper downloads the current client and the Steam Linux
+Runtime, Valve's own libraries for the client and for games, into the
+same directory, some 3.2 GiB, which takes 4.7 GiB while the download is
+unpacked.
+It then starts the client, a 64-bit program, in the runtime's
+container, which Valve's pressure-vessel makes in a user namespace with
+the root's graphics drivers and the runtime's other libraries.
+Later starts run
+.Pa steam.sh
+in the user's Steam directory directly, so the client updates itself
+without a new build of the root.
+.Pp
+Before each start
+.Nm
+runs
+.Nm steamdeps ,
+which compares the packages the client wants with those apt has
+installed.
+The root has no apt, so
+.Nm steamdeps
+says that it cannot import apt and exits with status 3, and
+.Nm
+goes on; the root's build installs the packages that
+.Nm steamdeps
+would ask for.
+.Pp
+Its use is governed by the Steam Subscriber Agreement, which
+.Pa /usr/share/doc/steam/steam_subscriber_agreement.txt.gz
+holds.
+.Sh OPTIONS
+.Bl -tag -width Ds
+.It Fl shutdown
+ask the running client to quit, and exit.
+.It Fl -reset
+remove everything in the user's Steam directory but the games, the
+users' data, the client's downloaded packages and the bootstrap, and
+unpack the bootstrap again, so that the next start installs the client
+anew; the client must not be running.
+.El
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /usr/lib/steam
+the launcher's scripts and the bootstrap,
+.Pa bootstraplinux_ubuntu12_32.tar.xz
+.It Pa /usr/share/applications/steam.desktop
+Valve's menu entry, which the entry of the same name in
+.Pa /usr/share/rach2-desktop/applications
+replaces, so that the menu runs
+.Xr rach2-steam 1
+.It Pa /usr/lib/udev/rules.d/60-steam-input.rules
+Valve's rules for game controllers, which the session's
+systemd-udevd reads
+.It Pa ~/.local/share/Steam
+the user's Steam directory: the client, the Steam Linux Runtime,
+settings and the default library of games
+.It Pa ~/.steam
+links to it, and the process number of the running client in
+.Pa steam.pid
+.El
+.Sh EXIT STATUS
+.Nm
+exits with the client's status.
+.Nm steamdeps
+exits 3 on Rach2, which has no apt.
+.Sh SEE ALSO
+.Xr rach2-steam 1 ,
+.Xr zenity 1 ,
+.Xr desktop 7 ,
+.Xr udevadm 8
+.Pp
+.Lk https://help.steampowered.com "Steam Support"
+.Lk https://store.steampowered.com/subscriber_agreement/ "Steam Subscriber Agreement"

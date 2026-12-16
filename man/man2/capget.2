@@ -1,4 +1,4 @@
-.Dd November 3, 2026
+.Dd December 16, 2026
 .Dt CAPGET 2
 .Os
 .Sh NAME
@@ -17,39 +17,98 @@ musl has no wrappers for the two calls.
 .Sh DESCRIPTION
 Capabilities are the privileges Linux divides the power of user ID 0
 into, numbered 0 to 40.
-A thread whose effective user ID is 0 has every capability it has not
-given up, and any other thread none.
-The kernel keeps one set for each thread as its effective and permitted
-sets, and keeps its inheritable and ambient sets as Linux does.
-The eight capabilities of file access, which
+A thread has Linux's five sets of them: the permitted set, which bounds
+the effective one; the effective set, which the kernel checks; the
+inheritable set, which an exec of root adds to the permitted set; the
+bounding set, which limits what an exec gives; and the ambient set, which
+an exec keeps for an image that is not root.
+A thread of effective user ID 0 starts with every capability permitted
+and effective, and any other thread with none.
+The calls that set user IDs move the permitted and effective sets with
+the IDs
+.Pq see Xr setuid 2 ,
 .Xr setfsuid 2
-lists, are in the effective set by the file-system user ID instead: a
-thread has those it has not given up while that ID is 0, and none of
-them once
-.Xr setfsuid 2
-has taken it from 0, as on Linux.
-The permitted set reported is the capabilities the effective user ID
-gives together with the effective set.
-The ambient set, which
-.Dv PR_CAP_AMBIENT
-of
+moves the eight capabilities of file access with the file-system user
+ID, and the keep-caps flag and the secure bits of
 .Xr prctl 2
-changes, holds only capabilities that are both permitted and
-inheritable.
-What only a privileged thread may do, the kernel allows a thread that has
-.Dv CAP_SYS_ADMIN
-(21), where Linux asks for the one capability each operation needs; a
-thread without it is refused, whatever its user IDs.
-.Dv CAP_SETPCAP
-(8) also allows a drop from the bounding set
-.Pq see Xr prctl 2 ,
+change both.
+.Pp
+Each privileged operation asks for the capability Linux names for it, in
+the effective set, so that a thread may do what the capabilities it
+holds allow and nothing more:
+.Bl -tag -width Ds
+.It Dv CAP_CHOWN No (0)
+a change of a file's owner, or of its group to one the caller is not in.
+.It Dv CAP_DAC_OVERRIDE No (1) and Dv CAP_DAC_READ_SEARCH No (2)
+access past a file's permission bits, and
+.Xr open_by_handle_at 2 .
+.It Dv CAP_FOWNER No (3) and Dv CAP_FSETID No (4)
+what a file's owner may do to it, and set-ID bits kept across a write or
+a change of owner.
+.It Dv CAP_KILL No (5)
+a signal to another user's process.
+.It Dv CAP_SETGID No (6) and Dv CAP_SETUID No (7)
+any ID to the calls that set IDs and
+.Xr setgroups 2 ,
+a user namespace's maps, and credentials passed on a socket.
+.It Dv CAP_SETPCAP No (8)
+a drop from the bounding set, the secure bits, and an inheritable
+capability the thread does not hold.
+.It Dv CAP_LINUX_IMMUTABLE No (9)
+the immutable and append-only flags.
+.It Dv CAP_NET_BIND_SERVICE No (10)
+a port below 1024.
+.It Dv CAP_NET_ADMIN No (12)
+an interface's configuration and the routes, in the owner of the network
+namespace.
+.It Dv CAP_NET_RAW No (13)
+raw and packet sockets, and
+.Dv SO_BINDTODEVICE .
+.It Dv CAP_IPC_LOCK No (14) and Dv CAP_IPC_OWNER No (15)
+locked memory past
+.Dv RLIMIT_MEMLOCK ,
+and System V objects past their modes.
+.It Dv CAP_SYS_RAWIO No (17)
+.Pa /dev/mem ,
+the model-specific registers and VFIO.
+.It Dv CAP_SYS_CHROOT No (18)
+.Xr chroot 2 .
+.It Dv CAP_SYS_PTRACE No (19)
+a look into another user's process, below.
+.It Dv CAP_SYS_ADMIN No (21)
+mounts, namespaces, the host name, the loop, discard and DRM controls,
+PCI configuration and what no narrower capability covers.
+.It Dv CAP_SYS_BOOT No (22)
+.Xr reboot 2 ,
 and
-.Dv CAP_SYS_BOOT
-(22), held in the first user namespace,
 .Dv KVM_CAP_VM_DISABLE_NX_HUGE_PAGES
 of
-.Xr kvm 4 ;
-the other capabilities guard nothing of their own.
+.Xr kvm 4 .
+.It Dv CAP_SYS_NICE No (23)
+a higher priority, a real-time policy, and another process's scheduling
+and memory policy.
+.It Dv CAP_SYS_RESOURCE No (24)
+a resource limit raised, and pipes, message queues and a file system's
+reserved blocks past their limits.
+.It Dv CAP_SYS_TIME No (25)
+the clocks and the RTC.
+.It Dv CAP_SYS_TTY_CONFIG No (26)
+.Xr vhangup 2
+and the console's keyboard controls.
+.It Dv CAP_MKNOD No (27)
+a device node.
+.It Dv CAP_SYSLOG No (34)
+the kernel's log.
+.It Dv CAP_CHECKPOINT_RESTORE No (40)
+the next process ID of a PID namespace.
+.El
+.Pp
+Most are asked for in the first user namespace, as Linux's
+.Fn capable ;
+those of a user namespace's own objects, its maps, its network
+namespace's interfaces and the namespaces it owns, in that namespace, as
+.Fn ns_capable .
+The other capabilities guard nothing Rach2 has.
 .Pp
 The header gives the version of the structures and a thread:
 .Bd -literal -offset indent
@@ -73,28 +132,28 @@ and
 0x20071026 and 0x20080522, have two, the second for capabilities 32 to 40.
 .Pp
 .Fn capget
-stores the sets of the thread whose ID the header gives, or of the
-caller for 0: every capability in the effective and permitted sets of a
-thread that has them, none in those of one that does not, and the
-inheritable set the thread keeps.
+stores the effective, permitted and inheritable sets of the thread whose
+ID the header gives, or of the caller for 0.
 With a null
 .Fa datap
 it checks the version alone.
 .Pp
 .Fn capset
-changes the caller's sets: the thread keeps the capabilities of the
-permitted set given and loses the rest.
-The permitted set may hold only capabilities the thread has, and the
-effective set only those of the permitted set; the thread then holds the
-permitted set as both.
+changes the caller's sets to those given, as Linux's
+.Fn cap_capset
+takes them.
+The permitted set may hold only capabilities the thread has permitted,
+and the effective set only those of the new permitted set.
 The inheritable set may add to the one the thread has only capabilities
 of the bounding set, and, for a thread without
 .Dv CAP_SETPCAP ,
-only those it holds.
+only those it has permitted.
 The ambient set keeps only the capabilities in both new sets.
 Bits past capability 40 are ignored.
 A version-1 header, whose sets have no second word, gives up capabilities
 32 to 40.
+A capability taken out of the effective set and kept permitted may be put
+back; one taken out of the permitted set is gone until an exec gives it.
 Chromium's zygote gives up every capability of each process it forks, and
 keeps
 .Dv CAP_SYS_ADMIN
@@ -107,54 +166,82 @@ Each process starts with every capability in it;
 of
 .Xr prctl 2
 takes one out for good, and a fork passes it on.
-A new user namespace, or one joined, starts the bounding set and the
-capabilities whole again, and the inheritable and ambient sets empty, as
-on Linux.
+A new user namespace, or one joined, gives the thread every capability
+there, permitted and effective, a whole bounding set, empty inheritable
+and ambient sets and no secure bit, as on Linux.
 .Pp
-A fork passes the capabilities and the four sets on.
-An exec gives a thread that gave up capabilities every capability of its
-bounding and inheritable sets again, when its user IDs make it root, as
-on Linux, unless no_new_privs is set, the thread has a tracer that is not
-privileged, or another process shares its directories; the thread then
-keeps what it had.
-A capability in neither set is not given by an exec, and a thread that
-holds it keeps it until it gives it up.
-An exec keeps the inheritable set.
-It keeps the ambient set for an image that runs without set-user-ID or
-set-group-ID bits, and otherwise empties it.
-An image whose user IDs make it root holds those capabilities already;
-one whose user IDs do not holds the capabilities of the ambient set,
-effective and permitted, and no other, as on Linux, until its next exec
-or until its user IDs leave root.
-Such a thread is one that gave up the others: an exec once its user IDs
-make it root gives them back, in the same cases as above.
-A
-.Xr setuid 2 ,
-.Xr setreuid 2
-or
-.Xr setresuid 2
-that leaves none of the three user IDs root empties it too, as on Linux.
+A fork passes the five sets on.
+An exec gives the new image the sets of Linux's
+.Fn cap_bprm_creds_from_file :
+an image whose real or effective user ID is 0 has the bounding set and
+the inheritable set as its permitted set, and that set as its effective
+one too when its effective user ID is 0, unless
+.Dv SECBIT_NOROOT
+is set.
+Another image has what its file's capabilities give, the attribute
+.Li security.capability
+that setcap writes: of the file's permitted set what the bounding set
+has, and of its inheritable set what the thread's has; they are its
+effective set too when the file's effective flag is set, and the exec fails
+with
+.Er EPERM
+when that flag is set and the bounding set withholds one.
+A mount with
+.Dv MS_NOSUID
+gives none, a write to the file or a change of its owner removes them, and
+only a thread with
+.Dv CAP_SETFCAP
+in the first user namespace sets them.
+Any image adds the ambient set to its permitted set, and an
+image whose effective user ID is not 0 has the ambient set as its
+effective one.
+The ambient set stays for an image that runs without set-user-ID or
+set-group-ID bits or file capabilities, and empties for any other; so a service manager starts
+a service as an ordinary user with
+.Dv CAP_NET_BIND_SERVICE
+ambient, and the service binds its port.
+The inheritable set stays, and an exec clears the keep-caps flag.
+Under no_new_privs, a tracer that is not privileged, or directories
+another process shares, the image holds no capability its caller lacked.
 The tracer is judged at the exec, by every live thread of the tracing
 process; Linux judges the credentials the attaching thread had when it
 attached.
-An exec that gives capabilities back leaves the new image not dumpable and
-clears the parent-death signal, as an exec that changes the effective
-user ID does.
-A root thread without
-.Dv CAP_SYS_ADMIN
-may not attach to a thread of another process that has it, nor open its
-memory through
-.Pa /proc ,
-and a thread that has it may not make its tracer, with
+An exec that gives capabilities its caller lacked leaves the new image
+not dumpable, clears the parent-death signal, and takes
+.Dv ADDR_NO_RANDOMIZE
+and the other flags of Linux's
+.Dv PER_CLEAR_ON_SETID
+out of the persona, as an exec that changes the effective user ID does.
+.Pp
+A look into another process, by
+.Xr ptrace 2 ,
+its memory, descriptors or
+.Pa /proc
+files,
+.Xr process_vm_readv 2 ,
+.Xr kcmp 2
+or
+.Xr pidfd_getfd 2 ,
+needs
+.Dv CAP_SYS_PTRACE ,
+or the process's user and group IDs and a permitted set that covers the
+process's, as Linux's
+.Fn cap_ptrace_access_check
+asks; so a root thread that gave up capabilities reaches no process that
+keeps them.
+A thread may not make its tracer, with
 .Dv PTRACE_TRACEME ,
-a parent process with a live thread that lacks it
-.Pq see Xr ptrace 2 .
+a parent process whose permitted set lacks one of its capabilities,
+unless every live thread of the parent holds
+.Dv CAP_SYS_PTRACE .
 The target is judged by the thread named, as on Linux: a thread of the
 same process that has it shares the memory reached.
 The check is made at the attach and the open: a descriptor opened before
 keeps working, and a tracer that attached before keeps its tracee, whose
 memory it reads while the tracee is dumpable or the requesting thread
-privileged, where Linux judges the credentials of the attach.
+holds
+.Dv CAP_SYS_PTRACE ,
+where Linux judges the credentials of the attach.
 .Sh RETURN VALUES
 .Rv -std capget capset
 .Sh EXAMPLES
@@ -168,6 +255,14 @@ needs when an ordinary user runs it; and that after such an exec a
 .Xr setuid 2
 to root and an exec give the image the bounding set again, but under
 no_new_privs only the capabilities its caller held.
+.Pa tests/musl/isomusl.c
+checks that each capability allows its operation alone, that an ambient
+.Dv CAP_NET_BIND_SERVICE
+lets user 1000 bind port 81 after an exec, that a capability dropped from
+the bounding set is not given by an exec of root, and the keep-caps flag
+and the secure bits across
+.Xr setuid 2
+and exec.
 .Pa tests/musl/sandboxmusl.c
 keeps
 .Dv CAP_SYS_ADMIN
@@ -210,11 +305,9 @@ names no thread.
 .Xr setfsuid 2 ,
 .Xr proc 5
 .Sh STANDARDS
-Linux keeps the effective set apart from the permitted one and checks
-each capability on its own.
-The effective set differs from the permitted one here only in the
-capabilities of file access, which go by the file-system user ID.
-A thread whose user IDs are not root holds no capability here but those
-an exec gave it from the ambient set.
-.Dv PR_SET_KEEPCAPS
-and the securebits are not supported.
+The calls, the five sets and their rules are Linux's.
+Files have no capabilities: an exec reads no
+.Ql security.capability
+attribute, and gives an image only what its IDs and the ambient set give.
+Most capabilities count only in the first user namespace, where Linux
+asks for many in the user namespace that owns the object.

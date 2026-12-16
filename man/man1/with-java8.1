@@ -1,0 +1,33 @@
+.Dd December 16, 2026
+.Dt WITH-JAVA8 1
+.Os
+.Sh NAME
+.Nm with-java8 ,
+.Nm with-java25
+.Nd use Eclipse Temurin in a project
+.Sh SYNOPSIS
+.Nm with-java8
+.Op Ar command Op Ar argument ...
+.Nm with-java25
+.Op Ar command Op Ar argument ...
+.Sh DESCRIPTION
+These commands set
+.Ev JAVA_HOME
+and put the selected Java Development Kit's
+.Pa bin
+directory first in
+.Ev PATH
+for the given command.
+With no command they start
+.Ev SHELL ,
+or
+.Pa /bin/sh
+if that variable is empty or unset.
+.Pp
+The selection applies to the child process and its descendants.
+.Sh EXAMPLES
+.Bd -literal -offset indent
+with-java8 javac Main.java
+with-java8 java Main
+with-java25 jdb Main
+.Ed

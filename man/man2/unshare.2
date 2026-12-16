@@ -1,4 +1,4 @@
-.Dd November 14, 2026
+.Dd December 16, 2026
 .Dt UNSHARE 2
 .Os
 .Sh NAME
@@ -14,7 +14,7 @@
 .Sh DESCRIPTION
 A namespace is a view of one part of the system that the processes in it
 share.
-A process inherits its parent's namespaces of six kinds:
+A process inherits its parent's namespaces of seven kinds:
 .Bl -tag -width "CLONE_NEWUSER"
 .It Dv CLONE_NEWUSER
 A user namespace maps user and group IDs and scopes privilege.
@@ -24,11 +24,15 @@ and
 .Pa gid_map
 map them; see
 .Xr proc 5 .
-The process that makes it is privileged in it and in every namespace it
-owns, until an
+The process that makes it or joins it holds every capability in it and
+in every namespace it owns, with a whole bounding set and no inheritable
+or ambient capability, and keeps them across an
 .Xr execve 2
-or a change of its effective user ID, after which it is privileged there
-only as effective user ID 0 in the namespace.
+or a change of its IDs by the rules of
+.Xr capget 2
+and
+.Xr setuid 2 ,
+which go by its IDs in the namespace.
 A process of the parent namespace with the effective user ID of the
 namespace's maker is privileged in it too, and a process privileged in the
 first user namespace is privileged in every other.
@@ -53,13 +57,18 @@ copies of the mounts they were on;
 .Xr mount 2
 and
 .Xr umount2 2
-then change its own mounts and leave the parent's as they are.
+then change its own mounts and leave the parent's as they are, but for the
+shared ones: the copy of a shared mount is its peer, and what is mounted on
+either appears on both.
+A namespace made with a new user namespace has copies that only receive from
+the parent's, and none of them can be unmounted or moved there by itself.
 A descriptor keeps the mount it was opened through, after the namespace
 ends too.
 .It Dv CLONE_NEWNET
-A network namespace has one interface, its own
+A network namespace starts with one interface, its own
 .Ql lo
-of index 1, down and with no address, as on Linux.
+of index 1, down and with no address, as on Linux, Linux's rules and no
+routes.
 A process with privilege in the namespace's user namespace brings it up
 with
 .Dv SIOCSIFFLAGS
@@ -68,8 +77,20 @@ or
 which gives it 127.0.0.1/8 when it has no address, or adds that address
 with
 .Dv RTM_NEWADDR .
-Its TCP and UDP sockets then reach 127/8 within the namespace alone, and any
-other address, IPv6 included, fails with
+It makes TUN and TAP interfaces there with
+.Xr tap 4 ,
+and moves interfaces in and out with
+.Dv RTM_NEWLINK ,
+as
+.Xr netlink 7
+says; they have the addresses, neighbours, routes and rules given there,
+which no other namespace sees, and when the namespace ends the TUN and TAP
+interfaces made or moved into it are removed and the others go back to
+the first namespace.
+A datagram a TUN or TAP of the namespace receives is delivered to the
+namespace's sockets.
+Its TCP and UDP sockets send to 127/8 within the namespace alone, and to
+any other address, IPv6 included, fail with
 .Er ENETUNREACH ,
 as does a raw socket's send.
 An IPv6 socket there names no interface: a group join,
@@ -81,8 +102,9 @@ interface and a scope id fail with
 .Pa /proc/net
 and
 .Pa /sys/class/net
-show it nothing, and the routing socket shows it its
-.Ql lo .
+show it its interfaces but its
+.Ql lo ,
+and the routing socket shows it all of them.
 Unix sockets of the abstract namespace are its own.
 .It Dv CLONE_NEWUTS
 A UTS namespace has a copy of its parent's host and domain names; see
@@ -90,6 +112,14 @@ A UTS namespace has a copy of its parent's host and domain names; see
 .It Dv CLONE_NEWIPC
 An IPC namespace has its own System V objects and POSIX message queues,
 none at first, which end with it.
+.It Dv CLONE_NEWCGROUP
+A cgroup namespace has as its root the cgroup its maker is in: its
+processes read their paths in
+.Pa /proc/ Ns Ar pid Ns Pa /cgroup
+from it, and a cgroup2 file system they mount shows the tree below it.
+.Pa /proc/ Ns Ar pid Ns Pa /ns/cgroup
+names it; the first is
+.Ql cgroup:[4026531835] .
 .El
 .Pp
 .Fn unshare
@@ -181,7 +211,9 @@ namespace, and the maps of a user namespace have at most 340 extents.
 Mount namespaces are bounded by memory and by each user's
 .Pa /proc/sys/user/max_mnt_namespaces ,
 counted in the user namespace that owns the new one and in each above it,
-as Linux counts them.
+as Linux counts them, and user namespaces by
+.Pa /proc/sys/user/max_user_namespaces ,
+counted in the user namespace the new one is made in and in each above it.
 .Pp
 The i386 system call numbers are 310 for
 .Fn unshare
@@ -230,7 +262,10 @@ A namespace or a copy could not be allocated.
 .It Bq Er ENOSPC
 A new mount namespace would pass a user's
 .Pa /proc/sys/user/max_mnt_namespaces
-in the user namespace that would own it or in one above.
+in the user namespace that would own it or in one above, or a new user
+namespace a user's
+.Pa /proc/sys/user/max_user_namespaces
+in the user namespace it would be made in or in one above.
 .It Bq Er EPERM
 The caller is not privileged where it must be.
 .It Bq Er ESRCH
@@ -247,10 +282,8 @@ A user or PID namespace would be nested past the limit.
 .Xr proc 5
 .Sh STANDARDS
 These are Linux calls.
-Linux also has cgroup and time namespaces, which this kernel has not, and
-its network namespaces have IPv6 on their loopback interface and take
-interfaces moved into them, where one here has IPv4 on its
+Linux also has time namespaces, which this kernel has not, and its
+network namespaces have IPv6 on their loopback interface and send by their
+routes, where one here has IPv4 on its
 .Ql lo
-alone.
-Linux's user namespaces grant capabilities one by one; here a process has
-all of them in a namespace or none.
+alone and sends to 127/8 alone.

@@ -34,6 +34,37 @@ int in_compat_syscall(void);
  */
 void syscall_unlock(int abi, syscall_fn_t handler);
 
+/*
+ * A system call a part of the kernel adds to the tables from its own files
+ * (`syscall_register`), in place of a line in each architecture's fill. Its
+ * numbers are Linux's, which since 5.1 are one number for every ABI
+ * (io_uring_setup is 425 on each), and differ for older calls.
+ */
+struct syscall_def {
+    const char *name; /* for the log */
+    int nr_i386;      /* i386's number, which x86-64's i386 table shares; -1 for none */
+    int nr_x86_64;    /* x86-64's; -1 for none */
+    /* The handler of the kernel's own table. */
+    syscall_fn_t native;
+    /* The handler of x86-64's i386 table, for a call whose structures have
+     * another layout there; NULL to take `native`, which then reads its
+     * arguments as every shared handler does and asks `in_compat_syscall`
+     * where the two ABIs differ. */
+    syscall_fn_t compat;
+    /* Nonzero for a call that runs without the big lock (`syscall_unlock`). */
+    int unlocked;
+};
+
+/**
+ * Put the call `def` describes in each table of this kernel that has a
+ * number for it. Called at boot, after `init_syscall` and before process 1
+ * runs, from a part's start (component.h). Returns 0, nothing changed on an
+ * error: -EINVAL for a number past its table or a call with no number in
+ * any table this kernel has, or -EEXIST for a number the table already
+ * gives a handler.
+ */
+int syscall_register(const struct syscall_def *def);
+
 /**
  * Whether the system call in `params` takes the big lock at its entry:
  * nonzero unless its handler is marked (`syscall_unlock`) and the thread
@@ -156,6 +187,17 @@ void *fd_kept_node(const struct fd_kept *kept, const struct vfs_mount *mnt, void
  * May sleep; the caller holds no namespace lock. */
 void fd_unkeep(struct fd_kept *kept);
 
+/** Transfer through an io_uring request's held file. `pos` is -1 for the
+ * description's position; `count` names bytes or iovec elements as `vector`
+ * says. Returns a byte count or -errno. May sleep. The caller holds the big
+ * lock and keeps the entry through the call. */
+int32_t fd_ring_rw(struct fd_entry *e, uintptr_t addr, uint32_t count, int64_t pos, int write,
+                   int vector);
+
+/** Sync the file of a held io_uring request, by fdatasync when `data` is set.
+ * Returns 0 or -errno. May sleep under the big lock. */
+int32_t fd_ring_sync(struct fd_entry *e, int data);
+
 /** The host and domain names of the caller's UTS namespace, which uname
  * gives as its node name and domain name, for /proc/sys/kernel/hostname and
  * domainname. */
@@ -185,5 +227,12 @@ void uts_set_domainname(const char *name, uint32_t len);
  * arch/x86_64/tls.c for the compat table, with get_thread_area). */
 long sys_set_thread_area(isr_params_t *params);
 long sys_get_thread_area(isr_params_t *params);
+
+/** Whether the caller may read the kernel log, through syslog(2) or
+ * /dev/kmsg: it holds CAP_SYSLOG or is privileged. */
+int syslog_allowed(void);
+/** The place in the log, as `klog_written` counts, of syslog(2)'s last
+ * clear; 0 before one. */
+uint32_t syslog_cleared(void);
 
 #endif

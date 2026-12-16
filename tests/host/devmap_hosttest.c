@@ -580,6 +580,11 @@ void terminate_current_process(int32_t signo)
     (void)signo;
 }
 
+/** Nothing: memory is never short, so no fault finds itself without a
+ * frame. */
+void mem_oom_fault(void)
+{}
+
 /** `vm_resolve_in` as the fault handler calls it, with `mm`'s regions' lock
  * held to read once, which a file's or a device's fill lets go. */
 static int resolve_held(struct mm *mm, uintptr_t addr, int write, uintptr_t as_limit)
@@ -601,6 +606,20 @@ int mem_may_take(int user_page)
 {
     (void)user_page;
     return 1;
+}
+
+/** 0: no memory controller charges a frame. */
+int mem_charge(uint32_t pages)
+{
+    (void)pages;
+    return 0;
+}
+
+/** Nothing: no frame has a charge to give back. */
+void mem_uncharge(int id, uint32_t pages)
+{
+    (void)id;
+    (void)pages;
 }
 
 /* ---- the objects ---- */

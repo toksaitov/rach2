@@ -7,7 +7,9 @@
  * the partition that holds it mounted at /data, and starts /sbin/init, which
  * on that image is this program. A generation's own /init, NixOS's stage 2,
  * makes the early mounts only when /proc/1 is absent, and on Rach2 the kernel
- * has mounted /proc by then, so they are made here. Any input that is missing
+ * has mounted /proc by then, so they are made here. A generation that asks for
+ * it gets a root in memory, built again at every boot, in place of the image's,
+ * with the paths it names kept on the image. Any input that is missing
  * or damaged ends in one line on the console and a restart, after which the
  * boot entry's failure mark brings up the fallback. No shell is ever started.
  * Readme.md has the record's format and the order of the steps.
@@ -20,12 +22,25 @@
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 extern char **environ;
 
-/* The record, on the root image, that names the generation to start. */
-#define RECORD "/etc/rach2/generation"
+/* The record, on the root image, that names the generation to start, and the
+ * word of the boot line that takes another one: `candidate` or `fallback`,
+ * each in a file of the record's name with a dot and that word after it. */
+#define RECORD      "/etc/rach2/generation"
+#define RECORD_WORD "rach2.generation="
+#define RECORD_MAX  (sizeof(RECORD ".candidate"))
+
+/* The file of a generation that asks for a root in memory (Readme.md), the
+ * most bytes it may have, the directory of the image the new root is mounted
+ * on, and where the image is in the new root. */
+#define ROOT_FILE     "rach2-root"
+#define ROOT_FILE_MAX 8192
+#define NEW_ROOT      "/new-root"
+#define IMAGE         "/image"
 
 /* The store and the homes on the data partition, and where they are bound. */
 #define DATA_STORE "/data/nix/store"
@@ -38,6 +53,9 @@ extern char **environ;
 #define HASH_LEN       32
 #define NAME_MAX_LEN   211
 #define STORE_PATH_MAX (sizeof(STORE_PREFIX) - 1 + HASH_LEN + 1 + NAME_MAX_LEN)
+
+/* Room for a path a generation keeps on the image, and its NUL. */
+#define PATH_LEN 256
 
 /* Seconds the reason stays on the screen before the restart. */
 #define RESTART_DELAY 10
@@ -105,44 +123,98 @@ static int store_path(const char *s, size_t n)
 }
 
 /**
- * Read the record into `out`, which has room for STORE_PATH_MAX + 1 bytes,
- * as the generation's store path with its newline removed. Restarts when
- * the record cannot be read or is not exactly one store path and a newline.
+ * Put in `record` the path of the record this boot takes: the image's own, or
+ * the one the last `rach2.generation=` word of the boot line names. Restarts
+ * when that word names no record there can be, or the line does not read,
+ * since the image's own would then start in place of the one asked for.
  */
-static void read_record(char *out)
+static void choose_record(char record[RECORD_MAX])
 {
-    char buf[STORE_PATH_MAX + 2];
+    char line[1024];
+    char *word, *next;
+    size_t n;
+    FILE *f = fopen("/proc/cmdline", "r");
+
+    if (f == NULL) {
+        restart_errno("no record", "/proc/cmdline", errno);
+    }
+    n = fread(line, 1, sizeof(line) - 1, f);
+    fclose(f);
+    line[n] = '\0';
+    strcpy(record, RECORD);
+    for (word = strtok_r(line, " \t\n", &next); word; word = strtok_r(NULL, " \t\n", &next)) {
+        if (strncmp(word, RECORD_WORD, sizeof(RECORD_WORD) - 1) != 0) {
+            continue;
+        }
+        word += sizeof(RECORD_WORD) - 1;
+        if (strcmp(word, "candidate") != 0 && strcmp(word, "fallback") != 0) {
+            restart("bad record", RECORD_WORD " names neither candidate nor fallback");
+        }
+        snprintf(record, RECORD_MAX, "%s.%s", RECORD, word);
+    }
+}
+
+/**
+ * Read all of `path` into `buf`, of `size` bytes, and return how many bytes
+ * it has, or `size` for a file that has as many or more. Restarts for
+ * `reason` when it cannot be read.
+ */
+static size_t read_whole(const char *reason, const char *path, char *buf, size_t size)
+{
     size_t used = 0;
     ssize_t n;
-    int fd = open(RECORD, O_RDONLY | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
 
     if (fd < 0) {
-        restart_errno("no record", RECORD, errno);
+        restart_errno(reason, path, errno);
     }
-    while (used < sizeof(buf) && (n = read(fd, buf + used, sizeof(buf) - used)) != 0) {
+    while (used < size && (n = read(fd, buf + used, size - used)) != 0) {
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
             }
-            restart_errno("no record", RECORD, errno);
+            restart_errno(reason, path, errno);
         }
         used += (size_t)n;
     }
     close(fd);
+    return used;
+}
+
+/** Restart for `reason`, with `path` and `fault` as the detail. */
+static void restart_fault(const char *reason, const char *path, const char *fault)
+{
+    char detail[STORE_PATH_MAX + 128];
+
+    snprintf(detail, sizeof(detail), "%s: %s", path, fault);
+    restart(reason, detail);
+}
+
+/**
+ * Read the record `record` into `out`, which has room for STORE_PATH_MAX + 1
+ * bytes, as the generation's store path with its newline removed. Restarts
+ * when the record cannot be read or is not exactly one store path and a
+ * newline.
+ */
+static void read_record(const char *record, char *out)
+{
+    char buf[STORE_PATH_MAX + 2];
+    size_t used = read_whole("no record", record, buf, sizeof(buf));
+
     if (used == 0) {
-        restart("bad record", RECORD ": empty");
+        restart_fault("bad record", record, "empty");
     }
     if (used == sizeof(buf)) {
-        restart("bad record", RECORD ": longer than a store path");
+        restart_fault("bad record", record, "longer than a store path");
     }
     if (buf[used - 1] != '\n') {
-        restart("bad record", RECORD ": no newline at its end");
+        restart_fault("bad record", record, "no newline at its end");
     }
     if (memchr(buf, '\n', used - 1) != NULL) {
-        restart("bad record", RECORD ": more than one line");
+        restart_fault("bad record", record, "more than one line");
     }
     if (!store_path(buf, used - 1)) {
-        restart("bad record", RECORD ": not a store path");
+        restart_fault("bad record", record, "not a store path");
     }
     memcpy(out, buf, used - 1);
     out[used - 1] = '\0';
@@ -171,16 +243,177 @@ static void mount_tmpfs(const char *target, unsigned long flags, const char *opt
     }
 }
 
-/** Bind directory `source` on `target`, made first when it is missing. */
-static void bind(const char *source, const char *target)
+/** Bind `source` on `target`, both there, with MS_REC in `more` for the
+ *  mounts below it too. Restarts on a failure. */
+static void bind_there(const char *source, const char *target, unsigned long more)
 {
-    char detail[64];
+    char detail[2 * PATH_LEN + 8];
 
-    mount_point(target, 0755);
-    if (mount(source, target, NULL, MS_BIND, NULL) != 0) {
+    if (mount(source, target, NULL, MS_BIND | more, NULL) != 0) {
         snprintf(detail, sizeof(detail), "%s on %s", source, target);
         restart_errno("cannot mount", detail, errno);
     }
+}
+
+/** Bind directory `source` on `target`, made first when it is missing. */
+static void bind(const char *source, const char *target)
+{
+    mount_point(target, 0755);
+    bind_there(source, target, 0);
+}
+
+/**
+ * Make what `path` names when it is missing, with the directories above it:
+ * an empty regular file when `file` is set and a directory otherwise.
+ */
+static void make_path(const char *path, int file)
+{
+    char part[PATH_LEN];
+    size_t i;
+    int fd;
+
+    for (i = 1; path[i] != '\0'; i++) {
+        if (path[i] == '/') {
+            memcpy(part, path, i);
+            part[i] = '\0';
+            mount_point(part, 0755);
+        }
+    }
+    if (!file) {
+        mount_point(path, 0755);
+        return;
+    }
+    fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        restart_errno("cannot mount", path, errno);
+    }
+    close(fd);
+}
+
+/**
+ * Keep `path` of the root in memory on the image: bind the image's own file
+ * or directory of that name on it, both made when they are missing.
+ */
+static void keep(const char *path, int file)
+{
+    char source[PATH_LEN + sizeof(IMAGE)];
+
+    snprintf(source, sizeof(source), "%s%s", IMAGE, path);
+    make_path(source, file);
+    make_path(path, file);
+    bind_there(source, path, 0);
+}
+
+/** Whether `path` is an absolute path with no empty, `.` or `..` part, no
+ *  longer than `keep` takes. */
+static int plain_path(const char *path)
+{
+    const char *p;
+
+    if (path[0] != '/' || path[1] == '\0' || strlen(path) >= PATH_LEN) {
+        return 0;
+    }
+    for (p = path; *p != '\0'; p++) {
+        if (*p == '/' && (p[1] == '\0' || p[1] == '/' ||
+                          (p[1] == '.' && (p[2] == '\0' || p[2] == '/' ||
+                                           (p[2] == '.' && (p[3] == '\0' || p[3] == '/')))))) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/**
+ * Judge line `line` of a root file: its first line, when `first` is set, is
+ * `size=N`, `N` a number and `K`, `M`, `G` or `%`, and each other one is
+ * `dir PATH` or `file PATH`.
+ */
+static int root_line(const char *line, int first)
+{
+    size_t n;
+
+    if (first) {
+        n = strncmp(line, "size=", 5) == 0 ? strspn(line + 5, "0123456789") : 0;
+        return n > 0 && n < 10 && line[5 + n] != '\0' && strchr("KMG%", line[5 + n]) != NULL &&
+               line[6 + n] == '\0';
+    }
+    return (strncmp(line, "dir ", 4) == 0 && plain_path(line + 4)) ||
+           (strncmp(line, "file ", 5) == 0 && plain_path(line + 5));
+}
+
+/**
+ * Make the tmpfs of `size`, `size=N`, the root: with the kernel's own mounts
+ * and the data partition bound into it, and the image, which was the root, at
+ * IMAGE. The kernel's mounts that stay below the image are let go of, as far
+ * as the kernel lets them go, since the new root has its own.
+ */
+static void new_root(const char *size)
+{
+    static const char *const kept[] = {"/proc", "/sys", "/dev", "/data"};
+    char options[40], path[40];
+    size_t i;
+
+    snprintf(options, sizeof(options), "mode=755,%.20s", size);
+    mount_tmpfs(NEW_ROOT, 0, options);
+    for (i = 0; i < sizeof(kept) / sizeof(kept[0]); i++) {
+        snprintf(path, sizeof(path), "%s%s", NEW_ROOT, kept[i]);
+        mount_point(path, 0755);
+        bind_there(kept[i], path, MS_REC);
+    }
+    mount_point(NEW_ROOT IMAGE, 0755);
+    if (syscall(SYS_pivot_root, NEW_ROOT, NEW_ROOT IMAGE) != 0 || chdir("/") != 0) {
+        restart_errno("cannot mount", NEW_ROOT " as the root", errno);
+    }
+    for (i = 0; i + 1 < sizeof(kept) / sizeof(kept[0]); i++) {
+        snprintf(path, sizeof(path), "%s%s", IMAGE, kept[i]);
+        (void)umount2(path, MNT_DETACH);
+    }
+}
+
+/**
+ * When the generation `generation` has a root file, replace the image by a
+ * root in memory and keep the paths the file names on the image; a generation
+ * with none keeps the image as its root. The records' directory is kept
+ * always. Every line is judged before anything is mounted.
+ * Restarts on a fault.
+ */
+static void rebuild_root(const char *generation)
+{
+    static char text[ROOT_FILE_MAX];
+    char path[STORE_PATH_MAX + sizeof("/" ROOT_FILE)];
+    char *line, *end;
+    struct stat st;
+    size_t used;
+
+    snprintf(path, sizeof(path), "%s/" ROOT_FILE, generation);
+    if (lstat(path, &st) != 0 && errno == ENOENT) {
+        return;
+    }
+    used = read_whole("bad generation", path, text, sizeof(text));
+    if (used == 0 || used == sizeof(text) || text[used - 1] != '\n') {
+        restart_fault("bad generation", path, "empty, cut short or too long");
+    }
+    for (line = text; line < text + used; line = end + 1) {
+        end = memchr(line, '\n', (size_t)(text + used - line));
+        *end = '\0';
+        if (!root_line(line, line == text)) {
+            restart_fault("bad generation", path, line);
+        }
+    }
+    if (umount2("/nix", 0) != 0) {
+        restart_errno("cannot mount", "/nix", errno);
+    }
+    new_root(text);
+    keep("/etc/rach2", 0);
+    for (line = text + strlen(text) + 1; line < text + used; line += strlen(line) + 1) {
+        if (line[0] == 'd') {
+            keep(line + 4, 0);
+        } else {
+            keep(line + 5, 1);
+        }
+    }
+    bind(DATA_NIX, "/nix");
+    fprintf(stderr, "nix-init: root in memory, %s; the image is at " IMAGE "\n", text);
 }
 
 /**
@@ -243,12 +476,39 @@ static void start(char *init, char **argv)
 }
 
 /**
- * Check the record and the store, make the early mounts and the binds, and
- * become the generation's /init. As any process but 1 it changes nothing and
- * exits 2, so that a run by hand cannot restart the machine.
+ * Restart when the kernel mounted the image read-only, as it does one whose
+ * check at the mount met a fault: no generation comes up on it, and the
+ * restart leads to the fallback, which runs e2fsck on it (`bootctl return`).
+ */
+static void need_writable_root(void)
+{
+    if (access("/", W_OK) != 0) {
+        restart_errno("no root", "/", errno);
+    }
+}
+
+/**
+ * Remove the kernel's /dev/log, a link to where BusyBox's syslogd listens:
+ * systemd makes its own there, to journald's socket, and keeps one it finds,
+ * so every message of syslog(3) would be lost. A failure is said and no more,
+ * since the system comes up without the log.
+ */
+static void free_log_name(void)
+{
+    if (unlink("/dev/log") != 0 && errno != ENOENT) {
+        fprintf(stderr, "nix-init: /dev/log stays: %s\n", strerror(errno));
+    }
+}
+
+/**
+ * Check the root, the record, the store and the generation, make the root in
+ * memory when the generation asks for one, then the early mounts and the
+ * binds, and become the generation's /init. As any process but 1 it changes
+ * nothing and exits 2, so that a run by hand cannot restart the machine.
  */
 int main(int argc, char **argv)
 {
+    char record[RECORD_MAX];
     char generation[STORE_PATH_MAX + 1];
     char init[STORE_PATH_MAX + sizeof("/init")];
 
@@ -257,18 +517,21 @@ int main(int argc, char **argv)
         fprintf(stderr, "nix-init: not process 1; it is the first program of a NixOS root\n");
         return 2;
     }
-    read_record(generation);
+    need_writable_root();
+    choose_record(record);
+    read_record(record, generation);
     need_directory("no store", DATA_STORE);
+    bind(DATA_NIX, "/nix");
+    check_generation(generation, init, sizeof(init));
+    rebuild_root(generation);
 
     /* NixOS's early mounts that the kernel has not made: /proc, /dev,
      * /dev/shm, /dev/pts and /sys are its own. /run/keys is tmpfs in place
      * of ramfs, which Rach2 lacks. The options are NixOS's defaults. */
     mount_tmpfs("/run", MS_NOSUID | MS_NODEV | MS_STRICTATIME, "mode=755,size=25%");
     mount_tmpfs("/run/keys", MS_NOSUID | MS_NODEV, "mode=750");
-    bind(DATA_NIX, "/nix");
     bind(DATA_HOME, "/home");
-
-    check_generation(generation, init, sizeof(init));
+    free_log_name();
     start(init, argv);
     return 1;
 }

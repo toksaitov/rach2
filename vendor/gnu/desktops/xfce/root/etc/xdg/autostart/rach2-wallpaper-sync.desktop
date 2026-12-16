@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Wallpaper settings
+Exec=/usr/libexec/rach2-wallpaper-sync
+OnlyShowIn=XFCE;
+NoDisplay=true

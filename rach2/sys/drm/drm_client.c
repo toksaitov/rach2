@@ -2,9 +2,10 @@
  * drm_client.c: the console as an in-kernel DRM client, Linux's fbdev
  * emulation: it draws on a buffer of its device that it scans out itself,
  * and gives the screen and the keyboard to a master of that device until
- * the device's last open file closes, or a display changes while no file
- * holds the role, as Linux's fbdev emulation sets its mode again only from
- * drm_lastclose and its hotplug handler.
+ * the device's last open file closes, when it lights its outputs dark and
+ * draws CON_RETURN_MS later, or a display changes while a file is open and
+ * none holds the role, as Linux's fbdev emulation sets its mode again only
+ * from drm_lastclose and its hotplug handler.
  */
 
 #include "drm.h"
@@ -75,6 +76,18 @@
  * changes under it. Taking the screen back runs in the caller's process
  * context and may sleep for the commit, and a new master may come
  * meanwhile, which `gen` tells.
+ *
+ * The return comes in two steps. At the device's last close the console
+ * lights its outputs at once on its buffer cleared to black, as Linux's
+ * fbdev emulation sets its mode at drm_lastclose while its console draws
+ * nothing on a virtual terminal in KD_GRAPHICS, which Rach2 lacks; no
+ * output stays off between two masters, where QEMU would show a notice of
+ * its own. CON_RETURN_MS later the commit worker (`con_return`) gives
+ * fbcon, /fb and the keyboard back, unless a master has come meanwhile, so
+ * that a program that passes the screen to the next, as the login window
+ * does to the desktop at a login and the desktop to the login window at a
+ * log out, shows nothing of the console between them. A hotplug in that
+ * time lights the outputs dark again and waits for the same return.
  */
 
 /* The pixel format of the console's buffer, XRGB8888: red in bits 16 to
@@ -87,6 +100,11 @@
 /* The least time between two flushes of a shadow, Linux's fbdev deferred
  * I/O delay of HZ/20. */
 #define CON_FLUSH_MS 50u
+
+/* The milliseconds from the device's last close to the console's drawing:
+ * some three times the longest hand-over measured, 0.6 s from the login
+ * window to the desktop at a login in QEMU. */
+#define CON_RETURN_MS 2000u
 
 /* An output the console lights: a CRTC, the connector it drives, and the
  * mode. */
@@ -155,6 +173,11 @@ static void con_master_changed(struct drm_device *dev, struct drm_file *master);
 
 static struct drm_master_notifier con_notifier = {con_master_changed, NULL};
 static int con_listening;
+
+static void con_return_work(struct drm_work *work);
+
+/* The console's return, queued for the commit worker at the last close. */
+static struct drm_work con_return = {con_return_work, NULL, NULL, 0, 0};
 
 /** Read a decimal number at `*p`, moving past it; 0 for none. */
 static uint32_t con_number(const char **p)
@@ -540,23 +563,54 @@ static void con_buffer_keep(struct drm_device *dev, int32_t err, struct drm_fram
     drm_gem_object_put(obj);
 }
 
+/** Clear the `bytes` of buffer `obj` to black, through the kernel's address
+ * of it or else a page at a time through its `page` hook; nothing for a
+ * buffer with neither. Does not sleep. */
+static void con_clear(struct drm_gem_object *obj, uint32_t bytes)
+{
+    volatile uint8_t *v = obj->funcs && obj->funcs->vmap ? obj->funcs->vmap(obj) : NULL;
+    uint32_t at, n;
+    uintptr_t phys;
+    uint8_t *va;
+
+    if (v != NULL) {
+        k_memset((void *)(uintptr_t)v, 0, bytes);
+        return;
+    }
+    if (!obj->funcs || !obj->funcs->page) {
+        return;
+    }
+    for (at = 0; at < bytes; at += n) {
+        n = PAGE_SIZE < bytes - at ? PAGE_SIZE : bytes - at;
+        phys = obj->funcs->page(obj, at / PAGE_SIZE);
+        va = phys ? (uint8_t *)kmap_temp(phys) : NULL;
+        if (!va) {
+            return;
+        }
+        k_memset(va, 0, n);
+        kunmap_temp(va);
+    }
+}
+
 /**
  * Light the console's outputs on `dev`, as the comment at the top says, and
  * describe where fbcon draws in `*screen` and `*base`: the loader's
  * framebuffer and NULL on the firmware's device, else the console's buffer
- * and the kernel's address of it. `gen` is the console's generation when
- * the caller decided to place it; a master or a device that came while the
- * commit lock was waited for changed it, and the console then commits
- * nothing, as Linux's client holds the master lock across its commit. 0 or
- * -errno: -EAGAIN for a changed generation, -ENODEV for no output, a buffer
- * the kernel cannot reach or a device unregistered during the commits, or
- * the error of the buffer or the commit. A commit that succeeded lit the
- * console's outputs and turned the rest off; while the console is blank,
- * the worker is then woken and turns them off again. A commit that failed
- * changed no output. May sleep.
+ * and the kernel's address of it. With `dark`, the buffer is cleared
+ * before it is lit and nothing is described, so that the outputs show
+ * black until a later placement gives the buffer to fbcon. `gen` is the
+ * console's generation when the caller decided to place it; a master or a
+ * device that came while the commit lock was waited for changed it, and
+ * the console then commits nothing, as Linux's client holds the master
+ * lock across its commit. 0 or -errno: -EAGAIN for a changed generation,
+ * -ENODEV for no output, a buffer the kernel cannot reach or a device
+ * unregistered during the commits, or the error of the buffer or the
+ * commit. A commit that succeeded lit the console's outputs and turned the
+ * rest off; while the console is blank, the worker is then woken and turns
+ * them off again. A commit that failed changed no output. May sleep.
  */
-static int32_t con_place(struct drm_device *dev, uint32_t gen, struct boot_framebuffer *screen,
-                         volatile uint8_t **base)
+static int32_t con_place(struct drm_device *dev, uint32_t gen, int dark,
+                         struct boot_framebuffer *screen, volatile uint8_t **base)
 {
     struct con_output outs[DRM_MAX_CRTCS];
     struct drm_framebuffer *fb = NULL;
@@ -574,6 +628,9 @@ static int32_t con_place(struct drm_device *dev, uint32_t gen, struct boot_frame
     con_extent(outs, n, &w, &h, &vw, &vh);
     if (err == 0 && !con.firmware) {
         err = con_buffer_get(dev, w, h, &fb, &obj);
+    }
+    if (err == 0 && dark && fb) {
+        con_clear(obj, fb->pitches[0] * fb->height);
     }
     if (err == 0) {
         err = con_light(dev, outs, n, fb);
@@ -595,7 +652,7 @@ static int32_t con_place(struct drm_device *dev, uint32_t gen, struct boot_frame
     if (lit && con_blank_asked) {
         wq_wake_all(&con_wake);
     }
-    if (err != 0) {
+    if (err != 0 || dark) {
         return err;
     }
     if (con.firmware) {
@@ -996,7 +1053,7 @@ static void con_take_back(struct drm_device *dev)
     uint32_t gen = con.gen, flags;
     int32_t rc;
 
-    rc = con_place(dev, gen, &screen, &base);
+    rc = con_place(dev, gen, 0, &screen, &base);
     if (con.dev != dev || con.gen != gen) {
         return;
     }
@@ -1020,9 +1077,10 @@ static void con_take_back(struct drm_device *dev)
 }
 
 /** The master listener: hand the screen over when a master of the
- * console's device comes. One that leaves gives nothing back, as Linux's
- * DROP_MASTER and master release restore no fbdev mode: the screen comes
- * back at the device's last close or a hotplug with no master. */
+ * console's device comes, and call off a return that waits. One that
+ * leaves gives nothing back, as Linux's DROP_MASTER and master release
+ * restore no fbdev mode: the screen comes back after the device's last
+ * close or at a hotplug with no master. */
 static void con_master_changed(struct drm_device *dev, struct drm_file *master)
 {
     if (dev != con.dev) {
@@ -1030,14 +1088,58 @@ static void con_master_changed(struct drm_device *dev, struct drm_file *master)
     }
     con.gen++;
     if (master) {
+        (void)drm_dev_work_cancel(&con_return);
         con_hand_over(dev);
+    }
+}
+
+/**
+ * Begin the console's return to `dev`, whose last file has closed with no
+ * master: light the console's outputs at once on its buffer cleared to
+ * black, and have the commit worker give fbcon, /fb and the keyboard back
+ * CON_RETURN_MS from now, or at the sooner time a return already waits
+ * for. Nothing is queued when a master comes while the commit sleeps. On
+ * the firmware's framebuffer, which is the screen itself, the outputs are
+ * left as they are until the return. The whole return happens at once when
+ * the worker cannot be started, without which the console would not come
+ * back. Process context; may sleep.
+ */
+static void con_return_later(struct drm_device *dev)
+{
+    struct boot_framebuffer screen;
+    volatile uint8_t *base = NULL;
+    uint32_t gen = con.gen;
+
+    if (drm_atomic_worker_start() != 0) {
+        con_take_back(dev);
+        return;
+    }
+    if (!con.firmware) {
+        (void)con_place(dev, gen, 1, &screen, &base);
+        if (con.dev != dev || con.gen != gen) {
+            return;
+        }
+    }
+    drm_dev_work_later_ms(dev, &con_return, CON_RETURN_MS);
+}
+
+/** The console's return, the commit worker's, under the big lock: take the
+ * screen back if the device is still the console's and no file of it is
+ * open, a master's or another whose last close queues the return again.
+ * May sleep. */
+static void con_return_work(struct drm_work *work)
+{
+    struct drm_device *dev = work->dev;
+
+    if (dev == con.dev && con.handed && !dev->master && dev->open_count == 0) {
+        con_take_back(dev);
     }
 }
 
 void drm_client_dev_lastclose(struct drm_device *dev)
 {
     if (dev == con.dev && con.handed && !dev->master) {
-        con_take_back(dev);
+        con_return_later(dev);
     }
 }
 
@@ -1120,7 +1222,7 @@ void drm_client_dev_register(struct drm_device *dev)
         con_probe(dev);
         return;
     }
-    rc = con_place(dev, gen, &screen, &base);
+    rc = con_place(dev, gen, 0, &screen, &base);
     if (con.dev != dev || con.gen != gen) {
         return;
     }
@@ -1156,6 +1258,7 @@ void drm_client_dev_unregister(struct drm_device *dev)
     if (dev != con.dev) {
         return;
     }
+    (void)drm_dev_work_cancel(&con_return);
     con.gen++;
     con.handed = 0;
     flags = console_lock();
@@ -1202,14 +1305,20 @@ void drm_client_dev_hotplug(struct drm_device *dev)
     if (con.handed) {
         /* A program dropped the role and holds the card still; Linux's
          * hotplug handler sets the console's mode once no master holds
-         * the device. */
-        con_take_back(dev);
+         * the device. After the last close the outputs are lit dark again
+         * for the return that close queued, since the master's outputs
+         * going off may raise this. */
+        if (dev->open_count == 0) {
+            con_return_later(dev);
+        } else {
+            con_take_back(dev);
+        }
         return;
     }
     if (con.firmware || !fbcon_active) {
         return;
     }
-    rc = con_place(dev, gen, &screen, &base);
+    rc = con_place(dev, gen, 0, &screen, &base);
     if (con.dev != dev || con.gen != gen) {
         return;
     }

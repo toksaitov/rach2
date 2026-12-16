@@ -36,12 +36,45 @@
  * frame's protocol, big-endian. */
 #define TUN_PKT_STRIP 0x0001u
 
-/* A frame buffer: the packet information, then the longest frame. */
-#define TAP_BUF (TAP_PI + TAP_FRAME)
+/* The virtio header with IFF_VNET_HDR: Linux's `struct virtio_net_hdr` of
+ * TAP_VNET_LEN bytes, then what TUNSETVNETHDRSZ adds, up to TAP_VNET_MAX
+ * in all. Its 16-bit fields are little-endian, the processor's order, with
+ * or without TUNSETVNETLE. */
+#define TAP_VNET_LEN 10u
+#define TAP_VNET_MAX 64u
+
+/* The flags and GSO types of the header, and TUNSETOFFLOAD's flags
+ * (linux/virtio_net.h, linux/if_tun.h). */
+#define VNET_F_NEEDS_CSUM 0x01u
+#define VNET_GSO_NONE     0u
+#define VNET_GSO_TCPV4    1u
+#define VNET_GSO_TCPV6    4u
+#define VNET_GSO_ECN      0x80u
+#define TUN_F_CSUM        0x01u
+#define TUN_F_TSO4        0x02u
+#define TUN_F_TSO6        0x04u
+#define TUN_F_TSO_ECN     0x08u
+#define TUN_F_UFO         0x10u
+#define TUN_F_USO4        0x20u
+#define TUN_F_USO6        0x40u
+
+/* The room before a frame in a buffer, for the packet information and the
+ * virtio header a read puts in front of it. */
+#define TAP_HEAD (TAP_PI + TAP_VNET_MAX)
+
+/* A frame buffer: the room before a frame, then the longest frame. */
+#define TAP_BUF (TAP_HEAD + TAP_FRAME)
+
+/* The longest packet a write with the virtio header gives, one that TCP
+ * segmentation cuts into frames: a TAP's Ethernet header, an IPv6 header
+ * and the most an IP length field counts. A write past TAP_BUF is copied
+ * into a buffer of TAP_BIG bytes. */
+#define TAP_GSO_MAX (ETH_HDR_SIZE + 40u + 65535u)
+#define TAP_BIG     (TAP_PI + TAP_VNET_MAX + TAP_GSO_MAX)
 
 /* The flags of TUNSETIFF an interface keeps from its last attach, as
  * Linux's TUN_FEATURES, but those this device does not offer. */
-#define TAP_KEPT (TAP_IFF_NO_PI | TAP_IFF_ONE_QUEUE)
+#define TAP_KEPT (TAP_IFF_NO_PI | TAP_IFF_ONE_QUEUE | TAP_IFF_VNET_HDR)
 
 /* Linux's `struct ifreq`: the name, then a union whose widest member, a
  * `struct ifmap` of two longs, makes it 32 bytes on i686 and 40 on x86-64;
@@ -87,6 +120,10 @@ struct tap {
     int used;         /* the interface is registered */
     int attached;     /* a descriptor holds it, so it has a carrier */
     int persist;      /* TUNSETPERSIST: it outlives its descriptor */
+    /* Its network namespace ended (`tap_ns_gone`), which withdrew the
+     * interface while a descriptor held it: the descriptor has none, and
+     * its close gives the record back. */
+    int gone;
     /* TAP_IFF_TUN or TAP_IFF_TAP, which the interface was made as, and the
      * TAP_KEPT flags of the TUNSETIFF that last attached it. */
     uint16_t flags;
@@ -104,7 +141,13 @@ struct tap {
     /* Two frame buffers kept between calls, one for a read and one for a
      * write, so that neither allocates for each frame. */
     uint8_t *spare[2];
+    uint8_t *big;                /* a buffer of TAP_BIG bytes, kept between writes */
     struct tap_backend *backend; /* takes the frames in place of the reader */
+    /* The bytes of the virtio header with IFF_VNET_HDR, TUNSETVNETHDRSZ's,
+     * TAP_VNET_LEN at first, and TUNSETVNETLE's flag, which changes nothing
+     * on a little-endian processor. */
+    uint16_t vnet_size;
+    uint8_t vnet_le;
 };
 
 static struct tap *taps;
@@ -117,10 +160,12 @@ struct tap_file {
 };
 
 /** The interface of the descriptor `e`, an open of /dev/net/tun, or NULL
- * before TUNSETIFF. */
+ * before TUNSETIFF and once its namespace ended. */
 static struct tap *tap_file_of(const fd_entry_t *e)
 {
-    return e->priv ? ((const struct tap_file *)e->priv)->t : 0;
+    struct tap *t = e->priv ? ((const struct tap_file *)e->priv)->t : 0;
+
+    return t && !t->gone ? t : 0;
 }
 
 /* Guards every ring and spare buffer; taken with interrupts off, since a
@@ -159,18 +204,58 @@ static void buf_give(struct tap *t, uint8_t *b)
     kfree(b);
 }
 
+/** A buffer for a write of `len` bytes: `buf_take`'s up to TAP_BUF, else
+ * one of TAP_BIG bytes, the kept one of `t` or a new one; NULL when the
+ * heap has none. */
+static uint8_t *write_take(struct tap *t, uint32_t len)
+{
+    uint32_t flags;
+    uint8_t *b;
+
+    if (len <= TAP_BUF) {
+        return buf_take(t);
+    }
+    flags = spin_lock_irqsave(&tap_lock);
+    b = t->big;
+    t->big = 0;
+    spin_unlock_irqrestore(&tap_lock, flags);
+    return b ? b : (uint8_t *)kmalloc(TAP_BIG);
+}
+
+/** Give back the buffer `b` of `write_take` for `len` bytes. */
+static void write_give(struct tap *t, uint8_t *b, uint32_t len)
+{
+    uint32_t flags;
+
+    if (len <= TAP_BUF) {
+        buf_give(t, b);
+        return;
+    }
+    flags = spin_lock_irqsave(&tap_lock);
+    if (!t->big) {
+        t->big = b;
+        b = 0;
+    }
+    spin_unlock_irqrestore(&tap_lock, flags);
+    kfree(b);
+}
+
 /**
- * Shape the frame of `len` bytes at `b + TAP_PI` as a reader is given it,
- * as Linux's tun_put_user: a TUN's datagram without the header before it,
- * and without IFF_NO_PI a `struct tun_pi` first, whose protocol is the
- * frame's EtherType and whose flags are TUN_PKT_STRIP when `room`, the
- * reader's bytes, is short of the whole. `*p` is set to the first byte; the
- * bytes shaped, or -EINVAL for room short of the packet information, as
- * Linux's. The frame of a TUN is at least a header long.
+ * Shape the frame of `len` bytes at `b + TAP_HEAD` as a reader is given it,
+ * as Linux's tun_put_user: a TUN's datagram without the header before it;
+ * with IFF_VNET_HDR a virtio header before that, of `vnet_size` bytes, all
+ * 0: no checksum left to the reader and no segmentation, since every frame
+ * is whole; and without IFF_NO_PI a `struct tun_pi` first, whose protocol
+ * is the frame's EtherType and whose flags are TUN_PKT_STRIP when `room`,
+ * the reader's bytes, is short of the whole. `*p` is set to the first byte;
+ * the bytes shaped, or -EINVAL for room short of the packet information or
+ * of the virtio header after it, as Linux's. The frame of a TUN is at least
+ * a header long.
  */
 static int32_t tap_out(const struct tap *t, uint8_t *b, uint32_t len, uint32_t room, uint8_t **p)
 {
-    uint8_t *f = b + TAP_PI;
+    uint8_t *f = b + TAP_HEAD;
+    uint32_t vnet = (t->flags & TAP_IFF_VNET_HDR) ? t->vnet_size : 0;
     uint8_t proto[2];
     uint16_t pf = 0;
 
@@ -180,11 +265,16 @@ static int32_t tap_out(const struct tap *t, uint8_t *b, uint32_t len, uint32_t r
         f += ETH_HDR_SIZE;
         len -= ETH_HDR_SIZE;
     }
+    if (vnet) {
+        f -= vnet;
+        k_memset(f, 0, vnet);
+        len += vnet;
+    }
     *p = f;
     if (t->flags & TAP_IFF_NO_PI) {
-        return (int32_t)len;
+        return room < vnet ? -EINVAL : (int32_t)len;
     }
-    if (room < TAP_PI) {
+    if (room < TAP_PI || room - TAP_PI < vnet) {
         return -EINVAL;
     }
     if (room < TAP_PI + len) {
@@ -207,8 +297,8 @@ static int tap_backend_give(struct tap *t, const uint8_t *f, uint16_t len)
     uint8_t *p = (uint8_t *)shaped;
     int32_t n = len;
 
-    if ((t->flags & (TAP_IFF_TUN | TAP_IFF_NO_PI)) != TAP_IFF_NO_PI) {
-        k_memcpy(shaped + TAP_PI, f, len);
+    if ((t->flags & (TAP_IFF_TUN | TAP_IFF_NO_PI | TAP_IFF_VNET_HDR)) != TAP_IFF_NO_PI) {
+        k_memcpy(shaped + TAP_HEAD, f, len);
         n = tap_out(t, shaped, len, TAP_BUF, &p);
         f = p;
     }
@@ -308,6 +398,7 @@ static struct tap *tap_make(const char *name, uint16_t type, int32_t *err)
         return 0;
     }
     k_memset(&t->nd, 0, sizeof(t->nd));
+    t->nd.ns = net_ns_here();
     t->nd.ops = &tap_ops;
     t->nd.dev = t;
     t->nd.pci_key = -1;
@@ -322,9 +413,12 @@ static struct tap *tap_make(const char *name, uint16_t type, int32_t *err)
     t->count = 0;
     t->attached = 0;
     t->persist = 0;
+    t->gone = 0;
     t->flags = type;
     t->owner = -1;
     t->group = -1;
+    t->vnet_size = TAP_VNET_LEN;
+    t->vnet_le = 0;
     rc = netdev_register(&t->nd);
     if (rc < 0) {
         if (!t->ring_kept) {
@@ -358,11 +452,11 @@ static void tap_remove(struct tap *t)
     t->used = 0;
 }
 
-/** Whether TUNSETIFF's `flags` ask for what this device offers: one queue
- * and no virtio header. */
+/** Whether TUNSETIFF's `flags` ask for what this device offers: one
+ * queue. */
 static int tap_flags_ok(uint16_t flags)
 {
-    return !(flags & (TAP_IFF_VNET_HDR | TAP_IFF_MULTI_QUEUE));
+    return !(flags & TAP_IFF_MULTI_QUEUE);
 }
 
 /** Whether the caller is in the group `gid`, a kernel id, by its effective
@@ -390,21 +484,6 @@ static int tap_not_capable(const struct tap *t)
     return ((t->owner >= 0 && (int64_t)current_proc->euid != t->owner) ||
             (t->group >= 0 && !tap_in_group((uint32_t)t->group))) &&
            !net_admin();
-}
-
-/** Whether `name` may name an interface, as Linux's dev_valid_name judges:
- * not "." or "..", and no '/', ':' or white space. */
-static int tap_name_ok(const char *name)
-{
-    if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
-        return 0;
-    }
-    for (; *name; name++) {
-        if (*name == '/' || *name == ':' || *name == ' ' || (*name >= '\t' && *name <= '\r')) {
-            return 0;
-        }
-    }
-    return 1;
 }
 
 /** The first '%' of `s`, or NULL. */
@@ -444,7 +523,7 @@ static int tap_scan_back(int i, const char *tail)
  * ENFILE when its name exists. A digit after the `%d` is read back with
  * the number, so a00 takes 0 from a%d0 and a01 takes none from a%d1.
  * 0; -EINVAL for a name, or a template once filled in, longer than the
- * kernel's interfaces hold, one dev_valid_name refuses, or a '%' that is
+ * kernel's interfaces hold, one `netdev_name_ok` refuses, or a '%' that is
  * not one `%d`; -ENFILE.
  */
 static int32_t tap_pick_name(const char *name, const char *dflt, char *out)
@@ -456,7 +535,7 @@ static int32_t tap_pick_name(const char *name, const char *dflt, char *out)
     if (name[0] == '\0') {
         name = dflt;
     }
-    if (!tap_name_ok(name)) {
+    if (!netdev_name_ok(name, (uint32_t)k_strlen(name))) {
         return -EINVAL;
     }
     pct = tap_percent(name);
@@ -492,17 +571,16 @@ static int32_t tap_pick_name(const char *name, const char *dflt, char *out)
  * is the owner and in the group it has, of those TUNSETOWNER and
  * TUNSETGROUP gave it, or has the privilege to change the interfaces
  * (`tap_not_capable`); else a TUN, or a TAP for IFF_TAP alone, is made,
- * named as
- * `tap_pick_name` says. The attach keeps IFF_NO_PI and IFF_ONE_QUEUE of
- * the call for the interface. -EEXIST for an open that has an interface,
- * as Linux's; -EOPNOTSUPP in a network namespace other than the first,
- * which has no tap; for a name an interface has, -EBUSY under
- * IFF_TUN_EXCL, -EINVAL for an interface of another kind, -EPERM for a
- * caller who may not attach it and -EBUSY for one another descriptor
- * holds; else -EPERM without the privilege to make one and -EINVAL for a
- * call with neither IFF_TUN nor IFF_TAP or a name `tap_pick_name` refuses;
- * -EINVAL for IFF_VNET_HDR or IFF_MULTI_QUEUE, which this device does not
- * offer; else `tap_make`'s error.
+ * named as `tap_pick_name` says. The attach keeps IFF_NO_PI, IFF_ONE_QUEUE
+ * and IFF_VNET_HDR of the call for the interface. Names are those of the
+ * caller's network namespace, where a new interface is made. -EEXIST for
+ * an open that has had an interface, as Linux's; for a name an interface
+ * has, -EBUSY under IFF_TUN_EXCL, -EINVAL for an interface of another
+ * kind, -EPERM for a caller who may not attach it and -EBUSY for one
+ * another descriptor holds; else -EPERM without the privilege to make one
+ * and -EINVAL for a call with neither IFF_TUN nor IFF_TAP or a name
+ * `tap_pick_name` refuses; -EINVAL for IFF_MULTI_QUEUE, which this device
+ * does not offer; else `tap_make`'s error.
  *
  * The request is copied in first, since the copy may sleep and let
  * another call on a descriptor of the same open run; from the checks to
@@ -525,11 +603,8 @@ static int32_t tap_set_iff(fd_entry_t *e, uintptr_t arg)
     }
     k_memcpy(&flags, ifr + TAP_IFNAME, 2);
     ifr[TAP_IFNAME - 1] = 0;
-    if (tap_file_of(e)) {
+    if (e->priv && ((const struct tap_file *)e->priv)->t) {
         return -EEXIST;
-    }
-    if (!net_ns_seen()) {
-        return -EOPNOTSUPP;
     }
     nd = netdev_by_name((const char *)ifr);
     if (nd) {
@@ -591,7 +666,7 @@ static int tap_readable(void *arg)
 
 /**
  * Take the next frame of the descriptor `e`'s interface into a buffer of
- * `buf_take`'s, at TAP_PI bytes into it so that `tap_out` can shape it,
+ * `buf_take`'s, at TAP_HEAD bytes into it so that `tap_out` can shape it,
  * waiting for one unless the descriptor does not block: 0 with `*tp`,
  * `*bp` and `*np` set, the caller to give the buffer back with
  * `buf_give`; -EBADFD before TUNSETIFF or once the interface left the
@@ -618,7 +693,7 @@ static int32_t tap_take(fd_entry_t *e, struct tap **tp, uint8_t **bp, uint32_t *
         flags = spin_lock_irqsave(&tap_lock);
         if (t->count) {
             *np = t->len[t->head];
-            k_memcpy(b + TAP_PI, t->frames + t->head * TAP_STRIDE, *np);
+            k_memcpy(b + TAP_HEAD, t->frames + t->head * TAP_STRIDE, *np);
             t->head = (t->head + 1) % TAP_RING;
             t->count--;
             got = 1;
@@ -700,22 +775,33 @@ int32_t tap_readv(struct fd_entry *e, const struct kernel_iovec *iov, int count)
     return r != 0 ? r : (int32_t)at;
 }
 
-/** The fewest bytes a write of `t` holds that `tap_inject` reads: the
- * packet information without IFF_NO_PI, then a TAP's Ethernet header or a
- * TUN's first byte, whose IP version it judges. */
-static uint32_t tap_least(const struct tap *t)
+/** The bytes of the packet information and the virtio header before each
+ * frame a write of `t` gives. */
+static uint32_t tap_before(const struct tap *t)
 {
     return ((t->flags & TAP_IFF_NO_PI) ? 0u : TAP_PI) +
-           ((t->flags & TAP_IFF_TUN) ? 1u : (uint32_t)ETH_HDR_SIZE);
+           ((t->flags & TAP_IFF_VNET_HDR) ? (uint32_t)t->vnet_size : 0u);
 }
 
-/** The most bytes a write of `t` holds that `tap_inject` reads: the packet
- * information without IFF_NO_PI, then a TAP's frame of 1514 bytes or a
- * TUN's datagram of 1500. */
+/** The fewest bytes a write of `t` holds that `tap_inject` reads: the
+ * packet information without IFF_NO_PI, the virtio header with
+ * IFF_VNET_HDR, then a TAP's Ethernet header or a TUN's first byte, whose
+ * IP version it judges. */
+static uint32_t tap_least(const struct tap *t)
+{
+    return tap_before(t) + ((t->flags & TAP_IFF_TUN) ? 1u : (uint32_t)ETH_HDR_SIZE);
+}
+
+/** The most bytes a write of `t` holds that `tap_inject` reads: what comes
+ * before the frame, then a TAP's frame of 1514 bytes or a TUN's datagram of
+ * 1500, or with IFF_VNET_HDR a packet TCP segmentation cuts, of up to
+ * TAP_GSO_MAX bytes for a TAP and an IP header and 65535 more for a TUN. */
 static uint32_t tap_most(const struct tap *t)
 {
-    return ((t->flags & TAP_IFF_NO_PI) ? 0u : TAP_PI) +
-           ((t->flags & TAP_IFF_TUN) ? (uint32_t)ETH_MTU : (uint32_t)TAP_FRAME);
+    if (t->flags & TAP_IFF_VNET_HDR) {
+        return tap_before(t) + TAP_GSO_MAX - ((t->flags & TAP_IFF_TUN) ? ETH_HDR_SIZE : 0u);
+    }
+    return tap_before(t) + ((t->flags & TAP_IFF_TUN) ? (uint32_t)ETH_MTU : (uint32_t)TAP_FRAME);
 }
 
 int32_t tap_writev(struct fd_entry *e, const struct kernel_iovec *iov, int count, uint32_t total)
@@ -732,20 +818,20 @@ int32_t tap_writev(struct fd_entry *e, const struct kernel_iovec *iov, int count
     if (total < tap_least(t) || total > tap_most(t)) {
         return tap_inject(t, 0, total);
     }
-    b = buf_take(t);
+    b = write_take(t, total);
     if (!b) {
         return -ENOMEM;
     }
     for (i = 0; i < count; i++) {
         if (iov[i].iov_len != 0 &&
             copy_from_user(b + at, (const void __user *)iov[i].iov_base, iov[i].iov_len) != 0) {
-            buf_give(t, b);
+            write_give(t, b, total);
             return -EFAULT;
         }
         at += (uint32_t)iov[i].iov_len;
     }
     r = tap_inject(t, b, total);
-    buf_give(t, b);
+    write_give(t, b, total);
     return r;
 }
 
@@ -785,44 +871,287 @@ void tap_backend_drain(struct tap *t)
     spin_unlock_irqrestore(&tap_lock, flags);
 }
 
+/* A frame for the stack, under net_lock: a TUN's datagram behind the
+ * Ethernet header `ethernet_rx` reads, or a TAP's frame that a checksum or
+ * a segmentation changes. */
+static uint8_t tap_rx[TAP_FRAME];
+
+/** The 16-bit little-endian field at `p`. */
+static uint16_t le16(const uint8_t *p)
+{
+    return (uint16_t)(p[0] | p[1] << 8);
+}
+
+/** Add the `n` bytes at `p`, as big-endian 16-bit words, an odd last byte
+ * padded with a zero, to the one's complement sum `sum`, unfolded. */
+static uint32_t sum16(const uint8_t *p, uint32_t n, uint32_t sum)
+{
+    uint32_t i;
+
+    for (i = 0; i + 1 < n; i += 2) {
+        sum += (uint32_t)(p[i] << 8 | p[i + 1]);
+        sum = (sum & 0xFFFFu) + (sum >> 16);
+    }
+    if (n & 1u) {
+        sum += (uint32_t)p[n - 1] << 8;
+    }
+    return sum;
+}
+
+/** The checksum to store of the unfolded sum `sum`: its one's complement,
+ * folded to 16 bits, with 0xFFFF in place of 0, as Linux's CSUM_MANGLED_0,
+ * which a reader adds up the same and UDP does not take for no checksum. */
+static uint16_t sum_end(uint32_t sum)
+{
+    while (sum >> 16) {
+        sum = (sum & 0xFFFFu) + (sum >> 16);
+    }
+    return sum == 0xFFFFu ? (uint16_t)0xFFFFu : (uint16_t)~sum;
+}
+
+/** Store `v` big-endian at `p`. */
+static void be16_put(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)v;
+}
+
+/** Give the stack the frame of `n` bytes at `f`, an Ethernet frame whose
+ * IP header is at byte 14, counted dropped past what the interface
+ * carries; `ethernet_rx` takes it in the interface's network namespace.
+ * The caller holds net_lock. */
+static void tap_deliver(struct tap *t, const uint8_t *f, uint32_t n)
+{
+    if (n > TAP_FRAME) {
+        t->nd.rx_dropped++;
+        return;
+    }
+    ethernet_rx(&t->nd, f, (uint16_t)n);
+}
+
+/** Copy the packet of `n` bytes at `pkt` into `tap_rx` as `ethernet_rx`
+ * reads it: a TAP's frame as it is, a TUN's datagram behind an Ethernet
+ * header of zeros but for the EtherType `proto`. The frame's length, or 0
+ * for one longer than the interface carries, counted as dropped. The
+ * caller holds net_lock. */
+static uint32_t tap_copy(struct tap *t, const uint8_t *pkt, uint32_t n, uint16_t proto)
+{
+    uint32_t pad = (t->flags & TAP_IFF_TUN) ? ETH_HDR_SIZE : 0;
+
+    if (pad + n > TAP_FRAME) {
+        t->nd.rx_dropped++;
+        return 0;
+    }
+    k_memset(tap_rx, 0, pad);
+    tap_rx[12] = (uint8_t)(proto >> 8);
+    tap_rx[13] = (uint8_t)proto;
+    k_memcpy(tap_rx + pad, pkt, n);
+    return pad + n;
+}
+
+/* A packet a write gives with the virtio header, as `tap_offload` reads
+ * it: the header's fields, and where the packet's IP and TCP headers and
+ * its payload start. */
+struct tap_gso {
+    uint8_t flags, type;
+    uint16_t size, csum_start, csum_offset;
+    uint32_t ip, tcp, data;
+    int v6;
+};
+
+/** Read the virtio header at `h` for the packet of `n` bytes at `pkt`, of
+ * an IP header at byte `ip`, into `*g`, as Linux's virtio_net_hdr_to_skb
+ * judges it: 0, or -EINVAL for a GSO type but TCP's, a GSO size of 0, a
+ * checksum or header past the packet, or a TCP packet whose IP header is
+ * not IPv4's or IPv6's with TCP next. */
+static int32_t tap_gso_read(const uint8_t *h, const uint8_t *pkt, uint32_t n, uint32_t ip,
+                            struct tap_gso *g)
+{
+    uint32_t type;
+
+    g->flags = h[0];
+    g->type = h[1];
+    g->size = le16(h + 4);
+    g->csum_start = le16(h + 6);
+    g->csum_offset = le16(h + 8);
+    g->ip = ip;
+    type = g->type & ~VNET_GSO_ECN;
+    if ((g->flags & VNET_F_NEEDS_CSUM) && (uint32_t)g->csum_start + g->csum_offset + 2u > n) {
+        return -EINVAL;
+    }
+    if (type == VNET_GSO_NONE) {
+        return 0;
+    }
+    if ((type != VNET_GSO_TCPV4 && type != VNET_GSO_TCPV6) || g->size == 0 || n < ip + 40u) {
+        return -EINVAL;
+    }
+    g->v6 = type == VNET_GSO_TCPV6;
+    if (g->v6 ? (pkt[ip] >> 4) != 6 || pkt[ip + 6] != 6
+              : (pkt[ip] >> 4) != 4 || pkt[ip + 9] != 6 || (pkt[ip] & 0x0fu) < 5) {
+        return -EINVAL;
+    }
+    g->tcp = ip + (g->v6 ? 40u : (uint32_t)(pkt[ip] & 0x0fu) * 4u);
+    if (n < g->tcp + 20u || n < g->tcp + (uint32_t)(pkt[g->tcp + 12] >> 4) * 4u ||
+        (pkt[g->tcp + 12] >> 4) < 5) {
+        return -EINVAL;
+    }
+    g->data = g->tcp + (uint32_t)(pkt[g->tcp + 12] >> 4) * 4u;
+    return 0;
+}
+
+/** Fill in the TCP checksum of the segment whose IP header is at `ip` of
+ * the frame `f`, TCP header at `tcp` and `len` bytes of TCP in all. */
+static void tap_tcp_sum(uint8_t *f, uint32_t ip, uint32_t tcp, uint32_t len, int v6)
+{
+    uint32_t sum = v6 ? sum16(f + ip + 8, 32, 0) : sum16(f + ip + 12, 8, 0);
+
+    sum += 6u + (len >> 16) + (len & 0xFFFFu);
+    f[tcp + 16] = f[tcp + 17] = 0;
+    be16_put(f + tcp + 16, sum_end(sum16(f + tcp, len, sum)));
+}
+
+/**
+ * Give the stack the TCP packet of `n` bytes at `pkt`, read as `*g`, cut
+ * into segments of `g->size` bytes of payload, as Linux's tcp_gso_segment
+ * cuts one: each with the headers of the packet, its own IPv4 length,
+ * identification and header checksum or IPv6 payload length, its sequence
+ * number, FIN and PSH on the last alone, CWR on the first alone, and its
+ * TCP checksum. A TUN's segments are put behind the Ethernet header
+ * `ethernet_rx` reads, of protocol `proto`. The caller holds net_lock.
+ */
+static void tap_segment(struct tap *t, const uint8_t *pkt, uint32_t n, uint16_t proto,
+                        const struct tap_gso *g)
+{
+    uint32_t pad = g->ip == 0 ? ETH_HDR_SIZE : 0, at, seq, id, chunk, len, i = 0;
+    uint32_t ip = g->ip + pad, tcp = g->tcp + pad, data = g->data + pad;
+
+    seq = (uint32_t)pkt[g->tcp + 4] << 24 | (uint32_t)pkt[g->tcp + 5] << 16 |
+          (uint32_t)pkt[g->tcp + 6] << 8 | pkt[g->tcp + 7];
+    id = (uint32_t)(pkt[g->ip + 4] << 8 | pkt[g->ip + 5]);
+    for (at = g->data; at < n; at += chunk, i++) {
+        chunk = n - at < g->size ? n - at : g->size;
+        if (data + chunk > TAP_FRAME) {
+            t->nd.rx_dropped++;
+            continue;
+        }
+        k_memset(tap_rx, 0, pad);
+        tap_rx[12] = (uint8_t)(proto >> 8);
+        tap_rx[13] = (uint8_t)proto;
+        k_memcpy(tap_rx + pad, pkt, g->data);
+        k_memcpy(tap_rx + data, pkt + at, chunk);
+        len = data - tcp + chunk;
+        if (g->v6) {
+            be16_put(tap_rx + ip + 4, len);
+        } else {
+            be16_put(tap_rx + ip + 2, tcp - ip + len);
+            be16_put(tap_rx + ip + 4, id + i);
+            tap_rx[ip + 10] = tap_rx[ip + 11] = 0;
+            be16_put(tap_rx + ip + 10, sum_end(sum16(tap_rx + ip, tcp - ip, 0)));
+        }
+        tap_rx[tcp + 4] = (uint8_t)((seq + i * g->size) >> 24);
+        tap_rx[tcp + 5] = (uint8_t)((seq + i * g->size) >> 16);
+        tap_rx[tcp + 6] = (uint8_t)((seq + i * g->size) >> 8);
+        tap_rx[tcp + 7] = (uint8_t)(seq + i * g->size);
+        if (at + chunk < n) {
+            tap_rx[tcp + 13] &= (uint8_t)~0x09u; /* FIN and PSH */
+        }
+        if (i != 0) {
+            tap_rx[tcp + 13] &= (uint8_t)~0x80u; /* CWR */
+        }
+        tap_tcp_sum(tap_rx, ip, tcp, len, g->v6);
+        tap_deliver(t, tap_rx, data + chunk);
+    }
+}
+
+/**
+ * Give the stack the packet of `n` bytes at `pkt` that a write gave with
+ * the virtio header `h`, as Linux's tun_get_user takes one: a TAP's frame,
+ * or a TUN's datagram of protocol `proto`. A packet that asks for its
+ * checksum has it filled in, over its bytes from `csum_start` to its end,
+ * at `csum_offset` past that; a TCP packet whose payload is longer than
+ * its GSO size is cut into segments (`tap_segment`). Returns 0, or -EINVAL
+ * as `tap_gso_read` refuses the header, counted as a frame error. The
+ * caller holds net_lock.
+ */
+static int32_t tap_offload(struct tap *t, const uint8_t *pkt, uint32_t n, uint16_t proto,
+                           const uint8_t *h)
+{
+    uint32_t pad = (t->flags & TAP_IFF_TUN) ? ETH_HDR_SIZE : 0, m, at;
+    struct tap_gso g;
+
+    if (tap_gso_read(h, pkt, n, ETH_HDR_SIZE - pad, &g) != 0) {
+        t->nd.rx_errors++;
+        return -EINVAL;
+    }
+    if ((g.type & ~VNET_GSO_ECN) != VNET_GSO_NONE && n - g.data > g.size) {
+        tap_segment(t, pkt, n, proto, &g);
+        return 0;
+    }
+    m = tap_copy(t, pkt, n, proto);
+    if (m != 0 && (g.flags & VNET_F_NEEDS_CSUM)) {
+        at = pad + g.csum_start;
+        be16_put(tap_rx + at + g.csum_offset, sum_end(sum16(tap_rx + at, m - at, 0)));
+    }
+    if (m != 0) {
+        tap_deliver(t, tap_rx, m);
+    }
+    return 0;
+}
+
+/** Give the stack the packet of `n` bytes at `pkt`, of protocol `proto`,
+ * that a write gave behind the virtio header `h`, or NULL for none: through
+ * `tap_offload` for a header that asks for a checksum or a segmentation, or
+ * as it is. 0, or `tap_offload`'s -EINVAL. The caller holds net_lock. */
+static int32_t tap_give(struct tap *t, const uint8_t *pkt, uint32_t n, uint16_t proto,
+                        const uint8_t *h)
+{
+    uint32_t m;
+
+    if (h && (h[0] || h[1])) {
+        return tap_offload(t, pkt, n, proto, h);
+    }
+    if (!(t->flags & TAP_IFF_TUN)) {
+        tap_deliver(t, pkt, n);
+        return 0;
+    }
+    m = tap_copy(t, pkt, n, proto);
+    if (m != 0) {
+        tap_deliver(t, tap_rx, m);
+    }
+    return 0;
+}
+
 int32_t tap_inject(struct tap *t, const uint8_t *frame, uint32_t len)
 {
-    static uint8_t l3[TAP_FRAME]; /* a TUN's frame, under net_lock */
-    int pi = !(t->flags & TAP_IFF_NO_PI), tun = (t->flags & TAP_IFF_TUN) != 0;
-    uint32_t n = len, flags;
+    int tun = (t->flags & TAP_IFF_TUN) != 0;
+    uint32_t pi = (t->flags & TAP_IFF_NO_PI) ? 0 : TAP_PI;
+    uint32_t vnet = (t->flags & TAP_IFF_VNET_HDR) ? t->vnet_size : 0;
+    uint32_t n, flags, most = tap_most(t) - tap_before(t);
     uint16_t proto = 0;
+    const uint8_t *h = 0;
     int32_t r = (int32_t)len;
 
-    if (pi && len < TAP_PI) {
+    if (len < pi + vnet || (!tun && len - pi - vnet < ETH_HDR_SIZE)) {
         return -EINVAL;
     }
-    if (pi) {
-        n -= TAP_PI;
+    n = len - pi - vnet;
+    if (frame) {
+        proto = pi ? (uint16_t)(frame[2] << 8 | frame[3]) : 0;
+        h = vnet ? frame + pi : 0;
+        frame += pi + vnet;
     }
-    if (!tun && n < ETH_HDR_SIZE) {
-        return -EINVAL;
-    }
-    if (frame && pi) {
-        proto = (uint16_t)(frame[2] << 8 | frame[3]);
-        frame += TAP_PI;
-    }
-    if (frame && tun && !pi && n != 0 && n <= ETH_MTU) {
+    if (frame && tun && !pi && n != 0 && n <= most) {
         proto = (frame[0] >> 4) == 4 ? ETH_TYPE_IP : (frame[0] >> 4) == 6 ? ETH_TYPE_IPV6 : 0;
     }
     flags = net_lock();
-    if (tun && !pi && (n == 0 || (frame && n <= ETH_MTU && proto == 0))) {
+    if (tun && !pi && (n == 0 || (frame && n <= most && proto == 0))) {
         t->nd.rx_dropped++; /* no IP version, as Linux's tun_get_user */
         r = -EINVAL;
-    } else if (!frame || n > (tun ? ETH_MTU : TAP_FRAME)) {
+    } else if (!frame || n > most) {
         t->nd.rx_dropped++;
-    } else if (tun) {
-        k_memset(l3, 0, ETH_HDR_SIZE);
-        l3[12] = (uint8_t)(proto >> 8);
-        l3[13] = (uint8_t)proto;
-        k_memcpy(l3 + ETH_HDR_SIZE, frame, n);
-        ethernet_rx(&t->nd, l3, (uint16_t)(ETH_HDR_SIZE + n));
     } else {
-        ethernet_rx(&t->nd, frame, (uint16_t)n);
+        r = tap_give(t, frame, n, proto, h);
+        r = r ? r : (int32_t)len;
     }
     net_unlock(flags);
     return r;
@@ -846,16 +1175,16 @@ static int32_t tap_write(fd_entry_t *e, const char __user *buf, uint32_t count)
     if (count < tap_least(t) || count > tap_most(t)) {
         return tap_inject(t, 0, count);
     }
-    b = buf_take(t);
+    b = write_take(t, count);
     if (!b) {
         return -ENOMEM;
     }
     if (copy_from_user(b, buf, count) != 0) {
-        buf_give(t, b);
+        write_give(t, b, count);
         return -EFAULT;
     }
     r = tap_inject(t, b, count);
-    buf_give(t, b);
+    write_give(t, b, count);
     return r;
 }
 
@@ -873,15 +1202,99 @@ static short tap_poll(fd_entry_t *e, short events, struct wait_queue **wq)
     return (short)(events & ((t->count ? POLLIN : 0) | POLLOUT));
 }
 
+/** Whether `request` is one of the requests on an interface that
+ * `tap_ioctl` takes. */
+static int tap_request_known(uint32_t request)
+{
+    switch (request) {
+    case TUNGETIFF:
+    case TUNSETPERSIST:
+    case TUNSETOFFLOAD:
+    case TUNSETSNDBUF:
+    case TUNGETSNDBUF:
+    case TUNSETOWNER:
+    case TUNSETGROUP:
+    case TUNSETNOCSUM:
+    case TUNSETDEBUG:
+    case TUNSETLINK:
+    case TUNSETVNETHDRSZ:
+    case TUNGETVNETHDRSZ:
+    case TUNSETVNETLE:
+    case TUNGETVNETLE:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/**
+ * TUNSETOFFLOAD, as Linux's set_offload: the TUN_F_ flags at `arg` are
+ * taken when each is one Linux takes and this device serves, TUN_F_CSUM,
+ * with it TUN_F_TSO4, TUN_F_TSO6 and with either TUN_F_TSO_ECN, and
+ * TUN_F_UFO, which Linux ignores. They change nothing a reader is given,
+ * since every frame is whole with its checksum. -EINVAL for any other, and
+ * for TUN_F_USO4 and TUN_F_USO6, since the device does not cut UDP
+ * packets; a caller then sends them whole.
+ */
+static int32_t tap_set_offload(uintptr_t arg)
+{
+    if (arg & TUN_F_CSUM) {
+        arg &= ~(uintptr_t)TUN_F_CSUM;
+        if (arg & (TUN_F_TSO4 | TUN_F_TSO6)) {
+            arg &= ~(uintptr_t)(TUN_F_TSO4 | TUN_F_TSO6 | TUN_F_TSO_ECN);
+        }
+        arg &= ~(uintptr_t)TUN_F_UFO;
+    }
+    return arg != 0 ? -EINVAL : 0;
+}
+
+/**
+ * The virtio header's requests on `t`, each an `int` at `arg`, as Linux's:
+ * TUNSETVNETHDRSZ sets the header's size, -EINVAL below TAP_VNET_LEN, or
+ * above TAP_VNET_MAX, which Linux does not bound; TUNGETVNETHDRSZ reads
+ * it; TUNSETVNETLE and TUNGETVNETLE set and read the flag for little-endian
+ * fields. -EFAULT.
+ */
+static int32_t tap_vnet_ioctl(struct tap *t, uint32_t request, uintptr_t arg)
+{
+    int32_t v = 0;
+
+    if ((request == TUNSETVNETHDRSZ || request == TUNSETVNETLE) &&
+        copy_from_user(&v, (const void __user *)arg, sizeof(v)) != 0) {
+        return -EFAULT;
+    }
+    switch (request) {
+    case TUNSETVNETHDRSZ:
+        if (v < (int32_t)TAP_VNET_LEN || v > (int32_t)TAP_VNET_MAX) {
+            return -EINVAL;
+        }
+        t->vnet_size = (uint16_t)v;
+        return 0;
+    case TUNSETVNETLE:
+        t->vnet_le = v != 0;
+        return 0;
+    case TUNGETVNETHDRSZ:
+        v = t->vnet_size;
+        break;
+    default:
+        v = t->vnet_le;
+        break;
+    }
+    return copy_to_user((void __user *)arg, &v, sizeof(v)) != 0 ? -EFAULT : 0;
+}
+
 /**
  * The descriptor's control. TUNGETFEATURES answers IFF_TUN, IFF_TAP,
- * IFF_NO_PI and IFF_ONE_QUEUE, so that a caller asks for no virtio header;
- * TUNSETOFFLOAD takes only 0, no offload; TUNSETOWNER and TUNSETGROUP keep
- * the user or group, -EINVAL for an id the caller's namespace does not map,
- * as Linux's; the send buffer and the debug and checksum words are taken
- * and ignored; the virtio header's size and a second queue are -EINVAL.
- * -EBADFD for a request that needs the interface before TUNSETIFF, -ENOTTY
- * for any other request.
+ * IFF_NO_PI and IFF_ONE_QUEUE and leaves out IFF_VNET_HDR, which TUNSETIFF
+ * takes, so that a caller that asks for the header only when it is offered,
+ * as QEMU does, gives frames no longer than the interface's; TUNSETOFFLOAD
+ * as `tap_set_offload`; the virtio header's size and byte order as
+ * `tap_vnet_ioctl`; TUNSETOWNER and TUNSETGROUP keep the user or group,
+ * -EINVAL for an id the caller's namespace does not map, as Linux's; the
+ * send buffer and the debug and checksum words are taken and ignored;
+ * big-endian fields and a second queue are -EINVAL, as on a Linux built
+ * without TUN_VNET_CROSS_LE. -EBADFD for a request that needs the
+ * interface before TUNSETIFF, -ENOTTY for any other request.
  */
 static int32_t tap_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 {
@@ -897,10 +1310,6 @@ static int32_t tap_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
         return copy_to_user((void __user *)arg, &word, sizeof(word)) != 0 ? -EFAULT : 0;
     case TUNSETIFF:
         return tap_set_iff(e, arg);
-    case TUNSETVNETHDRSZ:
-    case TUNGETVNETHDRSZ:
-    case TUNSETVNETLE:
-    case TUNGETVNETLE:
     case TUNSETVNETBE:
     case TUNGETVNETBE:
     case TUNSETQUEUE:
@@ -908,10 +1317,7 @@ static int32_t tap_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     default:
         break;
     }
-    if (request != TUNGETIFF && request != TUNSETPERSIST && request != TUNSETOFFLOAD &&
-        request != TUNSETSNDBUF && request != TUNGETSNDBUF && request != TUNSETOWNER &&
-        request != TUNSETGROUP && request != TUNSETNOCSUM && request != TUNSETDEBUG &&
-        request != TUNSETLINK) {
+    if (!tap_request_known(request)) {
         return -ENOTTY;
     }
     if (!t) {
@@ -928,7 +1334,12 @@ static int32_t tap_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
         t->persist = arg != 0;
         return 0;
     case TUNSETOFFLOAD:
-        return arg == 0 ? 0 : -EINVAL;
+        return tap_set_offload(arg);
+    case TUNSETVNETHDRSZ:
+    case TUNGETVNETHDRSZ:
+    case TUNSETVNETLE:
+    case TUNGETVNETLE:
+        return tap_vnet_ioctl(t, request, arg);
     case TUNGETSNDBUF:
         word = 0x7fffffffu;
         return copy_to_user((void __user *)arg, &word, sizeof(word)) != 0 ? -EFAULT : 0;
@@ -955,17 +1366,23 @@ static int32_t tap_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
  * The last descriptor of the open closes: the open's record is freed, and
  * the interface, if TUNSETIFF gave it one, loses its carrier
  * and its queued frames, a reader that waits is woken, and unless
- * TUNSETPERSIST keeps it the interface is withdrawn.
+ * TUNSETPERSIST keeps it the interface is withdrawn. A record whose
+ * namespace ended is free for the next TUNSETIFF.
  */
 static void tap_close(fd_entry_t *e)
 {
-    struct tap *t = tap_file_of(e);
+    struct tap *t = e->priv ? ((struct tap_file *)e->priv)->t : 0;
     struct tap_backend *b;
     uint32_t flags;
 
     kfree(e->priv);
     e->priv = 0;
     if (!t) {
+        return;
+    }
+    if (t->gone) {
+        t->gone = 0;
+        t->used = 0;
         return;
     }
     flags = spin_lock_irqsave(&tap_lock);
@@ -982,6 +1399,34 @@ static void tap_close(fd_entry_t *e)
     klog(KLOG_INFO, "tap", "%s: detached", t->nd.name);
     if (!t->persist) {
         tap_remove(t);
+    }
+}
+
+void tap_ns_gone(const struct netns *ns)
+{
+    struct tap_backend *b;
+    struct tap *t;
+    uint32_t flags;
+    int held;
+
+    for (t = taps; t; t = t->next) {
+        if (!t->used || t->gone || t->nd.ns != ns) {
+            continue;
+        }
+        flags = spin_lock_irqsave(&tap_lock);
+        held = t->attached;
+        t->attached = 0;
+        t->count = 0;
+        b = t->backend;
+        t->backend = 0;
+        spin_unlock_irqrestore(&tap_lock, flags);
+        if (b && b->gone) {
+            b->gone(b);
+        }
+        wq_wake_all(&t->wq);
+        tap_remove(t);
+        t->used = held;
+        t->gone = held;
     }
 }
 

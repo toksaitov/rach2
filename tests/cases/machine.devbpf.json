@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "family_id": "machine.devbpf",
+  "summary": "Device and packet programs of a cgroup loaded, attached and replaced by process 1 of a machine of its own",
+  "cases": [
+    {
+      "case_id": "machine.devbpf.devices",
+      "behavior": "bpf(2) refuses a program it cannot prove safe; an array and a trie of prefixes answer as Linux's maps do; systemd's packet filter judges and counts what the sockets of its group send and are given and nothing of another group's; and the device programs of a group and of the groups above it decide what its processes may open, through a replacement, a program of a child group and each detachment, after exec and a change of user",
+      "units": ["device-bpf", "tests/cases/machine/devbpf_guest.c"],
+      "domain": "machine",
+      "architectures": ["i686", "x86_64"],
+      "workload": {"arguments": [], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}},
+      "execution": {"program": "soleinit_scenario", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "none", "cleanup": "libetude-case stops the machine, whose RAM root holds all the check makes, and removes the scratch directory on success"},
+      "steps": [
+        {"step_id": "boot", "stage": "boot", "machine": "guest", "does": "boot the RAM root whose /sbin/init is the check"},
+        {"step_id": "check", "stage": "execute", "machine": "guest", "does": "read the line that ends each part of the check, and wait for the power-off after the last"}
+      ],
+      "machines": [
+        {"machine_id": "guest", "qemu": {"kernel": "kernel", "initrd": "devbpf-image", "disks": [], "cpu": "max", "processors": 2, "memory_bytes": 134217728, "firmware": "direct", "devices": [], "boot_options": []}, "console": "serial", "qmp": true, "helper": false}
+      ],
+      "assertions": [
+        {"assertion_id": "refusals", "checks": "the checker refuses a dozen unsafe programs, and bpf the other program types and malformed requests", "source": "scenario"},
+        {"assertion_id": "maps", "checks": "an array keeps its values and refuses an index past its end; a trie finds the longest of nested prefixes added in no order, takes a new value for one, and refuses a prefix longer than its key, one more than it has room for and an update its flags rule out; and other types and sizes are refused", "source": "scenario"},
+        {"assertion_id": "packets", "checks": "a program that uses a lookup's answer unproved, a key or stack out of bounds or a file for a map is refused; with systemd's filter on a group, a process there is refused a datagram to the denied address with EPERM, sends one to another, and is given the one of two datagrams whose source is not denied, each counted once with its 29 bytes, while the root group sends from the denied address", "source": "scenario"},
+        {"assertion_id": "rule", "checks": "an unprivileged caller is refused; the replacement probe of runc, a change of flags and a second attachment each get their error; with the rule for /dev/null attached, a process of the group and one of its child group open /dev/null and not /dev/zero, after exec and as another user too, and one of the root group opens both; and the program is found by its id with its type, name and instructions", "source": "scenario"},
+        {"assertion_id": "replacement", "checks": "with the rule for /dev/zero put in its place and the descriptor of the first closed, a process of the group opens /dev/zero and not /dev/null, after exec and as another user too", "source": "scenario"},
+        {"assertion_id": "child", "checks": "a program of the child group that refuses all leaves two effective programs there and nothing to open, and the group above as it was", "source": "scenario"},
+        {"assertion_id": "detach", "checks": "each detachment gives back what its program refused, a second one is ENOENT, a program attached without flags lets none be attached below it, and the emptied groups are removed", "source": "scenario"},
+        {"assertion_id": "power-off", "checks": "process 1 powers the machine off after its last check", "source": "scenario"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "stage", "kind": "step", "means": "a step of the manifest has ended", "limit": 2}],
+      "bounds": {"case": {"floor_us": 5000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 90000000, "ceiling_us": 300000000}, "stages": {"prepare": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}, "boot": {"floor_us": 1000000, "initial_us": 90000000, "ceiling_us": 300000000}, "cleanup": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 2000, "memory_bytes": 268435456, "disk_bytes": 16777216, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "devbpf-image", "node": "images/devbpf-test.krffs", "per_architecture": true},
+        {"name": "soleinit_scenario", "node": "tests/cases/machine/soleinit_scenario", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "none", "class": "boot", "reason": "the check is process 1 and powers the machine off"}
+    }
+  ]
+}

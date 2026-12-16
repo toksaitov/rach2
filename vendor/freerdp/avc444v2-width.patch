@@ -1,0 +1,259 @@
+diff --git a/include/freerdp/codec/yuv.h b/include/freerdp/codec/yuv.h
+--- a/include/freerdp/codec/yuv.h
++++ b/include/freerdp/codec/yuv.h
+@@ -52,6 +52,8 @@
+ 	    const UINT32 iDstStride[3], DWORD DstFormat, BYTE* WINPR_RESTRICT dest, UINT32 nDstStep,
+ 	    const RECTANGLE_16* WINPR_RESTRICT regionRects, UINT32 numRegionRects);
+ 
++	/** For version 2 (AVC444v2) the planes must hold the width rounded up to a multiple of
++	 *  32: the V half of the auxiliary view starts at half of it. Narrower planes are refused. */
+ 	WINPR_ATTR_NODISCARD
+ 	FREERDP_API BOOL yuv444_context_encode(YUV_CONTEXT* WINPR_RESTRICT context, BYTE version,
+ 	                                       const BYTE* WINPR_RESTRICT pSrcData, UINT32 nSrcStep,
+diff --git a/libfreerdp/codec/h264.c b/libfreerdp/codec/h264.c
+--- a/libfreerdp/codec/h264.c
++++ b/libfreerdp/codec/h264.c
+@@ -37,8 +37,10 @@
+ 
+ #define TAG FREERDP_TAG("codec")
+ 
++/* codedWidth is the width of the picture the encoder codes, at least the frame width */
+ WINPR_ATTR_NODISCARD
+-static BOOL yuv_ensure_buffer(H264_CONTEXT* h264, UINT32 stride, UINT32 width, UINT32 height)
++static BOOL yuv_ensure_buffer(H264_CONTEXT* h264, UINT32 stride, UINT32 width, UINT32 height,
++                              UINT32 codedWidth)
+ {
+ 	BOOL isNull = FALSE;
+ 	UINT32 pheight = height;
+@@ -53,6 +55,8 @@
+ 		if (pad > 0)
+ 			width += 16 - pad;
+ 	}
++	codedWidth = MAX(codedWidth, width);
++	stride = MAX(stride, codedWidth);
+ 
+ 	/* Add padding lines. Allows relaxing bounds checks in decoder functions */
+ 	stride += 32 - stride % 16;
+@@ -71,8 +75,8 @@
+ 	if (stride == 0)
+ 		return FALSE;
+ 
+-	if (isNull || (width != h264->width) || (height != h264->height) ||
+-	    (stride != h264->iStride[0]))
++	if (isNull || (codedWidth != h264->width) || (width != h264->frameWidth) ||
++	    (height != h264->height) || (stride != h264->iStride[0]))
+ 	{
+ 		UINT32 iStride[3] = WINPR_C_ARRAY_INIT;
+ 		if (h264->hwAccel) /* NV12 */
+@@ -106,7 +110,8 @@
+ 			return FALSE;
+ 		/* Only update the strides after the buffers were successfully allocated */
+ 		memcpy(h264->iStride, iStride, sizeof(h264->iStride));
+-		h264->width = width;
++		h264->width = codedWidth;
++		h264->frameWidth = width;
+ 		h264->height = height;
+ 		h264->firstLumaFrameDone = FALSE;
+ 	}
+@@ -116,7 +121,7 @@
+ 
+ BOOL avc420_ensure_buffer(H264_CONTEXT* h264, UINT32 stride, UINT32 width, UINT32 height)
+ {
+-	return yuv_ensure_buffer(h264, stride, width, height);
++	return yuv_ensure_buffer(h264, stride, width, height, width);
+ }
+ 
+ WINPR_ATTR_NODISCARD
+@@ -440,7 +445,7 @@
+ 	if (!h264 || !h264->Compressor || !h264->subsystem || !h264->subsystem->Compress)
+ 		return -1;
+ 
+-	if (!yuv_ensure_buffer(h264, nSrcStride, nSrcWidth, nSrcHeight))
++	if (!yuv_ensure_buffer(h264, nSrcStride, nSrcWidth, nSrcHeight, nSrcWidth))
+ 		return -1;
+ 
+ 	for (size_t x = 0; x < 3; x++)
+@@ -603,7 +608,16 @@
+ 	if (!h264->subsystem->Compress)
+ 		return -1;
+ 
+-	if (!avc420_ensure_buffer(h264, nSrcStep, nSrcWidth, nSrcHeight))
++	/* Clients read the V half of the AVC444v2 auxiliary view at half the 32 aligned width
++	 * (MS-RDPEGFX 3.3.8.3.3, the combine in yuv.c), and Windows servers code such frames at that
++	 * width: a 1360 pixel wide desktop as 1376. Coding the frame width put V at half of it,
++	 * and every colour of a frame whose width is not a multiple of 32 came out wrong. Code the
++	 * aligned width; yuv444_context_encode fills the columns beyond the frame. The region
++	 * rectangles stay inside the frame, so clients show only its columns. */
++	const UINT32 codedWidth = (version == 2) ? ((nSrcWidth + 31u) & ~31u) : nSrcWidth;
++	if ((nSrcWidth > UINT16_MAX) || (codedWidth > UINT16_MAX))
++		return -1;
++	if (!yuv_ensure_buffer(h264, nSrcStep, nSrcWidth, nSrcHeight, codedWidth))
+ 		return -1;
+ 
+ 	if (!avc444_ensure_buffer(h264, nSrcHeight))
+@@ -642,7 +656,7 @@
+ 	if (!detect_changes(h264->firstLumaFrameDone, h264->QP, &aligned, pYUV444Data, pOldYUV444Data,
+ 	                    h264->iStride, 0, meta))
+ 		goto fail;
+-	/* in AVC444v2 the auxiliary view is laid out by the frame width, not by screen position */
++	/* in AVC444v2 the auxiliary view is laid out by the coded width, not by screen position */
+ 	if (!detect_changes(h264->firstChromaFrameDone, h264->QP, &aligned, pYUVData, pOldYUVData,
+ 	                    h264->iStride, (version == 2) ? h264->width : 0, auxMeta))
+ 		goto fail;
+@@ -1046,6 +1060,7 @@
+ 
+ 	h264_buffers_free(h264);
+ 	h264->width = width;
++	h264->frameWidth = width;
+ 	h264->height = height;
+ 
+ 	if (!h264_context_init(h264))
+diff --git a/libfreerdp/codec/h264.h b/libfreerdp/codec/h264.h
+--- a/libfreerdp/codec/h264.h
++++ b/libfreerdp/codec/h264.h
+@@ -54,8 +54,10 @@
+ 	{
+ 		BOOL Compressor;
+ 
+-		UINT32 width;
++		UINT32 width; /**< width of the coded picture */
+ 		UINT32 height;
++		UINT32 frameWidth; /**< width of the caller's frame, less than width for AVC444v2 when
++		                    *   it is not a multiple of 32 */
+ 
+ 		H264_RATECONTROL_MODE RateControlMode;
+ 		UINT32 BitRate;
+diff --git a/libfreerdp/codec/yuv.c b/libfreerdp/codec/yuv.c
+--- a/libfreerdp/codec/yuv.c
++++ b/libfreerdp/codec/yuv.c
+@@ -730,6 +730,60 @@
+ 	}
+ }
+ 
++/* Convert whole rows of roi->width pixels to AVC444v2. RGBToAVC444YUVv2 puts the V half of the
++ * auxiliary view at roi->width / 2, and clients read it at half the 32 aligned width
++ * (MS-RDPEGFX 3.3.8.3.3), so a frame whose width is not a multiple of 32 is converted at the
++ * aligned width: a few rows at a time from a copy that repeats the last pixel of each row. The
++ * planes must hold the aligned width. */
++WINPR_ATTR_NODISCARD
++static BOOL yuv444v2_encode_rows(primitives_t* prims, const BYTE* WINPR_RESTRICT pSrc,
++                                 DWORD SrcFormat, UINT32 nSrcStep, BYTE* pYUVLumaData[3],
++                                 BYTE* pYUVChromaData[3], const UINT32 iStride[3],
++                                 const prim_size_t* roi)
++{
++	const size_t rowsPerCopy = 16;
++	const size_t bpp = FreeRDPGetBytesPerPixel(SrcFormat);
++	const UINT32 alignedWidth = (roi->width + 31u) & ~31u;
++
++	if (alignedWidth == roi->width)
++		return prims->RGBToAVC444YUVv2(pSrc, SrcFormat, nSrcStep, pYUVLumaData, iStride,
++		                               pYUVChromaData, iStride, roi) == PRIMITIVES_SUCCESS;
++	if (bpp == 0)
++		return FALSE;
++
++	const size_t copyStep = bpp * alignedWidth;
++	BYTE* copy = winpr_aligned_malloc(copyStep * rowsPerCopy, 32);
++	if (!copy)
++		return FALSE;
++
++	BOOL rc = TRUE;
++	for (size_t y = 0; rc && (y < roi->height); y += rowsPerCopy)
++	{
++		const size_t rows = MIN(rowsPerCopy, roi->height - y);
++		for (size_t r = 0; r < rows; r++)
++		{
++			const BYTE* src = &pSrc[(y + r) * nSrcStep];
++			BYTE* dst = &copy[r * copyStep];
++			const BYTE* last = &src[bpp * (roi->width - 1)];
++			memcpy(dst, src, bpp * roi->width);
++			for (size_t x = roi->width; x < alignedWidth; x++)
++				memcpy(&dst[bpp * x], last, bpp);
++		}
++
++		/* y is even, so the chroma rows start at y / 2 */
++		BYTE* luma[3] = { &pYUVLumaData[0][y * iStride[0]], &pYUVLumaData[1][y / 2 * iStride[1]],
++			              &pYUVLumaData[2][y / 2 * iStride[2]] };
++		BYTE* chroma[3] = { &pYUVChromaData[0][y * iStride[0]],
++			                &pYUVChromaData[1][y / 2 * iStride[1]],
++			                &pYUVChromaData[2][y / 2 * iStride[2]] };
++		const prim_size_t part = { .width = alignedWidth, .height = (UINT32)rows };
++		rc = prims->RGBToAVC444YUVv2(copy, SrcFormat, (UINT32)copyStep, luma, iStride, chroma,
++		                             iStride, &part) == PRIMITIVES_SUCCESS;
++	}
++	winpr_aligned_free(copy);
++	return rc;
++}
++
+ static void CALLBACK yuv444v2_encode_work_callback(PTP_CALLBACK_INSTANCE instance, void* context,
+                                                    PTP_WORK work)
+ {
+@@ -775,9 +829,8 @@
+ 		const size_t offset = 1ULL * param->rect.top / 2 * param->iStride[2] + param->rect.left / 2;
+ 		pYUVChromaData[2] = &param->pYUVChromaData[2][offset];
+ 	}
+-	if (prims->RGBToAVC444YUVv2(src, param->SrcFormat, param->nSrcStep, pYUVLumaData,
+-	                            param->iStride, pYUVChromaData, param->iStride,
+-	                            &roi) != PRIMITIVES_SUCCESS)
++	if (!yuv444v2_encode_rows(prims, src, param->SrcFormat, param->nSrcStep, pYUVLumaData,
++	                          pYUVChromaData, param->iStride, &roi))
+ 	{
+ 		WLog_ERR(TAG, "error when decoding lines");
+ 	}
+@@ -936,16 +989,18 @@
+ 			return FALSE;
+ 	}
+ 
+-	if (!context || !regionRects)
++	if (!context || !regionRects || !iStride)
+ 		return FALSE;
+ 
+ 	/* AVC444v2 puts the chroma detail of a row into the two halves of the auxiliary view
+ 	 * (MS-RDPEGFX 3.3.8.3.3): U into the left half at x / 2, V into the right half at
+-	 * width / 2 + x / 2. RGBToAVC444YUVv2 places the right half at roi->width / 2 from the
+-	 * left one, which is only width / 2 when the region spans the whole width; for a narrower
+-	 * region (the shadow server encodes what changed) it wrote the chroma detail into the wrong
+-	 * columns, and the client showed smeared, blocky colours. Convert whole rows: which parts of
+-	 * the frame are sent is still decided by the change detection afterwards. */
++	 * width / 2 + x / 2, the width rounded up to a multiple of 32 (yuv444v2_encode_rows), so
++	 * the planes must hold that many columns. RGBToAVC444YUVv2 places the right half at
++	 * roi->width / 2 from the left one, which is only width / 2 when the region spans the whole
++	 * width; for a narrower region (the shadow server encodes what changed) it wrote the chroma
++	 * detail into the wrong columns, and the client showed smeared, blocky colours. Convert
++	 * whole rows: which parts of the frame are sent is still decided by the change detection
++	 * afterwards. */
+ 	RECTANGLE_16 stackRects[8] = WINPR_C_ARRAY_INIT;
+ 	RECTANGLE_16* rows = stackRects;
+ 	if (numRegionRects > ARRAYSIZE(stackRects))
+@@ -955,16 +1010,29 @@
+ 			return FALSE;
+ 	}
+ 
++	BOOL rc = TRUE;
+ 	for (UINT32 x = 0; x < numRegionRects; x++)
+ 	{
+ 		rows[x] = regionRects[x];
+ 		rows[x].left = 0;
+ 		rows[x].right = (UINT16)MIN(UINT16_MAX, MAX(context->width, regionRects[x].right));
++
++		const UINT32 alignedWidth = (rows[x].right + 31u) & ~31u;
++		if ((iStride[0] < alignedWidth) || (iStride[1] < alignedWidth / 2) ||
++		    (iStride[2] < alignedWidth / 2))
++		{
++			WLog_ERR(TAG,
++			         "AVC444v2 needs planes of %" PRIu32 " columns for a width of %" PRIu16
++			         ", got strides %" PRIu32 ", %" PRIu32 ", %" PRIu32,
++			         alignedWidth, rows[x].right, iStride[0], iStride[1], iStride[2]);
++			rc = FALSE;
++			break;
++		}
+ 	}
+ 
+-	const BOOL rc =
+-	    pool_encode(context, yuv444v2_encode_work_callback, pSrcData, nSrcStep, SrcFormat, iStride,
+-	                pYUVLumaData, pYUVChromaData, rows, numRegionRects);
++	if (rc)
++		rc = pool_encode(context, yuv444v2_encode_work_callback, pSrcData, nSrcStep, SrcFormat,
++		                 iStride, pYUVLumaData, pYUVChromaData, rows, numRegionRects);
+ 	if (rows != stackRects)
+ 		free(rows);
+ 	return rc;

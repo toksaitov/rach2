@@ -52,6 +52,10 @@ ARCH != od -An -tx1 -j4 -N1 /bin/cc | sed -e 's/^ *01$$/i686/' -e 's/^ *02$$/x86
 
 include sources.mk
 
+# The source lists of the parts that register themselves (sys/component.h),
+# which sources.mk includes.
+COMPONENT_MKS = sys/proc/cgroup/sources.mk sys/fs/cgroup2/sources.mk sys/proc/controllers/sources.mk sys/proc/device-bpf/sources.mk sys/fs/fuse/sources.mk sys/fs/virtiofs/sources.mk sys/fs/overlay/sources.mk sys/network/veth/sources.mk sys/network/bridge/sources.mk sys/network/filter/sources.mk sys/network/conntrack/sources.mk sys/network/nat/sources.mk sys/io/uring/sources.mk
+
 OBJS = $(ASM_SRC:.s=.o) $(C_SRC:.c=.o) $(ACPICA_C_SRC:.c=.o)
 
 # The link lands in kernel.new and is renamed only on success, so a failed
@@ -67,7 +71,7 @@ $(ACPICA)/.unpacked: $(ACPICA).tar.bz2
 	tar -xmojf $(ACPICA).tar.bz2 -C $(ACPICA)
 	touch $@
 
-kernel.objs: guest.mk sources.mk sys/arch/$(ARCH)/sources.mk sys/arch/x86/sources.mk sys/acpi/sources.mk sys/drm/sources.mk sys/drm/pc.mk sys/drm/i915/sources.mk sys/dmabuf/sources.mk sys/virtio/sources.mk sys/arch/x86/iommu/sources.mk
+kernel.objs: guest.mk sources.mk sys/arch/$(ARCH)/sources.mk sys/arch/x86/sources.mk sys/acpi/sources.mk sys/drm/sources.mk sys/drm/pc.mk sys/drm/i915/sources.mk sys/dmabuf/sources.mk sys/virtio/sources.mk sys/arch/x86/iommu/sources.mk $(COMPONENT_MKS)
 	printf '%s\n' $(OBJS) > kernel.objs.new
 	mv kernel.objs.new kernel.objs
 

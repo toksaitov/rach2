@@ -1,4 +1,4 @@
-.Dd November 19, 2026
+.Dd December 17, 2026
 .Dt E2FSCK 8
 .Os
 .Sh NAME
@@ -91,7 +91,9 @@ With
 .Ql rach2.fsck= Ns Ar UUID Ns Op , Ns Ar UUID ...
 it checks only the volumes of those UUIDs and then restarts the machine,
 which is how an installed system whose kernel left a volume read-only
-for e2fsck has it checked at boot, as a Linux distribution does.
+for e2fsck has it checked at boot, as a Linux distribution does, and how
+it has the next restart mend what the kernel kept for e2fsck on a volume
+it mounted writable.
 See
 .Xr recovery 7
 and
@@ -103,7 +105,9 @@ runs
 .Ql e2fsck -f -n DEVICE .
 On a nonzero status it reports
 .Ql e2fsck -f -p DEVICE
-as the repair command, without running it.
+as the repair command, and
+.Ql e2fsck -f -y DEVICE
+for what that leaves at status 4, without running either.
 .Pp
 .Xr growroot 8
 first runs
@@ -232,6 +236,22 @@ intervention.
 Ask no questions.
 If further action is needed, describe the problem and include 4 in the
 exit status.
+With Rach2's
+.Pa /etc/e2fsck.conf ,
+this also mends what a power cut leaves on a volume without a journal:
+it reconnects to
+.Pa /lost+found
+an unconnected directory and an unattached inode; of a directory with two
+names it clears the entry it meets second and sets
+.Pa ..
+to the directory of the name that stays; and it sets an extended attribute
+block's reference count to the number of inodes that name it.
+A fault that upstream's
+.Fl p
+leaves for a person, such as an indirect block that holds a file's bytes
+or a directory block that is not one, still includes 4 in the exit status;
+.Fl y
+mends it.
 .It Fl r
 Do nothing; retained for compatibility.
 .It Fl t
@@ -261,7 +281,12 @@ The recovery image's checker.
 .It Pa /proc/mounts
 The mount table.
 .It Pa /etc/e2fsck.conf
-Configuration file; absent from the recovery image.
+Configuration file.
+The recovery image and the GNU root have one that lets
+.Fl p
+mend what a power cut leaves, as
+.Fl p
+above describes.
 .El
 .Sh EXIT STATUS
 The exit status is the sum of the applicable values:

@@ -5,6 +5,7 @@
 
 #include "../../klog.h"
 #include "packet.h"
+#include "sockfilter.h"
 #include "socket.h"
 #include "../net.h"
 #include "../ethernet/ethernet.h"
@@ -171,6 +172,7 @@ int packet_snapshot(struct packet_row **rows)
     for (b = packets; b && n < room; b = b->next) {
         out[n].refs = b->sock->refcount;
         out[n].protocol = b->sock->protocol;
+        out[n].raw = b->sock->made_raw;
         out[n].ifindex = b->ifindex;
         out[n].rmem = b->sock->rq.bytes;
         out[n].uid = b->sock->uid;
@@ -227,14 +229,51 @@ void packet_flush(struct socket *sock)
     net_unlock(flags);
 }
 
+/**
+ * The bytes of the frame of `frame_len` bytes at `frame` that the filter of
+ * `sock` (sockfilter.h) keeps, from byte `off`, where what the socket reads
+ * begins, as Linux's packet_rcv runs it, with `meta`'s interface and type:
+ * -1 to drop it, else at most the bytes from `off` on.
+ */
+static int32_t packet_filter(const struct socket *sock, const struct sock_dgram *meta,
+                             const uint8_t *frame, uint16_t frame_len, uint32_t off)
+{
+    struct sock_filter_pkt pkt;
+    uint32_t keep, len = frame_len - off;
+
+    if (!sock->filter) {
+        return (int32_t)len;
+    }
+    k_memset(&pkt, 0, sizeof(pkt));
+    pkt.data = frame + off;
+    pkt.len = len;
+    pkt.net = frame + ETH_HDR_SIZE;
+    pkt.net_len = (uint32_t)(frame_len - ETH_HDR_SIZE);
+    pkt.ll = frame;
+    pkt.ll_len = frame_len;
+    pkt.protocol = meta->llproto;
+    pkt.pkttype = meta->pkttype;
+    pkt.hatype = PACKET_HATYPE_ETHER;
+    pkt.ifindex = meta->info.ifindex;
+    keep = sock_filter_run(sock->filter, &pkt);
+    if (keep == 0) {
+        return -1;
+    }
+    return (int32_t)(keep < len ? keep : len);
+}
+
 /** The receive path runs with interrupts off, so the list and the queues
- * are touched without taking `net_lock`. A frame past the queue's budget is
- * dropped, the newest, keeping the unread ones in order. */
+ * are touched without taking `net_lock`. A frame the socket's filter drops
+ * is not counted (`packet_filter`), and one past the queue's budget is
+ * dropped, the newest, keeping the unread ones in order, and counted in the
+ * socket's `drops` for SO_RXQ_OVFL. An interface of IP datagrams (`l3`) has
+ * no link header, so a SOCK_RAW socket reads the datagram alone there. */
 void packet_rx(struct netdev *nd, uint16_t ethertype, const uint8_t *frame, uint16_t frame_len)
 {
     struct sock_dgram meta;
     struct packet_binding *b;
     int arrived_on = nd ? nd->index : 0;
+    int32_t keep;
 
     if (frame_len < ETH_HDR_SIZE) {
         return;
@@ -250,14 +289,21 @@ void packet_rx(struct netdev *nd, uint16_t ethertype, const uint8_t *frame, uint
     meta.llproto = ethertype;
 
     for (b = packets; b; b = b->next) {
-        if (b->sock->protocol != ethertype) {
+        uint32_t off = b->sock->made_raw && !(nd && nd->l3) ? 0 : ETH_HDR_SIZE;
+
+        if (b->sock->protocol != ethertype && b->sock->protocol != ETH_TYPE_ALL) {
             continue;
         }
         if (b->ifindex != 0 && b->ifindex != arrived_on) {
             continue;
         }
-        if (!sock_dgq_put(&b->sock->rq, b->sock->rcvbuf, &meta, frame + ETH_HDR_SIZE,
-                          (uint32_t)(frame_len - ETH_HDR_SIZE))) {
+        keep = packet_filter(b->sock, &meta, frame, frame_len, off);
+        if (keep < 0) {
+            continue;
+        }
+        meta.info.drops = b->sock->drops;
+        if (!sock_dgq_put(&b->sock->rq, b->sock->rcvbuf, &meta, frame + off, (uint32_t)keep)) {
+            b->sock->drops++;
             b->q.dropped++;
             if (!b->q.reported) {
                 b->q.reported = 1;
@@ -354,18 +400,38 @@ int packet_last_addr(struct socket *sock, uint8_t *sll)
     return PACKET_SLL_LEN;
 }
 
+/**
+ * Give `nd` what a SOCK_RAW socket sends, the `len` bytes at `data`: an
+ * Ethernet frame whole, or on an interface of IP datagrams (`l3`) a datagram,
+ * whose type is its version's, else `ethertype`. Returns what `ethernet_tx`
+ * returns, or -EINVAL for a frame shorter than its header. The caller holds
+ * `net_lock`.
+ */
+static int packet_tx_raw(struct netdev *nd, uint16_t ethertype, const uint8_t *data, uint32_t len)
+{
+    if (!nd->l3) {
+        return len < ETH_HDR_SIZE ? -EINVAL : ethernet_tx_frame(nd, data, (uint16_t)len);
+    }
+    if ((data[0] >> 4) == 4) {
+        ethertype = ETH_TYPE_IP;
+    } else if ((data[0] >> 4) == 6) {
+        ethertype = ETH_TYPE_IPV6;
+    }
+    return ethernet_tx(nd, nd->mac, ethertype, data, (uint16_t)len);
+}
+
 int packet_send(struct socket *sock, int ifindex, struct packet_dest dst, uint16_t ethertype,
                 const uint8_t *data, uint16_t len)
 {
-    uint32_t flags;
+    uint32_t flags, most;
     struct packet_binding *b;
     struct netdev *nd;
+    int rc;
 
-    if (len == 0 || len > ETH_MTU) {
-        return -EMSGSIZE;
+    if (len == 0) {
+        return sock->made_raw ? -EINVAL : -EMSGSIZE;
     }
-    if (ethertype != ETH_TYPE_IP && ethertype != ETH_TYPE_ARP && ethertype != ETH_TYPE_IPV6 &&
-        ethertype != ETH_TYPE_PAE) {
+    if (ethertype == 0 && !sock->made_raw) {
         return -EINVAL;
     }
     if (ifindex != 0 && (!net_ns_seen() || !netdev_by_index(ifindex))) {
@@ -377,22 +443,26 @@ int packet_send(struct socket *sock, int ifindex, struct packet_dest dst, uint16
         ifindex = b->ifindex;
     }
     nd = ifindex != 0 ? netdev_by_index(ifindex) : netdev_first();
-    if (!nd) {
-        net_unlock(flags);
-        return -ENETDOWN;
+    rc = (int)len;
+    if (!nd || !nd->up) {
+        rc = -ENETDOWN;
+    } else if (!sock->made_raw && dst.len < (uint32_t)NETDEV_ADDR_LEN(nd)) {
+        rc = -EINVAL;
+    } else {
+        most = (uint32_t)nd->mtu + (sock->made_raw && !nd->l3 ? ETH_HDR_SIZE : 0u);
+        if (len > most) {
+            rc = -EMSGSIZE;
+        }
     }
-    if (dst.len < (uint32_t)NETDEV_ADDR_LEN(nd)) {
-        net_unlock(flags);
-        return -EINVAL;
-    }
-    if (len > nd->mtu) {
-        net_unlock(flags);
-        return -EMSGSIZE;
-    }
-    if (ethernet_tx(nd, nd->l3 ? nd->mac : dst.addr, ethertype, data, len) != NETDEV_TX_OK) {
-        net_unlock(flags);
-        return -ENETDOWN;
+    if (rc > 0) {
+        int sent = sock->made_raw
+                       ? packet_tx_raw(nd, ethertype, data, len)
+                       : ethernet_tx(nd, nd->l3 ? nd->mac : dst.addr, ethertype, data, len);
+
+        if (sent != NETDEV_TX_OK) {
+            rc = sent == -EINVAL ? -EINVAL : -ENOBUFS;
+        }
     }
     net_unlock(flags);
-    return (int)len;
+    return rc;
 }

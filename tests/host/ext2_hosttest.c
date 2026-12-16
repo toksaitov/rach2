@@ -3,7 +3,7 @@
  * cache, on volumes the host's mke2fs makes.
  *
  * host-tools: setidcheck mke2fs debugfs dumpe2fs e2fsck
- * host-deps: tests/host/compat/vfs_name_none.c
+ * host-deps: tests/host/compat/vfs_name_none.c rach2/sys/fs/dcache.c
  * host-deps: tests/host/compat/ext2_fixture.c tests/host/compat/command_host.c
  * host-deps: tools/etude/capture.c tools/etude/posix/exec.c
  * host-deps: tools/etude/posix/keeper.c tools/etude/posix/process.c
@@ -12,6 +12,7 @@
  * host-deps: rach2/sys/fs/ext2_alloc.c rach2/sys/fs/ext2_batch.c
  * host-deps: rach2/sys/fs/ext2_check.c rach2/sys/fs/ext2_dir.c
  * host-deps: rach2/sys/fs/ext2_file.c rach2/sys/fs/ext2_acl.c
+ * host-deps: rach2/sys/fs/posixacl.c
  * host-deps: rach2/sys/fs/ext2.c rach2/sys/fs/bcache.c rach2/sys/fs/fatcommon.c
  * host-deps: rach2/sys/block/chain.c rach2/sys/fs/fd.c rach2/sys/fs/lock.c
  * host-deps: rach2/sys/fs/sleeplock.c tests/host/compat/park_host.c
@@ -44,6 +45,7 @@
 #include "../../rach2/sys/fs/ext2.h"
 #include "../../rach2/sys/fs/ext2xattr.h"
 #include "../../rach2/sys/fs/bcache.h"
+#include "../../rach2/sys/fs/dcache.h"
 #include "../../rach2/sys/fs/sleeplock.h"
 #include "../../rach2/sys/lib/kerrno.h"
 #include "../../rach2/sys/proc/process.h"
@@ -1005,7 +1007,7 @@ static int mount_options(uint32_t flags, const char *options)
     mnt.type = &vfs_ext2_type;
     mnt.dev = &dev;
     mnt.flags = flags;
-    snprintf(mnt.source, sizeof(mnt.source), "test");
+    mnt.source = "test";
     mnt.ns.holder = -1;
     sleep_lock_init(&mnt.rename, &rename_record, 0);
     return vfs_ext2_type.mount(&mnt, &dev, flags, options);
@@ -1027,6 +1029,13 @@ static int mount_image(void)
 static int mount_ro(void)
 {
     return mount_flags(VFS_MS_RDONLY);
+}
+
+/** The model never holds a different mount's namespace lock. */
+int vfs_ns_held_other(const struct vfs_mount *m)
+{
+    (void)m;
+    return 0;
 }
 
 /** Drop the root and unmount, when a mount is up. */
@@ -3346,14 +3355,17 @@ static void order_row_under(uint32_t buffers, int cross_calls, uint32_t first)
  * A mount without `sync` or `dirsync` writes back: creates and writes leave
  * the new inodes, the root's entries and the files' data dirty in the
  * cache, each entry ordered after the table block that holds its inode
- * (`inode_commit`), and send the device nothing. A remove writes the
- * root's block at once, as Linux's `ext2_handle_dirsync` writes a
- * directory's pages (`dir_commit`), and so first the table block its new
- * names wait for, with both inodes in use there, so that a stop never
- * leaves an entry naming a zeroed inode. The disk is flushed between the
- * table and the directory block to keep that order through power loss. An
- * fsync writes the rest and flushes the disk, and the volume unmounts clean.
- * The device is marked write-through, so that a write sent without
+ * (`inode_commit`), and send the device nothing. A remove of a name the
+ * device has, here one a sync put there, writes the root's block at once,
+ * as Linux's `ext2_handle_dirsync` writes a directory's pages
+ * (`dir_commit`), and so first the table block its new names wait for, with
+ * both inodes in use there, so that a stop never leaves an entry naming a
+ * zeroed inode. A remove of a new name the device never had writes nothing
+ * (`name_unwritten`), which `async_lock_flush_row` counts. The disk is
+ * flushed before the table block, which waits for the bitmaps, and between
+ * it and the directory block, to keep that order through power loss. An
+ * fsync writes the rest and flushes the disk, and the volume unmounts
+ * clean. The device is marked write-through, so that a write sent without
  * `BLOCK_REQ_NOFLUSH` would count as a flush; the removed file's inode and
  * blocks are freed at its last put.
  */
@@ -3361,7 +3373,8 @@ static uint64_t node_table_lba(void *node, uint32_t *slot);
 
 /** Whether the writes `wlog[from, to)` hold the table block of `node`'s
  * inode, with that inode in use, before the first write of the root's block
- * `root`, with the remove's one flush between the two writes. */
+ * `root`, with one of the remove's two flushes before each of the two
+ * writes. */
 static int inode_before_name(void *node, int from, int to, uint64_t root)
 {
     uint32_t slot = 0;
@@ -3381,8 +3394,8 @@ static int inode_before_name(void *node, int from, int to, uint64_t root)
         return 0;
     }
     p = wlog_data[t] + slot;
-    return (p[0] | p[1] << 8) != 0 && (p[26] | p[27] << 8) != 0 && flush_n == 1 &&
-           t < flush_log[0] && flush_log[0] <= r;
+    return (p[0] | p[1] << 8) != 0 && (p[26] | p[27] << 8) != 0 && flush_n == 2 &&
+           flush_log[0] <= t && t < flush_log[1] && flush_log[1] <= r;
 }
 
 static void default_mount_row(void)
@@ -3407,13 +3420,16 @@ static void default_mount_row(void)
     dev.flags |= BLOCK_WRITE_THROUGH;
     memset(block, 0x5a, sizeof(block));
     f0 = wlog_n;
-    f = make_file(mnt.root, "plain", &rc);
-    g = f ? make_file(mnt.root, "gone", &rc) : 0;
-    check(f && g && write_at(f, block, sizeof(block), 0) == 0 &&
-              write_at(g, block, sizeof(block), 0) == 0 && wlog_n == f0,
-          "two creates and writes of three blocks to each send the device nothing");
+    g = make_file(mnt.root, "gone", &rc);
+    check(g && write_at(g, block, sizeof(block), 0) == 0 && wlog_n == f0,
+          "a create and a write of three blocks send the device nothing");
+    check(g && OPS->sync(&mnt) == 0, "and a sync puts the file's name on the device");
+    wlog_reset();
+    f = g ? make_file(mnt.root, "plain", &rc) : 0;
+    check(f && write_at(f, block, sizeof(block), 0) == 0 && wlog_n == 0,
+          "a second create and write of three blocks send the device nothing");
     g1 = wlog_n;
-    check(g && OPS->unlink(&mnt, mnt.root, "gone") == 0, "and the remove of one");
+    check(g && OPS->unlink(&mnt, mnt.root, "gone") == 0, "and the remove of the synced name");
     entries = inode_before_name(f, g1, wlog_n, root) && inode_before_name(g, g1, wlog_n, root);
     if (g) {
         OPS->put(&mnt, g);
@@ -3422,8 +3438,8 @@ static void default_mount_row(void)
     for (i = 0; i < wlog_n; i++) {
         entries = entries && wlog_count[i] % 8 == 0;
     }
-    check(entries, "the remove sends the table block of both new inodes, in use, before the "
-                   "root's entries, with a flush between them, on a mount without dirsync");
+    check(entries, "the remove sends the table block of both inodes, in use, before the "
+                   "root's entries, with a flush before each, on a mount without dirsync");
     flushes = flush_n;
     check(f && OPS->fsync(&mnt, 0) == 0 && wlog_n > 0 && flush_n > flushes,
           "and an fsync writes them and flushes the disk");
@@ -6611,22 +6627,19 @@ static int copy_file(const char *src, const char *dst)
  * Whether the mount's check accepts a copy of the crash state in `img`: a
  * writable mount whose check finds no fault, or, where `counts_written`
  * says the sequence writes counts apart from their entries, only a fault
- * the order writes in more than one step, a link count after its entry or
- * a directory's two entries and its `..` across a move, which mounts the
- * volume read-only for e2fsck. A file's size or `i_blocks` behind its
- * pointers the check keeps for e2fsck, a bit behind a pointer it sets, and
- * an empty directory whose inode and entry a mkdir or an rmdir writes
- * apart, which leaves it unnamed with its `..` naming its live parent, it
- * sets to a count of 0, so none of them is a fault.
+ * the order writes in more than one step, a link count after its entry,
+ * which mounts the volume read-only for e2fsck. Of a moved directory's two
+ * names the check clears the one its `..` does not name. A file's size or
+ * `i_blocks` behind its pointers the check keeps for e2fsck, a bit behind a
+ * pointer it sets, and an empty directory whose inode and entry a mkdir or an
+ * rmdir writes apart, which leaves it unnamed with its `..` naming its live
+ * parent, it sets to a count of 0, so none of them is a fault.
  */
 static int check_accepts(const char *img, uint64_t bytes, int counts_written)
 {
     static const char *const counts[] = {
         "a link count that does not match its names",
-        "a directory link count that does not match its entries",
         "named twice with one link",
-        "a directory with two parents",
-        "a second entry that is not the parent",
     };
     int ok, faulted, i;
 
@@ -7104,10 +7117,11 @@ static void entry_rows(void)
  * - a regular file's size or i_blocks behind its pointers is kept for
  *   e2fsck, counted, with the error bit set;
  * - each fault (a block claimed twice, a reached inode marked free, wrong
- *   link counts, a directory with two parents, a directory's i_blocks that
- *   does not match its pointers, an entry of the wrong form, a block of the
- *   volume's tables marked free) is named and mounts read-only with the
- *   error bit set, so that nothing is allocated or freed before e2fsck;
+ *   link counts, two names and the `..` of neither, a directory's
+ *   i_blocks that does not match its pointers, an entry of the wrong form, a
+ *   block of the volume's tables marked free) is named and mounts read-only
+ *   with the error bit set, so that nothing is allocated or freed before
+ *   e2fsck;
  * - a live orphan whose bit is clear has its bit set, an orphan
  *   directory's entries count as names, and its `..` must name the root
  *   or another orphan directory (`orphan_rows`);
@@ -7115,6 +7129,8 @@ static void entry_rows(void)
  *   type than its inode has the type set, as `e2fsck -p` repairs both, and
  *   the volume mounts writable, while an entry naming a live inode of no
  *   kind mounts read-only, whatever its type byte (`entry_rows`);
+ * - of a directory's two names one is cleared and the volume mounts writable
+ *   (`twice_rows`);
  * - a read-only mount runs no check and writes nothing.
  */
 static int lost_block_reported(void)
@@ -7674,7 +7690,8 @@ static void orphan_parent_row(const char *img, long ino, long links);
 static void orphan_reached_row(const char *img);
 static void orphan_free_parent_row(const char *img, long links);
 static void orphan_tree_row(const char *img, long links);
-static void orphan_full_row(const char *img);
+static void orphan_full_row(const char *img, long ino);
+static void orphan_moved_row(const char *img, long links, int first);
 static void orphan_cleared_row(const char *img, long links);
 static void orphan_holes_row(const char *img, long links);
 static void orphan_adopted_row(const char *img, long ino, long links);
@@ -7707,9 +7724,15 @@ static void orphan_named_row(const char *img, long blk, long ino, long links);
  *   rm -rf of the tree cut off before either count reached the disk leaves
  *   them, must have both counts set to 0;
  * - an orphan directory holding a name whose `..` names /p, an empty
- *   directory named from the root, must stop the check, since no operation
- *   leaves it and an rmdir of /p would free an inode the kept directory
- *   names;
+ *   directory named from the root, as a stop leaves a new directory whose
+ *   entry reached the disk before its own name, with its count raised for a
+ *   subdirectory whose name did not, must have the count set to 2 and its
+ *   `..` to the root, so that an rmdir of /p frees no inode the kept
+ *   directory names;
+ * - the orphan directory /o, which names x, whose `..` names /p, a directory
+ *   named from the root that does not name it, as a rename into a new
+ *   directory cut off before that one's name leaves it, must have the `..` of
+ *   x set to /o and /o's count to 3, whichever the check reaches first;
  * - an orphan directory whose only entry but . and .. names an inode
  *   zeroed with its bit clear must have the entry cleared and its count
  *   set to 0, as a second mount would find it;
@@ -7748,7 +7771,9 @@ static void orphan_rows(void)
     orphan_reached_row(img);
     orphan_free_parent_row(img, links);
     orphan_tree_row(img, links);
-    orphan_full_row(img);
+    orphan_full_row(img, ino);
+    orphan_moved_row(img, links, 0);
+    orphan_moved_row(img, links, 1);
     orphan_cleared_row(img, links);
     orphan_holes_row(img, links);
     orphan_adopted_row(img, ino, links);
@@ -7800,6 +7825,173 @@ static void poke_dotdot(const char *img, long blk, long ino)
     b[2] = (unsigned char)(ino >> 16);
     b[3] = (unsigned char)(ino >> 24);
     poke(img, blk * 4096 + 12, b, 4);
+}
+
+/** Check that the volume in `img`, whose directory /dir/sub has a second
+ * name `other`, mounts writable with one of the two cleared, in the
+ * directory `in`, and the other naming the directory still: `gone` of them,
+ * or either when it is NULL; and that the unmount leaves it clean. */
+static void twice_on(const char *img, uint64_t bytes, const char *other, const char *in,
+                     const char *gone, const char *what)
+{
+    const char *const names[2] = {"/dir/sub", other};
+    char line[128], script[64];
+    int i, err, rc, left = 0, right = 1;
+    void *n;
+
+    snprintf(script, sizeof(script), "stat %s", in);
+    snprintf(line, sizeof(line), ": a directory with two names, the one in directory %ld cleared\n",
+             debugfs_number(img, script, "Inode: "));
+    use_image(img, bytes);
+    check_log[0] = 0;
+    rc = mount_rw();
+    if (rc != 0 || (mnt.flags & VFS_MS_RDONLY) != 0 || !strstr(check_log, line)) {
+        printf("  mount %d, flags 0x%x, check: %s", rc, (unsigned)mnt.flags, check_log);
+        check(0, what);
+    } else {
+        check(1, what);
+    }
+    if (rc != 0) {
+        return;
+    }
+    for (i = 0; i < 2; i++) {
+        n = walk(names[i], &err);
+        if (n) {
+            left++;
+            right = right && !(gone && streq(names[i], gone));
+            OPS->put(&mnt, n);
+        }
+    }
+    check(left == 1 && right, "and one name of the directory is left, the one its `..` bears out");
+    check(unmount_rw() == 0 && disk_state(img) == 1 && e2fsck_clean(img),
+          "and the unmount leaves the volume valid and clean");
+}
+
+/** Check that the volume in `img`, dirty, mounts writable with the `..` of
+ * each of the `n` directories `path` set to the directory that names it, and
+ * that after the unmount the check of another mount finds nothing to set;
+ * with `clean`, that `e2fsck -fn` finds nothing either. */
+static void given_on(const char *img, uint64_t bytes, const char *const *path, int n, int clean,
+                     const char *what)
+{
+    char line[2][128], script[64];
+    int i, err, rc, ok;
+    void *node;
+
+    for (i = 0; i < n; i++) {
+        int end = (int)strlen(path[i]);
+        long ino, up;
+
+        snprintf(script, sizeof(script), "stat %s", path[i]);
+        ino = debugfs_number(img, script, "Inode: ");
+        while (path[i][end - 1] != '/') {
+            end--;
+        }
+        snprintf(script, sizeof(script), "stat %.*s", end - 1, path[i]);
+        up = debugfs_number(img, script, "Inode: ");
+        snprintf(line[i], sizeof(line[i]),
+                 "inode %ld: its .. not the directory that names it, set to %ld\n", ino, up);
+    }
+    use_image(img, bytes);
+    check_log[0] = 0;
+    rc = mount_rw();
+    ok = rc == 0 && (mnt.flags & VFS_MS_RDONLY) == 0;
+    for (i = 0; i < n; i++) {
+        ok = ok && strstr(check_log, line[i]) != 0;
+    }
+    if (!ok) {
+        printf("  mount %d, flags 0x%x, check: %s", rc, (unsigned)mnt.flags, check_log);
+    }
+    check(ok, what);
+    if (rc != 0) {
+        return;
+    }
+    for (i = 0; i < n; i++) {
+        node = walk(path[i], &err);
+        check(node != 0, "and the directory keeps its one name");
+        if (node) {
+            OPS->put(&mnt, node);
+        }
+    }
+    check(unmount_rw() == 0 && (!clean || (disk_state(img) == 1 && e2fsck_clean(img))),
+          "and the unmount leaves the volume as e2fsck accepts it");
+    check_log[0] = 0;
+    rc = mount_rw();
+    check(rc == 0 && (mnt.flags & VFS_MS_RDONLY) == 0 && !strstr(check_log, "set to"),
+          "and the next mount finds nothing more to set");
+    if (rc == 0) {
+        check(unmount_rw() == 0, "and unmounts");
+    }
+}
+
+/**
+ * The stops in a directory's rename that leave it one name and a `..` that
+ * names another directory: one that holds no entry for it, one such below
+ * another, which takes the check a walk for each, and one no path reaches,
+ * which holds the old name still. `blk` is /dir/sub's block and `to` /many's
+ * inode.
+ */
+static void given_rows(const char *img, long blk, long to)
+{
+    static const char *const one[] = {"/dir/sub"}, *const two[] = {"/dir/sub", "/dir/sub/in"},
+                             *const moved[] = {"/many/twice"};
+    uint64_t bytes = dirty_image(img, "");
+    long in;
+
+    poke_dotdot(img, blk, to);
+    given_on(img, bytes, one, 1, 1,
+             "a directory with one name and the `..` of another has it set, the volume writable");
+    bytes = dirty_image(img, "link /dir/sub /many/twice\nunlink /dir/sub\n");
+    given_on(img, bytes, moved, 1, 1, "and so has one moved whose parents' counts are behind it");
+    bytes = dirty_image(img, "mkdir /dir/sub/in\n");
+    in = debugfs_number(img, "blocks /dir/sub/in", "");
+    if (in <= 0) {
+        check(0, "the directory below the directory is made");
+        return;
+    }
+    poke_dotdot(img, blk, to);
+    poke_dotdot(img, in, to);
+    given_on(img, bytes, two, 2, 1, "and so has one below another, in a second walk");
+    bytes = dirty_image(img, "link /dir/sub /many/twice\nsif /many links_count 3\nunlink /dir\n");
+    given_on(img, bytes, moved, 1, 0,
+             "and so has one whose old name is in a directory no path reaches");
+}
+
+/**
+ * The stops in a directory's rename that leave it two names: with its `..`
+ * naming the parent it leaves, the one it moves to, and the one directory
+ * that holds both names. With a `..` of neither it is a fault. Then those
+ * that leave it one name (`given_rows`).
+ */
+static void twice_rows(void)
+{
+    static const char moved[] = "link /dir/sub /many/twice\nsif /many links_count 3\n";
+    const char *img = fix_path("twice.ext2");
+    uint64_t bytes = dirty_image(img, moved);
+    long blk = debugfs_number(img, "blocks /dir/sub", "");
+    long to = debugfs_number(img, "stat /many", "Inode: ");
+
+    if (blk <= 0 || to <= 0) {
+        check(0, "the directory of the rows with two names is made");
+        return;
+    }
+    twice_on(img, bytes, "/many/twice", "/many", "/many/twice",
+             "a directory moved but for its `..` loses its new name, the volume writable");
+    bytes = dirty_image(img, moved);
+    poke_dotdot(img, blk, to);
+    twice_on(img, bytes, "/many/twice", "/dir", "/dir/sub",
+             "a directory moved but for its old name loses that, the volume writable");
+    bytes = dirty_image(img, "link /dir/sub /dir/twice\n");
+    twice_on(img, bytes, "/dir/twice", "/dir", 0,
+             "a directory with two names in one loses the second, the volume writable");
+    bytes = dirty_image(img, "link /dir/sub /dir/sub/up\n");
+    twice_on(img, bytes, "/dir/sub/up", "/dir/sub", "/dir/sub/up",
+             "a directory named below itself loses that name, the volume writable");
+    bytes = dirty_image(img, moved);
+    poke_dotdot(img, blk, 11);
+    fault_on(img, bytes, "a directory with two names and the .. of neither",
+             "a directory with two names and a `..` of neither mounts read-only");
+    given_rows(img, blk, to);
 }
 
 static void orphan_fix_on(const char *img, uint64_t bytes, const struct orphan_want *w,
@@ -7941,17 +8133,56 @@ static void orphan_tree_row(const char *img, long links)
                   "an rm -rf of a tree cut off mounts writable, each directory's count set to 0");
 }
 
-/** The seventh row of `orphan_rows`: the orphan directory /p/od, which
- * names /dir/big.bin as f, its name gone and /p's count lowered, whose
- * `..` names /p. */
-static void orphan_full_row(const char *img)
+/** The seventh row of `orphan_rows`: the orphan directory /p/od of three
+ * links, which names /dir/big.bin, inode `ino` of one link, as f, its name
+ * gone and /p's count lowered, whose `..` names /p. */
+static void orphan_full_row(const char *img, long ino)
 {
-    fault_row(img,
-              "mkdir /p\nmkdir /p/od\nln /dir/big.bin /p/od/f\nunlink /p/od\n"
-              "sif /p links_count 2\n",
-              "an orphan directory whose .. names no orphan directory",
-              "an orphan directory holding a name whose .. names a named directory mounts "
-              "read-only");
+    char line[96];
+    uint64_t bytes = dirty_image(img, "mkdir /p\nmkdir /p/od\nln /dir/big.bin /p/od/f\n");
+    struct orphan_want w = {{{0, 3, 2}, {0, 1, 2}}, 2, 1, "p"};
+
+    w.fix[0][0] = debugfs_number(img, "stat /p/od", "Inode: ");
+    w.fix[1][0] = ino;
+    if (w.fix[0][0] <= 0 ||
+        !debugfs_script(img, "sif /p/od links_count 3\nunlink /p/od\nsif /p links_count 2\n")) {
+        check(0, "the orphan directory of the full row is made");
+        return;
+    }
+    orphan_fix_on(img, bytes, &w,
+                  "an orphan directory holding a name whose .. names a named directory mounts "
+                  "writable");
+    snprintf(line, sizeof(line), "inode %ld: a directory no name reaches, its .. set to the root\n",
+             w.fix[0][0]);
+    check(strstr(check_log, line) != 0, "its `..` set to the root");
+}
+
+/** The rows of `orphan_rows` after the seventh: the orphan directory /o of
+ * two links, its name gone, which names x, made in /p, whose `..` names /p
+ * still; x is made before /o when `first` is set, so that the check reaches
+ * it as an orphan tree of its own. `links` is the root's count with neither. */
+static void orphan_moved_row(const char *img, long links, int first)
+{
+    char script[160], line[96];
+    uint64_t bytes = dirty_image(img, first ? "mkdir /p\nmkdir /p/x\nmkdir /o\n"
+                                            : "mkdir /o\nmkdir /p\nmkdir /p/x\n");
+    struct orphan_want w = {{{0, 2, 3}}, 1, 1, "p"};
+    long x = debugfs_number(img, "stat /p/x", "Inode: ");
+
+    w.fix[0][0] = debugfs_number(img, "stat /o", "Inode: ");
+    snprintf(
+        script, sizeof(script),
+        "link /p/x /o/x\nunlink /p/x\nsif /p links_count 2\nunlink /o\nsif / links_count %ld\n",
+        links + 1);
+    if (x <= 0 || w.fix[0][0] <= 0 || (x < w.fix[0][0]) != first || !debugfs_script(img, script)) {
+        check(0, "the orphan directories of the moved row are made");
+        return;
+    }
+    orphan_fix_on(img, bytes, &w,
+                  "a directory moved into an orphan one before its `..` mounts writable");
+    snprintf(line, sizeof(line), "inode %ld: its .. not the directory that names it, set to %ld\n",
+             x, w.fix[0][0]);
+    check(strstr(check_log, line) != 0, "its `..` set to the directory that names it");
 }
 
 /** The eighth row of `orphan_rows`: the orphan directory /od, its name
@@ -8241,8 +8472,7 @@ static void dirty_rows(void)
     count_rows();
     fault_row(img, "sif /dir/big.bin links_count 0\n", "a link count that does not match its names",
               "a named file with no link mounts read-only");
-    fault_row(img, "link /dir/sub /many/twice\nsif /many links_count 3\n",
-              "a directory with two parents", "a directory named twice mounts read-only");
+    twice_rows();
     kept_size_rows(img);
     bytes = build_image(img, 4096, 128, PROFILE, 16, "tree");
     root_block = debugfs_number(img, "blocks /", "");
@@ -10849,6 +11079,7 @@ static void time_rows(void)
 }
 
 #include "ext2_async_rows.h"
+#include "ext2_dir_hint_rows.h"
 
 /* The options that run some rows alone, each with the rows it runs. */
 static const struct {
@@ -10865,6 +11096,8 @@ static const struct {
     {"--groups-only", group_rows},
     {"--writes-only", write_lock_rows},
     {"--names-only", names_rows},
+    {"--dir-hints-only", dir_hint_rows},
+    {"--dir-scale-only", dir_hint_scale_row},
     {"--times-only", time_rows},
     {"--cache-partial-only", cache_partial_row},
     {"--xattr-only", xattr_rows},
@@ -10883,13 +11116,14 @@ static const struct {
     {"--tmpfile-stop-only", tmpfile_stop_rows},
     {"--dir-commit-only", dir_commit_rows},
     {"--mark-only", mark_rows},
+    {"--twice-only", twice_rows},
     {"--stop-only", stop_rows},
     {"--fence-only", fence_rows},
     {"--matrix-only", matrix_rows},
     {"--async-only", async_rows},
     {"--async-fsync-only", async_fsync_rows},
     {"--creates-only", async_create_row},
-    {"--flushes-only", async_flush_row},
+    {"--flushes-only", async_flush_rows},
 };
 
 /* The rows that walk a stop after each write, which run the longest: about
@@ -11055,6 +11289,7 @@ int main(int argc, char **argv)
     group_rows();
     write_lock_rows();
     names_rows();
+    dir_hint_rows();
     fence_rows();
     long_finish(pids);
 

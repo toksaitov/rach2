@@ -25,6 +25,8 @@ persistprobe a second boot of the same disk
 pstoreprobe a panic and the reset of the TCO watchdog the kernel left unfed, with ramoops.mem_address in RAM that QEMU keeps across system_reset; the Lenovo keeps its region on a trial boot of task 78-23
 pure64probe a kernel without the i386 ABI, built with IA32=0 or booted with ia32_emulation=0, which a running machine's kernel is not
 sockettest the count of the machine's UDP sockets, which no other process may change
+conntrackprobe fixed loopback ports and a clean connection table on a fresh boot
+nftprobe a fresh ruleset without a firewall manager changing it
 survivorprobe the designated init's exit and the debug shell's return
 tlsprobe set_thread_area and %gs of the i686 kernel
 ttyprobe lines and keys typed at the console, and its own window and screen
@@ -43,9 +45,17 @@ musl/kvmipimusl a load run by hand, many thousands of wakes of a halted vCPU, wh
 musl/punchmusl an empty disk the host formats before the boot and judges after it
 musl/pagecachemusl an empty disk the host formats before the boot, a machine of 1.5 GiB whose disk reads no other process moves, and a volume unmounted and written through a loop device
 musl/saltnoent a processor without RDSEED and RDRAND, by QEMU's -cpu qemu64
+musl/sockoptmusl fixed UDP and TCP ports, a TUN and rules that route by mark, which a running machine's other programs and its tailnet would share
 musl/sandboxmusl pivot_root, whose new root is a mount's root, as the test image's root is and a private root made by chroot is not
 musl/ndwatchmusl router advertisements sent on the card, eth0, and a second ndwatch on it, on a link of its own
+musl/vpnmusl routing rules and routes that take the traffic of the machine by its default route, and twenty TUNs, which a running machine's own connection would cross
+musl/netnsmusl TUNs made and moved in the machine's own namespace, beside the interfaces its connection uses
+musl/fwdmusl IPv6 forwarding turned on in the machine's own namespace, with routes and TUNs beside the interfaces its connection uses
+musl/vethmusl veth pairs and 10.91.0.0/24 made in the machine's own namespace, beside the interfaces its connection uses
+musl/bridgemusl a bridge, veth pairs and 10.92.0.0/24 made in the machine's own namespace, beside the interfaces its connection uses
+musl/rawmusl a TAP beside the interfaces the machine's connection uses, whose UDP over the loopback its raw sockets would read
 musl/procfilesmusl the os-real applets with a held host connection and a known image size
+musl/isomusl /musl/isomusl.suid, a set-user-ID root copy that only the test image stages, and the machine's clock and host name set by the probe
 watchdogprobe the q35 watchdog case requires QMP watchdog pause; the Lenovo expiry has its own trial boot in task 78-1b
 vnetprobe QEMU's virtio network device, which the Lenovo does not have, let go of and bound again
 vgpuprobe QEMU virtio-vga-gl with a virgl renderer and a destructive reset of that virtual GPU

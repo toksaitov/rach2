@@ -1,0 +1,103 @@
+.Dd December 16, 2026
+.Dt IO_URING_ENTER 2
+.Os
+.Sh NAME
+.Nm io_uring_enter
+.Nd submit requests and wait for ring completions
+.Sh SYNOPSIS
+.In linux/io_uring.h
+.Ft int
+.Fn io_uring_enter "unsigned fd" "unsigned to_submit" "unsigned min_complete" "unsigned flags" "const void *arg" "size_t arg_size"
+.Sh DESCRIPTION
+.Nm
+is system call 426 on i386 and x86-64.
+It consumes up to
+.Fa to_submit
+published submission entries and advances the submission head.
+An invalid index in the submission array counts as dropped.
+For every valid index consumed, a completion carries the request's
+.Va user_data ,
+its result or negative errno, and the completion flags.
+A full completion queue stops submission until the caller advances its
+completion head.
+.Pp
+.Dv IORING_ENTER_GETEVENTS
+waits for
+.Fa min_complete
+entries, at most the completion depth.
+.Fa arg
+may name a temporary kernel signal mask of eight bytes.
+With
+.Dv IORING_ENTER_EXT_ARG ,
+.Fa arg
+instead points to an
+.Vt io_uring_getevents_arg ,
+whose optional timespec gives a relative monotonic timeout.
+Set its minimum wait field to zero.
+.Pp
+File reads, writes and syncs execute in the submitting thread.
+The ring serves
+.Dv IORING_OP_NOP ,
+.Dv IORING_OP_READ ,
+.Dv IORING_OP_WRITE ,
+.Dv IORING_OP_READV ,
+.Dv IORING_OP_WRITEV ,
+.Dv IORING_OP_READ_FIXED ,
+.Dv IORING_OP_WRITE_FIXED
+and
+.Dv IORING_OP_FSYNC
+for regular files.
+An offset of -1 uses the description's current position.
+.Dv IOSQE_FIXED_FILE
+selects a registered slot for these file operations.
+.Pp
+.Dv IORING_OP_URING_CMD
+serves
+.Xr fuse 4
+commands on rings created with
+.Dv IORING_SETUP_SQE128 .
+The target can be a registered file slot.
+.Pp
+.Dv IORING_OP_POLL_ADD
+returns one readiness result from a regular file, pipe, Internet socket
+or eventfd.
+.Dv IORING_OP_TIMEOUT
+with a count of zero expires after a relative monotonic interval and
+completes with
+.Er ETIME .
+.Dv IORING_OP_POLL_REMOVE ,
+.Dv IORING_OP_TIMEOUT_REMOVE
+and
+.Dv IORING_OP_ASYNC_CANCEL
+find a pending request by its tag.
+A request canceled by these operations completes with
+.Er ECANCELED .
+Exec and thread exit also cancel pending polls and timeouts.
+An unsupported opcode completes with
+.Er EOPNOTSUPP .
+.Sh RETURN VALUES
+The number of entries consumed, or -1 with
+.Va errno
+set.
+When submissions were consumed, their count takes precedence over a wait error.
+.Sh ERRORS
+.Bl -tag -width EOPNOTSUPP
+.It Er EBADF
+The descriptor is closed or invalid.
+.It Er EBUSY
+The completion queue has no room for a submission.
+.It Er EFAULT
+The wait arguments or signal mask cannot be read.
+.It Er EINTR
+A signal ended the wait.
+.It Er EINVAL
+The flags, timeout or argument size are invalid.
+.It Er EOPNOTSUPP
+The descriptor names another kind of object.
+.It Er ETIME
+The extended wait expired with no completion.
+.El
+.Sh SEE ALSO
+.Xr io_uring_register 2 ,
+.Xr io_uring_setup 2 ,
+.Xr poll 2

@@ -416,6 +416,22 @@ pte_t *mmu_user_table(page_dir_t *dir, uintptr_t va, int create)
     return table->pages;
 }
 
+/** Count the private user page tables. The kernel's copies are shared. */
+unsigned long mmu_user_table_pages(const page_dir_t *dir)
+{
+    unsigned long pages = 0;
+    unsigned int i;
+
+    for (i = USER_ADDR_MIN / (PAGE_SIZE * 1024u); i < USER_ADDR_MAX / (PAGE_SIZE * 1024u); i++) {
+        const page_table_t *table = dir->logical_page_tables[i];
+
+        if (table && table != _kernel_dir->logical_page_tables[i]) {
+            pages++;
+        }
+    }
+    return pages;
+}
+
 pte_t *mmu_kernel_table(uintptr_t va)
 {
     page_table_t *table = _kernel_dir->logical_page_tables[va / PAGE_SIZE / 1024];

@@ -30,7 +30,7 @@
  * writing is detached at once by MNT_DETACH: its file is gone from the path,
  * for this process, for a child and for a new mount namespace, mountinfo has
  * no line for it, and the descriptor still writes. Once the descriptor is
- * closed the mount is gone and its directory can be removed. MNT_FORCE is
+ * closed the mount is gone and its directory can be removed. MNT_EXPIRE is
  * EINVAL, and so is MNT_DETACH of a directory that is no mount.
  *
  * The bounding set has CAP_SYS_ADMIN, and capability 41 is EINVAL. User 1000
@@ -492,8 +492,8 @@ static int detach_rows(void)
     if (mount("tmpfs", DETACHED, "tmpfs", 0, NULL) != 0) {
         return fail("mount " DETACHED);
     }
-    if (!refused(umount2(DETACHED, MNT_FORCE), EINVAL)) {
-        return fail("MNT_FORCE was not EINVAL");
+    if (!refused(umount2(DETACHED, MNT_EXPIRE), EINVAL)) {
+        return fail("MNT_EXPIRE was not EINVAL");
     }
     report_held();
     fd = open(DETACHED "/f", O_WRONLY | O_CREAT, 0644);

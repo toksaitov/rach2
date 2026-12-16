@@ -9,9 +9,11 @@
  */
 
 #include "pty.h"
+#include "../fs/devfs.h"
 #include "../fs/fd.h"
 #include "../fs/file.h"
 #include "../fs/krffs.h"
+#include "../fs/vfs.h"
 #include "../fs/walkseq.h"
 #include "../proc/process.h"
 #include "../proc/ns.h"
@@ -34,7 +36,8 @@
 #define TIOCSWINSZ         0x5414
 #define TIOCGPGRP          0x540F     /* the slave's foreground group (arg int*) */
 #define TIOCGSID           0x5429     /* the slave's session (arg int*) */
-#define TIOCGPTN           0x80045430 /* master: get the slave index N (arg int*) */
+#define TIOCGPTN           0x80045430 /* master: get the slave's number N (arg int*) */
+#define TIOCGPTPEER        0x5441     /* master: open the slave (arg its open flags) */
 #define TIOCSPTLCK         0x40045431 /* master: set/clear the slave lock (arg int*, 0 = unlock) */
 #define TIOCPKT_FLUSHREAD  1
 #define TIOCPKT_FLUSHWRITE 2
@@ -52,13 +55,98 @@
 #define O_NOCTTY_FLAG  0400
 
 /* The live ptys, each allocated from the heap at its master's open and
- * freed when both ends are gone. The index is the lowest one no live pty
- * has, so `/dev/pts` names stay small and are reused as Unix98 reuses them. */
+ * freed when both ends are gone. The index is the lowest one no live pty of
+ * its instance has, so `/dev/pts` names stay small and are reused as Unix98
+ * reuses them. */
 static struct pty *ptys;
+
+/* An instance of devpts, held by the mounts' file system and by each pair of
+ * it, under the big lock. */
+struct pts {
+    struct pts *next;
+    int id;
+    uint32_t refs;
+    uint32_t pairs;
+    struct pts_options options;
+    struct pts_node ptmx; /* unused in the system's, whose ptmx is /dev's */
+};
+
+/* The system's instance, which ends the list of them all. */
+static struct pts pts_system = {
+    NULL, 0, 1, 0, {-1, PTY_GID, 0620, 0666, PTY_KERNEL_INDEX}, {0, 0, 0666, 0, 0}};
+static struct pts *instances = &pts_system;
 
 void pty_init_pool(void)
 {
     ptys = NULL;
+}
+
+/** The instance `id`, or NULL. */
+static struct pts *pts_by_id(int id)
+{
+    struct pts *s;
+
+    for (s = instances; s && s->id != id; s = s->next) {
+    }
+    return s;
+}
+
+void pts_options_set(int id, const struct pts_options *o)
+{
+    struct pts *s = pts_by_id(id);
+
+    s->options = *o;
+    s->ptmx.mode = o->ptmxmode;
+}
+
+const struct pts_options *pts_options_of(int id)
+{
+    return &pts_by_id(id)->options;
+}
+
+void pts_hold(int id)
+{
+    pts_by_id(id)->refs++;
+}
+
+void pts_drop(int id)
+{
+    struct pts **link = &instances;
+    struct pts *s;
+
+    while ((*link)->id != id) {
+        link = &(*link)->next;
+    }
+    s = *link;
+    if (--s->refs == 0) {
+        *link = s->next;
+        kfree(s);
+    }
+}
+
+uint32_t pts_dev(int id)
+{
+    uint32_t minor = 0x80000u + (uint32_t)id;
+
+    return id == 0 ? DEVFS_FSID : (minor & 0xFFu) | (minor & ~0xFFu) << 12;
+}
+
+int pts_index_in(int id, int n)
+{
+    return n < 0 || n >= PTY_KERNEL_INDEX ? -1 : id * PTS_PER_INSTANCE + n;
+}
+
+void pts_numbers_of(int index, struct pts_numbers *out)
+{
+    uint32_t n = (uint32_t)PTS_NUMBER(index);
+
+    out->dev = pts_dev(PTS_INSTANCE(index));
+    out->ino = PTS_INO_BASE + n;
+    out->rdev = (136u << 8) | (n & 0xFFu) | ((n & ~0xFFu) << 12);
+    if (n == PTY_KERNEL_INDEX) {
+        out->ino = PTS_INO_PTMX;
+        out->rdev = (5u << 8) | 2u;
+    }
 }
 
 /** The live pty with index `index`, or NULL. */
@@ -87,6 +175,8 @@ static void pty_free(struct pty *p)
         *link = p->next;
     }
     pid_nums_set(&p->slave.fg_nums, 0);
+    pts_by_id(PTS_INSTANCE(p->index))->pairs--;
+    pts_drop(PTS_INSTANCE(p->index));
     kfree(p);
 }
 
@@ -146,6 +236,36 @@ static uint32_t pty_now(void)
 
     rtc_coarse_realtime(&sec, &nsec);
     return (uint32_t)sec;
+}
+
+/** The ptmx is root's of the mounter's user namespace, as on Linux. */
+int pts_make(const struct pts_options *o)
+{
+    struct pts *s = kzalloc(sizeof(*s));
+    int64_t root;
+    int id = 1;
+
+    if (!s) {
+        return -ENOMEM;
+    }
+    while (id < PTS_INSTANCES && pts_by_id(id)) {
+        id++;
+    }
+    if (id == PTS_INSTANCES) {
+        kfree(s);
+        return -ENOSPC;
+    }
+    s->id = id;
+    s->refs = 1;
+    root = uid_named(0);
+    s->ptmx.uid = root < 0 ? 0 : (uint32_t)root;
+    root = gid_named(0);
+    s->ptmx.gid = root < 0 ? 0 : (uint32_t)root;
+    s->ptmx.atime = s->ptmx.mtime = pty_now();
+    s->next = instances;
+    instances = s;
+    pts_options_set(id, o);
+    return id;
 }
 
 /**
@@ -228,34 +348,34 @@ static void pty_flow(struct tty *t, int what)
 }
 
 /**
- * Allocate a pair at the lowest free index from `first` on, 0 for a pair of
- * /dev/ptmx, or return NULL when the heap has no room or a pair of
- * /dev/ptmx would reach PTY_KERNEL_INDEX, past which its slave's inode
- * would be another node's of /dev. One queue serves the
+ * Allocate a pair of the instance `s` at its lowest free number from `first`
+ * on, 0 for a pair of a ptmx, with its slave's node as the instance's
+ * options say, or return NULL when the heap has no room. The caller has
+ * checked the instance's `max`, which keeps a ptmx's pairs below
+ * PTY_KERNEL_INDEX. One queue serves the
  * master's readers, writers and pollers; the slave's `space_wq` points at
  * it, so a flush, a termios change, or a signal char or an erase the master
  * wrote wakes a master writer waiting for room.
  */
-static struct pty *pty_alloc(int first)
+static struct pty *pty_alloc(struct pts *s, int first)
 {
+    const struct pts_options *o = &s->options;
     struct pty *p = kzalloc(sizeof(*p));
     int i;
 
     if (!p) {
         return NULL;
     }
-    for (i = first; pty_by_index(i); i++) {
+    for (i = s->id * PTS_PER_INSTANCE + first; pty_by_index(i); i++) {
     }
-    if (first < PTY_KERNEL_INDEX && i >= PTY_KERNEL_INDEX) {
-        kfree(p);
-        return NULL;
-    }
+    s->refs++;
+    s->pairs++;
     p->index = i;
     p->locked = 1; /* unlockpt() (TIOCSPTLCK 0) must run before pts open */
-    p->uid = current_proc ? proc_fsuid(current_proc) : 0;
-    p->gid = PTY_GID;
-    p->atime = p->mtime = pty_now();
-    p->mode = 0620; /* crw--w----, the Unix98 slave default */
+    p->node.uid = o->uid >= 0 ? (uint32_t)o->uid : current_proc ? proc_fsuid(current_proc) : 0;
+    p->node.gid = o->gid >= 0 ? (uint32_t)o->gid : current_proc ? proc_fsgid(current_proc) : 0;
+    p->node.atime = p->node.mtime = pty_now();
+    p->node.mode = o->mode;
     tty_init(&p->slave, pty_slave_sink, p);
     p->slave.room = pty_room;
     p->slave.flush = pty_flush;
@@ -766,8 +886,35 @@ static int32_t ptm_packet(struct pty *p, uint32_t request, uintptr_t arg)
     return 0;
 }
 
+static int pty_open_slave_at(int index, int flags, const struct vfs_ref *node, char **path);
+
 /**
- * The master's ioctls: TIOCGPTN, TIOCSPTLCK, the window size (TIOCSWINSZ
+ * TIOCGPTPEER: open the slave of `p` from its master `m` with `flags`, its
+ * description naming the slave's node in the devpts the master was opened
+ * through (`vfs_pts_peer`), as Linux's peer has the master's mount, so that
+ * /proc/PID/fd/N leads a bind to it: runc binds the peer over a container's
+ * /dev/console so. A master that names no devpts gives a slave that names
+ * no node. The descriptor or a negative errno.
+ */
+static int32_t pty_open_peer(const fd_entry_t *m, struct pty *p, int flags)
+{
+    struct vfs_ref node;
+    char *path = NULL;
+    int named = m->ofd && m->ofd->synth_mnt &&
+                vfs_pts_peer(m->ofd->synth_mnt, PTS_NUMBER(p->index), &node, &path) == 0;
+    int32_t fd = pty_open_slave_at(p->index, flags, named ? &node : NULL, &path);
+
+    if (named) {
+        vfs_ref_release(&node);
+    }
+    kfree(path);
+    return fd;
+}
+
+/**
+ * The master's ioctls: TIOCGPTN, TIOCSPTLCK, TIOCGPTPEER, which opens the
+ * slave without a walk, so that a caller outside the mount of its devpts may
+ * (`pty_open_peer`), the window size (TIOCSWINSZ
  * sends SIGWINCH to the slave's foreground group when the size changes,
  * `tty_resize`), TIOCPKT and TIOCGPKT, TCFLSH, TCXONC, FIONREAD, the bytes of
  * the ring not yet read, and the slave's foreground group and session,
@@ -776,16 +923,19 @@ static int32_t ptm_packet(struct pty *p, uint32_t request, uintptr_t arg)
  * group has ended, or 0 for none, and the session's, or -ENOTTY for none.
  * The master's writes go into the slave's input at once, so TIOCOUTQ gives
  * 0 and TCSBRK and TCSBRKP wait for nothing (`tty_tcsbrk`), as Linux's pty
- * has no chars_in_buffer. A bad user pointer is -EFAULT, and any other
- * request -ENOTTY.
+ * has no chars_in_buffer. The termios requests never reach here: ioctl(2)
+ * gives them the slave (`pty_master_link`). A bad user pointer is -EFAULT,
+ * and any other request -ENOTTY.
  */
 static int32_t ptm_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 {
     struct pty *p = (struct pty *)e->priv;
 
     switch (request) {
+    case TIOCGPTPEER:
+        return pty_open_peer(e, p, (int)arg);
     case TIOCGPTN: {
-        int n = p->index;
+        int n = PTS_NUMBER(p->index);
         if (copy_to_user((void __user *)arg, &n, sizeof(n)) != 0) {
             return -EFAULT;
         }
@@ -943,7 +1093,7 @@ static int32_t pts_read(fd_entry_t *e, char __user *buf, uint32_t count)
             return -EFAULT;
         }
         done += (uint32_t)n;
-        p->atime = pty_now();
+        p->node.atime = pty_now();
         want = count - done;
         if (want > sizeof(kbuf)) {
             want = sizeof(kbuf);
@@ -1050,7 +1200,7 @@ static int32_t pts_write_out(fd_entry_t *e, struct pts_waiter *w, const char __u
         done += (uint32_t)tty_write(&p->slave, kbuf, (int)chunk);
     }
     wake_master(p, &pushed); /* output pushed into m_buf: wake the master */
-    p->mtime = pty_now();
+    p->node.mtime = pty_now();
     return (int32_t)done;
 }
 
@@ -1202,8 +1352,9 @@ static const struct file_ops pts_ops = {pts_read,  pts_write, pts_poll, NULL,
 
 /* open paths */
 
-int pty_open_master(int flags)
+int pty_open_master(int pts, int flags)
 {
+    struct pts *s = pts_by_id(pts);
     struct pty *p;
     int fd;
     fd_entry_t *e;
@@ -1211,7 +1362,10 @@ int pty_open_master(int flags)
     if (!current_proc) {
         return -ESRCH;
     }
-    p = pty_alloc(0);
+    if (s->pairs >= s->options.max) {
+        return -ENOSPC;
+    }
+    p = pty_alloc(s, 0);
     if (!p) {
         return -ENFILE;
     }
@@ -1268,6 +1422,19 @@ static void pts_bind(struct pty *p, fd_entry_t *e, int flags)
 
 int pty_open_slave(int index, int flags)
 {
+    return pty_open_slave_at(index, flags, NULL, NULL);
+}
+
+/** `pty_open_slave`, the description of the new descriptor naming `node`,
+ * when it is not NULL, with a hold of its own on the node and its mount, as
+ * a path open records a synthetic node (`synth_mount_record`), and taking
+ * the path at `*path`, which a bind of /proc/PID/fd/N names it by; the
+ * caller's reference stays the caller's, and so does `*path` on an error. */
+static int pty_open_slave_at(int index, int flags, const struct vfs_ref *node, char **path)
+{
+    static const unsigned access[4] = {DEVFS_ACC_READ, DEVFS_ACC_WRITE,
+                                       DEVFS_ACC_READ | DEVFS_ACC_WRITE,
+                                       DEVFS_ACC_READ | DEVFS_ACC_WRITE};
     struct pty *p;
     int fd;
     fd_entry_t *e;
@@ -1281,6 +1448,10 @@ int pty_open_slave(int index, int flags)
     }
     if (p->locked) {
         return -EIO;
+    }
+    fd = devfs_check(0, 136, (uint32_t)PTS_NUMBER(index), access[flags & 3]);
+    if (fd != 0) {
+        return fd;
     }
     p->opening++;
     fd = fd_alloc(current_proc->fds);
@@ -1313,6 +1484,14 @@ int pty_open_slave(int index, int flags)
     if (e->ofd) {
         e->ofd->status_flags |= OFD_OPEN_STATUS(flags);
     }
+    if (node && e->ofd) {
+        vfs_ref_hold(node);
+        vfs_desc_open(node->mnt);
+        e->ofd->synth_mnt = node->mnt;
+        e->ofd->synth_node = node->node;
+        e->ofd->dirpath = *path;
+        *path = NULL;
+    }
     pts_bind(p, e, flags);
     fd_install(current_proc->fds, fd);
     return fd;
@@ -1330,13 +1509,13 @@ static unsigned int pty_kernel_outq(struct tty *t)
 
 struct pty *pty_kernel_make(uint32_t dev, const char *node)
 {
-    struct pty *p = pty_alloc(PTY_KERNEL_INDEX);
+    struct pty *p = pty_alloc(&pts_system, PTY_KERNEL_INDEX);
 
     if (!p) {
         return NULL;
     }
     p->locked = 0;
-    p->uid = 0;
+    p->node.uid = 0;
     p->kdev = dev;
     p->knode = node;
     p->master_open = 1;
@@ -1451,9 +1630,10 @@ int tty_controlling(const process_t *proc, uint32_t *dev, int *fg_pgid)
     }
     for (p = ptys; p; p = p->next) {
         if (tty_is_ctty(&p->slave, proc)) {
-            uint32_t n = (uint32_t)p->index;
+            struct pts_numbers n;
 
-            *dev = p->kdev ? p->kdev : (136u << 8) | (n & 0xFFu) | ((n & ~0xFFu) << 12);
+            pts_numbers_of(p->index, &n);
+            *dev = p->kdev ? p->kdev : n.rdev;
             *fg_pgid = (int)tty_fg_seen(&p->slave);
             return 1;
         }
@@ -1547,29 +1727,45 @@ struct tty *pty_slave_tty(struct fd_entry *e)
     return &((struct pty *)e->priv)->slave;
 }
 
-int pty_is_allocated(int index)
+struct tty *pty_master_link(struct fd_entry *e)
+{
+    if (!e || e->ops != &ptm_ops || !e->priv) {
+        return NULL;
+    }
+    return &((struct pty *)e->priv)->slave;
+}
+
+struct pts_node *pts_node_at(int index)
 {
     struct pty *p = index < 0 ? NULL : pty_by_index(index);
 
-    return p != NULL && p->master_open && !p->knode;
-}
+    if (index > PTS_PER_INSTANCE && PTS_NUMBER(index) == PTY_KERNEL_INDEX) {
+        struct pts *s = pts_by_id(PTS_INSTANCE(index));
 
-int pty_index_limit(void)
-{
-    struct pty *p;
-    int limit = 0;
-
-    for (p = ptys; p; p = p->next) {
-        if (!p->knode && p->index + 1 > limit) {
-            limit = p->index + 1;
-        }
+        return s ? &s->ptmx : NULL;
     }
-    return limit;
+    return p && p->master_open && !p->knode ? &p->node : NULL;
 }
 
-struct pty *pty_get(int index)
+int pts_nth(int pts, int n)
 {
-    return pty_is_allocated(index) ? pty_by_index(index) : NULL;
+    int least = -1;
+
+    for (; n >= 0; n--) {
+        const struct pty *p, *found = NULL;
+
+        for (p = ptys; p; p = p->next) {
+            if (PTS_INSTANCE(p->index) == pts && !p->knode && p->master_open &&
+                PTS_NUMBER(p->index) > least && (!found || p->index < found->index)) {
+                found = p;
+            }
+        }
+        if (!found) {
+            return -1;
+        }
+        least = PTS_NUMBER(found->index);
+    }
+    return least;
 }
 
 int pty_slave_index(struct fd_entry *e)

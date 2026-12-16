@@ -23,6 +23,7 @@
 #include "autogroup.h"
 #include "balance.h"
 #include "pelt.h"
+#include "proc_hooks.h"
 
 #include "../lib/kirq.h"
 #include "../lib/rcu.h"
@@ -1627,14 +1628,16 @@ void sched_make_ready(process_t *p)
  * `se.exec_start` on the task clock, into `se.sum_exec_runtime`, and start
  * its next interval now, as Linux's update_curr_rt charges a real-time
  * task through update_curr_se (kernel/sched/rt.c:989-1000, fair.c:
- * 1150-1160); the fair class charges its own threads. The run queues' lock
- * is held and the processor's task clock is current. */
+ * 1150-1160), and to the parts that follow processes in groups
+ * (`proc_hook_charge_time`); the fair class charges its own threads. The
+ * run queues' lock is held and the processor's task clock is current. */
 static void sched_charge_rt(process_t *p, int c)
 {
     uint64_t now = fair_rqs[c].clock_task;
 
     if (now > p->se.exec_start) {
         p->se.sum_exec_runtime += now - p->se.exec_start;
+        proc_hook_charge_time(p, now - p->se.exec_start);
     }
     p->se.exec_start = now;
 }

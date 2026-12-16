@@ -1443,8 +1443,9 @@ endif
 # that holds it, because every row that installs reads and hashes the whole
 # image and the emulator hashes at a megabyte or two a second. Its 16384-block
 # groups fill the first 64 MiB group, as growset requires, and it has one inode
-# for each 32 KiB, 2048 to a group, so that the uefi suite's grow to 4 TiB
-# zeroes 65535 new inode tables of 512 KiB, 32 GiB, and not the 256 GiB that
+# for each 24 KiB, 2736 to a group, which holds the manual's pages and the
+# rest of the manifest, so that the uefi suite's grow to 4 TiB
+# zeroes 65535 new inode tables of 684 KiB, 43 GiB, and not the 256 GiB that
 # mke2fs's ratio for a small volume would make it. QEMU on Linux turns those
 # zeros into holes of the sparse disk; QEMU on macOS has no hole for a write of
 # zeros and writes them, which the wide cases' disk reservation counts. Its
@@ -1455,12 +1456,13 @@ $(INSTALLER_EXT2): $(FS_DEMO_IMAGES) $(DEMO_CREDS) krffs/manifests/rach2-metal-d
                    tools/image/mkext2.sh $(IMAGE_TOOLS) | preflight krffs rach2 utils \
                    check-busybox check-tcc check-pdpmake check-setid check-dropbearmulti \
                    check-e2fsck kbd libtsm sox_ng hostap iw ports/doom term unifont
-	sh tools/image/mkext2.sh krffs/manifests/rach2-metal-disk.manifest $@ 64 16384 32768
+	sh tools/image/mkext2.sh krffs/manifests/rach2-metal-disk.manifest $@ 64 16384 24576
 INSTALLER_DISK = $(IMAGES_DIR)/installer-test.disk
 # The disk's layout is in its recipe here, so the recipe's file is a
 # prerequisite.
 $(INSTALLER_DISK): $(DEMO_CREDS) $(KERNEL) $(RECOVERY_KERNEL) $(INSTALLER_EXT2) $(RECOVERY_IMAGE) \
-                   tools/image/mkdisk_grub.sh tests/system/suites.mk $(DISK_TOOLS) | rach2 rach2-recovery utils krffs
+                   tools/image/mkdisk_grub.sh tests/system/suites.mk $(DISK_TOOLS) $(GRUB_FILES) \
+                   | rach2 rach2-recovery utils krffs
 	@mkdir -p $(IMAGES_DIR)
 	RACH2_DISK_RECOVERY_MB=20 \
 	RACH2_DISK_EXT2_MB=64 \
@@ -1474,7 +1476,8 @@ $(INSTALLER_DISK): $(DEMO_CREDS) $(KERNEL) $(RECOVERY_KERNEL) $(INSTALLER_EXT2) 
 # conversion row updates it, and the grow suite takes its first 130 MiB for the
 # notebook's fixture.
 $(INSTALLER_MBR_DISK): $(DEMO_CREDS) $(KERNEL) $(RECOVERY_KERNEL) $(INSTALLER_EXT2) $(RECOVERY_IMAGE) \
-                       tools/image/mkdisk_grub.sh $(DISK_TOOLS) | rach2 rach2-recovery utils krffs
+                       tools/image/mkdisk_grub.sh $(DISK_TOOLS) $(GRUB_FILES) \
+                       | rach2 rach2-recovery utils krffs
 	@mkdir -p $(IMAGES_DIR)
 	RACH2_DISK_TABLE=mbr \
 	RACH2_DISK_BOOT_MB=64 \
@@ -1490,7 +1493,8 @@ $(INSTALLER_MBR_DISK): $(DEMO_CREDS) $(KERNEL) $(RECOVERY_KERNEL) $(INSTALLER_EX
 # every GUID table; the grow suite takes its first 130 MiB for the machine's
 # fixture.
 $(GROW_GPT_DISK): $(DEMO_CREDS) $(KERNEL) $(RECOVERY_KERNEL) $(INSTALLER_EXT2) $(RECOVERY_IMAGE) \
-                  tools/image/mkdisk_grub.sh $(DISK_TOOLS) | rach2 rach2-recovery utils krffs
+                  tools/image/mkdisk_grub.sh $(DISK_TOOLS) $(GRUB_FILES) \
+                  | rach2 rach2-recovery utils krffs
 	@mkdir -p $(IMAGES_DIR)
 	RACH2_DISK_BOOT_MB=64 \
 	RACH2_DISK_RECOVERY_MB=64 \
@@ -1836,12 +1840,321 @@ $(SELFBUILD_PROBES): tests/default-probes
 # `tests/run ssh`: logins over SSH with nobody at the keyboard, the case of
 # tests/cases/machine.ssh.json.
 
+# `tests/run tailscale`: SSH to a system that runs from RAM, the metal kernel
+# with Tailscale in its RAM root, through its userspace node on a tailnet of
+# the case's own: the node enrols with an auth key from a USB stick, takes SSH
+# from the peer the policy allows and drops the other's, reaches a peer's web
+# server, keeps its address and its SSH host key through a reboot and a clock
+# set to 2001, and without its state is a new machine, which a person approves;
+# a second case copies 16 MiB each way over direct UDP and checks the digests
+# and the transport counters.
+# These are the cases of tests/cases/machine.tailscale.json.
+#
+# The tailnet's program is made of Tailscale's own packages; build_tailnet.sh
+# brings the pinned Go toolchain and the modules once, into build/cache/go.
+TAILNET     = build/tests/system/tailscale/tailnet
+TAILNET_DIR = tests/system/tailscale/userspace
+$(TAILNET): $(TAILNET_DIR)/build_tailnet.sh $(addprefix $(TAILNET_DIR)/tailnet/,main.go go.mod go.sum) $(SHA256TOOL)
+	sh $(TAILNET_DIR)/build_tailnet.sh
+# The stick that keeps the node's identity, empty, labelled RACH2: exFAT on
+# x86-64, as Rach2's sticks have, and FAT32 on i686.
+$(IMAGES_DIR)/tailscale-state.img: $(MKEXFATFIXTURE) $(MKMBR)
+	@mkdir -p $(@D)
+	rm -f $@ $@.tmp $@.volume
+ifeq ($(ARCH),x86_64)
+	$(MKEXFATFIXTURE) --make $@.volume --sectors 65536 --offset 2048 > /dev/null
+	dd if=/dev/zero of=$@.tmp bs=1048576 count=1 2>/dev/null
+	cat $@.volume >> $@.tmp && rm -f $@.volume
+	$(MKMBR) --lba $@.tmp 2048:65536:07 > /dev/null
+else
+	dd if=/dev/zero of=$@.tmp bs=1048576 count=0 seek=64 2>/dev/null
+	$(MKMBR) --lba $@.tmp 2048:129024:0c > /dev/null
+	mformat -i $@.tmp@@1048576 -F -T 129024 -v RACH2 ::
+endif
+	mv $@.tmp $@
+
 # The artifact of the ssh cases beyond the kernel, the scenario, the flood and
 # the demo credentials: a disk of os-real, of which each case boots a private
 # copy.
 $(IMAGES_DIR)/ssh-test.disk: $(DEMO_CREDS) krffs/manifests/os-real.manifest $(MANIFEST_DEPS_os_real) \
                              $(IMAGE_TOOLS) $(MAN_ALL) | preflight krffs rach2 $(MANIFEST_PARTS_os_real)
 	$(MKDISK) krffs/manifests/os-real.manifest $@ 64 48
+
+# The pressure case boots a small, writable RAM root with a dedicated init
+# and Dropbear, so it can measure the available frames and still reach PID 1.
+$(ARCH_BUILD)/utils/sbin/oompressure-guest: tests/cases/machine/oompressure_guest.c $(LIBC_STAMP)
+	@mkdir -p $(@D)
+	$(CROSS_PREFIX)gcc $(ARCH_CFLAGS) $(ARCH_LDFLAGS) -O2 -Wall -Wextra -Werror \
+	    -static -nostdlib -isystem $(ARCH_MUSL)/include -Wl,-z,noexecstack -o $@ \
+	    $(ARCH_MUSL)/lib/crt1.o $(ARCH_MUSL)/lib/crti.o $< $(LIBC_A) -lgcc $(ARCH_MUSL)/lib/crtn.o
+
+$(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
+                             $(ARCH_BUILD)/utils/sbin/oompressure-guest $(DROPBEAR_BIN) \
+                             | preflight krffs
+	$(MKIMAGE) krffs/manifests/oom-test.manifest $@ 4 1024
+
+# `tests/run cgroup2`: the cgroup v2 hierarchy from process 1 of a machine of
+# its own: a service started into its group with clone3, whose worker stays a
+# member, with its thread, after its manager has gone; a threaded process moved
+# between groups by a thread's ID; a subtree delegated to a user, who moves
+# processes inside it and can move none in or out; the population events that
+# an inotify watch of cgroup.events sees; cgroup.kill, which ends the service
+# and spares its sibling; and, on a second machine, the pids, memory and cpu
+# controllers' limits and the freezer, by the counts their files give.
+# They are the cases of tests/cases/machine.cgroup2.json, and their RAM roots
+# are made below, whose /sbin/init are tests/cases/machine/cgroup2_guest.c and
+# tests/system/limits/check.c.
+
+# `tests/run devbpf`: the BPF programs of a cgroup, by bpf(2) from process 1 of
+# a machine of its own: unsafe programs refused by the checker, an array and
+# an LPM trie, packets counted and refused by address as systemd's programs do
+# it, the rule runc writes for a device attached to a group, replaced as runc
+# does on an update, joined by a child group's own program and detached as
+# systemd does, with /dev/null and /dev/zero opened after each step by a
+# process of the group, as root and after setuid and execve. It is the case of
+# tests/cases/machine.devbpf.json, with tests/cases/machine/devbpf_guest.c as
+# the /sbin/init of its RAM root.
+
+# `tests/run fuse`: FUSE mounts served and used from process 1 of a machine of
+# its own: in one, the handshake, a device descriptor passed to the daemon, the
+# owner's gate, a pending read ended by each kind of abort, fuseblk's DESTROY,
+# and a passthrough file system that an ordinary user mounts with
+# default_permissions and without; in another, the names, attributes, pages
+# and links the kernel keeps, by the daemon's counts of its requests, with the
+# notifications that drop them, READDIRPLUS, extended attributes and ACLs; in
+# a third, requests and replies spliced through pipes, the backing files a
+# privileged daemon registers, with the reads, writes and mappings passed
+# through to them and what registration refuses, and the writeback cache's
+# dirty pages, written back at fsync, close, truncation, the dirty limit and
+# reclaim, with a failed write-back reported once and pages left at the
+# daemon's death; and in the fourth, ordinary and ring delivery on identical
+# direct I/O. They are the cases of tests/cases/machine.fuse.json, with the
+# checks in tests/system/fuse as their /sbin/init.
+
+# `tests/run containers`: runc's containers on the kernel alone, from process 1
+# of a machine of its own with no daemon: for each part a container whose only
+# program checks from inside its user, capabilities, namespaces, mounts,
+# network, terminal, signals, exit status, seccomp policy, devices and what the
+# host refuses it, and nothing left of any at the end. It is the case of
+# tests/cases/machine.containers.json, with check.c of
+# tests/system/containers/runtime as the /sbin/init of its RAM root.
+#
+# `tests/run overlay`: the overlay file system from process 1 of a machine of
+# its own, over tmpfs and over an ext2 disk: layers merged in lookup and
+# listing, opaque directories, a file copied up with its data and attributes on
+# its first change or shared mapping, a copy that finds the upper file system
+# full and leaves the lower file visible, names removed, renamed and replaced
+# that stay so after a remount, and, on ext2, a whiteout that a crash left
+# pending. They are the cases of tests/cases/machine.overlay.json, with check.c
+# of tests/system/containers/overlay as the /sbin/init of their RAM root.
+#
+# `tests/run uring`: io_uring by its system calls and shared rings, from process
+# 1 of a machine of its own: the structures' sizes and the refusals, invalid
+# entries, a full completion queue and the rings' wrap, a ring inherited by a
+# child, ordinary, vectored and registered reads and writes, the probe, a poll
+# that completes after the call returned, cancellation and timeouts, a request
+# whose submitter exits, and the limit on the rings' memory. It is the case of
+# tests/cases/machine.uring.json, with check.c of tests/system/uring as the
+# /sbin/init of its RAM root.
+#
+# `tests/run virtiofs`: the host's files and its store of Nix packages shared
+# with guests through virtiofs and the pinned virtiofsd: on each architecture, a
+# read-only share of a directory read, mapped, listed and run from, refused
+# every change, and left after its daemon dies under a waiting lookup, and a
+# writable share changed by the guest and the host at once, whose answered
+# writes outlive its daemon and a new device's mount; and on x86-64, two guests
+# running a program of Nix from one store, each through a daemon of its own that
+# holds a root of the host's collector, while the collector deletes other paths,
+# one going on when the other's daemon dies and that one starting again, the
+# paths freed after the last guest, and the share measured against a copy of the
+# store on a guest's disk. They are the cases of tests/cases/host.virtiofs.json,
+# each a case of tests/system/virtiofs/run.sh, whose guests boot the RAM roots
+# made below.
+#
+# `tests/run ext2cut`: ext2's order of writes through power cuts that lose
+# what the disk had not flushed: a load of many directories with a small file
+# each, made and removed, some synced, and the same with temporary files made
+# and removed in turn beside it, then both with hundreds of new names still in
+# the cache when the removals begin, many files each written behind a lock
+# file, as Nix writes its store, synced files moved by rename and by link into
+# directories made a moment before, synced files cut and made longer again and
+# two files taken past 2 GiB, synced files saved three times each by a new
+# file renamed over them, and four processes drawing every operation whose
+# writes ext2 orders from a seed, then the frees ext2 keeps through a remount,
+# an ENOSPC and a stopped mount, on a volume whose writes and flushes QEMU
+# logs, cut before and after its flushes with the writes after the last flush
+# kept in part, the saves and the loads of the operations after each write
+# too, and each cut judged by e2fsck -fn and the bytes of the synced files
+# under the names they had; and the next mount and a fill of a volume one such
+# cut left, which the kernel's check must repair; and on both architectures
+# the next mount of volumes that a stop in a directory's rename left with both
+# its names, or with the new name and the old `..`, also in a directory no
+# name reaches, that nested mkdirs left with a directory no name reaches, and
+# of a directory named below itself, which the check must settle with all they
+# reached, again after a kill in its repair, and of two volumes of damage, at
+# which it must stop. They are the cases of tests/cases/host.ext2cut.json,
+# each a case of tests/system/ext2cut/check.py, whose guest boots the RAM root
+# made below.
+SOLE_INITS = cgroup2 cgroup2-limits containers devbpf ext2cut fuse fuse-cache fuse-io fuse-uring \
+             overlay uring virtiofs virtiofs-store virtiofs-write
+SOLE_GUESTS = $(addprefix $(ARCH_BUILD)/utils/sbin/,$(SOLE_INITS:%=%-guest) containers-probe)
+$(ARCH_BUILD)/utils/sbin/cgroup2-guest: tests/cases/machine/cgroup2_guest.c
+$(ARCH_BUILD)/utils/sbin/cgroup2-limits-guest: tests/system/limits/check.c
+$(ARCH_BUILD)/utils/sbin/containers-guest: tests/system/containers/runtime/check.c
+$(ARCH_BUILD)/utils/sbin/containers-probe: tests/system/containers/runtime/probe.c
+$(ARCH_BUILD)/utils/sbin/devbpf-guest: tests/cases/machine/devbpf_guest.c
+$(ARCH_BUILD)/utils/sbin/ext2cut-guest: $(addprefix tests/system/ext2cut/,load.c ops.c cut.h)
+$(ARCH_BUILD)/utils/sbin/fuse-guest: $(addprefix tests/system/fuse/core/,check.c user.c check.h wire.h)
+$(ARCH_BUILD)/utils/sbin/fuse-cache-guest: \
+    $(addprefix tests/system/fuse/cache/,check.c attrs.c cache.h) tests/system/fuse/core/wire.h
+$(ARCH_BUILD)/utils/sbin/fuse-io-guest: \
+    $(addprefix tests/system/fuse/io/,check.c writeback.c io.h) tests/system/fuse/core/wire.h
+$(ARCH_BUILD)/utils/sbin/fuse-uring-guest: tests/system/fuse/uring/check.c \
+    tests/system/fuse/core/wire.h rach2/sys/io/uring/abi.h
+$(ARCH_BUILD)/utils/sbin/overlay-guest: tests/system/containers/overlay/check.c
+$(ARCH_BUILD)/utils/sbin/uring-guest: tests/system/uring/check.c rach2/sys/io/uring/abi.h
+$(ARCH_BUILD)/utils/sbin/virtiofs-guest: tests/system/virtiofs/check.c
+$(ARCH_BUILD)/utils/sbin/virtiofs-store-guest: tests/system/virtiofs/store.c
+$(ARCH_BUILD)/utils/sbin/virtiofs-write-guest: tests/system/virtiofs/write.c
+$(SOLE_GUESTS): $(LIBC_STAMP)
+	@mkdir -p $(@D)
+	$(CROSS_PREFIX)gcc $(ARCH_CFLAGS) $(ARCH_LDFLAGS) -O2 -Wall -Wextra -Werror \
+	    -static -nostdlib -isystem $(ARCH_MUSL)/include -Wl,-z,noexecstack -o $@ \
+	    $(ARCH_MUSL)/lib/crt1.o $(ARCH_MUSL)/lib/crti.o $(filter %.c,$^) $(LIBC_A) -lgcc \
+	    $(ARCH_MUSL)/lib/crtn.o
+
+# Each image is 4 MiB but the containers', which holds runc.
+SOLE_MIB_containers = 16
+$(IMAGES_DIR)/containers-test.krffs: $(ARCH_BUILD)/utils/sbin/containers-probe $(RUNC_STAMP)
+$(SOLE_INITS:%=$(IMAGES_DIR)/%-test.krffs): \
+    $(IMAGES_DIR)/%-test.krffs: krffs/manifests/%-test.manifest $(IMAGE_TOOLS) \
+                                $(ARCH_BUILD)/utils/sbin/%-guest | preflight krffs
+	$(MKIMAGE) $< $@ $(or $(SOLE_MIB_$*),4) 1024
+# The disk under the overlay suite's second case: an empty ext2 volume whose
+# upper layer 16 MiB lets the check fill.
+build/tests/cases/overlay/backing.ext2:
+	@mkdir -p $(@D)
+	rm -f $@.tmp
+	. tools/setup/e2fsprogs_path.sh && E2FSPROGS_FAKE_TIME=1 mke2fs -q -t ext2 -F -b 4096 \
+	    -O none,filetype,sparse_super,large_file $@.tmp 16M
+	mv $@.tmp $@
+
+# `tests/run nix-init`: nix-init, the first program of a NixOS root, started by
+# the kernel from a root image on a data partition: the generation that the
+# record names started as process 1 with /run, /run/keys, /nix and /home
+# mounted; and, for each of no record, a record cut short, no store, a
+# generation that is not there, a bind that fails, a generation built for an
+# initrd and an interpreter that is not there, one line that names the fault,
+# then a restart, with no generation started. They are the cases of
+# tests/cases/machine.nix-init.json, each with its disk from this rule.
+$(IMAGES_DIR)/nix-init/%.disk: tests/system/nixinit_disk.sh $(NIXINIT_BIN) $(BUSYBOX_BIN) $(MKMBR)
+	@mkdir -p $(@D)
+	TMPDIR=$(CURDIR)/build/tmp sh tests/system/nixinit_disk.sh $* $(NIXINIT_BIN) $(BUSYBOX_BIN) $(MKMBR) $@
+
+# `tests/run nix-boot`: a made-up NixOS on a copy of the installer's disk,
+# booted through GRUB as an installed machine starts: a generation published,
+# tried once, kept and rolled back; bootctl's commands and the text entry with
+# a root image named; a candidate and a running generation that do not come
+# up; power cut with the data partition or the root image left unfit, with
+# removed files held open, which the next restart mends through recovery, and
+# before each step of a publication and of a health record; and a root in
+# memory. They are the cases of tests/cases/host.nix-boot.json, each a case of
+# nix/boot/check.py.
+
+# `tests/run nix-release`: the step of a release that installs the NixOS
+# system beside the GNU root, tools/flow/release.sh run whole against a
+# machine with a small root in the GNU root's place and a made-up system: it
+# passes and a reboot proves it; the copy fails, loses the machine's power or
+# finds a damaged store path; the trial boot does not come up, fails its
+# checks or a native case; the reboot after the commit does not come up, each
+# with the machine back on the GNU root and master unmoved; and a release
+# stopped and started again, a later one, one with a command of the
+# milestone's own, and one that does not name the system. They are the cases
+# of tests/cases/host.nix-release.json, each a case of
+# nix/boot/release_check.py.
+
+# `tests/run nix-systemd`: systemd as process 1 of a NixOS with a console and
+# no desktop: every unit started at the login; udev's devices and a rule for a
+# keyboard plugged in later; logind's sessions at the console and over SSH;
+# services, sockets, paths and timers started, supervised and stopped, and the
+# journal; some seventy settings that restrict a unit, each by what a process
+# of it can then do; a delegated cgroup; the manager's own re-execution; and a
+# power off in order, with the boot after it. They are the cases of
+# tests/cases/host.nix-systemd.json, each a case of
+# tests/system/systemd/check.py on a disk that mk/nix-system.mk has Nix build.
+
+# `tests/run nix-generations`: the real NixOS on a copy of the installer's
+# disk, installed from its metal root: a generation fetched from a cache on
+# this host, switched to, kept and rolled back; one that fails its checks
+# while the login window waits, and while somebody is signed in; one damaged
+# on the disk, a cache out of reach and a full disk; a root in memory; the
+# power cut in a transfer, before each step of a publication and of a health
+# record and at points of a first boot; and the Lenovo's trial. They are the
+# cases of tests/cases/host.nix-generations.json, each a case of
+# tests/system/generations/check.py on what mk/nix-system.mk has it prepare.
+
+# `tests/run nix-packages`: Nix's daemon for two accounts of a NixOS with a
+# console: who may reach it and what they may ask; a program installed, updated,
+# returned and removed in a profile of one's own; a restart of the daemon, an
+# install cut short and a collection beside running programs and a fetch, after
+# which the store and its database are whole; builds in the sandbox, as one ID
+# and as a range of them, and by the standard environment; and an installation
+# refused where the machine's volume, or the one that holds a guest's, would
+# keep less than its reserve. They are the cases of
+# tests/cases/host.nix-packages.json, each a case of
+# tests/system/nix/check.py on what mk/nix-system.mk has it prepare.
+
+# `tests/run nix-containers`: containers run by Docker and by containerd on a
+# NixOS with a console: pulls from a registry on the machine, output and exit
+# status, a shell in a running container, a volume and a restart policy
+# through a restart of the daemon, and a build; limits, privileges, the changes
+# of layers, a load killed and a store filled past its reserve; published
+# ports, names and networks kept apart, with the host's routes and rules left
+# as they were; and containerd's overlay snapshotter beside its native one.
+# They are the cases of tests/cases/host.nix-containers.json, each a case of
+# tests/system/containers/check.py on a disk that mk/nix-system.mk has Nix
+# build.
+
+# `tests/run installed-tailscale`: Tailscale as an ordinary network interface
+# of an installed machine, on a tailnet of the case's own: a NixOS node reached
+# over SSH through a relay and over direct UDP, by the peer the policy allows
+# and no other, with its address, names and host key kept through a lost
+# lease, the daemon's restart and a reboot, and nothing left once it stops; and
+# the GNU system's daemon under init, whose MagicDNS a renewed lease keeps.
+# They are the cases of tests/cases/host.installed-tailscale.json, each a case
+# of tests/system/tailscale/installed/check.py on a disk that mk/nix-system.mk
+# has it prepare, or on the GNU test disk.
+
+# `tests/run installed-desktop`: the installed system's desktop, used by its
+# keyboard and pointer: a login, a logout and a second login with the
+# keyring's secret kept; sound played, recorded and turned down; files and
+# settings through the portals, and Debian's programs from the menu; Kyrgyz
+# and Russian menus and three keyboards; two accounts at once, the devices
+# with the one in front; a refused password and sessions that fail, with the
+# window back after each; a boot to the console; a login on the serial line
+# that leaves the screen to the window and the desktop; a machine with no
+# graphics, sound or keyboard; and Java, the toolchains of three IDEs, pip,
+# Blender and an AppImage, each used as an account uses it. They are
+# the cases of
+# tests/cases/host.installed-desktop.json, each a case of
+# tests/system/installed-desktop/check.py on a disk that mk/nix-system.mk has
+# Nix build.
+
+# `tests/run installed-rdp`: the remote desktops of the installed system, by a
+# FreeRDP client with its screen and sound in memory: logons taken and refused,
+# Russian and Kyrgyz text, the clipboard and sound, work kept through a lost
+# connection and the enrolment through a reboot; a private Xfce desktop beside
+# the local login window; two users at once, each closed to the other, with
+# their files and drives; and, with no machine, the capture's damage and the
+# encoders. They are the cases of tests/cases/host.installed-rdp.json, each a
+# case of tests/system/rdp/clients/check.py on what mk/nix-system.mk has Nix
+# build.
+build/tests/cases/host/nixcheck: tests/cases/host/nixcheck.c \
+    tests/cases/host/native.c tests/cases/host/native.h \
+    $(filter-out tests/cases/host/host.c tests/cases/host/sanitizer_tool.c tools/etude/json.c utils/sha256.c,$(ETUDE_HOSTCASE_SRC))
+	@mkdir -p $(@D)
+	$(ETUDE_LINK) -std=c99 -D_DEFAULT_SOURCE -Itools/etude/include -Itools/etude \
+	    $(ETUDE_PLATFORM_FLAGS) $(ETUDE_PLATFORM_LIBS)
 
 # The disk of the dhcp family's `disk` case (tests/cases/machine.dhcp.json): a
 # disk of os-real, of which the case boots one private copy twice.
@@ -2110,6 +2423,28 @@ $(ETUDE_SCENARIO_DISK): krffs/manifests/etude-scenario.manifest $(MKDISK) \
 # of known failures. It is the case of tests/cases/host.esctest2.json, which
 # etude runs; mk/esctest2.mk packages the driver.
 
+# `tests/run rdp`: the RDP server, built for the Linux host, driven over TCP
+# and UDP on the loopback by a FreeRDP client with a screen, a sound card and a
+# microphone in memory: the logons it takes and those it refuses, input and the
+# Russian and Kyrgyz layouts, the clipboard, sound, the microphone, a resize,
+# each codec, widths that are no multiple of 32, a backlog, a slow link, a UDP
+# tunnel taken, refused, lost and chosen, and a session kept through lost,
+# replaced and ended connections. It is the case of tests/cases/host.rdp.json,
+# which etude runs. rdp/Makefile builds the programs, and with them the pinned
+# FreeRDP.
+RDP_PROGRAMS = $(addprefix build/rdp/,rdpd rdp-cred rdp-session rdp-connection rdp-udp rdp-probe rdp-relay)
+$(call together,$(RDP_PROGRAMS)): ask-the-sub-make | preflight
+	@$(MAKE) --no-print-directory -C rdp server probe
+build/tests/system/rdp/cases.sh: tests/system/rdp/tcp/cases.sh
+	@mkdir -p $(@D)
+	cp $< $@
+build/tests/cases/host/rdptcp: tests/cases/host/rdptcp.c \
+    tests/cases/host/native.c tests/cases/host/native.h \
+    $(filter-out tests/cases/host/host.c tests/cases/host/sanitizer_tool.c tools/etude/json.c utils/sha256.c,$(ETUDE_HOSTCASE_SRC))
+	@mkdir -p $(@D)
+	$(ETUDE_LINK) -std=c99 -D_DEFAULT_SOURCE -Itools/etude/include -Itools/etude \
+	    $(ETUDE_PLATFORM_FLAGS) $(ETUDE_PLATFORM_LIBS)
+
 # `tests/run krffscheck`: what the offline checker says about images broken on
 # purpose. No machine is booted. They are the cases of
 # tests/cases/host.krffscheck.json, which etude runs, and have no target
@@ -2373,6 +2708,45 @@ $(OBS_TEST_DISK): $(OBS_TEST_EXT2) $(MKMBR)
 build/tests/graphics/obs.py: tests/graphics/obs.py
 	@mkdir -p $(@D)
 	cp $< $@
+
+# `tests/run steam`: Valve's Steam launcher, unchanged, started from the menu
+# of the Xfce session through rach2-steam: refused with no data partition and
+# with too little room on one, then moved from the home to the data
+# partition and updated from Valve's servers to its sign-in window after a
+# start cut short in its download, started again, and moved back after its
+# library moved, as the cases of tests/cases/machine.steam.json. The update
+# needs a network that reaches Valve's servers.
+# Its root has the apps layer's Steam alone, GNU_APPS=steam, with the
+# desktops closure that has every app's list, as the zoom suite's has. The
+# guest's data partitions are two empty ext2 volumes: steam-data.ext2 has
+# room for the client, which is written only to the case's overlay, and
+# steam-small.ext2 less than rach2-steam's reserve.
+STEAM_TEST_EXT2 = $(IMAGES_DIR)/steam-test.ext2
+STEAM_TEST_DISK = $(IMAGES_DIR)/steam-test.disk
+$(STEAM_TEST_EXT2): $(GNU_IMAGE_DEPS) $(GNU_ROOT_MANIFEST_DEPS) $(GNU_OUT)/apps/steam.stamp $(GNU_DESKTOPS_ALL_STAMP) \
+                    | $(GNU_IMAGE_ORDER)
+	RACH2_ARCH=$(ARCH) $(GNU_DESKTOP_ENV) GNU_APPS=steam \
+	    GNU_DESKTOPS=$(if $(GNU_DESKTOPS_ALL_STAMP),desktops-all,$(GNU_DESKTOPS_ON)) GNU_I386=$(GNU_I386_ON) \
+	    sh tools/image/mkext2.sh --overlay vendor/gnu/install_root.sh krffs/manifests/os-real-gnu.manifest $@ 16384
+$(STEAM_TEST_DISK): $(STEAM_TEST_EXT2) $(MKMBR)
+	@mkdir -p $(@D)
+	rm -f $@ $@.tmp
+	mib=$$(($$(wc -c < $<) / 1048576)) && \
+	dd if=/dev/zero of=$@.tmp bs=1048576 count=0 seek=$$((mib + 2)) 2>/dev/null && \
+	dd if=$< of=$@.tmp bs=1048576 seek=1 conv=notrunc,sparse 2>/dev/null && \
+	$(MKMBR) --lba $@.tmp 2048:$$((mib * 2048)):83 > /dev/null
+	mv $@.tmp $@
+build/tests/graphics/steam.py: tests/graphics/steam.py
+	@mkdir -p $(@D)
+	cp $< $@
+# An empty ext2 volume of $(1) MiB, sparse, with an inode for each 64 KiB.
+STEAM_VOLUME = mkdir -p $(@D) && rm -f $@.tmp && \
+	mke2fs -q -t ext2 -F -b 4096 -i 65536 -O none,filetype,sparse_super,large_file $@.tmp $(1)M && \
+	mv $@.tmp $@
+build/tests/cases/steam/steam-data.ext2:
+	$(call STEAM_VOLUME,16384)
+build/tests/cases/steam/steam-small.ext2:
+	$(call STEAM_VOLUME,1024)
 OBS_PATTERN = $(addprefix tests/graphics/screencast/,pattern.c pattern.h)
 build/tests/graphics/obs-pattern.tar: $(OBS_PATTERN)
 	@mkdir -p $(@D)

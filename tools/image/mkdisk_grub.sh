@@ -317,6 +317,35 @@ serial --unit=0 --speed=115200
 terminal_output serial console
 load_env
 
+# Every entry of the candidate calls this before it loads the kernel. It sets
+# recordfail in the block, which only a boot that came up clears, and gives
+# the entry the words of its root in `rach2_image`. Without `rach2_rootimage`
+# that is nothing, and the entry's own rach2.root word names the root. With
+# it, which `bootctl image` sets, the root is that image on the data
+# partition, whatever rach2.root says. `rach2_generation`, which `bootctl
+# generation` sets, names another record of the image for one boot: it is
+# emptied here, so that the boot after it takes the image's own record, and
+# the mark is `generation` and not `1`, so that this boot's failure leads to
+# that record and only a failure of the record's own to the previous kernel.
+# The two names are exported for the text mode's entry, whose submenu has
+# only exported variables.
+export rach2_rootimage
+export rach2_generation
+function rach2_candidate {
+    set recordfail=1
+    set rach2_image=
+    if [ -n "${rach2_rootimage}" ]; then
+        set rach2_image="rach2.rootimage=${rach2_rootimage}"
+        if [ -n "${rach2_generation}" ]; then
+            set recordfail=generation
+            set rach2_image="${rach2_image} rach2.generation=${rach2_generation}"
+            set rach2_generation=
+            save_env rach2_generation
+        fi
+    fi
+    save_env recordfail
+}
+
 # Every entry this file owns is defined before the rewritable half is read, and
 # the order below is a contract. `source` merges the second file's entries onto
 # the tail of this list, so these keep the low indices whatever that file has.
@@ -380,15 +409,15 @@ CFG
 
 # candidate_entry TITLE ID WORD GFX INDENT: append to the menu an entry that
 # boots the candidate slot with rach2.desktop=WORD and gfxpayload=GFX, its
-# lines indented by INDENT. It sets recordfail in the block before it loads
-# the kernel, as every entry of the candidate does.
+# lines indented by INDENT. rach2_candidate, which the menu defines, marks the
+# boot in the block before the kernel is loaded and gives the words of a root
+# image.
 candidate_entry() {
     cat >> "$GRUB_CFG" <<ENTRY
 $5menuentry "$1" --id $2 {
-$5    set recordfail=1
-$5    save_env recordfail
+$5    rach2_candidate
 $5    search --no-floppy --fs-uuid --set=root RACH2_BOOT_SERIAL
-$5    RACH2_MULTIBOOT /boot/kernel rach2.root=RACH2_CANDIDATE_ROOT rach2.boot=RACH2_BOOT_PART rach2.slot=candidate rach2.desktop=$3 RACH2_APPEND_TOKENS RACH2_DHCP_TOKENS
+$5    RACH2_MULTIBOOT /boot/kernel \${rach2_image} rach2.root=RACH2_CANDIDATE_ROOT rach2.boot=RACH2_BOOT_PART rach2.slot=candidate rach2.desktop=$3 RACH2_APPEND_TOKENS RACH2_DHCP_TOKENS
 $5    if [ "\$grub_platform" = pc ]; then set gfxpayload=$4; fi
 $5    boot
 $5}
@@ -521,7 +550,10 @@ if [ "${saved_entry}" = "candidate" ]; then set default=candidate; fi
 # /etc/grub.d/00_header and 10_linux). Without it a committed candidate that
 # panics at boot resets into itself every 30 seconds for ever, since
 # `fallback` acts only when an entry fails to load. A trial armed since is
-# still taken, below, since a person asked for that boot.
+# still taken, below, since a person asked for that boot. With a root image
+# the mark is cleared only once the system on it has passed its checks, and
+# the mark `generation`, left by one boot of another record, does not stop
+# the candidate, which then takes the image's own.
 if [ "${default}" = "candidate" ]; then
     if [ "${recordfail}" = "1" ]; then set default="advanced>fallback"; fi
 fi

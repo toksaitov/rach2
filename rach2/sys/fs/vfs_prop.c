@@ -1,0 +1,1058 @@
+/*
+ * vfs_prop.c: the propagation of mounts, and the trees of mounts that a
+ * bind copies, a move carries and an unmount takes away.
+ *
+ * A shared mount is in a peer group, whose id is its `group`: a mount or an
+ * unmount on one of the group happens at the same place on all. A mount
+ * whose `master` is a group receives what happens on that group and sends
+ * nothing back; it may be in a group of its own, to which it passes on what
+ * it receives. A mount in neither is private. A copy of a mount, by a bind,
+ * a new mount namespace or propagation, starts in the groups of its
+ * original, so the mounts of a group all have the same master. These are the
+ * rules of Linux's fs/pnode.c and Documentation/filesystems/sharedsubtree.rst
+ * in 6.12, where a group is a ring of its mounts; here a mount has the
+ * group's number, and the table is searched for the others.
+ *
+ * Everything here runs under the big lock. The fields `tree_next`, `trees`,
+ * `twin`, `place_next` and `mark` of a record belong to the change under way,
+ * which sets each before it reads it and does not sleep between.
+ */
+
+#include "vfs_tree.h"
+#include "../lib/kerrno.h"
+#include "../lib/kstring.h"
+#include "../mm/kheap.h"
+#include "../proc/ns.h"
+#include "../proc/process.h"
+#include "pathbuf.h"
+#include "walkseq.h"
+
+/* The ids of the groups that have a mount; 0 stands for no group. */
+static struct idset groups = {1u, NULL, 0, 1};
+
+/* The values of a record's `mark`, 0 between changes. */
+#define MARK_GOES  1 /* an unmount takes it away */
+#define MARK_ASKED 2 /* it is at the place of one that goes, and may stay */
+#define MARK_GROUP 3 /* the attachment under way put it in a group */
+
+/* The most mounts a namespace may have, as Linux's fs.mount-max limits them:
+ * a shared tree bound into itself doubles with each bind. */
+#define NS_MOUNTS_MAX 100000u
+
+/** Whether the place `at` is the one that the first `len` bytes of `dir`
+ * name, or below it. */
+static int place_in(const char *at, const char *dir, uint32_t len)
+{
+    uint32_t i;
+
+    for (i = 0; i < len; i++) {
+        if (at[i] != dir[i]) {
+            return 0;
+        }
+    }
+    return at[len] == '/' || at[len] == '\0';
+}
+
+/** Whether the places `a` and `b` are the same. */
+static int place_is(const char *a, const char *b)
+{
+    uint32_t n = (uint32_t)k_strlen(b);
+
+    return place_in(a, b, n) && a[n] == '\0';
+}
+
+/** Put `m` in a new group of its own. 0 or -ENOMEM. */
+static int group_new(struct vfs_mount *m)
+{
+    uint32_t id = idset_first_free(&groups);
+
+    if (idset_add(&groups, id) != 0) {
+        return -ENOMEM;
+    }
+    m->group = id;
+    return 0;
+}
+
+void vfs_mount_leave(struct vfs_mount *m, int slave)
+{
+    uint32_t group = m->group;
+    int i, others = 0;
+
+    for (i = 0; group && i < vfs_mount_slots(); i++) {
+        const struct vfs_mount *c = vfs_mount_at(i);
+
+        others |= c && c != m && c->group == group;
+    }
+    if (others && slave) {
+        m->master = group;
+    }
+    for (i = 0; group && !others && i < vfs_mount_slots(); i++) {
+        struct vfs_mount *c = vfs_mount_at(i);
+
+        if (c && c->master == group) {
+            c->master = m->master;
+        }
+    }
+    if (group && !others) {
+        idset_del(&groups, group);
+    }
+    m->group = 0;
+    if (!slave) {
+        m->master = 0;
+    }
+}
+
+/** Whether `m` is a mount that a path can meet: active, and in some
+ * namespace's view. */
+static int in_use(const struct vfs_mount *m)
+{
+    return m && m->state == VFS_ACTIVE && !vfs_mount_unseen(m) && m != vfs_memfd_mount();
+}
+
+/** Link the mount `top`, and the mounts below it that the namespace which
+ * sees it sees, through `tree_next`, each after the one it is on. Of the
+ * mounts on `top` itself, with `dir`, only those at the place the first
+ * `len` bytes of `dir` name or below it, and what is on them, as Linux's
+ * `copy_tree` takes only the children of the source under its dentry: a
+ * bind of one directory then reads none of the other mounts on its mount. */
+static void tree_gather(struct vfs_mount *top, const char *dir, uint32_t len)
+{
+    uint32_t id = (uint32_t)vfs_mount_ns_id(top);
+    struct vfs_mount *at, *c, *last = top;
+
+    top->tree_next = NULL;
+    for (at = top; at; at = at->tree_next) {
+        for (c = at->children; c; c = c->sibling) {
+            if (c != top && in_use(c) && idset_has(&c->ns_seen, id) &&
+                (at != top || !dir || place_in(c->covered_path, dir, len))) {
+                c->tree_next = NULL;
+                last->tree_next = c;
+                last = c;
+            }
+        }
+    }
+}
+
+void vfs_tree_list(struct vfs_mount *top, int rec)
+{
+    tree_gather(top, NULL, 0);
+    if (!rec) {
+        top->tree_next = NULL;
+    }
+}
+
+/** Take the mounts of the tree `top` that `tree_share` put in groups out of
+ * them, or with `keep` leave them there and forget which they were. */
+static void tree_shared(struct vfs_mount *top, int keep)
+{
+    struct vfs_mount *m;
+
+    for (m = top; m; m = m->tree_next) {
+        if (m->mark == MARK_GROUP && !keep) {
+            idset_del(&groups, m->group);
+            m->group = 0;
+        }
+        m->mark = 0;
+    }
+}
+
+/** Put each mount of the tree `top` that is in no group in one of its own,
+ * marked until `tree_shared`. 0, or -ENOMEM with nothing changed. */
+static int tree_share(struct vfs_mount *top)
+{
+    struct vfs_mount *m;
+
+    for (m = top; m; m = m->tree_next) {
+        m->mark = 0;
+    }
+    for (m = top; m; m = m->tree_next) {
+        if (!m->group) {
+            if (group_new(m) != 0) {
+                tree_shared(top, 0);
+                return -ENOMEM;
+            }
+            m->mark = MARK_GROUP;
+        }
+    }
+    return 0;
+}
+
+int vfs_mount_propagation(struct vfs_mount *m, uint32_t type, int rec)
+{
+    struct vfs_mount *t;
+
+    vfs_tree_list(m, rec);
+    if (type == VFS_MS_SHARED && tree_share(m) != 0) {
+        return -ENOMEM;
+    }
+    tree_shared(m, 1);
+    for (t = m; t; t = t->tree_next) {
+        if (type == VFS_MS_SHARED) {
+            t->unbindable = 0;
+            continue;
+        }
+        vfs_mount_leave(t, type == VFS_MS_SLAVE);
+        if (type != VFS_MS_SLAVE) {
+            t->unbindable = type == VFS_MS_UNBINDABLE;
+        }
+    }
+    return 0;
+}
+
+int vfs_tree_unbindable(const struct vfs_mount *m)
+{
+    uint32_t id = (uint32_t)vfs_mount_ns_id(m);
+    int i;
+
+    for (i = 0; i < vfs_mount_slots(); i++) {
+        const struct vfs_mount *c = vfs_mount_at(i);
+
+        if (in_use(c) && c->unbindable && idset_has(&c->ns_seen, id) && vfs_mount_within(c, m)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/** The group the group `id` receives from, 0 for none: its mounts all have
+ * the same master. */
+static uint32_t group_master(uint32_t id)
+{
+    int i;
+
+    for (i = 0; i < vfs_mount_slots(); i++) {
+        const struct vfs_mount *c = vfs_mount_at(i);
+
+        if (c && c->group == id) {
+            return c->master;
+        }
+    }
+    return 0;
+}
+
+/** Whether what happens on the group `id` happens on `m` too. */
+static int receives(const struct vfs_mount *m, uint32_t id)
+{
+    uint32_t up = m->master;
+
+    if (m->group == id) {
+        return 1;
+    }
+    while (up && up != id) {
+        up = group_master(up);
+    }
+    return up != 0;
+}
+
+/** Whether the group `id` has a mount the namespace of id `ns` sees at or
+ * below `root`. */
+static int group_seen(uint32_t id, uint32_t ns, const struct vfs_mount *root)
+{
+    int i;
+
+    for (i = 0; i < vfs_mount_slots(); i++) {
+        const struct vfs_mount *c = vfs_mount_at(i);
+
+        if (in_use(c) && c->group == id && idset_has(&c->ns_seen, ns) &&
+            vfs_mount_within(c, root)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+uint32_t vfs_mount_sender(const struct vfs_mount *m, uint32_t ns, const struct vfs_mount *root)
+{
+    uint32_t up = m->master;
+
+    while (up && !group_seen(up, ns, root)) {
+        up = group_master(up);
+    }
+    return up;
+}
+
+/* Attaching. */
+
+/* A place a mount is put: the node `covered` of `parent`, NULL for a name
+ * of a synthetic directory, its path, and the same place within the file
+ * system `parent` shows, "" for that file system's root. */
+struct spot {
+    struct vfs_mount *parent;
+    void *covered;
+    const char *path;
+    const char *inner;
+};
+
+/** The root of what `m` shows as the front of a path in its file system. */
+static const char *inner_root(const struct vfs_mount *m)
+{
+    return m->bind_of && m->bind_root[1] != '\0' ? m->bind_root : "";
+}
+
+/** Put the place of `at` on the mount `r`, which shows the same file
+ * system, in `*covered` and `*path`: 1, 0 when `r` does not show it, or
+ * -ENOMEM. */
+static int spot_on(const struct spot *at, struct vfs_mount *r, void **covered, const char **path)
+{
+    const char *front = inner_root(r), *rest = at->inner;
+    char *place;
+    uint32_t n;
+
+    while (*front && *front == *rest) {
+        front++;
+        rest++;
+    }
+    if (*front || (*rest && *rest != '/')) {
+        return 0;
+    }
+    *covered = !*rest ? r->root : r->type->ops->lookup_rest ? NULL : at->covered;
+    n = vfs_place_len(r);
+    place = kmalloc(n + 1);
+    if (!place) {
+        return -ENOMEM;
+    }
+    k_memcpy(place, r->covered_path, n);
+    place[n] = '\0';
+    *path = vfs_text_join(place, rest);
+    kfree(place);
+    return *path ? 1 : -ENOMEM;
+}
+
+/** Whether the namespace that sees `m` has more mounts than it may, those
+ * being made among them. */
+static int ns_full(const struct vfs_mount *m)
+{
+    uint32_t id = (uint32_t)vfs_mount_ns_id(m), n = 0;
+    int i;
+
+    if ((uint32_t)vfs_mount_slots() <= NS_MOUNTS_MAX) {
+        return 0;
+    }
+    for (i = 0; i < vfs_mount_slots(); i++) {
+        const struct vfs_mount *c = vfs_mount_at(i);
+
+        n += c && idset_has(&c->ns_seen, id);
+    }
+    return n > NS_MOUNTS_MAX;
+}
+
+/* The trees an attachment makes. `last` ends the list, linked through
+ * `trees` from the tree attached. */
+struct spread {
+    struct spot at;
+    struct vfs_mount *top; /* the tree attached, linked through `tree_next` */
+    struct vfs_mount *last;
+    struct userns *owner; /* the caller's mount namespace's */
+};
+
+/**
+ * Whether `r` is a mount of the tree `top` that a spread attaches, which
+ * receives no copy of itself: a tree moved from a detached one, as
+ * open_tree(2) gives it, is a peer of the mount it was copied from, which
+ * may be in the group of its new parent. Linux leaves such a tree out of
+ * the spread, being in no namespace until it is attached (`IS_MNT_NEW`).
+ */
+static int of_tree(const struct vfs_mount *top, const struct vfs_mount *r)
+{
+    const struct vfs_mount *t;
+
+    for (t = top; t; t = t->tree_next) {
+        if (t == r) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/** The place of `c` in the tree `src` when that tree is put at `path`. */
+static const char *twin_place(const struct vfs_mount *src, const struct vfs_mount *c,
+                              const char *path)
+{
+    const char *tail = c->covered_path + vfs_place_len(src);
+
+    return vfs_text_join(path[1] == '\0' ? "" : path, tail);
+}
+
+/**
+ * Copy the tree `src` onto the mount `r` at the spread's place: peers of the
+ * mounts of `src` or, with `slave`, mounts that receive from them, each in a
+ * new group when `r` is shared. `*made` has the copy, or NULL when `r` does
+ * not show the place or is in a detached tree, which receives nothing, as
+ * on Linux, until it has a place. A copy into a namespace of another user
+ * namespace cannot be taken apart there (`locked`). 0, -ENOMEM, or -ENOSPC
+ * for a namespace with too many mounts.
+ */
+static int tree_copy(struct spread *sp, struct vfs_mount *src, struct vfs_mount *r, int slave,
+                     struct vfs_mount **made)
+{
+    const struct mntns *ns = mntns_of_id((uint32_t)vfs_mount_ns_id(r));
+    struct vfs_mount *s, *n, *top = NULL, *end = NULL;
+    const char *path = NULL;
+    void *covered = NULL;
+    int rc = ns->detached ? 0 : spot_on(&sp->at, r, &covered, &path);
+
+    *made = NULL;
+    if (rc <= 0) {
+        return rc;
+    }
+    for (s = src; s; s = s->tree_next) {
+        if (s == src) {
+            n = vfs_mount_clone(s, r, covered, vfs_text_copy(path), ns->id);
+        } else {
+            n = vfs_mount_clone(s, s->parent->twin, s->covered, twin_place(src, s, path), ns->id);
+        }
+        s->twin = n;
+        if (!n) {
+            break;
+        }
+        n->tree_next = NULL;
+        if (top) {
+            end->tree_next = n;
+            n->locked = n->locked || mntns_owner(ns) != sp->owner;
+        } else {
+            top = n;
+            n->locked = 0;
+            n->trees = NULL;
+            sp->last->trees = n;
+            sp->last = n;
+        }
+        end = n;
+        if (slave) {
+            n->master = s->group;
+            n->group = 0;
+            if (r->group && group_new(n) != 0) {
+                break;
+            }
+        }
+    }
+    vfs_text_free(path);
+    *made = top;
+    return s ? -ENOMEM : ns_full(r) ? -ENOSPC : 0;
+}
+
+/* A group whose receivers are still to be given copies, and the tree they
+ * receive: the one on a mount of the group, or where none shows the place
+ * the one the group was to receive. */
+struct level {
+    struct level *next;
+    uint32_t group;
+    struct vfs_mount *from;
+};
+
+/** Whether `r`, a mount in use in a group, is the first of it in the
+ * table. */
+static int group_first(const struct vfs_mount *r)
+{
+    int i;
+
+    for (i = 0; vfs_mount_at(i) != r; i++) {
+        if (in_use(vfs_mount_at(i)) && vfs_mount_at(i)->group == r->group) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/** Give the peers of one group copies of `from`: with `slave`, the first
+ * receives from it and the others are that copy's peers; without, they are
+ * peers of `from` itself, and the spread's own mount is left out. `*first`
+ * has the tree that those who receive from the group are to copy. */
+static int level_peers(struct spread *sp, uint32_t group, struct vfs_mount *from, int slave,
+                       struct vfs_mount **first)
+{
+    int i, rc = 0, n = vfs_mount_slots();
+
+    *first = from;
+    for (i = 0; rc == 0 && i < n; i++) {
+        struct vfs_mount *r = vfs_mount_at(i), *made;
+
+        if (!in_use(r) || r->group != group || r == sp->at.parent || of_tree(sp->top, r)) {
+            continue;
+        }
+        rc = tree_copy(sp, *first, r, slave && *first == from, &made);
+        if (slave && made && *first == from) {
+            *first = made;
+        }
+    }
+    return rc;
+}
+
+/** Give each mount that receives from the group of `lv` a copy, and put the
+ * groups among them on the list, `*tail` being its end. */
+static int level_slaves(struct spread *sp, struct level *lv, struct level **tail)
+{
+    int i, rc = 0, n = vfs_mount_slots();
+
+    for (i = 0; rc == 0 && i < n; i++) {
+        struct vfs_mount *r = vfs_mount_at(i), *made;
+        struct level *next;
+
+        if (!in_use(r) || r->master != lv->group || of_tree(sp->top, r)) {
+            continue;
+        }
+        if (!r->group) {
+            rc = tree_copy(sp, lv->from, r, 1, &made);
+        } else if (group_first(r)) {
+            next = kzalloc(sizeof(*next));
+            if (!next) {
+                return -ENOMEM;
+            }
+            next->group = r->group;
+            (*tail)->next = next;
+            *tail = next;
+            rc = level_peers(sp, r->group, lv->from, 1, &next->from);
+        }
+    }
+    return rc;
+}
+
+/**
+ * Copy the tree `top`, whose mounts are all in groups, to every mount that
+ * receives from the spread's parent: that mount's peers, then the mounts
+ * that receive from its group, group by group, so that each copy is made
+ * from the one it is to receive from. 0, or the error of `tree_copy` with
+ * some made.
+ */
+static int tree_spread(struct spread *sp, struct vfs_mount *top)
+{
+    struct level *lv = kzalloc(sizeof(*lv)), *tail = lv, *next;
+    int rc;
+
+    if (!lv) {
+        return -ENOMEM;
+    }
+    lv->group = sp->at.parent->group;
+    rc = level_peers(sp, lv->group, top, 0, &lv->from);
+    for (; lv; lv = next) {
+        if (rc == 0) {
+            rc = level_slaves(sp, lv, &tail);
+        }
+        next = lv->next;
+        kfree(lv);
+    }
+    return rc;
+}
+
+/** Copy the tree `top`, gathered or just made, wherever what is mounted at
+ * the place `path` of `parent` belongs too. The copies are linked after
+ * `top` through `trees`. 0, or the error of `tree_copy`. */
+static int spread_from(struct vfs_mount *top, struct vfs_mount *parent, void *covered,
+                       const char *path)
+{
+    struct spread sp;
+    int rc;
+
+    top->trees = NULL;
+    if (ns_full(top)) {
+        return -ENOSPC;
+    }
+    if (!parent || !parent->group) {
+        return 0;
+    }
+    if (tree_share(top) != 0) {
+        return -ENOMEM;
+    }
+    sp.at.parent = parent;
+    sp.at.covered = covered;
+    sp.at.path = path;
+    sp.top = top;
+    sp.at.inner = vfs_text_join(inner_root(parent), path + vfs_place_len(parent));
+    sp.last = top;
+    sp.owner = mntns_owner(proc_mntns(current_proc));
+    if (!sp.at.inner) {
+        return -ENOMEM;
+    }
+    if (sp.at.inner[1] == '\0') {
+        vfs_text_free(sp.at.inner);
+        sp.at.inner = vfs_text_none;
+    }
+    rc = tree_spread(&sp, top);
+    vfs_text_free(sp.at.inner);
+    return rc;
+}
+
+/** The mount other than `m` at the place of `m` on its parent, or NULL:
+ * on the chain of that place in the hash, or for a nameless one among the
+ * mounts on the parent. */
+static struct vfs_mount *same_place(const struct vfs_mount *m)
+{
+    struct vfs_mount *c = !m->parent   ? NULL
+                          : m->covered ? vfs_mount_chain(m->parent, m->covered)
+                                       : m->parent->children;
+
+    for (; c; c = m->covered ? c->hash_next : c->sibling) {
+        if (c != m && c->parent == m->parent && c->covered == m->covered && in_use(c) &&
+            (m->covered || place_is(c->covered_path, m->covered_path))) {
+            return c;
+        }
+    }
+    return NULL;
+}
+
+/** Make the trees from `top` on, linked through `trees`, active. A mount
+ * already at the place a tree takes goes on top of that tree, as on Linux,
+ * so that what was seen there still is. */
+static void trees_publish(struct vfs_mount *top)
+{
+    struct vfs_mount *t, *m, *over;
+
+    vfs_seq_begin();
+    for (t = top; t; t = t->trees) {
+        over = same_place(t);
+        if (over) {
+            vfs_mount_put_on(over, t, t->root);
+        }
+        for (m = t; m; m = m->tree_next) {
+            m->state = VFS_ACTIVE;
+            m->mark = 0;
+        }
+        mntns_touch((uint32_t)vfs_mount_ns_id(t));
+    }
+    vfs_seq_end();
+}
+
+void vfs_tree_abort(struct vfs_mount *top)
+{
+    struct vfs_mount *t, *m;
+
+    for (t = top; t; t = t->trees) {
+        for (m = t; m; m = m->tree_next) {
+            vfs_mount_unsee(m);
+            m->state = VFS_ACTIVE;
+            m->mark = 0;
+        }
+    }
+    vfs_reap_detached();
+}
+
+int vfs_tree_attach(struct vfs_mount *top)
+{
+    int rc = spread_from(top, top->parent, top->covered, top->covered_path);
+
+    if (rc != 0) {
+        vfs_tree_abort(top);
+        return rc;
+    }
+    trees_publish(top);
+    return 0;
+}
+
+int vfs_tree_bind(struct vfs_mount *top, struct vfs_mount *from, const char *full,
+                  const struct vfs_mount *skip, int all)
+{
+    uint32_t len = full[1] == '\0' ? 0 : (uint32_t)k_strlen(full);
+    struct vfs_mount *c, *n, *last = top;
+    char *front;
+    int rc = 0;
+
+    front = kmalloc(vfs_place_len(top) + 1);
+    if (!front) {
+        return -ENOMEM;
+    }
+    k_memcpy(front, top->covered_path, vfs_place_len(top));
+    front[vfs_place_len(top)] = '\0';
+    tree_gather(from, full, len);
+    from->twin = top;
+    for (c = from->tree_next; c && rc == 0; c = c->tree_next) {
+        c->twin = NULL;
+        if (!c->parent->twin || c == top || c == skip || (c->unbindable && !all)) {
+            continue;
+        }
+        n = vfs_mount_clone(c, c->parent->twin, c->covered,
+                            vfs_text_join(front, c->covered_path + len),
+                            (uint32_t)vfs_mount_ns_id(top));
+        c->twin = n;
+        if (n) {
+            n->tree_next = NULL;
+            last->tree_next = n;
+            last = n;
+        } else {
+            rc = -ENOMEM;
+        }
+    }
+    kfree(front);
+    return rc;
+}
+
+/* Moving. */
+
+/** Put the text of the place `at` as the process with the root `root`, a
+ * place's path, names it in `out`, a path page: from its root, or with two
+ * slashes from the root of the mount table for a place outside it. */
+static void place_from(const char *root, const char *at, char *out)
+{
+    uint32_t n = root[1] == '\0' ? 0 : (uint32_t)k_strlen(root);
+
+    if (place_in(at, root, n)) {
+        k_strncpy(out, at[n] ? at + n : "/", VFS_PATH_MAX);
+    } else {
+        out[0] = '/';
+        k_strncpy(out + 1, at, VFS_PATH_MAX - 1);
+    }
+}
+
+/**
+ * Change the recorded working directory of `p`, which lies in the tree moved
+ * from the place `was` to `now`, as a working directory that moves is named
+ * by its new path on Linux. `root` is the path of the process's root, and
+ * `a` and `b` are path pages. A path that does not fit stays as it is.
+ */
+static void cwd_follow(process_t *p, const char *root, const char *was, const char *now, char *a,
+                       char *b)
+{
+    const char *cwd = proc_cwd(p);
+    uint32_t n;
+
+    place_from(root, was, a);
+    n = a[1] == '\0' ? 0 : (uint32_t)k_strlen(a);
+    if (!place_in(cwd, a, n)) {
+        return;
+    }
+    place_from(root, now, b);
+    k_strncpy(a, cwd + n, VFS_PATH_MAX);
+    n = b[1] == '\0' ? 0 : (uint32_t)k_strlen(b);
+    if (n + k_strlen(a) + 1 > VFS_PATH_MAX || (a[0] == '\0' && n == 0)) {
+        (void)proc_cwd_set(p, b);
+        return;
+    }
+    k_strncpy(b + n, a, VFS_PATH_MAX - n);
+    (void)proc_cwd_set(p, b);
+}
+
+/** Whether a thread of a lower pid shares the working directory of `p`. */
+static int cwd_counted(const process_t *p)
+{
+    const process_t *q;
+
+    for (q = proc_list; q; q = q->next) {
+        if (q->fs == p->fs && q->pid < p->pid && q->state != PROC_UNUSED &&
+            q->state != PROC_ZOMBIE) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/** The process of the least pid above `after` whose working directory is in
+ * the tree `top` and whose root is not, or NULL; of those that share one,
+ * the first. */
+static process_t *cwd_next(const struct vfs_mount *top, uint32_t after)
+{
+    process_t *p, *best = NULL;
+
+    for (p = proc_list; p; p = p->next) {
+        const struct fs_struct *fs = p->fs;
+
+        if (p->state != PROC_UNUSED && p->state != PROC_ZOMBIE && fs && fs->cwd_mnt &&
+            p->pid > after && (!best || p->pid < best->pid) && vfs_mount_within(fs->cwd_mnt, top) &&
+            !(fs->root_mnt && vfs_mount_within(fs->root_mnt, top)) && !cwd_counted(p)) {
+            best = p;
+        }
+    }
+    return best;
+}
+
+/** `cwd_follow` for every process with its working directory in the tree
+ * `top`, moved from `was`. A process whose root is in the tree too, or
+ * whose root's path cannot be had, keeps its path. The root's path may
+ * sleep, so each process is found by its pid again after it. */
+static void cwds_follow(struct vfs_mount *top, const char *was)
+{
+    char *root = path_buf_get(), *a = path_buf_get(), *b = path_buf_get();
+    uint32_t pid = 0;
+    process_t *p;
+
+    while (root && a && b && (p = cwd_next(top, pid)) != NULL) {
+        uint32_t was_pid = p->pid;
+        struct vfs_ref at;
+        int rc = 0;
+
+        k_strncpy(root, "/", VFS_PATH_MAX);
+        at.mnt = p->fs->root_mnt;
+        at.node = p->fs->root_node;
+        if (at.mnt && (rc = vfs_enter(at.mnt)) == 0) {
+            vfs_ref_hold(&at);
+            rc = vfs_node_path(at.mnt, at.node, root, VFS_PATH_MAX);
+            vfs_ref_release(&at);
+        }
+        if (rc == 0 && cwd_next(top, pid) == p) {
+            cwd_follow(p, root, was, top->covered_path, a, b);
+        }
+        pid = was_pid;
+    }
+    path_buf_put(b);
+    path_buf_put(a);
+    path_buf_put(root);
+}
+
+/** Have the namespace of id `id` see the tree `top`, gathered, in place of
+ * the one that does. 0, or -ENOMEM with nothing changed. */
+static int tree_view(struct vfs_mount *top, uint32_t id)
+{
+    uint32_t was = (uint32_t)vfs_mount_ns_id(top);
+    struct vfs_mount *t, *u;
+
+    for (t = top; t; t = t->tree_next) {
+        if (vfs_mount_view_move(t, id) != 0) {
+            for (u = top; u != t; u = u->tree_next) {
+                (void)vfs_mount_view_move(u, was);
+            }
+            return -ENOMEM;
+        }
+    }
+    return 0;
+}
+
+int vfs_tree_move(struct vfs_mount *m, struct vfs_mount *parent, void *covered, const char *path)
+{
+    const char *was = vfs_text_copy(m->covered_path);
+    uint32_t id = (uint32_t)vfs_mount_ns_id(m);
+    struct vfs_mount *t;
+    int rc = was ? 0 : -ENOMEM;
+
+    tree_gather(m, NULL, 0);
+    for (t = m; t; t = t->tree_next) {
+        t->place_next = t == m ? vfs_text_copy(path) : twin_place(m, t, path);
+        rc = t->place_next ? rc : -ENOMEM;
+    }
+    m->trees = NULL;
+    vfs_seq_begin();
+    if (rc == 0) {
+        rc = tree_view(m, (uint32_t)vfs_mount_ns_id(parent));
+    }
+    if (rc == 0) {
+        rc = spread_from(m, parent, covered, path);
+    }
+    if (rc != 0) {
+        (void)tree_view(m, id);
+        vfs_seq_end();
+        for (t = m; t; t = t->tree_next) {
+            vfs_text_free(t->place_next);
+            t->place_next = NULL;
+        }
+        vfs_text_free(was);
+        if (m->trees) {
+            vfs_tree_abort(m->trees);
+        }
+        tree_shared(m, 0);
+        return rc;
+    }
+    vfs_mount_put_on(m, parent, covered);
+    for (t = m; t; t = t->tree_next) {
+        vfs_mount_place_set(t, t->place_next);
+        t->place_next = NULL;
+    }
+    trees_publish(m);
+    cwds_follow(m, was);
+    vfs_seq_end();
+    vfs_text_free(was);
+    return 0;
+}
+
+/* Unmounting. */
+
+/** A bind is never the base of another, so only a base's binds are
+ * searched for in the table. */
+uint32_t vfs_mount_users(const struct vfs_mount *m)
+{
+    uint32_t n = m->refs - m->picks;
+    const struct vfs_mount *c;
+    int i;
+
+    for (c = m->children; c; c = c->sibling) {
+        n -= (uint32_t)(c != m && c->on_parent);
+    }
+    for (i = 0; !m->bind_of && i < vfs_mount_slots(); i++) {
+        c = vfs_mount_at(i);
+        if (c && c != m) {
+            n -= (uint32_t)(c->bind_of == m);
+        }
+    }
+    return n;
+}
+
+/** Whether a mount in some view is on `m`. With `over`, one over the root
+ * of `m` is no such mount, and `*over` has it, or NULL. */
+static int has_mounts(const struct vfs_mount *m, struct vfs_mount **over)
+{
+    struct vfs_mount *c;
+    int n = 0;
+
+    if (over) {
+        *over = NULL;
+    }
+    for (c = m->children; c; c = c->sibling) {
+        if (vfs_mount_unseen(c)) {
+            continue;
+        }
+        if (over && c->covered && c->covered == m->root) {
+            *over = c;
+        } else {
+            n = 1;
+        }
+    }
+    return n;
+}
+
+/** Whether the mount `q` on `r` is at the place that `m` is at on its own
+ * parent, which shows the same file system as `r`. Two nodes of it are
+ * compared; a name of a synthetic directory, which is no node, is compared
+ * as the place within the file system. */
+static int same_spot(const struct vfs_mount *m, const struct vfs_mount *q)
+{
+    const char *a[2], *b[2];
+    int i = 0, j = 0;
+
+    if (m->covered && q->covered) {
+        return m->covered == q->covered;
+    }
+    a[0] = inner_root(m->parent);
+    a[1] = m->covered_path + vfs_place_len(m->parent);
+    b[0] = inner_root(q->parent);
+    b[1] = q->covered_path + vfs_place_len(q->parent);
+    for (;;) {
+        while (i < 2 && *a[i] == '\0') {
+            i++;
+        }
+        while (j < 2 && *b[j] == '\0') {
+            j++;
+        }
+        if (i == 2 || j == 2) {
+            return i == j;
+        }
+        if (*a[i]++ != *b[j]++) {
+            return 0;
+        }
+    }
+}
+
+/** The next mount from index `*i` on at the place of `m` on a mount that
+ * receives from the parent of `m`, `*i` moved past it; NULL at the end. */
+static struct vfs_mount *spot_next(const struct vfs_mount *m, int *i)
+{
+    while (m->parent && m->parent->group && *i < vfs_mount_slots()) {
+        struct vfs_mount *q = vfs_mount_at((*i)++);
+
+        if (in_use(q) && q != m && q->parent && q->parent != m->parent && in_use(q->parent) &&
+            vfs_mount_base(q->parent) == vfs_mount_base(m->parent) &&
+            receives(q->parent, m->parent->group) && same_spot(m, q)) {
+            return q;
+        }
+    }
+    return NULL;
+}
+
+int vfs_umount_busy(const struct vfs_mount *m, int spread)
+{
+    struct vfs_mount *q, *over;
+    int i = 0;
+
+    if (vfs_mount_users(m) > 0 || has_mounts(m, NULL)) {
+        return 1;
+    }
+    while (spread && (q = spot_next(m, &i)) != NULL) {
+        if (!has_mounts(q, &over) && vfs_mount_users(q) > 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void vfs_umount_mark(struct vfs_mount *m)
+{
+    m->mark = MARK_GOES;
+}
+
+/** Whether the asked mount `q` goes: every mount on it goes, but one over
+ * its root, and it is not locked to a parent that stays. */
+static int asked_goes(const struct vfs_mount *q)
+{
+    const struct vfs_mount *c;
+
+    if (q->locked && q->parent->mark != MARK_GOES) {
+        return 0;
+    }
+    for (c = q->children; c; c = c->sibling) {
+        if (!vfs_mount_unseen(c) && c->mark != MARK_GOES &&
+            !(c->covered && c->covered == q->root)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/** Mark the mounts that go with the marked ones. */
+static void marks_spread(void)
+{
+    int i, j, more = 1;
+
+    for (i = 0; i < vfs_mount_slots(); i++) {
+        struct vfs_mount *m = vfs_mount_at(i), *q;
+
+        j = 0;
+        while (m && m->mark == MARK_GOES && (q = spot_next(m, &j)) != NULL) {
+            if (!q->mark) {
+                q->mark = MARK_ASKED;
+            }
+        }
+    }
+    while (more) {
+        more = 0;
+        for (i = 0; i < vfs_mount_slots(); i++) {
+            struct vfs_mount *q = vfs_mount_at(i);
+
+            if (q && q->mark == MARK_ASKED && asked_goes(q)) {
+                q->mark = MARK_GOES;
+                more = 1;
+            }
+        }
+    }
+}
+
+/** Put the mount `over`, which covers the root of `m` and stays when `m`
+ * goes, at the place of `m`, or of the mount highest above `m` that goes
+ * too, as Linux's `propagate_umount` restores such a mount. */
+static void topper_stays(struct vfs_mount *over, struct vfs_mount *m)
+{
+    const char *path;
+
+    while (m->parent && m->parent->mark == MARK_GOES) {
+        m = m->parent;
+    }
+    path = vfs_text_copy(m->covered_path);
+    vfs_mount_put_on(over, m->parent, m->covered);
+    if (path) {
+        vfs_mount_place_set(over, path);
+    }
+}
+
+void vfs_umount_take(void)
+{
+    struct vfs_mount *over;
+    int i;
+
+    marks_spread();
+    vfs_seq_begin();
+    for (i = 0; i < vfs_mount_slots(); i++) {
+        struct vfs_mount *m = vfs_mount_at(i);
+
+        if (!m || m->mark != MARK_GOES) {
+            continue;
+        }
+        (void)has_mounts(m, &over);
+        if (over && over->mark != MARK_GOES) {
+            topper_stays(over, m);
+        }
+    }
+    for (i = 0; i < vfs_mount_slots(); i++) {
+        struct vfs_mount *m = vfs_mount_at(i);
+
+        if (m && m->mark == MARK_GOES) {
+            vfs_mount_unsee(m);
+        }
+        if (m) {
+            m->mark = 0;
+        }
+    }
+    vfs_seq_end();
+}

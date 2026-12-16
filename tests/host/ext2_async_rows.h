@@ -151,13 +151,48 @@ static void async_create_row(void)
 }
 
 /**
- * On a mount that writes back, on a write-through disk that answers writes
- * from its volatile cache (a virtio disk under QEMU's cache=writeback), 64
- * directories and 64 files made in the root, then a sync: the sync sends
- * one flush for each level of the orders the operations made, the new
+ * Mount a fresh volume for a flush row so that it writes back, on a
+ * write-through disk that answers writes from its volatile cache (a virtio
+ * disk under QEMU's cache=writeback), with room in the cache below the dirty
+ * limit for all the row dirties, and sync it. 1, or 0 with the row failed
+ * and nothing mounted; `flush_row_end` follows either.
+ */
+static int flush_row_mount(void)
+{
+    wbytes = build_image(wimg, 4096, 128, PROFILE, 16, "tree");
+    use_image(wimg, wbytes);
+    stop_after = -1;
+    bcache_set_limit(16384);
+    dev.flags |= BLOCK_WRITE_THROUGH;
+    dev.unflushed = 0;
+    track_unflushed = 1;
+    if (mount_flags(0) != 0) {
+        check(0, "a flush row's volume mounts so that it writes back");
+        return 0;
+    }
+    check(OPS->sync(&mnt) == 0, "a flush row's volume syncs after its mount");
+    return 1;
+}
+
+/** End a flush row: unmount its volume, which must be clean, and give the
+ * device and the cache back as the other rows have them. */
+static void flush_row_end(void)
+{
+    if (mnt.root) {
+        check(unmount_rw() == 0 && e2fsck_clean(wimg), "and the volume unmounts clean");
+    }
+    track_unflushed = 0;
+    dev.flags &= ~BLOCK_WRITE_THROUGH;
+    dev.unflushed = 0;
+    bcache_set_limit(0);
+}
+
+/**
+ * The flushes of a sync of 64 directories and 64 files made in the root: one
+ * between each two levels of the orders the operations made, the new
  * directories' blocks, the root's inode, the new inodes and the root's
- * entries, and one at its end, 4 in all, where it sent 197, one or two for
- * each block that waits. Linux's ext4 driver, mounting the volume without a
+ * entries, and one at its end, 4 in all, where a flush for each block that
+ * waits makes 197. Linux's ext4 driver, mounting the volume without a
  * journal, sends one flush for the sync and keeps no order across a crash.
  * The flushes are printed, as `ext2-flush: result:`.
  */
@@ -166,17 +201,7 @@ static void async_flush_row(void)
     char name[40];
     int i, rc = 0, sent;
 
-    wbytes = build_image(wimg, 4096, 128, PROFILE, 16, "tree");
-    use_image(wimg, wbytes);
-    stop_after = -1;
-    bcache_set_limit(8192);
-    dev.flags |= BLOCK_WRITE_THROUGH;
-    dev.unflushed = 0;
-    track_unflushed = 1;
-    if (mount_flags(0) != 0) {
-        check(0, "the flush row's volume mounts so that it writes back");
-    } else {
-        check(OPS->sync(&mnt) == 0, "the flush row's volume syncs after its mount");
+    if (flush_row_mount()) {
         for (i = 0; rc == 0 && i < 64; i++) {
             snprintf(name, sizeof name, "d%d", i);
             rc = async_make(1, name);
@@ -189,12 +214,526 @@ static void async_flush_row(void)
         printf("ext2-flush: result: the sync of 64 mkdirs and 64 creates sent %d flushes\n", sent);
         check(sent <= 4,
               "and the sync sends one flush for each level of its orders and one at its end");
-        check(unmount_rw() == 0 && e2fsck_clean(wimg), "and the volume unmounts clean");
     }
-    track_unflushed = 0;
-    dev.flags &= ~BLOCK_WRITE_THROUGH;
-    dev.unflushed = 0;
-    bcache_set_limit(0);
+    flush_row_end();
+}
+
+/* The directories `async_names_flush_row` makes in one, more than a look
+ * along a block's way gathers and than the cache lists unflushed writes. */
+#define ASYNC_NAMES 500
+
+/**
+ * The flushes of one directory block's write behind ASYNC_NAMES new names:
+ * as many directories made in one, with no write of the device, then the
+ * last of them removed, which writes the block that named it before it
+ * returns. The block waits for the new inodes, those for the images of the
+ * parent's inode, one for each name, and each image for its own directory's
+ * block, which is 3 flushes. The names fill more than one block, and the
+ * parent's growth into the second is 3 levels more: the second block's
+ * first bytes wait for the inode of the name that needed it, and the
+ * parent's new pointer waits for those bytes and the later inodes for the
+ * pointer. So the removal sends 6 however many blocks a level has. A look
+ * along the way that stops at an image which needs a flush, and does not
+ * read the newer ones behind it, sends a flush for most names of the
+ * first block, since the device takes one block a request. The flushes are
+ * printed, as `ext2-flush: result:`.
+ */
+static void async_names_flush_row(void)
+{
+    char name[40];
+    void *d = 0;
+    int i, rc = 0, made, sent;
+
+    if (flush_row_mount()) {
+        if (OPS->mkdir(&mnt, mnt.root, "wide", 0755) == 0) {
+            d = walk("/wide", &rc);
+        }
+        check(d && OPS->sync(&mnt) == 0, "an empty directory is on the medium");
+    }
+    if (d) {
+        made = writes_made;
+        for (i = 0; rc == 0 && i < ASYNC_NAMES; i++) {
+            snprintf(name, sizeof name, "n%d", i);
+            rc = OPS->mkdir(&mnt, d, name, 0755);
+        }
+        check(rc == 0 && writes_made == made, "500 directories made in it write nothing");
+        sent = flushes_sent;
+        check(OPS->rmdir(&mnt, d, name) == 0 && writes_made > made,
+              "and the removal of the last writes its block and what the block waits for");
+        sent = flushes_sent - sent;
+        printf("ext2-flush: result: the rmdir behind %d new names sent %d flushes\n", ASYNC_NAMES,
+               sent);
+        check(sent >= 1 && sent <= 6, "with a flush for each level of the way, not for each name");
+        OPS->put(&mnt, d);
+    }
+    flush_row_end();
+}
+
+/**
+ * The flushes of temporary files: 64 made with no name and dropped, then 64
+ * made in the root, closed and unlinked in turn under one name, send none.
+ * Each takes back the inode the last one freed, whose free the device never
+ * had, and the removal of a name the device never had waits in the cache.
+ * The flushes are printed, as `ext2-flush: result:`.
+ */
+static void async_temp_flush_row(void)
+{
+    void *n;
+    int i, rc = 0, sent;
+
+    if (flush_row_mount()) {
+        sent = flushes_sent;
+        for (i = 0; rc == 0 && i < 64; i++) {
+            n = 0;
+            rc = OPS->tmpfile(&mnt, mnt.root, 0600, 0, &n);
+            if (n) {
+                OPS->put(&mnt, n);
+            }
+        }
+        check(rc == 0, "64 files with no name are made and dropped");
+        for (i = 0; rc == 0 && i < 64; i++) {
+            n = make_file(mnt.root, "temp", &rc);
+            if (n) {
+                OPS->put(&mnt, n);
+                rc = OPS->unlink(&mnt, mnt.root, "temp");
+            }
+        }
+        check(rc == 0, "and 64 files are made and removed under one name");
+        sent = flushes_sent - sent;
+        printf("ext2-flush: result: 64 files with no name and 64 removed sent %d flushes\n", sent);
+        check(sent == 0, "with no flush of the disk");
+    }
+    flush_row_end();
+}
+
+/* The files `async_lock_flush_row` writes, each behind a lock file. */
+#define ASYNC_LOCKS 64
+
+/**
+ * The writes and flushes of files written as Nix writes a store path: a
+ * lock file made, the file made beside it and written, and the lock removed,
+ * given a byte to tell a waiter it is stale, and dropped, ASYNC_LOCKS times.
+ * The lock's name is not the last added, since the file's comes after it,
+ * and its removal still waits in the cache, since the device never had it;
+ * its free leaves its inode's bit cleared in the bitmap, the next lock takes
+ * the inode back, and the bitmap then holds what the device holds and needs
+ * no write before the file's new inode. The free of the lock's block is
+ * kept, so the block bitmap takes the next file's block with no write
+ * first. So the rounds send no flush, and at most one write each, the inode
+ * bitmap's, when the lock's free finds the file's set there. The flushes
+ * and writes are printed, as `ext2-flush: result:`. The unmount makes the
+ * kept frees, and e2fsck finds no block left taken.
+ */
+static void async_lock_flush_row(void)
+{
+    char name[40];
+    void *lock, *f;
+    int i, rc = 0, sent, made;
+
+    if (flush_row_mount()) {
+        sent = flushes_sent;
+        made = writes_made;
+        for (i = 0; rc == 0 && i < ASYNC_LOCKS; i++) {
+            snprintf(name, sizeof name, "path%d", i);
+            lock = make_file(mnt.root, "path.lock", &rc);
+            f = lock ? make_file(mnt.root, name, &rc) : 0;
+            if (f) {
+                rc = write_at(f, name, (uint32_t)strlen(name), 0);
+                OPS->put(&mnt, f);
+            }
+            if (lock) {
+                rc = rc == 0 ? OPS->unlink(&mnt, mnt.root, "path.lock") : rc;
+                rc = rc == 0 ? write_at(lock, "d", 1, 0) : rc;
+                OPS->put(&mnt, lock);
+            }
+        }
+        check(rc == 0, "64 files are each written behind a lock file");
+        sent = flushes_sent - sent;
+        made = writes_made - made;
+        printf("ext2-flush: result: 64 files behind lock files sent %d flushes and %d writes\n",
+               sent, made);
+        check(sent == 0 && made <= ASYNC_LOCKS,
+              "with no flush of the disk and at most one write a file");
+    }
+    flush_row_end();
+}
+
+/* The files of one block each that `async_late_space_row` makes and
+ * removes, fewer than a mount keeps frees of. */
+#define ASYNC_LATES 32
+
+/**
+ * Frees a mount keeps for later count as free, and an ENOSPC waits for
+ * them: ASYNC_LATES files of a block each made in a directory, synced and
+ * removed leave statfs's free count where it was before them, though their
+ * bits stay set until a sync; then a file written a block at a time until
+ * ENOSPC takes every block, the kept ones too, and statfs counts none free.
+ */
+static void async_late_space_row(void)
+{
+    struct vfs_statfs st;
+    uint64_t before = 0, off = 0;
+    char name[40];
+    void *d = 0, *f;
+    int i, rc;
+
+    if (flush_row_mount()) {
+        rc = OPS->mkdir(&mnt, mnt.root, "late", 0755);
+        d = rc == 0 ? walk("/late", &rc) : 0;
+        check(d && OPS->sync(&mnt) == 0 && OPS->statfs(&mnt, &st) == 0, "a directory is made");
+        before = st.bfree;
+        for (i = 0; d && rc == 0 && i < ASYNC_LATES; i++) {
+            snprintf(name, sizeof name, "k%d", i);
+            f = make_file(d, name, &rc);
+            if (f) {
+                rc = write_at(f, pattern, 4096, 0);
+                OPS->put(&mnt, f);
+            }
+        }
+        check(rc == 0 && OPS->sync(&mnt) == 0, "32 files of a block each are made and synced");
+        for (i = 0; d && rc == 0 && i < ASYNC_LATES; i++) {
+            snprintf(name, sizeof name, "k%d", i);
+            rc = OPS->unlink(&mnt, d, name);
+        }
+        check(rc == 0 && OPS->statfs(&mnt, &st) == 0 && st.bfree == before,
+              "and removed, and statfs counts their blocks free again");
+        f = make_file(mnt.root, "fill", &rc);
+        while (f && (rc = write_at(f, pattern, 4096, off)) == 0) {
+            off += 4096;
+        }
+        if (f) {
+            OPS->put(&mnt, f);
+        }
+        check(rc == -ENOSPC && OPS->statfs(&mnt, &st) == 0 && st.bfree == 0,
+              "a file written to ENOSPC takes every block, the kept ones too");
+        if (d) {
+            OPS->put(&mnt, d);
+        }
+    }
+    flush_row_end();
+}
+
+/* The directory of the files that the kept-free rows make and remove. */
+static void *late_dir;
+
+/** Make in `late_dir` ASYNC_LATES files of a block each, and sync them; 0,
+ * or the first error. */
+static int late_make(void)
+{
+    char name[40];
+    void *f;
+    int i, rc = 0;
+
+    for (i = 0; rc == 0 && i < ASYNC_LATES; i++) {
+        snprintf(name, sizeof name, "k%d", i);
+        f = make_file(late_dir, name, &rc);
+        if (f) {
+            rc = write_at(f, pattern, 4096, 0);
+            OPS->put(&mnt, f);
+        }
+    }
+    return rc == 0 ? OPS->sync(&mnt) : rc;
+}
+
+/** Remove the files of `late_make`, whose frees the mount keeps; 0, or the
+ * first error. */
+static int late_remove(void)
+{
+    char name[40];
+    int i, rc = 0;
+
+    for (i = 0; rc == 0 && i < ASYNC_LATES; i++) {
+        snprintf(name, sizeof name, "k%d", i);
+        rc = OPS->unlink(&mnt, late_dir, name);
+    }
+    return rc;
+}
+
+/**
+ * A remount read-only makes the frees a mount keeps: ASYNC_LATES files of a
+ * block each made, synced and removed leave their bits set, and a remount
+ * read-only must leave a volume that e2fsck finds clean while it is mounted
+ * so, with statfs's free count unchanged; a remount writable then mounts it
+ * so again.
+ */
+static void async_late_remount_row(void)
+{
+    struct vfs_statfs st;
+    uint64_t before = 0;
+    int rc;
+
+    if (flush_row_mount()) {
+        rc = OPS->mkdir(&mnt, mnt.root, "late", 0755);
+        late_dir = rc == 0 ? walk("/late", &rc) : 0;
+        check(late_dir && late_make() == 0 && late_remove() == 0 && OPS->statfs(&mnt, &st) == 0,
+              "32 files of a block each are made, synced and removed");
+        before = st.bfree;
+        rc = OPS->remount(&mnt, VFS_MS_RDONLY, NULL);
+        if (rc == 0) {
+            mnt.flags = VFS_MS_RDONLY;
+        }
+        check(rc == 0 && e2fsck_clean(wimg) && OPS->statfs(&mnt, &st) == 0 && st.bfree == before,
+              "a remount read-only makes their kept frees, and e2fsck finds the volume clean");
+        rc = OPS->remount(&mnt, 0, NULL);
+        if (rc == 0) {
+            mnt.flags = 0;
+        }
+        check(rc == 0, "and a remount writable mounts it so again");
+        if (late_dir) {
+            OPS->put(&mnt, late_dir);
+        }
+        late_dir = 0;
+    }
+    flush_row_end();
+}
+
+/** Remove the files of `late_make` and look up /hello.txt, whose table block
+ * `policy_unread` fails; the first error. */
+static int late_stop_step(void)
+{
+    int rc = late_remove();
+
+    return rc == 0 ? damage_lookup("/hello.txt") : rc;
+}
+
+/**
+ * A mount that a fault stops keeps the frees it kept, with their blocks
+ * taken, and a remount writable drops them before its check, which counts
+ * them lost and leaves them to e2fsck: under `errors=remount-ro`, on a mount
+ * that writes back, ASYNC_LATES files of a block each are made in a
+ * directory and synced; with the cache emptied, they are removed, which
+ * keeps their frees, and a lookup whose table block cannot be read stops
+ * the mount. The remount writable must succeed, its check count the blocks
+ * lost, statfs count them taken, and e2fsck find them marked used with
+ * nothing using them, the counts that follow and the volume's error bit,
+ * and nothing else.
+ */
+static void async_late_stop_row(void)
+{
+    static const char *const lost[] = {"Block bitmap differences", "Free blocks count wrong"};
+    const char *img = fix_path("late.ext2");
+    struct vfs_statfs st;
+    uint64_t before = 0;
+    int rc, hits = 0;
+
+    use_image(img, build_image(img, 4096, 128, PROFILE, 16, "tree"));
+    if (mount_options(0, "errors=remount-ro") != 0 || (mnt.flags & VFS_MS_RDONLY)) {
+        check(0, "the stop row's volume mounts so that it writes back");
+        return;
+    }
+    rc = OPS->mkdir(&mnt, mnt.root, "late", 0755);
+    late_dir = rc == 0 ? walk("/late", &rc) : 0;
+    check(late_dir && late_make() == 0 && OPS->statfs(&mnt, &st) == 0,
+          "32 files of a block each are made in a directory and synced");
+    before = st.bfree;
+    if (late_dir) {
+        hits = policy_unread(inode_block_of(img, "/hello.txt"), late_stop_step, &rc);
+    }
+    check(hits > 0 && rc == -EIO && (mnt.flags & VFS_MS_RDONLY) != 0,
+          "and removed, and a lookup whose table block cannot be read stops the mount");
+    last_check[0] = 0;
+    rc = OPS->remount(&mnt, 0, NULL);
+    if (rc == 0) {
+        mnt.flags = 0;
+    }
+    check(rc == 0 && strstr(last_check, "check: 32 lost blocks") != 0 &&
+              OPS->statfs(&mnt, &st) == 0 && st.bfree == before,
+          "a remount writable drops the kept frees, its check counts their blocks lost, and "
+          "statfs counts them taken");
+    if (late_dir) {
+        OPS->put(&mnt, late_dir);
+    }
+    late_dir = 0;
+    rc = unmount_rw();
+    check(rc == 0 && disk_state(img) == 2 && fsck_judged(img) == 4 && findings_among(lost, 2),
+          "and e2fsck finds those blocks marked used with nothing using them, and the error");
+}
+
+/** The bytes of block `blk` in the captured write `i`, or NULL when the
+ * write does not cover it. */
+static const unsigned char *async_write_block(int i, uint64_t blk)
+{
+    uint64_t from = wlog_lba[i] / 8, to = (wlog_lba[i] + wlog_count[i] - 1) / 8;
+
+    if (blk < from || blk > to || !wlog_data[i] || wlog_lba[i] % 8 != 0) {
+        return 0;
+    }
+    return wlog_data[i] + (blk - from) * 4096;
+}
+
+/** Whether the directory block `d` has an entry named `name`. */
+static int async_block_names(const unsigned char *d, const char *name)
+{
+    uint32_t at = 0, len = (uint32_t)strlen(name);
+
+    while (at + 8 <= 4096) {
+        uint32_t rec = d[at + 4] | d[at + 5] << 8;
+
+        if (rec < 8) {
+            return 0;
+        }
+        if ((d[at] | d[at + 1] | d[at + 2] | d[at + 3]) && d[at + 6] == len &&
+            memcmp(d + at + 8, name, len) == 0) {
+            return 1;
+        }
+        at += rec;
+    }
+    return 0;
+}
+
+/**
+ * On a mount that writes back, a synced file renamed into a directory made
+ * a moment before beside it, whose name and the file's old one share the
+ * root's block: the rename orders the removal after the new path, that
+ * block first (`path_commit`), and then writes the block at once for the
+ * removal (`dir_commit`), which takes an image of it. The table block that
+ * lowers the file's count must reach the device after the root's block
+ * without the old name with a flush between, though the removal went dirty
+ * after the first order on that block, or a loss of power leaves the old
+ * name over a count of one.
+ */
+static void async_rename_newdir_row(void)
+{
+    static unsigned char data[4096];
+    uint64_t root = 0, table = 0;
+    uint32_t slot = 0;
+    void *f, *d = 0;
+    int i, rc, err, gone = -1, lowered = -1, flushed = 0;
+
+    if (!flush_row_mount()) {
+        flush_row_end();
+        return;
+    }
+    (void)debugfs_numbers("stat /", "(0):", &root, 1);
+    memset(data, 0x4e, sizeof(data));
+    f = make_file(mnt.root, "moved", &rc);
+    if (f) {
+        table = node_table_lba(f, &slot) / 8;
+    }
+    check(f && root != 0 && write_at(f, data, sizeof(data), 0) == 0 && OPS->sync(&mnt) == 0,
+          "a file made, written and synced in the root");
+    if (f && OPS->mkdir(&mnt, mnt.root, "fresh", 0755) == 0) {
+        d = walk("/fresh", &err);
+    }
+    wlog_reset();
+    wlog_capture = 1;
+    check(d && OPS->rename(&mnt, mnt.root, "moved", d, "moved") == 0 && OPS->sync(&mnt) == 0,
+          "a directory made beside it, the file renamed into it and the volume synced");
+    for (i = 0; i < wlog_n; i++) {
+        const unsigned char *r = async_write_block(i, root);
+        const unsigned char *t = async_write_block(i, table);
+
+        if (gone < 0 && r && async_block_names(r, "fresh") && !async_block_names(r, "moved")) {
+            gone = i;
+        }
+        if (lowered < 0 && t && (t[slot + 26] | t[slot + 27] << 8) == 1) {
+            lowered = i;
+        }
+    }
+    for (i = 0; i < flush_n; i++) {
+        flushed = flushed || (gone < flush_log[i] && flush_log[i] <= lowered);
+    }
+    if (gone < 0 || lowered < 0 || !flushed) {
+        printf("  the root's block without the old name at write %d, the lowered count at %d, "
+               "%d flushes\n",
+               gone, lowered, flush_n);
+    }
+    check(gone >= 0 && lowered > gone && flushed && !wlog_overflow,
+          "the lowered count reaches the device after the removal, with a flush between");
+    wlog_capture = 0;
+    wlog_reset();
+    if (d) {
+        OPS->put(&mnt, d);
+    }
+    if (f) {
+        OPS->put(&mnt, f);
+    }
+    flush_row_end();
+}
+
+/**
+ * On a mount that writes back, two synced files of one directory block and
+ * one table block removed one after the other, with a flush of the disk
+ * between, as another process's fsync makes: each removal writes the
+ * root's block at once (`dir_commit`), and the table block, dirty since the
+ * first, waits for that block from the first removal on. The table block
+ * that frees the second file must still reach the device after the root's
+ * block without its name with a flush between, though the first removal's
+ * write of that block is on the medium already, or a loss of power leaves
+ * the name on a freed inode.
+ */
+static void async_unlink_pair_row(void)
+{
+    static unsigned char data[4096];
+    uint64_t root = 0, table = 0, other = 0;
+    uint32_t slot = 0, slot2 = 0;
+    void *a, *b;
+    int i, rc, gone = -1, freed = -1, flushed = 0;
+
+    if (!flush_row_mount()) {
+        flush_row_end();
+        return;
+    }
+    (void)debugfs_numbers("stat /", "(0):", &root, 1);
+    memset(data, 0x51, sizeof(data));
+    a = make_file(mnt.root, "first", &rc);
+    b = a ? make_file(mnt.root, "second", &rc) : 0;
+    if (b) {
+        other = node_table_lba(a, &slot2) / 8;
+        table = node_table_lba(b, &slot) / 8;
+    }
+    check(b && root != 0 && table == other && write_at(a, data, sizeof(data), 0) == 0 &&
+              write_at(b, data, sizeof(data), 0) == 0 && OPS->sync(&mnt) == 0,
+          "two files of one table block made, written and synced in the root");
+    if (a) {
+        OPS->put(&mnt, a);
+    }
+    if (b) {
+        OPS->put(&mnt, b);
+    }
+    wlog_reset();
+    wlog_capture = 1;
+    check(b && OPS->unlink(&mnt, mnt.root, "first") == 0 && bcache_flush(&dev) == 0 &&
+              OPS->unlink(&mnt, mnt.root, "second") == 0 && OPS->sync(&mnt) == 0,
+          "the first removed, the disk flushed, the second removed and the volume synced");
+    for (i = 0; i < wlog_n; i++) {
+        const unsigned char *r = async_write_block(i, root);
+        const unsigned char *t = async_write_block(i, table);
+
+        if (gone < 0 && r && !async_block_names(r, "second")) {
+            gone = i;
+        }
+        if (freed < 0 && t && (t[slot + 26] | t[slot + 27] << 8) == 0) {
+            freed = i;
+        }
+    }
+    for (i = 0; i < flush_n; i++) {
+        flushed = flushed || (gone < flush_log[i] && flush_log[i] <= freed);
+    }
+    if (gone < 0 || freed < 0 || !flushed) {
+        printf("  the root's block without the second name at write %d, its inode freed at %d, "
+               "%d flushes\n",
+               gone, freed, flush_n);
+    }
+    check(gone >= 0 && freed > gone && flushed && !wlog_overflow,
+          "the second inode is freed on the device after its name, with a flush between");
+    wlog_capture = 0;
+    wlog_reset();
+    flush_row_end();
+}
+
+/** The rows that count the disk's flushes on a mount that writes back. */
+static void async_flush_rows(void)
+{
+    async_flush_row();
+    async_names_flush_row();
+    async_temp_flush_row();
+    async_lock_flush_row();
+    async_late_space_row();
+    async_late_remount_row();
+    async_late_stop_row();
+    async_rename_newdir_row();
+    async_unlink_pair_row();
 }
 
 /**
@@ -473,7 +1012,7 @@ static void async_fsync_rows(void)
 static void async_rows(void)
 {
     async_create_row();
-    async_flush_row();
+    async_flush_rows();
     async_image_row();
     async_fsync_rows();
     async_matrix_rows();

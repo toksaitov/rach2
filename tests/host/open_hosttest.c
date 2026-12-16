@@ -5,6 +5,8 @@
  * rach2/sys/mm/filemap.c, on a model mounted type and a model KRFFS root.
  *
  * host-deps: tests/host/compat/vfs_name_none.c tests/host/compat/devtree_none.c
+ * host-deps: tests/host/compat/filecap_none.c
+ * host-deps: tests/host/compat/overlay_none.c
  * host-deps: rach2/sys/fs/fd.c rach2/sys/lib/kstring.c
  * host-deps: rach2/sys/lib/kctypes.c tests/host/compat/park_host.c
  * host-deps: rach2/sys/fs/nodelock.c rach2/sys/mm/notify.c
@@ -23,6 +25,7 @@
  *   the end of another thread's call, and a dup2 whose source is closed
  *   while the replacement of its target sleeps;
  * - the errors of an open, a dup and a dup2 that get no descriptor;
+ * - the device policy mknod asks, and what it makes without asking;
  * - an unlink and a rename on the KRFFS root of a file an open is
  *   installing or a program runs from;
  * - the release of a program's file that lost its name, under the root's
@@ -108,6 +111,9 @@ static void fd_holds_release(void);
 static long sys_ftruncate(isr_params_t *params);
 static long ksys_ftruncate(int fd, long long length);
 static long ksys_truncate(const char __user *upath, long long length);
+static int32_t fd_ring_rw(struct fd_entry *e, uintptr_t addr, uint32_t count, int64_t pos,
+                          int write, int vector);
+static int32_t fd_ring_sync(struct fd_entry *e, int data);
 static long ksys_pread64(int fd, char __user *buf, size_t count, long long pos);
 static long ksys_pwrite64(int fd, const char __user *buf, size_t count, long long pos);
 static long ksys_fadvise64(int fd, long long offset, long long len, uint32_t advice);
@@ -344,6 +350,7 @@ const struct vfs_type vfs_exfat_type = {"exfat", 0, 0, 0, 0};
 const struct vfs_type vfs_ext2_type = {"ext2", 0, 0, 0, 0};
 /* tmpfs's type, which no mount of the rows has. */
 const struct vfs_type vfs_tmpfs_type = {"tmpfs", 0, 0, 0, 0};
+const struct vfs_type vfs_devfs_type = {"devfs", 0, 0, 0, 0};
 static const struct vfs_type mounted_type = {0};
 /* A mounted type whose uses are serialised under its namespace lock, as
  * KRFFS volumes and ext2 are, for the attribute rows. */
@@ -729,6 +736,24 @@ int32_t fifo_attach(struct fd_entry *e, const void *mnt, uint64_t ino, int flags
     return -ENXIO;
 }
 
+/** No row opens a pipe's end again by its link, so none is one of
+ * pipe(2)'s for it: 0. */
+int pipe_anonymous(const struct fd_entry *e)
+{
+    (void)e;
+    return 0;
+}
+
+/** No row opens a pipe again through its descriptor's link. */
+int32_t pipe_reopen(struct fd_entry *e, const struct fd_entry *src, int flags)
+{
+    (void)e;
+    (void)src;
+    (void)flags;
+    check(0, "unexpected pipe reopen");
+    return -ENXIO;
+}
+
 /** The device row's /dev name, "dri/card0"; any other row fails. */
 const char *devfs_name_of(int block, uint32_t rdev)
 {
@@ -755,11 +780,59 @@ int devfs_open(const char *name, int flags)
 }
 
 /** Fail the row: no row looks up a terminal. */
-struct pty *pty_get(int index)
+struct pts_node *pts_node_at(int index)
 {
     (void)index;
     check(0, "unexpected terminal lookup");
+    return NULL;
+}
+
+/** Fail the row: no row looks up a terminal. */
+void pts_numbers_of(int index, struct pts_numbers *out)
+{
+    (void)index;
+    (void)out;
+    check(0, "unexpected terminal lookup");
+}
+
+/** The device of /dev, the only devpts there is. */
+uint32_t pts_dev(int id)
+{
+    (void)id;
+    return DEVFS_FSID;
+}
+
+/** Fail the row: no row looks up a terminal: -1. */
+int pts_nth(int pts, int n)
+{
+    (void)pts;
+    (void)n;
+    check(0, "unexpected terminal lookup");
+    return -1;
+}
+
+/** Fail the row: no row looks up a terminal: -ENXIO. */
+int pty_open_master(int pts, int flags)
+{
+    (void)pts;
+    (void)flags;
+    check(0, "unexpected terminal lookup");
+    return -ENXIO;
+}
+
+/** No devpts is mounted: 0. */
+int vfs_pts_beside(const struct vfs_ref *dir)
+{
+    (void)dir;
     return 0;
+}
+
+/** Fail the row: no row opens a ptmx by its entry. */
+void vfs_name_dir(const struct vfs_name *name, struct vfs_ref *dir)
+{
+    (void)name;
+    (void)dir;
+    check(0, "unexpected directory of an entry");
 }
 
 /** Fail the row: no row opens a terminal. */
@@ -1119,6 +1192,23 @@ int vfs_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
     return arg->op == VFS_XATTR_LIST ? 0 : -EOPNOTSUPP;
 }
 
+/** This type's open cuts nothing, so the truncation always follows it. */
+int vfs_open_cut(const struct vfs_mount *mnt, void *opened)
+{
+    (void)mnt;
+    (void)opened;
+    return 0;
+}
+
+/** This type has no flush, so a close sends nothing before the release. */
+int vfs_flush(struct vfs_mount *mnt, void *handle, const void *owner)
+{
+    (void)mnt;
+    (void)handle;
+    (void)owner;
+    return 0;
+}
+
 /** Return an open identity distinct from the node. */
 int vfs_open_node(struct vfs_mount *mnt, void *at, int flags, void **out)
 {
@@ -1420,6 +1510,12 @@ void vfs_leave(struct vfs_mount *mnt)
     leaves++;
 }
 
+/** Not reached: no description here has a detached tree of mounts. */
+void vfs_tree_closed(struct mntns *ns)
+{
+    (void)ns;
+}
+
 /** Close the handle when the description is freed, which is where a release
  * sleeps: run what the row has happen meanwhile. The orphan rows'
  * descriptions open nothing on the root, and have nothing to close. */
@@ -1516,6 +1612,14 @@ void inotify_desc(struct open_file *ofd, uint32_t mask)
 {
     (void)ofd;
     (void)mask;
+}
+
+/** No open is a watched file's, so none records its directory. */
+struct vfs_mount *inotify_desc_file(const struct open_file *ofd, uint64_t *ino)
+{
+    (void)ofd;
+    *ino = 0;
+    return NULL;
 }
 
 /** No row's file system is watched. */
@@ -1830,6 +1934,13 @@ void socket_unref(struct socket *sock)
     check(0, "unexpected socket release");
 }
 
+/** Fail the row: no row has a socket. */
+void socket_close(struct socket *sock)
+{
+    (void)sock;
+    check(0, "unexpected socket close");
+}
+
 /** Count the drops of a process's record locks, and whose they were. */
 void lock_close(const struct lock_key *key)
 {
@@ -1998,6 +2109,7 @@ NO_PROC_INO(procfs_ino_self)
 NO_PROC_INO(procfs_ino_thread_self)
 NO_PROC_INO(procfs_ino_disk)
 NO_PROC_INO(procfs_ino_filesystems)
+NO_PROC_INO(procfs_ino_devices)
 NO_PROC_INO(procfs_ino_interrupts)
 NO_PROC_INO(procfs_ino_loop)
 NO_PROC_INO(procfs_ino_meminfo)
@@ -2615,6 +2727,22 @@ int procfs_open_ns(int pid, int kind, int flags)
     return -ENOENT;
 }
 
+/** No row's mount is nsfs, so no namespace is held through it. */
+const struct vfs_type vfs_nsfs_type = {.name = "nsfs"};
+
+/** Nothing: the model's namespaces are the first ones. */
+void ns_get(struct ns_common *c)
+{
+    (void)c;
+}
+
+/** NULL: the model has no file of a namespace. */
+struct ns_common *nsfs_node_ns(void *node)
+{
+    (void)node;
+    return NULL;
+}
+
 /** No proc data file has a private mode in the model. */
 uint32_t procfs_owner_mode(int procfile)
 {
@@ -2776,6 +2904,16 @@ int procfs_may_read_as(int pid, int use_real)
     return 0;
 }
 
+/** No mount of proc hides a process: 0. */
+int procfs_hides(const struct synth_view *v, int pid, uint32_t least, int use_real)
+{
+    (void)v;
+    (void)pid;
+    (void)least;
+    (void)use_real;
+    return 0;
+}
+
 /** No model descriptor has a proc link inode. */
 uint32_t procfs_fd_link_ino(const struct vpath *vp, int id)
 {
@@ -2817,9 +2955,10 @@ int procfs_readlink_fd(int pid, int fd, char *buf, int cap)
 }
 
 /** The replacement task has an inode of its own. */
-uint32_t procfs_ino_pid(int pid)
+uint32_t procfs_ino_node(const struct vpath *vp, int id)
 {
-    if (reused_pid && pid == reused_pid)
+    (void)vp;
+    if (reused_pid && id == reused_pid)
         return 71;
     check(0, "unexpected /proc lookup");
     return 0;
@@ -6235,9 +6374,9 @@ static void departed_proc_open(void)
 
     proc_root.kind = VNODE_PROC_NS_DIR;
     proc_root.pid = 7;
-    proc_root.pidns_ino = 1;
+    proc_root.view.pidns_ino = 1;
     cwd_owner.ino = 31;
-    k_memcpy(cwd_proc.covered_path, "/proc", 6);
+    cwd_proc.covered_path = "/proc";
     fd = synth_open_dir(&proc_root, O_PATH | O_DIRECTORY, &cwd_owner);
     check(fd >= 0, "O_PATH opens the original directory after reap");
     synth_mount_record(fd, &ref, &proc_root, O_PATH);
@@ -6319,7 +6458,7 @@ static void covered_cwd(void)
     proc_root.tid = 0;
     proc_root.kind = VNODE_PROC_DIR;
     proc_root.pid = 0;
-    proc_root.pidns_ino = 0;
+    proc_root.view.pidns_ino = 0;
     cwd_owner.kept = 0;
     check(cwd_refs == 0, "empty path calls release the held directory");
     row_fs.cwd_mnt = NULL;
@@ -6370,17 +6509,70 @@ static void dac_capabilities(void)
     uint32_t uid = proc.euid;
 
     proc.euid = 0;
-    proc.cap_lost[0] = ~(1u << CAP_DAC_READ_SEARCH);
+    proc.caps_own = 1;
+    proc.cap_prm[0] = proc.cap_eff[0] = 1u << CAP_DAC_READ_SEARCH;
     check(cred_access_bits(12, 13, S_IFDIR, CRED_X, 0) == 0 &&
               cred_access_bits(12, 13, S_IFDIR, CRED_W, 0) == -EACCES &&
               cred_access_bits(12, 13, S_IFREG | 0100u, CRED_X, 0) == -EACCES,
           "READ_SEARCH searches a directory but grants neither writes nor file execution");
-    proc.cap_lost[0] = ~(1u << CAP_DAC_OVERRIDE);
+    proc.cap_prm[0] = proc.cap_eff[0] = 1u << CAP_DAC_OVERRIDE;
     check(cred_access_bits(12, 13, S_IFREG, CRED_X, 0) == -EACCES &&
               cred_access_bits(12, 13, S_IFREG | 0100u, CRED_X, 0) == 0,
           "DAC_OVERRIDE executes files with at least one execute bit");
     proc.euid = uid;
-    proc.cap_lost[0] = 0;
+    proc.caps_own = 0;
+}
+
+/* The device policy of `mknod_policy_row`: what it answers, how often it was
+ * asked, and for what. */
+static struct {
+    int answer;
+    int asked;
+    int block;
+    uint32_t major;
+    uint32_t minor;
+    unsigned access;
+} policy;
+
+/** The device policy, as devfs asks one that is set. */
+int devfs_check(int block, uint32_t major, uint32_t minor, unsigned access)
+{
+    policy.asked++;
+    policy.block = block;
+    policy.major = major;
+    policy.minor = minor;
+    policy.access = access;
+    return policy.answer;
+}
+
+/**
+ * mknod asks the device policy of a device alone, with the number its wide
+ * encoding names and the right to make nodes, after it has refused a caller
+ * who is not root, and answers what the policy does: a refusal is -EPERM and
+ * no policy 0. The character device 0:0, an overlay's whiteout, is made by
+ * anyone and asks nothing.
+ */
+static void mknod_policy_row(void)
+{
+    uint32_t uid = proc.euid, dev = (4000u << 8) | (70000u & 0xFFu) | ((70000u & ~0xFFu) << 12);
+
+    proc.euid = 0;
+    proc.caps_own = 0;
+    check(mknod_policy(S_IFCHR, dev) == 0 && policy.asked == 1 && !policy.block &&
+              policy.major == 4000 && policy.minor == 70000 && policy.access == DEVFS_ACC_MKNOD,
+          "mknod asks the policy for the device's number and the right to make it");
+    policy.answer = -EPERM;
+    check(mknod_policy(S_IFBLK, 0x801) == -EPERM && policy.asked == 2 && policy.block &&
+              policy.major == 8 && policy.minor == 1,
+          "a policy that refuses a block device refuses its node");
+    check(mknod_policy(S_IFIFO, 0x801) == 0 && mknod_policy(0, 0x801) == 0 &&
+              mknod_policy(S_IFCHR, 0) == 0 && policy.asked == 2,
+          "a FIFO, a file and an overlay's whiteout ask no policy");
+    proc.euid = 1000;
+    check(mknod_policy(S_IFCHR, 0x103) == -EPERM && policy.asked == 2 &&
+              mknod_policy(S_IFCHR, 0) == 0,
+          "a caller who is not root makes a whiteout alone");
+    proc.euid = uid;
 }
 
 int main(int argc, char **argv)
@@ -6403,6 +6595,11 @@ int main(int argc, char **argv)
     covered_cwd();
     open_permission_order();
     dac_capabilities();
+    mknod_policy_row();
+    if (argc == 2 && __builtin_strcmp(argv[1], "--mknod-policy-only") == 0) {
+        printf("open-hosttest: mknod policy: %s\n", failures ? "fail" : "pass");
+        return failures != 0;
+    }
     if (argc == 2 && __builtin_strcmp(argv[1], "--attribute-open-only") == 0) {
         truncation();
         read_only_order();

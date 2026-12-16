@@ -346,6 +346,40 @@ static int ptmx_rows(void)
 }
 
 /**
+ * Open `path` with O_PATH and `more`, and that descriptor again by its link
+ * in /proc/self/fd with `flags`. Returns whether the second open gives a
+ * descriptor that does I/O, for an `err` of 0, or fails with `err`.
+ */
+static int reopens(const char *path, int more, int flags, int err)
+{
+    char link[32], c;
+    int at = open(path, O_PATH | more), fd, ok;
+
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", at);
+    fd = open(link, flags);
+    ok = at >= 0 && (err ? fd < 0 && errno == err
+                         : fd >= 0 && (fcntl(fd, F_GETFL) & O_PATH) == 0 && read(fd, &c, 1) >= 0);
+    close(fd);
+    close(at);
+    return ok;
+}
+
+/** Check that an O_PATH descriptor on /dev or /proc opens again by its link,
+ * with the errors of the node. Returns 0, or 1 once the failure is
+ * reported. */
+static int reopen_rows(void)
+{
+    if (!reopens("/dev/null", 0, O_RDWR, 0) || !reopens("/proc/meminfo", 0, O_RDONLY, 0) ||
+        !reopens("/proc/self/stat", 0, O_RDONLY, 0) ||
+        !reopens("/proc/meminfo", 0, O_RDONLY | O_DIRECTORY, ENOTDIR) ||
+        !reopens("/proc/self", O_NOFOLLOW, O_RDONLY, ELOOP)) {
+        return fail("an O_PATH descriptor opened by its link");
+    }
+    report_held();
+    return 0;
+}
+
+/**
  * Check O_PATH descriptors on /dev and /proc: devices, a /proc file, a
  * directory and two links, followed and not. Returns 0, or 1 once the failure
  * is reported.
@@ -404,7 +438,7 @@ static int synth_rows(void)
     }
     report_held();
     close(fd);
-    return 0;
+    return reopen_rows();
 }
 
 /** Begin the report and plan its assertions, in the order they are
@@ -434,7 +468,8 @@ static void plan(void)
                                       "dev-dir",
                                       "nofollow-self",
                                       "nofollow-fd-link",
-                                      "proc-self-followed"};
+                                      "proc-self-followed",
+                                      "synth-reopened"};
     unsigned i;
 
     report_begin(report_case(environ, "guest.default.opathmusl"));

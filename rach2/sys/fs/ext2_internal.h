@@ -70,6 +70,7 @@
 
 #include "ext2.h"
 #include "ext2xattr.h"
+#include "posixacl.h"
 #include "../arch/arch.h"
 #include "../mm/kheap.h"
 #include "../mm/paging.h"
@@ -210,6 +211,11 @@ struct ext2_time {
 /* The shared blocks a node lists for its `fsync` (`ext2_node_share`). */
 #define EXT2_NODE_SHARED 8
 
+/* The new names a directory keeps note of as not yet on the device
+ * (`named_ino`): Nix makes a lock file, then the path beside it, and then
+ * removes the lock. */
+#define EXT2_NAMED 4
+
 /* Every open holds its node. A non-directory needs no other state. */
 struct ext2_handle {
     struct ext2_node *node;
@@ -244,8 +250,26 @@ struct ext2_node {
      * lookup found a name in, kept under its lock, as Linux keeps
      * `i_dir_start_lookup` (fs/ext2/dir.c:356 and 395). */
     uint32_t lookup_from;
+    struct ext2_dir_hint *dir_hints; /* block summaries, under the directory lock */
+    uint32_t dir_hints_count;
+    uint32_t dir_hints_epoch; /* the volume check's epoch when the summaries were read */
+    /* The inode of the directory that a file's last lookup, creation, link
+     * or rename named it in, or 0: where `ext2_path` looks first for the
+     * file's name, which it checks, before it walks the volume. One word,
+     * set and read without a lock. */
+    uint32_t parent_hint;
     /* Entry changes, under the directory lock; not stored on disk. */
     uint64_t dir_version;
+    /* A directory's last entries added, each the only name of a new inode,
+     * all in one cache block since it last went dirty: the inodes, 0 for an
+     * empty slot, the block, and the count of marks at which the block last
+     * went dirty once the entries were in it (`bcache_dirtied`); a count of
+     * 0 is none. While the block keeps that count the device has never had
+     * the entries, and the removal of one writes nothing (ext2_dir.c,
+     * `name_unwritten`). Under the directory lock. */
+    uint32_t named_ino[EXT2_NAMED];
+    uint32_t named_blk;
+    uint64_t named_dirtied;
     /* EXT2_MARKED when a field `inode_encode` writes changed in memory and
      * no store of it has succeeded since, and EXT2_STORING while a store
      * runs, under the node lock: the mark is set by the primitive of every
@@ -326,8 +350,10 @@ struct ext2_dir_handle {
 
 /* `ext2_write_bytes`'s ways to write on a mount with `sync` or `dirsync`
  * (`ext2_em_strict`): through to the medium; through to the device without its
- * flush, which a later flush covers; and through to the medium on any
- * mount, for the superblock's counts and state. 0, and the first two on any
+ * flush, which a later flush covers; and to the medium on any mount before
+ * the call returns, for the superblock's counts and state and an attribute's
+ * block and inode, on a mount that writes back after what the block waits
+ * for in the cache (`durable_write`). 0, and the first two on any
  * other mount, leave the bytes dirty in the cache for `sync`. On any mount
  * WRITE_FIRST and WRITE_AFTER leave them dirty in the cache's two classes,
  * a `first` block reaching the device before any `after` one (bcache.h):
@@ -418,6 +444,52 @@ struct ext2_writeback {
  * that, which the mount's record holds; a power of two. */
 #define EXT2_NODE_FIRST 64
 
+/* The inodes a mount keeps note of as freed last (`ext2_freed`). */
+#define EXT2_FREED 8
+
+/* The blocks a mount may keep freed with their bits still set
+ * (`ext2_late_free`), and the free blocks past the reserved ones below which
+ * it keeps none, so that a decision of ENOSPC near the end of the volume
+ * meets none kept. */
+#define EXT2_LATE      64
+#define EXT2_LATE_ROOM (4 * EXT2_LATE)
+
+/* An inode freed with its bit cleared in the cache, and the count of marks
+ * at which its bitmap's cache block last went dirty then (`bcache_dirtied`);
+ * an `ino` of 0 is no note. While the block keeps that count the cleared
+ * bit is not on the device, and an allocation may take the inode back
+ * without a write of the bitmap first (ext2_alloc.c, `freed_take`). */
+struct ext2_freed {
+    uint32_t ino;
+    uint64_t dirtied;
+};
+
+/* An inode bitmap's cache block that went dirty with a free's cleared bit
+ * and has kept that count of marks since (`bcache_dirtied`), and how many
+ * of the bits cleared since are still clear: no allocation took the inode
+ * back (`freed_take`). A count of 0 leaves the block's bytes what the
+ * device holds (ext2_alloc.c, `turn_settle`). A `blk` of 0 is no note. */
+struct ext2_turn {
+    uint32_t blk;
+    uint32_t clears;
+    uint64_t dirtied;
+};
+
+/* A directory whose name the medium may lack: `ino`, made or since renamed in
+ * directory `dir` on a mount that writes back, by an entry in the cache block
+ * `blk`, in place at the mark `at` (`bcache_marks`), or ~0 until it is
+ * written. See `path_commit`. */
+struct ext2_newdir {
+    struct ext2_newdir *next;
+    uint32_t ino, dir, blk;
+    uint64_t at;
+};
+
+/* The chains of a mount's new directories, a power of two, and how many it
+ * keeps before it looks for the first time for those the medium has. */
+#define EXT2_NEWDIR_HASH  256
+#define EXT2_NEWDIR_SWEEP 256
+
 /* A mounted volume, from the heap, at `mnt->priv`. */
 struct ext2_mount {
     block_device_t *dev;
@@ -436,6 +508,7 @@ struct ext2_mount {
     uint32_t compat, incompat, ro_compat;
     uint32_t new_extra; /* the i_extra_isize of an inode made here, 0 on 128-byte inodes */
     uint32_t state;     /* s_state: EXT2_VALID_FS and EXT2_ERROR_FS */
+    volatile unsigned int dir_check_epoch; /* odd during a check, even between checks */
     /* What a fault met at run time does, an EXT2_ERRORS_ value: s_errors,
      * or `errors=` of the mount's or a remount's options; 0 only before
      * the constructor reads the superblock. */
@@ -456,6 +529,21 @@ struct ext2_mount {
     int opening;
     /* The free counts, kept equal to the sums of the descriptors'. */
     uint64_t free_blocks, free_inodes;
+    /* The notes of the last EXT2_FREED inodes freed, the oldest overwritten
+     * first at `freed_next`, under `count_lock`. */
+    struct ext2_freed freed[EXT2_FREED];
+    uint32_t freed_next;
+    /* The inode bitmaps' blocks that free cleared bits in, one a group
+     * that freed last, the oldest overwritten first at `turn_next`, under
+     * `count_lock`. */
+    struct ext2_turn turns[EXT2_FREED];
+    uint32_t turn_next;
+    /* The `lates` blocks of small frees not yet made, whose pointers are
+     * stored cleared, and the tick of the first, under `count_lock`: their
+     * bits are set and the free counts leave them out (`ext2_late_free`). */
+    uint32_t late[EXT2_LATE];
+    uint32_t lates;
+    uint64_t late_born;
     int valid_cleared; /* the superblock's valid bit was cleared by this mount */
     /* Why the volume may only be read, which a remount cannot change, or
      * NULL for a volume read-only because it was asked to be. */
@@ -484,10 +572,11 @@ struct ext2_mount {
     struct sleep_lock batch;
     struct sleep_lock group_locks[EXT2_GROUP_LOCKS];
     struct sleep_lock super;
-    /* Keeps `free_blocks`, `free_inodes`, `alloc_hint`, `next_generation`,
-     * `state`, `compat` and `ro_compat` (`ext2_count_blocks` and the
-     * functions beside it). A 32-bit one of them may be read alone as a
-     * single word, which is current at some moment of the read. */
+    /* Keeps `free_blocks`, `free_inodes`, `freed`, `late`, `alloc_hint`,
+     * `next_generation`, `state`, `compat` and `ro_compat`
+     * (`ext2_count_blocks` and the functions beside it). A 32-bit one of
+     * them may be read alone as a single word, which is current at some
+     * moment of the read. */
     struct spinlock count_lock;
     /* Keeps `writers`, `closing` and `holding`, which a writer
      * without the big lock changes or reads on its admission (`em_enter`). */
@@ -523,6 +612,16 @@ struct ext2_mount {
     int shared_lost;
     int device_writes; /* writes of the whole device under way */
     int device_lost;   /* one of them took over `shared_lost` */
+    /* The directories whose names the medium may lack, by inode number; a
+     * directory not here has its whole path on the medium. `newdir_sweep` is
+     * the count at which an added one has those on the medium dropped
+     * (`newdirs_sweep`). `linked_at` is the mark at which the last `link` to
+     * a file with a name was in place. All four under `newdir_lock`, a
+     * spinlock, under which nothing calls the cache or the heap. */
+    struct ext2_newdir *newdirs[EXT2_NEWDIR_HASH];
+    uint32_t newdir_count, newdir_sweep;
+    uint64_t linked_at;
+    struct spinlock newdir_lock;
 };
 
 /* ---- bytes off the volume, through the cache ---- */
@@ -687,6 +786,8 @@ void ext2_put(struct vfs_mount *mnt, void *node);
 int ext2_block_at(struct ext2_mount *em, const struct ext2_node *n, uint32_t index, uint32_t *out);
 int ext2_read_data(struct ext2_mount *em, const struct ext2_node *n, uint64_t off, void *dst,
                    uint32_t len, int *unread);
+void ext2_newdir_drop(struct ext2_mount *em, uint32_t ino);
+void ext2_newdirs_free(struct ext2_mount *em);
 void ext2_device_write_begin(struct ext2_mount *em);
 void ext2_device_write_end(struct ext2_mount *em);
 int ext2_em_write_out(struct vfs_mount *mnt);
@@ -744,6 +845,10 @@ void ext2_group_fetch(struct ext2_mount *em, uint32_t hint);
 int ext2_alloc_block(struct ext2_mount *em, uint32_t hint, uint32_t *out);
 void ext2_block_unwind(struct ext2_mount *em, uint32_t b);
 int ext2_punch_free(struct ext2_mount *em, struct ext2_node *n, struct punch_list *list);
+int ext2_late_free(struct ext2_mount *em);
+int ext2_blocks_fit(struct ext2_mount *em, uint64_t need);
+void ext2_late_old(struct ext2_mount *em, uint64_t before);
+void ext2_late_drop(struct ext2_mount *em);
 void ext2_gd_fetch(struct ext2_mount *em, uint32_t g);
 
 /* ext2_batch.c */
@@ -785,27 +890,6 @@ int ext2_symlink(struct vfs_mount *mnt, void *dir, const char *name, const char 
 int ext2_rename(struct vfs_mount *mnt, void *olddir, const char *oldname, void *newdir,
                 const char *newname);
 
-/* One entry of a POSIX ACL in memory, Linux's `struct posix_acl_entry`. */
-struct ext2_acl_entry {
-    uint32_t tag;  /* ACL_USER_OBJ to ACL_OTHER, Linux's values */
-    uint32_t perm; /* 4 read, 2 write, 1 execute */
-    uint32_t id;   /* the kernel's user or group id of a named entry */
-};
-
-/* A POSIX ACL in memory: `count` entries at `e`, from the heap; none when
- * `count` is 0. */
-struct ext2_acl {
-    uint32_t count;
-    struct ext2_acl_entry *e;
-};
-
-/* The ACLs a new inode takes from its directory's default ACL
- * (`ext2_acl_inherit`), each empty for none. */
-struct ext2_acl_new {
-    struct ext2_acl access;
-    struct ext2_acl dflt;
-};
-
 /* ext2.c: the attribute block of a node, for the ACLs */
 
 /** Read the value of the entry `name` of index `index` of node `n` into
@@ -823,9 +907,6 @@ int ext2_attr_set(struct vfs_mount *mnt, struct ext2_node *n, int index,
 
 /* ext2_acl.c */
 
-/** The name index of the ACL whose full attribute name is `name`, or 0 for
- * a name that is not an ACL's, or for NULL. */
-int ext2_acl_index(const char *name);
 /** getxattr, setxattr and removexattr of the ACL of `index` of node `n`,
  * as Linux's `do_get_acl` and `do_set_acl` answer them, the value in the
  * xattr form. The caller holds `n`'s lock and is admitted. */
@@ -838,13 +919,11 @@ int ext2_check_acl(struct vfs_mount *mnt, void *node, int want, int use_real);
  * umask applied where `dir` has none, as Linux's `posix_acl_create`. 0, or
  * the error of reading the default ACL, with `out` empty. */
 int ext2_acl_inherit(struct ext2_mount *em, struct ext2_node *dir, uint32_t *mode,
-                     struct ext2_acl_new *out);
+                     struct posix_acl_new *out);
 /** Store the ACLs `ext2_acl_inherit` gave on the new node `n`, whose lock
  * the caller holds, before any entry names it, and free them, as Linux's
  * `ext2_init_acl`. 0 or -errno. */
-int ext2_acl_init(struct vfs_mount *mnt, struct ext2_node *n, struct ext2_acl_new *acls);
-/** Free the ACLs `ext2_acl_inherit` gave. */
-void ext2_acl_new_free(struct ext2_acl_new *acls);
+int ext2_acl_init(struct vfs_mount *mnt, struct ext2_node *n, struct posix_acl_new *acls);
 /** After a change of node `n`'s mode, under its lock and admitted, give its
  * access ACL the new permission bits, as Linux's `posix_acl_chmod`. */
 int ext2_acl_chmod(struct vfs_mount *mnt, struct ext2_node *n);

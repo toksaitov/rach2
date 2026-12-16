@@ -683,6 +683,10 @@ const struct vfs_ops debugfs_vops = {
     0, /* check_acl */
     0, /* walk_attrs */
     0, /* unlink_absent */
+    0, /* flush */
+    0, /* map */
+    0, /* umount_begin */
+    0, /* open_cut */
 };
 
 struct dfs_options {

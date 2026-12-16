@@ -19,18 +19,20 @@
 #include <unistd.h>
 
 #include "sha256.h"
-#define H          "1111111111111111111111111111111111111111"
-#define C          "2222222222222222222222222222222222222222"
-#define T          "2026-10-10T00:00:00Z"
-#define BRANCH     "milestone/07-seven"
+#define H           "1111111111111111111111111111111111111111"
+#define C           "2222222222222222222222222222222222222222"
+#define T           "2026-10-10T00:00:00Z"
+#define BRANCH      "milestone/07-seven"
 /* The digests release.sha256 gives the kernel and the root in a row of the
  * install, which the machine's /dev/shm and /tmp then hold. */
-#define KERNEL_SUM "3333333333333333333333333333333333333333333333333333333333333333"
-#define ROOT_SUM   "4444444444444444444444444444444444444444444444444444444444444444"
+#define KERNEL_SUM  "3333333333333333333333333333333333333333333333333333333333333333"
+#define ROOT_SUM    "4444444444444444444444444444444444444444444444444444444444444444"
 /* The bootctl the build made, which the recovery trial's fallback sends. */
-#define BOOTCTL    "the build's bootctl\n"
+#define BOOTCTL     "the build's bootctl\n"
+/* How the release names the machine's bootctl, rach2-bootctl on NixOS. */
+#define ANY_BOOTCTL "$(command -v rach2-bootctl || echo bootctl)"
 /* The suites of the mock registry that a machine's run takes, less style. */
-#define SUITES     "x86_64:agents i686:fs x86_64:fs x86_64:bigmem i686:gnu x86_64:gnu"
+#define SUITES      "x86_64:agents i686:fs x86_64:fs x86_64:bigmem i686:gnu x86_64:gnu"
 static const char *ev(const char *n)
 {
     const char *v = getenv(n);
@@ -560,7 +562,7 @@ static int install_mock(const char *command)
         puts("bootctl: installed: candidate");
         return 0;
     }
-    if (!strcmp(command, "bootctl trial recovery")) {
+    if (!strcmp(command, ANY_BOOTCTL " trial recovery")) {
         append(ev("RELEASE_TEST_CALLS"), "machine write bootctl trial recovery\n");
         if (strcmp(how, "reset"))
             return 0;
@@ -691,7 +693,7 @@ static int ssh_mock(int argc, char **argv)
             append(ev("RELEASE_TEST_CALLS"), "machine write hup 4812\n");
         return 0;
     }
-    if (!strcmp(command, "bootctl status")) {
+    if (!strcmp(command, ANY_BOOTCTL " status")) {
         append(ev("RELEASE_TEST_CALLS"), "machine read\n");
         puts("bootctl: next_entry: empty");
         return 0;

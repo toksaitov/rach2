@@ -11,6 +11,7 @@
 #include "sysfs.h"
 #include "procfs.h"
 #include "../lib/kerrno.h"
+#include "../lib/kstring.h"
 #include "devtree.h"
 #include "../dmi.h"
 #include "../watchdog.h"
@@ -124,7 +125,7 @@ static void synth_copy_name(struct vpath *vp, struct comp c)
 #define CPU_ROW(n)    {"cpu/" #n, 0xF01u + (n), 0, SYNTH_ROW_CPU},
 
 /* The directories of /dev (synthfs.h). The inodes of those of /dev itself
- * follow /dev/log's, 4, below devfs's table from 16; those of /dev/cpu are
+ * are from 5, below devfs's table from 16; those of /dev/cpu are
  * from 0xF00, above the table's and the disk nodes' last and below the
  * slaves of /dev/pts, from 0x1000 (devfs.h has the whole layout). One row
  * for each of the NR_CPUS processors. /dev/net, which holds the tap device,
@@ -344,7 +345,7 @@ static const struct {
                {6, "shmmni", "64\n"},
                {0, "net", 0},
                {20, "ipv4", 0},
-               {21, "ip_forward", "0\n"},
+               {21, "ip_forward", ""},
                {1, "mqueue", 0},
                {23, "msg_default", "10\n"},
                {23, "msg_max", "10\n"},
@@ -434,15 +435,111 @@ static const char *const ipv6_files[SYNTH_IPV6_KEYS] = {
 
 /* net/ipv4/conf's files, in the order of SYNTH_IPV4_*. Its directories,
  * named as net/ipv6/conf's are, follow net/ipv6/conf's entries. */
-static const char *const ipv4_files[SYNTH_IPV4_KEYS] = {"promote_secondaries"};
+static const char *const ipv4_files[SYNTH_IPV4_KEYS] = {"promote_secondaries", "forwarding"};
 
 /* The entries of net/ipv6/conf, and the first of net/ipv4/conf. */
 #define SYNTH_IPV6_ENTRIES (SYNTH_IPV6_DIRS * (1 + SYNTH_IPV6_KEYS))
 #define SYNTH_IPV4_FIRST   (SYNTH_SYS_TABLE + SYNTH_IPV6_ENTRIES)
 
+/* The first registered entry, after net/ipv4/conf's (`sysctl_register`). */
+#define SYNTH_SYS_REGISTERED (SYNTH_IPV4_FIRST + SYNTH_IPV6_DIRS * (1 + SYNTH_IPV4_KEYS))
+
+/* The registered entries, in the order registered: a file with its
+ * definition, or a directory, with none, that a file's path needed. */
+static struct {
+    int parent;
+    const char *name;
+    const struct sysctl_def *def;
+} sysregs[SYNTH_SYS_REGISTERED_MAX];
+
+/* The registered entries, and the bytes of their names in `sysreg_names`,
+ * since a name is a part of its definition's path and is kept apart. */
+static int sysreg_count;
+static char sysreg_names[SYNTH_SYS_REGISTERED_MAX][32];
+
 int synth_sys_count(void)
 {
-    return SYNTH_IPV4_FIRST + SYNTH_IPV6_DIRS * (1 + SYNTH_IPV4_KEYS);
+    return SYNTH_SYS_REGISTERED + sysreg_count;
+}
+
+/** The registered entry `entry` is, from 0, or -1 for another. */
+static int sysreg_of(int entry)
+{
+    entry -= SYNTH_SYS_REGISTERED;
+    return entry >= 0 && entry < sysreg_count ? entry : -1;
+}
+
+const struct sysctl_def *synth_sys_def(int entry)
+{
+    int r = sysreg_of(entry);
+
+    return r < 0 ? 0 : sysregs[r].def;
+}
+
+/** The entry named by the `len` bytes at `name` in the directory entry
+ * `parent`, or -1. */
+static int sys_child(int parent, const char *name, int len)
+{
+    struct comp c;
+    int i;
+
+    c.s = name;
+    c.len = len;
+    for (i = 1; i < synth_sys_count(); i++) {
+        if (synth_sys_parent(i) == parent && synth_sys_name(i) && comp_eq(c, synth_sys_name(i))) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/** Add the entry named by the `len` bytes at `name` under `parent`, a file
+ * of `def` or a directory when `def` is NULL: its index, or -ENOSPC. */
+static int sys_add(int parent, const char *name, int len, const struct sysctl_def *def)
+{
+    int r = sysreg_count;
+
+    if (r >= SYNTH_SYS_REGISTERED_MAX) {
+        return -ENOSPC;
+    }
+    k_memcpy(sysreg_names[r], name, (uint32_t)len);
+    sysreg_names[r][len] = '\0';
+    sysregs[r].parent = parent;
+    sysregs[r].name = sysreg_names[r];
+    sysregs[r].def = def;
+    sysreg_count++;
+    return SYNTH_SYS_REGISTERED + r;
+}
+
+int sysctl_register(const struct sysctl_def *def)
+{
+    const char *p = def->path, *end;
+    int at = 0, len, i;
+
+    if ((def->mode & 0444) == 0 ||
+        (def->kind != SYSCTL_INT && def->kind != SYSCTL_UINT && def->kind != SYSCTL_ULONG)) {
+        return -EINVAL;
+    }
+    for (;;) {
+        for (end = p; *end != '\0' && *end != '/'; end++) {
+        }
+        len = (int)(end - p);
+        if (len == 0 || len >= (int)sizeof(sysreg_names[0])) {
+            return -EINVAL;
+        }
+        i = sys_child(at, p, len);
+        if (*end == '\0') {
+            return i >= 0 ? -EEXIST : sys_add(at, p, len, def) < 0 ? -ENOSPC : 0;
+        }
+        if (i >= 0 && synth_sys_text(i)) {
+            return -EEXIST;
+        }
+        if (i < 0 && (i = sys_add(at, p, len, 0)) < 0) {
+            return i;
+        }
+        at = i;
+        p = end + 1;
+    }
 }
 
 /** Whether `at`, an entry counted from the first of a tree of directories
@@ -487,10 +584,14 @@ static const int sys_writable_lone[] = {SYNTH_SYS_HOSTNAME,           SYNTH_SYS_
 
 int synth_sys_writable(int entry)
 {
+    const struct sysctl_def *def = synth_sys_def(entry);
     const char *dir;
     int key;
     unsigned i;
 
+    if (def) {
+        return def->set != 0 && (def->mode & 0222) != 0;
+    }
     if (synth_sys_ipv6(entry, &dir, &key) || synth_sys_ipv4(entry, &dir, &key)) {
         return key >= 0;
     }
@@ -518,6 +619,9 @@ unsigned synth_sys_mode(int entry)
     }
     if (entry == SYNTH_SYS_NS_LAST_PID) {
         return 0666;
+    }
+    if (synth_sys_def(entry)) {
+        return synth_sys_def(entry)->mode & (synth_sys_writable(entry) ? 0777u : 0555u);
     }
     return synth_sys_writable(entry) ? 0644 : 0444;
 }
@@ -582,6 +686,9 @@ const char *synth_sys_name(int entry)
     if (synth_sys_ipv4(entry, &dir, &key)) {
         return key < 0 ? dir : ipv4_files[key];
     }
+    if (sysreg_of(entry) >= 0) {
+        return sysregs[sysreg_of(entry)].name;
+    }
     return entry >= 0 && entry < SYNTH_SYS_TABLE ? sysents[entry].name : 0;
 }
 
@@ -596,6 +703,9 @@ int synth_sys_parent(int entry)
     if (synth_sys_ipv4(entry, &dir, &key)) {
         return key >= 0 ? entry - 1 - key : dir[0] != '\0' ? SYNTH_SYS_IPV4_CONF : -1;
     }
+    if (sysreg_of(entry) >= 0) {
+        return sysregs[sysreg_of(entry)].parent;
+    }
     return entry >= 0 && entry < SYNTH_SYS_TABLE ? sysents[entry].parent : -1;
 }
 
@@ -606,6 +716,9 @@ const char *synth_sys_text(int entry)
 
     if (synth_sys_ipv6(entry, &dir, &key) || synth_sys_ipv4(entry, &dir, &key)) {
         return key < 0 ? 0 : "";
+    }
+    if (sysreg_of(entry) >= 0) {
+        return sysregs[sysreg_of(entry)].def ? "" : 0;
     }
     return entry >= 0 && entry < SYNTH_SYS_TABLE ? sysents[entry].text : 0;
 }
@@ -729,9 +842,50 @@ void synth_vpath_dir(const struct vpath *vp, char *out, int cap)
     synth_dir_path(vp->kind, at, vp->tid, out, cap);
 }
 
+/* The registered files of a process (`proc_file_register`). */
+static const struct proc_file_def *proc_regs[SYNTH_PROC_REGISTERED_MAX];
+static int proc_reg_count;
+
+const struct proc_file_def *synth_proc_def(int procfile)
+{
+    procfile -= SYNTH_PROC_REGISTERED;
+    return procfile >= 0 && procfile < proc_reg_count ? proc_regs[procfile] : 0;
+}
+
+/** The kind of the registered file of a process named `name`, or 0. */
+static int synth_pid_registered(struct comp name)
+{
+    int i;
+
+    for (i = 0; i < proc_reg_count; i++) {
+        if (comp_eq(name, proc_regs[i]->name)) {
+            return SYNTH_PROC_REGISTERED + i;
+        }
+    }
+    return 0;
+}
+
+static int synth_pid_file(struct comp name, int task);
+
+int proc_file_register(const struct proc_file_def *def)
+{
+    struct comp c;
+
+    c.s = def->name;
+    c.len = (int)k_strlen(def->name);
+    if (synth_pid_file(c, 0) || synth_pid_file(c, 1)) {
+        return -EEXIST;
+    }
+    if (proc_reg_count >= SYNTH_PROC_REGISTERED_MAX) {
+        return -ENOSPC;
+    }
+    proc_regs[proc_reg_count++] = def;
+    return 0;
+}
+
 /** The kind of the /proc/<pid> file `name`, or 0; `task` is 0 in a
  * thread's directory under `task`, which alone has `children`, as on
- * Linux. */
+ * Linux. A registered file is in both (`proc_file_register`). */
 static int synth_pid_file(struct comp name, int task)
 {
     static const struct {
@@ -769,12 +923,15 @@ static int synth_pid_file(struct comp name, int task)
     if (task && comp_eq(name, "autogroup")) {
         return SYNTH_PROC_AUTOGROUP;
     }
-    return !task && comp_eq(name, "children") ? SYNTH_PROC_CHILDREN : 0;
+    if (!task && comp_eq(name, "children")) {
+        return SYNTH_PROC_CHILDREN;
+    }
+    return synth_pid_registered(name);
 }
 
 /* The names of /proc/<pid>/ns's links, in the order of proc/ns.h's NS_
  * kinds. */
-static const char *const ns_names[] = {"user", "pid", "mnt", "net", "uts", "ipc"};
+static const char *const ns_names[] = {"user", "pid", "mnt", "net", "uts", "ipc", "cgroup"};
 
 const char *synth_ns_name(int kind)
 {
@@ -971,6 +1128,7 @@ static int synth_global_file(struct comp name)
                  {"audio", VNODE_PROC_AUDIO},
                  {"usb", VNODE_PROC_USB},
                  {"filesystems", VNODE_PROC_FILESYSTEMS},
+                 {"devices", VNODE_PROC_DEVICES},
 #ifdef RACH2_LOCKDEP
                  {"lockdep", VNODE_PROC_LOCKDEP},
                  {"lockdep_stats", VNODE_PROC_LOCKDEP_STATS},
@@ -2408,10 +2566,6 @@ static int synth_classify_dev(const struct comp *c, int n, struct vpath *vp)
     if (synth_classify_dev_fd(c, n, vp)) {
         return vp->kind;
     }
-    if (comp_eq(c[1], "log")) {
-        vp->kind = n == 2 ? VNODE_DEV_LINK : VNODE_ENOTDIR;
-        return vp->kind;
-    }
     vp->kind = n == 2 ? VNODE_DEV : VNODE_ENOTDIR;
     synth_copy_name(vp, c[1]);
     return vp->kind;
@@ -2508,6 +2662,14 @@ static int synth_classify_proc(const struct comp *c, int n, struct vpath *vp)
     return synth_classify_pid(c + 1, n - 1, vp, 1);
 }
 
+int synth_proc_of_pids(const char *name)
+{
+    struct comp c;
+
+    return name[0] != '/' && synth_split(name, &c, 1) == 1 &&
+           (comp_uint(c) > 0 || comp_eq(c, "self") || comp_eq(c, "thread-self"));
+}
+
 int synth_sys_link_dir(const char *path, int root, char *out, int cap)
 {
     struct vpath vp;
@@ -2532,7 +2694,7 @@ int synth_classify(const char *path, struct vpath *vp)
     int n;
 
     vp->name[0] = '\0';
-    vp->pidns_ino = 0;
+    k_memset(&vp->view, 0, sizeof(vp->view));
     vp->pid = 0;
     vp->tid = 0;
     vp->procfd = -1;

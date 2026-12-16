@@ -18,11 +18,15 @@
  * routes through the guest or the guest through the host; a VPN's daemon
  * is the TUN's.
  *
- * No virtio header (IFF_VNET_HDR) is offered, so a frame is whole on each
- * side: no checksum is left to the other side and no frame is larger than
- * the interface's MTU allows. QEMU then offers its guest's virtio network
- * device none of the offloads. The interfaces take slots of netdev.h's
- * NETDEV_MAX, which bounds how many there are at once.
+ * With IFF_VNET_HDR each also carries Linux's `struct virtio_net_hdr`,
+ * after the packet information: a write may leave its checksum to the
+ * kernel and may give a TCP packet of up to 64 KiB that the kernel cuts
+ * into segments, as wireguard-go writes them; a read's header is all 0,
+ * since every frame the stack sends is whole with its checksum. The
+ * header is taken but not offered by TUNGETFEATURES, so QEMU, which asks
+ * for it only when offered, offers its guest's virtio network device none
+ * of the offloads. The interfaces take slots of netdev.h's NETDEV_MAX,
+ * which bounds how many there are at once.
  */
 
 /* The frames an interface holds for its reader; one more is dropped and
@@ -69,6 +73,16 @@
 /** Register /dev/net/tun. Called once at boot, after devfs is up; a
  * failure is logged and leaves the machine without the device. */
 void tap_start(void);
+
+struct netns;
+
+/**
+ * The network namespace `ns` ends: each TUN and TAP made in it, or moved to
+ * it, is withdrawn, as Linux deletes them with the namespace. A descriptor
+ * attached to one reads and writes EBADFD from then on, and its record is
+ * free again once the descriptor closes. Called from `netdev_ns_gone`.
+ */
+void tap_ns_gone(const struct netns *ns);
 
 struct fd_entry;
 
@@ -131,13 +145,18 @@ void tap_backend_drain(struct tap *t);
  * Give the interface `t` the `len` bytes at `frame`, in kernel memory, as a
  * write of its descriptor does and as Linux's tun_get_user takes them:
  * after the 4 bytes of a `struct tun_pi` without IFF_NO_PI, whose protocol
- * a TUN's datagram is given as, an Ethernet frame for a TAP, or for a TUN
- * an IP datagram, whose version gives its protocol with IFF_NO_PI. `len`,
- * with a frame longer than the interface carries, 1514 bytes for a TAP and
- * 1500 for a TUN, counted as dropped and `frame` not read, which a NULL
- * `frame` asks for too; -EINVAL for less than the packet information or a
- * TAP's Ethernet header, or for a TUN's datagram of no IP version without
- * IFF_NO_PI, counted as dropped.
+ * a TUN's datagram is given as, and with IFF_VNET_HDR the virtio header,
+ * an Ethernet frame for a TAP, or for a TUN an IP datagram, whose version
+ * gives its protocol with IFF_NO_PI. A header that asks for the checksum
+ * has it filled in, and one of a TCP GSO type has its packet cut into
+ * segments of its GSO size. `len`, with a frame longer than the interface
+ * carries, 1514 bytes for a TAP and 1500 for a TUN, or with the header a
+ * packet longer than 64 KiB past its IP header, counted as dropped and
+ * `frame` not read, which a NULL `frame` asks for too; -EINVAL for less
+ * than the packet information, the header or a TAP's Ethernet header, for
+ * a header Linux's virtio_net_hdr_to_skb refuses or one of UDP
+ * segmentation, counted as an error, or for a TUN's datagram of no IP
+ * version with IFF_NO_PI, counted as dropped.
  */
 int32_t tap_inject(struct tap *t, const uint8_t *frame, uint32_t len);
 

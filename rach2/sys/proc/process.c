@@ -23,6 +23,7 @@
 #include "../tty/tty.h"
 #include "../io/timerfd.h"
 #include "pidfd.h"
+#include "proc_hooks.h"
 
 process_t *proc_list;
 process_t *proc_idle;
@@ -894,6 +895,87 @@ void proc_cred_commit(process_t *p)
     spin_unlock_irqrestore(&cred_id_lock, flags);
 }
 
+/** Move `a[root]` down the heap of the first `n` entries of `a` until no
+ * child is greater. */
+static void groups_sift(uint32_t *a, uint32_t root, uint32_t n)
+{
+    for (;;) {
+        uint32_t big = root, child = 2u * root + 1u, t;
+
+        if (child < n && a[child] > a[big]) {
+            big = child;
+        }
+        if (child + 1u < n && a[child + 1u] > a[big]) {
+            big = child + 1u;
+        }
+        if (big == root) {
+            return;
+        }
+        t = a[root];
+        a[root] = a[big];
+        a[big] = t;
+        root = big;
+    }
+}
+
+struct group_list *proc_groups_alloc(uint32_t n)
+{
+    struct group_list *list;
+
+    if (n > NGROUPS_MAX) {
+        return NULL;
+    }
+    list = kmalloc(offsetof(struct group_list, gid) + (n ? n : 1u) * sizeof(uint32_t));
+    if (list) {
+        list->refs = 1;
+        list->n = n;
+    }
+    return list;
+}
+
+void proc_groups_sort(struct group_list *list)
+{
+    uint32_t *a = list->gid;
+    uint32_t i, t;
+
+    /* A heap sort, as Linux's groups_sort, which takes no memory and has
+     * no worst case past n log n under the big lock. */
+    for (i = list->n / 2u; i > 0; i--) {
+        groups_sift(a, i - 1u, list->n);
+    }
+    for (i = list->n; i > 1; i--) {
+        t = a[0];
+        a[0] = a[i - 1u];
+        a[i - 1u] = t;
+        groups_sift(a, 0, i - 1u);
+    }
+}
+
+struct group_list *proc_groups_get(struct group_list *list)
+{
+    if (list) {
+        (void)ref_add(&list->refs, 1u);
+    }
+    return list;
+}
+
+void proc_groups_put(struct group_list *list)
+{
+    if (list && ref_add(&list->refs, ~0u) == 1u) {
+        kfree(list);
+    }
+}
+
+void proc_groups_set(process_t *p, struct group_list *list)
+{
+    struct group_list *old = p->group_list;
+
+    p->group_list = list;
+    p->ngroups = list ? list->n : 0;
+    p->groups = list && list->n ? list->gid : NULL;
+    proc_groups_put(old);
+}
+
 int pid_max = PID_MAX_LIMIT;
 
 uint32_t proc_last_pid(void)
@@ -1195,12 +1277,14 @@ process_t *alloc_process_fork(const process_t *parent, int thread, int share_fs,
 }
 
 /** Free the record `head` is in, a grace period after its last reference
- * went (`proc_ref_put`), with its floating-point area and its hold on its
- * thread group, which a holder of a reference may read. */
+ * went (`proc_ref_put`), with its floating-point area and its holds on its
+ * supplementary groups and its thread group, which a holder of a reference
+ * may read. */
 static void proc_free_rcu(struct rcu_head *head)
 {
     process_t *p = (process_t *)(void *)((char *)head - offsetof(process_t, rcu));
 
+    proc_groups_put(p->group_list);
     tgroup_put(p->tg);
     fpu_area_free(p->fpu);
     kfree(p);
@@ -1245,6 +1329,7 @@ void free_process(process_t *proc)
     }
     user_put(proc->user_count);
     sched_forget(proc);
+    proc_hook_release(proc);
     flags = tasklist_write_lock();
     pid_records--;
     if (proc->prev) {

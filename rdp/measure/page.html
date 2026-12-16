@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<!--
+  page.html: what rdp-measure scrolls and drags, shown in a browser on the
+  remote desktop. page.html#scroll is a long page of text with a marker every
+  64 pixels down its left side; page.html#drag is a small page with one
+  marker, for a window to drag. picture.h says what a marker is.
+-->
+<html lang="en">
+<meta charset="utf-8">
+<title>rdp-measure</title>
+<style>
+  html { background: #fff; color: #000; }
+  body { margin: 0; position: relative; font: 18px/32px sans-serif; }
+  canvas { position: absolute; left: 24px; }
+  .line { position: absolute; left: 320px; white-space: nowrap; height: 32px; }
+  .small { font-size: 12px; }
+  .mono { font-family: monospace; font-size: 15px; }
+  .red { color: #b00000; }
+  .blue { color: #0030c0; }
+  .dark { background: #202428; color: #e8e8e8; padding: 0 8px; }
+</style>
+<body>
+<script>
+'use strict';
+const CELL = 8, CELLS = 32, TALL = 2, PITCH = 64, ROWS = 600;
+
+/* The marker's 32 bits, as marker_bits() in picture.c makes them. */
+function markerBits(value) {
+  let crc = 0;
+  for (let i = 15; i >= 0; i--) {
+    const top = (crc >> 7) ^ ((value >> i) & 1);
+    crc = (crc << 1) & 0xFF;
+    if (top) crc ^= 0x07;
+  }
+  return ((0xE5 << 24) | (value << 8) | crc) >>> 0;
+}
+
+function marker(value, top) {
+  const c = document.createElement('canvas');
+  const bits = markerBits(value);
+  c.width = CELL * CELLS;
+  c.height = CELL * TALL;
+  c.style.top = top + 'px';
+  const g = c.getContext('2d');
+  g.fillStyle = '#fff';
+  g.fillRect(0, 0, c.width, c.height);
+  g.fillStyle = '#000';
+  for (let i = 0; i < CELLS; i++)
+    if ((bits >>> (CELLS - 1 - i)) & 1) g.fillRect(i * CELL, 0, CELL, c.height);
+  document.body.append(c);
+}
+
+function line(text, top, look) {
+  const d = document.createElement('div');
+  d.className = 'line ' + look;
+  d.style.top = top + 'px';
+  d.textContent = text;
+  document.body.append(d);
+}
+
+const TEXT = [
+  ['The quick brown fox jumps over the lazy dog, 0123456789.', ''],
+  ['Съешь же ещё этих мягких французских булок, да выпей чаю.', ''],
+  ['Кыргыз тилиндеги тамгалар: Ң ң, Ө ө, Ү ү. Ыссык-Көл, Өзгөн, Үч-Коргон.', ''],
+  ['for (i = 0; i < count; i++) sum += value[i] * weight[i];', 'mono'],
+  ['Small print is what a low rate loses first: illicit, million, rnm, 8B0OQ.', 'small'],
+  ['Red text on white shows whether colour is carried at full size.', 'red'],
+  ['Blue text on white does the same for the other channel.', 'blue'],
+  ['Light text on a dark ground.', 'dark mono'],
+];
+
+/* One pixel of the page is one pixel of the screen, whatever its scale. */
+document.documentElement.style.zoom = 1 / window.devicePixelRatio;
+
+if (location.hash === '#drag') {
+  marker(1, 24);
+  TEXT.slice(0, 4).forEach(([t, look], i) => line(t, 64 + 32 * i, look));
+  document.querySelectorAll('.line').forEach((d) => { d.style.left = '24px'; });
+} else {
+  document.body.style.height = ROWS * PITCH + 'px';
+  for (let i = 0; i < ROWS; i++) {
+    marker(i, i * PITCH + 24);
+    const [a, la] = TEXT[(2 * i) % TEXT.length];
+    const [b, lb] = TEXT[(2 * i + 1 + (i >> 2)) % TEXT.length];
+    line(i + '. ' + a, i * PITCH, la);
+    line(b, i * PITCH + 32, lb);
+  }
+}
+</script>

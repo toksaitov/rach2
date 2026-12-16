@@ -34,6 +34,92 @@ trusted file 0755:0:0 /etude-guest build/tools/etude/guest/etude-guest
 sentinel /etude-guest 0755:0:0
 init none
 
+# The memory pressure fixture starts Dropbear and workers from one probe.
+manifest oom-test
+trusted file 0755:0:0 /sbin/init build/utils/sbin/oompressure-guest
+trusted file 0755:0:0 /bin/oompressure build/utils/sbin/oompressure-guest
+trusted file 0755:0:0 /bin/dropbearmulti build/vendor/dropbear/dropbearmulti
+sentinel /sbin/init 0755:0:0
+init oompressure-guest
+
+# The cgroup2 fixture runs its check as process 1 and nothing else.
+manifest cgroup2-test
+trusted file 0755:0:0 /sbin/init build/utils/sbin/cgroup2-guest
+sentinel /sbin/init 0755:0:0
+init cgroup2-guest
+
+# So does the devbpf fixture.
+manifest devbpf-test
+trusted file 0755:0:0 /sbin/init build/utils/sbin/devbpf-guest
+sentinel /sbin/init 0755:0:0
+init devbpf-guest
+
+# So do the limits, fuse, virtiofs and ext2cut fixtures.
+manifest cgroup2-limits-test
+trusted file 0755:0:0 /sbin/init build/utils/sbin/cgroup2-limits-guest
+sentinel /sbin/init 0755:0:0
+init cgroup2-limits-guest
+
+manifest fuse-test
+trusted file 0755:0:0 /sbin/init build/utils/sbin/fuse-guest
+sentinel /sbin/init 0755:0:0
+init fuse-guest
+
+manifest fuse-cache-test
+trusted file 0755:0:0 /sbin/init build/utils/sbin/fuse-cache-guest
+sentinel /sbin/init 0755:0:0
+init fuse-cache-guest
+
+manifest fuse-uring-test
+trusted file 0755:0:0 /sbin/init build/utils/sbin/fuse-uring-guest
+sentinel /sbin/init 0755:0:0
+init fuse-uring-guest
+
+manifest fuse-io-test
+trusted file 0755:0:0 /sbin/init build/utils/sbin/fuse-io-guest
+sentinel /sbin/init 0755:0:0
+init fuse-io-guest
+
+manifest virtiofs-test
+trusted file 0755:0:0 /sbin/init build/utils/sbin/virtiofs-guest
+sentinel /sbin/init 0755:0:0
+init virtiofs-guest
+
+manifest virtiofs-store-test
+trusted file 0755:0:0 /sbin/init build/utils/sbin/virtiofs-store-guest
+sentinel /sbin/init 0755:0:0
+init virtiofs-store-guest
+
+manifest virtiofs-write-test
+trusted file 0755:0:0 /sbin/init build/utils/sbin/virtiofs-write-guest
+sentinel /sbin/init 0755:0:0
+init virtiofs-write-guest
+
+manifest ext2cut-test
+trusted file 0755:0:0 /sbin/init build/utils/sbin/ext2cut-guest
+sentinel /sbin/init 0755:0:0
+init ext2cut-guest
+
+# The overlay fixture runs a single init from a RAM root.
+manifest overlay-test
+trusted file 0755:0:0 /sbin/init build/utils/sbin/overlay-guest
+sentinel /sbin/init 0755:0:0
+init overlay-guest
+
+# The io_uring fixture runs its check as process 1 and nothing else.
+manifest uring-test
+trusted file 0755:0:0 /sbin/init build/utils/sbin/uring-guest
+sentinel /sbin/init 0755:0:0
+init uring-guest
+
+# The containers fixture starts runc as root, and runc the containers' program.
+manifest containers-test
+trusted file 0755:0:0 /sbin/init build/utils/sbin/containers-guest
+trusted file 0755:0:0 /usr/bin/runc build/vendor/runc/runc
+trusted file 0755:0:0 /ctr/probe build/utils/sbin/containers-probe
+sentinel /sbin/init 0755:0:0
+init containers-guest
+
 # The watchdog diagnostic image has three root-run tools and no set-id files.
 manifest watchdog
 trusted file 0755:0:0 /watchdogprobe build/tests/watchdogprobe
@@ -189,6 +275,7 @@ setid /sudo 04755:0:0 build/utils/sbin/sudo
 setid /su 04755:0:0 build/utils/sbin/su
 setid /passwd 04755:0:0 build/utils/sbin/passwd
 setid /musl/suidmusl.suid 04755:0:0 build/tests/musl/suidmusl
+setid /musl/isomusl.suid 04755:0:0 build/tests/musl/isomusl
 init none
 
 manifest os-simple

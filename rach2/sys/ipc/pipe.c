@@ -9,6 +9,7 @@
 #include "../fs/file.h"
 #include "../fs/krffs.h"
 #include "../proc/process.h"
+#include "../proc/tgroup.h"
 #include "../proc/sched.h"
 #include "../mm/usercopy.h"
 #include "../mm/paging.h"
@@ -30,9 +31,10 @@
 /* Linux ioctls a pipe answers. */
 #define FIONREAD 0x541B /* bytes available to read */
 
-/* The flags pipe2 takes, Linux's O_CLOEXEC and O_NONBLOCK. */
+/* The flags pipe2 takes, Linux's O_CLOEXEC, O_NONBLOCK and O_DIRECT. */
 #define O_CLOEXEC_FLAG  02000000
 #define O_NONBLOCK_FLAG 04000
+#define O_DIRECT_FLAG   040000
 
 /* The live pipes, each allocated from the heap when made and freed when
  * its last description closes (`pipe_info_put`), and the lock over the
@@ -167,7 +169,8 @@ static pipe_t *pipe_alloc(void)
  */
 static int pipe_publish(pipe_t *p)
 {
-    int privileged = !current_proc || proc_privileged(current_proc);
+    int privileged = !current_proc || proc_capable(current_proc, CAP_SYS_RESOURCE) ||
+                     proc_privileged(current_proc);
     uint32_t size = PIPE_BUF_SIZE, held;
 
     if (!privileged) {
@@ -505,12 +508,13 @@ static uint32_t pipe_buf_at(const pipe_t *p, uint32_t i)
 
 /**
  * Begin a buffer of `p` at the counter value `at`, whose byte lies `offset`
- * bytes into its page and which takes later writes' bytes when `merge`.
- * With every slot in use the bytes join the newest buffer instead, which
- * takes `merge`; the count is then still past the pages, so the shrinks it
- * refuses are Linux's until that buffer alone is left.
+ * bytes into its page, which takes later writes' bytes when `merge` and is
+ * a packet when `packet`. With every slot in use the bytes join the newest
+ * buffer instead, which takes `merge` and stays what it was; the count is
+ * then still past the pages, so the shrinks it refuses are Linux's until
+ * that buffer alone is left.
  */
-static void pipe_buf_open(pipe_t *p, uint32_t at, uint32_t offset, int merge)
+static void pipe_buf_open(pipe_t *p, uint32_t at, uint32_t offset, int merge, int packet)
 {
     struct pipe_page *pg;
 
@@ -521,11 +525,12 @@ static void pipe_buf_open(pipe_t *p, uint32_t at, uint32_t offset, int merge)
         pg = pipe_buf_page(p, p->bufs);
         pg->start = at;
         pg->offset = (uint16_t)(offset < PAGE_SIZE ? offset : PAGE_SIZE);
+        pg->packet = (uint8_t)(packet != 0);
         p->bufs++;
     } else {
         pg = pipe_buf_page(p, p->bufs - 1);
     }
-    pg->merge = (uint16_t)(merge != 0);
+    pg->merge = (uint8_t)(merge != 0);
 }
 
 /** The counter value at which the `i`th buffer of `p`, oldest first, ends:
@@ -614,11 +619,11 @@ static uint32_t pipe_buf_merge_room(const pipe_t *p, uint32_t count)
 /**
  * Account for `n` bytes of a write about to be written at the tail of `p`:
  * the first `*fill` of them join the newest buffer, and the rest open
- * buffers of a page each, which take later writes' bytes. `*fill` is left
- * with the room of the buffer the bytes ended in, for the same write's next
- * bytes.
+ * buffers of a page each, which take later writes' bytes, or, when
+ * `packet`, are packets that take none. `*fill` is left with the room of
+ * the buffer the bytes ended in, for the same write's next bytes.
  */
-static void pipe_buf_add(pipe_t *p, uint32_t n, uint32_t *fill)
+static void pipe_buf_add(pipe_t *p, uint32_t n, uint32_t *fill, int packet)
 {
     uint32_t at = p->tail;
 
@@ -629,7 +634,7 @@ static void pipe_buf_add(pipe_t *p, uint32_t n, uint32_t *fill)
         uint32_t take;
 
         if (*fill == 0) {
-            pipe_buf_open(p, at, 0, 1);
+            pipe_buf_open(p, at, 0, !packet, packet);
             *fill = PAGE_SIZE;
         }
         take = n < *fill ? n : *fill;
@@ -663,7 +668,7 @@ static void pipe_buf_add_pages(pipe_t *p, uint32_t n, uint32_t src, int fresh)
             take = n;
         }
         if (fresh || off == 0) {
-            pipe_buf_open(p, at, off, 0);
+            pipe_buf_open(p, at, off, 0, 0);
         }
         fresh = 0;
         at += take;
@@ -681,7 +686,8 @@ static void pipe_buf_add_pages(pipe_t *p, uint32_t n, uint32_t src, int fresh)
  * the `n` bytes. A buffer that a splice, `move`, carries whole keeps taking
  * later writes' bytes if it did, as Linux's `splice_pipe_to_pipe` moves it
  * with its flags; a part of one, and every buffer tee links, takes none. A
- * pipe `a` that keeps no buffers gives `b` one for each page of the bytes.
+ * packet stays one, as Linux's copies of a buffer keep PIPE_BUF_FLAG_PACKET.
+ * A pipe `a` that keeps no buffers gives `b` one for each page of the bytes.
  */
 static void pipe_buf_link(const pipe_t *a, pipe_t *b, uint32_t k, uint32_t n, int move, int whole)
 {
@@ -697,7 +703,7 @@ static void pipe_buf_link(const pipe_t *a, pipe_t *b, uint32_t k, uint32_t n, in
         uint32_t from = i == 0 ? 0 : pg->start - a->head;
         int all = i + 1 < k || whole;
 
-        pipe_buf_open(b, b->tail + from, pg->offset + read, move && all && pg->merge);
+        pipe_buf_open(b, b->tail + from, pg->offset + read, move && all && pg->merge, pg->packet);
     }
 }
 
@@ -1072,6 +1078,12 @@ static int32_t pipe_iov_fill(const pipe_t *p, const struct kernel_iovec *iov, in
     return 0;
 }
 
+/** Whether the oldest buffer of `p`, which holds bytes, is a packet. */
+static int pipe_buf_head_packet(const pipe_t *p)
+{
+    return p->buf_pages && p->bufs > 0 && pipe_buf_page(p, 0)->packet;
+}
+
 /** The unread bytes of the oldest buffer of `p`, which holds bytes, as
  * Linux's `buf->len`: up to the next buffer's start, or all the bytes when
  * there is no next buffer. A pipe that keeps no buffers (`buf_pages`) is
@@ -1112,7 +1124,10 @@ static uint32_t pipe_buf_head_len(const pipe_t *p)
  * sleeps if none comes. An empty buffer a faulted write left is let go of
  * when the read reaches it with room left (`pipe_buf_skip_empty`), so a
  * read of a pipe that holds only such buffers waits, or is -EAGAIN, as
- * Linux's.
+ * Linux's. A packet (`pipe_buf_head_packet`) ends the read: the read takes
+ * as much of it as the vector has room for and drops the rest, as Linux's
+ * `pipe_read` empties a PIPE_BUF_FLAG_PACKET buffer (fs/pipe.c:353-357 in
+ * 6.18).
  *
  * The pipe's lock is held from the start to the return but for the wait for
  * bytes, the spin's and the sleep's (`pipe_sleep`), as Linux's `pipe_read`
@@ -1133,9 +1148,9 @@ static uint32_t pipe_buf_head_len(const pipe_t *p)
 static int32_t pipe_read_vec(fd_entry_t *e, const struct kernel_iovec *iov, int n)
 {
     pipe_t *p = (pipe_t *)e->priv;
-    uint32_t count = 0, done = 0, off = 0;
+    uint32_t count = 0, done = 0, off = 0, whole;
     int32_t err = 0;
-    int i, k = 0, room = 0, spun = 0;
+    int i, k = 0, room = 0, spun = 0, packet;
 
     if (!(e->flags & FD_FLAG_READ)) {
         return -EBADF;
@@ -1185,18 +1200,20 @@ static int32_t pipe_read_vec(fd_entry_t *e, const struct kernel_iovec *iov, int 
             }
             continue;
         }
-        len = pipe_buf_head_len(p);
-        if (len > count - done) {
-            len = count - done;
-        }
+        whole = pipe_buf_head_len(p);
+        packet = pipe_buf_head_packet(p);
+        len = whole < count - done ? whole : count - done;
         if (pipe_iov_fill(p, iov, &k, &off, len) < 0) {
             err = -EFAULT;
             break;
         }
-        pipe_ring_consume(p, len);
+        pipe_ring_consume(p, packet ? whole : len);
         pipe_buf_drop(p);
         done += len;
         room = 1;
+        if (packet) {
+            break;
+        }
     }
     pipe_unlock(p, NULL);
     if (room) {
@@ -1213,16 +1230,17 @@ static int32_t pipe_read_vec(fd_entry_t *e, const struct kernel_iovec *iov, int 
  * 4096 bytes join it (`pipe_buf_merge_room`), and a read lets go of it
  * (`pipe_buf_skip_empty`). The readers are woken, as Linux wakes them for an
  * empty pipe (fs/pipe.c:601-602). Nothing is opened when no slot is free, since
- * a sleep in the fault may have let other writers fill the ring.
+ * a sleep in the fault may have let other writers fill the ring. The buffer of
+ * a `packet` write is a packet, which takes no later write's bytes.
  */
-static void pipe_buf_fault(pipe_t *p)
+static void pipe_buf_fault(pipe_t *p, int packet)
 {
     uint32_t bufs = p->bufs;
 
     if (pipe_slots_free(p) == 0) {
         return;
     }
-    pipe_buf_open(p, p->tail, 0, 1);
+    pipe_buf_open(p, p->tail, 0, !packet, packet);
     if (p->bufs != bufs) {
         pipe_wake(p, &p->read_wq, WQ_DATA);
     }
@@ -1246,7 +1264,10 @@ static void pipe_buf_fault(pipe_t *p)
  * A vector is one write, as Linux runs a writev through one `pipe_write`.
  * The newest buffer takes the write's first `count` mod 4096 bytes when they
  * fit in its page (`pipe_buf_merge_room`), and each page buffer after it
- * fills across the elements; a buffer is opened only while a slot is free,
+ * fills across the elements. Through an end with O_DIRECT each page buffer
+ * is a packet, which no later write joins and a read takes alone, as
+ * Linux's `pipe_write` marks it PIPE_BUF_FLAG_PACKET for a packetized file
+ * (fs/pipe.c:536-539 in 6.18). A buffer is opened only while a slot is free,
  * as Linux's `pipe_write` opens one only while `pipe_full` is false, and the
  * write waits in `pipe_write`, as Linux's does, for a slot when its next
  * bytes open a buffer.
@@ -1288,6 +1309,7 @@ static int32_t pipe_put_vec(fd_entry_t *e, const struct kernel_iovec *iov, int n
     uint32_t done = 0, fill, last, off = 0;
     int32_t err = 0;
     int i, k = 0, data = 0;
+    int packet = e->ofd && (e->ofd->status_flags & OFD_DIRECT);
 
     if (!(e->flags & FD_FLAG_WRITE)) {
         return -EBADF;
@@ -1341,12 +1363,12 @@ static int32_t pipe_put_vec(fd_entry_t *e, const struct kernel_iovec *iov, int n
         }
         if (pipe_iov_copy(p, iov, &k, &off, len) < 0) {
             if (fill == 0) {
-                pipe_buf_fault(p);
+                pipe_buf_fault(p, packet);
             }
             err = -EFAULT;
             break;
         }
-        pipe_buf_add(p, len, &fill);
+        pipe_buf_add(p, len, &fill, packet);
         pipe_ring_produce(p, len);
         last = p->tail;
         done += len;
@@ -1528,6 +1550,36 @@ int32_t pipe_splice_write(fd_entry_t *e, const char __user *buf, uint32_t count,
                           uint32_t src)
 {
     return pipe_put(e, buf, count, nonblock ? PUT_NONBLOCK : 0u, src);
+}
+
+/** The wait condition of `pipe_splice_finish` on the pipe `arg`: room, as
+ * `pipe_slot_writable`, or SIGKILL pending for the thread or its process,
+ * which `wq_wait_event_killable` needs of its condition. */
+static int pipe_slot_or_killed(void *arg)
+{
+    return pipe_slot_writable(arg) ||
+           ((current_proc->sig_pending | current_proc->tg->pending) & KSIG_BIT(SIGKILL)) != 0;
+}
+
+int32_t pipe_splice_finish(fd_entry_t *e, const char __user *buf, uint32_t count)
+{
+    pipe_t *p = (pipe_t *)e->priv;
+    uint32_t done = 0;
+
+    while (done < count) {
+        int32_t rc = pipe_put(e, buf + done, count - done, PUT_NONBLOCK, done);
+
+        if (rc == -EAGAIN) {
+            (void)wq_wait_event_killable(&p->write_wq, pipe_slot_or_killed, p,
+                                         "pipe_wait_writable");
+            rc = pipe_slot_writable(p) ? 0 : -EINTR;
+        }
+        if (rc < 0) {
+            return done > 0 ? (int32_t)done : rc;
+        }
+        done += (uint32_t)rc;
+    }
+    return (int32_t)done;
 }
 
 int32_t pipe_writev(fd_entry_t *e, const struct kernel_iovec *iov, int count)
@@ -2022,7 +2074,9 @@ int32_t pipe_tee(fd_entry_t *in, fd_entry_t *out, uint32_t len, int nonblock, in
 }
 
 /** Make the caller's reserved descriptor `fd` an end of `p` with the access
- * `access`, close-on-exec and O_NONBLOCK as pipe2's `flags` ask. */
+ * `access`, close-on-exec and O_NONBLOCK as pipe2's `flags` ask, and the
+ * write end O_DIRECT, packet mode, when they ask it, as Linux's
+ * `create_pipe_files` gives it to the write end alone (fs/pipe.c:947). */
 static void pipe_setup_end(int fd, pipe_t *p, uint32_t access, int flags)
 {
     fd_entry_t *e = fd_slot(current_proc->fds, fd);
@@ -2038,6 +2092,9 @@ static void pipe_setup_end(int fd, pipe_t *p, uint32_t access, int flags)
     }
     if ((flags & O_NONBLOCK_FLAG) && e->ofd) {
         e->ofd->status_flags |= OFD_NONBLOCK;
+    }
+    if ((flags & O_DIRECT_FLAG) && access == FD_FLAG_WRITE && e->ofd) {
+        e->ofd->status_flags |= OFD_DIRECT;
     }
     fd_install(current_proc->fds, fd);
 }
@@ -2130,41 +2187,38 @@ static void fifo_unopen(pipe_t *p, int reads, int writes)
 }
 
 /**
- * A blocking open waits for the other end's count of opens to change, not
- * for an end of that kind to be open, so an open of the other end that
- * closes again while this one sleeps still ends the wait, as Linux's
- * counters have it. The counts change under the pipe's lock, which the
- * wait gives back, as Linux's `fifo_open` holds `pipe->mutex` and lets it
- * go in `wait_for_partner` (fs/pipe.c:1081-1100 and 1140 in 6.12); the
- * open's count in `files` keeps the pipe while it waits, and becomes its
- * description's.
+ * Make the fresh descriptor `e` an end of `p` for the access `flags` asks,
+ * the open having counted itself in the pipe's `files`, which becomes the
+ * description's, as Linux's `fifo_open` does once it has the pipe. Only a
+ * FIFO's open waits for the other end or fails with ENXIO for want of a
+ * reader, since Linux's skips both for a pipe of pipefs. A blocking open
+ * waits for the other end's count of opens to change, not for an end of
+ * that kind to be open, so an open of the other end that closes again while
+ * this one sleeps still ends the wait, as Linux's counters have it. The
+ * counts change under the pipe's lock, which the wait gives back, as
+ * Linux's `fifo_open` holds `pipe->mutex` and lets it go in
+ * `wait_for_partner` (fs/pipe.c:1081-1100 and 1140 in 6.12); the open's
+ * count in `files` keeps the pipe while it waits. Returns 0, or -ENXIO or
+ * -EINTR with the open's count let go.
  */
-int32_t fifo_attach(fd_entry_t *e, const void *mnt, uint64_t ino, int flags)
+static int32_t pipe_attach(fd_entry_t *e, pipe_t *p, int flags)
 {
     int acc = flags & 3;
     int nonblock = (flags & O_NONBLOCK_FLAG) != 0;
     int reads = acc != 1;
     int writes = acc != 0;
-    pipe_t *p;
 
-    if (acc == 3) {
-        return -EINVAL;
-    }
-    p = fifo_get(mnt, ino);
-    if (!p) {
-        return -ENOMEM;
-    }
     pipe_lock(p, NULL);
     p->read_open += reads;
     p->write_open += writes;
-    if (acc == 1 && nonblock && p->read_open == 0) {
+    if (p->fifo && acc == 1 && nonblock && p->read_open == 0) {
         fifo_unopen(p, reads, writes);
         return -ENXIO;
     }
     p->read_opens += (uint32_t)reads;
     p->write_opens += (uint32_t)writes;
     wq_wake_all(&p->open_wq);
-    if (!nonblock && acc != 2 && (acc == 0 ? !p->write_open : !p->read_open)) {
+    if (p->fifo && !nonblock && acc != 2 && (acc == 0 ? !p->write_open : !p->read_open)) {
         struct fifo_wait w;
 
         w.p = p;
@@ -2198,10 +2252,44 @@ int32_t fifo_attach(fd_entry_t *e, const void *mnt, uint64_t ino, int flags)
     return 0;
 }
 
+int32_t fifo_attach(fd_entry_t *e, const void *mnt, uint64_t ino, int flags)
+{
+    pipe_t *p;
+
+    if ((flags & 3) == 3) {
+        return -EINVAL;
+    }
+    p = fifo_get(mnt, ino);
+    if (!p) {
+        return -ENOMEM;
+    }
+    return pipe_attach(e, p, flags);
+}
+
+int pipe_anonymous(const fd_entry_t *e)
+{
+    return pipe_is(e) && !((const pipe_t *)e->priv)->fifo;
+}
+
+int32_t pipe_reopen(fd_entry_t *e, const fd_entry_t *src, int flags)
+{
+    pipe_t *p = (pipe_t *)src->priv;
+    uint32_t irq;
+
+    if ((flags & 3) == 3) {
+        return -EINVAL;
+    }
+    irq = spin_lock_irqsave(&pipes_lock);
+    p->files++;
+    spin_unlock_irqrestore(&pipes_lock, irq);
+    return pipe_attach(e, p, flags);
+}
+
 /**
  * pipe2(2) of the user array at `fds_ptr` with `flags`: a new pipe, the
  * read end's descriptor stored first and the write end's second, each with
- * O_CLOEXEC and O_NONBLOCK as `flags` ask. Returns 0, or -ESRCH with no
+ * O_CLOEXEC and O_NONBLOCK as `flags` ask, and the write end with O_DIRECT,
+ * whose writes are packets (`pipe_put_vec`). Returns 0, or -ESRCH with no
  * current process, -EINVAL for any other flag, -ENFILE when the heap has no
  * room for a pipe or the caller's user is at `pipe_user_pages_hard`, as on
  * Linux, -EMFILE or -ENOMEM from the descriptor table, or -EFAULT for a bad
@@ -2221,7 +2309,7 @@ static int32_t pipe_open(uintptr_t fds_ptr, int flags)
     if (!current_proc) {
         return -ESRCH;
     }
-    if (flags & ~(O_CLOEXEC_FLAG | O_NONBLOCK_FLAG)) {
+    if (flags & ~(O_CLOEXEC_FLAG | O_NONBLOCK_FLAG | O_DIRECT_FLAG)) {
         return -EINVAL;
     }
 

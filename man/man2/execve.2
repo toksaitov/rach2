@@ -1,4 +1,4 @@
-.Dd November 11, 2026
+.Dd December 16, 2026
 .Dt EXECVE 2
 .Os
 .Sh NAME
@@ -203,7 +203,13 @@ A file beginning with
 names an interpreter by an absolute path on its first line.
 Spaces and tabs before the path are skipped.
 The remainder after the interpreter path, with surrounding spaces and
-tabs removed, is at most one argument.
+tabs removed and those within it kept, is at most one argument.
+The line is read from the first 256 bytes of the file, as Linux's
+.Dv BINPRM_BUF_SIZE
+holds it: a line whose interpreter path runs past them is refused with
+.Er ENOEXEC ,
+since a shorter name could name another program, and an argument that
+runs past them is cut there.
 The resulting argument vector is:
 .Bd -literal -offset indent
 interpreter [argument] script original-arguments...
@@ -220,10 +226,11 @@ The process is named by the script's base name, as
 and
 .Dv PR_GET_NAME
 give it, and not by the interpreter's, as on Linux.
-Only one interpreter level is supported: an interpreter that is itself
-a script is refused.
-A first line that fills the 128-byte read buffer without a newline is
-also refused.
+An interpreter may itself be a script, five scripts in all, as on Linux:
+each adds its interpreter, argument and path before the arguments of the
+one before, and the process is named by the first script.
+A sixth, as a script that names itself reaches, fails with
+.Er ELOOP .
 The interpreter is checked for execute permission and loaded as an ELF
 executable, and its path is held to the rule for a path that names a
 directory by its end: an interpreter named with a trailing slash, or with
@@ -286,9 +293,12 @@ set-ID bits.
 Real IDs are unchanged; saved IDs become the resulting effective IDs.
 The initial stack's
 .Dv AT_SECURE
-value is set when an effective ID differs from its real ID.
-Such an exec leaves the process not dumpable and clears its parent-death
-signal, as one that changes an effective ID does.
+value is set when an effective ID differs from its real ID, and also when
+the set-ID bits would have made it differ but were ignored for a traced
+caller or one that shares its directories.
+Such an exec clears the parent-death signal, as one that changes an
+effective ID does, and a process whose effective ID differs from its real
+ID, or has changed, is left not dumpable.
 An exec of a program, or of the interpreter its
 .Dv PT_INTERP
 names, that the caller may execute but not read leaves the process not
@@ -723,7 +733,8 @@ component of the path
 .Fn execveat
 was given with
 .Dv AT_SYMLINK_NOFOLLOW
-is a symbolic link.
+is a symbolic link, or the program is a sixth script that interpreters
+which are scripts reach.
 .It Bq Er ENAMETOOLONG
 The path, its current-directory prefix, a component, or a symbolic-link
 expansion exceeds its buffer.
@@ -738,9 +749,8 @@ interpreter path or a
 path does not exist.
 .It Bq Er ENOEXEC
 The executable header is invalid and no valid interpreter line is present,
-the interpreter path is empty or relative, the first line fills the
-128-byte buffer without a newline, the script's interpreter is not a valid
-ELF executable, or a segment is malformed or lies outside the addresses a
+the interpreter path is empty or relative or runs past the first 256
+bytes, the last script's interpreter is not a valid ELF executable, or a segment is malformed or lies outside the addresses a
 user image may take: from
 .Ad 0x04000000
 to

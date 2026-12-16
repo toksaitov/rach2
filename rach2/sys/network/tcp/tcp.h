@@ -64,6 +64,10 @@
 /* The SACK blocks an acknowledgement names at most: four, 36 bytes of
  * options, when a segment has no timestamps (RFC 2018). */
 #define TCP_SACK_BLOCKS     4
+/* The ranges a sender keeps of those the peer's SACK options reported
+ * (`struct tcb`'s `sack_start`): twice what an option holds, since each
+ * acknowledgement names only the newest ranges. */
+#define TCP_SACK_SCORE      8
 /* The ends of receive buffers a block keeps in itself; more go to a table
  * on the heap (`recv_seg_heap`). */
 #define TCP_RECV_SEGS       32
@@ -246,6 +250,10 @@ struct tcb {
     /* The network namespace of its socket, NULL for the first: it sends in
      * that namespace and takes segments only from it (`ip_ns`). */
     const struct netns *ns;
+    /* Its socket's mark when it connected or listened, or its listener's
+     * when it was accepted, which each segment it sends carries
+     * (`ip_mark`). */
+    uint32_t mark;
     net_addr_t local_ip;
     uint16_t local_port;
     net_addr_t remote_ip;
@@ -283,6 +291,16 @@ struct tcb {
     uint8_t sack_ok;
     uint8_t sack_recent_count;
     uint32_t sack_recent[TCP_SACK_BLOCKS];
+    /* Selective acknowledgement on the sending side (RFC 2018, RFC 6675):
+     * the `sack_count` ranges above `snd_una` the peer's SACK options said
+     * it holds, in order, apart and inside [snd_una, snd_nxt], which a loss
+     * recovery sends around (`tcp_sack_send`); `sack_recovery` is 1 while
+     * the recovery under way is one of them. A timeout forgets the ranges,
+     * since the peer may drop what it reported (RFC 2018, section 8). */
+    uint8_t sack_count;
+    uint8_t sack_recovery;
+    uint32_t sack_start[TCP_SACK_SCORE];
+    uint32_t sack_end[TCP_SACK_SCORE];
 
     /* Receive sequence space. */
     uint32_t irs;
@@ -501,6 +519,29 @@ struct tcb {
      */
     uint8_t syn_unacked;
 
+    /* Nagle's algorithm and TCP_CORK (`tcp_nagle_holds`): `snd_sml` is the
+     * end of the last segment sent shorter than a full one, as Linux's
+     * snd_sml; `cork_due` the tick at which data a cork holds with nothing
+     * in flight goes anyway, 0 for none; `push_once` is 1 while one output
+     * goes past both, for TCP_NODELAY's flush and the cork's limit. */
+    uint32_t snd_sml;
+    uint32_t cork_due;
+    uint8_t push_once;
+
+    /* What TCP_INFO reports beside the fields above, as Linux's tcp_sock
+     * counts it (`tcp_info_get`): the segments sent and taken, those of
+     * them with data, the data bytes sent, those sent again, and those
+     * taken in order, the timeouts, and the tick the last data went at. */
+    uint32_t segs_out;
+    uint32_t segs_in;
+    uint32_t data_segs_out;
+    uint32_t data_segs_in;
+    uint64_t bytes_sent;
+    uint64_t bytes_retrans;
+    uint64_t bytes_received;
+    uint16_t total_rto;
+    uint32_t data_sent_at;
+
     struct socket *sock; /* owning socket (NULL once detached)     */
 
     /*
@@ -701,6 +742,23 @@ int tcp_send(struct socket *sock, const uint8_t *buf, int len);
 void tcp_close(struct socket *sock);
 
 /**
+ * The bytes a send may queue on `tcb` now: what its ring has free, or with
+ * SO_SNDBUF set on its socket, what half the buffer leaves, as Linux's
+ * sk_stream_memory_free judges the bytes queued, data and overhead,
+ * against the doubled value. The caller holds `net_lock`.
+ */
+uint32_t tcp_send_room(const struct tcb *tcb);
+
+/**
+ * Send what the send ring of the stream socket `sock` holds, as Linux's
+ * tcp_push_pending_frames does when TCP_NODELAY is set or TCP_CORK
+ * cleared: with `force` past Nagle's algorithm and the cork, once, as
+ * setting TCP_NODELAY flushes, else under them. Only ESTABLISHED and
+ * CLOSE_WAIT send. Takes `net_lock` itself.
+ */
+void tcp_push(struct socket *sock, int force);
+
+/**
  * Shut down `sock`, a stream socket, as shutdown(2) asks: `rd` sets the
  * socket's SOCK_RCV_SHUTDOWN, `wr` its SOCK_SEND_SHUTDOWN, and a send
  * shutdown from ESTABLISHED or CLOSE_WAIT sends the FIN after the queued
@@ -845,6 +903,27 @@ void tcp_count(struct tcp_counts *c);
  * LAST_ACK 9, LISTEN 10, CLOSING 11.
  */
 int tcp_state_to_linux(int state);
+
+/* The bytes of Linux 6.12's struct tcp_info, which TCP_INFO reads. */
+#define TCP_INFO_SIZE 248
+
+/**
+ * Fill `out` with the struct tcp_info of the stream socket `sock`, as
+ * Linux's tcp_get_info lays it out: the state in Linux's numbering, the
+ * congestion state, the timer's backoff and the probes, the options agreed,
+ * the retransmission timeout, the delayed acknowledgement's and the round
+ * trip and its variance in microseconds, the segment sizes, the segments
+ * in flight, reported held and judged lost, the milliseconds since data
+ * last went and came and since the last acknowledgement, the path MTU, the
+ * windows, the threshold and the congestion window in segments, and the
+ * counts of segments and bytes sent, sent again, acknowledged and taken,
+ * and the timeouts. A listener gives its queue and its backlog in place of
+ * the segments in flight; a socket with no connection the state CLOSE and
+ * a new connection's values. What this stack does not keep (the pacing
+ * rate, the receive round trip, the times limited by window or buffer) is
+ * 0, and the most pacing allows all ones. Takes `net_lock` itself.
+ */
+void tcp_info_get(const struct socket *sock, uint8_t out[TCP_INFO_SIZE]);
 
 /** Deliver IPv6 TCP with its receiving interface's scope; interrupts off. */
 void tcp6_rx(int ifindex, const uint8_t *src, const uint8_t *dst, const uint8_t *data,

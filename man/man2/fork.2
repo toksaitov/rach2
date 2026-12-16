@@ -228,9 +228,10 @@ A failed store is ignored, as on Linux.
 .Dv CLONE_NEWPID ,
 .Dv CLONE_NEWNS ,
 .Dv CLONE_NEWNET ,
-.Dv CLONE_NEWUTS
-and
+.Dv CLONE_NEWUTS ,
 .Dv CLONE_NEWIPC
+and
+.Dv CLONE_NEWCGROUP
 give the child new namespaces of those kinds, as
 .Xr unshare 2
 describes; a child made in a new PID namespace is its init, pid 1 there,
@@ -273,10 +274,19 @@ at another address.
 is at least 64, the size of the structure's first version; the fields of
 later versions,
 .Va set_tid ,
-.Va set_tid_size
-and
-.Va cgroup ,
+.Va set_tid_size ,
 must be zero.
+.Dv CLONE_INTO_CGROUP
+takes a
+.Va cgroup
+field in a structure of at least 88 bytes.
+The field holds an open cgroup2 directory descriptor, including one opened
+with
+.Dv O_PATH .
+The child starts in that cgroup, subject to its admission and delegation
+rules.
+See
+.Xr cgroup2 5 .
 The caller's registers are unchanged.
 .Pp
 The i386 system call numbers are 2 for
@@ -374,12 +384,25 @@ was given a
 .Fa size
 below 64, a field of a later version that is not zero, a flag past bit
 31 other than
-.Dv CLONE_CLEAR_SIGHAND ,
-.Dv CLONE_INTO_CGROUP
-among them, a field other than the flags wider than an address, which is
+.Dv CLONE_CLEAR_SIGHAND
+and
+.Dv CLONE_INTO_CGROUP ,
+a field other than the flags wider than an address, which is
 32 bits on i686, an exit signal in the flags or above 64,
 .Dv CLONE_DETACHED ,
 or a stack without a size or a size without a stack.
+.Dv CLONE_INTO_CGROUP
+requires the whole cgroup field and a new process.
+.It Bq Er EBADF
+.Dv CLONE_INTO_CGROUP
+was given a descriptor that does not name a cgroup2 directory.
+.It Bq Er EACCES
+The caller lacks write access to the destination or the common ancestor of
+its group and the destination.
+.It Bq Er EBUSY
+The destination of
+.Dv CLONE_INTO_CGROUP
+is a non-root group distributing controllers to its children.
 .It Bq Er E2BIG
 .Fn clone3
 was given a
@@ -424,7 +447,10 @@ first-number cursor, as on Linux.
 was given while the mount namespaces of the caller's user, or of the owner of
 a user namespace above it, reach the limit in
 .Pa /proc/sys/user/max_mnt_namespaces
-of that user namespace.
+of that user namespace, or
+.Dv CLONE_NEWUSER
+while the user namespaces reach the limit in
+.Pa /proc/sys/user/max_user_namespaces .
 .It Bq Er EPERM
 A
 .Dv CLONE_NEW

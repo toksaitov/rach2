@@ -123,6 +123,8 @@ file 0755 /bin/mke2fs build/vendor/e2fsprogs/mke2fs
 # e2fsprogs' checker, resizer and tuner beside mke2fs, as Debian has them
 # in /sbin; the overlay links fsck.ext2 and e2label to them.
 file 0755 /sbin/e2fsck build/vendor/e2fsprogs/e2fsck
+# What e2fsck -p may mend after a power cut, beside upstream's list.
+file 0644 /etc/e2fsck.conf vendor/e2fsprogs/e2fsck.conf
 file 0755 /sbin/resize2fs build/vendor/e2fsprogs/resize2fs
 file 0755 /sbin/tune2fs build/vendor/e2fsprogs/tune2fs
 file 0755 /sbin/dumpe2fs build/vendor/e2fsprogs/dumpe2fs
@@ -257,10 +259,10 @@ dir 0755 /etc/ifplugd
 file 0755 /etc/ifplugd/ifplugd.action krffs/ifplugd.action
 file 0755 /sbin/ndwatch build/utils/ndwatch
 # Tailscale's daemon and its command, the vendor's own static build
-# (vendor/tailscale/Readme.md), with its notices. Nothing starts the daemon
-# here: tailscaled(8) has the command.
+# (vendor/tailscale/Readme.md), with its notices and the installed service.
 file 0755 /bin/tailscale build/vendor/tailscale/tailscale
 file 0755 /sbin/tailscaled build/vendor/tailscale/tailscaled
+file 0755 /usr/libexec/rach2-tailscaled nix/tailscale/gnu-service.sh
 dir 0755 /usr/share/tailscale
 file 0644 /usr/share/tailscale/LICENSE build/vendor/tailscale/LICENSE
 file 0644 /usr/share/tailscale/PATENTS build/vendor/tailscale/PATENTS

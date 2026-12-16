@@ -4,16 +4,21 @@
 #include "../../lib/kint.h"
 
 /*
- * route6: the IPv6 routing table behind `ip6_route`.
+ * route6: the IPv6 routing tables behind `ip6_route`.
  *
  * Direct routes installed by addresses keep their own metric and deadline
- * in the table. An expiring duplicate takes the last insertion's lifetime.
- * They share the table, which grows as it fills, with the routes learned
- * from advertisements or set explicitly. Only local host routes are read
- * from the address list. A SLAAC address leaves its prefix to its router.
+ * in the main table. An expiring duplicate takes the last insertion's
+ * lifetime. They share one array, which grows as it fills, with the routes
+ * learned from advertisements and those set explicitly, in the main, the
+ * local or a numbered table. Only local host routes are read from the
+ * address list. A SLAAC address leaves its prefix to its router.
  *
- * Lookup prefers the longest prefix, the lowest metric and then a gateway
- * that may be reachable, among matching routes on enabled cards.
+ * A lookup reads the tables the rules choose (../rule.h). In each it
+ * prefers the longest prefix, the lowest metric and then a gateway that may
+ * be reachable, among matching routes on enabled cards. A route of a type
+ * that has no interface, NETDEV_RTN_BLACKHOLE to NETDEV_RTN_THROW
+ * (driver/netdev.h), is kept on `lo`, as Linux keeps it, and matches
+ * whatever interface a lookup names.
  */
 
 /* Who made a route, in Linux's RTPROT_ numbers: the kernel, from an
@@ -41,21 +46,40 @@ struct route6_row {
     uint8_t proto;    /* ROUTE6_PROTO_* */
     uint8_t learned;  /* currently managed by router advertisements */
     uint8_t local;    /* a host route in the local table */
+    uint8_t type;     /* NETDEV_RTN_*; 0 asks for any in a deletion */
+    uint32_t table;   /* NET_TABLE_* or a numbered table; set from `local` when 0 */
     uint32_t expires; /* seconds left, or 0 for a route that does not expire */
 };
 
-/**
- * The `n`th route, counting the implied routes of each card first, then
- * the table's, into `out`: 1, or 0 past the last. Call with interrupts off.
- */
-int route6_at(int n, struct route6_row *out);
+struct netns;
 
 /**
- * The card a datagram to the unicast `dst` leaves by, of the routes above,
+ * The `n`th route of the network namespace `ns`, counting the implied
+ * routes of each card first, then the table's, into `out`: 1, or 0 past
+ * the last; `route6_at` reads the caller's namespace's (`net_ns_here`).
+ * Call with interrupts off.
+ */
+int route6_at_in(const struct netns *ns, int n, struct route6_row *out);
+int route6_at(int n, struct route6_row *out);
+
+/** Remove the routes of the network namespace `ns`, which has ended. Call
+ * with interrupts off. */
+void route6_ns_gone(const struct netns *ns);
+
+/**
+ * The card a datagram to the unicast `dst` leaves by, of the routes above
+ * of the namespace `ip_ns` (ip.h),
  * only `ifindex`'s when it is not 0, with the next hop, the gateway or
  * `dst` itself, in `via`; NULL with no route. Call with interrupts off.
  */
 struct netdev *route6_lookup(const uint8_t *dst, int ifindex, uint8_t *via);
+
+/**
+ * `route6_lookup` for a datagram that carries the packet mark `mark`, which
+ * the rules match, as `netdev_route_lookup_mark` says; `route6_lookup`
+ * passes 0. Call with interrupts off.
+ */
+struct netdev *route6_lookup_mark(const uint8_t *dst, int ifindex, uint32_t mark, uint8_t *via);
 
 /** Apply the new address's prefix and peer routes under net_lock.
  * old is the current address record for a replacement, NULL for creation. */
@@ -76,13 +100,30 @@ struct netdev *route6_added_local(const uint8_t *dst);
  * when ordinary source selection applies. Call under net_lock. */
 int route6_preferred_source(const struct netdev *nd, const uint8_t *dst, uint8_t *src);
 
-/** Select a main-table route, including its gateway and preferred source.
- * An interface index of zero searches every card. Call under net_lock. */
+/** Select a route through the rules for a datagram of no mark, including
+ * its gateway and preferred source. An interface index of zero searches
+ * every card. Call under net_lock. */
 struct netdev *route6_resolve(const uint8_t *dst, int ifindex, struct route6_row *row);
 
-/** Apply a netlink or ioctl route under net_lock. A zero metric or
- * protocol in a deletion omits that selector. Replacement validates
- * the new route before removing the old one. */
+/**
+ * The card a datagram received on the card of index `iif` from `src` to the
+ * unicast `dst`, with the packet mark `mark`, is forwarded by, of the rules
+ * and routes of the namespace `ip_ns`, as Linux's ip6_route_input chooses
+ * it; its route in `best`. NULL when there is none, with `best->type` 0, or
+ * when the route or a rule is of another type, which `best->type` gives:
+ * NETDEV_RTN_UNREACHABLE, _PROHIBIT or _BLACKHOLE. Call with interrupts off.
+ */
+struct netdev *route6_input(const uint8_t *dst, const uint8_t *src, int iif, uint32_t mark,
+                            struct route6_row *best);
+
+/** `route6_resolve` for a datagram that carries the packet mark `mark`. */
+struct netdev *route6_resolve_mark(const uint8_t *dst, int ifindex, uint32_t mark,
+                                   struct route6_row *row);
+
+/** Apply a netlink or ioctl route under net_lock. A zero metric, protocol
+ * or type in a deletion omits that selector. Replacement validates the new
+ * route before removing the old one. A route of a type with no interface
+ * takes `lo` as `nd`. */
 int route6_change_row(struct netdev *nd, const struct route6_row *r, int del, int replace);
 
 /**

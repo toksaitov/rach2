@@ -1,0 +1,96 @@
+.Dd December 16, 2026
+.Dt OPEN_TREE 2
+.Os
+.Sh NAME
+.Nm open_tree
+.Nd open a place, or a copy of the mounts there
+.Sh SYNOPSIS
+.In sys/syscall.h
+.Ft int
+.Fn syscall SYS_open_tree "int dirfd" "const char *path" "unsigned int flags"
+.Sh DESCRIPTION
+Without
+.Dv OPEN_TREE_CLONE ,
+.Nm
+is
+.Xr openat 2
+with
+.Dv O_PATH :
+it returns a descriptor of the file or directory
+.Fa path
+and needs no privilege.
+.Pp
+With
+.Dv OPEN_TREE_CLONE
+it returns such a descriptor of a copy of the mount the place is on, with
+the place as its root, as a bind of
+.Xr mount 2
+would show it, and with
+.Dv AT_RECURSIVE
+of the mounts below the place too, but for unbindable ones.
+The copy has no place: no path reaches it and no process's
+.Pa /proc/PID/mountinfo
+shows it, but names relative to the descriptor do.
+.Xr move_mount 2
+puts it somewhere, and a copy that has no place when the last copy of the
+descriptor closes is unmounted.
+Mounts made later at the original are not passed on to a copy while it has
+no place.
+.Pp
+.Fa flags
+has, besides these,
+.Dv OPEN_TREE_CLOEXEC ,
+the value of
+.Dv O_CLOEXEC ;
+.Dv AT_SYMLINK_NOFOLLOW ,
+which names a symbolic link at the end of
+.Fa path
+and not where it leads;
+.Dv AT_EMPTY_PATH ,
+with which an empty
+.Fa path
+names what
+.Fa dirfd
+is open on; and
+.Dv AT_NO_AUTOMOUNT ,
+which has no effect.
+.Sh RETURN VALUES
+A descriptor, or \-1 with
+.Va errno
+set.
+.Sh ERRORS
+.Bl -tag -width Er
+.It Bq Er EINVAL
+.Fa flags
+has another bit, or
+.Dv AT_RECURSIVE
+without
+.Dv OPEN_TREE_CLONE ;
+or the mount to copy is unbindable or not in the caller's mount namespace,
+as a copy with no place is not, or hides something below it with a mount
+that another user namespace gave the caller and
+.Dv AT_RECURSIVE
+is not given.
+.It Bq Er ENOMEM
+The kernel has no memory for the copy.
+.It Bq Er ENOSPC
+The copy would have more than 100000 mounts.
+.It Bq Er EPERM
+The caller asks for a copy and is not privileged over its mount namespace.
+.El
+.Pp
+The errors of the walk to
+.Fa path
+are those of
+.Xr openat 2 .
+.Sh SEE ALSO
+.Xr mount 2 ,
+.Xr mount_setattr 2 ,
+.Xr move_mount 2 ,
+.Xr openat 2
+.Sh CAVEATS
+.Fn open_tree_attr ,
+Linux's later form that also takes attributes, is not here and fails with
+.Er ENOSYS ;
+.Xr mount_setattr 2
+of the descriptor does the same.

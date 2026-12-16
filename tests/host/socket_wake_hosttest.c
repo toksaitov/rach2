@@ -6,6 +6,7 @@
  * host-deps: rach2/sys/network/socket/address.c rach2/sys/network/ip6/addr6.c
  * host-deps: tests/host/compat/kheap_host.c
  * host-deps: rach2/sys/network/socket/dgq.c
+ * host-deps: rach2/sys/network/socket/sockfilter.c
  *
  * A datagram delivered to a UDP socket, and data delivered to a TCP
  * connection, wake the socket's queue for data alone, and data a full TCP
@@ -35,6 +36,18 @@
 
 extern int printf(const char *format, ...);
 
+/** No socket of the model has a cgroup to hold. */
+void cgroup_get(struct cgroup *group)
+{
+    (void)group;
+}
+
+/** As `cgroup_get`. */
+void cgroup_put_late(struct cgroup *group)
+{
+    (void)group;
+}
+
 /** Report that the caller sees the devices of the model's one network
  * namespace, the first. */
 int net_ns_seen(void)
@@ -61,9 +74,26 @@ void ip_loop_ns_gone(const struct netns *ns)
     (void)ns;
 }
 
-/* The namespace of the datagram being delivered: always the first, the
- * model's only one. */
-const struct netns *ip_ns;
+/** Do nothing: no row ends the namespace. */
+void ct_ns_gone(const struct netns *ns)
+{
+    (void)ns;
+}
+
+/** Do nothing: no row ends the namespace. */
+void nft_ns_gone(const struct netns *ns)
+{
+    (void)ns;
+}
+
+/** The send context of the model's one processor (ip.h): the first
+ * namespace, the model's only one, and no mark. */
+struct ip_tx_context *ip_tx_here(void)
+{
+    static struct ip_tx_context here;
+
+    return &here;
+}
 
 static wait_queue_t *woken;  /* the queue wq_wake last named; NULL before */
 static uint32_t woken_kinds; /* the WQ_ kinds of every wake, or-ed together */
@@ -211,6 +241,49 @@ void tcp_forget_queued(struct socket *sock)
 {
     forgotten = sock;
     sock->tcb = NULL;
+}
+
+/** The bytes a send may queue on `tcb`: what its ring has free, as tcp.c
+ * counts them for a socket with no SO_SNDBUF. */
+uint32_t tcp_send_room(const struct tcb *tcb)
+{
+    return TCP_RING_SIZE - (tcb->send_tail - tcb->send_ack);
+}
+
+/** Shut a stream down: a no-op, since no socket here lingers. */
+int tcp_shutdown(struct socket *sock, int rd, int wr)
+{
+    (void)sock;
+    (void)rd;
+    (void)wr;
+    return 0;
+}
+
+/* The model's processors, which run no process: no wait here has a time
+ * limit, the only kind of wait that reads one. */
+struct percpu cpu_table[NR_CPUS];
+
+/* The interface the IP layer is delivering from: none in this model. */
+int ip_rx_ifindex;
+
+/** The loopback interface: none in this model. */
+struct netdev *netdev_loopback(void)
+{
+    return NULL;
+}
+
+/** The kernel's tick count, which never moves in this model. */
+uint64_t tick_count(void)
+{
+    return 0;
+}
+
+/** The ticks of a time limit: none is set here. */
+uint64_t tick_span(int64_t sec, uint32_t nsec)
+{
+    (void)sec;
+    (void)nsec;
+    return 0;
 }
 
 /** Close a TCP connection: a no-op. */
@@ -442,6 +515,12 @@ struct netdev *netdev_at(int n)
 {
     (void)n;
     return NULL;
+}
+
+/** The model's namespaces have no interfaces of their own. */
+void netdev_ns_gone(const struct netns *ns)
+{
+    (void)ns;
 }
 
 /** No socket of the wake fixture joins a group. */

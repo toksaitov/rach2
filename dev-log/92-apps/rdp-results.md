@@ -1,0 +1,174 @@
+# 92 everyday apps: what the remote desktop measured
+
+The figures of Rach2's RDP server, each with its machine, line, client and command. [rdp/measure](../../rdp/measure/Readme.md) says what each figure means.
+
+## The Linux reference, 2026-12-16
+
+Text typed over a line of 60 ms, 5 Mbit/s and 1% loss is answered, and the picture goes on with no freeze of a second. At the commit measured here it did not always recover: the server's default codec lost letters for good once its rate had fallen. That is fixed, and measured in the next section (#6283).
+
+* Machine: the NixOS guest of `nix/reference/run.sh`, Linux 6.18.67 under KVM on the testing host, 8 processors, 8 GiB.
+* Server: `rdpd` as root, its connections as `nobody`, at `82f8d59c99`, with the memory desktop and OpenH264 in software. It sends 30 frames a second at most.
+* Client: `rdp-measure` on FreeRDP 3.34.0, over TCP, 1366x768. The server chose AVC444v2, except where a row says AVC420.
+* Line: `line.sh` as root, so that netem delays, slows and loses the packets of the server's own TCP. Each way has half the delay and the whole loss.
+
+Each run types its letters one by one, each once the last was answered and the picture had stood still for 40 ms: `line.sh -d 60 -r 5000 -l 1 rdp-measure -q 40 -n 1000 type -- ...`. Each has a session of its own, except the first run over 1% loss, which went on in a session that had 200 letters. A letter counts as unanswered when nothing shows it within 10 s. In every run the answer was sharp in its first correct picture.
+
+| Line | Letters answered | Median ms | p95 | p99 | Most | Over 250 ms | Over a second |
+|---|---|---:|---:|---:|---:|---:|---:|
+| none, the loopback | 1000 of 1000 | 44.1 | 49.5 | 64.0 | 74.4 | 0 | 0 |
+| 60 ms, 5 Mbit/s | 1000 of 1000 | 107.7 | 122.9 | 134.2 | 156.6 | 0 | 0 |
+| the same, 1% loss, first run | 959 of 1000 | 108.9 | 156.4 | 383.7 | 450.2 | 12 | 0 |
+| the same, 1% loss, second run | 1000 of 1000 | 107.4 | 167.6 | 370.1 | 623.8 | 20 | 0 |
+| the same, 5% loss | 72 of 120 | 105.7 | 383.9 | 454.7 | 454.7 | 6 | 0 |
+| the same, 5% loss, AVC420 | 120 of 120 | 73.0 | 339.9 | 406.2 | 507.0 | 7 | 0 |
+
+The times are those of the answered letters alone.
+
+* The line adds 63 ms to the median, which is its own 60 ms and little more. One loss costs the letter it meets some 300 ms, and the median does not move.
+* The server adapts. Over 1% loss its H.264 rate went from 12.1 Mbit/s, where it stands on a clean line, to as little as 2.6, and over 5% to 0.5, and it rose again between losses.
+* At the end of the first run over 1% loss and of the one over 5%, letters were missing from the client's picture and old carets stood in it. After the 5% run a new connection to the session showed the page whole. After the runs with every letter answered, the picture was the new connection's.
+* With the tree's own client, `rdp-probe`, over 1% loss, three bursts of 60 clicks and two changes of the desktop's size between them were all shown within 2.1 s of the client's start. This ran once.
+* At 1366x768 AVC444v2 draws a coloured strip 12 pixels wide at the right edge, on any line (#6282). That was the edge of wrong colours all over the screen, at every width that is not a multiple of 32, and is fixed ([upstream.md](upstream.md#freerdps-avc444v2-encoder-puts-v-in-the-wrong-columns-at-a-width-that-is-not-a-multiple-of-32)).
+
+Not measured here: scrolling, dragging and video, which the memory desktop has none of.
+
+## Letters that a skipped picture lost, 2026-12-16
+
+With the fix of #6283 every letter typed over the same line reaches the client's screen with AVC444v2. OpenH264 had skipped pictures to hold its rate, and the server counted them as sent ([upstream.md](upstream.md#freerdps-openh264-encoder-passes-off-a-skipped-picture-as-a-coded-one)).
+
+* Machine: the testing host's WSL itself, Linux 6.18.58, and not the NixOS guest above: `rdpd` as an ordinary user in a network namespace of its own, with `line.sh` there, so that the loss again meets the server's own TCP.
+* Client, line and commands: as above, 1366x768. After each run a new connection with the same codec was compared with the last picture of the first.
+
+| Server | Line | Letters answered | Median ms | p95 | p99 | Most |
+|---|---|---|---:|---:|---:|---:|
+| before the fix | 5% loss | 98 of 120 | 104.7 | 413.2 | 806.9 | 806.9 |
+| fixed, six runs | 5% loss | 720 of 720 | 108.9 to 172.1 | 194.1 to 479.2 | 393.7 to 508.1 | 511.6 |
+| fixed | 1% loss | 1000 of 1000 | 112.6 | 123.8 | 235.0 | 414.2 |
+| fixed, AVC420 | 5% loss | 120 of 120 | 74.0 | 357.6 | 508.7 | 636.4 |
+
+* After each of the fixed AVC444v2 runs the new connection showed the same picture.
+* In the NixOS guest of the section above, at `26dc35b54c`, the 5% line then showed 1440 of 1440 letters in twelve runs, and each new connection the same picture (#6290). The medians were 108.8 to 119.7 ms. One letter waited 4.4 s and one 1.6 s; the cause was not traced. The server before the fix, in the same guest, showed 72 of 85 before its client's connection ended.
+* A seventh run over 5% loss typed nothing: its client's connection never reached `rdpd`.
+* AVC444v2 now never skips a picture, so over a full line the acknowledgements alone hold its frames back. The memory desktop has no motion to measure that with.
+
+## The installed listener in QEMU, 2026-12-16
+
+On Rach2 under KVM on the testing host, four virtual processors and 8 GiB, the NixOS listener started with the local greeter up. `tests/system/rdp/clients/check.py` used `rdp-probe` on FreeRDP 3.34.2. The server refused a wrong password, a locked account, an expired account and an account with a `nologin` shell before starting a session. The restored account typed Russian and Kyrgyz text, copied it into the client and played a tone. After `SIGKILL` to the connection process, the existing and a fresh SSH connection both worked. A new RDP connection found the same text in the same session. Clients asking for Progressive or 32-bit bitmaps saw the same mark in their pictures. After booting the same disk again with a fresh root in memory, the original password and certificate worked without enrolling the user again.
+
+The separate timing run at `650af5198` used `rdp-measure` on FreeRDP 3.34.0, TCP, 1366x768, AVC444v2 and OpenH264. It typed 100 letters per row with `rdp-measure -q 40 -n 100 type`. A private bridge joined the client to a second virtio network device through a TAP interface, without a TCP relay between them. The impaired run put netem on the client's link and the TAP, each with 30 ms delay, 5 Mbit/s and 1% loss. The two directions dropped 3 and 5 packets at the 30 fps ceiling and 4 and 3 packets at the 60 fps ceiling.
+
+| Frame ceiling | Line | Letters answered | Median ms | p95 | p99 | Most |
+|---:|---|---:|---:|---:|---:|---:|
+| 30 | unshaped | 100 of 100 | 50.7 | 58.7 | 95.9 | 267.7 |
+| 30 | 60 ms, 5 Mbit/s, 1% loss each way | 100 of 100 | 112.1 | 261.8 | 772.4 | 1349.8 |
+| 60 | unshaped | 100 of 100 | 53.5 | 77.9 | 232.5 | 247.2 |
+| 60 | 60 ms, 5 Mbit/s, 1% loss each way | 100 of 100 | 111.8 | 168.0 | 196.8 | 205.9 |
+
+Each row is one run. The unshaped and impaired lines at each ceiling used the same memory desktop. These runs measure typing and client decode. Motion, GPU encoding, Tailscale and the Windows comparison are still open. The versions read on the client machines were Windows Remote Desktop Connection 10.0.26100.8875 and Windows App for Mac 11.4.5 (3151). Neither connection was run.
+
+The TCP relay also passed 25 letters on the 60 ms line after `line.sh -t` was fixed to open its socket relative to scratch. Its median was 121.8 ms and its p95 was 141.4 ms. Those losses met the relay's connection, so the row is separate from the table.
+
+## The private Xfce desktop in QEMU, 2026-12-16
+
+At `efee0c226c`, `tests/system/rdp/clients/check.py ... xfce` booted Rach2 under KVM on four virtual processors with 8 GiB. FreeRDP 3.34.2 drew the private desktop while the local greeter was up. The Xfce panel started. Wrong, locked, expired and nologin accounts were refused before a session started. Mousepad took physical scan codes and Russian and Kyrgyz Unicode input, and its clipboard worked in both directions. The probe received nonzero PCM from the private playback sink. It reconnected to the unsaved text after the connection process was killed, and an old and a new SSH connection worked. Progressive and 32-bit bitmaps drew frames, and the headless output resized to 1280x720. VA-API found the virtual GPU's driver, whose initialization failed. The journal named the software encoder that supplied AVC444v2.
+
+The measurements used `rdp-measure` on FreeRDP 3.34.0 with AVC444v2, software x264, 1366x768 and a 30 fps ceiling. The client reached the guest's loopback RDP port over an SSH forward. On the impaired line `line.sh -d 60 -r 5000 -l 1 -j 5 -t HOST:PORT` put 60 ms round trip, 5 Mbit/s, 1% loss and 5 ms jitter each way on the relay's TCP. The loss on that line did not meet the server's TCP. Each row is one run.
+
+| Line | Foot letters answered | Median ms | p95 ms | Distinct video frames | Frames/s | Gaps 250 ms to 1 s | Gaps over 1 s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Unshaped | 12 of 12 | 18.2 | 149.9 | 72 | 7.3 | 0 | 1 |
+| Relay with impairment | 12 of 12 | 86.1 | 358.9 | 169 | 17.1 | 2 | 0 |
+
+Typing used `-n 12 -q 100 -r 0,0,1100,660 type` in a full-screen Foot with the terminal cursor hidden and 20-point monospace type. For motion, mpv looped the synthetic 1280x720 clip at size and `video -t 10` read the frame markers. The clean run had one gap of 5.88 s whose cause was not traced. The impaired run's longest gap was 397 ms. Neither run showed a torn picture.
+
+At `16360093c9`, the server sent silent PCM from the idle sink. The client counted 1,416 kbit/s during unshaped typing and 1,556 on the impaired line, where its median was 626.7 ms. At `efee0c226c` those runs took 11 and 10 kbit/s respectively. The audio case still received the tone.
+
+The same Foot typing workload ran through an SSH forward on the isolated Tailscale fixture with the kernel built at `2b0ae2c746`. The guest's ping identified DERP in the relayed case. In the direct case it found the UDP endpoint and the fixture stopped DERP before the client connected. Each run answered 12 of 12 letters. The direct median and p95 were 19.3 and 30.7 ms. Over DERP they were 47.1 and 50.9 ms. These figures include the SSH forward and the Tailscale path.
+
+In a separate boot for each path, the direct video run read 184 distinct frames in 9.9 seconds of motion, or 18.4 frames/s, with a longest interval of 111 ms. The DERP run read 29 distinct frames in 1.8 seconds of observed motion, or 15.2 frames/s within that interval, in its ten-second watch. Its longest interval between those frames was 310 ms. Neither run showed a torn picture.
+
+The matched Windows runs await sign-in. The targets require Windows' figures for the same client and workloads. GPU encoding, the Microsoft client matrix, scrolling and dragging remain to be tried.
+
+## UDP against TCP over the same line, 2026-12-16
+
+The two carry text equally fast while nothing is lost. Over 5% loss each way the slowest letters wait less by UDP: the p95 was lower in each of three rounds, and the median was the same.
+
+* Machine: the testing host's WSL itself, `rdpd` in a network namespace with `line.sh` there, so that the loss meets the server's own TCP and its own datagrams.
+* Server: at `4cb4cb0d73`, the memory desktop with AVC444v2, `-U on`.
+* Client: `rdp-measure` linked with the FreeRDP 3.34.2 of the server's package, since the one its own build pins has no UDP; 1366x768, `/multitransport:udp` for UDP and `-multitransport` for TCP.
+* Line: 60 ms round trip and 5 Mbit/s, with the loss given here in each direction: `line.sh -d 60 -r 5000 -l LOSS`.
+
+The first two rounds typed 100 letters a run, the third 90 on a new desktop. Every letter was answered. Each cell has the three rounds in order.
+
+| Loss | Transport | Median ms | p95 | p99 | Most |
+|---:|---|---|---|---|---|
+| 0% | TCP | 108, 110, 110 | 115, 117, 118 | 131, 138, 128 | 183, 142, 128 |
+| 0% | UDP | 111, 111, 110 | 125, 120, 117 | 131, 142, 129 | 136, 158, 129 |
+| 1% | TCP | 112, 113, 109 | 161, 214, 123 | 182, 299, 170 | 192, 512, 170 |
+| 1% | UDP | 108, 113, 112 | 114, 174, 171 | 181, 254, 257 | 190, 257, 257 |
+| 5% | TCP | 111, 116, 111 | 385, 317, 469 | 467, 680, 738 | 581, 690, 738 |
+| 5% | UDP | 112, 114, 111 | 253, 265, 291 | 340, 315, 759 | 480, 565, 759 |
+
+By the server's own count, over 5% loss 96, 76 and 106 frames in a thousand came late by TCP and 96, 48 and 63 by UDP. At 1% the rounds differ more than the transports do.
+
+These connections were never still for long. The server of this section did not hear the client's answers to its questions through the tunnel and ended a connection by UDP after six seconds without a change on the screen; `b6ae6d2b14` fixes that, and the case `udp_idle` checks it.
+
+## UDP on the installed system and through Tailscale, 2026-12-16
+
+UDP works on the installed system, for input as for pictures, and through a tailnet, directly and by a DERP relay. On a path with no added delay it is no faster than TCP there.
+
+* Server: Rach2 under KVM on the testing host at `b6ae6d2b14`, with `rach2.rdp.udp = "on"` and `openFirewall`. The client was FreeRDP 3.34.2.
+* With the private Xfce desktop, `rdp-probe` typed into Mousepad, copied the text and clicked. The log named the tunnel for the pictures, their answers, the keyboard and the pointer. A client with `-multitransport` then used TCP alone.
+* The tailnet was the private one of the tests, with the client's end as a program on the host that passes TCP and UDP on to the guest. The guest's ping found the direct path in one case and the relay in the other. The guest's `tailscale0` had an MTU of 1280 bytes.
+* Each run typed 80 letters on the memory desktop with `rdp-measure -q 100 -n 80 type`, 1366x768, AVC444v2, TCP and UDP in turn. Every letter was answered. Each cell has the three runs in order.
+
+| Path | Transport | Median ms | p95 | Most |
+|---|---|---|---|---|
+| direct | TCP | 23.8, 23.4, 24.4 | 25.0, 24.6, 37.2 | 30.2, 28.5, 50.3 |
+| direct | UDP | 24.2, 24.9, 23.8 | 26.4, 28.8, 31.0 | 224.0, 30.8, 224.0 |
+| DERP | TCP | 22.2, 23.6, 24.5 | 24.4, 27.0, 26.0 | 99.3, 40.1, 28.6 |
+| DERP | UDP | 23.6, 24.8, 24.0 | 27.8, 27.7, 25.3 | 72.1, 31.5, 27.7 |
+
+* The largest datagram was 1232 bytes each way in all six runs by UDP, which is what an MTU of 1280 leaves on IPv6, and `rdp-udp` dropped none.
+* One letter in each of two direct runs by UDP waited 224 ms. The cause was not traced.
+* Both ends were on one machine, so these runs say nothing of a relay that is far away.
+* No Microsoft client has tried the tunnel. UDP stays off by default until one has.
+
+## Two users at once, 2026-12-16
+
+At `3792f69a1e`, `tests/system/rdp/clients/sessions.py` passed on the installed system in QEMU with the private Xfce desktop: two accounts, each with a client of its own, both connected, and the local greeter up.
+
+* Each had a logind session, runtime directory, bus, compositor and sound server of its own, which the other could not open.
+* Keys, copied text and a tone reached only the desktop they were for.
+* Copied files and shared drives appeared only with the permission, for their own user, and went when it was taken back.
+* A restart of `rdpd` kept both desktops. A logout left no process, mount or directory of its session, and the other desktop kept its work.
+* A user logged in at the machine's own screen while both were connected.
+
+The check of one user, `check.py`, passed again on the Xfce desktop at that commit and on the memory desktop at `b6ae6d2b14`.
+
+## Firefox wheel scrolling on the installed desktop, 2026-12-16
+
+With the wheel fix of #6339, Firefox answered every turn of the wheel in the private Xfce desktop. The session accumulated fractional turns separately on both axes. A new connection started with empty remainders.
+
+Thunar's detailed list, `less` in Foot, and a file with long lines in VS Code scrolled down, up, right and left.
+
+The machine was the installed Rach2 desktop of the first user-test round, in QEMU under KVM on the testing host, with four virtual processors and 8 GiB. The trial used the rebuilt `rdp-session` on an overlay of that disk. The client was FreeRDP 3.34.0 at 1366x768 over unshaped TCP. The server used software x264 with AVC444v2.
+
+`rdp-measure -n 12 -e 1 -q 750 scroll` turned the wheel one notch at a time, alternating down and up, on `page.html#scroll` in full-screen Firefox.
+
+| Inputs answered | Median ms | p95 | p99 | Most | Distinct frames | Frames/s | Gaps over 250 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 12 of 12 | 98.8 | 111.0 | 111.0 | 111.0 | 60 | 20.1 | 0 |
+
+From the end of motion to sharp text the median was 1268.2 ms and the p95 was 1414.8 ms. The intervals between distinct frames had a median of 49.6 ms and a p95 of 58.0 ms.
+
+## The Lenovo's GPU with no output, 2026-12-17
+
+The GPU draws a desktop that has no screen, so the private desktop can be drawn there as well as in memory (#6073).
+
+* Machine: the Lenovo, its HD 4400 on the installed GNU system of the fix-up of 2026-12-14, at a fresh boot with the login window stopped. Its panel stayed attached and belonged to the console; neither check opened an output of the card.
+* As the account `desktop`, `headless.py /dev/dri/renderD128` drew four coloured rectangles at 1366x768 into a renderbuffer and read every pixel back as drawn. Its renderer was `Mesa Intel(R) HD Graphics 4400 (HSW GT2)`.
+* `headless-session.sh` started labwc on wlroots' headless backend with its GLES2 renderer, the same GPU by name. The capture read 12 advancing pictures of the full-screen pattern at 1366x768, each equal to the one rebuilt from its damage.
+* The render ring retired 3 requests for the first check and 49 for the second, with no reset.
+
+The first run of the second check failed in our own capture: wlroots offers a GLES buffer red first, and the `wayland` source took blue first alone. The source takes both since 55252a88d8. The RDP server's Xfce still sets `WLR_RENDERER=pixman` (`nix/rdp-server/xfce.nix`), so no remote desktop has met the fault.

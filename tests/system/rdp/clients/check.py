@@ -1,0 +1,396 @@
+#!/usr/bin/env python3
+"""check.py: serve a remote desktop from the installed system in QEMU and judge it.
+
+Usage: python3 -I tests/system/rdp/clients/check.py [--patient] DIR [CASE ...]
+
+`memory` and `xfce` boot an overlay of the disk DIR/CASE.disk, which has the
+listener with the desktop of memory.nix or of xfce.nix, and connect DIR/rdp-probe
+to it through a private SSH forward. `sessions` boots xfce.disk too and serves
+two users at once. `graphics` boots nothing: it runs DIR/damage-case and
+DIR/encoder-case, the cases of ../graphics, on this host. All four run by
+default. Each prints `rdp-installed: CASE: pass` or
+`rdp-installed: CASE: fail: WHY`, and the status is 0 when all passed; a
+failure's journal, or the machine's log, goes to standard error. `--patient`,
+which the suite's runner gives every such script, changes nothing here.
+
+`make ARCH=x86_64 nix-rdp-check` has Nix make DIR and runs the cases. Needs
+what ../../installed-desktop/run.sh needs.
+"""
+
+import json
+import math
+import os
+from pathlib import Path
+import shlex
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import wave
+
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[3]
+DRIVER = ROOT / "tests/system/installed-desktop/run.sh"
+USER = "rdptest"
+COPY = "chord 0x1d 0x2e"
+
+
+def spare_port():
+    """Return a free loopback port for the SSH forward."""
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        return listener.getsockname()[1]
+
+
+class Guest:
+    """The guest, its SSH connection and the RDP test credentials."""
+
+    def __init__(self, probe, state, disk=None):
+        self.probe = probe
+        self.state = state
+        self.env = dict(os.environ, RACH2_DESKTOP=str(state), RACH2_DESKTOP_MEMORY="4G")
+        if disk is not None:
+            self.env["RACH2_DESKTOP_DISK"] = str(disk)
+        self.master = None
+        self.ssh = []
+        self.port = spare_port()
+        self.password = None
+
+    def driver(self, *args):
+        """Run a command of the installed desktop's driver."""
+        subprocess.run(["sh", DRIVER, *args], env=self.env, stdin=subprocess.DEVNULL, check=True)
+
+    def command(self, command):
+        """Run a command in the guest over the retained SSH connection."""
+        return subprocess.check_output([*self.ssh, command], cwd=self.state,
+                                       stdin=subprocess.DEVNULL, text=True).strip()
+
+    def start(self):
+        """Boot to the local greeter and forward the guest's loopback RDP."""
+        self.driver("start")
+        ssh = ["ssh", "-F", "/dev/null", "-i", str(self.state / "key"), "-o", "BatchMode=yes",
+               "-o", "StrictHostKeyChecking=no", "-o",
+               f"UserKnownHostsFile={self.state / 'known_hosts'}", "-p",
+               (self.state / "port").read_text().strip()]
+        route = ["-S", "./ssh", "root@127.0.0.1"]
+        self.ssh = [*ssh, *route]
+        self.master = subprocess.Popen(
+            [*ssh, "-MN", "-o", "ExitOnForwardFailure=yes", "-o",
+             "PermitLocalCommand=yes", "-o", "LocalCommand=echo ready",
+             "-L", f"127.0.0.1:{self.port}:127.0.0.1:3389", *route],
+            cwd=self.state, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+        if self.master.stdout.readline().strip() != "ready":
+            raise RuntimeError("the SSH port forward did not start")
+        self.command("systemctl is-active rdpd desktop-greeter")
+        if self.password is None:
+            self.password = self.command("cat /run/rdp-fixture/password")
+        self.fingerprint = self.command("cat /run/rdp-fixture/fingerprint").split("=", 1)[1]
+        self.install_as()
+        print("rdp-installed: listener ready before a local login")
+
+    def stop(self):
+        """Close the forward and power off the guest even after a failure."""
+        try:
+            self.shutdown()
+        finally:
+            if self.master is not None:
+                self.master.terminate()
+                self.master.wait()
+                self.master = None
+
+    def shutdown(self):
+        """Wait for QEMU's monitor to close even if a subreaper owns its PID."""
+        with socket.socket(socket.AF_UNIX) as monitor:
+            # The socket is named from a descriptor of its directory, since its
+            # whole path may be too long for one.
+            here = os.open(self.state, os.O_RDONLY)
+            try:
+                monitor.connect(f"/proc/self/fd/{here}/qmp")
+            except (FileNotFoundError, ConnectionRefusedError):
+                return
+            finally:
+                os.close(here)
+            with monitor.makefile("rwb") as qmp:
+                if not qmp.readline():
+                    return
+                qmp.write(b'{"execute":"qmp_capabilities"}\n')
+                qmp.flush()
+                for line in qmp:
+                    if "return" in json.loads(line):
+                        break
+                if self.master is not None and self.master.poll() is None:
+                    result = subprocess.run([*self.ssh, "systemctl poweroff"], cwd=self.state,
+                                            stdin=subprocess.DEVNULL, check=False)
+                else:
+                    result = None
+                if result is None or result.returncode not in (0, 255):
+                    qmp.write(b'{"execute":"quit"}\n')
+                    qmp.flush()
+                for _ in qmp:
+                    pass
+        (self.state / "pid").write_text("")
+
+    def start_client(self, *commands, user=USER, password=None, options=()):
+        """Start the probe with the requested actions."""
+        args = [self.probe, "-p"]
+        for command in commands:
+            args += ["-e", command]
+        args += ["--", f"/v:127.0.0.1:{self.port}", f"/u:{user}", "/sec:nla",
+                 f"/cert:fingerprint:sha256:{self.fingerprint}", *options,
+                 "/from-stdin:force"]
+        client = subprocess.Popen(args, cwd=self.state, stdin=subprocess.PIPE, text=True,
+                                  env=dict(os.environ, HOME=str(self.state)))
+        client.stdin.write((password or self.password) + "\n")
+        client.stdin.close()
+        return client
+
+    def client(self, *commands, status=0, **how):
+        """Run the probe, checking its exit status after the requested actions."""
+        result = self.start_client(*commands, **how).wait()
+        if result != status:
+            raise RuntimeError(f"rdp-probe exited {result}, expected {status}")
+
+    def install_as(self):
+        """Give the guest /run/as USER COMMAND..., which runs a command in the
+        user's remote desktop, with the environment and the group of its
+        panel, so that it belongs to that login session."""
+        script = """#!/bin/sh
+            uid=$(id -u "$1") gid=$(id -g "$1") && shift || exit 1
+            until p=$(pgrep -o -u "$uid" xfce4-panel); do
+                pgrep -u "$uid" -x rdp-session > /dev/null || exit 1
+                sleep 1
+            done
+            while IFS= read -r v; do
+                case $v in
+                XDG_RUNTIME_DIR=* | WAYLAND_DISPLAY=* | DBUS_SESSION_BUS_ADDRESS=* | \\
+                    PULSE_SERVER=* | XDG_CONFIG_HOME=* | HOME=* | PATH=*) export "$v" ;;
+                esac
+            done <<E
+            $(tr '\\000' '\\n' < "/proc/$p/environ")
+            E
+            echo $$ > "/sys/fs/cgroup$(sed -n 's/^0:://p' "/proc/$p/cgroup")/cgroup.procs"
+            exec setpriv --reuid "$uid" --regid "$gid" --init-groups "$@"
+        """.replace("\n            ", "\n")
+        subprocess.run([*self.ssh, "cat > /run/as; chmod 755 /run/as"], cwd=self.state,
+                       input=script, text=True, check=True)
+
+    def log(self, line):
+        """Require a line in the listener's journal and return the journal."""
+        journal = self.command("journalctl --sync; journalctl -b -u rdpd --no-pager -o cat")
+        if line not in journal:
+            print(journal, file=sys.stderr)
+            raise RuntimeError(f"the journal did not say {line}")
+        return journal
+
+
+def refused(guest, reason, password=None):
+    """Check that authentication fails before any desktop starts."""
+    guest.client(password=password, status=2)
+    if f"started for {USER}" in guest.log(reason):
+        raise RuntimeError("a refused connection started a desktop")
+    print(f"rdp-installed: refused: {reason}")
+
+
+def accounts(guest):
+    """Require a bad password and each disabled form of account to be refused."""
+    refused(guest, "a wrong password", "wrong-" + guest.password)
+    for disable, enable, reason in (
+        (f"usermod -L {USER}", f"usermod -U {USER}", "the account is locked"),
+        (f"chage -E 0 {USER}", f"chage -E -1 {USER}", "the account has expired"),
+        (f"usermod -s /run/current-system/sw/bin/nologin {USER}",
+         f"usermod -s /run/current-system/sw/bin/bash {USER}", "the account's shell refuses logins"),
+    ):
+        guest.command(disable)
+        try:
+            refused(guest, reason)
+        finally:
+            guest.command(enable)
+
+
+def desktop(guest):
+    """Check input, clipboard, sound and recovery after the connection dies."""
+    text = "\u0420\u0443\u0441\u0441\u043a\u0438\u0439 \u04e9\u04a3\u04af"
+    kill = ("pid=$(journalctl -b -u rdpd --no-pager -o cat | "
+            "sed -n 's/^rdpd: connection \\([0-9]*\\): from.*/\\1/p' | tail -1); "
+            "test \"$(cat /proc/$pid/comm)\" = rdp-connection && kill -9 \"$pid\"")
+    guest.client("frame", f"unicode {text}", COPY, f"expect-clip {text}",
+                 "key 0x3f", "sound", "run " + shlex.join([*guest.ssh, kill]), "end",
+                 options=("/sound:sys:probe", "/kbd:unicode"))
+    guest.command("systemctl is-active rdpd desktop-greeter")
+    guest.driver("ssh", "true")
+    guest.client("frame", COPY, f"expect-clip {text}")
+    if guest.log("frames coded by software").count(f"started for {USER}") != 1:
+        raise RuntimeError("the client reconnected to a different session")
+    print("rdp-installed: text, clipboard, sound, SSH and reconnection passed")
+
+
+def editor(guest, user=USER):
+    """Start Mousepad on the user's private desktop."""
+    guest.command(f"GTK_THEME=Adwaita setsid -f /run/as {user} mousepad > /dev/null 2>&1 < /dev/null")
+
+
+def dark(guest, user=USER):
+    """Require the portals of the user's private desktop to give programs the
+    dark colour scheme of its dark theme, as at the machine."""
+    answer = guest.command(f"/run/as {user} dbus-send --session --print-reply=literal "
+                           "--dest=org.freedesktop.portal.Desktop "
+                           "/org/freedesktop/portal/desktop "
+                           "org.freedesktop.portal.Settings.ReadOne "
+                           "string:org.freedesktop.appearance string:color-scheme")
+    if answer.split()[-2:] != ["uint32", "1"]:
+        raise RuntimeError(f"the private desktop's colour scheme is {answer!r}, not dark")
+
+
+def tone(guest):
+    """Place a one-second test tone in the guest for its own audio sink."""
+    path = guest.state / "tone.wav"
+    with wave.open(str(path), "wb") as out:
+        out.setparams((2, 2, 48000, 0, "NONE", "not compressed"))
+        for i in range(48000):
+            sample = int(8000 * math.sin(2 * math.pi * 440 * i / 48000))
+            out.writeframesraw(struct.pack("<hh", sample, sample))
+    with path.open("rb") as data:
+        subprocess.run([*guest.ssh, "cat > /run/rdp-tone.wav"], cwd=guest.state, stdin=data,
+                       check=True)
+
+
+def xfce(guest):
+    """Check the headless desktop, its input, sound and reconnectable windows."""
+    text = "\u0420\u0443\u0441\u0441\u043a\u0438\u0439 \u04e9\u04a3\u04af"
+    select = "chord 0x1d 0x1e"
+    paste = "chord 0x1d 0x2f"
+    options = ("/size:1366x768", "/kbd:unicode", "/sound:sys:probe")
+    guest.client("frame", options=options)
+    print("rdp-installed: a private desktop reached the client")
+    dark(guest)
+    editor(guest)
+    tone(guest)
+    play = f"/run/as {USER} paplay /run/rdp-tone.wav"
+    kill = ('p=$(journalctl -b -u rdpd --no-pager -o cat | '
+            "sed -n 's/^rdpd: connection \\([0-9]*\\): from.*/\\1/p' | tail -1); "
+            'test "$(cat /proc/$p/comm)" = rdp-connection && kill -9 "$p"')
+    guest.client("frame", "pixel 550 375 ffffff", "click 550 375", "key 0x23 0x17",
+                 select, COPY, "expect-clip hi",
+                 select, f"unicode {text}", select, COPY, f"expect-clip {text}",
+                 "run " + shlex.join([*guest.ssh, play]), "sound",
+                 "run " + shlex.join([*guest.ssh, kill]), "end", options=options)
+    guest.command("systemctl is-active rdpd desktop-greeter")
+    guest.driver("ssh", "true")
+    guest.client("frame", select, COPY, f"expect-clip {text}",
+                 "clip copied from the client", "clip-read", select, paste, "frame", select, COPY,
+                 "expect-clip copied from the client", options=options)
+    if guest.log("frames coded by software").count(f"started for {USER}") != 1:
+        raise RuntimeError("the client reconnected to a different session")
+    guest.client("frame", options=("/gfx:progressive",))
+    guest.log(", progressive")
+    guest.client("frame", options=("/bpp:32",))
+    guest.log("the client has no graphics pipeline; bitmaps")
+    guest.client("frame", "resize 1280 720", "size 1280 720", options=options)
+    print("rdp-installed: private desktop input, clipboard, sound, resize and reconnection passed")
+
+
+def fallback(guest):
+    """Require pixels from both a non-AVC graphics client and a bitmap client."""
+    guest.client("frame", "click 300 300", "pixel 300 300 e03030",
+                 options=("/gfx:progressive",))
+    guest.log(", progressive")
+    guest.client("frame", "pixel 300 300 e03030", options=("/bpp:32",))
+    guest.log("the client has no graphics pipeline; bitmaps")
+    print("rdp-installed: progressive and bitmap fallbacks passed")
+
+
+def reboot(guest):
+    """Use the same password and certificate after a new memory root boots."""
+    fingerprint = guest.fingerprint
+    guest.stop()
+    guest.start()
+    guest.command('test "$(findmnt -no FSTYPE /)" = tmpfs && test ! -e /run/rdp-fixture/password')
+    if guest.fingerprint != fingerprint:
+        raise RuntimeError("the server certificate changed across the reboot")
+    guest.client("frame")
+    print("rdp-installed: certificate and enrolment survived a memory-root reboot")
+
+
+def stop_on_signal(signum, _frame):
+    """Unwind the case so its guest and forwarding process are stopped."""
+    sys.exit(128 + signum)
+
+
+def graphics(top):
+    """Check the capture's damage and the encoders on this host."""
+    for name in ("damage-case", "encoder-case"):
+        subprocess.run([top / name], stdin=subprocess.DEVNULL, check=True)
+
+
+def sessions(guest):
+    """Serve two users at once, as sessions.py beside this file does."""
+    sys.path.insert(0, str(HERE))
+    from sessions import both  # pylint: disable=import-outside-toplevel
+    both(guest)
+
+
+# The disk of each case that boots a machine, and its parts in order.
+CASES = {
+    "memory": ("memory.disk", (accounts, desktop, fallback, reboot)),
+    "xfce": ("xfce.disk", (accounts, xfce)),
+    "sessions": ("xfce.disk", (sessions,)),
+}
+
+
+def machine(top, name):
+    """Run the parts of the case `name` on a machine of its own, and shut it
+    down on every exit."""
+    scratch = Path(os.environ.get("TMPDIR") or ROOT / "build/tmp")
+    scratch.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="rdp-installed.", dir=scratch) as directory:
+        disk, parts = CASES[name]
+        guest = Guest(top / "rdp-probe", Path(directory), top / disk)
+        try:
+            guest.start()
+            for part in parts:
+                part(guest)
+        except (OSError, RuntimeError, subprocess.CalledProcessError) as why:
+            print(getattr(why, "output", None) or "", file=sys.stderr)
+            if guest.master is not None and guest.ssh:
+                print(guest.command("journalctl -b -u rdpd --no-pager -o cat; "
+                                    "journalctl -b --no-pager -o short-monotonic | tail -n 150"),
+                      file=sys.stderr)
+            else:
+                for log in (guest.state / "qemu.log", guest.state / "serial.log"):
+                    if log.is_file():
+                        print(log.read_text(errors="replace"), file=sys.stderr)
+            raise
+        finally:
+            guest.stop()
+
+
+def main(args):
+    """Run the cases `args` names; returns the exit status."""
+    args = [a for a in args if a != "--patient"]
+    names = (*CASES, "graphics")
+    if not args or [a for a in args[1:] if a not in names]:
+        print("usage: check.py [--patient] DIR [memory | xfce | sessions | graphics ...]", file=sys.stderr)
+        return 2
+    top = Path(args[0]).resolve()
+    signal.signal(signal.SIGHUP, stop_on_signal)
+    signal.signal(signal.SIGTERM, stop_on_signal)
+    status = 0
+    for name in args[1:] or names:
+        try:
+            if name == "graphics":
+                graphics(top)
+            else:
+                machine(top, name)
+        except (OSError, RuntimeError, subprocess.CalledProcessError) as why:
+            print(f"rdp-installed: {name}: fail: {why}", flush=True)
+            status = 1
+        else:
+            print(f"rdp-installed: {name}: pass", flush=True)
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

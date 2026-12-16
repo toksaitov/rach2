@@ -24,6 +24,7 @@ case musl/cowfork -- musl/cowfork
 case musl/cputimemusl -- musl/cputimemusl
 case musl/ctrlcmusl pty:ctrlcmusl.in end:signal:2 -- musl/ctrlcmusl
 case musl/devtest pty -- musl/devtest
+case musl/devwatchmusl -- musl/devwatchmusl
 case musl/direntmusl.ext2 mountns ids:1000 -- musl/direntmusl .
 case musl/direntmusl.krffs root:krffs ids:1000 -- musl/direntmusl
 case musl/epollmusl ports:7470 -- musl/epollmusl
@@ -41,6 +42,7 @@ case musl/inotifymusl tmpfs:1M -- musl/inotifymusl dir=tmpfs/inotifymusl
 # Left out: the kernel's heap after a thousand refused segments.
 case musl/ipcmusl ipcns mountns -- musl/ipcmusl machine=native
 case musl/ishmusl root:ext2-dir env:HOME -- musl/ishmusl
+case musl/kmsgmusl ids:1000 -- musl/kmsgmusl
 case musl/kvmmusl -- musl/kvmmusl
 case musl/kvmslotmusl -- musl/kvmslotmusl
 case musl/lchownmusl.ext2 -- musl/lchownmusl .
@@ -54,6 +56,9 @@ case musl/mapmusl.krffs root:krffs -- musl/mapmusl
 case musl/memcallmusl ids:65534 -- musl/memcallmusl
 case musl/memfdmusl root:krffs -- musl/memfdmusl
 case musl/mknodmusl root:krffs ids:1000 -- musl/mknodmusl
+case musl/mountapimusl -- musl/mountapimusl
+case musl/mountinfomusl -- musl/mountinfomusl
+case musl/mountpropmusl -- musl/mountpropmusl
 # Left out: the address, route, link and neighbour changes.
 case musl/netlinkmusl -- musl/netlinkmusl machine=native
 case musl/nsmusl root:ext2-dir ids:1000 ipcns -- musl/nsmusl
@@ -107,6 +112,9 @@ case musl/tmpfilemusl root:ext2 -- musl/tmpfilemusl
 case musl/tmpfsmusl root:krffs -- musl/tmpfsmusl
 case musl/truncmusl root:krffs ids:1000 -- musl/truncmusl
 case musl/ttymusl pty:ttymusl.in -- musl/ttymusl
+# Left out: the TUN, the writes of every uevent file, which reach udev, and
+# the loop device's group and mode, which udev sets.
+case musl/uevdevmusl alone -- musl/uevdevmusl machine=native
 case musl/unixmusl root:krffs ids:1000,65534 -- musl/unixmusl
 # The machine's TSC runs at one rate, so its kernel keeps the clock from it.
 case musl/vdsomusl -- musl/vdsomusl clock=tsc
@@ -118,4 +126,6 @@ case musl/waitidmusl -- musl/waitidmusl
 case musl/wchanmusl ids:1000 -- musl/wchanmusl
 case musl/pidfdmusl -- musl/pidfdmusl
 case musl/privatefilemusl -- musl/privatefilemusl
+case musl/splicesockmusl -- musl/splicesockmusl
+case musl/synthmntmusl -- musl/synthmntmusl
 case musl/wakelatmusl alone -- musl/wakelatmusl 64 3

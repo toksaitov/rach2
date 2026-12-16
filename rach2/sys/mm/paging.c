@@ -40,6 +40,10 @@ size_t _frames_number;
 /* One bit per frame: a private anonymous page, kept across fork and COW.
  * Reserved beside the reference table and changed under frame_lock. */
 static uint8_t *_frame_anon;
+/* The id of the memory cgroup each user frame is charged to, 0 for none
+ * (mm/pressure.h, `mem_charge_ops`); NULL until a controller registers.
+ * Written under `frame_lock` or before the frame is published. */
+static uint16_t *_frame_charge;
 /* The frames of the window, below HARD_MEMORY_LIMIT, which
  * `alloc_kernel_frame` gives out: frames whose physical address a device can
  * be given. */
@@ -539,8 +543,8 @@ static void fault_count(int major)
 /**
  * Mark the current process's fault as out of memory when no page table
  * could be had for it, as a refused frame marks it (`alloc_user_frame`), so
- * that the fault handler ends the process (`fault_oom`) instead of raising
- * SIGSEGV for a legal access, as Linux answers a failed table allocation
+ * that the fault handler tries to make room (`mem_oom_fault`) instead of
+ * raising SIGSEGV for a legal access, as Linux answers a failed allocation
  * with VM_FAULT_OOM (mm/memory.c:5274) and the out-of-memory path
  * (arch/x86/mm/fault.c:1440). A pin reads the failure as -ENOMEM
  * (`pin_resolve`).
@@ -1426,6 +1430,41 @@ void paging_huge_mapped(pte_t leaf, int delta)
 }
 
 /** Drop one reference of each of the HUGE_PAGES frames from `base`. */
+static struct spinlock frame_lock;
+
+/** Mark the frames of the huge page at `base`, whose references are the
+ * caller's alone, as charged to `id`. */
+static void huge_charged(uintptr_t base, int id)
+{
+    uintptr_t frame = base / PAGE_SIZE;
+    uint32_t i, flags;
+
+    if (!_frame_charge || id <= 0) {
+        return;
+    }
+    flags = spin_lock_irqsave(&frame_lock);
+    for (i = 0; i < HUGE_PAGES; i++) {
+        _frame_charge[frame + i] = (uint16_t)id;
+    }
+    spin_unlock_irqrestore(&frame_lock, flags);
+}
+
+/** The charge of the first present page of `table`'s span, 0 for none: the
+ * group a huge page that collapses the span takes its charge from. */
+static int table_charge(const pte_t *table)
+{
+    uint32_t i;
+
+    for (i = 0; _frame_charge && i < HUGE_PAGES; i++) {
+        uintptr_t frame = PTE_ADDR(table[i]) / PAGE_SIZE;
+
+        if ((table[i] & PTE_P) && frame < _frames_number && _frame_charge[frame]) {
+            return _frame_charge[frame];
+        }
+    }
+    return 0;
+}
+
 static void huge_unref(uintptr_t base)
 {
     uint32_t i;
@@ -1701,6 +1740,15 @@ static int huge_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int write
         flags |= PTE_ZEROFILL | ((vma->prot & VM_PROT_WRITE) ? PTE_COW : 0);
     } else {
         base = alloc_huge_frames();
+        if (base) {
+            int charge = mem_charge(HUGE_PAGES);
+
+            if (charge < 0) {
+                huge_unref(base);
+                base = 0;
+            }
+            huge_charged(base, charge);
+        }
         for (i = 0; base && i < HUGE_PAGES; i++) {
             frame_make_anon(base + (uintptr_t)i * PAGE_SIZE);
             if (paging_zero_frame(base + (uintptr_t)i * PAGE_SIZE) != 0) {
@@ -2002,12 +2050,12 @@ static int vm_resolve_forced(struct mm *mm, uintptr_t addr)
 }
 
 /** RLIMIT_MEMLOCK is the caller's, as Linux reads the current task's; a
- * privileged caller has CAP_IPC_LOCK and no bound. */
+ * caller holding CAP_IPC_LOCK has no bound. */
 int mem_lock_room(unsigned long have, unsigned long pages)
 {
     unsigned long limit;
 
-    if (!current_proc || proc_privileged(current_proc)) {
+    if (!current_proc || proc_capable(current_proc, CAP_IPC_LOCK)) {
         return 1;
     }
     limit = current_proc->rlim[RLIM_MEMLOCK].cur;
@@ -3038,25 +3086,6 @@ static void note_fault(const isr_params_t *params, uintptr_t fault_address)
     k_panic_note_address(fault_address);
 }
 
-/** End a user process whose fault at `address` found no frame, on a write
- * when `write` is nonzero, through SIGKILL or directly for the system's
- * init, which drops SIGKILL. Called on the faulting thread's stack with the
- * big lock held; only the signal-posting path returns. */
-static void fault_oom(uintptr_t address, int write)
-{
-    struct k_siginfo info;
-
-    k_memset(&info, 0, sizeof(info));
-    info.code = SI_KERNEL;
-    klog(KLOG_WARN, "vm", "fault: out of memory: killing pid %d: no frame for a %s at 0x%lx",
-         current_proc->pid, write ? "write" : "read", (unsigned long)address);
-    if (current_proc->tgid == init_pid && !debug_shell_is_home) {
-        terminate_current_process(SIGKILL);
-    } else {
-        signal_force(current_proc, SIGKILL, &info);
-    }
-}
-
 /**
  * Resolve the fault at the user address `addr` of the current process under
  * its regions' lock, held to read, with interrupts on when the faulting code
@@ -3144,11 +3173,9 @@ static int user_fault_done(isr_params_t *params, uintptr_t addr, int write, int 
  * (`device_fault`) is SIGBUS with BUS_ADRERR and the address, forced as
  * the SIGSEGV below is, as Linux answers a driver's VM_FAULT_SIGBUS; so is
  * one of a private file mapping whose page could not be read (`file_fault`).
- * A user fault of a legal access that no frame could be had for ends the
- * process with SIGKILL, which no handler sees. The system's init is ended
- * directly, since Linux 6.12.115's sig_task_ignored drops its SIGKILL
- * (kernel/signal.c:88-90). Linux's OOM killer excludes init instead
- * (mm/oom_kill.c:164-171); this kernel has no other-victim selection.
+ * A legal user access that needs a frame goes to `mem_oom_fault`. The
+ * faulting instruction retries after reclaim or while another process
+ * releases its space. A faulting victim takes SIGKILL on the way out.
  * A SIGSEGV handler that returned would fault again. Any other user fault
  * is SIGSEGV with the address, SEGV_ACCERR when a region holds it and
  * SEGV_MAPERR when none does, forced as Linux forces it: a handler runs and
@@ -3213,7 +3240,7 @@ static void page_fault(isr_params_t *params, uintptr_t fault_address)
             bkl_enter();
         }
         if (in_user_range && current_proc->frame_refused) {
-            fault_oom(fault_address, write);
+            mem_oom_fault();
         } else {
             fault_signal(params, fault_address, write, in_user_range && current_proc->bus_fault,
                          in_user_range ? key : -1, mapped);
@@ -3755,6 +3782,29 @@ int paging_copy_frame(uintptr_t dst, uintptr_t src)
  * the big lock and the heap's lock, and nothing under it takes another.
  */
 static struct spinlock frame_lock = SPINLOCK_INIT_NAMED("frame_lock");
+
+int paging_charge_start(void)
+{
+    uint32_t pages = (uint32_t)((_frames_number * sizeof(uint16_t) + PAGE_SIZE - 1) / PAGE_SIZE);
+    uint16_t *table = kalloc_pages(pages, NULL);
+
+    if (!table) {
+        return -ENOMEM;
+    }
+    k_memset(table, 0, (size_t)pages * PAGE_SIZE);
+    _frame_charge = table;
+    return 0;
+}
+
+int paging_frames_exhausted(void)
+{
+    uint32_t flags = spin_lock_irqsave(&frame_lock);
+    int exhausted = !mem_may_take(1) ||
+                    (_free_frames == _free_window_frames && _free_window_frames <= WINDOW_KEEP);
+
+    spin_unlock_irqrestore(&frame_lock, flags);
+    return exhausted;
+}
 
 /** Mark `frame` used with one reference, whatever it held, and keep the
  * free counts. `frame_lock` is held, or the boot runs alone. */
@@ -4618,6 +4668,10 @@ static int frame_get(uintptr_t phys)
  * `frame_lock` held. A frame freed below a hint moves the hint down to it. */
 static void frame_freed(uintptr_t frame)
 {
+    if (_frame_charge && _frame_charge[frame]) {
+        mem_uncharge(_frame_charge[frame], 1);
+        _frame_charge[frame] = 0;
+    }
 #if MMU_HUGE
     _frees++;
 #endif
@@ -4749,6 +4803,7 @@ uintptr_t alloc_user_frame(void)
 {
     uintptr_t frame;
     uint32_t flags;
+    int charge;
 
     if (!mem_may_take(1)) {
         klog(KLOG_WARN, "vm", "user page: refused: the free frames are the reserve's, pid %d",
@@ -4758,10 +4813,20 @@ uintptr_t alloc_user_frame(void)
         }
         return 0;
     }
+    charge = mem_charge(1);
+    if (charge < 0) {
+        current_proc->frame_refused = 1;
+        return 0;
+    }
     flags = spin_lock_irqsave(&frame_lock);
     frame = framefail_now() ? _frames_number : find_free_frame();
     if (frame < _frames_number) {
         frame_take(frame);
+        if (_frame_charge) {
+            _frame_charge[frame] = (uint16_t)charge;
+        }
+    } else {
+        mem_uncharge(charge, 1);
     }
     spin_unlock_irqrestore(&frame_lock, flags);
 
@@ -5613,7 +5678,7 @@ int paging_collapse(struct mm *mm, uintptr_t start, int how)
     struct flush_batch b;
     uintptr_t base, addr;
     uint32_t i, lock;
-    int rc;
+    int rc, charge;
 
     if (!vma || !thp_region_allows(mm, vma, start, how)) {
         return -EINVAL;
@@ -5634,6 +5699,9 @@ int paging_collapse(struct mm *mm, uintptr_t start, int how)
     if (!base) {
         return -ENOMEM;
     }
+    charge = table_charge(table);
+    mem_charge_to(charge, HUGE_PAGES);
+    huge_charged(base, charge);
     mmn_notify(mm, MMN_DROP, start, start + HUGE_SPAN);
     bkl_enter();
     batch_start(&b, dir);

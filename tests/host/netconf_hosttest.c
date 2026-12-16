@@ -4,6 +4,7 @@
  *
  * host-deps: rach2/sys/network/netconf.c rach2/sys/cmdline.c
  * host-deps: rach2/sys/network/route.c rach2/sys/network/driver/netdev_room.c
+ * host-deps: rach2/sys/network/rule.c
  * host-deps: tests/host/compat/kheap_host.c
  * host-deps: rach2/sys/tick.c rach2/sys/lib/kstd.c
  * host-deps: rach2/sys/network/ip6/addr6.c
@@ -33,6 +34,7 @@ extern void (*kheap_host_freeing)(void *p);
 #include "../../rach2/sys/network/driver/netdev.h"
 #include "../../rach2/sys/network/ip6/nd6.h"
 #include "../../rach2/sys/network/ip6/route6.h"
+#include "../../rach2/sys/network/ip/ip.h"
 #include "../../rach2/sys/cmdline.h"
 #include "../../rach2/sys/lib/kerrno.h"
 #include "../../rach2/sys/lib/kstring.h"
@@ -194,6 +196,39 @@ struct netdev *netdev_first(void)
     return &the_iface;
 }
 
+/** The model has no `lo`. */
+struct netdev *netdev_loopback(void)
+{
+    return 0;
+}
+
+/** The model has only the first network namespace, NULL. */
+const struct netns *net_ns_here(void)
+{
+    return 0;
+}
+
+/** The model's one processor's sending context, of the first namespace. */
+struct ip_tx_context *ip_tx_here(void)
+{
+    static struct ip_tx_context here;
+
+    return &here;
+}
+
+/** The model's first namespace's `lo`. */
+struct netdev *netif_lo_of(const struct netns *ns)
+{
+    (void)ns;
+    return netdev_loopback();
+}
+
+/** The model's namespaces do not end. */
+void route6_ns_gone(const struct netns *ns)
+{
+    (void)ns;
+}
+
 /** Report the model's two interfaces. */
 int netdev_count(void)
 {
@@ -213,6 +248,12 @@ struct netdev *netdev_at(int n)
         return &the_iface;
     }
     return n == 1 ? &other_iface : 0;
+}
+
+/** The model's interface of index `index`, of its only namespace. */
+struct netdev *netdev_seen_by_index(int index)
+{
+    return netdev_by_index(index);
 }
 
 /* The tick an IPv6 address's lifetimes count from. */

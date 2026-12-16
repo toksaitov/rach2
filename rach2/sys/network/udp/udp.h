@@ -21,12 +21,16 @@
 
 struct socket;
 struct net_txopt;
+struct net_rxerror;
 
 /**
- * Give the UDP datagram of `len` bytes at `data`, header included, sent from
- * `src_ip` to `dst_ip`, to a socket on its destination port: the one
- * connected to its sender, else the one bound to `dst_ip` most recently,
- * else the one bound to any address most recently.
+ * Give the UDP datagram of `len` bytes at `data`, header included, whose
+ * IPv4 header is at `iph`, to a socket on its destination port: the one
+ * connected to its sender, else the one bound to the destination most
+ * recently, else the one bound to any address most recently. The socket's
+ * filter (sockfilter.h) may drop or shorten it. A receive reports the
+ * header's TTL and type of service and the interface it came in on
+ * (`socket_rx_ifindex`) when the socket asks.
  *
  * Returns -1 when no socket has the address and port, which `ip_rx` answers
  * with a port unreachable, and 0 otherwise, a malformed datagram included:
@@ -34,14 +38,15 @@ struct net_txopt;
  * size or above `len`, which is dropped. Counts in `net_mib`. Called with
  * interrupts off, from `ip_rx`.
  */
-int udp_rx(uint32_t src_ip, uint32_t dst_ip, const uint8_t *data, uint16_t len);
+int udp_rx(const uint8_t *iph, const uint8_t *data, uint16_t len);
 
-/** Give ECONNREFUSED as the pending error to each socket of `ip_ns` on
- * `local_port` connected to `remote_ip`:`remote_port`, which answered with a
- * port unreachable, and wake its waiters. An unconnected socket is not
- * told, as Linux tells none without IP_RECVERR. Called with interrupts off,
- * from `icmp_rx`. */
-void udp_refused(uint16_t local_port, uint32_t remote_ip, uint16_t remote_port);
+/**
+ * Report an ICMP error quoting `len` bytes of a UDP datagram at `data`
+ * from `local` to `remote`. `offender` sent the error. Called with the
+ * network lock held in the datagram's namespace.
+ */
+void udp_error(net_addr_t local, net_addr_t remote, net_addr_t offender, const uint8_t *data,
+               uint16_t len, const struct net_rxerror *error);
 
 /**
  * Send the `plen` bytes at `payload` as a datagram from `sock` to
@@ -58,12 +63,18 @@ void udp_refused(uint16_t local_port, uint32_t remote_ip, uint16_t remote_port);
  * with the address's scope, a hop limit and a class.
  *
  * Over IPv4 the datagram leaves under the socket's IP_MTU_DISCOVER
- * (`pmtudisc`): in fragments past the route's MTU, or refused.
+ * (`pmtudisc`): in fragments past the route's MTU, or refused; with its
+ * IP_TTL and IP_TOS, or those `opt` gives in `hlim` and `tclass`; and from
+ * the source and by the interface of `opt`'s IP_PKTINFO when it names
+ * them, the source an address of this machine and the interface one that
+ * exists, which goes before SO_BINDTODEVICE, as Linux's ip_cmsg_send has
+ * them go.
  *
  * Returns what `ip_tx_opts` or `ip6_tx_opts` returned: 0 when the datagram
  * left, went onto the loopback backlog or waits for ARP, and a negative errno
  * for what the caller must hear about, -EINVAL among them for a source of
- * `opt` that is not this machine's or an interface that disagrees. A
+ * `opt` that is not this machine's or an interface that disagrees, and
+ * -ENODEV for an interface of `opt` that does not exist. A
  * payload past UDP_PAYLOAD_MAX, or UDP6_PAYLOAD_MAX over IPv6, is
  * -EMSGSIZE, and -ENOMEM is one past a frame that no block holds. Takes
  * `net_lock` itself.

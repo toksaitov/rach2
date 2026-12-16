@@ -1,0 +1,78 @@
+.Dd December 16, 2026
+.Dt IO_URING_REGISTER 2
+.Os
+.Sh NAME
+.Nm io_uring_register
+.Nd register resources or query supported ring operations
+.Sh SYNOPSIS
+.In linux/io_uring.h
+.Ft int
+.Fn io_uring_register "unsigned fd" "unsigned opcode" "const void *arg" "unsigned nr_args"
+.Sh DESCRIPTION
+.Nm
+is system call 427 on i386 and x86-64.
+.Pp
+.Dv IORING_REGISTER_FILES
+takes
+.Fa nr_args
+descriptors, at most 1024.
+Each must be a regular file, a FUSE device file, or -1 for an empty slot.
+A slot keeps its open file description after close.
+File operations submitted with
+.Dv IOSQE_FIXED_FILE
+take the slot number in place of a descriptor number.
+.Pp
+.Dv IORING_REGISTER_BUFFERS
+takes
+.Fa nr_args
+iovecs, at most 1024.
+Their pages must be writable and pinnable, and each buffer can be at most
+1 MiB.
+Fixed reads and writes take a buffer index and an address range within
+the registered buffer.
+Unmapping any part of a registered range or ending its address space
+revokes its pin.
+.Pp
+.Dv IORING_REGISTER_EVENTFD
+takes one descriptor number.
+The ring gives its eventfd one increment per completion while CQ
+notifications are enabled.
+.Pp
+.Dv IORING_UNREGISTER_FILES ,
+.Dv IORING_UNREGISTER_BUFFERS
+and
+.Dv IORING_UNREGISTER_EVENTFD
+take a NULL argument and a count of zero.
+The ring also releases registered resources at its last close.
+.Pp
+.Dv IORING_REGISTER_PROBE
+takes a pointer to a zeroed operation probe and the number of operation
+records its caller allocated.
+Each reported operation that the kernel serves has
+.Dv IO_URING_OP_SUPPORTED
+set.
+.Sh RETURN VALUES
+Zero, or -1 with
+.Va errno
+set.
+.Sh ERRORS
+.Bl -tag -width EOPNOTSUPP
+.It Er EBADF
+A file descriptor is invalid or an entry cannot be registered as a file.
+.It Er EBUSY
+The resource is already registered or another registration is in progress.
+.It Er EFAULT
+The argument cannot be accessed or a buffer cannot be pinned.
+.It Er EINVAL
+The command, count or other argument is invalid.
+.It Er ENOMEM
+The allocation or pin would exceed the applicable memory limit.
+.It Er ENXIO
+There is no registration of that kind to remove.
+.It Er EOPNOTSUPP
+The descriptor is open on another kind of object.
+.El
+.Sh SEE ALSO
+.Xr io_uring_enter 2 ,
+.Xr io_uring_setup 2 ,
+.Xr fuse 4

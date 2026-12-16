@@ -99,8 +99,9 @@ socket takes a 20-byte
 .Vt sockaddr_ll .
 Its interface index may be zero for all interfaces or the index of an
 existing interface.
-The protocol, in network byte order, may select IPv4, ARP, IPv6 or EAPOL; zero keeps
-the socket's existing protocol.
+The protocol is an Ethernet protocol in network byte order, or
+.Dv ETH_P_ALL
+for all; zero keeps the socket's existing protocol.
 Changing the interface or protocol discards queued packets.
 .Ss Netlink sockets
 An
@@ -160,8 +161,7 @@ is not an open descriptor.
 The socketcall argument array or the required address bytes cannot be read.
 .It Er EINVAL
 The address length is negative or less than eight bytes, a packet
-address is shorter than 20 bytes, or a packet protocol is neither zero,
-IPv4, ARP, IPv6 nor EAPOL; or the socket is an ICMP datagram socket
+address is shorter than 20 bytes; or the socket is an ICMP datagram socket
 whose echo identifier a bind, send or connect has already fixed; or the
 socket is a TCP socket that has a port already, from a bind, a listen or a
 connect, as on Linux.

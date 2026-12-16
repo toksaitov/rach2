@@ -39,6 +39,13 @@ struct devtree_attr {
     int64_t atime_ns, mtime_ns, ctime_ns;
 };
 
+/* The target of /dev/log, the one entry the kernel makes itself, before init
+ * starts: where a syslog daemon binds its socket, in a directory every system
+ * image has writable. BusyBox's syslogd follows the link before it binds, and
+ * a client's connect and send follow it to the socket. A system whose daemon
+ * listens elsewhere, as systemd's does, removes the link and makes its own. */
+#define DEVTREE_LOG_TARGET "/var/run/log"
+
 /** The id of the entry named by the `len` bytes at `name` in `parent`, or
  * 0 for none. */
 int devtree_child(int parent, const char *name, uint32_t len);

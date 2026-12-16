@@ -470,6 +470,10 @@ static const struct vfs_ops pstore_vops = {
     0,                       /* check_acl */
     0,                       /* walk_attrs */
     0,                       /* unlink_absent */
+    0,                       /* flush */
+    0,                       /* map */
+    0,                       /* umount_begin */
+    0,                       /* open_cut */
 };
 
 /**
@@ -511,7 +515,7 @@ static int pstore_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t fla
         base = pstore_base;
     }
     mnt->bind_of = base;
-    k_strncpy(mnt->bind_root, "/", sizeof(mnt->bind_root));
+    mnt->bind_root = vfs_text_root;
     if (root.ino == 0) {
         root.ino = 1;
         rtc_coarse_realtime(&root.time_s, &root.time_ns);
@@ -538,8 +542,8 @@ static int pstore_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t fla
     return 0;
 }
 
-const struct vfs_type vfs_pstore_type = {"pstore", pstore_mount,   &pstore_vops, 1, 1, 0, 0, 0, 0,
-                                         0,        VFS_DIRECT_NONE};
+const struct vfs_type vfs_pstore_type = {
+    "pstore", pstore_mount, &pstore_vops, 1, 1, 0, 0, 0, 0, 0, VFS_DIRECT_NONE, 0};
 
 void pstore_start(void)
 {

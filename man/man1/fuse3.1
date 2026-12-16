@@ -1,4 +1,4 @@
-.Dd December 8, 2026
+.Dd December 16, 2026
 .Dt FUSE3 1
 .Os
 .Sh NAME
@@ -6,16 +6,45 @@
 .Nd helpers for mounting and unmounting FUSE file systems
 .Sh DESCRIPTION
 .Nm fusermount3
-is the helper used by libfuse to mount a user-space file system.
+is the set-user-ID helper with which libfuse mounts a user-space file system
+for an ordinary user.
+It opens
+.Pa /dev/fuse
+and checks the mount point with the user's file-system IDs, mounts on it as
+root with
+.Dv MS_NOSUID
+and
+.Dv MS_NODEV ,
+and passes the device descriptor back over a Unix socket.
 Its
 .Fl u
-option unmounts a file system.
+option unmounts a file system the user mounted, with
+.Dv UMOUNT_NOFOLLOW ,
+and
+.Fl z
+detaches it lazily.
 .Nm mount.fuse3
 is the helper for a FUSE mount requested through
 .Xr mount 8 .
-The unsuffixed names also ship in Debian's package.
+Debian's package and the installed system also have
+.Nm fusermount ,
+the same program under the name that an AppImage runs.
+.Pp
+The mount tables name a mount by its subtype, as
+.Ql fuse.sshfs ,
+and list
+.Cm user_id= ,
+.Cm group_id= ,
+.Cm default_permissions
+and
+.Cm allow_other ,
+which
+.Fl u
+reads to find that the user owns the mount.
 .Sh LIMITS
 The helpers are installed with the GNU desktop packages.
-The kernel has no
-.Pa /dev/fuse
-device.
+The device and mount interfaces are described in
+.Xr fuse 4 .
+.Sh SEE ALSO
+.Xr fuse 4 ,
+.Xr fusectl 5

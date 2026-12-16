@@ -1,4 +1,4 @@
-.Dd November 14, 2026
+.Dd December 16, 2026
 .Dt PTRACE 2
 .Os
 .Sh NAME
@@ -179,17 +179,18 @@ cannot trace one that has them.
 A process traces as a whole, since each of its threads may make the
 tracer's requests, so it is as privileged as its least privileged live
 thread; Linux makes the attaching thread alone the tracer.
-For the same reason a privileged thread cannot make its tracer, with
+For the same reason a thread cannot make its tracer, with
 .Dv PTRACE_TRACEME ,
-a parent process with a live thread that is not privileged.
+a parent process with a live thread that is neither privileged nor
+permitted every capability the caller is.
 Such a caller cannot attach to a thread inside
 .Xr execve 2 ,
 which chooses the IDs of the new image by the tracer the thread has: for
 a caller of its own without effective user ID 0, it ignores set-ID bits
 under such a tracer.
 Linux makes the attach wait for the exec to end.
-A thread of the caller's own process, init, a kernel thread and a thread
-already traced cannot be attached.
+A thread of the caller's own process, a kernel thread and a thread already
+traced cannot be attached.
 .It Dv PTRACE_PEEKTEXT , PTRACE_PEEKDATA , PTRACE_POKETEXT , PTRACE_POKEDATA
 Read the word at
 .Fa addr

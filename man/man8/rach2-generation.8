@@ -1,0 +1,209 @@
+.Dd December 17, 2026
+.Dt RACH2-GENERATION 8
+.Os
+.Sh NAME
+.Nm rach2-generation
+.Nd choose which NixOS generation a root image starts
+.Sh SYNOPSIS
+.Nm
+.Cm publish Ar PATH
+.Nm
+.Cm healthy
+.Nm
+.Cm rollback
+.Nm
+.Cm cancel
+.Nm
+.Cm status
+.Sh DESCRIPTION
+.Nm
+keeps the records by which
+.Xr nix-init 8
+starts a NixOS generation from a root image, and arms one boot of a record
+in GRUB's environment block through
+.Xr bootctl 8 ,
+which a NixOS system has under the name
+.Nm rach2-bootctl ,
+since its
+.Nm bootctl
+is systemd's.
+It runs on the system that the image started; only root may change anything.
+.Pp
+Three generations are kept apart:
+.Bl -tag -width candidate
+.It Em running
+The one a boot starts unless it is told otherwise, the last that passed its
+checks.
+.It Em candidate
+The one a switch published, tried for one boot.
+.It Em fallback
+The one that ran before the running one.
+.El
+.Pp
+Each is a line of its own file and a root of Nix's garbage collector, so
+that all three stay bootable whatever becomes of the system profile's links.
+.Pp
+The commands are:
+.Bl -tag -width Ds
+.It Cm publish Ar PATH
+Record the generation
+.Ar PATH ,
+or the one that link leads to, as the candidate and make the next boot start
+it once.
+.Ql nixos-rebuild switch
+and
+.Ql nixos-rebuild boot
+run this command as the configuration's
+.Va system.build.installBootLoader .
+The store is written to the disk first, then the pin, then the record, and
+last the key that arms the boot, so that a power cut before the last step
+leaves the running generation to start.
+To publish the running generation drops the candidate.
+.It Cm healthy
+Record that this boot's generation works.
+The unit
+.Pa rach2-health.service
+runs this command when its checks have passed.
+A candidate becomes the running generation, and the one that ran before it
+the fallback; a fallback that was started by
+.Cm rollback
+changes places with the running one.
+A candidate whose boot did not come up, when the image's own record is what
+runs, is dropped and noted as failed.
+Then the mark that the boot entry set is cleared with
+.Ql bootctl booted ,
+last, so that a power cut before it starts a generation that has passed;
+the same command has the next restart mend what this boot's mounts kept for
+e2fsck
+.Pq Xr bootctl 8 .
+On a boot whose line lacks
+.Ql rach2.slot=candidate
+nothing is recorded.
+.It Cm rollback
+Make the next boot start the fallback once.
+It is kept when it passes the checks.
+.It Cm cancel
+Drop the candidate; the next boot starts the running generation.
+.It Cm status
+Print the three records, the record this boot took, the one the next boot
+takes, and how the last judged boots went.
+.El
+.Ss The checks of a boot
+The boot entry marks each boot as failed before it loads the kernel, and
+only
+.Cm healthy
+clears the mark.
+.Pa rach2-health.service
+runs once at each boot, after
+.Pa multi-user.target .
+It tries each check until it passes or 180 seconds are over:
+.Bl -tag -width over_ssh
+.It Li storage
+a write where the records, Nix's state and the homes are;
+.It Li store
+Nix's daemon answers, and its database has the running system;
+.It Li services
+the units
+.Va rach2.health.units
+names are active;
+.It Li login
+a login session of the account
+.Ql rach2-health ,
+through PAM;
+.It Li over_ssh
+the same account over SSH, with a key made for this boot, against the
+machine's host keys;
+.It Li extra_ Ns Ar NAME
+each check the configuration adds in
+.Va rach2.health.checks .
+.El
+.Pp
+A boot that fails one keeps its mark, and the machine restarts when nobody
+is signed in: after a candidate into the generation that ran before it, and
+after the image's own record into the fallback system of the disk
+.Pq Xr bootctl 8 , Sx Root image .
+Somebody is signed in when
+.Xr loginctl 1
+lists a session of class
+.Ql user ,
+.Ql user-early
+or another whose class begins with
+.Ql user ,
+of an account other than
+.Ql rach2-health ,
+as a login at the console, at the desktop or by
+.Xr ssh 1
+with a terminal makes.
+The login window's sessions are of other classes and do not count.
+While somebody is, the machine stays up, and the checks say who.
+.Sh ENVIRONMENT
+.Bl -tag -width RACH2_BOOTCTL
+.It Ev RACH2_BOOTCTL
+The
+.Xr bootctl 8
+to run,
+.Ql bootctl
+by default.
+.El
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /etc/nixos/configuration.nix
+The machine's configuration, with its installed modules in the
+.Va imports
+list.
+Add another module to that list and run
+.Ql nixos-rebuild build
+to build the configuration before switching.
+.It Pa /etc/nixos/system.nix
+The pinned system definition used by
+.Nm nixos-rebuild .
+Both files and the rest of
+.Pa /etc/nixos
+are kept with either kind of root.
+.It Pa /etc/rach2/generation
+The running generation's store path, on the root image.
+.It Pa /etc/rach2/generation.candidate , /etc/rach2/generation.fallback
+The other two.
+.It Pa /etc/rach2/health
+.Ql healthy PATH TIME
+for the last boot that passed, and
+.Ql failed PATH TIME
+for the last candidate that did not, while it is not the running one.
+.It Pa /nix/var/nix/gcroots/rach2
+The links
+.Pa running ,
+.Pa candidate
+and
+.Pa fallback .
+.El
+.Sh EXIT STATUS
+0 on success, 1 having said why not on standard error, and 2 for a wrong
+use.
+.Sh EXAMPLES
+Switch to a new configuration, and go back to the old one:
+.Dl nixos-rebuild boot && reboot
+.Dl rach2-generation status
+.Dl rach2-generation rollback && reboot
+.Sh DIAGNOSTICS
+.Bl -diag
+.It rach2-generation: the next boot tries PATH once, and PATH after it unless it passes its checks
+The outcome of
+.Cm publish
+and
+.Cm rollback .
+.It rach2-generation: healthy: PATH
+PATH is the running generation and its mark is cleared.
+.It rach2-generation: PATH did not come up; PATH runs
+The candidate was tried and the boot after it took the running record.
+.It rach2-generation: PATH was built for an initrd; its configuration needs boot.initrd.enable = false
+.It rach2-generation: this system was not started from a root image
+.It rach2-generation: PATH is recorded, but bootctl did not arm it; the next boot starts PATH
+.It rach2-generation: there is no fallback generation
+.It rach2-health: this boot stays marked as failed: CHECK ...
+A line for each check that failed, with its reason, is before it in the
+journal.
+.El
+.Sh SEE ALSO
+.Xr bootctl 8 ,
+.Xr init 8 ,
+.Xr nix-init 8

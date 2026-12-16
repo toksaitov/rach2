@@ -1,8 +1,10 @@
 /* Check the metric of the IPv6 default routes routers advertise, per card.
  * host-deps: rach2/sys/network/ip6/route6.c rach2/sys/network/ip6/addr6.c
+ * host-deps: rach2/sys/network/rule.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/lib/ksha256.c
  * host-deps: tests/host/compat/kheap_host.c
+ * host-deps: tests/host/compat/ip_tx_none.c
  */
 #include "../../rach2/sys/network/ip6/nd6.c"
 
@@ -52,6 +54,12 @@ struct netdev *netdev_at(int n)
     return n == 0 ? &eth0 : n == 1 ? &wlan0 : 0;
 }
 
+/** The model's interface of index `index`, of its only namespace. */
+struct netdev *netdev_seen_by_index(int index)
+{
+    return netdev_by_index(index);
+}
+
 /** The first card. */
 struct netdev *netdev_first(void)
 {
@@ -62,6 +70,19 @@ struct netdev *netdev_first(void)
 struct netdev *netdev_loopback(void)
 {
     return &lo;
+}
+
+/** The model has only the first network namespace, NULL. */
+const struct netns *net_ns_here(void)
+{
+    return 0;
+}
+
+/** The model's first namespace's `lo`. */
+struct netdev *netif_lo_of(const struct netns *ns)
+{
+    (void)ns;
+    return netdev_loopback();
 }
 
 /** Every card of the model has its link. */

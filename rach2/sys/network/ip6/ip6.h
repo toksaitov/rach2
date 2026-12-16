@@ -71,11 +71,14 @@ struct netdev;
  */
 struct net_mib6 {
     uint32_t ip6_in_receives;
-    uint32_t ip6_in_hdr_errors;  /* a bad version or length, or a hop limit of 0 */
-    uint32_t ip6_in_addr_errors; /* for another host, a group not joined, or a spoofed source */
+    uint32_t ip6_in_hdr_errors;     /* a bad version or length, or a hop limit run out */
+    uint32_t ip6_in_too_big_errors; /* to forward, past the outgoing link's MTU */
+    uint32_t ip6_in_no_routes;      /* to forward, with no route or a route that refuses it */
+    uint32_t ip6_in_addr_errors;    /* for another host, a group not joined, or a spoofed source */
     uint32_t ip6_in_unknown_protos;
     uint32_t ip6_in_discards; /* a fragment with no memory to hold it */
     uint32_t ip6_in_delivers;
+    uint32_t ip6_out_forw_datagrams; /* forwarded, once the FORWARD hook passed them */
     uint32_t ip6_in_mcast_pkts;
     uint32_t ip6_out_requests;
     uint32_t ip6_out_discards; /* refused by a full card, or no memory for the loopback backlog */
@@ -98,6 +101,7 @@ struct net_mib6 {
     uint32_t icmp6_in_echo_replies;
     uint32_t icmp6_out_msgs;
     uint32_t icmp6_out_dest_unreachs;
+    uint32_t icmp6_out_pkt_too_bigs;
     uint32_t icmp6_out_time_excds;
     uint32_t icmp6_out_parm_problems;
     uint32_t icmp6_out_echos;
@@ -259,10 +263,13 @@ void ip6_rx(struct netdev *nd, const uint8_t *data, uint16_t len);
  * (`nd6_output`), which holds it while it asks for the hop's station
  * address; a failure to learn it is answered later with an ICMPv6 address
  * unreachable. A datagram past the destination's path MTU
- * (`ip6_path_mtu`) leaves in fragments, as `frag6_output` says.
+ * (`ip6_path_mtu`) leaves in fragments, as `frag6_output` says; one that
+ * leaves whole, by a card or `lo`, meets the packet hooks of LOCAL_OUT and
+ * POST_ROUTING (net_hook.h) first.
  *
- * Returns 0 when the datagram left or went onto the loopback backlog, or a
- * negative errno: -EMSGSIZE when the driver refused the frame's length,
+ * Returns 0 when the datagram left, went onto the loopback backlog or a
+ * packet hook took it, or a negative errno: -EPERM when a packet hook
+ * dropped it, -EMSGSIZE when the driver refused the frame's length,
  * -EINVAL for a link-scoped destination with no interface to leave by
  * where there is more than one card, or for a source that is not this
  * machine's, -ENETUNREACH for a destination no route reaches,

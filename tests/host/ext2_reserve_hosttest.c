@@ -15,6 +15,7 @@
  * host-deps: tests/host/compat/atomic_host.c tests/host/compat/bkl_held.c
  * host-deps: tests/host/compat/fsize_none.c tests/host/compat/ids_root.c
  * host-deps: tests/host/compat/walkseq_host.c
+ * host-deps: tests/host/compat/dcache_none.c
  *
  * The test includes the driver's files whole. The mount, a group of 64 blocks
  * and an inode are built in memory, over a cache model with one buffer for each
@@ -37,6 +38,7 @@ static unsigned int row_xchg(volatile unsigned int *p, unsigned int value);
 #include "fs/ext2_dir.c"
 #include "fs/ext2_file.c"
 #include "fs/ext2_acl.c"
+#include "fs/posixacl.c"
 
 extern int memcmp(const void *a, const void *b, unsigned long size);
 extern int printf(const char *format, ...);
@@ -351,6 +353,25 @@ int bcache_order(block_device_t *dev, uint64_t block)
     (void)dev;
     (void)block;
     return -1;
+}
+
+/** Return 0, clean: the model writes every block at once, so the device
+ * has every change, and no free or name is kept back for a later call to
+ * take back unwritten. */
+uint64_t bcache_dirtied(block_device_t *dev, uint64_t block)
+{
+    (void)dev;
+    (void)block;
+    return 0;
+}
+
+/** Return 0: the device has every name, as `bcache_dirtied` says. */
+uint64_t bcache_entry_pending(block_device_t *dev, uint64_t upto, uint64_t *block)
+{
+    (void)dev;
+    (void)upto;
+    *block = ~(uint64_t)0;
+    return 0;
 }
 
 /** No row reads a file into page frames, which `read_frames` alone does. */
@@ -674,6 +695,14 @@ void bcache_sync_last(block_device_t *dev, int (*last)(void *arg, uint64_t blk),
     (void)last;
     (void)names;
     (void)arg;
+}
+
+/** Do nothing, as `bcache_sync_last`. */
+void bcache_sync_owners(block_device_t *dev,
+                        int (*owners)(void *arg, uint64_t blk, uint64_t *first, uint64_t *count))
+{
+    (void)dev;
+    (void)owners;
 }
 
 /** Return what balance_rows sets; the other rows leave the cache light. */

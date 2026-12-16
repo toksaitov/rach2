@@ -576,12 +576,16 @@ static int writeback_prepare_data(struct ext2_mount *em, uint32_t owner, uint32_
  * Commit a planned piece, with no I/O and nothing that can fail: the
  * reserved blocks taken in their bitmap and descriptor images and in the
  * free count, the pointer path and the inode's pointers and `i_blocks` set,
- * the superblock's `large_file` flag set, the inode held by the batch, the
- * bytes copied into the data image, and the size and times raised. Reads
+ * the superblock's `large_file` flag set in its image, and in memory by the
+ * drain alone, the inode held by the batch, the bytes copied into the data
+ * image, and the size and times raised. Reads
  * see the piece at once, since `ext2_read_bytes` looks in the images first. The
  * bitmaps, descriptors and superblock it changes are listed among `n`'s
- * shared blocks (`ext2_node_share`). The caller holds `em->batch` and the
- * locks of the reservations' groups.
+ * shared blocks (`ext2_node_share`), after the batch counts the inode, so
+ * that whoever finds the list under `em->share_lock` finds the batch pending
+ * too, and leaves the list until the drain has put what it stands for in the
+ * cache (`node_blocks_write`, `ext2_device_write_begin`). The caller holds
+ * `em->batch` and the locks of the reservations' groups.
  */
 static void writeback_commit(struct ext2_mount *em, struct ext2_node *n, uint64_t offset,
                              const uint8_t *src, uint32_t len, struct ext2_write_plan *plan)
@@ -589,6 +593,14 @@ static void writeback_commit(struct ext2_mount *em, struct ext2_node *n, uint64_
     struct ext2_writeback *wb = em->wb;
     int i;
 
+    if (plan->node_index == wb->count) {
+        uint32_t flags = spin_lock_irqsave(&wb->lock);
+
+        wb->nodes[plan->node_index] = n;
+        wb->count++;
+        spin_unlock_irqrestore(&wb->lock, flags);
+        ext2_node_ref(n, 1);
+    }
     for (i = 0; i < plan->allocs; i++) {
         struct ext2_reservation *r = &plan->reservations[i];
         uint8_t *gd = em->gd + r->group * 32;
@@ -609,17 +621,8 @@ static void writeback_commit(struct ext2_mount *em, struct ext2_node *n, uint64_
     }
     if (plan->feature) {
         ext2_node_share(em, n, 0);
-        LE32_PUT(plan->feature->data + 1024 + 100,
-                 ext2_feature_add(em, &em->ro_compat, EXT2_RO_LARGE_FILE));
+        LE32_PUT(plan->feature->data + 1024 + 100, em->ro_compat | EXT2_RO_LARGE_FILE);
         plan->feature->dirty = 1;
-    }
-    if (plan->node_index == wb->count) {
-        uint32_t flags = spin_lock_irqsave(&wb->lock);
-
-        wb->nodes[plan->node_index] = n;
-        wb->count++;
-        spin_unlock_irqrestore(&wb->lock, flags);
-        ext2_node_ref(n, 1);
     }
     n->block[plan->root_slot] = plan->root;
     n->blocks += (uint32_t)plan->allocs * 8;
@@ -930,7 +933,10 @@ static void drain_inode_marks(struct ext2_mount *em, const struct ext2_image *im
  * is copied under its group's lock, once a free's cleared bits in the
  * cache's block are on the device (`ext2_bitmap_turn`), so that the set bits
  * of the image are not marked `after`, behind the pointer and table blocks
- * that name their blocks. No buffer is held
+ * that name their blocks. The `large_file` flag is set in memory after its
+ * stage, once block 0 in the cache has it, as `large_file_flag` sets it: a
+ * file the batch does not hold is stored with no wait for a flag that only an
+ * image has. No buffer is held
  * across a sync, which may reach a backing file. Changed inode fields are
  * kept in `inode_dirty`, a bit per node, across a failed drain; each mark is
  * published under `em->share_lock` only after its table image is dirty in
@@ -1023,6 +1029,9 @@ static int drain_stages(struct ext2_mount *em, struct ext2_node **held, int *hel
             }
             if (rc != 0) {
                 goto fail;
+            }
+            if (wb->stage == WB_FEATURE) {
+                (void)ext2_feature_add(em, &em->ro_compat, EXT2_RO_LARGE_FILE);
             }
         }
     }
@@ -1237,15 +1246,15 @@ static int writeback_missing(struct ext2_mount *em, const struct ext2_node *n,
 
 /** Whether the blocks the write of `count` bytes at `offset` of `n` lacks,
  * data and pointer blocks, fit the free count, less the reserved blocks for
- * a caller that is not privileged: 0, -ENOSPC, or the errors of
- * `writeback_missing`. */
+ * a caller that is not privileged (`ext2_blocks_fit`): 0, -ENOSPC, or the
+ * errors of `writeback_missing`. */
 int ext2_writeback_space(struct ext2_mount *em, struct ext2_node *n, uint64_t offset,
                          uint32_t count)
 {
     uint32_t first = (uint32_t)(offset >> em->block_shift);
     uint32_t last = (uint32_t)((offset + count - 1) >> em->block_shift);
     uint32_t base = 0, span = 1, slot;
-    uint64_t need = 0, free;
+    uint64_t need = 0;
     int level = 0;
 
     for (slot = 0; slot < EXT2_NDIR + 3 && base <= last; slot++) {
@@ -1268,9 +1277,7 @@ int ext2_writeback_space(struct ext2_mount *em, struct ext2_node *n, uint64_t of
             if (rc != 0) {
                 return rc;
             }
-            free = ext2_free_blocks(em);
-            if (need > free ||
-                (!ext2_may_use_reserved() && need > 0 && free - need < em->r_blocks)) {
+            if (!ext2_blocks_fit(em, need)) {
                 return -ENOSPC;
             }
         }

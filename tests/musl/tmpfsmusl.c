@@ -12,9 +12,9 @@
  * lists as one, with tmpfs's magic and its line in /proc/mounts with nosuid
  * and nodev; a file is made, written, read and removed there as shm_open makes
  * one; a working directory there climbs to /dev by "..", /dev/pts/../shm is
- * the same directory, and umount2 of /dev/shm fails with EBUSY. A remount of
- * a tmpfs with a file of two pages takes a size= that they fit in, which
- * statfs gives, and fails with EINVAL for a smaller one.
+ * the same directory, and umount2 of /dev/shm fails with EBUSY while it is
+ * open. A remount of a tmpfs with a file of two pages takes a size= that
+ * they fit in, which statfs gives, and fails with EINVAL for a smaller one.
  *
  * A tmpfs mounted with nr_inodes=4 gives four inodes and three free, its
  * root's taken, in statfs, and a fourth file there fails with ENOSPC. A file
@@ -30,8 +30,8 @@
  * exclusive flock through one path blocks one through the other, ".." at the
  * bind's root climbs to the parent of the directory it covers, a write to a
  * bind remounted read-only fails while its source takes one, mountinfo gives
- * the bind its root within the file system, and the source's mount is busy
- * until the bind is unmounted. A bind of a directory of the KRFFS root shows a
+ * the bind its root within the file system, and the bind outlives the unmount
+ * of its source's mount. A bind of a directory of the KRFFS root shows a
  * file made through it as its source does after the file grows enough for
  * KRFFS to move it, and so does a descriptor opened before the growth, whose
  * fstat reaches the file where it is now; and the bind's root is busy to rmdir
@@ -91,22 +91,17 @@
 extern char **environ;
 
 /* The assertions, a check each, in the order the program makes them. */
-static const char *const assertion_id[] = {"mount",          "root-mode-magic", "file",
-                                           "dir-links",      "rename-linked",   "proc-files",
-                                           "umount-busy",    "umount",          "second-mount",
-                                           "remount-mount",  "two-pages",       "remount-size",
-                                           "remount-umount", "inodes-mount",    "inodes-limit",
-                                           "flags",          "xattrs",          "inodes-umount",
-                                           "deep-mount",     "deep-levels",     "deep-umount",
-                                           "shm-kind",       "shm-mounts",      "shm-create",
-                                           "shm-file",       "shm-cwd",         "shm-pts-dotdot",
-                                           "shm-busy",       "bind-source",     "bind",
-                                           "bind-same-file", "bind-flock",      "bind-dotdot",
-                                           "bind-readonly",  "bind-mountinfo",  "bind-source-busy",
-                                           "rbind-devices",  "rbind-dotdot",    "rbind-umount",
-                                           "kbind",          "kbind-grown",     "kbind-fstat",
-                                           "kbind-busy",     "kbind-umount",    "krbind",
-                                           "krbind-stat",    "krbind-umount"};
+static const char *const assertion_id[] = {
+    "mount",          "root-mode-magic", "file",           "dir-links",     "rename-linked",
+    "proc-files",     "umount-busy",     "umount",         "second-mount",  "remount-mount",
+    "two-pages",      "remount-size",    "remount-umount", "inodes-mount",  "inodes-limit",
+    "flags",          "xattrs",          "inodes-umount",  "deep-mount",    "deep-levels",
+    "deep-umount",    "shm-kind",        "shm-mounts",     "shm-create",    "shm-file",
+    "shm-cwd",        "shm-pts-dotdot",  "shm-busy",       "bind-source",   "bind",
+    "bind-same-file", "bind-flock",      "bind-dotdot",    "bind-readonly", "bind-mountinfo",
+    "bind-outlives",  "rbind-devices",   "rbind-dotdot",   "rbind-umount",  "kbind",
+    "kbind-grown",    "kbind-fstat",     "kbind-busy",     "kbind-umount",  "krbind",
+    "krbind-stat",    "krbind-umount"};
 
 #define ASSERTIONS (sizeof(assertion_id) / sizeof(assertion_id[0]))
 
@@ -409,19 +404,25 @@ static int deep(void)
 }
 
 /** Check that the permanent shared-memory mount is the one at /dev/shm and
- * that umount2 refuses it: with EBUSY in the first mount namespace, and with
- * EINVAL from a private root, whose mount namespace has only a copy of it, as
- * Linux answers for a mount of another namespace. */
+ * that umount2 refuses it while its root is open: with EBUSY in the first
+ * mount namespace, and with EINVAL from a private root, whose mount namespace
+ * has only a copy of it, as Linux answers for a mount of another namespace. */
 static int shm_unmount(void)
 {
     const char *path = private_root ? "/proc/1/root/dev/shm" : "/dev/shm";
     struct stat local, original;
+    int fd, refused;
 
     if (stat("/dev/shm", &local) != 0 || stat(path, &original) != 0 ||
         local.st_dev != original.st_dev || local.st_ino != original.st_ino) {
         return fail("the private root's shared-memory mount differs from the permanent mount");
     }
-    if (umount2(path, 0) != -1 || errno != (private_root ? EINVAL : EBUSY)) {
+    fd = open("/dev/shm", O_RDONLY | O_DIRECTORY);
+    refused = fd >= 0 && umount2(path, 0) == -1 && errno == (private_root ? EINVAL : EBUSY);
+    if (fd >= 0) {
+        close(fd);
+    }
+    if (!refused) {
         return fail("an unmount of the permanent shared-memory mount");
     }
     row_held();
@@ -533,8 +534,8 @@ static int bound(void)
 
 /**
  * Check the bind's place and flags: ".." at its root, a read-only remount of
- * it alone, its root in mountinfo, and its source's mount busy under it; then
- * unmount both. Returns 0, or 1 once the failure is reported.
+ * it alone, its root in mountinfo, and that it outlives its source's mount;
+ * then unmount it. Returns 0, or 1 once the failure is reported.
  */
 static int bound_mount(void)
 {
@@ -565,9 +566,10 @@ static int bound_mount(void)
         return fail("a full remount changes the named mount and both mounts' shared options");
     }
     row_held();
-    if (umount2(BIND_SRC, 0) != -1 || errno != EBUSY || umount2(BIND_DST, 0) != 0 ||
-        umount2(BIND_SRC, 0) != 0 || rmdir(BIND_DST) != 0 || rmdir(BIND_SRC) != 0) {
-        return fail("the source's mount is busy until the bind is unmounted");
+    if (umount2(BIND_SRC, 0) != 0 || access(BIND_SRC "/sub", F_OK) != -1 ||
+        access(BIND_DST "/f", F_OK) != 0 || umount2(BIND_DST, 0) != 0 || rmdir(BIND_DST) != 0 ||
+        rmdir(BIND_SRC) != 0) {
+        return fail("the bind outlives the unmount of its source's mount");
     }
     row_held();
     return 0;

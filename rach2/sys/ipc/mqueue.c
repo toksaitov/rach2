@@ -399,7 +399,7 @@ static int32_t mq_attr_put(void __user *u, const struct mq_attr *a)
  * Return -EINVAL for a count or size outside the caller's limits. */
 static int32_t mq_new_attr(const struct mq_attr *a, int32_t *maxmsg, int32_t *msgsize)
 {
-    int priv = proc_privileged(current_proc);
+    int priv = proc_capable(current_proc, CAP_SYS_RESOURCE);
 
     *maxmsg = MQ_MSG_MAX;
     *msgsize = MQ_MSGSIZE_MAX;
@@ -430,7 +430,7 @@ static int32_t mq_create(struct vfs_mount *mnt, const char *name, uint32_t mode,
     if (!root->namespace_live) {
         return -EACCES;
     }
-    if (root->queues >= MQ_QUEUES && !proc_privileged(current_proc)) {
+    if (root->queues >= MQ_QUEUES && !proc_capable(current_proc, CAP_SYS_RESOURCE)) {
         return -ENOSPC;
     }
     rc = mq_new_attr(attr, &maxmsg, &msgsize);
@@ -1542,7 +1542,7 @@ static int mqfs_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags
     }
     mnt->bind_of = ns->mq;
     mnt->root = ns->mq->root;
-    k_strncpy(mnt->bind_root, "/", sizeof(mnt->bind_root));
+    mnt->bind_root = vfs_text_root;
     vfs_mount_get(ns->mq);
     return 0;
 }
@@ -1573,6 +1573,14 @@ static int mqfs_remount(struct vfs_mount *mnt, uint32_t flags, const char *optio
     (void)mnt;
     (void)flags;
     return options && *options ? -EINVAL : 0;
+}
+
+/** Judge an option: mqueue has none. */
+static int mqfs_option(const char *key, const char *value)
+{
+    (void)key;
+    (void)value;
+    return -EINVAL;
 }
 
 static const struct vfs_ops mqfs_ops = {
@@ -1629,7 +1637,11 @@ static const struct vfs_ops mqfs_ops = {
     0, /* check_acl */
     0, /* walk_attrs */
     0, /* unlink_absent */
+    0, /* flush */
+    0, /* map */
+    0, /* umount_begin */
+    0, /* open_cut */
 };
 
-const struct vfs_type vfs_mqueue_type = {"mqueue", mqfs_mount, &mqfs_ops,      0, 1, 0, 0, 0,
-                                         0,        0,          VFS_DIRECT_NONE};
+const struct vfs_type vfs_mqueue_type = {"mqueue", mqfs_mount,      &mqfs_ops,  0, 1, 0, 0, 0, 0,
+                                         0,        VFS_DIRECT_NONE, mqfs_option};

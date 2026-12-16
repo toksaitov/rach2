@@ -20,16 +20,24 @@
 
 #define ICMP_ECHO_REQUEST  8
 #define ICMP_ECHO_REPLY    0
-/* Destination unreachable, and two of its codes: port unreachable, and
+/* Destination unreachable, and its codes: no route to the network, the
+ * host unreachable by a route that says so, port unreachable,
  * fragmentation needed, for a datagram with DF set too big for a link on the
- * way, whose bytes 6 and 7 give the link's MTU (RFC 1191). */
+ * way, whose bytes 6 and 7 give the link's MTU (RFC 1191), and a route
+ * or rule that prohibits the datagram (RFC 1812). */
 #define ICMP_UNREACHABLE   3
+#define ICMP_NET_UNREACH   0
+#define ICMP_HOST_UNREACH  1
 #define ICMP_PORT_UNREACH  3
 #define ICMP_FRAG_NEEDED   4
-/* Time exceeded, and its code for a datagram whose fragments did not all
- * come before the reassembly's time ran out. */
+#define ICMP_PKT_FILTERED  13
+/* Time exceeded, and its codes for a datagram whose TTL ran out on the way
+ * and for one whose fragments did not all come before the reassembly's time
+ * ran out. */
 #define ICMP_TIME_EXCEEDED 11
+#define ICMP_TIME_TTL      0
 #define ICMP_TIME_REASM    1
+#define ICMP_PARAM_PROBLEM 12
 
 /**
  * Take the ICMP message of `len` bytes at `data`, the payload of a datagram
@@ -40,9 +48,8 @@
  * its identifier and sequence, ends that ping's wait. A fragmentation-needed
  * report lowers the quoted destination's path MTU (`ip_pmtu_lower`), about a
  * TCP segment only when it is in flight (`tcp_in_flight`), and then also goes
- * to `tcp_path_mtu`; a port unreachable about a UDP datagram goes to
- * `udp_refused`. A message shorter than its 8-byte
- * header is dropped, and anything else is counted and ignored. Called with
+ * to `tcp_path_mtu`. Errors that quote UDP datagrams go to `udp_error`.
+ * A message shorter than its 8-byte header is dropped. Called with
  * interrupts off, from `ip_rx`.
  */
 void icmp_rx(uint32_t src_ip, uint32_t dst_ip, uint8_t ttl, const uint8_t *data, uint16_t len);
@@ -60,7 +67,9 @@ void icmp_count_out(uint8_t type);
  * datagram of 576 bytes (RFC 1812, 4.3.2.3), which `traceroute` reads to
  * match the answer to its probe and a UDP client to its socket. No error
  * goes to a source of 0.0.0.0, a broadcast or a multicast group, which is no
- * single host. An error to another host is held to a limit of one a second
+ * single host, and none about a fragment past the first or about an ICMP
+ * error, which would answer an error with an error (RFC 1122, 3.2.2). An
+ * error to another host is held to a limit of one a second
  * after a burst of six, Linux's figures, though the limit here is the
  * machine's and not each peer's; one to this machine's own address is not,
  * as Linux does not limit the errors it sends over its loopback. Called with
@@ -69,10 +78,17 @@ void icmp_count_out(uint8_t type);
 void icmp_unreachable(const uint8_t *dgram, uint16_t len, uint8_t code);
 
 /** Answer the datagram `dgram` of `len` bytes with a time exceeded of code
- * `code` to its source, under the rules of `icmp_unreachable`: the
- * quote's header and first 8 bytes of a datagram whose fragments did not
- * all come (`ip_frag_tick`). Called with interrupts off. */
+ * `code` to its source, under the rules of `icmp_unreachable`: for one
+ * whose TTL ran out on the way (`ip_forward`), or with the quote's header
+ * and first 8 bytes of a datagram whose fragments did not all come
+ * (`ip_frag_tick`). Called with interrupts off. */
 void icmp_time_exceeded(const uint8_t *dgram, uint16_t len, uint8_t code);
+
+/** Answer the datagram `dgram` of `len` bytes, with DF set and past the
+ * MTU `mtu` of the link it would leave by, with a fragmentation needed that
+ * gives `mtu`, under the rules of `icmp_unreachable` (`ip_forward`). Called
+ * with interrupts off. */
+void icmp_frag_needed(const uint8_t *dgram, uint16_t len, uint32_t mtu);
 
 /* The most data an echo request carries: the largest datagram less the IP
  * and ICMP headers, sent in fragments past one frame. */

@@ -1,4 +1,4 @@
-.Dd November 19, 2026
+.Dd December 16, 2026
 .Dt STATFS 2
 .Os
 .Sh NAME
@@ -72,9 +72,9 @@ them:
 .Dv ST_RDONLY
 when the mount or its filesystem is read-only, and
 .Dv ST_NOSUID , ST_NODEV , ST_NOEXEC , ST_SYNCHRONOUS , ST_NOATIME ,
-.Dv ST_NODIRATIME
+.Dv ST_NODIRATIME , ST_RELATIME
 and
-.Dv ST_RELATIME .
+.Dv ST_NOSYMFOLLOW .
 A descriptor gives those of the mount it was opened through, after that
 mount's namespace has ended too.
 A device opened through a mount of
@@ -118,7 +118,9 @@ Magic 0x9fa0, block unit 1024, and zero block counts.
 .It Pa /dev
 Magic 0x1373, block unit 1024, and zero block counts.
 .Pa /dev/pts
-is part of it.
+is part of it where no devpts is mounted there.
+.It devpts
+Magic 0x1cd1, block unit 1024, and zero block counts.
 .It Pa /sys
 Magic 0x62656572, block unit 1024, and zero block counts.
 .It mqueue

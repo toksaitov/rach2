@@ -13,9 +13,9 @@
  *
  * Reading is anyone's; changing is root's, EPERM otherwise, since a program
  * that could set this machine's address could take another machine's and
- * send from it. In a network namespace other than the first, whose one
- * interface is its own `lo`, changing is for a process with privilege in
- * the user namespace that owns it.
+ * send from it. A request sees the interfaces of the caller's network
+ * namespace alone; in a namespace other than the first, changing is for a
+ * process with privilege in the user namespace that owns it.
  */
 
 /* The requests, with Linux's numbers. `ifreq` is 16 bytes of name followed by
@@ -35,6 +35,7 @@
 #define SIOCSIFNETMASK 0x891c
 #define SIOCGIFMTU     0x8921
 #define SIOCSIFMTU     0x8922
+#define SIOCSIFNAME    0x8923
 #define SIOCGIFHWADDR  0x8927
 #define SIOCGIFINDEX   0x8933
 #define SIOCDIFADDR    0x8936

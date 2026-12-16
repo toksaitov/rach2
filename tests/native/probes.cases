@@ -118,8 +118,7 @@ case modeprobe.krffs ids:1000 stage:suidhelper volume:krffs:krffs16 \
     -- modeprobe vol0 helper=../suidhelper
 # machine=native mounts in the workspace and on the case's two volumes, and
 # looks for the unmount record in the whole kernel ring; it leaves out the
-# refusals the permanent mounts make, which the case's own mount namespace
-# has only copies of.
+# refused unmounts of /dev and the root.
 case mountprobe mountns log ids:1000 stage:hello,stdintest \
     volume:vfat:fat64:attached volume:krffs:krffs16:attached \
     -- mountprobe machine=native

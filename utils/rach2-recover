@@ -90,7 +90,9 @@ ask_device() { # ask_device PROMPT
 # ---- the steps ----
 
 # Asks for a partition and checks its ext2 file system with `e2fsck -f -n`,
-# which writes nothing, and says how to repair it when the check finds faults.
+# which writes nothing, and says how to repair it when the check finds faults:
+# `-p` mends what a power cut leaves and exits with status 4 on anything else,
+# which only `-y`, yes to every question, mends without a person's answers.
 check_volume() {
     ask_device "which partition shall be checked, for example /dev/disk0p3" || return 0
     say "checking $device without writing to it"
@@ -98,6 +100,7 @@ check_volume() {
         say "$device: the file system is clean"
     else
         say "$device: the checker found faults; the repair is '/sbin/e2fsck -f -p $device'"
+        say "$device: if that ends with status 4, '/sbin/e2fsck -f -y $device' repairs the rest"
     fi
 }
 

@@ -7,16 +7,19 @@
  * type does not have.
  *
  * The table is an array of records from the heap that grows as mounts are
- * made. Its first VFS_PERMANENT entries are made at boot and never
- * unmounted; the rest are placed by mount(2) and removed by umount2(2).
+ * made. Its first VFS_PERMANENT entries are made at boot and stay there,
+ * though umount2(2) takes them from view; the rest are placed by mount(2)
+ * and removed by umount2(2). A mount, a move or an unmount on a shared
+ * mount is passed on to its peers and slaves (vfs_prop.c).
  *
  * A mount over a directory covers the directory's node, held through the
  * parent type's `hold` for the life of the mount: the resolver replaces the
  * node with the mount's root, `..` at the mount's root climbs back to it,
  * and unlink, rmdir and rename answer EBUSY for it while the mount exists.
- * A nameless mount, such as /dev, /proc, /sys, /dev/shm or /dev/mqueue,
- * covers no node and is entered by its name from its parent's root
- * directory.
+ * A nameless mount, one on a synthetic type, such as /dev/shm or a tmpfs
+ * over /sys/firmware, or one of the boot's in the root's directory, /dev,
+ * /proc and /sys, covers no node and is entered by its path below its
+ * parent's place.
  *
  * `vfs_resolve` walks a path one component at a time: a lookup of one name
  * in one directory on one mount, after the caller's search permission on
@@ -37,12 +40,12 @@
  * mount; a `..` first at that root is never handed to the type. A rest that
  * comes back to the mount's root directory in front of the name of a
  * nameless mount there is answered with VFS_ROOT, and the walk enters that
- * mount by its name; one that reaches the names of a nameless mount entered
- * by more than one, as debugfs is by kernel/debug in /sys, is answered
- * with VFS_ENTER, and the walk enters that mount there. A rest that goes
+ * mount by its name; one that reaches the place of a nameless mount deeper
+ * down, as debugfs's kernel/debug in /sys is, is answered with VFS_ENTER,
+ * and the walk enters that mount there. A rest that goes
  * on past /proc/PID/fd/N, cwd or root, or /dev/fd/N, is answered with
- * VFS_LINK, and the walk goes on from the object the link refers to. No
- * mount covers a node of such a type. VFS_STEP returns a held process
+ * VFS_LINK, and the walk goes on from the object the link refers to.
+ * VFS_STEP returns a held process
  * directory and the suffix to walk from that inode.
  *
  * An operation a type does not have is a NULL pointer, and the wrapper of
@@ -59,8 +62,8 @@
 #include "../proc/wait_queue.h"
 #include "sleeplock.h"
 
-#define VFS_COVERED_PATH_MAX 256 /* NUL included; ENAMETOOLONG past it */
-#define VFS_NAME_MAX         255 /* one component, NUL not counted */
+#define VFS_COVERED_PATH_MAX VFS_PATH_MAX /* of a mount's place, with its NUL */
+#define VFS_NAME_MAX         255          /* one component, NUL not counted */
 
 /* Mount states. An operation enters only an active mount (`vfs_enter`); a
  * mount being made or unmounted answers EBUSY. */
@@ -72,19 +75,27 @@
 /* The mount(2) flags this kernel honours or records, with Linux's values.
  * The wrappers below enforce MS_RDONLY; execve enforces MS_NOSUID and
  * MS_NOEXEC, and open MS_NODEV, with EACCES for a device node.
- * MS_SYNCHRONOUS and MS_DIRSYNC make ext2 put each metadata write on the
- * medium before the next. The access-time flags and MS_SILENT are recorded
- * and change nothing. Any other flag is EINVAL. */
+ * MS_NOSYMFOLLOW makes the walk refuse a symbolic link it would follow on
+ * the mount, with ELOOP. MS_SYNCHRONOUS and MS_DIRSYNC make ext2 put each
+ * metadata write on the medium before the next. The access-time flags and
+ * MS_SILENT are recorded and change nothing. Any other flag is EINVAL. */
 #define VFS_MS_RDONLY      0x0001u
 #define VFS_MS_NOSUID      0x0002u
 #define VFS_MS_NODEV       0x0004u
 #define VFS_MS_NOEXEC      0x0008u
 #define VFS_MS_SYNCHRONOUS 0x0010u
 #define VFS_MS_DIRSYNC     0x0080u
+#define VFS_MS_NOSYMFOLLOW 0x0100u
 #define VFS_MS_NOATIME     0x0400u
 #define VFS_MS_NODIRATIME  0x0800u
 #define VFS_MS_SILENT      0x8000u
 #define VFS_MS_RELATIME    0x200000u
+/* mount(2)'s changes of propagation, which `vfs_mount_propagation` takes and
+ * no mount has among its flags. */
+#define VFS_MS_UNBINDABLE  0x20000u
+#define VFS_MS_PRIVATE     0x40000u
+#define VFS_MS_SLAVE       0x80000u
+#define VFS_MS_SHARED      0x100000u
 /* The flags a remount by a caller without privilege may set but not clear,
  * as Linux locks them on the mounts of a less privileged namespace
  * (MNT_LOCK_READONLY and the others, fs/namespace.c). */
@@ -464,6 +475,30 @@ struct vfs_ops {
      * node lock. May check whether changes are admitted, but cannot change
      * the directory. NULL uses unlink. */
     int (*unlink_absent)(struct vfs_mount *mnt);
+    /* What a close of a descriptor of the file open as `handle` does
+     * before the descriptor's record locks go, at every close and not only
+     * the last, as Linux's `flush`: FUSE's FLUSH request, which `owner`,
+     * the closing descriptor table, names as Linux's lock owner names it.
+     * 0, or an error that close(2) returns, the descriptor closed all the
+     * same. NULL for a type with nothing to do (`vfs_flush`). */
+    int (*flush)(struct vfs_mount *mnt, void *handle, const void *owner);
+    /* Whether the file open as `handle` may be mapped, shared when `shared`
+     * is 1, with the VM_PROT_ bits `prot`, and what the type must do first,
+     * as Linux's `mmap` file operation: FUSE refuses a shared mapping of a
+     * file opened for direct I/O, and an overlay copies a lower file up
+     * before a shared writable mapping. 0, or the error mmap(2) returns.
+     * NULL for a type whose files map through `read_frames` as they are
+     * (`vfs_map_check`). */
+    int (*map)(struct vfs_mount *mnt, void *handle, int shared, uint32_t prot);
+    /* Begin a forced unmount, umount2(2) with MNT_FORCE, before the
+     * unmount waits for the operations in flight, as Linux's
+     * `umount_begin`: FUSE aborts its connection, so that every request
+     * waiting on a daemon ends with ENOTCONN. NULL for a type that a force
+     * changes nothing for (`vfs_umount_begin`). */
+    void (*umount_begin)(struct vfs_mount *mnt);
+    /* Whether `open` itself cut the file of `handle` for O_TRUNC, as a
+     * file server may; the open's `truncate` follows all the same. */
+    int (*open_cut)(void *handle);
 };
 
 /* renameat2(2)'s flags, Linux's values. */
@@ -551,6 +586,10 @@ struct vfs_type {
     int dir_seeks_bytes;
     /* What the type's regular files take of O_DIRECT: a VFS_DIRECT_ value. */
     int direct_io;
+    /* Whether the type takes the mount option `key`, with the text `value`
+     * or NULL for a bare one: 0 or -EINVAL, which fsconfig(2) answers at
+     * once. NULL for a type that judges its options at the mount alone. */
+    int (*option)(const char *key, const char *value);
 };
 
 /* How a file system renders one of its options to the mount tables. */
@@ -599,9 +638,39 @@ struct vfs_mount {
     void (*show_options)(const struct vfs_mount *, vfs_option_emit, void *);
     int state;
     struct vfs_mount *parent;
+    /* The mounts whose `parent` it is, oldest first, linked through
+     * `sibling` and `sibling_prev`, so that a walk of a tree reads the
+     * mounts on each of its mounts and not the whole table (vfs_prop.c), as
+     * Linux's `mnt_mounts` does. `listed_on` is the mount whose list holds
+     * this one: its parent, or NULL once that record is freed with this one
+     * still on it. Changed with `parent` (`mount_attach` in vfs.c), under
+     * the big lock and the mount table's lock, under which the cached walk
+     * reads the list. */
+    struct vfs_mount *children;
+    struct vfs_mount *children_last;
+    uint32_t nameless; /* of `children`, those that cover no node */
+    struct vfs_mount *sibling;
+    struct vfs_mount *sibling_prev;
+    struct vfs_mount *listed_on;
     void *covered;
-    char covered_path[VFS_COVERED_PATH_MAX];
+    /* The next mount in the chain of the hash that finds a mount by its
+     * parent and the node it covers (`vfs_mount_chain`), as Linux's
+     * `lookup_mnt` does, and the link that points at this one, NULL while
+     * it covers no node. Changed with `covered`, under the big lock and the
+     * mount table's lock, under which the cached walk reads the chain. */
+    struct vfs_mount *hash_next;
+    struct vfs_mount **hash_at;
+    /* Its place, the path of what it covers from the root of the mount
+     * table, at most VFS_COVERED_PATH_MAX bytes: a string of the record
+     * (vfs_tree.h). */
+    const char *covered_path;
+    /* Nonzero when the mount is one of its parent's `refs`, as every one
+     * but the permanent mounts is where the boot put them. */
+    int on_parent;
     uint32_t refs;
+    /* Of `refs`, those of the fspick(2) contexts on the base of its file
+     * system, which an unmount does not find busy. */
+    uint32_t picks;
     uint32_t inprogress;
     /* The namespace lock (`vfs_ns_lock`), and the queue on which an
      * unmount waits for `inprogress` to drain. */
@@ -657,8 +726,10 @@ struct vfs_mount {
      * in the file system may have been dirty, the oldest kept, on the base
      * mount; 0 for none (`vfs_writeback_aged`). Under the big lock. */
     uint64_t aged;
-    int claim;       /* the devfs claim on the source's sectors, or -1 */
-    char source[32]; /* the source string mount(2) was given, for /proc/mounts */
+    int claim; /* the devfs claim on the source's sectors, or -1 */
+    /* The source string mount(2) was given, for /proc/mounts: a string of
+     * the record (vfs_tree.h). */
+    const char *source;
     /* The ids of the live mount namespaces that see it (proc/ns.h): the
      * one it was made or copied in, or none once it is hidden. The memfd
      * mount, which no walk reaches, is the one record every namespace
@@ -686,7 +757,7 @@ struct vfs_mount {
      * empty for every other mount. A bind has that mount's type, device,
      * private state and lock, and its own root, flags and place. */
     struct vfs_mount *bind_of;
-    char bind_root[VFS_COVERED_PATH_MAX];
+    const char *bind_root; /* a string of the record (vfs_tree.h) */
     /* On a bind of a type that keeps a node only while it is open, mounted
      * KRFFS, the token of the type's `pin` on the bind's root, which keeps
      * the file after its name is removed, as a type's hold does for the
@@ -699,6 +770,40 @@ struct vfs_mount {
     /* The order the mounts were made in, which /proc/PID/mountinfo lists
      * them by, so that a mount over another's root comes after it. */
     uint32_t seq;
+    /* The peer group it is in and the one it receives from, 0 for none
+     * (vfs_prop.c): /proc/PID/mountinfo's shared:N and master:N. */
+    uint32_t group;
+    uint32_t master;
+    int unbindable; /* a bind of it is refused, and a recursive one skips it */
+    /* Set on the copies that a mount namespace of another user namespace
+     * was made with: one cannot be moved or unmounted by itself, which
+     * would show what it hides. Linux's MNT_LOCKED. */
+    int locked;
+    /* Of the change of the tree of mounts under way (vfs_prop.c): the next
+     * mount of its tree, the next tree made, its copy made last, the place
+     * it moves to, and a MARK_ value. */
+    struct vfs_mount *tree_next;
+    struct vfs_mount *trees;
+    struct vfs_mount *twin;
+    const char *place_next;
+    int mark;
+    /* On a base mount, the subtype mount(2) named after the type and a dot,
+     * as "sshfs" of "fuse.sshfs", which the mount tables show the same way;
+     * vfs_text_none for none. A string of the record (vfs_tree.h). */
+    const char *subtype;
+    /* Set on a base mount by a type whose name changes are made by a
+     * process the type waits for, FUSE's daemon. Its create, unlink, mkdir,
+     * rmdir, rename, link, symlink and mknod then run before the change of
+     * what paths name begins (walkseq.h), which brackets only the VFS's own
+     * records: the process's own walks wait while a change is under way,
+     * so it could never answer. */
+    int names_by_upcall;
+    /* Optional, set on a base mount by its type: the judgement of the
+     * `want` bits of the held node `node` that `vfs_may_access` asks of a
+     * file of the mount in place of its mode, as FUSE without
+     * default_permissions leaves the decision to its daemon. `use_real`
+     * is access(2)'s real ids. 0 or a negative errno. */
+    int (*permission)(struct vfs_mount *mnt, void *node, int want, int use_real);
 };
 
 /* A held place: one node on one mount. Whoever receives one from the
@@ -730,10 +835,13 @@ struct vfs_ref {
  * the descriptor's mount in the caller's namespace, for a mount operation;
  * COVER moves on to the root of the last mount stacked over the descriptor's
  * node, as Linux's lock_mount and an unmount's final lookup do; SOURCE takes
- * a file whose name was removed, for a bind's source. */
+ * a file whose name was removed, for a bind's source; and TREE, with MOUNT,
+ * takes a mount of a detached tree too (`vfs_mount_detached`). With MOUNT
+ * and VFS_WALK_NOFOLLOW the link itself is the answer. */
 #define VFS_WALK_MOUNT    0x20
 #define VFS_WALK_COVER    0x40
 #define VFS_WALK_SOURCE   0x80
+#define VFS_WALK_TREE     0x400
 
 /* openat2(2)'s RESOLVE_ restrictions, with Linux's values, which
  * `vfs_resolve_scoped` applies to its walk. BENEATH and IN_ROOT scope the
@@ -1047,6 +1155,13 @@ void vfs_ref_release(struct vfs_ref *r);
 /** How many mount numbers there are now; the array grows as mounts are made. */
 int vfs_mount_slots(void);
 
+/** "/", the root of a file system as a record's `bind_root`, which the
+ * constructor of a type that makes binds may give it. */
+extern const char vfs_text_root[];
+
+/** Whether the mount `c` is `top` or below it, by the chain of parents. */
+int vfs_mount_within(const struct vfs_mount *c, const struct vfs_mount *top);
+
 /** The table entry at `idx` (0..vfs_mount_slots()-1), or NULL when free; for
  * the readers of the whole table, /proc/mounts among them. */
 struct vfs_mount *vfs_mount_at(int idx);
@@ -1088,28 +1203,29 @@ int vfs_mntns_hold_unprivileged(const struct vfs_mount *m, uint32_t flags);
 /** Whether no live mount namespace sees the mount `m`. */
 int vfs_mount_unseen(const struct vfs_mount *m);
 
-/** Take the mount `m` from the caller's mount namespace's view. */
-void vfs_mount_hide(struct vfs_mount *m);
-
 /** Give the new record `m`, whose view is empty, the view of a mount made
  * by the caller: its own mount namespace alone, or the first when no
  * process runs, as at boot. 0, or -ENOMEM. */
 int vfs_mount_view_new(struct vfs_mount *m);
 
+/**
+ * mount(2) with one of the VFS_MS_ propagation types alone: change how the
+ * mount `m` passes on and receives mounts and unmounts, and with `rec` how
+ * every mount the caller sees below it does. VFS_MS_SHARED puts a mount in a
+ * peer group, its own when it is in none; VFS_MS_SLAVE leaves it receiving
+ * from the group it was in; VFS_MS_PRIVATE and VFS_MS_UNBINDABLE cut it off,
+ * and the last refuses a bind of it too. 0, or -ENOMEM with nothing changed
+ * (vfs_prop.c).
+ */
+int vfs_mount_propagation(struct vfs_mount *m, uint32_t type, int rec);
+
+/** The group nearest above `m`, of those it receives from, that has a mount
+ * the namespace of id `ns` sees at or below `root`, or 0: what
+ * /proc/PID/mountinfo gives as propagate_from:N (vfs_prop.c). */
+uint32_t vfs_mount_sender(const struct vfs_mount *m, uint32_t ns, const struct vfs_mount *root);
+
 /** Free the words of the view of `m`, whose record is let go of. */
 void vfs_mount_view_free(struct vfs_mount *m);
-
-/**
- * The copy of the mount `c` for the mount namespace of id `id`, under
- * `parent`, the copy of the mount `c` is on or, when the namespace copies
- * none of it, that mount itself; NULL for the root of the copied tree. It
- * is a bind of the file system `c` shows, from the root `c` shows, with the
- * flags of `c` alone, its place and its source, active and seen by `id`
- * alone; it holds the root and the covered node again and counts on its
- * parent and its base. NULL when the heap has no room. Under the big lock;
- * it does not sleep (vfs.c).
- */
-struct vfs_mount *vfs_mount_copy(struct vfs_mount *c, struct vfs_mount *parent, uint32_t id);
 
 /** The mount the caller's mount namespace sees as `m`: `m` itself, or the
  * copy the namespace has of it, by `copy_of` with `immediate` and by
@@ -1203,6 +1319,33 @@ int vfs_root_over_image(const struct vfs_type *type, struct block_device *dev, c
 /** The `idx`-th type mount(2) finds by name, or NULL past the last; the
  * order /proc/filesystems lists them in. */
 const struct vfs_type *vfs_type_at(int idx);
+
+/** The instance of devpts (pty.h) mounted at `pts` in the directory `dir`,
+ * which an open of a ptmx there takes its pair from, as Linux's `path_pts`
+ * finds it; or 0, the system's, when none is. Not under a mount's lock: the
+ * walk may sleep. */
+int vfs_pts_beside(const struct vfs_ref *dir);
+
+/** The node of the slave numbered `number` in the devpts whose ptmx a
+ * master was opened through on `mnt`, held in `out`, and in `*path` its path
+ * from the root of the mount table, from the heap, or NULL with no room: on
+ * `mnt` itself for a devpts, or at "pts/N" from the root of any other, as
+ * Linux's `devpts_ptmx_path` finds the peer's mount for TIOCGPTPEER. 0, or a
+ * negative errno with nothing held, -ENOENT when no devpts holds the name.
+ * Not under a mount's lock: the walk may sleep. */
+int vfs_pts_peer(struct vfs_mount *mnt, int number, struct vfs_ref *out, char **path);
+
+/* The most types `vfs_register_type` adds to the built-in ones. */
+#define VFS_REGISTERED_TYPES 16
+
+/**
+ * Let mount(2) find the type `type` by its name, after the built-in types,
+ * in the order /proc/filesystems lists them; `type` is kept, and must last.
+ * Called at boot, before process 1 runs, from a part's start
+ * (component.h). Returns 0, -EEXIST for a name mount(2) finds already, or
+ * -ENOSPC past VFS_REGISTERED_TYPES.
+ */
+int vfs_register_type(const struct vfs_type *type);
 
 /**
  * The `n`-th nameless mount entered by name from the root directory of
@@ -1421,28 +1564,33 @@ void vfs_walk_unlock(struct vfs_mount *mnt);
  * active when it succeeds. A failure releases what the steps before it
  * took. The target is recorded by its path from the root of the mount table
  * (`vfs_node_path`). A read-only device (BLOCK_READ_ONLY) makes the mount
- * read-only whatever `flags` asks. A mount of type proc over a directory of
- * /proc succeeds and changes nothing; over any other directory it shows
- * /proc's files there.
+ * read-only whatever `flags` asks. On a shared mount, copies of the new
+ * one are made where it is passed on.
  *
  * Returns 0 or a negative errno: ENODEV for an unknown type; EINVAL for a
- * flag not listed above; the
- * resolver's errors for the target; ENAMETOOLONG for a target path of
- * VFS_COVERED_PATH_MAX bytes or more; EINVAL for a target in a synthetic
- * type, but at the root of a bind of one, or at the root of the mount
- * table; EBUSY for a target that is covered or is reserved by a mount
- * being made; ENOTDIR
+ * flag not listed above; the resolver's errors for the target; ENAMETOOLONG
+ * for a target path of VFS_COVERED_PATH_MAX bytes or more; EINVAL for a
+ * target whose path names some other place of its synthetic type; EBUSY for
+ * a target that is covered or is reserved by a mount being made; ENOTDIR
  * for a target that is no directory; the source's errors (`devfs_window_of`)
  * and EBUSY for a claimed range or a device with a mount already; ENOMEM;
- * and the constructor's error.
+ * ENOSPC for a namespace with no room for more mounts; and the
+ * constructor's error.
  */
 int vfs_do_mount(const char *source, const char *target, const char *type, uint32_t flags,
                  const char *options);
+
+/* How `vfs_do_umount` and `vfs_do_detach` take their target: it named a
+ * directory by its end, and must reach one; a symbolic link at its end is
+ * not followed; and the type's `umount_begin` runs first. */
+#define VFS_UMOUNT_DIR      1
+#define VFS_UMOUNT_NOFOLLOW 2
+#define VFS_UMOUNT_FORCE    4
+
 /**
  * umount2(2), after the system call layer has checked the caller's
  * privilege and copied the target: unmount the mount whose root `target`
- * names. `dir` says that the target named a directory by its end, which
- * must then reach one.
+ * names, found as `how` says (VFS_UMOUNT_).
  *
  * The mount goes to VFS_UNMOUNTING, which no new operation enters; the
  * operations in progress drain; the reference count is checked, and a
@@ -1459,9 +1607,10 @@ int vfs_do_mount(const char *source, const char *target, const char *type, uint3
  * held are dropped (`bcache_drop`); and the failure is logged as `vfs:
  * unmount: PATH: STEP failed (ERR): N dirty buffers dropped`. A bind is put
  * back with nothing written. On a device that has gone the sync, the
- * preparation, the writeback and the flush are skipped. A mount another
- * live mount namespace sees is only hidden from the caller's, and stays
- * mounted for the others.
+ * preparation, the writeback and the flush are skipped. A permanent mount,
+ * and one whose file system a bind still shows, only leaves the view; the
+ * second is unmounted after its last bind. On a shared parent the unmount is
+ * passed on, and takes the mounts at the same place there.
  *
  * The walk may end on a mount whose device has gone. A walk that meets
  * such a device on the way answers EIO, and the mount is found instead by
@@ -1470,28 +1619,33 @@ int vfs_do_mount(const char *source, const char *target, const char *type, uint3
  *
  * Returns 0 or a negative errno: the resolver's errors; ENOTDIR for a
  * target named as a directory that reached something else; EINVAL for a
- * node that is no mount's root; and EBUSY for a permanent mount, a mount
- * that is not active or one something still refers to. A failed write is
+ * node that is no mount's root, and for a mount the caller's user namespace
+ * was given; and EBUSY for a mount with no parent, one that is not active,
+ * or one that something uses, or uses a copy of where the unmount is passed
+ * on, or that has a mount on it. A failed write is
  * not returned, as Linux's umount returns none: it is logged, and the
  * volume, left marked in use, has the next mount check it.
  */
-int vfs_do_umount(const char *target, int dir);
+int vfs_do_umount(const char *target, int how);
 
 /**
  * umount2(2) with MNT_DETACH: take the mount whose root `target` names, and
  * every mount below it, from the caller's mount namespace at once, however
- * busy they are; `dir` is as `vfs_do_umount` takes it. The caller's root and
+ * busy they are; `how` is as `vfs_do_umount` takes it. The caller's root and
  * the mounts below it stay, so that after pivot_root the old root can be
  * let go of while the new one, which was below it, is in use. Resolve a
  * target naming an outside working directory from its held reference,
  * since a pivot can leave its recorded path unreachable. A mount no
  * live namespace sees any more is unmounted once nothing holds it
- * (`vfs_reap_detached`). A permanent mount may be taken from the view, and
- * stays mounted. Returns 0 or a negative errno: the resolver's errors;
- * ENOTDIR and EINVAL as `vfs_do_umount` gives them; EINVAL for the root of
- * the mount table; and EBUSY for a mount that is not active.
+ * (`vfs_reap_detached`). A namespace's copy of the root is taken only when
+ * the caller's root is below it, as pivot_root(".", ".") leaves it; the
+ * mounts the caller's root is below then stay, out of their peer groups.
+ * Returns 0 or a negative errno: the resolver's errors; ENOTDIR and EINVAL
+ * as `vfs_do_umount` gives them; EINVAL for the root of the mount table and
+ * for a namespace's copy of it that is the caller's root or above none of
+ * it; and EBUSY for a mount that is not active.
  */
-int vfs_do_detach(const char *target, int dir);
+int vfs_do_detach(const char *target, int how);
 
 /**
  * Unmount every mount that no live mount namespace sees and that nothing
@@ -1526,12 +1680,14 @@ void vfs_reap_detached(void);
  * move the processes' roots to and release, and `*old` the caller's root
  * as the change found it, NULL for none set. 0; 1 when the change could
  * not begin, with nothing held, for the caller to take a new stamp and
- * run again; or the resolver's errors; ENOTDIR for a
- * `put_old` that is no directory; EINVAL for a `new_root` that is no
+ * run again; or the resolver's errors; ENOTDIR for a `put_old` that is no
+ * directory; EINVAL for a `new_root` that is no
  * mount's root, is in a synthetic type or is a permanent mount, for a
- * caller whose root is no mount's root, or for a `put_old` not at or below
- * `new_root`; EBUSY for a `new_root` or a `put_old` on the caller's root
- * mount; or the errors of a bind (`vfs_do_bind`).
+ * caller whose root is no mount's root, for a `put_old` not at or below
+ * `new_root`, for a `put_old` on a shared mount, a shared mount under
+ * either root, and for a new root the caller's user namespace was given;
+ * EBUSY for a `new_root` or a `put_old` on the caller's root mount; or the
+ * errors of a bind (`vfs_do_bind`).
  */
 int vfs_pivot_mounts(const char *new_root, const char *put_old, const struct vfs_stamp *since,
                      struct vfs_ref *out, struct pivot_old *old);
@@ -1544,17 +1700,127 @@ void vfs_pivot_done(void);
  * mount(2) with MS_BIND: the file or directory `source` names is shown at
  * the matching kind of node `target` names, with the mount's flags, as
  * `vfs_do_mount` places a mount; with `rec`, the mounts below it are shown
- * below the new one too, as MS_REC asks. The mount whose file system the
- * bind shows cannot be unmounted while the bind exists. Returns 0 or a
- * negative errno: the resolver's errors; ENOTDIR for unlike kinds;
- * EINVAL for an operand outside the caller's mount namespace, a source
- * whose path names some other place of its synthetic type, or a target in
- * a synthetic type deeper than a name in a mount's root directory;
+ * below the new one too, as MS_REC asks, but for the unbindable ones. The
+ * bind is a peer of a shared source, and is passed on as a mount is.
+ * Returns 0 or a negative errno: the resolver's errors; ENOTDIR for unlike
+ * kinds; EINVAL for an operand outside the caller's mount namespace, an
+ * unbindable source, an operand whose path names some other place of its
+ * synthetic type, and without `rec` for a source with a mount below it that
+ * the caller's user namespace was given;
  * ENAMETOOLONG for a source whose path within its file system would not
  * fit; the errors `vfs_do_mount` gives for its target; EBUSY for a target
  * covered already; and ENOMEM.
  */
 int vfs_do_bind(const char *source, const char *target, int rec);
+
+/* A place a mount call names: the absolute path `path` or, when that is
+ * NULL, what the caller's descriptor `fd` is open on; with `nofollow` a
+ * symbolic link at the end of the path is not followed. */
+struct vfs_place {
+    const char *path;
+    int fd;
+    int nofollow;
+};
+
+/** Hold what `at` names in `out`, as `vfs_resolve_fd` does with `flags` and
+ * with the descriptor's copy in `*kept`. -EBADF for a descriptor that is
+ * not open, or the errors of `vfs_resolve_fd`. */
+int vfs_place_resolve(const struct vfs_place *at, int flags, struct vfs_ref *out,
+                      struct fd_kept **kept);
+
+/**
+ * open_tree(2) with OPEN_TREE_CLONE: a bind of the place `source`, with the
+ * mounts below it when `rec` is nonzero, placed nowhere, as the root of the
+ * detached namespace `ns` (`mntns_detached`), into `*made`. The caller
+ * holds `ns`, and opens the mount before it lets go of it. 0 or the errors
+ * of `vfs_do_bind` for its source.
+ */
+int vfs_tree_open(const struct vfs_place *source, int rec, struct mntns *ns,
+                  struct vfs_mount **made);
+
+/**
+ * The file system fsconfig(2)'s FSCONFIG_CMD_CREATE makes: a mount of the
+ * type mount(2) knows as `type`, from `source` with the VFS_MS_ `flags` of
+ * a file system and `options`, that has no place and that no namespace
+ * sees, into `*base`, with a reference that `vfs_fs_put` gives back. 0, or
+ * the errors `vfs_do_mount` gives for its type, source and options.
+ */
+int vfs_fs_make(const char *type, const char *source, uint32_t flags, const char *options,
+                struct vfs_mount **base);
+
+/** The base of the file system `m` shows, with a reference for fspick(2),
+ * which keeps the file system and lets its mounts be unmounted. */
+struct vfs_mount *vfs_fs_pick(struct vfs_mount *m);
+
+/** Give back the reference of `vfs_fs_make`, or with `picked` that of
+ * `vfs_fs_pick`; the last of a file system no mount shows unmounts it. May
+ * sleep. */
+void vfs_fs_put(struct vfs_mount *base, int picked);
+
+/** fsmount(2): a mount of the whole file system of `base`, with the mount
+ * flags `flags`, as the root of the detached namespace `ns`, into `*made`.
+ * 0, -ENOMEM or -ENOSPC. */
+int vfs_fs_mount(struct vfs_mount *base, uint32_t flags, struct mntns *ns, struct vfs_mount **made);
+
+/** FSCONFIG_CMD_RECONFIGURE: change the flags `mask` of the file system of
+ * `base` to those of `flags`, and give it `options`, through every mount
+ * that shows it. The errors of `vfs_remount`. May sleep. */
+int vfs_fs_reconfigure(struct vfs_mount *base, uint32_t flags, uint32_t mask, const char *options);
+
+/** Whether the type mount(2) knows as `type` is there: 0, with the function
+ * that judges its options in `*option`, NULL for one that judges them all
+ * at the mount, or -ENODEV. */
+int vfs_type_options(const char *type, int (**option)(const char *key, const char *value));
+
+/** Whether `m` is in a detached tree, one no process's namespace sees
+ * (`mntns_detached`). */
+int vfs_mount_detached(const struct vfs_mount *m);
+
+/** The last close of the descriptor of the detached namespace `ns`: give
+ * back its reference, which unmounts what is still in it. May sleep. */
+void vfs_tree_closed(struct mntns *ns);
+
+/** Register fsopen(2), fsconfig(2), fsmount(2), fspick(2), open_tree(2),
+ * move_mount(2) and mount_setattr(2) (mountapi.c), at boot. */
+void mountapi_start(void);
+
+/* What mount_setattr(2) asks of a mount: the mount flags to set and to
+ * clear, the VFS_MS_ propagation type or 0, and whether of the mounts below
+ * it too. */
+struct vfs_attr_change {
+    uint32_t set;
+    uint32_t clear;
+    uint32_t propagation;
+    int rec;
+};
+
+/**
+ * mount_setattr(2) on the mount `m`, of the caller's namespace or a
+ * detached tree: every mount changes or none. 0; 1 with nothing changed
+ * when what a path names changed since `st`; -EPERM when the change clears
+ * a flag of VFS_MS_LOCKED and the caller is not `privileged`; -EBUSY when a
+ * mount made read-only has a description open for writing; or -ENOMEM. May
+ * sleep.
+ */
+int vfs_mount_setattr(struct vfs_mount *m, const struct vfs_attr_change *ch, int privileged,
+                      const struct vfs_stamp *st);
+
+/**
+ * mount(2) with MS_MOVE and move_mount(2): the mount whose root `source`
+ * names, with every
+ * mount the caller sees below it, goes from its place to the one `target`
+ * names, where it may cover another mount, the root's among them, and to
+ * the same place wherever the target's mounts are passed on. What has files
+ * or a working directory in it keeps them, and getcwd(2) gives the new path.
+ * Returns 0 or a negative errno: the resolver's errors; EINVAL for a source
+ * that is no mount's root, is the root of the tree of mounts, is below the
+ * root of a detached tree, is on a shared mount, or is one the caller's user
+ * namespace was given, for a target of the other kind of file, and for an
+ * unbindable mount that a shared target would pass on; ELOOP for a target
+ * inside the source; EBUSY for a target where a mount is being made; ENOSPC
+ * and ENOMEM.
+ */
+int vfs_do_move(const struct vfs_place *source, const struct vfs_place *target);
 
 /**
  * mount(2) with MS_REMOUNT and MS_BIND: the flags of the mount `m` alone
@@ -1748,6 +2014,10 @@ void vfs_writeback_aged(const struct vfs_mount *mnt, uint64_t born);
  */
 void vfs_desc_open(struct vfs_mount *mnt);
 
+/** Give back the count `vfs_desc_open` took, for a holder of the mount alone
+ * and of no node on it. A mount detached meanwhile may go. May sleep. */
+void vfs_desc_drop(struct vfs_mount *mnt);
+
 /** Allocate an active, unlisted mount with one reference, or return NULL.
  * The caller supplies its type, root inode and mount flags. */
 struct vfs_mount *vfs_kernel_mount(const struct vfs_type *type, void *root, uint32_t flags);
@@ -1868,9 +2138,20 @@ uint32_t vfs_setattr_events(int what);
 /** Open `node` for the handle in `*handle`, the node itself on a type
  * without `open`, and count the open: 0 or the type's error. */
 int vfs_open_node(struct vfs_mount *mnt, void *node, int flags, void **handle);
+/** Whether that open has itself cut the file for O_TRUNC, on a type whose
+ * server does it: the open then stands, whatever its path names since. */
+int vfs_open_cut(const struct vfs_mount *mnt, void *handle);
 /** End an open `vfs_open_node` made, and count the release; it runs on a
  * mount whose device has gone too. */
 void vfs_release(struct vfs_mount *mnt, void *handle);
+/** The type's `flush` of `handle`, for a close of a descriptor of the
+ * table `owner`: 0, or its error; 0 for a type without. */
+int vfs_flush(struct vfs_mount *mnt, void *handle, const void *owner);
+/** The type's `map` of `handle`: 0, or its error; 0 for a type without. */
+int vfs_map_check(struct vfs_mount *mnt, void *handle, int shared, uint32_t prot);
+/** The type's `umount_begin` on the base of `mnt`, for a forced unmount;
+ * nothing for a type without. */
+void vfs_umount_begin(struct vfs_mount *mnt);
 /** The type's `pin` of `node`, into `*token`, which is NULL on a type
  * without one: 0 or the type's error. */
 int vfs_pin(struct vfs_mount *mnt, void *node, void **token);
@@ -2019,6 +2300,7 @@ extern const struct vfs_type vfs_krffs_type;
 extern const struct vfs_type vfs_devfs_type;
 extern const struct vfs_type vfs_procfs_type;
 extern const struct vfs_type vfs_sysfs_type;
+extern const struct vfs_type vfs_devpts_type;
 extern const struct vfs_type vfs_debugfs_type;
 
 /* The permanent mounts, entries 0 to VFS_PERMANENT - 1: the root, /dev,
@@ -2026,8 +2308,13 @@ extern const struct vfs_type vfs_debugfs_type;
  * tmpfs of memfd_create's files, which no path reaches, /sys, the mqueue
  * file system /dev/mqueue, nameless in /dev as /dev/shm is, and debugfs at
  * /sys/kernel/debug, nameless in /sys and entered by the names
- * kernel/debug. umount2 answers EBUSY for each it can name. */
+ * kernel/debug. Their records stay when umount2 takes them from view. */
 #define VFS_PERMANENT 8
+
+struct synth_view;
+/** What the synthetic file system that `mnt` shows was mounted to show
+ * (synthfs.h). */
+const struct synth_view *vfs_synth_view(const struct vfs_mount *mnt);
 
 /**
  * Mount a new file system of `t` at `path` inside /sys, a nameless mount
@@ -2050,8 +2337,10 @@ struct vfs_mount *vfs_memfd_mount(void);
  * `generic_permission` answers: the owner by the owner bits, anyone else by
  * the node's POSIX access ACL where the type keeps one and the group bits
  * are not 0, else by the group or other bits; then the DAC capabilities for
- * a node whose ids are mapped. `use_real` judges by the real ids, for
- * access(2). 0, -EACCES, or the error of reading the ACL.
+ * a node whose ids are mapped. A mount whose type judges access itself
+ * (`permission` of struct vfs_mount) is asked in place of all of these.
+ * `use_real` judges by the real ids, for access(2). 0, -EACCES, or the
+ * error of reading the ACL or of the type's judgement.
  */
 int vfs_may_access(struct vfs_mount *mnt, void *node, const struct vfs_stat *st, int want,
                    int use_real);

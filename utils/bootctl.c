@@ -17,8 +17,17 @@
  *     bootctl env KEY [VAL]  read, or set, one allowlisted grubenv key
  *     bootctl rootimage SPEC:/PATH
  *                            boot a root image on a partition once
- *     bootctl booted         clear GRUB's recordfail: this boot reached
- *                            user space
+ *     bootctl image [SPEC:/PATH|none]
+ *                            name the root image the candidate boots from
+ *                            now on, or none
+ *     bootctl generation [candidate|fallback|none]
+ *                            boot another record of that image once
+ *     bootctl booted         clear GRUB's recordfail: this boot came up
+ *     bootctl return         from the fallback, check a damaged root image
+ *                            and let the candidate boot it again
+ *     bootctl checked [UUID[,UUID...]]
+ *                            say that recovery's check ended, and which
+ *                            volumes it left with faults
  *     bootctl fsck UUID[,UUID...]
  *                            run recovery's e2fsck -p on those volumes once
  *
@@ -65,12 +74,36 @@
  * recovery system once with `rach2.fsck=UUID,...`, whose init checks those
  * volumes with nothing of the disk mounted and restarts the machine.
  *
+ * A volume whose check at the mount kept orphan inodes or lost blocks for
+ * e2fsck is mounted writable with its error bit set, so it needs no restart
+ * at once, but each mount until e2fsck has run checks all of it again.
+ * `booted` finds such volumes and has the next restart, or the next start
+ * after a power cut, pass through the same check. That boot has a key of its
+ * own, CHECK_KEY, and not `next_entry`, which a trial may need and which
+ * `commit` wants empty. `checked`, which recovery's init runs, ends it.
+ *
+ * `image` is the permanent root image. Its place is the key
+ * `rach2_rootimage` of the environment block and not text in the menu slot,
+ * so that a menu staged with `config`, or emptied, and a kernel staged with
+ * `kernel` leave it. The stub's candidate entries put it on their line as
+ * `rach2.rootimage=`, which the kernel takes before `rach2.root=`. The image
+ * has up to three records of what to start, and `generation` names one other
+ * than its own for one boot, by the key `rach2_generation`, which the entry
+ * empties before it loads the kernel.
+ *
  * `booted` is Ubuntu's `grub-editenv unset recordfail`, which init runs once
- * a boot from a kernel slot has reached user space. The menu's candidate
+ * a boot from a kernel slot has reached user space, and the system on a root
+ * image once it has passed its checks. The menu's candidate
  * entries set `recordfail=1` in the block before they load the kernel, and
  * the stub boots the fallback while it stays set and the candidate is the
  * saved default, so a candidate that resets before user space, as a panic
- * does after its 30 seconds, is not booted again and again.
+ * does after its 30 seconds, is not booted again and again. With a root
+ * image the fallback leaves the mark, since the system that failed is the
+ * image's. `fsck` and `return`, which the fallback's init runs when a power
+ * cut left the data partition or the image unfit to mount writable, clear it
+ * with the repair, so that the machine goes back to the image with nobody
+ * there; they count those returns in `rach2_returns`, which a boot that came
+ * up removes, and stop at RETURNS_MAX.
  */
 
 #include <errno.h>
@@ -79,6 +112,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -153,6 +188,35 @@ static int dev_write(void *ctx, uint32_t lba, uint32_t count, const void *buf)
     return dev_move(lba, count, (uint8_t *)buf, 1);
 }
 
+/* The environment block's keys of the root image (the file header): its
+ * place, the record of it to boot once, and how often the fallback went back
+ * to it since it last came up. */
+#define IMAGE_KEY      "rach2_rootimage"
+#define GENERATION_KEY "rach2_generation"
+#define RETURNS_KEY    "rach2_returns"
+
+/* How often the fallback goes back to a root image that has not come up in
+ * between. One return is enough after a power cut; the others are for cuts
+ * during a return. */
+#define RETURNS_MAX 3
+
+/* The environment block's keys of recovery's check of the volumes that were
+ * mounted writable with something kept for e2fsck. CHECK_KEY is `armed-N`
+ * until the menu boots the N-th run of the check and `ran-N` from then until
+ * the run has ended, so that a run the power cut off is known. LEFT_KEY lists
+ * the volumes a run ended on and left with faults, which no later run takes
+ * until a boot finds their error bit clear. */
+#define CHECK_KEY "rach2_fsck"
+#define LEFT_KEY  "rach2_fsck_left"
+
+/* How many runs of the check in a row may be cut off before its volumes are
+ * left for a person. */
+#define CHECKS_MAX 3
+
+/* Room for a list of volumes: eight UUIDs, each with its comma or the NUL. */
+#define UUID_LEN 36
+#define LIST_MAX (8 * (UUID_LEN + 1))
+
 static char cmdline[512];
 static int cmdline_ready;
 
@@ -199,6 +263,24 @@ static int cmdline_has(const char *token)
     for (p = cmdline; *p != '\0'; p++) {
         if ((p == cmdline || p[-1] == ' ') && strncmp(p, token, tlen) == 0 &&
             (p[tlen] == ' ' || p[tlen] == '\n' || p[tlen] == '\0')) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/** Whether a word of /proc/cmdline begins with `prefix`; 0 when it does not
+ *  read. */
+static int cmdline_begins(const char *prefix)
+{
+    size_t n = strlen(prefix);
+    const char *p;
+
+    if (cmdline_load() != 0) {
+        return 0;
+    }
+    for (p = cmdline; *p != '\0'; p++) {
+        if ((p == cmdline || p[-1] == ' ') && strncmp(p, prefix, n) == 0) {
             return 1;
         }
     }
@@ -320,6 +402,30 @@ static void print_extent(const char *name, const struct bootslot_file *f, uint32
         }
     }
     printf("\n");
+}
+
+/**
+ * Copy the value of `key` in the environment block `env` to `out`, cut to
+ * `size` bytes with its NUL. Returns 1, or 0, with `out` empty, when the
+ * block has no such key.
+ */
+static int env_value(const uint8_t *env, const char *key, char *out, size_t size)
+{
+    size_t klen = strlen(key), i, n = 0;
+
+    out[0] = '\0';
+    for (i = 0; i + klen + 1 <= BOOTSLOT_ENV_BYTES; i++) {
+        if ((i != 0 && env[i - 1] != '\n') || memcmp(env + i, key, klen) != 0 ||
+            env[i + klen] != '=') {
+            continue;
+        }
+        for (i += klen + 1; i < BOOTSLOT_ENV_BYTES && env[i] != '\n' && n + 1 < size; i++) {
+            out[n++] = (char)env[i];
+        }
+        out[n] = '\0';
+        return 1;
+    }
+    return 0;
 }
 
 /**
@@ -462,7 +568,8 @@ static int trial_block(uint32_t *from, uint32_t *to)
 }
 
 /* The lines that open and close the block of recovery's check, the first
- * followed by the time it was armed, in seconds since the epoch. */
+ * followed by the time it was armed, in seconds since the epoch, or by words
+ * when the check waits for the next restart (`write_kept_menu`). */
 static const char FSCK_BEGIN[] = "# bootctl fsck: armed at ";
 static const char FSCK_END[] = "# bootctl fsck: end\n";
 
@@ -570,11 +677,13 @@ static int layout_refused(void)
     return 1;
 }
 
-/** Print the files' extents, the two environment keys, the booted slot and
- *  the slot size; 0, or 1 having said why not. */
+/** Print the files' extents, the environment's keys, those of a root image
+ *  only when there is one, the booted slot and the slot size; 0, or 1 having
+ *  said why not. */
 static int cmd_status(void)
 {
     static uint8_t env[BOOTSLOT_ENV_BYTES];
+    char value[BOOTSLOT_ENV_BYTES];
 
     if (open_slot() != 0) {
         return 1;
@@ -594,6 +703,18 @@ static int cmd_status(void)
     }
     print_env(env, "saved_entry", 0);
     print_env(env, "next_entry", 1);
+    if (env_value(env, IMAGE_KEY, value, sizeof(value)) && value[0] != '\0') {
+        printf("bootctl: root image: %s\n", value);
+        print_env(env, GENERATION_KEY, 1);
+        print_env(env, "recordfail", 0);
+        print_env(env, RETURNS_KEY, 0);
+    }
+    if (env_value(env, CHECK_KEY, value, sizeof(value))) {
+        print_env(env, CHECK_KEY, 0);
+    }
+    if (env_value(env, LEFT_KEY, value, sizeof(value))) {
+        print_env(env, LEFT_KEY, 0);
+    }
     if (bs.have_menu && menu_load() == 0) {
         print_trial_root();
         print_fsck_check();
@@ -925,9 +1046,8 @@ static int trial_drops(const char *word, size_t len)
 {
     static const char *const prefixes[] = {
         "rach2.root=", "rach2.rootfstype=", "rach2.rootimage=", "rach2.slot=",
-        "init=",       "rach2.fsck="};
-    static const char *const flags[] = {"rach2.fsdisk", "rach2.fswindow", "rach2.rescue",
-                                        "rach2.fsck"};
+        "init=",       "rach2.fsck",        "rach2.generation="};
+    static const char *const flags[] = {"rach2.fsdisk", "rach2.fswindow", "rach2.rescue"};
     size_t i;
 
     if (word[0] == '/') {
@@ -1193,6 +1313,192 @@ static int cmd_rootimage(const char *spec)
     return 0;
 }
 
+/** Read the open volume's environment block into `env`; 0, or -1 having said
+ *  why not. */
+static int env_load(uint8_t env[BOOTSLOT_ENV_BYTES])
+{
+    if (bootslot_read_env(&bs, env, errbuf, sizeof(errbuf)) != 0) {
+        fprintf(stderr, "bootctl: %s\n", errbuf);
+        return -1;
+    }
+    return 0;
+}
+
+/** Make the `n` changes of `changes` to the open volume's environment block
+ *  in one write; 0, or -1 having said why not. */
+static int env_change(const struct bootslot_env_change *changes, int n)
+{
+    if (bootslot_env_edit(&bs, changes, n, errbuf, sizeof(errbuf)) != 0) {
+        fprintf(stderr, "bootctl: %s\n", errbuf);
+        return -1;
+    }
+    return 0;
+}
+
+/**
+ * Say which root image the candidate boots, or make it boot `spec`,
+ * `SPEC:/PATH` in the forms of `rootimage`, from the next boot on; `none`
+ * gives the candidate back the root its entry names.
+ *
+ * The block's other keys of an image, and the failure mark, which tells of
+ * the root there was before, are removed in the same write. A disk whose
+ * fixed menu does not read the key, one made before it did, is refused,
+ * since its candidate would go on booting the partition. Returns 0, or 1
+ * having said why not.
+ */
+static int cmd_image(const char *spec)
+{
+    static uint8_t env[BOOTSLOT_ENV_BYTES];
+    struct bootslot_env_change changes[4] = {
+        {IMAGE_KEY, NULL}, {GENERATION_KEY, NULL}, {RETURNS_KEY, NULL}, {"recordfail", NULL}};
+    char value[BOOTSLOT_ENV_BYTES];
+    int none = spec && strcmp(spec, "none") == 0;
+    int known;
+
+    if ((spec && !none && !root_image_spec(spec)) || open_slot() != 0) {
+        return 1;
+    }
+    if (!spec) {
+        if (env_load(env) != 0) {
+            return 1;
+        }
+        (void)env_value(env, IMAGE_KEY, value, sizeof(value));
+        printf("bootctl: root image: %s\n", value[0] != '\0' ? value : "none");
+        return 0;
+    }
+    if (!none) {
+        known = bootslot_stub_has(&bs, "${" IMAGE_KEY "}", errbuf, sizeof(errbuf));
+        if (known < 0) {
+            fprintf(stderr, "bootctl: %s\n", errbuf);
+            return 1;
+        }
+        if (!known) {
+            fprintf(stderr, "bootctl: this disk's menu was made before root images; rach2-install "
+                            "--update gives it one that boots them\n");
+            return 1;
+        }
+        changes[0].value = spec;
+    }
+    if (env_change(changes, 4) != 0) {
+        return 1;
+    }
+    if (none) {
+        printf("bootctl: root image: none; the candidate boots the root its entry names\n");
+    } else {
+        printf("bootctl: root image: %s; the candidate boots it from the next boot on\n", spec);
+    }
+    return 0;
+}
+
+/* The records of a root image that one boot may take in place of its own,
+ * by the names `rach2.generation=` gives them (nix-init(8)). */
+static const char *const GENERATION_IDS[] = {"candidate", "fallback"};
+
+/**
+ * Say which record of the root image the next boot of the candidate takes, or
+ * make it `name` for that one boot; `none` takes the choice back, and with it
+ * the empty key that a boot of another record leaves. Returns 0, or 1 having
+ * said why not.
+ */
+static int cmd_generation(const char *name)
+{
+    static uint8_t env[BOOTSLOT_ENV_BYTES];
+    struct bootslot_env_change change = {GENERATION_KEY, NULL};
+    char value[BOOTSLOT_ENV_BYTES];
+    int none = name && strcmp(name, "none") == 0;
+
+    if (name && !none && !allowed(GENERATION_IDS, 2, name)) {
+        fprintf(stderr, "bootctl: not a record of a root image: '%s'\n", name);
+        return 1;
+    }
+    if (open_slot() != 0 || env_load(env) != 0) {
+        return 1;
+    }
+    if (!name) {
+        print_env(env, GENERATION_KEY, 1);
+        return 0;
+    }
+    if (!none && (!env_value(env, IMAGE_KEY, value, sizeof(value)) || value[0] == '\0')) {
+        fprintf(stderr, "bootctl: the candidate has no root image; name one with "
+                        "`bootctl image SPEC:/PATH`\n");
+        return 1;
+    }
+    if (!none) {
+        change.value = name;
+    } else if (!env_value(env, GENERATION_KEY, value, sizeof(value))) {
+        printf("bootctl: generation: the next boot takes the image's own\n");
+        return 0;
+    }
+    if (env_change(&change, 1) != 0) {
+        return 1;
+    }
+    if (none) {
+        printf("bootctl: generation: the next boot takes the image's own\n");
+    } else {
+        printf("bootctl: generation: the next boot of the candidate takes the image's %s once\n",
+               name);
+    }
+    return 0;
+}
+
+/**
+ * Whether this boot is the fallback's after the candidate's root image did
+ * not come up, and the machine would go back to that image if it could: the
+ * block names an image and has the mark its own record's boot leaves, the
+ * candidate is the saved default, and no trial is armed. `*returns` gets how
+ * often the fallback has gone back since the image last came up, and `*retry`
+ * whether another record had its boot and no verdict: a first return boots
+ * that one again, since what stopped the image stopped it too.
+ */
+static int image_failed(const uint8_t *env, int *returns, int *retry)
+{
+    char value[BOOTSLOT_ENV_BYTES];
+
+    *returns = 0;
+    *retry = 0;
+    if (!cmdline_has("rach2.slot=fallback") || !env_value(env, IMAGE_KEY, value, sizeof(value)) ||
+        value[0] == '\0' || !env_value(env, "recordfail", value, sizeof(value)) ||
+        value[0] == '\0' || !env_value(env, "saved_entry", value, sizeof(value)) ||
+        strcmp(value, "candidate") != 0 ||
+        (env_value(env, "next_entry", value, sizeof(value)) && value[0] != '\0')) {
+        return 0;
+    }
+    if (env_value(env, RETURNS_KEY, value, sizeof(value))) {
+        *returns =
+            value[0] >= '0' && value[0] <= '9' && value[1] == '\0' ? value[0] - '0' : RETURNS_MAX;
+    }
+    *retry =
+        *returns == 0 && env_value(env, GENERATION_KEY, value, sizeof(value)) && value[0] == '\0';
+    return 1;
+}
+
+/**
+ * Let the candidate boot its root image again: remove the failure mark, count
+ * the return, the `returns`-th since the image last came up, boot the
+ * image's candidate record again when `retry` is set, and, when `next` is not
+ * NULL, arm that entry first, all in one write. Returns 0, or -1 having said
+ * why not.
+ */
+static int arm_return(int returns, int retry, const char *next)
+{
+    struct bootslot_env_change changes[4] = {{"recordfail", NULL}, {RETURNS_KEY, NULL}};
+    char count[2];
+    int n = 2;
+
+    count[0] = (char)('0' + returns);
+    count[1] = '\0';
+    changes[1].value = count;
+    if (retry) {
+        changes[n].key = GENERATION_KEY;
+        changes[n++].value = "candidate";
+    }
+    if (next) {
+        changes[n].key = "next_entry";
+        changes[n++].value = next;
+    }
+    return env_change(changes, n);
+}
+
 /* How long after recovery's check was armed it is not armed again, in
  * seconds: a fault the check does not mend, or a check that does not end,
  * then costs a round of boots an hour, and the machine does not keep
@@ -1227,13 +1533,15 @@ static int fsck_list_ok(const char *list)
 
 /**
  * Write the menu slot as `menu` with the block of recovery's check, if it
- * has one, taken out and a new one at its end, armed at `now`, that boots
- * the recovery kernel of the partition of serial `serial` once with
- * `rach2.fsck=LIST` and `tokens`. Returns 0, or -1 having said why: it does
- * not fit the slot, or the slot does not write.
+ * has one, taken out and a new one at its end, which boots the recovery
+ * kernel of the partition of serial `serial` once with `rach2.fsck=LIST` and
+ * `tokens`. `when` ends the block's first line, after FSCK_BEGIN. The block
+ * acts when GRUB's `test` holds for `test`, and first saves `set`, `KEY=VALUE`,
+ * in the environment block, so that it acts once. Returns 0, or -1 having
+ * said why: it does not fit the slot, or the slot does not write.
  */
-static int write_fsck_menu(unsigned long now, const char *serial, const char *list,
-                           const char *tokens)
+static int write_fsck_menu(const char *when, const char *test, const char *set, const char *serial,
+                           const char *list, const char *tokens)
 {
     static uint8_t text[MENU_MAX];
     uint32_t from, to, len = menu_len;
@@ -1248,10 +1556,10 @@ static int write_fsck_menu(unsigned long now, const char *serial, const char *li
         text[len++] = '\n';
     }
     w = snprintf((char *)text + len, sizeof(text) - len,
-                 "%s%lu\n"
-                 "if [ \"${next_entry}\" = \"fsck\" ]; then\n"
-                 "    set next_entry=\n"
-                 "    save_env next_entry\n"
+                 "%s%s\n"
+                 "if [ %s ]; then\n"
+                 "    set %s\n"
+                 "    save_env %.*s\n"
                  "    search --no-floppy --fs-uuid --set=root %s\n"
                  "    multiboot2 /boot/recovery rach2.root=ram rach2.slot=recovery "
                  "rach2.fsck=%s%s\n"
@@ -1260,7 +1568,8 @@ static int write_fsck_menu(unsigned long now, const char *serial, const char *li
                  "    boot\n"
                  "fi\n"
                  "%s",
-                 FSCK_BEGIN, now, serial, list, tokens, FSCK_END);
+                 FSCK_BEGIN, when, test, set, (int)strcspn(set, "="), set, serial, list, tokens,
+                 FSCK_END);
     if (w < 0 || (size_t)w >= sizeof(text) - len || len + (uint32_t)w > bs.menu.size) {
         fprintf(stderr, "bootctl: the menu with recovery's check does not fit the %u-byte slot\n",
                 (unsigned)bs.menu.size);
@@ -1290,20 +1599,30 @@ static int write_fsck_menu(unsigned long now, const char *serial, const char *li
  * the menu is kept. The stub does not know `fsck`, and the block consumes
  * the trial itself as the trial root's does. The check is not armed again
  * within FSCK_AGAIN_SECONDS of the last arming, or when the clock reads
- * earlier than it. Returns 0, or 1 having said why not.
+ * earlier than it.
+ *
+ * When the fallback runs this because the candidate's root image did not
+ * come up (`image_failed`), the volume it could not mount writable is the
+ * likely reason, so the same write lets the candidate boot the image again
+ * after the check. Those rounds are bounded by RETURNS_MAX and not by the
+ * hour, so that a second power cut soon after the first is mended too.
+ * Returns 0, or 1 having said why not.
  */
 static int cmd_fsck(const char *list)
 {
     static char tokens[KERNEL_LINE_MAX + 1];
+    static uint8_t env[BOOTSLOT_ENV_BYTES];
     unsigned long armed, now = (unsigned long)time(NULL);
-    char serial[10];
+    char serial[10], when[24];
     size_t used;
+    int back, returns, retry;
 
-    if (!fsck_list_ok(list) || open_slot() != 0 || menu_load() != 0 ||
+    if (!fsck_list_ok(list) || open_slot() != 0 || menu_load() != 0 || env_load(env) != 0 ||
         trial_tokens(tokens, &used) != 0) {
         return 1;
     }
-    if (fsck_armed_at(&armed) && (now < armed || now - armed < FSCK_AGAIN_SECONDS)) {
+    back = image_failed(env, &returns, &retry) && returns < RETURNS_MAX;
+    if (!back && fsck_armed_at(&armed) && (now < armed || now - armed < FSCK_AGAIN_SECONDS)) {
         fprintf(stderr,
                 "bootctl: recovery's check was armed at %lu and the clock reads %lu; it is "
                 "not armed again within %d seconds\n",
@@ -1316,10 +1635,19 @@ static int cmd_fsck(const char *list)
                 KERNEL_LINE_MAX);
         return 1;
     }
-    if (recovery_serial(serial) != 0 || write_fsck_menu(now, serial, list, tokens) != 0) {
+    snprintf(when, sizeof(when), "%lu", now);
+    if (recovery_serial(serial) != 0 || write_fsck_menu(when, "\"${next_entry}\" = \"fsck\"",
+                                                        "next_entry=", serial, list, tokens) != 0) {
         return 1;
     }
-    if (bootslot_env_set(&bs, "next_entry", "fsck", errbuf, sizeof(errbuf)) != 0) {
+    if (back) {
+        if (arm_return(returns + 1, retry, "fsck") != 0) {
+            return 1;
+        }
+        printf("bootctl: return: the candidate boots its root image again after the check, time "
+               "%d of %d\n",
+               returns + 1, RETURNS_MAX);
+    } else if (bootslot_env_set(&bs, "next_entry", "fsck", errbuf, sizeof(errbuf)) != 0) {
         fprintf(stderr, "bootctl: %s\n", errbuf);
         return 1;
     }
@@ -1399,37 +1727,483 @@ static int cmd_cancel(void)
 }
 
 /**
+ * Write the menu slot without the block of recovery's check, whose time keeps
+ * the check from being armed again within the hour: the machine has come up
+ * since, so the next fault is a new one. Returns 0, also for a menu with no
+ * such block, or -1 having said why not.
+ */
+static int forget_fsck(void)
+{
+    uint32_t from, to;
+
+    if (!bs.have_menu) {
+        return 0;
+    }
+    if (menu_load() != 0) {
+        return -1;
+    }
+    if (!fsck_block(&from, &to)) {
+        return 0;
+    }
+    memmove(menu + from, menu + to, menu_len - to);
+    menu_len -= to - from;
+    if (bootslot_write_menu(&bs, menu, menu_len, errbuf, sizeof(errbuf)) != 0) {
+        fprintf(stderr, "bootctl: %s\n", errbuf);
+        return -1;
+    }
+    return 0;
+}
+
+/* Where an installed system has the data partition, which holds the root
+ * image. */
+#define DATA_POINT "/data"
+
+/** Read the first sector of the ext2 superblock on the volume or in the file
+ *  `path` into `sb`. Returns 1, or 0 when it does not read or is not ext2's. */
+static int ext2_super(const char *path, uint8_t sb[BOOTSLOT_SECTOR])
+{
+    int fd = open(path, O_RDONLY);
+    ssize_t n;
+
+    if (fd < 0) {
+        return 0;
+    }
+    n = lseek(fd, 1024, SEEK_SET) < 0 ? -1 : read(fd, sb, BOOTSLOT_SECTOR);
+    close(fd);
+    return n == BOOTSLOT_SECTOR && sb[56] == 0x53 && sb[57] == 0xEF;
+}
+
+/** Whether the superblock `sb` has its error bit set (s_state). */
+static int ext2_errors(const uint8_t *sb)
+{
+    return (sb[58] & 2) != 0;
+}
+
+/** Put the UUID of the superblock `sb` in `uuid`, as `blkid` prints it. */
+static void ext2_uuid(const uint8_t *sb, char uuid[UUID_LEN + 1])
+{
+    int i, n = 0;
+
+    for (i = 0; i < 16; i++) {
+        n += sprintf(uuid + n, i == 4 || i == 6 || i == 8 || i == 10 ? "-%02x" : "%02x",
+                     (unsigned)sb[104 + i]); /* s_uuid */
+    }
+}
+
+/** Where `uuid` is in `list`, UUIDs separated by commas; NULL when it is
+ *  not there. */
+static char *list_find(char *list, const char *uuid)
+{
+    char *p;
+
+    for (p = list; strlen(p) >= UUID_LEN; p += UUID_LEN + 1) {
+        if (strncmp(p, uuid, UUID_LEN) == 0) {
+            return p;
+        }
+        if (p[UUID_LEN] == '\0') {
+            break;
+        }
+    }
+    return NULL;
+}
+
+/** Add the UUID at `uuid` to `list`, of LIST_MAX bytes, unless it is there
+ *  or the list is full. */
+static void list_add(char *list, const char *uuid)
+{
+    size_t n = strlen(list);
+
+    if (list_find(list, uuid) == NULL && n + 1 + UUID_LEN < LIST_MAX) {
+        sprintf(list + n, "%s%.*s", n > 0 ? "," : "", UUID_LEN, uuid);
+    }
+}
+
+/** Take `uuid` out of `list`, if it is there. */
+static void list_drop(char *list, const char *uuid)
+{
+    char *p = list_find(list, uuid);
+
+    if (p == NULL) {
+        return;
+    }
+    if (p[UUID_LEN] == ',') {
+        memmove(p, p + UUID_LEN + 1, strlen(p + UUID_LEN + 1) + 1);
+    } else {
+        *(p > list ? p - 1 : p) = '\0';
+    }
+}
+
+/* What this boot's mounts kept for e2fsck. */
+struct kept {
+    char list[LIST_MAX];            /* the volumes recovery is to check */
+    char left[LIST_MAX];            /* those it left with faults */
+    char data[UUID_LEN + 1];        /* the volume on DATA_POINT, or empty */
+    char image_uuid[UUID_LEN + 1];  /* the root image's, when it is to be checked */
+    char image[ROOT_IMAGE_MAX + 1]; /* and its path on the data partition */
+};
+
+/**
+ * Judge the mounted ext2 file system of superblock `sb`, shown as `name`,
+ * and put its UUID in `uuid`. One with no error bit is taken off `k->left`.
+ * Returns 1 when recovery is to check it: the bit is set, and no run of the
+ * check has ended and left it so.
+ */
+static int kept_judge(struct kept *k, const char *name, const uint8_t *sb, char uuid[UUID_LEN + 1])
+{
+    ext2_uuid(sb, uuid);
+    if (!ext2_errors(sb)) {
+        list_drop(k->left, uuid);
+        return 0;
+    }
+    if (list_find(k->left, uuid) != NULL) {
+        fprintf(stderr,
+                "bootctl: %s: recovery's check left faults on it; from recovery, run e2fsck -f -y "
+                "on it\n",
+                name);
+        return 0;
+    }
+    return 1;
+}
+
+/**
+ * Find in /proc/mounts the ext2 volumes of disks that are mounted writable
+ * with their error bit set, and the root image of this boot when its file
+ * system is so, into `k`, whose `left` the caller has set. The kernel's
+ * check sets the bit before the mount takes a write when it kept orphan
+ * inodes, lost blocks or counts for e2fsck, and so does a fault met later.
+ * A volume mounted read-only is init's, which restarts for it at once
+ * (`cmd_fsck`). A bind mount has its volume's source, so a source may come
+ * more than once. The image waits while its volume is one that recovery's
+ * check left with faults, since recovery mounts only a mended volume.
+ */
+static void kept_volumes(struct kept *k)
+{
+    static const char word[] = "rach2.rootimage=";
+    char line[1024], source[64], point[256], type[16], options[16], uuid[UUID_LEN + 1];
+    char path[sizeof(DATA_POINT) + ROOT_IMAGE_MAX + 1], seen[LIST_MAX] = "";
+    uint8_t sb[BOOTSLOT_SECTOR];
+    const char *p;
+    FILE *f = fopen("/proc/mounts", "r");
+
+    while (f != NULL && fgets(line, sizeof(line), f) != NULL) {
+        if (sscanf(line, "%63s %255s %15s %15s", source, point, type, options) != 4 ||
+            strcmp(type, "ext2") != 0 || strncmp(source, "/dev/disk", 9) != 0 ||
+            strncmp(options, "rw", 2) != 0 || !ext2_super(source, sb)) {
+            continue;
+        }
+        ext2_uuid(sb, uuid);
+        if (strcmp(point, DATA_POINT) == 0) {
+            strcpy(k->data, uuid);
+        }
+        if (list_find(seen, uuid) == NULL && kept_judge(k, source, sb, uuid)) {
+            list_add(k->list, uuid);
+        }
+        list_add(seen, uuid);
+    }
+    if (f != NULL) {
+        fclose(f);
+    }
+    p = strstr(cmdline, word);
+    p = p != NULL ? strstr(p, ":/") : NULL;
+    if (p == NULL || k->data[0] == '\0' || list_find(k->left, k->data) != NULL ||
+        strcspn(p + 1, " \t\n") > ROOT_IMAGE_MAX) {
+        return;
+    }
+    snprintf(path, sizeof(path), "%s%.*s", DATA_POINT, (int)strcspn(p + 1, " \t\n"), p + 1);
+    if (ext2_super(path, sb) && kept_judge(k, path, sb, uuid)) {
+        strcpy(k->image_uuid, uuid);
+        strcpy(k->image, path + strlen(DATA_POINT));
+        list_add(k->list, k->data);
+    }
+}
+
+/**
+ * Write the menu's block that boots recovery once, as the `run`-th run in a
+ * row, to check what `k` names and restart whatever it finds. A trial armed
+ * for the next boot goes first, and so does a repair that has made recovery
+ * the saved default. The block's first line has no time, so that a volume
+ * found read-only meanwhile is still checked at once. Returns 0, or -1 having
+ * said why not.
+ */
+static int write_kept_menu(const struct kept *k, int run)
+{
+    static char tokens[KERNEL_LINE_MAX + 1], words[2 * KERNEL_LINE_MAX];
+    char serial[10], test[128], ran[32];
+    size_t used;
+
+    if (menu_load() != 0 || trial_tokens(tokens, &used) != 0) {
+        return -1;
+    }
+    strcpy(words, " rach2.fsckreturn");
+    if (k->image[0] != '\0') {
+        sprintf(words + strlen(words), " rach2.fsckimage=%s:%s", k->data, k->image);
+    }
+    strcat(words, tokens);
+    if (strlen("rach2.root=ram rach2.slot=recovery rach2.fsck=") + strlen(k->list) + strlen(words) >
+        KERNEL_LINE_MAX) {
+        fprintf(stderr, "bootctl: the check's line would pass the kernel's %d bytes\n",
+                KERNEL_LINE_MAX);
+        return -1;
+    }
+    snprintf(test, sizeof(test),
+             "\"${%s}\" = \"armed-%d\" -a -z \"${next_entry}\" -a \"${saved_entry}\" != "
+             "\"recovery\"",
+             CHECK_KEY, run);
+    snprintf(ran, sizeof(ran), "%s=ran-%d", CHECK_KEY, run);
+    return recovery_serial(serial) != 0
+               ? -1
+               : write_fsck_menu("the next restart", test, ran, serial, k->list, words);
+}
+
+/**
+ * Have the next restart pass through recovery's `e2fsck -p` when this boot's
+ * mounts kept something for e2fsck (`kept_volumes`), and take the check back
+ * when they did not. `env` is the environment block as it was read.
+ *
+ * A run that ended has removed CHECK_KEY (`cmd_checked`), so each stop of the
+ * machine costs one run at most, and a volume that a run left with faults is
+ * in LEFT_KEY and costs no more. A run the power cut off left `ran-N`, and
+ * the next is armed as N + 1; after CHECKS_MAX of them the volumes are left
+ * like those, so that a check that never ends cannot make every restart a
+ * long one.
+ */
+static void arm_kept(const uint8_t *env)
+{
+    static struct kept k;
+    struct bootslot_env_change changes[2] = {{CHECK_KEY, NULL}, {LEFT_KEY, NULL}};
+    char state[16], was[LIST_MAX], armed[16];
+    int run = 1;
+
+    (void)env_value(env, CHECK_KEY, state, sizeof(state));
+    (void)env_value(env, LEFT_KEY, was, sizeof(was));
+    strcpy(k.left, was);
+    kept_volumes(&k);
+    if (sscanf(state, "armed-%d", &run) != 1 && sscanf(state, "ran-%d", &run) == 1) {
+        run++;
+    }
+    if (k.list[0] != '\0' && (run < 1 || run > CHECKS_MAX)) {
+        const char *p;
+
+        fprintf(stderr,
+                "bootctl: recovery's check of %s did not end %d times; it is not armed "
+                "again\n",
+                k.list, CHECKS_MAX);
+        for (p = k.list; *p != '\0'; p += p[UUID_LEN] == ',' ? UUID_LEN + 1 : UUID_LEN) {
+            list_add(k.left, p);
+        }
+        if (k.image[0] != '\0') {
+            list_add(k.left, k.image_uuid);
+        }
+        k.list[0] = '\0';
+    }
+    if (k.list[0] != '\0') {
+        if (write_kept_menu(&k, run) != 0) {
+            return;
+        }
+        snprintf(armed, sizeof(armed), "armed-%d", run);
+        changes[0].value = armed;
+    }
+    changes[1].value = k.left[0] != '\0' ? k.left : NULL;
+    if ((strcmp(state, changes[0].value ? changes[0].value : "") != 0 ||
+         strcmp(was, k.left) != 0) &&
+        env_change(changes, 2) != 0) {
+        return;
+    }
+    if (k.list[0] != '\0') {
+        printf("bootctl: booted: the last stop left something for e2fsck on %s; the next restart "
+               "runs recovery's e2fsck -p first\n",
+               k.list);
+    }
+}
+
+/**
+ * End a run of recovery's check that `arm_kept` armed, for recovery's init:
+ * remove CHECK_KEY and add the volumes of `list`, which the run left with
+ * faults, if any, to LEFT_KEY, in one write. Returns 0, or 1 having said why
+ * not.
+ */
+static int cmd_checked(const char *list)
+{
+    static uint8_t env[BOOTSLOT_ENV_BYTES];
+    struct bootslot_env_change changes[2] = {{CHECK_KEY, NULL}, {LEFT_KEY, NULL}};
+    char left[LIST_MAX];
+    const char *p;
+
+    if ((list && !fsck_list_ok(list)) || open_slot() != 0 || env_load(env) != 0) {
+        return 1;
+    }
+    (void)env_value(env, LEFT_KEY, left, sizeof(left));
+    for (p = list; p != NULL && *p != '\0'; p += p[UUID_LEN] == ',' ? UUID_LEN + 1 : UUID_LEN) {
+        list_add(left, p);
+    }
+    if (left[0] != '\0') {
+        changes[1].value = left;
+    }
+    if (env_change(changes, 2) != 0) {
+        return 1;
+    }
+    if (list) {
+        printf("bootctl: checked: e2fsck -p left faults on %s; it is not run again for them\n",
+               list);
+    } else {
+        printf("bootctl: checked: every volume is mended\n");
+    }
+    return 0;
+}
+
+/**
  * Remove `recordfail` from the environment block, as Ubuntu's boot does
  * with `grub-editenv unset recordfail`, so that the stub boots the saved
  * default again. Writes nothing when the block has no such line, which is
- * every boot but one after a candidate entry. Returns 0, or 1 having said
- * why not.
+ * every boot but one after a candidate entry.
+ *
+ * On the fallback of a machine whose candidate has a root image the mark
+ * stays, and the next boot is the fallback's again: the image did not come
+ * up, and `fsck` and `return` decide whether it is tried again. On the image
+ * itself the record of a boot of another generation and the count of the
+ * fallback's returns go with the mark, in one write, and then the time of
+ * recovery's last check. `env` is the block. Returns 0, or 1 having said why
+ * not.
+ */
+static int clear_mark(const uint8_t *env)
+{
+    struct bootslot_env_change changes[3] = {{"recordfail", NULL}};
+    char value[BOOTSLOT_ENV_BYTES];
+    int on_image = cmdline_has("rach2.slot=candidate") && cmdline_begins("rach2.rootimage=");
+    int marked, n = 1;
+
+    marked = env_value(env, "recordfail", value, sizeof(value));
+    if (marked && cmdline_has("rach2.slot=fallback") &&
+        env_value(env, IMAGE_KEY, value, sizeof(value)) && value[0] != '\0') {
+        printf("bootctl: booted: the candidate's root image did not come up; its mark stays, and "
+               "the saved default boots the fallback\n");
+        return 0;
+    }
+    if (on_image) {
+        if (env_value(env, GENERATION_KEY, value, sizeof(value)) && value[0] == '\0') {
+            changes[n++].key = GENERATION_KEY;
+        }
+        if (env_value(env, RETURNS_KEY, value, sizeof(value))) {
+            changes[n++].key = RETURNS_KEY;
+        }
+    }
+    if ((marked || n > 1) && env_change(changes, n) != 0) {
+        return 1;
+    }
+    if (marked) {
+        printf("bootctl: booted: recordfail cleared; the next boot takes the saved default\n");
+    }
+    return on_image && forget_fsck() != 0 ? 1 : 0;
+}
+
+/**
+ * Note that this boot has come up: clear the mark of a failed one
+ * (`clear_mark`) and have the next restart mend what this boot's mounts kept
+ * for e2fsck (`arm_kept`). Returns 0, or 1 having said why the mark stays; a
+ * check that could not be armed is said and fails nothing, since the system
+ * runs and its next boot tries again.
  */
 static int cmd_booted(void)
 {
     static uint8_t env[BOOTSLOT_ENV_BYTES];
-    size_t i;
+    int rc;
 
-    if (open_slot() != 0) {
+    if (open_slot() != 0 || env_load(env) != 0) {
         return 1;
     }
-    if (bootslot_read_env(&bs, env, errbuf, sizeof(errbuf)) != 0) {
-        fprintf(stderr, "bootctl: %s\n", errbuf);
-        return 1;
+    rc = clear_mark(env);
+    if (cmdline_has("rach2.slot=candidate") || cmdline_has("rach2.slot=fallback")) {
+        arm_kept(env);
     }
-    for (i = 0; i + 11 <= sizeof(env); i++) {
-        if ((i == 0 || env[i - 1] == '\n') && memcmp(env + i, "recordfail=", 11) == 0) {
-            break;
+    return rc;
+}
+
+/* The program that checks the root image's file system on the fallback. */
+#define E2FSCK_PROGRAM "/sbin/e2fsck"
+
+/** Whether the ext2 file system in the file `path` has its error bit set, as
+ *  the kernel leaves one whose check at the mount met a fault; 0 for a file
+ *  that does not read or holds no ext2. */
+static int image_damaged(const char *path)
+{
+    uint8_t sb[BOOTSLOT_SECTOR];
+
+    return ext2_super(path, sb) && ext2_errors(sb);
+}
+
+/**
+ * Run `e2fsck -p` on the file `path` and wait for it. Returns its exit
+ * status, or -1 when it did not run or a signal ended it.
+ */
+static int check_image(const char *path)
+{
+    int status;
+    pid_t pid;
+
+    fflush(NULL);
+    pid = fork();
+    if (pid < 0) {
+        return -1;
+    }
+    if (pid == 0) {
+        execl(E2FSCK_PROGRAM, "e2fsck", "-p", path, (char *)NULL);
+        _exit(127);
+    }
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            return -1;
         }
     }
-    if (i + 11 > sizeof(env)) {
-        return 0;
-    }
-    if (bootslot_env_drop(&bs, "recordfail", errbuf, sizeof(errbuf)) != 0) {
-        fprintf(stderr, "bootctl: %s\n", errbuf);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+/**
+ * Check the root image that did not come up, and let the candidate boot it
+ * again when the check mended it; the caller restarts the machine on 0.
+ *
+ * init runs this on the fallback, after it has found no volume that recovery
+ * must check, so the data partition is mounted writable on /data. A cut can
+ * leave the image's own file system with a fault the kernel's check stops at,
+ * which sets its error bit and mounts it read-only. `e2fsck -p` mends it in
+ * the file. It is done once between two boots that came up: a system that
+ * breaks its image at each boot stays on the fallback after the second.
+ * Returns 0, or 1 when the machine is to stay, having said why unless the
+ * candidate has no image or its last boot came up.
+ */
+static int cmd_return(void)
+{
+    static uint8_t env[BOOTSLOT_ENV_BYTES];
+    char value[BOOTSLOT_ENV_BYTES], path[ROOT_IMAGE_MAX + sizeof(DATA_POINT)];
+    const char *colon;
+    int returns, retry, status;
+
+    if (open_slot() != 0 || env_load(env) != 0 || !image_failed(env, &returns, &retry)) {
         return 1;
     }
-    printf("bootctl: booted: recordfail cleared; the next boot takes the saved default\n");
+    (void)env_value(env, IMAGE_KEY, value, sizeof(value));
+    colon = strstr(value, ":/");
+    if (!colon || strlen(value) > ROOT_IMAGE_MAX) {
+        fprintf(stderr, "bootctl: return: %s=%s is not SPEC:/PATH\n", IMAGE_KEY, value);
+        return 1;
+    }
+    snprintf(path, sizeof(path), "%s%s", DATA_POINT, colon + 1);
+    if (returns > 0 || !image_damaged(path)) {
+        fprintf(stderr,
+                "bootctl: return: the root image did not come up, and %s; the fallback stays, and "
+                "`bootctl trial candidate` boots the image once\n",
+                returns > 0 ? "it was tried again already" : "its file system has no error");
+        return 1;
+    }
+    status = check_image(path);
+    if (status != 0 && status != 1) {
+        fprintf(stderr, "bootctl: return: e2fsck -p of %s: status %d; the fallback stays\n", path,
+                status);
+        return 1;
+    }
+    if (arm_return(returns + 1, retry, NULL) != 0) {
+        return 1;
+    }
+    printf("bootctl: return: %s is mended; the candidate boots it again\n", path);
     return 0;
 }
 
@@ -1598,7 +2372,11 @@ static void usage(void)
     fprintf(stderr, "       bootctl fallback\n");
     fprintf(stderr, "       bootctl env <key> [value]\n");
     fprintf(stderr, "       bootctl rootimage <spec>:<path>\n");
+    fprintf(stderr, "       bootctl image [<spec>:<path>|none]\n");
+    fprintf(stderr, "       bootctl generation [candidate|fallback|none]\n");
     fprintf(stderr, "       bootctl booted\n");
+    fprintf(stderr, "       bootctl return\n");
+    fprintf(stderr, "       bootctl checked [<uuid>[,<uuid>...]]\n");
     fprintf(stderr, "       bootctl fsck <uuid>[,<uuid>...]\n");
     fprintf(stderr, "       bootctl --target <partition> <command> ...\n");
 }
@@ -1660,10 +2438,18 @@ int main(int argc, char **argv)
         return cmd_env(arg, arg2);
     case BOOTVERB_ROOTIMAGE:
         return cmd_rootimage(arg);
+    case BOOTVERB_IMAGE:
+        return cmd_image(arg);
+    case BOOTVERB_GENERATION:
+        return cmd_generation(arg);
     case BOOTVERB_BOOTED:
         return cmd_booted();
+    case BOOTVERB_RETURN:
+        return cmd_return();
     case BOOTVERB_FSCK:
         return cmd_fsck(arg);
+    case BOOTVERB_CHECKED:
+        return cmd_checked(arg);
     default:
         break;
     }

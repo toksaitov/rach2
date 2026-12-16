@@ -12,6 +12,7 @@
 #include "../../fs/krffs.h"
 #include "../../fs/vfs.h"
 #include "../../lib/kstring.h"
+#include "../../mm/kheap.h"
 #include "../../mm/usercopy.h"
 #include "../../proc/futex.h"
 #include "../../proc/process.h"
@@ -178,15 +179,17 @@ long compat_sys_getresgid16(isr_params_t *params)
 }
 
 /**
- * getgroups (80) with 16-bit ids: the native call into a buffer of
- * NGROUPS_MAX ids, then each id in 16 bits. A size of 0 returns the count,
- * one smaller than the count is -EINVAL, as the native call has it; a list
- * that cannot be written is -EFAULT.
+ * getgroups (80) with 16-bit ids: the native call into a buffer from the
+ * heap of as many ids as the caller has, then each id in 16 bits. A size of
+ * 0 returns the count, one smaller than the count is -EINVAL, as the native
+ * call has it; a list that cannot be written is -EFAULT, and -ENOMEM when
+ * the buffer cannot be had.
  */
 long compat_sys_getgroups16(isr_params_t *params)
 {
     int32_t size = (int32_t)SC_ARG(params, 0);
-    uint32_t groups[NGROUPS_MAX];
+    uint32_t n = current_proc->ngroups;
+    uint32_t *groups;
     uint16_t g;
     long rc;
     long i;
@@ -194,49 +197,64 @@ long compat_sys_getgroups16(isr_params_t *params)
     if (size < 0) {
         return -EINVAL;
     }
-    if (size > NGROUPS_MAX) {
-        size = NGROUPS_MAX;
+    if (size == 0) {
+        return (long)n;
     }
-    rc = ia32_native(params, sys_getgroups, groups, sizeof(groups), (unsigned long)size,
-                     KPTR(groups), 0, 0, 0, 0);
-    if (rc <= 0 || size == 0) {
-        return rc;
+    if ((uint32_t)size < n) {
+        return -EINVAL;
     }
+    groups = kmalloc((n ? n : 1u) * sizeof(*groups));
+    if (!groups) {
+        return -ENOMEM;
+    }
+    rc = ia32_native(params, sys_getgroups, groups, (n ? n : 1u) * sizeof(*groups),
+                     (unsigned long)(n ? n : 1u), KPTR(groups), 0, 0, 0, 0);
     for (i = 0; i < rc; i++) {
         g = IA32_ID16(groups[i]);
         if (copy_to_user((void __user *)(UPTR(SC_ARG(params, 1)) + (unsigned long)i * 2u), &g,
                          sizeof(g)) != 0) {
-            return -EFAULT;
+            rc = -EFAULT;
+            break;
         }
     }
+    kfree(groups);
     return rc;
 }
 
 /**
- * setgroups (81) with 16-bit ids: the list read and widened into a buffer,
- * then the native call. A size past NGROUPS_MAX, or a list that cannot be
- * read, goes to the native call as it is, which answers its errors in their
- * order: -EINVAL, -EPERM, then -EFAULT.
+ * setgroups (81) with 16-bit ids: the list read and widened into a buffer
+ * from the heap, then the native call. A size past NGROUPS_MAX, or a list
+ * that cannot be read, goes to the native call as it is, which answers its
+ * errors in their order: -EINVAL, -EPERM, then -EFAULT; -ENOMEM when the
+ * buffer cannot be had.
  */
 long compat_sys_setgroups16(isr_params_t *params)
 {
     uint32_t size = (uint32_t)SC_ARG(params, 0);
     unsigned long list = UPTR(SC_ARG(params, 1));
-    uint32_t groups[NGROUPS_MAX];
+    uint32_t *groups;
     uint16_t g;
     uint32_t i;
+    long rc;
 
     if (size > NGROUPS_MAX) {
         return ia32_native(params, sys_setgroups, NULL, 0, size, list, 0, 0, 0, 0);
     }
+    groups = kmalloc((size ? size : 1u) * sizeof(*groups));
+    if (!groups) {
+        return -ENOMEM;
+    }
     for (i = 0; i < size; i++) {
         if (copy_from_user(&g, (const void __user *)(list + i * 2u), sizeof(g)) != 0) {
+            kfree(groups);
             return ia32_native(params, sys_setgroups, NULL, 0, size, 0, 0, 0, 0, 0);
         }
         groups[i] = (uint32_t)ID32(g);
     }
-    return ia32_native(params, sys_setgroups, groups, sizeof(groups), size, KPTR(groups), 0, 0, 0,
-                       0);
+    rc = ia32_native(params, sys_setgroups, groups, (size ? size : 1u) * sizeof(*groups), size,
+                     KPTR(groups), 0, 0, 0, 0);
+    kfree(groups);
+    return rc;
 }
 
 /** umount (22): umount2 with no flags, as Linux's oldumount. */

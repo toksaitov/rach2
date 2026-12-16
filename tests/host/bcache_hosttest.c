@@ -669,6 +669,19 @@ static int dirty_now(block_device_t *dev, uint64_t blk)
     return dirty;
 }
 
+/** Whether each of the first `n` writes went without the disk's flush. */
+static int writes_unflushed(int n)
+{
+    int i;
+
+    for (i = 0; i < n && i < 8; i++) {
+        if (writes_flags[i] != BLOCK_REQ_NOFLUSH) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /** A panic row's call: hold block 4 of `fake`, dirty, and write it alone. */
 static void sync_block_it(void *arg)
 {
@@ -715,6 +728,33 @@ static void owned_mark_rows(void)
     bcache_sync(&vast);
 }
 
+/** Check an owned sync's order, the last of `owned_rows`: an `after` of the
+ * owner's goes after the firsts of other owners marked before it, which are
+ * written without the flush, with one flush between them and it, and not
+ * after one marked later; a `first` of the owner's own keeps its flush. */
+static void owned_order_rows(void)
+{
+    dirty_for(&vast, 80, 9, BCACHE_ORDER_FIRST);
+    dirty_for(&vast, 90, 0, BCACHE_ORDER_FIRST);
+    dirty_for(&vast, 70, 7, BCACHE_ORDER_AFTER);
+    dirty_for(&vast, 91, 9, 0);
+    dirty_for(&vast, 92, 9, BCACHE_ORDER_FIRST);
+    writes_made = 0;
+    blockmax_flushes = 0;
+    check(bcache_sync_owned(&vast, 7) == 0 && writes_made == 3 && writes_lba[2] == 70 * 8,
+          "an owned `after` follows every `first` of the device marked before it, whoever owns it");
+    check(writes_unflushed(3) && writes_flushes[0] == 0 && writes_flushes[1] == 0 &&
+              writes_flushes[2] == 1 && blockmax_flushes == 1,
+          "with one flush between them and it, which serves both");
+    check(dirty_now(&vast, 91), "and leaves the rest");
+    check(dirty_now(&vast, 92), "and a `first` marked after it");
+    dirty_for(&vast, 93, 7, BCACHE_ORDER_FIRST);
+    writes_made = 0;
+    check(bcache_sync_owned(&vast, 7) == 0 && writes_made == 1 && writes_lba[0] == 93 * 8 &&
+              writes_flags[0] == 0,
+          "a `first` of the owner's own is written with the flush");
+}
+
 /**
  * Check `bcache_sync_owned` beside a large dirty neighbour, on `vast` made a
  * write-through disk.
@@ -723,9 +763,7 @@ static void owned_mark_rows(void)
  * 250, more than a sync's stack batch. The owned sync makes two requests,
  * which hold only 7's blocks though 53 lies between and a run could cross
  * it, no flush, and leaves 9's blocks dirty. A plain mark keeps a tag, the
- * last tag stands, and a write clears it. An `after` of the owner's goes
- * after the firsts of other owners marked before it, which keep their flush,
- * and not after one marked later.
+ * last tag stands, and a write clears it.
  */
 static void owned_rows(void)
 {
@@ -754,20 +792,7 @@ static void owned_rows(void)
     check(bcache_sync(&vast) == 0 && writes_made == 4 && !dirty_now(&vast, 250),
           "and a sync of the device writes the rest, in runs of up to half the cache");
     owned_mark_rows();
-
-    dirty_for(&vast, 80, 9, BCACHE_ORDER_FIRST);
-    dirty_for(&vast, 90, 0, BCACHE_ORDER_FIRST);
-    dirty_for(&vast, 70, 7, BCACHE_ORDER_AFTER);
-    dirty_for(&vast, 91, 9, 0);
-    dirty_for(&vast, 92, 9, BCACHE_ORDER_FIRST);
-    writes_made = 0;
-    watch_blk = 80;
-    watch_flags = BLOCK_REQ_NOFLUSH;
-    check(bcache_sync_owned(&vast, 7) == 0 && writes_made == 3 && writes_lba[2] == 70 * 8,
-          "an owned `after` follows every `first` of the device marked before it, whoever owns it");
-    check(watch_flags == 0 && dirty_now(&vast, 91), "with its flush, and leaves the rest");
-    check(dirty_now(&vast, 92), "and a `first` marked after it");
-    watch_blk = 0;
+    owned_order_rows();
     bcache_sync(&vast);
     vast.flags &= ~BLOCK_WRITE_THROUGH;
     bcache_invalidate(&vast);
@@ -776,9 +801,9 @@ static void owned_rows(void)
 /**
  * Check `bcache_sync_block`, the write of one shared block, on `vast` made a
  * write-through disk. An `after` goes after the device's firsts marked
- * before it, which go with the disk's flush, so none comes between, and the
- * neighbours stay dirty; a
- * clean block and one not in the cache write nothing; a `first` keeps the
+ * before it, which are written without the disk's flush, with one flush
+ * between them and it, and the neighbours stay dirty; a clean block and one
+ * not in the cache write nothing; a `first` written for itself keeps the
  * disk's flush and a plain block has none; a failed write answers its errno
  * and stays dirty, and a block the caller holds panics.
  */
@@ -797,7 +822,9 @@ static void shared_rows(void)
           "a shared `after` is written after the device's firsts, in a run");
     check(last_write_count == 8 && !dirty_now(&vast, 20) && dirty_now(&vast, 21),
           "alone, with its neighbour left dirty");
-    check(blockmax_flushes == 0, "with no flush of its own, its firsts written with theirs");
+    check(writes_unflushed(2) && writes_flushes[0] == 0 && writes_flushes[1] == 1 &&
+              blockmax_flushes == 1,
+          "with one flush between them and it, and none with a write");
     writes_made = 0;
     blockmax_flushes = 0;
     check(bcache_sync_block(&vast, 20) == 0 && bcache_sync_block(&vast, 300) == 0 &&
@@ -845,6 +872,45 @@ static void shared_rows(void)
     bcache_sync(&vast);
     bcache_invalidate(&vast);
     panic_row(sync_block_it, 0, "a sync while holding", "a write of a block the caller holds");
+}
+
+/**
+ * Check `bcache_settle` on `vast`: an `after` whose holder gives the count
+ * at which it went dirty is clean and in no place, and a sync then writes
+ * nothing of it; one given another count, a block of no place and a `first`
+ * stay dirty and are written by the sync.
+ */
+static void settle_rows(void)
+{
+    struct bbuf *b;
+    uint64_t at;
+
+    bcache_invalidate(&vast);
+    dirty_for(&vast, 50, 0, BCACHE_ORDER_AFTER);
+    at = bcache_dirtied(&vast, 50);
+    b = bcache_get(&vast, 50);
+    check(at != 0 && b && bcache_settle(b, at + 1) == 0 && b->dirty,
+          "an `after` given another count than its own stays dirty");
+    check(bcache_settle(b, at) == 1 && !b->dirty && b->order == 0,
+          "and given its own is clean and in no place");
+    bcache_release(b);
+    dirty_for(&vast, 51, 0, 0);
+    dirty_for(&vast, 52, 0, BCACHE_ORDER_FIRST);
+    b = bcache_get(&vast, 51);
+    check(bcache_settle(b, bcache_dirtied(&vast, 51)) == 0 && b->dirty,
+          "a block of no place stays dirty");
+    bcache_release(b);
+    b = bcache_get(&vast, 52);
+    check(bcache_settle(b, bcache_dirtied(&vast, 52)) == 0 && b->dirty, "and so does a `first`");
+    bcache_release(b);
+    writes_made = 0;
+    check(bcache_sync(&vast) == 0 && writes_made >= 1 && !dirty_now(&vast, 51) &&
+              !dirty_now(&vast, 52),
+          "and a sync writes them and not the settled block");
+    for (at = 0; at < (uint64_t)writes_made && at < 8; at++) {
+        check(writes_lba[at] != 50 * 8, "no write of the settled block");
+    }
+    bcache_invalidate(&vast);
 }
 
 /** Name blocks 40 and 41 of `last_rows` as those a sync writes last. */
@@ -971,6 +1037,57 @@ static int table_names_7(void *arg, uint64_t blk, uint64_t owner)
 {
     (void)arg;
     return (blk == 40 || blk == 42) && owner == 7;
+}
+
+/* What `table_names_by` answers for owner 7's blocks. */
+static int names_7 = BCACHE_NAMES_NEW;
+
+/** Answer `names_7` for owner 7's blocks in blocks 40 and 42, else 0. */
+static int table_names_by(void *arg, uint64_t blk, uint64_t owner)
+{
+    return table_names_7(arg, blk, owner) ? names_7 : 0;
+}
+
+/**
+ * Check on `vast` made a write-through disk the flush before a table block
+ * whose file an fsync has written: the data block is answered without the
+ * flush while its names are new, and they are old (BCACHE_NAMES_OLD) when the
+ * table block is written, which has one flush before it all the same. A
+ * dirty block of the owner stays behind then, as one overwritten in place,
+ * and a block of another owner written without the flush asks for none.
+ */
+static void names_old_rows(void)
+{
+    bcache_invalidate(&vast);
+    bcache_sync_last(&vast, table_block, table_names_by, 0);
+    vast.flags |= BLOCK_WRITE_THROUGH;
+    check(bcache_flush(&vast) == 0, "a flush covers what came before");
+    names_7 = BCACHE_NAMES_NEW;
+    dirty_for(&vast, 50, 7, 0);
+    dirty_for(&vast, 40, 0, 0);
+    writes_made = 0;
+    blockmax_flushes = 0;
+    check(bcache_sync_owned(&vast, 7) == 0 && writes_made == 1 && blockmax_flushes == 0,
+          "a file's new block is written without the flush");
+    names_7 = BCACHE_NAMES_OLD;
+    check(bcache_sync_block(&vast, 40) == 0 && writes_made == 2 && writes_lba[1] == 40 * 8 &&
+              writes_flushes[1] == 1 && blockmax_flushes == 1,
+          "and its table block has the flush before it once its names are old");
+
+    dirty_for(&vast, 51, 7, 0);
+    dirty_for(&vast, 52, 9, 0);
+    dirty_for(&vast, 40, 0, 0);
+    check(bcache_flush(&vast) == 0 && bcache_sync_owned(&vast, 9) == 0,
+          "another owner's block is written without the flush");
+    writes_made = 0;
+    blockmax_flushes = 0;
+    check(bcache_sync_block(&vast, 40) == 0 && writes_made == 1 && blockmax_flushes == 0 &&
+              dirty_now(&vast, 51),
+          "the table block needs no flush for it, and leaves the block overwritten in place");
+    vast.flags &= ~BLOCK_WRITE_THROUGH;
+    bcache_sync(&vast);
+    bcache_sync_last(&vast, 0, 0, 0);
+    bcache_invalidate(&vast);
 }
 
 /**
@@ -1547,25 +1664,12 @@ static void sort_rows(void)
     bcache_set_limit(BCACHE_BUFFERS);
 }
 
-/** Whether each of the first `n` writes went without the disk's flush. */
-static int writes_unflushed(int n)
-{
-    int i;
-
-    for (i = 0; i < n && i < 8; i++) {
-        if (writes_flags[i] != BLOCK_REQ_NOFLUSH) {
-            return 0;
-        }
-    }
-    return 1;
-}
-
 /**
  * Check `bcache_sync_block_ordered` on `vast` made a write-through disk. A
  * table block (`bcache_sync_last`) goes after the shared blocks dirtied
  * before it and a pointer block after the data and the indirect block
- * below it, every request without the flush and no flush made, leaving a
- * block dirtied after.
+ * below it, every request without the flush and one flush before each block
+ * that names others, leaving a block dirtied after.
  */
 static void ordered_rows(void)
 {
@@ -1582,8 +1686,9 @@ static void ordered_rows(void)
               writes_lba[0] == 30 * 8 && writes_lba[writes_made - 1] == 40 * 8 &&
               !dirty_now(&vast, 31) && !dirty_now(&vast, 21) && dirty_now(&vast, 24),
           "an ordered table block is written after the blocks dirtied before it");
-    check(blockmax_flushes == 0 && writes_unflushed(writes_made),
-          "with no flush before, between or with its writes");
+    check(blockmax_flushes == 1 && writes_flushes[writes_made - 2] == 0 &&
+              writes_flushes[writes_made - 1] == 1 && writes_unflushed(writes_made),
+          "with one flush, between them and it, and none with a write");
     bcache_sync_last(&vast, 0, 0, 0);
     bcache_sync(&vast);
 
@@ -1595,7 +1700,9 @@ static void ordered_rows(void)
     check(bcache_sync_block_ordered(&vast, 50) == 0 && writes_made == 3 &&
               writes_lba[0] == 72 * 8 && writes_lba[1] == 61 * 8 && writes_lba[2] == 50 * 8,
           "an ordered pointer block goes after the data and the indirect block below it");
-    check(blockmax_flushes == 0 && writes_unflushed(3), "each without the flush");
+    check(writes_flushes[0] == 0 && writes_flushes[1] == 1 && writes_flushes[2] == 2 &&
+              blockmax_flushes == 2 && writes_unflushed(3),
+          "with a flush before each of the two that name others, and none with a write");
 
     vast.flags &= ~BLOCK_WRITE_THROUGH;
     bcache_sync(&vast);
@@ -1664,8 +1771,9 @@ static void first_in_flush(void)
 /**
  * Check on `vast` made a write-through disk that an `after` is flushed
  * before only while a `first` of the device was answered without the
- * flush since the last flush began: not after a flush, nor after firsts
- * written with the flush, but after an ordered `first`.
+ * flush since the last flush began: not after a flush, nor after a `first`
+ * written with the flush, but after one its own write puts on the device
+ * and after an ordered `first`.
  */
 static void flush_skip_rows(void)
 {
@@ -1676,8 +1784,17 @@ static void flush_skip_rows(void)
     writes_made = 0;
     blockmax_flushes = 0;
     check(bcache_sync_block(&vast, 27) == 0 && writes_made == 2 && writes_lba[0] == 35 * 8 &&
-              writes_lba[1] == 27 * 8 && writes_flags[0] == 0 && blockmax_flushes == 0,
-          "an `after` whose firsts went with the flush is written without one");
+              writes_lba[1] == 27 * 8 && writes_unflushed(2) && writes_flushes[0] == 0 &&
+              writes_flushes[1] == 1 && blockmax_flushes == 1,
+          "an `after` that puts its `first` on the device has one flush between them");
+    dirty_for(&vast, 35, 0, BCACHE_ORDER_FIRST);
+    dirty_for(&vast, 27, 0, BCACHE_ORDER_AFTER);
+    writes_made = 0;
+    blockmax_flushes = 0;
+    check(bcache_sync_block(&vast, 35) == 0 && bcache_sync_block(&vast, 27) == 0 &&
+              writes_made == 2 && writes_lba[0] == 35 * 8 && writes_lba[1] == 27 * 8 &&
+              writes_flags[0] == 0 && blockmax_flushes == 0,
+          "an `after` whose `first` went with the flush is written without one");
     dirty_for(&vast, 28, 0, BCACHE_ORDER_AFTER);
     writes_made = 0;
     check(bcache_sync_block_ordered(&vast, 28) == 0 && writes_made == 1 && blockmax_flushes == 0 &&
@@ -2067,12 +2184,14 @@ static void writeback_rows(void)
 {
     owned_rows();
     shared_rows();
+    settle_rows();
     ordered_rows();
     ordered_flush_rows();
     flush_skip_rows();
     last_rows();
     waiting_rows();
     follow_rows();
+    names_old_rows();
     pointer_order_rows();
     pointer_wait_rows();
     reserve_rows();

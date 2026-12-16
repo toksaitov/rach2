@@ -1,0 +1,628 @@
+# The desktop of the installed system: Xfce 4.20 on the labwc Wayland
+# compositor, as the GNU root has it, with D-Bus, PipeWire, WirePlumber, the
+# portals and a login window. Rach2 has no virtual terminals, which every
+# display manager of NixOS needs, so the login is this module's own: a
+# greeter on seat0 and a service of root's that checks its password.
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+let
+  cfg = config.rach2.desktop;
+
+  # The GNU root's Xfce, whose defaults this desktop shares.
+  gnuXfce = ../../vendor/gnu/desktops/xfce;
+  gnuDesktop = ../../vendor/gnu/desktop/root;
+  defaults = "${gnuXfce}/root/etc/xdg/rach2-xfce";
+
+  python = pkgs.python3.withPackages (ps: [
+    ps.pygobject3
+    ps.python-pam
+  ]);
+  # The libraries the login window's GTK reaches through introspection.
+  typelibs = lib.makeSearchPath "lib/girepository-1.0" (
+    map lib.getLib [
+      pkgs.at-spi2-core
+      pkgs.gdk-pixbuf
+      pkgs.glib
+      pkgs.gobject-introspection
+      pkgs.gtk3
+      pkgs.harfbuzz
+      pkgs.pango
+    ]
+  );
+
+  # The six wallpapers of the GNU root, at the path its Xfce defaults name.
+  wallpapers = pkgs.runCommand "rach2-wallpapers" { } ''
+    mkdir -p $out/share/backgrounds
+    cp -r ${gnuDesktop + "/usr/share/backgrounds/rach2"} $out/share/backgrounds/rach2
+  '';
+
+  # The theme Rach2: Greybird's dark theme with its blue turned to the
+  # wallpapers' terracotta, made by the GNU root's own script in a tree laid
+  # out as that root, and labwc's frames of the same colours.
+  theme = pkgs.runCommand "rach2-theme" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+    tree=$TMPDIR/tree
+    mkdir -p $tree/usr/bin $tree/usr/share/themes
+    touch $tree/usr/bin/xfce4-session
+    cp -r ${pkgs.greybird}/share/themes/Greybird-dark $tree/usr/share/themes/
+    chmod -R u+w $tree
+    sh ${gnuXfce + "/install.sh"} $tree
+    mkdir -p $out/share/themes
+    cp -r $tree/usr/share/themes/Rach2 $out/share/themes/
+    cp -r ${gnuXfce + "/root/usr/share/themes/Rach2"}/. $out/share/themes/Rach2/
+
+    # The icon theme Rach2: Adwaita, and the full-colour icons that Adwaita
+    # moved to AdwaitaLegacy, such as the menu's categories. GTK looks for
+    # every name of an icon, its symbolic one too, in each theme of the chain
+    # in turn, so for a name that Adwaita keeps only as symbolic it finds
+    # Adwaita's before AdwaitaLegacy's; the menu and Thunar's side pane draw
+    # such an icon as it is, dark on the dark theme. So Rach2 holds itself
+    # AdwaitaLegacy's icon of each name that Adwaita has no colour icon for.
+    adwaita=${pkgs.adwaita-icon-theme}/share/icons/Adwaita
+    legacy=${pkgs.adwaita-icon-theme-legacy}/share/icons/AdwaitaLegacy
+    icons=$out/share/icons/Rach2
+    find $adwaita \( -name '*.png' -o -name '*.svg' \) ! -name '*-symbolic.*' |
+        sed 's|.*/||; s|\.[^.]*$||' | sort -u > $TMPDIR/colour
+    # The directories that AdwaitaLegacy's index names; GTK skips the rest.
+    for dir in $(sed -n 's/^Directories=//p' $legacy/index.theme | tr , ' '); do
+        for f in $legacy/$dir/*.png; do
+            n=''${f##*/}
+            [ -e "$f" ] || continue
+            grep -qxF "''${n%.png}" $TMPDIR/colour && continue
+            mkdir -p $icons/$dir
+            ln -s $f $icons/$dir/
+        done
+    done
+    test -e $icons/32x32/legacy/preferences-desktop-locale.png
+    test ! -e $icons/32x32/places/user-home.png
+    dirs=$(cd $icons && find . -mindepth 2 -type d | sed 's|^\./||' | sort | paste -sd, -)
+    {
+        printf '%s\n' '[Icon Theme]' 'Name=Rach2' \
+            'Comment=Adwaita with its legacy full-colour icons' \
+            'Inherits=Adwaita,AdwaitaLegacy,hicolor' "Directories=$dirs" ""
+        # The sections of AdwaitaLegacy's directories, which name their sizes.
+        awk '/^\[/ { p = $0 != "[Icon Theme]" } p' $legacy/index.theme
+    } > $icons/index.theme
+  '';
+
+  # The library of the desktop's menus, which watches the links to the
+  # programs' entries, so that a program installed or removed while a session
+  # is open comes into its menus or goes; garcon-links.patch says why. The
+  # panel loads the Whisker Menu in its own process, where the library of one
+  # name is loaded once, so each package that uses it there gets this one, and
+  # so does xfdesktop, for the menu of the desktop's background.
+  garcon = pkgs.garcon.overrideAttrs (old: {
+    pname = "rach2-garcon";
+    patches = (old.patches or [ ]) ++ [ ./garcon-links.patch ];
+  });
+  xfdesktop = (pkgs.xfdesktop.override { inherit garcon; }).overrideAttrs {
+    pname = "rach2-xfdesktop";
+  };
+  whiskerMenu =
+    (pkgs.xfce4-whiskermenu-plugin.override {
+      inherit garcon;
+      xfce4-panel = xfcePanel;
+    }).overrideAttrs
+      (old: {
+        pname = "rach2-xfce4-whiskermenu-plugin";
+        patches = (old.patches or [ ]) ++ [ ./whisker-icons.patch ];
+      });
+
+  # Xfce's panel, which takes the keyboard only once the pointer is on it, so
+  # that the dock, showing again when a window opens over a maximized one,
+  # leaves the keys to that window; panel-keyboard.patch says why. It takes
+  # the place of NixOS's panel, whose library the plugins load in it, and its
+  # name makes it one of the project's own packages, which the cache serves.
+  xfcePanel = (pkgs.xfce4-panel.override { inherit garcon; }).overrideAttrs (old: {
+    pname = "rach2-xfce4-panel";
+    patches = (old.patches or [ ]) ++ [
+      ./panel-keyboard.patch
+      ./panel-launcher-translations.patch
+    ];
+  });
+  pulsePlugin = pkgs.xfce4-pulseaudio-plugin.overrideAttrs (old: {
+    pname = "rach2-xfce4-pulseaudio-plugin";
+    patches = (old.patches or [ ]) ++ [ ./panel-rdp-playback.patch ];
+  });
+
+  # The GNU root's panel less its Wi-Fi button, whose window this system
+  # does not have, and with the user menu's Switch User hidden, since no
+  # display manager serves it. The menu's items are the actions plugin's
+  # defaults of Xfce 4.20, in their order.
+  actions = lib.concatMapStrings (item: ''\n        <value type="string" value="${item}"/>'') [
+    "+lock-screen"
+    "-switch-user"
+    "+separator"
+    "+suspend"
+    "-hibernate"
+    "-hybrid-sleep"
+    "-separator"
+    "+shutdown"
+    "-restart"
+    "+separator"
+    "+logout"
+  ];
+  panel = pkgs.runCommand "rach2-xfce-panel.xml" { } ''
+    sed -e '/<value type="int" value="20"\/>/d' \
+        -e '/<property name="plugin-20"/,/^    <\/property>/d' \
+        -e 's|^\(    <property name="plugin-10" type="string" value="actions"\)/>$|\1>\n      <property name="items" type="array">${actions}\n      </property>\n    </property>|' \
+        ${defaults + "/xfce4/panel/default.xml"} > $out
+    ! grep -q 'rach2-wifi' $out
+    grep -q '"-switch-user"' $out
+  '';
+
+  # What comes first in the session's XDG_DATA_DIRS: menu entries marked
+  # hidden, each of which takes the place of a package's by its id. The
+  # system has no mail reader. Xfce's settings of the keyboard, the mouse and
+  # accessibility work on X11 alone and open nothing in this Wayland session.
+  # Foot's client needs its server, which has no window of its own.
+  hidden = [
+    "foot-server"
+    "footclient"
+    "xfce-keyboard-settings"
+    "xfce-mouse-settings"
+    "xfce4-accessibility-settings"
+  ];
+  data = pkgs.runCommand "rach2-xfce-data" { } ''
+    mkdir -p $out/share/applications
+    cp ${gnuDesktop + "/usr/share/rach2-desktop/applications/xfce4-mail-reader.desktop"} \
+        $out/share/applications/xfce4-mail-reader.desktop
+    for id in ${lib.escapeShellArgs hidden}; do
+        printf '%s\n' '[Desktop Entry]' 'Type=Application' "Name=$id" 'Exec=false' \
+            'Hidden=true' > $out/share/applications/$id.desktop
+    done
+  '';
+  # The Settings Manager's wrapper puts xfce4-settings' own entries before
+  # the session's, so it lists them all; it takes this menu, its own less
+  # the hidden entries in each of its submenus, from XDG_CONFIG_DIRS first.
+  settingsMenu =
+    let
+      files = lib.concatMapStrings (id: "<Filename>${id}.desktop</Filename>") hidden;
+    in
+    pkgs.runCommand "xfce-settings-manager.menu" { } ''
+      sed 's|</Menu>|<Exclude>${files}</Exclude></Menu>|' \
+          ${pkgs.xfce4-settings}/etc/xdg/menus/xfce-settings-manager.menu > $out
+      test "$(grep -c '<Exclude><Filename>' $out)" = "$(grep -c '<Menu>' $out)"
+    '';
+
+  launcher = pkgs.writeShellScript "rach2-xfce" ''
+    export XDG_DATA_DIRS="${data}/share''${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}"
+    exec ${pkgs.runtimeShell} ${./rach2-xfce} "$@"
+  '';
+
+  # The step of every Xfce session, at the machine and over the remote
+  # desktop, that marks a dark theme as dark for the portals.
+  darkScheme = pkgs.writeShellScript "rach2-dark-scheme" ''
+    exec ${pkgs.runtimeShell} ${./dark-scheme}
+  '';
+
+  # Labwc for the login window: one client, no menu, no key that starts a
+  # program, and the desktop's theme and cursor.
+  greeterConfig = pkgs.runCommand "rach2-greeter-labwc" { } ''
+    mkdir -p $out
+    cp ${gnuDesktop + "/etc/xdg/rach2-greeter/rc.xml"} $out/rc.xml
+    cp ${gnuDesktop + "/etc/xdg/rach2-greeter/environment"} $out/environment
+  '';
+  greeter = pkgs.writeShellScript "rach2-greeter" ''
+    export GI_TYPELIB_PATH=${typelibs}
+    export PYTHONPATH=${gnuDesktop + "/usr/lib/rach2"}
+    export RACH2_GREETER_BACKGROUND=${wallpapers}/share/backgrounds/rach2/4-night.jpg
+    exec ${python}/bin/python3 ${./greeter.py}
+  '';
+
+  # The players of a video or a sound: VLC where its module is added, and
+  # else mpv, the first that is installed being taken.
+  players = [
+    "vlc.desktop"
+    "mpv.desktop"
+  ];
+  editor = "org.xfce.mousepad.desktop";
+
+  # What pam_systemd reads to make a graphical session on seat0, with no
+  # virtual terminal.
+  seat = class: {
+    XDG_SEAT = "seat0";
+    XDG_SESSION_CLASS = class;
+    XDG_SESSION_TYPE = "wayland";
+  };
+  # The console's boot, `rach2.desktop=console`, leaves the screen to the
+  # console's login and starts no graphical login of its own.
+  notConsole = "!rach2.desktop=console";
+  graphical = [
+    "dbus.socket"
+    "systemd-logind.service"
+    "systemd-user-sessions.service"
+  ];
+
+  loginctl = "${config.systemd.package}/bin/loginctl";
+  systemctl = "${config.systemd.package}/bin/systemctl";
+
+  # What seat0 shows at boot: the login window, or the session of the
+  # automatic login. A switch starts every unit that graphical.target wants
+  # and that does not run, and a session and the login window each stop the
+  # other; so graphical.target wants this script, which starts one of them
+  # only while neither runs.
+  first =
+    if cfg.autologin == null then
+      "desktop-greeter.service"
+    else
+      "desktop-session@${cfg.autologin}.service";
+  seatStart = pkgs.writeShellScript "rach2-desktop-seat" ''
+    busy=$(${systemctl} list-units --plain --no-legend \
+        --state=active,activating,reloading \
+        desktop-greeter.service 'desktop-session@*.service')
+    [ -n "$busy" ] || exec ${systemctl} start --no-block ${first}
+  '';
+
+  # sessionEnd ACCOUNT: end the logind sessions that desktop-session@ACCOUNT
+  # made, unless its launcher returned 0, which a logout gives. pam_systemd
+  # moves the launcher and every program of the session into the session's
+  # scope, out of the service, so a stop of the service, or a launcher that
+  # fails, leaves them running on the account's bus, where the next login's
+  # xfce4-session finds the old one and ends at once. It waits until each
+  # session's programs are gone, so that the next login finds none of them.
+  # First it clears the count of the login window's starts, whose limit is for
+  # a window that fails itself: without that, five sessions that end within a
+  # minute would be the last the window gives.
+  sessionEnd = pkgs.writeShellScript "rach2-desktop-session-end" ''
+    ${systemctl} reset-failed desktop-greeter.service 2> /dev/null || true
+    [ "''${EXIT_CODE-}" = exited ] && [ "''${EXIT_STATUS-}" = 0 ] && exit 0
+    for id in $(${loginctl} show-user "$1" -p Sessions --value 2> /dev/null); do
+        [ "$(${loginctl} show-session "$id" -p Service --value)" = desktop-session ] || continue
+        scope=$(${loginctl} show-session "$id" -p Scope --value)
+        ${loginctl} terminate-session "$id"
+        # Wait for the scope's stop, which logind has begun.
+        [ -z "$scope" ] || ${systemctl} stop "$scope" 2> /dev/null || true
+    done
+  '';
+in
+{
+  options.rach2.desktop = {
+    enable = lib.mkEnableOption "the desktop and its login window" // {
+      default = true;
+    };
+    autologin = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "desktop";
+      description = ''
+        The account whose session starts at boot with no password asked.
+        The login window comes when it logs out. Null, the default, shows
+        the login window at boot.
+      '';
+    };
+  };
+
+  config = lib.mkIf cfg.enable (
+    lib.mkMerge [
+      {
+        services.xserver.desktopManager.xfce = {
+          enable = true;
+          enableWaylandSession = true;
+          # X11's window manager and screen saver; labwc and swaylock serve
+          # here.
+          enableXfwm = false;
+          enableScreensaver = false;
+        };
+        environment.xfce.excludePackages = [
+          pkgs.garcon
+          pkgs.xfce4-panel
+          pkgs.xfce4-pulseaudio-plugin
+          pkgs.xfdesktop
+          # Its picture and its controls are two windows under Wayland; mpv,
+          # below, plays in one.
+          pkgs.parole
+        ];
+        programs.labwc.enable = true;
+        programs.xwayland.enable = true;
+        programs.firefox.enable = true;
+        hardware.graphics.enable = true;
+
+        services.pipewire = {
+          enable = true;
+          alsa.enable = true;
+          pulse.enable = true;
+          wireplumber.enable = true;
+        };
+        security.rtkit.enable = true;
+
+        # XApp's portal, which nixpkgs' Xfce adds, ends with the session as the
+        # others do; its own unit does not say so.
+        systemd.user.services.xdg-desktop-portal-xapp = {
+          overrideStrategy = "asDropin";
+          partOf = [ "graphical-session.target" ];
+          after = [ "graphical-session.target" ];
+        };
+
+        # The GNU root's choice: the gtk backend, and portal-wlr for the screen,
+        # which asks with slurp which output to share.
+        xdg.portal.config.xfce = {
+          default = [ "gtk" ];
+          "org.freedesktop.impl.portal.ScreenCast" = [ "wlr" ];
+          "org.freedesktop.impl.portal.Screenshot" = [ "wlr" ];
+        };
+
+        environment.systemPackages = [
+          pkgs.adwaita-icon-theme-legacy
+          pkgs.file-roller
+          pkgs.foot
+          # Without yt-dlp, which the wrapped mpv brings with 250 MB.
+          pkgs.mpv-unwrapped
+          pkgs.slurp
+          pkgs.swaylock
+          pkgs.xdg-utils
+          garcon
+          pulsePlugin
+          theme
+          wallpapers
+          whiskerMenu
+          xfcePanel
+          xfdesktop
+        ];
+        security.pam.services.swaylock = { };
+
+        # What a double click opens where more than one program names the type,
+        # since the choice then falls to the order of their entries' names, or
+        # where none does, as for a PDF, whose Firefox says nothing of it. NixOS
+        # writes a line for each type that a pattern matches in shared-mime-info.
+        # Every type that descends from text/plain comes to the text editor
+        # unless a program names that type itself, as LibreOffice names CSV; the
+        # scripts below descend from application/x-executable alone. Every type
+        # that descends from application/zip comes to File Roller unless a
+        # program names it, as LibreOffice names its documents.
+        xdg.mime = {
+          defaultApplications = {
+            "application/mxf" = players;
+            "application/ogg" = players;
+            "application/pdf" = "firefox.desktop";
+            # Media that mpv names outside audio/ and video/: playlists, cue
+            # sheets, streams and Matroska's generic type.
+            "application/sdp" = players;
+            "application/smil+xml" = players;
+            "application/vnd.apple.mpegurl" = players;
+            "application/vnd.ms-asf" = players;
+            "application/vnd.rn-realmedia" = players;
+            "application/x-cue" = players;
+            "application/x-matroska" = players;
+            "application/x-shorten" = players;
+            "application/zip" = "org.gnome.FileRoller.desktop";
+            "audio/*" = players;
+            "inode/directory" = "thunar.desktop";
+            "text/plain" = editor;
+            "text/x-*awk" = editor;
+            "text/x-csh" = editor;
+            "text/x-sed" = editor;
+            "text/x-shellscript" = editor;
+            "video/*" = players;
+          };
+          # Firefox among the programs that Open With recommends.
+          addedAssociations."application/pdf" = "firefox.desktop";
+        };
+
+        environment.etc = {
+          "xdg/rach2-xfce/labwc/rc.xml".source = defaults + "/labwc/rc.xml";
+          "xdg/rach2-xfce/labwc/rc.xml.former".source = defaults + "/labwc/rc.xml.former";
+          "xdg/rach2-xfce/labwc/environment".source = defaults + "/labwc/environment";
+          "xdg/rach2-xfce/labwc/autostart".source = defaults + "/labwc/autostart";
+          "xdg/rach2-xfce/xfce4/panel/default.xml".source = panel;
+          "xdg/rach2-xfce/xfce4/whiskermenu/defaults.rc".source = defaults + "/xfce4/whiskermenu/defaults.rc";
+          "xdg/rach2-xfce/menus/xfce-settings-manager.menu".source = settingsMenu;
+          "xdg/rach2-xfce/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml".source =
+            defaults + "/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml";
+          "xdg/rach2-xfce/xfce4/xfconf/xfce-perchannel-xml/xfce4-terminal.xml".text = ''
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!-- Lighten both blues for contrast on the terminal's black background. -->
+            <channel name="xfce4-terminal" version="1.0">
+              <property name="color-palette" type="string" value="#000000;#aa0000;#00aa00;#aa5500;#5c85d6;#aa00aa;#00aaaa;#aaaaaa;#555555;#ff5555;#55ff55;#ffff55;#8bb5ff;#ff55ff;#55ffff;#ffffff"/>
+            </channel>
+          '';
+          "xdg/rach2-xfce/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml".text = ''
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!-- The theme of a new account: Rach2, which the GNU root's
+                 install.sh makes from Greybird's dark theme, and Adwaita's
+                 icons with their legacy full-colour ones. -->
+            <channel name="xsettings" version="1.0">
+              <property name="Net" type="empty">
+                <property name="ThemeName" type="string" value="Rach2"/>
+                <property name="IconThemeName" type="string" value="Rach2"/>
+              </property>
+            </channel>
+          '';
+          "xdg/rach2-xfce/xfce4/xfconf/xfce-perchannel-xml/xfce4-session.xml".text = ''
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!-- Lock Screen runs swaylock, through xflock4. A logout runs
+                 nothing of Xfce's own, whose default has the session's
+                 programs killed together, the compositor among them, before
+                 rach2-xfce has stopped the portals. -->
+            <channel name="xfce4-session" version="1.0">
+              <property name="general" type="empty">
+                <property name="WaylandLogoutCommand" type="string" value="true"/>
+                <property name="LockCommand" type="string" value="swaylock -f -c 121729"/>
+              </property>
+            </channel>
+          '';
+          "xdg/rach2-xfce/xfce4/helpers.rc".source = gnuDesktop + "/etc/xdg/rach2-desktop/xfce4/helpers.rc";
+          "xdg/rach2-xfce/dark-scheme".source = darkScheme;
+          "xdg/xdg-desktop-portal-wlr/XFCE".source = gnuXfce + "/root/etc/xdg/xdg-desktop-portal-wlr/XFCE";
+          # Mesa otherwise keeps each shader in a file of its own, written
+          # beside its place and renamed into it. Some fifty of them at an
+          # account's first login each cost a flush of the disk while the
+          # desktop's other programs wait for theirs.
+          "rach2/session.d/30-mesa".text = ''
+            export MESA_DISK_CACHE_DATABASE=true
+          '';
+          # mpv refuses a renderer in software, Mesa's llvmpipe and lavapipe,
+          # unless told, and then shows a black picture on a machine with no
+          # GPU, as the reference and a QEMU guest are.
+          "mpv/mpv.conf".text = ''
+            gpu-sw=yes
+          '';
+        };
+        # The GNU root's Xfce defaults name the wallpaper by this path.
+        systemd.tmpfiles.settings.rach2-desktop."/usr/share/backgrounds/rach2"."L+".argument =
+          "${wallpapers}/share/backgrounds/rach2";
+
+        users.users.desktop = {
+          isNormalUser = true;
+          uid = 1001;
+          description = "Desktop";
+          # The GNU root's groups for it; kvm reaches udmabuf, which lends a
+          # memfd's pages to the GPU.
+          extraGroups = [
+            "audio"
+            "input"
+            "kvm"
+            "render"
+            "video"
+          ];
+        };
+        # The login window's account, which owns nothing of a user's.
+        users.users.greeter = {
+          isSystemUser = true;
+          group = "greeter";
+          home = "/var/lib/rach2-greeter";
+          createHome = true;
+          extraGroups = [
+            "input"
+            "render"
+            "video"
+          ];
+        };
+        users.groups.greeter = { };
+
+        security.pam.services = {
+          desktop-session.startSession = true;
+          desktop-greeter.startSession = true;
+          # The stack that checks a password at the login window.
+          desktop-login = { };
+          # The stack through which the login service gives that password to
+          # the account's gnome-keyring-daemon: pam_unix checks it again and
+          # makes it the token that pam_gnome_keyring passes on.
+          desktop-keyring.text =
+            let
+              unix = "${config.security.pam.package}/lib/security/pam_unix.so";
+            in
+            ''
+              account required ${unix}
+              auth requisite ${unix}
+              auth required ${pkgs.gnome-keyring}/lib/security/pam_gnome_keyring.so
+            '';
+        };
+
+        # An account's session: a login on seat0, as the account, that ends when
+        # the user logs out, and then gives the seat back to the login window.
+        systemd.services."desktop-session@" = {
+          description = "Xfce session of %i";
+          wants = [ "dbus.socket" ];
+          after = graphical ++ [
+            "accounts-daemon.service"
+            "desktop-greeter.service"
+          ];
+          conflicts = [ "desktop-greeter.service" ];
+          unitConfig = {
+            ConditionKernelCommandLine = notConsole;
+            OnSuccess = "desktop-greeter.service";
+            OnFailure = "desktop-greeter.service";
+          };
+          environment = seat "user" // {
+            XDG_SESSION_DESKTOP = "xfce";
+            XDG_CURRENT_DESKTOP = "XFCE";
+          };
+          serviceConfig = {
+            User = "%i";
+            PAMName = "desktop-session";
+            WorkingDirectory = "~";
+            # pam_systemd gives a session on a seat the ambient capability
+            # CAP_WAKE_ALARM, which every program of the session would hold
+            # and with which bubblewrap refuses to start; its option for the
+            # set takes no empty list, so the session gives it up here. The
+            # login shell gives the session the environment of a login.
+            ExecStart = "${pkgs.util-linux}/bin/setpriv --inh-caps=-all --ambient-caps=-all -- ${pkgs.runtimeShell} -lc 'exec ${launcher}'";
+            # What the session prints, by the launcher's name, not setpriv's.
+            SyslogIdentifier = "rach2-xfce";
+            # As root, which may end any session.
+            ExecStopPost = "+${sessionEnd} %i";
+          };
+          restartIfChanged = false;
+        };
+
+        systemd.services.desktop-seat = {
+          description = "Login window or automatic login at boot";
+          wantedBy = [ "graphical.target" ];
+          unitConfig.ConditionKernelCommandLine = notConsole;
+          serviceConfig = {
+            Type = "oneshot";
+            ExecStart = seatStart;
+          };
+        };
+
+        # A login on the console, which logind puts on seat0 in front of the
+        # login window or the desktop, gives the seat back to them; front.py
+        # says why and to which session.
+        systemd.services.desktop-front = {
+          description = "Login window or desktop kept in front of seat0";
+          wantedBy = [ "graphical.target" ];
+          wants = [ "dbus.socket" ];
+          after = graphical;
+          before = [ "desktop-seat.service" ];
+          unitConfig.ConditionKernelCommandLine = notConsole;
+          environment.GI_TYPELIB_PATH = typelibs;
+          serviceConfig = {
+            ExecStart = "${python}/bin/python3 ${./front.py}";
+            Restart = "always";
+          };
+        };
+
+        # The login window, alone on a labwc that starts nothing else.
+        systemd.services.desktop-greeter = {
+          description = "Login window";
+          wants = [ "dbus.socket" ];
+          after = graphical ++ [ "desktop-login.socket" ];
+          startLimitIntervalSec = 60;
+          startLimitBurst = 5;
+          unitConfig.ConditionKernelCommandLine = notConsole;
+          environment = seat "greeter" // {
+            XDG_SESSION_DESKTOP = "rach2-greeter";
+          };
+          serviceConfig = {
+            User = "greeter";
+            PAMName = "desktop-greeter";
+            WorkingDirectory = "~";
+            ExecStart = "${pkgs.runtimeShell} -lc 'exec labwc --config-dir ${greeterConfig} --session ${greeter}'";
+            Restart = "always";
+            RestartSec = 2;
+          };
+          restartIfChanged = false;
+        };
+
+        systemd.sockets.desktop-login = {
+          description = "Login service of the login window";
+          wantedBy = [ "sockets.target" ];
+          listenStreams = [ "/run/rach2-login/control" ];
+          socketConfig = {
+            Accept = true;
+            SocketGroup = "greeter";
+            SocketMode = "0660";
+            RemoveOnStop = true;
+          };
+        };
+        systemd.services."desktop-login@" = {
+          description = "Login check of the login window";
+          path = [ config.systemd.package ];
+          environment.RACH2_GREETER = "greeter";
+          serviceConfig = {
+            ExecStart = "${python}/bin/python3 ${./login.py}";
+            StandardInput = "socket";
+            StandardOutput = "journal";
+            StandardError = "journal";
+          };
+        };
+
+        systemd.defaultUnit = "graphical.target";
+      }
+    ]
+  );
+}

@@ -2,9 +2,12 @@
  * host-deps: rach2/sys/network/socket/genetlink.c rach2/sys/tick.c
  * host-deps: rach2/sys/network/socket/address.c rach2/sys/network/ip6/addr6.c
  * host-deps: rach2/sys/network/ip6/route6.c rach2/sys/network/route.c
+ * host-deps: rach2/sys/network/rule.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c
  * host-deps: rach2/sys/network/driver/netdev_room.c
+ * host-deps: tests/host/compat/ip_tx_none.c
+ * host-deps: rach2/sys/network/socket/sockfilter.c
  */
 #include "../../rach2/sys/network/socket/netlink.c"
 
@@ -73,6 +76,48 @@ struct netdev *netdev_at(int n)
         CHECK(lock_depth > 0);
     return n == 0 ? &card : 0;
 }
+/** The model has only the first network namespace, NULL. */
+const struct netns *net_ns_here(void)
+{
+    return 0;
+}
+/** The first namespace's interface `n`, as `netdev_at` gives it. */
+struct netdev *netdev_seen_at(int n)
+{
+    return netdev_at(n);
+}
+/** The first namespace's interface of index `index`. */
+struct netdev *netdev_seen_by_index(int index)
+{
+    int i;
+
+    for (i = 0; i < netdev_seen_count(); i++) {
+        if (netdev_at(i) && netdev_at(i)->index == index)
+            return netdev_at(i);
+    }
+    return 0;
+}
+/** The first namespace's `lo`. */
+struct netdev *netif_lo_of(const struct netns *ns)
+{
+    (void)ns;
+    return netdev_loopback();
+}
+/** The model has no other namespace to move an interface to. */
+int netdev_move(struct netdev *nd, const struct netns *to)
+{
+    (void)nd;
+    (void)to;
+    return -EINVAL;
+}
+/** The model has no process or descriptor that names a namespace. */
+int net_ns_named(int by_fd, uint32_t id, const struct netns **to)
+{
+    (void)by_fd;
+    (void)id;
+    (void)to;
+    return -ESRCH;
+}
 /** Report the physical carrier independently of administrative state. */
 int netdev_running(const struct netdev *nd)
 {
@@ -89,6 +134,48 @@ int netdev_mtu_ok(const struct netdev *nd, uint32_t mtu)
 int netdev_set_mtu(struct netdev *nd, uint32_t mtu)
 {
     nd->mtu = mtu;
+    return 0;
+}
+/** The first namespace, the model's only one. */
+struct netns init_netns;
+/** Every process of the model is in the first namespace. */
+struct ns_common *ns_of(const process_t *p, int kind)
+{
+    (void)p;
+    (void)kind;
+    return &init_netns.c;
+}
+/** The model counts no namespace's references. */
+void ns_put(struct ns_common *c)
+{
+    (void)c;
+}
+/** The model's requests act in its one namespace with no loan. */
+int net_ns_lend(struct netns *ns)
+{
+    (void)ns;
+    return 0;
+}
+/** End no loan; `net_ns_lend` makes none. */
+void net_ns_return(void)
+{}
+/** The model has no bridge to join. */
+int netdev_set_master(struct netdev *port, struct netdev *master)
+{
+    (void)port;
+    (void)master;
+    return -EOPNOTSUPP;
+}
+/** The model has no bridge to tell. */
+void netdev_port_changed(struct netdev *port)
+{
+    (void)port;
+}
+/** The model registers no kind of link. */
+const struct netdev_link_kind *netdev_link_kind_find(const char *name, uint32_t len)
+{
+    (void)name;
+    (void)len;
     return 0;
 }
 /** Store administrative state without altering carrier. */
@@ -127,6 +214,14 @@ uint64_t tick_count(void)
 }
 /** No IPv6 forwarding option is enabled in this model. */
 int nd6_conf_get(int which, int key, int32_t *value)
+{
+    (void)which;
+    (void)key;
+    *value = 0;
+    return 0;
+}
+/** No IPv4 forwarding option is enabled in this model. */
+int netconf4_conf_get(int which, int key, int32_t *value)
 {
     (void)which;
     (void)key;
@@ -308,6 +403,15 @@ int netdev_holds(const struct netdev *nd, uint32_t ip)
     return 0;
 }
 
+/** Model netdev_rename, which no request here reaches. */
+int netdev_rename(struct netdev *nd, const char *name, uint32_t len)
+{
+    (void)nd;
+    (void)name;
+    (void)len;
+    return -EOPNOTSUPP;
+}
+
 /** Model netdev_loopback with no addresses, routes or sockets. */
 struct netdev *netdev_loopback(void)
 {
@@ -348,12 +452,6 @@ uint32_t netdev_source(const struct netdev *nd, uint32_t hop, int scope)
     (void)nd;
     (void)hop;
     (void)scope;
-    return 0;
-}
-
-/** Model netif_ns_lo with no addresses, routes or sockets. */
-struct netdev *netif_ns_lo(void)
-{
     return 0;
 }
 

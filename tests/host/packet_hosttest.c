@@ -4,6 +4,8 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c rach2/sys/arch/x86/pit.c
  * host-deps: tests/host/compat/kirq_none.c tests/host/compat/spinlock_host.c
+ * host-deps: rach2/sys/network/net_hook.c rach2/sys/network/socket/address.c
+ * host-deps: rach2/sys/network/ip6/addr6.c
  *
  * A machine on a real network is handed whatever arrives, and what arrives is
  * not always well formed: a header cut short by a bad cable, a length field
@@ -155,6 +157,21 @@ void icmp_time_exceeded(const uint8_t *dgram, uint16_t len, uint8_t code)
     (void)dgram;
     (void)len;
     (void)code;
+}
+
+/** Send no ICMP fragmentation needed. */
+void icmp_frag_needed(const uint8_t *dgram, uint16_t len, uint32_t mtu)
+{
+    (void)dgram;
+    (void)len;
+    (void)mtu;
+}
+
+/** The model forwards on no interface. */
+int netconf4_forwarding(const struct netdev *nd)
+{
+    (void)nd;
+    return 0;
 }
 
 /* The first two bytes and the length of each UDP payload, in the order they
@@ -343,10 +360,9 @@ uint64_t tick_div64(uint64_t n, uint64_t d, uint64_t *rem)
 }
 
 /** Record and count a UDP datagram received; return 0. */
-int udp_rx(uint32_t src, uint32_t dst, const uint8_t *data, uint16_t len)
+int udp_rx(const uint8_t *iph, const uint8_t *data, uint16_t len)
 {
-    (void)src;
-    (void)dst;
+    (void)iph;
     if (to_udp < UDP_SEEN_MAX) {
         udp_seen[to_udp].number = len >= 2 ? (uint16_t)((data[0] << 8) | data[1]) : 0;
         udp_seen[to_udp].len = len;
@@ -367,12 +383,13 @@ void tcp_rx(uint32_t src, uint32_t dst, const uint8_t *data, uint16_t len)
 }
 
 /** Count a datagram offered to the raw sockets. */
-void raw_rx(uint8_t proto, const uint8_t *data, uint16_t len)
+int raw_rx(uint8_t proto, const uint8_t *data, uint16_t len)
 {
     (void)proto;
     (void)data;
     (void)len;
     to_raw++;
+    return 0;
 }
 
 /* ARP as the send rows see it: every address resolves while `arp_known` is
@@ -478,6 +495,23 @@ struct netdev *netdev_route_lookup(uint32_t dst, int ifindex, struct netdev_rt *
         r->src = nd->ip;
     }
     return nd;
+}
+
+/** The model's one table serves every packet mark. */
+struct netdev *netdev_route_lookup_mark(uint32_t dst, int ifindex, uint32_t mark,
+                                        struct netdev_rt *r)
+{
+    (void)mark;
+    return netdev_route_lookup(dst, ifindex, r);
+}
+
+/** The model routes a received datagram as one it sends. */
+struct netdev *netdev_route_input(uint32_t dst, uint32_t src, int iif, uint32_t mark,
+                                  struct netdev_rt *best)
+{
+    (void)src;
+    (void)iif;
+    return netdev_route_lookup_mark(dst, 0, mark, best);
 }
 
 /** The model has address-generated broadcasts only. */

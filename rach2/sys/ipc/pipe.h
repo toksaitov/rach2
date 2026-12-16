@@ -56,7 +56,11 @@ extern uint32_t pipe_max_size;
 struct pipe_page {
     uint32_t start;  /* the counter value of its first byte */
     uint16_t offset; /* that byte's offset in its page, Linux's buf->offset */
-    uint16_t merge;  /* nonzero when a later write's bytes may join it */
+    uint8_t merge;   /* nonzero when a later write's bytes may join it */
+    /* Nonzero for a packet, which a write through an end with O_DIRECT
+     * made and a read takes alone, dropping what its count leaves of it:
+     * Linux's PIPE_BUF_FLAG_PACKET. */
+    uint8_t packet;
 };
 
 /*
@@ -163,6 +167,20 @@ struct fd_entry;
  */
 int32_t fifo_attach(struct fd_entry *e, const void *mnt, uint64_t ino, int flags);
 
+/** Whether the descriptor `e` is an end of a pipe that pipe(2) made, not of
+ * a FIFO's. */
+int pipe_anonymous(const struct fd_entry *e);
+
+/**
+ * Make the fresh descriptor `e` a new end of the pipe whose end `src` is,
+ * one of pipe(2)'s, as an open of /proc/PID/fd/N opens it on Linux: a new
+ * description, for reading, writing or both as `flags` asks, whatever end
+ * `src` is, with O_NONBLOCK and O_CLOEXEC as `flags` ask, and with no wait
+ * for the other end. The caller holds `src`'s description, which keeps the
+ * pipe. Returns 0, or -EINVAL for the access mode 3 with `e` as it was.
+ */
+int32_t pipe_reopen(struct fd_entry *e, const struct fd_entry *src, int flags);
+
 /* The operations splice(2), tee(2) and sendfile(2) use on a pipe end, in
  * pipe.c. */
 
@@ -184,6 +202,17 @@ int pipe_is(const struct fd_entry *e);
  */
 int32_t pipe_splice_write(struct fd_entry *e, const char __user *buf, uint32_t count, int nonblock,
                           uint32_t src);
+
+/**
+ * Write the `count` bytes at `buf`, which a splice took from a source that
+ * cannot have them back, to the write end `e`, as `pipe_splice_write` does:
+ * all of them, for which it waits, whatever O_NONBLOCK says and through any
+ * signal but SIGKILL, when another writer took the room the splice had
+ * found. Returns `count`, or the fewer written before SIGKILL or the last
+ * reader's close, or -EPIPE, with SIGPIPE raised, -EINTR or another of
+ * `pipe_splice_write`'s errors when that was none.
+ */
+int32_t pipe_splice_finish(struct fd_entry *e, const char __user *buf, uint32_t count);
 
 struct kernel_iovec;
 

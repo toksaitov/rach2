@@ -21,6 +21,7 @@
 struct fd_entry;
 struct block_device;
 struct file_ops;
+struct vfs_xattr;
 
 /*
  * The st_dev of /dev and its devices. The KRFFS root's files report 0 and
@@ -28,6 +29,35 @@ struct file_ops;
  * (st_dev, st_ino), which ttyname compares, is no other file's.
  */
 #define DEVFS_FSID 5u
+
+/* The access a device policy is asked about, Linux's DEVCG_ACC_ bits. */
+#define DEVFS_ACC_MKNOD 1u
+#define DEVFS_ACC_READ  2u
+#define DEVFS_ACC_WRITE 4u
+
+/*
+ * A device policy, such as the cgroup rules Docker sets for a container:
+ * whether the calling process may have `access`, DEVFS_ACC_ bits, to the
+ * device `major`:`minor`, a block device when `block` is nonzero and a
+ * character device otherwise. Returns 0, or -EPERM to refuse. It runs in
+ * the caller's context with the big lock held, and may not sleep.
+ */
+typedef int (*devfs_policy_fn)(int block, uint32_t major, uint32_t minor, unsigned access);
+
+/**
+ * Make `fn` the device policy that every open of a device and every mknod
+ * of one asks first, as Linux's device cgroup is asked from
+ * inode_permission and vfs_mknod. There is one policy; a part's start sets
+ * it at boot (component.h). Returns 0, or -EBUSY when one is set already.
+ */
+int devfs_set_policy(devfs_policy_fn fn);
+
+/**
+ * Ask the device policy whether the caller may have `access` to the
+ * device `major`:`minor`, as `devfs_policy_fn` says. Returns 0 when it
+ * may or no policy is set, else the policy's error.
+ */
+int devfs_check(int block, uint32_t major, uint32_t minor, unsigned access);
 
 /**
  * Open the device `name` of /dev with the Linux open flags `flags` and
@@ -41,7 +71,8 @@ struct file_ops;
  * disk, one of the two boot windows or in the recovery build a partition,
  * takes the disk's writer reservation, which the last close gives back.
  * Returns -ENOENT for no such device present, -EEXIST under O_CREAT|O_EXCL,
- * -ENOTDIR under O_DIRECTORY, -ENXIO for "tty" with no controlling
+ * -ENOTDIR under O_DIRECTORY, the device policy's refusal (`devfs_check`)
+ * for the access the flags ask, -ENXIO for "tty" with no controlling
  * terminal, -EBUSY for a second open of "grubcore" and for a write-capable
  * open of a raw window while another writer has the reservation or a
  * mounted volume claims its range, or the error of the descriptor's
@@ -87,6 +118,16 @@ uint32_t devfs_fd_mode(struct fd_entry *e);
  * until `devfs_setattr` gives it others. Returns 0, or -1 for no such device.
  */
 int devfs_owner(const char *name, uint32_t *uid, uint32_t *gid);
+
+/** Read or change the POSIX ACL of the device `name`, or list the name of
+ * the ACL when present. The caller holds the big lock and supplies kernel
+ * buffers. Returns the byte count or 0 on success, or a negative errno. */
+int devfs_node_xattr(const char *name, struct vfs_xattr *arg);
+
+/** Judge the requested access to the device `name` by its POSIX ACL.
+ * Returns 0, -EACCES on refusal, -EAGAIN for mode checks without an ACL,
+ * or an error. `real` selects real IDs for access(2). */
+int devfs_node_acl(const char *name, int want, int real);
 
 /** The owner and group of the device the descriptor `e` is open on, as
  * `devfs_owner` gives them; 0 and 0 for a descriptor not of a device. */
@@ -332,7 +373,7 @@ int devfs_subdir_present(int row);
 #define DEVFS_SLOTS_SPARE   64
 /*
  * The inode of the registry's first slot. The inodes of DEVFS_FSID below it
- * are /dev's own: its directory, /dev/pts and /dev/log from 2, the
+ * are /dev's own: its directory and /dev/pts from 2, the
  * directories of /dev from 5 (synthfs.c), the table's devices and the disk
  * nodes from 16, /dev/cpu's directories from 0xF00 and the slaves of
  * /dev/pts from 0x1000 (syscall_fs.c), which stay below 0x1000 +
@@ -391,6 +432,21 @@ struct devfs_disk_row {
 /** The major and minor numbers of the node at `path`, /dev and its leaf:
  * 1, or 0 for a path that names no node of /dev. */
 int devfs_numbers(const char *path, uint32_t *major, uint32_t *minor);
+
+/**
+ * Call `fn` with the path below /dev and the numbers of each character
+ * device present, the table's and then the registry's in the order their
+ * slots were made, leaving out aliases, as kueventd lists them
+ * (sysfs_dev.h). `name` lasts until the device is unregistered. Under the
+ * big lock.
+ */
+void devfs_each_char(void (*fn)(const char *name, uint32_t major, uint32_t minor, void *arg),
+                     void *arg);
+
+/** Forget the owner, group and mode root gave the device at `name`, a path
+ * below /dev, as Linux's devtmpfs forgets them with the node of a device
+ * that goes; nothing for a device that has none. */
+void devfs_owner_forget(const char *name);
 
 /** Disk node `i` as `devfs_disk_node_at` finds it, into `row`: 1, or 0 or
  * -1 as `devfs_disk_node_at` answers. */

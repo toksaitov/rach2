@@ -27,6 +27,7 @@
 #include "proc/futex.h"
 #include "proc/seccomp.h"
 #include "proc/ns.h"
+#include "proc/filecap.h"
 #include "proc/wait_queue.h"
 #include "proc/tgroup.h"
 #include "proc/ptrace.h"
@@ -34,12 +35,16 @@
 #include "proc/uimage.h"
 #include "proc/sigframe.h"
 #include "proc/pidfd.h"
+#include "proc/proc_hooks.h"
+#include "proc/cgroup/cgroup.h"
 #include "proc/rseq.h"
 #include "proc/smp.h"
 #include "lib/krandom.h"
 #include "lib/kerrno.h"
 #include "lib/kirq.h"
 #include "lib/ksignal.h"
+#include "fs/fuse/device.h"
+#include "fs/overlay/overlay.h"
 #include "fs/fd.h"
 #include "fs/file.h"
 #include "fs/pathbuf.h"
@@ -245,7 +250,7 @@ extern void shell_loop(void);
 
 extern void shell_reset_input(void);
 
-extern void panic_init_died(uint32_t pid);
+extern void panic_init_died(void);
 
 static void sig_post_own(process_t *t, int signo, const struct k_siginfo *info);
 static void sig_recalc(void);
@@ -592,7 +597,7 @@ int32_t exit_current(int32_t code)
 #endif
 
     if (is_init && !debug_shell_is_home) {
-        panic_init_died(exiting_pid); /* never returns */
+        panic_init_died(); /* never returns */
     }
 
     if (!is_init) {
@@ -694,12 +699,13 @@ struct exec_file {
     int readable;           /* whether the caller may read the file itself */
 };
 
-/* What a program's set-id bits would do: the bits that apply, and the file
- * owner's ids they would give. */
+/* What a program's set-id bits and file capabilities would do: the bits that
+ * apply, the file owner's ids they would give, and the capabilities. */
 struct exec_setid {
     uint32_t mode;
     uint32_t uid;
     uint32_t gid;
+    struct filecap cap;
 };
 
 /**
@@ -791,8 +797,14 @@ static void exec_file_close(struct exec_file *f)
     }
 }
 
-/* The most of a script's first line that execve reads to parse it. */
-#define EXEC_SHEBANG_MAX 128
+/* The most of a script's first line that execve reads to parse it, `#!`
+ * included: Linux's BINPRM_BUF_SIZE. */
+#define EXEC_SHEBANG_MAX 256
+
+/* The most scripts an exec passes through to reach a program, each the
+ * interpreter of the one before; one more is -ELOOP, as Linux's
+ * `exec_binprm` allows. */
+#define EXEC_SCRIPT_LEVELS 5
 
 /* execveat(2)'s flags, as <fcntl.h> numbers them. */
 #define EXEC_AT_FDCWD            (-100)
@@ -838,13 +850,19 @@ struct exec_state {
     uint32_t envc;
     uint32_t euid; /* the ids the new image runs with */
     uint32_t egid;
-    uint32_t cap_lost[2]; /* the capabilities it lacks (`exec_ids`) */
-    int regains;          /* whether it holds any its caller lost */
-    int secure;           /* AT_SECURE */
-    int unreadable;       /* an image loaded is one the caller may not read */
-    int compat;           /* the program is an i386 one (`exec_classify`) */
-    int path_gone;        /* its path is a close-on-exec descriptor's (`exec_name`) */
-    uintptr_t entry;      /* where the new image starts */
+    /* Its permitted, effective and ambient sets (`exec_ids`). */
+    uint32_t cap_prm[2];
+    uint32_t cap_eff[2];
+    uint32_t cap_amb[2];
+    int regains; /* its permitted set has one its caller's lacks */
+    /* A set-id bit applies or the set would grow, which clears the persona's
+     * PER_CLEAR_ON_SETID flags whether or not the exec is unsafe. */
+    int per_clear;
+    int secure;      /* AT_SECURE */
+    int unreadable;  /* an image loaded is one the caller may not read */
+    int compat;      /* the program is an i386 one (`exec_classify`) */
+    int path_gone;   /* its path is a close-on-exec descriptor's (`exec_name`) */
+    uintptr_t entry; /* where the new image starts */
     /* The new image's layout (`exec_layout`): the address just past its
      * stack, its mmap base, a position-independent program's base, and how
      * far above the program's end its heap starts; and the persona it runs
@@ -865,9 +883,9 @@ struct exec_state {
     /* `path` in a path page that keeps the directory a relative path starts
      * at (`path_buf_set_dir`), for the program's walk; NULL once walked. */
     char *walk;
-    /* The base name of a `#!` script, which names the new image's comm in
-     * place of its interpreter's, as Linux names it by bprm->filename; empty
-     * for a program run directly. */
+    /* The base name of the first `#!` script, which names the new image's
+     * comm in place of its interpreters', as Linux names it by
+     * bprm->filename; empty for a program run directly. */
     char script[16];
     char shebang_line[EXEC_SHEBANG_MAX + 1];
 };
@@ -903,12 +921,16 @@ static void exec_release(void)
 }
 
 /** Keep the base name of the script at `s->path` in `s->script`, which
- * names the new image's comm in place of its interpreter's. */
+ * names the new image's comm in place of its interpreter's, unless an
+ * earlier script of the exec named it. */
 static void exec_keep_script(struct exec_state *s)
 {
     const char *base = s->path;
     const char *p;
 
+    if (s->script[0]) {
+        return;
+    }
     for (p = s->path; *p; p++) {
         if (*p == '/') {
             base = p + 1;
@@ -917,26 +939,90 @@ static void exec_keep_script(struct exec_state *s)
     k_strncpy(s->script, base, sizeof(s->script) - 1);
 }
 
+/** Whether `c` is a blank of a `#!` line, a space or a tab. */
+static int shebang_blank(char c)
+{
+    return c == ' ' || c == '\t';
+}
+
+/** The first byte from `p` to `last`, inclusive, that is not a blank, or
+ * NULL; Linux's `next_non_spacetab`. */
+static char *shebang_word(char *p, const char *last)
+{
+    for (; p <= last; p++) {
+        if (!shebang_blank(*p)) {
+            return p;
+        }
+    }
+    return NULL;
+}
+
+/** The first blank or NUL from `p` to `last`, inclusive, or NULL; Linux's
+ * `next_terminator`. */
+static char *shebang_gap(char *p, const char *last)
+{
+    for (; p <= last; p++) {
+        if (shebang_blank(*p) || *p == '\0') {
+            return p;
+        }
+    }
+    return NULL;
+}
+
+/**
+ * Find the end of the `#!` line in `b`, EXEC_SHEBANG_MAX bytes read from a
+ * script and padded with NULs, as Linux's `load_script` does: the first
+ * newline before any NUL, or else the buffer's last byte when a blank or
+ * NUL follows the interpreter's name there, so that the argument may be
+ * cut short and the name never is. The end is moved back over blanks.
+ * NULL when no end is found.
+ */
+static char *shebang_end(char *b)
+{
+    char *last = b + EXEC_SHEBANG_MAX - 1;
+    char *end = NULL;
+    int i;
+
+    for (i = 0; i < EXEC_SHEBANG_MAX && b[i]; i++) {
+        if (b[i] == '\n') {
+            end = b + i;
+            break;
+        }
+    }
+    if (end == NULL) {
+        end = shebang_word(b + 2, last);
+        if (end == NULL || shebang_gap(end, last) == NULL) {
+            return NULL;
+        }
+        end = last;
+    }
+    while (shebang_blank(end[-1])) {
+        end--;
+    }
+    return end;
+}
+
 /**
  * Rewrite an exec of a script into an exec of its interpreter.
  *
  * A file whose first two bytes are `#!` names the program that runs it. As
- * on Linux, the rest of that line is the interpreter, named here by an
- * absolute path, and at most one argument, which is all that follows the
- * name less the blanks around it; the program then runs as
- * `interpreter [argument] script original-arguments...`, so that a program
- * such as a DHCP client can exec a script directly. A first line that fills
- * the buffer without ending is -ENOEXEC and is not cut short, since a
- * truncated interpreter name may name a different program that exists.
- * `exec_script` follows one level only.
+ * on Linux, the first EXEC_SHEBANG_MAX bytes hold that line (`shebang_end`):
+ * the interpreter is its first word, and its one argument is the rest less
+ * the blanks around it, blanks within it kept, up to a NUL; the program
+ * then runs as `interpreter [argument] script original-arguments...`, so
+ * that a program such as a DHCP client can exec a script directly. A line
+ * with no end inside the buffer before or within the interpreter's name is
+ * -ENOEXEC, since a truncated name may name a different program that
+ * exists; an argument is cut at the buffer's end, as the interpreter can
+ * read the line again itself. The interpreter is named by an absolute path.
  *
  * The arguments on the new stack are rewritten as Linux's `load_script`
  * rewrites them: argv[0] is taken away, and the script's path, the argument
  * and the interpreter are put below the rest, under the limits the caller's
- * strings met. The caller's `path` becomes the interpreter's, and its base
- * name is kept in `script` for the new image's comm. The script is
- * read through `read` over `ctx`, which `exec_script` makes `exec_file_read`
- * over the program it opened.
+ * strings met. The caller's `path` becomes the interpreter's, and the first
+ * script's base name is kept in `script` for the new image's comm. The
+ * script is read through `read` over `ctx`, which `exec_script` makes
+ * `exec_file_read` over the program it opened.
  *
  * The interpreter's path is made canonical, as a path from a caller is, with
  * `s->path_end` saying how it named a directory by its end
@@ -944,62 +1030,33 @@ static void exec_keep_script(struct exec_state *s)
  *
  * @param argc the argument count, updated when the vector grows.
  * @return 1 when rewritten, 0 when the file is not a script, or a negative
- *         errno for one whose first line is too long, names nothing or names
- *         a relative path, or whose arguments no longer fit.
+ *         errno for one whose line has no end or names nothing or a
+ *         relative path, or whose arguments no longer fit.
  */
 static int32_t exec_shebang(struct exec_state *s, uint32_t *argc,
                             int (*read)(void *, void *, uint32_t, uint32_t), void *ctx)
 {
-    char *interp;
+    char *b = s->shebang_line;
+    char *end, *interp, *sep;
     char *arg = NULL;
-    char *p;
-    int n;
-    int i;
     int32_t rc;
 
-    n = read(ctx, s->shebang_line, EXEC_SHEBANG_MAX, 0);
-    if (n < 3 || s->shebang_line[0] != '#' || s->shebang_line[1] != '!') {
+    k_memset(b, 0, sizeof(s->shebang_line));
+    if (read(ctx, b, EXEC_SHEBANG_MAX, 0) < 2 || b[0] != '#' || b[1] != '!') {
         return 0;
     }
-    s->shebang_line[n] = '\0';
-    for (i = 2; i < n; i++) {
-        if (s->shebang_line[i] == '\n') {
-            s->shebang_line[i] = '\0';
-            break;
-        }
+    end = shebang_end(b);
+    interp = end ? shebang_word(b + 2, end) : NULL;
+    if (interp == NULL || interp == end) {
+        return -ENOEXEC; /* no interpreter is named */
     }
-    if (i == n && n == EXEC_SHEBANG_MAX) {
-        return -ENOEXEC;
+    sep = shebang_gap(interp, end);
+    if (sep && *sep != '\0') {
+        arg = shebang_word(sep, end);
     }
-
-    p = s->shebang_line + 2;
-    while (*p == ' ' || *p == '\t') {
-        p++;
-    }
-    if (*p == '\0') {
-        return -ENOEXEC; /* `#!` and nothing after it names no interpreter */
-    }
-    interp = p;
-    while (*p && *p != ' ' && *p != '\t') {
-        p++;
-    }
-    if (*p) {
-        *p++ = '\0';
-        while (*p == ' ' || *p == '\t') {
-            p++;
-        }
-        if (*p) {
-            char *end = p;
-
-            while (*end) {
-                end++;
-            }
-            while (end > p && (end[-1] == ' ' || end[-1] == '\t')) {
-                end--;
-            }
-            *end = '\0';
-            arg = p;
-        }
+    *end = '\0';
+    if (arg != NULL) {
+        *sep = '\0';
     }
     if (interp[0] != '/') {
         return -ENOEXEC; /* an interpreter is named by an absolute path */
@@ -1046,23 +1103,13 @@ static void cred_undump(process_t *p)
  * (`proc_cred_commit`), as Linux's `commit_creds` installs, and what a move
  * of the effective ids undoes, as `commit_creds` undoes
  * it: when `p`'s effective uid or gid is no longer `old_euid` or `old_egid`,
- * what `cred_undump` takes away. A new effective uid also ends the
- * capabilities it was granted in its user namespace (`ns_granted`), where
- * its privilege is then its uid's; one that comes to root from another
- * gives back the capabilities of CAP_FS_SET (PROC_FSCAPS_OFF), as Linux's
- * `cap_emulate_setxuid` makes the effective set the permitted one.
+ * what `cred_undump` takes away.
  */
 static void cred_moved(process_t *p, uint32_t old_euid, uint32_t old_egid)
 {
     proc_cred_commit(p);
     if (p->euid != old_euid || p->egid != old_egid) {
         cred_undump(p);
-    }
-    if (p->euid != old_euid) {
-        p->ns_granted = 0;
-    }
-    if (uid_seen(old_euid) != 0 && uid_seen(p->euid) == 0) {
-        p->fs_own &= ~PROC_FSCAPS_OFF;
     }
 }
 
@@ -1090,34 +1137,90 @@ static void fsgid_follow(process_t *p)
     p->fs_own &= ~PROC_FSGID_OWN;
 }
 
-/** Whether any of the caller's real, effective and saved user ids is root
- * in its user namespace. */
-static int uids_root(const process_t *p)
+/** Whether the kernel's user id `uid` is root in the caller's user
+ * namespace. */
+static int uid_is_root(uint32_t uid)
 {
-    return uid_seen(p->ruid) == 0 || uid_seen(p->euid) == 0 || uid_seen(p->suid) == 0;
+    return uid_seen(uid) == 0;
 }
 
 /**
- * Empty `p`'s ambient set when its user ids leave root: `had_root`, from
- * `uids_root` before the change, said one of them was root, and none is
- * now. Linux's `cap_emulate_setxuid` does so, since a program written
- * before the ambient set expects a change to ids other than root and an
- * exec to leave no capability; it empties the permitted set too, and so
- * the capabilities an exec gave from the ambient set go (`amb_granted`).
+ * Move `p`'s capabilities with a change of its user ids from `old_r`,
+ * `old_e` and `old_s`, the real, effective and saved ones, as Linux's
+ * `cap_emulate_setxuid` does unless SECBIT_NO_SETUID_FIXUP is set, so that
+ * a program written for the uid alone gains and loses privilege with it.
+ * When ids of which one was root all leave it, the permitted and effective
+ * sets empty, unless SECBIT_KEEP_CAPS keeps them, and the ambient set
+ * empties whatever the bits, since a program that drops root before an
+ * exec expects the image to have nothing. An effective id that leaves root
+ * empties the effective set, and one that comes to root from another makes
+ * it the permitted set.
  */
-static void ambient_uid_moved(process_t *p, int had_root)
+static void caps_fix_setuid(process_t *p, uint32_t old_r, uint32_t old_e, uint32_t old_s)
 {
-    if (had_root && !uids_root(p)) {
-        p->cap_amb[0] = p->cap_amb[1] = 0;
-        p->amb_granted = 0;
+    int had = uid_is_root(old_r) || uid_is_root(old_e) || uid_is_root(old_s);
+    int has = uid_is_root(p->ruid) || uid_is_root(p->euid) || uid_is_root(p->suid);
+    uint32_t i;
+
+    if (!p->caps_own) {
+        /* The sets the old effective id gave (`cap_word`), since the ids
+         * have moved already. */
+        for (i = 0; i < 2; i++) {
+            p->cap_prm[i] = p->cap_eff[i] = uid_is_root(old_e) ? CAP_FULL_WORD(i) : 0u;
+        }
+        p->caps_own = 1;
+    }
+    if (p->securebits & SECBIT_NO_SETUID_FIXUP) {
+        return;
+    }
+    for (i = 0; i < 2; i++) {
+        if (had && !has) {
+            if (!(p->securebits & SECBIT_KEEP_CAPS)) {
+                p->cap_prm[i] = 0;
+                p->cap_eff[i] = 0;
+            }
+            p->cap_amb[i] = 0;
+        }
+        if (uid_is_root(old_e) && !uid_is_root(p->euid)) {
+            p->cap_eff[i] = 0;
+        }
+        if (!uid_is_root(old_e) && uid_is_root(p->euid)) {
+            p->cap_eff[i] = p->cap_prm[i];
+        }
     }
 }
 
-/** Whether the caller may set any id its user namespace maps: privileged
- * there, which in the first namespace is root's. */
-static int id_privileged(void)
+/**
+ * Move `p`'s effective set with a change of its file-system user id from
+ * `old` to `uid`, as Linux's `cap_task_fix_setuid` does for setfsuid unless
+ * SECBIT_NO_SETUID_FIXUP is set: from root the capabilities of CAP_FS_SET
+ * leave it, and to root those of them the permitted set has come back.
+ */
+static void caps_fix_setfsuid(process_t *p, uint32_t old, uint32_t uid)
 {
-    return ns_privileged(current_proc, proc_userns(current_proc));
+    static const uint32_t fs[2] = {CAP_FS_WORD0, CAP_FS_WORD1};
+    uint32_t i;
+
+    cap_own(p);
+    if (p->securebits & SECBIT_NO_SETUID_FIXUP) {
+        return;
+    }
+    for (i = 0; i < 2; i++) {
+        if (uid_is_root(old) && !uid_is_root(uid)) {
+            p->cap_eff[i] &= ~fs[i];
+        }
+        if (!uid_is_root(old) && uid_is_root(uid)) {
+            p->cap_eff[i] |= fs[i] & p->cap_prm[i];
+        }
+    }
+}
+
+/** Whether the caller holds `cap`, CAP_SETUID or CAP_SETGID, in its user
+ * namespace, which lets it set any id that namespace maps, as Linux's
+ * `ns_capable_setid` asks. */
+static int id_capable(uint32_t cap)
+{
+    return ns_capable(current_proc, proc_userns(current_proc), cap);
 }
 
 /**
@@ -1146,25 +1249,27 @@ static int32_t ids_named(uint32_t *v, int n, int gid)
 }
 
 /**
- * What an exec's credentials change beside the ids, as Linux's exec does:
- * the new image's address space `mm` is dumpable unless the image runs with
- * ids its caller lacks (`secure`), its effective or file-system ids moved
- * (`ids_moved`), it is privileged where its caller was not
- * (`was_privileged`), or an image it loaded is one the caller may not read
- * (`unreadable`), whose bytes a core file or a tracer's attach would give
- * the caller, as Linux's `would_dump` has it. A secure exec, or one that
- * moved those ids or made the caller privileged, clears the
- * parent-death signal too, as Linux's `commit_creds` clears it; a secure
- * exec lowers a soft RLIMIT_STACK above 8 MiB to 8 MiB. The flag is set
- * before the address space is installed, so no other process sees the image
- * dumpable while it runs with new ids.
+ * What an exec's credentials change beside the ids, as Linux's exec does.
+ * Called once the process has its new ids. The new image's address space
+ * `mm` is dumpable unless the image runs with an effective id other than the
+ * real one, its effective or file-system ids moved (`ids_moved`), its
+ * permitted set has a capability its caller's lacked (`grew`), or an image it
+ * loaded is one the caller may not read (`unreadable`), whose bytes a core
+ * file or a tracer's attach would give the caller, as Linux's `would_dump`
+ * has it. An exec whose set-id bits were ignored is thus dumpable, though it
+ * is secure (`secure`, AT_SECURE). A secure exec, or one that moved those ids
+ * or grew the permitted set, clears the parent-death signal, as Linux's
+ * `commit_creds` clears it; a secure exec lowers a soft RLIMIT_STACK above
+ * 8 MiB to 8 MiB. The flag is set before the address space is installed, so
+ * no other process sees the image dumpable while it runs with new ids.
  */
-static void exec_privileges(struct mm *mm, int secure, int unreadable, int ids_moved,
-                            int was_privileged)
+static void exec_privileges(struct mm *mm, int secure, int unreadable, int ids_moved, int grew)
 {
-    int moved = ids_moved || (!was_privileged && proc_privileged(current_proc));
+    const process_t *p = current_proc;
+    int moved = ids_moved || grew;
+    int apart = p->euid != p->ruid || p->egid != p->rgid;
 
-    mm->dumpable = secure || moved || unreadable ? 0u : 1u;
+    mm->dumpable = apart || moved || unreadable ? 0u : 1u;
     if (secure || moved) {
         current_proc->pdeath_signal = 0;
     }
@@ -1584,7 +1689,7 @@ static int32_t exec_check(struct exec_file *f, const struct vfs_ref *ref, const 
  * class and the owner's first, and would hand its executor egid 0. Setgid
  * without group-execute is the mark of mandatory locking in Unix, which
  * nothing here implements. On a mount with MS_NOSUID the bits are read and
- * ignored. 0 or a negative errno.
+ * ignored, and file capabilities are not read. 0 or a negative errno.
  */
 static int32_t exec_open(struct exec_file *f, const char *path, int end, int how,
                          struct exec_setid *id, struct mm *keep)
@@ -1641,6 +1746,12 @@ static int32_t exec_open(struct exec_file *f, const char *path, int end, int how
     vfs_name_put(entry);
     path_buf_put(real);
     vfs_walk_unlock(ref.mnt);
+    if (rc == 0 && id != NULL) {
+        k_memset(&id->cap, 0, sizeof(id->cap));
+        if (!nosuid) {
+            filecap_read(&ref, proc_userns(current_proc), &id->cap);
+        }
+    }
     if (f->ref.mnt == NULL) {
         vfs_ref_release(&ref);
     }
@@ -1666,46 +1777,49 @@ static int32_t exec_open(struct exec_file *f, const char *path, int end, int how
  * new address space keeps and is named by, which is Linux's exe for a
  * script: its open (`exec_keep`) replaces the script's name, the one its
  * descriptor gave among them. A set-id script runs as its invoker, as on
- * Linux: the interpreter is what runs, it is not set-id, and the script's
- * bits would be unsafe, since the interpreter can be made to read a
- * different file than the one whose bits were checked. An interpreter that
- * is itself a script is -ENOEXEC: nothing here needs a chain of them, and a
- * chain could loop. A script execveat reached through a close-on-exec
+ * Linux, since the interpreter can be made to read a different file than
+ * the one whose bits were checked; the interpreter's own bits are not read
+ * either, which Linux would apply. An interpreter may itself be a script,
+ * through EXEC_SCRIPT_LEVELS scripts in all, as Linux's `exec_binprm`
+ * allows; one more, as a chain that loops reaches, is -ELOOP once its
+ * interpreter is open. A script execveat reached through a close-on-exec
  * descriptor is -ENOENT, since its interpreter could not open it, as Linux's
- * BINPRM_FLAGS_PATH_INACCESSIBLE has it. 0, -ENOEXEC, -ENOENT, or an error
- * of the open or the read.
+ * BINPRM_FLAGS_PATH_INACCESSIBLE has it. 0, -ENOEXEC, -ENOENT, -ELOOP, or an
+ * error of the open or the read.
  */
 static int32_t exec_script(struct exec_state *s)
 {
     Elf_Ehdr ehdr;
+    int level;
     int32_t rc;
 
-    if (exec_file_read(&s->prog, &ehdr, sizeof(ehdr), 0) == (int)sizeof(ehdr) &&
-        elf_valid_exec(&ehdr, sizeof(ehdr))) {
-        return 0;
+    for (level = 1;; level++) {
+        if (exec_file_read(&s->prog, &ehdr, sizeof(ehdr), 0) == (int)sizeof(ehdr) &&
+            elf_valid_exec(&ehdr, sizeof(ehdr))) {
+            return 0;
+        }
+        if (s->prog.err) {
+            return s->prog.err;
+        }
+        rc = exec_shebang(s, &s->argc, exec_file_read, &s->prog);
+        exec_file_close(&s->prog);
+        mm_exe_close(s->mm);
+        if (rc <= 0) {
+            return rc < 0 ? rc : -ENOEXEC;
+        }
+        if (s->path_gone) {
+            return -ENOENT;
+        }
+        s->id.mode = 0;
+        k_memset(&s->id.cap, 0, sizeof(s->id.cap));
+        rc = exec_open(&s->prog, s->path, s->path_end, EXEC_WALK, NULL, s->mm);
+        if (rc != 0) {
+            return rc;
+        }
+        if (level > EXEC_SCRIPT_LEVELS) {
+            return -ELOOP;
+        }
     }
-    if (s->prog.err) {
-        return s->prog.err;
-    }
-    rc = exec_shebang(s, &s->argc, exec_file_read, &s->prog);
-    exec_file_close(&s->prog);
-    mm_exe_close(s->mm);
-    if (rc <= 0) {
-        return rc < 0 ? rc : -ENOEXEC;
-    }
-    if (s->path_gone) {
-        return -ENOENT;
-    }
-    s->id.mode = 0;
-    rc = exec_open(&s->prog, s->path, s->path_end, EXEC_WALK, NULL, s->mm);
-    if (rc != 0) {
-        return rc;
-    }
-    if (exec_file_read(&s->prog, &ehdr, sizeof(ehdr), 0) != (int)sizeof(ehdr) ||
-        !elf_valid_exec(&ehdr, sizeof(ehdr))) {
-        return s->prog.err ? s->prog.err : -ENOEXEC;
-    }
-    return 0;
 }
 
 /**
@@ -1741,126 +1855,149 @@ static int exec_fs_shared(void)
 }
 
 /**
- * Whether the image `s` describes may run with an effective uid of root in
- * the caller's user namespace, with the caller's or, where `mode` has the
- * set-user-ID bit, the file owner's: either, since `exec_ids` may yet ignore
- * the bit. A thread whose capabilities its last exec gave from the ambient
- * set (`amb_granted`) regains others only in such an image.
+ * The permitted set the new image is given, into `s`, as Linux's
+ * `bprm_caps_from_vfs_caps` and `handle_privileged_root` give it: from the
+ * file's capabilities (`s->id.cap`), those of its permitted set that the
+ * bounding set has and those of its inheritable set that `p`'s has; for
+ * `root`, the whole bounding set with `p`'s inheritable set in their place;
+ * and otherwise none. Whether it has a capability `p`'s permitted set lacks.
  */
-static int exec_root_image(const struct exec_state *s, uint32_t mode)
+static int exec_permitted(struct exec_state *s, const process_t *p, int root)
 {
-    return uid_seen(current_proc->euid) == 0 ||
-           ((mode & KRFFS_MODE_SUID) && uid_seen(s->id.uid) == 0);
-}
-
-/**
- * The ids the new image runs with, into `s`: the file owner's where a
- * set-id bit applies, the way privilege is regained, and the caller's
- * effective ids otherwise. `secure`, which is AT_SECURE, says whether the
- * image runs with authority its invoker lacks, the effective id differing
- * from the real one either way, so libc distrusts the environment the
- * caller gave it.
- *
- * A process that set no_new_privs gains nothing: its bits are read and
- * ignored, as a nosuid mount's are, and neither does one in a user
- * namespace whose maps do not cover the file's owner and group, as on Linux,
- * so a namespace's root cannot run a program as root. Neither does a caller
- * that is not privileged whose thread has a tracer that is not
- * (`exec_traced`), or whose directories and umask another process shares
- * (`exec_fs_shared`), since either could change the image once it had the
- * ids; Linux's `cap_bprm_creds_from_file` ignores the bits in the same cases
- * for a caller without CAP_SETUID. No tracer that is not root can attach while
- * the exec runs (`ptrace_attach`), and an exec that applies the bits for
- * such a caller holds off CLONE_FS in the threads that share its directories
- * (`fork_fs`) until its workspace goes, so the choice made here holds until
- * the image is the process's.
- *
- * A thread that gave up capabilities has those of its bounding set and its
- * inheritable set again after the exec, as Linux gives a root image
- * pI | pB, except in those three cases, where Linux keeps the new permitted
- * set to the old one; an exec that gives any back holds off CLONE_FS as one
- * that applies set-id bits does. A capability dropped from the bounding set
- * and not inheritable stays lost. The ambient set is within the inheritable
- * set and the capabilities held, so every case keeps it; `exec_ambient`
- * then gives an image whose ids give none those of the ambient set. A
- * thread that holds those its last exec gave it so (`amb_granted`) holds no
- * others, and an image of root regains the rest as above, in the same three
- * cases keeping to those it held, as Linux keeps it; an image whose ids give
- * none, the next exec of a sandbox such as bubblewrap's, regains nothing and
- * holds its ambient set again. An exec never gives the image a capability
- * its caller's permitted set lacked under no_new_privs, a tracer that is not
- * privileged or shared directories.
- */
-static void exec_ids(struct exec_state *s)
-{
-    uint32_t mode = current_proc->no_new_privs ? 0u : s->id.mode;
-    uint32_t root_lost[2], i;
+    const struct filecap *fc = &s->id.cap;
     int gains = 0;
-
-    if (!ns_ids_mapped(proc_userns(current_proc), s->id.uid, s->id.gid)) {
-        mode = 0;
-    }
+    uint32_t i;
 
     for (i = 0; i < 2; i++) {
-        uint32_t lost = current_proc->cap_lost[i];
+        uint32_t bound = CAP_FULL_WORD(i) & ~p->bset_lost[i];
 
-        root_lost[i] = current_proc->bset_lost[i] & ~current_proc->cap_inh[i];
-        s->cap_lost[i] = lost | root_lost[i];
-        if (lost & ~root_lost[i]) {
+        if (root) {
+            s->cap_prm[i] = bound | p->cap_inh[i];
+        } else {
+            s->cap_prm[i] = fc->held ? (bound & fc->prm[i]) | (p->cap_inh[i] & fc->inh[i]) : 0u;
+        }
+        if (s->cap_prm[i] & ~cap_word(p, i)) {
             gains = 1;
         }
     }
-    if (current_proc->amb_granted && !exec_root_image(s, mode)) {
-        gains = 0;
-    }
-    s->regains = gains && !current_proc->no_new_privs;
-    if ((mode != 0 && !proc_privileged(current_proc)) || s->regains) {
-        if (exec_traced() || exec_fs_shared()) {
-            mode = 0;
-            s->regains = 0;
-        } else if (s->regains) {
-            s->cap_lost[0] = root_lost[0];
-            s->cap_lost[1] = root_lost[1];
-        }
-        if (mode != 0 || s->regains) {
-            s->fs_held = current_proc->fs;
-            s->fs_held->in_exec++;
-        }
-    }
+    return gains;
+}
 
-    s->euid = (mode & KRFFS_MODE_SUID) ? s->id.uid : current_proc->euid;
-    s->egid = (mode & KRFFS_MODE_SGID) ? s->id.gid : current_proc->egid;
-    s->secure = s->euid != current_proc->ruid || s->egid != current_proc->rgid;
+/** Whether the file's capabilities are ones its program cannot run without,
+ * since its effective flag is set, and the bounding set withholds one. */
+static int exec_cap_withheld(const struct filecap *fc, const process_t *p)
+{
+    return fc->held && fc->effective &&
+           ((fc->prm[0] & p->bset_lost[0] & ~(p->cap_inh[0] & fc->inh[0])) |
+            (fc->prm[1] & p->bset_lost[1] & ~(p->cap_inh[1] & fc->inh[1]))) != 0;
 }
 
 /**
- * Apply `p`'s ambient set at an exec, once the image's ids and
- * capabilities are its own, as Linux's `cap_bprm_creds_from_file` does for
- * an image without file capabilities. Linux empties the set for an image
- * that runs with ids its caller lacks (`secure`, its is_setid), and
- * otherwise keeps it and gives the image those capabilities, effective and
- * permitted, whatever its uid. An image of root holds them already, since
- * the ambient set is within those its caller held and the inheritable set
- * (`exec_ids`). An image whose ids give no capability (`cap_ids`) holds
- * those of the ambient set and loses the rest (`amb_granted`), so that a
- * sandbox an ordinary user starts, such as bubblewrap's --cap-add in a user
- * namespace whose uid is not 0, keeps what it was asked to keep.
+ * The effective ids of the new image, into `s`: the file owner's where a
+ * set-id bit applies and `p`'s otherwise. Returns the bits that apply, none
+ * under no_new_privs or for an owner `p`'s user namespace has no id for.
  */
-static void exec_ambient(process_t *p, int secure)
+static uint32_t exec_owner_ids(struct exec_state *s, const process_t *p)
+{
+    uint32_t mode = p->no_new_privs ? 0u : s->id.mode;
+
+    if (!ns_ids_mapped(proc_userns(p), s->id.uid, s->id.gid)) {
+        mode = 0;
+    }
+    s->euid = (mode & KRFFS_MODE_SUID) ? s->id.uid : p->euid;
+    s->egid = (mode & KRFFS_MODE_SGID) ? s->id.gid : p->egid;
+    return mode;
+}
+
+/**
+ * Settle an exec that applies set-id bits or grows the permitted set, as
+ * `exec_ids` says: an unsafe one, whose permitted set in `s` is kept within
+ * `p`'s and whose ids may go back to the real ones, gains nothing and is 0;
+ * a safe one holds off CLONE_FS and is 1.
+ */
+static int exec_gain(struct exec_state *s, process_t *p)
 {
     uint32_t i;
 
-    p->amb_granted = 0;
-    if (secure) {
-        p->cap_amb[0] = p->cap_amb[1] = 0;
+    if (!p->no_new_privs && !exec_traced() && !exec_fs_shared()) {
+        s->fs_held = p->fs;
+        s->fs_held->in_exec++;
+        return 1;
     }
-    if (!cap_ids(p) && (p->cap_amb[0] | p->cap_amb[1]) != 0) {
-        p->amb_granted = 1;
-        cap_store(p, ~p->cap_amb[0], ~p->cap_amb[1]);
+    if (p->no_new_privs || !id_capable(CAP_SETUID)) {
+        s->euid = p->ruid;
+        s->egid = p->rgid;
     }
     for (i = 0; i < 2; i++) {
-        p->cap_amb[i] &= cap_word(p, i);
+        s->cap_prm[i] &= cap_word(p, i);
     }
+    return 0;
+}
+
+/**
+ * The ids and capabilities the new image runs with, into `s`, as Linux's
+ * `bprm_fill_uid` and `cap_bprm_creds_from_file` give them.
+ *
+ * The effective ids are the file owner's where a set-id bit applies and the
+ * caller's otherwise. A process that set no_new_privs gains nothing from
+ * the bits: they are read and ignored, as a nosuid mount's are; and neither
+ * does one in a user namespace whose maps do not cover the file's owner and
+ * group, so a namespace's root cannot run a program as root.
+ *
+ * Root, an effective or real uid of 0 in the caller's user namespace, is
+ * given the bounding set with the inheritable one as its permitted set,
+ * and with an effective uid of 0 as its effective set too, unless
+ * SECBIT_NOROOT is set; another image is given what its file capabilities
+ * say (`exec_permitted`), effective when the file says so, which is how
+ * gnome-keyring-daemon may lock its memory. A file with both capabilities
+ * and a set-user-ID bit to root gives another user the former alone. An
+ * image that runs with an effective id other than the real one, or from a
+ * file with capabilities, loses the ambient set; otherwise the ambient set is
+ * added to the permitted set, and is the effective set of an image whose
+ * effective uid is not root, which is how a service such as
+ * systemd-timesyncd keeps CAP_SYS_TIME as an ordinary user. AT_SECURE
+ * (`secure`) is set for other ids than the real ones, and for an image of a
+ * real user other than root that is given a capability beside the ambient
+ * ones.
+ *
+ * An exec that applies set-id bits or grows the permitted set is unsafe
+ * when the caller set no_new_privs, has a tracer without CAP_SYS_PTRACE
+ * (`exec_traced`), or shares its directories and umask with another process
+ * (`exec_fs_shared`), since each could change the image once it had the new
+ * ids: its permitted set is then kept within the caller's, and for a caller
+ * without CAP_SETUID in its user namespace, or under no_new_privs, the
+ * effective ids are the real ones. No tracer without that capability can
+ * attach while the exec runs (`ptrace_attach`), and an exec that applies the
+ * bits or grows the set holds off CLONE_FS in the threads that share its
+ * directories (`fork_fs`) until its workspace goes, so the choice made here
+ * holds until the image is the process's.
+ */
+static void exec_ids(struct exec_state *s)
+{
+    process_t *p = current_proc;
+    uint32_t mode = exec_owner_ids(s, p);
+    const struct filecap *fc = &s->id.cap;
+    int noroot = (p->securebits & SECBIT_NOROOT) != 0;
+    int eff_root, real_root, setid, gains, effective, beyond = 0;
+    uint32_t i;
+
+    real_root = uid_is_root(p->ruid);
+    eff_root = !noroot && uid_is_root(s->euid) && (real_root || !fc->held);
+    setid = s->euid != p->ruid || s->egid != p->rgid;
+    gains = exec_permitted(s, p, eff_root || (!noroot && real_root));
+    effective = eff_root || fc->effective;
+    s->per_clear = (mode & (KRFFS_MODE_SUID | KRFFS_MODE_SGID)) != 0 || gains;
+    if ((setid || gains) && !exec_gain(s, p)) {
+        gains = 0;
+    }
+    for (i = 0; i < 2; i++) {
+        s->cap_amb[i] = setid || fc->held ? 0u : p->cap_amb[i];
+        s->cap_prm[i] |= s->cap_amb[i];
+        s->cap_eff[i] = effective ? s->cap_prm[i] : s->cap_amb[i];
+        beyond |= (s->cap_prm[i] & ~s->cap_amb[i]) != 0;
+    }
+    s->regains = gains;
+    s->secure = setid || (!real_root && (effective || beyond));
 }
 
 /* personality(2)'s flag that turns randomization off, which GDB and
@@ -1886,10 +2023,11 @@ static uintptr_t aslr_pages(uintptr_t pages)
  * copied, to the top chosen. Called once `exec_ids` has set the ids.
  *
  * The persona is the caller's, less ADDR_NO_RANDOMIZE and the other flags
- * of PER_CLEAR_ON_SETID when the image runs with ids its caller lacks or
- * has capabilities given back, so that no caller fixes the addresses of a
- * set-user-ID program. When kernel.randomize_va_space is 0 or the persona
- * has ADDR_NO_RANDOMIZE, the image is at the fixed addresses of cpu.h: its
+ * of PER_CLEAR_ON_SETID when a set-id bit applies or the image would be
+ * given capabilities its caller lacks (`per_clear`), so that no caller
+ * fixes the addresses of a set-user-ID program. When
+ * kernel.randomize_va_space is 0 or the persona has ADDR_NO_RANDOMIZE, the
+ * image is at the fixed addresses of cpu.h: its
  * stack ends at USER_ADDR_MAX, its mmap base is USER_MMAP_BASE, a
  * position-independent program goes at ELF_ET_DYN_BASE and the heap starts
  * at the program's end. Otherwise each offset is drawn on its own, under
@@ -1911,7 +2049,7 @@ static void exec_layout(struct exec_state *s)
     uint32_t pad = 0;
 
     s->persona = current_proc->persona;
-    if (s->secure || s->regains) {
+    if (s->per_clear) {
         s->persona &= ~PER_CLEAR_ON_SETID;
     }
     s->stack_top = USER_ADDR_MAX;
@@ -2259,7 +2397,9 @@ static void exec_files(struct exec_state *s)
  * close-on-exec descriptors; takes the new ids, the saved ids becoming the new
  * effective ones, which is the POSIX rule for every exec and what lets an image
  * shed acquired authority and take it back, and the file-system ids the
- * effective ones again; resets what pointed into the old image: caught signals'
+ * effective ones again, with the capabilities `exec_ids` chose and
+ * SECBIT_KEEP_CAPS cleared, as on Linux; resets what pointed into the old
+ * image: caught signals'
  * handlers (SIG_IGN, the blocked mask and the pending signals are kept, as
  * POSIX says), the alternate signal stack, the debug registers a tracer set,
  * the TLS base and the floating-point state, and deletes the POSIX timers, as
@@ -2272,14 +2412,14 @@ static void exec_files(struct exec_state *s)
  * as a new process gets it, in place of the old image's TLS one. The general
  * registers are cleared, since the System V entry has argc on the stack, a
  * register that holds an atexit hook or zero, and a frame pointer of 0 marking
- * the outermost frame (`arch_exec_frame`).
+ * the outermost frame (`arch_exec_frame`). Last, it tells the parts that
+ * follow processes in groups (proc_hooks.h).
  */
 static void exec_commit(isr_params_t *params, struct exec_state *s)
 {
     struct mm *old = current_proc->mm;
     int ids_moved = current_proc->euid != s->euid || current_proc->egid != s->egid ||
                     proc_fsuid(current_proc) != s->euid || proc_fsgid(current_proc) != s->egid;
-    int was_privileged = proc_privileged(current_proc);
     uint32_t sig_flags;
     int sig;
 
@@ -2299,12 +2439,14 @@ static void exec_commit(isr_params_t *params, struct exec_state *s)
     current_proc->suid = s->euid;
     current_proc->sgid = s->egid;
     current_proc->fs_own = 0;
+    k_memcpy(current_proc->cap_prm, s->cap_prm, sizeof(s->cap_prm));
+    k_memcpy(current_proc->cap_eff, s->cap_eff, sizeof(s->cap_eff));
+    k_memcpy(current_proc->cap_amb, s->cap_amb, sizeof(s->cap_amb));
+    current_proc->caps_own = 1;
+    current_proc->securebits &= ~SECBIT_KEEP_CAPS;
     proc_cred_commit(current_proc);
-    cap_store(current_proc, s->cap_lost[0], s->cap_lost[1]);
     current_proc->persona = s->persona;
-    ns_exec(current_proc);
-    exec_ambient(current_proc, s->secure);
-    exec_privileges(s->mm, s->secure, s->unreadable, ids_moved, was_privileged);
+    exec_privileges(s->mm, s->secure, s->unreadable, ids_moved, s->regains);
     proc_set_comm(current_proc, s->script[0] ? s->script : s->path);
     /* Linux's flush_signal_handlers: a caught signal reverts to its
      * default, an ignored one stays ignored, and each loses its flags,
@@ -2343,6 +2485,7 @@ static void exec_commit(isr_params_t *params, struct exec_state *s)
     arch_tls_set(0);
     fpu_init_area(current_proc->fpu);
     fpu_restore(current_proc->fpu);
+    proc_hook_exec(current_proc);
 }
 
 /**
@@ -2592,6 +2735,9 @@ static int32_t exec_run(isr_params_t *params, struct exec_state *s, const struct
     if (rc == 0) {
         rc = exec_classify(s);
     }
+    if (rc == 0 && exec_cap_withheld(&s->id.cap, current_proc)) {
+        rc = -EPERM;
+    }
     if (rc == 0) {
         exec_ids(s);
         exec_layout(s);
@@ -2698,6 +2844,7 @@ long sys_execveat(isr_params_t *params)
 
 /* clone3's flags past the 32 bits of clone's. */
 #define CLONE_CLEAR_SIGHAND 0x100000000ull
+#define CLONE_INTO_CGROUP   0x200000000ull
 
 /* What a fork or a clone gives `do_fork`: the clone flags, the stack
  * pointer the child starts with or 0 for the parent's, the parent's address
@@ -2720,6 +2867,7 @@ struct fork_req {
     uint32_t tls_desc_set;
     uint32_t tls_entry;
     uint64_t tls_desc;
+    int cgroup_fd; /* -1 to inherit the caller's group. */
 };
 
 /* The parents that wait in vfork until their child calls execve or ends. */
@@ -2815,7 +2963,8 @@ static int fork_fs(process_t *child, process_t *parent, uint32_t flags)
 
 /**
  * RLIMIT_NPROC for a fork or a clone by `parent`: the threads of its real
- * user, this one included, against its limit; root is not limited. Every
+ * user, this one included, against its limit; root is not limited, nor a
+ * thread with CAP_SYS_RESOURCE or CAP_SYS_ADMIN, as on Linux. Every
  * record counts, as Linux counts every task: each thread of a process, and
  * one that has ended until it is reaped. Counted by the real uid at the
  * time, so a thread that took a new identity with setuid counts for that
@@ -2829,7 +2978,8 @@ static int32_t fork_nproc(const process_t *parent)
     if (parent->sched_policy == SCHED_DEADLINE && !parent->sched_reset) {
         return -EAGAIN; /* Linux's sched_fork refuses a deadline thread's child */
     }
-    if (parent->ruid == 0 || parent->rlim[RLIM_NPROC].cur == RLIM_INFINITY) {
+    if (parent->ruid == 0 || parent->rlim[RLIM_NPROC].cur == RLIM_INFINITY ||
+        proc_capable(parent, CAP_SYS_RESOURCE) || proc_capable(parent, CAP_SYS_ADMIN)) {
         return 0;
     }
     return proc_user_records(parent) >= parent->rlim[RLIM_NPROC].cur ? -EAGAIN : 0;
@@ -2841,14 +2991,16 @@ static int32_t fork_nproc(const process_t *parent)
  * setsid or setpgid, the nice value, the scheduling policy with its
  * parameters, the I/O priority, the OOM score adjustment and its floor,
  * whether it left its controlling terminal, the persona, the no_new_privs
- * flag, whether it gave up its capabilities, the seccomp mode and filters,
+ * flag, the capabilities, the seccomp mode and filters,
  * the limits, the credentials, the memory policy, with a reference that
  * `mm_drop` gives back, and the program name, which `execve` sets and a
  * child that never execs would otherwise never have: a daemon that forks
  * itself into the background is such a child, and without it shows in `ps`
  * and in /proc/<pid>/stat with no name. The dumpable flag comes with the
  * address space (`fork_mm`). A thread shares its process's adjustment, since
- * the group it joins keeps it.
+ * the group it joins keeps it. The capabilities are copied whole, the five
+ * sets with the securebits, and the supplementary groups shared
+ * (`proc_groups_get`).
  */
 static void fork_ids(process_t *child, const process_t *parent)
 {
@@ -2885,12 +3037,13 @@ static void fork_ids(process_t *child, const process_t *parent)
     }
     child->persona = parent->persona;
     child->no_new_privs = parent->no_new_privs;
-    child->bset_lost[0] = parent->bset_lost[0];
-    child->bset_lost[1] = parent->bset_lost[1];
+    child->caps_own = parent->caps_own;
+    k_memcpy(child->cap_prm, parent->cap_prm, sizeof(child->cap_prm));
+    k_memcpy(child->cap_eff, parent->cap_eff, sizeof(child->cap_eff));
+    k_memcpy(child->bset_lost, parent->bset_lost, sizeof(child->bset_lost));
     k_memcpy(child->cap_inh, parent->cap_inh, sizeof(child->cap_inh));
     k_memcpy(child->cap_amb, parent->cap_amb, sizeof(child->cap_amb));
-    child->amb_granted = parent->amb_granted;
-    cap_store(child, parent->cap_lost[0], parent->cap_lost[1]);
+    child->securebits = parent->securebits;
     if (child->tg == parent->tg) {
         child->cred_id = parent->cred_id; /* CLONE_THREAD shares the creds */
     }
@@ -2904,8 +3057,7 @@ static void fork_ids(process_t *child, const process_t *parent)
     child->fsuid = parent->fsuid;
     child->fsgid = parent->fsgid;
     child->fs_own = parent->fs_own;
-    child->ngroups = parent->ngroups;
-    k_memcpy(child->groups, parent->groups, sizeof(child->groups));
+    proc_groups_set(child, proc_groups_get(parent->group_list));
     k_memcpy(child->comm, parent->comm, sizeof(child->comm));
     child->mempolicy = vm_policy_get(parent->mempolicy);
 }
@@ -3240,6 +3392,9 @@ fail:
  * end an interrupt began meanwhile is sent SIGKILL as it starts (`fork_start`).
  * A new process also takes the signals sent to several processes during
  * its build (`fork_delay_begin`, `fork_start`).
+ * The parts that follow processes in groups (proc_hooks.h) may refuse the
+ * built child before that test, as Linux's copy_process calls
+ * cgroup_can_fork, and are told of it before it joins the scheduler.
  * A failure gives back everything built for the child so far.
  */
 static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
@@ -3277,14 +3432,24 @@ static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
             goto fail_built;
         }
     }
+    if (req->cgroup_fd >= 0) {
+        rc = cgroup_clone_into(child, req->cgroup_fd);
+        if (rc != 0) {
+            goto fail_pidfd;
+        }
+    }
+    rc = proc_hook_can_fork(parent, child, req->flags);
+    if (rc != 0) {
+        goto fail_pidfd;
+    }
     if (((parent->sig_pending | parent->tg->pending) & KSIG_BIT(SIGKILL)) || parent->tg->exiting ||
         parent->tg->exec_task) {
         rc = -EINTR;
-        goto fail_pidfd;
+        goto fail_hooks;
     }
     rc = ns_fork_commit(child);
     if (rc != 0) {
-        goto fail_pidfd;
+        goto fail_hooks;
     }
     if (pf) {
         pidfd_install(pf, pidfd, 0);
@@ -3305,6 +3470,7 @@ static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
     child->affinity = parent->affinity;
     child->bkl_depth = 1;
     child->bkl_frames = 1u;
+    proc_hook_fork(parent, child, req->flags);
     sched_fork(child, parent);
     fork_start(child, parent, &pending);
     if (event) {
@@ -3316,6 +3482,8 @@ static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
     }
     return (int32_t)pid;
 
+fail_hooks:
+    proc_hook_cancel_fork(parent, child, req->flags);
 fail_pidfd:
     if (pf) {
         fd_free(parent->fds, pidfd);
@@ -3332,7 +3500,7 @@ out_delay:
  * whose end sends the caller SIGCHLD (`do_fork`). */
 long sys_fork(isr_params_t *params)
 {
-    struct fork_req req = {SIGCHLD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    struct fork_req req = {SIGCHLD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1};
 
     return do_fork(params, &req);
 }
@@ -3345,7 +3513,7 @@ long sys_fork(isr_params_t *params)
  */
 long sys_vfork(isr_params_t *params)
 {
-    struct fork_req req = {CLONE_VM | CLONE_VFORK | SIGCHLD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    struct fork_req req = {CLONE_VM | CLONE_VFORK | SIGCHLD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1};
 
     return do_fork(params, &req);
 }
@@ -3381,16 +3549,23 @@ static long clone_tls(uint32_t flags, unsigned long tls, struct fork_req *req)
     return err;
 }
 
+/* Options only clone3 supplies. */
+struct clone_options {
+    int clear_sighand;
+    int cgroup_fd;
+};
+
 /** Make the clone `sys_clone` describes, from the arguments of `clone` or of
  * `clone3`; `params` is the caller's frame, which the child's is copied from,
- * `pidfd` the address CLONE_PIDFD stores at, and `clear_sighand` clone3's
- * CLONE_CLEAR_SIGHAND. In an i386 call on x86-64 the TLS argument of
+ * `pidfd` the address CLONE_PIDFD stores at, and `options` the clone3-only
+ * fields, NULL for legacy clone. In an i386 call on x86-64 the TLS argument of
  * CLONE_SETTLS is a `struct user_desc`, whose descriptor the child gets in
  * place of a thread pointer, as Linux's `set_new_tls` has it. The child's
  * id, -EINVAL for a set of flags `sys_clone` does not take, or the error of
  * `arch_clone_tls`, `ia32_clone_tls` or `do_fork`. */
 static int32_t clone_with(isr_params_t *params, uint32_t flags, uintptr_t newsp, uintptr_t ptid,
-                          unsigned long tls, uintptr_t ctid, uintptr_t pidfd, int clear_sighand)
+                          unsigned long tls, uintptr_t ctid, uintptr_t pidfd,
+                          const struct clone_options *options)
 {
     struct fork_req req;
     long err;
@@ -3405,7 +3580,7 @@ static int32_t clone_with(isr_params_t *params, uint32_t flags, uintptr_t newsp,
         ((flags & CLONE_SIGHAND) && !(flags & CLONE_THREAD)) ||
         ((flags & CLONE_PIDFD) && (flags & CLONE_DETACHED)) ||
         ((flags & CLONE_PIDFD) && (flags & CLONE_PARENT_SETTID) && pidfd == ptid) ||
-        (clear_sighand && (flags & CLONE_SIGHAND))) {
+        (options && options->clear_sighand && (flags & CLONE_SIGHAND))) {
         return -EINVAL;
     }
     err = clone_tls(flags, tls, &req);
@@ -3418,7 +3593,8 @@ static int32_t clone_with(isr_params_t *params, uint32_t flags, uintptr_t newsp,
     req.settid = (flags & CLONE_CHILD_SETTID) ? ctid : 0;
     req.cleartid = (flags & CLONE_CHILD_CLEARTID) ? ctid : 0;
     req.pidfd = pidfd;
-    req.clear_sighand = clear_sighand != 0;
+    req.clear_sighand = options && options->clear_sighand;
+    req.cgroup_fd = options ? options->cgroup_fd : -1;
     return do_fork(params, &req);
 }
 
@@ -3454,7 +3630,7 @@ long sys_clone(isr_params_t *params)
 {
     return clone_with(params, (uint32_t)SC_ARG(params, 0), SC_ARG(params, 1), SC_ARG(params, 2),
                       SC_ARG(params, SC_CLONE_TLS), SC_ARG(params, SC_CLONE_CTID),
-                      SC_ARG(params, 2), 0);
+                      SC_ARG(params, 2), NULL);
 }
 
 /** clone(2) from arguments its caller has read in its own order, the i386
@@ -3463,7 +3639,7 @@ long sys_clone(isr_params_t *params)
 long ksys_clone(isr_params_t *params, uint32_t flags, uintptr_t newsp, uintptr_t ptid,
                 unsigned long tls, uintptr_t ctid)
 {
-    return clone_with(params, flags, newsp, ptid, tls, ctid, ptid, 0);
+    return clone_with(params, flags, newsp, ptid, tls, ctid, ptid, NULL);
 }
 
 /* clone3's structure, Linux's struct clone_args as the eight 64-bit fields
@@ -3489,22 +3665,24 @@ long ksys_clone(isr_params_t *params, uint32_t flags, uintptr_t newsp, uintptr_t
  * lowest address of the region with its size, so the child starts at their
  * sum. A structure shorter than the 64 bytes of Linux's first version is
  * EINVAL; a longer one is read when the fields this kernel does not take,
- * set_tid, set_tid_size and cgroup, are zero, and its bytes past those
- * fields are zero, else E2BIG, as Linux reads it. CLONE_PIDFD stores the
+ * set_tid and set_tid_size, are zero, and its bytes past the known fields
+ * are zero, else E2BIG, as Linux reads it. CLONE_PIDFD stores the
  * child's pidfd at the address of its own field, and CLONE_CLEAR_SIGHAND,
  * which glibc's posix_spawn passes with CLONE_VM and CLONE_VFORK, gives the
  * child's process the default handlers in place of the caller's
  * (`fork_clear_handlers`); with CLONE_SIGHAND it is EINVAL. Any other flag
- * past bit 31, CLONE_INTO_CGROUP among them, a signal in the flags, which
- * has a field of its own, CLONE_DETACHED and a field other than the flags
- * wider than an address are EINVAL. The caller's registers are left as
- * they were, since a caller may keep the structure's address in one across
- * the call.
+ * past bit 31 except CLONE_INTO_CGROUP, a signal in the flags, which has a
+ * field of its own, CLONE_DETACHED and a field other than the flags
+ * wider than an address are EINVAL. CLONE_INTO_CGROUP requires all 88
+ * bytes and a cgroup2 directory descriptor. The caller's registers are
+ * left as they were, since a caller may keep the address in one across the
+ * call.
  */
 long sys_clone3(isr_params_t *params)
 {
     uint64_t a[CLONE_ARGS_FIELDS];
-    uint32_t extra[(CLONE_ARGS_KNOWN - 64) / 4];
+    uint32_t extra[(CLONE_ARGS_KNOWN - 64) / 4] = {0};
+    struct clone_options options;
     uintptr_t uargs = SC_ARG(params, 0);
     uint32_t size = USER_LEN32(SC_ARG(params, 1)), at, byte, i;
 
@@ -3530,7 +3708,7 @@ long sys_clone3(isr_params_t *params)
             return -E2BIG;
         }
     }
-    for (i = 0; i < (CLONE_ARGS_KNOWN - 64u) / 4u && 64u + 4u * i < size; i++) {
+    for (i = 0; i < 4; i++) {
         if (extra[i] != 0) {
             return -EINVAL;
         }
@@ -3540,16 +3718,28 @@ long sys_clone3(isr_params_t *params)
             return -EINVAL;
         }
     }
-    if ((a[CA_FLAGS] & ~(0xFFFFFFFFull | CLONE_CLEAR_SIGHAND)) != 0 ||
+    if ((a[CA_FLAGS] & ~(0xFFFFFFFFull | CLONE_CLEAR_SIGHAND | CLONE_INTO_CGROUP)) != 0 ||
         (a[CA_FLAGS] & (CSIGNAL | CLONE_DETACHED)) != 0 || a[CA_EXIT_SIGNAL] > 64u ||
         (a[CA_STACK] == 0) != (a[CA_STACK_SIZE] == 0)) {
+        return -EINVAL;
+    }
+    options.clear_sighand = (a[CA_FLAGS] & CLONE_CLEAR_SIGHAND) != 0;
+    options.cgroup_fd = -1;
+    if (a[CA_FLAGS] & CLONE_INTO_CGROUP) {
+        if (size < CLONE_ARGS_KNOWN || (a[CA_FLAGS] & CLONE_THREAD)) {
+            return -EINVAL;
+        }
+        if (extra[5] || extra[4] > 0x7fffffffu) {
+            return -EBADF;
+        }
+        options.cgroup_fd = (int)extra[4];
+    } else if (extra[4] || extra[5]) {
         return -EINVAL;
     }
     return clone_with(params, (uint32_t)(a[CA_FLAGS] | a[CA_EXIT_SIGNAL]),
                       a[CA_STACK] ? (uintptr_t)(a[CA_STACK] + a[CA_STACK_SIZE]) : 0,
                       (uintptr_t)a[CA_PARENT_TID], (unsigned long)a[CA_TLS],
-                      (uintptr_t)a[CA_CHILD_TID], (uintptr_t)a[CA_PIDFD],
-                      (a[CA_FLAGS] & CLONE_CLEAR_SIGHAND) != 0);
+                      (uintptr_t)a[CA_CHILD_TID], (uintptr_t)a[CA_PIDFD], &options);
 }
 
 /* The options of waitpid, wait4 and waitid. */
@@ -4860,14 +5050,16 @@ static void sig_wake(process_t *t, uint64_t bits)
 /** Whether the current thread has signal work, as Linux 6.12.115's
  * recalc_sigpending judges it (kernel/signal.c:157-178): a signal it does
  * not block, pending for it or for its process, a stop of its process it
- * has not taken, or its tracer's PTRACE_INTERRUPT. These are what
+ * has not taken, its tracer's PTRACE_INTERRUPT, or a freeze of its cgroup,
+ * as Linux's JOBCTL_TRAP_FREEZE. These are what
  * `signal_pending` looks at. With interrupts off, under `sig_lock`. */
 static int sig_work_now(void)
 {
     process_t *self = current_proc;
 
     return ((self->sig_pending | self->tg->pending) & ~self->sig_blocked) != 0 ||
-           (self->tg->stop && !self->stop_seen) || (self->ptrace & PT_INTERRUPT);
+           (self->tg->stop && !self->stop_seen) || (self->ptrace & PT_INTERRUPT) ||
+           self->cgroup_freeze;
 }
 
 /** Recompute the current thread's signal-work flag with interrupts off
@@ -5530,6 +5722,8 @@ static int sig_dequeue(uint64_t wanted, struct k_siginfo *info);
  * Linux's sig_ignored does, since its tracer sees each signal at a
  * signal-delivery stop, where a wait it cut short is restarted. Blocking
  * syscall loops call this on the thread's stack with the big lock held. A
+ * freeze of the thread's cgroup ends the wait too, as Linux's freezer
+ * marks TIF_SIGPENDING, and the call restarts after the thaw. A
  * group stop not yet taken also ends the wait, as Linux 6.12.115's pending
  * job control does (kernel/signal.c:157-164). Before a wait goes back to
  * sleep, discard the ignored signals it passed over, from the thread and
@@ -5558,7 +5752,7 @@ int signal_pending(void)
     }
     flags = sig_irq_save();
     if ((current_proc->ptrace & PT_INTERRUPT) ||
-        (current_proc->tg->stop && !current_proc->stop_seen)) {
+        (current_proc->tg->stop && !current_proc->stop_seen) || current_proc->cgroup_freeze) {
         sig_irq_restore(flags);
         return 1;
     }
@@ -5592,7 +5786,8 @@ int signal_pending(void)
 /**
  * The signal-permission rule (kill(2)), judged per target and per signal.
  *
- * A privileged sender passes. `SIGCONT` passes within one session, whoever owns
+ * A sender with CAP_KILL in the target's user namespace passes, as on Linux.
+ * `SIGCONT` passes within one session, whoever owns
  * the target. Otherwise either of the sender's ids, real or effective, must
  * match either of the target's, real or saved.
  *
@@ -5617,7 +5812,7 @@ int signal_pending(void)
  */
 static int cred_may_signal(const process_t *target, int signo)
 {
-    if (proc_privileged(current_proc)) {
+    if (ns_capable(current_proc, proc_userns(target), CAP_KILL)) {
         return 1;
     }
     if (signo == SIGCONT && current_proc->sid == target->sid) {
@@ -6833,6 +7028,46 @@ static int group_stop_taken(void)
     return 1;
 }
 
+/* The park of the cgroup controllers (`signal_set_park`), or NULL. */
+static int (*park_hook)(void);
+
+void signal_set_park(int (*park)(void))
+{
+    park_hook = park;
+}
+
+int signal_kill_pending(void)
+{
+    return current_proc && (sig_pending_now() & KSIG_BIT(SIGKILL)) != 0;
+}
+
+void signal_park_kick(process_t *t)
+{
+    uint32_t flags = sig_irq_save();
+
+    if (t->cgroup_freeze) {
+        t->sig_woken = 1;
+    }
+    proc_work_set(t, WORK_SIGNAL);
+    sched_mb();
+    if (t->state == PROC_BLOCKED || t != current_proc) {
+        sched_wake_signal(t);
+    }
+    sig_irq_restore(flags);
+}
+
+/** Take the park of the cgroup controllers when the current thread has one
+ * and no SIGKILL is pending, which ends the process first. Returns 1 when
+ * the thread slept there, so that its return looks at everything again. */
+static int park_taken(void)
+{
+    if (!(current_proc->cgroup_freeze || current_proc->cgroup_throttle) || !park_hook ||
+        signal_kill_pending()) {
+        return 0;
+    }
+    return park_hook();
+}
+
 /**
  * Take SIGKILL off the current thread's pending set and its process's as
  * the thread acts on it, as Linux 6.12.115's `get_signal` takes it off the
@@ -6893,9 +7128,11 @@ static void sig_act_default(int signo)
  * after the frame has the handler. A thread whose process is stopped parks
  * here first; a traced one reports the stop to its tracer instead and looks
  * at the stop again when it resumes, so one its tracer detached meanwhile
- * parks, as Linux's detach leaves a tracee to its group's stop. The records
- * of ended threads are freed here too, a point every running process passes
- * where none of them is in use.
+ * parks, as Linux's detach leaves a tracee to its group's stop. Before
+ * either, a thread its cgroup froze or throttled waits in the controllers'
+ * park (`park_taken`), as Linux's get_signal enters do_freezer_trap. The
+ * records of ended threads are freed here too, a point every running
+ * process passes where none of them is in use.
  *
  * After signal work, `signal_restart` reads the live result and orig_nr to
  * restart a call or give it EINTR, after the tracer has made its changes. A
@@ -6934,7 +7171,7 @@ void deliver_signals(isr_params_t *tf)
         uint32_t handler_flags;
         int signo;
 
-        if (group_stop_taken()) {
+        if (park_taken() || group_stop_taken()) {
             signal_work = 1;
             continue;
         }
@@ -7004,8 +7241,8 @@ int signal_return_work(const isr_params_t *tf)
         return 0;
     }
     return proc_dead_threads != 0 || p->restart_due || (p->ptrace & (PT_START | PT_INTERRUPT)) ||
-           p->sigmask_saved || p->sig_woken || p->tick_sigs || p->tg->stop ||
-           (sig_pending_now() & ~p->sig_blocked) != 0;
+           p->sigmask_saved || p->sig_woken || p->tick_sigs || p->tg->stop || p->cgroup_freeze ||
+           p->cgroup_throttle || (sig_pending_now() & ~p->sig_blocked) != 0;
 }
 
 /**
@@ -7551,25 +7788,24 @@ long sys_umask(isr_params_t *params)
 }
 
 /**
- * setuid takes a user ID. A caller privileged in its user namespace
- * (`id_privileged`) gets it as its real, effective and saved IDs; another may
+ * setuid takes a user ID. A caller with CAP_SETUID in its user namespace
+ * (`id_capable`) gets it as its real, effective and saved IDs; another may
  * make its real or saved ID its effective one. The change is the calling
- * thread's alone, as on Linux, and a new effective ID loses what `cred_moved`
- * takes away; ids that leave root empty the ambient set
- * (`ambient_uid_moved`). -EINVAL for -1 or an ID the namespace does not map
- * (`ids_named`), -EPERM otherwise.
+ * thread's alone, as on Linux; a new effective ID loses what `cred_moved`
+ * takes away, and the capabilities move with the ids (`caps_fix_setuid`).
+ * -EINVAL for -1 or an ID the namespace does not map (`ids_named`), -EPERM
+ * otherwise.
  */
 long sys_setuid(isr_params_t *params)
 {
     process_t *p = current_proc;
     uint32_t uid = (uint32_t)SC_ARG(params, 0);
-    uint32_t old_euid = p->euid;
-    int had_root = uids_root(p);
+    uint32_t old_r = p->ruid, old_euid = p->euid, old_s = p->suid;
 
     if (uid == SC_ID_KEEP || ids_named(&uid, 1, 0) != 0) {
         return -EINVAL;
     }
-    if (id_privileged()) {
+    if (id_capable(CAP_SETUID)) {
         if (proc_set_ruid(p, uid) != 0) {
             return -ENOMEM;
         }
@@ -7577,20 +7813,21 @@ long sys_setuid(isr_params_t *params)
         p->suid = uid;
         fsuid_follow(p);
         cred_moved(p, old_euid, p->egid);
-        ambient_uid_moved(p, had_root);
+        caps_fix_setuid(p, old_r, old_euid, old_s);
         return 0;
     }
     if (uid == p->ruid || uid == p->suid) {
         p->euid = uid;
         fsuid_follow(p);
         cred_moved(p, old_euid, p->egid);
-        ambient_uid_moved(p, had_root);
+        caps_fix_setuid(p, old_r, old_euid, old_s);
         return 0;
     }
     return -EPERM;
 }
 
-/** setgid: setuid's rule over the group IDs. */
+/** setgid: setuid's rule over the group IDs, with CAP_SETGID; the
+ * capabilities stay as they are. */
 long sys_setgid(isr_params_t *params)
 {
     process_t *p = current_proc;
@@ -7600,7 +7837,7 @@ long sys_setgid(isr_params_t *params)
     if (gid == SC_ID_KEEP || ids_named(&gid, 1, 1) != 0) {
         return -EINVAL;
     }
-    if (id_privileged()) {
+    if (id_capable(CAP_SETGID)) {
         p->rgid = gid;
         p->egid = gid;
         p->sgid = gid;
@@ -7619,11 +7856,11 @@ long sys_setgid(isr_params_t *params)
 
 /**
  * setreuid takes a real and an effective user ID, -1 keeping either. A caller
- * that is not privileged (`id_privileged`) may set the real ID to its real or
+ * without CAP_SETUID (`id_capable`) may set the real ID to its real or
  * effective one, and the effective ID to any of its three. The saved ID takes
  * the new effective one when the real ID is set, or when the effective ID is
- * set to other than the old real one. Ids that leave root empty the ambient
- * set (`ambient_uid_moved`). -EINVAL for an ID the namespace does not map,
+ * set to other than the old real one. The capabilities move with the ids
+ * (`caps_fix_setuid`). -EINVAL for an ID the namespace does not map,
  * -EPERM.
  */
 long sys_setreuid(isr_params_t *params)
@@ -7631,8 +7868,7 @@ long sys_setreuid(isr_params_t *params)
     process_t *p = current_proc;
     uint32_t v[2];
     uint32_t r, e, new_r, new_e;
-    uint32_t old_euid = p->euid;
-    int had_root = uids_root(p);
+    uint32_t old_r = p->ruid, old_euid = p->euid, old_s = p->suid;
 
     v[0] = (uint32_t)SC_ARG(params, 0);
     v[1] = (uint32_t)SC_ARG(params, 1);
@@ -7643,7 +7879,7 @@ long sys_setreuid(isr_params_t *params)
     e = v[1];
     new_r = (r == SC_ID_KEEP) ? p->ruid : r;
     new_e = (e == SC_ID_KEEP) ? p->euid : e;
-    if (!id_privileged()) {
+    if (!id_capable(CAP_SETUID)) {
         if (r != SC_ID_KEEP && new_r != p->ruid && new_r != p->euid) {
             return -EPERM;
         }
@@ -7661,11 +7897,12 @@ long sys_setreuid(isr_params_t *params)
     p->euid = new_e;
     fsuid_follow(p);
     cred_moved(p, old_euid, p->egid);
-    ambient_uid_moved(p, had_root);
+    caps_fix_setuid(p, old_r, old_euid, old_s);
     return 0;
 }
 
-/** setregid: setreuid's rule over the group IDs. */
+/** setregid: setreuid's rule over the group IDs, with CAP_SETGID; the
+ * capabilities stay as they are. */
 long sys_setregid(isr_params_t *params)
 {
     process_t *p = current_proc;
@@ -7682,7 +7919,7 @@ long sys_setregid(isr_params_t *params)
     e = v[1];
     new_r = (r == SC_ID_KEEP) ? p->rgid : r;
     new_e = (e == SC_ID_KEEP) ? p->egid : e;
-    if (!id_privileged()) {
+    if (!id_capable(CAP_SETGID)) {
         if (r != SC_ID_KEEP && new_r != p->rgid && new_r != p->egid) {
             return -EPERM;
         }
@@ -7702,20 +7939,20 @@ long sys_setregid(isr_params_t *params)
 
 /**
  * setresuid takes a real, an effective and a saved user ID, -1 keeping any of
- * them. A caller that is not privileged (`id_privileged`) may set each only to
- * one of its current three. A call that would change no id, the file-system
- * one included, returns 0 at once, as Linux's does, and so leaves an id that
- * setfsuid set apart, the dumpable flag and the parent-death signal. Ids that
- * leave root empty the ambient set (`ambient_uid_moved`). -EINVAL for an ID
- * the namespace does not map, -EPERM.
+ * them. A caller without CAP_SETUID (`id_capable`) may set each only to one
+ * of its current three. A call that would change no id, the file-system one
+ * included, returns 0 at once, as Linux's does, and so leaves an id that
+ * setfsuid set apart, the capabilities, the dumpable flag and the
+ * parent-death signal. Otherwise the capabilities move with the ids
+ * (`caps_fix_setuid`). -EINVAL for an ID the namespace does not map,
+ * -EPERM.
  */
 long sys_setresuid(isr_params_t *params)
 {
     process_t *p = current_proc;
     uint32_t v[3];
     uint32_t r, e, s;
-    uint32_t old_euid = p->euid;
-    int had_root = uids_root(p);
+    uint32_t old_r = p->ruid, old_euid = p->euid, old_s = p->suid;
 
     v[0] = (uint32_t)SC_ARG(params, 0);
     v[1] = (uint32_t)SC_ARG(params, 1);
@@ -7731,7 +7968,7 @@ long sys_setresuid(isr_params_t *params)
         (s == SC_ID_KEEP || s == p->suid)) {
         return 0;
     }
-    if (!id_privileged()) {
+    if (!id_capable(CAP_SETUID)) {
         int i;
 
         for (i = 0; i < 3; i++) {
@@ -7751,12 +7988,13 @@ long sys_setresuid(isr_params_t *params)
     }
     fsuid_follow(p);
     cred_moved(p, old_euid, p->egid);
-    ambient_uid_moved(p, had_root);
+    caps_fix_setuid(p, old_r, old_euid, old_s);
     return 0;
 }
 
-/** setresgid: setresuid's rule over the group IDs, with its early return
- * for a call that would change no group id. */
+/** setresgid: setresuid's rule over the group IDs, with CAP_SETGID and its
+ * early return for a call that would change no group id; the capabilities
+ * stay as they are. */
 long sys_setresgid(isr_params_t *params)
 {
     process_t *p = current_proc;
@@ -7778,7 +8016,7 @@ long sys_setresgid(isr_params_t *params)
         (s == SC_ID_KEEP || s == p->sgid)) {
         return 0;
     }
-    if (!id_privileged()) {
+    if (!id_capable(CAP_SETGID)) {
         int i;
 
         for (i = 0; i < 3; i++) {
@@ -7804,8 +8042,8 @@ long sys_setresgid(isr_params_t *params)
 /**
  * setfsuid's work on the user ID `uid`, as the caller's user namespace
  * names it: it becomes the caller's file-system user ID when it is the
- * caller's real, effective, saved or file-system ID, or the caller is
- * privileged in its user namespace (`id_privileged`). The call has no error,
+ * caller's real, effective, saved or file-system ID, or the caller holds
+ * CAP_SETUID in its user namespace (`id_capable`). The call has no error,
  * as on Linux: an ID that is refused, or that the namespace does not map, -1
  * among them, changes nothing, and the previous file-system user ID comes
  * back either way, as the namespace sees it, which is how a program reads
@@ -7813,9 +8051,9 @@ long sys_setresgid(isr_params_t *params)
  * effective one until the next call that sets user IDs or an exec
  * (`fsuid_follow`); a change undoes what `cred_undump` takes away. A change
  * from root takes the capabilities of CAP_FS_SET out of the effective set
- * and one to root gives them back (PROC_FSCAPS_OFF), as Linux's
- * `cap_task_fix_setuid` does; a call that sets user IDs and so brings the
- * file-system ID back to root leaves them out.
+ * and one to root gives back those permitted (`caps_fix_setfsuid`); a call
+ * that sets user IDs and so brings the file-system ID back to root leaves
+ * the effective set as it is, as on Linux.
  */
 static long fsuid_set(uint32_t uid)
 {
@@ -7825,12 +8063,8 @@ static long fsuid_set(uint32_t uid)
 
     uid = (uint32_t)k;
     if (k >= 0 && uid != old &&
-        (uid == p->ruid || uid == p->euid || uid == p->suid || id_privileged())) {
-        if (uid_seen(old) == 0 && uid_seen(uid) != 0) {
-            p->fs_own |= PROC_FSCAPS_OFF;
-        } else if (uid_seen(old) != 0 && uid_seen(uid) == 0) {
-            p->fs_own &= ~PROC_FSCAPS_OFF;
-        }
+        (uid == p->ruid || uid == p->euid || uid == p->suid || id_capable(CAP_SETUID))) {
+        caps_fix_setfsuid(p, old, uid);
         p->fsuid = uid;
         p->fs_own |= PROC_FSUID_OWN;
         cred_undump(p);
@@ -7839,8 +8073,9 @@ static long fsuid_set(uint32_t uid)
     return (long)uid_seen(old);
 }
 
-/** `fsuid_set` for the file-system group ID, which also decides the group
- * class of the file access checks. */
+/** `fsuid_set` for the file-system group ID, with CAP_SETGID, which also
+ * decides the group class of the file access checks; the capabilities stay
+ * as they are. */
 static long fsgid_set(uint32_t gid)
 {
     process_t *p = current_proc;
@@ -7849,7 +8084,7 @@ static long fsgid_set(uint32_t gid)
 
     gid = (uint32_t)k;
     if (k >= 0 && gid != old &&
-        (gid == p->rgid || gid == p->egid || gid == p->sgid || id_privileged())) {
+        (gid == p->rgid || gid == p->egid || gid == p->sgid || id_capable(CAP_SETGID))) {
         p->fsgid = gid;
         p->fs_own |= PROC_FSGID_OWN;
         cred_undump(p);
@@ -7927,37 +8162,47 @@ long sys_getresgid(isr_params_t *params)
 
 /**
  * setgroups (setgroups32 on i686) takes a count and a list of group IDs, at
- * most NGROUPS_MAX, as the calling thread's supplementary groups. -EINVAL for
- * a longer list or an ID the user namespace does not map, -EPERM for a caller
- * not privileged there (`id_privileged`) or one whose namespace denies
- * setgroups (`ns_setgroups_denied`), -EFAULT.
+ * most NGROUPS_MAX, Linux's 65536, as the calling thread's supplementary
+ * groups, which a new list holds sorted (`proc_groups_alloc`), as Linux
+ * keeps them, so that getgroups gives them back in order. -EINVAL for a
+ * longer list, -1 or an ID the user namespace does not map, -EPERM for a caller
+ * without CAP_SETGID there (`id_capable`) or one whose namespace denies
+ * setgroups (`ns_setgroups_denied`), -EFAULT, or -ENOMEM.
  */
 long sys_setgroups(isr_params_t *params)
 {
     process_t *p = current_proc;
     uint32_t size = USER_LEN32(SC_ARG(params, 0));
     uintptr_t list_ptr = SC_ARG(params, 1);
-    uint32_t tmp[NGROUPS_MAX];
+    struct group_list *list;
     uint32_t i;
 
     if (size > NGROUPS_MAX) {
         return -EINVAL; /* sized before privilege, the order Linux reports */
     }
-    if (!id_privileged() || ns_setgroups_denied(p)) {
+    if (!id_capable(CAP_SETGID) || ns_setgroups_denied(p)) {
         return -EPERM;
     }
+    list = proc_groups_alloc(size);
+    if (!list) {
+        return -ENOMEM;
+    }
+    if (size != 0 &&
+        copy_from_user(list->gid, (const void __user *)list_ptr, size * sizeof(uint32_t)) != 0) {
+        proc_groups_put(list);
+        return -EFAULT;
+    }
     for (i = 0; i < size; i++) {
-        if (copy_from_user(&tmp[i], (const void __user *)(list_ptr + i * 4), sizeof(tmp[i])) != 0) {
-            return -EFAULT;
+        if (list->gid[i] == SC_ID_KEEP) {
+            break; /* -1 is no group, as Linux's gid_valid has it */
         }
     }
-    if (ids_named(tmp, (int)size, 1) != 0) {
+    if (i < size || ids_named(list->gid, (int)size, 1) != 0) {
+        proc_groups_put(list);
         return -EINVAL;
     }
-    for (i = 0; i < size; i++) {
-        p->groups[i] = tmp[i];
-    }
-    p->ngroups = size;
+    proc_groups_sort(list);
+    proc_groups_set(p, list);
     proc_cred_commit(p);
     return 0;
 }
@@ -8061,8 +8306,9 @@ static void rlimit_for(const process_t *p, uint32_t resource, unsigned long *cur
 
 /**
  * Set a kept limit of `p`'s process, in the record of each of its threads:
- * the soft value at most the hard, the hard raised by root only and lowered
- * by anyone, and RLIMIT_NOFILE never above `fd_nr_open`, fs.nr_open, as
+ * the soft value at most the hard, the hard raised only with
+ * CAP_SYS_RESOURCE and lowered by anyone, and RLIMIT_NOFILE never above
+ * `fd_nr_open`, fs.nr_open, as
  * Linux refuses it with EPERM even to root. A limit that is
  * not kept is accepted and not changed. RLIMIT_NOFILE is the process's own
  * even when it shares its descriptor table with another under CLONE_FILES,
@@ -8080,7 +8326,7 @@ static int rlimit_set(process_t *p, uint32_t resource, unsigned long cur, unsign
     if (cur > max) {
         return -EINVAL;
     }
-    if (max > p->rlim[slot].max && !proc_privileged(current_proc)) {
+    if (max > p->rlim[slot].max && !proc_capable(current_proc, CAP_SYS_RESOURCE)) {
         return -EPERM;
     }
     if (slot == RLIM_NOFILE && max > (unsigned long)fd_nr_open) {
@@ -8097,8 +8343,12 @@ static int rlimit_set(process_t *p, uint32_t resource, unsigned long cur, unsign
 
 /**
  * Find the process `pid` names for a limit call and store it in `*out`: the
- * caller for 0 or its own pid; another process only to root or to a caller
- * of the same real uid. A zombie counts until it is reaped, since its record
+ * caller for 0 or its own pid; another process, as Linux's
+ * `check_prlimit_permission` allows it, only to a caller of its user
+ * namespace whose real uid is each of its three and whose real gid each of
+ * its three, so that no user changes the limits of a set-id program it
+ * started, or to one with CAP_SYS_RESOURCE in its user namespace. A zombie
+ * counts until it is reaped, since its record
  * keeps its limits and its thread group until then, as a Linux zombie keeps
  * its `signal_struct`. Returns 0, -ESRCH for a pid the caller's PID
  * namespace does not show or no record has, or -EPERM.
@@ -8119,7 +8369,11 @@ static int rlimit_target(uint32_t pid, process_t **out)
     if (!p || p->state == PROC_UNUSED) {
         return -ESRCH;
     }
-    if (!proc_privileged(current_proc) && p->ruid != current_proc->ruid) {
+    if (!ns_capable(current_proc, proc_userns(p), CAP_SYS_RESOURCE) &&
+        (proc_userns(p) != proc_userns(current_proc) || p->ruid != current_proc->ruid ||
+         p->euid != current_proc->ruid || p->suid != current_proc->ruid ||
+         p->rgid != current_proc->rgid || p->egid != current_proc->rgid ||
+         p->sgid != current_proc->rgid)) {
         return -EPERM;
     }
     *out = p;
@@ -8303,11 +8557,10 @@ long sys_prlimit64(isr_params_t *params)
 #define PAGE_UP(v) (((v) + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1))
 
 /** Whether the caller may lock memory at all, Linux's can_do_mlock: its
- * soft RLIMIT_MEMLOCK is above 0, or it is privileged, which has
- * CAP_IPC_LOCK. */
+ * soft RLIMIT_MEMLOCK is above 0, or it holds CAP_IPC_LOCK. */
 static int mlock_allowed(void)
 {
-    return current_proc->rlim[RLIM_MEMLOCK].cur != 0 || proc_privileged(current_proc);
+    return current_proc->rlim[RLIM_MEMLOCK].cur != 0 || proc_capable(current_proc, CAP_IPC_LOCK);
 }
 
 /**
@@ -8645,10 +8898,13 @@ static uint32_t mmap_never(const fd_entry_t *e, int shared, int served)
  * A file of memfd_secret maps as `mmap_secret` says. The file's path is
  * built at each reading of /proc/PID/maps (`procfs_maps_names`), as Linux's
  * d_path at that read. A file on ext2 is aligned as MAP_THP_FILE, as
- * Linux's ext2 and ext4 align theirs.
+ * Linux's ext2 and ext4 align theirs. A FUSE file that passes through to a
+ * backing file maps that file in its place (`fuse_map_backing`), as
+ * Linux's `backing_file_mmap` does, keeping the noexec of the FUSE mount.
  */
 static int32_t mmap_file(fd_entry_t *e, int shared, struct map_source *src)
 {
+    struct open_file *via;
     struct shmem *sh;
     int disk;
     int32_t rc = filemap_check(e, shared, src->prot);
@@ -8656,12 +8912,20 @@ static int32_t mmap_file(fd_entry_t *e, int shared, struct map_source *src)
     if (rc != 0) {
         return rc;
     }
+    via = fuse_map_backing(e);
+    if (via) {
+        fd_entry_t backing = *e;
+
+        backing.ofd = via;
+        src->prot |= mmap_never(e, shared, 0) & VM_PROT_NOEXEC;
+        return mmap_file(&backing, shared, src);
+    }
     sh = (e->ofd->vmnt->type == &vfs_tmpfs_type) ? tmpfs_shmem(e->ofd->vnode) : NULL;
     rc = mmap_secret(e, sh, shared, src);
     if (rc != 0) {
         return rc;
     }
-    disk = e->ofd->vmnt->type == &vfs_ext2_type;
+    disk = e->ofd->vmnt->type == &vfs_ext2_type || overlay_map_upper(e->ofd->vmnt, e->ofd->fhandle);
     if (shared && !sh && !disk && (src->prot & VM_PROT_WRITE)) {
         return -ENODEV;
     }
@@ -10362,7 +10626,8 @@ long sys_getpriority(isr_params_t *params)
 
 int proc_nice_allowed(const process_t *p, int32_t nice)
 {
-    return cred_privileged() || (unsigned long)(20 - nice) <= p->rlim[RLIM_NICE].cur;
+    return proc_capable(current_proc, CAP_SYS_NICE) ||
+           (unsigned long)(20 - nice) <= p->rlim[RLIM_NICE].cur;
 }
 
 /**
@@ -10373,7 +10638,7 @@ int proc_nice_allowed(const process_t *p, int32_t nice)
  * effective uid is neither the target's real nor its effective uid gets -EPERM,
  * and one that would lower the target's nice value, raising its priority,
  * past what the target's `RLIMIT_NICE` allows gets -EACCES
- * (`proc_nice_allowed`); effective uid 0 may do both. The targets
+ * (`proc_nice_allowed`); a caller with CAP_SYS_NICE may do both. The targets
  * that pass are changed even when others fail, and the call returns the error
  * of the last that failed, 0 when none did, or -ESRCH when nothing matched;
  * -EINVAL for an unknown `which`. The value is kept and inherited, and the
@@ -10400,7 +10665,8 @@ long sys_setpriority(isr_params_t *params)
         if (!prio_target(p, which, who)) {
             continue;
         }
-        if (!cred_privileged() && current_proc->euid != p->ruid && current_proc->euid != p->euid) {
+        if (!ns_capable(current_proc, proc_userns(p), CAP_SYS_NICE) &&
+            current_proc->euid != p->ruid && current_proc->euid != p->euid) {
             rc = -EPERM;
             continue;
         }
@@ -10435,14 +10701,16 @@ long sys_setpriority(isr_params_t *params)
 #define IOPRIO_BE_NORM (IOPRIO_CLASS_BE << 13 | 4)
 
 /** Whether `ioprio` is a priority Linux takes from this caller: 0 when it
- * is, else the error. The real-time class needs a privileged caller. */
+ * is, else the error. The real-time class needs CAP_SYS_NICE or
+ * CAP_SYS_ADMIN, as Linux's `ioprio_check_cap` asks. */
 static int32_t ioprio_check(uint32_t ioprio)
 {
     uint32_t level = ioprio & 7u;
 
     switch (ioprio >> 13) {
     case IOPRIO_CLASS_RT:
-        if (!cred_privileged()) {
+        if (!proc_capable(current_proc, CAP_SYS_NICE) &&
+            !proc_capable(current_proc, CAP_SYS_ADMIN)) {
             return -EPERM;
         }
         return (ioprio & 0x1fffu) > 7u ? -EINVAL : 0;
@@ -10463,7 +10731,7 @@ static int32_t ioprio_check(uint32_t ioprio)
  * Its arguments are which, who and the priority. The targets are those of
  * `setpriority`: a thread, a process group or a real user, `who` 0 being the
  * caller's own. A caller may change a target whose real uid is its own real or
- * effective uid, and a privileged one any. The targets are changed in turn
+ * effective uid, and one with CAP_SYS_NICE any. The targets are changed in turn
  * until one the caller may not change, which ends the call with -EPERM, as
  * Linux stops; 0 when every target took it, -ESRCH when nothing matched, and
  * the error of `ioprio_check` for a priority it does not pass, or -EINVAL for
@@ -10489,7 +10757,8 @@ long sys_ioprio_set(isr_params_t *params)
         if (!prio_target(p, which - 1, who)) {
             continue;
         }
-        if (!cred_privileged() && p->ruid != current_proc->euid && p->ruid != current_proc->ruid) {
+        if (!proc_capable(current_proc, CAP_SYS_NICE) && p->ruid != current_proc->euid &&
+            p->ruid != current_proc->ruid) {
             return -EPERM;
         }
         p->ioprio = (uint16_t)SC_ARG(params, 2);
@@ -10602,13 +10871,14 @@ static process_t *sched_target(int pid)
 }
 
 /**
- * Whether the caller may change `p`'s scheduling: effective uid 0, or an
+ * Whether the caller may change `p`'s scheduling: CAP_SYS_NICE, or an
  * effective uid equal to the target's effective or real uid, Linux's rule for
- * a caller without CAP_SYS_NICE.
+ * a caller without that capability.
  */
 static int sched_may_change(const process_t *p)
 {
-    return cred_privileged() || current_proc->euid == p->euid || current_proc->euid == p->ruid;
+    return proc_capable(current_proc, CAP_SYS_NICE) || current_proc->euid == p->euid ||
+           current_proc->euid == p->ruid;
 }
 
 /**
@@ -10771,7 +11041,7 @@ static int32_t sched_check(const process_t *p, const struct sched_req *a, int po
         sched_policy_rt(policy) != (a->priority != 0)) {
         return -EINVAL;
     }
-    if (!cred_privileged()) {
+    if (!proc_capable(current_proc, CAP_SYS_NICE)) {
         rc = sched_user_check(p, a, policy, reset);
         if (rc != 0) {
             return rc;
@@ -11606,6 +11876,14 @@ long sys_sched_setaffinity(isr_params_t *params)
 
 #define PR_CAP_AMBIENT 47
 
+#define PR_GET_KEEPCAPS 7
+
+#define PR_SET_KEEPCAPS 8
+
+#define PR_GET_SECUREBITS 27
+
+#define PR_SET_SECUREBITS 28
+
 #define PR_SET_THP_DISABLE 41
 
 #define PR_GET_THP_DISABLE 42
@@ -11626,11 +11904,11 @@ static int cap_in(const uint32_t *set, unsigned long cap)
  * prctl's PR_CAP_AMBIENT, the operation `op` with the capability `cap` and
  * the last two arguments `rest`, which must be 0, as Linux's `cap_task_prctl`
  * takes it. PR_CAP_AMBIENT_IS_SET answers whether `cap` is in the ambient
- * set, 1 or 0; PR_CAP_AMBIENT_RAISE adds it, for a thread that holds it
- * (`cap_word`) and has it in its inheritable set, else -EPERM;
- * PR_CAP_AMBIENT_LOWER takes it out, and PR_CAP_AMBIENT_CLEAR_ALL, whose
- * `cap` must be 0 too, empties the set. -EINVAL for another operation or a
- * capability past CAP_LAST_CAP.
+ * set, 1 or 0; PR_CAP_AMBIENT_RAISE adds it, for a thread that has it in
+ * its permitted (`cap_word`) and inheritable sets and no
+ * SECBIT_NO_CAP_AMBIENT_RAISE, else -EPERM; PR_CAP_AMBIENT_LOWER takes it
+ * out, and PR_CAP_AMBIENT_CLEAR_ALL, whose `cap` must be 0 too, empties the
+ * set. -EINVAL for another operation or a capability past CAP_LAST_CAP.
  */
 static long prctl_ambient(unsigned long op, unsigned long cap, unsigned long rest)
 {
@@ -11651,7 +11929,8 @@ static long prctl_ambient(unsigned long op, unsigned long cap, unsigned long res
     case PR_CAP_AMBIENT_IS_SET:
         return cap_in(p->cap_amb, cap);
     case PR_CAP_AMBIENT_RAISE:
-        if (!cap_holds(p, (uint32_t)cap) || !cap_in(p->cap_inh, cap)) {
+        if (!(cap_word(p, (uint32_t)cap >> 5) & (1u << (cap & 31u))) || !cap_in(p->cap_inh, cap) ||
+            (p->securebits & SECBIT_NO_CAP_AMBIENT_RAISE)) {
             return -EPERM;
         }
         p->cap_amb[cap >> 5] |= 1u << (cap & 31u);
@@ -11692,6 +11971,54 @@ static long prctl_thp_disable(int on)
     bkl_take(depth);
     kirq_restore(flags);
     return rc;
+}
+
+/**
+ * prctl's PR_SET_SECUREBITS, which makes `bits` the calling thread's
+ * securebits, as Linux's `cap_task_prctl` takes them: -EPERM for a thread
+ * without CAP_SETPCAP in its user namespace, a change of a locked bit, a
+ * lock taken off, or a bit Linux has not defined among the four it keeps
+ * (SECBIT_ALL_BITS) and their locks.
+ */
+static long prctl_securebits(unsigned long bits)
+{
+    process_t *p = current_proc;
+    uint32_t old = p->securebits;
+
+    if ((((old & SECBIT_ALL_LOCKS) >> 1) & (old ^ bits)) != 0 ||
+        (old & SECBIT_ALL_LOCKS & ~bits) != 0 ||
+        (bits & ~(unsigned long)(SECBIT_ALL_LOCKS | SECBIT_ALL_BITS)) != 0 ||
+        !cap_holds(p, CAP_SETPCAP)) {
+        return -EPERM;
+    }
+    p->securebits = (uint32_t)bits;
+    proc_cred_commit(p);
+    return 0;
+}
+
+/**
+ * prctl's PR_SET_KEEPCAPS, which sets SECBIT_KEEP_CAPS when `on` is 1 and
+ * clears it when it is 0, so that a change of every user id from root keeps
+ * the permitted set (`caps_fix_setuid`) until the next exec. -EINVAL for
+ * another value, -EPERM while SECBIT_KEEP_CAPS_LOCKED is set.
+ */
+static long prctl_keepcaps(unsigned long on)
+{
+    process_t *p = current_proc;
+
+    if (on > 1) {
+        return -EINVAL;
+    }
+    if (p->securebits & SECBIT_KEEP_CAPS_LOCKED) {
+        return -EPERM;
+    }
+    if (on) {
+        p->securebits |= SECBIT_KEEP_CAPS;
+    } else {
+        p->securebits &= ~SECBIT_KEEP_CAPS;
+    }
+    proc_cred_commit(p);
+    return 0;
 }
 
 /**
@@ -11754,7 +12081,10 @@ static long prctl_bset(unsigned long option, unsigned long cap)
  *
  * PR_CAPBSET_READ and PR_CAPBSET_DROP read and drop a capability of the
  * bounding set (`prctl_bset`), and PR_CAP_AMBIENT reads and changes the
- * ambient set (`prctl_ambient`).
+ * ambient set (`prctl_ambient`). PR_GET_SECUREBITS returns the securebits
+ * and PR_SET_SECUREBITS sets them (`prctl_securebits`); PR_GET_KEEPCAPS
+ * returns SECBIT_KEEP_CAPS, 0 or 1, and PR_SET_KEEPCAPS sets it
+ * (`prctl_keepcaps`).
  *
  * PR_SET_THP_DISABLE, with the last three arguments 0, turns transparent
  * huge pages off in the address space when the second argument is not 0
@@ -11835,6 +12165,14 @@ long sys_prctl(isr_params_t *params)
         return prctl_bset(SC_ARG(params, 0), arg2);
     case PR_CAP_AMBIENT:
         return prctl_ambient(arg2, SC_ARG(params, 2), SC_ARG(params, 3) | SC_ARG(params, 4));
+    case PR_GET_SECUREBITS:
+        return (long)current_proc->securebits;
+    case PR_SET_SECUREBITS:
+        return prctl_securebits(arg2);
+    case PR_GET_KEEPCAPS:
+        return (current_proc->securebits & SECBIT_KEEP_CAPS) ? 1 : 0;
+    case PR_SET_KEEPCAPS:
+        return prctl_keepcaps(arg2);
     case PR_SET_THP_DISABLE:
         if (rest != 0) {
             return -EINVAL;
@@ -11917,10 +12255,8 @@ static int32_t cap_pid_in(uintptr_t uhdr, int32_t *pid)
  * capget takes header and the sets' words.
  *
  * The sets of the thread the header's pid names, the caller for 0: the
- * effective set as `cap_eff_word` gives it, which has the capabilities of
- * file access by the file-system user id, the permitted set as `cap_word`
- * gives it with the effective set's capabilities, and the inheritable set
- * capset stored (`cap_inh`). With a null
+ * effective set (`cap_eff_word`), the permitted set (`cap_word`) and the
+ * inheritable set (`cap_inh`). With a null
  * second argument the call is a query of the version alone, and returns 0 even
  * for an unknown version, over which the preferred one is written
  * (`cap_version_in`). -ESRCH for a pid that names no thread, -EINVAL for a
@@ -11954,8 +12290,8 @@ long sys_capget(isr_params_t *params)
     k_memset(d, 0, sizeof(d));
     d[0].effective = cap_eff_word(p, 0);
     d[1].effective = cap_eff_word(p, 1);
-    d[0].permitted = cap_word(p, 0) | d[0].effective;
-    d[1].permitted = cap_word(p, 1) | d[1].effective;
+    d[0].permitted = cap_word(p, 0);
+    d[1].permitted = cap_word(p, 1);
     d[0].inheritable = p->cap_inh[0];
     d[1].inheritable = p->cap_inh[1];
     if (copy_to_user((void __user *)SC_ARG(params, 1), d, words * sizeof(d[0])) != 0) {
@@ -11967,24 +12303,19 @@ long sys_capget(isr_params_t *params)
 /**
  * capset takes header and the sets' words.
  *
- * The calling thread keeps the capabilities of the permitted set it gives
- * and loses the rest (`cap_store`), until an exec gives back those of its
- * bounding and inheritable sets (`exec_ids`). The kernel keeps one set for
- * the effective and permitted ones, so the effective set a thread holds is
- * its permitted one, and it is privileged while that has CAP_SYS_ADMIN
- * (`nocaps`): Chromium's zygote gives up every capability in each process
- * it forks, and keeps CAP_SYS_ADMIN alone in a user namespace; bubblewrap
- * keeps those its caller asks for, in the inheritable set too, and raises
- * them as ambient so that the command it runs keeps them.
- *
- * The rules are Linux's `cap_capset`: bits past CAP_LAST_CAP are ignored; a
- * pid other than 0 and the caller's is -EPERM, as is a permitted set wider
- * than the thread holds, an effective set wider than the permitted one, or
- * an inheritable set with a capability not already inheritable that is
- * outside the bounding set or, for a thread without CAP_SETPCAP, outside
- * the permitted set it holds. The ambient set keeps only what is in both
- * the new permitted and inheritable sets. An unknown version is -EINVAL,
- * and memory that cannot be read -EFAULT.
+ * The calling thread's effective, permitted and inheritable sets become
+ * those it gives, as Linux's `cap_capset` takes them: bits past
+ * CAP_LAST_CAP are ignored; a pid other than 0 and the caller's is -EPERM,
+ * as is a permitted set wider than the thread's, an effective set wider
+ * than the new permitted one, or an inheritable set with a capability not
+ * already inheritable that is outside the bounding set or, for a thread
+ * without CAP_SETPCAP in its effective set, outside its permitted set. The
+ * ambient set keeps only what is in both the new permitted and inheritable
+ * sets. Chromium's zygote gives up every capability in each process it
+ * forks; bubblewrap and systemd keep those a command is to have, in the
+ * inheritable set too, and raise them ambient (`prctl_ambient`) so that an
+ * exec keeps them. An unknown version is -EINVAL, and memory that cannot be
+ * read -EFAULT.
  */
 long sys_capset(isr_params_t *params)
 {
@@ -12011,23 +12342,25 @@ long sys_capset(isr_params_t *params)
         return -EFAULT;
     }
     for (i = 0; i < 2; i++) {
-        uint32_t valid = i == 0 ? 0xFFFFFFFFu : CAP_HIGH_WORD;
-        uint32_t held = cap_word(p, i) | cap_eff_word(p, i);
+        uint32_t valid = CAP_FULL_WORD(i);
+        uint32_t held = cap_word(p, i);
         uint32_t inh_room = valid & ~p->bset_lost[i];
 
         d[i].effective &= valid;
         d[i].permitted &= valid;
         d[i].inheritable &= valid;
-        if (!setpcap) {
-            inh_room &= held;
+        if (!setpcap && (d[i].inheritable & ~(p->cap_inh[i] | held)) != 0) {
+            return -EPERM;
         }
         if ((d[i].permitted & ~held) != 0 || (d[i].effective & ~d[i].permitted) != 0 ||
             (d[i].inheritable & ~(p->cap_inh[i] | inh_room)) != 0) {
             return -EPERM;
         }
     }
-    cap_store(p, ~d[0].permitted, ~d[1].permitted);
+    p->caps_own = 1;
     for (i = 0; i < 2; i++) {
+        p->cap_prm[i] = d[i].permitted;
+        p->cap_eff[i] = d[i].effective;
         p->cap_inh[i] = d[i].inheritable;
         p->cap_amb[i] &= d[i].permitted & d[i].inheritable;
     }

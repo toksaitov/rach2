@@ -54,6 +54,31 @@ unusedStructMember:*sys/lib/spinlock.c
 # size, the bytes TUNSETIFF and TUNGETIFF copy; nothing reads its members.
 unusedStructMember:*sys/network/driver/tap.c
 
+# mount_setattr(2)'s `struct mount_attr` holds the user namespace of an
+# idmapped mount, which Rach2 refuses, and its test's copy holds it too.
+unusedStructMember:*sys/fs/mountapi.c
+unusedStructMember:*tests/musl/mountapimusl.c
+
+# The FUSE cases' wire.h and the cache case's notifications and ACL hold
+# Linux's FUSE records and its ACL's xattr form, which the kernel reads and
+# writes whole; the members the cases do not set hold their offsets. The
+# cache case's cache.h and the io case's io.h hold the page the daemons and
+# the client share, whose members one file sets and another reads.
+unusedStructMember:*tests/system/fuse/core/wire.h
+unusedStructMember:*tests/system/fuse/cache/cache.h
+unusedStructMember:*tests/system/fuse/io/io.h
+unusedStructMember:*tests/system/fuse/cache/check.c
+unusedStructMember:*tests/system/fuse/cache/attrs.c
+
+# The device program case's instruction and attribute structs are Linux's
+# struct bpf_insn and parts of union bpf_attr, which bpf(2) reads whole; the
+# members the case does not set hold their offsets.
+unusedStructMember:*tests/cases/machine/devbpf_guest.c
+
+# rawmusl.c's `struct filter_insn` is Linux's struct sock_filter, which the
+# kernel reads whole; the probe only initializes an array of it.
+unusedStructMember:*tests/musl/rawmusl.c
+
 # The ABI layout structs in the timestamp probes.
 
 # `struct old_stat` in these two mirrors the kernel's `struct linux_stat` field
@@ -326,10 +351,11 @@ unusedStructMember:*tools/etude/include/etude/remote.h
 # for would need a cast at every call.
 constParameter:*tools/verify/prosecheck.c
 
-# `struct insn` in the seccomp probe is Linux's struct sock_filter, a BPF
-# instruction the probe writes in initializers and the kernel reads; no
-# member is read by name.
+# `struct insn` in the seccomp and isolation probes is Linux's struct
+# sock_filter, a BPF instruction the probe writes in initializers and the
+# kernel reads; no member is read by name.
 unusedStructMember:*tests/musl/seccompmusl.c
+unusedStructMember:*tests/musl/isomusl.c
 
 # `struct etude_termination` is the interface that libetude-case fills and
 # machine scenarios read; cppcheck judges the header as a file of its own and

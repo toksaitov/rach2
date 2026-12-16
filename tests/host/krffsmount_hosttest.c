@@ -170,6 +170,12 @@ void vfs_mount_halted(struct vfs_mount *base)
     base->flags |= VFS_MS_RDONLY;
 }
 
+/** Not reached: no description here has a detached tree of mounts. */
+void vfs_tree_closed(struct mntns *ns)
+{
+    (void)ns;
+}
+
 #ifndef KRFFS_OPEN_TEST
 /** Release the mounted open record at the description's last close. */
 void vfs_desc_close(struct vfs_mount *mnt, void *node, void *handle)

@@ -272,6 +272,57 @@ const struct netdev_ops rtl8168_netdev = {"third",    third_init, third_tx,    0
 
 #include "network/driver/netdev.c"
 
+/** The model has only the first network namespace, NULL. */
+const struct netns *net_ns_here(void)
+{
+    return 0;
+}
+
+/** The model's first namespace's `lo`, the probe's. */
+struct netdev *netif_lo_of(const struct netns *ns)
+{
+    (void)ns;
+    return netdev_loopback();
+}
+
+/** The model's one processor's sending context, of the first namespace. */
+struct ip_tx_context *ip_tx_here(void)
+{
+    static struct ip_tx_context here;
+
+    return &here;
+}
+
+/** The model's namespaces do not end. */
+void tap_ns_gone(const struct netns *ns)
+{
+    (void)ns;
+}
+
+/** The model's namespaces do not end. */
+void netdev_route_ns_gone(const struct netns *ns)
+{
+    (void)ns;
+}
+
+/** The model's namespaces do not end. */
+void net_rule_ns_gone(const struct netns *ns)
+{
+    (void)ns;
+}
+
+/** The model's namespaces keep no IPv4 settings of their own. */
+void netconf_ns_gone(const struct netns *ns)
+{
+    (void)ns;
+}
+
+/** The model's namespaces keep no IPv6 settings of their own. */
+void nd6_ns_gone(const struct netns *ns)
+{
+    (void)ns;
+}
+
 /** Put every model back to a state where nothing has happened, with `a`, `b`
  * and `c` as the verdicts of the three models' first cards. */
 static void reset(int a, int b, int c)
@@ -564,6 +615,21 @@ void route6_forget(struct netdev *nd, int proto)
 void ip6_forget_dev(struct netdev *nd)
 {
     (void)nd;
+}
+/** The model keeps no frame on the loopback backlog. */
+void ip_loop_dev_gone(const struct netdev *nd)
+{
+    (void)nd;
+}
+/** Fill `buf` with a fixed pattern; the model makes no random address. */
+void krandom_bytes(void *buf, uint32_t n)
+{
+    uint8_t *b = (uint8_t *)buf;
+    uint32_t i;
+
+    for (i = 0; i < n; i++) {
+        b[i] = (uint8_t)(0x42 + i);
+    }
 }
 
 /** No packet socket bound. */
@@ -1017,8 +1083,8 @@ int main(void)
     CHECK(same(netdev_name(netdev_at(1)), "second"), "the second driver's is next");
     CHECK(same(netdev_name(netdev_at(2)), "third"), "and the third driver's last");
     CHECK(same(trace, "1230"), "every driver is asked, in the table's order");
-    CHECK(netdev_at(0)->index == 1 && netdev_at(1)->index == 2 && netdev_at(2)->index == 3,
-          "and they are numbered from one, as a packet socket binds to them");
+    CHECK(netdev_at(0)->index == 2 && netdev_at(1)->index == 3 && netdev_at(2)->index == 4,
+          "and they are numbered from two, after lo, as a packet socket binds to them");
     CHECK(same(netdev_at(0)->name, "eth0") && same(netdev_at(1)->name, "eth1") &&
               same(netdev_at(2)->name, "eth2"),
           "and named eth0 upward in the order they were found");

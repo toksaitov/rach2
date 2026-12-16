@@ -60,9 +60,9 @@ static enum bootverb parse(char *a1, char *a2, char *a3, const char **arg)
 /** Check that every verb the parser takes is one `bootverb_known` knows. */
 static void check_known(void)
 {
-    static const char *const names[] = {"status",   "commit", "cancel",    "kernel",
-                                        "config",   "trial",  "env",       "grub",
-                                        "fallback", "booted", "rootimage", "fsck"};
+    static const char *const names[] = {
+        "status",   "commit", "cancel", "kernel", "config",     "trial",  "env",       "grub",
+        "fallback", "booted", "image",  "fsck",   "generation", "return", "rootimage", "checked"};
     unsigned i;
 
     for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
@@ -72,7 +72,7 @@ static void check_known(void)
 }
 
 /** Check `fsck`, which takes one operand, the volumes' UUIDs, and returns
- *  it. */
+ *  it, and `checked`, which takes them or none. */
 static void check_fsck(void)
 {
     static char list[] = "0e7a3c1d-6f52-4b8e-9d10-2a5c4e6f8b90";
@@ -83,6 +83,38 @@ static void check_fsck(void)
     CHECK(parse((char *)"fsck", 0, 0, &arg) == BOOTVERB_NONE, "fsck with no volume is refused");
     CHECK(parse((char *)"fsck", list, list, &arg) == BOOTVERB_NONE,
           "fsck with a surplus operand is refused");
+    CHECK(parse((char *)"checked", 0, 0, &arg) == BOOTVERB_CHECKED && arg == 0,
+          "checked alone is a verb with no operand");
+    CHECK(parse((char *)"checked", list, 0, &arg) == BOOTVERB_CHECKED && arg == list,
+          "checked with the volumes left returns the list");
+    CHECK(parse((char *)"checked", list, list, &arg) == BOOTVERB_NONE,
+          "checked with a surplus operand is refused");
+}
+
+/** Check the verbs of the candidate's root image: `image` and `generation`
+ *  read with no operand and write with one, and `return` takes none. */
+static void check_image(void)
+{
+    static char spec[] = "GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,6:/nixos/root.ext2";
+    static char none[] = "none";
+    const char *arg = spec;
+
+    CHECK(parse((char *)"image", 0, 0, &arg) == BOOTVERB_IMAGE && arg == 0,
+          "image alone is a verb with no operand");
+    CHECK(parse((char *)"image", spec, 0, &arg) == BOOTVERB_IMAGE && arg == spec,
+          "image with a place returns it");
+    CHECK(parse((char *)"image", spec, none, &arg) == BOOTVERB_NONE,
+          "image with a surplus operand is refused");
+    arg = spec;
+    CHECK(parse((char *)"generation", 0, 0, &arg) == BOOTVERB_GENERATION && arg == 0,
+          "generation alone is a verb with no operand");
+    CHECK(parse((char *)"generation", none, 0, &arg) == BOOTVERB_GENERATION && arg == none,
+          "generation with a name returns it");
+    CHECK(parse((char *)"generation", none, none, &arg) == BOOTVERB_NONE,
+          "generation with a surplus operand is refused");
+    CHECK(parse((char *)"return", 0, 0, &arg) == BOOTVERB_RETURN, "return is a verb");
+    CHECK(parse((char *)"return", none, 0, &arg) == BOOTVERB_NONE,
+          "return with an operand is refused");
 }
 
 /**
@@ -101,6 +133,7 @@ int main(void)
     CHECK(parse((char *)"booted", (char *)"extra", 0, &arg) == BOOTVERB_NONE,
           "booted with a surplus argument is refused");
     check_fsck();
+    check_image();
     CHECK(parse((char *)"kernel", (char *)"/tmp/k", 0, &arg) == BOOTVERB_KERNEL,
           "kernel with a path is a verb");
 

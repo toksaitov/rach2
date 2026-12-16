@@ -329,6 +329,11 @@ qemu-system-x86_64 1 qemu-system
 qemu-system-x86_64-microvm 1 qemu-system
 rdate 1 busybox-util-linux
 rdev 1 busybox-util-linux
+rdp-connection 8 rdpd
+rdp-files 8 rdpd
+rdp-login 8 rdpd
+rdp-session 8 rdpd
+rdp-udp 8 rdpd
 readahead 1 busybox-miscutils
 readlink 1 busybox-coreutils
 readlink 2 symlink
@@ -949,3 +954,6 @@ xvidtune 1 x11-xserver-utils
 # Input method tools brought in by the apps layer.
 ibus-daemon 1 ibus
 ibus-setup 1 ibus
+
+# Steam's check of Debian packages, brought in by the apps layer.
+steamdeps 1 steam

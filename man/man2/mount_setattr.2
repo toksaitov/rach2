@@ -1,0 +1,114 @@
+.Dd December 16, 2026
+.Dt MOUNT_SETATTR 2
+.Os
+.Sh NAME
+.Nm mount_setattr
+.Nd change the flags and the propagation of mounts
+.Sh SYNOPSIS
+.In linux/mount.h
+.In sys/syscall.h
+.Ft int
+.Fn syscall SYS_mount_setattr "int dirfd" "const char *path" "unsigned int flags" "struct mount_attr *attr" "size_t size"
+.Sh DESCRIPTION
+.Nm
+changes the mount whose root is
+.Fa path ,
+a name relative to
+.Fa dirfd
+as
+.Xr openat 2
+takes one, and with
+.Dv AT_RECURSIVE
+in
+.Fa flags
+every mount below it.
+All of them change or none does.
+The mount may be one that has no place yet, through the descriptor that
+.Xr fsmount 2
+or
+.Xr open_tree 2
+gave.
+.Pp
+.Fa size
+is the size of
+.Fa *attr ,
+whose fields are of 64 bits:
+.Bl -tag -width attr_clr
+.It Va attr_clr
+The flags to clear, first.
+.It Va attr_set
+The flags to set, those of
+.Xr fsmount 2 .
+The three values of the access time are one field: a change of it clears
+the whole of
+.Dv MOUNT_ATTR__ATIME Pq 0x70
+and sets the new value.
+.It Va propagation
+0, or one of
+.Dv MS_SHARED ,
+.Dv MS_SLAVE ,
+.Dv MS_PRIVATE
+and
+.Dv MS_UNBINDABLE ,
+as in
+.Xr mount 2 .
+.It Va userns_fd
+Not read, since a mount with ids of its own,
+.Dv MOUNT_ATTR_IDMAP ,
+is refused.
+.El
+.Pp
+A structure that asks for nothing changes nothing and succeeds before
+.Fa path
+is looked at.
+.Pp
+.Fa flags
+also has
+.Dv AT_EMPTY_PATH ,
+with which an empty
+.Fa path
+names what
+.Fa dirfd
+is open on;
+.Dv AT_SYMLINK_NOFOLLOW ,
+which does not follow a symbolic link at the end of
+.Fa path ;
+and
+.Dv AT_NO_AUTOMOUNT ,
+which has no effect.
+.Sh RETURN VALUES
+0, or \-1 with
+.Va errno
+set.
+.Sh ERRORS
+.Bl -tag -width Er
+.It Bq Er E2BIG
+.Fa size
+is above a page, or the structure has a byte past the fields above that is
+not 0.
+.It Bq Er EBUSY
+A mount to be made read-only has a file open for writing.
+.It Bq Er EFAULT
+The structure cannot be read.
+.It Bq Er EINVAL
+.Fa flags
+or a field has a bit not listed here,
+.Fa size
+is below 32, the access time is set and not cleared, two kinds of
+propagation are asked for, or the place is no mount's root or not in the
+caller's mount namespace.
+.It Bq Er ENOMEM
+The kernel has no memory for the change.
+.It Bq Er EPERM
+The caller is not privileged over its mount namespace; or it has not
+effective user ID 0 and clears a read-only, nosuid, nodev or noexec flag.
+.El
+.Pp
+The errors of the walk to
+.Fa path
+are those of
+.Xr openat 2 .
+.Sh SEE ALSO
+.Xr fsmount 2 ,
+.Xr mount 2 ,
+.Xr open_tree 2

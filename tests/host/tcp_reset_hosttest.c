@@ -28,6 +28,7 @@
  * twelve bytes 00 to 0b, so the hash of every connection here is a constant
  * the test states.
  * host-deps: rach2/sys/tick.c
+ * host-deps: rach2/sys/network/net_hook.c
  */
 
 extern int printf(const char *fmt, ...);
@@ -36,6 +37,7 @@ extern int printf(const char *fmt, ...);
 #include "../../rach2/sys/lib/kstring.h"
 #include "../../rach2/sys/network/tcp/tcp.h"
 #include "../../rach2/sys/network/driver/netdev.h"
+#include "../../rach2/sys/network/ip/ip.h"
 #include "../../rach2/sys/network/socket/socket.h"
 
 /* ---- the clock, the key, and the layers above and below ---- */
@@ -272,9 +274,14 @@ uint32_t ip_source(uint32_t dst)
     return (dst & 0xFF000000u) == 0x7F000000u ? 0x7F000001u : net_ip_addr;
 }
 
-/* The namespace of the segment being sent or delivered: always the first,
- * the model's only one. */
-const struct netns *ip_ns;
+/** The send context of the model's one processor (ip.h): the first
+ * namespace, the model's only one, and no mark. */
+struct ip_tx_context *ip_tx_here(void)
+{
+    static struct ip_tx_context here;
+
+    return &here;
+}
 
 /** Record a segment sent from `src`, as ip_tx does. */
 int ip_tx_from(uint32_t src, uint32_t dst, uint8_t proto, const uint8_t *payload, uint16_t len,

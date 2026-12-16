@@ -1,0 +1,361 @@
+/* The cgroup2 core files and process migration permission checks. */
+
+#include "cgroup2.h"
+
+#include "../vfs.h"
+#include "../krffs.h"
+#include "../../lib/kerrno.h"
+#include "../../lib/kstd.h"
+#include "../../proc/controllers/controllers.h"
+#include "../../proc/ns.h"
+#include "../../proc/process.h"
+#include "../../proc/sched.h"
+#include "../../proc/tgroup.h"
+#include "../../syscall_internal.h"
+#include "../../timer.h"
+
+/* A slice of generated text. skip counts bytes before the read's offset. */
+struct read_text {
+    char *buf;
+    uint32_t left;
+    uint32_t used;
+    uint64_t skip;
+};
+
+/** Append the requested part of a string to a read. */
+static void text_put(struct read_text *out, const char *s)
+{
+    uint32_t n = (uint32_t)k_strlen(s);
+
+    if (out->skip >= n) {
+        out->skip -= n;
+        return;
+    }
+    s += (uint32_t)out->skip;
+    n -= (uint32_t)out->skip;
+    out->skip = 0;
+    if (n > out->left) {
+        n = out->left;
+    }
+    k_memcpy(out->buf + out->used, s, n);
+    out->used += n;
+    out->left -= n;
+}
+
+/** Append an unsigned decimal value followed by a newline. */
+static void text_num(struct read_text *out, uint64_t n)
+{
+    char buf[22];
+    size_t i = sizeof(buf);
+    uint64_t rem;
+
+    buf[--i] = 0;
+    buf[--i] = '\n';
+    do {
+        n = tick_div64(n, 10u, &rem);
+        buf[--i] = (char)('0' + rem);
+    } while (n);
+    text_put(out, buf + i);
+}
+
+/** Return the first live thread of a process, or NULL after its last exit. */
+static struct process *live_thread(const struct process *p)
+{
+    struct process *t;
+
+    for (t = p->tg->threads; t; t = t->group_link.next) {
+        if (cgroup_live(t)) {
+            return t;
+        }
+    }
+    return NULL;
+}
+
+/** Generate a process or thread view using the reader's PID namespace. */
+static void members(struct read_text *out, const struct cgroup *group, int threads)
+{
+    struct process *p, *t;
+    uint32_t id;
+
+    for (p = proc_list; p && out->left; p = p->next) {
+        if (threads) {
+            t = cgroup_live(p) ? p : NULL;
+        } else {
+            t = signal_process_target(p) ? live_thread(p) : NULL;
+        }
+        if (!t || cgroup_member(t) != group) {
+            continue;
+        }
+        id = pid_seen(threads ? t->pid : t->tgid);
+        if (id) {
+            text_num(out, id);
+        }
+    }
+}
+
+/** Generate the space-separated names in a controller mask. */
+static void controller_names(struct read_text *out, unsigned int mask)
+{
+    unsigned int i;
+    const char *sep = "";
+
+    for (i = 0; mask; i++, mask >>= 1) {
+        if (mask & 1u) {
+            text_put(out, sep);
+            text_put(out, cgroup_controller_at(i)->name);
+            sep = " ";
+        }
+    }
+    if (*sep) {
+        text_put(out, "\n");
+    }
+}
+
+/** Read the runtime charged to the group, including its descendants. */
+static uint64_t usage_usec(const struct cgroup *group)
+{
+    uint32_t irq = sched_lock_take();
+    uint64_t ns = group->cpu_ns;
+
+    sched_lock_give(irq);
+    return tick_div64(ns, 1000u, NULL);
+}
+
+int32_t cgroup2_read_control(struct cgroup_node *node, void *buf, uint32_t count, uint64_t offset)
+{
+    struct cgroup *group = node->group;
+    struct read_text out;
+    uint32_t periods, throttled;
+    uint64_t throttled_usec;
+
+    out.buf = buf;
+    out.left = count;
+    out.used = 0;
+    out.skip = offset;
+
+    switch (node->file) {
+    case CG2_PROCS:
+    case CG2_THREADS:
+        members(&out, group, node->file == CG2_THREADS);
+        break;
+    case CG2_CONTROLLERS:
+        controller_names(&out, cgroup_available(group));
+        break;
+    case CG2_SUBTREE:
+        controller_names(&out, group->subtree);
+        break;
+    case CG2_TYPE:
+        text_put(&out, "domain\n");
+        break;
+    case CG2_EVENTS:
+        text_put(&out, group->populated ? "populated 1\n" : "populated 0\n");
+        text_put(&out, group->frozen ? "frozen 1\n" : "frozen 0\n");
+        break;
+    case CG2_STAT:
+        text_put(&out, "nr_descendants ");
+        text_num(&out, group->descendants);
+        text_put(&out, "nr_dying_descendants ");
+        text_num(&out, group->dying);
+        break;
+    case CG2_CPU_STAT:
+        text_put(&out, "usage_usec ");
+        text_num(&out, usage_usec(group));
+        if (cpu_bandwidth_stat(group, &periods, &throttled, &throttled_usec) == 0) {
+            text_put(&out, "nr_periods ");
+            text_num(&out, periods);
+            text_put(&out, "nr_throttled ");
+            text_num(&out, throttled);
+            text_put(&out, "throttled_usec ");
+            text_num(&out, throttled_usec);
+            text_put(&out, "nr_bursts 0\nburst_usec 0\n"); /* no cpu.max.burst */
+        }
+        break;
+    default:
+        return -EINVAL;
+    }
+    return (int32_t)out.used;
+}
+
+/** Check write access to an actual cgroup.procs inode. */
+static int may_write_procs(struct vfs_mount *mnt, struct cgroup *group)
+{
+    struct vfs_stat st;
+
+    cgroup2_attrs(&group->nodes[CG2_PROCS], &st);
+    return vfs_may_access(mnt, &group->nodes[CG2_PROCS], &st, CRED_W, 0);
+}
+
+int cgroup2_may_move(struct vfs_mount *mnt, struct cgroup *source, struct cgroup *dst)
+{
+    struct cgroup *base = cgroup_ns_root(current_proc);
+    struct cgroup *common = cgroup_common(source, dst);
+    int rc;
+
+    if (cgroup2_nsdelegate() && !cgroup_contains(base, common)) {
+        return -ENOENT;
+    }
+    rc = may_write_procs(mnt, dst);
+    return rc ? rc : may_write_procs(mnt, common);
+}
+
+/** Check the delegated user's authority over each live thread of a process. */
+static int may_manage(const struct process *target)
+{
+    const struct process *t;
+    uint32_t uid = proc_fsuid(current_proc);
+
+    if (proc_privileged(current_proc)) {
+        return 1;
+    }
+    for (t = target->tg->threads; t; t = t->group_link.next) {
+        if (cgroup_live(t) && uid != t->ruid && uid != t->suid) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/** Resolve and move a process, or check a thread write within its domain. */
+static int migrate(struct vfs_mount *mnt, struct cgroup_node *node, const char *buf, uint32_t len)
+{
+    struct cgroup *source, *dst = node->group;
+    struct process *p;
+    long long id;
+    int rc;
+
+    if (k_strtoll(buf, len, &id) || id < 0 || id >= PID_MAX_LIMIT) {
+        return -EINVAL;
+    }
+    p = id ? proc_named((uint32_t)id) : current_proc;
+    if (p && node->file == CG2_PROCS) {
+        p = live_thread(p);
+    }
+    if (!p || !cgroup_live(p)) {
+        return -ESRCH;
+    }
+    source = cgroup_member(p);
+    rc = cgroup2_may_move(mnt, source, dst);
+    if (rc) {
+        return rc;
+    }
+    if (!may_manage(p)) {
+        return -EACCES;
+    }
+    if (node->file == CG2_THREADS) {
+        return source == dst ? 0 : -EOPNOTSUPP;
+    }
+    return cgroup_move(dst, p);
+}
+
+/** Return the controller bit for a name, or zero for an unknown name. */
+static unsigned int controller_bit(const char *s, size_t len)
+{
+    const struct cgroup_controller *c;
+    unsigned int i;
+
+    for (i = 0; (c = cgroup_controller_at(i)) != NULL; i++) {
+        if (c->name && cgroup_name_eq(c->name, s, len)) {
+            return 1u << i;
+        }
+    }
+    return 0;
+}
+
+/** Return whether a byte separates control words. */
+static int word_space(char c)
+{
+    return c == ' ' || (c >= '\t' && c <= '\r');
+}
+
+/** Validate each subtree control operation and commit the final mask once. */
+static int subtree_write(struct cgroup *group, const char *s)
+{
+    const char *name;
+    unsigned int mask = group->subtree;
+    unsigned int bit;
+    char op;
+
+    while (*s) {
+        while (word_space(*s)) {
+            s++;
+        }
+        if (!*s) {
+            break;
+        }
+        op = *s++;
+        if (op != '+' && op != '-') {
+            return -EINVAL;
+        }
+        name = s;
+        while (*s && !word_space(*s)) {
+            s++;
+        }
+        bit = controller_bit(name, (size_t)(s - name));
+        if (!bit) {
+            return -EINVAL;
+        }
+        if (op == '+') {
+            mask |= bit;
+        } else {
+            mask &= ~bit;
+        }
+    }
+    return cgroup_set_subtree(group, mask);
+}
+
+/** Find the live representative of a process in the subtree, if any. */
+static struct process *kill_target(struct cgroup *group, struct process *p)
+{
+    p = signal_process_target(p);
+    if (p) {
+        p = live_thread(p);
+    }
+    return p && cgroup_contains(group, cgroup_member(p)) ? p : NULL;
+}
+
+/** Kill every live process in the subtree after checking permission. */
+static int kill_subtree(struct cgroup *group, const char *buf, uint32_t len)
+{
+    struct process *p, *t;
+    long long value;
+
+    if (k_strtoll(buf, len, &value) || value != 1) {
+        return -EINVAL;
+    }
+    for (p = proc_list; p; p = p->next) {
+        t = kill_target(group, p);
+        if (t && !may_manage(t)) {
+            return -EACCES;
+        }
+    }
+    for (p = proc_list; p; p = p->next) {
+        t = kill_target(group, p);
+        if (t) {
+            signal_post(t, SIGKILL);
+        }
+    }
+    return 0;
+}
+
+int32_t cgroup2_write_control(struct vfs_mount *mnt, struct cgroup_node *node, const char *buf,
+                              uint32_t count)
+{
+    int rc;
+
+    switch (node->file) {
+    case CG2_PROCS:
+    case CG2_THREADS:
+        rc = migrate(mnt, node, buf, count);
+        break;
+    case CG2_SUBTREE:
+        rc = subtree_write(node->group, buf);
+        break;
+    case CG2_KILL:
+        rc = kill_subtree(node->group, buf, count);
+        break;
+    default:
+        rc = -EINVAL;
+        break;
+    }
+    return rc ? rc : (int32_t)count;
+}

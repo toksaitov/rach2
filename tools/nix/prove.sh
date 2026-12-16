@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 #
 # prove.sh: prove the package cache from a clean Nix client, on a machine
-# with Nix, a Python that has compression.zstd, openssl and curl.
+# with Nix, a Python that has compression.zstd, openssl, curl and zstd.
 #
 # It makes a cache, keys and clients of its own under TMPDIR, serves them on
 # a port of the loopback, and installs from them into stores of its own, as a
@@ -15,9 +15,10 @@
 set -eu
 
 repo=$(cd "$(dirname "$0")/../.." && pwd)
-work='' finished=''
+work='' finished='' silent=''
 stop() {
     status=$?
+    [ -z "$silent" ] || kill "$silent" 2> /dev/null || :
     if [ -n "$work" ]; then
         python3 -B "$repo/tools/nix/cache.py" serve stop > /dev/null 2>&1 || :
         chmod -R u+w "$work"
@@ -180,12 +181,69 @@ pass "$(tail -n 1 "$work/out")"
 space() {
     sh "$repo/tools/nix/space.sh" -u "$url" -R "$work/space" "$@"
 }
+figure() {
+    sed -n 's/.*needs \([0-9]*\) MiB.* \([0-9]*\) files.*/\1 \2/p' "$work/out"
+}
 mkdir -p "$work/space/nix/store"
 refused ': refused' space -r 99999999 "$good" -- touch "$work/ran"
 [ ! -e "$work/ran" ] || fail 'the command ran without its space'
 space -r 1 "$good" -- touch "$work/ran" > "$work/out" 2>&1 || fail 'the space check failed'
 [ -e "$work/ran" ] || fail 'the command did not run'
-need=$(sed -n 's/.*needs \([0-9]*\) MiB.* \([0-9]*\) files.*/\1 \2/p' "$work/out")
+need=$(figure)
+# The listings as NixOS's cache has them, compressed and not said to be so;
+# then one that is damaged, whose path is estimated and never counted as empty.
+squeeze() {
+    python3 -c 'import sys
+from compression import zstd
+for name in sys.argv[1:]:
+    with open(name, "rb") as plain: data = plain.read()
+    with open(name, "wb") as packed: packed.write(zstd.compress(data))' "$@"
+}
+listing=$work/cache/$(basename "$hello" | cut -c1-32).ls
+cp "$listing" "$work/listing"
+squeeze "$work/cache/"*.ls
+space -r 1 "$good" 2> "$work/out" || fail 'the space check failed on compressed listings'
+[ "$(figure)" = "$need" ] || fail "compressed listings gave $(figure), plain ones $need"
+if grep -q 'no listing' "$work/out"; then fail 'a compressed listing was not read'; fi
+for fault in compressed plain; do
+    cp "$work/listing" "$work/part"
+    [ "$fault" = plain ] || squeeze "$work/part"
+    head -c $(($(wc -c < "$work/part") / 2)) "$work/part" > "$listing"
+    space -r 1 "$hello" 2> "$work/out" || fail "the space check failed on a cut $fault listing"
+    grep -q "no listing of 1 paths, the first $(basename "$hello")" "$work/out" ||
+        fail "a cut $fault listing was read"
+done
+pass 'compressed listings count as plain ones do, and a cut one counts as none'
+# A cache that leaves the first request for a listing without an answer, and
+# one that nobody serves.
+cp "$work/listing" "$listing"
+python3 -c 'import functools, http.server, sys, time
+asked = set()
+class Silent(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.endswith(".ls") and self.path not in asked:
+            asked.add(self.path)
+            time.sleep(3600)
+        super().do_GET()
+    def log_message(self, *rest): pass
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0),
+    functools.partial(Silent, directory=sys.argv[1]))
+print(server.server_port, flush=True)
+server.serve_forever()' "$work/cache" > "$work/port" &
+silent=$!
+while [ ! -s "$work/port" ]; do
+    kill -0 "$silent" 2> /dev/null || fail 'the silent server did not start'
+    sleep 0.1
+done
+sh "$repo/tools/nix/space.sh" -u http://127.0.0.1:1 -u "http://127.0.0.1:$(cat "$work/port")" \
+    -R "$work/space" -r 1 "$good" 2> "$work/out" || fail 'the space check failed on a silent cache'
+[ "$(grep -c 'no answer from http://127.0.0.1:1$' "$work/out")" -eq 1 ] ||
+    fail 'the cache that is off is not named once'
+[ "$(figure)" = "$need" ] || fail "a silent cache gave $(figure), another $need"
+if grep -q 'no listing' "$work/out"; then fail 'a listing was not asked for again'; fi
+kill "$silent"
+silent=''
+pass 'a request without an answer is made again, and a cache that is off is left out'
 before=$(du -sk "$work/space" | cut -f1)
 install space "$nixos $second" "$url" "$good" > "$work/out" 2>&1 || fail 'the install failed'
 used=$((($(du -sk "$work/space" | cut -f1) - before) / 1024))

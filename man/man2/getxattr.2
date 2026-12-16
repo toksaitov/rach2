@@ -40,7 +40,13 @@ Other namespaces fail with
 .Er EOPNOTSUPP .
 A value is an arbitrary sequence of bytes, including an empty sequence.
 An attribute name is at most 255 bytes, not counting its terminating NUL.
-Other file systems return an empty list and fail the other operations with
+The POSIX access ACL is the one attribute devfs device nodes store.
+A FUSE file system's daemon keeps its attributes, and its POSIX ACLs only
+when it takes them, as
+.Xr fuse 4
+says.
+File systems without attributes return an empty list and fail the
+other operations with
 .Er EOPNOTSUPP .
 .Pp
 .Fn getxattr
@@ -98,7 +104,7 @@ A successful change updates the change time and reports
 .Dv IN_ATTRIB
 to inotify.
 .Pp
-On an ext2 mount with POSIX ACLs, the names
+On a tmpfs, and on an ext2 mount with POSIX ACLs, the names
 .Li system.posix_acl_access
 and
 .Li system.posix_acl_default
@@ -110,6 +116,7 @@ in the caller's user namespace.
 Every kind of file but a symbolic link keeps them, and
 .Fn listxattr
 names the ones a file has.
+On devfs only a device node keeps an access ACL, until its removal.
 Anyone may read them.
 Only the file's owner or a caller with
 .Dv CAP_FOWNER

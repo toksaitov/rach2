@@ -13,11 +13,29 @@
 #include "../lib/kint.h"
 
 struct vpath;
+struct synth_view;
 struct fd_entry;
 struct synth_owner;
 struct vfs_ref;
 struct synth_dir;
 struct vfs_mount;
+struct procfs_text;
+
+/*
+ * The appenders of a registered file's text (`proc_file_register`,
+ * synthfs.h), procfs's own. Each leaves room for a NUL after the text and,
+ * when the heap has no room, appends nothing and marks the text, which the
+ * open then refuses with ENOMEM, never served short.
+ */
+
+/** Append the character `c`. */
+void procfs_put_char(struct procfs_text *t, char c);
+/** Append the string `s`. */
+void procfs_put_str(struct procfs_text *t, const char *s);
+/** Append `v` in decimal, with a minus for a negative. */
+void procfs_put_int(struct procfs_text *t, long v);
+/** Append `v` in decimal. */
+void procfs_put_u64(struct procfs_text *t, uint64_t v);
 
 /** Judge a retained proc directory by its inode mode and permission hook.
  * A gone process base, task listing or fdinfo directory gives ESRCH. */
@@ -47,6 +65,16 @@ int procfs_resolve_pid(int pid, uint32_t pidns_ino);
  * IDs are each of the process's three, while the process is dumpable and
  * not privileged. 0 when there is no such process. */
 int procfs_may_read(int pid);
+
+/**
+ * Whether hidepid= of the proc mount of view `v` hides the process or
+ * thread `pid`, a kernel's id, from the caller, where the mount hides what
+ * `least` names, PROC_HIDE_NOACCESS for what is in its directory and
+ * PROC_HIDE_INVISIBLE for the directory: never from a caller who may trace
+ * it, nor, but for PROC_HIDE_PTRACEABLE, from one in the mount's group. As
+ * Linux's `has_pid_permissions`.
+ */
+int procfs_hides(const struct synth_view *v, int pid, uint32_t least, int use_real);
 
 /** `procfs_may_read`, judged with `use_real` by the caller's real user and
  * group IDs and with privilege only for a real user ID of 0, as access(2)'s
@@ -192,6 +220,12 @@ uint32_t procfs_ns_ino(int pid, int kind);
  * link's text, and for an open for writing. */
 int procfs_open_ns(int pid, int kind, int flags);
 
+struct ns_common;
+/** Process `pid`'s namespace of `kind` in `*out`, with a reference the
+ * caller drops with `ns_put`, as following /proc/<pid>/ns/<kind> reaches
+ * it: 0, or -ENOENT or -EACCES as for the link's text, with `*out` NULL. */
+int procfs_ns_hold(int pid, int kind, struct ns_common **out);
+
 /**
  * The file /proc/<pid>/exe reaches, which the resolver goes on from: the
  * mount and the node of the program's file the process's address space keeps
@@ -228,6 +262,7 @@ int procfs_link_target(const struct vpath *vp, struct vfs_ref *out, char *buf, i
 #define PROCFS_FD_DIR    0 /* chdir: a directory */
 #define PROCFS_FD_MOUNT  1 /* a mount's target or unmount: any node in the namespace */
 #define PROCFS_FD_SOURCE 2 /* a bind's source, which may have lost its name */
+#define PROCFS_FD_TREE   3 /* a mount's, which may be in a detached tree */
 
 struct fd_kept;
 
@@ -236,20 +271,24 @@ struct fd_kept;
  * Return 0 with the node held and its mount entered, and the descriptor's
  * copy kept in `*kept` (`fd_keep`), which the caller releases with
  * `fd_unkeep` once it has released the node and every lock. If `path` is
- * given, write the node's mount-table path there, within `cap` bytes. For a
+ * given, write the node's mount-table path there, of VFS_PATH_MAX bytes. For a
  * mount operation, return -EINVAL if the descriptor has no node or its
  * mount is outside the caller's namespace, and -ENOENT for a file whose
  * name was removed unless `how` is PROCFS_FD_SOURCE. For chdir, return
  * -ENOTDIR if the descriptor holds no directory node. On an error nothing
  * is held. The caller holds the big lock.
  */
-int procfs_fd_ref(const struct vpath *vp, struct vfs_ref *out, char *path, uint32_t cap, int how,
+int procfs_fd_ref(const struct vpath *vp, struct vfs_ref *out, char *path, int how,
                   struct fd_kept **kept);
+
+/** `procfs_fd_ref` for the caller's own descriptor `fd`, which no path
+ * names: -EBADF when it is not open. */
+int procfs_own_fd_ref(int fd, struct vfs_ref *out, char *path, int how, struct fd_kept **kept);
 
 /** PID-directory enumeration: the pid in the caller's PID namespace of the
  * `n`th process it sees, counting from 0, one for each thread group, or -1
  * past the end. */
-int procfs_nth_pid(int n, uint32_t pidns_ino);
+int procfs_nth_pid(int n, const struct synth_view *v);
 
 /*
  * The inode numbers stat gives /proc and its files outside /proc/<pid>, one
@@ -291,6 +330,7 @@ uint32_t procfs_ino_loop(void);
 uint32_t procfs_ino_interrupts(void);
 uint32_t procfs_ino_console(void);
 uint32_t procfs_ino_filesystems(void);
+uint32_t procfs_ino_devices(void);
 uint32_t procfs_ino_netroute(void);
 uint32_t procfs_ino_netarp(void);
 uint32_t procfs_ino_nettcp(void);
@@ -316,9 +356,10 @@ int procfs_filesystem_at(int idx, const char **name);
  * the table. */
 uint32_t procfs_mount_id(const struct vfs_mount *m);
 
-/** The id of the /dev, /proc or /sys mount a file of device `dev`,
- * DEVFS_FSID, PROCFS_FSID or SYSFS_FSID, is on: `hint`'s when it is of that
- * type, else the first such mount the caller sees; 0 for another device. */
+/** The id of the /dev, /proc, /sys or devpts mount a file of device `dev`,
+ * DEVFS_FSID, PROCFS_FSID, SYSFS_FSID or an instance's `pts_dev`, is on:
+ * `hint`'s when its files are of that device, else the first such mount the
+ * caller sees; 0 for another device. */
 uint32_t procfs_synth_mount_id(uint64_t dev, const struct vfs_mount *hint);
 
 /** The inode of /proc/net/stat. */
@@ -381,9 +422,12 @@ int sysfs_pci_attr_present(int key, int attr);
  * when `e` is no such descriptor. */
 uint32_t procfs_fd_ino(struct fd_entry *e);
 
-/** The inode of the directory of process `pid` under /proc, which its files
- * share: a base and the low 16 bits of `pid`. */
-uint32_t procfs_ino_pid(int pid);
+/** The inode of the node `vp` under /proc/PID of the process or thread of the
+ * kernel's id `id`: one for each of its directories, files and links, and
+ * others for the same under PID's `task`, so that a walk of the tree meets no
+ * directory inside itself. It takes the low 21 bits of `id`, and of a
+ * descriptor's number the low six. */
+uint32_t procfs_ino_node(const struct vpath *vp, int id);
 
 /** The owner of a node of process `pid` under /proc, whose full type and
  * permission bits are `mode`: its effective IDs for a directory of mode

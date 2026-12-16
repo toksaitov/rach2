@@ -1,0 +1,281 @@
+{
+  "schema_version": 1,
+  "family_id": "machine.nix-init",
+  "summary": "nix-init, the first program of a NixOS root, starting a generation and refusing seven damaged inputs",
+  "cases": [
+    {
+      "case_id": "machine.nix-init.generation",
+      "behavior": "The record names a generation of the store: nix-init starts it as process 1 with the early mounts NixOS expects",
+      "units": ["nix-init", "utils/nix-init/nix-init.c"],
+      "domain": "machine",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": [], "inputs": {"disk": "good"}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}},
+      "execution": {"program": "nixinit_scenario", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}, {"fixture": "disk", "names": ["disk"]}], "children": "none", "cleanup": "libetude-case stops the machine and removes the disk copy, which it keeps after a failure"},
+      "steps": [
+        {"step_id": "boot", "stage": "boot", "machine": "nixos", "does": "boot the disk whose record names its generation"},
+        {"step_id": "end", "stage": "execute", "machine": "nixos", "does": "wait for the machine's end and read its console"}
+      ],
+      "machines": [
+        {"machine_id": "nixos", "qemu": {"kernel": "kernel", "initrd": null, "disks": ["disk"], "cpu": "max", "processors": 1, "memory_bytes": 536870912, "firmware": "direct", "devices": [], "boot_options": ["rach2.rootimage=MBRID=6e697869,1:/nixos/root.ext2"]}, "console": "serial", "qmp": true, "helper": false}
+      ],
+      "assertions": [
+        {"assertion_id": "process-1", "checks": "the generation's init says it is process 1 and that its first argument is its own path in the store", "source": "scenario"},
+        {"assertion_id": "mounts", "checks": "/run, /run/keys, /nix and /home are mounted as the generation's init runs", "source": "scenario"},
+        {"assertion_id": "homes", "checks": "/home holds the data partition's homes", "source": "scenario"},
+        {"assertion_id": "quiet", "checks": "nix-init says the line of its progress, `nix-init: starting PATH/init`, and no other", "source": "scenario"},
+        {"assertion_id": "end", "checks": "the generation powers the machine off", "source": "scenario"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "stage", "kind": "step", "means": "a step of the manifest has ended", "limit": 2}],
+      "bounds": {"case": {"floor_us": 5000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 90000000, "ceiling_us": 300000000}, "stages": {"prepare": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}, "boot": {"floor_us": 1000000, "initial_us": 90000000, "ceiling_us": 300000000}, "cleanup": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 671088640, "disk_bytes": 67108864, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "disk", "node": "images/nix-init/good.disk", "per_architecture": true},
+        {"name": "nixinit_scenario", "node": "tests/cases/machine/nixinit_scenario", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "none", "class": "boot", "reason": "nix-init is process 1 of a root of its own, and each case ends the machine"}
+    },
+    {
+      "case_id": "machine.nix-init.no-record",
+      "behavior": "The root image has no record: nix-init names the missing file and restarts the machine",
+      "units": ["nix-init", "utils/nix-init/nix-init.c"],
+      "domain": "machine",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": [], "inputs": {"disk": "norecord"}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}},
+      "execution": {"program": "nixinit_scenario", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}, {"fixture": "disk", "names": ["disk"]}], "children": "none", "cleanup": "libetude-case stops the machine and removes the disk copy, which it keeps after a failure"},
+      "steps": [
+        {"step_id": "boot", "stage": "boot", "machine": "nixos", "does": "boot the disk with no record"},
+        {"step_id": "end", "stage": "execute", "machine": "nixos", "does": "wait for the machine's end and read its console"}
+      ],
+      "machines": [
+        {"machine_id": "nixos", "qemu": {"kernel": "kernel", "initrd": null, "disks": ["disk"], "cpu": "max", "processors": 1, "memory_bytes": 536870912, "firmware": "direct", "devices": [], "boot_options": ["rach2.rootimage=MBRID=6e697869,1:/nixos/root.ext2"]}, "console": "serial", "qmp": true, "helper": false}
+      ],
+      "assertions": [
+        {"assertion_id": "line", "checks": "nix-init says one line besides its progress, `nix-init: no record: /etc/rach2/generation: No such file or directory; restarting`", "source": "scenario"},
+        {"assertion_id": "not-started", "checks": "the generation says nothing", "source": "scenario"},
+        {"assertion_id": "end", "checks": "the machine restarts", "source": "scenario"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "stage", "kind": "step", "means": "a step of the manifest has ended", "limit": 2}],
+      "bounds": {"case": {"floor_us": 5000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 90000000, "ceiling_us": 300000000}, "stages": {"prepare": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}, "boot": {"floor_us": 1000000, "initial_us": 90000000, "ceiling_us": 300000000}, "cleanup": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 671088640, "disk_bytes": 67108864, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "disk", "node": "images/nix-init/norecord.disk", "per_architecture": true},
+        {"name": "nixinit_scenario", "node": "tests/cases/machine/nixinit_scenario", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "none", "class": "boot", "reason": "nix-init is process 1 of a root of its own, and each case ends the machine"}
+    },
+    {
+      "case_id": "machine.nix-init.record-cut-short",
+      "behavior": "The record lacks its newline, as a torn write leaves it: nix-init refuses it and restarts the machine",
+      "units": ["nix-init", "utils/nix-init/nix-init.c"],
+      "domain": "machine",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": [], "inputs": {"disk": "badrecord"}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}},
+      "execution": {"program": "nixinit_scenario", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}, {"fixture": "disk", "names": ["disk"]}], "children": "none", "cleanup": "libetude-case stops the machine and removes the disk copy, which it keeps after a failure"},
+      "steps": [
+        {"step_id": "boot", "stage": "boot", "machine": "nixos", "does": "boot the disk whose record is cut short"},
+        {"step_id": "end", "stage": "execute", "machine": "nixos", "does": "wait for the machine's end and read its console"}
+      ],
+      "machines": [
+        {"machine_id": "nixos", "qemu": {"kernel": "kernel", "initrd": null, "disks": ["disk"], "cpu": "max", "processors": 1, "memory_bytes": 536870912, "firmware": "direct", "devices": [], "boot_options": ["rach2.rootimage=MBRID=6e697869,1:/nixos/root.ext2"]}, "console": "serial", "qmp": true, "helper": false}
+      ],
+      "assertions": [
+        {"assertion_id": "line", "checks": "nix-init says one line besides its progress, `nix-init: bad record: /etc/rach2/generation: no newline at its end; restarting`", "source": "scenario"},
+        {"assertion_id": "not-started", "checks": "the generation says nothing", "source": "scenario"},
+        {"assertion_id": "end", "checks": "the machine restarts", "source": "scenario"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "stage", "kind": "step", "means": "a step of the manifest has ended", "limit": 2}],
+      "bounds": {"case": {"floor_us": 5000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 90000000, "ceiling_us": 300000000}, "stages": {"prepare": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}, "boot": {"floor_us": 1000000, "initial_us": 90000000, "ceiling_us": 300000000}, "cleanup": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 671088640, "disk_bytes": 67108864, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "disk", "node": "images/nix-init/badrecord.disk", "per_architecture": true},
+        {"name": "nixinit_scenario", "node": "tests/cases/machine/nixinit_scenario", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "none", "class": "boot", "reason": "nix-init is process 1 of a root of its own, and each case ends the machine"}
+    },
+    {
+      "case_id": "machine.nix-init.no-store",
+      "behavior": "The data partition has no store: nix-init says so and restarts the machine",
+      "units": ["nix-init", "utils/nix-init/nix-init.c"],
+      "domain": "machine",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": [], "inputs": {"disk": "nostore"}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}},
+      "execution": {"program": "nixinit_scenario", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}, {"fixture": "disk", "names": ["disk"]}], "children": "none", "cleanup": "libetude-case stops the machine and removes the disk copy, which it keeps after a failure"},
+      "steps": [
+        {"step_id": "boot", "stage": "boot", "machine": "nixos", "does": "boot the disk with no /nix/store"},
+        {"step_id": "end", "stage": "execute", "machine": "nixos", "does": "wait for the machine's end and read its console"}
+      ],
+      "machines": [
+        {"machine_id": "nixos", "qemu": {"kernel": "kernel", "initrd": null, "disks": ["disk"], "cpu": "max", "processors": 1, "memory_bytes": 536870912, "firmware": "direct", "devices": [], "boot_options": ["rach2.rootimage=MBRID=6e697869,1:/nixos/root.ext2"]}, "console": "serial", "qmp": true, "helper": false}
+      ],
+      "assertions": [
+        {"assertion_id": "line", "checks": "nix-init says one line besides its progress, `nix-init: no store: /data/nix/store: No such file or directory; restarting`", "source": "scenario"},
+        {"assertion_id": "not-started", "checks": "the generation says nothing", "source": "scenario"},
+        {"assertion_id": "end", "checks": "the machine restarts", "source": "scenario"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "stage", "kind": "step", "means": "a step of the manifest has ended", "limit": 2}],
+      "bounds": {"case": {"floor_us": 5000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 90000000, "ceiling_us": 300000000}, "stages": {"prepare": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}, "boot": {"floor_us": 1000000, "initial_us": 90000000, "ceiling_us": 300000000}, "cleanup": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 671088640, "disk_bytes": 67108864, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "disk", "node": "images/nix-init/nostore.disk", "per_architecture": true},
+        {"name": "nixinit_scenario", "node": "tests/cases/machine/nixinit_scenario", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "none", "class": "boot", "reason": "nix-init is process 1 of a root of its own, and each case ends the machine"}
+    },
+    {
+      "case_id": "machine.nix-init.no-generation",
+      "behavior": "The record names a store path that is not there: nix-init names it and restarts the machine",
+      "units": ["nix-init", "utils/nix-init/nix-init.c"],
+      "domain": "machine",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": [], "inputs": {"disk": "nogeneration"}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}},
+      "execution": {"program": "nixinit_scenario", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}, {"fixture": "disk", "names": ["disk"]}], "children": "none", "cleanup": "libetude-case stops the machine and removes the disk copy, which it keeps after a failure"},
+      "steps": [
+        {"step_id": "boot", "stage": "boot", "machine": "nixos", "does": "boot the disk whose record names a missing path"},
+        {"step_id": "end", "stage": "execute", "machine": "nixos", "does": "wait for the machine's end and read its console"}
+      ],
+      "machines": [
+        {"machine_id": "nixos", "qemu": {"kernel": "kernel", "initrd": null, "disks": ["disk"], "cpu": "max", "processors": 1, "memory_bytes": 536870912, "firmware": "direct", "devices": [], "boot_options": ["rach2.rootimage=MBRID=6e697869,1:/nixos/root.ext2"]}, "console": "serial", "qmp": true, "helper": false}
+      ],
+      "assertions": [
+        {"assertion_id": "line", "checks": "nix-init says one line besides its progress, `nix-init: no generation: PATH: No such file or directory, PATH being the record's; restarting`", "source": "scenario"},
+        {"assertion_id": "not-started", "checks": "the generation says nothing", "source": "scenario"},
+        {"assertion_id": "end", "checks": "the machine restarts", "source": "scenario"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "stage", "kind": "step", "means": "a step of the manifest has ended", "limit": 2}],
+      "bounds": {"case": {"floor_us": 5000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 90000000, "ceiling_us": 300000000}, "stages": {"prepare": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}, "boot": {"floor_us": 1000000, "initial_us": 90000000, "ceiling_us": 300000000}, "cleanup": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 671088640, "disk_bytes": 67108864, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "disk", "node": "images/nix-init/nogeneration.disk", "per_architecture": true},
+        {"name": "nixinit_scenario", "node": "tests/cases/machine/nixinit_scenario", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "none", "class": "boot", "reason": "nix-init is process 1 of a root of its own, and each case ends the machine"}
+    },
+    {
+      "case_id": "machine.nix-init.no-mount",
+      "behavior": "The data partition has no homes, so the bind of /home fails: nix-init names the bind and restarts the machine",
+      "units": ["nix-init", "utils/nix-init/nix-init.c"],
+      "domain": "machine",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": [], "inputs": {"disk": "nomount"}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}},
+      "execution": {"program": "nixinit_scenario", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}, {"fixture": "disk", "names": ["disk"]}], "children": "none", "cleanup": "libetude-case stops the machine and removes the disk copy, which it keeps after a failure"},
+      "steps": [
+        {"step_id": "boot", "stage": "boot", "machine": "nixos", "does": "boot the disk with no /home"},
+        {"step_id": "end", "stage": "execute", "machine": "nixos", "does": "wait for the machine's end and read its console"}
+      ],
+      "machines": [
+        {"machine_id": "nixos", "qemu": {"kernel": "kernel", "initrd": null, "disks": ["disk"], "cpu": "max", "processors": 1, "memory_bytes": 536870912, "firmware": "direct", "devices": [], "boot_options": ["rach2.rootimage=MBRID=6e697869,1:/nixos/root.ext2"]}, "console": "serial", "qmp": true, "helper": false}
+      ],
+      "assertions": [
+        {"assertion_id": "line", "checks": "nix-init says one line besides its progress, `nix-init: cannot mount: /data/home on /home: No such file or directory; restarting`", "source": "scenario"},
+        {"assertion_id": "not-started", "checks": "the generation says nothing", "source": "scenario"},
+        {"assertion_id": "end", "checks": "the machine restarts", "source": "scenario"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "stage", "kind": "step", "means": "a step of the manifest has ended", "limit": 2}],
+      "bounds": {"case": {"floor_us": 5000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 90000000, "ceiling_us": 300000000}, "stages": {"prepare": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}, "boot": {"floor_us": 1000000, "initial_us": 90000000, "ceiling_us": 300000000}, "cleanup": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 671088640, "disk_bytes": 67108864, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "disk", "node": "images/nix-init/nomount.disk", "per_architecture": true},
+        {"name": "nixinit_scenario", "node": "tests/cases/machine/nixinit_scenario", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "none", "class": "boot", "reason": "nix-init is process 1 of a root of its own, and each case ends the machine"}
+    },
+    {
+      "case_id": "machine.nix-init.initrd-generation",
+      "behavior": "The generation was built for an initrd, so its init is systemd and not stage 2: nix-init refuses it and restarts the machine",
+      "units": ["nix-init", "utils/nix-init/nix-init.c"],
+      "domain": "machine",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": [], "inputs": {"disk": "initrd"}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}},
+      "execution": {"program": "nixinit_scenario", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}, {"fixture": "disk", "names": ["disk"]}], "children": "none", "cleanup": "libetude-case stops the machine and removes the disk copy, which it keeps after a failure"},
+      "steps": [
+        {"step_id": "boot", "stage": "boot", "machine": "nixos", "does": "boot the disk whose generation has prepare-root"},
+        {"step_id": "end", "stage": "execute", "machine": "nixos", "does": "wait for the machine's end and read its console"}
+      ],
+      "machines": [
+        {"machine_id": "nixos", "qemu": {"kernel": "kernel", "initrd": null, "disks": ["disk"], "cpu": "max", "processors": 1, "memory_bytes": 536870912, "firmware": "direct", "devices": [], "boot_options": ["rach2.rootimage=MBRID=6e697869,1:/nixos/root.ext2"]}, "console": "serial", "qmp": true, "helper": false}
+      ],
+      "assertions": [
+        {"assertion_id": "line", "checks": "nix-init says one line besides its progress, `nix-init: bad generation: PATH: built for an initrd, so its init is systemd; restarting`", "source": "scenario"},
+        {"assertion_id": "not-started", "checks": "the generation says nothing", "source": "scenario"},
+        {"assertion_id": "end", "checks": "the machine restarts", "source": "scenario"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "stage", "kind": "step", "means": "a step of the manifest has ended", "limit": 2}],
+      "bounds": {"case": {"floor_us": 5000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 90000000, "ceiling_us": 300000000}, "stages": {"prepare": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}, "boot": {"floor_us": 1000000, "initial_us": 90000000, "ceiling_us": 300000000}, "cleanup": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 671088640, "disk_bytes": 67108864, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "disk", "node": "images/nix-init/initrd.disk", "per_architecture": true},
+        {"name": "nixinit_scenario", "node": "tests/cases/machine/nixinit_scenario", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "none", "class": "boot", "reason": "nix-init is process 1 of a root of its own, and each case ends the machine"}
+    },
+    {
+      "case_id": "machine.nix-init.no-interpreter",
+      "behavior": "The interpreter of the generation's init is not in the store, so the exec fails: nix-init says so and restarts the machine",
+      "units": ["nix-init", "utils/nix-init/nix-init.c"],
+      "domain": "machine",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": [], "inputs": {"disk": "nostart"}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}},
+      "execution": {"program": "nixinit_scenario", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}, {"fixture": "disk", "names": ["disk"]}], "children": "none", "cleanup": "libetude-case stops the machine and removes the disk copy, which it keeps after a failure"},
+      "steps": [
+        {"step_id": "boot", "stage": "boot", "machine": "nixos", "does": "boot the disk whose generation lacks its shell"},
+        {"step_id": "end", "stage": "execute", "machine": "nixos", "does": "wait for the machine's end and read its console"}
+      ],
+      "machines": [
+        {"machine_id": "nixos", "qemu": {"kernel": "kernel", "initrd": null, "disks": ["disk"], "cpu": "max", "processors": 1, "memory_bytes": 536870912, "firmware": "direct", "devices": [], "boot_options": ["rach2.rootimage=MBRID=6e697869,1:/nixos/root.ext2"]}, "console": "serial", "qmp": true, "helper": false}
+      ],
+      "assertions": [
+        {"assertion_id": "line", "checks": "nix-init says one line besides its progress, `nix-init: cannot start: PATH/init: No such file or directory; restarting`", "source": "scenario"},
+        {"assertion_id": "not-started", "checks": "the generation says nothing", "source": "scenario"},
+        {"assertion_id": "end", "checks": "the machine restarts", "source": "scenario"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "stage", "kind": "step", "means": "a step of the manifest has ended", "limit": 2}],
+      "bounds": {"case": {"floor_us": 5000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 90000000, "ceiling_us": 300000000}, "stages": {"prepare": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}, "boot": {"floor_us": 1000000, "initial_us": 90000000, "ceiling_us": 300000000}, "cleanup": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 671088640, "disk_bytes": 67108864, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "disk", "node": "images/nix-init/nostart.disk", "per_architecture": true},
+        {"name": "nixinit_scenario", "node": "tests/cases/machine/nixinit_scenario", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "none", "class": "boot", "reason": "nix-init is process 1 of a root of its own, and each case ends the machine"}
+    }
+  ]
+}

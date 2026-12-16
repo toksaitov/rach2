@@ -333,6 +333,7 @@ int wq_active(const wait_queue_t *wq)
 struct synth_tail;
 static int proc_live;
 static int synth_take(const struct vpath *vp, void **node);
+static void synth_at(const struct synth_view *view, const char *full, struct vpath *vp);
 static int synth_lookup_at(const struct vfs_ref *cur, struct synth_tail *tail, void **node,
                            const char **left);
 
@@ -787,6 +788,40 @@ int synth_classify(const char *full, struct vpath *vp)
     return vp->kind;
 }
 
+/** Classify a path of the fixture's one mount of proc, which hides
+ * nothing. */
+static void synth_at(const struct synth_view *view, const char *full, struct vpath *vp)
+{
+    synth_classify(full, vp);
+    vp->view = *view;
+}
+
+/** The view of the fixture's one mount of proc, which hides nothing. */
+const struct synth_view *vfs_synth_view(const struct vfs_mount *mnt)
+{
+    static const struct synth_view none;
+
+    (void)mnt;
+    return &none;
+}
+
+/** No process is hidden: 0. */
+int procfs_hides(const struct synth_view *v, int pid, uint32_t least, int use_real)
+{
+    (void)v;
+    (void)pid;
+    (void)least;
+    (void)use_real;
+    return 0;
+}
+
+/** No devpts is mounted: 0. */
+int vfs_pts_beside(const struct vfs_ref *dir)
+{
+    (void)dir;
+    return 0;
+}
+
 /** Give a new proc inode its first hold. */
 static int synth_take(const struct vpath *vp, void **node)
 {
@@ -1220,7 +1255,7 @@ static void path_expand_links(char *path)
 }
 
 /** Reject an unexpected synthetic read-only check; no row opens /proc. */
-static int proc_read_only(const struct vfs_ref *ref, int flags)
+static int synth_read_only(const struct vfs_ref *ref, int flags)
 {
     (void)ref;
     (void)flags;
@@ -1556,9 +1591,9 @@ static void cache_layout(void)
     cunsure.covered = &cn[C_UNSURE];
     cbind.root = &cn[C_SOURCE];
     cbind.covered = &cn[C_TARGET];
-    k_memcpy(croot.covered_path, "/", 2);
+    croot.covered_path = "/";
     cnamed.root = &cn[C_DROOT];
-    k_memcpy(cnamed.covered_path, "/data", 6);
+    cnamed.covered_path = "/data";
     cdcover.parent = &cnamed;
     cdcover.root = &cn[C_VROOT];
     cdcover.covered = &cn[C_DROOT];

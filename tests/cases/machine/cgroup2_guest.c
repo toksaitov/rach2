@@ -1,0 +1,307 @@
+/* cgroup2_guest.c: process 1 of the cgroup2 suite, which checks the groups. */
+
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/inotify.h>
+#include <sys/mount.h>
+#include <sys/reboot.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define CG                     "/sys/fs/cgroup"
+#define SERVICE                CG "/service"
+#define LEAF                   SERVICE "/leaf"
+#define OTHER                  CG "/other"
+#define MOVED                  SERVICE "/moved"
+#define CLONE_INTO_CGROUP_FLAG (1ull << 33)
+
+/** Print the first error and stop the machine, or fail a child. */
+static void fail(const char *what)
+{
+    int error = errno;
+
+    dprintf(2, "CGROUP2 FAIL: %s: %s\n", what, strerror(error));
+    if (getpid() == 1) {
+        reboot(RB_POWER_OFF);
+    }
+    _exit(1);
+}
+
+/** End the check at its first unmet assertion. */
+static void check(int ok, const char *what)
+{
+    if (!ok) {
+        fail(what);
+    }
+}
+
+/** Write a complete control record. Return its negative errno or byte count. */
+static int write_control(const char *path, const char *text)
+{
+    int fd = open(path, O_WRONLY | O_TRUNC);
+    int n;
+
+    if (fd < 0) {
+        return -errno;
+    }
+    n = (int)write(fd, text, strlen(text));
+    if (n < 0) {
+        n = -errno;
+    }
+    close(fd);
+    return n;
+}
+
+/** Move a process into the cgroup named by its membership file. */
+static int move(const char *path, pid_t pid)
+{
+    char number[24];
+
+    snprintf(number, sizeof(number), "%ld\n", (long)pid);
+    return write_control(path, number);
+}
+
+/** Read one complete short control file for an assertion. */
+static void read_control(const char *path, char *buf, size_t cap)
+{
+    int fd = open(path, O_RDONLY);
+    ssize_t n;
+
+    check(fd >= 0, path);
+    n = read(fd, buf, cap - 1);
+    check(n >= 0 && (size_t)n < cap - 1, path);
+    buf[n] = 0;
+    close(fd);
+}
+
+/** Search a list of process or thread IDs without matching part of a number. */
+static int contains_id(const char *list, pid_t id)
+{
+    char value[24];
+    size_t len;
+    const char *line;
+
+    snprintf(value, sizeof(value), "%ld\n", (long)id);
+    len = strlen(value);
+    for (line = list; *line; line = strchr(line, '\n') + 1) {
+        if (strncmp(line, value, len) == 0) {
+            return 1;
+        }
+        if (!strchr(line, '\n')) {
+            break;
+        }
+    }
+    return 0;
+}
+
+/** Reap the named child and return the unprocessed wait status. */
+static int reap(pid_t pid)
+{
+    int status;
+
+    check(waitpid(pid, &status, 0) == pid, "waitpid");
+    return status;
+}
+
+/** Read and validate one event delivered for the watched file. */
+static void event(int fd, int wd)
+{
+    union {
+        struct inotify_event record;
+        char buf[256];
+    } events;
+    ssize_t n = read(fd, events.buf, sizeof(events.buf));
+
+    check(n >= (ssize_t)sizeof(events.record) && events.record.wd == wd &&
+              (events.record.mask & IN_MODIFY),
+          "population event");
+}
+
+/** Report the live thread ID, then wait for the group kill. */
+static void *service_thread(void *arg)
+{
+    pid_t tid = (pid_t)syscall(SYS_gettid);
+
+    check(write(*(int *)arg, &tid, sizeof(tid)) == sizeof(tid), "report thread ID");
+    for (;;) {
+        pause();
+    }
+    return NULL;
+}
+
+/** Start a service with clone3, leaving its forked worker for a new manager. */
+static pid_t launch_service(pid_t *tid)
+{
+    uint64_t args[11] = {0};
+    pid_t supervisor, worker;
+    int channel[2], dest = open(LEAF, O_PATH | O_DIRECTORY);
+    char path[64];
+
+    check(dest >= 0, "open cgroup directory");
+    check(pipe(channel) == 0, "service pipe");
+    args[0] = CLONE_INTO_CGROUP_FLAG;
+    args[4] = SIGCHLD;
+    args[10] = (unsigned int)dest;
+    supervisor = (pid_t)syscall(SYS_clone3, args, sizeof(args));
+    check(supervisor >= 0, "clone3 into cgroup");
+    if (supervisor == 0) {
+        pthread_t thread;
+
+        read_control("/proc/self/cgroup", path, sizeof(path));
+        check(strcmp(path, "0::/service/leaf\n") == 0, "initial membership");
+        worker = fork();
+        check(worker >= 0, "service fork");
+        if (worker != 0) {
+            _exit(0);
+        }
+        worker = getpid();
+        check(write(channel[1], &worker, sizeof(worker)) == sizeof(worker), "report worker PID");
+        check(pthread_create(&thread, NULL, service_thread, &channel[1]) == 0, "create thread");
+        for (;;) {
+            pause();
+        }
+    }
+    close(dest);
+    close(channel[1]);
+    check(read(channel[0], &worker, sizeof(worker)) == sizeof(worker), "read worker PID");
+    check(read(channel[0], tid, sizeof(*tid)) == sizeof(*tid), "read worker TID");
+    close(channel[0]);
+    check(reap(supervisor) == 0, "service manager exited");
+    return worker;
+}
+
+/** Read both membership views after the launcher has exited. */
+static void check_members(pid_t worker, pid_t tid)
+{
+    char list[256];
+
+    read_control(LEAF "/cgroup.procs", list, sizeof(list));
+    check(contains_id(list, worker) && !contains_id(list, tid), "process membership");
+    read_control(LEAF "/cgroup.threads", list, sizeof(list));
+    check(contains_id(list, worker) && contains_id(list, tid), "thread membership");
+    read_control(SERVICE "/cgroup.events", list, sizeof(list));
+    check(strstr(list, "populated 1\n") != NULL, "populated parent");
+}
+
+/** Move a threaded process by its TID and check both views afterward. */
+static void check_migration(pid_t worker, pid_t tid)
+{
+    char list[256];
+
+    check(mkdir(MOVED, 0755) == 0, "make migration destination");
+    check(move(MOVED "/cgroup.threads", tid) == -EOPNOTSUPP, "reject a cross-domain thread move");
+    check(move(MOVED "/cgroup.procs", tid) > 0, "migrate the process by a thread ID");
+    read_control(MOVED "/cgroup.procs", list, sizeof(list));
+    check(contains_id(list, worker), "migrated process membership");
+    read_control(MOVED "/cgroup.threads", list, sizeof(list));
+    check(contains_id(list, worker) && contains_id(list, tid), "migrated thread membership");
+    read_control(LEAF "/cgroup.procs", list, sizeof(list));
+    check(!*list, "old membership is empty");
+    check(move(LEAF "/cgroup.procs", worker) > 0, "return the process to its service cgroup");
+    check(rmdir(MOVED) == 0, "remove migration destination");
+}
+
+/** Check which migrations a delegated user can make. */
+static void check_delegation(pid_t other_user)
+{
+    pid_t delegate;
+    int gate[2];
+    char byte;
+
+    check(pipe(gate) == 0, "delegate pipe");
+    check(chown(SERVICE, 1001, 1001) == 0, "delegate directory");
+    check(chown(SERVICE "/cgroup.procs", 1001, 1001) == 0, "delegate membership");
+    delegate = fork();
+    check(delegate >= 0, "fork delegate");
+    if (delegate == 0) {
+        close(gate[1]);
+        check(read(gate[0], &byte, 1) == 1, "start delegate");
+        close(gate[0]);
+        check(setgid(1001) == 0 && setuid(1001) == 0, "drop credentials");
+        check(mkdir(SERVICE "/private", 0755) == 0, "make delegated child");
+        check(move(SERVICE "/private/cgroup.procs", 0) > 0, "move self inside subtree");
+        check(move(SERVICE "/private/cgroup.procs", other_user) == -EACCES,
+              "reject another user's process inside subtree");
+        check(move(CG "/cgroup.procs", 0) == -EACCES, "reject move out of subtree");
+        _exit(0);
+    }
+    close(gate[0]);
+    check(move(SERVICE "/cgroup.procs", delegate) > 0, "seed the delegation");
+    check(write(gate[1], "x", 1) == 1, "release delegate");
+    close(gate[1]);
+    check(reap(delegate) == 0, "delegation checks");
+    check(rmdir(SERVICE "/private") == 0, "remove delegated child");
+}
+
+/** Verify migration, filesystem identity, watches and cleanup as process 1. */
+int main(void)
+{
+    struct statfs st;
+    char list[256];
+    pid_t worker, tid, sibling;
+    int notify, watch, status, fd;
+
+    fd = open("/dev/console", O_RDWR);
+    if (fd >= 0) {
+        dup2(fd, 1);
+        dup2(fd, 2);
+        if (fd > 2) {
+            close(fd);
+        }
+    }
+    check(mount("none", CG, "cgroup2", 0, "nsdelegate") == 0, "mount cgroup2");
+    check(statfs(CG, &st) == 0 && st.f_type == 0x63677270, "cgroup2 magic");
+    check(mkdir(SERVICE, 0755) == 0 && mkdir(LEAF, 0755) == 0, "make service groups");
+    check(mkdir(OTHER, 0755) == 0, "make sibling group");
+    notify = inotify_init1(IN_NONBLOCK);
+    check(notify >= 0, "inotify instance");
+    watch = inotify_add_watch(notify, SERVICE "/cgroup.events", IN_MODIFY);
+    check(watch >= 0, "watch cgroup.events");
+
+    worker = launch_service(&tid);
+    event(notify, watch);
+    check_members(worker, tid);
+    check_migration(worker, tid);
+    errno = 0;
+    check(rmdir(LEAF) < 0 && errno == EBUSY, "refuse removal of populated group");
+    dprintf(1, "cgroup2: membership and manager restart passed\n");
+
+    sibling = fork();
+    check(sibling >= 0, "fork sibling");
+    if (sibling == 0) {
+        for (;;) {
+            pause();
+        }
+    }
+    check(move(OTHER "/cgroup.procs", sibling) > 0, "migrate sibling");
+    check_delegation(worker);
+    dprintf(1, "cgroup2: delegation passed\n");
+
+    check(write_control(SERVICE "/cgroup.kill", "1\n") == 2, "kill service");
+    status = reap(worker);
+    check(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL, "service died from SIGKILL");
+    event(notify, watch);
+    read_control(SERVICE "/cgroup.events", list, sizeof(list));
+    check(strstr(list, "populated 0\n") != NULL, "emptied parent");
+    check(waitpid(sibling, &status, WNOHANG) == 0, "sibling survived");
+    check(write_control(OTHER "/cgroup.kill", "1\n") == 2, "stop sibling");
+    (void)reap(sibling);
+    close(notify);
+    check(rmdir(LEAF) == 0 && rmdir(SERVICE) == 0 && rmdir(OTHER) == 0, "remove empty groups");
+    check(umount(CG) == 0, "unmount cgroup2");
+    dprintf(1, "CGROUP2 OK\n");
+    reboot(RB_POWER_OFF);
+    fail("power off");
+    return 1;
+}

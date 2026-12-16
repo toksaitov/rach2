@@ -202,7 +202,6 @@ rach2/sys/network/ip6/nd6.c:nd6_output_whole params 7 the parameters are the fie
 rach2/sys/network/ip6/nd6.c:rx_ra complexity 26 a parser over an external format, one check per field in the format's order
 
 
-rach2/sys/network/socket/netlink.c:answer complexity 52 a dispatcher, one arm per command, read as a table
 rach2/sys/network/socket/netlink.c:neigh_dump complexity 26 a dump, one test for each filter the request may carry
 rach2/sys/network/socket/netlink.c:watch_compare complexity 27 a comparison of two states, one test for each kind of change
 
@@ -251,16 +250,11 @@ rach2/sys/syscall_net.c:do_connect complexity 32 one system call's contract, its
 rach2/sys/syscall_net.c:do_getsockopt complexity 51 a dispatcher, one arm per command, read as a table
 rach2/sys/syscall_net.c:do_recvfrom complexity 29 one system call's contract, its checks in the order the manual page lists the errors
 rach2/sys/syscall_net.c:do_recvmsg complexity 41 one system call's contract, its checks in the order the manual page lists the errors
-rach2/sys/syscall_net.c:do_sendmsg complexity 34 one system call's contract, its checks in the order the manual page lists the errors
 rach2/sys/syscall_net.c:do_setsockopt complexity 67 a dispatcher, one arm per command, read as a table
 rach2/sys/syscall_net.c:socket_kind complexity 37 a dispatcher, one arm per command, read as a table
-rach2/sys/syscall_net.c:raw6_sendto complexity 31 one system call's contract, its checks in the order the manual page lists the errors
-rach2/sys/syscall_net.c:do_sendto_opt lines 127 one system call's contract, its checks in the order the manual page lists the errors
 rach2/sys/syscall_net.c:do_sendto_opt params 7 one system call's contract, its checks in the order the manual page lists the errors
-rach2/sys/syscall_net.c:do_sendto_opt complexity 36 one system call's contract, its checks in the order the manual page lists the errors
 rach2/sys/syscall_net.c:put_cmsg params 8 the parameters are the fields of one message; a struct for them would be filled and unpacked once
 
-rach2/sys/syscall_proc.c:exec_shebang complexity 30 one system call's contract, its checks in the order the manual page lists the errors
 rach2/sys/syscall_proc.c:clone_with params 8 the parameters are the arguments of clone or clone3, passed through
 
 rach2/sys/usb/core.c:step_device complexity 78 a state machine, one arm per state, read as a table
@@ -548,6 +542,7 @@ tests/host/synthfs_hosttest.c:main complexity 43 a test's rows, each a case, rea
 
 tests/host/syscall_hosttest.c:icmp6_send_opts params 7 a stub of the kernel's, whose parameters are the fields of one packet
 tests/host/syscall_hosttest.c:ip_tx_opts params 8 a stub of the kernel's, whose parameters are the fields of one packet
+tests/host/syscall_hosttest.c:ip6_tx_opts params 8 a stub of the kernel's, whose parameters are the fields of one packet
 tests/host/syscall_hosttest.c:clock_ids complexity 32 a test's rows, each a case, read as one table
 
 tests/host/tables_hosttest.c:main complexity 32 a test's rows, each a case, read as one table
@@ -736,6 +731,8 @@ tests/system/checkers/pcapcheck.c:cmd_netconsole lines 158 an inspector's check,
 tests/system/checkers/pcapcheck.c:cmd_rawwire complexity 26 an inspector's check, one walk over the format it reads
 
 
+tests/system/rdp/tcp/rdp-probe.c:on_verify params 8 the parameters are those of FreeRDP's VerifyCertificateEx callback
+
 tests/system/runner/ptydrive.c:main complexity 47 a parser over an external format, one check per field in the format's order
 tests/system/runner/ptydrive.c:main lines 160 a parser over an external format, one check per field in the format's order
 
@@ -837,7 +834,6 @@ utils/adduser.c:main complexity 61 one procedure over a file format, in the orde
 utils/adduser.c:main lines 246 one procedure over a file format, in the order the format is read
 
 utils/bootslot.c:bootslot_open complexity 38 one procedure over a file format, in the order the format is read
-utils/bootslot.c:bootslot_open lines 112 one procedure over a file format, in the order the format is read
 utils/bootslot.c:resolve_file params 7 one procedure over a file format, in the order the format is read
 utils/bootslot.c:scan_dir complexity 39 one procedure over a file format, in the order the format is read
 utils/bootslot.c:scan_dir params 7 one procedure over a file format, in the order the format is read

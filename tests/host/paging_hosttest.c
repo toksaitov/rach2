@@ -404,6 +404,11 @@ void terminate_current_process(int32_t signo)
     (void)signo;
 }
 
+/** Nothing: memory is never short, so no fault finds itself without a
+ * frame. */
+void mem_oom_fault(void)
+{}
+
 /* The one region of the fault-race rows, in the space whose regions are
  * `race_space`, or NULL for none. */
 static vma_t *race_vma;
@@ -449,6 +454,20 @@ int mem_may_take(int user_page)
 {
     (void)user_page;
     return 1;
+}
+
+/** 0: no memory controller charges a frame. */
+int mem_charge(uint32_t pages)
+{
+    (void)pages;
+    return 0;
+}
+
+/** Nothing: no frame has a charge to give back. */
+void mem_uncharge(int id, uint32_t pages)
+{
+    (void)id;
+    (void)pages;
 }
 
 /* The fault address the handler reads, which the fault rows set. */

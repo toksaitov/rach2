@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Language
+Name[ru]=Язык
+Name[ky]=Тил
+Comment=Choose the language of the menus
+Comment[ru]=Выбрать язык меню
+Comment[ky]=Менюлардын тилин тандоо
+Exec=rach2-language
+Icon=preferences-desktop-locale
+Categories=Settings;DesktopSettings;X-XFCE-SettingsDialog;X-XFCE-PersonalSettings;
+Keywords=language;locale;язык;тил;

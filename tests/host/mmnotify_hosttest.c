@@ -16,7 +16,8 @@
  * host-cflags: -U__PTRDIFF_TYPE__ -D__PTRDIFF_TYPE__=int
  *
  * mm_model.h includes paging.c whole over a model of the page tables, and
- * pressure.c is the kernel's, over caches that give nothing back. The rows:
+ * pressure.c is the kernel's, over caches that give nothing back and an
+ * out-of-memory path that no row reaches. The rows:
  * a registered range is called for each change that overlaps it, with the
  * part they share, its count raised, and not for a change outside it or in
  * another address space; a range may unregister itself in its call, and one
@@ -44,6 +45,12 @@
 
 #define MM_MODEL_PRESSURE
 #include "mm_model.h"
+
+#include "fs/procfs.h"
+#include "fs/synthfs.h"
+#include "proc/ns.h"
+#include "proc/sched.h"
+#include "timer.h"
 
 #define VA (WIN_BASE)
 #define VD (WIN_BASE + SPAN)
@@ -96,6 +103,87 @@ int proc_in_syscall(void)
 {
     return in_call;
 }
+
+/* ---- the out-of-memory path: no row takes memory down to the reserve ---- */
+
+/** 0: the model has no kernel thread. */
+int proc_is_kthread(const process_t *p)
+{
+    (void)p;
+    return 0;
+}
+
+/** 0: no process of the model holds a capability. */
+int ns_capable(const process_t *p, const struct userns *ns, uint32_t cap)
+{
+    (void)p;
+    (void)ns;
+    (void)cap;
+    return 0;
+}
+
+/** 0: the score counts no page-table frames here. */
+unsigned long mmu_user_table_pages(const page_dir_t *dir)
+{
+    (void)dir;
+    return 0;
+}
+
+/** `n` divided by `d`, with the remainder in `*rem` when it is not NULL. */
+uint64_t tick_div64(uint64_t n, uint64_t d, uint64_t *rem)
+{
+    if (rem) {
+        *rem = n % d;
+    }
+    return n / d;
+}
+
+/** NULL: no row looks a process up by its id. */
+process_t *get_process(uint32_t pid)
+{
+    (void)pid;
+    return NULL;
+}
+
+/** 0: /proc is not part of the model. */
+int proc_file_register(const struct proc_file_def *def)
+{
+    (void)def;
+    return 0;
+}
+
+/** Nothing: /proc is not part of the model. */
+void procfs_put_char(struct procfs_text *t, char c)
+{
+    (void)t;
+    (void)c;
+}
+
+/** Nothing: /proc is not part of the model. */
+void procfs_put_u64(struct procfs_text *t, uint64_t v)
+{
+    (void)t;
+    (void)v;
+}
+
+/** NULL: no process takes a signal here. */
+process_t *signal_process_target(process_t *p)
+{
+    (void)p;
+    return NULL;
+}
+
+/** Nothing: no process takes a signal here. */
+void signal_post_multi(process_t *target, int signo, const struct k_siginfo *info)
+{
+    (void)target;
+    (void)signo;
+    (void)info;
+}
+
+/** Nothing: the model runs one thread. */
+void schedule(void)
+{}
 
 /* ---- the ranges' calls ---- */
 

@@ -197,7 +197,10 @@ struct rdp_capture_ops {
 enum rdp_codec {
     RDP_CODEC_AVC420 = 1,   /* one 4:2:0 stream */
     RDP_CODEC_AVC444 = 2,   /* two 4:2:0 streams that carry 4:4:4, version 1 */
-    RDP_CODEC_AVC444V2 = 3, /* the same, version 2's layout of the second */
+    /* The same, version 2's layout of the second, whose right half, the V
+     * samples, starts at half of the frame's width rounded up to a multiple
+     * of 32. Both pictures are coded at that rounded width. */
+    RDP_CODEC_AVC444V2 = 3,
 };
 
 /** What an encoder is opened for. */
@@ -221,15 +224,34 @@ struct rdp_bitstream {
 /** What encode() made of one frame. */
 struct rdp_encoded {
     int keyframe; /* an IDR picture, which needs no earlier one */
-    int nstreams; /* 1, or 2 for AVC444 when both views changed */
+    int nstreams; /* 1, or 2 for AVC444 when both views are coded */
     /* AVC444's LC field: 0 both views, 1 the luma view alone, 2 the chroma
-     * view alone; 0 for AVC420. A single stream is stream[0]. */
+     * view alone; 0 for AVC420. A single stream is stream[0]. An encoder
+     * may code only the views that changed. */
     int lc;
     struct rdp_bitstream stream[2];
+    /* The coarser quantizer of the views coded now, on average over their
+     * macroblocks, or -1 when the encoder does not say. */
+    int qp;
+    /* Each view of the client's picture is refined as far as it goes: its
+     * last refinement came out small, at RDP_SHARP_QP or finer when the
+     * encoder says, and no change since was coded coarser. An average can
+     * hide rows that the rate control coded coarser. */
+    int sharp;
 };
 
 /* encode() flags */
 #define RDP_ENCODE_KEYFRAME 0x1 /* code an IDR picture, as after a loss */
+/* The frame shows what the last one did: code it again, finer where the last
+ * was coarse. The first refinements keep within the frame's share of the
+ * rate, a second's bits over the frames a second, so that a change that
+ * follows waits behind little; later ones may take more, to finish what the
+ * rate control kept coarse. With AVC444 the luma view is refined until it is
+ * sharp, then the chroma view. */
+#define RDP_ENCODE_REFINE 0x2
+
+/* The quantizer at which text is sharp, where refinement may stop. */
+#define RDP_SHARP_QP 24
 
 /** What every encoder's state begins with. */
 struct rdp_encoder {
@@ -255,7 +277,11 @@ struct rdp_encoder_ops {
     int (*encode)(struct rdp_encoder *enc, const struct rdp_frame *frame, unsigned flags,
                   struct rdp_encoded *out);
 
-    /** Change the rate the encoder aims for, from the next frame. */
+    /**
+     * Change the rate the encoder aims for, from the next frame. An encoder
+     * that cannot change it within its stream starts a new one, whose first
+     * picture is an IDR.
+     */
     int (*set_rate)(struct rdp_encoder *enc, uint32_t bitrate, uint32_t fps);
 
     void (*close)(struct rdp_encoder *enc);

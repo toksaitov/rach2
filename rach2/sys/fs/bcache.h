@@ -68,6 +68,8 @@
 #define BCACHE_ORDER_FIRST   1
 #define BCACHE_ORDER_AFTER   2
 
+struct dirty_list;
+
 struct bbuf {
     struct bbuf *next;   /* the cache's list of buffers */
     struct bbuf *prev;   /* the buffer before it on that list, or NULL */
@@ -109,6 +111,8 @@ struct bbuf {
     uint64_t need;              /* the latest mark an order waits for in this
                                  * buffer's bytes, or 0 (`bcache_change`) */
     struct bcache_waits *waits; /* the orders it waits for, or NULL */
+    uint32_t seen;              /* the last look along a block's way that met
+                                 * it (bcache.c, `way_level`) */
     wait_queue_t wq;            /* who waits for the hold to end */
     struct bbuf *hold_next;     /* the next buffer its holder holds */
     struct bbuf *lru_prev;      /* the keyed buffers in release order, oldest first */
@@ -116,6 +120,11 @@ struct bbuf {
     struct bbuf *empty_next; /* the next buffer keyed to nothing */
     struct bbuf *dirty_prev; /* its dirty list, by class, latest first */
     struct bbuf *dirty_next;
+    /* its list in the index of what blocks that name others may wait for
+     * (bcache.c, `kin_of`), latest first, or NULL */
+    struct dirty_list *kin;
+    struct bbuf *kin_prev;
+    struct bbuf *kin_next;
 };
 
 /* The orders a dirty buffer waits for: each a block, by its buffer, as it
@@ -237,6 +246,22 @@ void bcache_dirty_pointer(struct bbuf *b, uint64_t owner, int level);
 void bcache_dirty_entry(struct bbuf *b);
 
 /**
+ * Mark the held buffer `b` clean without a write: its block went dirty at
+ * the count of marks `dirtied` (`bcache_dirtied`) as an `after`
+ * (`bcache_dirty_ordered`), and every change made to it since has been
+ * undone, so that it holds again what the device holds, as ext2's inode
+ * bitmap does once each bit a free cleared there is set again by an
+ * allocation that took the inode back. An `after` is a block nothing waits
+ * for. A buffer that went dirty at another count, whose last write failed,
+ * that is no `after`, or that carries or keeps orders, an image among them
+ * (`bcache_order_after`), is left as it is.
+ *
+ * @return 1 when `b` is clean and in no place of the order, 0 when it was
+ *         left. Panics when the caller does not hold `b`.
+ */
+int bcache_settle(struct bbuf *b, uint64_t dirtied);
+
+/**
  * Orders: the writes of an operation that must reach the device one after
  * another, kept without a wait.
  *
@@ -272,7 +297,11 @@ void bcache_dirty_entry(struct bbuf *b);
  * disk's cache, by any path; a write-through disk takes it only while it
  * answered a write without the flush since its last. What the block is
  * ordered after was perhaps written so, and only the flush puts it on the
- * medium first.
+ * medium first. A write of the block an order names that went dirty after
+ * the order's count asks for no flush: the block as it stood then went to
+ * the device in an earlier write. A later order on the same block, met or
+ * not, takes the later count, in the caller's orders and in the waits of
+ * the blocks it changes.
  *
  * @return 0 with the order kept; -ENOSPC when the caller
  *         keeps BCACHE_TOKENS orders already, and -ENOMEM, for a caller
@@ -352,12 +381,16 @@ int bcache_flush(block_device_t *dev);
 /**
  * Name the blocks of `dev` that point at others, such as ext2's inode
  * tables, which a sync writes after every other: `last(arg, blk)` is 1 for
- * such a block, and NULL names none. `names(arg, blk, owner)` is 1 when that
- * block may point at the blocks tagged `owner` (`bcache_dirty_owned`); NULL
- * says yes to every owner.
+ * such a block, and NULL names none. `names(arg, blk, owner)` says whether
+ * that block may point at the blocks tagged `owner` (`bcache_dirty_owned`):
+ * 0 when it points at none; BCACHE_NAMES_NEW when it may point at one the
+ * device has not been given; and BCACHE_NAMES_OLD when every one it points at
+ * was written, so that the owner's dirty blocks, overwritten in place, need
+ * not go first, but those written since the last flush still need one before
+ * the block. NULL says BCACHE_NAMES_NEW to every owner.
  *
  * Such a block reaches the device, by any path, only after every dirty
- * block it may name: one of the device that is not of the class, not an
+ * block it may name as new: one of the device that is not of the class, not an
  * `after`, shared or of an owner it names, and dirty since before the
  * block's last mark. A write of the device that fails so keeps every such
  * block marked since off the device, and the `after` blocks that wait for
@@ -366,17 +399,33 @@ int bcache_flush(block_device_t *dev);
  * until nothing is left to wait for, and once a write of the device has
  * failed writes none of them: not alone, not in a run, and not ahead of an
  * `after`, which stays dirty with it. On a write-through disk the flush
- * comes between, but in `bcache_sync_block_ordered`, which flushes only
- * before an `after`, and before one that names no blocks only while a
- * first was answered without the flush (`bcache_dirty_ordered`). A sync
- * still retries them.
+ * comes between, whichever call writes the block, and before an `after`
+ * that names no blocks only while a first was answered without the flush
+ * (`bcache_dirty_ordered`). A sync still retries them.
  * The callbacks run under the walks of the dirty buffers, under the cache's
  * write lock, and at a release under its spinlock, and must not sleep; the
  * caller clears them before `arg` goes, which waits for a walk that runs
  * them.
  */
+#define BCACHE_NAMES_NEW 1
+#define BCACHE_NAMES_OLD 2
 void bcache_sync_last(block_device_t *dev, int (*last)(void *arg, uint64_t blk),
                       int (*names)(void *arg, uint64_t blk, uint64_t owner), void *arg);
+
+/**
+ * Bound the owners each block `bcache_sync_last` names for `dev` may name:
+ * `owners(arg, blk, &first, &count)`, with that call's `arg`, sets the
+ * owners from `first` on, `count` of them, among which lies every owner but
+ * 0 that `names` may answer 1 for with `blk`, and returns 1, or returns 0
+ * when it cannot say. A look for what such a block waits for then reads the
+ * dirty blocks of those owners alone, and of no other, where without the
+ * bound it reads every owner's: a sync of a tree of thousands of files so
+ * reads each dirty block a few times and not once for every table block.
+ * It runs where `names` runs and must not sleep. `bcache_sync_last` clears
+ * it, so a caller sets it after that call.
+ */
+void bcache_sync_owners(block_device_t *dev,
+                        int (*owners)(void *arg, uint64_t blk, uint64_t *first, uint64_t *count));
 
 /**
  * Write `owner`'s dirty buffers on `dev` and no others, as `bcache_sync` does
@@ -398,9 +447,11 @@ int bcache_sync_owned(block_device_t *dev, uint64_t owner);
  * whoever dirtied them, which a file's sync needs before a shared bitmap or
  * descriptor, and a block the device writes last after the blocks it may
  * name (`bcache_sync_last`), with the flush between on a write-through
- * disk, which an `after` needs only as `bcache_dirty_ordered` says. A
- * holder of the block is waited for, and the caller's holds are bound as
- * for `bcache_sync`.
+ * disk, which an `after` needs only as `bcache_dirty_ordered` says. What
+ * the block waits for goes without the flush, a `first` too, and one flush
+ * serves each level of it: before a flush, every block on the way that
+ * needs none is written. A holder of the block is waited for, and the
+ * caller's holds are bound as for `bcache_sync`.
  *
  * @return 0, also for a block that is clean or gone from the cache, or the
  *         first failure's -errno with its buffer still dirty.
@@ -408,20 +459,14 @@ int bcache_sync_owned(block_device_t *dev, uint64_t owner);
 int bcache_sync_block(block_device_t *dev, uint64_t blk);
 
 /**
- * `bcache_sync_block` without the disk's flush: the blocks `blk` waits for
- * are written first, and each request that holds them is answered before a
- * block that waits for it is sent, so a stop of the kernel finds them on the
- * disk in that order, but none of the writes, `blk`'s included, is flushed
- * out of a disk's own cache. A loss of power on a disk with a volatile cache
- * may keep a later write and lose an earlier one, as Linux's ext2 leaves it
- * under `dirsync`, which writes a directory and its inode without a flush.
- * A flush still comes before an `after` block among them, for one that
- * names no blocks while a first was answered without one, so a free's
- * cleared pointers and inodes reach the medium before its cleared bits, and
- * before a block that waits by orders (`bcache_order_after`), while the
- * disk answered a write without the flush since its last, so what it is
- * ordered after is on the medium first. `fsync`, `sync` and an unmount
- * flush what this left in the cache.
+ * `bcache_sync_block` that leaves `blk` itself in the disk's own cache,
+ * a `first` too, for a caller that needs the block on the device and not
+ * yet on the medium. What `blk` waits for is on the medium before it, as in
+ * any write, by a flush for each level of its way that needs one. What the
+ * caller writes next may reach the medium before `blk` through a loss of
+ * power unless it waits for it, by `bcache_order_after` after this call or
+ * by a flush. `fsync`, `sync` and an unmount flush what this left in the
+ * cache.
  *
  * @return as `bcache_sync_block`.
  */
@@ -488,6 +533,27 @@ int bcache_state(block_device_t *dev, uint64_t blk);
  * dirty block it read as clean or a place it set.
  */
 int bcache_order(block_device_t *dev, uint64_t blk);
+
+/**
+ * The count of marks at which `dev`'s block `blk` last went dirty, or 0 when
+ * it is clean, absent or its last write failed. A write cleans the block,
+ * and its next mark gives a greater count, so a caller that alone dirties
+ * the block, under a lock of its own, learns from a count that has not
+ * changed that the block was not written between its two looks.
+ */
+uint64_t bcache_dirtied(block_device_t *dev, uint64_t blk);
+
+/**
+ * Whether the medium of `dev` lacks a directory's block (`bcache_dirty_entry`)
+ * as it stood at the mark `upto` (`bcache_marks`): the mark at which the one
+ * dirty longest went dirty, or 0 when the medium has them all. A name in
+ * place at a mark below the answer, or at `upto` or before for an answer of
+ * 0, is so on the medium. `*blk` is that block, for `bcache_sync_block`, or
+ * ~0 when every one is written and the disk's cache may hold it still, for
+ * `bcache_flush`; a disk with more unflushed writes than the cache lists
+ * answers the mark 1.
+ */
+uint64_t bcache_entry_pending(block_device_t *dev, uint64_t upto, uint64_t *blk);
 
 /** Copy a resident buffer's bytes [offset, offset + count) into `out`
  * without a disk read, a wait or a hold. Return 1, or 0 for an absent,

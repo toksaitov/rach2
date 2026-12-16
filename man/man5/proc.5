@@ -1,4 +1,4 @@
-.Dd November 20, 2026
+.Dd December 16, 2026
 .Dt PROC 5
 .Os
 .Sh NAME
@@ -37,6 +37,20 @@ the one file with a fixed buffer, is refused with
 .Er EOVERFLOW
 when it fills; a USB record longer than its 96-byte buffer is cut short,
 its newline possibly with it.
+.Pp
+A mount of proc may hide the processes the reader may not trace, with
+.Cm hidepid= ,
+and every file but the processes', with
+.Cm subset=pid ,
+as
+.Xr mount 2
+says.
+Beneath a hidden process's directory a call is
+.Er ENOENT ,
+or
+.Er EPERM
+with
+.Cm hidepid=noaccess .
 .Sh FILES
 .Bl -ohang
 .It Pa /proc/acpi/call
@@ -522,7 +536,10 @@ nr_file_pages, the pages of the page and buffer caches, pgpgin and pgpgout,
 the kibibytes read from and written to the whole disks since boot,
 nr_anon_transparent_hugepages, the transparent huge pages mapped, each
 once however many processes map it, the huge zero page aside, and pswpin and pswpout, 0, since nothing is
-swapped; then the events of transparent huge pages the kernel counts:
+swapped; pgsteal_direct, the frames reclaim has taken back from the
+caches and the drivers for the processes that needed them, and oom_kill,
+the processes the kernel has chosen to end when memory ran out, since
+boot; then the events of transparent huge pages the kernel counts:
 thp_fault_alloc, thp_fault_fallback, thp_collapse_alloc,
 thp_collapse_alloc_failed, thp_split_page, thp_underused_split_page,
 thp_split_pmd, thp_zero_page_alloc and thp_zero_page_alloc_failed.
@@ -668,19 +685,32 @@ is the GPT name and is empty for MBR.
 .Pp
 Opening the file issues no disk command.
 A report exceeding its fixed buffer bound is refused.
+.It Pa /proc/devices
+The major numbers of the devices in
+.Pa /dev ,
+one a line before the name of its driver: the line
+.Ql Character devices: ,
+its majors, an empty line,
+.Ql Block devices:
+and its majors.
+systemd names a class of devices by it, as
+.Ql DeviceAllow=char-pts .
 .It Pa /proc/filesystems
 One file system type per line.
-The two synthetic file systems have the lines
-.Ql nodev devfs
+The first three have the lines
+.Ql nodev devfs ,
+.Ql nodev proc
 and
-.Ql nodev proc ,
+.Ql nodev devtmpfs ,
 with a tab between fields.
 Each remaining line is a type accepted for mounting after a tab, and
 after
 .Ql nodev
 for a type that stands on no device:
 .Ql nodev tmpfs ,
-.Ql nodev mqueue
+.Ql nodev mqueue ,
+.Ql nodev sysfs ,
+.Ql nodev devpts
 and
 .Ql nodev debugfs .
 .It Pa /proc/fs/lockwait
@@ -837,6 +867,9 @@ in use.
 One line for each mount the reader's mount namespace sees, with six
 whitespace-separated fields:
 .Dl SOURCE TARGET TYPE OPTIONS 0 0
+A space, a tab, a newline, a backslash and a
+.Ql #
+in a source or a target are written as a backslash and three octal digits.
 The root, the synthetic
 .Pa /dev
 and
@@ -874,9 +907,10 @@ the mount's own
 .Ql nodev ,
 .Ql noexec ,
 .Ql noatime ,
-.Ql nodiratime
+.Ql nodiratime ,
+.Ql relatime
 and
-.Ql relatime ;
+.Ql nosymfollow ;
 and last the file system's other options, such as
 .Ql window
 for a KRFFS root read through the page-cache window.
@@ -1142,9 +1176,10 @@ fields this kernel keeps, in Linux's order, which
 .Xr nstat 8
 reads by name.
 .Ql Ip:
-has Forwarding, 2, not a router, DefaultTTL, 64, and the datagrams
-received, dropped for a bad header, for another host's address, for an
-unknown protocol and as broadcasts other than UDP or for want of memory,
+has Forwarding, 1 while the reader's namespace forwards and 2 when it
+does not, DefaultTTL, 64, and the datagrams received, dropped for a bad
+header and for another host's address, forwarded, dropped for an unknown
+protocol and as broadcasts other than UDP or for want of memory,
 delivered, sent, refused by a full card and sent to no route; then
 ReasmTimeout, ReasmReqds, ReasmOKs and ReasmFails, the reassemblies that
 ran out of time, the fragments received, the datagrams reassembled and
@@ -1175,6 +1210,9 @@ counters Linux has, a line of names and a line of values for those this
 kernel keeps, in Linux's order, which
 .Xr nstat 8
 reads by name: DelayedACKLost, the segments of data received again whole;
+TCPRenoRecovery and TCPSackRecovery, the recoveries begun by duplicate
+acknowledgements without the peer's SACK ranges and with them, and
+TCPFastRetrans, the segments they sent again;
 TCPTimeouts, the retransmission timeouts; TCPAbortOnData, the
 connections ended by data no program will read, past the peer's FIN or
 after this side's close; TCPAbortOnClose, those a close with data unread
@@ -1189,21 +1227,25 @@ TCPKeepAlive, the keepalive probes sent; and TCPMTUPFail and
 TCPMTUPSuccess, the probes of a larger segment lost and taken, as
 .Xr tcp 7
 describes them.
+Of the
+.Ql IpExt:
+counters, a line of names and a line of values for InNoRoutes, the
+datagrams this machine had no route to forward by.
 The counters start at zero at boot and wrap at 2^32.
 .It Pa /proc/net/snmp6
 A line for each IPv6, ICMPv6 and UDP counter this kernel keeps, its name in
 32 columns, a tab and its value, in Linux's order, which
 .Xr nstat 8
-reads by name: the datagrams received, dropped for a bad header, for
-another host's address and for an unknown protocol, dropped for want of
-memory, delivered, forwarded, always 0, sent, refused by a full card and
-sent to no route; the reassemblies timed out, the fragments received, the
+reads by name: the datagrams received, dropped for a bad header, too big
+to forward, with no route to forward them by, for another host's address
+and for an unknown protocol, dropped for want of memory, delivered,
+forwarded, sent, refused by a full card and sent to no route; the reassemblies timed out, the fragments received, the
 datagrams reassembled and given up, the datagrams sent in fragments and
 those of which a fragment could not leave, and the fragments made; the
 multicast datagrams each way; and the ICMPv6 messages received, the
 malformed ones, the messages sent, and those received and sent by type,
-neighbour discovery's and MLD's among them, those only a router sends
-always 0; and the UDP datagrams over IPv6 delivered, for a port no socket
+neighbour discovery's and MLD's among them, the router advertisements,
+redirects and listener queries always 0; and the UDP datagrams over IPv6 delivered, for a port no socket
 has, malformed and sent, which
 .Ql Udp:
 of
@@ -1474,6 +1516,11 @@ and
 .Xr clone 2
 fail with
 .Er ENOSPC ;
+.Pa user/max_user_namespaces ,
+the user namespaces each user may make at once in the reader's user
+namespace and those below it, counted and bounded as
+.Pa user/max_mnt_namespaces
+is, which Nix reads before it builds in a sandbox;
 .Pa kernel/random/boot_id ,
 a random UUID drawn at its first read that stays for the boot, and
 .Pa kernel/random/uuid ,
@@ -1525,10 +1572,9 @@ the disk's durable write;
 .Xr sync 2 ,
 an unmount and a shutdown flush it; and
 .Pa net/ipv4/ip_forward ,
-0, since the stack forwards nothing between interfaces: a privileged
-caller's write of 0 succeeds, and of any other number fails with
-.Er EINVAL ,
-where Linux would begin to forward.
+0, the value of
+.Pa net/ipv4/conf/all/forwarding ,
+below, which a privileged caller's write of any int sets;
 .Pa net/ipv4/tcp_keepalive_time ,
 7200, and
 .Pa net/ipv4/tcp_keepalive_intvl ,
@@ -1592,10 +1638,31 @@ and each interface, holds
 0, which when not 0 on the interface or in
 .Ql all
 makes the deletion of a primary IPv4 address promote the first secondary
-address on its subnet in its place instead of deleting them all; it takes
-any int, and a write of
+address on its subnet in its place instead of deleting them all, and
+.Pa forwarding ,
+0, which when not 0 on the interface forwards the datagrams it receives
+for other hosts by the route to them.
+Each takes any int, and a write of
 .Ql default
-sets every interface whose own value was never written.
+sets every interface whose own value was never written, but that one of
+.Ql default Ns 's
+forwarding sets none; a write of
+.Ql all Ns 's
+forwarding that changes it sets
+.Ql default Ns 's
+and every interface's.
+The files of
+.Pa net/ipv4/conf ,
+.Pa net/ipv6/conf
+and
+.Pa net/ipv4/ip_forward
+are those of the reader's network namespace, which lists only its own
+interfaces and has its own
+.Ql all
+and
+.Ql default :
+IPv4's copied from the first namespace's when it is made, and IPv6's at
+their values at boot, as Linux makes them.
 .Pa net/ipv6/conf/ Ns Ar NAME ,
 for
 .Ar NAME
@@ -1615,7 +1682,10 @@ other value to take them unless forwarding;
 IPv6, and set to 0 again starts it from its link-local address, making
 its addresses again;
 .Pa forwarding ,
-0, which when not 0 makes the interface answer as a router and solicit none;
+0, which when not 0 makes the interface answer as a router and solicit
+none, and of
+.Ql all
+makes the namespace forward the datagrams it receives for other hosts;
 .Pa keep_addr_on_down ,
 0, which above 0 keeps an interface's permanent addresses but its
 link-local ones when it is taken down, tentative again, and gives them
@@ -1741,6 +1811,7 @@ takes a minus, and a file of an unsigned long, read by
 .Pa kernel/hung_task_timeout_secs ,
 .Pa kernel/hung_task_check_interval_secs ,
 .Pa user/max_mnt_namespaces ,
+.Pa user/max_user_namespaces ,
 .Pa vm/dirty_background_bytes
 and
 .Pa vm/dirty_bytes ,
@@ -2464,13 +2535,16 @@ mode, owner and group of the node it was opened through are checked for
 the access asked for: its entry in
 .Pa /dev ,
 or a device node of another file system, even one that has lost its
-name, as Linux follows the descriptor's path; a pipe, a socket or a
-terminal gets
+name, as Linux follows the descriptor's path; an end of a pipe that
+.Xr pipe 2
+made gives a new end of the same pipe, with a description of its own, for
+reading, writing or both as the open asks, whichever end the descriptor is,
+as on Linux; a FIFO's end, a socket or a terminal gets
 the descriptor's own description, shared as
 .Xr dup 2
 shares it, when the descriptor has the access asked for, and the open is
 .Er EACCES
-otherwise, where Linux opens a pipe's other end anew.
+otherwise.
 Another process's descriptor needs a privileged caller or one with the
 process's effective user ID.
 An
@@ -2631,8 +2705,36 @@ to write, as on Linux, and the open for writing is
 to a caller that is neither privileged nor the process's owner.
 A thread that has ended is
 .Er ESRCH .
+.It Pa /proc/PID/oom_score
+The score by which the kernel chooses a process to end when memory runs
+out, from 0 to 2000, in decimal and a newline, as Linux 6.12 counts it
+with no swap: the badness is the pages the process has resident and the
+frames of its page tables, plus its
+.Pa oom_score_adj
+times a thousandth of the frames the kernel manages, and the score is two
+thirds of 1000 plus the badness in thousandths of those frames.
+A process the kernel never chooses reads 0: process 1, a kernel thread, a
+.Xr vfork 2
+child that has not yet called
+.Xr execve 2
+or ended, a process whose address space is gone, and one whose adjustment
+is \-1000.
+.Pa /proc/PID/task/TID/oom_score
+is the score of the thread's process.
+The text is made at the open and again by a read from offset 0; the file
+has mode 0444, and a listing of the directory leaves it out.
+.Pp
+When a fault finds no frame, the kernel first takes back what the caches
+and the drivers can give.
+If that is not enough, it ends the process of the highest badness of
+those whose address space no spared process shares, with
+.Dv SIGKILL
+to every process that uses that space, and logs
+.Dl memory: oom: killed pid PID (COMM), N kib resident, oom_score_adj ADJ
+The process that faulted tries its access again; while the chosen process
+ends, no other is chosen.
 .It Pa /proc/PID/oom_score_adj
-The adjustment Linux's out-of-memory killer adds to the process's score,
+The adjustment the out-of-memory killer adds to the process's score,
 from \-1000 to 1000, in decimal and a newline, read as it is at each read
 and not from a snapshot.
 It is 0 at first, a child of
@@ -2642,9 +2744,12 @@ takes its parent's,
 keeps it, and the threads of a process share it, so
 .Pa /proc/PID/task/TID/oom_score_adj
 is the process's.
-This kernel has no out-of-memory killer and reads the value nowhere
-else; it is kept for the programs that set it, as Chromium sets it for
-its renderers.
+An adjustment of \-1000 keeps the kernel from choosing the process, and
+any process that shares its address space, when memory runs out.
+A descriptor open on the file stays with its process: once the process
+is reaped, a read or a write is
+.Er ESRCH ,
+even when its ID has gone to another.
 .Pp
 A write takes its first 12 bytes as one integer, as Linux reads them:
 the bytes at either end that Linux's
@@ -2661,30 +2766,57 @@ however many digits it begins with; an integer an int does not hold is
 .Er ERANGE ,
 and one it holds that is out of the range
 .Er EINVAL .
-A caller that is not privileged may not write a value below the floor,
-the value the last privileged write left, 0 before any, and gets
-.Er EACCES ;
-a privileged caller may write any value, and its write sets the floor to
-what it wrote, as a caller with Linux's
+A caller without
 .Dv CAP_SYS_RESOURCE
-does.
+in the first user namespace may not write a value below the floor, the
+value the last write by a holder of it left, 0 before any, and gets
+.Er EACCES ;
+a holder may write any value, and its write sets the floor to what it
+wrote, as on Linux.
 Opening the file for writing needs a privileged caller or its owner, the
 owner of the process's directory, and
 .Xr stat 2
 reports it with mode 0644.
-On Linux a write sets the value of every other process that shares the
-address space too, a
+A write sets the value, and with it the floor, of every other process
+that shares the address space too, as on Linux, but for process 1 and
+kernel threads; a
 .Xr vfork 2
-child excepted; here it sets the one process's.
+child that has not yet called
+.Xr execve 2
+neither passes its write to its parent nor takes the parent's.
 .It Pa /proc/PID/mounts
 The text of
-.Pa /proc/mounts ,
-the reader's mounts, whatever process the file is of.
+.Pa /proc/mounts
+for process PID: the mounts its mount namespace sees, with targets from its
+root.
+The descriptor keeps the namespace and the root it was opened with, though
+the process leaves them or ends.
+.Pp
+A
+.Xr poll 2
+or
+.Xr epoll_wait 2
+of a descriptor of this file, of
+.Pa /proc/mounts
+or of
+.Pa mountinfo
+always answers
+.Dv POLLIN ,
+and answers
+.Dv POLLERR
+and
+.Dv POLLPRI
+once after the namespace's mounts changed, by a mount, an unmount, a move, a
+remount or a change of propagation, as on Linux.
+.It Pa /proc/PID/cgroup
+The unified cgroup membership as
+.Xr cgroup2 5
+describes.
 .It Pa /proc/PID/mountinfo
 A line for each mount of
 .Pa /proc/mounts ,
-in its order, as util-linux's libmount reads it:
-.Dl ID PARENT MAJOR:MINOR ROOT TARGET OPTIONS - TYPE SOURCE SUPER
+of process PID, in its order, as util-linux's libmount reads it:
+.Dl ID PARENT MAJOR:MINOR ROOT TARGET OPTIONS PROPAGATION - TYPE SOURCE SUPER
 The id is the mount's place in the table plus one; the root mount is 1
 and its own parent.
 .Ar MAJOR : Ns Ar MINOR
@@ -2717,9 +2849,17 @@ otherwise
 then its flags from
 .Ql nosuid
 to
-.Ql relatime .
-The hyphen stands where Linux puts the propagation fields, which this
-kernel has none of, and
+.Ql nosymfollow .
+.Ar PROPAGATION
+is nothing for a private mount, and otherwise one or more of
+.Ql shared: Ns Ar N ,
+the mount's peer group;
+.Ql master: Ns Ar N ,
+the group it receives mounts from;
+.Ql propagate_from: Ns Ar N ,
+the nearest group above that one that process PID can see, when it cannot see
+that one; and
+.Ql unbindable .
 .Ar SUPER
 are the file system's:
 .Ql ro
@@ -3308,14 +3448,15 @@ the mode says, so that a caller other than its owner and root gets
 the process itself among them once it is not dumpable;
 .Dv O_PATH
 opens it for anyone.
-It has six links,
+It has seven links,
 .Pa user ,
 .Pa pid ,
 .Pa mnt ,
 .Pa net ,
-.Pa uts
+.Pa uts ,
+.Pa ipc
 and
-.Pa ipc ,
+.Pa cgroup ,
 to the process's namespaces, which a listing of the directory gives,
 each named
 .Ql KIND:[INODE] ,
@@ -3323,8 +3464,16 @@ the inode number of the namespace; two processes share a namespace when
 the names are the same.
 An open of a link gives a descriptor for
 .Xr setns 2 .
-The first namespaces have Linux's inode numbers for the user, PID, UTS
-and IPC kinds.
+A bind of a link,
+.Ql mount --bind /proc/self/ns/net FILE ,
+shows the namespace's own file, a regular file of mode 0444 and type
+.Ql nsfs ,
+which holds the namespace until it is unmounted, whether or not a
+process is left in it, as
+.Ql ip netns add
+uses it.
+The first namespaces have Linux's inode numbers for the user, PID, UTS,
+IPC and cgroup kinds.
 .It Pa /proc/PID/uid_map , /proc/PID/gid_map
 The ID maps of the process's user namespace, a line for each extent: the
 first ID in the namespace, the first ID it maps to as the reader's
@@ -3360,10 +3509,8 @@ A namespace below one that denies it reads
 from the start, and its group map may then be written by a process
 without privilege in the parent, as Linux allows.
 .It Pa /proc/PID/environ
-The environment strings of the initial stack, each ended by a NUL, at
-most their first 128 KiB, cut as
-.Pa cmdline
-is.
+The environment strings of the initial stack, each ended by a NUL, read
+from the process's memory as it is now, whole and from any offset.
 It and
 .Pa auxv
 have mode 0400: only the owner, or a caller with privilege over files, may
@@ -3437,6 +3584,7 @@ open with
 find the link itself, as on Linux.
 .El
 .Sh SEE ALSO
+.Xr mount 2 ,
 .Xr bootlog 4 ,
 .Xr sysfs 5 ,
 .Xr disk 7 ,

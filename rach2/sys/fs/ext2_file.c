@@ -861,7 +861,8 @@ static void punch_settle(struct ext2_mount *em, const struct punch_list *list)
  * under `n`'s lock. First up to PUNCH_BLOCKS pointers are cleared from the
  * end and the inode stored, all dirtied `first`, their blocks collected on
  * the caller's stack; then those blocks are freed a group at a time with
- * their bitmaps and descriptors dirtied `after` (`ext2_punch_free`). The cache
+ * their bitmaps and descriptors dirtied `after`, or a few kept for a later
+ * free (`ext2_punch_free`). The cache
  * writes every `first` block before any `after` one, whichever path writes
  * (bcache.h), so no pointer on the disk names a block whose bit is clear;
  * two punches of two files keep that by the same two classes and share
@@ -1223,17 +1224,21 @@ static int past_limit(const struct ext2_mount *em, const char *op, uint64_t offs
  * A shrink writes the smaller size first, then zeroes the tail of the last
  * block kept, so that a later growth over it reads zeros and not what was
  * there, then frees the blocks from the end (`ext2_punch`) and stores the inode
- * again; a stop between leaves blocks past the end. A shrink that fails before
- * its blocks are freed puts the old size back in memory, which the node's mark
- * has the next store write, so that a retry of the same size shrinks again
- * instead of finding the size already there, and zeroes the tail and frees the
- * blocks a growth would otherwise read back. A growth leaves the gap a hole,
- * and puts the zeroed tail a shrink may have left unsynced on the disk before
- * the size covers it. A growth past the volume's file limit is -EFBIG; a shrink
- * is not checked against it, so a file larger than the limit, which a volume
- * may hold from another system, can still be cut, as Linux's `inode_newsize_ok`
- * checks `s_maxbytes` only for growth. 0, -EINVAL for a file that is not
- * regular, -EFBIG, -EROFS, or -errno.
+ * again; a stop between leaves blocks past the end. The zeroed block is listed
+ * for the file (`ext2_node_share`), so that on a mount that writes back no
+ * larger size, set here or by a write past the cut, reaches the disk before the
+ * zeros: an unlisted file's blocks count as old, and its inode's table block
+ * would not wait for them (`table_names`). A shrink that fails before its
+ * blocks are freed puts the old size back in memory, which the node's mark has
+ * the next store write, so that a retry of the same size shrinks again instead
+ * of finding the size already there, and zeroes the tail and frees the blocks a
+ * growth would otherwise read back. A growth leaves the gap a hole, and on a
+ * strict mount puts the zeroed tail a shrink may have left unsynced on the disk
+ * before the size covers it. A growth past the volume's file limit is -EFBIG; a
+ * shrink is not checked against it, so a file larger than the limit, which a
+ * volume may hold from another system, can still be cut, as Linux's
+ * `inode_newsize_ok` checks `s_maxbytes` only for growth. 0, -EINVAL for a file
+ * that is not regular, -EFBIG, -EROFS, or -errno.
  */
 int ext2_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_times)
 {
@@ -1267,9 +1272,12 @@ int ext2_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_
             rc = ext2_block_at(em, n, (uint32_t)(size >> em->block_shift), &b);
             if (rc == 0 && b != 0) {
                 uint32_t in = (uint32_t)size & (em->block_size - 1);
+                uint64_t at = (uint64_t)b * em->block_size;
 
-                rc = ext2_write_owned(em, n->ino, (uint64_t)b * em->block_size + in, 0,
-                                      em->block_size - in, WRITE_KIND(READ_DATA));
+                rc = ext2_write_owned(em, n->ino, at + in, 0, em->block_size - in,
+                                      WRITE_KIND(READ_DATA));
+                /* After the zeros: who takes the list writes them. */
+                ext2_node_share(em, n, (uint32_t)(at >> BCACHE_BLOCK_SHIFT));
             }
         }
         if (rc == 0) {
@@ -1309,8 +1317,10 @@ int ext2_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_
  * `n->writing` shows the blocks to other callers until they are written:
  * they wait for it (`node_writes_wait`) before they count on them, and find
  * a failure recorded when they wake. The list and the count change under
- * `em->share_lock`. The caller holds the big lock and has no batch
- * pending, since what the list names may be in its images. 0, or -errno.
+ * `em->share_lock`. The caller holds the big lock and has drained the batch;
+ * while another writer has filled it since, the list stays, since the blocks
+ * it stands for may be in the images, and a table block drained after them
+ * would find no list and not wait for them (`table_names`). 0, or -errno.
  */
 static int node_blocks_write(struct ext2_mount *em, struct ext2_node *n)
 {
@@ -1320,7 +1330,9 @@ static int node_blocks_write(struct ext2_mount *em, struct ext2_node *n)
     int i, rc = 0, last;
 
     k_memcpy(shared, n->shared, sizeof(shared));
-    n->nshared = 0;
+    if (!ext2_batch_pending(em)) {
+        n->nshared = 0;
+    }
     n->writing++;
     spin_unlock_irqrestore(&em->share_lock, flags);
     for (i = 0; rc == 0 && i < count; i++) {

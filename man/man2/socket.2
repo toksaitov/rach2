@@ -52,17 +52,22 @@ says.
 reports it as
 .Dv SOCK_DGRAM .
 .It Dv AF_INET , SOCK_RAW
-A raw ICMP socket when
-.Fa protocol
-is
+A raw socket of the IP protocol
+.Fa protocol ,
+1 through 254, such as
 .Dv IPPROTO_ICMP
-(1).
+(1) or
+.Dv IPPROTO_UDP
+(17).
+It receives each datagram of that protocol addressed to this machine, IPv4
+header included, beside whatever else takes it, and sends messages to which
+the kernel adds the header.
 .Dv IPPROTO_RAW
 (255) creates a descriptor for network configuration ioctls only;
 data operations return
 .Er EOPNOTSUPP .
-Other raw protocols are refused.
-Effective user ID 0 is required for either raw form.
+.Dv CAP_NET_RAW
+is required.
 .It Dv AF_INET6 , SOCK_STREAM
 A TCP stream socket; protocol is zero or IPPROTO_TCP (6).
 .It Dv AF_INET6 , SOCK_DGRAM
@@ -75,27 +80,43 @@ With
 (58), an ICMPv6 datagram socket, as the IPv4 one above, whose echo
 request is type 128 and reply type 129.
 .It Dv AF_INET6 , SOCK_RAW
-A raw ICMPv6 socket when
-.Fa protocol
-is
+A raw socket of the protocol
+.Fa protocol ,
+1 through 254.
+It receives each message of that protocol addressed to this machine without
+its IPv6 header.
+The kernel computes the checksum of each message a socket of
 .Dv IPPROTO_ICMPV6
-(58).
-It receives each ICMPv6 message addressed to this machine without its
-IPv6 header, and the kernel computes the checksum of each message it
-sends, as Linux does.
+(58) sends, as Linux does, and that of another protocol where
+.Dv IPV6_CHECKSUM
+says
+.Pq Xr setsockopt 2 .
 .Dv IPPROTO_RAW
 (255) creates a socket that sends IPv6 datagrams the caller built whole,
 header included, and receives nothing, as on Linux.
-Effective user ID 0 is required for either.
-.It Dv AF_PACKET , SOCK_DGRAM
-A packet socket.
-Effective user ID 0 is required.
+.Dv CAP_NET_RAW
+is required.
+.It Dv AF_PACKET , SOCK_DGRAM No or Dv SOCK_RAW
+A packet socket, which receives the frames of one Ethernet protocol that
+arrive on an interface, whoever they are addressed to, and sends frames of
+its own.
+With
+.Dv SOCK_DGRAM
+it reads and writes the payload, and the kernel keeps the link header; with
+.Dv SOCK_RAW
+it reads and writes the whole frame.
+A TUN has no link header for either.
+.Dv CAP_NET_RAW
+is required.
 The low 16 bits of
 .Fa protocol
-must contain the Ethernet protocol in network byte order:
-IPv4 (0x0800), ARP (0x0806), IPv6 (0x86DD), EAPOL (0x888E), or zero.
-Zero leaves the protocol unspecified until
-.Xr bind 2 .
+hold the Ethernet protocol in network byte order, such as IPv4 (0x0800), ARP
+(0x0806), IPv6 (0x86DD) or EAPOL (0x888E);
+.Dv ETH_P_ALL
+(0x0003) takes frames of every protocol, and zero none until
+.Xr bind 2
+names one.
+Frames this machine sends are not received.
 .It Dv AF_NETLINK , SOCK_RAW No or Dv SOCK_DGRAM
 A netlink socket of protocol
 .Dv NETLINK_ROUTE
@@ -218,16 +239,13 @@ has a bit above its low four other than
 .Dv SOCK_CLOEXEC
 and
 .Dv SOCK_NONBLOCK ,
-the socket type is not accepted, or a packet protocol is none of zero,
-IPv4, ARP, IPv6 and EAPOL.
-An
-.Dv AF_PACKET , SOCK_RAW
-request also returns this error.
+an
+.Dv AF_INET
+socket type is not accepted, or a raw protocol is below 0 or above 255.
 .It Bq Er EMFILE
 The process has no free descriptor below its limit.
 .It Bq Er ENOBUFS
-The raw ICMP or ICMPv6 registration and receive queue cannot be
-allocated.
+The raw registration and receive queue cannot be allocated.
 .It Bq Er ENOMEM
 The socket object, a larger descriptor table or an open file description
 cannot be allocated.
@@ -237,21 +255,13 @@ was asked for a domain other than
 .Dv AF_UNIX .
 .It Bq Er EPERM
 A raw IPv4 or IPv6 socket or a packet socket was requested without
-effective user ID 0.
+.Dv CAP_NET_RAW .
 .It Bq Er EPROTONOSUPPORT
 An IPv4 or IPv6 stream protocol is neither zero nor
 .Dv IPPROTO_TCP ,
 a datagram protocol neither zero nor
 .Dv IPPROTO_UDP ,
-an IPv4 raw protocol is neither
-.Dv IPPROTO_RAW
-nor
-.Dv IPPROTO_ICMP ,
-an IPv6 raw protocol is neither
-.Dv IPPROTO_ICMPV6
-nor
-.Dv IPPROTO_RAW ,
-an
+an IPv4 or IPv6 raw protocol is zero, an
 .Dv AF_UNIX
 protocol is neither 0 nor
 .Dv AF_UNIX ,

@@ -123,18 +123,20 @@ static long pvm_local_total(struct pvm_vec *v, unsigned long cnt)
 /**
  * Whether the caller may reach the memory of `t`, as Linux's mm_access with
  * PTRACE_MODE_ATTACH_REALCREDS allows it: its own address space, its own
- * thread group, a privileged caller, or a caller whose real user and group
- * IDs are each of `t`'s three, with `t` dumpable and not privileged.
+ * thread group, a caller holding CAP_SYS_PTRACE, or a caller whose real user
+ * and group IDs are each of `t`'s three, with `t` dumpable and permitted no
+ * capability the caller's permitted set lacks (`proc_caps_cover`).
  */
 static int pvm_may_access(const process_t *t)
 {
-    if (t->mm == current_proc->mm || t->tg == current_proc->tg || proc_privileged(current_proc)) {
+    if (t->mm == current_proc->mm || t->tg == current_proc->tg ||
+        proc_capable(current_proc, CAP_SYS_PTRACE)) {
         return 1;
     }
     return current_proc->ruid == t->ruid && current_proc->ruid == t->euid &&
            current_proc->ruid == t->suid && current_proc->rgid == t->rgid &&
            current_proc->rgid == t->egid && current_proc->rgid == t->sgid && t->mm->dumpable &&
-           !proc_privileged(t);
+           proc_caps_cover(current_proc, t, 0);
 }
 
 /**
@@ -304,20 +306,21 @@ long sys_process_vm_writev(isr_params_t *params)
 /**
  * Whether the caller may read the memory of `t`, as Linux's mm_access with
  * PTRACE_MODE_READ_FSCREDS allows it: its own address space or thread
- * group, a privileged caller, or a caller whose file system user and group
- * IDs are each of `t`'s three, with
- * `t` dumpable and not privileged. Yama's rule binds an attach alone, not
- * this.
+ * group, a caller holding CAP_SYS_PTRACE, or a caller whose file system
+ * user and group IDs are each of `t`'s three, with `t` dumpable and
+ * permitted no capability the caller's effective set lacks
+ * (`proc_caps_cover`). Yama's rule binds an attach alone, not this.
  */
 static int pvm_may_read(const process_t *t)
 {
-    if (t->mm == current_proc->mm || t->tg == current_proc->tg || proc_privileged(current_proc)) {
+    if (t->mm == current_proc->mm || t->tg == current_proc->tg ||
+        proc_capable(current_proc, CAP_SYS_PTRACE)) {
         return 1;
     }
     return proc_fsuid(current_proc) == t->ruid && proc_fsuid(current_proc) == t->euid &&
            proc_fsuid(current_proc) == t->suid && proc_fsgid(current_proc) == t->rgid &&
            proc_fsgid(current_proc) == t->egid && proc_fsgid(current_proc) == t->sgid &&
-           t->mm->dumpable && !proc_privileged(t);
+           t->mm->dumpable && proc_caps_cover(current_proc, t, 1);
 }
 
 /**
@@ -401,7 +404,7 @@ long sys_process_madvise(isr_params_t *params)
         rc = -ESRCH;
     } else if (rc == 0 && !pvm_may_read(t)) {
         rc = -EACCES;
-    } else if (rc == 0 && mm != current_proc->mm && !proc_privileged(current_proc)) {
+    } else if (rc == 0 && mm != current_proc->mm && !proc_capable(current_proc, CAP_SYS_NICE)) {
         rc = -EPERM;
     }
     for (i = 0; rc == 0 && i < cnt; i++) {

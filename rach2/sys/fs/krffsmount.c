@@ -1419,6 +1419,10 @@ static const struct vfs_ops krffs_volume_ops = {
     0, /* check_acl */
     0, /* walk_attrs */
     0, /* unlink_absent */
+    0, /* flush */
+    0, /* map */
+    0, /* umount_begin */
+    0, /* open_cut */
 };
 
 /**
@@ -1576,4 +1580,4 @@ refused:
 }
 
 const struct vfs_type vfs_krffs_volume_type = {
-    "krffs", krffs_volume_mount, &krffs_volume_ops, 1, 0, 0, 0, 0, 0, 0, VFS_DIRECT_ANY};
+    "krffs", krffs_volume_mount, &krffs_volume_ops, 1, 0, 0, 0, 0, 0, 0, VFS_DIRECT_ANY, 0};

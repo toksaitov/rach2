@@ -57,6 +57,18 @@ typedef struct page_dir page_dir_t;
  */
 pte_t *mmu_user_table(page_dir_t *dir, uintptr_t va, int create);
 
+/** Count the user table frames beneath `dir`, excluding the root. The
+ * caller keeps the directory alive. Published tables stay until teardown. */
+unsigned long mmu_user_table_pages(const page_dir_t *dir);
+
+/** Whether a normal frame allocation for the caller would exhaust its
+ * usable pools, including the reserve and the device window's margin. */
+int paging_frames_exhausted(void);
+
+/** Make the table of the memory cgroup each user frame is charged to, at
+ * boot, for `mem_charge_register` (pressure.h). Returns 0 or -ENOMEM. */
+int paging_charge_start(void);
+
 /**
  * The first user address at or after `va` whose leaf table `dir` may have
  * of its own: `va` when it has one there, and otherwise the end of the

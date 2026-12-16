@@ -1,4 +1,4 @@
-.Dd December 10, 2026
+.Dd December 17, 2026
 .Dt RECOVERY 7
 .Os
 .Sh NAME
@@ -104,6 +104,25 @@ from 1 to 15,
 whose superblock has the ext2 magic, and reports
 .Dl init: e2fsck: /dev/diskNpM: status S
 Status 0 means clean, 1 repaired, 4 faults left and 8 an error.
+Recovery's
+.Pa /etc/e2fsck.conf ,
+which the GNU root has too, lets
+.Fl p
+mend three states a power cut leaves, which e2fsck otherwise leaves for a
+person: a directory or file whose inode is on the disk without the entry
+that names it, which goes to
+.Pa /lost+found
+named by its inode's number; a directory stopped in its rename with both
+its names on the disk, of which one stays and
+.Pa ..
+follows it; and an extended attribute block whose count is above the
+inodes that name it.
+On a fault that upstream's
+.Fl p
+leaves for a person, such as an indirect block that holds a file's bytes,
+it ends with status 4, and
+.Ql e2fsck -f -y DEVICE
+at recovery's prompt answers yes to every question.
 With
 .Ql rach2.fsck= Ns Ar UUID Ns Op , Ns Ar UUID ...
 in its place, init checks only the partitions whose ext2 volume has one of
@@ -113,6 +132,32 @@ The installed system arms that boot with
 .Ql bootctl fsck
 when its kernel leaves a volume read-only for e2fsck; see
 .Xr init 8 .
+.Pp
+A power cut can also leave orphan inodes and lost blocks, which the
+kernel's check keeps for e2fsck: it mounts the volume writable with its
+error bit set, so the system runs, but the space stays taken and every
+mount checks the whole volume again.
+For these
+.Ql bootctl booted ,
+which both installed systems run at each boot, has the next restart, or
+the next start after another cut, boot recovery once with
+.Ql rach2.fsckreturn
+beside
+.Ql rach2.fsck= .
+Recovery then checks the volumes as above, and the root image the line
+names with
+.Ql rach2.fsckimage= ,
+records which volumes it left with faults, and restarts the machine in
+any case; the boot after it mounts them with no check.
+So one stop costs one slower start and one detour through recovery, with
+nobody at the machine.
+A volume
+.Ql e2fsck -p
+refuses is not checked again until a person has run
+.Ql e2fsck -f -y
+on it here, and a check cut off three times in a row is not armed again;
+.Xr bootctl 8
+says so at each boot.
 Without either token a recovery boot repairs nothing.
 The network is configured by the kernel from the
 .Ql rach2.ip=
@@ -239,6 +284,24 @@ A counter at 2147483647 stops further archive writes.
 Recovery remains the saved default until the trial root has been verified;
 then run
 .Ql bootctl commit .
+.It NixOS system
+On the NixOS system,
+.Ql nixos-rebuild boot
+builds a generation and has the next boot try it once.
+One built elsewhere is fetched from the package cache and published the
+same way:
+.Bd -literal -offset indent
+nix-env -p /nix/var/nix/profiles/system --set PATH
+/nix/var/nix/profiles/system/bin/switch-to-configuration boot
+reboot
+.Ed
+.Pp
+The generation is kept once its checks pass; otherwise the boot after it
+starts the generation that ran before.
+.Ql rach2-generation rollback
+and a reboot go back to the generation that ran before the running one.
+.Xr rach2-generation 8
+describes the records and the checks.
 .It Recovery partition
 Use
 .Xr reflash 8
@@ -255,6 +318,36 @@ The install stick has room beside its two images for saved copies of
 the 64 MiB boot and recovery partitions.
 This reserve does not cover a backup of a grown root.
 Check the space required by the actual save set before writing.
+.Ss Mending the NixOS system
+A NixOS system installed as
+.Xr rach2-install 8
+describes mends itself in most cases, with nobody at the machine:
+.Bl -bullet
+.It
+A generation that does not pass its checks gives way at the next boot to
+the one that ran before it, and
+.Ql rach2-generation status
+names it as failed.
+.It
+An image that does not come up gives way to the GNU root, the fallback.
+.Ql bootctl trial candidate
+there boots the image once more, and
+.Ql bootctl image none
+gives the candidate the root partition back, which takes the NixOS system
+out of the menu and leaves its files on the data partition.
+.It
+After a power cut that left the data partition or the image unfit to
+mount, the GNU root has recovery check it and returns to the image
+.Pq Xr bootctl 8 , Sx Root image .
+.It
+A store path that the disk has damaged is found by
+.Ql nix-store --verify --check-contents ,
+or for one path by
+.Ql nix-store --verify-path PATH ,
+and
+.Ql nix-store --repair-path PATH
+fetches it again from the package cache.
+.El
 .Ss Recovery menu
 .Xr rach2-recover 8
 offers these choices:
@@ -304,6 +397,8 @@ The boot log.
 .Xr bootctl 8 ,
 .Xr growroot 8 ,
 .Xr halt 8 ,
+.Xr nix-init 8 ,
+.Xr rach2-generation 8 ,
 .Xr rach2-install 8 ,
 .Xr rach2-recover 8 ,
 .Xr reflash 8

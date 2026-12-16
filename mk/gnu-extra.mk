@@ -99,7 +99,8 @@ $(GNU_VENUS_STAMP): $(GNU_VENUS_SOURCES) | $(SHA256TOOL) $(ETUDE)
 # step: the closure of debian/i386.list, with each package's Multi-Arch
 # field, and Mesa 26.1.6's i386 Venus driver in venus-i386/. games/i386.list
 # adds the i386 SuperTuxKart without its data, which the games layer's amd64
-# closure has at the same version. The scripts run as for the i686 root,
+# closure has at the same version, and the i386 libraries Steam's launcher
+# names. The scripts run as for the i686 root,
 # whose Debian architecture is i386, and write the x86-64 tree. The i686 root
 # has no such layer, since its own packages are i386's.
 GNU_I386_STAMP = $(GNU_OUT)/i386.stamp

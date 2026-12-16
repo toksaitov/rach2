@@ -7,7 +7,8 @@
 
 /* Check the installed machine_identity.sh contract in the same remote
  * process immediately before its write or signal. A trial root runs the
- * candidate slot's kernel, so `trialroot` checks that slot's bytes. Every
+ * candidate slot's kernel, so `trialroot` checks that slot's bytes. On a
+ * NixOS root `bootctl` is systemd's and Rach2's is `rach2-bootctl`. Every
  * substituted remote value is restricted to one shell word by nd_options. */
 int nd_identity(struct nd_deploy *d, char *prefix, size_t size)
 {
@@ -16,7 +17,8 @@ int nd_identity(struct nd_deploy *d, char *prefix, size_t size)
         prefix, size,
         "set -eu; test \"$(cat /sys/class/net/eth0/address)\" = '%s'; "
         "slot=$(sed -n 's/.*rach2\\.slot=\\([a-z]*\\).*/\\1/p' /proc/cmdline); "
-        "test \"$slot\" = '%s'; status=$(bootctl status); "
+        "test \"$slot\" = '%s'; "
+        "status=$($(command -v rach2-bootctl || echo bootctl) status); "
         "printf '%%s\\n' \"$status\" | grep -Eq '^bootctl: next_entry: (empty|absent)'; "
         "kslot=$slot; test \"$kslot\" != trialroot || kslot=candidate; "
         "runs=$(printf '%%s\\n' \"$status\" | awk -v s=\"$kslot:\" "
@@ -196,6 +198,10 @@ static int run_setup(struct nd_deploy *d, char *setup, size_t size)
         c->target, c->archive_sha, c->archive_sha, c->target, c->run, c->target, c->run, c->nonce,
         c->nonce, c->target, c->target, c->nonce);
 }
+/* The collection's command line. Under systemd the root's mounts are shared,
+ * and a case's mount, of a volume or of its own /proc, would appear in every
+ * namespace of the machine and stay there; so on such a root the collection
+ * runs in a mount namespace whose mounts are private. */
 static int run_arguments(struct nd_deploy *d, char *command, size_t size)
 {
     const struct nd_config *c = &d->c;
@@ -210,7 +216,9 @@ static int run_arguments(struct nd_deploy *d, char *command, size_t size)
         used += (size_t)count;
     }
     return nd_format(command, size,
-                     "exec \"$dest/tree/%s/tests/native/etude\" run native %s "
+                     "private=; if awk '$5 == \"/\" && / shared:/ { s = 1 } END { exit !s }' "
+                     "/proc/self/mountinfo; then private='unshare -m --propagation private'; fi; "
+                     "exec $private \"$dest/tree/%s/tests/native/etude\" run native %s "
                      "--tree \"$dest/tree\" --arch '%s' "
                      "--guest \"$dest/tree/%s/tools/etude/guest/etude-guest\" "
                      "--state '%s/state' --stage \"$dest/stage\" --results '%s/results-%s' "

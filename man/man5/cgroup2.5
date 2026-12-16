@@ -1,0 +1,226 @@
+.Dd December 16, 2026
+.Dt CGROUP2 5
+.Os Rach2
+.Sh NAME
+.Nm cgroup2
+.Nd unified process groups
+.Sh DESCRIPTION
+The kernel mounts the unified process hierarchy at
+.Pa /sys/fs/cgroup .
+A privileged caller may mount another view of it with
+.Dl mount -t cgroup2 none DIR
+A mount starts at the caller's cgroup namespace root.
+.Xr statfs 2
+reports the magic number 0x63677270.
+.Pp
+A directory represents a cgroup.
+.Xr mkdir 2
+creates a child cgroup, and
+.Xr rmdir 2
+removes a leaf cgroup with no live threads.
+A process inherits the calling thread's cgroup at fork.
+.Xr clone3 2
+with
+.Dv CLONE_INTO_CGROUP
+starts a process in the cgroup its directory descriptor names.
+.Sh FILES
+.Bl -tag -width "cgroup.subtree_control"
+.It Pa cgroup.procs
+One process ID per line, in the reader's PID namespace.
+Write a process or thread ID to move the whole process into the cgroup.
+Zero names the caller.
+.It Pa cgroup.threads
+One thread ID per line, in the reader's PID namespace.
+A write naming a thread already in the cgroup succeeds.
+A move between domains through this file fails with
+.Er EOPNOTSUPP .
+.It Pa cgroup.events
+On a non-root cgroup,
+.Li populated 1
+when any live thread belongs to the cgroup or a descendant, or
+.Li populated 0
+otherwise, and
+.Li frozen 1
+once the cgroup is frozen and every live thread in it and its descendants
+has stopped in the freezer or by a stop signal, or
+.Li frozen 0
+otherwise.
+A change of either value issues an
+.Dv IN_MODIFY
+event to an
+.Xr inotify 7
+watch.
+.It Pa cgroup.freeze
+Write 1 to freeze a non-root cgroup and its descendants, or 0 to thaw it.
+A frozen thread leaves user mode at its next return from the kernel; an
+interruptible wait it sleeps in ends and restarts after the thaw.
+Signals stay pending until the thaw, but
+.Dv SIGKILL
+ends a frozen process.
+A new cgroup and a process moved in take the freeze of their parent.
+Reads give the value written.
+.It Pa cgroup.kill
+Write 1 to send
+.Dv SIGKILL
+to the processes in a non-root cgroup and its descendants.
+The operation is ordered with fork and migration.
+.It Pa cgroup.type
+The string
+.Li domain
+on a non-root cgroup.
+.It Pa cgroup.controllers
+Names the controllers available to distribute to children.
+.It Pa cgroup.subtree_control
+Names the controllers distributed to children.
+Write a list of controller names prefixed by
+.Li +
+or
+.Li -
+to change them in one operation.
+.It Pa cgroup.stat
+Counts the visible descendants and the removed descendants still held.
+.It Pa cpu.stat
+Reports inclusive scheduler runtime as
+.Li usage_usec ,
+and, in a group given the
+.Li cpu
+controller and in the root,
+.Li nr_periods ,
+the periods of
+.Pa cpu.max
+the group ran in,
+.Li nr_throttled ,
+those it ran its quota in,
+.Li throttled_usec ,
+the time it waited for their ends, and
+.Li nr_bursts
+and
+.Li burst_usec ,
+which are 0.
+.It Pa /proc/PID/cgroup
+Reports
+.Li 0::
+followed by the cgroup path relative to the reader's cgroup namespace root.
+.El
+.Pp
+A parent's
+.Pa cgroup.subtree_control
+offers the
+.Li cpu ,
+.Li memory
+and
+.Li pids
+controllers to its children.
+A controller's files below appear in the root and in each cgroup it is
+offered to; a write of a limit at the root fails with
+.Er EINVAL .
+A
+.Xr bpf 2
+program of type
+.Dv BPF_PROG_TYPE_CGROUP_DEVICE
+attached to a cgroup judges each open and
+.Xr mknod 2
+of a device by its processes, and one of type
+.Dv BPF_PROG_TYPE_CGROUP_SKB
+each packet its sockets send or would be given.
+.Bl -tag -width "cgroup.subtree_control"
+.It Pa cpu.weight
+The share of the processors, 1 to 10000, default 100, which scales the
+weight of nice 0 by a hundredth for each unit.
+.It Pa cpu.weight.nice
+The same share as the nice level, -20 to 19, whose weight is nearest.
+.It Pa cpu.idle
+Write 1 to give the cgroup the least share.
+.It Pa cpu.max
+.Ar QUOTA PERIOD
+in microseconds, or
+.Li max
+for no cap; default
+.Li max 100000 .
+The cgroup runs at most
+.Ar QUOTA
+in each
+.Ar PERIOD ;
+a write of the quota alone keeps the period.
+The period is 1000 to 1000000 and the quota at least 1000.
+.It Pa memory.current , memory.peak
+The bytes charged to the cgroup and its descendants, and the most since
+the cgroup was made.
+.It Pa memory.max
+The charge past which a page fault in the cgroup drops pages of the file
+cache and then ends a process in it, chosen as the global choice chooses,
+or
+.Li max .
+A number takes a
+.Li K ,
+.Li M ,
+.Li G
+or
+.Li T
+suffix.
+A lower limit than the charge ends processes at once.
+.It Pa memory.high , memory.low , memory.min
+Kept as written; a charge past
+.Pa memory.high
+counts
+.Li high
+in
+.Pa memory.events .
+.It Pa memory.oom.group
+Write 1 to end every process of the cgroup when one must end.
+.It Pa memory.events , memory.events.local
+The counts of
+.Li low ,
+.Li high ,
+.Li max ,
+.Li oom ,
+.Li oom_kill
+and
+.Li oom_group_kill ,
+for the cgroup and its descendants, or for the cgroup alone.
+A change issues an
+.Dv IN_MODIFY
+event.
+.It Pa memory.stat
+The charge as anonymous memory.
+.It Pa memory.swap.* , memory.zswap.*
+Take their writes and report no swap.
+.It Pa pids.current , pids.peak
+The live threads in the cgroup and its descendants, and the most since
+the cgroup was made.
+.It Pa pids.max
+The count of threads past which
+.Xr fork 2
+and
+.Xr clone 2
+fail with
+.Er EAGAIN ,
+or
+.Li max .
+.It Pa pids.events , pids.events.local
+.Li max
+and the forks refused for this cgroup's limit or one below it, or the
+forks in this cgroup refused for any limit.
+.El
+.Sh DELEGATION
+An administrator delegates a subtree by giving a user write access to its
+directory and its membership and subtree control files.
+A migration requires write access to the destination's membership file and
+to
+.Pa cgroup.procs
+in the common ancestor of source and destination.
+A delegated writer must also own the target process.
+.Pp
+The
+.Cm nsdelegate
+mount option also bounds migration by the caller's cgroup namespace.
+At a private namespace root it permits writes to the membership and subtree
+control files.
+The boot mount enables this option.
+.Sh SEE ALSO
+.Xr bpf 2 ,
+.Xr clone3 2 ,
+.Xr mount 2 ,
+.Xr proc 5 ,
+.Xr inotify 7 ,
+.Xr services 7

@@ -794,6 +794,40 @@ enum etude_status net_ssh_download(struct net_case *u, char *const argv[], const
     return failed(u, st, "the SSH file download or its cleanup failed: %s", status_text(st));
 }
 
+enum etude_status net_ssh_shell(struct net_case *u, char *const argv[], const char *script,
+                                const char *output, struct net_run *r)
+{
+    struct client_command a;
+    struct etude_guest_result result;
+    const char *env[5], *words[CLIENT_WORDS + 4];
+    char password[512];
+    enum etude_status st;
+    size_t i;
+
+    memset(r, 0, sizeof(*r));
+    r->end.end = ETUDE_END_LOST;
+    r->end.value = -1;
+    if (!net_ok(u))
+        return u->st;
+    if (strcmp(argv[0], "ssh") != 0)
+        return failed(u, ETUDE_REFUSED, "invalid SSH shell invocation");
+    if (!client_arguments(u, argv, &a)) {
+        client_free(&a);
+        return u->st;
+    }
+    words[0] = "/bin/sh";
+    words[1] = "-c";
+    words[2] = script;
+    words[3] = "etude-ssh-shell";
+    for (i = 0; i < a.count; i++)
+        words[i + 4] = a.argv[i];
+    words[i + 4] = NULL;
+    client_environment(env, password);
+    st = etude_guest_command(u->client, words, env, NULL, output, &result);
+    client_free(&a);
+    return client_result(u, output, st, &result, r);
+}
+
 /** End the owned client before rebinding or reading its raw transfer disk. */
 static enum etude_status client_end(struct net_case *u)
 {

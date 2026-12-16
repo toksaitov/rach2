@@ -4,6 +4,7 @@
 #include "../lib/kint.h"
 #include "../irq.h"
 #include "process.h"
+#include "wait_queue.h"
 
 /*
  * Namespaces: the views of the system a process has, as Linux divides them
@@ -11,8 +12,9 @@
  * maps user and group ids and scopes privilege; a PID namespace numbers its
  * processes from 1; a mount namespace has its own mount table; a network
  * namespace its own sockets and no interface; a UTS namespace its own host
- * and domain names; and an IPC namespace its own System V objects and POSIX
- * message queues. See ns.Readme.md.
+ * and domain names; an IPC namespace its own System V objects and POSIX
+ * message queues; and a cgroup namespace its own root of the cgroup
+ * hierarchy, below which its processes see their groups. See ns.Readme.md.
  *
  * A process's ids, privilege checks and file owners stay the kernel's, those
  * of the first namespaces, throughout; a user namespace changes what the
@@ -20,13 +22,14 @@
  * the first namespace of that kind.
  */
 
-#define NS_USER  0
-#define NS_PID   1
-#define NS_MNT   2
-#define NS_NET   3
-#define NS_UTS   4
-#define NS_IPC   5
-#define NS_KINDS 6
+#define NS_USER   0
+#define NS_PID    1
+#define NS_MNT    2
+#define NS_NET    3
+#define NS_UTS    4
+#define NS_IPC    5
+#define NS_CGROUP 6
+#define NS_KINDS  7
 
 /* The id extents a map of a user namespace may have, as /proc/PID/uid_map
  * takes them since Linux 4.15; and those a map keeps in the namespace's
@@ -83,6 +86,13 @@ struct userns {
      * NS_LIMIT_UNSET until first read, then half the threads Linux would
      * allow the machine's memory; the others' start at 0x7FFFFFFF. */
     int32_t max_mnt;
+    /* Its user.max_user_namespaces: the user namespaces a user may make
+     * at once in it and in those below it (`userns_charge_ok`), from the
+     * same start as `max_mnt`. */
+    int32_t max_user;
+    /* The list of the live user namespaces but the first. */
+    struct userns *next;
+    struct userns *prev;
 };
 
 /* The first user namespace's max_mnt before it is first read. */
@@ -114,16 +124,23 @@ struct mntns {
     /* The effective uid of its maker, the kernel's, whom it is charged to
      * in its owner and the owner's ancestors (`mntns_charge_ok`). */
     uint32_t maker_uid;
+    /* The changes of its table of mounts so far, which a poll of
+     * /proc/PID/mountinfo compares with what it saw, and where it waits. */
+    uint32_t changes;
+    /* Nonzero for the namespace of a tree of mounts that is in no process's
+     * view yet, Linux's anonymous one (`mntns_detached`). */
+    int detached;
     /* The list of the live mount namespaces but the first. */
     struct mntns *next;
     struct mntns *prev;
+    wait_queue_t changed;
 };
 
 struct netdev;
 
 struct netns {
     struct ns_common c;
-    /* The namespace's own `lo` (netif_ns_lo), from the heap; NULL in the
+    /* The namespace's own `lo` (netif_lo_of), from the heap; NULL in the
      * first, whose interfaces are the machine's. */
     struct netdev *lo;
 };
@@ -140,6 +157,16 @@ struct ipcns {
     struct vfs_mount *mq; /* the namespace's private mqueue mount */
 };
 
+struct cgroup;
+
+struct cgroupns {
+    struct ns_common c;
+    /* The group its maker was in when it was made, held, which its
+     * processes see as the root of the hierarchy; NULL in the first, whose
+     * root is the hierarchy's. */
+    struct cgroup *root;
+};
+
 /* The namespaces of a process besides its user and PID namespaces, shared by
  * the processes that inherit them and changed by a copy, as Linux's nsproxy
  * is: `pid_children` is the PID namespace its next children are made in. */
@@ -150,6 +177,7 @@ struct nsset {
     struct utsns *uts;
     struct ipcns *ipc;
     struct pidns *pid_children;
+    struct cgroupns *cgroup;
 };
 
 /* The first namespace of each kind, static and never freed. */
@@ -159,15 +187,39 @@ extern struct mntns init_mntns;
 extern struct netns init_netns;
 extern struct utsns init_utsns;
 extern struct ipcns init_ipcns;
+extern struct cgroupns init_cgroupns;
 
 /** The namespaces of `p`, the first of their kinds where `p` has none of
  * its own. */
 struct userns *proc_userns(const process_t *p);
 struct pidns *proc_pidns(const process_t *p);
 struct mntns *proc_mntns(const process_t *p);
+
+/** The live mount namespace of id `id` (`struct mntns`), or NULL. */
+struct mntns *mntns_of_id(uint32_t id);
+
+/** The user namespace that owns `ns`. */
+struct userns *mntns_owner(const struct mntns *ns);
+
+/**
+ * A mount namespace with no mounts and no processes, owned as the caller's
+ * is and charged to no one, for a tree of mounts that open_tree(2) or
+ * fsmount(2) makes outside every view. The descriptor of the tree holds it,
+ * and the end of it (`ns_put`) unmounts what move_mount(2) has not taken
+ * elsewhere. NULL when the heap has no room.
+ */
+struct mntns *mntns_detached(void);
+
+/** Count a change of the table of mounts of the namespace of id `id`, and
+ * wake who polls it; nothing for an id no namespace has yet. */
+void mntns_touch(uint32_t id);
+
+/** `ns`, with a reference, which `ns_put` drops. */
+struct mntns *mntns_get(struct mntns *ns);
 struct netns *proc_netns(const process_t *p);
 struct utsns *proc_utsns(const process_t *p);
 struct ipcns *proc_ipcns(const process_t *p);
+struct cgroupns *proc_cgroupns(const process_t *p);
 
 /**
  * Whether `p` has privilege in the user namespace `ns`, NULL for the first,
@@ -236,15 +288,15 @@ int ns_ids_mapped(const struct userns *ns, uint32_t uid, uint32_t gid);
 int ns_map_text(const struct userns *ns, int which, const process_t *reader, char *out, int cap);
 
 /**
- * A write by `writer` of the `len` bytes of `text` to the file `which` of
- * `ns`, as Linux takes it: a map is written once, by a process in `ns` or
- * its parent privileged in `ns`, and maps ids its parent maps; a writer not
- * privileged in the parent maps one id, its own effective id, and for the
- * groups only after setgroups was denied. setgroups takes "deny", or
- * "allow" when it was not denied, before the group map is written, from a
- * writer privileged in `ns`. The first namespace's files are not written.
- * The length, or -EPERM, -ENOMEM, or -EINVAL, for more than NS_EXTENTS
- * lines among others.
+ * A write by `writer` of the `len` bytes of `text` to the file `which` of `ns`,
+ * as Linux takes it: a map is written once, by a process in `ns` or its parent
+ * holding CAP_SYS_ADMIN in `ns`, and maps ids its parent maps; a writer without
+ * CAP_SETUID in the parent, for the user map, or CAP_SETGID, for the group map,
+ * maps one id, its own effective id, when it is the owner of `ns`, and for the
+ * groups only after setgroups was denied. setgroups takes "deny", or "allow"
+ * when it was not denied, before the group map is written, from a writer
+ * privileged in `ns`. The first namespace's files are not written. The length,
+ * or -EPERM, -ENOMEM, or -EINVAL, for more than NS_EXTENTS lines among others.
  */
 int32_t ns_map_write(struct userns *ns, int which, const char *text, uint32_t len,
                      const process_t *writer);
@@ -360,87 +412,45 @@ void ns_fork_abort(process_t *child);
 /** Drop `p`'s references to its namespaces, at the end of its record. */
 void ns_release(process_t *p);
 
-/** At an exec: the process's privilege in its user namespace is that of its
- * new effective uid, as Linux gives an image its capabilities. */
-void ns_exec(process_t *p);
+/* The capabilities Linux names are in process.h, with the five sets of a
+ * thread. Where a check of one is written out: CAP_DAC_OVERRIDE and
+ * CAP_DAC_READ_SEARCH pass a file's mode bits, CAP_SETPCAP controls the
+ * bounding set, the inheritable set and the securebits, CAP_SETUID and
+ * CAP_SETGID the calls that set ids, CAP_SYS_CHROOT chroot, and
+ * CAP_SYS_ADMIN namespace operations and the privilege no narrower one
+ * names (`proc_privileged`); CAP_SYS_BOOT, held in the first user
+ * namespace, controls KVM_CAP_VM_DISABLE_NX_HUGE_PAGES; CAP_SYS_TTY_CONFIG
+ * controls vhangup; CAP_SYS_RAWIO, with CAP_SYS_ADMIN, both in the first
+ * user namespace, a write of an IOMMU group's type; CAP_CHECKPOINT_RESTORE,
+ * as CAP_SYS_ADMIN does, a write of kernel/ns_last_pid; CAP_NET_ADMIN, held
+ * in the first user namespace, a write of /proc/sys/net, and CAP_NET_RAW or
+ * CAP_NET_ADMIN, held in the user namespace that owns a socket's network
+ * namespace, its SO_MARK and a SO_PRIORITY above 6; CAP_SYS_RESOURCE in a
+ * user namespace, a write of its /proc/sys/user limits. */
 
-/* The capabilities Linux names, 0 to CAP_LAST_CAP, in two words: the second
- * has the nine above 31. CAP_DAC_OVERRIDE and CAP_DAC_READ_SEARCH pass a
- * file's mode bits where a check of them is written out, CAP_SETPCAP
- * controls PR_CAPBSET_DROP, CAP_SYS_CHROOT controls chroot, and
- * CAP_SYS_ADMIN controls namespace operations and global privilege
- * (`nocaps` in process.h); CAP_SYS_BOOT, held in the first user namespace,
- * controls KVM_CAP_VM_DISABLE_NX_HUGE_PAGES; CAP_SYS_TTY_CONFIG controls
- * vhangup; CAP_SYS_RAWIO, with CAP_SYS_ADMIN, both in the first user
- * namespace, a write of an IOMMU group's type; CAP_CHECKPOINT_RESTORE, as
- * CAP_SYS_ADMIN does, a write of kernel/ns_last_pid; CAP_NET_ADMIN, held
- * in the first user namespace, a write of /proc/sys/net; CAP_SYS_RESOURCE
- * in a user namespace, a write of its /proc/sys/user limits. */
-#define CAP_LAST_CAP           40
-#define CAP_HIGH_WORD          0x1FFu
-#define CAP_CHOWN              0
-#define CAP_DAC_OVERRIDE       1
-#define CAP_DAC_READ_SEARCH    2
-#define CAP_FOWNER             3
-#define CAP_FSETID             4
-#define CAP_SETPCAP            8
-#define CAP_NET_ADMIN          12
-#define CAP_SYS_RAWIO          17
-#define CAP_SYS_CHROOT         18
-#define CAP_SYS_PTRACE         19
-#define CAP_SYS_ADMIN          21
-#define CAP_SYS_BOOT           22
-#define CAP_SYS_RESOURCE       24
-#define CAP_SYS_TTY_CONFIG     26
-#define CAP_CHECKPOINT_RESTORE 40
-
-/**
- * Whether `p`'s ids give it the capabilities it has not lost: its
- * effective uid is 0 in its user namespace, or it made or joined that
- * namespace and has not since run an exec or changed its effective uid
- * (`ns_granted`).
- */
-int cap_ids(const process_t *p);
-
-/**
- * Word `i` of the capabilities `p` holds by its effective user id, its
- * permitted set and, but for the capabilities of CAP_FS_SET
- * (`cap_eff_word`), its effective one: those it has not lost (`cap_lost`)
- * when its ids give them (`cap_ids`) or an exec gave it its ambient set
- * (`amb_granted`); none otherwise.
- */
+/** Word `i`, 0 or 1, of `p`'s permitted set: the stored one once a call has
+ * changed its capabilities (`caps_own`), and before that every capability
+ * for an effective uid of root in its user namespace and none for another.
+ * 0 past the two words. */
 uint32_t cap_word(const process_t *p, uint32_t i);
 
-/* Linux's CAP_FS_SET in the two words: the capabilities that go by the
- * file-system user id, CAP_CHOWN (0), CAP_DAC_OVERRIDE (1),
- * CAP_DAC_READ_SEARCH (2), CAP_FOWNER (3), CAP_FSETID (4),
- * CAP_LINUX_IMMUTABLE (9), CAP_MKNOD (27) and CAP_MAC_OVERRIDE (32). */
-#define CAP_FS_WORD0 0x0800021Fu
-#define CAP_FS_WORD1 0x1u
-
-/**
- * Word `i` of `p`'s effective set: `cap_word`, with the capabilities of
- * CAP_FS_SET by the file-system user id in place of the effective one, as
- * Linux's `cap_task_fix_setuid` moves them for setfsuid: those `p` has not
- * lost while that id is root in its user namespace, and none once
- * setfsuid has taken it from root while the effective id stayed there, nor
- * while PROC_FSCAPS_OFF holds them out after a call that set user ids
- * brought the file-system id back to root. A thread neither of whose ids
- * is root keeps what `cap_word` gives.
- */
+/** Word `i` of `p`'s effective set, as `cap_word` gives the permitted one,
+ * and `proc_cap_eff` in the first user namespace. */
 uint32_t cap_eff_word(const process_t *p, uint32_t i);
 
 /** Whether `p` holds the capability `cap`, 0 to CAP_LAST_CAP, in its
- * effective set (`cap_eff_word`). */
+ * effective set (`cap_eff_word`), in its own user namespace. */
 int cap_holds(const process_t *p, uint32_t cap);
 
-/** Make `lost0` and `lost1` the capabilities `p` has lost, `cap_lost`, and
- * set `nocaps` by whether CAP_SYS_ADMIN is among them. */
-void cap_store(process_t *p, uint32_t lost0, uint32_t lost1);
+/** Store `p`'s permitted and effective sets as `cap_word` and
+ * `cap_eff_word` give them, and set `caps_own`, before a call changes them;
+ * nothing for a thread whose sets are stored already. */
+void cap_own(process_t *p);
 
 /** Give `p` every capability in its user namespace, whatever its ids there,
- * a full bounding set and empty inheritable and ambient sets, as making or
- * joining one does on Linux, and so a new credential identity
+ * permitted, effective and bounding, empty inheritable and ambient sets and
+ * no securebits, as making or joining one does on Linux's
+ * `set_cred_user_ns`, and so a new credential identity
  * (`proc_cred_commit`). */
 void ns_caps_fill(process_t *p);
 
@@ -501,14 +511,18 @@ void ns_reaper_gone(const process_t *p);
 #define CLONE_NEWUSER   0x10000000u
 #define CLONE_NEWPID    0x20000000u
 #define CLONE_NEWNET    0x40000000u
-#define CLONE_NEW_ANY \
-    (CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET)
+#define CLONE_NEW_ANY                                                                          \
+    (CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET | \
+     CLONE_NEWCGROUP)
 
 /**
  * The namespace of kind `kind` of the process `p`, with a reference the
  * caller drops with `ns_put`, for /proc/PID/ns; NULL past the kinds.
  */
 struct ns_common *ns_of(const process_t *p, int kind);
+
+/** Take a reference to `c`, which `ns_put` drops. */
+void ns_get(struct ns_common *c);
 
 /**
  * Drop a reference to `c`, which may be NULL. The last one frees the
@@ -550,8 +564,11 @@ void vfs_mntns_settle(void);
 /** Give the mount namespace of id `to` a copy of each mount that of id
  * `from` sees, sharing their file systems (`vfs_mount_copy`); the memfd
  * mount, which no walk reaches, it sees as it is. It does not sleep: 0, or
- * -ENOMEM, after which `to` sees none (fs/vfs_ns.c). */
-int vfs_mntns_copy(uint32_t from, uint32_t to);
+ * -ENOMEM, after which `to` sees none. With `less`, for a namespace of
+ * another user namespace, a copy of a shared mount only receives from it,
+ * and the copies cannot be taken apart there (`locked` in vfs.h), as on
+ * Linux (fs/vfs_ns.c). */
+int vfs_mntns_copy(uint32_t from, uint32_t to, int less);
 
 /** Move the root and the working directory of `p`, which has just entered
  * a mount namespace copied from the one it was in, to the copies of the
@@ -577,16 +594,30 @@ int32_t ns_max_mnt(struct userns *ns);
  * 0, or -EINVAL out of that range. It limits the namespaces made after. */
 int ns_set_max_mnt(struct userns *ns, int32_t v);
 
+/** The user.max_user_namespaces of `ns`, as /proc/sys/user shows it to a
+ * process of `ns`. */
+int32_t ns_max_user(struct userns *ns);
+
+/** Set the user.max_user_namespaces of `ns` to `v`, from 0 to 0x7FFFFFFF:
+ * 0, or -EINVAL out of that range. It limits the namespaces made after. */
+int ns_set_max_user(struct userns *ns, int32_t v);
+
+/** Register the namespaces' files of /proc/sys/user that the table of
+ * synthfs.c does not have: max_user_namespaces (component.h). */
+void ns_start(void);
+
 /** The end of the network namespace `ns`: its sockets and connections,
  * which have no reference to it, move to a namespace no process is in,
  * nothing is closed, and the datagrams on their way to it are dropped
  * (network/socket/socket.c). */
 void net_ns_gone(struct netns *ns);
 
-/** A new network namespace's `lo`, down and with no address, as Linux makes
- * one, from the heap: the namespace frees it with `kfree` when it ends.
- * NULL when memory is short (network/netif.c). */
-struct netdev *netif_ns_lo_new(void);
+/** The `lo` of `ns`, a new network namespace, down and with no address, as
+ * Linux makes one, from the heap, with the namespace's first routing rules
+ * and its own IPv4 and IPv6 settings of `all` and `default`
+ * (`netconf_ns_start`, `nd6_ns_start`): the namespace frees it with `kfree`
+ * when it ends. NULL when memory is short (network/netif.c). */
+struct netdev *netif_ns_lo_new(const struct netns *ns);
 
 /** The end of the IPC namespace `ns`: its semaphore sets and message queues
  * are removed, its shared memory segments are marked for removal, and its

@@ -1,0 +1,28 @@
+Rach2's change to the Whisker Menu 2.10.1: before it loads its entries, it
+has GTK read the icon themes again.
+
+GTK does so by itself when the time of a theme's directory changes. Every
+directory of a Nix store has the same time, so without this change a program
+installed while a session is open has no icon in its menu, unless it is the
+first of its profile with an icon.
+---
+--- a/panel-plugin/applications-page.cpp
++++ b/panel-plugin/applications-page.cpp
+@@ -165,6 +165,17 @@
+ 	}
+ 	m_status = LoadStatus::Loading;
+ 
++	// Have GTK read the icon themes again. It does so by itself when the
++	// time of a theme's directory changes, but every directory of a Nix
++	// store has the same time, so a link that leads to another one there
++	// shows it nothing.
++	GtkIconTheme* icon_theme = gtk_icon_theme_get_default();
++	gchar** path = nullptr;
++	gint n_elements = 0;
++	gtk_icon_theme_get_search_path(icon_theme, &path, &n_elements);
++	gtk_icon_theme_set_search_path(icon_theme, const_cast<const gchar**>(path), n_elements);
++	g_strfreev(path);
++
+ 	// Load menu
+ 	clear();
+ 

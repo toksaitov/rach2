@@ -50,7 +50,7 @@ static const char fragment_text[] =
     "vec3 sample_at(ivec2 p){\n"
     " vec3 c=texelFetch(rgb,min(p,textureSize(rgb,0)-1),0).rgb;\n"
     " return vec3(dot(c,vec3(47,157,16))+16.0,\n"
-    "             dot(c,vec3(-26,-87,112))+128.0,\n"
+    "             dot(c,vec3(-26,-86,112))+128.0,\n"
     "             dot(c,vec3(112,-102,-10))+128.0)/255.0;\n"
     "}\n"
     "void main(){\n"

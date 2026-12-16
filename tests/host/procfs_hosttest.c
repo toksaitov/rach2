@@ -10,8 +10,9 @@
  * numa_maps while it is reaped as the read waits for the lock, a read of
  * its maps while it is
  * reaped as the program's path is built, a write to its autogroup file,
- * oom_score_adj, the cache, NUMA, clock source and DMI files of /sys, and
- * the /sys entries and uevents of a DRM device and of a driver's own
+ * oom_score_adj and its descriptor once the process is reaped, the cache,
+ * NUMA, clock source and DMI files of /sys, and the /sys entries and
+ * uevents of a DRM device and of a driver's own
  * attributes, links, PCI identity and resources, a writable attribute's
  * offset and the mode its open is judged by, the directions an attribute's
  * open refuses before the capability overrides, a PCI function's resourceN
@@ -49,6 +50,7 @@ struct vfs_name;
 struct vfs_mount;
 static struct vfs_name *procfs_exe_entry(int pid, int use_real);
 struct synth_owner;
+struct synth_view;
 static int procfs_lookup_owner(const struct vpath *vp);
 static void procfs_owner_chown(const struct vpath *vp, const struct synth_owner *held, uint32_t uid,
                                uint32_t gid);
@@ -67,7 +69,8 @@ static int procfs_readlink_exe(int pid, char *buf, int cap);
 static int procfs_exe_name(int pid, char *buf, int cap);
 static int procfs_readlink_dir(int pid, int root, char *buf, int cap);
 static int procfs_exe_file(int pid, struct vfs_ref *out, int use_real);
-static int procfs_nth_pid(int n, uint32_t pidns_ino);
+static int procfs_nth_pid(int n, const struct synth_view *v);
+static int procfs_hides(const struct synth_view *v, int pid, uint32_t least, int use_real);
 static uint32_t procfs_ino_dir(void);
 static uint32_t procfs_ino_cmdline(void);
 static uint32_t procfs_ino_netdir(void);
@@ -86,11 +89,12 @@ static uint32_t procfs_ino_irqdir(void);
 static int procfs_irq_exists(int vector);
 static uint32_t procfs_ino_console(void);
 static uint32_t procfs_ino_filesystems(void);
+static uint32_t procfs_ino_devices(void);
 static uint32_t procfs_ino_netroute(void);
 static uint32_t procfs_ino_netarp(void);
 static uint32_t procfs_ino_nettcp(void);
 static uint32_t procfs_fd_ino(struct fd_entry *e);
-static uint32_t procfs_ino_pid(int pid);
+static uint32_t procfs_ino_node(const struct vpath *vp, int id);
 static uint32_t procfs_task_links(int pid);
 static int procfs_pid_owner(int pid, uint32_t mode, uint32_t *uid, uint32_t *gid);
 static int procfs_oom_owner(int pid, uint32_t *uid, uint32_t *gid);
@@ -436,6 +440,12 @@ struct netdev *netdev_at(int n)
     return n == 0 ? iface : 0;
 }
 
+/** The model's first namespace sees every interface. */
+struct netdev *netdev_seen_at(int n)
+{
+    return netdev_at(n);
+}
+
 /** Whether the interface's link is up: no driver here says. */
 int netdev_link(const struct netdev *nd, struct netdev_link *out)
 {
@@ -466,7 +476,23 @@ void net_unlock(uint32_t flags)
 /** No mount here is made from a node of /dev, so a mount's device is its
  * synthetic number (`procfs_mount_dev`), which compares the mount's type
  * with these. */
-const struct vfs_type vfs_devfs_type, vfs_procfs_type, vfs_sysfs_type;
+const struct vfs_type vfs_devfs_type, vfs_devpts_type, vfs_procfs_type, vfs_sysfs_type;
+
+/** The device of every devpts: no row mounts one. */
+uint32_t pts_dev(int id)
+{
+    (void)id;
+    return 0;
+}
+
+/** The view of a mount: the system's, since no row mounts devpts. */
+const struct synth_view *vfs_synth_view(const struct vfs_mount *mnt)
+{
+    static const struct synth_view none;
+
+    (void)mnt;
+    return &none;
+}
 
 /** The proc cwd in the descriptor row carries its owner as its node. */
 const struct synth_owner *vfs_proc_dir_owner(const struct vfs_ref *ref)
@@ -494,6 +520,15 @@ static struct k_sigaction actions[KSIG_MAX + 1];
 static process_t process = {.sigacts = actions}, thread = {.sigacts = actions},
                  stranger = {.sigacts = actions};
 process_t *proc_list = &process;
+
+/** Give `process` sets of its own: words `w0` and `w1`, permitted and
+ * effective alike. Clearing `caps_own` gives back those its euid implies. */
+static void caps_give(uint32_t w0, uint32_t w1)
+{
+    process.caps_own = 1;
+    process.cap_prm[0] = process.cap_eff[0] = w0;
+    process.cap_prm[1] = process.cap_eff[1] = w1;
+}
 static struct tgroup group, other_group;
 /* The directory the reader runs in, which is not the reaped process's. */
 static page_dir_t reader_dir;
@@ -1117,6 +1152,10 @@ void vfs_desc_open(struct vfs_mount *mnt)
 {
     mnt->refs++;
 }
+void vfs_desc_drop(struct vfs_mount *mnt)
+{
+    mnt->refs--;
+}
 void vfs_desc_close(struct vfs_mount *mnt, void *node, void *handle)
 {
     struct vfs_ref parent;
@@ -1204,6 +1243,13 @@ int synth_net_slot(int origin)
 {
     (void)origin;
     return -1;
+}
+
+/** No part registers a file of /proc/PID here. */
+const struct proc_file_def *synth_proc_def(int kind)
+{
+    (void)kind;
+    return NULL;
 }
 
 /** The paths of the fixed /sys directories the DRM rows add below, as
@@ -2198,13 +2244,14 @@ static void descriptor_search_ids(void)
               procfs_fd_dir_access(VNODE_PROC_FDINFO_DIR, 7, 1, 0) == 0,
           "proc fdinfo ptrace uses access's selected IDs");
     caller.euid = 0;
-    caller.cap_lost[0] = 1u << CAP_SYS_PTRACE;
+    caller.caps_own = 1;
+    caller.cap_prm[0] = caller.cap_eff[0] = ~(1u << CAP_SYS_PTRACE);
+    caller.cap_prm[1] = caller.cap_eff[1] = CAP_HIGH_WORD;
     check(!procfs_may_read_as(7, 0), "root without SYS_PTRACE cannot override mismatched IDs");
-    caller.cap_lost[0] = 1u << CAP_SYS_ADMIN;
-    caller.nocaps = 1;
+    caller.cap_prm[0] = caller.cap_eff[0] = ~(1u << CAP_SYS_ADMIN);
     check(procfs_may_read_as(7, 0), "SYS_PTRACE suffices after dropping SYS_ADMIN");
     caller.euid = 1001;
-    caller.cap_lost[0] = caller.nocaps = 0;
+    caller.caps_own = 0;
     sd.own.kept = 1;
     sd.own.node[0] = VNODE_PROC_FDINFO_DIR;
     sd.own.node[2] = 7;
@@ -2226,12 +2273,12 @@ static void descriptor_search_ids(void)
         view.parent = &init_pidns;
         process.pidns = &view;
         process.nspid[1] = 1;
-        sd.pidns_ino = vp.pidns_ino = view.c.inum;
+        sd.view.pidns_ino = vp.view.pidns_ino = view.c.inum;
         vp.pid = 1;
         check(procfs_resolve_id(&vp) == 7 && procfs_dir_coords(&sd, &pid, &tid) == 0 && pid == 1,
               "the mounted namespace supplies the name of a held target");
         process.pidns = old;
-        sd.pidns_ino = 0;
+        sd.view.pidns_ino = 0;
     }
     process.serial++;
     check(procfs_fdinfo_access(&e, 0) == -ESRCH, "a reused PID has no claim on a held inode");
@@ -2943,6 +2990,27 @@ static struct procfs_file oom_file;
 static struct open_file oom_desc;
 static fd_entry_t oom_entry;
 
+/** pressure.c's `mem_oom_adjust` for a process that shares its address
+ * space with no other, with privilege as `proc_privileged` gives it: 0,
+ * -EINVAL out of the range, or -EACCES below the floor without privilege,
+ * whose holder sets the floor as well. */
+int mem_oom_adjust(struct process *p, int value)
+{
+    int privileged = proc_privileged(current_proc);
+
+    if (value < OOM_SCORE_ADJ_MIN || value > OOM_SCORE_ADJ_MAX) {
+        return -EINVAL;
+    }
+    if (value < p->tg->oom_score_adj_min && !privileged) {
+        return -EACCES;
+    }
+    p->tg->oom_score_adj = value;
+    if (privileged) {
+        p->tg->oom_score_adj_min = value;
+    }
+    return 0;
+}
+
 /** Write the text `text` to process 7's oom_score_adj as the caller `who`;
  * the call's answer. */
 static int32_t oom_write(process_t *who, const char *text)
@@ -2978,6 +3046,9 @@ static void oom_values(void)
 {
     oom_file.origin_pid = 7;
     oom_file.origin_file = SYNTH_PROC_OOM_ADJ;
+    oom_file.own.kept = 1;
+    oom_file.own.node[2] = 7;
+    oom_file.own.serial = process.serial;
     oom_entry.priv = &oom_file;
     oom_entry.ofd = &oom_desc;
     check(oom_reads("0\n"), "oom_score_adj reads 0 at first");
@@ -3035,6 +3106,22 @@ static void oom_floor(void)
     check(oom_write(&process, "-1000") == 5 && oom_reads("-1000\n"),
           "a privileged caller writes below the floor");
     group.oom_score_adj = group.oom_score_adj_min = 0;
+}
+
+/** The descriptor stays with the process it was opened on: once that
+ * process is reaped and its id has gone to another, a read and a write are
+ * ESRCH and change nothing. */
+static void oom_held(void)
+{
+    char buf[16];
+
+    oom_desc.offset = 0;
+    process.serial++;
+    check(procfs_oom_read(&oom_entry, (char __user *)buf, sizeof(buf)) == -ESRCH &&
+              oom_write(&process, "100") == -ESRCH && group.oom_score_adj == 0,
+          "an oom_score_adj descriptor does not reach a later process of its id");
+    process.serial--;
+    check(oom_reads("0\n"), "and reaches its own process while it lives");
 }
 
 /** An open of oom_score_adj that gets no descriptor answers the table's
@@ -3269,8 +3356,7 @@ static int make_reaped(void)
     reading->tg = &group;
     reading->mm = mm;
     reading->sigacts = acts;
-    reading->cap_lost[0] = 0xFFFFFFFFu;
-    reading->cap_lost[1] = CAP_HIGH_WORD;
+    reading->caps_own = 1; /* and no capability */
     reading->cpu = 2;
     return 1;
 }
@@ -3294,6 +3380,27 @@ static void killed_read(int (*gen)(struct procfs_text *t, int pid), int want, co
     check(len == want && kills_sent >= 1 && reading->mm->users == 1 && reading->refs == 1 &&
               file_holds == 0 && host_stuck == 0,
           what);
+}
+
+/** Read process 13's environ, as a description opened on it reads it, for
+ * `killed_read`: the bytes read. */
+static int environ_read(struct procfs_text *t, int pid)
+{
+    struct procfs_file file;
+    struct open_file ofd;
+    fd_entry_t e;
+    char out[64];
+
+    (void)t;
+    (void)pid;
+    k_memset(&file, 0, sizeof(file));
+    k_memset(&ofd, 0, sizeof(ofd));
+    k_memset(&e, 0, sizeof(e));
+    file.origin_file = SYNTH_PROC_ENVIRON;
+    file.mm = reading->mm;
+    e.priv = &file;
+    e.ofd = &ofd;
+    return procfs_environ_read(&e, (char __user *)out, sizeof(out));
 }
 
 /**
@@ -3362,7 +3469,7 @@ static void reads_while_write_held(void)
     killed_read(procfs_gen_numa_maps, -EINTR,
                 "a numa_maps read of it that SIGKILL ends returns EINTR");
     killed_read(procfs_gen_cmdline, 0, "a cmdline read of it that SIGKILL ends is empty");
-    killed_read(procfs_gen_environ, 0, "an environ read of it that SIGKILL ends is empty");
+    killed_read(environ_read, 0, "an environ read of it that SIGKILL ends is empty");
     host_held_wait = NULL;
     host_killed = NULL;
     host_read_begin = NULL;
@@ -4413,16 +4520,16 @@ static void pci_bar_file_rows(void)
           "an unprivileged caller opens no resource file, even to read");
     process.euid = 0;
     process.fsuid = 1000;
-    process.fs_own = PROC_FSUID_OWN | PROC_FSCAPS_OFF;
+    process.fs_own = PROC_FSUID_OWN;
+    caps_give(0xFFFFFFFFu & ~CAP_FS_WORD0, CAP_HIGH_WORD & ~CAP_FS_WORD1);
     check(bar_file_open(SYSFS_PCI_RESOURCE0, 0) == -EACCES,
           "nor root once setfsuid(1000) takes its file-system id and with it CAP_DAC_OVERRIDE");
     process.fs_own = 0;
-    process.cap_lost[0] = 0xFFFFFFFFu;
-    process.cap_lost[1] = CAP_HIGH_WORD;
+    caps_give(0, 0);
     check(bar_file_open(SYSFS_PCI_RESOURCE0, 2) == 0,
           "but uid 0 opens it as its owner with every capability dropped");
     procfs_close(&entries[0]);
-    process.cap_lost[0] = process.cap_lost[1] = 0;
+    process.caps_own = 0;
     process.euid = 1000;
     process.fsuid = 0;
     process.fs_own = PROC_FSUID_OWN;
@@ -4838,29 +4945,27 @@ static void sysattr_trunc_rows(void)
           "as on a 0444 one, registered or fixed");
     check(dmi_open_refused(DMI_PRODUCT_SERIAL, 0) && dmi_open_refused(DMI_PRODUCT_UUID, 0),
           "a user may not read the 0400 serial and UUID");
-    process.amb_granted = 1;
+    caps_give(0xFFFFFFFFu, CAP_HIGH_WORD);
     check(!dmi_open_refused(DMI_PRODUCT_SERIAL, 0) && !reg_open_refused(hr, PROCFS_O_TRUNC),
           "but may holding CAP_DAC_READ_SEARCH, and with CAP_DAC_OVERRIDE truncate a 0444 file");
-    process.amb_granted = 0;
+    process.caps_own = 0;
     process.euid = 0;
     process.fsuid = 0;
     check(!reg_open_refused(hw, PROCFS_O_TRUNC) && !reg_open_refused(hr, PROCFS_O_TRUNC) &&
               !dmi_open_refused(DMI_PRODUCT_SERIAL, PROCFS_O_TRUNC),
           "root opens either with O_TRUNC, by its bits or CAP_DAC_OVERRIDE");
-    process.cap_lost[0] = 0xFFFFFFFFu;
-    process.cap_lost[1] = CAP_HIGH_WORD;
-    process.nocaps = 1;
+    caps_give(0, 0);
     check(!dmi_open_refused(DMI_BOARD_SERIAL, 0) && !reg_open_refused(hw, PROCFS_O_TRUNC),
           "uid 0 with no capability reads a 0400 field and truncates a 0644 file as owner");
     check(reg_open_refused(hr, PROCFS_O_TRUNC) &&
               dmi_open_refused(DMI_CHASSIS_SERIAL, PROCFS_O_TRUNC),
           "but not a file whose owner's bits do not write");
-    process.cap_lost[0] = process.cap_lost[1] = 0;
-    process.nocaps = 0;
     process.fsuid = 1000;
-    process.fs_own = PROC_FSUID_OWN | PROC_FSCAPS_OFF;
+    process.fs_own = PROC_FSUID_OWN;
+    caps_give(0xFFFFFFFFu & ~CAP_FS_WORD0, CAP_HIGH_WORD & ~CAP_FS_WORD1);
     check(dmi_open_refused(DMI_PRODUCT_SERIAL, 0),
           "effective root after setfsuid(1000) may not read the 0400 serial");
+    process.caps_own = 0;
     process.fsuid = 0;
     process.fs_own = 0;
     sysfs_remove(dir);
@@ -4890,7 +4995,8 @@ static void sysattr_direction_rows(void)
           "the write-only and read-only attributes are made");
     process.euid = 1000;
     process.fsuid = 1000;
-    process.amb_granted = 1;
+    caps_give(0xFFFFFFFFu, CAP_HIGH_WORD);
+    process.cap_inh[0] = process.cap_amb[0] = 1u << CAP_DAC_OVERRIDE;
     check(cap_holds(&process, CAP_DAC_OVERRIDE), "a user holds CAP_DAC_OVERRIDE as ambient");
     check(reg_file_open(hb, 2) == -EACCES,
           "and is refused an O_RDWR open of a write-only file with no show");
@@ -4902,7 +5008,8 @@ static void sysattr_direction_rows(void)
     check(reg_file_open(hr, 1) == -EACCES && reg_file_open(hr, 2) == -EACCES,
           "and a read-only file with a store refuses it a write");
     check(!reg_read_refused(hr), "but reads to it");
-    process.amb_granted = 0;
+    process.caps_own = 0;
+    process.cap_inh[0] = process.cap_amb[0] = 0;
     check(reg_file_open(hb, 1) == -EACCES && reg_read_refused(hb),
           "a user without the capability opens the write-only file neither way");
     process.euid = 0;
@@ -4953,21 +5060,19 @@ static void sysattr_file_rows(void)
 
     process.euid = 0;
     process.fsuid = 1000;
-    process.fs_own = PROC_FSUID_OWN | PROC_FSCAPS_OFF;
+    process.fs_own = PROC_FSUID_OWN;
+    caps_give(0xFFFFFFFFu & ~CAP_FS_WORD0, CAP_HIGH_WORD & ~CAP_FS_WORD1);
     check(reg_file_open(h, 1) == -EACCES,
           "effective root is refused once setfsuid(1000) takes its file-system id");
     process.fsuid = 0;
     process.fs_own = 0;
-    process.cap_lost[0] = 1u << CAP_SYS_ADMIN;
-    process.nocaps = 1;
+    caps_give(0xFFFFFFFFu & ~(1u << CAP_SYS_ADMIN), CAP_HIGH_WORD);
     check(reg_file_open(h, 2) == 0, "uid 0 without CAP_SYS_ADMIN opens it as its owner, by mode");
     procfs_close(e);
-    process.cap_lost[0] = 0xFFFFFFFFu;
-    process.cap_lost[1] = CAP_HIGH_WORD;
+    caps_give(0, 0);
     check(reg_file_open(h, 1) == 0, "and so it does with every capability dropped");
     procfs_close(e);
-    process.cap_lost[0] = process.cap_lost[1] = 0;
-    process.nocaps = 0;
+    process.caps_own = 0;
     process.euid = 1000;
     process.fsuid = 0;
     process.fs_own = PROC_FSUID_OWN;
@@ -5798,6 +5903,7 @@ int main(int argc, char **argv)
     system_rows();
     oom_values();
     oom_floor();
+    oom_held();
     oom_open_errors();
     drm_register_rows();
     drm_link_rows();

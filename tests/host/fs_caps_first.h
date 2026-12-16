@@ -4,35 +4,26 @@
 
 #include "proc/ns.h"
 
-/** Word `i` of the capabilities `p` holds in the first user namespace:
- * those it has not lost for effective uid 0 or while its ambient set grants
- * them (`amb_granted`), none for another. */
+/** Word `i` of the permitted set of `p` in the first user namespace, as
+ * `cap_word` gives it: the stored set once a call changed it
+ * (`caps_own`), and before that every capability for effective uid 0 and
+ * none for another. */
 uint32_t cap_word(const process_t *p, uint32_t i)
 {
-    uint32_t full = i == 0 ? 0xFFFFFFFFu : CAP_HIGH_WORD;
-
-    return i < 2 && (p->euid == 0 || p->amb_granted) ? full & ~p->cap_lost[i] : 0u;
-}
-
-/** A word of the effective capabilities, as `cap_eff_word` gives it
- * in the first user namespace: the capabilities of CAP_FS_SET by the
- * file-system user id, the rest by the effective one. */
-uint32_t cap_eff_word(const process_t *p, uint32_t i)
-{
-    uint32_t fs = i == 0 ? CAP_FS_WORD0 : CAP_FS_WORD1, held;
-
     if (i > 1) {
         return 0;
     }
-    held = cap_word(p, i);
-    if (p->fs_own & PROC_FSCAPS_OFF) {
-        held &= ~fs;
-    } else if (proc_fsuid(p) == 0) {
-        held |= fs & ~p->cap_lost[i];
-    } else if (p->euid == 0) {
-        held &= ~fs;
+    if (p->caps_own) {
+        return p->cap_prm[i];
     }
-    return held;
+    return p->euid == 0 ? CAP_FULL_WORD(i) : 0u;
+}
+
+/** A word of the effective set, as `cap_eff_word` gives it in the first
+ * user namespace (`proc_cap_eff`). */
+uint32_t cap_eff_word(const process_t *p, uint32_t i)
+{
+    return i < 2 ? proc_cap_eff(p, i) : 0u;
 }
 
 /** Test one effective capability in the initial namespace. */

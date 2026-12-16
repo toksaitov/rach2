@@ -1,0 +1,114 @@
+/* The unified cgroup hierarchy and its controllers' interfaces. */
+#ifndef RACH2_CGROUP_H
+#define RACH2_CGROUP_H
+
+#include "../../lib/kdef.h"
+#include "../../lib/kint.h"
+
+struct cgroup;
+struct process;
+struct cgroup_controller;
+
+/* A registered file. A read supplies the requested slice of the file, as
+ * vfs_ops.read does. A write consumes a whole record in a kernel buffer.
+ * Both run with the big lock and must not sleep. The state belongs to the
+ * cgroup, even if the caller opened the file through a bind mount. */
+struct cgroup_file {
+    const char *name;
+    unsigned int mode;
+    int32_t (*read)(struct cgroup *group, void *state, void *buf, uint32_t count, uint64_t offset);
+    int32_t (*write)(struct cgroup *group, void *state, const void *buf, uint32_t count);
+};
+
+/*
+ * A controller and its files. The cgroup core calls these operations with
+ * the big lock and without sleeping, except charge_time, which runs with
+ * only the scheduler lock. Each cgroup has zeroed, controller-private
+ * storage of state_size bytes. online initializes it, and offline releases
+ * it after the last reference to the removed group has been dropped.
+ *
+ * Fork admission may reserve resources. If it succeeds, exactly one of
+ * cancel_fork and fork follows. Exit follows fork when the thread ends.
+ * The initial task starts in the root group without a fork callback.
+ *
+ * Migration moves the live threads of one process together. can_attach
+ * validates the whole move without reserving anything. If every controller
+ * agrees, attach is called with the old and new group and the thread group
+ * representative, after all membership pointers have changed.
+ *
+ * A positive memory charge may fail. A negative charge must succeed. A
+ * controller that retains allocation ownership gets a cgroup reference
+ * while the allocation is charged to it and drops it on uncharge.
+ *
+ * A NULL name denotes a controller available in every group, omitted from
+ * cgroup.controllers. For named controllers, the parent's subtree_control
+ * makes the controller's files available. State exists in every group
+ * independently of whether the files are visible there. Optional hooks
+ * may be NULL.
+ */
+struct cgroup_controller {
+    const char *name;
+    const struct cgroup_file *files;
+    unsigned int file_count;
+    size_t state_size;
+    int (*online)(struct cgroup *group, void *state);
+    void (*offline)(struct cgroup *group, void *state);
+    int (*can_fork)(struct cgroup *group, struct process *child);
+    void (*cancel_fork)(struct cgroup *group, struct process *child);
+    void (*fork)(struct cgroup *group, struct process *child);
+    void (*exit)(struct cgroup *group, struct process *thread);
+    int (*can_attach)(struct cgroup *from, struct cgroup *to, struct process *thread);
+    void (*attach)(struct cgroup *from, struct cgroup *to, struct process *thread);
+    void (*charge_time)(struct cgroup *group, struct process *thread, uint64_t ns);
+    int (*charge_memory)(struct cgroup *group, struct process *thread, long pages);
+};
+
+/** Register a controller at boot. The definition and files must last
+ * until shutdown. Return 0 or a negative errno. */
+int cgroup_register(const struct cgroup_controller *controller);
+
+/** Return the unified hierarchy's permanent root. */
+struct cgroup *cgroup_root(void);
+
+/** Return the thread's current group, or the root for a thread without
+ * explicit membership. Hold the big lock or the scheduler lock. */
+struct cgroup *cgroup_member(const struct process *thread);
+
+/** Borrow the group's parent, or NULL at the root. The parent lives at
+ * least as long as this group. */
+struct cgroup *cgroup_parent(const struct cgroup *group);
+
+/** Hold a group across operations that drop the big lock. The caller holds
+ * the big lock and may be an interrupt. */
+void cgroup_get(struct cgroup *group);
+
+/** Drop a reference with the big lock held, in process context. The last
+ * one frees a removed group. */
+void cgroup_put(struct cgroup *group);
+
+/** Drop a reference with the big lock held from any context, an interrupt
+ * among them. The group's state is freed in process context, so the
+ * reference goes at the next cgroup_put of any group. */
+void cgroup_put_late(struct cgroup *group);
+
+/** Return nonzero if group is at or below ancestor. */
+int cgroup_contains(const struct cgroup *ancestor, const struct cgroup *group);
+
+/** Return the registered controller's private state for a held group.
+ * The controller provides any locking required for access to its state. */
+void *cgroup_state(const struct cgroup *group, const struct cgroup_controller *controller);
+
+/** Return whether the controller is enabled for this group. Hold the big
+ * lock or the scheduler lock. */
+int cgroup_enabled(const struct cgroup *group, const struct cgroup_controller *controller);
+
+/** Select a clone3 destination by directory descriptor, before admitting
+ * the new child to the controllers. Return 0 or a negative errno. */
+int cgroup_clone_into(struct process *child, int fd);
+
+/** Register the namespace root lookup at boot. The callback borrows the
+ * root retained by the process's cgroup namespace, or returns NULL for
+ * the initial namespace. Calls hold the big lock. */
+void cgroup_register_namespace(struct cgroup *(*root_of)(const struct process *thread));
+
+#endif

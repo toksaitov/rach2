@@ -4,6 +4,7 @@
 #include "../../lib/kint.h"
 
 struct socket;
+struct netdev_link_args;
 
 /*
  * netlink: AF_NETLINK sockets of the NETLINK_ROUTE protocol, the way a Linux
@@ -23,15 +24,24 @@ struct socket;
  * RTM_GETNEIGH, RTM_GETRULE (Linux's three rules), RTM_GETQDISC (`noqueue` on
  * each interface) and RTM_GETNETCONF; and, for one object, RTM_GETLINK by an
  * interface's index or name, RTM_GETROUTE for a destination (`ip route get`)
- * and RTM_GETNETCONF by an index. The changes RTM_NEWLINK and RTM_SETLINK (an
- * interface up or down, its MTU, link mode and operstate), RTM_NEWADDR,
- * RTM_DELADDR, RTM_NEWROUTE, RTM_DELROUTE, RTM_NEWNEIGH and RTM_DELNEIGH are
- * made for a privileged caller through the operations the ioctls use, and
- * refused with EPERM for any other; an MTU out of the interface's range is
- * EINVAL, and a new name, which an interface here cannot take, EOPNOTSUPP.
- * Another request is answered with an NLMSG_ERROR of EOPNOTSUPP. In a network
- * namespace other than the first, a dump is empty and any other request finds
- * no interface.
+ * and RTM_GETNETCONF by an index; RTM_GETNEIGH of the family AF_BRIDGE lists
+ * the bridges' forwarding databases. The changes RTM_NEWLINK and RTM_SETLINK
+ * (an interface up or down, its MTU, link mode and operstate, the station
+ * address of one a kind made, and with IFLA_MASTER the bridge it is a port
+ * of), RTM_NEWADDR, RTM_DELADDR, RTM_NEWROUTE, RTM_DELROUTE, RTM_NEWNEIGH
+ * and RTM_DELNEIGH are made for a privileged caller through the operations
+ * the ioctls use, and refused with EPERM for any other; an MTU out of the
+ * interface's range is EINVAL. RTM_NEWLINK and RTM_SETLINK move an interface
+ * to the network namespace IFLA_NET_NS_PID or IFLA_NET_NS_FD names
+ * (`netdev_move`). A RTM_NEWLINK with NLM_F_CREATE that names no interface
+ * there is makes one of the kind its IFLA_LINKINFO names, through the kinds
+ * of link registered (`netdev_register_link_kind`, netdev.h), "veth" and
+ * "bridge" among them, and RTM_DELLINK removes one a kind made; any other
+ * kind, and any other interface, is EOPNOTSUPP. Another request is answered
+ * with an NLMSG_ERROR of EOPNOTSUPP. Each
+ * request is about the caller's network namespace, its interfaces and its
+ * own addresses, neighbours, routes and rules, the caller's being the
+ * namespace the socket was made in.
  *
  * A socket joins multicast groups by its bind's `nl_groups`, groups 1 to
  * 32, and by NETLINK_ADD_MEMBERSHIP, and hears of the first namespace's
@@ -41,8 +51,8 @@ struct socket;
  * RTNLGRP_IPV6_IFADDR, an IPv6 address's again when its state or lifetimes
  * change; RTM_NEWROUTE and RTM_DELROUTE in RTNLGRP_IPV4_ROUTE and
  * RTNLGRP_IPV6_ROUTE; and RTM_NEWNDUSEROPT in RTNLGRP_ND_USEROPT with each
- * RDNSS and DNSSL option of a router advertisement. No interface is ever
- * removed, so no RTM_DELLINK is sent, and neighbours are not announced. A
+ * RDNSS and DNSSL option of a router advertisement. An interface's removal
+ * sends no RTM_DELLINK, and neighbours are not announced. A
  * socket whose queue of notifications would pass NL_NOTIFY_QUEUE_MAX bytes
  * misses the next one and its next receive fails with ENOBUFS, unless it
  * set NETLINK_NO_ENOBUFS.
@@ -51,7 +61,8 @@ struct socket;
  * `ss` lists sockets with: for AF_INET the TCP, UDP or raw sockets in the
  * states asked for, as `struct inet_diag_msg`, the raw ones with their
  * protocol; for AF_UNIX the local sockets, as `struct unix_diag_msg` with the
- * name, the peer, the queues and the owner when asked; and for AF_INET6 none.
+ * name, the peer, the queues and the owner when asked, or the one whose
+ * inode number the request gives; and for AF_INET6 none.
  * Another family or protocol is answered with ENOENT, which is what Linux
  * answers when no module handles it, and a filter's bytecode is not run:
  * `ss` judges each socket by its filter again.
@@ -69,6 +80,7 @@ struct socket;
 #define NETLINK_GENERIC        16
 #define NETLINK_ROUTE          0
 #define NETLINK_SOCK_DIAG      4
+#define NETLINK_NETFILTER      12
 #define NETLINK_KOBJECT_UEVENT 15
 
 /* The sockaddr_nl: the family, two bytes of padding, the port id and the
@@ -77,8 +89,45 @@ struct socket;
 
 /** Give `sock` the state of a netlink socket of `protocol`; 0, -ENOMEM, or
  * -EPROTONOSUPPORT for a protocol other than NETLINK_ROUTE,
- * NETLINK_SOCK_DIAG, NETLINK_KOBJECT_UEVENT and NETLINK_GENERIC. */
+ * NETLINK_SOCK_DIAG, NETLINK_KOBJECT_UEVENT, NETLINK_GENERIC and those
+ * registered (`netlink_register_proto`). */
 int netlink_open(struct socket *sock, int protocol);
+
+/*
+ * A netlink protocol another part of the kernel answers, as Linux's
+ * netlink_kernel_create makes one: NETLINK_NETFILTER, 12, for nftables,
+ * among them. This file keeps the protocol's sockets, their port ids,
+ * groups and queues, as for NETLINK_GENERIC, whose group 1 to 32 a bind or
+ * NETLINK_ADD_MEMBERSHIP joins unchecked; the part answers each request
+ * with `netlink_proto_reply`, `netlink_proto_unicast`,
+ * `netlink_proto_multicast` and `netlink_ack`.
+ */
+struct netlink_proto {
+    int protocol; /* the NETLINK_ number, below NETLINK_PROTO_LIMIT */
+    /* Answer the request `req` of `len` bytes, its header included, sent on
+     * `sock` bound to `portid`, in process context with no lock held:
+     * 0 once its answer is queued, or a negative errno that fails the
+     * send, as `genl_dispatch` does. */
+    int (*request)(struct socket *sock, uint32_t portid, const uint8_t *req, unsigned len);
+    /* The socket bound to `portid` closed; NULL for a part that keeps
+     * nothing for a port. Called with no lock held. */
+    void (*release)(uint32_t portid);
+    int datagrams; /* request takes the entire send, for protocols with batches */
+};
+
+/* The protocol numbers there are, Linux's MAX_LINKS, and how many may be
+ * registered. */
+#define NETLINK_PROTO_LIMIT 32
+#define NETLINK_PROTOS_MAX  4
+
+/**
+ * Add `proto`, which stays in use for the life of the kernel. A part's start
+ * calls this at boot (component.h), before any socket is opened, so the list
+ * takes no lock. Returns 0, -EINVAL for a NULL `proto` or `request` or a
+ * number out of range, -EEXIST for a protocol this file answers or one
+ * already registered, or -ENOSPC past NETLINK_PROTOS_MAX.
+ */
+int netlink_register_proto(const struct netlink_proto *proto);
 
 /** Free the state of a netlink socket and what is queued on it. */
 void netlink_close(struct socket *sock);
@@ -125,7 +174,10 @@ void netlink_nd_useropt(const struct netdev *nd, const uint8_t *src, const uint8
 void netlink_name(struct socket *sock, uint8_t *sa);
 
 /** Take the netlink messages of `buf`, `len` bytes the caller copied in, and
- * queue the answers of those with NLM_F_REQUEST; returns `len`, or -ENOMEM.
+ * queue the answers of those with NLM_F_REQUEST, made in the network
+ * namespace the socket was made in, which it holds while it is open, as on
+ * Linux, whatever the writer's (`net_ns_lend`); returns `len`, -ENOMEM, or
+ * -EBUSY when that namespace could not be lent.
  * The messages end at one shorter than a header or longer than the bytes
  * left, and what follows is ignored, as Linux ignores it: iproute2's ip sends
  * a request in a buffer longer than the request, with zeros after it. An
@@ -157,9 +209,31 @@ int32_t netlink_send_to(struct socket *sock, const uint8_t *buf, uint32_t len,
 
 /** Send the uevent of `len` bytes at `msg` to every NETLINK_KOBJECT_UEVENT
  * socket of the first network namespace in group 1, as Linux broadcasts
- * kobject uevents; a socket whose queue would pass NL_NOTIFY_QUEUE_MAX
+ * kobject uevents; a socket whose queue would pass its bound (netlink.c)
  * misses it, as a notification is missed. Takes net_lock. */
 void netlink_uevent(const uint8_t *msg, uint32_t len);
+
+/** The attribute `type` among the `len` bytes of attributes at `at`, its
+ * type's NLA_F_NESTED and NLA_F_NET_BYTEORDER bits aside, with its
+ * payload's length in `*alen`; NULL when there is none. */
+const uint8_t *netlink_attr(const uint8_t *at, uint32_t len, uint16_t type, uint16_t *alen);
+
+/**
+ * Read into `*a` what the `len` bytes at `ifi`, a `struct ifinfomsg` and
+ * its attributes, ask of an interface to be made (netdev.h): its flags,
+ * IFLA_IFNAME, IFLA_ADDRESS, IFLA_MTU, IFLA_MASTER, and the namespace of
+ * IFLA_NET_NS_PID or IFLA_NET_NS_FD, else the caller's. A RTM_NEWLINK's
+ * body is read so, and a veth's VETH_INFO_PEER. Returns 0; -EINVAL for a
+ * body shorter than the `ifinfomsg`, an address not six bytes long, an MTU
+ * not four bytes long or outside NETDEV_ETH_MTU_MIN to NETDEV_ETH_MTU_MAX,
+ * or an index or namespace attribute not four bytes long; -EADDRNOTAVAIL
+ * for a group's address or all zeros; or `net_ns_named`'s error.
+ */
+int netlink_link_args(const uint8_t *ifi, uint32_t len, struct netdev_link_args *a);
+
+/** The protocol `sock` was made with, NETLINK_ROUTE and the rest, which
+ * SO_PROTOCOL reads. */
+int netlink_protocol(struct socket *sock);
 
 /** The nl_groups of the sender's address of the datagram `sock` read or
  * peeked at last: the bit of the group it was sent to, as Linux's
@@ -195,6 +269,20 @@ int netlink_genl_multicast(uint32_t group, const uint8_t *data, unsigned len);
 /** Queue one generic datagram for the socket of `portid`; 0, -ECONNREFUSED
  * when there is none, -EMSGSIZE or -ENOBUFS. Takes net_lock. */
 int netlink_genl_unicast(uint32_t portid, const uint8_t *data, unsigned len);
+
+/** Queue the answer `data` of `len` bytes, one or more messages, on `sock`
+ * of NETLINK_GENERIC or a registered protocol, bound to `portid`, which each
+ * message's header gets as its port id. Returns 0, -ENOENT when `sock` is
+ * not bound to `portid`, -EMSGSIZE or -ENOMEM. Takes net_lock. */
+int netlink_proto_reply(struct socket *sock, uint32_t portid, const uint8_t *data, unsigned len);
+/** Queue `data` on every socket of `protocol` in the first namespace that
+ * has joined `group`; a socket whose queue is full misses it and its next
+ * receive fails with ENOBUFS, unless it set NETLINK_NO_ENOBUFS. Returns 0,
+ * -EMSGSIZE, or -ENOBUFS when one missed it. Takes net_lock. */
+int netlink_proto_multicast(int protocol, uint32_t group, const uint8_t *data, unsigned len);
+/** Queue `data` on the socket of `protocol` bound to `portid`, as
+ * `netlink_genl_unicast` does for NETLINK_GENERIC. Takes net_lock. */
+int netlink_proto_unicast(int protocol, uint32_t portid, const uint8_t *data, unsigned len);
 /** Queue NLMSG_ERROR for a bounded request, honoring CAP_ACK and EXT_ACK. */
 int netlink_ack(struct socket *sock, const uint8_t *req, int error, const char *detail,
                 unsigned bad_offset);

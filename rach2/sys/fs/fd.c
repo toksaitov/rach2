@@ -561,7 +561,7 @@ void fd_ofd_repoint(struct vfs_mount *mnt, const void *from, void *to)
  */
 static int ofd_end_big(const struct open_file *ofd)
 {
-    if (inotify_mount_watched(ofd->vmnt) && (ofd->watch_flags & OFD_WATCH_OPEN)) {
+    if (ofd->tree || (inotify_mount_watched(ofd->vmnt) && (ofd->watch_flags & OFD_WATCH_OPEN))) {
         return 1;
     }
     if (ofd->vmnt) {
@@ -604,7 +604,7 @@ void fd_ofd_unref(struct open_file *ofd)
             if (lock_any()) {
                 lock_ofd_gone(ofd);
             }
-            if (big && ofd->vmnt && (ofd->watch_flags & OFD_WATCH_OPEN)) {
+            if (big && (ofd->watch_flags & OFD_WATCH_OPEN)) {
                 inotify_desc(ofd, (ofd->watch_flags & OFD_WATCH_WRITE) ? IN_CLOSE_WRITE
                                                                        : IN_CLOSE_NOWRITE);
             }
@@ -645,6 +645,10 @@ void fd_ofd_unref(struct open_file *ofd)
                 ofd->synth_mnt = NULL;
                 ofd->synth_node = NULL;
                 vfs_desc_close(ref.mnt, ref.node, NULL);
+            }
+            if (ofd->tree) {
+                vfs_tree_closed(ofd->tree);
+                ofd->tree = NULL;
             }
             flags = spin_lock_irqsave(&ofd_lock);
             ofd_unlink(rec);

@@ -7,6 +7,7 @@
  * host-deps: rach2/sys/lib/rbtree.c rach2/sys/lib/kstring.c
  * host-deps: rach2/sys/lib/kctypes.c rach2/sys/tick.c
  * host-deps: tests/host/compat/kheap_host.c
+ * host-deps: rach2/sys/proc/proc_hooks.c
  * host-cflags: -DRACH2_HOST_CPU
  *
  * The rows run threads on modeled processors whose clocks only the rows

@@ -1,0 +1,508 @@
+/* Node and open-file state shared by the operations on a FUSE mount. */
+
+#ifndef _FUSE_FS_H_
+#define _FUSE_FS_H_
+
+#include "connection.h"
+#include "../vfs.h"
+#include "../../proc/wait_queue.h"
+
+#define FUSE_MODE_TYPE 0170000u
+#define FUSE_MODE_DIR  0040000u
+#define FUSE_MODE_REG  0100000u
+#define FUSE_MODE_LINK 0120000u
+
+/* The size of the pages a regular file is kept in. */
+#define FUSE_PAGE      4096u
+#define FUSE_PAGE_MASK (FUSE_PAGE - 1u)
+
+/* The buckets of a mount's table of nodes by identity and of its cache of
+ * names, and the most names the cache keeps, the least recently used going
+ * first. Powers of two. */
+#define FUSE_NODE_BUCKETS 256u
+#define FUSE_NAME_BUCKETS 512u
+#define FUSE_NAMES_KEPT   4096u
+
+struct fuse_entry;
+
+struct fuse_fs {
+    struct fuse_conn *conn;
+    struct fuse_ctl *ctl;
+    struct fuse_node *nodes[FUSE_NODE_BUCKETS]; /* by identity */
+    uint32_t max_read;
+    uint32_t uid, gid; /* mount owner, in the first user namespace */
+    int allow_other;
+    int default_permissions;
+    int sync_fs; /* the transport asks for SYNCFS, as virtiofs does */
+    int destroy; /* DESTROY ends the mount, as Linux sends it for fuseblk */
+    /* Set once the daemon has answered ENOSYS to the request, which Linux
+     * then never sends again: an open or a directory's open needs no
+     * handle, and its release is not sent; a flush or a sync succeeds; a
+     * creation makes the file with MKNOD and opens it with OPEN; the
+     * extended attribute calls, fallocate(2) and O_TMPFILE are
+     * EOPNOTSUPP. */
+    int no_open, no_opendir, no_flush, no_fsync, no_fsyncdir, no_create;
+    int no_getxattr, no_setxattr, no_listxattr, no_removexattr, no_fallocate, no_tmpfile;
+    /* Counts the changes of attributes, as Linux's `fc->attr_version`: a
+     * node changed here takes the next count, and a reply to a request
+     * sent before that change does not replace its attributes. */
+    uint64_t attr_version;
+    /* The cache of names: LOOKUP's answers, a node or none, each until its
+     * expiry, in buckets by directory and name and in order of use. */
+    struct fuse_entry *names[FUSE_NAME_BUCKETS];
+    struct fuse_entry *oldest, *newest;
+    uint32_t name_count;
+    /* Counts the changes of names, so that a LOOKUP's answer that a change
+     * may have overtaken while it slept is not kept. */
+    uint32_t names_epoch;
+    /* Where a lookup or a directory read waits for another in the same
+     * directory, which a daemon without FUSE_PARALLEL_DIROPS asks. */
+    wait_queue_t dirs;
+    /* Where a write-back or a truncation waits for another of the same
+     * file (writeback.c). */
+    wait_queue_t wb_wait;
+    struct vfs_mount *mnt; /* the base mount, which a write-back error is recorded on */
+};
+
+/* The open flags CREATE sends, O_RDWR, O_CREAT and O_EXCL in Linux's
+ * numbering, since the VFS's create carries none of the open's. */
+#define FUSE_CREATE_ACCESS 02u
+#define FUSE_CREATE_NEW    0300u
+#define FUSE_O_TMPFILE     020200000u /* Linux's O_TMPFILE on x86 */
+
+struct fuse_page;
+struct fuse_backing;
+
+struct fuse_node {
+    struct fuse_fs *fs;
+    struct fuse_node *next; /* the bucket of `fs->nodes` */
+    struct fuse_node **link;
+    uint64_t id, generation;
+    uint64_t lookups; /* reference count held at the daemon */
+    uint32_t refs;    /* holds in this kernel */
+    uint32_t type;
+    struct fuse_node *parent; /* held, and set only for a named directory */
+    struct fuse_file *made;   /* the handle CREATE opened, for the next open */
+    /* The attributes the daemon last gave, kept until `attr_until`, a
+     * monotonic time in nanoseconds; `attr_known` is 0 before the first.
+     * `attr.size` is the size reads go up to, which a write extends. */
+    struct vfs_stat attr;
+    int attr_known;
+    int64_t attr_until;
+    uint64_t attr_version; /* the count of `fs->attr_version` at its last change */
+    /* The pages of a regular file kept in memory (cache.c), and the count
+     * of changes that drop them, which a read that slept across one sees,
+     * so that it keeps nothing it read before the change. */
+    struct fuse_page *pages;
+    uint32_t page_count;
+    uint32_t pages_epoch;
+    char *link_target; /* a symbolic link's target, with FUSE_CACHE_SYMLINKS */
+    /* The I/O mode of a regular file, as Linux's `fuse_inode` keeps it: the
+     * backing file every open of it passes through to, held, and the count
+     * of those opens; or the count of opens through the cache. One of the
+     * counts is 0 at all times (`fuse_file_io_open`). */
+    struct fuse_backing *backing;
+    uint32_t backing_opens, cached_opens;
+    /* With the writeback cache (writeback.c): the open handles that may
+     * write, through which a write-back goes; the pages kept dirty; a
+     * write-back or truncation under way; the first error of a write-back
+     * since close or fsync last reported one; and the times a write set
+     * here, which the daemon has yet to take. */
+    struct fuse_file *writers;
+    uint32_t dirty_count;
+    int wb_busy;
+    int wb_error;
+    int times_dirty;
+    int dir_busy;    /* a lookup or a read of this directory is under way */
+    int advise_plus; /* a lookup has missed here since the last READDIRPLUS */
+    char name[VFS_NAME_MAX + 1];
+};
+
+struct fuse_file {
+    struct fuse_node *node;
+    uint64_t fh;
+    uint32_t flags, daemon_flags;
+    int no_release; /* opened without a request, so released without one */
+    int cut;        /* OPEN cut the file, and the open has yet to take it */
+    struct fuse_dir *dir;
+    uint64_t next_read; /* where a sequential read goes on, for readahead */
+    int32_t backing_id; /* OPEN's or CREATE's, with FUSE_OPEN_PASSTHROUGH */
+    /* The I/O mode the open took (`fuse_file_io_open`): the backing file it
+     * passes through to, held, with a handle of its own opened on it, or
+     * `cached` for an open counted among its node's `cached_opens`. */
+    struct fuse_backing *backing;
+    void *backing_handle;
+    int cached;
+    struct fuse_file *next_writer; /* the node's `writers`, while on it */
+};
+
+/* The open flag that asks for direct I/O, O_DIRECT in x86's numbering. */
+#define FUSE_O_DIRECT 040000u
+
+/** Whether this user may access this mount, 0 or a negative errno. */
+int fuse_permission(struct fuse_fs *fs);
+
+/** Allocate a root, with one hold returned to the mount. */
+struct fuse_node *fuse_root(struct fuse_fs *fs);
+
+/** Take and drop VFS node holds. A final put returns the daemon's holds. */
+void fuse_hold(struct vfs_mount *mnt, void *node);
+void fuse_put(struct vfs_mount *mnt, void *node);
+
+/**
+ * Turn an entry the daemon gave, of LOOKUP, a creation or READDIRPLUS, for
+ * `name` in `dir`, into one live node held in `*node`, with one lookup
+ * reference more, and take its attributes, of a request sent at attribute
+ * count `version`. 0; -ENOENT for node 0; -EIO for a node whose type or
+ * generation changed or whose attributes are out of range, and -ENOMEM,
+ * either with the reference returned by FORGET.
+ */
+int fuse_take_entry(struct vfs_mount *mnt, struct fuse_node *dir, const char *name,
+                    const struct fuse_entry_out *out, uint64_t version, void **node);
+
+/** Look up a component, holding the returned node for the caller. */
+int fuse_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node);
+
+/** Read a node's current attributes from the daemon. */
+int fuse_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st);
+
+/** Write explicitly selected attributes. */
+int fuse_setattr(struct vfs_mount *mnt, void *node, int what, const struct vfs_stat *st);
+
+/** Set a subset of attributes, optionally through an open handle. */
+int fuse_set_attrs(struct fuse_node *node, struct fuse_file *file, int what,
+                   const struct vfs_stat *st);
+
+/** Build the current path of a held directory. */
+int fuse_path(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap);
+
+/** Create a node or directory, returning one hold when requested. */
+int fuse_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, void **node);
+int fuse_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode);
+int fuse_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, uint32_t rdev,
+               void **node);
+
+/** Make a regular file with no name, for O_TMPFILE. */
+int fuse_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int linkable, void **node);
+
+/** Remove a directory entry with the corresponding daemon operation. */
+int fuse_unlink(struct vfs_mount *mnt, void *dir, const char *name);
+int fuse_rmdir(struct vfs_mount *mnt, void *dir, const char *name);
+
+/** Move entries, with an optional Linux renameat2 flag. */
+int fuse_rename(struct vfs_mount *mnt, void *old, const char *from, void *newdir, const char *to);
+int fuse_rename_flags(struct vfs_mount *mnt, void *old, const char *from, void *newdir,
+                      const char *to, uint32_t flags);
+
+/** Add a hard link or a symbolic link to a directory. */
+int fuse_link(struct vfs_mount *mnt, void *dir, const char *name, void *node);
+int fuse_symlink(struct vfs_mount *mnt, void *dir, const char *name, const char *target);
+
+/** Read a link's target with a terminating NUL. Return its length. */
+int fuse_readlink(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap);
+
+/** Open and release daemon file handles, each with a node hold. */
+int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle);
+void fuse_release(struct vfs_mount *mnt, void *handle);
+
+/** Whether the daemon cut the file at the OPEN of `handle`, for O_TRUNC
+ * with FUSE_ATOMIC_O_TRUNC, and `fuse_truncate` has yet to take it so. */
+int fuse_open_cut(void *handle);
+
+/** Transfer bytes through a daemon file handle. */
+int32_t fuse_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count, uint64_t offset);
+int32_t fuse_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
+                   uint64_t offset);
+
+/** Set the length through the open handle, but for the cut of an O_TRUNC
+ * that OPEN made (`fuse_open_cut`), which the first call takes as done. */
+int fuse_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_times);
+
+/** fallocate(2) with FALLOCATE, as Linux's `fuse_file_fallocate`. */
+int fuse_fallocate(struct vfs_mount *mnt, void *handle, uint32_t mode, uint64_t offset,
+                   uint64_t len);
+
+/** The extended attribute call `arg` of `node`, through the daemon
+ * (vfs_ops' `xattr`); the POSIX ACLs only once it took FUSE_POSIX_ACL. */
+int fuse_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg);
+
+/** The answer of the access ACL of `node`, read from the daemon, for the
+ * `want` bits (vfs_ops' `check_acl`): -EAGAIN unless the daemon took
+ * FUSE_POSIX_ACL and the node has one. May sleep. */
+int fuse_check_acl(struct vfs_mount *mnt, void *node, int want, int use_real);
+
+/** Judge access to `node` by its attributes and access ACL, as the VFS
+ * judges it for any file system, for a mount without default_permissions
+ * whose daemon took FUSE_POSIX_ACL, which Linux takes to ask for it. */
+int fuse_may_access(struct vfs_mount *mnt, void *node, int want, int use_real);
+
+/** Send the close-time flush and the two sync operations. */
+int fuse_flush(struct vfs_mount *mnt, void *handle, const void *owner);
+int fuse_fsync(struct vfs_mount *mnt, void *handle);
+int fuse_fdatasync(struct vfs_mount *mnt, void *handle);
+
+/** Check whether the daemon's handle can be mapped in the requested mode. */
+int fuse_map(struct vfs_mount *mnt, void *handle, int shared, uint32_t prot);
+
+/** Keep the handle `fh` that CREATE opened on the new node `n`, with the
+ * daemon's open flags and backing file, for the open that follows, as
+ * Linux's `fuse_create_open` gives it to the file it opens. 0, or -ENOMEM
+ * with the handle released. */
+int fuse_made_keep(struct fuse_node *n, const struct fuse_open_out *out);
+
+/** Release the handle CREATE opened on `n` that no open took, when the
+ * node's last hold goes. */
+void fuse_made_drop(struct fuse_node *n);
+
+/** Send RELEASE of the handle `fh` of the node `id`, which no file holds,
+ * without waiting: a daemon's reply to it is refused with ENOENT, which
+ * libfuse takes for an interrupted request. */
+void fuse_release_unheld(struct fuse_fs *fs, uint64_t id, uint64_t fh);
+
+/** The node held by an open handle. */
+void *fuse_handle_node(void *handle);
+
+/** Read a directory entry and move the VFS cursor on success. */
+int fuse_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor, struct vfs_dirent *ent);
+
+/** Destroy any directory positions kept by this open handle. */
+void fuse_dir_free(struct fuse_file *file);
+
+/** Register the file system types at boot. */
+int fuse_mount_register(void);
+
+/** Find the node the daemon names `id` on `fs`, or NULL. Not held. */
+struct fuse_node *fuse_node_find(struct fuse_fs *fs, uint64_t id);
+
+/**
+ * Take the attributes `attr` of a reply to a request sent when
+ * `fs->attr_version` was `version`, valid `sec` seconds and `nsec`
+ * nanoseconds, as Linux's `fuse_change_attributes`: into `*st` when it is
+ * not NULL, and into the node's cache unless the node has changed since,
+ * which drops a regular file's pages that a change of its size or, with
+ * FUSE_AUTO_INVAL_DATA, of its modification time leaves stale. 0, or -EIO
+ * for attributes of another type or out of range.
+ */
+int fuse_attr_take(struct fuse_node *n, const struct fuse_attr *attr, uint64_t sec, uint32_t nsec,
+                   uint64_t version, struct vfs_stat *st);
+
+/** Mark the node changed here: its cached attributes expire, and a reply
+ * sent before the change does not replace them. */
+void fuse_attr_changed(struct fuse_node *n);
+
+/** Shorten the size kept of `n` to `size`, where a short READ sent at
+ * attribute count `version` found the end, unless the node has changed
+ * since, as Linux's `fuse_read_update_size`; the change is counted. */
+void fuse_read_update_size(struct fuse_node *n, uint64_t size, uint64_t version);
+
+/** Refresh the node's attributes from the daemon when they have expired:
+ * 0, or the error of GETATTR. */
+int fuse_attr_update(struct fuse_node *n);
+
+/** The monotonic time `sec` seconds and `nsec` nanoseconds from now, a
+ * daemon's validity, 0 for none, and the greatest time for one too long to
+ * count. */
+int64_t fuse_expiry(uint64_t sec, uint32_t nsec);
+
+/** Whether a time `fuse_expiry` gave is still to come. */
+int fuse_fresh(int64_t until);
+
+/**
+ * The cache of names, cache.c. `fuse_name_find` answers for `name` in the
+ * directory `dir`: 1 with the node held in `*node`, 0 for a name known to
+ * be absent, or -EAGAIN when the cache has no answer still valid.
+ * `fuse_name_keep` keeps `node`, which it holds, or NULL for an absence,
+ * until `until`, unless a change of names since `epoch` was counted.
+ * `fuse_name_drop` forgets the name, and `fuse_names_drop` every name of
+ * the mount; each counts a change of names.
+ */
+int fuse_name_find(struct fuse_node *dir, const char *name, struct fuse_node **node);
+void fuse_name_keep(struct fuse_node *dir, const char *name, struct fuse_node *node, int64_t until,
+                    uint32_t epoch);
+void fuse_name_drop(struct fuse_node *dir, const char *name);
+void fuse_names_drop(struct fuse_fs *fs);
+
+/** Forget every name kept in the directory `dir`, which rmdir removed. */
+void fuse_names_drop_dir(struct fuse_node *dir);
+
+/**
+ * The cache of pages, cache.c. `fuse_cache_read` reads `count` bytes at
+ * `offset` of the regular file open as `f` into `buf`, a user address when
+ * `user`, from the pages kept, reading the missing ones and a readahead
+ * window from the daemon into the cache, up to the file's size: the bytes
+ * read, or a negative errno when none was. `fuse_cache_written` puts the
+ * `len` bytes at `off` that a WRITE carried from the kernel buffer `buf`
+ * into the pages kept. `fuse_cache_drop` drops the pages that hold any byte
+ * of [from, to), every one for `to` 0, and counts a change of the pages.
+ */
+int32_t fuse_cache_read(struct fuse_file *f, void *buf, uint32_t count, uint64_t offset, int user);
+
+/** Read `count` bytes at `offset` of the file open as `f` straight from the
+ * daemon into `buf`, a user address when `user`, past the cache: the bytes
+ * the daemon gave up to its first short answer, or a negative errno. */
+int32_t fuse_direct_read(struct fuse_file *f, void *buf, uint32_t count, uint64_t offset, int user);
+void fuse_cache_written(struct fuse_node *n, const void *buf, uint32_t len, uint64_t off);
+
+/** Drop the clean pages of `n` that hold any byte of [from, to), every one
+ * for `to` 0, with a link's target for both 0, and count a change of the
+ * pages. A dirty page stays, to be written back. */
+void fuse_cache_drop(struct fuse_node *n, uint64_t from, uint64_t to);
+
+/** Cut the pages of `n` at `size`, a truncation's: those past it go, dirty
+ * or not, and the rest of the page it falls in reads as zeros. */
+void fuse_cache_cut(struct fuse_node *n, uint64_t size);
+
+/** Drop every page of `n`, dirty or not, when the node goes. */
+void fuse_cache_free(struct fuse_node *n);
+
+/** Whether page `index` of `n` is kept. */
+int fuse_cache_has(const struct fuse_node *n, uint32_t index);
+
+/**
+ * Put the `len` bytes of the kernel buffer `src` at `at` of page `index` of
+ * `n`, kept already or made from `base`, a whole page, or zeros for `base`
+ * NULL, and mark the page dirty. 0, or -ENOMEM with nothing changed when no
+ * page could be made. Does not sleep.
+ */
+int fuse_cache_dirty(struct fuse_node *n, uint32_t index, uint32_t at, const void *src,
+                     uint32_t len, const void *base);
+
+/**
+ * Copy the dirty pages of `n` from the lowest one up, while they follow each
+ * other, at most `most` of them, into `buf`, and mark them clean: the count,
+ * with the first one's index in `*first`, or 0 when none is dirty. Does not
+ * sleep.
+ */
+uint32_t fuse_cache_take(struct fuse_node *n, uint32_t most, char *buf, uint32_t *first);
+
+/** Whether the writers should write their pages back: the dirty pages have
+ * reached their limit, or reclaim found nothing else to take. */
+int fuse_cache_over(void);
+
+/** Register the cache's shrinker, which gives pages back to reclaim. */
+void fuse_cache_register(void);
+
+/** The notifications a mount acts on (`fuse_notify_fn`), with its `fs`. */
+int fuse_notify(void *fs, int code, const void *body, uint32_t len);
+
+/**
+ * Passthrough, passthrough.c, as Linux's fs/fuse/passthrough.c and
+ * backing.c. `fuse_backing_open` registers the file the daemon's
+ * descriptor `map->fd` is open on for FUSE_DEV_IOC_BACKING_OPEN: its
+ * identity, above 0, or -EPERM for a connection without passthrough or a
+ * caller without CAP_SYS_ADMIN, -EINVAL for flags or padding, -EBADF,
+ * -EISDIR or -EINVAL for a descriptor that is not of a regular file,
+ * -ELOOP for a file on a mount stacked as deep as the connection's, or
+ * -ENOMEM. `fuse_backing_close` takes identity `id` out of the table for
+ * FUSE_DEV_IOC_BACKING_CLOSE: 0, -EPERM as above, -EINVAL for an id not
+ * above 0, or -ENOENT; the files open through it keep it. Under the big
+ * lock.
+ */
+int fuse_backing_open(struct fuse_conn *fc, const struct fuse_backing_map *map);
+int fuse_backing_close(struct fuse_conn *fc, int32_t id);
+
+/**
+ * Settle the I/O mode of the regular file `f`, just opened on its node, as
+ * Linux's `fuse_file_io_open`: with FUSE_OPEN_PASSTHROUGH it passes
+ * through to the backing file `f->backing_id` names, on a handle of its
+ * own opened with the open's flags; without it, it goes through the cache,
+ * unless FUSE_OPEN_DIRECT puts it past both. An open the daemon answered
+ * without a handle has no mode. A node is in one mode while it is open, and
+ * every passthrough open of it names one backing file: an open that breaks
+ * this, or names no backing file, is -EIO, which open(2) returns, as Linux
+ * calls it the daemon's mistake. 0, or -EIO with nothing taken. May sleep.
+ */
+int fuse_file_io_open(struct fuse_file *f);
+
+/** Give up what `fuse_file_io_open` took for `f`. May sleep. */
+void fuse_file_io_release(struct fuse_file *f);
+
+/** Read or write through the backing file of the passthrough file `f`, as
+ * Linux's `fuse_passthrough_read_iter` and `fuse_passthrough_write_iter`:
+ * the bytes moved or the backing file's error. A write extends the size
+ * kept of the node, expires its attributes and drops the pages it covers.
+ * May sleep. */
+int32_t fuse_backing_read(struct fuse_file *f, void *buf, uint32_t count, uint64_t offset);
+int32_t fuse_backing_write(struct fuse_file *f, const void *buf, uint32_t count, uint64_t offset);
+
+/** The depth of file systems stacked under the mount `mnt`, as Linux keeps
+ * a superblock's `s_stack_depth`: a FUSE mount with passthrough counts its
+ * connection's, an overlay one more than its deepest layer, any other 0. */
+uint32_t fuse_stack_depth(const struct vfs_mount *mnt);
+
+/** Whether the base mount `base` is of the type fuse or fuseblk. */
+int fuse_mount_is(const struct vfs_mount *base);
+
+/**
+ * The writeback cache, writeback.c, as Linux's FUSE_WRITEBACK_CACHE asks:
+ * `fuse_wb_on` says whether `n` is a regular file of a connection whose
+ * daemon took it. A write through the cache goes into dirty pages
+ * (`fuse_wb_write`), and `fuse_writeback` sends them to the daemon in WRITEs
+ * flagged FUSE_WRITE_CACHE. The kernel keeps such a file's size and times,
+ * which it gives the daemon by its WRITEs, its truncations and a SETATTR of
+ * the times (`fuse_wb_times`).
+ */
+int fuse_wb_on(const struct fuse_node *n);
+
+/** Write `count` bytes of `buf`, a user or a kernel address, at `offset` of
+ * the regular file open as `f` into its pages, reading a page the write
+ * covers in part from the daemon first unless it begins at or past the end
+ * of the file; write back the node when the dirty pages are over their
+ * limit. The bytes written, or a negative errno when none was. May sleep. */
+int32_t fuse_wb_write(struct fuse_file *f, const void *buf, uint32_t count, uint64_t offset);
+
+/**
+ * Write back every page of `n` dirty when the call begins, through `f` when
+ * it may write and otherwise the first of the node's writers, after any
+ * other write-back or truncation of the node has ended. A failure goes in
+ * `n->wb_error` and the file's error sequence, which fsync reports to each
+ * description, and the pages it covered stay clean, as Linux leaves them.
+ * 0, the first failure, or -EINTR for a fatal signal while waiting. May
+ * sleep.
+ */
+int fuse_writeback(struct fuse_node *n, struct fuse_file *f);
+
+/** `fuse_writeback` of every node of `fs` with dirty pages. May sleep. */
+int fuse_writeback_all(struct fuse_fs *fs);
+
+/** Give the daemon the times writes set here, by SETATTR through a writable
+ * handle, as Linux's `fuse_flush_times`. 0, or SETATTR's error. May sleep. */
+int fuse_wb_times(struct fuse_node *n, struct fuse_file *f);
+
+/** The error of the write-backs of `n` since the last report, as close(2)
+ * reports it: ENOSPC, or EIO for any other, as Linux's
+ * `filemap_check_errors`; it is reported once. */
+int fuse_wb_report(struct fuse_node *n);
+
+/** Take the truncation lock of `n`, which keeps write-backs out, as Linux's
+ * `fuse_set_nowrite`: 0, or -EINTR for a fatal signal. `fuse_wb_unlock`
+ * gives it back. May sleep. */
+int fuse_wb_lock(struct fuse_node *n);
+void fuse_wb_unlock(struct fuse_node *n);
+
+/** Put the file `f`, just opened, among its node's writers when it may write
+ * a file of the writeback cache; `fuse_wb_release` writes the node back
+ * when it goes, and takes it off. */
+void fuse_wb_open(struct fuse_file *f);
+void fuse_wb_release(struct fuse_file *f);
+
+/** Send one WRITE of `size` bytes of `buf`, a user or kernel address, at
+ * `offset` of the file open as `f`, past the writeback cache: the bytes the
+ * daemon took or a negative errno. The pages kept take the bytes, or a
+ * direct write drops theirs, and the size grows to the write's end. */
+int fuse_write_through(struct fuse_file *f, const void *buf, uint32_t size, uint64_t offset);
+
+/** Send SETATTR of the times kept of `n`, the modification time and, from
+ * minor 23, the change time, through the open handle `f`, and take the
+ * reply's attributes. 0 or a negative errno. May sleep. */
+int fuse_times_send(struct fuse_node *n, struct fuse_file *f);
+
+/** Wait until no other lookup or read of the directory `n` is under way,
+ * for a daemon without FUSE_PARALLEL_DIROPS, as Linux's `fuse_lock_inode`
+ * takes the directory's mutex, and mark one so: 1, or -EINTR for a fatal
+ * signal; 0, with nothing marked, for a daemon that took the flag.
+ * `fuse_dir_unlock` ends what `fuse_dir_lock` answered `locked`. */
+int fuse_dir_lock(struct fuse_node *n);
+void fuse_dir_unlock(struct fuse_node *n, int locked);
+
+#endif /* _FUSE_FS_H_ */

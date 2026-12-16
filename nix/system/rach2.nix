@@ -2,13 +2,25 @@
 # that there is no initrd, no loadable module and no boot loader of NixOS's.
 # NixOS would leave out the same for a container, but udev and the services of
 # the hardware with it; here they stay, to be chosen by their own options.
-{ lib, pkgs, ... }:
+{ lib, ... }:
 {
+  imports = [
+    ../activation
+    ../boot
+    ../immutable
+    ./sound.nix
+  ];
+
   boot = {
     kernel.enable = false;
     initrd.enable = false;
     modprobeConfig.enable = false;
     loader.grub.enable = false;
+    specialFileSystems = {
+      # The kernel supplies /dev and nix-init mounts /run/keys as tmpfs.
+      "/dev".enable = false;
+      "/run/keys".fsType = lib.mkForce "tmpfs";
+    };
   };
   systemd.services = {
     systemd-modules-load.enable = false;
@@ -21,15 +33,21 @@
     };
   };
 
-  # Called when a generation becomes the one to boot. The boot's own module
-  # puts its program here.
-  system.build.installBootLoader = lib.mkDefault "${pkgs.coreutils}/bin/true";
-
   # The kernel has mounted the root by the time systemd starts.
   fileSystems."/" = lib.mkDefault {
     device = "/dev/root";
     fsType = "ext2";
     noCheck = true;
+  };
+  # The root image is a file on the data partition, which the kernel mounts on
+  # /data and unmounts itself after systemd's last stage. So /data is busy
+  # while systemd stops units, and is left out of umount.target, as / is.
+  systemd.units."data.mount" = {
+    overrideStrategy = "asDropin";
+    text = ''
+      [Unit]
+      DefaultDependencies=no
+    '';
   };
 
   nixpkgs.hostPlatform = "x86_64-linux";

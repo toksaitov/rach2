@@ -13,12 +13,14 @@
  * host-deps: rach2/sys/network/socket/dgq.c
  * host-deps: rach2/sys/network/socket/address.c
  * host-deps: rach2/sys/network/route.c
+ * host-deps: rach2/sys/network/rule.c
  * host-deps: rach2/sys/network/ip6/addr6.c
  * host-deps: rach2/sys/lib/kstd.c
  * host-deps: rach2/sys/lib/kstring.c
  * host-deps: rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c
  * host-deps: tests/host/compat/netdev_handover_none.c
+ * host-deps: rach2/sys/network/socket/sockfilter.c
  */
 #include "network/wireless/wiphy.h"
 #include "network/wireless/data.h"
@@ -60,8 +62,10 @@ static unsigned run_work(void);
 static struct netdev *call_nd;
 static int call_up, call_rc, park_in_start, park_in_stop;
 static unsigned work_ran; /* the runs of the parked model worker */
-/* The card of the datagram IP is receiving; the model has no IP. */
+/* The card of the datagram IP is receiving, and whether it was sent to this
+ * machine's station address; the model has no IP. */
 int ip_rx_ifindex;
+int ip_rx_to_host;
 
 int park_run(void (*fn)(void));
 int park_resume(void);
@@ -136,6 +140,51 @@ int net_ns_seen(void)
     return 1;
 }
 
+/** The model has only the first network namespace, NULL. */
+const struct netns *net_ns_here(void)
+{
+    return 0;
+}
+
+/** The first namespace's `lo`. */
+struct netdev *netif_lo_of(const struct netns *ns)
+{
+    (void)ns;
+    return netdev_loopback();
+}
+
+/** The model's one processor's sending context, of the first namespace. */
+struct ip_tx_context *ip_tx_here(void)
+{
+    static struct ip_tx_context here;
+
+    return &here;
+}
+
+/** The model's namespaces do not end. */
+void route6_ns_gone(const struct netns *ns)
+{
+    (void)ns;
+}
+
+/** The model's namespaces do not end. */
+void tap_ns_gone(const struct netns *ns)
+{
+    (void)ns;
+}
+
+/** The model's namespaces keep no IPv4 settings of their own. */
+void netconf_ns_gone(const struct netns *ns)
+{
+    (void)ns;
+}
+
+/** The model's namespaces keep no IPv6 settings of their own. */
+void nd6_ns_gone(const struct netns *ns)
+{
+    (void)ns;
+}
+
 /** Every registered interface is visible in the first namespace. */
 int netdev_seen_count(void)
 {
@@ -189,6 +238,21 @@ void ip6_forget_dev(struct netdev *nd)
 {
     CHECK(netdev_by_index(nd->index) == nd);
     ip6_forgets++;
+}
+/** The model keeps no frame on the loopback backlog. */
+void ip_loop_dev_gone(const struct netdev *nd)
+{
+    (void)nd;
+}
+/** Fill `buf` with a fixed pattern; the model makes no random address. */
+void krandom_bytes(void *buf, uint32_t n)
+{
+    uint8_t *b = (uint8_t *)buf;
+    uint32_t i;
+
+    for (i = 0; i < n; i++) {
+        b[i] = (uint8_t)(0x42 + i);
+    }
 }
 
 /** IPv6 is represented by the control-port assertions. */

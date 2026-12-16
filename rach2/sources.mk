@@ -9,12 +9,26 @@
 # multiboot header, first in ARCH_ASM_SRC, must stay within the first 8192
 # bytes of the kernel where loaders search. The display devices, the
 # sharing of buffers and the virtio transport keep their lists in their own
-# directories' sources.mk, whose variables C_SRC_SHARED names.
+# directories' sources.mk, whose variables C_SRC_SHARED names, and so does
+# each part that registers itself at boot (sys/component.h).
 
 include sys/arch/$(ARCH)/sources.mk
 include sys/drm/sources.mk
 include sys/dmabuf/sources.mk
 include sys/virtio/sources.mk
+include sys/proc/cgroup/sources.mk
+include sys/fs/cgroup2/sources.mk
+include sys/proc/controllers/sources.mk
+include sys/proc/device-bpf/sources.mk
+include sys/fs/fuse/sources.mk
+include sys/fs/virtiofs/sources.mk
+include sys/fs/overlay/sources.mk
+include sys/network/veth/sources.mk
+include sys/network/bridge/sources.mk
+include sys/network/filter/sources.mk
+include sys/network/conntrack/sources.mk
+include sys/network/nat/sources.mk
+include sys/io/uring/sources.mk
 
 ASM_SRC = $(ARCH_ASM_SRC)
 
@@ -59,6 +73,9 @@ C_SRC_SHARED = kernel.c \
     sys/fs/vfs.c \
     sys/fs/fsize.c \
     sys/fs/vfs_ns.c \
+    sys/fs/vfs_prop.c \
+    sys/fs/mountapi.c \
+    sys/fs/nsfs.c \
     sys/fs/sleeplock.c \
     sys/fs/nodelock.c \
     sys/fs/name.c \
@@ -76,6 +93,7 @@ C_SRC_SHARED = kernel.c \
     sys/fs/ext2_file.c \
     sys/fs/ext2xattr.c \
     sys/fs/ext2_acl.c \
+    sys/fs/posixacl.c \
     sys/block/mbr.c \
     sys/block/gpt.c \
     sys/block/usbdisk.c \
@@ -131,6 +149,7 @@ C_SRC_SHARED = kernel.c \
     sys/proc/pelt.c \
     sys/proc/balance.c \
     sys/proc/autogroup.c \
+    sys/proc/proc_hooks.c \
     sys/proc/sched_debug.c \
     sys/proc/waketime.c \
     sys/proc/smp.c \
@@ -145,6 +164,7 @@ C_SRC_SHARED = kernel.c \
     sys/proc/pidfd.c \
     sys/proc/coredump.c \
     sys/proc/kcmp.c \
+    sys/proc/filecap.c \
     sys/proc/process_vm.c \
     sys/proc/rseq.c \
     sys/proc/membarrier.c \
@@ -172,9 +192,12 @@ C_SRC_SHARED = kernel.c \
     sys/fs/tmpfs.c \
     sys/fs/pathbuf.c \
     sys/fs/devfs.c \
+    sys/fs/kmsg.c \
     sys/fs/devtree.c \
     sys/fs/synthfs.c \
+    sys/fs/synthopt.c \
     sys/fs/sysfs.c \
+    sys/fs/sysfs_dev.c \
     sys/fs/procfs.c \
     sys/fs/debugfs.c \
     sys/usb/usb.c \
@@ -213,6 +236,8 @@ C_SRC_SHARED = kernel.c \
     sys/network/netconf.c \
     sys/network/netif.c \
     sys/network/route.c \
+    sys/network/rule.c \
+    sys/network/net_hook.c \
     sys/network/netconsole.c \
     sys/network/core/net_core.c \
     sys/network/wireless/wiphy.c \
@@ -268,6 +293,7 @@ C_SRC_SHARED = kernel.c \
     sys/network/socket/genetlink.c \
     sys/network/socket/packet.c \
     sys/network/socket/raw.c \
+    sys/network/socket/sockfilter.c \
     sys/lib/kctypes.c \
     sys/lib/kfmt.c \
     sys/lib/kstd.c \
@@ -280,6 +306,20 @@ C_SRC_SHARED = kernel.c \
     sys/lib/krandom.c \
     sys/lib/ksha256.c \
     sys/lib/crc32.c \
+    sys/component.c \
     $(DRM_C_SRC) \
     $(DMABUF_C_SRC) \
-    $(VIRTIO_C_SRC)
+    $(VIRTIO_C_SRC) \
+    $(CGROUP_C_SRC) \
+    $(CGROUP2_C_SRC) \
+    $(CONTROLLERS_C_SRC) \
+    $(DEVICE_BPF_C_SRC) \
+    $(FUSE_C_SRC) \
+    $(VIRTIOFS_C_SRC) \
+    $(OVERLAY_C_SRC) \
+    $(VETH_C_SRC) \
+    $(BRIDGE_C_SRC) \
+    $(FILTER_C_SRC) \
+    $(CONNTRACK_C_SRC) \
+    $(NAT_C_SRC) \
+    $(URING_C_SRC)

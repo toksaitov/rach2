@@ -9,6 +9,7 @@
  * host-deps: tests/host/compat/spinlock_host.c
  * host-deps: rach2/sys/lib/rcu.c
  * host-deps: tests/host/compat/host_threads.c
+ * host-deps: rach2/sys/proc/proc_hooks.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  * host-cflags: -pthread
  *
@@ -509,6 +510,12 @@ void vfs_ns_unlock(struct vfs_mount *mnt)
         check(reader->busy, "the namespace lock is let go before the description lock");
     }
     depth--;
+}
+
+/** Not reached: no description here has a detached tree of mounts. */
+void vfs_tree_closed(struct mntns *ns)
+{
+    (void)ns;
 }
 
 /** A file system's close, which has nothing to release. */

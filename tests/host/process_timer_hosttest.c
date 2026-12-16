@@ -7,6 +7,7 @@
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/spinlock_host.c
+ * host-deps: rach2/sys/proc/proc_hooks.c
  * host-cflags: -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast
  *
  * The functions `process.c` exports that the tick does not use are made
@@ -93,6 +94,12 @@ static struct process *get_process_ref(uint32_t pid);
 static void proc_ref_get(struct process *p);
 static void proc_ref_put(struct process *p);
 static void tgroup_get(struct tgroup *tg);
+struct group_list;
+static struct group_list *proc_groups_alloc(uint32_t n);
+static void proc_groups_sort(struct group_list *list);
+static void proc_groups_set(struct process *p, struct group_list *list);
+static struct group_list *proc_groups_get(struct group_list *list);
+static void proc_groups_put(struct group_list *list);
 #include "proc/process.c"
 #include "ns_first.h"
 

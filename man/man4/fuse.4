@@ -1,0 +1,367 @@
+.Dd December 16, 2026
+.Dt FUSE 4
+.Os
+.Sh NAME
+.Nm fuse
+.Nd user-space file system transport
+.Sh DESCRIPTION
+.Pa /dev/fuse
+is a character device with major 10 and minor 229.
+Each open gives a new connection.
+Descriptor duplication and passing keep the same connection, and the
+.Dv FUSE_DEV_IOC_CLONE
+ioctl, whose argument points to a descriptor of a connection that has been
+mounted, attaches a freshly opened description to that connection, as
+libfuse does for each thread with
+.Fl o Cm clone_fd .
+The close of the last description of a connection ends it.
+.Ss Mounting
+A
+.Cm fuse
+or
+.Cm fuseblk
+mount names a connection in its data string, and a type
+.Cm fuse . Ns Ar subtype
+or the option
+.Cm subtype= Ns Ar name
+gives the mount a subtype, which the mount tables show after the type, as
+.Ql fuse.sshfs .
+The required options are
+.Cm fd= Ns Ar number ,
+.Cm rootmode= Ns Ar octal-mode ,
+.Cm user_id= Ns Ar uid ,
+and
+.Cm group_id= Ns Ar gid ;
+.Cm max_read= Ns Ar bytes ,
+.Cm blksize= Ns Ar bytes ,
+.Cm allow_other
+and
+.Cm default_permissions
+are optional.
+The root mode names a directory.
+The descriptor must be of
+.Pa /dev/fuse ,
+opened in the mounter's user namespace, or the mount is
+.Er EINVAL ;
+a connection that another mount has taken is
+.Er EBUSY .
+A mount whose
+.Cm user_id
+is not 0 is always
+.Dv MS_NOSUID
+and
+.Dv MS_NODEV .
+.Pp
+A caller privileged over its own mount namespace may mount
+.Cm fuse
+in a user namespace; an ordinary user mounts through
+.Xr fusermount3 1 ,
+which is set-user-ID root.
+.Pp
+Only a process whose real, effective, saved and file-system user IDs are
+.Cm user_id
+and whose group IDs are
+.Cm group_id
+may reach the mount, unless
+.Cm allow_other
+lets every process in the connection's user namespace and its descendants
+reach it; any other, root included, is
+.Er EACCES .
+With
+.Cm default_permissions
+the kernel judges each access by the mode bits the daemon reports, as on
+any other file system.
+Without it the kernel checks no mode bits and the daemon judges each
+request by the caller's identity it carries, unless the daemon takes
+.Dv FUSE_POSIX_ACL ,
+which has the kernel judge as with
+.Cm default_permissions .
+.Ss The daemon's side
+A read or
+.Xr readv 2
+takes one whole request; a request larger than the buffer ends that request
+with
+.Er EIO ,
+an INIT request larger than the buffer ends the connection, and the read is
+.Er EMSGSIZE .
+A write or
+.Xr writev 2
+gives one whole reply, its vector gathered into one message of at most 1028
+KiB.
+A nonblocking read with no pending request returns
+.Er EAGAIN .
+An invalid reply header returns
+.Er EINVAL .
+A reply with a stale identity returns
+.Er ENOENT .
+A message with identity 0 and a positive error is a notification:
+.Dv FUSE_NOTIFY_INVAL_INODE
+expires a node's attributes and, from an offset of 0 or more, drops its
+pages in the range;
+.Dv FUSE_NOTIFY_INVAL_ENTRY
+and
+.Dv FUSE_NOTIFY_DELETE
+drop a name and expire its directory's attributes;
+.Dv FUSE_NOTIFY_STORE
+puts bytes into a file's pages;
+.Dv FUSE_NOTIFY_RETRIEVE
+has the kernel send the bytes it keeps back in
+.Dv FUSE_NOTIFY_REPLY
+under the identity the daemon gave; and
+.Dv FUSE_NOTIFY_POLL
+is taken.
+A node the kernel does not hold, or a
+.Dv FUSE_NOTIFY_DELETE
+whose name names another node, is
+.Er ENOENT ;
+any other kind, or a record that is not whole, is
+.Er EINVAL .
+.Pp
+.Xr splice 2
+moves whole messages between
+.Pa /dev/fuse
+and a pipe: a splice from the device puts one request in the pipe, and a
+request larger than the room the pipe has ends with
+.Er EIO ;
+a splice to the device takes one reply, which the pipe must already hold
+whole, or it is
+.Er EINVAL .
+The bytes are copied, as a read or a write would copy them.
+.Pp
+A daemon that answers
+.Dv FUSE_OPEN
+or
+.Dv FUSE_OPENDIR
+with
+.Er ENOSYS
+is not asked to open again: files and directories open with no handle and
+are not released.
+Every close of a descriptor of a file sends
+.Dv FUSE_FLUSH ,
+and close returns its error.
+.Er ENOSYS
+from
+.Dv FUSE_FLUSH ,
+.Dv FUSE_FSYNC
+or
+.Dv FUSE_FSYNCDIR
+stops those requests on the mount the same way.
+.Ss Ring transport
+From protocol 7.42 a daemon can take
+.Dv FUSE_OVER_IO_URING
+in the extended INIT exchange.
+Use
+.Dv IORING_OP_URING_CMD
+with 128-byte submission entries.
+.Dv FUSE_IO_URING_CMD_REGISTER
+takes a queue number and a pair of iovecs containing the request header
+area and a payload buffer.
+The payload must hold the greater of 8192 bytes and the negotiated
+maximum transfer size.
+The kernel pins both ranges until the entry is released.
+.Pp
+Register at least one entry per online processor.
+A successful completion means the entry contains a request.
+.Dv FUSE_IO_URING_CMD_COMMIT_AND_FETCH
+takes the queue and commit ID, reads the reply from the registered entry,
+and makes it available for the next request.
+The reply payload size goes in the ring entry header.
+The daemon continues to serve INIT, interrupts, forgets, notifications
+and requests the ring cannot carry through
+.Pa /dev/fuse .
+A pending command completes with
+.Er ENOTCONN
+after a connection abort, or
+.Er EFAULT
+when its memory is unmapped.
+Closing the ring withdraws its entries and ends their delivered requests
+with
+.Er ECONNABORTED .
+.Ss What the kernel keeps
+A name stays for the entry validity the daemon gives, and so does an
+absent name, a
+.Dv FUSE_LOOKUP
+answered with node 0; attributes stay for the attribute validity.
+The pages of a regular file stay until an open whose answer lacks
+.Dv FOPEN_KEEP_CACHE ,
+a change of the file's size, a change of its modification time under
+.Dv FUSE_AUTO_INVAL_DATA ,
+a notification, or reclaim.
+A write goes to the daemon at once and updates the pages kept, unless the
+daemon takes the writeback cache, below.
+.Dv FOPEN_DIRECT_IO
+and
+.Dv O_DIRECT
+move bytes past the pages.
+With
+.Dv FUSE_CACHE_SYMLINKS
+a link's target stays with its pages.
+A daemon that takes
+.Dv FUSE_ATOMIC_O_TRUNC
+gets
+.Dv O_TRUNC
+in
+.Dv FUSE_OPEN
+and cuts the file there, and the pages go with it; any other gets a
+.Dv FUSE_SETATTR
+after its
+.Dv FUSE_OPEN .
+.Pp
+Reads go in requests of up to the
+.Va max_pages
+pages INIT settles, 32 by default and at most 256, several at once under
+.Dv FUSE_ASYNC_READ ,
+and reads in order take up to 128 KiB ahead.
+A directory is read a page at a time, with
+.Dv FUSE_READDIRPLUS
+under
+.Dv FUSE_DO_READDIRPLUS ,
+whose entries the kernel takes as answers of
+.Dv FUSE_LOOKUP ,
+each with its reference, but
+.Ql \&. ,
+.Ql \&..
+and node 0.
+Without
+.Dv FUSE_PARALLEL_DIROPS
+the lookups and reads of one directory go to the daemon one at a time.
+.Ss The writeback cache
+A daemon that takes
+.Dv FUSE_WRITEBACK_CACHE
+has writes to a regular file kept in dirty pages, which go to it later as
+.Dv FUSE_WRITE
+with
+.Dv FUSE_WRITE_CACHE
+in its
+.Va write_flags ,
+through the handle of a writable open of the file.
+A write into part of a page that holds bytes of the file reads the page
+first.
+The kernel then keeps the size, modification time and change time of a
+regular file it knows, taking no later value of them from the daemon, and
+sends the times with
+.Dv FUSE_SETATTR
+before the pages' writes end.
+The pages go to the daemon at
+.Xr fsync 2 ,
+at every close, before a change of size,
+.Dv O_DIRECT ,
+.Dv FOPEN_DIRECT_IO
+or
+.Xr fallocate 2 ,
+at the unmount, when the dirty pages of all mounts pass 1/64 of memory,
+and when reclaim finds memory short.
+A write the daemon refuses is reported once: the next close returns
+.Er ENOSPC
+or
+.Er EIO ,
+and each description's next
+.Xr fsync 2
+returns the error, as on any other file system; the pages stay, clean.
+A write-back after the connection ends fails the same way.
+.Ss Passthrough
+A daemon that takes
+.Dv FUSE_PASSTHROUGH
+with a
+.Va max_stack_depth
+of 1 or 2, and not the writeback cache, may register backing files with
+the
+.Dv FUSE_DEV_IOC_BACKING_OPEN
+ioctl, whose argument is a
+.Vt struct fuse_backing_map
+naming one of its descriptors, and which returns the file's identity.
+An answer to
+.Dv FUSE_OPEN
+or
+.Dv FUSE_CREATE
+with
+.Dv FOPEN_PASSTHROUGH
+and that identity has the kernel read, write and map the file by the
+backing file, past the daemon and its pages.
+Every open of a node passes through to the same backing file while any is
+open; an open of the node that does not, or one that names another file,
+is
+.Er EIO .
+.Dv FUSE_DEV_IOC_BACKING_CLOSE
+drops an identity; the opens already made keep the file.
+Both ioctls are
+.Er EPERM
+for a caller without
+.Dv CAP_SYS_ADMIN
+in the first user namespace or on a connection without passthrough.
+A registration is
+.Er EBADF
+for a descriptor that is not open,
+.Er EISDIR
+for a directory,
+.Er EINVAL
+for any other file that is not regular or a map with flags, and
+.Er ELOOP
+for a file whose own stack of FUSE and overlay mounts is as deep as the
+connection's
+.Va max_stack_depth ;
+the close of an identity that is not registered is
+.Er ENOENT .
+.Ss Attributes and files
+Extended attributes go to the daemon.
+The POSIX ACLs
+.Ql system.posix_acl_access
+and
+.Ql system.posix_acl_default
+are
+.Er EOPNOTSUPP
+unless the daemon takes
+.Dv FUSE_POSIX_ACL ;
+then the kernel checks a change of one as on any file system, sends it with
+the ids of the connection's user namespace, and judges access by the mode
+bits and the access ACL the daemon keeps.
+A creation's mode goes less the caller's umask, and the umask goes with it.
+.Xr fallocate 2
+goes to the daemon with
+.Dv FALLOC_FL_KEEP_SIZE ,
+.Dv FALLOC_FL_PUNCH_HOLE
+and
+.Dv FALLOC_FL_ZERO_RANGE ,
+any other mode being
+.Er EOPNOTSUPP ,
+and
+.Dv O_TMPFILE
+asks
+.Dv FUSE_TMPFILE
+of a daemon of minor 37 or later.
+.Er ENOSYS
+from any of these requests makes its calls
+.Er EOPNOTSUPP
+for the rest of the mount.
+File locks are kept by the kernel among the mount's clients.
+.Ss The end of a connection
+The close of the last description, a write to
+.Pa abort
+in
+.Xr fusectl 5 ,
+or
+.Xr umount2 2
+with
+.Dv MNT_FORCE
+ends the connection.
+A request the daemon holds then fails with
+.Er ECONNABORTED ,
+every later request with
+.Er ENOTCONN ,
+and the daemon's next read with
+.Er ENODEV .
+The mount stays until it is unmounted; an unmount while a file is open on it
+is
+.Er EBUSY ,
+as for any other mount.
+The unmount of a
+.Cm fuseblk
+mount sends
+.Dv FUSE_DESTROY
+first and waits for its answer.
+.Sh SEE ALSO
+.Xr fuse3 1 ,
+.Xr mount 2 ,
+.Xr splice 2 ,
+.Xr umount2 2 ,
+.Xr fusectl 5

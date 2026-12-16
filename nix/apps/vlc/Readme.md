@@ -1,0 +1,23 @@
+# VLC
+
+The module installs VideoLAN's Ubuntu 26.04 amd64 build of VLC 4.0.0 RC1, revision r113292, with its notices and supplied plugins for local playback. It uses the binaries of VideoLAN's own PPA. VideoLAN distributes its Snap with strict confinement, which would require its Snap runtime. [VideoLAN Linux distributions](https://nightlies.videolan.org/)
+
+The Qt interface uses Ubuntu's Qt 6.10.2. The launcher runs its precompiled QML as bytecode, which avoids a crash when the player opens a clip on the Linux reference. [Qt disk cache](https://doc.qt.io/qt-6.10/qmldiskcache.html)
+
+## Use
+
+Open VLC media player from Multimedia or run `vlc [FILE ...]`. Open File opens a clip. The picture and its controls share one window, which keeps its size when a clip opens. The picture stays centered, with black borders where its shape differs from the window's. Move the pointer over the picture to show the controls, click the time bar to seek, and press F to enter or leave full screen. The speech bubble opens Languages and tracks, where you select a subtitle track. The vendor ships Russian and Kyrgyz catalogs. The launcher uses the desktop session's language.
+
+## Results
+
+On the Linux reference, VLC displayed moving video and the embedded subtitle, sought to another part of the clip, and played it again after quitting. The session's PipeWire monitor carried the 440 Hz audio. Russian menus were visible. The partial Kyrgyz catalog translated the Playback, Subtitle and Help labels and fell back to Russian for the window title.
+
+On Rach2, on the installed system's desktop in QEMU, the script passed: the picture moved in its window and in full screen, the jump and the subtitle worked, the 440 Hz tone reached the session's sink and the clip played again after a restart. The menus were Russian, with Home and Discover in English, and partly Kyrgyz in a Kyrgyz session.
+
+## Design
+
+The launcher adds `rach2_wl_shm`, a software video output built against the same VLC source revision as the vendor's binaries. VLC scales the picture and supplies its placement. The output copies the picture at that placement into a window-sized Wayland shared-memory buffer and fills the exposed pixels with black. The vendor's outputs are available as fallbacks.
+
+## Tests
+
+Run `sh nix/apps/vlc/prove.sh` from the desktop with FFmpeg, PulseAudio client tools and Python 3 available. The script generates 16:9 and 4:3 clips with test video, a 440 Hz tone and an embedded subtitle. It checks the tone in the session's sink monitor during playback. Check that the picture and controls share one window and that the borders stay black when it resizes. Press F to enter and leave full screen, seek, read the subtitle, quit and open the clip again.

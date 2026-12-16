@@ -300,6 +300,15 @@ wawk()
         -v go="$WAIT_GO" -v sit="$WAIT_SIT" "$@"
 }
 
+# gh ARGS...: run gh(1) for a minute at most, under bound.pl, since gh waits
+# without end on a connection GitHub has stopped answering, and a claim that
+# waits holds the lock of every loop here. A call killed so has failed as one
+# on a lost connection has.
+gh()
+{
+    perl "$(dirname "$0")/bound.pl" 60 gh "$@"
+}
+
 # ask ARGS...: print the answer of the read `gh api graphql ARGS...`. GitHub
 # at times answers a query with an error page, for minutes at a time, so a
 # read that fails is made again, five tries in all, BOARD_WAIT seconds apart,
@@ -791,11 +800,17 @@ take()
     had=$(gh issue view "$1" --repo "$REPO" --json assignees \
         --jq 'if any(.assignees[]; .login == "'"$me"'") then "yes" else "no" end') ||
         refuse "$1" "cannot read its assignees"
-    assign "$1" "$me" || refuse "$1" "cannot assign it to $me"
+    # A call whose answer is lost may have been carried out all the same, so a
+    # take that fails on one undoes it too.
     [ "$had" = yes ] || added=yes
+    assign "$1" "$me" || refuse "$1" "cannot assign it to $me"
     who=$(first "$1") || refuse "$1" "cannot read who was assigned first"
     [ "$who" = "$me" ] || refuse "$1" "taken by $who first"
-    set_status "$1" "In progress" || refuse "$1" "cannot set it In progress"
+    set_status "$1" "In progress" || {
+        [ "$added" != yes ] || set_status "$1" Ready ||
+            echo "board: #$1: cannot set it back to Ready; set it by hand" >&2
+        refuse "$1" "cannot set it In progress"
+    }
     state=$(gh issue view "$1" --repo "$REPO" --json state --jq .state) || state=
     if [ "$state" = CLOSED ]; then
         set_status "$1" Done || echo "board: #$1: closed, but cannot set it Done" >&2

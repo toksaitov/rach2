@@ -49,7 +49,9 @@ When a secret may have been read by someone else, do all three at once. What tha
 
 On 16 December 2026 the 312 paths of `roots` needed 1,199, and NixOS's cache had every one: 4,183 MiB packed, 13,163 unpacked. The fill took a minute and a half, with 87 of the paths already there. Rach2 had published no package of its own yet. In a trial, `pull -p` brought the first build of the reference system from the testing host in 59 s: 560 paths, of which 27 were not NixOS's. `check` read the cache in 12 s, and the server gave a 460 MiB archive at 354 MB/s to the Mac itself, by its address on the network.
 
-`space.sh` asked for 569 MiB and 15,602 files for git. The installation took 427 MiB and those files; the rest of the figure is mostly Python, the largest path, counted a second time.
+`space.sh` asked for 569 MiB and 15,602 files for git. The installation took 427 MiB and those files; the rest of the figure is mostly Python, the largest path, counted a second time. For TeX Live whole, 5,170 paths whose archives unpack to 5,990 MiB, it asked for 7,354 MiB and 269,304 files, in a minute on the testing host from NixOS's cache alone.
+
+On Rach2 in QEMU, `space.sh` added the five programs of [everyday.nix](../../tests/system/installed-desktop/everyday.nix) to an installed desktop that had none of them. It counted 96 paths and 40,128 files in 8 seconds and asked for 4,026 MiB, and the installation took about 3,100. With 3,828 MiB free, and again with a reserve of 6,000 MiB, it refused, and nothing was downloaded.
 
 ## Interfaces
 
@@ -69,6 +71,8 @@ On 16 December 2026 the 312 paths of `roots` needed 1,199, and NixOS's cache had
 * `pull` goes to the testing host and not the other way, since the host is on another network and cannot reach the Mac.
 * The server answers only for the names that a cache has, so nothing else on the disk can be asked for, and only to private addresses, so that Tailscale's do not reach it. It logs refusals in `.server.log` in the cache.
 * `space.sh` takes nothing off its figure for the system that an update replaces, since both stay until they are collected. Given a command, it holds a lock until the command ends, so that two installations do not count the same space.
+* NixOS's cache keeps listings compressed with Zstandard, and for those it stored in June 2026 its answer does not say so. `space.sh` knows them by their first bytes and reads them with `zstd`, which NixOS's base system has. A listing that is missing, cut short or unreadable, as every compressed one is without `zstd`, counts as none: the path is then estimated from its archive's size, and the script says how many were. No path counts for less than that size.
+* `space.sh` gives up on a connection that is silent for 20 s and asks for the rest on a new one, until four tries in a row bring nothing. A cache that never answers, such as the Mac's while it is off, is left out for the rest of the check.
 
 ## Limits
 
@@ -79,4 +83,4 @@ On 16 December 2026 the 312 paths of `roots` needed 1,199, and NixOS's cache had
 
 ## Tests
 
-`sh tools/nix/prove.sh`, on a machine with Nix such as the testing host, makes a cache, keys and clients of its own, installs from them into stores of its own and removes them all. It covers a stopped fill, a good package, an unknown key, a corrupt archive, an altered record, an unlisted private dependency, an unlisted and a removed client, a new and a withdrawn key, and the space check against what an installation takes. It takes about 40 seconds.
+`sh tools/nix/prove.sh`, on a machine with Nix such as the testing host, makes a cache, keys and clients of its own, installs from them into stores of its own and removes them all. It covers a stopped fill, a good package, an unknown key, a corrupt archive, an altered record, an unlisted private dependency, an unlisted and a removed client, a new and a withdrawn key, the space check against what an installation takes, compressed and damaged listings, a request without an answer and a cache that is off. It takes about a minute.

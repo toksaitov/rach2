@@ -361,6 +361,45 @@ int32_t resolve_named_entry(const char *name, int walk, int dir, struct vfs_ref 
 
 struct vpath;
 struct open_file;
+struct vfs_mount;
+struct vfs_place;
+
+/**
+ * Whether the caller may mount a file system of type `type`, or change the
+ * mounts it sees for a NULL one: privileged, or privileged over its mount
+ * namespace, where the types a user namespace may mount on Linux are proc,
+ * sysfs, tmpfs, mqueue and devpts.
+ */
+int mount_privileged(const char *type);
+
+/**
+ * Read a structure of `usize` bytes at the caller's `from`, of which this
+ * kernel knows the first `known`, into `out`, as Linux's
+ * `copy_struct_from_user` does: -EINVAL for a size below `known`, -E2BIG
+ * past a page or for a byte past those known that is not zero, -EFAULT for
+ * memory the caller may not read.
+ */
+int32_t struct_from_user(void *out, uint32_t known, uintptr_t from, unsigned long usize);
+
+/* How `mount_place_from_user` takes a path: an empty one as the descriptor
+ * itself, and a symbolic link at the end as the link. */
+#define PLACE_EMPTY    1
+#define PLACE_NOFOLLOW 2
+
+/** The place a mount call names by `dirfd` and the caller's string `upath`,
+ * taken as `how` says, into `at`, with the path page it uses, NULL for none,
+ * in `*page`, for `path_buf_put` once the call is done with `at`. 0, with no
+ * check that the place is there, or the errors of the path's copy. */
+int32_t mount_place_from_user(int dirfd, const char __user *upath, int how, struct vfs_place *at,
+                              char **page);
+
+/** An O_PATH descriptor on the place `at`, with O_CLOEXEC when `flags` has
+ * it: openat(2)'s answers. */
+int32_t mount_place_open(const struct vfs_place *at, int flags);
+
+/** An O_PATH descriptor on the root of the mount `m`, which no path need
+ * name, with O_CLOEXEC when `flags` has it; or a negative errno. */
+int32_t mount_open_root(struct vfs_mount *m, int flags);
 
 /**
  * The file the /proc/PID/fd/N link `vp` reaches, for execve to run, into
@@ -389,12 +428,6 @@ int fd_node_check(fd_entry_t *entry);
 
 /** Non-zero when the caller has appropriate privilege (`proc_privileged`). */
 int cred_privileged(void);
-
-/** Non-zero when the caller has privilege over files, which goes by its
- * file-system user id (`proc_fs_privileged`): what lets it pass a file's
- * permission bits, act as a file's owner, keep set-id bits across a write,
- * make a device node and change the immutable and append-only flags. */
-int cred_fs_privileged(void);
 
 /**
  * Whether the caller may give `p` the nice value `nice`, as Linux's
@@ -522,6 +555,16 @@ int32_t raw_seek_resolve(uint64_t cur, uint64_t size, long long delta, int whenc
 long sys_lseek(isr_params_t *params);
 
 /**
+ * Send the `count` buffers of the copied vector `iov` as one message from the
+ * socket of `entry`, which is no stream, to its peer or, for a packet socket
+ * of SOCK_RAW, by its bound interface: write(2) and writev(2) on one, as
+ * Linux's sock_write_iter sends a vector. Returns the bytes sent, -EDESTADDRREQ
+ * with no peer, -EINVAL on a packet socket of SOCK_DGRAM, or the error of
+ * sendmsg(2).
+ */
+int32_t socket_writev(fd_entry_t *entry, const struct kernel_iovec *iov, int count);
+
+/**
  * Whether `sock` is the query descriptor: the raw socket socket(2) makes of
  * AF_INET, SOCK_RAW and IPPROTO_RAW, which stores no protocol. A DHCP client
  * opens one only to ask the interface ioctls about the machine, and it sends
@@ -546,6 +589,10 @@ long sys_pwritev2(isr_params_t *params);
 long sys_preadv(isr_params_t *params);
 
 long sys_pwritev(isr_params_t *params);
+
+/** Scatter `n` datagram bytes among a copied vector, or return -EFAULT. */
+int32_t dgram_spread(const struct kernel_iovec *iov, int iovcnt, const uint8_t *message,
+                     uint32_t n);
 
 /**
  * Fill the `iovcnt` buffers of the copied vector `iov`, which iov_import has
@@ -589,6 +636,9 @@ int32_t readv_dgram(fd_entry_t *entry, const struct kernel_iovec *iov, int iovcn
  * are adjacent in the stream. May sleep.
  */
 int32_t stream_readv(fd_entry_t *entry, const struct kernel_iovec *iov, uint32_t iovlen, int flags);
+
+/* The flag of a receive that does not wait, as recv(2) takes it. */
+#define MSG_DONTWAIT 0x40
 
 long sys_readv(isr_params_t *params);
 

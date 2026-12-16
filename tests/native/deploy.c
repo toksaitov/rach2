@@ -50,7 +50,8 @@ static int prepare(struct nd_deploy *d)
     sigaction(SIGTERM, &action, NULL);
     sigaction(SIGINT, &action, NULL);
     sigaction(SIGHUP, &action, NULL);
-    if (uname(&host) || strcmp(host.sysname, "Darwin")) {
+    /* A guest on this computer's loopback takes a deployment from it. */
+    if (strcmp(d->c.host, "127.0.0.1") && (uname(&host) || strcmp(host.sysname, "Darwin"))) {
         fputs("native-deploy: deployment runs from the owner's Mac\n", stderr);
         return 0;
     }

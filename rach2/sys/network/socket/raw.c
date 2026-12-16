@@ -7,8 +7,10 @@
 
 #include "../../klog.h"
 #include "raw.h"
+#include "sockfilter.h"
 #include "socket.h"
 #include "../net.h"
+#include "../net_hook.h"
 #include "../ip/ip.h"
 #include "../ip/icmp.h"
 #include "../ip6/ip6.h"
@@ -229,15 +231,62 @@ int raw_echo_id(struct socket *sock)
     return id;
 }
 
+/** Whether the cgroup of `b`'s socket refuses it the datagram whose IP
+ * header is at `nh`, `nh_len` bytes to the end, with the message of `len`
+ * bytes at `data` for IPv6 (`net_group_refuses_rx`). */
+static int raw_refused(const struct raw_binding *b, const struct sock_dgram *meta,
+                       const uint8_t *data, uint32_t len, const uint8_t *nh, uint32_t nh_len)
+{
+    if (!b->v6) {
+        uint32_t ihl = (uint32_t)(nh[0] & 0x0Fu) * 4u;
+
+        ihl = ihl < nh_len ? ihl : nh_len;
+        data = nh + ihl;
+        len = nh_len - ihl;
+    }
+    return net_group_refuses_rx(b->sock->group, meta->src, meta->info.dst, (uint8_t)b->proto, data,
+                                len);
+}
+
 /**
  * Queue the `len` bytes at `data` on `b`'s socket, whole, with `meta`, and
- * wake its readers. A datagram past the queue's budget is dropped, the
- * newest, keeping the unread ones in order; the first drop is logged.
+ * wake its readers, unless the socket's cgroup refuses it. The socket's
+ * filter (sockfilter.h) sees what is queued, with the network header at
+ * `nh`, `nh_len` bytes to the end, as Linux's sock_queue_rcv_skb runs it,
+ * and may drop it or keep only its first bytes. A datagram past the queue's
+ * budget is dropped, the newest, keeping the unread ones in order, and
+ * counted in the socket's `drops`, whose count `meta` takes for SO_RXQ_OVFL;
+ * the first drop is logged.
  */
-static void raw_queue(struct raw_binding *b, const struct sock_dgram *meta, const uint8_t *data,
-                      uint32_t len)
+static void raw_queue(struct raw_binding *b, struct sock_dgram *meta, const uint8_t *data,
+                      uint32_t len, const uint8_t *nh, uint32_t nh_len)
 {
+    if (raw_refused(b, meta, data, len, nh, nh_len)) {
+        return;
+    }
+    if (b->sock->filter) {
+        struct sock_filter_pkt pkt;
+        uint32_t keep;
+
+        k_memset(&pkt, 0, sizeof(pkt));
+        pkt.data = data;
+        pkt.len = len;
+        pkt.net = nh;
+        pkt.net_len = nh_len;
+        pkt.protocol = (uint16_t)(b->v6 ? 0x86DD : 0x0800);
+        pkt.ifindex = meta->info.ifindex;
+        pkt.hatype = 1;
+        keep = sock_filter_run(b->sock->filter, &pkt);
+        if (keep == 0) {
+            return;
+        }
+        if (keep < len) {
+            len = keep;
+        }
+    }
+    meta->info.drops = b->sock->drops;
     if (!sock_dgq_put(&b->sock->rq, b->sock->rcvbuf, meta, data, len)) {
+        b->sock->drops++;
         b->last.dropped++;
         if (!b->last.reported) {
             b->last.reported = 1;
@@ -248,14 +297,42 @@ static void raw_queue(struct raw_binding *b, const struct sock_dgram *meta, cons
     wq_wake(&b->sock->waiters, WQ_DATA);
 }
 
-/** Whether the ICMP message of `len` bytes at `msg` is an echo reply,
- * of type `reply`, to the ICMP datagram socket of `b`: one that carries
- * its identifier. The checksum is the caller's to judge. */
-static int raw_echo_answer(const struct raw_binding *b, const uint8_t *msg, uint32_t len,
-                           uint8_t reply)
+/** Whether the ICMP message of `len` bytes at `msg` is an echo of `type`
+ * with `b`'s identifier. The checksum is the caller's to judge. */
+static int raw_echo_matches(const struct raw_binding *b, const uint8_t *msg, uint32_t len,
+                            uint8_t type)
 {
-    return len >= 8 && msg[0] == reply && msg[1] == 0 &&
+    return len >= 8 && msg[0] == type && msg[1] == 0 &&
            (uint16_t)((msg[4] << 8) | msg[5]) == b->echo_id;
+}
+
+void raw_icmp_error(net_addr_t local, const struct sock_dgram *quote, const uint8_t *msg,
+                    uint16_t len)
+{
+    int v6 = local.family == AF_INET6;
+    uint8_t proto = v6 ? IP6_NH_ICMP6 : IP_PROTO_ICMP;
+    uint8_t option = v6 ? SOCK_ERR_V6 : SOCK_ERR_V4;
+    uint8_t request = v6 ? ICMP6_ECHO_REQUEST : ICMP_ECHO_REQUEST;
+    struct raw_binding *b;
+
+    for (b = raws; b; b = b->next) {
+        struct socket *sock = b->sock;
+
+        if (b->v6 != v6 || b->proto != proto || !(sock->recverr & option) || sock->ns != ip_ns ||
+            (!net_addr_any(sock->local_ip) && !net_addr_equal(sock->local_ip, local)) ||
+            (sock->bound_device && (uint32_t)sock->bound_device != quote->info.ifindex) ||
+            (!b->echo && sock->connected && !net_addr_equal(sock->remote_ip, quote->src))) {
+            continue;
+        }
+        if (b->echo &&
+            (!b->echo_bound || !raw_echo_matches(b, msg, len, request) ||
+             (!v6 && quote->error.error == EMSGSIZE && sock->pmtudisc == IP_PMTUDISC_DONT))) {
+            continue;
+        }
+        sock_dgq_put(&sock->errq, sock->rcvbuf, quote, msg, len);
+        sock->so_error = (int)quote->error.error;
+        wq_wake(&sock->waiters, WQ_HANGUP);
+    }
 }
 
 /** `ip_rx` runs with interrupts off, so the list and the queues are touched
@@ -265,15 +342,16 @@ static int raw_echo_answer(const struct raw_binding *b, const uint8_t *msg, uint
  * the IP header, as Linux's icmp_rcv drops a message with a bad checksum
  * before a ping socket sees it; a raw socket takes the datagram whatever
  * its checksum, as on Linux. */
-void raw_rx(uint8_t proto, const uint8_t *data, uint16_t total_len)
+int raw_rx(uint8_t proto, const uint8_t *data, uint16_t total_len)
 {
     struct sock_dgram meta;
     struct raw_binding *b;
     uint32_t ihl;
+    int found = 0;
     int sum_ok = -1; /* the ICMP checksum's verdict, -1 until it is needed */
 
     if (total_len < IP_HDR_SIZE) {
-        return;
+        return 0;
     }
     ihl = (uint32_t)(data[0] & 0x0Fu) * 4u;
     k_memset(&meta, 0, sizeof(meta));
@@ -281,6 +359,7 @@ void raw_rx(uint8_t proto, const uint8_t *data, uint16_t total_len)
                          ((uint32_t)data[14] << 8) | (uint32_t)data[15]);
     meta.info.dst = net_addr4(((uint32_t)data[16] << 24) | ((uint32_t)data[17] << 16) |
                               ((uint32_t)data[18] << 8) | (uint32_t)data[19]);
+    meta.info.ifindex = socket_rx_ifindex();
     meta.info.hlim = (int16_t)data[8];
     meta.info.tclass = (int16_t)data[1];
 
@@ -288,18 +367,24 @@ void raw_rx(uint8_t proto, const uint8_t *data, uint16_t total_len)
         if (b->v6 || b->proto != proto || b->sock->ns != ip_ns) {
             continue;
         }
+        found = 1;
         if (!b->echo) {
-            raw_queue(b, &meta, data, total_len);
+            if (proto == IP_PROTO_ICMP && ihl < total_len && data[ihl] < 32 &&
+                (b->sock->icmp_filter & (1u << data[ihl]))) {
+                continue;
+            }
+            raw_queue(b, &meta, data, total_len, data, total_len);
         } else if (ihl >= IP_HDR_SIZE && ihl <= total_len &&
-                   raw_echo_answer(b, data + ihl, total_len - ihl, ICMP_ECHO_REPLY)) {
+                   raw_echo_matches(b, data + ihl, total_len - ihl, ICMP_ECHO_REPLY)) {
             if (sum_ok < 0) {
                 sum_ok = ip_checksum(data + ihl, (uint16_t)(total_len - ihl)) == 0;
             }
             if (sum_ok) {
-                raw_queue(b, &meta, data + ihl, total_len - ihl);
+                raw_queue(b, &meta, data + ihl, total_len - ihl, data, total_len);
             }
         }
     }
+    return found;
 }
 
 /** Whether `b`'s ICMPv6 filter blocks the message of `len` bytes at `msg`:
@@ -308,7 +393,7 @@ void raw_rx(uint8_t proto, const uint8_t *data, uint16_t total_len)
 static int raw_filtered6(const struct raw_binding *b, const uint8_t *msg, uint16_t len)
 {
     if (b->echo) {
-        return !raw_echo_answer(b, msg, len, ICMP6_ECHO_REPLY);
+        return !raw_echo_matches(b, msg, len, ICMP6_ECHO_REPLY);
     }
     if (b->proto != IP6_NH_ICMP6) {
         return 0;
@@ -320,13 +405,15 @@ static int raw_filtered6(const struct raw_binding *b, const uint8_t *msg, uint16
  * As `raw_rx`, from `ip6_rx`; what is queued is the message alone, as an
  * AF_INET6 raw socket receives it on Linux. The filter is judged before the
  * message is queued, so that a message blocked costs no room and no drop,
- * and the ICMPv6 checksum is computed only once a socket would take it.
+ * and the checksum is computed only once a socket that asks for it would
+ * take the message: one of ICMPv6, or with an IPV6_CHECKSUM.
  */
-void raw6_rx(int ifindex, const uint8_t *ip6h, uint8_t nh, const uint8_t *msg, uint16_t len)
+int raw6_rx(int ifindex, const uint8_t *ip6h, uint8_t nh, const uint8_t *msg, uint16_t len)
 {
     struct sock_dgram meta;
     struct raw_binding *b;
-    int sum_ok = -1; /* the ICMPv6 checksum's verdict, -1 until it is needed */
+    int found = 0;
+    int sum_ok = -1; /* the checksum's verdict, -1 until it is needed */
 
     k_memset(&meta, 0, sizeof(meta));
     meta.src = net_addr6(ip6h + 8, (uint32_t)ifindex);
@@ -336,17 +423,25 @@ void raw6_rx(int ifindex, const uint8_t *ip6h, uint8_t nh, const uint8_t *msg, u
     meta.info.tclass = (int16_t)(((ip6h[0] & 0x0f) << 4) | (ip6h[1] >> 4));
 
     for (b = raws; b; b = b->next) {
-        if (!b->v6 || b->proto != nh || b->sock->ns != ip_ns || raw_filtered6(b, msg, len)) {
+        int summed = nh == IP6_NH_ICMP6 || b->sock->csum6 >= 0;
+
+        if (!b->v6 || b->proto != nh || b->sock->ns != ip_ns) {
             continue;
         }
-        if (nh == IP6_NH_ICMP6 && sum_ok < 0) {
-            sum_ok = len >= 4 && ip6_checksum(ip6h + 8, ip6h + 24, IP6_NH_ICMP6, msg, len) == 0;
+        found = 1;
+        if (raw_filtered6(b, msg, len)) {
+            continue;
         }
-        if (nh == IP6_NH_ICMP6 && !sum_ok) {
-            return;
+        if (summed && sum_ok < 0) {
+            sum_ok = (nh != IP6_NH_ICMP6 || len >= 4) &&
+                     ip6_checksum(ip6h + 8, ip6h + 24, nh, msg, len) == 0;
         }
-        raw_queue(b, &meta, msg, len);
+        if (summed && !sum_ok) {
+            continue;
+        }
+        raw_queue(b, &meta, msg, len, ip6h, (uint32_t)(msg - ip6h) + len);
     }
+    return found;
 }
 
 void raw_consume(struct socket *sock)

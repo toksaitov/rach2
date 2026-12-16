@@ -9,7 +9,9 @@
 #include "../../lib/kerrno.h"
 #include "udp.h"
 #include "../net.h"
+#include "../net_hook.h"
 #include "../socket/socket.h"
+#include "../socket/sockfilter.h"
 #include "../ip/ip.h"
 #include "../ip6/ip6.h"
 #include "../driver/netdev.h"
@@ -62,27 +64,42 @@ static uint16_t udp4_checksum(uint32_t src, uint32_t dst, const uint8_t *data, u
     return (uint16_t)(sum ^ 0xFFFFu);
 }
 
+/** Whether the UDP socket `s` may share a port with `b`, the socket of a
+ * binding: both set SO_REUSEADDR, or both set SO_REUSEPORT and have one
+ * owner, as Linux's udp_lib_lport_inuse lets them. A binding of no socket
+ * shares with none. */
+static int udp_may_share(const struct socket *b, const struct socket *s)
+{
+    if (!b || !s) {
+        return 0;
+    }
+    if (b->reuseaddr && s->reuseaddr) {
+        return 1;
+    }
+    return (b->sockflags & SOCK_F_REUSEPORT) && (s->sockflags & SOCK_F_REUSEPORT) &&
+           b->uid == s->uid;
+}
+
 /** Two bindings to different addresses do not meet, as on Linux:
  * 127.0.0.1 and an interface's address may each have a server on port 53.
- * The list is searched only for a port `udp_ports` counts a binding of, so
- * that an ephemeral bind reads no other socket's binding. */
+ * Two that meet must be allowed to share (`udp_may_share`). The list is
+ * searched only for a port `udp_ports` counts a binding of, so that an
+ * ephemeral bind reads no other socket's binding. */
 int udp_bind(uint16_t port, struct socket *sock)
 {
     udp_binding_t *b;
     uint32_t flags;
-    int met = 0, shared = sock && sock->reuseaddr;
+    int met = 0;
 
     flags = net_lock();
 
     for (b = udp_ports[port] ? bindings : NULL; b; b = b->next) {
-        if (b->port == port && (!b->sock || socket_bind_conflict(b->sock, sock))) {
+        if (b->port == port && (!b->sock || socket_bind_conflict(b->sock, sock)) &&
+            !udp_may_share(b->sock, sock)) {
             met = 1;
-            if (!b->sock || !b->sock->reuseaddr) {
-                shared = 0;
-            }
         }
     }
-    if (met && !shared) {
+    if (met) {
         net_unlock(flags);
         klog(KLOG_DEBUG, "udp", "bind: port %d is already bound", (int)port);
         return -1;
@@ -168,19 +185,108 @@ void udp_unbind(struct socket *sock)
 }
 
 /**
+ * Run the filter of `sock` (SO_ATTACH_FILTER) over the UDP datagram of
+ * `udp_len` bytes at `data`, header included, whose network header is the
+ * `nh_len` bytes at `nh`, which run to the datagram's end, as Linux's
+ * udp_queue_rcv_one_skb runs sk_filter_trim_cap from the UDP header.
+ * Returns the bytes of payload to keep, at most `udp_len` less the header,
+ * or -1 to drop the datagram, which counts as a receive error.
+ */
+static int udp_filter(const struct socket *sock, const uint8_t *nh, uint16_t nh_len,
+                      const uint8_t *data, uint16_t udp_len)
+{
+    struct sock_filter_pkt pkt;
+    uint32_t keep;
+
+    if (!sock->filter) {
+        return udp_len - UDP_HDR_SIZE;
+    }
+    k_memset(&pkt, 0, sizeof(pkt));
+    pkt.data = data;
+    pkt.len = udp_len;
+    pkt.net = nh;
+    pkt.net_len = nh_len;
+    pkt.protocol = (uint16_t)(nh[0] >> 4 == 6 ? 0x86DD : 0x0800);
+    pkt.ifindex = socket_rx_ifindex();
+    pkt.hatype = 1;
+    pkt.mark = 0;
+    keep = sock_filter_run(sock->filter, &pkt);
+    if (keep == 0) {
+        return -1;
+    }
+    if (keep < UDP_HDR_SIZE) {
+        keep = UDP_HDR_SIZE;
+    }
+    return keep < udp_len ? (int)(keep - UDP_HDR_SIZE) : udp_len - UDP_HDR_SIZE;
+}
+
+/** Whether `s` is in the SO_REUSEPORT group of `first`: an unconnected
+ * socket with the option, of the same owner, bound to the same address and
+ * port, that takes a datagram for `dst`. */
+static int udp_reuseport_member(const struct socket *s, const struct socket *first, net_addr_t dst)
+{
+    return s && !s->connected && (s->sockflags & SOCK_F_REUSEPORT) && s->uid == first->uid &&
+           s->local_port == first->local_port && net_addr_equal(s->local_ip, first->local_ip) &&
+           socket_address_matches(s, dst);
+}
+
+/**
+ * The socket of the SO_REUSEPORT group of `first` that takes a datagram
+ * from `src` and `src_port` to `dst` and `dst_port`: one chosen by a hash
+ * of the four, so that one sender's datagrams keep to one socket, as
+ * Linux's reuseport_select_sock spreads them with reciprocal_scale.
+ * Called with interrupts off.
+ */
+static struct socket *udp_reuseport_pick(struct socket *first, net_addr_t dst, uint16_t dst_port,
+                                         net_addr_t src, uint16_t src_port)
+{
+    const udp_binding_t *b;
+    uint32_t n = 0, pick, h, i;
+
+    for (b = bindings; b; b = b->next) {
+        if (b->port == dst_port && udp_reuseport_member(b->sock, first, dst)) {
+            n++;
+        }
+    }
+    h = ((uint32_t)src_port << 16 | dst_port) ^ src.v4;
+    if (src.family == AF_INET6) {
+        for (i = 0; i < 16; i += 4) {
+            h ^= (uint32_t)src.v6[i] << 24 | (uint32_t)src.v6[i + 1] << 16 |
+                 (uint32_t)src.v6[i + 2] << 8 | src.v6[i + 3];
+        }
+    }
+    h *= 0x9E3779B1u;
+    pick = (uint32_t)(((uint64_t)h * n) >> 32);
+    for (b = bindings; b; b = b->next) {
+        if (b->port == dst_port && udp_reuseport_member(b->sock, first, dst) && pick-- == 0) {
+            return b->sock;
+        }
+    }
+    return first;
+}
+
+/**
+ * Give the UDP datagram of `len` bytes at `data` from `src_ip` to `dst_ip`,
+ * whose network header begins at `nh`, to the socket that takes it, as
+ * `udp_rx` says. Returns -1 when no socket has the address and port, else
+ * 0.
+ *
  * A length field below the header's size would underflow the payload's
  * length and hand the receive memory after it to user space. The socket
  * connected to the sender takes the datagram before any other, because it
  * asked for that sender by name, and a renewal's answer must not go to a
- * socket that is merely listening. The payload goes to `socket_udp_deliver`
- * with the sender's address and port. A datagram is counted in net_mib, or
- * for IPv6 in net_mib6.
+ * socket that is merely listening. The policy of the socket's cgroup may
+ * refuse the datagram (`net_group_refuses_rx`), and its filter
+ * (`udp_filter`) may drop or shorten the payload, which goes to
+ * `socket_udp_deliver_info` with the sender's address and port. A datagram
+ * is counted in net_mib, or for IPv6 in net_mib6; one the filter drops as a
+ * receive error, as Linux counts it, and so is one the policy refuses.
  */
-static int udp_rx_addr(net_addr_t src_ip, net_addr_t dst_ip, const uint8_t *data, uint16_t len,
-                       const struct net_rxinfo *info)
+static int udp_rx_addr(net_addr_t src_ip, net_addr_t dst_ip, const uint8_t *nh, const uint8_t *data,
+                       uint16_t len, const struct net_rxinfo *info)
 {
-    uint16_t dst_port, udp_len, payload_len;
-    int v6 = dst_ip.family == AF_INET6;
+    uint16_t dst_port, udp_len;
+    int v6 = dst_ip.family == AF_INET6, keep;
     uint32_t *in_datagrams = v6 ? &net_mib6.udp6_in_datagrams : &net_mib.udp_in_datagrams;
     uint32_t *in_errors = v6 ? &net_mib6.udp6_in_errors : &net_mib.udp_in_errors;
 
@@ -196,8 +302,6 @@ static int udp_rx_addr(net_addr_t src_ip, net_addr_t dst_ip, const uint8_t *data
         ++*in_errors;
         return 0;
     }
-    payload_len = (uint16_t)(udp_len - UDP_HDR_SIZE);
-
     {
         struct socket *listener = NULL;
         uint16_t src_port = read16be(data + 0);
@@ -211,10 +315,8 @@ static int udp_rx_addr(net_addr_t src_ip, net_addr_t dst_ip, const uint8_t *data
             }
             if (cand->connected) {
                 if (net_addr_equal(cand->remote_ip, src_ip) && cand->remote_port == src_port) {
-                    ++*in_datagrams;
-                    socket_udp_deliver_info(cand, src_ip, src_port, data + UDP_HDR_SIZE,
-                                            payload_len, info);
-                    return 0;
+                    listener = cand;
+                    break;
                 }
                 continue;
             }
@@ -230,25 +332,76 @@ static int udp_rx_addr(net_addr_t src_ip, net_addr_t dst_ip, const uint8_t *data
             }
             return -1;
         }
+        if (!listener->connected && (listener->sockflags & SOCK_F_REUSEPORT)) {
+            listener = udp_reuseport_pick(listener, dst_ip, dst_port, src_ip, src_port);
+        }
+        if (net_group_refuses_rx(listener->group, src_ip, dst_ip, IP_PROTO_UDP, data, udp_len)) {
+            ++*in_errors;
+            return 0;
+        }
+        keep = udp_filter(listener, nh, (uint16_t)(data - nh + udp_len), data, udp_len);
+        if (keep < 0) {
+            ++*in_errors;
+            return 0;
+        }
         ++*in_datagrams;
-        socket_udp_deliver_info(listener, src_ip, src_port, data + UDP_HDR_SIZE, payload_len, info);
+        socket_udp_deliver_info(listener, src_ip, src_port, data + UDP_HDR_SIZE, (uint16_t)keep,
+                                info);
     }
     return 0;
 }
 
-void udp_refused(uint16_t local_port, uint32_t remote_ip, uint16_t remote_port)
+void udp_error(net_addr_t local, net_addr_t remote, net_addr_t offender, const uint8_t *data,
+               uint16_t len, const struct net_rxerror *error)
 {
+    uint16_t local_port, remote_port, udp_len;
+    unsigned option = remote.family == AF_INET6 ? SOCK_ERR_V6 : SOCK_ERR_V4;
+    struct socket *s = NULL;
     const udp_binding_t *b;
 
-    for (b = bindings; b; b = b->next) {
-        struct socket *s = b->sock;
+    if (len < UDP_HDR_SIZE) {
+        return;
+    }
+    local_port = read16be(data);
+    remote_port = read16be(data + 2);
+    udp_len = read16be(data + 4);
+    if (udp_len < UDP_HDR_SIZE) {
+        return;
+    }
+    for (b = udp_ports[local_port] ? bindings : NULL; b; b = b->next) {
+        struct socket *cand = b->sock;
 
-        if (b->port == local_port && s && s->connected && s->ns == ip_ns &&
-            net_addr_equal(s->remote_ip, net_addr4(remote_ip)) && s->remote_port == remote_port) {
-            s->so_error = ECONNREFUSED;
-            wq_wake(&s->waiters, WQ_DATA);
+        if (b->port != local_port || !cand || !socket_address_matches(cand, local)) {
+            continue;
+        }
+        if (cand->connected) {
+            if (net_addr_equal(cand->remote_ip, remote) && cand->remote_port == remote_port) {
+                s = cand;
+                break;
+            }
+        } else if (!s || (net_addr_any(s->local_ip) && !net_addr_any(cand->local_ip))) {
+            s = cand;
         }
     }
+    if (!s ||
+        (error->error == EMSGSIZE && option == SOCK_ERR_V4 && s->pmtudisc == IP_PMTUDISC_DONT)) {
+        return;
+    }
+    if (s->recverr & option) {
+        struct sock_dgram meta;
+        uint16_t size = len < udp_len ? len : udp_len;
+
+        k_memset(&meta, 0, sizeof(meta));
+        meta.src = remote;
+        meta.port = remote_port;
+        meta.info.dst = offender;
+        meta.error = *error;
+        sock_dgq_put(&s->errq, s->rcvbuf, &meta, data + UDP_HDR_SIZE, size - UDP_HDR_SIZE);
+    } else if (!s->connected || error->error != ECONNREFUSED) {
+        return;
+    }
+    s->so_error = (int)error->error;
+    wq_wake(&s->waiters, WQ_DATA);
 }
 
 /**
@@ -285,20 +438,72 @@ static int udp_route6(const struct socket *sock, net_addr_t *dst, const struct n
 }
 
 /**
+ * Choose the source of a datagram from `sock` to the IPv4 `dst` under the
+ * control messages `opt`, into `*from`, and the interface it must leave by,
+ * 0 for any, into `*oif`, as `udp_tx` says: IP_PKTINFO's interface, which
+ * must exist, else SO_BINDTODEVICE's; and its source, which must be this
+ * machine's, or with none the socket's bound address. Returns 0 or a
+ * negative errno. The caller holds net_lock.
+ */
+static int udp_route4(const struct socket *sock, net_addr_t dst, const struct net_txopt *opt,
+                      net_addr_t *from, int *oif)
+{
+    net_addr_t bound = sock->local_ip;
+
+    *oif = sock->bound_device;
+    if (opt && opt->ifindex) {
+        if (!netdev_by_index(opt->ifindex)) {
+            return -ENODEV;
+        }
+        *oif = opt->ifindex;
+    }
+    if (opt && opt->src.family == AF_INET && opt->src.v4 != 0) {
+        if (!net_addr_local(opt->src)) {
+            return -EINVAL;
+        }
+        bound = opt->src;
+    }
+    return net_addr_source(bound, dst, *oif, from);
+}
+
+/**
+ * Sum and send the IPv6 datagram of `len` bytes at `buf`, its UDP header
+ * first, from `from` to `dst` with the hop limit and class of the control
+ * messages `opt`, else the socket's, and its multicast loop, as `udp_tx`
+ * says. Returns what `ip6_tx_opts` returned. The caller holds net_lock.
+ */
+static int udp_tx6(const struct socket *sock, net_addr_t from, net_addr_t dst, uint8_t *buf,
+                   uint16_t len, const struct net_txopt *opt)
+{
+    uint16_t sum = ip6_checksum(from.v6, dst.v6, IP6_NH_UDP, buf, len);
+    int tclass = opt && opt->tclass >= 0 ? opt->tclass : sock->tclass6;
+    uint8_t hlim =
+        opt && opt->hlim >= 0 ? (uint8_t)opt->hlim : socket_hops6(sock, dst.v6, (int)dst.scope);
+
+    write16be(buf + 6, sum ? sum : 0xffff);
+    return ip6_tx_opts(from.v6, dst.v6, (int)dst.scope, IP6_NH_UDP, buf, len, hlim,
+                       IP6_TXF_TCLASS(tclass) | (sock->mloop6 ? IP6_TXF_LOOP : 0));
+}
+
+/**
  * The shared transmit buffer is filled and sent under `net_lock`, since a
  * sender in an interrupt must not enter it at the same time (net.h); a
  * datagram past it is built in a block of the caller's own, which IP
- * fragments. The datagram is sent in the socket's network namespace
- * (`ip_ns`).
+ * fragments. The datagram is routed, its source chosen, and sent in the
+ * socket's network namespace (`ip_ns`), judged by its cgroup (`ip_group`),
+ * with its mark (`ip_mark`) or the one SO_MARK's control message gave this
+ * send.
  */
 int udp_tx(const struct socket *sock, net_addr_t dst_ip, uint16_t dst_port, const uint8_t *payload,
            uint16_t plen, const struct net_txopt *opt)
 {
     const struct netns *was;
+    uint32_t was_mark;
+    uint8_t was_tos;
     uint16_t udp_len;
     uint32_t flags;
     uint8_t *buf = udp_tx_buf;
-    int r;
+    int r, oif = 0;
     net_addr_t from;
 
     if (plen > (dst_ip.family == AF_INET6 ? UDP6_PAYLOAD_MAX : UDP_PAYLOAD_MAX)) {
@@ -314,13 +519,20 @@ int udp_tx(const struct socket *sock, net_addr_t dst_ip, uint16_t dst_port, cons
     }
 
     flags = net_lock();
+    was = ip_ns;
+    was_mark = ip_mark;
+    was_tos = ip_tos;
+    ip_ns = sock->ns;
+    ip_mark = opt && opt->marked ? opt->mark : sock->mark;
 
     if (dst_ip.family == AF_INET6) {
         r = udp_route6(sock, &dst_ip, opt, &from);
     } else {
-        r = net_addr_source(sock->local_ip, dst_ip, sock->bound_device, &from);
+        r = udp_route4(sock, dst_ip, opt, &from, &oif);
     }
     if (r < 0) {
+        ip_ns = was;
+        ip_mark = was_mark;
         net_unlock(flags);
         if (buf != udp_tx_buf) {
             kfree(buf);
@@ -333,17 +545,9 @@ int udp_tx(const struct socket *sock, net_addr_t dst_ip, uint16_t dst_port, cons
     write16be(buf + 6, 0x0000);
     k_memcpy(buf + UDP_HDR_SIZE, payload, plen);
 
-    was = ip_ns;
-    ip_ns = sock->ns;
+    ip_group = sock->group;
     if (dst_ip.family == AF_INET6) {
-        uint16_t sum = ip6_checksum(from.v6, dst_ip.v6, IP6_NH_UDP, buf, udp_len);
-        int tclass = opt && opt->tclass >= 0 ? opt->tclass : sock->tclass6;
-        uint8_t hlim = opt && opt->hlim >= 0 ? (uint8_t)opt->hlim
-                                             : socket_hops6(sock, dst_ip.v6, (int)dst_ip.scope);
-
-        write16be(buf + 6, sum ? sum : 0xffff);
-        r = ip6_tx_opts(from.v6, dst_ip.v6, (int)dst_ip.scope, IP6_NH_UDP, buf, udp_len, hlim,
-                        IP6_TXF_TCLASS(tclass) | (sock->mloop6 ? IP6_TXF_LOOP : 0));
+        r = udp_tx6(sock, from, dst_ip, buf, udp_len, opt);
     } else {
         /* A source ip_tx_opts keeps is summed; one it chooses, for a
          * machine with no address, leaves 0, which says "no checksum". */
@@ -352,10 +556,15 @@ int udp_tx(const struct socket *sock, net_addr_t dst_ip, uint16_t dst_port, cons
 
             write16be(buf + 6, sum ? sum : 0xffff);
         }
-        r = ip_tx_opts(from.v4, dst_ip.v4, IP_PROTO_UDP, buf, udp_len, sock->ip_ttl, sock->pmtudisc,
-                       sock->bound_device);
+        ip_tos = opt && opt->tclass >= 0 ? (uint8_t)opt->tclass : sock->tos;
+        r = ip_tx_opts(from.v4, dst_ip.v4, IP_PROTO_UDP, buf, udp_len,
+                       opt && opt->hlim >= 0 ? (uint8_t)opt->hlim : sock->ip_ttl, sock->pmtudisc,
+                       oif);
+        ip_tos = was_tos;
     }
     ip_ns = was;
+    ip_mark = was_mark;
+    ip_group = NULL;
     if (r == 0 && dst_ip.family == AF_INET6) {
         net_mib6.udp6_out_datagrams++;
     } else if (r == 0) {
@@ -372,9 +581,10 @@ int udp_tx(const struct socket *sock, net_addr_t dst_ip, uint16_t dst_port, cons
 /** Deliver an IPv4 datagram through the common address-aware binding list,
  * after checking its checksum when the sender gave one; 0 says it gave
  * none, which IPv4 allows. */
-int udp_rx(uint32_t src, uint32_t dst, const uint8_t *data, uint16_t len)
+int udp_rx(const uint8_t *iph, const uint8_t *data, uint16_t len)
 {
     struct net_rxinfo info;
+    uint32_t src = read32be(iph + 12), dst = read32be(iph + 16);
 
     if (len >= UDP_HDR_SIZE && read16be(data + 6) != 0 && read16be(data + 4) >= UDP_HDR_SIZE &&
         read16be(data + 4) <= len && udp4_checksum(src, dst, data, read16be(data + 4)) != 0) {
@@ -383,10 +593,10 @@ int udp_rx(uint32_t src, uint32_t dst, const uint8_t *data, uint16_t len)
     }
 
     info.dst = net_addr4(dst);
-    info.ifindex = 0;
-    info.hlim = -1;
-    info.tclass = -1;
-    return udp_rx_addr(net_addr4(src), net_addr4(dst), data, len, &info);
+    info.ifindex = socket_rx_ifindex();
+    info.hlim = (int16_t)iph[8];
+    info.tclass = (int16_t)iph[1]; /* the type of service */
+    return udp_rx_addr(net_addr4(src), net_addr4(dst), iph, data, len, &info);
 }
 
 /** Verify IPv6's mandatory UDP checksum before looking up a binding. */
@@ -410,6 +620,6 @@ int udp6_rx(int ifindex, const uint8_t *ip6h, const uint8_t *data, uint16_t len)
     info.ifindex = (uint32_t)ifindex;
     info.hlim = (int16_t)ip6h[7];
     info.tclass = (int16_t)(((ip6h[0] & 0x0f) << 4) | (ip6h[1] >> 4));
-    return udp_rx_addr(net_addr6(src, (uint32_t)ifindex), net_addr6(dst, (uint32_t)ifindex), data,
-                       size, &info);
+    return udp_rx_addr(net_addr6(src, (uint32_t)ifindex), net_addr6(dst, (uint32_t)ifindex), ip6h,
+                       data, size, &info);
 }

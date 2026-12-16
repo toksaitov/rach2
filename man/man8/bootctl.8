@@ -1,4 +1,4 @@
-.Dd November 19, 2026
+.Dd December 17, 2026
 .Dt BOOTCTL 8
 .Os
 .Sh NAME
@@ -26,9 +26,17 @@
 .Nm
 .Cm rootimage Ar SPEC : Ns Ar /PATH
 .Nm
+.Cm image Op Ar SPEC : Ns Ar /PATH | Cm none
+.Nm
+.Cm generation Op Cm candidate | fallback | none
+.Nm
 .Cm booted
 .Nm
+.Cm checked Op Ar UUID Ns Op , Ns Ar UUID ...
+.Nm
 .Cm fsck Ar UUID Ns Op , Ns Ar UUID ...
+.Nm
+.Cm return
 .Nm
 .Fl -target Ar PARTITION COMMAND
 .Ar ...
@@ -37,6 +45,12 @@ The
 .Nm
 command manages the boot partition's kernel slots, menu, and saved and
 trial boot entries.
+On the NixOS system it is named
+.Ql rach2-bootctl ,
+since
+.Ql bootctl
+there is systemd's, and its messages still begin with
+.Ql bootctl: .
 It normally uses
 .Pa /dev/bootpart ,
 which only root may open.
@@ -125,6 +139,12 @@ An empty
 .Ql next_entry
 is reported as
 .Ql empty (a trial was consumed) .
+When the candidate has a root image
+.Pq Cm image ,
+the lines after them give its place and the block's other keys of it, which
+.Sx Root image
+describes:
+.Dl bootctl: root image: SPEC:/PATH
 When the menu slot has a trial root's entry, a line gives the image it
 boots:
 .Dl bootctl: trial root: SPEC:/PATH
@@ -132,6 +152,11 @@ When it has the block of recovery's check that
 .Cm fsck
 writes, a line gives the volumes and the time it was armed:
 .Dl bootctl: recovery's check: rach2.fsck=UUID[,UUID...], armed at SECONDS
+The keys of the check that
+.Cm booted
+arms for the next restart are given when the block has them:
+.Dl bootctl: rach2_fsck: armed-N
+.Dl bootctl: rach2_fsck_left: UUID[,UUID...]
 .Pp
 The
 .Ql bootctl: booted:
@@ -360,6 +385,47 @@ A trial root cannot commit or install a kernel, since its line has
 neither slot.
 Success is reported as:
 .Dl bootctl: armed: the next boot starts the candidate's kernel on SPEC:/PATH once; the boot after it takes the saved default
+.It Cm image Op Ar SPEC : Ns Ar /PATH | Cm none
+Make every boot of the candidate take the root image
+.Ar SPEC : Ns Ar /PATH ,
+in the forms of
+.Cm rootimage ,
+from the next boot on, or with
+.Cm none
+the root its entry names; without an operand, say which.
+.Sx Root image
+describes such a boot.
+The keys
+.Ql rach2_generation ,
+.Ql rach2_returns
+and
+.Ql recordfail ,
+which tell of the root there was before, are removed in the same write.
+A disk whose fixed menu was made before root images is refused until
+.Ql rach2-install --update
+has given it one that reads the key.
+Nothing is armed and the saved default stays: with
+.Ql saved_entry=fallback ,
+.Ql bootctl trial candidate
+boots the image once, and
+.Ql bootctl commit
+from it makes it the default.
+Success is reported as one of:
+.Dl bootctl: root image: SPEC:/PATH; the candidate boots it from the next boot on
+.Dl bootctl: root image: none; the candidate boots the root its entry names
+.It Cm generation Op Cm candidate | fallback | none
+Make the next boot of the candidate take the root image's record of that
+name
+.Pq Xr nix-init 8
+once, in place of the image's own; with
+.Cm none
+take that back, and without an operand report the key
+.Ql rach2_generation .
+.Xr rach2-generation 8
+runs this command, after it has written the record.
+Success is reported as one of:
+.Dl bootctl: generation: the next boot of the candidate takes the image's NAME once
+.Dl bootctl: generation: the next boot takes the image's own
 .It Cm booted
 Remove
 .Ql recordfail
@@ -382,8 +448,102 @@ or
 reaches user space.
 Nothing is written when the block has no
 .Ql recordfail .
+A candidate with a root image differs in two ways.
+On the fallback the mark stays, since it tells of the image, with the line:
+.Dl bootctl: booted: the candidate's root image did not come up; its mark stays, and the saved default boots the fallback
+On the image, where
+.Xr rach2-generation 8
+runs the command once the system has passed its checks, the empty
+.Ql rach2_generation
+and
+.Ql rach2_returns
+are removed in the same write, and then the menu slot's block of recovery's
+check, so that a later fault is checked at once.
 Success is reported as:
 .Dl bootctl: booted: recordfail cleared; the next boot takes the saved default
+.Pp
+On a boot whose line has
+.Ql rach2.slot=candidate
+or
+.Ql rach2.slot=fallback ,
+the command then looks for what the boot's mounts kept for
+.Xr e2fsck 8 :
+each ext2 volume of a partition
+.Pa /dev/disk Ns Ar N Ns Pa p Ns Ar M
+that
+.Pa /proc/mounts
+lists as
+.Ql rw
+and whose superblock has its error bit set, which the kernel's check at
+the mount sets when it kept orphan inodes, lost blocks or counts for
+e2fsck, and the root image of a boot whose line has
+.Ql rach2.rootimage= ,
+read in the file under
+.Pa /data ,
+when its file system is so.
+Such a volume works as it is, but its space stays taken and each mount
+checks all of it again, so the next restart, or the next start after a
+power cut, boots the recovery system once to run
+.Ql e2fsck -p
+on it, and restarts whatever that finds.
+The command writes a block like that of
+.Cm fsck ,
+whose first line is
+.Ql # bootctl fsck: armed at the next restart ,
+and sets
+.Ql rach2_fsck=armed-N ,
+the
+.Ar N Ns th
+run of the check in a row.
+The block acts when the environment block has that value, no
+.Ql next_entry
+and a saved default other than
+.Ql recovery ,
+so that a trial goes first and a repair is not interrupted, and changes the
+value to
+.Ql ran-N
+before it loads the kernel.
+Its line has
+.Ql rach2.fsck=UUID[,UUID...] ,
+.Ql rach2.fsckreturn
+and, for the root image,
+.Ql rach2.fsckimage=UUID:/PATH ,
+the UUID of the data partition
+.Pq Xr recovery 7 .
+Recovery ends the run with
+.Cm checked .
+A run the power cut off leaves
+.Ql ran-N ,
+and the next boot arms run
+.Ar N No + 1 ;
+after three such runs the volumes are left as below.
+A boot whose mounts kept nothing removes
+.Ql rach2_fsck .
+The command reports:
+.Dl bootctl: booted: the last stop left something for e2fsck on UUIDS; the next restart runs recovery's e2fsck -p first
+A volume the check left with faults is listed in
+.Ql rach2_fsck_left ,
+and no run is armed for it, nor for the image on it, until a boot finds its
+error bit clear, after a person has run
+.Ql e2fsck -f -y
+on it from recovery:
+.Dl bootctl: /dev/diskNpM: recovery's check left faults on it; from recovery, run e2fsck -f -y on it
+A check that cannot be armed is reported, and the command's status is that
+of the mark.
+.It Cm checked Op Ar UUID Ns Op , Ns Ar UUID ...
+End a run of the check that
+.Cm booted
+armed: remove
+.Ql rach2_fsck
+and add the volumes named, which the run left with faults, to
+.Ql rach2_fsck_left ,
+in one write.
+Recovery's
+.Xr init 8
+runs it when the run has ended.
+It reports:
+.Dl bootctl: checked: every volume is mended
+.Dl bootctl: checked: e2fsck -p left faults on UUIDS; it is not run again for them
 .It Cm fsck Ar UUID Ns Op , Ns Ar UUID ...
 Boot the recovery system once to run
 .Ql e2fsck -p
@@ -417,9 +577,90 @@ which the slot consumes as it consumes
 It refuses while the slot's earlier entry was armed less than an hour
 ago, or at a time the clock has not reached, so that a fault the check
 does not mend cannot keep the machine restarting.
+On the fallback of a machine whose root image did not come up, the command
+also lets the candidate boot that image again after the check, as
+.Cm return
+does, and such rounds are bounded by their count, three between two boots
+of the image that came up, and not by the hour:
+.Dl bootctl: return: the candidate boots its root image again after the check, time N of 3
 Success is reported as:
 .Dl bootctl: armed: the next boot runs recovery's e2fsck -p on UUIDS once and restarts; the boot after it takes the saved default
+.It Cm return
+On the fallback, check the root image that did not come up and let the
+candidate boot it again.
+.Xr init 8
+runs this command at each boot of the fallback, after it has found every
+volume clean, and restarts the machine when it succeeds.
+It acts when the block names an image and has
+.Ql recordfail ,
+the saved default is
+.Ql candidate ,
+no trial is armed, and the ext2 file system in the image, at
+.Pa /data/PATH ,
+has its error bit set, as the kernel leaves one whose check at the mount
+stopped at a fault.
+It runs
+.Ql /sbin/e2fsck -p
+on the file, and on status 0 or 1 removes the mark.
+It does so once between two boots of the image that came up, so that a
+system that breaks its image at each boot leaves the machine on the
+fallback.
+Success is reported as:
+.Dl bootctl: return: /data/PATH is mended; the candidate boots it again
 .El
+.Ss Root image
+The candidate can boot a system whose root is an ext2 image on the data
+partition, as a NixOS system is installed
+.Pq Xr nix-init 8 ,
+while the fallback keeps the root partition.
+The image's place is the key
+.Ql rach2_rootimage
+of the environment block, and no text of the menu slot, so that no other
+command removes it:
+.Cm config
+may replace or empty the menu, and
+.Cm kernel ,
+.Cm trial ,
+.Cm cancel
+and
+.Cm commit
+choose the kernel and the entry as they do without an image.
+Each candidate entry of the fixed menu calls its function
+.Ql rach2_candidate ,
+which marks the boot as failed before the kernel is loaded and puts on the
+boot line:
+.Bl -tag -width Ds
+.It Ql rach2.rootimage=SPEC:/PATH
+The image, which the kernel takes in place of the line's
+.Ql rach2.root= .
+The mark is
+.Ql recordfail=1 ,
+and while it stays the saved default of
+.Ql candidate
+boots
+.Ql fallback .
+.It Ql rach2.generation=NAME
+Only when
+.Ql rach2_generation
+has a value: the image's other record for this boot.
+The entry empties the key first, and the mark is
+.Ql recordfail=generation ,
+with which the next boot is the candidate's still, with the image's own
+record.
+.El
+.Pp
+So a generation that does not come up gives way to the one that ran before
+it, and an image that does not come up gives way to the fallback.
+The fallback needs nothing of the data partition to start.
+It returns to the image by itself when
+.Cm fsck
+or
+.Cm return
+mended what a power cut left, and otherwise stays;
+.Ql bootctl trial candidate
+then boots the image once.
+The returns since the image last came up are counted in
+.Ql rach2_returns .
 .Sh EXAMPLES
 Install a kernel from the running system, reboot to try it, then inspect
 and commit it:
@@ -430,6 +671,17 @@ and commit it:
 Boot a root image on the data partition once, from the installed root:
 .Dl bootctl rootimage GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,6:/trial/root.img
 .Dl reboot
+.Pp
+Make the candidate boot a root image from now on, trying it once before it
+is the default:
+.Dl bootctl fallback
+.Dl bootctl env saved_entry fallback
+.Dl bootctl image GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,6:/nixos/root.ext2
+.Dl bootctl trial candidate
+.Dl reboot
+.Pp
+then, on the image's system once it has passed its checks:
+.Dl rach2-bootctl commit
 .Sh DIAGNOSTICS
 A kernel file that cannot be opened or read is reported as
 .Ql bootctl: cannot open 'FILE'
@@ -470,6 +722,18 @@ and a menu that would not fit with
 with no such entry reports
 .Ql bootctl: the menu has no trial root; stage one with `bootctl rootimage SPEC:/PATH` .
 .Pp
+.Cm image
+on a disk with an older menu reports:
+.Dl bootctl: this disk's menu was made before root images; rach2-install --update gives it one that boots them
+.Cm generation
+on a candidate with no image reports:
+.Dl bootctl: the candidate has no root image; name one with `bootctl image SPEC:/PATH`
+.Cm return
+says why the fallback stays:
+.Dl bootctl: return: the root image did not come up, and its file system has no error; the fallback stays, and `bootctl trial candidate` boots the image once
+.Dl bootctl: return: the root image did not come up, and it was tried again already; the fallback stays, and `bootctl trial candidate` boots the image once
+.Dl bootctl: return: e2fsck -p of /data/PATH: status N; the fallback stays
+.Pp
 Menu refusals include
 .Ql bootctl: 'FILE' is empty ,
 .Ql bootctl: 'FILE' is N bytes and the menu slot has N ,
@@ -492,4 +756,6 @@ as the machine's own boot partition.
 .Xr desktopctl 1 ,
 .Xr disk 7 ,
 .Xr recovery 7 ,
+.Xr nix-init 8 ,
+.Xr rach2-generation 8 ,
 .Xr rach2-install 8

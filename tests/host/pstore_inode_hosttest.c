@@ -10,6 +10,9 @@ static int64_t clock_sec = 12;
 
 static struct vfs_mount shared;
 
+/** vfs.c's string for the root of a file system. */
+const char vfs_text_root[] = "/";
+
 /** Install the shared superblock for the first mount. */
 struct vfs_mount *vfs_kernel_mount(const struct vfs_type *t, void *node, uint32_t flags)
 {

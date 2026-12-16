@@ -50,6 +50,7 @@
 #include "../ip6/icmp6.h"
 #include "../../mm/kheap.h"
 #include "../socket/raw.h"
+#include "../socket/socket.h"
 
 /* The echo reply being sent and the kernel's request, each sized for one
  * frame's datagram; a larger one is built in a block of the heap. */
@@ -171,23 +172,57 @@ void icmp_count_out(uint8_t type)
 }
 
 /**
- * Pass a port unreachable to UDP: the datagram it quotes says which of this
- * machine's ports sent it and to which peer. A quote too short to hold the
- * ports, or of another protocol, is ignored.
+ * Deliver an ICMP error quoting UDP or ICMP. The quoted source must be
+ * the destination of the error, and the quote must start with the first
+ * fragment and include the first eight bytes after the IP header.
  */
-static void icmp_refused(const uint8_t *data, uint16_t len)
+static void icmp_socket_error(uint32_t src, uint32_t dst, const uint8_t *data, uint16_t len)
 {
+    static const unsigned errors[] = {ENETUNREACH,  EHOSTUNREACH, ENOPROTOOPT,  ECONNREFUSED,
+                                      EMSGSIZE,     EOPNOTSUPP,   ENETUNREACH,  EHOSTDOWN,
+                                      ENONET,       ENETUNREACH,  EHOSTUNREACH, ENETUNREACH,
+                                      EHOSTUNREACH, EHOSTUNREACH, EHOSTUNREACH, EHOSTUNREACH};
     const uint8_t *q = data + 8;
+    struct sock_dgram quote;
+    struct net_rxerror *err = &quote.error;
     uint16_t ihl;
+    uint8_t type = data[0], code = data[1];
+    net_addr_t local;
 
-    if (len < 8 + 20) {
+    if (len < 8 + IP_HDR_SIZE || (q[0] >> 4) != 4) {
         return;
     }
     ihl = (uint16_t)((q[0] & 0x0F) * 4);
-    if (ihl < 20 || len < 8 + ihl + 4 || q[9] != IP_PROTO_UDP) {
+    if (ihl < IP_HDR_SIZE || len < 8 + ihl + 8 || (read16be(q + 6) & IP_FRAG_OFFSET) != 0 ||
+        read32be(q + 12) != dst) {
         return;
     }
-    udp_refused(read16be(q + ihl), read32be(q + 16), read16be(q + ihl + 2));
+    if (q[9] != IP_PROTO_UDP && q[9] != IP_PROTO_ICMP) {
+        return;
+    }
+    k_memset(&quote, 0, sizeof(quote));
+    err->origin = NET_ERR_ICMP;
+    err->type = type;
+    err->code = code;
+    err->error = EHOSTUNREACH;
+    if (type == ICMP_UNREACHABLE && code < sizeof(errors) / sizeof(errors[0])) {
+        err->error = errors[code];
+        if (code == ICMP_FRAG_NEEDED) {
+            err->info = read16be(data + 6);
+        }
+    } else if (type == ICMP_PARAM_PROBLEM) {
+        err->error = EPROTO;
+        err->info = data[4];
+    }
+    local = net_addr4(dst);
+    quote.src = net_addr4(read32be(q + 16));
+    quote.info.dst = net_addr4(src);
+    if (q[9] == IP_PROTO_UDP) {
+        udp_error(local, quote.src, quote.info.dst, q + ihl, (uint16_t)(len - 8 - ihl), err);
+    } else {
+        quote.info.ifindex = socket_rx_ifindex();
+        raw_icmp_error(local, &quote, q + ihl, (uint16_t)(len - 8 - ihl));
+    }
 }
 
 /**
@@ -196,6 +231,8 @@ static void icmp_refused(const uint8_t *data, uint16_t len)
  * The credit grows by a tick each tick, up to the burst, and an error costs
  * a second of it. Linux keeps a credit for each peer; this one is the
  * machine's, so a peer that spends it delays the errors to every other.
+ * Fragmentation needed is never limited, as Linux's icmpv4_mask_allow
+ * leaves it out, since path MTU discovery through a router waits on it.
  */
 static int icmp_error_allowed(void)
 {
@@ -214,21 +251,41 @@ static int icmp_error_allowed(void)
     return 1;
 }
 
-/** Send the error of `type` and `code` about `dgram`, `len` bytes, to its
- * source, as `icmp_unreachable` says. */
-static void icmp_error(uint8_t type, uint8_t code, const uint8_t *dgram, uint16_t len)
+/** Whether the datagram `dgram` of `len` bytes is an ICMP error, of a type
+ * RFC 1122 forbids an answer to: destination unreachable, source quench,
+ * redirect, time exceeded, parameter problem, or a type past the last
+ * Linux knows, which it treats as one. */
+static int icmp_is_error(const uint8_t *dgram, uint16_t len)
+{
+    uint16_t hdr = (uint16_t)((dgram[0] & 0x0F) * 4);
+    uint8_t type;
+
+    if (dgram[9] != IP_PROTO_ICMP || len < hdr + 1u) {
+        return 0;
+    }
+    type = dgram[hdr];
+    return type == ICMP_UNREACHABLE || type == 4 || type == 5 || type == ICMP_TIME_EXCEEDED ||
+           type == 12 || type > 18;
+}
+
+/** Send the error of `type` and `code`, whose bytes 4 to 7 are `info`,
+ * about `dgram`, `len` bytes, to its source, as `icmp_unreachable` says. */
+static void icmp_error(uint8_t type, uint8_t code, uint32_t info, const uint8_t *dgram,
+                       uint16_t len)
 {
     uint32_t src = read32be(dgram + 12);
     uint16_t quote = len < ICMP_QUOTE_MAX ? len : ICMP_QUOTE_MAX;
 
     if (src == 0 || (src & 0xF0000000u) == 0xE0000000u || netdev_is_broadcast(src) ||
-        (!ip_is_local(src) && !icmp_error_allowed())) {
+        (read16be(dgram + 6) & IP_FRAG_OFFSET) != 0 || icmp_is_error(dgram, len) ||
+        (!ip_is_local(src) && !(type == ICMP_UNREACHABLE && code == ICMP_FRAG_NEEDED) &&
+         !icmp_error_allowed())) {
         return;
     }
     icmp_error_buf[0] = type;
     icmp_error_buf[1] = code;
     write16be(icmp_error_buf + 2, 0);
-    write32be(icmp_error_buf + 4, 0);
+    write32be(icmp_error_buf + 4, info);
     k_memcpy(icmp_error_buf + 8, dgram, quote);
     write16be(icmp_error_buf + 2, ip_checksum(icmp_error_buf, (uint16_t)(8 + quote)));
     if (ip_tx(src, IP_PROTO_ICMP, icmp_error_buf, (uint16_t)(8 + quote), IP_TTL_DEFAULT) == 0) {
@@ -238,12 +295,17 @@ static void icmp_error(uint8_t type, uint8_t code, const uint8_t *dgram, uint16_
 
 void icmp_unreachable(const uint8_t *dgram, uint16_t len, uint8_t code)
 {
-    icmp_error(ICMP_UNREACHABLE, code, dgram, len);
+    icmp_error(ICMP_UNREACHABLE, code, 0, dgram, len);
 }
 
 void icmp_time_exceeded(const uint8_t *dgram, uint16_t len, uint8_t code)
 {
-    icmp_error(ICMP_TIME_EXCEEDED, code, dgram, len);
+    icmp_error(ICMP_TIME_EXCEEDED, code, 0, dgram, len);
+}
+
+void icmp_frag_needed(const uint8_t *dgram, uint16_t len, uint32_t mtu)
+{
+    icmp_error(ICMP_UNREACHABLE, ICMP_FRAG_NEEDED, mtu & 0xFFFFu, dgram, len);
 }
 
 /**
@@ -278,19 +340,24 @@ static void ping_answer(uint32_t src_ip, const uint8_t *src6, uint16_t id, uint1
  * An echo request is copied whole, its type changed to reply and its
  * checksum recomputed; one past a frame, which came in fragments, is
  * answered from a block of the heap, and in fragments, or not at all with
- * no memory. A fragmentation-needed report shorter than 36 bytes, the ICMP
- * header, a 20-byte IP header and eight bytes of the segment, is ignored.
+ * no memory. A bad checksum is counted and discarded. A fragmentation-needed
+ * report shorter than 36 bytes, the ICMP header, a 20-byte IP header and
+ * eight bytes of the segment, is ignored.
  */
 void icmp_rx(uint32_t src_ip, uint32_t dst_ip, uint8_t ttl, const uint8_t *data, uint16_t len)
 {
     net_mib.icmp_in_msgs++;
-    if (len < 8) {
+    if (len < 8 || ip_checksum(data, len) != 0) {
         net_mib.icmp_in_errors++;
         return;
     }
 
     if (data[0] == ICMP_UNREACHABLE) {
         net_mib.icmp_in_dest_unreachs++;
+    }
+    if (data[0] == ICMP_UNREACHABLE || data[0] == ICMP_TIME_EXCEEDED ||
+        data[0] == ICMP_PARAM_PROBLEM) {
+        icmp_socket_error(src_ip, dst_ip, data, len);
     }
     if (data[0] == ICMP_ECHO_REQUEST) {
         uint8_t *reply = len > sizeof(icmp_reply_buf) ? kmalloc(len) : icmp_reply_buf;
@@ -312,8 +379,6 @@ void icmp_rx(uint32_t src_ip, uint32_t dst_ip, uint8_t ttl, const uint8_t *data,
         }
     } else if (data[0] == ICMP_UNREACHABLE && data[1] == ICMP_FRAG_NEEDED && len >= 36) {
         icmp_too_big(data, len);
-    } else if (data[0] == ICMP_UNREACHABLE && data[1] == ICMP_PORT_UNREACH) {
-        icmp_refused(data, len);
     } else if (data[0] == ICMP_ECHO_REPLY) {
         uint16_t id = read16be(data + 4);
         uint16_t seq = read16be(data + 6);

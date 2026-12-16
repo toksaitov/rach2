@@ -1,4 +1,4 @@
-.Dd November 10, 2026
+.Dd December 16, 2026
 .Dt STAT 2
 .Os
 .Sh NAME
@@ -163,6 +163,7 @@ gives it and
 .Xr name_to_handle_at 2
 writes, as Linux does; a file of
 .Pa /dev ,
+.Pa /dev/pts ,
 .Pa /proc
 or
 .Pa /sys
@@ -173,7 +174,13 @@ the id is that of the mount the descriptor was opened through, even when
 another mount now covers its path.
 A descriptor of no mount, a pipe, a socket or an anonymous one, gets no
 .Dv STATX_MNT_ID .
-It reports no birth time and no attributes.
+It reports no birth time and one attribute,
+.Dv STATX_ATTR_MOUNT_ROOT ,
+0x2000, in
+.Va stx_attributes_mask
+always and in
+.Va stx_attributes
+for the root of a mount.
 It also accepts
 .Dv AT_STATX_FORCE_SYNC
 and
@@ -371,6 +378,7 @@ The named device nodes have these major and minor numbers:
 .It Pa full Ta 1 Ta 7
 .It Pa random Ta 1 Ta 8
 .It Pa urandom Ta 1 Ta 9
+.It Pa kmsg Ta 1 Ta 11
 .It Pa tty Ta 5 Ta 0
 .It Pa console Ta 5 Ta 1
 .It Pa ptmx Ta 5 Ta 2
@@ -379,8 +387,8 @@ The named device nodes have these major and minor numbers:
 .It Pa disk0 Ta 240 Ta 1
 .It Pa bootlog Ta 240 Ta 2
 .It Pa grubcore Ta 240 Ta 3
-.It Pa loop0 No through Pa loop3 Ta 240 Ta 32 through 35
-.It Pa loop-control Ta 240 Ta 36
+.It Pa loop0 No through Pa loop3 Ta 7 Ta 0 through 3
+.It Pa loop-control Ta 10 Ta 237
 .It Pa framefail Ta 240 Ta 37
 .It Pa screenlog Ta 240 Ta 38
 .El

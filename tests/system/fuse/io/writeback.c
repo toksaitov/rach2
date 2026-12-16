@@ -1,0 +1,549 @@
+/*
+ * Check FUSE's writeback cache from process 1 (check.c): writes kept in
+ * pages and written back by fsync, close, the dirty limit and reclaim, a
+ * failed write-back reported once, a truncation of dirty pages, and the
+ * daemon's death with a page dirty. The daemon is a child that counts what
+ * reaches it in memory it shares with init.
+ */
+
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/uio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "io.h"
+
+#define WPLACE  "/w"  /* the mount of the writeback cache */
+#define W_START 8192u /* the bytes "w" has at the daemon at first */
+
+/* The free memory, in KiB, below which the child of `use_memory` stops,
+ * well under reclaim's low mark of a sixteenth of memory. */
+#define FREE_FLOOR_KB 3072L
+
+static int wdev = -1;
+
+/* A request, up to a WRITE of MAX_WRITE bytes, and a READ's answer. */
+static union {
+    struct fuse_in in;
+    unsigned char wire[WIRE_MAX];
+} wreq;
+static unsigned char wbody[MAX_WRITE];
+
+/** The byte of "w" at `at` as the daemon first serves it. */
+static unsigned char wpattern(uint32_t at)
+{
+    return (unsigned char)(at * 13u + 5u);
+}
+
+/** Whether the `len` bytes at `p` are all zero. */
+static int zero(const volatile unsigned char *p, uint32_t len)
+{
+    uint32_t i;
+
+    for (i = 0; i < len && !p[i]; i++) {
+    }
+    return i == len;
+}
+
+/** Answer `in` with `error`, or with `len` bytes of `body`. */
+static void wanswer(const struct fuse_in *in, int error, const void *body, uint32_t len)
+{
+    struct fuse_out out;
+    struct iovec iov[2];
+
+    if (error) {
+        len = 0;
+    }
+    out.len = sizeof(out) + len;
+    out.error = error;
+    out.unique = in->unique;
+    iov[0].iov_base = &out;
+    iov[0].iov_len = sizeof(out);
+    iov[1].iov_base = (void *)(uintptr_t)body;
+    iov[1].iov_len = len;
+    require(writev(wdev, iov, 2) == (ssize_t)out.len || in->opcode == FUSE_RELEASE,
+            "answer a writeback request");
+}
+
+/** Fill `a` with the attributes the daemon has for node `id`. */
+static void wattrs(uint64_t id, struct fuse_attr *a)
+{
+    memset(a, 0, sizeof(*a));
+    a->ino = id;
+    a->nlink = 1;
+    a->blksize = 4096;
+    a->mode = 0100644;
+    if (id == FUSE_ROOT) {
+        a->mode = 0040755;
+        a->nlink = 2;
+    } else if (id == NODE_W) {
+        a->size = sh->wb_size;
+        a->mtime = sh->wb_mtime;
+    } else if (id == NODE_B) {
+        a->size = sh->big_size;
+    }
+}
+
+/** INIT: minor 40, larger writes and the writeback cache. */
+static void w_init(const struct fuse_in *in)
+{
+    struct fuse_init_in init;
+    struct init_out out;
+
+    memset(&init, 0, sizeof(init));
+    memcpy(&init, in + 1,
+           in->len - sizeof(*in) < sizeof(init) ? in->len - sizeof(*in) : sizeof(init));
+    sh->wb_offered = (init.flags & FUSE_WRITEBACK) != 0;
+    memset(&out, 0, sizeof(out));
+    out.major = FUSE_MAJOR;
+    out.minor = 40;
+    out.max_readahead = init.max_readahead;
+    out.flags = FUSE_BIG_WRITES | FUSE_MAX_PAGES | FUSE_WRITEBACK;
+    out.max_write = MAX_WRITE;
+    out.max_pages = MAX_PAGES;
+    out.time_gran = 1;
+    wanswer(in, 0, &out, sizeof(out));
+}
+
+/** LOOKUP of "w" or "big" in the root, with attributes valid for no time,
+ * so that each stat asks the daemon. */
+static void w_lookup(const struct fuse_in *in)
+{
+    const char *name = (const char *)(in + 1);
+    struct fuse_entry_out out;
+    uint64_t id = !strcmp(name, "w") ? NODE_W : !strcmp(name, "big") ? NODE_B : 0;
+
+    if (in->nodeid != FUSE_ROOT || !id) {
+        wanswer(in, -ENOENT, NULL, 0);
+        return;
+    }
+    memset(&out, 0, sizeof(out));
+    out.nodeid = id;
+    out.generation = 1;
+    out.entry_valid = 100000;
+    wattrs(id, &out.attr);
+    wanswer(in, 0, &out, sizeof(out));
+}
+
+/** GETATTR, or SETATTR, which cuts or grows the daemon's file, zeros past
+ * a cut, and sets its modification time. */
+static void w_attr(const struct fuse_in *in)
+{
+    struct fuse_attr_out out;
+    struct fuse_setattr_in set;
+
+    if (in->opcode == FUSE_SETATTR) {
+        memcpy(&set, in + 1, sizeof(set));
+        if ((set.valid & FUSE_ATTR_SIZE) && in->nodeid == NODE_W) {
+            require(set.size <= W_SIZE, "a size w can hold");
+            memset((void *)(sh->wb + set.size), 0, W_SIZE - set.size);
+            sh->wb_size = (uint32_t)set.size;
+            sh->wb_setsize++;
+        } else if (set.valid & FUSE_ATTR_SIZE) {
+            sh->big_size = set.size;
+        }
+        if ((set.valid & FUSE_ATTR_MTIME) && in->nodeid == NODE_W) {
+            sh->wb_mtime = set.mtime;
+            sh->wb_settimes++;
+        }
+    }
+    memset(&out, 0, sizeof(out));
+    wattrs(in->nodeid, &out.attr);
+    wanswer(in, 0, &out, sizeof(out));
+}
+
+/** READ of "w" from its bytes, or of "big" as zeros, up to the size. */
+static void w_read(const struct fuse_in *in)
+{
+    struct fuse_io_in io;
+    uint64_t size = in->nodeid == NODE_W ? sh->wb_size : sh->big_size;
+    uint32_t len = 0;
+
+    memcpy(&io, in + 1, sizeof(io));
+    require(io.size <= MAX_WRITE, "READ within MAX_WRITE");
+    if (io.offset < size) {
+        len = size - io.offset < io.size ? (uint32_t)(size - io.offset) : io.size;
+    }
+    if (in->nodeid == NODE_W) {
+        sh->wb_reads++;
+        memcpy(wbody, (const void *)(sh->wb + io.offset), len);
+    } else {
+        sh->big_reads++;
+        memset(wbody, 0, len);
+    }
+    wanswer(in, 0, wbody, len);
+}
+
+/** WRITE of "w" into its bytes, refused with EIO when the case asks, or of
+ * "big", whose bytes are counted. */
+static void w_write(const struct fuse_in *in)
+{
+    struct fuse_io_in io;
+    struct write_out out = {0, 0};
+    int cached;
+
+    memcpy(&io, in + 1, sizeof(io));
+    require(in->len == sizeof(*in) + sizeof(io) + io.size, "a WRITE's length");
+    cached = (io.io_flags & FUSE_WRITE_CACHE) != 0;
+    out.size = io.size;
+    if (in->nodeid == NODE_B) {
+        sh->big_writes += cached;
+        sh->big_bytes += io.size;
+        if (io.offset + io.size > sh->big_size) {
+            sh->big_size = io.offset + io.size;
+        }
+        wanswer(in, 0, &out, sizeof(out));
+        return;
+    }
+    sh->wb_writes += cached;
+    sh->wb_plain += !cached;
+    if (sh->wb_fail) {
+        wanswer(in, -EIO, NULL, 0);
+        return;
+    }
+    require(io.offset + io.size <= W_SIZE, "a WRITE w can hold");
+    memcpy((void *)(sh->wb + io.offset), (const char *)(in + 1) + sizeof(io), io.size);
+    if (io.offset + io.size > sh->wb_end) {
+        sh->wb_end = (uint32_t)(io.offset + io.size);
+    }
+    if (io.offset + io.size > sh->wb_size) {
+        sh->wb_size = (uint32_t)(io.offset + io.size);
+    }
+    wanswer(in, 0, &out, sizeof(out));
+}
+
+/** Answer the requests that carry no data of their own. */
+static void w_other(const struct fuse_in *in)
+{
+    struct open_out open;
+    struct fuse_statfs_out statfs;
+
+    switch (in->opcode) {
+    case FUSE_OPEN:
+        memset(&open, 0, sizeof(open));
+        open.fh = in->nodeid;
+        wanswer(in, 0, &open, sizeof(open));
+        break;
+    case FUSE_STATFS:
+        memset(&statfs, 0, sizeof(statfs));
+        statfs.bsize = 4096;
+        statfs.namelen = 255;
+        wanswer(in, 0, &statfs, sizeof(statfs));
+        break;
+    case FUSE_FSYNC:
+        sh->wb_fsync_size = sh->wb_size;
+        wanswer(in, 0, NULL, 0);
+        break;
+    case FUSE_FLUSH:
+    case FUSE_RELEASE:
+        wanswer(in, 0, NULL, 0);
+        break;
+    case FUSE_FORGET:
+    case FUSE_BATCH_FORGET:
+    case FUSE_INTERRUPT:
+        break;
+    default:
+        wanswer(in, -ENOSYS, NULL, 0);
+        break;
+    }
+}
+
+/** Serve the writeback mount until its connection ends. */
+static void wserve(void)
+{
+    const struct fuse_in *in = &wreq.in;
+
+    for (;;) {
+        ssize_t n = read(wdev, wreq.wire, sizeof(wreq));
+
+        if (n < 0 && errno == ENODEV) {
+            _exit(0);
+        }
+        require(n >= (ssize_t)sizeof(*in) && in->len == (size_t)n, "read a writeback request");
+        if (in->opcode < 64) {
+            sh->ops[in->opcode]++;
+        }
+        if (in->opcode == FUSE_INIT) {
+            w_init(in);
+        } else if (in->opcode == FUSE_LOOKUP) {
+            w_lookup(in);
+        } else if (in->opcode == FUSE_GETATTR || in->opcode == FUSE_SETATTR) {
+            w_attr(in);
+        } else if (in->opcode == FUSE_READ) {
+            w_read(in);
+        } else if (in->opcode == FUSE_WRITE) {
+            w_write(in);
+        } else {
+            w_other(in);
+        }
+    }
+}
+
+/** Writes go into pages and stay there until fsync: a write into part of a
+ * page within the file reads the page first, and one that covers a page or
+ * begins past the end reads nothing; the kernel keeps the size, which the
+ * daemon's attributes do not replace; fsync sends the dirty pages in a
+ * WRITE flagged FUSE_WRITE_CACHE for each run of them, before FSYNC, and
+ * the times by SETATTR. */
+static void check_kept(void)
+{
+    static unsigned char want[W_SIZE], got[W_SIZE];
+    struct stat st;
+    uint32_t reads = sh->wb_reads, writes = sh->ops[FUSE_WRITE], i;
+    int fd = open(WPLACE "/w", O_RDWR);
+
+    require(fd >= 0, "open w");
+    require(sh->wb_offered, "INIT offers FUSE_WRITEBACK_CACHE");
+    for (i = 0; i < W_START; i++) {
+        want[i] = wpattern(i);
+    }
+    memset(want + 1000, 'A', 100);
+    require(pwrite(fd, want + 1000, 100, 1000) == 100, "write part of a page");
+    require(sh->wb_reads == reads + 1, "a write into part of a page reads it first");
+    memset(want + 8192, 'B', 4096);
+    require(pwrite(fd, want + 8192, 4096, 8192) == 4096 && sh->wb_reads == reads + 1,
+            "a write of a whole page reads nothing");
+    memcpy(want + 20000, "tail-bytes", 10);
+    require(pwrite(fd, want + 20000, 10, 20000) == 10 && sh->wb_reads == reads + 1,
+            "a write past the end reads nothing");
+    require(fstat(fd, &st) == 0 && st.st_size == 20010 && sh->wb_size == W_START,
+            "the kernel keeps the size it wrote");
+    require(sh->ops[FUSE_WRITE] == writes, "the writes stay in the pages");
+    require(pread(fd, got, 20010, 0) == 20010 && !memcmp(got, want, 20010),
+            "a read gives the pages written and zeros between");
+    require(sh->ops[FUSE_WRITE] == writes, "a read writes nothing back");
+    require(fsync(fd) == 0, "fsync w");
+    require(sh->wb_size == 20010 && !memcmp((const void *)sh->wb, want, 20010),
+            "fsync writes the pages back");
+    require(sh->wb_writes == 3 && sh->wb_plain == 0,
+            "in a WRITE flagged FUSE_WRITE_CACHE for each run of dirty pages");
+    require(sh->wb_fsync_size == 20010, "before FSYNC");
+    require(sh->wb_settimes >= 1 && fstat(fd, &st) == 0 && (uint64_t)st.st_mtime == sh->wb_mtime,
+            "and the times by SETATTR");
+    require(close(fd) == 0, "close w");
+    dprintf(1, "fuse io: writes kept in pages and written back passed\n");
+}
+
+/** A write-back the daemon refuses: fsync reports it once to each
+ * description, and close reports a later one, once, which fsync of each
+ * other description reports too, as Linux's error sequence does. */
+static void check_errors(void)
+{
+    static unsigned char page[4096];
+    int fd = open(WPLACE "/w", O_RDWR), other = open(WPLACE "/w", O_RDWR);
+
+    require(fd >= 0 && other >= 0, "open w twice");
+    memset(page, 'C', sizeof(page));
+    sh->wb_fail = 1;
+    require(pwrite(fd, page, sizeof(page), 0) == sizeof(page), "a write the daemon will refuse");
+    require(fsync(fd) == -1 && errno == EIO, "fsync reports the failed write-back");
+    require(fsync(fd) == 0, "once");
+    require(fsync(other) == -1 && errno == EIO, "and once to each description");
+    require(fsync(other) == 0, "once to the other too");
+    require(pwrite(fd, page, sizeof(page), 4096) == sizeof(page), "another write to refuse");
+    require(close(fd) == -1 && errno == EIO, "close reports the failed write-back");
+    sh->wb_fail = 0;
+    require(fsync(other) == -1 && errno == EIO, "which fsync of another description sees");
+    require(close(other) == 0, "close reports it once");
+    dprintf(1, "fuse io: a failed write-back reported once passed\n");
+}
+
+/** A truncation within dirty pages: SETATTR cuts the daemon's file with no
+ * WRITE before it, the pages past the cut go, the rest of the page it falls
+ * in reads as zeros, and no WRITE reaches past it later. */
+static void check_truncation(void)
+{
+    static unsigned char pages[3 * 4096], got[8192];
+    struct stat st;
+    uint32_t setsize = sh->wb_setsize, writes;
+    int fd = open(WPLACE "/w", O_RDWR);
+
+    memset(pages, 'E', sizeof(pages));
+    require(fd >= 0 && pwrite(fd, pages, sizeof(pages), 0) == sizeof(pages), "write three pages");
+    writes = sh->ops[FUSE_WRITE];
+    sh->wb_end = 0;
+    require(ftruncate(fd, 5000) == 0, "cut w within its dirty pages");
+    require(sh->wb_setsize == setsize + 1 && sh->wb_size == 5000 && sh->ops[FUSE_WRITE] == writes,
+            "SETATTR cuts the daemon's file, with no WRITE first");
+    require(fstat(fd, &st) == 0 && st.st_size == 5000, "the size kept is the cut's");
+    require(ftruncate(fd, 8192) == 0 && pread(fd, got, 8192, 0) == 8192, "grow w again and read");
+    require(!memcmp(got, pages, 5000) && zero(got + 5000, 8192 - 5000),
+            "the bytes past the cut read as zeros");
+    require(fsync(fd) == 0 && sh->wb_end <= 8192 && sh->wb_size == 8192,
+            "fsync writes nothing past the end");
+    require(!memcmp((const void *)sh->wb, pages, 5000) && zero(sh->wb + 5000, 8192 - 5000),
+            "the daemon has what the cut left");
+    require(close(fd) == 0, "close w");
+    dprintf(1, "fuse io: a truncation of dirty pages passed\n");
+}
+
+/** The free memory /proc/meminfo gives, in KiB, or -1. */
+static long mem_free_kb(void)
+{
+    char text[512], *at;
+    int fd = open("/proc/meminfo", O_RDONLY);
+    ssize_t n = fd >= 0 ? read(fd, text, sizeof(text) - 1) : -1;
+
+    if (fd >= 0) {
+        close(fd);
+    }
+    if (n <= 0) {
+        return -1;
+    }
+    text[n] = '\0';
+    at = strstr(text, "MemFree:");
+    return at ? strtol(at + 8, NULL, 10) : -1;
+}
+
+/**
+ * Fork a child that, once a byte comes on `*go`, uses memory a mebibyte at
+ * a time until the free memory is below FREE_FLOOR_KB, past what reclaim
+ * could give back from the caches, and then gives it all back as it exits.
+ * It is forked before the part opens its files, since its exit would close
+ * the descriptors it inherited, and each close flushes the file's pages.
+ */
+static pid_t memory_child(int *go)
+{
+    pid_t child;
+    int pp[2];
+    char byte;
+
+    require(pipe(pp) == 0, "a pipe to start the memory child");
+    child = fork();
+    require(child >= 0, "fork a child to use memory");
+    if (!child) {
+        size_t used = 0, i;
+        long free_kb;
+
+        close(pp[1]);
+        require(read(pp[0], &byte, 1) == 1, "the memory child's start");
+        while ((free_kb = mem_free_kb()) > FREE_FLOOR_KB && used < (1024u << 20)) {
+            char *p =
+                mmap(NULL, 1u << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+            if (p == MAP_FAILED) {
+                break;
+            }
+            for (i = 0; i < (1u << 20); i += 4096) {
+                p[i] = 1;
+            }
+            used += 1u << 20;
+        }
+        _exit(free_kb >= 0 && free_kb <= FREE_FLOOR_KB ? 0 : 1);
+    }
+    close(pp[0]);
+    *go = pp[1];
+    return child;
+}
+
+/** Start the child of `memory_child` and wait for its end. */
+static void use_memory(pid_t child, int go)
+{
+    int status;
+
+    require(write(go, "g", 1) == 1, "start the memory child");
+    close(go);
+    require(waitpid(child, &status, 0) == child && status == 0, "use memory down to the floor");
+}
+
+/**
+ * The dirty limit and reclaim: writes of more than the limit send pages
+ * back while they go on, with no fsync or close; reclaim takes clean pages
+ * and never a dirty one, which it neither writes nor drops, and once it has
+ * found only dirty pages the next write sends its file's back.
+ */
+static void check_pressure(void)
+{
+    static unsigned char chunk[MAX_WRITE], got[W_SIZE];
+    uint32_t i, flushes, fsyncs, writes, reads, bigs;
+    int go, fd, w;
+    pid_t child = memory_child(&go);
+
+    flushes = sh->ops[FUSE_FLUSH];
+    fsyncs = sh->ops[FUSE_FSYNC];
+    fd = open(WPLACE "/big", O_RDWR);
+    require(fd >= 0, "open big");
+    for (i = 0; i < B_SIZE; i += MAX_WRITE) {
+        require(pwrite(fd, chunk, MAX_WRITE, i) == MAX_WRITE, "write big");
+    }
+    require(sh->big_writes > 0 && sh->ops[FUSE_FLUSH] == flushes && sh->ops[FUSE_FSYNC] == fsyncs,
+            "past the dirty limit, writes send pages back as they go");
+    require(close(fd) == 0 && sh->big_bytes == B_SIZE && sh->big_size == B_SIZE,
+            "close sends the rest");
+    fd = open(WPLACE "/big", O_RDONLY);
+    require(fd >= 0 && pread(fd, chunk, MAX_WRITE, 0) == MAX_WRITE, "read big into the cache");
+    w = open(WPLACE "/w", O_RDWR);
+    for (i = 0; i < W_SIZE; i++) {
+        got[i] = (unsigned char)(i * 3u + 1u);
+    }
+    writes = sh->wb_writes;
+    require(w >= 0 && pwrite(w, got, W_SIZE, 0) == W_SIZE && sh->wb_writes == writes,
+            "dirty pages under the limit stay");
+    reads = sh->wb_reads;
+    bigs = sh->big_reads;
+    use_memory(child, go);
+    require(sh->wb_writes == writes && sh->wb_reads == reads,
+            "reclaim neither writes nor drops a dirty page");
+    require(pread(fd, chunk, 4096, 0) == 4096 && sh->big_reads > bigs, "reclaim takes clean pages");
+    memset(chunk, 0, sizeof(chunk));
+    for (i = 0; i < W_SIZE; i += MAX_WRITE) {
+        require(pread(w, chunk, MAX_WRITE, i) == MAX_WRITE && !memcmp(chunk, got + i, MAX_WRITE),
+                "the dirty pages read back");
+    }
+    require(sh->wb_reads == reads, "from the cache");
+    require(pwrite(w, "G", 1, 0) == 1 && sh->wb_writes > writes,
+            "after reclaim found only dirty pages, a write sends them back");
+    got[0] = 'G';
+    require(fsync(w) == 0 && !memcmp((const void *)sh->wb, got, W_SIZE), "the daemon has them");
+    require(close(w) == 0 && close(fd) == 0, "close w and big");
+    dprintf(1, "fuse io: the dirty limit and reclaim passed\n");
+}
+
+/** The daemon dies with a page dirty: close reports the page lost, and the
+ * mount goes. */
+static void check_death(pid_t daemon)
+{
+    static unsigned char page[4096];
+    int fd = open(WPLACE "/w", O_RDWR), status;
+
+    require(fd >= 0 && pwrite(fd, page, sizeof(page), 0) == sizeof(page), "write a page");
+    require(kill(daemon, SIGKILL) == 0 && waitpid(daemon, &status, 0) == daemon,
+            "kill the daemon with a page dirty");
+    require(close(fd) == -1 && errno == EIO, "close reports the page lost with the daemon");
+    require(umount(WPLACE) == 0, "unmount after the daemon's death");
+    dprintf(1, "fuse io: dirty pages at the daemon's death passed\n");
+}
+
+void check_writeback(void)
+{
+    pid_t daemon;
+    uint32_t i;
+
+    for (i = 0; i < W_START; i++) {
+        sh->wb[i] = wpattern(i);
+    }
+    sh->wb_size = W_START;
+    sh->wb_mtime = 1000;
+    wdev = mount_fuse(WPLACE);
+    daemon = fork();
+    require(daemon >= 0, "fork the writeback daemon");
+    if (!daemon) {
+        wserve();
+    }
+    close(wdev);
+    check_kept();
+    check_errors();
+    check_truncation();
+    check_pressure();
+    check_death(daemon);
+}

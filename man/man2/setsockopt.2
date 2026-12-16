@@ -1,4 +1,4 @@
-.Dd November 10, 2026
+.Dd December 16, 2026
 .Dt SETSOCKOPT 2
 .Os
 .Sh NAME
@@ -29,52 +29,106 @@ For
 .Fa optlen
 points to the capacity of
 .Fa optval ;
-on success it receives the number of bytes copied.
+on success it receives the number of bytes copied, and
+.Fa optval
+may be null when the capacity is zero.
 .Pp
-Except for
-.Dv SO_BINDTODEVICE
-and
-.Dv IP_OPTIONS ,
-results are four-byte integers, truncated to the caller's capacity.
-Both output pointers must be nonnull even when that capacity is zero.
-A truncated result reports its copied length, not four.
+This page describes the sockets of the network: AF_INET, AF_INET6,
+AF_PACKET and AF_NETLINK.
+.Xr unix 7
+describes the options of an AF_UNIX socket.
+.Pp
+An option the kernel does not carry out is refused with
+.Er ENOPROTOOPT ,
+by both calls, so that a program never takes for done what was not.
+Tailscale, for one, takes a success of
+.Dv UDP_SEGMENT
+for a kernel that cuts its sends into datagrams.
+The options below are the ones carried out, or kept and read back where
+Linux keeps them without effect.
+.Pp
+Most values are integers.
+A result is cut to the caller's capacity, and the length written back is
+what was copied.
+The exceptions are named with their options.
 .Ss Socket options
 The following options use
-.Dv SOL_SOCKET :
-.Bl -tag -width SO_BINDTODEVICE
+.Dv SOL_SOCKET .
+Except for
+.Dv SO_BINDTODEVICE ,
+.Fn setsockopt
+needs a value of at least an integer and fails with
+.Er EINVAL
+for a shorter one.
+.Bl -tag -width SO_BINDTOIFINDEX
 .It Dv SO_REUSEADDR
-Set or get a boolean stored on the socket.
-A UDP bind may reuse a port only when every socket already bound to it
+Set or get a boolean.
+A UDP bind may reuse a port when every socket already bound to it
 and the new socket have this option set, regardless of their owners.
 TCP listener ports can be reused after the listener closes without
 this option, but two live listeners cannot share a port.
+.It Dv SO_REUSEPORT
+Set or get a boolean.
+UDP sockets of one owner, the effective user that made each, that all
+have it set may bind the same address and port.
+Each datagram for them goes to one of them, chosen by a hash of its
+addresses and ports, so that one sender's datagrams keep to one socket,
+as Linux spreads them.
+A stream socket refuses it with
+.Er ENOPROTOOPT .
 .It Dv SO_BROADCAST
 Set or get permission to send UDP to the limited or subnet broadcast
 address.
-.It Dv SO_TYPE
-Get the socket's actual type.
-Setting it succeeds without changing the type.
+.It Dv SO_KEEPALIVE
+Set or get a boolean, which on a TCP socket turns on the keepalive probes
+of
+.Xr tcp 7 .
+.It Dv SO_DEBUG
+Set or get a boolean, kept as Linux keeps it, which changes nothing.
+Setting it on needs
+.Dv CAP_NET_ADMIN ,
+and fails with
+.Er EACCES
+without it.
+.It Dv SO_OOBINLINE
+Set or get a boolean.
+TCP here leaves urgent data in the stream, as the option asks, whether it
+is set or not.
+.It Dv SO_PASSCRED
+Set or get whether a netlink socket's receives give each datagram's
+sender's credentials as
+.Dv SCM_CREDENTIALS
+.Pq Xr netlink 7 .
+Another socket keeps it and reads it back, as Linux does.
+.It Dv SO_TYPE , SO_PROTOCOL , SO_DOMAIN , SO_ACCEPTCONN
+Get the socket's type, protocol, family, and whether it listens.
+An ICMP datagram socket reports
+.Dv SOCK_DGRAM ,
+a TCP socket
+.Dv IPPROTO_TCP
+and a UDP one
+.Dv IPPROTO_UDP ,
+and a packet socket its protocol in network order.
 .It Dv SO_ERROR
 Get and clear the pending error: a TCP connection's, or a connected
 datagram socket's
 .Er ECONNREFUSED
 from a port unreachable.
 The result is zero when no error is pending.
-The error is cleared before output pointers are checked, so a failed
-copy can consume it.
-Setting this option has no effect.
 .It Dv SO_BINDTODEVICE
 The value is an interface-name string.
 A nonempty name must identify a registered interface; an empty string
 clears the setting.
 A positive length is required.
 The kernel copies at most 16 bytes into a zero-filled 16-byte buffer and
-sets its byte 15 to zero.
-Larger input buffers are accepted.
-The kernel stores the named interface's index.
-Getting it returns that interface's name when set, or an empty string
-when clear, including the terminating
-null byte if space permits.
+sets its byte 15 to zero, so a whole
+.Vt struct ifreq
+serves.
+Getting it returns the interface's name and its terminating null byte,
+and fails with
+.Er EINVAL
+for a capacity below 16; for a socket bound to none it returns a length
+of 0.
 A UDP, raw, ICMP or TCP socket bound to an interface sends by it
 alone: only its routes are looked up, and a destination none of them
 covers is taken to be on its link, as on Linux.
@@ -89,31 +143,104 @@ through loopback, and its connect to an IPv6 address whose scope names
 another interface fails with
 .Er EINVAL .
 The setting does not restrict what a datagram socket receives.
-.It Dv SO_RCVBUF
-Set the bytes a datagram socket's receive queue may hold, as Linux does:
-the value, at most 212992, is doubled to cover each datagram's record, and
-is at least 2304.
-Getting it returns the doubled value; the default is 212992.
-A datagram that arrives with the budget spent is dropped.
-.It Dv SO_KEEPALIVE
-Set or get a boolean stored on the socket, which on a TCP socket turns on
-the keepalive probes of
-.Xr tcp 7 .
-.It Dv SO_PASSCRED
-Set or get whether a netlink socket's receives give each datagram's
-sender's credentials as
-.Dv SCM_CREDENTIALS
-.Pq Xr netlink 7 ;
-on a socket of another family other than
-.Dv AF_UNIX
-.Pq Xr unix 7
-it is accepted, changes nothing and reads back 0.
+.It Dv SO_BINDTOIFINDEX
+Set or get the binding of
+.Dv SO_BINDTODEVICE
+by the interface's index, 0 for none.
+As on Linux, the index need not exist.
+.It Dv SO_SNDBUF , SO_RCVBUF
+Set or get the socket's buffers as Linux keeps them: the value, at most
+212992, doubled, and at least 4608 for the send buffer and 2304 for the
+receive buffer.
+The receive buffer bounds the bytes a datagram socket's queue may hold,
+a datagram that arrives with it spent being dropped, and a netlink
+socket's queued notifications; once set it bounds a TCP connection's
+window by half its value.
+The send buffer, once set, bounds the bytes a TCP connection queues by
+half its value; a datagram socket's send leaves at once, and its buffer
+is kept and read back.
+The receive buffer reads 212992 until set; the send buffer 212992 on a
+datagram socket and 16384 on a stream.
+.It Dv SO_SNDBUFFORCE , SO_RCVBUFFORCE
+Set the buffers past the bound of 212992, a negative value taken as 0.
+They need
+.Dv CAP_NET_ADMIN ,
+and fail with
+.Er EPERM
+without it.
+Reading them fails with
+.Er ENOPROTOOPT ,
+as on Linux.
+.It Dv SO_PRIORITY
+Set or get the priority, 0 through 6 for any caller and any other value
+with
+.Dv CAP_NET_RAW
+or
+.Dv CAP_NET_ADMIN
+in the user namespace that owns the socket's network namespace, else
+.Er EPERM .
+.Dv IP_TOS
+sets it as well.
+A card here has one queue, which the priority does not order.
+.It Dv SO_MARK
+Set or get the mark the socket's datagrams and segments carry to the
+route lookup and the packet hooks, as Tailscale marks its own traffic so
+that its routes pass it by.
+Setting it needs
+.Dv CAP_NET_RAW
+or
+.Dv CAP_NET_ADMIN
+in the user namespace that owns the socket's network namespace, and fails
+with
+.Er EPERM
+without them; reading it needs neither.
+A mark set on a connected TCP socket applies to its later segments, and an
+accepted connection takes its listener's.
+.It Dv SO_LINGER
+The value is a
+.Vt struct linger ,
+two integers: whether it is on, and its seconds.
+A shorter value fails with
+.Er EINVAL .
+When it is on, the last close of a TCP socket that has no unread data
+sends the queued data and the FIN and waits until the peer has
+acknowledged them, the seconds have passed or a signal comes; with 0
+seconds the close resets the connection and drops the queued data, as
+Linux's does.
+A process that is exiting does not wait.
+.It Dv SO_RCVTIMEO , SO_SNDTIMEO
+Set or get the time limit of a wait: of a receive and an accept for the
+first, of a send and a connect for the second.
+A receive or accept whose time runs out fails with
+.Er EAGAIN ,
+a send returns the bytes it queued or fails with
+.Er EAGAIN ,
+and a connect fails with
+.Er EINPROGRESS ,
+the connection going on.
+A signal ends a wait with a limit with
+.Er EINTR ,
+which is not restarted.
+Zero is no limit, and negative seconds wait not at all.
+Microseconds outside 0 through 999999 fail with
+.Er EDOM .
+The old options, 20 and 21, take the caller's
+.Vt struct timeval
+of longs, two 32-bit words from an i386 program on the x86-64 kernel;
+the new ones, 66 and 67, take Linux's
+.Vt struct __kernel_sock_timeval
+of two 64-bit words in every ABI.
+.It Dv SO_RCVLOWAT , SO_SNDLOWAT
+Both read 1.
+.Dv SO_RCVLOWAT
+takes 0 or 1, which leave it 1, and refuses another value with
+.Er ENOPROTOOPT ;
+.Dv SO_SNDLOWAT
+cannot be set, as on Linux.
 .It Dv SO_TIMESTAMP , SO_TIMESTAMPNS
 Set or get whether a UDP, raw or packet socket's receives give the time
 each datagram was queued
-.Pq Xr recv 2 ,
-and an AF_UNIX datagram or sequenced-packet socket's the time each was sent
-.Pq Xr unix 7 ;
+.Pq Xr recv 2 ;
 SO_TIMESTAMP in microseconds and SO_TIMESTAMPNS in nanoseconds.
 The old options, 29 and 35, give it in the caller's
 .Vt struct timeval
@@ -122,125 +249,116 @@ or
 the new ones, 63 and 64, in two 64-bit words.
 As on Linux, turning one on turns the others off, turning any off turns
 all off, and each reads back 1 only while it is the one on.
-Other sockets accept them and give no timestamps.
-.It Dv SO_RCVTIMEO , SO_SNDTIMEO
-Accepted without effect on an Internet, packet or netlink socket.
-It does not bound a wait, and getting it returns a zero
-.Vt struct timeval ,
-no limit, truncated to the supplied capacity.
-The old options, 20 and 21, take the caller's
-.Vt struct timeval
-of longs, two 32-bit words from an i386 program on the x86-64 kernel;
-the new ones, 66 and 67, take Linux's
-.Vt struct __kernel_sock_timeval
-of two 64-bit words in every ABI.
-.El
-.Pp
-The
-.Dv SO_REUSEADDR
-and
-.Dv SO_BROADCAST
-values must have room for an integer.
-Zero disables the option; any nonzero value enables it.
-.Ss Protocol options
-.Bl -tag -width PACKET_AUXDATA
-.It Dv IPV6_V6ONLY
-At level IPPROTO_IPV6, set or get whether an AF_INET6 socket excludes IPv4.
-The default is zero, permitting mapped IPv4 peers.
-Set this integer option before binding or opening a TCP control block;
-changing it afterwards fails with EINVAL.
-.It Dv IPV6_UNICAST_HOPS , IPV6_MULTICAST_HOPS , IPV6_TCLASS
-At level
-.Dv IPPROTO_IPV6 ,
-set or get the hop limit of an AF_INET6 socket's unicast and multicast
-datagrams and the traffic class of its datagrams, integers from \-1
-through 255.
-\-1 gives the default: for the unicast hop limit, the one a router
-advertised for the card the route takes, else 64, which is what reads
-back; for the multicast hop limit, 1; for the class, 0.
-UDP and raw ICMPv6 sends use them; TCP does not.
-.It Dv IPV6_MULTICAST_IF
-At level
-.Dv IPPROTO_IPV6 ,
-set or get the index of the interface a datagram to a group leaves by
-when its address has no scope id and the socket is bound to no
-interface, or 0 for none.
-The index must exist, and on a socket bound to an interface be that one.
-.It Dv IPV6_MULTICAST_LOOP
-At level
-.Dv IPPROTO_IPV6 ,
-set or get whether a datagram this socket sends to a group comes back to
-this machine's members of the group on the card it leaves by, 1, the
-default, or 0.
-A datagram that leaves in fragments does not come back.
-.It Dv IPV6_JOIN_GROUP , IPV6_LEAVE_GROUP
-At level
-.Dv IPPROTO_IPV6 ,
-make an AF_INET6 datagram or raw socket a member of a group, or no
-longer one.
-The value is a
-.Vt struct ipv6_mreq :
-the group and an interface index.
-A join with index 0 takes the interface the group's route takes; a leave
-with index 0 takes the socket's first membership of the group.
-A socket holds at most eight memberships, which it gives back when it is
-closed, and the machine reports each group with MLD.
-.Fn getsockopt
-of either fails with
+A netlink socket keeps them and gives no timestamps, as on Linux; a
+stream socket refuses them with
 .Er ENOPROTOOPT .
-.It Dv IPV6_RECVPKTINFO , IPV6_RECVHOPLIMIT , IPV6_RECVTCLASS
-At level
-.Dv IPPROTO_IPV6 ,
-set or get whether a
-.Xr recvmsg 2
-on an AF_INET6 UDP or raw socket gives the control messages
-.Dv IPV6_PKTINFO ,
-.Dv IPV6_HOPLIMIT
-and
-.Dv IPV6_TCLASS
-of each datagram, as
-.Xr recv 2
-describes.
-Zero clears the option and any other value sets it.
-.It Dv ICMP6_FILTER
-At level
-.Dv IPPROTO_ICMPV6 ,
-set or get the filter of a raw ICMPv6 socket, a
-.Vt struct icmp6_filter
-of 256 bits, one for each ICMPv6 type, a set bit blocking the type, as
-.In netinet/icmp6.h
-manipulates it.
-A new socket passes every type.
-.Fn setsockopt
-takes at most the 32 bytes of the structure and leaves the bits past a
-shorter value as they were;
-.Fn getsockopt
-gives at most 32.
-.It Dv IP_TTL
-At level
-.Dv IPPROTO_IP ,
-set or get the IPv4 hop limit.
-Setting it requires an integer from 1 through 255.
-UDP and raw ICMP sends use the stored value.
-.It Dv IP_RECVTTL
-At level
-.Dv IPPROTO_IP ,
-set or get whether a
-.Xr recvmsg 2
-on an IPv4 raw or ICMP datagram socket answers with the datagram's TTL,
-a control message of level
-.Dv IPPROTO_IP
+.It Dv SO_RXQ_OVFL
+Set or get whether a receive on a UDP, raw or packet socket gives a
+control message of level
+.Dv SOL_SOCKET
 and type
-.Dv IP_TTL
-holding an integer.
-A UDP socket keeps no TTL of its datagrams and answers with none.
-.It Dv IP_MTU_DISCOVER
-At level
+.Dv SO_RXQ_OVFL ,
+a 32-bit count of the datagrams the socket's queue had dropped for want
+of room when the datagram was queued, when that count is not 0.
+.It Dv SO_ATTACH_FILTER
+Attach a classic BPF program, a
+.Vt struct sock_fprog
+whose size must be exact, 8 bytes from an i386 program and 16 from an
+x86-64 one.
+The program, of 1 to 4096 instructions, is checked as Linux checks it and
+replaces the socket's, and runs on each datagram of a UDP, raw, ICMP,
+packet or netlink socket before it is queued: an answer of 0 drops the
+datagram, and a smaller count than its length keeps only its first
+bytes.
+The datagram is what the socket would queue, a UDP socket's from the UDP
+header, with Linux's negative offsets to the network and link-layer
+headers and its ancillary loads.
+On a TCP socket the program runs on each segment the socket is given,
+from the TCP header, a listener's on each SYN, and keeps at least the
+header; the network header is not at hand there, so a load from it ends
+the program with 0.
+A connection accepted takes a copy of its listener's program.
+.It Dv SO_DETACH_FILTER , SO_LOCK_FILTER
+Drop the program, or lock it as it is until the socket closes.
+A detach with no program fails with
+.Er ENOENT ,
+and a detach, an attach or an unlock of a locked socket with
+.Er EPERM .
+.It Dv SO_GET_FILTER
+Get the program, with
+.Dv SO_ATTACH_FILTER Ns 's
+number, its length counted in instructions as Linux counts it: a
+length of 0 asks for the count, one shorter than the program fails with
+.Er EINVAL ,
+and a socket with no program gives 0.
+.It Dv SO_BPF_EXTENSIONS
+Get the ancillary loads a filter has, 64, as on Linux.
+.It Dv SO_PEERCRED
+Get a
+.Vt struct ucred
+of no process, user 65534 and group 65534, as Linux gives on a socket of
+the network.
+.Dv SO_PEERGROUPS
+fails with
+.Er ENODATA .
+.It Dv SO_COOKIE
+Get the socket's inode number as a 64-bit number, which names it while it
+lives; a capacity below 8 fails with
+.Er EINVAL .
+.It Dv SO_BSDCOMPAT
+Accepted and ignored, as on Linux.
+.El
+.Ss IPv4 options
+The following options use
 .Dv IPPROTO_IP ,
-set or get what an IPv4 UDP or raw send does with a datagram past its
-path MTU, the interface's MTU or less for a destination a
-fragmentation-needed report lowered in the last ten minutes, by Linux's
-values:
+on an AF_INET socket and for the IPv4 traffic of an AF_INET6 socket that
+is not raw.
+.Fn setsockopt
+reads an integer, a single byte from a shorter value, or 0 from none, as
+Linux reads them;
+.Fn getsockopt
+gives an integer, or one byte to a caller that offered less and a value
+that fits.
+.Bl -tag -width IP_MTU_DISCOVER
+.It Dv IP_TOS
+Set or get the type of service of the socket's IPv4 datagrams and
+segments.
+On a stream socket the two ECN bits stay TCP's own.
+Setting it sets
+.Dv SO_PRIORITY
+from its four type-of-service bits, as Linux's rt_tos2priority does.
+.It Dv IP_TTL
+Set or get the TTL of the socket's IPv4 datagrams and segments, 1 through
+255, or \-1 for the default, 64.
+.It Dv IP_PKTINFO
+Set or get whether a
+.Xr recvmsg 2
+answers with a control message of type
+.Dv IP_PKTINFO ,
+a
+.Vt struct in_pktinfo :
+the index of the interface the datagram came in on, that of
+.Li lo
+for one this machine sent itself, as on Linux; the local address a reply
+goes from, the destination when it is this machine's and else, for a
+broadcast, the interface's address; and the destination.
+A socket bound to the wildcard address so learns which of the machine's
+addresses, a card's or a tailnet's, each datagram was sent to, and
+.Xr sendmsg 2
+answers from it
+.Pq Xr send 2 .
+.It Dv IP_RECVTTL , IP_RECVTOS
+Set or get whether a
+.Xr recvmsg 2
+answers with the datagram's TTL, a control message of type
+.Dv IP_TTL
+holding an integer, or its type of service, one of type
+.Dv IP_TOS
+holding a byte.
+.It Dv IP_MTU_DISCOVER
+Set or get what an IPv4 send does with a datagram past its path MTU, the
+interface's MTU or less for a destination a fragmentation-needed report
+lowered in the last ten minutes, by Linux's values:
 .Dv IP_PMTUDISC_WANT ,
 1, the default, sends it in fragments and one within the MTU with DF;
 .Dv IP_PMTUDISC_DO ,
@@ -255,77 +373,202 @@ values:
 .Dv IP_PMTUDISC_OMIT ,
 5, send every datagram without DF, in fragments past the interface's MTU
 whatever the path's.
-.It Dv IP_HDRINCL
-At level
-.Dv IPPROTO_IP ,
-both calls fail with
-.Er ENOPROTOOPT .
+A TCP connection's segments follow it too.
+.It Dv IP_RECVERR
+Queue incoming ICMP errors on an IPv4 UDP, raw ICMP or ICMP datagram
+socket.
+An IPv6 UDP socket takes this option for its IPv4 traffic.
+A receive with
+.Dv MSG_ERRQUEUE
+reads the quote and the error as
+.Xr recv 2
+describes.
+Set or get an int, zero by default.
+Clearing the option discards the queue.
+.It Dv IP_RETOPTS
+Set or get the receive flag for reply options, zero by default.
+Rach2 does not interpret IPv4 options, so a receive gives no reply-options
+control message.
 .It Dv IP_OPTIONS
-At level
-.Dv IPPROTO_IP ,
-.Fn setsockopt
-is accepted without effect, and
 .Fn getsockopt
 returns an empty value, a length of 0, since no socket keeps IP options,
-as Linux reports for a socket that has none.
-OpenSSH's server ends a connection whose socket reports any.
-.It Dv TCP_NODELAY
-At level
-.Dv IPPROTO_TCP ,
-accepted without effect; reads as integer zero.
-The stack already sends promptly.
-.It Dv TCP_KEEPIDLE , TCP_KEEPINTVL , TCP_KEEPCNT
-At level
+as Linux reports for a socket that has none; OpenSSH's server ends a
+connection whose socket reports any.
+.Fn setsockopt
+takes a value of no bytes, refuses options to send with
+.Er ENOPROTOOPT ,
+and more than 40 bytes with
+.Er EINVAL .
+.El
+.Pp
+Every other option of the level fails with
+.Er ENOPROTOOPT :
+.Dv IP_HDRINCL ,
+.Dv IP_MTU ,
+.Dv IP_FREEBIND ,
+.Dv IP_TRANSPARENT ,
+and the IPv4 multicast options among them.
+.Ss IPv6 options
+The following options use
+.Dv IPPROTO_IPV6
+on an AF_INET6 socket.
+.Bl -tag -width IPV6_MULTICAST_HOPS
+.It Dv IPV6_V6ONLY
+Set or get whether the socket excludes IPv4.
+The default is zero, permitting mapped IPv4 peers.
+Set this integer option before binding or opening a TCP control block;
+changing it afterwards fails with
+.Er EINVAL .
+.It Dv IPV6_UNICAST_HOPS , IPV6_MULTICAST_HOPS , IPV6_TCLASS
+Set or get the hop limit of the socket's unicast and multicast datagrams
+and the traffic class of its datagrams, integers from \-1 through 255.
+\-1 gives the default: for the unicast hop limit, the one a router
+advertised for the card the route takes, else 64, which is what reads
+back; for the multicast hop limit, 1; for the class, 0.
+UDP, raw ICMPv6 and TCP sends use them, TCP keeping the class's two ECN
+bits its own.
+.It Dv IPV6_MULTICAST_IF
+Set or get the index of the interface a datagram to a group leaves by
+when its address has no scope id and the socket is bound to no
+interface, or 0 for none.
+The index must exist, and on a socket bound to an interface be that one.
+.It Dv IPV6_MULTICAST_LOOP
+Set or get whether a datagram this socket sends to a group comes back to
+this machine's members of the group on the card it leaves by, 1, the
+default, or 0.
+A datagram that leaves in fragments does not come back.
+.It Dv IPV6_JOIN_GROUP , IPV6_LEAVE_GROUP
+Make an AF_INET6 datagram or raw socket a member of a group, or no
+longer one.
+The value is a
+.Vt struct ipv6_mreq :
+the group and an interface index.
+A join with index 0 takes the interface the group's route takes; a leave
+with index 0 takes the socket's first membership of the group.
+A socket holds at most eight memberships, which it gives back when it is
+closed, and the machine reports each group with MLD.
+.Fn getsockopt
+of either fails with
+.Er ENOPROTOOPT .
+.It Dv IPV6_CHECKSUM
+On a raw socket, set or get the even offset of the checksum in its messages,
+or \-1, the default, for none.
+The kernel then writes the checksum of each message the socket sends and
+gives it no message whose checksum is wrong.
+On a socket of
+.Dv IPPROTO_ICMPV6 ,
+whose messages are always checked so, it reads as 2, and setting it is
+.Er EINVAL .
+.It Dv IPV6_RECVERR
+As
+.Dv IP_RECVERR
+for ICMPv6 errors on an IPv6 UDP, raw ICMPv6 or ICMPv6 datagram socket.
+.It Dv IPV6_RECVPKTINFO , IPV6_RECVHOPLIMIT , IPV6_RECVTCLASS
+Set or get whether a
+.Xr recvmsg 2
+on an AF_INET6 UDP or raw socket gives the control messages
+.Dv IPV6_PKTINFO ,
+.Dv IPV6_HOPLIMIT
+and
+.Dv IPV6_TCLASS
+of each datagram, as
+.Xr recv 2
+describes.
+Zero clears the option and any other value sets it.
+.El
+.Pp
+Every other option of the level fails with
+.Er ENOPROTOOPT ,
+.Dv IPV6_MTU_DISCOVER
+among them.
+.Ss TCP options
+The following options use
 .Dv IPPROTO_TCP
-on a stream socket, set or get the keepalive's idle seconds, 1 to 32767,
-the seconds between probes, 1 to 32767, and the probes unanswered before
-the connection is reset, 1 to 127.
+on a stream socket;
+.Xr tcp 7
+describes them.
+.Bl -tag -width TCP_USER_TIMEOUT
+.It Dv TCP_NODELAY
+Set or get whether each write is sent at once.
+Off, the default, a short segment waits while an earlier short one is
+unacknowledged, Nagle's algorithm as Minshall refined it; turning it on
+sends what waits.
+.It Dv TCP_CORK
+Set or get whether short segments are held until a full one can go, for at
+most 200 milliseconds, or the retransmission timeout when that is
+longer; turning it off sends what was held.
+.It Dv TCP_KEEPIDLE , TCP_KEEPINTVL , TCP_KEEPCNT
+Set or get the keepalive's idle seconds, 1 to 32767, the seconds between
+probes, 1 to 32767, and the probes unanswered before the connection is
+reset, 1 to 127.
 Until set they read as the defaults of
 .Pa /proc/sys/net/ipv4/tcp_keepalive_time ,
 .Pa tcp_keepalive_intvl
 and
 .Pa tcp_keepalive_probes .
 .It Dv TCP_QUICKACK
-At level
-.Dv IPPROTO_TCP
-on a stream socket, 0 holds acknowledgements for the answers to carry, and
-any other value ends that and sends a held one when the receive buffer is
-empty, more than a full segment is unacknowledged, or a read would announce
-the window; reads 0 while they are held so.
+0 holds acknowledgements for the answers to carry, and any other value
+ends that and sends a held one when the receive buffer is empty, more than
+a full segment is unacknowledged, or a read would announce the window;
+reads 0 while they are held so.
 .It Dv TCP_USER_TIMEOUT
-At level
-.Dv IPPROTO_TCP
-on a stream socket, set or get the milliseconds of unacknowledged data
-after which the connection is given up, 0 for the default.
-.Xr tcp 7
-describes the five.
-On a socket of another type they are accepted without effect and read as
-integer zero.
-.It Dv PACKET_AUXDATA
-At level
-.Dv SOL_PACKET ,
-.Fn setsockopt
-fails with
+Set or get the milliseconds of unacknowledged data after which the
+connection is given up, 0 for the default.
+.It Dv TCP_MAXSEG
+Get the largest segment the connection sends, or 536 before it has one.
+Setting it fails with
 .Er ENOPROTOOPT .
-The stack supplies no ancillary packet data.
-.Fn getsockopt
-returns integer zero.
+.It Dv TCP_INFO
+Get Linux 6.12's
+.Vt struct tcp_info ,
+248 bytes, cut to the caller's capacity.
 .El
 .Pp
-Other options and levels are accepted without effect by
+Every other option of the level fails with
+.Er ENOPROTOOPT ,
+and so does the level on a socket that is not a stream.
+.Ss Other levels
+.Bl -tag -width SOL_NETLINK
+.It Dv SOL_RAW
+.Dv ICMP_FILTER
+sets or gets the 32-bit receive mask of an IPv4 raw ICMP socket.
+A set bit blocks the ICMP type of that number from the ordinary receive
+queue.
+The mask starts at zero.
+.Dv IPV6_CHECKSUM
+on a raw ICMPv6 socket reads as 2 and accepts that offset.
+.It Dv ICMP6_FILTER
+At level
+.Dv IPPROTO_ICMPV6 ,
+set or get the filter of a raw ICMPv6 socket, a
+.Vt struct icmp6_filter
+of 256 bits, one for each ICMPv6 type, a set bit blocking the type, as
+.In netinet/icmp6.h
+manipulates it.
+A new socket passes every type.
 .Fn setsockopt
-and return integer zero through
-.Fn getsockopt .
-Except for the interface-name and
+takes at most the 32 bytes of the structure and leaves the bits past a
+shorter value as they were;
+.Fn getsockopt
+gives at most 32.
+.It Dv SOL_NETLINK
+A netlink socket's options are described in
+.Xr netlink 7 .
+.El
+.Pp
+Every other level fails with
+.Er ENOPROTOOPT :
+.Dv SOL_UDP ,
+whose
+.Dv UDP_SEGMENT
+and
+.Dv UDP_GRO
+are not carried out;
+.Dv SOL_PACKET ,
+whose
 .Dv PACKET_AUXDATA
-cases, setting an option with a declared length of at least four
-bytes reads the first integer even if the option is ignored; the length
-is taken as a signed 32-bit value, so one above 2147483647 reads no
-integer, and an option that needs one then gives
-.Er EINVAL
-while an ignored option still succeeds.
-Shorter values are ignored unless the option explicitly requires an
-integer.
+a DHCP client asks for and, refused, answers by checking each datagram's
+UDP checksum itself, which is what it must do here.
 .Pp
 These operations are subcalls 14 and 15, respectively, of i386
 .Xr socketcall 2 ,
@@ -343,43 +586,60 @@ On failure they return -1 and set
 The kernel interface returns the negative error number.
 .Sh ERRORS
 .Bl -tag -width "[ENOPROTOOPT]"
+.It Bq Er EACCES
+A caller without
+.Dv CAP_NET_ADMIN
+turned
+.Dv SO_DEBUG
+on.
 .It Bq Er EBADF
 .Fa fd
 is not an open descriptor.
+.It Bq Er EDOM
+A time limit's microseconds are outside 0 through 999999.
 .It Bq Er EFAULT
 A required option value or length cannot be read or written, a required
 pointer is null, or the
 .Fn socketcall
 argument array cannot be read.
 .It Bq Er EINVAL
-The length for
+.Fa optlen
+is negative, or the length
+.Fa optlen
+points to is;
+a
+.Dv SOL_SOCKET
+value is shorter than an integer, a
+.Vt struct linger
+or a time limit's structure; a
+.Vt struct sock_fprog
+is not its exact size, names no program or more than 4096 instructions,
+or a program the check refuses; a
+.Dv SO_GET_FILTER
+capacity is shorter than the program, a
+.Dv SO_COOKIE
+capacity shorter than 8, or a
 .Dv SO_BINDTODEVICE
-is nonpositive as a signed 32-bit value;
-an
-.Dv SO_REUSEADDR ,
-.Dv SO_BROADCAST ,
-.Dv SO_KEEPALIVE ,
-.Dv SO_PASSCRED ,
-.Dv SO_TIMESTAMP ,
-.Dv SO_TIMESTAMPNS ,
-.Dv SO_RCVBUF ,
-.Dv IP_MTU_DISCOVER ,
-.Dv IP_TTL ,
-.Dv IP_RECVTTL
-or TCP keepalive or user timeout value is shorter than an integer; the hop
-limit is outside 1 through 255;
+capacity shorter than 16 on a bound socket;
+.Dv SO_BINDTOIFINDEX
+is negative;
+the TTL is outside 1 through 255 and not \-1;
 .Dv IP_MTU_DISCOVER
-is outside 0 through 5; or a TCP keepalive value is outside its range, or
-the user timeout negative.
+is outside 0 through 5;
+.Dv IP_OPTIONS
+is longer than 40 bytes; a TCP value is shorter than an integer, a
+keepalive value outside its range, or the user timeout negative.
 An IPv6 option's value is shorter than an integer, or a
 .Vt struct ipv6_mreq ;
 a hop limit or class is outside \-1 through 255, or a loop other than 0 or
 1;
 .Dv IPV6_MULTICAST_IF
-names an interface other than the one the socket is bound to; a join or a
-leave names an address that is no group; or the length of
-.Dv ICMP6_FILTER
-is negative.
+names an interface other than the one the socket is bound to;
+.Dv IPV6_CHECKSUM
+is odd, or is set on a raw ICMPv6 socket;
+.Dv IPV6_V6ONLY
+is changed after the socket is bound; a join or a leave names an address
+that is no group.
 .It Bq Er EADDRINUSE
 The socket has joined the group on that interface already.
 .It Bq Er EADDRNOTAVAIL
@@ -387,25 +647,26 @@ The socket is no member of the group it leaves.
 .It Bq Er ENOBUFS
 The socket holds eight memberships, or the kernel has no memory for
 another group of the interface.
+.It Bq Er ENODATA
+.Dv SO_PEERGROUPS
+was asked of a socket of the network.
 .It Bq Er ENODEV
 A nonempty
 .Dv SO_BINDTODEVICE
-name does not identify a registered interface, an interface index of
+name does not identify a registered interface, the interface a socket is
+bound to has gone, an interface index of
 .Dv IPV6_MULTICAST_IF
 or a join does not exist, or a join with index 0 finds no route; an IPv6
 socket of a network namespace other than the first names no interface
 .Pq Xr unshare 2 .
+.It Bq Er ENOENT
+.Dv SO_DETACH_FILTER
+was asked of a socket with no program.
+.It Bq Er ENOMEM
+The kernel has no memory for a program or its copy.
 .It Bq Er ENOPROTOOPT
-.Dv IP_HDRINCL
-was requested,
-.Fn setsockopt
-was used for
-.Dv PACKET_AUXDATA ,
-an IPv6 option was given a socket that is not AF_INET6,
-.Fn getsockopt
-was used for a join or a leave, or
-.Dv ICMP6_FILTER
-was given a socket that is not an AF_INET6 raw one.
+The option is not carried out, cannot be set, or is not one of its
+level's on that socket, as the lists above say.
 .It Bq Er EOPNOTSUPP
 .Dv ICMP6_FILTER
 was given a raw socket of
@@ -414,7 +675,17 @@ was given a raw socket of
 An unprivileged caller set
 .Dv SO_BINDTODEVICE
 to another interface, or none, on a socket already bound to one, as on
-Linux.
+Linux; set
+.Dv SO_MARK ,
+or
+.Dv SO_PRIORITY
+outside 0 through 6, without
+.Dv CAP_NET_RAW
+or
+.Dv CAP_NET_ADMIN ;
+set a forced buffer without
+.Dv CAP_NET_ADMIN ;
+or changed the program of a socket whose filter is locked.
 .It Bq Er EPROTO
 A join or a leave was given a stream socket.
 .It Bq Er ENOTSOCK
@@ -429,4 +700,6 @@ does not refer to a socket.
 .Xr socket 2 ,
 .Xr socketcall 2 ,
 .Xr ipv6 7 ,
-.Xr tcp 7
+.Xr netlink 7 ,
+.Xr tcp 7 ,
+.Xr unix 7

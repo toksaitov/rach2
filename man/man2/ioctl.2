@@ -1,4 +1,4 @@
-.Dd November 22, 2026
+.Dd December 16, 2026
 .Dt IOCTL 2
 .Os
 .Sh NAME
@@ -450,6 +450,24 @@ Read an
 through
 .Fa arg .
 Nonzero locks the slave; zero unlocks it.
+.It Dv TIOCGPTPEER
+Open the slave and return its descriptor, with the open flags in
+.Fa arg ,
+such as
+.Dv O_RDWR
+and
+.Dv O_NOCTTY ,
+without a walk, so that a process that does not see the slave's devpts
+may open it.
+The descriptor names the slave in the devpts the master was opened
+through, so that a bind mount of
+.Pa /proc/self/fd/ Ns Ar N
+reaches it.
+A locked slave is
+.Er EIO .
+.It Dv TCGETS , TCSETS , TCSETSW , TCSETSF
+Read or set the slave's termios, as do their termios2 and termio
+kin, as on Linux.
 .It Dv TIOCGWINSZ , TIOCSWINSZ
 Read or replace the slave's window size.
 A new size sends
@@ -813,7 +831,9 @@ with an ifreq, a name and an IPv4 address, for each interface that has an
 address, and sets its length to the bytes filled; with no buffer it sets the
 length all of them would take.
 .Dv SIOCGIFNAME
-takes an interface index and returns its name.
+takes an interface index and returns its name;
+.Li lo
+has the index 1 and the cards those from 2, as on Linux.
 The other queries select the interface by name:
 .Dv SIOCGIFINDEX ,
 .Dv SIOCGIFHWADDR ,
@@ -842,21 +862,34 @@ wireless stations use nl80211 instead of wireless extensions.
 .Dv SIOCSIFNETMASK ,
 .Dv SIOCSIFBRDADDR ,
 .Dv SIOCSIFFLAGS ,
-and
 .Dv SIOCSIFMTU
+and
+.Dv SIOCSIFNAME
 require effective user ID 0.
 They set the address, netmask or broadcast address,
 change the interface's
 .Dv IFF_UP
-state, or set its MTU.
+state, set its MTU, or rename it.
+A name has 1 to 15 bytes without
+.Ql / ,
+.Ql \&:
+or white space, else
+.Er EINVAL ;
+an interface that is up is
+.Er EBUSY ,
+a name another interface has
+.Er EEXIST ,
+and
+.Ql lo
+.Er EOPNOTSUPP .
 A card takes an MTU from 68 to 1500 and
 .Li lo
 only 65536; any other is
 .Er EINVAL .
-In a network namespace other than the first, whose one interface is its
-own
-.Ql lo ,
-privilege in the user namespace that owns it is enough, and they take
+The queries and setters see the interfaces of the caller's network
+namespace alone.
+In a namespace other than the first, privilege in the user namespace that
+owns it is enough, and they take its own
 .Ql lo
 up or down, the address 127.0.0.1 and the netmask 255.0.0.0 alone.
 Other flag bits are ignored by the setter.
@@ -1133,8 +1166,7 @@ was given to the PC speaker, which cannot play samples.
 A controlling-terminal claim is forbidden, the proposed foreground group
 is outside the terminal's session, a network setter or route change
 was requested without effective user ID 0, or without privilege over the
-caller's network namespace for its
-.Ql lo ,
+caller's network namespace for one of its interfaces,
 or
 .Dv FS_IOC_SETFLAGS
 came from a caller that neither owns the file nor is privileged, or

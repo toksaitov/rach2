@@ -1,0 +1,136 @@
+.Dd December 16, 2026
+.Dt FSCONFIG 2
+.Os
+.Sh NAME
+.Nm fsconfig
+.Nd set up, make or change a file system through its context
+.Sh SYNOPSIS
+.In sys/syscall.h
+.Ft int
+.Fn syscall SYS_fsconfig "int fd" "unsigned int cmd" "const char *key" "const void *value" "int aux"
+.Sh DESCRIPTION
+.Nm
+works on the context
+.Fa fd ,
+which
+.Xr fsopen 2
+or
+.Xr fspick 2
+gave.
+An argument that
+.Fa cmd
+does not use must be
+.Dv NULL
+or 0.
+The commands are:
+.Bl -tag -width Ds
+.It Dv FSCONFIG_SET_FLAG Pq 0
+Give the option
+.Fa key ,
+which has no value.
+.It Dv FSCONFIG_SET_STRING Pq 1
+Give the option
+.Fa key
+the text
+.Fa value .
+.It Dv FSCONFIG_SET_BINARY Pq 2
+.It Dv FSCONFIG_SET_PATH Pq 3
+.It Dv FSCONFIG_SET_PATH_EMPTY Pq 4
+.It Dv FSCONFIG_SET_FD Pq 5
+Give an option of another kind.
+No type here has one, so the answer is always an error.
+.It Dv FSCONFIG_CMD_CREATE Pq 6
+Make the file system.
+.It Dv FSCONFIG_CMD_RECONFIGURE Pq 7
+Change the file system, which has been mounted, to the options given since
+then.
+What no option names stays as it is.
+.It Dv FSCONFIG_CMD_CREATE_EXCL Pq 8
+As
+.Dv FSCONFIG_CMD_CREATE ,
+which never joins a file system already mounted here.
+.El
+.Pp
+Every type takes
+.Ql source ,
+once, and the flags
+.Ql ro ,
+.Ql rw ,
+.Ql sync ,
+.Ql async
+and
+.Ql dirsync ,
+which are those of the file system and not of one mount, and takes
+.Ql lazytime ,
+.Ql nolazytime ,
+.Ql mand
+and
+.Ql nomand ,
+which change nothing.
+The other options are those
+.Xr mount 2
+takes in its data.
+.Ql tmpfs ,
+.Ql proc ,
+.Ql sysfs ,
+.Ql devpts ,
+.Ql devtmpfs ,
+.Ql mqueue
+and
+.Ql cgroup2
+refuse a bad one at once; another type answers for it when the file system
+is made.
+A key or a value has at most 255 bytes, and the options of one context
+make at most 4095 bytes in
+.Xr mount 2 Ns 's
+form.
+.Pp
+Until it is made a file system takes options and the command to make it;
+made, it waits for
+.Xr fsmount 2 ;
+from then on it takes options and
+.Dv FSCONFIG_CMD_RECONFIGURE ,
+again and again.
+A making or a change that fails leaves the context of no use.
+.Sh RETURN VALUES
+0, or \-1 with
+.Va errno
+set.
+.Sh ERRORS
+.Bl -tag -width Er
+.It Bq Er EBADF
+.Fa fd
+is not open.
+.It Bq Er EBUSY
+The context waits for another step, or has failed; or a file system to be
+made read-only is open for writing, or a device to be mounted is mounted
+already.
+.It Bq Er EFAULT
+.Fa key
+or
+.Fa value
+cannot be read.
+.It Bq Er EINVAL
+.Fa fd
+is negative or no context, an argument is given that the command does not
+take, the file system has no such option or not with that value, a value
+has a comma, or a second
+.Ql source
+is given.
+A read of the context tells which option it was.
+.It Bq Er EOPNOTSUPP
+There is no such command, or the type takes options as text alone.
+.It Bq Er EPERM
+The caller may not mount this type, or asks for a change of a file system
+it picked and is not privileged.
+.El
+.Pp
+The commands that make and change a file system also give the errors of
+.Xr mount 2 .
+.Sh SEE ALSO
+.Xr fsmount 2 ,
+.Xr fsopen 2 ,
+.Xr fspick 2 ,
+.Xr mount 2 ,
+.Xr proc 5 ,
+.Xr tmpfs 5

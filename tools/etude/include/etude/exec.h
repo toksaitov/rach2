@@ -86,6 +86,8 @@ struct etude_exec_spec {
     void *reg_ctx;           /* the context of `reg` and `child` */
     int posix_only;          /* nonzero: use no interface beyond POSIX, as on a
                                 system without a subreaper, as the tests do on Linux */
+    int no_uring;            /* nonzero: on Linux, refuse io_uring to the process and
+                                its descendants, as posix_refuse_uring does */
     const char *verdict;     /* where a keeper whose controller has gone, or
                                 one that reaps orphans, records its cleanup,
                                 or NULL; Windows, which has no keeper, writes

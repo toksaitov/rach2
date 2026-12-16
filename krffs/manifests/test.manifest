@@ -132,6 +132,9 @@ file 04755:0:0 /musl/suidmusl.suid build/tests/musl/suidmusl
 # Its execute-only copy, which uid 1000 may run and not read, so an exec of
 # it must leave the process not dumpable.
 file 0111:0:0 /musl/suidmusl.xonly build/tests/musl/suidmusl
+# isomusl's set-user-ID root copy, whose exec by uid 1000 must clear the
+# persona's ADDR_NO_RANDOMIZE that an exec of the plain program keeps.
+file 04755:0:0 /musl/isomusl.suid build/tests/musl/isomusl
 
 # A small /etc: catfile reads motd and lists the directory, permmusl opens
 # motd, and authmusl resolves root through passwd to uid 0. The shadow lines

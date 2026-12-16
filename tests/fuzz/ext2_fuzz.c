@@ -7,6 +7,7 @@
  * fuzz-deps: rach2/sys/fs/ext2_alloc.c rach2/sys/fs/ext2_batch.c
  * fuzz-deps: rach2/sys/fs/ext2_check.c rach2/sys/fs/ext2_dir.c
  * fuzz-deps: rach2/sys/fs/ext2_file.c rach2/sys/fs/ext2_acl.c
+ * fuzz-deps: rach2/sys/fs/posixacl.c
  * fuzz-deps: tests/host/compat/ids_root.c tests/host/compat/walkseq_host.c
  * fuzz-deps: rach2/sys/fs/ext2.c rach2/sys/fs/bcache.c rach2/sys/fs/fatcommon.c
  * fuzz-deps: rach2/sys/block/chain.c rach2/sys/fs/sleeplock.c
@@ -17,6 +18,7 @@
  * fuzz-deps: tests/host/compat/mutex_none.c tests/host/compat/kirq_on.c
  * fuzz-deps: tests/host/compat/kirq_none.c tests/host/compat/fsize_none.c
  * fuzz-deps: tests/host/compat/spin_none.c
+ * fuzz-deps: tests/host/compat/dcache_none.c
  */
 #include "../../rach2/sys/fs/ext2.h"
 #include "fs_common.h"

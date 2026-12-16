@@ -26,6 +26,12 @@
 #include <sys/sysctl.h>
 #endif
 
+#if defined(__linux__)
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <stddef.h>
+#endif
+
 #include "posix.h"
 
 extern char **environ;
@@ -169,6 +175,26 @@ int posix_proc_read(FILE *f, char *buf, size_t size)
     }
     buf[n] = '\0';
     return 1;
+}
+
+void posix_refuse_uring(void)
+{
+#if defined(__linux__)
+    /* io_uring_setup has the number 425 on every architecture. */
+    struct sock_filter code[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 425, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog filter;
+
+    filter.len = sizeof(code) / sizeof(code[0]);
+    filter.filter = code;
+    if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &filter, 0, 0) != 0 && errno == EACCES &&
+        prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0)
+        prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &filter, 0, 0);
+#endif
 }
 
 #if defined(ETUDE_PROC_LINUX)

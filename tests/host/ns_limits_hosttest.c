@@ -26,7 +26,7 @@
  * namespace made while a remount is under way, without a wait; and a
  * writable remount without privilege of a private bind that another
  * remount seals read-only while it waits, refused with EPERM once the wait
- * ends.
+ * ends; and user.max_user_namespaces, counted as max_mnt_namespaces is.
  *
  * Id maps: 340 extents written in descending order, read back sorted by the
  * first id as Linux 4.15 lists a map past five extents, every id mapped both
@@ -118,16 +118,33 @@ struct vfs_mount *vfs_root_mount(void)
     return table[0];
 }
 
-/** vfs.c's copy, as far as the views go: a record in the first free slot
- * past the permanent ones, active, seen by `id` alone, with the flags of
- * `c` and the records it copies. */
-struct vfs_mount *vfs_mount_copy(struct vfs_mount *c, struct vfs_mount *parent, uint32_t id)
+/** vfs.c's copy of a record's string; no row has a mount with a place. */
+const char *vfs_text_copy(const char *s)
+{
+    (void)s;
+    return "";
+}
+
+/** vfs_prop.c's; no row has a mount in a group. */
+void vfs_mount_leave(struct vfs_mount *m, int slave)
+{
+    (void)m;
+    (void)slave;
+}
+
+/** vfs.c's clone, as far as the views go: a record in the first free slot
+ * past the permanent ones, being made, seen by `id` alone, with the flags of
+ * `c`. */
+struct vfs_mount *vfs_mount_clone(struct vfs_mount *c, struct vfs_mount *parent, void *covered,
+                                  const char *path, uint32_t id)
 {
     struct vfs_mount *m;
     int i;
 
     for (i = VFS_PERMANENT; i < SLOTS && table[i]; i++) {
     }
+    (void)covered;
+    (void)path;
     m = i < SLOTS ? calloc(1, sizeof(*m)) : NULL;
     if (!m || idset_add(&m->ns_seen, id) != 0) {
         if (m) {
@@ -136,11 +153,9 @@ struct vfs_mount *vfs_mount_copy(struct vfs_mount *c, struct vfs_mount *parent, 
         free(m);
         return NULL;
     }
-    m->state = VFS_ACTIVE;
+    m->state = VFS_MOUNTING;
     m->flags = c->flags;
     m->parent = parent;
-    m->copy_of = c;
-    m->origin = c->origin ? c->origin : c;
     table[i] = m;
     copies++;
     return m;
@@ -203,14 +218,52 @@ void net_ns_gone(struct netns *ns)
     (void)ns;
 }
 
-struct netdev *netif_ns_lo_new(void)
+/** Keep nothing: no row reads /proc/sys. */
+int sysctl_register(const struct sysctl_def *def)
 {
+    (void)def;
+    return 0;
+}
+
+/** Print nothing: the rows judge what they find, not the log. */
+void klog(int level, const char *subsystem, const char *format, ...)
+{
+    (void)level;
+    (void)subsystem;
+    (void)format;
+}
+
+struct netdev *netif_ns_lo_new(const struct netns *ns)
+{
+    (void)ns;
     return NULL;
 }
 
 void ipc_ns_gone(struct ipcns *ns)
 {
     (void)ns;
+}
+
+/* The cgroup hierarchy's, which no row makes a cgroup namespace of. */
+void cgroup_register_namespace(struct cgroup *(*root_of)(const struct process *thread))
+{
+    (void)root_of;
+}
+
+struct cgroup *cgroup_member(const struct process *thread)
+{
+    (void)thread;
+    return NULL;
+}
+
+void cgroup_get(struct cgroup *group)
+{
+    (void)group;
+}
+
+void cgroup_put(struct cgroup *group)
+{
+    (void)group;
 }
 
 int mq_root_made(struct ipcns *ns)
@@ -456,7 +509,7 @@ static void thousand(void)
 
     current_proc = &kids[700];
     dev = copy_seen(table[1]);
-    vfs_mount_hide(dev);
+    vfs_mount_unsee(dev);
     CHECK(dev && !vfs_mount_seen(dev) && copy_seen(table[1]) == NULL,
           "a copy hidden from the 700th");
     current_proc = &kids[699];
@@ -540,6 +593,51 @@ static void limits(void)
     }
     ns_set_max_mnt(&init_userns, NS_LIMIT_MAX);
     CHECK(mnt_ids.count == 1 && mnt_list == NULL, "every id but the first is free again");
+}
+
+/**
+ * user.max_user_namespaces: the first limit as Linux derives it from
+ * memory, a negative one refused, the namespace past it refused with
+ * ENOSPC, and one made in a user namespace below counted against the
+ * first's limit for the owner of the one below, as Linux's ucounts count
+ * it, though its own has room; every charge freed at the namespaces' end.
+ */
+static void user_limits(void)
+{
+    static process_t parent, kids[3], inner[2];
+    int i;
+
+    CHECK(ns_max_user(&init_userns) ==
+              (int32_t)((uint64_t)FRAMES * 4096u / (8u * NS_THREAD_SIZE) / 2u),
+          "the first user limit is half of Linux's max_threads for the memory");
+    CHECK(ns_set_max_user(&init_userns, -1) == -EINVAL, "a negative user limit is EINVAL");
+    CHECK(ns_set_max_user(&init_userns, 2) == 0, "the user limit set to 2");
+    as_user(&parent, 1000);
+    current_proc = &parent;
+    for (i = 0; i < 3; i++) {
+        as_user(&kids[i], 1000);
+    }
+    CHECK(ns_fork(&kids[0], &parent, CLONE_NEWUSER) == 0 &&
+              ns_fork(&kids[1], &parent, CLONE_NEWUSER) == 0,
+          "uid 1000 makes two user namespaces under a limit of 2");
+    CHECK(ns_fork(&kids[2], &parent, CLONE_NEWUSER) == -ENOSPC, "the third is ENOSPC");
+    ns_release(&kids[1]);
+    CHECK(kids[0].userns && kids[0].userns->max_user == NS_LIMIT_MAX,
+          "a new user namespace's user limit is INT_MAX");
+    for (i = 0; i < 2; i++) {
+        as_user(&inner[i], 1000);
+    }
+    current_proc = &kids[0];
+    CHECK(ns_fork(&inner[0], &kids[0], CLONE_NEWUSER) == 0,
+          "one made below it, the second charged to uid 1000 in the first");
+    CHECK(ns_fork(&inner[1], &kids[0], CLONE_NEWUSER) == -ENOSPC,
+          "the next is past the first's limit for uid 1000, though its own has room");
+    ns_release(&inner[0]);
+    ns_release(&inner[1]);
+    ns_release(&kids[0]);
+    ns_release(&kids[2]);
+    ns_set_max_user(&init_userns, NS_LIMIT_MAX);
+    CHECK(user_list == NULL, "every user namespace's charge is freed");
 }
 
 static process_t waiter_parent, waiter;
@@ -682,7 +780,6 @@ static void maps(void)
     CHECK(strncmp(read_back + 200 * 33, line, 33) == 0, "the 201st is first id 400");
     CHECK(ns_map_write(u, NS_MAP_UID, "0 0 1\n", 6, &root) == -EPERM, "a map is written once");
 
-    child.ns_granted = 1;
     child.euid = child.ruid = 3u * 7u;
     current_proc = &child;
     as_user(&grand, 3u * 7u);
@@ -708,7 +805,6 @@ static void maps(void)
           "a map of three extents");
     ns_release(&grand);
     as_user(&grand, 0);
-    grand2.ns_granted = 1;
     current_proc = &grand2;
     CHECK(ns_fork(&grand, &grand2, CLONE_NEWUSER) == 0, "a namespace below it");
     CHECK(grand.userns && ns_map_write(grand.userns, NS_MAP_UID, "0 0 5\n", 6, &grand2) == -EPERM,
@@ -724,6 +820,7 @@ int main(void)
     boot();
     thousand();
     limits();
+    user_limits();
     remount_wait();
     remount_locked();
     maps();

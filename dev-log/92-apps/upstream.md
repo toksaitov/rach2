@@ -1,6 +1,292 @@
 # Upstream faults of milestone 92
 
-The [index](../upstream.md) lists these faults with those of the other milestones.
+The format and the index of every milestone's faults are in [dev-log/upstream.md](../upstream.md).
+
+## xfce4-panel drops launcher translations when it copies an application entry
+
+* Project: xfce4-panel 4.20.8, nixpkgs' source at `39b5f66b5e5b`, SHA-256 `Q+QV0NFM3vL92o6ApPI9qmkkmZiqyjo/Q+lRHLudtGg=` in base64.
+* Fails: a launcher keeps the hints of the language in which it was added. `launcher_plugin_item_duplicate` in `plugins/launcher/launcher.c:564` loads the entry without `G_KEY_FILE_KEEP_TRANSLATIONS` and writes out the result. The panel loads that copy on later starts.
+* Found: 2026-12-16, QEMU, in the installed desktop's U5 user test at `c432b469e`, milestone 92.
+* Reproduction: log in to a new account in English, choose Russian in Language, log out and log in again. Hold the pointer over the dock's terminal or file manager. Its hint is still English while the menu uses the new language. The same happens when choosing Kyrgyz.
+* Evidence: issue #6332 and its picture, `build/user-test/round-1/qemu/faults/dock-hint-english.png` in the tester's copy.
+* Rach2: `nix/desktop/panel-launcher-translations.patch` keeps translations in new copies and restores them to unchanged copies of system entries.
+* Status: unreported.
+* Next: try the change on Xfce's master and send the change that keeps the translations upstream.
+
+## FreeRDP's AVC444 encoder leaves a chroma-only frame in the second stream
+
+* Project: FreeRDP 3.34.2, `freerdp-3.34.2.tar.gz`, SHA-256 `190007b45a08cccc9a46cd1f792e7e67680a2c545398a3a9a3e99b142e64ba94`.
+* Fails: when only the chroma view of a frame changed, `avc444_compress()` sets LC to 2 and writes the chroma stream through `ppAuxDstData`, the second stream, and leaves `ppDstData` as it was (`libfreerdp/codec/h264.c:661` and `:700`). [MS-RDPEGFX] 2.2.4.5 puts the only stream of an LC 2 frame first, the server's writer sends `bitstream[0]` alone for any LC but 0 (`channels/rdpgfx/server/rdpgfx_main.c:904` and `:919`), and the client decodes that first stream as chroma (`libfreerdp/codec/h264.c:875`). The shadow server passes `bitstream[0]` and `bitstream[1]` in that order (`server/shadow/shadow_client.c:1636`) from a zeroed structure (`:1617`), so its chroma-only frames go out with an empty stream and the client's colour lags until the next frame that changes the luma.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 92-6), while writing the RDP server's GFX path on FreeRDP's encoder and reading the shadow server's for comparison.
+* Reproduction: missing. A reproduction needs a source whose change is in chroma alone, such as a recoloured area of equal luma, sent through the shadow server to a client that logs its AVC444 streams' lengths.
+* Evidence: `rdp/graphics/gfx.c`, `gfx_send()`, the swap of the two streams when LC is 2.
+* Rach2: the server swaps `bitstream[0]` and `bitstream[1]` after `avc444_compress()` returns LC 2, in the commit that adds `rdp/graphics/gfx.c`.
+* Status: unreported.
+* Next: check FreeRDP's master for a change to `avc444_compress()` or the shadow server, write the reproduction above, then report it with the line references and the one-line fix of either side.
+
+## FreeRDP's shadow server ends every frame as number 0
+
+* Project: FreeRDP 3.34.0, nixpkgs' source at `39b5f66b5e5b`, SHA-256 `uTni9ds9Uom0mA8/uyTHMOtjxTtc8AH24fxQPrKCj6Y=` in base64.
+* Fails: with the graphics pipeline the shadow server stops sending pictures after eight frames. `shadow_client_send_surface_gfx` copies the start's frame number, still 0, to the end (`server/shadow/shadow_client.c:2084`), and `wrapRdpgfxSurfaceFrameCommand` then gives a new number to its copy of the start alone (line 1501). The client acknowledges the number of the end, 0, so `shadow_encoder_inflight_frames` counts every frame sent as still under way, and the server waits once eight are.
+* Found: 2026-12-16, on the testing host, by `rdp/measure/try.sh desktop`, while trying `rdp-measure`.
+* Reproduction: start `freerdp-shadow-cli /port:3389 -auth -sec-nla` on an X display where something moves, and connect any client that acknowledges frames. The picture stands after eight frames.
+* Evidence: with `WLOG_LEVEL=TRACE` the client logs `RecvEndFramePdu: frameId: 0` for each frame and the server `at most 8 of 8 frames in flight`. Seen with AVC444v2, progressive and RemoteFX in the pipeline.
+* Rach2: nothing in Rach2's own server, which is built on the library and not on the shadow server. `try.sh` has the client suspend its acknowledgements, with `/gfx:AVC444,frame-ack:off`.
+* Status: unreported.
+* Next: check FreeRDP's current master, then send the one-line patch that sets the end's number after the start's.
+
+## FreeRDP's shadow server sends a frame that its encoder skipped
+
+* Project: FreeRDP 3.34.0, as above, with OpenH264 2.6.0.
+* Fails: under its default rate control the shadow server sends surface commands whose H.264 stream is empty, so the client decodes nothing and shows the last picture again. `libfreerdp/codec/h264_openh264.c:285` lets OpenH264 skip frames to hold the bit rate, and the server sends what it gets for a skipped frame (`server/shadow/shadow_client.c:1638` and `:1697`) as if it held a picture.
+* Found: 2026-12-16, on the testing host, by `rdp/measure/try.sh desktop`, whose clip of 6 frames a second showed 2.
+* Reproduction: as above, with a moving picture of much detail, and the client's `/gfx:AVC444,frame-ack:off`.
+* Evidence: of 122 surface commands in 20 s, two in three had a stream of length 0, with AVC444v2 and with AVC420. With `/codec:h264:rate-control:cqp`, under which the encoder skips nothing, all 121 frames of the clip were shown.
+* Rach2: `try.sh` starts the shadow server with that option. What Rach2's own server does about a skipped frame is in the next entry.
+* Status: unreported.
+* Next: check FreeRDP's current master, and whether the change that a skipped frame held reaches the next one.
+
+## FreeRDP's server asks a client without Soft-Sync for a UDP tunnel that it does not serve
+
+* Project: FreeRDP 3.34.2, as in the first entry.
+* Fails: a server set to offer a tunnel sends the multitransport request also to a client that has UDP but not Soft-Sync, and has made no tunnel for it. `multitransport_server_request_mode()` returns `MT_REQUEST_WAIT` there (`libfreerdp/core/multitransport_server.c:333`), under a comment that no tunnel is offered. The client sends its first datagrams to a port where nothing answers for it, and the connection sequence stands until the client gives up.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 92-37), by reading, while writing the server's UDP transport.
+* Reproduction: connect a client that announces `TRANSPORT_TYPE_UDP_FECR` and not `SOFTSYNC_TCP_TO_UDP` to a server with `FreeRDP_SupportMultitransport` on. FreeRDP's own client announces both.
+* Evidence: the lines above. The case `udp_declined` of `tests/system/rdp/tcp/cases.sh` checks that Rach2's server does not ask.
+* Rach2: `vendor/freerdp/udp-offer.patch` returns `MT_REQUEST_NONE` when the program has an `Offer` callback.
+* Status: unreported.
+* Next: check FreeRDP's current master, then send the one-line change for the library's own listener too.
+
+## FreeRDP's client deletes a shared directory with what came into it meanwhile
+
+* Project: FreeRDP 3.34.2, as in the first entry.
+* Fails: a server that removes an empty directory of a shared drive can remove files with it. `drive_file_set_disposition_information()` looks whether the directory is empty when it is marked (`channels/drive/client/drive_file.c:789`), and `drive_file_free()` removes it at the close with `winpr_RemoveDirectory_RecursiveW()` (`:375`), so that a file made between the two is lost. With `FILE_DELETE_ON_CLOSE` (`:368`) nothing looks at all, and a directory that is full goes whole.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 92-37), by reading, while writing the drives of the RDP server.
+* Reproduction: missing. A server that opens a full directory of the drive with `FILE_DELETE_ON_CLOSE` and closes it shows the second case.
+* Evidence: the lines above.
+* Rach2: `rdp-files` removes a directory only when a list made for that shows it empty, and by the disposition, never by `FILE_DELETE_ON_CLOSE`. The window between the client's look and the close stays.
+* Status: unreported.
+* Next: check FreeRDP's current master, then send the change to `RemoveDirectoryW()`, which refuses a directory that is not empty.
+
+## Claude Desktop stays blank after the keyring prompt of its first start
+
+* Project: Claude Desktop 19.28495.1 for Debian amd64, `claude-desktop_19.28495.1_amd64.deb`, SHA-256 `ee0369ee509df6869a6181ea3cf25d0815a8fb802899ab5951b262e468f5b011`, with nixpkgs' gnome-keyring 50.0 and the prompter of gcr 3.41.2.
+* Fails: when the account has no keyring, Claude's first start asks the secret service for its storage key, gnome-keyring has gcr's prompter open "Choose password for new keyring", and Claude's main thread waits in `ppoll` on one eventfd with no timeout. The window stays white, its own buttons do nothing and SIGTERM is not acted on. The window is focused a second after the prompt opens and covered it in one of two first starts. Answering the prompt creates the keyring, but a second prompt that gnome-keyring queued meanwhile is prepared and never performed, and the window stays white until the program is killed. Which project's code leaves the second prompt waiting is missing: Claude's sources are not public, and gnome-keyring's side was not traced.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 92-14), in the Linux reference guest with its automatic login, while bringing Claude to its sign-in window.
+* Reproduction: on a fresh disk, `sh nix/reference/run.sh start nix/apps/claude/default.nix` and `sh nix/reference/run.sh app claude-desktop`. With `--password-store=basic`, or once a keyring exists and is unlocked, the same build draws its welcome page.
+* Evidence: not kept in the tree. The guest's user journal showed the prompter's `starting password prompt` for the first prompt and, after the answer, `preparing a prompt` and `returned from the PromptReady method` for the second with no `received PerformPrompt call`; Claude's `logs/main.log` showed `the cookie jar did not answer in time` after 5000 ms.
+* Rach2: the login window unlocks the account's login keyring with the login password, or creates it, before the session starts, in the commit that adds `unlock_keyring` to `nix/desktop/login.py`; a session from the login window never meets the prompt. A session with no password still does.
+* Status: unreported.
+* Next: run the daemon with `G_MESSAGES_DEBUG=all` to see why it leaves the second prompt unperformed, and whether Claude asked for the collection twice; then report to the project at fault.
+
+## FreeRDP's OpenH264 encoder passes off a skipped picture as a coded one
+
+* Project: FreeRDP 3.34.2, as in the first entry, with OpenH264 2.7.0, `openh264-2.7.0.tar.gz`, SHA-256 `5178775c8b440073e70920e97d195efff721c0e56d0a78cc82c919e95d54924d`.
+* Fails: what a skipped picture changed never reaches the client. `openh264_compress()` sets `bEnableFrameSkip` for a variable rate (`libfreerdp/codec/h264_openh264.c:285`) and returns 1 with a length of 0 for a picture that OpenH264 skipped (`:416`). It never sets `compressDropped`, so `avc420_compress()` does not return its 2, and it does not read `compressDropDisabled`, by which `avc444_compress()` asks that neither view be skipped (`libfreerdp/codec/h264.c:673`). Both functions then keep the skipped picture as the last one sent, so that a later call with the same damage finds no change. OpenH264 skips the picture after one that overran the rate, which in AVC444 is often the other view of the same frame: the client draws old luma with new chroma or the reverse.
+* Found: 2026-12-16, on the testing host, in milestone 92, by typing over a line of 60 ms, 5 Mbit/s and 5% loss, where 48 of 120 letters never appeared.
+* Reproduction: `tests/system/rdp/tcp/cases.sh skipped_frames` with FreeRDP built without `openh264-skip.patch`. It failed in each of six runs.
+* Evidence: `dev-log/92-apps/rdp-results.md`, and `vendor/freerdp/openh264-skip.patch`.
+* Rach2: the patch sets the one flag and obeys the other, and the server sends a skipped frame's damage again, in the commit that adds the patch.
+* Status: unreported.
+* Next: check FreeRDP's current master, then send the patch. The entry above is the same fault as the shadow server meets it.
+
+## FreeRDP's server gives a channel's chunk its own length for the message's
+
+* Project: FreeRDP 3.34.2, as in the first entry.
+* Fails: a message of several chunks from the client ends the server's clipboard. `WTSProcessChannelData()` writes the chunk's length in each `CHANNEL_PDU_HEADER` (`libfreerdp/core/server.c:593`), while `ChannelPduTracker_poll()` takes the first one's for the whole message's and refuses a chunk whose length differs (`libfreerdp/utils/channel_pdu_tracker.c`), as the shorter last one's does. The clipboard's thread then ends, and the connection has no clipboard any more. The RAIL and device channels of the server read through the same function.
+* Found: 2026-12-16, on the testing host, in milestone 92, by pasting 2004 characters in a case of the RDP server.
+* Reproduction: `tests/system/rdp/tcp/cases.sh clipboard` with FreeRDP built without `channel-length.patch`.
+* Evidence: the server logs `totalLength 1600 changed to 818 midway, discarding` and `CheckEventHandle failed with error 13!`; `vendor/freerdp/channel-length.patch`.
+* Rach2: the patch writes the message's length, in the commit that adds it.
+* Status: unreported.
+* Next: check FreeRDP's current master, then send the patch.
+
+## FreeRDP's AVC444v2 encoder puts V in the wrong columns at a width that is not a multiple of 32
+
+* Project: FreeRDP 3.34.2, as in the first entry.
+* Fails: the colours of an AVC444v2 frame whose width is not a multiple of 32 are wrong all over the screen. The second picture of a frame holds U in its left half and V in its right. `RGBToAVC444YUVv2()` starts V at half the frame's width (`libfreerdp/primitives/prim_YUV.c:2232`), while the client reads it from half the width rounded up to 32 (`yuv444_combine_work_callback()`, `libfreerdp/codec/yuv.c:503`), which is where Windows servers put it, by FreeRDP's commits `387fa0201a` and `e4fb0c7200`. At 1366 pixels a pixel in an odd column takes the V of one 10 columns to its right, and at 1360 of one 16 columns. A plain page shows it only in its last columns, at 1366 as a pink and green strip, where the client reads the encoder's padding, and at 1360 not at all.
+* Found: 2026-12-16, on the Linux reference guest, in milestone 92, as the strip at 1366x768.
+* Reproduction: `tests/system/rdp/tcp/cases.sh widths` with FreeRDP built without `avc444v2-width.patch`.
+* Evidence: without the patch the page's colour 1D2B3A was D70037 at 12 pixels from the edge at 1366x768, and the red mark E03030 was FF1B2F at 1360x768. With it the page was 1C2B37 up to the last column at both widths, and the case passed.
+* Rach2: `vendor/freerdp/avc444v2-width.patch`, which is the upstream commit without its tests.
+* Status: fixed upstream after 3.34.2, in commit `e4fb0c7200`, merged on 2026-12-09 by <https://github.com/FreeRDP/FreeRDP/pull/14511>.
+* Next: drop the patch with the first release that has the commit. Microsoft's client has not been tried.
+
+## VLC crashes in native QML when a clip opens on the Linux reference
+
+* Project: VideoLAN's Ubuntu 26.04 VLC 4.0.0 RC1, revision r113292, with Qt 6.10.2. The amd64 Qt plug-in's Debian package has SHA-256 `45b464746258db4b14621aab1ce3ceb153d18f5c0ba942af39288b6080c0e1e2`.
+* Fails: the Qt interface draws its main window, then gets SIGSEGV when a local clip opens. Native code in `libqt_plugin.so` calls `QQmlPrivate::AOTCompiledContext::initCallValueLookup`, which reaches `QMetaObject::methodOffset` at the fault. The generated source line is missing.
+* Found: 2026-12-16 on the Linux reference guest in milestone 92, while trying the local playback case.
+* Reproduction: start the VLC module with its pinned Ubuntu Qt runtime. Set `QML_DISK_CACHE=aot,qmlc` in the launcher and open the clip generated by `nix/apps/vlc/prove.sh`. A launch with the clip on the command line also fails.
+* Evidence: the guest's coredump showed `libqt_plugin.so+0x910153` immediately below `initCallValueLookup`. With `QML_DISK_CACHE=aot-bytecode,qmlc`, the same plugin decoded the clip and sent the 440 Hz tone to PipeWire.
+* Rach2: `nix/apps/vlc/default.nix` chooses QML bytecode through Qt's environment setting and leaves the vendor files intact.
+* Status: unreported.
+* Next: reproduce with the matching Qt on Ubuntu and check a newer VideoLAN build before reporting the generated QML fault.
+
+## VLC's Wayland shared-memory output leaves the window transparent beside the picture
+
+* Project: VideoLAN's Ubuntu 26.04 VLC 4.0.0 RC1, revision r113292. The source tarball has SHA-256 `ec097f83b6c9c699bd522b0ac2abd4ef04efc38b90f2409c6d88173bebd9996a`.
+* Fails: `modules/video_output/wayland/shm.c:174` sizes the Wayland viewport to the fitted picture and leaves the rest of the window's video area undrawn. It also discards the placement's offsets. The Qt interface's transparent surface puts the controls over whatever is behind the window in that area.
+* Found: 2026-12-16 in the milestone 92 user test on the Linux reference guest in QEMU. Reproduced on the installed Rach2 desktop in QEMU.
+* Reproduction: open the user test's `clip.mp4` in VLC with `--vout=wl_shm`, then resize the window to a different aspect ratio. A 4:3 picture exposes the same area in full screen on a widescreen display.
+* Evidence: [issue #6303](https://github.com/toksaitov/rach2/issues/6303) records the first window, the maximized window and reopening the clip. The file manager and Firefox showed through the borders.
+* Rach2: `nix/apps/vlc/letterbox.c` adds a video output that fills the whole window with the fitted picture and black borders, using the vendor's VLC binaries as supplied.
+* Status: unreported.
+* Next: check the current Wayland output before sending a report to VideoLAN.
+
+## pam_systemd treats an empty default ambient set as none given
+
+* Project: systemd 262.2, nixpkgs' source at `39b5f66b5e5b`, SHA-256 `BNL7ah1mtw4G94Sbuj9RL7/XDliI3lZFi0XBeQcMtqg=` in base64.
+* Fails: `default-capability-ambient-set=` with an empty list leaves the set unset, so the built-in default, `CAP_WAKE_ALARM` for a regular user on a seat, still applies, and no value of the option asks for an empty set. `parse_caps()` changes the mask only for a capability it recognises (`src/login/pam_systemd.c:85` and `:90`), so an empty word, or none, leaves it at `CAP_MASK_UNSET`, which `pick_default_capability_ambient_set()` then fills (`:800` and `:1898`). pam_systemd(8) says the default applies when the option is not specified. A service with `PAMName=` raises the set that PAM left again after its change of user (`src/core/exec-invoke.c:6020` and `:6475`), so every process of such a session holds the capability; `login` and sshd lose it at their `setuid`.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 6293), while taking `CAP_WAKE_ALARM` from the session that the login window starts.
+* Reproduction: missing. A reproduction puts `default-capability-ambient-set=` on pam_systemd's line in the PAM stack of a service with `PAMName=`, `User=` a regular account and `XDG_SEAT=seat0`, and reads `CapAmb` of its main process, which the source above says is `0000000800000000`.
+* Evidence: `nix/desktop/default.nix`, the comment on `desktop-session@`'s `ExecStart`.
+* Rach2: `desktop-session@.service` runs its login shell through `setpriv --inh-caps=-all --ambient-caps=-all`, in the commit that adds it.
+* Status: unreported.
+* Next: check systemd's main for a change to `parse_caps()`, run the test above, and report it, with a patch that sets the mask to 0 for an empty list.
+
+## bubblewrap takes an inherited ambient capability for file capabilities
+
+* Project: bubblewrap 0.13.1, nixpkgs' source at `39b5f66b5e5b`, SHA-256 `sgIATYiBYbHaftA+ShIqfxS3OScz7VurjPciL2WB1oQ=` in base64.
+* Fails: bubblewrap run by an ordinary user, not set-user-ID, ends with `Unexpected capabilities but not setuid, old file caps config?` when its caller passed it an ambient capability. `acquire_privs()` refuses any permitted capability of a caller that is not root (`bubblewrap.c:805` and `:810`), with `has_caps()` reading the permitted set (`:711`), and the comment there takes it for a binary given file capabilities. An ambient capability lands in the permitted set at `execve`, and systemd gives one, `CAP_WAKE_ALARM`, to every graphical session on a seat ([pam_systemd's entry above](#pam_systemd-treats-an-empty-default-ambient-set-as-none-given)), so every program in nixpkgs' FHS environment, which is bubblewrap, fails to start from such a session.
+* Found: 2026-12-16 on the testing host, in milestone 92, by the user test's run on the Linux reference (task 6284), where IntelliJ IDEA, Rider, CLion, Steam and Claude did not open from the menu.
+* Reproduction: as task 6284's tester reports it, in a session from the login window before the fix `grep CapAmb /proc/self/status` gave `0000000800000000`, each of the five logged the message above, and `setpriv --ambient-caps=-all idea` opened IDEA's window. After the fix each of the five opened its first window from the menu, its `bwrap` with `CapPrm` and `CapAmb` 0.
+* Evidence: the tester's report on task 6293's issue on GitHub; the journal and pictures of the check, not kept in the tree.
+* Rach2: the session holds no capability, as the entry above says, and the five programs open, in the same commit.
+* Status: unreported.
+* Next: check bubblewrap's main for a change to `acquire_privs()`, and propose that it lower an inherited ambient set, or name it in its message, in place of refusing.
+
+## xfce4-panel's autohiding panel takes the keyboard each time it shows under labwc
+
+* Project: xfce4-panel 4.20.8, nixpkgs' source at `39b5f66b5e5b`, SHA-256 `Q+QV0NFM3vL92o6ApPI9qmkkmZiqyjo/Q+lRHLudtGg=` in base64, under labwc 0.20.2 with gtk-layer-shell 0.10.1.
+* Fails: a window that becomes active over a maximized one does not get the keys, which go to the dock. The panel asks for on-demand keyboard interactivity (`panel/panel-window.c:716`), and with intelligent autohide on Wayland it hides while the active window is maximized and shows when another becomes active (`:3130`); it hides by unmapping its window (`:1928`), so each showing maps a new layer surface. labwc gives the keyboard to an on-demand layer surface of the top or overlay layer as it maps (`src/layers.c:421` and `:426`). A program started from the menu, the dock or labwc's own key, a dialog such as Writer's Save, Impress's slide show and a window just unmaximized all lose the keyboard to the dock until a click.
+* Found: 2026-12-16 on the testing host, in milestone 92, by task 6284's user test on the Linux reference, and traced in task 6285.
+* Reproduction: `sh nix/reference/run.sh start` without `panel-keyboard.patch`; start Firefox from the menu, which opens maximized, then a terminal from the menu, and type a command four seconds later. With labwc's `--debug`, the log shows `new layer_surface` and `interactive-on-demand` for the dock 0.39 s after the terminal's `[map]`. A command was lost in 2 of 2 starts from the menu and 2 of 2 by Super+Enter; Writer's Save As over a maximized Writer lost the name in 2 of 2, and Impress's slide show over a maximized Impress missed its Esc in 2 of 2.
+* Evidence: `nix/desktop/panel-keyboard.patch`. The logs and pictures of the check are not kept in the tree.
+* Rach2: the panel maps with no keyboard interactivity, asks for it on demand once the pointer enters it, so that a click gives a plugin's entry the keys, and gives the request up when it hides, by `nix/desktop/panel-keyboard.patch` in the commit that adds it. With it, over a maximized window, 8 of 8 terminals started from the menu, 8 of 8 from the dock and 8 of 8 by Super+Enter ran their command, and Writer's Save As took its name, Impress's slide show ended at Esc and an unmaximized Writer took its text, 8 of 8 each.
+* Status: unreported.
+* Next: check xfce4-panel's master for a change to the panel window's keyboard mode, then send the patch. The GNU root runs Debian's xfce4-panel under labwc 0.8.3 with the same dock, and was not tried.
+
+## NixOS's cache serves compressed listings without their encoding
+
+* Project: <https://cache.nixos.org>, as it answered on 2026-12-16. The program that stored the files, and its version, are missing.
+* Fails: a listing, `HASH.ls`, that is stored compressed with Zstandard comes as `application/json` with no `Content-Encoding`, so an HTTP client hands on the packed bytes as if they were the JSON. The code that does it is not known.
+* Found: 2026-12-16, in the Linux reference guest and on the testing host, in milestone 92, when `tools/nix/space.sh` asked for 2352 MiB for TeX Live, whose archives unpack to 5990.
+* Reproduction: `curl -s --compressed -D - https://cache.nixos.org/ldk0nd4rsrxccg85yfm54m4pghinjd8d.ls | head -c 1000`. The answer names no encoding, and its body begins with the bytes 28 B5 2F FD.
+* Evidence: of the 5170 listings of TeX Live's paths, the 4470 without the header are all compressed and were last modified in June 2026; the 700 with `content-encoding: zstd` are of November and December.
+* Rach2: `tools/nix/space.sh` knows such a listing by its first bytes and reads it with `zstd`, in the commit that adds this entry.
+* Status: unreported.
+* Next: find what stored the listings of June 2026, and whether it was corrected since, then ask the NixOS infrastructure team to set the header on the stored files.
+
+## curl never ends a parallel transfer that it should retry
+
+* Project: curl 8.18.0, Ubuntu 26.04's package 8.18.0-1ubuntu2.8.
+* Fails: with `--parallel` and `--retry`, a transfer that has timed out is not made again, and curl does not exit. It polls its own event descriptor once a second with no socket in the set. The code that does it is not known.
+* Found: 2026-12-16, on the testing host, in milestone 92, when `tools/nix/space.sh` stopped among the records of TeX Live's paths after NixOS's cache had left requests without an answer.
+* Reproduction: serve a file with an HTTP server that leaves the first request without an answer, and run `curl --parallel --retry 4 --speed-limit 1 --speed-time 3 URL`. It was still running after 60 s. Without `--parallel` it had the file after 4 s.
+* Evidence: with 51 such requests, of which every third had no answer the first time, curl was stopped after 60 s in each of four runs, with the files of the others there. curl 8.14.1 of macOS got the file in 4 s.
+* Rach2: `tools/nix/space.sh` leaves out `--retry` and asks again itself, in the commit that adds this entry.
+* Status: unreported.
+* Next: try curl's current master, find the commit after 8.14.1 that brought it, then report it.
+
+## LibreOffice shows the language of LC_MESSAGES and passes over LANGUAGE
+
+* Project: LibreOffice 26.8.3 for Linux amd64, `LibreOffice_26.8.3_Linux_x86-64_deb.tar.gz`, SHA-256 `e7cd3538e85818ff9dd9bb65386769fde927011242aace5a144989f4000dcabf`, with its Russian interface pack, `LibreOffice_26.8.3_Linux_x86-64_deb_langpack_ru.tar.gz`, SHA-256 `bd272a153232dcfe7fadeffea235087939bce072458441d59285e70b0232b84e`.
+* Fails: LibreOffice takes the language of its menus from the locale of LC_MESSAGES and reads no further. With `LANG=ky_KG.UTF-8` it opens in English, though its Russian pack is installed, whether `LANGUAGE` is `ky:ru`, as gettext's programs read it to show Russian, or `ru` alone; with `LC_MESSAGES=ru_RU.UTF-8` beside the same `LANG` it opens in Russian whatever `LANGUAGE` says. The code that chooses the language is missing: LibreOffice's source was not read.
+* Found: 2026-12-16 on the testing host, in milestone 92 (#6291), in the Linux reference guest, while making LibreOffice follow a Kyrgyz session.
+* Reproduction: `sh nix/reference/run.sh start nix/apps/libreoffice/default.nix`, then in the session `env LANG=ky_KG.UTF-8 LANGUAGE=ru .../opt/libreoffice26.8/program/soffice --writer` opens in English, and `env LANG=ky_KG.UTF-8 LANGUAGE=ky:ru LC_MESSAGES=ru_RU.UTF-8 .../soffice --writer` in Russian, with Kyrgyz as the document's language.
+* Evidence: not kept in the tree; the environments were read from `/proc/PID/environ` of `soffice.bin` and the languages from pictures of the screen.
+* Rach2: the launcher sets `LC_MESSAGES` to the locale of the first language in `LANGUAGE` that LibreOffice has, by `rach2.apps.libreoffice.locales`, in the commit that adds `locales` to `nix/compat/default.nix`.
+* Status: unreported.
+* Next: find in LibreOffice's source where the language of the menus is chosen, in `desktop/source/app/langselect.cxx` and the locale backend of `shell/`, and whether it means to read `LANGUAGE`; check master; then report.
+
+## Firefox leaves its welcome page in English when it updates a language pack under it
+
+* Project: Firefox 162.0, nixpkgs' `firefox-unwrapped-162.0` at nixpkgs `39b5f66b5e5b`, with Mozilla's Russian language pack for it, `ru.xpi` of release 162.0, SHA-256 `0z/zcZmxU94IRutISFBLoLumXbzZ7znTz1UB5niGoNo=` in base64.
+* Fails: in a new profile whose Russian pack Firefox installed from its distribution directory as it started, the welcome page opens in Russian, and about a minute later its title and text turn English, and were still English half a minute after that, while the menus and the address bar stay Russian. In that minute the add-on update timer had replaced the pack in the profile with Mozilla's newer build of it for 162.0: the file grew from 638,089 to 638,158 bytes. With updates of the pack turned off, the page stayed Russian past two minutes. The code that leaves the page untranslated is missing: Firefox's source was not traced.
+* Found: 2026-12-16 on the testing host, in milestone 92 (#6291), in the Linux reference guest, in a Russian and in a Kyrgyz session, with Firefox started from the dock.
+* Reproduction: the reference with `nix/locales/default.nix` less its `updates_disabled` policy, a Russian session, no `~/.config/mozilla`; start Firefox and watch the welcome page for 90 s.
+* Evidence: not kept in the tree; the pack's size and mode in the profile's `extensions/`, `app.update.lastUpdateTime.addon-background-update-timer` in `prefs.js`, and pictures of the screen at 30 and 90 s.
+* Rach2: the system's policy turns off updates of the Russian pack, which changes with Firefox through Nix, in the commit that adds the pack to `nix/locales/default.nix`.
+* Status: unreported.
+* Next: reproduce on Mozilla's own build of the current release with a pack installed by hand and an update offered, and see whether the page follows the second `intl:app-locales-changed`; then report.
+
+## Telegram Desktop ends on a null pointer where no keymaps are installed
+
+* Project: Telegram Desktop 7.5.3 for Linux, from telegram.org, SHA-256 `41e235af345d56fc4196c83710d7dc1fc1b3297a56731c04c26ff5599bc916a5`, with the libxkbcommon it carries, whose version is missing.
+* Fails: the program ends on a null pointer as its first window opens when `/usr/share/X11/xkb` does not exist. Its own libxkbcommon looks for the keymaps there. The address, and the code that follows the null pointer, are missing.
+* Found: 2026-12-15 on the testing host, in milestone 92 (task 6054), on the Linux reference.
+* Reproduction: on a NixOS system with nix-ld and no `/usr/share/X11/xkb`, unpack the archive and start `Telegram` in a Wayland session.
+* Evidence: `nix/compat/default.nix`, the comment on `/usr/share/X11/xkb`. The trace of the crash was not kept.
+* Rach2: `nix/compat/default.nix` links `/usr/share/X11/xkb` to xkeyboard-config's keymaps, since `81dac8014` on the reference and `a8b3a1d90` in the system.
+* Status: unreported.
+* Next: take a backtrace with the link removed, try the current release, and report it with the failed load of the keymap named.
+
+## NixOS's Docker module leaves nft out of dockerd's path
+
+* Project: nixpkgs' source at `39b5f66b5e5b`, its module `nixos/modules/virtualisation/docker.nix`, with Docker 29.10.1.
+* Fails: with `virtualisation.docker.daemon.settings."firewall-backend" = "nftables"`, dockerd ends at its start with "failed to find nft tool". The unit's `path` has `kmod`, ZFS where it is the storage driver, and `extraPackages` (`docker.nix:233`), so the program that the setting needs is not found.
+* Found: 2026-12-15 on the testing host, in milestone 92 (task 6107), on the Linux reference.
+* Reproduction: enable Docker in a NixOS configuration with that setting and no `extraPackages`, and read `journalctl -u docker`.
+* Evidence: `nix/containers/default.nix`, and the module's lines above.
+* Rach2: `nix/containers/default.nix` sets `virtualisation.docker.extraPackages = [ pkgs.nftables ]`, since `6befaee74`.
+* Status: unreported.
+* Next: check nixpkgs' master, then propose that the module add `nftables` to the path when the setting asks for it.
+
+## Prism Launcher's AppImage looks for FUSE's helper in /usr/bin alone
+
+* Project: the AppImage runtime inside `PrismLauncher-Linux-x86_64.AppImage` of Prism Launcher 12.0.0, SHA-256 `272c0a3278a8035dd3fcee9dc124783cc27d4c8b9f820684704034b0786b6863`. The runtime's own version is missing.
+* Fails: the AppImage does not mount itself on a system whose `fusermount3` is not in `/usr/bin`. The FUSE library inside it tries `/usr/bin/fusermount3` and then `/usr/bin/fusermount`, and does not search `PATH`. It also opens the file for reading to see whether it is there, so a helper that users may execute but not read, as NixOS installs it, counts as missing.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 6292), on the Linux reference.
+* Reproduction: `sh nix/apps/prism/prove.sh appimage` on a system without the two links that `nix/compat/default.nix` makes; with them it passes.
+* Evidence: `nix/apps/prism/prove.sh`, and the comment on `programs.fuse.enable` in `nix/compat/default.nix`.
+* Rach2: `nix/compat/default.nix` links both names into `/usr/bin` and lets users read the helper, since `91f459c35`. `FUSERMOUNT_PROG` also names the helper to this runtime.
+* Status: unreported.
+* Next: find the runtime's version, check the AppImage project's current one, and propose a search of `PATH` with a test for execution in place of the open.
+
+## ctr reports a failed resize when a command with a terminal ends at once
+
+* Project: containerd 2.4.1, nixpkgs' source at `39b5f66b5e5b`, SHA-256 `wp4cP3kYm1k9ZPj9B37dQx8//1Ept8aIfZseob9Nyv0=` in base64.
+* Fails: `ctr task exec -t` sometimes prints an error, "resize pty", after the output of a command that ran well. It starts the process and then sets the terminal's size (`cmd/ctr/commands/tasks/exec.go:180`, `tasks_unix.go:50`), and logs an error when the process has ended in between. The exit status is right.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 6198).
+* Reproduction: `script -qec 'ctr task exec -t --exec-id e1 TASK /bin/busybox tty' /dev/null`, repeated; the complaint depends on which comes first. How often it comes is missing.
+* Evidence: `tests/system/containers/runtime/engine/guest.sh`, the comment on `ctr exec -t`. From the code, Linux has it too; it was not looked for there.
+* Rach2: nothing in the system. The check reads the first line alone.
+* Status: unreported.
+* Next: count it on Linux, then propose that `HandleConsoleResize` pass over an error that says the process is gone.
+
+## Parole shows a video in a second window on Wayland
+
+* Project: Parole 4.20.0, nixpkgs' source at `39b5f66b5e5b`, SHA-256 `I1wZsuZ/NM5bH6QTJpwd5WL9cIGNtkAxA2j5vhhdaTE=` in base64, under labwc 0.20.2.
+* Fails: a video opens in two windows, the bare picture in one and the controls in another behind it, whose own picture is black. Closing the picture says "GStreamer backend error: Output window was closed". Parole gives GStreamer's sink its window on X11 alone (`src/gst/parole-gst.c:429`), so on Wayland the sink opens a window of its own. The build option `ENABLE_WAYLAND` (`meson.build:90`) is used by no source file.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 6290), by the user test on the Linux reference.
+* Reproduction: open an MP4 file in Parole in a Wayland session.
+* Evidence: the tester's table on task 6295's issue on GitHub. The pictures are not kept in the tree.
+* Rach2: `nix/desktop/` opens a video in VLC, or in mpv where VLC is not installed, since `94cd26948`.
+* Status: unreported.
+* Next: check Parole's master for a sink that draws in a GTK widget, and otherwise report it.
+
+## xfce4-panel's hidden strip maps again and again under a resting pointer
+
+* Project: xfce4-panel 4.20.8, nixpkgs' source at `39b5f66b5e5b`, SHA-256 `Q+QV0NFM3vL92o6ApPI9qmkkmZiqyjo/Q+lRHLudtGg=` in base64, under labwc 0.20.2 with gtk-layer-shell 0.10.1.
+* Fails: while the dock is hidden and the pointer rests on the screen's bottom edge, the thin strip that waits for the pointer maps again about every 229 ms. The cause is missing.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 6285), with labwc's `--debug` log.
+* Reproduction: `sh nix/reference/run.sh start`, with labwc run with `--debug`; maximize a window, so that the dock hides, leave the pointer on the bottom edge and watch the log for `new layer_surface`.
+* Evidence: the tester's note on task 6285's issue on GitHub. It comes with and without `nix/desktop/panel-keyboard.patch`.
+* Rach2: nothing. The strip takes no keyboard, so no key is lost.
+* Status: unreported.
+* Next: trace the panel's enter and leave events against the maps, and measure what it costs in processor time before reporting it.
+
+## Prism Launcher's first start takes no language chosen in Quick Setup
+
+* Project: Prism Launcher 12.0.0, the portable release `PrismLauncher-Linux-Qt6-Portable-12.0.0.tar.gz`, SHA-256 `2a3e849fa41c1b19721c13d8b9a4058eb883ba75bcd8986982811fbb5b4390bb`.
+* Fails: with a fresh data directory, a language chosen in Quick Setup or in Settings is saved and its file downloaded, but the launcher stays in English until it starts again. `Language` is empty at the start, so `m_noLanguageSet` is still false when the index arrives (`launcher/translations/TranslationsModel.cpp:209`), and the change of the directory that the index's link raises comes after it and selects the empty language, which sets `m_noLanguageSet` for good (`:447`). From then on a change of the directory no longer reads it again (`:197`), so a downloaded `mmc_ru.qm` is never taken as the language's file and `selectLanguage` loads nothing. The order is Qt's: the poll after the link returns the inotify descriptor ready, and the queued success of the download is delivered first.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 92-33), on Rach2's installed desktop in QEMU, while recording Prism's languages.
+* Reproduction: start `prismlauncher --dir DIR` with DIR empty, choose русский on Quick Setup's first page, and finish it. The pages and the main window stay English; the log has `Got translation: "ru"` and no `Loading Application Language File`. Start it again with the same DIR and it is Russian.
+* Evidence: not kept in the tree. Under strace the index came by `openat(O_TMPFILE)` and `linkat`, then one `poll` returned the eventfd and the inotify descriptor both ready, and the log has `Got translations index!` before `Dir changed` and `Selected invalid language ""`.
+* Rach2: nothing. The Readme of `nix/apps/prism` says the language takes effect at the next start.
+* Status: unreported.
+* Next: check Prism's develop branch for a change to `indexReceived` or `translationDirChanged`, try the same steps on Linux, then report it with the order of events above.
 
 ## portal-wlr can lose the left edge of merged screen damage
 
@@ -12,3 +298,113 @@ The [index](../upstream.md) lists these faults with those of the other milestone
 * Rach2: `rdp/capture/pipewire.c` compares mapped frames with the preceding picture and marks DMA-BUF frames wholly changed. The direct compositor source receives the compositor's damage.
 * Status: unreported.
 * Next: Check the current upstream source and reproduce the metadata fault with a running compositor before reporting.
+
+## gnome-keyring does not put a keyring made by PAM's unlock on the bus
+
+* Project: gnome-keyring 50.0, nixpkgs' `gnome-keyring-50.0.tar.xz`.
+* Fails: a login keyring that `pam_gnome_keyring` creates through the control socket of a running daemon is listed in the Secret Service's `Collections` but has no object on the bus, so `CreateItem` on it, and on the alias `default`, is `UnknownMethod: Object does not exist at path`. `gkd_secret_service_init_collections` registers the collections found as the service starts (`daemon/dbus/gkd-secret-service.c:944`), and `control_unlock_login` (`daemon/control/gkd-control-server.c:79`) creates one later without `gkd_secret_service_emit_collection_created`, which would register it.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 92-30), after the first login of an account on Rach2, and then alike on NixOS's own Linux kernel.
+* Reproduction: as an account with no `~/.local/share/keyrings`, have the session bus start `org.freedesktop.secrets`, authenticate through a PAM stack of `pam_unix` and `pam_gnome_keyring`, and ask `busctl --user get-property org.freedesktop.secrets /org/freedesktop/secrets/collection/login org.freedesktop.Secret.Collection Locked`.
+* Evidence: the error above on both kernels, also after a log out and a login with the same daemon still running.
+* Rach2: `nix/desktop/login.py` starts the daemon a second time when the keyring it has unlocked is not on the bus.
+* Status: unreported.
+* Next: check gnome-keyring's main branch, then report it with the two places above.
+
+## alsa-lib's OSS plugin takes neither the buffer OSS grants nor the room its user waits for
+
+* Project: alsa-plugins 1.2.12, `alsa-plugins-1.2.12.tar.bz2`, SHA-256 `7bd8a83d304e8e2d86a25895d8dcb0ef0245a8df32e271959cdbdc6af39b66f2`, its `oss/pcm_oss.c`.
+* Fails: `oss_hw_params` asks for the fragments by `SNDCTL_DSP_SETFRAGMENT` and never reads with `SNDCTL_DSP_GETOSPACE` how many it was granted, so on a device that grants another count its positions wrap at the wrong place. The plugin also gives the device's descriptor to poll as it is and has no `poll_revents`: poll is ready with one fragment free, whatever `avail_min` is, and PipeWire in its interrupt mode, which waits until half the buffer is free, is woken again and again without writing.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 92-30), with PipeWire 1.6.12 on Rach2's `/dev/dsp`.
+* Reproduction: a PipeWire `api.alsa.pcm.sink` on `pcm.x { type oss }` with `api.alsa.disable-tsched = true` and 8 periods of 1024 frames; play 5 s of sound and read PipeWire's processor time, which was 4 to 5 s. With 3 periods, where Rach2 grants 5, the offsets disagree.
+* Evidence: the two figures above and the plugin's source. Not tried on Linux's OSS emulation.
+* Rach2: `nix/system/sound.nix` has PipeWire keep time by its own timers, and asks for 16 periods, which the kernel grants.
+* Status: unreported.
+* Next: check the project's master, try it on Linux's `snd-pcm-oss`, then report it.
+
+## garcon does not see a directory of entries change when a link on its path is replaced
+
+* Project: garcon 4.20.0, nixpkgs' source at `39b5f66b5e5b`, SHA-256 `MeZkDb2QgGMaloO6Nwlj9JmZByepd6ERqpAWqrVv1xw=` in base64.
+* Fails: a menu does not load again when a directory of programs' entries becomes another directory. garcon watches each one with `g_file_monitor()` (`garcon/garcon-menu.c:1998`), which follows the links of the path to the directory they lead to at that moment. A change of a Nix profile or of a NixOS system replaces a link, `~/.local/state/nix/profiles/profile` or `/run/current-system`, and leaves the old directory as it is, so no event comes. The first program of an account does show, since its directory was not there before.
+* Found: 2026-12-16 on the testing host, in milestone 92, by task 6300's user test on the Linux reference, and traced in task 6304.
+* Reproduction: `sh nix/reference/run.sh start` without `garcon-links.patch`; as `desktop`, `nix profile add` one program with a menu entry, open the menu, add a second one and look for it in the menu. As task 6300's tester reports it, the second and the third were missing until the next login, and a removed one stayed.
+* Evidence: `nix/desktop/garcon-links.patch`. The pictures of the check are not kept in the tree.
+* Rach2: garcon watches each link on the path too, and when one is replaced it empties its cache of entries and asks for the menu to be loaded again, by `nix/desktop/garcon-links.patch` in the commit that adds it. With it, in an open session on the reference, a second and a third program came into the menu 5 s after the installation, the first went when it was removed, one that a switch of the system added came and went with it, an entry with the same name and other contents showed the new ones, and an account whose profile was there at its login saw the same.
+* Status: unreported.
+* Next: check garcon's master for a change to the monitors, then send the patch. nixpkgs has a patch of the same purpose for GLib, `glib-appinfo-watch.patch`, which names the profiles' directories; garcon's names none.
+
+## GTK keeps an icon theme when a link leads to another directory of the same time
+
+* Project: GTK 3.24.52.
+* Fails: an icon that a newly installed program brings is not found by a program that is running. GTK looks every five seconds at most whether a theme's directory has changed, and compares only its modification time (`gtk/gtkicontheme.c:2768`). Every directory of a Nix store has the same time, so a profile's `share/icons/hicolor` that a link now leads to elsewhere passes for the old one.
+* Found: 2026-12-16 on the testing host, in milestone 92, by task 6304 on the Linux reference.
+* Reproduction: in the reference, with a program in the account's profile that has an icon, log in, `nix profile add` Geany, and open the menu of the desktop's background for the first time, with xfdesktop built on a garcon that does not refresh the icons then. Geany's entry had a blank icon.
+* Evidence: `nix/desktop/garcon-links.patch` and `nix/desktop/whisker-icons.patch`. The picture is not kept in the tree.
+* Rach2: garcon-gtk and the Whisker Menu set the icon theme's search path to what it is before a menu is loaded, which has GTK read the themes again, by the two patches in the commits that add them. Geany, Mines, Chess and Sudoku then had their icons in the Whisker Menu, and Geany and Sudoku in the desktop's.
+* Status: unreported.
+* Next: check the `gtk-3-24` branch, and propose that it compare the directory's device and inode with its time.
+
+## nixpkgs' Steam leaves out the 32-bit libXrandr that the bootstrap's updater needs for its window
+
+* Project: nixpkgs at `39b5f66b5e5b`, its `steam` 1.0.0.87 (`pkgs/by-name/st/steam/package.nix`), with Valve's `steam_1.0.0.87.tar.gz`, SHA-256 `649375d2f9377f8009aaf3e2ff09978041eb9114897d9c5a3886f1d82e27ba1f`, whose `bootstraplinux_ubuntu12_32.tar.xz`, SHA-256 `fba17e3c7550bfcd35bc7f60e04a0f7ba4dad21ce8c8a5704d257c37ce1c9c36`, holds the updater `ubuntu12_32/steam`, SHA-256 `edae4158ad600e1f2fff711cd2335dc377eb12afbfbbf0048f9485565c1c177b`, built on 24 June 2026.
+* Fails: at Steam's first start the updater downloads and unpacks 505 MB with its progress printed to the journal and no window, so the screen shows nothing for minutes. The updater's child for its window opens it only when `dlopen` finds the 32-bit `libX11.so.6`, `libGLX.so` and `libXrandr.so.2`; otherwise it chooses the console without a message (the check at `0x2cadc0` of the updater, which returns false at `0x2cae1a`, `0x2cba8b` and `0x2cbb34`, and the child's choice at `0x2c4721`). The FHS environment's 32-bit libraries are `multiPkgs` (`package.nix:75`), which have no libXrandr, and the bootstrap's own runtime has none either. The second download, made by the client the first one installed, has the full runtime with its libXrandr and shows its window.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 6294), first on the Linux reference by the user test's run (task 6284), then on Rach2 in QEMU, where `updateui_child.txt` says `Using update UI: console` and the child had mapped libX11 and libGLX but no libXrandr.
+* Reproduction: start Steam of nixpkgs' module for an account that never had it, in a graphical session, and read `~/.local/share/Steam/logs/updateui_child.txt`, or the journal, for `Using update UI:`.
+* Evidence: `nix/apps/steam/default.nix`, the comment on `extraLibraries`; `nix/apps/steam/Readme.md`, Results.
+* Rach2: `nix/apps/steam` adds `libxrandr` to the environment's `extraLibraries`, with which the first download's window shows 11 s after the menu, in the commit that adds it.
+* Status: unreported.
+* Next: check nixpkgs' master for a 32-bit libXrandr in `multiPkgs`, then send that as a patch, with Valve's silent fallback to the console as the reason.
+
+## VS Code acknowledges a maximized configure with a frame of its normal size
+
+* Project: Visual Studio Code 1.150.0 for Linux amd64, `code_1.150.0-1796795979_amd64.deb`, SHA-256 `62f0f3444fd6da00b5cbb5112e35c32d974913be7d19aa9c3b42eafc20dd706e`, which is Electron 43.8.13 with Chromium 150.0.7871.250, under labwc 0.20.2 and wlroots 0.20.2 of nixpkgs at `39b5f66b5e5b`.
+* Fails: a window that Code restores maximized can come back at its normal width, 1232 of the screen's 1366 pixels, at a later change of focus, and stays so until it is unmaximized and maximized again. When labwc handles Code's first commit before it reads Code's `set_maximized`, it sends two configures, 0 by 0 with no state and then 1366 by 741 maximized (labwc's `src/xdg.c:219` and `:522`). Code commits a frame of its normal size for the first, a 1232 by 783 buffer with the geometry 1200 by 741 at 16,10. It then acknowledges the configure of its activation, 1366 by 741, maximized and activated, with a buffer still 1232 by 783 and the geometry 1366 by 741 at 0,0. The effective geometry is the one set, clipped to the surface, 1232 by 741, and is recomputed only when the client sets a geometry again (wlroots' `types/xdg_shell/wlr_xdg_surface.c:261-265`, as xdg-shell says), which Code does not do, since its own geometry stays 1366 by 741 when its full frames follow. labwc takes each commit's geometry as the window's size and keeps it for its later configures (`src/xdg.c:337-360`), so at the next change of focus it sends 1232 by 741 with the maximized state, and Code draws that. Where Chromium attaches the old frame with the new geometry is missing: the source of this build is not kept.
+* Found: 2026-12-16 on the testing host, in milestone 92, by task 6208's user test U10 in QEMU at `c432b469e`, after Code's Update opened Firefox over it and Firefox ended; traced in task 6331 on Rach2 and on the Linux reference.
+* Reproduction: on Rach2, `make ARCH=x86_64 nix-desktop NIX_MODULES='[ /PATH/nix/apps/vscode ]'`, then `tests/system/installed-desktop/run.sh start` and `login`. Start Code in the account with `WAYLAND_DEBUG=1`, maximize it, close it and start it again; press Update in its title bar, or run Help: View License, either of which opens Firefox over it; in Firefox press Ctrl+Q and then Alt+F4. Code came back 1232 pixels wide in 1 of 1 tries at `7240a80ca`, with both configures in its trace. On the Linux reference, `sh nix/reference/run.sh start nix/apps/vscode/default.nix`, the same steps kept the full width in 2 of 2, one with Code held to a quarter of a processor: labwc read the commit and `set_maximized` together and sent one configure, maximized. Through a relay that passed Code's requests on in one write up to each `wl_surface.commit` and waited 20 ms after it, labwc sent the two configures and Code came back 1232 pixels wide in 1 of 1.
+* Evidence: the traces and pictures of the check are not kept in the tree.
+* Rach2: nothing. Rach2's stream sockets queue a small send whole and give a reader every queued write up to one with descriptors, as Linux's do (`rach2/sys/ipc/unix.c`, `send_conn` and `recv_stream`), so which of the two orders labwc sees depends only on when Code's requests reach it, and either is allowed.
+* Status: unreported.
+* Next: repeat the relay's steps with a current Chromium under labwc, find the code in Chromium's Wayland window that commits a frame of the old size with the new geometry, and report it to Chromium. A labwc that keeps the size it set for a maximized view, in place of the committed one at `src/xdg.c:359-360`, would hide the fault; it was not tried.
+
+## e2fsck does not find a loop of directories that no path from the root reaches
+
+* Project: e2fsprogs 1.47.4, `vendor/e2fsprogs/e2fsprogs-1.47.4.tar.gz`, SHA-256 `da274408bebbfd13a5a2fc3cfc66e3ffff17c48534673aa67f88d49b99123b96`.
+* Fails: two directories that name each other, with each one's `..` naming the other and no entry outside them, pass pass 3 as connected, so neither `-p` nor `-y` reconnects them and their files stay out of reach. `check_directory` marks each directory it climbs through as done and stops at the first one marked already (`e2fsck/pass3.c:309`), on the assumption that a marked directory was found connected; a loop's own start is marked by the same climb, so the climb stops there. It offers `PR_3_LOOPED_DIR` only on its second try (`:322` and `:346`), which starts once a climb passes 2048 levels, and a loop never gets that deep. `e2fsck -fn` reports only the link count that the loop's `..` makes wrong.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 6328), while proving that Rach2's ext2 check at the mount still stops on a directory named twice by damage rather than by a stopped rename.
+* Reproduction: `mke2fs -t ext2 -b 4096 IMG 16M`; with `debugfs -w IMG`: `mkdir a`, `mkdir a/d`, `mkdir a/d/x`; set the inode number of `..` in `a/d`'s first block, at byte 12, to `a/d/x`'s; then `ln a/d a/d/x/d` and `unlink a/d`. `e2fsck -fn IMG` prints `Inode N ref count is 2, should be 3` and nothing of the loop, and `e2fsck -fy IMG` changes that count alone.
+* Evidence: missing from the tree; the images and the outputs were scratch of the task.
+* Rach2: nothing in e2fsck. The kernel's check at the mount stops at such a loop, `a directory with two parents`, and mounts the volume read-only; `bootctl` arms recovery's `e2fsck -p` once within the hour, so the machine does not restart for ever, but the volume stays read-only until a person removes an entry of the loop by hand.
+* Status: unreported.
+* Next: check e2fsprogs' master for a change to `check_directory`, then report it with the reproduction above. A fix keeps a second bitmap of the directories on the current climb, as the loop pass does, from its first step.
+
+## QEMU's main loop on io_uring loses its wake-up when a processor thread polls
+
+* Project: QEMU 10.2.1, Ubuntu's `qemu-system-x86` 1:10.2.1+ds-1ubuntu3.4.
+* Fails: a guest's request to power off is taken and never carried out, and QEMU runs until it is killed. Since `ded29e64` (November 2025) the main loop waits in `ppoll` on an io_uring in which one-shot polls watch its descriptors, its own wake-up eventfd among them. A processor thread that holds QEMU's lock may run `aio_poll` on the same ring, as the drain of a virtio-blk disk's reset can (`hw/block/virtio-blk.c`, `virtio_blk_reset`). When it takes the completion of the wake-up's poll, `process_cqe_aio_handler` prepares the poll again (`util/fdmon-io_uring.c`, "one-shot so we must re-arm it"), but a prepared request is submitted only by the next `aio_poll` or by the main loop's next turn. The main loop, finding the ring empty again, sleeps on in `ppoll`, with no timeout when no timer is set. From then on `aio_notify` writes to an eventfd that nothing watches.
+* Found: 2026-12-16 on the testing host, in milestone 92 (tasks 6328 and 6342): machines that stayed on after the unmount, under a load of 16 to 40 QEMUs.
+* Reproduction: boot a guest with two processors and one virtio-blk disk under KVM, which mounts the disk, unmounts it, resets it and powers off, 32 at a time on 12 processors, half of them with the serial port on a pipe. At `875a40e88`, 6 of 25,903 boots stood until they were killed at 300 s, 3 on each architecture, each with 27 to 55 requests taken.
+* Evidence: the state of a standing QEMU, read with gdb and `/proc/PID/fdinfo`: the main thread in `ppoll` on the two rings and GLib's eventfd, without a timeout; `notify_me` 1; the wake-up eventfd, descriptor 6, at a count of 17; and in the main context's ring one request prepared and not submitted (`sqe_head` 0x55, `sqe_tail` 0x56), with the opcode `IORING_OP_POLL_ADD`, the descriptor 6 and the events 0x19. `-trace qemu_system_shutdown_request` shows each request of the guest's arrive. The thread that took the completion was not caught in the act; that step is read from the source.
+* Rach2: the kernel asks for the power-off again every ten seconds (`7240a80ca`), which helps a main loop that is late and not one that has lost its wake-up. `etude` refuses io_uring to every case and machine it starts (`posix_refuse_uring` in `tools/etude/posix/process.c`), and QEMU falls back to epoll without a message (`util/aio-posix.c`, `aio_context_setup`). The host's QEMU is unchanged. Under the same load, 42,667 boots started so, 21,334 on x86-64 and 21,333 on i686, all ended, the slowest 0.35 s after its first request.
+* Status: unreported.
+* Next: repeat it on current master, whose `util/fdmon-io_uring.c`, `util/aio-posix.c` and `util/async.c` of 2026-12-16 have no change to this path, and report it. 10.2.2 notifies the main loop when a block request is queued from another thread (`2ae361ef`), which leaves the handlers' polls out; an `aio_notify` or a submission after a processor thread's `aio_poll` would cover them.
+
+## xfdesktop's settings save a wallpaper where the desktop does not read it
+
+* Project: xfdesktop 4.20.1, Debian's `4.20.1-1`; the source read is `xfdesktop-4.20.1.tar.bz2` with SHA-256 `acccde849265bbf4093925ba847977b7abf70bb2977e4f78216570e887c157b8`, under labwc 0.8.3 with GTK 3.24.49.
+* Fails: on Wayland a wallpaper chosen in the Desktop settings does not reach the screen. The settings window names a monitor by `gdk_monitor_get_model` (`xfdesktop_get_monitor_name_from_gtk_widget`, `common/xfdesktop-common.c:112-123`) and saves under `/backdrop/screen0/monitorMODEL`, while the desktop names it by `xfw_monitor_get_connector` (`src/xfdesktop-backdrop-manager.c:169`) and reads `/backdrop/screen0/monitorCONNECTOR`.
+* Found: 2026-12-15 on the LENOVO, during the fix-up of 2026-12-14, when the owner chose a painting; traced to the source on 2026-12-17 in milestone 92 (task 6110).
+* Reproduction: in Debian 13, start labwc 0.8.3 with `WLR_BACKENDS=headless`, open `xfdesktop-settings` and click a picture. `xfconf-query -c xfce4-desktop -lv` shows it under `monitorUnknown` alone, and nothing under `monitorHEADLESS-1`.
+* Evidence: the source lines above, and the script the fix-up left on the LENOVO, recorded in `dev-log/fixups/2026-12-14-demo.md`.
+* Rach2: the GNU root's Xfce session runs `/usr/libexec/rach2-wallpaper-sync`, which copies each setting saved under a model to the connectors of that model's monitors. In the reproduction above with two outputs, a click on a painting then set it for both. The NixOS desktop has 4.20.3 and needs nothing.
+* Status: fixed upstream in 4.20.3, by ed26b06adde9e6c80f9f33316760f6d65861ee21.
+* Next: none; drop the script when the root's snapshot has 4.20.3 or later.
+
+## QEMU writes row padding into PPM screen dumps
+
+* Project: QEMU 10.2.1, Ubuntu's `qemu-system-x86` 1:10.2.1+ds-1ubuntu3.4.
+* Fails: a PPM viewer shows a sheared image when the screen width is not a multiple of four. `ppm_save()` writes the full stride of each pixman row, including alignment bytes. The PPM header describes only the pixels. [QEMU 10.2.1 source](https://github.com/qemu/qemu/blob/v10.2.1/ui/ui-qmp-cmds.c#L292-L300).
+* Found: 2026-12-17 on the testing host, in milestone 92 (task 6355), while checking the Lenovo visit payload's login window in QEMU.
+* Reproduction: boot the payload's desktop root with `-device virtio-vga,xres=1366,yres=768`, wait for the login window and use QMP `screendump` in its default format. Read the P6 header and count the bytes that follow it.
+* Evidence: the header's 1366 by 768 pixels give 4098 bytes per row. The dump had 3,148,800 bytes after the header, or 4100 per row. Reading the rows with that stride showed the login window without the shear.
+* Rach2: the proof read the actual stride. The reference desktop's `shot` command in `nix/reference/run.sh` already requests PNG.
+* Status: patch sent upstream. [QEMU development list](https://lore-kernel.gnuweeb.org/qemu-devel/20261116155409.300888-1-chris.bainbridge@canonical.com/).
+* Next: check for the patch in the testing host's QEMU package when it is updated.

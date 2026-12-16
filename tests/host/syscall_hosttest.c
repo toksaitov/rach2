@@ -97,6 +97,14 @@ static process_t proc;
 static int udp_answer; /* what `udp_tx` answers */
 struct percpu cpu_table[NR_CPUS] = {{.current = &proc}};
 
+/** The log of a registration, which no row reads. */
+void klog(int level, const char *subsystem, const char *format, ...)
+{
+    (void)level;
+    (void)subsystem;
+    (void)format;
+}
+
 /** Every socket here is in the first network namespace. */
 int socket_outside(const struct socket *s)
 {
@@ -679,6 +687,30 @@ int wq_wait_event(wait_queue_t *q, int (*ready)(void *), void *arg)
     control.state = completion;
     CHECK(ready(arg), "completed handshake wakes caller");
     return ready(arg) ? 0 : -EINTR;
+}
+
+/** The deadline of a socket's wait: none, since no row sets a time limit. */
+uint64_t socket_deadline(const struct socket *sock, int send)
+{
+    (void)sock;
+    (void)send;
+    return 0;
+}
+
+/** A socket's wait with no time limit: `wq_wait_event`, as socket.c's. */
+int socket_wait(struct socket *sock, int (*cond)(void *), void *arg, uint64_t deadline)
+{
+    (void)deadline;
+    return wq_wait_event(&sock->waiters, cond, arg);
+}
+
+/** The send context of the model's one processor (ip.h): the first
+ * namespace, no mark and no type of service. */
+struct ip_tx_context *ip_tx_here(void)
+{
+    static struct ip_tx_context here;
+
+    return &here;
 }
 
 /** Count a wake of every waiter, which a shutdown makes. */
@@ -2179,6 +2211,42 @@ int ip6_tx_whole(const uint8_t *dg, uint32_t len, const uint8_t *dst, int ifinde
     return -EINVAL;
 }
 
+/** No row sends on a raw IPv6 socket: no route. */
+struct netdev *ip6_route(const uint8_t *dst, int ifindex, uint8_t *via)
+{
+    (void)dst;
+    (void)ifindex;
+    (void)via;
+    CHECK(0, "no row routes an IPv6 datagram");
+    return 0;
+}
+
+/** No row sends on a raw IPv6 socket: -EADDRNOTAVAIL. */
+int ip6_source(const struct netdev *out, const uint8_t *dst, uint8_t *src)
+{
+    (void)out;
+    (void)dst;
+    (void)src;
+    CHECK(0, "no row chooses an IPv6 source");
+    return -EADDRNOTAVAIL;
+}
+
+/** No row sends on a raw IPv6 socket: -EINVAL. */
+int ip6_tx_opts(const uint8_t *src, const uint8_t *dst, int ifindex, uint8_t nh,
+                const uint8_t *payload, uint16_t plen, uint8_t hlim, int opts)
+{
+    (void)src;
+    (void)dst;
+    (void)ifindex;
+    (void)nh;
+    (void)payload;
+    (void)plen;
+    (void)hlim;
+    (void)opts;
+    CHECK(0, "no row sends on a raw IPv6 socket");
+    return -EINVAL;
+}
+
 /** No row sends an ICMPv6 message: -EINVAL. */
 int icmp6_send_opts(const uint8_t *src, const uint8_t *dst, int ifindex, uint8_t *msg, uint16_t len,
                     uint8_t hlim, int opts)
@@ -2485,6 +2553,14 @@ int net_addr_source(net_addr_t bound, net_addr_t dst, int ifindex, net_addr_t *s
     (void)ifindex;
     *src = bound;
     return 0;
+}
+
+/** Choose a source as `net_addr_source` does; the model has one namespace. */
+int net_addr_source_in(const struct netns *ns, net_addr_t bound, net_addr_t dst, int ifindex,
+                       net_addr_t *src)
+{
+    (void)ns;
+    return net_addr_source(bound, dst, ifindex, src);
 }
 
 /** The syscall fixture has no interfaces or IPv6 link-scoped endpoints. */

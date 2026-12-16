@@ -4,6 +4,7 @@
  * and ext2.Readme.md.
  */
 
+#include "dcache.h"
 #include "ext2_internal.h"
 #include "walkseq.h"
 #include "../lib/kirq.h"
@@ -258,6 +259,7 @@ static void node_drop(struct ext2_mount *em, struct ext2_node *n)
         n->next->prev = n->prev;
     }
     em->node_count--;
+    kfree(n->dir_hints);
     kfree(n);
     em->nodes_gone++;
     wq_wake_all(&em->node_wq);
@@ -376,6 +378,8 @@ static void em_locks_init(struct ext2_mount *em)
     spin_lock_init(&em->count_lock, "ext2 counts");
     spin_lock_init(&em->admit_lock, "ext2 admission");
     spin_lock_init(&em->share_lock, "ext2 shared lists");
+    spin_lock_init(&em->newdir_lock, "ext2 new names");
+    em->newdir_sweep = EXT2_NEWDIR_SWEEP;
     wait_queue_init(&em->node_wq);
     em->reap = 0;
     em->reap_count = 0;
@@ -1880,10 +1884,11 @@ static uint32_t overhead_blocks(const struct ext2_mount *em)
 
 /**
  * The `statfs` of `vfs_ops`: the volume's size, free and reserved blocks and
- * inodes. The size leaves out the blocks of the volume's own structures
- * (`overhead_blocks`), as Linux's ext2 does under its default `bsddf`, so
- * `df` counts as used only what files and directories take, as `du` does.
- * Always 0.
+ * inodes, the kept frees among the free (`ext2_late_free`), read as one
+ * word with no lock. The size leaves out the blocks of the volume's own
+ * structures (`overhead_blocks`), as Linux's ext2 does under its default
+ * `bsddf`, so `df` counts as used only what files and directories take, as
+ * `du` does. Always 0.
  */
 static int ext2_statfs(struct vfs_mount *mnt, struct vfs_statfs *st)
 {
@@ -1893,7 +1898,7 @@ static int ext2_statfs(struct vfs_mount *mnt, struct vfs_statfs *st)
     st->magic = EXT2_SUPER_MAGIC;
     st->bsize = em->block_size;
     st->blocks = em->blocks > overhead ? em->blocks - overhead : 0;
-    st->bfree = ext2_free_blocks(em);
+    st->bfree = ext2_free_blocks(em) + em->lates;
     st->reserved = em->r_blocks;
     st->files = em->inodes;
     st->ffree = ext2_free_inodes(em);
@@ -2078,7 +2083,8 @@ static int nodes_settle(struct ext2_mount *em, int owner)
 
 /**
  * The work of `sync`: the batch drained, the final puts left on `em->reap`
- * done, every marked node stored (`nodes_settle`, by the gate's owner when
+ * done, the kept frees made (`ext2_late_free`), every marked node stored
+ * (`nodes_settle`, by the gate's owner when
  * `owner` is set) on a mount that writes,
  * and, on one that keeps its state, the superblock's free counts and state
  * left dirty under `em->super`, then the device's dirty buffers written and
@@ -2107,6 +2113,11 @@ static int sync_volume(struct vfs_mount *mnt, int *settle, int owner)
     *settle = 0;
     rc = ext2_writeback_drain(em);
     em_reap(em);
+    if (rc == 0) {
+        int late = ext2_late_free(em);
+
+        rc = late < 0 ? late : 0;
+    }
     if (rc == 0 && ext2_writes(em)) {
         *settle = nodes_settle(em, owner);
     }
@@ -2147,7 +2158,8 @@ static int ext2_sync(struct vfs_mount *mnt)
  * once its first byte is as old as `before`, as
  * Linux's flusher writes an inode's pages back once the inode has been
  * dirty for `dirty_expire_centisecs` (`wb_check_old_data_flush`,
- * fs/fs-writeback.c). The drain writes only what the cache must free for
+ * fs/fs-writeback.c), and the kept frees made once the first is as old
+ * (`ext2_late_old`). The drain writes only what the cache must free for
  * its copies (`bcache_reserve`), and the cache's write-back of the rest is
  * the flusher's. A mount that a fault made read-only (`ext2_mark_error`)
  * drains the writes it accepted before, as Linux's flusher writes the dirty
@@ -2163,6 +2175,9 @@ static int ext2_writeback_old(struct vfs_mount *mnt, uint64_t before)
     struct ext2_mount *em = ext2_em_of(mnt);
     int rc;
 
+    if (ext2_writes(em)) {
+        ext2_late_old(em, before);
+    }
     if (!ext2_writes(em) || !ext2_batch_pending(em) || em->wb->born > before) {
         return 0;
     }
@@ -2387,15 +2402,18 @@ static int nodes_unstored(struct ext2_mount *em)
  * Make a read-only mount writable, or one a fault stopped (EXT2_MODE_STOPPED),
  * whose operations under way `em_close` waited for: the only way a stop ends.
  * The writes the batch accepted before the fault (`ext2_mark_error`) are
- * drained, the final puts left on the list reaped, and every marked node stored
+ * drained, the final puts left on the list reaped, the kept frees dropped
+ * with their blocks taken (`ext2_late_drop`), and every marked node stored
  * (`nodes_settle`), a directory whose growth failed to store it among them,
  * with the mount writing for the purpose (`em->opening`), whether it was
  * stopped or read-only after a remount whose settle failed; then the final puts
  * are held back (`em_hold`), and a node still marked refuses the check
  * (`nodes_unstored`), so that the check reads the volume the nodes leave; a
  * volume whose valid bit is clear or whose error bit is set is checked as a
- * writable mount checks it, the batch set up when the mount has none, the valid
- * bit cleared on the medium, and the mode set EXT2_MODE_RW under `em->super`.
+ * writable mount checks it. Forget the mount's cached names after the check,
+ * which may have cleared a name even if a later repair failed. Set up the
+ * batch when the mount has none, clear the valid bit on the medium, and
+ * set the mode to EXT2_MODE_RW under `em->super`.
  * A check that stops sets EXT2_MODE_RO and the VFS's read-only flag under
  * `em->super` instead, as a mount whose check stops does (`mount_mode`), before
  * the caller lets the held final puts go: a stopped mount would free their
@@ -2422,6 +2440,7 @@ static int remount_writable(struct ext2_mount *em)
     em->opening = 1;
     rc = ext2_writeback_drain(em);
     em_reap(em);
+    ext2_late_drop(em);
     if (rc == 0) {
         rc = nodes_settle(em, 1);
     }
@@ -2430,7 +2449,14 @@ static int remount_writable(struct ext2_mount *em)
         rc = nodes_unstored(em);
     }
     if (rc == 0 && (!(em->state & EXT2_VALID_FS) || (em->state & EXT2_ERROR_FS))) {
+        int big;
+
         rc = ext2_check_volume(em);
+        big = ext2_big_enter();
+        vfs_seq_begin();
+        dcache_forget_mount(em->mnt);
+        vfs_seq_end();
+        ext2_big_exit(big);
         if (rc > 0) {
             ext2_super_lock(em);
             em->mode = EXT2_MODE_RO;
@@ -2625,17 +2651,19 @@ static int table_listed(const struct ext2_node *m)
 
 /**
  * Whether the table block `blk` may name a block tagged `owner`, a data or
- * pointer block of inode `owner` (`ext2_write_owned`), that the device lacks:
- * that inode is in it and its node has allocated or freed since its blocks
- * were last written, by the test `table_unsynced` makes, or, while a list
- * was lost, is not in memory or was loaded again since (`lost_list`). A
- * block a file overwrote in place is named on the device already. The
- * cache writes such a block before the table block, as it does every
- * shared block dirtied before it. Runs under the cache's walks, under its
- * write lock or its spinlock and with or without the big lock, so it looks
- * the node up and reads its lists under `em->share_lock`, under which the
- * hash changes and a node leaves it before it is freed (`node_drop`), and
- * sleeps nowhere.
+ * pointer block of inode `owner` (`ext2_write_owned`): 0 when that inode is
+ * not in it. BCACHE_NAMES_NEW when the device may lack the block: its node
+ * has allocated or freed since its blocks were last written, by the test
+ * `table_unsynced` makes, or, while a list was lost, is not in memory or was
+ * loaded again since (`lost_list`). The cache writes such a block before the
+ * table block, as it does every shared block dirtied before it.
+ * BCACHE_NAMES_OLD otherwise: a block a file overwrote in place is named on
+ * the device already, and one an `fsync` took off the list has been written,
+ * but perhaps not flushed, which the cache knows. Runs under the cache's
+ * walks, under its write lock or its spinlock and with or without the big
+ * lock, so it looks the node up and reads its lists under `em->share_lock`,
+ * under which the hash changes and a node leaves it before it is freed
+ * (`node_drop`), and sleeps nowhere.
  */
 static int table_names(void *arg, uint64_t blk, uint64_t owner)
 {
@@ -2644,10 +2672,10 @@ static int table_names(void *arg, uint64_t blk, uint64_t owner)
     uint32_t flags;
     int names;
 
-    if (owner == 0 || owner > em->inodes) {
-        return 1;
+    if (owner == 0) {
+        return BCACHE_NAMES_NEW;
     }
-    if (ext2_inode_offset(em, (uint32_t)owner) >> BCACHE_BLOCK_SHIFT != blk) {
+    if (owner > em->inodes || ext2_inode_offset(em, (uint32_t)owner) >> BCACHE_BLOCK_SHIFT != blk) {
         return 0;
     }
     flags = spin_lock_irqsave(&em->share_lock);
@@ -2655,7 +2683,31 @@ static int table_names(void *arg, uint64_t blk, uint64_t owner)
     names =
         (m && table_listed(m)) || ((!m || m->lost_list) && (em->shared_lost || em->device_lost));
     spin_unlock_irqrestore(&em->share_lock, flags);
-    return names;
+    return names ? BCACHE_NAMES_NEW : BCACHE_NAMES_OLD;
+}
+
+/**
+ * The inodes whose slots lie in the table block `blk` (`block_in_table`),
+ * from `*first` on, `*count` of them: the only owners `table_names` may say
+ * the block names, which bound the cache's look for what it waits for
+ * (`bcache_sync_owners`). 1, or 0 for a block outside every table. The
+ * cache asks only on a volume of 4 KiB blocks, where its block is the
+ * volume's, and the call reads only what the mount fixed.
+ */
+static int table_owners(void *arg, uint64_t blk, uint64_t *first, uint64_t *count)
+{
+    const struct ext2_mount *em = arg;
+    uint64_t per = BCACHE_BLOCK_BYTES / em->inode_size, at;
+    uint32_t g;
+
+    if (!block_in_table(arg, blk)) {
+        return 0;
+    }
+    g = ((uint32_t)blk - em->first_data) / em->bpg;
+    at = (blk - ext2_le32(em->gd + g * 32 + 8)) * per;
+    *first = (uint64_t)g * em->ipg + at + 1;
+    *count = at + per <= em->ipg ? per : em->ipg - at;
+    return 1;
 }
 
 /** The `unmount` of `vfs_ops`: the mount's nodes, batch, descriptors and
@@ -2670,6 +2722,7 @@ static void ext2_unmount(struct vfs_mount *mnt)
         (void)ext2_writeback_error(em, -EIO);
     }
     nodes_free(em);
+    ext2_newdirs_free(em);
     mnt->priv = 0;
     ext2_writeback_free(em->wb);
     kfree(em->gd);
@@ -2872,9 +2925,12 @@ int ext2_em_sync(struct ext2_mount *em)
  * EXT2_BALANCE_SHARE bytes since it last did so pays, as Linux throttles
  * each task by its own rate: a drain runs on whoever comes next, and a
  * program that exits or logs a line would otherwise write what others
- * dirtied, for seconds. The operation that called it is done in the cache,
- * so a failed write is not its failure; the cache records it against the
- * device, as it records an eviction's. */
+ * dirtied, for seconds. Inside a change of names (`vfs_seq_mine`) the
+ * write-back is put off to the change's end (`vfs_seq_end`), since
+ * every walk of a path waits while one is under way, and a stat of another
+ * process waited seconds. The operation that called it is done in the
+ * cache, so a failed write is not its failure; the cache records it against
+ * the device, as it records an eviction's. */
 void ext2_em_balance(struct ext2_mount *em)
 {
     if (ext2_em_strict(em) || !current_proc) {
@@ -2884,7 +2940,11 @@ void ext2_em_balance(struct ext2_mount *em)
         current_proc->fs_written = 0;
     } else if (current_proc->fs_written >= EXT2_BALANCE_SHARE) {
         current_proc->fs_written = 0;
-        (void)bcache_writeback(em->dev, bcache_marks());
+        if (vfs_seq_mine()) {
+            current_proc->fs_writeback = em->dev;
+        } else {
+            (void)bcache_writeback(em->dev, bcache_marks());
+        }
     }
 }
 
@@ -2952,13 +3012,14 @@ void ext2_node_share_group(struct ext2_mount *em, struct ext2_node *n, uint32_t 
 /**
  * Write through or mark dirty the held buffer `b`, just changed by
  * `ext2_write_owned` for `owner`, as the way `sync` (WRITE_WAY's bits), the
- * pointer level `level` and the kind `kind` of its request say. 0, or the
- * -errno of a write through.
+ * pointer level `level` and the kind `kind` of its request say. On a mount
+ * that writes back no way writes here: WRITE_DURABLE too leaves `b` dirty,
+ * for `durable_write` once it is let go. 0, or the -errno of a write through.
  */
 static int write_mark(struct ext2_mount *em, struct bbuf *b, uint32_t owner, int sync, int level,
                       int kind)
 {
-    if (sync == WRITE_DURABLE || (sync == WRITE_THROUGH && ext2_em_strict(em))) {
+    if ((sync == WRITE_DURABLE || sync == WRITE_THROUGH) && ext2_em_strict(em)) {
         return bcache_write(b);
     }
     if (sync == WRITE_UNFLUSHED && ext2_em_strict(em)) {
@@ -2984,6 +3045,27 @@ static int write_mark(struct ext2_mount *em, struct bbuf *b, uint32_t owner, int
     return 0;
 }
 
+/**
+ * Put the cache block `blk`, which a WRITE_DURABLE on a mount that writes back
+ * has just left dirty, on the medium: written after everything it waits for
+ * (`bcache_sync_block`), then the disk flushed. A `bcache_write` of the held
+ * buffer would not do: it writes the whole block ahead of its waits and leaves
+ * it clean, and a block of an inode table holds other inodes, whose bits and
+ * first blocks may be in the cache still and whose names wait for it. The
+ * caller holds no buffer. 0, -EROFS after a failed write of the device, as
+ * `bcache_write` answers, or the -errno of the write or the flush.
+ */
+static int durable_write(struct ext2_mount *em, uint64_t blk)
+{
+    int rc;
+
+    if (em->dev->flags & BLOCK_WRITE_FAILED) {
+        return -EROFS;
+    }
+    rc = bcache_sync_block(em->dev, blk);
+    return rc == 0 ? bcache_flush(em->dev) : rc;
+}
+
 int ext2_write_owned(struct ext2_mount *em, uint32_t owner, uint64_t off, const void *src,
                      uint32_t len, int sync)
 {
@@ -3002,6 +3084,7 @@ int ext2_write_owned(struct ext2_mount *em, uint32_t owner, uint64_t off, const 
         uint32_t at = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1);
         uint32_t take = BCACHE_BLOCK_BYTES - at;
         struct bbuf *b;
+        int later;
 
         if (take > len) {
             take = len;
@@ -3032,8 +3115,12 @@ int ext2_write_owned(struct ext2_mount *em, uint32_t owner, uint64_t off, const 
             k_memset(b->data + at, 0, take);
         }
         (void)ext2_writeback_copy(em, (uint32_t)blk, at, b->data + at, take, 1);
+        later = sync == WRITE_DURABLE && !ext2_em_strict(em);
         rc = write_mark(em, b, owner, sync, level, kind);
         bcache_release(b);
+        if (rc == 0 && later) {
+            rc = durable_write(em, blk);
+        }
         off += take;
         len -= take;
     }
@@ -3133,7 +3220,10 @@ uint64_t ext2_inode_offset(const struct ext2_mount *em, uint32_t ino)
  * Set the superblock's `large_file` read-only-compatible flag, written
  * through. e2fsck expects it once a regular file reaches 2 GiB, and the
  * flag is set before the inode that needs it is stored, so a stop between
- * the two leaves a volume e2fsck finds no fault in. 0, or -errno.
+ * the two leaves a volume e2fsck finds no fault in. It is set in memory only
+ * once block 0 in the cache has it: the write may sleep, and whoever finds it
+ * in memory, without `em->super`, stores a large inode that waits for nothing
+ * more than what is dirty by then. 0, or -errno.
  */
 static int large_file_flag(struct ext2_mount *em)
 {
@@ -3141,8 +3231,11 @@ static int large_file_flag(struct ext2_mount *em)
     int rc;
 
     ext2_super_lock(em);
-    LE32_PUT(raw, ext2_feature_add(em, &em->ro_compat, EXT2_RO_LARGE_FILE));
+    LE32_PUT(raw, em->ro_compat | EXT2_RO_LARGE_FILE);
     rc = ext2_write_bytes(em, 1024 + 100, raw, 4, WRITE_THROUGH | WRITE_KIND(READ_SUPER));
+    if (rc == 0) {
+        (void)ext2_feature_add(em, &em->ro_compat, EXT2_RO_LARGE_FILE);
+    }
     ext2_super_unlock(em);
     return rc;
 }
@@ -3566,6 +3659,9 @@ int ext2_release_inode(struct ext2_mount *em, struct ext2_node *n)
     if (n->fenced) {
         return -EIO;
     }
+    if (was_dir) {
+        ext2_newdir_drop(em, n->ino);
+    }
     if ((n->mode & S_IFMT_) == S_IFREG_ || was_dir ||
         ((n->mode & S_IFMT_) == S_IFLNK_ && !ext2_fast_link(em, n))) {
         rc = ext2_punch(em, n, 0);
@@ -3928,6 +4024,7 @@ int ext2_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags, const
         mnt->show_options = ext2_options;
         if (em->block_size == BCACHE_BLOCK_BYTES) {
             bcache_sync_last(dev, block_in_table, table_names, em);
+            bcache_sync_owners(dev, table_owners);
         }
     }
     return rc;
@@ -4413,7 +4510,7 @@ int ext2_attr_set(struct vfs_mount *mnt, struct ext2_node *n, int index,
 
 /** The user attributes' names of node `n`, and with `acl` the names of its
  * POSIX ACLs, into `value` of `size` bytes (`ext2_xattr_list`). */
-static int attr_list(struct ext2_mount *em, struct ext2_node *n, int acl, void *value,
+static int attr_list(struct ext2_mount *em, struct ext2_node *n, int flags, void *value,
                      uint32_t size)
 {
     uint8_t *raw = NULL;
@@ -4422,15 +4519,40 @@ static int attr_list(struct ext2_mount *em, struct ext2_node *n, int acl, void *
     sleep_lock_take(&n->xattr_lock);
     rc = n->fenced ? -EIO : attr_read(em, n, &raw);
     if (!rc)
-        rc = ext2_xattr_list(raw, em->block_size, acl, value, size);
+        rc = ext2_xattr_list(raw, em->block_size, flags, value, size);
     sleep_lock_give(&n->xattr_lock);
     kfree(raw);
     return rc;
 }
 
+/**
+ * The index under which an attribute block keeps the full name `*name`,
+ * which moves past its namespace prefix. 0 for an unsupported name.
+ */
+static int attr_index(const char **name)
+{
+    static const struct {
+        const char *prefix;
+        int index;
+    } spaces[] = {{"user.", EXT2_XATTR_USER},
+                  {"trusted.", EXT2_XATTR_TRUSTED},
+                  {"security.", EXT2_XATTR_SECURITY}};
+    uint32_t i, at;
+
+    for (i = 0; i < sizeof(spaces) / sizeof(spaces[0]); i++) {
+        for (at = 0; spaces[i].prefix[at] && (*name)[at] == spaces[i].prefix[at]; at++) {
+        }
+        if (!spaces[i].prefix[at]) {
+            *name += at;
+            return spaces[i].index;
+        }
+    }
+    return 0;
+}
+
 /** The extended attribute operation, admitted and locked for shutdown.
- * Kernel buffers only; user. attributes of regular files and directories
- * are supported, and the POSIX ACLs, system.posix_acl_access and
+ * Kernel buffers only. Regular files and directories take user., security.
+ * and trusted. attributes. POSIX ACLs, system.posix_acl_access and
  * system.posix_acl_default, of every type but a symbolic link where the
  * mount keeps them (`ext2_acl_xattr`). Other names return -EOPNOTSUPP. A
  * fenced node (`n->fenced`) is -EIO under its lock, before its attribute
@@ -4443,8 +4565,8 @@ static int ext2_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
     struct ext2_mount *em = ext2_em_of(mnt);
     struct ext2_node *n = node;
     uint32_t type = n->mode & S_IFMT_;
-    int acl = op != VFS_XATTR_LIST ? ext2_acl_index(name) : 0;
-    int rc;
+    int acl = op != VFS_XATTR_LIST ? posix_acl_index(name) : 0;
+    int index = 0, rc;
 
     if (acl) {
         em_enter_node(em, n);
@@ -4452,22 +4574,28 @@ static int ext2_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
         em_finish_node(em, n);
         return rc;
     }
-    if (op != VFS_XATTR_LIST && (!name || k_strlen(name) < 5 || name[0] != 'u' || name[1] != 's' ||
-                                 name[2] != 'e' || name[3] != 'r' || name[4] != '.'))
-        return -EOPNOTSUPP;
-    if (op != VFS_XATTR_LIST && !name[5])
-        return -EINVAL;
+    if (op != VFS_XATTR_LIST) {
+        index = name ? attr_index(&name) : 0;
+        if (!index)
+            return -EOPNOTSUPP;
+        if (!*name)
+            return -EINVAL;
+    }
     if (op != VFS_XATTR_LIST && type != S_IFREG_ && type != S_IFDIR_)
         return op >= VFS_XATTR_SET ? -EPERM : -ENODATA;
     em_enter_node(em, n);
     if (op == VFS_XATTR_LIST) {
-        rc = attr_list(em, n, mnt->sb_posixacl, arg->value, arg->size);
+        int flags = mnt->sb_posixacl ? EXT2_XATTR_LIST_ACL : 0;
+
+        if (current_proc && proc_privileged(current_proc))
+            flags |= EXT2_XATTR_LIST_TRUSTED;
+        rc = attr_list(em, n, flags, arg->value, arg->size);
     } else if (op == VFS_XATTR_GET) {
-        rc = ext2_attr_get(em, n, EXT2_XATTR_USER, name + 5, arg->value, arg->size);
+        rc = ext2_attr_get(em, n, index, name, arg->value, arg->size);
     } else {
         struct vfs_xattr edit = *arg;
-        edit.name += 5;
-        rc = ext2_attr_set(mnt, n, EXT2_XATTR_USER, &edit);
+        edit.name = name;
+        rc = ext2_attr_set(mnt, n, index, &edit);
     }
     em_finish_node(em, n);
     return rc;
@@ -4567,7 +4695,11 @@ static const struct vfs_ops ext2_ops = {
     ext2_check_acl,
     ext2_walk_attrs,
     admit_unlink_absent,
+    0, /* flush */
+    0, /* map */
+    0, /* umount_begin */
+    0, /* open_cut */
 };
 
-const struct vfs_type vfs_ext2_type = {"ext2", ext2_mount, &ext2_ops,        0, 0, 1, 1, 1,
-                                       1,      1,          VFS_DIRECT_SECTOR};
+const struct vfs_type vfs_ext2_type = {"ext2", ext2_mount, &ext2_ops,         0, 0, 1, 1, 1,
+                                       1,      1,          VFS_DIRECT_SECTOR, 0};

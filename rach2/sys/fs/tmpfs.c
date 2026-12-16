@@ -9,9 +9,11 @@
 #include "../irq.h"
 #include "fd.h"
 #include "krffs.h"
+#include "posixacl.h"
 #include "../mm/kheap.h"
 #include "../mm/paging.h"
 #include "../mm/shmem.h"
+#include "../proc/ns.h"
 #include "../proc/process.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
@@ -101,6 +103,7 @@ struct tmpfs_node {
     char *label;                /* a memfd's name, for /proc/PID/fd; NULL for a named file */
     struct secret_user *secret; /* memfd_secret's: its pages' count; or NULL */
     struct tmpfs_xattr *xattrs; /* in the order they were made */
+    struct posix_acl_new acl;   /* its access ACL and, for a directory, its default one */
     struct tmpfs_mount *tm;     /* the mount's state, which its space goes back to */
     int linkable;               /* an O_TMPFILE file a hard link may name, until one does */
 };
@@ -131,6 +134,9 @@ struct tmpfs_mount {
     uint64_t next_ino;        /* the last inode number given; the root's is 1 */
     struct shmem_quota quota; /* the pages its files hold, against size= */
     uint32_t mount_mode;      /* initial mode from mode= */
+    uint32_t mount_uid;       /* the root's first owner when uid= gave it, else 0 */
+    uint32_t mount_gid;       /* its group when gid= did */
+    int noswap;               /* given, and true of every tmpfs: no page goes to a disk */
     uint64_t max_inodes;
     uint64_t free_ispace;
 };
@@ -249,9 +255,29 @@ static struct tmpfs_node *new_node(struct vfs_mount *mnt, const struct tmpfs_nod
 static void discard(struct tmpfs_node *n)
 {
     ispace_give(n->tm, INODE_SPACE);
+    posix_acl_new_free(&n->acl);
     kfree(n->target);
     kfree(n->label);
     kfree(n);
+}
+
+/**
+ * `new_node` of `mode`, which no umask has been applied to, for a name or an
+ * O_TMPFILE file in `dir`: it takes the ACLs `dir`'s default ACL gives it,
+ * or loses the umask's bits where `dir` has none, as Linux's
+ * `simple_acl_create`.
+ */
+static struct tmpfs_node *new_child(struct vfs_mount *mnt, const struct tmpfs_node *dir,
+                                    uint32_t mode)
+{
+    struct tmpfs_node *n = new_node(mnt, dir, mode);
+
+    if (n && (posix_acl_copy(&n->acl.dflt, &dir->acl.dflt) != 0 ||
+              posix_acl_inherit(&n->acl, &n->mode) != 0)) {
+        discard(n);
+        return NULL;
+    }
+    return n;
 }
 
 /** The pages of memfd_secret the current process lets its user hold: its
@@ -331,6 +357,7 @@ static void settle(struct tmpfs_node *n)
             ispace_give(n->tm, xattr_space(xa));
             kfree(xa);
         }
+        posix_acl_new_free(&n->acl);
         ispace_give(n->tm, INODE_SPACE);
         kfree(n->target);
         kfree(n->label);
@@ -593,7 +620,9 @@ static int seals_allow_size(const struct tmpfs_node *n, uint64_t size)
  * forbid the size, or what `shmem_truncate` answers, and on success sets
  * the modification time. New inode flags with one outside FL_MODIFIABLE
  * are -EOPNOTSUPP, as Linux's shmem_fileattr_set answers, before anything
- * changes. Every call that succeeds sets the change time.
+ * changes. A change of the mode gives the access ACL its bits, as Linux's
+ * posix_acl_chmod, which cannot fail on an ACL this file system took. Every
+ * call that succeeds sets the change time.
  */
 static int tmpfs_setattr(struct vfs_mount *mnt, void *node, int what, const struct vfs_stat *st)
 {
@@ -626,6 +655,9 @@ static int tmpfs_setattr(struct vfs_mount *mnt, void *node, int what, const stru
     }
     if (what & VFS_SET_MODE) {
         n->mode = (n->mode & T_IFMT) | (st->mode & 07777u);
+        if (n->acl.access.count) {
+            (void)posix_acl_chmod_masq(&n->acl.access, n->mode);
+        }
     }
     if (what & VFS_SET_UID) {
         n->uid = st->uid;
@@ -831,7 +863,7 @@ static int make_node(struct vfs_mount *mnt, void *dir, const char *name, uint32_
     if (type == T_IFDIR || type == T_IFLNK) {
         return -EINVAL;
     }
-    n = new_node(mnt, d, type | (mode & 07777u));
+    n = new_child(mnt, d, type | (mode & 07777u));
     if (!n) {
         return -ENOSPC;
     }
@@ -907,7 +939,7 @@ static int tmpfs_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint3
     if (find(d, name)) {
         return -EEXIST;
     }
-    n = new_node(mnt, d, T_IFDIR | (mode & 07777u));
+    n = new_child(mnt, d, T_IFDIR | (mode & 07777u));
     if (!n) {
         return -ENOSPC;
     }
@@ -1194,7 +1226,7 @@ static int tmpfs_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int li
     if (removed(d)) {
         return -ENOENT;
     }
-    n = new_node(mnt, d, T_IFREG | (mode & 07777u));
+    n = new_child(mnt, d, T_IFREG | (mode & 07777u));
     if (!n) {
         return -ENOSPC;
     }
@@ -1452,11 +1484,11 @@ static int tmpfs_symlink(struct vfs_mount *mnt, void *dir, const char *name, con
     return rc;
 }
 
-/** The value of the option `name=` in `options`, or NULL; the value ends at
- * the next comma. */
+/** The value of the last option `name=` in `options`, which counts when it
+ * is given twice, as on Linux, or NULL; the value ends at the next comma. */
 static const char *option(const char *options, const char *name)
 {
-    const char *p = options;
+    const char *p = options, *found = NULL;
 
     while (p && *p) {
         uint32_t i = 0;
@@ -1465,7 +1497,7 @@ static const char *option(const char *options, const char *name)
             i++;
         }
         if (!name[i] && p[i] == '=') {
-            return p + i + 1;
+            found = p + i + 1;
         }
         while (*p && *p != ',') {
             p++;
@@ -1474,7 +1506,7 @@ static const char *option(const char *options, const char *name)
             p++;
         }
     }
-    return NULL;
+    return found;
 }
 
 /** The root's permission bits, in octal from mode=, or 1777. */
@@ -1493,19 +1525,67 @@ static uint32_t root_mode(const char *options)
 }
 
 /**
- * The pages the mount's files may hold, from size=: bytes, with k, m or g
- * after them for KiB, MiB or GiB, or a percentage of the machine's memory
- * with %, rounded up to whole pages; 0, for size=0, is no limit. Without
- * size= the limit is half the machine's memory, as Linux's default is.
- * -EINVAL for a value that is no number.
+ * A count at `p`, an option's value, as Linux's memparse reads it: digits,
+ * then k, m, g, t, p or e for a power of 1024, then the end of the option.
+ * -EINVAL for no number, for anything after it, or for a count above
+ * `most`.
+ */
+static int64_t count_value(const char *p, uint64_t most)
+{
+    const char *units = "kmgtpe";
+    uint64_t n = 0;
+    int i, k;
+
+    if (*p < '0' || *p > '9') {
+        return -EINVAL;
+    }
+    for (; *p >= '0' && *p <= '9'; p++) {
+        if (n > (most - (uint64_t)(*p - '0')) / 10u) {
+            return -EINVAL;
+        }
+        n = n * 10u + (uint64_t)(*p - '0');
+    }
+    for (i = 0; units[i] && *p != units[i] && *p != units[i] - ('a' - 'A'); i++) {
+    }
+    if (units[i]) {
+        for (k = 0; k <= i; k++) {
+            if (n > most >> 10) {
+                return -EINVAL;
+            }
+            n <<= 10;
+        }
+        p++;
+    }
+    if (*p != '\0' && *p != ',') {
+        return -EINVAL;
+    }
+    return (int64_t)n;
+}
+
+/**
+ * The pages the mount's files may hold, from size= or nr_blocks=, the later
+ * of the two when both are given, as Linux takes them. size= is bytes, with
+ * k, m or g after them for KiB, MiB or GiB, or a percentage of the machine's
+ * memory with %, rounded up to whole pages; nr_blocks= is pages, a count as
+ * `count_value` reads it, of at most LONG_MAX, which runc gives the tmpfs
+ * that masks a directory. 0 is no limit. Without either the limit is half
+ * the machine's memory, as Linux's default is. -EINVAL for a value that is
+ * no number.
  */
 static int64_t size_pages(const char *options)
 {
     const char *p = option(options, "size");
+    const char *blocks = option(options, "nr_blocks");
     uint64_t n = 0;
     size_t total = frame_total_count();
     int shift = 0;
 
+    if (blocks && (!p || blocks > p)) {
+        int64_t pages = count_value(blocks, (uint64_t)(~0ul >> 1));
+
+        return pages >= 0 && (uint64_t)pages > (size_t)~(size_t)0 ? (int64_t)(size_t)~(size_t)0
+                                                                  : pages;
+    }
     if (!p) {
         return (int64_t)(total / 2u);
     }
@@ -1549,41 +1629,131 @@ static int64_t size_pages(const char *options)
 static int64_t inode_count(const char *options, int *seen)
 {
     const char *p = option(options, "nr_inodes");
-    uint64_t n = 0;
-    uint64_t most = (uint64_t)(unsigned long)~0ul / INODE_SPACE;
-    const char *units = "kmgtpe";
-    int i;
 
     *seen = p != NULL;
     if (!p) {
         return (int64_t)(frame_total_count() / 2u);
     }
+    return count_value(p, (uint64_t)(unsigned long)~0ul / INODE_SPACE);
+}
+
+/** The id of the option `name`, "uid" or "gid", in `options`, a number of
+ * the caller's user namespace, as the kernel's, or `none` without it;
+ * -EINVAL for a value that is no number or that the namespace maps to
+ * nothing. */
+static int64_t owner_id(const char *options, const char *name, uint32_t none)
+{
+    const char *p = option(options, name);
+    uint64_t n = 0;
+    int64_t id;
+
+    if (!p) {
+        return (int64_t)none;
+    }
     if (*p < '0' || *p > '9') {
         return -EINVAL;
     }
-    for (; *p >= '0' && *p <= '9'; p++) {
-        if (n > most) {
-            return -EINVAL;
-        }
+    for (; *p >= '0' && *p <= '9' && n <= 0xffffffffull; p++) {
         n = n * 10u + (uint64_t)(*p - '0');
     }
-    for (i = 0; units[i] && *p != units[i] && *p != units[i] - ('a' - 'A'); i++) {
-    }
-    if (units[i]) {
-        int k;
-
-        for (k = 0; k <= i; k++) {
-            if (n > most) {
-                return -EINVAL;
-            }
-            n <<= 10;
-        }
-        p++;
-    }
-    if ((*p != '\0' && *p != ',') || n > most) {
+    if ((*p != '\0' && *p != ',') || n >= 0xffffffffull) {
         return -EINVAL;
     }
-    return (int64_t)n;
+    id = name[0] == 'u' ? uid_named((uint32_t)n) : gid_named((uint32_t)n);
+    return id < 0 ? -EINVAL : id;
+}
+
+/** Whether the option at `p`, which a comma or the end of the text ends, is
+ * one tmpfs has: a name with a value or one of the bare ones. An empty one
+ * is taken, as on Linux. */
+static int option_known(const char *p)
+{
+    static const char *const names[] = {
+        "mode=", "size=", "nr_blocks=", "nr_inodes=", "uid=", "gid=", "noswap", "inode64"};
+    uint32_t i, n;
+
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        for (n = 0; names[i][n] && p[n] == names[i][n]; n++) {
+        }
+        if (!names[i][n] && (names[i][n - 1u] == '=' || p[n] == '\0' || p[n] == ',')) {
+            return 1;
+        }
+    }
+    return *p == '\0' || *p == ',';
+}
+
+/** Whether the bare option `name` is in `options`. */
+static int option_set(const char *options, const char *name)
+{
+    const char *p = options;
+
+    while (p && *p) {
+        uint32_t i = 0;
+
+        while (name[i] && p[i] == name[i]) {
+            i++;
+        }
+        if (!name[i] && (p[i] == ',' || p[i] == '\0')) {
+            return 1;
+        }
+        while (*p && *p != ',') {
+            p++;
+        }
+        p += *p == ',';
+    }
+    return 0;
+}
+
+/** Whether `options` has only options of tmpfs, with values that can be: 0
+ * or -EINVAL. */
+static int options_check(const char *options)
+{
+    const char *p = options;
+    const char *mode = option(options, "mode");
+    int seen;
+
+    while (p && *p) {
+        if (!option_known(p)) {
+            return -EINVAL;
+        }
+        while (*p && *p != ',') {
+            p++;
+        }
+        p += *p == ',';
+    }
+    if (mode) {
+        for (p = mode; *p >= '0' && *p <= '7'; p++) {
+        }
+        if (p == mode || (*p != '\0' && *p != ',')) {
+            return -EINVAL;
+        }
+    }
+    return size_pages(options) < 0 || inode_count(options, &seen) < 0 ||
+                   owner_id(options, "uid", 0) < 0 || owner_id(options, "gid", 0) < 0
+               ? -EINVAL
+               : 0;
+}
+
+/** Judge one option for fsconfig(2), as `options_check` judges it in a
+ * list. */
+static int tmpfs_option(const char *key, const char *value)
+{
+    uint32_t kl = (uint32_t)k_strlen(key), vl = value ? (uint32_t)k_strlen(value) : 0u;
+    char *text = kmalloc(kl + vl + 2u);
+    int rc;
+
+    if (!text) {
+        return -ENOMEM;
+    }
+    k_memcpy(text, key, kl);
+    text[kl] = value ? '=' : '\0';
+    if (value) {
+        k_memcpy(text + kl + 1u, value, vl);
+        text[kl + 1u + vl] = '\0';
+    }
+    rc = kl == 0 ? -EINVAL : options_check(text);
+    kfree(text);
+    return rc;
 }
 
 /** Emit the current limits and the mode given at mount time. */
@@ -1601,35 +1771,42 @@ static void tmpfs_options(const struct vfs_mount *mnt, vfs_option_emit emit, voi
     if (tm->mount_mode != 01777u) {
         emit(out, "mode", tm->mount_mode, VFS_OPT_OCT3);
     }
+    if (tm->mount_uid != 0) {
+        emit(out, "uid", uid_seen(tm->mount_uid), VFS_OPT_DEC);
+    }
+    if (tm->mount_gid != 0) {
+        emit(out, "gid", gid_seen(tm->mount_gid), VFS_OPT_DEC);
+    }
+    if (tm->noswap) {
+        emit(out, "noswap", 0, VFS_OPT_WORD);
+    }
 }
 
 /** The constructor of tmpfs: a mount whose files may hold the pages size=
  * gives and which may have the inodes nr_inodes= gives, the root's among
- * them, with a root directory of the mode mode= gives, owned by the caller;
- * -EINVAL for a size or a count that is no number, or -ENOMEM. */
+ * them, with a root directory of the mode mode= gives, owned by the user
+ * uid= gives and the group gid= gives, the caller's without them; -EINVAL
+ * for an option it does not have or a value that cannot be
+ * (`options_check`), or -ENOMEM. */
 static int tmpfs_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags,
                        const char *options)
 {
     struct tmpfs_mount *tm;
     struct tmpfs_node *root;
-    int64_t limit = size_pages(options);
     int seen;
-    int64_t inodes = inode_count(options, &seen);
 
     (void)dev;
     (void)flags;
-    if (limit < 0) {
-        return (int)limit;
-    }
-    if (inodes < 0) {
-        return (int)inodes;
+    if (options_check(options) != 0) {
+        return -EINVAL;
     }
     tm = kzalloc(sizeof(*tm));
     if (!tm) {
         return -ENOMEM;
     }
-    tm->quota.limit = (size_t)limit;
-    tm->max_inodes = (uint64_t)inodes;
+    tm->quota.limit = (size_t)size_pages(options);
+    tm->max_inodes = (uint64_t)inode_count(options, &seen);
+    tm->noswap = option_set(options, "noswap");
     tm->free_ispace = tm->max_inodes * INODE_SPACE;
     mnt->priv = tm;
     tm->mount_mode = root_mode(options);
@@ -1639,11 +1816,18 @@ static int tmpfs_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flag
         mnt->priv = NULL;
         return -ENOMEM;
     }
+    if (option(options, "uid")) {
+        root->uid = tm->mount_uid = (uint32_t)owner_id(options, "uid", 0);
+    }
+    if (option(options, "gid")) {
+        root->gid = tm->mount_gid = (uint32_t)owner_id(options, "gid", 0);
+    }
     root->parent = root;
     root->links = 1;
     root->refs = 1;
     tm->root = root;
     mnt->root = root;
+    mnt->sb_posixacl = 1;
     mnt->show_options = tmpfs_options;
     return 0;
 }
@@ -1807,11 +1991,29 @@ static struct tmpfs_xattr **xattr_find(struct tmpfs_node *n, const char *name)
     return link;
 }
 
+/** Add `name` with its NUL to the listing of `*used` bytes in `buf` of
+ * `size`, or only its length for a `size` of 0; 0, or -ERANGE when it does
+ * not fit. */
+static int list_name(const char *name, char *buf, uint32_t size, uint32_t *used)
+{
+    uint32_t len = (uint32_t)k_strlen(name) + 1u;
+
+    if (size != 0) {
+        if (size - *used < len) {
+            return -ERANGE;
+        }
+        k_memcpy(buf + *used, name, len);
+    }
+    *used += len;
+    return 0;
+}
+
 /**
  * The names of the attributes of `n`, each with its NUL, into `buf` of
- * `size` bytes, as Linux's simple_xattr_list gives them: those of the
- * trusted namespace only to a privileged caller, CAP_SYS_ADMIN's. Their
- * length; with `size` 0 the length alone, and -ERANGE when they do not fit.
+ * `size` bytes, as Linux's simple_xattr_list gives them: its ACLs' first,
+ * then the others', those of the trusted namespace only to a privileged
+ * caller, CAP_SYS_ADMIN's. Their length; with `size` 0 the length alone, and
+ * -ERANGE when they do not fit.
  */
 static int xattr_list(const struct tmpfs_node *n, char *buf, uint32_t size)
 {
@@ -1819,20 +2021,19 @@ static int xattr_list(const struct tmpfs_node *n, char *buf, uint32_t size)
     int trusted = current_proc && proc_privileged(current_proc);
     uint32_t used = 0;
 
+    if ((n->acl.access.count && list_name(POSIX_ACL_ACCESS_NAME, buf, size, &used) != 0) ||
+        (n->acl.dflt.count && list_name(POSIX_ACL_DEFAULT_NAME, buf, size, &used) != 0)) {
+        return -ERANGE;
+    }
     for (xa = n->xattrs; xa; xa = xa->next) {
         const char *rest;
-        uint32_t len = (uint32_t)k_strlen(xa->name) + 1u;
 
         if (!trusted && has_prefix(xa->name, "trusted.", &rest)) {
             continue;
         }
-        if (size != 0) {
-            if (size - used < len) {
-                return -ERANGE;
-            }
-            k_memcpy(buf + used, xa->name, len);
+        if (list_name(xa->name, buf, size, &used) != 0) {
+            return -ERANGE;
         }
-        used += len;
     }
     return (int)used;
 }
@@ -1891,13 +2092,57 @@ static int xattr_set(struct tmpfs_node *n, const struct vfs_xattr *arg)
 }
 
 /**
+ * getxattr, setxattr and removexattr of the ACL `index` of `n`, which Linux's
+ * tmpfs keeps beside the attributes and counts in no limit: a GET gives the
+ * xattr form, -ENODATA for none and -EOPNOTSUPP on a symbolic link, and a
+ * change is judged by `posix_acl_take`, fits the mode to a new access ACL
+ * (`posix_acl_update_mode`) and sets the change time, as simple_set_acl.
+ */
+static int acl_xattr(struct tmpfs_node *n, int index, const struct vfs_xattr *arg)
+{
+    struct posix_acl *kept = index == POSIX_ACL_ACCESS ? &n->acl.access : &n->acl.dflt;
+    struct posix_acl a;
+    int rc;
+
+    if (arg->op == VFS_XATTR_GET) {
+        if ((n->mode & T_IFMT) == T_IFLNK) {
+            return -EOPNOTSUPP;
+        }
+        return kept->count ? posix_acl_to_xattr(kept, arg->value, arg->size) : -ENODATA;
+    }
+    rc = posix_acl_take(arg, index, 1, n->mode, n->uid, &a);
+    if (rc == 0 && index == POSIX_ACL_ACCESS && a.count) {
+        rc = posix_acl_update_mode(&a, n->uid, n->gid, &n->mode);
+    }
+    if (rc != 0) {
+        posix_acl_free(&a);
+        return rc == 1 ? 0 : rc;
+    }
+    posix_acl_free(kept);
+    *kept = a;
+    stamp(n, STAMP_C);
+    return 0;
+}
+
+/** The `check_acl` of tmpfs. */
+static int tmpfs_check_acl(struct vfs_mount *mnt, void *node, int want, int use_real)
+{
+    const struct tmpfs_node *n = (const struct tmpfs_node *)node;
+
+    (void)mnt;
+    return n->acl.access.count
+               ? posix_acl_permission(n->uid, n->gid, &n->acl.access, (uint32_t)want, use_real)
+               : -EAGAIN;
+}
+
+/**
  * The `xattr` of tmpfs: the attributes of the user, trusted and security
  * namespaces on every kind of node, kept in memory as Linux's tmpfs keeps
- * them. The caller has checked the access, the namespace's rules among it,
- * and holds the node lock. A GET answers the value's length, -ERANGE when
- * `arg->size` is not 0 and is smaller, or -ENODATA; LIST answers as
- * `xattr_list`, SET and REMOVE as `xattr_set`; a name of another namespace
- * is -EOPNOTSUPP.
+ * them, and the POSIX ACLs (`acl_xattr`). The caller has checked the access,
+ * the namespace's rules among it, and holds the node lock. A GET answers the
+ * value's length, -ERANGE when `arg->size` is not 0 and is smaller, or
+ * -ENODATA; LIST answers as `xattr_list`, SET and REMOVE as `xattr_set`; a
+ * name of another namespace is -EOPNOTSUPP.
  */
 static int tmpfs_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
 {
@@ -1908,6 +2153,9 @@ static int tmpfs_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
     (void)mnt;
     if (arg->op == VFS_XATTR_LIST) {
         return xattr_list(n, (char *)arg->value, arg->size);
+    }
+    if (posix_acl_index(arg->name) != 0) {
+        return acl_xattr(n, posix_acl_index(arg->name), arg);
     }
     rc = xattr_name_ok(arg->name);
     if (rc != 0) {
@@ -1930,30 +2178,27 @@ static int tmpfs_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
 }
 
 /**
- * The `remount` of tmpfs takes a new size= and nr_inodes=, as Linux's
- * shmem_reconfigure does, and changes neither unless both hold: each is
- * -EINVAL when it is no number, when it sets a limit on a mount that has
- * none, or when it is smaller than what the files hold, their pages or the
- * space their inodes and attributes take. 0 for either lifts its limit for
- * good. A tmpfs has nothing on a device to settle, and the wrappers answer
- * EROFS to every write to a read-only mount, so the flags change nothing
- * here.
+ * The `remount` of tmpfs takes a new size= or nr_blocks= and nr_inodes=,
+ * as Linux's shmem_reconfigure does, and changes neither unless both hold:
+ * each is -EINVAL when it is no number, when it sets a limit on a mount
+ * that has none, or when it is smaller than what the files hold, their
+ * pages or the space their inodes and attributes take. 0 for either lifts
+ * its limit for good. A tmpfs has nothing on a device to settle, and the
+ * wrappers answer EROFS to every write to a read-only mount, so the flags
+ * change nothing here.
  */
 static int tmpfs_remount(struct vfs_mount *mnt, uint32_t flags, const char *options)
 {
     struct tmpfs_mount *tm = (struct tmpfs_mount *)mnt->priv;
-    int sized = option(options, "size") != NULL;
+    int sized = option(options, "size") != NULL || option(options, "nr_blocks") != NULL;
     int64_t limit = sized ? size_pages(options) : 0;
     int counted;
     int64_t inodes = inode_count(options, &counted);
     uint64_t used = tm->max_inodes * INODE_SPACE - tm->free_ispace;
 
     (void)flags;
-    if (limit < 0) {
-        return (int)limit;
-    }
-    if (inodes < 0) {
-        return (int)inodes;
+    if (options_check(options) != 0 || (!tm->noswap && option_set(options, "noswap"))) {
+        return -EINVAL;
     }
     if (sized && limit != 0 && (tm->quota.limit == 0 || (size_t)limit < tm->quota.used)) {
         return -EINVAL;
@@ -2022,10 +2267,14 @@ static const struct vfs_ops tmpfs_ops = {
     0, /* uncache */
     0, /* phase */
     0, /* data_at */
-    0, /* check_acl */
+    tmpfs_check_acl,
     0, /* walk_attrs */
     0, /* unlink_absent */
+    0, /* flush */
+    0, /* map */
+    0, /* umount_begin */
+    0, /* open_cut */
 };
 
-const struct vfs_type vfs_tmpfs_type = {"tmpfs", tmpfs_mount, &tmpfs_ops,    1, 1, 0, 0, 0,
-                                        0,       0,           VFS_DIRECT_ANY};
+const struct vfs_type vfs_tmpfs_type = {"tmpfs", tmpfs_mount,    &tmpfs_ops,  1, 1, 0, 0, 0, 0,
+                                        0,       VFS_DIRECT_ANY, tmpfs_option};

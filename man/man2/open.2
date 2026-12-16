@@ -405,7 +405,18 @@ own allocation.
 releases
 .Fa fd ,
 including descriptors 0, 1, and 2, for reuse.
-It drops the descriptor's socket reference and its reference to the
+A file of a file system with a flush, FUSE's, is flushed first, at every
+close and not only the last: with FUSE's writeback cache the file's dirty
+pages go to the daemon, and the daemon has
+.Dv FUSE_FLUSH
+.Pq Xr fuse 4 .
+The flush's error, such as
+.Er EIO
+for a write-back that failed, is
+.Fn close Ns 's
+answer, the descriptor released all the same, as on Linux.
+.Fn close
+then drops the descriptor's socket reference and its reference to the
 shared open file description, and the
 .Xr fcntl 2
 record locks of the caller's descriptor table on the file, whichever
@@ -776,8 +787,10 @@ was given a flag it does not take, or a
 past
 .Fa last .
 .It Bq Er EIO
-File-system I/O failed, the device was removed, or a pseudo-terminal
-slave is still locked.
+File-system I/O failed, the device was removed, a pseudo-terminal
+slave is still locked, or the flush of a
+.Fn close
+found a write-back of the file failed.
 .It Bq Er EISDIR
 A directory was opened for writing or with
 .Dv O_CREAT ,
@@ -811,7 +824,10 @@ the pipes of its real user would pass
 .Pa /proc/sys/fs/pipe-user-pages-hard ,
 as on Linux.
 .It Bq Er ENOSPC
-The file system has no room to create the file or its directory entry.
+The file system has no room to create the file or its directory entry,
+or, for
+.Fn close ,
+for the pages a write-back of the file wrote.
 .It Bq Er ENOTDIR
 A path component or relative-path base descriptor is not a directory,
 or an existing target is not a directory under
