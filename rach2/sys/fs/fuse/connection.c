@@ -13,6 +13,17 @@
 #define FUSE_REQUEST_LIMIT 64u
 #define FUSE_QUEUE_LIMIT   (2u * FUSE_REQUEST_LIMIT)
 
+/* The readahead window offered at INIT, Linux's default of 32 pages. */
+#define FUSE_READAHEAD_MAX (32u * 4096u)
+
+/* What INIT offers, each a feature this kernel carries out when the daemon
+ * takes it, in the two words of Linux's 64-bit flags. */
+#define FUSE_OFFERED                                                                        \
+    (FUSE_ASYNC_READ | FUSE_BIG_WRITES | FUSE_AUTO_INVAL_DATA | FUSE_DO_READDIRPLUS |       \
+     FUSE_READDIRPLUS_AUTO | FUSE_NO_OPEN_SUPPORT | FUSE_PARALLEL_DIROPS | FUSE_MAX_PAGES | \
+     FUSE_CACHE_SYMLINKS | FUSE_NO_OPENDIR_SUPPORT | FUSE_EXPLICIT_INVAL_DATA)
+#define FUSE_OFFERED2 FUSE_HAS_EXPIRE_ONLY
+
 enum fuse_state { FUSE_NEW, FUSE_NEGOTIATING, FUSE_READY, FUSE_DEAD };
 
 enum fuse_request_state { FUSE_QUEUED, FUSE_DELIVERING, FUSE_DELIVERED, FUSE_DONE };
@@ -37,6 +48,9 @@ struct fuse_conn {
     int error; /* negative errno of the ended connection */
     uint32_t minor;
     uint32_t max_write;
+    uint32_t flags, flags2; /* what INIT offered and the daemon took */
+    uint32_t max_pages;     /* of one READ or WRITE */
+    uint32_t max_readahead; /* bytes */
     int init_retried;
     uint32_t count;
     uint32_t limit, congestion;
@@ -49,6 +63,8 @@ struct fuse_conn {
     wait_queue_t clients;
     void (*kick)(void *);
     void *argument;
+    fuse_notify_fn notify; /* the mount's, for a notification it acts on */
+    void *notify_argument;
 };
 
 /** Return the current thread's identity in the transport's PID namespace. */
@@ -244,7 +260,9 @@ static int queue_init(struct fuse_conn *fc, int extended)
     k_memset(&in, 0, sizeof(in));
     in.major = FUSE_MAJOR;
     in.minor = FUSE_MINOR;
-    in.flags = FUSE_BIG_WRITES | (extended ? FUSE_INIT_EXT : 0);
+    in.max_readahead = FUSE_READAHEAD_MAX;
+    in.flags = FUSE_OFFERED | (extended ? FUSE_INIT_EXT : 0);
+    in.flags2 = extended ? FUSE_OFFERED2 : 0;
     args.in = &in;
     args.len = extended ? sizeof(in) : 16u;
     if (!enqueue(fc, FUSE_INIT, 0, &args)) {
@@ -329,12 +347,13 @@ void fuse_delivered(struct fuse_conn *fc, struct fuse_request *r, int error)
     request_put(r);
 }
 
-/** Find an outstanding request by its wire identity. */
+/** Find an outstanding request that takes a reply by its wire identity. A
+ * NOTIFY_REPLY bears the identity the daemon chose, which may be any. */
 static struct fuse_request *request_by_id(const struct fuse_conn *fc, uint64_t unique)
 {
     struct fuse_request *r;
 
-    for (r = fc->first; r && r->in.unique != unique; r = r->next) {
+    for (r = fc->first; r && (r->in.unique != unique || r->noreply); r = r->next) {
     }
     return r;
 }
@@ -355,6 +374,36 @@ static void end_interrupt(struct fuse_conn *fc, uint64_t unique, int canceled)
             }
             return;
         }
+    }
+}
+
+/** Take what INIT's reply `out`, `len` bytes long, settles about transfers:
+ * the flags the kernel offered and the daemon took, the pages a request may
+ * carry, the readahead window, the largest WRITE and the requests the daemon
+ * takes at once. */
+static void init_limits(struct fuse_conn *fc, const struct fuse_init_out *out, uint32_t len)
+{
+    fc->flags = out->flags & FUSE_OFFERED;
+    fc->flags2 = (out->flags & FUSE_INIT_EXT) && len >= 36u ? out->flags2 & FUSE_OFFERED2 : 0;
+    fc->max_pages = FUSE_DEFAULT_MAX_PAGES;
+    if ((fc->flags & FUSE_MAX_PAGES) && len >= 30u && out->max_pages) {
+        fc->max_pages = out->max_pages < FUSE_MAX_MAX_PAGES ? out->max_pages : FUSE_MAX_MAX_PAGES;
+    }
+    fc->max_readahead =
+        out->max_readahead < FUSE_READAHEAD_MAX ? out->max_readahead & ~4095u : FUSE_READAHEAD_MAX;
+    fc->max_write = 4096u;
+    if (fc->minor >= 9 && (out->flags & FUSE_BIG_WRITES) && out->max_write >= 4096u) {
+        fc->max_write =
+            out->max_write < fc->max_pages * 4096u ? out->max_write : fc->max_pages * 4096u;
+    }
+    if (out->max_background && out->max_background < fc->limit) {
+        fc->limit = out->max_background;
+    }
+    if (out->congestion_threshold && out->congestion_threshold < fc->congestion) {
+        fc->congestion = out->congestion_threshold;
+    }
+    if (fc->congestion > fc->limit) {
+        fc->congestion = fc->limit;
     }
 }
 
@@ -384,19 +433,7 @@ static void init_reply(struct fuse_conn *fc, const void *body, uint32_t len, int
         return;
     }
     fc->minor = out.minor < FUSE_MINOR ? out.minor : FUSE_MINOR;
-    fc->max_write = 4096u;
-    if (fc->minor >= 9 && (out.flags & FUSE_BIG_WRITES) && out.max_write >= 4096u) {
-        fc->max_write = out.max_write < FUSE_IO_MAX ? out.max_write : FUSE_IO_MAX;
-    }
-    if (out.max_background && out.max_background < fc->limit) {
-        fc->limit = out.max_background;
-    }
-    if (out.congestion_threshold && out.congestion_threshold < fc->congestion) {
-        fc->congestion = out.congestion_threshold;
-    }
-    if (fc->congestion > fc->limit) {
-        fc->congestion = fc->limit;
-    }
+    init_limits(fc, &out, len);
     fc->state = FUSE_READY;
     wq_wake_all(&fc->clients);
 }
@@ -417,42 +454,70 @@ static void interrupt_request(struct fuse_conn *fc, uint64_t unique)
     }
 }
 
-#define FUSE_NAME_LIMIT         1024u /* Linux's FUSE_NAME_MAX */
-#define FUSE_NOTIFY_INVAL_INODE 2
-#define FUSE_NOTIFY_INVAL_ENTRY 3
-#define FUSE_NOTIFY_DELETE      6
+#define FUSE_NAME_LIMIT 1024u /* Linux's FUSE_NAME_MAX */
+
+/** Whether the record of a name notification, `head` bytes ending in a
+ * name length, is followed by a name of that length and a NUL, as Linux's
+ * `fuse_notify_inval_entry` and `fuse_notify_delete` require. */
+static int notify_name_whole(const void *body, uint32_t len, uint32_t head)
+{
+    uint32_t name;
+
+    if (len < head) {
+        return 0;
+    }
+    name = ((const uint32_t *)body)[head / 4u - 2u];
+    return name <= FUSE_NAME_LIMIT && len == head + name + 1u &&
+           ((const char *)body)[head + name] == '\0';
+}
 
 /**
  * Take a notification, a message of the daemon with no identity whose error
- * field names its kind. The kernel caches no attributes, names or pages, so
- * the three that drop cached state find nothing to drop and succeed once
- * their records are whole, as Linux's do for a node it has no inode of:
- * INVAL_INODE of 24 bytes, and INVAL_ENTRY and DELETE of a parent, a name
- * length and a name ending in NUL. Any other kind is -EINVAL.
+ * field names its kind, once its record is whole, as Linux's `fuse_notify`
+ * checks it: INVAL_INODE and RETRIEVE of their fixed size, POLL of a handle,
+ * STORE of its header and the bytes it counts, and INVAL_ENTRY and DELETE
+ * of a parent, a name length and a name ending in NUL; INVAL_ENTRY's flags
+ * may hold only FUSE_EXPIRE_ONLY. The mount acts on it (`fuse_notify_fn`):
+ * 0, or its error, -ENOENT for a node or a name it does not keep. A
+ * notification with no mount to act on is -ENOENT, a POLL 0. Any other kind
+ * or a broken record is -EINVAL.
  */
-static int notify(int32_t code, const void *body, uint32_t len)
+static int notify(struct fuse_conn *fc, int32_t code, const void *body, uint32_t len)
 {
-    const uint32_t *word = body;
-    uint32_t head = code == FUSE_NOTIFY_DELETE ? 24u : 16u;
-    uint32_t name;
+    int whole;
 
     switch (code) {
+    case FUSE_NOTIFY_POLL:
+        whole = len == 8u;
+        break;
     case FUSE_NOTIFY_INVAL_INODE:
-        return len == 24u ? 0 : -EINVAL;
+        whole = len == sizeof(struct fuse_notify_inval_inode_out);
+        break;
     case FUSE_NOTIFY_INVAL_ENTRY:
+        whole = notify_name_whole(body, len, sizeof(struct fuse_notify_inval_entry_out)) &&
+                !(((const struct fuse_notify_inval_entry_out *)body)->flags & ~FUSE_EXPIRE_ONLY);
+        break;
     case FUSE_NOTIFY_DELETE:
-        if (len < head) {
-            return -EINVAL;
-        }
-        name = word[head / 4u - 2u]; /* the parent, then the child for DELETE */
-        if (name > FUSE_NAME_LIMIT || len != head + name + 1u ||
-            ((const char *)body)[head + name] != '\0') {
-            return -EINVAL;
-        }
-        return 0;
+        whole = notify_name_whole(body, len, sizeof(struct fuse_notify_delete_out));
+        break;
+    case FUSE_NOTIFY_STORE:
+        whole = len >= sizeof(struct fuse_notify_store_out) &&
+                len - sizeof(struct fuse_notify_store_out) ==
+                    ((const struct fuse_notify_store_out *)body)->size;
+        break;
+    case FUSE_NOTIFY_RETRIEVE:
+        whole = len == sizeof(struct fuse_notify_retrieve_out);
+        break;
     default:
+        whole = 0;
+    }
+    if (!whole) {
         return -EINVAL;
     }
+    if (fc->notify) {
+        return fc->notify(fc->notify_argument, code, body, len);
+    }
+    return code == FUSE_NOTIFY_POLL ? 0 : -ENOENT;
 }
 
 /** Finish the delivered request `r` with the reply `out` and its `len` body
@@ -499,7 +564,7 @@ int fuse_reply(struct fuse_conn *fc, const struct fuse_out *out, const void *bod
         return -EINVAL;
     }
     if (out->unique == 0 && out->error > 0) {
-        return fc->state == FUSE_READY ? notify(out->error, body, len) : -EINVAL;
+        return fc->state == FUSE_READY ? notify(fc, out->error, body, len) : -EINVAL;
     }
     if (out->error > 0 || out->error < -4095 || (out->error && len)) {
         return -EINVAL;
@@ -527,6 +592,27 @@ uint32_t fuse_conn_minor(const struct fuse_conn *fc)
 uint32_t fuse_conn_max_write(const struct fuse_conn *fc)
 {
     return fc->max_write;
+}
+
+uint32_t fuse_conn_max_io(const struct fuse_conn *fc)
+{
+    return fc->max_pages * 4096u;
+}
+
+uint32_t fuse_conn_readahead(const struct fuse_conn *fc)
+{
+    return fc->max_readahead;
+}
+
+uint32_t fuse_conn_flags(const struct fuse_conn *fc, int second)
+{
+    return second ? fc->flags2 : fc->flags;
+}
+
+void fuse_conn_set_notify(struct fuse_conn *fc, fuse_notify_fn fn, void *argument)
+{
+    fc->notify = fn;
+    fc->notify_argument = argument;
 }
 
 /** Whether the daemon has answered INIT or the connection has ended. */
@@ -589,7 +675,8 @@ static int request_wait(struct fuse_conn *fc, struct fuse_request *r)
     return r->result;
 }
 
-int fuse_call(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fuse_args *args)
+int fuse_submit(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fuse_args *args,
+                struct fuse_request **request)
 {
     struct fuse_request *r;
     int rc = fuse_conn_ready(fc);
@@ -613,7 +700,14 @@ int fuse_call(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fus
     r->max = args->max;
     r->refs++;
     kick_transport(fc);
-    rc = request_wait(fc, r);
+    *request = r;
+    return 0;
+}
+
+int fuse_finish(struct fuse_conn *fc, struct fuse_request *r, const struct fuse_args *args)
+{
+    int rc = request_wait(fc, r);
+
     if (rc > 0) {
         if (args->out_user) {
             uint32_t left =
@@ -627,23 +721,41 @@ int fuse_call(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fus
     return rc;
 }
 
-int fuse_send(struct fuse_conn *fc, uint32_t op, uint64_t node, const void *in, uint32_t len)
+int fuse_call(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fuse_args *args)
 {
-    struct fuse_args args = {0};
+    struct fuse_request *r;
+    int rc = fuse_submit(fc, op, node, args, &r);
+
+    return rc ? rc : fuse_finish(fc, r, args);
+}
+
+int fuse_send_as(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fuse_args *args,
+                 uint64_t unique)
+{
     struct fuse_request *r;
 
     if (fc->state != FUSE_READY) {
         return fc->error ? fc->error : -ENOTCONN;
     }
-    args.in = in;
-    args.len = len;
-    r = enqueue(fc, op, node, &args);
+    r = enqueue(fc, op, node, args);
     if (!r) {
         return -ENOMEM;
+    }
+    if (unique) {
+        r->in.unique = unique;
     }
     r->noreply = 1;
     kick_transport(fc);
     return 0;
+}
+
+int fuse_send(struct fuse_conn *fc, uint32_t op, uint64_t node, const void *in, uint32_t len)
+{
+    struct fuse_args args = {0};
+
+    args.in = in;
+    args.len = len;
+    return fuse_send_as(fc, op, node, &args, 0);
 }
 
 #define FUSE_FORGET_BATCH 16u
