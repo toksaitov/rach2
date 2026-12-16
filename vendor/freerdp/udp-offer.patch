@@ -1,0 +1,161 @@
+diff --git a/include/freerdp/server/udp.h b/include/freerdp/server/udp.h
+--- a/include/freerdp/server/udp.h
++++ b/include/freerdp/server/udp.h
+@@ -73,6 +73,13 @@
+ 	 *  Note: freerdp_peer's IsWriteBlocked and DrainOutputBuffer only apply to TCP. */
+ 	typedef void (*psPeerUdpWriteUnblocked)(void* custom);
+ 
++	/** Called before a tunnel is offered, for a server whose port another process owns. That
++	 *  process relays the datagrams of the client whose SYN carries cookieHash over a connected
++	 *  SOCK_SEQPACKET or SOCK_DGRAM socket, one datagram a message.
++	 *  @return this process's end of that socket, which the peer then owns, once the other
++	 *  process expects the hash, or -1 to stay on TCP */
++	typedef int (*psPeerUdpOffer)(void* custom, const BYTE cookieHash[32]);
++
+ 	/** @brief Per-peer UDP callbacks, executed on the thread running the freerdp_peer check.
+ 	 *  Set size to sizeof(FreeRDP_UdpPeerCallbacks). New fields replace reserved ones to
+ 	 *  ensure the structure size remains constant.
+@@ -82,7 +89,8 @@
+ 		ALIGN64 size_t size; /**< Set by the caller; see the struct description above. */
+ 		ALIGN64 psPeerUdpLinkChanged LinkChanged;
+ 		ALIGN64 psPeerUdpWriteUnblocked WriteUnblocked;
+-		UINT64 reserved[64 - 3]; /* Reserve some space for ABI compatibility */
++		ALIGN64 psPeerUdpOffer Offer; /**< nullptr for the process-wide listener */
++		UINT64 reserved[64 - 4]; /* Reserve some space for ABI compatibility */
+ 	} FreeRDP_UdpPeerCallbacks;
+ 
+ 	/** Sets the UDP callbacks for a peer. This should be called after the peer context is
+@@ -102,6 +110,16 @@
+ 	WINPR_ATTR_NODISCARD
+ 	FREERDP_API BOOL freerdp_peer_get_udp_send_state(freerdp_peer* peer,
+ 	                                                 FreeRDP_UdpSendState* state);
++
++	/** Tells which transport a dynamic channel uses in each direction.
++	 *  @param server the handle WTSOpenServer gave
++	 *  @param channelId the dynamic channel's id
++	 *  @param toClient TRUE when what the server writes goes through the UDP tunnel
++	 *  @param fromClient TRUE when the last PDU the client sent came through it
++	 *  @return \b FALSE if there is no such channel */
++	WINPR_ATTR_NODISCARD
++	FREERDP_API BOOL freerdp_server_get_channel_transport(HANDLE server, UINT32 channelId,
++	                                                      BOOL* toClient, BOOL* fromClient);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/libfreerdp/core/multitransport_server.c b/libfreerdp/core/multitransport_server.c
+--- a/libfreerdp/core/multitransport_server.c
++++ b/libfreerdp/core/multitransport_server.c
+@@ -198,6 +198,17 @@
+ 	if (multi->udpCallbacks.OfferTunnel)
+ 		return multi->udpCallbacks.OfferTunnel(multi->udpCustom, flow,
+ 		                                       freerdp_udp_flow_get_cookie_hash(flow));
++	if (multi->udpCallbacks.Offer)
++	{
++		const int fd =
++		    multi->udpCallbacks.Offer(multi->udpCustom, freerdp_udp_flow_get_cookie_hash(flow));
++		if (fd < 0)
++			return FALSE;
++		if (freerdp_udp_flow_set_socket(flow, fd))
++			return TRUE;
++		closesocket((SOCKET)fd);
++		return FALSE;
++	}
+ 
+ 	/* [MS-RDPEMT] 1.3: The client sends UDP datagrams to the TCP connection's address and
+ 	 * port and only accepts replies from there. On multi-homed hosts, the socket must be
+@@ -328,9 +339,10 @@
+ 	WINPR_ASSERT(multi);
+ 
+ 	/* Without Soft-Sync, no tunnel is offered; the connection sequence waits for the client's
+-	 * response. */
++	 * response. A server with an Offer callback does not ask at all: nothing would answer the
++	 * client's datagrams, and it would try for seconds before it goes on. */
+ 	if (!multitransport_server_has_tunnel(multi))
+-		return MT_REQUEST_WAIT;
++		return multi->udpCallbacks.Offer ? MT_REQUEST_NONE : MT_REQUEST_WAIT;
+ 
+ 	/* The tunnel waits for the client using this cookie. If it cannot be established, no
+ 	 * request is sent and the connection continues over TCP. */
+@@ -683,8 +695,10 @@
+ 		return FALSE;
+ 	}
+ 
+-	const rdpUdpPeerHooks hooks = { .LinkChanged = callbacks->LinkChanged,
+-		                            .WriteUnblocked = callbacks->WriteUnblocked };
++	rdpUdpPeerHooks hooks = { .LinkChanged = callbacks->LinkChanged,
++		                      .WriteUnblocked = callbacks->WriteUnblocked };
++	if (callbacks->size >= offsetof(FreeRDP_UdpPeerCallbacks, Offer) + sizeof(callbacks->Offer))
++		hooks.Offer = callbacks->Offer;
+ 	return freerdp_peer_set_udp_hooks(peer, &hooks, custom);
+ }
+ 
+diff --git a/libfreerdp/core/server.c b/libfreerdp/core/server.c
+--- a/libfreerdp/core/server.c
++++ b/libfreerdp/core/server.c
+@@ -459,6 +459,7 @@
+ 			HashTable_Unlock(table);
+ 			return FALSE;
+ 		}
++		dvc->heardOnTunnel = fromTunnel;
+ 	}
+ 
+ 	if (wts_tunnel_is_soft_sync_response(Cmd))
+diff --git a/libfreerdp/core/server.h b/libfreerdp/core/server.h
+--- a/libfreerdp/core/server.h
++++ b/libfreerdp/core/server.h
+@@ -77,6 +77,9 @@
+ 	 * writable, also hold the writeLock to ensure no messages cross the switch from
+ 	 * TCP to the tunnel. */
+ 	BOOL tunnel;
++	/* True if the client's last PDU for this channel came through the tunnel. Under the
++	 * dynamicVirtualChannels lock. */
++	BOOL heardOnTunnel;
+ 	/* True once the Close Request is posted; set while holding the writeLock. Soft-Sync
+ 	 * excludes the channel from this point forward. Only the tunnel code sets this. */
+ 	BOOL closing;
+diff --git a/libfreerdp/core/server_tunnel.c b/libfreerdp/core/server_tunnel.c
+--- a/libfreerdp/core/server_tunnel.c
++++ b/libfreerdp/core/server_tunnel.c
+@@ -25,6 +25,7 @@
+ 
+ #include <freerdp/log.h>
+ #include <freerdp/multitransport.h>
++#include <freerdp/server/udp.h>
+ #include <freerdp/channels/drdynvc.h>
+ #include <freerdp/utils/drdynvc.h>
+ 
+@@ -654,4 +655,23 @@
+ 		return FALSE;
+ 	*status = wts_queue_item(channel->vcm->drdynvc_channel, buffer, length, TRUE);
+ 	return TRUE;
++}
++
++BOOL freerdp_server_get_channel_transport(HANDLE server, UINT32 channelId, BOOL* toClient,
++                                          BOOL* fromClient)
++{
++	WTSVirtualChannelManager* vcm = (WTSVirtualChannelManager*)server;
++	if (!vcm || (server == INVALID_HANDLE_VALUE) || !toClient || !fromClient)
++		return FALSE;
++
++	HashTable_Lock(vcm->dynamicVirtualChannels);
++	const rdpPeerChannel* channel =
++	    HashTable_GetItemValue(vcm->dynamicVirtualChannels, &channelId);
++	if (channel)
++	{
++		*toClient = channel->tunnel;
++		*fromClient = channel->heardOnTunnel;
++	}
++	HashTable_Unlock(vcm->dynamicVirtualChannels);
++	return channel != nullptr;
+ }
+diff --git a/libfreerdp/core/udplistener.h b/libfreerdp/core/udplistener.h
+--- a/libfreerdp/core/udplistener.h
++++ b/libfreerdp/core/udplistener.h
+@@ -92,6 +92,7 @@
+ 	 *  LinkChanged; cease all flow usage before returning \b FALSE. */
+ 	WINPR_ATTR_NODISCARD BOOL (*OfferTunnel)(void* custom, rdpUdpFlow* flow,
+ 	                                         const BYTE cookieHash[32]);
++	psPeerUdpOffer Offer; /**< see FreeRDP_UdpPeerCallbacks; used when OfferTunnel is not set */
+ 	/** If \b TRUE, no worker thread is created. The caller must manually drive the tunnel
+ 	 *  using freerdp_udp_flow_get_event(), freerdp_udp_flow_get_timeout(), and
+ 	 *  freerdp_udp_flow_check() to handle ACKs and retransmissions. If driven on a

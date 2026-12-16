@@ -28,6 +28,8 @@
 #include <openssl/crypto.h>
 
 #include "auth.h"
+#include "choice.h"
+#include "listen.h"
 #include "proto.h"
 #include "tcp.h"
 
@@ -43,12 +45,22 @@ struct conn {
     pid_t pid;
     int ctl;           /* the control socket, or -1 once it closed */
     char peer[64];     /* the client's address, for the log */
+    uint8_t addr[16];  /* the same without its port, IPv4 mapped into IPv6 */
     char user[64];     /* the local user its client proved, "" before */
     uid_t uid;         /* that user's */
     int authed;        /* 1 once a response was right */
     uint32_t perms;    /* RDP_PERM_* of that user */
     int fails;         /* wrong responses so far */
     long long deny_at; /* when the delayed answer to a wrong one is due, ms */
+    int udp_asked;     /* the connection asked for its one UDP tunnel */
+    int gone;          /* its process ended; only its last figures count */
+};
+
+/** When a client is offered UDP. */
+enum udp_mode {
+    UDP_OFF,  /* never: TCP alone */
+    UDP_AUTO, /* when the path's earlier connections speak for it */
+    UDP_ON    /* always, to measure it */
 };
 
 /** What rdpd was started with. */
@@ -64,6 +76,7 @@ struct options {
     const char *rundir;
     const char *pidfile;
     uint32_t fps;
+    enum udp_mode udp;
 };
 
 static struct options opt;
@@ -73,6 +86,9 @@ static struct stat creds_stat;
 static char *cert_pem, *key_pem;
 static size_t cert_len, key_len;
 static char hostname[64];
+static int udp_fds[RDP_TCP_MAX_LISTEN], udp_count; /* bound beside the listeners */
+static pid_t relay_pid;                            /* rdp-udp, or 0 */
+static int relay_ctl = -1;
 
 /** Milliseconds of the monotonic clock. */
 static long long now_ms(void)
@@ -199,21 +215,25 @@ static const char *libexec_path(const char *name)
 }
 
 /**
- * In the child of a new connection: become the unprivileged account, put
- * the client's socket on 3 and the control socket on 4, and run
- * rdp-connection.
+ * In the child that will serve strangers: keep only the `n` descriptors `fds`,
+ * from 3 up, and become the unprivileged account.
  */
-static void exec_connection(int client, int ctl)
+static void drop_to_connuser(const int *fds, int n)
 {
-    int null = open("/dev/null", O_RDWR);
+    int null = open("/dev/null", O_RDWR), high[1 + RDP_TCP_MAX_LISTEN], i;
     const char *home = getenv("HOME");
 
     /* FreeRDP logs to stdout, which goes to rdpd's log with stderr. */
     if (null < 0 || dup2(null, 0) < 0 || dup2(2, 1) < 0)
         _exit(127);
-    if (dup2(client, 3) < 0 || dup2(ctl, 4) < 0)
-        _exit(127);
-    close_from(5);
+    /* First out of the way, so that none is overwritten before its turn. */
+    for (i = 0; i < n; i++)
+        if ((high[i] = fcntl(fds[i], F_DUPFD, 3 + n)) < 0)
+            _exit(127);
+    for (i = 0; i < n; i++)
+        if (dup2(high[i], 3 + i) < 0)
+            _exit(127);
+    close_from(3 + n);
     if (geteuid() == 0) {
         struct passwd *pw = getpwnam(opt.connuser);
 
@@ -233,9 +253,59 @@ static void exec_connection(int client, int ctl)
         _exit(127);
     }
     prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+}
+
+/**
+ * In the child of a new connection: run rdp-connection with the client's
+ * socket on 3 and the control socket on 4.
+ */
+static void exec_connection(int client, int ctl)
+{
+    const int fds[2] = {client, ctl};
+
+    drop_to_connuser(fds, 2);
     execl(libexec_path("rdp-connection"), "rdp-connection", (char *)NULL);
     fprintf(stderr, "rdpd: %s: %s\n", libexec_path("rdp-connection"), strerror(errno));
     _exit(127);
+}
+
+/** Start rdp-udp, which relays the datagrams, unless it runs. Returns 0 or -errno. */
+static int start_relay(void)
+{
+    int pair[2];
+    pid_t pid;
+
+    if (relay_pid > 0)
+        return 0;
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) < 0)
+        return -errno;
+    pid = fork();
+    if (pid == 0) {
+        int fds[1 + RDP_TCP_MAX_LISTEN], i;
+        char count[16];
+        sigset_t none;
+
+        sigemptyset(&none);
+        sigprocmask(SIG_SETMASK, &none, NULL);
+        fds[0] = pair[1];
+        for (i = 0; i < udp_count; i++)
+            fds[1 + i] = udp_fds[i];
+        snprintf(count, sizeof(count), "%d", udp_count);
+        drop_to_connuser(fds, 1 + udp_count);
+        execl(libexec_path("rdp-udp"), "rdp-udp", count, (char *)NULL);
+        fprintf(stderr, "rdpd: %s: %s\n", libexec_path("rdp-udp"), strerror(errno));
+        _exit(127);
+    }
+    close(pair[1]);
+    if (pid < 0) {
+        int err = -errno;
+
+        close(pair[0]);
+        return err;
+    }
+    relay_pid = pid;
+    relay_ctl = pair[0];
+    return 0;
 }
 
 /** Accept a client and start its connection's process. */
@@ -264,6 +334,7 @@ static void accept_client(int lfd)
     rdp_tcp_tune(client);
     memset(c, 0, sizeof(*c));
     rdp_tcp_peer(client, c->peer, sizeof(c->peer));
+    rdp_tcp_address(client, c->addr);
     pid = fork();
     if (pid == 0) {
         sigset_t none;
@@ -285,6 +356,7 @@ static void accept_client(int lfd)
     fprintf(stderr, "rdpd: connection %d: from %s\n", (int)pid, c->peer);
     memset(&setup, 0, sizeof(setup));
     setup.fps = opt.fps;
+    setup.udp = udp_count > 0;
     snprintf(setup.hostname, sizeof(setup.hostname), "%s", hostname);
     conn_send(c, RDP_MSG_SETUP, &setup, sizeof(setup), NULL, 0);
     conn_send(c, RDP_MSG_PEM, cert_pem, cert_len, NULL, 0);
@@ -534,31 +606,110 @@ static void handle_attach(struct conn *c, const struct rdp_msg *m)
     fprintf(stderr, "rdpd: connection %d: attached to %s's session\n", (int)c->pid, c->user);
 }
 
-/** Read a message from a connection's control socket. */
-static void conn_readable(struct conn *c)
+/**
+ * Make the pair a tunnel's datagrams pass through, and name the client to
+ * rdp-udp. Returns the connection's end, or -errno.
+ */
+static int route_datagrams(const struct conn *c, const struct rdp_msg_udp_offer *q)
+{
+    struct rdp_msg_udp_expect e;
+    int pair[2], err;
+
+    err = start_relay();
+    if (err)
+        return err;
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) < 0)
+        return -errno;
+    rdp_udp_room(pair[0]);
+    rdp_udp_room(pair[1]);
+    memset(&e, 0, sizeof(e));
+    memcpy(e.hash, q->hash, sizeof(e.hash));
+    memcpy(e.addr, c->addr, sizeof(e.addr));
+    e.pid = (uint32_t)c->pid;
+    err = rdp_msg_send(relay_ctl, RDP_MSG_UDP_EXPECT, &e, sizeof(e), &pair[1], 1);
+    close(pair[1]);
+    if (err) {
+        close(pair[0]);
+        return err;
+    }
+    return pair[0];
+}
+
+/** Answer a connection that can offer its client a UDP tunnel. */
+static void handle_udp_offer(struct conn *c, const struct rdp_msg *m)
+{
+    const struct rdp_msg_udp_offer *q = (const void *)m->body;
+    struct rdp_msg_udp_answer a;
+    const char *why = "rdpd always offers it";
+    int fd = -1;
+
+    if (!c->authed || c->udp_asked || !udp_count || !rdp_msg_fits(m, sizeof(*q))) {
+        fprintf(stderr, "rdpd: connection %d: asked for UDP out of turn\n", (int)c->pid);
+        kill(c->pid, SIGTERM);
+        return;
+    }
+    c->udp_asked = 1;
+    memset(&a, 0, sizeof(a));
+    a.ok = opt.udp == UDP_ON || rdp_choice_offer(c->uid, c->addr, now_ms(), &why);
+    if (a.ok) {
+        fd = route_datagrams(c, q);
+        if (fd < 0) {
+            why = strerror(-fd);
+            a.ok = 0;
+        }
+    }
+    snprintf(a.reason, sizeof(a.reason), "%s", why);
+    fprintf(stderr, "rdpd: connection %d: %s: %s\n", (int)c->pid,
+            a.ok ? "UDP offered" : "TCP alone", why);
+    conn_send(c, RDP_MSG_UDP_ANSWER, &a, sizeof(a), &fd, a.ok ? 1 : 0);
+    if (fd >= 0)
+        close(fd);
+}
+
+/** Keep what a connection measured, for the next one on its path. */
+static void handle_path(const struct conn *c, const struct rdp_msg *m)
+{
+    const struct rdp_msg_path *p = (const void *)m->body;
+
+    if (!c->authed || !rdp_msg_fits(m, sizeof(*p)))
+        return;
+    rdp_choice_report(c->uid, c->addr, now_ms(), p);
+    if (p->failed)
+        fprintf(stderr, "rdpd: connection %d: the UDP tunnel failed\n", (int)c->pid);
+}
+
+/** Read a message from a connection's control socket. Returns -1 when none was there. */
+static int conn_readable(struct conn *c)
 {
     static struct rdp_msg m;
     int r = rdp_msg_recv(c->ctl, &m);
 
     if (r == -EAGAIN)
-        return;
+        return -1;
     if (r <= 0) {
         close(c->ctl);
         c->ctl = -1;
-        return;
+        return -1;
     }
     if (c->deny_at) {
         /* Nothing is read from a connection while it waits for a denial. */
         rdp_msg_close_fds(&m);
-        return;
+        return 0;
     }
-    if (m.hdr.type == RDP_MSG_CHECK)
+    if (m.hdr.type == RDP_MSG_PATH)
+        handle_path(c, &m);
+    else if (c->gone)
+        ; /* nobody waits for the answer */
+    else if (m.hdr.type == RDP_MSG_CHECK)
         handle_check(c, &m);
     else if (m.hdr.type == RDP_MSG_ATTACH)
         handle_attach(c, &m);
+    else if (m.hdr.type == RDP_MSG_UDP_OFFER)
+        handle_udp_offer(c, &m);
     else
         fprintf(stderr, "rdpd: connection %d: an unknown message %u\n", (int)c->pid, m.hdr.type);
     rdp_msg_close_fds(&m);
+    return 0;
 }
 
 /** Send the delayed denials whose time has come. */
@@ -591,6 +742,14 @@ static void reap(void)
     pid_t pid;
 
     while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
+        if (pid == relay_pid) {
+            /* Its tunnels are lost; the next offer starts it again. */
+            fprintf(stderr, "rdpd: rdp-udp %d: ended\n", (int)pid);
+            close(relay_ctl);
+            relay_ctl = -1;
+            relay_pid = 0;
+            continue;
+        }
         for (i = 0; i < RDPD_MAX_CONNS; i++) {
             struct conn *c = &conns[i];
 
@@ -601,6 +760,10 @@ static void reap(void)
                         WTERMSIG(status));
             else
                 fprintf(stderr, "rdpd: connection %d: ended\n", (int)pid);
+            /* What it said last, such as its path's figures, may still wait. */
+            c->gone = 1;
+            while (c->ctl >= 0 && conn_readable(c) == 0)
+                ;
             if (c->ctl >= 0)
                 close(c->ctl);
             memset(c, 0, sizeof(*c));
@@ -613,7 +776,8 @@ static void reap(void)
 static void usage(void)
 {
     fprintf(stderr, "usage: rdpd -c CERT -k KEY [-a ADDR] [-p PORT] [-f CREDENTIALS] [-u USER]\n"
-                    "            [-d DESKTOP] [-L LIBEXEC] [-r RUNDIR] [-P PIDFILE] [-F 30|60]\n");
+                    "            [-d DESKTOP] [-L LIBEXEC] [-r RUNDIR] [-P PIDFILE] [-F 30|60]\n"
+                    "            [-U off|auto|on]\n");
     exit(2);
 }
 
@@ -645,7 +809,7 @@ static void parse_options(int argc, char **argv)
     opt.rundir = "/run/rdp";
     opt.pidfile = NULL;
     opt.fps = 30;
-    while ((o = getopt(argc, argv, "a:p:c:k:f:u:d:L:r:P:F:")) != -1) {
+    while ((o = getopt(argc, argv, "a:p:c:k:f:u:d:L:r:P:F:U:")) != -1) {
         switch (o) {
         case 'a':
             opt.addr = optarg;
@@ -681,6 +845,16 @@ static void parse_options(int argc, char **argv)
             if (strcmp(optarg, "30") != 0 && strcmp(optarg, "60") != 0)
                 usage();
             opt.fps = (uint32_t)atoi(optarg);
+            break;
+        case 'U':
+            if (strcmp(optarg, "off") == 0)
+                opt.udp = UDP_OFF;
+            else if (strcmp(optarg, "auto") == 0)
+                opt.udp = UDP_AUTO;
+            else if (strcmp(optarg, "on") == 0)
+                opt.udp = UDP_ON;
+            else
+                usage();
             break;
         default:
             usage();
@@ -817,10 +991,21 @@ int main(int argc, char **argv)
         return 1;
     fprintf(stderr, "rdpd: listening on %s port %d\n", opt.addr ? opt.addr : "every address",
             rdp_tcp_port(lfds[0]));
+    if (opt.udp != UDP_OFF) {
+        udp_count = rdp_udp_listen(lfds, nl, udp_fds);
+        if (udp_count < 0) {
+            fprintf(stderr, "rdpd: UDP: %s; TCP alone\n", strerror(-udp_count));
+            udp_count = 0;
+        } else {
+            fprintf(stderr, "rdpd: UDP on the same port\n");
+        }
+    }
     rc = serve(lfds, nl, sfd);
     for (i = 0; i < RDPD_MAX_CONNS; i++)
         if (conns[i].pid > 0)
             kill(conns[i].pid, SIGTERM);
+    if (relay_pid > 0)
+        kill(relay_pid, SIGTERM);
     if (opt.pidfile)
         unlink(opt.pidfile);
     return rc;

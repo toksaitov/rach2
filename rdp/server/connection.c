@@ -43,8 +43,6 @@
 /* How long a client that announced the graphics pipeline has to open it
  * before it gets bitmaps. */
 #define GFX_WAIT_NS   5000000000ULL
-/* The most bytes of output a client may leave unread before frames wait. */
-#define BACKLOG_BYTES (256 * 1024)
 /* How long output the client takes nothing of may wait before it goes. */
 #define BLOCKED_NS    30000000000ULL
 
@@ -84,7 +82,7 @@ static int readable(int fd)
  * Receive one message from `fd`, waiting at most `ms`. Returns 1, 0 at the
  * end of the stream, -ETIMEDOUT, or -errno.
  */
-static int wait_msg(int fd, struct rdp_msg *m, int ms)
+int conn_wait_msg(int fd, struct rdp_msg *m, int ms)
 {
     struct pollfd p = {.fd = fd, .events = POLLIN};
     int r;
@@ -119,7 +117,7 @@ static int read_setup(struct conn *c, char **cert, char **key)
     memset(b, 0, sizeof(b));
     b[0].max = b[1].max = 1 << 20;
     while (which < 2) {
-        int r = wait_msg(c->ctl, c->msg, ANSWER_MS);
+        int r = conn_wait_msg(c->ctl, c->msg, ANSWER_MS);
 
         if (r <= 0)
             goto fail;
@@ -131,6 +129,7 @@ static int read_setup(struct conn *c, char **cert, char **key)
                 (s->fps != 30 && s->fps != 60))
                 goto fail;
             c->graphics.fps = s->fps;
+            c->link.enabled = s->udp != 0;
             continue;
         }
         if (c->msg->hdr.type != RDP_MSG_PEM || !c->graphics.fps)
@@ -209,7 +208,7 @@ static SECURITY_STATUS on_ntlm_response(void *arg, const SEC_WINNT_AUTH_IDENTITY
     q->proof_len = proof->cbBuffer;
     if (rdp_msg_send(c->ctl, RDP_MSG_CHECK, q, sizeof(*q), NULL, 0) < 0)
         goto out;
-    r = wait_msg(c->ctl, c->msg, ANSWER_MS);
+    r = conn_wait_msg(c->ctl, c->msg, ANSWER_MS);
     if (r <= 0 || c->msg->hdr.type != RDP_MSG_CHECKED || !rdp_msg_fits(c->msg, sizeof(*a))) {
         conn_log(c, "rdpd gave no answer to a logon");
         goto out;
@@ -451,7 +450,7 @@ static int attach(struct conn *c)
     snprintf(q.client, sizeof(q.client), "%s", host ? host : "");
     if (rdp_msg_send(c->ctl, RDP_MSG_ATTACH, &q, sizeof(q), NULL, 0) < 0)
         return -1;
-    r = wait_msg(c->ctl, c->msg, ANSWER_MS);
+    r = conn_wait_msg(c->ctl, c->msg, ANSWER_MS);
     if (r <= 0 || c->msg->hdr.type != RDP_MSG_ATTACHED || !rdp_msg_fits(c->msg, sizeof(*a))) {
         conn_log(c, "rdpd gave no session");
         rdp_msg_close_fds(c->msg);
@@ -485,7 +484,7 @@ static int attach(struct conn *c)
 
         if (now >= deadline)
             break;
-        r = wait_msg(c->sess, c->msg, (int)((deadline - now) / 1000000ULL) + 1);
+        r = conn_wait_msg(c->sess, c->msg, (int)((deadline - now) / 1000000ULL) + 1);
         if (r <= 0)
             break;
         session_dispatch(c, c->msg);
@@ -564,6 +563,7 @@ static BOOL on_key(rdpInput *input, UINT16 flags, UINT8 code)
         k.flags |= RDP_KEY_EXTENDED;
     if (flags & KBD_FLAGS_EXTENDED1)
         k.flags |= RDP_KEY_EXTENDED1;
+    link_input(c, LINK_KEYBOARD);
     conn_send_session(c, RDP_MSG_KEY, &k, sizeof(k));
     return TRUE;
 }
@@ -574,6 +574,7 @@ static BOOL on_unicode(rdpInput *input, UINT16 flags, UINT16 code)
     struct conn *c = (struct conn *)input->context;
     struct rdp_msg_unicode u = {.code = code, .flags = flags & KBD_FLAGS_RELEASE ? RDP_KEY_UP : 0};
 
+    link_input(c, LINK_KEYBOARD);
     conn_send_session(c, RDP_MSG_UNICODE, &u, sizeof(u));
     return TRUE;
 }
@@ -595,6 +596,7 @@ static void send_pointer(struct conn *c, int32_t wheel, int32_t hwheel)
                                 .wheel = wheel,
                                 .hwheel = hwheel};
 
+    link_input(c, LINK_POINTER);
     conn_send_session(c, RDP_MSG_POINTER, &p, sizeof(p));
 }
 
@@ -720,6 +722,7 @@ static void conn_context_free(freerdp_peer *peer, rdpContext *context)
     if (c->frame.lent)
         frame_release(c, &c->frame, 0);
     frame_unmap_all(c);
+    coreinput_close(c);
     disp_free(c);
     sound_free(c);
     clip_free(c);
@@ -784,9 +787,11 @@ static int configure(freerdp_peer *peer, const char *cert_pem, const char *key_p
 /** The longest the loop may sleep before the next thing it must do. */
 static DWORD loop_timeout(struct conn *c, uint64_t blocked_since)
 {
-    uint64_t now = conn_now_ns(), wait = 1000000000ULL;
+    uint64_t now = conn_now_ns(), wait = 1000000000ULL, l = link_wait_ns(c);
 
-    if (blocked_since)
+    if (l < wait)
+        wait = l;
+    if (blocked_since && wait > 10000000ULL)
         wait = 10000000ULL;
     if (c->activated && !c->requested && !c->frame.lent && !c->suppressed) {
         uint64_t g = video_wait_ns(c);
@@ -845,6 +850,8 @@ static int open_dynamic(struct conn *c)
     case DRDYNVC_STATE_READY:
         if (!c->disp.tried)
             disp_open(c);
+        if (c->link.offered && !c->coreinput.tried)
+            coreinput_open(c);
         if (!c->graphics.gfx_opened &&
             freerdp_settings_get_bool(c->ctx.settings, FreeRDP_SupportGraphicsPipeline))
             video_open(c);
@@ -880,6 +887,8 @@ static void serve(struct conn *c)
             h[n++] = c->sess_event;
         if ((ev = video_event(c)))
             h[n++] = ev;
+        if ((ev = coreinput_event(c)))
+            h[n++] = ev;
         if ((ev = sound_event(c)))
             h[n++] = ev;
         status = WaitForMultipleObjects(n, h, FALSE, loop_timeout(c, blocked_since));
@@ -895,7 +904,11 @@ static void serve(struct conn *c)
         if (open_dynamic(c) < 0 ||
             !WTSVirtualChannelManagerCheckFileDescriptorEx(c->vcm, c->activated))
             break;
+        coreinput_poll(c);
         if (video_poll(c) < 0 || sound_poll(c) < 0)
+            break;
+        link_tick(c);
+        if (c->bye)
             break;
         if (c->activated && freerdp_settings_get_bool(s, FreeRDP_SupportGraphicsPipeline) &&
             !c->graphics.caps_confirmed && conn_now_ns() - activated_ns > GFX_WAIT_NS) {
@@ -1021,7 +1034,7 @@ int main(void)
     }
     c = (struct conn *)peer->context;
     c->graphics.fps = setup.graphics.fps;
-    if (configure(peer, cert, key) < 0)
+    if (configure(peer, cert, key) < 0 || link_init(c, setup.link.enabled) < 0)
         goto out;
     c->ctl_event = CreateFileDescriptorEventA(NULL, FALSE, FALSE, c->ctl, WINPR_FD_READ);
     peer->PostConnect = on_post_connect;
@@ -1039,6 +1052,7 @@ int main(void)
         goto out;
 
     serve(c);
+    link_close(c);
     if (c->sess >= 0 && c->bye != RDP_BYE_REPLACED && c->bye != RDP_BYE_LOGOUT) {
         struct rdp_msg_bye b = {.reason = RDP_BYE_CLOSED};
 

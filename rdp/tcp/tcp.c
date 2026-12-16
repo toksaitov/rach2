@@ -110,6 +110,23 @@ void rdp_tcp_peer(int fd, char *buf, size_t size)
     snprintf(buf, size, ss.ss_family == AF_INET6 ? "[%s]:%s" : "%s:%s", host, port);
 }
 
+/** The peer's address alone, an IPv4 one mapped into IPv6; zero if unknown. */
+void rdp_tcp_address(int fd, uint8_t addr[16])
+{
+    struct sockaddr_storage ss;
+    socklen_t len = sizeof(ss);
+
+    memset(addr, 0, 16);
+    if (getpeername(fd, (struct sockaddr *)&ss, &len) < 0)
+        return;
+    if (ss.ss_family == AF_INET6) {
+        memcpy(addr, &((struct sockaddr_in6 *)&ss)->sin6_addr, 16);
+    } else if (ss.ss_family == AF_INET) {
+        addr[10] = addr[11] = 0xff;
+        memcpy(addr + 12, &((struct sockaddr_in *)&ss)->sin_addr, 4);
+    }
+}
+
 /** The local port of a socket, or -1. */
 int rdp_tcp_port(int fd)
 {
