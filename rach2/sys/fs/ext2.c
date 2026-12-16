@@ -4595,6 +4595,7 @@ static const struct vfs_ops ext2_ops = {
     0, /* flush */
     0, /* map */
     0, /* umount_begin */
+    0, /* open_cut */
 };
 
 const struct vfs_type vfs_ext2_type = {"ext2", ext2_mount, &ext2_ops,         0, 0, 1, 1, 1,

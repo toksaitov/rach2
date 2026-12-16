@@ -9,7 +9,10 @@
 #include "../../mm/usercopy.h"
 #include "../../rtc.h"
 
-#define FUSE_OPEN_PATH_FLAGS (00100u | 00200u | 00400u | 01000u)
+/* The open flags OPEN does not carry, O_CREAT, O_EXCL and O_NOCTTY in x86's
+ * numbering, and O_TRUNC, which it carries with FUSE_ATOMIC_O_TRUNC. */
+#define FUSE_OPEN_PATH_FLAGS (00100u | 00200u | 00400u)
+#define FUSE_O_TRUNC         01000u
 
 /* The bytes of records one READDIR or READDIRPLUS asks for, a page, as
  * Linux asks. */
@@ -34,6 +37,10 @@ struct fuse_dir {
  * or any directory, of the mount: the open succeeds with handle 0 and no
  * release, and the request is not sent again, as Linux's `fuse_file_open`
  * treats it and libfuse's FUSE_CAP_NO_OPEN daemons expect.
+ *
+ * A daemon that took FUSE_ATOMIC_O_TRUNC cuts the file itself at an OPEN
+ * with O_TRUNC, so the file is empty here from then on, and the open's
+ * truncation that follows sends no SETATTR (`fuse_truncate`).
  */
 int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
 {
@@ -44,6 +51,8 @@ int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
     struct fuse_open_out out;
     uint32_t in[2] = {0, 0};
     int dir = n->type == FUSE_MODE_DIR;
+    int cut = !dir && ((uint32_t)flags & FUSE_O_TRUNC) &&
+              (fuse_conn_flags(fs->conn, 0) & FUSE_ATOMIC_O_TRUNC);
     int *none = dir ? &fs->no_opendir : &fs->no_open;
     int rc = fuse_permission(fs);
 
@@ -60,7 +69,7 @@ int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
     if (!f) {
         return -ENOMEM;
     }
-    in[0] = (uint32_t)flags & ~FUSE_OPEN_PATH_FLAGS;
+    in[0] = (uint32_t)flags & ~(FUSE_OPEN_PATH_FLAGS | (cut ? 0u : FUSE_O_TRUNC));
     k_memset(&out, 0, sizeof(out));
     rc = -ENOSYS;
     if (!*none) {
@@ -82,9 +91,14 @@ int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
     }
     f->node = n;
     f->fh = out.fh;
-    f->flags = in[0];
+    f->flags = in[0] & ~FUSE_O_TRUNC;
     f->daemon_flags = f->no_release ? FUSE_OPEN_KEEP_CACHE : out.flags;
-    if (!dir && !(f->daemon_flags & FUSE_OPEN_KEEP_CACHE)) {
+    f->cut = cut && !f->no_release;
+    if (f->cut) {
+        n->attr.size = 0;
+        fuse_attr_changed(n);
+    }
+    if (!dir && (f->cut || !(f->daemon_flags & FUSE_OPEN_KEEP_CACHE))) {
         fuse_cache_drop(n, 0, 0);
     }
     fuse_hold(mnt, n);
@@ -271,6 +285,11 @@ int32_t fuse_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_
     return (int32_t)done;
 }
 
+int fuse_open_cut(void *handle)
+{
+    return ((struct fuse_file *)handle)->cut;
+}
+
 int fuse_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_times)
 {
     struct fuse_file *f = handle;
@@ -279,6 +298,10 @@ int fuse_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_
     int what = VFS_SET_SIZE;
 
     (void)mnt;
+    if (f->cut) {
+        f->cut = 0;
+        return 0;
+    }
     st.size = size;
     if (stamp_times) {
         rtc_realtime(&sec, &nsec);

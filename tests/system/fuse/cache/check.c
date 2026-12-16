@@ -2,9 +2,10 @@
  * Check what a FUSE mount keeps between requests, in a disposable RAM boot:
  * names, absent names, attributes, pages and link targets, the daemon's
  * notifications that drop or fill them, READDIRPLUS's lookup references
- * matched by forgets, asynchronous reads, transfers past 128 KiB and
- * lookups at once in one directory. The daemon is a child that counts what
- * reaches it in memory it shares with init, which checks the counts.
+ * matched by forgets, asynchronous reads, transfers past 128 KiB, lookups at
+ * once in one directory and the cut of O_TRUNC that OPEN carries. The daemon
+ * is a child that counts what reaches it in memory it shares with init, which
+ * checks the counts.
  */
 
 #define _GNU_SOURCE
@@ -32,6 +33,7 @@
 #define FUSE_NOTIFY_REPLY    41u
 #define FUSE_READDIRPLUS     44u
 #define FUSE_ASYNC_READ      (1u << 0)
+#define FUSE_ATOMIC_O_TRUNC  (1u << 3)
 #define FUSE_AUTO_INVAL_DATA (1u << 12)
 #define FUSE_DO_READDIRPLUS  (1u << 13)
 #define FUSE_PARALLEL_DIROPS (1u << 18)
@@ -73,6 +75,7 @@ struct shared {
     uint32_t init_readahead; /* the readahead INIT offered */
     uint32_t retrieved;      /* the bytes of NOTIFY_REPLY, or ~0 if wrong */
     uint32_t parallel;       /* both slow lookups reached the daemon */
+    uint32_t cut;            /* the OPENs that cut "f", empty from then on */
     unsigned char content[FILE_SIZE];
 };
 
@@ -137,7 +140,7 @@ static void attrs(uint64_t id, struct fuse_attr *a)
         a->nlink = 2;
     } else if (id == NODE_F) {
         a->mode = 0100644;
-        a->size = FILE_SIZE;
+        a->size = sh->cut ? 0 : FILE_SIZE;
         a->mtime = sh->mtime;
     } else if (id == NODE_L) {
         a->mode = 0120777;
@@ -213,7 +216,7 @@ static void do_init(const struct fuse_in *in)
     out.max_readahead = init.max_readahead;
     out.flags = init.flags &
                 (FUSE_ASYNC_READ | FUSE_BIG_WRITES | FUSE_AUTO_INVAL_DATA | FUSE_DO_READDIRPLUS |
-                 FUSE_PARALLEL_DIROPS | FUSE_MAX_PAGES | FUSE_CACHE_SYMLINKS);
+                 FUSE_PARALLEL_DIROPS | FUSE_MAX_PAGES | FUSE_CACHE_SYMLINKS | FUSE_ATOMIC_O_TRUNC);
     out.max_write = 1024u * 1024u;
     out.max_pages = MAX_PAGES;
     out.time_gran = 1;
@@ -281,7 +284,7 @@ static void do_read(const struct fuse_in *in)
         sh->read_max = io.size;
     }
     require(io.size <= sizeof(answer_buf), "READ within MAX_PAGES");
-    if (in->nodeid == NODE_F && io.offset < FILE_SIZE) {
+    if (in->nodeid == NODE_F && !sh->cut && io.offset < FILE_SIZE) {
         len = FILE_SIZE - (uint32_t)io.offset < io.size ? FILE_SIZE - (uint32_t)io.offset : io.size;
         memcpy(answer_buf, (const void *)(sh->content + io.offset), len);
     } else if (in->nodeid == NODE_G && io.offset < 4) {
@@ -426,6 +429,7 @@ static void serve(void)
         case FUSE_LOOKUP:
             do_lookup(in);
             break;
+        case FUSE_SETATTR:
         case FUSE_GETATTR: {
             struct fuse_attr_out out;
 
@@ -441,6 +445,10 @@ static void serve(void)
 
             memset(&out, 0, sizeof(out));
             out.fh = in->nodeid;
+            if (in->opcode == FUSE_OPEN && in->nodeid == NODE_F &&
+                (*(const uint32_t *)(in + 1) & O_TRUNC)) {
+                sh->cut++;
+            }
             out.flags = in->opcode == FUSE_OPEN && sh->keep_cache ? FUSE_OPEN_KEEP_CACHE : 0;
             answer(in, 0, &out, sizeof(out));
             break;
@@ -815,6 +823,31 @@ static void check_parallel(void)
     dprintf(1, "fuse cache: lookups at once in one directory passed\n");
 }
 
+/** An open with O_TRUNC cuts the file by OPEN alone under
+ * FUSE_ATOMIC_O_TRUNC, kept pages and size included, while a later ftruncate
+ * of the same descriptor sends its SETATTR. */
+static void check_truncate(void)
+{
+    uint32_t setattrs = sh->ops[FUSE_SETATTR];
+    struct stat st;
+    char byte;
+    int fd;
+
+    sh->keep_cache = 1;
+    fd = open(PLACE "/f", O_RDONLY);
+    require(fd >= 0 && pread(fd, &byte, 1, 0) == 1, "keep a page before the cut");
+    close(fd);
+    fd = open(PLACE "/f", O_RDWR | O_TRUNC);
+    require(fd >= 0 && sh->cut == 1, "OPEN carries O_TRUNC once");
+    require(sh->ops[FUSE_SETATTR] == setattrs, "the cut sends no SETATTR");
+    require(fstat(fd, &st) == 0 && st.st_size == 0, "the cut file is empty");
+    require(pread(fd, &byte, 1, 0) == 0, "the cut drops the pages kept");
+    require(ftruncate(fd, 0) == 0, "ftruncate after the cut");
+    require(sh->ops[FUSE_SETATTR] == setattrs + 1, "a later ftruncate sends SETATTR");
+    close(fd);
+    dprintf(1, "fuse cache: O_TRUNC carried by OPEN passed\n");
+}
+
 /** Mount, serve from a child, check each part, and power off. */
 int main(void)
 {
@@ -840,10 +873,12 @@ int main(void)
         serve();
     }
     settle();
-    require((sh->init_flags & (FUSE_ASYNC_READ | FUSE_AUTO_INVAL_DATA | FUSE_DO_READDIRPLUS |
-                               FUSE_PARALLEL_DIROPS | FUSE_MAX_PAGES | FUSE_CACHE_SYMLINKS)) ==
+    require((sh->init_flags &
+             (FUSE_ASYNC_READ | FUSE_AUTO_INVAL_DATA | FUSE_DO_READDIRPLUS | FUSE_PARALLEL_DIROPS |
+              FUSE_MAX_PAGES | FUSE_CACHE_SYMLINKS | FUSE_ATOMIC_O_TRUNC)) ==
                     (FUSE_ASYNC_READ | FUSE_AUTO_INVAL_DATA | FUSE_DO_READDIRPLUS |
-                     FUSE_PARALLEL_DIROPS | FUSE_MAX_PAGES | FUSE_CACHE_SYMLINKS) &&
+                     FUSE_PARALLEL_DIROPS | FUSE_MAX_PAGES | FUSE_CACHE_SYMLINKS |
+                     FUSE_ATOMIC_O_TRUNC) &&
                 sh->init_readahead == 128u * 1024u,
             "INIT offers the caching flags and a readahead");
     check_names();
@@ -852,6 +887,7 @@ int main(void)
     check_readdirplus();
     check_transfers();
     check_parallel();
+    check_truncate();
     require(umount(PLACE) == 0, "unmount");
     require(waitpid(daemon, &status, 0) == daemon && status == 0, "reap the daemon");
     dprintf(1, "FUSE CACHE OK\n");

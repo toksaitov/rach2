@@ -686,6 +686,7 @@ const struct vfs_ops debugfs_vops = {
     0, /* flush */
     0, /* map */
     0, /* umount_begin */
+    0, /* open_cut */
 };
 
 struct dfs_options {

@@ -422,6 +422,7 @@ int fuse_mount_register(void)
     fuse_ops.read = fuse_read;
     fuse_ops.write = fuse_write;
     fuse_ops.truncate = fuse_truncate;
+    fuse_ops.open_cut = fuse_open_cut;
     fuse_ops.fsync = fuse_fsync;
     fuse_ops.readdir = fuse_readdir;
     fuse_ops.create = fuse_create;

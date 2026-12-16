@@ -55,6 +55,7 @@
 /* The INIT flags of the first word that this kernel offers. */
 #define FUSE_ASYNC_READ          (1u << 0)
 #define FUSE_POSIX_LOCKS         (1u << 1)
+#define FUSE_ATOMIC_O_TRUNC      (1u << 3)
 #define FUSE_BIG_WRITES          (1u << 5)
 #define FUSE_DONT_MASK           (1u << 6)
 #define FUSE_FLOCK_LOCKS         (1u << 10)
