@@ -382,14 +382,19 @@ int fuse_cache_dirty(struct fuse_node *n, uint32_t index, uint32_t at, const voi
                      uint32_t len, const void *base);
 
 /**
- * The run of dirty pages of `n` from the lowest one up that follow each
- * other, at most `most` of them: the count, with the first one's index in
- * `*first`, or 0 when none is dirty. `fuse_cache_take` then copies the first
- * `len` bytes of the `pages` pages from `first` into `buf` and marks the
- * pages clean, or marks them clean alone for `buf` NULL; a page it copied
- * stays in the cache until `fuse_cache_sent` says that the daemon has
- * answered. None of them sleeps.
+ * A write-back of `n` under its lock: `fuse_cache_mark` marks the pages
+ * dirty now, which the write-back sends before it ends, and returns their
+ * count. `fuse_cache_run` gives the run of dirty pages that follow each
+ * other from the lowest marked one up, at most `most` of them: the count,
+ * with the first one's index in `*first`, or 0 when none is marked.
+ * `fuse_cache_take` then copies the first `len` bytes of the `pages` pages
+ * from `first` into `buf` and marks the pages clean and unmarked, or does
+ * that alone for `buf` NULL; a page that holds bytes of the file past those
+ * it copied, which a writer put there after `len` was fixed, stays dirty.
+ * A page it copied stays in the cache until `fuse_cache_sent` says that the
+ * daemon has answered. None of them sleeps.
  */
+uint32_t fuse_cache_mark(struct fuse_node *n);
 uint32_t fuse_cache_run(const struct fuse_node *n, uint32_t most, uint32_t *first);
 void fuse_cache_take(struct fuse_node *n, uint32_t first, uint32_t pages, char *buf, uint32_t len);
 void fuse_cache_sent(struct fuse_node *n, uint32_t first, uint32_t pages);
@@ -482,8 +487,11 @@ int32_t fuse_wb_write(struct fuse_file *f, const void *buf, uint32_t count, uint
  */
 int fuse_writeback(struct fuse_node *n, struct fuse_file *f, int times);
 
-/** `fuse_writeback` of every node of `fs` with dirty pages, with its times.
- * May sleep. */
+/** `fuse_writeback` with its times of every node of `fs`, each visited once
+ * from those held when the call begins, that has dirty pages, times not
+ * yet sent, or a write-back or truncation under way, which it waits for, so
+ * that every WRITE queued before the call has been answered when it
+ * returns. 0, or the first failure. May sleep. */
 int fuse_writeback_all(struct fuse_fs *fs);
 
 /** The error of the write-backs of `n` since the last report, as close(2)
