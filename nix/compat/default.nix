@@ -92,6 +92,16 @@ let
           default = [ ];
           description = "Words put before the user's arguments.";
         };
+        argv0 = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          example = "telegram-desktop";
+          description = ''
+            The name the program is started under, its `argv[0]`, for a
+            program that writes that name into the menu entries and handlers
+            it makes. Null, the default, gives it the program's path.
+          '';
+        };
         environment = mkOption {
           type = types.attrsOf types.str;
           default = { };
@@ -136,8 +146,9 @@ let
           };
           description = ''
             The menu entry, as `pkgs.makeDesktopItem` takes it; its `exec`
-            and `name` are the launcher's. Null makes none. A scheme handler
-            in `mimeTypes` is how a browser hands a sign-in back.
+            runs the launcher, and its `name`, the entry's file, is the
+            launcher's, unless given. Null makes none. A scheme handler in
+            `mimeTypes` is how a browser hands a sign-in back.
           '';
         };
         launcher = mkOption {
@@ -150,12 +161,14 @@ let
       config.launcher =
         let
           target = "${config.package}/${config.program}";
+          run = lib.optionalString (config.argv0 != null) "-a ${lib.escapeShellArg config.argv0} "
+            + lib.escapeShellArg target;
           words = lib.escapeShellArgs config.arguments;
           exports = lib.concatStrings (
             lib.mapAttrsToList (k: v: "export ${k}=${lib.escapeShellArg v}\n") config.environment
           );
           direct = pkgs.writeShellScriptBin name ''
-            ${exports}exec ${lib.escapeShellArg target} ${words} "$@"
+            ${exports}exec ${run} ${words} "$@"
           '';
           fhs = pkgs.buildFHSEnv {
             inherit name;
@@ -164,7 +177,7 @@ let
             multiArch = config.i386;
             profile = exports;
             runScript = pkgs.writeShellScript "${name}-run" ''
-              exec ${lib.escapeShellArg target} ${words} "$@"
+              exec ${run} ${words} "$@"
             '';
           };
           bin = if config.fhs then fhs else direct;

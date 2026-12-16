@@ -48,6 +48,10 @@ in
     settings.PasswordAuthentication = false;
   };
 
+  # Rach2 filters packets by nftables alone, and has none of the older
+  # interface that NixOS's firewall otherwise loads its rules through.
+  networking.nftables.enable = true;
+
   # Rach2 has no virtual terminals: no keymap or font is loaded into one, and
   # no login waits on one.
   console.enable = false;

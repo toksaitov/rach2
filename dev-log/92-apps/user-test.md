@@ -22,7 +22,7 @@ Each scenario below answers one or more of these, in the owner's words.
 
 The testers work as a user does, by keyboard, pointer and screen. A terminal is used where a user would open one, and it is the desktop's own.
 
-A command that this plan does not give is looked up where a user would look: the menu, then the manual page, then the Readme of the part, beginning with [nix/Readme.md](../../nix/Readme.md). This plan was written before some of them were. Nobody who wrote a feature is asked. What cannot be found so in two minutes is a fault of its own, "undocumented", and the tester then reads the source and goes on. Its steps have been tried once in the NixOS reference guest (#6281, #6284, #6290), but for what only Rach2 or the Lenovo has.
+A command that this plan does not give is looked up where a user would look: the menu, then the manual page, then the Readme of the part, beginning with [nix/Readme.md](../../nix/Readme.md). This plan was written before some of them were. Nobody who wrote a feature is asked. What cannot be found so in two minutes is a fault of its own, "undocumented", and the tester then reads the source and goes on. Its steps have been tried once in the NixOS reference guest (#6281, #6284, #6290, #6300), but for what only Rach2 or the Lenovo has, and for the parts of U8 that its last line names.
 
 Three accounts are used: `desktop` sits at the machine, `second` is another ordinary user, and `test` is the development login, the only one that may use Docker. "As the administrator" means as root.
 
@@ -42,27 +42,22 @@ Three accounts are used: `desktop` sits at the machine, `second` is another ordi
 
 ### Before the hour
 
-The tester does this before the clock starts, and writes the commit, the kernel's digest, `df -h` and `free -m` at the head of the round.
+The tester does this before the clock starts. [prepare.sh](../../tests/fixtures/user-test/prepare.sh) does all of it but what it names at its end, from the tester's side, in some four minutes where the programs are there already:
 
-1. Install the half's programs, which #6207 leaves installed, and start none of them. QEMU: VS Code, LibreOffice, Java 8 and 25, Telegram, Slack, and `git`, `gcc` and `gnumake` in `desktop`'s profile. Both: `sshfs` in `desktop`'s profile. The Lenovo: IDEA, Rider, CLion and what they build with, VLC, Blender, Prism, Unity Hub with its editor, ChatGPT, Claude and Steam.
-2. Make the test's files with [make.sh](../../tests/fixtures/user-test/Readme.md) and copy them to `~/user-test` of `desktop`, `container/` to `test`'s home, and `clip.mp4` to `second`'s.
-3. Add `system/accounts.nix` to the `imports` of the machine's configuration and switch. Give each of the three accounts a password made for this round, with `passwd` as the administrator, and `second` another one for the remote desktop. They go into a file of the tester's alone under `build/flow/`, never into a comment. Q: U4's system takes its passwords from its configuration, so leave it their hashes, as the administrator, in `/root`, which lasts there:
+```sh
+sh tests/fixtures/user-test/prepare.sh qemu ssh -i KEY -p PORT root@127.0.0.1
+sh tests/fixtures/user-test/prepare.sh lenovo ssh -i KEY root@LENOVO
+```
 
-   ```sh
-   umask 077
-   mkdir -p /root/user-test
-   for u in desktop second test; do
-       getent shadow $u | cut -d: -f2 > /root/user-test/$u
-   done
-   ```
+Its header says what the machine must have. A run that stops is repeated whole. What it prints at its end, the commit, the kernel, the running system, `df -h` and `free -m`, heads the round, and the tester adds the kernel's digest. Then the machine has:
 
-4. Let `desktop` reach `second` over SSH: a key made by `ssh-keygen` for this round, in `second`'s `authorized_keys`.
-5. Fetch what the scenarios would download, so that none waits on the network:
-   * the two catalogues of U2, as `desktop`: `nix flake prefetch github:NixOS/nixpkgs/ac62194c3917d5f474c1a844b6fd6da2db95077d` and `nix flake prefetch nixpkgs`, and the second one as `second` too, since each account keeps its own;
-   * U3's and U4's systems: build each once without switching, the one with `system/mines.nix`, the one with `system/broken.nix` and the one with `system/memory.nix`;
-   * QEMU: `docker pull busybox:1.37`, and Prism's AppImage, [12.0.0 for x86-64](https://github.com/PrismLauncher/PrismLauncher/releases/tag/12.0.0), 98,427,192 bytes, SHA-256 `272c0a3278a8035dd3fcee9dc124783cc27d4c8b9f820684704034b0786b6863`, in `~/user-test`;
-   * the Lenovo: `docker pull busybox:1.37`, and the game's files, by an instance of Prism's that is started once in demo mode and deleted.
-6. Log everybody out and restart, so that the hour begins at the login window.
+* The half's programs, none of them started, the account `second` and Docker, in the system's configuration. QEMU: VS Code, LibreOffice, Java 8 and 25, Telegram, Slack and pip. The Lenovo: IDEA, Rider, CLion and what they build with, VLC, Blender, Prism, Unity Hub, ChatGPT, Claude and Steam. In `desktop`'s own profile: `sshfs`, and in QEMU `git`, `gcc` and `gnumake`.
+* The test's files, which [make.sh](../../tests/fixtures/user-test/Readme.md) makes, in `~/user-test` of `desktop`, `container/` in `test`'s home, and `clip.mp4` in `second`'s.
+* A password of this round for each of the three accounts, and another of `second`'s for the remote desktop, `second-rdp`, with which it is enrolled where the machine has the RDP server. They are in `build/flow/user-test/passwords` on the tester's side, and go nowhere else, least of all into a comment. Their hashes are in `/root/user-test` on the machine, for U4.
+* A key with which `desktop` reaches `second` over SSH. The first connection still asks whether to trust `localhost`.
+* What the scenarios would download: the two catalogues of U2 for `desktop`, and the second one for `second`, since each account keeps its own; the systems of U3 and U4, built and not switched to; BusyBox's image for Docker; and in QEMU Prism's AppImage in `~/user-test`.
+
+By hand, on the Lenovo: the game's files, by an instance of Prism's that is started once in demo mode and deleted, and the restart, after which the hour begins at the login window. QEMU's machine restarts by itself.
 
 ### Order
 
@@ -136,7 +131,7 @@ Q, as `desktop` in the desktop's terminal. The old catalogue stands for the one 
 
 ### U3: a new system, and back
 
-Q. The administrator's configuration file is in the installation's page, and the commands are in [nix/Readme.md](../../nix/Readme.md) under "On a machine". A change of the system goes into the file's `imports`.
+Q. The administrator's configuration is `/etc/nixos/configuration.nix`, and the commands are in [nix/Readme.md](../../nix/Readme.md) under "On a machine". A change of the system goes into the file's `imports`, by its path, such as `/root/user-test/system/mines.nix`.
 
 * Steps:
   1. As the administrator, add `system/mines.nix` to the configuration and `nixos-rebuild switch`, with `desktop`'s session open and a text editor in it with an unsaved line. Open the menu as `desktop`.
@@ -176,19 +171,20 @@ Q. `rach2.root.inMemory` makes the root again at each start. `nix/Readme.md` say
 
 ### U8: the remote desktop
 
-At a login window with nobody logged in. The account is `second`, enrolled as the RDP server's page says.
+At a login window with nobody logged in. The account is `second`, with the password `second-rdp`. Q: the client and its screen are those of [rdp/measure](../../rdp/measure/Readme.md), "A client to use by hand", and PORT is the host's port for the machine's 3389.
 
 * Steps:
   1. Connect with a wrong password.
-  2. Connect with the right one. Q: over the poor line, `sh rdp/measure/line.sh -d 60 -r 5000 -l 1 -t 127.0.0.1:PORT` before the client, which then connects to 10.92.0.1. L: over the local network.
+  2. Connect with the right one. Q: over the poor line, `sh rdp/measure/line.sh -d 60 -r 5000 -l 1 -t 127.0.0.1:PORT` before the client, which then connects to 10.92.0.1:PORT. L: over the local network.
   3. Open a text editor, type a line and do not save it. Drag the window around, open Firefox and scroll a long page. L: play `clip.mp4`.
-  4. Kill the client. Connect again, now over the good line.
-  5. Copy the unsaved line, and paste it on the client's side (L, in the Windows App).
-  6. In a terminal, `printf '\033[?25l'; cat > /dev/null`, and from the client's machine `rdp-measure -n 50 type`. L: `video` too, with its own clip.
+  4. Kill the client, with `kill -9` (L: by Force Quit). Connect again, now over the good line.
+  5. Copy the unsaved line, and paste it on the client's side (Q: in an `xterm` on the client's screen, as that page says).
+  6. In a terminal, `printf '\033[?25l'; cat > /dev/null`, and from the client's machine `rdp-measure -r X,Y,W,H -n 50 type`, with the terminal's inside for `-r`, since the panel's clock would count as an answer. Q: over each line. L: `video` too, with its own clip. It takes the desktop from the client, whose window ends with the reason; connect again.
   7. Log out from the desktop's menu.
 * Sees: the wrong password gets no picture of any desktop. The right one gets a whole desktop within seconds, though nobody ever logged in at the machine, and the machine's own screen still shows the login window and nothing of `second`'s. Letters follow the keys. A moved window and a scrolled page may blur over the poor line and are sharp when they stop; nothing stays torn or grey. The second connection finds the same windows and the unsaved line. On the Lenovo the server's journal says that the GPU encoded, the clip is smooth and its sound arrives; in QEMU it says that software did. The logout ends the connection and leaves the login window.
 * Time: connection to desktop, each time; the two medians of `rdp-measure` and its freezes over a second.
 * Pictures: `u8-refused`, `u8-remote`, `u8-local-screen`, `u8-returned`.
+* Tried in #6300 with the desktop that the server has until #6203 (#6255) joins a real one to it, a page of text in memory: steps 1, 2 and 4 to 7, with Ctrl+C for the copy and Ctrl+Shift+Q for the log out. The desktop came in 1.4 s over the poor line and 0.4 s over the good one, and a letter took 108 ms and 44 ms. Not tried: the windows, the scrolling, the desktop's menu and the line of the journal that names the GPU or the software.
 
 ### U9: a container
 
@@ -252,9 +248,9 @@ L.
 
 L.
 
-* Steps: open `clip.mp4` from the file manager by a double click. On the first start's "Privacy and Network Access Policy" clear the network access, then Next, Next and Finish. Click the middle of the bar. Under the button with the speech bubble, Languages and tracks, choose each of the two subtitles. Pause and go on with Space. Enter full screen and leave it with F. Quit, open the clip again.
-* Sees: VLC opens, in one window that holds the picture and its controls. The picture moves evenly, and the second it shows is the second on VLC's clock, after the jump too, near 60. The subtitle at a tenth second names that second, in Russian and in Kyrgyz, every letter drawn. The sound's stream runs while the clip plays and stops with it. In full screen nothing but the picture is left once the controls fade. The reopened clip plays from its beginning; this VLC is built without the media library that remembers the place.
-* Pictures: `u15-middle`, `u15-kyrgyz`.
+* Steps: open `clip.mp4` from the file manager by a double click. On the first start's "Privacy and Network Access Policy" clear the network access, then Next, Next and Finish. Click the middle of the bar. Under the button with the speech bubble, Languages and tracks, choose each of the two subtitles. Pause and go on with Space. Enter full screen and leave it with F. Maximize the window and make it smaller again. Quit, open the clip again.
+* Sees: VLC opens, in one window that holds the picture and its controls. The picture moves evenly, and the second it shows is the second on VLC's clock, after the jump too, near 60. The subtitle at a tenth second names that second, in Russian and in Kyrgyz, every letter drawn. The sound's stream runs while the clip plays and stops with it. In full screen nothing but the picture is left once the controls fade. Beside a picture of another shape than the window it is black, and no other window shows through. The reopened clip plays from its beginning; this VLC is built without the media library that remembers the place.
+* Pictures: `u15-middle`, `u15-kyrgyz`, `u15-maximized`.
 
 ### U16: Blender
 

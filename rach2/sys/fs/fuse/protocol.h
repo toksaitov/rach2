@@ -55,6 +55,7 @@
 /* The INIT flags of the first word that this kernel offers. */
 #define FUSE_ASYNC_READ          (1u << 0)
 #define FUSE_POSIX_LOCKS         (1u << 1)
+#define FUSE_ATOMIC_O_TRUNC      (1u << 3)
 #define FUSE_BIG_WRITES          (1u << 5)
 #define FUSE_DONT_MASK           (1u << 6)
 #define FUSE_FLOCK_LOCKS         (1u << 10)
@@ -179,6 +180,25 @@ struct fuse_io_in {
 
 struct fuse_create_in {
     uint32_t flags, mode, umask, open_flags;
+};
+
+/* GETXATTR's and LISTXATTR's request, and their answer to a size of 0. */
+struct fuse_getxattr_in {
+    uint32_t size, padding;
+};
+
+struct fuse_getxattr_out {
+    uint32_t size, padding;
+};
+
+/* SETXATTR's request without FUSE_SETXATTR_EXT, before its name and value. */
+struct fuse_setxattr_in {
+    uint32_t size, flags;
+};
+
+struct fuse_fallocate_in {
+    uint64_t fh, offset, length;
+    uint32_t mode, padding;
 };
 
 struct fuse_release_in {

@@ -27,6 +27,7 @@
 #include "proc/futex.h"
 #include "proc/seccomp.h"
 #include "proc/ns.h"
+#include "proc/filecap.h"
 #include "proc/wait_queue.h"
 #include "proc/tgroup.h"
 #include "proc/ptrace.h"
@@ -696,12 +697,13 @@ struct exec_file {
     int readable;           /* whether the caller may read the file itself */
 };
 
-/* What a program's set-id bits would do: the bits that apply, and the file
- * owner's ids they would give. */
+/* What a program's set-id bits and file capabilities would do: the bits that
+ * apply, the file owner's ids they would give, and the capabilities. */
 struct exec_setid {
     uint32_t mode;
     uint32_t uid;
     uint32_t gid;
+    struct filecap cap;
 };
 
 /**
@@ -1682,7 +1684,7 @@ static int32_t exec_check(struct exec_file *f, const struct vfs_ref *ref, const 
  * class and the owner's first, and would hand its executor egid 0. Setgid
  * without group-execute is the mark of mandatory locking in Unix, which
  * nothing here implements. On a mount with MS_NOSUID the bits are read and
- * ignored. 0 or a negative errno.
+ * ignored, and file capabilities are not read. 0 or a negative errno.
  */
 static int32_t exec_open(struct exec_file *f, const char *path, int end, int how,
                          struct exec_setid *id, struct mm *keep)
@@ -1739,6 +1741,12 @@ static int32_t exec_open(struct exec_file *f, const char *path, int end, int how
     vfs_name_put(entry);
     path_buf_put(real);
     vfs_walk_unlock(ref.mnt);
+    if (rc == 0 && id != NULL) {
+        k_memset(&id->cap, 0, sizeof(id->cap));
+        if (!nosuid) {
+            filecap_read(&ref, proc_userns(current_proc), &id->cap);
+        }
+    }
     if (f->ref.mnt == NULL) {
         vfs_ref_release(&ref);
     }
@@ -1798,6 +1806,7 @@ static int32_t exec_script(struct exec_state *s)
             return -ENOENT;
         }
         s->id.mode = 0;
+        k_memset(&s->id.cap, 0, sizeof(s->id.cap));
         rc = exec_open(&s->prog, s->path, s->path_end, EXEC_WALK, NULL, s->mm);
         if (rc != 0) {
             return rc;
@@ -1841,18 +1850,27 @@ static int exec_fs_shared(void)
 }
 
 /**
- * The permitted set an image without file capabilities is given, into `s`:
- * for `root` the bounding set with `p`'s inheritable set, as Linux's
- * `handle_privileged_root` gives it, and otherwise none. Whether it has a
- * capability `p`'s permitted set lacks.
+ * The permitted set the new image is given, into `s`, as Linux's
+ * `bprm_caps_from_vfs_caps` and `handle_privileged_root` give it: from the
+ * file's capabilities (`s->id.cap`), those of its permitted set that the
+ * bounding set has and those of its inheritable set that `p`'s has; for
+ * `root`, the whole bounding set with `p`'s inheritable set in their place;
+ * and otherwise none. Whether it has a capability `p`'s permitted set lacks.
  */
-static int exec_root_set(struct exec_state *s, const process_t *p, int root)
+static int exec_permitted(struct exec_state *s, const process_t *p, int root)
 {
+    const struct filecap *fc = &s->id.cap;
     int gains = 0;
     uint32_t i;
 
     for (i = 0; i < 2; i++) {
-        s->cap_prm[i] = root ? (CAP_FULL_WORD(i) & ~p->bset_lost[i]) | p->cap_inh[i] : 0u;
+        uint32_t bound = CAP_FULL_WORD(i) & ~p->bset_lost[i];
+
+        if (root) {
+            s->cap_prm[i] = bound | p->cap_inh[i];
+        } else {
+            s->cap_prm[i] = fc->held ? (bound & fc->prm[i]) | (p->cap_inh[i] & fc->inh[i]) : 0u;
+        }
         if (s->cap_prm[i] & ~cap_word(p, i)) {
             gains = 1;
         }
@@ -1860,10 +1878,60 @@ static int exec_root_set(struct exec_state *s, const process_t *p, int root)
     return gains;
 }
 
+/** Whether the file's capabilities are ones its program cannot run without,
+ * since its effective flag is set, and the bounding set withholds one. */
+static int exec_cap_withheld(const struct filecap *fc, const process_t *p)
+{
+    return fc->held && fc->effective &&
+           ((fc->prm[0] & p->bset_lost[0] & ~(p->cap_inh[0] & fc->inh[0])) |
+            (fc->prm[1] & p->bset_lost[1] & ~(p->cap_inh[1] & fc->inh[1]))) != 0;
+}
+
+/**
+ * The effective ids of the new image, into `s`: the file owner's where a
+ * set-id bit applies and `p`'s otherwise. Returns the bits that apply, none
+ * under no_new_privs or for an owner `p`'s user namespace has no id for.
+ */
+static uint32_t exec_owner_ids(struct exec_state *s, const process_t *p)
+{
+    uint32_t mode = p->no_new_privs ? 0u : s->id.mode;
+
+    if (!ns_ids_mapped(proc_userns(p), s->id.uid, s->id.gid)) {
+        mode = 0;
+    }
+    s->euid = (mode & KRFFS_MODE_SUID) ? s->id.uid : p->euid;
+    s->egid = (mode & KRFFS_MODE_SGID) ? s->id.gid : p->egid;
+    return mode;
+}
+
+/**
+ * Settle an exec that applies set-id bits or grows the permitted set, as
+ * `exec_ids` says: an unsafe one, whose permitted set in `s` is kept within
+ * `p`'s and whose ids may go back to the real ones, gains nothing and is 0;
+ * a safe one holds off CLONE_FS and is 1.
+ */
+static int exec_gain(struct exec_state *s, process_t *p)
+{
+    uint32_t i;
+
+    if (!p->no_new_privs && !exec_traced() && !exec_fs_shared()) {
+        s->fs_held = p->fs;
+        s->fs_held->in_exec++;
+        return 1;
+    }
+    if (p->no_new_privs || !id_capable(CAP_SETUID)) {
+        s->euid = p->ruid;
+        s->egid = p->rgid;
+    }
+    for (i = 0; i < 2; i++) {
+        s->cap_prm[i] &= cap_word(p, i);
+    }
+    return 0;
+}
+
 /**
  * The ids and capabilities the new image runs with, into `s`, as Linux's
- * `bprm_fill_uid` and `cap_bprm_creds_from_file` give them to an image
- * without file capabilities.
+ * `bprm_fill_uid` and `cap_bprm_creds_from_file` give them.
  *
  * The effective ids are the file owner's where a set-id bit applies and the
  * caller's otherwise. A process that set no_new_privs gains nothing from
@@ -1874,12 +1942,18 @@ static int exec_root_set(struct exec_state *s, const process_t *p, int root)
  * Root, an effective or real uid of 0 in the caller's user namespace, is
  * given the bounding set with the inheritable one as its permitted set,
  * and with an effective uid of 0 as its effective set too, unless
- * SECBIT_NOROOT is set; another image is given none. An image that runs
- * with ids its caller lacks (`secure`, AT_SECURE: an effective id other
- * than the real one) loses the ambient set; otherwise the ambient set is
+ * SECBIT_NOROOT is set; another image is given what its file capabilities
+ * say (`exec_permitted`), effective when the file says so, which is how
+ * gnome-keyring-daemon may lock its memory. A file with both capabilities
+ * and a set-user-ID bit to root gives another user the former alone. An
+ * image that runs with an effective id other than the real one, or from a
+ * file with capabilities, loses the ambient set; otherwise the ambient set is
  * added to the permitted set, and is the effective set of an image whose
  * effective uid is not root, which is how a service such as
- * systemd-timesyncd keeps CAP_SYS_TIME as an ordinary user.
+ * systemd-timesyncd keeps CAP_SYS_TIME as an ordinary user. AT_SECURE
+ * (`secure`) is set for other ids than the real ones, and for an image of a
+ * real user other than root that is given a capability beside the ambient
+ * ones.
  *
  * An exec that applies set-id bits or grows the permitted set is unsafe
  * when the caller set no_new_privs, has a tracer without CAP_SYS_PTRACE
@@ -1896,40 +1970,29 @@ static int exec_root_set(struct exec_state *s, const process_t *p, int root)
 static void exec_ids(struct exec_state *s)
 {
     process_t *p = current_proc;
-    uint32_t mode = p->no_new_privs ? 0u : s->id.mode;
+    uint32_t mode = exec_owner_ids(s, p);
+    const struct filecap *fc = &s->id.cap;
     int noroot = (p->securebits & SECBIT_NOROOT) != 0;
-    int eff_root, setid, gains;
+    int eff_root, real_root, setid, gains, effective, beyond = 0;
     uint32_t i;
 
-    if (!ns_ids_mapped(proc_userns(p), s->id.uid, s->id.gid)) {
-        mode = 0;
-    }
-    s->euid = (mode & KRFFS_MODE_SUID) ? s->id.uid : p->euid;
-    s->egid = (mode & KRFFS_MODE_SGID) ? s->id.gid : p->egid;
-    eff_root = !noroot && uid_is_root(s->euid);
+    real_root = uid_is_root(p->ruid);
+    eff_root = !noroot && uid_is_root(s->euid) && (real_root || !fc->held);
     setid = s->euid != p->ruid || s->egid != p->rgid;
-    gains = exec_root_set(s, p, eff_root || (!noroot && uid_is_root(p->ruid)));
+    gains = exec_permitted(s, p, eff_root || (!noroot && real_root));
+    effective = eff_root || fc->effective;
     s->per_clear = (mode & (KRFFS_MODE_SUID | KRFFS_MODE_SGID)) != 0 || gains;
-    if ((setid || gains) && (p->no_new_privs || exec_traced() || exec_fs_shared())) {
-        if (p->no_new_privs || !id_capable(CAP_SETUID)) {
-            s->euid = p->ruid;
-            s->egid = p->rgid;
-        }
-        for (i = 0; i < 2; i++) {
-            s->cap_prm[i] &= cap_word(p, i);
-        }
+    if ((setid || gains) && !exec_gain(s, p)) {
         gains = 0;
-    } else if (setid || gains) {
-        s->fs_held = p->fs;
-        s->fs_held->in_exec++;
     }
     for (i = 0; i < 2; i++) {
-        s->cap_amb[i] = setid ? 0u : p->cap_amb[i];
+        s->cap_amb[i] = setid || fc->held ? 0u : p->cap_amb[i];
         s->cap_prm[i] |= s->cap_amb[i];
-        s->cap_eff[i] = eff_root ? s->cap_prm[i] : s->cap_amb[i];
+        s->cap_eff[i] = effective ? s->cap_prm[i] : s->cap_amb[i];
+        beyond |= (s->cap_prm[i] & ~s->cap_amb[i]) != 0;
     }
     s->regains = gains;
-    s->secure = setid;
+    s->secure = setid || (!real_root && (effective || beyond));
 }
 
 /* personality(2)'s flag that turns randomization off, which GDB and
@@ -2666,6 +2729,9 @@ static int32_t exec_run(isr_params_t *params, struct exec_state *s, const struct
     }
     if (rc == 0) {
         rc = exec_classify(s);
+    }
+    if (rc == 0 && exec_cap_withheld(&s->id.cap, current_proc)) {
+        rc = -EPERM;
     }
     if (rc == 0) {
         exec_ids(s);

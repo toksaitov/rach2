@@ -5,6 +5,7 @@
  * rach2/sys/mm/filemap.c, on a model mounted type and a model KRFFS root.
  *
  * host-deps: tests/host/compat/vfs_name_none.c tests/host/compat/devtree_none.c
+ * host-deps: tests/host/compat/filecap_none.c
  * host-deps: rach2/sys/fs/fd.c rach2/sys/lib/kstring.c
  * host-deps: rach2/sys/lib/kctypes.c tests/host/compat/park_host.c
  * host-deps: rach2/sys/fs/nodelock.c rach2/sys/mm/notify.c
@@ -1167,6 +1168,14 @@ int vfs_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
     (void)mnt;
     (void)node;
     return arg->op == VFS_XATTR_LIST ? 0 : -EOPNOTSUPP;
+}
+
+/** This type's open cuts nothing, so the truncation always follows it. */
+int vfs_open_cut(const struct vfs_mount *mnt, void *opened)
+{
+    (void)mnt;
+    (void)opened;
+    return 0;
 }
 
 /** Return an open identity distinct from the node. */

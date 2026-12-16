@@ -37,6 +37,14 @@ with
 .Dv FALLOC_FL_KEEP_SIZE
 the range stops at the file's size, and a punched hole is
 .Er EOPNOTSUPP .
+A FUSE file system's daemon takes the call, with no mode but
+.Dv FALLOC_FL_KEEP_SIZE ,
+.Dv FALLOC_FL_PUNCH_HOLE
+and
+.Dv FALLOC_FL_ZERO_RANGE ,
+as
+.Xr fuse 4
+says.
 Another file system and a block device fail with
 .Er EOPNOTSUPP ,
 Linux's answer for a file without the operation.

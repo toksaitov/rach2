@@ -34,8 +34,11 @@ struct fuse_fs {
     /* Set once the daemon has answered ENOSYS to the request, which Linux
      * then never sends again: an open or a directory's open needs no
      * handle, and its release is not sent; a flush or a sync succeeds; a
-     * creation makes the file with MKNOD and opens it with OPEN. */
+     * creation makes the file with MKNOD and opens it with OPEN; the
+     * extended attribute calls, fallocate(2) and O_TMPFILE are
+     * EOPNOTSUPP. */
     int no_open, no_opendir, no_flush, no_fsync, no_fsyncdir, no_create;
+    int no_getxattr, no_setxattr, no_listxattr, no_removexattr, no_fallocate, no_tmpfile;
     /* Counts the changes of attributes, as Linux's `fc->attr_version`: a
      * node changed here takes the next count, and a reply to a request
      * sent before that change does not replace its attributes. */
@@ -57,6 +60,7 @@ struct fuse_fs {
  * numbering, since the VFS's create carries none of the open's. */
 #define FUSE_CREATE_ACCESS 02u
 #define FUSE_CREATE_NEW    0300u
+#define FUSE_O_TMPFILE     020200000u /* Linux's O_TMPFILE on x86 */
 
 struct fuse_page;
 
@@ -94,6 +98,7 @@ struct fuse_file {
     uint64_t fh;
     uint32_t flags, daemon_flags;
     int no_release; /* opened without a request, so released without one */
+    int cut;        /* OPEN cut the file, and the open has yet to take it */
     struct fuse_dir *dir;
     uint64_t next_read; /* where a sequential read goes on, for readahead */
 };
@@ -144,6 +149,9 @@ int fuse_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
 int fuse_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, uint32_t rdev,
                void **node);
 
+/** Make a regular file with no name, for O_TMPFILE. */
+int fuse_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int linkable, void **node);
+
 /** Remove a directory entry with the corresponding daemon operation. */
 int fuse_unlink(struct vfs_mount *mnt, void *dir, const char *name);
 int fuse_rmdir(struct vfs_mount *mnt, void *dir, const char *name);
@@ -164,13 +172,36 @@ int fuse_readlink(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap);
 int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle);
 void fuse_release(struct vfs_mount *mnt, void *handle);
 
+/** Whether the daemon cut the file at the OPEN of `handle`, for O_TRUNC
+ * with FUSE_ATOMIC_O_TRUNC, and `fuse_truncate` has yet to take it so. */
+int fuse_open_cut(void *handle);
+
 /** Transfer bytes through a daemon file handle. */
 int32_t fuse_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count, uint64_t offset);
 int32_t fuse_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
                    uint64_t offset);
 
-/** Set the length through the open handle. */
+/** Set the length through the open handle, but for the cut of an O_TRUNC
+ * that OPEN made (`fuse_open_cut`), which the first call takes as done. */
 int fuse_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_times);
+
+/** fallocate(2) with FALLOCATE, as Linux's `fuse_file_fallocate`. */
+int fuse_fallocate(struct vfs_mount *mnt, void *handle, uint32_t mode, uint64_t offset,
+                   uint64_t len);
+
+/** The extended attribute call `arg` of `node`, through the daemon
+ * (vfs_ops' `xattr`); the POSIX ACLs only once it took FUSE_POSIX_ACL. */
+int fuse_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg);
+
+/** The answer of the access ACL of `node`, read from the daemon, for the
+ * `want` bits (vfs_ops' `check_acl`): -EAGAIN unless the daemon took
+ * FUSE_POSIX_ACL and the node has one. May sleep. */
+int fuse_check_acl(struct vfs_mount *mnt, void *node, int want, int use_real);
+
+/** Judge access to `node` by its attributes and access ACL, as the VFS
+ * judges it for any file system, for a mount without default_permissions
+ * whose daemon took FUSE_POSIX_ACL, which Linux takes to ask for it. */
+int fuse_may_access(struct vfs_mount *mnt, void *node, int want, int use_real);
 
 /** Send the close-time flush and the two sync operations. */
 int fuse_flush(struct vfs_mount *mnt, void *handle, const void *owner);
