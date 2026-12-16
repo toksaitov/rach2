@@ -107,6 +107,22 @@ let
           default = { };
           description = "Variables the launcher sets for the program.";
         };
+        locales = mkOption {
+          type = types.listOf types.str;
+          default = [ ];
+          example = [
+            "en_US.UTF-8"
+            "ru_RU.UTF-8"
+          ];
+          description = ''
+            A locale for each language of the program's menus, for a program
+            that shows the language of LC_MESSAGES and reads no LANGUAGE: the
+            launcher sets LC_MESSAGES to the first of these whose language
+            LANGUAGE lists, in LANGUAGE's order, so that a session whose first
+            language the program lacks gets its next one. Empty, the default,
+            leaves LC_MESSAGES as it is.
+          '';
+        };
         libraries = mkOption {
           type = types.functionTo (types.listOf types.package);
           default = p: [ ];
@@ -164,9 +180,30 @@ let
           run = lib.optionalString (config.argv0 != null) "-a ${lib.escapeShellArg config.argv0} "
             + lib.escapeShellArg target;
           words = lib.escapeShellArgs config.arguments;
-          exports = lib.concatStrings (
-            lib.mapAttrsToList (k: v: "export ${k}=${lib.escapeShellArg v}\n") config.environment
-          );
+          # One case for each locale: its language, alone or with a region.
+          cases = lib.concatMapStringsSep "\n        " (
+            locale:
+            let
+              language = lib.head (lib.splitString "_" (lib.head (lib.splitString "." locale)));
+            in
+            "${language} | ${language}_*) export LC_MESSAGES=${lib.escapeShellArg locale}; break ;;"
+          ) config.locales;
+          exports =
+            lib.concatStrings (
+              lib.mapAttrsToList (k: v: "export ${k}=${lib.escapeShellArg v}\n") config.environment
+            )
+            + lib.optionalString (config.locales != [ ]) ''
+              rest=''${LANGUAGE-}
+              while [ -n "$rest" ]; do
+                  case ''${rest%%:*} in
+                      ${cases}
+                  esac
+                  case $rest in
+                      *:*) rest=''${rest#*:} ;;
+                      *) rest= ;;
+                  esac
+              done
+            '';
           direct = pkgs.writeShellScriptBin name ''
             ${exports}exec ${run} ${words} "$@"
           '';

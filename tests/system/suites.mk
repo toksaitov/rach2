@@ -1895,10 +1895,12 @@ $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
 # member, with its thread, after its manager has gone; a threaded process moved
 # between groups by a thread's ID; a subtree delegated to a user, who moves
 # processes inside it and can move none in or out; the population events that
-# an inotify watch of cgroup.events sees; and cgroup.kill, which ends the
-# service and spares its sibling. It is the case of
-# tests/cases/machine.cgroup2.json, and its RAM root is made below, whose
-# /sbin/init is tests/cases/machine/cgroup2_guest.c.
+# an inotify watch of cgroup.events sees; cgroup.kill, which ends the service
+# and spares its sibling; and, on a second machine, the pids, memory and cpu
+# controllers' limits and the freezer, by the counts their files give.
+# They are the cases of tests/cases/machine.cgroup2.json, and their RAM roots
+# are made below, whose /sbin/init are tests/cases/machine/cgroup2_guest.c and
+# tests/system/limits/check.c.
 
 # `tests/run devbpf`: the BPF programs of a cgroup, by bpf(2) from process 1 of
 # a machine of its own: unsafe programs refused by the checker, an array and
@@ -1909,18 +1911,48 @@ $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
 # process of the group, as root and after setuid and execve. It is the case of
 # tests/cases/machine.devbpf.json, with tests/cases/machine/devbpf_guest.c as
 # the /sbin/init of its RAM root.
-SOLE_INITS = cgroup2 devbpf
-$(SOLE_INITS:%=$(ARCH_BUILD)/utils/sbin/%-guest): \
-    $(ARCH_BUILD)/utils/sbin/%-guest: tests/cases/machine/%_guest.c $(LIBC_STAMP)
+
+# `tests/run fuse`: FUSE mounts served and used from process 1 of a machine of
+# its own: in one, the handshake, a device descriptor passed to the daemon, the
+# owner's gate, a pending read ended by each kind of abort, fuseblk's DESTROY,
+# and a passthrough file system that an ordinary user mounts with
+# default_permissions and without; in the other, the names, attributes, pages
+# and links the kernel keeps, by the daemon's counts of its requests, with the
+# notifications that drop them, READDIRPLUS, extended attributes and ACLs.
+# They are the cases of tests/cases/machine.fuse.json, with the check.c of
+# tests/system/fuse/core and of tests/system/fuse/cache as their /sbin/init.
+
+# `tests/run containers`: runc's containers on the kernel alone, from process 1
+# of a machine of its own with no daemon: for each part a container whose only
+# program checks from inside its user, capabilities, namespaces, mounts,
+# network, terminal, signals, exit status, seccomp policy, devices and what the
+# host refuses it, and nothing left of any at the end. It is the case of
+# tests/cases/machine.containers.json, with check.c of
+# tests/system/containers/runtime as the /sbin/init of its RAM root.
+SOLE_INITS = cgroup2 cgroup2-limits containers devbpf fuse fuse-cache
+SOLE_GUESTS = $(addprefix $(ARCH_BUILD)/utils/sbin/,$(SOLE_INITS:%=%-guest) containers-probe)
+$(ARCH_BUILD)/utils/sbin/cgroup2-guest: tests/cases/machine/cgroup2_guest.c
+$(ARCH_BUILD)/utils/sbin/cgroup2-limits-guest: tests/system/limits/check.c
+$(ARCH_BUILD)/utils/sbin/containers-guest: tests/system/containers/runtime/check.c
+$(ARCH_BUILD)/utils/sbin/containers-probe: tests/system/containers/runtime/probe.c
+$(ARCH_BUILD)/utils/sbin/devbpf-guest: tests/cases/machine/devbpf_guest.c
+$(ARCH_BUILD)/utils/sbin/fuse-guest: $(addprefix tests/system/fuse/core/,check.c user.c check.h wire.h)
+$(ARCH_BUILD)/utils/sbin/fuse-cache-guest: \
+    $(addprefix tests/system/fuse/cache/,check.c attrs.c cache.h) tests/system/fuse/core/wire.h
+$(SOLE_GUESTS): $(LIBC_STAMP)
 	@mkdir -p $(@D)
 	$(CROSS_PREFIX)gcc $(ARCH_CFLAGS) $(ARCH_LDFLAGS) -O2 -Wall -Wextra -Werror \
 	    -static -nostdlib -isystem $(ARCH_MUSL)/include -Wl,-z,noexecstack -o $@ \
-	    $(ARCH_MUSL)/lib/crt1.o $(ARCH_MUSL)/lib/crti.o $< $(LIBC_A) -lgcc $(ARCH_MUSL)/lib/crtn.o
+	    $(ARCH_MUSL)/lib/crt1.o $(ARCH_MUSL)/lib/crti.o $(filter %.c,$^) $(LIBC_A) -lgcc \
+	    $(ARCH_MUSL)/lib/crtn.o
 
+# Each image is 4 MiB but the containers', which holds runc.
+SOLE_MIB_containers = 16
+$(IMAGES_DIR)/containers-test.krffs: $(ARCH_BUILD)/utils/sbin/containers-probe $(RUNC_STAMP)
 $(SOLE_INITS:%=$(IMAGES_DIR)/%-test.krffs): \
     $(IMAGES_DIR)/%-test.krffs: krffs/manifests/%-test.manifest $(IMAGE_TOOLS) \
                                 $(ARCH_BUILD)/utils/sbin/%-guest | preflight krffs
-	$(MKIMAGE) $< $@ 4 1024
+	$(MKIMAGE) $< $@ $(or $(SOLE_MIB_$*),4) 1024
 
 # `tests/run nix-init`: nix-init, the first program of a NixOS root, started by
 # the kernel from a root image on a data partition: the generation that the
@@ -1942,7 +1974,44 @@ $(IMAGES_DIR)/nix-init/%.disk: tests/system/nixinit_disk.sh $(NIXINIT_BIN) $(BUS
 # before each step of a publication and of a health record; and a root in
 # memory. They are the cases of tests/cases/host.nix-boot.json, each a case of
 # nix/boot/check.py.
-build/tests/cases/host/nixboot: tests/cases/host/nixboot.c \
+
+# `tests/run nix-systemd`: systemd as process 1 of a NixOS with a console and
+# no desktop: every unit started at the login; udev's devices and a rule for a
+# keyboard plugged in later; logind's sessions at the console and over SSH;
+# services, sockets, paths and timers started, supervised and stopped, and the
+# journal; some seventy settings that restrict a unit, each by what a process
+# of it can then do; a delegated cgroup; the manager's own re-execution; and a
+# power off in order, with the boot after it. They are the cases of
+# tests/cases/host.nix-systemd.json, each a case of
+# tests/system/systemd/check.py on a disk that mk/nix-system.mk has Nix build.
+
+# `tests/run nix-generations`: the real NixOS on a copy of the installer's
+# disk, installed from its metal root: a generation fetched from a cache on
+# this host, switched to, kept and rolled back; one that fails its checks, one
+# damaged on the disk, a cache out of reach and a full disk; a root in memory;
+# the power cut in a transfer, before each step of a publication and of a
+# health record and at points of a first boot; and the Lenovo's trial. They are
+# the cases of tests/cases/host.nix-generations.json, each a case of
+# tests/system/generations/check.py on what mk/nix-system.mk has it prepare.
+
+# `tests/run nix-containers`: containers run by Docker and by containerd on a
+# NixOS with a console: pulls from a registry on the machine, output and exit
+# status, a shell in a running container, a volume and a restart policy
+# through a restart of the daemon, a build, and nothing left at the end. It is
+# the case of tests/cases/host.nix-containers.json, by
+# tests/system/containers/runtime/engine/check.py on a disk that
+# mk/nix-system.mk has Nix build.
+
+# `tests/run installed-tailscale`: Tailscale as an ordinary network interface
+# of an installed machine, on a tailnet of the case's own: a NixOS node reached
+# over SSH through a relay and over direct UDP, by the peer the policy allows
+# and no other, with its address, names and host key kept through a lost
+# lease, the daemon's restart and a reboot, and nothing left once it stops; and
+# the GNU system's daemon under init, whose MagicDNS a renewed lease keeps.
+# They are the cases of tests/cases/host.installed-tailscale.json, each a case
+# of tests/system/tailscale/installed/check.py on a disk that mk/nix-system.mk
+# has it prepare, or on the GNU test disk.
+build/tests/cases/host/nixcheck: tests/cases/host/nixcheck.c \
     tests/cases/host/native.c tests/cases/host/native.h \
     $(filter-out tests/cases/host/host.c tests/cases/host/sanitizer_tool.c tools/etude/json.c utils/sha256.c,$(ETUDE_HOSTCASE_SRC))
 	@mkdir -p $(@D)

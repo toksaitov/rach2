@@ -46,6 +46,12 @@ in
   rach2.apps.libreoffice = {
     inherit package;
     program = "opt/libreoffice26.8/program/soffice";
+    # LibreOffice shows the language of LC_MESSAGES and reads no LANGUAGE,
+    # so a Kyrgyz session, with no Kyrgyz pack, would give it English.
+    locales = [
+      "en_US.UTF-8"
+      "ru_RU.UTF-8"
+    ];
     libraries = p: [
       p.libice
       p.libsm

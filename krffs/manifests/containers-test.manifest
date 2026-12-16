@@ -1,0 +1,14 @@
+# RAM root of the containers suite, whose process 1 is the check itself: runc,
+# and /ctr, the containers' root, with the program they run and the mount
+# points their configuration names.
+dir 0755 /sbin
+file 0755 /sbin/init build/utils/sbin/containers-guest
+dir 0755 /usr
+dir 0755 /usr/bin
+file 0755 /usr/bin/runc build/vendor/runc/runc
+dir 0755 /run
+dir 0755 /ctr
+file 0755 /ctr/probe build/utils/sbin/containers-probe
+dir 0755 /ctr/proc
+dir 0755 /ctr/dev
+dir 0755 /ctr/sys

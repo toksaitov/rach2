@@ -29,8 +29,8 @@ There are none.
 
 ## Updating
 
-Change `VERSION` and both digests in `build_runc.sh`, take `LICENSE` and `NOTICE` from the source at the version's tag, and run the check of the runtime on both architectures.
+Change `VERSION` and both digests in `build_runc.sh`, take `LICENSE` and `NOTICE` from the source at the version's tag, and run `tests/run containers` on both architectures.
 
 ## Tests
 
-[tests/system/containers/runtime](../../tests/system/containers/runtime/Readme.md) runs containers with this program on both architectures.
+`tests/run containers` runs containers with this program on both architectures, as [tests/system/containers/runtime](../../tests/system/containers/runtime/Readme.md) says.
