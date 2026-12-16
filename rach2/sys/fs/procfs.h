@@ -420,14 +420,16 @@ int sysfs_pci_attr_present(int key, int attr);
 /** The inode an open descriptor of /proc or /sys, `e`, has by the file it
  * was opened on, so that fstat reports what the stat of its path does; 0
  * when `e` is no such descriptor. */
-uint32_t procfs_fd_ino(struct fd_entry *e);
+uint64_t procfs_fd_ino(struct fd_entry *e);
 
 /** The inode of the node `vp` under /proc/PID of the process or thread of the
  * kernel's id `id`: one for each of its directories, files and links, and
  * others for the same under PID's `task`, so that a walk of the tree meets no
- * directory inside itself. It takes the low 21 bits of `id`, and of a
- * descriptor's number the low six. */
-uint32_t procfs_ino_node(const struct vpath *vp, int id);
+ * directory inside itself. It holds the whole of `id` and of a descriptor's
+ * number, the low 21 bits of the one and the low six of the other in its low
+ * 32 bits, and the rest above them, so that the nodes of an id below 2^21 and
+ * of a descriptor below 64 have 32-bit numbers. */
+uint64_t procfs_ino_node(const struct vpath *vp, int id);
 
 /** The owner of a node of process `pid` under /proc, whose full type and
  * permission bits are `mode`: its effective IDs for a directory of mode
@@ -476,7 +478,7 @@ int procfs_fd_link_mode(int pid, int fd, uint32_t *mode);
 
 /** The inode number of descriptor link `vp` for the resolved process
  * `id`, distinct from any earlier unlinked inode whose holder remains. */
-uint32_t procfs_fd_link_ino(const struct vpath *vp, int id);
+uint64_t procfs_fd_link_ino(const struct vpath *vp, int id);
 
 /** Store the owner `uid` and group `gid` a chown of the descriptor's link
  * `vp` gives it, -1 keeping one, in every kept owner of its node, as Linux's
