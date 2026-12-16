@@ -45,10 +45,10 @@ void fuse_conn_uring_fallback(struct fuse_conn *fc, unsigned int qid);
 void fuse_conn_uring_reply(struct fuse_conn *fc, uint64_t id, const struct fuse_out *out,
                            uint32_t size, void (*copy)(void *, void *, uint32_t), void *source);
 
-/** Register or rearm an entry, setting `*queued` when the command takes
- * the reserved completion slot. The caller holds `fc` across any sleep. */
+/** Register or rearm an entry from the 80-byte device command, setting
+ * `*queued` when it takes the CQ slot. The caller holds `fc` across sleeps. */
 int fuse_uring_cmd(struct fuse_conn *fc, struct uring *ring, const struct uring_sqe *sqe,
-                   int *queued);
+                   const void *command, int *queued);
 
 /** End the ring commands of a connection that has aborted. */
 void fuse_uring_abort(struct fuse_conn *fc);

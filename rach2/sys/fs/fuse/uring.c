@@ -415,7 +415,7 @@ static int commit_entry(struct fuse_conn *fc, struct uring *ring, unsigned int q
 }
 
 int fuse_uring_cmd(struct fuse_conn *fc, struct uring *ring, const struct uring_sqe *sqe,
-                   int *queued)
+                   const void *command, int *queued)
 {
     struct fuse_uring_cmd_req cmd;
     int rc = fuse_conn_uring_status(fc);
@@ -423,8 +423,7 @@ int fuse_uring_cmd(struct fuse_conn *fc, struct uring *ring, const struct uring_
     if (rc) {
         return rc;
     }
-    /* The 80-byte device command starts at byte 48 of the 128-byte SQE. */
-    k_memcpy(&cmd, (const char *)sqe + 48, sizeof(cmd));
+    k_memcpy(&cmd, command, sizeof(cmd));
     if (cmd.flags || cmd.qid >= (unsigned int)smp_cpu_count()) {
         return -EINVAL;
     }

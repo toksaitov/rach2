@@ -19,9 +19,10 @@
 #include "../eventfd.h"
 #include "internal.h"
 
-#define URING_SQ_MAX   32768u
-#define URING_CQ_MAX   (2u * URING_SQ_MAX)
-#define URING_PAGE_MAX 8192u
+#define URING_SQ_MAX     32768u
+#define URING_CQ_MAX     (2u * URING_SQ_MAX)
+#define URING_PAGE_MAX   8192u
+#define URING_CMD_OFFSET 48u /* start of the device command in a 128-byte SQE */
 
 /* The heads and tails are separate from the kernel's authoritative counts. */
 struct uring_shared {
@@ -425,7 +426,8 @@ int uring_supported(uint8_t op)
 }
 
 /** Validate a device command and leave completion space for cancellation. */
-static int32_t run_cmd(struct uring *ring, const struct uring_sqe *sqe, int *queued)
+static int32_t run_cmd(struct uring *ring, const struct uring_sqe *sqe, const void *command,
+                       int *queued)
 {
     if (ring->sqe_size != 128u || sqe->personality || sqe->ioprio || sqe->extra ||
         (sqe->flags & ~URING_SQE_FIXED_FILE) || sqe->op_flags || sqe->buf_index) {
@@ -434,14 +436,15 @@ static int32_t run_cmd(struct uring *ring, const struct uring_sqe *sqe, int *que
     if (ring->reserved == ring->cq_entries) {
         return -EAGAIN;
     }
-    return uring_device_cmd(ring, &ring->resources, sqe, queued);
+    return uring_device_cmd(ring, &ring->resources, sqe, command, queued);
 }
 
 /** Serve a copied entry, leaving a CQ slot open for pending cancellation. */
-static int32_t run_sqe(struct uring *ring, const struct uring_sqe *sqe, int *queued)
+static int32_t run_sqe(struct uring *ring, const struct uring_sqe *sqe, const void *command,
+                       int *queued)
 {
     if (sqe->opcode == URING_OP_URING_CMD && async_available) {
-        return run_cmd(ring, sqe, queued);
+        return run_cmd(ring, sqe, command, queued);
     }
     if (sqe->personality || sqe->ioprio || sqe->extra || sqe->addr3 || sqe->pad) {
         return -EINVAL;
@@ -501,7 +504,7 @@ static long submit(struct uring *ring, uint32_t count)
         }
         ring->reserved++;
         queued = 0;
-        rc = run_sqe(ring, &sqe.base, &queued);
+        rc = run_sqe(ring, &sqe.base, sqe.extended + URING_CMD_OFFSET, &queued);
         if (!queued) {
             uring_complete(ring, sqe.base.user_data, rc);
         }
