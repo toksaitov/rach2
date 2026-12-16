@@ -1702,9 +1702,11 @@ static int keeps_cache(block_device_t *dev)
 /* The blocks the cache wrote that their disk answered without its flush
  * and that no flush begun since has put on the medium, one entry for each
  * block: its device and number, the least mark at which a write of it went
- * dirty, and the device's count of such writes at its newest. A write that
- * finds no room leaves its count in the device's `writes_lost`, which owes
- * the next block that waits a flush. Under `cache_spin`. */
+ * dirty, and the device's count of such writes at its newest. The devices
+ * share it. A write that finds no room leaves its count in the device's
+ * `writes_lost`, which owes the next block that waits a flush, and so does a
+ * write whose entry another device's write took (`unflushed_steal`). Under
+ * `cache_spin`. */
 #define UNFLUSHED_MAX 128
 static struct unflushed {
     block_device_t *dev; /* NULL: the entry is free */
@@ -1724,10 +1726,63 @@ static int answered_unflushed(block_device_t *dev, uint32_t flags)
            (!(block_flags(dev) & BLOCK_WRITE_THROUGH) && keeps_cache(dev));
 }
 
+/* The devices that `unflushed_steal` tells apart in a full list: the disks
+ * of the mounted file systems and their loop devices. */
+#define UNFLUSHED_DEVS 4
+
+/** Free an entry of the full list of unflushed writes for a write of `dev`:
+ * one of the device that holds the most entries, when it holds more than
+ * `dev` does. That device's next block that waits then owes a flush
+ * (`writes_lost`), as after a write that found no room, and the flush drops
+ * the rest of its entries. So a device that seldom flushes, as the loop
+ * device of a root that syncs seldom, does not keep another device's writes
+ * out of the list and have each of that device's blocks that wait flushed
+ * for. NULL when no device holds more than `dev`. `cache_spin` is held. */
+static struct unflushed *unflushed_steal(const block_device_t *dev)
+{
+    block_device_t *devs[UNFLUSHED_DEVS];
+    int held[UNFLUSHED_DEVS];
+    int n = 0, mine = 0, most = 0;
+    int i, k;
+
+    for (i = 0; i < UNFLUSHED_MAX; i++) {
+        if (unflushed[i].dev == dev) {
+            mine++;
+            continue;
+        }
+        for (k = 0; k < n && devs[k] != unflushed[i].dev; k++) {
+        }
+        if (k == n && n < UNFLUSHED_DEVS) {
+            devs[n] = unflushed[i].dev;
+            held[n++] = 0;
+        }
+        if (k < n) {
+            held[k]++;
+        }
+    }
+    for (k = 1; k < n; k++) {
+        if (held[k] > held[most]) {
+            most = k;
+        }
+    }
+    if (n == 0 || held[most] <= mine) {
+        return 0;
+    }
+    for (i = 0; unflushed[i].dev != devs[most]; i++) {
+    }
+    if (unflushed[i].seq > devs[most]->writes_lost) {
+        devs[most]->writes_lost = unflushed[i].seq;
+    }
+    unflushed[i].dev = 0;
+    return &unflushed[i];
+}
+
 /** Enter the block of the dirty buffer `b`, written and answered without
  * the flush as its device's write `seq`, in the list of such writes
  * (`unflushed`). A block written again keeps the least mark, and is taken
- * to precede any block once two of its writes differ in class.
+ * to precede any block once two of its writes differ in class. A full list
+ * gives the block an entry of another device that holds more
+ * (`unflushed_steal`), or else leaves its write owing a flush.
  * `cache_spin` is held. */
 static void unflushed_note(const struct bbuf *b, uint64_t seq)
 {
@@ -1750,6 +1805,9 @@ static void unflushed_note(const struct bbuf *b, uint64_t seq)
         if (!e->dev && !free) {
             free = e;
         }
+    }
+    if (!free) {
+        free = unflushed_steal(b->dev);
     }
     if (!free) {
         b->dev->writes_lost = seq;
