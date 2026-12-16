@@ -8,6 +8,7 @@
     ../activation
     ../boot
     ../immutable
+    ./sound.nix
   ];
 
   boot = {
