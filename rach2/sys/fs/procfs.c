@@ -4457,7 +4457,7 @@ static int procfs_gen_netdev(struct procfs_text *t)
               " face |bytes    packets errs drop fifo frame compressed multicast|"
               "bytes    packets errs drop fifo colls carrier compressed\n");
     for (i = 0; i < netdev_seen_count(); i++) {
-        const struct netdev *nd = netdev_at(i);
+        const struct netdev *nd = netdev_seen_at(i);
         struct netdev_counters card = {0, 0, 0, 0, 0, 0, 0};
         uint64_t v[7]; /* the interface's counts, as netdev.h orders them */
         uint32_t flags;
@@ -6312,8 +6312,8 @@ static void ap_route(struct procfs_text *t, const struct netdev_rt *r)
     int i;
 
     for (i = 0; i < netdev_seen_count(); i++) {
-        if (netdev_at(i)->index == r->ifindex) {
-            ap_str(t, netdev_at(i)->name);
+        if (netdev_seen_at(i)->index == r->ifindex) {
+            ap_str(t, netdev_seen_at(i)->name);
         }
     }
     ap_ch(t, '\t');
@@ -6341,18 +6341,32 @@ static int procfs_gen_netroute(struct procfs_text *t)
     for (i = 0; i <= netdev_seen_count(); i++) {
         for (kind = NETDEV_RT_DEFAULT; kind >= NETDEV_RT_LINK; kind--) {
             for (n = 0; i < netdev_seen_count() && netdev_route_at(n, &r); n++) {
-                if (r.ifindex == netdev_at(i)->index && r.kind == kind) {
+                if (r.ifindex == netdev_seen_at(i)->index && r.kind == kind) {
                     ap_route(t, &r);
                 }
             }
         }
     }
-    for (n = 0; net_ns_seen() && netdev_route_at(n, &r); n++) {
+    for (n = 0; netdev_route_at(n, &r); n++) {
         if (r.kind == NETDEV_RT_ADDED) {
             ap_route(t, &r);
         }
     }
     return t->len;
+}
+
+/** Whether the ARP row's interface name `iface` is that of an interface of
+ * the caller's network namespace. */
+static int arp_seen(const char *iface)
+{
+    int i;
+
+    for (i = 0; i < netdev_seen_count(); i++) {
+        if (netdev_seen_at(i)->name == iface) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /**
@@ -6372,8 +6386,11 @@ static int procfs_gen_netarp(struct procfs_text *t)
     int n, i, b, start;
 
     ap_str(t, PROCFS_NETARP_HEADER);
-    n = net_ns_seen() ? arp_snapshot(rows, ARP_CACHE_SIZE) : 0;
+    n = arp_snapshot(rows, ARP_CACHE_SIZE);
     for (i = 0; i < n; i++) {
+        if (!arp_seen(rows[i].iface)) {
+            continue;
+        }
         start = t->len;
         ap_ip_dotted(t, rows[i].ip);
         while (t->len - start < 16 && !t->nomem) {
@@ -6973,8 +6990,8 @@ static void ap_ifname8(struct procfs_text *t, int index)
     int i;
 
     for (i = 0; i < netdev_seen_count(); i++) {
-        if (netdev_at(i) && netdev_at(i)->index == index) {
-            name = netdev_at(i)->name;
+        if (netdev_seen_at(i) && netdev_seen_at(i)->index == index) {
+            name = netdev_seen_at(i)->name;
         }
     }
     for (i = (int)k_strlen(name); i < 8; i++) {
@@ -6998,7 +7015,7 @@ static int procfs_gen_netifinet6(struct procfs_text *t)
     int i, k, more;
 
     for (i = 0; i < netdev_seen_count(); i++) {
-        struct netdev *nd = netdev_at(i);
+        struct netdev *nd = netdev_seen_at(i);
         uint32_t flags;
 
         if (!nd) {
@@ -7054,7 +7071,7 @@ static int procfs_gen_netipv6route(struct procfs_text *t)
     uint32_t flags, rtf;
     int i, more;
 
-    for (i = 0; net_ns_seen(); i++) {
+    for (i = 0;; i++) {
         flags = net_lock();
         more = route6_at(i, &r);
         net_unlock(flags);
@@ -7445,8 +7462,8 @@ static struct netdev *sysfs_netdev(int index)
     int i;
 
     for (i = 0; i < netdev_seen_count(); i++) {
-        if (netdev_at(i) && netdev_at(i)->index == index) {
-            return netdev_at(i);
+        if (netdev_seen_at(i) && netdev_seen_at(i)->index == index) {
+            return netdev_seen_at(i);
         }
     }
     return NULL;
@@ -7643,7 +7660,7 @@ int sysfs_net_index(const char *name, int len)
     int i, k;
 
     for (i = 0; i < netdev_seen_count(); i++) {
-        const struct netdev *nd = netdev_at(i);
+        const struct netdev *nd = netdev_seen_at(i);
 
         for (k = 0; nd && k < len && k < (int)sizeof(nd->name) && nd->name[k] == name[k]; k++) {
         }
@@ -7672,7 +7689,7 @@ const char *sysfs_net_slot_name(int slot)
     int i;
 
     for (i = 0; i < netdev_seen_count(); i++) {
-        const struct netdev *nd = netdev_at(i);
+        const struct netdev *nd = netdev_seen_at(i);
 
         if (nd && netdev_slot(nd) == slot) {
             return nd->name;

@@ -439,6 +439,12 @@ struct netdev *netdev_at(int n)
     return n == 0 ? iface : 0;
 }
 
+/** The model's first namespace sees every interface. */
+struct netdev *netdev_seen_at(int n)
+{
+    return netdev_at(n);
+}
+
 /** Whether the interface's link is up: no driver here says. */
 int netdev_link(const struct netdev *nd, struct netdev_link *out)
 {

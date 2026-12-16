@@ -329,6 +329,13 @@ int route6_at(int n, struct route6_row *out)
     return -1;
 }
 
+/** `route6_at`: the model has only the first namespace. */
+int route6_at_in(const struct netns *ns, int n, struct route6_row *out)
+{
+    (void)ns;
+    return route6_at(n, out);
+}
+
 /** No peer address completes duplicate detection in this fixture. */
 void route6_address_ready(struct netdev *nd, const struct netdev_addr6 *a)
 {

@@ -389,6 +389,7 @@ int wlan_register_radio(struct wlan_radio *radio, struct wlan **out)
     wlan->netdev.dev = wlan;
     wlan->netdev.pci_key = -1;
     wlan->netdev.mtu = ETH_MTU;
+    wlan->netdev.ns_local = 1;
     k_memcpy(wlan->netdev.mac, radio->mac, 6);
     k_memcpy(wlan->netdev.name, "wlan", 4);
     k_itoa((int)next_phy, wlan->netdev.name + 4, 4, 10, 0);

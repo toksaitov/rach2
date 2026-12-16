@@ -233,8 +233,9 @@ void klog(int level, const char *subsystem, const char *format, ...)
     (void)format;
 }
 
-struct netdev *netif_ns_lo_new(void)
+struct netdev *netif_ns_lo_new(const struct netns *ns)
 {
+    (void)ns;
     return NULL;
 }
 

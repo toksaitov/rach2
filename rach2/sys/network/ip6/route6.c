@@ -1,6 +1,10 @@
 /*
  * route6.c: the IPv6 route lookup, as ip6.h describes it, and the routing
  * table behind it, as route6.h does. The path MTU is in pmtu6.c.
+ *
+ * A route is its interface's network namespace's, one of a type with no
+ * interface that namespace's `lo`'s; a listing gives one namespace's, and a
+ * lookup reads those of `ip_ns`.
  */
 
 #include "ip6.h"
@@ -90,14 +94,14 @@ static void row_of(const struct route6 *r, struct route6_row *out, uint64_t now)
     }
 }
 
-int route6_at(int n, struct route6_row *out)
+int route6_at_in(const struct netns *ns, int n, struct route6_row *out)
 {
     int i, a;
     uint64_t now = tick_count();
 
     for (i = 0; i < netdev_count(); i++) {
         struct netdev *nd = netdev_at(i);
-        for (a = 0; a < nd->naddr6; a++) {
+        for (a = 0; a < nd->naddr6 && nd->ns == ns; a++) {
             if (local_route(nd, a, out) && n-- == 0)
                 return 1;
         }
@@ -105,7 +109,7 @@ int route6_at(int n, struct route6_row *out)
     for (i = 0; i < table_size; i++) {
         struct route6 *r = &table6[i];
 
-        if (!r->nd || !r->nd->up || (r->expires && r->expires <= now))
+        if (!r->nd || r->nd->ns != ns || !r->nd->up || (r->expires && r->expires <= now))
             continue;
         if (n-- != 0) {
             continue;
@@ -116,19 +120,25 @@ int route6_at(int n, struct route6_row *out)
     return 0;
 }
 
+int route6_at(int n, struct route6_row *out)
+{
+    return route6_at_in(net_ns_here(), n, out);
+}
+
 /** Whether `type` is one of a route that has no interface. */
 static int typed(uint8_t type)
 {
     return type != NETDEV_RTN_UNICAST && type != NETDEV_RTN_LOCAL;
 }
 
-/** The card of index `index`, or NULL; `lo` has no routes of its own. */
-static struct netdev *card_of(int index)
+/** The card of index `index` of the namespace `ns`, or NULL; `lo` has no
+ * routes of its own. */
+static struct netdev *card_of(const struct netns *ns, int index)
 {
     int i;
 
     for (i = 0; i < netdev_count(); i++) {
-        if (netdev_at(i)->index == index) {
+        if (netdev_at(i)->index == index && netdev_at(i)->ns == ns) {
             return netdev_at(i);
         }
     }
@@ -152,10 +162,11 @@ static int better(const struct route6_row *r, int usable, const struct route6_ro
     return usable && !best_usable;
 }
 
-/** The best route to `dst` in `table` into `*best`, as route6.h says: 1,
- * or 0 when the table has none. The local table, whose addresses
+/** The best route to `dst` in `table` of `ns` into `*best`, as route6.h
+ * says: 1, or 0 when the table has none. The local table, whose addresses
  * `netdev_owner6` judges before a lookup, has none here. */
-static int table_best(uint32_t table, const uint8_t *dst, int ifindex, struct route6_row *best)
+static int table_best(const struct netns *ns, uint32_t table, const uint8_t *dst, int ifindex,
+                      struct route6_row *best)
 {
     struct route6_row r;
     uint64_t now = tick_count();
@@ -165,7 +176,7 @@ static int table_best(uint32_t table, const uint8_t *dst, int ifindex, struct ro
         const struct route6 *e = &table6[i];
         struct netdev *nd = e->nd;
 
-        if (!nd || e->table != table || (e->expires && e->expires <= now) ||
+        if (!nd || nd->ns != ns || e->table != table || (e->expires && e->expires <= now) ||
             !ip6_prefix_match(dst, e->dst, e->plen)) {
             continue;
         }
@@ -189,19 +200,22 @@ static int table_best(uint32_t table, const uint8_t *dst, int ifindex, struct ro
 struct netdev *route6_resolve_mark(const uint8_t *dst, int ifindex, uint32_t mark,
                                    struct route6_row *best)
 {
+    const struct netns *ns = ip_ns;
+    struct netdev *lo = netif_lo_of(ns);
     struct net_rule_walk walk;
     struct net_flow fl;
     struct route6_row r;
 
     k_memset(&fl, 0, sizeof(fl));
+    fl.ns = ns;
     fl.family = NET_RULE_V6;
     fl.dst = dst;
     fl.mark = mark;
-    fl.iif = netdev_loopback() ? netdev_loopback()->index : 0;
+    fl.iif = lo ? lo->index : 0;
     fl.oif = ifindex;
     walk.pos = 0;
     while (net_rule_next(&fl, &walk) > 0) {
-        if (!table_best(walk.table, dst, ifindex, &r) || r.type == NETDEV_RTN_THROW ||
+        if (!table_best(ns, walk.table, dst, ifindex, &r) || r.type == NETDEV_RTN_THROW ||
             (int32_t)r.plen <= walk.suppress_prefixlen) {
             continue;
         }
@@ -209,7 +223,7 @@ struct netdev *route6_resolve_mark(const uint8_t *dst, int ifindex, uint32_t mar
             return 0;
         }
         *best = r;
-        return card_of(r.ifindex);
+        return card_of(ns, r.ifindex);
     }
     return 0;
 }
@@ -320,8 +334,9 @@ static int matches(const struct route6_row *r, const struct route6_row *want)
            (ip6_is_unspecified(want->gw) || ip6_equal(r->gw, want->gw));
 }
 
-/** Find an implied local route and remove it when requested. */
-static int generated_local(const struct netdev *only, const struct route6_row *want, int remove)
+/** Find an implied local route of `ns` and remove it when requested. */
+static int generated_local(const struct netns *ns, const struct netdev *only,
+                           const struct route6_row *want, int remove)
 {
     struct route6_row r;
     int i, a;
@@ -329,7 +344,7 @@ static int generated_local(const struct netdev *only, const struct route6_row *w
         return 0;
     for (i = 0; i < netdev_count(); i++) {
         struct netdev *nd = netdev_at(i);
-        if (only && nd != only)
+        if (nd->ns != ns || (only && nd != only))
             continue;
         for (a = 0; a < nd->naddr6; a++) {
             if (local_route(nd, a, &r) && matches(&r, want)) {
@@ -358,13 +373,14 @@ static int table_match(const struct netdev *nd, const struct route6_row *want)
     return -1;
 }
 
-/** Select the lowest-metric route matching the supplied FIB selectors. */
-static int select_row6(const struct netdev *nd, const struct route6_row *key,
-                       struct route6_row *selected)
+/** Select the lowest-metric route of `ns` matching the supplied FIB
+ * selectors. */
+static int select_row6(const struct netns *ns, const struct netdev *nd,
+                       const struct route6_row *key, struct route6_row *selected)
 {
     struct route6_row r;
     int n, found = 0;
-    for (n = 0; route6_at(n, &r); n++) {
+    for (n = 0; route6_at_in(ns, n, &r); n++) {
         if ((!nd || r.ifindex == nd->index) && matches(&r, key) &&
             (!found || r.metric < selected->metric)) {
             *selected = r;
@@ -389,12 +405,15 @@ static int selected_slot(const struct netdev *nd, const struct route6_row *r)
     return -1;
 }
 
-/** Remove the selected FIB entry, including its address references. */
-static void remove_row6(const struct route6_row *r)
+/** Remove the selected FIB entry of `ns`, including its address
+ * references. */
+static void remove_row6(const struct netns *ns, const struct route6_row *r)
 {
-    struct netdev *nd = netdev_by_index(r->ifindex);
+    struct netdev *nd = card_of(ns, r->ifindex);
     int i;
-    if (!generated_local(nd, r, 1)) {
+    if (!nd && typed(r->type))
+        nd = netif_lo_of(ns);
+    if (!generated_local(ns, nd, r, 1)) {
         i = selected_slot(nd, r);
         if (i >= 0)
             table6[i].nd = 0;
@@ -422,7 +441,7 @@ static int has_source(const struct netdev *nd, const uint8_t *src, const struct 
     int i, a;
     for (i = 0; i < netdev_listed(); i++) {
         struct netdev *at = netdev_at(i);
-        if (at != nd && ip6_link_scoped(src))
+        if (at->ns != nd->ns || (at != nd && ip6_link_scoped(src)))
             continue;
         for (a = 0; a < at->naddr6; a++) {
             const struct netdev_addr6 *ip = &at->addr6[a];
@@ -461,6 +480,7 @@ static void row_defaults(struct route6_row *r, int del)
 
 int route6_change_row(struct netdev *nd, const struct route6_row *input, int del, int replace)
 {
+    const struct netns *ns = nd ? nd->ns : net_ns_here();
     struct route6_row r = *input, selector;
     uint32_t lock;
     int i, generated, rc;
@@ -472,9 +492,9 @@ int route6_change_row(struct netdev *nd, const struct route6_row *input, int del
     mask_prefix(r.dst, r.plen);
     lock = net_lock();
     if (del) {
-        rc = select_row6(nd, &r, &selector) ? 0 : -ESRCH;
+        rc = select_row6(ns, nd, &r, &selector) ? 0 : -ESRCH;
         if (!rc)
-            remove_row6(&selector);
+            remove_row6(ns, &selector);
         net_unlock(lock);
         return rc;
     }
@@ -489,7 +509,7 @@ int route6_change_row(struct netdev *nd, const struct route6_row *input, int del
     selector.proto = 0;
     if (replace)
         k_memset(selector.gw, 0, sizeof(selector.gw));
-    generated = generated_local(nd, &selector, 0);
+    generated = generated_local(ns, nd, &selector, 0);
     i = replace || r.local ? table_match(nd, &selector)
                            : find(r.table, nd, r.dst, r.plen, r.gw, r.metric);
     if ((generated || i >= 0) && !replace) {
@@ -503,7 +523,7 @@ int route6_change_row(struct netdev *nd, const struct route6_row *input, int del
         return -ENOBUFS;
     }
     if (generated)
-        generated_local(nd, &selector, 1);
+        generated_local(ns, nd, &selector, 1);
     table6[i].nd = nd;
     table6[i].local = r.local;
     table6[i].type = r.type;
@@ -663,7 +683,7 @@ struct netdev *route6_added_local(const uint8_t *dst)
     int i;
     for (i = 0; i < table_size; i++) {
         const struct route6 *r = &table6[i];
-        if (r->nd && r->local && ip6_prefix_match(dst, r->dst, r->plen) &&
+        if (r->nd && r->nd->ns == ip_ns && r->local && ip6_prefix_match(dst, r->dst, r->plen) &&
             (!best || r->plen > best->plen || (r->plen == best->plen && r->metric < best->metric)))
             best = r;
     }
@@ -764,6 +784,17 @@ void route6_tick(void)
         if (r->nd && r->expires != 0 && tick_count() >= r->expires) {
             r->nd = 0;
         }
+    }
+    trim_table();
+}
+
+void route6_ns_gone(const struct netns *ns)
+{
+    int i;
+
+    for (i = 0; i < table_size; i++) {
+        if (table6[i].nd && table6[i].nd->ns == ns)
+            table6[i].nd = 0;
     }
     trim_table();
 }

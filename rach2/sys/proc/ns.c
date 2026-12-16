@@ -1446,7 +1446,7 @@ static struct nsset *nsset_copy(const struct nsset *from, uint32_t flags, struct
         struct netns *n = ns_new(sizeof(*n), NS_NET, owner);
 
         if (n) {
-            n->lo = netif_ns_lo_new();
+            n->lo = netif_ns_lo_new(n);
             if (!n->lo) {
                 ns_put(&n->c);
                 n = NULL;

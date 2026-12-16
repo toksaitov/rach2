@@ -137,6 +137,39 @@ int net_ns_seen(void)
     return 1;
 }
 
+/** The model has only the first network namespace, NULL. */
+const struct netns *net_ns_here(void)
+{
+    return 0;
+}
+
+/** The first namespace's `lo`. */
+struct netdev *netif_lo_of(const struct netns *ns)
+{
+    (void)ns;
+    return netdev_loopback();
+}
+
+/** The model's one processor's sending context, of the first namespace. */
+struct ip_tx_context *ip_tx_here(void)
+{
+    static struct ip_tx_context here;
+
+    return &here;
+}
+
+/** The model's namespaces do not end. */
+void route6_ns_gone(const struct netns *ns)
+{
+    (void)ns;
+}
+
+/** The model's namespaces do not end. */
+void tap_ns_gone(const struct netns *ns)
+{
+    (void)ns;
+}
+
 /** Every registered interface is visible in the first namespace. */
 int netdev_seen_count(void)
 {

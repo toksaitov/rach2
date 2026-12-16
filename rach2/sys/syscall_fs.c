@@ -22364,7 +22364,7 @@ static int synth_sys_net_dirent(int node, int key, int n, char *name, uint64_t *
     int i;
 
     if (node == SYSFS_CLASS_NET) {
-        struct netdev *nd = n < netdev_seen_count() ? netdev_at(n) : NULL;
+        struct netdev *nd = n < netdev_seen_count() ? netdev_seen_at(n) : NULL;
 
         if (!nd) {
             return 0;
