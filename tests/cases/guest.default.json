@@ -13,9 +13,9 @@
       "requirements": {"host_api": "c", "tools": [], "features": {}, "qemu": {"kernel": "kernel", "initrd": "test-image", "disks": [], "cpu": "max", "processors": 1, "memory_bytes": 134217728, "firmware": "direct", "devices": ["virtio-net-pci"], "boot_options": []}},
       "execution": {"program": "conntrackprobe", "stdin": null, "role": "ordinary", "privileges": "root", "isolation": [], "children": "reaped", "cleanup": "close sockets and remove the selected entries"},
       "assertions": [
-        {"assertion_id": "ipv4", "checks": "IPv4 reports both tuples and a reply. Deletion removes the row and a repeated deletion reports ENOENT.", "source": "program"},
-        {"assertion_id": "ipv6", "checks": "IPv6 reports both tuples and a reply. Deletion removes the row and a repeated deletion reports ENOENT.", "source": "program"},
-        {"assertion_id": "tcp", "checks": "A loopback TCP handshake creates one connection row with its reply tuple. After a reset, a connection on the same ports has one row with an identifier of its own; deleting the first identifier reports ENOENT, and deleting the second removes the row.", "source": "program"},
+        {"assertion_id": "ipv4", "checks": "IPv4 reports both tuples, a reply and a nonzero identifier. Deletion with another identifier, or with zero, reports ENOENT and leaves the row; with its own it removes the row, and repeated reports ENOENT; without one it removes a second row.", "source": "program"},
+        {"assertion_id": "ipv6", "checks": "IPv6 reports both tuples, a reply and a nonzero identifier. Deletion with another identifier, or with zero, reports ENOENT and leaves the row; with its own it removes the row, and repeated reports ENOENT; without one it removes a second row.", "source": "program"},
+        {"assertion_id": "tcp", "checks": "A loopback TCP handshake creates one connection row with its reply tuple. Fifteen more on the same ports, each at once after the reset of the one before, have one row each with an identifier of its own; deleting the last but one by its identifier reports ENOENT, and deleting the last removes the row.", "source": "program"},
         {"assertion_id": "namespace", "checks": "A child in a new network namespace sees no row from the first namespace and cannot use its inherited netfilter socket to see it.", "source": "program"}
       ],
       "branches": [],
