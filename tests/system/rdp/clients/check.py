@@ -232,6 +232,18 @@ def editor(guest, user=USER):
     guest.command(f"GTK_THEME=Adwaita setsid -f /run/as {user} mousepad > /dev/null 2>&1 < /dev/null")
 
 
+def dark(guest, user=USER):
+    """Require the portals of the user's private desktop to give programs the
+    dark colour scheme of its dark theme, as at the machine."""
+    answer = guest.command(f"/run/as {user} dbus-send --session --print-reply=literal "
+                           "--dest=org.freedesktop.portal.Desktop "
+                           "/org/freedesktop/portal/desktop "
+                           "org.freedesktop.portal.Settings.ReadOne "
+                           "string:org.freedesktop.appearance string:color-scheme")
+    if answer.split()[-2:] != ["uint32", "1"]:
+        raise RuntimeError(f"the private desktop's colour scheme is {answer!r}, not dark")
+
+
 def tone(guest):
     """Place a one-second test tone in the guest for its own audio sink."""
     path = guest.state / "tone.wav"
@@ -253,6 +265,7 @@ def xfce(guest):
     options = ("/size:1366x768", "/kbd:unicode", "/sound:sys:probe")
     guest.client("frame", options=options)
     print("rdp-installed: a private desktop reached the client")
+    dark(guest)
     editor(guest)
     tone(guest)
     play = f"/run/as {USER} paplay /run/rdp-tone.wav"
