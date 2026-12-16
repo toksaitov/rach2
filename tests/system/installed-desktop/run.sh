@@ -39,6 +39,8 @@
 # RACH2_DESKTOP_SEAT=none leaves out the graphics card, the keyboard, the
 # pointer and the sound card; its login window fails, and `start` returns.
 #
+# RACH2_DESKTOP_GRUB=1 boots the disk's own loader and waits for SSH. In
+# this mode the boot menu supplies the kernel and its arguments.
 # It needs qemu-system-x86_64, ssh and python3, and takes /dev/kvm when it is
 # there. The exit status is 0 when the command did its work, 1 when it failed
 # and 2 for a wrong usage; `ssh` gives the guest's own.
@@ -82,7 +84,16 @@ overlay()
 start()
 {
     ! alive || fail "the machine already runs; stop it first"
-    [ -f "$kernel" ] || fail "$kernel: not built"
+    case ${RACH2_DESKTOP_GRUB:-0} in
+        0)
+            [ -f "$kernel" ] || fail "$kernel: not built"
+            set -- -kernel "$kernel" -append "$root $*"
+            ;;
+        1)
+            [ "$#" -eq 0 ] || fail "GRUB supplies the kernel's arguments"
+            ;;
+        *) fail "RACH2_DESKTOP_GRUB must be 0 or 1" ;;
+    esac
     if [ ! -f "$state/key" ]; then
         (umask 077 && cp "$repo/krffs/rach2_demo_ed25519" "$state/key")
     fi
@@ -105,7 +116,7 @@ start()
     cd "$state"
     # shellcheck disable=SC2086
     setsid nohup qemu-system-x86_64 -nodefaults -no-reboot -display none \
-        -accel $accel -m "${RACH2_DESKTOP_MEMORY:-8G}" -smp 4 -kernel "$kernel" -append "$root $*" \
+        -accel $accel -m "${RACH2_DESKTOP_MEMORY:-8G}" -smp 4 "$@" \
         -drive file=disk.qcow2,format=qcow2,if=virtio \
         $seat -device virtio-rng-pci \
         -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$(cat port)-:22" \
@@ -121,9 +132,11 @@ start()
         }
         sleep 1
     done
-    screen ssh 'systemctl is-system-running --wait || systemctl --failed --no-legend
+    if [ "${RACH2_DESKTOP_GRUB:-0}" = 0 ]; then
+        screen ssh 'systemctl is-system-running --wait || systemctl --failed --no-legend
         until systemctl is-active -q desktop-greeter || systemctl is-failed -q desktop-greeter ||
             grep -q rach2.desktop=console /proc/cmdline; do sleep 1; done' < /dev/null
+    fi
     echo "desktop: started: ssh on 127.0.0.1 port $(cat port), the rest in $state"
 }
 
