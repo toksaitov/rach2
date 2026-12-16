@@ -53,7 +53,12 @@ if [ ! -f "$PROGRAM" ]; then
         "https://github.com/opencontainers/runc/releases/download/v$VERSION/runc.$GOARCH"
     mv "$PROGRAM.part.$$" "$PROGRAM"
 fi
-got=$("$SHA256" "$PROGRAM" | awk '{ print $1 }')
+# A digest program that fails proves nothing about the program, which is kept.
+if ! got=$("$SHA256" "$PROGRAM"); then
+    echo "runc: unchecked: $NAME: the digest program failed" >&2
+    exit 1
+fi
+got=${got%% *}
 if [ "$got" != "$DIGEST" ]; then
     rm -f "$PROGRAM"
     echo "runc: refused: $NAME has SHA-256 $got, pinned $DIGEST" >&2

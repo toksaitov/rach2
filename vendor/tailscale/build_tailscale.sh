@@ -57,7 +57,12 @@ if [ ! -f "$ARCHIVE" ]; then
     curl -sSfL --retry 3 -o "$ARCHIVE.part.$$" "https://pkgs.tailscale.com/stable/$NAME.tgz"
     mv "$ARCHIVE.part.$$" "$ARCHIVE"
 fi
-got=$("$SHA256" "$ARCHIVE" | awk '{ print $1 }')
+# A digest program that fails proves nothing about the archive, which is kept.
+if ! got=$("$SHA256" "$ARCHIVE"); then
+    echo "tailscale: unchecked: $NAME.tgz: the digest program failed" >&2
+    exit 1
+fi
+got=${got%% *}
 if [ "$got" != "$DIGEST" ]; then
     rm -f "$ARCHIVE"
     echo "tailscale: refused: $NAME.tgz has SHA-256 $got, pinned $DIGEST" >&2

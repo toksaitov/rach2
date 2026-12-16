@@ -82,26 +82,28 @@ if [ "$1" != -f ] && [ "$RACH2_ARCH" != x86_64 ]; then
     exit 1
 fi
 
-# digest_of ALGORITHM FILE: print FILE's digest in hex.
+# digest_of ALGORITHM FILE: print FILE's digest in hex, or fail when the
+# digest program cannot be built or cannot read FILE.
 digest_of()
 {
     case $1 in
         sha256)
             make -s -C "$REPO" build/tools/verify/sha256 || return 1
-            "$SHA" "$2" | awk '{print $1}'
+            sum=$("$SHA" "$2") || return 1
             ;;
         sha512)
             if command -v sha512sum > /dev/null 2>&1; then
-                sha512sum "$2"
+                sum=$(sha512sum "$2") || return 1
             else
-                shasum -a 512 "$2"
-            fi | awk '{print $1}'
+                sum=$(shasum -a 512 "$2") || return 1
+            fi
             ;;
         *)
             echo "gnu: $LAYER: $NAME: no digest $1; the recipe may give sha256 or sha512" >&2
             return 1
             ;;
     esac
+    echo "${sum%% *}"
 }
 
 download()
@@ -139,7 +141,10 @@ fetched()
         }
         mv "$file.$$.part" "$file"
     fi
-    got=$(digest_of "$algorithm" "$file") || return 1
+    if ! got=$(digest_of "$algorithm" "$file"); then
+        echo "gnu: $LAYER: $NAME: unchecked: $1: the digest program failed" >&2
+        return 1
+    fi
     if [ "$got" != "$want" ]; then
         rm -f "$file"
         echo "gnu: $LAYER: $NAME: refused: $1: $algorithm $got, pinned $want" >&2

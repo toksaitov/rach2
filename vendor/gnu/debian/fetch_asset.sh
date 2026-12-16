@@ -25,7 +25,11 @@ asset()
         source=$part
     fi
     make -s -C "$REPO" build/tools/verify/sha256 || return 1
-    got=$("$REPO/build/tools/verify/sha256" "$source" | awk '{print $1}')
+    if ! got=$("$REPO/build/tools/verify/sha256" "$source"); then
+        echo "gnu: asset: unchecked: $1: the digest program failed" >&2
+        return 1
+    fi
+    got=${got%% *}
     if [ "$got" != "$4" ]; then
         [ "$source" != "$file" ] || rm -f "$file"
         echo "gnu: asset: refused: $1: sha256 $got, expected $4" >&2

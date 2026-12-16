@@ -73,9 +73,12 @@ export GNUPGHOME
 
 make -s -C "$REPO" build/tools/verify/sha256
 
+# sha256_of FILE: print FILE's SHA-256 in hex, or fail when the digest
+# program cannot read FILE.
 sha256_of()
 {
-    "$SHA" "$1" | awk '{print $1}'
+    sum=$("$SHA" "$1") || return 1
+    echo "${sum%% *}"
 }
 
 # download URL FILE: the snapshot's server at times accepts a connection and
@@ -108,7 +111,10 @@ get()
     trap 'exit 130' INT
     trap 'exit 143' TERM
     if [ -f "$2" ]; then
-        got="$(sha256_of "$2")"
+        if ! got="$(sha256_of "$2")"; then
+            echo "gnu: debian: unchecked: $2: the digest program failed" >&2
+            return 1
+        fi
         if [ "$got" != "$3" ]; then
             rm -f "$2"
             echo "gnu: debian: refused: $1: sha256 $got, expected $3" >&2
@@ -121,7 +127,10 @@ get()
         echo "gnu: debian: download failed: $1" >&2
         return 1
     }
-    got="$(sha256_of "$part")"
+    if ! got="$(sha256_of "$part")"; then
+        echo "gnu: debian: unchecked: $1: the digest program failed" >&2
+        return 1
+    fi
     if [ "$got" != "$3" ]; then
         echo "gnu: debian: refused: $1: sha256 $got, expected $3" >&2
         return 1
