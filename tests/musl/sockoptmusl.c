@@ -517,15 +517,34 @@ static int reuse_bound(void)
     return fd;
 }
 
-/** The datagrams waiting on `fd`, read without a wait. */
-static int drain(int fd)
+/** Read queued one-byte datagrams from `fd`. Return their count or -1
+ * for a receive error or wrong payload. If `seen` is given, accept an
+ * identity from '0' through '7', each once across both sockets. Otherwise
+ * require 's' in every datagram. */
+static int drain(int fd, unsigned *seen)
 {
+    ssize_t got;
     int n = 0;
 
-    while (recv(fd, data, sizeof(data), MSG_DONTWAIT) >= 0) {
+    while ((got = recv(fd, data, sizeof(data), MSG_DONTWAIT)) >= 0) {
+        unsigned bit;
+
+        if (got != 1 || (!seen && data[0] != 's')) {
+            return -1;
+        }
+        if (seen) {
+            if (data[0] < '0' || data[0] > '7') {
+                return -1;
+            }
+            bit = 1u << (data[0] - '0');
+            if (*seen & bit) {
+                return -1;
+            }
+            *seen |= bit;
+        }
         n++;
     }
-    return n;
+    return errno == EAGAIN || errno == EWOULDBLOCK ? n : -1;
 }
 
 /** The row `reuseport`. */
@@ -533,6 +552,7 @@ static int reuseport(void)
 {
     int a = reuse_bound(), b = reuse_bound(), c = udp_bound(htonl(INADDR_LOOPBACK), PORT_REUSE);
     int i, tx, na, nb;
+    unsigned seen = 0;
 
     if (a < 0 || b < 0) {
         return fail("reuseport: two sockets with SO_REUSEPORT did not share the port");
@@ -541,13 +561,15 @@ static int reuseport(void)
         return fail("reuseport: a socket without it was let in");
     }
     for (i = 0; i < 8; i++) {
+        char id = (char)('0' + i);
+
         tx = udp_bound(htonl(INADDR_LOOPBACK), PORT_SRC + 10 + i);
-        if (tx < 0 || send_to(tx, htonl(INADDR_LOOPBACK), PORT_REUSE, "r", 1) != 0) {
+        if (tx < 0 || send_to(tx, htonl(INADDR_LOOPBACK), PORT_REUSE, &id, 1) != 0) {
             return fail("reuseport: send");
         }
         close(tx);
     }
-    if (drain(a) + drain(b) != 8) {
+    if (drain(a, &seen) < 0 || drain(b, &seen) < 0 || seen != 0xffu) {
         return fail("reuseport: eight datagrams did not come once each");
     }
     tx = udp_bound(htonl(INADDR_LOOPBACK), PORT_SRC);
@@ -556,8 +578,8 @@ static int reuseport(void)
             return fail("reuseport: send from one port");
         }
     }
-    na = drain(a);
-    nb = drain(b);
+    na = drain(a, NULL);
+    nb = drain(b, NULL);
     if (!((na == 4 && nb == 0) || (na == 0 && nb == 4))) {
         return fail("reuseport: one sender's datagrams went to both sockets");
     }

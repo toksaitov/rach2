@@ -1103,11 +1103,12 @@ static void fwd4_fragments(void)
     struct match fwd = to(4, "10.82.0.2", -1, 0);
     int n = dgram4(sent, 1000, "10.81.0.2", "10.82.0.2", 64, 0);
 
-    if (send_in(sent, n) != 0 || grab(tun_b, is, &fwd) != 572 || (pkt[6] & 0x3f) != 0x20 ||
-        pkt[7] != 0 || pkt[8] != 63 || !sum_ok(pkt) || memcmp(pkt + 20, sent + 20, 552) != 0) {
+    if (send_in(sent, n) != 0 || grab(tun_b, is, &fwd) != 572 || pkt[6] != 0x20 || pkt[7] != 0 ||
+        pkt[8] != 63 || memcmp(pkt + 4, sent + 4, 2) != 0 || !sum_ok(pkt) ||
+        memcmp(pkt + 20, sent + 20, 552) != 0) {
         miss("the first fragment did not leave by f4b as 572 bytes at offset 0 with MF");
-    } else if (grab(tun_b, is, &fwd) != 448 || (pkt[6] & 0x3f) != 0 || pkt[7] != 69 ||
-               pkt[4] != 0x42 || pkt[5] != 0x42 || !sum_ok(pkt) ||
+    } else if (grab(tun_b, is, &fwd) != 448 || pkt[6] != 0 || pkt[7] != 69 || pkt[8] != 63 ||
+               memcmp(pkt + 4, sent + 4, 2) != 0 || !sum_ok(pkt) ||
                memcmp(pkt + 20, sent + 572, 428) != 0) {
         miss("the second fragment did not leave by f4b as 448 bytes at offset 552");
     }

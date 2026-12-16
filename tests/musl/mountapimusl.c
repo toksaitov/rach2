@@ -312,7 +312,7 @@ static int placing(int fs, int mnt)
 /** Make a file system in steps, as systemd makes a credentials store. */
 static int contexts(void)
 {
-    int fs, mnt;
+    int fs, mnt, flags;
 
     if (!refused(fs_open("nosuchfs", 0), ENODEV) || !refused(fs_open("tmpfs", 2), EINVAL) ||
         !refused(fs_open(NULL, 0), EFAULT) || (fs = fs_open("tmpfs", 1)) < 0 ||
@@ -332,7 +332,7 @@ static int contexts(void)
         return fail("the order of the steps");
     }
     mnt = fs_mount(fs, 1, ATTR_NOSUID | ATTR_NODEV | ATTR_NOEXEC | ATTR_NOSYMFOLLOW);
-    if (mnt < 0 || (fcntl(mnt, F_GETFL) & O_PATH) == 0) {
+    if (mnt < 0 || (flags = fcntl(mnt, F_GETFL)) < 0 || (flags & O_PATH) == 0) {
         return fail("the mount");
     }
     report_held();
@@ -344,8 +344,9 @@ static int path_opens(const char *path)
 {
     int fd = open_tree_at(AT_FDCWD, path, O_CLOEXEC | AT_SYMLINK_NOFOLLOW);
     struct stat a, b;
+    int flags;
     int same = fd >= 0 && fstat(fd, &a) == 0 && lstat(path, &b) == 0 && a.st_ino == b.st_ino &&
-               a.st_dev == b.st_dev && (fcntl(fd, F_GETFL) & O_PATH) != 0;
+               a.st_dev == b.st_dev && (flags = fcntl(fd, F_GETFL)) >= 0 && (flags & O_PATH) != 0;
 
     if (fd >= 0) {
         close(fd);

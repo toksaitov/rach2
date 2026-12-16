@@ -1572,8 +1572,11 @@ static void case_packet(void)
 
     check(PACKET_PIPE2, made);
     if (made) {
-        check(PACKET_FLAGS, (syscall3(SYS_FCNTL, p[1], F_GETFL, 0) & O_DIRECT) != 0 &&
-                                (syscall3(SYS_FCNTL, p[0], F_GETFL, 0) & O_DIRECT) == 0);
+        long write_flags = syscall3(SYS_FCNTL, p[1], F_GETFL, 0);
+        long read_flags = syscall3(SYS_FCNTL, p[0], F_GETFL, 0);
+
+        check(PACKET_FLAGS, write_flags >= 0 && read_flags >= 0 && (write_flags & O_DIRECT) != 0 &&
+                                (read_flags & O_DIRECT) == 0);
         check(PACKET_EACH, packet_each(p));
         check(PACKET_DROP, packet_drop(p));
         check(PACKET_PAGES, packet_pages(p));
