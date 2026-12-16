@@ -677,16 +677,17 @@ static void saves(long n)
  * Take two files past 2 GiB, the first of the volume to pass it, in two
  * processes: this one by an append that waits in the file-write batch, then a
  * child by a `truncate` and an `fsync` of a file whose inode lies in another
- * table block. The superblock must have `large_file` wherever either size is
- * on the disk.
+ * table block, which must exit with 0 and leave both files their sizes. The
+ * superblock must have `large_file` wherever either size is on the disk.
  */
 static void large(void)
 {
     static char block[SIZE_BLOCK];
     char path[64];
     const char *second = VOLUME "/size/big.b";
+    struct stat a, b;
     pid_t child;
-    int fd, other, i;
+    int fd, other, i, status;
 
     fd = open(VOLUME "/size/big.a", O_CREAT | O_WRONLY | O_EXCL, 0644);
     require(fd >= 0 && ftruncate(fd, SIZE_LARGE - SIZE_BLOCK) == 0, "big.a");
@@ -706,7 +707,12 @@ static void large(void)
         require(fsync(other) == 0, second);
         _exit(0);
     }
-    require(waitpid(child, NULL, 0) == child, "the second large file");
+    require(waitpid(child, &status, 0) == child, "the second large file");
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+        fail("the second large file's process ends with status 0x%x", status);
+    require(fstat(fd, &a) == 0 && fstat(other, &b) == 0, "stat the large files");
+    if (a.st_size != SIZE_LARGE || b.st_size != SIZE_LARGE + SIZE_LARGE / 2)
+        fail("the large files are %lld and %lld bytes", (long long)a.st_size, (long long)b.st_size);
     require(close(fd) == 0 && close(other) == 0, "close the large files");
 }
 
