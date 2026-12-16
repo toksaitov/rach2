@@ -34,6 +34,7 @@
 #define FUSE_ACCESS       34u
 #define FUSE_CREATE       35u
 #define FUSE_INTERRUPT    36u
+#define FUSE_DESTROY      38u
 #define FUSE_BATCH_FORGET 42u
 #define FUSE_RENAME2      45u
 #define FUSE_BIG_WRITES   (1u << 5)

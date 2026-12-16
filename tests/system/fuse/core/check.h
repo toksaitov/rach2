@@ -15,4 +15,8 @@ int pass_descriptor(int channel, int fd, int receive);
  * allow_other when `policy`, and check it from both users. */
 void user_exercise(int policy);
 
+/** Mount fuseblk over a loop device and check that its unmount waits for
+ * DESTROY's answer. */
+void blk_exercise(void);
+
 #endif

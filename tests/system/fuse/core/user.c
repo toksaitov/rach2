@@ -15,7 +15,9 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <linux/loop.h>
 #include <sys/fsuid.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -996,4 +998,84 @@ void user_exercise(int policy)
     require(umount(BACK) == 0, "unmount the backing tmpfs");
     dprintf(1, "fuse: an ordinary user's mount %s default_permissions passed\n",
             policy ? "with" : "without");
+}
+
+/** Serve a fuseblk mount, from after the mount, since a read before it is
+ * EPERM: INIT, the root's attributes, and DESTROY, which says so on `told`
+ * before its answer; then end at ENODEV. */
+static void serve_blk(int fd, int told)
+{
+    static union {
+        struct fuse_in in;
+        char wire[FUSE_MESSAGE_MAX + 4096];
+    } request;
+
+    for (;;) {
+        ssize_t bytes = read(fd, request.wire, sizeof(request));
+        struct fuse_attr_out out;
+
+        if (bytes < 0 && errno == ENODEV) {
+            _exit(0);
+        }
+        require(bytes >= (ssize_t)sizeof(request.in), "read a fuseblk request");
+        if (request.in.opcode == FUSE_INIT) {
+            do_init(fd, &request.in, (size_t)bytes);
+        } else if (request.in.opcode == FUSE_GETATTR) {
+            memset(&out, 0, sizeof(out));
+            out.attr.ino = 1;
+            out.attr.mode = 040755;
+            out.attr.nlink = 2;
+            answer(fd, &request.in, 0, &out, sizeof(out));
+        } else if (request.in.opcode == FUSE_DESTROY) {
+            require(write(told, "d", 1) == 1, "say DESTROY came");
+            answer(fd, &request.in, 0, NULL, 0);
+        } else if (request.in.opcode != FUSE_FORGET && request.in.opcode != FUSE_BATCH_FORGET) {
+            answer(fd, &request.in, -ENOSYS, NULL, 0);
+        }
+    }
+}
+
+void blk_exercise(void)
+{
+    int control, loop, image, fd, told[2], status, n;
+    char path[32], options[96], byte;
+    struct stat st;
+    pid_t daemon_pid;
+
+    require(mkdir("/blk", 0755) == 0 && mount("img", "/blk", "tmpfs", 0, NULL) == 0, "image tmpfs");
+    image = open("/blk/img", O_CREAT | O_RDWR, 0600);
+    require(image >= 0 && ftruncate(image, 1 << 20) == 0, "make the image");
+    control = open("/dev/loop-control", O_RDWR);
+    n = control >= 0 ? ioctl(control, LOOP_CTL_GET_FREE) : -1;
+    require(n >= 0, "a free loop device");
+    snprintf(path, sizeof(path), "/dev/loop%d", n);
+    loop = open(path, O_RDWR);
+    require(loop >= 0 && ioctl(loop, LOOP_SET_FD, image) == 0, "attach the image");
+    fd = open("/dev/fuse", O_RDWR);
+    require(fd >= 0 && pipe(told) == 0, "device and pipe for fuseblk");
+    snprintf(options, sizeof(options), "fd=%d,rootmode=40000,user_id=0,group_id=0,blksize=4096",
+             fd);
+    require(mount(path, "/f", "fuseblk", 0, options) == 0, "mount fuseblk");
+    daemon_pid = fork();
+    require(daemon_pid >= 0, "fork the fuseblk daemon");
+    if (daemon_pid == 0) {
+        close(told[0]);
+        serve_blk(fd, told[1]);
+    }
+    close(told[1]);
+    close(fd);
+    require(stat("/f", &st) == 0 && S_ISDIR(st.st_mode), "stat the fuseblk root");
+    require(fcntl(told[0], F_SETFL, O_NONBLOCK) == 0 && read(told[0], &byte, 1) == -1 &&
+                errno == EAGAIN,
+            "no DESTROY before the unmount");
+    require(umount("/f") == 0, "unmount fuseblk");
+    require(read(told[0], &byte, 1) == 1 && byte == 'd', "DESTROY answered before umount returned");
+    require(waitpid(daemon_pid, &status, 0) == daemon_pid && status == 0, "fuseblk daemon ends");
+    close(told[0]);
+    require(ioctl(loop, LOOP_CLR_FD, 0) == 0, "detach the image");
+    close(loop);
+    close(control);
+    close(image);
+    require(umount("/blk") == 0, "unmount the image tmpfs");
+    dprintf(1, "fuse: fuseblk sends DESTROY at the unmount\n");
 }
