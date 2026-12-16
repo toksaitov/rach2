@@ -1,4 +1,4 @@
-.Dd December 10, 2026
+.Dd December 16, 2026
 .Dt RECOVERY 7
 .Os
 .Sh NAME
@@ -239,6 +239,24 @@ A counter at 2147483647 stops further archive writes.
 Recovery remains the saved default until the trial root has been verified;
 then run
 .Ql bootctl commit .
+.It NixOS system
+On the NixOS system,
+.Ql nixos-rebuild boot
+builds a generation and has the next boot try it once.
+One built elsewhere is fetched from the package cache and published the
+same way:
+.Bd -literal -offset indent
+nix-env -p /nix/var/nix/profiles/system --set PATH
+/nix/var/nix/profiles/system/bin/switch-to-configuration boot
+reboot
+.Ed
+.Pp
+The generation is kept once its checks pass; otherwise the boot after it
+starts the generation that ran before.
+.Ql rach2-generation rollback
+and a reboot go back to the generation that ran before the running one.
+.Xr rach2-generation 8
+describes the records and the checks.
 .It Recovery partition
 Use
 .Xr reflash 8
@@ -255,6 +273,36 @@ The install stick has room beside its two images for saved copies of
 the 64 MiB boot and recovery partitions.
 This reserve does not cover a backup of a grown root.
 Check the space required by the actual save set before writing.
+.Ss Mending the NixOS system
+A NixOS system installed as
+.Xr rach2-install 8
+describes mends itself in most cases, with nobody at the machine:
+.Bl -bullet
+.It
+A generation that does not pass its checks gives way at the next boot to
+the one that ran before it, and
+.Ql rach2-generation status
+names it as failed.
+.It
+An image that does not come up gives way to the GNU root, the fallback.
+.Ql bootctl trial candidate
+there boots the image once more, and
+.Ql bootctl image none
+gives the candidate the root partition back, which takes the NixOS system
+out of the menu and leaves its files on the data partition.
+.It
+After a power cut that left the data partition or the image unfit to
+mount, the GNU root has recovery check it and returns to the image
+.Pq Xr bootctl 8 , Sx Root image .
+.It
+A store path that the disk has damaged is found by
+.Ql nix-store --verify --check-contents ,
+or for one path by
+.Ql nix-store --verify-path PATH ,
+and
+.Ql nix-store --repair-path PATH
+fetches it again from the package cache.
+.El
 .Ss Recovery menu
 .Xr rach2-recover 8
 offers these choices:
@@ -304,6 +352,8 @@ The boot log.
 .Xr bootctl 8 ,
 .Xr growroot 8 ,
 .Xr halt 8 ,
+.Xr nix-init 8 ,
+.Xr rach2-generation 8 ,
 .Xr rach2-install 8 ,
 .Xr rach2-recover 8 ,
 .Xr reflash 8
