@@ -265,3 +265,14 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: `nix/desktop/login.py` starts the daemon a second time when the keyring it has unlocked is not on the bus.
 * Status: unreported.
 * Next: check gnome-keyring's main branch, then report it with the two places above.
+
+## alsa-lib's OSS plugin takes neither the buffer OSS grants nor the room its user waits for
+
+* Project: alsa-plugins 1.2.12, `alsa-plugins-1.2.12.tar.bz2`, SHA-256 `7bd8a83d304e8e2d86a25895d8dcb0ef0245a8df32e271959cdbdc6af39b66f2`, its `oss/pcm_oss.c`.
+* Fails: `oss_hw_params` asks for the fragments by `SNDCTL_DSP_SETFRAGMENT` and never reads with `SNDCTL_DSP_GETOSPACE` how many it was granted, so on a device that grants another count its positions wrap at the wrong place. The plugin also gives the device's descriptor to poll as it is and has no `poll_revents`: poll is ready with one fragment free, whatever `avail_min` is, and PipeWire in its interrupt mode, which waits until half the buffer is free, is woken again and again without writing.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 92-30), with PipeWire 1.6.12 on Rach2's `/dev/dsp`.
+* Reproduction: a PipeWire `api.alsa.pcm.sink` on `pcm.x { type oss }` with `api.alsa.disable-tsched = true` and 8 periods of 1024 frames; play 5 s of sound and read PipeWire's processor time, which was 4 to 5 s. With 3 periods, where Rach2 grants 5, the offsets disagree.
+* Evidence: the two figures above and the plugin's source. Not tried on Linux's OSS emulation.
+* Rach2: `nix/system/sound.nix` has PipeWire keep time by its own timers, and asks for 16 periods, which the kernel grants.
+* Status: unreported.
+* Next: check the project's master, try it on Linux's `snd-pcm-oss`, then report it.
