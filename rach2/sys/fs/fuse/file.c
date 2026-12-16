@@ -18,11 +18,11 @@ struct fuse_dir {
 };
 
 /**
- * Open a daemon handle with OPEN or OPENDIR. A daemon that answers ENOSYS
- * needs no handle for any file, or any directory, of the mount: the open
- * succeeds with handle 0 and no release, and the request is not sent again,
- * as Linux's `fuse_file_open` treats it and libfuse's FUSE_CAP_NO_OPEN
- * daemons expect.
+ * Open a daemon handle with OPEN or OPENDIR, or take the one CREATE opened
+ * on the node. A daemon that answers ENOSYS needs no handle for any file,
+ * or any directory, of the mount: the open succeeds with handle 0 and no
+ * release, and the request is not sent again, as Linux's `fuse_file_open`
+ * treats it and libfuse's FUSE_CAP_NO_OPEN daemons expect.
  */
 int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
 {
@@ -38,6 +38,12 @@ int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
 
     if (rc != 0) {
         return rc;
+    }
+    if (!dir && n->made) {
+        *handle = n->made;
+        n->made = NULL;
+        fuse_hold(mnt, n);
+        return 0;
     }
     f = kzalloc(sizeof(*f));
     if (!f) {
@@ -90,6 +96,42 @@ void fuse_release(struct vfs_mount *mnt, void *handle)
     fuse_dir_free(f);
     fuse_put(mnt, f->node);
     kfree(f);
+}
+
+int fuse_made_keep(struct fuse_node *n, uint64_t fh, uint32_t daemon_flags)
+{
+    struct fuse_file *f = kzalloc(sizeof(*f));
+
+    if (!f) {
+        fuse_release_unheld(n->fs, n->id, fh);
+        return -ENOMEM;
+    }
+    fuse_made_drop(n);
+    f->node = n;
+    f->fh = fh;
+    f->flags = FUSE_CREATE_ACCESS;
+    f->daemon_flags = daemon_flags;
+    n->made = f;
+    return 0;
+}
+
+void fuse_made_drop(struct fuse_node *n)
+{
+    if (n->made) {
+        fuse_release_unheld(n->fs, n->id, n->made->fh);
+        kfree(n->made);
+        n->made = NULL;
+    }
+}
+
+void fuse_release_unheld(struct fuse_fs *fs, uint64_t id, uint64_t fh)
+{
+    struct fuse_release_in in;
+
+    k_memset(&in, 0, sizeof(in));
+    in.fh = fh;
+    in.flags = FUSE_CREATE_ACCESS;
+    fuse_send(fs->conn, FUSE_RELEASE, id, &in, sizeof(in));
 }
 
 /** Fill the part of a read or write request that names its open handle. */
