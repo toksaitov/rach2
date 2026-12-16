@@ -458,18 +458,27 @@ static void remove_row6(const struct netns *ns, const struct route6_row *r)
     }
 }
 
-/** Check the new route before consuming or replacing a table entry. */
+/** Check the gateway `gw` of a new route of `nd` before consuming or
+ * replacing a table entry: neither a group, ::1, a mapped IPv4 address nor
+ * an address of `nd`'s namespace, and reached on `nd`'s link by a route of
+ * that namespace, whatever namespace the caller's context names. Called
+ * under net_lock. */
 static int valid_gateway(const struct netdev *nd, const uint8_t *gw)
 {
+    const struct netns *was = ip_ns;
     struct route6_row via;
+    int rc = 0;
+
     if (ip6_is_unspecified(gw))
         return 0;
+    ip_ns = nd->ns;
     if (ip6_is_multicast(gw) || ip6_is_loopback(gw) || ip6_is_v4mapped(gw) || netdev_owner6(gw))
-        return -EINVAL;
-    if (!ip6_link_scoped(gw) &&
-        (route6_resolve(gw, nd->index, &via) != nd || !ip6_is_unspecified(via.gw)))
-        return -EHOSTUNREACH;
-    return 0;
+        rc = -EINVAL;
+    else if (!ip6_link_scoped(gw) &&
+             (route6_resolve(gw, nd->index, &via) != nd || !ip6_is_unspecified(via.gw)))
+        rc = -EHOSTUNREACH;
+    ip_ns = was;
+    return rc;
 }
 
 /** Whether src remains usable on this link, or any card for a global source.
