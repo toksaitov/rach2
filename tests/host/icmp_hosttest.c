@@ -11,6 +11,7 @@
 #include "network/core/byteorder.h"
 #include "network/net.h"
 #include "network/tcp/tcp.h"
+#include "network/udp/udp.h"
 #include "lib/kstring.h"
 #include "proc/process.h"
 #include "proc/wait_queue.h"
@@ -236,11 +237,15 @@ static void frag_needed(uint8_t proto, uint16_t sport, uint32_t seq, uint16_t mt
 }
 
 /** No row receives a UDP error. */
-void udp_refused(uint16_t port, uint32_t ip, uint16_t peer)
+void udp_error(net_addr_t local, net_addr_t remote, net_addr_t offender, const uint8_t *data,
+               uint16_t len, const struct net_rxerror *error)
 {
-    (void)port;
-    (void)ip;
-    (void)peer;
+    (void)local;
+    (void)remote;
+    (void)offender;
+    (void)data;
+    (void)len;
+    (void)error;
     CHECK(0, "no UDP error");
 }
 

@@ -292,6 +292,7 @@ void socket_unref(struct socket *sock)
     }
     sock->in_use = 0;
     sock_dgq_flush(&sock->rq);
+    sock_dgq_flush(&sock->errq);
     net_unlock(flags);
     if (sock->group) {
         cgroup_put_late(sock->group); /* the tick may end a connection */
@@ -1391,7 +1392,7 @@ static short socket_dgram_poll(struct socket *sock, short events)
         revents |= POLLHUP;
     }
     revents |= (short)(events & POLLOUT);
-    if (sock->so_error != 0) {
+    if (sock->so_error != 0 || sock->errq.count != 0) {
         revents |= POLLERR;
     }
     return revents;
