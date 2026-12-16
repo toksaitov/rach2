@@ -19,6 +19,8 @@ struct fuse_conn;
 struct fuse_request;
 struct fuse_in;
 struct wait_queue;
+struct vfs_mount;
+struct vfs_ops;
 
 struct fuse_out {
     uint32_t len;
@@ -28,8 +30,9 @@ struct fuse_out {
 
 /** Allocate a connection and remember the caller's user and PID namespaces.
  * The optional transport kick runs under the big lock and may not sleep.
- * It tells the transport to look for queued work after this call returns.
- * All connection operations below take place under the big lock. */
+ * It tells the transport to look for queued work after this call returns,
+ * and that the connection has ended, after an abort. All connection
+ * operations below take place under the big lock. */
 struct fuse_conn *fuse_conn_new(void (*kick)(void *), void *argument);
 
 /** Keep the connection after the current holder lets it go. */
@@ -66,5 +69,31 @@ void fuse_delivered(struct fuse_conn *fc, struct fuse_request *request, int erro
 /** Accept a complete reply consisting of the header and len body bytes.
  * Return 0 or a negative errno for an unmatched or invalid reply. */
 int fuse_reply(struct fuse_conn *fc, const struct fuse_out *out, const void *body, uint32_t len);
+
+/** The most bytes a reply to the dequeued request `request` may hold, its
+ * header included, for a transport that gives the daemon room for the
+ * reply with the request, as virtio does. A request that takes no reply
+ * has room for a header, which a daemon may still write. */
+uint32_t fuse_reply_room(const struct fuse_request *request);
+
+/** Bound the pages one READ or WRITE of `fc` carries to `pages`, at least 1,
+ * before the connection starts, as Linux's virtiofs bounds its
+ * `max_pages_limit` by the descriptors of its queue. */
+void fuse_conn_limit_pages(struct fuse_conn *fc, uint32_t pages);
+
+/**
+ * Mount `mnt` over `fc`, a connection that a transport of the kernel made
+ * for a daemon outside it, as Linux's virtiofs fills its superblock: owned
+ * by root, open to every user, with `default_permissions`, SYNCFS for
+ * sync(2) and DESTROY at the unmount. The connection starts here and the
+ * call waits for INIT's answer. 0 with a reference of the mount's own taken;
+ * or a negative errno, -EINTR for a signal, with the connection aborted and
+ * no reference taken. The transport's file system type has the operations
+ * `fuse_mount_ops` gives, its unmount calling theirs first.
+ */
+int fuse_mount_conn(struct vfs_mount *mnt, struct fuse_conn *fc);
+
+/** The operations of a FUSE mount, once fuse_start has run. */
+const struct vfs_ops *fuse_mount_ops(void);
 
 #endif /* _FUSE_TRANSPORT_H_ */
