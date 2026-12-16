@@ -375,14 +375,18 @@ static void async_late_space_row(void)
     uint64_t before = 0, off = 0;
     char name[40];
     void *d = 0, *f;
-    int i, rc;
+    int i, rc, ready;
 
     if (flush_row_mount()) {
         rc = OPS->mkdir(&mnt, mnt.root, "late", 0755);
         d = rc == 0 ? walk("/late", &rc) : 0;
-        check(d && OPS->sync(&mnt) == 0 && OPS->statfs(&mnt, &st) == 0, "a directory is made");
+        ready = d && OPS->sync(&mnt) == 0 && OPS->statfs(&mnt, &st) == 0;
+        check(ready, "a directory is made");
+        if (!ready) {
+            goto out;
+        }
         before = st.bfree;
-        for (i = 0; d && rc == 0 && i < ASYNC_LATES; i++) {
+        for (i = 0; rc == 0 && i < ASYNC_LATES; i++) {
             snprintf(name, sizeof name, "k%d", i);
             f = make_file(d, name, &rc);
             if (f) {
@@ -391,7 +395,7 @@ static void async_late_space_row(void)
             }
         }
         check(rc == 0 && OPS->sync(&mnt) == 0, "32 files of a block each are made and synced");
-        for (i = 0; d && rc == 0 && i < ASYNC_LATES; i++) {
+        for (i = 0; rc == 0 && i < ASYNC_LATES; i++) {
             snprintf(name, sizeof name, "k%d", i);
             rc = OPS->unlink(&mnt, d, name);
         }
@@ -406,9 +410,10 @@ static void async_late_space_row(void)
         }
         check(rc == -ENOSPC && OPS->statfs(&mnt, &st) == 0 && st.bfree == 0,
               "a file written to ENOSPC takes every block, the kept ones too");
-        if (d) {
-            OPS->put(&mnt, d);
-        }
+    }
+out:
+    if (d) {
+        OPS->put(&mnt, d);
     }
     flush_row_end();
 }
@@ -460,13 +465,16 @@ static void async_late_remount_row(void)
 {
     struct vfs_statfs st;
     uint64_t before = 0;
-    int rc;
+    int rc, ready;
 
     if (flush_row_mount()) {
         rc = OPS->mkdir(&mnt, mnt.root, "late", 0755);
         late_dir = rc == 0 ? walk("/late", &rc) : 0;
-        check(late_dir && late_make() == 0 && late_remove() == 0 && OPS->statfs(&mnt, &st) == 0,
-              "32 files of a block each are made, synced and removed");
+        ready = late_dir && late_make() == 0 && late_remove() == 0 && OPS->statfs(&mnt, &st) == 0;
+        check(ready, "32 files of a block each are made, synced and removed");
+        if (!ready) {
+            goto out;
+        }
         before = st.bfree;
         rc = OPS->remount(&mnt, VFS_MS_RDONLY, NULL);
         if (rc == 0) {
@@ -479,9 +487,10 @@ static void async_late_remount_row(void)
             mnt.flags = 0;
         }
         check(rc == 0, "and a remount writable mounts it so again");
-        if (late_dir) {
-            OPS->put(&mnt, late_dir);
-        }
+    }
+out:
+    if (late_dir) {
+        OPS->put(&mnt, late_dir);
         late_dir = 0;
     }
     flush_row_end();
@@ -514,7 +523,7 @@ static void async_late_stop_row(void)
     const char *img = fix_path("late.ext2");
     struct vfs_statfs st;
     uint64_t before = 0;
-    int rc, hits = 0;
+    int rc, hits, ready;
 
     use_image(img, build_image(img, 4096, 128, PROFILE, 16, "tree"));
     if (mount_options(0, "errors=remount-ro") != 0 || (mnt.flags & VFS_MS_RDONLY)) {
@@ -523,12 +532,13 @@ static void async_late_stop_row(void)
     }
     rc = OPS->mkdir(&mnt, mnt.root, "late", 0755);
     late_dir = rc == 0 ? walk("/late", &rc) : 0;
-    check(late_dir && late_make() == 0 && OPS->statfs(&mnt, &st) == 0,
-          "32 files of a block each are made in a directory and synced");
-    before = st.bfree;
-    if (late_dir) {
-        hits = policy_unread(inode_block_of(img, "/hello.txt"), late_stop_step, &rc);
+    ready = late_dir && late_make() == 0 && OPS->statfs(&mnt, &st) == 0;
+    check(ready, "32 files of a block each are made in a directory and synced");
+    if (!ready) {
+        goto out;
     }
+    before = st.bfree;
+    hits = policy_unread(inode_block_of(img, "/hello.txt"), late_stop_step, &rc);
     check(hits > 0 && rc == -EIO && (mnt.flags & VFS_MS_RDONLY) != 0,
           "and removed, and a lookup whose table block cannot be read stops the mount");
     last_check[0] = 0;
@@ -540,13 +550,16 @@ static void async_late_stop_row(void)
               OPS->statfs(&mnt, &st) == 0 && st.bfree == before,
           "a remount writable drops the kept frees, its check counts their blocks lost, and "
           "statfs counts them taken");
+out:
     if (late_dir) {
         OPS->put(&mnt, late_dir);
+        late_dir = 0;
     }
-    late_dir = 0;
     rc = unmount_rw();
-    check(rc == 0 && disk_state(img) == 2 && fsck_judged(img) == 4 && findings_among(lost, 2),
-          "and e2fsck finds those blocks marked used with nothing using them, and the error");
+    if (ready) {
+        check(rc == 0 && disk_state(img) == 2 && fsck_judged(img) == 4 && findings_among(lost, 2),
+              "and e2fsck finds those blocks marked used with nothing using them, and the error");
+    }
 }
 
 /** The bytes of block `blk` in the captured write `i`, or NULL when the
