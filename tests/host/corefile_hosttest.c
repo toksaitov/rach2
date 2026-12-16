@@ -1155,6 +1155,23 @@ int input_mouse_present(void)
 void mouse_clear_packets(void)
 {}
 
+/** The device policy lets every row's device through. */
+int devfs_check(int block, uint32_t major, uint32_t minor, unsigned access)
+{
+    (void)block;
+    (void)major;
+    (void)minor;
+    (void)access;
+    return 0;
+}
+
+/** No row opens a ptmx by its entry, so no entry's directory is asked. */
+void vfs_name_dir(const struct vfs_name *name, struct vfs_ref *dir)
+{
+    (void)name;
+    (void)dir;
+}
+
 /** No row opens a /dev name: -ENOENT. */
 int devfs_open(const char *name, int flags)
 {
