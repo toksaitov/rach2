@@ -81,7 +81,7 @@ desktop()
 {
     local password
     IFS= read -r password
-    bash "$tree/tests/system/installed-desktop/trial.sh" "$password"
+    bash "$tree/tests/system/installed-desktop/trial.sh" "$password" "$@"
 }
 
 # record_store: show disk and memory use and the installed package sizes.
@@ -204,7 +204,7 @@ exec 3>&1 > "$out/check.log" 2>&1
 trap report EXIT
 case $check in
     console) console ;;
-    desktop) desktop ;;
+    desktop) desktop "$@" ;;
     capacity) capacity "$@" ;;
     docker) docker_checks ;;
     toolchains) toolchains ;;
