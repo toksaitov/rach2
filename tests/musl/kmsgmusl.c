@@ -24,6 +24,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,6 +35,7 @@
 
 #include "../probe_args.h"
 #include "../probe_report.h"
+#include "pollwait.h"
 
 extern char **environ;
 
@@ -89,49 +92,60 @@ static int check(const char *id, int held)
     return 0;
 }
 
-/** Whether the process `pid` sleeps, by its /proc/PID/stat. */
-static int asleep(int pid)
+/** Write `marker` once `parent` sleeps in poll. Returns 1 on failure. */
+static int wake_poll(pid_t parent, const char *marker)
 {
-    char path[32], text[256];
-    const char *state;
-    ssize_t n;
-    int fd;
+    int asleep, out;
+    size_t len = strlen(marker);
 
-    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
-    fd = open(path, O_RDONLY);
-    n = read(fd, text, sizeof(text) - 1);
-    close(fd);
-    text[n > 0 ? n : 0] = '\0';
-    state = strrchr(text, ')');
-    return state && state[1] == ' ' && state[2] == 'S';
+    while ((asleep = asleep_in_poll(parent)) == 0) {
+        sched_yield();
+    }
+    if (asleep < 0) {
+        return 1;
+    }
+    out = open("/dev/kmsg", O_WRONLY);
+    return out < 0 || write(out, marker, len) != (ssize_t)len;
 }
 
-/** Whether poll waits at the end of `fd` and a child's record ends it. */
+/** Whether poll sleeps at the end of `fd` and the first record after
+ * waking is the child's marker. The child's pipe closes if it cannot write. */
 static int poll_wakes(int fd)
 {
-    struct pollfd p;
+    struct pollfd p[2];
     struct record r;
-    int held, st;
-    pid_t pid;
+    char marker[64];
+    int done[2], held, st;
+    pid_t parent = getpid(), pid, ended;
 
-    p.fd = fd;
-    p.events = POLLIN;
-    if (lseek(fd, 0, SEEK_END) != 0) {
+    snprintf(marker, sizeof(marker), "kmsgmusl: woken by child of %d", (int)parent);
+    if (lseek(fd, 0, SEEK_END) != 0 || pipe(done) != 0) {
         return 0;
     }
     pid = fork();
     if (pid == 0) {
-        int out = open("/dev/kmsg", O_WRONLY);
-
-        while (!asleep(getppid())) {
-            /* interval: a process's state is looked at again every 10 ms */
-            usleep(10000);
-        }
-        _exit(write(out, "kmsgmusl: woken", 15) == 15 ? 0 : 1);
+        close(done[0]);
+        _exit(wake_poll(parent, marker));
     }
-    held = pid > 0 && poll(&p, 1, -1) == 1 && p.revents == POLLIN &&
-           (waitpid(pid, &st, 0) == pid && st == 0) && find(fd, "kmsgmusl: woken", &r) == 0;
-    return held;
+    close(done[1]);
+    if (pid < 0) {
+        close(done[0]);
+        return 0;
+    }
+    p[0].fd = fd;
+    p[0].events = POLLIN;
+    p[1].fd = done[0];
+    p[1].events = 0;
+    held = poll(p, 2, -1) > 0 && p[0].revents == POLLIN && next(fd, &r) == 0 &&
+           strcmp(r.text, marker) == 0;
+    close(done[0]);
+    if (!held) {
+        kill(pid, SIGKILL);
+    }
+    do {
+        ended = waitpid(pid, &st, 0);
+    } while (ended < 0 && errno == EINTR);
+    return held && ended == pid && st == 0;
 }
 
 /** Whether an ordinary user's open to read is EPERM. */

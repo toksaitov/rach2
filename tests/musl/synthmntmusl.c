@@ -121,6 +121,24 @@ static const char *names(const char *path, char *out, size_t size)
     return out;
 }
 
+/** Whether `path` can be listed and contains only dot and dot-dot. */
+static int empty_dir(const char *path)
+{
+    DIR *d = opendir(path);
+    struct dirent *e;
+    int empty;
+
+    if (!d) {
+        return 0;
+    }
+    do {
+        errno = 0;
+        e = readdir(d);
+    } while (e && (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0));
+    empty = e == NULL && errno == 0;
+    return closedir(d) == 0 && empty;
+}
+
 /** Whether the text of the file `path` begins with `text`. */
 static int reads(const char *path, const char *text)
 {
@@ -336,7 +354,7 @@ static int covered(void)
     }
     fd = open(TOP "/proc/interrupts", O_RDONLY);
     if (fd < 0 || read(fd, got, sizeof(got)) != 0 || reads("/proc/interrupts", "") == 0 ||
-        strcmp(names(TOP "/proc/acpi", got, sizeof(got)), "") != 0 ||
+        !empty_dir(TOP "/proc/acpi") ||
         !refused(say(TOP "/proc/sys/kernel/hostname", "x"), EROFS) ||
         !reads(TOP "/proc/version", "")) {
         return fail("what they hide");
@@ -501,11 +519,9 @@ static int systems(void)
 /** Check a mount beneath the sysfs at TOP/sys, and a devtmpfs. */
 static int devices(void)
 {
-    char got[512];
     int d;
 
-    if (mount("tmpfs", TOP "/sys/kernel", "tmpfs", 0, NULL) != 0 ||
-        strcmp(names(TOP "/sys/kernel", got, sizeof(got)), "") != 0 ||
+    if (mount("tmpfs", TOP "/sys/kernel", "tmpfs", 0, NULL) != 0 || !empty_dir(TOP "/sys/kernel") ||
         (d = open(TOP "/sys/kernel", O_RDONLY | O_DIRECTORY)) < 0 ||
         faccessat(d, "../class/net", F_OK, 0) != 0 || access("/sys/" THP, F_OK) != 0 ||
         close(d) != 0 || umount(TOP "/sys/kernel") != 0 || umount(TOP "/sys") != 0) {
