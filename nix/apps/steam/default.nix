@@ -1,7 +1,7 @@
 # Steam on Rach2's NixOS: nixpkgs' module at the pin, which runs Valve's
 # launcher in its FHS environment under bubblewrap, and a check, before that
-# environment starts, that the Steam directory is on the data partition and
-# that the partition has room for the client's first start.
+# environment starts, that every directory Steam downloads to is on the data
+# partition and that the partition has room for the client's first start.
 { lib, pkgs, ... }:
 let
   # The free space the client's first start needs, as rach2-steam(1)
@@ -9,7 +9,9 @@ let
   reserveMiB = 6144;
 
   # Refuse, before anything is downloaded, a Steam directory that is not on
-  # /data, and a first start with less than the reserve free there. The
+  # /data, and a first start with less than the reserve free there. Links are
+  # followed, and a directory not made yet is judged by the nearest parent it
+  # has. ~/.steam/steam is where Valve's launcher starts the client from. The
   # home is on /data when nix-init has bound /data/home to /home.
   check = pkgs.writeShellScript "rach2-steam-check" ''
     PATH=${
@@ -28,14 +30,25 @@ let
       exit 1
     }
     data=''${XDG_DATA_HOME:-$HOME/.local/share}
-    at=$data
-    [ -d "$at" ] || at=$HOME
     mountpoint -q /data ||
       refuse "the data partition is not mounted at /data, so Steam would fill the root's partition"
-    [ "$(stat -c %d -- "$at")" = "$(stat -c %d /data)" ] ||
-      refuse "$at is not on the data partition at /data"
+    on_data() {
+      there=$(readlink -m -- "$1") || refuse "$1 cannot be followed"
+      while [ ! -e "$there" ]; do there=$(dirname -- "$there"); done
+      [ "$(stat -c %d -- "$there")" = "$(stat -c %d /data)" ] ||
+        refuse "$1 leads to $there, which is not on the data partition at /data"
+    }
+    for top in "$data/Steam" "$HOME/.steam/steam"; do
+      [ "$top" = "$data/Steam" ] || [ -e "$top" ] || continue
+      for part in "" /package /steamapps /steamapps/common /steamapps/downloading; do
+        on_data "$top$part"
+      done
+    done
     if [ ! -f "$data/Steam/ubuntu12_32/steamui.so" ]; then
-      have=$(df -Pk -- "$at" | awk 'NR == 2 { print $4 }')
+      have=$(df -Pk /data | awk 'NR == 2 { print $4 }')
+      case $have in
+        "" | *[!0-9]*) refuse "the free space of the data partition at /data cannot be read" ;;
+      esac
       [ "$have" -ge ${toString (reserveMiB * 1024)} ] ||
         refuse "the data partition has $((have / 1024)) MiB free at /data, and Steam needs ${toString reserveMiB} MiB"
     fi
