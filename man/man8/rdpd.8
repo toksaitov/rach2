@@ -92,9 +92,10 @@ This
 .Nm
 serves no screen of the machine, so that request is refused either way.
 .Pp
-The graphics go through the graphics pipeline with H.264, AVC444v2,
-AVC444 or AVC420 as the client has them, or with Progressive or Planar, or
-as bitmaps to a client without the pipeline.
+The graphics pipeline uses H.264 in AVC420 mode when the client offers it,
+and otherwise uses Progressive or Planar.
+A client without the pipeline gets bitmaps.
+Each desktop dimension is rounded down to even.
 H.264 is coded through VA-API on the GPU of the render node that
 .Ev RDP_RENDER_NODE
 names, when that GPU can code the picture, and otherwise in software, by

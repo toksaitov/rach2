@@ -419,3 +419,14 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: the proof read the actual stride. The reference desktop's `shot` command in `nix/reference/run.sh` already requests PNG.
 * Status: patch sent upstream. [QEMU development list](https://lore-kernel.gnuweeb.org/qemu-devel/20261116155409.300888-1-chris.bainbridge@canonical.com/).
 * Next: check for the patch in the testing host's QEMU package when it is updated.
+
+## Windows App disconnects when an H.264 sequence parameter set exceeds 39 bytes
+
+* Project: Microsoft Windows App 11.4.5 (3151), macOS arm64.
+* Fails: the client disconnects at the first picture. In `RDCAVCDecoder::DecodeFrame`, the search for the PPS ends 39 bytes after the SPS start code. A failed search leaves no decompression session, and VideoToolbox returns -12902 on the decode call.
+* Found: 2026-12-17 on the Mac, in milestone 92, connecting to the LENOVO with its GPU encoder at a constant bit rate.
+* Reproduction: send an Annex B stream whose SPS has HRD fields and occupies 43 bytes with its start code. The PPS starts outside the search window. VideoToolbox decodes the same stream when given its SPS and PPS directly.
+* Evidence: [task 6383](https://github.com/toksaitov/rach2/issues/6383) records the client's error and the server's AVC444v2 streams at 1280x720 and 1496x827. The recorded stream from libx264 has a 31-byte SPS and decodes when each view is passed alone. The size of the sample Windows App submitted for libx264 also suggests it joined the two views, though the client's sample bytes were unavailable.
+* Rach2: omit timing SEI and its HRD fields at constant bit rate, reject parameter sets that exceed the client's windows, and send a single picture per frame with AVC420.
+* Status: unreported.
+* Next: check the current app with the captured 43-byte SPS before reporting the fixed search window.
