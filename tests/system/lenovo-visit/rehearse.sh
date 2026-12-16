@@ -154,6 +154,7 @@ pressure()
 restart()
 {
     remote "$1" || [ "$?" -eq 255 ]
+    # shellcheck disable=SC2016 # the inner shell expands it
     timeout 120 sh -c 'while [ -S "$1" ]; do sleep 1; done' visit "$RACH2_DESKTOP/qmp"
     cp "$RACH2_DESKTOP/serial.log" "$out/$2.serial"
     : > "$RACH2_DESKTOP/pid"

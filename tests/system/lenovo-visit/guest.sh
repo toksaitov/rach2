@@ -153,6 +153,7 @@ ide_window()
 # unity: record the editor's required space and the session renderer.
 unity()
 {
+    # shellcheck disable=SC2016 # the inner shell expands it
     inside bash -c '
         mkdir -p ~/unity/editors ~/unity/downloads ~/unity/projects &&
             sh "$1" ~/unity/editors ~/unity/downloads ~/unity/projects
