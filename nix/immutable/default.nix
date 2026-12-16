@@ -131,6 +131,12 @@ in
           sync -f /image/etc
         '';
       };
+      # /etc/machine-id is a mount point at every boot, the bind of the image's
+      # own file, so the unit that saves an ID systemd mounted there on a tmpfs
+      # would run at every boot, find the image's file and fail. systemd mounts
+      # such an ID only on a first boot, when the file says "uninitialized";
+      # an empty file it fills in place.
+      systemd.services.systemd-machine-id-commit.unitConfig.ConditionFirstBoot = true;
       # The accounts' file is made again at each boot, so a password set with
       # passwd(1) would be lost without a word.
       users.mutableUsers = lib.mkDefault false;
