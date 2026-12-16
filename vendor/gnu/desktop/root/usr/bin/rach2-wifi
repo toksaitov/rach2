@@ -103,16 +103,17 @@ class Window(Gtk.Window):
     def refresh_status(self):
         """Show the network in use."""
         def done(_ok, text):
-            self.status.set_text(text.split("\n")[0].capitalize() if text else "No answer")
+            line = text.partition("\n")[0]
+            self.status.set_text(line[:1].upper() + line[1:] if line else "No answer")
         self.call("Status", None, done, 30)
 
-    def scan(self):
-        """List the networks in range."""
+    def scan(self, note=""):
+        """List the networks in range, keeping any preceding operation error."""
         def done(ok, text):
             self.work(None)
             self.store.clear()
             if not ok:
-                self.note.set_text(text)
+                self.note.set_text(note + "\n" + text if note else text)
                 return
             for line in text.split("\n")[1:]:
                 m = LINE.match(line)
@@ -121,10 +122,10 @@ class Window(Gtk.Window):
                     known = tail.endswith("known")
                     protection = re.sub(r"[ ,]*known$", "", tail)
                     self.store.append([m.group(1), m.group(2) + " dBm", protection, "known" if known else "", known])
-            self.note.set_text("" if len(self.store) else "No network is in range.")
+            self.note.set_text(note or ("" if len(self.store) else "No network is in range."))
             self.sensitive()
 
-        self.work("Scanning...")
+        self.work(note or "Scanning...")
         self.refresh_status()
         self.call("Scan", None, done, 60)
 
@@ -164,9 +165,7 @@ class Window(Gtk.Window):
                     return
 
         def done(ok, text):
-            self.work(None)
-            self.note.set_text(text if not ok else "")
-            self.scan()
+            self.scan("" if ok else text)
 
         self.work("Connecting to %s..." % name)
         self.call("Connect", GLib.Variant("(ss)", (name, passphrase)), done, 120)
@@ -178,9 +177,7 @@ class Window(Gtk.Window):
             return
 
         def done(ok, text):
-            self.work(None)
-            self.note.set_text(text if not ok else "")
-            self.scan()
+            self.scan("" if ok else text)
 
         self.work("Forgetting %s..." % row[0])
         self.call("Forget", GLib.Variant("(s)", (row[0],)), done, 30)
