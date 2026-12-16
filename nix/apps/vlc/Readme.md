@@ -2,7 +2,7 @@
 
 The module installs VideoLAN's Ubuntu 26.04 amd64 build of VLC 4.0.0 RC1, revision r113292, with its notices and supplied plugins for local playback. It uses the binaries of VideoLAN's own PPA. VideoLAN distributes its Snap with strict confinement, which would require its Snap runtime. [VideoLAN Linux distributions](https://nightlies.videolan.org/)
 
-The Qt interface uses Ubuntu's Qt 6.10.2. The launcher runs its precompiled QML as bytecode, which avoids a crash when the player opens a clip on the Linux reference. It drops the desktop session's ambient capabilities before opening the file chooser. [Qt disk cache](https://doc.qt.io/qt-6.10/qmldiskcache.html)
+The Qt interface uses Ubuntu's Qt 6.10.2. The launcher runs its precompiled QML as bytecode, which avoids a crash when the player opens a clip on the Linux reference. [Qt disk cache](https://doc.qt.io/qt-6.10/qmldiskcache.html)
 
 ## Use
 

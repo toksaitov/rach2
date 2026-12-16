@@ -8,19 +8,18 @@ let
       url = "https://update.code.visualstudio.com/${version}/linux-deb-x64/stable";
       sha256 = "62f0f3444fd6da00b5cbb5112e35c32d974913be7d19aa9c3b42eafc20dd706e";
     };
-    nativeBuildInputs = [ pkgs.dpkg pkgs.makeWrapper ];
+    nativeBuildInputs = [ pkgs.dpkg ];
   } ''
     test "$(dpkg-deb -f "$src" Version)" = "${version}-1796795979"
     mkdir -p "$out"
     dpkg-deb --fsys-tarfile "$src" | tar -x -C "$out" --no-same-owner --no-same-permissions
-    makeWrapper ${pkgs.util-linux}/bin/setpriv "$out/bin/code" \
-      --add-flags "--ambient-caps=-all -- $out/usr/share/code/bin/code"
+    test -x "$out/usr/share/code/bin/code"
   '';
 in
 {
   rach2.apps.code = {
     inherit package;
-    program = "bin/code";
+    program = "usr/share/code/bin/code";
     libraries = p: [ p.curl p.stdenv.cc.cc.lib ];
     desktop = {
       desktopName = "Visual Studio Code";
