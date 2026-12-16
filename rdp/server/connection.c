@@ -1015,8 +1015,10 @@ int main(void)
     peer->ContextSize = sizeof(struct conn);
     peer->ContextNew = conn_context_new;
     peer->ContextFree = conn_context_free;
-    if (!freerdp_peer_context_new(peer))
-        goto out;
+    if (!freerdp_peer_context_new(peer)) {
+        conn_log(NULL, "cannot create the FreeRDP peer context");
+        goto out_peer;
+    }
     c = (struct conn *)peer->context;
     c->graphics.fps = setup.graphics.fps;
     if (configure(peer, cert, key) < 0)
@@ -1048,12 +1050,13 @@ int main(void)
     conn_log(c, "the connection ends");
     rc = 0;
 out:
+    peer->Disconnect(peer);
+    freerdp_peer_context_free(peer);
+out_peer:
     if (key)
         memset(key, 0, strlen(key));
     free(cert);
     free(key);
-    peer->Disconnect(peer);
-    freerdp_peer_context_free(peer);
     freerdp_peer_free(peer);
     return rc;
 }

@@ -51,7 +51,6 @@ in
       after = [ "network.target" ];
       documentation = [ "man:rdpd(8)" ];
       unitConfig.ConditionPathExists = [ cfg.certificate cfg.key ];
-      environment.HOME = "/var/empty";
       serviceConfig = {
         StateDirectory = "rdp";
         StateDirectoryMode = "0700";

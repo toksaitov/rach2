@@ -183,7 +183,7 @@ cred() {
 # start_server: rdpd on the loopback at a port the kernel chooses.
 start_server() {
     # shellcheck disable=SC2086
-    "$BIN/rdpd" -c "$W/cert.pem" -k "$W/key.pem" -a 127.0.0.1 -p 0 -f "$C/creds" \
+    env -u HOME "$BIN/rdpd" -c "$W/cert.pem" -k "$W/key.pem" -a 127.0.0.1 -p 0 -f "$C/creds" \
         -r "$C/run" -P "$C/rdpd.pid" $CONN_USER 2>"$C/rdpd.log" &
     RDPD=$!
     i=0
