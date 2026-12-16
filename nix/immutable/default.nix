@@ -103,19 +103,25 @@ in
           cp -P /image/etc/localtime /etc/localtime
         fi
       '';
+      # systemd watches the inode of a path and misses a link renamed over it,
+      # so the directory is watched, and the service waits a moment for the
+      # rename that ends a change.
       systemd.paths.rach2-zone = lib.mkIf (config.time.timeZone == null) {
         description = "Watch for another time zone";
         wantedBy = [ "paths.target" ];
         unitConfig.ConditionPathIsDirectory = "/image/etc";
-        pathConfig.PathChanged = "/etc/localtime";
+        pathConfig.PathChanged = "/etc";
       };
       systemd.services.rach2-zone = lib.mkIf (config.time.timeZone == null) {
         description = "Keep the time zone on the root image";
         documentation = [ "man:nix-init(8)" ];
         unitConfig.ConditionPathIsSymbolicLink = "/etc/localtime";
+        startLimitIntervalSec = 0;
         path = [ pkgs.coreutils ];
         serviceConfig.Type = "oneshot";
         script = ''
+          sleep 1
+          [ "$(readlink /etc/localtime)" != "$(readlink /image/etc/localtime)" ] || exit 0
           cp -P --remove-destination /etc/localtime /image/etc/localtime.new
           mv -fT /image/etc/localtime.new /image/etc/localtime
           sync -f /image/etc
