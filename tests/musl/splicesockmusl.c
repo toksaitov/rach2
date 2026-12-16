@@ -348,32 +348,60 @@ static int calls(void)
     return moves() || no_wait() || interrupted() || refusals();
 }
 
+/** Verify all `total` pattern bytes delivered to `fd`, followed by EOF. */
+static int received_pattern(int fd, size_t total)
+{
+    char buf[4096];
+    size_t at = 0, i;
+    ssize_t n;
+
+    while ((n = read(fd, buf, sizeof(buf))) > 0) {
+        if ((size_t)n > total - at) {
+            return 0;
+        }
+        for (i = 0; i < (size_t)n; i++) {
+            if (buf[i] != pattern(at + i)) {
+                return 0;
+            }
+        }
+        at += (size_t)n;
+    }
+    return n == 0 && at == total;
+}
+
 /** The checks of a splice from a pipe into a socket. */
 static int into_socket(void)
 {
-    static char buf[65536];
+    char sent[4096], buf[4096];
     int sv[2], p[2];
-    ssize_t n, taken = 0, left;
+    ssize_t n, moved, left;
+    size_t taken = 0, i;
 
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0 || pipe(p) != 0 ||
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0 || pipe2(p, O_NONBLOCK) != 0 ||
         fcntl(sv[0], F_SETFL, O_NONBLOCK) != 0) {
         return fail("the descriptors");
     }
-    for (;;) {
-        if (write(p[1], buf, 16384) != 16384) {
+    do {
+        for (i = 0; i < sizeof(sent); i++) {
+            sent[i] = pattern(taken + i);
+        }
+        if (write(p[1], sent, sizeof(sent)) != (ssize_t)sizeof(sent)) {
             return fail("the write of the pipe");
         }
-        n = splice(p[0], NULL, sv[0], NULL, 16384, 0);
+        n = splice(p[0], NULL, sv[0], NULL, sizeof(sent), SPLICE_F_NONBLOCK);
         if (n > 0) {
-            taken += n;
+            taken += (size_t)n;
         }
-        if (n != 16384) {
-            break;
-        }
+    } while (n == (ssize_t)sizeof(sent));
+    if (!refused(n, EAGAIN) && (n <= 0 || n >= (ssize_t)sizeof(sent))) {
+        return fail("what a full socket returned");
     }
-    left = 16384 - (n > 0 ? n : 0);
-    if ((n < 0 && errno != EAGAIN) || taken == 0 || read(p[0], buf, sizeof(buf)) != left) {
-        return fail("what a full socket left in the pipe");
+    moved = n > 0 ? n : 0;
+    left = (ssize_t)sizeof(sent) - moved;
+    if (taken == 0 || read(p[0], buf, sizeof(buf)) != left ||
+        memcmp(buf, sent + moved, (size_t)left) != 0 || shutdown(sv[0], SHUT_WR) != 0 ||
+        !received_pattern(sv[1], taken)) {
+        return fail("what a full socket took and left in the pipe");
     }
     close(sv[0]);
     close(sv[1]);

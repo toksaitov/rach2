@@ -95,7 +95,9 @@
 #define RTPROT_BOOT     3
 #define RT_SCOPE_LINK   253
 #define TABLE_VPN       52
+#define TABLE_DEFAULT   253
 #define TABLE_MAIN      254
+#define TABLE_LOCAL     255
 #define PORT            4100
 
 struct nlmsghdr {
@@ -218,15 +220,17 @@ static unsigned msg_u32(const struct nlmsghdr *h, unsigned fixed, int type, unsi
     return none;
 }
 
-/** Dump `type` of AF_UNSPEC and count the messages for which `match` holds
- * with `want`, every message for a NULL `match`: the count, or -1 for an
- * error or no NLMSG_DONE. */
-static int dump_count(int type, int (*match)(const struct nlmsghdr *, unsigned), unsigned want)
+/** Dump `type` of AF_UNSPEC. Pass each message, `want` and the count so far
+ * to `match`, which returns 1 to count it, 0 to skip it or -1 to reject
+ * the dump. A NULL callback counts every message. Returns the count, or
+ * -1 for a rejected message, an error or no NLMSG_DONE. */
+static int dump_count(int type, int (*match)(const struct nlmsghdr *, unsigned, unsigned),
+                      unsigned want)
 {
     static unsigned buf[8192];
     const unsigned char fam[16] = {0};
     struct req r;
-    int count = 0, n;
+    int count = 0, rejected = 0, n;
 
     req_start(&r, type, NLM_F_DUMP, fam, type == RTM_GETLINK ? 16 : 12);
     if (send(nl, &r, r.h.nlmsg_len, 0) != (ssize_t)r.h.nlmsg_len) {
@@ -237,15 +241,18 @@ static int dump_count(int type, int (*match)(const struct nlmsghdr *, unsigned),
 
         while (n >= (int)sizeof(struct nlmsghdr)) {
             const struct nlmsghdr *h = (const struct nlmsghdr *)p;
+            int result;
 
             if (h->nlmsg_len < sizeof(*h) || (int)h->nlmsg_len > n ||
                 h->nlmsg_type == NLMSG_ERROR) {
                 return -1;
             }
             if (h->nlmsg_type == NLMSG_DONE) {
-                return count;
+                return rejected ? -1 : count;
             }
-            count += !match || match(h, want);
+            result = match ? match(h, want, (unsigned)count) : 1;
+            count += result > 0;
+            rejected |= result < 0;
             n -= (int)((h->nlmsg_len + 3u) & ~3u);
             p += (h->nlmsg_len + 3u) & ~3u;
         }
@@ -254,31 +261,51 @@ static int dump_count(int type, int (*match)(const struct nlmsghdr *, unsigned),
 }
 
 /** Whether the address message `h` is of the IPv4 address `want`. */
-static int addr_is(const struct nlmsghdr *h, unsigned want)
+static int addr_is(const struct nlmsghdr *h, unsigned want, unsigned count)
 {
     const unsigned char *ifa = (const unsigned char *)h + sizeof(*h);
 
+    (void)count;
     return ifa[0] == AF_INET && msg_u32(h, 8, IFA_LOCAL, 0) == want;
 }
 
 /** Whether the route message `h` is to the prefix `want`, of length 16. */
-static int route_is(const struct nlmsghdr *h, unsigned want)
+static int route_is(const struct nlmsghdr *h, unsigned want, unsigned count)
 {
     const unsigned char *rtm = (const unsigned char *)h + sizeof(*h);
 
+    (void)count;
     return rtm[0] == AF_INET && rtm[1] == 16 && msg_u32(h, 12, RTA_DST, 0) == want;
 }
 
 /** Whether the rule message `h` is of priority `want`. */
-static int rule_is(const struct nlmsghdr *h, unsigned want)
+static int rule_is(const struct nlmsghdr *h, unsigned want, unsigned count)
 {
-    return msg_u32(h, 12, FRA_PRIORITY, 0) == want;
+    (void)count;
+    return h->nlmsg_type == RTM_NEWRULE && h->nlmsg_len >= sizeof(*h) + 12 &&
+           msg_u32(h, 12, FRA_PRIORITY, 0) == want;
 }
 
-/** Whether the rule message `h` is of the family `want`. */
-static int rule_of(const struct nlmsghdr *h, unsigned want)
+/** Check the family `want`'s rule at position `count`. Count a rule with
+ * the expected priority, action and table, skip the other family, and
+ * reject a malformed or unexpected rule. */
+static int rule_at(const struct nlmsghdr *h, unsigned want, unsigned count)
 {
-    return ((const unsigned char *)h)[sizeof(*h)] == want;
+    static const unsigned priorities[] = {0, 100, 32766, 32767};
+    static const unsigned tables[] = {TABLE_LOCAL, TABLE_VPN, TABLE_MAIN, TABLE_DEFAULT};
+    const unsigned char *frh = (const unsigned char *)h + sizeof(*h);
+
+    if (h->nlmsg_type != RTM_NEWRULE || h->nlmsg_len < sizeof(*h) + 12) {
+        return -1;
+    }
+    if (frh[0] != want) {
+        return 0;
+    }
+    return count < sizeof(tables) / sizeof(tables[0]) && frh[7] == FR_ACT_TO_TBL &&
+                   frh[4] == tables[count] && msg_u32(h, 12, FRA_TABLE, 0) == tables[count] &&
+                   msg_u32(h, 12, FRA_PRIORITY, 0) == priorities[count]
+               ? 1
+               : -1;
 }
 
 /** The IPv4 address `text` in network order, as netlink carries it. */
@@ -539,12 +566,11 @@ static void child_routes(int index)
     if (route_add(TABLE_MAIN, "10.78.0.0", index) != 0 || rule_add() != 0 ||
         route_add(TABLE_VPN, "10.79.0.0", index) != 0) {
         tell("the child's routes and rule were not added", index);
-    } else if (route_oif("10.78.1.1", &table) != index || route_oif("10.79.1.1", &table) != index ||
-               table != TABLE_VPN) {
+    } else if (route_oif("10.78.1.1", &table) != index || table != TABLE_MAIN ||
+               route_oif("10.79.1.1", &table) != index || table != TABLE_VPN) {
         tell("ip route get in the child did not take vpn0 by its tables", index);
     } else {
-        tell(dump_count(RTM_GETRULE, rule_of, AF_INET) == 4 &&
-                     dump_count(RTM_GETRULE, rule_is, 100) == 1
+        tell(dump_count(RTM_GETRULE, rule_at, AF_INET) == 4
                  ? 0
                  : "ip rule in the child did not list its rule between Linux's three",
              index);
