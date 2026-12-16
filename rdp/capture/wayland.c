@@ -26,6 +26,13 @@ extern const struct rdp_capture_ops rdp_capture_wayland;
 #define RETRY_MS        125
 #define RETRY_DOUBLINGS 5
 
+/** One shared-memory buffer, with its owner and mapping. */
+struct copy_buffer {
+    struct wl_buffer *buffer;
+    int fd;
+    uint8_t *pixels;
+};
+
 struct wayland_capture {
     struct rdp_capture base;
     struct wl_display *display;
@@ -35,15 +42,14 @@ struct wayland_capture {
     struct wl_output *output;
     struct zwlr_screencopy_manager_v1 *manager;
     struct zwlr_screencopy_frame_v1 *copy;
-    struct wl_buffer *buffer;
+    struct copy_buffer buffers[2];
     struct rdp_frame frame;
     struct rdp_damage damage;
     int epfd;
     int timer; /* of the next try while the output is off */
-    int fd;
-    uint8_t *pixels;
     size_t size;
-    uint8_t *reference; /* of size bytes: the picture last given back unsent */
+    int previous; /* buffer of the last completed copy, or -1 */
+    int current; /* buffer of the copy under way */
     uint32_t want_output;
     uint32_t output_id;
     uint32_t shm_format; /* of the buffer, as the compositor named it */
@@ -58,7 +64,7 @@ struct wayland_capture {
     int lent;
     int flip;
     int waiting_damage;
-    int compare; /* the copy under way is whole; compare it with reference */
+    int compare; /* the whole copy must be compared and merged with unsent damage */
     unsigned failures; /* copies that failed since the last good one */
 };
 
@@ -79,20 +85,23 @@ static void flush(struct wayland_capture *w)
         w->failed = errno;
 }
 
-/** Drop the client buffer and mapping after its request has finished. */
+/** Drop both buffers and their mappings after any request has finished. */
 static void free_buffer(struct wayland_capture *w)
 {
-    if (w->buffer)
-        wl_buffer_destroy(w->buffer);
-    if (w->pixels)
-        munmap(w->pixels, w->size);
-    if (w->fd >= 0)
-        close(w->fd);
-    free(w->reference);
-    w->buffer = NULL;
-    w->pixels = NULL;
-    w->reference = NULL;
-    w->fd = -1;
+    unsigned i;
+
+    for (i = 0; i < 2; i++) {
+        struct copy_buffer *b = &w->buffers[i];
+
+        if (b->buffer)
+            wl_buffer_destroy(b->buffer);
+        if (b->pixels)
+            munmap(b->pixels, w->size);
+        if (b->fd >= 0)
+            close(b->fd);
+        *b = (struct copy_buffer){.fd = -1};
+    }
+    w->previous = -1;
 }
 
 /** Name a wl_shm format as the frame's, or 0. A desktop's alpha is ignored. */
@@ -110,55 +119,74 @@ static uint32_t frame_format(uint32_t shm_format)
     return 0;
 }
 
+/** Allocate and register one buffer, leaving partial state for free_buffer. */
+static int alloc_buffer(struct wayland_capture *w, struct copy_buffer *b, uint32_t format,
+                         uint32_t width, uint32_t height, uint32_t stride)
+{
+    struct wl_shm_pool *pool;
+
+    b->fd = memfd_create("rdp-wayland", MFD_CLOEXEC);
+    if (b->fd < 0 || ftruncate(b->fd, (off_t)w->size) < 0)
+        return -errno;
+    b->pixels = mmap(NULL, w->size, PROT_READ | PROT_WRITE, MAP_SHARED, b->fd, 0);
+    if (b->pixels == MAP_FAILED) {
+        b->pixels = NULL;
+        return -errno;
+    }
+    pool = wl_shm_create_pool(w->shm, b->fd, (int32_t)w->size);
+    if (!pool)
+        return -ENOMEM;
+    b->buffer = wl_shm_pool_create_buffer(pool, 0, width, height, stride, format);
+    wl_shm_pool_destroy(pool);
+    return b->buffer ? 0 : -ENOMEM;
+}
+
 /**
  * Allocate a writable buffer with the layout the compositor requested.
- * Returns 0 when the buffer of the last copy has that layout and is kept,
- * 1 when a new one was made, or -errno.
+ * Alternate between two buffers so the last picture can be compared in place.
+ * Returns 1 when the layout changed, 0 when it is kept, or -errno.
  */
 static int make_buffer(struct wayland_capture *w, uint32_t shm_format, uint32_t width,
                        uint32_t height, uint32_t stride)
 {
     uint32_t format = frame_format(shm_format);
-    struct wl_shm_pool *pool;
+    struct copy_buffer *b;
     size_t size = (size_t)stride * height;
+    int changed;
 
     if (!format)
         return -ENOTSUP;
     if (!width || !height || width > 8192 || height > 8192 || stride < width * 4 ||
         (uint64_t)stride * height > INT32_MAX)
         return -EPROTO;
-    if (w->buffer && w->frame.width == width && w->frame.height == height &&
-        w->frame.stride == stride && w->shm_format == shm_format)
-        return 0;
-    free_buffer(w);
-    w->fd = memfd_create("rdp-wayland", MFD_CLOEXEC);
-    if (w->fd < 0 || ftruncate(w->fd, (off_t)size) < 0)
-        return -errno;
-    w->pixels = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, w->fd, 0);
-    if (w->pixels == MAP_FAILED) {
-        w->pixels = NULL;
-        return -errno;
+    changed = w->frame.width != width || w->frame.height != height ||
+              w->frame.stride != stride || w->shm_format != shm_format;
+    if (changed)
+        free_buffer(w);
+    w->current = w->previous == 0 ? 1 : 0;
+    b = &w->buffers[w->current];
+    if (!b->buffer) {
+        int rc;
+
+        w->size = size;
+        rc = alloc_buffer(w, b, shm_format, width, height, stride);
+        if (rc < 0) {
+            free_buffer(w);
+            return rc;
+        }
     }
-    w->size = size;
-    pool = wl_shm_create_pool(w->shm, w->fd, (int32_t)size);
-    if (!pool)
-        return -ENOMEM;
-    w->buffer = wl_shm_pool_create_buffer(pool, 0, width, height, stride, shm_format);
-    wl_shm_pool_destroy(pool);
-    if (!w->buffer)
-        return -ENOMEM;
     w->shm_format = shm_format;
     w->frame = (struct rdp_frame){
         .kind = RDP_FRAME_MEMORY,
-        .data = w->pixels,
-        .memfd = w->fd,
+        .data = b->pixels,
+        .memfd = b->fd,
         .fence_fd = -1,
         .width = width,
         .height = height,
         .format = format,
         .stride = stride,
     };
-    return 1;
+    return changed || w->previous < 0;
 }
 
 /**
@@ -190,15 +218,6 @@ static void copy_failed(struct wayland_capture *w)
     w->off = 1;
 }
 
-/** Keep a copy of the picture in the buffer, to compare the next with. */
-static int keep_reference(struct wayland_capture *w)
-{
-    if (!w->reference && !(w->reference = malloc(w->size)))
-        return -ENOMEM;
-    memcpy(w->reference, w->pixels, w->size);
-    return 0;
-}
-
 /**
  * Give the compositor a buffer, asking it to wait for damage when nothing
  * is owed. A picture given back unsent left damage that must reach the
@@ -218,14 +237,14 @@ static void on_buffer(void *data, struct zwlr_screencopy_frame_v1 *copy, uint32_
     }
     if (w->last_width != width || w->last_height != height || w->last_format != w->frame.format)
         rdp_damage_full(&w->damage);
-    if (!w->damage.full && w->damage.n && (rc > 0 || keep_reference(w) < 0))
+    if (rc > 0)
         rdp_damage_full(&w->damage);
     w->compare = !w->damage.full && w->damage.n;
     w->waiting_damage = !w->damage.full && !w->damage.n;
     if (w->waiting_damage)
-        zwlr_screencopy_frame_v1_copy_with_damage(copy, w->buffer);
+        zwlr_screencopy_frame_v1_copy_with_damage(copy, w->buffers[w->current].buffer);
     else
-        zwlr_screencopy_frame_v1_copy(copy, w->buffer);
+        zwlr_screencopy_frame_v1_copy(copy, w->buffers[w->current].buffer);
 }
 
 /** Record the buffer's orientation. */
@@ -252,14 +271,15 @@ static void on_damage(void *data, struct zwlr_screencopy_frame_v1 *copy, uint32_
 static int flip_picture(struct wayland_capture *w)
 {
     uint32_t y;
+    uint8_t *pixels = w->buffers[w->current].pixels;
     size_t stride = w->frame.stride;
     uint8_t *row = malloc(stride);
 
     if (!row)
         return -ENOMEM;
     for (y = 0; y < w->frame.height / 2; y++) {
-        uint8_t *top = w->pixels + y * stride;
-        uint8_t *bottom = w->pixels + (w->frame.height - 1 - y) * stride;
+        uint8_t *top = pixels + y * stride;
+        uint8_t *bottom = pixels + (w->frame.height - 1 - y) * stride;
 
         memcpy(row, top, stride);
         memcpy(top, bottom, stride);
@@ -268,6 +288,24 @@ static int flip_picture(struct wayland_capture *w)
     free(row);
     rdp_damage_full(&w->damage);
     return 0;
+}
+
+/** Check actual RGB when the compositor damaged at least half of the output. */
+static void refine_damage(struct wayland_capture *w)
+{
+    uint64_t pixels = 0;
+    int i;
+
+    if (w->previous < 0 || w->damage.full)
+        return;
+    if (!w->compare) {
+        for (i = 0; i < w->damage.n; i++)
+            pixels += (uint64_t)w->damage.rect[i].w * w->damage.rect[i].h;
+        if (pixels * 2 < (uint64_t)w->frame.width * w->frame.height)
+            return;
+        w->damage.n = 0;
+    }
+    rdp_damage_compare(&w->damage, &w->frame, w->buffers[w->previous].pixels, w->frame.stride);
 }
 
 /** Publish the completed picture. The compositor is done writing it. */
@@ -284,8 +322,8 @@ static void on_ready(void *data, struct zwlr_screencopy_frame_v1 *copy, uint32_t
     zwlr_screencopy_frame_v1_destroy(copy);
     w->copy = NULL;
     w->waiting_damage = 0;
-    if (w->compare)
-        rdp_damage_compare(&w->damage, &w->frame, w->reference, w->frame.stride);
+    refine_damage(w);
+    w->previous = w->current;
     w->compare = 0;
     w->frame.time_ns = sec * 1000000000u + nsec;
     w->failures = 0;
@@ -455,7 +493,8 @@ static int capture_open(const char *arg, struct rdp_capture **out)
     w->base.ops = &rdp_capture_wayland;
     w->want_output = (uint32_t)output_id;
     w->overlay = *suffix != '\0';
-    w->fd = -1;
+    w->buffers[0].fd = w->buffers[1].fd = -1;
+    w->previous = -1;
     w->epfd = epoll_create1(EPOLL_CLOEXEC);
     w->timer = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
     w->display = wl_display_connect(NULL);
