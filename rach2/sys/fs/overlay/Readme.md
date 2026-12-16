@@ -28,17 +28,6 @@ Lower directories use `redirect_dir=off` behavior for renames. A directory with 
 
 ## Tests
 
-The standalone check in `tests/system/containers/overlay/check.c` boots as process 1 from `overlay-test.krffs`. It exercises merged lookup, iteration and opacity, copy-up, attributes, a shared mapping, hard links and whiteouts. It fills the upper file system during a copy and verifies that the lower file remains visible and the copy can be retried. It renames a lower file, makes and moves directories over whiteouts, removes a directory of whiteouts, and checks the names again after remount. With a disposable ext2 disk attached it also mounts a tree with a pending whiteout and checks lookup, listing and replacement. Without a disk it uses tmpfs.
+`tests/run overlay` boots [`tests/system/containers/overlay/check.c`](../../../../tests/system/containers/overlay/check.c) as process 1 of a machine of its own, the two cases of [`machine.overlay.json`](../../../../tests/cases/machine.overlay.json): `tmpfs`, whose layers are on tmpfs, and `ext2`, whose layers are on a disk. Both exercise merged lookup, iteration and opacity, copy-up, attributes, a shared mapping, hard links and whiteouts. They fill the upper file system during a copy and verify that the lower file remains visible and the copy can be retried. They rename a lower file, make and move directories over whiteouts, remove a directory of whiteouts, and check the names again after a remount. The ext2 case also mounts a tree with a pending whiteout and checks lookup, listing and replacement.
 
-Build the check with `make ARCH=x86_64 rach2 build/x86_64/images/overlay-test.krffs`. For i686 use `ARCH=i686` and the paths under `build/` without the `x86_64/` component.
-
-```sh
-qemu-system-x86_64 -cpu max -m 256 -smp 2 -display none -serial stdio \
-    -monitor none -no-reboot -nic none -kernel build/x86_64/rach2/kernel \
-    -initrd build/x86_64/images/overlay-test.krffs \
-    -append 'console=ttyS0 panic=1 rach2.diskdiag'
-```
-
-For the ext2 check add `-drive file=PATH,format=raw,if=ide`, where PATH is a disposable 16 MiB ext2 image made with 4096-byte blocks. Each successful guest prints `OVERLAY OK` and powers off.
-
-On x86-64, `python3 -I tests/system/containers/docker/check.py overlay DISK` boots the [Docker fixture disk](../../../../tests/system/containers/docker/Readme.md). Containerd extracts the same image on both snapshotters and reports each writable snapshot's disk usage. The check kills a writer while its upper copy is partial, restarts containerd, compares the complete file's digest and retries the write. A new container checks that the image still has its original files.
+On x86-64, the case `host.nix-containers.overlay` of `tests/run nix-containers` boots the [Docker fixture disk](../../../../tests/system/containers/docker/Readme.md). Containerd extracts the same image on both snapshotters and reports each writable snapshot's disk usage. The check kills a writer while its upper copy is partial, restarts containerd, compares the complete file's digest and retries the write. A new container checks that the image still has its original files.

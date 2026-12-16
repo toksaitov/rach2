@@ -101,6 +101,12 @@ trusted file 0755:0:0 /sbin/init build/utils/sbin/overlay-guest
 sentinel /sbin/init 0755:0:0
 init overlay-guest
 
+# The io_uring fixture runs its check as process 1 and nothing else.
+manifest uring-test
+trusted file 0755:0:0 /sbin/init build/utils/sbin/uring-guest
+sentinel /sbin/init 0755:0:0
+init uring-guest
+
 # The containers fixture starts runc as root, and runc the containers' program.
 manifest containers-test
 trusted file 0755:0:0 /sbin/init build/utils/sbin/containers-guest

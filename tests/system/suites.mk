@@ -1931,6 +1931,24 @@ $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
 # tests/cases/machine.containers.json, with check.c of
 # tests/system/containers/runtime as the /sbin/init of its RAM root.
 #
+# `tests/run overlay`: the overlay file system from process 1 of a machine of
+# its own, over tmpfs and over an ext2 disk: layers merged in lookup and
+# listing, opaque directories, a file copied up with its data and attributes on
+# its first change or shared mapping, a copy that finds the upper file system
+# full and leaves the lower file visible, names removed, renamed and replaced
+# that stay so after a remount, and, on ext2, a whiteout that a crash left
+# pending. They are the cases of tests/cases/machine.overlay.json, with check.c
+# of tests/system/containers/overlay as the /sbin/init of their RAM root.
+#
+# `tests/run uring`: io_uring by its system calls and shared rings, from process
+# 1 of a machine of its own: the structures' sizes and the refusals, invalid
+# entries, a full completion queue and the rings' wrap, a ring inherited by a
+# child, ordinary, vectored and registered reads and writes, the probe, a poll
+# that completes after the call returned, cancellation and timeouts, a request
+# whose submitter exits, and the limit on the rings' memory. It is the case of
+# tests/cases/machine.uring.json, with check.c of tests/system/uring as the
+# /sbin/init of its RAM root.
+#
 # `tests/run virtiofs`: the host's files and its store of Nix packages shared
 # with guests through virtiofs and the pinned virtiofsd: on each architecture, a
 # read-only share of a directory read, mapped, listed and run from, refused
@@ -1954,7 +1972,7 @@ $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
 # files. They are the cases of tests/cases/host.ext2cut.json, each a case of
 # tests/system/ext2cut/check.py, whose guest boots the RAM root made below.
 SOLE_INITS = cgroup2 cgroup2-limits containers devbpf ext2cut fuse fuse-cache fuse-uring overlay \
-             virtiofs virtiofs-store virtiofs-write
+             uring virtiofs virtiofs-store virtiofs-write
 SOLE_GUESTS = $(addprefix $(ARCH_BUILD)/utils/sbin/,$(SOLE_INITS:%=%-guest) containers-probe)
 $(ARCH_BUILD)/utils/sbin/cgroup2-guest: tests/cases/machine/cgroup2_guest.c
 $(ARCH_BUILD)/utils/sbin/cgroup2-limits-guest: tests/system/limits/check.c
@@ -1968,6 +1986,7 @@ $(ARCH_BUILD)/utils/sbin/fuse-cache-guest: \
 $(ARCH_BUILD)/utils/sbin/fuse-uring-guest: tests/system/fuse/uring/check.c \
     tests/system/fuse/core/wire.h rach2/sys/io/uring/abi.h
 $(ARCH_BUILD)/utils/sbin/overlay-guest: tests/system/containers/overlay/check.c
+$(ARCH_BUILD)/utils/sbin/uring-guest: tests/system/uring/check.c rach2/sys/io/uring/abi.h
 $(ARCH_BUILD)/utils/sbin/virtiofs-guest: tests/system/virtiofs/check.c
 $(ARCH_BUILD)/utils/sbin/virtiofs-store-guest: tests/system/virtiofs/store.c
 $(ARCH_BUILD)/utils/sbin/virtiofs-write-guest: tests/system/virtiofs/write.c
@@ -1985,6 +2004,14 @@ $(SOLE_INITS:%=$(IMAGES_DIR)/%-test.krffs): \
     $(IMAGES_DIR)/%-test.krffs: krffs/manifests/%-test.manifest $(IMAGE_TOOLS) \
                                 $(ARCH_BUILD)/utils/sbin/%-guest | preflight krffs
 	$(MKIMAGE) $< $@ $(or $(SOLE_MIB_$*),4) 1024
+# The disk under the overlay suite's second case: an empty ext2 volume whose
+# upper layer 16 MiB lets the check fill.
+build/tests/cases/overlay/backing.ext2:
+	@mkdir -p $(@D)
+	rm -f $@.tmp
+	. tools/setup/e2fsprogs_path.sh && E2FSPROGS_FAKE_TIME=1 mke2fs -q -t ext2 -F -b 4096 \
+	    -O none,filetype,sparse_super,large_file $@.tmp 16M
+	mv $@.tmp $@
 
 # `tests/run nix-init`: nix-init, the first program of a NixOS root, started by
 # the kernel from a root image on a data partition: the generation that the

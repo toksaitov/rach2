@@ -1,4 +1,7 @@
-/* Exercise the shared io_uring ABI from a disposable guest's process 1. */
+/*
+ * check.c: exercise the io_uring ABI from process 1 of a disposable guest, a
+ * line as each part passes (tests/cases/machine.uring.json).
+ */
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -445,19 +448,26 @@ static void pressure(void)
     require(fd >= 0 && close(fd) == 0, "allocate again after pressure");
 }
 
-/** Run the rows and power off the guest. */
+/** Run the parts and power off the guest. */
 int main(void)
 {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     queues();
+    puts("uring: queues passed");
     inherited();
+    puts("uring: inherited ring passed");
     file_io();
+    puts("uring: files and registration passed");
     probe();
+    puts("uring: probe passed");
     asynchronous();
+    puts("uring: poll, cancel and timeout passed");
     exit_pending();
+    puts("uring: submitter's exit passed");
     enter_timeout();
+    puts("uring: wait with a timeout passed");
     pressure();
     puts("uring: result: pass");
-    fflush(stdout);
     reboot(RB_POWER_OFF);
     return 1;
 }
