@@ -40,3 +40,5 @@ qemu-system-x86_64 -cpu max -m 256 -smp 2 -display none -serial stdio \
 ```
 
 For the ext2 check add `-drive file=PATH,format=raw,if=ide`, where PATH is a disposable 16 MiB ext2 image made with 4096-byte blocks. Each successful guest prints `OVERLAY OK` and powers off.
+
+On x86-64, `python3 -I tests/system/containers/docker/check.py overlay DISK` boots the [Docker fixture disk](../../../../tests/system/containers/docker/Readme.md). Containerd extracts the same image on both snapshotters and reports each writable snapshot's disk usage. The check kills a writer while its upper copy is partial, restarts containerd, compares the complete file's digest and retries the write. A new container checks that the image still has its original files.

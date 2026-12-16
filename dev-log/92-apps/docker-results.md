@@ -32,7 +32,13 @@ Each step's KiB left in the store, the most it held at once, sampled every 100 m
 * Overlay saves nothing on the big build, 576 to 580 MiB, three times its layer, or on a load, 384 to 386 MiB, twice its layer: the compressed content and the unpacked snapshot.
 * The daemons' CPU on Rach2 was 1.1 to 2.6 times Linux's on the same snapshots, the most at the small build and start. On overlay it varied from run to run: 9.8 s and then 0.2 s for the small start, 12.6 s and then 6.0 s for the big build, against 1.8 s on native. The cause was not traced, since the choice below does not turn on it.
 
-The choice: Rach2 runs on native snapshots, the module's default. The kernel's overlay (#6105, 92-27) has not merged, and the plan accepts plain copies for the release. Native costs the image's size twice for each running container and a few MiB for each build step; [rach2-containers(8)](../../man/man8/rach2-containers.8) says what room to keep. Once the overlay merges, `rach2.containers.snapshotter = "overlayfs"` and this table measured again on Rach2 will show whether it saves there what it saves on Linux.
+The Docker module uses native snapshots by default. Native costs the image's size twice for each running container and a few MiB for each build step. [rach2-containers(8)](../../man/man8/rach2-containers.8) says what room to keep. The table measures Docker's limits and store on that configuration.
+
+## Containerd's overlay snapshotter on Rach2
+
+On 2026-12-16, the standalone overlay check imported one Docker archive through containerd 2.4.1 on native and on overlayfs in x86-64 QEMU with KVM and a 4 KiB ext2 data partition. A container saw the whiteout and the opaque directory from the archive's second layer on both snapshotters. Containerd reported 33.4 MiB and 11 inodes in the writable native snapshot, and 20.0 KiB and 5 inodes in the writable overlay snapshot, before either wrote the 32 MiB payload.
+
+The test killed the overlay writer after observing 3 MiB of its copy in the work directory. The upper had no published payload. Containerd restarted, the visible file's SHA-256 matched the original, and a new write-open copied the whole file. The running container renamed a lower file and the original image still had the old name in a fresh container. The harness powered off and e2fsck accepted the data file system. This check drives containerd through `ctr`; the Docker figures above use the daemon's native configuration.
 
 ## The layers
 
