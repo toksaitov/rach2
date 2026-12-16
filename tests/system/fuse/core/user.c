@@ -15,7 +15,6 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <linux/loop.h>
 #include <sys/fsuid.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
@@ -29,6 +28,11 @@
 
 #include "check.h"
 #include "wire.h"
+
+/* The parts of Linux's <linux/loop.h> used here, which musl lacks. */
+#define LOOP_SET_FD       0x4C00
+#define LOOP_CLR_FD       0x4C01
+#define LOOP_CTL_GET_FREE 0x4C82
 
 #define USER          1000
 #define BACK          "/b"
