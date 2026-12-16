@@ -105,6 +105,16 @@ class Desktop:
         return self.root("systemd-run -q --user --machine=%s@ --wait --pipe --collect -- "
                          "/run/current-system/sw/bin/bash -lc %s" % (account, shlex.quote(line)))
 
+    def proof(self, last, *script):
+        """Run a script of the programs' modules, named from the tree's nix/,
+        in the session of `test`; `last` must be the last line it prints."""
+        tree = subprocess.run(["tar", "-C", os.path.join(REPO, "nix"), "-cf", "-", "apps", "python"],
+                              stdout=subprocess.PIPE, check=True).stdout
+        self.run("ssh", "mkdir -p /run/proof && tar -C /run/proof --no-same-owner -xf -", stdin=tree)
+        said = self.inside("cd /run/proof && " + shlex.join(script))
+        if said.splitlines()[-1:] != [last]:
+            raise Failed("%s: %s" % (" ".join(script), said[-600:]))
+
     def guest(self, *args):
         """Run guest.py in the session of `test`."""
         return self.inside("guest-python /run/guest.py " + shlex.join(args))
@@ -243,6 +253,50 @@ def case_programs(m):
         raise Failed("the window is not Debian's xterm")
     if "llvmpipe" not in m.inside("debian-eglinfo32 -B 2> /dev/null; true"):
         raise Failed("Debian's 32-bit eglinfo found no renderer")
+
+
+def case_java(m):
+    """Java 8 and Java 25 each compile, run and debug a program."""
+    m.start()
+    m.run("login")
+    for version, name in (("8", "1.8"), ("25", "25")):
+        m.proof("java-proof: %s: compile, run and debug passed" % name,
+                "with-java" + version, "python3", "apps/java/prove.py", name)
+
+
+def case_toolchains(m):
+    """The projects of IDEA, Rider and CLion build and run twice, the second
+    time after an edit."""
+    m.start()
+    m.run("login")
+    for kind in ("idea", "rider", "clion"):
+        m.proof("ide-proof: %s builds and runs both revisions" % kind,
+                "sh", "apps/jetbrains/prove-toolchains.sh", kind)
+
+
+def case_pip(m):
+    """pip installs, upgrades and removes wheels in an environment of the
+    user's own, one of them from PyPI."""
+    m.start()
+    m.run("login")
+    m.proof("pip-proof: interpreter, file and index wheels, upgrade, removal and "
+            "recreation passed", "sh", "python/prove.sh")
+
+
+def case_blender(m):
+    """Blender saves a scene, opens it again and renders the same picture."""
+    m.start()
+    m.run("login")
+    m.proof("blender-proof: save, reopen and cpu render passed", "sh", "apps/blender/prove.sh")
+
+
+def case_appimage(m):
+    """Prism's AppImage mounts itself by FUSE for an ordinary user, and the
+    mount goes with it."""
+    m.start()
+    m.run("login")
+    m.proof("prism-proof: mounted, unmounted and ran the appimage",
+            "sh", "apps/prism/prove.sh", "appimage")
 
 
 def case_languages(m):
