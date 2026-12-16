@@ -168,6 +168,9 @@ musl/fwdmusl
 # veth pairs between the first namespace and one of the probe's own: names,
 # MTUs, addresses, the carrier, datagrams, and either end's removal.
 musl/vethmusl
+# A bridge whose ports are veth pairs to two of the probe's namespaces: its
+# MTU and address, datagrams, learning, its forwarding database and removal.
+musl/bridgemusl
 # /dev/vhost-net driven as QEMU's vhost=on drives it, on a tap of its own.
 musl/vhostmusl
 # AF_UNIX: pairs, descriptors and credentials in messages, and names in the

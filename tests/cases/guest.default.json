@@ -6098,6 +6098,38 @@
       "native": {"plan": "none", "class": "network", "reason": "the probe makes veth pairs and their addresses in the machine's own namespace, beside the interfaces a running machine's connection uses"}
     },
     {
+      "case_id": "guest.default.bridgemusl",
+      "behavior": "An Ethernet bridge joins veth pairs into two containers' namespaces, as a host of containers makes one through NETLINK_ROUTE: its MTU and station address, which follow its ports', datagrams between the containers and to the bridge, the addresses it learns and forwards by, its forwarding database, and its removal with its ports kept.",
+      "units": ["default", "musl/bridgemusl"],
+      "domain": "guest",
+      "architectures": ["i686", "x86_64"],
+      "workload": {"arguments": [], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}, "qemu": {"kernel": "kernel", "initrd": "test-image", "disks": [], "cpu": "max", "processors": 1, "memory_bytes": 268435456, "firmware": "direct", "devices": ["virtio-net-pci"], "boot_options": []}},
+      "execution": {"program": "bridgemusl", "stdin": null, "role": "ordinary", "privileges": "root for the bridge, the interfaces, their addresses and the network namespaces", "isolation": [], "children": "none", "cleanup": "the probe removes the bridge and the pairs it made in the first namespace, and those with an end in its own go when that namespace ends with the probe"},
+      "assertions": [
+        {"assertion_id": "bridge-make", "checks": "A RTM_NEWLINK of kind bridge makes bm0 in the first namespace, which reports the kind bridge, the MTU 1500 and a unicast address with the locally administered bit; a second bm0 is EEXIST, a bridge with a spanning tree EOPNOTSUPP and moving bm0 to another namespace EINVAL; up with no ports it does not run.", "source": "program"},
+        {"assertion_id": "bridge-ports", "checks": "With the host ends of three veth pairs, one of MTU 1400, made ports of bm0 by IFLA_MASTER, each reports bm0 in IFLA_MASTER and the kind bridge in IFLA_INFO_SLAVE_KIND; bm0 takes the least MTU, 1400, and the lowest of its ports' addresses, and runs once its ports do; lo as a port is EINVAL and bm0 as its own ELOOP.", "source": "program"},
+        {"assertion_id": "bridge-udp", "checks": "With 10.92.0.1/24 on bm0 and 10.92.0.2/24 and 10.92.0.3/24 on the peers in namespaces C1 and C2, a UDP datagram from C1 reaches C2 and its answer comes back, and one from C1 reaches the first namespace by the bridge.", "source": "program"},
+        {"assertion_id": "bridge-learn", "checks": "A datagram from C1 to C2, whose addresses bm0 has learned, does not leave by the third port, whose peer's packet socket sees no IPv4 frame sent to another station, while C1's ARP broadcast for an address no one has does.", "source": "program"},
+        {"assertion_id": "bridge-fdb", "checks": "A RTM_GETNEIGH dump of family AF_BRIDGE lists the peers' addresses as reachable behind their ports and the ports' own as permanent, each with bm0's index in NDA_MASTER; one by an ifinfomsg that names a port lists that port's rows alone.", "source": "program"},
+        {"assertion_id": "bridge-leave", "checks": "IFLA_MASTER 0 takes a port out: it reports no bridge, bm0 drops its rows and takes the lowest address left; an address given bm0 by RTM_SETLINK stays when the port joins again, and bm0's MTU follows a port's raised to 1500.", "source": "program"},
+        {"assertion_id": "bridge-del", "checks": "When C1 ends, its pair's host end leaves bm0 with its rows; a RTM_DELLINK of bm0 removes it and its other ports stay with no bridge.", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 120000000, "ceiling_us": 600000000}, "stages": {"boot": {"floor_us": 1000000, "initial_us": 60000000, "ceiling_us": 300000000}}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 402653184, "disk_bytes": 0, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "bridgemusl", "node": "tests/musl/bridgemusl", "per_architecture": true},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "etude-guest", "node": "tools/etude/guest/etude-guest", "per_architecture": true},
+        {"name": "test-image", "node": "images/test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "none", "class": "network", "reason": "the probe makes a bridge, veth pairs and their addresses in the machine's own namespace, beside the interfaces a running machine's connection uses"}
+    },
+    {
       "case_id": "guest.default.unixmusl",
       "behavior": "AF_UNIX stream, datagram and sequenced-packet sockets carry bytes, messages, descriptors and credentials, bind and connect by path and abstract name, and wait, refuse and report as glibc and its programs expect of Linux.",
       "units": ["default", "musl/unixmusl"],
