@@ -1,4 +1,4 @@
-.Dd December 16, 2026
+.Dd December 17, 2026
 .Dt BOOTCTL 8
 .Os
 .Sh NAME
@@ -31,6 +31,8 @@
 .Cm generation Op Cm candidate | fallback | none
 .Nm
 .Cm booted
+.Nm
+.Cm checked Op Ar UUID Ns Op , Ns Ar UUID ...
 .Nm
 .Cm fsck Ar UUID Ns Op , Ns Ar UUID ...
 .Nm
@@ -150,6 +152,11 @@ When it has the block of recovery's check that
 .Cm fsck
 writes, a line gives the volumes and the time it was armed:
 .Dl bootctl: recovery's check: rach2.fsck=UUID[,UUID...], armed at SECONDS
+The keys of the check that
+.Cm booted
+arms for the next restart are given when the block has them:
+.Dl bootctl: rach2_fsck: armed-N
+.Dl bootctl: rach2_fsck_left: UUID[,UUID...]
 .Pp
 The
 .Ql bootctl: booted:
@@ -454,6 +461,89 @@ are removed in the same write, and then the menu slot's block of recovery's
 check, so that a later fault is checked at once.
 Success is reported as:
 .Dl bootctl: booted: recordfail cleared; the next boot takes the saved default
+.Pp
+On a boot whose line has
+.Ql rach2.slot=candidate
+or
+.Ql rach2.slot=fallback ,
+the command then looks for what the boot's mounts kept for
+.Xr e2fsck 8 :
+each ext2 volume of a partition
+.Pa /dev/disk Ns Ar N Ns Pa p Ns Ar M
+that
+.Pa /proc/mounts
+lists as
+.Ql rw
+and whose superblock has its error bit set, which the kernel's check at
+the mount sets when it kept orphan inodes, lost blocks or counts for
+e2fsck, and the root image of a boot whose line has
+.Ql rach2.rootimage= ,
+read in the file under
+.Pa /data ,
+when its file system is so.
+Such a volume works as it is, but its space stays taken and each mount
+checks all of it again, so the next restart, or the next start after a
+power cut, boots the recovery system once to run
+.Ql e2fsck -p
+on it, and restarts whatever that finds.
+The command writes a block like that of
+.Cm fsck ,
+whose first line is
+.Ql # bootctl fsck: armed at the next restart ,
+and sets
+.Ql rach2_fsck=armed-N ,
+the
+.Ar N Ns th
+run of the check in a row.
+The block acts when the environment block has that value, no
+.Ql next_entry
+and a saved default other than
+.Ql recovery ,
+so that a trial goes first and a repair is not interrupted, and changes the
+value to
+.Ql ran-N
+before it loads the kernel.
+Its line has
+.Ql rach2.fsck=UUID[,UUID...] ,
+.Ql rach2.fsckreturn
+and, for the root image,
+.Ql rach2.fsckimage=UUID:/PATH ,
+the UUID of the data partition
+.Pq Xr recovery 7 .
+Recovery ends the run with
+.Cm checked .
+A run the power cut off leaves
+.Ql ran-N ,
+and the next boot arms run
+.Ar N No + 1 ;
+after three such runs the volumes are left as below.
+A boot whose mounts kept nothing removes
+.Ql rach2_fsck .
+The command reports:
+.Dl bootctl: booted: the last stop left something for e2fsck on UUIDS; the next restart runs recovery's e2fsck -p first
+A volume the check left with faults is listed in
+.Ql rach2_fsck_left ,
+and no run is armed for it, nor for the image on it, until a boot finds its
+error bit clear, after a person has run
+.Ql e2fsck -f -y
+on it from recovery:
+.Dl bootctl: /dev/diskNpM: recovery's check left faults on it; from recovery, run e2fsck -f -y on it
+A check that cannot be armed is reported, and the command's status is that
+of the mark.
+.It Cm checked Op Ar UUID Ns Op , Ns Ar UUID ...
+End a run of the check that
+.Cm booted
+armed: remove
+.Ql rach2_fsck
+and add the volumes named, which the run left with faults, to
+.Ql rach2_fsck_left ,
+in one write.
+Recovery's
+.Xr init 8
+runs it when the run has ended.
+It reports:
+.Dl bootctl: checked: every volume is mended
+.Dl bootctl: checked: e2fsck -p left faults on UUIDS; it is not run again for them
 .It Cm fsck Ar UUID Ns Op , Ns Ar UUID ...
 Boot the recovery system once to run
 .Ql e2fsck -p

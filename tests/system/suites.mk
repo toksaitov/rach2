@@ -2055,7 +2055,8 @@ $(IMAGES_DIR)/nix-init/%.disk: tests/system/nixinit_disk.sh $(NIXINIT_BIN) $(BUS
 # booted through GRUB as an installed machine starts: a generation published,
 # tried once, kept and rolled back; bootctl's commands and the text entry with
 # a root image named; a candidate and a running generation that do not come
-# up; power cut with the data partition or the root image left unfit, and
+# up; power cut with the data partition or the root image left unfit, with
+# removed files held open, which the next restart mends through recovery, and
 # before each step of a publication and of a health record; and a root in
 # memory. They are the cases of tests/cases/host.nix-boot.json, each a case of
 # nix/boot/check.py.

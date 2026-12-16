@@ -1,4 +1,4 @@
-.Dd December 16, 2026
+.Dd December 17, 2026
 .Dt RECOVERY 7
 .Os
 .Sh NAME
@@ -132,6 +132,32 @@ The installed system arms that boot with
 .Ql bootctl fsck
 when its kernel leaves a volume read-only for e2fsck; see
 .Xr init 8 .
+.Pp
+A power cut can also leave orphan inodes and lost blocks, which the
+kernel's check keeps for e2fsck: it mounts the volume writable with its
+error bit set, so the system runs, but the space stays taken and every
+mount checks the whole volume again.
+For these
+.Ql bootctl booted ,
+which both installed systems run at each boot, has the next restart, or
+the next start after another cut, boot recovery once with
+.Ql rach2.fsckreturn
+beside
+.Ql rach2.fsck= .
+Recovery then checks the volumes as above, and the root image the line
+names with
+.Ql rach2.fsckimage= ,
+records which volumes it left with faults, and restarts the machine in
+any case; the boot after it mounts them with no check.
+So one stop costs one slower start and one detour through recovery, with
+nobody at the machine.
+A volume
+.Ql e2fsck -p
+refuses is not checked again until a person has run
+.Ql e2fsck -f -y
+on it here, and a check cut off three times in a row is not armed again;
+.Xr bootctl 8
+says so at each boot.
 Without either token a recovery boot repairs nothing.
 The network is configured by the kernel from the
 .Ql rach2.ip=

@@ -54,7 +54,7 @@ The BusyBox images take `su`, `passwd` and `login` from BusyBox's set-id build i
 
 ### Disks, boot and recovery
 
-* [bootctl(8)](../man/man8/bootctl.8) manages the boot partition from the running system: it installs a kernel for one trial boot and commits it, writes the boot menu and the GRUB environment block, boots a root image on the data partition once or from then on, lets the fallback go back to it after a repair, and replaces GRUB's BIOS core image.
+* [bootctl(8)](../man/man8/bootctl.8) manages the boot partition from the running system: it installs a kernel for one trial boot and commits it, writes the boot menu and the GRUB environment block, boots a root image on the data partition once or from then on, lets the fallback go back to it after a repair, has the next restart run recovery's `e2fsck -p` on what a power cut left for it, and replaces GRUB's BIOS core image.
 * [reflash(8)](../man/man8/reflash.8) copies a stream of a declared length onto a raw device, or prints the SHA-256 of a range of one.
 * [diskctl(8)](../man/man8/diskctl.8) asks the kernel to read a disk's table again, prints the disk's identity, moves a GUID table's backup to the disk's last sectors, shortens an entry of a GUID table, makes entry 6 the data partition, and gives an MBR's first entry the type of an EFI system partition.
 * [growroot(8)](../man/man8/growroot.8) grows an ext2 partition and its file system into the free space after it, from the recovery system.
