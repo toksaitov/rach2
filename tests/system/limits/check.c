@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/inotify.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
@@ -24,6 +25,10 @@
 /* Counts the freezer's children keep in memory shared with process 1: two
  * loops' passes, the signals taken and the reads done. */
 static volatile long *shared;
+
+/* The write end of the pipe on which a child of the memory and cpu checks
+ * says it is ready, or -1. */
+static int ready_fd = -1;
 
 /** Print the first error and stop the machine. */
 static void fail(const char *what)
@@ -142,6 +147,35 @@ static pid_t start_in(const char *path, void (*fn)(long), long arg)
     check(write(go[1], "g", 1) == 1, "start");
     close(go[1]);
     return pid;
+}
+
+/** Say on ready_fd that this process is ready, by its process ID, and close
+ * it; end the process with `status` when the pipe takes no ID. */
+static void say_ready(int status)
+{
+    pid_t self = getpid();
+
+    if (write(ready_fd, &self, sizeof(self)) != (ssize_t)sizeof(self)) {
+        _exit(status);
+    }
+    close(ready_fd);
+}
+
+/** Read from `fd` the IDs of `count` children that say they are ready, as
+ * say_ready writes them, into `ids`, and close it. A child that ends first
+ * closes its end, so the read comes short once every other writer has
+ * closed its own. */
+static void wait_ready(int fd, pid_t *ids, int count, const char *what)
+{
+    size_t want = (size_t)count * sizeof(*ids), got = 0;
+    ssize_t n = 1;
+
+    while (got < want && n > 0) {
+        n = read(fd, (char *)ids + got, want - got);
+        got += n > 0 ? (size_t)n : 0;
+    }
+    close(fd);
+    check(got == want, what);
 }
 
 /** Touch `mib` MiB of new anonymous memory, then wait for a signal. */
@@ -274,7 +308,8 @@ static void check_pids(void)
     check(rmdir(g) == 0, "remove the pids group");
 }
 
-/** Fork once with the memory held, so that both share its pages, and wait. */
+/** Fork once with the memory held, so that both share its pages; each says
+ * it is ready and waits. */
 static void share(long mib)
 {
     long i;
@@ -290,9 +325,38 @@ static void share(long mib)
     if (fork() < 0) {
         _exit(95);
     }
+    say_ready(98);
     for (;;) {
         pause();
     }
+}
+
+/** Pages shared by a fork count once: both sharers say they are ready, the
+ * charge is then between the 8 MiB they share and 12 MiB, and both live
+ * until cgroup.kill ends them. */
+static void check_shared_charge(const char *g)
+{
+    long long current;
+    pid_t pid, ids[2], other;
+    int ready[2], status;
+
+    check(pipe(ready) == 0, "a pipe for the sharers");
+    ready_fd = ready[1];
+    pid = start_in(g, share, 8);
+    close(ready[1]);
+    ready_fd = -1;
+    wait_ready(ready[0], ids, 2, "both sharers say they are ready");
+    check((ids[0] == pid) != (ids[1] == pid), "the sharers are the child and its own");
+    other = ids[0] == pid ? ids[1] : ids[0];
+    current = number(CG "/mem/memory.current", NULL);
+    check(current >= 8 * MIB && current < 12 * MIB, "pages shared by a fork count once");
+    check(put(CG "/mem/cgroup.kill", "1\n") == 0, "end the sharers");
+    status = reap(pid);
+    check(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL, "the first sharer lives to the kill");
+    status = reap(other);
+    check(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
+          "the second sharer lives to the kill");
+    drain(g);
 }
 
 /** The memory controller charges a group its frames once, ends a victim
@@ -316,17 +380,7 @@ static void check_memory(void)
     reap(pid);
     check(number(CG "/mem/memory.current", NULL) <= before, "the charge goes with the process");
 
-    pid = start_in(g, share, 8);
-    for (current = 0; current < 8 * MIB;) {
-        usleep(10000);
-        current = number(CG "/mem/memory.current", NULL);
-    }
-    usleep(100000);
-    check(number(CG "/mem/memory.current", NULL) < 12 * MIB, "pages shared by a fork count once");
-    check(put(CG "/mem/cgroup.kill", "1\n") == 0, "end the sharers");
-    reap(pid);
-    drain(g);
-    reap_orphans();
+    check_shared_charge(g);
 
     notify = inotify_init1(IN_NONBLOCK);
     check(notify >= 0, "inotify");
@@ -379,7 +433,8 @@ static long long usage(const char *path)
     return number(file, "usage_usec ");
 }
 
-/** Spin without end, on processor `cpu` alone when it is not negative. */
+/** Spin without end, on processor `cpu` alone when it is not negative,
+ * once placed there and said so on ready_fd. */
 static void burn(long cpu)
 {
     if (cpu >= 0) {
@@ -391,6 +446,7 @@ static void burn(long cpu)
             _exit(96);
         }
     }
+    say_ready(99);
     for (;;) {
     }
 }
@@ -419,21 +475,34 @@ static void retire(const char *path)
     check(rmdir(path) == 0, path);
 }
 
-/** Run a spinner in each of two groups until the second has run `usec` by
- * the kernel's count, and return the first's run time then. */
+/** Run a spinner in each of two groups, once both say they are placed,
+ * until the second has run `usec` by the kernel's count, and return the
+ * first's run time then; both must spin until the SIGKILL that ends them. */
 static long long race(const char *a, long cpu_a, const char *b, long cpu_b, long long usec)
 {
-    pid_t pa = start_in(a, burn, cpu_a), pb = start_in(b, burn, cpu_b);
+    pid_t pa, pb, ids[2];
     long long ua;
+    int ready[2], status;
 
+    check(pipe(ready) == 0, "a pipe for the spinners");
+    ready_fd = ready[1];
+    pa = start_in(a, burn, cpu_a);
+    pb = start_in(b, burn, cpu_b);
+    close(ready[1]);
+    ready_fd = -1;
+    wait_ready(ready[0], ids, 2, "both spinners say they are placed");
     while (usage(b) < usec) {
         usleep(20000);
     }
     ua = usage(a);
     kill(pa, SIGKILL);
     kill(pb, SIGKILL);
-    reap(pa);
-    reap(pb);
+    status = reap(pa);
+    check(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
+          "the first spinner lives to the kill");
+    status = reap(pb);
+    check(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
+          "the second spinner lives to the kill");
     return ua;
 }
 
@@ -542,6 +611,61 @@ static void wait_past(int slot, long than)
     }
 }
 
+/** The run time in ns and the times switched onto a processor of process
+ * `pid`, by /proc/PID/schedstat. */
+static void sched_counts(pid_t pid, long long *ns, long long *switches)
+{
+    char path[64], buf[128];
+
+    snprintf(path, sizeof(path), "/proc/%d/schedstat", (int)pid);
+    get(path, buf, sizeof(buf));
+    check(sscanf(buf, "%lld %*d %lld", ns, switches) == 2, path);
+}
+
+/** Whether process `pid` sleeps in the wait `name`, by /proc/PID/wchan. */
+static int sleeps_in(pid_t pid, const char *name)
+{
+    char path[64], buf[64];
+
+    snprintf(path, sizeof(path), "/proc/%d/wchan", (int)pid);
+    get(path, buf, sizeof(buf));
+    return strcmp(buf, name) == 0;
+}
+
+/** Wait until the child `pid` sleeps in the wait `name`; it must not end
+ * first. */
+static void wait_asleep(pid_t pid, const char *name)
+{
+    while (!sleeps_in(pid, name)) {
+        check(waitpid(pid, NULL, WNOHANG) == 0, name);
+        usleep(1000);
+    }
+}
+
+/** Check that the processes `pids` stay parked by the freezer over 50 ms,
+ * judged by what the scheduler counts: each sleeps in do_freezer_trap at
+ * both ends, and its run time and its switches onto a processor do not
+ * change. A process that is ready but has not yet run sleeps in no wait. A
+ * signal may wake a parked process once to park again, so the interval
+ * starts once each sleeps there. */
+static void stays_frozen(const pid_t *pids, int n, const char *what)
+{
+    long long ns[3], switches[3], ns_after, switches_after;
+    int i;
+
+    for (i = 0; i < n; i++) {
+        wait_asleep(pids[i], "do_freezer_trap");
+        sched_counts(pids[i], &ns[i], &switches[i]);
+    }
+    usleep(50000);
+    for (i = 0; i < n; i++) {
+        sched_counts(pids[i], &ns_after, &switches_after);
+        check(sleeps_in(pids[i], "do_freezer_trap") && ns_after == ns[i] &&
+                  switches_after == switches[i],
+              what);
+    }
+}
+
 /** cgroup.freeze keeps a group's threads out of user mode, a running one
  * and one asleep in a read, holds their signals and reads until the thaw,
  * takes a process moved in, lets SIGKILL end one, and reports the frozen
@@ -549,8 +673,8 @@ static void wait_past(int slot, long than)
 static void check_freezer(void)
 {
     const char *g = CG "/frz", *ev = CG "/frz/cgroup.events";
-    pid_t loop, rd, late;
-    int pipefd[2], notify, status;
+    pid_t loop, rd, late, pids[3];
+    int pipefd[2], notify, status, queued;
     char buf[256];
     long c;
 
@@ -562,6 +686,7 @@ static void check_freezer(void)
     loop = start_in(g, count_loop, 0);
     rd = start_in(g, reader, pipefd[0]);
     wait_past(0, 0);
+    wait_asleep(rd, "pipe_read");
     notify = inotify_init1(IN_NONBLOCK);
     check(notify >= 0, "inotify");
     check(inotify_add_watch(notify, ev, IN_MODIFY) >= 0, "watch cgroup.events");
@@ -569,22 +694,26 @@ static void check_freezer(void)
     check(put(CG "/frz/cgroup.freeze", "1\n") == 0, "freeze");
     wait_for(ev, "frozen 1");
     check(read(notify, buf, sizeof(buf)) > 0, "cgroup.events posts the freeze");
+    pids[0] = loop;
+    pids[1] = rd;
     c = shared[0];
-    usleep(50000);
-    check(shared[0] == c, "a frozen process does not run");
+    stays_frozen(pids, 2, "a frozen process does not run");
+    check(shared[0] == c, "a frozen process counts no pass");
     check(kill(loop, SIGUSR1) == 0, "signal the frozen process");
     check(write(pipefd[1], "x", 1) == 1, "feed the frozen reader");
-    usleep(50000);
+    stays_frozen(pids, 2, "a frozen process stays parked with a signal and data");
     check(shared[2] == 0, "a frozen process takes no signal");
-    check(shared[3] == 0, "a frozen read does not return");
+    check(shared[3] == 0 && ioctl(pipefd[0], FIONREAD, &queued) == 0 && queued == 1,
+          "a frozen read does not return or take its data");
     check(waitpid(loop, &status, WNOHANG) == 0, "a frozen process is no event to wait for");
     late = start_in(CG, count_loop, 1);
     wait_past(1, 0);
     move(g, late);
     wait_for(ev, "frozen 1");
+    pids[2] = late;
     c = shared[1];
-    usleep(50000);
-    check(shared[1] == c, "a process moved in freezes");
+    stays_frozen(pids, 3, "a process moved in freezes");
+    check(shared[1] == c, "a process moved in counts no pass");
 
     check(put(CG "/frz/cgroup.freeze", "0\n") == 0, "thaw");
     wait_for(ev, "frozen 0");
