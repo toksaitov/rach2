@@ -8,7 +8,7 @@ Card #6346 made this list at `a82fc0d78` on `milestone/92-apps` and brought it u
 * #6076: the release refuses to start until the test bed's four disks are in `/Volumes/storage/rach2-bed`, on MAC's 1 TB disk, from where it copies them to the LENOVO (4b52dff18 on master). That copy was tried with stand-ins only (#6204, #6260).
 * #6208: round 2 of the user test in QEMU runs at dff0bbd96. It holds the reruns of U5, U8 and U9 for #6332, #6338 and #6333, and the files saved before a shutdown after the ext2 repairs.
 * #6347: at each login and log out the console's text shows for about half a second between the login window and the desktop. Open, from round 2.
-* #6209: the user test on the LENOVO has not run. It is also the first run of the LENOVO half of the user test's `prepare.sh` (#6267, #6300) and of VLC's output with a GPU (#6303).
+* #6209: the user test on the LENOVO has not run. It is also the first run of the LENOVO half of the user test's `prepare.sh` (#6267, #6300), whose system is built into the trial's own root image, since a one-boot trial cannot switch (#6378), and of VLC's output with a GPU (#6303). Its U17, Minecraft's demo without an account, with the saved world and the frame rate, holds the release with it.
 * #6282, #6213, #6338: no run used a Microsoft client, and the plan's hold names Microsoft's clients. The owner's try after the user test (U8) is the first.
 * #6337: the encoder's passes that sharpen a still picture were not tried on the GPU's encoder, since VA-API does not start under WSL. #6258 on the LENOVO is their first run.
 * #6345: the rehearsal of writing the demo system's copy back to a disk, on MAC in QEMU, has not run. Doubt: it guards the owner's demo system, and the plan names it nowhere.
