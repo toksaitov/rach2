@@ -991,6 +991,17 @@ static void miss(const char *why)
     report_miss(why);
 }
 
+/** Begin a part with no reply of the one before it left to read. */
+static void part(int fd, const char *id)
+{
+    unsigned char data[16];
+    const unsigned long a[] = {fd, (unsigned long)data, sizeof(data), 0x40};
+
+    while (sock_call(SC_RECV, a) >= 0) {
+    }
+    report_part(id);
+}
+
 /** A rule deletion with a chain name that lacks its NUL, and one that names
  * its rule by a batch ID alone, are refused and flush nothing. */
 static void check_chain_name(int fd)
@@ -998,7 +1009,7 @@ static void check_chain_name(int fd)
     struct request r;
     unsigned seq;
 
-    report_part("chain-name");
+    part(fd, "chain-name");
     if (!set_policy(fd, 1) || !add_drop_rule(fd)) {
         miss("the chain and its rule were not made");
         return;
@@ -1031,7 +1042,7 @@ static void check_set_id(int fd)
     unsigned char data[640];
     unsigned seq;
 
-    report_part("set-id");
+    part(fd, "set-id");
     (void)batch_begin(&r);
     (void)set_create(&r, "a", 7, 0);
     seq = set_create(&r, "b", 7, 0);
@@ -1064,7 +1075,7 @@ static void check_set_id(int fd)
  * ENOENT. */
 static void check_element_get(int fd)
 {
-    report_part("element-get");
+    part(fd, "element-get");
     if (has_element(fd, "b", 5) != 1 || has_element(fd, "b", 6) != 1) {
         miss("an element was not answered alone, with its key");
     }
@@ -1088,7 +1099,7 @@ static void check_map_jump(int fd)
     struct request r;
     unsigned seq;
 
-    report_part("map-jump");
+    part(fd, "map-jump");
     (void)batch_begin(&r);
     side_chain(&r, NFT_NEW_CHAIN, 0x401);
     (void)set_create(&r, "m", 1, 1);
@@ -1100,7 +1111,7 @@ static void check_map_jump(int fd)
         return;
     }
     seq = batch_begin(&r);
-    side_chain(&r, NFT_DEL_CHAIN, 1);
+    side_chain(&r, NFT_DEL_CHAIN, 5);
     if (!batch_end(fd, &r, seq, -2)) {
         miss("the target of an unused map's jump was deleted");
     }
@@ -1122,7 +1133,7 @@ static void check_set_size(int fd)
     unsigned char data[2048];
     unsigned seq;
 
-    report_part("set-size");
+    part(fd, "set-size");
     (void)batch_begin(&r);
     seq = set_message(&r, NFT_NEW_SET, 0x405, "big");
     req_integer(&r, 5, 4);
