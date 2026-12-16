@@ -27,6 +27,7 @@ static const char *const cases[] = {
     "codecs",
     "backlog",
     "slow_link",
+    "skipped_frames",
     "reconnect_automatic",
     "reconnect_ordinary",
     "replaced",
