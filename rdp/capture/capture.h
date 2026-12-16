@@ -234,9 +234,9 @@ struct rdp_encoded {
      * macroblocks, or -1 when the encoder does not say. */
     int qp;
     /* Each view of the client's picture is refined as far as it goes: its
-     * last refinement came out small, at RDP_SHARP_QP or finer when the
-     * encoder says, and no change since was coded coarser. An average can
-     * hide rows that the rate control coded coarser. */
+     * last refinement came out under rdp_small_bytes(), at RDP_SHARP_QP or
+     * finer when the encoder says, and no change since was coded coarser.
+     * An average can hide rows that the rate control coded coarser. */
     int sharp;
 };
 
@@ -252,6 +252,18 @@ struct rdp_encoded {
 
 /* The quantizer at which text is sharp, where refinement may stop. */
 #define RDP_SHARP_QP 24
+
+/**
+ * The size in bytes under which a coded picture is small: an eighth of a
+ * frame's share of `bitrate` bits a second at `fps` frames a second, or at
+ * 30 when fps is 0. A refinement under it found little left to code; a
+ * change as big or bigger, from an encoder that does not say its quantizer,
+ * leaves the client's picture coarse.
+ */
+static inline uint32_t rdp_small_bytes(uint32_t bitrate, uint32_t fps)
+{
+    return bitrate / 8 / (fps ? fps : 30) / 8;
+}
 
 /** What every encoder's state begins with. */
 struct rdp_encoder {
