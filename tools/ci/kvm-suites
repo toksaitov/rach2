@@ -42,6 +42,9 @@
 # nix-containers, installed-tailscale, installed-desktop and installed-rdp boot
 # the same system, whose units, Nix's builds, Docker's and containerd's shims,
 # or desktops drawn by llvmpipe and pixman, run on four processors.
+# The ext2cut suite logs a guest's writes and judges its volume cut at some
+# thousands of places; five of its fifteen cases took 567 s under TCG, and the
+# loads were proved under KVM on both architectures (issues 6317, 6319, 6327).
 # The netguest suite boots its FreeBSD and Debian gateways under Rach2's KVM
 # inside a guest its Readme gives KVM; with Rach2 under TCG the FreeBSD
 # guest is emulated twice and its cases lost the guest in the release's run
@@ -182,6 +185,7 @@ nix-containers
 installed-tailscale
 installed-desktop
 installed-rdp
+ext2cut
 host
 etudeexec
 ext2stop
