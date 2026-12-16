@@ -3,10 +3,10 @@
  * the host logs and then cuts at points of: either many directories with a
  * small file each, made and removed, or many files each written behind a lock
  * file as Nix writes its store, some synced and named on the console, beside
- * a loop of temporary files made and removed in turn; or files moved,
- * or cut and made longer; or, with cut.load=ops, the operations of ops.c by
- * several processes; or, with `cut.check`, the mount of a volume a cut left,
- * which the kernel checks, and its fill.
+ * a loop of temporary files made and removed in turn; or files moved, cut
+ * and made longer, or saved by a rename over them; or, with cut.load=ops,
+ * the operations of ops.c by several processes; or, with `cut.check`, the
+ * mount of a volume a cut left, which the kernel checks, and its fill.
  */
 
 #define _GNU_SOURCE
@@ -37,6 +37,11 @@
 #define SIZE_GROWN 3000
 #define SIZE_LARGE 0x80000000LL
 #define FILL_BYTES (1024 * 1024)
+
+/* The rounds of `saves`, which replay.py has too, and the name of its files,
+ * long enough that a few hundred take several blocks of the directory. */
+#define SAVE_ROUNDS 3
+#define SAVE_NAME   VOLUME "/save/saved-by-rename.%03ld"
 
 char cmdline[4096];
 /* A pipe holding one byte, which a process takes to write a line of the
@@ -616,6 +621,50 @@ static void moves(long n)
 }
 
 /**
+ * Write `n` files and sync them, then save each SAVE_ROUNDS times as an
+ * editor does: the next generation written to the file's name with `.new`
+ * after it and renamed over the file, with an fsync before the rename in
+ * every other save and an fsync of the directory after every seventh. A new
+ * name lies in the block of the name it replaces or in another, as the hole
+ * the last removal left falls. The console names each file synced, by the
+ * first sync or by an fsync under its new name, each change before its
+ * rename and each such move, which wait for the host's answer.
+ */
+static void saves(long n)
+{
+    char path[64], next[72];
+    long i, g;
+    int durable;
+
+    require(mkdir(VOLUME "/save", 0755) == 0, "mkdir");
+    for (i = 0; i < n; i++) {
+        snprintf(path, sizeof(path), SAVE_NAME, i);
+        put(path, 's', 0, i, 0);
+    }
+    sync();
+    for (i = 0; i < n; i++) {
+        snprintf(path, sizeof(path), SAVE_NAME, i);
+        note_synced(path);
+    }
+    for (g = 1; g <= SAVE_ROUNDS; g++)
+        for (i = 0; i < n; i++) {
+            durable = (int)((i + g) % 2);
+            snprintf(path, sizeof(path), SAVE_NAME, i);
+            snprintf(next, sizeof(next), "%s.new", path);
+            put(next, 's', g, i, durable);
+            if (durable)
+                note_synced(next);
+            change(path);
+            if (durable)
+                move(next, path);
+            require(rename(next, path) == 0, path);
+            if (i % 7 == 6)
+                sync_dir(VOLUME "/save");
+        }
+    say("ext2cut: saved\n");
+}
+
+/**
  * Take two files past 2 GiB, the first of the volume to pass it, in two
  * processes: this one by an append that waits in the file-write batch, then a
  * child by a `truncate` and an `fsync` of a file whose inode lies in another
@@ -653,22 +702,64 @@ static void large(void)
 }
 
 /**
+ * Run on the mounted volume the load of files that the kernel's arguments
+ * name: with `cut.moves=` it is `moves` of that many things; with
+ * `cut.sizes=` it is `tails` of that many files and `large`; with
+ * `cut.saves=` it is `saves` of that many files; else `n` directories a
+ * round for `rounds` rounds, with `every` between synced files, `per`
+ * directories to the directory above, removed from the last back when
+ * `cut.back` is given, the files behind lock files in place of the
+ * directories when `cut.locks` is, and the temporary files beside them when
+ * `cut.mix` is.
+ */
+static void file_load(long n, long rounds, long every, long per)
+{
+    long moved = opt("cut.moves=", 0);
+    long sized = opt("cut.sizes=", 0);
+    long saved = opt("cut.saves=", 0);
+    pid_t mix = -1;
+    long r;
+
+    require(mkdir(VOLUME "/keep", 0755) == 0 && mkdir(VOLUME "/mix", 0755) == 0, "mkdir");
+    sync();
+    say("ext2cut: ready\n");
+    if (strstr(cmdline, "cut.mix") != NULL) {
+        mix = fork();
+        require(mix >= 0, "fork");
+        if (mix == 0)
+            temporary();
+    }
+    if (moved > 0)
+        moves(moved);
+    if (sized > 0) {
+        require(mkdir(VOLUME "/size", 0755) == 0, "mkdir");
+        tails(sized);
+        large();
+    }
+    if (saved > 0)
+        saves(saved);
+    for (r = 0; moved == 0 && sized == 0 && saved == 0 && r < rounds; r++) {
+        if (strstr(cmdline, "cut.locks") != NULL)
+            locks(r, n, every, per, strstr(cmdline, "cut.back") != NULL);
+        else
+            tree(r, n, every, per, strstr(cmdline, "cut.back") != NULL);
+    }
+    if (mix > 0)
+        require(kill(mix, SIGKILL) == 0 && waitpid(mix, NULL, 0) == mix, "end the loop");
+}
+
+/**
  * Mount the volume, the whole of the first disk, run the load that the
  * kernel's arguments name, then unmount the volume and power off. With
- * cut.load=ops it is ops.c's; with `cut.moves=` it is `moves` of that many
- * things; with `cut.sizes=` it is `tails` of that many files and `large`;
- * else `cut.n=` directories a round for `cut.rounds=` rounds, with
- * `cut.every=` between synced files, `cut.group=` directories to the
- * directory above, removed from the last back when `cut.back` is given, the
- * files behind lock files in place of the directories when `cut.locks` is,
- * and the temporary files beside them when `cut.mix` is. With `cut.check` it
- * mounts the volume as it is and no more (`check_mount`). The console does
- * not echo the host's answers, which would split its lines.
+ * cut.load=ops it is ops.c's, else a load of files (`file_load`) of
+ * `cut.n=` directories a round for `cut.rounds=` rounds, `cut.every=` and
+ * `cut.group=`. With `cut.check` it mounts the volume as it is and no more
+ * (`check_mount`). The console does not echo the host's answers, which
+ * would split its lines.
  */
 int main(void)
 {
-    long n, rounds, every, per, moved, sized, r;
-    pid_t mix = -1;
+    long n, rounds, every, per;
     struct termios tty;
     int fd;
 
@@ -685,8 +776,6 @@ int main(void)
     rounds = opt("cut.rounds=", 2);
     every = opt("cut.every=", 50);
     per = opt("cut.group=", GROUP);
-    moved = opt("cut.moves=", 0);
-    sized = opt("cut.sizes=", 0);
     require(n > 0 && rounds > 0 && every > 1 && per > 0, "the load's arguments");
     if (tcgetattr(0, &tty) == 0) {
         tty.c_lflag &= ~(tcflag_t)ECHO;
@@ -697,34 +786,10 @@ int main(void)
                 mount("/dev/disk0", VOLUME, "ext2", 0,
                       strstr(cmdline, "cut.trap") != NULL ? "errors=remount-ro" : NULL) == 0,
             "mount the volume");
-    if (strstr(cmdline, "cut.load=ops") != NULL) {
+    if (strstr(cmdline, "cut.load=ops") != NULL)
         ops_load();
-    } else {
-        require(mkdir(VOLUME "/keep", 0755) == 0 && mkdir(VOLUME "/mix", 0755) == 0, "mkdir");
-        sync();
-        say("ext2cut: ready\n");
-        if (strstr(cmdline, "cut.mix") != NULL) {
-            mix = fork();
-            require(mix >= 0, "fork");
-            if (mix == 0)
-                temporary();
-        }
-        if (moved > 0)
-            moves(moved);
-        if (sized > 0) {
-            require(mkdir(VOLUME "/size", 0755) == 0, "mkdir");
-            tails(sized);
-            large();
-        }
-        for (r = 0; moved == 0 && sized == 0 && r < rounds; r++) {
-            if (strstr(cmdline, "cut.locks") != NULL)
-                locks(r, n, every, per, strstr(cmdline, "cut.back") != NULL);
-            else
-                tree(r, n, every, per, strstr(cmdline, "cut.back") != NULL);
-        }
-        if (mix > 0)
-            require(kill(mix, SIGKILL) == 0 && waitpid(mix, NULL, 0) == mix, "end the loop");
-    }
+    else
+        file_load(n, rounds, every, per);
     sync();
     say("ext2cut: done\n");
     require(umount(VOLUME) == 0, "unmount the volume");

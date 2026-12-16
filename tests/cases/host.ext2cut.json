@@ -166,6 +166,33 @@
       "native": {"plan": "host"}
     },
     {
+      "case_id": "host.ext2cut.saves",
+      "behavior": "a volume of the installed root's features takes three hundred synced files of 2,500 bytes, whose long names fill three blocks of their directory, and each is then saved three times as an editor saves it: the next generation written to the name with .new after it and renamed over the file, with an fsync before the rename in every other save and an fsync of the directory after every seventh, so that the new name lies in the block of the old one or in another; a power cut at any point of the log, and a stop after any write, leaves a volume e2fsck repairs where each file is there from its first sync on with one of its generations whole, its name with .new holds one whole or nothing, and a generation synced before its rename is there under one of its names",
+      "units": ["ext2", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_batch.c", "rach2/sys/fs/ext2_dir.c", "rach2/sys/fs/ext2_file.c", "tests/system/ext2cut/check.py", "tests/system/ext2cut/replay.py", "tests/system/ext2cut/load.c"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext2cut", "saves"], "inputs": {}, "repetitions": 1, "seed": 6315},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the replay's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: the run's log replays onto the volume it started from to the volume it left, which e2fsck -fn finds clean after the load's unmount; and at each cut, up to 8000 of them at points before and after the flushes drawn by the seed 6315, each keeping every write before the last flush and a part of those after it, and at a cut after each write that keeps every write before it, e2fsck -fn finds only what ext2.Readme.md lets a stop leave: free and directory counts, bits marked used that nothing uses, link counts above the names, inodes and empty directories no name reaches and what e2fsck says of their entries, and files whose size or i_blocks is behind their blocks; every file synced before the cut and not changed since is there with its bytes under its name, or, once a move began, under one of the names it had since; and from the cut of its first sync on, each file the load saves is there with the bytes of one of its generations whole, and its name with .new holds one of them whole or nothing", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 900000000, "ceiling_us": 1800000000}, "gap": {"floor_us": 1000000, "initial_us": 900000000, "ceiling_us": 1800000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 805306368, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
       "case_id": "host.ext2cut.ops",
       "behavior": "300 operations each on a volume of the Lenovo's data partition's features, 64 MiB, which QEMU's blklogwrites driver logs on a virtio disk, a guest of 256 MiB and 2 processors: four processes each draw operations from the seed 6315: files written, grown, overwritten in place, truncated and replaced, with a block behind each level of pointer blocks; renames in a directory and between two, over a file and over an empty directory; hard links and the removal of all names but one; short and long symbolic links; extended attributes, four files sharing one attribute block and some of them removed; O_TMPFILE files named or not; files removed while open; directories up to three deep, new ones among them into which synced files and directories move by rename and by link with no sync between; with fsync, fdatasync, a directory's fsync and sync between, two of its directories taking 2 and 3 blocks of names; a power cut at any point of the log, and a stop after any write, leaves a volume e2fsck repairs with no name leading to a free or foreign inode, no block of two owners, every file holding its own bytes or none and every synced file there with its bytes under one of the names it had since it was synced; at its end one process adds 240 files as Nix adds store paths, each behind a lock file whose removal frees a block that ext2 keeps, through a remount read-only and back and a fill of the volume to ENOSPC, which must make the kept frees and take their blocks",
       "units": ["ext2", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_batch.c", "rach2/sys/fs/ext2_dir.c", "rach2/sys/fs/ext2_file.c", "tests/system/ext2cut/check.py", "tests/system/ext2cut/replay.py", "tests/system/ext2cut/load.c", "tests/system/ext2cut/ops.c", "tests/system/ext2cut/cut.h"],

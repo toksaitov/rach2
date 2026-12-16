@@ -32,7 +32,9 @@ by rename or by the removal of its other names, must be there under its old
 name until its move begins, and from then on under that name or the new one,
 until it changes. The tree's load and `moves` name a file by its path; ops.c
 by the first part of its name, which each record of its bytes, of its target
-and of its attributes repeats.
+and of its attributes repeats. A file of `saves`, synced and then saved by
+renames over it, must be there from its first sync on and hold one of its
+generations whole, and its name with `.new` none or one of them.
 
 The replay is checked first: with every write kept, the volume must equal
 disk.img. The first failed cut is then made smaller, its kept writes one at a
@@ -90,6 +92,10 @@ MOST_CUTS = 8000
 
 # The directories that `moves` of load.c makes, beside those of its things.
 MOVES_DIRS = r"/old|/new|/new/\d+(/a(/b)?)?|/old/\d+|/new/\d+/a/b/d"
+# The files of load.c's `saves`, and the generations each is saved in after
+# its first, SAVE_ROUNDS there.
+SAVE = re.compile(r"/save/saved-by-rename\.(\d+)(\.new)?")
+SAVE_ROUNDS = 3
 
 
 def moved_from(i):
@@ -417,6 +423,12 @@ class Reader:
             return [whole, whole[:-1]]
         if re.fullmatch(r"/size/between\.\d+", path):
             return b""
+        m = SAVE.fullmatch(path)
+        if m:
+            i = int(m.group(1))
+            if m.group(2):
+                return [b""] + [pattern("s", g, i) for g in range(1, SAVE_ROUNDS + 1)]
+            return [pattern("s", g, i) for g in range(SAVE_ROUNDS + 1)]
         m = re.fullmatch(r"/(?:old|new)/(x\.)?(\d+)\b.*", path)
         if m:
             i = int(m.group(2))
@@ -490,7 +502,7 @@ class Reader:
                 # e2fsck says so in its own words.
                 continue
             if kind == 0x4000:
-                if not re.fullmatch(r"/lost\+found|/keep|/mix|/size|/t\d+(/\d+(/\d+)?)?|/x|" +
+                if not re.fullmatch(r"/lost\+found|/keep|/mix|/save|/size|/t\d+(/\d+(/\d+)?)?|/x|" +
                                     OPS_DIRS + "|" + MOVES_DIRS, p):
                     self.faults.append("%s is a directory the load makes nowhere" % p)
                     continue
@@ -693,6 +705,7 @@ class Run:
         with open(os.path.join(work, "notes")) as f:
             self.notes = [tuple(line.split()) for line in f]
         self.synced = self.windows()
+        self.saved = self.saved_from()
         self.dirmoves = self.dir_moves()
         self.named = self.named_dirs()
 
@@ -723,6 +736,17 @@ class Run:
                     out.append([out[n][0], names, out[n][2], out[n][3], at + 1,
                                 len(self.entries)])
         return [tuple(w) for w in out]
+
+    def saved_from(self):
+        """For each file of `saves`, by path, the first cut at which it must
+        be there with one of its generations: that of its first sync."""
+        out = {}
+        for note in self.notes:
+            if note[0] == "synced":
+                m = SAVE.fullmatch(note[2])
+                if m and not m.group(2):
+                    out.setdefault(note[2], prefix(self.entries, int(note[5])))
+        return out
 
     def dir_moves(self):
         """For each directory's rename, in order, the entry its note was read
@@ -854,7 +878,7 @@ class Image:
         try:
             faults, synced = judge_image(self.path, self.map, self.run.synced,
                                          self.run.moved_at(cut), cut, self.run.named,
-                                         self.at, self.run.group)
+                                         self.at, self.run.group, self.run.saved)
             self.synced += synced
             return faults
         finally:
@@ -867,11 +891,12 @@ class Image:
         os.unlink(self.path)
 
 
-def judge_image(path, img, synced, moved, cut, named=None, flush=-1, group=GROUP):
+def judge_image(path, img, synced, moved, cut, named=None, flush=-1, group=GROUP, saved=None):
     """The faults of the volume at `path`, `img` its bytes, at cut `cut`,
     `moved` the paths of the directories whose rename began before it:
-    e2fsck's lines a stop may not leave, the files that hold other bytes, and
-    the synced files not there with their bytes; and how many synced files
+    e2fsck's lines a stop may not leave, the files that hold other bytes, the
+    synced files not there with their bytes, and the files of `saves` not
+    there whole from the cut `saved` gives each on; and how many synced files
     the cut had to keep. `named` maps the directories a flush named, by
     inode and generation, to the first such flush, and the image holds every
     write before entry `flush`; the tree's load has `group` directories to a
@@ -918,6 +943,10 @@ def judge_image(path, img, synced, moved, cut, named=None, flush=-1, group=GROUP
             _, got, _, own = found[there[0]]
             faults.append("%s, synced with %d bytes, holds %d bytes %s"
                           % (there[0], size, got, "of another digest" if own else "not its own"))
+    for name, need in (saved or {}).items():
+        if need <= cut and not (name in found and found[name][3]):
+            faults.append("%s, saved by a rename over it, %s"
+                          % (name, "holds no generation whole" if name in found else "is not there"))
     return faults, kept
 
 

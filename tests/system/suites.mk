@@ -1975,21 +1975,23 @@ $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
 # the cache when the removals begin, many files each written behind a lock
 # file, as Nix writes its store, synced files moved by rename and by link into
 # directories made a moment before, synced files cut and made longer again and
-# two files taken past 2 GiB, and four processes drawing every operation whose
+# two files taken past 2 GiB, synced files saved three times each by a new
+# file renamed over them, and four processes drawing every operation whose
 # writes ext2 orders from a seed, then the frees ext2 keeps through a remount,
 # an ENOSPC and a stopped mount, on a volume whose writes and flushes QEMU
 # logs, cut before and after its flushes with the writes after the last flush
-# kept in part, the loads of the operations after each write too, and each cut
-# judged by e2fsck -fn and the bytes of the synced files under the names they
-# had; and the next mount and a fill of a volume one such cut left, which the
-# kernel's check must repair; and on both architectures the next mount of
-# volumes that a stop in a directory's rename left with both its names, or
-# with the new name and the old `..`, also in a directory no name reaches,
-# that nested mkdirs left with a directory no name reaches, and of a directory
-# named below itself, which the check must settle with all they reached, again
-# after a kill in its repair, and of two volumes of damage, at which it must
-# stop. They are the cases of tests/cases/host.ext2cut.json, each a case of
-# tests/system/ext2cut/check.py, whose guest boots the RAM root made below.
+# kept in part, the saves and the loads of the operations after each write
+# too, and each cut judged by e2fsck -fn and the bytes of the synced files
+# under the names they had; and the next mount and a fill of a volume one such
+# cut left, which the kernel's check must repair; and on both architectures
+# the next mount of volumes that a stop in a directory's rename left with both
+# its names, or with the new name and the old `..`, also in a directory no
+# name reaches, that nested mkdirs left with a directory no name reaches, and
+# of a directory named below itself, which the check must settle with all they
+# reached, again after a kill in its repair, and of two volumes of damage, at
+# which it must stop. They are the cases of tests/cases/host.ext2cut.json,
+# each a case of tests/system/ext2cut/check.py, whose guest boots the RAM root
+# made below.
 SOLE_INITS = cgroup2 cgroup2-limits containers devbpf ext2cut fuse fuse-cache fuse-io fuse-uring \
              overlay uring virtiofs virtiofs-store virtiofs-write
 SOLE_GUESTS = $(addprefix $(ARCH_BUILD)/utils/sbin/,$(SOLE_INITS:%=%-guest) containers-probe)
