@@ -22,6 +22,7 @@
 #include "../klog.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
+#include "../mm/kheap.h"
 #include "../timer.h"
 
 /* The first interface's configuration, the SLIRP network until the boot line
@@ -532,64 +533,148 @@ static void addr_erase_extra(struct netdev *nd, int i)
 }
 
 /* The IPv4 settings of `all`, of `default` and of each slot's interface,
- * whose index `conf4_index` keeps; `set` has a bit for each key written to
- * the interface itself. */
+ * whose index and namespace `conf4_index` and `conf4_ns_at` keep; `set` has
+ * a bit for each key written to the interface itself. */
 struct conf4 {
     int32_t v[NETCONF4_CONF_KEYS];
     uint32_t set;
 };
 
-static struct conf4 conf4_all, conf4_default, conf4_ifs[NETDEV_MAX + 1];
-static int conf4_index[NETDEV_MAX + 1];
+/* The `all` and `default` of one network namespace, as Linux keeps them in
+ * each namespace's devconf_all and devconf_dflt, and the settings of its own
+ * `lo`, which holds no slot: the first namespace's in `conf4_first`, each
+ * other's on the list `conf4_others` from its start (`netconf_ns_start`) to
+ * its end. */
+struct conf4_ns {
+    const struct netns *ns;
+    struct conf4 all, dflt, lo;
+    struct conf4_ns *next;
+};
 
-/** The settings of `nd`, `default`'s for an interface new to its slot;
- * NULL for NULL or a slot past the table. */
+static struct conf4_ns conf4_first, *conf4_others;
+static struct conf4 conf4_ifs[NETDEV_MAX + 1];
+static int conf4_index[NETDEV_MAX + 1];
+static const struct netns *conf4_ns_at[NETDEV_MAX + 1];
+
+/** The `all` and `default` of the network namespace `ns`, NULL for the
+ * first; NULL for one whose start found no memory for them. */
+static struct conf4_ns *conf4_ns_of(const struct netns *ns)
+{
+    struct conf4_ns *c;
+
+    if (!ns) {
+        return &conf4_first;
+    }
+    for (c = conf4_others; c && c->ns != ns; c = c->next) {
+    }
+    return c;
+}
+
+int netconf_ns_start(const struct netns *ns)
+{
+    struct conf4_ns *c = kmalloc(sizeof(*c));
+
+    if (!c) {
+        return -ENOBUFS;
+    }
+    c->ns = ns;
+    c->all = conf4_first.all;
+    c->dflt = conf4_first.dflt;
+    c->lo = c->dflt;
+    c->lo.set = 0;
+    c->next = conf4_others;
+    conf4_others = c;
+    return 0;
+}
+
+void netconf_ns_gone(const struct netns *ns)
+{
+    struct conf4_ns **at, *c;
+
+    for (at = &conf4_others; (c = *at) != 0; at = &c->next) {
+        if (c->ns == ns) {
+            *at = c->next;
+            kfree(c);
+            return;
+        }
+    }
+}
+
+/** The settings of `nd`, its namespace's `default`'s for an interface new to
+ * its slot or come from another namespace, as Linux makes an in_device
+ * afresh after a move, and its namespace's for a namespace's own `lo`; NULL
+ * for NULL or a slot past the table. */
 static struct conf4 *conf4_of(const struct netdev *nd)
 {
     int slot = netdev_slot(nd) - 1;
+    struct conf4_ns *ns;
 
+    if (nd && nd->loopback && nd->ns) {
+        ns = conf4_ns_of(nd->ns);
+        return ns ? &ns->lo : 0;
+    }
     if (!nd || slot < 0 || slot > NETDEV_MAX) {
         return 0;
     }
-    if (conf4_index[slot] != nd->index) {
-        conf4_ifs[slot] = conf4_default;
+    if (conf4_index[slot] != nd->index || conf4_ns_at[slot] != nd->ns) {
+        ns = conf4_ns_of(nd->ns);
+        if (ns) {
+            conf4_ifs[slot] = ns->dflt;
+        } else {
+            k_memset(&conf4_ifs[slot], 0, sizeof(conf4_ifs[slot]));
+        }
         conf4_ifs[slot].set = 0;
         conf4_index[slot] = nd->index;
+        conf4_ns_at[slot] = nd->ns;
     }
     return &conf4_ifs[slot];
 }
 
-/** The settings `which` names, or NULL for no interface of that index. */
+/** The settings `which` names in the caller's network namespace, or NULL
+ * for no interface of that index there. */
 static struct conf4 *conf4_which(int which)
 {
+    struct conf4_ns *ns = conf4_ns_of(net_ns_here());
+
     if (which == NETCONF4_CONF_ALL) {
-        return &conf4_all;
+        return ns ? &ns->all : 0;
     }
     if (which == NETCONF4_CONF_DEFAULT) {
-        return &conf4_default;
+        return ns ? &ns->dflt : 0;
     }
-    return which >= 1 ? conf4_of(netdev_by_index(which)) : 0;
+    return which >= 1 ? conf4_of(netdev_seen_by_index(which)) : 0;
 }
 
 int netconf4_conf_get(int which, int key, int32_t *value)
 {
     struct conf4 *c;
+    uint32_t lock;
 
     if (key < 0 || key >= NETCONF4_CONF_KEYS) {
         return -EINVAL;
     }
+    lock = net_lock();
     c = conf4_which(which);
-    if (!c) {
-        return -ENODEV;
+    if (c) {
+        *value = c->v[key];
     }
-    *value = c->v[key];
-    return 0;
+    net_unlock(lock);
+    return c ? 0 : -ENODEV;
 }
 
+/**
+ * A write of `all`'s forwarding that changes it is Linux's
+ * inet_forward_change: `default` and every interface of the namespace take
+ * the value. A write of `default`'s forwarding reaches no interface, as
+ * devinet_sysctl_forward leaves them, and a write of another setting of
+ * `default` reaches each interface whose own value was never written.
+ */
 int netconf4_conf_set(int which, int key, int32_t value)
 {
+    const struct netns *here = net_ns_here();
     struct conf4 *c;
     uint32_t lock;
+    int32_t old;
     int i;
 
     if (key < 0 || key >= NETCONF4_CONF_KEYS) {
@@ -601,11 +686,24 @@ int netconf4_conf_set(int which, int key, int32_t value)
         net_unlock(lock);
         return -ENODEV;
     }
+    old = c->v[key];
     c->v[key] = value;
     c->set |= 1u << key;
-    if (which == NETCONF4_CONF_DEFAULT) {
+    if (key == NETCONF4_FORWARDING && which == NETCONF4_CONF_ALL && old != value) {
+        conf4_ns_of(here)->dflt.v[key] = value;
         for (i = 0; i < netdev_listed(); i++) {
-            struct conf4 *d = conf4_of(netdev_at(i));
+            struct netdev *nd = netdev_at(i);
+            struct conf4 *d = nd->ns == here ? conf4_of(nd) : 0;
+
+            if (d) {
+                d->v[key] = value;
+                d->set |= 1u << key;
+            }
+        }
+    } else if (which == NETCONF4_CONF_DEFAULT && key != NETCONF4_FORWARDING) {
+        for (i = 0; i < netdev_listed(); i++) {
+            struct netdev *nd = netdev_at(i);
+            struct conf4 *d = nd->ns == here ? conf4_of(nd) : 0;
 
             if (d && !(d->set & (1u << key))) {
                 d->v[key] = value;
@@ -616,13 +714,22 @@ int netconf4_conf_set(int which, int key, int32_t value)
     return 0;
 }
 
+int netconf4_forwarding(const struct netdev *nd)
+{
+    const struct conf4 *c = conf4_of(nd);
+
+    return c && c->v[NETCONF4_FORWARDING] != 0;
+}
+
 /** Whether a primary of `nd` that goes promotes its first secondary:
  * promote_secondaries not 0 on `nd` or in `all`. */
 static int promotes(const struct netdev *nd)
 {
     const struct conf4 *c = conf4_of(nd);
+    const struct conf4_ns *ns = conf4_ns_of(nd->ns);
 
-    return conf4_all.v[NETCONF4_PROMOTE_SECONDARIES] || (c && c->v[NETCONF4_PROMOTE_SECONDARIES]);
+    return (ns && ns->all.v[NETCONF4_PROMOTE_SECONDARIES]) ||
+           (c && c->v[NETCONF4_PROMOTE_SECONDARIES]);
 }
 
 /**

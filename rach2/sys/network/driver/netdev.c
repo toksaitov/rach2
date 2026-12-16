@@ -332,7 +332,7 @@ static uint32_t source_locked(const struct netdev *nd, uint32_t hop, int scope)
     if (first)
         return first;
     for (i = 0; i < netdev_count(); i++) {
-        first = select_any(netdev_at(i), scope);
+        first = netdev_at(i)->ns == nd->ns ? select_any(netdev_at(i), scope) : 0;
         if (first)
             return first;
     }
@@ -875,6 +875,8 @@ void netdev_ns_gone(const struct netns *ns)
     flags = net_lock();
     netdev_route_ns_gone(ns);
     net_rule_ns_gone(ns);
+    netconf_ns_gone(ns);
+    nd6_ns_gone(ns);
     nd = netif_lo_of(ns);
     if (nd) {
         netdev_addr_free(nd);

@@ -13,6 +13,7 @@
 #include "netif.h"
 #include "net.h"
 #include "netconf.h"
+#include "ip6/nd6.h"
 #include "rule.h"
 #include "driver/netdev.h"
 #include "arp/arp.h"
@@ -203,6 +204,15 @@ struct netdev *netif_ns_lo_new(const struct netns *ns)
         nd->ns = ns;
         flags = net_lock();
         if (net_rule_ns_start(ns) != 0) {
+            kfree(nd);
+            nd = 0;
+        } else if (netconf_ns_start(ns) != 0) {
+            net_rule_ns_gone(ns);
+            kfree(nd);
+            nd = 0;
+        } else if (nd6_ns_start(ns) != 0) {
+            netconf_ns_gone(ns);
+            net_rule_ns_gone(ns);
             kfree(nd);
             nd = 0;
         }
