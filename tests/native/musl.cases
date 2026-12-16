@@ -126,4 +126,5 @@ case musl/wchanmusl ids:1000 -- musl/wchanmusl
 case musl/pidfdmusl -- musl/pidfdmusl
 case musl/privatefilemusl -- musl/privatefilemusl
 case musl/splicesockmusl -- musl/splicesockmusl
+case musl/synthmntmusl -- musl/synthmntmusl
 case musl/wakelatmusl alone -- musl/wakelatmusl 64 3

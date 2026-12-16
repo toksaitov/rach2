@@ -50,6 +50,7 @@ struct vfs_name;
 struct vfs_mount;
 static struct vfs_name *procfs_exe_entry(int pid, int use_real);
 struct synth_owner;
+struct synth_view;
 static int procfs_lookup_owner(const struct vpath *vp);
 static void procfs_owner_chown(const struct vpath *vp, const struct synth_owner *held, uint32_t uid,
                                uint32_t gid);
@@ -68,7 +69,8 @@ static int procfs_readlink_exe(int pid, char *buf, int cap);
 static int procfs_exe_name(int pid, char *buf, int cap);
 static int procfs_readlink_dir(int pid, int root, char *buf, int cap);
 static int procfs_exe_file(int pid, struct vfs_ref *out, int use_real);
-static int procfs_nth_pid(int n, uint32_t pidns_ino);
+static int procfs_nth_pid(int n, const struct synth_view *v);
+static int procfs_hides(const struct synth_view *v, int pid, uint32_t least, int use_real);
 static uint32_t procfs_ino_dir(void);
 static uint32_t procfs_ino_cmdline(void);
 static uint32_t procfs_ino_netdir(void);
@@ -467,7 +469,23 @@ void net_unlock(uint32_t flags)
 /** No mount here is made from a node of /dev, so a mount's device is its
  * synthetic number (`procfs_mount_dev`), which compares the mount's type
  * with these. */
-const struct vfs_type vfs_devfs_type, vfs_procfs_type, vfs_sysfs_type;
+const struct vfs_type vfs_devfs_type, vfs_devpts_type, vfs_procfs_type, vfs_sysfs_type;
+
+/** The device of every devpts: no row mounts one. */
+uint32_t pts_dev(int id)
+{
+    (void)id;
+    return 0;
+}
+
+/** The view of a mount: the system's, since no row mounts devpts. */
+const struct synth_view *vfs_synth_view(const struct vfs_mount *mnt)
+{
+    static const struct synth_view none;
+
+    (void)mnt;
+    return &none;
+}
 
 /** The proc cwd in the descriptor row carries its owner as its node. */
 const struct synth_owner *vfs_proc_dir_owner(const struct vfs_ref *ref)
@@ -2248,12 +2266,12 @@ static void descriptor_search_ids(void)
         view.parent = &init_pidns;
         process.pidns = &view;
         process.nspid[1] = 1;
-        sd.pidns_ino = vp.pidns_ino = view.c.inum;
+        sd.view.pidns_ino = vp.view.pidns_ino = view.c.inum;
         vp.pid = 1;
         check(procfs_resolve_id(&vp) == 7 && procfs_dir_coords(&sd, &pid, &tid) == 0 && pid == 1,
               "the mounted namespace supplies the name of a held target");
         process.pidns = old;
-        sd.pidns_ino = 0;
+        sd.view.pidns_ino = 0;
     }
     process.serial++;
     check(procfs_fdinfo_access(&e, 0) == -ESRCH, "a reused PID has no claim on a held inode");

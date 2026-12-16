@@ -24,7 +24,7 @@ endif
 
 $(HOST_FIXTURE_PREFIX)/chown-sources/chown_plan.inc: rach2/sys/fs/vfs.h rach2/sys/lib/kerrno.h rach2/sys/proc/process.h rach2/sys/syscall_fs.c $(HOST_EXTRACT)
 	@mkdir -p $(@D)
-	$(HOST_EXTRACT) $@ -f rach2/sys/fs/vfs.h '#define VFS_SET_' 'struct vfs_stat' -f rach2/sys/lib/kerrno.h '#define EPERM' -f rach2/sys/proc/process.h '#define proc_privileged|PROC_FS|proc_fs' -f rach2/sys/syscall_fs.c cred_fs_privileged cred_in_suppl cred_in_group chown_setid_bits write_setid_bits chown_rule vfs_chown_plan
+	$(HOST_EXTRACT) $@ -f rach2/sys/fs/vfs.h '#define VFS_SET_' 'struct vfs_stat' -f rach2/sys/lib/kerrno.h '#define EPERM' -f rach2/sys/proc/process.h '#define proc_privileged|PROC_FS|proc_fs' -f rach2/sys/syscall_fs.c cred_in_suppl cred_in_group chown_setid_bits write_setid_bits chown_rule vfs_chown_plan
 
 $(HOST_FIXTURE_PREFIX)/chown: tests/host/fixtures/chown_plan.c $(HOST_FIXTURE_PREFIX)/chown-sources/chown_plan.inc $(HOST_EXTRACT) rach2/sys/fs/vfs.h rach2/sys/lib/kerrno.h rach2/sys/proc/process.h rach2/sys/syscall_fs.c $(HOST_KERNEL_FIXTURE_INPUTS)
 	@mkdir -p $(HOST_FIXTURE_PREFIX)/chown-sources

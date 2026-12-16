@@ -22,7 +22,7 @@ enum vnode_kind {
     VNODE_DEV_DIR,       /* /dev */
     VNODE_DEV,           /* /dev/<name>: a character device */
     VNODE_PTS_DIR,       /* /dev/pts: the pty slave directory */
-    VNODE_PTS,           /* /dev/pts/N: a pty slave (pts_index = N) */
+    VNODE_PTS,           /* /dev/pts/N: a pty slave, or the ptmx of a devpts mount */
     VNODE_PROC_DIR,      /* /proc */
     VNODE_PROC_PID,      /* /proc/<pid> (or /proc/self) */
     VNODE_PROC_FD_DIR,   /* /proc/<pid>/fd */
@@ -219,6 +219,24 @@ static __inline__ int synth_dir_of_proc(int kind)
            kind == VNODE_PROC_TASK_DIR || kind == VNODE_PROC_NS_DIR;
 }
 
+/* What hidepid= of a mount of proc hides of another user's processes
+ * (`struct synth_view`), the values Linux's has. */
+#define PROC_HIDE_OFF        0u
+#define PROC_HIDE_NOACCESS   1u /* what is in their directories */
+#define PROC_HIDE_INVISIBLE  2u /* the directories too */
+#define PROC_HIDE_PTRACEABLE 4u /* any directory the caller may not trace */
+
+/* What one mount of proc or devpts shows, by its options and by who mounted
+ * it, which a lookup on the mount gives each classified path. All 0 for a
+ * path looked up on no mount, and for /dev and /sys. */
+struct synth_view {
+    uint32_t pidns_ino; /* proc: the number of its PID namespace */
+    uint32_t hidepid;   /* proc: PROC_HIDE_* */
+    uint32_t hide_gid;  /* proc: the group from which hidepid hides nothing */
+    uint32_t only_pids; /* proc: subset=pid, the processes alone */
+    int pts;            /* devpts: its instance (pty.h) */
+};
+
 /*
  * A classified path: its kind, and the coordinates of its node, each
  * meaningful for the kinds its comment names. A VNODE_ENOTDIR path keeps
@@ -234,7 +252,7 @@ struct vpath {
     int pid;        /* VNODE_PROC_*: SYNTH_PID_SELF for /proc/self */
     int procfd;     /* PROC_FD_LINK, PROC_FDINFO: the descriptor number; NS_LINK: the kind */
     int procfile;   /* PROC_FILE, NET_FILE, SYSVIPC: SYNTH_PROC_*; SYS_FILE: the attribute */
-    int pts_index;  /* VNODE_PTS: the pty slave number N in /dev/pts/N */
+    int pts_index;  /* VNODE_PTS: the node (`pts_node_at`), N in the system's /dev/pts/N */
     int tid;        /* VNODE_PROC_*: TID in /proc/<pid>/task/TID, SYNTH_PID_SELF
                      * for /proc/thread-self, or 0 */
     int sysent;     /* VNODE_PROC_SYS_*: the entry of the /proc/sys table; VNODE_SYS_*: the node */
@@ -243,7 +261,7 @@ struct vpath {
     int sysreg;     /* VNODE_SYS_LINK: the registered link (sysfs.h) the path ends on, or 0 */
     int links;      /* VNODE_SYS_*: the registered links the path went through, which
                      * count among a walk's links (VFS_LINK_MAX) */
-    uint32_t pidns_ino; /* PID namespace number of the proc mount */
+    struct synth_view view;
 };
 
 /** Whether `vp` is one of the text links to the caller in /proc's root:
@@ -256,6 +274,11 @@ static __inline__ int synth_self_link(const struct vpath *vp)
     }
     return vp->tid == 0 ? 1 : vp->tid == SYNTH_PID_SELF ? 2 : 0;
 }
+
+/** Whether the entry of /proc's root that `name` begins with, up to a slash
+ * or its end, is one a mount with subset=pid shows: a process's directory,
+ * `self` or `thread-self`. */
+int synth_proc_of_pids(const char *name);
 
 /**
  * Classify `path`, with or without its leading slash and with `.` and `..`
@@ -342,7 +365,7 @@ struct synth_dir {
     int pid;
     int used; /* 1 from its allocation; nothing reads it */
     int tid;
-    uint32_t pidns_ino;     /* namespace of the mounted proc root */
+    struct synth_view view; /* the mount's, as the open found it */
     struct synth_owner own; /* a /proc/PID/fd, fdinfo or task directory's
                                owner, which fstat and fchdir read */
 };

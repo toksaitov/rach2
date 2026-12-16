@@ -1279,6 +1279,12 @@ int vfs_root_over_image(const struct vfs_type *type, struct block_device *dev, c
  * order /proc/filesystems lists them in. */
 const struct vfs_type *vfs_type_at(int idx);
 
+/** The instance of devpts (pty.h) mounted at `pts` in the directory `dir`,
+ * which an open of a ptmx there takes its pair from, as Linux's `path_pts`
+ * finds it; or 0, the system's, when none is. Not under a mount's lock: the
+ * walk may sleep. */
+int vfs_pts_beside(const struct vfs_ref *dir);
+
 /* The most types `vfs_register_type` adds to the built-in ones. */
 #define VFS_REGISTERED_TYPES 16
 
@@ -2237,6 +2243,7 @@ extern const struct vfs_type vfs_krffs_type;
 extern const struct vfs_type vfs_devfs_type;
 extern const struct vfs_type vfs_procfs_type;
 extern const struct vfs_type vfs_sysfs_type;
+extern const struct vfs_type vfs_devpts_type;
 extern const struct vfs_type vfs_debugfs_type;
 
 /* The permanent mounts, entries 0 to VFS_PERMANENT - 1: the root, /dev,
@@ -2246,6 +2253,11 @@ extern const struct vfs_type vfs_debugfs_type;
  * /sys/kernel/debug, nameless in /sys and entered by the names
  * kernel/debug. Their records stay when umount2 takes them from view. */
 #define VFS_PERMANENT 8
+
+struct synth_view;
+/** What the synthetic file system that `mnt` shows was mounted to show
+ * (synthfs.h). */
+const struct synth_view *vfs_synth_view(const struct vfs_mount *mnt);
 
 /**
  * Mount a new file system of `t` at `path` inside /sys, a nameless mount
