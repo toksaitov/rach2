@@ -598,16 +598,32 @@ in
           restartIfChanged = false;
         };
 
-        # A boot is good only while seat0 serves the login window or a
-        # session, as desktop-seat starts one, unless its line asks for the
-        # console or the machine has no graphics card for a seat.
+        # A boot is good only while the session in front of seat0 is the
+        # login window's or a desktop's, as desktop-seat starts one, and has
+        # left the mark that its window is on the screen: the file
+        # rach2-shown.ID, ID being the session's, in its account's runtime
+        # directory. The login window leaves it once it has drawn itself
+        # (greeter.py), and a desktop once its panel has loaded (rach2-xfce).
+        # A boot whose line asks for the console, or a machine with no
+        # graphics card for a seat, has no such session.
         rach2.health.checks.desktop = ''
           grep -qw rach2.desktop=console /proc/cmdline && return 0
           set -- /dev/dri/card*
           [ -e "$1" ] || return 0
-          [ -n "$(systemctl list-units --plain --no-legend --state=active \
-            desktop-greeter.service 'desktop-session@*.service')" ] || {
-            echo "seat0 has neither the login window nor a session"
+          s=$(loginctl show-seat seat0 --property=ActiveSession --value) || return 1
+          [ -n "$s" ] || { echo "seat0 shows no session"; return 1; }
+          service=$(loginctl show-session "$s" --property=Service --value) || return 1
+          case $service in
+            desktop-greeter) what="the login window" ;;
+            desktop-session) what="the desktop" ;;
+            *)
+              echo "seat0 shows session $s of $service, neither the login window nor a desktop"
+              return 1
+              ;;
+          esac
+          uid=$(loginctl show-session "$s" --property=User --value) || return 1
+          [ -e "/run/user/$uid/rach2-shown.$s" ] || {
+            echo "$what, session $s in front of seat0, has not shown its window"
             return 1
           }
         '';

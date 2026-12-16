@@ -134,8 +134,13 @@ through PAM;
 the same account over SSH, with a key made for this boot, against the
 machine's host keys;
 .It Li extra_desktop
-with the desktop, seat0 shows the login window or a session, unless the
-kernel's line has
+with the desktop, the session in front of seat0 is the login window's or a
+desktop's, and has left the file
+.Pa rach2-shown. Ns Ar ID ,
+.Ar ID
+being the session's, in its account's runtime directory: the login window once
+it has drawn itself, a desktop once its panel has loaded.
+This check passes at once when the kernel's line has
 .Ql rach2.desktop=console
 or the machine has no graphics card;
 .It Li extra_ Ns Ar NAME
