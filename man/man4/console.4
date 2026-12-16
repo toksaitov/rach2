@@ -456,9 +456,21 @@ then reports, and
 .Dv KDSKBMODE
 sets, the mode that returns.
 .Pp
-The console takes them back when the last open file of the card is
+The console takes them back after the last open file of the card is
 closed, whether its program closes it or exits, by a signal or not, as
-Linux's fbdev emulation does.
+Linux's fbdev emulation does; files of the card's render node, which
+cannot set a mode, count for nothing.
+The return comes in two steps.
+At the close the console lights the card's displays on a black screen at
+once, and two seconds later it draws its text and gives back
+.Pa /fb
+and the keyboard, which stays in
+.Dv K_OFF
+until then, so that a program that passes the card to the next, as a
+login window passes it to the desktop, shows nothing of the console
+between them.
+A program that becomes the card's master within the two seconds, by
+opening the card, calls the return off and has the screen at once.
 .Dv DRM_IOCTL_DROP_MASTER ,
 or the close of the master's file while another file of the card stays
 open, gives nothing back: the screen stays as the program left it.
