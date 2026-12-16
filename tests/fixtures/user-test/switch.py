@@ -20,7 +20,8 @@ of system-path's build, the first build after system-path's links are made
 and the activation, and end at the end; the processor time of the whole
 machine in the kernel and in programs, and its idle time, from /proc/stat; the
 disk's flushes, writes and reads from QEMU's counters; and the host's load
-meanwhile. With -p on Rach2 it also has the kernel profile every tick in
+meanwhile, with the share of the time the host's disk that holds DIR was busy
+and its flushes a second, from /proc/diskstats. With -p on Rach2 it also has the kernel profile every tick in
 kernel mode, debugfs's bkl/profile, and count the big lock's holds,
 bkl/calls, from one boundary of the intervals to the next, and keeps both in
 DIR/profile.N, N the interval's number.
@@ -178,12 +179,15 @@ def guest(machine):
 
 
 class Host(threading.Thread):
-    """Read the host's load and processors every five seconds."""
+    """Read the host's load, its processors and the disk that holds `path`
+    every five seconds."""
 
-    def __init__(self):
+    def __init__(self, path):
         super().__init__(daemon=True)
+        st = os.stat(path)
+        self.device = (os.major(st.st_dev), os.minor(st.st_dev))
         self.loads = []
-        self.first = self.read()
+        self.first = self.read() + (self.disk(), time.monotonic())
         self.last = self.first
         self.running = True
 
@@ -194,20 +198,37 @@ class Host(threading.Thread):
             numbers = [int(n) for n in f.readline().split()[1:]]
         return sum(numbers) - numbers[3] - numbers[4], sum(numbers)
 
+    def disk(self):
+        """The disk's milliseconds with requests in flight and its flushes,
+        from /proc/diskstats, or None when it has no line there."""
+        with open("/proc/diskstats", encoding="ascii") as f:
+            for line in f:
+                words = line.split()
+                if (int(words[0]), int(words[1])) == self.device:
+                    return int(words[12]), int(words[18]) if len(words) > 18 else 0
+        return None
+
     def run(self):
         while self.running:
             with open("/proc/loadavg", encoding="ascii") as f:
                 self.loads.append(float(f.read().split()[0]))
-            self.last = self.read()
+            self.last = self.read() + (self.disk(), time.monotonic())
             time.sleep(5)
 
     def figures(self):
-        """The mean of the 1-minute load and the share of the processors busy."""
+        """The mean of the 1-minute load, the share of the processors busy,
+        and the share of the time the disk had requests in flight and its
+        flushes a second."""
         self.running = False
         busy = self.last[0] - self.first[0]
         total = self.last[1] - self.first[1]
-        return {"load": round(sum(self.loads) / max(len(self.loads), 1), 1),
-                "busy": round(busy / max(total, 1), 2), "threads": os.cpu_count()}
+        result = {"load": round(sum(self.loads) / max(len(self.loads), 1), 1),
+                  "busy": round(busy / max(total, 1), 2), "threads": os.cpu_count()}
+        seconds = self.last[3] - self.first[3]
+        if self.first[2] and self.last[2] and seconds > 0:
+            result["disk_busy"] = round((self.last[2][0] - self.first[2][0]) / 1000 / seconds, 2)
+            result["disk_flushes"] = round((self.last[2][1] - self.first[2][1]) / seconds)
+        return result
 
 
 def mark(line, seen):
@@ -322,7 +343,7 @@ def main(args):
         machine.start()
         time.sleep(REST)
         result["uname"] = machine.ssh("uname -r").strip()
-        host = Host()
+        host = Host(state)
         host.start()
         before = (guest(machine), disk(machine))
         snaps = {"start": before}
