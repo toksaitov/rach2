@@ -27,6 +27,7 @@ let
       ../../tests/system/rdp/clients/memory.nix
       ../../tests/system/rdp/clients/xfce.nix
       ../../tests/system/installed-desktop/everyday.nix
+      ../../tools/nix/space.sh
       ../../utils
       ../../vendor/gnu/desktop
       ../../vendor/gnu/desktops/xfce
