@@ -262,6 +262,8 @@ A record is there and cannot be read, or holds what
 would not start.
 The command ends before it changes a record or a pin, since a record taken for
 missing would have the others changed by it.
+.It rach2-generation: the record NAME could not be removed
+The record is there, or its removal is not on the disk, and its pin stays.
 .It rach2-generation: the pin NAME could not be removed
 The record is gone, and the pin keeps its generation from the garbage
 collector until the next command removes it.
