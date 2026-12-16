@@ -1,6 +1,6 @@
 # The installed RDP listener
 
-`check.py` boots the installed system with the RDP service, the local greeter and a root in memory. `memory.nix` creates a disposable account, enrols it with a randomly generated RDP password and makes a test TLS certificate. The client forwards the guest's loopback port through SSH and pins that certificate.
+`check.py` boots the installed system with the RDP service, the local greeter and a root in memory. `memory.nix` creates a disposable account, enrols it with a randomly generated RDP password and makes a test TLS certificate. `xfce.nix` uses the same fixture with the private Xfce desktop. The client forwards the guest's loopback port through SSH and pins that certificate.
 
 ## Running
 
@@ -8,11 +8,13 @@ On the testing host, from the top of the tree:
 
 ```sh
 make ARCH=x86_64 nix-desktop NIX_MODULES="[ $PWD/tests/system/rdp/clients/memory.nix ]"
-nix-build -E '(import (import ./nix/lock) { system = "x86_64-linux"; }).callPackage ./nix/rdp-server/package.nix { }' -A tools -o build/rdp-nix
-python3 -I -u tests/system/rdp/clients/check.py build/rdp-nix-tools/bin/rdp-probe
+tools=$(nix-build --no-out-link -E '(import (import ./nix/lock) { system = "x86_64-linux"; }).callPackage ./nix/rdp-server/package.nix { }' -A tools)
+python3 -I -u tests/system/rdp/clients/check.py "$tools/bin/rdp-probe"
 ```
 
 The probe waits for the displayed frame and the selected channels. The check refuses a wrong password, a locked account, an expired account and a `nologin` account. The restored account types Russian and Kyrgyz text, copies it to the client and plays a tone. After killing that connection's process, the check opens a new SSH connection and verifies that the existing one and the remote user's work survived. It also checks that clients which decline AVC or the graphics pipeline see the same picture. It boots the same disk again and connects with the original certificate and enrolment. The guest powers off at the end of the run.
+
+To check Xfce, build with `xfce.nix` and add `xfce` after the probe's path. The probe types into Mousepad, copies its unsaved text in both directions, plays a tone through the private session's audio sink, and resizes the headless output. The local greeter stays up.
 
 ### Other clients
 
