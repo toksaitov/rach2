@@ -400,6 +400,11 @@ static void session_dispatch(struct conn *c, struct rdp_msg *m)
             conn_log(c, "a frame that cannot be mapped");
             c->bye = RDP_BYE_ERROR;
         }
+        /* A whole frame after a request for the picture again is that
+         * picture; a change that came first ended the sharpening. */
+        c->frame.pass = c->sharpen_asked && (c->frame.f.flags & RDP_FRAME_FULL) &&
+                        !(c->frame.f.flags & RDP_FRAME_RESIZE);
+        c->sharpen_asked = 0;
         c->requested = 0;
         break;
     case RDP_MSG_CURSOR:
@@ -807,6 +812,14 @@ static DWORD loop_timeout(struct conn *c, uint64_t blocked_since)
         if (c->next_frame_ns > now && c->next_frame_ns - now < wait)
             wait = c->next_frame_ns - now;
     }
+    if (c->activated && !c->sharpen_asked && !c->frame.lent && !c->suppressed) {
+        uint64_t s = video_sharpen_ns(c, now);
+
+        if (s == 0 && c->next_frame_ns > now)
+            s = c->next_frame_ns - now;
+        if (s < wait)
+            wait = s;
+    }
     return (DWORD)(wait / 1000000ULL) + 1;
 }
 
@@ -814,7 +827,9 @@ static DWORD loop_timeout(struct conn *c, uint64_t blocked_since)
  * Send the lent frame if the client can take it, else give it back unsent,
  * and ask the session for the next one when the client can take that. A
  * frame the encoder skipped is given back too, and its damage is asked for
- * again a frame's time later, whether or not anything new changes.
+ * again a frame's time later, whether or not anything new changes. Once the
+ * picture stands still and what the client shows of it is coarse, ask for
+ * the picture again, which the session sends at once, whole, to sharpen it.
  */
 static void pump_frames(struct conn *c)
 {
@@ -822,7 +837,7 @@ static void pump_frames(struct conn *c)
     int can = c->activated && !c->suppressed && video_can_send(c);
 
     if (c->frame.lent) {
-        int r = can ? video_send(c, &c->frame.f) : -EAGAIN;
+        int r = can ? video_send(c, &c->frame.f, c->frame.pass) : -EAGAIN;
 
         if (r == -EAGAIN)
             c->graphics.frames_dropped++;
@@ -839,6 +854,15 @@ static void pump_frames(struct conn *c)
         if (conn_send_session(c, RDP_MSG_REQUEST, &q, sizeof(q)) == 0) {
             c->requested = 1;
             c->want_full = 0;
+        }
+    }
+    if (c->activated && !c->suppressed && !c->sharpen_asked && !c->frame.lent &&
+        now >= c->next_frame_ns && video_sharpen_ns(c, now) == 0) {
+        struct rdp_msg_request q = {.full = 1};
+
+        if (conn_send_session(c, RDP_MSG_REQUEST, &q, sizeof(q)) == 0) {
+            c->requested = 1;
+            c->sharpen_asked = 1;
         }
     }
 }
