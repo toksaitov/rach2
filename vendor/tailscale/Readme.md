@@ -81,7 +81,7 @@ Change `VERSION`, `RELEASED` and both digests in `build_tailscale.sh`, and take 
 * Whoever holds the stick can read the node's keys, since FAT and exFAT keep no owners and the volume is not encrypted. Remove a lost stick's machine from the tailnet.
 * In userspace mode the system's own programs reach a peer only through `tailscale nc` or the proxies on 127.0.0.1 port 1055, and Dropbear sees every peer as 127.0.0.1.
 * Nothing starts the daemon on the GNU root, where it has not been run.
-* The test's connections all go through a relay. A direct UDP path, a real tailnet and a real machine have not been tried.
+* The tests use a private control server and QEMU guests.
 
 ## Tests
 

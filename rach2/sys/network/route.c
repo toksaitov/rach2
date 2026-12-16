@@ -485,6 +485,60 @@ static struct netdev *route_lookup(const struct netns *ns, uint32_t dst, int ifi
     return out;
 }
 
+struct netdev *netdev_route_input(uint32_t dst, uint32_t src, int iif, uint32_t mark,
+                                  struct netdev_rt *best)
+{
+    uint32_t flags = net_lock();
+    struct net_rule_walk walk;
+    struct net_flow fl;
+    struct netdev_rt r;
+    struct netdev *out = 0;
+    uint8_t to[4], from[4];
+    int rc;
+
+    netdev_route_lookups++;
+    k_memset(best, 0, sizeof(*best));
+    to[0] = (uint8_t)(dst >> 24);
+    to[1] = (uint8_t)(dst >> 16);
+    to[2] = (uint8_t)(dst >> 8);
+    to[3] = (uint8_t)dst;
+    from[0] = (uint8_t)(src >> 24);
+    from[1] = (uint8_t)(src >> 16);
+    from[2] = (uint8_t)(src >> 8);
+    from[3] = (uint8_t)src;
+    k_memset(&fl, 0, sizeof(fl));
+    fl.ns = ip_ns;
+    fl.family = NET_RULE_V4;
+    fl.dst = to;
+    fl.src = from;
+    fl.mark = mark;
+    fl.iif = iif;
+    walk.pos = 0;
+    while ((rc = net_rule_next(&fl, &walk)) > 0) {
+        if (!table_best(ip_ns, walk.table, dst, 0, &r) || r.type == NETDEV_RTN_THROW ||
+            prefix_len(r.mask) <= walk.suppress_prefixlen) {
+            continue;
+        }
+        if (r.type == NETDEV_RTN_UNICAST) {
+            *best = r;
+            out = dev_of(ip_ns, r.ifindex);
+        } else {
+            best->type = r.type;
+        }
+        break;
+    }
+    if (rc < 0) {
+        best->type = rc == -ENETUNREACH ? NETDEV_RTN_UNREACHABLE
+                     : rc == -EACCES    ? NETDEV_RTN_PROHIBIT
+                                        : NETDEV_RTN_BLACKHOLE;
+    }
+    if (!out) {
+        netdev_route_misses++;
+    }
+    net_unlock(flags);
+    return out;
+}
+
 struct netdev *netdev_route_lookup_mark(uint32_t dst, int ifindex, uint32_t mark,
                                         struct netdev_rt *best)
 {

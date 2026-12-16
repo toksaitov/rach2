@@ -610,9 +610,10 @@ void ns_start(void);
 void net_ns_gone(struct netns *ns);
 
 /** The `lo` of `ns`, a new network namespace, down and with no address, as
- * Linux makes one, from the heap, with the namespace's first routing rules:
- * the namespace frees it with `kfree` when it ends. NULL when memory is
- * short (network/netif.c). */
+ * Linux makes one, from the heap, with the namespace's first routing rules
+ * and its own IPv4 and IPv6 settings of `all` and `default`
+ * (`netconf_ns_start`, `nd6_ns_start`): the namespace frees it with `kfree`
+ * when it ends. NULL when memory is short (network/netif.c). */
 struct netdev *netif_ns_lo_new(const struct netns *ns);
 
 /** The end of the IPC namespace `ns`: its semaphore sets and message queues

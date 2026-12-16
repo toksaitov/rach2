@@ -250,6 +250,12 @@ struct netdev *netdev_at(int n)
     return n == 1 ? &other_iface : 0;
 }
 
+/** The model's interface of index `index`, of its only namespace. */
+struct netdev *netdev_seen_by_index(int index)
+{
+    return netdev_by_index(index);
+}
+
 /* The tick an IPv6 address's lifetimes count from. */
 volatile uint64_t kernel_ticks;
 

@@ -345,7 +345,7 @@ static const struct {
                {6, "shmmni", "64\n"},
                {0, "net", 0},
                {20, "ipv4", 0},
-               {21, "ip_forward", "0\n"},
+               {21, "ip_forward", ""},
                {1, "mqueue", 0},
                {23, "msg_default", "10\n"},
                {23, "msg_max", "10\n"},
@@ -435,7 +435,7 @@ static const char *const ipv6_files[SYNTH_IPV6_KEYS] = {
 
 /* net/ipv4/conf's files, in the order of SYNTH_IPV4_*. Its directories,
  * named as net/ipv6/conf's are, follow net/ipv6/conf's entries. */
-static const char *const ipv4_files[SYNTH_IPV4_KEYS] = {"promote_secondaries"};
+static const char *const ipv4_files[SYNTH_IPV4_KEYS] = {"promote_secondaries", "forwarding"};
 
 /* The entries of net/ipv6/conf, and the first of net/ipv4/conf. */
 #define SYNTH_IPV6_ENTRIES (SYNTH_IPV6_DIRS * (1 + SYNTH_IPV6_KEYS))

@@ -1176,9 +1176,10 @@ fields this kernel keeps, in Linux's order, which
 .Xr nstat 8
 reads by name.
 .Ql Ip:
-has Forwarding, 2, not a router, DefaultTTL, 64, and the datagrams
-received, dropped for a bad header, for another host's address, for an
-unknown protocol and as broadcasts other than UDP or for want of memory,
+has Forwarding, 1 while the reader's namespace forwards and 2 when it
+does not, DefaultTTL, 64, and the datagrams received, dropped for a bad
+header and for another host's address, forwarded, dropped for an unknown
+protocol and as broadcasts other than UDP or for want of memory,
 delivered, sent, refused by a full card and sent to no route; then
 ReasmTimeout, ReasmReqds, ReasmOKs and ReasmFails, the reassemblies that
 ran out of time, the fragments received, the datagrams reassembled and
@@ -1226,21 +1227,25 @@ TCPKeepAlive, the keepalive probes sent; and TCPMTUPFail and
 TCPMTUPSuccess, the probes of a larger segment lost and taken, as
 .Xr tcp 7
 describes them.
+Of the
+.Ql IpExt:
+counters, a line of names and a line of values for InNoRoutes, the
+datagrams this machine had no route to forward by.
 The counters start at zero at boot and wrap at 2^32.
 .It Pa /proc/net/snmp6
 A line for each IPv6, ICMPv6 and UDP counter this kernel keeps, its name in
 32 columns, a tab and its value, in Linux's order, which
 .Xr nstat 8
-reads by name: the datagrams received, dropped for a bad header, for
-another host's address and for an unknown protocol, dropped for want of
-memory, delivered, forwarded, always 0, sent, refused by a full card and
-sent to no route; the reassemblies timed out, the fragments received, the
+reads by name: the datagrams received, dropped for a bad header, too big
+to forward, with no route to forward them by, for another host's address
+and for an unknown protocol, dropped for want of memory, delivered,
+forwarded, sent, refused by a full card and sent to no route; the reassemblies timed out, the fragments received, the
 datagrams reassembled and given up, the datagrams sent in fragments and
 those of which a fragment could not leave, and the fragments made; the
 multicast datagrams each way; and the ICMPv6 messages received, the
 malformed ones, the messages sent, and those received and sent by type,
-neighbour discovery's and MLD's among them, those only a router sends
-always 0; and the UDP datagrams over IPv6 delivered, for a port no socket
+neighbour discovery's and MLD's among them, the router advertisements,
+redirects and listener queries always 0; and the UDP datagrams over IPv6 delivered, for a port no socket
 has, malformed and sent, which
 .Ql Udp:
 of
@@ -1567,10 +1572,9 @@ the disk's durable write;
 .Xr sync 2 ,
 an unmount and a shutdown flush it; and
 .Pa net/ipv4/ip_forward ,
-0, since the stack forwards nothing between interfaces: a privileged
-caller's write of 0 succeeds, and of any other number fails with
-.Er EINVAL ,
-where Linux would begin to forward.
+0, the value of
+.Pa net/ipv4/conf/all/forwarding ,
+below, which a privileged caller's write of any int sets;
 .Pa net/ipv4/tcp_keepalive_time ,
 7200, and
 .Pa net/ipv4/tcp_keepalive_intvl ,
@@ -1634,10 +1638,31 @@ and each interface, holds
 0, which when not 0 on the interface or in
 .Ql all
 makes the deletion of a primary IPv4 address promote the first secondary
-address on its subnet in its place instead of deleting them all; it takes
-any int, and a write of
+address on its subnet in its place instead of deleting them all, and
+.Pa forwarding ,
+0, which when not 0 on the interface forwards the datagrams it receives
+for other hosts by the route to them.
+Each takes any int, and a write of
 .Ql default
-sets every interface whose own value was never written.
+sets every interface whose own value was never written, but that one of
+.Ql default Ns 's
+forwarding sets none; a write of
+.Ql all Ns 's
+forwarding that changes it sets
+.Ql default Ns 's
+and every interface's.
+The files of
+.Pa net/ipv4/conf ,
+.Pa net/ipv6/conf
+and
+.Pa net/ipv4/ip_forward
+are those of the reader's network namespace, which lists only its own
+interfaces and has its own
+.Ql all
+and
+.Ql default :
+IPv4's copied from the first namespace's when it is made, and IPv6's at
+their values at boot, as Linux makes them.
 .Pa net/ipv6/conf/ Ns Ar NAME ,
 for
 .Ar NAME
@@ -1657,7 +1682,10 @@ other value to take them unless forwarding;
 IPv6, and set to 0 again starts it from its link-local address, making
 its addresses again;
 .Pa forwarding ,
-0, which when not 0 makes the interface answer as a router and solicit none;
+0, which when not 0 makes the interface answer as a router and solicit
+none, and of
+.Ql all
+makes the namespace forward the datagrams it receives for other hosts;
 .Pa keep_addr_on_down ,
 0, which above 0 keeps an interface's permanent addresses but its
 link-local ones when it is taken down, tentative again, and gives them

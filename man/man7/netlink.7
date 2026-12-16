@@ -370,15 +370,17 @@ and the family
 or none, the IPv4 configuration of each interface, then of all, index -1,
 and of the default, index -2, as
 .Ql ip netconf
-prints it: forwarding, the reverse-path filter, multicast forwarding,
-proxy ARP and the routes through a link that is down, all off, since the
-stack does none of them; with
+prints it: forwarding, which is
+.Va net.ipv4.conf.*.forwarding
+in
+.Xr proc 5 ,
+and the reverse-path filter, multicast forwarding, proxy ARP and the
+routes through a link that is down, all off, since the stack does none of
+them; with
 .Dv AF_INET6
 or none, the same for IPv6, without the reverse-path filter, whose
 forwarding is
-.Va net.ipv6.conf.*.forwarding
-in
-.Xr proc 5 .
+.Va net.ipv6.conf.*.forwarding .
 Without it, the configuration its
 .Dv NETCONFA_IFINDEX
 attribute names, of IPv6 for

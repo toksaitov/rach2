@@ -282,8 +282,14 @@ in
             User = "%i";
             PAMName = "desktop-session";
             WorkingDirectory = "~";
-            # The login shell gives the session the environment of a login.
-            ExecStart = "${pkgs.runtimeShell} -lc 'exec ${launcher}'";
+            # pam_systemd gives a session on a seat the ambient capability
+            # CAP_WAKE_ALARM, which every program of the session would hold
+            # and with which bubblewrap refuses to start; its option for the
+            # set takes no empty list, so the session gives it up here. The
+            # login shell gives the session the environment of a login.
+            ExecStart = "${pkgs.util-linux}/bin/setpriv --inh-caps=-all --ambient-caps=-all -- ${pkgs.runtimeShell} -lc 'exec ${launcher}'";
+            # What the session prints, by the launcher's name, not setpriv's.
+            SyslogIdentifier = "rach2-xfce";
           };
           restartIfChanged = false;
         };

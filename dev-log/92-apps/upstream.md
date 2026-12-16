@@ -31,7 +31,7 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Found: 2026-12-16, on the testing host, by `rdp/measure/try.sh desktop`, whose clip of 6 frames a second showed 2.
 * Reproduction: as above, with a moving picture of much detail, and the client's `/gfx:AVC444,frame-ack:off`.
 * Evidence: of 122 surface commands in 20 s, two in three had a stream of length 0, with AVC444v2 and with AVC420. With `/codec:h264:rate-control:cqp`, under which the encoder skips nothing, all 121 frames of the clip were shown.
-* Rach2: `try.sh` starts the shadow server with that option. Rach2's own server must not count a skipped frame as sent.
+* Rach2: `try.sh` starts the shadow server with that option. What Rach2's own server does about a skipped frame is in the next entry.
 * Status: unreported.
 * Next: check FreeRDP's current master, and whether the change that a skipped frame held reaches the next one.
 
@@ -45,3 +45,69 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: the login window unlocks the account's login keyring with the login password, or creates it, before the session starts, in the commit that adds `unlock_keyring` to `nix/desktop/login.py`; a session from the login window never meets the prompt. A session with no password still does.
 * Status: unreported.
 * Next: run the daemon with `G_MESSAGES_DEBUG=all` to see why it leaves the second prompt unperformed, and whether Claude asked for the collection twice; then report to the project at fault.
+
+## FreeRDP's OpenH264 encoder passes off a skipped picture as a coded one
+
+* Project: FreeRDP 3.34.2, as in the first entry, with OpenH264 2.7.0, `openh264-2.7.0.tar.gz`, SHA-256 `5178775c8b440073e70920e97d195efff721c0e56d0a78cc82c919e95d54924d`.
+* Fails: what a skipped picture changed never reaches the client. `openh264_compress()` sets `bEnableFrameSkip` for a variable rate (`libfreerdp/codec/h264_openh264.c:285`) and returns 1 with a length of 0 for a picture that OpenH264 skipped (`:416`). It never sets `compressDropped`, so `avc420_compress()` does not return its 2, and it does not read `compressDropDisabled`, by which `avc444_compress()` asks that neither view be skipped (`libfreerdp/codec/h264.c:673`). Both functions then keep the skipped picture as the last one sent, so that a later call with the same damage finds no change. OpenH264 skips the picture after one that overran the rate, which in AVC444 is often the other view of the same frame: the client draws old luma with new chroma or the reverse.
+* Found: 2026-12-16, on the testing host, in milestone 92, by typing over a line of 60 ms, 5 Mbit/s and 5% loss, where 48 of 120 letters never appeared.
+* Reproduction: `tests/system/rdp/tcp/cases.sh skipped_frames` with FreeRDP built without `openh264-skip.patch`. It failed in each of six runs.
+* Evidence: `dev-log/92-apps/rdp-results.md`, and `vendor/freerdp/openh264-skip.patch`.
+* Rach2: the patch sets the one flag and obeys the other, and the server sends a skipped frame's damage again, in the commit that adds the patch.
+* Status: unreported.
+* Next: check FreeRDP's current master, then send the patch. The entry above is the same fault as the shadow server meets it.
+
+## FreeRDP's server gives a channel's chunk its own length for the message's
+
+* Project: FreeRDP 3.34.2, as in the first entry.
+* Fails: a message of several chunks from the client ends the server's clipboard. `WTSProcessChannelData()` writes the chunk's length in each `CHANNEL_PDU_HEADER` (`libfreerdp/core/server.c:593`), while `ChannelPduTracker_poll()` takes the first one's for the whole message's and refuses a chunk whose length differs (`libfreerdp/utils/channel_pdu_tracker.c`), as the shorter last one's does. The clipboard's thread then ends, and the connection has no clipboard any more. The RAIL and device channels of the server read through the same function.
+* Found: 2026-12-16, on the testing host, in milestone 92, by pasting 2004 characters in a case of the RDP server.
+* Reproduction: `tests/system/rdp/tcp/cases.sh clipboard` with FreeRDP built without `channel-length.patch`.
+* Evidence: the server logs `totalLength 1600 changed to 818 midway, discarding` and `CheckEventHandle failed with error 13!`; `vendor/freerdp/channel-length.patch`.
+* Rach2: the patch writes the message's length, in the commit that adds it.
+* Status: unreported.
+* Next: check FreeRDP's current master, then send the patch.
+
+## FreeRDP's AVC444v2 encoder puts V in the wrong columns at a width that is not a multiple of 32
+
+* Project: FreeRDP 3.34.2, as in the first entry.
+* Fails: the colours of an AVC444v2 frame whose width is not a multiple of 32 are wrong all over the screen. The second picture of a frame holds U in its left half and V in its right. `RGBToAVC444YUVv2()` starts V at half the frame's width (`libfreerdp/primitives/prim_YUV.c:2232`), while the client reads it from half the width rounded up to 32 (`yuv444_combine_work_callback()`, `libfreerdp/codec/yuv.c:503`), which is where Windows servers put it, by FreeRDP's commits `387fa0201a` and `e4fb0c7200`. At 1366 pixels a pixel in an odd column takes the V of one 10 columns to its right, and at 1360 of one 16 columns. A plain page shows it only in its last columns, at 1366 as a pink and green strip, where the client reads the encoder's padding, and at 1360 not at all.
+* Found: 2026-12-16, on the Linux reference guest, in milestone 92, as the strip at 1366x768.
+* Reproduction: `tests/system/rdp/tcp/cases.sh widths` with FreeRDP built without `avc444v2-width.patch`.
+* Evidence: without the patch the page's colour 1D2B3A was D70037 at 12 pixels from the edge at 1366x768, and the red mark E03030 was FF1B2F at 1360x768. With it the page was 1C2B37 up to the last column at both widths, and the case passed.
+* Rach2: `vendor/freerdp/avc444v2-width.patch`, which is the upstream commit without its tests.
+* Status: fixed upstream after 3.34.2, in commit `e4fb0c7200`, merged on 2026-12-09 by <https://github.com/FreeRDP/FreeRDP/pull/14511>.
+* Next: drop the patch with the first release that has the commit. Microsoft's client has not been tried.
+
+## VLC crashes in native QML when a clip opens on the Linux reference
+
+* Project: VideoLAN's Ubuntu 26.04 VLC 4.0.0 RC1, revision r113292, with Qt 6.10.2. The amd64 Qt plug-in's Debian package has SHA-256 `45b464746258db4b14621aab1ce3ceb153d18f5c0ba942af39288b6080c0e1e2`.
+* Fails: the Qt interface draws its main window, then gets SIGSEGV when a local clip opens. Native code in `libqt_plugin.so` calls `QQmlPrivate::AOTCompiledContext::initCallValueLookup`, which reaches `QMetaObject::methodOffset` at the fault. The generated source line is missing.
+* Found: 2026-12-16 on the Linux reference guest in milestone 92, while trying the local playback case.
+* Reproduction: start the VLC module with its pinned Ubuntu Qt runtime. Set `QML_DISK_CACHE=aot,qmlc` in the launcher and open the clip generated by `nix/apps/vlc/prove.sh`. A launch with the clip on the command line also fails.
+* Evidence: the guest's coredump showed `libqt_plugin.so+0x910153` immediately below `initCallValueLookup`. With `QML_DISK_CACHE=aot-bytecode,qmlc`, the same plugin decoded the clip and sent the 440 Hz tone to PipeWire.
+* Rach2: `nix/apps/vlc/default.nix` chooses QML bytecode through Qt's environment setting and leaves the vendor files intact.
+* Status: unreported.
+* Next: reproduce with the matching Qt on Ubuntu and check a newer VideoLAN build before reporting the generated QML fault.
+
+## pam_systemd treats an empty default ambient set as none given
+
+* Project: systemd 262.2, nixpkgs' source at `39b5f66b5e5b`, SHA-256 `BNL7ah1mtw4G94Sbuj9RL7/XDliI3lZFi0XBeQcMtqg=` in base64.
+* Fails: `default-capability-ambient-set=` with an empty list leaves the set unset, so the built-in default, `CAP_WAKE_ALARM` for a regular user on a seat, still applies, and no value of the option asks for an empty set. `parse_caps()` changes the mask only for a capability it recognises (`src/login/pam_systemd.c:85` and `:90`), so an empty word, or none, leaves it at `CAP_MASK_UNSET`, which `pick_default_capability_ambient_set()` then fills (`:800` and `:1898`). pam_systemd(8) says the default applies when the option is not specified. A service with `PAMName=` raises the set that PAM left again after its change of user (`src/core/exec-invoke.c:6020` and `:6475`), so every process of such a session holds the capability; `login` and sshd lose it at their `setuid`.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 6293), while taking `CAP_WAKE_ALARM` from the session that the login window starts.
+* Reproduction: missing. A reproduction puts `default-capability-ambient-set=` on pam_systemd's line in the PAM stack of a service with `PAMName=`, `User=` a regular account and `XDG_SEAT=seat0`, and reads `CapAmb` of its main process, which the source above says is `0000000800000000`.
+* Evidence: `nix/desktop/default.nix`, the comment on `desktop-session@`'s `ExecStart`.
+* Rach2: `desktop-session@.service` runs its login shell through `setpriv --inh-caps=-all --ambient-caps=-all`, in the commit that adds it.
+* Status: unreported.
+* Next: check systemd's main for a change to `parse_caps()`, run the test above, and report it, with a patch that sets the mask to 0 for an empty list.
+
+## bubblewrap takes an inherited ambient capability for file capabilities
+
+* Project: bubblewrap 0.13.1, nixpkgs' source at `39b5f66b5e5b`, SHA-256 `sgIATYiBYbHaftA+ShIqfxS3OScz7VurjPciL2WB1oQ=` in base64.
+* Fails: bubblewrap run by an ordinary user, not set-user-ID, ends with `Unexpected capabilities but not setuid, old file caps config?` when its caller passed it an ambient capability. `acquire_privs()` refuses any permitted capability of a caller that is not root (`bubblewrap.c:805` and `:810`), with `has_caps()` reading the permitted set (`:711`), and the comment there takes it for a binary given file capabilities. An ambient capability lands in the permitted set at `execve`, and systemd gives one, `CAP_WAKE_ALARM`, to every graphical session on a seat ([pam_systemd's entry above](#pam_systemd-treats-an-empty-default-ambient-set-as-none-given)), so every program in nixpkgs' FHS environment, which is bubblewrap, fails to start from such a session.
+* Found: 2026-12-16 on the testing host, in milestone 92, by the user test's run on the Linux reference (task 6284), where IntelliJ IDEA, Rider, CLion, Steam and Claude did not open from the menu.
+* Reproduction: as task 6284's tester reports it, in a session from the login window before the fix `grep CapAmb /proc/self/status` gave `0000000800000000`, each of the five logged the message above, and `setpriv --ambient-caps=-all idea` opened IDEA's window. After the fix each of the five opened its first window from the menu, its `bwrap` with `CapPrm` and `CapAmb` 0.
+* Evidence: the tester's report on task 6293's issue on GitHub; the journal and pictures of the check, not kept in the tree.
+* Rach2: the session holds no capability, as the entry above says, and the five programs open, in the same commit.
+* Status: unreported.
+* Next: check bubblewrap's main for a change to `acquire_privs()`, and propose that it lower an inherited ambient set, or name it in its message, in place of refusing.

@@ -71,11 +71,14 @@ struct netdev;
  */
 struct net_mib6 {
     uint32_t ip6_in_receives;
-    uint32_t ip6_in_hdr_errors;  /* a bad version or length, or a hop limit of 0 */
-    uint32_t ip6_in_addr_errors; /* for another host, a group not joined, or a spoofed source */
+    uint32_t ip6_in_hdr_errors;     /* a bad version or length, or a hop limit run out */
+    uint32_t ip6_in_too_big_errors; /* to forward, past the outgoing link's MTU */
+    uint32_t ip6_in_no_routes;      /* to forward, with no route or a route that refuses it */
+    uint32_t ip6_in_addr_errors;    /* for another host, a group not joined, or a spoofed source */
     uint32_t ip6_in_unknown_protos;
     uint32_t ip6_in_discards; /* a fragment with no memory to hold it */
     uint32_t ip6_in_delivers;
+    uint32_t ip6_out_forw_datagrams; /* forwarded, once the FORWARD hook passed them */
     uint32_t ip6_in_mcast_pkts;
     uint32_t ip6_out_requests;
     uint32_t ip6_out_discards; /* refused by a full card, or no memory for the loopback backlog */
@@ -98,6 +101,7 @@ struct net_mib6 {
     uint32_t icmp6_in_echo_replies;
     uint32_t icmp6_out_msgs;
     uint32_t icmp6_out_dest_unreachs;
+    uint32_t icmp6_out_pkt_too_bigs;
     uint32_t icmp6_out_time_excds;
     uint32_t icmp6_out_parm_problems;
     uint32_t icmp6_out_echos;

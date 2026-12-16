@@ -62,8 +62,10 @@ static unsigned run_work(void);
 static struct netdev *call_nd;
 static int call_up, call_rc, park_in_start, park_in_stop;
 static unsigned work_ran; /* the runs of the parked model worker */
-/* The card of the datagram IP is receiving; the model has no IP. */
+/* The card of the datagram IP is receiving, and whether it was sent to this
+ * machine's station address; the model has no IP. */
 int ip_rx_ifindex;
+int ip_rx_to_host;
 
 int park_run(void (*fn)(void));
 int park_resume(void);
@@ -167,6 +169,18 @@ void route6_ns_gone(const struct netns *ns)
 
 /** The model's namespaces do not end. */
 void tap_ns_gone(const struct netns *ns)
+{
+    (void)ns;
+}
+
+/** The model's namespaces keep no IPv4 settings of their own. */
+void netconf_ns_gone(const struct netns *ns)
+{
+    (void)ns;
+}
+
+/** The model's namespaces keep no IPv6 settings of their own. */
+void nd6_ns_gone(const struct netns *ns)
 {
     (void)ns;
 }

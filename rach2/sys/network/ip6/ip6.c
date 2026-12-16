@@ -22,6 +22,7 @@
 #include "../driver/netdev.h"
 #include "../socket/raw.h"
 #include "../../proc/percpu.h"
+#include "../../mm/kheap.h"
 
 struct net_mib6 net_mib6;
 
@@ -210,10 +211,12 @@ static int destined_here(struct netdev *nd, const uint8_t *dst)
 
 /**
  * Run the packet hooks of `point` (net_hook.h) on the datagram of `*len`
- * bytes at `*data` received on `nd`, NULL for the loopback backlog, which a
- * hook may replace with its own copy. Returns whether the datagram goes on.
+ * bytes at `*data` received on `nd`, NULL for the loopback backlog, with the
+ * packet mark `*mark`, which a hook may replace with its own copy and its own
+ * mark. Returns whether the datagram goes on.
  */
-static int ip6_hooks_rx(int point, const struct netdev *nd, const uint8_t **data, uint32_t *len)
+static int ip6_hooks_rx(int point, const struct netdev *nd, const uint8_t **data, uint32_t *len,
+                        uint32_t *mark)
 {
     struct net_pkt pkt;
 
@@ -222,15 +225,33 @@ static int ip6_hooks_rx(int point, const struct netdev *nd, const uint8_t **data
     pkt.room = (uint32_t)IP6_HDR_SIZE + 0xFFFFu;
     pkt.in = nd ? nd->index : 0;
     pkt.out = 0;
-    pkt.mark = 0;
+    pkt.mark = *mark;
     pkt.ns = ip_ns;
     if (net_hook_run(NET_HOOK_IPV6, point, &pkt) != NET_ACCEPT) {
         return 0;
     }
     *data = pkt.data;
     *len = pkt.len;
+    *mark = pkt.mark;
     return 1;
 }
+
+/** Take back into `buf`, of `room` bytes, the datagram a hook gave `pkt` in
+ * a buffer of its own (net_hook.h): NET_ACCEPT, or NET_DROP for one past
+ * `room`. */
+static int ip6_hook_back(struct net_pkt *pkt, uint8_t *buf, uint32_t room)
+{
+    if (pkt->data != buf) {
+        if (pkt->len > room) {
+            return NET_DROP;
+        }
+        k_memcpy(buf, pkt->data, pkt->len);
+        pkt->data = buf;
+    }
+    return NET_ACCEPT;
+}
+
+static void ip6_forward(struct netdev *in, const uint8_t *data, uint32_t len, uint32_t mark);
 
 /**
  * Check a datagram received on `nd`, NULL for the loopback backlog; `looped`
@@ -261,11 +282,16 @@ void ip6_loop_rx(int ifindex, const uint8_t *data, uint32_t len)
  * either end, is a spoof no peer sends, and is dropped before any answer
  * could go to it, as `ip_rx` drops IPv4's martians. A group is no sender.
  * What lies past the payload length, an Ethernet frame's padding, is not
- * the datagram's.
+ * the datagram's. One from the loopback backlog carries its sender's packet
+ * mark (`ip_rx_mark`), and one from a card none; the mark PRE_ROUTING
+ * leaves is the one LOCAL_IN sees and a forwarded datagram is routed by. A
+ * datagram from a card for a unicast address that is not this machine's is
+ * forwarded (`ip6_forward`).
  */
 static void ip6_input(struct netdev *nd, const uint8_t *data, uint32_t len, int looped)
 {
     const uint8_t *src, *dst;
+    uint32_t mark = ip_rx_ifindex ? 0 : ip_rx_mark;
     uint16_t plen;
 
     if (nd && nd6_disabled(nd)) {
@@ -282,9 +308,10 @@ static void ip6_input(struct netdev *nd, const uint8_t *data, uint32_t len, int 
         return;
     }
     len = (uint32_t)IP6_HDR_SIZE + plen;
-    if (!ip6_hooks_rx(NET_HOOK_PRE_ROUTING, nd, &data, &len)) {
+    if (!ip6_hooks_rx(NET_HOOK_PRE_ROUTING, nd, &data, &len, &mark)) {
         return;
     }
+    ip_rx_mark = mark;
     src = data + 8;
     dst = data + 24;
     if (ip6_is_multicast(src) ||
@@ -296,12 +323,16 @@ static void ip6_input(struct netdev *nd, const uint8_t *data, uint32_t len, int 
         net_mib6.ip6_in_mcast_pkts++;
     }
     if (!destined_here(nd, dst)) {
-        if (!ip6_is_multicast(dst)) {
+        if (ip6_is_multicast(dst)) {
+            /* a group no socket here joined, which no route forwards */
+        } else if (nd && !looped) {
+            ip6_forward(nd, data, len, mark);
+        } else {
             net_mib6.ip6_in_addr_errors++;
         }
         return;
     }
-    if (!ip6_hooks_rx(NET_HOOK_LOCAL_IN, nd, &data, &len)) {
+    if (!ip6_hooks_rx(NET_HOOK_LOCAL_IN, nd, &data, &len, &mark)) {
         return;
     }
 
@@ -343,8 +374,9 @@ void ip6_walk(struct netdev *nd, const uint8_t *dg, uint32_t len, uint32_t off, 
                     return;
                 }
             } else if (dg[off + 3] != 0) {
-                /* Segments left: this machine forwards nothing, so no
-                 * routing type is one it can act on (RFC 5095 for type 0). */
+                /* Segments left: no routing type is one this machine acts
+                 * on, type 0 being deprecated (RFC 5095) and the others
+                 * off, as on Linux by default. */
                 net_mib6.ip6_in_hdr_errors++;
                 ip6_param_problem(nd, dg, len, ICMP6_PARAM_HEADER, off + 2);
                 return;
@@ -489,61 +521,140 @@ int ip6_tx(const uint8_t *src, const uint8_t *dst, int ifindex, uint8_t nh, cons
  * reach only this machine, which no card may carry. A unicast next hop is
  * the neighbour cache's (`nd6_output`), which may hold the datagram while
  * it asks. A datagram with a router alert is MLD's, small enough never to
- * be fragmented. A datagram past this file's buffer can only be one for
- * the loopback backlog, whose MTU is `lo`'s, and goes onto the backlog in two
- * parts, the header from the buffer and the payload where it lies. A
- * datagram of a network namespace other than the first (`ip_ns`) is
- * -ENETUNREACH, since the namespace's `lo` has no IPv6.
+ * be fragmented. While a packet hook of LOCAL_OUT or POST_ROUTING is
+ * registered, every datagram is built whole and sent by `ip6_tx_hooked`.
+ * With none, a datagram past this file's buffer can only be one for the
+ * loopback backlog, whose MTU is `lo`'s, and goes onto the backlog in two
+ * parts, the header from the buffer and the payload where it lies, and
+ * fragments are cut from the payload where it lies. A datagram of a network
+ * namespace other than the first (`ip_ns`) is -ENETUNREACH, since the
+ * namespace's `lo` has no IPv6.
  */
 /**
- * Send the datagram of `len` bytes built in `ip6_tx_buf` by `out` to the
- * next hop `via`, with `mtu` for its fragments should it wait, 0 for none,
- * as `ip6_emit` says. It meets the packet hooks of LOCAL_OUT and
- * POST_ROUTING (net_hook.h) first; a datagram a hook changed is copied back,
- * at most the card's MTU. With `loop` set, a datagram to a group `out` is a
- * member of is given to this machine too. Returns `ip6_emit`'s result,
- * -EPERM when a hook dropped the datagram, or 0 when a hook took it.
+ * Send the whole datagram of `len` bytes at `dg` by `out` to the next hop
+ * `via`: as one datagram within the path's MTU (`ip6_emit`), onto the
+ * loopback backlog for `lo`, or else in fragments (`frag6_output`), which a
+ * datagram with a hop-by-hop header, MLD's, is never cut into. A datagram in
+ * `ip6_tx_buf` is copied out before it is cut, since a neighbour
+ * solicitation sent meanwhile is built there. With `loop` set, a datagram to
+ * a group `out` is a member of is given to this machine too. Returns
+ * `ip6_emit`'s or `frag6_output`'s result, -EMSGSIZE or -ENOBUFS.
  */
-static int ip6_tx_built(struct netdev *out, const uint8_t *via, uint32_t len, uint32_t mtu,
-                        int loop)
+static int ip6_out_whole(struct netdev *out, const uint8_t *via, const uint8_t *dg, uint32_t len,
+                         int loop)
 {
-    const uint8_t *dst = ip6_tx_buf + 24;
-    struct net_pkt pkt;
-    int verdict;
+    const uint8_t *dst = dg + 24;
+    uint32_t mtu = ip6_path_mtu(out, dst);
+    uint8_t *copy = 0;
+    int r;
 
-    pkt.data = ip6_tx_buf;
+    if (len > mtu) {
+        if (dg[6] == IP6_NH_HOPOPTS) {
+            return -EMSGSIZE;
+        }
+        if (dg == ip6_tx_buf) {
+            copy = kmalloc(len);
+            if (!copy) {
+                net_mib6.ip6_out_discards++;
+                return -ENOBUFS;
+            }
+            k_memcpy(copy, dg, len);
+            dg = copy;
+        }
+        r = frag6_output(out, via, dg + 8, dg + 24, dg[6], dg + IP6_HDR_SIZE,
+                         (uint16_t)(len - IP6_HDR_SIZE), dg[7],
+                         (uint8_t)(((dg[0] & 0x0f) << 4) | (dg[1] >> 4)), mtu);
+        kfree(copy);
+        return r;
+    }
+    if (loop && !out->loopback && ip6_is_multicast(dst) && netdev_member6(out, dst)) {
+        /* The copy is this machine's to receive whether or not the wire
+         * takes the original, as Linux loops it back before the card. */
+        if (ip_loop_put_on(dg, len, out->index) != 0) {
+            net_mib6.ip6_out_discards++;
+        }
+    }
+    return ip6_emit(out, via, dg, len, dg[6] == IP6_NH_HOPOPTS ? 0 : mtu);
+}
+
+/**
+ * The send of `ip6_tx_opts` while a packet hook of LOCAL_OUT or
+ * POST_ROUTING is registered, of the datagram whose header and extension
+ * header, the router alert of IP6_TXF_RTALERT in `opts`, are built in
+ * `ip6_tx_buf`, and whose `plen` bytes of
+ * payload are at `payload`, routed by `out` toward `via`. It is gathered
+ * whole, in `ip6_tx_buf` when it fits and in a block of the heap otherwise,
+ * so that the hooks see it before it is cut into fragments. A destination
+ * LOCAL_OUT changed is routed again, as Linux's ip6_route_me_harder routes
+ * it, and POST_ROUTING sees the card of that route; then the datagram leaves
+ * as `ip6_out_whole` sends it. Returns as `ip6_tx_opts` does, -EPERM when a
+ * hook dropped the datagram, or 0 when a hook took it.
+ */
+static int ip6_tx_hooked(struct netdev *out, uint8_t *via, const uint8_t *payload, uint16_t plen,
+                         int ifindex, int opts)
+{
+    uint32_t hlen = IP6_HDR_SIZE + ((opts & IP6_TXF_RTALERT) ? IP6_RTALERT_LEN : 0);
+    uint32_t len = hlen + plen, room;
+    uint8_t *dg = len <= sizeof(ip6_tx_buf) ? ip6_tx_buf : kmalloc(len);
+    uint8_t dst[IP6_ADDR_LEN];
+    struct net_pkt pkt;
+    int verdict, r = 0;
+
+    if (!dg) {
+        net_mib6.ip6_out_discards++;
+        return -ENOBUFS;
+    }
+    room = dg == ip6_tx_buf ? (uint32_t)sizeof(ip6_tx_buf) : len;
+    if (dg != ip6_tx_buf) {
+        k_memcpy(dg, ip6_tx_buf, hlen);
+    }
+    k_memcpy(dg + hlen, payload, plen);
+    k_memcpy(dst, dg + 24, IP6_ADDR_LEN);
+    pkt.data = dg;
     pkt.len = len;
-    pkt.room = out->mtu < sizeof(ip6_tx_buf) ? out->mtu : (uint32_t)sizeof(ip6_tx_buf);
+    pkt.room = room;
     pkt.in = 0;
     pkt.out = out->index;
     pkt.mark = ip_mark;
     pkt.ns = ip_ns;
     verdict = net_hook_run(NET_HOOK_IPV6, NET_HOOK_LOCAL_OUT, &pkt);
     if (verdict == NET_ACCEPT) {
+        verdict = ip6_hook_back(&pkt, dg, room);
+    }
+    if (verdict == NET_ACCEPT && !ip6_equal(dg + 24, dst)) {
+        if (opts & IP6_TXF_ONLINK) {
+            k_memcpy(via, dg + 24, IP6_ADDR_LEN);
+        } else {
+            out = ip6_route(dg + 24, ifindex, via);
+        }
+        if (!out) {
+            r = -ENETUNREACH;
+            goto done;
+        }
+        pkt.out = out->index;
+    }
+    if (verdict == NET_ACCEPT) {
         verdict = net_hook_run(NET_HOOK_IPV6, NET_HOOK_POST_ROUTING, &pkt);
     }
-    if (verdict == NET_ACCEPT && pkt.data != ip6_tx_buf) {
-        verdict = pkt.len > pkt.room ? NET_DROP : NET_ACCEPT;
-        if (verdict == NET_ACCEPT) {
-            k_memcpy(ip6_tx_buf, pkt.data, pkt.len);
-        }
+    if (verdict == NET_ACCEPT) {
+        verdict = ip6_hook_back(&pkt, dg, room);
     }
     if (verdict != NET_ACCEPT) {
-        return verdict == NET_DROP ? -EPERM : 0;
+        r = verdict == NET_DROP ? -EPERM : 0;
+    } else {
+        r = ip6_out_whole(out, via, dg, pkt.len, (opts & IP6_TXF_LOOP) != 0);
     }
-    if (loop && !out->loopback && ip6_is_multicast(dst) && netdev_member6(out, dst)) {
-        /* The copy is this machine's to receive whether or not the wire
-         * takes the original, as Linux loops it back before the card. */
-        if (ip_loop_put_on(ip6_tx_buf, pkt.len, out->index) != 0) {
-            net_mib6.ip6_out_discards++;
-        }
+done:
+    if (dg != ip6_tx_buf) {
+        kfree(dg);
     }
-    return ip6_emit(out, via, ip6_tx_buf, pkt.len, mtu);
+    return r;
 }
 
 int ip6_tx_opts(const uint8_t *src, const uint8_t *dst, int ifindex, uint8_t nh,
                 const uint8_t *payload, uint16_t plen, uint8_t hlim, int opts)
 {
+    static const uint8_t alert[IP6_RTALERT_LEN] = {0, 0, 5, 2, 0, 0, 1, 0};
     uint8_t via[IP6_ADDR_LEN], from[IP6_ADDR_LEN];
     uint32_t ext = (opts & IP6_TXF_RTALERT) ? IP6_RTALERT_LEN : 0;
     uint32_t total = (uint32_t)IP6_HDR_SIZE + ext + plen;
@@ -603,14 +714,22 @@ int ip6_tx_opts(const uint8_t *src, const uint8_t *dst, int ifindex, uint8_t nh,
     if (net_group_refuses_tx(group, net_addr6(from, 0), net_addr6(dst, 0), nh, payload, plen)) {
         return -EPERM;
     }
+    ip6_header(ip6_tx_buf, from, dst, ext ? IP6_NH_HOPOPTS : nh, (uint16_t)(ext + plen), hlim);
+    ip6_set_class(ip6_tx_buf, IP6_TXF_CLASS_OF(opts));
+    if (ext) {
+        k_memcpy(ip6_tx_buf + IP6_HDR_SIZE, alert, IP6_RTALERT_LEN);
+        ip6_tx_buf[IP6_HDR_SIZE] = nh;
+    }
+    if (net_hook_any(NET_HOOK_IPV6, NET_HOOK_LOCAL_OUT) ||
+        net_hook_any(NET_HOOK_IPV6, NET_HOOK_POST_ROUTING)) {
+        return ip6_tx_hooked(out, via, payload, plen, ifindex, opts);
+    }
     if (total > mtu) {
         return frag6_output(out, via, from, dst, nh, payload, plen, hlim, IP6_TXF_CLASS_OF(opts),
                             mtu);
     }
-    ip6_header(ip6_tx_buf, from, dst, ext ? IP6_NH_HOPOPTS : nh, (uint16_t)(ext + plen), hlim);
-    ip6_set_class(ip6_tx_buf, IP6_TXF_CLASS_OF(opts));
     if (total > sizeof(ip6_tx_buf)) {
-        if (ext || !out->loopback) {
+        if (!out->loopback) {
             return -EMSGSIZE;
         }
         if (ip_loop_put_parts(ip6_tx_buf, IP6_HDR_SIZE, payload, plen, 0) != 0) {
@@ -619,14 +738,8 @@ int ip6_tx_opts(const uint8_t *src, const uint8_t *dst, int ifindex, uint8_t nh,
         }
         return 0;
     }
-    if (ext) {
-        static const uint8_t alert[IP6_RTALERT_LEN] = {0, 0, 5, 2, 0, 0, 1, 0};
-
-        k_memcpy(ip6_tx_buf + IP6_HDR_SIZE, alert, IP6_RTALERT_LEN);
-        ip6_tx_buf[IP6_HDR_SIZE] = nh;
-    }
     k_memcpy(ip6_tx_buf + IP6_HDR_SIZE + ext, payload, plen);
-    return ip6_tx_built(out, via, total, ext ? 0 : mtu, (opts & IP6_TXF_LOOP) != 0);
+    return ip6_out_whole(out, via, ip6_tx_buf, total, (opts & IP6_TXF_LOOP) != 0);
 }
 
 /** No source is chosen and nothing in the header is checked against this
@@ -659,4 +772,161 @@ int ip6_tx_whole(const uint8_t *dg, uint32_t len, const uint8_t *dst, int ifinde
         return -EPERM;
     }
     return ip6_emit(out, via, dg, len, 0);
+}
+
+/* The datagram being forwarded, a buffer for each processor: a copy of the
+ * one received, whose hop limit changes on the way through. */
+static uint8_t ip6_fwd_bufs[NR_CPUS][IP6_MTU];
+#define ip6_fwd_buf (ip6_fwd_bufs[arch_cpu_id()])
+
+/** `icmp6_error` about the datagram of `len` bytes at `dg`, received on
+ * `in`, with its length held to 16 bits. */
+static void ip6_fwd_error(struct netdev *in, const uint8_t *dg, uint32_t len, uint8_t type,
+                          uint8_t code, uint32_t param)
+{
+    icmp6_error(in, dg, (uint16_t)(len > 0xffffu ? 0xffffu : len), type, code, param);
+}
+
+/**
+ * The card the datagram of `len` bytes at `data`, received on `in` with the
+ * packet mark `mark`, is forwarded by, with its route in `row` and the
+ * outgoing link's MTU in `*mtu`, as `ip6_forward` says; NULL, the datagram
+ * counted and answered, when it may not go on.
+ */
+static struct netdev *ip6_forward_route(struct netdev *in, const uint8_t *data, uint32_t len,
+                                        uint32_t mark, struct route6_row *row, uint32_t *mtu)
+{
+    const uint8_t *src = data + 8, *dst = data + 24;
+    struct netdev *out;
+    uint32_t hlen;
+
+    if (ip6_is_unspecified(dst) || ip6_is_linklocal(dst)) {
+        net_mib6.ip6_in_addr_errors++;
+        return 0;
+    }
+    if (data[6] == IP6_NH_HOPOPTS) {
+        if (len - IP6_HDR_SIZE < 8 ||
+            (hlen = ((uint32_t)data[IP6_HDR_SIZE + 1] + 1) * 8) > len - IP6_HDR_SIZE) {
+            net_mib6.ip6_in_hdr_errors++;
+            return 0;
+        }
+        if (ip6_options(in, data, len, IP6_HDR_SIZE, hlen) != 0) {
+            return 0;
+        }
+    }
+    out = route6_input(dst, src, in->index, mark, row);
+    if (!out) {
+        if (row->type != NETDEV_RTN_BLACKHOLE) {
+            net_mib6.ip6_in_no_routes++;
+            ip6_fwd_error(in, data, len, ICMP6_DST_UNREACH,
+                          row->type == NETDEV_RTN_PROHIBIT ? ICMP6_DST_ADMIN : ICMP6_DST_NOROUTE,
+                          0);
+        }
+        return 0;
+    }
+    if (data[7] <= 1) {
+        net_mib6.ip6_in_hdr_errors++;
+        ip6_fwd_error(in, data, len, ICMP6_TIME_EXCEEDED, ICMP6_TIME_HOPLIMIT, 0);
+        return 0;
+    }
+    if (out != in && (ip6_is_unspecified(src) || ip6_is_loopback(src) || ip6_is_linklocal(src))) {
+        if (ip6_is_linklocal(src)) {
+            ip6_fwd_error(in, data, len, ICMP6_DST_UNREACH, ICMP6_DST_SCOPE, 0);
+        }
+        net_mib6.ip6_in_addr_errors++;
+        return 0;
+    }
+    *mtu = nd6_link_mtu(out) < IP6_MTU_MIN ? IP6_MTU_MIN : nd6_link_mtu(out);
+    if (len > *mtu) {
+        net_mib6.ip6_in_too_big_errors++;
+        net_mib6.ip6_frag_fails++;
+        ip6_fwd_error(in, data, len, ICMP6_PACKET_TOO_BIG, 0, *mtu);
+        return 0;
+    }
+    return out;
+}
+
+/**
+ * Forward the datagram of `len` bytes at `data`, received whole and valid on
+ * `in` for a unicast address that is not this machine's, with the packet
+ * mark `mark` PRE_ROUTING left it, as Linux's ip6_route_input and
+ * ip6_forward do.
+ *
+ * The namespace must forward (`nd6_forwarding`), else the datagram counts in
+ * InAddrErrors, as it did before forwarding was turned on; and the frame must
+ * have been sent to the card's own station address. One to ::, or to a
+ * link-local address, which no router passes on, counts in InAddrErrors. A
+ * hop-by-hop header is read as a router must read it (`ip6_options`). The
+ * route is the one the rules choose for the card, the source and the mark
+ * (`route6_input`): with none, or one of type unreachable, the source hears
+ * no route, and with one of type prohibit, administratively prohibited, both
+ * counted in InNoRoutes; blackhole drops in silence. A hop limit of 1 or 0
+ * gives time exceeded and counts in InHdrErrors. Leaving by another card, a
+ * source of :: or ::1 counts in InAddrErrors, and a link-local one, which
+ * may not leave its link, hears beyond scope too. A datagram past the
+ * outgoing link's MTU, 1280 at least, gives packet too big with that MTU,
+ * counted in InTooBigErrors and FragFails, since a router never fragments.
+ *
+ * What passes is copied, its hop limit lowered, and meets the hooks of
+ * FORWARD, then of POST_ROUTING, each of which may change it or its mark; it
+ * counts in OutForwDatagrams once FORWARD has passed it, and leaves by
+ * `ip6_emit` toward the route's gateway or the datagram's destination. No
+ * redirect is sent for a datagram that leaves by the card it came in by.
+ */
+static void ip6_forward(struct netdev *in, const uint8_t *data, uint32_t len, uint32_t mark)
+{
+    uint8_t via[IP6_ADDR_LEN];
+    struct route6_row row;
+    struct netdev *out;
+    struct net_pkt pkt;
+    uint32_t mtu = 0, room;
+    uint8_t *dg;
+    int verdict;
+
+    if (in->ns != ip_ns || !nd6_forwarding(in)) {
+        net_mib6.ip6_in_addr_errors++;
+        return;
+    }
+    out = ip_rx_to_host ? ip6_forward_route(in, data, len, mark, &row, &mtu) : 0;
+    if (!out) {
+        return;
+    }
+    dg = len <= sizeof(ip6_fwd_buf) ? ip6_fwd_buf : kmalloc(len);
+    if (!dg) {
+        net_mib6.ip6_in_discards++;
+        return;
+    }
+    room = dg == ip6_fwd_buf ? (uint32_t)sizeof(ip6_fwd_buf) : len;
+    k_memcpy(dg, data, len);
+    dg[7]--;
+    pkt.data = dg;
+    pkt.len = len;
+    pkt.room = room;
+    pkt.in = in->index;
+    pkt.out = out->index;
+    pkt.mark = mark;
+    pkt.ns = ip_ns;
+    verdict = net_hook_run(NET_HOOK_IPV6, NET_HOOK_FORWARD, &pkt);
+    if (verdict == NET_ACCEPT) {
+        verdict = ip6_hook_back(&pkt, dg, room);
+    }
+    if (verdict == NET_ACCEPT) {
+        net_mib6.ip6_out_forw_datagrams++;
+        verdict = net_hook_run(NET_HOOK_IPV6, NET_HOOK_POST_ROUTING, &pkt);
+    }
+    if (verdict == NET_ACCEPT) {
+        verdict = ip6_hook_back(&pkt, dg, room);
+    }
+    if (verdict == NET_ACCEPT) {
+        if (pkt.len > mtu) {
+            net_mib6.ip6_frag_fails++;
+            ip6_fwd_error(in, dg, pkt.len, ICMP6_PACKET_TOO_BIG, 0, mtu);
+        } else {
+            k_memcpy(via, ip6_is_unspecified(row.gw) ? dg + 24 : row.gw, IP6_ADDR_LEN);
+            (void)ip6_emit(out, via, dg, pkt.len, 0);
+        }
+    }
+    if (dg != ip6_fwd_buf) {
+        kfree(dg);
+    }
 }

@@ -138,7 +138,47 @@ static struct nd6_entry cache6[ND6_CACHE_SIZE];
 static struct nd6_hold hold6[ND6_HOLD_SLOTS];
 static struct nd6_if ifs6[NETDEV_MAX + 1];
 static int if_index[NETDEV_MAX + 1];
-static struct nd6_conf conf_all, conf_default;
+static const struct netns *if_ns[NETDEV_MAX + 1];
+
+/* The `all` and `default` of one network namespace, as Linux keeps them in
+ * each namespace's devconf_all and devconf_dflt, and the state of its own
+ * `lo`, which holds no slot: the first namespace's in `conf_first`, each
+ * other's on the list `conf_others` from its start (`nd6_ns_start`) to its
+ * end. */
+struct nd6_conf_ns {
+    const struct netns *ns;
+    struct nd6_conf all, dflt;
+    struct nd6_if lo;
+    struct nd6_conf_ns *next;
+};
+
+static struct nd6_conf_ns conf_first, *conf_others;
+
+/* What a namespace's `lo` reads should its namespace's record be gone. */
+static struct nd6_if lo_spare;
+
+/** The record of the network namespace `ns`, NULL for the first; NULL for
+ * one that has none. */
+static struct nd6_conf_ns *conf_ns_of(const struct netns *ns)
+{
+    struct nd6_conf_ns *c;
+
+    if (!ns) {
+        return &conf_first;
+    }
+    for (c = conf_others; c && c->ns != ns; c = c->next) {
+    }
+    return c;
+}
+
+/** The record whose `all` and `default` the network namespace `ns` reads,
+ * the first namespace's when it has none. */
+static const struct nd6_conf_ns *conf_ns_read(const struct netns *ns)
+{
+    const struct nd6_conf_ns *c = conf_ns_of(ns);
+
+    return c ? c : &conf_first;
+}
 
 /** Free the datagram held in `h` and the slot. */
 static void hold_free(struct nd6_hold *h)
@@ -224,21 +264,70 @@ static void if_defaults(struct nd6_if *ni)
     draw_reachable(ni);
 }
 
-/** The state of interface `nd`, or NULL for NULL or one past the table. */
+/** The state of interface `nd`, made afresh from its namespace's `default`
+ * for an interface new to its slot or come from another namespace, as Linux
+ * makes an inet6_dev afresh after a move, and its namespace's record's for
+ * a namespace's own `lo`; NULL for NULL or one past the table. */
 static struct nd6_if *if_of(const struct netdev *nd)
 {
     int slot = netdev_slot(nd) - 1;
+    struct nd6_conf_ns *c;
+
+    if (nd && nd->loopback && nd->ns) {
+        c = conf_ns_of(nd->ns);
+        return c ? &c->lo : &lo_spare;
+    }
     if (!nd || slot < 0 || slot > NETDEV_MAX)
         return 0;
-    if (if_index[slot] != nd->index) {
+    if (if_index[slot] != nd->index || if_ns[slot] != nd->ns) {
         k_memset(&ifs6[slot], 0, sizeof(ifs6[slot]));
-        ifs6[slot].conf = conf_default;
+        ifs6[slot].conf = conf_ns_read(nd->ns)->dflt;
         if_defaults(&ifs6[slot]);
         if_index[slot] = nd->index;
+        if_ns[slot] = nd->ns;
     }
     return &ifs6[slot];
 }
 
+static void conf_defaults(struct nd6_conf *c);
+
+int nd6_ns_start(const struct netns *ns)
+{
+    struct nd6_conf_ns *c = kmalloc(sizeof(*c));
+
+    if (!c) {
+        return -ENOBUFS;
+    }
+    k_memset(c, 0, sizeof(*c));
+    c->ns = ns;
+    conf_defaults(&c->all);
+    conf_defaults(&c->dflt);
+    c->lo.conf = c->dflt;
+    if_defaults(&c->lo);
+    c->next = conf_others;
+    conf_others = c;
+    return 0;
+}
+
+void nd6_ns_gone(const struct netns *ns)
+{
+    struct nd6_conf_ns **at, *c;
+
+    for (at = &conf_others; (c = *at) != 0; at = &c->next) {
+        if (c->ns == ns) {
+            *at = c->next;
+            kfree(c);
+            return;
+        }
+    }
+}
+
+int nd6_forwarding(const struct netdev *nd)
+{
+    return nd && conf_ns_read(nd->ns)->all.v[ND6_FORWARDING] != 0;
+}
+
+/** Set `c` to the values a namespace's `all` and `default` start with. */
 static void conf_defaults(struct nd6_conf *c)
 {
     k_memset(c, 0, sizeof(*c));
@@ -252,30 +341,33 @@ void nd6_init(void)
     int i;
 
     krandom_bytes(rand_key, sizeof(rand_key));
-    conf_defaults(&conf_all);
-    conf_defaults(&conf_default);
+    conf_defaults(&conf_first.all);
+    conf_defaults(&conf_first.dflt);
+    lo_spare.conf = conf_first.dflt;
+    if_defaults(&lo_spare);
     for (i = 0; i < NETDEV_MAX + 1; i++) {
-        ifs6[i].conf = conf_default;
+        ifs6[i].conf = conf_first.dflt;
         if_defaults(&ifs6[i]);
     }
 }
 
 /* ---- Settings ---- */
 
-/** The settings `which` names, or NULL for an interface that does not
- * exist. */
+/** The settings `which` names in the caller's network namespace, or NULL
+ * for an interface that does not exist there. */
 static struct nd6_conf *conf_of(int which)
 {
+    struct nd6_conf_ns *c = conf_ns_of(net_ns_here());
+    struct nd6_if *ni;
+
     if (which == ND6_CONF_ALL) {
-        return &conf_all;
+        return c ? &c->all : 0;
     }
     if (which == ND6_CONF_DEFAULT) {
-        return &conf_default;
+        return c ? &c->dflt : 0;
     }
-    if (which >= 1 && netdev_by_index(which)) {
-        return &if_of(netdev_by_index(which))->conf;
-    }
-    return 0;
+    ni = which >= 1 ? if_of(netdev_seen_by_index(which)) : 0;
+    return ni ? &ni->conf : 0;
 }
 
 int nd6_disabled(const struct netdev *nd)
@@ -373,9 +465,11 @@ static void if_set(struct netdev *nd, int key, int32_t value)
 }
 
 /** `forwarding` and `disable_ipv6` of `all` are written to every interface
- * and to `default`, as Linux writes them. */
+ * of the caller's network namespace and to its `default`, as Linux writes
+ * them. */
 int nd6_conf_set(int which, int key, int32_t value)
 {
+    const struct netns *here = net_ns_here();
     struct nd6_conf *c = conf_of(which);
     int i;
 
@@ -389,15 +483,20 @@ int nd6_conf_set(int which, int key, int32_t value)
         return -EINVAL;
     }
     if (which >= 1) {
-        if_set(netdev_by_index(which), key, value);
+        if_set(netdev_seen_by_index(which), key, value);
         return 0;
     }
     c->v[key] = value;
     if (which == ND6_CONF_ALL &&
         (key == ND6_FORWARDING || key == ND6_DISABLE_IPV6 || key == ND6_USE_TEMPADDR)) {
-        conf_default.v[key] = value;
+        conf_ns_of(here)->dflt.v[key] = value;
         for (i = 0; i < netdev_listed() && i < NETDEV_MAX + 1; i++) {
-            if_set(netdev_at(i), key, value);
+            if (netdev_at(i)->ns == here) {
+                if_set(netdev_at(i), key, value);
+            }
+        }
+        if (here) {
+            if_set(netif_lo_of(here), key, value);
         }
     }
     return 0;
@@ -878,9 +977,10 @@ static int make_address(const struct netdev *nd, const uint8_t *prefix, uint8_t 
                         uint8_t *addr)
 {
     const struct nd6_if *ni = if_of(nd);
-    const uint8_t *secret = ni->conf.secret_set       ? ni->conf.secret
-                            : conf_default.secret_set ? conf_default.secret
-                                                      : 0;
+    const struct nd6_conf *dflt = &conf_ns_read(nd->ns)->dflt;
+    const uint8_t *secret = ni->conf.secret_set ? ni->conf.secret
+                            : dflt->secret_set  ? dflt->secret
+                                                : 0;
 
     k_memcpy(addr, prefix, 8);
     if (!secret) {
@@ -1565,8 +1665,9 @@ void nd6_if_down(struct netdev *nd)
         ni = if_of(nd);
         forget_if(nd, 1,
                   ni && !ni->conf.v[ND6_DISABLE_IPV6] &&
-                      (conf_all.v[ND6_KEEP_ADDR_ON_DOWN] ? conf_all.v[ND6_KEEP_ADDR_ON_DOWN]
-                                                         : ni->conf.v[ND6_KEEP_ADDR_ON_DOWN]) > 0);
+                      (conf_ns_read(nd->ns)->all.v[ND6_KEEP_ADDR_ON_DOWN]
+                           ? conf_ns_read(nd->ns)->all.v[ND6_KEEP_ADDR_ON_DOWN]
+                           : ni->conf.v[ND6_KEEP_ADDR_ON_DOWN]) > 0);
     }
 }
 

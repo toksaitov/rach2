@@ -9,9 +9,9 @@
 //
 // Usage:
 //
-//	tailnet serve DIR CONTROL DERP ADMIN ALLOWED DENIED
-//	                        run the tailnet, its files in DIR, on five ports
-//	                        of 127.0.0.1
+//	tailnet serve DIR CONTROL DERP ADMIN ALLOWED DENIED [UDP]
+//	                        run the tailnet, its files in DIR, on five TCP
+//	                        ports of 127.0.0.1 and with a direct UDP port
 //	tailnet pipe PORT       join standard input and output to 127.0.0.1:PORT
 //	tailnet ask PORT PATH [URL]
 //	                        print what the ADMIN port PORT answers to PATH
@@ -34,6 +34,7 @@
 //	                GET /approvals makes each login from then on wait for an
 //	                approval, and GET /approve?url=URL gives it to the machine
 //	                that was shown URL
+//	                GET /stop-relay closes DERP for the direct case
 package main
 
 import (
@@ -57,12 +58,15 @@ import (
 	"os/signal"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"tailscale.com/derp/derpserver"
+	"tailscale.com/net/netns"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tsnet"
 	"tailscale.com/tstest/integration/testcontrol"
@@ -81,7 +85,7 @@ const (
 func main() {
 	log.SetFlags(log.Ltime | log.Lmicroseconds)
 	switch {
-	case len(os.Args) == 8 && os.Args[1] == "serve":
+	case (len(os.Args) == 8 || len(os.Args) == 9) && os.Args[1] == "serve":
 		serve(os.Args[2], os.Args[3:])
 	case len(os.Args) == 3 && os.Args[1] == "pipe":
 		pipe(os.Args[2])
@@ -90,7 +94,7 @@ func main() {
 	case len(os.Args) == 5 && os.Args[1] == "ask":
 		ask(os.Args[2], os.Args[3], url.Values{"url": {os.Args[4]}})
 	default:
-		fmt.Fprintln(os.Stderr, "usage: tailnet serve DIR CONTROL DERP ADMIN ALLOWED DENIED | "+
+		fmt.Fprintln(os.Stderr, "usage: tailnet serve DIR CONTROL DERP ADMIN ALLOWED DENIED [UDP] | "+
 			"pipe PORT | ask PORT PATH [URL]")
 		os.Exit(2)
 	}
@@ -172,6 +176,8 @@ func certificate(file string) tls.Certificate {
 type tailnet struct {
 	control  *testcontrol.Server
 	derpPort int
+	udpPort  uint16 // allowed's UDP port in the direct case, otherwise zero
+	relayOff atomic.Bool
 
 	mu      sync.Mutex
 	changed chan bool
@@ -291,8 +297,21 @@ func (t *tailnet) stream(ctx context.Context, w testcontrol.MapStreamWriter, req
 		}
 		now := time.Now().UTC()
 		res.ControlTime = &now
+		relayOff := t.relayOff.Load()
 		res.DERPMap = t.derpMap(res.Node)
+		if relayOff {
+			res.DERPMap = &tailcfg.DERPMap{
+				OmitDefaultRegions: true, Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{},
+			}
+			res.Node.HomeDERP = 0
+			for _, p := range res.Peers {
+				p.HomeDERP = 0
+			}
+		}
 		res.PacketFilter = t.policy(res.Node)
+		if t.udpPort != 0 {
+			t.directEndpoints(res.Peers)
+		}
 		if w.SendMapMessage(res) != nil {
 			return
 		}
@@ -304,6 +323,18 @@ func (t *tailnet) stream(ctx context.Context, w testcontrol.MapStreamWriter, req
 			if w.SendMapMessage(&tailcfg.MapResponse{KeepAlive: true}) != nil {
 				return
 			}
+		}
+	}
+}
+
+// directEndpoints gives the direct guest the host's loopback address as
+// seen through QEMU. The peer learns the guest's translated address from
+// discovery traffic.
+func (t *tailnet) directEndpoints(peers []*tailcfg.Node) {
+	for _, p := range peers {
+		p.Endpoints = nil
+		if p.Hostinfo.Hostname() == "allowed" {
+			p.Endpoints = []netip.AddrPort{netip.AddrPortFrom(netip.MustParseAddr("10.0.2.2"), t.udpPort)}
 		}
 	}
 }
@@ -361,6 +392,13 @@ func serve(dir string, ports []string) {
 	admin, _ := listen(ports[2])
 
 	t := &tailnet{derpPort: relayPort, changed: make(chan bool)}
+	if len(ports) == 6 {
+		port, err := strconv.ParseUint(ports[5], 10, 16)
+		check(err)
+		t.udpPort = uint16(port)
+		// QEMU's host alias reaches loopback, outside the default interface.
+		netns.SetEnabled(false)
+	}
 	t.control = &testcontrol.Server{
 		Logf:            func(string, ...any) {},
 		RequireAuthKey:  authKey,
@@ -391,6 +429,9 @@ func serve(dir string, ports []string) {
 			ControlURL: fmt.Sprintf("http://127.0.0.1:%d", plainPort),
 			Logf:       func(string, ...any) {},
 		}
+		if name == "allowed" {
+			peer.Port = t.udpPort
+		}
 		check(os.MkdirAll(peer.Dir, 0o700))
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		_, err := peer.Up(ctx)
@@ -415,6 +456,18 @@ func serve(dir string, ports []string) {
 	})
 	mux.HandleFunc("/peer", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintln(w, t.peer("allowed").Addresses[0].Addr())
+	})
+	mux.HandleFunc("/stop-relay", func(w http.ResponseWriter, r *http.Request) {
+		if t.udpPort == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		if err := derp.Close(); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		t.relayOff.Store(true)
+		t.announce()
 	})
 	mux.HandleFunc("/approvals", func(w http.ResponseWriter, r *http.Request) {
 		t.control.RequireAuth = true

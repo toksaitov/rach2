@@ -1,0 +1,146 @@
+.Dd December 16, 2026
+.Dt FUSE 4
+.Os
+.Sh NAME
+.Nm fuse
+.Nd user-space file system transport
+.Sh DESCRIPTION
+.Pa /dev/fuse
+is a character device with major 10 and minor 229.
+Each open gives a new connection.
+Descriptor duplication and passing keep the same connection, and the
+.Dv FUSE_DEV_IOC_CLONE
+ioctl, whose argument points to a descriptor of a connection that has been
+mounted, attaches a freshly opened description to that connection, as
+libfuse does for each thread with
+.Fl o Cm clone_fd .
+The close of the last description of a connection ends it.
+.Ss Mounting
+A
+.Cm fuse
+or
+.Cm fuseblk
+mount names a connection in its data string, and a type
+.Cm fuse . Ns Ar subtype
+or the option
+.Cm subtype= Ns Ar name
+gives the mount a subtype, which the mount tables show after the type, as
+.Ql fuse.sshfs .
+The required options are
+.Cm fd= Ns Ar number ,
+.Cm rootmode= Ns Ar octal-mode ,
+.Cm user_id= Ns Ar uid ,
+and
+.Cm group_id= Ns Ar gid ;
+.Cm max_read= Ns Ar bytes ,
+.Cm blksize= Ns Ar bytes ,
+.Cm allow_other
+and
+.Cm default_permissions
+are optional.
+The root mode names a directory.
+The descriptor must be of
+.Pa /dev/fuse ,
+opened in the mounter's user namespace, or the mount is
+.Er EINVAL ;
+a connection that another mount has taken is
+.Er EBUSY .
+A mount whose
+.Cm user_id
+is not 0 is always
+.Dv MS_NOSUID
+and
+.Dv MS_NODEV .
+.Pp
+A caller privileged over its own mount namespace may mount
+.Cm fuse
+in a user namespace; an ordinary user mounts through
+.Xr fusermount3 1 ,
+which is set-user-ID root.
+.Pp
+Only a process whose real, effective, saved and file-system user IDs are
+.Cm user_id
+and whose group IDs are
+.Cm group_id
+may reach the mount, unless
+.Cm allow_other
+lets every process in the connection's user namespace and its descendants
+reach it; any other, root included, is
+.Er EACCES .
+With
+.Cm default_permissions
+the kernel judges each access by the mode bits the daemon reports, as on
+any other file system.
+Without it the kernel checks no mode bits and the daemon judges each
+request by the caller's identity it carries.
+.Ss The daemon's side
+A read or
+.Xr readv 2
+takes one whole request; a request larger than the buffer ends that request
+with
+.Er EIO ,
+an INIT request larger than the buffer ends the connection, and the read is
+.Er EMSGSIZE .
+A write or
+.Xr writev 2
+gives one whole reply, its vector gathered into one message of at most 36
+KiB.
+A nonblocking read with no pending request returns
+.Er EAGAIN .
+An invalid reply header returns
+.Er EINVAL .
+A reply with a stale identity returns
+.Er ENOENT .
+A message with identity 0 and a positive error is a notification:
+.Dv FUSE_NOTIFY_INVAL_INODE ,
+.Dv FUSE_NOTIFY_INVAL_ENTRY
+and
+.Dv FUSE_NOTIFY_DELETE
+are taken, and any other is
+.Er EINVAL .
+.Pp
+A daemon that answers
+.Dv FUSE_OPEN
+or
+.Dv FUSE_OPENDIR
+with
+.Er ENOSYS
+is not asked to open again: files and directories open with no handle and
+are not released.
+.Er ENOSYS
+from
+.Dv FUSE_FLUSH ,
+.Dv FUSE_FSYNC
+or
+.Dv FUSE_FSYNCDIR
+stops those requests on the mount the same way.
+.Ss The end of a connection
+The close of the last description, a write to
+.Pa abort
+in
+.Xr fusectl 5 ,
+or
+.Xr umount2 2
+with
+.Dv MNT_FORCE
+ends the connection.
+A request the daemon holds then fails with
+.Er ECONNABORTED ,
+every later request with
+.Er ENOTCONN ,
+and the daemon's next read with
+.Er ENODEV .
+The mount stays until it is unmounted; an unmount while a file is open on it
+is
+.Er EBUSY ,
+as for any other mount.
+The unmount of a
+.Cm fuseblk
+mount sends
+.Dv FUSE_DESTROY
+first and waits for its answer.
+.Sh SEE ALSO
+.Xr fuse3 1 ,
+.Xr mount 2 ,
+.Xr umount2 2 ,
+.Xr fusectl 5

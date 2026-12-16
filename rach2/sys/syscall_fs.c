@@ -56,6 +56,7 @@
 #include "fs/ext2.h"
 #include "fs/devfs.h"
 #include "fs/kmsg.h"
+#include "fs/fuse/device.h"
 #include "fs/devtree.h"
 #include "fs/synthfs.h"
 #include "fs/sysfs.h"
@@ -2069,7 +2070,8 @@ static uint32_t iov_prefix(struct kernel_iovec *iov, int count, int into);
  * lock, to a pty master, under the pair's lock (`pty_master_writev`), or
  * to a pipe end as one write
  * (`pipe_writev`), a Unix socket as one send (`unix_writev`), a tap as
- * one frame (`tap_writev`), or /dev/kmsg as one record (`kmsg_writev`).
+ * one frame (`tap_writev`), /dev/kmsg as one record (`kmsg_writev`), or
+ * /dev/fuse as one reply (`fuse_device_writev`).
  * `entry` is held and open for writing, and `count` is in
  * range. Return the bytes written or an import, allocation or write error. */
 static long writev_whole(fd_entry_t *entry, uintptr_t addr, int count)
@@ -2086,6 +2088,8 @@ static long writev_whole(fd_entry_t *entry, uintptr_t addr, int count)
     rc = iov_import(iov, addr, count, -1);
     if (rc > 0 && tap_is(entry)) {
         rc = tap_writev(entry, iov, count, (uint32_t)rc);
+    } else if (rc > 0 && fuse_device_is(entry)) {
+        rc = fuse_device_writev(entry, iov, count, (uint32_t)rc);
     } else if (rc > 0) {
         if (entry->type == FD_TYPE_CONSOLE) {
             rc = console_writev(entry, iov, count);
@@ -2117,7 +2121,8 @@ static long writev_whole(fd_entry_t *entry, uintptr_t addr, int count)
  * as Linux's tty_write holds atomic_write_lock over its iterator, and a
  * pipe end takes it as one write, as Linux's
  * `pipe_write` takes it; /dev/kmsg makes one record of it; a Unix socket
- * sends the vector as one send, as Linux's sock_write_iter does
+ * sends the vector as one send, as Linux's sock_write_iter does, and
+ * /dev/fuse takes it as one reply, as Linux's fuse_dev_write does
  * (`writev_whole`). Otherwise elements are written in order
  * (`writev_elements`). The vector is checked whole first
  * (`iov_import`), and its total cut at MAX_RW_COUNT. The descriptor is
@@ -2147,8 +2152,8 @@ static long writev(int fd, uintptr_t iov_user, int iovcnt)
     }
     entry = fd_get(current_proc->fds, fd);
     if (entry && (entry->type == FD_TYPE_PTM || entry->type == FD_TYPE_UNIX || pipe_is(entry) ||
-                  tap_is(entry) || entry->type == FD_TYPE_CONSOLE || pty_slave_tty(entry) ||
-                  kmsg_is(entry))) {
+                  tap_is(entry) || fuse_device_is(entry) || entry->type == FD_TYPE_CONSOLE ||
+                  pty_slave_tty(entry) || kmsg_is(entry))) {
         return writev_whole(entry, iov_user, iovcnt);
     }
     if (iov_mount_file(entry)) {
@@ -5932,14 +5937,27 @@ static int type_is(const char *type, const char *name)
     return *type == *name;
 }
 
+/** Whether the type name `type` is `name` or `name` with a subtype after a
+ * dot, as "fuse.sshfs" is FUSE's. */
+static int type_family(const char *type, const char *name)
+{
+    while (*name && *type == *name) {
+        type++;
+        name++;
+    }
+    return !*name && (*type == '\0' || *type == '.');
+}
+
 /**
  * Whether the caller may mount or unmount a file system of type `type`
  * (NULL for an unmount or a change of propagation): privileged, or
  * privileged over its mount namespace, where the types a user namespace
- * may mount on Linux are proc, sysfs, tmpfs, mqueue and devpts; proc only
- * with privilege over the PID namespace it shows and sysfs over the network
- * namespace, as on Linux, so that hidepid= of the system's /proc is not
- * undone by a mount of another.
+ * may mount on Linux are proc, sysfs, tmpfs, mqueue, devpts and FUSE, with
+ * or without a subtype, whose mount checks that the device was opened in
+ * the same user namespace (fs/fuse/mount.c); proc only with privilege over
+ * the PID namespace it shows and sysfs over the network namespace, as on
+ * Linux, so that hidepid= of the system's /proc is not undone by a mount of
+ * another.
  */
 int mount_privileged(const char *type)
 {
@@ -5957,7 +5975,8 @@ int mount_privileged(const char *type)
     if (type && type_is(type, "sysfs")) {
         return ns_owner_privileged(current_proc, &proc_netns(current_proc)->c);
     }
-    return !type || type_is(type, "tmpfs") || type_is(type, "mqueue") || type_is(type, "devpts");
+    return !type || type_is(type, "tmpfs") || type_is(type, "mqueue") || type_is(type, "devpts") ||
+           type_family(type, "fuse");
 }
 
 /**
@@ -6151,10 +6170,10 @@ static int32_t mount_call(const isr_params_t *params, uint32_t flags)
  * negative errno.
  *
  * The caller must have privilege, or privilege over its mount namespace for
- * a bind, a move or a change of propagation, for proc, sysfs, tmpfs, mqueue
- * and devpts (`mount_privileged`), and for a remount of a bind's flags that
- * only its namespace sees and that clears none of read-only, nosuid, nodev
- * and noexec (`remount_at`), or the call is -EPERM; a remount of a file
+ * a bind, a move or a change of propagation, for proc, sysfs, tmpfs, mqueue,
+ * devpts and FUSE (`mount_privileged`), and for a remount of a bind's flags
+ * that only its namespace sees and that clears none of read-only, nosuid,
+ * nodev and noexec (`remount_at`), or the call is -EPERM; a remount of a file
  * system needs the privilege itself, as on Linux, where those four flags of
  * a mount a user namespace was given cannot be cleared there. The strings
  * are copied here, the target made an absolute canonical path, a relative
@@ -9674,7 +9693,8 @@ static uint32_t readv_room(const struct kernel_iovec *iov, uint32_t left)
  * tcp_recvmsg and pipe_read take an iov_iter: the wait, the end of input
  * and -EAGAIN come first, and a copy that faults leaves its bytes queued.
  * A tap is one frame scattered across the vector (`tap_readv`), as Linux's
- * tun_chr_read_iter.
+ * tun_chr_read_iter, and /dev/fuse one request (`fuse_device_readv`), as
+ * Linux's fuse_dev_read.
  *
  * Anything else, a device or a /proc file among them, is read for the first
  * buffer by the ordinary read, which waits if it must, and for each later
@@ -9710,6 +9730,9 @@ static long readv_elements(fd_entry_t *entry, int fd, const struct kernel_iovec 
     }
     if (tap_is(entry)) {
         return tap_readv(entry, iov, count);
+    }
+    if (fuse_device_is(entry)) {
+        return fuse_device_readv(entry, iov, count, wanted);
     }
     walk = !entry->ops && entry->type == FD_TYPE_FILE;
 

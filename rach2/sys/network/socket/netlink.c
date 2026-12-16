@@ -3117,8 +3117,9 @@ static void change_answer(struct nl_build *b, const uint8_t *req, uint16_t type,
  * reads it: forwarding, the reverse-path filter, which IPv6 has not,
  * multicast forwarding, proxy ARP or neighbour discovery, and the routes
  * through a link that is down. Each is 0, since this stack does none of
- * them, but IPv6's forwarding, which is `net.ipv6.conf.*.forwarding`
- * (`nd6_conf_get`).
+ * them, but forwarding, which is `net.ipv4.conf.*.forwarding`
+ * (`netconf4_conf_get`) or `net.ipv6.conf.*.forwarding` (`nd6_conf_get`)
+ * of the caller's network namespace.
  */
 static void netconf_msg(struct nl_build *b, uint8_t family, uint32_t index, uint16_t flags)
 {
@@ -3132,6 +3133,11 @@ static void netconf_msg(struct nl_build *b, uint8_t family, uint32_t index, uint
                            : index == NETCONFA_IFINDEX_DEFAULT ? ND6_CONF_DEFAULT
                                                                : (int)index,
                            ND6_FORWARDING, &forwarding);
+    } else {
+        (void)netconf4_conf_get(index == NETCONFA_IFINDEX_ALL       ? NETCONF4_CONF_ALL
+                                : index == NETCONFA_IFINDEX_DEFAULT ? NETCONF4_CONF_DEFAULT
+                                                                    : (int)index,
+                                NETCONF4_FORWARDING, &forwarding);
     }
     ncm[0] = family;
     msg_attr32(msg, NETCONFA_IFINDEX, index);

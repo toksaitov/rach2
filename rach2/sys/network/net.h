@@ -81,6 +81,8 @@ struct net_mib {
     uint32_t ip_in_receives;       /* every datagram a card or the loopback gave IP */
     uint32_t ip_in_hdr_errors;     /* a bad version, length or header checksum */
     uint32_t ip_in_addr_errors;    /* for another host, not a group, or a spoofed source */
+    uint32_t ip_forw_datagrams;    /* forwarded to another host (`ip_forward`) */
+    uint32_t ip_in_no_routes;      /* to be forwarded, with no route to its destination */
     uint32_t ip_in_unknown_protos; /* a protocol other than ICMP, UDP and TCP */
     uint32_t ip_in_discards;       /* a broadcast that is not UDP, or no memory */
     uint32_t ip_in_delivers;       /* handed to ICMP, UDP or TCP */

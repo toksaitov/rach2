@@ -37,6 +37,11 @@ int net_hook_register(struct net_hook_ops *ops)
     return 0;
 }
 
+int net_hook_any(int family, int point)
+{
+    return net_hooks[family][point] != 0;
+}
+
 int net_hook_run(int family, int point, struct net_pkt *pkt)
 {
     const struct net_hook_ops *ops;

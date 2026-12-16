@@ -7,7 +7,9 @@
  *
  * It listens on 127.0.0.1 at a port the kernel chooses, prints
  * `rdp-relay: listening on port N` to stderr, and relays each connection it
- * accepts, one at a time, to 127.0.0.1 at PORT, until it is killed.
+ * accepts, one at a time, to 127.0.0.1 at PORT, until it is killed. SIGUSR1
+ * makes the delay five times as long, as a line that fills does, and SIGUSR2
+ * makes it DELAY-MS again.
  */
 
 #define _GNU_SOURCE
@@ -47,6 +49,7 @@ struct flow {
 };
 
 static uint64_t delay_ns, ns_per_byte;
+static volatile sig_atomic_t longer; /* the delay is five times as long */
 
 /** Nanoseconds of the monotonic clock. */
 static uint64_t now_ns(void)
@@ -74,7 +77,7 @@ static int flow_read(struct flow *f)
         return 0;
     }
     c->next = NULL;
-    c->due = now_ns() + delay_ns;
+    c->due = now_ns() + (longer ? 5 * delay_ns : delay_ns);
     c->len = (size_t)n;
     c->off = 0;
     if (f->tail)
@@ -194,6 +197,12 @@ static int loopback(int port, int listening)
     return fd;
 }
 
+/** SIGUSR1 and SIGUSR2: the longer delay, and the first one again. */
+static void on_delay(int sig)
+{
+    longer = sig == SIGUSR1;
+}
+
 /** rdp-relay PORT DELAY-MS KBIT/S */
 int main(int argc, char **argv)
 {
@@ -210,6 +219,8 @@ int main(int argc, char **argv)
     delay_ns = (uint64_t)atoi(argv[2]) * 1000000ULL;
     ns_per_byte = 8000000ULL / (uint64_t)kbits;
     signal(SIGPIPE, SIG_IGN);
+    signal(SIGUSR1, on_delay);
+    signal(SIGUSR2, on_delay);
     lfd = loopback(0, 1);
     if (lfd < 0 || getsockname(lfd, (struct sockaddr *)&a, &len) < 0) {
         perror("rdp-relay: listen");

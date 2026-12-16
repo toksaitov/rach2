@@ -117,6 +117,18 @@ sessions() {
         sed -n 's/^rdpd: session \([0-9]*\): started.*/\1/p' "$C/rdpd.log"
 }
 
+# slow_link DELAY KBITS: put a relay with that delay each way and that rate
+# between the clients and rdpd, until the case ends; PORT is then its port.
+slow_link() {
+    "$BIN/rdp-relay" "$PORT" "$1" "$2" 2>"$C/relay.log" &
+    RELAY=$!
+    i=0
+    while ! grep -q '^rdp-relay: listening' "$C/relay.log"; do
+        kill -0 "$RELAY" 2>/dev/null && tick 100 || why "the relay did not start" || return 1
+    done
+    PORT=$(sed -n 's/^rdp-relay: listening on port \([0-9]*\)$/\1/p' "$C/relay.log")
+}
+
 # connections: the connection processes rdpd started, by PID.
 connections() {
     sed -n 's/^rdpd: connection \([0-9]*\): from.*/\1/p' "$C/rdpd.log"
@@ -245,11 +257,14 @@ case_layouts() {
         -e "expect-clip $RU_KEYS$KG_KEYS" || why "the Kyrgyz layout went wrong; see kg.log"
 }
 
+# The long text takes several chunks of the channel, the last one shorter.
 case_clipboard() {
     serve || return 1
+    long="$(seq -s ' ' 1000 1400) end"
     probe clip.log "" -e "frame" -e "key 0x23 0x17" -e "$CTRL_C" -e "expect-clip hi" \
         -e "clip from the client" -e "wait 300" -e "$CTRL_V" -e "$CTRL_C" \
-        -e "expect-clip hifrom the client" || why "the clipboard went wrong; see clip.log"
+        -e "expect-clip hifrom the client" -e "clip $long" -e "wait 300" -e "$CTRL_V" \
+        -e "$CTRL_C" -e "expect-clip hifrom the client$long" || why "the clipboard went wrong; see clip.log"
 }
 
 case_sound() {
@@ -304,6 +319,30 @@ case_codecs() {
     done
 }
 
+# AVC444v2 lays its second picture out by the width rounded up to 32, which
+# 1366 and 1360 are not a multiple of. A server that takes the width itself
+# has the client read the red of a pixel some columns to its right: the page's
+# last columns take a wrong colour, and so do the odd columns of a mark, which
+# is 8 pixels wide, anywhere on the screen.
+case_widths() {
+    serve || return 1
+    n=0
+    for width in 1366 1360; do
+        n=$((n + 1))
+        set -- -e "frame" -e "size $width 768"
+        for x in 20 12 6 1; do
+            set -- "$@" -e "pixel $((width - x)) 400 1d2b3a"
+        done
+        set -- "$@" -e "click $((200 * n)) 300" -e "pixel $((200 * n)) 300 e03030" \
+            -e "pixel $((200 * n + 1)) 301 e03030" -e "click $((width - 4)) $((400 + 100 * n))" \
+            -e "pixel $((width - 1)) $((401 + 100 * n)) e03030" -e "pixel $((width - 1)) 400 1d2b3a"
+        probe "$width.log" "/size:${width}x768" "$@" ||
+            why "the colours at a width of $width went wrong; see $width.log" || return 1
+        [ "$(grep -c 'graphics pipeline.*, AVC444v2$' "$C/rdpd.log")" -eq "$n" ] ||
+            why "the server did not choose AVC444v2 at a width of $width" || return 1
+    done
+}
+
 case_backlog() {
     serve || return 1
     probe backlog.log "" -e "frame" -e "clicks 200 20 200 4" -e "pixel 816 200 e03030 30000" \
@@ -317,14 +356,8 @@ case_backlog() {
 # server measures the link's delay.
 case_slow_link() {
     serve || return 1
-    "$BIN/rdp-relay" "$PORT" 60 200 2>"$C/relay.log" &
-    RELAY=$!
-    i=0
-    while ! grep -q '^rdp-relay: listening' "$C/relay.log"; do
-        kill -0 "$RELAY" 2>/dev/null && tick 100 || why "the relay did not start" || return 1
-    done
     server_port=$PORT
-    PORT=$(sed -n 's/^rdp-relay: listening on port \([0-9]*\)$/\1/p' "$C/relay.log")
+    slow_link 60 200 || return 1
     probe slow.log "" -e "frame 60000" -e "key 0x1e" -e "wait 1500" -e "key 0x30" -e "wait 1500" \
         -e "clicks 60 20 200 13" -e "pixel 787 200 e03030 60000" \
         -e "resize 1280 800" -e "size 1280 800 60000" -e "clicks 60 20 260 13" \
@@ -338,6 +371,43 @@ case_slow_link() {
     rtt=$(sed -n 's/.*: frames: .* rtt \([0-9]*\) ms,.*/\1/p' "$C/rdpd.log")
     [ -n "$rtt" ] || why "the connection logged no figures" || return 1
     [ "$rtt" -ge 120 ] || why "the server measured $rtt ms over a link of 120"
+}
+
+# On a link whose delay grows the server lowers its rate as far as it goes,
+# and OpenH264 then skips pictures: after a pasted block of text, and with
+# AVC444v2 often. What a skipped one changed must still reach the client. Each
+# mark is clicked far from the others, so that no later picture draws it again
+# in passing, and the client's screen is then what a new connection shows.
+case_skipped_frames() {
+    serve || return 1
+    server_port=$PORT
+    slow_link 60 4000 || return 1
+    link_port=$PORT
+    block=$(seq -s ' ' 1000 1400)
+    top=100
+    for spec in "AVC444v2|" "AVC420|/gfx:AVC420,thin-client"; do
+        codec=${spec%%|*}
+        PORT=$link_port
+        set -- -e "frame 60000" -e "run kill -USR1 $RELAY"
+        for x in 20 40 60 80 100 120 140 160; do
+            set -- "$@" -e "click $x $((top - 50))" -e "wait 650"
+        done
+        set -- "$@" -e "run kill -USR2 $RELAY" -e "wait 700"
+        for y in 0 100 200; do
+            set -- "$@" -e "clip $block" -e "wait 400" -e "$CTRL_V" -e "wait 400"
+            for x in 40 130 220 310 400 490 580 670 760 850 940; do
+                set -- "$@" -e "click $x $((top + y))" -e "wait 160"
+            done
+        done
+        probe "marks-$codec.log" "${spec#*|}" "$@" -e "pixel 940 $((top + y)) e03030 60000" \
+            -e "save $C/$codec.ppm" ||
+            why "the marks with $codec went wrong; see marks-$codec.log" || return 1
+        PORT=$server_port
+        probe "new-$codec.log" "${spec#*|}" -e "frame" -e "like $C/$codec.ppm" ||
+            why "$codec left the client another picture than the desktop's; see new-$codec.log" ||
+            return 1
+        top=$((top + 320))
+    done
 }
 
 case_reconnect_automatic() {
@@ -516,8 +586,8 @@ case_account_nologin() {
     kept_out "the account's shell refuses logins"
 }
 
-ALL="login keyboard_pointer unicode layouts clipboard sound microphone resize codecs backlog \
-slow_link reconnect_automatic reconnect_ordinary replaced logout connection_killed wrong_password \
+ALL="login keyboard_pointer unicode layouts clipboard sound microphone resize codecs widths backlog \
+slow_link skipped_frames reconnect_automatic reconnect_ordinary replaced logout connection_killed wrong_password \
 unknown_user revoked account_made_again credentials_open certificate_refused \
 certificate_trusted screen_permission account_locked account_expired account_nologin"
 
