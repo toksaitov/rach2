@@ -1009,7 +1009,7 @@ struct netdev *netdev_first(void);
  *
  * The drivers are asked in the order of the table in netdev.c, each for its
  * cards from the first until it answers `NETDEV_ABSENT`. A card that comes
- * up is the next interface, `eth0` upward with indexes from 1, and the
+ * up is the next interface, `eth0` upward with indexes from 2, and the
  * first one's station address is copied to `net_mac`. A card that fails is
  * stopped and the next card asked; a driver is given up after
  * `NETDEV_CARDS` failures, and the probe ends once `NETDEV_CARDS` cards are

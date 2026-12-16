@@ -118,7 +118,8 @@ struct nd6_conf {
     uint8_t secret_set;
 };
 
-/* What neighbour discovery keeps for one interface, by its index less 1. */
+/* What neighbour discovery keeps for one interface, by its slot less 1
+ * (`netdev_slot`). */
 struct nd6_if {
     struct nd6_conf conf;
     uint8_t started;       /* whether discovery runs, from up until down or disable */
