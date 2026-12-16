@@ -65,6 +65,7 @@ struct uring {
     uint32_t cq_head;
     uint32_t cq_tail;
     uint32_t reserved; /* completion slots held by in-flight requests */
+    int submit_all;    /* IORING_SETUP_SUBMIT_ALL: a refused entry ends no batch */
 };
 
 static int async_available;
@@ -313,6 +314,7 @@ static struct uring *ring_new(const struct uring_params *p)
     }
     ring->queues = area_new(p->sq.extra + p->sq_entries * sizeof(uint32_t));
     ring->sqe_size = (p->flags & URING_SETUP_SQE128) ? 128u : sizeof(struct uring_sqe);
+    ring->submit_all = (p->flags & URING_SETUP_SUBMIT_ALL) != 0;
     ring->entries = area_new(p->sq_entries * ring->sqe_size);
     if (!ring->queues || !ring->entries) {
         ring_free(ring);
@@ -425,35 +427,51 @@ int uring_supported(uint8_t op)
            (async_available && (async_op(op) || op == URING_OP_URING_CMD));
 }
 
-/** Validate a device command and leave completion space for cancellation. */
-static int32_t run_cmd(struct uring *ring, const struct uring_sqe *sqe, const void *command,
-                       int *queued)
-{
-    if (ring->sqe_size != 128u || sqe->personality || sqe->ioprio || sqe->extra ||
-        (sqe->flags & ~URING_SQE_FIXED_FILE) || sqe->op_flags || sqe->buf_index) {
-        return -EINVAL;
-    }
-    if (ring->reserved == ring->cq_entries) {
-        return -EAGAIN;
-    }
-    return uring_device_cmd(ring, &ring->resources, sqe, command, queued);
-}
-
-/** Serve a copied entry, leaving a CQ slot open for pending cancellation. */
-static int32_t run_sqe(struct uring *ring, const struct uring_sqe *sqe, const void *command,
-                       int *queued)
+/**
+ * The error with which the ring refuses the copied entry `sqe` before it
+ * runs, as Linux's io_init_req refuses one: EINVAL for a field its
+ * operation does not take, EOPNOTSUPP for an operation the kernel does not
+ * serve; or 0. A refused entry ends the batch unless the ring has
+ * IORING_SETUP_SUBMIT_ALL (`submit`).
+ */
+static int32_t sqe_check(const struct uring *ring, const struct uring_sqe *sqe)
 {
     if (sqe->opcode == URING_OP_URING_CMD && async_available) {
-        return run_cmd(ring, sqe, command, queued);
+        return ring->sqe_size != 128u || sqe->personality || sqe->ioprio || sqe->extra ||
+                       (sqe->flags & ~URING_SQE_FIXED_FILE) || sqe->op_flags || sqe->buf_index
+                   ? -EINVAL
+                   : 0;
     }
     if (sqe->personality || sqe->ioprio || sqe->extra || sqe->addr3 || sqe->pad) {
         return -EINVAL;
     }
     if (data_op(sqe->opcode)) {
-        return (sqe->flags & ~URING_SQE_FIXED_FILE) ? -EINVAL : uring_data(&ring->resources, sqe);
+        return (sqe->flags & ~URING_SQE_FIXED_FILE) ? -EINVAL : 0;
     }
     if (sqe->flags || sqe->buf_index) {
         return -EINVAL;
+    }
+    if (async_available && async_op(sqe->opcode)) {
+        return 0;
+    }
+    if (sqe->opcode == URING_OP_NOP) {
+        return sqe->op_flags ? -EINVAL : 0;
+    }
+    return -EOPNOTSUPP;
+}
+
+/** Serve a copied entry that `sqe_check` accepted, leaving a CQ slot open
+ * for pending cancellation. */
+static int32_t run_sqe(struct uring *ring, const struct uring_sqe *sqe, const void *command,
+                       int *queued)
+{
+    if (sqe->opcode == URING_OP_URING_CMD && async_available) {
+        return ring->reserved == ring->cq_entries
+                   ? -EAGAIN
+                   : uring_device_cmd(ring, &ring->resources, sqe, command, queued);
+    }
+    if (data_op(sqe->opcode)) {
+        return uring_data(&ring->resources, sqe);
     }
     if (async_available && async_op(sqe->opcode)) {
         if ((sqe->opcode == URING_OP_POLL_ADD || sqe->opcode == URING_OP_TIMEOUT) &&
@@ -462,14 +480,13 @@ static int32_t run_sqe(struct uring *ring, const struct uring_sqe *sqe, const vo
         }
         return uring_async_submit(ring, sqe, queued);
     }
-    if (sqe->opcode == URING_OP_NOP) {
-        return sqe->op_flags ? -EINVAL : 0;
-    }
-    return -EOPNOTSUPP;
+    return 0;
 }
 
 /** Consume the submitted range, reserving CQ space before an operation
- * sleeps. */
+ * sleeps. An entry `sqe_check` refuses completes with its error and, unless
+ * the ring has IORING_SETUP_SUBMIT_ALL, is the batch's last, counted among
+ * those consumed, as in Linux's io_submit_sqes. */
 static long submit(struct uring *ring, uint32_t count)
 {
     uint32_t tail = load_index(&ring->shared->sq_tail);
@@ -480,7 +497,7 @@ static long submit(struct uring *ring, uint32_t count)
         char extended[128];
     } sqe;
     int32_t rc;
-    int queued;
+    int queued, refused;
 
     if (available > ring->sq_entries) {
         tail = ring->sq_head + ring->sq_entries;
@@ -504,9 +521,16 @@ static long submit(struct uring *ring, uint32_t count)
         }
         ring->reserved++;
         queued = 0;
-        rc = run_sqe(ring, &sqe.base, sqe.extended + URING_CMD_OFFSET, &queued);
+        rc = sqe_check(ring, &sqe.base);
+        refused = rc != 0;
+        if (!refused) {
+            rc = run_sqe(ring, &sqe.base, sqe.extended + URING_CMD_OFFSET, &queued);
+        }
         if (!queued) {
             uring_complete(ring, sqe.base.user_data, rc);
+        }
+        if (refused && !ring->submit_all) {
+            break;
         }
     }
     return done;
