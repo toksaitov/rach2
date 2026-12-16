@@ -134,6 +134,11 @@ The mount stays until it is unmounted; an unmount while a file is open on it
 is
 .Er EBUSY ,
 as for any other mount.
+The unmount of a
+.Cm fuseblk
+mount sends
+.Dv FUSE_DESTROY
+first and waits for its answer.
 .Sh SEE ALSO
 .Xr fuse3 1 ,
 .Xr mount 2 ,

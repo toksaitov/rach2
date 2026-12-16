@@ -328,6 +328,7 @@ int main(void)
             "mount proc");
     exercise(0);
     exercise(1);
+    blk_exercise();
     user_exercise(1);
     user_exercise(0);
     require(umount(CONTROL) == 0, "unmount control");
