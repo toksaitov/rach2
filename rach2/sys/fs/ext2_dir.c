@@ -1054,16 +1054,17 @@ static int order_after(struct ext2_mount *em, uint64_t blk)
  * that an operation in progress stops there; or a write's -errno, with the
  * block still dirty.
  *
- * DIR_NOW writes the block to the device, after the blocks it waits for,
- * their requests answered before its own is sent, without the disk's flush
- * but before an `after` (`bcache_sync_block_ordered`), as Linux's
- * `ext2_handle_dirsync` writes a directory's pages after every change of
- * its entries (fs/ext2/dir.c:440-447, called at 470, 557, 611 and 650 in
- * Linux 6.12.115). A removed name takes it, so that the name is on the
- * device before the inode it named loses its count, is freed, gives up its
- * blocks or is given to another file: those changes are not all of blocks
- * that carry orders. `fsync`, `sync` and an unmount flush what it leaves in
- * the disk's cache.
+ * DIR_NOW writes the block to the device, after the blocks it waits for
+ * (`bcache_sync_block_ordered`), as Linux's `ext2_handle_dirsync` writes a
+ * directory's pages after every change of its entries (fs/ext2/dir.c:440-447,
+ * called at 470, 557, 611 and 650 in Linux 6.12.115). A removed name takes
+ * it, so that the name is on the device before the inode it named loses its
+ * count, is freed, gives up its blocks or is given to another file: those
+ * changes are not all of blocks that carry orders. The write stays in the
+ * disk's own cache, and the operation's later changes of inode tables and
+ * directories are ordered after it, so that the disk is flushed before one
+ * of them is written and a loss of power never leaves the name on an inode
+ * already cleared. `fsync`, `sync` and an unmount flush the rest.
  *
  * A name added takes DIR_ORDER when the operation's next step depends on
  * it, as a rename's removal of the old name does, and DIR_BACK when it is
@@ -1086,7 +1087,8 @@ static int dir_commit(struct ext2_mount *em, uint64_t off, uint32_t len, int how
         return -EROFS;
     }
     for (; rc == 0 && how != DIR_BACK && blk <= end; blk++) {
-        rc = how == DIR_NOW ? bcache_sync_block_ordered(em->dev, blk) : order_after(em, blk);
+        rc = how == DIR_NOW ? bcache_sync_block_ordered(em->dev, blk) : 0;
+        rc = rc == 0 ? order_after(em, blk) : rc;
     }
     return rc;
 }

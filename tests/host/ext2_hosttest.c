@@ -3347,22 +3347,24 @@ static void order_row_under(uint32_t buffers, int cross_calls, uint32_t first)
  * A mount without `sync` or `dirsync` writes back: creates and writes leave
  * the new inodes, the root's entries and the files' data dirty in the
  * cache, each entry ordered after the table block that holds its inode
- * (`inode_commit`), and send the device nothing. A remove writes the
- * root's block at once, as Linux's `ext2_handle_dirsync` writes a
- * directory's pages (`dir_commit`), and so first the table block its new
- * names wait for, with both inodes in use there, so that a stop never
- * leaves an entry naming a zeroed inode. The disk is flushed between the
- * table and the directory block to keep that order through power loss. An
- * fsync writes the rest and flushes the disk, and the volume unmounts clean.
- * The device is marked write-through, so that a write sent without
- * `BLOCK_REQ_NOFLUSH` would count as a flush; the removed file's inode and
- * blocks are freed at its last put.
+ * (`inode_commit`), and send the device nothing. A remove of a name that
+ * is not the last added (`name_unwritten`) writes the root's block at once,
+ * as Linux's `ext2_handle_dirsync` writes a directory's pages
+ * (`dir_commit`), and so first the table block its new names wait for, with
+ * both inodes in use there, so that a stop never leaves an entry naming a
+ * zeroed inode. The disk is flushed before the table block, which waits for
+ * the bitmaps, and between it and the directory block, to keep that order
+ * through power loss. An fsync writes the rest and flushes the disk, and
+ * the volume unmounts clean. The device is marked write-through, so that a
+ * write sent without `BLOCK_REQ_NOFLUSH` would count as a flush; the
+ * removed file's inode and blocks are freed at its last put.
  */
 static uint64_t node_table_lba(void *node, uint32_t *slot);
 
 /** Whether the writes `wlog[from, to)` hold the table block of `node`'s
  * inode, with that inode in use, before the first write of the root's block
- * `root`, with the remove's one flush between the two writes. */
+ * `root`, with one of the remove's two flushes before each of the two
+ * writes. */
 static int inode_before_name(void *node, int from, int to, uint64_t root)
 {
     uint32_t slot = 0;
@@ -3382,8 +3384,8 @@ static int inode_before_name(void *node, int from, int to, uint64_t root)
         return 0;
     }
     p = wlog_data[t] + slot;
-    return (p[0] | p[1] << 8) != 0 && (p[26] | p[27] << 8) != 0 && flush_n == 1 &&
-           t < flush_log[0] && flush_log[0] <= r;
+    return (p[0] | p[1] << 8) != 0 && (p[26] | p[27] << 8) != 0 && flush_n == 2 &&
+           flush_log[0] <= t && t < flush_log[1] && flush_log[1] <= r;
 }
 
 static void default_mount_row(void)
@@ -3408,13 +3410,13 @@ static void default_mount_row(void)
     dev.flags |= BLOCK_WRITE_THROUGH;
     memset(block, 0x5a, sizeof(block));
     f0 = wlog_n;
-    f = make_file(mnt.root, "plain", &rc);
-    g = f ? make_file(mnt.root, "gone", &rc) : 0;
+    g = make_file(mnt.root, "gone", &rc);
+    f = g ? make_file(mnt.root, "plain", &rc) : 0;
     check(f && g && write_at(f, block, sizeof(block), 0) == 0 &&
               write_at(g, block, sizeof(block), 0) == 0 && wlog_n == f0,
           "two creates and writes of three blocks to each send the device nothing");
     g1 = wlog_n;
-    check(g && OPS->unlink(&mnt, mnt.root, "gone") == 0, "and the remove of one");
+    check(g && OPS->unlink(&mnt, mnt.root, "gone") == 0, "and the remove of the older");
     entries = inode_before_name(f, g1, wlog_n, root) && inode_before_name(g, g1, wlog_n, root);
     if (g) {
         OPS->put(&mnt, g);
@@ -3424,7 +3426,7 @@ static void default_mount_row(void)
         entries = entries && wlog_count[i] % 8 == 0;
     }
     check(entries, "the remove sends the table block of both new inodes, in use, before the "
-                   "root's entries, with a flush between them, on a mount without dirsync");
+                   "root's entries, with a flush before each, on a mount without dirsync");
     flushes = flush_n;
     check(f && OPS->fsync(&mnt, 0) == 0 && wlog_n > 0 && flush_n > flushes,
           "and an fsync writes them and flushes the disk");

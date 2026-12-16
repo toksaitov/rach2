@@ -368,10 +368,9 @@ int bcache_flush(block_device_t *dev);
  * until nothing is left to wait for, and once a write of the device has
  * failed writes none of them: not alone, not in a run, and not ahead of an
  * `after`, which stays dirty with it. On a write-through disk the flush
- * comes between, but in `bcache_sync_block_ordered`, which flushes only
- * before an `after`, and before one that names no blocks only while a
- * first was answered without the flush (`bcache_dirty_ordered`). A sync
- * still retries them.
+ * comes between, whichever call writes the block, and before an `after`
+ * that names no blocks only while a first was answered without the flush
+ * (`bcache_dirty_ordered`). A sync still retries them.
  * The callbacks run under the walks of the dirty buffers, under the cache's
  * write lock, and at a release under its spinlock, and must not sleep; the
  * caller clears them before `arg` goes, which waits for a walk that runs
@@ -412,20 +411,14 @@ int bcache_sync_owned(block_device_t *dev, uint64_t owner);
 int bcache_sync_block(block_device_t *dev, uint64_t blk);
 
 /**
- * `bcache_sync_block` without the disk's flush: the blocks `blk` waits for
- * are written first, and each request that holds them is answered before a
- * block that waits for it is sent, so a stop of the kernel finds them on the
- * disk in that order, but none of the writes, `blk`'s included, is flushed
- * out of a disk's own cache. A loss of power on a disk with a volatile cache
- * may keep a later write and lose an earlier one, as Linux's ext2 leaves it
- * under `dirsync`, which writes a directory and its inode without a flush.
- * A flush still comes before an `after` block among them, for one that
- * names no blocks while a first was answered without one, so a free's
- * cleared pointers and inodes reach the medium before its cleared bits, and
- * before a block that waits by orders (`bcache_order_after`), while the
- * disk answered a write without the flush since its last, so what it is
- * ordered after is on the medium first. `fsync`, `sync` and an unmount
- * flush what this left in the cache.
+ * `bcache_sync_block` that leaves `blk` itself in the disk's own cache,
+ * a `first` too, for a caller that needs the block on the device and not
+ * yet on the medium. What `blk` waits for is on the medium before it, as in
+ * any write, by a flush for each level of its way that needs one. What the
+ * caller writes next may reach the medium before `blk` through a loss of
+ * power unless it waits for it, by `bcache_order_after` after this call or
+ * by a flush. `fsync`, `sync` and an unmount flush what this left in the
+ * cache.
  *
  * @return as `bcache_sync_block`.
  */
