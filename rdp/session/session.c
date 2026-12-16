@@ -369,7 +369,7 @@ static void send_frame(struct session *s)
         m.mem_size = (uint64_t)f->stride * f->height;
         fds[nfds++] = f->memfd;
 #ifdef RDP_HAVE_ENCODERS
-        if (s->prepare && s->desktop) {
+        if (s->prepare) {
             int fd = prepare_nv12(s, f);
 
             if (fd >= 0)
