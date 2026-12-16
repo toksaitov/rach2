@@ -97,6 +97,21 @@ $(TAILSCALE_STAMP): vendor/tailscale/build_tailscale.sh vendor/tailscale/LICENSE
 	@for f in $(TAILSCALE_OUTPUTS); do test -s "$$f" || { echo "tailscale: missing output: $$f" >&2; exit 1; }; done
 tailscale: $(TAILSCALE_STAMP)
 
+# The runc project's own static runc (vendor/runc/Readme.md), which the check
+# of tests/system/containers/runtime/ stages in its root. The step downloads
+# the program, checks it, and stages it with its notices.
+RUNC_STAMP = $(ARCH_BUILD)/vendor-work/runc/.stamp
+RUNC_STAGE = $(VENDOR_STAGE)/runc
+RUNC_OUTPUTS = $(addprefix $(RUNC_STAGE)/,runc LICENSE NOTICE)
+$(RUNC_STAMP): vendor/runc/build_runc.sh vendor/runc/LICENSE vendor/runc/NOTICE mk/arch.sh \
+               | preflight $(SHA256TOOL) $(ETUDE)
+	@rm -f $@ $(RUNC_OUTPUTS)
+	+@if [ -n "$(DRY_RUN)" ]; then echo "$@: dry run"; else \
+	    $(STEP) -n runc -t $@ $(STEP_INPUTS) -o $(RUNC_STAGE) \
+	        -- sh -c 'RACH2_ARCH=$(ARCH) ./vendor/runc/build_runc.sh'; fi
+	@for f in $(RUNC_OUTPUTS); do test -s "$$f" || { echo "runc: missing output: $$f" >&2; exit 1; }; done
+runc: $(RUNC_STAMP)
+
 # The metal RAM image with Tailscale in userspace mode: the metal manifest
 # with vendor/tailscale/tailscale.manifest after it, which any other RAM
 # image takes in the same way. The joined manifest keeps the metal one's
@@ -122,4 +137,4 @@ TAILSCALE_STICK = $(IMAGES_DIR)/rach2-tailscale-stick.img
 rach2-tailscale-stick: $(TAILSCALE_STICK)
 $(TAILSCALE_STICK): $(IMAGES_DIR)/rach2-tailscale.iso tools/image/mkstick.sh $(MKEXFATFIXTURE) $(MKMBR) $(STICKCHECK)
 	sh tools/image/mkstick.sh $(IMAGES_DIR)/rach2-tailscale.iso $@ $(MKEXFATFIXTURE) $(MKMBR) $(STICKCHECK) empty
-.PHONY: tailscale rach2-tailscale-image rach2-tailscale-iso rach2-tailscale-stick
+.PHONY: tailscale runc rach2-tailscale-image rach2-tailscale-iso rach2-tailscale-stick
