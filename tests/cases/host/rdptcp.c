@@ -22,6 +22,7 @@ static const char *const cases[] = {
     "unicode",
     "layouts",
     "clipboard",
+    "clipboard_ways",
     "sound",
     "microphone",
     "resize",

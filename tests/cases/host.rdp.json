@@ -18,6 +18,7 @@
         {"assertion_id": "unicode", "checks": "Russian and Kyrgyz text typed as characters comes back by the clipboard", "source": "program"},
         {"assertion_id": "layouts", "checks": "the Russian and the Kyrgyz layouts give their letters by scan code", "source": "program"},
         {"assertion_id": "clipboard", "checks": "text is copied from the desktop to the client and from the client to the desktop, a text of several channel chunks too", "source": "program"},
+        {"assertion_id": "clipboard-ways", "checks": "a clipboard of one way takes or gives text that way alone, and one that is off neither", "source": "program"},
         {"assertion_id": "sound", "checks": "the client hears the desktop's sound", "source": "program"},
         {"assertion_id": "microphone", "checks": "the server opens the microphone only once the credential allows it, and takes a second of it", "source": "program"},
         {"assertion_id": "resize", "checks": "the desktop takes the client's new size, and draws and takes clicks in it", "source": "program"},

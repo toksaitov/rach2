@@ -15,7 +15,8 @@
  * connection failed, with FreeRDP's name of the error on stderr, and 3 for
  * a bad command line. Times are milliseconds. With -p a check waits for
  * what it names until the connection ends, whatever time it is given, so
- * that a busy host fails none; `wait` and `nomic` keep theirs. The commands:
+ * that a busy host fails none; `wait`, `nosound` and `nomic` keep theirs.
+ * The commands:
  *
  *   frame [MS]             wait for the next frame drawn
  *   wait MS                go on serving the connection for MS
@@ -48,6 +49,7 @@
  *   size W H [MS]          wait until the desktop is W by H
  *   resize W H             ask for a new size, as a window does
  *   sound [MS]             wait until the server's sound plays
+ *   nosound MS             fail if the server's sound plays in MS
  *   mic [MS]               wait until the server opened the microphone
  *                          and took a second of it
  *   nomic MS               fail if the server opens the microphone in MS
@@ -929,6 +931,15 @@ static void cmd_sound(char **w, int n)
         fail("no sound");
 }
 
+/** nosound MS: fail if the server plays something meanwhile. */
+static void cmd_nosound(char **w, int n)
+{
+    uint64_t seen = __atomic_load_n(&sound_bytes, __ATOMIC_SEQ_CST);
+
+    if (pump(bytes_past, &seen, ms_arg(w, n, 1)) == 1)
+        fail("the server played something");
+}
+
 /** mic [MS]: wait until the server opened the microphone and took a second
  * of it. */
 static void cmd_mic(char **w, int n)
@@ -1118,6 +1129,7 @@ static const struct command commands[] = {
     {"size", -1, 3, 4, cmd_size},
     {"resize", -1, 3, 3, cmd_resize},
     {"sound", -1, 1, 2, cmd_sound},
+    {"nosound", -1, 2, 2, cmd_nosound},
     {"mic", -1, 1, 2, cmd_mic},
     {"nomic", -1, 2, 2, cmd_nomic},
     {"save", -1, 2, 2, cmd_save},

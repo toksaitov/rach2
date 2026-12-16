@@ -1,4 +1,4 @@
-# Provision a disposable account and certificate for the installed listener.
+# Provision two disposable accounts and a certificate for the installed listener.
 { lib, pkgs, ... }:
 let
   rdp = pkgs.callPackage ../../../../nix/rdp-server/package.nix { };
@@ -11,14 +11,14 @@ in
   };
   rach2.desktop.autologin = lib.mkForce null;
   rach2.root.inMemory = true;
-  users.users.rdptest = {
+  users.users = lib.genAttrs [ "rdptest" "rdptest2" ] (_: {
     isNormalUser = true;
     hashedPassword = "$6$x$x";
-  };
+  });
   environment.systemPackages = [ pkgs.shadow ];
 
   systemd.services.rdp-fixture = {
-    description = "Enrol the remote desktop test account";
+    description = "Enrol the remote desktop test accounts";
     requiredBy = [ "rdpd.service" ];
     before = [ "rdpd.service" ];
     path = [ pkgs.coreutils pkgs.openssl rdp ];
@@ -39,6 +39,8 @@ in
       if [ ! -s /var/lib/rdp/credentials ]; then
         openssl rand -hex 16 > /run/rdp-fixture/password
         rdp-cred add -s rdptest < /run/rdp-fixture/password
+        openssl rand -hex 16 > /run/rdp-fixture/password2
+        rdp-cred add -s rdptest2 < /run/rdp-fixture/password2
       fi
       openssl x509 -in /var/lib/rdp/cert.pem -noout -fingerprint -sha256 \
         > /run/rdp-fixture/fingerprint

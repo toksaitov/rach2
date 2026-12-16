@@ -1,6 +1,6 @@
 # The RDP server
 
-`rdp/` serves a desktop over Microsoft's Remote Desktop Protocol. The protocol, TLS, network-level authentication, compression and rate control run in user programs, on Linux now and on Rach2 alike: [rdpd(8)](../man/man8/rdpd.8), a small service that listens before anyone logs in, keeps the users' RDP credentials and starts their sessions; one unprivileged process for each connection and one for the UDP port, built on the pinned [FreeRDP](../vendor/freerdp/Readme.md); and one session for each user, which keeps the desktop between connections. The desktop's frames come through the capture interface of [`capture/capture.h`](capture/capture.h), whose sources are a compositor, PipeWire, or a desktop drawn in memory, and its pictures are coded by the encoders the same header describes.
+`rdp/` serves a desktop over Microsoft's Remote Desktop Protocol. The protocol, TLS, network-level authentication, compression and rate control run in user programs, on Linux now and on Rach2 alike: [rdpd(8)](../man/man8/rdpd.8), a small service that listens before anyone logs in, keeps the users' RDP credentials and starts their sessions; one unprivileged process for each connection and one for the UDP port, built on the pinned [FreeRDP](../vendor/freerdp/Readme.md); and one session for each user, which keeps the desktop between connections and starts the program that mounts the client's files. Several users have their desktops at the same time. The desktop's frames come through the capture interface of [`capture/capture.h`](capture/capture.h), whose sources are a compositor, PipeWire, or a desktop drawn in memory, and its pictures are coded by the encoders the same header describes.
 
 ## Use
 
@@ -24,9 +24,11 @@ build/rdp/rdpd -c cert.pem -k key.pem -a 127.0.0.1 -p 0 -f creds -r run -P rdpd.
 
 On the installed system set `rach2.rdp.enable = true` and switch to the new generation. Put the certificate chain and private key in `/var/lib/rdp/cert.pem` and `/var/lib/rdp/key.pem`, or set `rach2.rdp.certificate` and `rach2.rdp.key` to their absolute paths. Create `/var/lib/rdp` with mode 0700, keep the private key readable only by root, and use `rdp-cred add USER` as root to enrol a user. Run `systemctl start rdpd` after placing the files. On subsequent boots the listener starts whenever both files exist, before any local login. The firewall opens its TCP port only with `rach2.rdp.openFirewall = true` or an explicit firewall rule. A root in memory keeps `/var/lib/rdp`, including enrolments.
 
-On an installed system with the desktop enabled, each enrolled user gets a private Xfce session on a headless labwc output. Its keyboard, pointer, text clipboard and sound belong to that session. Disconnecting leaves its windows open. Set `rach2.rdp.renderNode = "/dev/dri/renderD128"` to try VA-API before software. The listener's connection account then uses the render group. The active codec and encoder are in `journalctl -b -u rdpd`.
+On an installed system with the desktop enabled, each enrolled user gets a private Xfce session on a headless labwc output. Its keyboard, pointer, clipboard and sound belong to that session, which `loginctl` lists as a remote session of the user. Disconnecting leaves its windows open. Set `rach2.rdp.renderNode = "/dev/dri/renderD128"` to try VA-API before software. The listener's connection account then uses the render group. The active codec and encoder are in `journalctl -b -u rdpd`.
 
 `rach2.rdp.udp` decides whether a client that can is offered UDP for its pictures and input: `"off"`, the default, `"auto"`, which measures both transports on each client's path and takes the better, or `"on"`. With `openFirewall` it opens the UDP port too. `"off"` is the one to compare the others with.
+
+The clipboard takes text and pictures at once. Files and the client's drives each need a permission, which `rdp-cred allow USER files` and `rdp-cred allow USER drives` give and which the next connection has. Files copied on the client are then pasted in the desktop, and files copied in the desktop on the client; a shared drive, `/drive:NAME,PATH` in FreeRDP's client, is a directory under Client in the file manager. `rach2.rdp.clipboard` lets the clipboard go `"both"` ways, only `"in"` to the desktop, only `"out"` of it, or `"off"`.
 
 The standalone listener defaults to `memory`, a page drawn in memory. Its bar names the user and keyboard layout, typed text goes onto the page, each click leaves a mark of its button's colour (red, green, blue), Ctrl+C copies the page to the clipboard, Ctrl+V pastes the client's clipboard, F5 plays a tone, and Ctrl+Shift+Q logs out. Set `rach2.rdp.desktop = "memory"` to use it on an installed desktop.
 
@@ -52,7 +54,7 @@ The `wayland` source uses the compositor's wlr-screencopy protocol and shared-me
 
 `rdp-encodebench SOURCE ARG ENCODER 420|444|444v2 FPS FRAMES [OUT.h264]` writes one CSV row per desktop picture. Capture, conversion, encoding and the optional output sink are ages in microseconds from the producer's monotonic time stamp. Copy counts cover CPU download from a tiled surface and NV12 upload to VA. The summary gives process CPU time, output bytes, missed request slots and encoder fallbacks. `auto` tries the encoders in registry order and moves to the next one if coding fails. The resulting bitstreams are one Annex B sequence, including both views in decoding order for AVC444. The benchmark measures its local sink.
 
-[`session/proto.h`](session/proto.h) is the protocol between the three processes: one packet of a `SOCK_SEQPACKET` socket a message, with the descriptors it passes. A session's frames cross as descriptors of their memfds or GPU buffers, which the connection maps once and reuses; input, the cursor, the clipboard's text, sound and the microphone cross as messages.
+[`session/proto.h`](session/proto.h) is the protocol between the three processes: one packet of a `SOCK_SEQPACKET` socket a message, with the descriptors it passes. A session's frames cross as descriptors of their memfds or GPU buffers, which the connection maps once and reuses; input, the cursor, the clipboard's text and pictures, sound and the microphone cross as messages. [`redirect/wire.h`](redirect/wire.h) is the protocol between the connection and `rdp-files`, over a socket pair that the connection makes and the session hands on.
 
 The credentials file is `NAME:UID:HASH[:PERMS]` a line, as [rdp-cred(8)](../man/man8/rdp-cred.8) gives it.
 
@@ -70,13 +72,15 @@ The protocol is FreeRDP's, 3.34.2, with OpenH264 2.7.0 for H.264 in software, bu
 
 A session outlives its connections. When a connection ends, the session keeps the desktop and waits; the next connection of the user takes it, and one that comes while another is attached replaces it, which then tells its client that another connection took the session. Killing a connection's process ends only that client's connection: `rdpd` reaps it, and the session takes the next. A session ends when its user logs out, and its connection tells the client so.
 
-For Xfce the session starts a compositor, a session bus and an audio sink as the enrolled user. Its sockets are in `RUNDIR/runtime-UID`, separate from the runtime directory of a local login. The compositor draws into memory. The session asks its capture source for the headless output and sends input to that compositor's virtual keyboard and pointer. Xfce's logout ends the compositor, and the session closes its connection and audio processes.
+With `-S`, `rdpd` starts `rdp-login` in place of `rdp-session`. [`multisession/login.c`](multisession/login.c) stays root and opens a PAM session, by which logind gives the desktop a session of its own with a scope for its processes, remote and without a seat, so that the machine's own screen and its user are left alone. It starts `rdp-session` as the user in `rdp-PID`, a directory it makes in the user's runtime directory, and waits. A stop of `rdpd`'s service then does not reach the desktops, which would be killed with it if they ran in its control group. At the session's end `rdp-login` undoes the mounts under that directory, ends the processes of the scope, first by asking, removes the directory as the user, and closes the PAM session; logind removes the user's runtime directory when that session was the last.
+
+For Xfce the session starts a compositor, a session bus and an audio sink as the enrolled user. Its sockets are in the session's runtime directory, or in `RUNDIR/runtime-UID` without `-S`, separate from those of a local login. The compositor draws into memory. The session asks its capture source for the headless output and sends input to that compositor's virtual keyboard and pointer. Xfce's logout ends the compositor, and the session closes its connection and audio processes.
 
 ### Authentication
 
 Only network-level authentication is offered, so that no desktop and no session exist for a client that has not proved the password. NTLMv2 proves a password with an HMAC keyed by the user's NT hash, which is MD4 of the password and cannot be had from the account's own password hash, so each user is enrolled with an RDP password whose NT hash `rdpd` keeps. The connection's FreeRDP gets the client's NTLMv2 response, and the local patch hands it, with the user's name and domain, the server's challenge and the client's blob, to a callback, which sends it to `rdpd`. `rdpd` computes the expected NTProofStr in [`auth/ntlm.c`](auth/ntlm.c), compares it in constant time and, when it matches, gives back the session base key alone, with which FreeRDP finishes CredSSP. A wrong answer is told a second later, and the third closes the connection. The connection then requires the delegated credentials to name the same user, and wipes the password they carry.
 
-`rdpd` refuses a user without a credential, a locked or expired account, one whose login shell is `nologin` or `false`, and one made again under another user ID since its enrolment. It reads the credentials again when the file changes and on SIGHUP, ends the connections of revoked users, and refuses a file that other users may open. The permissions `microphone` and `screen` travel with the logon's answer to the connection.
+`rdpd` refuses a user without a credential, a locked or expired account, one whose login shell is `nologin` or `false`, and one made again under another user ID since its enrolment. It reads the credentials again when the file changes and on SIGHUP, ends the connections of revoked users, and refuses a file that other users may open. The permissions `microphone`, `screen`, `files` and `drives` travel with the logon's answer to the connection. A connection whose user lost one that it was given is ended like one of a revoked user, so that nothing it opened stays.
 
 ### Graphics
 
@@ -104,17 +108,28 @@ With `-U auto`, [`udp/choice.c`](udp/choice.c) chooses. Each connection reports 
 
 ### Channels
 
-* Clipboard ([MS-RDPECLIP]): text in both directions as `CF_UNICODETEXT`. The server offers local text to the client and sends it on request. The private Wayland desktop claims the selection when the client offers text and supplies it when a program pastes.
+* Clipboard ([MS-RDPECLIP]): text as `CF_UNICODETEXT`, pictures as PNG or `CF_DIB`, and files as a `FileGroupDescriptorW` list whose contents are asked for piece by piece, in the directions that `-C` gives. Each side says what kinds it has and sends a kind when the other asks. The private Wayland desktop claims the selection when the client offers something and fetches a picture or a list of files only when a program pastes it. A text over 1 MiB, a picture over 32 MiB and a list over 10000 files are refused whole. A picture is read and written by libpng and checked before its pixels are.
+* Drives ([MS-RDPEFS]): the disks the client announces, for a user with the `drives` permission. Printers, ports and smart cards are not taken.
 * Sound ([MS-RDPEA]): PCM at 48 kHz, two channels, 16 bits, to a client that plays it. The private desktop skips silent packets.
 * Microphone ([MS-RDPEAI]): opened only for a user with the `microphone` permission, as PCM at 48 kHz, one channel, 16 bits.
 * Display control ([MS-RDPEDISP]): the client's primary monitor's size becomes the desktop's, its width rounded down to even; a side outside 200 to 8192 pixels leaves the size as it was.
 * Keyboard: the client's layout chooses the session's table, US English, Russian (0x0419) or Kyrgyz (0x0440), and characters an input method types arrive as Unicode.
+
+### The client's files
+
+A connection holds no right to the user's files and the user's programs none to the connection, so a third process stands between them: `rdp-files`, the user's own, which the session starts with one end of a socket pair whose other end the connection keeps. It mounts one FUSE file system at `client` in the session's runtime directory, with `drives/NAME` for each shared drive and `clipboard/N` for each list of files that the client copied, and turns each call into a question to the connection, which asks the client over RDPDR or the clipboard. In the other direction it reads the files that the desktop copied, with the user's rights, so that the client gets only what is in the list that the desktop offered and what the user may read.
+
+The mount is without `allow_other`, so the kernel refuses everyone else, root too. `rdp-files` ends with its connection and takes the mount with it, and a call that waits then fails with an input/output error; so does one that the client leaves unanswered for a minute. The names that a client sends are checked: one that is empty or `.`, or has a slash or a control character in it, is left out, and a list with a `..` is refused whole. A copy of files stays readable through the next three copies, as long as the client locks its clipboard, so that a paste that has begun ends.
+
+The client answers one directory entry a question, so [`redirect/cache.c`](redirect/cache.c) keeps a directory's list for two seconds, or for five times as long as it took to make, and lets every call that needs it wait for one making. Four pieces of 32 KiB are on their way at once when a file is read or written.
 
 ## Building
 
 `make -C rdp` builds `capture`, `server` and `probe`. The server needs the host's OpenSSL for `rdpd` and `rdp-cred`, and the staged FreeRDP for `rdp-connection` and the tests' programs, which find its libraries through their run path, `$ORIGIN/../vendor/freerdp/lib`. `make -C rdp freerdp` builds FreeRDP alone. `make -C rdp clean` removes `build/rdp/`.
 
 The PipeWire source needs pkg-config modules `libpipewire-0.3` and `libdrm`. The Wayland source needs `wayland-client` and `wayland-scanner`. Programs linking `librdpcapture.a` with the registry also link the libraries of the sources built into it.
+
+Without `fuse3` there is no `rdp-files`, without `pam` no `rdp-login`, and without `libpng` no pictures on the clipboard.
 
 The Xfce bridge also needs `xkbcommon`. The installed generation supplies the session launcher and `wlr-randr` for display changes.
 
@@ -124,7 +139,10 @@ The encoder and its measurement tool need pkg-config modules `libavcodec`, `liba
 
 * The Xfce session has a private output and playback sink. Microphone input is available to the memory desktop. The machine's own screen is refused even with the `screen` permission.
 * UDP is off unless it is asked for. It has been tried with FreeRDP's client alone, which has no Core Input; the tests' client adds it. Only the reliable tunnel is offered, and only to a client that has Soft-Sync.
-* One session a user, and a user's connections take turns at it.
+* One session a user, and a user's connections take turns at it. Each user has their own, at the same time as the others.
+* The memory desktop's clipboard is text alone.
+* A shared drive has no owners, modes or links: `chmod` does nothing, `chown` to another account fails, and a symbolic or a hard link cannot be made. A change that the client makes itself shows when the list of its directory is made again. A large directory on a slow line takes a round trip an entry to open.
+* A file copied on the client has no time limit but the clipboard's: after the fourth copy since, or when the client has no locks at the next one, it can no longer be read.
 * A client must take 32-bit colour or the graphics pipeline.
 * The microphone is taken only as 48 kHz mono PCM, and sound is sent only as 48 kHz stereo PCM; a client with neither gets none.
 * The rate control reads the round trips of acknowledged frames, the client's queue and TCP's retransmissions. On a link that is slow but not filling, it keeps its rate, and the acknowledgements alone bound the delay to the frames in flight.
@@ -136,9 +154,11 @@ The encoder and its measurement tool need pkg-config modules `libavcodec`, `liba
 
 * Logon and refusals: a logon reaches the desktop; a wrong password, a user without a credential, a revoked credential (which also ends the live connection), an account made again, a credentials file others can read, an untrusted or wrongly pinned certificate (before any password is sent), and the machine's screen with and without the permission are each refused with no desktop.
 * Input: keys, Shift, Backspace and the wheel, the three buttons' marks, Unicode typing in Russian and Kyrgyz, and the Russian and Kyrgyz layouts by scan code.
-* Channels: the clipboard both ways, sound, the microphone refused and then allowed, and a resize.
+* Channels: the clipboard both ways, one way and off, sound, the microphone refused and then allowed, and a resize.
 * Graphics: each codec, AVC444v2, AVC444, AVC420 by a thin client and by version 8.1, Progressive, Planar and bitmaps, draws the desktop; AVC444v2 keeps the colours at widths of 1366 and 1360 pixels, which are no multiples of 32; a burst of 200 clicks with the client not reading leaves the picture caught up; over a link of 120 ms and 200 kbit/s the picture follows the input and the server measures the delay; and at the lowest rate, where OpenH264 skips pictures, every mark clicked reaches the client, whose screen is then what a new connection shows.
 * Sessions: automatic reconnection after the connection's process is killed, an ordinary second logon, a connection that replaces another, a logout that ends the session and gives the next logon a fresh desktop, and a killed connection that leaves `rdpd` and the session alive with the work in it.
 * UDP: the pictures, their answers, the keyboard and the pointer each go through the tunnel, by the server's account and by the relay's count; a client that declines UDP or cannot move is served over TCP; datagrams refused, cut off before and after the channels moved, or sent from another port leave the client with its work, over TCP; one datagram in twenty lost leaves the picture whole; a client without AVC; and the choice after a connection by each transport.
 
-The cases are `tests/system/rdp/tcp/cases.sh [CASE...]`, which also runs by hand after `make -C rdp`. Unprivileged, as in the suite, they log in as the account that runs them. As root they make two test accounts and add the cases of a locked, an expired and a `nologin` account, and of a link of 1,280 bytes between two network namespaces, over IPv4 and IPv6, on which no datagram is too long and none is sent in fragments. All three passed in the NixOS reference guest at `8cccc5f376`. A run takes about a minute.
+The cases are `tests/system/rdp/tcp/cases.sh [CASE...]`, which also runs by hand after `make -C rdp`. Unprivileged, as in the suite, they log in as the account that runs them. As root they make two test accounts and add the cases of a locked, an expired and a `nologin` account, and of a link of 1,280 bytes between two network namespaces, over IPv4 and IPv6, on which no datagram is too long and none is sent in fragments. The accounts' three passed in the NixOS reference guest at `8cccc5f376`. A run takes about a minute.
+
+The pictures, files and drives need a compositor and FUSE, so they are checked on the installed system, by [`clients/`](../tests/system/rdp/clients/Readme.md): its `sessions.py` serves two users at once and looks at what one desktop can see of the other and at what a session leaves behind.

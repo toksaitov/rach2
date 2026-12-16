@@ -53,6 +53,12 @@ in
       example = "/dev/dri/renderD128";
       description = "The DRM render node for VA-API encoding. Null selects software.";
     };
+    arguments = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      internal = true;
+      description = "More of rdpd's options, for the modules beside this one.";
+    };
     openFirewall = lib.mkEnableOption "the remote desktop port in the firewall";
   };
 
@@ -94,7 +100,8 @@ in
           "-d" cfg.desktop
           "-U" cfg.udp
           "-P" "/run/rdpd.pid"
-        ] ++ lib.optionals (cfg.listenAddress != null) [ "-a" cfg.listenAddress ])}
+        ] ++ lib.optionals (cfg.listenAddress != null) [ "-a" cfg.listenAddress ]
+        ++ cfg.arguments)}
       '';
     };
   };

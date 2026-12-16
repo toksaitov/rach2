@@ -74,6 +74,7 @@ class Guest:
         if self.password is None:
             self.password = self.command("cat /run/rdp-fixture/password")
         self.fingerprint = self.command("cat /run/rdp-fixture/fingerprint").split("=", 1)[1]
+        self.install_as()
         print("rdp-installed: listener ready before a local login")
 
     def stop(self):
@@ -113,18 +114,49 @@ class Guest:
                     pass
         (self.state / "pid").write_text("")
 
-    def client(self, *commands, password=None, status=0, options=()):
-        """Run the probe, checking its exit status after the requested actions."""
+    def start_client(self, *commands, user=USER, password=None, options=()):
+        """Start the probe with the requested actions."""
         args = [self.probe, "-p"]
         for command in commands:
             args += ["-e", command]
-        args += ["--", f"/v:127.0.0.1:{self.port}", f"/u:{USER}", "/sec:nla",
+        args += ["--", f"/v:127.0.0.1:{self.port}", f"/u:{user}", "/sec:nla",
                  f"/cert:fingerprint:sha256:{self.fingerprint}", *options,
                  "/from-stdin:force"]
-        result = subprocess.run(args, cwd=self.state, input=(password or self.password) + "\n", text=True,
-                                env=dict(os.environ, HOME=str(self.state)), check=False)
-        if result.returncode != status:
-            raise RuntimeError(f"rdp-probe exited {result.returncode}, expected {status}")
+        client = subprocess.Popen(args, cwd=self.state, stdin=subprocess.PIPE, text=True,
+                                  env=dict(os.environ, HOME=str(self.state)))
+        client.stdin.write((password or self.password) + "\n")
+        client.stdin.close()
+        return client
+
+    def client(self, *commands, status=0, **how):
+        """Run the probe, checking its exit status after the requested actions."""
+        result = self.start_client(*commands, **how).wait()
+        if result != status:
+            raise RuntimeError(f"rdp-probe exited {result}, expected {status}")
+
+    def install_as(self):
+        """Give the guest /run/as USER COMMAND..., which runs a command in the
+        user's remote desktop, with the environment and the group of its
+        panel, so that it belongs to that login session."""
+        script = """#!/bin/sh
+            uid=$(id -u "$1") gid=$(id -g "$1") && shift || exit 1
+            until p=$(pgrep -o -u "$uid" xfce4-panel); do
+                pgrep -u "$uid" -x rdp-session > /dev/null || exit 1
+                sleep 1
+            done
+            while IFS= read -r v; do
+                case $v in
+                XDG_RUNTIME_DIR=* | WAYLAND_DISPLAY=* | DBUS_SESSION_BUS_ADDRESS=* | \\
+                    PULSE_SERVER=* | XDG_CONFIG_HOME=* | HOME=* | PATH=*) export "$v" ;;
+                esac
+            done <<E
+            $(tr '\\000' '\\n' < "/proc/$p/environ")
+            E
+            echo $$ > "/sys/fs/cgroup$(sed -n 's/^0:://p' "/proc/$p/cgroup")/cgroup.procs"
+            exec setpriv --reuid "$uid" --regid "$gid" --init-groups "$@"
+        """.replace("\n            ", "\n")
+        subprocess.run([*self.ssh, "cat > /run/as; chmod 755 /run/as"], cwd=self.state,
+                       input=script, text=True, check=True)
 
     def log(self, line):
         """Require a line in the listener's journal and return the journal."""
@@ -176,22 +208,9 @@ def desktop(guest):
     print("rdp-installed: text, clipboard, sound, SSH and reconnection passed")
 
 
-def editor(guest):
-    """Start Mousepad on the private desktop from the fixture's SSH connection."""
-    guest.command(f"""
-        set -eu
-        uid=$(id -u {USER})
-        p=$(pgrep -u "$uid" -x labwc)
-        until pgrep -u "$uid" xfce4-panel > /dev/null; do
-            kill -0 "$p"
-            sleep 1
-        done
-        bus=$(tr '\\000' '\\n' < "/proc/$p/environ" | sed -n 's/^DBUS_SESSION_BUS_ADDRESS=//p')
-        test -n "$bus"
-        systemd-run --quiet --uid={USER} --unit=rdp-test-editor \\
-            -E "XDG_RUNTIME_DIR=/run/rdp/runtime-$uid" -E WAYLAND_DISPLAY=wayland-0 \\
-            -E "DBUS_SESSION_BUS_ADDRESS=$bus" -E GTK_THEME=Adwaita /run/current-system/sw/bin/mousepad
-    """)
+def editor(guest, user=USER):
+    """Start Mousepad on the user's private desktop."""
+    guest.command(f"GTK_THEME=Adwaita setsid -f /run/as {user} mousepad > /dev/null 2>&1 < /dev/null")
 
 
 def tone(guest):
@@ -217,9 +236,7 @@ def xfce(guest):
     print("rdp-installed: a private desktop reached the client")
     editor(guest)
     tone(guest)
-    play = (f"u=$(id -u {USER}); systemd-run --quiet --uid={USER} "
-            "-E PULSE_SERVER=unix:/run/rdp/runtime-$u/rdp-pulse "
-            "/run/current-system/sw/bin/paplay /run/rdp-tone.wav")
+    play = f"/run/as {USER} paplay /run/rdp-tone.wav"
     kill = ('p=$(journalctl -b -u rdpd --no-pager -o cat | '
             "sed -n 's/^rdpd: connection \\([0-9]*\\): from.*/\\1/p' | tail -1); "
             'test "$(cat /proc/$p/comm)" = rdp-connection && kill -9 "$p"')

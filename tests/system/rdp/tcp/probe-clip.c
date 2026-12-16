@@ -523,7 +523,9 @@ void cmd_expect_clip(char **w, int n)
 /** Whether the server offers the kinds `arg` and no others. */
 static int offers(const void *arg)
 {
-    return flag(&offered) == *(const int *)arg;
+    int have = flag(&offered);
+
+    return (have < 0 ? 0 : have) == *(const int *)arg;
 }
 
 /** Whether it offers the kind `arg`, at least. */
