@@ -56,18 +56,33 @@ static struct nft_set **set_slot(struct nft_set **link, const char *name)
     return link;
 }
 
+/** Return the set this batch created with a nonzero ID, or NULL. */
+static struct nft_set *set_by_id(struct nft_set *set, uint32_t id)
+{
+    while (set && set->id != id) {
+        set = set->next;
+    }
+    return set;
+}
+
 struct nft_set *nft_set_find(struct nft_set *sets, const char *name, uint32_t id)
 {
-    struct nft_set *set;
+    const struct nlattr *attr[3];
+    struct nft_set *set = name ? *set_slot(&sets, name) : NULL;
 
-    if (id) {
-        for (set = sets; set; set = set->next) {
-            if (set->id == id) {
-                return set;
-            }
-        }
+    if (set || !id) {
+        return set;
     }
-    return name ? *set_slot(&sets, name) : NULL;
+    set = set_by_id(sets, id);
+    if (!set || !name) {
+        return set;
+    }
+    /* A request repeats the template that named an anonymous set. */
+    if (nla_parse(set->wire, set->wire_len, NULL, 2, attr, NULL) || !attr[2] ||
+        !nft_equal((const char *)nla_data(attr[2]), name)) {
+        return NULL;
+    }
+    return set;
 }
 
 int nft_set_map(const struct nft_set *set)
@@ -331,10 +346,13 @@ static int set_new(struct nft_set **list, struct nft_set_count *count, uint64_t 
     if (rc) {
         return rc;
     }
-    if (nft_set_find(*list, name, id) && !(flags & SET_ANONYMOUS)) {
+    if (!(flags & SET_ANONYMOUS) && *set_slot(list, name)) {
         return (nfnl_word(req + 6) & NFNL_F_EXCL) ? -EEXIST : 0;
     }
-    if (count->sets >= SET_MAX || ((flags & SET_ANONYMOUS) && nft_set_find(*list, NULL, id))) {
+    if (id && set_by_id(*list, id)) {
+        return -EEXIST;
+    }
+    if (count->sets >= SET_MAX) {
         return -ENOSPC;
     }
     set = kzalloc(sizeof(*set) + len);
@@ -473,6 +491,7 @@ static int set_change_elements(struct nft_set *list, struct nft_set_count *count
                                const uint8_t *req, unsigned len)
 {
     const struct nlattr *attr[5], *entry;
+    const char *name;
     struct nft_set *set;
     const uint8_t *data;
     unsigned left;
@@ -482,7 +501,11 @@ static int set_change_elements(struct nft_set *list, struct nft_set_count *count
     if (nla_parse(req + NFNL_HEADER_SIZE, len, NULL, 4, attr, NULL) || set_word(attr[4], &id)) {
         return -EINVAL;
     }
-    set = nft_set_find(list, nft_name(attr[2]), id);
+    name = nft_name(attr[2]);
+    if (attr[2] && !name) {
+        return -EINVAL;
+    }
+    set = nft_set_find(list, name, id);
     if (!set) {
         return -ENOENT;
     }
@@ -512,12 +535,28 @@ static int set_change_elements(struct nft_set *list, struct nft_set_count *count
     return 0;
 }
 
+/** Whether a deletion's handle, if it has one, is the named set's. */
+static int set_check_handle(const struct nft_set *set, const struct nlattr *attr)
+{
+    const uint8_t *data;
+
+    if (!attr) {
+        return 0;
+    }
+    if (nla_len(attr) != 8) {
+        return -EINVAL;
+    }
+    data = nla_data(attr);
+    return set->handle == ((uint64_t)read32be(data) << 32 | read32be(data + 4)) ? 0 : -ENOENT;
+}
+
 int nft_set_change(struct nft_set **list, struct nft_set_count *count, uint64_t handle,
                    const uint8_t *req, unsigned len)
 {
     const struct nlattr *attr[21];
     const char *name;
     struct nft_set **slot, *set;
+    int rc;
 
     len -= NFNL_HEADER_SIZE;
     if (req[4] == NFT_NEW_SET_ELEM || req[4] == NFT_DEL_SET_ELEM) {
@@ -535,8 +574,9 @@ int nft_set_change(struct nft_set **list, struct nft_set_count *count, uint64_t 
     }
     slot = set_slot(list, name);
     set = *slot;
-    if (!set) {
-        return -ENOENT;
+    rc = set ? set_check_handle(set, attr[16]) : -ENOENT;
+    if (rc) {
+        return rc;
     }
     *slot = set->next;
     set->next = NULL;

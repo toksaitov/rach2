@@ -34,7 +34,9 @@ struct nft_set_count {
     unsigned sets, elements; /* totals in one network namespace */
 };
 
-/** Find a named set, or one made with the supplied ID in this batch. */
+/** Find a set by name, or else the one this batch made with the nonzero ID.
+ * A set found by ID was created under the same name, if one is given: an
+ * anonymous set's later requests repeat the template that named it. */
 struct nft_set *nft_set_find(struct nft_set *sets, const char *name, uint32_t id);
 
 /** Return whether this set maps keys to verdicts. */
