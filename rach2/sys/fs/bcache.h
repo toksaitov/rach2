@@ -68,6 +68,8 @@
 #define BCACHE_ORDER_FIRST   1
 #define BCACHE_ORDER_AFTER   2
 
+struct dirty_list;
+
 struct bbuf {
     struct bbuf *next;   /* the cache's list of buffers */
     struct bbuf *prev;   /* the buffer before it on that list, or NULL */
@@ -118,6 +120,11 @@ struct bbuf {
     struct bbuf *empty_next; /* the next buffer keyed to nothing */
     struct bbuf *dirty_prev; /* its dirty list, by class, latest first */
     struct bbuf *dirty_next;
+    /* its list in the index of what blocks that name others may wait for
+     * (bcache.c, `kin_of`), latest first, or NULL */
+    struct dirty_list *kin;
+    struct bbuf *kin_prev;
+    struct bbuf *kin_next;
 };
 
 /* The orders a dirty buffer waits for: each a block, by its buffer, as it
@@ -400,6 +407,21 @@ int bcache_flush(block_device_t *dev);
 #define BCACHE_NAMES_OLD 2
 void bcache_sync_last(block_device_t *dev, int (*last)(void *arg, uint64_t blk),
                       int (*names)(void *arg, uint64_t blk, uint64_t owner), void *arg);
+
+/**
+ * Bound the owners each block `bcache_sync_last` names for `dev` may name:
+ * `owners(arg, blk, &first, &count)`, with that call's `arg`, sets the
+ * owners from `first` on, `count` of them, among which lies every owner but
+ * 0 that `names` may answer 1 for with `blk`, and returns 1, or returns 0
+ * when it cannot say. A look for what such a block waits for then reads the
+ * dirty blocks of those owners alone, and of no other, where without the
+ * bound it reads every owner's: a sync of a tree of thousands of files so
+ * reads each dirty block a few times and not once for every table block.
+ * It runs where `names` runs and must not sleep. `bcache_sync_last` clears
+ * it, so a caller sets it after that call.
+ */
+void bcache_sync_owners(block_device_t *dev,
+                        int (*owners)(void *arg, uint64_t blk, uint64_t *first, uint64_t *count));
 
 /**
  * Write `owner`'s dirty buffers on `dev` and no others, as `bcache_sync` does

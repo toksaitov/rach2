@@ -696,6 +696,14 @@ void bcache_sync_last(block_device_t *dev, int (*last)(void *arg, uint64_t blk),
     (void)arg;
 }
 
+/** Do nothing, as `bcache_sync_last`. */
+void bcache_sync_owners(block_device_t *dev,
+                        int (*owners)(void *arg, uint64_t blk, uint64_t *first, uint64_t *count))
+{
+    (void)dev;
+    (void)owners;
+}
+
 /** Return what balance_rows sets; the other rows leave the cache light. */
 int bcache_dirty_level(void)
 {
