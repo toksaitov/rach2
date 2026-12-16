@@ -35,6 +35,9 @@ import check as generations  # noqa: E402
 TAILNET = REPO / "build/tests/system/tailscale/tailnet"
 SITE_LOOKUP = "getent ahostsv4 site.test | grep -q '^192\\.0\\.2\\.5 '"
 BOOT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+# A line of the kernel's log on the console, which a command's output may
+# have among its lines.
+KERNEL_LINE = re.compile(r"(?m)^<[0-9]+>\[ *[0-9]+\.[0-9]+\] .*\n?")
 
 
 class Machine(generations.Machine):
@@ -53,6 +56,11 @@ class Machine(generations.Machine):
         """Boot the GNU root, whose disk has no GRUB, from the kernel's file."""
         return ["-kernel", f"{generations.BUILD}/rach2/kernel", "-append",
                 "rach2.root=ext2 rach2.desktop=console"] if self.gnu else []
+
+    def do(self, line, status=0):
+        """Run a line as generations.Machine.do does; returns what it printed
+        without the kernel's lines among it."""
+        return KERNEL_LINE.sub("", super().do(line, status)).strip("\n")
 
     def put(self, path, content):
         """Write bytes to a guest file owned by root."""
