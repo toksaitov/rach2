@@ -1902,9 +1902,16 @@ static int firsts_only(struct bbuf *const *run, int n)
 /** Whether the write of `b` may need on the medium the unflushed write
  * `e` of another block: `e`'s block is one the rules of the classes put
  * before `b` (`class_precedes`), or went dirty at or before `b`'s last
- * mark in writes of more than one class, or one of `b`'s orders names it,
- * or `b` has an older image not yet written. An earlier write of `b`'s own
- * block is not needed: `b`'s write takes its place. */
+ * mark in writes of more than one class, or one of `b`'s orders names it
+ * at a count no earlier than the least mark at which `e`'s writes went
+ * dirty, or `b` has an older image not yet written. An earlier write of
+ * `b`'s own block is not needed: `b`'s write takes its place. Nor is a
+ * write that went dirty after the count an order names: the block as it
+ * stood at that count went to the device in an earlier write, which a flush
+ * has covered, or which is in the list with that write's earlier mark. So a
+ * table block whose directory's times wait for a removal on the medium is
+ * not flushed for again when a create has since written a new name to that
+ * directory block. */
 static int needs_unflushed(const struct bbuf *b, const struct unflushed *e)
 {
     uint32_t i;
@@ -1920,7 +1927,7 @@ static int needs_unflushed(const struct bbuf *b, const struct unflushed *e)
         return 1;
     }
     for (i = 0; b->waits && i < b->waits->n; i++) {
-        if (b->waits->w[i].blk == e->blk) {
+        if (b->waits->w[i].blk == e->blk && e->c.dirtied <= b->waits->w[i].k) {
             return 1;
         }
     }
