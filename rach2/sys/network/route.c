@@ -855,7 +855,7 @@ int netdev_route_change(struct netdev *nd, const struct netdev_rt *r, int del, i
         row.type = NETDEV_RTN_UNICAST;
     if (!del && (rc = route_valid(nd, &row)) != 0)
         return rc;
-    if (row.table == NET_TABLE_MAIN && (!row.type || row.type == NETDEV_RTN_UNICAST))
+    if (row.table == NET_TABLE_MAIN)
         generated = generated_match(ns, nd, &row, del, &old);
     if (generated && del) {
         remove_generated(generated, &old);

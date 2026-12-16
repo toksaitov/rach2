@@ -854,7 +854,10 @@ void netdev_route_ns_gone(const struct netns *ns);
  * of 0, under net_lock, in `nd`'s namespace, or the caller's for a NULL
  * `nd`. A route of a type with no interface takes the namespace's `lo` as
  * `nd`. Delete matches the supplied selectors, with scope 255 and zero
- * protocol, metric and type as wildcards. */
+ * protocol, metric and type as wildcards. An addition finds the route of
+ * the same prefix and metric, one an address implies among them, whatever
+ * the new route's type: -EEXIST, or with `replace` the new route in its
+ * place. */
 int netdev_route_change(struct netdev *nd, const struct netdev_rt *r, int del, int replace);
 
 /** Whether a direct route on the device can resolve a gateway. */
