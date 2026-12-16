@@ -245,8 +245,8 @@ static void async_names_flush_row(void)
     int i, rc = 0, made, sent;
 
     if (flush_row_mount()) {
-        if (OPS->mkdir(&mnt, mnt.root, "many", 0755) == 0) {
-            d = walk("/many", &rc);
+        if (OPS->mkdir(&mnt, mnt.root, "wide", 0755) == 0) {
+            d = walk("/wide", &rc);
         }
         check(d && OPS->sync(&mnt) == 0, "an empty directory is on the medium");
     }
