@@ -148,7 +148,7 @@ GRAPHICS_CASES = ../tests/system/rdp/graphics
 # The two of them that need no desktop are the suite installed-rdp's.
 .PHONY: graphics-cases headless-cases
 
-graphics-cases: headless-cases $(BUILD)/desktop-case
+graphics-cases: headless-cases $(BUILD)/desktop-case $(BUILD)/ring-hang
 
 headless-cases: $(BUILD)/damage-case $(BUILD)/encoder-case
 
@@ -160,6 +160,9 @@ $(BUILD)/encoder-case: $(GRAPHICS_CASES)/encoder.c $(CAPTURE_LIB)
 
 $(BUILD)/desktop-case: $(GRAPHICS_CASES)/desktop.c $(CAPTURE_LIB)
 	$(CC) $(CFLAGS) -I ../tests/graphics/screencast -o $@ $^ $(LDLIBS)
+
+$(BUILD)/ring-hang: $(GRAPHICS_CASES)/ringhang.c
+	$(CC) $(CFLAGS) $(shell $(PKG_CONFIG) --cflags libdrm) -o $@ $<
 
 OBJECTS = $(CAPTURE_OBJ) $(BUILD)/capture/capdump.o $(RDPD_OBJ) $(RELAY_OBJ) $(CRED_OBJ) $(SESSION_OBJ) \
           $(CONN_OBJ) $(TOOL_OBJ) $(FILES_OBJ) $(LOGIN_OBJ)
