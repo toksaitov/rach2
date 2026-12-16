@@ -441,3 +441,14 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: nothing; the server's stream is right. `rdp-measure`'s markers were still read, and its Nix build takes FreeRDP 3.34.0.
 * Status: unreported.
 * Next: record the package's version, find the arm64 path of the function in 3.15, and check it against current FreeRDP before a report.
+
+## wlroots ends on an assertion when an output without a fixed mode is enabled again
+
+* Project: wlroots 0.20.2 under labwc 0.20.2, nixpkgs' source at `39b5f66b5e5b`, SHA-256 `VdYymvzYp6/R255AK20j4xTd+JbCZgNiRfgeRJD+UZY=` in base64.
+* Fails: labwc aborts, and every program of the desktop loses its compositor. A client of the output manager that came while the output was disabled has no mode of it. When the output is enabled, `manager_update_head()` in `types/wlr_output_management_v1.c` sends the mode of an output without a fixed one only when no client at all has it (`head_has_custom_mode_resources`, line 102), so a client that came earlier keeps the new one from getting it, and `head_send_state()` ends on `assert(found)` (line 777).
+* Found: 2026-12-17 on the testing host, in milestone 92 (task 6389), in the installed system in QEMU, while taking the headless output of a remote desktop away.
+* Reproduction: in an Xfce session on labwc with `WLR_BACKENDS=headless`, `wlr-randr --output HEADLESS-1 --off`, then `wlr-randr --output HEADLESS-1 --custom-mode 1280x720 --on`. Xfce's settings daemon is the earlier client and the second `wlr-randr` the later one. labwc with no such earlier client survives.
+* Evidence: `head_send_state: Assertion 'found' failed` in the guest's journal. The case `idle` of `tests/system/rdp/clients/check.py` removes the output under a client, which ended labwc until it had the patch.
+* Rach2: `nix/desktop/wlroots-mode-clients.patch`, upstream's own change, which the overlay in `nix/desktop/default.nix` gives labwc.
+* Status: fixed upstream in 0.20.3 of 2026-12-15, by 40640950a641.
+* Next: drop the patch when nixpkgs' pin has wlroots 0.20.3.
