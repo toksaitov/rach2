@@ -152,11 +152,13 @@ When it has the block of recovery's check that
 .Cm fsck
 writes, a line gives the volumes and the time it was armed:
 .Dl bootctl: recovery's check: rach2.fsck=UUID[,UUID...], armed at SECONDS
-The keys of the check that
+The key of the check that
 .Cm booted
-arms for the next restart are given when the block has them:
+arms for the next restart is given when the block has it:
 .Dl bootctl: rach2_fsck: armed-N
-.Dl bootctl: rach2_fsck_left: UUID[,UUID...]
+The volumes that the check left with faults are given when the menu slot
+lists any:
+.Dl bootctl: recovery's check left faults on: UUID[,UUID...]
 .Pp
 The
 .Ql bootctl: booted:
@@ -397,7 +399,9 @@ the root its entry names; without an operand, say which.
 describes such a boot.
 The keys
 .Ql rach2_generation ,
-.Ql rach2_returns
+.Ql rach2_record ,
+.Ql rach2_returns ,
+.Ql rach2_repairs
 and
 .Ql recordfail ,
 which tell of the root there was before, are removed in the same write.
@@ -421,6 +425,13 @@ once, in place of the image's own; with
 .Cm none
 take that back, and without an operand report the key
 .Ql rach2_generation .
+The name is written to that key, which the menu empties when a boot takes
+the record, and to
+.Ql rach2_record ,
+which keeps it until the image has come up.
+While the first is empty, the report has a second line with the name:
+.Dl bootctl: rach2_generation: empty (a trial was consumed)
+.Dl bootctl: rach2_record: NAME
 .Xr rach2-generation 8
 runs this command, after it has written the record.
 Success is reported as one of:
@@ -455,10 +466,16 @@ On the image, where
 .Xr rach2-generation 8
 runs the command once the system has passed its checks, the empty
 .Ql rach2_generation
-and
+with
+.Ql rach2_record ,
+the counts
 .Ql rach2_returns
-are removed in the same write, and then the menu slot's block of recovery's
-check, so that a later fault is checked at once.
+and
+.Ql rach2_repairs ,
+and
+.Ql rach2_fsck_at ,
+so that a later fault is checked at once, are removed in the same write, and
+then the menu slot's block of recovery's check.
 Success is reported as:
 .Dl bootctl: booted: recordfail cleared; the next boot takes the saved default
 .Pp
@@ -519,11 +536,13 @@ and the next boot arms run
 after three such runs the volumes are left as below.
 A boot whose mounts kept nothing removes
 .Ql rach2_fsck .
+A run takes eight volumes at most, and more wait for the next; a disk with no
+menu slot has no such check.
 The command reports:
 .Dl bootctl: booted: the last stop left something for e2fsck on UUIDS; the next restart runs recovery's e2fsck -p first
-A volume the check left with faults is listed in
-.Ql rach2_fsck_left ,
-and no run is armed for it, nor for the image on it, until a boot finds its
+A volume the check left with faults is listed in the menu slot's line
+.Ql # bootctl fsck: left with faults: UUID[,UUID...] ,
+which holds 64, and no run is armed for it, nor for the image on it, until a boot finds its
 error bit clear, after a person has run
 .Ql e2fsck -f -y
 on it from recovery:
@@ -533,11 +552,11 @@ of the mark.
 .It Cm checked Op Ar UUID Ns Op , Ns Ar UUID ...
 End a run of the check that
 .Cm booted
-armed: remove
-.Ql rach2_fsck
-and add the volumes named, which the run left with faults, to
-.Ql rach2_fsck_left ,
-in one write.
+armed: add the volumes named, which the run left with faults, to the menu
+slot's line of them, and then remove
+.Ql rach2_fsck .
+When the line has no room for one of them nothing is changed, so that the
+run counts as one the power cut off, and three of those end the check.
 Recovery's
 .Xr init 8
 runs it when the run has ended.
@@ -573,10 +592,12 @@ the time in seconds since the epoch, and
 in place of an earlier such entry, keeps the rest of the slot, and sets
 .Ql next_entry=fsck ,
 which the slot consumes as it consumes
-.Ql trialroot .
-It refuses while the slot's earlier entry was armed less than an hour
-ago, or at a time the clock has not reached, so that a fault the check
-does not mend cannot keep the machine restarting.
+.Ql trialroot ,
+and the same time in
+.Ql rach2_fsck_at .
+It refuses when that key gives a time less than an hour ago, or one the
+clock has not reached, so that a fault the check does not mend cannot keep
+the machine restarting.
 On the fallback of a machine whose root image did not come up, the command
 also lets the candidate boot that image again after the check, as
 .Cm return
@@ -605,6 +626,10 @@ on the file, and on status 0 or 1 removes the mark.
 It does so once between two boots of the image that came up, so that a
 system that breaks its image at each boot leaves the machine on the
 fallback.
+The returns of
+.Cm fsck
+are counted apart, since a power cut that damages both the data partition
+and the image needs one of each.
 Success is reported as:
 .Dl bootctl: return: /data/PATH is mended; the candidate boots it again
 .El
@@ -660,7 +685,24 @@ mended what a power cut left, and otherwise stays;
 .Ql bootctl trial candidate
 then boots the image once.
 The returns since the image last came up are counted in
-.Ql rach2_returns .
+.Ql rach2_returns
+for
+.Cm fsck
+and in
+.Ql rach2_repairs
+for
+.Cm return .
+What stopped the image stopped the generation that was to run from it, so
+the first return of each kind also gives the record in
+.Ql rach2_record
+its one boot again, when that boot was taken and nothing has judged it.
+.Pp
+GRUB's environment block is two sectors, and a power cut can fall between
+them.
+All that
+.Nm
+writes there fits the first, so that a change is made whole or not at all; it
+refuses a line that would pass it.
 .Sh EXAMPLES
 Install a kernel from the running system, reboot to try it, then inspect
 and commit it:
@@ -708,6 +750,12 @@ An unsupported trial entry is reported as
 .Ql bootctl: not a menu entry this disk has: 'ENTRY' .
 An unsupported environment key is reported as
 .Ql bootctl: not a key this tool writes: 'KEY' .
+A line that the environment block has no room for is refused, with nothing
+written:
+.Dl bootctl: the environment block's first sector has no room for it
+.Cm checked ,
+when the line of volumes left with faults is full, reports:
+.Dl bootctl: checked: more than 64 volumes have faults; none of these is recorded, and the check counts as one that did not end
 .Pp
 .Cm rootimage
 refuses an operand with
@@ -731,7 +779,7 @@ on a candidate with no image reports:
 .Cm return
 says why the fallback stays:
 .Dl bootctl: return: the root image did not come up, and its file system has no error; the fallback stays, and `bootctl trial candidate` boots the image once
-.Dl bootctl: return: the root image did not come up, and it was tried again already; the fallback stays, and `bootctl trial candidate` boots the image once
+.Dl bootctl: return: the root image did not come up, and it was mended already; the fallback stays, and `bootctl trial candidate` boots the image once
 .Dl bootctl: return: e2fsck -p of /data/PATH: status N; the fallback stays
 .Pp
 Menu refusals include

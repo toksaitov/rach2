@@ -220,6 +220,11 @@ static int dev_write(void *ctx, uint32_t lba, uint32_t count, const void *buf)
  * ended, so that a run the power cut off is known. */
 #define CHECK_KEY "rach2_fsck"
 
+/* The key of the time, in seconds since the epoch, at which `fsck` last armed
+ * a check at once. The menu's block has it too, but the next block takes that
+ * one's place. */
+#define TIME_KEY "rach2_fsck_at"
+
 /* How many runs of the check in a row may be cut off before its volumes are
  * left for a person. */
 #define CHECKS_MAX 3
@@ -1711,6 +1716,29 @@ static int fsck_list_ok(const char *list)
 }
 
 /**
+ * Whether `fsck` armed a check less than FSCK_AGAIN_SECONDS before `now`, or
+ * at a time the clock has not reached, by the block `env`; says so.
+ */
+static int fsck_too_soon(const uint8_t *env, unsigned long now)
+{
+    char value[24];
+    unsigned long armed;
+
+    if (!env_value(env, TIME_KEY, value, sizeof(value)) || value[0] < '0' || value[0] > '9') {
+        return 0;
+    }
+    armed = strtoul(value, NULL, 10);
+    if (now >= armed && now - armed >= FSCK_AGAIN_SECONDS) {
+        return 0;
+    }
+    fprintf(stderr,
+            "bootctl: recovery's check was armed at %lu and the clock reads %lu; it is "
+            "not armed again within %d seconds\n",
+            armed, now, FSCK_AGAIN_SECONDS);
+    return 1;
+}
+
+/**
  * Write the menu slot as `menu` with the block of recovery's check, if it
  * has one, taken out and a new one at its end, which boots the recovery
  * kernel of the partition of serial `serial` once with `rach2.fsck=LIST` and
@@ -1777,8 +1805,8 @@ static int write_fsck_menu(const char *when, const char *test, const char *set, 
  * time it was armed, and FSCK_END, in place of an earlier one; the rest of
  * the menu is kept. The stub does not know `fsck`, and the block consumes
  * the trial itself as the trial root's does. The check is not armed again
- * within FSCK_AGAIN_SECONDS of the last arming, or when the clock reads
- * earlier than it.
+ * within FSCK_AGAIN_SECONDS of the last arming, whose time is written with the
+ * trial (TIME_KEY), or when the clock reads earlier than it.
  *
  * When the fallback runs this because the candidate's root image did not
  * come up (`image_failed`), the volume it could not mount writable is the
@@ -1791,23 +1819,19 @@ static int cmd_fsck(const char *list)
 {
     static char tokens[KERNEL_LINE_MAX + 1];
     static uint8_t env[BOOTSLOT_ENV_BYTES];
-    struct bootslot_env_change changes[5] = {{"next_entry", "fsck"}};
+    struct bootslot_env_change changes[6] = {{"next_entry", "fsck"}, {TIME_KEY, NULL}};
     struct failed_image f;
-    unsigned long armed, now = (unsigned long)time(NULL);
+    unsigned long now = (unsigned long)time(NULL);
     char serial[10], when[24];
     size_t used;
-    int back, n = 1;
+    int back, n = 2;
 
     if (!fsck_list_ok(list) || open_slot() != 0 || menu_load() != 0 || env_load(env) != 0 ||
         trial_tokens(tokens, &used) != 0) {
         return 1;
     }
     back = image_failed(env, &f) && f.returns < RETURNS_MAX;
-    if (!back && fsck_armed_at(&armed) && (now < armed || now - armed < FSCK_AGAIN_SECONDS)) {
-        fprintf(stderr,
-                "bootctl: recovery's check was armed at %lu and the clock reads %lu; it is "
-                "not armed again within %d seconds\n",
-                armed, now, FSCK_AGAIN_SECONDS);
+    if (!back && fsck_too_soon(env, now)) {
         return 1;
     }
     if (strlen("rach2.root=ram rach2.slot=recovery rach2.fsck=") + strlen(list) + used >
@@ -1821,6 +1845,7 @@ static int cmd_fsck(const char *list)
                                                         "next_entry=", serial, list, tokens) != 0) {
         return 1;
     }
+    changes[1].value = when;
     if (back) {
         n += return_changes(changes + n, RETURNS_KEY, f.returns, &f);
     }
@@ -1908,10 +1933,9 @@ static int cmd_cancel(void)
 }
 
 /**
- * Write the menu slot without the block of recovery's check, whose time keeps
- * the check from being armed again within the hour: the machine has come up
- * since, so the next fault is a new one. Returns 0, also for a menu with no
- * such block, or -1 having said why not.
+ * Write the menu slot without the block of recovery's check, which has had its
+ * boot. Returns 0, also for a menu with no such block, or -1 having said why
+ * not.
  */
 static int forget_fsck(void)
 {
@@ -2056,9 +2080,8 @@ static void kept_volumes(struct kept *k)
  * Write `menu` with the block that boots recovery once, as the `run`-th run in
  * a row, to check what `k` names and restart whatever it finds. A trial armed
  * for the next boot goes first, and so does a repair that has made recovery
- * the saved default. The block's first line has no time, so that a volume
- * found read-only meanwhile is still checked at once. Returns 0, or -1 having
- * said why not.
+ * the saved default. The block's first line has no time, since it waits for a
+ * restart. Returns 0, or -1 having said why not.
  */
 static int write_kept_menu(const struct kept *k, int run)
 {
@@ -2214,15 +2237,15 @@ static int cmd_checked(const char *list)
  * On the fallback of a machine whose candidate has a root image the mark
  * stays, and the next boot is the fallback's again: the image did not come
  * up, and `fsck` and `return` decide whether it is tried again. On the image
- * itself the record of a boot of another generation and the counts of the
- * fallback's returns go with the mark, in one write, and then the time of
- * recovery's last check. `env` is the block. Returns 0, or 1 having said why
- * not.
+ * itself the record of a boot of another generation, the counts of the
+ * fallback's returns and the time of recovery's last check, since the next
+ * fault is a new one, go with the mark in one write, and then that check's
+ * block in the menu. `env` is the block. Returns 0, or 1 having said why not.
  */
 static int clear_mark(const uint8_t *env)
 {
-    static const char *const passed[] = {RETURNS_KEY, REPAIRS_KEY};
-    struct bootslot_env_change changes[5] = {{"recordfail", NULL}};
+    static const char *const passed[] = {RETURNS_KEY, REPAIRS_KEY, TIME_KEY};
+    struct bootslot_env_change changes[6] = {{"recordfail", NULL}};
     char value[BOOTSLOT_ENV_BYTES];
     int on_image = cmdline_has("rach2.slot=candidate") && cmdline_begins("rach2.rootimage=");
     int marked, n = 1;

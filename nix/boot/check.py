@@ -714,6 +714,30 @@ def case_kept_refused(m):
     m.off()
 
 
+def case_fsck_again(m):
+    """A second fault within the hour restarts the machine no more, though
+    another volume has a check armed for the next restart."""
+    m.start()
+    m.login()
+    shell(m, "bootctl commit")
+    hold(m, lambda line: shell(m, line), "/data")
+    unfit(m)
+    # The root has kept files and the data partition is unfit, so this start
+    # arms both checks.
+    m.expect(AGAIN)
+    m.expect("restarting into recovery's e2fsck -p")
+    m.expect("init: e2fsck: .*: checked; restarting")
+    m.expect(AGAIN, never="restarting into recovery's")
+    m.expect("login: ")
+    # The start after a cut runs the root's check first, and the one after it
+    # finds the data partition unfit again.
+    unfit(m)
+    m.expect("bootctl: checked: every volume is mended")
+    m.expect("it is not armed again within 3600 seconds", never="restarting into recovery's")
+    m.login()
+    m.off()
+
+
 def env_block(m):
     """GRUB's environment block, as the disk has it."""
     with open(m.disk, "rb") as f:
