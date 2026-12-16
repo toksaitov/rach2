@@ -311,15 +311,18 @@ static void async_temp_flush_row(void)
 
 /**
  * The writes and flushes of files written as Nix writes a store path: a
- * lock file made, the file made beside it and written, and the lock removed
- * and dropped, ASYNC_LOCKS times. The lock's name is not the last added,
- * since the file's comes after it, and its removal still waits in the
- * cache, since the device never had it; its free leaves its inode's bit
- * cleared in the bitmap, the next lock takes the inode back, and the bitmap
- * then holds what the device holds and needs no write before the file's
- * new inode. So the rounds send no flush, and at most one write each, the
- * inode bitmap's, when the lock's free finds the file's set there. The
- * flushes and writes are printed, as `ext2-flush: result:`.
+ * lock file made, the file made beside it and written, and the lock removed,
+ * given a byte to tell a waiter it is stale, and dropped, ASYNC_LOCKS times.
+ * The lock's name is not the last added, since the file's comes after it,
+ * and its removal still waits in the cache, since the device never had it;
+ * its free leaves its inode's bit cleared in the bitmap, the next lock takes
+ * the inode back, and the bitmap then holds what the device holds and needs
+ * no write before the file's new inode. The free of the lock's block is
+ * kept, so the block bitmap takes the next file's block with no write
+ * first. So the rounds send no flush, and at most one write each, the inode
+ * bitmap's, when the lock's free finds the file's set there. The flushes
+ * and writes are printed, as `ext2-flush: result:`. The unmount makes the
+ * kept frees, and e2fsck finds no block left taken.
  */
 static void async_lock_flush_row(void)
 {
@@ -340,6 +343,7 @@ static void async_lock_flush_row(void)
             }
             if (lock) {
                 rc = rc == 0 ? OPS->unlink(&mnt, mnt.root, "path.lock") : rc;
+                rc = rc == 0 ? write_at(lock, "d", 1, 0) : rc;
                 OPS->put(&mnt, lock);
             }
         }
@@ -354,6 +358,61 @@ static void async_lock_flush_row(void)
     flush_row_end();
 }
 
+/* The files of one block each that `async_late_space_row` makes and
+ * removes, fewer than a mount keeps frees of. */
+#define ASYNC_LATES 32
+
+/**
+ * Frees a mount keeps for later count as free, and an ENOSPC waits for
+ * them: ASYNC_LATES files of a block each made in a directory, synced and
+ * removed leave statfs's free count where it was before them, though their
+ * bits stay set until a sync; then a file written a block at a time until
+ * ENOSPC takes every block, the kept ones too, and statfs counts none free.
+ */
+static void async_late_space_row(void)
+{
+    struct vfs_statfs st;
+    uint64_t before = 0, off = 0;
+    char name[40];
+    void *d = 0, *f;
+    int i, rc;
+
+    if (flush_row_mount()) {
+        rc = OPS->mkdir(&mnt, mnt.root, "late", 0755);
+        d = rc == 0 ? walk("/late", &rc) : 0;
+        check(d && OPS->sync(&mnt) == 0 && OPS->statfs(&mnt, &st) == 0, "a directory is made");
+        before = st.bfree;
+        for (i = 0; d && rc == 0 && i < ASYNC_LATES; i++) {
+            snprintf(name, sizeof name, "k%d", i);
+            f = make_file(d, name, &rc);
+            if (f) {
+                rc = write_at(f, pattern, 4096, 0);
+                OPS->put(&mnt, f);
+            }
+        }
+        check(rc == 0 && OPS->sync(&mnt) == 0, "32 files of a block each are made and synced");
+        for (i = 0; d && rc == 0 && i < ASYNC_LATES; i++) {
+            snprintf(name, sizeof name, "k%d", i);
+            rc = OPS->unlink(&mnt, d, name);
+        }
+        check(rc == 0 && OPS->statfs(&mnt, &st) == 0 && st.bfree == before,
+              "and removed, and statfs counts their blocks free again");
+        f = make_file(mnt.root, "fill", &rc);
+        while (f && (rc = write_at(f, pattern, 4096, off)) == 0) {
+            off += 4096;
+        }
+        if (f) {
+            OPS->put(&mnt, f);
+        }
+        check(rc == -ENOSPC && OPS->statfs(&mnt, &st) == 0 && st.bfree == 0,
+              "a file written to ENOSPC takes every block, the kept ones too");
+        if (d) {
+            OPS->put(&mnt, d);
+        }
+    }
+    flush_row_end();
+}
+
 /** The rows that count the disk's flushes on a mount that writes back. */
 static void async_flush_rows(void)
 {
@@ -361,6 +420,7 @@ static void async_flush_rows(void)
     async_names_flush_row();
     async_temp_flush_row();
     async_lock_flush_row();
+    async_late_space_row();
 }
 
 /**

@@ -8,30 +8,32 @@ write and each flush the guest sends the disk. The cases `tree` and `mix`
 make and remove many directories with a small file each on a volume of the
 installed root's features, the second with a loop of temporary files beside
 them. The case `locks` writes many files each behind a lock file, made before
-the file and removed after it, as Nix writes its store, so that each removal
-has newer names behind it in its block and frees an inode the next file
-takes. In the cases `names` and `names-mix` hundreds of new names still wait
-in the cache when the removals begin, from the last name back, and a short
-queue keeps the disk's requests small, so that a removal's write has a long
-way of blocks before it. The case `moves` moves synced files and directories
-into directories made a moment before, by rename and by link, with no sync
-between. The case `sizes` cuts synced files inside their block and makes them
-longer again, then syncs the file beside each, and takes two files past 2 GiB
-in two processes, on a volume without `large_file`. The cases of ops.c run
-four processes, each drawing operations from the seed: files written, grown,
-overwritten in place, truncated and replaced, with a block behind each level
-of pointer blocks; renames in a directory and between two, over a file and
-over an empty directory; hard links; short and long symbolic links; extended
-attributes, among them a block that files of the volume share, some of which
-go; O_TMPFILE files named or not; files removed while open; directories up to
-three deep, new ones among them into which synced files and directories move
-by rename and by link; with fsync, fdatasync, a directory's fsync and sync
-between. `ops` runs them on a volume of the data partition's features,
-`ops-root` on one of the root's behind a queue of 4, `ops-pressure` on an
-AHCI disk with 96 MiB of memory and a hog of 40 MiB in it, the flusher waking
-every 50 ms, and `ops-moves` runs the moves alone. Each case has a shape of
-the machine and the volume (SHAPE): the guest's memory and processors, the
-disk's bus and queue, and the volume's features, size, groups and inodes.
+the file and removed after it, then given a byte that tells a waiter it is
+stale, as Nix writes its store, so that each removal has newer names behind
+it in its block and frees an inode the next file takes, and a block whose
+free the mount keeps. In the cases `names` and `names-mix` hundreds of new
+names still wait in the cache when the removals begin, from the last name
+back, and a short queue keeps the disk's requests small, so that a removal's
+write has a long way of blocks before it. The case `moves` moves synced files
+and directories into directories made a moment before, by rename and by link,
+with no sync between. The case `sizes` cuts synced files inside their block
+and makes them longer again, then syncs the file beside each, and takes two
+files past 2 GiB in two processes, on a volume without `large_file`. The
+cases of ops.c run four processes, each drawing operations from the seed:
+files written, grown, overwritten in place, truncated and replaced, with a
+block behind each level of pointer blocks; renames in a directory and between
+two, over a file and over an empty directory; hard links; short and long
+symbolic links; extended attributes, among them a block that files of the
+volume share, some of which go; O_TMPFILE files named or not; files removed
+while open; directories up to three deep, new ones among them into which
+synced files and directories move by rename and by link; with fsync,
+fdatasync, a directory's fsync and sync between. `ops` runs them on a volume
+of the data partition's features, `ops-root` on one of the root's behind a
+queue of 4, `ops-pressure` on an AHCI disk with 96 MiB of memory and a hog of
+40 MiB in it, the flusher waking every 50 ms, and `ops-moves` runs the moves
+alone. Each case has a shape of the machine and the volume (SHAPE): the
+guest's memory and processors, the disk's bus and queue, and the volume's
+features, size, groups and inodes.
 
 Each time the guest names a synced file, with its size and the digest of its
 bytes, and before it changes one or moves it to another name, which waits for
