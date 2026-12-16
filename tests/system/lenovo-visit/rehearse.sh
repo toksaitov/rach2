@@ -77,8 +77,8 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# ssh: pass a command to this QEMU guest.
-ssh()
+# remote: pass a command to this QEMU guest.
+remote()
 {
     sh "$driver" ssh "$@"
 }
@@ -92,7 +92,7 @@ start()
 # units UNIT...: wait for startup to finish before judging the requested units.
 units()
 {
-    ssh "systemctl is-system-running --wait || {
+    remote "systemctl is-system-running --wait || {
             systemctl --failed --no-legend
             exit 1
         }
@@ -101,6 +101,24 @@ units()
             systemctl is-active \"\$unit\" || status=1
         done
         exit \"\$status\""
+}
+
+# test_login: check the independent development account's remote session.
+test_login()
+{
+    port=$(cat "$RACH2_DESKTOP/port")
+    (umask 077 && cp krffs/rach2_test_ed25519 "$RACH2_DESKTOP/test-key")
+    # The remote login shell expands the session ID.
+    # shellcheck disable=SC2016
+    ssh -F /dev/null -i "$RACH2_DESKTOP/test-key" -p "$port" \
+        -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o LogLevel=ERROR test@127.0.0.1 '
+            set -e
+            test "$(id -un)" = test
+            test "$(loginctl show-session "$XDG_SESSION_ID" -P Name)" = test
+            test "$(loginctl show-session "$XDG_SESSION_ID" -P Remote)" = yes
+            echo "visit: development SSH login passed"
+        '
 }
 
 # pressure: run the load while checking independent SSH connections.
@@ -132,7 +150,7 @@ pressure()
 # restart COMMAND: wait for QEMU's -no-reboot exit, then save this boot's log.
 restart()
 {
-    ssh "$1" || [ "$?" -eq 255 ]
+    remote "$1" || [ "$?" -eq 255 ]
     timeout 120 sh -c 'while [ -S "$1" ]; do sleep 1; done' visit "$RACH2_DESKTOP/qmp"
     cp "$RACH2_DESKTOP/serial.log" "$out/$2.serial"
     : > "$RACH2_DESKTOP/pid"
@@ -140,15 +158,15 @@ restart()
 
 printf 'visit: staged in %s s\n' "$(($(date +%s) - when))"
 start
-ssh 'bootctl status && grep -q " /data ext2 " /proc/mounts'
-ssh "cat > '$trial/release.kernel'" < "$base/release.kernel"
-ssh "cat > '$trial/menu.before'" < "$base/menu.before"
+remote 'bootctl status && grep -q " /data ext2 " /proc/mounts'
+remote "cat > '$trial/release.kernel'" < "$base/release.kernel"
+remote "cat > '$trial/menu.before'" < "$base/menu.before"
 # Repeat a fixed check without rebuilding an unchanged disk and generation.
 if [ -n "${RACH2_VISIT_BASE:-}" ]; then
     git -c tar.umask=0022 archive HEAD tests/system/lenovo-visit |
-        ssh "tar -xf - -C '$trial'"
+        remote "tar -xf - -C '$trial'"
 fi
-ssh 'bootctl fallback && bootctl env saved_entry fallback'
+remote 'bootctl fallback && bootctl env saved_entry fallback'
 
 result=0
 for row do
@@ -157,18 +175,18 @@ for row do
         hash=pressure
     else
         hash=$(cat "$payload/$row.sha256")
-        actual=$(ssh "sha256sum '$trial/r/$hash'")
+        actual=$(remote "sha256sum '$trial/r/$hash'")
         [ "${actual%% *}" = "$hash" ]
     fi
     printf 'visit: %s: arm\n' "$row"
-    ssh "sh '$trial/tests/system/lenovo-visit/arm.sh' '$spec' '$hash' '$trial/kernel'"
+    remote "sh '$trial/tests/system/lenovo-visit/arm.sh' '$spec' '$hash' '$trial/kernel'"
     restart reboot "$row-fallback"
     start
     if [ "$row" = pressure ]; then
-        ssh "grep -qw rach2.slot=candidate /proc/cmdline && test ! -e /run/current-system"
+        remote "grep -qw rach2.slot=candidate /proc/cmdline && test ! -e /run/current-system"
         control=bootctl reboot=reboot
     else
-        ssh "grep -w 'rach2.slot=trialroot' /proc/cmdline && test \"\$(readlink -f /run/current-system)\" = '$(cat "$payload/$row.generation")'"
+        remote "grep -w 'rach2.slot=trialroot' /proc/cmdline && test \"\$(readlink -f /run/current-system)\" = '$(cat "$payload/$row.generation")'"
         control=rach2-bootctl reboot='systemctl reboot'
     fi
     case $row in
@@ -176,13 +194,14 @@ for row do
             if [ "$workloads" = 1 ]; then pressure || result=1; fi
             ;;
         console)
-            ssh "bash '$guest' console /run/console" > "$out/$row.check" 2>&1 || result=1
+            remote "bash '$guest' console /run/console" > "$out/$row.check" 2>&1 || result=1
+            test_login >> "$out/$row.check" 2>&1 || result=1
             ;;
         services)
             units containerd docker tailscaled > "$out/$row.check" 2>&1 || result=1
             if [ "$workloads" = 1 ]; then
-                ssh "bash '$guest' docker /run/docker-check" >> "$out/$row.check" 2>&1 || result=1
-                ssh 'tar -cf - -C /run docker-check' > "$out/docker.tar"
+                remote "bash '$guest' docker /run/docker-check" >> "$out/$row.check" 2>&1 || result=1
+                remote 'tar -cf - -C /run docker-check' > "$out/docker.tar"
             fi
             ;;
         desktop|everyday|ide|graphics-apps)
@@ -190,23 +209,31 @@ for row do
             if [ "$workloads" = 1 ]; then
                 case $row in
                     desktop)
-                        ssh "RACH2_TRIAL_RENDERER=llvmpipe bash '$guest' desktop /run/desktop-check" \
+                        remote "RACH2_TRIAL_RENDERER=llvmpipe bash '$guest' desktop /run/desktop-check" \
                             < krffs/rach2_test_password >> "$out/$row.check" 2>&1 || result=1
-                        ssh 'tar -cf - -C /root trial' > "$out/desktop.tar"
+                        remote 'tar -cf - -C /root trial' > "$out/desktop.tar"
                         ;;
                     everyday)
-                        ssh "bash '$guest' capacity /run/capacity 1024" \
+                        status=0
+                        remote "bash '$guest' capacity /run/refusal 9999999" \
+                            > "$out/capacity-refusal.log" 2>&1 || status=$?
+                        if [ "$status" -ne 1 ] || grep -qx INSTALLED "$out/capacity-refusal.log" ||
+                            ! grep -q ': refused$' "$out/capacity-refusal.log"; then
+                            result=1
+                        fi
+                        cat "$out/capacity-refusal.log" >> "$out/$row.check"
+                        remote "bash '$guest' capacity /run/capacity 1024" \
                             >> "$out/$row.check" 2>&1 || result=1
                         ;;
                     ide)
-                        ssh "bash '$guest' toolchains /run/toolchains" \
+                        remote "bash '$guest' toolchains /run/toolchains" \
                             >> "$out/$row.check" 2>&1 || result=1
-                        ssh 'tar -cf - -C /run toolchains' > "$out/toolchains.tar"
+                        remote 'tar -cf - -C /run toolchains' > "$out/toolchains.tar"
                         ;;
                     graphics-apps)
-                        ssh "bash '$guest' java_and_blender /run/graphics-apps" \
+                        remote "bash '$guest' java_and_blender /run/graphics-apps" \
                             >> "$out/$row.check" 2>&1 || result=1
-                        ssh 'tar -cf - -C /run graphics-apps' > "$out/graphics-apps.tar"
+                        remote 'tar -cf - -C /run graphics-apps' > "$out/graphics-apps.tar"
                         ;;
                 esac
             fi
@@ -220,23 +247,23 @@ for row do
             ;;
     esac
     if [ -f "$out/$row.check" ]; then cat "$out/$row.check"; fi
-    ssh "$control config '$trial/menu.before'"
+    remote "$control config '$trial/menu.before'"
     restart "$reboot" "$row"
     if ! grep -q 'shutdown: root: unmounted' "$out/$row.serial"; then
         printf 'visit: %s: clean root unmount missing\n' "$row"
         result=1
     fi
     start
-    ssh "grep -qw rach2.slot=fallback /proc/cmdline && test ! -e /run/current-system &&
+    remote "grep -qw rach2.slot=fallback /proc/cmdline && test ! -e /run/current-system &&
         mv /data/home '$trial/home-$row' && mkdir /data/home"
     printf 'visit: %s: returned in %s s\n' "$row" "$(($(date +%s) - when))"
 done
 
 when=$(date +%s)
-ssh "bootctl kernel '$trial/release.kernel'"
+remote "bootctl kernel '$trial/release.kernel'"
 restart reboot restore
 start
-ssh 'bootctl commit && bootctl fallback && bootctl status'
+remote 'bootctl commit && bootctl fallback && bootctl status'
 RACH2_MEASURE_SLOT=candidate RACH2_MEASURE_KERNEL="$base/release.kernel" \
     sh tools/dev/machine_identity.sh "$out/restored-slots" sh "$driver" ssh
 wanted=$(sha256sum "$base/release.kernel" | cut -d ' ' -f 1)
