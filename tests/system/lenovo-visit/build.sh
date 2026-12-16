@@ -70,6 +70,9 @@ du -sk "$work/shared/nix" | cut -f 1 > "$out/store.kib"
 mkdir "$work/r"
 for name in $names; do mv "$work/$name.ext2" "$work/r/$(cat "$out/$name.sha256")"; done
 du -sk "$work/r" | cut -f 1 > "$out/images.kib"
+# Allow inodes for files made by the proof, as well as the archived names.
+files=$(find "$work/shared/nix" "$work/r" -printf . | wc -c)
+echo "$((files + 16384))" > "$out/required.inodes"
 # Allow 3 GiB for the container state, and leave Debian's ext2 reserve alone.
 echo "$(($(cat "$out/store.kib") + $(cat "$out/images.kib") + 3145728))" > "$out/required.kib"
 tar --sparse --numeric-owner --owner=0 --group=0 --mode=go-w \
@@ -84,5 +87,5 @@ git archive --format=tar --output="$out/checks.tar" "$commit" \
 cp build/x86_64/rach2/kernel "$out/kernel"
 printf '%s\n' "$commit" > "$out/commit"
 (cd "$out" && sha256sum kernel store.tar images.tar checks.tar commit \
-    ./*.generation ./*.sha256 ./*.kib > SHA256SUMS.new && mv SHA256SUMS.new SHA256SUMS)
+    ./*.generation ./*.sha256 ./*.kib required.inodes > SHA256SUMS.new && mv SHA256SUMS.new SHA256SUMS)
 printf 'visit: %s: %s KiB required on /data\n' "$out" "$(cat "$out/required.kib")"
