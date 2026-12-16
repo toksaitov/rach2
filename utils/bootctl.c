@@ -236,20 +236,23 @@ static int dev_write(void *ctx, uint32_t lba, uint32_t count, const void *buf)
 #define LIST_MAX (8 * (UUID_LEN + 1))
 #define LEFT_MAX (64 * (UUID_LEN + 1))
 
-static char cmdline[512];
+static char cmdline[1024];
 static int cmdline_ready;
 
 /**
  * Read `/proc/cmdline` once, into `cmdline`, which every later look at the
- * boot line reads.
+ * boot line reads, without the newline that ends it.
  *
  * Once, because every token this program looks for is looked for in the
  * same text, and a second read that failed where the first succeeded, on a
  * machine short of memory, would otherwise be taken for a token that is not
- * there. A line longer than the buffer is cut to fit.
+ * there. The line must end in the newline the kernel ends it with: one cut
+ * short may lack a token, such as `rach2.slot=fallback`, and be taken for the
+ * line of another entry. One that fills the buffer is refused as cut short.
  *
- * @return 0 when the copy is there to read, -1 with errno set when the file
- * does not open or read, or is empty.
+ * @return 0 when the copy is there to read; -1 with errno set when the file
+ * does not open or read, and -1 with errno 0 when it is empty or does not end
+ * in a newline.
  */
 static int cmdline_load(void)
 {
@@ -265,14 +268,17 @@ static int cmdline_load(void)
         return -1;
     }
     errno = 0;
-    n = fread(cmdline, 1, sizeof(cmdline) - 1, f);
-    err = ferror(f) || n == 0 ? (errno != 0 ? errno : EIO) : 0;
+    n = fread(cmdline, 1, sizeof(cmdline), f);
+    err = ferror(f) ? (errno != 0 ? errno : EIO) : 0;
     fclose(f);
+    if (err == 0 && (n == 0 || n == sizeof(cmdline) || cmdline[n - 1] != '\n')) {
+        err = -1;
+    }
     if (err != 0) {
-        errno = err;
+        errno = err < 0 ? 0 : err;
         return -1;
     }
-    cmdline[n] = '\0';
+    cmdline[n - 1] = '\0';
     cmdline_ready = 1;
     return 0;
 }
@@ -368,7 +374,7 @@ static int open_slot(void)
         fprintf(stderr,
                 "bootctl: cannot read /proc/cmdline, so which menu entries this "
                 "machine booted from is unknown: %s\n",
-                strerror(errno));
+                errno != 0 ? strerror(errno) : "not a whole line");
         return -1;
     }
     devfd = open(boot_partition, O_RDWR);

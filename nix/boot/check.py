@@ -491,7 +491,10 @@ def case_powercut_rollback(m):
     unfit(m)
     returned(m, "fallback", "g1")
     m.healthy("g1")
-    m.status(running="g1", fallback="g2")
+    # The candidate that the rollback took the place of goes with its pin.
+    m.status(running="g1", candidate="none", fallback="g2")
+    if look(m)[1]["pin candidate"]:
+        raise Failed("the candidate's pin stayed")
     m.off()
 
 
@@ -798,6 +801,18 @@ def case_left_many(m):
         raise Failed("GRUB's block goes past its first sector: " + repr(block))
 
 
+def unwritten_health(m, record):
+    """Have `tool healthy` fail with the health record an empty directory,
+    which a file is not moved into, and the mark of a failed boot stay, `record`
+    being the mark's value."""
+    m.do("rm -f /etc/rach2/health; mkdir /etc/rach2/health")
+    said = m.do("tool healthy; echo status=$?; bootctl status")
+    if ("health could not be written" not in said or "status=1" not in said or
+            "recordfail: %s\n" % record not in said):
+        raise Failed("healthy with the health record a directory said: " + said)
+    m.do("rmdir /etc/rach2/health")
+
+
 def case_unwritten(m):
     """A record that cannot be written ends its command before the next step."""
     m.install()
@@ -806,22 +821,25 @@ def case_unwritten(m):
     if "generation.candidate could not be written" not in said or "status=1" not in said:
         raise Failed("publish said: " + said)
     m.status(running="g1", candidate="none", next_boot="running")
-    m.do("rmdir /etc/rach2/.new; tool publish " + GEN["g2"])
+    # A directory in a record's place is neither read as the record nor
+    # written into, and the candidate is not armed.
+    m.do("rmdir /etc/rach2/.new; mkdir /etc/rach2/generation.candidate")
+    said = m.do("tool publish %s; echo status=$?; bootctl generation" % GEN["g2"])
+    if "status=1" not in said or "rach2_generation: absent" not in said:
+        raise Failed("publish over a directory said: " + said)
+    m.do("rmdir /etc/rach2/generation.candidate; tool publish " + GEN["g2"])
     m.reboot()
     m.up("g2", "candidate")
-    # First no record is written, and then all but the last, of the health: a
-    # file is not renamed over a directory.
-    for block, undo in (("mkdir /etc/rach2/.new", "rmdir /etc/rach2/.new"),
-                        ("rm -f /etc/rach2/health; mkdir -p /etc/rach2/health/.new",
-                         "rm -r /etc/rach2/health")):
-        m.do(block)
-        said = m.do("tool healthy; echo status=$?; bootctl status")
-        if ("could not be written" not in said or "status=1" not in said or
-                "recordfail: generation" not in said):
-            raise Failed("healthy said: " + said)
-        if undo.startswith("rmdir"):
-            m.status(running="g1", candidate="g2")
-        m.do(undo)
+    # First no record is written, and then all but the last, of the health.
+    m.do("mkdir /etc/rach2/.new")
+    said = m.do("tool healthy; echo status=$?; bootctl status")
+    if ("could not be written" not in said or "status=1" not in said or
+            "recordfail: generation" not in said):
+        raise Failed("healthy said: " + said)
+    m.status(running="g1", candidate="g2")
+    m.do("rmdir /etc/rach2/.new")
+    unwritten_health(m, "generation")
+    m.status(running="g2", candidate="g2", fallback="g1")
     m.healthy("g2")
     m.status(running="g2", candidate="none", fallback="g1")
     # The same judgement again, of a rollback, whose two records change places
@@ -829,14 +847,28 @@ def case_unwritten(m):
     m.do("tool rollback")
     m.reboot()
     m.up("g1", "fallback")
-    m.do("rm -f /etc/rach2/health; mkdir -p /etc/rach2/health/.new")
-    if "could not be written" not in m.do("tool healthy"):
-        raise Failed("the health record was written over a directory")
-    m.do("rm -r /etc/rach2/health")
+    unwritten_health(m, "generation")
     m.healthy("g1")
     m.status(running="g1", fallback="g2", next_boot="running")
     m.reboot()
     m.up("g1")
+    m.healthy("g1")
+    # A candidate that did not come up is named as failed by a judgement whose
+    # first try could not write the health record.
+    m.do("tool publish " + GEN["g3"])
+    m.reboot()
+    m.up("g3", "candidate")
+    m.reboot()
+    m.up("g1")
+    m.do("mkdir /etc/rach2/.new")
+    said = m.do("tool healthy; echo status=$?")
+    if "health could not be written" not in said or "status=1" not in said:
+        raise Failed("healthy said: " + said)
+    m.do("rmdir /etc/rach2/.new")
+    m.healthy("g1")
+    if "failed " + GEN["g3"] not in m.do("cat /etc/rach2/health"):
+        raise Failed("the health record does not name the candidate")
+    m.status(running="g1", candidate="none", fallback="g2")
     m.off()
 
 
@@ -848,20 +880,25 @@ def case_unread_line(m):
     m.reboot()
     m.up("g2", "candidate")
     # Memory at the address 0 reads as an I/O error, a file that is empty or
-    # has no newline as a line cut short.
-    m.do("printf 'rach2.slot=candidate' > /etc/short; : > /etc/empty")
+    # has no newline as a line cut short: this boot's own, cut before its
+    # generation and slot, which whole would name a boot of the image's own
+    # record that is not the candidate's.
+    m.do("sed 's/ rach2.generation=.*//' /proc/cmdline | tr -d '\\n' > /etc/short;"
+         " : > /etc/empty")
     for path in ("/proc/1/mem", "/etc/empty", "/etc/short"):
         m.type("unshare -m -p -f sh -c 'mount -o bind %s /proc/cmdline && exec /sbin/init' &"
                % path)
         m.expect("nix-init: no record: /proc/cmdline: [^\\n]*; restarting",
                  never="nix-init: (starting|cannot|no generation|no store)")
     over = "unshare -m sh -c 'mount -o bind %s /proc/cmdline && %s'"
-    for path in ("/proc/1/mem", "/etc/empty"):
+    for path in ("/proc/1/mem", "/etc/empty", "/etc/short"):
         for command in ("sh %s/rach2-generation.sh healthy" % TOOLS, "bootctl booted"):
             said = m.do(over % (path, command + "; echo status=$?"))
             if "status=1" not in said:
                 raise Failed("%s with the line from %s said: %s" % (command, path, said))
         m.status(running="g1", candidate="g2", booted="candidate")
+        if "recordfail: generation\n" not in m.do("bootctl status"):
+            raise Failed("the mark went with the line from " + path)
     m.cut()
     m.start()
     m.up("g1")

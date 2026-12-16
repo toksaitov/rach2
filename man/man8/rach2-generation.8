@@ -77,10 +77,14 @@ power cut in the exchange loses neither, and the next
 .Cm publish
 or
 .Cm rollback
-ends what a cut left.
+ends what a cut left, after it has given each record its pin back, before it
+removes a record or a pin.
 A candidate or a fallback whose boot did not come up, when the image's own
-record is what runs, is noted as failed, and the candidate is dropped; the
-fallback stays.
+record is what runs, is noted as failed in the health record, and then the
+candidate is dropped, so that a cut or a write that failed between the two
+leaves its name for the next try; the fallback stays.
+A candidate that a rollback took the place of is dropped once the rollback
+has passed, and so is the pin of one whose record was never written.
 Then the mark that the boot entry set is cleared with
 .Ql bootctl booted ,
 after the records, so that a power cut before it starts a generation that has
@@ -242,7 +246,17 @@ The command ends there, and what it was to do next, such as arming a boot or
 clearing the mark of a failed one, is not done.
 .It rach2-generation: /proc/cmdline does not read
 .It rach2-generation: /proc/cmdline is empty
-Which record this boot took is not known, so nothing is judged.
+.It rach2-generation: /proc/cmdline is not a whole line
+Which record this boot took is not known, so nothing is judged: a line cut
+short of the newline that ends it may lack the very word that says.
+.It rach2-generation: the record NAME does not read
+.It rach2-generation: /etc/rach2 does not read
+A record is there and cannot be read.
+The command ends before it changes a record or a pin, since a record taken for
+missing would have the others changed by it.
+.It rach2-generation: the pin NAME could not be removed
+The record is gone, and the pin keeps its generation from the garbage
+collector until the next command removes it.
 .It rach2-health: this boot stays marked as failed: CHECK ...
 A line with the first of them and its reason is before it in the journal; the
 others were not tried.
