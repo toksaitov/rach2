@@ -88,7 +88,8 @@ struct desktop {
     int wheel, hwheel; /* Remainders in RDP units, 120 to a notch. */
     uint16_t high_surrogate;
     pid_t resizer;
-    unsigned width, height, scale; /* The last ones asked of wlr-randr. */
+    unsigned width, height, scale; /* the last ones asked, 0 before any, */
+    int again;                     /* asked while wlr-randr ran with others */
 };
 
 /** Add an I/O descriptor to the desktop's poll set. */
@@ -143,6 +144,8 @@ static int set_keymap(struct zwp_virtual_keyboard_v1 *keyboard, const char *map)
 /** Send the xkb modifiers, including any locks set by the client. */
 static void modifiers(struct desktop *d)
 {
+    if (!d->keyboard)
+        return;
     zwp_virtual_keyboard_v1_modifiers(d->keyboard,
         xkb_state_serialize_mods(d->state, XKB_STATE_MODS_DEPRESSED),
         xkb_state_serialize_mods(d->state, XKB_STATE_MODS_LATCHED),
@@ -239,6 +242,8 @@ static void reset_input(struct rdp_desktop *base)
     struct rdp_msg_pointer p = {0};
     unsigned key;
 
+    if (!d->keyboard)
+        return;
     for (key = 1; key <= RDP_KEY_MAX; key++)
         if (d->down[key])
             desktop_key(base, key, 0);
@@ -417,37 +422,52 @@ static void desktop_unicode(struct rdp_desktop *base, uint32_t code)
 }
 
 /**
- * Run the output manager on the private display with the latest requested
- * size and scale, the scale in percent: a client at 200 sees the desktop's
- * text and windows at twice their size. A scale outside RDP_SCALE_NONE to
- * RDP_SCALE_MAX is taken as RDP_SCALE_NONE.
+ * Run the output manager on the private display: turn the output on, at the
+ * size and scale last asked. Nothing in the session removes or renames it.
+ */
+static void set_output(struct desktop *d)
+{
+    char mode[32], factor[16];
+
+    d->again = 0;
+    snprintf(mode, sizeof(mode), "%ux%u", d->width, d->height);
+    snprintf(factor, sizeof(factor), "%u.%02u", d->scale / 100, d->scale % 100);
+    d->resizer = fork();
+    if (d->resizer == 0) {
+        execlp("wlr-randr", "wlr-randr", "--output", "HEADLESS-1", "--custom-mode", mode, "--scale",
+               factor, "--on", (char *)NULL);
+        _exit(127);
+    }
+}
+
+/**
+ * Give the output the latest requested size and scale, the scale in percent:
+ * a client at 200 sees the desktop's text and windows at twice their size. A
+ * scale outside RDP_SCALE_NONE to RDP_SCALE_MAX is taken as RDP_SCALE_NONE.
  */
 static void desktop_resize(struct rdp_desktop *base, unsigned width, unsigned height,
                            unsigned scale)
 {
     struct desktop *d = (struct desktop *)base;
-    char mode[32], factor[16];
 
     if (width < 200 || height < 200 || width > 8192 || height > 8192)
         return;
-    width &= ~1U;
-    if (scale < RDP_SCALE_NONE || scale > RDP_SCALE_MAX)
-        scale = RDP_SCALE_NONE;
-    if (d->resizer > 0) {
-        d->width = width;
-        d->height = height;
-        d->scale = scale;
-        return;
-    }
-    d->width = d->height = d->scale = 0;
-    snprintf(mode, sizeof(mode), "%ux%u", width, height);
-    snprintf(factor, sizeof(factor), "%u.%02u", scale / 100, scale % 100);
-    d->resizer = fork();
-    if (d->resizer == 0) {
-        execlp("wlr-randr", "wlr-randr", "--output", "HEADLESS-1", "--custom-mode", mode, "--scale",
-               factor, (char *)NULL);
-        _exit(127);
-    }
+    d->width = width & ~1U;
+    d->height = height;
+    d->scale = scale < RDP_SCALE_NONE || scale > RDP_SCALE_MAX ? RDP_SCALE_NONE : scale;
+    if (d->resizer > 0)
+        d->again = 1;
+    else
+        set_output(d);
+}
+
+/** Turn the output on; a resize that runs does so too. */
+static void desktop_wake(struct rdp_desktop *base)
+{
+    struct desktop *d = (struct desktop *)base;
+
+    if (d->resizer <= 0)
+        set_output(d);
 }
 
 /** Report the launcher's RDP_BYE_* reason, or service resize helpers and return zero. */
@@ -463,8 +483,8 @@ static int desktop_children(struct rdp_desktop *base)
         return info.si_code == CLD_EXITED && info.si_status == 0 ? RDP_BYE_LOGOUT : RDP_BYE_ERROR;
     if (d->resizer > 0 && waitpid(d->resizer, NULL, WNOHANG) == d->resizer) {
         d->resizer = 0;
-        if (d->width)
-            desktop_resize(base, d->width, d->height, d->scale);
+        if (d->again)
+            set_output(d);
     }
     return 0;
 }
@@ -840,6 +860,30 @@ static ssize_t desktop_audio(struct rdp_desktop *base, void *buf, size_t len)
     return n;
 }
 
+/** Drop the connections to the compositor and all that was made over them. */
+static void disconnect(struct desktop *d)
+{
+    if (d->base.capture)
+        d->base.capture->ops->close(d->base.capture);
+    d->base.capture = NULL;
+    end_fetch(d, 0);
+    clear_remote(d);
+    if (d->display)
+        wl_display_disconnect(d->display);
+    d->display = NULL;
+    d->registry = NULL;
+    d->seat = NULL;
+    d->keys = NULL;
+    d->keyboard = d->unicode = NULL;
+    d->pointers = NULL;
+    d->pointer = NULL;
+    d->clips = NULL;
+    d->clipboard = NULL;
+    d->offer = NULL;
+    d->source = NULL;
+    d->local = d->offered = 0;
+}
+
 /** End the desktop and its children, then discard the bridges. */
 static void desktop_close(struct rdp_desktop *base)
 {
@@ -847,6 +891,7 @@ static void desktop_close(struct rdp_desktop *base)
 
     if (base->capture)
         base->capture->ops->close(base->capture);
+    base->capture = NULL;
     if (base->launcher > 0) {
         kill(-base->launcher, SIGTERM);
         waitpid(base->launcher, NULL, 0);
@@ -855,13 +900,9 @@ static void desktop_close(struct rdp_desktop *base)
         kill(d->resizer, SIGTERM);
         waitpid(d->resizer, NULL, 0);
     }
-    if (d->display)
-        wl_display_disconnect(d->display);
+    disconnect(d);
     close_fd(&base->fd);
     close_fd(&d->sound);
-    close_fd(&d->clipin);
-    clear_remote(d);
-    clear_text(&d->incoming);
     if (d->mark)
         unlink(d->mark);
     free(d->mark);
@@ -869,28 +910,6 @@ static void desktop_close(struct rdp_desktop *base)
     xkb_context_unref(d->xkb);
     free(d);
 }
-
-static const struct rdp_desktop_ops desktop_ops = {
-    .close = desktop_close,
-    .dispatch = desktop_dispatch,
-    .children = desktop_children,
-    .layout = desktop_layout,
-    .next_layout = desktop_next_layout,
-    .key = desktop_key,
-    .unicode = desktop_unicode,
-    .locks = desktop_locks,
-    .pointer = desktop_pointer,
-    .resize = desktop_resize,
-    .reset_input = reset_input,
-    .clipboard = desktop_clipboard,
-    .clip_fetch = desktop_clip_fetch,
-    .clip_data = desktop_clip_data,
-    .clip_offer = desktop_clip_offer,
-    .clip_wanted = desktop_clip_wanted,
-    .paste = desktop_paste,
-    .clip_left = desktop_clip_left,
-    .audio = desktop_audio,
-};
 
 /** Launch the compositor as a separate group with sound on its stdout. */
 static int launch(struct desktop *d)
@@ -931,6 +950,27 @@ static int launch(struct desktop *d)
     return 0;
 }
 
+/**
+ * Give a new virtual keyboard the keymap in use, with the layout and the
+ * locks as they are and no key held. Returns 0 or -1.
+ */
+static int restore_keymap(struct desktop *d)
+{
+    char *text = xkb_keymap_get_as_string(xkb_state_get_keymap(d->state),
+                                          XKB_KEYMAP_FORMAT_TEXT_V1);
+    int err = text ? set_keymap(d->keyboard, text) : -1;
+    unsigned key;
+
+    free(text);
+    for (key = 1; key <= RDP_KEY_MAX; key++)
+        if (d->down[key])
+            xkb_state_update_key(d->state, key + 8, XKB_KEY_UP);
+    memset(d->down, 0, sizeof(d->down));
+    d->buttons = 0;
+    modifiers(d);
+    return err;
+}
+
 /** Open the private display and install its input and clipboard devices. */
 static int connect_desktop(struct desktop *d)
 {
@@ -958,11 +998,47 @@ static int connect_desktop(struct desktop *d)
     d->pointer = zwlr_virtual_pointer_manager_v1_create_virtual_pointer(d->pointers, d->seat);
     d->clipboard = zwlr_data_control_manager_v1_get_data_device(d->clips, d->seat);
     zwlr_data_control_device_v1_add_listener(d->clipboard, &clipboard_listener, d);
-    desktop_layout(&d->base, "us");
+    if (d->state && restore_keymap(d) < 0)
+        return -EIO;
+    if (!d->state)
+        desktop_layout(&d->base, "us");
     if (!d->state || watch(d, wl_display_get_fd(d->display), EPOLLIN) < 0)
         return -EIO;
     return capture->open("default+cursor", &d->base.capture);
 }
+
+/** Connect to the compositor anew after it dropped the session. */
+static int desktop_reconnect(struct rdp_desktop *base)
+{
+    struct desktop *d = (struct desktop *)base;
+
+    disconnect(d);
+    return connect_desktop(d);
+}
+
+static const struct rdp_desktop_ops desktop_ops = {
+    .close = desktop_close,
+    .dispatch = desktop_dispatch,
+    .children = desktop_children,
+    .layout = desktop_layout,
+    .next_layout = desktop_next_layout,
+    .key = desktop_key,
+    .unicode = desktop_unicode,
+    .locks = desktop_locks,
+    .pointer = desktop_pointer,
+    .resize = desktop_resize,
+    .wake = desktop_wake,
+    .reconnect = desktop_reconnect,
+    .reset_input = reset_input,
+    .clipboard = desktop_clipboard,
+    .clip_fetch = desktop_clip_fetch,
+    .clip_data = desktop_clip_data,
+    .clip_offer = desktop_clip_offer,
+    .clip_wanted = desktop_clip_wanted,
+    .paste = desktop_paste,
+    .clip_left = desktop_clip_left,
+    .audio = desktop_audio,
+};
 
 /**
  * Tell the desktop's programs, by RACH2_KEYBOARD, the file that names the
@@ -995,6 +1071,10 @@ int rdp_desktop_start(struct rdp_desktop **out)
         return -ENOMEM;
     d->base.ops = &desktop_ops;
     d->sound = d->clipin = -1;
+    /* The size of wlroots' headless output until a client gives its own. */
+    d->width = 1280;
+    d->height = 720;
+    d->scale = RDP_SCALE_NONE;
     for (i = 0; i < PASTES; i++)
         d->paste[i].fd = -1;
     keyboard_mark(d);

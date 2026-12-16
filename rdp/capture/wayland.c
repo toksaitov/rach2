@@ -7,6 +7,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/mman.h>
+#include <sys/timerfd.h>
 #include <unistd.h>
 
 #include <wayland-client.h>
@@ -16,6 +17,14 @@
 #include "wlr-screencopy-client.h"
 
 extern const struct rdp_capture_ops rdp_capture_wayland;
+
+/* A copy that fails is tried again at once, since a mode change cancels the
+ * copy under way; after this many failures in a row the output counts as off,
+ * and the tries are RETRY_MS apart, twice as long after each, up to
+ * RETRY_MS << RETRY_DOUBLINGS. */
+#define FAILURES_OFF    3
+#define RETRY_MS        125
+#define RETRY_DOUBLINGS 5
 
 struct wayland_capture {
     struct rdp_capture base;
@@ -30,6 +39,7 @@ struct wayland_capture {
     struct rdp_frame frame;
     struct rdp_damage damage;
     int epfd;
+    int timer; /* of the next try while the output is off */
     int fd;
     uint8_t *pixels;
     size_t size;
@@ -40,14 +50,16 @@ struct wayland_capture {
     uint32_t last_width, last_height, last_format;
     uint64_t serial;
     int overlay;
-    int failed;
+    int failed; /* the errno that ended the source */
+    int off;    /* dispatch() has yet to report RDP_CAPTURE_OFF */
+    int resting; /* the timer runs, and no copy starts before it ends */
     int requested;
     int ready;
     int lent;
     int flip;
     int waiting_damage;
     int compare; /* the copy under way is whole; compare it with reference */
-    unsigned failures;
+    unsigned failures; /* copies that failed since the last good one */
 };
 
 /** Watch the display's write readiness only while its socket is full. */
@@ -149,6 +161,35 @@ static int make_buffer(struct wayland_capture *w, uint32_t shm_format, uint32_t 
     return 1;
 }
 
+/**
+ * Drop a copy that failed, whose next picture must be whole, and try again:
+ * at once, or after a while when the output seems to be off. No failure of a
+ * copy ends the source, since an output that is off comes back, another may
+ * take its place, and memory that is short may be had later.
+ */
+static void copy_failed(struct wayland_capture *w)
+{
+    struct itimerspec rest = {0};
+    unsigned shift;
+
+    if (w->copy)
+        zwlr_screencopy_frame_v1_destroy(w->copy);
+    w->copy = NULL;
+    w->waiting_damage = 0;
+    w->compare = 0;
+    rdp_damage_full(&w->damage);
+    if (++w->failures < FAILURES_OFF)
+        return;
+    shift = w->failures - FAILURES_OFF;
+    if (shift > RETRY_DOUBLINGS)
+        shift = RETRY_DOUBLINGS;
+    rest.it_value.tv_sec = (RETRY_MS << shift) / 1000;
+    rest.it_value.tv_nsec = (RETRY_MS << shift) % 1000 * 1000000L;
+    timerfd_settime(w->timer, 0, &rest, NULL);
+    w->resting = 1;
+    w->off = 1;
+}
+
 /** Keep a copy of the picture in the buffer, to compare the next with. */
 static int keep_reference(struct wayland_capture *w)
 {
@@ -172,7 +213,7 @@ static void on_buffer(void *data, struct zwlr_screencopy_frame_v1 *copy, uint32_
     int rc = make_buffer(w, shm_format, width, height, stride);
 
     if (rc < 0) {
-        w->failed = -rc;
+        copy_failed(w);
         return;
     }
     if (w->last_width != width || w->last_height != height || w->last_format != w->frame.format)
@@ -236,13 +277,13 @@ static void on_ready(void *data, struct zwlr_screencopy_frame_v1 *copy, uint32_t
     struct wayland_capture *w = data;
     uint64_t sec = (uint64_t)sec_hi << 32 | sec_lo;
 
+    if (w->flip && flip_picture(w) < 0) {
+        copy_failed(w);
+        return;
+    }
     zwlr_screencopy_frame_v1_destroy(copy);
     w->copy = NULL;
     w->waiting_damage = 0;
-    if (w->flip && flip_picture(w) < 0) {
-        w->failed = ENOMEM;
-        return;
-    }
     if (w->compare)
         rdp_damage_compare(&w->damage, &w->frame, w->reference, w->frame.stride);
     w->compare = 0;
@@ -251,18 +292,11 @@ static void on_ready(void *data, struct zwlr_screencopy_frame_v1 *copy, uint32_t
     w->ready = 1;
 }
 
-/** A mode change can cancel a copy. Retry on the new output mode. */
+/** The compositor took no picture: the mode changed, or the output is off. */
 static void on_failed(void *data, struct zwlr_screencopy_frame_v1 *copy)
 {
-    struct wayland_capture *w = data;
-
-    zwlr_screencopy_frame_v1_destroy(copy);
-    w->copy = NULL;
-    w->waiting_damage = 0;
-    w->compare = 0;
-    rdp_damage_full(&w->damage);
-    if (++w->failures > 2)
-        w->failed = EIO;
+    (void)copy;
+    copy_failed(data);
 }
 
 static const struct zwlr_screencopy_frame_v1_listener frame_listener = {
@@ -276,14 +310,15 @@ static const struct zwlr_screencopy_frame_v1_listener frame_listener = {
 /** Start the next copy only when a request, an output and the buffer are free. */
 static void start_copy(struct wayland_capture *w)
 {
-    if (w->failed || w->sync || !w->requested || w->copy || w->ready || w->lent)
-        return;
-    w->copy = zwlr_screencopy_manager_v1_capture_output(w->manager, w->overlay, w->output);
-    if (!w->copy) {
-        w->failed = ENOMEM;
-        return;
+    while (!w->failed && !w->sync && w->requested && !w->copy && !w->ready && !w->lent &&
+           !w->resting) {
+        if (w->output)
+            w->copy = zwlr_screencopy_manager_v1_capture_output(w->manager, w->overlay, w->output);
+        if (w->copy)
+            zwlr_screencopy_frame_v1_add_listener(w->copy, &frame_listener, w);
+        else
+            copy_failed(w);
     }
-    zwlr_screencopy_frame_v1_add_listener(w->copy, &frame_listener, w);
 }
 
 /** Locate the screen copy manager, shared memory and the selected output. */
@@ -303,15 +338,7 @@ static void on_global(void *data, struct wl_registry *registry, uint32_t name, c
     }
 }
 
-/** End the source if the selected output disappears. */
-static void on_global_remove(void *data, struct wl_registry *registry, uint32_t name)
-{
-    struct wayland_capture *w = data;
-
-    (void)registry;
-    if (name == w->output_id)
-        w->failed = EPIPE;
-}
+static void on_global_remove(void *data, struct wl_registry *registry, uint32_t name);
 
 static const struct wl_registry_listener registry_listener = {
     .global = on_global,
@@ -326,12 +353,51 @@ static void on_sync(void *data, struct wl_callback *callback, uint32_t serial)
     (void)serial;
     wl_callback_destroy(callback);
     w->sync = NULL;
-    if (!w->manager || !w->output || !w->shm)
+    if (!w->manager || !w->shm || (w->want_output && !w->output))
         w->failed = ENOTSUP;
     start_copy(w);
 }
 
 static const struct wl_callback_listener sync_listener = {.done = on_sync};
+
+/** List the display's globals, binding those still wanted. Returns 0 or -ENOMEM. */
+static int list_globals(struct wayland_capture *w)
+{
+    if (w->registry)
+        wl_registry_destroy(w->registry);
+    if (w->sync)
+        wl_callback_destroy(w->sync);
+    w->registry = wl_display_get_registry(w->display);
+    w->sync = wl_display_sync(w->display);
+    if (!w->registry || !w->sync)
+        return -ENOMEM;
+    wl_registry_add_listener(w->registry, &registry_listener, w);
+    wl_callback_add_listener(w->sync, &sync_listener, w);
+    return 0;
+}
+
+/**
+ * The output went: take the default one anew, from those there are or the
+ * next to come. An output chosen by its id has no other in its place.
+ */
+static void on_global_remove(void *data, struct wl_registry *registry, uint32_t name)
+{
+    struct wayland_capture *w = data;
+
+    (void)registry;
+    if (!w->output || name != w->output_id)
+        return;
+    if (w->want_output) {
+        w->failed = EPIPE;
+        return;
+    }
+    wl_output_destroy(w->output);
+    w->output = NULL;
+    if (w->copy)
+        copy_failed(w);
+    if (list_globals(w) < 0)
+        w->failed = ENOMEM;
+}
 
 /** Close the Wayland connection, buffer and poll descriptor. */
 static void capture_close(struct rdp_capture *cap)
@@ -353,6 +419,8 @@ static void capture_close(struct rdp_capture *cap)
         zwlr_screencopy_manager_v1_destroy(w->manager);
     if (w->display)
         wl_display_disconnect(w->display);
+    if (w->timer >= 0)
+        close(w->timer);
     if (w->epfd >= 0)
         close(w->epfd);
     free(w);
@@ -389,19 +457,17 @@ static int capture_open(const char *arg, struct rdp_capture **out)
     w->overlay = *suffix != '\0';
     w->fd = -1;
     w->epfd = epoll_create1(EPOLL_CLOEXEC);
+    w->timer = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
     w->display = wl_display_connect(NULL);
-    if (w->epfd < 0 || !w->display ||
+    if (w->epfd < 0 || w->timer < 0 || !w->display ||
+        epoll_ctl(w->epfd, EPOLL_CTL_ADD, w->timer, &ev) < 0 ||
         epoll_ctl(w->epfd, EPOLL_CTL_ADD, wl_display_get_fd(w->display), &ev) < 0) {
         rc = -errno;
         goto fail;
     }
-    w->registry = wl_display_get_registry(w->display);
-    w->sync = wl_display_sync(w->display);
-    rc = -ENOMEM;
-    if (!w->registry || !w->sync)
+    rc = list_globals(w);
+    if (rc < 0)
         goto fail;
-    wl_registry_add_listener(w->registry, &registry_listener, w);
-    wl_callback_add_listener(w->sync, &sync_listener, w);
     flush(w);
     rc = -w->failed;
     if (rc)
@@ -425,7 +491,11 @@ static int capture_dispatch(struct rdp_capture *cap)
 {
     struct wayland_capture *w = (struct wayland_capture *)cap;
     struct pollfd pfd = {.fd = wl_display_get_fd(w->display), .events = POLLIN};
+    uint64_t ticks;
+    int bits;
 
+    if (read(w->timer, &ticks, sizeof(ticks)) == sizeof(ticks))
+        w->resting = 0;
     while (wl_display_prepare_read(w->display) != 0)
         if (wl_display_dispatch_pending(w->display) < 0)
             return -EPIPE;
@@ -441,10 +511,15 @@ static int capture_dispatch(struct rdp_capture *cap)
     flush(w);
     if (w->failed)
         return -w->failed;
-    return w->ready ? RDP_CAPTURE_FRAME : 0;
+    bits = w->ready ? RDP_CAPTURE_FRAME : w->off ? RDP_CAPTURE_OFF : 0;
+    w->off = 0;
+    return bits;
 }
 
-/** Request a copy, discarding an unclaimed picture when a client needs a fresh one. */
+/**
+ * Request a copy, discarding an unclaimed picture when a client needs a
+ * fresh one, which an output that was off is then tried for at once.
+ */
 static int capture_request(struct rdp_capture *cap, int full)
 {
     struct wayland_capture *w = (struct wayland_capture *)cap;
@@ -455,8 +530,10 @@ static int capture_request(struct rdp_capture *cap, int full)
         w->waiting_damage = 0;
         free_buffer(w);
     }
-    if (full)
+    if (full) {
         w->ready = 0;
+        w->resting = 0;
+    }
     if (full || !w->serial)
         rdp_damage_full(&w->damage);
     w->requested = 1;

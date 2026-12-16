@@ -38,6 +38,9 @@
 #define AUDIO_FRAMES  960
 #define AUDIO_BYTES   (AUDIO_FRAMES * 2 * sizeof(int16_t))
 #define AUDIO_TONE_HZ 440
+/* The vain tries in a row to connect again to a compositor that runs, after
+ * which the desktop ends. */
+#define RECONNECTIONS 5
 /* The silent pieces sent after a sound, which fill the connection's block. */
 #define AUDIO_TAIL ((RDP_AUDIO_BLOCK_MS * (AUDIO_RATE / 1000) + AUDIO_FRAMES - 1) / AUDIO_FRAMES)
 
@@ -53,6 +56,9 @@ struct session {
     uint32_t scale;    /* the scale in percent the last client asked */
     uint64_t lent_seq; /* the frame lent to it, or 0 */
     struct rdp_frame lent;
+    int lent_stale;    /* the source of that frame is closed */
+    int asked;         /* the connection waits for a frame */
+    int dark;          /* the output went off, and no picture came since */
     uint64_t cursor_sent; /* the serial of the pointer image it has, or 0 */
     int audio_timer;
     uint64_t audio_phase; /* samples of the tone played */
@@ -73,6 +79,15 @@ struct session {
 static struct rdp_msg msg;
 static const unsigned char silence[AUDIO_BYTES];
 
+/** Take back the frame lent to the connection, whose source may be closed. */
+static void take_back(struct session *s, int sent)
+{
+    if (s->lent_seq && !s->lent_stale)
+        s->cap->ops->release(s->cap, &s->lent, sent);
+    s->lent_seq = 0;
+    s->lent_stale = 0;
+}
+
 /** Send a message to the connection; a failure drops it. */
 static void conn_send(struct session *s, uint32_t type, const void *body, size_t len,
                       const int *fds, int nfds);
@@ -87,12 +102,10 @@ static void drop_conn(struct session *s, uint32_t reason)
 
         rdp_msg_send(s->conn, RDP_MSG_BYE, &bye, sizeof(bye), NULL, 0);
     }
-    if (s->lent_seq) {
-        s->cap->ops->release(s->cap, &s->lent, 0);
-        s->lent_seq = 0;
-    }
+    take_back(s, 0);
     close(s->conn);
     s->conn = -1;
+    s->asked = 0;
     s->conn_audio = 0;
     s->audio_tail = 0;
     s->conn_clip = 0;
@@ -258,6 +271,9 @@ static void send_frame(struct session *s)
 
     if (s->conn < 0 || s->lent_seq || s->cap->ops->acquire(s->cap, &s->lent) < 0)
         return;
+    if (s->dark)
+        fprintf(stderr, "rdp-session: the output is on again\n");
+    s->dark = s->asked = 0;
     memset(&m, 0, sizeof(m));
     m.seq = f->seq;
     m.time_ns = f->time_ns;
@@ -483,15 +499,15 @@ static int conn_message(struct session *s, const struct rdp_msg *m)
         }
         break;
     case RDP_MSG_REQUEST:
-        if (rdp_msg_fits(m, sizeof(struct rdp_msg_request)))
+        if (rdp_msg_fits(m, sizeof(struct rdp_msg_request))) {
+            s->asked = 1;
             s->cap->ops->request(s->cap, (int)((const struct rdp_msg_request *)b)->full);
+        }
         break;
     case RDP_MSG_RELEASE:
         if (rdp_msg_fits(m, sizeof(struct rdp_msg_release)) && s->lent_seq &&
-            ((const struct rdp_msg_release *)b)->seq == s->lent_seq) {
-            s->cap->ops->release(s->cap, &s->lent, (int)((const struct rdp_msg_release *)b)->sent);
-            s->lent_seq = 0;
-        }
+            ((const struct rdp_msg_release *)b)->seq == s->lent_seq)
+            take_back(s, (int)((const struct rdp_msg_release *)b)->sent);
         break;
     case RDP_MSG_RESIZE:
         if (rdp_msg_fits(m, sizeof(struct rdp_msg_resize))) {
@@ -502,10 +518,7 @@ static int conn_message(struct session *s, const struct rdp_msg *m)
                 d->ops->resize(d, r->width, r->height, r->scale);
                 break;
             }
-            if (s->lent_seq) {
-                s->cap->ops->release(s->cap, &s->lent, 0);
-                s->lent_seq = 0;
-            }
+            take_back(s, 0);
             memdesk_resize(s->desk, r->width, r->height, r->scale);
         }
         break;
@@ -609,9 +622,10 @@ static int session_signal(struct session *s, int sfd)
 }
 
 /**
- * Get the launcher status after Wayland closes. The compositor closes its
- * clients before it exits, and the session bus still has to pass on its
- * status. A Wayland failure may also leave the compositor running.
+ * Learn after a Wayland failure whether the desktop ended. The compositor
+ * closes its clients before it exits, and the session bus still has to pass
+ * on its status, for which this waits a second. Returns the RDP_BYE_* reason
+ * of the end, or 0 when the compositor, and every program with it, runs on.
  */
 static int wait_desktop(struct session *s, int sfd)
 {
@@ -624,7 +638,7 @@ static int wait_desktop(struct session *s, int sfd)
         return reason;
     p[1].fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);
     if (p[1].fd < 0)
-        return RDP_BYE_ERROR;
+        return 0;
     if (timerfd_settime(p[1].fd, 0, &limit, NULL) == 0) {
         for (;;) {
             ready = poll(p, 2, -1);
@@ -639,27 +653,62 @@ static int wait_desktop(struct session *s, int sfd)
         }
     }
     close(p[1].fd);
-    return reason ? reason : RDP_BYE_ERROR;
+    return reason;
 }
 
-/** Dispatch capture events and return the RDP_BYE_* reason on failure. */
+/**
+ * Go on after the bridge to the compositor, or its capture, failed with
+ * `err`. A desktop that still runs holds its user's unsaved work, so it is
+ * connected to again, and a frame asked for before is asked of the new
+ * capture; one that no try reaches ends, since no user could reach it
+ * either. Returns 0, or the RDP_BYE_* reason the desktop ended.
+ */
+static int recover(struct session *s, int sfd, int err)
+{
+    int reason, vain = 0;
+
+    while ((reason = wait_desktop(s, sfd)) == 0) {
+        fprintf(stderr, "rdp-session: the compositor: %s\n", strerror(-err));
+        if (vain++ == RECONNECTIONS)
+            return RDP_BYE_ERROR;
+        s->lent_stale = s->lent_seq != 0;
+        err = s->desktop->ops->reconnect(s->desktop);
+        s->cap = s->desktop->capture;
+        if (err == 0) {
+            fprintf(stderr, "rdp-session: connected to the compositor again\n");
+            if (s->asked)
+                s->cap->ops->request(s->cap, 1);
+            return 0;
+        }
+    }
+    return reason;
+}
+
+/**
+ * Dispatch capture events. An output that went off, as by a power manager's
+ * timer, is turned on again, since a remote desktop has no screen to save.
+ * Returns 0, or the RDP_BYE_* reason the session ends.
+ */
 static int capture_io(struct session *s, int sfd)
 {
     int bits = s->cap->ops->dispatch(s->cap);
 
+    if (bits < 0 && s->desktop)
+        return recover(s, sfd, bits);
     if (bits < 0) {
-        int reason = RDP_BYE_ERROR;
-
-        if (s->desktop && (bits == -EPIPE || bits == -ECONNRESET))
-            reason = wait_desktop(s, sfd);
-        if (reason == RDP_BYE_ERROR)
-            fprintf(stderr, "rdp-session: capture: %s\n", strerror(-bits));
-        return reason;
+        fprintf(stderr, "rdp-session: capture: %s\n", strerror(-bits));
+        return RDP_BYE_ERROR;
     }
     if (bits & RDP_CAPTURE_CURSOR)
         send_cursor(s);
     if (bits & RDP_CAPTURE_FRAME)
         send_frame(s);
+    if ((bits & RDP_CAPTURE_OFF) && s->desktop) {
+        if (!s->dark)
+            fprintf(stderr, "rdp-session: the output is off; turning it on\n");
+        s->dark = 1;
+        s->desktop->ops->wake(s->desktop);
+    }
     return 0;
 }
 
@@ -684,7 +733,8 @@ static int serve(struct session *s, int sfd)
         p[n++].events = POLLIN;
         /* A read of the desktop's clipboard is given up in time. */
         if (poll(p, (nfds_t)(s->conn >= 0 ? n : n - 1), s->clip_out ? 1000 : -1) < 0) {
-            if (errno == EINTR)
+            /* Memory that is short may be had at the next call. */
+            if (errno == EINTR || errno == ENOMEM || errno == EAGAIN)
                 continue;
             return RDP_BYE_ERROR;
         }
@@ -728,10 +778,10 @@ static int serve(struct session *s, int sfd)
                 update_audio(s);
         }
         if (s->desktop) {
-            int err = desktop_io(s);
+            int err = desktop_io(s), reason = err < 0 ? recover(s, sfd, err) : 0;
 
-            if (err < 0)
-                return err == -EPIPE ? wait_desktop(s, sfd) : RDP_BYE_ERROR;
+            if (reason)
+                return reason;
         }
     }
 }

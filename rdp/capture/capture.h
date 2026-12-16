@@ -123,6 +123,7 @@ struct rdp_cursor {
 /* What dispatch() found, as bits. */
 #define RDP_CAPTURE_FRAME  0x1 /* acquire() will lend a frame */
 #define RDP_CAPTURE_CURSOR 0x2 /* cursor() has a new position or image */
+#define RDP_CAPTURE_OFF    0x4 /* no picture can be taken now, as of an output that is off */
 
 /** What every source's state begins with. */
 struct rdp_capture {
@@ -147,8 +148,11 @@ struct rdp_capture_ops {
 
     /**
      * Handle what is waiting on the descriptor without blocking. Returns
-     * RDP_CAPTURE_* bits, 0 when nothing came of it, or -EPIPE once the
-     * desktop has gone.
+     * RDP_CAPTURE_* bits, 0 when nothing came of it, or -errno once the
+     * source is of no more use, -EPIPE when the desktop has gone. What can
+     * pass is not an error: an output that is off, or gone until another
+     * takes its place, gives RDP_CAPTURE_OFF, again at each vain try, and
+     * the request that waits is served once a picture can be taken.
      */
     int (*dispatch)(struct rdp_capture *cap);
 
