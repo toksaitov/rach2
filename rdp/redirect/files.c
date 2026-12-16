@@ -51,6 +51,8 @@ struct ask {
     uint8_t *data;
     size_t len;
     time_t heard; /* when a part of the answer last came */
+    int patient;  /* waits through an interrupt: a write, whose outcome counts */
+    int unknown;  /* it failed with its outcome unheard: the client may still act */
 };
 
 /** A file or directory that the client copied. */
@@ -58,8 +60,8 @@ struct pasted {
     char *path;     /* from the list's top, with slashes */
     uint32_t index; /* its place in the client's list */
     int dir;
-    uint64_t size; /* UINT64_MAX until it is asked for */
-    int64_t mtime_ns;
+    uint64_t size;    /* UINT64_MAX until it is asked for */
+    int64_t mtime_ns; /* INT64_MIN when the client did not say */
 };
 
 /** A list of them, in the order of their paths once it is complete. */
@@ -156,6 +158,7 @@ static struct ask *start_ask(struct rdp_file_ask *q, const void *data, size_t le
         pthread_mutex_lock(&lock);
         a->done = 1;
         a->error = EIO;
+        a->unknown = 1;
         pthread_mutex_unlock(&lock);
     }
     return a;
@@ -164,9 +167,12 @@ static struct ask *start_ask(struct rdp_file_ask *q, const void *data, size_t le
 /**
  * Wait for an answer and free the question. Its data goes to *data, for the
  * caller to free, when that is wanted. Returns 0 or -errno, -EINTR when the
- * program that waits was interrupted.
+ * program that waits was interrupted and the question is not patient, and
+ * -ETIMEDOUT when the client kept silent for SILENT_S. *unknown, when given,
+ * is set when the question failed with its outcome unheard.
  */
-static int finish_ask(struct ask *a, uint64_t *value, uint64_t *other, uint8_t **data, size_t *len)
+static int finish_ask_as(struct ask *a, uint64_t *value, uint64_t *other, uint8_t **data,
+                         size_t *len, int *unknown)
 {
     struct ask **p;
     int err;
@@ -176,12 +182,15 @@ static int finish_ask(struct ask *a, uint64_t *value, uint64_t *other, uint8_t *
     pthread_mutex_lock(&lock);
     while (!a->done) {
         struct timespec until;
+        int stop;
 
         clock_gettime(CLOCK_MONOTONIC, &until);
         until.tv_sec++;
         pthread_cond_timedwait(&answered, &lock, &until);
-        if (!a->done && (fuse_interrupted() || now_s() - a->heard > SILENT_S)) {
-            a->error = fuse_interrupted() ? EINTR : ETIMEDOUT;
+        stop = !a->patient && fuse_interrupted();
+        if (!a->done && (stop || now_s() - a->heard > SILENT_S)) {
+            a->error = stop ? EINTR : ETIMEDOUT;
+            a->unknown = 1;
             break;
         }
     }
@@ -194,6 +203,8 @@ static int finish_ask(struct ask *a, uint64_t *value, uint64_t *other, uint8_t *
         *value = a->value;
     if (other)
         *other = a->other;
+    if (unknown)
+        *unknown = a->unknown;
     if (data && !err) {
         *data = a->data;
         *len = a->len;
@@ -202,6 +213,12 @@ static int finish_ask(struct ask *a, uint64_t *value, uint64_t *other, uint8_t *
     free(a->data);
     free(a);
     return err;
+}
+
+/** Wait for an answer as finish_ask_as() does, and free the question. */
+static int finish_ask(struct ask *a, uint64_t *value, uint64_t *other, uint8_t **data, size_t *len)
+{
+    return finish_ask_as(a, value, other, data, len, NULL);
 }
 
 /** Ask something of a path on a drive and wait. Returns 0 or -errno. */
@@ -308,7 +325,8 @@ static struct pasted *find_pasted(uint32_t id, const char *path)
     return p ? bsearch(&key, p->file, p->n, sizeof(key), by_path) : NULL;
 }
 
-/** Fill in what every file here has in common. */
+/** Fill in what every file here has in common. A `mtime_ns` of INT64_MIN,
+ * which the client did not give, shows as the time the mount began. */
 static void fill_stat(struct stat *st, int dir, int readonly, uint64_t size, int64_t mtime_ns)
 {
     memset(st, 0, sizeof(*st));
@@ -319,7 +337,7 @@ static void fill_stat(struct stat *st, int dir, int readonly, uint64_t size, int
     st->st_size = (off_t)(dir ? 0 : size);
     st->st_blocks = (st->st_size + 511) / 512;
     st->st_blksize = RDP_FILE_CHUNK;
-    if (!mtime_ns)
+    if (mtime_ns == INT64_MIN)
         mtime_ns = (int64_t)started * 1000000000;
     st->st_mtim.tv_sec = mtime_ns / 1000000000;
     st->st_mtim.tv_nsec = mtime_ns % 1000000000;
@@ -456,7 +474,7 @@ static int files_getattr(const char *path, struct stat *st, struct fuse_file_inf
     if (err)
         return err;
     if (!at.rest[0]) {
-        fill_stat(st, 1, at.kind != DRIVE, 0, 0);
+        fill_stat(st, 1, at.kind != DRIVE, 0, INT64_MIN);
         return 0;
     }
     return at.kind == PASTE ? stat_pasted(&at, st) : stat_drive(&at, st);
@@ -690,24 +708,27 @@ static int files_release(const char *path, struct fuse_file_info *fi)
 /**
  * Read into `in`, or write from `out`, `size` bytes at `offset`, in pieces of
  * RDP_FILE_CHUNK. A read keeps PIECES of them on their way at once. A write
- * sends a piece only once the one before it is written whole, so that no byte
- * past the count it returns has changed when one fails. Returns the bytes
- * done, fewer than `size` only at the end of the file or after a write that
- * failed, or -errno. A read that fails before the file's end fails whole:
- * FUSE takes a short read for the end and shortens the file it keeps.
+ * sends a piece only once the one before it is written whole, and waits for
+ * each piece's answer through an interrupt, so that no byte past the count it
+ * returns has changed when the client refuses one. Returns the bytes done,
+ * fewer than `size` only at the end of the file or after a write that the
+ * client refused, or -errno. A write whose piece went unanswered, which the
+ * client may still apply, returns -EIO, since no count is then true. A read
+ * that fails before the file's end fails whole: FUSE takes a short read for
+ * the end and shortens the file it keeps.
  */
 static int transfer(const struct handle *h, uint32_t op, char *in, const char *out, size_t size,
                     uint64_t offset)
 {
     struct ask *a[PIECES];
     size_t want[PIECES], sent = 0, done = 0;
-    int first = 0, n = 0, err = 0, ended = 0, most = out ? 1 : PIECES;
+    int first = 0, n = 0, err = 0, ended = 0, lost = 0, most = out ? 1 : PIECES;
 
     while ((!ended && sent < size) || n) {
         uint64_t value = 0;
         uint8_t *data = NULL;
         size_t len = 0;
-        int r;
+        int r, unknown = 0;
 
         while (!ended && sent < size && n < most) {
             struct rdp_file_ask q = {.op = op, .drive = h->at.id, .handle = h->handle};
@@ -717,11 +738,15 @@ static int transfer(const struct handle *h, uint32_t op, char *in, const char *o
             q.offset = offset + sent;
             q.size = want[i];
             a[i] = start_ask(&q, out ? out + sent : NULL, out ? want[i] : 0);
+            if (out && a[i])
+                a[i]->patient = 1;
             sent += want[i];
         }
-        r = finish_ask(a[first], &value, NULL, &data, &len);
-        if (out)
+        r = finish_ask_as(a[first], &value, NULL, &data, &len, &unknown);
+        if (out) {
             len = (size_t)value;
+            lost |= r && unknown;
+        }
         if (!r && len > want[first])
             r = -EIO;
         if (!ended && !r) {
@@ -736,6 +761,8 @@ static int transfer(const struct handle *h, uint32_t op, char *in, const char *o
         first = (first + 1) % PIECES;
         n--;
     }
+    if (lost)
+        return -EIO;
     if (err && (in || !done))
         return err;
     return (int)done;
