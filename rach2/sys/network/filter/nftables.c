@@ -58,6 +58,8 @@
 #define NFT_RULE_COMPAT      5u
 #define NFT_RULE_POSITION    6u
 #define NFT_RULE_USERDATA    7u
+#define NFT_RULE_ID          9u
+#define NFT_RULE_POSITION_ID 10u
 #define NFT_RULE_CHAIN_ID    11u
 
 #define NFT_HOOK_NUM      1u
@@ -1041,7 +1043,17 @@ static int nft_change_rule(struct nft_config *config, const uint8_t *req, unsign
     }
     table_name = nft_name(attr[NFT_RULE_TABLE]);
     chain_name = nft_name(attr[NFT_RULE_CHAIN]);
-    if (!table_name || attr[NFT_RULE_COMPAT] || attr[NFT_RULE_CHAIN_ID]) {
+    if (!table_name || (attr[NFT_RULE_CHAIN] && !chain_name)) {
+        return -EINVAL;
+    }
+    rc = nft_read_handle(attr[NFT_RULE_HANDLE], &handle);
+    if (rc) {
+        return rc;
+    }
+    /* A rule or position named by its batch ID must not pass for a request
+     * without one, which flushes a chain or adds at its start. */
+    if (attr[NFT_RULE_COMPAT] || attr[NFT_RULE_CHAIN_ID] || attr[NFT_RULE_POSITION_ID] ||
+        (attr[NFT_RULE_ID] && req[4] == NFT_DEL_RULE && !handle)) {
         return -EOPNOTSUPP;
     }
     table = *nft_table_slot(config, req[16], table_name);
@@ -1062,9 +1074,8 @@ static int nft_change_rule(struct nft_config *config, const uint8_t *req, unsign
     if (!chain) {
         return -ENOENT;
     }
-    rc = nft_read_handle(attr[NFT_RULE_HANDLE], &handle);
-    if (rc || req[4] == NFT_NEW_RULE) {
-        return rc ? rc : nft_add_rule(config, chain, attr, handle, nfnl_word(req + 6), at);
+    if (req[4] == NFT_NEW_RULE) {
+        return nft_add_rule(config, chain, attr, handle, nfnl_word(req + 6), at);
     }
     if (!handle) {
         config->rules -= nft_free_rules(chain->rules);
