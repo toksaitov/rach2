@@ -2051,7 +2051,8 @@ $(IMAGES_DIR)/nix-init/%.disk: tests/system/nixinit_disk.sh $(NIXINIT_BIN) $(BUS
 # settings through the portals, and Debian's programs from the menu; Kyrgyz
 # and Russian menus and three keyboards; two accounts at once, the devices
 # with the one in front; a refused password and sessions that fail, with the
-# window back after each; a boot to the console; and a machine with no
+# window back after each; a boot to the console; a login on the serial line
+# that leaves the screen to the window and the desktop; and a machine with no
 # graphics, sound or keyboard. They are the cases of
 # tests/cases/host.installed-desktop.json, each a case of
 # tests/system/installed-desktop/check.py on a disk that mk/nix-system.mk has
