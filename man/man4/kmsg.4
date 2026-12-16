@@ -1,0 +1,102 @@
+.Dd December 16, 2026
+.Dt KMSG 4
+.Os
+.Sh NAME
+.Nm kmsg
+.Nd the kernel log, a record at a time
+.Sh SYNOPSIS
+.Pa /dev/kmsg
+.Sh DESCRIPTION
+The device reads and adds to the kernel log, the ring that
+.Xr bootlog 4
+and
+.Xr syslog 2
+read.
+systemd-journald copies the kernel's messages into the journal from it,
+and systemd writes its own there until the journal runs.
+.Ss Reading
+Each
+.Xr read 2
+gives one record and moves the open to the next:
+.Pp
+.Dl priority,sequence,microseconds,-;text
+.Pp
+and a newline.
+The priority is the level, 0 to 7, plus eight times the facility, which is 0
+for the kernel.
+The sequence number counts the records from 0 at the boot, so that a gap
+says how many were lost.
+The time is the monotonic clock's at the last tick.
+The text begins with the subsystem and a colon.
+A byte of it that is not printable ASCII, and a backslash, is written as
+.Ql \exNN .
+.Pp
+An open begins at the oldest record held.
+With no record left a read waits for the next, or fails with
+.Er EAGAIN
+under
+.Dv O_NONBLOCK ;
+.Xr poll 2
+reports
+.Dv POLLIN
+when there is one, within a second of it on an idle machine.
+.Pp
+.Xr lseek 2
+with the offset 0 moves the open and returns 0:
+.Bl -tag -width SEEK_DATA -compact
+.It Dv SEEK_SET
+To the oldest record held.
+.It Dv SEEK_DATA
+To the first after the last clear of
+.Xr syslog 2 .
+.It Dv SEEK_END
+Past the last.
+.El
+.Ss Writing
+Each
+.Xr write 2
+or
+.Xr writev 2 ,
+of at most 1024 bytes, adds one record.
+A priority
+.Ql <N>
+may begin it.
+The facility 0 is the kernel's alone: a record that gives it, or no
+priority, has that of user programs, 1, and with no priority the level is 4,
+a warning.
+A newline at the end is dropped and one inside is a space.
+A record longer than 256 bytes with its priority and time is cut and ends in
+.Ql ... ,
+as the kernel's own are.
+.Pp
+An open to read needs
+.Dv CAP_SYSLOG ,
+as Linux with
+.Va kernel.dmesg_restrict
+set has it.
+.Sh FILES
+.Bl -tag -width /dev/kmsg
+.It Pa /dev/kmsg
+Major 1, minor 11; mode 0644, owned by root.
+.El
+.Sh ERRORS
+.Bl -tag -width Er
+.It Er EAGAIN
+No record is left, under
+.Dv O_NONBLOCK .
+.It Er EINVAL
+The buffer is too small for the next record, which stays; the write is
+longer than 1024 bytes; or the place of the seek is another.
+.It Er EPERM
+The caller of an open to read has not
+.Dv CAP_SYSLOG .
+.It Er EPIPE
+The log dropped the next record before it was read.
+The open is now at the oldest held.
+.It Er ESPIPE
+The offset of the seek is not 0.
+.El
+.Sh SEE ALSO
+.Xr dmesg 1 ,
+.Xr syslog 2 ,
+.Xr bootlog 4

@@ -125,6 +125,7 @@ musl/tmpfilemusl
 musl/preadmusl
 musl/truncmusl
 musl/opathmusl
+musl/kmsgmusl
 musl/lchownmusl
 musl/direntmusl
 musl/statfsmusl

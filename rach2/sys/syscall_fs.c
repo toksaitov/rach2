@@ -55,6 +55,7 @@
 #include "fs/exfat.h"
 #include "fs/ext2.h"
 #include "fs/devfs.h"
+#include "fs/kmsg.h"
 #include "fs/devtree.h"
 #include "fs/synthfs.h"
 #include "fs/sysfs.h"
@@ -2066,8 +2067,8 @@ static uint32_t iov_prefix(struct kernel_iovec *iov, int count, int into);
  * (`console_writev`) or a pty slave (`pty_slave_writev`), under its write
  * lock, to a pty master, under the pair's lock (`pty_master_writev`), or
  * to a pipe end as one write
- * (`pipe_writev`), a Unix socket as one send (`unix_writev`), or a tap as
- * one frame (`tap_writev`).
+ * (`pipe_writev`), a Unix socket as one send (`unix_writev`), a tap as
+ * one frame (`tap_writev`), or /dev/kmsg as one record (`kmsg_writev`).
  * `entry` is held and open for writing, and `count` is in
  * range. Return the bytes written or an import, allocation or write error. */
 static long writev_whole(fd_entry_t *entry, uintptr_t addr, int count)
@@ -2093,6 +2094,8 @@ static long writev_whole(fd_entry_t *entry, uintptr_t addr, int count)
             rc = pty_master_writev(entry, iov, count);
         } else if (entry->type == FD_TYPE_UNIX) {
             rc = unix_writev(entry, iov, count, (uint32_t)rc);
+        } else if (kmsg_is(entry)) {
+            rc = kmsg_writev(iov, count);
         } else {
             rc = pipe_writev(entry, iov, count);
         }
@@ -2112,9 +2115,10 @@ static long writev_whole(fd_entry_t *entry, uintptr_t addr, int count)
  * pty master import the vector once and hold their write lock across it,
  * as Linux's tty_write holds atomic_write_lock over its iterator, and a
  * pipe end takes it as one write, as Linux's
- * `pipe_write` takes it; a Unix socket sends the vector as one send, as
- * Linux's sock_write_iter does (`writev_whole`). Otherwise elements are
- * written in order (`writev_elements`). The vector is checked whole first
+ * `pipe_write` takes it; /dev/kmsg makes one record of it; a Unix socket
+ * sends the vector as one send, as Linux's sock_write_iter does
+ * (`writev_whole`). Otherwise elements are written in order
+ * (`writev_elements`). The vector is checked whole first
  * (`iov_import`), and its total cut at MAX_RW_COUNT. The descriptor is
  * checked before the count and the vector, as Linux tests FMODE_WRITE
  * first, and a vector of no bytes then returns 0 without a write
@@ -2142,7 +2146,8 @@ static long writev(int fd, uintptr_t iov_user, int iovcnt)
     }
     entry = fd_get(current_proc->fds, fd);
     if (entry && (entry->type == FD_TYPE_PTM || entry->type == FD_TYPE_UNIX || pipe_is(entry) ||
-                  tap_is(entry) || entry->type == FD_TYPE_CONSOLE || pty_slave_tty(entry))) {
+                  tap_is(entry) || entry->type == FD_TYPE_CONSOLE || pty_slave_tty(entry) ||
+                  kmsg_is(entry))) {
         return writev_whole(entry, iov_user, iovcnt);
     }
     if (iov_mount_file(entry)) {

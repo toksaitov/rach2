@@ -3475,6 +3475,16 @@ static uint32_t syslog_tail(uint32_t from, uint32_t len)
     return from;
 }
 
+int syslog_allowed(void)
+{
+    return proc_capable(current_proc, CAP_SYSLOG) || proc_privileged(current_proc);
+}
+
+uint32_t syslog_cleared(void)
+{
+    return syslog_clear_at;
+}
+
 /**
  * syslog, which glibc calls klogctl: the kernel's ring as BusyBox's klogd
  * and util-linux's dmesg read it. Its arguments are the action, the buffer
@@ -3507,7 +3517,7 @@ long sys_syslog(isr_params_t *params)
     if (action < SYSLOG_ACTION_READ || action > SYSLOG_ACTION_SIZE_BUFFER) {
         return -EINVAL;
     }
-    if (!proc_capable(current_proc, CAP_SYSLOG) && !proc_privileged(current_proc)) {
+    if (!syslog_allowed()) {
         return -EPERM;
     }
     switch (action) {

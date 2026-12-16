@@ -856,6 +856,60 @@ void wsim_close(fd_entry_t *e)
     unexpected();
 }
 
+/** The operations of /dev/kmsg, which no row opens. */
+int32_t kmsg_open(fd_entry_t *e, int flags)
+{
+    (void)e;
+    (void)flags;
+    return unexpected();
+}
+
+int32_t kmsg_read(fd_entry_t *e, char __user *buf, uint32_t count)
+{
+    (void)e;
+    (void)buf;
+    (void)count;
+    return unexpected();
+}
+
+int32_t kmsg_write(fd_entry_t *e, const char __user *buf, uint32_t count)
+{
+    (void)e;
+    (void)buf;
+    (void)count;
+    return unexpected();
+}
+
+short kmsg_poll(fd_entry_t *e, short events, struct wait_queue **wq)
+{
+    (void)e;
+    (void)events;
+    (void)wq;
+    return (short)unexpected();
+}
+
+int64_t kmsg_llseek(fd_entry_t *e, int64_t offset, int whence)
+{
+    (void)e;
+    (void)offset;
+    (void)whence;
+    return unexpected();
+}
+
+int32_t kmsg_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
+{
+    (void)e;
+    (void)request;
+    (void)arg;
+    return unexpected();
+}
+
+void kmsg_close(fd_entry_t *e)
+{
+    (void)e;
+    unexpected();
+}
+
 /** The operations of /dev/rfkill, which no row opens. */
 int32_t rfkill_open(fd_entry_t *e)
 {
