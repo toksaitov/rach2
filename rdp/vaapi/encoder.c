@@ -72,6 +72,7 @@ struct h264 {
     int passes[2];  /* each view's refinements since it last changed */
     unsigned coded; /* the view coded last */
     uint64_t cpu_seq; /* sequence of the picture now in the CPU views */
+    struct rdp_damage cpu_damage; /* pixels updated in the CPU views */
     struct upload_surface upload[UPLOAD_SURFACES];
     unsigned uploads, next_upload;
     int no_direct_upload;
@@ -371,6 +372,7 @@ static int convert_cpu(struct h264 *h, const struct rdp_frame *src)
     for (i = 0; i < h->uploads; i++)
         rdp_damage_merge(&h->upload[i].pending, &damage);
     h->cpu_seq = src->seq;
+    h->cpu_damage = damage;
     return 0;
 }
 
@@ -378,6 +380,34 @@ static int convert_cpu(struct h264 *h, const struct rdp_frame *src)
 static int coarser(int a, int b)
 {
     return a < 0 || b < 0 ? -1 : a > b ? a : b;
+}
+
+/** Compare or save only the changed part of the single AVC420 view. */
+static int view420_damage(const struct h264 *h, int keep)
+{
+    const AVFrame *f = h->cpu[0];
+    const struct rdp_damage *d = &h->cpu_damage;
+    unsigned i, plane;
+
+    for (i = 0; i < (unsigned)d->n; i++) {
+        const struct rdp_rect *r = &d->rect[i];
+
+        for (plane = 0; plane < 2; plane++) {
+            unsigned y = r->y >> plane, end = (r->y + r->h) >> plane;
+            uint8_t *last = h->last[0] + (plane ? (size_t)h->width * h->height : 0);
+
+            for (; y < end; y++) {
+                const uint8_t *row = f->data[plane] + (size_t)y * f->linesize[plane] + r->x;
+                uint8_t *saved = last + (size_t)y * h->width + r->x;
+
+                if (keep)
+                    memcpy(saved, row, r->w);
+                else if (memcmp(saved, row, r->w) != 0)
+                    return 0;
+            }
+        }
+    }
+    return 1;
 }
 
 /**
@@ -390,6 +420,8 @@ static int view_rows(struct h264 *h, unsigned i, int keep)
     uint8_t *last = h->last[i];
     unsigned y, rows = h->height * 3 / 2;
 
+    if (h->views == 1 && !h->cpu_damage.full)
+        return view420_damage(h, keep);
     for (y = 0; y < rows; y++, last += h->width) {
         const uint8_t *row = y < h->height ? f->data[0] + (size_t)y * f->linesize[0]
                                            : f->data[1] + (size_t)(y - h->height) * f->linesize[1];
