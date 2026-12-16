@@ -35,6 +35,7 @@
 #include "krffsmount.h"
 #include "lock.h"
 #include "pathbuf.h"
+#include "nsfs.h"
 #include "procfs.h"
 #include "synthfs.h"
 #include "synthopt.h"
@@ -8581,6 +8582,16 @@ static int bind_source(const struct vfs_ref *sref, char *full, char *inner, cons
     int rc;
 
     bind_trace(BIND_TRACE_JUDGE, sref->node, NULL);
+    if (base->type == &vfs_nsfs_type) {
+        *dir = 0;
+        k_strncpy(full,
+                  real                      ? real
+                  : sref->mnt->covered_path ? sref->mnt->covered_path
+                                            : "/",
+                  VFS_COVERED_PATH_MAX);
+        ns_link_name(nsfs_node_ns(sref->node), inner);
+        return 0;
+    }
     rc = vfs_getattr(sref->mnt, sref->node, &st);
     if (rc != 0) {
         return rc;
@@ -9150,7 +9161,7 @@ static int hides_locked(const struct vfs_mount *from, const char *full)
  * tree there with `rec`. pivot_root's bind of the old root does not ask. */
 static int bind_allowed(const struct vfs_ref *sref, const char *full, int rec)
 {
-    return vfs_mount_seen(sref->mnt) && !sref->mnt->unbindable &&
+    return (vfs_mount_seen(sref->mnt) || nsfs_is_kernel(sref->mnt)) && !sref->mnt->unbindable &&
            (rec || !hides_locked(sref->mnt, full));
 }
 
@@ -9315,7 +9326,9 @@ static int table_path(char *path)
 
 /**
  * Resolve and hold a bind operand, with its path from the mount table.
- * A final proc descriptor link gives the held object (`procfs_fd_ref`).
+ * A final proc descriptor link gives the held object (`procfs_fd_ref`), and
+ * for the source a final /proc/PID/ns/KIND link the namespace's own file
+ * (`nsfs_source`), on which procfs takes no hold that `h` would keep.
  * With `h`, for the source, the walk returns with its last mount's lock
  * held, under which `h` is taken (`bind_hold_take`). 0 with `ref` to
  * release and `h` to give back (`bind_fail`) or to a bind (`bind_refs`), or
@@ -9343,6 +9356,10 @@ static int bind_resolve(const struct vfs_place *at, int flags, struct vfs_ref *r
         vfs_walk_unlock(ref->mnt);
         if (rc != 0) {
             vfs_ref_release(ref);
+            return rc;
+        }
+        rc = link ? 0 : nsfs_source(ref);
+        if (rc < 0) {
             return rc;
         }
     }

@@ -64,6 +64,7 @@
 #include "fs/name.h"
 #include "fs/walkseq.h"
 #include "block/usbdisk.h"
+#include "fs/nsfs.h"
 #include "fs/procfs.h"
 #include "fs/tmpfs.h"
 #include "mm/paging.h"
@@ -5208,6 +5209,36 @@ static int32_t open_device_allowed(int block, uint32_t rdev, int flags)
 }
 
 /**
+ * Open the file of a namespace that `ref` holds on a mount of nsfs, which a
+ * bind of /proc/PID/ns/KIND made, as an open of that link opens it: a
+ * descriptor of its own on the namespace (`nsfs_open`), with the walk's lock
+ * let go, `ref` released and the reservation `fd` given back. EEXIST for
+ * O_CREAT|O_EXCL, ENOTDIR for O_DIRECTORY, and EACCES for an open for
+ * writing, as for the link (`procfs_open_ns`).
+ */
+static int32_t open_nsfs(struct vfs_ref *ref, int fd, int flags)
+{
+    struct ns_common *c = nsfs_node_ns(ref->node);
+    int32_t rc;
+
+    vfs_walk_unlock(ref->mnt);
+    ns_get(c);
+    vfs_ref_release(ref);
+    fd_free(current_proc->fds, fd);
+    if ((flags & O_CREAT) && (flags & O_EXCL)) {
+        rc = -EEXIST;
+    } else if (flags & O_DIRECTORY) {
+        rc = -ENOTDIR;
+    } else if (flags & 3) {
+        rc = -EACCES;
+    } else {
+        rc = nsfs_open(c, (uint32_t)flags);
+    }
+    ns_put(c);
+    return rc;
+}
+
+/**
  * Open the FIFO, the socket file or the device node at `ref`, which name no
  * bytes of their own: 1 with the descriptor or the errno in `*result`, `ref`
  * and the walk's lock released, and the descriptor `fd` the open reserved
@@ -5245,6 +5276,10 @@ static int open_special(struct vfs_ref *ref, int fd, int flags, struct vfs_name 
     uint64_t ino;
     int32_t rc;
 
+    if (vfs_mount_base(mnt)->type == &vfs_nsfs_type) {
+        *result = open_nsfs(ref, fd, flags);
+        return 1;
+    }
     if (mnt_is_root(vfs_mount_base(mnt))) {
         krffs_node_t *node = ref->node;
 

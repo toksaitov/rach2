@@ -3461,6 +3461,14 @@ the inode number of the namespace; two processes share a namespace when
 the names are the same.
 An open of a link gives a descriptor for
 .Xr setns 2 .
+A bind of a link,
+.Ql mount --bind /proc/self/ns/net FILE ,
+shows the namespace's own file, a regular file of mode 0444 and type
+.Ql nsfs ,
+which holds the namespace until it is unmounted, whether or not a
+process is left in it, as
+.Ql ip netns add
+uses it.
 The first namespaces have Linux's inode numbers for the user, PID, UTS,
 IPC and cgroup kinds.
 .It Pa /proc/PID/uid_map , /proc/PID/gid_map
