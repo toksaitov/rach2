@@ -334,6 +334,7 @@ void socket_take_options(struct socket *to, const struct socket *from)
     to->hops6 = from->hops6;
     to->tclass6 = from->tclass6;
     to->pmtudisc = from->pmtudisc;
+    to->filter_locked = from->filter_locked;
     socket_set_group(to, from->group);
 }
 

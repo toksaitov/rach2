@@ -273,8 +273,11 @@ bytes.
 The datagram is what the socket would queue, a UDP socket's from the UDP
 header, with Linux's negative offsets to the network and link-layer
 headers and its ancillary loads.
-A stream socket refuses it with
-.Er ENOPROTOOPT .
+On a TCP socket the program runs on each segment the socket is given,
+from the TCP header, a listener's on each SYN, and keeps at least the
+header; the network header is not at hand there, so a load from it ends
+the program with 0.
+A connection accepted takes a copy of its listener's program.
 .It Dv SO_DETACH_FILTER , SO_LOCK_FILTER
 Drop the program, or lock it as it is until the socket closes.
 A detach with no program fails with
