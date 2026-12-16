@@ -243,6 +243,7 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: nothing. The Readme of `nix/apps/prism` says the language takes effect at the next start.
 * Status: unreported.
 * Next: check Prism's develop branch for a change to `indexReceived` or `translationDirChanged`, try the same steps on Linux, then report it with the order of events above.
+
 ## portal-wlr can lose the left edge of merged screen damage
 
 * Project: xdg-desktop-portal-wlr 0.7.1, `xdg-desktop-portal-wlr_0.7.1.orig.tar.xz`, SHA-256 `209a73a6973f749425596bd242e9d4064177562975ef4d535697eb6788fa252c`.
@@ -253,3 +254,14 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: `rdp/capture/pipewire.c` compares mapped frames with the preceding picture and marks DMA-BUF frames wholly changed. The direct compositor source receives the compositor's damage.
 * Status: unreported.
 * Next: Check the current upstream source and reproduce the metadata fault with a running compositor before reporting.
+
+## gnome-keyring does not put a keyring made by PAM's unlock on the bus
+
+* Project: gnome-keyring 50.0, nixpkgs' `gnome-keyring-50.0.tar.xz`.
+* Fails: a login keyring that `pam_gnome_keyring` creates through the control socket of a running daemon is listed in the Secret Service's `Collections` but has no object on the bus, so `CreateItem` on it, and on the alias `default`, is `UnknownMethod: Object does not exist at path`. `gkd_secret_service_init_collections` registers the collections found as the service starts (`daemon/dbus/gkd-secret-service.c:944`), and `control_unlock_login` (`daemon/control/gkd-control-server.c:79`) creates one later without `gkd_secret_service_emit_collection_created`, which would register it.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 92-30), after the first login of an account on Rach2, and then alike on NixOS's own Linux kernel.
+* Reproduction: as an account with no `~/.local/share/keyrings`, have the session bus start `org.freedesktop.secrets`, authenticate through a PAM stack of `pam_unix` and `pam_gnome_keyring`, and ask `busctl --user get-property org.freedesktop.secrets /org/freedesktop/secrets/collection/login org.freedesktop.Secret.Collection Locked`.
+* Evidence: the error above on both kernels, also after a log out and a login with the same daemon still running.
+* Rach2: `nix/desktop/login.py` starts the daemon a second time when the keyring it has unlocked is not on the bus.
+* Status: unreported.
+* Next: check gnome-keyring's main branch, then report it with the two places above.
