@@ -9,22 +9,27 @@
 //
 // Usage:
 //
-//	tailnet serve DIR    run the tailnet, its files in DIR
-//	tailnet pipe PORT    join standard input and output to 127.0.0.1:PORT
-//	tailnet port         print a port of 127.0.0.1 that is free
+//	tailnet serve DIR CONTROL DERP ADMIN ALLOWED DENIED
+//	                        run the tailnet, its files in DIR, on five ports
+//	                        of 127.0.0.1
+//	tailnet pipe PORT       join standard input and output to 127.0.0.1:PORT
+//	tailnet ask PORT PATH [URL]
+//	                        print what the ADMIN port PORT answers to PATH
 //
 // `pipe` is what QEMU's guestfwd runs for each connection the guest makes to
 // GuestAddr, so that a guest whose network is restricted reaches the control
-// server and the relay and nothing else.
+// server at GuestControl and the relay at GuestDERP and nothing else. The
+// tailnet names those two ports to the guest, whatever the host's are.
 //
-// Files in DIR: ca.pem, the certificate the guest must trust; authkey, the
-// key that lets a machine in until the first has used it; and ports, written
-// last, with a line `NAME PORT` for each of
+// `serve` writes in DIR ca.pem, the certificate the guest must trust, and
+// authkey, the key that lets a machine in until the first has used it, and
+// keeps there the state of its peers, which it removes at SIGTERM. It prints
+// `tailnet: ready` once both peers are in. Its ports are
 //
-//	control, derp   the TLS ports behind GuestAddr
-//	allowed, denied a connection goes on from that peer to port 22 of the
+//	CONTROL, DERP   the TLS ports of the control server and the relay
+//	ALLOWED, DENIED a connection goes on from that peer to port 22 of the
 //	                newest node that is not a peer
-//	admin           GET /nodes lists the nodes under test, oldest first,
+//	ADMIN           GET /nodes lists the nodes under test, oldest first,
 //	                `ID ADDRESS KEY`; GET /peer gives the address of `allowed`;
 //	                GET /approvals makes each login from then on wait for an
 //	                approval, and GET /approve?url=URL gives it to the machine
@@ -47,11 +52,14 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"tailscale.com/derp/derpserver"
@@ -62,25 +70,28 @@ import (
 )
 
 const (
-	// GuestAddr is the address at which the guest finds the tailnet.
-	GuestAddr = "10.0.2.100"
-	authKey   = "tskey-auth-rach2-test"
-	greeting  = "hello from the tailnet\n"
+	// GuestAddr and the two ports are where the guest finds the tailnet.
+	GuestAddr    = "10.0.2.100"
+	GuestControl = 443
+	GuestDERP    = 8443
+	authKey      = "tskey-auth-rach2-test"
+	greeting     = "hello from the tailnet\n"
 )
 
 func main() {
 	log.SetFlags(log.Ltime | log.Lmicroseconds)
 	switch {
-	case len(os.Args) == 3 && os.Args[1] == "serve":
-		serve(os.Args[2])
+	case len(os.Args) == 8 && os.Args[1] == "serve":
+		serve(os.Args[2], os.Args[3:])
 	case len(os.Args) == 3 && os.Args[1] == "pipe":
 		pipe(os.Args[2])
-	case len(os.Args) == 2 && os.Args[1] == "port":
-		ln, port := listen()
-		ln.Close()
-		fmt.Println(port)
+	case len(os.Args) == 4 && os.Args[1] == "ask":
+		ask(os.Args[2], os.Args[3], url.Values{})
+	case len(os.Args) == 5 && os.Args[1] == "ask":
+		ask(os.Args[2], os.Args[3], url.Values{"url": {os.Args[4]}})
 	default:
-		fmt.Fprintln(os.Stderr, "usage: tailnet serve DIR | pipe PORT | port")
+		fmt.Fprintln(os.Stderr, "usage: tailnet serve DIR CONTROL DERP ADMIN ALLOWED DENIED | "+
+			"pipe PORT | ask PORT PATH [URL]")
 		os.Exit(2)
 	}
 }
@@ -113,8 +124,23 @@ func pipe(port string) {
 	join(c, stdio{})
 }
 
-func listen() (net.Listener, int) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+// ask prints the admin port's answer to path, and ends with status 1 when it
+// is not a 200.
+func ask(port, path string, query url.Values) {
+	u := url.URL{Scheme: "http", Host: "127.0.0.1:" + port, Path: path, RawQuery: query.Encode()}
+	r, err := http.Get(u.String())
+	check(err)
+	_, err = io.Copy(os.Stdout, r.Body)
+	check(err)
+	if r.StatusCode != http.StatusOK {
+		log.Fatalf("tailnet: %s: %s", path, r.Status)
+	}
+}
+
+// listen takes port of 127.0.0.1, or a free one for "0", and returns its
+// number with it.
+func listen(port string) (net.Listener, int) {
+	ln, err := net.Listen("tcp", "127.0.0.1:"+port)
 	check(err)
 	return ln, ln.Addr().(*net.TCPAddr).Port
 }
@@ -213,9 +239,9 @@ func (t *tailnet) policy(n *tailcfg.Node) []tailcfg.FilterRule {
 // Its certificate is not checked, since the relay carries only what the two
 // ends encrypted.
 func (t *tailnet) derpMap(n *tailcfg.Node) *tailcfg.DERPMap {
-	addr := GuestAddr
+	addr, port := GuestAddr, GuestDERP
 	if isPeer(n) {
-		addr = "127.0.0.1"
+		addr, port = "127.0.0.1", t.derpPort
 	}
 	return &tailcfg.DERPMap{
 		OmitDefaultRegions: true,
@@ -223,7 +249,7 @@ func (t *tailnet) derpMap(n *tailcfg.Node) *tailcfg.DERPMap {
 			RegionID: 1, RegionCode: "test", RegionName: "test",
 			Nodes: []*tailcfg.DERPNode{{
 				Name: "1a", RegionID: 1, HostName: addr, IPv4: addr, IPv6: "none",
-				STUNPort: -1, DERPPort: t.derpPort, InsecureForTests: true,
+				STUNPort: -1, DERPPort: port, InsecureForTests: true,
 			}},
 		}},
 	}
@@ -309,20 +335,36 @@ func (t *tailnet) forward(name string, peer *tsnet.Server, ln net.Listener) {
 	}
 }
 
-func serve(dir string) {
+// dropPeers removes the peers' directories when the process is told to end,
+// and then ends it by that signal, as etude asks of a service it stops.
+func dropPeers(dir string) {
+	end := make(chan os.Signal, 1)
+	signal.Notify(end, syscall.SIGTERM, syscall.SIGINT)
+	sig := (<-end).(syscall.Signal)
+	for _, name := range []string{"allowed", "denied"} {
+		// A peer that still runs may make a file while its directory goes.
+		for i := 0; i < 10 && os.RemoveAll(filepath.Join(dir, name)) != nil; i++ {
+		}
+	}
+	signal.Reset(sig)
+	syscall.Kill(os.Getpid(), sig)
+}
+
+func serve(dir string, ports []string) {
+	go dropPeers(dir)
 	cert := certificate(filepath.Join(dir, "ca.pem"))
 	check(os.WriteFile(filepath.Join(dir, "authkey"), []byte(authKey+"\n"), 0o600))
 
-	plain, plainPort := listen()
-	secure, securePort := listen()
-	relay, relayPort := listen()
-	admin, adminPort := listen()
+	plain, plainPort := listen("0")
+	secure, _ := listen(ports[0])
+	relay, relayPort := listen(ports[1])
+	admin, _ := listen(ports[2])
 
 	t := &tailnet{derpPort: relayPort, changed: make(chan bool)}
 	t.control = &testcontrol.Server{
 		Logf:            func(string, ...any) {},
 		RequireAuthKey:  authKey,
-		ExplicitBaseURL: fmt.Sprintf("https://%s:%d", GuestAddr, securePort),
+		ExplicitBaseURL: fmt.Sprintf("https://%s:%d", GuestAddr, GuestControl),
 		AllOnline:       true,
 	}
 	t.control.AltMapStream = t.stream
@@ -343,8 +385,7 @@ func serve(dir string) {
 	derpHTTP := &http.Server{Handler: derpserver.Handler(derp), TLSNextProto: server.TLSNextProto}
 	go func() { check(derpHTTP.Serve(tls.NewListener(relay, config))) }()
 
-	ports := fmt.Sprintf("control %d\nderp %d\nadmin %d\n", securePort, relayPort, adminPort)
-	for _, name := range []string{"allowed", "denied"} {
+	for i, name := range []string{"allowed", "denied"} {
 		peer := &tsnet.Server{
 			Dir: filepath.Join(dir, name), Hostname: name, AuthKey: authKey,
 			ControlURL: fmt.Sprintf("http://127.0.0.1:%d", plainPort),
@@ -362,9 +403,8 @@ func serve(dir string) {
 				io.WriteString(w, greeting)
 			}))
 		}
-		ln, port := listen()
+		ln, _ := listen(ports[3+i])
 		go t.forward(name, peer, ln)
-		ports += fmt.Sprintf("%s %d\n", name, port)
 	}
 
 	mux := http.NewServeMux()
@@ -384,8 +424,6 @@ func serve(dir string) {
 			http.Error(w, "no machine was shown that address", http.StatusNotFound)
 		}
 	})
-	file := filepath.Join(dir, "ports")
-	check(os.WriteFile(file+".new", []byte(ports), 0o644))
-	check(os.Rename(file+".new", file))
+	fmt.Println("tailnet: ready")
 	check(http.Serve(admin, mux))
 }
