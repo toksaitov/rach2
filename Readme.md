@@ -6,10 +6,11 @@ Rach2 is an operating system for 32-bit and 64-bit x86 PCs, built in one year wi
 
 The same tour is a [video](.github/media/tour.mp4).
 
-Two systems of programs run on the one kernel, and the rest of this page calls them by these names:
+Three systems of programs run on the one kernel, and the rest of this page calls them by these names:
 
 * The musl system is the small one: a console system of statically linked programs, with a shell, an SSH server, a C compiler, the manual and Doom, which `make` builds from this repository alone into a 40 MB image.
 * The GNU system is the large one: glibc and the GNU programs, GCC and GDB, a desktop with Firefox and Chromium, Wine and Proton, installed over the musl system in a disk image.
+* The installed system is NixOS without its Linux kernel, which a machine Rach2 is installed on boots from its data partition, with the GNU system as its fallback ([nix/](nix/Readme.md)).
 
 ## Getting started
 

@@ -9,8 +9,10 @@
 # manifests and utils/programs.mk, the BusyBox applets from APPLETS, the
 # applet table of the BusyBox build (build/vendor/busybox/applet_tables-main.h
 # unless named), the pages from man/, the GNU ports and the packages of the
-# agents and apps layers from their recipes, the Debian layers' commands from
-# their command lists, and the versions from the build scripts, the GNU layer's
+# agents and apps layers from their recipes, the Debian layers' and the
+# installed NixOS system's commands from their command lists, which must name
+# every launcher of nix/apps and a page for each of the system's commands, and
+# the versions from the build scripts, the GNU layer's
 # source lists and the GRUB and keymap manifests. The licenses and the
 # purposes of the five GNU programs that are not ports, which no file states
 # in a form a script can read, are the tables LICENSES and GNU_TOOLS below,
@@ -258,7 +260,7 @@ PAGES=$(cd man && echo man1/*.1 man8/*.8)
 cat <<'EOF'
 # The programs of Rach2
 
-Rach2 has two systems. The musl system is the static programs this repository builds. BusyBox, Dropbear, sox_ng, wpa_supplicant, iw, TinyCC, pdpmake, e2fsprogs and the in-house tools other than `ish` are linked against the ported musl libc; `ish`, the in-house shell, and Doom link no C library and have their own startup code and library routines. `make` builds it on every supported host, and every image stages it or a part of it. The GNU system is a dynamically linked root of glibc and the programs ported to it, installed over the musl system in an ext2 image; it builds on an x86-64 Linux host only.
+Rach2 has three systems. The musl system is the static programs this repository builds. BusyBox, Dropbear, sox_ng, wpa_supplicant, iw, TinyCC, pdpmake, e2fsprogs and the in-house tools other than `ish` are linked against the ported musl libc; `ish`, the in-house shell, and Doom link no C library and have their own startup code and library routines. `make` builds it on every supported host, and every image stages it or a part of it. The GNU system is a dynamically linked root of glibc and the programs ported to it, installed over the musl system in an ext2 image; it builds on an x86-64 Linux host only. The installed NixOS system is NixOS without its Linux kernel, which an installed x86-64 machine boots from the data partition, with the GNU root as its fallback.
 
 `man/programs.sh` writes this file from the image manifests, the recipes and the build scripts, and `tests/run style` fails when the two differ. `make programs-md` writes it again.
 
@@ -616,6 +618,63 @@ function row(   i) {
 
 recipes agents
 recipes apps
+
+# The installed NixOS system: the commands its own modules add, and those of
+# the modules of nix/apps, each with the page its module installs beside it.
+# shellcheck disable=SC2016 # the dollars are awk's and the backticks Markdown's
+awk -v PAGES="$PAGES" "$LIB"'
+BEGIN {
+    loadpages()
+    need("nix/commands")
+    need("nix/apps/commands")
+    cmd = "ls nix/apps/*/*.nix"
+    while ((cmd | getline path) > 0) {
+        while ((getline line < path) > 0) {
+            if (line ~ /^[ \t]*rach2\.apps\.[A-Za-z0-9_-]+ = /) {
+                sub(/^[ \t]*rach2\.apps\./, "", line)
+                sub(/ .*/, "", line)
+                if (!((line) in listed)) {
+                    print "programs: " path ": the launcher " line " is not in nix/apps/commands" > "/dev/stderr"
+                    exit 1
+                }
+            }
+        }
+        close(path)
+    }
+    close(cmd)
+    print "## The installed NixOS system"
+    print ""
+    print "The [installed system](../nix/Readme.md) is NixOS without its Linux kernel, from one pinned revision of nixpkgs, whose root image, store and homes are on the data partition. NixOS'"'"'s own programs come from nixpkgs with their pages, which are on the machine. Rach2'"'"'s modules add the commands below, each with its page from `man/`, which the module installs beside it."
+    print ""
+    print "### Every generation"
+    print ""
+    print "The modules that every generation imports add these commands, as [nix/commands](../nix/commands) lists them."
+    print ""
+    print "| Program | Module | Path | Page |"
+    print "| --- | --- | --- | --- |"
+    commands("nix/commands")
+    print ""
+    print "### Vendors'"'"' programs"
+    print ""
+    print "A configuration adds these commands by importing a module of [nix/apps/](../nix/apps), as [nix/apps/commands](../nix/apps/commands) lists them: each `rach2.apps` launcher, with its menu entry, and the commands a module adds beside one. The module `nix/apps/steam` enables nixpkgs'"'"' Steam, whose pages are on the machine, behind a check of where it downloads ([its Readme](../nix/apps/steam/Readme.md))."
+    print ""
+    print "| Program | Module | Path | Page |"
+    print "| --- | --- | --- | --- |"
+    commands("nix/apps/commands")
+    print ""
+}
+# Read a command list, and refuse a command that has no page.
+function need(path,   line, f) {
+    while ((getline line < path) > 0) {
+        if (line ~ /^[ \t]*#/ || split(line, f, " ") == 0) continue
+        if (page(f[1]) == "none") {
+            print "programs: " path ": " f[1] " has no page in man/" > "/dev/stderr"
+            exit 1
+        }
+        listed[f[1]] = 1
+    }
+    close(path)
+}'
 
 LICENSES="$LICENSES" awk '
 BEGIN {

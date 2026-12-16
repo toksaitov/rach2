@@ -1,6 +1,6 @@
 # The programs of Rach2
 
-Rach2 has two systems. The musl system is the static programs this repository builds. BusyBox, Dropbear, sox_ng, wpa_supplicant, iw, TinyCC, pdpmake, e2fsprogs and the in-house tools other than `ish` are linked against the ported musl libc; `ish`, the in-house shell, and Doom link no C library and have their own startup code and library routines. `make` builds it on every supported host, and every image stages it or a part of it. The GNU system is a dynamically linked root of glibc and the programs ported to it, installed over the musl system in an ext2 image; it builds on an x86-64 Linux host only.
+Rach2 has three systems. The musl system is the static programs this repository builds. BusyBox, Dropbear, sox_ng, wpa_supplicant, iw, TinyCC, pdpmake, e2fsprogs and the in-house tools other than `ish` are linked against the ported musl libc; `ish`, the in-house shell, and Doom link no C library and have their own startup code and library routines. `make` builds it on every supported host, and every image stages it or a part of it. The GNU system is a dynamically linked root of glibc and the programs ported to it, installed over the musl system in an ext2 image; it builds on an x86-64 Linux host only. The installed NixOS system is NixOS without its Linux kernel, which an installed x86-64 machine boots from the data partition, with the GNU root as its fallback.
 
 `man/programs.sh` writes this file from the image manifests, the recipes and the build scripts, and `tests/run style` fails when the two differ. `make programs-md` writes it again.
 
@@ -696,6 +696,49 @@ The commands the selected apps and their Debian dependencies add to the desktops
 | `steamdeps` | `steam-launcher` | `/usr/bin/steamdeps` | [steam(1)](man1/steam.1) |
 | `zenity` | `zenity` | `/usr/bin/zenity` | [zenity(1)](man1/zenity.1) |
 | `zoom` | `zoom` | `/usr/bin/zoom` | [zoom(1)](man1/zoom.1) |
+
+## The installed NixOS system
+
+The [installed system](../nix/Readme.md) is NixOS without its Linux kernel, from one pinned revision of nixpkgs, whose root image, store and homes are on the data partition. NixOS's own programs come from nixpkgs with their pages, which are on the machine. Rach2's modules add the commands below, each with its page from `man/`, which the module installs beside it.
+
+### Every generation
+
+The modules that every generation imports add these commands, as [nix/commands](../nix/commands) lists them.
+
+| Program | Module | Path | Page |
+| --- | --- | --- | --- |
+| `nix-init` | `nix/boot` | `/sbin/init` | [nix-init(8)](man8/nix-init.8) |
+| `rach2-bootctl` | `nix/boot` | `/run/current-system/sw/bin/rach2-bootctl` | [bootctl(8)](man8/bootctl.8) |
+| `rach2-generation` | `nix/boot` | `/run/current-system/sw/bin/rach2-generation` | [rach2-generation(8)](man8/rach2-generation.8) |
+| `rach2-language` | `nix/locales` | `/run/current-system/sw/bin/rach2-language` | [rach2-language(1)](man1/rach2-language.1) |
+| `rach2-profile` | `nix/space` | `/run/current-system/sw/bin/rach2-profile` | [rach2-profile(1)](man1/rach2-profile.1) |
+| `rdp-cred` | `nix/rdp-server` | `/run/current-system/sw/bin/rdp-cred` | [rdp-cred(8)](man8/rdp-cred.8) |
+| `rdpd` | `nix/rdp-server` | `/run/current-system/sw/bin/rdpd` | [rdpd(8)](man8/rdpd.8) |
+| `tailscale` | `nix/tailscale` | `/run/current-system/sw/bin/tailscale` | [tailscale(1)](man1/tailscale.1) |
+| `tailscaled` | `nix/tailscale` | `/run/current-system/sw/bin/tailscaled` | [tailscaled(8)](man8/tailscaled.8) |
+
+### Vendors' programs
+
+A configuration adds these commands by importing a module of [nix/apps/](../nix/apps), as [nix/apps/commands](../nix/apps/commands) lists them: each `rach2.apps` launcher, with its menu entry, and the commands a module adds beside one. The module `nix/apps/steam` enables nixpkgs' Steam, whose pages are on the machine, behind a check of where it downloads ([its Readme](../nix/apps/steam/Readme.md)).
+
+| Program | Module | Path | Page |
+| --- | --- | --- | --- |
+| `blender` | `nix/apps/blender` | `/run/current-system/sw/bin/blender` | [blender(1)](man1/blender.1) |
+| `chatgpt` | `nix/apps/chatgpt` | `/run/current-system/sw/bin/chatgpt` | [chatgpt(1)](man1/chatgpt.1) |
+| `claude-desktop` | `nix/apps/claude` | `/run/current-system/sw/bin/claude-desktop` | [claude-desktop(1)](man1/claude-desktop.1) |
+| `clion` | `nix/apps/clion` | `/run/current-system/sw/bin/clion` | [clion(1)](man1/clion.1) |
+| `code` | `nix/apps/vscode` | `/run/current-system/sw/bin/code` | [code(1)](man1/code.1) |
+| `idea` | `nix/apps/idea` | `/run/current-system/sw/bin/idea` | [idea(1)](man1/idea.1) |
+| `libreoffice` | `nix/apps/libreoffice` | `/run/current-system/sw/bin/libreoffice` | [libreoffice(1)](man1/libreoffice.1) |
+| `prism-appimage` | `nix/apps/prism/appimage.nix` | `/run/current-system/sw/bin/prism-appimage` | [prism-appimage(1)](man1/prism-appimage.1) |
+| `prismlauncher` | `nix/apps/prism` | `/run/current-system/sw/bin/prismlauncher` | [prismlauncher(1)](man1/prismlauncher.1) |
+| `rider` | `nix/apps/rider` | `/run/current-system/sw/bin/rider` | [rider(1)](man1/rider.1) |
+| `slack` | `nix/apps/slack` | `/run/current-system/sw/bin/slack` | [slack(1)](man1/slack.1) |
+| `telegram-desktop` | `nix/apps/telegram` | `/run/current-system/sw/bin/telegram-desktop` | [telegram-desktop(1)](man1/telegram-desktop.1) |
+| `unityhub` | `nix/apps/unity` | `/run/current-system/sw/bin/unityhub` | [unityhub(1)](man1/unityhub.1) |
+| `vlc` | `nix/apps/vlc` | `/run/current-system/sw/bin/vlc` | [vlc(1)](man1/vlc.1) |
+| `with-java25` | `nix/apps/java` | `/run/current-system/sw/bin/with-java25` | [with-java25(1)](man1/with-java25.1) |
+| `with-java8` | `nix/apps/java` | `/run/current-system/sw/bin/with-java8` | [with-java8(1)](man1/with-java8.1) |
 
 ## The vendored projects
 
