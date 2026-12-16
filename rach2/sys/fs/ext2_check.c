@@ -772,6 +772,13 @@ static int check_parent(struct ext2_check *c, const struct ext2_node *n, uint32_
     return rc;
 }
 
+/** Whether `ino` is an inode the `..` of a directory can name: the root, or
+ * one a volume gives to files. */
+static int check_up_ok(const struct ext2_mount *em, uint32_t ino)
+{
+    return ino == EXT2_ROOT_INO || (ino >= em->first_ino && ino <= em->inodes);
+}
+
 /** Record that the `..` of directory `n`, whose first block `check_dots`
  * judges, is to name directory `dir`. 0, or -EIO with the check's limit
  * recorded. */
@@ -809,13 +816,16 @@ static uint32_t check_given(const struct ext2_check *c, uint32_t ino)
  * the first. In the walk from the root the other is recorded to be cleared
  * (`check_fix_new`) without a walk of `n`, which `check_settle` requires to
  * have been reached by the name that stays; in an orphan directory's, any name
- * of a directory that walk reached. The entry to which `check_settle` gave `n`
- * stays, and its `..` is recorded to be set to `dir`; a third name, which
- * neither bears out, is a fault. Damage that no rename leaves is cleared so
- * too, since the name that stays reaches the directory: its name below itself,
- * one name twice in a directory, and a name of another type. 1 when the entry
- * is recorded to be cleared, 0 when `n` is to be judged by it, or -EIO with the
- * fault or the check's limit recorded or for a failed read.
+ * of a directory that walk reached. A directory named only in an orphan
+ * directory, which a stop leaves when a rename moved it into a new directory
+ * before that one's name reached the disk, stays there, and its `..` is
+ * recorded to be set to `dir` when it names another. The entry to which
+ * `check_settle` gave `n` stays, and its `..` is recorded to be set to `dir`; a
+ * third name, which neither bears out, is a fault. Damage that no rename leaves
+ * is cleared so too, since the name that stays reaches the directory: its name
+ * below itself, one name twice in a directory, and a name of another type. 1
+ * when the entry is recorded to be cleared, 0 when `n` is to be judged by it,
+ * or -EIO with the fault or the check's limit recorded or for a failed read.
  */
 static int check_extra(struct ext2_check *c, const struct ext2_node *n, uint32_t dir)
 {
@@ -828,10 +838,13 @@ static int check_extra(struct ext2_check *c, const struct ext2_node *n, uint32_t
         return 0;
     }
     rc = check_parent(c, n, &up);
-    if (rc != 0 || (up != EXT2_ROOT_INO && up < em->first_ino) || up > em->inodes) {
+    if (rc != 0 || !check_up_ok(em, up)) {
         return rc;
     }
-    if (c->root != 0 ? !seen || check_link_find(c, n->ino) : !seen && up == dir) {
+    if (c->root != 0 && (!seen || check_link_find(c, n->ino))) {
+        return up != dir ? check_up_add(c, n, dir) : 0;
+    }
+    if (c->root == 0 && !seen && up == dir) {
         return 0;
     }
     given = c->root == 0 && up != dir ? check_given(c, n->ino) : 0;
@@ -888,20 +901,19 @@ static int check_settle(struct ext2_check *c)
 }
 
 /**
- * Check the inode `ino` the entry at `c->at` of directory `dir` names, with
- * the entry's type byte `ft`, at `depth`, once `check_entry` has judged the
- * entry, which may clear it, and `check_extra` a directory's, which may too.
- * A directory is walked once, counted in `*subdirs`; a file's blocks are
- * marked once, and a second name counts toward its link count in the
- * table, which `check_link_counts` compares once every name is found. An
- * orphan (`check_orphan`) that an entry of an orphan directory
- * names is counted as named: a file's blocks were marked already, and a
- * directory is walked unless it was walked as an orphan already, in which
- * case its `..` must be `dir` and its count, kept unjudged in its record
- * (`check_dir_count`), is set to two plus its subdirectories when it
- * differs, as `check_dir` sets it when the entry comes first. 1 when the
- * entry is to be cleared, 0, or -EIO with the fault or a limit
- * recorded or for a failed read.
+ * Check the inode `ino` the entry at `c->at` of directory `dir` names, with the
+ * entry's type byte `ft`, at `depth`, once `check_entry` has judged the entry,
+ * which may clear it, and `check_extra` a directory's, which may too. A
+ * directory is walked once, counted in `*subdirs`; a file's blocks are marked
+ * once, and a second name counts toward its link count in the table, which
+ * `check_link_counts` compares once every name is found. An orphan
+ * (`check_orphan`) that an entry of an orphan directory names is counted as
+ * named: a file's blocks were marked already, and a directory is walked unless
+ * it was walked as an orphan already, in which case its count, kept unjudged in
+ * its record (`check_dir_count`), is set to two plus its subdirectories when it
+ * differs, as `check_dir` sets it when the entry comes first. 1 when the entry
+ * is to be cleared, 0, or -EIO with the fault or a limit recorded or for a
+ * failed read.
  */
 static int check_child(struct ext2_check *c, uint32_t ino, uint32_t dir, uint32_t ft, int depth,
                        uint32_t *subdirs)
@@ -936,7 +948,7 @@ static int check_child(struct ext2_check *c, uint32_t ino, uint32_t dir, uint32_
             return rc;
         }
         if (seen_test(c, ino)) {
-            if (!link || !link->orphan || ino == c->root || link->parent != dir) {
+            if (!link || !link->orphan || ino == c->root || !check_up_ok(em, link->parent)) {
                 return check_fault(c, ino, "a directory with two parents");
             }
             if (link->holes) {
@@ -985,10 +997,10 @@ static int check_child(struct ext2_check *c, uint32_t ino, uint32_t dir, uint32_
 /**
  * Check entry `entry`, 0 or 1, of directory `ino`, read into `raw` with the
  * first two bytes of its name: `.` naming the directory, and `..` naming
- * `parent`, unless the check sets it to that (`check_extra`), or any inode
- * when `parent` is 0, an orphan directory's, whose
- * `..` is kept in its record and judged once every directory is walked, by
- * `check_child` when an entry names the directory and by
+ * `parent`, unless the check sets it to that (`check_extra`), as it does in an
+ * orphan directory's tree, or any inode when `parent` is 0, an orphan
+ * directory's, whose `..` is kept in its record and judged once every directory
+ * is walked, by `check_child` when an entry names the directory and by
  * `check_orphan_parents` otherwise. 0, or -EIO with the fault recorded.
  */
 static int check_dots(struct ext2_check *c, uint32_t ino, uint32_t parent, uint32_t entry,
@@ -1003,8 +1015,11 @@ static int check_dots(struct ext2_check *c, uint32_t ino, uint32_t parent, uint3
         }
         return 0;
     }
-    if ((parent != 0 && eino != parent && check_given(c, ino) != parent) || nlen != 2 ||
-        raw[8] != '.' || raw[9] != '.') {
+    if (parent != 0 && eino != parent && check_given(c, ino) != parent &&
+        (c->root == 0 || !check_up_ok(c->em, eino))) {
+        return check_fault(c, ino, "a second entry that is not the parent");
+    }
+    if (nlen != 2 || raw[8] != '.' || raw[9] != '.') {
         return check_fault(c, ino, "a second entry that is not the parent");
     }
     link = parent == 0 ? check_link_find(c, ino) : 0;
@@ -1337,8 +1352,7 @@ static int check_orphan_parent(struct ext2_check *c, const struct ext2_link *lin
     uint32_t links = link->empty && !link->kept ? 0 : 2 + link->subdirs;
     int rc = 0;
 
-    if (link->parent != EXT2_ROOT_INO &&
-        (link->parent < em->first_ino || link->parent > em->inodes)) {
+    if (!check_up_ok(em, link->parent)) {
         return check_fault(c, link->ino, "an orphan directory whose .. names no inode");
     }
     if (links != 0 && link->holes) {
