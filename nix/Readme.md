@@ -63,7 +63,7 @@ A double click in the file manager opens a PDF in Firefox; a document, Microsoft
 
 ### Vendors' programs
 
-A vendor's program goes in through `rach2.apps.NAME`, which `compat/default.nix` defines: the vendor's build unpacked as it comes, the program in it, and the menu entry. The launcher `NAME` runs it through nix-ld, or with `fhs` in a file system of the usual layout, which a 32-bit program, `i386`, always gets. It also names GTK's settings schemas, without which GTK ends a program that opens a file dialog. [compat/example.nix](compat/example.nix) installs two programs of Debian's that way:
+A vendor's program goes in through `rach2.apps.NAME`, which `compat/default.nix` defines: the vendor's build unpacked as it comes, the program in it, the menu entry, and `pages`, the program's pages in `man/`. The launcher `NAME` runs it through nix-ld, or with `fhs` in a file system of the usual layout, which a 32-bit program, `i386`, always gets. It also names GTK's settings schemas, without which GTK ends a program that opens a file dialog. [compat/example.nix](compat/example.nix) installs two programs of Debian's that way:
 
 ```nix
 rach2.apps.debian-xterm = {
@@ -187,7 +187,7 @@ Passwords are the configuration's then: `users.mutableUsers` is off, and one set
 | `reference/default.nix` | the guests `vm` and `vm-novt`, with `modules` to add to them |
 | `apps/steam/` | nixpkgs' Steam with the 32-bit libXrandr that its updater's window needs, which refuses a first start with its directory off the data partition or less than 6144 MiB free there ([Readme](apps/steam/Readme.md)) |
 
-A module that installs a program of Rach2's installs its page from `man/` beside it, so that `man` and `systemctl help` find it: `boot/` those of `rach2-bootctl`, `rach2-generation` and nix-init, `locales/` that of `rach2-language`, `tailscale/` those of `tailscale` and `tailscaled`, `containers/` rach2-containers(8), `rdp-server/` those of `rdpd` and `rdp-cred`, `profiles/` packages(7) and `space/` rach2-profile(1).
+A module that installs a program of Rach2's installs its page from `man/` beside it, so that `man` and `systemctl help` find it: `boot/` those of `rach2-bootctl`, `rach2-generation` and nix-init, `locales/` that of `rach2-language`, `tailscale/` those of `tailscale` and `tailscaled`, `containers/` rach2-containers(8), `rdp-server/` those of `rdpd` and `rdp-cred`, `profiles/` packages(7) and `space/` rach2-profile(1). The launcher of `rach2.apps.NAME` installs the pages its `pages` names, which each module of `apps/` sets to its launcher's page, and `apps/java/` and `apps/prism/appimage.nix` install those of `with-java8`, `with-java25` and `prism-appimage`, each in the package of its command, whose build fails when the command is missing. `system/default.nix` archives these pages with the generation's sources, from which a rebuild on the machine reads them. [programs.md](../man/programs.md) lists these commands from [commands](commands) and [apps/commands](apps/commands).
 
 `system.build.installBootLoader` is the program that a switch of generations runs to choose what boots next. On Rach2 it is `rach2-generation publish`; the reference, which QEMU boots by itself, has none.
 

@@ -17,6 +17,7 @@ in
   rach2.apps.rider = {
     inherit package;
     program = "bin/rider";
+    pages = [ ../../../man/man1/rider.1 ];
     fhs = true;
     libraries = p: (import ../jetbrains/libraries.nix p) ++ [
       p.icu

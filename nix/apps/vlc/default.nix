@@ -75,6 +75,7 @@ in
   rach2.apps.vlc = {
     inherit package;
     program = "usr/bin/vlc";
+    pages = [ ../../../man/man1/vlc.1 ];
     arguments = [
       # Paint the whole window even on the reference guest without a GPU.
       "--vout=rach2_wl_shm,wl_shm,any"

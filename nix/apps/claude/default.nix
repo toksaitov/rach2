@@ -17,6 +17,7 @@ in
   rach2.apps.claude-desktop = {
     inherit package;
     program = "usr/bin/claude-desktop";
+    pages = [ ../../../man/man1/claude-desktop.1 ];
     # The desktop program invokes secret-tool, busctl, sh and ps by path.
     fhs = true;
     libraries = p: [

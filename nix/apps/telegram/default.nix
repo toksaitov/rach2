@@ -35,6 +35,7 @@ in
   rach2.apps.telegram-desktop = {
     inherit package;
     program = "Telegram/Telegram";
+    pages = [ ../../../man/man1/telegram-desktop.1 ];
     argv0 = "telegram-desktop";
     libraries = p: [
       p.libxcb-cursor

@@ -16,6 +16,7 @@ in
   rach2.apps.chatgpt = {
     inherit package;
     program = "usr/bin/chatgpt";
+    pages = [ ../../../man/man1/chatgpt.1 ];
     libraries = p: [ p.openssl p.systemd p.tpm2-tss p.libusb1 ];
     desktop = {
       desktopName = "ChatGPT";

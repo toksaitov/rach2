@@ -167,10 +167,23 @@ let
             `mimeTypes` is how a browser hands a sign-in back.
           '';
         };
+        pages = mkOption {
+          type = types.listOf types.path;
+          default = [ ];
+          example = lib.literalExpression "[ ../../../man/man1/vlc.1 ]";
+          description = ''
+            Rach2's pages of the launcher, from `man/`, which its package
+            installs under `share/man` in the section each file's name ends
+            in, so that `man NAME` finds them where the program runs.
+          '';
+        };
         launcher = mkOption {
           type = types.package;
           readOnly = true;
-          description = "The launcher, `bin/NAME`, and the menu entry, made from the rest.";
+          description = ''
+            The launcher, `bin/NAME`, its pages and the menu entry, made from
+            the rest. Its build fails when the launcher or a page is missing.
+          '';
         };
       };
 
@@ -232,10 +245,16 @@ let
             }
             // config.desktop
           );
+          install = page: ''
+            install -Dm644 ${page} "$out/share/man/man${lib.last (lib.splitString "." (baseNameOf page))}/${baseNameOf page}"
+          '';
         in
         pkgs.symlinkJoin {
           name = "${name}-launcher";
           paths = [ bin ] ++ lib.optional (config.desktop != null) item;
+          postBuild = lib.concatMapStrings install config.pages + ''
+            test -x "$out/bin/${name}"
+          '';
         };
     };
 
