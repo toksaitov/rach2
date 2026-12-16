@@ -45,6 +45,7 @@ writeShellScript "rdp-xfce" ''
     for attempt in $(${coreutils}/bin/seq 50); do
       if ${pulseaudio}/bin/pactl info >/dev/null 2>&1; then
         exec ${pulseaudio}/bin/parec --device=rdp.monitor --raw \
+          --property=application.id=org.rach2.rdp.playback \
           --format=s16le --rate=48000 --channels=2 --latency-msec=20
       fi
       ${coreutils}/bin/sleep 0.1

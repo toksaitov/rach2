@@ -123,6 +123,10 @@ let
       ./panel-launcher-translations.patch
     ];
   });
+  pulsePlugin = pkgs.xfce4-pulseaudio-plugin.overrideAttrs (old: {
+    pname = "rach2-xfce4-pulseaudio-plugin";
+    patches = (old.patches or [ ]) ++ [ ./panel-rdp-playback.patch ];
+  });
 
   # The GNU root's panel less its Wi-Fi button, whose window this system
   # does not have, and with the user menu's Switch User hidden, since no
@@ -300,6 +304,7 @@ in
         environment.xfce.excludePackages = [
           pkgs.garcon
           pkgs.xfce4-panel
+          pkgs.xfce4-pulseaudio-plugin
           pkgs.xfdesktop
           # Its picture and its controls are two windows under Wayland; mpv,
           # below, plays in one.
@@ -344,6 +349,7 @@ in
           pkgs.swaylock
           pkgs.xdg-utils
           garcon
+          pulsePlugin
           theme
           wallpapers
           whiskerMenu
