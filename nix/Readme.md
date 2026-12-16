@@ -96,7 +96,7 @@ bootctl trial candidate
 reboot
 ```
 
-The new system checks itself at each boot (`rach2-health.service`). When `rach2-generation status` says `healthy` for the running generation, `rach2-bootctl commit` makes it the default. Until then each other boot starts the GNU root. `bootctl` is named `rach2-bootctl` in this system, since systemd has a `bootctl` of its own.
+The new system checks itself at each boot (`rach2-health.service`). When `rach2-generation status` says `healthy` for the running generation, `rach2-bootctl commit` makes it the default. Until then each other boot starts the GNU root. `bootctl` is named `rach2-bootctl` in this system, and its page rach2-bootctl(8), since systemd has a `bootctl` of its own.
 
 The first boot puts `system.nix` and `configuration.nix` in `/etc/nixos`. `system.nix` gives `nixos-rebuild` the pinned system definition that was installed. Edit `configuration.nix` to change the machine. Its `imports` list includes the modules it was built with. To add a module, write it in `/etc/nixos` and add its path, such as `./local.nix`, to that list. Both kinds of root keep the directory and its edits through a reboot or a switch.
 
@@ -172,6 +172,8 @@ Passwords are the configuration's then: `users.mutableUsers` is off, and one set
 | `reference/kernel-novt.nix` | that kernel built without them |
 | `reference/default.nix` | the guests `vm` and `vm-novt`, with `modules` to add to them |
 | `apps/steam/` | nixpkgs' Steam, which refuses a first start with its directory off the data partition or less than 6144 MiB free there |
+
+A module that installs a program of Rach2's installs its page from `man/` beside it, so that `man` and `systemctl help` find it: `boot/` those of `rach2-bootctl`, `rach2-generation` and nix-init, `locales/` that of `rach2-language`, `tailscale/` those of `tailscale` and `tailscaled`, `containers/` rach2-containers(8) and `rdp-server/` those of `rdpd` and `rdp-cred`.
 
 `system.build.installBootLoader` is the program that a switch of generations runs to choose what boots next. On Rach2 it is `rach2-generation publish`; the reference, which QEMU boots by itself, has none.
 

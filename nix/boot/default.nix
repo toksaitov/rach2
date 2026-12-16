@@ -26,6 +26,16 @@ let
     checkPhase = "";
     text = builtins.readFile ../activation/rach2-generation.sh;
   };
+  # The pages of both, and of nix-init, which starts a generation from the
+  # root image. bootctl(8) takes the program's name here, since bootctl(1) is
+  # systemd's.
+  manual = pkgs.runCommand "rach2-boot-manual" { } ''
+    install -Dm644 ${../../man/man8/rach2-generation.8} $out/share/man/man8/rach2-generation.8
+    install -Dm644 ${../../man/man8/nix-init.8} $out/share/man/man8/nix-init.8
+    sed -e 's/^\.Dt BOOTCTL 8$/.Dt RACH2-BOOTCTL 8/' -e 's/^\.Nm bootctl$/.Nm rach2-bootctl/' \
+      ${../../man/man8/bootctl.8} > $out/share/man/man8/rach2-bootctl.8
+    grep -q '^\.Nm rach2-bootctl$' $out/share/man/man8/rach2-bootctl.8
+  '';
 in
 {
   system.build = {
@@ -38,6 +48,7 @@ in
   environment.systemPackages = [
     bootctl
     generation
+    manual
   ];
 
   # The machine's SSH identity, in a directory that both kinds of root keep

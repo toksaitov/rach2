@@ -16,6 +16,7 @@ let
       (lib.fileset.maybeMissing ../../../../krffs/authorized_keys)
       (lib.fileset.maybeMissing ../../../../krffs/shadow)
       (lib.fileset.maybeMissing ../../../../krffs/test_authorized_keys)
+      ../../../../man/man1
       ../../../../man/man8
       ../../../../nix
       ../../../../vendor/gnu/desktop
