@@ -1,0 +1,151 @@
+#!/bin/sh
+# Rehearse GRUB's one-shot boots and the return on a disposable disk on WSL.
+# Usage: rehearse.sh PAYLOAD NEW-RUN-DIRECTORY [ROW...]
+# This drives the boot and return. The visit document gives the interactive
+# checks and the parts that need the Lenovo. Logs are kept in the run directory.
+
+set -eu
+cd "$(dirname "$0")/../../.."
+[ "$#" -ge 2 ] || {
+    echo 'usage: rehearse.sh PAYLOAD NEW-RUN-DIRECTORY [ROW...]' >&2
+    exit 2
+}
+payload=$(cd "$1" && pwd)
+out=$2
+shift 2
+here=$PWD/tests/system/lenovo-visit
+driver=$PWD/tests/system/installed-desktop/run.sh
+
+if [ "$#" -eq 0 ]; then set -- pressure console services desktop rdp everyday ide graphics-apps; fi
+for row do
+    case $row in
+        pressure|console|services|desktop|rdp|everyday|ide|graphics-apps) ;;
+        *) echo "visit: unknown row: $row" >&2; exit 2 ;;
+    esac
+done
+
+when=$(date +%s)
+sh "$here/qemu-disk.sh" "$payload" "$out"
+out=$(cd "$out" && pwd)
+export RACH2_DESKTOP="$out/state"
+export RACH2_DESKTOP_DISK="$out/installed.disk"
+export RACH2_DESKTOP_GRUB=1
+export RACH2_DESKTOP_SOUND=none
+trial=/data/trial/visit
+spec=/dev/disk0p5
+guest=$trial/tests/system/lenovo-visit/guest.sh
+
+# close: end this run's guest on exit, preserving its serial log.
+# shellcheck disable=SC2329 # called by the exit trap
+close()
+{
+    if [ -S "$RACH2_DESKTOP/qmp" ]; then
+        python3 - "$RACH2_DESKTOP/qmp" <<'PY'
+import socket
+import sys
+
+with socket.socket(socket.AF_UNIX) as qmp:
+    try:
+        qmp.settimeout(5)
+        qmp.connect(sys.argv[1])
+        qmp.sendall(b'{"execute":"qmp_capabilities"}\n{"execute":"quit"}\n')
+        while qmp.recv(4096):
+            pass
+    except (ConnectionError, FileNotFoundError):
+        pass
+PY
+    fi
+}
+trap close EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# ssh: pass a command to this QEMU guest.
+ssh()
+{
+    sh "$driver" ssh "$@"
+}
+
+# start: limit the host's wait for SSH if the guest loses its network or hangs.
+start()
+{
+    timeout 150 sh "$driver" start
+}
+
+# restart COMMAND: wait for QEMU's -no-reboot exit, then save this boot's log.
+restart()
+{
+    ssh "$1" || [ "$?" -eq 255 ]
+    timeout 120 sh -c 'while [ -S "$1" ]; do sleep 1; done' visit "$RACH2_DESKTOP/qmp"
+    cp "$RACH2_DESKTOP/serial.log" "$out/$2.serial"
+    : > "$RACH2_DESKTOP/pid"
+}
+
+printf 'visit: staged in %s s\n' "$(($(date +%s) - when))"
+start
+ssh 'bootctl status && grep -q " /data ext2 " /proc/mounts'
+ssh "cat > '$trial/release.kernel'" < "$out/release.kernel"
+# Use the current arm script with this disposable fixture.
+ssh "cat > '$trial/arm.sh'" < "$here/arm.sh"
+ssh 'bootctl fallback; bootctl env saved_entry fallback'
+
+result=0
+for row do
+    when=$(date +%s)
+    if [ "$row" = pressure ]; then
+        hash=pressure
+    else
+        hash=$(cat "$payload/$row.sha256")
+        actual=$(ssh "sha256sum '$trial/r/$hash'")
+        [ "${actual%% *}" = "$hash" ]
+    fi
+    printf 'visit: %s: arm\n' "$row"
+    ssh "sh '$trial/arm.sh' '$spec' '$hash' '$trial/kernel'"
+    restart reboot "$row-fallback"
+    start
+    if [ "$row" = pressure ]; then
+        ssh "grep -qw rach2.slot=candidate /proc/cmdline && test ! -e /run/current-system"
+        control=bootctl reboot=reboot
+    else
+        ssh "grep -w 'rach2.slot=trialroot' /proc/cmdline && test \"\$(readlink -f /run/current-system)\" = '$(cat "$payload/$row.generation")'"
+        control=rach2-bootctl reboot='systemctl reboot'
+    fi
+    case $row in
+        console)
+            ssh "bash '$guest' console /run/console" > "$out/$row.check" 2>&1 || result=1
+            cat "$out/$row.check"
+            ;;
+        services)
+            ssh "systemctl is-active containerd docker tailscaled" > "$out/$row.check" 2>&1 || result=1
+            cat "$out/$row.check"
+            ;;
+        desktop|everyday|ide|graphics-apps)
+            ssh "systemctl is-active desktop-greeter" > "$out/$row.check" 2>&1 || result=1
+            cat "$out/$row.check"
+            ;;
+        rdp)
+            ssh 'systemctl is-active desktop-greeter rdpd' > "$out/$row.check" 2>&1 || result=1
+            cat "$out/$row.check"
+            ;;
+    esac
+    ssh "printf '# visit menu cleared\n' > /tmp/visit-menu && $control config /tmp/visit-menu"
+    restart "$reboot" "$row"
+    start
+    ssh "grep -qw rach2.slot=fallback /proc/cmdline && test ! -e /run/current-system &&
+        mv /data/home '$trial/home-$row' && mkdir /data/home"
+    printf 'visit: %s: returned in %s s\n' "$row" "$(($(date +%s) - when))"
+done
+
+when=$(date +%s)
+ssh "bootctl kernel '$trial/release.kernel'"
+restart reboot restore
+start
+ssh 'bootctl commit && bootctl fallback && bootctl status'
+RACH2_MEASURE_SLOT=candidate RACH2_MEASURE_KERNEL="$out/release.kernel" \
+    sh tools/dev/machine_identity.sh "$out/restored-slots" sh "$driver" ssh
+wanted=$(sha256sum "$out/release.kernel" | cut -d ' ' -f 1)
+grep -qx "machine-identity: sha256: fallback $wanted" "$out/restored-slots"
+restart 'poweroff -f' finished
+printf 'visit: release restored in %s s\n' "$(($(date +%s) - when))"
+exit "$result"
