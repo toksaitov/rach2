@@ -100,7 +100,7 @@ gpu >"$out/reset.gpu-after"
 
 coded
 total=$count
-idr=$(awk -F, -v from="$before" 'NR > 1 && NR - 1 > from && $NF == 1 { print $1; exit }' "$out/reset.csv")
+idr=$(awk -F, -v from="$before" 'NR > 1 && NR - 1 > from && $13 == 1 { print $1; exit }' "$out/reset.csv")
 slowest=$(awk -F, 'NR > 1 && $8 > m { m = $8 } END { printf "%.1f", m / 1000 }' "$out/reset.csv")
 failed=$(grep ': frame [0-9]*: ' "$out/reset.log" | grep -vc ': recovered, ' || :)
 # The last line about a failed picture says that the encoder recovered.
