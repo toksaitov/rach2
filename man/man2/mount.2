@@ -113,7 +113,8 @@ nor
 and gives
 .Fa data
 to the file system, of whose options tmpfs takes
-.Ql size=
+.Ql size= ,
+.Ql nr_blocks=
 and
 .Ql nr_inodes= ,
 ext2
@@ -321,6 +322,10 @@ rounded up to whole pages; a write past it fails with
 .Ql size=0
 is no limit, and without the option the limit is half the machine's
 memory, as on Linux.
+.Ql nr_blocks=
+gives the same limit in pages, as a count with the units of
+.Ql nr_inodes= ,
+below; of the two options the later one given counts.
 .Xr statfs 2
 gives the limit as the blocks.
 It has at most the inodes the option
@@ -348,6 +353,8 @@ A value of either option that is no number fails the mount with
 The other options Linux's tmpfs takes are accepted and change nothing.
 A remount takes a new
 .Ql size=
+or
+.Ql nr_blocks=
 and
 .Ql nr_inodes= ,
 and changes neither and fails with

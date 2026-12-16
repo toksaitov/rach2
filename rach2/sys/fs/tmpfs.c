@@ -1497,19 +1497,67 @@ static uint32_t root_mode(const char *options)
 }
 
 /**
- * The pages the mount's files may hold, from size=: bytes, with k, m or g
- * after them for KiB, MiB or GiB, or a percentage of the machine's memory
- * with %, rounded up to whole pages; 0, for size=0, is no limit. Without
- * size= the limit is half the machine's memory, as Linux's default is.
- * -EINVAL for a value that is no number.
+ * A count at `p`, an option's value, as Linux's memparse reads it: digits,
+ * then k, m, g, t, p or e for a power of 1024, then the end of the option.
+ * -EINVAL for no number, for anything after it, or for a count above
+ * `most`.
+ */
+static int64_t count_value(const char *p, uint64_t most)
+{
+    const char *units = "kmgtpe";
+    uint64_t n = 0;
+    int i, k;
+
+    if (*p < '0' || *p > '9') {
+        return -EINVAL;
+    }
+    for (; *p >= '0' && *p <= '9'; p++) {
+        if (n > (most - (uint64_t)(*p - '0')) / 10u) {
+            return -EINVAL;
+        }
+        n = n * 10u + (uint64_t)(*p - '0');
+    }
+    for (i = 0; units[i] && *p != units[i] && *p != units[i] - ('a' - 'A'); i++) {
+    }
+    if (units[i]) {
+        for (k = 0; k <= i; k++) {
+            if (n > most >> 10) {
+                return -EINVAL;
+            }
+            n <<= 10;
+        }
+        p++;
+    }
+    if (*p != '\0' && *p != ',') {
+        return -EINVAL;
+    }
+    return (int64_t)n;
+}
+
+/**
+ * The pages the mount's files may hold, from size= or nr_blocks=, the later
+ * of the two when both are given, as Linux takes them. size= is bytes, with
+ * k, m or g after them for KiB, MiB or GiB, or a percentage of the machine's
+ * memory with %, rounded up to whole pages; nr_blocks= is pages, a count as
+ * `count_value` reads it, of at most LONG_MAX, which runc gives the tmpfs
+ * that masks a directory. 0 is no limit. Without either the limit is half
+ * the machine's memory, as Linux's default is. -EINVAL for a value that is
+ * no number.
  */
 static int64_t size_pages(const char *options)
 {
     const char *p = option(options, "size");
+    const char *blocks = option(options, "nr_blocks");
     uint64_t n = 0;
     size_t total = frame_total_count();
     int shift = 0;
 
+    if (blocks && (!p || blocks > p)) {
+        int64_t pages = count_value(blocks, (uint64_t)(~0ul >> 1));
+
+        return pages >= 0 && (uint64_t)pages > (size_t)~(size_t)0 ? (int64_t)(size_t)~(size_t)0
+                                                                  : pages;
+    }
     if (!p) {
         return (int64_t)(total / 2u);
     }
@@ -1553,41 +1601,12 @@ static int64_t size_pages(const char *options)
 static int64_t inode_count(const char *options, int *seen)
 {
     const char *p = option(options, "nr_inodes");
-    uint64_t n = 0;
-    uint64_t most = (uint64_t)(unsigned long)~0ul / INODE_SPACE;
-    const char *units = "kmgtpe";
-    int i;
 
     *seen = p != NULL;
     if (!p) {
         return (int64_t)(frame_total_count() / 2u);
     }
-    if (*p < '0' || *p > '9') {
-        return -EINVAL;
-    }
-    for (; *p >= '0' && *p <= '9'; p++) {
-        if (n > most) {
-            return -EINVAL;
-        }
-        n = n * 10u + (uint64_t)(*p - '0');
-    }
-    for (i = 0; units[i] && *p != units[i] && *p != units[i] - ('a' - 'A'); i++) {
-    }
-    if (units[i]) {
-        int k;
-
-        for (k = 0; k <= i; k++) {
-            if (n > most) {
-                return -EINVAL;
-            }
-            n <<= 10;
-        }
-        p++;
-    }
-    if ((*p != '\0' && *p != ',') || n > most) {
-        return -EINVAL;
-    }
-    return (int64_t)n;
+    return count_value(p, (uint64_t)(unsigned long)~0ul / INODE_SPACE);
 }
 
 /** The id of the option `name`, "uid" or "gid", in `options`, a number of
@@ -1622,7 +1641,7 @@ static int64_t owner_id(const char *options, const char *name, uint32_t none)
 static int option_known(const char *p)
 {
     static const char *const names[] = {
-        "mode=", "size=", "nr_inodes=", "uid=", "gid=", "noswap", "inode64"};
+        "mode=", "size=", "nr_blocks=", "nr_inodes=", "uid=", "gid=", "noswap", "inode64"};
     uint32_t i, n;
 
     for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
@@ -2066,19 +2085,19 @@ static int tmpfs_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
 }
 
 /**
- * The `remount` of tmpfs takes a new size= and nr_inodes=, as Linux's
- * shmem_reconfigure does, and changes neither unless both hold: each is
- * -EINVAL when it is no number, when it sets a limit on a mount that has
- * none, or when it is smaller than what the files hold, their pages or the
- * space their inodes and attributes take. 0 for either lifts its limit for
- * good. A tmpfs has nothing on a device to settle, and the wrappers answer
- * EROFS to every write to a read-only mount, so the flags change nothing
- * here.
+ * The `remount` of tmpfs takes a new size= or nr_blocks= and nr_inodes=,
+ * as Linux's shmem_reconfigure does, and changes neither unless both hold:
+ * each is -EINVAL when it is no number, when it sets a limit on a mount
+ * that has none, or when it is smaller than what the files hold, their
+ * pages or the space their inodes and attributes take. 0 for either lifts
+ * its limit for good. A tmpfs has nothing on a device to settle, and the
+ * wrappers answer EROFS to every write to a read-only mount, so the flags
+ * change nothing here.
  */
 static int tmpfs_remount(struct vfs_mount *mnt, uint32_t flags, const char *options)
 {
     struct tmpfs_mount *tm = (struct tmpfs_mount *)mnt->priv;
-    int sized = option(options, "size") != NULL;
+    int sized = option(options, "size") != NULL || option(options, "nr_blocks") != NULL;
     int64_t limit = sized ? size_pages(options) : 0;
     int counted;
     int64_t inodes = inode_count(options, &counted);
