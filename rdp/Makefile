@@ -62,11 +62,13 @@ probe: $(BUILD)/rdp-probe $(BUILD)/rdp-relay
 freerdp: $(FREERDP_STAMP)
 
 # The script removes the stage first, so the stamp is written after it.
+ifneq ($(FREERDP_STAMP),)
 $(FREERDP_STAMP): ../vendor/freerdp/build_freerdp.sh ../vendor/freerdp/ntlm-session-key.patch \
                   ../vendor/freerdp/openh264-skip.patch ../vendor/freerdp/channel-length.patch \
                   ../vendor/freerdp/avc444v2-width.patch ../vendor/gnu/sources-extra.txt
 	sh ../vendor/freerdp/build_freerdp.sh
 	touch $@
+endif
 
 $(CAPTURE_LIB): $(CAPTURE_OBJ)
 	@mkdir -p $(dir $@)

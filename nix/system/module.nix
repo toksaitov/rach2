@@ -13,6 +13,7 @@ in
     ../desktop/logins.nix
     ../devices
     ../locales
+    ../rdp-server
     ../tailscale
   ];
 
