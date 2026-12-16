@@ -44,10 +44,11 @@ int net_addr_source(net_addr_t bound, net_addr_t dst, int ifindex, net_addr_t *s
 }
 
 /** Choose a source as `net_addr_source` does; the model has one namespace. */
-int net_addr_source_in(const struct netns *ns, net_addr_t bound, net_addr_t dst, int ifindex,
-                       net_addr_t *src)
+int net_addr_source_in(const struct netns *ns, uint32_t mark, net_addr_t bound, net_addr_t dst,
+                       int ifindex, net_addr_t *src)
 {
     (void)ns;
+    (void)mark;
     return net_addr_source(bound, dst, ifindex, src);
 }
 
@@ -61,8 +62,10 @@ int net_addr_local(net_addr_t addr)
 static int link_down;
 
 /** Report the model card's link, whatever the destination and binding. */
-int net_addr_link_down(net_addr_t dst, int ifindex)
+int net_addr_link_down(const struct netns *ns, uint32_t mark, net_addr_t dst, int ifindex)
 {
+    (void)ns;
+    (void)mark;
     (void)dst;
     (void)ifindex;
     return link_down;
@@ -125,11 +128,14 @@ static struct netdev model_card;
 
 /** Route every IPv4 destination by the model card, to itself, whatever
  * card a binding names. */
-struct netdev *netdev_route_on(uint32_t dst, int ifindex, uint32_t *via)
+struct netdev *netdev_route_lookup_mark(uint32_t dst, int ifindex, uint32_t mark,
+                                        struct netdev_rt *row)
 {
+    (void)dst;
     (void)ifindex;
+    (void)mark;
+    (void)row;
     model_card.mtu = 1500;
-    *via = dst;
     return &model_card;
 }
 

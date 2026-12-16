@@ -1141,7 +1141,8 @@ static int raw6_tx(const struct socket *sock, struct raw6_route *to, uint8_t *ms
 /**
  * The route of a send of the raw IPv6 socket `sock` to the sockaddr_in6 of
  * `addrlen` bytes at `sa_ptr`, or with none to its peer, with sendmsg's
- * control messages `opt`, NULL for none, into `*to`, as `raw6_sendto` says.
+ * control messages `opt`, NULL for none, into `*to`, but for its hop limit, as
+ * `raw6_sendto` says.
  * Returns 0, the error of `sockaddr_in6_in`, or -EINVAL.
  */
 static int32_t raw6_route_of(const struct socket *sock, uintptr_t sa_ptr, int addrlen,
@@ -1182,7 +1183,6 @@ static int32_t raw6_route_of(const struct socket *sock, uintptr_t sa_ptr, int ad
         }
         k_memcpy(to->src, opt->src.v6, sizeof(to->src));
     }
-    to->hlim = opt && opt->hlim >= 0 ? (uint8_t)opt->hlim : socket_hops6(sock, to->dst, to->scope);
     to->opts = IP6_TXF_TCLASS(opt && opt->tclass >= 0 ? opt->tclass : sock->tclass6) |
                (sock->mloop6 ? IP6_TXF_LOOP : 0);
     return 0;
@@ -1251,6 +1251,7 @@ static int32_t raw6_sendto(struct socket *sock, const struct raw_msg *m, uintptr
         was_mark = ip_mark;
         ip_mark = opt && opt->marked ? opt->mark : sock->mark;
         ip_group = sock->group;
+        to.hlim = opt && opt->hlim >= 0 ? (uint8_t)opt->hlim : socket_hops6(sock, to.dst, to.scope);
         r = whole ? ip6_tx_whole(buf, (uint32_t)m->len, to.dst, to.scope)
                   : raw6_tx(sock, &to, buf, (uint16_t)m->len);
         ip_mark = was_mark;
@@ -1927,7 +1928,7 @@ static int32_t connect_echo(struct socket *sock, uintptr_t sa_ptr, int addrlen)
         return -EAFNOSUPPORT;
     }
     held = net_lock();
-    rc = net_addr_source_in(sock->ns, sock->local_ip, dst, sock->bound_device, &from);
+    rc = net_addr_source_in(sock->ns, sock->mark, sock->local_ip, dst, sock->bound_device, &from);
     if (rc == 0) {
         sock->remote_ip = dst;
         sock->remote_port = port;
@@ -2043,7 +2044,7 @@ static int32_t do_connect(int fd, uintptr_t sa_ptr, int addrlen)
     if (entry->sock->type == SOCK_DGRAM) {
         net_addr_t from;
         uint32_t held = net_lock();
-        rc = net_addr_source_in(entry->sock->ns, entry->sock->local_ip, dst_ip,
+        rc = net_addr_source_in(entry->sock->ns, entry->sock->mark, entry->sock->local_ip, dst_ip,
                                 entry->sock->bound_device, &from);
         if (rc < 0) {
             net_unlock(held);
@@ -2388,8 +2389,8 @@ static int32_t do_getsockname(int fd, uintptr_t sa_ptr, uintptr_t salen_ptr)
     if (entry->sock->tcb) {
         local_ip = entry->sock->tcb->local_ip;
     } else if (net_addr_any(entry->sock->local_ip) && entry->sock->connected) {
-        int rc = net_addr_source_in(entry->sock->ns, entry->sock->local_ip, entry->sock->remote_ip,
-                                    entry->sock->bound_device, &local_ip);
+        int rc = net_addr_source_in(entry->sock->ns, entry->sock->mark, entry->sock->local_ip,
+                                    entry->sock->remote_ip, entry->sock->bound_device, &local_ip);
         if (rc < 0) {
             net_unlock(flags);
             return rc;
