@@ -339,8 +339,8 @@ static BOOL core_send(unsigned type, unsigned flags, const void *fields, size_t 
 /** The channel's flags of a key, from the main connection's. */
 static unsigned core_flags(UINT16 f)
 {
-    return (f & KBD_FLAGS_RELEASE ? 1u : 0) | (f & KBD_FLAGS_EXTENDED ? 2u : 0) |
-           (f & KBD_FLAGS_EXTENDED1 ? 4u : 0);
+    return ((f & KBD_FLAGS_RELEASE) ? 1u : 0) | ((f & KBD_FLAGS_EXTENDED) ? 2u : 0) |
+           ((f & KBD_FLAGS_EXTENDED1) ? 4u : 0);
 }
 
 /** Send a key by its scan code. */
