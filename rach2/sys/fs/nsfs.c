@@ -174,7 +174,7 @@ struct ns_common *nsfs_node_ns(void *node)
 int nsfs_source(struct vfs_ref *ref)
 {
     const struct vpath *vp;
-    struct ns_common *c;
+    struct ns_common *c = NULL;
     int rc;
 
     if (ref->mnt->type != &vfs_procfs_type) {

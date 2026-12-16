@@ -2428,6 +2428,34 @@ uint32_t sysfs_attr_mode(int node, int attr)
 const struct vfs_type vfs_procfs_type = {.name = "proc"};
 const struct vfs_type vfs_mqueue_type = {.name = "mqueue"};
 const struct vfs_type vfs_devfs_type = {.name = "devfs"};
+const struct vfs_type vfs_nsfs_type = {.name = "nsfs"};
+
+/** Nothing: no row's mount is nsfs, so no namespace is held. */
+void ns_get(struct ns_common *c)
+{
+    (void)c;
+}
+
+/** Nothing, as ns_get. */
+void ns_put(struct ns_common *c)
+{
+    (void)c;
+}
+
+/** NULL: no row has a file of a namespace. */
+struct ns_common *nsfs_node_ns(void *node)
+{
+    (void)node;
+    return NULL;
+}
+
+/** -ENOENT: no row opens a namespace. */
+int32_t nsfs_open(struct ns_common *c, uint32_t oflag)
+{
+    (void)c;
+    (void)oflag;
+    return -ENOENT;
+}
 const struct file_ops mq_ops = {0};
 const struct vfs_type vfs_debugfs_type = {"debugfs", 0, 0, 0, 1};
 
