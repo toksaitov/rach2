@@ -100,6 +100,7 @@ struct open_file {
     int users;     /* the handles that write it */
     uint64_t size; /* its length, as the writes here left it */
     char *path;    /* NULL once it has no name here */
+    unsigned lost; /* writes since the last listing whose outcome went unheard */
 };
 
 /** An open file: of a drive, or of a list. */
@@ -441,18 +442,37 @@ static void rename_open(uint32_t drive, const char *from, const char *to)
     pthread_mutex_unlock(&lock);
 }
 
-/** The attributes of a file of a drive. The client's list may lag behind what
- * was written, and a shorter length would have the next append overwrite it. */
+/**
+ * The attributes of a file of a drive. The client's list may lag behind what
+ * was written, and a shorter length would have the next append overwrite it,
+ * so a file open for writing here is as long as its writes left it. After a
+ * write whose outcome went unheard, the client may have written more: the
+ * length is then the longer of that and a listing made now, and the look
+ * fails when the listing does.
+ */
 static int stat_drive(const struct place *at, struct stat *st)
 {
     struct cache_entry e;
     struct open_file *f;
-    int err = cache_find(at->id, at->rest, &e);
+    unsigned lost;
+    int err;
 
+    pthread_mutex_lock(&lock);
+    f = find_open(at->id, at->rest);
+    lost = f ? f->lost : 0;
+    pthread_mutex_unlock(&lock);
+    if (lost)
+        cache_forget(at->id, at->rest);
+    err = cache_find(at->id, at->rest, &e);
     if (err)
         return err;
     pthread_mutex_lock(&lock);
     f = find_open(at->id, at->rest);
+    if (f && lost && f->lost >= lost) {
+        f->lost -= lost;
+        if (f->size < e.size)
+            f->size = e.size;
+    }
     if (f)
         e.size = f->size;
     pthread_mutex_unlock(&lock);
@@ -712,13 +732,14 @@ static int files_release(const char *path, struct fuse_file_info *fi)
  * each piece's answer through an interrupt, so that no byte past the count it
  * returns has changed when the client refuses one. Returns the bytes done,
  * fewer than `size` only at the end of the file or after a write that the
- * client refused, or -errno. A write whose piece went unanswered, which the
- * client may still apply, returns -EIO, since no count is then true. A read
- * that fails before the file's end fails whole: FUSE takes a short read for
- * the end and shortens the file it keeps.
+ * client refused or left unanswered, or -errno. A write whose piece went
+ * unanswered, which the client may still apply, sets *lost_out, when given, and
+ * returns the bytes of the pieces before it. A read that fails before the
+ * file's end fails whole: FUSE takes a short read for the end and shortens
+ * the file it keeps.
  */
 static int transfer(const struct handle *h, uint32_t op, char *in, const char *out, size_t size,
-                    uint64_t offset)
+                    uint64_t offset, int *lost_out)
 {
     struct ask *a[PIECES];
     size_t want[PIECES], sent = 0, done = 0;
@@ -761,9 +782,9 @@ static int transfer(const struct handle *h, uint32_t op, char *in, const char *o
         first = (first + 1) % PIECES;
         n--;
     }
-    if (lost)
-        return -EIO;
-    if (err && (in || !done))
+    if (lost_out)
+        *lost_out = lost;
+    if (err && !lost && (in || !done))
         return err;
     return (int)done;
 }
@@ -779,32 +800,40 @@ static int files_read(const char *path, char *buf, size_t size, off_t offset,
 
     (void)path;
     return transfer(h, h->at.kind == DRIVE ? RDP_FILE_READ : RDP_FILE_PASTED, buf, NULL, size,
-                    (uint64_t)offset);
+                    (uint64_t)offset, NULL);
 }
 
 /**
  * FUSE's write: write at `offset` on the client, and let the file's length
  * here and in the cache grow to what was written. Returns the bytes written,
- * fewer when a piece failed, or -errno when none was.
+ * fewer when the client refused a piece, or -errno when it refused the first.
+ * A write whose piece went unanswered returns -EIO, whatever the pieces
+ * before it wrote, since the client may still apply that one: the file keeps
+ * the length those pieces reached, and its next look asks the client for
+ * the rest (stat_drive).
  */
 static int files_write(const char *path, const char *buf, size_t size, off_t offset,
                        struct fuse_file_info *fi)
 {
     const struct handle *h = (const struct handle *)(uintptr_t)fi->fh;
-    int n = transfer(h, RDP_FILE_WRITE, NULL, buf, size, (uint64_t)offset);
+    int lost = 0;
+    int n = transfer(h, RDP_FILE_WRITE, NULL, buf, size, (uint64_t)offset, &lost);
     uint64_t end = (uint64_t)offset + (uint64_t)(n > 0 ? n : 0);
     struct open_file *f = h->file;
 
     (void)path;
-    if (n <= 0 || !f)
-        return n;
+    if ((n <= 0 && !lost) || !f)
+        return lost ? -EIO : n;
     pthread_mutex_lock(&lock);
-    if (f->size < end)
+    if (n > 0 && f->size < end)
         f->size = end;
-    if (f->path)
+    f->lost += lost;
+    if (f->path && n > 0)
         cache_grow(f->drive, f->path, end);
+    if (f->path && lost)
+        cache_forget(f->drive, f->path);
     pthread_mutex_unlock(&lock);
-    return n;
+    return lost ? -EIO : n;
 }
 
 /**
