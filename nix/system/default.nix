@@ -69,14 +69,15 @@ let
     in
     if lib.hasPrefix root path && builtins.pathExists archived then archived else "${module}";
   quoteModule = module: builtins.replaceStrings [ "\${" ] [ "\\\${" ] (builtins.toJSON (modulePath module));
-  seed = builtins.toFile "configuration.nix" (
-    "{\n  imports = [\n"
+  release = builtins.toFile "release.nix" (
+    "# The modules this system was installed with. Each release replaces this file.\n"
+    + "{\n  imports = [\n"
     + lib.concatMapStrings (module: "    ${quoteModule module}\n") modules
     + "  ];\n}\n"
   );
 in
 # Programmatic generations can use module functions that have no source path.
 if lib.all builtins.isPath modules then
-  import "${tree}/nix/system/installed.nix" { inherit nixpkgs seed tree; }
+  import "${tree}/nix/system/installed.nix" { inherit nixpkgs release tree; }
 else
   import ./eval.nix { inherit nixpkgs modules; }

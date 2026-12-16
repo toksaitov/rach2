@@ -185,18 +185,20 @@ by default.
 .Sh FILES
 .Bl -tag -width Ds
 .It Pa /etc/nixos/configuration.nix
-The machine's configuration, with its installed modules in the
+The machine's own configuration, which no release or switch changes.
+Add a module to its
 .Va imports
-list.
-Add another module to that list and run
+list and run
 .Ql rach2-profile system build
 to build the configuration before switching.
-.It Pa /etc/nixos/system.nix
+.It Pa /etc/nixos/system.nix , /etc/nixos/release.nix , /etc/nixos/rach2
 The pinned system definition used by
-.Nm nixos-rebuild .
-Both files and the rest of
+.Nm nixos-rebuild ,
+the modules that the release chose, and the sources of both: links of the
+running generation, which each change of it replaces.
+All of
 .Pa /etc/nixos
-are kept with either kind of root.
+is kept with either kind of root.
 .It Pa /etc/rach2/generation
 The running generation's store path, on the root image.
 .It Pa /etc/rach2/generation.candidate , /etc/rach2/generation.fallback
