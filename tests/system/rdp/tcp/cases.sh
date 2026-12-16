@@ -9,9 +9,10 @@
 #
 # With no CASE it runs every case. Unprivileged, the cases log in as the
 # account that runs them, with a password made for the run, since such an
-# rdpd serves only its own user; as root they make the accounts rdptest1 and
-# rdptest2, and add the cases of a locked, an expired and a nologin account
-# and of a link whose MTU is 1280 bytes, which takes two network namespaces.
+# rdpd serves only its own user; as root they make two accounts named for the
+# run, rdptPIDa and rdptPIDb, refuse to run when either exists, and change no
+# other; they add the cases of a locked, an expired and a nologin account and
+# of a link whose MTU is 1280 bytes, which takes two network namespaces.
 # A case prints `rdp-tcp: pass: CASE` or `rdp-tcp: fail: CASE: DETAIL`, and a
 # failed case keeps its directory, which the last line names. The exit
 # status is 0 when every case passed, 1 when one failed and 2 for a CASE
@@ -30,6 +31,7 @@ W=
 RDPD=
 RELAY=
 MADE=
+USER_B=
 NETNS=
 KEEP=
 FAILS=0
@@ -105,14 +107,17 @@ openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=rach2-rdp-test -days 2 \
 FINGERPRINT=$(openssl x509 -noout -fingerprint -sha256 -in "$W/cert.pem" | sed 's/.*=//')
 
 # The accounts: a root run makes its own, an unprivileged one has only itself.
+# useradd refuses a name that exists, so that no account of the host is used.
 if [ "$(id -u)" -eq 0 ]; then
-    for u in rdptest1 rdptest2; do
-        if ! id "$u" >/dev/null 2>&1; then
-            useradd -m -s /bin/sh "$u" || exit 1
-            MADE="$MADE $u"
-        fi
+    USER_A=rdpt$$a
+    USER_B=rdpt$$b
+    for u in $USER_A $USER_B; do
+        useradd -m -s /bin/sh "$u" || {
+            echo "rdp-tcp: cannot make the account $u; the cases change no account of the host" >&2
+            exit 1
+        }
+        MADE="$MADE $u"
     done
-    USER_A=rdptest1
     CONN_USER="-u nobody"
 else
     USER_A=$(id -un)
@@ -806,40 +811,49 @@ kept_out() {
     probe restored.log "" -e "frame" || why "the restored account was refused; see restored.log"
 }
 
-# The cases that need accounts in a state only root can set.
+# ours USER: whether the run made USER, so that a case may change it.
+ours() {
+    case " $MADE " in
+    *" $1 "*) [ -n "$1" ] ;;
+    *) return 1 ;;
+    esac
+}
+
+# The cases that need accounts in a state only root can set, on the run's
+# own second account.
 case_account_locked() {
-    [ -n "$MADE" ] || return 2
-    PUSER=rdptest2
+    ours "$USER_B" || return 2
+    PUSER=$USER_B
     serve || return 1
     # shellcheck disable=SC2016
-    usermod -p '$6$x$x' rdptest2 && usermod -L rdptest2 || why "usermod failed" || return 1
+    usermod -p '$6$x$x' "$PUSER" && usermod -L "$PUSER" || why "usermod failed" || return 1
     refused locked.log
     rc=$?
-    usermod -U rdptest2
+    usermod -U "$PUSER"
     [ "$rc" -eq 0 ] || why "a locked account logged in" || return 1
     kept_out "the account is locked"
 }
 
 case_account_expired() {
-    [ -n "$MADE" ] || return 2
-    PUSER=rdptest2
+    ours "$USER_B" || return 2
+    PUSER=$USER_B
     serve || return 1
-    chage -E 0 rdptest2 || why "chage failed" || return 1
+    chage -E 0 "$PUSER" || why "chage failed" || return 1
     refused expired.log
     rc=$?
-    chage -E -1 rdptest2
+    chage -E -1 "$PUSER"
     [ "$rc" -eq 0 ] || why "an expired account logged in" || return 1
     kept_out "the account has expired"
 }
 
 case_account_nologin() {
-    [ -n "$MADE" ] || return 2
-    PUSER=rdptest2
+    ours "$USER_B" || return 2
+    PUSER=$USER_B
     serve || return 1
-    usermod -s /usr/sbin/nologin rdptest2 || why "usermod failed" || return 1
+    usermod -s /usr/sbin/nologin "$PUSER" || why "usermod failed" || return 1
     refused nologin.log
     rc=$?
-    usermod -s /bin/sh rdptest2
+    usermod -s /bin/sh "$PUSER"
     [ "$rc" -eq 0 ] || why "an account whose shell refuses logins logged in" || return 1
     kept_out "the account's shell refuses logins"
 }
