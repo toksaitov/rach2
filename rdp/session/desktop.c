@@ -530,7 +530,10 @@ static void end_fetch(struct desktop *d, int keep)
     d->reading = 0;
 }
 
-/** The desktop's clipboard has another owner, unless it is the client. */
+static void trim_remote(struct desktop *d, uint32_t keep);
+static void publish_remote(struct desktop *d);
+
+/** Restore the client's offer on a new device if the clipboard is unowned. */
 static void selection(void *data, struct zwlr_data_control_device_v1 *device,
                       struct zwlr_data_control_offer_v1 *offer)
 {
@@ -538,6 +541,16 @@ static void selection(void *data, struct zwlr_data_control_device_v1 *device,
 
     (void)device;
     end_fetch(d, 0);
+    if (!offer && d->offer) {
+        zwlr_data_control_offer_v1_destroy(d->offer);
+        d->offer = NULL;
+    }
+    if (!d->source && d->remote) {
+        if (offer)
+            trim_remote(d, 0);
+        else
+            publish_remote(d);
+    }
     d->local = d->source || !offer ? 0 : d->offered;
     if (!d->source)
         d->events |= RDP_DESKTOP_CLIP;
@@ -594,15 +607,18 @@ static void source_send(void *data, struct zwlr_data_control_source_v1 *source,
     }
 }
 
-/** Forget the client's clipboard. */
-static void clear_remote(struct desktop *d)
+/** Keep only these kinds of the client's clipboard and their pastes. */
+static void trim_remote(struct desktop *d, uint32_t keep)
 {
     int i;
 
-    end_pastes(d, ~0u);
+    end_pastes(d, ~keep);
     for (i = 0; i < CLIP_TYPES; i++)
-        clear_text(&d->have[i]);
-    d->remote = d->ready = d->wanted = 0;
+        if (!(clip_types[i].kind & keep))
+            clear_text(&d->have[i]);
+    d->remote &= keep;
+    d->ready &= keep;
+    d->wanted &= keep;
 }
 
 /** Give up the selection after another program has taken it. */
@@ -612,7 +628,7 @@ static void source_cancel(void *data, struct zwlr_data_control_source_v1 *source
 
     if (source == d->source) {
         d->source = NULL;
-        clear_remote(d);
+        trim_remote(d, 0);
     }
     zwlr_data_control_source_v1_destroy(source);
 }
@@ -622,25 +638,35 @@ static const struct zwlr_data_control_source_v1_listener source_listener = {
     .cancelled = source_cancel,
 };
 
+/** Claim the selection with a fresh source for the client's current offer. */
+static void publish_remote(struct desktop *d)
+{
+    int i;
+
+    if (d->source) {
+        zwlr_data_control_source_v1_destroy(d->source);
+        d->source = NULL;
+    }
+    if (!d->clipboard || !d->remote)
+        return;
+    d->source = zwlr_data_control_manager_v1_create_data_source(d->clips);
+    if (!d->source)
+        return;
+    zwlr_data_control_source_v1_add_listener(d->source, &source_listener, d);
+    for (i = 0; i < CLIP_TYPES; i++)
+        if (clip_types[i].kind & d->remote)
+            zwlr_data_control_source_v1_offer(d->source, clip_types[i].mime);
+    zwlr_data_control_device_v1_set_selection(d->clipboard, d->source);
+}
+
 /** Claim the selection for the kinds the client has, before any of it comes. */
 static void desktop_clip_offer(struct rdp_desktop *base, uint32_t kinds)
 {
     struct desktop *d = (struct desktop *)base;
-    int i;
 
-    if (!d->clipboard)
-        return;
-    if (d->source)
-        source_cancel(d, d->source);
-    if (!kinds)
-        return;
+    trim_remote(d, 0);
     d->remote = kinds;
-    d->source = zwlr_data_control_manager_v1_create_data_source(d->clips);
-    zwlr_data_control_source_v1_add_listener(d->source, &source_listener, d);
-    for (i = 0; i < CLIP_TYPES; i++)
-        if (clip_types[i].kind & kinds)
-            zwlr_data_control_source_v1_offer(d->source, clip_types[i].mime);
-    zwlr_data_control_device_v1_set_selection(d->clipboard, d->source);
+    publish_remote(d);
 }
 
 /** The kinds to ask the client for, which this forgets. */
@@ -721,21 +747,12 @@ static void desktop_clip_left(struct rdp_desktop *base)
 {
     struct desktop *d = (struct desktop *)base;
     uint32_t keep = d->ready & (RDP_CLIP_TEXT | RDP_CLIP_IMAGE);
-    struct text have[CLIP_TYPES];
-    int i;
 
     if (d->remote == keep)
         return;
-    for (i = 0; i < CLIP_TYPES; i++)
-        if (clip_types[i].kind & keep) {
-            have[i] = d->have[i];
-            d->have[i] = (struct text){0};
-        }
-    desktop_clip_offer(base, keep);
-    for (i = 0; i < CLIP_TYPES; i++)
-        if (clip_types[i].kind & keep)
-            d->have[i] = have[i];
-    d->ready = keep;
+    trim_remote(d, keep);
+    if (d->source)
+        publish_remote(d);
 }
 
 /** Accumulate the desktop's clipboard up to what its kind may have. */
@@ -860,7 +877,7 @@ static ssize_t desktop_audio(struct rdp_desktop *base, void *buf, size_t len)
     return n;
 }
 
-/** Drop the connections to the compositor and all that was made over them. */
+/** Drop the compositor bridges and open clipboard pipes, keeping the client's offer. */
 static void disconnect(struct desktop *d)
 {
     void *proxies[] = {d->source, d->offer, d->clipboard, d->clips, d->pointer, d->pointers,
@@ -871,7 +888,9 @@ static void disconnect(struct desktop *d)
         d->base.capture->ops->close(d->base.capture);
     d->base.capture = NULL;
     end_fetch(d, 0);
-    clear_remote(d);
+    end_pastes(d, ~0u);
+    d->wanted = 0;
+    d->events &= RDP_DESKTOP_FETCHED;
     for (i = 0; i < sizeof(proxies) / sizeof(proxies[0]); i++)
         if (proxies[i])
             wl_proxy_destroy(proxies[i]);
@@ -908,6 +927,7 @@ static void desktop_close(struct rdp_desktop *base)
         waitpid(d->resizer, NULL, 0);
     }
     disconnect(d);
+    trim_remote(d, 0);
     close_fd(&base->fd);
     close_fd(&d->sound);
     if (d->mark)
