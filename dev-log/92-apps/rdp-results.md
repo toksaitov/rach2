@@ -28,7 +28,7 @@ The times are those of the answered letters alone.
 * The server adapts. Over 1% loss its H.264 rate went from 12.1 Mbit/s, where it stands on a clean line, to as little as 2.6, and over 5% to 0.5, and it rose again between losses.
 * At the end of the first run over 1% loss and of the one over 5%, letters were missing from the client's picture and old carets stood in it. After the 5% run a new connection to the session showed the page whole. After the runs with every letter answered, the picture was the new connection's.
 * With the tree's own client, `rdp-probe`, over 1% loss, three bursts of 60 clicks and two changes of the desktop's size between them were all shown within 2.1 s of the client's start. This ran once.
-* At 1366x768 AVC444v2 draws a coloured strip 12 pixels wide at the right edge, on any line (#6282).
+* At 1366x768 AVC444v2 draws a coloured strip 12 pixels wide at the right edge, on any line (#6282). That was the edge of wrong colours all over the screen, at every width that is not a multiple of 32, and is fixed ([upstream.md](upstream.md#freerdps-avc444v2-encoder-puts-v-in-the-wrong-columns-at-a-width-that-is-not-a-multiple-of-32)).
 
 Not measured here: scrolling, dragging and video, which the memory desktop has none of.
 

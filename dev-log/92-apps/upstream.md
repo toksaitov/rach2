@@ -68,6 +68,17 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Status: unreported.
 * Next: check FreeRDP's current master, then send the patch.
 
+## FreeRDP's AVC444v2 encoder puts V in the wrong columns at a width that is not a multiple of 32
+
+* Project: FreeRDP 3.34.2, as in the first entry.
+* Fails: the colours of an AVC444v2 frame whose width is not a multiple of 32 are wrong all over the screen. The second picture of a frame holds U in its left half and V in its right. `RGBToAVC444YUVv2()` starts V at half the frame's width (`libfreerdp/primitives/prim_YUV.c:2232`), while the client reads it from half the width rounded up to 32 (`yuv444_combine_work_callback()`, `libfreerdp/codec/yuv.c:503`), which is where Windows servers put it, by FreeRDP's commits `387fa0201a` and `e4fb0c7200`. At 1366 pixels a pixel in an odd column takes the V of one 10 columns to its right, and at 1360 of one 16 columns. A plain page shows it only in its last columns, at 1366 as a pink and green strip, where the client reads the encoder's padding, and at 1360 not at all.
+* Found: 2026-12-16, on the Linux reference guest, in milestone 92, as the strip at 1366x768.
+* Reproduction: `tests/system/rdp/tcp/cases.sh widths` with FreeRDP built without `avc444v2-width.patch`.
+* Evidence: without the patch the page's colour 1D2B3A was D70037 at 12 pixels from the edge at 1366x768, and the red mark E03030 was FF1B2F at 1360x768. With it the page was 1C2B37 up to the last column at both widths, and the case passed.
+* Rach2: `vendor/freerdp/avc444v2-width.patch`, which is the upstream commit without its tests.
+* Status: fixed upstream after 3.34.2, in commit `e4fb0c7200`, merged on 2026-12-09 by <https://github.com/FreeRDP/FreeRDP/pull/14511>.
+* Next: drop the patch with the first release that has the commit. Microsoft's client has not been tried.
+
 ## VLC crashes in native QML when a clip opens on the Linux reference
 
 * Project: VideoLAN's Ubuntu 26.04 VLC 4.0.0 RC1, revision r113292, with Qt 6.10.2. The amd64 Qt plug-in's Debian package has SHA-256 `45b464746258db4b14621aab1ce3ceb153d18f5c0ba942af39288b6080c0e1e2`.
