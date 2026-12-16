@@ -63,12 +63,13 @@ alone.
 End the running session, if any, and start the chosen one, as SIGHUP to
 the supervisor does.
 .It Cm stop
-End the running session and start none, as SIGUSR2 does; this clears
-what
+End the running session and start none, as SIGUSR2 does.
+Clear the login and what
 .Cm choose
 and
 .Cm weston-args
 set.
+The next start follows the automatic login setting or opens the login window.
 .It Cm logout
 End the session of the account logged in and bring the login window back.
 .It Cm autologin Op Ar ACCOUNT
