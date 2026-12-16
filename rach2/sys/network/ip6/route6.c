@@ -228,6 +228,44 @@ struct netdev *route6_resolve_mark(const uint8_t *dst, int ifindex, uint32_t mar
     return 0;
 }
 
+struct netdev *route6_input(const uint8_t *dst, const uint8_t *src, int iif, uint32_t mark,
+                            struct route6_row *best)
+{
+    const struct netns *ns = ip_ns;
+    struct net_rule_walk walk;
+    struct net_flow fl;
+    struct route6_row r;
+    int rc;
+
+    k_memset(best, 0, sizeof(*best));
+    k_memset(&fl, 0, sizeof(fl));
+    fl.ns = ns;
+    fl.family = NET_RULE_V6;
+    fl.dst = dst;
+    fl.src = src;
+    fl.mark = mark;
+    fl.iif = iif;
+    walk.pos = 0;
+    while ((rc = net_rule_next(&fl, &walk)) > 0) {
+        if (!table_best(ns, walk.table, dst, 0, &r) || r.type == NETDEV_RTN_THROW ||
+            (int32_t)r.plen <= walk.suppress_prefixlen) {
+            continue;
+        }
+        if (r.type != NETDEV_RTN_UNICAST) {
+            best->type = r.type;
+            return 0;
+        }
+        *best = r;
+        return card_of(ns, r.ifindex);
+    }
+    if (rc < 0) {
+        best->type = rc == -ENETUNREACH ? NETDEV_RTN_UNREACHABLE
+                     : rc == -EACCES    ? NETDEV_RTN_PROHIBIT
+                                        : NETDEV_RTN_BLACKHOLE;
+    }
+    return 0;
+}
+
 struct netdev *route6_resolve(const uint8_t *dst, int ifindex, struct route6_row *best)
 {
     return route6_resolve_mark(dst, ifindex, 0, best);

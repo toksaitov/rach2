@@ -105,6 +105,17 @@ int route6_preferred_source(const struct netdev *nd, const uint8_t *dst, uint8_t
  * every card. Call under net_lock. */
 struct netdev *route6_resolve(const uint8_t *dst, int ifindex, struct route6_row *row);
 
+/**
+ * The card a datagram received on the card of index `iif` from `src` to the
+ * unicast `dst`, with the packet mark `mark`, is forwarded by, of the rules
+ * and routes of the namespace `ip_ns`, as Linux's ip6_route_input chooses
+ * it; its route in `best`. NULL when there is none, with `best->type` 0, or
+ * when the route or a rule is of another type, which `best->type` gives:
+ * NETDEV_RTN_UNREACHABLE, _PROHIBIT or _BLACKHOLE. Call with interrupts off.
+ */
+struct netdev *route6_input(const uint8_t *dst, const uint8_t *src, int iif, uint32_t mark,
+                            struct route6_row *best);
+
 /** `route6_resolve` for a datagram that carries the packet mark `mark`. */
 struct netdev *route6_resolve_mark(const uint8_t *dst, int ifindex, uint32_t mark,
                                    struct route6_row *row);
