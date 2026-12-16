@@ -28,6 +28,27 @@ struct ext2_window {
     int unread; /* the last scan failed at a read of the directory's block */
 };
 
+#define DIR_HINT_FIRST  8u
+#define DIR_HINT_LAST   256u
+#define DIR_HINT_BITS   1024u
+#define DIR_HINT_HASHES 3u
+
+/* A complete scan's filter of names and largest space for a new record. */
+struct ext2_dir_hint {
+    uint32_t names[DIR_HINT_BITS / 32];
+    uint16_t room;
+    int valid;
+};
+
+/* A name search's input and the entry and offsets returned on a match. */
+struct ext2_match {
+    const char *name;
+    uint32_t hash;
+    uint32_t at;
+    uint32_t prev;
+    struct ext2_scan entry;
+};
+
 /** Advance the directory's entry version before a write that may change
  * cached bytes even when it returns an error. The caller holds its lock. */
 static void dir_changed(struct ext2_node *d)
@@ -178,13 +199,200 @@ static int names_equal(const char *a, const char *b)
     return *a == *b;
 }
 
+/** The record length of an entry with a name of `name_len` bytes: the
+ * 8-byte header and the name, rounded up to 4. */
+static uint32_t dirent_len(uint32_t name_len)
+{
+    return (8 + name_len + 3) & ~3u;
+}
+
+/** The space in an entry that can hold a new name. */
+static uint32_t dirent_room(const struct ext2_scan *sc)
+{
+    return sc->rec_len - (sc->ino == 0 ? 0 : dirent_len(sc->name_len));
+}
+
+/** Prepare the summaries of `d` under its lock, if the directory is large
+ * enough and the heap has room. Cover at most the first DIR_HINT_LAST
+ * blocks. Discard every summary from before a check and use none during
+ * the check, whose repairs can change a block outside the directory lock. */
+static uint32_t dir_hints(struct ext2_mount *em, struct ext2_node *d)
+{
+    uint32_t blocks = (uint32_t)(d->size >> em->block_shift);
+    unsigned int epoch = em->dir_check_epoch;
+    uint32_t count = d->dir_hints_count;
+    struct ext2_dir_hint *h;
+
+    if ((epoch & 1u) || blocks < DIR_HINT_FIRST || (d->size & (em->block_size - 1))) {
+        return 0;
+    }
+    if (d->dir_hints_epoch != epoch) {
+        if (count) {
+            k_memset(d->dir_hints, 0, count * sizeof(*h));
+        }
+        d->dir_hints_epoch = epoch;
+    }
+    if (count >= blocks || count == DIR_HINT_LAST) {
+        return count;
+    }
+    count = count ? count : DIR_HINT_FIRST;
+    while (count < blocks && count < DIR_HINT_LAST) {
+        count *= 2;
+    }
+    h = kmalloc(count * sizeof(*h));
+    if (!h) {
+        return d->dir_hints_count;
+    }
+    k_memset(h, 0, count * sizeof(*h));
+    if (d->dir_hints) {
+        k_memcpy(h, d->dir_hints, d->dir_hints_count * sizeof(*h));
+        kfree(d->dir_hints);
+    }
+    d->dir_hints = h;
+    d->dir_hints_count = count;
+    return count;
+}
+
+/** Forget the summary of the block at `at` before its bytes can change.
+ * The caller holds the directory lock, including on the write's error path. */
+static void dir_forget(struct ext2_mount *em, struct ext2_node *d, uint32_t at)
+{
+    uint32_t index = at >> em->block_shift;
+
+    if (index < d->dir_hints_count) {
+        d->dir_hints[index].valid = 0;
+    }
+}
+
+/** FNV-1a of the name as compared by `names_equal`, folded for the filter. */
+static uint32_t dir_hash(const char *name)
+{
+    uint32_t hash = 2166136261u;
+
+    while (*name) {
+        hash = (hash ^ (uint8_t)*name++) * 16777619u;
+    }
+    return hash ^ (hash >> 16);
+}
+
+/** Whether all three bits for `hash` are present. A match still needs a
+ * scan of the entries, since unrelated names can set the same bits. */
+static int dir_maybe_name(const struct ext2_dir_hint *h, uint32_t hash)
+{
+    unsigned int i;
+
+    for (i = 0; i < DIR_HINT_HASHES; i++, hash >>= 10) {
+        uint32_t bit = hash & (DIR_HINT_BITS - 1);
+
+        if (!(h->names[bit / 32] & (1u << (bit % 32)))) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/** Include one entry in a summary that is still being built. */
+static void dir_hint_entry(struct ext2_dir_hint *h, const struct ext2_scan *sc)
+{
+    uint32_t room = dirent_room(sc);
+
+    if (room > h->room) {
+        h->room = room;
+    }
+    if (sc->ino != 0) {
+        uint32_t hash = dir_hash(sc->name);
+        unsigned int i;
+
+        for (i = 0; i < DIR_HINT_HASHES; i++, hash >>= 10) {
+            uint32_t bit = hash & (DIR_HINT_BITS - 1);
+
+            h->names[bit / 32] |= 1u << (bit % 32);
+        }
+    }
+}
+
+/** Search the block at `start` under the directory's lock. Return 1 with
+ * the matching entry and its predecessor in `m`, 0 when absent, or -EIO.
+ * Only a scan that reaches the end of the block can fill a summary. */
+static int dir_find_block(struct ext2_mount *em, const struct ext2_node *d, struct ext2_window *w,
+                          struct ext2_dir_hint *hint, uint32_t start, struct ext2_match *m)
+{
+    struct ext2_scan *sc = &m->entry;
+    uint32_t cursor = start, prev = start;
+
+    if (hint && !hint->valid) {
+        k_memset(hint, 0, sizeof(*hint));
+    }
+    do {
+        uint32_t here = cursor;
+        int got = dir_scan_in(em, d, w, &cursor, sc);
+
+        if (got <= 0) {
+            return got;
+        }
+        if (sc->ino != 0 && names_equal(sc->name, m->name)) {
+            m->at = here;
+            m->prev = prev;
+            return 1;
+        }
+        if (hint && !hint->valid) {
+            dir_hint_entry(hint, sc);
+        }
+        prev = here;
+    } while (cursor - start < em->block_size);
+    if (hint) {
+        hint->valid = 1;
+    }
+    return 0;
+}
+
+/**
+ * Search `d` for the name in `m`, starting at block offset `start` and
+ * wrapping to it. Return what `dir_find_block` does. Skip only blocks whose
+ * complete scan rules the name out. The caller holds the directory lock.
+ */
+static int dir_search(struct ext2_mount *em, struct ext2_node *d, uint32_t start,
+                      struct ext2_match *m)
+{
+    struct ext2_window w;
+    uint32_t count = dir_hints(em, d);
+    uint32_t limit = (uint32_t)d->size, cursor = start;
+    int opened = 0, rc = 0;
+
+    m->hash = count ? dir_hash(m->name) : 0;
+    do {
+        for (; cursor < limit; cursor += em->block_size) {
+            uint32_t index = cursor >> em->block_shift;
+            struct ext2_dir_hint *hint = index < count ? &d->dir_hints[index] : 0;
+
+            if (hint && hint->valid && !dir_maybe_name(hint, m->hash)) {
+                continue;
+            }
+            if (!opened) {
+                window_open(em, &w);
+                opened = 1;
+            }
+            rc = dir_find_block(em, d, &w, hint, cursor, m);
+            if (rc != 0) {
+                break;
+            }
+        }
+        cursor = 0;
+        limit = start;
+        start = 0;
+    } while (limit && rc == 0);
+    if (opened) {
+        window_close(&w);
+    }
+    return rc;
+}
+
 /**
  * Find `name` in directory `d`, whose lock the caller holds, for a lookup:
  * 1 with the inode it names in `*ino` and the entry's byte in `*at`, 0 when
  * it is absent, or -EIO.
  *
- * A directory of this format has no index, so the lookup reads entries
- * until it finds the name. It starts at the block where the last lookup in
+ * The lookup starts at the block where the last lookup in
  * the same directory found its name (`lookup_from`) and wraps around to it,
  * as Linux's ext2 does (fs/ext2/dir.c:356-395): `ls` and `find` look up the
  * names of a directory in the order it lists them, so each is found near
@@ -195,40 +403,21 @@ static int names_equal(const char *a, const char *b)
 static int dir_lookup(struct ext2_mount *em, struct ext2_node *d, const char *name, uint32_t *ino,
                       uint32_t *at)
 {
-    uint32_t start = 0, cursor, limit;
-    struct ext2_window w;
-    int pass;
+    uint32_t start = 0;
+    struct ext2_match m;
+    int rc;
 
     if (((uint64_t)d->lookup_from << em->block_shift) < d->size) {
         start = d->lookup_from << em->block_shift;
     }
-    window_open(em, &w);
-    for (pass = 0; pass < 2; pass++) {
-        cursor = pass == 0 ? start : 0;
-        limit = pass == 0 ? (uint32_t)d->size : start;
-        while (cursor < limit) {
-            struct ext2_scan sc;
-            int got;
-
-            *at = cursor;
-            got = dir_scan_in(em, d, &w, &cursor, &sc);
-            if (got < 0) {
-                window_close(&w);
-                return got;
-            }
-            if (got == 0) {
-                break;
-            }
-            if (sc.ino != 0 && names_equal(sc.name, name)) {
-                d->lookup_from = *at >> em->block_shift;
-                window_close(&w);
-                *ino = sc.ino;
-                return 1;
-            }
-        }
+    m.name = name;
+    rc = dir_search(em, d, start, &m);
+    if (rc > 0) {
+        *at = m.at;
+        *ino = m.entry.ino;
+        d->lookup_from = m.at >> em->block_shift;
     }
-    window_close(&w);
-    return 0;
+    return rc;
 }
 
 /** Whether the entry at byte `at` of directory `d` still names inode `ino`
@@ -892,13 +1081,6 @@ int ext2_path(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
 
 /* ---- directories, written ---- */
 
-/** The record length of an entry with a name of `name_len` bytes: the
- * 8-byte header and the name, rounded up to 4. */
-static uint32_t dirent_len(uint32_t name_len)
-{
-    return (8 + name_len + 3) & ~3u;
-}
-
 /** The file-type byte of an entry for an inode of mode `mode`, 1 to 7, or 0
  * for a kind the format has no type for. */
 uint32_t ext2_ftype_of(uint32_t mode)
@@ -926,32 +1108,19 @@ uint32_t ext2_ftype_of(uint32_t mode)
 /** Find `name` in `d`: 1 with the entry in `sc`, its position in `*at` and
  * its predecessor's in the same block in `*prev_at`, or the position itself
  * when it is first in its block; 0 when absent, or -EIO. */
-static int dir_find(struct ext2_mount *em, const struct ext2_node *d, const char *name,
-                    uint32_t *at, uint32_t *prev_at, struct ext2_scan *sc)
+static int dir_find(struct ext2_mount *em, struct ext2_node *d, const char *name, uint32_t *at,
+                    uint32_t *prev_at, struct ext2_scan *sc)
 {
-    uint32_t cursor = 0, prev = 0;
-    struct ext2_window w;
+    struct ext2_match m;
     int got;
 
-    window_open(em, &w);
-    for (;;) {
-        uint32_t here = cursor;
-
-        got = dir_scan_in(em, d, &w, &cursor, sc);
-        if (got <= 0) {
-            break;
-        }
-        if (here % em->block_size == 0) {
-            prev = here;
-        }
-        if (sc->ino != 0 && names_equal(sc->name, name)) {
-            *at = here;
-            *prev_at = prev;
-            break;
-        }
-        prev = here;
+    m.name = name;
+    got = dir_search(em, d, 0, &m);
+    if (got > 0) {
+        *at = m.at;
+        *prev_at = m.prev;
+        *sc = m.entry;
     }
-    window_close(&w);
     return got;
 }
 
@@ -1670,6 +1839,7 @@ static int dir_grow(struct ext2_mount *em, struct ext2_node *d, const char *name
         return rc;
     }
     d->add_from = index << em->block_shift;
+    dir_forget(em, d, d->add_from);
     rc = dirent_write(em, off, n->ino, em->block_size, name, name_len, ftype);
     return rc == 0 ? name_commit(em, d, n, off, dirent_len(name_len), how) : rc;
 }
@@ -1696,6 +1866,7 @@ static int dir_add(struct ext2_mount *em, struct ext2_node *d, const char *name,
     uint32_t need = dirent_len(name_len);
     uint32_t start = d->add_from < d->size ? d->add_from : 0;
     uint32_t cursor = start, limit = (uint32_t)d->size;
+    uint32_t count;
     struct ext2_scan sc;
     struct ext2_window w;
     uint8_t entry[8 + EXT2_NAME_MAX + 4];
@@ -1712,12 +1883,21 @@ static int dir_add(struct ext2_mount *em, struct ext2_node *d, const char *name,
         return rc;
     }
     dir_changed(d);
+    count = dir_hints(em, d);
     window_open(em, &w);
     for (;;) {
         uint32_t here = cursor;
+        uint32_t index = here >> em->block_shift;
         uint32_t used, room;
         uint64_t off;
-        int got = here < limit ? dir_scan_in(em, d, &w, &cursor, &sc) : 0;
+        int got;
+
+        if (here < limit && here % em->block_size == 0 && index < count &&
+            d->dir_hints[index].valid && d->dir_hints[index].room < need) {
+            cursor += em->block_size;
+            continue;
+        }
+        got = here < limit ? dir_scan_in(em, d, &w, &cursor, &sc) : 0;
 
         if (got < 0) {
             window_close(&w);
@@ -1732,8 +1912,7 @@ static int dir_add(struct ext2_mount *em, struct ext2_node *d, const char *name,
         if (got == 0) {
             break;
         }
-        used = sc.ino == 0 ? 0 : dirent_len(sc.name_len);
-        room = sc.rec_len - used;
+        room = dirent_room(&sc);
         if (room < need) {
             continue;
         }
@@ -1743,7 +1922,8 @@ static int dir_add(struct ext2_mount *em, struct ext2_node *d, const char *name,
             return rc;
         }
         d->add_from = here & ~(em->block_size - 1u);
-        if (used == 0) {
+        dir_forget(em, d, here);
+        if (sc.ino == 0) {
             rc = dirent_write(em, off, n->ino, sc.rec_len, name, name_len, ftype);
         } else {
             used = dirent_encode(entry, n->ino, room, name, name_len,
@@ -1772,6 +1952,7 @@ static int dir_remove_at(struct ext2_mount *em, struct ext2_node *d, uint32_t at
         return rc;
     }
     dir_changed(d);
+    dir_forget(em, d, at);
     if (at % em->block_size == 0) {
         uint8_t zero[4] = {0, 0, 0, 0};
 
@@ -1831,6 +2012,7 @@ static int dir_replace(struct ext2_mount *em, struct ext2_node *d, uint32_t at,
         return rc;
     }
     dir_changed(d);
+    dir_forget(em, d, at);
     LE32_PUT(raw, n->ino);
     LE16_PUT(raw + 4, sc->rec_len);
     raw[6] = (uint8_t)sc->name_len;
@@ -1890,6 +2072,7 @@ static int dir_set_dotdot(struct ext2_mount *em, struct ext2_node *d, uint32_t p
                 return rc;
             }
             dir_changed(d);
+            dir_forget(em, d, here);
             LE32_PUT(raw, parent);
             rc = ext2_write_bytes(em, off, raw, 4, WRITE_THROUGH | WRITE_KIND(READ_DATA));
             return rc == 0 ? dir_commit(em, off, 4, DIR_ORDER) : rc;
