@@ -47,5 +47,6 @@ With the fix of #6283 every letter typed over the same line reaches the client's
 | fixed, AVC420 | 5% loss | 120 of 120 | 74.0 | 357.6 | 508.7 | 636.4 |
 
 * After each of the fixed AVC444v2 runs the new connection showed the same picture.
+* In the NixOS guest of the section above, at `26dc35b54c`, the 5% line then showed 1440 of 1440 letters in twelve runs, and each new connection the same picture (#6290). The medians were 108.8 to 119.7 ms. One letter waited 4.4 s and one 1.6 s; the cause was not traced. The server before the fix, in the same guest, showed 72 of 85 before its client's connection ended.
 * A seventh run over 5% loss typed nothing: its client's connection never reached `rdpd`.
 * AVC444v2 now never skips a picture, so over a full line the acknowledgements alone hold its frames back. The memory desktop has no motion to measure that with.
