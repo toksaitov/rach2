@@ -73,17 +73,26 @@ void fail(const char *fmt, ...)
 }
 
 /**
- * The value of the kernel's argument `key`, such as `cut.n=`, as a number,
- * or `dflt` when the command line has none. The last of several counts, so
- * that words added after a case's own change them.
+ * The text after the kernel's argument `key`, such as `cut.only=`, or NULL
+ * when the command line has none. The last of several counts, so that words
+ * added after a case's own change them.
  */
-long opt(const char *key, long dflt)
+const char *word(const char *key)
 {
-    char *p, *last = NULL;
+    const char *p, *last = NULL;
 
     for (p = strstr(cmdline, key); p != NULL; p = strstr(p + 1, key))
         last = p;
-    return last ? strtol(last + strlen(key), NULL, 10) : dflt;
+    return last ? last + strlen(key) : NULL;
+}
+
+/** The value of the kernel's argument `key`, such as `cut.n=`, as a number,
+ * or `dflt` when the command line has none (`word`). */
+long opt(const char *key, long dflt)
+{
+    const char *at = word(key);
+
+    return at ? strtol(at, NULL, 10) : dflt;
 }
 
 /**

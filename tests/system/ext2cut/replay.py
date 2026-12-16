@@ -730,9 +730,10 @@ class Run:
         self.entries, self.log = parse(os.path.join(work, "log"))
         self.group = GROUP
         if os.path.exists(os.path.join(work, "case")):
+            # The last counts, as the guest takes it (load.c's `opt`).
             with open(os.path.join(work, "case")) as f:
-                m = re.search(r"\bcut\.group=(\d+)", f.read())
-            self.group = int(m.group(1)) if m else GROUP
+                m = re.findall(r"\bcut\.group=(\d+)", f.read())
+            self.group = int(m[-1]) if m else GROUP
         with open(os.path.join(work, "notes")) as f:
             self.notes = [tuple(line.split()) for line in f]
         self.synced = self.windows()
