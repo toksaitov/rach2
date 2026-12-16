@@ -164,17 +164,13 @@ static int probe_user(void)
 /** Raise a capability in the effective set by capset. */
 static long raise_effective(int bit)
 {
-    struct {
-        uint32_t version;
-        int pid;
-    } head = {0x20080522, 0};
-    struct {
-        uint32_t effective, permitted, inheritable;
-    } data[2];
+    /* Version 3's header, then two of effective, permitted, inheritable. */
+    uint32_t head[2] = {0x20080522, 0};
+    uint32_t data[6];
 
-    want(syscall(SYS_capget, &head, data) == 0, "capget");
-    data[bit / 32].effective |= 1u << (bit % 32);
-    return syscall(SYS_capset, &head, data);
+    want(syscall(SYS_capget, head, data) == 0, "capget");
+    data[bit / 32 * 3] |= 1u << (bit % 32);
+    return syscall(SYS_capset, head, data);
 }
 
 /** The capabilities of runc's default configuration, and calls they refuse. */
@@ -483,11 +479,8 @@ static int probe_devices(void)
  * privileged calls and namespaces. */
 static int probe_refuse(pid_t host)
 {
-    struct {
-        unsigned int bytes;
-        int type;
-        unsigned char handle[8];
-    } fh = {8, 1, {0}};
+    /* A struct file_handle of 8 bytes of type 1, FILEID_INO32_GEN. */
+    unsigned int fh[4] = {8, 1, 0, 0};
     struct stat root, up;
     struct timeval tv;
     char path[32];
@@ -502,7 +495,7 @@ static int probe_refuse(pid_t host)
     want(root.st_dev == up.st_dev && root.st_ino == up.st_ino, "/.. is /");
     want(chdir("/../../..") == 0, "chdir up");
     refused(open("usr/bin/runc", O_RDONLY), ENOENT, "a host file above the root");
-    denied(syscall(SYS_open_by_handle_at, AT_FDCWD, &fh, O_RDONLY), "open_by_handle_at");
+    denied(syscall(SYS_open_by_handle_at, AT_FDCWD, fh, O_RDONLY), "open_by_handle_at");
     denied(chroot("/dev"), "chroot");
     denied(syscall(SYS_pivot_root, ".", "."), "pivot_root");
     denied(unshare(CLONE_NEWNS), "unshare a mount namespace");
