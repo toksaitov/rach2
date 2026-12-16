@@ -49,6 +49,7 @@ musl/ndwatchmusl router advertisements sent on the card, eth0, and a second ndwa
 musl/vpnmusl routing rules and routes that take the traffic of the machine by its default route, and twenty TUNs, which a running machine's own connection would cross
 musl/netnsmusl TUNs made and moved in the machine's own namespace, beside the interfaces its connection uses
 musl/fwdmusl IPv6 forwarding turned on in the machine's own namespace, with routes and TUNs beside the interfaces its connection uses
+musl/vethmusl veth pairs and 10.91.0.0/24 made in the machine's own namespace, beside the interfaces its connection uses
 musl/procfilesmusl the os-real applets with a held host connection and a known image size
 musl/isomusl /musl/isomusl.suid, a set-user-ID root copy that only the test image stages, and the machine's clock and host name set by the probe
 watchdogprobe the q35 watchdog case requires QMP watchdog pause; the Lenovo expiry has its own trial boot in task 78-1b

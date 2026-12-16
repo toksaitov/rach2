@@ -6065,6 +6065,39 @@
       "native": {"plan": "none", "class": "network", "reason": "the probe turns IPv6 forwarding on in the machine's own namespace and makes TUNs and routes there, beside the interfaces a running machine's connection uses"}
     },
     {
+      "case_id": "guest.default.vethmusl",
+      "behavior": "veth pairs join the first network namespace to a container's, as a host of containers makes them through NETLINK_ROUTE: their names, MTUs and station addresses, the carrier of both ends, datagrams between the namespaces, and the removal of a pair with either end or with the namespace of one.",
+      "units": ["default", "musl/vethmusl"],
+      "domain": "guest",
+      "architectures": ["i686", "x86_64"],
+      "workload": {"arguments": [], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}, "qemu": {"kernel": "kernel", "initrd": "test-image", "disks": [], "cpu": "max", "processors": 1, "memory_bytes": 268435456, "firmware": "direct", "devices": ["virtio-net-pci"], "boot_options": []}},
+      "execution": {"program": "vethmusl", "stdin": null, "role": "ordinary", "privileges": "root for the interfaces, their addresses and the network namespace", "isolation": [], "children": "none", "cleanup": "the probe removes the pairs it made in the first namespace, and those with an end in its own go when that namespace ends with the probe"},
+      "assertions": [
+        {"assertion_id": "veth-make", "checks": "A RTM_NEWLINK of kind veth makes vh0 in the first namespace with the MTU 1400 and the address it asks for, and its peer vc0 in the probe's namespace B by the peer's IFLA_NET_NS_FD with its own address and the MTU 1500; each reports the kind veth and the other's index in IFLA_LINK, and neither is seen in the other's namespace.", "source": "program"},
+        {"assertion_id": "veth-names", "checks": "In B, a pair with no names given is veth0 and veth1; a name B has is EEXIST, one with a slash EINVAL, an MTU of 9000 EINVAL and a group's address EADDRNOTAVAIL, and a refused pair leaves nothing; removing veth0 removes veth1.", "source": "program"},
+        {"assertion_id": "veth-carrier", "checks": "With vh0 up and vc0 down, vh0 is up but not running; with both up, both run.", "source": "program"},
+        {"assertion_id": "veth-udp", "checks": "With 10.91.0.1/24 on vh0 and 10.91.0.2/24 on vc0, a UDP datagram from the first namespace reaches a socket in B from 10.91.0.1, and its answer comes back.", "source": "program"},
+        {"assertion_id": "veth-mtu", "checks": "With vc0's MTU at 1280, a datagram of 1400 bytes from vh0, of MTU 1400, is dropped and counted in vc0's receive drops; with vh0's at 1280 too it arrives whole in fragments.", "source": "program"},
+        {"assertion_id": "veth-address", "checks": "A RTM_SETLINK with IFLA_ADDRESS, written on B's netlink socket from the first namespace, gives vc0 the address 02:91:00:00:00:12, which SIOCGIFHWADDR reads in B, and a group's address is EADDRNOTAVAIL.", "source": "program"},
+        {"assertion_id": "veth-del", "checks": "A RTM_DELLINK of vh0 removes it and vc0 in B.", "source": "program"},
+        {"assertion_id": "veth-ns", "checks": "The pair vh1 and vc1, vc1 in B, goes when B ends with the last descriptor and socket of it closed.", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 120000000, "ceiling_us": 600000000}, "stages": {"boot": {"floor_us": 1000000, "initial_us": 60000000, "ceiling_us": 300000000}}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 402653184, "disk_bytes": 0, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "vethmusl", "node": "tests/musl/vethmusl", "per_architecture": true},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "etude-guest", "node": "tools/etude/guest/etude-guest", "per_architecture": true},
+        {"name": "test-image", "node": "images/test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "none", "class": "network", "reason": "the probe makes veth pairs and their addresses in the machine's own namespace, beside the interfaces a running machine's connection uses"}
+    },
+    {
       "case_id": "guest.default.unixmusl",
       "behavior": "AF_UNIX stream, datagram and sequenced-packet sockets carry bytes, messages, descriptors and credentials, bind and connect by path and abstract name, and wait, refuse and report as glibc and its programs expect of Linux.",
       "units": ["default", "musl/unixmusl"],

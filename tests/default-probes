@@ -165,6 +165,9 @@ musl/netnsmusl
 # Datagrams of both families forwarded between two TUNs, the forwarding
 # sysctls of a namespace, and the ICMP errors of a datagram that cannot go on.
 musl/fwdmusl
+# veth pairs between the first namespace and one of the probe's own: names,
+# MTUs, addresses, the carrier, datagrams, and either end's removal.
+musl/vethmusl
 # /dev/vhost-net driven as QEMU's vhost=on drives it, on a tap of its own.
 musl/vhostmusl
 # AF_UNIX: pairs, descriptors and credentials in messages, and names in the
