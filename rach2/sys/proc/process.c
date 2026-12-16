@@ -1922,6 +1922,32 @@ void setup_process_stack(process_t *proc, void (*entry_point)(void))
     arch_context_init(proc, kthread_start);
 }
 
+process_t *kthread_create(const char *name, void (*entry)(void))
+{
+    process_t *p;
+    uintptr_t base;
+    uint32_t flags = kirq_save();
+
+    base = kstack_alloc();
+    p = base ? alloc_process() : NULL;
+    if (!p) {
+        if (base) {
+            kstack_free(base + KERNEL_STACK_SIZE);
+        }
+        kirq_restore(flags);
+        return NULL;
+    }
+    p->kernel_stack = base + KERNEL_STACK_SIZE;
+    p->space_root = 0;
+    p->page_dir = NULL;
+    p->parent_pid = 0;
+    proc_set_comm(p, name);
+    setup_process_stack(p, entry);
+    sched_make_ready(p);
+    kirq_restore(flags);
+    return p;
+}
+
 void proc_child_info(const process_t *child, const process_t *receiver, struct k_siginfo *info)
 {
     uint32_t status = (uint32_t)child->exit_code;

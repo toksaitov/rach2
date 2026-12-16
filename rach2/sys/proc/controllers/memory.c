@@ -13,9 +13,12 @@
 #include "../../mm/kheap.h"
 #include "../../mm/paging.h"
 #include "../../mm/pressure.h"
+#include "../../arch/arch.h"
+#include "../../klog.h"
 #include "../../timer.h"
 #include "../process.h"
 #include "../sched.h"
+#include "../wait_queue.h"
 
 /* The most groups that may have memory records at once; ids are 1 to
  * MEMCG_IDS - 1, and fit the frame allocator's 16-bit charges. */
@@ -36,6 +39,10 @@
 #define EV_OOM_KILL       4
 #define EV_OOM_GROUP_KILL 5
 #define EV_COUNT          6
+
+/* The bits of a record's `changed`: memory.events, memory.events.local. */
+#define CH_EVENTS 0x1u
+#define CH_LOCAL  0x2u
 
 /* The counts and limits `value_read` and `limit_write` name. */
 #define V_CURRENT  0
@@ -62,6 +69,11 @@ struct memcg {
     uint64_t local[EV_COUNT];               /* here alone */
     uint32_t oom_group;
     uint16_t id;
+    /* The CH_ bits of the files whose counts changed since their watchers
+     * were last told, and the next record on `changed_list` while any is
+     * set; under `memcg_lock`. A record on the list is not freed. */
+    uint8_t changed;
+    struct memcg *changed_next;
 };
 
 /* A group's state: its record. */
@@ -79,6 +91,11 @@ static uint32_t dead;
 /* memory.events and memory.events.local, whose watchers a change wakes. */
 static const struct cgroup_file *events_file, *local_file;
 static struct spinlock memcg_lock = SPINLOCK_INIT_NAMED("memcg_lock");
+/* The records whose events changed, under `memcg_lock` and read without it
+ * as a hint, and the queue of the thread that tells their watchers when a
+ * charge, which comes without the big lock, changed them (`notify_main`). */
+static struct memcg *volatile changed_list;
+static wait_queue_t notify_wq;
 
 /** A live group's record. */
 static struct memcg *rec_of(const struct cgroup *group)
@@ -92,14 +109,37 @@ static uint64_t bytes(uint64_t pages)
     return pages == CTL_MAX ? CTL_MAX : pages * PAGE_SIZE;
 }
 
+/** Mark the files of `m` that the CH_ bits `bits` name as changed, for
+ * `events_flush`. Hold `memcg_lock`. */
+static void mark_changed(struct memcg *m, uint8_t bits)
+{
+    if (!m->changed) {
+        m->changed_next = changed_list;
+        changed_list = m;
+    }
+    m->changed |= bits;
+}
+
 /** Count `ev` at `m` and each record above it but the root's, as Linux's
- * memcg_memory_event, and at `m` alone in memory.events.local. Hold
- * `memcg_lock`. */
+ * memcg_memory_event, and at `m` alone in memory.events.local, and mark
+ * each file that changed. Hold `memcg_lock`. */
 static void event(struct memcg *m, int ev)
 {
     m->local[ev]++;
+    mark_changed(m, CH_LOCAL);
     for (; m && m->parent; m = m->parent) {
         m->events[ev]++;
+        mark_changed(m, CH_EVENTS);
+    }
+}
+
+/** Wake the thread that tells the watchers of changed events, after a
+ * charge that may have changed some; called with no lock of the
+ * controller's held. */
+static void events_kick(void)
+{
+    if (changed_list) {
+        wq_wake_all(&notify_wq);
     }
 }
 
@@ -114,7 +154,7 @@ static void reap(void)
 
         flags = spin_lock_irqsave(&memcg_lock);
         m = ids[i];
-        if (m && !m->group && m->usage == 0) {
+        if (m && !m->group && m->usage == 0 && !m->changed) {
             ids[i] = NULL;
             dead--;
         } else {
@@ -180,6 +220,7 @@ static int mc_charge(uint32_t pages)
     }
     spin_unlock_irqrestore(&memcg_lock, flags);
     sched_lock_give(irq);
+    events_kick();
     return id;
 }
 
@@ -203,6 +244,7 @@ static int mc_charge_to(int id, uint32_t pages)
     }
     spin_unlock_irqrestore(&memcg_lock, flags);
     sched_lock_give(irq);
+    events_kick();
     return over ? -1 : 0;
 }
 
@@ -224,13 +266,61 @@ static int in_group(const struct process *p, const void *arg)
     return cgroup_contains((const struct cgroup *)arg, cgroup_member(p));
 }
 
-/** Tell the watchers of memory.events at `m` and above it, with the big
- * lock held. */
-static void events_changed(struct memcg *m)
+/**
+ * Tell the watchers of each memory.events and memory.events.local whose
+ * counts changed since they were last told (`mark_changed`), an inotify
+ * modification each, as Linux's cgroup_file_notify. With the big lock held,
+ * which keeps a record's group while its watchers are told; a removed
+ * group's record is passed over.
+ */
+static void events_flush(void)
 {
-    for (; m && m->group; m = m->parent) {
-        cgroup2_file_changed(m->group, events_file);
-        cgroup2_file_changed(m->group, local_file);
+    struct memcg *m;
+    struct cgroup *group;
+    uint32_t flags;
+    uint8_t bits;
+
+    for (;;) {
+        group = NULL;
+        bits = 0;
+        flags = spin_lock_irqsave(&memcg_lock);
+        m = changed_list;
+        if (m) {
+            changed_list = m->changed_next;
+            bits = m->changed;
+            m->changed = 0;
+            group = m->group;
+        }
+        spin_unlock_irqrestore(&memcg_lock, flags);
+        if (!m) {
+            return;
+        }
+        if (group && (bits & CH_EVENTS)) {
+            cgroup2_file_changed(group, events_file);
+        }
+        if (group && (bits & CH_LOCAL)) {
+            cgroup2_file_changed(group, local_file);
+        }
+    }
+}
+
+/** Whether a record waits for `events_flush`, read without the lock: the
+ * wake after each mark (`events_kick`) makes the thread look again. */
+static int notify_due(void *arg)
+{
+    (void)arg;
+    return changed_list != NULL;
+}
+
+/** The thread that tells the watchers of the events that charges count
+ * without the big lock, which it holds, as Linux defers cgroup_file_notify's
+ * work to kernfs_notify_workfn. */
+static void notify_main(void)
+{
+    arch_irq_enable();
+    for (;;) {
+        (void)wq_wait_event_idle(&notify_wq, notify_due, NULL);
+        events_flush();
     }
 }
 
@@ -268,7 +358,7 @@ static int group_oom(struct memcg *over)
         }
         spin_unlock_irqrestore(&memcg_lock, flags);
     }
-    events_changed(over);
+    events_flush();
     return rc != 0;
 }
 
@@ -323,6 +413,7 @@ static int mc_oom(void)
     if (over) {
         (void)group_oom(over);
     }
+    events_flush();
     return 1;
 }
 
@@ -706,7 +797,7 @@ static int32_t stat_read(struct cgroup *g, void *s, void *buf, uint32_t n, uint6
 }
 
 /* The files; memory_files[1] and [2] are memory.events and
- * memory.events.local, which `events_changed` names. */
+ * memory.events.local, which `events_flush` names. */
 static const struct cgroup_file memory_files[] = {
     {"memory.current", 0444, current_read, NULL},
     {"memory.events", 0444, events_read, NULL},
@@ -752,6 +843,10 @@ int memory_register(void)
     }
     events_file = &memory_files[1];
     local_file = &memory_files[2];
+    wait_queue_init_named(&notify_wq, "memcg_notify_wq");
+    if (!kthread_create("memcg_notify", notify_main)) {
+        klog(KLOG_ERR, "memcg", "notify: refused: no record or stack for its thread");
+    }
     rc = cgroup_register(&memory_controller);
     return rc ? rc : mem_charge_register(&charge_ops);
 }

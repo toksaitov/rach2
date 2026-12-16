@@ -2000,6 +2000,11 @@ extern void switch_context(process_t *old, process_t *new_proc);
  * into `entry_point` holding the big lock at depth 1. */
 void setup_process_stack(process_t *proc, void (*entry_point)(void));
 
+/** A kernel thread named `name` that begins at `entry`, holding the big lock
+ * once (`setup_process_stack`), made ready; NULL when no record or stack
+ * can be had. */
+process_t *kthread_create(const char *name, void (*entry)(void));
+
 /**
  * The records `alloc_process` has given out since boot, each thread a
  * clone made and the kernel's own at boot counted: what Linux's
