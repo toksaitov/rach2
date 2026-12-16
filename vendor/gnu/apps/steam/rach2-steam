@@ -21,9 +21,11 @@ usage()
 
 # Report an error before anything is changed or downloaded, in a window as
 # well when the menu's entry asked for one with --dialog and a display is
-# there, since the entry gives the script no terminal.
+# there, since the entry gives the script no terminal. Another start does not
+# wait for the window.
 die()
 {
+    exec 9<&-
     echo "rach2-steam: $*" >&2
     if [ -n "$dialog" ] && [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then
         show "$*" || :
@@ -161,14 +163,110 @@ library()
     ! inside "$HOME" "$1" && ! inside "$lib" "$1"
 }
 
+# Print the inode number of $1 itself, or nothing when it is missing.
+inode()
+{
+    stat -c %i -- "$1" 2> /dev/null || :
+}
+
+# Succeed when the trees $1 and $2 have the same names, types, sizes, links
+# and times of their files, as a copy that nobody has used since has. The
+# lists go to $stage. A time is compared in seconds, which is all ext2 keeps.
+same()
+{
+    for tree in "$1" "$2"; do
+        (cd -- "$tree" && find . -type f -printf '%p %s %Ts\0' -o \
+            -printf '%p %y %l\0') > "$stage/found" || return 1
+        LC_ALL=C sort -z -- "$stage/found" > "$stage/list" || return 1
+        [ "$tree" = "$2" ] || mv -- "$stage/list" "$stage/first" || return 1
+    done
+    cmp -s -- "$stage/first" "$stage/list"
+}
+
+# Take the copy of $src away from $steam again, and refuse the move for the
+# reason $1.
+undo()
+{
+    mv -T -- "$steam" "$stage/Steam"
+    rm -rf -- "$stage"
+    die "$src was not moved: $1"
+}
+
+# Name the place beside $src that it is renamed to before it is removed.
+set_aside()
+{
+    aside=$(dirname -- "$src")/.Steam.moved.${stage##*.}
+}
+
+# End a move whose copy of $src is whole at $steam, or undo it when the
+# client would download off the data partition from there. The source is
+# renamed before it is removed, so that what has its name is always whole.
+finish()
+{
+    destinations "$steam" || undo "$why"
+    sync -f -- "$steam"
+    mv -T -- "$src" "$aside" || undo "it cannot be renamed"
+    sync -f -- "$(dirname -- "$aside")"
+    discard
+}
+
+# Remove the source, renamed to $aside, and then the stage, whose marks say
+# that $aside may go.
+discard()
+{
+    rm -rf -- "$aside" ||
+        echo "rach2-steam: $aside, left from the move, cannot be removed whole" >&2
+    sync -f -- "$(dirname -- "$aside")"
+    rm -rf -- "$stage"
+}
+
+# End the moves that earlier starts left, by the marks in their stages. A
+# directory without a mark that names its own inode is not a stage, whatever
+# its name, and stays; so does a stage that $link leads into. A stage whose
+# copy did not reach $steam goes, and place() begins that move again. When the
+# copy is there, the source goes too if neither has been used since.
+settle()
+{
+    for stage in "$lib"/.Steam.moving.??????; do
+        if [ ! -d "$stage" ] || [ -L "$stage" ] || [ ! -L "$stage/from" ]; then
+            continue
+        fi
+        from=$(readlink -- "$stage/from")
+        if [ "${from%%:*}" != "$(inode "$stage")" ] || inside "$link" "$stage"; then
+            continue
+        fi
+        src=${from#*:*:}
+        from=${from#*:}
+        from=${from%%:*}
+        set_aside
+        if [ -L "$stage/copied" ] && [ ! -e "$stage/Steam" ]; then
+            if [ "$(readlink -- "$stage/copied")" != "$(inode "$steam")" ]; then
+                # The copy is gone, and $aside may be the only one.
+                [ "$(inode "$aside")" != "$from" ] || continue
+            elif [ "$(inode "$aside")" = "$from" ]; then
+                discard
+                continue
+            elif [ "$(inode "$src")" = "$from" ] && ! inside "$link" "$steam"; then
+                same "$src" "$steam" ||
+                    die "both $src and $steam hold a Steam directory; keep one of them"
+                echo "rach2-steam: ending the move of $src to $steam" >&2
+                finish
+                continue
+            fi
+        fi
+        rm -rf -- "$stage"
+    done
+}
+
 # Move the Steam directory $1, found at an earlier place, to $steam, and
 # undo the move when the client would download off the data partition from
 # there, since a link the directory holds may lead elsewhere from its new
-# place. A move across file systems copies to a stage of its own, a
-# directory .Steam.moving.XXXXXX in $lib, and renames the copy whole, so that
-# one cut short leaves the source as it was. The next start removes such a
-# stage, unless the source is in it, and begins again. The source goes once
-# the copy is on the disk.
+# place. A move across file systems copies to a stage, a directory
+# .Steam.moving.XXXXXX in $lib, and renames the copy whole. The stage has two
+# marks, links whose text is the mark: `from`, with the inodes of the stage
+# and of the source and the source's path, and `copied`, with the copy's
+# inode, made once the copy is on the disk. By them settle() ends a move that
+# was cut short.
 move()
 {
     src=$(readlink -f -- "$1") || die "$1 cannot be followed"
@@ -178,11 +276,9 @@ move()
     if [ -d "$steam" ] && [ -n "$(ls -A -- "$steam")" ]; then
         die "both $1 and $steam hold a Steam directory; keep one of them"
     fi
-    for old in "$lib"/.Steam.moving.??????; do
-        if [ -d "$old" ] && [ ! -L "$old" ] && ! inside "$src" "$old"; then
-            rm -rf -- "$old"
-        fi
-    done
+    if [ ! -w "$(dirname -- "$src")" ]; then
+        die "$src cannot be moved, since $user may not write in $(dirname -- "$src")"
+    fi
     if [ "$(stat -c %d -- "$src")" = "$(stat -c %d -- "$lib")" ]; then
         rmdir -- "$steam" 2> /dev/null || :
         mv -T -- "$src" "$steam"
@@ -196,17 +292,18 @@ move()
         stage=$(mktemp -d -- "$lib/.Steam.moving.XXXXXX")
         trap 'rm -rf -- "$stage"' EXIT
         trap 'exit 1' HUP INT TERM
+        set_aside
+        ln -s -- "$(inode "$stage"):$(inode "$src"):$src" "$stage/from"
         cp -a -- "$src" "$stage/Steam"
+        sync -f -- "$stage"
+        ln -s -- "$(inode "$stage/Steam")" "$stage/copied"
+        sync -f -- "$stage"
         rmdir -- "$steam" 2> /dev/null || :
-        mv -T -- "$stage/Steam" "$steam"
-        if ! destinations "$steam"; then
-            mv -T -- "$steam" "$stage/Steam"
-            die "$1 was not moved: $why"
-        fi
-        rmdir -- "$stage"
+        # From here the marks must outlive a start that is stopped.
         trap - EXIT HUP INT TERM
-        sync -f -- "$steam"
-        rm -rf -- "$src"
+        mv -T -- "$stage/Steam" "$steam"
+        same "$src" "$steam" || undo "it changed while it was copied"
+        finish
     fi
 }
 
@@ -287,24 +384,27 @@ if [ -z "${bytes+set}" ] && running; then
 fi
 volume
 protected
-destinations "$steam" || die "$why"
 if [ -n "${bytes+set}" ]; then
+    destinations "$steam" || die "$why"
     room $(((bytes + 1023) / 1024))
     echo "rach2-steam: $lib has room for $bytes bytes and the reserve of $RESERVE_MIB MiB"
     exit 0
-fi
-# The first start downloads the whole client; an installed one may start
-# with less, so that its user can remove games to make room.
-if [ -f "$link/ubuntu12_32/steamui.so" ]; then
-    room 0 warn
-else
-    room 0
 fi
 # One start at a time places the Steam directory: a second one waits here
 # until the first has moved it, and finds it in place. The client does not
 # keep the lock.
 exec 9< "$lib"
 flock 9 || die "$lib cannot be locked"
+settle
+destinations "$steam" || die "$why"
+# The first start downloads the whole client; an installed one may start
+# with less, so that its user can remove games to make room. A move that was
+# cut short may have left it at $steam with no link to it yet.
+if [ -f "$link/ubuntu12_32/steamui.so" ] || [ -f "$steam/ubuntu12_32/steamui.so" ]; then
+    room 0 warn
+else
+    room 0
+fi
 place
 exec 9<&-
 exec /usr/bin/steam "$@"

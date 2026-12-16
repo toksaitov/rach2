@@ -31,7 +31,8 @@ and so do the entry's actions and a
 address opened from another program.
 .Pp
 It requires, in this order, and otherwise refuses with a message that
-names what is wrong, having changed nothing and downloaded nothing:
+names what is wrong, having downloaded nothing and changed nothing but to
+end a move that an earlier start left, as told below:
 .Bl -enum
 .It
 that
@@ -75,15 +76,25 @@ and holds neither the home nor the user's directory;
 anything else stays as it is, and
 .Nm
 says so.
-A move across file systems copies the directory to a directory of its
-own,
+A move across file systems copies the directory to a stage of its own,
 .Pa .Steam.moving. Ns Ar XXXXXX
-beside its new place, and renames the copy whole, so that a move cut short
-leaves the old directory as it was; the next start removes such a
-directory, unless the old one is in it, and begins the move again.
+beside its new place, renames the copy whole, renames the old directory to
+.Pa .Steam.moved. Ns Ar XXXXXX
+beside its old place, and removes it.
+The next start after a move cut short goes by the marks that
+.Nm
+leaves in the stage: it begins the move again when the copy was not in
+place, and otherwise ends it, with the old directory removed if the two
+are still the same.
+If either was used in between, both stay, and
+.Nm
+asks for one of them to be removed.
+A directory that has such a name but not the marks stays as it is.
 A moved directory must meet the third requirement above at its new place,
 where a relative link in it may lead elsewhere; one that does not is put
 back, and the refusal changes nothing.
+So is one that changed while it was copied, and one whose parent directory
+the user may not write is not moved.
 One start at a time moves the directory; another waits for it.
 When
 .Pa ~/.steam/steam ,
