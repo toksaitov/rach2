@@ -23,6 +23,8 @@
  *   key CODE...            press and release keys by scan code, hexadecimal,
  *                          e0 before a code for its extended form (e0x48)
  *   press CODE, release CODE  one half of a key, for a modifier
+ *   locks [caps] [num] [scroll]  tell the server which locks are on, the
+ *                          rest off, as a client does when it gets the focus
  *   chord CODE...          press the keys in order and release them in
  *                          reverse, as Ctrl+C is 1d 2e
  *   unicode TEXT           type TEXT by its characters' codes
@@ -834,6 +836,25 @@ static void cmd_release(char **w, int n)
     send_key(w[1], 0);
 }
 
+/** locks [caps] [num] [scroll]: send the client's locks, the others off. */
+static void cmd_locks(char **w, int n)
+{
+    UINT32 flags = 0;
+    int i;
+
+    for (i = 1; i < n; i++) {
+        if (strcmp(w[i], "caps") == 0)
+            flags |= KBD_SYNC_CAPS_LOCK;
+        else if (strcmp(w[i], "num") == 0)
+            flags |= KBD_SYNC_NUM_LOCK;
+        else if (strcmp(w[i], "scroll") == 0)
+            flags |= KBD_SYNC_SCROLL_LOCK;
+        else
+            fail("locks %s: no such lock", w[i]);
+    }
+    freerdp_input_send_synchronize_event(probe->common.context.input, flags);
+}
+
 /** unicode TEXT: type the text by its characters' codes. */
 static void cmd_unicode(char **w, int n)
 {
@@ -1139,6 +1160,7 @@ static const struct command commands[] = {
     {"chord", -1, 2, 8, cmd_chord},
     {"press", -1, 2, 2, cmd_press},
     {"release", -1, 2, 2, cmd_release},
+    {"locks", -1, 1, 4, cmd_locks},
     {"unicode", 1, 2, 2, cmd_unicode},
     {"move", -1, 3, 3, cmd_move},
     {"click", -1, 3, 4, cmd_click},

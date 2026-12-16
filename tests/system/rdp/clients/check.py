@@ -301,6 +301,47 @@ def xfce(guest, encoder="software"):
     print("rdp-installed: private desktop input, clipboard, sound, resize and reconnection passed")
 
 
+def keyboard(guest):
+    """Type by scan codes in each of the system's keyboards, which Alt+Shift
+    and the session's SIGUSR1 switch, and require the file the panel's mark
+    reads to name the one in use: after a client's lock sync, which keeps
+    it, after a reconnection, and for clients of each layout, one of which
+    the system lacks and the keymap adds. Each connection leaves its text
+    selected, and the next types over it."""
+    select = "chord 0x1d 0x1e"
+    switch = "chord 0x38 0x2a"
+
+    def mark(name):
+        """Wait until the file names `name`, serving the connection."""
+        line = (f"/run/as {USER} sh -c 'until [ \"$(cat \"$XDG_RUNTIME_DIR/rdp-keyboard\" "
+                f"2> /dev/null)\" = {name} ]; do sleep 0.1; done'")
+        return "serve " + shlex.join([*guest.ssh, line])
+
+    def client(layout, *commands):
+        """Connect a client of the Windows layout `layout` and run `commands`."""
+        guest.client("frame", *commands, options=("/size:1366x768", f"/kbd:layout:{layout}"))
+
+    next_layout = "run " + shlex.join([*guest.ssh, f"pkill -USR1 -u {USER} -x rdp-session"])
+    # qwe, then Russian and Kyrgyz after Alt+Shift and Shift+Alt, with Caps
+    # Lock on from the client for one key, then the session's next layout.
+    client("0x0409", "pixel 550 375 ffffff", "click 550 375", select,
+           "key 0x10 0x11 0x12", mark("us"), switch, mark("ru"), "key 0x10 0x11 0x12",
+           "locks caps", "key 0x10", "locks", mark("ru"), "chord 0x2a 0x38", mark("kg"),
+           "key 0x0c 0x0d 0x2b", switch, mark("us"), "key 0x10", select, COPY,
+           "expect-clip qwe\u0439\u0446\u0443\u0419\u04e9\u04a3\u04afq",
+           next_layout, mark("ru"))
+    print("rdp-installed: Alt+Shift, the mark's signal and a lock sync switch the keyboards")
+    # A client of the same layout finds Russian in use, and one of another
+    # layout begins on its own, the keymap adding German.
+    client("0x0409", mark("ru"), "key 0x10", switch, mark("kg"), switch, mark("us"),
+           select, COPY, "expect-clip \u0439")
+    client("0x0407", mark("de"), "key 0x15", switch, mark("us"), "key 0x15", select, COPY,
+           "expect-clip zy")
+    client("0x0440", mark("kg"), "key 0x0c", switch, mark("us"), select, COPY,
+           "expect-clip \u04e9")
+    print("rdp-installed: the keyboards follow a reconnection and the client's layout")
+
+
 def png_make(width, height, rows):
     """A PNG file of 8-bit RGB `rows`, each of width * 3 bytes, stored with
     little compression, so that noise makes it as large as its pixels."""
@@ -480,7 +521,7 @@ def sessions(guest):
 # The disk of each case that boots a machine, and its parts in order.
 CASES = {
     "memory": ("memory.disk", (accounts, desktop, fallback, reboot)),
-    "xfce": ("xfce.disk", (accounts, xfce, clipboard)),
+    "xfce": ("xfce.disk", (accounts, xfce, keyboard, clipboard)),
     "sessions": ("xfce.disk", (sessions,)),
 }
 
