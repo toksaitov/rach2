@@ -1101,7 +1101,9 @@ static int dir_commit(struct ext2_mount *em, uint64_t off, uint32_t len, int how
  * new name below directories whose own names are in the cache still, so a
  * mount that writes back keeps a record of each directory from its `mkdir`
  * until the medium has its name (`struct ext2_newdir`), and the removal of
- * the old name is ordered after each on the new path (`path_commit`). Of a
+ * the old name is ordered after each on the new path (`path_commit`), and a
+ * directory's new name too, so that the check never meets one below a
+ * directory with no path, which it could not choose against the old. Of a
  * file with several names the mount keeps the mark of the last `link` alone,
  * and the removal of one first writes the directory blocks dirty since
  * before it (`links_commit`), which finds none once they are written.
@@ -1240,8 +1242,9 @@ void ext2_newdir_drop(struct ext2_mount *em, uint32_t ino)
 
 /**
  * Order after the names of the directories on the path of directory `d`, `d`
- * itself first, the operation's later changes, for a rename that is about to
- * remove a name outside `d` of what it has just named in `d`. The records
+ * itself first, the operation's later changes: for the rename of a file, the
+ * removal of its name outside `d`, once it has one in `d`; for a directory's,
+ * its new name in `d` and all that follows. The records
  * give the path as far up as the medium may lack it, so no directory is read
  * and no lock of one is taken. Orders past those the cache keeps are writes
  * (`order_after`). 0, or -errno.
@@ -2821,20 +2824,21 @@ struct ext2_rename_names {
  * in `r->nd`, over the empty directory `victim` at `nsc`, `nat` and `nprev`
  * when it is not NULL, for `ext2_rename`, whose caller holds every lock:
  * the victim removed as rmdir removes it, the new parent's count lowered
- * for the victim's `..`, then the new entry, then, when the parents differ,
- * the new parent's count raised and ordered before what follows
- * (`inode_commit`) and `..` rewritten, then the old entry removed, after
- * the whole path of the new one (`path_commit`), and the old parent's count
- * lowered when the parents differ. So a stop leaves no count below its
- * names. Within one parent the count falls by one, for the victim; between
- * two, the new parent's is unchanged with a victim and the old parent's
- * falls by one, as Linux's `ext2_rename` leaves `new_dir` with a target and
- * drops `old_dir` (fs/ext2/namei.c:354-396). A failed store of a count or
- * of times after an entry change is on the device fails nothing: the node
- * keeps its mark, which its next store settles. 0, -ENOENT, -EMLINK when
- * the parents differ, there is no victim and the new parent's count would
- * pass 65000, as Linux tests it only when the new name is no directory
- * (fs/namei.c:5090-5093), or -errno.
+ * for the victim's `..`, then the new entry, after the whole path to it
+ * (`path_commit`), then, when the parents differ, the new parent's count
+ * raised and ordered before what follows (`inode_commit`) and `..`
+ * rewritten, then the old entry removed and the old parent's count lowered
+ * when the parents differ. So a stop leaves no count below its names, and
+ * of two names both in the tree from the root, where the check at the next
+ * mount keeps the one its `..` bears out (`check_extra`). Within one parent the
+ * count falls by one, for the victim; between two, the new parent's is
+ * unchanged with a victim and the old parent's falls by one, as Linux's
+ * `ext2_rename` leaves `new_dir` with a target and drops `old_dir`
+ * (fs/ext2/namei.c:354-396). A failed store of a count or of times after an
+ * entry change is on the device fails nothing: the node keeps its mark, which
+ * its next store settles. 0, -ENOENT, -EMLINK when the parents differ, there is
+ * no victim and the new parent's count would pass 65000, as Linux tests it only
+ * when the new name is no directory (fs/namei.c:5090-5093), or -errno.
  */
 static int rename_dir(const struct ext2_rename_names *r, struct ext2_node *n,
                       struct ext2_node *victim, const struct ext2_scan *nsc, uint32_t nat,
@@ -2860,7 +2864,10 @@ static int rename_dir(const struct ext2_rename_names *r, struct ext2_node *n,
         dir_lose_parent(em, nd, 1);
         (void)child_unlinked(em, victim);
     }
-    rc = dir_add(em, nd, r->newname, n, 2, DIR_ORDER);
+    rc = od != nd ? path_commit(em, nd) : 0;
+    if (rc == 0) {
+        rc = dir_add(em, nd, r->newname, n, 2, DIR_ORDER);
+    }
     if (rc != 0) {
         return rc;
     }
@@ -2876,10 +2883,6 @@ static int rename_dir(const struct ext2_rename_names *r, struct ext2_node *n,
         }
         if (rc != 0) {
             ext2_node_nlink_set(nd, nd->nlink - 1);
-            return rc;
-        }
-        rc = path_commit(em, nd);
-        if (rc != 0) {
             return rc;
         }
     }
