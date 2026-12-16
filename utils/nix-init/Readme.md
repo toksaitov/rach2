@@ -47,7 +47,7 @@ All go to the console, on standard error.
 * `nix-init: starting PATH/init` is the progress line, written just before the generation starts, and `nix-init: root in memory, size=N; the image is at /image` comes before it for a root in memory.
 * `nix-init: REASON: DETAIL; restarting` is a fault. Ten seconds later nix-init restarts the machine with reboot(2). REASON and DETAIL are one of:
   * `no root`: `/: ERROR`, the image is mounted read-only.
-  * `no record`: `/etc/rach2/generation: ERROR`, with the name of the record this boot takes, which cannot be opened or read, or `/proc/cmdline: ERROR`.
+  * `no record`: `/etc/rach2/generation: ERROR`, with the name of the record this boot takes, which cannot be opened or read; `/proc/cmdline: ERROR`; or `/proc/cmdline: not a whole line`, when the boot line is empty or lacks its newline, so that the record it asks for is not known.
   * `bad record`: `/etc/rach2/generation:` and `empty`, `longer than a store path`, `no newline at its end`, `more than one line` or `not a store path`; or `rach2.generation= names neither candidate nor fallback`.
   * `no store`: `/data/nix/store: ERROR`, not there or not a directory, as when the boot did not come through `rach2.rootimage=`, or its partition has no store.
   * `cannot mount`: `TARGET: ERROR` for a tmpfs or a mount point that cannot be made, and `SOURCE on TARGET: ERROR` for a bind.
@@ -77,7 +77,7 @@ A fault restarts the machine, as the kernel restarts one whose root image it can
 * The boot menu offers no choice of generation. Three are recorded, and going back to an older one than the fallback is publishing its path.
 * A root in memory holds at most its size, and a program that fills it gets ENOSPC until the next boot.
 * Of the generation, only `init` and `prepare-root` are checked. A damaged store path that stage 2 needs fails later, in stage 2.
-* The line goes to the console alone, since Rach2 has no `/dev/kmsg`, and does not outlast the restart.
+* The line goes to standard error alone, which is the console. nix-init does not write it to `/dev/kmsg`, and it does not outlast the restart.
 * A generation built with `system.nixos-init.enable` and an initrd has systemd as `init` and no `prepare-root`, so nix-init starts it and its activation never runs. Only the profile `bashless.nix` turns that option on.
 
 ## Tests
