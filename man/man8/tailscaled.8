@@ -1,4 +1,4 @@
-.Dd December 16, 2026
+.Dd December 17, 2026
 .Dt TAILSCALED 8
 .Os
 .Sh NAME
@@ -100,6 +100,8 @@ then sets the exact time from the servers in
 It copies the SSH host keys of the volume to
 .Pa /etc/dropbear ,
 and to the volume those it lacks, made now if the system has none.
+A key it cannot copy or make is named in the log, and the node starts all
+the same.
 .It
 It unpacks the programs into a tmpfs on
 .Pa /opt/tailscale .

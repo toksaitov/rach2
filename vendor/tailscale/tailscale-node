@@ -102,24 +102,39 @@ clock_floor() {
 	fi
 }
 
+# Copy the file $1 to $2 by way of $2.new, so that $2 is never part of a key,
+# and remove the part when the copy fails.
+put() {
+	$BB cp "$1" "$2.new" && $BB mv "$2.new" "$2" && return 0
+	$BB rm -f "$2.new"
+	return 1
+}
+
 # Give Dropbear the host keys in $1, and $1 the keys it lacks: one Dropbear
 # made on an earlier connection, or a new one. Dropbear reads a key at each
-# connection, so it needs no restart.
+# connection, so it needs no restart. A key that could not be made, kept in
+# $1 or given to Dropbear is named, and the status is then 1.
 host_keys() {
 	$BB mkdir -p "$1" || return 1
+	failed=0
 	for type in ed25519 ecdsa rsa; do
 		name=dropbear_${type}_host_key
-		if [ ! -s "$1/$name" ]; then
-			[ -s "$KEYS/$name" ] ||
-				/bin/dropbearmulti dropbearkey -t "$type" -f "$KEYS/$name" > /dev/null 2>&1 ||
-				continue
-			$BB cp "$KEYS/$name" "$1/$name.new" && $BB mv "$1/$name.new" "$1/$name" &&
-				say "ssh: made the host key $name"
+		if [ -s "$1/$name" ]; then
+			put "$1/$name" "$KEYS/$name" && continue
+			say "ssh: cannot restore the host key $name: Dropbear has another or none"
+		elif ! [ -s "$KEYS/$name" ] && ! { $BB rm -f "$KEYS/$name" &&
+			/bin/dropbearmulti dropbearkey -t "$type" -f "$KEYS/$name" > /dev/null 2>&1; }; then
+			say "ssh: cannot make the host key $name"
+		elif put "$KEYS/$name" "$1/$name"; then
+			say "ssh: saved the host key $name"
+			continue
 		else
-			$BB cp "$1/$name" "$KEYS/$name.new" && $BB mv "$KEYS/$name.new" "$KEYS/$name"
+			say "ssh: cannot save the host key $name: the next boot has another"
 		fi
+		failed=1
 	done
-	$BB sync
+	$BB sync || failed=1
+	return $failed
 }
 
 # Unpack the programs into a tmpfs of their own, which root alone writes.
@@ -199,7 +214,7 @@ run() {
 	$BB mkdir -p "$state" || exit 1
 	$BB chmod 700 "$state" 2> /dev/null
 	clock_floor "$state/clock"
-	host_keys "$state/ssh" || say "ssh: the host keys are not kept"
+	host_keys "$state/ssh" || say "ssh: not every host key is kept in $state/ssh"
 	unpack || { say "programs: cannot unpack $ARCHIVE"; exit 1; }
 	[ ! -s "$state/ca.pem" ] || export SSL_CERT_FILE="$state/ca.pem"
 
