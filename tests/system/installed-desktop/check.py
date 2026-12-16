@@ -157,8 +157,9 @@ def want(what, got, wanted):
 
 def heard(path, begin):
     """Judge the tone in what the sound card played past the byte `begin`:
-    its pitch, and no less than nine tenths of its length, since QEMU drops
-    sound of its own when the host is busy."""
+    its pitch, from its waves and the samples they span, within a twentieth,
+    since each stretch of sound that QEMU drops when the host is busy joins
+    two waves at any phase; and no less than eight tenths of its length."""
     with open(path, "rb") as f:
         rate = struct.unpack("<I", f.read(28)[24:])[0]
         f.seek(max(44, begin - begin % 4))
@@ -171,8 +172,9 @@ def heard(path, begin):
     rises = sum(1 for a, b in zip(tone, tone[1:]) if a < 0 <= b)
     if len(loud) < 0.8 * SECONDS * rate or len(tone) > 1.1 * SECONDS * rate:
         raise Failed("the tone lasted %.2f s" % (len(tone) / rate))
-    if abs(rises / PITCH - SECONDS) > SECONDS / 10:
-        raise Failed("the tone has %d waves, want %d" % (rises, PITCH * SECONDS))
+    pitch = rises * rate / len(tone)
+    if abs(pitch - PITCH) > PITCH / 20:
+        raise Failed("the tone's pitch is %.1f Hz, want %d" % (pitch, PITCH))
 
 
 def case_session(m):
@@ -347,18 +349,28 @@ def case_accounts(m):
     in front's, and the login window leads back to a session behind it."""
     front = ("test \"$(loginctl show-session \"$(loginctl show-seat seat0 -p ActiveSession "
              "--value)\" -p Name --value)\" = %s")
-    owner = "getfacl -cp /dev/dsp /dev/dri/card0 | sed -n 's/^user:\\(..*\\):rw-$/\\1/p' | sort -u"
+
+    def owner(who):
+        """A line that succeeds when `who` is the one account with read and
+        write on the sound device and on the graphics card, each read apart;
+        one whose ACL cannot be read ends the wait with status 3."""
+        line = "{ dsp=$(getfacl -cp /dev/dsp) && card=$(getfacl -cp /dev/dri/card0) || exit 3; }"
+        for acl in ("$dsp", "$card"):
+            line += (" && [ \"$(printf '%%s\\n' \"%s\" | sed -n 's/^user:\\(..*\\):rw-$/\\1/p')\""
+                     " = %s ]" % (acl, who))
+        return line
+
     m.start()
     m.run("login")
     m.settled()
     m.root("systemctl start desktop-session@desktop")
     m.until("pgrep -u desktop xfce4-panel > /dev/null")
     m.until(front % "desktop")
-    m.until("[ \"$(%s)\" = desktop ]" % owner)
+    m.until(owner("desktop"))
     m.root("loginctl activate \"$(loginctl --no-legend list-sessions | "
            "awk '$3 == \"test\" && $4 == \"seat0\" { print $1 }')\"")
     m.until(front % "test")
-    m.until("[ \"$(%s)\" = test ]" % owner)
+    m.until(owner("test"))
     m.run("app", "mousepad", "/home/test/front.txt")
     m.window("Mousepad")
     m.run("type", "in front")

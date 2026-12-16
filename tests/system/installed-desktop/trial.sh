@@ -28,6 +28,10 @@ out=/root/trial
 last=/var/lib/rach2-greeter/.cache/rach2-greeter/last
 mkdir -p "$out"
 step=start
+# The recording's directory, new for each run, which test writes and the exit
+# removes.
+recording=
+trap '[ -z "$recording" ] || rm -rf "$recording"' EXIT
 
 # fail TEXT: say which step failed and why, with a picture, and end.
 fail()
@@ -187,14 +191,22 @@ read -r periods underruns missed <<< "$(awk '/^queue/ {
 pass "$periods periods, none short and none missed"
 
 step=record
-inside "pw-record -n 144000 /tmp/trial-record.wav"
+# pw-record ends with status 1 even after a recording that reached its count,
+# as check.py says, so a status above 1 fails and the rest is judged by the
+# file, which only this run can have written.
+if ! recording=$(mktemp -d /tmp/trial-record.XXXXXX) || ! chown test "$recording"; then
+    fail "no directory for the recording"
+fi
+inside "pw-record -n 144000 $recording/record.wav"
+status=$?
+[ "$status" -le 1 ] || fail "pw-record: status $status"
 cat /proc/audio > "$out/audio-record"
 guest-python -c 'import struct, sys, wave
-t = wave.open("/tmp/trial-record.wav")
+t = wave.open(sys.argv[1])
 n = t.getnframes()
 v = struct.unpack("<%dh" % (n * t.getnchannels()), t.readframes(n))
 print("%d frames, from %d to %d" % (n, min(v), max(v)))
-sys.exit(n < 144000)' > "$out/record" || fail "$(cat "$out/record")"
+sys.exit(n < 144000)' "$recording/record.wav" > "$out/record" 2>&1 || fail "$(cat "$out/record")"
 pass "$(cat "$out/record"); $(grep '^capture' "$out/audio-record")"
 
 step=portals
