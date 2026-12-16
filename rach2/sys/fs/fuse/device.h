@@ -19,6 +19,10 @@ int fuse_device_is(const struct fd_entry *e);
  * or NULL. The caller holds the big lock and drops the result with put. */
 struct fuse_conn *fuse_device_conn(int fd);
 
+/** Take a reference to the connection of a read-write FUSE file, or NULL.
+ * Call under the big lock with the file held. */
+struct fuse_conn *fuse_device_entry_conn(const struct fd_entry *e);
+
 /**
  * writev(2) of the /dev/fuse descriptor `e`: the `count` elements of `iov`,
  * an imported vector of `total` bytes, are one reply, gathered, as libfuse

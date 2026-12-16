@@ -29,6 +29,7 @@
 #define URING_OP_ASYNC_CANCEL   14u
 #define URING_OP_READ           22u
 #define URING_OP_WRITE          23u
+#define URING_OP_URING_CMD      46u
 
 #define URING_CQ_EVENTFD_DISABLED (1u << 0)
 #define URING_SQE_FIXED_FILE      (1u << 0)

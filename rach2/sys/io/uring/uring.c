@@ -3,6 +3,7 @@
 #include "../../arch/arch.h"
 #include "../../component.h"
 #include "../../fs/file.h"
+#include "../../fs/fuse/uring.h"
 #include "../../lib/kstring.h"
 #include "../../lib/kerrno.h"
 #include "../../mm/kheap.h"
@@ -233,6 +234,7 @@ static void uring_close(fd_entry_t *e)
     struct uring *ring = e->priv;
 
     uring_async_close(ring);
+    fuse_uring_close(ring);
     uring_resources_close(&ring->resources);
     ring_free(ring);
 }
@@ -418,12 +420,29 @@ static int async_op(uint8_t op)
 
 int uring_supported(uint8_t op)
 {
-    return op == URING_OP_NOP || data_op(op) || (async_available && async_op(op));
+    return op == URING_OP_NOP || data_op(op) ||
+           (async_available && (async_op(op) || op == URING_OP_URING_CMD));
+}
+
+/** Validate a device command and leave completion space for cancellation. */
+static int32_t run_cmd(struct uring *ring, const struct uring_sqe *sqe, int *queued)
+{
+    if (ring->sqe_size != 128u || sqe->personality || sqe->ioprio || sqe->extra ||
+        (sqe->flags & ~URING_SQE_FIXED_FILE) || sqe->op_flags || sqe->buf_index) {
+        return -EINVAL;
+    }
+    if (ring->reserved == ring->cq_entries) {
+        return -EAGAIN;
+    }
+    return uring_device_cmd(ring, &ring->resources, sqe, queued);
 }
 
 /** Serve a copied entry, leaving a CQ slot open for pending cancellation. */
 static int32_t run_sqe(struct uring *ring, const struct uring_sqe *sqe, int *queued)
 {
+    if (sqe->opcode == URING_OP_URING_CMD && async_available) {
+        return run_cmd(ring, sqe, queued);
+    }
     if (sqe->personality || sqe->ioprio || sqe->extra || sqe->addr3 || sqe->pad) {
         return -EINVAL;
     }
@@ -453,7 +472,10 @@ static long submit(struct uring *ring, uint32_t count)
     uint32_t tail = load_index(&ring->shared->sq_tail);
     uint32_t available = tail - ring->sq_head;
     uint32_t done = 0, index;
-    struct uring_sqe sqe;
+    union {
+        struct uring_sqe base;
+        char extended[128];
+    } sqe;
     int32_t rc;
     int queued;
 
@@ -466,7 +488,7 @@ static long submit(struct uring *ring, uint32_t count)
         }
         index = ((volatile uint32_t *)ring->array)[ring->sq_head & (ring->sq_entries - 1)];
         if (index < ring->sq_entries) {
-            memcpy(&sqe, ring->sqes + index * ring->sqe_size, sizeof(sqe));
+            memcpy(&sqe, ring->sqes + index * ring->sqe_size, ring->sqe_size);
         }
         ring->sq_head++;
         publish_index(&ring->shared->sq_head, ring->sq_head);
@@ -479,9 +501,9 @@ static long submit(struct uring *ring, uint32_t count)
         }
         ring->reserved++;
         queued = 0;
-        rc = run_sqe(ring, &sqe, &queued);
+        rc = run_sqe(ring, &sqe.base, &queued);
         if (!queued) {
-            uring_complete(ring, sqe.user_data, rc);
+            uring_complete(ring, sqe.base.user_data, rc);
         }
     }
     return done;

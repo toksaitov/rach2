@@ -2,6 +2,7 @@
 
 #include "../../arch/arch.h"
 #include "../../fs/fd.h"
+#include "../../fs/fuse/uring.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kirq.h"
 #include "../../mm/kheap.h"
@@ -38,6 +39,12 @@ static unsigned int pending_count;
 static wait_queue_t work;
 static process_t *worker;
 static volatile unsigned int due;
+
+void uring_async_kick(void)
+{
+    arch_atomic_xchg(&due, 1);
+    wq_wake_all(&work);
+}
 
 /** Queue a scan from a target's wait queue callback, with interrupts off. */
 static int poll_wake(struct wq_waiter *w, uint32_t kinds, unsigned int nest, uint64_t *cpus)
@@ -152,6 +159,7 @@ static void worker_main(void)
     bkl_enter();
     for (;;) {
         arch_atomic_xchg(&due, 0);
+        fuse_uring_reap();
         next.set = 0;
         gone = garbage;
         garbage = NULL;
@@ -184,8 +192,7 @@ static void async_task_end(struct process *p)
         }
     }
     if (changed) {
-        arch_atomic_xchg(&due, 1);
-        wq_wake_all(&work);
+        uring_async_kick();
     }
 }
 
@@ -234,7 +241,7 @@ static int32_t cancel(struct uring *ring, uint64_t data, unsigned int op)
         }
         link = &req->next;
     }
-    return -ENOENT;
+    return op ? -ENOENT : fuse_uring_cancel(ring, data);
 }
 
 void uring_async_close(struct uring *ring)
@@ -341,7 +348,6 @@ int32_t uring_async_submit(struct uring *ring, const struct uring_sqe *sqe, int 
     req->next = pending;
     pending = req;
     *queued = 1;
-    arch_atomic_xchg(&due, 1);
-    wq_wake_all(&work);
+    uring_async_kick();
     return 0;
 }

@@ -16,7 +16,7 @@ is system call 427 on i386 and x86-64.
 takes
 .Fa nr_args
 descriptors, at most 1024.
-Each must be a regular file or -1 for an empty slot.
+Each must be a regular file, a FUSE device file, or -1 for an empty slot.
 A slot keeps its open file description after close.
 File operations submitted with
 .Dv IOSQE_FIXED_FILE
@@ -74,4 +74,5 @@ The descriptor is open on another kind of object.
 .El
 .Sh SEE ALSO
 .Xr io_uring_enter 2 ,
-.Xr io_uring_setup 2
+.Xr io_uring_setup 2 ,
+.Xr fuse 4

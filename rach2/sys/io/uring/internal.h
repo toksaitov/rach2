@@ -26,6 +26,9 @@ void uring_complete(struct uring *ring, uint64_t data, int32_t result);
 /** Start the worker and its process hooks. Return 1 when available. */
 int uring_async_start(void);
 
+/** Wake the worker after a poll notification or a command pin revocation. */
+void uring_async_kick(void);
+
 /** Serve an asynchronous operation. Set `*queued` when the worker owns its
  * CQE. */
 int32_t uring_async_submit(struct uring *ring, const struct uring_sqe *sqe, int *queued);
@@ -46,5 +49,9 @@ void uring_resources_close(struct uring_resources *res);
 
 /** Serve a data request through the caller's or the ring's held file. */
 int32_t uring_data(struct uring_resources *res, const struct uring_sqe *sqe);
+
+/** Serve a device command through a held file. */
+int32_t uring_device_cmd(struct uring *ring, struct uring_resources *res,
+                         const struct uring_sqe *sqe, int *queued);
 
 #endif

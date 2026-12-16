@@ -1,6 +1,9 @@
 /* Registered files, pinned buffers, completion notification and file I/O. */
 
 #include "../../fs/fd.h"
+#include "../../fs/fuse/device.h"
+#include "../../fs/fuse/transport.h"
+#include "../../fs/fuse/uring.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
@@ -107,8 +110,9 @@ static int32_t register_files(struct uring_resources *res, uintptr_t arg, uint32
         if (!file->kept) {
             break;
         }
-        if (file->entry->type != FD_TYPE_FILE || file->entry->ops ||
-            (file->entry->flags & FD_FLAG_PATH)) {
+        if ((file->entry->flags & FD_FLAG_PATH) ||
+            ((file->entry->type != FD_TYPE_FILE || file->entry->ops) &&
+             !fuse_device_is(file->entry))) {
             rc = -EBADF;
             break;
         }
@@ -249,8 +253,8 @@ static int32_t probe(uintptr_t arg, uint32_t count)
             kfree(p);
             return -EINVAL;
         }
-        p->last_op = URING_OP_WRITE;
-        p->ops_len = (uint8_t)(count > URING_OP_WRITE + 1 ? URING_OP_WRITE + 1 : count);
+        p->last_op = uring_supported(URING_OP_URING_CMD) ? URING_OP_URING_CMD : URING_OP_WRITE;
+        p->ops_len = (uint8_t)(count > p->last_op + 1u ? p->last_op + 1u : count);
         for (i = 0; i < p->ops_len; i++) {
             ops[i].op = (uint8_t)i;
             if (uring_supported((uint8_t)i)) {
@@ -441,25 +445,56 @@ static int32_t fixed_rw(struct uring_resources *res, fd_entry_t *file, const str
     return rc;
 }
 
-int32_t uring_data(struct uring_resources *res, const struct uring_sqe *sqe)
+/** Look up a file, holding its table across use when it is registered. */
+static fd_entry_t *file_get(struct uring_resources *res, const struct uring_sqe *sqe,
+                            struct uring_files **held)
 {
-    struct uring_files *files = NULL;
+    struct uring_files *files = res->files;
     fd_entry_t *entry;
-    int32_t rc;
 
+    *held = NULL;
     if (sqe->flags & URING_SQE_FIXED_FILE) {
-        files = res->files;
         if (!files || sqe->fd < 0 || (uint32_t)sqe->fd >= files->count ||
             !files->files[sqe->fd].entry) {
-            return -EBADF;
+            return NULL;
         }
         files->refs++;
-        entry = files->files[sqe->fd].entry;
-    } else {
-        entry = fd_get(current_proc->fds, sqe->fd);
-        if (!entry || (entry->flags & FD_FLAG_PATH)) {
-            return -EBADF;
-        }
+        *held = files;
+        return files->files[sqe->fd].entry;
+    }
+    entry = fd_get(current_proc->fds, sqe->fd);
+    return entry && !(entry->flags & FD_FLAG_PATH) ? entry : NULL;
+}
+
+int32_t uring_device_cmd(struct uring *ring, struct uring_resources *res,
+                         const struct uring_sqe *sqe, int *queued)
+{
+    struct uring_files *files;
+    fd_entry_t *entry = file_get(res, sqe, &files);
+    struct fuse_conn *fc;
+    int32_t rc;
+
+    if (!entry) {
+        return -EBADF;
+    }
+    fc = fuse_device_entry_conn(entry);
+    rc = -EOPNOTSUPP;
+    if (fc) {
+        rc = fuse_uring_cmd(fc, ring, sqe, queued);
+        fuse_conn_put(fc);
+    }
+    files_put(files);
+    return rc;
+}
+
+int32_t uring_data(struct uring_resources *res, const struct uring_sqe *sqe)
+{
+    struct uring_files *files;
+    fd_entry_t *entry = file_get(res, sqe, &files);
+    int32_t rc;
+
+    if (!entry) {
+        return -EBADF;
     }
     if (sqe->opcode == URING_OP_FSYNC) {
         rc = sqe->addr || sqe->off || sqe->len || sqe->buf_index ||
