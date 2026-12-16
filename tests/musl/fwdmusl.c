@@ -8,14 +8,16 @@
  * writes a datagram into one TUN, from a host on its link to a host on the
  * other's, and reads what the stack sends out of either. A write reaches
  * the stack within the call, so what it forwards or answers is queued on
- * the TUNs when the write returns. IPv6 runs in the first network
- * namespace, since only that namespace sends IPv6, the errors among it: it
- * changes nothing there until it has read forwarding 0, and at its end
- * deletes the two routes it added and puts forwarding back to 0. IPv4 runs
- * in a namespace of its own, as a container's host forwards, and then the
- * probe goes back to the first. A family's later parts are failed untried
- * when its first part did not set it up, since what they would change is
- * then not the probe's own.
+ * the TUNs when the write returns. IPv6 runs first in the first network
+ * namespace, where a host of containers forwards: it changes nothing there
+ * until it has read forwarding 0, and at its end deletes the two routes it
+ * added and puts forwarding back to 0. It runs again in a namespace of the
+ * probe's own, as a container that routes forwards, 4 s later, since each
+ * run draws four ICMPv6 errors and the machine's leave in a burst of six
+ * and then one a second (icmp6.c). IPv4 runs in that namespace too, and
+ * then the probe goes back to the first. A family's later parts are failed
+ * untried when its first part did not set it up, since what they would
+ * change is then not the probe's own.
  *
  * Each part is one assertion of etude's report (probe_report.h), for the
  * case ETUDE_CASE names, and a failed part does not stop the next:
@@ -40,11 +42,22 @@
  * nothing leaves by f6b.
  *
  * `fwd6-scope`: one from fe80::2 hears destination unreachable of code 2,
- * beyond scope, and does not leave by f6b.
+ * beyond scope, and does not leave by f6b; the routes are then deleted and
+ * forwarding goes back to 0.
  *
- * `fwd4-off`: in a network namespace of its own, which reads ip_forward 0,
- * a datagram from 10.81.0.2 on f4a to 10.82.0.2 on f4b does not leave by
- * f4b, and counts in InAddrErrors.
+ * `fwd6-ns-off`, `fwd6-ns-pass`, `fwd6-ns-hoplimit`, `fwd6-ns-unreach`,
+ * `fwd6-ns-toobig` and `fwd6-ns-scope`: the same in a network namespace of
+ * the probe's own, which `fwd6-ns-off` enters, by the TUNs n6a and n6b, with
+ * the namespace's own forwarding sysctl, typed routes and ICMPv6 errors. Its
+ * forwarding stays 1.
+ *
+ * `fwd6-ns-send`: there, a UDP datagram a socket sends to 2001:db8:b::2
+ * leaves by n6b from 2001:db8:b::1, and once the namespace's `lo` is up, one
+ * to ::1 reaches a socket bound to ::1.
+ *
+ * `fwd4-off`: in the same namespace, which reads ip_forward 0, a datagram
+ * from 10.81.0.2 on f4a to 10.82.0.2 on f4b does not leave by f4b, and
+ * counts in InAddrErrors.
  *
  * `fwd4-sysctl`: a write of 1 to ip_forward makes conf/all, conf/default,
  * conf/f4a and conf/f4b forwarding 1 and /proc/net/snmp's Forwarding 1.
@@ -68,8 +81,8 @@
  * `fwd4-iif`: a rule of `iif f4a` to table 60, whose route to 10.87.0.0/16
  * is by f4b, forwards a datagram to 10.87.0.2 from f4a by f4b.
  *
- * `fwd4-ns`: back in the first namespace, ip_forward still reads 0 and
- * /proc/net/snmp's Forwarding 2.
+ * `fwd4-ns`: back in the first namespace, ip_forward and IPv6's
+ * conf/all/forwarding still read 0 and /proc/net/snmp's Forwarding 2.
  *
  * It prints "FWDMUSL OK" and exits 0 when every part held, or prints
  * "FWDMUSL FAIL (part: detail: errno N)" for each failed part and exits 1.
@@ -148,7 +161,17 @@ static int failures;     /* the parts that failed */
 static const char *part; /* the part under way */
 static int part_failed;  /* whether the part under way has failed */
 static int ready;        /* whether the family under way was set up */
-static unsigned routes6; /* the IPv6 routes added: 1 for c, 2 for d */
+static unsigned routes6; /* the first namespace's IPv6 routes: 1 for c, 2 for d */
+static int first = -1;   /* the first network namespace's file */
+static int in_own;       /* whether the probe is in a namespace of its own */
+static int own6;         /* whether the IPv6 run is the one in it */
+
+/* The name of the IPv6 part `name` of the run under way. */
+#define PART6(name) (own6 ? "fwd6-ns-" name : "fwd6-" name)
+
+/* The TUNs of the IPv6 run under way. */
+#define TUN6A (own6 ? "n6a" : "f6a")
+#define TUN6B (own6 ? "n6b" : "f6b")
 
 /* A packet read from a TUN, at most this long. */
 static unsigned char pkt[2048];
@@ -698,7 +721,7 @@ static int tuns_make(int family, const char *a, const char *b, const char *addr_
 }
 
 /* ------------------------------------------------------------------ */
-/* IPv6, in the first namespace.                                      */
+/* IPv6, in the first namespace and in one of the probe's own.        */
 /* ------------------------------------------------------------------ */
 
 #define CONF6 "/proc/sys/net/ipv6/conf/all/forwarding"
@@ -715,33 +738,50 @@ static int begin_set(const char *name)
     return ready;
 }
 
-/** `fwd6-off`, which reads forwarding 0 and then makes f6a and f6b and the
- * typed routes, and so sets IPv6 up. */
+/** Enter a network namespace of the probe's own, with a NETLINK_ROUTE
+ * socket of its own: 0, or -1. */
+static int enter_own(void)
+{
+    if (unshare(CLONE_NEWNET) != 0) {
+        return -1;
+    }
+    in_own = 1;
+    nl = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+    return nl >= 0 ? 0 : -1;
+}
+
+/** `fwd6-off`, which reads forwarding 0 and then makes the TUNs and the
+ * typed routes, and so sets IPv6 up; `fwd6-ns-off` enters a namespace of
+ * the probe's own first. */
 static void fwd6_off(void)
 {
     static const struct trial t = {"2001:db8:a::2", "2001:db8:b::2", 64, 64, 0, -1, 0, 0};
     unsigned long addr, forw;
 
-    begin("fwd6-off");
+    begin(PART6("off"));
     ready = 0;
+    if (own6 && enter_own() != 0) {
+        miss("the probe could not enter a network namespace of its own");
+        return;
+    }
     if (file_long(CONF6) != 0) {
         miss("net.ipv6.conf.all.forwarding did not start at 0");
         return;
     }
-    if (tuns_make(AF_INET6, "f6a", "f6b", "2001:db8:a::1", "2001:db8:b::1", 64) != 0) {
-        miss("f6a and f6b were not made with their addresses");
+    if (tuns_make(AF_INET6, TUN6A, TUN6B, "2001:db8:a::1", "2001:db8:b::1", 64) != 0) {
+        miss("the TUNs were not made with their addresses");
         return;
     }
     if (route_add(RTN_UNREACHABLE, "2001:db8:c::", 48, 0, TABLE_MAIN) != 0) {
         miss("the unreachable route to 2001:db8:c::/48 was not made");
         return;
     }
-    routes6 |= 1;
+    routes6 |= own6 ? 0u : 1u;
     if (route_add(RTN_PROHIBIT, "2001:db8:d::", 48, 0, TABLE_MAIN) != 0) {
         miss("the prohibit route to 2001:db8:d::/48 was not made");
         return;
     }
-    routes6 |= 2;
+    routes6 |= own6 ? 0u : 2u;
     ready = 1;
     addr = snmp6("Ip6InAddrErrors");
     forw = snmp6("Ip6OutForwDatagrams");
@@ -758,13 +798,13 @@ static void fwd6_pass(void)
     unsigned long before = snmp6("Ip6OutForwDatagrams");
     int n = dgram6(sent, 64, "2001:db8:a::2", "2001:db8:b::2", 64);
 
-    if (!begin_set("fwd6-pass")) {
+    if (!begin_set(PART6("pass"))) {
         return;
     }
     if (file_write(CONF6, "1\n") != 0 || file_long(CONF6) != 1) {
         miss("net.ipv6.conf.all.forwarding did not take 1");
     } else if (send_in(sent, n) != 0 || grab(tun_b, is, &fwd) != n) {
-        miss("the datagram did not leave by f6b whole");
+        miss("the datagram did not leave by the second TUN whole");
     } else if (pkt[7] != 63 || memcmp(pkt, sent, 7) != 0 ||
                memcmp(pkt + 8, sent + 8, (size_t)n - 8) != 0) {
         miss("the datagram left changed but for its hop limit, one lower");
@@ -780,7 +820,7 @@ static void fwd6_hoplimit(void)
     unsigned long before = snmp6("Ip6InHdrErrors");
     unsigned char me[16];
 
-    if (!begin_set("fwd6-hoplimit")) {
+    if (!begin_set(PART6("hoplimit"))) {
         return;
     }
     inet_pton(AF_INET6, "2001:db8:a::1", me);
@@ -801,7 +841,7 @@ static void fwd6_unreach(void)
     static const struct trial d = {"2001:db8:a::2", "2001:db8:d::2", 64, 64, 0, 1, 1, 0};
     unsigned long before = snmp6("Ip6InNoRoutes");
 
-    if (!begin_set("fwd6-unreach")) {
+    if (!begin_set(PART6("unreach"))) {
         return;
     }
     if (trial(6, &c) == 0 && trial(6, &d) == 0 && snmp6("Ip6InNoRoutes") != before + 2) {
@@ -809,17 +849,17 @@ static void fwd6_unreach(void)
     }
 }
 
-/** `fwd6-toobig`, which leaves f6b's MTU at 1280. */
+/** `fwd6-toobig`, which leaves the second TUN's MTU at 1280. */
 static void fwd6_toobig(void)
 {
     static const struct trial t = {"2001:db8:a::2", "2001:db8:b::2", 1400, 64, 0, 2, 0, 1280};
     unsigned long big = snmp6("Ip6InTooBigErrors"), told = snmp6("Icmp6OutPktTooBigs");
 
-    if (!begin_set("fwd6-toobig")) {
+    if (!begin_set(PART6("toobig"))) {
         return;
     }
-    if (set_link("f6b", 1280) != 0) {
-        miss("f6b's MTU could not be set to 1280");
+    if (set_link(TUN6B, 1280) != 0) {
+        miss("the second TUN's MTU could not be set to 1280");
     } else if (trial(6, &t) == 0 &&
                (snmp6("Ip6InTooBigErrors") != big + 1 || snmp6("Icmp6OutPktTooBigs") != told + 1)) {
         miss("Ip6InTooBigErrors or Icmp6OutPktTooBigs did not rise by one");
@@ -831,7 +871,7 @@ static void fwd6_scope(void)
 {
     static const struct trial t = {"fe80::2", "2001:db8:b::2", 64, 64, 0, 1, 2, 0};
 
-    if (begin_set("fwd6-scope")) {
+    if (begin_set(PART6("scope"))) {
         (void)trial(6, &t);
     }
 }
@@ -854,12 +894,85 @@ static void fwd6_end(void)
     ready = 0;
 }
 
+/** Check that a datagram the UDP socket `tx` sends to 2001:db8:b::2 leaves
+ * by n6b from 2001:db8:b::1, and that one to ::1 reaches the UDP socket `rx`
+ * bound there once the namespace's `lo` is up. */
+static void send6(int tx, int rx)
+{
+    struct match out = to(6, "2001:db8:b::2", -1, 0);
+    struct sockaddr_in6 sa;
+    unsigned char me[16];
+    char got[8];
+
+    memset(&sa, 0, sizeof(sa));
+    sa.sin6_family = AF_INET6;
+    sa.sin6_port = htons(5001);
+    inet_pton(AF_INET6, "2001:db8:b::2", &sa.sin6_addr);
+    inet_pton(AF_INET6, "2001:db8:b::1", me);
+    drain(tun_b);
+    if (sendto(tx, "fwd6", 4, 0, (struct sockaddr *)&sa, sizeof(sa)) != 4 ||
+        grab(tun_b, is, &out) != 52 || memcmp(pkt + 8, me, 16) != 0) {
+        miss("a UDP datagram to 2001:db8:b::2 did not leave by n6b from 2001:db8:b::1");
+        return;
+    }
+    sa.sin6_addr = in6addr_loopback;
+    if (set_link("lo", 0) != 0 || bind(rx, (struct sockaddr *)&sa, sizeof(sa)) != 0 ||
+        sendto(tx, "fwd6", 4, 0, (struct sockaddr *)&sa, sizeof(sa)) != 4 ||
+        recv(rx, got, sizeof(got), MSG_DONTWAIT) != 4) {
+        miss("a UDP datagram to ::1 did not reach a socket bound there once lo was up");
+    }
+}
+
+/** `fwd6-ns-send`, which brings the namespace's `lo` up. */
+static void fwd6_send(void)
+{
+    int tx, rx;
+
+    if (!begin_set("fwd6-ns-send")) {
+        return;
+    }
+    tx = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    rx = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (tx < 0 || rx < 0) {
+        miss("the UDP sockets were not made");
+    } else {
+        send6(tx, rx);
+    }
+    if (tx >= 0) {
+        close(tx);
+    }
+    if (rx >= 0) {
+        close(rx);
+    }
+}
+
+/** Run the IPv6 parts, in the first namespace for `own` 0, which they leave
+ * as they found it, else in one of the probe's own, which it stays in; and
+ * close their TUNs. */
+static void run6(int own)
+{
+    own6 = own;
+    fwd6_off();
+    fwd6_pass();
+    fwd6_hoplimit();
+    fwd6_unreach();
+    fwd6_toobig();
+    fwd6_scope();
+    if (own) {
+        fwd6_send();
+    } else {
+        fwd6_end();
+    }
+    tuns_close();
+}
+
 /* ------------------------------------------------------------------ */
 /* IPv4, in a namespace of its own.                                   */
 /* ------------------------------------------------------------------ */
 
-/** `fwd4-off`, which enters a network namespace of the probe's own and
- * makes f4a, f4b and the typed routes there first, and so sets IPv4 up. */
+/** `fwd4-off`, which makes f4a, f4b and the typed routes first, in the
+ * namespace of the probe's own that `fwd6-ns-off` entered, or in one it
+ * enters itself when that could not, and so sets IPv4 up. */
 static void fwd4_off(void)
 {
     static const struct trial t = {"10.81.0.2", "10.82.0.2", 64, 64, 1, -1, 0, 0};
@@ -867,8 +980,7 @@ static void fwd4_off(void)
 
     begin("fwd4-off");
     ready = 0;
-    if (unshare(CLONE_NEWNET) != 0 ||
-        (nl = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE)) < 0) {
+    if (!in_own && enter_own() != 0) {
         miss("the probe could not enter a network namespace of its own");
         return;
     }
@@ -1037,38 +1149,35 @@ static void fwd4_iif(void)
     }
 }
 
-/** `fwd4-ns`, which goes back to the first namespace, whose file `first`
- * is. */
-static void fwd4_ns(int first)
+/** `fwd4-ns`, which goes back to the first namespace. */
+static void fwd4_ns(void)
 {
     begin("fwd4-ns");
     if (first < 0 || setns(first, CLONE_NEWNET) != 0) {
         miss("the probe could not go back to the first namespace");
-    } else if (file_long("/proc/sys/net/ipv4/ip_forward") != 0 || snmp4("Forwarding") != 2) {
-        miss("the first namespace's ip_forward or Forwarding changed with the other's");
+        return;
+    }
+    in_own = 0;
+    if (file_long("/proc/sys/net/ipv4/ip_forward") != 0 || file_long(CONF6) != 0 ||
+        snmp4("Forwarding") != 2) {
+        miss("the first namespace's forwarding sysctls or Forwarding changed with the other's");
     }
 }
 
 int main(int argc, char **argv, char **envp)
 {
-    int first;
-
     probe_args(argc, argv);
     report_begin(report_case(envp, "guest.default.fwdmusl"));
     nl = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
     first = open("/proc/self/ns/net", O_RDONLY | O_CLOEXEC);
-    fwd6_off();
-    fwd6_pass();
-    fwd6_hoplimit();
-    fwd6_unreach();
-    fwd6_toobig();
-    fwd6_scope();
-    fwd6_end();
-    tuns_close();
+    run6(0);
     if (nl >= 0) {
         close(nl);
     }
     nl = -1;
+    /* interval: the machine's ICMPv6 errors come back at one a second */
+    sleep(4);
+    run6(1);
     fwd4_off();
     fwd4_sysctl();
     fwd4_pass();
@@ -1080,7 +1189,7 @@ int main(int argc, char **argv, char **envp)
     if (nl >= 0) {
         close(nl);
     }
-    fwd4_ns(first);
+    fwd4_ns();
     report_finish();
     if (failures) {
         return 1;
