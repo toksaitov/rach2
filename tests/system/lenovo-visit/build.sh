@@ -1,13 +1,28 @@
 #!/bin/sh
 # Build one kernel, a registered store and one root for each Lenovo trial.
-# Usage: build.sh COMMIT
+# Usage: build.sh COMMIT [ROW...]
 # Run on the testing host in a checkout of COMMIT. Prints the payload
-# directory and the space needed on the data partition, in KiB.
+# directory and the space needed on the data partition, in KiB. With ROWs it
+# builds those alone, in a directory of their own: the user test's trial on
+# the Lenovo is the row user-test.
 
 set -eu
 cd "$(dirname "$0")/../../.."
-[ "$#" -eq 1 ] || { echo 'usage: build.sh COMMIT' >&2; exit 2; }
+[ "$#" -ge 1 ] || { echo 'usage: build.sh COMMIT [ROW...]' >&2; exit 2; }
 commit=$(git rev-parse --verify "$1^{commit}")
+shift
+names='console services desktop rdp everyday ide graphics-apps'
+suffix=
+if [ "$#" -gt 0 ]; then
+    names=$*
+    suffix=$(printf '+%s' "$@")
+fi
+for name in $names; do
+    case $name in
+        console|services|desktop|rdp|everyday|ide|graphics-apps|user-test) ;;
+        *) echo "visit: unknown row: $name" >&2; exit 2 ;;
+    esac
+done
 [ "$commit" = "$(git rev-parse HEAD)" ] || {
     echo 'visit: check out the payload commit first' >&2
     exit 1
@@ -16,7 +31,7 @@ if ! git diff --quiet || ! git diff --cached --quiet; then
     echo 'visit: the payload needs a clean checkout' >&2
     exit 1
 fi
-out=$PWD/build/nix/lenovo-visit/$commit
+out=$PWD/build/nix/lenovo-visit/$commit$suffix
 if [ -f "$out/SHA256SUMS" ]; then
     (cd "$out" && sha256sum -c SHA256SUMS)
     printf 'visit: %s: %s KiB required on /data\n' "$out" "$(cat "$out/required.kib")"
@@ -34,7 +49,6 @@ export TMPDIR="$PWD/build/tmp"
 work=$(mktemp -d "$TMPDIR/rach2-visit.XXXXXX")
 here=$PWD/tests/system/lenovo-visit
 desktop=$PWD/tests/system/installed-desktop
-names='console services desktop rdp everyday ide graphics-apps'
 
 # build NAME MODULE...: keep the generation and write its own root image.
 build()
@@ -51,13 +65,18 @@ build()
 }
 
 make -s ARCH=x86_64 rach2
-build console "$PWD/nix/systemd/console.nix"
-build services "$here/services.nix"
-build desktop "$desktop/check.nix" "$desktop/trial.nix"
-build rdp "$here/rdp.nix"
-build everyday "$desktop/everyday.nix"
-build ide "$here/ide.nix"
-build graphics-apps "$here/graphics-apps.nix"
+for name in $names; do
+    case $name in
+        console) build console "$PWD/nix/systemd/console.nix" ;;
+        services) build services "$here/services.nix" ;;
+        desktop) build desktop "$desktop/check.nix" "$desktop/trial.nix" ;;
+        rdp) build rdp "$here/rdp.nix" ;;
+        everyday) build everyday "$desktop/everyday.nix" ;;
+        ide) build ide "$here/ide.nix" ;;
+        graphics-apps) build graphics-apps "$here/graphics-apps.nix" ;;
+        user-test) build user-test "$here/user-test.nix" ;;
+    esac
+done
 
 mkdir "$work/shared"
 set --
