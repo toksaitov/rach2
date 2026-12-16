@@ -67,8 +67,8 @@ Each line begins `measure: WORKLOAD:`. A time is given as its median, its 95th a
 
 * Input to first correct picture: from just before the input is sent to the first picture that shows its answer. The picture at rest says what the answer is; a picture counts when nine in ten of the pixels that the answer changes are nearer to the answer than to what was there before.
 * Input to sharp text, and end of motion to sharp text: to the first picture whose text has a structural similarity of 0.99 to the text at rest. Blocks with no ink are left out, since they would hide blurred letters in the average.
-* Distinct frames: pictures in which the page, the window or the clip had moved. A picture sent twice counts once, whatever the codec says.
-* Freezes: the times between two distinct frames that are over 250 ms, and those over a second, counted apart.
+* Distinct frames: pictures in which the page, the window or the clip had moved. A picture sent twice counts once, whatever the codec says. Their rate is over the time watched: for `scroll` and `drag` from a motion's first distinct frame to its last, since the time before the first is the delay, and for `video` the whole time.
+* Freezes: the times with no new distinct frame that are over 250 ms, and those over a second, counted apart. For `video` the time before its first new frame and the time after its last count too. Frame to frame lists only the times between two distinct frames.
 * Window behind the pointer: from the moment the pointer was at a place to the picture that shows the window there.
 * Client, codec and traffic: what the connection used. No address, name or password is written anywhere.
 

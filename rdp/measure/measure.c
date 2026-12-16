@@ -69,7 +69,7 @@ static void print_result(const char *work, const struct result *r)
     if (moves) {
         printf("measure: %s: %zu distinct frames in %.1f s of motion, %.1f a second\n", work,
                m->frames, m->span / 1000.0,
-               m->span > 0 ? (double)m->interval.count * 1000.0 / m->span : 0.0);
+               m->span > 0 ? (double)m->steps * 1000.0 / m->span : 0.0);
         print_series(work, "frame to frame", &m->interval);
         printf("measure: %s: freezes: %zu over 250 ms, %zu over a second\n", work, m->freezes,
                m->stops);
