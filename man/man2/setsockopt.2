@@ -656,8 +656,8 @@ A nonempty
 name does not identify a registered interface, the interface a socket is
 bound to has gone, an interface index of
 .Dv IPV6_MULTICAST_IF
-or a join does not exist, or a join with index 0 finds no route; an IPv6
-socket of a network namespace other than the first names no interface
+or a join does not exist, or a join with index 0 finds no route; or an
+IPv6 socket names an interface of a network namespace other than its own
 .Pq Xr unshare 2 .
 .It Bq Er ENOENT
 .Dv SO_DETACH_FILTER

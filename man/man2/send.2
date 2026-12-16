@@ -475,8 +475,8 @@ A packet destination, the
 control message of an IPv4 send, or the
 .Dv IPV6_PKTINFO
 control message or the scope id of an IPv6 send, specifies an unregistered
-interface index, or any index from an IPv6 socket of a network namespace
-other than the first
+interface index, or, from an IPv6 socket, an interface of a network
+namespace other than the socket's
 .Pq Xr unshare 2 .
 .It Bq Er ENOMEM
 The kernel has no memory for the vector or the gathered datagram.
