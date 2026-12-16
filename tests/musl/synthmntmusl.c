@@ -351,17 +351,17 @@ static int covered(void)
     return 0;
 }
 
-/* The files of the first process and of the child's own a mount with
- * hidepid= lets user 1000 reach. */
+/* The files of the first process a mount with hidepid= lets user 1000
+ * reach. */
 struct seen {
     int stat;   /* the errno of a stat of /proc/1, 0 for none */
     int open;   /* that of an open of /proc/1/status */
     int listed; /* whether the directory lists 1 */
-    int self;   /* whether it lists and serves the caller */
 };
 
 /** In a child: become user 1000, with the group `group` when it is not 0,
- * and see whether TOP/proc answers as `want` says. */
+ * and see whether TOP/proc answers as `want` says and serves the child its
+ * own files. */
 static int look(const struct seen *want, gid_t group)
 {
     char *list = malloc(65536), mine[32];
@@ -402,8 +402,7 @@ static int look_in_child(const struct seen *want, gid_t group)
  * other options of proc. */
 static int hidden(void)
 {
-    static const struct seen all = {0, 0, 1, 1}, outside = {0, EPERM, 1, 1},
-                             none = {ENOENT, ENOENT, 0, 1};
+    static const struct seen all = {0, 0, 1}, outside = {0, EPERM, 1}, none = {ENOENT, ENOENT, 0};
 
     if (at("proc", TOP "/proc", 0, "hidepid=invisible,gid=77") != 0 ||
         look_in_child(&none, 0) != 0 || look_in_child(&all, 77) != 0 ||
