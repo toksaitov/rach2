@@ -117,7 +117,9 @@ start_store()
         n=$((n + 1))
         nix-store --add-root "$state/roots/$n" -r "$path" > /dev/null || fail "no root for $path"
     done
-    nix-store -qR "$@" | sort -u > "$state/closure"
+    nix-store -qR "$@" > "$state/closure" || fail "cannot query the closure"
+    [ -s "$state/closure" ] || fail "the closure is empty"
+    sort -u -o "$state/closure" "$state/closure"
     if grep -q '\.drv$' "$state/closure"; then
         fail "the closure has a derivation: $(grep '\.drv$' "$state/closure" | head -n 1)"
     fi
