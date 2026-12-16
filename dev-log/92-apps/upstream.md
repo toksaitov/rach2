@@ -430,3 +430,14 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: omit timing SEI and its HRD fields at constant bit rate, reject parameter sets that exceed the client's windows, and send a single picture per frame with AVC420.
 * Status: unreported.
 * Next: check the current app with the captured 43-byte SPS before reporting the fixed search window.
+
+## Debian's FreeRDP 3.15 on arm64 draws every second line of an AVC420 picture 64 pixels off
+
+* Project: FreeRDP 3.15 of Debian 13 on arm64. The package's exact version and its H.264 decoder were not recorded.
+* Fails: every second line of the decoded desktop is drawn 64 pixels off its place. The code that does it is not found.
+* Found: 2026-12-17 on MAC, in milestone 92 (task 6390), while `rdp-measure -e 30 scroll`, built on that FreeRDP, measured the LENOVO's remote desktop over AVC420 at 1496x846 and 2992x1692.
+* Reproduction: connect a client of Debian 13's FreeRDP 3.15 on arm64 to the LENOVO's private Xfce session with `/gfx:AVC420` and look at the picture. The same fault showed with the server before and after task 6390; FreeRDP 3.34 on the LENOVO drew the same stream right.
+* Evidence: the comment of 2026-12-17 04:44 on [task 6390](https://github.com/toksaitov/rach2/issues/6390). No picture of the fault was kept.
+* Rach2: nothing. `rdp-measure`'s markers were still read, and its own build takes FreeRDP 3.34.0 from the pinned nixpkgs.
+* Status: unreported.
+* Next: record the package's version and decoder, keep a picture, and try FreeRDP 3.34 on arm64 with the same stream, to tell a fixed fault from one of arm64 alone.

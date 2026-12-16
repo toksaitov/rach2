@@ -36,6 +36,27 @@ The standalone listener defaults to `memory`, a page drawn in memory. Its bar na
 
 [`measure/`](measure/Readme.md) has `rdp-measure`, which times what the user of this server, or of any other, sees.
 
+## Results
+
+On 2026-12-17 the Lenovo, an i3-4030U with an HD 4400, served its private Xfce session by AVC420 through `vaapi-upload`, the GPU's encoder for pictures in shared memory. The client, `rdp-measure -e 30 scroll`, ran on the Mac and reached the Lenovo through an ssh tunnel on the local network, with `page.html#scroll` in Firefox. "Before" is the server that converted every picture whole and encoded it before it captured the next; "after" converts what the damage names and captures and converts the next picture while VA encodes the current one. Times are the median and the 95th percentile.
+
+| Desktop | Server | Distinct pictures a second | Picture to picture, ms | Input to picture, ms |
+| --- | --- | ---: | --- | --- |
+| 2992x1692 at scale 200 | before | 6.0 | 160.5 / 203.4 | 378 / 492 |
+| 2992x1692 at scale 200 | after | 19.1 | 50.5 / 82.4 | 229 / 282 |
+| 1496x846 | before | 19.4 | 51.1 / 65.6 | 120 / 129 |
+| 1496x846 | after | 28.6 | 33.6 / 42.4 | 121 / 141 |
+
+Every input was answered, and after the change no picture stood longer than 250 ms. A second round at 2992x1692 gave 19.4 and 20.7 pictures a second. A connection at 1496x846 and another at 2992x1692 that followed it found the same desktop and browser.
+
+`rdp-encodebench wayland default vaapi-upload 420 30 60` in the same session, on text that never repeats, gives the stages' medians in ms:
+
+| Desktop | Wait for the compositor | Capture | Conversion | Encoding |
+| --- | ---: | ---: | ---: | ---: |
+| 2992x1692 moving | 2.5 | 6.8 | 23.1 | 36.0 |
+| 2992x1692, one number changes | 2.2 | 3.9 | 0.0 | 23.5 |
+| 1496x846 moving | 8.5 | 1.4 | 8.4 | 12.7 |
+
 ## Interfaces
 
 [`capture/capture.h`](capture/capture.h) is the contract between the server and what feeds it.
@@ -159,6 +180,7 @@ The encoder and its measurement tool need pkg-config modules `libavcodec`, `liba
 * VA-API's encoders say no quantizer, so a pass ends the sharpening when it is small, and they keep the constant bit rate they opened with. `vaapi-egl`, whose pictures do not pass through the CPU, codes both AVC444 views of every frame. Their sharpening is untried on a GPU; an encoder that padded every picture to its share would run each sharpening to its 60 passes.
 * The rate control reads the round trips of acknowledged frames, the client's queue and TCP's retransmissions. On a link that is slow but not filling, it keeps its rate, and the acknowledgements alone bound the delay to the frames in flight. With the acknowledgements suspended, a frame counts as taken once TCP has sent it, so a client that decodes slowly is not seen, and over the UDP tunnel the frames are bounded only by what the tunnel holds.
 * Revoking a credential ends the user's connections but not the session, which a new enrolment finds again.
+* At 2992x1692 the Lenovo sends some 20 pictures a second of a scrolled page, where 30 are asked for, and its encoder alone takes 36 ms a picture there. The private session's labwc draws with Pixman into shared memory, so the CPU converts and uploads each changed picture. Capture by DMA-BUF from labwc on GLES2, converted on the GPU, would remove both and is not done.
 
 ## Tests
 
