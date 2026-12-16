@@ -492,6 +492,21 @@ int fuse_path(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
     return 0;
 }
 
+/** The umask of the caller, which a creation sends the daemon. */
+static uint32_t caller_umask(void)
+{
+    return current_proc && current_proc->fs ? current_proc->fs->umask & 0777u : 0u;
+}
+
+/** The mode a creation of `mode` gives the daemon: the type and the bits
+ * the caller's umask leaves, since the mount takes modes unmasked
+ * (`sb_posixacl`) and the kernel masks them for the daemon, as Linux's FUSE
+ * does when the daemon has not taken FUSE_DONT_MASK. */
+static uint32_t masked(uint32_t mode)
+{
+    return mode & ~caller_umask();
+}
+
 int fuse_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, uint32_t rdev,
                void **node)
 {
@@ -503,8 +518,9 @@ int fuse_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
     if (rc != 0) {
         return rc;
     }
-    in[0] = mode;
+    in[0] = masked(mode);
     in[1] = rdev;
+    in[2] = caller_umask();
     args.in = in;
     args.len = fuse_conn_minor(d->fs->conn) < 12 ? 8u : sizeof(in);
     args.data = name;
@@ -513,10 +529,11 @@ int fuse_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
     return entry_call(mnt, d, FUSE_MKNOD, &args, name, node);
 }
 
-/** Make and open a regular file with CREATE, keeping the daemon's handle on
- * the new node for the open that follows (`fuse_made_keep`), and the name
- * in the cache. 0 with the node held in `*node`, or a negative errno, ENOSYS
- * when the daemon has no CREATE. */
+/** Make and open a regular file with CREATE, or a file with no name with
+ * TMPFILE for a NULL `name`, keeping the daemon's handle on the new node
+ * for the open that follows (`fuse_made_keep`), and the name in the cache.
+ * 0 with the node held in `*node`, or a negative errno, ENOSYS when the
+ * daemon has no such request. */
 static int create_open(struct vfs_mount *mnt, struct fuse_node *d, const char *name, uint32_t mode,
                        void **node)
 {
@@ -532,23 +549,26 @@ static int create_open(struct vfs_mount *mnt, struct fuse_node *d, const char *n
     int rc;
 
     k_memset(&in, 0, sizeof(in));
-    in.flags = FUSE_CREATE_ACCESS | FUSE_CREATE_NEW;
-    in.mode = (mode & 07777u) | FUSE_MODE_REG;
+    in.flags = name ? FUSE_CREATE_ACCESS | FUSE_CREATE_NEW : FUSE_CREATE_ACCESS | FUSE_O_TMPFILE;
+    in.mode = masked(mode & 07777u) | FUSE_MODE_REG;
+    in.umask = caller_umask();
     args.in = &in;
     args.len = sizeof(in);
-    args.data = name;
-    args.data_len = (uint32_t)k_strlen(name) + 1;
+    args.data = name ? name : "/";
+    args.data_len = (uint32_t)k_strlen(args.data) + 1;
     args.out = &out;
     args.min = sizeof(out);
     args.max = sizeof(out);
-    fuse_name_drop(d, name);
+    if (name) {
+        fuse_name_drop(d, name);
+    }
     epoch = d->fs->names_epoch;
-    rc = fuse_call(d->fs->conn, FUSE_CREATE, d->id, &args);
+    rc = fuse_call(d->fs->conn, name ? FUSE_CREATE : FUSE_TMPFILE, d->id, &args);
     d->attr_until = 0;
     if (rc < 0) {
         return rc;
     }
-    rc = fuse_take_entry(mnt, d, name, &out.entry, version, &made);
+    rc = fuse_take_entry(mnt, d, name ? name : "/", &out.entry, version, &made);
     if (rc < 0) {
         fuse_release_unheld(d->fs, out.entry.nodeid, out.open.fh);
         return rc == -ENOENT ? -EIO : rc;
@@ -558,10 +578,38 @@ static int create_open(struct vfs_mount *mnt, struct fuse_node *d, const char *n
         fuse_put(mnt, made);
         return rc;
     }
-    fuse_name_keep(d, name, made, fuse_expiry(out.entry.entry_valid, out.entry.entry_valid_nsec),
-                   epoch);
+    if (name) {
+        fuse_name_keep(d, name, made,
+                       fuse_expiry(out.entry.entry_valid, out.entry.entry_valid_nsec), epoch);
+    }
     *node = made;
     return 0;
+}
+
+/** O_TMPFILE with TMPFILE, as Linux's `fuse_tmpfile`: EOPNOTSUPP once the
+ * daemon has answered ENOSYS. Whether a link may name the file is the
+ * daemon's to judge. */
+int fuse_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int linkable, void **node)
+{
+    struct fuse_node *d = dir ? dir : mnt->root;
+    int rc = fuse_permission(d->fs);
+
+    (void)linkable;
+    if (rc == 0) {
+        rc = fuse_conn_ready(d->fs->conn);
+    }
+    if (rc != 0) {
+        return rc;
+    }
+    if (d->fs->no_tmpfile || fuse_conn_minor(d->fs->conn) < 37) {
+        return -EOPNOTSUPP;
+    }
+    rc = create_open(mnt, d, NULL, mode, node);
+    if (rc == -ENOSYS) {
+        d->fs->no_tmpfile = 1;
+        return -EOPNOTSUPP;
+    }
+    return rc;
 }
 
 /**
@@ -598,7 +646,8 @@ int fuse_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
     struct fuse_args args = {0};
     uint32_t in[2] = {0, 0};
 
-    in[0] = mode & 07777u;
+    in[0] = masked(mode & 07777u);
+    in[1] = caller_umask();
     args.in = in;
     args.len = sizeof(in);
     args.data = name;

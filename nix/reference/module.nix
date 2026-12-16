@@ -33,8 +33,8 @@
       "-device intel-hda"
       "-device hda-duplex,audiodev=sound"
     ];
-    # A tmpfiles line from run.sh that writes the key it logs in with, under
-    # the one name of a credential from which tmpfiles reads lines.
+    # tmpfiles lines from run.sh, for the key it logs in with and the time
+    # zone, under the one name of a credential from which tmpfiles reads lines.
     credentials."tmpfiles.extra".source = "./tmpfiles";
   };
 

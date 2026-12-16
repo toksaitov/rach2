@@ -10,9 +10,11 @@ NIX_MODULES = [ ]
 NIX_ROOT_SIZE = 4G
 # The generation of nix/systemd/console.nix and the disk that boots it.
 NIX_CONSOLE = build/nix/console
+# The disk that starts the system with its desktop.
+NIX_DESKTOP = build/nix/desktop
 
 .PHONY: nix-system nix-root nix-boot-check nix-systemd-check nix-generations-check \
-        nix-x86_64
+        nix-desktop nix-x86_64
 nix-x86_64:
 	@[ "$(ARCH)" = x86_64 ] || { echo "nix-system: needs ARCH=x86_64" >&2; exit 2; }
 
@@ -45,6 +47,14 @@ nix-systemd-check: nix-x86_64 nix-init rach2
 	    sh tests/system/systemd/mkdisk.sh $(ARCH_BUILD)/nix-init/nix-init "$$new" \
 	        $(NIX_CONSOLE).disk && echo "$$new" > $(NIX_CONSOLE).made; }
 	python3 -I tests/system/systemd/check.py $(NIX_CONSOLE).disk $(NIX_CASES)
+
+# The disk of the system with its desktop, which tests/system/installed-desktop
+# boots, written anew when Nix has built another generation.
+nix-desktop: nix-system nix-init rach2
+	new=$$(readlink -f $(NIX_SYSTEM)); \
+	[ "$$(cat $(NIX_DESKTOP).made 2>/dev/null)" = "$$new" ] && [ -e $(NIX_DESKTOP).disk ] || { \
+	    sh tests/system/systemd/mkdisk.sh $(ARCH_BUILD)/nix-init/nix-init "$$new" \
+	        $(NIX_DESKTOP).disk && echo "$$new" > $(NIX_DESKTOP).made; }
 
 # The real system on a disposable installed disk; needs Nix. NIX_CASES as above.
 nix-generations-check: nix-x86_64 nix-init rach2 $(E2FSCK_BIN) \

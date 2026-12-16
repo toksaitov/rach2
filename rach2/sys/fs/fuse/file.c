@@ -9,7 +9,10 @@
 #include "../../mm/usercopy.h"
 #include "../../rtc.h"
 
-#define FUSE_OPEN_PATH_FLAGS (00100u | 00200u | 00400u | 01000u)
+/* The open flags OPEN does not carry, O_CREAT, O_EXCL and O_NOCTTY in x86's
+ * numbering, and O_TRUNC, which it carries with FUSE_ATOMIC_O_TRUNC. */
+#define FUSE_OPEN_PATH_FLAGS (00100u | 00200u | 00400u)
+#define FUSE_O_TRUNC         01000u
 
 /* The bytes of records one READDIR or READDIRPLUS asks for, a page, as
  * Linux asks. */
@@ -34,6 +37,10 @@ struct fuse_dir {
  * or any directory, of the mount: the open succeeds with handle 0 and no
  * release, and the request is not sent again, as Linux's `fuse_file_open`
  * treats it and libfuse's FUSE_CAP_NO_OPEN daemons expect.
+ *
+ * A daemon that took FUSE_ATOMIC_O_TRUNC cuts the file itself at an OPEN
+ * with O_TRUNC, so the file is empty here from then on, and the open's
+ * truncation that follows sends no SETATTR (`fuse_truncate`).
  */
 int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
 {
@@ -44,6 +51,8 @@ int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
     struct fuse_open_out out;
     uint32_t in[2] = {0, 0};
     int dir = n->type == FUSE_MODE_DIR;
+    int cut = !dir && ((uint32_t)flags & FUSE_O_TRUNC) &&
+              (fuse_conn_flags(fs->conn, 0) & FUSE_ATOMIC_O_TRUNC);
     int *none = dir ? &fs->no_opendir : &fs->no_open;
     int rc = fuse_permission(fs);
 
@@ -60,7 +69,7 @@ int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
     if (!f) {
         return -ENOMEM;
     }
-    in[0] = (uint32_t)flags & ~FUSE_OPEN_PATH_FLAGS;
+    in[0] = (uint32_t)flags & ~(FUSE_OPEN_PATH_FLAGS | (cut ? 0u : FUSE_O_TRUNC));
     k_memset(&out, 0, sizeof(out));
     rc = -ENOSYS;
     if (!*none) {
@@ -82,9 +91,14 @@ int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
     }
     f->node = n;
     f->fh = out.fh;
-    f->flags = in[0];
+    f->flags = in[0] & ~FUSE_O_TRUNC;
     f->daemon_flags = f->no_release ? FUSE_OPEN_KEEP_CACHE : out.flags;
-    if (!dir && !(f->daemon_flags & FUSE_OPEN_KEEP_CACHE)) {
+    f->cut = cut && !f->no_release;
+    if (f->cut) {
+        n->attr.size = 0;
+        fuse_attr_changed(n);
+    }
+    if (!dir && (f->cut || !(f->daemon_flags & FUSE_OPEN_KEEP_CACHE))) {
         fuse_cache_drop(n, 0, 0);
     }
     fuse_hold(mnt, n);
@@ -271,6 +285,11 @@ int32_t fuse_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_
     return (int32_t)done;
 }
 
+int fuse_open_cut(void *handle)
+{
+    return ((struct fuse_file *)handle)->cut;
+}
+
 int fuse_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_times)
 {
     struct fuse_file *f = handle;
@@ -279,6 +298,10 @@ int fuse_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_
     int what = VFS_SET_SIZE;
 
     (void)mnt;
+    if (f->cut) {
+        f->cut = 0;
+        return 0;
+    }
     st.size = size;
     if (stamp_times) {
         rtc_realtime(&sec, &nsec);
@@ -369,6 +392,53 @@ void *fuse_handle_node(void *handle)
     struct fuse_file *f = handle;
 
     return f->node;
+}
+
+/* fallocate(2)'s modes FALLOCATE carries, as Linux's FUSE takes them. */
+#define FUSE_FALLOC_KEEP_SIZE  0x01u
+#define FUSE_FALLOC_PUNCH_HOLE 0x02u
+#define FUSE_FALLOC_ZERO_RANGE 0x10u
+
+int fuse_fallocate(struct vfs_mount *mnt, void *handle, uint32_t mode, uint64_t offset,
+                   uint64_t len)
+{
+    struct fuse_file *f = handle;
+    struct fuse_node *n = f->node;
+    struct fuse_fallocate_in in;
+    struct fuse_args args = {0};
+    int rc = fuse_permission(n->fs);
+
+    (void)mnt;
+    if (rc != 0) {
+        return rc;
+    }
+    if (n->fs->no_fallocate ||
+        (mode & ~(FUSE_FALLOC_KEEP_SIZE | FUSE_FALLOC_PUNCH_HOLE | FUSE_FALLOC_ZERO_RANGE))) {
+        return -EOPNOTSUPP;
+    }
+    k_memset(&in, 0, sizeof(in));
+    in.fh = f->fh;
+    in.offset = offset;
+    in.length = len;
+    in.mode = mode;
+    args.in = &in;
+    args.len = sizeof(in);
+    fuse_attr_changed(n);
+    rc = fuse_call(n->fs->conn, FUSE_FALLOCATE, n->id, &args);
+    if (rc == -ENOSYS) {
+        n->fs->no_fallocate = 1;
+        return -EOPNOTSUPP;
+    }
+    if (rc < 0) {
+        return rc;
+    }
+    if (mode & (FUSE_FALLOC_PUNCH_HOLE | FUSE_FALLOC_ZERO_RANGE)) {
+        fuse_cache_drop(n, offset, offset + len);
+    }
+    if (!(mode & FUSE_FALLOC_KEEP_SIZE) && offset + len > n->attr.size) {
+        n->attr.size = offset + len;
+    }
+    return 0;
 }
 
 void fuse_dir_free(struct fuse_file *f)

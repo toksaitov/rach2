@@ -53,13 +53,39 @@ let
     mkdir -p $out/share/themes
     cp -r $tree/usr/share/themes/Rach2 $out/share/themes/
     cp -r ${gnuXfce + "/root/usr/share/themes/Rach2"}/. $out/share/themes/Rach2/
-    # Debian's Adwaita inherits the full-colour icons that Adwaita moved to
-    # AdwaitaLegacy, such as the menu's categories, and NixOS's does not.
-    mkdir -p $out/share/icons/Rach2
-    printf '%s\n' '[Icon Theme]' 'Name=Rach2' \
-        'Comment=Adwaita with its legacy full-colour icons' \
-        'Inherits=Adwaita,AdwaitaLegacy,hicolor' 'Directories=' \
-        > $out/share/icons/Rach2/index.theme
+
+    # The icon theme Rach2: Adwaita, and the full-colour icons that Adwaita
+    # moved to AdwaitaLegacy, such as the menu's categories. GTK looks for
+    # every name of an icon, its symbolic one too, in each theme of the chain
+    # in turn, so for a name that Adwaita keeps only as symbolic it finds
+    # Adwaita's before AdwaitaLegacy's; the menu and Thunar's side pane draw
+    # such an icon as it is, dark on the dark theme. So Rach2 holds itself
+    # AdwaitaLegacy's icon of each name that Adwaita has no colour icon for.
+    adwaita=${pkgs.adwaita-icon-theme}/share/icons/Adwaita
+    legacy=${pkgs.adwaita-icon-theme-legacy}/share/icons/AdwaitaLegacy
+    icons=$out/share/icons/Rach2
+    find $adwaita \( -name '*.png' -o -name '*.svg' \) ! -name '*-symbolic.*' |
+        sed 's|.*/||; s|\.[^.]*$||' | sort -u > $TMPDIR/colour
+    # The directories that AdwaitaLegacy's index names; GTK skips the rest.
+    for dir in $(sed -n 's/^Directories=//p' $legacy/index.theme | tr , ' '); do
+        for f in $legacy/$dir/*.png; do
+            n=''${f##*/}
+            [ -e "$f" ] || continue
+            grep -qxF "''${n%.png}" $TMPDIR/colour && continue
+            mkdir -p $icons/$dir
+            ln -s $f $icons/$dir/
+        done
+    done
+    test -e $icons/32x32/legacy/preferences-desktop-locale.png
+    test ! -e $icons/32x32/places/user-home.png
+    dirs=$(cd $icons && find . -mindepth 2 -type d | sed 's|^\./||' | sort | paste -sd, -)
+    {
+        printf '%s\n' '[Icon Theme]' 'Name=Rach2' \
+            'Comment=Adwaita with its legacy full-colour icons' \
+            'Inherits=Adwaita,AdwaitaLegacy,hicolor' "Directories=$dirs" ""
+        # The sections of AdwaitaLegacy's directories, which name their sizes.
+        awk '/^\[/ { p = $0 != "[Icon Theme]" } p' $legacy/index.theme
+    } > $icons/index.theme
   '';
 
   # Xfce's panel, which takes the keyboard only once the pointer is on it, so
@@ -73,22 +99,64 @@ let
   });
 
   # The GNU root's panel less its Wi-Fi button, whose window this system
-  # does not have.
+  # does not have, and with the user menu's Switch User hidden, since no
+  # display manager serves it. The menu's items are the actions plugin's
+  # defaults of Xfce 4.20, in their order.
+  actions = lib.concatMapStrings (item: ''\n        <value type="string" value="${item}"/>'') [
+    "+lock-screen"
+    "-switch-user"
+    "+separator"
+    "+suspend"
+    "-hibernate"
+    "-hybrid-sleep"
+    "-separator"
+    "+shutdown"
+    "-restart"
+    "+separator"
+    "+logout"
+  ];
   panel = pkgs.runCommand "rach2-xfce-panel.xml" { } ''
     sed -e '/<value type="int" value="20"\/>/d' \
         -e '/<property name="plugin-20"/,/^    <\/property>/d' \
+        -e 's|^\(    <property name="plugin-10" type="string" value="actions"\)/>$|\1>\n      <property name="items" type="array">${actions}\n      </property>\n    </property>|' \
         ${defaults + "/xfce4/panel/default.xml"} > $out
     ! grep -q 'rach2-wifi' $out
+    grep -q '"-switch-user"' $out
   '';
 
-  # What comes first in the session's XDG_DATA_DIRS: a Mail Reader launcher
-  # marked hidden, which takes the place of xfce4-settings' by its id, since
-  # the system has no mail reader.
+  # What comes first in the session's XDG_DATA_DIRS: menu entries marked
+  # hidden, each of which takes the place of a package's by its id. The
+  # system has no mail reader. Xfce's settings of the keyboard, the mouse and
+  # accessibility work on X11 alone and open nothing in this Wayland session.
+  # Foot's client needs its server, which has no window of its own.
+  hidden = [
+    "foot-server"
+    "footclient"
+    "xfce-keyboard-settings"
+    "xfce-mouse-settings"
+    "xfce4-accessibility-settings"
+  ];
   data = pkgs.runCommand "rach2-xfce-data" { } ''
     mkdir -p $out/share/applications
     cp ${gnuDesktop + "/usr/share/rach2-desktop/applications/xfce4-mail-reader.desktop"} \
-        $out/share/applications/
+        $out/share/applications/xfce4-mail-reader.desktop
+    for id in ${lib.escapeShellArgs hidden}; do
+        printf '%s\n' '[Desktop Entry]' 'Type=Application' "Name=$id" 'Exec=false' \
+            'Hidden=true' > $out/share/applications/$id.desktop
+    done
   '';
+  # The Settings Manager's wrapper puts xfce4-settings' own entries before
+  # the session's, so it lists them all; it takes this menu, its own less
+  # the hidden entries in each of its submenus, from XDG_CONFIG_DIRS first.
+  settingsMenu =
+    let
+      files = lib.concatMapStrings (id: "<Filename>${id}.desktop</Filename>") hidden;
+    in
+    pkgs.runCommand "xfce-settings-manager.menu" { } ''
+      sed 's|</Menu>|<Exclude>${files}</Exclude></Menu>|' \
+          ${pkgs.xfce4-settings}/etc/xdg/menus/xfce-settings-manager.menu > $out
+      test "$(grep -c '<Exclude><Filename>' $out)" = "$(grep -c '<Menu>' $out)"
+    '';
 
   launcher = pkgs.writeShellScript "rach2-xfce" ''
     export XDG_DATA_DIRS="${data}/share''${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}"
@@ -286,6 +354,7 @@ in
           "xdg/rach2-xfce/labwc/autostart".source = defaults + "/labwc/autostart";
           "xdg/rach2-xfce/xfce4/panel/default.xml".source = panel;
           "xdg/rach2-xfce/xfce4/whiskermenu/defaults.rc".source = defaults + "/xfce4/whiskermenu/defaults.rc";
+          "xdg/rach2-xfce/menus/xfce-settings-manager.menu".source = settingsMenu;
           "xdg/rach2-xfce/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml".source =
             defaults + "/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml";
           "xdg/rach2-xfce/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml".text = ''
