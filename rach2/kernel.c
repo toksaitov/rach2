@@ -5347,6 +5347,7 @@ void kernel_main(const struct boot_info *boot)
     }
 
     debug_shell_is_home = true;
+    klog_boot_progress_end();
     while (1) {
         const char *banner =
             rescue_mode ? "Kernel debug shell active (rescue mode)." : "Kernel debug shell active.";
