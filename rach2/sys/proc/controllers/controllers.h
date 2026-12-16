@@ -1,0 +1,44 @@
+/* The cgroup controllers' shared helpers for their files. */
+#ifndef RACH2_CONTROLLERS_H
+#define RACH2_CONTROLLERS_H
+
+#include "../../lib/kint.h"
+#include "../cgroup/cgroup.h"
+
+/* The value of a limit set to "max". */
+#define CTL_MAX (~(uint64_t)0)
+
+/* A read of generated text: the slice of it at `skip` that fits `left`. */
+struct ctl_text {
+    char *buf;
+    uint32_t left;
+    uint32_t used;
+    uint64_t skip;
+};
+
+/** Start a read of `count` bytes at `offset` into the kernel buffer `buf`. */
+void ctl_text_init(struct ctl_text *t, void *buf, uint32_t count, uint64_t offset);
+
+/** Append the part of `s` the read asks for. */
+void ctl_put(struct ctl_text *t, const char *s);
+
+/** Append `n` in decimal. */
+void ctl_num(struct ctl_text *t, uint64_t n);
+
+/** Append "max" for CTL_MAX, else `n`, and a newline. */
+void ctl_max(struct ctl_text *t, uint64_t n);
+
+/** Append "KEY N\n". */
+void ctl_pair(struct ctl_text *t, const char *key, uint64_t n);
+
+/**
+ * Read a limit as a cgroup file takes it: "max", or an unsigned decimal
+ * number, with at most one newline after either. 0 with the value in `*out`,
+ * CTL_MAX for "max", or -EINVAL.
+ */
+int ctl_parse_max(const char *s, uint32_t len, uint64_t *out);
+
+/** Register the process controller (pids.c). */
+int pids_register(void);
+
+#endif
