@@ -13,9 +13,9 @@ gives the candidate the root image, boots the new system, waits for its checks
 and commits it. What that start writes is in DIR/console. The disk is made
 anew by each run, in some three minutes. Each PATH, a path of this computer's
 store, is put into the machine's with all it needs, so that prepare.sh has not
-to fetch it there: the system that `nix-build nix/system -A toplevel --arg
-modules '[ ./tests/fixtures/user-test/machine/qemu.nix ]'` builds saves it the
-programs.
+to fetch or build it there: the systems that `nix-build
+tests/fixtures/user-test/machine/systems.nix` builds save it the programs and
+the builds of U3 and U4.
 
 It needs `make ARCH=x86_64 nix-system nix-init rach2
 build/x86_64/images/installer-test.disk build/x86_64/vendor/e2fsprogs/e2fsck`,
@@ -40,10 +40,10 @@ import check as generations  # noqa: E402  pylint: disable=wrong-import-position
 
 IMAGES = os.path.join(generations.BUILD, "images")
 SYSTEM = os.path.join(REPO, "build/nix/system")
-# The data partition's size, with which less than 4 GiB above the space
-# check's reserve is free once the programs of machine/qemu.nix are in, so
-# that a request for 4.6 GiB is refused.
-DATA_MIB = 18 * 1024
+# The data partition's size, with which less than 4.6 GiB above the space
+# check's reserve is free once the programs of machine/qemu.nix are in, after a
+# collection of garbage too, so that a request for that much is refused.
+DATA_MIB = 35 * 512
 
 
 def menu(work):

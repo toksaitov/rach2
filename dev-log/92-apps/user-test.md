@@ -28,24 +28,27 @@ Three accounts are used: `desktop` sits at the machine, `second` is another ordi
 
 ### QEMU on WSL (#6208)
 
-* The machine: the installed system of the branch's head on a disk of its own, which starts through its own GRUB, under KVM, with 4 processors, 8 GiB of memory, `virtio-vga`, sound, and user networking that reaches the outside and gives the machine's ports 22, 3389 and 8080 to 127.0.0.1 on the host. [disk.py](../../tests/fixtures/user-test/disk.py) makes the disk in some three minutes, with the half's programs in its store, and `run.sh` of `tests/system/installed-desktop/` starts and drives the machine:
+* The machine: the installed system of the branch's head on a disk of its own, which starts through its own GRUB, under KVM, with 4 processors, 8 GiB of memory, `virtio-vga`, sound, and user networking that reaches the outside and gives the machine's ports 22, 3389 and 8080 to 127.0.0.1 on the host and the test's control server of U7 to the machine. [disk.py](../../tests/fixtures/user-test/disk.py) makes the disk in some three minutes, with the half's programs and the systems of U3 and U4 in its store, and `run.sh` of `tests/system/installed-desktop/` starts and drives the machine:
 
 ```sh
 make ARCH=x86_64 nix-system nix-init rach2 \
-    build/x86_64/images/installer-test.disk build/x86_64/vendor/e2fsprogs/e2fsck
-nix-build nix/system -A toplevel -o build/user-test/programs \
-    --arg modules '[ ./tests/fixtures/user-test/machine/qemu.nix ]'
-export RACH2_DESKTOP=$PWD/build/user-test/machine RACH2_DESKTOP_FORWARD="3389 8080"
-export RACH2_DESKTOP_DISK=$RACH2_DESKTOP/installed.disk
-python3 -I tests/fixtures/user-test/disk.py $RACH2_DESKTOP build/user-test/programs
+    build/x86_64/images/installer-test.disk build/x86_64/vendor/e2fsprogs/e2fsck \
+    build/tests/system/tailscale/tailnet
+nix-build tests/fixtures/user-test/machine/systems.nix -o build/user-test/system
+export RACH2_DESKTOP=$PWD/build/user-test/machine
+export RACH2_DESKTOP_INSTALLED=$RACH2_DESKTOP/installed.disk
+tailnet=$PWD/build/tests/system/tailscale/tailnet
+net=hostfwd=tcp:127.0.0.1:3389-:3389,hostfwd=tcp:127.0.0.1:8080-:8080
+net="$net,guestfwd=tcp:10.0.2.100:443-cmd:$tailnet pipe 18443"
+export RACH2_DESKTOP_NET="$net,guestfwd=tcp:10.0.2.100:8443-cmd:$tailnet pipe 18444"
+python3 -I tests/fixtures/user-test/disk.py $RACH2_DESKTOP build/user-test/system*
 sh tests/system/installed-desktop/run.sh start
 ```
 
-* Its disk: once the programs are in, less than 4 GiB above the reserve is free, so that U2's last step asks for more than fits.
+* Its disk: once the programs are in, less than 4.6 GiB above the reserve is free, so that U2's last step asks for more than fits.
 * Keys and pointer go through QMP, the screen comes by `screendump`. `nix/reference/run.sh` does both, with its `keys`, `type`, `click` and `shot`, for any QEMU whose QMP socket is the file `qmp` in the directory that `RACH2_REFERENCE` names (#6110). `type` takes ASCII alone: Russian and Kyrgyz are typed by `keys`, after Alt+Shift. Look before typing: the menu opens some seconds after the desktop is drawn, and a program takes keys once its window is there. The first click on an icon at the edge of a file manager's window scrolls it, so bring it into full view before a double click.
 * Read a line before pressing Enter. The testing host now and then holds a whole guest for a second or more (#6200), and QEMU keeps only 16 events of the keyboard, so that keys typed meanwhile are lost. It comes most when another guest works hard, so nothing else of the tester's runs during the hour.
 * A picture holds the machine for a quarter of a second: take none while something is timed. QMP serves one program at a time.
-* A login on the machine's serial line takes the screen from the desktop, which then stands still. `loginctl list-sessions` names the desktop's session, and `loginctl activate` gives the screen back. SSH does no such thing.
 * The remote desktop's client runs on the host, as [rdp/measure](../../rdp/measure/Readme.md) describes under "A client to use by hand".
 
 ### The Lenovo (#6209)
@@ -57,10 +60,10 @@ sh tests/system/installed-desktop/run.sh start
 
 ### Before the hour
 
-The tester does this before the clock starts. [prepare.sh](../../tests/fixtures/user-test/prepare.sh) does all of it but what it names at its end, from the tester's side, in some four minutes where the programs are there already:
+The tester does this before the clock starts. [prepare.sh](../../tests/fixtures/user-test/prepare.sh) does all of it but what it names at its end, from the tester's side, in some four minutes in the reference where the programs are there already, and in 16 to 24 minutes on Rach2 in QEMU, most of them in the switch and the catalogues (#6321):
 
 ```sh
-sh tests/fixtures/user-test/prepare.sh qemu ssh -i KEY -p PORT root@127.0.0.1
+sh tests/fixtures/user-test/prepare.sh qemu sh tests/system/installed-desktop/run.sh ssh
 sh tests/fixtures/user-test/prepare.sh lenovo ssh -i KEY root@LENOVO
 ```
 
@@ -68,7 +71,7 @@ Its header says what the machine must have. A run that stops is repeated whole. 
 
 * The half's programs, none of them started, the account `second` and Docker, in the system's configuration. QEMU: VS Code, LibreOffice, Java 8 and 25, Telegram, Slack and pip. The Lenovo: IDEA, Rider, CLion and what they build with, VLC, Blender, Prism, Unity Hub, ChatGPT, Claude and Steam. In `desktop`'s own profile: `sshfs`, and in QEMU `git`, `gcc` and `gnumake`.
 * The test's files, which [make.sh](../../tests/fixtures/user-test/Readme.md) makes, in `~/user-test` of `desktop`, `container/` in `test`'s home, and `clip.mp4` in `second`'s.
-* A password of this round for each of the three accounts, and another of `second`'s for the remote desktop, `second-rdp`, with which it is enrolled where the machine has the RDP server. They are in `build/flow/user-test/passwords` on the tester's side, and go nowhere else, least of all into a comment. Their hashes are in `/root/user-test` on the machine, for U4.
+* A password of this round for each of the three accounts, and another of `second`'s for the remote desktop, `second-rdp`, with which it is enrolled. They are in `build/flow/user-test/passwords` on the tester's side, and go nowhere else, least of all into a comment. Their hashes are in `/root/user-test` on the machine, for U4.
 * A key with which `desktop` reaches `second` over SSH. The first connection still asks whether to trust `localhost`.
 * What the scenarios would download: the two catalogues of U2 for `desktop`, and the second one for `second`, since each account keeps its own; the systems of U3 and U4, built and not switched to; BusyBox's image for Docker; and in QEMU Prism's AppImage in `~/user-test`.
 
@@ -130,16 +133,16 @@ Each scenario names its pictures. They are files `build/user-test/ROUND/HALF/NAM
 
 ### U2: a program for one user
 
-Q, as `desktop` in the desktop's terminal. The old catalogue stands for the one a user had half a year ago. Where the package manager's page gives a user other commands, use those and name them in the round.
+Q, as `desktop` in the desktop's terminal, by the steps of packages(7), the package manager's page. The old catalogue stands for the one a user had half a year ago.
 
 * Steps:
   1. `nix registry add nixpkgs github:NixOS/nixpkgs/ac62194c3917d5f474c1a844b6fd6da2db95077d`, then `nix profile add nixpkgs#geany`. Start Geany from the menu and read Help, About; its first message at the bottom names the version too.
   2. With that window open, `nix registry remove nixpkgs` and `nix profile upgrade geany`. Click into the open window's text and type, then start Geany again from the menu and read About.
   3. `nix profile rollback`, and read About in a new window.
-  4. As `second`, over `ssh second@localhost`: `geany --version`, then `nix profile add nixpkgs#geany` and `geany --version`.
+  4. As `second`, over `ssh second@localhost`, which asks once whether to trust the machine: `geany --version`, then `nix profile add nixpkgs#geany` and `geany --version`.
   5. As `desktop`, `nix profile remove geany`. As `second`, `geany --version` again.
-  6. As `desktop`, `nix profile wipe-history`, since the earlier versions of a profile keep their programs. As the administrator, collect what nobody uses any more, as the package manager's page says, with `df -h /nix` before and after: once with the first window still open, and once after closing it.
-  7. As `desktop`, ask for `nixpkgs#sage`, which takes 4.6 GiB, by the command the page gives for an installation within the space.
+  6. As `desktop`, `nix profile wipe-history`, since the earlier versions of a profile keep their programs. As the administrator, `nix-collect-garbage`, with `df -h /nix` before and after: once with the first window still open, and once after closing it.
+  7. As `desktop`, `rach2-profile add nixpkgs#sage`, which takes 4.6 GiB.
 * Sees: the installation shows its progress and ends without root's password. Geany is in the menu within seconds, with no new login, and is 2.0; after the update 2.1, while the old window goes on working; after the rollback 2.0. `second` has no Geany until that account installs it, in seconds and with nothing downloaded, and keeps it when `desktop` removes it. Collecting breaks no program in use: Geany 2.0 goes on while its window is open, and its space comes back once it is closed. The last request is refused within a minute and before anything is downloaded, with the volume, what is needed and what is free.
 * Time: each command.
 * Pictures: `u2-old`, `u2-updated` (both windows), `u2-refused`.
@@ -152,7 +155,7 @@ Q. The administrator's configuration is `/etc/nixos/configuration.nix`, and the 
   1. As the administrator, add `system/mines.nix` to the configuration and `nixos-rebuild switch`, with `desktop`'s session open and a text editor in it with an unsaved line. Open the menu as `desktop`.
   2. Restart, log in, open Mines.
   3. Return to the previous system: `rach2-generation rollback && reboot`. Log in and open the menu.
-  4. In the configuration, put `system/broken.nix` in the place of `system/mines.nix`, `nixos-rebuild boot && reboot`, and touch nothing. At the login window log in and, as the administrator, read `rach2-generation status`. Then take `system/broken.nix` out of the configuration again.
+  4. In the configuration, put `system/broken.nix` in the place of `system/mines.nix`, `nixos-rebuild boot && reboot`, and touch nothing for some four minutes: the new system shows its login window too while its checks run, which give it three minutes, and then the machine restarts by itself. At the login window after that log in and, as the administrator, read `rach2-generation status`. Then take `system/broken.nix` out of the configuration again.
 * Sees: the switch says what it changes and ends in a plain success. Mines is in every user's menu, the open session and its unsaved line are untouched, and the choice holds over the restart. The return takes Mines out again and leaves the users' files and their own programs. The system that cannot be reached is given up without a hand at the keyboard: the machine is back at the login window of the system before it, and `rach2-generation status` says that the new one failed.
 * Time: the switch; the return; the failed start to the old system's login window.
 * Pictures: `u3-mines`, `u3-returned`, `u3-after-failure`.
@@ -167,19 +170,37 @@ Q. `rach2.root.inMemory` makes the root again at each start. `nix/Readme.md` say
 
 ### U5: Russian, Kyrgyz and the keyboards
 
-* Steps: as `desktop`, choose Russian in the menu's Language, log out, log in. Open the panel's menu and the file manager. Open a text editor, switch the keyboards with Alt+Shift, and type the two lines of `text.utf8`, Kyrgyz and Russian. Save under a Russian file name and open it again from the file manager. Q: then choose Kyrgyz and log in once more, and open LibreOffice and VS Code for a look at their menus. L: stay in Russian, in which U13 to U20 open.
+* Steps: as `desktop`, choose Russian in the menu's Language, log out, log in. Open the panel's menu and the file manager. Open a text editor, switch the keyboards with Alt+Shift, which goes from English to Russian, to Kyrgyz and back to English, and type the two lines of `text.utf8`, Kyrgyz and Russian. Save under a Russian file name and open it again from the file manager. Q: then choose Kyrgyz and log in once more, and open LibreOffice and VS Code for a look at their menus. L: stay in Russian, in which U13 to U20 open.
 * Sees: the desktop's own menus in the chosen language after the new login, with Russian where Kyrgyz is missing, and no boxes in place of letters. Of the desktop only GTK has Kyrgyz: a Kyrgyz session is Russian but for such words as the one for Name in a window that saves. The panel or the typing shows which keyboard is on. Both lines are right, the three letters that Kyrgyz adds among them. The file's name and text come back. Each program shows the languages that its page under `nix/apps/` records for it. LibreOffice follows a Russian session by itself; VS Code is English until the account installs the Russian extension that its page names.
 * Pictures: `u5-ru-menu`, `u5-ky-menu` (Q), `u5-typed`.
 
 ### U6: a directory of another account, mounted by a user
 
-* Steps: as `desktop`, in the terminal, `mkdir /tmp/second-files && sshfs second@localhost: /tmp/second-files`. Open the directory in the file manager, copy a file in, open it, rename it. As `second`, over `ssh second@localhost`, `ls -l` at home, then `ls /tmp/second-files`. As `desktop`, `fusermount3 -u /tmp/second-files`. Q: then make Prism's AppImage executable in the file manager's Properties, Permissions, and start it by a double click. Close its setup window, and then the main window that follows it.
+* Steps: as `desktop`, in the terminal, `mkdir /tmp/second-files && sshfs second@localhost: /tmp/second-files`. Open the directory in the file manager, which shows the mount after a reload (F5) if its window was open on the directory before, copy a file in, open it, rename it. As `second`, over `ssh second@localhost`, `ls -l` at home, then `ls /tmp/second-files`. As `desktop`, `fusermount3 -u /tmp/second-files`. Q: then make Prism's AppImage executable in the file manager's Properties, Permissions, and start it by a double click. Close its setup window, and then the main window that follows it.
 * Sees: the mount needs no root. The other account's files show in the file manager like any others, and the copy is there for `second` at home. `second` cannot look through `desktop`'s mount. After the unmount the directory is empty, and nothing hangs. The AppImage opens its window in seconds, and `mount` shows its mount under `/tmp` until the last of its windows has closed.
 * Pictures: `u6-files`, `u6-appimage` (Q).
 
 ### U7: into the machine over Tailscale and SSH
 
-* Steps, Q: join the machine to the test's own control server, as Tailscale's page (#6197) says, with a second node on the host. From that node, `ssh test@NAME` by the machine's name. There: `systemctl status tailscaled`, `systemctl restart tailscaled`, and `ping` the other node. From the machine, open a site by name.
+* Steps, Q: start the test's own control server on the host and join the machine to it. `tailnet` is the server, its relay and a second node, `allowed`, in one program, which prints `tailnet: ready`, and SIGTERM ends it:
+
+```sh
+mkdir -p build/user-test/tailnet
+RACH2_TAILNET_MAGICDNS=1 $tailnet serve build/user-test/tailnet 18443 18444 18445 18446 18447
+```
+
+  and beside it:
+
+```sh
+run=tests/system/installed-desktop/run.sh
+sh $run ssh 'cat > /var/lib/tailscale/test-ca.pem' < build/user-test/tailnet/ca.pem
+sh $run ssh 'umask 077; cat > /run/authkey' < build/user-test/tailnet/authkey
+sh $run ssh 'systemctl restart tailscaled && tailscale up --login-server=https://10.0.2.100 \
+    --auth-key=file:/run/authkey --hostname=rach2 --timeout=30s; rm /run/authkey'
+ssh -i krffs/rach2_test_ed25519 -p 18446 test@127.0.0.1
+```
+
+  The last line is a login from `allowed`, which carries its port 18446 to port 22 of the machine over the tailnet. In it: `systemctl status tailscaled`, as the administrator `systemctl restart tailscaled`, `tailscale status`, and `ping -c 3 allowed`. From the machine's Firefox, open `http://allowed/` and a site outside by name.
 * Steps, L: from the Mac, `ssh` to LENOVO, by its Tailscale name if the owner has approved the device, otherwise over the local network, which the round says. There: `systemctl --failed`, `systemctl restart` of a service of the desktop's choice, `journalctl -b -p err`.
 * Sees: the login by name, at once. The session stays open over the daemon's restart and goes on within seconds. Names of the site and of the outside both resolve, before and after. The journal shows no error that repeats.
 * Pictures: `u7-tailscale` (Q), `u7-ssh` (L), of the terminal, with no address in it.
@@ -199,7 +220,7 @@ At a login window with nobody logged in. The account is `second`, with the passw
 * Sees: the wrong password gets no picture of any desktop. The right one gets a whole desktop within seconds, though nobody ever logged in at the machine, and the machine's own screen still shows the login window and nothing of `second`'s. Letters follow the keys. A moved window and a scrolled page may blur over the poor line and are sharp when they stop; nothing stays torn or grey. The second connection finds the same windows and the unsaved line. On the Lenovo the server's journal says that the GPU encoded, the clip is smooth and its sound arrives; in QEMU it says that software did. The logout ends the connection and leaves the login window.
 * Time: connection to desktop, each time; the two medians of `rdp-measure` and its freezes over a second.
 * Pictures: `u8-refused`, `u8-remote`, `u8-local-screen`, `u8-returned`.
-* Tried in #6300 with the desktop that the server has until #6203 (#6255) joins a real one to it, a page of text in memory: steps 1, 2 and 4 to 7, with Ctrl+C for the copy and Ctrl+Shift+Q for the log out. The desktop came in 1.4 s over the poor line and 0.4 s over the good one, and a letter took 108 ms and 44 ms. Not tried: the windows, the scrolling, the desktop's menu and the line of the journal that names the GPU or the software.
+* Tried in #6300, when the server had a page of text for a desktop: steps 1, 2 and 4 to 7, with Ctrl+C for the copy and Ctrl+Shift+Q for the log out. The desktop came in 1.4 s over the poor line and 0.4 s over the good one, and a letter took 108 ms and 44 ms. Not tried: the windows, the scrolling, the desktop's menu and the line of the journal that names the GPU or the software.
 
 ### U9: a container
 
@@ -228,7 +249,7 @@ Q.
 
 Q.
 
-* Steps: start Writer from the menu and go through the first start's welcome with Next, Next and Close; Calc has a tip to close too, and Impress a choice of templates. Type the two lines of `text.utf8`, make the first bold with the toolbar's button, save as `user-test.odt` in Documents, and export it as a PDF. Start Calc, enter 5, 12 and 25 in A1 to A3 and `=SUM(A1:A3)` in A4, then change A3 to 26, and save. Start Impress, give one slide a title, save, and show it with F5. Maximize Writer, press Ctrl+Shift+S and type a name without a click, then Escape; maximize Impress, press F5, then Escape. Close all three. Open the four files from the file manager by a double click.
+* Steps: start Writer from the menu and go through the first start's welcome with Next, Next and Close; Calc has a tip to close too, and Impress a choice of templates. Type the two lines of `text.utf8`, make the first bold with the toolbar's button, save as `user-test.odt` in Documents, and export it as a PDF. Start Calc, enter 5, 12 and 25 in A1 to A3, and in A4 their sum by the sum button beside the input line, since `=SUM(A1:A3)` is known in an English session only: the functions' names follow the session's language. Then change A3 to 26, and save. Start Impress, give one slide a title, save, and show it with F5. Maximize Writer, press Ctrl+Shift+S and type a name without a click, then Escape; maximize Impress, press F5, then Escape. Close all three. Open the four files from the file manager by a double click.
 * Sees: every button of the toolbars can be told from the toolbar. The name goes into the dialog. A4 shows 42, then 43 by itself. The slide fills the screen, and Esc leaves it. Each file opens in its program as it was saved, the bold line and both languages with it. The PDF shows the same page, and its text can be selected.
 * Time: menu to Writer's window.
 * Pictures: `u11-writer`, `u11-calc`, `u11-impress`, `u11-pdf`.
