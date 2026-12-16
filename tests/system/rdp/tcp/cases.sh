@@ -245,6 +245,26 @@ serve() {
     start_server
 }
 
+# desktop_state: the memory desktop's state file of the case's user, in the
+# runtime directory that rdpd gives its session: /run/user/UID when rdpd runs
+# as root and the user owns that, and otherwise runtime-UID in its own.
+desktop_state() {
+    uid=$(id -u "$PUSER") || return 1
+    dir=$C/run/runtime-$uid
+    if [ "$(id -u)" = 0 ] && [ -d "/run/user/$uid" ] &&
+        [ "$(stat -c %u "/run/user/$uid")" = "$uid" ]; then
+        dir=/run/user/$uid
+    fi
+    printf '%s/rdp-memory.state\n' "$dir"
+}
+
+# fresh_state MARK: set state to the desktop's state file, which must have
+# been written after the file MARK was made, or say why not and fail.
+fresh_state() {
+    state=$(desktop_state) || why "the case's user has no number" || return 1
+    [ "$state" -nt "$1" ] || why "the desktop wrote no state during the connection: $state"
+}
+
 # no_desktop: rdpd started no session and attached no connection.
 no_desktop() {
     ! logged ': started for ' && ! logged 'attached to'
@@ -325,24 +345,22 @@ case_microphone() {
         why "the server opened the microphone without the permission; see denied.log" ||
         return 1
     cred allow "$PUSER" microphone || why "rdp-cred cannot allow the microphone" || return 1
+    touch "$C/mic.mark"
     probe allowed.log "/sound:sys:probe /microphone:sys:probe" -e "frame" -e "mic" ||
         why "the server did not take the microphone; see allowed.log" || return 1
-    state=$(find "$C/run" -name rdp-memory.state 2>/dev/null | head -1)
-    if [ -n "$state" ]; then
-        grep -q '^microphone [1-9]' "$state" || why "the desktop got no sound from the microphone"
-    fi
+    fresh_state "$C/mic.mark" || return 1
+    grep -q '^microphone [1-9]' "$state" || why "the desktop got no sound from the microphone"
 }
 
 case_resize() {
     serve || return 1
+    touch "$C/resize.mark"
     probe resize.log "" -e "frame" -e "resize 800 601" -e "size 800 600" -e "wait 500" \
         -e "click 700 500" -e "pixel 700 500 e03030" -e "pixel 790 10 2f4f6f" \
         -e "resize 800 600 150" -e "wait 500" ||
         why "the resize went wrong; see resize.log" || return 1
-    state=$(find "$C/run" -name rdp-memory.state 2>/dev/null | head -1)
-    if [ -n "$state" ]; then
-        grep -q '^scale 150$' "$state" || why "a change of the scale alone did not reach the desktop"
-    fi
+    fresh_state "$C/resize.mark" || return 1
+    grep -q '^scale 150$' "$state" || why "a change of the scale alone did not reach the desktop"
 }
 
 case_codecs() {
