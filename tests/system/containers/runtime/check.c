@@ -66,10 +66,12 @@ static const char config[] =
     "  \"resources\": {\"devices\": [{\"allow\": false, \"access\": \"rwm\"}]},\n"
     "  \"namespaces\": [{\"type\": \"pid\"}, {\"type\": \"network\"}, {\"type\": \"ipc\"},\n"
     "   {\"type\": \"uts\"}, {\"type\": \"mount\"}, {\"type\": \"cgroup\"}],\n"
-    "  \"maskedPaths\": [\"/proc/acpi\", \"/proc/asound\", \"/proc/kcore\", \"/proc/keys\",\n"
-    "   \"/proc/latency_stats\", \"/proc/timer_list\", \"/proc/timer_stats\", "
-    "\"/proc/sched_debug\",\n"
-    "   \"/sys/firmware\", \"/proc/scsi\"],\n"
+    "  \"maskedPaths\": [\"/proc/asound\", \"/proc/acpi\", \"/proc/interrupts\", "
+    "\"/proc/kcore\",\n"
+    "   \"/proc/keys\", \"/proc/latency_stats\", \"/proc/timer_list\", "
+    "\"/proc/timer_stats\",\n"
+    "   \"/proc/sched_debug\", \"/proc/scsi\", \"/sys/firmware\", "
+    "\"/sys/devices/virtual/powercap\"],\n"
     "  \"readonlyPaths\": [\"/proc/bus\", \"/proc/fs\", \"/proc/irq\", \"/proc/sys\",\n"
     "   \"/proc/sysrq-trigger\"]}}\n";
 

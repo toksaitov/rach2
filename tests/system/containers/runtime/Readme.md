@@ -17,12 +17,12 @@ Measured on 2026-12-16: every part passes on both architectures, in under two se
 
 ## Design
 
-Each part writes a bundle under `/run/bundles` from the configuration `runc spec` writes, with the root `/ctr` read-only, the host name `ctr`, the cgroup `rach2-runtime/NAME`, new PID, network, IPC, UTS, mount and cgroup namespaces, and that configuration's masked and read-only paths. The parts, in order:
+Each part writes a bundle under `/run/bundles` from the configuration `runc spec` writes, with the root `/ctr` read-only, the host name `ctr`, the cgroup `rach2-runtime/NAME`, new PID, network, IPC, UTS, mount and cgroup namespaces, and that configuration's read-only paths and Docker's masked ones, which add `/proc/interrupts` and `/sys/devices/virtual/powercap` to its own. The parts, in order:
 
 * user: uid and gid 1000, the extra groups 5 and 1234, the umask 027, and no capability left after the exec, as on Linux for a user other than root.
 * capabilities: runc's default three, bounding, permitted and effective alike, none ambient or inheritable, `no_new_privs`, and refusals of what the set leaves out: `sethostname`, `mknod`, `fchown`, `setuid`, raising a capability by `capset` or as ambient, and dropping one from the bounding set. Port 80 binds.
 * namespaces: process 1 with no parent, `/proc` with the container's processes alone, the host name `ctr` while the host keeps its own, `/proc/self/cgroup` at the namespace's root, and a child's SIGTERM and SIGKILL to process 1 ignored.
-* mounts: every line of `/proc/self/mountinfo` is a mount the configuration makes; the root and the cgroup tree are read-only, so are `/proc/sys` and `/proc/sysrq-trigger`, `/proc/kcore` and `/proc/acpi` are masked, and `mount` and `umount` are refused. The host's table keeps its length.
+* mounts: every line of `/proc/self/mountinfo` is a mount the configuration makes; the root and the cgroup tree are read-only, so are `/proc/sys` and `/proc/sysrq-trigger`, `/proc/kcore`, `/proc/acpi` and `/proc/interrupts` are masked, the `/proc/self/fd` link of an `O_PATH` descriptor of `/proc/uptime` names it from the container's root, and `mount` and `umount` are refused. The host's table keeps its length.
 * network: `lo` alone, where the host has a TUN device, and no route out.
 * terminal: `runc create` sends the pty master to a Unix socket and `runc start` runs the probe on `/dev/pts/0` of a devpts of its own, which controls its session. The check types a line and reads it back, reaps the process, which runc's exit left to process 1, and `runc delete` removes the container.
 * signals: `runc kill` sends SIGUSR1 to the process's handler, and `runc run` passes on the SIGTERM it receives. The process is in its cgroup.
