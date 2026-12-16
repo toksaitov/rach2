@@ -382,8 +382,6 @@ static long long usage(const char *path)
 /** Spin without end, on processor `cpu` alone when it is not negative. */
 static void burn(long cpu)
 {
-    volatile unsigned long n = 0;
-
     if (cpu >= 0) {
         cpu_set_t set;
 
@@ -394,7 +392,6 @@ static void burn(long cpu)
         }
     }
     for (;;) {
-        n++;
     }
 }
 
@@ -619,6 +616,8 @@ static void check_freezer(void)
     close(pipefd[1]);
 }
 
+/** Exercise the cgroup controllers, report to the console and power off.
+ * Exits with failure when a check or the power-off fails. */
 int main(void)
 {
     int fd = open("/dev/console", O_RDWR);

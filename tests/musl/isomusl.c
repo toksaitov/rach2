@@ -1224,6 +1224,8 @@ static int (*const rows[CHECKS])(void) = {
     row_terminal,        row_seccomp_exec,  row_personality_exec,
 };
 
+/** Run the isolation checks, or judge the exec child's image when the
+ * probe arguments name a check. Returns 0 on success or 1 on failure. */
 int main(int argc, char **argv)
 {
     int i;

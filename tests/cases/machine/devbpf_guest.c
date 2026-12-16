@@ -649,7 +649,7 @@ static void check_packets(int group)
     close(got);
 }
 
-/** An unprivileged caller may not load, attach or query. */
+/** Check that a child without privilege gets EPERM on load and query. */
 static void check_unprivileged(int group)
 {
     pid_t child = fork();

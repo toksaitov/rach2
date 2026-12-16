@@ -869,7 +869,7 @@ void wsim_close(fd_entry_t *e)
     unexpected();
 }
 
-/** The operations of /dev/kmsg, which no row opens. */
+/** Record an unexpected /dev/kmsg open and return -EIO. */
 int32_t kmsg_open(fd_entry_t *e, int flags)
 {
     (void)e;
@@ -877,6 +877,7 @@ int32_t kmsg_open(fd_entry_t *e, int flags)
     return unexpected();
 }
 
+/** Record an unexpected /dev/kmsg read and return -EIO. */
 int32_t kmsg_read(fd_entry_t *e, char __user *buf, uint32_t count)
 {
     (void)e;
@@ -885,6 +886,7 @@ int32_t kmsg_read(fd_entry_t *e, char __user *buf, uint32_t count)
     return unexpected();
 }
 
+/** Record an unexpected /dev/kmsg write and return -EIO. */
 int32_t kmsg_write(fd_entry_t *e, const char __user *buf, uint32_t count)
 {
     (void)e;
@@ -893,6 +895,7 @@ int32_t kmsg_write(fd_entry_t *e, const char __user *buf, uint32_t count)
     return unexpected();
 }
 
+/** Record an unexpected /dev/kmsg poll and return -EIO. */
 short kmsg_poll(fd_entry_t *e, short events, struct wait_queue **wq)
 {
     (void)e;
@@ -901,6 +904,7 @@ short kmsg_poll(fd_entry_t *e, short events, struct wait_queue **wq)
     return (short)unexpected();
 }
 
+/** Record an unexpected /dev/kmsg seek and return -EIO. */
 int64_t kmsg_llseek(fd_entry_t *e, int64_t offset, int whence)
 {
     (void)e;
@@ -909,6 +913,7 @@ int64_t kmsg_llseek(fd_entry_t *e, int64_t offset, int whence)
     return unexpected();
 }
 
+/** Record an unexpected /dev/kmsg ioctl and return -EIO. */
 int32_t kmsg_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 {
     (void)e;
@@ -917,6 +922,7 @@ int32_t kmsg_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     return unexpected();
 }
 
+/** Record an unexpected /dev/kmsg close. */
 void kmsg_close(fd_entry_t *e)
 {
     (void)e;

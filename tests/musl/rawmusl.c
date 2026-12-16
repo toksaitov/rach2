@@ -12,8 +12,9 @@
  * Each part is one assertion of etude's report (probe_report.h), for the case
  * ETUDE_CASE names, and a failed part does not stop the next:
  *
- * `kinds`: SOCK_RAW takes the protocols 1 to 255 of both families and refuses
- * 0 with EPROTONOSUPPORT, and a packet socket reports the type it was made as.
+ * `kinds`: SOCK_RAW takes protocols 1, 6, 17, 47, 253 and 255 in both
+ * families and refuses 0 with EPROTONOSUPPORT. A packet socket reports the
+ * type it was made as.
  *
  * `udp4`: a UDP header and payload given to sendmsg in two buffers on a raw
  * IPPROTO_UDP socket reach a UDP socket on 127.0.0.1 as one datagram, and the

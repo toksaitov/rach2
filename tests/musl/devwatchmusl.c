@@ -214,6 +214,8 @@ static int pty_slave(void)
     return 0;
 }
 
+/** Check inotify events on device opens and closes. Takes the common
+ * probe arguments and returns 0 on success or 1 when a check fails. */
 int main(int argc, char **argv)
 {
     unsigned int i;
