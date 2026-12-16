@@ -29,6 +29,7 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 mkdir -p "$out" build/tmp
+chmod 700 "$out"
 export TMPDIR="$PWD/build/tmp"
 work=$(mktemp -d "$TMPDIR/rach2-visit.XXXXXX")
 here=$PWD/tests/system/lenovo-visit
