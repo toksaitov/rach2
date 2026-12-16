@@ -10,6 +10,7 @@
 #include "ip6.h"
 #include "nd6.h"
 #include "mld6.h"
+#include "route6.h"
 #include "../ip/icmp.h"
 #include "../tcp/tcp.h"
 #include "../udp/udp.h"
@@ -110,8 +111,8 @@ int icmp6_send_opts(const uint8_t *src, const uint8_t *dst, int ifindex, uint8_t
         struct netdev *out = ip6_route(dst, ifindex, via);
 
         if (!out) {
-            return ifindex == 0 && ip6_link_scoped(dst) && netdev_count() > 1 ? -EINVAL
-                                                                              : -ENETUNREACH;
+            return ifindex == 0 && ip6_link_scoped(dst) && route6_cards_here(0) > 1 ? -EINVAL
+                                                                                    : -ENETUNREACH;
         }
         r = ip6_source(out, dst, from);
         if (r != 0) {

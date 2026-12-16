@@ -116,6 +116,12 @@ struct netdev *route6_resolve(const uint8_t *dst, int ifindex, struct route6_row
 struct netdev *route6_input(const uint8_t *dst, const uint8_t *src, int iif, uint32_t mark,
                             struct route6_row *best);
 
+/** The number of interfaces of the network namespace `ip_ns` but its
+ * `lo`, with the first of them in `*first` unless `first` is NULL: a
+ * link-scoped destination with no interface named is on the link of the
+ * only one, and ambiguous with more. Called with interrupts off. */
+int route6_cards_here(struct netdev **first);
+
 /** `route6_resolve` for a datagram that carries the packet mark `mark`. */
 struct netdev *route6_resolve_mark(const uint8_t *dst, int ifindex, uint32_t mark,
                                    struct route6_row *row);

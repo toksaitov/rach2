@@ -742,7 +742,7 @@ int ip6_tx_opts(const uint8_t *src, const uint8_t *dst, int ifindex, uint8_t nh,
         out = ip6_route(dst, ifindex, via);
     }
     if (!out) {
-        if (ifindex == 0 && ip6_link_scoped(dst) && netdev_count() > 1) {
+        if (ifindex == 0 && ip6_link_scoped(dst) && route6_cards_here(0) > 1) {
             return -EINVAL;
         }
         return -ENETUNREACH;
@@ -827,7 +827,8 @@ int ip6_tx_whole(const uint8_t *dg, uint32_t len, const uint8_t *dst, int ifinde
     }
     out = ip6_route(dst, ifindex, via);
     if (!out) {
-        return ifindex == 0 && ip6_link_scoped(dst) && netdev_count() > 1 ? -EINVAL : -ENETUNREACH;
+        return ifindex == 0 && ip6_link_scoped(dst) && route6_cards_here(0) > 1 ? -EINVAL
+                                                                                : -ENETUNREACH;
     }
     if (len > ip6_path_mtu(out, dst)) {
         return -EMSGSIZE;
