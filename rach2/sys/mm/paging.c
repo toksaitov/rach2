@@ -40,6 +40,10 @@ size_t _frames_number;
 /* One bit per frame: a private anonymous page, kept across fork and COW.
  * Reserved beside the reference table and changed under frame_lock. */
 static uint8_t *_frame_anon;
+/* The id of the memory cgroup each user frame is charged to, 0 for none
+ * (mm/pressure.h, `mem_charge_ops`); NULL until a controller registers.
+ * Written under `frame_lock` or before the frame is published. */
+static uint16_t *_frame_charge;
 /* The frames of the window, below HARD_MEMORY_LIMIT, which
  * `alloc_kernel_frame` gives out: frames whose physical address a device can
  * be given. */
@@ -1426,6 +1430,41 @@ void paging_huge_mapped(pte_t leaf, int delta)
 }
 
 /** Drop one reference of each of the HUGE_PAGES frames from `base`. */
+static struct spinlock frame_lock;
+
+/** Mark the frames of the huge page at `base`, whose references are the
+ * caller's alone, as charged to `id`. */
+static void huge_charged(uintptr_t base, int id)
+{
+    uintptr_t frame = base / PAGE_SIZE;
+    uint32_t i, flags;
+
+    if (!_frame_charge || id <= 0) {
+        return;
+    }
+    flags = spin_lock_irqsave(&frame_lock);
+    for (i = 0; i < HUGE_PAGES; i++) {
+        _frame_charge[frame + i] = (uint16_t)id;
+    }
+    spin_unlock_irqrestore(&frame_lock, flags);
+}
+
+/** The charge of the first present page of `table`'s span, 0 for none: the
+ * group a huge page that collapses the span takes its charge from. */
+static int table_charge(const pte_t *table)
+{
+    uint32_t i;
+
+    for (i = 0; _frame_charge && i < HUGE_PAGES; i++) {
+        uintptr_t frame = PTE_ADDR(table[i]) / PAGE_SIZE;
+
+        if ((table[i] & PTE_P) && frame < _frames_number && _frame_charge[frame]) {
+            return _frame_charge[frame];
+        }
+    }
+    return 0;
+}
+
 static void huge_unref(uintptr_t base)
 {
     uint32_t i;
@@ -1701,6 +1740,15 @@ static int huge_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int write
         flags |= PTE_ZEROFILL | ((vma->prot & VM_PROT_WRITE) ? PTE_COW : 0);
     } else {
         base = alloc_huge_frames();
+        if (base) {
+            int charge = mem_charge(HUGE_PAGES);
+
+            if (charge < 0) {
+                huge_unref(base);
+                base = 0;
+            }
+            huge_charged(base, charge);
+        }
         for (i = 0; base && i < HUGE_PAGES; i++) {
             frame_make_anon(base + (uintptr_t)i * PAGE_SIZE);
             if (paging_zero_frame(base + (uintptr_t)i * PAGE_SIZE) != 0) {
@@ -3735,6 +3783,19 @@ int paging_copy_frame(uintptr_t dst, uintptr_t src)
  */
 static struct spinlock frame_lock = SPINLOCK_INIT_NAMED("frame_lock");
 
+int paging_charge_start(void)
+{
+    uint32_t pages = (uint32_t)((_frames_number * sizeof(uint16_t) + PAGE_SIZE - 1) / PAGE_SIZE);
+    uint16_t *table = kalloc_pages(pages, NULL);
+
+    if (!table) {
+        return -ENOMEM;
+    }
+    k_memset(table, 0, (size_t)pages * PAGE_SIZE);
+    _frame_charge = table;
+    return 0;
+}
+
 int paging_frames_exhausted(void)
 {
     uint32_t flags = spin_lock_irqsave(&frame_lock);
@@ -4607,6 +4668,10 @@ static int frame_get(uintptr_t phys)
  * `frame_lock` held. A frame freed below a hint moves the hint down to it. */
 static void frame_freed(uintptr_t frame)
 {
+    if (_frame_charge && _frame_charge[frame]) {
+        mem_uncharge(_frame_charge[frame], 1);
+        _frame_charge[frame] = 0;
+    }
 #if MMU_HUGE
     _frees++;
 #endif
@@ -4738,6 +4803,7 @@ uintptr_t alloc_user_frame(void)
 {
     uintptr_t frame;
     uint32_t flags;
+    int charge;
 
     if (!mem_may_take(1)) {
         klog(KLOG_WARN, "vm", "user page: refused: the free frames are the reserve's, pid %d",
@@ -4747,10 +4813,20 @@ uintptr_t alloc_user_frame(void)
         }
         return 0;
     }
+    charge = mem_charge(1);
+    if (charge < 0) {
+        current_proc->frame_refused = 1;
+        return 0;
+    }
     flags = spin_lock_irqsave(&frame_lock);
     frame = framefail_now() ? _frames_number : find_free_frame();
     if (frame < _frames_number) {
         frame_take(frame);
+        if (_frame_charge) {
+            _frame_charge[frame] = (uint16_t)charge;
+        }
+    } else {
+        mem_uncharge(charge, 1);
     }
     spin_unlock_irqrestore(&frame_lock, flags);
 
@@ -5602,7 +5678,7 @@ int paging_collapse(struct mm *mm, uintptr_t start, int how)
     struct flush_batch b;
     uintptr_t base, addr;
     uint32_t i, lock;
-    int rc;
+    int rc, charge;
 
     if (!vma || !thp_region_allows(mm, vma, start, how)) {
         return -EINVAL;
@@ -5623,6 +5699,9 @@ int paging_collapse(struct mm *mm, uintptr_t start, int how)
     if (!base) {
         return -ENOMEM;
     }
+    charge = table_charge(table);
+    mem_charge_to(charge, HUGE_PAGES);
+    huge_charged(base, charge);
     mmn_notify(mm, MMN_DROP, start, start + HUGE_SPAN);
     bkl_enter();
     batch_start(&b, dir);

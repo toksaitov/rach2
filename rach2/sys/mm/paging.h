@@ -65,6 +65,10 @@ unsigned long mmu_user_table_pages(const page_dir_t *dir);
  * usable pools, including the reserve and the device window's margin. */
 int paging_frames_exhausted(void);
 
+/** Make the table of the memory cgroup each user frame is charged to, at
+ * boot, for `mem_charge_register` (pressure.h). Returns 0 or -ENOMEM. */
+int paging_charge_start(void);
+
 /**
  * The first user address at or after `va` whose leaf table `dir` may have
  * of its own: `va` when it has one there, and otherwise the end of the

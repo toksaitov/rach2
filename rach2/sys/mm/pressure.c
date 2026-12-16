@@ -386,36 +386,97 @@ static void oom_kill(const process_t *victim)
     }
 }
 
-/** Select a victim once direct reclaim cannot satisfy a user fault. A
- * previously selected space takes precedence while a thread can exit it. */
-static void oom_select(void)
+/** Whether `p` has a victim's space that has not been freed, so that the
+ * victim is still exiting. */
+static int oom_dying(const process_t *p)
+{
+    return p->state != PROC_UNUSED && p->mm && p->mm->oom_victim && !p->mm->reaped &&
+           !p->uninterruptible;
+}
+
+int mem_oom_kill_in(int (*member)(const struct process *p, const void *arg), const void *arg,
+                    const struct process **victim)
 {
     process_t *p;
-    const process_t *victim = NULL;
+    const process_t *chosen = NULL;
     int64_t best = 0;
     size_t total = frame_total_count();
 
     for (p = proc_list; p; p = p->next) {
-        if (p->state != PROC_UNUSED && p->mm && p->mm->oom_victim && !p->mm->reaped &&
-            !p->uninterruptible) {
-            return;
+        if (oom_dying(p) && (!member || member(p, arg))) {
+            return 1;
         }
     }
     for (p = proc_list; p; p = p->next) {
         const process_t *t = signal_process_target(p) ? oom_candidate(p) : NULL;
         int64_t score;
 
-        if (!t || t->mm->oom_victim || p->tg->exiting) {
+        if (!t || t->mm->oom_victim || p->tg->exiting || (member && !member(p, arg))) {
             continue;
         }
         score = oom_badness(t, total);
-        if ((!victim || score > best) && oom_may_kill_space(t->mm)) {
-            victim = t;
+        if ((!chosen || score > best) && oom_may_kill_space(t->mm)) {
+            chosen = t;
             best = score;
         }
     }
+    if (!chosen) {
+        return 0;
+    }
+    oom_kill(chosen);
     if (victim) {
-        oom_kill(victim);
+        *victim = chosen;
+    }
+    return 2;
+}
+
+unsigned int mem_oom_kill_all_in(int (*member)(const struct process *p, const void *arg),
+                                 const void *arg)
+{
+    process_t *p;
+    unsigned int n = 0;
+
+    for (p = proc_list; p; p = p->next) {
+        const process_t *t = signal_process_target(p) ? oom_candidate(p) : NULL;
+
+        if (t && !t->mm->oom_victim && !p->tg->exiting && member(p, arg) &&
+            oom_may_kill_space(t->mm)) {
+            oom_kill(t);
+            n++;
+        }
+    }
+    return n;
+}
+
+/* The registered controller's charges, or NULL. */
+static const struct mem_charge_ops *charge_ops;
+
+int mem_charge_register(const struct mem_charge_ops *ops)
+{
+    int rc = paging_charge_start();
+
+    if (rc == 0) {
+        charge_ops = ops;
+    }
+    return rc;
+}
+
+int mem_charge(uint32_t pages)
+{
+    return charge_ops ? charge_ops->charge(pages) : 0;
+}
+
+void mem_charge_to(int id, uint32_t pages)
+{
+    if (charge_ops && id > 0) {
+        charge_ops->charge_to(id, pages);
+    }
+}
+
+void mem_uncharge(int id, uint32_t pages)
+{
+    if (charge_ops && id > 0) {
+        charge_ops->uncharge(id, pages);
     }
 }
 
@@ -424,10 +485,10 @@ void mem_oom_fault(void)
     if (current_proc->tg->exiting || current_proc->mm->oom_victim) {
         return;
     }
-    if (paging_frames_exhausted()) {
+    if (!(charge_ops && charge_ops->oom()) && paging_frames_exhausted()) {
         mem_reclaim();
         if (paging_frames_exhausted()) {
-            oom_select();
+            (void)mem_oom_kill_in(NULL, NULL, NULL);
         }
     }
     if (!current_proc->mm->oom_victim) {
