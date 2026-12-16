@@ -151,9 +151,9 @@ static void final(struct sha256 *s, unsigned char out[32])
 
 /**
  * Print the digest of each file named in `argv`. A file that cannot be opened
- * is reported on standard error and the rest are still hashed. The exit
- * status is 0 when every file was hashed, 1 when one could not be opened, and
- * 2 when no file was named.
+ * or read to its end is reported on standard error, with no digest, and the
+ * rest are still hashed. The exit status is 0 when every file was hashed, 1
+ * when one could not be, and 2 when no file was named.
  */
 int main(int argc, char **argv)
 {
@@ -178,6 +178,13 @@ int main(int argc, char **argv)
         init(&s);
         while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
             update(&s, buf, n);
+        if (ferror(f)) {
+            fprintf(stderr, "sha256: cannot read %s\n", argv[i]);
+            bad = 1;
+            if (f != stdin)
+                fclose(f);
+            continue;
+        }
         if (f != stdin)
             fclose(f);
         final(&s, digest);
