@@ -89,3 +89,25 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: `nix/apps/vlc/default.nix` chooses QML bytecode through Qt's environment setting and leaves the vendor files intact.
 * Status: unreported.
 * Next: reproduce with the matching Qt on Ubuntu and check a newer VideoLAN build before reporting the generated QML fault.
+
+## pam_systemd treats an empty default ambient set as none given
+
+* Project: systemd 262.2, nixpkgs' source at `39b5f66b5e5b`, SHA-256 `BNL7ah1mtw4G94Sbuj9RL7/XDliI3lZFi0XBeQcMtqg=` in base64.
+* Fails: `default-capability-ambient-set=` with an empty list leaves the set unset, so the built-in default, `CAP_WAKE_ALARM` for a regular user on a seat, still applies, and no value of the option asks for an empty set. `parse_caps()` changes the mask only for a capability it recognises (`src/login/pam_systemd.c:85` and `:90`), so an empty word, or none, leaves it at `CAP_MASK_UNSET`, which `pick_default_capability_ambient_set()` then fills (`:800` and `:1898`). pam_systemd(8) says the default applies when the option is not specified. A service with `PAMName=` raises the set that PAM left again after its change of user (`src/core/exec-invoke.c:6020` and `:6475`), so every process of such a session holds the capability; `login` and sshd lose it at their `setuid`.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 6293), while taking `CAP_WAKE_ALARM` from the session that the login window starts.
+* Reproduction: missing. A reproduction puts `default-capability-ambient-set=` on pam_systemd's line in the PAM stack of a service with `PAMName=`, `User=` a regular account and `XDG_SEAT=seat0`, and reads `CapAmb` of its main process, which the source above says is `0000000800000000`.
+* Evidence: `nix/desktop/default.nix`, the comment on `desktop-session@`'s `ExecStart`.
+* Rach2: `desktop-session@.service` runs its login shell through `setpriv --inh-caps=-all --ambient-caps=-all`, in the commit that adds it.
+* Status: unreported.
+* Next: check systemd's main for a change to `parse_caps()`, run the test above, and report it, with a patch that sets the mask to 0 for an empty list.
+
+## bubblewrap takes an inherited ambient capability for file capabilities
+
+* Project: bubblewrap 0.13.1, nixpkgs' source at `39b5f66b5e5b`, SHA-256 `sgIATYiBYbHaftA+ShIqfxS3OScz7VurjPciL2WB1oQ=` in base64.
+* Fails: bubblewrap run by an ordinary user, not set-user-ID, ends with `Unexpected capabilities but not setuid, old file caps config?` when its caller passed it an ambient capability. `acquire_privs()` refuses any permitted capability of a caller that is not root (`bubblewrap.c:805` and `:810`), with `has_caps()` reading the permitted set (`:711`), and the comment there takes it for a binary given file capabilities. An ambient capability lands in the permitted set at `execve`, and systemd gives one, `CAP_WAKE_ALARM`, to every graphical session on a seat ([pam_systemd's entry above](#pam_systemd-treats-an-empty-default-ambient-set-as-none-given)), so every program in nixpkgs' FHS environment, which is bubblewrap, fails to start from such a session.
+* Found: 2026-12-16 on the testing host, in milestone 92, by the user test's run on the Linux reference (task 6284), where IntelliJ IDEA, Rider, CLion, Steam and Claude did not open from the menu.
+* Reproduction: as task 6284's tester reports it, in a session from the login window before the fix `grep CapAmb /proc/self/status` gave `0000000800000000`, each of the five logged the message above, and `setpriv --ambient-caps=-all idea` opened IDEA's window. After the fix each of the five opened its first window from the menu, its `bwrap` with `CapPrm` and `CapAmb` 0.
+* Evidence: the tester's report on task 6293's issue on GitHub; the journal and pictures of the check, not kept in the tree.
+* Rach2: the session holds no capability, as the entry above says, and the five programs open, in the same commit.
+* Status: unreported.
+* Next: check bubblewrap's main for a change to `acquire_privs()`, and propose that it lower an inherited ambient set, or name it in its message, in place of refusing.
