@@ -32,6 +32,7 @@
 #define FUSE_READDIR      28u
 #define FUSE_RELEASEDIR   29u
 #define FUSE_ACCESS       34u
+#define FUSE_CREATE       35u
 #define FUSE_INTERRUPT    36u
 #define FUSE_BATCH_FORGET 42u
 #define FUSE_RENAME2      45u
@@ -111,6 +112,16 @@ struct fuse_setattr_in {
 
 struct fuse_mknod_in {
     uint32_t mode, rdev, umask, padding;
+};
+
+struct fuse_create_in {
+    uint32_t flags, mode, umask, open_flags;
+};
+
+struct fuse_release_in {
+    uint64_t fh;
+    uint32_t flags, release_flags;
+    uint64_t lock_owner;
 };
 
 struct fuse_mkdir_in {

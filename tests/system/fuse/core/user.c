@@ -3,7 +3,8 @@
  * what fusermount3 does, and serve it from a backing directory as libfuse's
  * passthrough example does: each reply goes by writev, requests are read by
  * read and readv in turn, and the daemon walks its backing paths while the
- * kernel waits for it to create and rename.
+ * kernel waits for it to create and rename. With default_permissions it
+ * serves CREATE; without, it refuses CREATE, so that files come by MKNOD.
  */
 
 #define _GNU_SOURCE
@@ -34,6 +35,7 @@
 #define NODES         128
 #define NAME_ROOM     256
 #define UMOUNT_UNUSED 0x80000000
+#define MADE_FH       7u
 #define MOUNTS_HEAD   "passthru " POINT " fuse.passthru "
 
 /* The path below BACK of each node the daemon has named, by node ID; the
@@ -43,7 +45,11 @@ static unsigned int nodes = 2;
 
 /* How often the daemon has refused a request that the kernel must not send
  * again once refused. */
-static unsigned int refused_open, refused_opendir, refused_flush;
+static unsigned int refused_open, refused_opendir, refused_flush, refused_create;
+
+/* Whether the daemon serves CREATE, or refuses it so that the kernel makes
+ * files with MKNOD. */
+static int serve_create;
 
 /* The pipe on which the daemon tells init that it holds a read it will not
  * answer. */
@@ -233,9 +239,9 @@ static void do_setattr(int fd, const struct fuse_in *in, size_t bytes)
     answer(fd, in, rc, &out, sizeof(out));
 }
 
-/** MKNOD of a regular file, which the kernel sends for open with O_CREAT,
- * from the user whose request it is. Making the file walks BACK while the
- * client's creation waits. */
+/** MKNOD of a regular file, which the kernel sends for open with O_CREAT
+ * once CREATE is refused, from the user whose request it is. Making the
+ * file walks BACK while the client's creation waits. */
 static void do_mknod(int fd, const struct fuse_in *in, size_t bytes)
 {
     struct fuse_mknod_in mk;
@@ -245,6 +251,7 @@ static void do_mknod(int fd, const struct fuse_in *in, size_t bytes)
     require(bytes > sizeof(*in) + sizeof(mk), "MKNOD body");
     memcpy(&mk, in + 1, sizeof(mk));
     require(S_ISREG(mk.mode) && in->uid == USER && in->gid == USER, "MKNOD of a file by the user");
+    require(!serve_create, "MKNOD only from a daemon that refused CREATE");
     child(rel, in->nodeid, name_at(in, bytes, sizeof(mk)));
     backing(full, rel);
     made = open(full, O_CREAT | O_EXCL | O_WRONLY, mk.mode & 07777);
@@ -371,12 +378,70 @@ static void do_readlink(int fd, const struct fuse_in *in, size_t bytes)
     answer(fd, in, n < 0 ? -errno : 0, target, n < 0 ? 0 : (uint32_t)n);
 }
 
+/** CREATE of a regular file by the user, which the kernel sends with O_RDWR,
+ * O_CREAT and O_EXCL: the daemon makes the backing file, walking BACK while
+ * the client's creation waits, and answers its entry and the handle
+ * MADE_FH. A daemon that does not serve it refuses it once. */
+static void do_create(int fd, const struct fuse_in *in, size_t bytes)
+{
+    struct fuse_create_in cr;
+    struct {
+        struct fuse_entry_out entry;
+        struct fuse_open_out open;
+    } out;
+    char rel[NAME_ROOM], full[NAME_ROOM + 8];
+    int made;
+
+    if (!serve_create) {
+        require(++refused_create == 1, "a refused CREATE is not sent again");
+        answer(fd, in, -ENOSYS, NULL, 0);
+        return;
+    }
+    require(bytes > sizeof(*in) + sizeof(cr), "CREATE body");
+    memcpy(&cr, in + 1, sizeof(cr));
+    require(S_ISREG(cr.mode) && cr.flags == (O_RDWR | O_CREAT | O_EXCL) && in->uid == USER,
+            "CREATE of a new file by the user");
+    child(rel, in->nodeid, name_at(in, bytes, sizeof(cr)));
+    backing(full, rel);
+    made = open(full, O_CREAT | O_EXCL | O_RDWR, cr.mode & 07777);
+    if (made < 0) {
+        answer(fd, in, -errno, NULL, 0);
+        return;
+    }
+    close(made);
+    memset(&out, 0, sizeof(out));
+    require(attrs(rel, &out.entry.attr) == 0, "attributes of the new file");
+    out.entry.nodeid = node_of(rel);
+    out.entry.generation = 1;
+    out.open.fh = MADE_FH;
+    answer(fd, in, 0, &out, sizeof(out));
+}
+
+/** RELEASE of a handle CREATE opened, the only handles there are. One that
+ * no open took is sent without waiting for the reply, which the kernel then
+ * refuses with ENOENT, as libfuse expects of an interrupted request. */
+static void do_release(int fd, const struct fuse_in *in, size_t bytes)
+{
+    struct fuse_release_in rel;
+    struct fuse_out out;
+
+    require(bytes == sizeof(*in) + sizeof(rel), "RELEASE body");
+    memcpy(&rel, in + 1, sizeof(rel));
+    require(serve_create && rel.fh == MADE_FH, "release of CREATE's handle");
+    out.len = sizeof(out);
+    out.error = 0;
+    out.unique = in->unique;
+    require(write(fd, &out, sizeof(out)) == (ssize_t)sizeof(out) || errno == ENOENT,
+            "reply to RELEASE");
+}
+
 /** OPEN, OPENDIR and FLUSH are refused with ENOSYS, as a libfuse daemon
  * with FUSE_CAP_NO_OPEN_SUPPORT does; the kernel must not ask again. */
 static void do_refuse(int fd, const struct fuse_in *in, size_t bytes)
 {
     unsigned int *count = in->opcode == FUSE_OPEN      ? &refused_open
                           : in->opcode == FUSE_OPENDIR ? &refused_opendir
+                          : in->opcode == FUSE_CREATE  ? &refused_create
                                                        : &refused_flush;
 
     (void)bytes;
@@ -392,7 +457,7 @@ static struct fuse_io_in io_of(const struct fuse_in *in, size_t bytes)
 
     require(bytes >= sizeof(*in) + sizeof(io), "I/O body");
     memcpy(&io, in + 1, sizeof(io));
-    require(io.fh == 0, "no handle after a refused open");
+    require(io.fh == 0 || io.fh == MADE_FH, "no handle after a refused open but CREATE's");
     return io;
 }
 
@@ -535,14 +600,13 @@ static void do_unexpected(int fd, const struct fuse_in *in, size_t bytes)
 static handler *handler_of(uint32_t op)
 {
     static handler *const table[] = {
-        do_enosys,     do_lookup, do_nothing, do_getattr, do_setattr,    do_readlink,
-        do_symlink,    do_enosys, do_mknod,   do_mkdir,   do_remove,     do_remove,
-        do_rename,     do_link,   do_refuse,  do_read,    do_write,      do_statfs,
-        do_unexpected, do_enosys, do_enosys,  do_enosys,  do_enosys,     do_enosys,
-        do_enosys,     do_refuse, do_init,    do_refuse,  do_readdir,    do_unexpected,
-        do_enosys,     do_enosys, do_enosys,  do_enosys,  do_unexpected, do_enosys,
-        do_nothing,    do_enosys, do_enosys,  do_enosys,  do_enosys,     do_enosys,
-        do_nothing,    do_enosys, do_enosys,  do_rename};
+        do_enosys,  do_lookup,     do_nothing, do_getattr, do_setattr, do_readlink, do_symlink,
+        do_enosys,  do_mknod,      do_mkdir,   do_remove,  do_remove,  do_rename,   do_link,
+        do_refuse,  do_read,       do_write,   do_statfs,  do_release, do_enosys,   do_enosys,
+        do_enosys,  do_enosys,     do_enosys,  do_enosys,  do_refuse,  do_init,     do_refuse,
+        do_readdir, do_unexpected, do_enosys,  do_enosys,  do_enosys,  do_enosys,   do_unexpected,
+        do_create,  do_nothing,    do_enosys,  do_enosys,  do_enosys,  do_enosys,   do_enosys,
+        do_nothing, do_enosys,     do_enosys,  do_rename};
 
     return op < sizeof(table) / sizeof(table[0]) ? table[op] : do_enosys;
 }
@@ -649,6 +713,7 @@ static void daemon_side(int ready, int policy)
         helper_mount(pair[1], policy);
     }
     close(pair[1]);
+    serve_create = policy;
     require(setgid(USER) == 0 && setuid(USER) == 0, "daemon runs as the user");
     require(mount("x", POINT, "fuse", 0, "fd=0,rootmode=40000,user_id=1000,group_id=1000") == -1 &&
                 errno == EPERM,
@@ -729,6 +794,8 @@ static void client_checks(int policy)
         require(fd >= 0 && read(fd, &byte, 1) == 1 && byte == 'x' && close(fd) == 0,
                 "the daemon judges without default_permissions");
     }
+    require(mknod(POINT "/n", S_IFREG | 0644, 0) == 0 && unlink(POINT "/n") == 0,
+            "mknod of a file, whose handle from CREATE no open takes");
     make_file(POINT "/keep");
     make_file(POINT "/hang");
 }
