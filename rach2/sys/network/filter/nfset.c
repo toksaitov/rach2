@@ -227,7 +227,7 @@ static int set_entry(const uint8_t **data, unsigned *left, const struct nlattr *
     }
     size = nfnl_word(at);
     step = (size + 3u) & ~3u;
-    if (size < 4 || step > *left || (nfnl_word(at + 2) & 0x3fffu) != 1) {
+    if (size < 4 || step > *left || (nfnl_word(at + 2) & 0x3fffu) == 0) {
         return -EINVAL;
     }
     *entry = (const struct nlattr *)(const void *)at;
@@ -251,8 +251,8 @@ static int set_description(struct nft_set *set, const struct nlattr *desc)
     left = nla_len(attr[2]);
     while (left) {
         if (set->nfields == sizeof(set->fields) || set_entry(&data, &left, &entry) ||
-            nla_parse_nested(entry, NULL, 1, field, NULL) || set_word(field[1], &len) || !len ||
-            len > NFT_NREG - total) {
+            nla_type(entry) != 1 || nla_parse_nested(entry, NULL, 1, field, NULL) ||
+            set_word(field[1], &len) || !len || len > NFT_NREG - total) {
             return -EINVAL;
         }
         set->fields[set->nfields++] = (uint8_t)len;
@@ -362,24 +362,24 @@ static int set_new(struct nft_set **list, struct nft_set_count *count, uint64_t 
 static int set_element_read(const struct nft_set *set, const struct nlattr *entry,
                             struct nft_elem *elem, int add)
 {
-    const struct nlattr *attr[11];
+    const struct nlattr *attr[12];
     uint32_t flags;
     unsigned i, at = 0;
     int rc;
 
-    if (nla_parse_nested(entry, NULL, 10, attr, NULL) || set_word(attr[3], &flags) ||
+    if (nla_parse_nested(entry, NULL, 11, attr, NULL) || set_word(attr[3], &flags) ||
         nft_value_read(attr[1], elem->first) != (int)set->key_len) {
         return -EINVAL;
     }
     if ((flags & ~SET_END) || (flags && !(set->flags & SET_INTERVAL)) || attr[4] || attr[5] ||
-        attr[7] || attr[8] || attr[10]) {
+        attr[7] || attr[9] || attr[11]) {
         return -EOPNOTSUPP;
     }
     elem->end_marker = flags;
-    elem->ranged = attr[9] != NULL;
+    elem->ranged = attr[10] != NULL;
     if (elem->ranged) {
         if (!(set->flags & SET_CONCAT) || !(set->flags & SET_INTERVAL) || flags ||
-            nft_value_read(attr[9], elem->last) != (int)set->key_len) {
+            nft_value_read(attr[10], elem->last) != (int)set->key_len) {
             return -EINVAL;
         }
         for (i = 0; i < set->nfields; i++) {
@@ -553,12 +553,12 @@ struct set_reply {
 static int set_reply(const struct set_reply *reply, const struct nft_set *set)
 {
     uint8_t buffer[SET_WIRE_MAX + 32];
-    const struct nlattr *attr[13];
+    const struct nlattr *attr[14];
     struct genl_msg msg;
     unsigned i;
     int rc;
 
-    if (nla_parse(set->wire, set->wire_len, NULL, 12, attr, NULL)) {
+    if (nla_parse(set->wire, set->wire_len, NULL, 13, attr, NULL)) {
         return -EINVAL;
     }
     genl_msg_init(&msg, buffer, sizeof(buffer));
@@ -566,7 +566,7 @@ static int set_reply(const struct set_reply *reply, const struct nft_set *set)
                     reply->flags);
     (void)nla_put_string(&msg, 1, reply->table);
     (void)nla_put_string(&msg, 2, set->name);
-    for (i = 3; i <= 12; i++) {
+    for (i = 3; i <= 13; i++) {
         if (attr[i] && i != 10) {
             (void)nla_put(&msg, nfnl_word((const uint8_t *)(const void *)attr[i] + 2),
                           nla_data(attr[i]), nla_len(attr[i]));

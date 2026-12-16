@@ -43,9 +43,15 @@ A rule can read network and transport fields, look up a destination's route type
 
 ### Connection tracking
 
-Connection tracking keeps the original and reply tuples for accepted TCP, UDP and ICMP echo traffic. IPv4 and IPv6 keys include the network namespace. Both directions are indexed by a hash, limited to 2048 live entries per namespace and 8192 on the machine. An entry is confirmed at the end of local input or post-routing. A TCP entry begins with a SYN and checks acknowledgements of the SYNs while it opens. An ICMP error is related to an entry when it quotes that entry's traffic and addresses its sender. An error neither creates nor refreshes an entry.
+Connection tracking keeps the original and reply tuples for accepted TCP, UDP and ICMP echo traffic. IPv4 and IPv6 keys include the network namespace. Both directions are indexed by a hash, limited to 2048 live entries per namespace and 8192 on the machine. An entry is confirmed at the end of local input or post-routing. A TCP entry begins with a SYN and checks acknowledgements of the SYNs while it opens. An ICMP error is related to an entry when it quotes that entry's traffic and addresses its sender. A translated flow is indexed by the original tuple and by the reply as it appears on the wire. An error neither creates nor refreshes an entry.
 
 An entry ceases to match at its deadline and the timer reaps it in batches. The deadline after the last accepted packet is 30 seconds for echo or unreplied UDP and 120 seconds for UDP that has seen a reply. TCP uses 120 seconds after a SYN, 60 seconds during the handshake after a reply, five days once established, 120 seconds after a FIN and 10 seconds after a reset. A namespace's destruction immediately frees its entries. The connection table is read and changed through [netlink(7)](../../../man/man7/netlink.7).
+
+### Address translation
+
+A NAT base chain selects a binding for the first datagram. Destination translation runs before the input route decision or reroutes a locally sent datagram when it changes the destination. Source translation runs after routing. Masquerade chooses an address of the output interface and can choose a free port if preserving the sender's port would collide. The connection keeps the binding once confirmed, so a retransmission keeps the translation after the rule is removed. A reply reverses the binding at the corresponding hook. A related ICMP error also has its quoted addresses and ports translated, with checksums repaired.
+
+NAT accepts one replacement address and a port or port range for TCP and UDP. Masquerade also translates ICMP echo. Translation needs the complete transport header and rejects address ranges and random or persistent allocation flags.
 
 ### The interface record and the probe
 

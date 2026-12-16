@@ -42,6 +42,9 @@ int nft_verdict_read(const struct nlattr *attr, struct nft_verdict *out);
 int nft_program_jumps(const struct nft_program *p, struct nft_set *sets,
                       int (*visit)(void *, const char *), void *arg);
 
+/** Return the CT_NAT_* manipulations requested by the program. */
+unsigned nft_program_nat(const struct nft_program *p);
+
 /** Append the rule's original expressions with the current counter values. */
 void nft_program_dump(const struct nft_program *p, struct genl_msg *msg, unsigned type,
                       const uint8_t *wire);

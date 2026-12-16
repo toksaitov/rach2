@@ -34,7 +34,16 @@ struct ct_packet {
     uint32_t len;    /* transport header and data, in bytes */
 };
 
+#define CT_NAT_DST 1u
+#define CT_NAT_SRC 2u
+
 struct ct_path {
+    struct ct_tuple tuple; /* original tuple, or saved key for a translated packet */
+    uint8_t *rewrite;      /* owned by the packet path and freed before it returns */
+    uint32_t room;         /* bytes allocated for rewrite */
+    unsigned nat;          /* CT_NAT_* bindings chosen on this packet */
+    int keyed;             /* tuple names an already confirmed connection */
+    int looped;            /* receive from the backlog, after output translation */
     uint32_t mark;
     int marked; /* a mark awaiting confirmation with a new connection */
 };
@@ -71,6 +80,23 @@ unsigned ct_state(const struct net_pkt *pkt, uint32_t *mark);
 /** Set the connection's mark, on this packet or its confirmed entry. The caller
  * holds net_lock. */
 void ct_set_mark(const struct net_pkt *pkt, uint32_t mark);
+
+struct ct_nat_range {
+    const uint8_t *address; /* wire-order address, or NULL to keep it */
+    uint16_t first, last;   /* inclusive host-order ports */
+    int ports;              /* whether first and last were specified */
+};
+
+/** Apply a confirmed NAT mapping. Return 1 to skip new NAT rules, 0 for
+ * a new connection, or a negative errno if a rewrite failed. */
+int ct_nat_replay(struct net_pkt *pkt, int source);
+
+/** Choose a binding for a new flow. The final hook confirms it after
+ * filtering. Return 1 on success, 0 when inapplicable, or a negative errno. */
+int ct_nat_bind(struct net_pkt *pkt, int source, const struct ct_nat_range *range);
+
+/** Return whether any live flow may require NAT at this hook. */
+int ct_nat_active(void);
 
 /** Copy the live connections of one namespace and address family.
  * Family -1 takes both. On success the caller owns *rows (NULL for an

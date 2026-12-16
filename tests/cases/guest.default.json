@@ -63,6 +63,33 @@
       "native": {"plan": "none", "class": "network", "reason": "the probe needs a fresh ruleset without another firewall manager"}
     },
     {
+      "case_id": "guest.default.nftprobe-nat",
+      "behavior": "A UDP exchange uses a translated destination port and its reversed reply binding.",
+      "units": ["default", "nftprobe-nat"],
+      "domain": "guest",
+      "architectures": ["i686", "x86_64"],
+      "workload": {"arguments": ["nat"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}, "qemu": {"kernel": "kernel", "initrd": "test-image", "disks": [], "cpu": "max", "processors": 1, "memory_bytes": 134217728, "firmware": "direct", "devices": ["virtio-net-pci"], "boot_options": []}},
+      "execution": {"program": "nftprobe", "stdin": null, "role": "ordinary", "privileges": "root", "isolation": [], "children": "none", "cleanup": "remove the test table and close its socket"},
+      "assertions": [
+        {"assertion_id": "udp-translation", "checks": "An output NAT rule redirects a UDP port, masquerade chooses the source address, and the reply binding restores both endpoints even after the rules are removed.", "source": "program"},
+        {"assertion_id": "icmp-quote", "checks": "An ICMP port-unreachable error returns to the original sender and quotes the original source address and destination port.", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 120000000, "ceiling_us": 600000000}, "stages": {"boot": {"floor_us": 1000000, "initial_us": 60000000, "ceiling_us": 300000000}}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 268435456, "disk_bytes": 0, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nftprobe", "node": "tests/nftprobe", "per_architecture": true},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "etude-guest", "node": "tools/etude/guest/etude-guest", "per_architecture": true},
+        {"name": "test-image", "node": "images/test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "none", "class": "network", "reason": "the probe needs a fresh ruleset without another firewall manager"}
+    },
+    {
       "case_id": "guest.default.dirtest",
       "behavior": "getcwd reports the working directory, and chdir moves it to the root by \"/\", \".\" and \"..\", and refuses a missing name and a plain file.",
       "units": ["default", "dirtest"],

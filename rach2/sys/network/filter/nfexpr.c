@@ -7,6 +7,7 @@
 #include "../net_hook.h"
 #include "../net.h"
 #include "../ip/ip.h"
+#include "../nat/nat.h"
 #include "../ip6/ip6.h"
 #include "../ip6/route6.h"
 #include "../conntrack/conntrack.h"
@@ -44,7 +45,9 @@ enum nft_op {
     OP_CT_SET,
     OP_FIB,
     OP_COUNTER,
-    OP_LOOKUP
+    OP_LOOKUP,
+    OP_NAT,
+    OP_MASQ
 };
 
 struct nft_instruction {
@@ -66,6 +69,11 @@ struct nft_instruction {
         struct {
             uint64_t bytes, packets;
         } counter;
+        struct {
+            unsigned family, width, addr;
+            unsigned first, last;
+            int ports;
+        } nat;
     } arg;
 };
 
@@ -308,6 +316,64 @@ static int expr_bind_set(struct nft_instruction *e, struct nft_set *sets)
     return 0;
 }
 
+/** Read the registers of a fixed address and an optional port range. */
+static int expr_nat_regs(struct nft_instruction *e, const struct nlattr *addr,
+                         const struct nlattr *addr_end, const struct nlattr *first,
+                         const struct nlattr *last)
+{
+    unsigned end;
+
+    if (addr) {
+        e->arg.nat.width = e->arg.nat.family == 2 ? 4 : 16;
+        if (expr_register(addr, e->arg.nat.width, &e->arg.nat.addr)) {
+            return -EINVAL;
+        }
+    }
+    if (addr_end &&
+        (!addr || expr_register(addr_end, e->arg.nat.width, &end) || end != e->arg.nat.addr)) {
+        return -EOPNOTSUPP;
+    }
+    if (!first) {
+        return last ? -EINVAL : 0;
+    }
+    if (expr_register(first, 2, &e->arg.nat.first)) {
+        return -EINVAL;
+    }
+    e->arg.nat.last = e->arg.nat.first;
+    e->arg.nat.ports = 1;
+    return last ? expr_register(last, 2, &e->arg.nat.last) : 0;
+}
+
+/** Decode an address or port translation for IPv4 or IPv6. */
+static int expr_nat(struct nft_instruction *e, const struct nlattr **attr)
+{
+    uint32_t family, flags = 0;
+
+    if (expr_u32(attr[1], &e->key) || expr_u32(attr[2], &family) ||
+        (attr[7] && expr_u32(attr[7], &flags))) {
+        return -EINVAL;
+    }
+    if (e->key > 1 || (family != 2 && family != 10) || flags & ~3u || (!attr[3] && !attr[5])) {
+        return -EOPNOTSUPP;
+    }
+    e->arg.nat.family = family;
+    return expr_nat_regs(e, attr[3], attr[4], attr[5], attr[6]);
+}
+
+/** Decode masquerade and its optional source port range. */
+static int expr_masq(struct nft_instruction *e, const struct nlattr **attr)
+{
+    uint32_t flags = 0;
+
+    if (attr[1] && expr_u32(attr[1], &flags)) {
+        return -EINVAL;
+    }
+    if (flags & ~2u) {
+        return -EOPNOTSUPP;
+    }
+    return expr_nat_regs(e, NULL, NULL, attr[2], attr[3]);
+}
+
 /** Decode a comparison against a literal. */
 static int expr_cmp(struct nft_instruction *e, const struct nlattr **attr)
 {
@@ -356,7 +422,9 @@ static int expr_decode(struct nft_instruction *e, const struct nlattr *entry)
                      {"bitwise", OP_BITWISE, 8, expr_bitwise},
                      {"fib", OP_FIB, 3, expr_fib},
                      {"counter", OP_COUNTER, 3, expr_counter},
-                     {"lookup", OP_LOOKUP, 5, expr_lookup}};
+                     {"lookup", OP_LOOKUP, 5, expr_lookup},
+                     {"nat", OP_NAT, 7, expr_nat},
+                     {"masq", OP_MASQ, 3, expr_masq}};
     const struct nlattr *expr[3], *attr[9];
     const char *name;
     unsigned i, size;
@@ -416,24 +484,54 @@ static int expr_count(const struct nlattr *list)
     return count > NFT_MAX_EXPR ? -E2BIG : (int)count;
 }
 
-/** Validate accesses to the register file, including Linux's zero-filled
- * padding to the next 32-bit register. */
-static int expr_check_reg(uint8_t *valid, const struct nft_instruction *e)
+/** Return whether each byte in a source register has been initialized. */
+static int expr_regs_valid(const uint8_t *valid, unsigned offset, unsigned len)
 {
     unsigned i;
 
-    if (e->op == OP_CMP || e->op == OP_BITWISE || e->op == OP_META_SET || e->op == OP_CT_SET ||
-        e->op == OP_LOOKUP) {
-        for (i = 0; i < e->len; i++) {
-            if (!valid[e->source + i]) {
-                return -EINVAL;
-            }
+    for (i = 0; i < len; i++) {
+        if (!valid[offset + i]) {
+            return 0;
         }
     }
-    if (e->op != OP_CMP && e->op != OP_VERDICT && e->op != OP_META_SET && e->op != OP_CT_SET &&
-        e->op != OP_COUNTER && e->op != OP_LOOKUP) {
-        k_memset(valid + e->dest, 1, (e->len + 3u) & ~3u);
+    return 1;
+}
+
+/** Validate accesses, including zero padding to the next 32-bit register. */
+static int expr_check_reg(uint8_t *valid, const struct nft_instruction *e)
+{
+    switch (e->op) {
+    case OP_NAT:
+    case OP_MASQ:
+        if (!expr_regs_valid(valid, e->arg.nat.addr, e->arg.nat.width) ||
+            (e->arg.nat.ports && (!expr_regs_valid(valid, e->arg.nat.first, 2) ||
+                                  !expr_regs_valid(valid, e->arg.nat.last, 2)))) {
+            return -EINVAL;
+        }
+        return 0;
+    case OP_CMP:
+    case OP_META_SET:
+    case OP_CT_SET:
+    case OP_LOOKUP:
+        return expr_regs_valid(valid, e->source, e->len) ? 0 : -EINVAL;
+    case OP_VERDICT:
+    case OP_COUNTER:
+        return 0;
+    case OP_BITWISE:
+        if (!expr_regs_valid(valid, e->source, e->len)) {
+            return -EINVAL;
+        }
+        break;
+    case OP_IMMEDIATE:
+    case OP_META:
+    case OP_PAYLOAD:
+    case OP_CT:
+    case OP_FIB:
+        break;
+    default:
+        return -EINVAL;
     }
+    k_memset(valid + e->dest, 1, (e->len + 3u) & ~3u);
     return 0;
 }
 
@@ -516,6 +614,22 @@ int nft_program_jumps(const struct nft_program *p, struct nft_set *sets,
         }
     }
     return 0;
+}
+
+unsigned nft_program_nat(const struct nft_program *p)
+{
+    unsigned i, mask = 0;
+
+    for (i = 0; i < p->count; i++) {
+        const struct nft_instruction *e = &p->insn[i];
+
+        if (e->op == OP_MASQ || (e->op == OP_NAT && !e->key)) {
+            mask |= CT_NAT_SRC;
+        } else if (e->op == OP_NAT) {
+            mask |= CT_NAT_DST;
+        }
+    }
+    return mask;
 }
 
 /** Append a fresh copy of a counter expression with its current totals. */
@@ -672,6 +786,10 @@ static void expr_route(uint8_t *out, const struct nft_instruction *e, const stru
     struct netdev *dev;
     uint32_t type, mark = e->offset & FIB_MARK ? pkt->mark : 0;
 
+    if (e->key == 1 && pkt->ct && pkt->ct->looped) {
+        out[0] = 1;
+        return;
+    }
     if (family == 2) {
         uint32_t src = read32be(pkt->data + 12), dst = read32be(pkt->data + 16);
         struct netdev_rt row;
@@ -751,11 +869,42 @@ static int expr_write(uint8_t *regs, const struct nft_instruction *e, const stru
     case OP_CT_SET:
     case OP_COUNTER:
     case OP_LOOKUP:
+    case OP_NAT:
+    case OP_MASQ:
     default:
         return 0;
     }
     k_memcpy(regs + e->dest, out, (e->len + 3u) & ~3u);
     return 1;
+}
+
+/** Apply a translation. A successful binding ends the NAT base chain. */
+static int expr_translate(struct net_pkt *pkt, const struct nft_instruction *e, const uint8_t *regs,
+                          unsigned family)
+{
+    struct ct_nat_range range;
+    uint8_t addr[16];
+    int rc, source = e->op == OP_MASQ || !e->key;
+
+    range.address = NULL;
+    range.ports = e->arg.nat.ports;
+    range.first = range.ports ? read16be(regs + e->arg.nat.first) : 0;
+    range.last = range.ports ? read16be(regs + e->arg.nat.last) : 0;
+    if (e->op == OP_MASQ) {
+        if (nat_source(pkt, addr)) {
+            return NET_DROP;
+        }
+        range.address = addr;
+    } else {
+        if (e->arg.nat.family != family) {
+            return NFT_VERDICT_NEXT;
+        }
+        if (e->arg.nat.width) {
+            range.address = regs + e->arg.nat.addr;
+        }
+    }
+    rc = ct_nat_bind(pkt, source, &range);
+    return rc < 0 ? NET_DROP : rc ? NET_ACCEPT : NFT_VERDICT_NEXT;
 }
 
 int nft_program_run(struct nft_program *p, struct nft_set *sets, struct net_pkt *pkt,
@@ -801,6 +950,9 @@ int nft_program_run(struct nft_program *p, struct nft_set *sets, struct net_pkt 
             }
             break;
         }
+        case OP_NAT:
+        case OP_MASQ:
+            return expr_translate(pkt, e, regs, family);
         case OP_COUNTER:
             e->arg.counter.packets++;
             e->arg.counter.bytes += pkt->len;

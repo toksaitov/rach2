@@ -487,6 +487,256 @@ static int check_rule(int nl)
     return ok;
 }
 
+struct nat_port_expr {
+    struct attribute_header list, name;
+    char text[12];
+    struct attribute_header data;
+    struct integer_attr dest;
+    struct attribute_header value;
+    struct integer_attr port;
+};
+
+struct nat_expr {
+    struct attribute_header list, name;
+    char text[4];
+    struct attribute_header data;
+    struct integer_attr type, family, port;
+};
+
+/** Create an IPv4 NAT base chain for one direction of translation. */
+static int nat_chain(int fd, int source)
+{
+    struct {
+        struct message begin, req;
+        struct string_attr table, name;
+        struct attribute_header hook;
+        struct integer_attr point, priority, policy;
+        struct attribute_header type;
+        char text[4];
+        struct message end;
+    } b;
+
+    header(&b.begin, sizeof(b.begin), NFNL_BEGIN, 1);
+    b.begin.resource = 10u << 8;
+    header(&b.req, sizeof(b) - 2 * sizeof(b.begin), NFT_NEW_CHAIN, 0x405);
+    b.req.family = 2;
+    put_string(&b.table, 1, table_name);
+    put_string(&b.name, 3, source ? "post" : "output");
+    nest(&b.hook, 20, 4);
+    put_integer(&b.point, 1, source ? 4 : 3);
+    put_integer(&b.priority, 2, source ? 100u : (unsigned)-100);
+    put_integer(&b.policy, 5, 1);
+    b.type.len = 8;
+    b.type.type = 7;
+    b.text[0] = 'n';
+    b.text[1] = 'a';
+    b.text[2] = 't';
+    b.text[3] = 0;
+    header(&b.end, sizeof(b.end), NFNL_END, 1);
+    return send_request(fd, &b, sizeof(b)) == sizeof(b) && ack(fd, b.req.seq, 0);
+}
+
+/** Redirect the selected port to the test's bound UDP receiver. */
+static int nat_rule(int fd)
+{
+    struct {
+        struct message begin;
+        struct rule_header req;
+        struct attribute_header list;
+        struct payload_expr payload;
+        struct cmp_expr cmp;
+        struct nat_port_expr literal;
+        struct nat_expr nat;
+        struct message end;
+    } b;
+    struct verdict_expr unused;
+    const char literal[] = "immediate";
+    unsigned i;
+
+    header(&b.begin, sizeof(b.begin), NFNL_BEGIN, 1);
+    b.begin.resource = 10u << 8;
+    rule_header(&b.req, sizeof(b) - 2 * sizeof(b.begin), NFT_NEW_RULE, 0xc05);
+    put_string(&b.req.name, 2, "output");
+    nest(&b.list,
+         sizeof(b.list) + sizeof(b.payload) + sizeof(b.cmp) + sizeof(b.literal) + sizeof(b.nat), 4);
+    drop_exprs(&b.payload, &b.cmp, &unused);
+    put_integer(&b.payload.base, 2, 2);
+    put_integer(&b.payload.offset, 3, 2);
+    put_integer(&b.payload.len, 4, 2);
+    put_integer(&b.cmp.bytes, 1, 0x9e470000u);
+    b.cmp.bytes.len = 6;
+
+    nest(&b.literal.list, sizeof(b.literal), 1);
+    b.literal.name.type = 1;
+    b.literal.name.len = 4 + sizeof(literal);
+    for (i = 0; i < sizeof(b.literal.text); i++) {
+        b.literal.text[i] = i < sizeof(literal) ? literal[i] : 0;
+    }
+    nest(&b.literal.data, 24, 2);
+    put_integer(&b.literal.dest, 1, 1);
+    nest(&b.literal.value, 12, 2);
+    put_integer(&b.literal.port, 1, 0x9e480000u);
+    b.literal.port.len = 6;
+
+    nest(&b.nat.list, sizeof(b.nat), 1);
+    b.nat.name.len = 8;
+    b.nat.name.type = 1;
+    b.nat.text[0] = 'n';
+    b.nat.text[1] = 'a';
+    b.nat.text[2] = 't';
+    b.nat.text[3] = 0;
+    nest(&b.nat.data, 28, 2);
+    put_integer(&b.nat.type, 1, 1);
+    put_integer(&b.nat.family, 2, 2);
+    put_integer(&b.nat.port, 5, 1);
+    header(&b.end, sizeof(b.end), NFNL_END, 1);
+    return send_request(fd, &b, sizeof(b)) == sizeof(b) && ack(fd, b.req.header.seq, 0);
+}
+
+/** Masquerade outgoing packets on the loopback interface. */
+static int nat_masq(int fd)
+{
+    struct {
+        struct message begin;
+        struct rule_header req;
+        struct attribute_header list, entry;
+        struct string_attr name;
+        struct attribute_header data;
+        struct message end;
+    } b;
+
+    header(&b.begin, sizeof(b.begin), NFNL_BEGIN, 1);
+    b.begin.resource = 10u << 8;
+    rule_header(&b.req, sizeof(b) - 2 * sizeof(b.begin), NFT_NEW_RULE, 0xc05);
+    put_string(&b.req.name, 2, "post");
+    nest(&b.list, 24, 4);
+    nest(&b.entry, 20, 1);
+    put_string(&b.name, 1, "masq");
+    nest(&b.data, 4, 2);
+    header(&b.end, sizeof(b.end), NFNL_END, 1);
+    return send_request(fd, &b, sizeof(b)) == sizeof(b) && ack(fd, b.req.header.seq, 0);
+}
+
+/** Set up both directions for a new UDP connection on loopback. */
+static int setup_nat(int nl)
+{
+    return change(nl, NFT_NEW_TABLE, 0x600) && nat_chain(nl, 0) && nat_rule(nl) &&
+           nat_chain(nl, 1) && nat_masq(nl);
+}
+
+/** Bind IPv4 UDP to one fixed loopback port. */
+static int nat_bind(int fd, unsigned port, unsigned host)
+{
+    unsigned char addr[16] = {2, 0, 0x9e, 0, 127, 0, 0, 1};
+    unsigned long a[] = {fd, (unsigned long)addr, sizeof(addr)};
+
+    addr[3] = (unsigned char)port;
+    addr[7] = (unsigned char)host;
+    return sock_call(SC_BIND, a) == 0;
+}
+
+/** Send one byte to the returned peer and check its translated source. */
+static int nat_reply(int server, int client, int barrier)
+{
+    unsigned char peer[16], from[16], byte;
+    unsigned len = sizeof(peer);
+    unsigned long receive_peer[] = {server, (unsigned long)&byte, 1,
+                                    0x40,   (unsigned long)peer,  (unsigned long)&len};
+    unsigned long reply[] = {server, (unsigned long)&byte, 1, 0, (unsigned long)peer, sizeof(peer)};
+    unsigned long receive_reply[] = {client, (unsigned long)&byte, 1,
+                                     0x40,   (unsigned long)from,  (unsigned long)&len};
+
+    if (sock_call(SC_RECVFROM, receive_peer) != 1 || byte != 'Q' || peer[7] != 1) {
+        return 0;
+    }
+    byte = 'A';
+    return sock_call(SC_SENDTO, reply) == 1 && send_loop(barrier, 10, '6', 0) &&
+           loop_byte(barrier, 0) == '6' && sock_call(SC_RECVFROM, receive_reply) == 1 &&
+           byte == 'A' && from[2] == 0x9e && from[3] == 0x47;
+}
+
+/** Exercise a new UDP binding and its replay after removing the rule. */
+static int check_nat(int nl)
+{
+    unsigned long inet[] = {2, 2, 0};
+    unsigned long inet6[] = {10, 2, 0};
+    int client = (int)sock_call(SC_SOCKET, inet);
+    int server = (int)sock_call(SC_SOCKET, inet);
+    int barrier = (int)sock_call(SC_SOCKET, inet6);
+    int ok = client >= 0 && server >= 0 && barrier >= 0 && nat_bind(server, 0x48, 1) &&
+             nat_bind(client, 0x44, 2) && send_loop(barrier, 10, 0, 1) && setup_nat(nl) &&
+             send_loop(client, 2, 'Q', 0) && send_loop(barrier, 10, '6', 0) &&
+             loop_byte(barrier, 0) == '6' && nat_reply(server, client, barrier);
+
+    if (change(nl, NFT_DEL_TABLE, 0) && ok) {
+        ok = send_loop(client, 2, 'Q', 0) && send_loop(barrier, 10, '6', 0) &&
+             loop_byte(barrier, 0) == '6' && nat_reply(server, client, barrier);
+    } else {
+        ok = 0;
+    }
+    syscall1(SYS_CLOSE, barrier);
+    syscall1(SYS_CLOSE, server);
+    syscall1(SYS_CLOSE, client);
+    return ok;
+}
+
+/** Check the translated destination of an error and the source address
+ * and destination port in its restored UDP quote. */
+static int nat_read_error(int raw)
+{
+    unsigned char data[64];
+    unsigned long args[] = {raw, (unsigned long)data, sizeof(data), 0x40};
+
+    long size = sock_call(SC_RECV, args);
+    return size >= 56 && data[19] == 2 && data[20] == 3 && data[21] == 3 && data[43] == 2 &&
+           data[50] == 0x9e && data[51] == 0x47;
+}
+
+/** An unreachable translated port quotes the datagram the client sent. */
+static int check_nat_error(int nl)
+{
+    unsigned long inet[] = {2, 2, 0};
+    unsigned long inet6[] = {10, 2, 0};
+    unsigned long icmp[] = {2, 3, 1};
+    int client = (int)sock_call(SC_SOCKET, inet);
+    int raw = (int)sock_call(SC_SOCKET, icmp);
+    int barrier = (int)sock_call(SC_SOCKET, inet6);
+    int ok = client >= 0 && raw >= 0 && barrier >= 0 && nat_bind(client, 0x45, 2) &&
+             send_loop(barrier, 10, 0, 1) && setup_nat(nl) && send_loop(client, 2, 'Q', 0) &&
+             send_loop(barrier, 10, '6', 0) && loop_byte(barrier, 0) == '6' && nat_read_error(raw);
+
+    (void)change(nl, NFT_DEL_TABLE, 0);
+    syscall1(SYS_CLOSE, barrier);
+    syscall1(SYS_CLOSE, raw);
+    syscall1(SYS_CLOSE, client);
+    return ok;
+}
+
+/** Report the NAT row independently of the other nftables cases. */
+static void nat_case(int nl, unsigned long *sp)
+{
+    int ok;
+
+    report_begin(report_case((char **)(sp + 2 + sp[0]), "guest.default.nftprobe-nat"));
+    report_plan("udp-translation");
+    report_plan("icmp-quote");
+    ok = nl >= 0 && check_nat(nl);
+    if (!ok) {
+        report_stop("the UDP translation or its reversed reply failed");
+    } else {
+        report_held();
+        ok = check_nat_error(nl);
+        if (ok) {
+            report_held();
+            report_end();
+        } else {
+            report_stop("the ICMP error did not quote the original UDP datagram");
+        }
+    }
+    syscall1(SYS_CLOSE, nl);
+    syscall1(SYS_EXIT, ok ? 0 : 1);
+}
+
 void probe_main(unsigned long *sp);
 
 PROBE_SP_ENTRY;
@@ -501,6 +751,10 @@ void probe_main(unsigned long *sp)
     int fd = (int)sock_call(SC_SOCKET, socket);
     int ok, pass = 0;
 
+    if (sp[0] == 2 && ((const char *)sp[2])[0] == 'n') {
+        nat_case(fd, sp);
+        return;
+    }
     report_begin(report_case((char **)(sp + 2 + sp[0]), "guest.default.nftprobe"));
     report_plan("create");
     report_plan("rollback");
