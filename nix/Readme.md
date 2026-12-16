@@ -74,7 +74,7 @@ rach2.apps.debian-xterm = {
 
 From the Mac, start the guest in a shell of the testing host, as `tools/dev/testing.sh sh` opens: `testing.sh run` stops what its command leaves running, the guest with it.
 
-`make ARCH=x86_64 nix-system` builds the system for Rach2, as `nix-build nix/system -A toplevel` does, and `NIX_MODULES='[ /path/to/module.nix ]'` adds to it.
+`make ARCH=x86_64 nix-system` builds the system for Rach2, as `nix-build nix/system -A toplevel` does, and `NIX_MODULES='[ /path/to/module.nix ]'` adds to it. Give an external module with related files as a directory with a `default.nix`. The generation keeps these sources and the pinned nixpkgs in the store, where every account can read them. Builds that pass a Nix function or attribute set as a module are for temporary systems and leave out the configuration files below.
 
 ### On a machine
 
@@ -96,7 +96,9 @@ reboot
 
 The new system checks itself at each boot (`rach2-health.service`). When `rach2-generation status` says `healthy` for the running generation, `rach2-bootctl commit` makes it the default. Until then each other boot starts the GNU root. `bootctl` is named `rach2-bootctl` in this system, since systemd has a `bootctl` of its own.
 
-To change the system, build a generation there and switch; to return to the one before, roll back:
+The first boot puts `system.nix` and `configuration.nix` in `/etc/nixos`. `system.nix` gives `nixos-rebuild` the pinned system definition that was installed. Edit `configuration.nix` to change the machine. Its `imports` list includes the modules it was built with. To add a module, write it in `/etc/nixos` and add its path, such as `./local.nix`, to that list. Both kinds of root keep the directory and its edits through a reboot or a switch.
+
+As root, run `nixos-rebuild build` to build the configuration without switching. To try it at the next boot or return to the generation before, run:
 
 ```sh
 nixos-rebuild boot && reboot            # tried once, kept if its checks pass
