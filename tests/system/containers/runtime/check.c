@@ -198,7 +198,7 @@ static void run(const char *name, const struct shape *s, int code)
 
     configure(name, s);
     snprintf(bundle, sizeof bundle, BUNDLES "/%s", name);
-    status_is(name, finish(runc(-1, "run", "-b", bundle, name, NULL)), code);
+    status_is(name, finish(runc(-1, "run", "-b", bundle, name, (char *)NULL)), code);
     gone(name);
 }
 
@@ -346,21 +346,21 @@ static void part_terminal(void)
     check(listen(listener, 1) == 0, "listen");
     configure("tty", &shape);
     create = runc(-1, "create", "--console-socket", CONSOLE, "--pid-file", "/run/tty.pid", "-b",
-                  BUNDLES "/tty", "tty", NULL);
+                  BUNDLES "/tty", "tty", (char *)NULL);
     master = console_master(listener);
     /* runc's error, when it sent none, is on the console once it ends. */
     status_is("runc create", finish(create), 0);
     check(master >= 0, "receive the console");
     close(listener);
     inner = number("/run/tty.pid");
-    status_is("runc start", finish(runc(-1, "start", "tty", NULL)), 0);
+    status_is("runc start", finish(runc(-1, "start", "tty", (char *)NULL)), 0);
     expect(master, "tty: ready");
     check(write(master, "hello\n", 6) == 6, "type at the terminal");
     expect(master, "tty: got hello");
     /* The container's process outlived runc create, so it is process 1's. */
     status_is("tty", finish((pid_t)inner), 3);
     close(master);
-    status_is("runc delete", finish(runc(-1, "delete", "tty", NULL)), 0);
+    status_is("runc delete", finish(runc(-1, "delete", "tty", (char *)NULL)), 0);
     gone("tty");
 }
 
@@ -375,11 +375,11 @@ static void part_signals(void)
     configure("signals", &shape);
     check(pipe2(out, O_CLOEXEC) == 0, "pipe");
     pid = runc(out[1], "run", "--pid-file", "/run/signals.pid", "-b", BUNDLES "/signals", "signals",
-               NULL);
+               (char *)NULL);
     close(out[1]);
     expect(out[0], "ready\n");
     check(member("signals", number("/run/signals.pid")), "the container's process in its cgroup");
-    status_is("runc kill USR1", finish(runc(-1, "kill", "signals", "USR1", NULL)), 0);
+    status_is("runc kill USR1", finish(runc(-1, "kill", "signals", "USR1", (char *)NULL)), 0);
     expect(out[0], "usr1\n");
     check(kill(pid, SIGTERM) == 0, "SIGTERM to runc run");
     status_is("signals", finish(pid), 43);
@@ -398,10 +398,10 @@ static void part_exit(void)
     run("exit", &seven, 7);
     configure("hang", &hang);
     check(pipe2(out, O_CLOEXEC) == 0, "pipe");
-    pid = runc(out[1], "run", "-b", BUNDLES "/hang", "hang", NULL);
+    pid = runc(out[1], "run", "-b", BUNDLES "/hang", "hang", (char *)NULL);
     close(out[1]);
     expect(out[0], "ready\n");
-    status_is("runc kill KILL", finish(runc(-1, "kill", "hang", "KILL", NULL)), 0);
+    status_is("runc kill KILL", finish(runc(-1, "kill", "hang", "KILL", (char *)NULL)), 0);
     status_is("hang", finish(pid), 128 + SIGKILL);
     close(out[0]);
     gone("hang");
@@ -455,7 +455,7 @@ static void part_cleanup(int processes, int mounts)
     struct dirent *e;
 
     check(pipe2(out, O_CLOEXEC) == 0, "pipe");
-    pid = runc(out[1], "list", "-q", NULL);
+    pid = runc(out[1], "list", "-q", (char *)NULL);
     close(out[1]);
     n = read(out[0], listed, sizeof listed);
     close(out[0]);
