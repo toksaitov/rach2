@@ -2,10 +2,10 @@
  * drm_client.c: the console as an in-kernel DRM client, Linux's fbdev
  * emulation: it draws on a buffer of its device that it scans out itself,
  * and gives the screen and the keyboard to a master of that device until
- * the device's last open file closes, when it lights its outputs dark and
- * draws CON_RETURN_MS later, or a display changes while a file is open and
- * none holds the role, as Linux's fbdev emulation sets its mode again only
- * from drm_lastclose and its hotplug handler.
+ * the last open file of the device's primary node closes, when it lights
+ * its outputs dark and draws CON_RETURN_MS later, or a display changes
+ * while a file is open and none holds the role, as Linux's fbdev emulation
+ * sets its mode again only from drm_lastclose and its hotplug handler.
  */
 
 #include "drm.h"
@@ -77,8 +77,9 @@
  * context and may sleep for the commit, and a new master may come
  * meanwhile, which `gen` tells.
  *
- * The return comes in two steps. At the device's last close the console
- * lights its outputs at once on its buffer cleared to black, as Linux's
+ * The return comes in two steps. At the last close of the device's primary
+ * node the console lights its outputs at once on its buffer cleared to
+ * black, as Linux's
  * fbdev emulation sets its mode at drm_lastclose while its console draws
  * nothing on a virtual terminal in KD_GRAPHICS, which Rach2 lacks; no
  * output stays off between two masters, where QEMU would show a notice of
@@ -87,7 +88,10 @@
  * that a program that passes the screen to the next, as the login window
  * does to the desktop at a login and the desktop to the login window at a
  * log out, shows nothing of the console between them. A hotplug in that
- * time lights the outputs dark again and waits for the same return.
+ * time lights the outputs dark again and waits for the same return. A file
+ * of the render node neither waits for the return nor stops it, since it
+ * can neither set a mode nor become master: on Linux the console comes
+ * back through the virtual terminal whatever render files are open.
  */
 
 /* The pixel format of the console's buffer, XRGB8888: red in bits 16 to
@@ -101,7 +105,7 @@
  * I/O delay of HZ/20. */
 #define CON_FLUSH_MS 50u
 
-/* The milliseconds from the device's last close to the console's drawing:
+/* The milliseconds from the last close to the console's drawing:
  * some three times the longest hand-over measured, 0.6 s from the login
  * window to the desktop at a login in QEMU. */
 #define CON_RETURN_MS 2000u
@@ -1124,14 +1128,14 @@ static void con_return_later(struct drm_device *dev)
 }
 
 /** The console's return, the commit worker's, under the big lock: take the
- * screen back if the device is still the console's and no file of it is
- * open, a master's or another whose last close queues the return again.
- * May sleep. */
+ * screen back if the device is still the console's and no master holds it,
+ * whatever render files opened meanwhile, since a master's coming calls
+ * the return off (`con_master_changed`). May sleep. */
 static void con_return_work(struct drm_work *work)
 {
     struct drm_device *dev = work->dev;
 
-    if (dev == con.dev && con.handed && !dev->master && dev->open_count == 0) {
+    if (dev == con.dev && con.handed && !dev->master) {
         con_take_back(dev);
     }
 }
@@ -1308,7 +1312,7 @@ void drm_client_dev_hotplug(struct drm_device *dev)
          * the device. After the last close the outputs are lit dark again
          * for the return that close queued, since the master's outputs
          * going off may raise this. */
-        if (dev->open_count == 0) {
+        if (!drm_primary_open(dev)) {
             con_return_later(dev);
         } else {
             con_take_back(dev);

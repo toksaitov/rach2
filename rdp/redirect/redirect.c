@@ -37,18 +37,33 @@ struct drive_ask {
     struct drive_ask *next;
     uint32_t id;
     uint32_t size; /* the most that a read may bring */
+
+    /* A listing. */
+    uint32_t drive;
+    char *path;
     uint8_t *list; /* a directory's entries so far, a message's worth */
     size_t used;
-    int any;          /* the directory had one */
+    uint64_t count;   /* the entries the client named, but . and .. */
+    int any;          /* the directory had one, . or .. too */
+    int probe;        /* it had none: the path is being opened, */
+    int closing;      /* and was, and is being closed again */
     uint64_t sent_ns; /* when the last message of them went */
 };
 
-/** Nanoseconds since 1970 of a Windows file time, 0 for none. */
+/**
+ * Nanoseconds since 1970 of a Windows file time, or 0 for none and for one
+ * that nanoseconds since 1970 cannot hold, before 1678 or after 2262.
+ */
 int64_t files_time(uint64_t filetime)
 {
-    if (!filetime || filetime > INT64_MAX / 100)
+    int64_t since;
+
+    if (!filetime || filetime > (uint64_t)INT64_MAX)
         return 0;
-    return ((int64_t)filetime - EPOCH_100NS) * 100;
+    since = (int64_t)filetime - EPOCH_100NS;
+    if (since > INT64_MAX / 100 || since < INT64_MIN / 100)
+        return 0;
+    return since * 100;
 }
 
 /** The Windows file time of nanoseconds since 1970. */
@@ -155,6 +170,7 @@ static void end_ask(struct conn *c, struct drive_ask *a)
     if (*p)
         *p = a->next;
     pthread_mutex_unlock(&c->files.lock);
+    free(a->path);
     free(a->list);
     free(a);
 }
@@ -170,7 +186,23 @@ static void finish(struct conn *c, struct drive_ask *a, UINT32 status, uint64_t 
 /** The completion of what has no result but its status. */
 static void on_done(RdpdrServerContext *ctx, void *data, UINT32 status)
 {
-    finish(ctx->data, data, status, 0, 0);
+    struct drive_ask *a = data;
+
+    /* The close of a listing's open answers nobody. */
+    if (a->closing)
+        end_ask(ctx->data, a);
+    else
+        finish(ctx->data, data, status, 0, 0);
+}
+
+/** Send the end of a listing, which says how many entries the client named,
+ * or its error, and forget it. */
+static void end_listing(struct conn *c, struct drive_ask *a, int error)
+{
+    struct rdp_file_reply r = {.id = a->id, .error = error, .value = a->count};
+
+    send_reply(c, 0, &r, a->list, error ? 0 : a->used);
+    end_ask(c, a);
 }
 
 /** One entry of a directory, or the end of them, which a status says. */
@@ -186,24 +218,34 @@ static void on_entry(RdpdrServerContext *ctx, void *data, UINT32 status,
     int dir, readonly;
 
     if (status != (UINT32)STATUS_SUCCESS) {
-        /* The last entry is followed by this status, and an empty directory
-         * has the other at once. */
-        if (status != (UINT32)STATUS_NO_MORE_FILES &&
-            !(status == (UINT32)STATUS_NO_SUCH_FILE && a->any))
-            r.error = status_errno(status);
-        send_reply(c, 0, &r, a->list, r.error ? 0 : a->used);
-        end_ask(c, a);
+        /* The last entry is followed by STATUS_NO_MORE_FILES. The other
+         * comes before any entry from a directory that is not there, as
+         * FreeRDP's client answers its open, and from one that has none, as
+         * Windows answers of a drive's root: an open of the path tells which. */
+        if (status == (UINT32)STATUS_NO_SUCH_FILE && !a->any) {
+            a->probe = 1;
+            if (ctx->DriveOpenFile(ctx, a, a->drive, a->path, FILE_READ_ATTRIBUTES, FILE_OPEN) ==
+                CHANNEL_RC_OK)
+                return;
+            end_listing(c, a, EIO);
+            return;
+        }
+        end_listing(c, a,
+                    status == (UINT32)STATUS_NO_MORE_FILES || status == (UINT32)STATUS_NO_SUCH_FILE
+                        ? 0
+                        : status_errno(status));
         return;
     }
     a->any = 1;
     if (!f || strcmp(f->FileName, ".") == 0 || strcmp(f->FileName, "..") == 0)
         return;
+    a->count++;
     size = (uint64_t)f->EndOfFile.QuadPart;
     mtime = files_time((uint64_t)f->LastWriteTime.QuadPart);
     dir = (f->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     readonly = (f->FileAttributes & FILE_ATTRIBUTE_READONLY) != 0;
-    took = files_put_entry(a->list + a->used, room - a->used, size, mtime, dir, readonly,
-                           f->FileName);
+    took =
+        files_put_entry(a->list + a->used, room - a->used, size, mtime, dir, readonly, f->FileName);
     if (!took || conn_now_ns() - a->sent_ns > HOLD_NS) {
         send_reply(c, RDP_MSG_MORE, &r, a->list, a->used);
         a->sent_ns = conn_now_ns();
@@ -213,11 +255,26 @@ static void on_entry(RdpdrServerContext *ctx, void *data, UINT32 status,
     a->used += took;
 }
 
-/** A file is open. */
+/** A file is open, or the path of a listing that found nothing is there. */
 static void on_open(RdpdrServerContext *ctx, void *data, UINT32 status, UINT32 device, UINT32 file)
 {
-    (void)device;
-    finish(ctx->data, data, status, file, 0);
+    struct drive_ask *a = data;
+
+    if (!a->probe) {
+        finish(ctx->data, data, status, file, 0);
+        return;
+    }
+    /* A directory with no entries, which the client may close when it will. */
+    if (status == (UINT32)STATUS_SUCCESS) {
+        struct rdp_file_reply r = {.id = a->id};
+
+        send_reply(ctx->data, 0, &r, NULL, 0);
+        a->closing = 1;
+        if (ctx->DriveCloseFile(ctx, a, device, file) != CHANNEL_RC_OK)
+            end_ask(ctx->data, a);
+        return;
+    }
+    end_listing(ctx->data, a, status_errno(status));
 }
 
 /** A part of a file arrived. */
@@ -363,8 +420,7 @@ static UINT ask_path(RdpdrServerContext *d, struct drive_ask *a, const struct rd
         return d->DriveSetFileSize(d, a, q->drive, path, q->size);
     case RDP_FILE_TIMES:
         return d->DriveSetFileTimes(
-            d, a, q->drive, path,
-            q->atime_ns == INT64_MIN ? 0 : (INT64)files_filetime(q->atime_ns),
+            d, a, q->drive, path, q->atime_ns == INT64_MIN ? 0 : (INT64)files_filetime(q->atime_ns),
             q->mtime_ns == INT64_MIN ? 0 : (INT64)files_filetime(q->mtime_ns));
     case RDP_FILE_SPACE:
         return d->DriveQueryVolumeInformation(d, a, q->drive);
@@ -373,8 +429,11 @@ static UINT ask_path(RdpdrServerContext *d, struct drive_ask *a, const struct rd
     }
 }
 
-/** Remember a question. Returns NULL when there are too many, or no memory. */
-static struct drive_ask *new_ask(struct conn *c, const struct rdp_file_ask *q)
+/**
+ * Remember a question, a listing with its `path`. Returns NULL when there are
+ * too many, or no memory.
+ */
+static struct drive_ask *new_ask(struct conn *c, const struct rdp_file_ask *q, const char *path)
 {
     struct drive_ask *a = calloc(1, sizeof(*a)), *p;
     int n = 0;
@@ -384,7 +443,10 @@ static struct drive_ask *new_ask(struct conn *c, const struct rdp_file_ask *q)
     a->id = q->id;
     a->sent_ns = conn_now_ns();
     a->size = q->op == RDP_FILE_READ ? (uint32_t)q->size : 0;
-    if (q->op == RDP_FILE_LIST && !(a->list = malloc(RDP_MSG_MAX_BODY))) {
+    a->drive = q->drive;
+    if (q->op == RDP_FILE_LIST &&
+        (!(a->list = malloc(RDP_MSG_MAX_BODY)) || !(a->path = strdup(path)))) {
+        free(a->list);
         free(a);
         return NULL;
     }
@@ -398,6 +460,7 @@ static struct drive_ask *new_ask(struct conn *c, const struct rdp_file_ask *q)
     pthread_mutex_unlock(&c->files.lock);
     if (n < MAX_ASKS)
         return a;
+    free(a->path);
     free(a->list);
     free(a);
     return NULL;
@@ -425,12 +488,12 @@ static void handle_ask(struct conn *c, const struct rdp_msg *m)
     if (q->op == RDP_FILE_READ || q->op == RDP_FILE_WRITE || q->op == RDP_FILE_CLOSE
             ? q->size > RDP_FILE_CHUNK || (q->op == RDP_FILE_WRITE && q->size != len)
             : n == len || n >= RDP_FILE_PATH ||
-                  (q->op == RDP_FILE_RENAME && (n + 1 >= len || strnlen(to, len - n - 1) ==
-                                                                    len - n - 1))) {
+                  (q->op == RDP_FILE_RENAME &&
+                   (n + 1 >= len || strnlen(to, len - n - 1) == len - n - 1))) {
         files_reply(c, q->id, EINVAL, 0, 0, NULL, 0);
         return;
     }
-    a = d ? new_ask(c, q) : NULL;
+    a = d ? new_ask(c, q, rest) : NULL;
     if (!a) {
         files_reply(c, q->id, d ? EAGAIN : ENODEV, 0, 0, NULL, 0);
         return;

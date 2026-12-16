@@ -82,6 +82,13 @@ void drm_master_changed(struct drm_device *d, struct drm_file *master)
     }
 }
 
+/** Whether a file of the card is open: every file the rows open is the
+ * card's, which `open_count` counts. */
+int drm_primary_open(const struct drm_device *d)
+{
+    return d->open_count != 0;
+}
+
 /* ---- the device's references and the aperture ---- */
 
 static int firmware;

@@ -2260,6 +2260,10 @@ void drm_master_notifier_unregister(struct drm_master_notifier *n);
 /** Run every listener for `dev`'s new master `master`, or NULL. */
 void drm_master_changed(struct drm_device *dev, struct drm_file *master);
 
+/** Whether a file of `dev`'s primary node is open, which only such a file
+ * can make master. Under the big lock, which keeps the list of files. */
+int drm_primary_open(const struct drm_device *dev);
+
 /** Release what `file` holds of the master role as its file is released:
  * its magic, and the role, which the listeners are told of. */
 void drm_master_release(struct drm_file *file);
@@ -2540,16 +2544,17 @@ void drm_client_dev_register(struct drm_device *dev);
 void drm_client_dev_unregister(struct drm_device *dev);
 /** `dev`'s outputs changed: while no master holds the console's device, the
  * console sets its mode again on the outputs connected now, taking the
- * screen back from a program that dropped the role; after the device's last
- * close it lights them dark and waits for the return that close queued.
- * Process context; may sleep. */
+ * screen back from a program that dropped the role; after the last close of
+ * the device's primary node it lights them dark and waits for the return
+ * that close queued. Process context; may sleep. */
 void drm_client_dev_hotplug(struct drm_device *dev);
-/** The last open file of `dev` has been released, as Linux's
- * drm_lastclose: the console lights its outputs at once on its buffer
- * cleared to black, and two seconds later, through the commit worker,
- * takes back the screen, /fb and the keyboard that it gave a master of its
- * device, unless a master comes or a file is open by then. Process
- * context; may sleep. */
+/** The last open file of `dev`'s primary node has been released, as
+ * Linux's drm_lastclose comes after the device's last: the console lights
+ * its outputs at once on its buffer cleared to black, and two seconds
+ * later, through the commit worker, takes back the screen, /fb and the
+ * keyboard that it gave a master of its device, unless a master comes by
+ * then. Files of the render node, which cannot hold the screen, count for
+ * neither. Process context; may sleep. */
 void drm_client_dev_lastclose(struct drm_device *dev);
 /** The loader's framebuffer has gone, with the device whose aperture
  * showed it, which its driver gives to another owner: a console still on

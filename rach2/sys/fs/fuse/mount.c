@@ -261,7 +261,7 @@ static int fuse_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags
         kfree(fs);
         return -EINVAL;
     }
-    rc = fuse_conn_userns(fs->conn) == (struct userns *)ns_of(current_proc, NS_USER) ? 0 : -EINVAL;
+    rc = fuse_conn_userns(fs->conn) == proc_userns(current_proc) ? 0 : -EINVAL;
     if (!rc) {
         rc = take_subtype(mnt, &o);
     }
@@ -292,6 +292,7 @@ static int fuse_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags
     fs->destroy = dev != NULL;
     mnt->priv = fs;
     mnt->show_options = show_options;
+    mnt->nodev_sync = VFS_NODEV_SYNCFS;
     mnt->names_by_upcall = 1;
     mnt->sb_posixacl = 1;
     fuse_conn_set_notify(fs->conn, fuse_notify, fs);
@@ -338,6 +339,7 @@ int fuse_mount_conn(struct vfs_mount *mnt, struct fuse_conn *fc)
         return rc;
     }
     mnt->priv = fs;
+    mnt->nodev_sync = VFS_NODEV_SYNC;
     mnt->names_by_upcall = 1;
     mnt->sb_posixacl = 1;
     fuse_conn_set_notify(fc, fuse_notify, fs);
@@ -358,7 +360,7 @@ static void fuse_umount_begin(struct vfs_mount *mnt)
  * FORGET, and the connection's notifications stop reaching the mount. A
  * fuseblk mount then sends DESTROY and waits for its answer, as Linux's
  * `fuse_send_destroy` does, so that a daemon such as ntfs-3g has written
- * its volume back before the unmount returns.
+ * its volume back before the unmount returns. Only SIGKILL ends that wait.
  */
 static void fuse_unmount(struct vfs_mount *mnt)
 {
@@ -368,6 +370,7 @@ static void fuse_unmount(struct vfs_mount *mnt)
     fuse_conn_set_notify(fs->conn, NULL, NULL);
     fuse_names_drop(fs);
     if (fs->destroy && fuse_conn_minor(fs->conn) != 0) {
+        args.wait = FUSE_WAIT_KILL;
         fuse_call(fs->conn, FUSE_DESTROY, 0, &args);
     }
     fuse_conn_abort(fs->conn);
@@ -409,8 +412,9 @@ static int fuse_statfs(struct vfs_mount *mnt, struct vfs_statfs *st)
  * and close and do not stop an unmount, then ask a daemon with SYNCFS for
  * the volume's write-through barrier, on a transport that asks for it.
  * /dev/fuse does not, as on Linux, where only virtiofs sets `sync_fs`:
- * sync(2) of every user would otherwise wait for any user's daemon. Other
- * writes reach the daemon before they return. */
+ * sync(2) of every user would otherwise wait for any user's daemon, so
+ * sync(2) leaves a `fuse` mount out and syncfs(2) of one of its files comes
+ * here (`nodev_sync`). Other writes reach the daemon before they return. */
 static int fuse_sync(struct vfs_mount *mnt)
 {
     struct fuse_fs *fs = mnt->priv;
@@ -507,7 +511,7 @@ int fuse_mount_register(void)
     fuse_ops.map = fuse_map;
     fuse_ops.umount_begin = fuse_umount_begin;
     fuse_ops.fallocate = fuse_fallocate;
-    fuse_ops.tmpfile = fuse_tmpfile;
+    fuse_ops.create_open = fuse_create_open;
     fuse_ops.xattr = fuse_xattr;
     fuse_ops.check_acl = fuse_check_acl;
     fuse_cache_register();

@@ -4,7 +4,8 @@
  * passthrough example does: each reply goes by writev, requests are read by
  * read and readv in turn, and the daemon walks its backing paths while the
  * kernel waits for it to create and rename. With default_permissions it
- * serves CREATE; without, it refuses CREATE, so that files come by MKNOD.
+ * serves CREATE, and only mknod(2) sends MKNOD; without, it refuses CREATE,
+ * so that every file comes by MKNOD.
  */
 
 #define _GNU_SOURCE
@@ -15,7 +16,6 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <linux/loop.h>
 #include <sys/fsuid.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
@@ -29,6 +29,11 @@
 
 #include "check.h"
 #include "wire.h"
+
+/* The parts of Linux's <linux/loop.h> used here, which musl lacks. */
+#define LOOP_SET_FD       0x4C00
+#define LOOP_CLR_FD       0x4C01
+#define LOOP_CTL_GET_FREE 0x4C82
 
 #define USER          1000
 #define BACK          "/b"
@@ -241,9 +246,9 @@ static void do_setattr(int fd, const struct fuse_in *in, size_t bytes)
     answer(fd, in, rc, &out, sizeof(out));
 }
 
-/** MKNOD of a regular file, which the kernel sends for open with O_CREAT
- * once CREATE is refused, from the user whose request it is. Making the
- * file walks BACK while the client's creation waits. */
+/** MKNOD of a regular file, which the kernel sends for mknod(2), and for
+ * open with O_CREAT once CREATE is refused, from the user whose request it
+ * is. Making the file walks BACK while the client's creation waits. */
 static void do_mknod(int fd, const struct fuse_in *in, size_t bytes)
 {
     struct fuse_mknod_in mk;
@@ -253,8 +258,8 @@ static void do_mknod(int fd, const struct fuse_in *in, size_t bytes)
     require(bytes > sizeof(*in) + sizeof(mk), "MKNOD body");
     memcpy(&mk, in + 1, sizeof(mk));
     require(S_ISREG(mk.mode) && in->uid == USER && in->gid == USER, "MKNOD of a file by the user");
-    require(!serve_create, "MKNOD only from a daemon that refused CREATE");
     child(rel, in->nodeid, name_at(in, bytes, sizeof(mk)));
+    require(!serve_create || strcmp(rel, "n") == 0, "MKNOD for an open only after CREATE failed");
     backing(full, rel);
     made = open(full, O_CREAT | O_EXCL | O_WRONLY, mk.mode & 07777);
     if (made < 0) {
@@ -380,10 +385,10 @@ static void do_readlink(int fd, const struct fuse_in *in, size_t bytes)
     answer(fd, in, n < 0 ? -errno : 0, target, n < 0 ? 0 : (uint32_t)n);
 }
 
-/** CREATE of a regular file by the user, which the kernel sends with O_RDWR,
- * O_CREAT and O_EXCL: the daemon makes the backing file, walking BACK while
- * the client's creation waits, and answers its entry and the handle
- * MADE_FH. A daemon that does not serve it refuses it once. */
+/** CREATE of a regular file by the user, which the kernel sends with the
+ * open's O_WRONLY, O_CREAT and O_EXCL: the daemon makes the backing file,
+ * walking BACK while the client's creation waits, and answers its entry and
+ * the handle MADE_FH. A daemon that does not serve it refuses it once. */
 static void do_create(int fd, const struct fuse_in *in, size_t bytes)
 {
     struct fuse_create_in cr;
@@ -401,7 +406,8 @@ static void do_create(int fd, const struct fuse_in *in, size_t bytes)
     }
     require(bytes > sizeof(*in) + sizeof(cr), "CREATE body");
     memcpy(&cr, in + 1, sizeof(cr));
-    require(S_ISREG(cr.mode) && cr.flags == (O_RDWR | O_CREAT | O_EXCL) && in->uid == USER,
+    require(S_ISREG(cr.mode) && in->uid == USER &&
+                (cr.flags & (O_ACCMODE | O_CREAT | O_EXCL)) == (O_WRONLY | O_CREAT | O_EXCL),
             "CREATE of a new file by the user");
     child(rel, in->nodeid, name_at(in, bytes, sizeof(cr)));
     backing(full, rel);
@@ -797,7 +803,7 @@ static void client_checks(int policy)
                 "the daemon judges without default_permissions");
     }
     require(mknod(POINT "/n", S_IFREG | 0644, 0) == 0 && unlink(POINT "/n") == 0,
-            "mknod of a file, whose handle from CREATE no open takes");
+            "mknod of a file");
     make_file(POINT "/keep");
     make_file(POINT "/hang");
 }
@@ -1000,19 +1006,28 @@ void user_exercise(int policy)
             policy ? "with" : "without");
 }
 
+/* The names the fuseblk mount keeps at its end, each of a node of its own,
+ * whose references fill more requests than the queue takes of others. */
+#define BLK_NAMES 3000u
+
 /** Serve a fuseblk mount, from after the mount, since a read before it is
- * EPERM: INIT, the root's attributes, and DESTROY, which says so on `told`
- * before its answer; then end at ENODEV. */
+ * EPERM: INIT, the root's attributes, LOOKUP of any name as a new file kept
+ * for long, and DESTROY, which says so on `told` before its answer, once
+ * every reference LOOKUP gave has come back; then end at ENODEV. */
 static void serve_blk(int fd, int told)
 {
     static union {
         struct fuse_in in;
         char wire[FUSE_MESSAGE_MAX + 4096];
     } request;
+    uint64_t given = 0, back = 0;
 
     for (;;) {
         ssize_t bytes = read(fd, request.wire, sizeof(request));
+        const uint64_t *body = (const uint64_t *)(&request.in + 1);
         struct fuse_attr_out out;
+        struct fuse_entry_out made;
+        uint32_t i;
 
         if (bytes < 0 && errno == ENODEV) {
             _exit(0);
@@ -1026,10 +1041,25 @@ static void serve_blk(int fd, int told)
             out.attr.mode = 040755;
             out.attr.nlink = 2;
             answer(fd, &request.in, 0, &out, sizeof(out));
+        } else if (request.in.opcode == FUSE_LOOKUP) {
+            memset(&made, 0, sizeof(made));
+            made.nodeid = 2 + given++;
+            made.entry_valid = made.attr_valid = 100000;
+            made.attr.ino = made.nodeid;
+            made.attr.mode = 0100644;
+            made.attr.nlink = 1;
+            answer(fd, &request.in, 0, &made, sizeof(made));
+        } else if (request.in.opcode == FUSE_FORGET) {
+            back += body[0];
+        } else if (request.in.opcode == FUSE_BATCH_FORGET) {
+            for (i = 0; i < (uint32_t)body[0]; i++) {
+                back += body[2 + 2 * i];
+            }
         } else if (request.in.opcode == FUSE_DESTROY) {
+            require(back == given, "FORGET of every name before DESTROY");
             require(write(told, "d", 1) == 1, "say DESTROY came");
             answer(fd, &request.in, 0, NULL, 0);
-        } else if (request.in.opcode != FUSE_FORGET && request.in.opcode != FUSE_BATCH_FORGET) {
+        } else {
             answer(fd, &request.in, -ENOSYS, NULL, 0);
         }
     }
@@ -1039,6 +1069,7 @@ void blk_exercise(void)
 {
     int control, loop, image, fd, told[2], status, n;
     char path[32], options[96], byte;
+    uint32_t i;
     struct stat st;
     pid_t daemon_pid;
 
@@ -1065,6 +1096,10 @@ void blk_exercise(void)
     close(told[1]);
     close(fd);
     require(stat("/f", &st) == 0 && S_ISDIR(st.st_mode), "stat the fuseblk root");
+    for (i = 0; i < BLK_NAMES; i++) {
+        snprintf(path, sizeof(path), "/f/n%u", i);
+        require(stat(path, &st) == 0 && S_ISREG(st.st_mode), "stat a name to keep");
+    }
     require(fcntl(told[0], F_SETFL, O_NONBLOCK) == 0 && read(told[0], &byte, 1) == -1 &&
                 errno == EAGAIN,
             "no DESTROY before the unmount");

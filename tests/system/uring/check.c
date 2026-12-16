@@ -52,10 +52,12 @@ static uint32_t *word(void *base, unsigned offset)
     return (void *)((char *)base + offset);
 }
 
-/** Create a ring and map the queues and entries using the published ABI. */
-static void open_ring(struct ring *r, unsigned count)
+/** Create a ring with the setup `flags` and map the queues and entries
+ * using the published ABI. */
+static void open_ring_with(struct ring *r, unsigned count, unsigned flags)
 {
     memset(r, 0, sizeof(*r));
+    r->p.flags = flags;
     r->fd = (int)syscall(URING_SETUP, count, &r->p);
     require(r->fd >= 0, "setup");
     require(fcntl(r->fd, F_GETFD) == FD_CLOEXEC, "close on exec");
@@ -71,6 +73,12 @@ static void open_ring(struct ring *r, unsigned count)
     r->array = word(r->queues, r->p.sq.extra);
     r->dropped = word(r->queues, r->p.sq.payload);
     r->cqes = (void *)((char *)r->queues + r->p.cq.payload);
+}
+
+/** Create a ring with no setup flags (`open_ring_with`). */
+static void open_ring(struct ring *r, unsigned count)
+{
+    open_ring_with(r, count, 0);
 }
 
 /** Submit and optionally wait for a minimum number of CQEs. */
@@ -109,6 +117,37 @@ static void get(struct ring *r, uint64_t tag, int result)
     __atomic_store_n(r->cq_head, head + 1, __ATOMIC_RELEASE);
 }
 
+/** Close the ring and discard both remaining mappings. */
+static void close_ring(struct ring *r)
+{
+    require(close(r->fd) == 0, "close ring");
+    require(munmap(r->queues, r->length) == 0, "unmap queues");
+    require(munmap(r->sqes, r->p.sq_entries * sizeof(*r->sqes)) == 0, "unmap entries");
+}
+
+/** Check that an entry refused before it runs ends its batch, counted, on
+ * a ring without IORING_SETUP_SUBMIT_ALL, and ends none on a ring with it. */
+static void refused_entries(void)
+{
+    struct ring r;
+
+    open_ring(&r, 4);
+    put(&r, 255, 18);
+    put(&r, 0, 19);
+    require(enter(&r, 2, 0) == 1 && *r.sq_head == 1, "refused entry ends the batch");
+    get(&r, 18, -EOPNOTSUPP);
+    require(enter(&r, 1, 0) == 1 && *r.sq_head == 2, "submit after a refused entry");
+    get(&r, 19, 0);
+    close_ring(&r);
+    open_ring_with(&r, 4, URING_SETUP_SUBMIT_ALL);
+    put(&r, 255, 20);
+    put(&r, 0, 21);
+    require(enter(&r, 2, 0) == 2 && *r.sq_head == 2, "submit all past a refused entry");
+    get(&r, 20, -EOPNOTSUPP);
+    get(&r, 21, 0);
+    close_ring(&r);
+}
+
 /** Check ABI layout, validation, back pressure and ring wraparound. */
 static void queues(void)
 {
@@ -139,6 +178,7 @@ static void queues(void)
     put(&r, 255, 17);
     require(enter(&r, 2, 1) == 2 && *r.dropped == 1 && *r.sq_head == 2, "invalid submissions");
     get(&r, 17, -EOPNOTSUPP);
+    refused_entries();
     for (i = 0; i < r.p.cq_entries; i++) {
         put(&r, 0, i);
         require(enter(&r, 1, 0) == 1, "fill completion queue");
@@ -196,14 +236,6 @@ static void inherited(void)
 static long registration(const struct ring *r, unsigned op, const void *arg, unsigned count)
 {
     return syscall(URING_REGISTER, r->fd, op, arg, count);
-}
-
-/** Close the ring and discard both remaining mappings. */
-static void close_ring(struct ring *r)
-{
-    require(close(r->fd) == 0, "close ring");
-    require(munmap(r->queues, r->length) == 0, "unmap queues");
-    require(munmap(r->sqes, r->p.sq_entries * sizeof(*r->sqes)) == 0, "unmap entries");
 }
 
 /** Write, sync and read real file contents using ordinary and fixed SQEs. */

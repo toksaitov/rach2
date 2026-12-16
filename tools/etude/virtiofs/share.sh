@@ -35,8 +35,10 @@
 # which the guest changes as far as virtiofsd's account may; a store is never
 # served writable. It needs Nix, whose virtiofsd it builds from the pin, and
 # for store paths unshare(1) with user namespaces. RACH2_VIRTIOFSD names
-# another virtiofsd. The exit status is 0 when the command did its work, 1
-# when it failed and 2 for a wrong usage.
+# another virtiofsd. RACH2_VIRTIOFSD_LOG is the level of virtiofsd's log,
+# STATE/virtiofsd.log, warn by default; debug names each request a guest
+# sends to a share of a directory. The exit status is 0 when the command did
+# its work, 1 when it failed and 2 for a wrong usage.
 
 set -eu
 
@@ -92,7 +94,7 @@ start_dir()
     daemon=$(virtiofsd "$1")
     # shellcheck disable=SC2086
     (cd "$1" && exec "$daemon" --shared-dir "$dir" --socket-path socket $access \
-        --sandbox none --cache auto --log-level warn) > "$1/virtiofsd.log" 2>&1 &
+        --sandbox none --cache auto --log-level "${RACH2_VIRTIOFSD_LOG:-warn}") > "$1/virtiofsd.log" 2>&1 &
     echo $! > "$1/pid"
     listening "$1" $!
 }

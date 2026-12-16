@@ -121,6 +121,13 @@ typedef struct pipe {
      * meanwhile, so no byte goes to two readers. */
     int spliced;
     wait_queue_t splice_wq;
+    /* The bytes of the ring and the buffers that splices from sources that
+     * cannot take their bytes back have taken before reading them
+     * (`pipe_splice_hold`), until each writes its bytes and gives the rest
+     * back (`pipe_splice_finish`): `pipe_free_space` and `pipe_slots_free`
+     * leave them out, so no other writer uses them, and a resize keeps them. */
+    uint32_t held;
+    uint32_t held_slots;
     /* Linux's page buffers over the ring, which its shrink rule counts
      * (`pipe_set_size`): each buffer that still holds bytes, and each empty
      * one a write whose page faulted left, oldest first, `bufs` of them
@@ -203,16 +210,42 @@ int pipe_is(const struct fd_entry *e);
 int32_t pipe_splice_write(struct fd_entry *e, const char __user *buf, uint32_t count, int nonblock,
                           uint32_t src);
 
+/* The room a splice holds in a pipe for bytes it has yet to read from a
+ * source that cannot take them back (`pipe_splice_hold`). */
+struct pipe_hold {
+    uint32_t bytes; /* of the ring */
+    uint32_t slots; /* buffers, one for each page the bytes reach */
+};
+
 /**
- * Write the `count` bytes at `buf`, which a splice took from a source that
- * cannot have them back, to the write end `e`, as `pipe_splice_write` does:
- * all of them, for which it waits, whatever O_NONBLOCK says and through any
- * signal but SIGKILL, when another writer took the room the splice had
- * found. Returns `count`, or the fewer written before SIGKILL or the last
- * reader's close, or -EPIPE, with SIGPIPE raised, -EINTR or another of
- * `pipe_splice_write`'s errors when that was none.
+ * Wait for room in the pipe of the write end `e` unless `nonblock`, as
+ * `pipe_splice_room` does, give the pipe its ring, and hold `*h`, the room
+ * for up to `max` bytes whose first lies `src` bytes into its source page,
+ * which no other writer may use until `pipe_splice_finish` or
+ * `pipe_splice_unhold`, one of which the caller must make whenever this
+ * returns 0 or more. Returns the bytes held, or -EAGAIN, -EINTR, -EBADF,
+ * -ENOMEM for a ring the heap has no room for, or -EPIPE with SIGPIPE
+ * raised when no reader is left, with nothing held. A splice from a socket
+ * or a FUSE device holds the room before it takes the bytes, as Linux's
+ * holds the pipe's lock across the read, so that the bytes always fit.
  */
-int32_t pipe_splice_finish(struct fd_entry *e, const char __user *buf, uint32_t count);
+int32_t pipe_splice_hold(struct fd_entry *e, int nonblock, uint32_t src, uint32_t max,
+                         struct pipe_hold *h);
+
+/**
+ * Write the `count` bytes at `buf`, no more than `h` holds, which a splice
+ * took from a source that cannot have them back, to the write end `e` in
+ * the room `h` holds (`pipe_splice_hold`), as `pipe_splice_write` writes
+ * from a source whose first byte starts a page, and give the hold back,
+ * the room the bytes did not take among it. Never waits. Returns `count`,
+ * or -EPIPE, with SIGPIPE raised, once no reader is left.
+ */
+int32_t pipe_splice_finish(struct fd_entry *e, const char __user *buf, uint32_t count,
+                           struct pipe_hold *h);
+
+/** Give back the room `h` holds in the pipe of the write end `e`
+ * (`pipe_splice_hold`), for a splice whose source gave it nothing. */
+void pipe_splice_unhold(struct fd_entry *e, struct pipe_hold *h);
 
 struct kernel_iovec;
 
@@ -333,7 +366,7 @@ long sys_pipe2(struct isr_params *params);
 /** The bytes buffered. */
 uint32_t pipe_available(const pipe_t *p);
 
-/** The bytes the ring has room for. */
+/** The bytes the ring has room for, less those splices hold (`held`). */
 uint32_t pipe_free_space(const pipe_t *p);
 
 /**

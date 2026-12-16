@@ -500,7 +500,7 @@ static void gate_cold(void)
 {
     uint32_t written = 0;
 
-    (void)vfs_sync_all();
+    (void)vfs_sync_all(NULL);
     vfs_root_forget_names();
     (void)bcache_shrink(0xFFFFFFFFu, 0, &written);
 }

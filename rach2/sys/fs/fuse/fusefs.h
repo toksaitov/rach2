@@ -64,11 +64,12 @@ struct fuse_fs {
     struct vfs_mount *mnt; /* the base mount, which a write-back error is recorded on */
 };
 
-/* The open flags CREATE sends, O_RDWR, O_CREAT and O_EXCL in Linux's
- * numbering, since the VFS's create carries none of the open's. */
-#define FUSE_CREATE_ACCESS 02u
-#define FUSE_CREATE_NEW    0300u
-#define FUSE_O_TMPFILE     020200000u /* Linux's O_TMPFILE on x86 */
+/* The open flags that make a file, in x86's numbering: O_CREAT and O_EXCL,
+ * which CREATE always sends, since the VFS has found the name absent and
+ * opens again a file another has made meanwhile, and O_TMPFILE. */
+#define FUSE_O_EXCL     0200u
+#define FUSE_CREATE_NEW (0100u | FUSE_O_EXCL)
+#define FUSE_O_TMPFILE  020200000u
 
 struct fuse_page;
 struct fuse_backing;
@@ -82,7 +83,10 @@ struct fuse_node {
     uint32_t refs;    /* holds in this kernel */
     uint32_t type;
     struct fuse_node *parent; /* held, and set only for a named directory */
-    struct fuse_file *made;   /* the handle CREATE opened, for the next open */
+    /* The handle CREATE or TMPFILE opened, for the open that made the file,
+     * and the thread of that open, by its record's `serial`. */
+    struct fuse_file *made;
+    uint64_t made_by;
     /* The attributes the daemon last gave, kept until `attr_until`, a
      * monotonic time in nanoseconds; `attr_known` is 0 before the first.
      * `attr.size` is the size reads go up to, which a write extends. */
@@ -178,12 +182,15 @@ int fuse_path(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap);
 
 /** Create a node or directory, returning one hold when requested. */
 int fuse_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, void **node);
+
+/** Make the regular file `name`, or one with no name for a NULL `name`, for
+ * an open with `flags`, whose `fuse_open` by the same thread then takes the
+ * handle the daemon gave (vfs_ops' `create_open`). */
+int fuse_create_open(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, int flags,
+                     void **node);
 int fuse_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode);
 int fuse_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, uint32_t rdev,
                void **node);
-
-/** Make a regular file with no name, for O_TMPFILE. */
-int fuse_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int linkable, void **node);
 
 /** Remove a directory entry with the corresponding daemon operation. */
 int fuse_unlink(struct vfs_mount *mnt, void *dir, const char *name);
@@ -244,20 +251,26 @@ int fuse_fdatasync(struct vfs_mount *mnt, void *handle);
 /** Check whether the daemon's handle can be mapped in the requested mode. */
 int fuse_map(struct vfs_mount *mnt, void *handle, int shared, uint32_t prot);
 
-/** Keep the handle `fh` that CREATE opened on the new node `n`, with the
- * daemon's open flags and backing file, for the open that follows, as
- * Linux's `fuse_create_open` gives it to the file it opens. 0, or -ENOMEM
- * with the handle released. */
-int fuse_made_keep(struct fuse_node *n, const struct fuse_open_out *out);
+/** The open flags a handle opened with `flags` keeps and its requests
+ * carry: without those of the open alone, the ones that make or cut the
+ * file among them. */
+uint32_t fuse_handle_flags(int flags);
+
+/** Keep the handle `out` gives that CREATE opened with `flags` on the new
+ * node `n`, with the daemon's open flags and backing file, for the open of
+ * the calling thread that made the file, as Linux's `fuse_create_open`
+ * gives it to the file it opens. 0, or -ENOMEM with the handle released. */
+int fuse_made_keep(struct fuse_node *n, int flags, const struct fuse_open_out *out);
 
 /** Release the handle CREATE opened on `n` that no open took, when the
  * node's last hold goes. */
 void fuse_made_drop(struct fuse_node *n);
 
-/** Send RELEASE of the handle `fh` of the node `id`, which no file holds,
- * without waiting: a daemon's reply to it is refused with ENOENT, which
- * libfuse takes for an interrupted request. */
-void fuse_release_unheld(struct fuse_fs *fs, uint64_t id, uint64_t fh);
+/** Send RELEASE of the handle `fh` of the node `id`, opened with the open
+ * flags `flags`, which no file holds, without waiting: a daemon's reply to
+ * it is refused with ENOENT, which libfuse takes for an interrupted
+ * request. */
+void fuse_release_unheld(struct fuse_fs *fs, uint64_t id, uint64_t fh, uint32_t flags);
 
 /** The node held by an open handle. */
 void *fuse_handle_node(void *handle);
@@ -345,7 +358,8 @@ void fuse_cache_written(struct fuse_node *n, const void *buf, uint32_t len, uint
 
 /** Drop the clean pages of `n` that hold any byte of [from, to), every one
  * for `to` 0, with a link's target for both 0, and count a change of the
- * pages. A dirty page stays, to be written back. */
+ * pages. A dirty page stays, to be written back, and so does one whose
+ * WRITE the daemon has yet to answer. */
 void fuse_cache_drop(struct fuse_node *n, uint64_t from, uint64_t to);
 
 /** Cut the pages of `n` at `size`, a truncation's: those past it go, dirty
@@ -368,12 +382,17 @@ int fuse_cache_dirty(struct fuse_node *n, uint32_t index, uint32_t at, const voi
                      uint32_t len, const void *base);
 
 /**
- * Copy the dirty pages of `n` from the lowest one up, while they follow each
- * other, at most `most` of them, into `buf`, and mark them clean: the count,
- * with the first one's index in `*first`, or 0 when none is dirty. Does not
- * sleep.
+ * The run of dirty pages of `n` from the lowest one up that follow each
+ * other, at most `most` of them: the count, with the first one's index in
+ * `*first`, or 0 when none is dirty. `fuse_cache_take` then copies the first
+ * `len` bytes of the `pages` pages from `first` into `buf` and marks the
+ * pages clean, or marks them clean alone for `buf` NULL; a page it copied
+ * stays in the cache until `fuse_cache_sent` says that the daemon has
+ * answered. None of them sleeps.
  */
-uint32_t fuse_cache_take(struct fuse_node *n, uint32_t most, char *buf, uint32_t *first);
+uint32_t fuse_cache_run(const struct fuse_node *n, uint32_t most, uint32_t *first);
+void fuse_cache_take(struct fuse_node *n, uint32_t first, uint32_t pages, char *buf, uint32_t len);
+void fuse_cache_sent(struct fuse_node *n, uint32_t first, uint32_t pages);
 
 /** Whether the writers should write their pages back: the dirty pages have
  * reached their limit, or reclaim found nothing else to take. */
@@ -440,7 +459,7 @@ int fuse_mount_is(const struct vfs_mount *base);
  * (`fuse_wb_write`), and `fuse_writeback` sends them to the daemon in WRITEs
  * flagged FUSE_WRITE_CACHE. The kernel keeps such a file's size and times,
  * which it gives the daemon by its WRITEs, its truncations and a SETATTR of
- * the times (`fuse_wb_times`).
+ * the times.
  */
 int fuse_wb_on(const struct fuse_node *n);
 
@@ -454,20 +473,18 @@ int32_t fuse_wb_write(struct fuse_file *f, const void *buf, uint32_t count, uint
 /**
  * Write back every page of `n` dirty when the call begins, through `f` when
  * it may write and otherwise the first of the node's writers, after any
- * other write-back or truncation of the node has ended. A failure goes in
- * `n->wb_error` and the file's error sequence, which fsync reports to each
- * description, and the pages it covered stay clean, as Linux leaves them.
- * 0, the first failure, or -EINTR for a fatal signal while waiting. May
- * sleep.
+ * other write-back or truncation of the node has ended, and with `times`
+ * then the times writes set, by SETATTR. No signal ends the call, and it
+ * needs no heap. A failure goes in `n->wb_error` and the file's error
+ * sequence, which fsync reports to each description; the pages it covered
+ * stay clean, as Linux leaves them, and times that failed are sent again by
+ * the next call that asks. 0, or the first failure. May sleep.
  */
-int fuse_writeback(struct fuse_node *n, struct fuse_file *f);
+int fuse_writeback(struct fuse_node *n, struct fuse_file *f, int times);
 
-/** `fuse_writeback` of every node of `fs` with dirty pages. May sleep. */
+/** `fuse_writeback` of every node of `fs` with dirty pages, with its times.
+ * May sleep. */
 int fuse_writeback_all(struct fuse_fs *fs);
-
-/** Give the daemon the times writes set here, by SETATTR through a writable
- * handle, as Linux's `fuse_flush_times`. 0, or SETATTR's error. May sleep. */
-int fuse_wb_times(struct fuse_node *n, struct fuse_file *f);
 
 /** The error of the write-backs of `n` since the last report, as close(2)
  * reports it: ENOSPC, or EIO for any other, as Linux's
@@ -475,14 +492,13 @@ int fuse_wb_times(struct fuse_node *n, struct fuse_file *f);
 int fuse_wb_report(struct fuse_node *n);
 
 /** Take the truncation lock of `n`, which keeps write-backs out, as Linux's
- * `fuse_set_nowrite`: 0, or -EINTR for a fatal signal. `fuse_wb_unlock`
- * gives it back. May sleep. */
-int fuse_wb_lock(struct fuse_node *n);
+ * `fuse_set_nowrite`; `fuse_wb_unlock` gives it back. May sleep. */
+void fuse_wb_lock(struct fuse_node *n);
 void fuse_wb_unlock(struct fuse_node *n);
 
 /** Put the file `f`, just opened, among its node's writers when it may write
  * a file of the writeback cache; `fuse_wb_release` writes the node back
- * when it goes, and takes it off. */
+ * when it goes, and takes it off before another write-back may choose it. */
 void fuse_wb_open(struct fuse_file *f);
 void fuse_wb_release(struct fuse_file *f);
 
@@ -494,7 +510,8 @@ int fuse_write_through(struct fuse_file *f, const void *buf, uint32_t size, uint
 
 /** Send SETATTR of the times kept of `n`, the modification time and, from
  * minor 23, the change time, through the open handle `f`, and take the
- * reply's attributes. 0 or a negative errno. May sleep. */
+ * reply's attributes. No signal ends the wait. 0 or a negative errno. May
+ * sleep. */
 int fuse_times_send(struct fuse_node *n, struct fuse_file *f);
 
 /** Wait until no other lookup or read of the directory `n` is under way,

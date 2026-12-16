@@ -29,6 +29,8 @@ struct dir {
     long long until_ms;
     struct cache_entry *entry;
     size_t n;
+    size_t hidden; /* the client's entries that are not in entry[] */
+    int whole;     /* the listing has every entry that the client named */
 };
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -54,6 +56,8 @@ static void clear_dir(struct dir *d)
     free(d->entry);
     d->entry = NULL;
     d->n = 0;
+    d->hidden = 0;
+    d->whole = 0;
 }
 
 /** Take a listing off the list and free it. */
@@ -102,27 +106,40 @@ static struct cache_entry *add_entry(struct dir *d, const char *name, size_t len
     return e;
 }
 
-/** Read what the client listed. A name that no file can have is left out. */
-static void parse(struct dir *d, const uint8_t *data, size_t len)
+/**
+ * Read what the client listed, `count` entries by the connection's count. A
+ * name that no file here can have is left out but counted in d->hidden, and
+ * so is one that finds no memory; the listing is whole when every entry came
+ * and could be read.
+ */
+static void parse(struct dir *d, const uint8_t *data, size_t len, uint64_t count)
 {
+    uint64_t seen = 0;
+
     while (len >= sizeof(struct rdp_file_entry)) {
         const char *name = (const char *)data + sizeof(struct rdp_file_entry);
         struct rdp_file_entry f;
-        struct cache_entry *e;
+        struct cache_entry *e = NULL;
 
         memcpy(&f, data, sizeof(f));
         if (f.len > RDP_FILE_PATH || RDP_FILE_ENTRY_SIZE(f.len) > len)
             return;
         if (f.len && f.len <= 255 && !memchr(name, '/', f.len) && !memchr(name, '\0', f.len) &&
-            !(f.len <= 2 && memcmp(name, "..", f.len) == 0) && (e = add_entry(d, name, f.len))) {
+            !(f.len <= 2 && memcmp(name, "..", f.len) == 0))
+            e = add_entry(d, name, f.len);
+        if (e) {
             e->size = f.size;
             e->mtime_ns = f.mtime_ns;
             e->dir = f.dir != 0;
             e->readonly = f.readonly != 0;
+        } else {
+            d->hidden++;
         }
+        seen++;
         data += RDP_FILE_ENTRY_SIZE(f.len);
         len -= RDP_FILE_ENTRY_SIZE(f.len);
     }
+    d->whole = !len && seen == count;
 }
 
 /** Drop the oldest listing when there are too many. */
@@ -148,6 +165,7 @@ static int load(uint32_t drive, const char *path, size_t len, int fresh, struct 
     struct dir *d;
     uint8_t *data = NULL;
     size_t size = 0;
+    uint64_t count = 0;
     long long began, took;
     int err;
 
@@ -172,7 +190,7 @@ static int load(uint32_t drive, const char *path, size_t len, int fresh, struct 
     d->changed = 0;
     pthread_mutex_unlock(&lock);
     began = now_ms();
-    err = cache_fetch(drive, d->path, &data, &size);
+    err = cache_fetch(drive, d->path, &data, &size, &count);
     took = now_ms() - began;
     pthread_mutex_lock(&lock);
     d->loading = 0;
@@ -182,7 +200,7 @@ static int load(uint32_t drive, const char *path, size_t len, int fresh, struct 
         return err;
     }
     clear_dir(d);
-    parse(d, data, size);
+    parse(d, data, size, count);
     free(data);
     d->until_ms = d->changed ? 0 : now_ms() + GOOD_MS + took * GOOD_PART;
     *out = d;
@@ -231,8 +249,8 @@ int cache_find(uint32_t drive, const char *path, struct cache_entry *e)
     return err;
 }
 
-int cache_each(uint32_t drive, const char *path,
-               void (*fn)(void *arg, const struct cache_entry *e), void *arg)
+int cache_each(uint32_t drive, const char *path, void (*fn)(void *arg, const struct cache_entry *e),
+               void *arg)
 {
     struct dir *d;
     size_t i;
@@ -253,8 +271,10 @@ int cache_empty(uint32_t drive, const char *path)
 
     pthread_mutex_lock(&lock);
     err = load(drive, path, strlen(path), 1, &d);
-    if (!err && d->n)
+    if (!err && (d->n || d->hidden))
         err = -ENOTEMPTY;
+    else if (!err && !d->whole)
+        err = -EIO;
     pthread_mutex_unlock(&lock);
     return err;
 }

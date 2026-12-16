@@ -36,15 +36,12 @@ static int wb_idle(void *argument)
     return !n->wb_busy;
 }
 
-int fuse_wb_lock(struct fuse_node *n)
+void fuse_wb_lock(struct fuse_node *n)
 {
     while (n->wb_busy) {
-        if (wq_wait_event_killable(&n->fs->wb_wait, wb_idle, n, "fuse_writeback") != 0) {
-            return -EINTR;
-        }
+        wq_wait_event_nointr(&n->fs->wb_wait, wb_idle, n);
     }
     n->wb_busy = 1;
-    return 0;
 }
 
 void fuse_wb_unlock(struct fuse_node *n)
@@ -81,12 +78,31 @@ static struct fuse_file *wb_writer(struct fuse_node *n, struct fuse_file *f)
     return f && (f->flags & FUSE_O_ACCMODE) ? f : n->writers;
 }
 
-/** Send the `len` bytes of `buf` at `pos` of `n` in one WRITE flagged
- * FUSE_WRITE_CACHE through the writable handle `w`: 0, the daemon's error,
- * or -EIO for a write it took short. */
-static int wb_send(struct fuse_node *n, const struct fuse_file *w, const char *buf, uint32_t len,
-                   uint64_t pos)
+/* A run of dirty pages on its way to the daemon. */
+struct wb_run {
+    struct fuse_node *node;
+    uint32_t first, pages;
+    uint32_t len; /* bytes, up to the end of the file */
+    int taken;    /* the pages' bytes are in the request */
+};
+
+/** Copy the bytes of the run `argument` into its WRITE at `to`, whose pages
+ * are dirty until then (`fuse_args`' `fill`). */
+static void wb_fill(void *argument, char *to)
 {
+    struct wb_run *run = argument;
+
+    fuse_cache_take(run->node, run->first, run->pages, to, run->len);
+    run->taken = 1;
+}
+
+/** Send `run` in one WRITE flagged FUSE_WRITE_CACHE through the writable
+ * handle `w`: 0, the daemon's error, -EIO for a write it took short, or the
+ * error of a WRITE that was not sent, which leaves `run->taken` 0 and the
+ * pages dirty. */
+static int wb_send(const struct fuse_file *w, struct wb_run *run)
+{
+    struct fuse_node *n = run->node;
     struct fuse_conn *fc = n->fs->conn;
     struct fuse_args args = {0};
     struct fuse_io_in in;
@@ -95,19 +111,24 @@ static int wb_send(struct fuse_node *n, const struct fuse_file *w, const char *b
 
     k_memset(&in, 0, sizeof(in));
     in.fh = w->fh;
-    in.offset = pos;
-    in.size = len;
+    in.offset = (uint64_t)run->first * FUSE_PAGE;
+    in.size = run->len;
     in.io_flags = FUSE_WRITE_CACHE;
     in.flags = w->flags;
     args.in = &in;
     args.len = fuse_conn_minor(fc) < 9 ? FUSE_COMPAT_IO_SIZE : sizeof(in);
-    args.data = buf;
-    args.data_len = len;
+    args.data_len = run->len;
+    args.fill = wb_fill;
+    args.fill_argument = run;
     args.out = out;
     args.min = sizeof(out);
     args.max = sizeof(out);
+    args.wait = FUSE_WAIT_WRITEBACK;
     rc = fuse_call(fc, FUSE_WRITE, n->id, &args);
-    return rc < 0 ? rc : out[0] == len ? 0 : -EIO;
+    if (run->taken) {
+        fuse_cache_sent(n, run->first, run->pages);
+    }
+    return rc < 0 ? rc : out[0] == run->len ? 0 : -EIO;
 }
 
 /** The most pages one write-back WRITE carries: as many as both the
@@ -122,61 +143,79 @@ static uint32_t wb_pages_most(const struct fuse_conn *fc)
     return bytes >= FUSE_PAGE ? bytes / FUSE_PAGE : 1u;
 }
 
-/** The body of `fuse_writeback`, with the node's lock held: each run of
- * dirty pages goes in one WRITE, cut at the size the kernel keeps. */
-static int wb_pass(struct fuse_node *n, struct fuse_file *f)
+/** Write back the dirty pages of `n`, with the node's lock held: each run
+ * of them goes in one WRITE, cut at the size the kernel keeps. A run the
+ * heap has no room for goes a page at a time, which needs none
+ * (`FUSE_SPARE_DATA`), so a page stays dirty only until its WRITE is
+ * queued or the connection has ended. 0, or the first failure. */
+static int wb_pages(struct fuse_node *n, struct fuse_file *f)
 {
-    uint32_t most = wb_pages_most(n->fs->conn), budget = n->dirty_count, pages, first;
+    uint32_t most = wb_pages_most(n->fs->conn), budget = n->dirty_count;
+    struct wb_run run;
     int rc, error = 0;
-    char *buf;
 
-    if (!budget) {
-        return 0;
-    }
-    buf = kmalloc(most * FUSE_PAGE);
-    if (!buf) {
-        most = 1;
-        buf = kmalloc(FUSE_PAGE);
-        if (!buf) {
-            return -ENOMEM;
-        }
-    }
-    while (budget && (pages = fuse_cache_take(n, most < budget ? most : budget, buf, &first))) {
-        uint64_t pos = (uint64_t)first * FUSE_PAGE, size = n->attr.size;
-        uint32_t len = pages * FUSE_PAGE;
+    run.node = n;
+    while (budget && (run.pages = fuse_cache_run(n, most < budget ? most : budget, &run.first))) {
+        uint64_t pos = (uint64_t)run.first * FUSE_PAGE, size = n->attr.size;
         struct fuse_file *w = wb_writer(n, f);
 
-        budget -= pages;
-        if (pos >= size) {
+        run.taken = 0;
+        run.len = run.pages * FUSE_PAGE;
+        if (pos < size && size - pos < run.len) {
+            run.len = (uint32_t)(size - pos);
+        }
+        rc = pos >= size ? 0 : w ? wb_send(w, &run) : -EIO;
+        if (rc == -ENOMEM && !run.taken && run.pages > 1) {
+            most = 1;
             continue;
         }
-        if (size - pos < len) {
-            len = (uint32_t)(size - pos);
+        budget -= run.pages;
+        if (!run.taken) {
+            fuse_cache_take(n, run.first, run.pages, NULL, 0);
         }
-        rc = w ? wb_send(n, w, buf, len, pos) : -EIO;
         if (rc != 0) {
             wb_failed(n, rc);
             error = error ? error : rc;
         }
     }
-    kfree(buf);
     return error;
 }
 
-int fuse_writeback(struct fuse_node *n, struct fuse_file *f)
+/** Give the daemon the times writes set on `n`, with the node's lock held,
+ * by SETATTR through a writable handle, as Linux's `fuse_flush_times`: 0,
+ * or SETATTR's error, with the times kept to be sent again. */
+static int wb_times(struct fuse_node *n, struct fuse_file *f)
 {
     int rc;
 
-    if (!n->dirty_count && !n->wb_busy) {
+    if (!n->times_dirty) {
         return 0;
     }
-    rc = fuse_wb_lock(n);
+    n->times_dirty = 0;
+    rc = fuse_times_send(n, wb_writer(n, f));
     if (rc != 0) {
-        return rc;
+        n->times_dirty = 1;
     }
-    rc = wb_pass(n, f);
-    fuse_wb_unlock(n);
     return rc;
+}
+
+int fuse_writeback(struct fuse_node *n, struct fuse_file *f, int times)
+{
+    int rc, late = 0;
+
+    if (!n->dirty_count && !n->wb_busy && !(times && n->times_dirty)) {
+        return 0;
+    }
+    fuse_wb_lock(n);
+    rc = wb_pages(n, f);
+    if (times) {
+        late = wb_times(n, f);
+        if (late != 0) {
+            wb_failed(n, late);
+        }
+    }
+    fuse_wb_unlock(n);
+    return rc ? rc : late;
 }
 
 int fuse_writeback_all(struct fuse_fs *fs)
@@ -193,21 +232,12 @@ int fuse_writeback_all(struct fuse_fs *fs)
                 break;
             }
             n->refs++;
-            one = fuse_writeback(n, NULL);
+            one = fuse_writeback(n, NULL, 1);
             fuse_put(NULL, n);
             rc = rc ? rc : one;
         }
     }
     return rc;
-}
-
-int fuse_wb_times(struct fuse_node *n, struct fuse_file *f)
-{
-    if (!n->times_dirty) {
-        return 0;
-    }
-    n->times_dirty = 0;
-    return fuse_times_send(n, wb_writer(n, f));
 }
 
 /**
@@ -241,7 +271,7 @@ static int page_base(struct fuse_file *f, uint32_t index, uint32_t in, uint32_t 
 }
 
 /** Take a write of `n` that changed bytes: its times are now's, which the
- * daemon takes later (`fuse_wb_times`), and the change is counted, so that
+ * daemon takes later (`wb_times`), and the change is counted, so that
  * attributes asked before it do not replace what it set. */
 static void wb_stamp(struct fuse_node *n)
 {
@@ -325,7 +355,7 @@ int32_t fuse_wb_write(struct fuse_file *f, const void *buf, uint32_t count, uint
     }
     wb_stamp(n);
     if (fuse_cache_over()) {
-        (void)fuse_writeback(n, f);
+        (void)fuse_writeback(n, f, 0);
     }
     return (int32_t)done;
 }
@@ -345,15 +375,19 @@ void fuse_wb_release(struct fuse_file *f)
     struct fuse_node *n = f->node;
     struct fuse_file **at;
 
-    if (!fuse_wb_on(n)) {
+    if (!fuse_wb_on(n) || !(f->flags & FUSE_O_ACCMODE)) {
         return;
     }
-    (void)fuse_writeback(n, f);
-    (void)fuse_wb_times(n, f);
-    for (at = &n->writers; *at; at = &(*at)->next_writer) {
-        if (*at == f) {
-            *at = f->next_writer;
-            break;
-        }
+    fuse_wb_lock(n);
+    (void)wb_pages(n, f);
+    (void)wb_times(n, f); /* a failure here is one the close's flush reported */
+    for (at = &n->writers; *at && *at != f; at = &(*at)->next_writer) {
     }
+    if (*at) {
+        *at = f->next_writer;
+    }
+    if (!n->writers) {
+        n->times_dirty = 0;
+    }
+    fuse_wb_unlock(n);
 }

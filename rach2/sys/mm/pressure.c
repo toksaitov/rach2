@@ -411,6 +411,18 @@ static int oom_dying(const process_t *p)
            !p->uninterruptible;
 }
 
+int mem_oom_dying_in(int (*member)(const struct process *p, const void *arg), const void *arg)
+{
+    const process_t *p;
+
+    for (p = proc_list; p; p = p->next) {
+        if (oom_dying(p) && (!member || member(p, arg))) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int mem_oom_kill_in(int (*member)(const struct process *p, const void *arg), const void *arg,
                     const struct process **victim)
 {
@@ -419,10 +431,8 @@ int mem_oom_kill_in(int (*member)(const struct process *p, const void *arg), con
     int64_t best = 0;
     size_t total = frame_total_count();
 
-    for (p = proc_list; p; p = p->next) {
-        if (oom_dying(p) && (!member || member(p, arg))) {
-            return 1;
-        }
+    if (mem_oom_dying_in(member, arg)) {
+        return 1;
     }
     for (p = proc_list; p; p = p->next) {
         const process_t *t = signal_process_target(p) ? oom_candidate(p) : NULL;
@@ -483,11 +493,9 @@ int mem_charge(uint32_t pages)
     return charge_ops ? charge_ops->charge(pages) : 0;
 }
 
-void mem_charge_to(int id, uint32_t pages)
+int mem_charge_to(int id, uint32_t pages)
 {
-    if (charge_ops && id > 0) {
-        charge_ops->charge_to(id, pages);
-    }
+    return charge_ops && id > 0 ? charge_ops->charge_to(id, pages) : 0;
 }
 
 void mem_uncharge(int id, uint32_t pages)

@@ -317,6 +317,15 @@ struct ip_tx_context *ip_tx_here(void);
  * later. Called with interrupts off. */
 void ip_loop_ns_gone(const struct netns *ns);
 
+/** Free the unfinished datagrams of the network namespace `ns`, which has
+ * ended, so that no timeout answers through it and no namespace made at its
+ * address later completes one. Called with interrupts off. */
+void ip_frag_ns_gone(const struct netns *ns);
+
+/** Forget the path MTUs of the network namespace `ns`, which has ended.
+ * Called with interrupts off. */
+void ip_pmtu_ns_gone(const struct netns *ns);
+
 /**
  * Put the datagram of `total_len` bytes at `dgram`, IPv4 or IPv6, on the
  * loopback backlog, counted as `lo`'s traffic, as Linux counts it, and

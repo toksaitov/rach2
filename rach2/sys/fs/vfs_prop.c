@@ -196,6 +196,7 @@ int vfs_mount_propagation(struct vfs_mount *m, uint32_t type, int rec)
             t->unbindable = type == VFS_MS_UNBINDABLE;
         }
     }
+    mntns_touch((uint32_t)vfs_mount_ns_id(m));
     return 0;
 }
 

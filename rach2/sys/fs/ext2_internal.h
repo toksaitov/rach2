@@ -703,11 +703,13 @@ struct punch_list {
 /* A file the check counts names for, one with more than one link or a live
  * inode the walk from the root did not reach: its inode, its link count, the
  * names found for it, and, for such an orphan, the flags below and the `..`
- * of an orphan directory, which a directory that names it must be, and its
+ * of an orphan directory, which a directory that names it must be, the byte
+ * on the device of that entry's inode number (`up_at`), and its
  * subdirectories, against which its count is judged once every orphan tree
  * is walked. */
 struct ext2_link {
     struct ext2_link *next;
+    uint64_t up_at;
     uint32_t ino;
     uint32_t expect, found;
     uint32_t parent;

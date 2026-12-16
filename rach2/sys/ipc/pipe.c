@@ -259,14 +259,14 @@ static int pipe_writable(void *arg)
 }
 
 /** The slots of Linux's ring for `p` that no buffer holds: its size in pages,
- * Linux's `max_usage`, less its buffers, those of no bytes among them. A
- * write may leave more buffers than that (`pipe_buf_slots`), and then none
- * is free. */
+ * Linux's `max_usage`, less its buffers, those of no bytes among them, and
+ * the buffers splices hold (`held_slots`). A write may leave more buffers
+ * than that (`pipe_buf_slots`), and then none is free. */
 static uint32_t pipe_slots_free(const pipe_t *p)
 {
-    uint32_t max = p->size / PAGE_SIZE;
+    uint32_t max = p->size / PAGE_SIZE, used = p->bufs + p->held_slots;
 
-    return p->bufs < max ? max - p->bufs : 0;
+    return used < max ? max - used : 0;
 }
 
 /** Whether `p` has room for a buffer more, as Linux's `pipe_full` judges a
@@ -877,6 +877,16 @@ static int32_t pipe_put_copy(uint8_t *at, const char __user *from, uint32_t n, u
     return copy_from_user(at, (const void __user *)from, n) != 0 ? -EFAULT : 0;
 }
 
+/** Give back to `p` the room `h` holds (`pipe_splice_hold`), leaving `h`
+ * empty. Called with the pipe's lock held; the caller wakes the writers. */
+static void pipe_unhold(pipe_t *p, struct pipe_hold *h)
+{
+    p->held -= h->bytes;
+    p->held_slots -= h->slots;
+    h->bytes = 0;
+    h->slots = 0;
+}
+
 /** Whether the `len` bytes at `addr` lie in user space, as Linux's
  * access_ok judges them (`user_span_ok`), or in the thread's window
  * (`user_range_ok`). An address below USER_ADDR_MIN passes, since its page
@@ -915,27 +925,36 @@ static int pipe_span_ok(uintptr_t addr, uint32_t len)
  * with -EFAULT or the count written, judged before the page is brought in,
  * since a page of a mapping without PROT_READ passes only when it was there
  * already, and again after the last sleep before its copy.
+ *
+ * A `hold` that is not NULL is the room a splice took for the bytes before
+ * it read them (`pipe_splice_hold`), which is given back on every path, in
+ * the same hold of the pipe's lock as the copy, so that no other writer
+ * takes it first, and the room the bytes did not take wakes the writers.
  */
 static int32_t pipe_put(fd_entry_t *e, const char __user *buf, uint32_t count, uint32_t how,
-                        uint32_t src)
+                        uint32_t src, struct pipe_hold *hold)
 {
     pipe_t *p = (pipe_t *)e->priv;
-    uint32_t done = 0, last;
+    uint32_t done = 0, last, held = 0;
     int32_t err = 0;
     int fresh = 1, opens;
 
     if (!(e->flags & FD_FLAG_WRITE)) {
         return -EBADF;
     }
-    if (count == 0) {
-        return 0;
-    }
-    if (!pipe_span_ok((__force uintptr_t)buf, count)) {
-        return -EFAULT;
+    if (count == 0 || !pipe_span_ok((__force uintptr_t)buf, count)) {
+        if (hold) {
+            pipe_splice_unhold(e, hold);
+        }
+        return count == 0 ? 0 : -EFAULT;
     }
 
     pipe_lock(p, NULL);
     pipe_note_writer(p);
+    if (hold) {
+        held = hold->bytes;
+        pipe_unhold(p, hold);
+    }
     last = p->tail;
     while (done < count) {
         uint8_t *at;
@@ -994,6 +1013,9 @@ static int32_t pipe_put(fd_entry_t *e, const char __user *buf, uint32_t count, u
         last = p->tail;
         done += chunk;
         pipe_wake(p, &p->read_wq, WQ_DATA);
+    }
+    if (done < held) {
+        pipe_wake(p, &p->write_wq, WQ_ROOM);
     }
     pipe_unlock(p, NULL);
     if (err == -EPIPE) {
@@ -1411,13 +1433,13 @@ static int32_t pipe_write(fd_entry_t *e, const char __user *buf, uint32_t count)
  * A poller wakes for what ends the wait of a read or a write. The read end
  * is POLLIN while it holds data or a buffer, an empty one a faulted write
  * left among them (`pipe_holds`), as Linux's tests `pipe_empty`, and
- * POLLHUP once the writers are gone, so
- * an empty pipe with no writers, whose read returns 0, reports POLLHUP
- * alone, as on Linux. A FIFO reader opened nonblocking with no writer
- * reports no hangup until a writer has opened since that read open.
- * The write end is writable with room or the readers
- * gone, and POLLERR once the readers are gone (the write then fails with
- * EPIPE). POLLHUP and POLLERR are reported whatever `events` asks.
+ * POLLHUP once the writers are gone, so an empty pipe with no writers, whose
+ * read returns 0, reports POLLHUP alone, as on Linux. A FIFO reader opened
+ * nonblocking with no writer reports no hangup until a writer has opened
+ * since that read open. The write end is writable with room that no splice
+ * holds (`pipe_splice_hold`) or the readers gone, and POLLERR once the
+ * readers are gone (the write then fails with EPIPE). POLLHUP and POLLERR
+ * are reported whatever `events` asks.
  *
  * It runs without the big lock and the pipe's lock (FILE_OPS_POLL_UNLOCKED),
  * reading each word of the pipe once, as Linux's pipe_poll reads the ring
@@ -1432,7 +1454,7 @@ static short pipe_poll(fd_entry_t *e, short events, struct wait_queue **wq)
 {
     pipe_t *p = (pipe_t *)e->priv;
     const volatile pipe_t *v = p;
-    uint32_t used, bufs, size;
+    uint32_t used, bufs, size, held, held_slots;
     int readers, writers;
     short revents = 0;
 
@@ -1450,6 +1472,8 @@ static short pipe_poll(fd_entry_t *e, short events, struct wait_queue **wq)
     used = v->tail - v->head;
     bufs = v->bufs;
     size = v->size;
+    held = v->held;
+    held_slots = v->held_slots;
     readers = v->read_open;
     writers = v->write_open;
 
@@ -1462,7 +1486,7 @@ static short pipe_poll(fd_entry_t *e, short events, struct wait_queue **wq)
         }
     }
     if (e->flags & FD_FLAG_WRITE) {
-        if ((used < size && bufs < size / PAGE_SIZE) || !readers) {
+        if ((used + held < size && bufs + held_slots < size / PAGE_SIZE) || !readers) {
             revents |= (short)(events & PIPE_POLLOUT);
         }
         if (!readers) {
@@ -1549,37 +1573,23 @@ int pipe_is(const fd_entry_t *e)
 int32_t pipe_splice_write(fd_entry_t *e, const char __user *buf, uint32_t count, int nonblock,
                           uint32_t src)
 {
-    return pipe_put(e, buf, count, nonblock ? PUT_NONBLOCK : 0u, src);
+    return pipe_put(e, buf, count, nonblock ? PUT_NONBLOCK : 0u, src, NULL);
 }
 
-/** The wait condition of `pipe_splice_finish` on the pipe `arg`: room, as
- * `pipe_slot_writable`, or SIGKILL pending for the thread or its process,
- * which `wq_wait_event_killable` needs of its condition. */
-static int pipe_slot_or_killed(void *arg)
+int32_t pipe_splice_finish(fd_entry_t *e, const char __user *buf, uint32_t count,
+                           struct pipe_hold *h)
 {
-    return pipe_slot_writable(arg) ||
-           ((current_proc->sig_pending | current_proc->tg->pending) & KSIG_BIT(SIGKILL)) != 0;
+    return pipe_put(e, buf, count, PUT_NONBLOCK, 0, h);
 }
 
-int32_t pipe_splice_finish(fd_entry_t *e, const char __user *buf, uint32_t count)
+void pipe_splice_unhold(fd_entry_t *e, struct pipe_hold *h)
 {
     pipe_t *p = (pipe_t *)e->priv;
-    uint32_t done = 0;
 
-    while (done < count) {
-        int32_t rc = pipe_put(e, buf + done, count - done, PUT_NONBLOCK, done);
-
-        if (rc == -EAGAIN) {
-            (void)wq_wait_event_killable(&p->write_wq, pipe_slot_or_killed, p,
-                                         "pipe_wait_writable");
-            rc = pipe_slot_writable(p) ? 0 : -EINTR;
-        }
-        if (rc < 0) {
-            return done > 0 ? (int32_t)done : rc;
-        }
-        done += (uint32_t)rc;
-    }
-    return (int32_t)done;
+    pipe_lock(p, NULL);
+    pipe_unhold(p, h);
+    pipe_wake(p, &p->write_wq, WQ_ROOM);
+    pipe_unlock(p, NULL);
 }
 
 int32_t pipe_writev(fd_entry_t *e, const struct kernel_iovec *iov, int count)
@@ -1601,7 +1611,31 @@ int32_t pipe_readv(fd_entry_t *e, const struct kernel_iovec *iov, int count)
 int32_t pipe_vmsplice_write(fd_entry_t *e, const char __user *buf, uint32_t count, int nonblock)
 {
     return pipe_put(e, buf, count, PUT_PINNED | (nonblock ? PUT_NONBLOCK : 0u),
-                    (uint32_t)((__force uintptr_t)buf & (PAGE_SIZE - 1)));
+                    (uint32_t)((__force uintptr_t)buf & (PAGE_SIZE - 1)), NULL);
+}
+
+/** Wait for room in `p` unless `nonblock`, with its lock held and given back
+ * for the wait (`pipe_sleep`): the bytes a splice whose first byte lies
+ * `src` bytes into its source page can write, as `pipe_splice_room` says, or
+ * -EPIPE, -EAGAIN or -EINTR. */
+static int32_t pipe_splice_wait(pipe_t *p, int nonblock, uint32_t src)
+{
+    for (;;) {
+        if (!p->read_open) {
+            return -EPIPE;
+        }
+        if (pipe_slot_room(p)) {
+            uint32_t room = pipe_slots_free(p) * PAGE_SIZE - (src & (PAGE_SIZE - 1));
+
+            return (int32_t)(room < pipe_free_space(p) ? room : pipe_free_space(p));
+        }
+        if (nonblock) {
+            return -EAGAIN;
+        }
+        if (pipe_sleep(p, NULL, &p->write_wq, pipe_slot_writable, p, NULL) < 0) {
+            return -EINTR;
+        }
+    }
 }
 
 int32_t pipe_splice_room(fd_entry_t *e, int nonblock, uint32_t src)
@@ -1613,25 +1647,37 @@ int32_t pipe_splice_room(fd_entry_t *e, int nonblock, uint32_t src)
         return -EBADF;
     }
     pipe_lock(p, NULL);
-    for (;;) {
-        if (!p->read_open) {
-            rc = -EPIPE;
-            break;
-        }
-        if (pipe_slot_room(p)) {
-            uint32_t room = pipe_slots_free(p) * PAGE_SIZE - (src & (PAGE_SIZE - 1));
+    rc = pipe_splice_wait(p, nonblock, src);
+    pipe_unlock(p, NULL);
+    if (rc == -EPIPE) {
+        pipe_sigpipe();
+    }
+    return rc;
+}
 
-            rc = (int32_t)(room < pipe_free_space(p) ? room : pipe_free_space(p));
-            break;
-        }
-        if (nonblock) {
-            rc = -EAGAIN;
-            break;
-        }
-        if (pipe_sleep(p, NULL, &p->write_wq, pipe_slot_writable, p, NULL) < 0) {
-            rc = -EINTR;
-            break;
-        }
+int32_t pipe_splice_hold(fd_entry_t *e, int nonblock, uint32_t src, uint32_t max,
+                         struct pipe_hold *h)
+{
+    pipe_t *p = (pipe_t *)e->priv;
+    uint32_t off = src & (PAGE_SIZE - 1);
+    int32_t rc;
+
+    h->bytes = 0;
+    h->slots = 0;
+    if (!(e->flags & FD_FLAG_WRITE)) {
+        return -EBADF;
+    }
+    pipe_lock(p, NULL);
+    rc = pipe_splice_wait(p, nonblock, src);
+    if (rc >= 0 && pipe_ring_ready(p) < 0) {
+        rc = -ENOMEM;
+    }
+    if (rc >= 0) {
+        h->bytes = (uint32_t)rc < max ? (uint32_t)rc : max;
+        h->slots = h->bytes != 0 ? (off + h->bytes + PAGE_SIZE - 1) / PAGE_SIZE : 0;
+        p->held += h->bytes;
+        p->held_slots += h->slots;
+        rc = (int32_t)h->bytes;
     }
     pipe_unlock(p, NULL);
     if (rc == -EPIPE) {
@@ -1768,7 +1814,9 @@ static void pipe_uncharge(pipe_t *p, int32_t was)
  * first `count` mod 4096 bytes fit in the newest buffer's
  * (`pipe_buf_merge_room`), and tee, splice and vmsplice open one for each
  * buffer or source page their bytes come from (`pipe_buf_link`,
- * `pipe_buf_add_pages`). Called with the pipe's lock held.
+ * `pipe_buf_add_pages`). So does a shrink below the room splices hold for
+ * bytes they are reading (`pipe_splice_hold`), where Linux's waits for the
+ * pipe's lock that such a splice holds. Called with the pipe's lock held.
  */
 static int32_t pipe_resize(pipe_t *p, uint32_t size, int privileged)
 {
@@ -1791,7 +1839,7 @@ static int32_t pipe_resize(pipe_t *p, uint32_t size, int privileged)
         pipe_uncharge(p, rc);
         return -ENOMEM;
     }
-    if (n > want || p->bufs > want / PAGE_SIZE) {
+    if (n + p->held > want || p->bufs + p->held_slots > want / PAGE_SIZE) {
         kfree(ring);
         kfree(slots);
         pipe_uncharge(p, rc);

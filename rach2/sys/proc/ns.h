@@ -11,10 +11,11 @@
  * and unshare(1) and the browser's sandbox ask for them. A user namespace
  * maps user and group ids and scopes privilege; a PID namespace numbers its
  * processes from 1; a mount namespace has its own mount table; a network
- * namespace its own sockets and no interface; a UTS namespace its own host
- * and domain names; an IPC namespace its own System V objects and POSIX
- * message queues; and a cgroup namespace its own root of the cgroup
- * hierarchy, below which its processes see their groups. See ns.Readme.md.
+ * namespace its own sockets and interfaces, a loopback among them; a UTS
+ * namespace its own host and domain names; an IPC namespace its own System V
+ * objects and POSIX message queues; and a cgroup namespace its own root of
+ * the cgroup hierarchy, below which its processes see their groups. See
+ * ns.Readme.md.
  *
  * A process's ids, privilege checks and file owners stay the kernel's, those
  * of the first namespaces, throughout; a user namespace changes what the
@@ -608,8 +609,9 @@ void ns_start(void);
 
 /** The end of the network namespace `ns`: its sockets and connections,
  * which have no reference to it, move to a namespace no process is in,
- * nothing is closed, and the datagrams on their way to it are dropped
- * (network/socket/socket.c). */
+ * nothing is closed, its interfaces leave it, and the datagrams on their way
+ * to it, its unfinished ones, its path MTUs, its tracked connections and its
+ * filter's rules are dropped (network/socket/socket.c). */
 void net_ns_gone(struct netns *ns);
 
 /** The `lo` of `ns`, a new network namespace, down and with no address, as

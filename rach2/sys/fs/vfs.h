@@ -499,7 +499,26 @@ struct vfs_ops {
     /* Whether `open` itself cut the file of `handle` for O_TRUNC, as a
      * file server may; the open's `truncate` follows all the same. */
     int (*open_cut)(void *handle);
+    /* Make a file as `create` does, or for a NULL `name` as `tmpfile` does,
+     * for an open(2) with `flags`, in place of both, on a type whose server
+     * makes a file and opens it in one request, which those flags must
+     * reach, as Linux's `atomic_open`. The `open` of the node by the same
+     * thread, with the same flags but for O_TRUNC, follows. NULL for any
+     * other type (`vfs_create_open`, `vfs_tmpfile`). */
+    int (*create_open)(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, int flags,
+                       void **node);
 };
+
+/* Whether a mount with no device is synced (`nodev_sync`): never, which is
+ * right for a type that keeps nothing to write; by syncfs(2) of a file of it
+ * alone; or by sync(2) too. */
+#define VFS_NODEV_NONE   0
+#define VFS_NODEV_SYNCFS 1
+#define VFS_NODEV_SYNC   2
+
+/* The open flag that with O_TMPFILE makes a file no link may name, O_EXCL in
+ * x86's numbering. */
+#define VFS_O_EXCL 0200
 
 /* renameat2(2)'s flags, Linux's values. */
 #define VFS_RENAME_NOREPLACE 1u
@@ -798,6 +817,9 @@ struct vfs_mount {
      * records: the process's own walks wait while a change is under way,
      * so it could never answer. */
     int names_by_upcall;
+    /* On a base mount with no device, which syncs run the type's `sync`, a
+     * VFS_NODEV_ value the type's mount sets. */
+    int nodev_sync;
     /* Optional, set on a base mount by its type: the judgement of the
      * `want` bits of the held node `node` that `vfs_may_access` asks of a
      * file of the mount in place of its mode, as FUSE without
@@ -1214,8 +1236,9 @@ int vfs_mount_view_new(struct vfs_mount *m);
  * every mount the caller sees below it does. VFS_MS_SHARED puts a mount in a
  * peer group, its own when it is in none; VFS_MS_SLAVE leaves it receiving
  * from the group it was in; VFS_MS_PRIVATE and VFS_MS_UNBINDABLE cut it off,
- * and the last refuses a bind of it too. 0, or -ENOMEM with nothing changed
- * (vfs_prop.c).
+ * and the last refuses a bind of it too. A change counts as one of the
+ * mount table of `m`'s namespace, which wakes its pollers (`mntns_touch`).
+ * 0, or -ENOMEM with nothing changed (vfs_prop.c).
  */
 int vfs_mount_propagation(struct vfs_mount *m, uint32_t type, int rec);
 
@@ -1984,9 +2007,12 @@ int vfs_device_holds(block_device_t *dev);
 
 /** sync(2)'s half for the mounts: for every active mount, not a bind, with a
  * device that is still there, the type's `sync`, then the cache's dirty
- * buffers of the device and the device's own flush. Always 0, as sync(2)
- * is. */
-int vfs_sync_all(void);
+ * buffers of the device and the device's own flush; and for one with no
+ * device the type's `sync` when its `nodev_sync` asks for it. `asked` is the
+ * mount syncfs(2) names, or NULL for sync(2): the answer is what the `sync`
+ * of its file system gave when that has no device, and otherwise 0, as a
+ * device's failure is recorded for the caller to find. */
+int vfs_sync_all(const struct vfs_mount *asked);
 
 /** The flusher's half for the mounts (writeback.h): for every active mount
  * that `vfs_sync_all` syncs, the type's `writeback` of what has waited
@@ -2161,25 +2187,29 @@ void vfs_unpin(struct vfs_mount *mnt, void *token);
  * for a type without `readdir`, or the type's error. */
 int vfs_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor, struct vfs_dirent *ent);
 /*
- * Each wrapper that makes or removes a name, `vfs_create`, `vfs_mkdir`,
- * `vfs_link`, `vfs_symlink`, `vfs_mknod`, `vfs_unlink_name`, `vfs_rmdir`
- * and the renames, is one change of what paths name
+ * Each wrapper that makes or removes a name, `vfs_create`, `vfs_create_open`,
+ * `vfs_mkdir`, `vfs_link`, `vfs_symlink`, `vfs_mknod`, `vfs_unlink_name`,
+ * `vfs_rmdir` and the renames, is one change of what paths name
  * (`vfs_name_change_begin`), with the name cache's entries for the name
  * forgotten inside it, so that a walk that read the directory before, a
- * negative answer among them, starts again. A caller that sets the new
- * node's mode or owner after it is made holds a change of its own around
- * both (`node_make` in syscall_fs.c).
+ * negative answer among them, starts again. A caller that sets the new node's
+ * mode or owner after it is made holds a change of its own around both
+ * (`node_make` in syscall_fs.c).
  */
 
 /** The type's create of the regular file `name` in `dir`, held in `*node`:
  * 0, -EROFS for a type without `create`, or the type's error. */
 int vfs_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, void **node);
-/** The type's `tmpfile`: a regular file of `mode` with no name, on the
- * file system of the directory `dir`, held in `*node`, which a link may name
- * only when `linkable`, as O_TMPFILE makes. 0, -EROFS on a read-only mount,
- * -EPERM when `dir` is immutable, -EOPNOTSUPP for a type without `tmpfile`,
- * or the type's error. */
-int vfs_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int linkable, void **node);
+/** `vfs_create` for an open(2) with `flags`, whose `vfs_open_node` follows:
+ * the type's `create_open`, or its `create` for a type without one. */
+int vfs_create_open(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, int flags,
+                    void **node);
+/** The type's `tmpfile`, or its `create_open`: a regular file of `mode` with
+ * no name, on the file system of the directory `dir`, held in `*node`, for
+ * an open(2) with `flags`, as O_TMPFILE makes, which a link may name unless
+ * they hold O_EXCL. 0, -EROFS on a read-only mount, -EPERM when `dir` is
+ * immutable, -EOPNOTSUPP for a type without either, or the type's error. */
+int vfs_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int flags, void **node);
 /** The type's `uncache` of bytes [`offset`, `offset` + `len`) of the file
  * the open handle `handle` holds, after an O_DIRECT read or write; nothing
  * on a type without it or a mount whose device has gone. */

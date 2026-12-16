@@ -1310,15 +1310,17 @@ mancheck mancheck-prepared:
 	    krffs/manifests/os-real.manifest krffs/manifests/rach2-metal-disk.manifest \
 	    krffs/manifests/rach2-term.manifest
 # `make syscalls` writes rach2/syscalls.md, the calls the i686, x86-64 and
-# compat tables register with their numbers and pages, or the file
-# SYSCALLS_MD names.
+# compat tables register with their numbers and pages, those the kernel's
+# parts register at boot among them, or the file SYSCALLS_MD names.
 SYSCALLS_MD = rach2/syscalls.md
+SYSCALL_REGISTERS = $(sort $(filter-out rach2/sys/syscall.c,\
+    $(shell grep -rl --include='*.c' 'struct syscall_def' rach2/sys)))
 .PHONY: syscalls
 syscalls: $(MANCHECK)
 	$(MANCHECK) --calls man rach2/sys/arch/i686/sysnr.h rach2/sys/arch/i686/systab.c \
 	    rach2/sys/arch/x86_64/sysnr.h rach2/sys/arch/x86_64/systab.c \
-	    rach2/sys/arch/x86_64/ia32_sysnr.h rach2/sys/arch/x86_64/ia32_systab.c >$(SYSCALLS_MD).tmp \
-	    || { rm -f $(SYSCALLS_MD).tmp; exit 1; }
+	    rach2/sys/arch/x86_64/ia32_sysnr.h rach2/sys/arch/x86_64/ia32_systab.c \
+	    $(SYSCALL_REGISTERS) >$(SYSCALLS_MD).tmp || { rm -f $(SYSCALLS_MD).tmp; exit 1; }
 	mv $(SYSCALLS_MD).tmp $(SYSCALLS_MD)
 
 # `make programs-md`: man/programs.md, the list of the programs, from the

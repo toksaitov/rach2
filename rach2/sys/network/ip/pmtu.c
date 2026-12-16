@@ -97,3 +97,15 @@ void ip_pmtu_lower(uint32_t dst, uint32_t mtu)
     e->mtu = mtu;
     e->expires = (uint32_t)kernel_ticks + PMTU_AGE;
 }
+
+void ip_pmtu_ns_gone(const struct netns *ns)
+{
+    int i;
+
+    for (i = 0; i < PMTU_ENTRIES; i++) {
+        if (pmtu_table[i].ns == ns) {
+            pmtu_table[i].ns = 0;
+            pmtu_table[i].mtu = 0;
+        }
+    }
+}

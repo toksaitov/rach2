@@ -237,6 +237,10 @@ static void do_read(const struct fuse_in *in)
         sh->read_max = io.size;
     }
     require(io.size <= sizeof(answer_buf), "READ within MAX_PAGES");
+    if (in->nodeid == NODE_F && sh->read_fail && !io.offset) {
+        answer(in, -EIO, NULL, 0);
+        return;
+    }
     if (in->nodeid == NODE_F && !sh->cut && io.offset < FILE_SIZE) {
         len = FILE_SIZE - (uint32_t)io.offset < io.size ? FILE_SIZE - (uint32_t)io.offset : io.size;
         memcpy(answer_buf, (const void *)(sh->content + io.offset), len);
@@ -247,13 +251,20 @@ static void do_read(const struct fuse_in *in)
     answer(in, 0, answer_buf, len);
 }
 
-/** WRITE: into "f"'s bytes. */
+/** WRITE: into "f"'s bytes, or of "new", which keeps none. */
 static void do_write(const struct fuse_in *in)
 {
     struct fuse_io_in io;
     uint32_t out[2] = {0, 0};
 
     memcpy(&io, in + 1, sizeof(io));
+    sh->write_flags = io.flags;
+    sh->write_handle = (uint32_t)io.fh;
+    if (in->nodeid == NODE_N) {
+        out[0] = io.size;
+        answer(in, 0, out, sizeof(out));
+        return;
+    }
     require(in->nodeid == NODE_F && io.offset + io.size <= FILE_SIZE &&
                 in->len == sizeof(*in) + sizeof(io) + io.size,
             "WRITE within the file");
@@ -789,8 +800,9 @@ static void check_readdirplus(void)
 }
 
 /** Larger transfers: direct reads and writes go in requests of MAX_PAGES
- * pages, a READ waits behind another, and a direct write drops the kept
- * pages it covers. */
+ * pages, a READ waits behind another, a READ that fails leaves the buffer
+ * past it as it was whatever the next one brought, and a direct write drops
+ * the kept pages it covers. */
 static void check_transfers(void)
 {
     static unsigned char buf[FILE_SIZE];
@@ -806,6 +818,13 @@ static void check_transfers(void)
                 sh->read_max == MAX_PAGES * 4096u,
             "a direct read goes in READs of MAX_PAGES pages");
     require(sh->read_queued > 0, "FUSE_ASYNC_READ sends READs at once");
+    memset(buf, 0xAA, sizeof(buf));
+    sh->read_fail = 1;
+    require(pread(fd, buf, FILE_SIZE, 0) == -1 && errno == EIO, "the first READ's error");
+    sh->read_fail = 0;
+    for (i = 0; i < FILE_SIZE && buf[i] == 0xAA; i++) {
+    }
+    require(i == FILE_SIZE, "a failed read leaves the buffer as it was");
     for (i = 0; i < FILE_SIZE; i++) {
         buf[i] = (unsigned char)(i * 13u);
     }

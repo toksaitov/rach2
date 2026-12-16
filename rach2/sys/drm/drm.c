@@ -496,15 +496,15 @@ static void events_release(struct drm_file *file)
 /**
  * The release of a file, as Linux's drm_file_free: its events, its
  * display objects, its syncobj and buffer handles, its master role and its
- * leases, then
- * the driver's `postclose`; after the device's last file, the console's
- * return, as Linux's drm_release calls drm_lastclose; and the device's
- * reference.
+ * leases, then the driver's `postclose`; after the last file of the
+ * device's primary node, the console's return, as Linux's drm_release
+ * calls drm_lastclose after the device's last; and the device's reference.
  */
 static void drm_file_release(struct drm_file *file)
 {
     struct drm_device *dev = file->dev;
     struct drm_file **link;
+    int primary = file->minor_type == DRM_MINOR_PRIMARY;
 
     events_release(file);
     drm_mode_file_release(file);
@@ -525,10 +525,22 @@ static void drm_file_release(struct drm_file *file)
     }
     dev->open_count--;
     kfree(file);
-    if (dev->open_count == 0) {
+    if (primary && !drm_primary_open(dev)) {
         drm_client_dev_lastclose(dev);
     }
     drm_dev_put(dev);
+}
+
+int drm_primary_open(const struct drm_device *dev)
+{
+    const struct drm_file *f;
+
+    for (f = dev->files; f; f = f->dev_next) {
+        if (f->minor_type == DRM_MINOR_PRIMARY) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /** The close of a node's last descriptor of an open file description,

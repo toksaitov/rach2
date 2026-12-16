@@ -4807,26 +4807,29 @@ int vfs_device_holds(block_device_t *dev)
     return held;
 }
 
-int vfs_sync_all(void)
+int vfs_sync_all(const struct vfs_mount *asked)
 {
-    int i;
+    const struct vfs_mount *base = asked ? vfs_mount_base(asked) : NULL;
+    int i, rc, answer = 0;
 
     for (i = 0; i < mount_slots; i++) {
         struct vfs_mount *m = mounts[i];
 
-        if (!m || m->state != VFS_ACTIVE || !m->dev || m->bind_of || vfs_mount_gone(m) ||
+        if (!m || m->state != VFS_ACTIVE || m->bind_of || vfs_mount_gone(m) ||
+            (!m->dev && m->nodev_sync != VFS_NODEV_SYNC &&
+             (m != base || m->nodev_sync == VFS_NODEV_NONE)) ||
             vfs_enter(m) != 0) {
             continue;
         }
-        if (m->type->ops->sync) {
-            m->type->ops->sync(m);
-        }
-        if (bcache_sync(m->dev) == 0) {
+        rc = m->type->ops->sync ? m->type->ops->sync(m) : 0;
+        if (!m->dev) {
+            answer = m == base ? rc : answer;
+        } else if (bcache_sync(m->dev) == 0) {
             (void)bcache_flush(m->dev);
         }
         vfs_leave(m);
     }
-    return 0;
+    return answer;
 }
 
 void vfs_writeback_all(uint64_t before, uint64_t since)
@@ -5118,19 +5121,27 @@ static void name_change_at(struct vfs_mount *mnt, int first)
     }
 }
 
-int vfs_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, void **node)
+/** The body of `vfs_create`, and of `vfs_create_open` when `flags` is not
+ * NULL. */
+static int create_named(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode,
+                        const int *flags, void **node)
 {
+    const struct vfs_ops *ops = mnt->type->ops;
     int rc;
 
     walk_gate(WALK_GATE_EFFECT);
     if (vfs_mount_gone(mnt)) {
         return -EIO;
     }
-    if (mount_rdonly(mnt) || !mnt->type->ops->create) {
+    if (mount_rdonly(mnt) || !ops->create) {
         return -EROFS;
     }
     name_change_at(mnt, 1);
-    rc = mnt->type->ops->create(mount_base(mnt), dir, name, mode, node);
+    if (flags && ops->create_open) {
+        rc = ops->create_open(mount_base(mnt), dir, name, mode, *flags, node);
+    } else {
+        rc = ops->create(mount_base(mnt), dir, name, mode, node);
+    }
     name_change_at(mnt, 0);
     dcache_forget(mount_base(mnt), dir, name);
     vfs_name_change_end();
@@ -5140,8 +5151,21 @@ int vfs_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
     return rc;
 }
 
-int vfs_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int linkable, void **node)
+int vfs_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, void **node)
 {
+    return create_named(mnt, dir, name, mode, NULL, node);
+}
+
+int vfs_create_open(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, int flags,
+                    void **node)
+{
+    return create_named(mnt, dir, name, mode, &flags, node);
+}
+
+int vfs_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int flags, void **node)
+{
+    const struct vfs_ops *ops = mnt->type->ops;
+
     if (vfs_mount_gone(mnt)) {
         return -EIO;
     }
@@ -5151,10 +5175,13 @@ int vfs_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int linkable, v
     if (guard_node(mnt, dir) & VFS_FL_IMMUTABLE) {
         return -EPERM; /* inode_permission's rule for MAY_WRITE */
     }
-    if (!mnt->type->ops->tmpfile) {
+    if (ops->create_open) {
+        return ops->create_open(mount_base(mnt), dir, NULL, mode, flags, node);
+    }
+    if (!ops->tmpfile) {
         return -EOPNOTSUPP;
     }
-    return mnt->type->ops->tmpfile(mount_base(mnt), dir, mode, linkable, node);
+    return ops->tmpfile(mount_base(mnt), dir, mode, !(flags & VFS_O_EXCL), node);
 }
 
 void vfs_uncache(struct vfs_mount *mnt, void *handle, uint64_t offset, uint64_t len)
@@ -5283,6 +5310,121 @@ static int rename_guarded(struct vfs_mount *mnt, void *olddir, const char *oldna
     return (to & VFS_FL_APPEND) || guard_entry(mnt, newdir, newname);
 }
 
+/** Whether a mount covers a node of the file system `base` shows, so that a
+ * rename there may move its place. Under the big lock. */
+static int places_on(const struct vfs_mount *base)
+{
+    int i;
+
+    for (i = 0; i < mount_slots; i++) {
+        const struct vfs_mount *c = vfs_mount_at(i);
+
+        if (c && c->state == VFS_ACTIVE && c->covered && c->parent &&
+            mount_base(c->parent) == base) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/** Whether mount `d` is `c` or a mount below it in the tree. */
+static int mount_below(const struct vfs_mount *d, const struct vfs_mount *c)
+{
+    int depth;
+
+    for (depth = 0; d && depth < 256; d = d->parent, depth++) {
+        if (d == c) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/**
+ * With `moved` set, bring up to date the places of the mounts below a directory
+ * that a rename on the file system `base` shows has moved: each mount that
+ * covers a node of it
+ * and whose place, as its parent gives the covered node's path
+ * (`vfs_node_path`), is no longer the one it records takes that path, and each
+ * mount below it, whose place begins with the old one, the same new front. The
+ * tables, the gathering of a recursive bind and the propagation read the
+ * places as text, where Linux reads the dentries a rename moves. A place whose
+ * path cannot be had, or would be too long, stays. Takes the big lock.
+ */
+static void places_renamed(struct vfs_mount *base, int moved)
+{
+    char *now = moved ? kmalloc(VFS_COVERED_PATH_MAX) : NULL;
+    int big = !bkl_held();
+    int i, j;
+
+    if (!now) {
+        return;
+    }
+    if (big) {
+        bkl_enter();
+    }
+    for (i = 0; i < mount_slots; i++) {
+        struct vfs_mount *c = vfs_mount_at(i);
+        const char *was;
+        uint32_t len, tail;
+        int rc;
+
+        if (!c || c->state != VFS_ACTIVE || !c->covered || !c->parent ||
+            mount_base(c->parent) != base) {
+            continue;
+        }
+        /* The path may sleep, which lets the big lock go: the hold keeps c. */
+        vfs_mount_get(c);
+        rc = vfs_node_path(c->parent, c->covered, now, VFS_COVERED_PATH_MAX);
+        if (rc != 0 || c->state != VFS_ACTIVE || streq(now, c->covered_path)) {
+            reap_if_detached(c, vfs_mount_put(c));
+            continue;
+        }
+        was = vfs_text_copy(c->covered_path);
+        len = was ? (uint32_t)k_strlen(was) : 0;
+        for (j = 0; was && j < mount_slots; j++) {
+            struct vfs_mount *d = vfs_mount_at(j);
+            const char *place;
+
+            if (!d || !mount_below(d, c) ||
+                (!streq(d->covered_path, was) && !path_under(d->covered_path, was, len))) {
+                continue;
+            }
+            tail = (uint32_t)k_strlen(d->covered_path + len);
+            if (k_strlen(now) + tail >= VFS_COVERED_PATH_MAX) {
+                continue;
+            }
+            place = vfs_text_join(now, d->covered_path + len);
+            if (place) {
+                vfs_mount_place_set(d, place);
+            }
+        }
+        vfs_text_free(was);
+        reap_if_detached(c, vfs_mount_put(c));
+    }
+    if (big) {
+        bkl_exit();
+    }
+    kfree(now);
+}
+
+/** Whether the rename of `oldname` in `olddir`, or with `swap` the exchange
+ * with `newname` in `newdir`, moves a directory of a file system that a
+ * mount covers a node of (`places_renamed`). */
+static int rename_moves_places(struct vfs_mount *mnt, void *olddir, const char *oldname,
+                               void *newdir, const char *newname, int swap)
+{
+    struct vfs_stat st;
+
+    if (!places_on(mount_base(mnt))) {
+        return 0;
+    }
+    if (watched_entry(mnt, olddir, oldname, &st) == 0 && watched_isdir(&st)) {
+        return 1;
+    }
+    return swap && watched_entry(mnt, newdir, newname, &st) == 0 && watched_isdir(&st);
+}
+
 /**
  * The rename of `vfs_rename` and `vfs_rename_flags`: with `flags` 0 the
  * type's `rename`, and otherwise its `rename_flags`, which a type without
@@ -5300,7 +5442,7 @@ static int rename_names(struct vfs_mount *mnt, void *olddir, const char *oldname
                         const char *newname, uint32_t flags)
 {
     struct vfs_stat moved, replaced, from, to;
-    int watched, had_target = 0, same;
+    int watched, had_target = 0, same, moves_places;
     int swap = (flags & VFS_RENAME_EXCHANGE) != 0;
     void *victim;
     int rc;
@@ -5324,6 +5466,7 @@ static int rename_names(struct vfs_mount *mnt, void *olddir, const char *oldname
         had_target =
             watched_entry(mnt, newdir, newname, &replaced) == 0 && replaced.ino != moved.ino;
     }
+    moves_places = rename_moves_places(mnt, olddir, oldname, newdir, newname, swap);
     name_change_at(mnt, 1);
     same = vfs_name_same(mnt, olddir, oldname, newdir, newname);
     dcache_forget(mount_base(mnt), olddir, oldname);
@@ -5348,8 +5491,11 @@ static int rename_names(struct vfs_mount *mnt, void *olddir, const char *oldname
         } else {
             vfs_name_rename(mnt, olddir, oldname, newdir, newname);
         }
+    } else {
+        moves_places = 0;
     }
     vfs_name_change_end();
+    places_renamed(mount_base(mnt), moves_places);
     if (rc == 0 && watched) {
         uint32_t cookie = inotify_cookie();
         uint32_t isdir = watched_isdir(&moved);
@@ -6055,6 +6201,7 @@ static const struct vfs_ops krffs_ops = {
     0,                           /* map */
     0,                           /* umount_begin */
     0,                           /* open_cut */
+    0,                           /* create_open */
 };
 
 /* The mount of the KRFFS root, which `kfs_halted` turns read-only. */
@@ -6598,8 +6745,9 @@ static int synth_place(struct vfs_mount *mnt, const char *inner, char *out, uint
 /**
  * Whether the place `inner` within the synthetic file system of `mnt`, as
  * `synth_place` takes it, is classified as the node `node` of that file
- * system is. The walk's record of a place reached through a link to an
- * object, such as /proc/PID/root, names some other place.
+ * system is, an entry made under /dev as the lookup takes it (`synth_made`).
+ * The walk's record of a place reached through a link to an object, such as
+ * /proc/PID/root, names some other place.
  */
 static int synth_names(struct vfs_mount *mnt, const void *node, const char *inner)
 {
@@ -6611,6 +6759,7 @@ static int synth_names(struct vfs_mount *mnt, const void *node, const char *inne
         return 0;
     }
     synth_at(vfs_synth_view(mnt), path, &b);
+    synth_made(path, &b);
     return a->kind == b.kind && a->pid == b.pid && a->tid == b.tid && a->procfd == b.procfd &&
            a->procfile == b.procfile && a->pts_index == b.pts_index && a->sysent == b.sysent &&
            a->syskey == b.syskey && streq(a->name, b.name);
@@ -7145,6 +7294,7 @@ static const struct vfs_ops devfs_vops = {
     0, /* map */
     0, /* umount_begin */
     0, /* open_cut */
+    0, /* create_open */
 };
 
 static const struct vfs_ops procfs_vops = {
@@ -7205,6 +7355,7 @@ static const struct vfs_ops procfs_vops = {
     0, /* map */
     0, /* umount_begin */
     0, /* open_cut */
+    0, /* create_open */
 };
 
 static const struct vfs_ops sysfs_vops = {
@@ -7265,6 +7416,7 @@ static const struct vfs_ops sysfs_vops = {
     0, /* map */
     0, /* umount_begin */
     0, /* open_cut */
+    0, /* create_open */
 };
 
 /** The constructor of a synthetic mount: its root is a node of the directory

@@ -18,7 +18,7 @@ uint32_t pipe_available(const pipe_t *p)
 
 uint32_t pipe_free_space(const pipe_t *p)
 {
-    return p->size - (p->tail - p->head);
+    return p->size - (p->tail - p->head) - p->held;
 }
 
 uint32_t pipe_ring_put(pipe_t *p, const uint8_t *src, uint32_t n)

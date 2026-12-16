@@ -88,7 +88,7 @@ The kernel, in [`rach2/`](rach2/Readme.md), is freestanding C89 for i686 and x86
 
 ### System call interface
 
-The interface the kernel gives programs is Linux's system calls, with Linux's numbers: 334 calls on i686, 309 on x86-64, and 383 for 32-bit programs on the x86-64 kernel. [The table of system calls](rach2/syscalls.md) lists each call with its numbers and its manual page, which says where the call differs from Linux, and [`syscalls(2)`](man/man2/syscalls.2) gives the calling convention.
+The interface the kernel gives programs is Linux's system calls, with Linux's numbers: 346 calls on i686, 320 on x86-64, and 394 for 32-bit programs on the x86-64 kernel. [The table of system calls](rach2/syscalls.md) lists each call with its numbers and its manual page, which says where the call differs from Linux, and [`syscalls(2)`](man/man2/syscalls.2) gives the calling convention.
 
 ### Hardware support
 

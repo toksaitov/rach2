@@ -156,6 +156,7 @@ static const struct vfs_ops nsfs_ops = {
     0, /* map */
     0, /* umount_begin */
     0, /* open_cut */
+    0, /* create_open */
 };
 
 const struct vfs_type vfs_nsfs_type = {"nsfs", nsfs_mount, &nsfs_ops,       0, 1, 0, 0, 0,

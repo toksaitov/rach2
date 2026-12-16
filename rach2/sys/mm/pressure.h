@@ -134,8 +134,10 @@ int mem_short(void);
  *   group's memory.max refuses them, after which the fault that wanted them
  *   reaches `oom`. It takes only the controller's spinlock, and runs with or
  *   without the big lock.
- * charge_to: charge `pages` frames to `id` whatever its limit, for a huge
- *   page that takes the place of frames charged to it.
+ * charge_to: charge `pages` frames to `id`, for a huge page that takes the
+ *   place of frames charged to it, as `charge` charges the caller's group:
+ *   0, or -1 when a group's memory.max at or above `id` refuses them. It
+ *   takes the scheduler's lock and the controller's spinlock.
  * uncharge: give back `pages` frames charged to `id`, from any context,
  *   with the frame allocator's lock held.
  * oom: for a refused fault, with the big lock: 1 when the calling process's
@@ -145,7 +147,7 @@ int mem_short(void);
  */
 struct mem_charge_ops {
     int (*charge)(uint32_t pages);
-    void (*charge_to)(int id, uint32_t pages);
+    int (*charge_to)(int id, uint32_t pages);
     void (*uncharge)(int id, uint32_t pages);
     int (*oom)(void);
 };
@@ -166,11 +168,17 @@ int mem_charge_register(const struct mem_charge_ops *ops);
 /** `charge` of the registered controller, or 0 before one registers. */
 int mem_charge(uint32_t pages);
 
-/** `charge_to` of the registered controller, nothing for an `id` of 0. */
-void mem_charge_to(int id, uint32_t pages);
+/** `charge_to` of the registered controller: 0, also for an `id` of 0 and
+ * before a controller registers, or -1 when a limit refuses the pages. */
+int mem_charge_to(int id, uint32_t pages);
 
 /** `uncharge` of the registered controller, nothing for an `id` of 0. */
 void mem_uncharge(int id, uint32_t pages);
+
+/** Whether a victim that `mem_oom_kill_in` or `mem_oom_kill_all_in` ended
+ * is still exiting among the processes for which `member` answers nonzero,
+ * every process for a NULL `member`, with the big lock held. */
+int mem_oom_dying_in(int (*member)(const struct process *p, const void *arg), const void *arg);
 
 /**
  * Choose a victim as `mem_oom_fault` does, among the processes for which

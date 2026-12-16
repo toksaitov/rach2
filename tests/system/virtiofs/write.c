@@ -144,6 +144,17 @@ static size_t slurp(const char *name, char *buf, size_t cap)
     return got;
 }
 
+/** Make `g/app` by an open with O_APPEND, and append a second line through it
+ * after one the host adds, which the guest has not seen. */
+static void append_new(void)
+{
+    int fd = open(PLACE "/g/app", O_WRONLY | O_CREAT | O_EXCL | O_APPEND, 0644);
+
+    require(fd >= 0 && write(fd, "one\n", 4) == 4, "append to the new g/app");
+    host("append");
+    require(write(fd, "two\n", 4) == 4 && close(fd) == 0, "append after the host's line");
+}
+
 /** Changes the guest makes, which the host must see as soon as they return,
  * and which a new mount of the same device reads back. */
 static void guest_writes(void)
@@ -187,6 +198,7 @@ static void guest_writes(void)
     put(PLACE "/g/sub/deep", "deep\n");
     fd = open(PLACE "/hpatch", O_WRONLY);
     require(fd >= 0 && pwrite(fd, "AB", 2, 4) == 2 && close(fd) == 0, "patch hpatch");
+    append_new();
     require(umount(PLACE) == 0 && mount(TAG, PLACE, "virtiofs", 0, NULL) == 0,
             "mount the share again");
 

@@ -857,6 +857,14 @@ int vfs_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
     return -EROFS;
 }
 
+/** The same for the create of an open. */
+int vfs_create_open(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, int flags,
+                    void **node)
+{
+    (void)flags;
+    return vfs_create(mnt, dir, name, mode, node);
+}
+
 /** Fail the row: no row opens the framebuffer by name. */
 int32_t fb_take(struct fd_entry *e)
 {
@@ -3345,12 +3353,12 @@ int vfs_rename_flags(struct vfs_mount *mnt, void *olddir, const char *oldname, v
 
 /** No row opens with O_TMPFILE: -EOPNOTSUPP, the answer of a type without
  * `tmpfile`. */
-int vfs_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int linkable, void **node)
+int vfs_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int flags, void **node)
 {
     (void)mnt;
     (void)dir;
     (void)mode;
-    (void)linkable;
+    (void)flags;
     *node = NULL;
     return -EOPNOTSUPP;
 }

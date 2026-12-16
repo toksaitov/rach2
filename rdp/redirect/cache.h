@@ -23,11 +23,14 @@ struct cache_entry {
 int cache_find(uint32_t drive, const char *path, struct cache_entry *e);
 
 /** Call `fn` for each entry of a directory. Returns 0 or -errno. */
-int cache_each(uint32_t drive, const char *path,
-               void (*fn)(void *arg, const struct cache_entry *e), void *arg);
+int cache_each(uint32_t drive, const char *path, void (*fn)(void *arg, const struct cache_entry *e),
+               void *arg);
 
-/** Whether a directory is empty, by a listing made now: 0, -ENOTEMPTY, or
- * another -errno. */
+/**
+ * Whether a directory is empty, by a listing made now: 0, -ENOTEMPTY when the
+ * client named an entry, one left out of the listing too, -EIO when the
+ * listing lost one, or another -errno.
+ */
 int cache_empty(uint32_t drive, const char *path);
 
 /** A new file, or directory, is there. */
@@ -46,8 +49,9 @@ void cache_drop(uint32_t drive);
 
 /**
  * List a directory: its struct rdp_file_entry in *data, which the cache
- * frees. The program that has the cache defines it. Returns 0 or -errno.
+ * frees, and in *count the number of entries that the client named. The
+ * program that has the cache defines it. Returns 0 or -errno.
  */
-int cache_fetch(uint32_t drive, const char *path, uint8_t **data, size_t *len);
+int cache_fetch(uint32_t drive, const char *path, uint8_t **data, size_t *len, uint64_t *count);
 
 #endif

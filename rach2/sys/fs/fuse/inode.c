@@ -23,11 +23,13 @@ static int dot_name(const char *name)
     return name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'));
 }
 
-/** Tell the daemon that this kernel has given up its references to an ID. */
+/** Tell the daemon that this kernel has given up its references to an ID.
+ * With no memory for the request the daemon keeps them until the mount
+ * ends, which costs it a little memory and no client its file. */
 static void forget(struct fuse_fs *fs, uint64_t id, uint64_t count)
 {
-    if (count && fuse_forget(fs->conn, id, count) == -ENOMEM) {
-        fuse_conn_abort(fs->conn);
+    if (count) {
+        (void)fuse_forget(fs->conn, id, count);
     }
 }
 
@@ -366,12 +368,13 @@ void fuse_read_update_size(struct fuse_node *n, uint64_t size, uint64_t version)
     }
 }
 
-/** Get or set attributes, taking the reply's as `fuse_attr_take` does with
- * `version`. The old reply ends at the device number. */
-static int attr_call(struct fuse_node *n, uint32_t op, const void *in, uint32_t len,
+/** Get or set attributes by the request `op` with the input and the wait
+ * `asked` has, taking the reply's as `fuse_attr_take` does with `version`.
+ * The old reply ends at the device number. */
+static int attr_call(struct fuse_node *n, uint32_t op, const struct fuse_args *asked,
                      struct vfs_stat *st, uint64_t version)
 {
-    struct fuse_args args = {0};
+    struct fuse_args args = *asked;
     struct fuse_attr_out out;
     struct fuse_conn *fc = n->fs->conn;
     int rc = fuse_conn_ready(fc);
@@ -379,8 +382,6 @@ static int attr_call(struct fuse_node *n, uint32_t op, const void *in, uint32_t 
     if (rc != 0) {
         return rc;
     }
-    args.in = in;
-    args.len = op == FUSE_GETATTR && fuse_conn_minor(fc) < 9 ? 0 : len;
     args.out = &out;
     args.min = fuse_conn_minor(fc) < 9 ? FUSE_COMPAT_ATTR_SIZE : sizeof(out);
     args.max = args.min;
@@ -388,15 +389,43 @@ static int attr_call(struct fuse_node *n, uint32_t op, const void *in, uint32_t 
     return rc < 0 ? rc : fuse_attr_take(n, &out.attr, out.valid, out.valid_nsec, version, st);
 }
 
+/** Ask for the attributes of `n` with GETATTR, which has no body before
+ * minor 9. */
+static int attr_get(struct fuse_node *n, struct vfs_stat *st)
+{
+    struct fuse_args args = {0};
+    uint64_t in[2] = {0, 0};
+    int rc = fuse_conn_ready(n->fs->conn);
+
+    if (rc != 0) {
+        return rc;
+    }
+    args.in = in;
+    args.len = fuse_conn_minor(n->fs->conn) < 9 ? 0 : sizeof(in);
+    return attr_call(n, FUSE_GETATTR, &args, st, n->fs->attr_version);
+}
+
+/** Set the attributes of `n` that `in` names with SETATTR, waiting as `wait`
+ * says. */
+static int attr_set(struct fuse_node *n, const struct fuse_setattr_in *in, struct vfs_stat *st,
+                    enum fuse_wait wait)
+{
+    struct fuse_args args = {0};
+
+    args.in = in;
+    args.len = sizeof(*in);
+    args.wait = wait;
+    return attr_call(n, FUSE_SETATTR, &args, st, n->attr_version);
+}
+
 int fuse_attr_update(struct fuse_node *n)
 {
-    uint64_t in[2] = {0, 0};
     struct vfs_stat st;
 
     if (n->attr_known && fuse_fresh(n->attr_until)) {
         return 0;
     }
-    return attr_call(n, FUSE_GETATTR, in, sizeof(in), &st, n->fs->attr_version);
+    return attr_get(n, &st);
 }
 
 /** The node's attributes: those kept while they are valid, as Linux's
@@ -404,7 +433,6 @@ int fuse_attr_update(struct fuse_node *n)
 int fuse_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
 {
     struct fuse_node *n = node ? node : mnt->root;
-    uint64_t in[2] = {0, 0};
     int rc = fuse_permission(n->fs);
 
     if (rc != 0) {
@@ -414,7 +442,7 @@ int fuse_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
         *st = n->attr;
         return 0;
     }
-    return attr_call(n, FUSE_GETATTR, in, sizeof(in), st, n->fs->attr_version);
+    return attr_get(n, st);
 }
 
 /** Translate the selected VFS attributes to FUSE validity bits and IDs. */
@@ -496,13 +524,9 @@ int fuse_set_attrs(struct fuse_node *n, struct fuse_file *f, int what, const str
         return -EOPNOTSUPP;
     }
     if (wb && (what & VFS_SET_SIZE)) {
-        rc = fuse_wb_lock(n);
+        fuse_wb_lock(n);
     } else if (wb) {
-        rc = fuse_writeback(n, f);
-        rc = rc == -EINTR ? rc : 0;
-    }
-    if (rc != 0) {
-        return rc;
+        (void)fuse_writeback(n, f, 0); /* a failure leaves no WRITE to come */
     }
     k_memset(&in, 0, sizeof(in));
     export_attr(&in, st, what, fuse_conn_userns(n->fs->conn));
@@ -511,7 +535,7 @@ int fuse_set_attrs(struct fuse_node *n, struct fuse_file *f, int what, const str
         in.fh = f->fh;
     }
     fuse_attr_changed(n);
-    rc = attr_call(n, FUSE_SETATTR, &in, sizeof(in), &after, n->attr_version);
+    rc = attr_set(n, &in, &after, FUSE_WAIT_SIGNAL);
     if (rc == 0 && wb) {
         wb_set(n, what, st);
     } else if (rc == 0 && n->type == FUSE_MODE_REG && after.size != size) {
@@ -536,7 +560,7 @@ int fuse_times_send(struct fuse_node *n, struct fuse_file *f)
         in.fh = f->fh;
     }
     fuse_attr_changed(n);
-    return attr_call(n, FUSE_SETATTR, &in, sizeof(in), &after, n->attr_version);
+    return attr_set(n, &in, &after, FUSE_WAIT_WRITEBACK);
 }
 
 int fuse_setattr(struct vfs_mount *mnt, void *node, int what, const struct vfs_stat *st)
@@ -611,12 +635,14 @@ int fuse_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
 }
 
 /** Make and open a regular file with CREATE, or a file with no name with
- * TMPFILE for a NULL `name`, keeping the daemon's handle on the new node
- * for the open that follows (`fuse_made_keep`), and the name in the cache.
- * 0 with the node held in `*node`, or a negative errno, ENOSYS when the
- * daemon has no such request. */
+ * TMPFILE for a NULL `name`, for an open with `flags`, which the request
+ * carries, as Linux's does, so that a WRITE of the new file appends or goes
+ * past the host's cache as the open asked. The daemon's handle stays on the
+ * new node for that open (`fuse_made_keep`), and the name in the cache. 0
+ * with the node held in `*node`, or a negative errno, ENOSYS when the daemon
+ * has no such request. */
 static int create_open(struct vfs_mount *mnt, struct fuse_node *d, const char *name, uint32_t mode,
-                       void **node)
+                       int flags, void **node)
 {
     struct fuse_args args = {0};
     struct fuse_create_in in;
@@ -630,7 +656,8 @@ static int create_open(struct vfs_mount *mnt, struct fuse_node *d, const char *n
     int rc;
 
     k_memset(&in, 0, sizeof(in));
-    in.flags = name ? FUSE_CREATE_ACCESS | FUSE_CREATE_NEW : FUSE_CREATE_ACCESS | FUSE_O_TMPFILE;
+    in.flags = fuse_handle_flags(flags) |
+               (name ? FUSE_CREATE_NEW : FUSE_O_TMPFILE | ((uint32_t)flags & FUSE_O_EXCL));
     in.mode = masked(mode & 07777u) | FUSE_MODE_REG;
     in.umask = caller_umask();
     args.in = &in;
@@ -651,10 +678,10 @@ static int create_open(struct vfs_mount *mnt, struct fuse_node *d, const char *n
     }
     rc = fuse_take_entry(mnt, d, name ? name : "/", &out.entry, version, &made);
     if (rc < 0) {
-        fuse_release_unheld(d->fs, out.entry.nodeid, out.open.fh);
+        fuse_release_unheld(d->fs, out.entry.nodeid, out.open.fh, fuse_handle_flags(flags));
         return rc == -ENOENT ? -EIO : rc;
     }
-    rc = fuse_made_keep(made, &out.open);
+    rc = fuse_made_keep(made, flags, &out.open);
     if (rc < 0) {
         fuse_put(mnt, made);
         return rc;
@@ -667,58 +694,43 @@ static int create_open(struct vfs_mount *mnt, struct fuse_node *d, const char *n
     return 0;
 }
 
-/** O_TMPFILE with TMPFILE, as Linux's `fuse_tmpfile`: EOPNOTSUPP once the
- * daemon has answered ENOSYS. Whether a link may name the file is the
- * daemon's to judge. */
-int fuse_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int linkable, void **node)
+/** Make a regular file with MKNOD, for mknod(2) and an overlay's copy, as
+ * Linux's `fuse_create` does; an open comes by `fuse_create_open`. */
+int fuse_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, void **node)
 {
-    struct fuse_node *d = dir ? dir : mnt->root;
-    int rc = fuse_permission(d->fs);
-
-    (void)linkable;
-    if (rc == 0) {
-        rc = fuse_conn_ready(d->fs->conn);
-    }
-    if (rc != 0) {
-        return rc;
-    }
-    if (d->fs->no_tmpfile || fuse_conn_minor(d->fs->conn) < 37) {
-        return -EOPNOTSUPP;
-    }
-    rc = create_open(mnt, d, NULL, mode, node);
-    if (rc == -ENOSYS) {
-        d->fs->no_tmpfile = 1;
-        return -EOPNOTSUPP;
-    }
-    return rc;
+    return fuse_mknod(mnt, dir, name, (mode & 07777u) | FUSE_MODE_REG, 0, node);
 }
 
 /**
  * Make a regular file with CREATE, which opens it too, as Linux does when
  * an open makes a file; once the daemon has answered ENOSYS, or before
- * minor 12, with MKNOD, as Linux falls back in `fuse_create_open`. A
- * mknod(2) of a regular file comes here as well, and the handle no open
- * takes is released with the node.
+ * minor 12, with MKNOD, as Linux falls back in `fuse_create_open`, and the
+ * open that follows sends OPEN. O_TMPFILE is TMPFILE, as Linux's
+ * `fuse_tmpfile`: EOPNOTSUPP once the daemon has answered ENOSYS. Whether a
+ * link may name that file is the daemon's to judge, by O_EXCL.
  */
-int fuse_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, void **node)
+int fuse_create_open(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, int flags,
+                     void **node)
 {
     struct fuse_node *d = dir ? dir : mnt->root;
-    int rc = fuse_permission(d->fs);
+    struct fuse_fs *fs = d->fs;
+    int *none = name ? &fs->no_create : &fs->no_tmpfile;
+    int rc = fuse_permission(fs);
 
     if (rc == 0) {
-        rc = fuse_conn_ready(d->fs->conn);
+        rc = fuse_conn_ready(fs->conn);
     }
-    if (rc == 0 && !d->fs->no_create && fuse_conn_minor(d->fs->conn) >= 12) {
-        rc = create_open(mnt, d, name, mode, node);
+    if (rc != 0) {
+        return rc;
+    }
+    if (!*none && fuse_conn_minor(fs->conn) >= (name ? 12u : 37u)) {
+        rc = create_open(mnt, d, name, mode, flags, node);
         if (rc != -ENOSYS) {
             return rc;
         }
+        *none = 1;
     }
-    if (rc != 0 && rc != -ENOSYS) {
-        return rc;
-    }
-    d->fs->no_create = 1;
-    return fuse_mknod(mnt, dir, name, (mode & 07777u) | FUSE_MODE_REG, 0, node);
+    return name ? fuse_create(mnt, dir, name, mode, node) : -EOPNOTSUPP;
 }
 
 int fuse_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode)

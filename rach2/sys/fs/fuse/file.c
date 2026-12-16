@@ -11,7 +11,7 @@
 
 /* The open flags OPEN does not carry, O_CREAT, O_EXCL and O_NOCTTY in x86's
  * numbering, and O_TRUNC, which it carries with FUSE_ATOMIC_O_TRUNC. */
-#define FUSE_OPEN_PATH_FLAGS (00100u | 00200u | 00400u)
+#define FUSE_OPEN_PATH_FLAGS (FUSE_CREATE_NEW | 00400u)
 #define FUSE_O_TRUNC         01000u
 
 /* The bytes of records one READDIR or READDIRPLUS asks for, a page, as
@@ -31,60 +31,64 @@ struct fuse_dir {
     int plus;             /* the records are READDIRPLUS's */
 };
 
+uint32_t fuse_handle_flags(int flags)
+{
+    uint32_t bits = (uint32_t)flags & ~(FUSE_OPEN_PATH_FLAGS | FUSE_O_TRUNC);
+
+    return (bits & FUSE_O_TMPFILE) == FUSE_O_TMPFILE ? bits & ~FUSE_O_TMPFILE : bits;
+}
+
+/** The handle CREATE opened on `n` for this open with `flags`, which is the
+ * caller's from here, or NULL. Only the thread whose open made the file
+ * takes it, so that no other open gets a handle with that one's flags; a
+ * handle the thread's own failed open left behind is released. */
+static struct fuse_file *made_take(struct fuse_node *n, int flags)
+{
+    struct fuse_file *f = n->made;
+
+    if (!f || !current_proc || n->made_by != current_proc->serial) {
+        return NULL;
+    }
+    if (f->flags != fuse_handle_flags(flags)) {
+        fuse_made_drop(n);
+        return NULL;
+    }
+    n->made = NULL;
+    return f;
+}
+
 /**
- * Open a daemon handle with OPEN or OPENDIR, or take the one CREATE opened
- * on the node. A daemon that answers ENOSYS needs no handle for any file,
- * or any directory, of the mount: the open succeeds with handle 0 and no
- * release, and the request is not sent again, as Linux's `fuse_file_open`
- * treats it and libfuse's FUSE_CAP_NO_OPEN daemons expect.
+ * Send OPEN or OPENDIR of `n` for an open with `flags`, and put the handle
+ * the daemon gave in `f`. A daemon that answers ENOSYS needs no handle for
+ * any file, or any directory, of the mount: the open succeeds with handle 0
+ * and no release, and the request is not sent again, as Linux's
+ * `fuse_file_open` treats it and libfuse's FUSE_CAP_NO_OPEN daemons expect.
  *
  * A daemon that took FUSE_ATOMIC_O_TRUNC cuts the file itself at an OPEN
  * with O_TRUNC, so the file is empty here from then on, and the open's
- * truncation that follows sends no SETATTR (`fuse_truncate`).
- *
- * A regular file takes its I/O mode (`fuse_file_io_open`), as Linux's
- * `fuse_finish_open` does; an open that the mode refuses is -EIO, and its
- * handle is released without a wait. With the writeback cache, a handle
- * that may write joins the node's writers (`fuse_wb_open`), and a cut
- * drops the node's dirty pages too.
+ * truncation that follows sends no SETATTR (`fuse_truncate`). With the
+ * writeback cache the cut drops the node's dirty pages and keeps write-backs
+ * out until it has, as `fuse_set_attrs` does for a truncation. 0 or a
+ * negative errno. May sleep.
  */
-int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
+static int open_send(struct fuse_file *f, struct fuse_node *n, int flags)
 {
-    struct fuse_node *n = node ? node : mnt->root;
     struct fuse_fs *fs = n->fs;
-    struct fuse_file *f;
     struct fuse_args args = {0};
     struct fuse_open_out out;
     uint32_t in[2] = {0, 0};
     int dir = n->type == FUSE_MODE_DIR;
     int cut = !dir && ((uint32_t)flags & FUSE_O_TRUNC) &&
               (fuse_conn_flags(fs->conn, 0) & FUSE_ATOMIC_O_TRUNC);
+    int hold_off = cut && fuse_wb_on(n);
     int *none = dir ? &fs->no_opendir : &fs->no_open;
-    int rc = fuse_permission(fs);
+    int rc = -ENOSYS;
 
-    if (rc != 0) {
-        return rc;
-    }
-    if (!dir && n->made) {
-        f = n->made;
-        n->made = NULL;
-        if (fuse_file_io_open(f) != 0) {
-            fuse_release_unheld(fs, n->id, f->fh);
-            kfree(f);
-            return -EIO;
-        }
-        fuse_wb_open(f);
-        *handle = f;
-        fuse_hold(mnt, n);
-        return 0;
-    }
-    f = kzalloc(sizeof(*f));
-    if (!f) {
-        return -ENOMEM;
-    }
     in[0] = (uint32_t)flags & ~(FUSE_OPEN_PATH_FLAGS | (cut ? 0u : FUSE_O_TRUNC));
     k_memset(&out, 0, sizeof(out));
-    rc = -ENOSYS;
+    if (hold_off) {
+        fuse_wb_lock(n);
+    }
     if (!*none) {
         args.in = in;
         args.len = sizeof(in);
@@ -98,30 +102,64 @@ int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
         f->no_release = 1;
         rc = 0;
     }
-    if (rc < 0) {
-        kfree(f);
-        return rc;
-    }
     f->node = n;
     f->fh = out.fh;
     f->flags = in[0] & ~FUSE_O_TRUNC;
     f->daemon_flags = f->no_release ? FUSE_OPEN_KEEP_CACHE : out.flags;
     f->backing_id = out.backing_id;
+    f->cut = rc >= 0 && cut && !f->no_release;
+    if (f->cut) {
+        n->attr.size = 0;
+        fuse_attr_changed(n);
+        fuse_cache_cut(n, 0);
+    }
+    if (hold_off) {
+        fuse_wb_unlock(n);
+    }
+    return rc < 0 ? rc : 0;
+}
+
+/**
+ * Open a daemon handle (`open_send`), or take the one CREATE opened on the
+ * node for this open (`made_take`).
+ *
+ * A regular file takes its I/O mode (`fuse_file_io_open`), as Linux's
+ * `fuse_finish_open` does; an open that the mode refuses is -EIO, and its
+ * handle is released without a wait. With the writeback cache, a handle
+ * that may write joins the node's writers (`fuse_wb_open`).
+ */
+int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
+{
+    struct fuse_node *n = node ? node : mnt->root;
+    struct fuse_file *f;
+    int dir = n->type == FUSE_MODE_DIR, made;
+    int rc = fuse_permission(n->fs);
+
+    if (rc != 0) {
+        return rc;
+    }
+    f = dir ? NULL : made_take(n, flags);
+    made = f != NULL;
+    if (!made) {
+        f = kzalloc(sizeof(*f));
+        if (!f) {
+            return -ENOMEM;
+        }
+        rc = open_send(f, n, flags);
+        if (rc != 0) {
+            kfree(f);
+            return rc;
+        }
+    }
     if (!dir && fuse_file_io_open(f) != 0) {
-        fuse_release_unheld(fs, n->id, f->fh);
+        fuse_release_unheld(n->fs, n->id, f->fh, f->flags);
         kfree(f);
         return -EIO;
     }
     if (!dir) {
         fuse_wb_open(f);
     }
-    f->cut = cut && !f->no_release;
-    if (f->cut) {
-        n->attr.size = 0;
-        fuse_attr_changed(n);
-        fuse_cache_cut(n, 0);
-    }
-    if (!dir && (f->cut || !(f->daemon_flags & FUSE_OPEN_KEEP_CACHE))) {
+    if (!dir && !made && (f->cut || !(f->daemon_flags & FUSE_OPEN_KEEP_CACHE))) {
         fuse_cache_drop(n, 0, 0);
     }
     fuse_hold(mnt, n);
@@ -172,40 +210,41 @@ void fuse_release(struct vfs_mount *mnt, void *handle)
     kfree(f);
 }
 
-int fuse_made_keep(struct fuse_node *n, const struct fuse_open_out *out)
+int fuse_made_keep(struct fuse_node *n, int flags, const struct fuse_open_out *out)
 {
     struct fuse_file *f = kzalloc(sizeof(*f));
 
     if (!f) {
-        fuse_release_unheld(n->fs, n->id, out->fh);
+        fuse_release_unheld(n->fs, n->id, out->fh, fuse_handle_flags(flags));
         return -ENOMEM;
     }
     fuse_made_drop(n);
     f->node = n;
     f->fh = out->fh;
-    f->flags = FUSE_CREATE_ACCESS;
+    f->flags = fuse_handle_flags(flags);
     f->daemon_flags = out->flags;
     f->backing_id = out->backing_id;
     n->made = f;
+    n->made_by = current_proc ? current_proc->serial : 0;
     return 0;
 }
 
 void fuse_made_drop(struct fuse_node *n)
 {
     if (n->made) {
-        fuse_release_unheld(n->fs, n->id, n->made->fh);
+        fuse_release_unheld(n->fs, n->id, n->made->fh, n->made->flags);
         kfree(n->made);
         n->made = NULL;
     }
 }
 
-void fuse_release_unheld(struct fuse_fs *fs, uint64_t id, uint64_t fh)
+void fuse_release_unheld(struct fuse_fs *fs, uint64_t id, uint64_t fh, uint32_t flags)
 {
     struct fuse_release_in in;
 
     k_memset(&in, 0, sizeof(in));
     in.fh = fh;
-    in.flags = FUSE_CREATE_ACCESS;
+    in.flags = flags;
     fuse_send(fs->conn, FUSE_RELEASE, id, &in, sizeof(in));
 }
 
@@ -233,18 +272,14 @@ static int direct(const struct fuse_file *f)
     return (f->flags & FUSE_O_DIRECT) || (f->daemon_flags & FUSE_OPEN_DIRECT);
 }
 
-/** Write back the dirty pages of the node of `f` before a direct read or
- * write moves its bytes past them, as Linux writes a range back before
- * direct I/O: 0, or -EINTR for a fatal signal; a failure of the write-back
- * is recorded for fsync and close. */
+/** Write back the dirty pages of the node of `f`, and wait for those on
+ * their way, before a direct read or write moves its bytes past them: 0, or
+ * the write-back's error, which ends the direct read or write, as Linux's
+ * `kiocb_write_and_wait` does, since the daemon then has older bytes. The
+ * error is recorded for fsync and close too. */
 static int direct_settle(struct fuse_file *f)
 {
-    int rc = 0;
-
-    if (f->node->dirty_count) {
-        rc = fuse_writeback(f->node, f);
-    }
-    return rc == -EINTR ? rc : 0;
+    return fuse_wb_on(f->node) ? fuse_writeback(f->node, f, 0) : 0;
 }
 
 /** Read through the cache of pages, straight from the daemon for a file
@@ -391,7 +426,7 @@ int fuse_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_
 /** The close-time flush: with the writeback cache, the node's dirty pages
  * and times written back and an error of any write-back since the last
  * report answered, before FLUSH, which FOPEN_NOFLUSH then does not stop,
- * as Linux's `fuse_flush`. */
+ * as Linux's `fuse_flush`. The times' failure is a write-back's. */
 int fuse_flush(struct vfs_mount *mnt, void *handle, const void *owner)
 {
     struct fuse_file *f = handle;
@@ -406,11 +441,7 @@ int fuse_flush(struct vfs_mount *mnt, void *handle, const void *owner)
         return 0;
     }
     if (fuse_wb_on(n)) {
-        rc = fuse_writeback(n, f);
-        if (rc == -EINTR) {
-            return rc;
-        }
-        (void)fuse_wb_times(n, f);
+        (void)fuse_writeback(n, f, 1); /* a failure is recorded for the report */
         rc = fuse_wb_report(n);
         if (rc != 0) {
             return rc;
@@ -450,11 +481,8 @@ static int sync_handle(struct fuse_file *f, uint32_t datasync)
     int rc;
 
     if (!dir && fuse_wb_on(f->node)) {
-        rc = fuse_writeback(f->node, f);
+        rc = fuse_writeback(f->node, f, 1);
         f->node->wb_error = 0;
-        if (rc == 0) {
-            rc = fuse_wb_times(f->node, f);
-        }
         if (rc != 0) {
             return rc;
         }

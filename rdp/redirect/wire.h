@@ -36,7 +36,8 @@ enum rdp_file_type {
 /* What is asked. Those on a drive name a path there, with slashes, from its
  * root, which is "". */
 enum rdp_file_op {
-    RDP_FILE_LIST = 1, /* the directory's entries, struct rdp_file_entry each */
+    RDP_FILE_LIST = 1, /* the directory's entries, struct rdp_file_entry each; the
+                        * value of the last reply is how many the client named */
     RDP_FILE_OPEN,     /* flags RDP_OPEN_*; the reply's value is the handle */
     RDP_FILE_READ,     /* size bytes at offset of the handle; fewer at its end */
     RDP_FILE_WRITE,    /* the data, at offset */
@@ -101,6 +102,7 @@ struct rdp_file_entry {
 };
 
 /** The bytes an entry takes, its path padded to a multiple of eight. */
-#define RDP_FILE_ENTRY_SIZE(len) (sizeof(struct rdp_file_entry) + (((size_t)(len) + 7) & ~(size_t)7))
+#define RDP_FILE_ENTRY_SIZE(len) \
+    (sizeof(struct rdp_file_entry) + (((size_t)(len) + 7) & ~(size_t)7))
 
 #endif

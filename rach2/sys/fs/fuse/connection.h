@@ -66,14 +66,36 @@ int fuse_conn_unused(const struct fuse_conn *fc);
 /** Wait for INIT, then return 0, -EINTR, or the error of initialization. */
 int fuse_conn_ready(struct fuse_conn *fc);
 
+/* What ends a wait for room or for an answer before the answer comes; the
+ * connection's end always does. */
+enum fuse_wait {
+    FUSE_WAIT_SIGNAL, /* a signal, which interrupts the request */
+    FUSE_WAIT_KILL,   /* SIGKILL alone */
+    /* Nothing, for the requests of a write-back, whose loss would lose what
+     * a write has already returned for, as Linux's write-back waits. Such a
+     * request also takes the connection's spare when the heap has no room
+     * for one of its own (`FUSE_SPARE_DATA`). */
+    FUSE_WAIT_WRITEBACK
+};
+
+/* The most bytes of `data` a write-back's request may carry and still be
+ * sent with no heap at all: a page. */
+#define FUSE_SPARE_DATA 4096u
+
 struct fuse_args {
     const void *in;
     uint32_t len;
     const void *data;
     uint32_t data_len;
+    /* When not NULL, puts the `data_len` bytes at `to` in place of a copy of
+     * `data`, called once the request has its memory and is sure to be
+     * queued. It must not sleep. */
+    void (*fill)(void *argument, char *to);
+    void *fill_argument;
     void *out;
     uint32_t min, max; /* success reply body size */
     int out_user;      /* copy out in the client's address space */
+    enum fuse_wait wait;
 };
 
 /** Send a request with up to two kernel buffers and wait for its reply.
@@ -87,7 +109,8 @@ int fuse_call(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fus
  * request, waiting for room as `fuse_call` does, and return 0 with it in
  * `*request`, or a negative errno; then `fuse_finish` waits for its reply,
  * copies it to `args->out`, gives the request up and returns what
- * `fuse_call` returns. Each request submitted is finished, in any order.
+ * `fuse_call` returns; for `args` NULL the reply is not wanted and is copied
+ * nowhere. Each request submitted is finished, in any order.
  */
 int fuse_submit(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fuse_args *args,
                 struct fuse_request **request);
@@ -102,7 +125,8 @@ int fuse_send(struct fuse_conn *fc, uint32_t op, uint64_t node, const void *in, 
  * its answer, or the connection's end, calls `done` with `argument`, when
  * `done` is not NULL, and frees it. Neither INIT nor room under the
  * connection's limit is waited for, since the caller may be the daemon
- * itself, dropping the last reference to a client's file. 0; or -ENOTCONN
+ * itself, dropping the last reference to a client's file, and a RELEASE or
+ * RELEASEDIR is queued however many requests are. 0; or -ENOTCONN
  * or the connection's error before INIT's answer and after the end, or
  * -ENOMEM, with `done` not called.
  */
@@ -116,7 +140,8 @@ int fuse_send_background(struct fuse_conn *fc, uint32_t op, uint64_t node,
 int fuse_send_as(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fuse_args *args,
                  uint64_t unique);
 
-/** Return a daemon's lookup holds, batching with queued forgets at 7.16. */
+/** Return a daemon's lookup holds, batching with queued forgets at 7.16,
+ * however many requests are queued: 0, -ENOMEM, or the connection's error. */
 int fuse_forget(struct fuse_conn *fc, uint64_t node, uint64_t count);
 
 /** The count of requests the transport has yet to finish. */

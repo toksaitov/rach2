@@ -7,6 +7,8 @@
 # the tree, and answers with a line whose first byte is k when all went well,
 # or n after printing why not:
 #
+# * append: the host adds a line to `g/app`, which the guest has just made and
+#   holds open with O_APPEND.
 # * guest: the guest's new files, link, rename, mode, time, truncation,
 #   removals and patch are in the tree as it made them.
 # * host: the host rewrites, grows, removes, makes and moves files.
@@ -109,6 +111,12 @@ printf 'move\n' > "$tree/hmove"
 printf 'keep-one\n' > "$tree/hopen"
 printf '0123456789\n' > "$tree/hpatch"
 
+# step_append: add a line to the file the guest appends to.
+step_append()
+{
+    printf 'host\n' >> "$tree/g/app"
+}
+
 # step_guest: the guest's changes are in the tree.
 step_guest()
 {
@@ -121,6 +129,7 @@ need(int(st.st_mtime) == 1000000000, 'g/new mtime %d' % st.st_mtime)
 need(os.readlink(t + 'g/link') == 'new', 'g/link')
 need(text('g/renamed') == b'moved\n' and not os.path.lexists(t + 'g/tmp'), 'g/renamed')
 need(text('g/cut') == b'c' * 100, 'g/cut')
+need(text('g/app') == b'one\nhost\ntwo\n', 'g/app')
 need(not os.path.lexists(t + 'g/gone') and not os.path.lexists(t + 'g/empty'), 'removals')
 need(text('g/sub/deep') == b'deep\n', 'g/sub/deep')
 need(stat.S_IMODE(os.stat(t + 'g/sub').st_mode) == 0o700, 'g/sub mode')
