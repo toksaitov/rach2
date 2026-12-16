@@ -111,7 +111,7 @@ clears the mark.
 runs once at each boot, after
 .Pa multi-user.target .
 It tries each check until it passes or 180 seconds are over:
-.Bl -tag -width over_ssh
+.Bl -tag -width extra_desktop
 .It Li storage
 a write where the records, Nix's state and the homes are;
 .It Li store
@@ -127,8 +127,13 @@ through PAM;
 .It Li over_ssh
 the same account over SSH, with a key made for this boot, against the
 machine's host keys;
+.It Li extra_desktop
+with the desktop, seat0 shows the login window or a session, unless the
+kernel's line has
+.Ql rach2.desktop=console
+or the machine has no graphics card;
 .It Li extra_ Ns Ar NAME
-each check the configuration adds in
+each other check the configuration adds in
 .Va rach2.health.checks .
 .El
 .Pp
