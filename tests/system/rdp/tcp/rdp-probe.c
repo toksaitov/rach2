@@ -50,10 +50,12 @@
  *   resize W H [SCALE]     ask for a new size at SCALE percent, as a
  *                          window does
  *   sound [MS]             wait until the server's sound plays
- *   nosound MS             fail if the server's sound plays in MS
+ *   nosound MS             fail if the server's sound plays in MS, or if
+ *                          the connection ends first
  *   mic [MS]               wait until the server opened the microphone
  *                          and took a second of it
- *   nomic MS               fail if the server opens the microphone in MS
+ *   nomic MS               fail if the server opens the microphone in MS,
+ *                          or if the connection ends first
  *   save FILE              write the screen as a PPM
  *   like FILE              fail unless the screen shows what the picture in
  *                          FILE, one that save wrote, does: in each square
@@ -932,13 +934,17 @@ static void cmd_sound(char **w, int n)
         fail("no sound");
 }
 
-/** nosound MS: fail if the server plays something meanwhile. */
+/** nosound MS: fail if the server plays something meanwhile, or if the
+ * connection ends before MS have passed, when nothing was watched. */
 static void cmd_nosound(char **w, int n)
 {
     uint64_t seen = __atomic_load_n(&sound_bytes, __ATOMIC_SEQ_CST);
+    int heard = pump(bytes_past, &seen, ms_arg(w, n, 1));
 
-    if (pump(bytes_past, &seen, ms_arg(w, n, 1)) == 1)
+    if (heard > 0)
         fail("the server played something");
+    if (heard < 0)
+        fail("nosound: the connection ended");
 }
 
 /** mic [MS]: wait until the server opened the microphone and took a second
@@ -949,11 +955,16 @@ static void cmd_mic(char **w, int n)
         fail("the microphone was %s", mic_open ? "opened but not taken" : "not opened");
 }
 
-/** nomic MS: fail if the server opens the microphone meanwhile. */
+/** nomic MS: fail if the server opens the microphone meanwhile, or if the
+ * connection ends before MS have passed. */
 static void cmd_nomic(char **w, int n)
 {
-    if (pump(mic_opened, NULL, ms_arg(w, n, 1)) == 1)
+    int opened = pump(mic_opened, NULL, ms_arg(w, n, 1));
+
+    if (opened > 0)
         fail("the server opened the microphone");
+    if (opened < 0)
+        fail("nomic: the connection ended");
 }
 
 /** save FILE: write the screen as a PPM. */
