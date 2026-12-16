@@ -35,7 +35,8 @@
 # The sched4 suite compares a sleeper's wait with Debian's in the same
 # four-processor profile, taken under KVM (tests/cases/guest.sched4.json).
 # The nix-boot suite restarts a machine through GRUB at each step of a
-# publication, some hundred boots in its two longest cases. nix-generations
+# publication, some hundred boots in its two longest cases, and nix-release
+# through the boots of a release, which gives each ten minutes. nix-generations
 # does the same with systemd as process 1, where a case takes three minutes
 # under TCG and its longest half an hour; nix-systemd, nix-packages,
 # nix-containers, installed-tailscale, installed-desktop and installed-rdp boot
@@ -173,6 +174,7 @@ kvmclock
 sched4
 netguest
 nix-boot
+nix-release
 nix-systemd
 nix-generations
 nix-packages

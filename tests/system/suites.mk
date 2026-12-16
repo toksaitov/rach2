@@ -2053,6 +2053,18 @@ $(IMAGES_DIR)/nix-init/%.disk: tests/system/nixinit_disk.sh $(NIXINIT_BIN) $(BUS
 # memory. They are the cases of tests/cases/host.nix-boot.json, each a case of
 # nix/boot/check.py.
 
+# `tests/run nix-release`: the step of a release that installs the NixOS
+# system beside the GNU root, tools/flow/release.sh run whole against a
+# machine with a small root in the GNU root's place and a made-up system: it
+# passes and a reboot proves it; the copy fails, loses the machine's power or
+# finds a damaged store path; the trial boot does not come up, fails its
+# checks or a native case; the reboot after the commit does not come up, each
+# with the machine back on the GNU root and master unmoved; and a release
+# stopped and started again, a later one, one with a command of the
+# milestone's own, and one that does not name the system. They are the cases
+# of tests/cases/host.nix-release.json, each a case of
+# nix/boot/release_check.py.
+
 # `tests/run nix-systemd`: systemd as process 1 of a NixOS with a console and
 # no desktop: every unit started at the login; udev's devices and a rule for a
 # keyboard plugged in later; logind's sessions at the console and over SSH;

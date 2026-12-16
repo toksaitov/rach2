@@ -1,7 +1,8 @@
 # The NixOS system (nix/Readme.md), all of it x86-64: its generation, the
-# root image that starts it, and the checks of its boots, on made-up
-# generations and on the real system. The generation is built by Nix, on a
-# Linux host that has it; no default target needs any of this.
+# root image that starts it, and the checks of its boots and of a release's
+# install of it, on made-up generations and on the real system. The generation
+# is built by Nix, on a Linux host that has it; no default target needs any of
+# this.
 NIX_SYSTEM = build/nix/system
 NIX_ROOT_IMAGE = $(IMAGES_DIR)/nixos-root.ext2
 # More of the configuration, a Nix list of modules by their absolute paths:
@@ -29,7 +30,8 @@ NIX_PACKAGES = build/nix/packages
 # The disks and the client that the cases of tests/system/rdp/clients use.
 NIX_RDP = build/nix/rdp
 
-.PHONY: nix-system nix-root nix-boot-check nix-systemd-check nix-containers-check \
+.PHONY: nix-system nix-root nix-boot-check nix-release-check \
+        nix-release-real-check nix-systemd-check nix-containers-check \
         nix-generations-check nix-tailscale-check nix-packages-check nix-desktop \
         nix-desktop-check nix-rdp-check nix-x86_64
 nix-x86_64:
@@ -52,6 +54,18 @@ nix-root: nix-system nix-init
 nix-boot-check: nix-x86_64 nix-init busybox utils rach2 $(E2FSCK_BIN) \
                 $(IMAGES_DIR)/installer-test.disk
 	python3 -I nix/boot/check.py $(NIX_CASES)
+
+# The release's step that installs the system, on a disk of the same kind.
+nix-release-check: nix-x86_64 nix-init busybox utils rach2 $(E2FSCK_BIN) \
+                   $(IMAGES_DIR)/installer-test.disk
+	python3 -I nix/boot/release_check.py $(NIX_CASES)
+
+# The same step with the real system, GNU root and native cases, which the
+# check builds as a release does: hours without the GNU layer's stored steps.
+nix-release-real-check: nix-x86_64 nix-init busybox utils rach2 $(E2FSCK_BIN) \
+                        $(IMAGES_DIR)/installer-test.disk check-dropbearmulti \
+                        build/tools/dev/native-deploy build/tools/dev/native-hostpeer
+	python3 -I nix/boot/release_check.py --real $(NIX_CASES)
 
 # What the suites nix-systemd, nix-containers, nix-generations, nix-packages,
 # installed-tailscale, installed-desktop and installed-rdp start from
