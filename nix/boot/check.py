@@ -987,6 +987,29 @@ def case_cut_rollback(m):
     m.off()
 
 
+def case_cut_pinned(m):
+    """A publish after a cut that left the running generation pinned only as
+    the previous one, with no judgement between, keeps it pinned as running."""
+    m.install()
+    m.do("tool publish " + GEN["g2"])
+    m.reboot()
+    m.up("g2", "candidate")
+    plan = powercut.healthy("g2", "g1", "candidate")
+    # The step after the one that pins g2 as running, before its record.
+    step = plan.index((powercut.PINS_STEP, {"pin running": "g2"})) + 2
+    m.do("sync")
+    m.type("set -- healthy; cut %d \"$@\"" % step)
+    m.expect("(?m)^CUT %s\n" % re.escape(plan[step - 1][0]), never="(?m)^(DONE|UNCUT)$")
+    m.cut()
+    m.start()
+    m.up("g1")
+    m.do("tool publish " + GEN["g3"])
+    state = look(m)[1]
+    if state["pin running"] != "g1" or state["previous"] or state["pin previous"]:
+        raise Failed("after the publish the records and pins are %s" % state)
+    m.off()
+
+
 def case_memory(m):
     """A root in memory forgets what nothing declares and keeps the rest."""
     m.install()
