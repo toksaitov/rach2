@@ -3,8 +3,9 @@
  * names, absent names, attributes, pages and link targets, the daemon's
  * notifications that drop or fill them, READDIRPLUS's lookup references
  * matched by forgets, asynchronous reads, transfers past 128 KiB and
- * lookups at once in one directory. The daemon is a child that counts what
- * reaches it in memory it shares with init, which checks the counts.
+ * lookups at once in one directory; attrs.c checks the attributes. The
+ * daemon is a child that counts what reaches it in memory it shares with
+ * init, which checks the counts.
  */
 
 #define _GNU_SOURCE
@@ -12,7 +13,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
-#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -24,60 +24,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include "../core/wire.h"
+#include "cache.h"
 
-#define PLACE "/c"
-
-#define FUSE_GETXATTR        22u
-#define FUSE_NOTIFY_REPLY    41u
-#define FUSE_READDIRPLUS     44u
-#define FUSE_ASYNC_READ      (1u << 0)
-#define FUSE_AUTO_INVAL_DATA (1u << 12)
-#define FUSE_DO_READDIRPLUS  (1u << 13)
-#define FUSE_PARALLEL_DIROPS (1u << 18)
-#define FUSE_MAX_PAGES       (1u << 22)
-#define FUSE_CACHE_SYMLINKS  (1u << 23)
-#define FUSE_OPEN_KEEP_CACHE 2u
-
-#define NOTIFY_INVAL_INODE 2
-#define NOTIFY_INVAL_ENTRY 3
-#define NOTIFY_STORE       4
-#define NOTIFY_RETRIEVE    5
-#define NOTIFY_DELETE      6
-
-/* The nodes: the file "f" kept long, the file "g" kept never, the
- * directory "d" of ENTRIES files "e000" on, and the link "l" to "f". */
-#define NODE_F     2u
-#define NODE_G     3u
-#define NODE_D     4u
-#define NODE_L     5u
-#define NODE_E     16u
-#define ENTRIES    300u
-#define NODES      (NODE_E + ENTRIES)
-#define FILE_SIZE  (512u * 1024u)
-#define MAX_PAGES  64u
-#define LONG_VALID 100000u
-#define RETRIEVE   0x7777u
-
-/* What the daemon counts and serves, in memory shared with init. */
-struct shared {
-    uint32_t ops[64];        /* requests by opcode */
-    uint32_t lookups[NODES]; /* references given by LOOKUP and READDIRPLUS */
-    uint64_t forgets[NODES]; /* references given back by FORGET */
-    uint32_t read_max;       /* the largest READ asked */
-    uint32_t write_max;      /* the largest WRITE sent */
-    uint32_t read_queued;    /* READs read while another request waited */
-    uint32_t keep_cache;     /* OPEN answers FOPEN_KEEP_CACHE */
-    uint32_t mtime;          /* the file "f"'s modification time */
-    uint32_t init_flags;     /* the flags INIT offered */
-    uint32_t init_readahead; /* the readahead INIT offered */
-    uint32_t retrieved;      /* the bytes of NOTIFY_REPLY, or ~0 if wrong */
-    uint32_t parallel;       /* both slow lookups reached the daemon */
-    unsigned char content[FILE_SIZE];
-};
-
-static volatile struct shared *sh;
-static int dev = -1;
+volatile struct shared *sh;
+int dev = -1;
 
 /* A request, up to a WRITE of MAX_PAGES pages. */
 static union {
@@ -89,7 +39,7 @@ static union {
 static unsigned char answer_buf[MAX_PAGES * 4096u];
 
 /** End a failing check, and power off if this is init. */
-static void require(int ok, const char *name)
+void require(int ok, const char *name)
 {
     if (!ok) {
         dprintf(2, "FUSE CACHE FAIL: %s: %s\n", name, strerror(errno));
@@ -101,7 +51,7 @@ static void require(int ok, const char *name)
 }
 
 /** Answer `in` with `error`, or with the `len` bytes of `body`, by writev. */
-static void answer(const struct fuse_in *in, int error, const void *body, uint32_t len)
+void answer(const struct fuse_in *in, int error, const void *body, uint32_t len)
 {
     struct fuse_out out;
     struct iovec iov[2];
@@ -132,6 +82,9 @@ static void attrs(uint64_t id, struct fuse_attr *a)
     a->ino = id;
     a->nlink = 1;
     a->blksize = 4096;
+    if (attrs_of(id, a)) {
+        return;
+    }
     if (id == FUSE_ROOT || id == NODE_D) {
         a->mode = 0040755;
         a->nlink = 2;
@@ -155,7 +108,7 @@ static uint64_t valid(uint64_t id)
 }
 
 /** Fill `e` with the entry of node `id`, or of an absent name for 0. */
-static void entry(uint64_t id, struct fuse_entry_out *e)
+void entry(uint64_t id, struct fuse_entry_out *e)
 {
     memset(e, 0, sizeof(*e));
     e->entry_valid = LONG_VALID;
@@ -187,6 +140,9 @@ static uint64_t named(uint64_t parent, const char *name)
         if (!strcmp(name, "l")) {
             return NODE_L;
         }
+        if (attrs_named(name)) {
+            return attrs_named(name);
+        }
         return strcmp(name, "none") ? ~0ull : 0;
     }
     if (parent == NODE_D && name[0] == 'e' && sscanf(name + 1, "%3u", &i) == 1 && i < ENTRIES &&
@@ -196,7 +152,7 @@ static uint64_t named(uint64_t parent, const char *name)
     return ~0ull;
 }
 
-/** INIT: minor 36 with every flag of the case taken, and MAX_PAGES. */
+/** INIT: minor 37 with every flag of the case taken, and MAX_PAGES. */
 static void do_init(const struct fuse_in *in)
 {
     struct fuse_init_in init;
@@ -209,11 +165,9 @@ static void do_init(const struct fuse_in *in)
     sh->init_readahead = init.max_readahead;
     memset(&out, 0, sizeof(out));
     out.major = FUSE_MAJOR;
-    out.minor = 36;
+    out.minor = 37;
     out.max_readahead = init.max_readahead;
-    out.flags = init.flags &
-                (FUSE_ASYNC_READ | FUSE_BIG_WRITES | FUSE_AUTO_INVAL_DATA | FUSE_DO_READDIRPLUS |
-                 FUSE_PARALLEL_DIROPS | FUSE_MAX_PAGES | FUSE_CACHE_SYMLINKS);
+    out.flags = init.flags & (OFFERED | FUSE_BIG_WRITES);
     out.max_write = 1024u * 1024u;
     out.max_pages = MAX_PAGES;
     out.time_gran = 1;
@@ -263,8 +217,9 @@ static void do_lookup(const struct fuse_in *in)
     answer(in, 0, &out, sizeof(out));
 }
 
-/** READ: the bytes of "f", or of "g"; a READ that finds another request
- * waiting behind it is counted, as only asynchronous reads make one. */
+/** READ: the bytes of "f", or of "g" or "acl"; a READ that finds another
+ * request waiting behind it is counted, as only asynchronous reads make
+ * one. */
 static void do_read(const struct fuse_in *in)
 {
     struct fuse_io_in io;
@@ -284,9 +239,9 @@ static void do_read(const struct fuse_in *in)
     if (in->nodeid == NODE_F && io.offset < FILE_SIZE) {
         len = FILE_SIZE - (uint32_t)io.offset < io.size ? FILE_SIZE - (uint32_t)io.offset : io.size;
         memcpy(answer_buf, (const void *)(sh->content + io.offset), len);
-    } else if (in->nodeid == NODE_G && io.offset < 4) {
+    } else if ((in->nodeid == NODE_G || in->nodeid == NODE_A) && io.offset < 4) {
         len = 4 - (uint32_t)io.offset < io.size ? 4 - (uint32_t)io.offset : io.size;
-        memcpy(answer_buf, "gee\n" + io.offset, len);
+        memcpy(answer_buf, (in->nodeid == NODE_G ? "gee\n" : "acl\n") + io.offset, len);
     }
     answer(in, 0, answer_buf, len);
 }
@@ -474,11 +429,10 @@ static void serve(void)
         case FUSE_BATCH_FORGET:
             do_forget(in);
             break;
-        case FUSE_GETXATTR:
-            answer(in, -ENOSYS, NULL, 0);
-            break;
         default:
-            answer(in, 0, NULL, 0);
+            if (!attrs_serve(in)) {
+                answer(in, 0, NULL, 0);
+            }
             break;
         }
     }
@@ -550,7 +504,7 @@ static void inval_entry(uint64_t parent, uint64_t child, const char *name)
 
 /** Wait until the daemon has taken every request queued before now: a
  * STATFS, which no cache answers, comes after them. */
-static void settle(void)
+void settle(void)
 {
     struct statfs st;
 
@@ -558,7 +512,7 @@ static void settle(void)
 }
 
 /** Whether `len` bytes at `at` of `buf` are the daemon's bytes there. */
-static int served(const unsigned char *buf, uint32_t at, uint32_t len)
+int served(const unsigned char *buf, uint32_t at, uint32_t len)
 {
     uint32_t i;
 
@@ -571,7 +525,7 @@ static int served(const unsigned char *buf, uint32_t at, uint32_t len)
 }
 
 /** Read `len` bytes at `at` through `fd` into `buf`, wholly. */
-static void read_at(int fd, unsigned char *buf, uint32_t len, uint32_t at, const char *name)
+void read_at(int fd, unsigned char *buf, uint32_t len, uint32_t at, const char *name)
 {
     require(pread(fd, buf, len, at) == (ssize_t)len, name);
 }
@@ -830,9 +784,13 @@ int main(void)
     }
     sh->mtime = 1000;
     require(mkdir(PLACE, 0755) == 0, "mount point");
+    require((mkdir("/proc", 0555) == 0 || errno == EEXIST) &&
+                mount("proc", "/proc", "proc", 0, NULL) == 0,
+            "mount proc");
     dev = open("/dev/fuse", O_RDWR);
     require(dev >= 0, "open /dev/fuse");
-    snprintf(options, sizeof(options), "fd=%d,rootmode=40000,user_id=0,group_id=0", dev);
+    snprintf(options, sizeof(options), "fd=%d,rootmode=40000,user_id=0,group_id=0,allow_other",
+             dev);
     require(mount("cache", PLACE, "fuse", 0, options) == 0, "mount");
     daemon = fork();
     require(daemon >= 0, "fork the daemon");
@@ -840,11 +798,7 @@ int main(void)
         serve();
     }
     settle();
-    require((sh->init_flags & (FUSE_ASYNC_READ | FUSE_AUTO_INVAL_DATA | FUSE_DO_READDIRPLUS |
-                               FUSE_PARALLEL_DIROPS | FUSE_MAX_PAGES | FUSE_CACHE_SYMLINKS)) ==
-                    (FUSE_ASYNC_READ | FUSE_AUTO_INVAL_DATA | FUSE_DO_READDIRPLUS |
-                     FUSE_PARALLEL_DIROPS | FUSE_MAX_PAGES | FUSE_CACHE_SYMLINKS) &&
-                sh->init_readahead == 128u * 1024u,
+    require((sh->init_flags & OFFERED) == OFFERED && sh->init_readahead == 128u * 1024u,
             "INIT offers the caching flags and a readahead");
     check_names();
     check_pages();
@@ -852,6 +806,7 @@ int main(void)
     check_readdirplus();
     check_transfers();
     check_parallel();
+    check_attrs();
     require(umount(PLACE) == 0, "unmount");
     require(waitpid(daemon, &status, 0) == daemon && status == 0, "reap the daemon");
     dprintf(1, "FUSE CACHE OK\n");
