@@ -326,8 +326,9 @@ def case_manager(m):
 
 
 def case_shutdown(m):
-    """A shutdown stops every service in order, leaves no process to kill and
-    no file system mounted, and the next boot finds nothing lost."""
+    """A shutdown stops every service in order and every unit without a
+    failure, leaves no process to kill and no file system mounted, and the
+    next boot finds nothing lost."""
     run_script(m, "last")
     m.type("systemctl poweroff")
     m.ended()
@@ -337,7 +338,7 @@ def case_shutdown(m):
         if want not in said:
             raise Failed("no '%s'" % want)
     left = re.search(r"Sending SIGKILL to PID .*|Remaining process.*|"
-                     r"Unable to finalize remaining file systems.*", said)
+                     r"Unable to finalize remaining file systems.*|\[FAILED\].*", said)
     if left:
         raise Failed(left.group())
     m.seen = len(m.text)
