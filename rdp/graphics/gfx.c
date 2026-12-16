@@ -644,11 +644,11 @@ static int hw_encode(struct conn *c, const struct rdp_frame *f, const RECTANGLE_
 /**
  * Note a frame sent; `out` is what an encoder of rdp_encoders said of it,
  * or NULL. A change coded coarser than sharp text, or not small by
- * rdp_small_bytes() from an encoder that does not say how finely, makes the client's picture coarse and starts
- * the count of passes again; a fine or small one leaves both as they were,
- * so that a blinking cursor neither ends nor renews the passes. A pass
- * leaves the picture coarse until the encoder calls it sharp or the pass is
- * the last that SHARPEN_PASSES allows.
+ * rdp_small_bytes() from an encoder that does not say how finely, makes
+ * the client's picture coarse and starts the count of passes again; a fine
+ * or small one leaves both as they were, so that a blinking cursor neither
+ * ends nor renews the passes. A pass leaves the picture coarse until the
+ * encoder calls it sharp or the pass is the last that SHARPEN_PASSES allows.
  */
 static void sharpen_note(struct graphics *g, int pass, const struct rdp_encoded *out,
                          uint32_t bytes)
