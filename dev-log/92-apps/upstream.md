@@ -144,3 +144,25 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: `tools/nix/space.sh` leaves out `--retry` and asks again itself, in the commit that adds this entry.
 * Status: unreported.
 * Next: try curl's current master, find the commit after 8.14.1 that brought it, then report it.
+
+## LibreOffice shows the language of LC_MESSAGES and passes over LANGUAGE
+
+* Project: LibreOffice 26.8.3 for Linux amd64, `LibreOffice_26.8.3_Linux_x86-64_deb.tar.gz`, SHA-256 `e7cd3538e85818ff9dd9bb65386769fde927011242aace5a144989f4000dcabf`, with its Russian interface pack, `LibreOffice_26.8.3_Linux_x86-64_deb_langpack_ru.tar.gz`, SHA-256 `bd272a153232dcfe7fadeffea235087939bce072458441d59285e70b0232b84e`.
+* Fails: LibreOffice takes the language of its menus from the locale of LC_MESSAGES and reads no further. With `LANG=ky_KG.UTF-8` it opens in English, though its Russian pack is installed, whether `LANGUAGE` is `ky:ru`, as gettext's programs read it to show Russian, or `ru` alone; with `LC_MESSAGES=ru_RU.UTF-8` beside the same `LANG` it opens in Russian whatever `LANGUAGE` says. The code that chooses the language is missing: LibreOffice's source was not read.
+* Found: 2026-12-16 on the testing host, in milestone 92 (#6291), in the Linux reference guest, while making LibreOffice follow a Kyrgyz session.
+* Reproduction: `sh nix/reference/run.sh start nix/apps/libreoffice/default.nix`, then in the session `env LANG=ky_KG.UTF-8 LANGUAGE=ru .../opt/libreoffice26.8/program/soffice --writer` opens in English, and `env LANG=ky_KG.UTF-8 LANGUAGE=ky:ru LC_MESSAGES=ru_RU.UTF-8 .../soffice --writer` in Russian, with Kyrgyz as the document's language.
+* Evidence: not kept in the tree; the environments were read from `/proc/PID/environ` of `soffice.bin` and the languages from pictures of the screen.
+* Rach2: the launcher sets `LC_MESSAGES` to the locale of the first language in `LANGUAGE` that LibreOffice has, by `rach2.apps.libreoffice.locales`, in the commit that adds `locales` to `nix/compat/default.nix`.
+* Status: unreported.
+* Next: find in LibreOffice's source where the language of the menus is chosen, in `desktop/source/app/langselect.cxx` and the locale backend of `shell/`, and whether it means to read `LANGUAGE`; check master; then report.
+
+## Firefox leaves its welcome page in English when it updates a language pack under it
+
+* Project: Firefox 162.0, nixpkgs' `firefox-unwrapped-162.0` at nixpkgs `39b5f66b5e5b`, with Mozilla's Russian language pack for it, `ru.xpi` of release 162.0, SHA-256 `0z/zcZmxU94IRutISFBLoLumXbzZ7znTz1UB5niGoNo=` in base64.
+* Fails: in a new profile whose Russian pack Firefox installed from its distribution directory as it started, the welcome page opens in Russian, and about a minute later its title and text turn English, and were still English half a minute after that, while the menus and the address bar stay Russian. In that minute the add-on update timer had replaced the pack in the profile with Mozilla's newer build of it for 162.0: the file grew from 638,089 to 638,158 bytes. With updates of the pack turned off, the page stayed Russian past two minutes. The code that leaves the page untranslated is missing: Firefox's source was not traced.
+* Found: 2026-12-16 on the testing host, in milestone 92 (#6291), in the Linux reference guest, in a Russian and in a Kyrgyz session, with Firefox started from the dock.
+* Reproduction: the reference with `nix/locales/default.nix` less its `updates_disabled` policy, a Russian session, no `~/.config/mozilla`; start Firefox and watch the welcome page for 90 s.
+* Evidence: not kept in the tree; the pack's size and mode in the profile's `extensions/`, `app.update.lastUpdateTime.addon-background-update-timer` in `prefs.js`, and pictures of the screen at 30 and 90 s.
+* Rach2: the system's policy turns off updates of the Russian pack, which changes with Firefox through Nix, in the commit that adds the pack to `nix/locales/default.nix`.
+* Status: unreported.
+* Next: reproduce on Mozilla's own build of the current release with a pack installed by hand and an update offered, and see whether the page follows the second `intl:app-locales-changed`; then report.

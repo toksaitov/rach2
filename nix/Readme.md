@@ -72,6 +72,8 @@ rach2.apps.debian-xterm = {
 
 `libraries` is a function of the package set, so that an `i386` program gets the 32-bit build of each. A link of a scheme in `mimeTypes` that a browser or `xdg-open` opens starts the program with the link as its argument.
 
+`locales` names a locale for each language of a program's menus, for a program that shows the language of `LC_MESSAGES` and reads no `LANGUAGE`: the launcher sets `LC_MESSAGES` to the first of them whose language `LANGUAGE` lists, so that the program shows the session's next language where it lacks the first, as LibreOffice's does in a Kyrgyz session.
+
 From the Mac, start the guest in a shell of the testing host, as `tools/dev/testing.sh sh` opens: `testing.sh run` stops what its command leaves running, the guest with it.
 
 `make ARCH=x86_64 nix-system` builds the system for Rach2, as `nix-build nix/system -A toplevel` does, and `NIX_MODULES='[ /path/to/module.nix ]'` adds to it. Give an external module with related files as a directory with a `default.nix`. The generation keeps these sources and the pinned nixpkgs in the store, where every account can read them. Builds that pass a Nix function or attribute set as a module are for temporary systems and leave out the configuration files below.
@@ -159,7 +161,7 @@ Passwords are the configuration's then: `users.mutableUsers` is off, and one set
 | `reference/module.nix` | the reference's guest: its machine, its disk, the host's store |
 | `desktop/` | Xfce on labwc, its login window and the session of each account, PipeWire, WirePlumber and the portals; `rach2.desktop.enable`, on by default, and `rach2.desktop.autologin`, the account logged in at boot |
 | `desktop/logins.nix` | the development login over SSH and the console's passwords |
-| `locales/` | the three languages, their fonts and keyboards, and `rach2-language` |
+| `locales/` | the three languages, their fonts and keyboards, `rach2-language`, and Firefox's Russian pack with `firefox.js`, which asks Firefox for the session's languages |
 | `compat/` | nix-ld with the libraries of desktop programs, Mesa's 32-bit drivers, keymaps under `/usr/share`, `fusermount` and `fusermount3` in `/usr/bin`, and `rach2.apps` |
 | `devices/` | what the Lenovo's hardware adds: its VA-API driver |
 | `reference/session.nix` | the reference's account in the session: `desktop`, logged in at boot, with sudo |
@@ -214,6 +216,8 @@ Xfce's panel is NixOS's with one change, [`desktop/panel-keyboard.patch`](deskto
 ### Languages and keyboards
 
 glibc's locales are `en_US.UTF-8`, `ru_RU.UTF-8` and Kyrgyz, which glibc defines in UTF-8 alone as `ky_KG`; localedef also names it `ky_KG.utf8`, which `ky_KG.UTF-8` finds. A user's language is kept by AccountsService, where display managers keep it, and an account sets its own there without a password. `rach2-language` sets it, and its `--session` prints the variables the launcher exports: `LANG`, and `LANGUAGE`, which orders gettext's catalogues. Kyrgyz is `ky:ru`, so that a program with no Kyrgyz catalogue shows Russian, as a reader of Kyrgyz expects, before English. Of the desktop's programs only GTK has Kyrgyz; Xfce 4.20, labwc and zenity have Russian and no Kyrgyz, so a Kyrgyz session shows Russian but for GTK's own words.
+
+Firefox and LibreOffice follow the session too, Russian in a Russian or a Kyrgyz session and English in an English one, for a new account and for one that used them before. Mozilla makes a Russian language pack for each release of Firefox and no Kyrgyz one. `locales/` puts the pack of the system's Firefox in that Firefox's `distribution/extensions/locale-ru`, from which Firefox copies it into the profile as it starts, before its first window, once Russian is among the languages it is asked for, and `locales/firefox.js`, which Firefox runs through AutoConfig as it starts, asks it for the session's languages in `LANGUAGE`'s order: `ky,ru` in a Kyrgyz session. That is the default of `intl.locale.requested`, which a language picked in Firefox's Settings replaces. The pack changes with Firefox, through Nix; a policy keeps Firefox from fetching a newer build of it from Mozilla, which it would swap in under the open windows. LibreOffice shows the language of `LC_MESSAGES` and reads no `LANGUAGE`, so its launcher sets `LC_MESSAGES` to `ru_RU.UTF-8` in a Kyrgyz session, by `rach2.apps.libreoffice.locales`; the document's language stays the session's.
 
 The keyboards are `services.xserver.xkb`'s `us,ru,kg` with `grp:alt_shift_toggle`, which labwc takes from `XKB_DEFAULT_LAYOUT` and `XKB_DEFAULT_OPTIONS`. xkb's Kyrgyz layout is the Russian one with Kyrgyz's own letters, U+04E9, U+04A3 and U+04AF, on the keys of `-`, `=` and `\`. Noto Sans and DejaVu draw every letter of both.
 
