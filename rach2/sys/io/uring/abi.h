@@ -6,8 +6,10 @@
 #define URING_OFF_CQ_RING 0x8000000ULL
 #define URING_OFF_SQES    0x10000000ULL
 
-#define URING_SETUP_CQSIZE (1u << 3)
-#define URING_SETUP_CLAMP  (1u << 4)
+#define URING_SETUP_CQSIZE     (1u << 3)
+#define URING_SETUP_CLAMP      (1u << 4)
+#define URING_SETUP_SUBMIT_ALL (1u << 7)
+#define URING_SETUP_SQE128     (1u << 10)
 
 #define URING_FEAT_SINGLE_MMAP (1u << 0)
 #define URING_FEAT_NODROP      (1u << 1)

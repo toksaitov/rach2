@@ -24,6 +24,8 @@ gives a depth which rounds up to a power of two between the submission depth
 and 65536.
 .Dv IORING_SETUP_CLAMP
 allows larger requested depths to be reduced to those maxima.
+.Dv IORING_SETUP_SUBMIT_ALL
+allows submission to continue after an individual operation fails.
 .Pp
 Map the shared queue storage with
 .Xr mmap 2
@@ -36,6 +38,9 @@ They give the same storage, as
 reports.
 Map the submission entries separately at
 .Dv IORING_OFF_SQES .
+With
+.Dv IORING_SETUP_SQE128 ,
+each entry occupies 128 bytes instead of 64.
 Mappings must be shared.
 They survive the last descriptor close and remain valid across fork.
 The ring descriptor polls readable for completions and writable for
