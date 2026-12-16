@@ -57,6 +57,7 @@ Start the node if it is not running, and return.
 Stop it and unmount the volume.
 .It Cm run
 Be the node, in the foreground.
+While another runs, it says so and exits with status 1.
 .El
 .Pp
 .Xr init 8
@@ -191,6 +192,10 @@ reaches it.
 .It Pa /var/run/tailscale/node.pid
 The process ID of
 .Nm tailscale-node .
+.It Pa /var/run/tailscale/node.lock
+The lock that the running
+.Nm tailscale-node
+holds, so that two starts never run two nodes.
 .It Pa /var/log/services
 The log of
 .Nm tailscale-node
