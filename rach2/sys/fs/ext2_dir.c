@@ -314,6 +314,7 @@ int ext2_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node)
         }
         rc = kept ? 1 : dir_names_at(em, d, at, name, ino, version);
         if (rc == 1) {
+            n->parent_hint = d->ino;
             *node = n;
             return 0;
         }
@@ -752,12 +753,60 @@ static int dir_parent(struct ext2_mount *em, struct ext2_node *cur, struct ext2_
 }
 
 /**
- * The `path` of `vfs_ops`: a regular file uses the bounded directory walk
- * above. A directory finds the parent by its `..` entry and the name by the
- * parent's entry that names the child's inode, up to the root, with one
- * directory's lock held at a time and each node on the way held. 0;
- * -ENAMETOOLONG past `cap` or PATH_DEPTH levels; -ENOENT without a live
- * name; -ENOMEM for the walk's stack; or the directory reader's error.
+ * The path of file `n`, not a directory, by the directory that last named
+ * it (`parent_hint`): that directory's path and the name it has for the
+ * file now, under its lock, as Linux gives the name an open was made by.
+ * -ENOENT when there is no hint or the directory no longer names the file,
+ * which the caller answers with the walk of the volume (`ext2_file_path`);
+ * else as `ext2_path`.
+ */
+static int file_path_hinted(struct vfs_mount *mnt, const struct ext2_node *n, char *buf,
+                            uint32_t cap)
+{
+    struct ext2_mount *em = ext2_em_of(mnt);
+    uint32_t dir = n->parent_hint;
+    struct ext2_node *d;
+    struct ext2_scan sc;
+    uint32_t len;
+    int rc;
+
+    if (dir == 0) {
+        return -ENOENT;
+    }
+    d = ext2_node_for(em, dir, &rc);
+    if (!d) {
+        return rc == -ESTALE ? -ENOENT : rc;
+    }
+    ext2_node_lock(d);
+    rc = dir_live(d) ? dir_name_of(em, d, n->ino, &sc) : 0;
+    ext2_node_unlock(d);
+    if (rc == 1) {
+        rc = ext2_path(mnt, d, buf, cap);
+    } else if (rc == 0) {
+        rc = -ENOENT;
+    }
+    ext2_put(mnt, d);
+    if (rc != 0) {
+        return rc;
+    }
+    len = buf[1] == '\0' ? 0 : (uint32_t)k_strlen(buf); /* the root is "/" */
+    if (len + sc.name_len + 1 >= cap) {
+        return -ENAMETOOLONG;
+    }
+    buf[len] = '/';
+    k_memcpy(buf + len + 1, sc.name, sc.name_len);
+    buf[len + sc.name_len + 1] = '\0';
+    return 0;
+}
+
+/**
+ * The `path` of `vfs_ops`: a regular file is found in the directory that
+ * last named it, and otherwise by the bounded directory walk above. A
+ * directory finds the parent by its `..` entry and the name by the parent's
+ * entry that names the child's inode, up to the root, with one directory's
+ * lock held at a time and each node on the way held. 0; -ENAMETOOLONG past
+ * `cap` or PATH_DEPTH levels; -ENOENT without a live name; -ENOMEM for the
+ * walk's stack; or the directory reader's error.
  */
 int ext2_path(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
 {
@@ -768,7 +817,11 @@ int ext2_path(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
     int depth, rc = 0;
 
     if ((n->mode & S_IFMT_) != S_IFDIR_) {
-        return n->nlink ? ext2_file_path(em, n->ino, buf, cap) : -ENOENT;
+        if (!n->nlink) {
+            return -ENOENT;
+        }
+        rc = file_path_hinted(mnt, n, buf, cap);
+        return rc == -ENOENT ? ext2_file_path(em, n->ino, buf, cap) : rc;
     }
     buf[0] = '\0';
     for (depth = 0; cur->ino != EXT2_ROOT_INO && depth < PATH_DEPTH; depth++) {
@@ -1830,6 +1883,7 @@ int ext2_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mod
     }
     ext2_stamp(d, T_MTIME | T_CTIME);
     (void)ext2_inode_times_later(em, d);
+    n->parent_hint = d->ino;
     ext2_node_unlock(n);
     *node = n;
     return 0;
@@ -1968,6 +2022,7 @@ int ext2_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
     }
     ext2_stamp(d, T_MTIME | T_CTIME);
     (void)ext2_inode_times_later(em, d);
+    n->parent_hint = d->ino;
     ext2_node_unlock(n);
     *node = n;
     return 0;
@@ -2279,6 +2334,9 @@ int ext2_link(struct vfs_mount *mnt, void *dir, const char *name, void *node)
     }
     ext2_node_lock(n);
     rc = link_add(em, d, name, n);
+    if (rc == 0) {
+        n->parent_hint = d->ino;
+    }
     ext2_node_unlock(n);
     return rc;
 }
@@ -2699,6 +2757,9 @@ int ext2_rename(struct vfs_mount *mnt, void *olddir, const char *oldname, void *
             rc = rename_dir(&names, n, victim, &nsc, nat, nprev);
         } else if (rc == 0) {
             rc = rename_file(&names, n, victim, &nsc, nat);
+            if (rc == 0) {
+                n->parent_hint = nd->ino;
+            }
         }
         if (second) {
             ext2_node_unlock(second);
