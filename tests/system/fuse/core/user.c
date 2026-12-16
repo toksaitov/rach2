@@ -929,6 +929,25 @@ static void refuse_and_kill(pid_t daemon_pid)
     as_user(dead_checks, 0);
 }
 
+/** A mount table opened before a mount and read after it shows the mount, as
+ * fusermount3's auto_unmount needs of the table it opens before it binds the
+ * mount point's parent over / in a namespace of its own. */
+static void check_table_at_read(void)
+{
+    static char text[8192];
+    ssize_t n;
+    int fd = open("/proc/self/mounts", O_RDONLY);
+
+    require(fd >= 0, "open the mount table");
+    require(mount("back", BACK, "tmpfs", 0, "mode=0755") == 0, "mount after the open");
+    n = read(fd, text, sizeof(text) - 1);
+    close(fd);
+    require(n > 0, "read the mount table");
+    text[n] = '\0';
+    require(strstr(text, "back " BACK " tmpfs ") != NULL, "the table is made at its read");
+    require(umount(BACK) == 0, "unmount the check's tmpfs");
+}
+
 /** Give the user a fresh backing tmpfs and a mount point. */
 static void prepare(void)
 {
@@ -939,6 +958,7 @@ static void prepare(void)
                 "make the user's directories");
         require(chown(HOME, USER, USER) == 0 && chown(POINT, USER, USER) == 0,
                 "give the user its directories");
+        check_table_at_read();
         made = 1;
     }
     require(mount("back", BACK, "tmpfs", 0, "mode=0755") == 0 && chown(BACK, USER, USER) == 0,
