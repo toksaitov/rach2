@@ -788,7 +788,7 @@ def case_memory(m):
         raise Failed("the rollback did not start g1")
     m.login()
     m.checked()
-    root("ext2", "the rollback")
+    root("ext2/ext3", "the rollback")
     holds("/var/lib/rach2-test/kept", "kept", "the rollback")
     holds("/etc/machine-id", machine_id, "the rollback")
     # The image's own /etc kept what g4 removed only from memory.
