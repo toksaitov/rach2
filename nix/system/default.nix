@@ -20,6 +20,7 @@ let
       ../../tests/fixtures/user-test
       ../../tests/system/installed-desktop/everyday.nix
       ../../tests/system/rdp/clients/memory.nix
+      ../../tests/system/rdp/clients/xfce.nix
       ../../utils
       ../../vendor/gnu/desktop
       ../../vendor/gnu/desktops/xfce

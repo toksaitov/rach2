@@ -60,6 +60,26 @@ $(BUILD)/capture/wlr-screencopy.c: $(WAYLAND_XML)
 
 $(WAYLAND_OBJ): $(BUILD)/capture/wlr-screencopy.c
 	$(CC) $(CFLAGS) -c -o $@ $<
+
+ifeq ($(shell $(PKG_CONFIG) --exists xkbcommon && echo yes),yes)
+DESKTOP_PROTOCOLS = virtual-keyboard wlr-virtual-pointer wlr-data-control
+DESKTOP_OBJ = $(DESKTOP_PROTOCOLS:%=$(BUILD)/session/%.o)
+CFLAGS += -DRDP_HAVE_DESKTOP -I$(BUILD)/session $(shell $(PKG_CONFIG) --cflags xkbcommon)
+LDLIBS += $(shell $(PKG_CONFIG) --libs xkbcommon)
+
+$(BUILD)/session/desktop.o: $(DESKTOP_PROTOCOLS:%=$(BUILD)/session/%-client.h)
+
+$(BUILD)/session/%-client.h: capture/%-unstable-v1.xml
+	@mkdir -p $(dir $@)
+	$(WAYLAND_SCANNER) client-header $< $@
+
+$(BUILD)/session/%.c: capture/%-unstable-v1.xml
+	@mkdir -p $(dir $@)
+	$(WAYLAND_SCANNER) private-code $< $@
+
+$(DESKTOP_OBJ): $(BUILD)/session/%.o: $(BUILD)/session/%.c
+	$(CC) $(CFLAGS) -c -o $@ $<
+endif
 endif
 
 ENCODER_PKGS = libavcodec libavutil libva libdrm egl glesv2 gbm
@@ -86,8 +106,8 @@ PROTO_OBJ = $(BUILD)/session/proto.o
 AUTH_OBJ  = $(BUILD)/auth/ntlm.o $(BUILD)/auth/creds.o
 RDPD_OBJ  = $(BUILD)/server/rdpd.o $(BUILD)/tcp/tcp.o $(PROTO_OBJ) $(AUTH_OBJ)
 CRED_OBJ  = $(BUILD)/auth/rdp-cred.o $(AUTH_OBJ)
-SESSION_OBJ = $(BUILD)/session/session.o $(BUILD)/session/memdesk.o \
-              $(BUILD)/input/keymap.o $(BUILD)/term/unifont.o $(PROTO_OBJ)
+SESSION_OBJ = $(BUILD)/session/session.o $(BUILD)/session/desktop.o $(BUILD)/session/memdesk.o \
+              $(BUILD)/input/keymap.o $(BUILD)/term/unifont.o $(PROTO_OBJ) $(DESKTOP_OBJ)
 CONN_SRC  = server/connection.c graphics/frame.c graphics/gfx.c \
             channels/clip.c channels/sound.c channels/disp.c
 CONN_OBJ  = $(CONN_SRC:%.c=$(BUILD)/%.o) $(BUILD)/tcp/tcp.o $(PROTO_OBJ)

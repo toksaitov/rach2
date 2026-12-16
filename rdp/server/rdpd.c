@@ -415,7 +415,8 @@ static int start_session(const struct passwd *pw, const char *path)
     /* The user's own /run/user/UID when it is there; an unprivileged rdpd,
      * a test's, keeps it under its own run directory. */
     snprintf(runtime, sizeof(runtime), "/run/user/%u", (unsigned)pw->pw_uid);
-    if (geteuid() != 0 || stat(runtime, &st) < 0 || st.st_uid != pw->pw_uid) {
+    if (strcmp(opt.desktop, "xfce") == 0 || geteuid() != 0 || stat(runtime, &st) < 0 ||
+        st.st_uid != pw->pw_uid) {
         snprintf(runtime, sizeof(runtime), "%s/runtime-%u", opt.rundir, (unsigned)pw->pw_uid);
         err = make_dir(runtime, 0700, pw->pw_uid, pw->pw_gid);
         if (err)

@@ -6,6 +6,7 @@ in
 {
   rach2.rdp = {
     enable = true;
+    desktop = "memory";
     listenAddress = "127.0.0.1";
   };
   rach2.desktop.autologin = lib.mkForce null;

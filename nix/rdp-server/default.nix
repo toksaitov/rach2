@@ -33,15 +33,26 @@ in
       default = 30;
       description = "Maximum number of frames each connection can send in a second.";
     };
+    desktop = lib.mkOption {
+      type = lib.types.enum [ "xfce" "memory" ];
+      default = if config.rach2.desktop.enable then "xfce" else "memory";
+      description = "The private desktop available to each enrolled account.";
+    };
+    renderNode = lib.mkOption {
+      type = lib.types.nullOr pemPath;
+      default = null;
+      example = "/dev/dri/renderD128";
+      description = "The DRM render node for VA-API encoding. Null selects software.";
+    };
     openFirewall = lib.mkEnableOption "the remote desktop TCP port in the firewall";
   };
 
   config = lib.mkIf cfg.enable {
-    environment.systemPackages = [ package ];
+    environment.systemPackages = [ package ] ++ lib.optional (cfg.desktop == "xfce") pkgs.wlr-randr;
     users.groups.rdp = { };
     users.users.rdp = {
       isSystemUser = true;
-      group = "rdp";
+      group = if cfg.renderNode != null then "render" else "rdp";
     };
     networking.firewall.allowedTCPPorts = lib.optional cfg.openFirewall cfg.port;
 
@@ -51,6 +62,7 @@ in
       after = [ "network.target" ];
       documentation = [ "man:rdpd(8)" ];
       unitConfig.ConditionPathExists = [ cfg.certificate cfg.key ];
+      environment.RDP_RENDER_NODE = if cfg.renderNode == null then "/dev/null" else cfg.renderNode;
       serviceConfig = {
         StateDirectory = "rdp";
         StateDirectoryMode = "0700";
@@ -64,6 +76,7 @@ in
           "-k" cfg.key
           "-p" (toString cfg.port)
           "-F" (toString cfg.maxFrameRate)
+          "-d" cfg.desktop
           "-P" "/run/rdpd.pid"
         ] ++ lib.optionals (cfg.listenAddress != null) [ "-a" cfg.listenAddress ])}
       '';
