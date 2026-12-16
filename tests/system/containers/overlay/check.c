@@ -95,6 +95,12 @@ static void prepare(void)
     make_file("/back/far/sub/other", "other");
     make_file("/back/near/sub/value", "near");
     make_file("/back/near/move", "move");
+    make_file("/back/near/link", "old link");
+    make_file("/back/far/reuse", "old file");
+    require(mkdir("/back/near/remove", 0755) == 0, "make lower directory to remove");
+    make_file("/back/near/remove/a", "old a");
+    make_file("/back/near/remove/b", "old b");
+    make_file("/back/near/remove/c", "old c");
     require(setxattr("/back/near/sub/value", "user.check", "yes", 3, 0) == 0,
             "set lower attribute");
 }
@@ -191,19 +197,30 @@ static void interrupted_copy(void)
 /** Rename and remove lower files, then remount and check the persisted view. */
 static void names(void)
 {
-    if (disk) {
-        require(rename("/merged/move", "/merged/moved") < 0 && errno == EXDEV,
-                "ext2 refuses rename requiring a whiteout");
-        read_file("/merged/move", "move");
-        absent("/merged/moved");
-        make_file("/merged/upper-only", "move");
-        require(rename("/merged/upper-only", "/merged/moved") == 0, "rename upper file");
-        require(unlink("/merged/move") == 0, "hide lower file on ext2");
-    } else {
-        require(rename("/merged/move", "/merged/moved") == 0, "rename lower file");
-    }
-    read_file("/merged/moved", "move");
+    struct stat st;
+
+    require(rename("/merged/move", "/merged/sub/moved") == 0, "rename lower file");
+    read_file("/merged/sub/moved", "move");
     absent("/merged/move");
+    require(lstat("/back/upper/move", &st) == 0 && S_ISCHR(st.st_mode) && st.st_rdev == 0,
+            "persist source whiteout");
+    require(unlink("/merged/link") == 0 && link("/merged/alias", "/merged/link") == 0,
+            "link over whiteout");
+    read_file("/merged/link", "bear");
+    require(unlink("/merged/reuse") == 0 && mkdir("/merged/reuse", 0755) == 0,
+            "make directory over whiteout");
+    require(rmdir("/merged/reuse") == 0, "remove directory over lower file");
+    require(mkdir("/merged/source", 0755) == 0, "make upper-only directory");
+    make_file("/merged/source/data", "new");
+    require(rename("/merged/source", "/merged/reuse") == 0, "move directory over whiteout");
+    read_file("/merged/reuse/data", "new");
+
+    require(rmdir("/merged/remove") < 0 && errno == ENOTEMPTY,
+            "refuse removal of nonempty merged directory");
+    require(unlink("/merged/remove/a") == 0 && unlink("/merged/remove/b") == 0 &&
+                unlink("/merged/remove/c") == 0 && rmdir("/merged/remove") == 0,
+            "remove directory containing only whiteouts");
+    absent("/merged/remove");
     require(unlink("/merged/sub/other") == 0, "whiteout lower file");
     absent("/merged/sub/other");
     require(umount("/merged") == 0, "unmount overlay");
@@ -214,10 +231,40 @@ static void names(void)
     mount_view();
     absent("/merged/move");
     absent("/merged/sub/other");
-    read_file("/merged/moved", "move");
+    absent("/merged/remove");
+    absent("/merged/source");
+    read_file("/merged/sub/moved", "move");
+    read_file("/merged/reuse/data", "new");
+    read_file("/merged/link", "bear");
     read_file("/merged/alias", "bear");
-    require(umount("/merged") == 0 && umount("/back") == 0, "unmount layers");
+    require(umount("/merged") == 0, "unmount overlay after checking names");
     puts("overlay: whiteouts across a remount");
+}
+
+/** Mount a backing tree left between a pending whiteout and its settlement. */
+static void pending_whiteout(void)
+{
+    struct dirent *ent;
+    DIR *dir;
+
+    make_file("/back/near/pending", "lower");
+    require(setxattr("/back/upper", "trusted.overlay.rach2.whiteout", "pending", 7, 0) == 0,
+            "leave pending whiteout on ext2");
+    require(mount("overlay", "/merged", "overlay", MS_RDONLY, "lowerdir=/back/upper:/back/near") ==
+                0,
+            "use a layer with a pending whiteout as a lower");
+    absent("/merged/pending");
+    dir = opendir("/merged");
+    require(dir != NULL, "list a layer with a pending whiteout");
+    while ((ent = readdir(dir)) != NULL) {
+        require(strcmp(ent->d_name, "pending") != 0, "pending whiteout hides a listing");
+    }
+    require(closedir(dir) == 0 && umount("/merged") == 0, "unmount read-only overlay");
+    mount_view();
+    require(mkdir("/merged/pending", 0755) == 0, "replace a pending whiteout with a directory");
+    require(rmdir("/merged/pending") == 0 && umount("/merged") == 0,
+            "remove the replacement directory");
+    puts("overlay: pending whiteout recovered on ext2");
 }
 
 /** Run the layer, copy-up, and namespace checks, then stop the machine. */
@@ -230,6 +277,10 @@ int main(void)
     copy_up();
     interrupted_copy();
     names();
+    if (disk) {
+        pending_whiteout();
+    }
+    require(umount("/back") == 0, "unmount backing layers");
     puts("OVERLAY OK");
     reboot(RB_POWER_OFF);
     return 1;

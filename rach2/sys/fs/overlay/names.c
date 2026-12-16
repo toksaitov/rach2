@@ -6,6 +6,59 @@
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
 
+/** Name an attribute that protects a whiteout during a backing change. */
+static const char *pending_attr(const struct ovl_fs *fs)
+{
+    return fs->userxattr ? "user.overlay.rach2.whiteout" : "trusted.overlay.rach2.whiteout";
+}
+
+/** Read a directory's pending whiteout into a VFS_NAME_MAX + 1 byte buffer. */
+static int get_pending(const struct ovl_fs *fs, unsigned level, void *dir, char *name)
+{
+    struct vfs_xattr arg = {VFS_XATTR_GET, NULL, NULL, VFS_NAME_MAX, 0};
+    int rc, i;
+
+    name[0] = 0;
+    if (!dir || fs->layer[level].mnt->type->ops->rename_flags) {
+        return 0;
+    }
+    arg.name = pending_attr(fs);
+    arg.value = name;
+    rc = vfs_xattr(fs->layer[level].mnt, dir, &arg);
+    if (rc == -ENODATA || rc == -EOPNOTSUPP) {
+        return 0;
+    }
+    if (rc < 0) {
+        return rc;
+    }
+    if (rc == 0 || (name[0] == '.' && (rc == 1 || (rc == 2 && name[1] == '.')))) {
+        return -EIO;
+    }
+    for (i = 0; i < rc; i++) {
+        if (name[i] == '/' || !name[i]) {
+            return -EIO;
+        }
+    }
+    name[rc] = 0;
+    return 0;
+}
+
+int ovl_pending_at(const struct ovl_fs *fs, unsigned level, void *dir, const char *name)
+{
+    char pending[VFS_NAME_MAX + 1];
+    const char *at = pending;
+    int rc = get_pending(fs, level, dir, pending);
+
+    if (rc) {
+        return rc;
+    }
+    while (*name && *name == *at) {
+        name++;
+        at++;
+    }
+    return *name == *at;
+}
+
 /** Return a directory record's visibility when read from level i. */
 static int visible(const struct ovl_fs *fs, const struct ovl_node *dir, unsigned i,
                    const struct vfs_dirent *ent)
@@ -34,6 +87,10 @@ static int visible(const struct ovl_fs *fs, const struct ovl_node *dir, unsigned
         if (rc != -ENOENT) {
             return rc;
         }
+        rc = ovl_pending_at(fs, j, dir->real[j], ent->name);
+        if (rc) {
+            return rc < 0 ? rc : 0;
+        }
     }
     return 1;
 }
@@ -61,6 +118,11 @@ static int dir_next(const struct ovl_fs *fs, struct ovl_file *f, struct vfs_dire
         real = fs->layer[f->dir_level].mnt;
         node = f->node->real[f->dir_level];
         if (!node) {
+            if (f->dir_handle) {
+                vfs_release(real, f->dir_handle);
+                f->dir_handle = NULL;
+                f->dir_cursor = 0;
+            }
             f->dir_level++;
             continue;
         }
@@ -150,6 +212,10 @@ static int lower_present(const struct ovl_fs *fs, const struct ovl_node *dir, co
         if (rc != -ENOENT) {
             return rc;
         }
+        rc = ovl_pending_at(fs, i, dir->real[i], name);
+        if (rc) {
+            return rc < 0 ? rc : 0;
+        }
     }
     return 0;
 }
@@ -173,24 +239,6 @@ static int target_whiteout(const struct ovl_fs *fs, const struct ovl_node *dir, 
     ovl_put_real(fs->layer[0].mnt, *node);
     *node = NULL;
     return -EEXIST;
-}
-
-/** Replace a whiteout with a staged inode, then drop the obsolete entry. */
-static int replace_whiteout(struct ovl_fs *fs, const struct ovl_node *dir, const char *name,
-                            const char *temp, uint32_t mode, void *node)
-{
-    uint32_t flags = (mode & OVL_TYPE) == OVL_DIR ? VFS_RENAME_EXCHANGE : 0;
-    int rc = ovl_move(fs, fs->work.node, temp, dir->real[0], name, flags);
-
-    if (rc) {
-        ovl_unstage(fs, temp, mode, node);
-    } else {
-        if (flags) {
-            ovl_unstage(fs, temp, OVL_CHR, NULL);
-        }
-        ovl_put_real(fs->work.mnt, node);
-    }
-    return rc;
 }
 
 /** Keep lower directory entries out of a newly made upper directory. */
@@ -225,6 +273,112 @@ static int make_upper(const struct vfs_ref *dir, const char *name, uint32_t mode
     }
     vfs_node_unlock(dir);
     ovl_put_real(dir->mnt, node);
+    return rc;
+}
+
+/** Set or clear a pending whiteout under the overlay name lock. */
+static int set_pending(const struct ovl_fs *fs, void *dir, const char *name)
+{
+    struct vfs_xattr arg;
+    char value[VFS_NAME_MAX + 1];
+
+    arg.op = name ? VFS_XATTR_SET : VFS_XATTR_REMOVE;
+    arg.name = pending_attr(fs);
+    arg.value = value;
+    arg.size = name ? (uint32_t)k_strlen(name) : 0;
+    arg.flags = 0;
+    if (name) {
+        k_memcpy(value, name, arg.size);
+    }
+    return vfs_xattr(fs->work.mnt, dir, &arg);
+}
+
+/** Convert a pending whiteout to a device entry if the name is absent. */
+static int settle_pending(const struct ovl_fs *fs, void *dir)
+{
+    struct vfs_ref upper;
+    char name[VFS_NAME_MAX + 1];
+    void *node;
+    int rc = get_pending(fs, 0, dir, name);
+
+    if (rc || !name[0]) {
+        return rc;
+    }
+    upper.mnt = fs->work.mnt;
+    upper.node = dir;
+    rc = ovl_child(upper.mnt, dir, name, &node, NULL);
+    if (rc == -ENOENT) {
+        rc = make_upper(&upper, name, OVL_CHR, 0, NULL);
+    } else if (!rc) {
+        ovl_put_real(upper.mnt, node);
+    }
+    return rc ? rc : set_pending(fs, dir, NULL);
+}
+
+/** Reserve the pending slot before changing a whiteout or the name above it. */
+static int mark_pending(const struct ovl_fs *fs, void *dir, const char *name)
+{
+    int rc = settle_pending(fs, dir);
+
+    return rc ? rc : set_pending(fs, dir, name);
+}
+
+/** Unlink an upper file or remove an upper directory under its parent lock. */
+static int drop_upper(const struct vfs_ref *upper, const char *name, int directory)
+{
+    int rc;
+
+    vfs_node_lock(upper);
+    rc = directory ? vfs_rmdir(upper->mnt, upper->node, name)
+                   : vfs_unlink_name(upper->mnt, upper->node, name, 0);
+    vfs_node_unlock(upper);
+    return rc;
+}
+
+/** Move a directory over a whiteout without exposing the lower name. */
+static int move_over_whiteout(struct ovl_fs *fs, const struct vfs_ref *dir, const char *name,
+                              void *from, const char *oldname)
+{
+    int rc;
+
+    if (dir->mnt->type->ops->rename_flags) {
+        struct vfs_ref olddir;
+
+        olddir.mnt = dir->mnt;
+        olddir.node = from;
+        rc = ovl_move(fs, from, oldname, dir->node, name, VFS_RENAME_EXCHANGE);
+        if (!rc) {
+            (void)drop_upper(&olddir, oldname, 0);
+        }
+        return rc;
+    }
+    rc = mark_pending(fs, dir->node, name);
+    if (!rc) {
+        rc = drop_upper(dir, name, 0);
+        if (!rc) {
+            rc = ovl_move(fs, from, oldname, dir->node, name, 0);
+        }
+        (void)settle_pending(fs, dir->node);
+    }
+    return rc;
+}
+
+/** Publish a staged inode over a whiteout and dispose of the work entry. */
+static int replace_whiteout(struct ovl_fs *fs, const struct vfs_ref *dir, const char *name,
+                            const char *temp, uint32_t mode, void *node)
+{
+    int rc;
+
+    if ((mode & OVL_TYPE) == OVL_DIR) {
+        rc = move_over_whiteout(fs, dir, name, fs->work.node, temp);
+    } else {
+        rc = ovl_move(fs, fs->work.node, temp, dir->node, name, 0);
+    }
+    if (rc) {
+        ovl_unstage(fs, temp, mode, node);
+    } else {
+        ovl_put_real(fs->work.mnt, node);
+    }
     return rc;
 }
 
@@ -263,8 +417,20 @@ static int make_entry(struct vfs_mount *mnt, void *parent, const struct ovl_crea
     upper.node = dir->real[0];
     rc = target_whiteout(fs, dir, name, &whiteout);
     if (rc == 0) {
-        rc = make_upper(&upper, name, mode, make->rdev, make->target);
-    } else if (rc == 1) {
+        if ((mode & OVL_TYPE) == OVL_DIR) {
+            rc = ovl_pending_at(fs, 0, upper.node, name);
+        }
+        if (rc == 1) {
+            rc = settle_pending(fs, upper.node);
+            if (!rc) {
+                rc = target_whiteout(fs, dir, name, &whiteout);
+            }
+        }
+        if (rc == 0) {
+            rc = make_upper(&upper, name, mode, make->rdev, make->target);
+        }
+    }
+    if (rc == 1) {
         rc = ovl_stage(fs, temp, mode, make->rdev, make->target, &stage);
         if (!rc && (mode & OVL_TYPE) == OVL_DIR) {
             rc = set_opaque(fs, stage);
@@ -273,7 +439,7 @@ static int make_entry(struct vfs_mount *mnt, void *parent, const struct ovl_crea
             }
         }
         if (!rc) {
-            rc = replace_whiteout(fs, dir, name, temp, mode, stage);
+            rc = replace_whiteout(fs, &upper, name, temp, mode, stage);
         }
         ovl_put_real(fs->work.mnt, whiteout);
     }
@@ -353,19 +519,88 @@ static int empty_dir(struct ovl_fs *fs, struct ovl_node *node)
 }
 
 /** Hide a lower name by renaming a staged whiteout into the upper layer. */
-static int hide_lower(struct ovl_fs *fs, void *dir, const char *name)
+static int hide_lower(struct ovl_fs *fs, const struct vfs_ref *dir, const char *name, int exchange)
 {
     char temp[OVL_TEMP_LEN];
     void *node = NULL;
     int rc = ovl_stage(fs, temp, OVL_CHR, 0, NULL, &node);
 
     if (!rc) {
-        rc = ovl_move(fs, fs->work.node, temp, dir, name, 0);
+        rc = ovl_move(fs, fs->work.node, temp, dir->node, name, exchange ? VFS_RENAME_EXCHANGE : 0);
         if (rc) {
             ovl_unstage(fs, temp, OVL_CHR, node);
         } else {
+            if (exchange) {
+                ovl_unstage(fs, temp, OVL_DIR, NULL);
+            }
             ovl_put_real(fs->work.mnt, node);
         }
+    }
+    return rc;
+}
+
+/** Discard only whiteouts from a directory known empty in the merged view. */
+static int purge_whiteouts(struct ovl_fs *fs, struct ovl_node *node)
+{
+    struct vfs_ref upper;
+    struct vfs_dirent ent;
+    struct vfs_stat st;
+    uint32_t cursor = 0;
+    void *handle, *child;
+    unsigned i;
+    int rc, opaque = 0;
+
+    upper.mnt = fs->work.mnt;
+    upper.node = node->real[0];
+    rc = vfs_open_node(upper.mnt, upper.node, 0, &handle);
+    if (rc) {
+        return rc;
+    }
+    while ((rc = vfs_readdir(upper.mnt, handle, &cursor, &ent)) > 0) {
+        if (ent.name[0] == '.' && (!ent.name[1] || (ent.name[1] == '.' && !ent.name[2]))) {
+            continue;
+        }
+        rc = ovl_child(upper.mnt, upper.node, ent.name, &child, &st);
+        if (rc) {
+            break;
+        }
+        ovl_put_real(upper.mnt, child);
+        if (!ovl_whiteout(&st)) {
+            rc = -ENOTEMPTY;
+            break;
+        }
+        if (!opaque) {
+            rc = set_opaque(fs, upper.node);
+            if (rc) {
+                break;
+            }
+            for (i = 1; i < fs->layers; i++) {
+                ovl_put_real(fs->layer[i].mnt, node->real[i]);
+                node->real[i] = NULL;
+            }
+            opaque = 1;
+        }
+        rc = drop_upper(&upper, ent.name, 0);
+        if (rc) {
+            break;
+        }
+    }
+    vfs_release(upper.mnt, handle);
+    return rc;
+}
+
+/** Remove an upper directory and keep its lower namesake hidden. */
+static int hide_dir(struct ovl_fs *fs, const struct vfs_ref *dir, const char *name)
+{
+    int rc;
+
+    if (dir->mnt->type->ops->rename_flags) {
+        return hide_lower(fs, dir, name, 1);
+    }
+    rc = mark_pending(fs, dir->node, name);
+    if (!rc) {
+        rc = drop_upper(dir, name, 1);
+        (void)settle_pending(fs, dir->node);
     }
     return rc;
 }
@@ -396,6 +631,9 @@ static int remove_entry(struct vfs_mount *mnt, void *parent, const char *name, i
     if (!rc) {
         rc = ovl_copy_up(mnt, dir);
     }
+    if (!rc && directory && n->real[0]) {
+        rc = purge_whiteouts(fs, n);
+    }
     if (!rc) {
         lower = lower_present(fs, dir, name);
         upper.mnt = fs->work.mnt;
@@ -403,14 +641,11 @@ static int remove_entry(struct vfs_mount *mnt, void *parent, const char *name, i
         if (lower < 0) {
             rc = lower;
         } else if (lower && directory && n->real[0]) {
-            rc = -EOPNOTSUPP;
+            rc = hide_dir(fs, &upper, name);
         } else if (lower) {
-            rc = hide_lower(fs, upper.node, name);
+            rc = hide_lower(fs, &upper, name, 0);
         } else {
-            vfs_node_lock(&upper);
-            rc = directory ? vfs_rmdir(upper.mnt, upper.node, name)
-                           : vfs_unlink_name(upper.mnt, upper.node, name, 0);
-            vfs_node_unlock(&upper);
+            rc = drop_upper(&upper, name, directory);
         }
     }
     if (!rc) {
@@ -518,17 +753,44 @@ static int below(const struct ovl_node *dir, const struct ovl_node *node)
 
 /** Copy up the source and destination directory, then move the upper entry. */
 static int move_upper(struct vfs_mount *mnt, struct ovl_node *n, struct ovl_node *to,
-                      const char *name, int whiteout)
+                      const char *name, int whiteout, int directory)
 {
     struct ovl_fs *fs = mnt->priv;
+    struct vfs_ref dest;
+    void *from, *target;
+    int pending;
     int rc = ovl_copy_up(mnt, n);
 
     if (!rc) {
         rc = ovl_copy_up(mnt, to);
     }
-    if (!rc) {
-        rc = ovl_move(fs, n->parent->real[0], n->name, to->real[0], name,
-                      whiteout ? VFS_RENAME_WHITEOUT : 0);
+    if (rc) {
+        return rc;
+    }
+    from = n->parent->real[0];
+    dest.mnt = fs->work.mnt;
+    dest.node = to->real[0];
+    if (directory) {
+        rc = target_whiteout(fs, to, name, &target);
+        if (rc == 1) {
+            ovl_put_real(dest.mnt, target);
+            return move_over_whiteout(fs, &dest, name, from, n->name);
+        }
+        if (rc && rc != -EEXIST) {
+            return rc;
+        }
+    }
+    pending = whiteout && !dest.mnt->type->ops->rename_flags;
+    if (pending) {
+        rc = mark_pending(fs, from, n->name);
+        if (rc) {
+            return rc;
+        }
+    }
+    rc = ovl_move(fs, from, n->name, dest.node, name,
+                  whiteout && !pending ? VFS_RENAME_WHITEOUT : 0);
+    if (pending) {
+        (void)settle_pending(fs, from);
     }
     return rc;
 }
@@ -576,16 +838,17 @@ static int rename_entry(struct vfs_mount *mnt, void *oldparent, const char *oldn
     }
     if (directory) {
         rc = lower_present(fs, to, newname);
+        if (rc > 0) {
+            rc = set_opaque(fs, n->real[0]);
+        }
+        if (!rc && old && old->real[0]) {
+            rc = purge_whiteouts(fs, old);
+        }
         if (rc) {
-            rc = rc < 0 ? rc : -EXDEV;
             goto out;
         }
     }
-    if (lower && !fs->work.mnt->type->ops->rename_flags) {
-        rc = -EXDEV;
-        goto out;
-    }
-    rc = move_upper(mnt, n, to, newname, lower);
+    rc = move_upper(mnt, n, to, newname, lower, directory);
     if (!rc) {
         if (old) {
             ovl_forget(old);

@@ -60,6 +60,9 @@ and
 .Cm workdir=
 with separate directories on one writable mount.
 A mount with only lower directories is read-only.
+The upper and work directories must be on ext2 or tmpfs.
+A file is copied into the upper layer before a write, and a whiteout
+hides the same name in lower layers.
 .Pp
 .Dv MS_RDONLY ,
 .Dv MS_NOSUID ,

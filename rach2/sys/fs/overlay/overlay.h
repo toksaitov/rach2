@@ -70,6 +70,9 @@ const char *ovl_opaque_name(const struct ovl_fs *fs);
 /** Read a backing directory's opaque marker or return a negative errno. */
 int ovl_opaque(const struct ovl_fs *fs, unsigned level, void *dir);
 
+/** Return whether a pending whiteout hides an absent backing name. */
+int ovl_pending_at(const struct ovl_fs *fs, unsigned level, void *dir, const char *name);
+
 /** Return the base mount, with the type's private state. */
 struct vfs_mount *ovl_base(struct vfs_mount *mnt);
 

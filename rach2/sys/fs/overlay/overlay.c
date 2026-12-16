@@ -135,6 +135,13 @@ static int gather(struct ovl_fs *fs, const struct ovl_node *dir, struct ovl_node
     for (i = dir->first; i < fs->layers; i++) {
         rc = ovl_child(fs->layer[i].mnt, dir->real[i], n->name, &n->real[i], &st);
         if (rc == -ENOENT) {
+            rc = ovl_pending_at(fs, i, dir->real[i], n->name);
+            if (rc < 0) {
+                return rc;
+            }
+            if (rc) {
+                break;
+            }
             continue;
         }
         if (rc) {

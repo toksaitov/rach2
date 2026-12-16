@@ -20,13 +20,15 @@ Each live node holds the backing inodes that supply it and its parent. Directory
 
 Copy-up first gives each missing parent an upper directory. A regular file's copy is written in the work directory, with its owner, mode, timestamps and extended attributes applied before the inode is synced and renamed into the upper directory. The merged name reaches either the lower file or the completed copy. A failed copy removes its work entry when the backing file system accepts the cleanup. An interrupted copy can leave an entry in the work directory, outside the overlay.
 
+Tmpfs supplies atomic whiteout renames and exchanges. On ext2 the overlay records a pending whiteout in a private parent directory attribute before removing the upper name. A missing name with that record hides its lower namesakes, in lookup and directory reads, even after remount and in a tree used as a lower layer. Once the upper change ends, the overlay gives the absent name a device whiteout and removes the attribute. If the store cannot take the device entry, the attribute remains effective and the next operation that needs the slot retries the conversion. A merged directory that holds only whiteouts is made opaque before those entries are removed.
+
 ## Limits
 
-Lower directories use Linux's `redirect_dir=off` behavior for renames. A rename that must leave a whiteout takes the backing file system's RENAME_WHITEOUT operation, which tmpfs supplies. Replacing a whiteout with a directory requires the backing file system's RENAME_EXCHANGE. Ext2 supplies neither operation. Removing an upper directory that covers a lower directory is presently refused. Existing lower hard links can split when one name is copied up, as with Linux's `index=off`.
+Lower directories use `redirect_dir=off` behavior for renames. A directory with a lower namesake returns `EXDEV` as a rename source. Existing lower hard links can split when one name is copied up, as with Linux's `index=off`. Ext2 needs space in the parent's attribute block for one pending name during a whiteout change.
 
 ## Tests
 
-The standalone check in `tests/system/containers/overlay/check.c` boots as process 1 from `overlay-test.krffs`. It exercises merged lookup, iteration and opacity, copy-up, attributes, a shared mapping, hard links and whiteouts. It fills the upper file system during a copy and verifies that the lower file remains visible and the copy can be retried. It checks the names again after unmounting both the overlay and its ext2 backing store. With a disposable ext2 disk attached it mounts that disk as the backing store. Otherwise it uses tmpfs.
+The standalone check in `tests/system/containers/overlay/check.c` boots as process 1 from `overlay-test.krffs`. It exercises merged lookup, iteration and opacity, copy-up, attributes, a shared mapping, hard links and whiteouts. It fills the upper file system during a copy and verifies that the lower file remains visible and the copy can be retried. It renames a lower file, makes and moves directories over whiteouts, removes a directory of whiteouts, and checks the names again after remount. With a disposable ext2 disk attached it also mounts a tree with a pending whiteout and checks lookup, listing and replacement. Without a disk it uses tmpfs.
 
 Build the check with `make ARCH=x86_64 rach2 build/x86_64/images/overlay-test.krffs`. For i686 use `ARCH=i686` and the paths under `build/` without the `x86_64/` component.
 
