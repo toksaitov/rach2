@@ -46,6 +46,7 @@ BUILD = os.path.join(REPO, "build/x86_64")
 BASE_DISK = os.path.join(BUILD, "images/installer-test.disk")
 NIX_INIT = os.path.join(BUILD, "nix-init/nix-init")
 E2FSCK = os.path.join(BUILD, "vendor/e2fsprogs/e2fsck")
+E2FSCK_CONF = os.path.join(REPO, "vendor/e2fsprogs/e2fsck.conf")
 PASSWORD = os.path.join(REPO, "krffs/rach2_demo_password")
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -58,7 +59,9 @@ SPEC = "GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5"
 IMAGE = "/nixos/root.ext2"
 # The free space the data partition has beyond what the install puts there.
 SPARE_MIB = 1024
-NAMES = ("g1", "g2", "g3", "g4")
+NAMES = ("g1", "g2", "g3", "g4", "l1", "l3")
+# The generations the cache serves; the Lenovo's are staged with l1.
+SERVED = ("g2", "g3", "g4")
 # A file of a user's, which no step of a switch may lose or change.
 NOTES = "/home/alice/notes"
 NOTES_TEXT = "what alice wrote before the switches\n"
@@ -109,11 +112,11 @@ class Cache:
         self.public = run("nix", "key", "convert-secret-to-public", stdin=open(key, "rb")).strip()
         run("nix", "--extra-experimental-features", "nix-command", "copy",
             "--to", "file://%s?compression=zstd&secret-key=%s" % (self.dir, key),
-            *[gens[name] for name in NAMES[1:]])
+            *[gens[name] for name in SERVED])
         # What g1 has is on the disk; the guest fetches only the rest.
         have = set(run("nix-store", "-qR", gens["g1"]).split())
         self.missing = {}
-        for name in NAMES[1:]:
+        for name in SERVED:
             self.missing[name] = sorted(set(run("nix-store", "-qR", gens[name]).split()) - have)
         self.listener = None
         self.port = 0
@@ -233,11 +236,21 @@ class Machine:
             self.type(f.read().strip())
 
     def metal(self):
-        """Log in to the metal root, the fallback system, as root."""
+        """Log in to the metal root, the fallback system, as root, once it has
+        started its services: NixOS prints the same prompt, and a login there
+        would keep a generation whose checks failed from restarting."""
+        self.expect("init: sshd: started")
         self.expect("login: ")
         self.type("root")
         self.password()
         self.expect("[#] ")
+
+    def do_metal(self, line):
+        """Run a line at the metal root's shell; returns what it printed."""
+        begin = self.seen
+        self.type(line + "; echo DO''NE")
+        self.expect(r"(?m)^DONE$")
+        return self.text[begin:self.seen]
 
     def up(self, never=None):
         """Wait until a generation starts; returns its name."""
@@ -313,10 +326,11 @@ class Machine:
 
     def install(self):
         """Make the root image the candidate's from the metal root, as
-        nix/Readme.md says, and leave g1 up, proved and the default."""
+        nix/Readme.md says once stage.sh has run, and leave g1 up, proved and
+        the default."""
         self.start()
         self.metal()
-        self.type("bootctl commit; bootctl fallback; bootctl env saved_entry fallback; "
+        self.type("bootctl fallback; bootctl env saved_entry fallback; "
                   "bootctl image %s:%s; bootctl trial candidate; bootctl status" % (SPEC, IMAGE))
         self.expect("root image: %s; the candidate boots it" % re.escape(SPEC + ":" + IMAGE))
         self.expect("slot size")
@@ -331,6 +345,8 @@ class Machine:
         self.do("echo '%s' > %s" % (NOTES_TEXT.strip(), NOTES))
         self.do("printf 'substituters = http://10.0.2.2:%d\\nextra-trusted-public-keys = %s\\n'"
                 " > /etc/nix/cache.conf" % (self.cache.port, self.cache.public))
+        # What a case cuts is its own step, not the writes of the install.
+        self.do("sync")
         self.status(running="g1", candidate="none", fallback="none")
 
     def fetch(self, name, status=0):
@@ -354,11 +370,73 @@ class Machine:
         said = self.do("nix-store --verify 2>&1; cat %s" % NOTES)
         if not said.endswith(NOTES_TEXT.strip()) or "error" in said or "warning" in said:
             raise Failed("the store or the user's file is not whole: " + said)
-        valid = [p for name in NAMES[1:] for p in self.cache.missing[name]]
-        said = self.do("for p in %s; do [ ! -e $p ] || nix-store --verify-path $p || echo BAD $p;"
-                       " done; true" % " ".join(sorted(set(valid))))
+        fetched = sorted(set(p for name in SERVED for p in self.cache.missing[name]))
+        said = self.do("for p in %s; do nix-store --check-validity $p 2> /dev/null || continue;"
+                       " nix-store --verify-path $p || echo BAD $p; done" % " ".join(fetched))
         if "BAD" in said:
             raise Failed("a store path differs from what was fetched: " + said)
+
+    def ended(self):
+        """Wait until the machine has stopped, by itself or by a cut."""
+        while self.qemu.poll() is None:
+            if time.monotonic() - self.heard > SILENCE:
+                raise Failed("%d s of silence before the machine stopped" % SILENCE)
+            time.sleep(0.05)
+        self.cut()
+
+    def back(self, want=None):
+        """Switch on after a cut and log in to the generation that starts,
+        whose checks must pass; returns its name, which must be in `want`."""
+        self.start()
+        name = self.up()
+        if want and name not in want:
+            raise Failed("generation %s started" % name)
+        self.login()
+        self.do("rm -f /var/lib/rach2-test/hold")
+        self.checked()
+        self.whole()
+        return name
+
+    def running(self):
+        """Return the name of the generation the image's record names."""
+        said = self.do("cat /etc/rach2/generation").strip()
+        if said not in self.by_path:
+            raise Failed("the record names " + said)
+        return self.by_path[said]
+
+    def cuts(self, command, prepare, least):
+        """Cut the power before each step of `command` in turn, until it runs
+        to its end, with g1 running and `prepare` done before each. After each
+        cut, g1 or g2 must come up, pass its checks and stay, with the store
+        and the user's file whole; g1 is then made the running one again.
+        Fewer than `least` steps is a failure."""
+        steps = 0
+        while True:
+            steps += 1
+            prepare()
+            self.type("cut %d %s; echo \"DONE $?\"" % (steps, command))
+            if self.expect("(?m)^(CUT|UNCUT)$").group() == "UNCUT":
+                self.expect(r"(?m)^DONE 0$")
+                break
+            self.cut()
+            first = self.back(("g1", "g2"))
+            self.reboot()
+            again = self.up()
+            self.login()
+            self.checked()
+            if again != self.running():
+                raise Failed("step %d: %s started, and the record names another" % (steps, again))
+            print("generations:   cut at step %d: %s, then %s" % (steps, first, again), flush=True)
+            if again != "g1":
+                self.do("rach2-generation publish " + self.gens["g1"])
+                self.reboot()
+                if self.up() != "g1":
+                    raise Failed("step %d: g1 did not come back" % steps)
+                self.login()
+                self.checked()
+            self.status(running="g1", candidate="none")
+        if steps <= least:
+            raise Failed("only %d steps were cut" % (steps - 1))
 
 
 def case_switch(m):
@@ -390,6 +468,270 @@ def case_switch(m):
     m.off()
 
 
+def case_badgeneration(m):
+    """A generation that fails its checks restarts the machine, which goes
+    back to the one before and says why."""
+    m.install()
+    m.switch("g3")
+    m.reboot()
+    if m.up() != "g3":
+        raise Failed("the candidate did not start")
+    # Nobody signs in, so the failed checks restart the machine.
+    if m.up() != "g1":
+        raise Failed("the machine did not go back to g1")
+    m.login()
+    said = m.checked()
+    if "failed " + m.gens["g3"] not in said:
+        raise Failed("the health record does not name g3: " + said)
+    m.status(running="g1", candidate="none", fallback="none")
+    m.whole()
+    m.off()
+
+
+def case_damaged(m):
+    """A candidate damaged on the disk does not start; Nix finds the damage
+    and mends it from the cache, and the mended candidate starts."""
+    m.install()
+    m.fetch("g2")
+    g2 = m.gens["g2"]
+    # A fault of the disk's: init's bytes are no longer what Nix wrote.
+    m.do("echo damaged > /data%s/init" % g2)
+    m.do("/nix/var/nix/profiles/system/bin/switch-to-configuration boot")
+    m.reboot()
+    if m.up() != "g2":
+        raise Failed("the candidate was not tried")
+    m.expect("nix-init: cannot start: %s/init: " % g2)
+    if m.up() != "g1":
+        raise Failed("the machine did not go back to g1")
+    m.login()
+    if "failed " + g2 not in m.checked():
+        raise Failed("the health record does not name g2")
+    if "BAD" not in m.do("nix-store --verify-path %s || echo BAD" % g2):
+        raise Failed("Nix did not find the damage")
+    m.do("nix-store --repair-path %s" % g2)
+    m.do("nix-store --verify-path %s" % g2)
+    m.do("/nix/var/nix/profiles/system/bin/switch-to-configuration boot")
+    m.reboot()
+    if m.up() != "g2":
+        raise Failed("the mended candidate did not start")
+    m.login()
+    m.checked()
+    m.status(running="g2", fallback="g1")
+    m.whole()
+    m.off()
+
+
+def case_nocache(m):
+    """A fetch with the cache out of reach, or with too little space, fails
+    and changes nothing; once the cause is gone it succeeds."""
+    m.install()
+    said = m.do("nix-store --realise %s --option substituters http://10.0.2.2:1 2>&1;"
+                " echo status=$?" % m.gens["g2"])
+    if "status=0" in said or "error" not in said:
+        raise Failed("a fetch from no cache did not fail: " + said)
+    m.status(running="g1", candidate="none")
+    m.whole()
+    # Leave 40 MiB, less than the 91 MiB g2 adds, counting the blocks that
+    # ext2 keeps for root.
+    m.do("set -- $(stat -f -c '%f %S' /data); dd if=/dev/zero of=/data/fill bs=1M"
+         " count=$(( $1 / (1048576 / $2) - 40 )) 2> /dev/null; sync")
+    said = m.do("nix-store --realise %s 2>&1; echo status=$?" % m.gens["g2"])
+    if "status=0" in said or "No space left" not in said:
+        raise Failed("a fetch to a full disk did not fail for the space: " + said)
+    m.status(running="g1", candidate="none")
+    m.do("rm /data/fill; sync")
+    m.whole()
+    m.switch("g2")
+    m.reboot()
+    if m.up() != "g2":
+        raise Failed("the candidate did not start")
+    m.login()
+    m.checked()
+    m.status(running="g2", fallback="g1")
+    m.whole()
+    m.off()
+
+
+def case_memory(m):
+    """A root in memory forgets at each boot what the configuration does not
+    declare, and keeps what it declares and what it asks to keep."""
+    m.install()
+    m.do("mkdir -p /var/lib/rach2-test; echo image > /var/lib/rach2-test/image")
+    m.switch("g4")
+    m.reboot()
+    m.expect("nix-init: root in memory, size=1G; the image is at /image")
+    if m.up() != "g4":
+        raise Failed("the candidate did not start")
+    m.login()
+    m.checked()
+    m.status(running="g4", fallback="g1")
+    said = m.do("stat -f -c %T /; cat /var/lib/rach2-test/image /etc/machine-id;"
+                " ls /etc/nix/cache.conf 2>&1", None)
+    if not said.startswith("tmpfs\nimage\n") or "No such" not in said:
+        raise Failed("the root is not in memory with what the image keeps: " + said)
+    machine_id = said.split("\n")[2]
+    m.do("echo a > /etc/undeclared; mkdir /opt; echo b > /opt/b; rm /etc/rach2-test;"
+         " echo kept > /var/lib/rach2-test/kept")
+    if "Read-only" not in m.do("touch /nix/store/x 2>&1", None):
+        raise Failed("the store is writable")
+    m.reboot()
+    if m.up() != "g4":
+        raise Failed("g4 did not stay")
+    m.login()
+    m.checked()
+    said = m.do("ls /etc/undeclared /opt 2>&1; cat /etc/rach2-test /var/lib/rach2-test/kept"
+                " /etc/machine-id", None)
+    for want in ("'/etc/undeclared': No such", "'/opt': No such", "\ng4\nkept\n" + machine_id):
+        if want not in said:
+            raise Failed("no '%s' in: %s" % (want, said))
+    m.do("rach2-generation rollback")
+    m.reboot()
+    if m.up() != "g1":
+        raise Failed("the rollback did not start g1")
+    m.login()
+    m.checked()
+    # The image's own /etc kept what g4 removed only from memory.
+    said = m.do("stat -f -c %T /; cat /var/lib/rach2-test/kept; ls /etc/nix/cache.conf")
+    if not said.startswith("ext2"):
+        raise Failed("g1's root is not the image: " + said)
+    m.whole()
+    m.off()
+
+
+def case_cut_transfer(m):
+    """Power lost in the middle of fetching a generation: the running one
+    stays, the store and the user's file are whole, and the fetch then ends."""
+    m.install()
+    for which in ("first", "middle", "last"):
+        # The archives still to fetch, which the cuts before have made fewer.
+        left = int(re.findall(r"(?m)^LEFT ([0-9]+)$", m.do(
+            "n=0; for p in %s; do nix-store --check-validity $p 2> /dev/null || n=$((n + 1));"
+            " done; echo LEFT $n" % " ".join(m.cache.missing["g2"])))[-1])
+        at = {"first": 1, "middle": (left + 1) // 2, "last": left}[which]
+        m.cache.cut_at, m.cache.sent = at, 0
+        m.cache.on_cut = m.qemu.kill
+        m.type("nix-store --realise %s" % m.gens["g2"])
+        m.ended()
+        m.cache.on_cut = None
+        if m.back(("g1",)) != "g1":
+            raise Failed("archive %d: g1 did not start" % at)
+        m.status(running="g1", candidate="none")
+        print("generations:   cut in archive %d of %d" % (at, left), flush=True)
+    m.switch("g2")
+    m.reboot()
+    if m.up() != "g2":
+        raise Failed("the candidate did not start")
+    m.login()
+    m.checked()
+    m.whole()
+    m.off()
+
+
+def case_cut_publish(m):
+    """Power lost before each step of publishing a generation."""
+    m.install()
+    m.fetch("g2")
+    m.cuts("rach2-generation publish " + m.gens["g2"], lambda: None, 6)
+    m.off()
+
+
+def case_cut_firstboot(m):
+    """Power lost at points of a candidate's first boot: the machine goes back
+    to the running generation, which drops the candidate as failed."""
+    m.install()
+    m.fetch("g2")
+    # The checks are held back, so that no cut comes after they passed.
+    m.do("mkdir -p /var/lib/rach2-test")
+    points = ("nix-init: starting", "Reached target .*Basic System", "rach2 login: ",
+              "Starting .*Checks of this boot")
+    for point in points:
+        m.do("touch /var/lib/rach2-test/hold; rach2-generation publish " + m.gens["g2"])
+        m.reboot()
+        m.expect(point)
+        m.cut()
+        if m.back(("g1",)) != "g1":
+            raise Failed("%s: g1 did not start" % point)
+        said = m.status(running="g1", candidate="none")
+        if "failed " + m.gens["g2"] not in said:
+            raise Failed("%s: the health record does not name g2: %s" % (point, said))
+        print("generations:   cut at '%s'" % point, flush=True)
+    m.do("rm /var/lib/rach2-test/hold; rach2-generation publish " + m.gens["g2"])
+    m.reboot()
+    if m.up() != "g2":
+        raise Failed("the candidate did not start once more")
+    m.login()
+    m.checked()
+    m.status(running="g2", fallback="g1")
+    m.off()
+
+
+def case_cut_healthy(m):
+    """Power lost before each step of recording that a candidate passed."""
+    m.install()
+    m.fetch("g2")
+
+    def prepare():
+        """Boot g2 as the candidate, with its checks held back."""
+        m.do("mkdir -p /var/lib/rach2-test; touch /var/lib/rach2-test/hold")
+        m.do("rach2-generation publish " + m.gens["g2"])
+        m.reboot()
+        if m.up() != "g2":
+            raise Failed("the candidate did not start")
+        m.login()
+        m.do("systemctl stop rach2-health; rm /var/lib/rach2-test/hold")
+
+    m.cuts("rach2-generation healthy", prepare, 10)
+    m.off()
+
+
+def case_trial(m):
+    """The Lenovo's trial as its step runs it, with nothing committed and the
+    fallback system the default: l1 boots once, passes and goes back by
+    itself; l3, which it published, fails and goes back; l1 then names l3 as
+    failed."""
+    m.start()
+    m.metal()
+    l1, l3 = m.gens["l1"], m.gens["l3"]
+    m.type("bootctl fallback; bootctl env saved_entry fallback; "
+           "bootctl image %s:%s; mkdir -p /data/trial && echo %s > /data/trial/nixos-next && "
+           "sync && bootctl trial candidate && reboot" % (SPEC, IMAGE, l3))
+    if m.up() != "l1":
+        raise Failed("the trial did not start l1")
+    m.login()
+    m.checked()
+    # The trial's unit has started; it publishes l3 at once.
+    said = m.do("for i in $(seq 60); do rach2-generation status | grep -q '^next boot: candidate'"
+                " && break; sleep 1; done; cat /data/trial/nixos-result")
+    for want in ("boot ", "running: " + l1, "MemTotal:", "the next boot tries " + l3):
+        if want not in said:
+            raise Failed("no '%s' in: %s" % (want, said))
+    # The trial's unit restarts it, into the fallback system.
+    m.metal()
+    m.type("bootctl status | grep -E 'booted|saved_entry'; bootctl trial candidate && reboot")
+    m.expect("booted: fallback")
+    if m.up() != "l3":
+        raise Failed("the second trial did not start l3")
+    # Its checks fail, nobody is signed in, and it restarts.
+    m.metal()
+    m.type("bootctl trial candidate && reboot")
+    if m.up() != "l1":
+        raise Failed("the third trial did not start l1")
+    m.login()
+    said = m.checked()
+    for want in ("running: " + l1, "candidate: none", "failed " + l3):
+        if want not in said:
+            raise Failed("no '%s' in: %s" % (want, said))
+    # The fallback system reads what the two trials that passed wrote.
+    m.metal()
+    said = m.do_metal("bootctl status; cat /data/trial/nixos-result")
+    for want in ("saved_entry: fallback", "booted: fallback", "recordfail: absent",
+                 "failed " + l3, "candidate: none"):
+        if want not in said:
+            raise Failed("no '%s' in: %s" % (want, said))
+    if said.count("\nboot ") != 2:
+        raise Failed("not two records of a boot that passed: " + said)
+
+
 def build_generations(work):
     """Build the generations of default.nix; returns their store paths."""
     gens = {}
@@ -400,22 +742,19 @@ def build_generations(work):
     return gens
 
 
-def build_disk(work, gens):
-    """Build the installed machine's disk with g1 on it; returns its file."""
-    data = os.path.join(work, "data")
-    for d in ("nixos", "home/alice", "nix/var/nix/profiles"):
-        os.makedirs(os.path.join(data, d))
-    run("nix", "--extra-experimental-features", "nix-command", "copy", "--no-check-sigs",
-        "--to", "local?root=" + data, gens["g1"])
-    profiles = os.path.join(data, "nix/var/nix/profiles")
-    os.symlink(gens["g1"], os.path.join(profiles, "system-1-link"))
-    os.symlink("system-1-link", os.path.join(profiles, "system"))
-    run("sh", os.path.join(REPO, "nix/boot/mkroot.sh"), NIX_INIT, gens["g1"],
-        data + IMAGE, "1G", env=dict(os.environ, TMPDIR=work))
-    os.chmod(os.path.join(data, "nix/store"), 0o1775)
+def build_disk(work, gens, first="g1", more=()):
+    """Build the installed machine's disk with generation `first` staged on it
+    and the closures of `more` in its store; returns its file."""
+    data = os.path.join(work, "data-" + first)
+    disk = os.path.join(work, first + ".disk")
+    os.makedirs(os.path.join(data, "home/alice"))
+    run("sh", os.path.join(REPO, "nix/boot/stage.sh"), NIX_INIT, gens[first], data,
+        "--no-check-sigs", env=dict(os.environ, TMPDIR=work, NIX_ROOT_SIZE="1G"))
+    for name in more:
+        run("nix", "--extra-experimental-features", "nix-command", "copy", "--no-check-sigs",
+            "--to", "local?root=" + data, gens[name])
     used = int(run("du", "-sm", "--apparent-size", data).split()[0])
     size = used + used // 4 + SPARE_MIB
-    disk = os.path.join(work, "base.disk")
     shutil.copy(BASE_DISK, disk)
     start = os.path.getsize(disk)
     os.truncate(disk, start + (size + 1) * MIB)
@@ -428,11 +767,16 @@ def build_disk(work, gens):
     subprocess.run(["chmod", "-R", "u+w", data], check=False)
     shutil.rmtree(data)
     # The GNU root, which is the fallback of an installed machine, has
-    # e2fsck, and the small metal root that stands in for it here not.
+    # e2fsck and its configuration, and the small metal root that stands in
+    # for it here not.
     root = re.search(r"(?m)^\S+disk3 : start= *(\d+)", run("sfdisk", "-d", disk))
     at = "%s?offset=%d" % (disk, int(root.group(1)) * 512)
     run("debugfs", "-w", "-R", "write %s /sbin/e2fsck" % E2FSCK, at)
     run("debugfs", "-w", "-R", "sif /sbin/e2fsck mode 0100755", at)
+    run("debugfs", "-w", "-R", "write %s /etc/e2fsck.conf" % E2FSCK_CONF, at)
+    for path in ("/sbin/e2fsck", "/etc/e2fsck.conf"):
+        for field in ("uid", "gid"):
+            run("debugfs", "-w", "-R", "sif %s %s 0" % (path, field), at)
     return disk
 
 
@@ -458,7 +802,7 @@ def main(args):
     try:
         begun = time.monotonic()
         gens = build_generations(top)
-        base = build_disk(top, gens)
+        bases = {"g1": build_disk(top, gens)}
         cache = Cache(top, gens)
         cache.start()
         print("generations: the disk and the cache: %d s" % (time.monotonic() - begun),
@@ -470,7 +814,10 @@ def main(args):
             m = None
             begun = time.monotonic()
             try:
-                m = Machine(work, base, gens, cache)
+                first = "l1" if name == "trial" else "g1"
+                if first not in bases:
+                    bases[first] = build_disk(top, gens, first, ("l3",))
+                m = Machine(work, bases[first], gens, cache)
                 cache.cut_at, cache.sent, cache.on_cut = 0, 0, None
                 cases[name](m)
             except Failed as e:

@@ -1,7 +1,7 @@
 # The NixOS system (nix/Readme.md), all of it x86-64: its generation, the
-# root image that starts it, and the check of its boots on made-up
-# generations. The generation is built by Nix, on a Linux host that has it;
-# no default target needs any of this.
+# root image that starts it, and the checks of its boots, on made-up
+# generations and on the real system. The generation is built by Nix, on a
+# Linux host that has it; no default target needs any of this.
 NIX_SYSTEM = build/nix/system
 NIX_ROOT_IMAGE = $(IMAGES_DIR)/nixos-root.ext2
 # More of the configuration, a Nix list of modules by their absolute paths:
@@ -11,7 +11,8 @@ NIX_ROOT_SIZE = 4G
 # The generation of nix/systemd/console.nix and the disk that boots it.
 NIX_CONSOLE = build/nix/console
 
-.PHONY: nix-system nix-root nix-boot-check nix-systemd-check nix-x86_64
+.PHONY: nix-system nix-root nix-boot-check nix-systemd-check nix-generations-check \
+        nix-x86_64
 nix-x86_64:
 	@[ "$(ARCH)" = x86_64 ] || { echo "nix-system: needs ARCH=x86_64" >&2; exit 2; }
 
@@ -44,3 +45,8 @@ nix-systemd-check: nix-x86_64 nix-init rach2
 	    sh tests/system/systemd/mkdisk.sh $(ARCH_BUILD)/nix-init/nix-init "$$new" \
 	        $(NIX_CONSOLE).disk && echo "$$new" > $(NIX_CONSOLE).made; }
 	python3 -I tests/system/systemd/check.py $(NIX_CONSOLE).disk $(NIX_CASES)
+
+# The real system on a disposable installed disk; needs Nix. NIX_CASES as above.
+nix-generations-check: nix-x86_64 nix-init rach2 $(E2FSCK_BIN) \
+                       $(IMAGES_DIR)/installer-test.disk
+	python3 -I tests/system/generations/check.py $(NIX_CASES)
