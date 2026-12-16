@@ -12,6 +12,10 @@ commit=$(git rev-parse --verify "$1^{commit}")
     echo 'visit: check out the payload commit first' >&2
     exit 1
 }
+if ! git diff --quiet || ! git diff --cached --quiet; then
+    echo 'visit: the payload needs a clean checkout' >&2
+    exit 1
+fi
 out=$PWD/build/nix/lenovo-visit/$commit
 if [ -f "$out/SHA256SUMS" ]; then
     (cd "$out" && sha256sum -c SHA256SUMS)
@@ -72,7 +76,7 @@ tar --sparse --numeric-owner --owner=0 --group=0 --mode=go-w \
     -cf "$out/store.tar" -C "$work/shared" nix
 tar --sparse --numeric-owner --owner=0 --group=0 --mode=go-w \
     -cf "$out/images.tar" -C "$work" r
-tar --numeric-owner --owner=0 --group=0 --mode=go-w -cf "$out/checks.tar" \
+git archive --format=tar --output="$out/checks.tar" "$commit" \
     tests/system/lenovo-visit tests/system/systemd/lib.sh \
     tests/system/containers/docker/guest.sh tests/system/containers/network/guest.sh \
     tests/system/installed-desktop/trial.sh tests/system/installed-desktop/guest.py \
