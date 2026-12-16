@@ -3724,6 +3724,7 @@ static const struct vfs_ops vfat_ops = {
     0,                /* flush */
     0,                /* map */
     0,                /* umount_begin */
+    0,                /* open_cut */
 };
 
 const struct vfs_type vfs_vfat_type = {"vfat", fat_mount, &vfat_ops,         0, 0, 0, 0, 0,

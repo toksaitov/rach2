@@ -496,6 +496,9 @@ struct vfs_ops {
      * waiting on a daemon ends with ENOTCONN. NULL for a type that a force
      * changes nothing for (`vfs_umount_begin`). */
     void (*umount_begin)(struct vfs_mount *mnt);
+    /* Whether `open` itself cut the file of `handle` for O_TRUNC, as a
+     * file server may; the open's `truncate` follows all the same. */
+    int (*open_cut)(void *handle);
 };
 
 /* renameat2(2)'s flags, Linux's values. */
@@ -2114,6 +2117,9 @@ uint32_t vfs_setattr_events(int what);
 /** Open `node` for the handle in `*handle`, the node itself on a type
  * without `open`, and count the open: 0 or the type's error. */
 int vfs_open_node(struct vfs_mount *mnt, void *node, int flags, void **handle);
+/** Whether that open has itself cut the file for O_TRUNC, on a type whose
+ * server does it: the open then stands, whatever its path names since. */
+int vfs_open_cut(const struct vfs_mount *mnt, void *handle);
 /** End an open `vfs_open_node` made, and count the release; it runs on a
  * mount whose device has gone too. */
 void vfs_release(struct vfs_mount *mnt, void *handle);

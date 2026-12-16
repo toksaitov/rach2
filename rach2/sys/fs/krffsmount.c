@@ -1422,6 +1422,7 @@ static const struct vfs_ops krffs_volume_ops = {
     0, /* flush */
     0, /* map */
     0, /* umount_begin */
+    0, /* open_cut */
 };
 
 /**

@@ -98,6 +98,7 @@ struct fuse_file {
     uint64_t fh;
     uint32_t flags, daemon_flags;
     int no_release; /* opened without a request, so released without one */
+    int cut;        /* OPEN cut the file, and the open has yet to take it */
     struct fuse_dir *dir;
     uint64_t next_read; /* where a sequential read goes on, for readahead */
 };
@@ -171,12 +172,17 @@ int fuse_readlink(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap);
 int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle);
 void fuse_release(struct vfs_mount *mnt, void *handle);
 
+/** Whether the daemon cut the file at the OPEN of `handle`, for O_TRUNC
+ * with FUSE_ATOMIC_O_TRUNC, and `fuse_truncate` has yet to take it so. */
+int fuse_open_cut(void *handle);
+
 /** Transfer bytes through a daemon file handle. */
 int32_t fuse_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count, uint64_t offset);
 int32_t fuse_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
                    uint64_t offset);
 
-/** Set the length through the open handle. */
+/** Set the length through the open handle, but for the cut of an O_TRUNC
+ * that OPEN made (`fuse_open_cut`), which the first call takes as done. */
 int fuse_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_times);
 
 /** fallocate(2) with FALLOCATE, as Linux's `fuse_file_fallocate`. */
