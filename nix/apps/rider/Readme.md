@@ -13,3 +13,5 @@ Run `sh nix/apps/jetbrains/prove.sh rider BUILD/rider-project` from the desktop,
 In the Linux reference, the Rider backend started and its English User Agreement opened. The in-IDE case follows the owner's acceptance and activation. `sh nix/apps/jetbrains/prove-toolchains.sh rider` built and ran both revisions with SDK 10.0.404. NetCoreDbg stopped in the Debug build at the print line and read `value = 42`. [NetCoreDbg commands](https://github.com/Samsung/netcoredbg/blob/master/docs/cli.md)
 
 On Rach2 in QEMU, with 8 GiB, Rider opened the same English User Agreement within 50 seconds, with its backend started, 1.0 GiB and 1.2 GiB resident, and both ended on Exit. `prove-toolchains.sh rider` built and ran both revisions with SDK 10.0.404. NetCoreDbg 3.1.3 from the same nixpkgs pin, given its commands on a pipe, stopped at the print line, read `value = 42`, and quit with status 0 after the program ended.
+
+On the Lenovo, on 2026-12-17, `prove-toolchains.sh rider` passed, and Rider opened the User Agreement, holding 1.0 GiB resident a minute after its start, with 1.1 GiB more in its backend.

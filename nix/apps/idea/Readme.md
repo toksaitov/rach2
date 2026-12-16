@@ -13,3 +13,5 @@ Run `sh nix/apps/jetbrains/prove.sh idea BUILD/idea-project` from the desktop, w
 In the Linux reference, the unified distribution opened its English User Agreement under the desktop account. The agreement gates the in-IDE case. `sh nix/apps/jetbrains/prove-toolchains.sh idea` built and ran both revisions, and Temurin's `jdb` stopped in `Main` and read `value = 42`.
 
 On Rach2 in QEMU, with 8 GiB, the IDE opened the same English User Agreement within 45 seconds, holding 1.2 GiB resident, and ended on Exit. `prove-toolchains.sh idea` built and ran both revisions, and `jdb` stopped in `Main` at line 5 and read `value = 42`.
+
+On the Lenovo, on 2026-12-17, `prove-toolchains.sh idea` passed, and the IDE opened the User Agreement, holding 1.1 GiB resident a minute after its start.

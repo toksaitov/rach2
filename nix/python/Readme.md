@@ -19,3 +19,5 @@ Run `sh nix/python/prove.sh` as an ordinary user. It compares the three pip comm
 In the Linux reference, all three commands used Python 3.14.10 and pip 26.2.2. The desktop account installed the local wheel and idna from the index, upgraded and removed them, and installed the local wheel again in the recreated environment.
 
 On Rach2 in QEMU, the script passed as the desktop account with pip 26.2.2 and Python 3.14, idna coming from PyPI.
+
+On the Lenovo, on 2026-12-17, the script passed as the desktop account.
