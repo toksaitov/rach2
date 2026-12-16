@@ -47,7 +47,8 @@
  *   pixel X Y RRGGBB [MS]  wait until the screen has that colour there,
  *                          each channel within 24
  *   size W H [MS]          wait until the desktop is W by H
- *   resize W H             ask for a new size, as a window does
+ *   resize W H [SCALE]     ask for a new size at SCALE percent, as a
+ *                          window does
  *   sound [MS]             wait until the server's sound plays
  *   nosound MS             fail if the server's sound plays in MS
  *   mic [MS]               wait until the server opened the microphone
@@ -900,20 +901,24 @@ static void cmd_size(char **w, int n)
         fail("size is %dx%d", gdi ? gdi->width : 0, gdi ? gdi->height : 0);
 }
 
-/** resize W H: ask for a new size by the display channel, as a window does. */
+/**
+ * resize W H [SCALE]: ask for a new size by the display channel, as a window
+ * does, at SCALE percent, 100 when it is not given.
+ */
 static void cmd_resize(char **w, int n)
 {
     DISPLAY_CONTROL_MONITOR_LAYOUT m;
 
-    (void)n;
     if (!probe->disp)
         fail("resize: no display channel");
     memset(&m, 0, sizeof(m));
     m.Flags = DISPLAY_CONTROL_MONITOR_PRIMARY;
     m.Width = (UINT32)atoi(w[1]);
     m.Height = (UINT32)atoi(w[2]);
-    m.DesktopScaleFactor = 100;
-    m.DeviceScaleFactor = 100;
+    m.DesktopScaleFactor = n > 3 ? (UINT32)atoi(w[3]) : 100;
+    m.DeviceScaleFactor = m.DesktopScaleFactor >= 180   ? 180
+                          : m.DesktopScaleFactor >= 140 ? 140
+                                                        : 100;
     if (probe->disp->SendMonitorLayout(probe->disp, 1, &m) != CHANNEL_RC_OK)
         fail("resize: the layout was not sent");
 }
@@ -1123,7 +1128,7 @@ static const struct command commands[] = {
     {"paste-files", -1, 2, 3, cmd_paste_files},
     {"pixel", -1, 4, 5, cmd_pixel},
     {"size", -1, 3, 4, cmd_size},
-    {"resize", -1, 3, 3, cmd_resize},
+    {"resize", -1, 3, 4, cmd_resize},
     {"sound", -1, 1, 2, cmd_sound},
     {"nosound", -1, 2, 2, cmd_nosound},
     {"mic", -1, 1, 2, cmd_mic},

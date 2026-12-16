@@ -330,8 +330,13 @@ case_microphone() {
 case_resize() {
     serve || return 1
     probe resize.log "" -e "frame" -e "resize 800 600" -e "size 800 600" -e "wait 500" \
-        -e "click 700 500" -e "pixel 700 500 e03030" -e "pixel 790 10 2f4f6f" ||
-        why "the resize went wrong; see resize.log"
+        -e "click 700 500" -e "pixel 700 500 e03030" -e "pixel 790 10 2f4f6f" \
+        -e "resize 800 600 150" -e "wait 500" ||
+        why "the resize went wrong; see resize.log" || return 1
+    state=$(find "$C/run" -name rdp-memory.state 2>/dev/null | head -1)
+    if [ -n "$state" ]; then
+        grep -q '^scale 150$' "$state" || why "a change of the scale alone did not reach the desktop"
+    fi
 }
 
 case_codecs() {

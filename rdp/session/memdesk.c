@@ -64,6 +64,7 @@ struct memdesk {
     uint32_t high; /* a UTF-16 high surrogate typed, which waits for its low one */
     int tone;
     uint64_t mic_bytes; /* of the client's microphone, received so far */
+    uint32_t scale;     /* the client's scale in percent, for the state */
     int events;
 };
 
@@ -314,9 +315,10 @@ static void save_state(struct memdesk *d)
         write_state_file(d, "rdp-memory.text", page, len);
         free(page);
     }
-    n = (size_t)snprintf(
-        state, sizeof(state), "layout %s\ntone %d\nclipboard %zu\nmicrophone %llu\nmarks %d\n",
-        d->layout, d->tone, d->clip_len, (unsigned long long)d->mic_bytes, d->nmarks);
+    n = (size_t)snprintf(state, sizeof(state),
+                         "layout %s\ntone %d\nclipboard %zu\nmicrophone %llu\nscale %u\nmarks %d\n",
+                         d->layout, d->tone, d->clip_len, (unsigned long long)d->mic_bytes,
+                         (unsigned)d->scale, d->nmarks);
     for (k = 0; k < d->nmarks && n < sizeof(state) - 40; k++)
         n += (size_t)snprintf(state + n, sizeof(state) - n, "mark %d %d %08x\n", (int)d->marks[k].x,
                               (int)d->marks[k].y, (unsigned)d->marks[k].color);
@@ -382,6 +384,7 @@ struct memdesk *memdesk_new(struct rdp_capture *cap, const char *font, const cha
     d->cap = cap;
     snprintf(d->user, sizeof(d->user), "%s", user ? user : "?");
     snprintf(d->layout, sizeof(d->layout), "us");
+    d->scale = RDP_SCALE_NONE;
     if (statedir)
         snprintf(d->statedir, sizeof(d->statedir), "%s", statedir);
     load_font(d, font);
@@ -614,13 +617,20 @@ void memdesk_locks(struct memdesk *d, uint32_t locks)
     d->caps = (locks & RDP_LOCK_CAPS) != 0;
 }
 
-/** Take the client's size. */
-int memdesk_resize(struct memdesk *d, uint32_t width, uint32_t height)
+/**
+ * Take the client's size and its scale, which the page is drawn at one size
+ * for and the state records.
+ */
+int memdesk_resize(struct memdesk *d, uint32_t width, uint32_t height, uint32_t scale)
 {
     int err = d->cap->ops->resize(d->cap, width, height);
 
     if (err)
         return err;
+    if (scale != d->scale && scale >= RDP_SCALE_NONE && scale <= RDP_SCALE_MAX) {
+        d->scale = scale;
+        save_state(d);
+    }
     draw_bar(d);
     draw_page(d);
     draw_help(d);

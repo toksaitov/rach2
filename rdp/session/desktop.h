@@ -22,7 +22,8 @@ struct rdp_desktop_ops {
     void (*unicode)(struct rdp_desktop *, uint32_t);
     void (*locks)(struct rdp_desktop *, uint32_t);
     void (*pointer)(struct rdp_desktop *, const struct rdp_msg_pointer *, int, int);
-    void (*resize)(struct rdp_desktop *, unsigned, unsigned);
+    /* Width, height and the scale in percent of RDP_SCALE_NONE. */
+    void (*resize)(struct rdp_desktop *, unsigned, unsigned, unsigned);
     void (*reset_input)(struct rdp_desktop *);
     /* The kinds, RDP_CLIP_*, that the desktop's programs copied. */
     uint32_t (*clipboard)(struct rdp_desktop *);

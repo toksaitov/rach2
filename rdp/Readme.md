@@ -116,7 +116,7 @@ With `-U auto`, [`udp/choice.c`](udp/choice.c) chooses. Each connection reports 
 * Drives ([MS-RDPEFS]): the disks the client announces, for a user with the `drives` permission. Printers, ports and smart cards are not taken.
 * Sound ([MS-RDPEA]): PCM at 48 kHz, two channels, 16 bits, to a client that plays it, in blocks of 60 ms, each sent when it is full. The session sends its sound in pieces of 20 ms and leaves out the silent ones, but for the three after a sound, which fill the block that holds the sound's end; so the end is heard at once, and a desktop at rest sends nothing.
 * Microphone ([MS-RDPEAI]): opened only for a user with the `microphone` permission, as PCM at 48 kHz, one channel, 16 bits.
-* Display control ([MS-RDPEDISP]): the client's primary monitor's size becomes the desktop's, its width rounded down to even; a side outside 200 to 8192 pixels leaves the size as it was.
+* Display control ([MS-RDPEDISP]): the client's primary monitor's size becomes the desktop's, its width rounded down to even; a side outside 200 to 8192 pixels leaves the size as it was. Its scale, 100 to 500 percent, from the logon and from each change, becomes the Xfce output's, so that a client at 200 percent sees the desktop's text at twice its size; the memory desktop is drawn at one scale.
 * Keyboard: the client's layout chooses the session's table, US English, Russian (0x0419) or Kyrgyz (0x0440), and characters an input method types arrive as Unicode.
 
 ### The client's files
