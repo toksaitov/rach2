@@ -19,6 +19,11 @@ struct fuse_fs {
     uint32_t uid, gid; /* mount owner, in the first user namespace */
     int allow_other;
     int default_permissions;
+    int sync_fs; /* the transport asks for SYNCFS, as virtiofs does */
+    /* Set once the daemon has answered ENOSYS to the request, which Linux
+     * then never sends again: an open or a directory's open needs no
+     * handle, and its release is not sent; a flush or a sync succeeds. */
+    int no_open, no_opendir, no_flush, no_fsync, no_fsyncdir;
 };
 
 struct fuse_node {
@@ -37,6 +42,7 @@ struct fuse_file {
     struct fuse_node *node;
     uint64_t fh;
     uint32_t flags, daemon_flags;
+    int no_release; /* opened without a request, so released without one */
     struct fuse_dir *dir;
 };
 

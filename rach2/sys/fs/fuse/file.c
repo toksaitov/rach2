@@ -17,15 +17,24 @@ struct fuse_dir {
     uint32_t count, cap;
 };
 
+/**
+ * Open a daemon handle with OPEN or OPENDIR. A daemon that answers ENOSYS
+ * needs no handle for any file, or any directory, of the mount: the open
+ * succeeds with handle 0 and no release, and the request is not sent again,
+ * as Linux's `fuse_file_open` treats it and libfuse's FUSE_CAP_NO_OPEN
+ * daemons expect.
+ */
 int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
 {
     struct fuse_node *n = node ? node : mnt->root;
+    struct fuse_fs *fs = n->fs;
     struct fuse_file *f;
     struct fuse_args args = {0};
     struct fuse_open_out out;
     uint32_t in[2] = {0, 0};
-    uint32_t op = n->type == FUSE_MODE_DIR ? FUSE_OPENDIR : FUSE_OPEN;
-    int rc = fuse_permission(n->fs);
+    int dir = n->type == FUSE_MODE_DIR;
+    int *none = dir ? &fs->no_opendir : &fs->no_open;
+    int rc = fuse_permission(fs);
 
     if (rc != 0) {
         return rc;
@@ -35,12 +44,21 @@ int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
         return -ENOMEM;
     }
     in[0] = (uint32_t)flags & ~FUSE_OPEN_PATH_FLAGS;
-    args.in = in;
-    args.len = sizeof(in);
-    args.out = &out;
-    args.min = sizeof(out);
-    args.max = sizeof(out);
-    rc = fuse_call(n->fs->conn, op, n->id, &args);
+    k_memset(&out, 0, sizeof(out));
+    rc = -ENOSYS;
+    if (!*none) {
+        args.in = in;
+        args.len = sizeof(in);
+        args.out = &out;
+        args.min = sizeof(out);
+        args.max = sizeof(out);
+        rc = fuse_call(fs->conn, dir ? FUSE_OPENDIR : FUSE_OPEN, n->id, &args);
+    }
+    if (rc == -ENOSYS) {
+        *none = 1;
+        f->no_release = 1;
+        rc = 0;
+    }
     if (rc < 0) {
         kfree(f);
         return rc;
@@ -66,7 +84,9 @@ void fuse_release(struct vfs_mount *mnt, void *handle)
     in.flags = f->flags;
     args.in = &in;
     args.len = sizeof(in);
-    fuse_call(f->node->fs->conn, op, f->node->id, &args);
+    if (!f->no_release) {
+        fuse_call(f->node->fs->conn, op, f->node->id, &args);
+    }
     fuse_dir_free(f);
     fuse_put(mnt, f->node);
     kfree(f);
@@ -214,14 +234,19 @@ int fuse_flush(struct vfs_mount *mnt, void *handle, const void *owner)
 
     (void)mnt;
     (void)owner;
-    if (f->node->type == FUSE_MODE_DIR || (f->daemon_flags & FUSE_OPEN_NOFLUSH)) {
+    if (f->node->type == FUSE_MODE_DIR || (f->daemon_flags & FUSE_OPEN_NOFLUSH) ||
+        f->node->fs->no_flush) {
         return 0;
     }
     in[0] = f->fh;
     args.in = in;
     args.len = sizeof(in);
     rc = fuse_call(f->node->fs->conn, FUSE_FLUSH, f->node->id, &args);
-    return rc == -ENOSYS ? 0 : rc;
+    if (rc == -ENOSYS) {
+        f->node->fs->no_flush = 1;
+        rc = 0;
+    }
+    return rc;
 }
 
 /** Send FSYNC or FSYNCDIR, with the data-only bit for fdatasync. */
@@ -232,16 +257,24 @@ static int sync_handle(struct fuse_file *f, uint32_t datasync)
         uint64_t fh;
         uint32_t flags, padding;
     } in;
-    uint32_t op = f->node->type == FUSE_MODE_DIR ? FUSE_FSYNCDIR : FUSE_FSYNC;
+    int dir = f->node->type == FUSE_MODE_DIR;
+    int *none = dir ? &f->node->fs->no_fsyncdir : &f->node->fs->no_fsync;
     int rc;
 
+    if (*none) {
+        return 0;
+    }
     in.fh = f->fh;
     in.flags = datasync;
     in.padding = 0;
     args.in = &in;
     args.len = sizeof(in);
-    rc = fuse_call(f->node->fs->conn, op, f->node->id, &args);
-    return rc == -ENOSYS ? 0 : rc;
+    rc = fuse_call(f->node->fs->conn, dir ? FUSE_FSYNCDIR : FUSE_FSYNC, f->node->id, &args);
+    if (rc == -ENOSYS) {
+        *none = 1;
+        rc = 0;
+    }
+    return rc;
 }
 
 int fuse_fsync(struct vfs_mount *mnt, void *handle)
