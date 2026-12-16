@@ -15,20 +15,23 @@
  * firmware's choice of partition sets, and then has the recovery pair. The
  * order is the whole of it, since the first call opens a menu that never
  * returns, so a file naming the recovery menu first would send every healthy
- * boot to recovery. It is checked on the file and not on the image because
- * grub-mkimage compresses what it embeds. What is required is the whole
- * command list and not the presence of its lines: GRUB takes `;` as a
- * command separator, so anything looking only for the expected lines would
- * pass a file whose first command sent every healthy machine to recovery.
+ * boot to recovery. It is checked on a file and not on the image because
+ * grub-mkimage compresses what it embeds: regen_grub.sh checks the copy of
+ * each file it embeds, and mkdisk_grub.sh the file itself. What is required
+ * is the whole command list and not the presence of its lines: GRUB takes
+ * `;` as a command separator, so anything looking only for the expected
+ * lines would pass a file whose first command sent every healthy machine to
+ * recovery.
  *
  * GRUB runs an embedded configuration with the parser of its rescue mode,
- * which has no `if` and no comments. A line that begins with `#` is run as
- * a command GRUB does not know, a quote mark in it opens a string that runs
- * on through the lines below, and a backslash at the end of a line joins the
- * next line to it. Either takes the commands below into a comment. So a
- * quote mark (`'` or `"`) or a line-end backslash anywhere in the file,
- * comments included, fails the check, and a commented-out command reads as
- * an absent one.
+ * which has no `if` and no comments. It prints an error for a line that
+ * begins with `#`, which is why regen_grub.sh embeds the files without their
+ * comment and blank lines. A quote mark opens a string that runs on through
+ * the lines below, and a backslash at the end of a line joins the next line
+ * to it. Either takes the commands below into the string. So a quote mark
+ * (`'` or `"`) or a line-end backslash anywhere in the file fails the check,
+ * comments included, so that a file passes only if it is safe to embed
+ * whole, and a commented-out command reads as an absent one.
  *
  * `cfgcheck sealednet ADDRESS PREFIX MASK GATEWAY SCRIPT` checks the
  * sealed disk's fixed address against the script that falls back to it.
