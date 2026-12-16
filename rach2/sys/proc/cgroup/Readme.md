@@ -17,4 +17,4 @@ The big kernel lock covers tree changes, process migration and controller file o
 
 ## Limits
 
-The hierarchy serves domain cgroups. The scheduler accounts total CPU runtime, including descendants. Resource policy is supplied by registered controllers.
+The hierarchy serves domain cgroups. The scheduler accounts total CPU runtime, including descendants. Resource policy is supplied by registered controllers: [the CPU, memory and process controllers and the freezer](../controllers/Readme.md), and [the device programs](../device-bpf/Readme.md).
