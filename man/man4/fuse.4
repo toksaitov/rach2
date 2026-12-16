@@ -320,7 +320,10 @@ unless the daemon takes
 then the kernel checks a change of one as on any file system, sends it with
 the ids of the connection's user namespace, and judges access by the mode
 bits and the access ACL the daemon keeps.
-A creation's mode goes less the caller's umask, and the umask goes with it.
+A creation's mode goes less the caller's umask, and the umask goes with it;
+a daemon that takes
+.Dv FUSE_DONT_MASK
+gets the mode as asked and applies that umask itself.
 .Xr fallocate 2
 goes to the daemon with
 .Dv FALLOC_FL_KEEP_SIZE ,
