@@ -144,6 +144,7 @@ void net_ns_gone(struct netns *ns)
     ip_loop_ns_gone(ns);
     net_unlock(flags);
     unix_ns_gone(ns);
+    netdev_ns_gone(ns);
 }
 
 /** Whether `s` is one of the sockets of `family` and `type` asked for, or

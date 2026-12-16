@@ -2823,7 +2823,7 @@ int devfs_open(const char *name, int flags)
         return refused;
     }
     if (name_eq(name, "ptmx")) {
-        return pty_open_master(flags);
+        return pty_open_master(0, flags);
     }
 
     if (dev->ops == NULL && name_eq(name, "tty")) {

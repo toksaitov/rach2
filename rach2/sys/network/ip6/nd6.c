@@ -352,7 +352,7 @@ static void if_set(struct netdev *nd, int key, int32_t value)
         if (value) {
             netdev_join6(nd, all_routers);
             ni->rs_left = 0;
-            for (i = 0; route6_at(i, &r);) {
+            for (i = 0; route6_at_in(nd->ns, i, &r);) {
                 if (r.ifindex == nd->index && r.learned && !ip6_is_unspecified(r.gw) &&
                     r.plen == 0 && ni->conf.v[ND6_ACCEPT_RA] != 2) {
                     route6_learn(nd, r.dst, 0, r.gw, r.metric, 0);

@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "family_id": "machine.cgroup2",
+  "summary": "The cgroup v2 hierarchy exercised by process 1 of a machine of its own",
+  "cases": [
+    {
+      "case_id": "machine.cgroup2.hierarchy",
+      "behavior": "cgroup2 mounted with nsdelegate keeps a service's worker and its thread in the group that clone3 started it in after its manager has gone, moves it whole, lets the user a subtree is delegated to move processes inside it and none across its edge, reports the group's population to a watch, and kills the group without its sibling",
+      "units": ["cgroup2", "tests/cases/machine/cgroup2_guest.c"],
+      "domain": "machine",
+      "architectures": ["i686", "x86_64"],
+      "workload": {"arguments": [], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}},
+      "execution": {"program": "soleinit_scenario", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "none", "cleanup": "libetude-case stops the machine, whose RAM root holds all the check makes, and removes the scratch directory on success"},
+      "steps": [
+        {"step_id": "boot", "stage": "boot", "machine": "guest", "does": "boot the RAM root whose /sbin/init is the check"},
+        {"step_id": "check", "stage": "execute", "machine": "guest", "does": "read the line that ends each part of the check, and wait for the power-off after the last"}
+      ],
+      "machines": [
+        {"machine_id": "guest", "qemu": {"kernel": "kernel", "initrd": "cgroup2-image", "disks": [], "cpu": "max", "processors": 2, "memory_bytes": 134217728, "firmware": "direct", "devices": [], "boot_options": []}, "console": "serial", "qmp": true, "helper": false}
+      ],
+      "assertions": [
+        {"assertion_id": "membership", "checks": "cgroup2 mounts with its magic; a process that clone3 starts into /service/leaf reads 0::/service/leaf from its own cgroup file; once it has exited, its forked worker is in cgroup.procs, and the worker's thread in cgroup.threads alone; the watch of the parent's cgroup.events sees it populated; a thread is refused a move of its own with EOPNOTSUPP, and a thread's ID written to cgroup.procs moves the whole process; and rmdir of the populated group is EBUSY", "source": "scenario"},
+        {"assertion_id": "delegation", "checks": "the user 1001, to whom /service and its cgroup.procs belong, makes a child group and moves itself there, and is refused with EACCES another user's process and a move of itself to the root", "source": "scenario"},
+        {"assertion_id": "kill", "checks": "a write of 1 to /service/cgroup.kill ends the worker in the group below by SIGKILL, the watch sees populated 0, the process in the sibling group lives on, and the emptied groups and the mount are removed", "source": "scenario"},
+        {"assertion_id": "power-off", "checks": "process 1 powers the machine off after its last check", "source": "scenario"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "stage", "kind": "step", "means": "a step of the manifest has ended", "limit": 2}],
+      "bounds": {"case": {"floor_us": 5000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 90000000, "ceiling_us": 300000000}, "stages": {"prepare": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}, "boot": {"floor_us": 1000000, "initial_us": 90000000, "ceiling_us": 300000000}, "cleanup": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 2000, "memory_bytes": 268435456, "disk_bytes": 16777216, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "cgroup2-image", "node": "images/cgroup2-test.krffs", "per_architecture": true},
+        {"name": "soleinit_scenario", "node": "tests/cases/machine/soleinit_scenario", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "none", "class": "boot", "reason": "the check is process 1 and powers the machine off"}
+    }
+  ]
+}

@@ -1,0 +1,68 @@
+.Dd December 16, 2026
+.Dt RACH2-LANGUAGE 1
+.Os
+.Sh NAME
+.Nm rach2-language
+.Nd choose the language of the desktop's menus
+.Sh SYNOPSIS
+.Nm
+.Nm
+.Fl -session
+.Sh DESCRIPTION
+.Nm
+belongs to the NixOS system, whose Settings menu starts it as
+.Dq Language .
+It shows English, Russian and Kyrgyz in a window, with the present
+language marked, and saves the one chosen as the account's language in
+AccountsService, where display managers keep it.
+The user needs no password for their own account.
+The running session keeps its language; the next login has the new one,
+and a second window says so.
+.Pp
+With
+.Fl -session
+it opens no window and prints the saved language as a line for
+.Xr sh 1 :
+an
+.Ic export
+of
+.Ev LANG
+and
+.Ev LANGUAGE .
+It prints nothing when the account has no saved language or has one that
+is not among the three, or when AccountsService does not answer.
+The desktop's launcher reads that line before it starts the compositor,
+so that every program and user service of the session has the language.
+.Pp
+The languages are:
+.Bl -column "ky_KG.UTF-8" "LANGUAGE" "Language"
+.It Ev LANG Ta Ev LANGUAGE Ta Language
+.It Li en_US.UTF-8 Ta Li en Ta English
+.It Li ru_RU.UTF-8 Ta Li ru Ta Russian
+.It Li ky_KG.UTF-8 Ta Li ky:ru Ta Kyrgyz
+.El
+.Pp
+A program with no Kyrgyz catalogue shows Russian, and one with neither
+shows English.
+.Sh ENVIRONMENT
+.Bl -tag -width Ds
+.It Ev LANG
+The language of the window's own words, and the one it marks when the
+account has no saved language.
+.El
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /etc/rach2/session.d/10-language
+the launcher's file that runs
+.Nm Fl -session
+.El
+.Sh EXIT STATUS
+.Nm
+exits 0 after it saved the language and, with
+.Fl -session ,
+in every case.
+It exits 1 when the window was closed without a choice or
+AccountsService did not save it, and 2 after a wrong command line.
+.Sh SEE ALSO
+.Xr zenity 1 ,
+.Xr desktop 7

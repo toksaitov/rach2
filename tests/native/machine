@@ -46,6 +46,7 @@ musl/saltnoent a processor without RDSEED and RDRAND, by QEMU's -cpu qemu64
 musl/sandboxmusl pivot_root, whose new root is a mount's root, as the test image's root is and a private root made by chroot is not
 musl/ndwatchmusl router advertisements sent on the card, eth0, and a second ndwatch on it, on a link of its own
 musl/vpnmusl routing rules and routes that take the traffic of the machine by its default route, and twenty TUNs, which a running machine's own connection would cross
+musl/netnsmusl TUNs made and moved in the machine's own namespace, beside the interfaces its connection uses
 musl/procfilesmusl the os-real applets with a held host connection and a known image size
 musl/isomusl /musl/isomusl.suid, a set-user-ID root copy that only the test image stages, and the machine's clock and host name set by the probe
 watchdogprobe the q35 watchdog case requires QMP watchdog pause; the Lenovo expiry has its own trial boot in task 78-1b

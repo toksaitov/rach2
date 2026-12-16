@@ -37,6 +37,7 @@
 #include "pathbuf.h"
 #include "procfs.h"
 #include "synthfs.h"
+#include "synthopt.h"
 #include "sysfs.h"
 #include "tmpfs.h"
 #include "../ipc/mqueue.h"
@@ -5986,6 +5987,7 @@ const struct vfs_type vfs_krffs_type = {"krffs", kfs_mount, &krffs_ops,     1, 0
 struct synth_node {
     struct vpath vp;
     struct pidns *pidns;       /* held by a proc mount root */
+    int pts;                   /* the instance a devpts mount root holds, or 0 */
     struct synth_node *parent; /* held by a process directory reached by name */
     int refs;                  /* the holds; the last put frees the record */
 };
@@ -6033,6 +6035,9 @@ static void synth_put(struct vfs_mount *mnt, void *node)
         if (n->pidns) {
             ns_put(&n->pidns->c);
         }
+        if (n->pts) {
+            pts_drop(n->pts);
+        }
         kfree(n);
     }
 }
@@ -6048,7 +6053,7 @@ static int synth_past_present(const struct vpath *vp)
     if (vp->pid != 0 && procfs_resolve_id(vp) < 0) {
         return 0;
     }
-    if (vp->pts_index >= 0 && !pty_get(vp->pts_index)) {
+    if (vp->pts_index >= 0 && !pts_node_at(vp->pts_index)) {
         return 0;
     }
     if (vp->name[0] != '\0' && devfs_stat(vp->name, 0, 0, 0) != 0) {
@@ -6086,6 +6091,34 @@ static void synth_made(const char *full, struct vpath *vp)
     } else if (id == -ENOTDIR) {
         vp->kind = VNODE_ENOENT;
     }
+}
+
+/**
+ * Classify `full` into `vp` (`synth_classify`) as a path of the mount of
+ * view `view`: a number in a devpts as that of its own slave, the ptmx of
+ * one as its own, and with subset=pid a name of /proc other than a
+ * process's as VNODE_ENOENT.
+ */
+static void synth_at(const struct synth_view *view, const char *full, struct vpath *vp)
+{
+    synth_classify(full, vp);
+    vp->view = *view;
+    if (vp->pts_index >= 0) {
+        vp->pts_index = pts_index_in(view->pts, vp->pts_index);
+        vp->kind = vp->pts_index < 0 ? VNODE_ENOENT : vp->kind;
+    } else if (view->pts && vp->name[0] != '\0') {
+        vp->kind = vp->kind == VNODE_DEV ? VNODE_PTS : vp->kind;
+        vp->pts_index = PTS_PTMX(view->pts);
+        vp->name[0] = '\0';
+    } else if (view->only_pids && full[0] == 'p' && full[4] == '/' &&
+               !synth_proc_of_pids(full + 5)) {
+        vp->kind = VNODE_ENOENT;
+    }
+}
+
+const struct synth_view *vfs_synth_view(const struct vfs_mount *mnt)
+{
+    return &((const struct synth_node *)vfs_mount_base(mnt)->root)->vp.view;
 }
 
 /** Whether the synthetic node `vp` is a link the walk follows to the object
@@ -6146,7 +6179,8 @@ static int synth_more(const char *p, const char *end)
  * (fs/proc/fd.c:145-161), before it follows a link and even when a later
  * lookup fails.
  */
-static int synth_link_part(uint32_t pidns_ino, char *full, uint32_t out, int more, void **node)
+static int synth_link_part(const struct synth_view *view, char *full, uint32_t out, int more,
+                           void **node)
 {
     struct vpath vp;
     int rc;
@@ -6155,8 +6189,7 @@ static int synth_link_part(uint32_t pidns_ino, char *full, uint32_t out, int mor
     if (!more && !path_under(full, "sys", 3)) {
         return 0;
     }
-    synth_classify(full, &vp);
-    vp.pidns_ino = pidns_ino;
+    synth_at(view, full, &vp);
     synth_made(full, &vp);
     rc = procfs_lookup_owner(&vp);
     if (rc != 0) {
@@ -6176,13 +6209,12 @@ static int synth_link_part(uint32_t pidns_ino, char *full, uint32_t out, int mor
 }
 
 /** Search a proc descriptor directory before looking up any child. */
-static int synth_search(uint32_t pidns_ino, char *full, uint32_t len, int use_real)
+static int synth_search(const struct synth_view *view, char *full, uint32_t len, int use_real)
 {
     struct vpath vp;
 
     full[len] = '\0';
-    synth_classify(full, &vp);
-    vp.pidns_ino = pidns_ino;
+    synth_at(view, full, &vp);
     if (vp.kind != VNODE_PROC_FD_DIR && vp.kind != VNODE_PROC_FDINFO_DIR) {
         return 0;
     }
@@ -6199,7 +6231,8 @@ struct synth_tail {
 };
 
 /** Enter a process directory by name, retaining the parent for dot-dot.
- * Return VFS_STEP with the new inode, zero for another kind, or an error. */
+ * Return VFS_STEP with the new inode, zero for another kind, or an error,
+ * -ENOENT for a process the mount hides. */
 static int proc_child(struct vfs_mount *mnt, void *parent, const char *full, int more, void **node)
 {
     struct vpath vp;
@@ -6207,8 +6240,7 @@ static int proc_child(struct vfs_mount *mnt, void *parent, const char *full, int
 
     if (mnt->type != &vfs_procfs_type)
         return 0;
-    synth_classify(full, &vp);
-    vp.pidns_ino = ((struct synth_node *)parent)->vp.pidns_ino;
+    synth_at(vfs_synth_view(mnt), full, &vp);
     if (synth_self_link(&vp))
         return 0;
     if (!synth_dir_of_proc(vp.kind)) {
@@ -6222,7 +6254,8 @@ static int proc_child(struct vfs_mount *mnt, void *parent, const char *full, int
             return -ENOTDIR;
         return 0;
     }
-    if (procfs_resolve_id(&vp) < 0)
+    rc = procfs_resolve_id(&vp);
+    if (rc < 0 || procfs_hides(&vp.view, rc, PROC_HIDE_INVISIBLE, 0))
         return -ENOENT;
     rc = synth_take(&vp, node);
     if (rc)
@@ -6233,13 +6266,12 @@ static int proc_child(struct vfs_mount *mnt, void *parent, const char *full, int
 }
 
 /** Finish a synthetic lookup by classifying the last name and holding it. */
-static int synth_final(char *full, uint32_t pidns_ino, void **node)
+static int synth_final(char *full, const struct synth_view *view, void **node)
 {
     struct vpath vp;
     int kind;
 
-    synth_classify(full, &vp);
-    vp.pidns_ino = pidns_ino;
+    synth_at(view, full, &vp);
     synth_made(full, &vp);
     kind = vp.kind;
     if (kind == VNODE_ENOENT) {
@@ -6289,7 +6321,7 @@ static int synth_rest(struct vfs_mount *mnt, const char *prefix, const struct sy
 {
     struct vfs_mount *deep;
     uint32_t plen = tail->root_len;
-    uint32_t pidns_ino = ((struct synth_node *)mount_base(mnt)->root)->vp.pidns_ino;
+    const struct synth_view *view = vfs_synth_view(mnt);
     uint32_t out;
     const char *p = tail->start;
     const char *end = tail->end;
@@ -6317,7 +6349,7 @@ static int synth_rest(struct vfs_mount *mnt, const char *prefix, const struct sy
         if (len == 0) {
             break;
         }
-        kind = synth_search(pidns_ino, full, out, tail->use_real);
+        kind = synth_search(view, full, out, tail->use_real);
         if (kind != 0) {
             goto done;
         }
@@ -6355,20 +6387,21 @@ static int synth_rest(struct vfs_mount *mnt, const char *prefix, const struct sy
         full[out] = '\0';
         kind = proc_child(mnt, tail->dir, full, synth_more(p, end), node);
         if (!kind)
-            kind = synth_link_part(pidns_ino, full, out, synth_more(p, end), node);
+            kind = synth_link_part(view, full, out, synth_more(p, end), node);
         if (kind != 0) {
             *left = p;
             goto done;
         }
     }
     full[out] = '\0';
-    kind = synth_final(full, pidns_ino, node);
+    kind = synth_final(full, view, node);
 done:
     path_buf_put(full);
     return kind;
 }
 
 static int synth_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st);
+static int synth_remount(struct vfs_mount *mnt, uint32_t flags, const char *options);
 
 /** The path of the root directory of the synthetic file system `mnt` shows,
  * as `synth_classify` takes it: "dev", "dev/pts" for a devpts mount, whose
@@ -6383,7 +6416,7 @@ static const char *synth_base(struct vfs_mount *mnt)
     if (base->type == &vfs_sysfs_type) {
         return "sys";
     }
-    return ((struct synth_node *)base->root)->vp.kind == VNODE_PTS_DIR ? "dev/pts" : "dev";
+    return base->type == &vfs_devpts_type ? "dev/pts" : "dev";
 }
 
 /* The longest path of a place within a synthetic file system, with its NUL,
@@ -6427,7 +6460,7 @@ static int synth_names(struct vfs_mount *mnt, const void *node, const char *inne
     if (synth_place(mnt, inner, path, sizeof(path)) != 0) {
         return 0;
     }
-    synth_classify(path, &b);
+    synth_at(vfs_synth_view(mnt), path, &b);
     return a->kind == b.kind && a->pid == b.pid && a->tid == b.tid && a->procfd == b.procfd &&
            a->procfile == b.procfile && a->pts_index == b.pts_index && a->sysent == b.sysent &&
            a->syskey == b.syskey && streq(a->name, b.name);
@@ -6651,7 +6684,8 @@ static int synth_dir_kind(int kind)
  * node and for a device that has gone. */
 static int synth_dev_getattr(const struct vpath *vp, struct vfs_stat *st)
 {
-    const struct pty *pt;
+    const struct pts_node *pt;
+    struct pts_numbers n;
     uint32_t ino = 0;
 
     switch (vp->kind) {
@@ -6673,15 +6707,16 @@ static int synth_dev_getattr(const struct vpath *vp, struct vfs_stat *st)
         }
         break;
     case VNODE_PTS:
-        pt = pty_get(vp->pts_index);
+        pt = pts_node_at(vp->pts_index);
         if (!pt) {
             return 0;
         }
         st->mode = 0020000u | (uint32_t)(pt->mode & 0777u);
         st->uid = pt->uid;
         st->gid = pt->gid;
-        st->rdev = (136u << 8) | (uint32_t)vp->pts_index;
-        ino = PTS_INO_BASE + (uint32_t)vp->pts_index;
+        pts_numbers_of(vp->pts_index, &n);
+        st->rdev = n.rdev;
+        ino = n.ino;
         break;
     default:
         return 0;
@@ -6923,7 +6958,7 @@ static const struct vfs_ops devfs_vops = {
     0, /* mknod */
     0, /* pin */
     0, /* unpin */
-    0, /* remount */
+    synth_remount,
     0, /* fallocate */
     0, /* fdatasync */
     0, /* lock_node */
@@ -6982,7 +7017,7 @@ static const struct vfs_ops procfs_vops = {
     0, /* mknod */
     0, /* pin */
     0, /* unpin */
-    0, /* remount */
+    synth_remount,
     0, /* fallocate */
     0, /* fdatasync */
     0, /* lock_node */
@@ -7041,7 +7076,7 @@ static const struct vfs_ops sysfs_vops = {
     0, /* mknod */
     0, /* pin */
     0, /* unpin */
-    0, /* remount */
+    synth_remount,
     0, /* fallocate */
     0, /* fdatasync */
     0, /* lock_node */
@@ -7069,73 +7104,149 @@ static const struct vfs_ops sysfs_vops = {
     0, /* umount_begin */
 };
 
-/** The constructor of a synthetic mount: its root is a node of the
- * namespace's own directory, whose name `options` has, held for the life of
- * the mount. 0, or -ENOMEM. */
-static int synth_mount_root(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags,
-                            const char *options)
+/** The constructor of a synthetic mount: its root is a node of the directory
+ * `dir` of the namespace, held for the life of the mount. 0, or -ENOMEM. */
+static int synth_mount_root(struct vfs_mount *mnt, const char *dir)
 {
     struct vpath vp;
 
-    (void)dev;
-    (void)flags;
-    synth_classify(options, &vp);
+    synth_classify(dir, &vp);
     return synth_take(&vp, &mnt->root);
 }
 
-/** The constructor of /dev, `synth_mount_root` for "dev". */
+/** The constructor of /dev and of a mount of devtmpfs, which shows the same
+ * devices, as on Linux. */
 static int devfs_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags,
                        const char *options)
 {
-    (void)options;
-    return synth_mount_root(mnt, dev, flags, "dev");
+    int rc = devtmpfs_options_take(options);
+
+    (void)dev;
+    (void)flags;
+    return rc != 0 ? rc : synth_mount_root(mnt, "dev");
 }
 
-/** The constructor of /proc, `synth_mount_root` for "proc". */
+/** The options of a mount of proc, for the mount tables. */
+static void procfs_show(const struct vfs_mount *mnt, vfs_option_emit emit, void *out)
+{
+    proc_options_emit(vfs_synth_view(mnt), emit, out);
+}
+
+/** The constructor of /proc, a view of the processes of the caller's PID
+ * namespace by the options `options`. */
 static int procfs_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags,
                         const char *options)
 {
-    int rc = synth_mount_root(mnt, dev, flags, "proc");
+    struct synth_view view;
+    struct synth_node *root;
+    int rc;
 
-    (void)options;
+    (void)dev;
+    (void)flags;
+    k_memset(&view, 0, sizeof(view));
+    rc = proc_options_take(options, &view);
+    rc = rc != 0 ? rc : synth_mount_root(mnt, "proc");
+    if (rc != 0) {
+        return rc;
+    }
+    root = mnt->root;
+    root->pidns = pidns_get(proc_pidns(current_proc));
+    view.pidns_ino = root->pidns->c.inum;
+    root->vp.view = view;
+    mnt->show_options = procfs_show;
+    return 0;
+}
+
+/** The constructor of /sys, which has no options, as on Linux. */
+static int sysfs_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags,
+                       const char *options)
+{
+    (void)dev;
+    (void)flags;
+    return options && *options ? -EINVAL : synth_mount_root(mnt, "sys");
+}
+
+/** The options of a mount of devpts, for the mount tables. */
+static void devpts_show(const struct vfs_mount *mnt, vfs_option_emit emit, void *out)
+{
+    devpts_options_emit(pts_options_of(vfs_synth_view(mnt)->pts), emit, out);
+}
+
+/** The constructor of a mount of devpts: a new instance with the options
+ * `options` (`pts_make`), which the mount's root holds. */
+static int devpts_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags,
+                        const char *options)
+{
+    struct pts_options o;
+    struct synth_node *root;
+    int rc = devpts_options_take(options, &o);
+    int id = rc != 0 ? rc : pts_make(&o);
+
+    (void)dev;
+    (void)flags;
+    if (id < 0) {
+        return id;
+    }
+    rc = synth_mount_root(mnt, "dev/pts");
+    if (rc != 0) {
+        pts_drop(id);
+        return rc;
+    }
+    root = mnt->root;
+    root->pts = id;
+    root->vp.view.pts = id;
+    mnt->show_options = devpts_show;
+    return 0;
+}
+
+/** The `remount` of the synthetic types: proc changes the options named, and
+ * devpts all of them, as on Linux. A path looked up before keeps the options
+ * of proc it was looked up with. */
+static int synth_remount(struct vfs_mount *mnt, uint32_t flags, const char *options)
+{
+    struct pts_options o;
+    int rc;
+
+    (void)flags;
+    if (mnt->type == &vfs_procfs_type) {
+        return proc_options_take(options, &((struct synth_node *)mnt->root)->vp.view);
+    }
+    if (mnt->type == &vfs_devfs_type) {
+        return devtmpfs_options_take(options);
+    }
+    if (mnt->type == &vfs_sysfs_type) {
+        return options && *options ? -EINVAL : 0;
+    }
+    rc = devpts_options_take(options, &o);
     if (rc == 0) {
-        struct synth_node *root = mnt->root;
-
-        root->pidns = pidns_get(proc_pidns(current_proc));
-        root->vp.pidns_ino = root->pidns->c.inum;
+        pts_options_set(vfs_synth_view(mnt)->pts, &o);
     }
     return rc;
 }
 
-/** The constructor of /sys, `synth_mount_root` for "sys". */
-static int sysfs_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags,
-                       const char *options)
+/** The `option` of sysfs, which has none. */
+static int sysfs_option(const char *key, const char *value)
 {
-    (void)options;
-    return synth_mount_root(mnt, dev, flags, "sys");
+    (void)key;
+    (void)value;
+    return -EINVAL;
 }
 
-/** Judge an option of proc: hidepid= with the value that hides nothing.
- * The others would hide processes or files, which this proc does not do. */
-static int proc_option(const char *key, const char *value)
-{
-    return streq(key, "hidepid") && value && (streq(value, "0") || streq(value, "off")) ? 0
-                                                                                        : -EINVAL;
-}
-
-const struct vfs_type vfs_devfs_type = {"devfs", devfs_mount, &devfs_vops,     0, 1, 0, 0, 0,
-                                        0,       0,           VFS_DIRECT_NONE, 0};
+const struct vfs_type vfs_devfs_type = {"devfs", devfs_mount,     &devfs_vops,    0, 1, 0, 0, 0, 0,
+                                        0,       VFS_DIRECT_NONE, devtmpfs_option};
+const struct vfs_type vfs_devpts_type = {"devpts", devpts_mount,    &devfs_vops,  0, 1, 0, 0, 0, 0,
+                                         0,        VFS_DIRECT_NONE, devpts_option};
 const struct vfs_type vfs_procfs_type = {"proc", procfs_mount,    &procfs_vops, 0, 1, 0, 0, 0, 0,
                                          0,      VFS_DIRECT_NONE, proc_option};
-const struct vfs_type vfs_sysfs_type = {"sysfs", sysfs_mount, &sysfs_vops,     0, 1, 0, 0, 0,
-                                        0,       0,           VFS_DIRECT_NONE, 0};
+const struct vfs_type vfs_sysfs_type = {"sysfs", sysfs_mount,     &sysfs_vops, 0, 1, 0, 0, 0, 0,
+                                        0,       VFS_DIRECT_NONE, sysfs_option};
 const struct vfs_type vfs_debugfs_type = {
     "debugfs", debugfs_mount, &debugfs_vops, 0, 1, 0, 0, 0, 0, 0, VFS_DIRECT_NONE, 0};
 
 const struct vpath *vfs_synth_vpath(struct vfs_mount *mnt, void *node)
 {
     if (mnt->type != &vfs_devfs_type && mnt->type != &vfs_procfs_type &&
-        mnt->type != &vfs_sysfs_type) {
+        mnt->type != &vfs_sysfs_type && mnt->type != &vfs_devpts_type) {
         return 0;
     }
     return &((struct synth_node *)node)->vp;
@@ -7258,7 +7369,7 @@ struct vfs_mount *vfs_kernel_mount(const struct vfs_type *type, void *root, uint
  * memfd_create, with no parent and no path, which nothing enters by name,
  * and whose root, mode 0555, stays empty, since its files have no names;
  * chroot to a /proc/PID/fdinfo makes that root the process's root. Then /sys,
- * read-only, nosuid, nodev and noexec, entered by name as /dev and /proc
+ * nosuid, nodev and noexec, entered by name as /dev and /proc
  * are, the mqueue file system at /dev/mqueue, which lists the first IPC
  * namespace's POSIX queues and is entered by its name in /dev as /dev/shm
  * is, and last debugfs, nosuid, nodev and noexec, entered from /sys's root
@@ -7273,8 +7384,7 @@ static void install_permanent(void)
     install(4, &vfs_tmpfs_type, "", "", 0, "mode=0555,size=0,nr_inodes=0");
     mounts[4]->flags = VFS_MS_NOSUID | VFS_MS_NODEV;
     install(5, &vfs_sysfs_type, "/sys", "sysfs", mounts[0], 0);
-    mounts[5]->flags = VFS_MS_RDONLY | VFS_MS_NOSUID | VFS_MS_NODEV | VFS_MS_NOEXEC;
-    mounts[5]->mnt_rdonly = 1;
+    mounts[5]->flags = VFS_MS_NOSUID | VFS_MS_NODEV | VFS_MS_NOEXEC;
     install(6, &vfs_mqueue_type, "/dev/mqueue", "mqueue", mounts[1], 0);
     mounts[6]->flags = VFS_MS_NOSUID | VFS_MS_NODEV | VFS_MS_NOEXEC;
     install(7, &vfs_debugfs_type, "/sys/kernel/debug", "debugfs", mounts[5], 0);
@@ -7449,15 +7559,16 @@ int vfs_root_over_image(const struct vfs_type *type, struct block_device *dev, c
 /* mount(2) and umount2(2). */
 
 /* The built-in types of `mount_types`. */
-#define VFS_BUILTIN_TYPES 8
+#define VFS_BUILTIN_TYPES 10
 
 /* The types mount(2) finds by name, in the order /proc/filesystems lists
  * them: the built-in ones, then those registered (`vfs_register_type`). The
- * root's adapter and the synthetic types are not here: `vfs_do_mount` takes
- * the name "proc" itself, and nothing mounts the others by name. */
+ * root's adapter, proc and /dev's type are not here: `mount_type_named`
+ * takes the names proc and devtmpfs itself. */
 static const struct vfs_type *mount_types[VFS_BUILTIN_TYPES + VFS_REGISTERED_TYPES] = {
     &vfs_vfat_type,  &vfs_exfat_type,  &vfs_ext2_type,    &vfs_krffs_volume_type,
-    &vfs_tmpfs_type, &vfs_mqueue_type, &vfs_debugfs_type, &vfs_pstore_type};
+    &vfs_tmpfs_type, &vfs_mqueue_type, &vfs_debugfs_type, &vfs_pstore_type,
+    &vfs_sysfs_type, &vfs_devpts_type};
 
 /* The entries of `mount_types` in use. */
 static int mount_type_count = VFS_BUILTIN_TYPES;
@@ -7476,6 +7587,14 @@ static const struct vfs_type *type_named(const char *name)
     return 0;
 }
 
+/** The type mount(2) names `name`, or NULL. */
+static const struct vfs_type *mount_type_named(const char *name)
+{
+    return streq(name, "proc")       ? &vfs_procfs_type
+           : streq(name, "devtmpfs") ? &vfs_devfs_type
+                                     : type_named(name);
+}
+
 const struct vfs_type *vfs_type_at(int idx)
 {
     if (idx < 0 || idx >= VFS_MOUNT_TYPES) {
@@ -7486,7 +7605,7 @@ const struct vfs_type *vfs_type_at(int idx)
 
 int vfs_register_type(const struct vfs_type *type)
 {
-    if (type_named(type->name) || streq(type->name, "proc") || streq(type->name, "devpts")) {
+    if (mount_type_named(type->name)) {
         return -EEXIST;
     }
     if (mount_type_count >= VFS_BUILTIN_TYPES + VFS_REGISTERED_TYPES) {
@@ -7969,13 +8088,6 @@ static void mount_unplace(struct vfs_mount *m)
     mount_release(m);
 }
 
-/* What mount(2) makes of a type's name: the type, and for devpts, a mount of
- * the type of /dev, the directory of it that is the mount's root. */
-struct mount_kind {
-    const struct vfs_type *type;
-    const char *root; /* or NULL for the type's own constructor */
-};
-
 /** Stop at the walk gate's WALK_GATE_HANDOFF, for a mount or a bind that
  * has the walks of its target on `mnt` and has not yet taken its cover
  * lock, unless the walk keeps the mount's namespace lock, as `walk_taken`
@@ -7993,7 +8105,7 @@ static void mount_gate(const struct vfs_mount *mnt)
 struct mount_ask {
     const char *source;
     const char *target;
-    const struct mount_kind *kind;
+    const struct vfs_type *type;
     const char *options;
     char *real;
     char *canon;
@@ -8005,7 +8117,7 @@ struct mount_ask {
 static int mount_sourced(const struct mount_ask *ask, struct vfs_mount *parent, void *covered,
                          uint32_t *flags, struct vfs_mount **made)
 {
-    const struct vfs_type *t = ask->kind->type;
+    const struct vfs_type *t = ask->type;
     block_device_t *dev;
     struct vfs_mount *m;
     int claim;
@@ -8043,15 +8155,13 @@ static int mount_begin(const struct mount_ask *ask, struct vfs_ref *tref, int na
 
 /** Run the constructor of the mount `m`, a record of `mount_sourced`: 0, or
  * an errno with `m` let go of. */
-static int mount_construct(struct vfs_mount *m, const struct mount_kind *k, uint32_t flags,
-                           const char *options)
+static int mount_construct(struct vfs_mount *m, uint32_t flags, const char *options)
 {
     int rc;
 
     sleep_lock_take(&m->ns);
-    rc = k->root ? synth_mount_root(m, m->dev, flags, k->root)
-                 : k->type->mount(m, m->dev, flags, options);
-    if (rc == 0 && k->type == &vfs_debugfs_type) {
+    rc = m->type->mount(m, m->dev, flags, options);
+    if (rc == 0 && m->type == &vfs_debugfs_type) {
         m->bind_of = mounts[7];
         m->bind_root = vfs_text_root;
         vfs_mount_get(m->bind_of);
@@ -8142,37 +8252,28 @@ again:
         node_put(tref.mnt, tref.node);
     }
     vfs_leave(tref.mnt);
-    rc = mount_construct(m, ask->kind, flags, ask->options);
+    rc = mount_construct(m, flags, ask->options);
     if (rc == 0) {
         walk_gate(WALK_GATE_EFFECT);
         rc = vfs_tree_attach(m);
     }
     if (rc == 0) {
         klog(KLOG_INFO, "vfs", "mounted: %s on %s (%s%s)", log_path(ask->source),
-             log_path(ask->canon), ask->kind->type->name,
-             (flags & VFS_MS_RDONLY) ? ", read-only" : "");
+             log_path(ask->canon), ask->type->name, (flags & VFS_MS_RDONLY) ? ", read-only" : "");
     }
     return rc;
-}
-
-/** The type mount(2) names `name`, in `*k`; 0 when there is none. */
-static int mount_kind_named(const char *name, struct mount_kind *k)
-{
-    k->root = streq(name, "devpts") ? "dev/pts" : NULL;
-    k->type = streq(name, "proc") ? &vfs_procfs_type : k->root ? &vfs_devfs_type : type_named(name);
-    return k->type != NULL;
 }
 
 int vfs_do_mount(const char *source, const char *target, const char *type, uint32_t flags,
                  const char *options)
 {
     struct fd_kept *kept = NULL;
-    struct mount_kind k;
     struct mount_ask ask;
     char *pages;
     int rc;
 
-    if (!mount_kind_named(type, &k)) {
+    ask.type = mount_type_named(type);
+    if (!ask.type) {
         return -ENODEV;
     }
     if (flags & ~VFS_MS_KNOWN) {
@@ -8184,7 +8285,6 @@ int vfs_do_mount(const char *source, const char *target, const char *type, uint3
     }
     ask.source = source;
     ask.target = target;
-    ask.kind = &k;
     ask.options = options;
     ask.real = pages;
     ask.canon = pages + VFS_PATH_MAX;
@@ -8196,12 +8296,12 @@ int vfs_do_mount(const char *source, const char *target, const char *type, uint3
 
 int vfs_type_options(const char *type, int (**option)(const char *key, const char *value))
 {
-    struct mount_kind k;
+    const struct vfs_type *t = mount_type_named(type);
 
-    if (!mount_kind_named(type, &k)) {
+    if (!t) {
         return -ENODEV;
     }
-    *option = k.type->option;
+    *option = t->option;
     return 0;
 }
 
@@ -8209,23 +8309,22 @@ int vfs_fs_make(const char *type, const char *source, uint32_t flags, const char
                 struct vfs_mount **base)
 {
     char top[] = "/";
-    struct mount_kind k;
     struct mount_ask ask;
     struct vfs_mount *m;
     int rc;
 
-    if (!mount_kind_named(type, &k)) {
+    ask.type = mount_type_named(type);
+    if (!ask.type) {
         return -ENODEV;
     }
     ask.source = source;
     ask.target = NULL;
-    ask.kind = &k;
     ask.options = options;
     ask.real = NULL;
     ask.canon = top;
     rc = mount_sourced(&ask, NULL, NULL, &flags, &m);
     if (rc == 0) {
-        rc = mount_construct(m, &k, flags, options);
+        rc = mount_construct(m, flags, options);
     }
     if (rc != 0) {
         return rc;
@@ -8235,6 +8334,21 @@ int vfs_fs_make(const char *type, const char *source, uint32_t flags, const char
     mount_state_set(m, VFS_ACTIVE);
     *base = m;
     return 0;
+}
+
+int vfs_pts_beside(const struct vfs_ref *dir)
+{
+    struct vfs_ref at;
+    int id = 0;
+
+    if (vfs_resolve(dir, "pts", VFS_WALK_NOFOLLOW, &at, NULL, 0) != 0) {
+        return 0;
+    }
+    if (mount_base(at.mnt)->type == &vfs_devpts_type && at.node == at.mnt->root) {
+        id = vfs_synth_view(at.mnt)->pts;
+    }
+    vfs_ref_release(&at);
+    return id;
 }
 
 struct vfs_mount *vfs_fs_pick(struct vfs_mount *m)

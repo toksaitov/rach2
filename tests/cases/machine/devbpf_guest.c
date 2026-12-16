@@ -439,6 +439,7 @@ int main(int argc, char **argv)
     check(query(sub, F_QUERY_EFFECTIVE, &id2, NULL) == 1 && id2 == id,
           "the child group's effective program is the parent's");
     check(probe(CG, 0, 0) == (CAN_NULL | CAN_ZERO), "the root is not limited");
+    dprintf(1, "devbpf: rule passed\n");
 
     /* Replace the rule, as runc does on an update, and drop the descriptors:
      * the attachment holds the program. */
@@ -450,12 +451,14 @@ int main(int argc, char **argv)
     close(rule);
     check(probe(CTR, 0, 0) == CAN_ZERO, "refuse /dev/null after the replacement");
     check(probe(CTR, 1000, 1) == CAN_ZERO, "the replacement holds after exec and a new user");
+    dprintf(1, "devbpf: replacement passed\n");
 
     /* A child group's own program adds to the parent's. */
     check(attach(BPF_PROG_ATTACH, sub, deny, F_ALLOW_MULTI, -1) == 0, "attach to the child");
     check(query(sub, F_QUERY_EFFECTIVE, NULL, NULL) == 2, "two effective programs in the child");
     check(probe(SUB, 0, 0) == 0, "the child's program refuses all");
     check(probe(CTR, 0, 0) == CAN_ZERO, "the child's program leaves the parent alone");
+    dprintf(1, "devbpf: child passed\n");
 
     /* Detach as systemd does. */
     check(attach(BPF_PROG_DETACH, ctr, zero, 0, -1) == 0, "detach the rule");

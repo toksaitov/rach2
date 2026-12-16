@@ -933,6 +933,7 @@ LIFECYCLE_SCENARIOS = build/tests/cases/machine/acpi_scenario \
                       build/tests/cases/machine/levels_scenario \
                       build/tests/cases/machine/mixerkept_scenario \
                       build/tests/cases/machine/mount_scenario \
+                      build/tests/cases/machine/nixinit_scenario \
                       build/tests/cases/machine/panic_scenario \
                       build/tests/cases/machine/parts_scenario \
                       build/tests/cases/machine/punch_scenario \
@@ -942,6 +943,7 @@ LIFECYCLE_SCENARIOS = build/tests/cases/machine/acpi_scenario \
                       build/tests/cases/machine/selfbuild_scenario \
                       build/tests/cases/machine/servicelog_scenario \
                       build/tests/cases/machine/shutdown_scenario \
+                      build/tests/cases/machine/soleinit_scenario \
                       build/tests/cases/machine/vblk_scenario \
                       build/tests/cases/machine/watchdog_scenario \
                       build/tests/cases/machine/smp_scenario
@@ -1004,6 +1006,7 @@ NET_SCENARIOS = build/tests/cases/machine/d3d_scenario build/tests/cases/machine
                 build/tests/cases/machine/zoom_scenario \
                 build/tests/cases/machine/obs_scenario \
                 build/tests/cases/machine/steam_scenario \
+                build/tests/cases/machine/tailscale_scenario \
                 build/tests/cases/machine/i915fake_scenario \
                 build/tests/cases/machine/diskdiag_scenario \
                 build/tests/cases/machine/ssh_scenario build/tests/cases/machine/e1000_scenario \
@@ -1249,11 +1252,13 @@ tools/etude/guest: $(LIBC_STAMP)
 # for x86-64 alone, so it is no part of BASE_DIRS, which build for either
 # architecture: `make ARCH=x86_64 nix-init`. Its sub-make refuses any other
 # ARCH, before which nothing of that architecture is built for it.
+NIXINIT_BIN = $(ARCH_BUILD)/nix-init/nix-init
 .PHONY: nix-init
+nix-init: $(NIXINIT_BIN)
 ifeq ($(ARCH),x86_64)
-nix-init: $(LIBC_STAMP) $(MUSL_OUTPUTS)
+$(NIXINIT_BIN): $(LIBC_STAMP) $(MUSL_OUTPUTS)
 endif
-nix-init: | preflight
+$(NIXINIT_BIN): ask-the-sub-make | preflight
 	@echo "nix-init: building"
 	@$(MAKE) --no-print-directory -C utils/nix-init
 
@@ -2020,7 +2025,9 @@ COLLECTION_TOOLS = build/tests/cases/host/host_checks_scenario \
     build/tests/cases/host/host_scripts_scenario build/tests/cases/host/family_scenario \
     build/tests/cases/host/style build/tests/cases/host/usbchecks \
     build/tests/cases/host/krffscheck build/tests/cases/host/pure64check \
-    build/tests/cases/host/esctest2 build/tests/cases/machine/agent_server \
+    build/tests/cases/host/esctest2 build/tests/cases/host/rdptcp \
+    build/tests/cases/host/nixboot \
+    build/tests/cases/machine/agent_server \
     build/tests/cases/gnu/sntpserver build/tests/system/fakeapi_test \
     build/tests/cases/netguest/nettput-host \
     build/tools/dev/native-deploy $(ARCH_BUILD)/tests/cases/host/image-channel-fixture \

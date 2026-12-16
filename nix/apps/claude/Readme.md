@@ -6,8 +6,10 @@ The module starts Anthropic's Linux beta, build 19.28495.1 for Debian amd64, in 
 
 Open Claude from the Accessories menu. The `claude:` scheme returns the browser's sign-in to the desktop app. The bundled app translations include Russian. Kyrgyz is absent from the bundle.
 
+Claude keeps the key of its stored cookies in the session's keyring. The login window unlocks the account's login keyring, or creates it at the first login ([the login](../../Readme.md#the-login)). A session that logged in without a password, such as the reference's automatic login, has none: Claude's first start makes gnome-keyring ask for a new keyring's password, and Claude's window stays white until the program is killed, even once the prompt is answered ([upstream](../../../dev-log/92-apps/upstream.md#claude-desktop-stays-blank-after-the-keyring-prompt-of-its-first-start)). Its next start finds the keyring and draws.
+
 ## Tests
 
-Run `sh ../prove-assistant.sh claude-desktop` in a disposable graphical login. It launches the menu entry, checks the scheme registration, opens a local test link through it and starts the app again. Observe the window each time. The real callback, attaching a file with the chooser and reopening a conversation require the owner's sign-in. Use a scratch text file for the attachment.
+Run `sh ../prove-assistant.sh claude-desktop` in a disposable graphical login from the login window. It launches the menu entry, checks the scheme registration, opens a local test link through it and starts the app again. Observe the window each time. The real callback, attaching a file with the chooser and reopening a conversation require the owner's sign-in. Use a scratch text file for the attachment.
 
-The Linux guest registered the `claude:` handler and created local state. The window stayed blank after a restart, on both Wayland and Xwayland. A separate request to `https://claude.ai/login` from the guest returned an HTTP 403 challenge. The sign-in window and authenticated cases are pending.
+In the Linux guest, logged in through the login window, Claude's first start drew its welcome page with no prompt, and Get started showed its Sign In window, with Google and email, from claude.ai. After a log out and a new login it read its key from the login keyring and drew the welcome page again. The `claude:` handler is registered. The sign-in itself and the cases after it wait for the owner's sign-in on the Lenovo.

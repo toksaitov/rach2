@@ -93,6 +93,10 @@ stress-ahci|qemu|full
 default|qemu|core
 stress|qemu|full
 procfiles|qemu|full
+cgroup2|qemu|core
+devbpf|qemu|core
+nix-init|qemu,mke2fs|full||512|x86_64
+nix-boot|qemu,python3,mke2fs,debugfs,e2fsck,sfdisk|full||1280|x86_64
 bigmem|qemu|full||8320|x86_64
 memory|qemu|core||4096
 parts|qemu,mformat,mtype|core
@@ -104,6 +108,7 @@ smp|qemu|full||640
 clock|qemu|full||384|x86_64
 host|qemu|full||384
 esctest2|python3|full||512
+rdp|openssl,cmake,ninja,pkg-config,patch|full||512
 noentropy|qemu|full
 shutdown|qemu|full
 fatwrite|qemu,mformat,mcopy,mdir|core
@@ -127,6 +132,7 @@ etudeexec|qemu|full||512
 login|qemu|core
 man|qemu|core
 metal|qemu,ssh,mformat,mcopy,mmd,mke2fs,debugfs,e2fsck,python3|core
+tailscale|qemu,mformat|full||1024
 bootline|qemu,mke2fs|full
 servicelog|qemu,mke2fs|full
 acpid|qemu|full

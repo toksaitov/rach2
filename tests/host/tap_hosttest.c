@@ -248,6 +248,12 @@ int net_ns_seen(void)
     return !k.other_ns;
 }
 
+/** The model has only the first network namespace, NULL. */
+const struct netns *net_ns_here(void)
+{
+    return 0;
+}
+
 /** Every call of the test is native. */
 int in_compat_syscall(void)
 {

@@ -622,7 +622,7 @@ int procfs_resolve_pid(int pid, uint32_t pidns_ino)
 
 int procfs_resolve_id(const struct vpath *vp)
 {
-    int pid = procfs_resolve_pid(vp->pid, vp->pidns_ino);
+    int pid = procfs_resolve_pid(vp->pid, vp->view.pidns_ino);
     process_t *p;
     process_t *t;
 
@@ -631,9 +631,9 @@ int procfs_resolve_id(const struct vpath *vp)
     }
     p = get_process((uint32_t)pid);
     if (vp->tid == SYNTH_PID_SELF) {
-        t = procfs_pid_number(current_proc->pid, vp->pidns_ino) ? current_proc : NULL;
+        t = procfs_pid_number(current_proc->pid, vp->view.pidns_ino) ? current_proc : NULL;
     } else {
-        int tid = procfs_resolve_pid(vp->tid, vp->pidns_ino);
+        int tid = procfs_resolve_pid(vp->tid, vp->view.pidns_ino);
 
         t = tid > 0 ? get_process((uint32_t)tid) : NULL;
     }
@@ -1037,6 +1037,15 @@ int procfs_may_read_as(int pid, int use_real)
     return p && procfs_may_trace(p, use_real);
 }
 
+int procfs_hides(const struct synth_view *v, int pid, uint32_t least, int use_real)
+{
+    if (v->hidepid < least ||
+        (v->hidepid != PROC_HIDE_PTRACEABLE && inode_in_group(v->hide_gid, use_real))) {
+        return 0;
+    }
+    return !procfs_may_read_as(pid, use_real);
+}
+
 int procfs_held_pid(const struct synth_owner *own)
 {
     process_t *p = own->kept ? procfs_proc(own->node[2]) : NULL;
@@ -1059,9 +1068,9 @@ int procfs_dir_coords(const struct synth_dir *sd, int *pid, int *tid)
     if (id < 0) {
         return -ENOENT;
     }
-    *pid = (int)procfs_pid_number((uint32_t)(*tid ? sd->own.node[3] : id), sd->pidns_ino);
+    *pid = (int)procfs_pid_number((uint32_t)(*tid ? sd->own.node[3] : id), sd->view.pidns_ino);
     if (*tid) {
-        *tid = (int)procfs_pid_number((uint32_t)id, sd->pidns_ino);
+        *tid = (int)procfs_pid_number((uint32_t)id, sd->view.pidns_ino);
     }
     return *pid && (!sd->tid || *tid) ? 0 : -ENOENT;
 }
@@ -1429,7 +1438,7 @@ static int self_put_u32(char *buf, int cap, int n, uint32_t v)
 int procfs_readlink_self(const struct vpath *vp, char *buf, int cap)
 {
     int which = synth_self_link(vp);
-    int pid = procfs_resolve_pid(SYNTH_PID_SELF, vp->pidns_ino);
+    int pid = procfs_resolve_pid(SYNTH_PID_SELF, vp->view.pidns_ino);
     uint32_t tgid, tid;
     int n;
 
@@ -1439,10 +1448,10 @@ int procfs_readlink_self(const struct vpath *vp, char *buf, int cap)
     if (pid < 0) {
         return -ENOENT;
     }
-    tgid = procfs_pid_number((uint32_t)pid, vp->pidns_ino);
+    tgid = procfs_pid_number((uint32_t)pid, vp->view.pidns_ino);
     n = self_put_u32(buf, cap, 0, tgid);
     if (which == 2) {
-        tid = procfs_pid_number(current_proc->pid, vp->pidns_ino);
+        tid = procfs_pid_number(current_proc->pid, vp->view.pidns_ino);
         if (tid == 0) {
             return -ENOENT;
         }
@@ -1583,7 +1592,7 @@ static int procfs_fd_target(const fd_entry_t *e, struct vfs_ref *out, struct syn
         out->node = e->ofd->synth_node;
         return 0;
     }
-    if (sd->pidns_ino && e->ofd) {
+    if (sd->view.pidns_ino && e->ofd) {
         out->mnt = e->ofd->synth_mnt;
     }
     return 1;
@@ -3838,10 +3847,10 @@ static void proc_file_target(struct procfs_text *t, const fd_entry_t *e)
     }
     ap_str(t, "/proc/");
     if (pf->origin_task != 0) {
-        ap_u32(t, procfs_pid_number((uint32_t)pf->origin_task, pf->vp.pidns_ino));
+        ap_u32(t, procfs_pid_number((uint32_t)pf->origin_task, pf->vp.view.pidns_ino));
         ap_str(t, "/task/");
     }
-    ap_u32(t, procfs_pid_number((uint32_t)pf->origin_pid, pf->vp.pidns_ino));
+    ap_u32(t, procfs_pid_number((uint32_t)pf->origin_pid, pf->vp.view.pidns_ino));
     ap_ch(t, '/');
     ap_str(t, procfs_pid_file_name(pf->origin_file));
 }
@@ -3899,7 +3908,7 @@ int procfs_readlink_fd(int pid, int fd, char *buf, int cap)
     }
     case FD_TYPE_PTS:
         ap_str(t, "/dev/pts/");
-        ap_int(t, pty_slave_index(e));
+        ap_int(t, PTS_NUMBER(pty_slave_index(e)));
         break;
     case FD_TYPE_PTM:
         ap_str(t, "/dev/ptmx");
@@ -3958,9 +3967,9 @@ int procfs_readlink_fd(int pid, int fd, char *buf, int cap)
  * listed once, by its leader; the ids of its other threads are not listed,
  * as on Linux, though /proc/<tid> still opens. The idle process, pid 0, is
  * not listed, as Linux lists no pid 0, nor is a process outside the
- * mount's PID namespace.
+ * mount's PID namespace or one the mount hides.
  */
-int procfs_nth_pid(int n, uint32_t pidns_ino)
+int procfs_nth_pid(int n, const struct synth_view *v)
 {
     const process_t *p;
     int seen = 0;
@@ -3969,11 +3978,12 @@ int procfs_nth_pid(int n, uint32_t pidns_ino)
         return -1;
     }
     for (p = proc_list; p; p = p->next) {
-        if (p->pid != p->tgid || p == proc_idle || procfs_pid_number(p->pid, pidns_ino) == 0) {
+        if (p->pid != p->tgid || p == proc_idle || procfs_pid_number(p->pid, v->pidns_ino) == 0 ||
+            procfs_hides(v, (int)p->pid, PROC_HIDE_INVISIBLE, 0)) {
             continue;
         }
         if (seen == n) {
-            return (int)procfs_pid_number(p->pid, pidns_ino);
+            return (int)procfs_pid_number(p->pid, v->pidns_ino);
         }
         seen++;
     }
@@ -4447,7 +4457,7 @@ static int procfs_gen_netdev(struct procfs_text *t)
               " face |bytes    packets errs drop fifo frame compressed multicast|"
               "bytes    packets errs drop fifo colls carrier compressed\n");
     for (i = 0; i < netdev_seen_count(); i++) {
-        const struct netdev *nd = netdev_at(i);
+        const struct netdev *nd = netdev_seen_at(i);
         struct netdev_counters card = {0, 0, 0, 0, 0, 0, 0};
         uint64_t v[7]; /* the interface's counts, as netdev.h orders them */
         uint32_t flags;
@@ -5660,6 +5670,9 @@ uint32_t procfs_mount_dev(int i, const struct vfs_mount *m)
     if (m->type == &vfs_sysfs_type) {
         return SYSFS_FSID;
     }
+    if (m->type == &vfs_devpts_type) {
+        return pts_dev(vfs_synth_view(m)->pts);
+    }
     return 0x10u + (uint32_t)i;
 }
 
@@ -6170,10 +6183,11 @@ static int procfs_gen_loop(struct procfs_text *t)
     return t->nomem ? -1 : t->len;
 }
 
-/* The types /proc/filesystems lists ahead of those mount(2) accepts. */
-static const char *const procfs_fixed_types[] = {"devfs", "proc"};
+/* The types /proc/filesystems lists ahead of those of `vfs_type_at`:
+ * /dev's, which mount(2) takes by Linux's name for it, devtmpfs, and proc. */
+static const char *const procfs_fixed_types[] = {"devfs", "proc", "devtmpfs"};
 
-/** The types /proc/filesystems lists: devfs and proc, then every type
+/** The types /proc/filesystems lists: the fixed ones, then every other type
  * mount(2) accepts (`vfs_type_at`), KRFFS volumes among them. The type of
  * the KRFFS root is not among them: the root is an image the kernel maps,
  * which mount(2) does not place. */
@@ -6298,8 +6312,8 @@ static void ap_route(struct procfs_text *t, const struct netdev_rt *r)
     int i;
 
     for (i = 0; i < netdev_seen_count(); i++) {
-        if (netdev_at(i)->index == r->ifindex) {
-            ap_str(t, netdev_at(i)->name);
+        if (netdev_seen_at(i)->index == r->ifindex) {
+            ap_str(t, netdev_seen_at(i)->name);
         }
     }
     ap_ch(t, '\t');
@@ -6327,18 +6341,32 @@ static int procfs_gen_netroute(struct procfs_text *t)
     for (i = 0; i <= netdev_seen_count(); i++) {
         for (kind = NETDEV_RT_DEFAULT; kind >= NETDEV_RT_LINK; kind--) {
             for (n = 0; i < netdev_seen_count() && netdev_route_at(n, &r); n++) {
-                if (r.ifindex == netdev_at(i)->index && r.kind == kind) {
+                if (r.ifindex == netdev_seen_at(i)->index && r.kind == kind) {
                     ap_route(t, &r);
                 }
             }
         }
     }
-    for (n = 0; net_ns_seen() && netdev_route_at(n, &r); n++) {
+    for (n = 0; netdev_route_at(n, &r); n++) {
         if (r.kind == NETDEV_RT_ADDED) {
             ap_route(t, &r);
         }
     }
     return t->len;
+}
+
+/** Whether the ARP row's interface name `iface` is that of an interface of
+ * the caller's network namespace. */
+static int arp_seen(const char *iface)
+{
+    int i;
+
+    for (i = 0; i < netdev_seen_count(); i++) {
+        if (netdev_seen_at(i)->name == iface) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /**
@@ -6358,8 +6386,11 @@ static int procfs_gen_netarp(struct procfs_text *t)
     int n, i, b, start;
 
     ap_str(t, PROCFS_NETARP_HEADER);
-    n = net_ns_seen() ? arp_snapshot(rows, ARP_CACHE_SIZE) : 0;
+    n = arp_snapshot(rows, ARP_CACHE_SIZE);
     for (i = 0; i < n; i++) {
+        if (!arp_seen(rows[i].iface)) {
+            continue;
+        }
         start = t->len;
         ap_ip_dotted(t, rows[i].ip);
         while (t->len - start < 16 && !t->nomem) {
@@ -6959,8 +6990,8 @@ static void ap_ifname8(struct procfs_text *t, int index)
     int i;
 
     for (i = 0; i < netdev_seen_count(); i++) {
-        if (netdev_at(i) && netdev_at(i)->index == index) {
-            name = netdev_at(i)->name;
+        if (netdev_seen_at(i) && netdev_seen_at(i)->index == index) {
+            name = netdev_seen_at(i)->name;
         }
     }
     for (i = (int)k_strlen(name); i < 8; i++) {
@@ -6984,7 +7015,7 @@ static int procfs_gen_netifinet6(struct procfs_text *t)
     int i, k, more;
 
     for (i = 0; i < netdev_seen_count(); i++) {
-        struct netdev *nd = netdev_at(i);
+        struct netdev *nd = netdev_seen_at(i);
         uint32_t flags;
 
         if (!nd) {
@@ -7040,7 +7071,7 @@ static int procfs_gen_netipv6route(struct procfs_text *t)
     uint32_t flags, rtf;
     int i, more;
 
-    for (i = 0; net_ns_seen(); i++) {
+    for (i = 0;; i++) {
         flags = net_lock();
         more = route6_at(i, &r);
         net_unlock(flags);
@@ -7431,8 +7462,8 @@ static struct netdev *sysfs_netdev(int index)
     int i;
 
     for (i = 0; i < netdev_seen_count(); i++) {
-        if (netdev_at(i) && netdev_at(i)->index == index) {
-            return netdev_at(i);
+        if (netdev_seen_at(i) && netdev_seen_at(i)->index == index) {
+            return netdev_seen_at(i);
         }
     }
     return NULL;
@@ -7629,7 +7660,7 @@ int sysfs_net_index(const char *name, int len)
     int i, k;
 
     for (i = 0; i < netdev_seen_count(); i++) {
-        const struct netdev *nd = netdev_at(i);
+        const struct netdev *nd = netdev_seen_at(i);
 
         for (k = 0; nd && k < len && k < (int)sizeof(nd->name) && nd->name[k] == name[k]; k++) {
         }
@@ -7658,7 +7689,7 @@ const char *sysfs_net_slot_name(int slot)
     int i;
 
     for (i = 0; i < netdev_seen_count(); i++) {
-        const struct netdev *nd = netdev_at(i);
+        const struct netdev *nd = netdev_seen_at(i);
 
         if (nd && netdev_slot(nd) == slot) {
             return nd->name;
@@ -9753,7 +9784,7 @@ static int procfs_open_mem(const struct vpath *vp, int pid, int flags)
     }
     f->origin_pid = pid;
     f->origin_file = SYNTH_PROC_MEM;
-    f->origin_task = vp->tid != 0 ? procfs_resolve_pid(vp->pid, vp->pidns_ino) : 0;
+    f->origin_task = vp->tid != 0 ? procfs_resolve_pid(vp->pid, vp->view.pidns_ino) : 0;
     fd = fd_alloc(current_proc->fds);
     if (fd < 0) {
         kfree(f);
@@ -9767,7 +9798,7 @@ static int procfs_open_mem(const struct vpath *vp, int pid, int flags)
     e->sock = NULL;
     e->ops = &procfs_mem_ops;
     e->priv = f;
-    f->vp.pidns_ino = vp->pidns_ino;
+    f->vp.view = vp->view;
     procfs_own(&f->own, vp, pid);
     e->ofd->offset = 0;
     e->flags = acc == 0 ? FD_FLAG_READ : acc == 1 ? FD_FLAG_WRITE : (FD_FLAG_READ | FD_FLAG_WRITE);
@@ -9893,7 +9924,7 @@ static int procfs_node_of(const struct vpath *vp, int id, int node[4])
     }
     node[0] = vp->kind;
     node[2] = id;
-    node[3] = vp->tid != 0 ? procfs_resolve_pid(vp->pid, vp->pidns_ino) : 0;
+    node[3] = vp->tid != 0 ? procfs_resolve_pid(vp->pid, vp->view.pidns_ino) : 0;
     return 1;
 }
 
@@ -10599,7 +10630,7 @@ static int procfs_open_idmap(const struct vpath *vp, int file, int pid, int flag
              : file == SYNTH_PROC_AUTOGROUP ? &procfs_autogroup_ops
                                             : &procfs_idmap_ops;
     e->priv = f;
-    f->vp.pidns_ino = vp->pidns_ino;
+    f->vp.view = vp->view;
     procfs_own(&f->own, vp, pid);
     e->ofd->offset = 0;
     e->flags = acc == 1 ? FD_FLAG_WRITE : (FD_FLAG_READ | FD_FLAG_WRITE);
@@ -10645,7 +10676,7 @@ static int procfs_open_oom(const struct vpath *vp, int pid, int flags)
     }
     f->origin_pid = pid;
     f->origin_file = SYNTH_PROC_OOM_ADJ;
-    f->origin_task = vp->tid != 0 ? procfs_resolve_pid(vp->pid, vp->pidns_ino) : 0;
+    f->origin_task = vp->tid != 0 ? procfs_resolve_pid(vp->pid, vp->view.pidns_ino) : 0;
     fd = fd_alloc(current_proc->fds);
     if (fd < 0) {
         kfree(f);
@@ -10657,7 +10688,7 @@ static int procfs_open_oom(const struct vpath *vp, int pid, int flags)
     e->sock = NULL;
     e->ops = &procfs_oom_ops;
     e->priv = f;
-    f->vp.pidns_ino = vp->pidns_ino;
+    f->vp.view = vp->view;
     procfs_own(&f->own, vp, pid);
     e->ofd->offset = 0;
     e->flags = acc == 0 ? FD_FLAG_READ : acc == 1 ? FD_FLAG_WRITE : (FD_FLAG_READ | FD_FLAG_WRITE);
@@ -12934,7 +12965,7 @@ static int procfs_gen_text(struct procfs_text *t, const struct vpath *vp, int pi
     } else if (vp->kind == VNODE_PROC_DISK) {
         len = procfs_gen_disk(t);
     } else if (vp->kind == VNODE_PROC_FDINFO) {
-        len = procfs_gen_fdinfo(t, pid, vp->procfd, vp->pidns_ino);
+        len = procfs_gen_fdinfo(t, pid, vp->procfd, vp->view.pidns_ino);
     } else if (vp->kind == VNODE_PROC_NET_DEV) {
         len = procfs_gen_netdev(t);
     } else if (vp->kind == VNODE_PROC_UPTIME) {
@@ -13132,7 +13163,7 @@ static void procfs_note_origin(struct procfs_file *f, const struct vpath *vp, in
     f->vp = *vp;
     f->gen_pid = pid;
     f->origin_pid = key;
-    f->origin_task = vp->tid != 0 ? procfs_resolve_pid(vp->pid, vp->pidns_ino) : 0;
+    f->origin_task = vp->tid != 0 ? procfs_resolve_pid(vp->pid, vp->view.pidns_ino) : 0;
     if (g) {
         f->origin_file = g->origin;
     } else if (vp->kind == VNODE_PROC_SYS_FILE) {
@@ -13263,7 +13294,7 @@ int procfs_open(const struct vpath *vp, int flags)
     e->sock = NULL;
     e->ops = procfs_is_strings(vp) ? &procfs_strings_ops : &procfs_file_ops;
     e->priv = f;
-    f->vp.pidns_ino = vp->pidns_ino;
+    f->vp.view = vp->view;
     procfs_own(&f->own, vp, pid);
     e->ofd->offset = 0;
     e->flags = FD_FLAG_READ;

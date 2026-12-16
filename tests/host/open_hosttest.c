@@ -756,11 +756,59 @@ int devfs_open(const char *name, int flags)
 }
 
 /** Fail the row: no row looks up a terminal. */
-struct pty *pty_get(int index)
+struct pts_node *pts_node_at(int index)
 {
     (void)index;
     check(0, "unexpected terminal lookup");
+    return NULL;
+}
+
+/** Fail the row: no row looks up a terminal. */
+void pts_numbers_of(int index, struct pts_numbers *out)
+{
+    (void)index;
+    (void)out;
+    check(0, "unexpected terminal lookup");
+}
+
+/** The device of /dev, the only devpts there is. */
+uint32_t pts_dev(int id)
+{
+    (void)id;
+    return DEVFS_FSID;
+}
+
+/** Fail the row: no row looks up a terminal: -1. */
+int pts_nth(int pts, int n)
+{
+    (void)pts;
+    (void)n;
+    check(0, "unexpected terminal lookup");
+    return -1;
+}
+
+/** Fail the row: no row looks up a terminal: -ENXIO. */
+int pty_open_master(int pts, int flags)
+{
+    (void)pts;
+    (void)flags;
+    check(0, "unexpected terminal lookup");
+    return -ENXIO;
+}
+
+/** No devpts is mounted: 0. */
+int vfs_pts_beside(const struct vfs_ref *dir)
+{
+    (void)dir;
     return 0;
+}
+
+/** Fail the row: no row opens a ptmx by its entry. */
+void vfs_name_dir(const struct vfs_name *name, struct vfs_ref *dir)
+{
+    (void)name;
+    (void)dir;
+    check(0, "unexpected directory of an entry");
 }
 
 /** Fail the row: no row opens a terminal. */
@@ -2788,6 +2836,16 @@ int procfs_may_read_as(int pid, int use_real)
     (void)pid;
     (void)use_real;
     check(0, "unexpected /proc lookup");
+    return 0;
+}
+
+/** No mount of proc hides a process: 0. */
+int procfs_hides(const struct synth_view *v, int pid, uint32_t least, int use_real)
+{
+    (void)v;
+    (void)pid;
+    (void)least;
+    (void)use_real;
     return 0;
 }
 
@@ -6251,7 +6309,7 @@ static void departed_proc_open(void)
 
     proc_root.kind = VNODE_PROC_NS_DIR;
     proc_root.pid = 7;
-    proc_root.pidns_ino = 1;
+    proc_root.view.pidns_ino = 1;
     cwd_owner.ino = 31;
     cwd_proc.covered_path = "/proc";
     fd = synth_open_dir(&proc_root, O_PATH | O_DIRECTORY, &cwd_owner);
@@ -6335,7 +6393,7 @@ static void covered_cwd(void)
     proc_root.tid = 0;
     proc_root.kind = VNODE_PROC_DIR;
     proc_root.pid = 0;
-    proc_root.pidns_ino = 0;
+    proc_root.view.pidns_ino = 0;
     cwd_owner.kept = 0;
     check(cwd_refs == 0, "empty path calls release the held directory");
     row_fs.cwd_mnt = NULL;

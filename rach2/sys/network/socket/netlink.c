@@ -108,6 +108,8 @@
 #define IFLA_LINKMODE       17
 #define IFLA_STATS64        23
 #define IFLA_LINKINFO       18
+#define IFLA_NET_NS_PID     19
+#define IFLA_NET_NS_FD      28
 #define IFLA_INFO_KIND      1
 #define IFLA_INFO_DATA      2
 #define IFA_ADDRESS         1
@@ -281,7 +283,7 @@ struct netlink_state {
     int bound;
     uint32_t max_recv; /* the largest read so far, in bytes */
     /* Whether the socket was made in the first network namespace, whose
-     * interfaces alone notifications are of. */
+     * sockets alone are sent notifications, of its own interfaces. */
     int seen;
     /* Whether a notification dropped for room is kept from failing the next
      * receive, NETLINK_NO_ENOBUFS. */
@@ -944,8 +946,8 @@ struct link_policy {
 };
 static struct link_policy link_policies[NETDEV_MAX + 1];
 
-/** Find the first namespace's link policy, allocating a slot only on change.
- * The caller holds net_lock; other namespaces have no userspace link policy. */
+/** Find the link policy of `nd`, allocating a slot only on change. The
+ * caller holds net_lock. */
 static struct link_policy *policy_of(const struct netdev *nd, int create)
 {
     unsigned i;
@@ -1112,7 +1114,7 @@ static int link_is(const struct netdev *nd, uint32_t index, const char *name, ui
  * The interface a request for one link names, or NULL: by the index of its
  * `ifinfomsg`, or with that 0, by its IFLA_IFNAME attribute, which is how
  * `ip link show eth0` asks. `body` is the request's length past its header.
- * In a network namespace other than the first, only its `lo` is found.
+ * Only the interfaces of the caller's network namespace are found.
  */
 static struct netdev *link_asked(const uint8_t *req, uint32_t body)
 {
@@ -1135,11 +1137,11 @@ static struct netdev *link_asked(const uint8_t *req, uint32_t body)
         }
         attr += (len + 3u) & ~3u;
     }
-    if (!net_ns_seen()) {
-        return link_is(netif_ns_lo(), index, name, name_len) ? netif_ns_lo() : 0;
+    if (!net_ns_seen() && link_is(netif_ns_lo(), index, name, name_len)) {
+        return netif_ns_lo();
     }
     for (i = 0; i < n; i++) {
-        struct netdev *nd = netdev_at(i);
+        struct netdev *nd = netdev_seen_at(i);
 
         if (link_is(nd, index, name, name_len)) {
             return nd;
@@ -1206,17 +1208,17 @@ static void neigh_dump(struct nl_build *b, const uint8_t *req, uint32_t body)
     m = family == AF_INET6 ? 0 : arp_snapshot(rows, ARP_CACHE_SIZE);
     for (k = 0; k < m; k++) {
         for (i = 0; i < n; i++) {
-            const struct netdev *nd = netdev_at(i);
+            const struct netdev *nd = netdev_seen_at(i);
 
-            if (nd && rows[k].iface && (want == 0 || (uint32_t)nd->index == want) &&
-                same_name(nd->name, sizeof(nd->name), rows[k].iface, sizeof(nd->name))) {
+            if (nd && rows[k].iface == nd->name && (want == 0 || (uint32_t)nd->index == want)) {
                 neigh_msg(b, &rows[k], nd->index);
             }
         }
     }
     m = family == AF_INET ? 0 : nd6_snapshot(rows6, ND6_CACHE_SIZE);
     for (k = 0; k < m; k++) {
-        if (want == 0 || (uint32_t)rows6[k].ifindex == want) {
+        if ((want == 0 || (uint32_t)rows6[k].ifindex == want) &&
+            netdev_seen_by_index(rows6[k].ifindex)) {
             neigh6_msg(b, &rows6[k]);
         }
     }
@@ -1374,7 +1376,7 @@ static void addr_msgs(struct nl_build *b, const struct netdev *nd)
 /** The linkdown flag of a route whose next hop follows physical carrier. */
 static uint32_t route_link_flag(int ifindex, int watches_carrier)
 {
-    const struct netdev *nd = netdev_by_index(ifindex);
+    const struct netdev *nd = netdev_seen_by_index(ifindex);
     return watches_carrier && nd && !netdev_running(nd) ? 16u : 0;
 }
 
@@ -1649,9 +1651,14 @@ static int watch_take(struct watch_state *w)
     int i, j, n = netdev_listed();
 
     w->nlink = w->naddr4 = w->naddr6 = w->nroute4 = w->nroute6 = 0;
-    for (i = 0; i < n && i < WATCH_IFS; i++) {
+    for (i = 0; i < n && w->nlink < WATCH_IFS; i++) {
         const struct netdev *nd = netdev_at(i);
-        struct watch_link *l = &w->link[w->nlink++];
+        struct watch_link *l;
+
+        if (nd->ns) {
+            continue;
+        }
+        l = &w->link[w->nlink++];
 
         l->index = nd->index;
         k_memcpy(l->name, nd->name, sizeof(l->name));
@@ -1675,22 +1682,22 @@ static int watch_take(struct watch_state *w)
             w->addr6[w->naddr6++].a = nd->addr6[j];
         }
     }
-    for (i = 0; netdev_route_at(i, &r4); i++) {
+    for (i = 0; netdev_route_at_in(0, i, &r4); i++) {
         if (watch_grow((void **)&w->route4, &w->capr4, w->nroute4, sizeof(r4)))
             return 0;
         w->route4[w->nroute4++] = r4;
     }
-    for (i = 0; netdev_route_other_at(i, &r4); i++) {
+    for (i = 0; netdev_route_other_at_in(0, i, &r4); i++) {
         if (watch_grow((void **)&w->route4, &w->capr4, w->nroute4, sizeof(r4)))
             return 0;
         w->route4[w->nroute4++] = r4;
     }
-    for (i = 0; netdev_local_route_at(i, &r4); i++) {
+    for (i = 0; netdev_local_route_at_in(0, i, &r4); i++) {
         if (watch_grow((void **)&w->route4, &w->capr4, w->nroute4, sizeof(r4)))
             return 0;
         w->route4[w->nroute4++] = r4;
     }
-    for (i = 0; route6_at(i, &r6); i++) {
+    for (i = 0; route6_at_in(0, i, &r6); i++) {
         if (watch_grow((void **)&w->route6, &w->capr6, w->nroute6, sizeof(r6)))
             return 0;
         w->route6[w->nroute6++] = r6;
@@ -1921,14 +1928,20 @@ static int route_get_msg(struct nl_build *b, const uint8_t *req, uint32_t body)
     uint8_t *rtm;
     const struct netdev *nd;
     struct netdev_rt selected = {0}, r;
-    uint32_t dst = route_asked(req, body), mark = req_u32(req, body, RTA_MARK);
+    uint32_t dst = route_asked(req, body), mark = req_u32(req, body, RTA_MARK), lock;
+    const struct netns *was, *ns = net_ns_here();
     int i, local = 0, broadcast = 0;
 
+    lock = net_lock();
+    was = ip_ns;
+    ip_ns = ns;
     nd = netdev_route_lookup_mark(dst, (int)req_u32(req, body, RTA_OIF), mark, &selected);
+    ip_ns = was;
+    net_unlock(lock);
     for (i = 0; netdev_local_route_at(i, &r); i++) {
         if ((dst & r.mask) == r.dst &&
             (!broadcast || r.kind == NETDEV_RT_LOCAL || r.mask > selected.mask)) {
-            nd = watch_dev(r.ifindex);
+            nd = netdev_seen_by_index(r.ifindex);
             local = r.kind == NETDEV_RT_LOCAL;
             broadcast = !local;
             selected = r;
@@ -1936,8 +1949,8 @@ static int route_get_msg(struct nl_build *b, const uint8_t *req, uint32_t body)
                 break;
         }
     }
-    if ((local || IP_IS_LOOPBACK(dst)) && netdev_loopback()) {
-        nd = netdev_loopback();
+    if ((local || IP_IS_LOOPBACK(dst)) && netif_lo_of(ns)) {
+        nd = netif_lo_of(ns);
         local = 1;
     }
     if (!nd) {
@@ -2030,7 +2043,7 @@ static void rule_dump(struct nl_build *b, uint8_t family)
         }
         for (i = 0;; i++) {
             flags = net_lock();
-            more = net_rule_at(0, f, i, &r);
+            more = net_rule_at(net_ns_here(), f, i, &r);
             net_unlock(flags);
             if (!more) {
                 break;
@@ -2130,6 +2143,7 @@ static int32_t rule_asked(const uint8_t *req, uint32_t body, struct net_rule *r,
         return -EINVAL;
     }
     k_memset(r, 0, sizeof(*r));
+    r->ns = net_ns_here();
     r->family = frh[0];
     if (r->family != AF_INET && r->family != AF_INET6) {
         return -EAFNOSUPPORT;
@@ -2201,7 +2215,7 @@ static int32_t rule_change(const uint8_t *req, uint16_t type, uint16_t flags, ui
         rc = net_rule_del(&r, has_priority, &gone);
     }
     net_unlock(lock);
-    if (!rc) {
+    if (!rc && !gone.ns) {
         rule_notify(&gone, type == RTM_DELRULE);
     }
     return rc;
@@ -2215,7 +2229,7 @@ static void qdisc_dump(struct nl_build *b)
     int i;
 
     for (i = 0; i < netdev_seen_count(); i++) {
-        const struct netdev *nd = netdev_at(i);
+        const struct netdev *nd = netdev_seen_at(i);
         uint8_t msg[NL_MSG_MAX];
         uint8_t *tcm;
 
@@ -2254,23 +2268,27 @@ static uint32_t req_ip(const uint8_t *req, uint32_t body, uint32_t fixed, uint16
                : 0;
 }
 
-/** The interface of index `index`, or NULL; in a network namespace other
- * than the first, its `lo` for 1. */
+/** The interface of index `index` of the caller's network namespace
+ * (`netdev_seen_by_index`), or NULL. */
 static struct netdev *dev_of_index(uint32_t index)
 {
-    int i, n = netdev_seen_count();
+    return index > 0x7fffffffu ? 0 : netdev_seen_by_index((int)index);
+}
 
-    if (!net_ns_seen()) {
-        return index == 1 ? netif_ns_lo() : 0;
-    }
-    for (i = 0; i < n; i++) {
-        struct netdev *nd = netdev_at(i);
+/** Whether `nd` is the own `lo` of a network namespace other than the
+ * first, which has the one address 127.0.0.1/8 (`ns_addr_change`). */
+static int ns_lo(const struct netdev *nd)
+{
+    return nd->loopback && nd != netdev_loopback();
+}
 
-        if (nd && (uint32_t)nd->index == index) {
-            return nd;
-        }
-    }
-    return 0;
+/** The caller's first interface but `lo`, as `netdev_first` gives the first
+ * namespace's, or NULL. */
+static struct netdev *first_seen(void)
+{
+    struct netdev *nd = netdev_seen_at(0);
+
+    return nd && !nd->loopback ? nd : 0;
 }
 
 /**
@@ -2278,8 +2296,8 @@ static struct netdev *dev_of_index(uint32_t index)
  * *oper, each 0 when absent, and when either is there find in *policy the
  * link policy of nd, made on first use. Returns 0; -EINVAL for a mode other
  * than 0 or 1 or an operstate other than IF_OPER_UP or IF_OPER_DORMANT, or
- * either not one byte long; -EOPNOTSUPP for a loopback interface or one
- * outside the first namespace; or -ENOSPC when no policy slot is free.
+ * either not one byte long; -EOPNOTSUPP for a loopback interface; or
+ * -ENOSPC when no policy slot is free.
  */
 static int32_t link_policy_asked(const uint8_t *req, uint32_t body, const struct netdev *nd,
                                  const uint8_t **mode, const uint8_t **oper,
@@ -2300,7 +2318,7 @@ static int32_t link_policy_asked(const uint8_t *req, uint32_t body, const struct
     if (!*mode && !*oper) {
         return 0;
     }
-    if (!net_ns_seen() || nd->loopback) {
+    if (nd->loopback) {
         return -EOPNOTSUPP;
     }
     lock = net_lock();
@@ -2329,28 +2347,59 @@ static void link_policy_set(const struct netdev *nd, struct link_policy *policy,
     net_unlock(lock);
 }
 
-/** RTM_NEWLINK and RTM_SETLINK: a new name by IFLA_IFNAME when the
- * request finds the interface by its index (`netdev_rename`), first, as
- * Linux's do_setlink renames before the rest; up or down by IFF_UP in the
- * change mask, an MTU by IFLA_MTU (`netdev_set_mtu`), a link mode by
- * IFLA_LINKMODE and an operstate by IFLA_OPERSTATE (`link_policy_asked`).
- * The request is checked whole before anything changes, but for the name,
- * whose refusal changes nothing either. Returns 0, -ENODEV for no such
- * interface, -EINVAL for an MTU out of the interface's range or an IFLA_MTU
- * not four bytes long, -EOPNOTSUPP for the machine's `lo` taken down, since
- * it is always up, and the errors of `link_policy_asked` and
+/**
+ * The network namespace a link change moves its interface to, as `ip link
+ * set DEV netns` names it: by IFLA_NET_NS_PID, a process's, or by
+ * IFLA_NET_NS_FD, a descriptor open on one (`net_ns_named`). Returns 1 with
+ * `*to` set, NULL for the first; 0 for a request with neither; -EINVAL for
+ * an attribute not four bytes long, or `net_ns_named`'s error.
+ */
+static int32_t link_ns_asked(const uint8_t *req, uint32_t body, const struct netns **to)
+{
+    uint16_t len;
+    const uint8_t *pid = req_attr(req, body, 16, IFLA_NET_NS_PID, &len);
+    const uint8_t *fd = pid ? 0 : req_attr(req, body, 16, IFLA_NET_NS_FD, &len);
+    int32_t rc;
+
+    if (!pid && !fd) {
+        return 0;
+    }
+    if (len != 4) {
+        return -EINVAL;
+    }
+    rc = net_ns_named(fd != 0, get32(pid ? pid : fd), to);
+    return rc ? rc : 1;
+}
+
+/** RTM_NEWLINK and RTM_SETLINK: first a move to the network namespace of
+ * IFLA_NET_NS_PID or IFLA_NET_NS_FD (`link_ns_asked`, `netdev_move`), then
+ * a new name by IFLA_IFNAME when the request finds the interface by its
+ * index (`netdev_rename`), as Linux's do_setlink moves and renames before
+ * the rest; up or down by IFF_UP in the change mask, an MTU by IFLA_MTU
+ * (`netdev_set_mtu`), a link mode by IFLA_LINKMODE and an operstate by
+ * IFLA_OPERSTATE (`link_policy_asked`). The request is checked whole before
+ * anything changes, but for the move and the name, whose refusal changes
+ * nothing either. Returns 0, -ENODEV for no such interface, -EINVAL for an
+ * MTU out of the interface's range or an IFLA_MTU not four bytes long,
+ * -EOPNOTSUPP for the machine's `lo` taken down, since it is always up, and
+ * the errors of `link_ns_asked`, `netdev_move`, `link_policy_asked` and
  * `netdev_rename`. A namespace's `lo` goes up and down
  * (`netif_ns_lo_set_up`). */
 static int32_t link_change(const uint8_t *req, uint32_t body)
 {
     struct netdev *nd = body >= 16 ? link_asked(req, body) : 0;
+    const struct netns *to = 0;
     uint16_t len;
     const uint8_t *a, *mtu, *mode, *oper;
     struct link_policy *policy;
-    int32_t rc;
+    int32_t rc, move;
 
     if (!nd) {
         return -ENODEV;
+    }
+    move = link_ns_asked(req, body, &to);
+    if (move < 0) {
+        return move;
     }
     mtu = req_attr(req, body, 16, IFLA_MTU, &len);
     if (mtu && (len != 4 || !netdev_mtu_ok(nd, get32(mtu)))) {
@@ -2361,12 +2410,15 @@ static int32_t link_change(const uint8_t *req, uint32_t body)
               same_name(nd->name, sizeof(nd->name), (const char *)a, len))) {
         a = 0; /* the name only finds the interface */
     }
-    if ((get32(req + NLMSG_HDRLEN + 12) & IFF_UP) && nd->loopback && net_ns_seen() &&
+    if ((get32(req + NLMSG_HDRLEN + 12) & IFF_UP) && nd == netdev_loopback() &&
         !(get32(req + NLMSG_HDRLEN + 8) & IFF_UP)) {
         return -EOPNOTSUPP;
     }
     rc = link_policy_asked(req, body, nd, &mode, &oper, &policy);
     if (rc) {
+        return rc;
+    }
+    if (move && (rc = netdev_move(nd, to)) != 0) {
         return rc;
     }
     if (a && (rc = netdev_rename(nd, (const char *)a, len)) != 0) {
@@ -2378,7 +2430,7 @@ static int32_t link_change(const uint8_t *req, uint32_t body)
     if (get32(req + NLMSG_HDRLEN + 12) & IFF_UP) {
         int up = (get32(req + NLMSG_HDRLEN + 8) & IFF_UP) != 0;
 
-        if (!net_ns_seen()) {
+        if (ns_lo(nd)) {
             netif_ns_lo_set_up(nd, up);
         } else {
             rc = netconf_set_up(nd, up);
@@ -2423,6 +2475,7 @@ static int route6_get_msg(struct nl_build *b, const uint8_t *req, uint32_t body)
     uint8_t *rtm;
     struct netdev *nd;
     uint32_t lock, mark = req_u32(req, body, RTA_MARK), was_mark;
+    const struct netns *was_ns;
     int local, rc = 0;
 
     if (!dst) {
@@ -2430,11 +2483,13 @@ static int route6_get_msg(struct nl_build *b, const uint8_t *req, uint32_t body)
     }
     lock = net_lock();
     was_mark = ip_mark;
+    was_ns = ip_ns;
     ip_mark = mark;
+    ip_ns = net_ns_here();
     route.table = RT_TABLE_MAIN;
     local = ip6_is_loopback(dst) || (!ip6_is_multicast(dst) && netdev_owner6(dst) != 0);
     if (local)
-        nd = netdev_loopback();
+        nd = netif_lo_of(ip_ns);
     else if (ip6_link_scoped(dst) || ip6_is_multicast(dst))
         nd = ip6_route(dst, oif && len == 4 ? (int)get32(oif) : 0, via);
     else
@@ -2445,6 +2500,7 @@ static int route6_get_msg(struct nl_build *b, const uint8_t *req, uint32_t body)
         rc = ip6_source(nd, dst, src);
     }
     ip_mark = was_mark;
+    ip_ns = was_ns;
     net_unlock(lock);
     if (!nd) {
         return -ENETUNREACH;
@@ -2636,8 +2692,8 @@ static int addr4_add(const uint8_t *req, uint32_t body, struct netdev *nd, uint3
  * `netconf_del_address`; -ENODEV for no such interface; -EINVAL for a
  * missing local address on add; and to add one the interface has, 0, or -EEXIST
  * with NLM_F_EXCL. On `lo` only that last is answered, and the rest is
- * EOPNOTSUPP. A request of AF_INET6 is `addr6_change`'s, and EOPNOTSUPP in
- * a network namespace other than the first. */
+ * EOPNOTSUPP. A request of AF_INET6 is `addr6_change`'s, and EOPNOTSUPP for
+ * the `lo` of a network namespace other than the first. */
 static int32_t addr_change(const uint8_t *req, uint16_t type, uint16_t flags, uint32_t body)
 {
     struct netdev *nd;
@@ -2649,10 +2705,10 @@ static int32_t addr_change(const uint8_t *req, uint16_t type, uint16_t flags, ui
     if (body < 8) {
         return -ENODEV;
     }
-    if (req[NLMSG_HDRLEN] == AF_INET6) {
-        return net_ns_seen() ? addr6_change(req, type, flags, body) : -EOPNOTSUPP;
-    }
     nd = dev_of_index(get32(req + NLMSG_HDRLEN + 4));
+    if (req[NLMSG_HDRLEN] == AF_INET6) {
+        return nd && ns_lo(nd) ? -EOPNOTSUPP : addr6_change(req, type, flags, body);
+    }
     if (!nd) {
         return -ENODEV;
     }
@@ -2668,7 +2724,7 @@ static int32_t addr_change(const uint8_t *req, uint16_t type, uint16_t flags, ui
     dst = destination ? &peer : 0;
     if (type == RTM_DELADDR && local && !ip)
         return -EADDRNOTAVAIL;
-    if (!net_ns_seen()) {
+    if (ns_lo(nd)) {
         return ns_addr_change(nd, ip, prefix, type, flags);
     }
     if (nd->loopback) {
@@ -2698,13 +2754,13 @@ static struct netdev *route_dev(const uint8_t *req, uint32_t body, uint32_t gw)
         return len == 4 ? dev_of_index(get32(oif)) : 0;
     }
     for (i = 0; i < netdev_seen_count(); i++) {
-        struct netdev *at = netdev_at(i);
+        struct netdev *at = netdev_seen_at(i);
 
         if (at && netdev_gateway_reachable(at, gw)) {
             return at;
         }
     }
-    return netdev_first();
+    return first_seen();
 }
 
 /** Whether the route type `type` is one that has no interface. */
@@ -2744,14 +2800,18 @@ static int32_t route6_change(const uint8_t *req, uint16_t type, uint16_t flags, 
     if (typed_route(row.type)) {
         if (gw)
             return -EINVAL;
-        nd = del ? 0 : netdev_loopback();
+        nd = del ? 0 : netif_lo_of(net_ns_here());
     } else if (at) {
         nd = len == 4 ? dev_of_index(get32(at)) : 0;
         if (!nd)
             return -ENODEV;
     } else if (!del) {
         uint32_t lock = net_lock();
-        nd = gw ? ip6_route(gw, 0, via) : netdev_first();
+        const struct netns *was = ip_ns;
+
+        ip_ns = net_ns_here();
+        nd = gw ? ip6_route(gw, 0, via) : first_seen();
+        ip_ns = was;
         net_unlock(lock);
     }
     if (!del && !nd)
@@ -2809,7 +2869,7 @@ static int32_t route_change(const uint8_t *req, uint16_t type, uint16_t flags, u
     if (typed_route(r.type)) {
         if (!del && (r.gw || oif))
             return -EINVAL;
-        nd = del ? 0 : netdev_loopback();
+        nd = del ? 0 : netif_lo_of(net_ns_here());
         if (!del && !nd)
             return -ENODEV;
     } else if (del && !oif) {
@@ -2901,9 +2961,9 @@ static const uint8_t *nested_attr(const uint8_t *at, uint32_t len, uint16_t type
  * RTM_NEWLINK with NLM_F_CREATE for an interface there is not: make it by
  * the kind its IFLA_LINKINFO names in IFLA_INFO_KIND, through the kind's
  * registration (`netdev_link_kind_find`), with the name of its IFLA_IFNAME,
- * none when it has none, and its IFLA_INFO_DATA. Returns the kind's result,
- * or -EOPNOTSUPP for no kind or one not registered, as Linux answers an
- * unknown device type, and in a namespace other than the first.
+ * none when it has none, and its IFLA_INFO_DATA, in the caller's network
+ * namespace. Returns the kind's result, or -EOPNOTSUPP for no kind or one
+ * not registered, as Linux answers an unknown device type.
  */
 static int32_t link_create(const uint8_t *req, uint32_t body)
 {
@@ -2920,7 +2980,7 @@ static int32_t link_create(const uint8_t *req, uint32_t body)
     if (kind_name) {
         kind = netdev_link_kind_find((const char *)kind_name, kind_len);
     }
-    if (!kind || !net_ns_seen()) {
+    if (!kind) {
         return -EOPNOTSUPP;
     }
     data = nested_attr(info, info_len, IFLA_INFO_DATA, &data_len);
@@ -2954,19 +3014,14 @@ static int is_change(uint16_t type)
            type == RTM_NEWRULE || type == RTM_DELRULE;
 }
 
-/** Make the change `req` asks for: -EPERM for a caller without privilege
- * over its network namespace, -EOPNOTSUPP for a route, a rule, a neighbour or
- * the removal of a link in a namespace other than the first, -EEXIST for a
- * RTM_NEWLINK with NLM_F_CREATE and NLM_F_EXCL that names an interface
- * there is, else its handler's result. */
+/** Make the change `req` asks for in the caller's network namespace:
+ * -EPERM for a caller without privilege over it, -EEXIST for a RTM_NEWLINK
+ * with NLM_F_CREATE and NLM_F_EXCL that names an interface there is, else
+ * its handler's result. */
 static int32_t change(const uint8_t *req, uint16_t type, uint16_t flags, uint32_t body)
 {
     if (!net_admin()) {
         return -EPERM;
-    }
-    if (!net_ns_seen() && type != RTM_NEWLINK && type != RTM_SETLINK && type != RTM_NEWADDR &&
-        type != RTM_DELADDR) {
-        return -EOPNOTSUPP;
     }
     if (type == RTM_NEWLINK && (flags & NLM_F_CREATE)) {
         if (!(body >= 16 && link_asked(req, body))) {
@@ -3082,7 +3137,7 @@ static void netconf_answer(struct nl_build *b, const uint8_t *req, uint16_t flag
                 continue;
             }
             for (i = 0; i < netdev_seen_count(); i++) {
-                const struct netdev *nd = netdev_at(i);
+                const struct netdev *nd = netdev_seen_at(i);
 
                 if (nd) {
                     netconf_msg(b, f, (uint32_t)nd->index, NLM_F_MULTI);
@@ -3119,29 +3174,19 @@ static void link_or_addrs(struct nl_build *b, uint16_t type, const struct netdev
 }
 
 /** Answer the NETLINK_ROUTE request of `type` and `flags`, whose header is
- * `req` and whose body of `body` bytes follows it. In a network namespace
- * with no interface but its `lo`, `lo` is listed, asked about and changed
- * as `link_change` and `ns_addr_change` say; a question about a route or
- * anything else finds none, and another dump is empty. A dump of
- * addresses, routes, neighbours, rules or configurations is of the family
- * the first byte of the request's body names, AF_INET or AF_INET6, or of
- * both for 0, IPv4 first. */
+ * `req` and whose body of `body` bytes follows it, about the caller's
+ * network namespace: its interfaces, addresses, routes, neighbours and
+ * rules. A namespace's own `lo` is listed after its other interfaces, and
+ * asked about and changed as `link_change` and `ns_addr_change` say. A
+ * dump of addresses, routes, neighbours, rules or configurations is of the
+ * family the first byte of the request's body names, AF_INET or AF_INET6,
+ * or of both for 0, IPv4 first. */
 static void answer(struct nl_build *b, const uint8_t *req, uint16_t type, uint16_t flags,
                    uint32_t body)
 {
     int i, n = netdev_seen_count();
     uint8_t family = body >= 1 ? req[NLMSG_HDRLEN] : 0;
-    int dump = (flags & NLM_F_DUMP) == NLM_F_DUMP;
 
-    if (!net_ns_seen() && !is_change(type) && !(type == RTM_GETLINK && (dump || body >= 16)) &&
-        !(type == RTM_GETADDR && dump)) {
-        if (is_change(type) || (flags & NLM_F_DUMP) != NLM_F_DUMP) {
-            end_msg(b, req, type == RTM_GETROUTE ? -ENETUNREACH : -ENODEV);
-        } else {
-            end_msg(b, 0, 0);
-        }
-        return;
-    }
     if (is_change(type)) {
         change_answer(b, req, type, flags, body);
         return;
@@ -3198,18 +3243,18 @@ static void answer(struct nl_build *b, const uint8_t *req, uint16_t type, uint16
         return;
     }
     for (i = 0; type == RTM_GETLINK && i < n; i++) {
-        if (netdev_at(i)) {
-            link_msg(b, netdev_at(i), NLM_F_MULTI);
+        if (netdev_seen_at(i)) {
+            link_msg(b, netdev_seen_at(i), NLM_F_MULTI);
         }
     }
     for (i = 0; type == RTM_GETADDR && family != AF_INET6 && i < n; i++) {
-        if (netdev_at(i)) {
-            addr_msgs(b, netdev_at(i));
+        if (netdev_seen_at(i)) {
+            addr_msgs(b, netdev_seen_at(i));
         }
     }
     for (i = 0; type == RTM_GETADDR && family != AF_INET && i < n; i++) {
-        if (netdev_at(i)) {
-            addr6_msgs(b, netdev_at(i));
+        if (netdev_seen_at(i)) {
+            addr6_msgs(b, netdev_seen_at(i));
         }
     }
     if (!net_ns_seen() && netif_ns_lo() && (type == RTM_GETLINK || family != AF_INET6)) {

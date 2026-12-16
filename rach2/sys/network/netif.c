@@ -1,7 +1,8 @@
 /*
  * netif.c: the interface, route and ARP ioctls, as netif.h describes them,
- * and netdev.h's `net_ns_seen` and `netdev_seen_count`, which give what the
- * caller's network namespace sees.
+ * and netdev.h's `net_ns_seen`, `net_ns_here` and `netdev_seen_count` with
+ * the calls beside them, which give what the caller's network namespace
+ * sees.
  *
  * The `struct ifreq`, `struct rtentry` and `struct arpreq` layouts are here:
  * the fields of their sockaddrs as offsets, and the structures as C
@@ -12,6 +13,7 @@
 #include "netif.h"
 #include "net.h"
 #include "netconf.h"
+#include "rule.h"
 #include "driver/netdev.h"
 #include "arp/arp.h"
 #include "ip6/ip6.h"
@@ -20,6 +22,7 @@
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
 #include "../mm/usercopy.h"
+#include "../fs/fd.h"
 #include "../proc/process.h"
 #include "../proc/ns.h"
 #include "../mm/kheap.h"
@@ -108,9 +111,76 @@ int net_ns_seen(void)
     return proc_netns(current_proc) == &init_netns;
 }
 
+const struct netns *net_ns_here(void)
+{
+    return net_ns_seen() ? 0 : proc_netns(current_proc);
+}
+
 int netdev_seen_count(void)
 {
-    return net_ns_seen() ? netdev_listed() : 0;
+    const struct netns *ns = net_ns_here();
+    int i, n = 0;
+
+    for (i = 0; i < netdev_listed(); i++) {
+        n += netdev_at(i)->ns == ns;
+    }
+    return n;
+}
+
+struct netdev *netdev_seen_at(int n)
+{
+    const struct netns *ns = net_ns_here();
+    struct netdev *nd;
+    int i;
+
+    for (i = 0; n >= 0 && (nd = netdev_at(i)) != 0; i++) {
+        if (nd->ns == ns && n-- == 0) {
+            return nd;
+        }
+    }
+    return 0;
+}
+
+struct netdev *netdev_seen_by_index(int index)
+{
+    const struct netns *ns = net_ns_here();
+    struct netdev *nd;
+
+    if (ns && index == 1) {
+        return netif_lo_of(ns);
+    }
+    nd = netdev_by_index(index);
+    return nd && nd->ns == ns ? nd : 0;
+}
+
+int net_ns_named(int by_fd, uint32_t id, const struct netns **to)
+{
+    const struct netns *ns;
+    struct ns_common *c;
+    process_t *p;
+
+    if (!by_fd) {
+        p = proc_named(id);
+        if (!p) {
+            return -ESRCH;
+        }
+        ns = proc_netns(p);
+    } else {
+        if (id > 0x7fffffffu || !current_proc || !fd_get(current_proc->fds, (int)id)) {
+            return -EBADF;
+        }
+        c = nsfs_ns(fd_get(current_proc->fds, (int)id));
+        if (!c || c->kind != NS_NET) {
+            return -EINVAL;
+        }
+        ns = (const struct netns *)c;
+    }
+    if (ns == &init_netns ? !proc_capable(current_proc, CAP_NET_ADMIN)
+                          : !ns_capable(current_proc, ns->c.owner, CAP_NET_ADMIN)) {
+        return -EPERM;
+    }
+    *to = ns == &init_netns ? 0 : ns;
+    return 0;
 }
 
 struct netdev *netif_ns_lo(void)
@@ -118,12 +188,25 @@ struct netdev *netif_ns_lo(void)
     return current_proc ? proc_netns(current_proc)->lo : 0;
 }
 
-struct netdev *netif_ns_lo_new(void)
+struct netdev *netif_lo_of(const struct netns *ns)
+{
+    return ns ? ns->lo : netdev_loopback();
+}
+
+struct netdev *netif_ns_lo_new(const struct netns *ns)
 {
     struct netdev *nd = kmalloc(sizeof(*nd));
+    uint32_t flags;
 
     if (nd) {
         netdev_loopback_init(nd, 1);
+        nd->ns = ns;
+        flags = net_lock();
+        if (net_rule_ns_start(ns) != 0) {
+            kfree(nd);
+            nd = 0;
+        }
+        net_unlock(flags);
     }
     return nd;
 }
@@ -152,8 +235,8 @@ int net_admin(void)
  *
  * The name comes out of a caller's `ifreq`, so it is read only as far as the
  * field goes and only up to its terminator; a name that fills the field
- * without one names nothing. In a network namespace other than the first,
- * only `lo` names one, the namespace's own.
+ * without one names nothing. The name is looked up among the interfaces of
+ * the caller's network namespace, `lo` naming the namespace's own.
  */
 static struct netdev *named(const uint8_t *name)
 {
@@ -168,9 +251,6 @@ static struct netdev *named(const uint8_t *name)
     }
     if (i == IFREQ_NAMESIZE) {
         return 0;
-    }
-    if (!net_ns_seen()) {
-        return want[0] == 'l' && want[1] == 'o' && want[2] == '\0' ? netif_ns_lo() : 0;
     }
     return netdev_by_name(want);
 }
@@ -263,11 +343,7 @@ static int32_t ifreq_name(uint8_t *ifr, uintptr_t arg)
                   ((uint32_t)ifr[IFREQ_UNION + 2] << 16) | ((uint32_t)ifr[IFREQ_UNION + 3] << 24));
     struct netdev *at;
 
-    if (!net_ns_seen()) {
-        at = index == 1 ? netif_ns_lo() : 0;
-    } else {
-        at = netdev_by_index(index);
-    }
+    at = netdev_seen_by_index(index);
     if (!at || at->index != index) {
         return -ENODEV;
     }
@@ -344,7 +420,7 @@ static int32_t ifreq_ioctl(uint32_t request, uintptr_t arg)
         return netdev_set_mtu(nd, mtu);
     }
 
-    if (setter && !net_ns_seen()) {
+    if (setter && nd->loopback && nd != netdev_loopback()) {
         return ns_loopback_set(request, ifr, nd);
     }
     if (setter && nd->loopback) {
@@ -420,10 +496,13 @@ static int32_t route_device(uintptr_t dev, uint32_t gw, struct netdev **out)
     uint8_t name[IFREQ_NAMESIZE];
     int i, got;
 
-    *out = netdev_first();
+    *out = netdev_seen_at(0);
+    if (*out && (*out)->loopback) {
+        *out = 0;
+    }
     for (i = 0; dev == 0 && gw != 0 && i < netdev_seen_count(); i++) {
-        if (netdev_gateway_reachable(netdev_at(i), gw)) {
-            *out = netdev_at(i);
+        if (netdev_gateway_reachable(netdev_seen_at(i), gw)) {
+            *out = netdev_seen_at(i);
             break;
         }
     }
@@ -527,8 +606,8 @@ static int32_t arp_ioctl(uint32_t request, uintptr_t arg)
             return -EINVAL;
         }
         for (i = 0; !nd && i < netdev_seen_count(); i++) {
-            if (netdev_on_link(netdev_at(i), ip)) {
-                nd = netdev_at(i);
+            if (netdev_on_link(netdev_seen_at(i), ip)) {
+                nd = netdev_seen_at(i);
             }
         }
         if (nd && nd->loopback) {
@@ -563,7 +642,7 @@ static int32_t ifconf_ioctl(uintptr_t arg)
     len = (uint32_t)ifc.len;
     buf = ifc.buf;
     for (i = 0; i < netdev_seen_count(); i++) {
-        struct netdev *nd = netdev_at(i);
+        struct netdev *nd = netdev_seen_at(i);
 
         if (!nd || nd->ip == 0) {
             continue;
@@ -609,14 +688,7 @@ struct in6_rtmsg_shape {
 /** The interface of index `index` the caller sees, or NULL. */
 static struct netdev *of_index(int index)
 {
-    int i;
-
-    for (i = 0; i < netdev_seen_count(); i++) {
-        if (netdev_at(i) && netdev_at(i)->index == index) {
-            return netdev_at(i);
-        }
-    }
-    return 0;
+    return netdev_seen_by_index(index);
 }
 
 /**

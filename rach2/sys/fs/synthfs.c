@@ -2665,6 +2665,14 @@ static int synth_classify_proc(const struct comp *c, int n, struct vpath *vp)
     return synth_classify_pid(c + 1, n - 1, vp, 1);
 }
 
+int synth_proc_of_pids(const char *name)
+{
+    struct comp c;
+
+    return name[0] != '/' && synth_split(name, &c, 1) == 1 &&
+           (comp_uint(c) > 0 || comp_eq(c, "self") || comp_eq(c, "thread-self"));
+}
+
 int synth_sys_link_dir(const char *path, int root, char *out, int cap)
 {
     struct vpath vp;
@@ -2689,7 +2697,7 @@ int synth_classify(const char *path, struct vpath *vp)
     int n;
 
     vp->name[0] = '\0';
-    vp->pidns_ino = 0;
+    k_memset(&vp->view, 0, sizeof(vp->view));
     vp->pid = 0;
     vp->tid = 0;
     vp->procfd = -1;

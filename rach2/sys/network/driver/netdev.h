@@ -55,6 +55,7 @@ struct netdev_link {
 };
 
 struct netdev;
+struct netns;
 
 /**
  * What a card counts on its own, for the columns of `/proc/net/dev` and the
@@ -256,6 +257,11 @@ struct netdev {
     void *dev;
     char name[NETDEV_NAME_SIZE]; /* NUL-terminated, at most 15 letters */
     int index;                   /* 1 upward, as a packet socket binds to */
+    /* The network namespace the interface is in, NULL for the first: set
+     * before `netdev_register` and by `netdev_move`. A namespace's own `lo`
+     * has its namespace (`netif_lo_of`). Its name is one of that
+     * namespace's, and only that namespace's programs see it. */
+    const struct netns *ns;
     int slot; /* private protocol-table slot; zero uses index for static devices */
     /* The card's station address, which its driver reads at bring-up and
      * `ethernet_tx` puts in every frame the interface sends; zeros for
@@ -318,6 +324,11 @@ struct netdev {
 
     /* Nonzero for `lo`, which no card stands behind (`netdev_loopback`). */
     int loopback;
+
+    /* Nonzero for an interface that stays in the first network namespace,
+     * as Linux's netns_local keeps a radio's with its wiphy: `netdev_move`
+     * refuses it. */
+    int ns_local;
 
     /* Nonzero for an interface of IP datagrams with no link header, a TUN
      * of /dev/net/tun, Linux's ARPHRD_NONE with IFF_POINTOPOINT and
@@ -436,17 +447,26 @@ int netdev_set_mtu(struct netdev *nd, uint32_t mtu);
 int netdev_count(void);
 
 /** Whether the caller is in the first network namespace, whose interfaces
- * and tables are the machine's; another has only its own `lo` (proc/ns.h). */
+ * and tables are the machine's (proc/ns.h). */
 int net_ns_seen(void);
+
+/** The caller's network namespace, NULL for the first and for a caller
+ * with no process, as the interfaces' `ns` names it. */
+const struct netns *net_ns_here(void);
 
 /**
  * The caller's network namespace's own `lo`, or NULL in the first, whose
- * `lo` is `netdev_loopback`. It is the namespace's one interface, of index
- * 1, which a program finds by its name, by that index and through
- * NETLINK_ROUTE, and which no listing of the machine's interfaces counts.
- * It reaches 127/8 while it is up with an address, and nothing else.
+ * `lo` is `netdev_loopback`. It has index 1, which a program finds by its
+ * name, by that index and through NETLINK_ROUTE, and which no listing of
+ * the machine's interfaces counts: `netdev_seen_count` and
+ * `netdev_seen_at` give the namespace's other interfaces. It reaches 127/8
+ * while it is up with an address.
  */
 struct netdev *netif_ns_lo(void);
+
+/** The `lo` of the network namespace `ns`: `netdev_loopback` for NULL, the
+ * first, and the namespace's own otherwise. */
+struct netdev *netif_lo_of(const struct netns *ns);
 
 /** Bring the namespace `lo` `nd` up or down. Up gives it 127.0.0.1/8 when it
  * has no address, as Linux does; down keeps the address. */
@@ -456,16 +476,28 @@ void netif_ns_lo_set_up(struct netdev *nd, int up);
  * holds CAP_NET_ADMIN in the user namespace that owns it. */
 int net_admin(void);
 
-/** The number of the machine's interfaces the caller sees: the cards and
- * `lo` after them in the first network namespace, none in another. The
- * calls that list interfaces to a program count them by this. */
+/** The number of interfaces the caller sees, those of its network
+ * namespace (`net_ns_here`): the cards, the interfaces registered since and
+ * `lo` after them in the first; in another its interfaces but its `lo`,
+ * which `netif_ns_lo` gives. The calls that list interfaces to a program
+ * count them by this and take each from `netdev_seen_at`. */
 int netdev_seen_count(void);
 
-/** Interface `n`, from 0: cards, attached radios, then `lo`; NULL past them. */
+/** The caller's interface `n`, from 0, of the `netdev_seen_count`, in the
+ * order `netdev_at` lists them; NULL past them. */
+struct netdev *netdev_seen_at(int n);
+
+/** The caller's interface of index `index`: its namespace's `lo` for 1 in a
+ * namespace but the first, else the interface `netdev_by_index` gives when
+ * it is in the caller's namespace; NULL for none. */
+struct netdev *netdev_seen_by_index(int index);
+
+/** Interface `n`, from 0, of every network namespace: cards, attached
+ * radios, then `lo`; NULL past them. A namespace's own `lo` is not listed. */
 struct netdev *netdev_at(int n);
 
-/** The number of interfaces, the cards, radios and `lo`, which
- * netdev_seen_count() gives in the first network namespace. */
+/** The number of interfaces `netdev_at` lists, which is netdev_seen_count()
+ * in the first network namespace while no interface is in another. */
 int netdev_listed(void);
 
 /**
@@ -483,8 +515,45 @@ struct netdev *netdev_loopback(void);
  * namespace's (`netif_ns_lo_new`, proc/ns.h). */
 void netdev_loopback_init(struct netdev *nd, int index);
 
-/** The interface of that name, a card's or `lo`, or NULL. */
+/** The interface of that name in the caller's network namespace
+ * (`netdev_by_name_in`), or NULL. */
 struct netdev *netdev_by_name(const char *name);
+
+/** The interface of that name in the network namespace `ns`, NULL for the
+ * first, its `lo` among them, or NULL. Names are unique within a
+ * namespace, and two namespaces may each have an `eth0`. */
+struct netdev *netdev_by_name_in(const struct netns *ns, const char *name);
+
+/**
+ * The network namespace that `id` names, a process's id for `by_fd` 0, as
+ * the caller sees ids, else a descriptor of the caller's open on a
+ * namespace, as Linux's rtnl_link_get_net finds the target of a move: 0
+ * with `*to` set, NULL for the first; -ESRCH for no such process, -EBADF for
+ * no such descriptor, -EINVAL for a descriptor open on something else, or
+ * -EPERM for a caller without CAP_NET_ADMIN over the namespace.
+ */
+int net_ns_named(int by_fd, uint32_t id, const struct netns **to);
+
+/**
+ * Move `nd` into the network namespace `to`, NULL for the first, as Linux's
+ * dev_change_net_namespace: it is taken down, loses its addresses, routes,
+ * neighbours and IPv6 state as `netdev_withdraw` takes them, and then
+ * belongs to `to` alone; an interface of index 1, which a namespace's `lo`
+ * has there, takes a new index. 0, or -EINVAL for a `lo` or an interface
+ * marked `ns_local`, which stays, -EEXIST when `to` has an interface of its
+ * name, or 0 at once when it is there already. The caller holds no lock.
+ */
+int netdev_move(struct netdev *nd, const struct netns *to);
+
+/**
+ * The network namespace `ns` ends: each interface in it is removed when its
+ * kind of link has a `dellink` or it is a TUN or TAP (`tap_ns_gone`), as
+ * Linux deletes the virtual ones, and moved back to the first namespace
+ * otherwise, a card under a name of `netdev_name_eth`'s when the first has
+ * its own; the routes and rules of the namespace go with it
+ * (`netdev_route_ns_gone`, `net_rule_ns_gone`). Called from `net_ns_gone`.
+ */
+void netdev_ns_gone(const struct netns *ns);
 
 /**
  * The interface a datagram for `dst` leaves by, and in `*via` the next hop,
@@ -549,8 +618,10 @@ struct netdev *netdev_route_lookup(uint32_t dst, int ifindex, struct netdev_rt *
 
 /**
  * Select the route to `dst` for a datagram that carries the packet mark
- * `mark`, through the rules (rule.h), which match the mark and choose the
- * tables read: in each table, among the routes of interfaces that are up,
+ * `mark`, through the rules (rule.h) and the tables of the network
+ * namespace `ip_ns` (ip.h), the one the stack sends or delivers for. The
+ * rules match the mark and choose the tables read: in each table, among the
+ * routes of interfaces that are up,
  * and of the interface of index `ifindex` alone when it is not 0, that
  * cover `dst`, the longest prefix, then the lowest metric, then the first
  * found. A route of a type that has no interface matches whatever
@@ -568,22 +639,29 @@ struct netdev *netdev_route_lookup_mark(uint32_t dst, int ifindex, uint32_t mark
 extern uint32_t netdev_route_lookups;
 extern uint32_t netdev_route_misses;
 
-/** Fill `*out` with route `n` of the main table, from 0, and return 1; 0
- * past the last. The routes addresses and gateways imply come first,
- * interface by interface, then the added ones. */
+/** Fill `*out` with route `n` of the main table of the network namespace
+ * `ns`, from 0, and return 1; 0 past the last. The routes addresses and
+ * gateways imply come first, interface by interface, then the added ones.
+ * The `_in` calls take the namespace, those without it the caller's
+ * (`net_ns_here`). */
+int netdev_route_at_in(const struct netns *ns, int n, struct netdev_rt *out);
 int netdev_route_at(int n, struct netdev_rt *out);
 
 /** `netdev_route_at` of the routes of the tables but the main and the
  * local, which programs alone add. */
+int netdev_route_other_at_in(const struct netns *ns, int n, struct netdev_rt *out);
 int netdev_route_other_at(int n, struct netdev_rt *out);
 
 /** Enumerate the local table, with each shared route listed once. */
+int netdev_local_route_at_in(const struct netns *ns, int n, struct netdev_rt *out);
 int netdev_local_route_at(int n, struct netdev_rt *out);
 
-/** Change a local-table route under net_lock, including an address route. */
+/** Change a local-table route under net_lock, including an address route,
+ * of `nd`'s namespace, or the caller's for a NULL `nd`. */
 int netdev_local_route_change(struct netdev *nd, const struct netdev_rt *r, int del, int replace);
 
-/** Return the device of an added local or broadcast route covering dst. */
+/** Return the device of an added local or broadcast route of `ip_ns`
+ * covering dst. */
 struct netdev *netdev_added_local(uint32_t dst, int kind);
 
 /** Install or change address slot a's prefix metric under net_lock.
@@ -623,8 +701,13 @@ void netdev_route_flush(struct netdev *nd, int all);
 /** Remove routes whose specified source has ceased to be local. */
 void netdev_route_lost_source(uint32_t ip);
 
+/** Remove the IPv4 and IPv6 routes of the network namespace `ns`, which has
+ * ended, those of its `lo` among them. Call under net_lock. */
+void netdev_route_ns_gone(const struct netns *ns);
+
 /** Change a route of the main or a numbered table, the main for a `table`
- * of 0, under net_lock. A route of a type with no interface takes `lo` as
+ * of 0, under net_lock, in `nd`'s namespace, or the caller's for a NULL
+ * `nd`. A route of a type with no interface takes the namespace's `lo` as
  * `nd`. Delete matches the supplied selectors, with scope 255 and zero
  * protocol, metric and type as wildcards. */
 int netdev_route_change(struct netdev *nd, const struct netdev_rt *r, int del, int replace);

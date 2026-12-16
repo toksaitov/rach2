@@ -74,7 +74,7 @@ Each machine makes its own identity at its first start. No image and no file of 
 
 ## Updating
 
-Change `VERSION`, `RELEASED` and both digests in `build_tailscale.sh`, and take `LICENSE`, `PATENTS` and `licenses/tailscale.md`, here `third-party.txt`, from the source at the version's tag. Move the test's `go.mod` to the same version and Go's pin in `build_tailnet.sh` to the one it names. Build both architectures, see that each image keeps its free space, and run the test on both.
+Change `VERSION`, `RELEASED` and both digests in `build_tailscale.sh`, and take `LICENSE`, `PATENTS` and `licenses/tailscale.md`, here `third-party.txt`, from the source at the version's tag. Move the test's `go.mod` to the same version and Go's pin in `build_tailnet.sh` to the one it names. Build both architectures, see that each image keeps its free space, and run `tests/run tailscale` on both.
 
 ## Limits
 
@@ -85,4 +85,4 @@ Change `VERSION`, `RELEASED` and both digests in `build_tailscale.sh`, and take 
 
 ## Tests
 
-[`tests/system/tailscale/userspace/`](../../tests/system/tailscale/userspace/Readme.md) opens SSH to the RAM system through a tailnet of its own, on both architectures.
+`tests/run tailscale` opens SSH to the RAM system through [a tailnet of its own](../../tests/system/tailscale/userspace/Readme.md), on both architectures.

@@ -1837,6 +1837,37 @@ $(SELFBUILD_PROBES): tests/default-probes
 # `tests/run ssh`: logins over SSH with nobody at the keyboard, the case of
 # tests/cases/machine.ssh.json.
 
+# `tests/run tailscale`: SSH to a system that runs from RAM, the metal kernel
+# with Tailscale in its RAM root, through its userspace node on a tailnet of
+# the case's own: the node enrols with an auth key from a USB stick, takes SSH
+# from the peer the policy allows and drops the other's, reaches a peer's web
+# server, keeps its address and its SSH host key through a reboot and a clock
+# set to 2001, and without its state is a new machine, which a person approves.
+# It is the case of tests/cases/machine.tailscale.json.
+#
+# The tailnet's program is made of Tailscale's own packages; build_tailnet.sh
+# brings the pinned Go toolchain and the modules once, into build/cache/go.
+TAILNET     = build/tests/system/tailscale/tailnet
+TAILNET_DIR = tests/system/tailscale/userspace
+$(TAILNET): $(TAILNET_DIR)/build_tailnet.sh $(addprefix $(TAILNET_DIR)/tailnet/,main.go go.mod go.sum) $(SHA256TOOL)
+	sh $(TAILNET_DIR)/build_tailnet.sh
+# The stick that keeps the node's identity, empty, labelled RACH2: exFAT on
+# x86-64, as Rach2's sticks have, and FAT32 on i686.
+$(IMAGES_DIR)/tailscale-state.img: $(MKEXFATFIXTURE) $(MKMBR)
+	@mkdir -p $(@D)
+	rm -f $@ $@.tmp $@.volume
+ifeq ($(ARCH),x86_64)
+	$(MKEXFATFIXTURE) --make $@.volume --sectors 65536 --offset 2048 > /dev/null
+	dd if=/dev/zero of=$@.tmp bs=1048576 count=1 2>/dev/null
+	cat $@.volume >> $@.tmp && rm -f $@.volume
+	$(MKMBR) --lba $@.tmp 2048:65536:07 > /dev/null
+else
+	dd if=/dev/zero of=$@.tmp bs=1048576 count=0 seek=64 2>/dev/null
+	$(MKMBR) --lba $@.tmp 2048:129024:0c > /dev/null
+	mformat -i $@.tmp@@1048576 -F -T 129024 -v RACH2 ::
+endif
+	mv $@.tmp $@
+
 # The artifact of the ssh cases beyond the kernel, the scenario, the flood and
 # the demo credentials: a disk of os-real, of which each case boots a private
 # copy.
@@ -1856,6 +1887,64 @@ $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
                              $(ARCH_BUILD)/utils/sbin/oompressure-guest $(DROPBEAR_BIN) \
                              | preflight krffs
 	$(MKIMAGE) krffs/manifests/oom-test.manifest $@ 4 1024
+
+# `tests/run cgroup2`: the cgroup v2 hierarchy from process 1 of a machine of
+# its own: a service started into its group with clone3, whose worker stays a
+# member, with its thread, after its manager has gone; a threaded process moved
+# between groups by a thread's ID; a subtree delegated to a user, who moves
+# processes inside it and can move none in or out; the population events that
+# an inotify watch of cgroup.events sees; and cgroup.kill, which ends the
+# service and spares its sibling. It is the case of
+# tests/cases/machine.cgroup2.json, and its RAM root is made below, whose
+# /sbin/init is tests/cases/machine/cgroup2_guest.c.
+
+# `tests/run devbpf`: the device programs of a cgroup, by bpf(2) from process 1
+# of a machine of its own: unsafe programs refused by the checker, the rule
+# runc writes for a device attached to a group, replaced as runc does on an
+# update, joined by a child group's own program and detached as systemd does,
+# with /dev/null and /dev/zero opened after each step by a process of the
+# group, as root and after setuid and execve. It is the case of
+# tests/cases/machine.devbpf.json, with tests/cases/machine/devbpf_guest.c as
+# the /sbin/init of its RAM root.
+SOLE_INITS = cgroup2 devbpf
+$(SOLE_INITS:%=$(ARCH_BUILD)/utils/sbin/%-guest): \
+    $(ARCH_BUILD)/utils/sbin/%-guest: tests/cases/machine/%_guest.c $(LIBC_STAMP)
+	@mkdir -p $(@D)
+	$(CROSS_PREFIX)gcc $(ARCH_CFLAGS) $(ARCH_LDFLAGS) -O2 -Wall -Wextra -Werror \
+	    -static -nostdlib -isystem $(ARCH_MUSL)/include -Wl,-z,noexecstack -o $@ \
+	    $(ARCH_MUSL)/lib/crt1.o $(ARCH_MUSL)/lib/crti.o $< $(LIBC_A) -lgcc $(ARCH_MUSL)/lib/crtn.o
+
+$(SOLE_INITS:%=$(IMAGES_DIR)/%-test.krffs): \
+    $(IMAGES_DIR)/%-test.krffs: krffs/manifests/%-test.manifest $(IMAGE_TOOLS) \
+                                $(ARCH_BUILD)/utils/sbin/%-guest | preflight krffs
+	$(MKIMAGE) $< $@ 4 1024
+
+# `tests/run nix-init`: nix-init, the first program of a NixOS root, started by
+# the kernel from a root image on a data partition: the generation that the
+# record names started as process 1 with /run, /run/keys, /nix and /home
+# mounted; and, for each of no record, a record cut short, no store, a
+# generation that is not there, a bind that fails, a generation built for an
+# initrd and an interpreter that is not there, one line that names the fault,
+# then a restart, with no generation started. They are the cases of
+# tests/cases/machine.nix-init.json, each with its disk from this rule.
+$(IMAGES_DIR)/nix-init/%.disk: tests/system/nixinit_disk.sh $(NIXINIT_BIN) $(BUSYBOX_BIN) $(MKMBR)
+	@mkdir -p $(@D)
+	TMPDIR=$(CURDIR)/build/tmp sh tests/system/nixinit_disk.sh $* $(NIXINIT_BIN) $(BUSYBOX_BIN) $(MKMBR) $@
+
+# `tests/run nix-boot`: a made-up NixOS on a copy of the installer's disk,
+# booted through GRUB as an installed machine starts: a generation published,
+# tried once, kept and rolled back; bootctl's commands and the text entry with
+# a root image named; a candidate and a running generation that do not come
+# up; power cut with the data partition or the root image left unfit, and
+# before each step of a publication and of a health record; and a root in
+# memory. They are the cases of tests/cases/host.nix-boot.json, each a case of
+# nix/boot/check.py.
+build/tests/cases/host/nixboot: tests/cases/host/nixboot.c \
+    tests/cases/host/native.c tests/cases/host/native.h \
+    $(filter-out tests/cases/host/host.c tests/cases/host/sanitizer_tool.c tools/etude/json.c utils/sha256.c,$(ETUDE_HOSTCASE_SRC))
+	@mkdir -p $(@D)
+	$(ETUDE_LINK) -std=c99 -D_DEFAULT_SOURCE -Itools/etude/include -Itools/etude \
+	    $(ETUDE_PLATFORM_FLAGS) $(ETUDE_PLATFORM_LIBS)
 
 # The disk of the dhcp family's `disk` case (tests/cases/machine.dhcp.json): a
 # disk of os-real, of which the case boots one private copy twice.
@@ -2123,6 +2212,26 @@ $(ETUDE_SCENARIO_DISK): krffs/manifests/etude-scenario.manifest $(MKDISK) \
 # inspected over a socket of its own, and each result held to the exact list
 # of known failures. It is the case of tests/cases/host.esctest2.json, which
 # etude runs; mk/esctest2.mk packages the driver.
+
+# `tests/run rdp`: the RDP server, built for the Linux host, driven over TCP on
+# the loopback by a FreeRDP client with a screen, a sound card and a microphone
+# in memory: the logons it takes and those it refuses, input and the Russian
+# and Kyrgyz layouts, the clipboard, sound, the microphone, a resize, each
+# codec, a backlog, a slow link, and a session kept through lost, replaced and
+# ended connections. It is the case of tests/cases/host.rdp.json, which etude
+# runs. rdp/Makefile builds the programs, and with them the pinned FreeRDP.
+RDP_PROGRAMS = $(addprefix build/rdp/,rdpd rdp-cred rdp-session rdp-connection rdp-probe rdp-relay)
+$(call together,$(RDP_PROGRAMS)): ask-the-sub-make | preflight
+	@$(MAKE) --no-print-directory -C rdp server probe
+build/tests/system/rdp/cases.sh: tests/system/rdp/tcp/cases.sh
+	@mkdir -p $(@D)
+	cp $< $@
+build/tests/cases/host/rdptcp: tests/cases/host/rdptcp.c \
+    tests/cases/host/native.c tests/cases/host/native.h \
+    $(filter-out tests/cases/host/host.c tests/cases/host/sanitizer_tool.c tools/etude/json.c utils/sha256.c,$(ETUDE_HOSTCASE_SRC))
+	@mkdir -p $(@D)
+	$(ETUDE_LINK) -std=c99 -D_DEFAULT_SOURCE -Itools/etude/include -Itools/etude \
+	    $(ETUDE_PLATFORM_FLAGS) $(ETUDE_PLATFORM_LIBS)
 
 # `tests/run krffscheck`: what the offline checker says about images broken on
 # purpose. No machine is booted. They are the cases of

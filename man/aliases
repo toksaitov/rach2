@@ -329,6 +329,8 @@ qemu-system-x86_64 1 qemu-system
 qemu-system-x86_64-microvm 1 qemu-system
 rdate 1 busybox-util-linux
 rdev 1 busybox-util-linux
+rdp-connection 8 rdpd
+rdp-session 8 rdpd
 readahead 1 busybox-miscutils
 readlink 1 busybox-coreutils
 readlink 2 symlink

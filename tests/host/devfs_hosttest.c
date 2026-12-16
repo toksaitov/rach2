@@ -36,8 +36,9 @@ static void check(int ok, const char *what)
 }
 
 /** Count an open of a pty master. Returns descriptor 7. */
-int pty_open_master(int flags)
+int pty_open_master(int pts, int flags)
 {
+    (void)pts;
     (void)flags;
     master_calls++;
     return 7;

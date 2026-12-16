@@ -26,7 +26,10 @@
 #include "../ip6/mld6.h"
 #include "../ip6/nd6.h"
 #include "../ip6/route6.h"
+#include "../ip/ip.h"
+#include "../rule.h"
 #include "../socket/packet.h"
+#include "tap.h"
 #include "../../cmdline.h"
 #include "../../fs/synthfs.h"
 #include "../../fs/sysfs.h"
@@ -214,8 +217,8 @@ struct netdev *netdev_owner6(const uint8_t *addr)
     for (i = 0; i < netdev_listed(); i++) {
         struct netdev *nd = netdev_at(i);
         struct netdev_addr6 *a = netdev_addr6_of(nd, addr);
-        if (nd->up && a && !(a->flags & (NETDEV_A6_TENTATIVE | NETDEV_A6_DADFAILED)) &&
-            !a->local_route_deleted)
+        if (nd->up && nd->ns == ip_ns && a &&
+            !(a->flags & (NETDEV_A6_TENTATIVE | NETDEV_A6_DADFAILED)) && !a->local_route_deleted)
             return nd;
     }
     return route6_added_local(addr);
@@ -226,23 +229,36 @@ struct netdev *netdev_first(void)
     return netdev_count() > 0 ? netdev_at(0) : 0;
 }
 
-struct netdev *netdev_by_name(const char *name)
+/** Whether `nd` is named `name`. */
+static int named(const struct netdev *nd, const char *name)
 {
+    const char *a = nd->name;
+
+    while (*a != 0 && *a == *name) {
+        a++;
+        name++;
+    }
+    return *a == 0 && *name == 0;
+}
+
+struct netdev *netdev_by_name_in(const struct netns *ns, const char *name)
+{
+    struct netdev *nd;
     int i;
 
     for (i = 0; i < netdev_listed(); i++) {
-        const char *a = netdev_at(i)->name;
-        const char *b = name;
-
-        while (*a != 0 && *a == *b) {
-            a++;
-            b++;
-        }
-        if (*a == 0 && *b == 0) {
-            return netdev_at(i);
+        nd = netdev_at(i);
+        if (nd->ns == ns && named(nd, name)) {
+            return nd;
         }
     }
-    return 0;
+    nd = ns ? netif_lo_of(ns) : 0;
+    return nd && named(nd, name) ? nd : 0;
+}
+
+struct netdev *netdev_by_name(const char *name)
+{
+    return netdev_by_name_in(net_ns_here(), name);
 }
 
 int netdev_holds(const struct netdev *nd, uint32_t ip)
@@ -340,7 +356,7 @@ static int owns_locked(uint32_t ip)
         return 0;
     for (i = 0; i < netdev_count(); i++) {
         struct netdev *nd = netdev_at(i);
-        for (a = -1; a < nd->naddr2; a++)
+        for (a = -1; a < nd->naddr2 && nd->ns == ip_ns; a++)
             if (netdev_addr_local(nd, a, ADDR4_LOCAL) == ip)
                 return 1;
     }
@@ -367,7 +383,7 @@ static int broadcast_locked(uint32_t ip)
     for (i = 0; i < netdev_count(); i++) {
         const struct netdev *nd = netdev_at(i);
 
-        for (a = -1; a < nd->naddr2; a++) {
+        for (a = -1; a < nd->naddr2 && nd->ns == ip_ns; a++) {
             if (ip && (ip == netdev_addr_local(nd, a, ADDR4_BROADCAST) ||
                        ip == netdev_addr_local(nd, a, ADDR4_SUBNET_BROADCAST)))
                 return 1;
@@ -646,7 +662,7 @@ int netdev_rename(struct netdev *nd, const char *name, uint32_t len)
     if (nd->up) {
         return -EBUSY;
     }
-    if (netdev_by_name(want)) {
+    if (netdev_by_name_in(nd->ns, want)) {
         return -EEXIST;
     }
     klog(KLOG_INFO, "net", "%s: renamed %s", nd->name, want);
@@ -657,13 +673,28 @@ int netdev_rename(struct netdev *nd, const char *name, uint32_t len)
     return 0;
 }
 
+/** Another interface of `nd`'s namespace with `nd`'s name, or NULL. */
+static struct netdev *other_named(const struct netdev *nd)
+{
+    struct netdev *has;
+    int i;
+
+    for (i = 0; (has = netdev_at(i)) != 0; i++) {
+        if (has != nd && has->ns == nd->ns && named(has, nd->name)) {
+            return has;
+        }
+    }
+    has = nd->ns ? netif_lo_of(nd->ns) : 0;
+    return has && has != nd && named(has, nd->name) ? has : 0;
+}
+
 void netdev_name_eth(struct netdev *nd)
 {
     int n;
 
     for (n = 0; n < 99; n++) {
         name_iface(nd, n);
-        if (!netdev_by_name(nd->name)) {
+        if (!other_named(nd)) {
             return;
         }
     }
@@ -677,7 +708,7 @@ int netdev_register(struct netdev *nd)
     uint32_t flags;
     int i, slot;
 
-    if (!nd || !nd->ops || !nd->ops->tx || !nd->name[0] || netdev_by_name(nd->name))
+    if (!nd || !nd->ops || !nd->ops->tx || !nd->name[0] || netdev_by_name_in(nd->ns, nd->name))
         return -EINVAL;
     if (netdev_count() >= NETDEV_MAX || next_index <= 0 || next_index == 0x7fffffff)
         return -ENOSPC;
@@ -737,12 +768,13 @@ static void drop_addresses(struct netdev *nd)
         (void)netconf_set_address(nd, 0, 0);
 }
 
-void netdev_withdraw(struct netdev *nd)
+/** Take `nd` down and drop its addresses, routes, neighbours, IPv6 state and
+ * packet sockets' binding, as it leaves or changes namespace. The caller
+ * holds net_lock. */
+static void strip(struct netdev *nd)
 {
-    uint32_t flags;
     int n, count;
 
-    flags = net_lock();
     (void)netconf_set_up(nd, 0);
     drop_addresses(nd);
     arp_forget_dev(nd);
@@ -760,7 +792,93 @@ void netdev_withdraw(struct netdev *nd)
     }
     ip6_forget_dev(nd);
     packet_dev_gone(nd->index);
+}
+
+void netdev_withdraw(struct netdev *nd)
+{
+    uint32_t flags = net_lock();
+
+    strip(nd);
     netdev_unregister(nd);
+    net_unlock(flags);
+}
+
+/** Put `nd`, stripped, in the namespace `to`, under a new index when it
+ * has 1, which a namespace's `lo` has there. The caller holds net_lock. */
+static void place(struct netdev *nd, const struct netns *to)
+{
+    strip(nd);
+    nd->ns = to;
+    if (to && nd->index == 1) {
+        nd->index = next_index++;
+    }
+}
+
+int netdev_move(struct netdev *nd, const struct netns *to)
+{
+    uint32_t flags;
+
+    if (nd->loopback || nd->ns_local) {
+        return -EINVAL;
+    }
+    if (nd->ns == to) {
+        return 0;
+    }
+    if (netdev_by_name_in(to, nd->name)) {
+        return -EEXIST;
+    }
+    if (to && (next_index <= 0 || next_index == 0x7fffffff) && nd->index == 1) {
+        return -ENOSPC;
+    }
+    klog(KLOG_INFO, "net", "%s: moved to another network namespace", nd->name);
+    flags = net_lock();
+    place(nd, to);
+    net_unlock(flags);
+    return 0;
+}
+
+/** The first interface of the namespace `ns` but its `lo`, or NULL. */
+static struct netdev *first_in(const struct netns *ns)
+{
+    struct netdev *nd;
+    int i;
+
+    for (i = 0; (nd = netdev_at(i)) != 0; i++) {
+        if (nd->ns == ns) {
+            return nd;
+        }
+    }
+    return 0;
+}
+
+void netdev_ns_gone(const struct netns *ns)
+{
+    struct netdev *nd;
+    uint32_t flags;
+
+    if (!ns) {
+        return;
+    }
+    tap_ns_gone(ns);
+    while ((nd = first_in(ns)) != 0) {
+        if (nd->link_kind && nd->link_kind->dellink && nd->link_kind->dellink(nd) == 0) {
+            continue;
+        }
+        flags = net_lock();
+        place(nd, 0);
+        if (other_named(nd)) {
+            netdev_name_eth(nd);
+        }
+        net_unlock(flags);
+        klog(KLOG_INFO, "net", "%s: back in the first network namespace", nd->name);
+    }
+    flags = net_lock();
+    netdev_route_ns_gone(ns);
+    net_rule_ns_gone(ns);
+    nd = netif_lo_of(ns);
+    if (nd) {
+        netdev_addr_free(nd);
+    }
     net_unlock(flags);
 }
 

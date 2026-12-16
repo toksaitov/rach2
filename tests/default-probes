@@ -159,6 +159,9 @@ musl/inotifymusl
 # What a VPN daemon such as Tailscale asks of the stack: interfaces of
 # Linux's names, a TUN's virtio header, and rules that route by mark.
 musl/vpnmusl
+# Interfaces, addresses, routes and rules of a network namespace's own, a
+# TUN made in one, and interfaces moved between them.
+musl/netnsmusl
 # /dev/vhost-net driven as QEMU's vhost=on drives it, on a tap of its own.
 musl/vhostmusl
 # AF_UNIX: pairs, descriptors and credentials in messages, and names in the
@@ -213,6 +216,9 @@ musl/mountinfomusl
 # The calls that make a mount in steps: a tmpfs written before it has a place,
 # made read-only and moved there; copies of trees; attributes; and refusals.
 musl/mountapimusl
+# The synthetic file systems a container mounts for itself: a devpts with its own
+# numbers and ptmx, a proc with hidepid= and subset=, a sysfs, and covers on them.
+musl/synthmntmusl
 # memfd_create, its descriptor and name, and each seal.
 musl/memfdmusl
 # Memory seals, remote advice and release, cache counts and secret memory.

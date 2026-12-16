@@ -12,9 +12,17 @@
  * the longest prefix, then of the lowest metric, then the first found, which
  * puts an implied route before an added one of the same prefix and metric,
  * as Linux's kernel routes come first.
+ *
+ * Each network namespace has tables of its own: a route is its interface's
+ * namespace's, and one of a type with no interface is on that namespace's
+ * `lo`. A listing gives the routes of the namespace it is asked for, and a
+ * lookup reads those of `ip_ns`, the namespace the stack sends or delivers
+ * for.
  */
 
 #include "driver/netdev.h"
+#include "ip/ip.h"
+#include "ip6/route6.h"
 #include "net.h"
 #include "netconf.h"
 #include "rule.h"
@@ -215,14 +223,14 @@ static int local_seen(const struct netdev *nd, int a, int bit, uint32_t dst)
     return 0;
 }
 
-/** Find an added route by its position among those of `tables`, one of
- * TABLES_*. */
-static int added_at(int n, int tables, struct netdev_rt *out)
+/** Find an added route of the namespace `ns` by its position among those of
+ * `tables`, one of TABLES_*. */
+static int added_at(const struct netns *ns, int n, int tables, struct netdev_rt *out)
 {
     int i;
     for (i = 0; i < added_room; i++) {
         const struct added_rt *entry = &added[i];
-        if (entry->nd && tables_of(&entry->row) == tables && n-- == 0) {
+        if (entry->nd && entry->nd->ns == ns && tables_of(&entry->row) == tables && n-- == 0) {
             *out = entry->row;
             out->src = out->prefsrc ? out->prefsrc
                        : typed(out) ? 0
@@ -233,13 +241,13 @@ static int added_at(int n, int tables, struct netdev_rt *out)
     return 0;
 }
 
-/** Enumerate local routes under the caller's net_lock. */
-static int local_route_at(int n, struct netdev_rt *out)
+/** Enumerate the local routes of `ns` under the caller's net_lock. */
+static int local_route_at(const struct netns *ns, int n, struct netdev_rt *out)
 {
     int i, a, bit;
     for (i = 0; i < netdev_count(); i++) {
         struct netdev *nd = netdev_at(i);
-        for (a = -1; a < nd->naddr2; a++) {
+        for (a = -1; a < nd->naddr2 && nd->ns == ns; a++) {
             for (bit = ADDR4_LOCAL; bit <= ADDR4_SUBNET_BROADCAST; bit *= 2) {
                 uint32_t dst = netdev_addr_local(nd, a, bit);
                 if (!dst || local_seen(nd, a, bit, dst) || n-- != 0)
@@ -261,16 +269,21 @@ static int local_route_at(int n, struct netdev_rt *out)
             }
         }
     }
-    return added_at(n, TABLES_LOCAL, out);
+    return added_at(ns, n, TABLES_LOCAL, out);
+}
+
+int netdev_local_route_at_in(const struct netns *ns, int n, struct netdev_rt *out)
+{
+    uint32_t flags = net_lock();
+    int found = local_route_at(ns, n, out);
+
+    net_unlock(flags);
+    return found;
 }
 
 int netdev_local_route_at(int n, struct netdev_rt *out)
 {
-    uint32_t flags = net_lock();
-    int found = local_route_at(n, out);
-
-    net_unlock(flags);
-    return found;
+    return netdev_local_route_at_in(net_ns_here(), n, out);
 }
 
 int netdev_has_link_route(const struct netdev *nd, uint32_t dst, uint32_t mask)
@@ -286,14 +299,17 @@ int netdev_has_link_route(const struct netdev *nd, uint32_t dst, uint32_t mask)
     return 0;
 }
 
-/** Enumerate main-table routes under the caller's net_lock. */
-static int route_at(int n, struct netdev_rt *out)
+/** Enumerate the main-table routes of `ns` under the caller's net_lock. */
+static int route_at(const struct netns *ns, int n, struct netdev_rt *out)
 {
     int i, got;
 
     for (i = 0; i < netdev_count(); i++) {
         struct netdev *nd = netdev_at(i);
 
+        if (nd->ns != ns) {
+            continue;
+        }
         got = implied_at(nd, n, out);
         if (got > 0) {
             out->ifindex = nd->index;
@@ -301,13 +317,27 @@ static int route_at(int n, struct netdev_rt *out)
         }
         n += got;
     }
-    return added_at(n, TABLES_MAIN, out);
+    return added_at(ns, n, TABLES_MAIN, out);
+}
+
+int netdev_route_at_in(const struct netns *ns, int n, struct netdev_rt *out)
+{
+    uint32_t flags = net_lock();
+    int found = route_at(ns, n, out);
+
+    net_unlock(flags);
+    return found;
 }
 
 int netdev_route_at(int n, struct netdev_rt *out)
 {
+    return netdev_route_at_in(net_ns_here(), n, out);
+}
+
+int netdev_route_other_at_in(const struct netns *ns, int n, struct netdev_rt *out)
+{
     uint32_t flags = net_lock();
-    int found = route_at(n, out);
+    int found = added_at(ns, n, TABLES_OTHER, out);
 
     net_unlock(flags);
     return found;
@@ -315,24 +345,21 @@ int netdev_route_at(int n, struct netdev_rt *out)
 
 int netdev_route_other_at(int n, struct netdev_rt *out)
 {
-    uint32_t flags = net_lock();
-    int found = added_at(n, TABLES_OTHER, out);
-
-    net_unlock(flags);
-    return found;
+    return netdev_route_other_at_in(net_ns_here(), n, out);
 }
 
-/** The card of index `index`, or NULL. */
-static struct netdev *dev_of(int index)
+/** The interface of index `index` of the namespace `ns`, `lo` but for a
+ * namespace's own, or NULL. */
+static struct netdev *dev_of(const struct netns *ns, int index)
 {
     int i;
 
     for (i = 0; i < netdev_count(); i++) {
-        if (netdev_at(i)->index == index) {
+        if (netdev_at(i)->index == index && netdev_at(i)->ns == ns) {
             return netdev_at(i);
         }
     }
-    return 0;
+    return ns && index == 1 ? netif_lo_of(ns) : 0;
 }
 
 struct netdev *netdev_route(uint32_t dst, uint32_t *via)
@@ -352,8 +379,8 @@ struct netdev *netdev_route_on(uint32_t dst, int ifindex, uint32_t *via)
 /** Whether `r` covers `dst` and may carry it: a route of a type with no
  * interface, or one of an interface that is up, `ifindex`'s when it is not
  * 0. Takes it into `*best` when it is better than the `*found` there. */
-static void table_take(const struct netdev_rt *r, uint32_t dst, int ifindex, struct netdev_rt *best,
-                       int *found)
+static void table_take(const struct netns *ns, const struct netdev_rt *r, uint32_t dst, int ifindex,
+                       struct netdev_rt *best, int *found)
 {
     struct netdev *nd;
 
@@ -361,7 +388,7 @@ static void table_take(const struct netdev_rt *r, uint32_t dst, int ifindex, str
         return;
     }
     if (!typed(r)) {
-        nd = dev_of(r->ifindex);
+        nd = dev_of(ns, r->ifindex);
         if (!nd || !nd->up || (ifindex && r->ifindex != ifindex)) {
             return;
         }
@@ -372,33 +399,36 @@ static void table_take(const struct netdev_rt *r, uint32_t dst, int ifindex, str
     }
 }
 
-/** The best route to `dst` in `table`, as `netdev_route_lookup_mark` says,
- * into `*best`: 1, or 0 when the table has none. The local table, whose
- * addresses `ip_is_local` judges before a lookup, has none here. The caller
- * holds net_lock. */
-static int table_best(uint32_t table, uint32_t dst, int ifindex, struct netdev_rt *best)
+/** The best route to `dst` in `table` of `ns`, as
+ * `netdev_route_lookup_mark` says, into `*best`: 1, or 0 when the table has
+ * none. The local table, whose addresses `ip_is_local` judges before a
+ * lookup, has none here. The caller holds net_lock. */
+static int table_best(const struct netns *ns, uint32_t table, uint32_t dst, int ifindex,
+                      struct netdev_rt *best)
 {
     struct netdev_rt r;
     int i, found = 0;
 
     if (table == NET_TABLE_MAIN) {
-        for (i = 0; route_at(i, &r); i++) {
-            table_take(&r, dst, ifindex, best, &found);
+        for (i = 0; route_at(ns, i, &r); i++) {
+            table_take(ns, &r, dst, ifindex, best, &found);
         }
     } else if (table != NET_TABLE_LOCAL) {
         for (i = 0; i < added_room; i++) {
-            if (added[i].nd && added[i].row.table == table) {
-                table_take(&added[i].row, dst, ifindex, best, &found);
+            if (added[i].nd && added[i].nd->ns == ns && added[i].row.table == table) {
+                table_take(ns, &added[i].row, dst, ifindex, best, &found);
             }
         }
     }
     return found;
 }
 
-/** Select a route and its interface through the rules, under the caller's
- * net_lock. */
-static struct netdev *route_lookup(uint32_t dst, int ifindex, uint32_t mark, struct netdev_rt *best)
+/** Select a route of `ns` and its interface through the rules, under the
+ * caller's net_lock. */
+static struct netdev *route_lookup(const struct netns *ns, uint32_t dst, int ifindex, uint32_t mark,
+                                   struct netdev_rt *best)
 {
+    struct netdev *lo = netif_lo_of(ns);
     struct net_rule_walk walk;
     struct net_flow fl;
     struct netdev_rt r;
@@ -411,27 +441,28 @@ static struct netdev *route_lookup(uint32_t dst, int ifindex, uint32_t mark, str
     to[2] = (uint8_t)(dst >> 8);
     to[3] = (uint8_t)dst;
     k_memset(&fl, 0, sizeof(fl));
+    fl.ns = ns;
     fl.family = NET_RULE_V4;
     fl.dst = to;
     fl.mark = mark;
-    fl.iif = netdev_loopback() ? netdev_loopback()->index : 0;
+    fl.iif = lo ? lo->index : 0;
     fl.oif = ifindex;
     walk.pos = 0;
     while (net_rule_next(&fl, &walk) > 0) {
-        if (!table_best(walk.table, dst, ifindex, &r) || r.type == NETDEV_RTN_THROW ||
+        if (!table_best(ns, walk.table, dst, ifindex, &r) || r.type == NETDEV_RTN_THROW ||
             prefix_len(r.mask) <= walk.suppress_prefixlen) {
             continue;
         }
         if (r.type == NETDEV_RTN_UNICAST) {
             *best = r;
-            out = dev_of(r.ifindex);
+            out = dev_of(ns, r.ifindex);
         }
         break;
     }
     if (!out && ifindex) {
         /* Linux's rule for a socket bound to a card: with no route of the
          * card's, the destination is taken to be on its link. */
-        out = dev_of(ifindex);
+        out = dev_of(ns, ifindex);
         if (out && out->up) {
             struct netdev_rt direct = {0};
             direct.dst = dst;
@@ -460,7 +491,7 @@ struct netdev *netdev_route_lookup_mark(uint32_t dst, int ifindex, uint32_t mark
     uint32_t flags = net_lock();
     struct netdev *nd;
 
-    nd = route_lookup(dst, ifindex, mark, best);
+    nd = route_lookup(ip_ns, dst, ifindex, mark, best);
     net_unlock(flags);
     return nd;
 }
@@ -576,7 +607,8 @@ struct netdev *netdev_added_local(uint32_t dst, int kind)
     int i;
     for (i = 0; i < added_room; i++) {
         const struct added_rt *e = &added[i];
-        if (e->nd && e->row.kind == kind && (dst & e->row.mask) == e->row.dst &&
+        if (e->nd && e->nd->ns == ip_ns && e->row.kind == kind &&
+            (dst & e->row.mask) == e->row.dst &&
             (!best || e->row.mask > best->row.mask ||
              (e->row.mask == best->row.mask && e->row.metric < best->row.metric)))
             best = e;
@@ -602,14 +634,14 @@ static void remove_generated(struct netdev *nd, const struct netdev_rt *r)
     }
 }
 
-/** Find a generated route to delete or replace. */
-static struct netdev *generated_match(struct netdev *nd, const struct netdev_rt *r, int del,
-                                      struct netdev_rt *old)
+/** Find a generated route of `ns` to delete or replace. */
+static struct netdev *generated_match(const struct netns *ns, struct netdev *nd,
+                                      const struct netdev_rt *r, int del, struct netdev_rt *old)
 {
     int i, n;
     for (i = 0; i < netdev_count(); i++) {
         struct netdev *at = netdev_at(i);
-        if (del && nd && nd != at)
+        if (at->ns != ns || (del && nd && nd != at))
             continue;
         for (n = 0; implied_at(at, n, old) > 0; n++) {
             if (old->dst == r->dst && old->mask == r->mask &&
@@ -620,11 +652,23 @@ static struct netdev *generated_match(struct netdev *nd, const struct netdev_rt 
     return 0;
 }
 
+/** Whether an interface of `ns` has the address `ip`, under net_lock. */
+static int owned(const struct netns *ns, uint32_t ip)
+{
+    const struct netns *was = ip_ns;
+    int has;
+
+    ip_ns = ns;
+    has = netdev_owns(ip);
+    ip_ns = was;
+    return has;
+}
+
 /** Check the prefix, device, preferred source and gateway before insertion. */
 static int route_valid(struct netdev *nd, const struct netdev_rt *r)
 {
     if (!nd || !mask_contiguous(r->mask) || (r->dst & ~r->mask) != 0 ||
-        (r->prefsrc && !netdev_owns(r->prefsrc)))
+        (r->prefsrc && !owned(nd->ns, r->prefsrc)))
         return -EINVAL;
     if (r->type && typed(r))
         return r->gw ? -EINVAL : 0;
@@ -643,8 +687,10 @@ static void local_store(int slot, struct netdev *nd, const struct netdev_rt *r)
     added[slot].row.type = r->kind == NETDEV_RT_LOCAL ? NETDEV_RTN_LOCAL : NETDEV_RTN_BROADCAST;
 }
 
-/** Find an explicit slot to replace or delete, or the first free slot. */
-static int local_slot(const struct netdev *nd, const struct netdev_rt *r, int del)
+/** Find an explicit slot of `ns` to replace or delete, or the first free
+ * slot. */
+static int local_slot(const struct netns *ns, const struct netdev *nd, const struct netdev_rt *r,
+                      int del)
 {
     int i, slot = -1;
     for (i = 0; i < added_room; i++) {
@@ -652,7 +698,8 @@ static int local_slot(const struct netdev *nd, const struct netdev_rt *r, int de
         if (!e->nd) {
             if (!del && slot < 0)
                 slot = i;
-        } else if (e->row.kind >= NETDEV_RT_LOCAL && (!r->kind || r->kind == e->row.kind) &&
+        } else if (e->nd->ns == ns && e->row.kind >= NETDEV_RT_LOCAL &&
+                   (!r->kind || r->kind == e->row.kind) &&
                    (del ? ((!nd || nd == e->nd) && route_matches(&e->row, r))
                         : (r->dst == e->row.dst && r->mask == e->row.mask &&
                            r->metric == e->row.metric)))
@@ -661,10 +708,28 @@ static int local_slot(const struct netdev *nd, const struct netdev_rt *r, int de
     return slot;
 }
 
+/** Whether `ns`'s local table has a generated route that a change of `r` on
+ * `nd`, NULL for any, finds, as `local_slot` finds an added one; the route
+ * is put in `*row`. */
+static int local_find(const struct netns *ns, const struct netdev *nd, const struct netdev_rt *r,
+                      int del, struct netdev_rt *row)
+{
+    int n;
+
+    for (n = 0; local_route_at(ns, n, row); n++) {
+        if ((!nd || nd->index == row->ifindex) && (!r->kind || r->kind == row->kind) &&
+            (del ? route_matches(row, r)
+                 : (r->dst == row->dst && r->mask == row->mask && r->metric == row->metric)))
+            return 1;
+    }
+    return 0;
+}
+
 int netdev_local_route_change(struct netdev *nd, const struct netdev_rt *r, int del, int replace)
 {
+    const struct netns *ns = nd ? nd->ns : net_ns_here();
     struct netdev_rt row;
-    int n, found, slot = local_slot(nd, r, del);
+    int found, slot = local_slot(ns, nd, r, del);
     if (!del) {
         int rc = route_valid(nd, r);
         if (rc)
@@ -681,16 +746,11 @@ int netdev_local_route_change(struct netdev *nd, const struct netdev_rt *r, int 
         if (!replace)
             return -EEXIST;
     } else {
-        for (n = 0; (found = local_route_at(n, &row)); n++) {
-            if ((!nd || nd->index == row.ifindex) && (!r->kind || r->kind == row.kind) &&
-                (del ? route_matches(&row, r)
-                     : (r->dst == row.dst && r->mask == row.mask && r->metric == row.metric)))
-                break;
-        }
+        found = local_find(ns, nd, r, del, &row);
         if (del) {
             if (!found)
                 return -ESRCH;
-            remove_local(dev_of(row.ifindex), &row);
+            remove_local(dev_of(ns, row.ifindex), &row);
             return 0;
         }
         if (found && !replace)
@@ -698,17 +758,18 @@ int netdev_local_route_change(struct netdev *nd, const struct netdev_rt *r, int 
         if (slot < 0 && (slot = added_free()) < 0)
             return -ENOBUFS;
         if (found)
-            remove_local(dev_of(row.ifindex), &row);
+            remove_local(dev_of(ns, row.ifindex), &row);
     }
     local_store(slot, nd, r);
     return 0;
 }
 
-/** The added route of the table of `r` that a change of `r` finds: for
- * `del`, the first `route_matches` selects, of `nd` unless it is NULL;
- * otherwise the one of the same prefix and metric. -1 for none. The first
- * free entry is put in `*free_slot`, -1 for none. */
-static int added_find(const struct netdev *nd, const struct netdev_rt *r, int del, int *free_slot)
+/** The added route of `ns` and the table of `r` that a change of `r`
+ * finds: for `del`, the first `route_matches` selects, of `nd` unless it is
+ * NULL; otherwise the one of the same prefix and metric. -1 for none. The
+ * first free entry is put in `*free_slot`, -1 for none. */
+static int added_find(const struct netns *ns, const struct netdev *nd, const struct netdev_rt *r,
+                      int del, int *free_slot)
 {
     int i;
 
@@ -719,7 +780,7 @@ static int added_find(const struct netdev *nd, const struct netdev_rt *r, int de
         if (!added[i].nd) {
             if (*free_slot < 0)
                 *free_slot = i;
-        } else if (at->kind < NETDEV_RT_LOCAL && at->table == r->table &&
+        } else if (added[i].nd->ns == ns && at->kind < NETDEV_RT_LOCAL && at->table == r->table &&
                    (del ? (!nd || nd == added[i].nd) && route_matches(at, r)
                         : at->dst == r->dst && at->mask == r->mask && at->metric == r->metric)) {
             return i;
@@ -730,6 +791,7 @@ static int added_find(const struct netdev *nd, const struct netdev_rt *r, int de
 
 int netdev_route_change(struct netdev *nd, const struct netdev_rt *r, int del, int replace)
 {
+    const struct netns *ns = nd ? nd->ns : net_ns_here();
     struct netdev_rt old, row = *r;
     struct netdev *generated = 0;
     int i, slot, rc;
@@ -741,14 +803,14 @@ int netdev_route_change(struct netdev *nd, const struct netdev_rt *r, int del, i
     if (!del && (rc = route_valid(nd, &row)) != 0)
         return rc;
     if (row.table == NET_TABLE_MAIN && (!row.type || row.type == NETDEV_RTN_UNICAST))
-        generated = generated_match(nd, &row, del, &old);
+        generated = generated_match(ns, nd, &row, del, &old);
     if (generated && del) {
         remove_generated(generated, &old);
         return 0;
     }
     if (generated && !replace)
         return -EEXIST;
-    i = added_find(nd, &row, del, &slot);
+    i = added_find(ns, nd, &row, del, &slot);
     if (del) {
         if (i < 0)
             return -ESRCH;
@@ -822,6 +884,18 @@ void netdev_route_flush(struct netdev *nd, int all)
     nd->gateway = 0;
     if (nd == netdev_first())
         net_ip_gateway = 0;
+}
+
+void netdev_route_ns_gone(const struct netns *ns)
+{
+    int i;
+
+    for (i = 0; i < added_room; i++) {
+        if (added[i].nd && added[i].nd->ns == ns)
+            added_remove(i);
+    }
+    added_trim();
+    route6_ns_gone(ns);
 }
 
 void netdev_route_lost_source(uint32_t ip)
