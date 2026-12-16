@@ -223,7 +223,13 @@ or
 .Dv IPV6_MULTICAST_HOPS
 sets another
 .Pq Xr setsockopt 2 .
-The machine forwards nothing.
+A namespace whose
+.Va all
+forwarding is on forwards a datagram received for another host's unicast
+address by the route to it, its hop limit lowered, answering one whose
+hop limit runs out with time exceeded, one past the outgoing link's MTU
+with Packet Too Big, and one with no route with destination unreachable;
+a link-local source or destination is not forwarded off its link.
 .Ss Multicast
 A card joins ff02::1 and, unless it is a TUN, the solicited-node group of
 each of its addresses, with ff02::2 while
