@@ -11,6 +11,7 @@
 #include "route6.h"
 #include "../net.h"
 #include "../net_hook.h"
+#include "../conntrack/conntrack.h"
 #include "../tcp/tcp.h"
 #include "../udp/udp.h"
 #include "icmp6.h"
@@ -216,7 +217,7 @@ static int destined_here(struct netdev *nd, const uint8_t *dst)
  * mark. Returns whether the datagram goes on.
  */
 static int ip6_hooks_rx(int point, const struct netdev *nd, const uint8_t **data, uint32_t *len,
-                        uint32_t *mark)
+                        uint32_t *mark, struct ct_path *ct)
 {
     struct net_pkt pkt;
 
@@ -226,6 +227,7 @@ static int ip6_hooks_rx(int point, const struct netdev *nd, const uint8_t **data
     pkt.in = nd ? nd->index : 0;
     pkt.out = 0;
     pkt.mark = *mark;
+    pkt.ct = ct;
     pkt.ns = ip_ns;
     if (net_hook_run(NET_HOOK_IPV6, point, &pkt) != NET_ACCEPT) {
         return 0;
@@ -251,7 +253,9 @@ static int ip6_hook_back(struct net_pkt *pkt, uint8_t *buf, uint32_t room)
     return NET_ACCEPT;
 }
 
-static void ip6_forward(struct netdev *in, const uint8_t *data, uint32_t len, uint32_t mark);
+/** Route a received IPv6 datagram destined for another machine. */
+static void ip6_forward(struct netdev *in, const uint8_t *data, uint32_t len, uint32_t mark,
+                        struct ct_path *ct);
 
 /**
  * Check a datagram received on `nd`, NULL for the loopback backlog; `looped`
@@ -293,6 +297,7 @@ static void ip6_input(struct netdev *nd, const uint8_t *data, uint32_t len, int 
     const uint8_t *src, *dst;
     uint32_t mark = ip_rx_ifindex ? 0 : ip_rx_mark;
     uint16_t plen;
+    struct ct_path ct = {0};
 
     if (nd && nd6_disabled(nd)) {
         return;
@@ -308,7 +313,7 @@ static void ip6_input(struct netdev *nd, const uint8_t *data, uint32_t len, int 
         return;
     }
     len = (uint32_t)IP6_HDR_SIZE + plen;
-    if (!ip6_hooks_rx(NET_HOOK_PRE_ROUTING, nd, &data, &len, &mark)) {
+    if (!ip6_hooks_rx(NET_HOOK_PRE_ROUTING, nd, &data, &len, &mark, &ct)) {
         return;
     }
     ip_rx_mark = mark;
@@ -326,13 +331,13 @@ static void ip6_input(struct netdev *nd, const uint8_t *data, uint32_t len, int 
         if (ip6_is_multicast(dst)) {
             /* a group no socket here joined, which no route forwards */
         } else if (nd && !looped) {
-            ip6_forward(nd, data, len, mark);
+            ip6_forward(nd, data, len, mark, &ct);
         } else {
             net_mib6.ip6_in_addr_errors++;
         }
         return;
     }
-    if (!ip6_hooks_rx(NET_HOOK_LOCAL_IN, nd, &data, &len, &mark)) {
+    if (!ip6_hooks_rx(NET_HOOK_LOCAL_IN, nd, &data, &len, &mark, &ct)) {
         return;
     }
 
@@ -598,6 +603,7 @@ static int ip6_tx_hooked(struct netdev *out, uint8_t *via, const uint8_t *payloa
     uint8_t *dg = len <= sizeof(ip6_tx_buf) ? ip6_tx_buf : kmalloc(len);
     uint8_t dst[IP6_ADDR_LEN];
     struct net_pkt pkt;
+    struct ct_path ct = {0};
     int verdict, r = 0;
 
     if (!dg) {
@@ -616,6 +622,7 @@ static int ip6_tx_hooked(struct netdev *out, uint8_t *via, const uint8_t *payloa
     pkt.in = 0;
     pkt.out = out->index;
     pkt.mark = ip_mark;
+    pkt.ct = &ct;
     pkt.ns = ip_ns;
     verdict = net_hook_run(NET_HOOK_IPV6, NET_HOOK_LOCAL_OUT, &pkt);
     if (verdict == NET_ACCEPT) {
@@ -862,7 +869,8 @@ static struct netdev *ip6_forward_route(struct netdev *in, const uint8_t *data, 
  * `ip6_emit` toward the route's gateway or the datagram's destination. No
  * redirect is sent for a datagram that leaves by the card it came in by.
  */
-static void ip6_forward(struct netdev *in, const uint8_t *data, uint32_t len, uint32_t mark)
+static void ip6_forward(struct netdev *in, const uint8_t *data, uint32_t len, uint32_t mark,
+                        struct ct_path *ct)
 {
     uint8_t via[IP6_ADDR_LEN];
     struct route6_row row;
@@ -894,6 +902,7 @@ static void ip6_forward(struct netdev *in, const uint8_t *data, uint32_t len, ui
     pkt.in = in->index;
     pkt.out = out->index;
     pkt.mark = mark;
+    pkt.ct = ct;
     pkt.ns = ip_ns;
     verdict = net_hook_run(NET_HOOK_IPV6, NET_HOOK_FORWARD, &pkt);
     if (verdict == NET_ACCEPT) {

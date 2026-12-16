@@ -3,6 +3,10 @@
 #include "nfexpr.h"
 #include "nfnetlink.h"
 #include "../net_hook.h"
+#include "../net.h"
+#include "../ip/ip.h"
+#include "../ip6/ip6.h"
+#include "../ip6/route6.h"
 #include "../conntrack/conntrack.h"
 #include "../core/byteorder.h"
 #include "../driver/netdev.h"
@@ -12,7 +16,6 @@
 #include "../../mm/kheap.h"
 #include "../../proc/ns.h"
 
-#define NFT_NREG         64u
 #define NFT_MAX_EXPR     32u
 #define NFT_META_MARK    3u
 #define NFT_META_IIFNAME 6u
@@ -20,9 +23,26 @@
 #define NFT_META_NFPROTO 15u
 #define NFT_META_L4PROTO 16u
 #define NFT_CT_STATE     0u
-#define NFT_CT_MARK      3u
 
-enum nft_op { OP_VERDICT, OP_IMMEDIATE, OP_META, OP_PAYLOAD, OP_CT, OP_CMP, OP_BITWISE };
+#define FIB_SADDR   1u
+#define FIB_DADDR   2u
+#define FIB_MARK    4u
+#define FIB_IIF     8u
+#define FIB_PRESENT 32u
+
+enum nft_op {
+    OP_VERDICT,
+    OP_IMMEDIATE,
+    OP_META,
+    OP_PAYLOAD,
+    OP_CT,
+    OP_CMP,
+    OP_BITWISE,
+    OP_META_SET,
+    OP_CT_SET,
+    OP_FIB,
+    OP_COUNTER
+};
 
 struct nft_instruction {
     enum nft_op op;
@@ -30,12 +50,20 @@ struct nft_instruction {
     unsigned len;
     uint32_t key;
     uint32_t offset;
-    uint8_t value[NFT_NREG];
-    uint8_t mask[NFT_NREG];
+    union {
+        struct {
+            uint8_t value[NFT_NREG];
+            uint8_t mask[NFT_NREG];
+        } data;
+        struct nft_verdict verdict;
+        struct {
+            uint64_t bytes, packets;
+        } counter;
+    } arg;
 };
 
 struct nft_program {
-    unsigned count;
+    unsigned count, refs;
     struct nft_instruction insn[1];
 };
 
@@ -85,48 +113,81 @@ static int expr_value(const struct nlattr *attr, uint8_t *out)
     return (int)len;
 }
 
+int nft_verdict_read(const struct nlattr *attr, struct nft_verdict *out)
+{
+    const struct nlattr *data[3], *verdict[4];
+    uint32_t code;
+    const char *name;
+    unsigned len;
+
+    if (!attr || nla_parse_nested(attr, NULL, 2, data, NULL) || data[1] || !data[2] ||
+        nla_parse_nested(data[2], NULL, 3, verdict, NULL) || expr_u32(verdict[1], &code)) {
+        return -EINVAL;
+    }
+    out->code = (int32_t)code;
+    if (verdict[3]) {
+        return -EOPNOTSUPP;
+    }
+    if (out->code == NFT_VERDICT_JUMP) {
+        if (!verdict[2]) {
+            return -EINVAL;
+        }
+        name = (const char *)nla_data(verdict[2]);
+        len = nla_len(verdict[2]);
+        if (len < 2 || len > sizeof(out->chain) || name[len - 1] || k_strlen(name) != len - 1) {
+            return -EINVAL;
+        }
+        k_memcpy(out->chain, name, len);
+        return 0;
+    }
+    return !verdict[2] && (out->code == NET_ACCEPT || out->code == NET_DROP ||
+                           out->code == NFT_VERDICT_RETURN)
+               ? 0
+               : -EOPNOTSUPP;
+}
+
 /** Decode a literal register write or an immediate verdict. */
 static int expr_immediate(struct nft_instruction *e, const struct nlattr **attr)
 {
-    const struct nlattr *data[3], *verdict[4];
     uint32_t dest;
     int len;
 
     if (expr_u32(attr[1], &dest) || !attr[2]) {
         return -EINVAL;
     }
-    if (dest) {
-        len = expr_value(attr[2], e->value);
-        if (len < 0 || expr_register(attr[1], (unsigned)len, &e->dest)) {
-            return -EINVAL;
-        }
-        e->len = (unsigned)len;
-        return 0;
+    if (!dest) {
+        e->op = OP_VERDICT;
+        return nft_verdict_read(attr[2], &e->arg.verdict);
     }
-    if (nla_parse_nested(attr[2], NULL, 2, data, NULL) || data[1] || !data[2] ||
-        nla_parse_nested(data[2], NULL, 3, verdict, NULL) || expr_u32(verdict[1], &e->key)) {
+    len = expr_value(attr[2], e->arg.data.value);
+    if (len < 0 || expr_register(attr[1], (unsigned)len, &e->dest)) {
         return -EINVAL;
     }
-    if (verdict[2] || verdict[3] ||
-        (e->key != NET_ACCEPT && e->key != NET_DROP && (int32_t)e->key != NFT_VERDICT_RETURN)) {
-        return -EOPNOTSUPP;
-    }
-    e->op = OP_VERDICT;
+    e->len = (unsigned)len;
     return 0;
 }
 
-/** Decode a meta or ct register load. Writes use the packet context
- * passed between hooks and are refused until that context is provided. */
+/** Decode a packet or connection metadata access. Only marks are writable. */
 static int expr_load(struct nft_instruction *e, const struct nlattr **attr)
 {
-    if (expr_u32(attr[2], &e->key)) {
+    const struct nlattr *source = e->op == OP_CT ? attr[4] : attr[3];
+
+    if (expr_u32(attr[2], &e->key) || (!!attr[1] == !!source)) {
         return -EINVAL;
     }
-    if (attr[3] || attr[4]) {
+    if (e->op == OP_CT ? attr[3] != NULL : attr[4] != NULL) {
         return -EOPNOTSUPP;
     }
+    if (source) {
+        if (e->key != NFT_META_MARK) {
+            return -EOPNOTSUPP;
+        }
+        e->op = e->op == OP_CT ? OP_CT_SET : OP_META_SET;
+        e->len = 4;
+        return expr_register(source, e->len, &e->source);
+    }
     if (e->op == OP_CT) {
-        if (e->key != NFT_CT_STATE && e->key != NFT_CT_MARK) {
+        if (e->key != NFT_CT_STATE && e->key != NFT_META_MARK) {
             return -EOPNOTSUPP;
         }
         e->len = 4;
@@ -150,6 +211,46 @@ static int expr_load(struct nft_instruction *e, const struct nlattr **attr)
     return expr_register(attr[1], e->len, &e->dest);
 }
 
+/** Decode the address-type result and the reverse-path existence check. */
+static int expr_fib(struct nft_instruction *e, const struct nlattr **attr)
+{
+    if (expr_u32(attr[2], &e->key) || expr_u32(attr[3], &e->offset)) {
+        return -EINVAL;
+    }
+    if (e->key == 3 && e->offset == FIB_DADDR) {
+        e->len = 4;
+    } else if (e->key == 1 &&
+               (e->offset & (FIB_SADDR | FIB_PRESENT)) == (FIB_SADDR | FIB_PRESENT) &&
+               !(e->offset & ~(FIB_SADDR | FIB_MARK | FIB_IIF | FIB_PRESENT))) {
+        e->len = 1;
+    } else {
+        return -EOPNOTSUPP;
+    }
+    return expr_register(attr[1], e->len, &e->dest);
+}
+
+/** Read the initial bytes and packets of a counter. */
+static int expr_counter(struct nft_instruction *e, const struct nlattr **attr)
+{
+    const uint8_t *data;
+    unsigned i;
+    uint64_t *value[2];
+
+    value[0] = &e->arg.counter.bytes;
+    value[1] = &e->arg.counter.packets;
+    for (i = 0; i < 2; i++) {
+        if (!attr[i + 1]) {
+            continue;
+        }
+        if (nla_len(attr[i + 1]) != 8) {
+            return -EINVAL;
+        }
+        data = nla_data(attr[i + 1]);
+        *value[i] = (uint64_t)read32be(data) << 32 | read32be(data + 4);
+    }
+    return 0;
+}
+
 /** Decode a bounded read of the network or transport header. */
 static int expr_payload(struct nft_instruction *e, const struct nlattr **attr)
 {
@@ -168,7 +269,7 @@ static int expr_payload(struct nft_instruction *e, const struct nlattr **attr)
 /** Decode a comparison against a literal. */
 static int expr_cmp(struct nft_instruction *e, const struct nlattr **attr)
 {
-    int len = expr_value(attr[3], e->value);
+    int len = expr_value(attr[3], e->arg.data.value);
 
     if (len < 0 || expr_u32(attr[2], &e->key) || e->key > 5) {
         return -EINVAL;
@@ -188,7 +289,8 @@ static int expr_bitwise(struct nft_instruction *e, const struct nlattr **attr)
     if (op || attr[7] || attr[8]) {
         return -EOPNOTSUPP;
     }
-    if (expr_value(attr[4], e->mask) != (int)len || expr_value(attr[5], e->value) != (int)len ||
+    if (expr_value(attr[4], e->arg.data.mask) != (int)len ||
+        expr_value(attr[5], e->arg.data.value) != (int)len ||
         expr_register(attr[1], len, &e->source) || expr_register(attr[2], len, &e->dest)) {
         return -EINVAL;
     }
@@ -202,13 +304,16 @@ static int expr_decode(struct nft_instruction *e, const struct nlattr *entry)
     static const struct {
         const char *name;
         enum nft_op op;
+        unsigned maxattr;
         int (*decode)(struct nft_instruction *, const struct nlattr **);
-    } supported[] = {{"immediate", OP_IMMEDIATE, expr_immediate},
-                     {"meta", OP_META, expr_load},
-                     {"payload", OP_PAYLOAD, expr_payload},
-                     {"ct", OP_CT, expr_load},
-                     {"cmp", OP_CMP, expr_cmp},
-                     {"bitwise", OP_BITWISE, expr_bitwise}};
+    } supported[] = {{"immediate", OP_IMMEDIATE, 2, expr_immediate},
+                     {"meta", OP_META, 3, expr_load},
+                     {"payload", OP_PAYLOAD, 8, expr_payload},
+                     {"ct", OP_CT, 4, expr_load},
+                     {"cmp", OP_CMP, 3, expr_cmp},
+                     {"bitwise", OP_BITWISE, 8, expr_bitwise},
+                     {"fib", OP_FIB, 3, expr_fib},
+                     {"counter", OP_COUNTER, 3, expr_counter}};
     const struct nlattr *expr[3], *attr[9];
     const char *name;
     unsigned i, size;
@@ -219,8 +324,7 @@ static int expr_decode(struct nft_instruction *e, const struct nlattr *entry)
     }
     name = (const char *)nla_data(expr[1]);
     size = nla_len(expr[1]);
-    if (name[size - 1] || k_strlen(name) != size - 1 ||
-        nla_parse_nested(expr[2], NULL, 8, attr, NULL)) {
+    if (name[size - 1] || k_strlen(name) != size - 1) {
         return -EINVAL;
     }
     for (i = 0; i < sizeof(supported) / sizeof(supported[0]); i++) {
@@ -231,6 +335,14 @@ static int expr_decode(struct nft_instruction *e, const struct nlattr *entry)
             n++;
         }
         if (name[n] == known[n]) {
+            if (nla_parse_nested(expr[2], NULL, 8, attr, NULL)) {
+                return -EINVAL;
+            }
+            for (n = supported[i].maxattr + 1; n <= 8; n++) {
+                if (attr[n]) {
+                    return -EOPNOTSUPP;
+                }
+            }
             e->op = supported[i].op;
             return supported[i].decode(e, attr);
         }
@@ -267,14 +379,15 @@ static int expr_check_reg(uint8_t *valid, const struct nft_instruction *e)
 {
     unsigned i;
 
-    if (e->op == OP_CMP || e->op == OP_BITWISE) {
+    if (e->op == OP_CMP || e->op == OP_BITWISE || e->op == OP_META_SET || e->op == OP_CT_SET) {
         for (i = 0; i < e->len; i++) {
             if (!valid[e->source + i]) {
                 return -EINVAL;
             }
         }
     }
-    if (e->op != OP_CMP && e->op != OP_VERDICT) {
+    if (e->op != OP_CMP && e->op != OP_VERDICT && e->op != OP_META_SET && e->op != OP_CT_SET &&
+        e->op != OP_COUNTER) {
         k_memset(valid + e->dest, 1, (e->len + 3u) & ~3u);
     }
     return 0;
@@ -299,6 +412,7 @@ int nft_program_new(const struct nlattr *list, struct nft_program **out)
         return -ENOMEM;
     }
     p->count = (unsigned)count;
+    p->refs = 1;
     data = nla_data(list);
     for (i = 0; i < count; i++) {
         rc = expr_decode(&p->insn[i], (const struct nlattr *)(const void *)data);
@@ -315,20 +429,78 @@ int nft_program_new(const struct nlattr *list, struct nft_program **out)
     return 0;
 }
 
-struct nft_program *nft_program_copy(const struct nft_program *p)
+void nft_program_hold(struct nft_program *p)
 {
-    unsigned size = sizeof(*p) + (p->count - 1) * sizeof(p->insn[0]);
-    struct nft_program *out = kmalloc(size);
+    p->refs++;
+}
 
-    if (out) {
-        k_memcpy(out, p, size);
+void nft_program_put(struct nft_program *p)
+{
+    if (--p->refs == 0) {
+        kfree(p);
     }
-    return out;
+}
+
+int nft_program_jumps(const struct nft_program *p, int (*visit)(void *, const char *), void *arg)
+{
+    unsigned i;
+
+    for (i = 0; i < p->count; i++) {
+        const struct nft_instruction *e = &p->insn[i];
+
+        if (e->op == OP_VERDICT && e->arg.verdict.code == NFT_VERDICT_JUMP) {
+            int rc = visit(arg, e->arg.verdict.chain);
+
+            if (rc) {
+                return rc;
+            }
+        }
+    }
+    return 0;
+}
+
+/** Append a fresh copy of a counter expression with its current totals. */
+static void expr_dump_counter(struct genl_msg *msg, const struct nft_instruction *e)
+{
+    uint8_t data[8];
+    unsigned entry = nla_nest_start(msg, 1), body;
+
+    (void)nla_put_string(msg, 1, "counter");
+    body = nla_nest_start(msg, 2);
+    write32be(data, (uint32_t)(e->arg.counter.bytes >> 32));
+    write32be(data + 4, (uint32_t)e->arg.counter.bytes);
+    (void)nla_put(msg, 1, data, sizeof(data));
+    write32be(data, (uint32_t)(e->arg.counter.packets >> 32));
+    write32be(data + 4, (uint32_t)e->arg.counter.packets);
+    (void)nla_put(msg, 2, data, sizeof(data));
+    (void)nla_nest_end(msg, body);
+    (void)nla_nest_end(msg, entry);
+}
+
+void nft_program_dump(const struct nft_program *p, struct genl_msg *msg, unsigned type,
+                      const uint8_t *wire)
+{
+    unsigned i, list = nla_nest_start(msg, type);
+    uint32_t lock = net_lock();
+
+    for (i = 0; i < p->count; i++) {
+        unsigned size = nfnl_word(wire);
+
+        if (p->insn[i].op == OP_COUNTER) {
+            expr_dump_counter(msg, &p->insn[i]);
+        } else {
+            (void)nla_put(msg, nfnl_word(wire + 2), wire + 4, size - 4);
+        }
+        wire += (size + 3u) & ~3u;
+    }
+    net_unlock(lock);
+    (void)nla_nest_end(msg, list);
 }
 
 /** Read meta data into the selected register. Zero means the datum is
  * unavailable for the packet. */
-static int expr_meta(uint8_t *out, unsigned key, const struct net_pkt *pkt, unsigned family)
+static int expr_meta(uint8_t *out, unsigned key, const struct net_pkt *pkt, unsigned family,
+                     int point)
 {
     const struct netdev *dev;
     int index;
@@ -350,11 +522,16 @@ static int expr_meta(uint8_t *out, unsigned key, const struct net_pkt *pkt, unsi
     case NFT_META_IIFNAME:
     case NFT_META_OIFNAME:
         index = key == NFT_META_IIFNAME ? pkt->in : pkt->out;
-        dev = pkt->ns ? pkt->ns->lo : netdev_by_index(index);
-        if (!dev || dev->index != index) {
-            return 0;
+        dev = pkt->ns ? pkt->ns->lo : netdev_loopback();
+        if (index && (!dev || index != dev->index)) {
+            dev = netdev_by_index(index);
+        } else if (!index && (key == NFT_META_OIFNAME || point == NET_HOOK_LOCAL_OUT ||
+                              point == NET_HOOK_POST_ROUTING)) {
+            dev = NULL;
         }
-        k_strncpy((char *)out, dev->name, 16);
+        if (dev && dev->ns == pkt->ns) {
+            k_strncpy((char *)out, dev->name, 16);
+        }
         return 1;
     default:
         return 0;
@@ -389,7 +566,7 @@ static int expr_compare(const uint8_t *data, const struct nft_instruction *e)
     int cmp = 0;
 
     for (i = 0; i < e->len && cmp == 0; i++) {
-        cmp = (int)data[i] - (int)e->value[i];
+        cmp = (int)data[i] - (int)e->arg.data.value[i];
     }
     switch (e->key) {
     case 0:
@@ -409,10 +586,55 @@ static int expr_compare(const uint8_t *data, const struct nft_instruction *e)
     }
 }
 
+/** Look up the destination type, or check a route towards the source. */
+static void expr_route(uint8_t *out, const struct nft_instruction *e, const struct net_pkt *pkt,
+                       unsigned family)
+{
+    struct netdev *dev;
+    uint32_t type, mark = e->offset & FIB_MARK ? pkt->mark : 0;
+
+    if (family == 2) {
+        uint32_t src = read32be(pkt->data + 12), dst = read32be(pkt->data + 16);
+        struct netdev_rt row;
+
+        if (e->key == 3) {
+            if (ip_is_local(dst)) {
+                type = NETDEV_RTN_LOCAL;
+            } else if (netdev_is_broadcast(dst)) {
+                type = NETDEV_RTN_BROADCAST;
+            } else {
+                dev = netdev_route_input(dst, src, pkt->in, mark, &row);
+                type = dev ? NETDEV_RTN_UNICAST : row.type;
+            }
+        } else {
+            dev = netdev_route_input(src, dst, pkt->in, mark, &row);
+            out[0] = dev && (!(e->offset & FIB_IIF) || dev->index == pkt->in);
+            return;
+        }
+    } else {
+        const uint8_t *src = pkt->data + 8, *dst = pkt->data + 24;
+        struct route6_row row;
+
+        if (e->key == 3) {
+            if (ip6_is_loopback(dst) || netdev_owner6(dst)) {
+                type = NETDEV_RTN_LOCAL;
+            } else {
+                dev = route6_input(dst, src, pkt->in, mark, &row);
+                type = dev ? NETDEV_RTN_UNICAST : row.type;
+            }
+        } else {
+            dev = route6_input(src, dst, pkt->in, mark, &row);
+            out[0] = dev && (!(e->offset & FIB_IIF) || dev->index == pkt->in);
+            return;
+        }
+    }
+    k_memcpy(out, &type, 4);
+}
+
 /** Evaluate a register write. The temporary permits overlapping operands
  * and pads the last word with zeroes. Return 0 when a read is unavailable. */
 static int expr_write(uint8_t *regs, const struct nft_instruction *e, const struct net_pkt *pkt,
-                      unsigned family)
+                      unsigned family, int point)
 {
     uint8_t out[NFT_NREG] = {0};
     uint32_t state, mark;
@@ -420,10 +642,10 @@ static int expr_write(uint8_t *regs, const struct nft_instruction *e, const stru
 
     switch (e->op) {
     case OP_IMMEDIATE:
-        k_memcpy(out, e->value, e->len);
+        k_memcpy(out, e->arg.data.value, e->len);
         break;
     case OP_META:
-        if (!expr_meta(out, e->key, pkt, family)) {
+        if (!expr_meta(out, e->key, pkt, family, point)) {
             return 0;
         }
         break;
@@ -438,11 +660,17 @@ static int expr_write(uint8_t *regs, const struct nft_instruction *e, const stru
         break;
     case OP_BITWISE:
         for (i = 0; i < e->len; i++) {
-            out[i] = (regs[e->source + i] & e->mask[i]) ^ e->value[i];
+            out[i] = (regs[e->source + i] & e->arg.data.mask[i]) ^ e->arg.data.value[i];
         }
+        break;
+    case OP_FIB:
+        expr_route(out, e, pkt, family);
         break;
     case OP_VERDICT:
     case OP_CMP:
+    case OP_META_SET:
+    case OP_CT_SET:
+    case OP_COUNTER:
     default:
         return 0;
     }
@@ -450,20 +678,50 @@ static int expr_write(uint8_t *regs, const struct nft_instruction *e, const stru
     return 1;
 }
 
-int nft_program_run(const struct nft_program *p, const struct net_pkt *pkt, unsigned family)
+int nft_program_run(struct nft_program *p, struct net_pkt *pkt, unsigned family, int point,
+                    const char **jump)
 {
     uint8_t regs[NFT_NREG] = {0};
+    uint32_t mark;
     unsigned i;
 
     for (i = 0; i < p->count; i++) {
-        const struct nft_instruction *e = &p->insn[i];
+        struct nft_instruction *e = &p->insn[i];
 
-        if (e->op == OP_VERDICT) {
-            return (int32_t)e->key;
-        }
-        if ((e->op == OP_CMP && !expr_compare(regs + e->source, e)) ||
-            (e->op != OP_CMP && !expr_write(regs, e, pkt, family))) {
+        switch (e->op) {
+        case OP_VERDICT:
+            *jump = e->arg.verdict.chain;
+            return e->arg.verdict.code;
+        case OP_CMP:
+            if (!expr_compare(regs + e->source, e)) {
+                return NFT_VERDICT_NEXT;
+            }
             break;
+        case OP_META_SET:
+        case OP_CT_SET:
+            k_memcpy(&mark, regs + e->source, 4);
+            if (e->op == OP_META_SET) {
+                pkt->mark = mark;
+            } else {
+                ct_set_mark(pkt, mark);
+            }
+            break;
+        case OP_COUNTER:
+            e->arg.counter.packets++;
+            e->arg.counter.bytes += pkt->len;
+            break;
+        case OP_IMMEDIATE:
+        case OP_META:
+        case OP_PAYLOAD:
+        case OP_CT:
+        case OP_BITWISE:
+        case OP_FIB:
+            if (!expr_write(regs, e, pkt, family, point)) {
+                return NFT_VERDICT_NEXT;
+            }
+            break;
+        default:
+            return NFT_VERDICT_NEXT;
         }
     }
     return NFT_VERDICT_NEXT;

@@ -9,6 +9,7 @@
 #include "../lib/kint.h"
 
 struct netns;
+struct ct_path;
 
 /* The address families a hook is registered for. */
 #define NET_HOOK_IPV4     0
@@ -67,6 +68,7 @@ struct net_pkt {
                                a hook set at an earlier point; a hook may
                                change it, and the route a received
                                datagram takes reads it */
+    struct ct_path *ct;     /* connection state for the life of this datagram */
     const struct netns *ns; /* its namespace (`ip_ns`), NULL for the first */
 };
 

@@ -341,7 +341,7 @@ unsigned ct_state(const struct net_pkt *pkt, uint32_t *mark)
     unsigned state = ct_classify(pkt, &p, &key, tick_count());
 
     if (mark) {
-        *mark = key ? key->flow->mark : 0;
+        *mark = key ? key->flow->mark : pkt->ct && pkt->ct->marked ? pkt->ct->mark : 0;
     }
     return state;
 }
@@ -351,9 +351,13 @@ void ct_set_mark(const struct net_pkt *pkt, uint32_t mark)
     struct ct_key *key;
     struct ct_packet p;
 
-    (void)ct_classify(pkt, &p, &key, tick_count());
+    unsigned state = ct_classify(pkt, &p, &key, tick_count());
+
     if (key) {
         key->flow->mark = mark;
+    } else if (state == CT_NEW && pkt->ct) {
+        pkt->ct->mark = mark;
+        pkt->ct->marked = 1;
     }
 }
 
@@ -406,6 +410,9 @@ static int ct_confirm(void *priv, struct net_pkt *pkt, int point)
     f = key ? key->flow : ct_insert(pkt->ns, &p.tuple);
     if (!f) {
         return NET_ACCEPT;
+    }
+    if (pkt->ct && pkt->ct->marked) {
+        f->mark = pkt->ct->mark;
     }
     dir = key == &f->dir[1];
     f->seen_reply |= dir;

@@ -34,6 +34,11 @@ struct ct_packet {
     uint32_t len;    /* transport header and data, in bytes */
 };
 
+struct ct_path {
+    uint32_t mark;
+    int marked; /* a mark awaiting confirmation with a new connection */
+};
+
 struct ct_row {
     struct ct_tuple tuple[2]; /* original, then reply */
     uint32_t id;
@@ -63,7 +68,7 @@ void ct_tuple_reverse(struct ct_tuple *reply, const struct ct_tuple *tuple);
  * a packet without a connection is zero. The caller holds net_lock. */
 unsigned ct_state(const struct net_pkt *pkt, uint32_t *mark);
 
-/** Set the connection's mark, if it has a confirmed entry. The caller
+/** Set the connection's mark, on this packet or its confirmed entry. The caller
  * holds net_lock. */
 void ct_set_mark(const struct net_pkt *pkt, uint32_t mark);
 
