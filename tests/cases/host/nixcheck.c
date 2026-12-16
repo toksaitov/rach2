@@ -5,8 +5,8 @@
  * case host.SUITE.NAME, NAME having a dash where the script's has an
  * underscore (tests/cases/host.nix-boot.json, host.nix-systemd.json,
  * host.nix-generations.json, host.nix-containers.json,
- * host.installed-tailscale.json and host.virtiofs.json); the script's pass is
- * the case's assertion.
+ * host.installed-tailscale.json, host.installed-desktop.json and
+ * host.virtiofs.json); the script's pass is the case's assertion.
  *
  * A Python script waits for a machine as long as it runs, --patient being
  * given, so that the bounds of the case are etude's alone; a shell script,
@@ -36,6 +36,8 @@ static const struct script {
      "build/nix/containers.disk", 0, "engine"},
     {"installed-tailscale", "tests/system/tailscale/installed/check.py", "build/nix/tailscale", 1,
      "tailscale-installed"},
+    {"installed-desktop", "tests/system/installed-desktop/check.py", "build/nix/desktop-check.disk",
+     1, "desktop"},
     {"virtiofs", "tests/system/virtiofs/run.sh", NULL, 1, "virtiofs"},
 };
 
