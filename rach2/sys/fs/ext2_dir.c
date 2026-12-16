@@ -1314,50 +1314,69 @@ static int links_commit(struct ext2_mount *em, const struct ext2_node *n)
 
 /**
  * Note in directory `d` the entry just written there for `n`, bytes
- * [off, off + len) of the volume: `n`, the entry's cache block and the
- * count of marks at which the block last went dirty (`bcache_dirtied`),
- * when the entry is the only name of a new inode, kept back (DIR_BACK), in
- * one cache block that holds one block of the volume alone, on a mount
- * that writes back. Any other entry clears the note, so that the note
- * always tells of the last entry added to `d`: no other entry of `d` names
- * `n` while it stands, since `n` had no name before it and any later one
- * in `d` would have replaced it. See `name_unwritten`. The caller holds
- * the directory's lock, which alone dirties the block.
+ * [off, off + len) of the volume, when the entry is the only name of a new
+ * inode, kept back (DIR_BACK), in one cache block that holds one block of
+ * the volume alone, on a mount that writes back: `n` among the last
+ * EXT2_NAMED such entries, with their cache block and the count of marks at
+ * which it last went dirty (`bcache_dirtied`). An entry in another block,
+ * or after a write or an image of the block, which give it a new count,
+ * starts the notes again. Any other entry clears them, so that no entry of
+ * `d` names a noted inode but its noted one: `n` had no name before it,
+ * and any later name in `d` would have cleared the note. See
+ * `name_unwritten`. The caller holds the directory's lock, which alone
+ * dirties the block.
  */
 static void name_note(struct ext2_mount *em, struct ext2_node *d, const struct ext2_node *n,
                       uint64_t off, uint32_t len, int how)
 {
     uint64_t blk = off >> BCACHE_BLOCK_SHIFT;
+    uint64_t dirtied;
+    int i;
 
-    d->named_dirtied = 0;
-    if (how == DIR_BACK && n->nlink == 1 && !ext2_em_strict(em) &&
-        em->block_size == BCACHE_BLOCK_BYTES && (off + len - 1) >> BCACHE_BLOCK_SHIFT == blk) {
-        d->named_ino = n->ino;
-        d->named_blk = (uint32_t)blk;
-        d->named_dirtied = bcache_dirtied(em->dev, blk);
+    if (how != DIR_BACK || n->nlink != 1 || ext2_em_strict(em) ||
+        em->block_size != BCACHE_BLOCK_BYTES || (off + len - 1) >> BCACHE_BLOCK_SHIFT != blk) {
+        d->named_dirtied = 0;
+        return;
     }
+    dirtied = bcache_dirtied(em->dev, blk);
+    if (dirtied == 0 || d->named_dirtied != dirtied || d->named_blk != (uint32_t)blk) {
+        k_memset(d->named_ino, 0, sizeof(d->named_ino));
+        d->named_blk = (uint32_t)blk;
+        d->named_dirtied = dirtied;
+    }
+    for (i = 0; i < EXT2_NAMED - 1 && d->named_ino[i] != 0; i++) {
+    }
+    k_memmove(d->named_ino + 1, d->named_ino, (uint32_t)i * sizeof(d->named_ino[0]));
+    d->named_ino[0] = n->ino;
 }
 
 /**
  * Whether the removal just made from directory `d`, in the cache block of
  * byte `off` of the volume, of the only name of `gone` may stay in the
- * cache: `d`'s note tells of that name (`name_note`), and the block keeps
- * the count of marks it had when the name went in, so neither a write nor
+ * cache: `d`'s notes tell of that name (`name_note`), and the block keeps
+ * the count of marks it had when the names went in, so neither a write nor
  * an image of it (`bcache_change`, which gives the block a new count) has
  * taken the name since, and the device has never had it. Nothing on the
  * device then names `gone`, so its count may fall and its inode go
  * without a write first; the block goes with the next write-back, as a
- * create's entry does. The note serves once. NULL for `gone` is no. The
- * caller holds the directory's lock and `gone`'s.
+ * create's entry does. The note serves once, and a removal of a name not
+ * noted, or of one whose node is NULL, clears them all. NULL for `gone`
+ * is no. The caller holds the directory's lock and `gone`'s.
  */
 static int name_unwritten(struct ext2_mount *em, struct ext2_node *d, const struct ext2_node *gone,
                           uint64_t off)
 {
     uint64_t dirtied = d->named_dirtied;
+    int i;
 
-    d->named_dirtied = 0;
-    return gone != 0 && dirtied != 0 && d->named_ino == gone->ino && gone->nlink == 1 &&
-           d->named_blk == off >> BCACHE_BLOCK_SHIFT &&
+    for (i = 0; gone != 0 && dirtied != 0 && i < EXT2_NAMED && d->named_ino[i] != gone->ino; i++) {
+    }
+    if (gone == 0 || dirtied == 0 || i == EXT2_NAMED) {
+        d->named_dirtied = 0;
+        return 0;
+    }
+    d->named_ino[i] = 0;
+    return gone->nlink == 1 && d->named_blk == off >> BCACHE_BLOCK_SHIFT &&
            bcache_dirtied(em->dev, d->named_blk) == dirtied;
 }
 

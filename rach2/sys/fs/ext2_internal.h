@@ -211,6 +211,11 @@ struct ext2_time {
 /* The shared blocks a node lists for its `fsync` (`ext2_node_share`). */
 #define EXT2_NODE_SHARED 8
 
+/* The new names a directory keeps note of as not yet on the device
+ * (`named_ino`): Nix makes a lock file, then the path beside it, and then
+ * removes the lock. */
+#define EXT2_NAMED 4
+
 /* Every open holds its node. A non-directory needs no other state. */
 struct ext2_handle {
     struct ext2_node *node;
@@ -252,13 +257,14 @@ struct ext2_node {
     uint32_t parent_hint;
     /* Entry changes, under the directory lock; not stored on disk. */
     uint64_t dir_version;
-    /* A directory's last entry added, when it was the only name of a new
-     * inode: the inode, the entry's cache block, and the count of marks at
-     * which the block last went dirty once the entry was in it
-     * (`bcache_dirtied`); a count of 0 is none. While the block keeps that
-     * count the device has never had the entry, and its removal writes
-     * nothing (ext2_dir.c, `name_unwritten`). Under the directory lock. */
-    uint32_t named_ino;
+    /* A directory's last entries added, each the only name of a new inode,
+     * all in one cache block since it last went dirty: the inodes, 0 for an
+     * empty slot, the block, and the count of marks at which the block last
+     * went dirty once the entries were in it (`bcache_dirtied`); a count of
+     * 0 is none. While the block keeps that count the device has never had
+     * the entries, and the removal of one writes nothing (ext2_dir.c,
+     * `name_unwritten`). Under the directory lock. */
+    uint32_t named_ino[EXT2_NAMED];
     uint32_t named_blk;
     uint64_t named_dirtied;
     /* EXT2_MARKED when a field `inode_encode` writes changed in memory and
@@ -448,6 +454,17 @@ struct ext2_freed {
     uint64_t dirtied;
 };
 
+/* An inode bitmap's cache block that went dirty with a free's cleared bit
+ * and has kept that count of marks since (`bcache_dirtied`), and how many
+ * of the bits cleared since are still clear: no allocation took the inode
+ * back (`freed_take`). A count of 0 leaves the block's bytes what the
+ * device holds (ext2_alloc.c, `turn_settle`). A `blk` of 0 is no note. */
+struct ext2_turn {
+    uint32_t blk;
+    uint32_t clears;
+    uint64_t dirtied;
+};
+
 /* A directory whose name the medium may lack: `ino`, made or since renamed in
  * directory `dir` on a mount that writes back, by an entry in the cache block
  * `blk`, in place at the mark `at` (`bcache_marks`), or ~0 until it is
@@ -505,6 +522,11 @@ struct ext2_mount {
      * first at `freed_next`, under `count_lock`. */
     struct ext2_freed freed[EXT2_FREED];
     uint32_t freed_next;
+    /* The inode bitmaps' blocks that free cleared bits in, one a group
+     * that freed last, the oldest overwritten first at `turn_next`, under
+     * `count_lock`. */
+    struct ext2_turn turns[EXT2_FREED];
+    uint32_t turn_next;
     int valid_cleared; /* the superblock's valid bit was cleared by this mount */
     /* Why the volume may only be read, which a remount cannot change, or
      * NULL for a volume read-only because it was asked to be. */
