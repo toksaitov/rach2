@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "family_id": "machine.containers",
+  "summary": "OCI containers run by runc from process 1 of a machine of its own",
+  "cases": [
+    {
+      "case_id": "machine.containers.runtime",
+      "behavior": "runc runs OCI containers on the kernel alone, with no daemon and no systemd, and each container has the user, capabilities, namespaces, mounts, network, terminal, signals, exit status, seccomp policy and devices that its configuration names, is refused the host's processes and files, and leaves nothing behind",
+      "units": ["runc", "tests/system/containers/runtime/check.c", "tests/system/containers/runtime/probe.c"],
+      "domain": "machine",
+      "architectures": ["i686", "x86_64"],
+      "workload": {"arguments": [], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}},
+      "execution": {"program": "soleinit_scenario", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "none", "cleanup": "libetude-case stops the machine, whose RAM root holds all the check makes, and removes the scratch directory on success"},
+      "steps": [
+        {"step_id": "boot", "stage": "boot", "machine": "guest", "does": "boot the RAM root whose /sbin/init is the check"},
+        {"step_id": "check", "stage": "execute", "machine": "guest", "does": "read the line that ends each part of the check, and wait for the power-off after the last"}
+      ],
+      "machines": [
+        {"machine_id": "guest", "qemu": {"kernel": "kernel", "initrd": "containers-image", "disks": [], "cpu": "max", "processors": 2, "memory_bytes": 536870912, "firmware": "direct", "devices": [], "boot_options": []}, "console": "serial", "qmp": true, "helper": false}
+      ],
+      "assertions": [
+        {"assertion_id": "user", "checks": "the process has uid and gid 1000, the extra groups 5 and 1234, the umask 027 and no capability after the exec", "source": "scenario"},
+        {"assertion_id": "capabilities", "checks": "the process has runc's three default capabilities, none ambient or inheritable, with no_new_privs; sethostname, mknod, fchown, setuid, capset, an ambient raise and a drop from the bounding set are refused; and port 80 binds", "source": "scenario"},
+        {"assertion_id": "namespaces", "checks": "the process is process 1 with no parent, /proc shows the container's processes alone, the host name is ctr while the host keeps its own, /proc/self/cgroup is at the namespace's root, and a child's SIGTERM and SIGKILL to process 1 are ignored", "source": "scenario"},
+        {"assertion_id": "mounts", "checks": "mountinfo has only the configuration's mounts; the root, the cgroup tree and the read-only paths refuse writes, the masked paths read empty, mount and umount are refused, and the host's mount table keeps its length", "source": "scenario"},
+        {"assertion_id": "network", "checks": "the container has lo alone, where the host has a TUN device, and no route out", "source": "scenario"},
+        {"assertion_id": "terminal", "checks": "runc create passes the pty master over a Unix socket, the process controls /dev/pts/0 of a devpts of its own, a line typed comes back, and process 1 reaps the process runc left it", "source": "scenario"},
+        {"assertion_id": "signals", "checks": "runc kill's SIGUSR1 reaches the process's handler, runc run passes on a SIGTERM, and the process is in its cgroup", "source": "scenario"},
+        {"assertion_id": "exit", "checks": "runc exits with the process's status, 7, and with 137 for a process that runc kill ended by SIGKILL", "source": "scenario"},
+        {"assertion_id": "seccomp", "checks": "mkdir fails with the policy's errno 42, a call of sync kills the process, and /proc/self/status shows Seccomp: 2", "source": "scenario"},
+        {"assertion_id": "devices", "checks": "with CAP_MKNOD the process makes nodes of /dev/mem, a disk and /dev/null; the device program refuses to open the first two and lets the third through", "source": "scenario"},
+        {"assertion_id": "refused", "checks": "a host process cannot be signalled, traced or seen, a host file cannot be opened from the root or above it, and open_by_handle_at, chroot, pivot_root, unshare, setns, reboot, settimeofday, bpf, the module calls, kexec_load, swapon, acct and the I/O port calls are refused", "source": "scenario"},
+        {"assertion_id": "cleanup", "checks": "runc list, the state directory and the rach2-runtime cgroup are empty, and the host has the processes and mounts it began with", "source": "scenario"},
+        {"assertion_id": "power-off", "checks": "process 1 powers the machine off after its last check", "source": "scenario"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "stage", "kind": "step", "means": "a step of the manifest has ended", "limit": 2}],
+      "bounds": {"case": {"floor_us": 5000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 90000000, "ceiling_us": 300000000}, "stages": {"prepare": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}, "boot": {"floor_us": 1000000, "initial_us": 90000000, "ceiling_us": 300000000}, "cleanup": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 2000, "memory_bytes": 671088640, "disk_bytes": 67108864, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "containers-image", "node": "images/containers-test.krffs", "per_architecture": true},
+        {"name": "soleinit_scenario", "node": "tests/cases/machine/soleinit_scenario", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "none", "class": "boot", "reason": "the check is process 1 and powers the machine off"}
+    }
+  ]
+}

@@ -12,21 +12,28 @@ and switches, rolls back and cuts the power at the console, as a person would.
 A power cut is the end of the QEMU process: what the guest had written is on
 the disk, and what it had only in memory is gone.
 
-Usage: python3 -I tests/system/generations/check.py [--keep] [--list | CASE ...]
+Usage: python3 -I tests/system/generations/check.py --prepare DIR
+       python3 -I tests/system/generations/check.py --list
+       python3 -I tests/system/generations/check.py [--keep] [--patient] DIR [CASE ...]
 
-The cases are the functions below named case_*, all by default; `--list`
-names them. Each prints `generations: CASE: pass` or `generations: CASE:
-fail: WHY`, and the status is 0 when all passed. A failed case's directory is
-kept, with its console in `console`; `--keep` keeps the others too. A machine
-that says nothing for SILENCE seconds fails its case.
+The first form has Nix build the generations and makes in DIR the disks and
+the cache that the cases start from, unless DIR has those of the same
+generations; `make ARCH=x86_64 build/nix/generations/generations.json` runs it
+with what it needs. The cases are the functions below named case_*, all by
+default; `--list` names them. Each prints `generations: CASE: pass` or
+`generations: CASE: fail: WHY`, and the status is 0 when all passed. A failed
+case's directory is kept, with its console in `console`; `--keep` keeps the
+others too. A machine that says nothing for SILENCE seconds fails its case,
+unless `--patient` leaves the end of a stuck machine to whoever runs the
+script.
 
-Needs Nix, `make ARCH=x86_64 rach2 nix-init utils
-build/x86_64/vendor/e2fsprogs/e2fsck build/x86_64/images/installer-test.disk`,
-and on the host qemu-system-x86_64, qemu-img, mke2fs, debugfs, sfdisk and
-unshare. QEMU's accelerator is the one RACH2_QEMU_ACCEL names, or else KVM
-when /dev/kvm is there and TCG when not.
+--prepare needs Nix, mke2fs, debugfs, sfdisk and unshare, and the cases
+qemu-system-x86_64 and qemu-img. QEMU's accelerator is the one
+RACH2_QEMU_ACCEL names, or else KVM when /dev/kvm is there and TCG when not.
 """
 
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -49,6 +56,11 @@ E2FSCK = os.path.join(BUILD, "vendor/e2fsprogs/e2fsck")
 E2FSCK_CONF = os.path.join(REPO, "vendor/e2fsprogs/e2fsck.conf")
 PASSWORD = os.path.join(REPO, "krffs/rach2_demo_password")
 HERE = os.path.dirname(os.path.abspath(__file__))
+# The files that a disk is made from or by, beside its generation, and the
+# file of a prepared directory, written last, that says what it holds.
+INPUTS = (BASE_DISK, NIX_INIT, E2FSCK, E2FSCK_CONF, os.path.join(REPO, "nix/boot/stage.sh"),
+          os.path.join(REPO, "nix/boot/mkroot.sh"), os.path.abspath(__file__))
+RECORD = "generations.json"
 
 # Seconds without a byte on the console after which a machine counts as
 # stuck: more than the 90 that systemd gives a unit to start or to stop.
@@ -102,25 +114,36 @@ def run(*args, **more):
     return done.stdout.decode(errors="replace")
 
 
-class Cache:
-    """A binary cache of the generations, signed with a key of this run's,
-    served by the project's server on a port of this host's loopback, which
-    QEMU's network gives the guest as 10.0.2.2."""
-
-    def __init__(self, work, gens):
-        self.dir = os.path.join(work, "cache")
-        key = os.path.join(work, "cache.secret")
+def build_cache(work, gens):
+    """Make in `work` the binary cache of the generations the guest fetches,
+    signed with a key that is then removed; returns the key's public part and,
+    for each, the store paths that g1 lacks, which the guest fetches."""
+    key = os.path.join(work, "cache.secret")
+    nix = ("nix", "--extra-experimental-features", "nix-command")
+    try:
         with open(key, "w", encoding="ascii") as f:
-            f.write(run("nix", "key", "generate-secret", "--key-name", "rach2-generations-1"))
-        self.public = run("nix", "key", "convert-secret-to-public", stdin=open(key, "rb")).strip()
-        run("nix", "--extra-experimental-features", "nix-command", "copy",
-            "--to", "file://%s?compression=zstd&secret-key=%s" % (self.dir, key),
-            *[gens[name] for name in SERVED])
-        # What g1 has is on the disk; the guest fetches only the rest.
-        have = set(run("nix-store", "-qR", gens["g1"]).split())
-        self.missing = {}
-        for name in SERVED:
-            self.missing[name] = sorted(set(run("nix-store", "-qR", gens[name]).split()) - have)
+            f.write(run(*nix, "key", "generate-secret", "--key-name", "rach2-generations-1"))
+        with open(key, "rb") as f:
+            public = run(*nix, "key", "convert-secret-to-public", stdin=f).strip()
+        run(*nix, "copy", "--to", "file://%s?compression=zstd&secret-key=%s"
+            % (os.path.join(work, "cache"), key), *[gens[name] for name in SERVED])
+    finally:
+        os.unlink(key)
+    have = set(run("nix-store", "-qR", gens["g1"]).split())
+    return public, {name: sorted(set(run("nix-store", "-qR", gens[name]).split()) - have)
+                    for name in SERVED}
+
+
+class Cache:
+    """The binary cache of a prepared directory, whose record is `made`, served
+    by the project's server on a port of this host's loopback, which QEMU's
+    network gives the guest as 10.0.2.2. `work` gets what the server writes."""
+
+    def __init__(self, prepared, made, work):
+        self.dir = os.path.join(prepared, "cache")
+        self.clients = os.path.join(work, "clients")
+        self.public = made["public"]
+        self.missing = made["missing"]
         self.listener = None
         self.port = 0
         # cut(N) has the server stop the machine half-way through the N-th
@@ -152,7 +175,7 @@ class Cache:
                 return super().answer(body)
 
         Handler.cache = Path(self.dir)
-        Handler.clients = Path(os.path.join(self.dir, "clients"))
+        Handler.clients = Path(self.clients)
         self.listener = server.Server(("127.0.0.1", 0), Handler)
         self.port = self.listener.server_address[1]
         threading.Thread(target=self.listener.serve_forever, daemon=True).start()
@@ -168,6 +191,9 @@ class Cache:
 class Machine:
     """An overlay of the installed disk and the QEMU that boots it."""
 
+    # The seconds of silence that end a machine as stuck, None for no end.
+    silence = SILENCE
+
     def __init__(self, work, base, gens, cache):
         self.work = work
         self.gens = gens
@@ -181,6 +207,14 @@ class Machine:
         self.disk = os.path.join(work, "disk.qcow2")
         run("qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw", "-b", base, self.disk)
 
+    def network(self):
+        """Return QEMU's options for the machine's one network card."""
+        return "user,model=virtio-net-pci"
+
+    def kernel(self):
+        """Return QEMU's arguments for a kernel of its own, none for GRUB's."""
+        return []
+
     def start(self):
         """Switch the machine on."""
         accel = os.environ.get("RACH2_QEMU_ACCEL") or (
@@ -188,12 +222,16 @@ class Machine:
         self.qemu = subprocess.Popen(
             ["qemu-system-x86_64", "-nodefaults", "-display", "none", "-accel", accel,
              "-cpu", "host" if accel == "kvm" else "max", "-m", "4G", "-smp", "4",
-             "-drive", "file=%s,format=qcow2,if=virtio" % self.disk,
-             "-nic", "user,model=virtio-net-pci", "-device", "virtio-rng-pci",
+             *self.kernel(), "-drive", "file=%s,format=qcow2,if=virtio" % self.disk,
+             "-nic", self.network(), "-device", "virtio-rng-pci",
              "-serial", "stdio"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.heard = time.monotonic()
         threading.Thread(target=self.listen, args=(self.qemu,), daemon=True).start()
+
+    def stuck(self):
+        """Whether the console has been silent for longer than a live machine is."""
+        return self.silence is not None and time.monotonic() - self.heard > self.silence
 
     def listen(self, qemu):
         """Add what `qemu` prints to the text and the log, until it ends."""
@@ -223,8 +261,8 @@ class Machine:
                 return found
             if ended:
                 raise Failed("the machine ended before '%s'" % want)
-            if time.monotonic() - self.heard > SILENCE:
-                raise Failed("%d s of silence before '%s'" % (SILENCE, want))
+            if self.stuck():
+                raise Failed("%d s of silence before '%s'" % (self.silence, want))
             time.sleep(0.05)
 
     def type(self, line):
@@ -321,8 +359,8 @@ class Machine:
         """Switch the NixOS system off and wait for the end."""
         self.type("systemctl poweroff")
         while self.qemu.poll() is None:
-            if time.monotonic() - self.heard > SILENCE:
-                raise Failed("%d s of silence before the power went off" % SILENCE)
+            if self.stuck():
+                raise Failed("%d s of silence before the power went off" % self.silence)
             time.sleep(0.05)
 
     def cut(self):
@@ -388,8 +426,8 @@ class Machine:
     def ended(self):
         """Wait until the machine has stopped, by itself or by a cut."""
         while self.qemu.poll() is None:
-            if time.monotonic() - self.heard > SILENCE:
-                raise Failed("%d s of silence before the machine stopped" % SILENCE)
+            if self.stuck():
+                raise Failed("%d s of silence before the machine stopped" % self.silence)
             time.sleep(0.05)
         self.cut()
 
@@ -798,69 +836,119 @@ def build_disk(work, gens, first="g1", more=()):
     return disk
 
 
+def prepared(top, made, disks):
+    """Add to `made`, which names the generations of the directory `top`, the
+    digest of INPUTS, and return whether `top` has its `disks` of the same; if
+    not, what it has of them, or of a run that was stopped, is removed."""
+    digest = hashlib.sha256()
+    for path in INPUTS:
+        with open(path, "rb") as f:
+            digest.update(f.read())
+    made["inputs"] = digest.hexdigest()
+    record = os.path.join(top, RECORD)
+    files = [os.path.join(top, name + ".disk") for name in disks]
+    if os.path.exists(record) and all(os.path.exists(path) for path in files):
+        with open(record, encoding="ascii") as f:
+            have = json.load(f)
+        if all(have.get(name) == value for name, value in made.items()):
+            return True
+    for path in (record, *files):
+        if os.path.exists(path):
+            os.unlink(path)
+    # What a run that was stopped left of the store's copies is read-only.
+    for name in ("cache", *("data-" + disk for disk in disks)):
+        path = os.path.join(top, name)
+        if os.path.exists(path):
+            run("chmod", "-R", "u+w", path)
+            shutil.rmtree(path)
+    return False
+
+
+def write_record(top, made):
+    """Write the record of what `top` holds, whole or not at all."""
+    record = os.path.join(top, RECORD)
+    with open(record + ".new", "w", encoding="ascii") as f:
+        json.dump(made, f, indent=1, sort_keys=True)
+        f.write("\n")
+    os.rename(record + ".new", record)
+
+
+def prepare(top):
+    """Build the generations, and in `top` the disks g1.disk and l1.disk and
+    the cache, unless its record names the same generations and inputs."""
+    os.makedirs(top, exist_ok=True)
+    made = {"generations": build_generations(top)}
+    if prepared(top, made, ("g1", "l1")):
+        print("generations: prepared: unchanged")
+        return
+    build_disk(top, made["generations"])
+    build_disk(top, made["generations"], "l1", ("l3",))
+    made["public"], made["missing"] = build_cache(top, made["generations"])
+    write_record(top, made)
+    print("generations: prepared: " + top)
+
+
+def check(name, f, top, made, work):
+    """Run the case `f`, called `name`, in the directory `work` on what
+    `top` holds; returns why it failed, or None."""
+    cache = Cache(top, made, work)
+    m = None
+    try:
+        cache.start()
+        base = os.path.join(top, "l1.disk" if name == "trial" else "g1.disk")
+        m = Machine(work, base, made["generations"], cache)
+        f(m)
+    except Failed as e:
+        return str(e)
+    finally:
+        if m:
+            m.cut()
+        cache.stop()
+    return None
+
+
 def main(args):
-    """Run the cases `args` names; returns the exit status."""
+    """Prepare a directory, or run the cases `args` names; returns the exit
+    status."""
     cases = {k[5:]: f for k, f in globals().items() if k.startswith("case_")}
     keep = "--keep" in args
-    names = [a for a in args if a != "--keep"]
-    if names == ["--list"]:
+    if "--patient" in args:
+        Machine.silence = None
+    args = [a for a in args if a not in ("--keep", "--patient")]
+    if args == ["--list"]:
         for name, f in cases.items():
             print("%-16s %s" % (name, " ".join(f.__doc__.split())))
         return 0
-    if [n for n in names if n not in cases]:
-        print("usage: check.py [--keep] [--list | CASE ...]", file=sys.stderr)
+    if len(args) == 2 and args[0] == "--prepare":
+        try:
+            prepare(os.path.abspath(args[1]))
+        except (Failed, OSError) as e:
+            print("generations: %s" % e, file=sys.stderr)
+            return 1
+        return 0
+    if not args or args[0].startswith("-") or [n for n in args[1:] if n not in cases]:
+        print("usage: check.py --prepare DIR | --list | [--keep] [--patient] DIR [CASE ...]",
+              file=sys.stderr)
         return 2
-    for f in (BASE_DISK, NIX_INIT, E2FSCK, PASSWORD):
+    top = os.path.abspath(args[0])
+    for f in (os.path.join(top, RECORD), PASSWORD):
         if not os.path.exists(f):
             print("generations: %s: not built" % f, file=sys.stderr)
             return 2
-    top = tempfile.mkdtemp(prefix="rach2-generations.", dir=os.environ.get("TMPDIR"))
-    cache = None
+    with open(os.path.join(top, RECORD), encoding="ascii") as f:
+        made = json.load(f)
     status = 0
-    try:
+    for name in args[1:] or cases:
+        work = tempfile.mkdtemp(prefix="rach2-generations.", dir=os.environ.get("TMPDIR"))
         begun = time.monotonic()
-        gens = build_generations(top)
-        bases = {"g1": build_disk(top, gens)}
-        cache = Cache(top, gens)
-        cache.start()
-        print("generations: the disk and the cache: %d s" % (time.monotonic() - begun),
-              flush=True)
-        for name in names or cases:
-            work = os.path.join(top, name)
-            os.mkdir(work)
-            why = None
-            m = None
-            begun = time.monotonic()
-            try:
-                first = "l1" if name == "trial" else "g1"
-                if first not in bases:
-                    bases[first] = build_disk(top, gens, first, ("l3",))
-                m = Machine(work, bases[first], gens, cache)
-                cache.cut_at, cache.sent, cache.on_cut = 0, 0, None
-                cases[name](m)
-            except Failed as e:
-                why = str(e)
-            finally:
-                if m:
-                    m.cut()
-                if not why and not keep:
-                    shutil.rmtree(work)
-            took = time.monotonic() - begun
-            if why:
-                status = 1
-                keep = True
-                print("generations: %s: fail: %s (%s)" % (name, why, work), flush=True)
-            else:
-                print("generations: %s: pass, %d s" % (name, took), flush=True)
-    except Failed as e:
-        print("generations: %s" % e, file=sys.stderr)
-        status = 1
-    finally:
-        if cache:
-            cache.stop()
+        why = check(name, cases[name], top, made, work)
+        if why:
+            status = 1
+            print("generations: %s: fail: %s (%s)" % (name, why, work), flush=True)
+            continue
+        print("generations: %s: pass, %d s" % (name, time.monotonic() - begun), flush=True)
         if not keep:
-            subprocess.run(["chmod", "-R", "u+w", top], check=False)
-            shutil.rmtree(top)
+            shutil.rmtree(work)
     return status
 
 

@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 """check.py: run containers through Docker and containerd on Rach2 and judge them.
 
-Boots an overlay of DISK, which run.sh builds from a generation of the console
-system with ../../../../../nix/containers, through the Machine of
-../../../systemd/check.py: in QEMU on the x86-64 kernel, it logs in at the
-console as root and runs guest.sh after that check's lib.sh, whose `ok:` and
-`bad:` lines are its checks. It judges what the daemons and the containers
-answer, never the time they took.
+Boots an overlay of DISK, which `make ARCH=x86_64 build/nix/containers.disk`
+makes of the console system with ../../../../../nix/containers, through the
+Machine of ../../../systemd/check.py: in QEMU on the x86-64 kernel, it logs in
+at the console as root and runs guest.sh after that check's lib.sh, whose
+`ok:` and `bad:` lines are its checks. It judges what the daemons and the
+containers answer, never the time they took.
 
-Usage: python3 -I tests/system/containers/runtime/engine/check.py [--keep] DISK
+Usage: python3 -I tests/system/containers/runtime/engine/check.py [--keep]
+       [--patient] DISK
 
 Prints `engine: pass` or `engine: fail: WHY (DIR)`, and the status is 0 on a
 pass. A failed run's directory is kept, with its console in `console`;
-`--keep` keeps a passed one's too.
+`--keep` keeps a passed one's too. `--patient` is that check's.
 """
 
 import importlib.util
@@ -49,11 +50,14 @@ def main(args):
     """Boot the disk `args` names and run the guest script; returns the exit
     status."""
     keep = "--keep" in args
-    args = [a for a in args if a != "--keep"]
+    patient = "--patient" in args
+    args = [a for a in args if a not in ("--keep", "--patient")]
     if len(args) != 1:
-        print("usage: check.py [--keep] DISK", file=sys.stderr)
+        print("usage: check.py [--keep] [--patient] DISK", file=sys.stderr)
         return 2
     sd = systemd_check()
+    if patient:
+        sd.Machine.silence = None
     for f in (args[0], sd.KERNEL, os.path.join(sd.REPO, "krffs", sd.PASSWORD["root"])):
         if not os.path.exists(f):
             print("engine: %s: not built" % f, file=sys.stderr)

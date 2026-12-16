@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "family_id": "host.installed-tailscale",
+  "summary": "Tailscale as an ordinary network interface of an installed machine, on a tailnet of the case's own",
+  "cases": [
+    {
+      "case_id": "host.installed-tailscale.relay",
+      "behavior": "an installed NixOS node is reached through a relay by the peer the policy allows, and by no other",
+      "units": ["nix/tailscale", "tailscaled", "tests/system/tailscale/installed/check.py"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["installed-tailscale", "relay"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3", "ssh", "ssh-keygen"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and its tailnet and removes its directory, with the overlay of the disk, which the program keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "the node enrols, with tailscale0, table 52 and the policy rules of both families; the site's names and the tailnet's resolve; the allowed peer logs in over SSH with the host key read at the console, the denied peer does not, and a tailnet source on a site link is dropped; the same node and host key answer after a lost lease, the daemon's restart and a reboot; and the stopped daemon leaves no link, rule or resolver setting", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "gap": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 4563402752, "disk_bytes": 4294967296, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "tailnet", "node": "tests/system/tailscale/tailnet", "per_architecture": false},
+        {"name": "generations", "node": "nix/tailscale/generations.json", "per_architecture": false},
+        {"name": "installed-disk", "node": "nix/tailscale/installed.disk", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.installed-tailscale.direct",
+      "behavior": "an installed NixOS node is reached over direct UDP once the relay is closed",
+      "units": ["nix/tailscale", "tailscaled", "tests/system/tailscale/installed/check.py"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["installed-tailscale", "direct"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3", "ssh", "ssh-keygen"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and its tailnet and removes its directory, with the overlay of the disk, which the program keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "the ping names the peer's own UDP port, and with the relay stopped the allowed peer logs in over SSH, again after a lost lease, the daemon's restart and a reboot, with the same node and host key", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "gap": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 4563402752, "disk_bytes": 4294967296, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "tailnet", "node": "tests/system/tailscale/tailnet", "per_architecture": false},
+        {"name": "generations", "node": "nix/tailscale/generations.json", "per_architecture": false},
+        {"name": "installed-disk", "node": "nix/tailscale/installed.disk", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.installed-tailscale.gnu",
+      "behavior": "the installed GNU system's init runs the daemon by its switch, and a renewed lease keeps MagicDNS",
+      "units": ["vendor/tailscale", "nix/tailscale/gnu-service.sh", "krffs/resolv.script", "init", "tests/system/tailscale/installed/check.py"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["installed-tailscale", "gnu"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and its tailnet and removes its directory, with the overlay of the disk, which the program keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "the daemon starts when /etc/rach2/tailscaled.enable is made; a lease renewed with the same DNS data leaves the resolver's file alone and one with other data reaches the daemon; and the stopped daemon leaves the site's settings", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "gap": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 4563402752, "disk_bytes": 4294967296, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "tailnet", "node": "tests/system/tailscale/tailnet", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "gnu-disk", "node": "images/gnu-test.disk", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    }
+  ]
+}

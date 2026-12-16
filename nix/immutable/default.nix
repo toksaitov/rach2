@@ -47,6 +47,7 @@ in
     {
       rach2.root.keep = {
         directories = [
+          "/etc/nixos"
           "/root"
           "/var/lib/nixos" # the numbers of accounts and groups
           "/var/lib/rach2" # the SSH host keys, and credentials put there
