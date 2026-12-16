@@ -32,6 +32,13 @@ uint32_t marker_bits(unsigned value)
     return (MARKER_GUARD << 24) | ((value & 0xFFFFu) << 8) | crc;
 }
 
+int clip_ahead(int from, int to)
+{
+    int ahead = ((to - from) % CLIP_FRAMES + CLIP_FRAMES) % CLIP_FRAMES;
+
+    return ahead > CLIP_FRAMES / 2 ? -1 : ahead;
+}
+
 /** The mean of the 3 by 3 pixels around a point. */
 static int sample(const struct plane *p, int x, int y)
 {

@@ -47,6 +47,21 @@ struct marker {
 /** The marker's 32 bits for `value`, the first cell in the high bit. */
 uint32_t marker_bits(unsigned value);
 
+/*
+ * The clip that clip.c draws: CLIP_FRAMES frames at CLIP_FPS a second, each
+ * with its number from 0 in its markers. A player that loops it shows frame 0
+ * after the last.
+ */
+#define CLIP_FPS    30
+#define CLIP_FRAMES (60 * CLIP_FPS)
+
+/**
+ * How many frames the clip went forward from the frame numbered `from` to the
+ * one numbered `to`, across its loop: 1 for the next frame and 0 for the same
+ * one. A step of more than half the clip is one back, and gives -1.
+ */
+int clip_ahead(int from, int to);
+
 /**
  * Find the first marker, from the top and then from the left, whose corner is
  * inside `in`. `cell` is the width of its cells, or 0 to try each width the
