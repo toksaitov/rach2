@@ -1,12 +1,20 @@
 # The user test's files
 
-What the testers of a release's user test carry to the machine, as the test's plan under `dev-log/` says: one small project for each development tool, a container that counts visits, four changes of the system, a note to attach to a message, two lines to type, and a video that `make.sh` makes. Each project adds up the same bill, 5, 12 and 25, and prints 42, so that a tester who changes 25 to 26 and sees 43 has seen the edit, the build and the run.
+What the testers of a release's user test carry to the machine, as the test's plan under `dev-log/` says: one small project for each development tool, a container that counts visits, four changes of the system, a note to attach to a message, two lines to type, and a video that `make.sh` makes. `prepare.sh` puts them there and makes the rest of the machine ready. Each project adds up the same bill, 5, 12 and 25, and prints 42, so that a tester who changes 25 to 26 and sees 43 has seen the edit, the build and the run.
 
 ## Use
 
     nix shell nixpkgs#git nixpkgs#ffmpeg-headless -c sh tests/fixtures/user-test/make.sh OUT
 
-makes OUT in about five seconds. Copy it whole to the user's home on the machine.
+makes OUT in about five seconds.
+
+    sh tests/fixtures/user-test/prepare.sh qemu|lenovo COMMAND...
+
+does that itself, and readies a machine with the NixOS system for its half of the test: the programs, the accounts and their passwords, the files in the homes, and what the scenarios would download. COMMAND reaches root's shell there, as `ssh root@HOST` does. The script's header has the rest. It can be tried on the Linux reference, which takes about four minutes once the store holds the programs:
+
+    cd tests/fixtures/user-test
+    sh ../../../nix/reference/run.sh start machine/reference.nix machine/qemu.nix
+    sh prepare.sh qemu sh ../../../nix/reference/run.sh ssh
 
 | In OUT | For | What it shows |
 |---|---|---|
@@ -23,6 +31,10 @@ makes OUT in about five seconds. Copy it whole to the user's home on the machine
 | `note.txt` | Telegram, Slack, ChatGPT, Claude | a harmless file to attach |
 | `text.utf8` | the keyboards, LibreOffice | a line of Kyrgyz, with its three letters that Russian lacks, and one of Russian, to type |
 
+`machine/` is not in OUT. `qemu.nix` and `lenovo.nix` list the programs of each half, which `prepare.sh` adds to the machine's configuration, and `reference.nix` gives the Linux reference what it lacks of an installed system: the login window at boot, `/data`, and a configuration in `/etc/nixos`.
+
 ## Tests
 
 On 2026-12-16, on the testing host, with the programs of `nix/lock`: the C, C++ and C# projects built and printed 42; the Java 8 one printed it with Temurin 8.0.504 and did not compile with 25.0.5.1, and the other the reverse; `nix/system` evaluated with each of the four changes; and a rootless builder made the image, took every step of a second build from its cache, and BusyBox's `httpd` counted three visits from its files. Docker 29.10.1 then built it and ran it in the NixOS reference guest with the configuration of `nix/containers/`: the page counted its visits in Firefox and from the host, through a restart of the daemon and into a new container on the same volume. In the same guest `desktop` logged in with its own password after a switch to a configuration that reads the hashes as `system/memory.nix` does; the root in memory itself is mounted by Rach2's nix-init alone.
+
+On the same day `prepare.sh qemu` ran twice in a row in the reference guest at `4dc93b601`. After its restart each account had its password, files and tools, `desktop` reached `second` by key, and the switch to the system with GNOME Mines took 14 s and downloaded nothing. The reference has neither `rdp-cred` nor the root in memory, so the remote desktop's password and the system of `memory.nix` were left out there. `prepare.sh lenovo` has not run; its system evaluates for Rach2, as do the systems of `qemu.nix` with each change.
