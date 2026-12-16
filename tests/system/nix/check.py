@@ -62,8 +62,7 @@ NIX = ("nix", "--extra-experimental-features", "nix-command")
 
 # Seconds without a byte on the console after which a machine counts as
 # stuck: more than the 90 that systemd gives a unit to start or to stop, and
-# than Nix takes to evaluate nixpkgs there, which prints nothing; that took
-# up to three minutes under KVM.
+# than Nix takes to evaluate nixpkgs there, which prints nothing.
 SILENCE = 600
 # A line of the kernel's log on the console, which a command's output may
 # have among its lines.

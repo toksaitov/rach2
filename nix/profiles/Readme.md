@@ -85,7 +85,7 @@ A collection by an account other than root goes through the daemon, which reads 
 
 * `rach2-profile` knows the size of a package that a cache has. One that would be built on the machine is refused with the path that no cache has; install it with `nix profile add`, after `df -h /nix`.
 * `nix profile upgrade` is not checked for space.
-* The first evaluation of `nixpkgs` writes into the store the derivations of the package and of the whole bootstrap of the standard environment, some 780 files. Each file the daemon makes or removes in `/nix/store` takes some 20 ms on Rach2's ext2, so the first `nix eval nixpkgs#hello.outPath` took 55 to 100 s under KVM, the second 7 s, and a second account's first 11 s.
+* The first evaluation of `nixpkgs` writes into the store the derivations of the package and of the whole bootstrap of the standard environment, some 780 files, each with a lock file made and removed beside it in `/nix/store`. The first `nix eval nixpkgs#hello.outPath` took 33 s under KVM, the second 5 s, and a second account's first 7 s.
 * The private part of the Mac's cache needs `/etc/nix/netrc`, which only root reads, so `rach2-profile` run by an account cannot count a vendor's program; the system's configuration installs those.
 * `auto-allocate-uids` and `cgroups` are experimental features of Nix 2.35.
 * The GNU root has no Nix of its own.
