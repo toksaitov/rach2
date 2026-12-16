@@ -16,9 +16,10 @@
 # built once, for an installation; a switch of generations writes a record in
 # it (rach2-generation(8)) and never replaces it. OUTPUT is written under a
 # temporary name, flushed and renamed, so that the name never holds a part of
-# an image. Runs without root: every file in the image is root's.
+# an image. Runs with or without root: every file in the image is root's.
 #
-# Needs mke2fs of e2fsprogs 1.43 or later, for its -d.
+# Needs mke2fs of e2fsprogs 1.43 or later, for its -d, and debugfs when it
+# runs without root.
 
 set -eu
 
@@ -70,16 +71,19 @@ mke2fs -q -F -t ext2 -b 4096 -I 256 -L rach2-nixos -O "$PROFILE" -E root_owner=0
     cat "$work/log" >&2
     exit 1
 }
-# mke2fs gives a file the owner it has here; the image's are root's.
-debugfs=$(command -v debugfs) || { echo "mkroot: debugfs: not found" >&2; exit 1; }
-(cd "$work/root" && find . -mindepth 1 | while read -r f; do
-    echo "sif ${f#.} uid 0"
-    echo "sif ${f#.} gid 0"
-done) > "$work/owners"
-"$debugfs" -w -f "$work/owners" "$out.new" > /dev/null 2> "$work/log" || {
-    cat "$work/log" >&2
-    exit 1
-}
+# mke2fs gives a file the owner it has here; the image's are root's, as they
+# are already when root runs this, on a machine that may have no debugfs.
+if [ "$(id -u)" -ne 0 ]; then
+    debugfs=$(command -v debugfs) || { echo "mkroot: debugfs: not found" >&2; exit 1; }
+    (cd "$work/root" && find . -mindepth 1 | while read -r f; do
+        echo "sif ${f#.} uid 0"
+        echo "sif ${f#.} gid 0"
+    done) > "$work/owners"
+    "$debugfs" -w -f "$work/owners" "$out.new" > /dev/null 2> "$work/log" || {
+        cat "$work/log" >&2
+        exit 1
+    }
+fi
 sync
 mv -f "$out.new" "$out"
 sync

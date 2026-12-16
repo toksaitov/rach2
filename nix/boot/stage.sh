@@ -1,0 +1,49 @@
+#!/bin/sh
+#
+# stage.sh: put a NixOS generation on a machine's data partition, the first
+# step of installing the NixOS system beside the GNU root.
+#
+# Usage: stage.sh NIX-INIT GENERATION DATA [NIX-COPY-OPTION ...]
+#
+# DATA is the data partition's directory, /data on an installed machine. The
+# script copies the closure of GENERATION, a generation's top level, into
+# DATA/nix with `nix copy`, which takes the options after DATA: `--from
+# http://MAC:8093` takes it from the package cache, and with no option it
+# comes from this machine's own store. It then makes GENERATION the first of
+# the system profile, makes DATA/home, and builds the root image
+# DATA/nixos/root.ext2 that starts it, with mkroot.sh and the nix-init program
+# NIX-INIT. What is left is bootctl's part, which nix/Readme.md gives.
+#
+# The image is the installed system's state once it has booted, so a DATA that
+# has one already is refused. NIX_ROOT_SIZE is the image's size, 4G unless it
+# says otherwise. Needs Nix, and what mkroot.sh needs.
+
+set -eu
+umask 022
+
+[ $# -ge 3 ] || {
+    echo "usage: stage.sh NIX-INIT GENERATION DATA [NIX-COPY-OPTION ...]" >&2
+    exit 2
+}
+here=$(cd "$(dirname "$0")" && pwd)
+init=$1 generation=$2 data=$3
+shift 3
+case $data in
+    /*) ;;
+    *) data=$(pwd)/$data ;;
+esac
+[ -d "$data" ] || { echo "stage: $data is not a directory" >&2; exit 1; }
+image=$data/nixos/root.ext2
+[ ! -e "$image" ] || { echo "stage: $image is there already" >&2; exit 1; }
+
+mkdir -p "$data/nixos" "$data/home" "$data/nix/var/nix/profiles"
+nix --extra-experimental-features nix-command copy --to "local?root=$data" "$@" "$generation"
+# An installed system's accounts of Nix read the store's directories.
+chmod 1775 "$data/nix/store"
+profiles=$data/nix/var/nix/profiles
+[ -e "$profiles/system" ] || {
+    ln -sfn "$generation" "$profiles/system-1-link"
+    ln -sfn system-1-link "$profiles/system"
+}
+sh "$here/mkroot.sh" "$init" "$generation" "$image" "${NIX_ROOT_SIZE:-4G}"
+echo "stage: $data: starts $generation"
