@@ -574,7 +574,9 @@ static int32_t zero_read(struct cgroup *g, void *s, void *buf, uint32_t n, uint6
 /**
  * Read a size as Linux's memparse with "max": a decimal number with an
  * optional K, M, G or T, or "max", and at most one newline; in pages,
- * rounded down. 0 with the count in `*out`, or -EINVAL.
+ * rounded down. 0 with the count in `*out`, or -EINVAL. "max" is matched
+ * whole first, as Linux's page_counter_memparse compares it, so "maxK" is
+ * no size.
  */
 static int parse_pages(const char *s, uint32_t len, uint64_t *out)
 {
@@ -584,6 +586,10 @@ static int parse_pages(const char *s, uint32_t len, uint64_t *out)
 
     if (len != 0 && s[len - 1] == '\n') {
         len--;
+    }
+    if (len == 3 && s[0] == 'm' && s[1] == 'a' && s[2] == 'x') {
+        *out = CTL_MAX;
+        return 0;
     }
     c = len > 1 ? s[len - 1] : 0;
     if (c == 'K' || c == 'k') {
@@ -595,7 +601,11 @@ static int parse_pages(const char *s, uint32_t len, uint64_t *out)
     } else if (c == 'T' || c == 't') {
         shift = 40;
     }
-    if (ctl_parse_max(s, shift ? len - 1 : len, &v)) {
+    if (shift) {
+        len--;
+    }
+    /* ctl_parse_max takes "max" and a newline itself; neither is a number. */
+    if (len == 0 || s[len - 1] == '\n' || s[0] == 'm' || ctl_parse_max(s, len, &v)) {
         return -EINVAL;
     }
     if (v == CTL_MAX) {
