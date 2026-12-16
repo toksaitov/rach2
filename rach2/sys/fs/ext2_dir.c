@@ -4,6 +4,7 @@
  */
 
 #include "ext2_internal.h"
+#include "dcache.h"
 
 /* ---- directories ---- */
 
@@ -594,6 +595,27 @@ static int dir_name_of(struct ext2_mount *em, const struct ext2_node *d, uint32_
     return got;
 }
 
+/**
+ * The name of directory `child` in `d`, a live directory whose lock the
+ * caller holds, on `mnt`, its mount's base, into `sc`: from the name cache
+ * when it has the name, which is a current one, and otherwise from `d`'s
+ * entries. 1, 0 when `d` has none naming it, or -EIO. The cache spares a
+ * read of every entry of a large parent, which a walk to the root of each
+ * directory of a Nix sandbox's chroot would read at every `*at` call.
+ */
+static int dir_name_in(struct vfs_mount *mnt, struct ext2_mount *em, const struct ext2_node *d,
+                       const struct ext2_node *child, struct ext2_scan *sc)
+{
+    int len = dcache_name_of(mnt, d, child, sc->name, sizeof(sc->name));
+
+    if (len < 0) {
+        return dir_name_of(em, d, child->ino, sc);
+    }
+    sc->ino = child->ino;
+    sc->name_len = (uint32_t)len;
+    return 1;
+}
+
 /** Whether node `d`, whose lock the caller holds, is a directory with a
  * name, whose entries may be read: one freed and given to another file
  * after a walk read its number is not. */
@@ -827,19 +849,17 @@ int ext2_path(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
     for (depth = 0; cur->ino != EXT2_ROOT_INO && depth < PATH_DEPTH; depth++) {
         struct ext2_node *parent = 0;
         struct ext2_scan sc;
-        uint32_t child = cur->ino;
 
         rc = dir_parent(em, cur, &parent);
+        if (rc == 0) {
+            ext2_node_lock(parent);
+            rc = dir_live(parent) ? dir_name_in(mnt, em, parent, cur, &sc) : 0;
+            ext2_node_unlock(parent);
+        }
         if (cur != n) {
             ext2_put(mnt, cur);
         }
         cur = parent;
-        if (rc != 0) {
-            break;
-        }
-        ext2_node_lock(cur);
-        rc = dir_live(cur) ? dir_name_of(em, cur, child, &sc) : 0;
-        ext2_node_unlock(cur);
         if (rc <= 0) {
             rc = rc < 0 ? rc : -ENOENT;
             break;
