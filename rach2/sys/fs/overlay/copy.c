@@ -1,6 +1,7 @@
 /* Stage complete upper inodes away from the merged namespace. */
 
 #include "overlay.h"
+#include "../posixacl.h"
 
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
@@ -65,7 +66,31 @@ int ovl_stage_link(struct ovl_fs *fs, char *name, void *node)
     return rc;
 }
 
-/** Create a private work entry of the requested kind and return it held. */
+/** Take from the work entry `node`, of type `type` and not a link, the
+ * ACLs the work directory's default ACL gave it, which no layer gave: its
+ * access ACL, and a directory's default ACL. An ACL that is not there, or a
+ * file system that keeps none, is no failure. 0, or -errno. */
+static int stage_clear(const struct vfs_ref *work, void *node, uint32_t type)
+{
+    struct vfs_xattr arg = {VFS_XATTR_REMOVE, POSIX_ACL_ACCESS_NAME, NULL, 0, 0};
+    struct vfs_ref ref;
+    int rc;
+
+    ref.mnt = work->mnt;
+    ref.node = node;
+    vfs_node_lock(&ref);
+    rc = vfs_xattr(work->mnt, node, &arg);
+    if ((rc >= 0 || rc == -ENODATA || rc == -EOPNOTSUPP) && type == OVL_DIR) {
+        arg.name = POSIX_ACL_DEFAULT_NAME;
+        rc = vfs_xattr(work->mnt, node, &arg);
+    }
+    vfs_node_unlock(&ref);
+    return rc >= 0 || rc == -ENODATA || rc == -EOPNOTSUPP ? 0 : rc;
+}
+
+/** Create a private work entry of the requested kind and return it held,
+ * with none of the ACLs the work directory would give it (`stage_clear`):
+ * the caller gives it the mode, the group and the ACLs it is to have. */
 int ovl_stage(struct ovl_fs *fs, char *name, uint32_t mode, uint32_t rdev, const char *target,
               void **node)
 {
@@ -90,6 +115,13 @@ int ovl_stage(struct ovl_fs *fs, char *name, uint32_t mode, uint32_t rdev, const
         rc = ovl_child(work->mnt, work->node, name, node, NULL);
     }
     vfs_node_unlock(work);
+    if (!rc && !target) {
+        rc = stage_clear(work, *node, mode & OVL_TYPE);
+        if (rc) {
+            ovl_unstage(fs, name, mode, *node);
+            *node = NULL;
+        }
+    }
     return rc;
 }
 

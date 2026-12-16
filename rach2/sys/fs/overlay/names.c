@@ -6,6 +6,7 @@
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
+#include "../../proc/process.h"
 
 /** Name an attribute that protects a whiteout during a backing change. */
 static const char *pending_attr(const struct ovl_fs *fs)
@@ -447,20 +448,22 @@ static int stage_acl(struct ovl_fs *fs, void *node, const char *name, const stru
 /**
  * Give `stage`, made in the work directory with `mode`, which no umask has
  * touched, for a name in upper directory `dir`, what a creation in `dir`
- * itself gives a new inode: the ACLs `dir`'s default ACL gives, with the mode
- * they fit (`posix_acl_inherit`), as Linux's `ovl_create_over_whiteout` sets
- * them on its temporary file, and the group of a setgid `dir`, which passes
- * the bit on to a directory, as `inode_init_owner` gives them. A symbolic
- * link takes the group alone. Without a default ACL on `dir` the stage keeps
- * the mode and ACLs the work directory gave it. 0, or -errno.
+ * itself gives a new inode, as Linux's `ovl_create_over_whiteout` gives its
+ * temporary file: the ACLs `dir`'s default ACL gives, with the mode they
+ * fit, or without one the mode less the umask (`posix_acl_inherit`); and
+ * the caller's group, or the group of a setgid `dir`, which passes the bit
+ * on to a directory, as `inode_init_owner` gives them. A symbolic link
+ * takes the group alone. Nothing the work directory gave stays: its ACLs
+ * are gone (`ovl_stage`), and the mode and the group are set whole.
+ * 0, or -errno.
  */
 static int stage_inherit(struct ovl_fs *fs, void *dir, void *stage, uint32_t mode)
 {
     struct vfs_ref ref;
     struct vfs_stat parent, st;
     struct posix_acl_new acls;
-    uint32_t type = mode & OVL_TYPE;
-    int what = 0, rc;
+    uint32_t type = mode & OVL_TYPE, m = mode;
+    int what = VFS_SET_GID, rc;
 
     ref.mnt = fs->work.mnt;
     ref.node = stage;
@@ -470,35 +473,31 @@ static int stage_inherit(struct ovl_fs *fs, void *dir, void *stage, uint32_t mod
     }
     acls.access.count = 0;
     acls.access.e = NULL;
+    acls.dflt.count = 0;
+    acls.dflt.e = NULL;
     if (!rc && type != OVL_LINK) {
         rc = default_acl(fs, dir, &acls.dflt);
-    } else {
-        acls.dflt.count = 0;
-        acls.dflt.e = NULL;
-    }
-    vfs_node_lock(&ref);
-    if (!rc && acls.dflt.count) {
-        uint32_t m = mode;
-
-        rc = posix_acl_inherit(&acls, &m);
         if (!rc) {
-            rc = stage_acl(fs, stage, POSIX_ACL_ACCESS_NAME, &acls.access);
+            rc = posix_acl_inherit(&acls, &m);
         }
-        if (!rc) {
-            rc = stage_acl(fs, stage, POSIX_ACL_DEFAULT_NAME, &acls.dflt);
-        }
-        st.mode = (st.mode & ~07777u) | (m & 07777u);
         what |= VFS_SET_MODE;
     }
-    if (!rc && (parent.mode & OVL_SGID)) {
-        st.gid = parent.gid;
-        what |= VFS_SET_GID;
-        if (type == OVL_DIR) {
-            st.mode |= OVL_SGID;
-            what |= VFS_SET_MODE;
-        }
+    vfs_node_lock(&ref);
+    if (!rc) {
+        rc = stage_acl(fs, stage, POSIX_ACL_ACCESS_NAME, &acls.access);
     }
-    if (!rc && what) {
+    if (!rc) {
+        rc = stage_acl(fs, stage, POSIX_ACL_DEFAULT_NAME, &acls.dflt);
+    }
+    if (!rc) {
+        st.mode = (st.mode & ~07777u) | (m & 07777u);
+        st.gid = current_proc ? proc_fsgid(current_proc) : 0u;
+        if (parent.mode & OVL_SGID) {
+            st.gid = parent.gid;
+            if (type == OVL_DIR) {
+                st.mode |= OVL_SGID;
+            }
+        }
         rc = vfs_setattr(ref.mnt, stage, what, &st);
     }
     vfs_node_unlock(&ref);

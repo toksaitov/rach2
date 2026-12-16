@@ -94,7 +94,8 @@ int ovl_stage_link(struct ovl_fs *fs, char *name, void *node);
 /** Return whether a name is reserved for overlay metadata. */
 int ovl_private_attr(const char *name);
 
-/** Create a temporary backing inode and return its name and reference. */
+/** Create a temporary backing inode, with none of the ACLs the work
+ * directory would give it, and return its name and reference. */
 int ovl_stage(struct ovl_fs *fs, char *name, uint32_t mode, uint32_t rdev, const char *target,
               void **node);
 
