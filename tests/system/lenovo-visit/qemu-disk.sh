@@ -44,7 +44,7 @@ profile=sparse_super,large_file,filetype,^dir_index,resize_inode,^ext_attr,^has_
 profile=$profile,^extent,^64bit,^flex_bg,^metadata_csum,^huge_file,^dir_nlink,extra_isize
 unshare -r mke2fs -q -F -t ext2 -b 4096 -I 256 -m 1 -L 'Rach2 data' -O "$profile" \
     -E "root_owner=0:0,offset=$start" -d "$data" "$disk" "${mib}M"
-boot=$(sfdisk -d "$base" | awk '/disk2 :/ {split($0, a, "start="); print a[2] + 0}')
+boot=$(sfdisk -d "$base" | awk '/disk1 :/ {split($0, a, "start="); print a[2] + 0}')
 [ "$boot" -gt 0 ]
 mcopy -i "$base@@$((boot * 512))" ::/boot/kernel "$out/release.kernel"
 printf 'visit: rehearsal disk: %s\n' "$disk"

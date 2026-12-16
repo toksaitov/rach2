@@ -12,6 +12,7 @@ set -eu
 }
 spec=$1 name=$2 kernel=$3 net=${4:-}
 case $spec in ''|*[!A-Za-z0-9.,_=/+-]*) exit 2 ;; esac
+case $net in *[!A-Za-z0-9@.,:/=_+-]*) exit 2 ;; esac
 case $net in ''|netconsole=*) ;; *) exit 2 ;; esac
 
 root=

@@ -1,0 +1,103 @@
+# One visit to the Lenovo
+
+Start and end on the checked GNU release. The first job renews the fallback and makes room. Two GPU checks use that release. The new kernel is tried alone before it starts a new root. A single registered Nix store serves the later boots, with a separate root and a clean home for each check that takes the screen. Each trial returns to the GNU fallback before the next. Keep results on the card that asked for them.
+
+## Order and permission
+
+| Order | Card | Boot and risk | Notice |
+|---|---|---|---|
+| 1 | #6068, #6075 to #6077 | GNU release. Correct the record, renew the fallback, verify the four files copied to MAC, then remove the approved images. | No sound or additional screen use. |
+| 2 | #6110 | Read the release's wallpaper links, digests, helper and autostart entries under the lock. Use the boot from #6068. Do the tree changes off the machine. | None. |
+| 3 | #6073 | GNU release, GPU to itself. Test both direct GLES and the headless compositor. | Ten minutes for this GPU boot's panel or boot text. |
+| 4 | #6074 and #6096 | GNU release, GPU to itself. Use the capture and encoder archive already on MAC. A reset of the live video ring needs its own evidence. | Ten minutes for the 1366x768 session. No sound. |
+| 5 | #6104 and #6186 | New kernel, installed GNU root. Memory pressure alone. A failure here can stop SSH or the kernel. | Ten minutes if the reboot takes the panel. No sound. |
+| 6 | #6220 | First trial of the systemd console root. It tests login and restart before any desktop or container starts. | Ten minutes for the console boot. No sound. |
+| 7 | #6248 | A fresh console root with Docker, containerd and a signed-out Tailscale beside them. Docker's state is confined to the visit. | Ten minutes for the console boot. No sound. |
+| 8 | #6232 | A fresh desktop root with a local login. The Mesa and labwc users of the GPU are new here. | Ten minutes for the screen, a five-second tone at volume 1 and a three-second microphone recording. |
+| 9 | #6258 | A private RDP desktop with the local greeter idle. Try the installed i965 path with a still picture before motion. | Ten minutes for the boot and greeter. Use the private sink and mute the client. |
+| 10 | #6250 | Local desktop with the five everyday programs. A separate home keeps the first windows and restarts meaningful. | Ten minutes for the screen and VLC's 440 Hz tone at volume 1. |
+| 11 | #6252 | Local desktop with the three IDEs, Unity Hub and pip. Start one IDE at a time. | Ten minutes for the screen. No sound. |
+| 12 | #6254 | Local desktop with both JDKs, Prism, Blender and the assistants. | Ten minutes for the screen. No sound. |
+| 13 | Return | Clear the trial menu, restore and commit the release candidate, renew fallback and verify both slot digests. Remove the disposable files only once the release is back. | Include this reboot in the notice of the last screen step. |
+
+The manager gives a go on #6104, #6220, #6248, #6232, #6258, #6250, #6252 and #6254, in that order, one at a time. Before giving one, read the readiness notes on the parent card and the commits between its checked head and this payload's commit. Verify the device-facing changes and the first loop of the corresponding root on QEMU. #6073 and #6074 use the release's kernel. The latter's capture program is new to the machine but uses the installed GPU APIs. Let #6073 answer whether the private desktop can draw there. Use a memory compositor if it cannot. The original notes on #6074 and #6203 give the register, driver and encoder boundaries. If the boot hangs, preserve the trace, let the saved fallback take the next boot, and wait for a new go if a repair reaches hardware. Do not reclaim the lock after a hang until the released system is back in both slots.
+
+#6228 is the release's install, #6209 is the user test, and #6084 needs the owner's Steam sign-in. All three stay outside the visit. Sign-ins, licence acceptance and the Minecraft demo stay in the sitting. Record a passed trial on its own card. The package generations in steps 10 to 12 are disposable copies of the installed configurations, with the program closures already present. The release and user-test preparation own the permanent installation. Keep the original notes on that installation and cache access on #6200, #6201 and #6202.
+
+## Prepare off the machine
+
+Read the [machine skill](../../.agents/skills/machine/SKILL.md) from master for the identity check, the lock, trial boots and the notice. On the testing host, in a checkout of the chosen milestone commit:
+
+```sh
+sh tests/system/lenovo-visit/build.sh COMMIT
+```
+
+The command writes `build/nix/lenovo-visit/COMMIT`, with the commit, the kernel, the registered closure archive, sparse root images named by their full digests, the seven generation paths, the scripts and `SHA256SUMS`. Keep the archive private because it contains vendors' applications. Fetch the payload only when the visit is ready. Use `tools/dev/testing.sh get` and verify the manifest locally before streaming each archive. Get #6074's small archive from MAC at the location in its comment; check its SHA-256 there. It is a program for the released GNU system, which is a different userland from the new store. Rebuild it from the commit and dependencies in #6074 if the saved copy has gone.
+
+Space admission uses `required.kib`: the occupied blocks of the deduplicated registered store and sparse images, with 3 GiB for Docker. Add 1 GiB for filesystem overhead and changing home contents. Compare the total with the Available column of `df -Pk /data`, which already excludes the ext2 reserve. Keep the Docker reserve of 5% or 1 GiB, whichever is larger, after the copy. Verify inodes with `df -Pi /data`. Recheck the 19 GiB Unity admission during #6252. The plan measured 24 GiB free before cleanup, and estimated 121 GiB after removing 77 GiB and lowering the reserve. Use the reading from #6077 for the decision. Stream the archives into /data so they take space once. Do not transfer the large archive to MAC until the operator has checked its own free space too.
+
+## Check the release and stage the trials
+
+`L` below is a shell function that uses the development SSH connection from [tools/Readme.md](../../tools/Readme.md). Use different known-host files for the GNU release and the disposable roots. The operator gets LENOVO and MAC from the machine skill, keeps the key's mode 0600 and supplies the addresses at run time.
+
+1. Once the owner has handed the machine back, take the lock as #6068. Check the disk identity and the mounted data device. Check the demo kernel's candidate digest and the installed init digest against the [demo record](../fixups/2026-12-14-demo.md). Correct the release record, run `bootctl fallback` from the committed candidate, and use `tools/dev/machine_identity.sh` to check the same kernel in both slots. Save the exact release kernel from its build on MAC for the return. Read the fix-up record before assigning its digest to a root built at another commit.
+2. Copy the four files listed by `tests/kvm/ref/lenovo-bed.sha256` from `/data/native/bed` to `/Volumes/storage/rach2-bed` and verify them there against the manifest. Keep the originals. List each of the eleven images in #6068 with size and date before deleting any. Compare the list and open descriptors with the card, remove only those files, and set the reserve with `tune2fs -m 1` on the label-verified data partition. Record free bytes before and after. Close the three subtasks on their evidence before moving on.
+3. Run #6110's read-only collection under the same released system. Check all six wallpaper links and compare their digests with the six tracked files. Save the script and autostart contents under MAC's build directory. Then run the two released GPU boots, with their own notices and logs, returning the desktop to its saved state after each.
+4. Take the visit lock for the new-kernel steps under the manager's procedure. Verify the release and both slot digests again, identify SPEC on the data disk, and compare the new kernel's size with `bootctl status`. Verify that the GNU root is the installed system and that `/data/nix`, `/data/home` and `/data/trial/visit` are absent, including dangling symlinks. If a permanent root or a store already exists, stop before copying. Do not move or replace another step's store or home. A fresh visit owns both of these directories until the return.
+5. Create the staging directory, stream the archives from the verified payload, then send the small files. Use the same archive ownership checks as for #6220. Check that the store registration is readable and every generation is valid, using `nix-store --store 'local?root=/data' --check-validity GENERATION` where the GNU release has Nix. Check the image digest in each payload row against the bytes of its staged image before the first boot of that row.
+
+   ```sh
+   T=/data/trial/visit
+   L 'mkdir /data/trial/visit && mkdir /data/home'
+   L 'tar -xpf - -C /data' < "$out/store.tar"
+   L 'chmod 1775 /data/nix/store'
+   L 'tar -xpf - -C /data/trial/visit' < "$out/images.tar"
+   L 'tar -xpf - -C /data/trial/visit' < "$out/checks.tar"
+   L 'cat > /data/trial/visit/kernel' < "$out/kernel"
+   for f in "$out/"*.generation "$out/"*.sha256; do
+       L "cat > '$T/${f##*/}'" < "$f"
+   done
+   L 'sha256sum /data/trial/visit/kernel; df -Pk /data; sync'
+   ```
+
+6. On the GNU fallback, start the netconsole listener on MAC, with a new log for the card. Form the unicast `netconsole=` word per the machine skill. For each boot, set `row` in the order above to `pressure`, `console`, `services`, `desktop`, `rdp`, `everyday`, `ide`, or `graphics-apps`. For pressure set `root=pressure`. Otherwise read `root` from the corresponding payload's SHA file. Verify its digest over SSH, then arm and reboot.
+
+   ```sh
+   L "sh '$T/tests/system/lenovo-visit/arm.sh' '$SPEC' '$root' '$T/kernel' '$NETCONSOLE'"
+   L 'reboot'
+   ```
+
+   Use the new root's SSH settings. Confirm a new boot ID, the expected slot and root-image word in `/proc/cmdline`, and `readlink -f /run/current-system` equal to the row's generation. Read the kernel banner and compare its commit to the payload. Set the mixer and the backlight to 1 at each boot. Stop before running the row if these checks fail. The boot control is `bootctl` on the GNU root and `rach2-bootctl` on the trial root.
+
+7. After each row collect the output, independent SSH result, relevant journal or kernel records and the pictures before restarting. Empty the staged menu with `bootctl config` or `rach2-bootctl config` and a file containing one comment line. Reboot and check the installed release record and the fallback digest; require `shutdown: root: unmounted` for the systemd return. Check boot ID again. From the verified fallback move only the visit-created `/data/home` into the row's visit directory and make another empty `/data/home` for the next row. Keep the store for the next boot. Stop the listener for the completed trial. If a trial is unreachable, the consumed one-shot `next_entry` will select fallback at the next power cycle. Clear the slot once SSH returns before arming anything else.
+8. At the end, from the verified fallback, write the saved release kernel with `bootctl kernel`. Boot that candidate once without the temporary menu, verify the release record and its digest, `bootctl commit`, `bootctl fallback`, and verify both slot digests again. Collect final evidence. Remove the store, home and staging directory made in step 5 after checking their paths and the booted release. Do not delete anyone else's data. Return the lock when both slots are back.
+
+## Evidence from the boots
+
+Run `bash /data/trial/visit/tests/system/lenovo-visit/guest.sh CHECK /run/LOG` for each named check below. Use a new log directory under /run for each invocation, then copy it to the corresponding card's evidence directory on MAC, including its `status` file. A failure ends that check. Collect its output before proceeding to an independent check or return.
+
+* #6073. The card requires a 1366x768 known-pattern draw, readback and renderer name both directly on the render node and through the headless compositor. Record whether it used the Intel GPU for each path and whether the result matched, even if one path reverts to software. The card does not yet name a probe or a prepared command.
+* #6074. Run its checked archive in the dedicated Xfce session following its comment, with GPU engine snapshots before and after. Keep its portal log, CPU and DMA-buffer rows, cursor and damage comparison, 30 and 60 fps at one and two views, percentile and copy counts, decoder edge marks and B-picture check, unavailable-node software row, and recovered IDR from the established reset check. Keep the results from paths that refuse their buffers too. Report the path and rate that worked. The live client timing stays with #6258.
+* #6104. On the GNU root end any Weston session as the trial procedure says. Mount cgroup2 if it has not already been mounted. Run `sh /data/trial/visit/tests/system/lenovo-visit/pressure.sh`. From MAC run #6104's independent three-minute SSH probe concurrently. Keep all 18 process-1 samples, each user's peak, limit and at least three tail kills, the SSH samples and the no-panic netconsole log. A kernel or SSH failure holds further trials.
+* #6220. Run `console`. Use a second root connection with a TTY for `login test` using the development password, then log out. Use the test key for a fresh direct SSH connection and confirm `id -un` plus `loginctl show-session "$XDG_SESSION_ID" -p Remote -p Name`. The script requires systemd PID 1, console-getty, sshd, udev and logind active and two invocations in the journal. Retain the clean-restart evidence on return.
+* #6248. Run `docker`. Keep the signed-out Tailscale status and routes, the ordinary fixture's removal result, limits and storage log, the 26 network rows, the namespace and rules cleanup, and the empty container, image and volume lists. The check uses the same synthetic tailnet as #6199 beside the signed-out daemon. It exercises the ordinary storage path with the physical-volume fill disabled as on #6199. Record both the space figures and the clean unmount.
+* #6232. Run `desktop`, supplying the development password on stdin. Copy `/root/trial` and the kernel log. Check the Intel OpenGL and Vulkan names, over 300 GPU requests, H.264 decode and encode, the five-second tone with its period counters, at least 144000 recorded frames with nonzero input, the panel and wallpaper, portal and relogin checks, and the absence of GPU hangs or resets. Preserve the service, language, input, development login and console-fallback passes from #6194's installed desktop check.
+* #6258. Forward the disposable listener's loopback port over SSH from MAC as #6203 says. Read the test certificate fingerprint and fixture password over that connection. Refuse a wrong password first and keep the local greeter up. Use the FreeRDP client on a still picture, then motion. Require VA-API in the journal and advancement of the VCS ring count. Leave an unsaved line in Mousepad, check the connection process's name before killing only that process, open fresh SSH, reconnect and find the same line. Try Progressive and bitmaps with AVC declined. Record the client version, codec, encoder, resolution and ring counts without the secret or addresses. Close the forward before the return. Microsoft's clients and the Windows comparison still go through the sitting.
+* #6250. First run `capacity /run/space-refusal 9999999` and require refusal status 1 with no `INSTALLED` line, then run `capacity /run/space 1024` successfully. Log in at the window, run all five unchanged proofs in ordinary terminals following #6200's prompts, and save each first-window and result picture. Require their success lines. Record menu languages, the actual output sink and growth of `/proc/audio` while VLC plays. Restore volume to 1 after VLC starts. Slack, Telegram and Code stop at their account boundary on #6200.
+* #6252. Run `toolchains`. In the first graphical session run `ide_window` for `idea 'IntelliJ IDEA User Agreement'`, `clion 'CLion User Agreement'`, `rider 'JetBrains Rider User Agreement'` and `unityhub 'Unity Hub 4.0.3'`. Each invocation has its own evidence directory. Keep memory and window readings and use `unity` for the editor's space and OpenGL. Accept no terms and install no Editor. Record the installed package sizes, and time and space of the combined staging earlier in this visit.
+* #6254. Run `java_and_blender` and use both disposable accounts as on #6202. Confirm the payload's kernel contains both FUSE fixes on #6202, then run `prism` from the local session. Use `eevee` for the startup scene and the HD 4400 renderer. Run `sh /data/trial/visit/tests/system/lenovo-visit/assistant.sh APP KEYBOARD /run/APP` for `chatgpt` and `claude-desktop`, using the keyboard node from #6202. The driver records each window before answering the proof's three prompts. End them at the sign-in screen and keep the window record and package sizes. Minecraft's saved-world and FPS proof stays in the sitting, as do the real assistant sign-ins.
+
+## Rehearsal
+
+Use the testing host. The rehearsal disk takes the visit archives and the installed-system fixture; it models the released boot menu, both slots and a separate data partition. It is sparse and starts QEMU from an overlay. UEFI, i915, the real media files, access to the owner's tailnet and graphical sign-in to vendors stay outside the fixture.
+
+```sh
+make ARCH=x86_64 build/x86_64/images/installer-test.disk
+sh tests/system/lenovo-visit/qemu-disk.sh "$out" build/runs/lenovo-visit
+export RACH2_DESKTOP=$PWD/build/runs/lenovo-visit/state
+export RACH2_DESKTOP_DISK=$PWD/build/runs/lenovo-visit/installed.disk
+export RACH2_DESKTOP_GRUB=1
+sh tests/system/installed-desktop/run.sh start
+```
+
+Use the driver's `ssh`, `login`, `shot` and `keys` commands in place of the machine connection. Repeat the same menu changes and checks with the fixture's data device and without netconsole. Use QEMU's serial log for the unmount, reboot and panic checks. In the desktop row give `RACH2_TRIAL_RENDERER=llvmpipe`, and record its GPU-only rows as deferred. For RDP the rehearsal requires the software encoder and the same reconnect and SSH evidence. For EEVEE use `eevee /run/eevee llvmpipe`. Give each QEMU boot an explicit reboot or poweroff and save the serial log before starting the next. Record each time from the start of the boot to its return, and the duration of staging and the last restore.
