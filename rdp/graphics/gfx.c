@@ -37,6 +37,15 @@
 #define ACK_STALL_NS  2000000000ULL
 /* A frame answered this long after twice the link's best round trip is late. */
 #define LATE_NS       100000000ULL
+/* How long, in ns, the picture stands still before it is coded again finer. */
+#define SHARPEN_IDLE_NS 150000000ULL
+/* The most passes that sharpen one picture: two seconds' at 30 a second. */
+#define SHARPEN_PASSES  60
+/* The passes in flight at least, whatever the frames in flight: one need not
+ * wait for the answer to the one before it. */
+#define SHARPEN_IN_FLIGHT 2u
+/* The passes in flight at most, well within the 64 frames that sent_ns keeps. */
+#define SHARPEN_IN_FLIGHT_MAX 32u
 
 /** The FreeRDP format of a capture format, which name the same bytes. */
 static UINT32 pixel_format(uint32_t format)
@@ -352,7 +361,50 @@ int video_can_send(struct conn *c)
     in_flight = g->frame_id - g->acked_id;
     if (in_flight < g->in_flight_max)
         return 1;
+    /* Passes in flight hold back no change: it goes beside them. */
+    if ((int32_t)(g->acked_id - g->change_id) >= 0)
+        return 1;
     return !g->ever_acked && conn_now_ns() - g->last_sent_ns >= ACK_STALL_NS;
+}
+
+/**
+ * How long until the picture may be asked for again, to sharpen what the
+ * client shows: 0 when it may be now, UINT64_MAX when it needs no sharpening
+ * or waits for an acknowledgement, which wakes the loop itself. The first
+ * pass waits until no change has come for SHARPEN_IDLE_NS and the client has
+ * acknowledged the last; the passes then go at the frame ceiling, which the
+ * caller keeps, with as many in flight as a round trip holds at that rate,
+ * and no fewer than other frames or SHARPEN_IN_FLIGHT. The bytes in flight
+ * stay within what the rate carries in a round trip, a pass at a time when
+ * one is bigger, so that a change waits behind no queue on the link.
+ */
+uint64_t video_sharpen_ns(struct conn *c, uint64_t now)
+{
+    struct graphics *g = &c->graphics;
+    uint64_t rtt = g->rtt_min_ns ? g->rtt_min_ns : g->rtt_ns;
+    uint64_t most = rtt * (g->fps ? g->fps : 30) / 1000000000ULL + 1;
+    uint64_t bytes = 0, round = g->bitrate / 8 * rtt / 1000000000ULL;
+    uint32_t id;
+
+    if (!using_gfx(c) || !g->caps_confirmed || !g->coarse || !g->hw || g->keyframe)
+        return UINT64_MAX;
+    if (now - g->change_ns < SHARPEN_IDLE_NS)
+        return g->change_ns + SHARPEN_IDLE_NS - now;
+    if (link_blocked(c))
+        return 10000000ULL;
+    if (most < g->in_flight_max)
+        most = g->in_flight_max;
+    if (most < SHARPEN_IN_FLIGHT)
+        most = SHARPEN_IN_FLIGHT;
+    if (most > SHARPEN_IN_FLIGHT_MAX)
+        most = SHARPEN_IN_FLIGHT_MAX;
+    if (g->acks_suspended)
+        return 0;
+    if ((int32_t)(g->acked_id - g->change_id) < 0 || g->frame_id - g->acked_id >= most)
+        return UINT64_MAX;
+    for (id = g->acked_id + 1; id != g->frame_id + 1; id++)
+        bytes += g->sent_bytes[id % 64];
+    return bytes && bytes >= round ? UINT64_MAX : 0;
 }
 
 /** How long until video_can_send() may change without an event. */
@@ -373,9 +425,10 @@ void video_stats(struct conn *c)
     struct graphics *g = &c->graphics;
 
     conn_log(c,
-             "frames: %llu sent, %llu given back, %llu KiB, rtt %llu ms, %u in flight at most, "
-             "%u kbit/s",
-             (unsigned long long)g->frames_sent, (unsigned long long)g->frames_dropped,
+             "frames: %llu sent, %llu of them to sharpen, %llu given back, %llu KiB, rtt %llu ms, "
+             "%u in flight at most, %u kbit/s",
+             (unsigned long long)g->frames_sent, (unsigned long long)g->passes_sent,
+             (unsigned long long)g->frames_dropped,
              (unsigned long long)(g->bytes_sent / 1024),
              (unsigned long long)(g->rtt_ns / 1000000ULL), g->in_flight_max, g->bitrate / 1000);
 }
@@ -445,6 +498,7 @@ static int gfx_reset(struct conn *c, uint32_t w, uint32_t h)
     }
     g->hw_failed = 0;
     g->keyframe = 1;
+    g->coarse = 0;
     apply_rate(g);
     return 0;
 }
@@ -525,15 +579,17 @@ static UINT16 codec_id(int codec)
 }
 
 /**
- * Code a frame with a GPU's encoder, opening one for this size when none is
- * open. Returns 1 with the command's extra filled, 0 when no GPU encoder
- * serves it, -EAGAIN when the encoder skipped it.
+ * Code a frame with an encoder of rdp_encoders, opening one for this size
+ * when none is open; a `pass` refines the picture the client has. Returns 1
+ * with the command's extra filled and *out holding what the encoder said of
+ * the picture, 0 when no such encoder serves it, -EAGAIN when the encoder
+ * skipped it.
  */
 static int hw_encode(struct conn *c, const struct rdp_frame *f, const RECTANGLE_16 *r, int n,
-                     RDPGFX_AVC420_BITMAP_STREAM *avc420, RDPGFX_AVC444_BITMAP_STREAM *avc444)
+                     int pass, struct rdp_encoded *out, RDPGFX_AVC420_BITMAP_STREAM *avc420,
+                     RDPGFX_AVC444_BITMAP_STREAM *avc444)
 {
     struct graphics *g = &c->graphics;
-    struct rdp_encoded out;
     int i, err;
 
     if (g->hw_failed)
@@ -559,10 +615,11 @@ static int hw_encode(struct conn *c, const struct rdp_frame *f, const RECTANGLE_
             return 0;
         }
     }
-    err = g->hw->ops->encode(g->hw, f, g->keyframe ? RDP_ENCODE_KEYFRAME : 0, &out);
+    err = g->hw->ops->encode(
+        g->hw, f, (g->keyframe ? RDP_ENCODE_KEYFRAME : 0) | (pass ? RDP_ENCODE_REFINE : 0), out);
     if (err == -EAGAIN)
         return -EAGAIN;
-    if (err < 0 || out.nstreams < 1) {
+    if (err < 0 || out->nstreams < 1) {
         conn_log(c, "encoder %s failed", g->hw->ops->name);
         g->hw->ops->close(g->hw);
         g->hw = NULL;
@@ -570,14 +627,14 @@ static int hw_encode(struct conn *c, const struct rdp_frame *f, const RECTANGLE_
         return 0;
     }
     if (g->codec == CODEC_AVC420) {
-        avc420->data = (BYTE *)out.stream[0].data;
-        avc420->length = (UINT32)out.stream[0].size;
+        avc420->data = (BYTE *)out->stream[0].data;
+        avc420->length = (UINT32)out->stream[0].size;
         return meta_from_rects(&avc420->meta, r, n) < 0 ? -ENOMEM : 1;
     }
-    avc444->LC = (BYTE)out.lc;
-    for (i = 0; i < out.nstreams && i < 2; i++) {
-        avc444->bitstream[i].data = (BYTE *)out.stream[i].data;
-        avc444->bitstream[i].length = (UINT32)out.stream[i].size;
+    avc444->LC = (BYTE)out->lc;
+    for (i = 0; i < out->nstreams && i < 2; i++) {
+        avc444->bitstream[i].data = (BYTE *)out->stream[i].data;
+        avc444->bitstream[i].length = (UINT32)out->stream[i].size;
         if (meta_from_rects(&avc444->bitstream[i].meta, r, n) < 0)
             return -ENOMEM;
     }
@@ -585,10 +642,42 @@ static int hw_encode(struct conn *c, const struct rdp_frame *f, const RECTANGLE_
 }
 
 /**
- * Send a frame through the graphics pipeline. Returns 0, -EAGAIN when the
- * encoder skipped the frame and its damage must come again, or -errno.
+ * Note a frame sent; `out` is what an encoder of rdp_encoders said of it,
+ * or NULL. A change coded coarser than sharp text, or big from an encoder
+ * that does not say how finely, makes the client's picture coarse and starts
+ * the count of passes again; a fine or small one leaves both as they were,
+ * so that a blinking cursor neither ends nor renews the passes. A pass
+ * leaves the picture coarse until the encoder calls it sharp or the pass is
+ * the last that SHARPEN_PASSES allows.
  */
-static int gfx_send(struct conn *c, const struct rdp_frame *f, int full)
+static void sharpen_note(struct graphics *g, int pass, const struct rdp_encoded *out,
+                         uint32_t bytes)
+{
+    uint32_t small = g->bitrate / (g->fps ? g->fps : 30) / 64;
+
+    if (!pass) {
+        g->change_id = g->frame_id;
+        g->change_ns = conn_now_ns();
+        if (!out) {
+            g->coarse = 0;
+        } else if (out->qp > RDP_SHARP_QP || (out->qp < 0 && bytes >= small)) {
+            g->coarse = 1;
+            g->passes = 0;
+        }
+        return;
+    }
+    g->passes++;
+    g->passes_sent++;
+    if (!out || out->sharp || g->passes >= SHARPEN_PASSES)
+        g->coarse = 0;
+}
+
+/**
+ * Send a frame through the graphics pipeline; a `pass` is the client's
+ * picture again, to sharpen it. Returns 0, -EAGAIN when the encoder skipped
+ * the frame and its damage must come again, or -errno.
+ */
+static int gfx_send(struct conn *c, const struct rdp_frame *f, int full, int pass)
 {
     struct graphics *g = &c->graphics;
     RdpgfxServerContext *ctx = g->gfx;
@@ -598,6 +687,7 @@ static int gfx_send(struct conn *c, const struct rdp_frame *f, int full)
     RDPGFX_END_FRAME_PDU end;
     RDPGFX_AVC420_BITMAP_STREAM avc420;
     RDPGFX_AVC444_BITMAP_STREAM avc444;
+    struct rdp_encoded out;
     const UINT32 fmt = pixel_format(f->format);
     int n, i, rc = 0, err = 0, hw = 0;
     UINT error = CHANNEL_RC_OK;
@@ -608,7 +698,10 @@ static int gfx_send(struct conn *c, const struct rdp_frame *f, int full)
             return -EIO;
         full = 1;
     }
-    n = frame_rects(f, full || g->keyframe, rects, &bounds);
+    /* A pass refines what an encoder of ours coded before, and shows the
+     * whole of it: outside the last changes too it may be finer now. */
+    pass = pass && g->coarse && g->hw && !g->keyframe;
+    n = frame_rects(f, full || pass || g->keyframe, rects, &bounds);
     memset(&cmd, 0, sizeof(cmd));
     memset(&avc420, 0, sizeof(avc420));
     memset(&avc444, 0, sizeof(avc444));
@@ -628,7 +721,7 @@ static int gfx_send(struct conn *c, const struct rdp_frame *f, int full)
     case CODEC_AVC420:
     case CODEC_AVC444:
     case CODEC_AVC444V2:
-        rc = hw_encode(c, f, rects, n, &avc420, &avc444);
+        rc = hw_encode(c, f, rects, n, pass, &out, &avc420, &avc444);
         if (rc == -EAGAIN || rc == -ENOMEM) {
             err = rc;
             goto out;
@@ -771,10 +864,12 @@ static int gfx_send(struct conn *c, const struct rdp_frame *f, int full)
     g->sent_alone[(g->frame_id + 1) % 64] = g->frame_id == g->acked_id && !g->acks_suspended;
     g->frame_id++;
     g->sent_ns[g->frame_id % 64] = conn_now_ns();
+    g->sent_bytes[g->frame_id % 64] = bytes;
     g->last_sent_ns = g->sent_ns[g->frame_id % 64];
     g->bytes_sent += bytes;
     g->frames_sent++;
     g->keyframe = 0;
+    sharpen_note(g, pass, hw ? &out : NULL, bytes);
 out:
     if (hw) {
         free(avc420.meta.regionRects);
@@ -895,14 +990,15 @@ static int bitmap_send(struct conn *c, const struct rdp_frame *f, int full)
 }
 
 /**
- * Send a frame. Returns 0, -EAGAIN when it should go again later with its
- * damage, or -errno when the connection cannot go on.
+ * Send a frame; a `pass` answers a request for the picture again, which only
+ * the graphics pipeline's H.264 sharpens. Returns 0, -EAGAIN when it should
+ * go again later with its damage, or -errno when the connection cannot go on.
  */
-int video_send(struct conn *c, const struct rdp_frame *f)
+int video_send(struct conn *c, const struct rdp_frame *f, int pass)
 {
     int full = (f->flags & RDP_FRAME_FULL) != 0;
 
     if (using_gfx(c))
-        return gfx_send(c, f, full);
+        return gfx_send(c, f, full, pass);
     return bitmap_send(c, f, full);
 }

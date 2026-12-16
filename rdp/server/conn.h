@@ -37,6 +37,7 @@ struct conn;
 struct conn_frame {
     struct rdp_frame f;
     int lent;  /* 1 while the session waits for its release */
+    int pass;  /* it answers a request for the picture again, to sharpen it */
     void *map; /* the mapping f.data points into */
     size_t map_size;
 };
@@ -76,6 +77,7 @@ struct graphics {
     uint32_t in_flight_max; /* the limit now, CONN_MIN_IN_FLIGHT to CONN_MAX_IN_FLIGHT */
     uint64_t sent_ns[64];   /* when frame id % 64 went out */
     uint8_t sent_alone[64]; /* whether it went out with no other frame in flight */
+    uint32_t sent_bytes[64]; /* its coded size */
     uint64_t rtt_ns;        /* smoothed time from a frame to its acknowledgement */
     uint64_t rtt_min_ns;    /* the least of frames sent alone, the link's best */
     uint64_t rtt_min_at;    /* when rtt_min_ns was measured; it ages out */
@@ -88,6 +90,13 @@ struct graphics {
     uint64_t bytes_sent; /* of frames, for the log */
     uint64_t frames_sent;
     uint64_t frames_dropped; /* captures given back unsent */
+
+    /* Sharpening: the picture coded again, finer, once it stands still. */
+    int coarse;          /* what the client shows may be coarser than sharp text */
+    uint32_t passes;     /* the passes since the last change */
+    uint32_t change_id;  /* the last frame sent that was not a pass */
+    uint64_t change_ns;  /* when it went */
+    uint64_t passes_sent; /* for the log */
 };
 
 /* The lists of copied files kept, so that a transfer outlives the next copy. */
@@ -239,6 +248,7 @@ struct conn {
     /* Frames. */
     int requested;           /* a request is out */
     int want_full;           /* the next request asks for a whole frame */
+    int sharpen_asked;       /* a request for the picture again is out */
     struct conn_frame frame; /* the frame being sent, when lent */
     uint64_t next_frame_ns;  /* the earliest the next may go at the frame ceiling */
     void *maps[2];           /* the session's buffers, mapped once */
@@ -280,8 +290,9 @@ int video_open(struct conn *c);
 HANDLE video_event(struct conn *c);
 int video_poll(struct conn *c);
 int video_can_send(struct conn *c);
-int video_send(struct conn *c, const struct rdp_frame *f);
+int video_send(struct conn *c, const struct rdp_frame *f, int pass);
 uint64_t video_wait_ns(struct conn *c);
+uint64_t video_sharpen_ns(struct conn *c, uint64_t now);
 void video_stats(struct conn *c);
 
 /* channels/clip.c */
