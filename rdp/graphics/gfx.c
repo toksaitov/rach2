@@ -750,8 +750,14 @@ static int hw_encode(struct conn *c, const struct rdp_frame *f, const RECTANGLE_
         if (rdp_encoders[g->hw_next]->open(&cfg, &g->hw) != 0)
             g->hw_next++;
     }
+    if (g->codec == CODEC_AVC420 && f->kind == RDP_FRAME_MEMORY && !pass &&
+        strcmp(g->hw->ops->name, "vaapi-upload") == 0) {
+        g->hw->input_done = conn_prefetch_frame;
+        g->hw->input_arg = c;
+    }
     err = g->hw->ops->encode(
         g->hw, f, (g->keyframe ? RDP_ENCODE_KEYFRAME : 0) | (pass ? RDP_ENCODE_REFINE : 0), out);
+    g->hw->input_done = NULL;
     if (err == -EAGAIN)
         return -EAGAIN;
     if (err < 0 || out->nstreams < 1) {

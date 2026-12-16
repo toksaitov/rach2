@@ -91,6 +91,8 @@ struct rdp_frame {
     uint32_t stride;
     int memfd;
     uint64_t mem_offset;
+    /* A prepared AVC420 view, with both strides padded to a macroblock. */
+    const uint8_t *nv12;
 
     /* RDP_FRAME_DMABUF: the buffer's planes and layout. `fence_fd` is a
      * sync_file that signals when the GPU has finished writing it, or -1 when
@@ -272,6 +274,9 @@ static inline uint32_t rdp_small_bytes(uint32_t bitrate, uint32_t fps)
 /** What every encoder's state begins with. */
 struct rdp_encoder {
     const struct rdp_encoder_ops *ops;
+    /* Called after the encoder has finished reading the input frame. */
+    void (*input_done)(void *);
+    void *input_arg;
 };
 
 /** The operations of an encoder. */
