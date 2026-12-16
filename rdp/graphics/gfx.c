@@ -281,7 +281,7 @@ static void follow_line(struct conn *c, uint64_t now)
         g->rtt_min_at = now;
     }
     held = held || g->held;
-    g->held = held && !adapt(c, held, lost);
+    g->held = adapt(c, held, lost) ? 0 : held;
 }
 
 /** The client acknowledged a frame, or suspended its acknowledgements. */
