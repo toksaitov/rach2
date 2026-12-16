@@ -124,7 +124,8 @@ int fuse_send(struct fuse_conn *fc, uint32_t op, uint64_t node, const void *in, 
  * its answer, or the connection's end, calls `done` with `argument`, when
  * `done` is not NULL, and frees it. Neither INIT nor room under the
  * connection's limit is waited for, since the caller may be the daemon
- * itself, dropping the last reference to a client's file. 0; or -ENOTCONN
+ * itself, dropping the last reference to a client's file, and a RELEASE or
+ * RELEASEDIR is queued however many requests are. 0; or -ENOTCONN
  * or the connection's error before INIT's answer and after the end, or
  * -ENOMEM, with `done` not called.
  */
@@ -138,7 +139,8 @@ int fuse_send_background(struct fuse_conn *fc, uint32_t op, uint64_t node,
 int fuse_send_as(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fuse_args *args,
                  uint64_t unique);
 
-/** Return a daemon's lookup holds, batching with queued forgets at 7.16. */
+/** Return a daemon's lookup holds, batching with queued forgets at 7.16,
+ * however many requests are queued: 0, -ENOMEM, or the connection's error. */
 int fuse_forget(struct fuse_conn *fc, uint64_t node, uint64_t count);
 
 /** The count of requests the transport has yet to finish. */

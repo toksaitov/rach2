@@ -360,7 +360,7 @@ static void fuse_umount_begin(struct vfs_mount *mnt)
  * FORGET, and the connection's notifications stop reaching the mount. A
  * fuseblk mount then sends DESTROY and waits for its answer, as Linux's
  * `fuse_send_destroy` does, so that a daemon such as ntfs-3g has written
- * its volume back before the unmount returns.
+ * its volume back before the unmount returns. Only SIGKILL ends that wait.
  */
 static void fuse_unmount(struct vfs_mount *mnt)
 {
@@ -370,6 +370,7 @@ static void fuse_unmount(struct vfs_mount *mnt)
     fuse_conn_set_notify(fs->conn, NULL, NULL);
     fuse_names_drop(fs);
     if (fs->destroy && fuse_conn_minor(fs->conn) != 0) {
+        args.wait = FUSE_WAIT_KILL;
         fuse_call(fs->conn, FUSE_DESTROY, 0, &args);
     }
     fuse_conn_abort(fs->conn);
