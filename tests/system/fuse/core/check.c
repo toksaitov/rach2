@@ -16,14 +16,14 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "check.h"
 #include "wire.h"
 
 #define PLACE          "/f"
 #define CONTROL        "/ctl"
 #define FUSE_TEST_NODE 2u
 
-/** End a failing check and power off if this is init. */
-static void require(int ok, const char *name)
+void require(int ok, const char *name)
 {
     if (!ok) {
         dprintf(2, "FUSE FAIL: %s: %s\n", name, strerror(errno));
@@ -105,8 +105,7 @@ static void control_abort(void)
     require(found == 1, "find exactly one connection");
 }
 
-/** Send or receive one device descriptor and a byte on a Unix socket. */
-static int pass_descriptor(int channel, int fd, int receive)
+int pass_descriptor(int channel, int fd, int receive)
 {
     union {
         struct cmsghdr align;
@@ -308,21 +307,29 @@ static void exercise(int abort_control)
     require(pwrite(file, "copy", 4, 0) == 4, "write daemon data");
     require(read(file, buf, sizeof(buf)) == 4 && memcmp(buf, "fuse", 4) == 0, "read reply data");
     dprintf(1, "fuse: descriptor passing, owner gate and interprocess I/O passed\n");
-    require(read(file, buf, sizeof(buf)) == -1 && errno == ENOTCONN,
+    require(read(file, buf, sizeof(buf)) == -1 && errno == ECONNABORTED,
             "wake client when the connection ends");
+    require(read(file, buf, sizeof(buf)) == -1 && errno == ENOTCONN,
+            "refuse a request after the connection ended");
     require(waitpid(child, &status, 0) == child && status == 0, "reap daemon");
     close(file);
     require(umount2(PLACE, MNT_DETACH) == 0, "detach dead filesystem");
 }
 
-/** Boot the test as init and power off when both teardown paths pass. */
+/** Boot the test as init and power off when both teardown paths and both
+ * policies of an ordinary user's mount pass. */
 int main(void)
 {
     require(mkdir(PLACE, 0755) == 0, "mount point");
     require(mkdir(CONTROL, 0755) == 0 && mount("fusectl", CONTROL, "fusectl", 0, NULL) == 0,
             "mount fusectl");
+    require((mkdir("/proc", 0555) == 0 || errno == EEXIST) &&
+                mount("proc", "/proc", "proc", 0, NULL) == 0,
+            "mount proc");
     exercise(0);
     exercise(1);
+    user_exercise(1);
+    user_exercise(0);
     require(umount(CONTROL) == 0, "unmount control");
     dprintf(1, "FUSE OK\n");
     reboot(RB_POWER_OFF);

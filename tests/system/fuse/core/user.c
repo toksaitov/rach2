@@ -1,0 +1,912 @@
+/*
+ * Mount a FUSE file system as an ordinary user, through a helper that does
+ * what fusermount3 does, and serve it from a backing directory as libfuse's
+ * passthrough example does: each reply goes by writev, requests are read by
+ * read and readv in turn, and the daemon walks its backing paths while the
+ * kernel waits for it to create and rename.
+ */
+
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/fsuid.h>
+#include <sys/mount.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/sysmacros.h>
+#include <sys/uio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "check.h"
+#include "wire.h"
+
+#define USER          1000
+#define BACK          "/b"
+#define HOME          "/u"
+#define POINT         "/u/m"
+#define NODES         128
+#define NAME_ROOM     256
+#define UMOUNT_UNUSED 0x80000000
+#define MOUNTS_HEAD   "passthru " POINT " fuse.passthru "
+
+/* The path below BACK of each node the daemon has named, by node ID; the
+ * root, ID 1, has the empty path. */
+static char paths[NODES][NAME_ROOM];
+static unsigned int nodes = 2;
+
+/* How often the daemon has refused a request that the kernel must not send
+ * again once refused. */
+static unsigned int refused_open, refused_opendir, refused_flush;
+
+/* The pipe on which the daemon tells init that it holds a read it will not
+ * answer. */
+static int hung[2] = {-1, -1};
+
+typedef void handler(int fd, const struct fuse_in *in, size_t bytes);
+
+/** Reply by writev with the header and the body as two elements, as
+ * libfuse's fuse_send_msg does; an error carries no body. */
+static void answer(int fd, const struct fuse_in *in, int error, const void *body, uint32_t len)
+{
+    struct fuse_out out;
+    struct iovec iov[2];
+
+    if (error) {
+        len = 0;
+    }
+    out.len = sizeof(out) + len;
+    out.error = error;
+    out.unique = in->unique;
+    iov[0].iov_base = &out;
+    iov[0].iov_len = sizeof(out);
+    iov[1].iov_base = (void *)(uintptr_t)body;
+    iov[1].iov_len = len;
+    require(writev(fd, iov, 2) == (ssize_t)out.len, "reply by writev");
+}
+
+/** The backing path of `rel` into `out`. */
+static void backing(char *out, const char *rel)
+{
+    snprintf(out, NAME_ROOM + 8, BACK "%s%s", rel[0] ? "/" : "", rel);
+}
+
+/** The path below BACK of the entry `name` of the node `parent`. */
+static void child(char *out, uint64_t parent, const char *name)
+{
+    require(parent >= 1 && parent < nodes, "request names a known node");
+    snprintf(out, NAME_ROOM, "%s%s%s", paths[parent], paths[parent][0] ? "/" : "", name);
+}
+
+/** The node ID of the path `rel`, made on its first use. */
+static uint64_t node_of(const char *rel)
+{
+    unsigned int i;
+
+    for (i = 1; i < nodes; i++) {
+        if (strcmp(paths[i], rel) == 0) {
+            return i;
+        }
+    }
+    require(nodes < NODES, "room in the node table");
+    snprintf(paths[nodes], NAME_ROOM, "%s", rel);
+    return nodes++;
+}
+
+/** The path of the node a request names. */
+static const char *node_path(const struct fuse_in *in)
+{
+    require(in->nodeid >= 1 && in->nodeid < nodes, "request names a known node");
+    return paths[in->nodeid];
+}
+
+/** Read the backing file's attributes into `a`: 0 or -errno. A file named
+ * "locked" shows no permission bits, so that the two policies differ. */
+static int attrs(const char *rel, struct fuse_attr *a)
+{
+    char full[NAME_ROOM + 8];
+    const char *leaf = strrchr(rel, '/');
+    struct stat st;
+
+    backing(full, rel);
+    if (lstat(full, &st) != 0) {
+        return -errno;
+    }
+    memset(a, 0, sizeof(*a));
+    a->ino = st.st_ino;
+    a->size = (uint64_t)st.st_size;
+    a->blocks = (uint64_t)st.st_blocks;
+    a->atime = (uint64_t)st.st_atime;
+    a->mtime = (uint64_t)st.st_mtime;
+    a->ctime = (uint64_t)st.st_ctime;
+    a->mode = st.st_mode;
+    a->nlink = (uint32_t)st.st_nlink;
+    a->uid = st.st_uid;
+    a->gid = st.st_gid;
+    a->blksize = (uint32_t)st.st_blksize;
+    if (strcmp(leaf ? leaf + 1 : rel, "locked") == 0) {
+        a->mode &= S_IFMT;
+    }
+    return 0;
+}
+
+/** Answer with the entry of `rel`, or the error of reading it. */
+static void entry(int fd, const struct fuse_in *in, const char *rel)
+{
+    struct fuse_entry_out out;
+    int rc;
+
+    memset(&out, 0, sizeof(out));
+    rc = attrs(rel, &out.attr);
+    if (rc == 0) {
+        out.nodeid = node_of(rel);
+        out.generation = 1;
+    }
+    answer(fd, in, rc, &out, sizeof(out));
+}
+
+/** Answer 0 or the errno of a backing call that returned `rc`. */
+static void status(int fd, const struct fuse_in *in, int rc)
+{
+    answer(fd, in, rc == 0 ? 0 : -errno, NULL, 0);
+}
+
+/** The NUL-terminated name at `at` bytes into the body of `in`. */
+static const char *name_at(const struct fuse_in *in, size_t bytes, size_t at)
+{
+    const char *name = (const char *)(in + 1) + at;
+
+    require(sizeof(*in) + at < bytes && memchr(name, 0, bytes - sizeof(*in) - at) != NULL,
+            "name ends in the request");
+    return name;
+}
+
+/** INIT: minor 31, big writes if offered, and a write size the kernel cuts. */
+static void do_init(int fd, const struct fuse_in *in, size_t bytes)
+{
+    struct fuse_init_in init;
+    struct fuse_init_reply out;
+
+    require(bytes >= sizeof(*in) + 16, "INIT body");
+    memset(&init, 0, sizeof(init));
+    memcpy(&init, in + 1, bytes - sizeof(*in) < sizeof(init) ? bytes - sizeof(*in) : sizeof(init));
+    require(init.major == FUSE_MAJOR && init.minor >= 31, "INIT offers a current minor");
+    memset(&out, 0, sizeof(out));
+    out.major = FUSE_MAJOR;
+    out.minor = 31;
+    out.max_readahead = init.max_readahead;
+    out.flags = init.flags & FUSE_BIG_WRITES;
+    out.max_write = 131072;
+    out.time_gran = 1;
+    answer(fd, in, 0, &out, sizeof(out));
+}
+
+/** LOOKUP of a name in a directory: its entry, or the backing error. */
+static void do_lookup(int fd, const struct fuse_in *in, size_t bytes)
+{
+    char rel[NAME_ROOM];
+
+    child(rel, in->nodeid, name_at(in, bytes, 0));
+    entry(fd, in, rel);
+}
+
+/** GETATTR of a node from its backing file. */
+static void do_getattr(int fd, const struct fuse_in *in, size_t bytes)
+{
+    struct fuse_attr_out out;
+    int rc;
+
+    (void)bytes;
+    memset(&out, 0, sizeof(out));
+    rc = attrs(node_path(in), &out.attr);
+    answer(fd, in, rc, &out, sizeof(out));
+}
+
+/** SETATTR of the size and the mode; the times the kernel sends with a
+ * truncation are taken as the backing call sets them. */
+static void do_setattr(int fd, const struct fuse_in *in, size_t bytes)
+{
+    struct fuse_setattr_in set;
+    struct fuse_attr_out out;
+    char full[NAME_ROOM + 8];
+    int rc = 0;
+
+    require(bytes == sizeof(*in) + sizeof(set), "SETATTR body");
+    memcpy(&set, in + 1, sizeof(set));
+    backing(full, node_path(in));
+    if ((set.valid & FUSE_ATTR_SIZE) && truncate(full, (off_t)set.size) != 0) {
+        rc = -errno;
+    }
+    if (!rc && (set.valid & FUSE_ATTR_MODE) && chmod(full, set.mode & 07777) != 0) {
+        rc = -errno;
+    }
+    memset(&out, 0, sizeof(out));
+    if (!rc) {
+        rc = attrs(node_path(in), &out.attr);
+    }
+    answer(fd, in, rc, &out, sizeof(out));
+}
+
+/** MKNOD of a regular file, which the kernel sends for open with O_CREAT,
+ * from the user whose request it is. Making the file walks BACK while the
+ * client's creation waits. */
+static void do_mknod(int fd, const struct fuse_in *in, size_t bytes)
+{
+    struct fuse_mknod_in mk;
+    char rel[NAME_ROOM], full[NAME_ROOM + 8];
+    int made;
+
+    require(bytes > sizeof(*in) + sizeof(mk), "MKNOD body");
+    memcpy(&mk, in + 1, sizeof(mk));
+    require(S_ISREG(mk.mode) && in->uid == USER && in->gid == USER, "MKNOD of a file by the user");
+    child(rel, in->nodeid, name_at(in, bytes, sizeof(mk)));
+    backing(full, rel);
+    made = open(full, O_CREAT | O_EXCL | O_WRONLY, mk.mode & 07777);
+    if (made < 0) {
+        answer(fd, in, -errno, NULL, 0);
+        return;
+    }
+    close(made);
+    entry(fd, in, rel);
+}
+
+/** MKDIR of a directory with the mode the kernel sends. */
+static void do_mkdir(int fd, const struct fuse_in *in, size_t bytes)
+{
+    struct fuse_mkdir_in mk;
+    char rel[NAME_ROOM], full[NAME_ROOM + 8];
+
+    require(bytes > sizeof(*in) + sizeof(mk), "MKDIR body");
+    memcpy(&mk, in + 1, sizeof(mk));
+    child(rel, in->nodeid, name_at(in, bytes, sizeof(mk)));
+    backing(full, rel);
+    if (mkdir(full, mk.mode & 07777) != 0) {
+        answer(fd, in, -errno, NULL, 0);
+        return;
+    }
+    entry(fd, in, rel);
+}
+
+/** UNLINK and RMDIR of a name of a directory. */
+static void do_remove(int fd, const struct fuse_in *in, size_t bytes)
+{
+    char rel[NAME_ROOM], full[NAME_ROOM + 8];
+
+    child(rel, in->nodeid, name_at(in, bytes, 0));
+    backing(full, rel);
+    status(fd, in, in->opcode == FUSE_RMDIR ? rmdir(full) : unlink(full));
+}
+
+/** Give every node at or below `from` its path below `to`. */
+static void retarget(const char *from, const char *to)
+{
+    size_t n = strlen(from);
+    char moved[NAME_ROOM];
+    unsigned int i;
+
+    for (i = 2; i < nodes; i++) {
+        if (strncmp(paths[i], from, n) == 0 && (paths[i][n] == '\0' || paths[i][n] == '/')) {
+            snprintf(moved, sizeof(moved), "%s%s", to, paths[i] + n);
+            snprintf(paths[i], NAME_ROOM, "%s", moved);
+        }
+    }
+}
+
+/** RENAME and RENAME2 without flags: the backing rename walks both
+ * paths while the client's rename waits. */
+static void do_rename(int fd, const struct fuse_in *in, size_t bytes)
+{
+    struct fuse_rename2_in rn;
+    size_t head = in->opcode == FUSE_RENAME2 ? sizeof(rn) : sizeof(uint64_t);
+    char from[NAME_ROOM], to[NAME_ROOM], a[NAME_ROOM + 8], b[NAME_ROOM + 8];
+    const char *old;
+
+    require(bytes > sizeof(*in) + head, "RENAME body");
+    memset(&rn, 0, sizeof(rn));
+    memcpy(&rn, in + 1, head);
+    require(rn.flags == 0, "rename without flags");
+    old = name_at(in, bytes, head);
+    child(from, in->nodeid, old);
+    child(to, rn.newdir, name_at(in, bytes, head + strlen(old) + 1));
+    backing(a, from);
+    backing(b, to);
+    if (rename(a, b) != 0) {
+        answer(fd, in, -errno, NULL, 0);
+        return;
+    }
+    retarget(from, to);
+    answer(fd, in, 0, NULL, 0);
+}
+
+/** LINK of a known node under a new name. */
+static void do_link(int fd, const struct fuse_in *in, size_t bytes)
+{
+    uint64_t old;
+    char rel[NAME_ROOM], a[NAME_ROOM + 8], b[NAME_ROOM + 8];
+
+    require(bytes > sizeof(*in) + sizeof(old), "LINK body");
+    memcpy(&old, in + 1, sizeof(old));
+    require(old >= 1 && old < nodes, "LINK of a known node");
+    child(rel, in->nodeid, name_at(in, bytes, sizeof(old)));
+    backing(a, paths[old]);
+    backing(b, rel);
+    if (link(a, b) != 0) {
+        answer(fd, in, -errno, NULL, 0);
+        return;
+    }
+    entry(fd, in, rel);
+}
+
+/** SYMLINK of a name to the target that follows it in the request. */
+static void do_symlink(int fd, const struct fuse_in *in, size_t bytes)
+{
+    const char *name = name_at(in, bytes, 0);
+    const char *target = name_at(in, bytes, strlen(name) + 1);
+    char rel[NAME_ROOM], full[NAME_ROOM + 8];
+
+    child(rel, in->nodeid, name);
+    backing(full, rel);
+    if (symlink(target, full) != 0) {
+        answer(fd, in, -errno, NULL, 0);
+        return;
+    }
+    entry(fd, in, rel);
+}
+
+/** READLINK of a symbolic link, with no terminating NUL. */
+static void do_readlink(int fd, const struct fuse_in *in, size_t bytes)
+{
+    char full[NAME_ROOM + 8], target[NAME_ROOM];
+    ssize_t n;
+
+    (void)bytes;
+    backing(full, node_path(in));
+    n = readlink(full, target, sizeof(target));
+    answer(fd, in, n < 0 ? -errno : 0, target, n < 0 ? 0 : (uint32_t)n);
+}
+
+/** OPEN, OPENDIR and FLUSH are refused with ENOSYS, as a libfuse daemon
+ * with FUSE_CAP_NO_OPEN_SUPPORT does; the kernel must not ask again. */
+static void do_refuse(int fd, const struct fuse_in *in, size_t bytes)
+{
+    unsigned int *count = in->opcode == FUSE_OPEN      ? &refused_open
+                          : in->opcode == FUSE_OPENDIR ? &refused_opendir
+                                                       : &refused_flush;
+
+    (void)bytes;
+    require(++*count == 1, "a refused request is not sent again");
+    answer(fd, in, -ENOSYS, NULL, 0);
+}
+
+/** The body of a READ, WRITE or READDIR, which names no handle, since
+ * the daemon opened none. */
+static struct fuse_io_in io_of(const struct fuse_in *in, size_t bytes)
+{
+    struct fuse_io_in io;
+
+    require(bytes >= sizeof(*in) + sizeof(io), "I/O body");
+    memcpy(&io, in + 1, sizeof(io));
+    require(io.fh == 0, "no handle after a refused open");
+    return io;
+}
+
+/** READ through the backing path; a file named "hang" gets no answer, so
+ * that a client waits until the connection ends, and init hears of it. */
+static void do_read(int fd, const struct fuse_in *in, size_t bytes)
+{
+    static char data[FUSE_MESSAGE_MAX];
+    struct fuse_io_in io = io_of(in, bytes);
+    const char *rel = node_path(in);
+    const char *leaf = strrchr(rel, '/');
+    char full[NAME_ROOM + 8];
+    ssize_t n = -1;
+    int file;
+
+    if (strcmp(leaf ? leaf + 1 : rel, "hang") == 0) {
+        require(write(hung[1], "h", 1) == 1, "tell init a read hangs");
+        return;
+    }
+    backing(full, rel);
+    file = open(full, O_RDONLY);
+    if (file >= 0) {
+        n = pread(file, data, io.size < sizeof(data) ? io.size : sizeof(data), (off_t)io.offset);
+        close(file);
+    }
+    answer(fd, in, n < 0 ? -errno : 0, data, n < 0 ? 0 : (uint32_t)n);
+}
+
+/** WRITE through the backing path, answering the count written. */
+static void do_write(int fd, const struct fuse_in *in, size_t bytes)
+{
+    struct fuse_io_in io = io_of(in, bytes);
+    char full[NAME_ROOM + 8];
+    uint32_t out[2] = {0, 0};
+    ssize_t n = -1;
+    int file;
+
+    require(bytes == sizeof(*in) + sizeof(io) + io.size, "WRITE carries its bytes");
+    backing(full, node_path(in));
+    file = open(full, O_WRONLY);
+    if (file >= 0) {
+        n = pwrite(file, (const char *)(in + 1) + sizeof(io), io.size, (off_t)io.offset);
+        close(file);
+    }
+    out[0] = n < 0 ? 0 : (uint32_t)n;
+    answer(fd, in, n < 0 ? -errno : 0, out, sizeof(out));
+}
+
+/** READDIR from the cookie the kernel gives, the index of the next entry,
+ * with as many records as fit the size asked. */
+static void do_readdir(int fd, const struct fuse_in *in, size_t bytes)
+{
+    static char out[4096];
+    struct fuse_io_in io = io_of(in, bytes);
+    char full[NAME_ROOM + 8];
+    struct dirent *ent;
+    uint64_t index = 0;
+    uint32_t used = 0;
+    DIR *dir;
+
+    backing(full, node_path(in));
+    dir = opendir(full);
+    if (!dir) {
+        answer(fd, in, -errno, NULL, 0);
+        return;
+    }
+    while ((ent = readdir(dir)) != NULL) {
+        struct fuse_dirent de;
+        uint32_t len = (uint32_t)strlen(ent->d_name);
+        uint32_t room = (uint32_t)(sizeof(de) + len + 7) & ~7u;
+
+        if (index++ < io.offset) {
+            continue;
+        }
+        if (used + room > io.size || used + room > sizeof(out)) {
+            break;
+        }
+        memset(out + used, 0, room);
+        de.ino = ent->d_ino;
+        de.off = index;
+        de.namelen = len;
+        de.type = ent->d_type;
+        memcpy(out + used, &de, sizeof(de));
+        memcpy(out + used + sizeof(de), ent->d_name, len);
+        used += room;
+    }
+    closedir(dir);
+    answer(fd, in, 0, out, used);
+}
+
+/** STATFS from the backing tmpfs; the kernel reports its own type. */
+static void do_statfs(int fd, const struct fuse_in *in, size_t bytes)
+{
+    struct fuse_statfs_out out;
+    struct statfs fs;
+
+    (void)bytes;
+    memset(&out, 0, sizeof(out));
+    if (statfs(BACK, &fs) != 0) {
+        answer(fd, in, -errno, NULL, 0);
+        return;
+    }
+    out.blocks = fs.f_blocks;
+    out.bfree = fs.f_bfree;
+    out.bavail = fs.f_bavail;
+    out.files = fs.f_files;
+    out.ffree = fs.f_ffree;
+    out.bsize = (uint32_t)fs.f_bsize;
+    out.namelen = (uint32_t)fs.f_namelen;
+    out.frsize = (uint32_t)fs.f_frsize;
+    answer(fd, in, 0, &out, sizeof(out));
+}
+
+/** Requests that take no answer. */
+static void do_nothing(int fd, const struct fuse_in *in, size_t bytes)
+{
+    (void)fd;
+    (void)in;
+    (void)bytes;
+}
+
+/** Refuse a request this daemon does not serve with ENOSYS. */
+static void do_enosys(int fd, const struct fuse_in *in, size_t bytes)
+{
+    (void)bytes;
+    answer(fd, in, -ENOSYS, NULL, 0);
+}
+
+/** A request the kernel must not send to this daemon. */
+static void do_unexpected(int fd, const struct fuse_in *in, size_t bytes)
+{
+    (void)fd;
+    (void)bytes;
+    dprintf(2, "fuse: unexpected request %u\n", in->opcode);
+    errno = EPROTO;
+    require(0, "no release, access or other unexpected request");
+}
+
+/** The handler of each request this daemon takes, by opcode. */
+static handler *handler_of(uint32_t op)
+{
+    static handler *const table[] = {
+        do_enosys,     do_lookup, do_nothing, do_getattr, do_setattr,    do_readlink,
+        do_symlink,    do_enosys, do_mknod,   do_mkdir,   do_remove,     do_remove,
+        do_rename,     do_link,   do_refuse,  do_read,    do_write,      do_statfs,
+        do_unexpected, do_enosys, do_enosys,  do_enosys,  do_enosys,     do_enosys,
+        do_enosys,     do_refuse, do_init,    do_refuse,  do_readdir,    do_unexpected,
+        do_enosys,     do_enosys, do_enosys,  do_enosys,  do_unexpected, do_enosys,
+        do_nothing,    do_enosys, do_enosys,  do_enosys,  do_enosys,     do_enosys,
+        do_nothing,    do_enosys, do_enosys,  do_rename};
+
+    return op < sizeof(table) / sizeof(table[0]) ? table[op] : do_enosys;
+}
+
+/** Serve requests until the connection ends, when read gives ENODEV. */
+static void serve(int fd)
+{
+    static union {
+        struct fuse_in in;
+        char wire[FUSE_MESSAGE_MAX + 4096];
+    } request;
+    unsigned int count = 0;
+
+    for (;;) {
+        struct iovec iov[2];
+        ssize_t bytes;
+
+        if (count++ & 1) {
+            iov[0].iov_base = request.wire;
+            iov[0].iov_len = sizeof(request.in);
+            iov[1].iov_base = request.wire + sizeof(request.in);
+            iov[1].iov_len = sizeof(request) - sizeof(request.in);
+            bytes = readv(fd, iov, 2);
+        } else {
+            bytes = read(fd, request.wire, sizeof(request));
+        }
+        if (bytes < 0 && errno == ENODEV) {
+            _exit(0);
+        }
+        require(bytes >= (ssize_t)sizeof(request.in) && request.in.len == (size_t)bytes,
+                "read a whole request");
+        handler_of(request.in.opcode)(fd, &request.in, (size_t)bytes);
+    }
+}
+
+/** Take the identity of a set-user-ID root program run by the user, as
+ * fusermount3 has it. */
+static void become_helper(void)
+{
+    require(setresgid(USER, USER, USER) == 0 && setresuid(USER, 0, 0) == 0,
+            "become a set-user-ID helper");
+}
+
+/** Do what fusermount3 does to mount: open the device and check the mount
+ * point as the user, then mount on "." as root, and send the device back. */
+static void helper_mount(int channel, int policy)
+{
+    struct statfs fs;
+    struct stat st;
+    char options[128];
+    int fd;
+
+    become_helper();
+    setfsuid(USER);
+    setfsgid(USER);
+    fd = open("/dev/fuse", O_RDWR | O_CLOEXEC);
+    require(fd >= 0, "open the device as the user");
+    require(chdir(POINT) == 0 && lstat(".", &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == USER,
+            "check the mount point as the user");
+    require(access(".", W_OK) == 0 && statfs(".", &fs) == 0, "user may write the mount point");
+    setfsuid(0);
+    setfsgid(0);
+    snprintf(options, sizeof(options), "%sfd=%d,rootmode=40000,user_id=%d,group_id=%d",
+             policy ? "default_permissions,allow_other," : "", fd, USER, USER);
+    require(mount("passthru", ".", "fuse.passthru", MS_NOSUID | MS_NODEV, options) == 0,
+            "mount on . through the helper");
+    pass_descriptor(channel, fd, 0);
+    _exit(0);
+}
+
+/** Do what fusermount3 -u does: check that the kernel takes
+ * UMOUNT_NOFOLLOW, then unmount "m" from its parent with it and `flags`,
+ * expecting `error`, 0 for success. */
+static void helper_unmount(int flags, int error)
+{
+    int status, rc;
+    pid_t child_pid = fork();
+
+    require(child_pid >= 0, "fork the unmount helper");
+    if (child_pid == 0) {
+        become_helper();
+        require(umount2("", (int)UMOUNT_UNUSED) == -1 && errno == EINVAL, "refuse an unknown flag");
+        require(umount2("", UMOUNT_NOFOLLOW) == -1 && errno == ENOENT, "take UMOUNT_NOFOLLOW");
+        require(chdir(HOME) == 0, "go to the mount point's parent");
+        rc = umount2("m", flags | UMOUNT_NOFOLLOW);
+        require(error ? rc == -1 && errno == error : rc == 0, "unmount as fusermount3 -u");
+        _exit(0);
+    }
+    require(waitpid(child_pid, &status, 0) == child_pid && status == 0, "reap the unmount helper");
+}
+
+/** The daemon's process: have the helper mount, find that the user may
+ * not mount alone, tell init the mount is up, and serve it as the user. */
+static void daemon_side(int ready, int policy)
+{
+    int pair[2], fd, status;
+    pid_t helper;
+
+    require(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "helper socket");
+    helper = fork();
+    require(helper >= 0, "fork the mount helper");
+    if (helper == 0) {
+        close(pair[0]);
+        helper_mount(pair[1], policy);
+    }
+    close(pair[1]);
+    require(setgid(USER) == 0 && setuid(USER) == 0, "daemon runs as the user");
+    require(mount("x", POINT, "fuse", 0, "fd=0,rootmode=40000,user_id=1000,group_id=1000") == -1 &&
+                errno == EPERM,
+            "an ordinary user may not mount alone");
+    fd = pass_descriptor(pair[0], -1, 1);
+    require(waitpid(helper, &status, 0) == helper && status == 0, "helper mounted");
+    require(write(ready, "r", 1) == 1, "tell init the mount is up");
+    close(ready);
+    serve(fd);
+}
+
+/** Make, move, list, link and remove files as the user. */
+static void client_names(void)
+{
+    char buf[16];
+    struct stat st;
+    DIR *dir;
+    struct dirent *ent;
+    int fd, found = 0;
+
+    require(stat(POINT, &st) == 0 && S_ISDIR(st.st_mode), "stat the root");
+    fd = open(POINT "/a", O_CREAT | O_EXCL | O_WRONLY, 0644);
+    require(fd >= 0, "create while the daemon walks its backing path");
+    require(write(fd, "hello", 5) == 5, "write through a handle the daemon never opened");
+    require(close(fd) == 0, "close after a refused flush");
+    require(stat(POINT "/a", &st) == 0 && st.st_size == 5 && st.st_uid == USER, "new attributes");
+    fd = open(POINT "/a", O_RDONLY);
+    require(fd >= 0 && read(fd, buf, sizeof(buf)) == 5 && !memcmp(buf, "hello", 5), "read back");
+    close(fd);
+    require(mkdir(POINT "/d", 0755) == 0, "mkdir");
+    require(rename(POINT "/a", POINT "/d/b") == 0, "rename while the daemon walks both paths");
+    require(stat(POINT "/a", &st) == -1 && errno == ENOENT, "the old name is gone");
+    require(stat(POINT "/d/b", &st) == 0 && st.st_size == 5, "the new name");
+    dir = opendir(POINT "/d");
+    require(dir != NULL, "open a directory the daemon never opened");
+    while ((ent = readdir(dir)) != NULL) {
+        found += strcmp(ent->d_name, "b") == 0;
+    }
+    closedir(dir);
+    require(found == 1, "list the moved file");
+    require(symlink("b", POINT "/d/l") == 0, "symlink");
+    require(readlink(POINT "/d/l", buf, sizeof(buf)) == 1 && buf[0] == 'b', "readlink");
+    require(link(POINT "/d/b", POINT "/d/h") == 0 && stat(POINT "/d/h", &st) == 0 &&
+                st.st_nlink == 2,
+            "hard link");
+    fd = open(POINT "/d/h", O_WRONLY);
+    require(fd >= 0 && ftruncate(fd, 2) == 0 && close(fd) == 0, "truncate through a handle");
+    require(stat(POINT "/d/b", &st) == 0 && st.st_size == 2, "truncated through the other name");
+    require(rmdir(POINT "/d") == -1 && errno == ENOTEMPTY, "the daemon's ENOTEMPTY");
+    require(unlink(POINT "/d/l") == 0 && unlink(POINT "/d/h") == 0 && unlink(POINT "/d/b") == 0 &&
+                rmdir(POINT "/d") == 0,
+            "remove the names");
+}
+
+/** Make a file named `name` with one byte in it. */
+static void make_file(const char *name)
+{
+    int fd = open(name, O_CREAT | O_EXCL | O_WRONLY, 0644);
+
+    require(fd >= 0 && write(fd, "x", 1) == 1 && close(fd) == 0, "make a file");
+}
+
+/** The user's checks: names, statfs, and who judges a mode. */
+static void client_checks(int policy)
+{
+    struct statfs fs;
+    char byte;
+    int fd;
+
+    client_names();
+    require(statfs(POINT, &fs) == 0 && fs.f_type == FUSE_SUPER_MAGIC, "statfs");
+    make_file(POINT "/open");
+    require(rename(POINT "/open", POINT "/locked") == 0, "show a file without modes");
+    fd = open(POINT "/locked", O_RDONLY);
+    if (policy) {
+        require(fd == -1 && errno == EACCES, "default_permissions judges the mode");
+    } else {
+        require(fd >= 0 && read(fd, &byte, 1) == 1 && byte == 'x' && close(fd) == 0,
+                "the daemon judges without default_permissions");
+    }
+    make_file(POINT "/keep");
+    make_file(POINT "/hang");
+}
+
+/** Run `check` with `policy` as the user, in a child, and wait for it. */
+static void as_user(void (*check)(int), int policy)
+{
+    int status;
+    pid_t child_pid = fork();
+
+    require(child_pid >= 0, "fork a client");
+    if (child_pid == 0) {
+        require(setgid(USER) == 0 && setuid(USER) == 0, "client runs as the user");
+        check(policy);
+        _exit(0);
+    }
+    require(waitpid(child_pid, &status, 0) == child_pid && status == 0, "client passed");
+}
+
+/** Find the line of the mount at POINT in the table `file` into `line`. */
+static void table_line(const char *file, char *line, size_t room)
+{
+    static char text[8192];
+    ssize_t n;
+    char *at, *end;
+    int fd = open(file, O_RDONLY);
+
+    require(fd >= 0, "open a mount table");
+    n = read(fd, text, sizeof(text) - 1);
+    close(fd);
+    require(n > 0, "read a mount table");
+    text[n] = '\0';
+    at = strstr(text, " " POINT " ");
+    require(at != NULL, "the mount is in the table");
+    while (at > text && at[-1] != '\n') {
+        at--;
+    }
+    end = strchr(at, '\n');
+    require(end != NULL && (size_t)(end - at) < room, "a whole line");
+    memcpy(line, at, (size_t)(end - at));
+    line[end - at] = '\0';
+}
+
+/** The mount tables show the subtype, the owner, the policy and the
+ * helper's nosuid and nodev, as fusermount3 -u and mount(8) read them. */
+static void check_tables(int policy)
+{
+    char line[512];
+
+    table_line("/proc/self/mountinfo", line, sizeof(line));
+    require(strstr(line, " - fuse.passthru passthru rw") != NULL, "mountinfo type and source");
+    require(strstr(line, "nosuid") != NULL && strstr(line, "nodev") != NULL, "mount flags");
+    require(strstr(line, policy ? ",user_id=1000,group_id=1000,default_permissions,allow_other"
+                                : ",user_id=1000,group_id=1000") != NULL,
+            "mountinfo options");
+    table_line("/proc/mounts", line, sizeof(line));
+    require(strncmp(line, MOUNTS_HEAD, sizeof(MOUNTS_HEAD) - 1) == 0, "mounts line");
+}
+
+/** Wait until the daemon holds the read of "hang", and check that the
+ * connection `conn` counts it as the one request waiting. */
+static void wait_hung(unsigned int conn)
+{
+    char path[64], buf[16];
+    ssize_t n;
+    int fd;
+
+    require(read(hung[0], buf, 1) == 1 && buf[0] == 'h', "the daemon holds a read");
+    snprintf(path, sizeof(path), "/ctl/%u/waiting", conn);
+    fd = open(path, O_RDONLY);
+    require(fd >= 0, "open the waiting count");
+    n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    require(n == 2 && buf[0] == '1' && buf[1] == '\n', "one request waiting");
+}
+
+/** A file root keeps open makes the unmount EBUSY. MNT_FORCE ends the
+ * connection under a client's read, which sees ECONNABORTED, and is still
+ * EBUSY; the daemon's next read is ENODEV, and root's next read
+ * ENOTCONN. */
+static void busy_and_force(pid_t daemon_pid)
+{
+    struct stat st;
+    char byte;
+    int keep, status;
+    pid_t reader;
+
+    require(stat(POINT, &st) == 0, "root may stat with allow_other");
+    keep = open(POINT "/keep", O_RDONLY);
+    require(keep >= 0 && read(keep, &byte, 1) == 1, "root reads with allow_other");
+    helper_unmount(0, EBUSY);
+    reader = fork();
+    require(reader >= 0, "fork a reader");
+    if (reader == 0) {
+        int fd;
+
+        require(setgid(USER) == 0 && setuid(USER) == 0, "reader runs as the user");
+        fd = open(POINT "/hang", O_RDONLY);
+        require(fd >= 0 && read(fd, &byte, 1) == -1 && errno == ECONNABORTED,
+                "a forced unmount ends a read in flight");
+        _exit(0);
+    }
+    wait_hung(minor(st.st_dev));
+    helper_unmount(MNT_FORCE, EBUSY);
+    require(waitpid(reader, &status, 0) == reader && status == 0, "reap the reader");
+    require(waitpid(daemon_pid, &status, 0) == daemon_pid && status == 0, "daemon saw ENODEV");
+    require(read(keep, &byte, 1) == -1 && errno == ENOTCONN, "ENOTCONN after the end");
+    close(keep);
+}
+
+/** After SIGKILL to the daemon, every call is ENOTCONN. */
+static void dead_checks(int policy)
+{
+    struct stat st;
+
+    (void)policy;
+    require(stat(POINT, &st) == -1 && errno == ENOTCONN, "ENOTCONN at the root");
+    require(stat(POINT "/keep", &st) == -1 && errno == ENOTCONN, "ENOTCONN below it");
+}
+
+/** Without allow_other root is refused, then the daemon dies. */
+static void refuse_and_kill(pid_t daemon_pid)
+{
+    struct stat st;
+    int status;
+
+    require(stat(POINT, &st) == -1 && errno == EACCES, "root refused without allow_other");
+    require(kill(daemon_pid, SIGKILL) == 0, "kill the daemon");
+    require(waitpid(daemon_pid, &status, 0) == daemon_pid && WIFSIGNALED(status),
+            "reap the killed daemon");
+    as_user(dead_checks, 0);
+}
+
+/** Give the user a fresh backing tmpfs and a mount point. */
+static void prepare(void)
+{
+    static int made;
+
+    if (!made) {
+        require(mkdir(BACK, 0755) == 0 && mkdir(HOME, 0755) == 0 && mkdir(POINT, 0755) == 0,
+                "make the user's directories");
+        require(chown(HOME, USER, USER) == 0 && chown(POINT, USER, USER) == 0,
+                "give the user its directories");
+        made = 1;
+    }
+    require(mount("back", BACK, "tmpfs", 0, "mode=0755") == 0 && chown(BACK, USER, USER) == 0,
+            "a backing tmpfs for the user");
+}
+
+void user_exercise(int policy)
+{
+    int ready[2];
+    pid_t daemon_pid;
+    char byte;
+
+    prepare();
+    require(pipe(ready) == 0 && pipe(hung) == 0, "pipes to the daemon");
+    daemon_pid = fork();
+    require(daemon_pid >= 0, "fork the daemon");
+    if (daemon_pid == 0) {
+        close(ready[0]);
+        close(hung[0]);
+        daemon_side(ready[1], policy);
+    }
+    close(ready[1]);
+    close(hung[1]);
+    require(read(ready[0], &byte, 1) == 1, "the mount is up");
+    close(ready[0]);
+    check_tables(policy);
+    as_user(client_checks, policy);
+    if (policy) {
+        busy_and_force(daemon_pid);
+    } else {
+        refuse_and_kill(daemon_pid);
+    }
+    close(hung[0]);
+    helper_unmount(0, 0);
+    require(umount(BACK) == 0, "unmount the backing tmpfs");
+    dprintf(1, "fuse: an ordinary user's mount %s default_permissions passed\n",
+            policy ? "with" : "without");
+}
