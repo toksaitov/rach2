@@ -3474,52 +3474,92 @@ static int diag_dgram(struct nl_build *b, int family, int type, uint32_t wanted)
     return 0;
 }
 
-/** Append the AF_UNIX sockets whose states are in the mask `wanted`, with
- * the attributes the mask `show` asks for; 0, or -ENOMEM. A path is given
- * with its NUL, as Linux keeps it; an abstract name has none. */
-static int diag_unix(struct nl_build *b, uint32_t wanted, uint32_t show)
+/** The state `ss` shows for the AF_UNIX socket `r`. */
+static uint8_t unix_diag_state(const struct unix_row *r)
 {
-    struct unix_row *rows;
+    return r->listening ? DIAG_LISTEN : r->connected ? DIAG_ESTABLISHED : DIAG_CLOSE;
+}
+
+/** Append the message on the AF_UNIX socket `r`, with the attributes the
+ * mask `show` asks for and the header's `flags`. A path is given with its
+ * NUL, as Linux keeps it; an abstract name has none. */
+static void diag_unix_row(struct nl_build *b, const struct unix_row *r, uint32_t show,
+                          uint16_t flags)
+{
     uint8_t msg[NL_MSG_MAX];
     uint8_t queues[8];
+    uint8_t *body = msg_start(b, msg, SOCK_DIAG_BY_FAMILY, flags, DIAG_UNIX_MSG_LEN);
+
+    body[0] = AF_UNIX;
+    body[1] = (uint8_t)r->type;
+    body[2] = unix_diag_state(r);
+    put32(body + 4, r->inode);
+    put32(body + 8, r->inode);
+    if ((show & UDIAG_SHOW_NAME) && r->name_len > 0) {
+        msg_attr(msg, UNIX_DIAG_NAME, r->path,
+                 (uint16_t)(r->path[0] ? r->name_len + 1 : r->name_len));
+    }
+    if ((show & UDIAG_SHOW_PEER) && r->peer != 0) {
+        msg_attr32(msg, UNIX_DIAG_PEER, r->peer);
+    }
+    if (show & UDIAG_SHOW_RQLEN) {
+        put32(queues, r->rqueue);
+        put32(queues + 4, r->wqueue);
+        msg_attr(msg, UNIX_DIAG_RQLEN, queues, 8);
+    }
+    if (show & UDIAG_SHOW_UID) {
+        msg_attr32(msg, UNIX_DIAG_UID, r->uid);
+    }
+    nl_append(b, msg);
+}
+
+/** Append the AF_UNIX sockets whose states are in the mask of the request
+ * `r`, a struct unix_diag_req; 0, or -ENOMEM. */
+static int diag_unix(struct nl_build *b, const uint8_t *r)
+{
+    struct unix_row *rows;
     int i, n = unix_snapshot(&rows);
 
     for (i = 0; i < n; i++) {
-        const struct unix_row *r = &rows[i];
-        uint8_t state = r->listening ? DIAG_LISTEN : r->connected ? DIAG_ESTABLISHED : DIAG_CLOSE;
-        uint8_t *body;
-
-        if (!(wanted & (1u << state))) {
-            continue;
+        if (get32(r + 4) & (1u << unix_diag_state(&rows[i]))) {
+            diag_unix_row(b, &rows[i], get32(r + 12), NLM_F_MULTI);
         }
-        body = msg_start(b, msg, SOCK_DIAG_BY_FAMILY, NLM_F_MULTI, DIAG_UNIX_MSG_LEN);
-        body[0] = AF_UNIX;
-        body[1] = (uint8_t)r->type;
-        body[2] = state;
-        put32(body + 4, r->inode);
-        put32(body + 8, r->inode);
-        if ((show & UDIAG_SHOW_NAME) && r->name_len > 0) {
-            msg_attr(msg, UNIX_DIAG_NAME, r->path,
-                     (uint16_t)(r->path[0] ? r->name_len + 1 : r->name_len));
-        }
-        if ((show & UDIAG_SHOW_PEER) && r->peer != 0) {
-            msg_attr32(msg, UNIX_DIAG_PEER, r->peer);
-        }
-        if (show & UDIAG_SHOW_RQLEN) {
-            put32(queues, r->rqueue);
-            put32(queues + 4, r->wqueue);
-            msg_attr(msg, UNIX_DIAG_RQLEN, queues, 8);
-        }
-        if (show & UDIAG_SHOW_UID) {
-            msg_attr32(msg, UNIX_DIAG_UID, r->uid);
-        }
-        nl_append(b, msg);
     }
     if (n < 0) {
         return -ENOMEM;
     }
     kfree(rows);
     return 0;
+}
+
+/** Append the one AF_UNIX socket the request `r` names by its inode number,
+ * as Linux's unix_diag_get_exact: 0, -EINVAL for inode 0, -ENOENT for no
+ * such socket, -ESTALE for a cookie (SO_COOKIE) of another, where all ones
+ * is any, or -ENOMEM. */
+static int diag_unix_one(struct nl_build *b, const uint8_t *r)
+{
+    uint32_t inode = get32(r + 8), low = get32(r + 16), high = get32(r + 20);
+    struct unix_row *rows;
+    int i, n, rc = -ENOENT;
+
+    if (inode == 0) {
+        return -EINVAL;
+    }
+    n = unix_snapshot(&rows);
+    if (n < 0) {
+        return -ENOMEM;
+    }
+    for (i = 0; i < n && rc == -ENOENT; i++) {
+        if (rows[i].inode != inode) {
+            continue;
+        }
+        rc = (low & high) == 0xFFFFFFFFu || (low == inode && high == 0) ? 0 : -ESTALE;
+        if (rc == 0) {
+            diag_unix_row(b, &rows[i], get32(r + 12), 0);
+        }
+    }
+    kfree(rows);
+    return rc;
 }
 
 /** The protocol of an inet request `r` of `body` bytes: the byte in the
@@ -3547,9 +3587,11 @@ static uint32_t diag_protocol(const uint8_t *r, uint32_t body)
  * is `req` and whose body of `body` bytes follows it: the dump and its end,
  * or ENOENT for a family or protocol with no sockets here, as Linux answers
  * one no module handles, or ENOMEM when the sockets could not be copied. A
- * type other than SOCK_DIAG_BY_FAMILY is EINVAL and a request that is not a
- * dump EOPNOTSUPP. In a network namespace other than the first the dump is
- * empty, since its sockets are in no table. */
+ * type other than SOCK_DIAG_BY_FAMILY is EINVAL. A request that is not a
+ * dump is for one socket, and is answered for AF_UNIX alone
+ * (`diag_unix_one`), with an acknowledgement when it asks for one; for
+ * another family it is EOPNOTSUPP. In a network namespace other than the
+ * first the dump is empty, since its sockets are in no table. */
 static void diag_answer(struct nl_build *b, const uint8_t *req, uint16_t type, uint16_t flags,
                         uint32_t body)
 {
@@ -3561,12 +3603,15 @@ static void diag_answer(struct nl_build *b, const uint8_t *req, uint16_t type, u
         end_msg(b, req, -EINVAL);
         return;
     }
-    if (!net_ns_seen()) {
-        end_msg(b, 0, 0);
+    if ((flags & NLM_F_DUMP) != NLM_F_DUMP) {
+        rc = r[0] == AF_UNIX && body >= DIAG_UNIX_REQ_LEN ? diag_unix_one(b, r) : -EOPNOTSUPP;
+        if (rc != 0 || (flags & NLM_F_ACK)) {
+            end_msg(b, req, rc);
+        }
         return;
     }
-    if ((flags & NLM_F_DUMP) != NLM_F_DUMP) {
-        end_msg(b, req, -EOPNOTSUPP);
+    if (!net_ns_seen()) {
+        end_msg(b, 0, 0);
         return;
     }
     if ((r[0] == AF_INET || r[0] == AF_INET6) && body >= DIAG_INET_REQ_LEN) {
@@ -3579,7 +3624,7 @@ static void diag_answer(struct nl_build *b, const uint8_t *req, uint16_t type, u
             rc = diag_dgram(b, r[0], SOCK_RAW, get32(r + 4));
         }
     } else if (r[0] == AF_UNIX && body >= DIAG_UNIX_REQ_LEN) {
-        rc = diag_unix(b, get32(r + 4), get32(r + 12));
+        rc = diag_unix(b, r);
     }
     end_msg(b, rc != 0 ? req : 0, rc);
 }
