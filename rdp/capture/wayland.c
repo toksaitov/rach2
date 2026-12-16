@@ -453,6 +453,9 @@ static void on_global_remove(void *data, struct wl_registry *registry, uint32_t 
     }
     wl_output_destroy(w->output);
     w->output = NULL;
+    w->previous = -1;
+    w->ready = 0;
+    rdp_damage_full(&w->damage);
     if (w->copy)
         copy_failed(w);
     if (list_globals(w) < 0)
