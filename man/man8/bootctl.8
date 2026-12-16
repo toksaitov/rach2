@@ -547,6 +547,9 @@ error bit clear, after a person has run
 .Ql e2fsck -f -y
 on it from recovery:
 .Dl bootctl: /dev/diskNpM: recovery's check left faults on it; from recovery, run e2fsck -f -y on it
+.Cm config
+removes that line with the rest of the menu, after which such a volume is
+checked once more.
 A check that cannot be armed is reported, and the command's status is that
 of the mark.
 .It Cm checked Op Ar UUID Ns Op , Ns Ar UUID ...
