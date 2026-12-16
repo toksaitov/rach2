@@ -94,8 +94,9 @@ int frag6_output(struct netdev *out, const uint8_t *via, const uint8_t *src, con
 /**
  * Give up the reassemblies whose time is out, each counted as a timeout and
  * a failure. One whose first fragment came is answered with a time exceeded
- * of code 1, quoting that fragment, as RFC 8200, 4.5 says. Called once a
- * tick, with interrupts off, from `ip6_tick`.
+ * of code 1, quoting that fragment, as RFC 8200, 4.5 says, in the network
+ * namespace the datagram was for. Called once a tick, with interrupts off,
+ * from `ip6_tick`.
  */
 void frag6_tick(void);
 

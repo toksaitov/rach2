@@ -12,6 +12,7 @@
 #include "icmp6.h"
 #include "../core/byteorder.h"
 #include "../driver/netdev.h"
+#include "../ip/ip.h"
 
 /* The low half of the tick count, enough for the intervals here. */
 #define NOW ((uint32_t)kernel_ticks)
@@ -148,11 +149,13 @@ static int v1(const struct mld6_if *m)
     return m->v1_until != 0 && !due(m->v1_until);
 }
 
-/** Send the `len` bytes in `mld_msg` to `dst` by `nd`, from its link-local
- * address or from :: when it has none yet. */
+/** Send the `len` bytes in `mld_msg` to `dst` by `nd`, in `nd`'s network
+ * namespace, from its link-local address or from :: when it has none yet. */
 static void mld_send(struct netdev *nd, const uint8_t *dst, uint16_t len)
 {
+    const struct netns *was = ip_ns;
     uint8_t src[IP6_ADDR_LEN];
+    int opts = IP6_TXF_RTALERT | IP6_TXF_UNSPEC;
     int i;
 
     for (i = 0; i < nd->naddr6; i++) {
@@ -161,11 +164,13 @@ static void mld_send(struct netdev *nd, const uint8_t *dst, uint16_t len)
         if (ip6_is_linklocal(a->addr) &&
             !(a->flags & (NETDEV_A6_TENTATIVE | NETDEV_A6_DADFAILED))) {
             k_memcpy(src, a->addr, IP6_ADDR_LEN);
-            icmp6_send_opts(src, dst, nd->index, mld_msg, len, 1, IP6_TXF_RTALERT);
-            return;
+            opts = IP6_TXF_RTALERT;
+            break;
         }
     }
-    icmp6_send_opts(0, dst, nd->index, mld_msg, len, 1, IP6_TXF_RTALERT | IP6_TXF_UNSPEC);
+    ip_ns = nd->ns;
+    icmp6_send_opts(opts & IP6_TXF_UNSPEC ? 0 : src, dst, nd->index, mld_msg, len, 1, opts);
+    ip_ns = was;
 }
 
 /** Put a record of `type` for `group` at `p`; 20 bytes. */

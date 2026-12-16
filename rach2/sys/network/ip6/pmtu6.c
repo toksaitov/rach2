@@ -8,6 +8,7 @@
 #include "ip6.h"
 #include "nd6.h"
 #include "../driver/netdev.h"
+#include "../ip/ip.h"
 #include "../../lib/kstring.h"
 #include "../../timer.h"
 
@@ -19,15 +20,16 @@
 
 struct pmtu6 {
     uint8_t dst[IP6_ADDR_LEN];
-    int ifindex;      /* the interface of a link-scoped destination, else 0 */
-    uint32_t mtu;     /* bytes, IPv6 header included; 0 for a free entry */
-    uint32_t expires; /* kernel_ticks at which the estimate ages out */
+    const struct netns *ns; /* the network namespace of the path, NULL for the first */
+    int ifindex;            /* the interface of a link-scoped destination, else 0 */
+    uint32_t mtu;           /* bytes, IPv6 header included; 0 for a free entry */
+    uint32_t expires;       /* kernel_ticks at which the estimate ages out */
 };
 
 static struct pmtu6 pmtu6_table[PMTU6_ENTRIES];
 
-/** The entry of `dst` in the scope `ifindex`, or NULL; an entry found aged
- * out is freed on the way. */
+/** The entry of `dst` in the scope `ifindex` of the network namespace
+ * `ip_ns`, or NULL; an entry found aged out is freed on the way. */
 static struct pmtu6 *pmtu6_find(const uint8_t *dst, int ifindex)
 {
     int i;
@@ -42,7 +44,7 @@ static struct pmtu6 *pmtu6_find(const uint8_t *dst, int ifindex)
             e->mtu = 0;
             continue;
         }
-        if (e->ifindex == ifindex && ip6_equal(e->dst, dst)) {
+        if (e->ns == ip_ns && e->ifindex == ifindex && ip6_equal(e->dst, dst)) {
             return e;
         }
     }
@@ -100,7 +102,20 @@ void ip6_pmtu_lower(const uint8_t *dst, int ifindex, uint32_t mtu)
         }
     }
     k_memcpy(e->dst, dst, IP6_ADDR_LEN);
+    e->ns = ip_ns;
     e->ifindex = ifindex;
     e->mtu = mtu;
     e->expires = (uint32_t)kernel_ticks + PMTU6_AGE;
+}
+
+void ip6_pmtu_ns_gone(const struct netns *ns)
+{
+    int i;
+
+    for (i = 0; i < PMTU6_ENTRIES; i++) {
+        if (pmtu6_table[i].ns == ns) {
+            pmtu6_table[i].ns = 0;
+            pmtu6_table[i].mtu = 0;
+        }
+    }
 }

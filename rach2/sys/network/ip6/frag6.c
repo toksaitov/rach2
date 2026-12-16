@@ -14,6 +14,7 @@
 #include "frag6.h"
 #include "nd6.h"
 #include "../driver/netdev.h"
+#include "../ip/ip.h"
 #include "../core/byteorder.h"
 
 /* A fragment held: its place in the fragmentable part, in bytes, and its
@@ -31,10 +32,11 @@ struct frag6_queue {
     uint32_t id;
     uint8_t src[IP6_ADDR_LEN];
     uint8_t dst[IP6_ADDR_LEN];
-    struct netdev *nd; /* the interface the fragments come by, NULL for the ring */
-    uint32_t expires;  /* kernel_ticks at which the reassembly is given up */
-    uint32_t total;    /* the fragmentable part's length, once the last fragment came; else 0 */
-    uint32_t have;     /* the bytes of it held */
+    struct netdev *nd;      /* the interface the fragments come by, NULL for the ring */
+    const struct netns *ns; /* the network namespace they are delivered in, `ip_ns` */
+    uint32_t expires;       /* kernel_ticks at which the reassembly is given up */
+    uint32_t total; /* the fragmentable part's length, once the last fragment came; else 0 */
+    uint32_t have;  /* the bytes of it held */
     int npieces;
     struct frag6_piece *pieces;
     /* The first fragment's headers up to and including its fragment header,
@@ -98,9 +100,10 @@ static void frag6_free(struct frag6_queue *q)
 }
 
 /**
- * The queue of the datagram `id` from `src` to `dst` by `nd`, made when
- * there is none. When every queue is in use, the one that would time out
- * first is given up for it.
+ * The queue of the datagram `id` from `src` to `dst` by `nd` in the network
+ * namespace `ip_ns`, made when there is none: the loopback backlogs of two
+ * namespaces are both NULL. When every queue is in use, the one that would
+ * time out first is given up for it.
  */
 static struct frag6_queue *frag6_queue_of(struct netdev *nd, const uint8_t *src, const uint8_t *dst,
                                           uint32_t id)
@@ -111,7 +114,7 @@ static struct frag6_queue *frag6_queue_of(struct netdev *nd, const uint8_t *src,
     for (i = 0; i < FRAG6_QUEUES; i++) {
         struct frag6_queue *t = &frag6_queues[i];
 
-        if (t->used && t->id == id && t->nd == nd && ip6_equal(t->src, src) &&
+        if (t->used && t->id == id && t->nd == nd && t->ns == ip_ns && ip6_equal(t->src, src) &&
             ip6_equal(t->dst, dst)) {
             return t;
         }
@@ -136,6 +139,7 @@ static struct frag6_queue *frag6_queue_of(struct netdev *nd, const uint8_t *src,
     q->used = 1;
     q->id = id;
     q->nd = nd;
+    q->ns = ip_ns;
     k_memcpy(q->src, src, IP6_ADDR_LEN);
     k_memcpy(q->dst, dst, IP6_ADDR_LEN);
     q->expires = (uint32_t)kernel_ticks + FRAG6_TIMEOUT_SECONDS * TICK_HZ;
@@ -437,6 +441,7 @@ void frag6_forget(const struct netdev *nd)
 
 void frag6_tick(void)
 {
+    const struct netns *was;
     int i;
 
     for (i = 0; i < FRAG6_QUEUES; i++) {
@@ -457,10 +462,24 @@ void frag6_tick(void)
             }
             k_memcpy(frag6_quote, q->first, q->first_len);
             k_memcpy(frag6_quote + q->first_len, (const uint8_t *)(q->pieces + 1), n);
+            was = ip_ns;
+            ip_ns = q->ns;
             icmp6_error(q->nd, frag6_quote, (uint16_t)(q->first_len + n), ICMP6_TIME_EXCEEDED,
                         ICMP6_TIME_REASM, 0);
+            ip_ns = was;
         }
         frag6_free(q);
+    }
+}
+
+void ip6_frag_ns_gone(const struct netns *ns)
+{
+    int i;
+
+    for (i = 0; i < FRAG6_QUEUES; i++) {
+        if (frag6_queues[i].used && frag6_queues[i].ns == ns) {
+            frag6_free(&frag6_queues[i]);
+        }
     }
 }
 
