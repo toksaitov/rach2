@@ -52,6 +52,7 @@ struct desktop {
     const char *mime;
     struct text local, remote, incoming;
     int clipin, clipout, sound;
+    int remote_ready;
     size_t written;
     int events;
     struct xkb_context *xkb;
@@ -381,10 +382,11 @@ static void source_send(void *data, struct zwlr_data_control_source_v1 *source,
     (void)mime;
     close_fd(&d->clipout);
     d->written = 0;
-    if (fcntl(fd, F_SETFL, O_NONBLOCK) == 0 && watch(d, fd, EPOLLOUT) == 0)
-        d->clipout = fd;
-    else
+    if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0 ||
+        (d->remote_ready && watch(d, fd, EPOLLOUT) < 0))
         close(fd);
+    else
+        d->clipout = fd;
 }
 
 /** Give up the selection after another application has taken it. */
@@ -394,6 +396,7 @@ static void source_cancel(void *data, struct zwlr_data_control_source_v1 *source
 
     if (source == d->source) {
         d->source = NULL;
+        d->remote_ready = 0;
         close_fd(&d->clipout);
         clear_text(&d->remote);
     }
@@ -405,27 +408,39 @@ static const struct zwlr_data_control_source_v1_listener source_listener = {
     .cancelled = source_cancel,
 };
 
-/** Take ownership of remote text for the private seat's clipboard. */
-static void desktop_paste(struct rdp_desktop *base, const char *text, size_t len)
+/** Claim the selection before the client has sent its advertised text. */
+static void desktop_clip_offer(struct rdp_desktop *base)
 {
     struct desktop *d = (struct desktop *)base;
-    char *copy;
 
-    if (!d->clipboard || len > CLIP_LIMIT)
+    if (!d->clipboard)
         return;
-    copy = malloc(len + 1);
-    if (!copy)
-        return;
-    memcpy(copy, text, len);
-    copy[len] = '\0';
     if (d->source)
         source_cancel(d, d->source);
-    d->remote = (struct text){copy, len};
     d->source = zwlr_data_control_manager_v1_create_data_source(d->clips);
     zwlr_data_control_source_v1_add_listener(d->source, &source_listener, d);
     zwlr_data_control_source_v1_offer(d->source, TEXT_MIME);
     zwlr_data_control_source_v1_offer(d->source, "text/plain");
     zwlr_data_control_device_v1_set_selection(d->clipboard, d->source);
+}
+
+/** Complete a remote selection and wake an application already pasting it. */
+static void desktop_paste(struct rdp_desktop *base, const char *text, size_t len)
+{
+    struct desktop *d = (struct desktop *)base;
+    char *copy;
+
+    if (!d->source || d->remote_ready || len > CLIP_LIMIT)
+        return;
+    copy = malloc(len + 1);
+    if (!copy)
+        len = 0;
+    if (len)
+        memcpy(copy, text, len);
+    d->remote = (struct text){copy, len};
+    d->remote_ready = 1;
+    if (d->clipout >= 0 && watch(d, d->clipout, EPOLLOUT) < 0)
+        close_fd(&d->clipout);
 }
 
 /** Return the current complete local clipboard text, owned by the desktop. */
@@ -466,7 +481,13 @@ static void read_selection(struct desktop *d)
 /** Drain the remote selection a pipeful at a time. */
 static void write_selection(struct desktop *d)
 {
-    ssize_t n = write(d->clipout, d->remote.data + d->written, d->remote.len - d->written);
+    ssize_t n;
+
+    if (d->written == d->remote.len) {
+        close_fd(&d->clipout);
+        return;
+    }
+    n = write(d->clipout, d->remote.data + d->written, d->remote.len - d->written);
 
     if (n < 0 && (errno == EAGAIN || errno == EINTR))
         return;
@@ -593,6 +614,7 @@ static const struct rdp_desktop_ops desktop_ops = {
     .resize = desktop_resize,
     .reset_input = reset_input,
     .clipboard = desktop_clipboard,
+    .clip_offer = desktop_clip_offer,
     .paste = desktop_paste,
     .audio = desktop_audio,
 };

@@ -43,6 +43,7 @@ struct wayland_capture {
     int ready;
     int lent;
     int flip;
+    int waiting_damage;
 };
 
 /** Watch the display's write readiness only while its socket is full. */
@@ -144,10 +145,11 @@ static void on_buffer(void *data, struct zwlr_screencopy_frame_v1 *copy, uint32_
     }
     if (w->last_width != width || w->last_height != height || w->last_format != format)
         rdp_damage_full(&w->damage);
-    if (w->damage.full)
-        zwlr_screencopy_frame_v1_copy(copy, w->buffer);
-    else
+    w->waiting_damage = !w->damage.full;
+    if (w->waiting_damage)
         zwlr_screencopy_frame_v1_copy_with_damage(copy, w->buffer);
+    else
+        zwlr_screencopy_frame_v1_copy(copy, w->buffer);
 }
 
 /** Record the buffer's orientation. */
@@ -201,6 +203,7 @@ static void on_ready(void *data, struct zwlr_screencopy_frame_v1 *copy, uint32_t
 
     zwlr_screencopy_frame_v1_destroy(copy);
     w->copy = NULL;
+    w->waiting_damage = 0;
     if (w->flip && flip_picture(w) < 0) {
         w->failed = ENOMEM;
         return;
@@ -398,16 +401,19 @@ static int capture_dispatch(struct rdp_capture *cap)
     return w->ready ? RDP_CAPTURE_FRAME : 0;
 }
 
-/** Start a copy, or replace an outstanding damage-only request with a full one. */
+/** Request a copy, discarding an unclaimed picture when a client needs a fresh one. */
 static int capture_request(struct rdp_capture *cap, int full)
 {
     struct wayland_capture *w = (struct wayland_capture *)cap;
 
-    if (full && w->copy && !w->damage.full) {
+    if (full && w->copy && w->waiting_damage) {
         zwlr_screencopy_frame_v1_destroy(w->copy);
         w->copy = NULL;
+        w->waiting_damage = 0;
         free_buffer(w);
     }
+    if (full)
+        w->ready = 0;
     if (full || !w->serial)
         rdp_damage_full(&w->damage);
     w->requested = 1;

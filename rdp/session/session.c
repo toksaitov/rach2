@@ -79,8 +79,10 @@ static void drop_conn(struct session *s, uint32_t reason)
     s->conn_audio = 0;
     s->conn_clip = 0;
     s->cursor_sent = 0;
-    if (s->desktop)
+    if (s->desktop) {
+        s->desktop->ops->paste(s->desktop, NULL, 0);
         s->desktop->ops->reset_input(s->desktop);
+    }
     rdp_msg_buf_reset(&s->clip_in);
 }
 
@@ -263,7 +265,8 @@ static void handle_hello(struct session *s, const struct rdp_msg_hello *h)
     size_t clip_len;
 
     if (s->desktop) {
-        s->desktop->ops->resize(s->desktop, h->width, h->height);
+        if (s->width != (int)h->width || s->height != (int)h->height)
+            s->desktop->ops->resize(s->desktop, h->width, h->height);
         s->desktop->ops->layout(s->desktop, rdp_layout_name(h->layout));
     } else {
         if (h->width && h->height && memdesk_resize(s->desk, h->width, h->height) < 0)
@@ -361,6 +364,8 @@ static int conn_message(struct session *s, const struct rdp_msg *m)
         }
         break;
     case RDP_MSG_CLIP_OFFER:
+        if (d)
+            d->ops->clip_offer(d);
         conn_send(s, RDP_MSG_CLIP_ASK, NULL, 0, NULL, 0);
         break;
     case RDP_MSG_CLIP_ASK: {
