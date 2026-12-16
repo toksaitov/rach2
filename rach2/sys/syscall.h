@@ -187,6 +187,17 @@ void *fd_kept_node(const struct fd_kept *kept, const struct vfs_mount *mnt, void
  * May sleep; the caller holds no namespace lock. */
 void fd_unkeep(struct fd_kept *kept);
 
+/** Transfer through an io_uring request's held file. `pos` is -1 for the
+ * description's position; `count` names bytes or iovec elements as `vector`
+ * says. Returns a byte count or -errno. May sleep. The caller holds the big
+ * lock and keeps the entry through the call. */
+int32_t fd_ring_rw(struct fd_entry *e, uintptr_t addr, uint32_t count, int64_t pos, int write,
+                   int vector);
+
+/** Sync the file of a held io_uring request, by fdatasync when `data` is set.
+ * Returns 0 or -errno. May sleep under the big lock. */
+int32_t fd_ring_sync(struct fd_entry *e, int data);
+
 /** The host and domain names of the caller's UTS namespace, which uname
  * gives as its node name and domain name, for /proc/sys/kernel/hostname and
  * domainname. */
