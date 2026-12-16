@@ -36,6 +36,18 @@
 
 extern int printf(const char *format, ...);
 
+/** No socket of the model has a cgroup to hold. */
+void cgroup_get(struct cgroup *group)
+{
+    (void)group;
+}
+
+/** As `cgroup_get`. */
+void cgroup_put_late(struct cgroup *group)
+{
+    (void)group;
+}
+
 /** Report that the caller sees the devices of the model's one network
  * namespace, the first. */
 int net_ns_seen(void)

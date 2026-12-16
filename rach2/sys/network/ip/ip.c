@@ -1054,10 +1054,12 @@ int ip_tx_opts(uint32_t src, uint32_t dst_ip, uint8_t proto, const uint8_t *payl
 {
     uint32_t total_len = (uint32_t)IP_HDR_SIZE + plen;
     uint32_t route_ip, mtu;
+    struct cgroup *group = ip_group;
     uint16_t df;
     struct netdev *out;
     int r;
 
+    ip_group = NULL; /* what is sent on the way is the stack's own */
     if (plen > IP_PAYLOAD_MAX) {
         klog(KLOG_WARN, "ip", "tx: payload of %d bytes is too large, refused", (int)plen);
         return -EMSGSIZE;
@@ -1085,6 +1087,9 @@ int ip_tx_opts(uint32_t src, uint32_t dst_ip, uint8_t proto, const uint8_t *payl
     if (total_len > mtu && !ip_may_cut(pmtudisc)) {
         net_mib.ip_frag_fails++;
         return -EMSGSIZE;
+    }
+    if (net_group_refuses_tx(group, net_addr4(src), net_addr4(dst_ip), proto, payload, plen)) {
+        return -EPERM;
     }
     df = total_len > mtu || pmtudisc == IP_PMTUDISC_DONT || pmtudisc == IP_PMTUDISC_OMIT ||
                  pmtudisc == IP_PMTUDISC_INTERFACE

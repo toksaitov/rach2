@@ -10,6 +10,7 @@
 #include "sockfilter.h"
 #include "socket.h"
 #include "../net.h"
+#include "../net_hook.h"
 #include "../ip/ip.h"
 #include "../ip/icmp.h"
 #include "../ip6/ip6.h"
@@ -230,18 +231,39 @@ int raw_echo_id(struct socket *sock)
     return id;
 }
 
+/** Whether the cgroup of `b`'s socket refuses it the datagram whose IP
+ * header is at `nh`, `nh_len` bytes to the end, with the message of `len`
+ * bytes at `data` for IPv6 (`net_group_refuses_rx`). */
+static int raw_refused(const struct raw_binding *b, const struct sock_dgram *meta,
+                       const uint8_t *data, uint32_t len, const uint8_t *nh, uint32_t nh_len)
+{
+    if (!b->v6) {
+        uint32_t ihl = (uint32_t)(nh[0] & 0x0Fu) * 4u;
+
+        ihl = ihl < nh_len ? ihl : nh_len;
+        data = nh + ihl;
+        len = nh_len - ihl;
+    }
+    return net_group_refuses_rx(b->sock->group, meta->src, meta->info.dst, (uint8_t)b->proto, data,
+                                len);
+}
+
 /**
  * Queue the `len` bytes at `data` on `b`'s socket, whole, with `meta`, and
- * wake its readers. The socket's filter (sockfilter.h) sees what is
- * queued, with the network header at `nh`, `nh_len` bytes to the end, as
- * Linux's sock_queue_rcv_skb runs it, and may drop it or keep only its
- * first bytes. A datagram past the queue's budget is dropped, the newest,
- * keeping the unread ones in order, and counted in the socket's `drops`,
- * whose count `meta` takes for SO_RXQ_OVFL; the first drop is logged.
+ * wake its readers, unless the socket's cgroup refuses it. The socket's
+ * filter (sockfilter.h) sees what is queued, with the network header at
+ * `nh`, `nh_len` bytes to the end, as Linux's sock_queue_rcv_skb runs it,
+ * and may drop it or keep only its first bytes. A datagram past the queue's
+ * budget is dropped, the newest, keeping the unread ones in order, and
+ * counted in the socket's `drops`, whose count `meta` takes for SO_RXQ_OVFL;
+ * the first drop is logged.
  */
 static void raw_queue(struct raw_binding *b, struct sock_dgram *meta, const uint8_t *data,
                       uint32_t len, const uint8_t *nh, uint32_t nh_len)
 {
+    if (raw_refused(b, meta, data, len, nh, nh_len)) {
+        return;
+    }
     if (b->sock->filter) {
         struct sock_filter_pkt pkt;
         uint32_t keep;
