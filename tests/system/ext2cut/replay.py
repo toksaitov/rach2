@@ -152,6 +152,11 @@ def pattern(kind, r, i):
 SIZE_BLOCK = 4096
 SIZE_CUT = 100
 SIZE_GROWN = 3000
+# The sizes the load's `large` gives its two files, by name: none yet, the
+# first's before and after its append, and the second's truncate.
+SIZE_LARGE = 1 << 31
+LARGE_SIZES = {"/size/big.a": (0, SIZE_LARGE - SIZE_BLOCK, SIZE_LARGE),
+               "/size/big.b": (0, SIZE_LARGE + SIZE_LARGE // 2)}
 
 
 def sized(i):
@@ -546,10 +551,13 @@ class Reader:
                     continue
                 self.seen.add(child)
                 found.update(self.walk(child, p))
-            elif kind == 0x8000 and re.fullmatch(r"/size/big\.[ab]", p):
+            elif kind == 0x8000 and p in LARGE_SIZES:
                 # Sparse and past 2 GiB: e2fsck says whether the superblock
                 # has `large_file`.
-                found[p] = (child, size, None, True)
+                if size not in LARGE_SIZES[p]:
+                    self.faults.append("%s, inode %d, is %d bytes, a size the load never gives it"
+                                       % (p, child, size))
+                found[p] = (child, size, None, size in LARGE_SIZES[p])
             elif kind == 0x8000:
                 want = self.expect(p)
                 if want is None:
