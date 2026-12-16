@@ -144,11 +144,14 @@ static int take_entry(struct vfs_mount *mnt, struct fuse_node *dir, const char *
     return rc;
 }
 
-/** Send a name operation that returns a newly held entry. */
+/** Send a name operation, whose input `args` gives, that returns a newly
+ * held entry. A reply of a daemon before 7.9 ends early and leaves the rest
+ * of the entry 0. */
 static int entry_call(struct vfs_mount *mnt, struct fuse_node *dir, uint32_t op,
-                      struct fuse_args *args, const char *name, void **node)
+                      const struct fuse_args *args, const char *name, void **node)
 {
     struct fuse_entry_out out;
+    struct fuse_args call = *args;
     struct fuse_conn *fc = dir->fs->conn;
     int rc = fuse_permission(dir->fs);
 
@@ -158,10 +161,11 @@ static int entry_call(struct vfs_mount *mnt, struct fuse_node *dir, uint32_t op,
     if (rc != 0) {
         return rc;
     }
-    args->out = &out;
-    args->min = fuse_conn_minor(fc) < 9 ? FUSE_COMPAT_ENTRY_SIZE : sizeof(out);
-    args->max = args->min;
-    rc = fuse_call(fc, op, dir->id, args);
+    k_memset(&out, 0, sizeof(out));
+    call.out = &out;
+    call.min = fuse_conn_minor(fc) < 9 ? FUSE_COMPAT_ENTRY_SIZE : sizeof(out);
+    call.max = call.min;
+    rc = fuse_call(fc, op, dir->id, &call);
     return rc < 0 ? rc : take_entry(mnt, dir, name, &out, node);
 }
 
