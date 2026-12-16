@@ -54,6 +54,7 @@ enum rdp_msg_type {
     RDP_MSG_UDP_ANSWER, /* d->c: struct rdp_msg_udp_answer, the tunnel's socket */
     RDP_MSG_UDP_EXPECT, /* d->u: struct rdp_msg_udp_expect, the socket's other end */
     RDP_MSG_PATH,       /* c->d: struct rdp_msg_path, what the connection measured */
+    RDP_MSG_CURSOR_AGAIN, /* c->s: send the pointer's image again */
 };
 
 /** The start of every message. */
