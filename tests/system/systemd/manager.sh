@@ -29,6 +29,14 @@ systemctl start stays late.socket
 pid=$(show stays MainPID)
 exe=$(readlink /proc/1/exe)
 
+# reexecs: how many times process 1 has said this boot that it replaces
+# itself, which it says just before each re-execution.
+reexecs() {
+    journalctl --sync
+    journalctl -q -b _PID=1 -o cat | grep -cx 'Reexecuting[.]'
+}
+before=$(reexecs)
+
 # Mounts come and go through the whole re-execution. systemd makes a unit of
 # each from /proc/self/mountinfo.
 mkdir -p /run/came /run/passing /run/went
@@ -42,10 +50,11 @@ is "a mount becomes a unit" "active /run/went" \
     done
 ) &
 umount /run/went
-systemctl daemon-reexec
+systemctl daemon-reexec || echo 'bad: daemon-reexec failed'
 mount -t tmpfs none /run/came
 touch /run/settled
 wait
+is "process 1 replaced itself" $((before + 1)) "$(reexecs)"
 is "process 1 is systemd still" "$exe" "$(readlink /proc/1/exe)"
 is "it answers" running "$(systemctl is-system-running)"
 is "a mount made meanwhile is a unit" ok \
@@ -67,11 +76,23 @@ is "a socket goes on listening" after "$(head -n 1 <&9)"
 exec 9>&-
 
 # Ten more, one after another, with a service stopped and started by each.
-for _ in $(seq 10); do
-    systemctl daemon-reexec
-    systemctl restart stays
+# The first that fails is named.
+failed=
+for i in $(seq 10); do
+    old=$(show stays MainPID)
+    if ! systemctl daemon-reexec; then
+        failed="daemon-reexec $i failed"
+    elif [ "$(reexecs)" != $((before + 1 + i)) ]; then
+        failed="process 1 did not replace itself at daemon-reexec $i"
+    elif ! systemctl restart stays; then
+        failed="restart $i failed"
+    elif [ "$(show stays MainPID)" = "$old" ]; then
+        failed="restart $i kept the process $old"
+    fi
+    [ -z "$failed" ] || break
 done
-is "ten more leave it as it was" "running active" \
+is "ten more re-execute and restart" "" "$failed"
+is "and leave it as it was" "running active" \
     "$(systemctl is-system-running) $(show stays ActiveState)"
 is "and mount nothing a second time" "" \
     "$(cut -d ' ' -f 5 /proc/self/mountinfo | sort | uniq -d)"

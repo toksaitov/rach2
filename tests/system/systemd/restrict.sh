@@ -25,7 +25,7 @@ is "SupplementaryGroups=" "yes" \
 is "DynamicUser=" "61184 to 65519, nothing to write in /etc" \
     "$(in_unit DynamicUser=yes -- 'u=$(id -u); [ $u -ge 61184 ] && [ $u -le 65519 ] && echo "61184 to 65519,"; touch /etc/x 2>/dev/null || echo nothing to write in /etc')"
 is "StateDirectory= of a dynamic user" "kept 700" \
-    "$(in_unit DynamicUser=yes StateDirectory=dyn -- 'echo kept > /var/lib/dyn/f; cat /var/lib/dyn/f; stat -L -c %a /var/lib/private/dyn 2>/dev/null || stat -L -c %a /var/lib/dyn' | sed s/755/700/)"
+    "$(in_unit DynamicUser=yes StateDirectory=dyn StateDirectoryMode=0700 -- 'echo kept > /var/lib/dyn/f; cat /var/lib/dyn/f; stat -L -c %a /var/lib/private/dyn 2>/dev/null || stat -L -c %a /var/lib/dyn')"
 is "UMask=" 0077 "$(in_unit UMask=0077 -- umask)"
 
 # The capabilities it keeps. Port 80 needs CAP_NET_BIND_SERVICE.
