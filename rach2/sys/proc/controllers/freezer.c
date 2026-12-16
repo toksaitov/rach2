@@ -155,7 +155,7 @@ static void freezer_attach(struct cgroup *from, struct cgroup *to, struct proces
 }
 
 /** The end of a frozen thread's wait: a thaw, or a SIGKILL. */
-static int thawed(void *arg)
+static int thaw_due(void *arg)
 {
     return !((const struct process *)arg)->cgroup_freeze || signal_kill_pending();
 }
@@ -175,7 +175,7 @@ int freezer_park(void)
     }
     self->cgroup_parked = 1;
     refresh_up(cgroup_member(self), NULL);
-    (void)wq_wait_event_killable(&freeze_wq, thawed, self, "do_freezer_trap");
+    (void)wq_wait_event_killable(&freeze_wq, thaw_due, self, "do_freezer_trap");
     self->cgroup_parked = 0;
     if (!signal_kill_pending()) {
         refresh_up(cgroup_member(self), NULL);
