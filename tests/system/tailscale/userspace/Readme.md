@@ -13,7 +13,7 @@ The build makes the image, the stick and the tailnet's program. The i686 stick n
 
 ## Results
 
-The case passed on both architectures on 2026-12-16, on the testing host with QEMU's TCG and 512 MiB, in 190 seconds on x86-64 and 198 on i686.
+The case passed on both architectures on 2026-12-16, on the testing host with QEMU's TCG and 512 MiB, in 266 seconds on x86-64 and 289 on i686, with the copy of 16 MiB each way.
 
 ## Design
 
@@ -27,5 +27,5 @@ The x86-64 stick is exFAT and the i686 one FAT32, so that both file systems keep
 
 ## Limits
 
-* Every connection goes through the relay, over TCP: a direct UDP path is not tried.
+* Every connection goes through the relay, over TCP: a direct UDP path is not tried, so the copy does not reach `UDP_SEGMENT`, whose refusal `sockoptmusl` checks.
 * The case loses the clock by setting it to 2001 and starting the node again, since the runner's machines have no choice of their clock's time.
