@@ -1578,8 +1578,8 @@ static void sort_rows(void)
  * Check `bcache_sync_block_ordered` on `vast` made a write-through disk. A
  * table block (`bcache_sync_last`) goes after the shared blocks dirtied
  * before it and a pointer block after the data and the indirect block
- * below it, every request without the flush and no flush made, leaving a
- * block dirtied after.
+ * below it, every request without the flush and one flush before each block
+ * that names others, leaving a block dirtied after.
  */
 static void ordered_rows(void)
 {
@@ -1596,8 +1596,9 @@ static void ordered_rows(void)
               writes_lba[0] == 30 * 8 && writes_lba[writes_made - 1] == 40 * 8 &&
               !dirty_now(&vast, 31) && !dirty_now(&vast, 21) && dirty_now(&vast, 24),
           "an ordered table block is written after the blocks dirtied before it");
-    check(blockmax_flushes == 0 && writes_unflushed(writes_made),
-          "with no flush before, between or with its writes");
+    check(blockmax_flushes == 1 && writes_flushes[writes_made - 2] == 0 &&
+              writes_flushes[writes_made - 1] == 1 && writes_unflushed(writes_made),
+          "with one flush, between them and it, and none with a write");
     bcache_sync_last(&vast, 0, 0, 0);
     bcache_sync(&vast);
 
@@ -1609,7 +1610,9 @@ static void ordered_rows(void)
     check(bcache_sync_block_ordered(&vast, 50) == 0 && writes_made == 3 &&
               writes_lba[0] == 72 * 8 && writes_lba[1] == 61 * 8 && writes_lba[2] == 50 * 8,
           "an ordered pointer block goes after the data and the indirect block below it");
-    check(blockmax_flushes == 0 && writes_unflushed(3), "each without the flush");
+    check(writes_flushes[0] == 0 && writes_flushes[1] == 1 && writes_flushes[2] == 2 &&
+              blockmax_flushes == 2 && writes_unflushed(3),
+          "with a flush before each of the two that name others, and none with a write");
 
     vast.flags &= ~BLOCK_WRITE_THROUGH;
     bcache_sync(&vast);
