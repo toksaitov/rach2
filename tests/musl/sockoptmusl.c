@@ -81,7 +81,8 @@
  * FAIL (detail)" and exits 1 at the first failure. etude's report
  * (probe_report.h), for the case ETUDE_CASE names, has an assertion for
  * each row in order, and the first failure leaves the rest not run. The
- * probe removes its rules at exit, and its TUN goes with its descriptor.
+ * probe removes at exit the rules it added, and no other, and its TUN goes
+ * with its descriptor.
  */
 
 #define _GNU_SOURCE
@@ -161,6 +162,8 @@
 #define TS_MARK   0x80000
 #define ODD_MARK  0x1234
 #define RULE_PRIO 100
+#define RULE4     1 /* rules_added: the rule of IPv4 */
+#define RULE6     2 /* and of IPv6 */
 
 /* The control buffers, of longs, which have the alignment of a struct
  * cmsghdr, and a datagram's bytes. */
@@ -171,7 +174,7 @@ static int tun = -1;        /* sockopt0's descriptor, from tun-setup on */
 static int tun_index;       /* and its index */
 static int lo_index;        /* lo's index */
 static struct in_addr card; /* eth0's address */
-static int rules_added;     /* whether the unreachable rules are in */
+static int rules_added;     /* RULE4 and RULE6: the unreachable rules it added */
 static unsigned nl_seq = 1; /* the next netlink request's number */
 
 /** Report one failed check and return 1, the probe's failure status. */
@@ -875,14 +878,29 @@ static int odd_rule(int type, int family)
     return req_ask(&r);
 }
 
-/** Remove the unreachable rules, at exit or at the end of `mark-lookup`. */
-static void rules_remove(void)
+/** Remove the unreachable rules this process added, and no other, at exit
+ * or at the end of `mark-lookup`: 0, or the first deletion's negative errno,
+ * as `req_ask`. */
+static int rules_remove(void)
 {
-    if (rules_added) {
-        rules_added = 0;
-        (void)odd_rule(RTM_DELRULE, AF_INET);
-        (void)odd_rule(RTM_DELRULE, AF_INET6);
+    int error = 0, e;
+
+    if (rules_added & RULE4) {
+        rules_added &= ~RULE4;
+        error = odd_rule(RTM_DELRULE, AF_INET);
     }
+    if (rules_added & RULE6) {
+        rules_added &= ~RULE6;
+        e = odd_rule(RTM_DELRULE, AF_INET6);
+        error = error != 0 ? error : e;
+    }
+    return error;
+}
+
+/** Remove the rules at exit, as `rules_remove` without its result. */
+static void rules_at_exit(void)
+{
+    (void)rules_remove();
 }
 
 /** Give sockopt0 the address `local` of `family` with `prefix` bits, the
@@ -1080,7 +1098,7 @@ static int connect_marked(int mark, const struct sockaddr_in *to)
 /** The row `mark-lookup`. */
 static int mark_lookup(void)
 {
-    int u = socket(AF_INET, SOCK_DGRAM, 0), u6 = socket(AF_INET6, SOCK_DGRAM, 0);
+    int u = socket(AF_INET, SOCK_DGRAM, 0), u6 = socket(AF_INET6, SOCK_DGRAM, 0), error;
     struct sockaddr_in to4;
     struct sockaddr_in6 to6;
 
@@ -1088,10 +1106,11 @@ static int mark_lookup(void)
     if (u < 0 || u6 < 0 || odd_rule(RTM_NEWRULE, AF_INET) != 0) {
         return fail("mark-lookup: the rule of IPv4");
     }
-    rules_added = 1;
+    rules_added |= RULE4;
     if (odd_rule(RTM_NEWRULE, AF_INET6) != 0) {
         return fail("mark-lookup: the rule of IPv6");
     }
+    rules_added |= RULE6;
     if (send_one(u, &to4, sizeof(to4)) != 0 || send_one(u6, &to6, sizeof(to6)) != 0) {
         return fail("mark-lookup: an unmarked datagram was not sent");
     }
@@ -1111,7 +1130,11 @@ static int mark_lookup(void)
         connect_marked(TS_MARK, &to4) != EINPROGRESS) {
         return fail("mark-lookup: a connect was not routed by its socket's mark");
     }
-    rules_remove();
+    error = rules_remove();
+    if (error != 0) {
+        errno = -error;
+        return fail("mark-lookup: a rule was not deleted");
+    }
     if (send_one(u, &to4, sizeof(to4)) != 0) {
         return fail("mark-lookup: the rule was not removed");
     }
@@ -1332,7 +1355,7 @@ static void plan(void)
 int main(void)
 {
     plan();
-    atexit(rules_remove);
+    atexit(rules_at_exit);
     if (defaults() != 0 || refusals() != 0 || readback() != 0 || rcvtimeo() != 0 ||
         buffers() != 0 || reuseport() != 0 || rxq_ovfl() != 0 || wildcard_rows() != 0 ||
         mark_readback() != 0 || mark_lookup() != 0 || mark_privilege() != 0 || tcp_rows() != 0) {
