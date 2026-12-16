@@ -238,8 +238,8 @@ static double distance(AVCodecContext *decoder, const struct rdp_encoded *encode
  */
 static void check_refine(enum rdp_codec codec)
 {
-    static uint8_t pixels[PAGE_W * PAGE_H * 4], luma[PAGE_W * PAGE_H], chroma[PAGE_W * PAGE_H / 2];
-    static uint8_t aux_luma[PAGE_W * PAGE_H], aux_chroma[PAGE_W * PAGE_H / 2];
+    static uint8_t pixels[PAGE_W * PAGE_H * 4], luma[PAGE_W * PAGE_H], uv[PAGE_W * PAGE_H / 2];
+    static uint8_t aux_luma[PAGE_W * PAGE_H], aux_uv[PAGE_W * PAGE_H / 2];
     struct rdp_encoder_config config = {
         codec, RDP_FRAME_MEMORY, PAGE_W, PAGE_H, RDP_FORMAT_XRGB8888, PAGE_FPS, PAGE_RATE, 0};
     struct rdp_frame source = {.width = PAGE_W,
@@ -250,8 +250,8 @@ static void check_refine(enum rdp_codec codec)
                                .format = RDP_FORMAT_XRGB8888,
                                .fence_fd = -1,
                                .memfd = -1};
-    struct rdp_nv12 nv12 = {luma, chroma, PAGE_W, PAGE_W};
-    struct rdp_nv12 aux = {aux_luma, aux_chroma, PAGE_W, PAGE_W};
+    struct rdp_nv12 nv12 = {luma, uv, PAGE_W, PAGE_W};
+    struct rdp_nv12 aux = {aux_luma, aux_uv, PAGE_W, PAGE_W};
     const struct rdp_encoder_ops *ops = rdp_encoder_find("software");
     AVCodecContext *decoder = avcodec_alloc_context3(avcodec_find_decoder(AV_CODEC_ID_H264));
     struct rdp_encoder *encoder = NULL;
