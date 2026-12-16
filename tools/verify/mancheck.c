@@ -35,14 +35,18 @@
  * cannot be read, and 2 for a wrong usage.
  *
  *   mancheck --calls MANDIR I686_SYSNR_H I686_SYSTAB_C X86_64_SYSNR_H
- *            X86_64_SYSTAB_C IA32_SYSNR_H IA32_SYSTAB_C
+ *            X86_64_SYSTAB_C IA32_SYSNR_H IA32_SYSTAB_C [REGISTERED_C...]
  *
  * reads no manifest and runs no lint, and prints the Markdown of
  * `rach2/syscalls.md`: the calls the three tables register, the i686
  * kernel's, the x86-64 kernel's and its compat table of i386 calls, one row a
  * call in name order, with its number in each table and a link to its page
- * relative to a directory beside MANDIR. It prints nothing and exits 1 when a
- * call has no page or no number, and exits 2 for a wrong number of arguments.
+ * relative to a directory beside MANDIR. Each REGISTERED_C is a file whose
+ * part of the kernel adds calls at boot (`syscall_register`), each a
+ * `struct syscall_def` row: its i386 number goes in the i686 table and the
+ * compat table, and its x86-64 number in the x86-64 table. It prints nothing
+ * and exits 1 when a call has no page or no number, and exits 2 for a wrong
+ * number of arguments.
  */
 #include <ctype.h>
 #include <dirent.h>
@@ -602,6 +606,61 @@ static void read_syscalls_from(const char *header, const char *source, struct na
 }
 
 /**
+ * Adds to `list` the calls `source` registers at boot (`syscall_register`):
+ * each row `{"name", I386, X86_64, ...` of a `struct syscall_def`, from the
+ * line that declares one to the line that ends it with `};`, with its i386
+ * number when `x86_64` is 0 and its x86-64 number otherwise. A number is
+ * decimal, or a macro `source` defines with `#define`; -1 adds nothing. A
+ * number that cannot be read is a finding, and so is a file with no row.
+ * `source` is kept by reference by `add`.
+ */
+static void read_registered(const char *source, int x86_64, struct name *list, int *n)
+{
+    FILE *f = fopen(source, "r");
+    char line[512];
+    int in_def = 0, rows = 0;
+
+    if (!f) {
+        fail("%s: cannot read", source, "");
+        return;
+    }
+    while (fgets(line, sizeof(line), f)) {
+        char name[NAME_MAX_LEN], nr[2][NAME_MAX_LEN];
+        const char *p, *token;
+        long number;
+        int before = *n;
+
+        if (strstr(line, "struct syscall_def") && strchr(line, '=')) {
+            in_def = 1;
+        }
+        p = in_def ? strstr(line, "{\"") : NULL;
+        if (p && sscanf(p, "{\"%63[a-z0-9_]\", %63[A-Za-z0-9_-], %63[A-Za-z0-9_-],", name, nr[0],
+                        nr[1]) == 3) {
+            rows++;
+            token = nr[x86_64 ? 1 : 0];
+            if (isdigit((unsigned char)token[0]) || token[0] == '-') {
+                number = strtol(token, NULL, 10);
+            } else if ((number = header_number(source, token)) < 0) {
+                fail("%s: no number for %s", source, token);
+            }
+            if (number >= 0) {
+                add(list, n, name, "2", NULL, source);
+                if (*n > before) {
+                    list[*n - 1].number = number;
+                }
+            }
+        }
+        if (in_def && strstr(line, "};")) {
+            in_def = 0;
+        }
+    }
+    fclose(f);
+    if (rows == 0) {
+        fail("%s: no struct syscall_def row was read", source, "");
+    }
+}
+
+/**
  * Adds to `list` the calls and the socket operations of each file `sources`
  * lists, joined by colons: an architecture's systab.c registers the calls and
  * syscall_net.c defines the socket operations. `header` is the
@@ -747,9 +806,10 @@ static int print_calls(int argc, char **argv)
     char path[512];
     int i;
 
-    if (argc != 9) {
+    if (argc < 9) {
         fprintf(stderr, "usage: mancheck --calls MANDIR I686_SYSNR_H I686_SYSTAB_C "
-                        "X86_64_SYSNR_H X86_64_SYSTAB_C IA32_SYSNR_H IA32_SYSTAB_C\n");
+                        "X86_64_SYSNR_H X86_64_SYSTAB_C IA32_SYSNR_H IA32_SYSTAB_C "
+                        "[REGISTERED_C...]\n");
         return 2;
     }
     read_pages(argv[2], 0);
@@ -758,6 +818,11 @@ static int print_calls(int argc, char **argv)
     read_syscalls(argv[3], argv[4], calls32, &ncalls32);
     read_syscalls(argv[5], argv[6], calls64, &ncalls64);
     read_syscalls(argv[7], argv[8], callsc, &ncallsc);
+    for (i = 9; i < argc; i++) {
+        read_registered(argv[i], 0, calls32, &ncalls32);
+        read_registered(argv[i], 1, calls64, &ncalls64);
+        read_registered(argv[i], 0, callsc, &ncallsc);
+    }
     if (ncalls32 == 0 || ncalls64 == 0) {
         fail("%s or %s: no registered call was read", argv[4], argv[6]);
     }
@@ -800,9 +865,19 @@ static int print_calls(int argc, char **argv)
            "differs from Linux.\n\n",
            ncalls32, ncalls64, ncallsc, argv[2]);
     printf("`make syscalls` writes this file from `%s`, `%s` and `%s`, with the numbers in "
-           "`%s`, `%s` and `%s`, and `tests/run style` fails when the file differs from "
-           "what it writes.\n\n",
+           "`%s`, `%s` and `%s`",
            argv[4], argv[6], argv[8], argv[3], argv[5], argv[7]);
+    for (i = 9; i < argc; i++) {
+        printf("%s`%s`",
+               i == 9         ? ", and from the rows that "
+               : i + 1 < argc ? ", "
+                              : " and ",
+               argv[i]);
+    }
+    printf("%s. `tests/run style` fails when the file differs from what it writes.\n\n",
+           argc == 9    ? ""
+           : argc == 10 ? " gives `syscall_register` at boot"
+                        : " give `syscall_register` at boot");
     printf("| Call | i386 | x86-64 | compat | Page |\n|---|--:|--:|--:|---|\n");
     for (i = 0; i < nwanted; i++) {
         const char *page = page_of(wanted[i].text, "2");
