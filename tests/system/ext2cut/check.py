@@ -5,18 +5,21 @@ power cuts that lose what the disk had not flushed.
 A case boots Rach2 with a RAM root whose process 1 is load.c and a fresh ext2
 volume of the installed root's features as its only disk, behind QEMU's
 blklogwrites driver, which logs each write and each flush the guest sends the
-disk. The load makes and removes many directories with a small file each,
-syncs some and says so on the console, and in the case `mix` runs a loop of
-temporary files beside them. In the cases `names` and `names-mix` hundreds of
-new names still wait in the cache when the removals begin, from the last name
-back, and a short queue keeps the disk's requests small, so that a removal's
-write has a long way of blocks before it. The case `moves` moves synced files
-and directories into directories made a moment before, by rename and by link,
-with no sync between. Each time the guest names a synced file, and before it
-removes or moves one, which waits for the host's answer, this script notes how
-far the log had come, so that replay.py knows when each file must be on the
-disk, and where. The guest unmounts the volume and powers off; e2fsck -fn must
-then find the volume clean, and replay.py judges the cuts.
+disk. The load makes and removes many directories with a small file each, syncs
+some and says so on the console, and in the case `mix` runs a loop of temporary
+files beside them. In the cases `names` and `names-mix` hundreds of new names
+still wait in the cache when the removals begin, from the last name back, and a
+short queue keeps the disk's requests small, so that a removal's write has a
+long way of blocks before it. The case `moves` moves synced files and
+directories into directories made a moment before, by rename and by link, with
+no sync between. The case `sizes` cuts synced files inside their block and
+makes them longer again, then syncs the file beside each, and takes two files
+past 2 GiB in two processes, on a volume without `large_file`. Each time the
+guest names a synced file, and before it removes or moves one, which waits for
+the host's answer, this script notes how far the log had come, so that
+replay.py knows when each file must be on the disk, and where. The guest
+unmounts the volume and powers off; e2fsck -fn must then find the volume clean,
+and replay.py judges the cuts.
 
 The case `mount` boots instead a volume one such cut left, kept beside this
 script, and mounts it writable, as the installed system mounts its volumes at
@@ -86,6 +89,13 @@ CASES = {
     "names-mix": ("cut.n=1000 cut.rounds=2 cut.every=1002 cut.group=500 cut.back cut.mix",
                   1024, 2, 4),
     "moves": ("cut.moves=180", 256, 2, 0),
+    "sizes": ("cut.sizes=24", 256, 2, 0),
+}
+
+# The features of the cases on another volume: without `large_file`, which
+# mke2fs sets for the size of the resize inode.
+PROFILES = {
+    "sizes": PROFILE.replace("large_file", "^large_file").replace("resize", "^resize"),
 }
 
 # Each case of a volume a cut left: its image beside this script, compressed
@@ -107,10 +117,11 @@ def accel():
     return "kvm" if os.access("/dev/kvm", os.R_OK | os.W_OK) else "tcg"
 
 
-def make_volume(path):
-    """Make at `path` the volume a case starts from."""
+def make_volume(path, profile=PROFILE):
+    """Make at `path` the volume, of features `profile`, a case starts
+    from."""
     env = dict(os.environ, E2FSPROGS_FAKE_TIME="1700000000", LC_ALL="C")
-    subprocess.run(["mke2fs", "-q", "-F", "-t", "ext2", "-b", "4096", "-I", "256", "-O", PROFILE,
+    subprocess.run(["mke2fs", "-q", "-F", "-t", "ext2", "-b", "4096", "-I", "256", "-O", profile,
                     "-U", UUID, "-E", "hash_seed=" + UUID, path, "%dM" % VOLUME_MIB],
                    env=env, check=True, stdin=subprocess.DEVNULL)
 
@@ -187,7 +198,7 @@ def boot(work, kernel, case, patient, logged=True):
 def run_case(name, work, kernel, seed, patient):
     """Run case `name` in the directory `work`; raise Failed on a fault."""
     base = os.path.join(work, "base.img")
-    make_volume(base)
+    make_volume(base, PROFILES.get(name, PROFILE))
     shutil.copyfile(base, os.path.join(work, "disk.img"))
     boot(work, kernel, CASES[name], patient)
     p = subprocess.run(["e2fsck", "-fn", os.path.join(work, "disk.img")],

@@ -90,6 +90,25 @@ def moved_to(i):
     return "/new/%d%s%s" % (i, "" if way in (0, 2) else "/a/b", "/d/f" if way == 5 else "/f")
 
 
+# The sizes of load.c's `tails`, and what its files hold at each: cut to
+# SIZE_CUT bytes and made longer, a file has zeros past the cut.
+SIZE_BLOCK = 4096
+SIZE_CUT = 100
+SIZE_GROWN = 3000
+
+
+def sized(i):
+    """The contents file `i` of the load's `tails` may have: its first block,
+    what the cut left, and that made longer by a truncate or by a write; or,
+    while the inode on the disk has the first size still, the block as the
+    cut or the write left it."""
+    kept = b"A" * SIZE_CUT
+    zeros = kept + bytes(SIZE_BLOCK - SIZE_CUT)
+    written = zeros if i % 2 == 0 else \
+        zeros[:SIZE_GROWN - 1] + b"B" + zeros[SIZE_GROWN:]
+    return (b"A" * SIZE_BLOCK, kept, written[:SIZE_GROWN], zeros, written)
+
+
 class Entry:
     """One entry of the log: a write of `length` bytes at `disk` whose data is
     at `data` in the log, zeros when `data` is None, or a flush."""
@@ -269,6 +288,14 @@ class Reader:
             return (pattern("k", int(m.group(1)), int(m.group(2))),)
         if path == "/mix/x.tmp":
             return (MIX_BYTES,)
+        m = re.fullmatch(r"/size/([fp])\.(\d+)", path)
+        if m and m.group(1) == "f":
+            return sized(int(m.group(2)))
+        if m:
+            whole = pattern("p", 0, int(m.group(2)))
+            return (whole, whole[:-1])
+        if re.fullmatch(r"/size/between\.\d+", path):
+            return (b"",)
         m = FILL.fullmatch(path)
         if m:
             line = ("fill %s\n" % m.group(1)).encode()
@@ -301,7 +328,7 @@ class Reader:
                 # e2fsck says so in its own words.
                 continue
             if kind == 0x4000:
-                if not re.fullmatch(r"/lost\+found|/keep|/mix|/t\d+(/\d+(/\d+)?)?|/old|/new|"
+                if not re.fullmatch(r"/lost\+found|/keep|/mix|/size|/t\d+(/\d+(/\d+)?)?|/old|/new|"
                                     r"/new/\d+(/a(/b)?)?|" + MOVED_DIR, p):
                     self.faults.append("%s is a directory the load makes nowhere" % p)
                     continue
@@ -314,6 +341,10 @@ class Reader:
                     continue
                 self.seen.add(child)
                 found.update(self.walk(child, p))
+            elif kind == 0x8000 and re.fullmatch(r"/size/big\.[ab]", p):
+                # Sparse and past 2 GiB: e2fsck says whether the superblock
+                # has `large_file`.
+                found[p] = (child, size, True)
             elif kind == 0x8000:
                 want = self.expect(p)
                 if want is None:
