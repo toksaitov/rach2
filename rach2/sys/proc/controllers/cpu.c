@@ -45,6 +45,11 @@ struct cpu_state {
     uint64_t used;         /* the time run in the period, ns, with the debt
                             * of the last carried in */
     int throttled;         /* `used` has reached `quota_ns` */
+    int ran;               /* the group was charged in this period */
+    uint64_t throttled_at; /* the monotonic time `throttled` was set, ns */
+    uint64_t throttled_ns; /* time throttled in the periods counted, ns */
+    uint32_t nr_periods;   /* periods counted that the group ran in */
+    uint32_t nr_throttled; /* of those, the ones it ran its quota in */
 };
 
 static const struct cgroup_controller cpu_controller;
@@ -149,6 +154,25 @@ static void cpu_attach(struct cgroup *from, struct cgroup *to, struct process *t
     }
 }
 
+/** Count the period of `s` that ends at the monotonic time `end` in
+ * cpu.stat's figures: a period the group ran in, one it ran its quota in,
+ * and the time from its throttle to `end`, as Linux's period timer counts
+ * nr_periods and nr_throttled and the unthrottle adds to throttled_time.
+ * With `sched_lock` held. */
+static void period_count(struct cpu_state *s, uint64_t end)
+{
+    if (s->ran) {
+        s->nr_periods++;
+    }
+    if (s->throttled) {
+        s->nr_throttled++;
+        if (end > s->throttled_at) {
+            s->throttled_ns += end - s->throttled_at;
+        }
+    }
+    s->ran = 0;
+}
+
 /** Start the next period of `s` once the monotonic time `now` has passed
  * its end, with the time run past the last quota carried in as a debt of
  * at most one quota, so that a tick's overrun is paid back, as Linux's
@@ -160,6 +184,7 @@ static void period_roll(struct cpu_state *s, uint64_t now)
     if (now < s->period_end) {
         return;
     }
+    period_count(s, s->period_end);
     s->period_end = now >= s->period_end + period ? now + period : s->period_end + period;
     s->used = s->used > s->quota_ns ? s->used - s->quota_ns : 0;
     if (s->used > s->quota_ns) {
@@ -189,8 +214,12 @@ static void cpu_charge_time(struct cgroup *group, struct process *thread, uint64
         }
         period_roll(s, now);
         s->used += ns;
+        s->ran = 1;
         if (s->used >= s->quota_ns) {
-            s->throttled = 1;
+            if (!s->throttled) {
+                s->throttled = 1;
+                s->throttled_at = now;
+            }
             throttle = 1;
         }
     }
@@ -450,6 +479,7 @@ static int32_t max_write(struct cgroup *group, void *state, const void *buf, uin
         return -EINVAL;
     }
     irq = sched_lock_take();
+    period_count(s, (uint64_t)rtc_monotonic_ns());
     s->quota_ns = quota == CTL_MAX ? CTL_MAX : quota * 1000u;
     s->period_us = (uint32_t)period;
     s->period_end = 0;
@@ -481,6 +511,30 @@ static const struct cgroup_controller cpu_controller = {"cpu",
                                                         cpu_attach,
                                                         cpu_charge_time,
                                                         NULL};
+
+int cpu_bandwidth_stat(struct cgroup *group, uint32_t *periods, uint32_t *throttled,
+                       uint64_t *throttled_usec)
+{
+    struct cpu_state *s;
+    uint64_t now, ns;
+    uint32_t irq;
+
+    if (!cgroup_enabled(group, &cpu_controller)) {
+        return -1;
+    }
+    s = cpu_of(group);
+    irq = sched_lock_take();
+    now = (uint64_t)rtc_monotonic_ns();
+    if (s->quota_ns != CTL_MAX) {
+        period_roll(s, now);
+    }
+    ns = s->throttled_ns + (s->throttled && now > s->throttled_at ? now - s->throttled_at : 0);
+    *periods = s->nr_periods;
+    *throttled = s->nr_throttled;
+    sched_lock_give(irq);
+    *throttled_usec = tick_div64(ns, 1000u, NULL);
+    return 0;
+}
 
 int cpu_register(void)
 {
