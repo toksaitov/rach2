@@ -680,7 +680,12 @@ one huge page now, copying its pages, whatever the policy says: it is
 over a mapping that cannot hold one, a range with no page written or
 read, or a page of a device, and for any other refusal;
 .Er EAGAIN
-when a page is pinned; and
+when a page is pinned;
+.Er EBUSY
+when the
+.Pa memory.max
+of the process's cgroup, or of one above it, has no room for the whole
+huge page, which is charged before the pages it replaces go; and
 .Er ENOMEM
 when no 2 MiB of free memory could be had, which stops it.
 It goes mapping by mapping, ends at the first mapping's error, and,
@@ -1004,7 +1009,11 @@ or of a file or a device opened through a
 mount.
 .It Er EBUSY
 A shared mapping, through a descriptor open for writing, of a file a loop
-device stands on.
+device stands on; or a
+.Dv MADV_COLLAPSE
+whose huge page a
+.Pa memory.max
+has no room for.
 .It Er EBADF
 .Fa fd
 is not open, for a mapping without

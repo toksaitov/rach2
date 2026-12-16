@@ -182,15 +182,27 @@ static int mc_charge(uint32_t pages)
     return id;
 }
 
-/** `charge_to` of mem_charge_ops. */
-static void mc_charge_to(int id, uint32_t pages)
+/** `charge_to` of mem_charge_ops, judged as `mc_charge` judges a charge.
+ * The frames charged to `id` keep its record. */
+static int mc_charge_to(int id, uint32_t pages)
 {
-    uint32_t flags = spin_lock_irqsave(&memcg_lock);
+    struct memcg *m, *over = NULL;
+    uint32_t irq, flags;
 
-    if (id > 0 && (uint32_t)id < MEMCG_IDS && ids[id]) {
-        add(ids[id], pages);
+    irq = sched_lock_take();
+    flags = spin_lock_irqsave(&memcg_lock);
+    m = id > 0 && (uint32_t)id < MEMCG_IDS ? ids[id] : NULL;
+    if (m) {
+        over = over_limit(m, pages);
+        if (over) {
+            event(over, EV_MAX);
+        } else {
+            add(m, pages);
+        }
     }
     spin_unlock_irqrestore(&memcg_lock, flags);
+    sched_lock_give(irq);
+    return over ? -1 : 0;
 }
 
 /** `uncharge` of mem_charge_ops. */

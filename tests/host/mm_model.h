@@ -699,11 +699,12 @@ int mem_charge(uint32_t pages)
     return 0;
 }
 
-/** Nothing: no frame has a charge to move. */
-void mem_charge_to(int id, uint32_t pages)
+/** 0: no limit refuses a charge. */
+int mem_charge_to(int id, uint32_t pages)
 {
     (void)id;
     (void)pages;
+    return 0;
 }
 
 /** Nothing: no frame has a charge to give back. */

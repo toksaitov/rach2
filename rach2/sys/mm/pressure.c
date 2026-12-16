@@ -493,11 +493,9 @@ int mem_charge(uint32_t pages)
     return charge_ops ? charge_ops->charge(pages) : 0;
 }
 
-void mem_charge_to(int id, uint32_t pages)
+int mem_charge_to(int id, uint32_t pages)
 {
-    if (charge_ops && id > 0) {
-        charge_ops->charge_to(id, pages);
-    }
+    return charge_ops && id > 0 ? charge_ops->charge_to(id, pages) : 0;
 }
 
 void mem_uncharge(int id, uint32_t pages)
