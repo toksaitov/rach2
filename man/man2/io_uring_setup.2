@@ -1,4 +1,4 @@
-.Dd December 16, 2026
+.Dd December 17, 2026
 .Dt IO_URING_SETUP 2
 .Os
 .Sh NAME
@@ -25,7 +25,10 @@ and 65536.
 .Dv IORING_SETUP_CLAMP
 allows larger requested depths to be reduced to those maxima.
 .Dv IORING_SETUP_SUBMIT_ALL
-allows submission to continue after an individual operation fails.
+lets a submission go on past an entry the kernel refuses before it runs;
+without it such an entry ends the submission, as
+.Xr io_uring_enter 2
+describes.
 .Pp
 Map the shared queue storage with
 .Xr mmap 2
