@@ -4,6 +4,7 @@
 set -eu
 cg=/sys/fs/cgroup
 groups=
+work=
 # clean: kill only this run's groups and wait for those processes to leave.
 clean()
 {
@@ -12,11 +13,18 @@ clean()
         until grep -qx 'populated 0' "$group/cgroup.events"; do sleep 1; done
         rmdir "$group"
     done
+    [ -z "$work" ] || rm -rf "$work"
 }
 trap clean EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+# The fixture's tail is a BusyBox link. Give the executable its own name
+# so the kernel's OOM log distinguishes it from the other applets.
+work=$(mktemp -d "${TMPDIR:-/tmp}/rach2-visit-pressure.XXXXXX")
+cp -L "$(command -v tail)" "$work/tail"
+chmod 755 "$work" "$work/tail"
 
 grep -qw memory "$cg/cgroup.controllers"
 grep -qw pids "$cg/cgroup.controllers"
@@ -32,8 +40,12 @@ for user in 1 2 3 4; do
     echo "$limit" > "$group/memory.max"
     echo 64 > "$group/pids.max"
     sh -c 'echo $$ > "$1/cgroup.procs" && exec setuidgid "$2" sh -c "
-        while :; do tail /dev/zero & tail /dev/zero & wait; done"
-    ' pressure "$group" "$((40000 + user))" </dev/null >/dev/null 2>&1 &
+        while :; do
+            \"\$1\" /dev/zero &
+            \"\$1\" /dev/zero &
+            wait
+        done" pressure "$3"
+    ' pressure "$group" "$((40000 + user))" "$work/tail" </dev/null >/dev/null 2>&1 &
 done
 sample=0
 while [ "$sample" -lt 18 ]; do
