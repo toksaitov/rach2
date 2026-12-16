@@ -150,7 +150,7 @@ static pid_t holder(uid_t uid, const char *value, size_t bytes, int go[2], int r
             check_floor();
         }
         fill(bytes);
-        require(write(ready[1], "r", 1) == 1, "holder ready");
+        require(write(ready[1], "r", 1) == 1 && close(ready[1]) == 0, "holder ready");
         require(read(go[0], &mark, 1) == 0, "holder released");
         _exit(0);
     }
@@ -205,7 +205,8 @@ static pid_t faulting(int go[2], int ready[2])
     fill(12 * MIB);
     p = mapping(2 * PAGE);
     p[0] = 1;
-    require(write(ready[1], "r", 1) == 1 && read(go[0], &byte, 1) == 1, "start pressure calls");
+    require(write(ready[1], "r", 1) == 1 && close(ready[1]) == 0, "pressure worker ready");
+    require(read(go[0], &byte, 1) == 1, "start pressure calls");
     pid = fork();
     if (pid == 0) {
         _exit(1);
@@ -243,6 +244,23 @@ static void fill_to_reserve(void)
     printf("oompressure: %lu bytes free at reserve\n", memory().freeram);
 }
 
+/** Read the ready byte of each of the three workers from `fd`, whose
+ * writers are the workers alone, each until it has written its byte: a
+ * worker that fails first closes its end, so the read comes short. */
+static void three_ready(int fd)
+{
+    char bytes[3];
+    size_t got = 0;
+    ssize_t n = 1;
+
+    while (got < sizeof(bytes) && n > 0) {
+        n = read(fd, bytes + got, sizeof(bytes) - got);
+        got += n > 0 ? (size_t)n : 0;
+    }
+    errno = n < 0 ? errno : EPIPE;
+    require(got == sizeof(bytes) && close(fd) == 0, "three workers ready");
+}
+
 /** Reap a worker and return its wait status. */
 static int reap(size_t index)
 {
@@ -258,7 +276,6 @@ static int reap(size_t index)
 static void pressure(void)
 {
     int ready[2], hold[2], go[2], status;
-    char byte;
     unsigned long kills;
     pid_t victim;
 
@@ -271,9 +288,8 @@ static void pressure(void)
     children[0] = victim = holder(1001, "950", 6 * MIB, hold, ready);
     children[1] = holder(1002, "-1000", 8 * MIB, hold, ready);
     children[2] = faulting(go, ready);
-    require(read(ready[0], &byte, 1) == 1 && read(ready[0], &byte, 1) == 1 &&
-                read(ready[0], &byte, 1) == 1,
-            "three workers ready");
+    require(close(ready[1]) == 0, "leave the workers the ready pipe's writing");
+    three_ready(ready[0]);
     require(score(victim, "oom_score_adj") == 950 && score(children[1], "oom_score") == 0 &&
                 score(victim, "oom_score") > score(children[2], "oom_score"),
             "rank workers by adjustment");
