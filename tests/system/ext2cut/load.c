@@ -2,8 +2,10 @@
  * load.c: process 1 of the ext2cut cases, which runs the load whose writes
  * the host logs and then cuts at points of: either many directories with a
  * small file each, made and removed, some synced and named on the console,
- * beside a loop of temporary files made and removed in turn; or, with
- * cut.load=ops, the operations of ops.c by several processes.
+ * beside a loop of temporary files made and removed in turn; or files moved,
+ * or cut and made longer; or, with cut.load=ops, the operations of ops.c by
+ * several processes; or, with `cut.check`, the mount of a volume a cut left,
+ * which the kernel checks, and its fill.
  */
 
 #define _GNU_SOURCE
@@ -293,9 +295,9 @@ static void temporary(void)
  * Round `r` of the tree: `n` directories, `per` to a directory above them,
  * each with a file; every `every`th file synced with the directories above
  * it, and a kept file beside each synced with itself alone; then each
- * removed. The console names each synced file after its sync, with its
- * digest, and each synced tree file before its removal, which waits for the
- * host's answer.
+ * removed, from the last back when `back` is set. The console names each
+ * synced file after its sync, with its digest, and each synced tree file
+ * before its removal, which waits for the host's answer.
  */
 static void tree(long r, long n, long every, long per, int back)
 {
@@ -328,8 +330,9 @@ static void tree(long r, long n, long every, long per, int back)
         }
     }
     say("ext2cut: made %ld\n", r);
-    for (i = 0; i < n; i++) {
-        snprintf(group, sizeof(group), "%s/%ld", top, i / GROUP);
+    for (k = 0; k < n; k++) {
+        i = back ? n - 1 - k : k;
+        snprintf(group, sizeof(group), "%s/%ld", top, i / per);
         snprintf(dir, sizeof(dir), "%s/%ld", group, i);
         snprintf(path, sizeof(path), "%s/f", dir);
         if (i % every == every - 1)
@@ -341,71 +344,6 @@ static void tree(long r, long n, long every, long per, int back)
     }
     require(rmdir(top) == 0, top);
     say("ext2cut: removed %ld\n", r);
-}
-
-/** Make the directory `dir` and, with `deep`, one in it and one in that,
- * whose path replaces `dir`'s. */
-static void make_new(char *dir, size_t size, int deep)
-{
-    size_t n;
-
-    require(mkdir(dir, 0755) == 0, dir);
-    for (n = 0; deep && n < 2; n++) {
-        strncat(dir, n ? "/b" : "/a", size - strlen(dir) - 1);
-        require(mkdir(dir, 0755) == 0, dir);
-    }
-}
-
-/**
- * Move `n` things made and synced in the directory old into directories
- * made a moment before, with no sync from the first move to the last. Thing
- * `i` goes by way `i % 6`: a file renamed into a new directory (0) or into
- * the last of three nested ones (1); given a second name there by `link`,
- * its first removed (2, 3); given one in a nested directory, and another
- * file renamed over its first (4); and a directory with a file in it
- * renamed into a nested one (5). The console names each before its move,
- * which waits for the host's answer: from then on the file may be under
- * either name, and must be under one of them.
- */
-static void moves(long n)
-{
-    char from[64], to[96], other[64], file[96];
-    long i;
-    int way;
-
-    require(mkdir(VOLUME "/old", 0755) == 0 && mkdir(VOLUME "/new", 0755) == 0, "mkdir");
-    for (i = 0; i < n; i++) {
-        snprintf(from, sizeof(from), VOLUME "/old/%ld", i);
-        snprintf(file, sizeof(file), "%s%s", from, i % 6 == 5 ? "/f" : "");
-        if (i % 6 == 5)
-            require(mkdir(from, 0755) == 0, from);
-        put(file, 'm', 0, i, 0);
-    }
-    sync();
-    for (i = 0; i < n; i++)
-        dprintf(1, "ext2cut: synced m 0 %ld\n", i);
-    for (i = 0; i < n; i++) {
-        way = (int)(i % 6);
-        snprintf(from, sizeof(from), VOLUME "/old/%ld", i);
-        snprintf(to, sizeof(to), VOLUME "/new/%ld", i);
-        dprintf(1, "ext2cut: move m 0 %ld\n", i);
-        host_answer();
-        make_new(to, sizeof(to), way != 0 && way != 2);
-        strncat(to, way == 5 ? "/d" : "/f", sizeof(to) - strlen(to) - 1);
-        if (way < 2 || way == 5) {
-            require(rename(from, to) == 0, to);
-            continue;
-        }
-        require(link(from, to) == 0, to);
-        if (way == 4) {
-            snprintf(other, sizeof(other), VOLUME "/old/x.%ld", i);
-            put(other, 'x', 0, i, 0);
-            require(rename(other, from) == 0, from);
-        } else {
-            require(unlink(from) == 0, from);
-        }
-    }
-    dprintf(1, "ext2cut: moved\n");
 }
 
 /** Whether the volume is mounted read-only, by /proc/mounts. */
@@ -498,6 +436,21 @@ static void check_mount(void)
     require(0, "power off");
 }
 
+/** Make the directory `dir` and, with `deep`, one in it and one in that,
+ * `dir`/a/b. */
+static void make_new(const char *dir, int deep)
+{
+    char path[112];
+
+    require(mkdir(dir, 0755) == 0, dir);
+    if (deep) {
+        snprintf(path, sizeof(path), "%s/a", dir);
+        require(mkdir(path, 0755) == 0, path);
+        snprintf(path, sizeof(path), "%s/a/b", dir);
+        require(mkdir(path, 0755) == 0, path);
+    }
+}
+
 /** Write the last `n` bytes of the FILE_BYTES of the file `path` of kind 'p'
  * and number `i`, and sync it: its inode's table block goes to the disk, with
  * the 15 other inodes of the block. */
@@ -550,6 +503,67 @@ static void tails(long n)
 }
 
 /**
+ * Move `n` things made and synced in the directory old into directories
+ * made a moment before, with no sync from the first move to the last. Thing
+ * `i` goes by way `i % 6`: a file renamed into a new directory (0) or into
+ * the last of three nested ones (1); given a second name there by `link`,
+ * its first removed (2, 3); given one in a nested directory, and another
+ * file renamed over its first (4); and a directory with a file in it
+ * renamed into a nested one (5). The console names each synced file, and
+ * each move before it begins, which waits for the host's answer: from then
+ * on the file may be under either name, and must be under one of them.
+ */
+static void moves(long n)
+{
+    char from[64], file[128], to[96], dest[112], other[80];
+    long i;
+    int way;
+
+    require(mkdir(VOLUME "/old", 0755) == 0 && mkdir(VOLUME "/new", 0755) == 0, "mkdir");
+    for (i = 0; i < n; i++) {
+        snprintf(from, sizeof(from), VOLUME "/old/%ld", i);
+        snprintf(file, sizeof(file), "%s%s", from, i % 6 == 5 ? "/f" : "");
+        if (i % 6 == 5)
+            require(mkdir(from, 0755) == 0, from);
+        put(file, 'm', 0, i, 0);
+    }
+    sync();
+    for (i = 0; i < n; i++) {
+        snprintf(file, sizeof(file), VOLUME "/old/%ld%s", i, i % 6 == 5 ? "/f" : "");
+        note_synced(file);
+    }
+    for (i = 0; i < n; i++) {
+        way = (int)(i % 6);
+        snprintf(from, sizeof(from), VOLUME "/old/%ld", i);
+        snprintf(to, sizeof(to), VOLUME "/new/%ld", i);
+        snprintf(dest, sizeof(dest), "%s%s%s", to, way == 0 || way == 2 ? "" : "/a/b",
+                 way == 5 ? "/d" : "/f");
+        if (way == 5) {
+            snprintf(file, sizeof(file), "%s/f", dest);
+            dir_move(from, dest);
+            snprintf(other, sizeof(other), "%s/f", from);
+            move(other, file);
+        } else {
+            move(from, dest);
+        }
+        make_new(to, way != 0 && way != 2);
+        if (way < 2 || way == 5) {
+            require(rename(from, dest) == 0, dest);
+            continue;
+        }
+        require(link(from, dest) == 0, dest);
+        if (way == 4) {
+            snprintf(other, sizeof(other), VOLUME "/old/x.%ld", i);
+            put(other, 'x', 0, i, 0);
+            require(rename(other, from) == 0, from);
+        } else {
+            require(unlink(from) == 0, from);
+        }
+    }
+    say("ext2cut: moved\n");
+}
+
+/**
  * Take two files past 2 GiB, the first of the volume to pass it, in two
  * processes: this one by an append that waits in the file-write batch, then a
  * child by a `truncate` and an `fsync` of a file whose inode lies in another
@@ -589,10 +603,14 @@ static void large(void)
 /**
  * Mount the volume, the whole of the first disk, run the load that the
  * kernel's arguments name, then unmount the volume and power off. With
- * cut.load=ops it is ops.c's; else `cut.n=` directories a round for
- * `cut.rounds=` rounds, with `cut.every=` between synced files and the
- * temporary files beside them when `cut.mix` is given. The console does not
- * echo the host's answers, which would split its lines.
+ * cut.load=ops it is ops.c's; with `cut.moves=` it is `moves` of that many
+ * things; with `cut.sizes=` it is `tails` of that many files and `large`;
+ * else `cut.n=` directories a round for `cut.rounds=` rounds, with
+ * `cut.every=` between synced files, `cut.group=` directories to the
+ * directory above, removed from the last back when `cut.back` is given, and
+ * the temporary files beside them when `cut.mix` is. With `cut.check` it
+ * mounts the volume as it is and no more (`check_mount`). The console does
+ * not echo the host's answers, which would split its lines.
  */
 int main(void)
 {
@@ -608,6 +626,8 @@ int main(void)
     require(fd >= 0 && read(fd, cmdline, sizeof(cmdline) - 1) >= 0 && close(fd) == 0,
             "/proc/cmdline");
     require(pipe(token) == 0 && write(token[1], "c", 1) == 1, "the console's token");
+    if (strstr(cmdline, "cut.check") != NULL)
+        check_mount();
     n = opt("cut.n=", 1000);
     rounds = opt("cut.rounds=", 2);
     every = opt("cut.every=", 50);
@@ -633,8 +653,15 @@ int main(void)
             if (mix == 0)
                 temporary();
         }
-        for (r = 0; r < rounds; r++)
-            tree(r, n, every);
+        if (moved > 0)
+            moves(moved);
+        if (sized > 0) {
+            require(mkdir(VOLUME "/size", 0755) == 0, "mkdir");
+            tails(sized);
+            large();
+        }
+        for (r = 0; moved == 0 && sized == 0 && r < rounds; r++)
+            tree(r, n, every, per, strstr(cmdline, "cut.back") != NULL);
         if (mix > 0)
             require(kill(mix, SIGKILL) == 0 && waitpid(mix, NULL, 0) == mix, "end the loop");
     }
