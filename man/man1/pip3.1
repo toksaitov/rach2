@@ -1,7 +1,8 @@
-.Dd November 2, 2026
+.Dd December 16, 2026
 .Dt PIP3 1
 .Os
 .Sh NAME
+.Nm pip ,
 .Nm pip3 ,
 .Nm pip3.14
 .Nd install Python packages
@@ -15,7 +16,20 @@
 .Op Ar options ...
 .Sh DESCRIPTION
 .Nm
-installs Python packages on the GNU root.
+installs Python packages.
+On the NixOS system,
+.Nm pip ,
+.Nm pip3 ,
+and
+.Ql python3 -m pip
+run the same pip with the system's Python.
+Create a virtual environment with
+.Ql python3 -m venv DIR
+and install packages with
+.Ql DIR/bin/python -m pip .
+The generation owns the managed interpreter and its package set.
+.Pp
+On the GNU root the ported interpreter is Python 3.14.
 The Python port installs the pip wheel bundled with its pinned source,
 using
 .Cm ensurepip
