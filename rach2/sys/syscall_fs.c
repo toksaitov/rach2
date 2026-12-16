@@ -19280,10 +19280,11 @@ static int splice_is_stream(const fd_entry_t *e)
  * `tcp_splice_read` and `copy_splice_read` read the socket's flag (6.12). A
  * stream gives what it has queued, as much as the pipe has room for, and
  * waits for its first byte only. A message socket gives one message, cut to
- * the room. Bytes off the socket cannot go back, so they are written whole
- * (`pipe_splice_finish`) even when another writer took the room during the
- * receive, which Linux keeps out with the pipe's lock; held here, that lock
- * would meet the close of a descriptor that comes with the bytes.
+ * the room. Bytes off the socket cannot go back, so the room and the ring
+ * are taken before the receive (`pipe_splice_hold`) and the bytes written
+ * into them after it (`pipe_splice_finish`), which no other writer can take
+ * meanwhile, as Linux keeps them out with the pipe's lock; held here, that
+ * lock would meet the close of a descriptor that comes with the bytes.
  *
  * Returns the bytes moved, 0 at the end of input or for an empty message,
  * or a negative errno when none were: the pipe's or the receive's, or
@@ -19299,25 +19300,27 @@ static int32_t splice_socket(fd_entry_t *in, fd_entry_t *out, uint32_t len, int 
 
     do {
         uint32_t want = len - done;
+        struct pipe_hold hold;
 
-        rc = pipe_splice_room(out, nonblock || done > 0 || copy_nonblock(out), 0);
-        if (rc < 0) {
-            break;
-        }
-        if (want > (uint32_t)rc) {
-            want = (uint32_t)rc;
-        }
         if (want > most) {
             want = most;
         }
+        rc = pipe_splice_hold(out, nonblock || done > 0 || copy_nonblock(out), 0, want, &hold);
+        if (rc < 0) {
+            break;
+        }
+        want = (uint32_t)rc;
         buf = copy_buf_sized(want);
         if (!buf) {
+            pipe_splice_unhold(out, &hold);
             rc = -ENOMEM;
             break;
         }
         rc = splice_recv(in, buf, want, flags);
         if (rc > 0) {
-            rc = pipe_splice_finish(out, (const char __force __user *)buf, (uint32_t)rc);
+            rc = pipe_splice_finish(out, (const char __force __user *)buf, (uint32_t)rc, &hold);
+        } else {
+            pipe_splice_unhold(out, &hold);
         }
         copy_buf_put(buf);
         if (rc <= 0) {

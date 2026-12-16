@@ -336,7 +336,8 @@ int32_t fuse_device_splice_read(struct fd_entry *e, struct fd_entry *out, uint32
     const struct fuse_in *in;
     struct fuse_request *r;
     struct fuse_conn *fc;
-    int32_t room = pipe_splice_room(out, nonblock, 0), put;
+    struct pipe_hold hold;
+    int32_t room = pipe_splice_hold(out, nonblock, 0, len, &hold), put;
     uint32_t most = len;
     int rc;
 
@@ -348,10 +349,11 @@ int32_t fuse_device_splice_read(struct fd_entry *e, struct fd_entry *out, uint32
     }
     rc = device_take(e, most, &in, &r, &fc);
     if (rc < 0) {
+        pipe_splice_unhold(out, &hold);
         return rc == -EMSGSIZE && most < len ? -EIO : rc;
     }
     user_window_open((void *)(uintptr_t)in, (uint32_t)rc);
-    put = pipe_splice_finish(out, (const char __force __user *)in, (uint32_t)rc);
+    put = pipe_splice_finish(out, (const char __force __user *)in, (uint32_t)rc, &hold);
     user_window_close();
     fuse_delivered(fc, r, put == rc ? 0 : put < 0 ? put : -EIO);
     return put == rc ? rc : put < 0 ? put : -EIO;
