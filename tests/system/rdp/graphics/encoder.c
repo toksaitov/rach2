@@ -1,7 +1,9 @@
-/* Check AVC delivery, padding, colour, and fallback with one H.264 decoder. */
+/* Check AVC delivery, padding, colour, fallback, refinement and a change of
+ * rate, with one H.264 decoder. */
 
 #include <assert.h>
 #include <errno.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +18,16 @@
 #define HEIGHT 34
 #define PAD_W  80
 #define PAD_H  48
+
+/* The page of text that refinement sharpens: its size; the rate it is coded
+ * at, a twelfth of 3 Mbit/s for a twelfth of 1280x720, which leaves a new
+ * page coarse; and the passes that may take to be sharp, 19 for AVC420 and
+ * 22 for AVC444 with libx264 of 2025. */
+#define PAGE_W      320
+#define PAGE_H      240
+#define PAGE_RATE   250000
+#define PAGE_FPS    30
+#define PAGE_PASSES 32
 
 /** Paint separate red and blue fields and a dark bottom edge. */
 static void paint(uint8_t *pixels)
@@ -47,7 +59,10 @@ static void check_color(const AVFrame *f)
     assert(abs(red_v - 240) <= 3 && abs(blue_v - 118) <= 3);
 }
 
-/** Check the order, dimensions and picture type on one decoder. */
+/**
+ * Check the order, dimensions and picture type on one decoder, and the
+ * colour of the luma view.
+ */
 static void decode(AVCodecContext *decoder, const struct rdp_encoded *encoded, int key)
 {
     AVFrame *f = av_frame_alloc();
@@ -66,9 +81,10 @@ static void decode(AVCodecContext *decoder, const struct rdp_encoded *encoded, i
         assert(avcodec_send_packet(decoder, packet) == 0);
         assert(avcodec_receive_frame(decoder, f) == 0);
         assert(f->pict_type != AV_PICTURE_TYPE_B);
-        assert(f->width == (encoded->nstreams == 1 ? WIDTH : PAD_W));
-        assert(f->height == (encoded->nstreams == 1 ? HEIGHT : PAD_H));
-        if (i == 0) {
+        /* AVC420's one view has lc 0 and AVC444's one view does not. */
+        assert(f->width == (encoded->nstreams == 1 && !encoded->lc ? WIDTH : PAD_W));
+        assert(f->height == (encoded->nstreams == 1 && !encoded->lc ? HEIGHT : PAD_H));
+        if (i == 0 && encoded->lc != 2) {
             assert(f->color_range == AVCOL_RANGE_MPEG);
             assert(f->colorspace == AVCOL_SPC_BT709);
             assert((!!(f->flags & AV_FRAME_FLAG_KEY)) == key);
@@ -97,7 +113,10 @@ static void chroma(const struct rdp_frame *source)
     assert(ay[(PAD_H - 1) * PAD_W + WIDTH - 1] == 16 && ay[PAD_W * PAD_H - 1] == 16);
 }
 
-/** Refuse GPU paths with no render node, then open and exercise software. */
+/**
+ * Refuse GPU paths with no render node, then open and exercise software:
+ * a frame like the last codes one view, the one coded last.
+ */
 static void check_encoder(enum rdp_codec codec, const struct rdp_frame *source, unsigned fps)
 {
     struct rdp_encoder_config config = {
@@ -123,7 +142,11 @@ static void check_encoder(enum rdp_codec codec, const struct rdp_frame *source, 
     for (i = 0; i < 3; i++) {
         assert(encoder->ops->encode(encoder, source, 0, &encoded) == 0);
         assert(encoded.keyframe == (i == 0));
-        assert(encoded.lc == 0 && encoded.nstreams == (codec == RDP_CODEC_AVC420 ? 1 : 2));
+        if (codec == RDP_CODEC_AVC420)
+            assert(encoded.lc == 0 && encoded.nstreams == 1);
+        else
+            assert(i == 0 ? encoded.lc == 0 && encoded.nstreams == 2
+                          : encoded.lc == 2 && encoded.nstreams == 1);
         decode(decoder, &encoded, i == 0);
     }
     bad.stride = 1;
@@ -140,7 +163,143 @@ static void check_encoder(enum rdp_codec codec, const struct rdp_frame *source, 
     avcodec_free_context(&decoder);
 }
 
-/** Check conversion, both layouts, and fallback after rejected input. */
+/**
+ * Draw ragged lines of words, letters of strokes a pixel wide, dark on light,
+ * from `seed`.
+ */
+static void page(uint8_t *pixels, unsigned seed)
+{
+    unsigned x, y, k, i, end;
+
+    memset(pixels, 235, PAGE_W * PAGE_H * 4);
+    srand(seed);
+    for (y = 2; y + 16 <= PAGE_H; y += 20)
+        for (x = 2, end = PAGE_W / 2 + rand() % (PAGE_W / 2); x + 8 <= end; x += 9) {
+            if (rand() % 6 == 0)
+                continue;
+            for (k = 0; k < 3; k++) {
+                unsigned vertical = rand() & 1, a = rand() % 7, b = 2 + rand() % 12;
+
+                for (i = 0; i < (vertical ? 9u : 5u); i++) {
+                    unsigned px = x + a + (vertical ? 0 : i), py = y + b + (vertical ? i : 0);
+
+                    if (px < x + 8 && py < y + 16)
+                        memset(pixels + (py * PAGE_W + px) * 4, 16, 3);
+                }
+            }
+        }
+}
+
+/**
+ * Decode a frame's pictures and return the luma view's distance from
+ * `want`, as PSNR, or -1 when the frame has no luma view.
+ */
+static double distance(AVCodecContext *decoder, const struct rdp_encoded *encoded,
+                       const uint8_t *want)
+{
+    AVFrame *f = av_frame_alloc();
+    AVPacket *packet = av_packet_alloc();
+    double psnr = -1;
+    unsigned x, y;
+    int i;
+
+    assert(f && packet && encoded->nstreams >= 1);
+    for (i = 0; i < encoded->nstreams; i++) {
+        double sum = 0;
+
+        assert(av_new_packet(packet, (int)encoded->stream[i].size) == 0);
+        memcpy(packet->data, encoded->stream[i].data, encoded->stream[i].size);
+        assert(avcodec_send_packet(decoder, packet) == 0);
+        assert(avcodec_receive_frame(decoder, f) == 0);
+        if (i == 0 && encoded->lc != 2) {
+            for (y = 0; y < PAGE_H; y++)
+                for (x = 0; x < PAGE_W; x++) {
+                    int d = f->data[0][y * f->linesize[0] + x] - want[y * PAGE_W + x];
+
+                    sum += d * d;
+                }
+            sum /= PAGE_W * PAGE_H;
+            psnr = sum > 0 ? 10 * log10(255.0 * 255.0 / sum) : 99;
+        }
+        av_frame_unref(f);
+        av_packet_unref(packet);
+    }
+    av_packet_free(&packet);
+    av_frame_free(&f);
+    return psnr;
+}
+
+/**
+ * Code a page of text and a new one over it, as a window opens, then the
+ * new one again as refinements: the first within its share of the rate, the
+ * whole picture sharp in PAGE_PASSES, its luma nearer the page than the
+ * coarse one. The grey page changes only AVC444's luma view, which is coded
+ * alone. Then halve the rate, which libx264 takes without an IDR.
+ */
+static void check_refine(enum rdp_codec codec)
+{
+    static uint8_t pixels[PAGE_W * PAGE_H * 4], luma[PAGE_W * PAGE_H], chroma[PAGE_W * PAGE_H / 2];
+    static uint8_t aux_luma[PAGE_W * PAGE_H], aux_chroma[PAGE_W * PAGE_H / 2];
+    struct rdp_encoder_config config = {
+        codec, RDP_FRAME_MEMORY, PAGE_W, PAGE_H, RDP_FORMAT_XRGB8888, PAGE_FPS, PAGE_RATE, 0};
+    struct rdp_frame source = {.width = PAGE_W,
+                               .height = PAGE_H,
+                               .stride = PAGE_W * 4,
+                               .data = pixels,
+                               .kind = RDP_FRAME_MEMORY,
+                               .format = RDP_FORMAT_XRGB8888,
+                               .fence_fd = -1,
+                               .memfd = -1};
+    struct rdp_nv12 nv12 = {luma, chroma, PAGE_W, PAGE_W};
+    struct rdp_nv12 aux = {aux_luma, aux_chroma, PAGE_W, PAGE_W};
+    const struct rdp_encoder_ops *ops = rdp_encoder_find("software");
+    AVCodecContext *decoder = avcodec_alloc_context3(avcodec_find_decoder(AV_CODEC_ID_H264));
+    struct rdp_encoder *encoder = NULL;
+    struct rdp_encoded encoded;
+    double coarse = 0, now = 0, d;
+    size_t most = 0, total = 0;
+    int i, qp = -1;
+
+    assert(ops && decoder);
+    decoder->thread_count = 1;
+    assert(avcodec_open2(decoder, NULL, NULL) == 0);
+    assert(ops->open(&config, &encoder) == 0);
+    for (i = 0; i < 2; i++) {
+        page(pixels, (unsigned)i + 1);
+        rdp_pack_nv12(&source, codec, PAGE_W, PAGE_H, &nv12,
+                      codec == RDP_CODEC_AVC420 ? NULL : &aux);
+        assert(encoder->ops->encode(encoder, &source, 0, &encoded) == 0);
+        assert(encoded.keyframe == (i == 0));
+        coarse = distance(decoder, &encoded, luma);
+    }
+    assert(encoded.lc == (codec == RDP_CODEC_AVC420 ? 0 : 1) && encoded.nstreams == 1);
+    assert(encoded.qp > RDP_SHARP_QP && !encoded.sharp);
+    for (i = 0; i < PAGE_PASSES && !encoded.sharp; i++) {
+        assert(encoder->ops->encode(encoder, &source, RDP_ENCODE_REFINE, &encoded) == 0);
+        assert(!encoded.keyframe && encoded.qp >= 0 && encoded.nstreams == 1);
+        assert(i > 0 || encoded.stream[0].size <= PAGE_RATE / PAGE_FPS / 8);
+        most = encoded.stream[0].size > most ? encoded.stream[0].size : most;
+        total += encoded.stream[0].size;
+        if ((d = distance(decoder, &encoded, luma)) >= 0) {
+            now = d;
+            qp = encoded.qp;
+        }
+    }
+    printf("rdp-graphics: encoder: %s refined from %.1f dB to %.1f dB, luma quantizer %d, in %d "
+           "passes of %zu bytes, %zu at most\n",
+           codec == RDP_CODEC_AVC420 ? "avc420" : "avc444", coarse, now, qp, i, total, most);
+    fflush(stdout);
+    assert(encoded.sharp && qp <= RDP_SHARP_QP && now > coarse + 6);
+    assert(encoder->ops->set_rate(encoder, PAGE_RATE / 2, PAGE_FPS) == 0);
+    page(pixels, 99);
+    assert(encoder->ops->encode(encoder, &source, 0, &encoded) == 0 && !encoded.keyframe);
+    rdp_pack_nv12(&source, codec, PAGE_W, PAGE_H, &nv12, codec == RDP_CODEC_AVC420 ? NULL : &aux);
+    (void)distance(decoder, &encoded, luma);
+    encoder->ops->close(encoder);
+    avcodec_free_context(&decoder);
+}
+
+/** Check conversion, both layouts, recovery from bad input, and refinement. */
 int main(void)
 {
     uint8_t pixels[WIDTH * HEIGHT * 4] = {0};
@@ -160,6 +319,8 @@ int main(void)
     check_encoder(RDP_CODEC_AVC420, &source, 30);
     check_encoder(RDP_CODEC_AVC444, &source, 30);
     check_encoder(RDP_CODEC_AVC444V2, &source, 60);
+    check_refine(RDP_CODEC_AVC420);
+    check_refine(RDP_CODEC_AVC444);
     puts("rdp-graphics: encoder: pass");
     return 0;
 }
