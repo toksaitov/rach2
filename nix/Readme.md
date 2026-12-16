@@ -38,7 +38,7 @@ sh nix/reference/run.sh click 13 13      # the menu
 
 At boot Rach2 shows the login window, which asks an account's name and password; the account's Xfce follows, and the window is back when the user logs out. Root, a system account and an account with a locked password do not log in there. A boot with `rach2.desktop=console` on the kernel's line starts no login window and leaves the screen to the console's login, where root and `test` log in with the development passwords of `krffs/shadow`. Over SSH, root takes the keys of `krffs/authorized_keys` and `test` those of `krffs/test_authorized_keys`, which `krffs/gen_demo_key.sh` writes, as on every image of the tree; a tree without them gives the public halves of `krffs/rach2_demo_ed25519` and `krffs/rach2_test_ed25519`.
 
-`make ARCH=x86_64 nix-desktop`, on the testing host, writes a disk with this system, and [run.sh](../tests/system/installed-desktop/run.sh) boots it on Rach2 in QEMU and works it from a shell as `reference/run.sh` works the reference:
+`make ARCH=x86_64 nix-desktop`, on the testing host, writes a disk with this system, of 16 GiB or of `NIX_DESKTOP_SIZE` GiB, and [run.sh](../tests/system/installed-desktop/run.sh) boots it on Rach2 in QEMU and works it from a shell as `reference/run.sh` works the reference:
 
 ```sh
 t=tests/system/installed-desktop/run.sh

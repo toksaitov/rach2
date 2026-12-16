@@ -19,7 +19,7 @@ NIX_GENERATIONS = build/nix/generations
 # from.
 NIX_TAILSCALE = build/nix/tailscale
 # The disk that starts the system with its desktop, and its size in GiB,
-# which a program's first start may need larger, as Steam's does.
+# which a test that installs large programs or games sets larger.
 NIX_DESKTOP = build/nix/desktop
 NIX_DESKTOP_SIZE = 16
 # The disk and the caches that the cases of tests/system/nix start from.
