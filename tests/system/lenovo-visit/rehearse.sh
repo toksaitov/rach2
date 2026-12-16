@@ -288,7 +288,12 @@ for row do
                         test \"\$(readlink -f /run/current-system)\" = '$(cat "$payload/$row.generation")'" &&
                         units desktop-greeter rdpd docker &&
                         remote 'for u in desktop second test; do
-                                test "$(getent shadow $u | cut -d: -f2)" = "$(cat /root/user-test/$u)"
+                                now=$(getent shadow $u | cut -d: -f2) &&
+                                    kept=$(cat /root/user-test/$u) &&
+                                    test -n "$now" && test "$now" = "$kept" || {
+                                    echo "visit: user-test: the password of $u was not kept"
+                                    exit 1
+                                }
                             done && echo "visit: user-test: the restart kept the passwords"' &&
                         remote "rach2-bootctl status | grep -qxF 'bootctl: next_entry: empty (a trial was consumed)'" &&
                         echo 'visit: user-test: the restart started the trial root again'
