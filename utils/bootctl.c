@@ -248,11 +248,12 @@ static int cmdline_ready;
  * machine short of memory, would otherwise be taken for a token that is not
  * there. The line must end in the newline the kernel ends it with: one cut
  * short may lack a token, such as `rach2.slot=fallback`, and be taken for the
- * line of another entry. One that fills the buffer is refused as cut short.
+ * line of another entry. One that fills the buffer is refused as cut short, and
+ * one with nothing before its newline as empty, since no entry boots with that.
  *
  * @return 0 when the copy is there to read; -1 with errno set when the file
- * does not open or read, and -1 with errno 0 when it is empty or does not end
- * in a newline.
+ * does not open or read, and -1 with errno 0 when it has nothing before its
+ * newline or does not end in one.
  */
 static int cmdline_load(void)
 {
@@ -271,7 +272,7 @@ static int cmdline_load(void)
     n = fread(cmdline, 1, sizeof(cmdline), f);
     err = ferror(f) ? (errno != 0 ? errno : EIO) : 0;
     fclose(f);
-    if (err == 0 && (n == 0 || n == sizeof(cmdline) || cmdline[n - 1] != '\n')) {
+    if (err == 0 && (n <= 1 || n == sizeof(cmdline) || cmdline[n - 1] != '\n')) {
         err = -1;
     }
     if (err != 0) {

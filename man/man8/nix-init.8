@@ -217,8 +217,8 @@ with the name of the record this boot takes: it cannot be opened or read;
 .Ql /proc/cmdline: ERROR ;
 or
 .Ql /proc/cmdline: not a whole line ,
-when the boot line is empty or lacks the newline that ends it, so that the
-record it asks for is not known.
+when the boot line has nothing before the newline that ends it or lacks that
+newline, so that the record it asks for is not known.
 .It Li bad record
 .Ql /etc/rach2/generation:
 and

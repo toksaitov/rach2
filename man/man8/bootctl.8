@@ -94,9 +94,9 @@ Each command requires the operand count shown in the synopsis.
 .Pp
 Boot-partition commands read
 .Pa /proc/cmdline ,
-and fail when it does not read, is empty or does not end in the newline the
-kernel ends it with, since a line cut short may lack the token that names the
-entry that booted.
+and fail when it does not read, has nothing before the newline the kernel ends
+it with or does not end in that newline, since a line cut short may lack the
+token that names the entry that booted.
 Installing a kernel requires a
 .Ql rach2.slot=
 token identifying a candidate, fallback, or recovery boot.
