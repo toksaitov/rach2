@@ -98,13 +98,6 @@
 #define TABLE_MAIN      254
 #define PORT            4100
 
-struct sockaddr_nl {
-    unsigned short nl_family;
-    unsigned short nl_pad;
-    unsigned int nl_pid;
-    unsigned int nl_groups;
-};
-
 struct nlmsghdr {
     unsigned int nlmsg_len;
     unsigned short nlmsg_type;
@@ -231,7 +224,7 @@ static unsigned msg_u32(const struct nlmsghdr *h, unsigned fixed, int type, unsi
 static int dump_count(int type, int (*match)(const struct nlmsghdr *, unsigned), unsigned want)
 {
     static unsigned buf[8192];
-    unsigned char fam[16] = {0};
+    const unsigned char fam[16] = {0};
     struct req r;
     int count = 0, n;
 
