@@ -1,0 +1,489 @@
+/*
+ * cpu.c: the CPU controller, which gives each group a share of the
+ * processors by cpu.weight and caps its time in each period by cpu.max, as
+ * Linux's kernel/sched/core.c and the bandwidth control of fair.c do.
+ */
+
+#include "controllers.h"
+
+#include "../../lib/kerrno.h"
+#include "../../lib/kstd.h"
+#include "../../rtc.h"
+#include "../../timer.h"
+#include "../autogroup.h"
+#include "../cgroup/tree.h"
+#include "../fair.h"
+#include "../process.h"
+#include "../sched.h"
+#include "../tgroup.h"
+#include "../wait_queue.h"
+
+/* cpu.weight's default and range, and the share of cpu.idle's groups,
+ * Linux's WEIGHT_IDLEPRIO. */
+#define CPU_WEIGHT_DFL  100u
+#define CPU_WEIGHT_MAX  10000u
+#define CPU_IDLE_SHARES 3ul
+
+/* cpu.max's default period and the bounds Linux's tg_set_cfs_bandwidth
+ * takes, in microseconds. */
+#define CPU_PERIOD_DFL 100000u
+#define CPU_PERIOD_MIN 1000u
+#define CPU_PERIOD_MAX 1000000u
+#define CPU_QUOTA_MIN  1000u
+
+/*
+ * A group's share and cap. The big lock covers the settings; `sched_lock`
+ * covers the period's account, which the scheduler charges.
+ */
+struct cpu_state {
+    struct task_group *tg; /* the scheduler's group, NULL at the root */
+    uint32_t weight;       /* cpu.weight, 1 to 10000 */
+    uint32_t idle;         /* cpu.idle */
+    uint64_t quota_ns;     /* cpu.max's time, CTL_MAX for none */
+    uint32_t period_us;    /* cpu.max's period */
+    uint64_t period_end;   /* the monotonic time the period ends, ns */
+    uint64_t used;         /* the time run in the period, ns, with the debt
+                            * of the last carried in */
+    int throttled;         /* `used` has reached `quota_ns` */
+};
+
+static const struct cgroup_controller cpu_controller;
+
+/* The threads that wait out their group's period (`cpu_park`). */
+static wait_queue_t throttle_wq;
+
+/** A group's state. */
+static struct cpu_state *cpu_of(const struct cgroup *group)
+{
+    return cgroup_state(group, &cpu_controller);
+}
+
+/** The scheduler's group of the threads in `group`: that of the nearest
+ * group at or above it whose parent gives it the controller, or NULL at
+ * the root. */
+static struct task_group *cpu_tg(struct cgroup *group)
+{
+    while (cgroup_parent(group) && !cgroup_enabled(group, &cpu_controller)) {
+        group = cgroup_parent(group);
+    }
+    return cpu_of(group)->tg;
+}
+
+/** Give each live thread whose group is at or below `top` the scheduler's
+ * group its own cgroup now calls for, as after a change of the groups the
+ * controller is enabled in. With the big lock held. */
+static void cpu_resync(struct cgroup *top)
+{
+    struct process *p;
+    struct task_group *tg;
+
+    for (p = proc_list; p; p = p->next) {
+        if (!cgroup_live(p) || !cgroup_contains(top, cgroup_member(p))) {
+            continue;
+        }
+        tg = cpu_tg(cgroup_member(p));
+        if (p->cgroup_task_group != tg) {
+            tg_set_cgroup(p, tg);
+        }
+    }
+}
+
+/** Give a group the default share and no cap, and the scheduler's group
+ * of its own below the root. -ENOMEM without memory for it. */
+static int cpu_online(struct cgroup *group, void *state)
+{
+    struct cpu_state *s = state;
+
+    s->weight = CPU_WEIGHT_DFL;
+    s->quota_ns = CTL_MAX;
+    s->period_us = CPU_PERIOD_DFL;
+    if (cgroup_parent(group)) {
+        s->tg = tg_create();
+        if (!s->tg) {
+            return -ENOMEM;
+        }
+    }
+    return 0;
+}
+
+/** Free the scheduler's group of a removed group, which no thread is in:
+ * a thread leaves it when it moves or ends. */
+static void cpu_offline(struct cgroup *group, void *state)
+{
+    struct cpu_state *s = state;
+
+    (void)group;
+    if (s->tg) {
+        tg_free(s->tg);
+        s->tg = NULL;
+    }
+}
+
+/** Put a new thread in its group's scheduler's group before it first runs,
+ * as Linux's sched_cgroup_fork. */
+static void cpu_fork(struct cgroup *group, struct process *child)
+{
+    tg_set_cgroup(child, cpu_tg(group));
+}
+
+/** Take an ending thread out of its group, as `autogroup_exit` does, so
+ * that the group's queues may go before the thread is reaped. */
+static void cpu_exit(struct cgroup *group, struct process *thread)
+{
+    (void)group;
+    tg_set_cgroup(thread, NULL);
+}
+
+/** Move the live threads of a migrated process to the new group's queues,
+ * as Linux's cpu_cgroup_attach. */
+static void cpu_attach(struct cgroup *from, struct cgroup *to, struct process *thread)
+{
+    struct task_group *tg = cpu_tg(to);
+    struct process *t;
+
+    (void)from;
+    for (t = thread->tg->threads; t; t = t->group_link.next) {
+        if (cgroup_live(t)) {
+            tg_set_cgroup(t, tg);
+        }
+    }
+}
+
+/** Start the next period of `s` once the monotonic time `now` has passed
+ * its end, with the time run past the last quota carried in as a debt of
+ * at most one quota, so that a tick's overrun is paid back, as Linux's
+ * runtime_remaining goes below 0. With `sched_lock` held. */
+static void period_roll(struct cpu_state *s, uint64_t now)
+{
+    uint64_t period = (uint64_t)s->period_us * 1000u;
+
+    if (now < s->period_end) {
+        return;
+    }
+    s->period_end = now >= s->period_end + period ? now + period : s->period_end + period;
+    s->used = s->used > s->quota_ns ? s->used - s->quota_ns : 0;
+    if (s->used > s->quota_ns) {
+        s->used = s->quota_ns;
+    }
+    s->throttled = 0;
+}
+
+/** Charge `ns` of `thread`'s run time to its group and each above it that
+ * has a cap, and send the thread to the park at its return to user mode
+ * when one of them has run its quota, as Linux's account_cfs_rq_runtime
+ * throttles the group. With `sched_lock` held. */
+static void cpu_charge_time(struct cgroup *group, struct process *thread, uint64_t ns)
+{
+    struct cgroup *g;
+    uint64_t now = 0;
+    int throttle = 0;
+
+    for (g = group; cgroup_parent(g); g = cgroup_parent(g)) {
+        struct cpu_state *s = cpu_of(g);
+
+        if (s->quota_ns == CTL_MAX || !cgroup_enabled(g, &cpu_controller)) {
+            continue;
+        }
+        if (!now) {
+            now = (uint64_t)rtc_monotonic_ns();
+        }
+        period_roll(s, now);
+        s->used += ns;
+        if (s->used >= s->quota_ns) {
+            s->throttled = 1;
+            throttle = 1;
+        }
+    }
+    if (throttle && !thread->cgroup_throttle) {
+        thread->cgroup_throttle = 1;
+        proc_work_set(thread, WORK_SIGNAL);
+    }
+}
+
+/** The latest end of a period that a group at or above `group` has run its
+ * quota in, or 0 when none has. With `sched_lock` held. */
+static uint64_t throttle_end(struct cgroup *group)
+{
+    uint64_t now = (uint64_t)rtc_monotonic_ns(), end = 0;
+    struct cgroup *g;
+
+    for (g = group; cgroup_parent(g); g = cgroup_parent(g)) {
+        struct cpu_state *s = cpu_of(g);
+
+        if (s->quota_ns == CTL_MAX || !cgroup_enabled(g, &cpu_controller)) {
+            continue;
+        }
+        period_roll(s, now);
+        if (s->throttled && s->period_end > end) {
+            end = s->period_end;
+        }
+    }
+    return end;
+}
+
+/** The end of a throttled thread's wait: its tick, or a SIGKILL. */
+static int throttle_over(void *arg)
+{
+    return tick_count() >= *(const uint64_t *)arg || signal_kill_pending();
+}
+
+/**
+ * The park of a thread whose group ran its quota: wait to the end of the
+ * period, then let the thread go back to user mode, which charges it
+ * again. Returns 1 when it waited, 0 when the period had ended already.
+ * With the big lock held, at the thread's return to user mode.
+ */
+int cpu_park(void)
+{
+    struct process *self = current_proc;
+    uint64_t end, now, due;
+    uint32_t irq;
+
+    if (!self->cgroup_throttle) {
+        return 0;
+    }
+    irq = sched_lock_take();
+    end = throttle_end(cgroup_member(self));
+    self->cgroup_throttle = 0;
+    sched_lock_give(irq);
+    now = (uint64_t)rtc_monotonic_ns();
+    if (end <= now) {
+        return 0;
+    }
+    due = tick_count() + tick_div64(end - now, TICK_NS, NULL) + 1u;
+    self->wakeup_tick = due;
+    (void)wq_wait_event_killable(&throttle_wq, throttle_over, &due, "throttle_cfs_rq");
+    self->wakeup_tick = 0;
+    return 1;
+}
+
+/** cpu.weight. */
+static int32_t weight_read(struct cgroup *group, void *state, void *buf, uint32_t count,
+                           uint64_t offset)
+{
+    struct ctl_text t;
+
+    (void)group;
+    ctl_text_init(&t, buf, count, offset);
+    ctl_num(&t, ((struct cpu_state *)state)->weight);
+    ctl_put(&t, "\n");
+    return (int32_t)t.used;
+}
+
+/** Give the scheduler's group of `group` the share its weight, or its
+ * idleness, calls for, as Linux's sched_group_set_shares and
+ * sched_group_set_idle, and move the threads below it to their groups. */
+static void cpu_apply(struct cgroup *group, struct cpu_state *s)
+{
+    if (s->tg) {
+        tg_set_shares(s->tg, s->idle ? CPU_IDLE_SHARES : (s->weight * NICE_0_LOAD + 50u) / 100u);
+    }
+    cpu_resync(group);
+}
+
+/** Set cpu.weight, 1 to 10000, which scales nice 0's weight by a hundredth
+ * each, as Linux's sched_weight_from_cgroup. The root has none. */
+static int32_t weight_write(struct cgroup *group, void *state, const void *buf, uint32_t count)
+{
+    struct cpu_state *s = state;
+    long long v;
+
+    if (!cgroup_parent(group) || k_strtoll(buf, count, &v) || v < 1 || v > CPU_WEIGHT_MAX) {
+        return -EINVAL;
+    }
+    s->weight = (uint32_t)v;
+    cpu_apply(group, s);
+    return (int32_t)count;
+}
+
+/** The nice level whose weight is nearest `weight` in cpu.weight's units,
+ * as Linux's cpu_weight_nice_read. */
+static int weight_nice(uint32_t weight)
+{
+    unsigned long shares = (weight * NICE_0_LOAD + 50u) / 100u;
+    int nice = 19, i;
+
+    for (i = 0; i < 40; i++) {
+        if (sched_prio_to_weight[i] <= shares) {
+            nice = i - 20;
+            if (i > 0 && sched_prio_to_weight[i - 1] - shares < shares - sched_prio_to_weight[i]) {
+                nice = i - 21;
+            }
+            break;
+        }
+    }
+    return nice;
+}
+
+/** cpu.weight.nice. */
+static int32_t nice_read(struct cgroup *group, void *state, void *buf, uint32_t count,
+                         uint64_t offset)
+{
+    struct ctl_text t;
+    int nice = weight_nice(((struct cpu_state *)state)->weight);
+
+    (void)group;
+    ctl_text_init(&t, buf, count, offset);
+    if (nice < 0) {
+        ctl_put(&t, "-");
+    }
+    ctl_num(&t, (uint64_t)(nice < 0 ? -nice : nice));
+    ctl_put(&t, "\n");
+    return (int32_t)t.used;
+}
+
+/** Set cpu.weight.nice, -20 to 19, as the weight of that nice level, as
+ * Linux's cpu_weight_nice_write. */
+static int32_t nice_write(struct cgroup *group, void *state, const void *buf, uint32_t count)
+{
+    struct cpu_state *s = state;
+    long long v;
+    uint32_t w;
+
+    if (!cgroup_parent(group) || k_strtoll(buf, count, &v) || v < -20 || v > 19) {
+        return -EINVAL;
+    }
+    w = (uint32_t)((sched_prio_to_weight[v + 20] * 100u + NICE_0_LOAD / 2u) / NICE_0_LOAD);
+    s->weight = w < 1u ? 1u : w;
+    cpu_apply(group, s);
+    return (int32_t)count;
+}
+
+/** cpu.idle. */
+static int32_t idle_read(struct cgroup *group, void *state, void *buf, uint32_t count,
+                         uint64_t offset)
+{
+    struct ctl_text t;
+
+    (void)group;
+    ctl_text_init(&t, buf, count, offset);
+    ctl_num(&t, ((struct cpu_state *)state)->idle);
+    ctl_put(&t, "\n");
+    return (int32_t)t.used;
+}
+
+/** Set cpu.idle, 0 or 1: an idle group has the least share. */
+static int32_t idle_write(struct cgroup *group, void *state, const void *buf, uint32_t count)
+{
+    struct cpu_state *s = state;
+    long long v;
+
+    if (!cgroup_parent(group) || k_strtoll(buf, count, &v) || v < 0 || v > 1) {
+        return -EINVAL;
+    }
+    s->idle = (uint32_t)v;
+    cpu_apply(group, s);
+    return (int32_t)count;
+}
+
+/** cpu.max: the quota in microseconds, or "max", and the period. */
+static int32_t max_read(struct cgroup *group, void *state, void *buf, uint32_t count,
+                        uint64_t offset)
+{
+    struct cpu_state *s = state;
+    struct ctl_text t;
+
+    (void)group;
+    ctl_text_init(&t, buf, count, offset);
+    if (s->quota_ns == CTL_MAX) {
+        ctl_put(&t, "max");
+    } else {
+        ctl_num(&t, tick_div64(s->quota_ns, 1000u, NULL));
+    }
+    ctl_put(&t, " ");
+    ctl_num(&t, s->period_us);
+    ctl_put(&t, "\n");
+    return (int32_t)t.used;
+}
+
+/** Split a cpu.max record into its words: the first ends at a space, a
+ * newline or the end; the second, if any, ends at a newline or the end.
+ * Returns the number of words, or -EINVAL for a malformed record. */
+static int max_words(const char *s, uint32_t len, uint32_t *first, uint32_t *second_at,
+                     uint32_t *second)
+{
+    uint32_t i = 0, j;
+
+    if (len && s[len - 1] == '\n') {
+        len--;
+    }
+    while (i < len && s[i] != ' ') {
+        i++;
+    }
+    *first = i;
+    if (i == len) {
+        return i ? 1 : -EINVAL;
+    }
+    for (j = i + 1; j < len && s[j] != ' '; j++) {
+    }
+    if (j != len || j == i + 1 || i == 0) {
+        return -EINVAL;
+    }
+    *second_at = i + 1;
+    *second = len - i - 1;
+    return 2;
+}
+
+/** Set cpu.max, "QUOTA [PERIOD]" in microseconds or "max [PERIOD]", with
+ * a period of 1 ms to 1 s and a quota of at least 1 ms, as Linux's
+ * cpu_max_write and tg_set_cfs_bandwidth take them; a period left out
+ * stays as it was. The next charge judges the group by the new values. */
+static int32_t max_write(struct cgroup *group, void *state, const void *buf, uint32_t count)
+{
+    struct cpu_state *s = state;
+    const char *text = buf;
+    uint32_t first = 0, at = 0, second = 0, irq;
+    uint64_t quota, period = s->period_us;
+    int words = max_words(text, count, &first, &at, &second);
+
+    if (!cgroup_parent(group) || words < 0 || ctl_parse_max(text, first, &quota)) {
+        return -EINVAL;
+    }
+    if (words == 2 && (ctl_parse_max(text + at, second, &period) || period == CTL_MAX)) {
+        return -EINVAL;
+    }
+    if (period < CPU_PERIOD_MIN || period > CPU_PERIOD_MAX ||
+        (quota != CTL_MAX && quota < CPU_QUOTA_MIN)) {
+        return -EINVAL;
+    }
+    if (quota != CTL_MAX && quota > (CTL_MAX >> 10) / 1000u) {
+        return -EINVAL;
+    }
+    irq = sched_lock_take();
+    s->quota_ns = quota == CTL_MAX ? CTL_MAX : quota * 1000u;
+    s->period_us = (uint32_t)period;
+    s->period_end = 0;
+    s->used = 0;
+    s->throttled = 0;
+    sched_lock_give(irq);
+    cpu_resync(group);
+    return (int32_t)count;
+}
+
+static const struct cgroup_file cpu_files[] = {
+    {"cpu.idle", 0644, idle_read, idle_write},
+    {"cpu.max", 0644, max_read, max_write},
+    {"cpu.weight", 0644, weight_read, weight_write},
+    {"cpu.weight.nice", 0644, nice_read, nice_write},
+};
+
+static const struct cgroup_controller cpu_controller = {"cpu",
+                                                        cpu_files,
+                                                        sizeof(cpu_files) / sizeof(cpu_files[0]),
+                                                        sizeof(struct cpu_state),
+                                                        cpu_online,
+                                                        cpu_offline,
+                                                        NULL,
+                                                        NULL,
+                                                        cpu_fork,
+                                                        cpu_exit,
+                                                        NULL,
+                                                        cpu_attach,
+                                                        cpu_charge_time,
+                                                        NULL};
+
+int cpu_register(void)
+{
+    wait_queue_init_named(&throttle_wq, "throttle_wq");
+    return cgroup_register(&cpu_controller);
+}

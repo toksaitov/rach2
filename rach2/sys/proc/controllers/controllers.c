@@ -10,6 +10,7 @@
 #include "../../lib/kstring.h"
 #include "../../panic.h"
 #include "../../timer.h"
+#include "../process.h"
 
 void ctl_text_init(struct ctl_text *t, void *buf, uint32_t count, uint64_t offset)
 {
@@ -98,10 +99,19 @@ int ctl_parse_max(const char *s, uint32_t len, uint64_t *out)
     return 0;
 }
 
-/** Register each controller and its files. */
+/** The controllers' park at a thread's return to user mode: the freezer's
+ * first, then the CPU cap's (`signal_set_park`). */
+static int controllers_park(void)
+{
+    return freezer_park() || cpu_park();
+}
+
+/** Register each controller and its files, in Linux's order, and the
+ * park of the freezer and the CPU cap. */
 void controllers_start(void)
 {
-    if (pids_register() || memory_register()) {
+    if (cpu_register() || memory_register() || pids_register() || freezer_register()) {
         k_panic("controllers: cannot register");
     }
+    signal_set_park(controllers_park);
 }
