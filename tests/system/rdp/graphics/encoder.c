@@ -17,7 +17,7 @@
 
 #define WIDTH   66
 #define HEIGHT  34
-/* The AVC444 views' size: whole macroblocks, and for AVC444v2 a width that
+/* Coded size: whole macroblocks, and for AVC444v2 a width that
  * is a multiple of 32, at half of which its chroma view's V samples start. */
 #define PAD_W   80
 #define PAD_W_2 96

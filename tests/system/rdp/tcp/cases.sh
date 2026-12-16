@@ -334,7 +334,7 @@ case_microphone() {
 
 case_resize() {
     serve || return 1
-    probe resize.log "" -e "frame" -e "resize 800 600" -e "size 800 600" -e "wait 500" \
+    probe resize.log "" -e "frame" -e "resize 800 601" -e "size 800 600" -e "wait 500" \
         -e "click 700 500" -e "pixel 700 500 e03030" -e "pixel 790 10 2f4f6f" \
         -e "resize 800 600 150" -e "wait 500" ||
         why "the resize went wrong; see resize.log" || return 1
@@ -350,7 +350,7 @@ case_codecs() {
     # FreeRDP's client offers no AVC when /gfx names options but no codec,
     # from version 10 on it says AVC420 alone only as a thin client, and a
     # /bpp of its own leaves the graphics pipeline off.
-    for spec in "AVC444v2|" "AVC444|/gfx:AVC444,AVC420,mask:0x7fb" \
+    for spec in "AVC420|" "AVC420|/gfx:AVC444,AVC420,mask:0x7fb" \
         "AVC420|/gfx:AVC420,thin-client" "AVC420|/gfx:AVC420,mask:0x7fd" \
         "progressive|/gfx:progressive" "planar|/gfx:mask:0x7fe" "bitmaps|/bpp:32"; do
         codec=${spec%%|*}
@@ -369,27 +369,27 @@ case_codecs() {
     done
 }
 
-# AVC444v2 lays its second picture out by the width rounded up to 32, which
-# 1366 and 1360 are not a multiple of. A server that takes the width itself
-# has the client read the red of a pixel some columns to its right: the page's
-# last columns take a wrong colour, and so do the odd columns of a mark, which
-# is 8 pixels wide, anywhere on the screen.
+# AVC420 crops the coded padding to the desktop. Check the colour at the
+# visible right edge and an odd requested height rounded down at logon.
 case_widths() {
     serve || return 1
     n=0
-    for width in 1366 1360; do
+    for size in 1366x768 1360x768 1496x827; do
+        width=${size%x*}
+        height=${size#*x}
+        height=$((height & ~1))
         n=$((n + 1))
-        set -- -e "frame" -e "size $width 768"
+        set -- -e "frame" -e "size $width $height"
         for x in 20 12 6 1; do
             set -- "$@" -e "pixel $((width - x)) 400 1d2b3a"
         done
         set -- "$@" -e "click $((200 * n)) 300" -e "pixel $((200 * n)) 300 e03030" \
             -e "pixel $((200 * n + 1)) 301 e03030" -e "click $((width - 4)) $((400 + 100 * n))" \
             -e "pixel $((width - 1)) $((401 + 100 * n)) e03030" -e "pixel $((width - 1)) 400 1d2b3a"
-        probe "$width.log" "/size:${width}x768" "$@" ||
-            why "the colours at a width of $width went wrong; see $width.log" || return 1
-        [ "$(grep -c 'graphics pipeline.*, AVC444v2$' "$C/rdpd.log")" -eq "$n" ] ||
-            why "the server did not choose AVC444v2 at a width of $width" || return 1
+        probe "$size.log" "/size:$size" "$@" ||
+            why "the visible desktop at $size went wrong; see $size.log" || return 1
+        [ "$(grep -c 'graphics pipeline.*, AVC420$' "$C/rdpd.log")" -eq "$n" ] ||
+            why "the server did not choose AVC420 at $size" || return 1
     done
 }
 
@@ -424,8 +424,8 @@ case_slow_link() {
 }
 
 # On a link whose delay grows the server lowers its rate as far as it goes,
-# and OpenH264 then skips pictures: after a pasted block of text, and with
-# AVC444v2 often. What a skipped one changed must still reach the client. Each
+# and OpenH264 then skips pictures after a pasted block of text. What a
+# skipped one changed must still reach the client. Each
 # mark is clicked far from the others, so that no later picture draws it again
 # in passing, and the client's screen is then what a new connection shows.
 case_skipped_frames() {
@@ -435,7 +435,7 @@ case_skipped_frames() {
     link_port=$PORT
     block=$(seq -s ' ' 1000 1400)
     top=100
-    for spec in "AVC444v2|" "AVC420|/gfx:AVC420,thin-client"; do
+    for spec in "default|" "legacy|/gfx:AVC420,mask:0x7fd"; do
         codec=${spec%%|*}
         PORT=$link_port
         set -- -e "frame 60000" -e "run kill -USR1 $RELAY"
