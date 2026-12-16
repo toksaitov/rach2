@@ -60,6 +60,8 @@
       ],
       "assertions": [
         {"assertion_id": "names", "checks": "INIT offers the caching flags and a readahead of 128 KiB; a name and its attributes asked twice cost one LOOKUP and no GETATTR, an absent name one LOOKUP, a name valid for no time one each time, and a link's target one READLINK", "source": "scenario"},
+        {"assertion_id": "dotdot", "checks": "a directory's .. names the root, and a path through it the file, with no LOOKUP, though the daemon answers a LOOKUP of .. with ENOENT", "source": "scenario"},
+        {"assertion_id": "release", "checks": "a close returns while the daemon holds its RELEASE, whose late answer the kernel takes", "source": "scenario"},
         {"assertion_id": "pages", "checks": "a second read and one within the readahead cost no READ, nor does one after an open with FOPEN_KEEP_CACHE; a write reaches the kept page; a private and a shared mapping read it; and an open without the flag drops the pages", "source": "scenario"},
         {"assertion_id": "notifications", "checks": "STORE fills a page, RETRIEVE answers with the kept bytes, INVAL_INODE drops pages or attributes alone, a changed modification time drops pages under FUSE_AUTO_INVAL_DATA, INVAL_ENTRY and DELETE drop names, and an unknown node is ENOENT", "source": "scenario"},
         {"assertion_id": "readdirplus", "checks": "a listing of 300 names by READDIRPLUS keeps each with one reference and no LOOKUP, and FORGET gives every reference back once the daemon drops the names", "source": "scenario"},
