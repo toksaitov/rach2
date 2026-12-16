@@ -140,7 +140,7 @@ struct netdev;
 
 struct netns {
     struct ns_common c;
-    /* The namespace's own `lo` (netif_ns_lo), from the heap; NULL in the
+    /* The namespace's own `lo` (netif_lo_of), from the heap; NULL in the
      * first, whose interfaces are the machine's. */
     struct netdev *lo;
 };

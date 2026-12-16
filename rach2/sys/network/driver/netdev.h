@@ -575,7 +575,9 @@ void net_ns_return(void);
 struct netdev *netif_ns_lo(void);
 
 /** The `lo` of the network namespace `ns`: `netdev_loopback` for NULL, the
- * first, and the namespace's own otherwise. */
+ * first, and the namespace's own otherwise. That one has index 1, reaches
+ * 127/8 while it is up with an address, and is not among the machine's
+ * interfaces that `netdev_at` lists. */
 struct netdev *netif_lo_of(const struct netns *ns);
 
 /** Bring the namespace `lo` `nd` up or down. Up gives it 127.0.0.1/8 when it
@@ -588,13 +590,14 @@ int net_admin(void);
 
 /** The number of interfaces the caller sees, those of its network
  * namespace (`net_ns_here`): the cards, the interfaces registered since and
- * `lo` after them in the first; in another its interfaces but its `lo`,
- * which `netif_ns_lo` gives. The calls that list interfaces to a program
- * count them by this and take each from `netdev_seen_at`. */
+ * `lo` after them in the first; in another its interfaces and its own `lo`
+ * last. The calls that list interfaces to a program count them by this and
+ * take each from `netdev_seen_at`. */
 int netdev_seen_count(void);
 
 /** The caller's interface `n`, from 0, of the `netdev_seen_count`, in the
- * order `netdev_at` lists them; NULL past them. */
+ * order `netdev_at` lists them, a namespace's own `lo` last; NULL past
+ * them. */
 struct netdev *netdev_seen_at(int n);
 
 /** The caller's interface of index `index`: its namespace's `lo` for 1 in a
