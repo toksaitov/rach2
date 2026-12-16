@@ -32,7 +32,9 @@ static uint8_t eth_tx_frame[ETH_HDR_SIZE + ETH_MTU];
  * the header stands in for none, so the counts leave it out, and ARP is not
  * given what comes, as Linux's arp_rcv drops it on an IFF_NOARP device.
  * The frame is taken in its interface's network namespace, which `ip_ns`
- * names while it is given to ARP and IP.
+ * names while it is given to ARP and IP. A frame a bridge's port receives
+ * is offered to the port's packet sockets and given to the bridge, as
+ * Linux's rx_handler takes it.
  */
 /** Whether the frame at `data` was sent to `nd`'s own station address, or
  * came by an interface of IP datagrams, which has none (`ip_rx_to_host`). */
@@ -65,6 +67,14 @@ void ethernet_rx(struct netdev *nd, const uint8_t *data, uint16_t len)
     nd->rx_bytes += nd->l3 ? (uint32_t)(len - ETH_HDR_SIZE) : len;
 
     etype = (uint16_t)(((uint16_t)data[12] << 8) | data[13]);
+    if (nd->master) {
+        if (etype == ETH_TYPE_PAE || etype == ETH_TYPE_ARP || etype == ETH_TYPE_IP ||
+            etype == ETH_TYPE_IPV6) {
+            packet_rx(nd, etype, data, len);
+        }
+        nd->master->link_kind->port_rx(nd->master, nd, data, len);
+        return;
+    }
     ns = ip_ns;
     ip_ns = nd->ns;
 
@@ -118,40 +128,49 @@ void ethernet_rx(struct netdev *nd, const uint8_t *data, uint16_t len)
 int ethernet_tx(struct netdev *out, const uint8_t *dst_mac, uint16_t ethertype,
                 const uint8_t *payload, uint16_t plen)
 {
-    uint16_t total;
-    int inet = ethertype == ETH_TYPE_IP || ethertype == ETH_TYPE_ARP || ethertype == ETH_TYPE_IPV6;
-
     if (!out) {
         return NETDEV_TX_DROPPED;
     }
-
-    if (plen > ETH_MTU || (inet && plen > out->mtu)) {
+    if (plen > ETH_MTU) {
         klog(KLOG_WARN, "eth", "tx: payload of %d bytes is too large, dropped", (int)plen);
         out->tx_dropped++;
         return ETHERNET_TX_TOOLONG;
     }
-    if (!out->up && inet) {
-        out->tx_dropped++;
-        return NETDEV_TX_DROPPED;
-    }
-    if (!netdev_running(out)) {
-        out->tx_dropped++;
-        return NETDEV_TX_DROPPED;
-    }
-
     k_memcpy(eth_tx_frame, dst_mac, 6);
     k_memcpy(eth_tx_frame + 6, out->mac, 6);
     eth_tx_frame[12] = (uint8_t)(ethertype >> 8);
     eth_tx_frame[13] = (uint8_t)(ethertype & 0xFF);
     k_memcpy(eth_tx_frame + ETH_HDR_SIZE, payload, plen);
+    return ethernet_tx_frame(out, eth_tx_frame, (uint16_t)(ETH_HDR_SIZE + plen));
+}
 
-    total = (uint16_t)(ETH_HDR_SIZE + plen);
-    if (netdev_tx(out, eth_tx_frame, total) != NETDEV_TX_OK) {
+int ethernet_tx_frame(struct netdev *out, const uint8_t *frame, uint16_t len)
+{
+    uint16_t ethertype, plen;
+    int inet;
+
+    if (len < ETH_HDR_SIZE || len > ETH_HDR_SIZE + ETH_MTU) {
+        out->tx_dropped++;
+        return len < ETH_HDR_SIZE ? NETDEV_TX_DROPPED : ETHERNET_TX_TOOLONG;
+    }
+    ethertype = (uint16_t)(((uint16_t)frame[12] << 8) | frame[13]);
+    plen = (uint16_t)(len - ETH_HDR_SIZE);
+    inet = ethertype == ETH_TYPE_IP || ethertype == ETH_TYPE_ARP || ethertype == ETH_TYPE_IPV6;
+    if (inet && plen > out->mtu) {
+        klog(KLOG_WARN, "eth", "tx: payload of %d bytes is too large, dropped", (int)plen);
+        out->tx_dropped++;
+        return ETHERNET_TX_TOOLONG;
+    }
+    if ((!out->up && inet) || !netdev_running(out)) {
+        out->tx_dropped++;
+        return NETDEV_TX_DROPPED;
+    }
+    if (netdev_tx(out, frame, len) != NETDEV_TX_OK) {
         out->tx_dropped++;
         return NETDEV_TX_DROPPED;
     }
     out->tx_packets++;
-    out->tx_bytes += out->l3 ? plen : total;
+    out->tx_bytes += out->l3 ? plen : len;
     return NETDEV_TX_OK;
 }
 

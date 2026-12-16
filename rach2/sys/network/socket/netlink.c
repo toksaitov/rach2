@@ -101,42 +101,45 @@
 #define NETLINK_EXT_ACK         11
 
 /* Attributes of a link, an address and a route. */
-#define IFLA_ADDRESS        1
-#define IFLA_BROADCAST      2
-#define IFLA_IFNAME         3
-#define IFLA_MTU            4
-#define IFLA_STATS          7
-#define IFLA_OPERSTATE      16
-#define IFLA_LINKMODE       17
-#define IFLA_STATS64        23
-#define IFLA_LINKINFO       18
-#define IFLA_NET_NS_PID     19
-#define IFLA_NET_NS_FD      28
-#define IFLA_INFO_KIND      1
-#define IFLA_INFO_DATA      2
-#define IFA_ADDRESS         1
-#define IFA_LOCAL           2
-#define IFA_LABEL           3
-#define IFA_BROADCAST       4
-#define IFA_CACHEINFO       6
-#define IFA_FLAGS           8
-#define IFA_RT_PRIORITY     9
-#define IFA_F_NOPREFIXROUTE 0x200u
-#define IFA_PROTO           11
-#define RTA_DST             1
-#define RTA_OIF             4
-#define RTA_GATEWAY         5
-#define RTA_PREFSRC         7
-#define RTA_PRIORITY        6
-#define RTA_CACHEINFO       12
-#define RTA_TABLE           15
-#define RTA_MARK            16
-#define RTA_PREF            20
-#define NDA_DST             1
-#define NDA_LLADDR          2
-#define NDA_IFINDEX         8
-#define NTF_PROXY           0x08u
-#define NTF_ROUTER          0x80u
+#define IFLA_ADDRESS         1
+#define IFLA_BROADCAST       2
+#define IFLA_IFNAME          3
+#define IFLA_MTU             4
+#define IFLA_LINK            5
+#define IFLA_MASTER          10
+#define IFLA_STATS           7
+#define IFLA_OPERSTATE       16
+#define IFLA_LINKMODE        17
+#define IFLA_STATS64         23
+#define IFLA_LINKINFO        18
+#define IFLA_NET_NS_PID      19
+#define IFLA_NET_NS_FD       28
+#define IFLA_INFO_KIND       1
+#define IFLA_INFO_DATA       2
+#define IFLA_INFO_SLAVE_KIND 4
+#define IFA_ADDRESS          1
+#define IFA_LOCAL            2
+#define IFA_LABEL            3
+#define IFA_BROADCAST        4
+#define IFA_CACHEINFO        6
+#define IFA_FLAGS            8
+#define IFA_RT_PRIORITY      9
+#define IFA_F_NOPREFIXROUTE  0x200u
+#define IFA_PROTO            11
+#define RTA_DST              1
+#define RTA_OIF              4
+#define RTA_GATEWAY          5
+#define RTA_PREFSRC          7
+#define RTA_PRIORITY         6
+#define RTA_CACHEINFO        12
+#define RTA_TABLE            15
+#define RTA_MARK             16
+#define RTA_PREF             20
+#define NDA_DST              1
+#define NDA_LLADDR           2
+#define NDA_IFINDEX          8
+#define NTF_PROXY            0x08u
+#define NTF_ROUTER           0x80u
 
 /* Attributes of an interface's configuration, and the indexes Linux gives
  * the configuration of all interfaces and the default for new ones. */
@@ -1038,6 +1041,39 @@ static uint8_t linkmode(const struct netdev *nd)
 }
 
 /**
+ * Append to `msg` what `nd`'s kind of link makes of it, as Linux's
+ * rtnl_fill_ifinfo does: IFLA_LINK, the index of a veth's peer; IFLA_MASTER,
+ * that of the bridge it is a port of; and IFLA_LINKINFO with the kind's name
+ * in IFLA_INFO_KIND and its bridge's in IFLA_INFO_SLAVE_KIND, each a string
+ * with its NUL. Nothing for an interface no kind made and no bridge holds.
+ */
+static void link_kind_attrs(uint8_t *msg, const struct netdev *nd)
+{
+    const struct netdev *peer = nd->link_kind && nd->link_kind->peer ? nd->link_kind->peer(nd) : 0;
+    uint8_t info[4 + 2 * (4 + NETDEV_NAME_SIZE)];
+
+    if (peer) {
+        msg_attr32(msg, IFLA_LINK, (uint32_t)peer->index);
+    }
+    if (nd->master) {
+        msg_attr32(msg, IFLA_MASTER, (uint32_t)nd->master->index);
+    }
+    if (!nd->link_kind && !nd->master) {
+        return;
+    }
+    put32(info, 4);
+    if (nd->link_kind) {
+        msg_attr(info, IFLA_INFO_KIND, nd->link_kind->kind,
+                 (uint16_t)(k_strlen(nd->link_kind->kind) + 1));
+    }
+    if (nd->master) {
+        msg_attr(info, IFLA_INFO_SLAVE_KIND, nd->master->link_kind->kind,
+                 (uint16_t)(k_strlen(nd->master->link_kind->kind) + 1));
+    }
+    msg_attr(msg, IFLA_LINKINFO, info + 4, (uint16_t)(get32(info) - 4));
+}
+
+/**
  * Append the message of the link `nd`, with `flags`. IFF_UP is `nd`'s own
  * state, as an administrator left it; IFF_RUNNING, IFF_LOWER_UP and the
  * operational state up also need its card to report its link up
@@ -1080,6 +1116,7 @@ static void link_msg(struct nl_build *b, const struct netdev *nd, uint16_t flags
     msg_attr32(msg, IFLA_MTU, nd->mtu);
     msg_attr(msg, IFLA_OPERSTATE, &oper, 1);
     msg_attr(msg, IFLA_LINKMODE, &mode, 1);
+    link_kind_attrs(msg, nd);
     lock = net_lock();
     v[0] = nd->rx_packets;
     v[1] = nd->tx_packets;
@@ -2406,27 +2443,125 @@ static int32_t link_ns_asked(const uint8_t *req, uint32_t body, const struct net
     return rc ? rc : 1;
 }
 
+/** Whether the six bytes at `mac` are a unicast station address, neither a
+ * group's nor all zeros, as Linux's is_valid_ether_addr has it. */
+static int mac_unicast(const uint8_t *mac)
+{
+    return !(mac[0] & 1u) && (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) != 0;
+}
+
+/**
+ * The station address a link change's IFLA_ADDRESS gives `nd`, in `*mac`,
+ * NULL when it has none or `nd` is no kind's, a card's or a TUN's or TAP's,
+ * whose address stays. Returns 0, -EINVAL for an attribute not six bytes
+ * long, or -EADDRNOTAVAIL for a group's address or all zeros, as Linux's
+ * eth_prepare_mac_addr_change refuses them.
+ */
+static int32_t link_mac_asked(const uint8_t *req, uint32_t body, const struct netdev *nd,
+                              const uint8_t **mac)
+{
+    uint16_t len;
+
+    *mac = nd->link_kind ? req_attr(req, body, 16, IFLA_ADDRESS, &len) : 0;
+    if (*mac && len != 6) {
+        return -EINVAL;
+    }
+    return *mac && !mac_unicast(*mac) ? -EADDRNOTAVAIL : 0;
+}
+
+/* What a link change sets after its move and its name, each NULL when the
+ * request does not ask: the station address, the MTU, and IFLA_MASTER with
+ * the bridge it names, NULL for 0. */
+struct link_set {
+    const uint8_t *mac, *mtu, *master_attr;
+    struct netdev *master;
+};
+
+/** Read and check a link change's IFLA_ADDRESS, IFLA_MTU and IFLA_MASTER for
+ * `nd` into `*s`. Returns 0, -EINVAL for an MTU out of `nd`'s range, one
+ * not four bytes long or an IFLA_MASTER that names no interface of the
+ * caller's, or `link_mac_asked`'s error. */
+static int32_t link_set_asked(const uint8_t *req, uint32_t body, const struct netdev *nd,
+                              struct link_set *s)
+{
+    uint16_t len;
+    int32_t rc;
+    const uint8_t *m;
+
+    s->master = 0;
+    s->mtu = req_attr(req, body, 16, IFLA_MTU, &len);
+    if (s->mtu && (len != 4 || !netdev_mtu_ok(nd, get32(s->mtu)))) {
+        return -EINVAL;
+    }
+    rc = link_mac_asked(req, body, nd, &s->mac);
+    if (rc) {
+        return rc;
+    }
+    m = req_attr(req, body, 16, IFLA_MASTER, &len);
+    s->master_attr = m;
+    if (m && (len != 4 || (get32(m) && !(s->master = netdev_seen_by_index((int)get32(m)))))) {
+        return -EINVAL;
+    }
+    return 0;
+}
+
+/** Give `nd` what `s` and the request `req` ask, in Linux's order: the
+ * station address, the MTU, up or down by IFF_UP in the change mask, and
+ * the bridge. Returns 0, or the error of `netconf_set_up` or
+ * `netdev_set_master`. */
+static int32_t link_set_apply(const uint8_t *req, struct netdev *nd, const struct link_set *s)
+{
+    int32_t rc = 0;
+
+    if (s->mac) {
+        k_memcpy(nd->mac, s->mac, 6);
+        nd->mac_set = 1;
+        netdev_port_changed(nd);
+    }
+    if (s->mtu) {
+        netdev_set_mtu(nd, get32(s->mtu));
+    }
+    if (get32(req + NLMSG_HDRLEN + 12) & IFF_UP) {
+        int up = (get32(req + NLMSG_HDRLEN + 8) & IFF_UP) != 0;
+
+        if (ns_lo(nd)) {
+            netif_ns_lo_set_up(nd, up);
+        } else {
+            rc = netconf_set_up(nd, up);
+        }
+    }
+    if (!rc && s->master_attr) {
+        rc = netdev_set_master(nd, s->master);
+    }
+    return rc;
+}
+
 /** RTM_NEWLINK and RTM_SETLINK: first a move to the network namespace of
  * IFLA_NET_NS_PID or IFLA_NET_NS_FD (`link_ns_asked`, `netdev_move`), then
  * a new name by IFLA_IFNAME when the request finds the interface by its
  * index (`netdev_rename`), as Linux's do_setlink moves and renames before
- * the rest; up or down by IFF_UP in the change mask, an MTU by IFLA_MTU
- * (`netdev_set_mtu`), a link mode by IFLA_LINKMODE and an operstate by
- * IFLA_OPERSTATE (`link_policy_asked`). The request is checked whole before
- * anything changes, but for the move and the name, whose refusal changes
- * nothing either. Returns 0, -ENODEV for no such interface, -EINVAL for an
+ * the rest; a station address by IFLA_ADDRESS on a kind's interface
+ * (`link_mac_asked`), an MTU by IFLA_MTU (`netdev_set_mtu`), up or down by
+ * IFF_UP in the change mask, a bridge to join, or none for 0, by IFLA_MASTER
+ * (`netdev_set_master`), a link mode by IFLA_LINKMODE and an operstate by
+ * IFLA_OPERSTATE (`link_policy_asked`), in Linux's order. The request is
+ * checked whole before anything changes, but for the move, the name and the
+ * bridge, whose refusal changes nothing either. Returns 0, -ENODEV for no
+ * such interface, -EINVAL for an
  * MTU out of the interface's range or an IFLA_MTU not four bytes long,
  * -EOPNOTSUPP for the machine's `lo` taken down, since it is always up, and
- * the errors of `link_ns_asked`, `netdev_move`, `link_policy_asked` and
- * `netdev_rename`. A namespace's `lo` goes up and down
+ * an IFLA_MASTER that names no interface, and the errors of
+ * `link_ns_asked`, `netdev_move`, `link_mac_asked`, `link_policy_asked`,
+ * `netdev_rename` and `netdev_set_master`. A namespace's `lo` goes up and down
  * (`netif_ns_lo_set_up`). */
 static int32_t link_change(const uint8_t *req, uint32_t body)
 {
     struct netdev *nd = body >= 16 ? link_asked(req, body) : 0;
     const struct netns *to = 0;
     uint16_t len;
-    const uint8_t *a, *mtu, *mode, *oper;
+    const uint8_t *a, *mode, *oper;
     struct link_policy *policy;
+    struct link_set set;
     int32_t rc, move;
 
     if (!nd) {
@@ -2436,9 +2571,9 @@ static int32_t link_change(const uint8_t *req, uint32_t body)
     if (move < 0) {
         return move;
     }
-    mtu = req_attr(req, body, 16, IFLA_MTU, &len);
-    if (mtu && (len != 4 || !netdev_mtu_ok(nd, get32(mtu)))) {
-        return -EINVAL;
+    rc = link_set_asked(req, body, nd, &set);
+    if (rc) {
+        return rc;
     }
     a = req_attr(req, body, 16, IFLA_IFNAME, &len);
     if (a && (get32(req + NLMSG_HDRLEN + 4) == 0 ||
@@ -2459,20 +2594,9 @@ static int32_t link_change(const uint8_t *req, uint32_t body)
     if (a && (rc = netdev_rename(nd, (const char *)a, len)) != 0) {
         return rc;
     }
-    if (mtu) {
-        netdev_set_mtu(nd, get32(mtu));
-    }
-    if (get32(req + NLMSG_HDRLEN + 12) & IFF_UP) {
-        int up = (get32(req + NLMSG_HDRLEN + 8) & IFF_UP) != 0;
-
-        if (ns_lo(nd)) {
-            netif_ns_lo_set_up(nd, up);
-        } else {
-            rc = netconf_set_up(nd, up);
-            if (rc) {
-                return rc;
-            }
-        }
+    rc = link_set_apply(req, nd, &set);
+    if (rc) {
+        return rc;
     }
     if (policy) {
         link_policy_set(nd, policy, mode, oper);
@@ -2970,10 +3094,7 @@ static int32_t neigh_change(const uint8_t *req, uint16_t type, uint32_t body)
     return v6 ? nd6_set(nd, ip6, mac, permanent) : arp_set(nd, ip, mac, permanent);
 }
 
-/** The attribute `type` among the `len` bytes of attributes at `at`, its
- * type's NLA_F_NESTED bit aside, with its payload's length in `*alen`; NULL
- * when there is none. */
-static const uint8_t *nested_attr(const uint8_t *at, uint32_t len, uint16_t type, uint16_t *alen)
+const uint8_t *netlink_attr(const uint8_t *at, uint32_t len, uint16_t type, uint16_t *alen)
 {
     const uint8_t *end = at + len;
 
@@ -2992,35 +3113,125 @@ static const uint8_t *nested_attr(const uint8_t *at, uint32_t len, uint16_t type
     return 0;
 }
 
+/** The four-byte attribute `type` among the `len` bytes at `at` into `*v`:
+ * 1, 0 when there is none, or -EINVAL for one of another length. */
+static int attr_u32(const uint8_t *at, uint32_t len, uint16_t type, uint32_t *v)
+{
+    uint16_t alen;
+    const uint8_t *a = netlink_attr(at, len, type, &alen);
+
+    if (!a) {
+        return 0;
+    }
+    if (alen != 4) {
+        return -EINVAL;
+    }
+    *v = get32(a);
+    return 1;
+}
+
+int netlink_link_args(const uint8_t *ifi, uint32_t len, struct netdev_link_args *a)
+{
+    const uint8_t *at = ifi + 16;
+    uint32_t n, v = 0;
+    uint16_t alen;
+    int32_t rc, by_fd;
+
+    k_memset(a, 0, sizeof(*a));
+    a->ns = net_ns_here();
+    if (len < 16) {
+        return -EINVAL;
+    }
+    n = len - 16;
+    a->flags = get32(ifi + 8);
+    a->change = get32(ifi + 12);
+    a->name = (const char *)netlink_attr(at, n, IFLA_IFNAME, &alen);
+    a->name_len = a->name ? alen : 0;
+    a->mac = netlink_attr(at, n, IFLA_ADDRESS, &alen);
+    if (a->mac && alen != 6) {
+        return -EINVAL;
+    }
+    if (a->mac && !mac_unicast(a->mac)) {
+        return -EADDRNOTAVAIL;
+    }
+    if ((rc = attr_u32(at, n, IFLA_MTU, &a->mtu)) < 0 ||
+        (rc && (a->mtu < NETDEV_ETH_MTU_MIN || a->mtu > NETDEV_ETH_MTU_MAX))) {
+        return -EINVAL;
+    }
+    if ((rc = attr_u32(at, n, IFLA_MASTER, &v)) < 0) {
+        return rc;
+    }
+    a->master = (int)v;
+    by_fd = 0;
+    rc = attr_u32(at, n, IFLA_NET_NS_PID, &v);
+    if (rc == 0) {
+        rc = attr_u32(at, n, IFLA_NET_NS_FD, &v);
+        by_fd = 1;
+    }
+    if (rc < 0) {
+        return rc;
+    }
+    return rc ? net_ns_named(by_fd, v, &a->ns) : 0;
+}
+
 /**
  * RTM_NEWLINK with NLM_F_CREATE for an interface there is not: make it by
  * the kind its IFLA_LINKINFO names in IFLA_INFO_KIND, through the kind's
- * registration (`netdev_link_kind_find`), with the name of its IFLA_IFNAME,
- * none when it has none, and its IFLA_INFO_DATA, in the caller's network
- * namespace. Returns the kind's result, or -EOPNOTSUPP for no kind or one
- * not registered, as Linux answers an unknown device type.
+ * registration (`netdev_link_kind_find`), as the request's attributes ask
+ * (`netlink_link_args`), with its IFLA_INFO_DATA; then join it to the
+ * bridge of IFLA_MASTER, in its own namespace, and bring it up when the
+ * flags ask, as Linux's rtnl_newlink, removing it again when either fails.
+ * Returns 0, -EOPNOTSUPP for no kind or one not registered, as Linux
+ * answers an unknown device type, -EINVAL for an IFLA_MASTER that names no
+ * interface, or the error of `netlink_link_args`, the kind,
+ * `netdev_set_master` or `netconf_set_up`.
  */
 static int32_t link_create(const uint8_t *req, uint32_t body)
 {
     const uint8_t *attrs = req + NLMSG_HDRLEN + 16;
-    const uint8_t *info, *kind_name, *data, *name;
-    uint16_t info_len = 0, kind_len = 0, data_len = 0, name_len = 0;
+    const uint8_t *info, *kind_name, *data;
+    uint16_t info_len = 0, kind_len = 0, data_len = 0;
     const struct netdev_link_kind *kind = 0;
+    struct netdev_link_args a;
+    struct netdev *nd = 0, *master = 0;
+    int32_t rc;
 
     if (body < 16) {
         return -EINVAL;
     }
-    info = nested_attr(attrs, body - 16, IFLA_LINKINFO, &info_len);
-    kind_name = info ? nested_attr(info, info_len, IFLA_INFO_KIND, &kind_len) : 0;
+    info = netlink_attr(attrs, body - 16, IFLA_LINKINFO, &info_len);
+    kind_name = info ? netlink_attr(info, info_len, IFLA_INFO_KIND, &kind_len) : 0;
     if (kind_name) {
         kind = netdev_link_kind_find((const char *)kind_name, kind_len);
     }
     if (!kind) {
         return -EOPNOTSUPP;
     }
-    data = nested_attr(info, info_len, IFLA_INFO_DATA, &data_len);
-    name = nested_attr(attrs, body - 16, IFLA_IFNAME, &name_len);
-    return kind->newlink((const char *)name, name ? name_len : 0, data, data ? data_len : 0);
+    rc = netlink_link_args(req + NLMSG_HDRLEN, body, &a);
+    if (rc) {
+        return rc;
+    }
+    if (a.master) {
+        master = netdev_by_index(a.master);
+        if (!master || master->ns != a.ns) {
+            return -EINVAL;
+        }
+    }
+    data = netlink_attr(info, info_len, IFLA_INFO_DATA, &data_len);
+    rc = kind->newlink(&a, data, data ? data_len : 0, &nd);
+    if (rc) {
+        return rc;
+    }
+    if (master) {
+        rc = netdev_set_master(nd, master);
+    }
+    if (!rc && netdev_link_args_up(&a)) {
+        rc = netconf_set_up(nd, 1);
+    }
+    if (rc && kind->dellink) {
+        (void)kind->dellink(nd);
+    }
+    return rc;
 }
 
 /** RTM_DELLINK: remove the interface the request names by its kind's

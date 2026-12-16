@@ -21,6 +21,7 @@
 #include "virtio_net.h"
 #include "../net.h"
 #include "../netconf.h"
+#include "../netif.h"
 #include "../arp/arp.h"
 #include "../ip6/ip6.h"
 #include "../ip6/mld6.h"
@@ -36,6 +37,7 @@
 #include "../../klog.h"
 #include "../../lib/kstring.h"
 #include "../../lib/kerrno.h"
+#include "../../lib/krandom.h"
 #include "../../mm/kheap.h"
 #include "../../pci.h"
 #include "../../timer.h"
@@ -526,6 +528,8 @@ int netdev_set_mtu(struct netdev *nd, uint32_t mtu)
         klog(KLOG_INFO, "net", "%s: mtu: %d", nd->name, (int)mtu);
     }
     nd->mtu = mtu;
+    nd->mtu_set = 1;
+    netdev_port_changed(nd);
     return 0;
 }
 
@@ -775,6 +779,9 @@ static void strip(struct netdev *nd)
 {
     int n, count;
 
+    if (nd->master) {
+        (void)netdev_set_master(nd, 0);
+    }
     (void)netconf_set_up(nd, 0);
     drop_addresses(nd);
     arp_forget_dev(nd);
@@ -792,6 +799,7 @@ static void strip(struct netdev *nd)
     }
     ip6_forget_dev(nd);
     packet_dev_gone(nd->index);
+    ip_loop_dev_gone(nd);
 }
 
 void netdev_withdraw(struct netdev *nd)
@@ -1213,4 +1221,129 @@ int netdev_register_link_kind(const struct netdev_link_kind *kind)
     }
     link_kinds[nlink_kinds++] = kind;
     return 0;
+}
+
+/** Name `nd` `kind` and the least number from 0 that no other interface of
+ * its namespace has after it, as Linux's dev_alloc_name fills "veth%d".
+ * Returns 0, -EINVAL for a kind's name too long to take two digits, or
+ * -ENFILE when none up to 99 is free. */
+static int name_free(struct netdev *nd, const char *kind)
+{
+    uint32_t len = (uint32_t)k_strlen(kind);
+    int n;
+
+    if (len + 2 >= sizeof(nd->name)) {
+        return -EINVAL;
+    }
+    for (n = 0; n < 100; n++) {
+        k_memset(nd->name, 0, sizeof(nd->name));
+        k_memcpy(nd->name, kind, len);
+        if (n >= 10) {
+            nd->name[len] = (char)('0' + n / 10);
+            nd->name[len + 1] = (char)('0' + n % 10);
+        } else {
+            nd->name[len] = (char)('0' + n);
+        }
+        if (!netdev_by_name_in(nd->ns, nd->name)) {
+            return 0;
+        }
+    }
+    return -ENFILE;
+}
+
+int netdev_link_register(struct netdev *nd, const struct netdev_link_kind *kind,
+                         const struct netdev_link_args *a)
+{
+    uint32_t len = a->name_len;
+    int rc;
+
+    nd->ns = a->ns;
+    nd->link_kind = kind;
+    nd->pci_key = -1;
+    nd->mtu = a->mtu ? a->mtu : NETDEV_ETH_MTU_MAX;
+    nd->mtu_set = a->mtu != 0;
+    nd->mac_set = a->mac != 0;
+    if (a->mac) {
+        k_memcpy(nd->mac, a->mac, 6);
+    } else {
+        krandom_bytes(nd->mac, 6);
+        nd->mac[0] = (uint8_t)((nd->mac[0] & 0xfeu) | 0x02u);
+    }
+    while (a->name && len > 0 && a->name[len - 1] == '\0') {
+        len--;
+    }
+    if (!a->name) {
+        rc = name_free(nd, kind->kind);
+        if (rc) {
+            return rc;
+        }
+    } else if (!netdev_name_ok(a->name, len)) {
+        return -EINVAL;
+    } else {
+        k_memset(nd->name, 0, sizeof(nd->name));
+        k_memcpy(nd->name, a->name, len);
+        if (netdev_by_name_in(nd->ns, nd->name)) {
+            return -EEXIST;
+        }
+    }
+    rc = netdev_register(nd);
+    if (rc == 0) {
+        klog(KLOG_INFO, "net", "%s: made: %s", nd->name, kind->kind);
+    }
+    return rc;
+}
+
+int netdev_link_args_up(const struct netdev_link_args *a)
+{
+    return (a->flags & IFF_UP) && (a->change == 0 || (a->change & IFF_UP));
+}
+
+/** Whether `nd` is an interface of a kind that takes ports, a bridge. */
+static int takes_ports(const struct netdev *nd)
+{
+    return nd && nd->link_kind && nd->link_kind->enslave;
+}
+
+int netdev_set_master(struct netdev *port, struct netdev *master)
+{
+    struct netdev *was = port->master;
+    int rc;
+
+    if (master == was) {
+        return 0;
+    }
+    if (master && !takes_ports(master)) {
+        return -EOPNOTSUPP;
+    }
+    if (master && (port == master || takes_ports(port))) {
+        return -ELOOP;
+    }
+    if (master && (port->loopback || port->l3 || port->ns != master->ns)) {
+        return -EINVAL;
+    }
+    if (was) {
+        was->link_kind->release(was, port);
+        port->master = 0;
+        klog(KLOG_INFO, "net", "%s: left %s", port->name, was->name);
+    }
+    if (!master) {
+        return 0;
+    }
+    port->master = master;
+    rc = master->link_kind->enslave(master, port);
+    if (rc) {
+        port->master = 0;
+        return rc;
+    }
+    klog(KLOG_INFO, "net", "%s: joined %s", port->name, master->name);
+    return 0;
+}
+
+void netdev_port_changed(struct netdev *port)
+{
+    struct netdev *br = port ? port->master : 0;
+
+    if (br && br->link_kind->port_changed) {
+        br->link_kind->port_changed(br, port);
+    }
 }
