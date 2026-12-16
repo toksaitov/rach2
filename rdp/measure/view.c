@@ -369,14 +369,27 @@ static void *connection(void *arg)
     return NULL;
 }
 
-/** Wait on `changed` until the time `t`, with the lock held. */
+/**
+ * Wait on `changed` until the time `t` of view_now, with the lock held. It may
+ * return sooner, so the caller looks at the clock again.
+ */
 static void wait_until(struct view *v, int64_t t)
 {
     struct timespec ts;
+#ifdef __APPLE__
+    /* The Mac's condition waits by the real-time clock, or for an interval. */
+    int64_t left = t - view_now();
 
+    if (left <= 0)
+        return;
+    ts.tv_sec = left / 1000000000;
+    ts.tv_nsec = left % 1000000000;
+    pthread_cond_timedwait_relative_np(&v->changed, &v->lock, &ts);
+#else
     ts.tv_sec = t / 1000000000;
     ts.tv_nsec = t % 1000000000;
     pthread_cond_timedwait(&v->changed, &v->lock, &ts);
+#endif
 }
 
 /** Wait for the first picture. Returns 0 or -1. */
@@ -403,7 +416,9 @@ static struct view *view_make(void)
         return NULL;
     pthread_mutex_init(&v->lock, NULL);
     pthread_condattr_init(&attr);
+#ifndef __APPLE__
     pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+#endif
     pthread_cond_init(&v->changed, &attr);
     pthread_condattr_destroy(&attr);
     return v;
