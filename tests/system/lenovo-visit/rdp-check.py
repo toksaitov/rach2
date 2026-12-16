@@ -6,8 +6,9 @@ Usage: rdp-check.py RDP-PROBE QEMU-STATE
 
 The first form connects to the rehearsal's guest in QEMU. The second runs on
 the Lenovo itself, as root, and requires the pictures to be coded by ENCODER,
-the name the server logs, with the GPU's video engine retiring requests while
-the picture is still and while it moves.
+the name the server logs for each connection, with the GPU's video engine
+retiring requests while the picture is still and while a terminal scrolls,
+whose two pictures 2 s apart must differ.
 """
 
 from pathlib import Path
@@ -57,25 +58,40 @@ def retired():
     raise RuntimeError("the kernel lists no video engine")
 
 
-def coded(guest, what, *commands):
-    """Connect for `commands` and print what the video engine retired."""
+def coded(guest, encoder, what, *commands):
+    """Connect for `commands`, and require the video engine to retire requests
+    and the server to log that this connection's pictures are coded by
+    `encoder`, which it logs once for each connection."""
+    line = f"frames coded by {encoder}"
+    lines = guest.log("").count(line)
     before = retired()
     guest.client(*commands, options=("/size:1366x768", "/kbd:unicode"))
     count = retired() - before
     print(f"rdp-installed: {what}: the video engine retired {count} requests", flush=True)
     if count <= 0:
         raise RuntimeError(f"{what}: the video engine did nothing")
+    if guest.log(line).count(line) <= lines:
+        raise RuntimeError(f"{what}: the server did not log that {encoder} coded the pictures")
 
 
 def hardware(guest, encoder):
     """Show a still desktop, then a terminal that scrolls, then use it."""
-    coded(guest, "still", "frame", "wait 2000", "save still.ppm")
-    guest.log(f"frames coded by {encoder}")
-    guest.command(f"setsid -f /run/as {USER} xfce4-terminal --maximize "
-                  "-x sh -c 'while :; do date +%N; done' > /dev/null 2>&1 < /dev/null")
-    time.sleep(3)
-    coded(guest, "motion", "frame", "wait 10000", "save motion.ppm")
-    guest.command(f"pkill -u {USER} -f '^[^ ]*xfce4-terminal'")
+    coded(guest, encoder, "still", "frame", "wait 2000", "save still.ppm")
+    # A terminal of its own, not one more window of the account's terminal
+    # server, so that its PID is the one to stop.
+    pid = guest.command(f"/run/as {USER} xfce4-terminal --disable-server --maximize "
+                        "-x sh -c 'while :; do date +%N; done' > /dev/null 2>&1 < /dev/null "
+                        "& echo $!")
+    try:
+        time.sleep(3)
+        guest.command(f"test \"$(cat /proc/{pid}/comm)\" = xfce4-terminal")
+        coded(guest, encoder, "motion", "frame", "wait 8000", "save motion-1.ppm", "wait 2000",
+              "save motion-2.ppm")
+        first, second = ((guest.state / f"motion-{n}.ppm").read_bytes() for n in (1, 2))
+        if first == second:
+            raise RuntimeError("motion: two pictures 2 s apart are the same; nothing scrolled")
+    finally:
+        guest.command(f"test \"$(cat /proc/{pid}/comm)\" != xfce4-terminal || kill {pid}")
     xfce(guest, encoder)
 
 
