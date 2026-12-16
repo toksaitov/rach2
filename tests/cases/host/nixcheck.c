@@ -3,8 +3,8 @@
  * and type at its console. The arguments name the suite and the script's case,
  * which is the case host.SUITE.NAME, NAME having a dash where the script's has
  * an underscore (tests/cases/host.nix-boot.json, host.nix-systemd.json,
- * host.nix-generations.json and host.nix-containers.json); the script's pass
- * is the case's assertion.
+ * host.nix-generations.json, host.nix-containers.json and
+ * host.installed-tailscale.json); the script's pass is the case's assertion.
  *
  * A script waits for a machine as long as it runs, --patient being given, so
  * that the bounds of the case are etude's alone.
@@ -31,6 +31,8 @@ static const struct script {
      "generations"},
     {"nix-containers", "tests/system/containers/runtime/engine/check.py",
      "build/nix/containers.disk", 0, "engine"},
+    {"installed-tailscale", "tests/system/tailscale/installed/check.py", "build/nix/tailscale", 1,
+     "tailscale-installed"},
 };
 
 /** Copy the last line the script printed, its verdict, into `why` of `size`
@@ -57,9 +59,9 @@ static void verdict(char *why, size_t size)
 int main(int argc, char **argv)
 {
     char id[80], path[4096], made[4096], pass[80], why[400], *p;
-    const char *run[8] = {"/usr/bin/env", "python3", "-I", path, "--patient"};
+    const char *run[9] = {"/usr/bin/env", "python3", "-B", "-I", path, "--patient"};
     const struct script *s = scripts;
-    int rc, n = 5;
+    int rc, n = 6;
 
     while (argc == 3 && strcmp(s->suite, argv[1]) != 0)
         if (++s == scripts + sizeof(scripts) / sizeof(scripts[0]))

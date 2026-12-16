@@ -1,18 +1,30 @@
 #!/usr/bin/env python3
-"""OpenSSH and ordinary sockets on an installed Rach2 tailnet node."""
+"""OpenSSH and ordinary sockets on an installed Rach2 tailnet node.
+
+Usage: python3 -I check.py --prepare DIR
+       python3 -I check.py [--patient] DIR relay | direct | gnu
+
+The first form has Nix build the generation of default.nix and makes in DIR
+the installed disk that the cases relay and direct start from, unless DIR has
+that of the same generation. The case gnu starts from the GNU test disk. The
+last line of a case is its verdict, `tailscale-installed: CASE: pass` or
+`tailscale-installed: CASE: fail: WHY`, which names the directory kept. A
+machine that says nothing for generations.SILENCE seconds fails its case,
+unless --patient leaves its end to whoever runs the script.
+"""
 
 import base64
+import json
 import os
 import re
 from pathlib import Path
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
 import sys
 import tempfile
-import threading
-import time
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[3]
@@ -26,21 +38,19 @@ SITE_LOOKUP = "getent ahostsv4 site.test | grep -q '^192\\.0\\.2\\.5 '"
 class Machine(generations.Machine):
     """The installed disk with an isolated connection to the test tailnet."""
 
-    def start(self):
+    def network(self):
+        """Reach the control server and the relay alone, or, for the direct
+        path, the host too."""
         control, relay, _, _, _ = self.ports
         net = "user,model=virtio-net-pci,restrict=" + ("off" if self.direct else "on")
         for guest, host in ((443, control), (8443, relay)):
             net += f",guestfwd=tcp:10.0.2.100:{guest}-cmd:{TAILNET} pipe {host}"
-        boot = ["-kernel", str(Path(generations.BUILD) / "rach2/kernel"), "-append",
+        return net
+
+    def kernel(self):
+        """Boot the GNU root, whose disk has no GRUB, from the kernel's file."""
+        return ["-kernel", f"{generations.BUILD}/rach2/kernel", "-append",
                 "rach2.root=ext2 rach2.desktop=console"] if self.gnu else []
-        self.qemu = subprocess.Popen([
-            "qemu-system-x86_64", "-nodefaults", "-display", "none", "-accel", "tcg",
-            "-cpu", "max", "-m", "4G", "-smp", "4", *boot,
-            "-drive", f"file={self.disk},format=qcow2,if=virtio", "-nic", net,
-            "-device", "virtio-rng-pci", "-serial", "stdio"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        self.heard = time.monotonic()
-        threading.Thread(target=self.listen, args=(self.qemu,), daemon=True).start()
 
     def put(self, path, content):
         """Write bytes to a guest file owned by root."""
@@ -228,68 +238,97 @@ def check_gnu(machine, work):
     machine.qemu.wait()
 
 
-def main():
-    """Build a disposable installed generation and run one transport case."""
-    if len(sys.argv) != 2 or sys.argv[1] not in ("direct", "relay", "gnu"):
-        sys.exit("usage: check.py direct | relay | gnu")
-    case = sys.argv[1]
-    direct = case == "direct"
-    root = REPO / "build/tmp"
-    root.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="tailscale-installed.", dir=root) as tmp:
-        work = Path(tmp)
-        gens = {}
-        if case == "gnu":
-            disk = Path(generations.BUILD) / "images/gnu-test.disk"
+def prepare(top):
+    """Build the generation, and the installed disk in `top` unless its record
+    names the same one."""
+    top.mkdir(parents=True, exist_ok=True)
+    link = top / "generation"
+    subprocess.run(["nix-build", HERE, "-o", link], check=True)
+    made = {"generations": {"installed": str(link.resolve())}}
+    if generations.prepared(top, made, ("installed",)):
+        print("tailscale-installed: prepared: unchanged")
+        return
+    generations.build_disk(str(top), made["generations"], "installed")
+    generations.write_record(top, made)
+    print(f"tailscale-installed: prepared: {top}")
+
+
+def tell(machine):
+    """Add to a failed machine's console what its resolver and daemon say."""
+    if machine.qemu is None or machine.qemu.poll() is not None or "READY\n" not in machine.text:
+        return
+    log = "journalctl -b -u dnsmasq -u tailscaled --no-pager -n 40"
+    if machine.gnu:
+        log = "tail -n 40 /var/log/services"
+    try:
+        machine.do("cat /etc/resolv.conf; " + log, None)
+    except generations.Failed as err:
+        print(f"tailscale-installed: no logs: {err}", file=sys.stderr)
+
+
+def run_case(case, top, work):
+    """Run one case in the directory `work`; return why it failed, or None."""
+    gens = {}
+    disk = Path(generations.BUILD) / "images/gnu-test.disk"
+    if case != "gnu":
+        gens = json.loads((top / generations.RECORD).read_text(encoding="ascii"))["generations"]
+        disk = top / "installed.disk"
+    command = [TAILNET, "serve", work, "0", "0", "0", "0", "0"]
+    udp_port = 0
+    if case == "direct":
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.bind(("127.0.0.1", 0))
+            udp_port = udp.getsockname()[1]
+            command.append(str(udp_port))
+    machine = None
+    with (work / "tailnet.log").open("w") as log, \
+            subprocess.Popen(command, stdout=subprocess.PIPE, stderr=log, text=True,
+                             env=dict(os.environ, RACH2_TAILNET_MAGICDNS="1")) as fixture:
+        try:
+            require(fixture.stdout.readline().strip() == "tailnet: ready", "tailnet did not start")
+            machine = Machine(str(work), str(disk), gens, None)
+            machine.ports = [int(port) for port in (work / "ports").read_text().split()]
+            machine.direct = case == "direct"
+            machine.udp_port = udp_port
+            machine.gnu = case == "gnu"
+            (check_gnu if machine.gnu else check)(machine, work)
+            return None
+        except (generations.Failed, subprocess.CalledProcessError) as err:
+            if machine:
+                tell(machine)
+            return str(err)
+        finally:
+            if machine:
+                machine.cut()
+            fixture.terminate()
+
+
+def main(args):
+    """Prepare a directory or run one case; return the exit status."""
+    if "--patient" in args:
+        args.remove("--patient")
+        Machine.silence = None
+    if len(args) == 2 and args[0] == "--prepare":
+        prepare(Path(args[1]).resolve())
+        return 0
+    if len(args) != 2 or args[1] not in ("relay", "direct", "gnu"):
+        print("usage: check.py --prepare DIR | [--patient] DIR relay | direct | gnu",
+              file=sys.stderr)
+        return 2
+    work = Path(tempfile.mkdtemp(prefix="rach2-tailscale.", dir=os.environ.get("TMPDIR")))
+    why = "stopped"
+    try:
+        why = run_case(args[1], Path(args[0]).resolve(), work)
+    finally:
+        if why is None:
+            shutil.rmtree(work)
+            print(f"tailscale-installed: {args[1]}: pass", flush=True)
         else:
-            link = work / "generation"
-            subprocess.run(["nix-build", HERE, "-o", link], check=True)
-            gens = {"installed": str(link.resolve())}
-            disk = generations.build_disk(work, gens, "installed")
-        print("tailscale-installed: prepared disk", flush=True)
-        command = [TAILNET, "serve", work, "0", "0", "0", "0", "0"]
-        udp_port = 0
-        if direct:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
-                udp.bind(("127.0.0.1", 0))
-                udp_port = udp.getsockname()[1]
-                command.append(str(udp_port))
-        with (work / "tailnet.log").open("w+") as log:
-            fixture = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=log, text=True,
-                                       env=dict(os.environ, RACH2_TAILNET_MAGICDNS="1"))
-            machine = None
-            try:
-                require(fixture.stdout.readline().strip() == "tailnet: ready", "tailnet did not start")
-                machine = Machine(work, disk, gens, None)
-                machine.ports = [int(port) for port in (work / "ports").read_text().split()]
-                machine.direct = direct
-                machine.udp_port = udp_port
-                machine.gnu = case == "gnu"
-                if machine.gnu:
-                    check_gnu(machine, work)
-                else:
-                    check(machine, work)
-                print(f"tailscale-installed: {case}: pass", flush=True)
-            except (generations.Failed, subprocess.CalledProcessError) as err:
-                if machine and machine.qemu:
-                    ready = machine.text.find("READY\n")
-                    if machine.qemu.poll() is None and ready != -1:
-                        if machine.gnu:
-                            machine.do("cat /etc/resolv.conf; tail -n 40 /var/log/services", None)
-                        else:
-                            machine.do("cat /etc/resolv.conf; resolvconf -l; "
-                                       "journalctl -b -u dnsmasq -u tailscaled --no-pager -n 40", None)
-                    print(machine.text[max(ready, 0):], file=sys.stderr)
-                log.seek(0)
-                print(log.read(), file=sys.stderr)
-                sys.exit(f"tailscale-installed: {err}")
-            finally:
-                if machine:
-                    machine.cut()
-                fixture.terminate()
-                fixture.wait()
+            print(f"tailscale-installed: {args[1]}: fail: {' '.join(why.split())} ({work})",
+                  flush=True)
+    return 0 if why is None else 1
 
 
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, lambda number, frame: sys.exit(128 + number))
-    main()
+    sys.exit(main(sys.argv[1:]))
