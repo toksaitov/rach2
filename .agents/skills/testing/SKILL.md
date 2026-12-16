@@ -27,6 +27,7 @@ When each check runs, and in what order with the review, is in the Testing secti
 * Rach2's own suites run under TCG there, which `RACH2_QEMU_ACCEL=tcg` in each account's `.bashrc` and in `tools/dev/testing.sh run` chooses. A graphics suite runs under KVM: put `RACH2_QEMU_ACCEL=kvm` in its run's own command, since under TCG llvmpipe and lavapipe run some 30 times slower and Wine's rows lose their desktop.
 * The accounts are in the `render` group. WSL's kernel has no `CONFIG_UDMABUF`, so Venus over lavapipe in a guest there stops at Vulkan 1.2 with no swapchain unless root has loaded the module with `tools/setup/wsl-udmabuf/load.sh` since WSL last started (tools/Readme.md). Before a run with a Venus row, check that `/dev/udmabuf` exists, and if it does not, load it as root in WSL with `sh tools/setup/wsl-udmabuf/load.sh` from a copy of the stack's branch.
 * `vm.compaction_proactiveness` must read 20, as `/etc/sysctl.d/60-rach2-compaction.conf` sets; after WSL restarts, read it, since a boot with Docker Desktop has left it at 0.
+* After WSL restarts, start the shared Nix daemon by hand. Run `systemctl start nix-daemon.service` as root in WSL before running a Nix build.
 
 ## Running
 
