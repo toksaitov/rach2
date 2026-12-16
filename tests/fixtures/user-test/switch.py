@@ -201,9 +201,11 @@ class Host(threading.Thread):
 
     @staticmethod
     def read():
-        """The host's busy and total time from /proc/stat."""
+        """The host's busy and total time from /proc/stat. Its first eight
+        fields hold all the time; guest and guest_nice, after them, are
+        counted in user and nice already."""
         with open("/proc/stat", encoding="ascii") as f:
-            numbers = [int(n) for n in f.readline().split()[1:]]
+            numbers = [int(n) for n in f.readline().split()[1:9]]
         return sum(numbers) - numbers[3] - numbers[4], sum(numbers)
 
     def disk(self):
