@@ -467,7 +467,7 @@ static fd_entry_t *file_get(struct uring_resources *res, const struct uring_sqe 
 }
 
 int32_t uring_device_cmd(struct uring *ring, struct uring_resources *res,
-                         const struct uring_sqe *sqe, int *queued)
+                         const struct uring_sqe *sqe, const void *command, int *queued)
 {
     struct uring_files *files;
     fd_entry_t *entry = file_get(res, sqe, &files);
@@ -480,7 +480,7 @@ int32_t uring_device_cmd(struct uring *ring, struct uring_resources *res,
     fc = fuse_device_entry_conn(entry);
     rc = -EOPNOTSUPP;
     if (fc) {
-        rc = fuse_uring_cmd(fc, ring, sqe, queued);
+        rc = fuse_uring_cmd(fc, ring, sqe, command, queued);
         fuse_conn_put(fc);
     }
     files_put(files);

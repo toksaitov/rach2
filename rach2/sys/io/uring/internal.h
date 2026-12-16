@@ -52,6 +52,6 @@ int32_t uring_data(struct uring_resources *res, const struct uring_sqe *sqe);
 
 /** Serve a device command through a held file. */
 int32_t uring_device_cmd(struct uring *ring, struct uring_resources *res,
-                         const struct uring_sqe *sqe, int *queued);
+                         const struct uring_sqe *sqe, const void *command, int *queued);
 
 #endif
