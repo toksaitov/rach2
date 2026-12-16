@@ -231,10 +231,10 @@ static struct ct_flow *ct_insert(const struct netns *ns, const struct ct_tuple *
         return NULL;
     }
     f->domain = d;
-    if (++last_id == 0) {
-        last_id++;
+    if (last_id == (uint32_t)-1) {
+        last_id = 0;
     }
-    f->id = last_id;
+    f->id = ++last_id;
     f->nat = nat;
     translated += nat != 0;
     f->dir[0].tuple = *original;

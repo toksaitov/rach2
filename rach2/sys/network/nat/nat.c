@@ -52,13 +52,10 @@ static uint32_t nat_delta(uint32_t sum, const uint8_t *old, const uint8_t *new, 
 /** Fold a transport sum into its checksum field. UDP transmits zero as -0. */
 static void nat_checksum(uint8_t *at, uint32_t sum, int udp)
 {
-    uint16_t value;
-
     while (sum >> 16) {
         sum = (sum & 0xffffu) + (sum >> 16);
     }
-    value = (uint16_t)~sum;
-    write16be(at, udp && !value ? 0xffffu : value);
+    write16be(at, udp && sum == 0xffffu ? 0xffffu : (uint16_t)(0xffffu ^ sum));
 }
 
 /** Return the transport checksum's offset within the upper header. */

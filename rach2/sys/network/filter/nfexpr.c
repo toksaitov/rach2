@@ -539,7 +539,7 @@ int nft_program_new(const struct nlattr *list, struct nft_set *sets, struct nft_
 {
     struct nft_program *p;
     const uint8_t *data;
-    int count, rc = 0, i;
+    int count, rc, i;
     uint8_t valid[NFT_NREG] = {0};
 
     if (!list) {

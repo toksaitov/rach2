@@ -981,7 +981,7 @@ static int nft_add_rule(struct nft_config *config, struct nft_chain *chain,
                         const struct nlattr **attr, uint64_t handle, unsigned flags, unsigned at)
 {
     struct nft_rule **slot, *rule;
-    uint64_t pos;
+    uint64_t pos, before;
     int rc = nft_read_handle(attr[NFT_RULE_POSITION], &pos);
 
     if (rc || (handle && pos)) {
@@ -990,9 +990,9 @@ static int nft_add_rule(struct nft_config *config, struct nft_chain *chain,
     if (!handle && config->rules >= NFT_RULE_MAX) {
         return -ENOSPC;
     }
-    slot = (handle || pos || (flags & NFNL_F_APPEND)) ? nft_rule_slot(chain, handle ? handle : pos)
-                                                      : &chain->rules;
-    if ((handle || pos) && !*slot) {
+    before = handle ? handle : pos;
+    slot = before || (flags & NFNL_F_APPEND) ? nft_rule_slot(chain, before) : &chain->rules;
+    if (before && !*slot) {
         return -ENOENT;
     }
     if (handle && !(flags & NFNL_F_REPLACE)) {
@@ -1235,7 +1235,7 @@ static int nft_chain_verdict(const struct nft_chain *chain, struct net_pkt *pkt,
     unsigned depth = 0;
 
     for (;;) {
-        const char *jump;
+        const char *jump = NULL;
         int verdict = rule ? nft_program_run(rule->program, chain->table->sets, pkt, family,
                                              chain->point, &jump)
                            : NFT_VERDICT_RETURN;
