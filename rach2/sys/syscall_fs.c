@@ -3302,6 +3302,15 @@ static int mount_permanent_at(const struct vfs_mount *m)
     return 0;
 }
 
+/** Whether an open of `vp` with `flags` follows a /proc magic link, a
+ * descriptor's or a namespace's, to its object, which keeps its own mount
+ * and name. */
+static int synth_follows_link(const struct vpath *vp, int flags)
+{
+    return (vp->kind == VNODE_PROC_FD_LINK || vp->kind == VNODE_PROC_NS_LINK) &&
+           !(flags & O_NOFOLLOW);
+}
+
 /** Keep the mount of a synthetic open for later descriptor-link checks.
  * `ref` remains held by the caller. A followed magic link keeps its
  * object's mount instead; namespace objects have no file-system mount. */
@@ -3310,8 +3319,7 @@ static void synth_mount_record(int fd, const struct vfs_ref *ref, const struct v
     struct open_file *ofd;
     struct vfs_ref root;
 
-    if (fd < 0 || ((vp->kind == VNODE_PROC_FD_LINK || vp->kind == VNODE_PROC_NS_LINK) &&
-                   !(flags & O_NOFOLLOW))) {
+    if (fd < 0 || synth_follows_link(vp, flags)) {
         return;
     }
     ofd = fd_slot(current_proc->fds, fd)->ofd;
@@ -3324,6 +3332,26 @@ static void synth_mount_record(int fd, const struct vfs_ref *ref, const struct v
     vfs_desc_open(root.mnt);
     ofd->synth_mnt = root.mnt;
     ofd->synth_node = root.node;
+}
+
+/** Give the description of `fd`, a directory that a followed /proc/PID/fd
+ * link opened anew, the name `path` of the descriptor it reopens, as Linux's
+ * reopen keeps the source's mount and dentry. A NULL `path`, or no room in
+ * the heap, leaves the path the directory's kind gives. */
+static void synth_dir_name(int fd, const char *path)
+{
+    fd_entry_t *e = fd >= 0 ? fd_slot(current_proc->fds, fd) : NULL;
+    uint32_t len;
+
+    if (!e || e->type != FD_TYPE_SYNTH_DIR || !e->ofd || !path) {
+        return;
+    }
+    len = (uint32_t)k_strlen(path);
+    kfree(e->ofd->dirpath);
+    e->ofd->dirpath = kmalloc(len + 1);
+    if (e->ofd->dirpath) {
+        k_memcpy(e->ofd->dirpath, path, len + 1);
+    }
 }
 
 /**
@@ -3343,14 +3371,22 @@ static void synth_mount_record(int fd, const struct vfs_ref *ref, const struct v
  * begins with a slash, from the root of the mount table as `copy_path_at`
  * makes a path outside the root, loses that slash. A path that cannot be
  * made so leaves the directory the path its kind gives.
+ *
+ * An open of `vp` that followed a /proc/PID/fd link records nothing: the
+ * descriptor names the directory where its source reached it, as Linux's
+ * reopen keeps the source's mount and dentry, and an O_PATH open shares the
+ * source's description, whose name is the source's too. runc compares the
+ * two names when it opens a mount point again after a mount.
  */
-static void synth_dir_record(int fd, int permanent, const char *name)
+static void synth_dir_record(int fd, const struct vpath *vp, int flags, int permanent,
+                             const char *name)
 {
     fd_entry_t *e = fd >= 0 ? fd_slot(current_proc->fds, fd) : NULL;
     char *root, *full;
     uint32_t rl, dl;
 
-    if (!e || permanent || e->type != FD_TYPE_SYNTH_DIR || !e->ofd) {
+    if (!e || permanent || e->type != FD_TYPE_SYNTH_DIR || !e->ofd ||
+        synth_follows_link(vp, flags)) {
         return;
     }
     ofd_record_path(e->ofd, name[0] == '/' ? name + 1 : name);
@@ -4079,6 +4115,7 @@ static int32_t proc_fd_open_from(const struct vpath *vp, process_t *p, fd_entry_
             const struct vpath *dir = vfs_synth_vpath(ref.mnt, ref.node);
             rc = synth_open_dir(dir, flags, own);
             synth_mount_record(rc, &ref, dir, flags);
+            synth_dir_name(rc, src->ofd->dirpath);
             return rc;
         }
     }
@@ -5671,7 +5708,7 @@ static int open_found(struct vfs_ref *ref, const struct vfs_stat *dir, int flags
         rc = rc == 0 ? open_synth_node(ref, &vpc, flags) : rc;
         synth_mount_record(rc, ref, &vpc, flags);
         vfs_ref_release(ref);
-        synth_dir_record(rc, permanent, name);
+        synth_dir_record(rc, &vpc, flags, permanent, name);
         return rc;
     }
     rc = (flags & (O_CREAT | O_EXCL)) == O_CREAT ? may_create_in_sticky(ref, dir) : 0;
@@ -12233,7 +12270,7 @@ static int32_t synth_path_install(struct vfs_ref *ref, const struct vpath *vp, c
 
     synth_mount_record(rc, ref, &vpc, flags);
     vfs_ref_release(ref);
-    synth_dir_record(rc, permanent, name);
+    synth_dir_record(rc, &vpc, flags, permanent, name);
     return rc;
 }
 
