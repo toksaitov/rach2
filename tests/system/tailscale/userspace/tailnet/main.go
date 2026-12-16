@@ -64,6 +64,7 @@ import (
 	"time"
 
 	"tailscale.com/derp/derpserver"
+	"tailscale.com/net/netns"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tsnet"
 	"tailscale.com/tstest/integration/testcontrol"
@@ -267,7 +268,7 @@ func (t *tailnet) stream(ctx context.Context, w testcontrol.MapStreamWriter, req
 	}
 	if !req.Stream {
 		if !req.ReadOnly {
-			n.Endpoints, n.DiscoKey, n.Cap = t.endpoints(n, req), req.DiscoKey, req.Version
+			n.Endpoints, n.DiscoKey, n.Cap = req.Endpoints, req.DiscoKey, req.Version
 			if req.Hostinfo != nil {
 				n.Hostinfo = req.Hostinfo.View()
 				if ni := req.Hostinfo.NetInfo; ni != nil && ni.PreferredDERP != 0 {
@@ -295,6 +296,9 @@ func (t *tailnet) stream(ctx context.Context, w testcontrol.MapStreamWriter, req
 		res.ControlTime = &now
 		res.DERPMap = t.derpMap(res.Node)
 		res.PacketFilter = t.policy(res.Node)
+		if t.udpPort != 0 {
+			t.directEndpoints(res.Peers)
+		}
 		if w.SendMapMessage(res) != nil {
 			return
 		}
@@ -310,16 +314,16 @@ func (t *tailnet) stream(ctx context.Context, w testcontrol.MapStreamWriter, req
 	}
 }
 
-// endpoints gives the direct guest the host's loopback address as seen
-// through QEMU. The host learns the guest's translated address from disco.
-func (t *tailnet) endpoints(n *tailcfg.Node, req *tailcfg.MapRequest) []netip.AddrPort {
-	if t.udpPort == 0 {
-		return req.Endpoints
+// directEndpoints gives the direct guest the host's loopback address as
+// seen through QEMU. The peer learns the guest's translated address from
+// discovery traffic.
+func (t *tailnet) directEndpoints(peers []*tailcfg.Node) {
+	for _, p := range peers {
+		p.Endpoints = nil
+		if p.Hostinfo.Hostname() == "allowed" {
+			p.Endpoints = []netip.AddrPort{netip.AddrPortFrom(netip.MustParseAddr("10.0.2.2"), t.udpPort)}
+		}
 	}
-	if n.Hostinfo.Hostname() == "allowed" {
-		return []netip.AddrPort{netip.AddrPortFrom(netip.MustParseAddr("10.0.2.2"), t.udpPort)}
-	}
-	return nil
 }
 
 // forward takes connections on ln and joins each to port 22 of the newest
@@ -379,6 +383,8 @@ func serve(dir string, ports []string) {
 		port, err := strconv.ParseUint(ports[5], 10, 16)
 		check(err)
 		t.udpPort = uint16(port)
+		// QEMU's host alias reaches loopback, outside the default interface.
+		netns.SetEnabled(false)
 	}
 	t.control = &testcontrol.Server{
 		Logf:            func(string, ...any) {},
