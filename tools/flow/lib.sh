@@ -69,6 +69,19 @@ update()
     return "$restart"
 }
 
+# again COMMAND...: run COMMAND until it succeeds, at most five times in some
+# thirty seconds besides its own time, since a line that drops one connection
+# in two would otherwise cost a loop its whole wait for one lost answer. Fail
+# when the last try does.
+again()
+{
+    for ag_wait in 2 4 8 16; do
+        "$@" && return 0
+        sleep "$ag_wait"
+    done
+    "$@"
+}
+
 # refresh: fetch, and bring a clone with nothing uncommitted and no commit that
 # origin lacks to `origin/master`, so that a finished task's branch is checked
 # out nowhere and `tidy` can delete it; leave a clone with work in it as it is.
@@ -84,7 +97,7 @@ refresh()
         log "refresh: the session that $state/session records may still run, $rf_session; the clone stays as it is"
         return 1
     fi
-    git fetch -q origin || return 1
+    again git fetch -q origin || return 1
     if [ -z "$(git status --porcelain)" ] &&
         [ -z "$(git rev-list -n 1 HEAD --not --remotes=origin --)" ]; then
         if git switch -q master 2> /dev/null; then

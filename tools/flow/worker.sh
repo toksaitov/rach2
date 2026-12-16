@@ -312,7 +312,7 @@ main()
             nap 300
             continue
         fi
-        branch=$(sh "$state/run/board.sh" branch "$issue" 2>> "$state/loop.log")
+        branch=$(again sh "$state/run/board.sh" branch "$issue" 2>> "$state/loop.log")
         case $branch in
             ''|*[!A-Za-z0-9._/-]*)
                 log "#$issue: no usable milestone branch"
