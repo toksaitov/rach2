@@ -39,6 +39,16 @@
     fsType = "ext2";
     noCheck = true;
   };
+  # The root image is a file on the data partition, which the kernel mounts on
+  # /data and unmounts itself after systemd's last stage. So /data is busy
+  # while systemd stops units, and is left out of umount.target, as / is.
+  systemd.units."data.mount" = {
+    overrideStrategy = "asDropin";
+    text = ''
+      [Unit]
+      DefaultDependencies=no
+    '';
+  };
 
   nixpkgs.hostPlatform = "x86_64-linux";
   networking.hostName = lib.mkDefault "rach2";

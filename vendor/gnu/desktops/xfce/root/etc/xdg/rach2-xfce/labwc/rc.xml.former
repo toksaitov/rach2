@@ -1,0 +1,5 @@
+# The SHA-256 of each former rc.xml of this directory. The Xfce launcher
+# replaces a copy in a home that holds one of them, which nobody changed,
+# with the current rc.xml.
+158bd7c9c78fedc02e5ecbb4d4cc67c7d1a69856f32b31fad2779cf090966f00 Xfce's terminal and menu
+beea002903f2aacdec1306cd114dc3d98f5408e709aafbca42241f38db470072 the Rach2 theme, with labwc's root menu

@@ -1,0 +1,64 @@
+.Dd December 16, 2026
+.Dt IO_URING_SETUP 2
+.Os
+.Sh NAME
+.Nm io_uring_setup
+.Nd create a shared submission and completion ring
+.Sh SYNOPSIS
+.In linux/io_uring.h
+.Ft int
+.Fn io_uring_setup "unsigned entries" "struct io_uring_params *params"
+.Sh DESCRIPTION
+.Nm
+is system call 425 on i386 and x86-64.
+It returns a close-on-exec descriptor.
+Zero the parameter structure before setting options.
+The call gives back the queue depths, features and byte offsets of each
+queue's fields.
+The submission depth rounds up to a power of two, up to 32768.
+The completion depth defaults to twice the submission depth.
+With
+.Dv IORING_SETUP_CQSIZE ,
+.Fa params->cq_entries
+gives a depth which rounds up to a power of two between the submission depth
+and 65536.
+.Dv IORING_SETUP_CLAMP
+allows larger requested depths to be reduced to those maxima.
+.Pp
+Map the shared queue storage with
+.Xr mmap 2
+at
+.Dv IORING_OFF_SQ_RING
+or
+.Dv IORING_OFF_CQ_RING .
+They give the same storage, as
+.Dv IORING_FEAT_SINGLE_MMAP
+reports.
+Map the submission entries separately at
+.Dv IORING_OFF_SQES .
+Mappings must be shared.
+They survive the last descriptor close and remain valid across fork.
+The ring descriptor polls readable for completions and writable for
+room in the submission queue.
+.Sh RETURN VALUES
+The new descriptor, or -1 with
+.Va errno
+set.
+.Sh ERRORS
+.Bl -tag -width ENFILE
+.It Er EFAULT
+The parameter structure cannot be read or written.
+.It Er EINVAL
+The depths, reserved words or flags are invalid.
+Setup modes other than those listed above are unsupported.
+.It Er EMFILE
+The caller has no free descriptor under its limit.
+.It Er ENFILE
+The system has reached its open file limit.
+.It Er ENOMEM
+The ring's pages or kernel records cannot be allocated.
+.El
+.Sh SEE ALSO
+.Xr io_uring_enter 2 ,
+.Xr io_uring_register 2 ,
+.Xr mmap 2

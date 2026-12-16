@@ -354,6 +354,16 @@ int bcache_order(block_device_t *dev, uint64_t block)
     return -1;
 }
 
+/** Return 0, clean: the model writes every block at once, so the device
+ * has every change, and no free or name is kept back for a later call to
+ * take back unwritten. */
+uint64_t bcache_dirtied(block_device_t *dev, uint64_t block)
+{
+    (void)dev;
+    (void)block;
+    return 0;
+}
+
 /** No row reads a file into page frames, which `read_frames` alone does. */
 int block_read_frames(block_device_t *dev, uint64_t lba, uint32_t count, const uintptr_t *frames)
 {

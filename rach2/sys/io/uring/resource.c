@@ -1,0 +1,485 @@
+/* Registered files, pinned buffers, completion notification and file I/O. */
+
+#include "../../fs/fd.h"
+#include "../../lib/kerrno.h"
+#include "../../lib/kstring.h"
+#include "../../mm/kheap.h"
+#include "../../mm/paging.h"
+#include "../../mm/pin.h"
+#include "../../mm/usercopy.h"
+#include "../../proc/process.h"
+#include "../../syscall.h"
+#include "../eventfd.h"
+#include "internal.h"
+
+#define URING_REG_MAX   1024u
+#define URING_FIXED_MAX (1024u * 1024u)
+
+struct uring_file {
+    struct fd_kept *kept;
+    fd_entry_t *entry;
+};
+
+struct uring_files {
+    uint32_t refs;
+    uint32_t count;
+    struct uring_file *files;
+};
+
+struct uring_buffer {
+    uintptr_t addr;
+    uintptr_t len;
+    struct pin *pin;
+};
+
+struct uring_buffers {
+    uint32_t count;
+    uint32_t pages;
+    struct uring_buffer *buffers;
+};
+
+struct uring_probe_op {
+    uint8_t op;
+    uint8_t reserved;
+    uint16_t flags;
+    uint32_t pad;
+};
+
+struct uring_probe {
+    uint8_t last_op;
+    uint8_t ops_len;
+    uint16_t reserved;
+    uint32_t pad[3];
+};
+
+/** Return the held files once unregister and every active user are done. */
+static void files_put(struct uring_files *files)
+{
+    uint32_t i;
+
+    if (files && --files->refs == 0) {
+        for (i = 0; i < files->count; i++) {
+            fd_unkeep(files->files[i].kept);
+        }
+        kfree(files->files);
+        kfree(files);
+    }
+}
+
+/** Pin the table to the ring only after every element was copied and held. */
+static int32_t register_files(struct uring_resources *res, uintptr_t arg, uint32_t count)
+{
+    struct uring_files *files;
+    struct uring_file *file;
+    uint32_t i;
+    int32_t fd, rc = 0;
+
+    if (res->files) {
+        return -EBUSY;
+    }
+    if (!count || count > URING_REG_MAX) {
+        return -EINVAL;
+    }
+    if (!user_span_ok(arg, count * sizeof(fd))) {
+        return -EFAULT;
+    }
+    files = kzalloc(sizeof(*files));
+    if (!files) {
+        return -ENOMEM;
+    }
+    files->files = kzalloc(count * sizeof(*files->files));
+    if (!files->files) {
+        kfree(files);
+        return -ENOMEM;
+    }
+    files->refs = 1;
+    files->count = count;
+    for (i = 0; i < count; i++) {
+        if (copy_from_user(&fd, (const void __user *)(arg + i * sizeof(fd)), sizeof(fd)) != 0) {
+            rc = -EFAULT;
+            break;
+        }
+        if (fd == -1) {
+            continue;
+        }
+        file = &files->files[i];
+        file->kept = fd_keep(current_proc->fds, fd, &file->entry, &rc);
+        if (!file->kept) {
+            break;
+        }
+        if (file->entry->type != FD_TYPE_FILE || file->entry->ops ||
+            (file->entry->flags & FD_FLAG_PATH)) {
+            rc = -EBADF;
+            break;
+        }
+    }
+    if (rc != 0) {
+        files_put(files);
+        return rc;
+    }
+    res->files = files;
+    return 0;
+}
+
+/** Return the table's pins and their charge. */
+static void buffers_free(struct uring_buffers *buffers)
+{
+    uint32_t i;
+
+    if (!buffers) {
+        return;
+    }
+    for (i = 0; i < buffers->count; i++) {
+        unpin(buffers->buffers[i].pin);
+    }
+    uring_charge(-(int)buffers->pages);
+    kfree(buffers->buffers);
+    kfree(buffers);
+}
+
+/** Read a native or compat iovec and pin its writable memory. */
+static int32_t pin_iovec(struct uring_buffers *table, uint32_t index, uintptr_t arg, int small)
+{
+    struct uring_buffer *buf = &table->buffers[index];
+    uintptr_t vec[2];
+    uint32_t words[2], pages;
+
+    if (small) {
+        if (copy_from_user(words, (const void __user *)(arg + index * sizeof(words)),
+                           sizeof(words)) != 0) {
+            return -EFAULT;
+        }
+        vec[0] = words[0];
+        vec[1] = words[1];
+    } else if (copy_from_user(vec, (const void __user *)(arg + index * sizeof(vec)), sizeof(vec)) !=
+               0) {
+        return -EFAULT;
+    }
+    if (!vec[0] || !vec[1] || vec[1] > URING_FIXED_MAX) {
+        return -EFAULT;
+    }
+    if (!user_span_ok(vec[0], vec[1])) {
+        return -EFAULT;
+    }
+    pages = (uint32_t)(((vec[0] & (PAGE_SIZE - 1)) + vec[1] + PAGE_SIZE - 1) / PAGE_SIZE);
+    if (!uring_charge((int)pages)) {
+        return -ENOMEM;
+    }
+    table->pages += pages;
+    buf->addr = vec[0];
+    buf->len = vec[1];
+    return pin_user(current_proc->mm, buf->addr, buf->len, PIN_WRITE | PIN_LONGTERM, NULL,
+                    &buf->pin);
+}
+
+/** Pin all buffers before publishing a new table. May fault and sleep. */
+static int32_t register_buffers(struct uring_resources *res, uintptr_t arg, uint32_t count)
+{
+    struct uring_buffers *table;
+    int small = sizeof(uintptr_t) == 4 || in_compat_syscall();
+    uint32_t i;
+    int32_t rc;
+
+    if (res->buffers) {
+        return -EBUSY;
+    }
+    if (!count || count > URING_REG_MAX) {
+        return -EINVAL;
+    }
+    if (!user_span_ok(arg, count * (small ? 8u : 16u))) {
+        return -EFAULT;
+    }
+    table = kzalloc(sizeof(*table));
+    if (!table) {
+        return -ENOMEM;
+    }
+    table->buffers = kzalloc(count * sizeof(*table->buffers));
+    if (!table->buffers) {
+        kfree(table);
+        return -ENOMEM;
+    }
+    table->count = count;
+    for (i = 0; i < count; i++) {
+        rc = pin_iovec(table, i, arg, small);
+        if (rc != 0) {
+            buffers_free(table);
+            return rc;
+        }
+    }
+    res->buffers = table;
+    return 0;
+}
+
+/** Whether the caller cleared the probe header and every supplied record. */
+static int probe_empty(const struct uring_probe *p, const struct uring_probe_op *ops,
+                       uint32_t count)
+{
+    uint32_t i;
+
+    if (p->last_op || p->ops_len || p->reserved || p->pad[0] || p->pad[1] || p->pad[2]) {
+        return 0;
+    }
+    for (i = 0; i < count; i++) {
+        if (ops[i].op || ops[i].reserved || ops[i].flags || ops[i].pad) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/** Return the operation probe after checking the caller's zeroed buffer. */
+static int32_t probe(uintptr_t arg, uint32_t count)
+{
+    struct uring_probe *p;
+    struct uring_probe_op *ops;
+    uint32_t i, len;
+    int32_t rc = -EFAULT;
+
+    if (count > 256u) {
+        return -EINVAL;
+    }
+    len = sizeof(*p) + count * sizeof(*ops);
+    p = kmalloc(len);
+    if (!p) {
+        return -ENOMEM;
+    }
+    ops = (void *)(p + 1);
+    if (copy_from_user(p, (const void __user *)arg, len) == 0) {
+        if (!probe_empty(p, ops, count)) {
+            kfree(p);
+            return -EINVAL;
+        }
+        p->last_op = URING_OP_WRITE;
+        p->ops_len = (uint8_t)(count > URING_OP_WRITE + 1 ? URING_OP_WRITE + 1 : count);
+        for (i = 0; i < p->ops_len; i++) {
+            ops[i].op = (uint8_t)i;
+            if (uring_supported((uint8_t)i)) {
+                ops[i].flags = URING_PROBE_SUPPORTED;
+            }
+        }
+        rc = copy_to_user((void __user *)arg, p, len) == 0 ? 0 : -EFAULT;
+    }
+    kfree(p);
+    return rc;
+}
+
+/** Release one registration after detaching it from the ring. */
+static int32_t unregister(struct uring_resources *res, uint32_t op)
+{
+    struct uring_files *files = res->files;
+    struct uring_buffers *buffers = res->buffers;
+    struct eventfd *event = res->event;
+
+    switch (op) {
+    case URING_UNREGISTER_FILES:
+        if (!files) {
+            return -ENXIO;
+        }
+        res->files = NULL;
+        files_put(files);
+        return 0;
+    case URING_UNREGISTER_BUFFERS:
+        if (!buffers) {
+            return -ENXIO;
+        }
+        res->buffers = NULL;
+        buffers_free(buffers);
+        return 0;
+    default:
+        if (!event) {
+            return -ENXIO;
+        }
+        res->event = NULL;
+        eventfd_put(event);
+        return 0;
+    }
+}
+
+/** Take an eventfd context reference for completion notification. */
+static int32_t register_event(struct uring_resources *res, uintptr_t arg, uint32_t count)
+{
+    int32_t fd, err;
+
+    if (count != 1) {
+        return -EINVAL;
+    }
+    if (res->event) {
+        return -EBUSY;
+    }
+    if (copy_from_user(&fd, (const void __user *)arg, sizeof(fd)) != 0) {
+        return -EFAULT;
+    }
+    res->event = eventfd_get(fd, &err);
+    return res->event ? 0 : err;
+}
+
+int32_t uring_resources_ctl(struct uring_resources *res, uint32_t op, uintptr_t arg, uint32_t count)
+{
+    int32_t rc;
+
+    if (res->registering) {
+        return -EBUSY;
+    }
+    res->registering = 1;
+    switch (op) {
+    case URING_REGISTER_FILES:
+        rc = register_files(res, arg, count);
+        break;
+    case URING_REGISTER_BUFFERS:
+        rc = register_buffers(res, arg, count);
+        break;
+    case URING_REGISTER_EVENTFD:
+        rc = register_event(res, arg, count);
+        break;
+    case URING_UNREGISTER_FILES:
+    case URING_UNREGISTER_BUFFERS:
+    case URING_UNREGISTER_EVENTFD:
+        rc = arg || count ? -EINVAL : unregister(res, op);
+        break;
+    case URING_REGISTER_PROBE:
+        rc = probe(arg, count);
+        break;
+    default:
+        rc = -EINVAL;
+        break;
+    }
+    res->registering = 0;
+    return rc;
+}
+
+void uring_resources_close(struct uring_resources *res)
+{
+    (void)unregister(res, URING_UNREGISTER_BUFFERS);
+    (void)unregister(res, URING_UNREGISTER_EVENTFD);
+    (void)unregister(res, URING_UNREGISTER_FILES);
+}
+
+/** Copy to or from the held frames, one temporary CPU mapping at a time. */
+static void fixed_copy(const uintptr_t *frames, unsigned int offset, char *buf, uint32_t len,
+                       int to_frames)
+{
+    uint32_t n, flags;
+    void *page;
+    char *at;
+
+    while (len) {
+        n = PAGE_SIZE - offset;
+        if (n > len) {
+            n = len;
+        }
+        page = kmap_cpu(*frames++, &flags);
+        at = (char *)page + offset;
+        if (to_frames) {
+            memcpy(at, buf, n);
+        } else {
+            memcpy(buf, at, n);
+        }
+        kunmap_cpu(page, flags);
+        offset = 0;
+        buf += n;
+        len -= n;
+    }
+}
+
+/** Transfer through the selected pin after keeping its frames across the
+ * I/O. */
+static int32_t fixed_rw(struct uring_resources *res, fd_entry_t *file, const struct uring_sqe *sqe)
+{
+    const struct uring_buffer *buf;
+    uint32_t start, offset, n, i;
+    uintptr_t addr = (uintptr_t)sqe->addr;
+    uintptr_t *frames;
+    char *bounce;
+    int write = sqe->opcode == URING_OP_WRITE_FIXED;
+    int32_t rc;
+
+    if (!res->buffers || sqe->buf_index >= res->buffers->count) {
+        return -EFAULT;
+    }
+    buf = &res->buffers->buffers[sqe->buf_index];
+    if (!pin_live(buf->pin) || addr < buf->addr || addr - buf->addr > buf->len ||
+        sqe->len > buf->len - (addr - buf->addr)) {
+        return -EFAULT;
+    }
+    if (file->ofd->status_flags & OFD_DIRECT) {
+        return -EOPNOTSUPP;
+    }
+    if (!sqe->len) {
+        return fd_ring_rw(file, 0, 0, (int64_t)sqe->off, write, 0);
+    }
+    offset = (uint32_t)(addr & (PAGE_SIZE - 1));
+    start = (uint32_t)((addr - (buf->addr & ~(uintptr_t)(PAGE_SIZE - 1))) / PAGE_SIZE);
+    n = (offset + sqe->len + PAGE_SIZE - 1) / PAGE_SIZE;
+    if (!uring_charge((int)n)) {
+        return -ENOMEM;
+    }
+    frames = kmalloc(n * sizeof(*frames));
+    bounce = kmalloc(sqe->len);
+    if (!frames || !bounce) {
+        rc = -ENOMEM;
+    } else {
+        for (i = 0; i < n; i++) {
+            frames[i] = pin_phys(buf->pin, start + i);
+            frame_ref(frames[i]);
+        }
+        if (write) {
+            fixed_copy(frames, offset, bounce, sqe->len, 0);
+        }
+        user_window_open(bounce, sqe->len);
+        rc = fd_ring_rw(file, (uintptr_t)bounce, sqe->len, (int64_t)sqe->off, write, 0);
+        user_window_close();
+        if (!write && rc > 0) {
+            fixed_copy(frames, offset, bounce, (uint32_t)rc, 1);
+        }
+        for (i = 0; i < n; i++) {
+            free_frame(frames[i]);
+        }
+    }
+    kfree(bounce);
+    kfree(frames);
+    uring_charge(-(int)n);
+    return rc;
+}
+
+int32_t uring_data(struct uring_resources *res, const struct uring_sqe *sqe)
+{
+    struct uring_files *files = NULL;
+    fd_entry_t *entry;
+    int32_t rc;
+
+    if (sqe->flags & URING_SQE_FIXED_FILE) {
+        files = res->files;
+        if (!files || sqe->fd < 0 || (uint32_t)sqe->fd >= files->count ||
+            !files->files[sqe->fd].entry) {
+            return -EBADF;
+        }
+        files->refs++;
+        entry = files->files[sqe->fd].entry;
+    } else {
+        entry = fd_get(current_proc->fds, sqe->fd);
+        if (!entry || (entry->flags & FD_FLAG_PATH)) {
+            return -EBADF;
+        }
+    }
+    if (sqe->opcode == URING_OP_FSYNC) {
+        rc = sqe->addr || sqe->off || sqe->len || sqe->buf_index ||
+                     (sqe->op_flags & ~URING_FSYNC_DATASYNC)
+                 ? -EINVAL
+                 : fd_ring_sync(entry, (sqe->op_flags & URING_FSYNC_DATASYNC) != 0);
+    } else if (sqe->op_flags) {
+        rc = -EOPNOTSUPP;
+    } else if (sqe->addr != (uintptr_t)sqe->addr ||
+               (in_compat_syscall() && sqe->addr > 0xffffffffu)) {
+        rc = -EFAULT;
+    } else if (sqe->opcode == URING_OP_READ_FIXED || sqe->opcode == URING_OP_WRITE_FIXED) {
+        rc = fixed_rw(res, entry, sqe);
+    } else if (sqe->buf_index) {
+        rc = -EINVAL;
+    } else {
+        rc = fd_ring_rw(entry, (uintptr_t)sqe->addr, sqe->len, (int64_t)sqe->off,
+                        sqe->opcode == URING_OP_WRITE || sqe->opcode == URING_OP_WRITEV,
+                        sqe->opcode == URING_OP_READV || sqe->opcode == URING_OP_WRITEV);
+    }
+    files_put(files);
+    return rc;
+}

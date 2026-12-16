@@ -68,6 +68,9 @@ static void fd_holds_release(void);
 static long sys_ftruncate(isr_params_t *params);
 static long ksys_ftruncate(int fd, long long length);
 static long ksys_truncate(const char __user *upath, long long length);
+static int32_t fd_ring_rw(struct fd_entry *e, uintptr_t addr, uint32_t count, int64_t pos,
+                          int write, int vector);
+static int32_t fd_ring_sync(struct fd_entry *e, int data);
 static long ksys_pread64(int fd, char __user *buf, size_t count, long long pos);
 static long ksys_pwrite64(int fd, const char __user *buf, size_t count, long long pos);
 static long ksys_fadvise64(int fd, long long offset, long long len, uint32_t advice);

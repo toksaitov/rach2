@@ -18245,6 +18245,47 @@ static long iov_file_read(fd_entry_t *entry, uintptr_t addr, int count, long lon
     return rc;
 }
 
+int32_t fd_ring_rw(fd_entry_t *e, uintptr_t addr, uint32_t count, int64_t pos, int write,
+                   int vector)
+{
+    int32_t rc;
+
+    if (pos < -1) {
+        return -EINVAL;
+    }
+    rc = write ? write_allowed(e) : read_allowed(e);
+    if (rc != 0) {
+        return rc;
+    }
+    if (!iov_mount_file(e)) {
+        return -EOPNOTSUPP;
+    }
+    if (vector) {
+        if (count > IOV_MAX_LOCAL) {
+            return -EINVAL;
+        }
+        return write ? (int32_t)iov_file_write(e, addr, (int)count, pos, iov_append_file(e))
+                     : (int32_t)iov_file_read(e, addr, (int)count, pos);
+    }
+    if (pos >= 0) {
+        return write ? (int32_t)pwrite_at(e, (const char __user *)addr, count, pos)
+                     : (int32_t)pread_at(e, (char __user *)addr, count, pos);
+    }
+    return write ? write_entry(e, (const char __user *)addr, count, 0)
+                 : read_entry(e, (char __user *)addr, count);
+}
+
+int32_t fd_ring_sync(fd_entry_t *e, int data)
+{
+    if (!e || (e->flags & FD_FLAG_PATH)) {
+        return -EBADF;
+    }
+    if (!iov_mount_file(e)) {
+        return -EINVAL;
+    }
+    return (int32_t)sync_entry(e, data ? vfs_fdatasync : vfs_fsync);
+}
+
 /* Linux 6.12's per-call read/write flags; NOWAIT and ATOMIC are unsupported. */
 #define RWF_HIPRI     0x01u
 #define RWF_DSYNC     0x02u

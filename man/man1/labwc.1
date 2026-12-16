@@ -1,4 +1,4 @@
-.Dd December 8, 2026
+.Dd December 16, 2026
 .Dt LABWC 1
 .Os
 .Sh NAME
@@ -14,6 +14,16 @@ and starts
 with
 .Nm xfce4-session
 as its session command.
+It replaces a copy of
+.Pa rc.xml
+that still holds a former default, whose SHA-256 digests
+.Pa rc.xml.former
+lists, and keeps a copy the user changed.
+The defaults bind no button on the bare desktop, where
+.Nm
+would show its own root menu;
+.Nm xfdesktop
+has its own.
 Its
 .Pa autostart
 script publishes the Wayland socket to the session bus for applications such as the screen sharing portal.

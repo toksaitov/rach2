@@ -42,6 +42,8 @@ The `io/` directory has the system calls that wait until one of several descript
 
 The manual gives the user contracts, errors, timeout limits and differences from Linux: [poll(2)](../../../man/man2/poll.2), [select(2)](../../../man/man2/select.2), [epoll(2)](../../../man/man2/epoll.2), [eventfd(2)](../../../man/man2/eventfd.2), [timerfd(2)](../../../man/man2/timerfd.2), [timer_create(2)](../../../man/man2/timer_create.2) and [inotify_init(2)](../../../man/man2/inotify_init.2).
 
+[io_uring](uring/Readme.md) supplies shared submission and completion rings, the three io_uring calls, and their file I/O and wait operations.
+
 ### Inside the kernel
 
 * `file_ops.poll` (`fs/file.h`) reports a backing's readiness: the requested `POLLIN` and `POLLOUT` that are true now, `POLLERR` and `POLLHUP` always, and the wait queue whose wake means the answer may have changed, or NULL. `poll_fd` calls it under the big lock unless the table marks it `FILE_OPS_POLL_UNLOCKED`, or all its operations `FILE_OPS_UNLOCKED` (`file_poll_unlocked`): the pipes', the unix sockets', the eventfd's and the timerfd's read their state without it, each word once or under the object's spinlock, after naming their queue, as Linux's poll operations read it after `poll_wait` (fs/pipe.c:656-705, fs/eventfd.c:118-174, fs/timerfd.c:249-263). Without the method, `poll_fd` calls `socket_poll` for a network socket and `tty_poll` for the console, and reports a regular file, a directory, the framebuffer and the mouse ready at once. The rules of each backing are in [the ipc Readme](../ipc/Readme.md) for pipes, [the network Readme](../network/Readme.md) for sockets and poll(2) for the rest.

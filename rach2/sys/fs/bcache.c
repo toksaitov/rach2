@@ -2779,6 +2779,16 @@ int bcache_order(block_device_t *dev, uint64_t blk)
     return order;
 }
 
+uint64_t bcache_dirtied(block_device_t *dev, uint64_t blk)
+{
+    uint32_t flags = cache_lock();
+    struct bbuf *b = index_find(dev, blk);
+    uint64_t dirtied = b != 0 && b->dirty && !b->write_failed ? b->dirtied : 0;
+
+    cache_unlock(flags);
+    return dirtied;
+}
+
 int bcache_copy_cached(block_device_t *dev, uint64_t blk, uint32_t offset, void *out,
                        uint32_t count)
 {
