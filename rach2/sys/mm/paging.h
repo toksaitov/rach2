@@ -506,10 +506,14 @@ void paging_huge_split_edges(struct mm *mm, uintptr_t start, uintptr_t end);
  * entries name the new frames, writable as the region is, and the
  * directory entry becomes the huge page. The old frames' references go
  * last. The caller holds the regions' lock to write, so no fault or pin
- * of this space runs meanwhile. 0 when the range is a huge page now, or
+ * of this space runs meanwhile. The huge page is charged whole to the
+ * group of the first page's charge before the old pages go, as Linux
+ * charges the new folio, so the group must have room for all of it under
+ * each memory.max above it. 0 when the range is a huge page now, or
  * already was; otherwise the negative errno of `collapse_scan`, -ENOMEM
- * when no huge page could be had, or -EINVAL when the region does not
- * allow one.
+ * when no huge page could be had, -EBUSY when a memory.max refuses its
+ * charge, as Linux's SCAN_CGROUP_CHARGE_FAIL, or -EINVAL when the region
+ * does not allow one.
  */
 int paging_collapse(struct mm *mm, uintptr_t start, int how);
 #endif

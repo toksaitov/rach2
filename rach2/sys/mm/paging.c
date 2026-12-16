@@ -5700,7 +5700,10 @@ int paging_collapse(struct mm *mm, uintptr_t start, int how)
         return -ENOMEM;
     }
     charge = table_charge(table);
-    mem_charge_to(charge, HUGE_PAGES);
+    if (mem_charge_to(charge, HUGE_PAGES) < 0) {
+        huge_unref(base);
+        return -EBUSY;
+    }
     huge_charged(base, charge);
     mmn_notify(mm, MMN_DROP, start, start + HUGE_SPAN);
     bkl_enter();
