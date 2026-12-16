@@ -5,6 +5,7 @@
 
 #include "../devfs.h"
 #include "../file.h"
+#include "../../ipc/pipe.h"
 #include "../../lib/kerrno.h"
 #include "../../mm/kheap.h"
 #include "../../mm/usercopy.h"
@@ -293,4 +294,54 @@ int32_t fuse_device_readv(struct fd_entry *e, const struct kernel_iovec *iov, in
     }
     fuse_delivered(fc, r, error);
     return error ? error : rc;
+}
+
+int32_t fuse_device_splice_read(struct fd_entry *e, struct fd_entry *out, uint32_t len,
+                                int nonblock)
+{
+    const struct fuse_in *in;
+    struct fuse_request *r;
+    struct fuse_conn *fc;
+    int32_t room = pipe_splice_room(out, nonblock, 0), put;
+    uint32_t most = len;
+    int rc;
+
+    if (room < 0) {
+        return room;
+    }
+    if ((uint32_t)room < most) {
+        most = (uint32_t)room;
+    }
+    rc = device_take(e, most, &in, &r, &fc);
+    if (rc < 0) {
+        return rc == -EMSGSIZE && most < len ? -EIO : rc;
+    }
+    user_window_open((void *)(uintptr_t)in, (uint32_t)rc);
+    put = pipe_splice_finish(out, (const char __force __user *)in, (uint32_t)rc);
+    user_window_close();
+    fuse_delivered(fc, r, put == rc ? 0 : put < 0 ? put : -EIO);
+    return put == rc ? rc : put < 0 ? put : -EIO;
+}
+
+int32_t fuse_device_splice_write(struct fd_entry *in, struct fd_entry *e, uint32_t len)
+{
+    struct fuse_out *out;
+    int32_t got, rc = -EINVAL;
+
+    if (len < sizeof(*out) || len > FUSE_MESSAGE_MAX) {
+        return -EINVAL;
+    }
+    out = kmalloc(len);
+    if (!out) {
+        return -ENOMEM;
+    }
+    got = pipe_splice_peek(in, (uint8_t *)out, len, 1);
+    if (got > 0) {
+        if ((uint32_t)got == len) {
+            rc = device_reply(e, out, len);
+        }
+        pipe_splice_consume(in, (uint32_t)got == len ? len : 0);
+    }
+    kfree(out);
+    return rc;
 }
