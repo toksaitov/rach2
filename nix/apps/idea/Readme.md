@@ -11,3 +11,5 @@ Open IntelliJ IDEA from Development or run `idea [PROJECT]`. In Project Structur
 Run `sh nix/apps/jetbrains/prove.sh idea BUILD/idea-project` from the desktop, with a new writable destination. Open `src/Main.java`, set the project SDK to Temurin 25 and wait for indexing. Build and run `Main` from its gutter and read 42. Put a breakpoint on the print line, debug `Main` and inspect `value` at the stop. Resume, change the multiplier from 7 to 8, save and run again for 48. Close the project, reopen the same directory and run again for 48.
 
 In the Linux reference, the unified distribution opened its English User Agreement under the desktop account. The agreement gates the in-IDE case. `sh nix/apps/jetbrains/prove-toolchains.sh idea` built and ran both revisions, and Temurin's `jdb` stopped in `Main` and read `value = 42`.
+
+On Rach2 in QEMU, with 8 GiB, the IDE opened the same English User Agreement within 45 seconds, holding 1.2 GiB resident, and ended on Exit. `prove-toolchains.sh idea` built and ran both revisions, and `jdb` stopped in `Main` at line 5 and read `value = 42`.
