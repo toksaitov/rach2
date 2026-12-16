@@ -122,3 +122,25 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: the panel maps with no keyboard interactivity, asks for it on demand once the pointer enters it, so that a click gives a plugin's entry the keys, and gives the request up when it hides, by `nix/desktop/panel-keyboard.patch` in the commit that adds it. With it, over a maximized window, 8 of 8 terminals started from the menu, 8 of 8 from the dock and 8 of 8 by Super+Enter ran their command, and Writer's Save As took its name, Impress's slide show ended at Esc and an unmaximized Writer took its text, 8 of 8 each.
 * Status: unreported.
 * Next: check xfce4-panel's master for a change to the panel window's keyboard mode, then send the patch. The GNU root runs Debian's xfce4-panel under labwc 0.8.3 with the same dock, and was not tried.
+
+## NixOS's cache serves compressed listings without their encoding
+
+* Project: <https://cache.nixos.org>, as it answered on 2026-12-16. The program that stored the files, and its version, are missing.
+* Fails: a listing, `HASH.ls`, that is stored compressed with Zstandard comes as `application/json` with no `Content-Encoding`, so an HTTP client hands on the packed bytes as if they were the JSON. The code that does it is not known.
+* Found: 2026-12-16, in the Linux reference guest and on the testing host, in milestone 92, when `tools/nix/space.sh` asked for 2352 MiB for TeX Live, whose archives unpack to 5990.
+* Reproduction: `curl -s --compressed -D - https://cache.nixos.org/ldk0nd4rsrxccg85yfm54m4pghinjd8d.ls | head -c 1000`. The answer names no encoding, and its body begins with the bytes 28 B5 2F FD.
+* Evidence: of the 5170 listings of TeX Live's paths, the 4470 without the header are all compressed and were last modified in June 2026; the 700 with `content-encoding: zstd` are of November and December.
+* Rach2: `tools/nix/space.sh` knows such a listing by its first bytes and reads it with `zstd`, in the commit that adds this entry.
+* Status: unreported.
+* Next: find what stored the listings of June 2026, and whether it was corrected since, then ask the NixOS infrastructure team to set the header on the stored files.
+
+## curl never ends a parallel transfer that it should retry
+
+* Project: curl 8.18.0, Ubuntu 26.04's package 8.18.0-1ubuntu2.8.
+* Fails: with `--parallel` and `--retry`, a transfer that has timed out is not made again, and curl does not exit. It polls its own event descriptor once a second with no socket in the set. The code that does it is not known.
+* Found: 2026-12-16, on the testing host, in milestone 92, when `tools/nix/space.sh` stopped among the records of TeX Live's paths after NixOS's cache had left requests without an answer.
+* Reproduction: serve a file with an HTTP server that leaves the first request without an answer, and run `curl --parallel --retry 4 --speed-limit 1 --speed-time 3 URL`. It was still running after 60 s. Without `--parallel` it had the file after 4 s.
+* Evidence: with 51 such requests, of which every third had no answer the first time, curl was stopped after 60 s in each of four runs, with the files of the others there. curl 8.14.1 of macOS got the file in 4 s.
+* Rach2: `tools/nix/space.sh` leaves out `--retry` and asks again itself, in the commit that adds this entry.
+* Status: unreported.
+* Next: try curl's current master, find the commit after 8.14.1 that brought it, then report it.
