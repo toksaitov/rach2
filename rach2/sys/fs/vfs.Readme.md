@@ -244,7 +244,7 @@ A sector torn in the middle of a write, or a write the disk acknowledged and los
 * A mount target's path from the root of the mount table, the source and the options are at most 4095 bytes each.
 * Every mount of `proc` has the device number 6, where Linux gives each PID namespace's its own, and every mount of `sysfs` 7.
 * A mount of `sysfs` shows the network interfaces of the process that reads it, where Linux shows those of the network namespace it was mounted from.
-* A mount of `devtmpfs` shows `/dev` itself, the entries root made in it among them, as Linux's does, but `size=`, `nr_inodes=` and `mode=` change nothing. It has none of the mounts made on another, such as `/dev/shm` and `/dev/mqueue` on the system's, which Linux's shows as empty directories: a listing of a `/dev` names the mounts that stand by name on that mount alone, and a lookup there enters those alone.
+* A mount of `devtmpfs` shows `/dev` itself, the entries root made in it among them, as Linux's does, but `size=`, `nr_inodes=` and `mode=` change nothing. It has none of the mounts made on another, such as `/dev/shm` and `/dev/mqueue` on the system's, which Linux's shows as empty directories, neither in a listing nor by a lookup ([synthfs.Readme.md](synthfs.Readme.md)).
 * A path of `/proc` looked up before a remount keeps the `hidepid=` it was looked up with, so that a descriptor of a directory opened before still lists as it did.
 * A mount inside `/dev`, `/proc` or `/sys` is on a path of at most 255 bytes within the type, named by that path and not through a link such as `/proc/PID/root`. A bind of `/proc/self` follows the process that looks it up, not the one that made it.
 * `MS_REC` does not show a KRFFS volume below the source.
