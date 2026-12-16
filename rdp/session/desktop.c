@@ -81,7 +81,7 @@ struct desktop {
     int wheel, hwheel; /* Remainders in RDP units, 120 to a notch. */
     uint16_t high_surrogate;
     pid_t resizer;
-    unsigned width, height; /* The last size requested of wlr-randr. */
+    unsigned width, height, scale; /* The last ones asked of wlr-randr. */
 };
 
 /** Add an I/O descriptor to the desktop's poll set. */
@@ -298,26 +298,36 @@ static void desktop_unicode(struct rdp_desktop *base, uint32_t code)
     }
 }
 
-/** Run the output manager on the private display with the latest requested size. */
-static void desktop_resize(struct rdp_desktop *base, unsigned width, unsigned height)
+/**
+ * Run the output manager on the private display with the latest requested
+ * size and scale, the scale in percent: a client at 200 sees the desktop's
+ * text and windows at twice their size. A scale outside RDP_SCALE_NONE to
+ * RDP_SCALE_MAX is taken as RDP_SCALE_NONE.
+ */
+static void desktop_resize(struct rdp_desktop *base, unsigned width, unsigned height,
+                           unsigned scale)
 {
     struct desktop *d = (struct desktop *)base;
-    char mode[32];
+    char mode[32], factor[16];
 
     if (width < 200 || height < 200 || width > 8192 || height > 8192)
         return;
     width &= ~1U;
+    if (scale < RDP_SCALE_NONE || scale > RDP_SCALE_MAX)
+        scale = RDP_SCALE_NONE;
     if (d->resizer > 0) {
         d->width = width;
         d->height = height;
+        d->scale = scale;
         return;
     }
-    d->width = d->height = 0;
+    d->width = d->height = d->scale = 0;
     snprintf(mode, sizeof(mode), "%ux%u", width, height);
+    snprintf(factor, sizeof(factor), "%u.%02u", scale / 100, scale % 100);
     d->resizer = fork();
     if (d->resizer == 0) {
-        execlp("wlr-randr", "wlr-randr", "--output", "HEADLESS-1", "--custom-mode", mode,
-               (char *)NULL);
+        execlp("wlr-randr", "wlr-randr", "--output", "HEADLESS-1", "--custom-mode", mode, "--scale",
+               factor, (char *)NULL);
         _exit(127);
     }
 }
@@ -336,7 +346,7 @@ static int desktop_children(struct rdp_desktop *base)
     if (d->resizer > 0 && waitpid(d->resizer, NULL, WNOHANG) == d->resizer) {
         d->resizer = 0;
         if (d->width)
-            desktop_resize(base, d->width, d->height);
+            desktop_resize(base, d->width, d->height, d->scale);
     }
     return 0;
 }

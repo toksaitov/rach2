@@ -65,6 +65,7 @@ Card #6346 made this list at `a82fc0d78` on `milestone/92-apps` and brought it u
 * #6325: the kernel does not read the options of an IPv4 reply.
 * #6213: the remote desktop over UDP stays off until a Microsoft client has tried it, and two users at once holds nothing.
 * #6282: AVC444's and AVC420's last columns are slightly off at a width of 1366, within tolerance, and `avc444v2-width.patch` goes with FreeRDP's next release.
+* #6367: the private Xfce desktop has no recording source for the client's microphone, which reaches only the memory desktop; the final plan does not ask for it.
 * #6337: during heavy traffic over the poor line a few letters took 350 to 520 ms while TCP recovered.
 * #6331: VS Code's maximized window comes back narrow after a change of focus, Code's own fault; a labwc that keeps the size it set was not tried.
 * #6285: the GNU root's Debian panel under labwc 0.8.3 was not tried for the dock's keyboard fault.

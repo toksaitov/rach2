@@ -89,6 +89,26 @@ static void read_formats(struct clip *p, const CLIPRDR_FORMAT_LIST *list)
     p->client_kinds &= p->kinds;
 }
 
+static void offer_client(struct conn *c, uint32_t kinds);
+
+/**
+ * The client's first list of formats ends the channel's start ([MS-RDPECLIP]
+ * 1.3.2.1): offer it what the desktop had copied before, which the hello
+ * brought, unless the client brings a copy of its own, which the desktop
+ * takes, with the lock held.
+ */
+static void channel_ready(struct conn *c)
+{
+    struct clip *p = &c->clip;
+
+    if (p->ready)
+        return;
+    p->ready = 1;
+    if (p->early && (!(p->ways & RDP_CLIP_IN) || !p->client_kinds))
+        offer_client(c, p->early_kinds);
+    p->early = 0;
+}
+
 /**
  * The client copied: say so to the session. A list of files is fetched first,
  * since the session needs their names to offer them.
@@ -104,9 +124,12 @@ static UINT on_client_format_list(CliprdrServerContext *ctx, const CLIPRDR_FORMA
     r.common.msgFlags = CB_RESPONSE_OK;
     if (ctx->ServerFormatListResponse(ctx, &r) != CHANNEL_RC_OK)
         return ERROR_INTERNAL_ERROR;
-    if (!(p->ways & RDP_CLIP_IN))
-        return CHANNEL_RC_OK;
     pthread_mutex_lock(&p->lock);
+    if (!(p->ways & RDP_CLIP_IN)) {
+        channel_ready(c);
+        pthread_mutex_unlock(&p->lock);
+        return CHANNEL_RC_OK;
+    }
     p->ours = 0;
     read_formats(p, list);
     p->stale = 1;
@@ -121,6 +144,7 @@ static UINT on_client_format_list(CliprdrServerContext *ctx, const CLIPRDR_FORMA
     } else {
         clip_offer_session(c);
     }
+    channel_ready(c);
     pthread_mutex_unlock(&p->lock);
     return CHANNEL_RC_OK;
 }
@@ -434,17 +458,29 @@ static void session_asks(struct conn *c, uint32_t kind)
     }
 }
 
-/** Act on the session's clipboard messages. */
+/**
+ * Act on the session's clipboard messages. An offer that comes before the
+ * channel is ready, as the one the hello brings does, waits for
+ * channel_ready(); the channel's thread runs only once it is open.
+ */
 int clip_from_session(struct conn *c, const struct rdp_msg *m)
 {
     struct clip *p = &c->clip;
     const struct rdp_msg_clip *k = (const void *)m->body;
-    int r;
+    int offer = m->hdr.type == RDP_MSG_CLIP_OFFER && rdp_msg_fits(m, sizeof(*k)), r;
 
-    if (!p->opened)
+    if (!p->opened) {
+        if (offer) {
+            p->early = 1;
+            p->early_kinds = k->kind;
+        }
         return 0;
+    }
     pthread_mutex_lock(&p->lock);
-    if (m->hdr.type == RDP_MSG_CLIP_OFFER && rdp_msg_fits(m, sizeof(*k))) {
+    if (offer && !p->ready) {
+        p->early = 1;
+        p->early_kinds = k->kind;
+    } else if (offer) {
         offer_client(c, k->kind);
     } else if (m->hdr.type == RDP_MSG_CLIP_ASK && rdp_msg_fits(m, sizeof(*k))) {
         session_asks(c, k->kind);

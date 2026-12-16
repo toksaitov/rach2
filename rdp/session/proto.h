@@ -54,6 +54,7 @@ enum rdp_msg_type {
     RDP_MSG_UDP_ANSWER, /* d->c: struct rdp_msg_udp_answer, the tunnel's socket */
     RDP_MSG_UDP_EXPECT, /* d->u: struct rdp_msg_udp_expect, the socket's other end */
     RDP_MSG_PATH,       /* c->d: struct rdp_msg_path, what the connection measured */
+    RDP_MSG_CURSOR_AGAIN, /* c->s: send the pointer's image again */
 };
 
 /** The start of every message. */
@@ -124,6 +125,7 @@ struct rdp_msg_hello {
     uint32_t layout;
     uint32_t flags; /* RDP_HELLO_* */
     char client[64];
+    uint32_t scale; /* the client's scale in percent, 100 to 500 */
 };
 #define RDP_HELLO_AUDIO 0x1 /* the client plays sound */
 #define RDP_HELLO_CLIP  0x2 /* the client shares its clipboard */
@@ -207,11 +209,17 @@ struct rdp_msg_release {
     uint32_t sent;
 };
 
-/** A new size for the desktop. */
+/** A new size for the desktop, or a new scale at the same size. */
 struct rdp_msg_resize {
     uint32_t width;
     uint32_t height;
+    uint32_t scale; /* in percent, 100 to 500, as struct rdp_msg_hello's */
 };
+
+/* The scale of a desktop that the client says nothing of, and the bounds of
+ * one it may ask for ([MS-RDPBCGR] 2.2.1.3.2, [MS-RDPEDISP] 2.2.2.2.1). */
+#define RDP_SCALE_NONE 100
+#define RDP_SCALE_MAX  500
 
 /**
  * A frame lent to the connection, as struct rdp_frame without its pointers

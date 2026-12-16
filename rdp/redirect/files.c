@@ -442,6 +442,11 @@ static int stat_drive(const struct place *at, struct stat *st)
     return 0;
 }
 
+/**
+ * FUSE's getattr: the attributes of a path, from the cache of the client's
+ * listings, the lengths that writes here left, or the client's list of a
+ * copy. Returns 0 or -errno: -ENOENT for a name the client does not list.
+ */
 static int files_getattr(const char *path, struct stat *st, struct fuse_file_info *fi)
 {
     struct place at;
@@ -490,6 +495,11 @@ static void list_pasted(const struct place *at, struct filling *f)
     }
 }
 
+/**
+ * FUSE's readdir: the names of a directory, all at once, from the cache of
+ * the client's listings for a drive's directory and from the lists of copies
+ * for the rest. Returns 0 or -errno.
+ */
 static int files_readdir(const char *path, void *buf, fuse_fill_dir_t fill, off_t offset,
                          struct fuse_file_info *fi, enum fuse_readdir_flags flags)
 {
@@ -600,6 +610,11 @@ static int open_drive(const struct place *at, uint32_t flags, struct fuse_file_i
     return err;
 }
 
+/**
+ * FUSE's open: open a drive's file at the client, or a file of a copy, which
+ * is only read. The handle in fi->fh is freed by files_release(). Returns 0
+ * or -errno: -EROFS for a copy's file opened to write.
+ */
 static int files_open(const char *path, struct fuse_file_info *fi)
 {
     int mode = fi->flags & O_ACCMODE;
@@ -624,6 +639,11 @@ static int files_open(const char *path, struct fuse_file_info *fi)
     return f ? keep_handle(fi, &at, index, 0, 0, 0) : -ENOENT;
 }
 
+/**
+ * FUSE's create: make a new file on a drive and open it; the mode is the
+ * client's to choose. Returns 0, -EEXIST when the client has the name, or
+ * another -errno.
+ */
 static int files_create(const char *path, mode_t mode, struct fuse_file_info *fi)
 {
     struct place at;
@@ -640,6 +660,9 @@ static int files_create(const char *path, mode_t mode, struct fuse_file_info *fi
     return err;
 }
 
+/**
+ * FUSE's release: close the file at the client and free its handle. Returns 0.
+ */
 static int files_release(const char *path, struct fuse_file_info *fi)
 {
     struct handle *h = (struct handle *)(uintptr_t)fi->fh;
@@ -718,6 +741,10 @@ static int transfer(const struct handle *h, uint32_t op, char *in, const char *o
     return (int)done;
 }
 
+/**
+ * FUSE's read: the bytes at `offset`, fewer only at the end. Returns their
+ * count or -errno.
+ */
 static int files_read(const char *path, char *buf, size_t size, off_t offset,
                       struct fuse_file_info *fi)
 {
@@ -728,6 +755,11 @@ static int files_read(const char *path, char *buf, size_t size, off_t offset,
                     (uint64_t)offset);
 }
 
+/**
+ * FUSE's write: write at `offset` on the client, and let the file's length
+ * here and in the cache grow to what was written. Returns the bytes written,
+ * fewer when a piece failed, or -errno when none was.
+ */
 static int files_write(const char *path, const char *buf, size_t size, off_t offset,
                        struct fuse_file_info *fi)
 {
@@ -748,6 +780,10 @@ static int files_write(const char *path, const char *buf, size_t size, off_t off
     return n;
 }
 
+/**
+ * FUSE's truncate: set a drive's file's length at the client and here. Returns
+ * 0 or -errno.
+ */
 static int files_truncate(const char *path, off_t size, struct fuse_file_info *fi)
 {
     struct rdp_file_ask q = {.op = RDP_FILE_SIZE, .size = (uint64_t)size};
@@ -785,6 +821,10 @@ static int64_t time_ns(const struct timespec *ts)
     return (int64_t)ts->tv_sec * 1000000000 + ts->tv_nsec;
 }
 
+/**
+ * FUSE's utimens: set the times the client keeps of a path. Returns 0 or
+ * -errno.
+ */
 static int files_utimens(const char *path, const struct timespec ts[2], struct fuse_file_info *fi)
 {
     struct rdp_file_ask q = {.op = RDP_FILE_TIMES};
@@ -827,6 +867,10 @@ static int files_chown(const char *path, uid_t uid, gid_t gid, struct fuse_file_
                                                                                           : -EPERM;
 }
 
+/**
+ * FUSE's mkdir: make a directory on a drive; the mode is the client's. Returns
+ * 0 or -errno.
+ */
 static int files_mkdir(const char *path, mode_t mode)
 {
     struct rdp_file_ask q = {.op = RDP_FILE_MKDIR};
@@ -864,6 +908,10 @@ static int files_rmdir(const char *path)
     return err;
 }
 
+/**
+ * FUSE's unlink: remove a file of a drive. A file still open here keeps its
+ * handles but no longer has the name. Returns 0 or -errno.
+ */
 static int files_unlink(const char *path)
 {
     struct rdp_file_ask q = {.op = RDP_FILE_UNLINK};
@@ -883,6 +931,12 @@ static int files_unlink(const char *path)
     return err;
 }
 
+/**
+ * FUSE's rename, within one drive, replacing what is at `to` unless
+ * RENAME_NOREPLACE: the open files at `from` and under it move with it.
+ * Returns 0 or -errno: -EXDEV between drives, -EBUSY for a drive's root,
+ * -EINVAL for other flags.
+ */
 static int files_rename(const char *from, const char *to, unsigned flags)
 {
     struct rdp_file_ask q = {.op = RDP_FILE_RENAME};
@@ -919,6 +973,10 @@ static int files_rename(const char *from, const char *to, unsigned flags)
     return err;
 }
 
+/**
+ * FUSE's statfs: a drive's size and free space, as the client says. Returns 0
+ * or -errno.
+ */
 static int files_statfs(const char *path, struct statvfs *st)
 {
     struct rdp_file_ask q = {.op = RDP_FILE_SPACE};
