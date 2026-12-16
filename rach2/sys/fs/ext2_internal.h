@@ -673,6 +673,7 @@ struct ext2_link {
     uint32_t expect, found;
     uint32_t parent;
     uint32_t subdirs; /* an orphan directory's, found when walked as no entry's */
+    uint32_t gone;    /* and its names of directories that the check clears */
     uint8_t orphan;   /* an orphan no entry of a live directory has named yet */
     uint8_t dir;      /* the orphan is a directory, its entries walked apart */
     uint8_t bit;      /* the inode bitmap calls it free, so the check sets its bit */
