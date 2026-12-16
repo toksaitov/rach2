@@ -124,7 +124,7 @@ int netdev_seen_count(void)
     for (i = 0; i < netdev_listed(); i++) {
         n += netdev_at(i)->ns == ns;
     }
-    return n;
+    return n + (ns && ns->lo);
 }
 
 struct netdev *netdev_seen_at(int n)
@@ -138,7 +138,7 @@ struct netdev *netdev_seen_at(int n)
             return nd;
         }
     }
-    return 0;
+    return ns && n == 0 ? netif_lo_of(ns) : 0;
 }
 
 struct netdev *netdev_seen_by_index(int index)
@@ -181,11 +181,6 @@ int net_ns_named(int by_fd, uint32_t id, const struct netns **to)
     }
     *to = ns == &init_netns ? 0 : ns;
     return 0;
-}
-
-struct netdev *netif_ns_lo(void)
-{
-    return current_proc ? proc_netns(current_proc)->lo : 0;
 }
 
 struct netdev *netif_lo_of(const struct netns *ns)

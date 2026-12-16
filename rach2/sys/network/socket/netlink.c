@@ -1137,9 +1137,6 @@ static struct netdev *link_asked(const uint8_t *req, uint32_t body)
         }
         attr += (len + 3u) & ~3u;
     }
-    if (!net_ns_seen() && link_is(netif_ns_lo(), index, name, name_len)) {
-        return netif_ns_lo();
-    }
     for (i = 0; i < n; i++) {
         struct netdev *nd = netdev_seen_at(i);
 
@@ -3163,16 +3160,6 @@ static void netconf_answer(struct nl_build *b, const uint8_t *req, uint16_t flag
     netconf_msg(b, family == AF_INET6 ? AF_INET6 : AF_INET, index, 0);
 }
 
-/** Append `nd`'s link for RTM_GETLINK, else its addresses. */
-static void link_or_addrs(struct nl_build *b, uint16_t type, const struct netdev *nd)
-{
-    if (type == RTM_GETLINK) {
-        link_msg(b, nd, NLM_F_MULTI);
-    } else {
-        addr_msgs(b, nd);
-    }
-}
-
 /** Answer the NETLINK_ROUTE request of `type` and `flags`, whose header is
  * `req` and whose body of `body` bytes follows it, about the caller's
  * network namespace: its interfaces, addresses, routes, neighbours and
@@ -3256,9 +3243,6 @@ static void answer(struct nl_build *b, const uint8_t *req, uint16_t type, uint16
         if (netdev_seen_at(i)) {
             addr6_msgs(b, netdev_seen_at(i));
         }
-    }
-    if (!net_ns_seen() && netif_ns_lo() && (type == RTM_GETLINK || family != AF_INET6)) {
-        link_or_addrs(b, type, netif_ns_lo());
     }
     end_msg(b, 0, 0);
 }
