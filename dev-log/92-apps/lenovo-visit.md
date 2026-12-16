@@ -109,3 +109,19 @@ sh tests/system/installed-desktop/run.sh start
 ```
 
 Use the driver's `ssh`, `login`, `shot` and `keys` commands in place of the machine connection. Repeat the same menu changes and checks with the fixture's data device and without netconsole. Use QEMU's serial log for the unmount, reboot and panic checks. In the desktop row give `RACH2_TRIAL_RENDERER=llvmpipe`, and record its GPU-only rows as deferred. For RDP the rehearsal requires the software encoder and the same reconnect and SSH evidence. For EEVEE use `eevee /run/eevee llvmpipe`. Give each QEMU boot an explicit reboot or poweroff and save the serial log before starting the next. Record each time from the start of the boot to its return, and the duration of staging and the last restore.
+
+The first WSL rehearsal used payload `1fda1b3dec`. Staging the disk took 328 s. The console checks passed, each of the eight trial boots returned to fallback, and the fixture's saved release kernel was restored to both slots and verified by digest. Every serial log of the trial shutdowns reported a clean root unmount. The first service reading caught Docker still activating, so the next run waits for systemd to settle and checks every unit individually.
+
+| Boot | Seconds from preparation of the boot to fallback |
+|---|---:|
+| Pressure kernel, without the pressure workload | 17 |
+| Console with the service restart and journal check | 45 |
+| Docker and Tailscale startup | 35 |
+| Desktop startup | 35 |
+| Private RDP listener startup | 32 |
+| Everyday programs' desktop startup | 31 |
+| IDEs' desktop startup | 32 |
+| Graphics programs' desktop startup | 33 |
+| Final restore through poweroff | 16 |
+
+The eight trial notices allow up to 80 minutes with the goes and notices in order. The 35 GiB transfer takes about six minutes at the plan's measured wire rate before filesystem writes are counted. Allow two to two and a half hours after the payload is on MAC for the released-system checks, the notices, the boots, the pressure and desktop checks, the application scripts and the return. The physical timing and GPU measurements must come from the visit itself.
