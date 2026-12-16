@@ -369,11 +369,12 @@ void fuse_read_update_size(struct fuse_node *n, uint64_t size, uint64_t version)
 }
 
 /** Get or set attributes by the request `op` with the input and the wait
- * `args` has, taking the reply's as `fuse_attr_take` does with `version`.
+ * `asked` has, taking the reply's as `fuse_attr_take` does with `version`.
  * The old reply ends at the device number. */
-static int attr_call(struct fuse_node *n, uint32_t op, struct fuse_args *args, struct vfs_stat *st,
-                     uint64_t version)
+static int attr_call(struct fuse_node *n, uint32_t op, const struct fuse_args *asked,
+                     struct vfs_stat *st, uint64_t version)
 {
+    struct fuse_args args = *asked;
     struct fuse_attr_out out;
     struct fuse_conn *fc = n->fs->conn;
     int rc = fuse_conn_ready(fc);
@@ -381,10 +382,10 @@ static int attr_call(struct fuse_node *n, uint32_t op, struct fuse_args *args, s
     if (rc != 0) {
         return rc;
     }
-    args->out = &out;
-    args->min = fuse_conn_minor(fc) < 9 ? FUSE_COMPAT_ATTR_SIZE : sizeof(out);
-    args->max = args->min;
-    rc = fuse_call(fc, op, n->id, args);
+    args.out = &out;
+    args.min = fuse_conn_minor(fc) < 9 ? FUSE_COMPAT_ATTR_SIZE : sizeof(out);
+    args.max = args.min;
+    rc = fuse_call(fc, op, n->id, &args);
     return rc < 0 ? rc : fuse_attr_take(n, &out.attr, out.valid, out.valid_nsec, version, st);
 }
 
