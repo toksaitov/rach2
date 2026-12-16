@@ -92,6 +92,15 @@ def daemon_pid(account):
     return int(said.split()[1]) if said else None
 
 
+def stop_keyring(daemon):
+    """Signal the keyring as its account and wait for its pidfd to report exit."""
+    try:
+        signal.pidfd_send_signal(daemon, signal.SIGTERM)
+    except ProcessLookupError:
+        return 0
+    return 0 if select.select([daemon], [], [], 2)[0] else 1
+
+
 def unlock_keyring(name, password):
     """Unlock the login keyring of `name` with `password`, or create it.
 
@@ -116,21 +125,24 @@ def unlock_keyring(name, password):
         if pid is None:
             log("keyring: %s: no keyring daemon" % name)
             return
-        if not pam.authenticate(name, password, service=KEYRING,
-                                env={"XDG_RUNTIME_DIR": "/run/user/%d" % account.pw_uid}):
-            log("keyring: %s: not unlocked" % name)
-            return
-        if bus_call(account, "get-property", SECRETS, LOGIN_KEYRING, COLLECTION, "Locked"):
-            return
-        if last:
-            log("keyring: %s: not on the bus" % name)
-            return
         daemon = os.pidfd_open(pid)
         try:
+            if not pam.authenticate(name, password, service=KEYRING,
+                                    env={"XDG_RUNTIME_DIR": "/run/user/%d" % account.pw_uid}):
+                log("keyring: %s: not unlocked" % name)
+                return
+            if bus_call(account, "get-property", SECRETS, LOGIN_KEYRING, COLLECTION, "Locked"):
+                return
+            if last:
+                log("keyring: %s: not on the bus" % name)
+                return
             if daemon_pid(account) == pid:
-                signal.pidfd_send_signal(daemon, signal.SIGTERM)
-                if not select.select([daemon], [], [], 2)[0]:
-                    log("keyring: %s: daemon still running" % name)
+                result = subprocess.run(
+                    [sys.executable, __file__, "--stop-keyring", str(daemon)],
+                    user=account.pw_uid, group=account.pw_gid, extra_groups=[],
+                    pass_fds=(daemon,), check=False)
+                if result.returncode:
+                    log("keyring: %s: daemon did not stop" % name)
                     return
         finally:
             os.close(daemon)
@@ -233,6 +245,8 @@ def main():
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--stop-keyring":
+        sys.exit(stop_keyring(int(sys.argv[2])))
     if len(sys.argv) == 3 and sys.argv[1] == "--keyring":
         try:
             unlock_keyring(sys.argv[2], sys.stdin.buffer.read().decode("utf-8"))
