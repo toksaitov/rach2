@@ -211,6 +211,9 @@ static UINT on_caps_advertise(RdpgfxServerContext *ctx, const RDPGFX_CAPS_ADVERT
     UINT32 i;
     UINT rc;
 
+    for (i = 0; i < pdu->capsSetCount; i++)
+        conn_log(c, "graphics capability 0x%05x flags 0x%08x", pdu->capsSets[i].version,
+                 pdu->capsSets[i].flags);
     for (v = 0; v < sizeof(versions) / sizeof(versions[0]); v++)
         for (i = 0; i < pdu->capsSetCount; i++)
             if (pdu->capsSets[i].version == versions[v])
@@ -223,18 +226,13 @@ found:
     if (caps.version >= RDPGFX_CAPVERSION_10) {
         if (!h264)
             caps.flags |= RDPGFX_CAPS_FLAG_AVC_DISABLED;
-        if (!(caps.flags & RDPGFX_CAPS_FLAG_AVC_DISABLED))
-            g->codec = caps.flags & RDPGFX_CAPS_FLAG_AVC_THINCLIENT ? CODEC_AVC420 : CODEC_AVC444V2;
-        else
-            g->codec = CODEC_PROGRESSIVE;
+        /* Windows App on macOS needs one H.264 picture per command. */
+        g->codec = caps.flags & RDPGFX_CAPS_FLAG_AVC_DISABLED ? CODEC_PROGRESSIVE : CODEC_AVC420;
     } else if (caps.version == RDPGFX_CAPVERSION_81) {
         if (!h264)
             caps.flags &= ~RDPGFX_CAPS_FLAG_AVC420_ENABLED;
         g->codec = caps.flags & RDPGFX_CAPS_FLAG_AVC420_ENABLED ? CODEC_AVC420 : CODEC_PROGRESSIVE;
     }
-    /* AVC444v2 came with 10.1; a 10.0 client decodes the first layout. */
-    if (g->codec == CODEC_AVC444V2 && caps.version == RDPGFX_CAPVERSION_10)
-        g->codec = CODEC_AVC444;
     (void)!freerdp_settings_set_bool(s, FreeRDP_GfxH264,
                                      g->codec <= CODEC_AVC420 && g->codec != CODEC_NONE);
     (void)!freerdp_settings_set_bool(s, FreeRDP_GfxAVC444, g->codec == CODEC_AVC444);

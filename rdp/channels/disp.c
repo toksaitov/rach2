@@ -24,11 +24,11 @@ static UINT on_layout(DispServerContext *ctx, const DISPLAY_CONTROL_MONITOR_LAYO
             continue;
         /* [MS-RDPEDISP] 2.2.2.2.1: the width is even, 200 to 8192. */
         r.width = m->Width & ~1u;
-        r.height = m->Height;
+        r.height = m->Height & ~1U;
         r.scale = m->DesktopScaleFactor >= RDP_SCALE_NONE && m->DesktopScaleFactor <= RDP_SCALE_MAX
                       ? m->DesktopScaleFactor
                       : RDP_SCALE_NONE;
-        if (r.width < 200 || r.width > 8192 || r.height < 200 || r.height > 8192)
+        if (r.width < 200 || r.width > 8192 || m->Height < 200 || m->Height > 8192)
             return CHANNEL_RC_OK;
         conn_send_session(c, RDP_MSG_RESIZE, &r, sizeof(r));
         return CHANNEL_RC_OK;

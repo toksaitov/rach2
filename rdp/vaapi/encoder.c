@@ -290,8 +290,8 @@ static int encoder_open(enum path path, const struct rdp_encoder_ops *ops,
     h->path = path;
     h->config = *c;
     h->views = c->codec == RDP_CODEC_AVC420 ? 1 : 2;
-    h->width = h->views == 1 ? c->width : (c->width + 15) & ~15u;
-    h->height = h->views == 1 ? c->height : (c->height + 15) & ~15u;
+    h->width = (c->width + 15) & ~15u;
+    h->height = (c->height + 15) & ~15u;
     /* AVC444v2's V half starts at half the width rounded up to 32. */
     if (c->codec == RDP_CODEC_AVC444V2)
         h->width = (c->width + 31) & ~31u;
