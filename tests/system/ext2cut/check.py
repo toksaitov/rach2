@@ -110,13 +110,14 @@ given; `--jobs` is the replay's processes, 4 unless given; `--kills` adds a
 cut after each write that keeps every write before it. `--words` adds the
 kernel's arguments of the load, which take the place of the case's own, and
 `--shape` changes one key of the shape, as `--shape queue=4` or `--shape
-bus=ahci`. A machine that says nothing for SILENCE seconds fails its case,
-unless `--patient` leaves the end of a stuck machine to whoever runs the
-script.
+bus=ahci`. `--arch i686` boots the cases on i686, with that build's kernel
+and root, but for those of a rename, which their names choose. A machine
+that says nothing for SILENCE seconds fails its case, unless `--patient`
+leaves the end of a stuck machine to whoever runs the script.
 
 It needs `make ARCH=x86_64 rach2 build/x86_64/images/ext2cut-test.krffs`,
 qemu-system-x86_64, mke2fs, e2fsck and, for a shared attribute block,
-debugfs, and for `rename_i686` `make ARCH=i686 rach2
+debugfs, and for `rename_i686` and `--arch i686` `make ARCH=i686 rach2
 build/images/ext2cut-test.krffs` and qemu-system-i386. QEMU's accelerator is
 the one RACH2_QEMU_ACCEL names, or else KVM when /dev/kvm is there and TCG
 when not.
@@ -425,9 +426,10 @@ def boot(work, kernel, words, shape, patient, logged=True, arch="x86_64", trap=N
     return said
 
 
-def run_case(name, work, kernel, seed, patient, more, changes, jobs, kills):
-    """Run case `name` in the directory `work`, with the kernel's arguments
-    `more` added and the shape's `changes` made; raise Failed on a fault."""
+def run_case(name, work, kernel, seed, patient, more, changes, jobs, kills, arch="x86_64"):
+    """Run case `name` in the directory `work` on `arch`, with the kernel's
+    arguments `more` added and the shape's `changes` made; raise Failed on a
+    fault."""
     words, own, always = CASES[name]
     kills = kills or always
     shape = dict(SHAPE, **own)
@@ -439,7 +441,7 @@ def run_case(name, work, kernel, seed, patient, more, changes, jobs, kills):
     base = os.path.join(work, "base.img")
     trap = make_volume(work, base, shape)
     shutil.copyfile(base, os.path.join(work, "disk.img"))
-    boot(work, kernel, words, shape, patient, trap=trap)
+    boot(work, kernel, words, shape, patient, arch=arch, trap=trap)
     p = subprocess.run(["e2fsck", "-fn", os.path.join(work, "disk.img")],
                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                        stderr=subprocess.STDOUT, check=False,
@@ -499,10 +501,10 @@ def files(path, group):
         return {}, ["the volume cannot be read: %s" % why]
 
 
-def run_image_case(name, work, kernel, patient):
-    """Run the case `name` of IMAGES in the directory `work`: mount the
-    volume once, as the installed system does at boot, and then once to fill
-    it, each time judging it; raise Failed on a fault."""
+def run_image_case(name, work, kernel, patient, arch="x86_64"):
+    """Run the case `name` of IMAGES in the directory `work` on `arch`:
+    mount the volume once, as the installed system does at boot, and then
+    once to fill it, each time judging it; raise Failed on a fault."""
     image, group = IMAGES[name]
     disk = os.path.join(work, "disk.img")
     with lzma.open(os.path.join(HERE, image)) as src, open(disk, "wb") as dst:
@@ -518,7 +520,7 @@ def run_image_case(name, work, kernel, patient):
     for words in ("cut.check", "cut.check cut.fill"):
         console = os.path.join(work, "console")
         start = os.path.getsize(console) if os.path.exists(console) else 0
-        said = boot(work, kernel, words, SHAPE, patient, logged=False)
+        said = boot(work, kernel, words, SHAPE, patient, logged=False, arch=arch)
         with open(console, "rb") as f:
             f.seek(start)
             for line in f.read().decode("latin-1").splitlines():
@@ -729,6 +731,7 @@ def main(argv):
     changes = {}
     jobs = 4
     kills = False
+    arch = "x86_64"
     args = list(argv)
     while args and args[0].startswith("--"):
         opt = args.pop(0)
@@ -749,6 +752,11 @@ def main(argv):
             jobs = int(args.pop(0))
         elif opt == "--kills":
             kills = True
+        elif opt == "--arch":
+            arch = args.pop(0)
+            if arch not in ARCHES:
+                args = []
+                break
         elif opt == "--shape":
             key, _, value = args.pop(0).partition("=")
             if key not in SHAPE:
@@ -760,11 +768,11 @@ def main(argv):
             break
     if not args or any(a not in CASES and a not in IMAGES and a not in RENAMES for a in args):
         print("usage: check.py [--keep] [--patient] [--kernel FILE] [--seed S] [--jobs N]\n"
-              "           [--kills] [--words WORDS] [--shape KEY=VALUE] CASE ...",
+              "           [--kills] [--words WORDS] [--shape KEY=VALUE] [--arch ARCH] CASE ...",
               file=sys.stderr)
         return 2
     for name in args:
-        build = ARCHES[RENAMES.get(name, "x86_64")][0]
+        build = ARCHES[RENAMES.get(name, arch)][0]
         for path in (kernel or os.path.join(REPO, build, "rach2/kernel"),
                      os.path.join(REPO, build, "images/ext2cut-test.krffs")):
             if not os.path.isfile(path):
@@ -776,14 +784,14 @@ def main(argv):
     for name in args:
         work = tempfile.mkdtemp(prefix="rach2-ext2cut-%s." % name, dir=scratch)
         try:
-            built = kernel or os.path.join(REPO, ARCHES[RENAMES.get(name, "x86_64")][0],
+            built = kernel or os.path.join(REPO, ARCHES[RENAMES.get(name, arch)][0],
                                            "rach2/kernel")
             if name in RENAMES:
                 run_rename_case(name, work, built, patient)
             elif name in IMAGES:
-                run_image_case(name, work, built, patient)
+                run_image_case(name, work, built, patient, arch)
             else:
-                run_case(name, work, built, seed, patient, more, changes, jobs, kills)
+                run_case(name, work, built, seed, patient, more, changes, jobs, kills, arch)
         except (Failed, OSError, subprocess.CalledProcessError) as why:
             print("ext2cut: %s: kept %s" % (name, work))
             print("ext2cut: %s: fail: %s" % (name, why), flush=True)
