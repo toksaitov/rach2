@@ -371,6 +371,30 @@ lowered in the last ten minutes, by Linux's values:
 5, send every datagram without DF, in fragments past the interface's MTU
 whatever the path's.
 A TCP connection's segments follow it too.
+.It Dv IP_RECVERR
+On a UDP socket, set or get whether the socket keeps the errors ICMP
+reports about its IPv4 datagrams, as Linux does: a destination
+unreachable, a time exceeded or a parameter problem about a datagram the
+socket sent, whether or not it is connected.
+Each becomes the socket's pending error, which its next call or
+.Dv SO_ERROR
+reports once, and goes on its error queue, which
+.Xr poll 2
+reports with
+.Dv POLLERR
+and a receive with
+.Dv MSG_ERRQUEUE
+reads
+.Pq Xr recv 2 .
+Without it only a connected socket hears of an error, and only of one
+Linux counts as fatal, such as a port unreachable.
+With it a send that a full queue loses fails with
+.Er ENOBUFS .
+Turning it off drops the errors queued.
+On another socket it fails with
+.Er ENOPROTOOPT .
+glibc's resolver sets it on each socket it asks a name server through,
+and gives up on a server that refuses it.
 .It Dv IP_OPTIONS
 .Fn getsockopt
 returns an empty value, a length of 0, since no socket keeps IP options,
@@ -386,7 +410,6 @@ and more than 40 bytes with
 Every other option of the level fails with
 .Er ENOPROTOOPT :
 .Dv IP_HDRINCL ,
-.Dv IP_RECVERR ,
 .Dv IP_MTU ,
 .Dv IP_FREEBIND ,
 .Dv IP_TRANSPARENT ,
@@ -454,13 +477,17 @@ of each datagram, as
 .Xr recv 2
 describes.
 Zero clears the option and any other value sets it.
+.It Dv IPV6_RECVERR
+On a UDP socket, set or get whether the socket keeps the errors ICMPv6
+reports about its IPv6 datagrams, as
+.Dv IP_RECVERR
+keeps those about IPv4 ones: a destination unreachable, a packet too big,
+a time exceeded or a parameter problem.
 .El
 .Pp
 Every other option of the level fails with
 .Er ENOPROTOOPT ,
 .Dv IPV6_MTU_DISCOVER
-and
-.Dv IPV6_RECVERR
 among them.
 .Ss TCP options
 The following options use

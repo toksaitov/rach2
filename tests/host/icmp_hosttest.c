@@ -1,6 +1,7 @@
 /*
  * Exercise ping deadlines with timer interrupts still pending at each send,
- * and the check of a fragmentation-needed report against its connection.
+ * the check of a fragmentation-needed report against its connection, and
+ * the error such a report about a UDP datagram gives UDP.
  * host-deps: rach2/sys/network/ip/icmp.c rach2/sys/network/ip6/addr6.c
  * host-deps: rach2/sys/network/socket/address.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
@@ -11,6 +12,9 @@
 #include "network/core/byteorder.h"
 #include "network/net.h"
 #include "network/tcp/tcp.h"
+#include "network/udp/udp.h"
+#include "network/socket/socket.h"
+#include "lib/kerrno.h"
 #include "lib/kstring.h"
 #include "proc/process.h"
 #include "proc/wait_queue.h"
@@ -235,13 +239,21 @@ static void frag_needed(uint8_t proto, uint16_t sport, uint32_t seq, uint16_t mt
     icmp_rx(PEER, HOST, 64, m, (uint16_t)(28 + quote));
 }
 
-/** No row receives a UDP error. */
-void udp_refused(uint16_t port, uint32_t ip, uint16_t peer)
+/* The errors given to UDP, and the last one with whether it was fatal. */
+static unsigned udp_reports;
+static struct sock_ee udp_ee;
+static int udp_fatal;
+
+/** Count an error given to UDP, which must name the quoted datagram's
+ * ports and its peer, and keep it. */
+void udp_icmp_error(struct sock_icmp_err *e)
 {
-    (void)port;
-    (void)ip;
-    (void)peer;
-    CHECK(0, "no UDP error");
+    CHECK(e->offender.v4 == PEER && e->local.v4 == HOST && e->local_port == 5353u &&
+              e->remote.v4 == PEER && e->remote_port == PEER_PORT && e->len == 0,
+          "UDP is told of its own datagram");
+    udp_reports++;
+    udp_ee = e->ee;
+    udp_fatal = e->fatal;
 }
 
 /** No ICMP datagram socket holds an echo identifier in this model. */
@@ -326,7 +338,12 @@ int main(void)
     CHECK(pmtu == 0 && tcp_reports == 0, "a quote without the sequence leaves the path MTU");
     frag_needed(IP_PROTO_TCP, HOST_PORT, FLIGHT_UNA + 1u, 1280, 8);
     CHECK(pmtu == 1280 && tcp_reports == 1, "a sequence in flight lowers the path MTU");
+    CHECK(udp_reports == 0, "UDP is told of no report about TCP");
     frag_needed(IP_PROTO_UDP, 5353u, 0, 1000, 8);
     CHECK(pmtu == 1000 && tcp_reports == 1, "a UDP report lowers the path MTU, TCP untold");
+    CHECK(udp_reports == 1 && udp_ee.ee_errno == EMSGSIZE && udp_ee.ee_info == 1000 &&
+              udp_ee.ee_origin == SO_EE_ORIGIN_ICMP && udp_ee.ee_type == ICMP_UNREACHABLE &&
+              udp_ee.ee_code == ICMP_FRAG_NEEDED && udp_fatal == -1,
+          "UDP is told EMSGSIZE and the MTU, fatal as the socket's discovery says");
     return failures != 0;
 }

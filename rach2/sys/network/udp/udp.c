@@ -266,6 +266,39 @@ static struct socket *udp_reuseport_pick(struct socket *first, net_addr_t dst, u
 }
 
 /**
+ * The socket that takes a datagram from `src_ip` and `src_port` to `dst_ip`
+ * and `dst_port`, before SO_REUSEPORT spreads it: the one connected to the
+ * sender, which asked for that sender by name, before any other, so that a
+ * renewal's answer does not go to a socket that is merely listening; else
+ * one bound to the port at `dst_ip`, before one bound to any address. NULL
+ * for none. Called with interrupts off.
+ */
+static struct socket *udp_lookup(net_addr_t dst_ip, uint16_t dst_port, net_addr_t src_ip,
+                                 uint16_t src_port)
+{
+    struct socket *listener = NULL;
+    const udp_binding_t *b;
+
+    for (b = bindings; b; b = b->next) {
+        struct socket *cand = b->sock;
+
+        if (b->port != dst_port || !cand || !socket_address_matches(cand, dst_ip)) {
+            continue;
+        }
+        if (cand->connected) {
+            if (net_addr_equal(cand->remote_ip, src_ip) && cand->remote_port == src_port) {
+                return cand;
+            }
+            continue;
+        }
+        if (!listener || (net_addr_any(listener->local_ip) && !net_addr_any(cand->local_ip))) {
+            listener = cand;
+        }
+    }
+    return listener;
+}
+
+/**
  * Give the UDP datagram of `len` bytes at `data` from `src_ip` to `dst_ip`,
  * whose network header begins at `nh`, to the socket that takes it, as
  * `udp_rx` says. Returns -1 when no socket has the address and port, else
@@ -273,9 +306,7 @@ static struct socket *udp_reuseport_pick(struct socket *first, net_addr_t dst, u
  *
  * A length field below the header's size would underflow the payload's
  * length and hand the receive memory after it to user space. The socket
- * connected to the sender takes the datagram before any other, because it
- * asked for that sender by name, and a renewal's answer must not go to a
- * socket that is merely listening. The policy of the socket's cgroup may
+ * is `udp_lookup`'s. The policy of the socket's cgroup may
  * refuse the datagram (`net_group_refuses_rx`), and its filter
  * (`udp_filter`) may drop or shorten the payload, which goes to
  * `socket_udp_deliver_info` with the sender's address and port. A datagram
@@ -303,27 +334,9 @@ static int udp_rx_addr(net_addr_t src_ip, net_addr_t dst_ip, const uint8_t *nh, 
         return 0;
     }
     {
-        struct socket *listener = NULL;
         uint16_t src_port = read16be(data + 0);
-        const udp_binding_t *b;
+        struct socket *listener = udp_lookup(dst_ip, dst_port, src_ip, src_port);
 
-        for (b = bindings; b; b = b->next) {
-            struct socket *cand = b->sock;
-
-            if (b->port != dst_port || !cand || !socket_address_matches(cand, dst_ip)) {
-                continue;
-            }
-            if (cand->connected) {
-                if (net_addr_equal(cand->remote_ip, src_ip) && cand->remote_port == src_port) {
-                    listener = cand;
-                    break;
-                }
-                continue;
-            }
-            if (!listener || (net_addr_any(listener->local_ip) && !net_addr_any(cand->local_ip))) {
-                listener = cand;
-            }
-        }
         if (!listener) {
             if (v6) {
                 net_mib6.udp6_no_ports++;
@@ -351,19 +364,23 @@ static int udp_rx_addr(net_addr_t src_ip, net_addr_t dst_ip, const uint8_t *nh, 
     return 0;
 }
 
-void udp_refused(uint16_t local_port, uint32_t remote_ip, uint16_t remote_port)
+/** A report about a datagram too big says nothing to a socket whose
+ * IP_MTU_DISCOVER is IP_PMTUDISC_DONT, as Linux's __udp4_lib_err judges
+ * ICMP_FRAG_NEEDED. */
+void udp_icmp_error(struct sock_icmp_err *e)
 {
-    const udp_binding_t *b;
+    struct socket *s = udp_lookup(e->local, e->local_port, e->remote, e->remote_port);
 
-    for (b = bindings; b; b = b->next) {
-        struct socket *s = b->sock;
-
-        if (b->port == local_port && s && s->connected && s->ns == ip_ns &&
-            net_addr_equal(s->remote_ip, net_addr4(remote_ip)) && s->remote_port == remote_port) {
-            s->so_error = ECONNREFUSED;
-            wq_wake(&s->waiters, WQ_DATA);
-        }
+    if (!s) {
+        return;
     }
+    if (e->fatal < 0) {
+        if (s->pmtudisc == IP_PMTUDISC_DONT) {
+            return;
+        }
+        e->fatal = 1;
+    }
+    socket_udp_error(s, e);
 }
 
 /**

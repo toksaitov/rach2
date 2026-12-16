@@ -36,7 +36,9 @@ struct sock_dgram *sock_dgq_put(struct sock_dgq *q, int rcvbuf, const struct soc
         d->info.tsec = sec;
         d->info.tnsec = (int32_t)nsec;
     }
-    k_memcpy(SOCK_DGRAM_DATA(d), data, len);
+    if (data) {
+        k_memcpy(SOCK_DGRAM_DATA(d), data, len);
+    }
     if (q->tail) {
         q->tail->next = d;
     } else {

@@ -158,6 +158,56 @@ struct sock_dgram {
 };
 
 /*
+ * An error that IP_RECVERR or IPV6_RECVERR keeps on a UDP socket's error
+ * queue, in the layout of Linux's struct sock_extended_err, which the
+ * control message of a receive with MSG_ERRQUEUE gives before the address
+ * of the host that reported it. `ee_errno` is the error the socket's next
+ * call reports; `ee_type` and `ee_code` are the ICMP or ICMPv6 message's;
+ * `ee_info` is the MTU of a report that a datagram was too big, the octet
+ * a parameter problem points at, and 0 otherwise. In the queue the record
+ * comes first in the datagram's bytes, before the payload of the datagram
+ * the message quotes, past its UDP header; the datagram's `src` is the
+ * reporting host, `port` and `info.dst` the quoted datagram's destination.
+ */
+struct sock_ee {
+    uint32_t ee_errno;
+    uint8_t ee_origin; /* SO_EE_ORIGIN_ICMP or SO_EE_ORIGIN_ICMP6 */
+    uint8_t ee_type;
+    uint8_t ee_code;
+    uint8_t ee_pad;
+    uint32_t ee_info;
+    uint32_t ee_data;
+};
+
+#define SO_EE_ORIGIN_ICMP  2
+#define SO_EE_ORIGIN_ICMP6 3
+
+/*
+ * What an ICMP or ICMPv6 message says of a UDP datagram this machine sent,
+ * for `udp_icmp_error` and `socket_udp_error`: the error `ee`; whether it
+ * is fatal to a connected socket without IP_RECVERR, 1 or 0, or -1 for a
+ * report that the datagram was too big, which the socket's IP_MTU_DISCOVER
+ * judges; the host that sent the message; the datagram's source and
+ * destination; and the `len` bytes of its payload the message quotes.
+ */
+struct sock_icmp_err {
+    struct sock_ee ee;
+    int fatal;
+    net_addr_t offender;
+    net_addr_t local;
+    net_addr_t remote;
+    uint16_t local_port;
+    uint16_t remote_port;
+    const uint8_t *payload;
+    uint16_t len;
+};
+
+/* The bits of `recverr`: IP_RECVERR, which keeps the errors about IPv4
+ * datagrams, and IPV6_RECVERR, those about IPv6 ones. */
+#define SOCK_RECVERR4 0x1
+#define SOCK_RECVERR6 0x2
+
+/*
  * A queue of received datagrams in arrival order, whole, within a budget
  * of bytes: a datagram is taken while the bytes held, each datagram's
  * record counted with it, are within the socket's `rcvbuf`, and dropped
@@ -173,9 +223,10 @@ struct sock_dgq {
 
 /**
  * Append a copy of the `len` bytes at `data` to `q`, with the record
- * `meta`'s fields beside it, under the budget `rcvbuf`. Returns the record
- * queued, or NULL when the budget is spent or there is no memory, which
- * drops the datagram. Called with interrupts off.
+ * `meta`'s fields beside it, under the budget `rcvbuf`; `data` NULL leaves
+ * the bytes for the caller to write. Returns the record queued, or NULL
+ * when the budget is spent or there is no memory, which drops the datagram.
+ * Called with interrupts off.
  */
 struct sock_dgram *sock_dgq_put(struct sock_dgq *q, int rcvbuf, const struct sock_dgram *meta,
                                 const uint8_t *data, uint32_t len);
@@ -275,10 +326,17 @@ typedef struct socket {
     int ngroups6;
 
     /* The error an ICMP message reported for a connected datagram socket's
-     * peer, ECONNREFUSED for a port unreachable, or 0: the next receive,
-     * send or SO_ERROR reports it once, and poll reports POLLERR while it
-     * waits, as Linux does. */
+     * peer, ECONNREFUSED for a port unreachable, or for any UDP socket that
+     * keeps its errors (`recverr`), or 0: the next receive, send or SO_ERROR
+     * reports it once, and poll reports POLLERR while it waits, as Linux
+     * does. */
     int so_error;
+    /* The SOCK_RECVERR* bits of a UDP socket, and its error queue, which
+     * the receive queue's budget `rcvbuf` holds too, and which a receive
+     * with MSG_ERRQUEUE reads (`socket_err_pop`). Poll reports POLLERR
+     * while it holds an error. */
+    uint8_t recverr;
+    struct sock_dgq errq;
 
     /* Three socket options. `broadcast`, SO_BROADCAST, is required before a
      * UDP datagram may go to a broadcast address, because a program that
@@ -584,6 +642,29 @@ void socket_udp_deliver(struct socket *sock, net_addr_t src_ip, uint16_t src_por
  * kept for the ancillary data of a receive; `info` NULL knows nothing. */
 void socket_udp_deliver_info(struct socket *sock, net_addr_t src_ip, uint16_t src_port,
                              const uint8_t *data, uint16_t len, const struct net_rxinfo *info);
+
+/**
+ * Report on the UDP socket `sock` the error `e` (`struct sock_icmp_err`). A
+ * socket that keeps errors of the message's family (`recverr`) queues it,
+ * within its budget, and takes `ee_errno` as its pending error; another
+ * takes the pending error only when the error is fatal and the socket
+ * connected, as Linux's __udp4_lib_err and __udp6_lib_err judge it. The
+ * socket's waiters are woken. Called with interrupts off, from
+ * `udp_icmp_error`.
+ */
+void socket_udp_error(struct socket *sock, const struct sock_icmp_err *e);
+
+/**
+ * Take the oldest error of `sock`'s error queue for the caller to free with
+ * `kfree`, or NULL when it holds none. The pending error becomes the next
+ * one's, or none, as Linux's sock_dequeue_err_skb leaves it. Takes
+ * `net_lock` itself.
+ */
+struct sock_dgram *socket_err_pop(struct socket *sock);
+
+/** Free every error `sock` keeps, as a socket whose IP_RECVERR or
+ * IPV6_RECVERR is turned off loses them. Takes `net_lock` itself. */
+void socket_err_purge(struct socket *sock);
 
 /* What a datagram receive is asked for, the bits of `socket_recv`'s
  * `how`: leave the datagram queued (MSG_PEEK), and answer its whole length

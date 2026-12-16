@@ -464,11 +464,14 @@ A packet send has no interface through which to transmit, or one that is down.
 No route exists for an IPv4 or IPv6 datagram, or a pending TCP error
 reports that the connection timed out while its local address was gone.
 .It Bq Er ENOBUFS
-The link layer cannot accept a packet socket's frame.
-A UDP or raw datagram that a full queue loses is sent as far as the
-caller can tell: the call returns its length, as on Linux without
-.Dv IP_RECVERR ,
-which this kernel does not have.
+The link layer cannot accept a packet socket's frame, or a full queue
+lost a datagram of a UDP socket with
+.Dv IP_RECVERR
+or, for an IPv6 destination,
+.Dv IPV6_RECVERR
+.Pq Xr setsockopt 2 .
+Any other UDP or raw datagram that a full queue loses is sent as far as
+the caller can tell: the call returns its length, as on Linux.
 .It Bq Er ENODEV
 A packet destination, the
 .Dv IP_PKTINFO

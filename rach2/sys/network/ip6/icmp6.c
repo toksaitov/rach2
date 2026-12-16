@@ -14,6 +14,8 @@
 #include "../tcp/tcp.h"
 #include "../core/byteorder.h"
 #include "../driver/netdev.h"
+#include "../socket/socket.h"
+#include "../udp/udp.h"
 #include "../../mm/kheap.h"
 #include "../../timer.h"
 
@@ -231,6 +233,78 @@ void icmp6_unreach_local(const uint8_t *dgram, uint16_t len)
     icmp6_send(0, dgram + 8, 0, icmp6_error_buf, (uint16_t)(8 + quote), IP6_HOP_LIMIT_DEFAULT);
 }
 
+/* The error a destination unreachable of each code up to 6 gives a UDP
+ * socket, and whether it is fatal to a connected one without IPV6_RECVERR:
+ * the table of Linux's icmpv6_err_convert. A later code is EPROTO, fatal. */
+static const struct {
+    uint8_t err;
+    uint8_t fatal;
+} icmp6_unreach_errors[7] = {
+    {ENETUNREACH, 0},  {EACCES, 1}, {EHOSTUNREACH, 0}, {EHOSTUNREACH, 0},
+    {ECONNREFUSED, 1}, {EACCES, 1}, {EACCES, 1},
+};
+
+/**
+ * Pass an ICMPv6 error from `src` to `dst`, which came in on `nd`, about a
+ * UDP datagram to UDP (`udp_icmp_error`), with the errors Linux's
+ * icmpv6_err_convert gives: a destination unreachable its code's; a Packet
+ * Too Big EMSGSIZE and the MTU, fatal since no socket here lets IPv6
+ * datagrams go in fragments; a time exceeded EHOSTUNREACH; a parameter
+ * problem EPROTO and its pointer. Addresses of a link's scope take the
+ * interface the error came in on, as `ip6_walk` names it. A quote too short
+ * to hold the UDP header, or whose first header is not UDP's, as none is of
+ * a datagram this machine sends, is ignored.
+ */
+static void icmp6_udp_error(struct netdev *nd, const uint8_t *src, const uint8_t *dst,
+                            const uint8_t *data, uint16_t len)
+{
+    const uint8_t *q = data + 8;
+    struct sock_icmp_err e;
+    uint32_t ifindex;
+
+    if (len < 8 + 40 + 8 || q[6] != IP6_NH_UDP) {
+        return;
+    }
+    if (nd) {
+        ifindex = (uint32_t)nd->index;
+    } else if (netdev_owner6(dst)) {
+        ifindex = (uint32_t)netdev_owner6(dst)->index;
+    } else {
+        ifindex = netdev_loopback() ? (uint32_t)netdev_loopback()->index : 0;
+    }
+    k_memset(&e, 0, sizeof(e));
+    e.ee.ee_origin = SO_EE_ORIGIN_ICMP6;
+    e.ee.ee_type = data[0];
+    e.ee.ee_code = data[1];
+    switch (data[0]) {
+    case ICMP6_DST_UNREACH:
+        e.ee.ee_errno = data[1] < 7 ? icmp6_unreach_errors[data[1]].err : EPROTO;
+        e.fatal = data[1] < 7 ? icmp6_unreach_errors[data[1]].fatal : 1;
+        break;
+    case ICMP6_PACKET_TOO_BIG:
+        e.ee.ee_errno = EMSGSIZE;
+        e.ee.ee_info = read32be(data + 4);
+        e.fatal = 1;
+        break;
+    case ICMP6_TIME_EXCEEDED:
+        e.ee.ee_errno = EHOSTUNREACH;
+        break;
+    default:
+        e.ee.ee_errno = EPROTO;
+        e.ee.ee_info = read32be(data + 4);
+        e.fatal = 1;
+        break;
+    }
+    e.offender = net_addr6(src, ifindex);
+    e.local = net_addr6(q + 8, ifindex);
+    e.local_port = read16be(q + 40);
+    e.remote = net_addr6(q + 24, ifindex);
+    e.remote_port = read16be(q + 42);
+    e.payload = q + 48;
+    e.len = (uint16_t)(len - 8 - 40 - 8);
+    udp_icmp_error(&e);
+}
+
 /**
  * An echo request is copied whole, its type changed to reply; one sent to a
  * group is answered from this machine's own address on the link it came
@@ -249,16 +323,20 @@ void icmp6_rx(struct netdev *nd, const uint8_t *src, const uint8_t *dst, uint8_t
     switch (data[0]) {
     case ICMP6_DST_UNREACH:
         net_mib6.icmp6_in_dest_unreachs++;
+        icmp6_udp_error(nd, src, dst, data, len);
         break;
     case ICMP6_PACKET_TOO_BIG:
         net_mib6.icmp6_in_pkt_too_bigs++;
         icmp6_too_big(nd, data, len);
+        icmp6_udp_error(nd, src, dst, data, len);
         break;
     case ICMP6_TIME_EXCEEDED:
         net_mib6.icmp6_in_time_excds++;
+        icmp6_udp_error(nd, src, dst, data, len);
         break;
     case ICMP6_PARAM_PROB:
         net_mib6.icmp6_in_parm_problems++;
+        icmp6_udp_error(nd, src, dst, data, len);
         break;
     case ICMP6_ECHO_REQUEST:
         net_mib6.icmp6_in_echos++;

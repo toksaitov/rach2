@@ -39,12 +39,17 @@ struct net_txopt;
  */
 int udp_rx(const uint8_t *iph, const uint8_t *data, uint16_t len);
 
-/** Give ECONNREFUSED as the pending error to each socket of `ip_ns` on
- * `local_port` connected to `remote_ip`:`remote_port`, which answered with a
- * port unreachable, and wake its waiters. An unconnected socket is not
- * told, as Linux tells none without IP_RECVERR. Called with interrupts off,
- * from `icmp_rx`. */
-void udp_refused(uint16_t local_port, uint32_t remote_ip, uint16_t remote_port);
+struct sock_icmp_err;
+
+/**
+ * Report the error `e` about a datagram to the socket of `ip_ns` that sent
+ * it from `e->local` and `e->local_port` to `e->remote` and
+ * `e->remote_port`, the one `udp_lookup` finds for an answer from there
+ * (`socket_udp_error`); a report that the datagram was too big, `fatal` -1,
+ * is fatal unless the socket's IP_MTU_DISCOVER lets its datagrams be cut on
+ * the way. Called with interrupts off, from `icmp_rx` and `icmp6_rx`.
+ */
+void udp_icmp_error(struct sock_icmp_err *e);
 
 /**
  * Send the `plen` bytes at `payload` as a datagram from `sock` to

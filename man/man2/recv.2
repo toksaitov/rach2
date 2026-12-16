@@ -89,6 +89,44 @@ the wait with the bytes already taken, or when nonblocking and no more has
 come.
 A datagram socket ignores it, and other flag bits are ignored.
 .Pp
+.Dv MSG_ERRQUEUE
+takes the oldest error a UDP socket keeps for
+.Dv IP_RECVERR
+or
+.Dv IPV6_RECVERR
+.Pq Xr setsockopt 2
+and never waits: with none it fails with
+.Er EAGAIN ,
+as it does on every other Internet or packet socket, which keep none.
+The buffers take the payload of the datagram the error is about, as the
+ICMP message quoted it, and the address the datagram's destination.
+.Fn recvmsg
+sets
+.Dv MSG_ERRQUEUE
+in
+.Fa msg Ns ->msg_flags
+and gives one control message, at level
+.Dv IPPROTO_IP
+of type
+.Dv IP_RECVERR
+on an AF_INET socket, or at
+.Dv IPPROTO_IPV6
+of type
+.Dv IPV6_RECVERR
+on an AF_INET6 one: Linux's
+.Vt struct sock_extended_err ,
+with the error, its origin
+.Dv SO_EE_ORIGIN_ICMP
+or
+.Dv SO_EE_ORIGIN_ICMP6 ,
+the message's type and code, and in
+.Fa ee_info
+the MTU of a report that the datagram was too big, followed by the
+address of the host that sent the message in the socket's family.
+The socket's pending error becomes the next queued one's, or none.
+No other control message comes with it.
+A netlink socket ignores the flag.
+.Pp
 A datagram socket queues what it receives within its receive budget,
 .Dv SO_RCVBUF ,
 212992 bytes unless set, each datagram's own record counted with it; a
@@ -533,16 +571,24 @@ TCP connection before a read takes the whole message from that byte.
 .Sh ERRORS
 .Bl -tag -width ECONNREFUSED
 .It Er EAGAIN
-No message or stream data is available for a nonblocking receive, or
-none came before the socket's
+No message or stream data is available for a nonblocking receive, none
+came before the socket's
 .Dv SO_RCVTIMEO
-ran out.
+ran out, or
+.Dv MSG_ERRQUEUE
+found no error queued.
 .It Er EBADF
 .Fa fd
 is not an open descriptor.
 .It Er ECONNREFUSED
-A stream connection was refused, or the peer of a connected datagram socket
+A stream connection was refused, or the peer of a connected datagram
+socket, or of any UDP socket with
+.Dv IP_RECVERR
+or
+.Dv IPV6_RECVERR ,
 answered an earlier datagram with a port unreachable.
+Such a socket reports the other errors ICMP gives too, such as
+.Er EHOSTUNREACH .
 .It Er ECONNRESET
 A stream connection was reset, or a closed stream with no buffered data,
 no received FIN and no recorded error was read.
