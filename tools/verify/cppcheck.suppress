@@ -68,6 +68,10 @@ unusedStructMember:*tests/system/fuse/core/wire.h
 # members the case does not set hold their offsets.
 unusedStructMember:*tests/cases/machine/devbpf_guest.c
 
+# rawmusl.c's `struct filter_insn` is Linux's struct sock_filter, which the
+# kernel reads whole; the probe only initializes an array of it.
+unusedStructMember:*tests/musl/rawmusl.c
+
 # The ABI layout structs in the timestamp probes.
 
 # `struct old_stat` in these two mirrors the kernel's `struct linux_stat` field
