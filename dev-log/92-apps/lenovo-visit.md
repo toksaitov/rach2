@@ -98,18 +98,21 @@ Run `bash /data/trial/visit/tests/system/lenovo-visit/guest.sh CHECK /run/LOG` f
 
 ## Rehearsal
 
-Use the testing host. For the boot and return use `sh tests/system/lenovo-visit/rehearse.sh "$out" build/runs/lenovo-visit`. The rehearsal disk takes the visit archives and the installed-system fixture; it models the released boot menu, both slots and a separate data partition. It is sparse and starts QEMU from an overlay. UEFI, i915, the real media files, access to the owner's tailnet and graphical sign-in to vendors stay outside the fixture.
+Use the testing host. The rehearsal disk takes the visit archives and the installed-system fixture. It models the released boot menu, both slots and a separate data partition. It is sparse and starts QEMU from an overlay. UEFI, i915, the real media files, access to the owner's tailnet and graphical sign-in to vendors stay outside the fixture.
 
 ```sh
-make ARCH=x86_64 build/x86_64/images/installer-test.disk
-sh tests/system/lenovo-visit/qemu-disk.sh "$out" build/runs/lenovo-visit
-export RACH2_DESKTOP=$PWD/build/runs/lenovo-visit/state
-export RACH2_DESKTOP_DISK=$PWD/build/runs/lenovo-visit/installed.disk
-export RACH2_DESKTOP_GRUB=1
-sh tests/system/installed-desktop/run.sh start
+test -f build/x86_64/images/installer-test.disk ||
+    make ARCH=x86_64 build/x86_64/images/installer-test.disk
+tools=$(nix-build --no-out-link -E \
+    '(import (import ./nix/lock) { system = "x86_64-linux"; }).callPackage ./nix/rdp-server/package.nix { }' \
+    -A tools)
+RACH2_VISIT_WORKLOADS=1 RACH2_VISIT_RDP_PROBE="$tools/bin/rdp-probe" \
+    sh tests/system/lenovo-visit/rehearse.sh "$out" build/runs/lenovo-visit
 ```
 
-Use the driver's `ssh`, `login`, `shot` and `keys` commands in place of the machine connection. Repeat the same menu changes and checks with the fixture's data device and without netconsole. Use QEMU's serial log for the unmount, reboot and panic checks. In the desktop row give `RACH2_TRIAL_RENDERER=llvmpipe`, and record its GPU-only rows as deferred. For RDP the rehearsal requires the software encoder and the same reconnect and SSH evidence. For EEVEE use `eevee /run/eevee llvmpipe`. Give each QEMU boot an explicit reboot or poweroff and save the serial log before starting the next. Record each time from the start of the boot to its return, and the duration of staging and the last restore.
+The runner saves each boot's serial log and times the return. It exercises the pressure load and independent SSH probes, the systemd services and restart, Docker and its network check, the desktop's audio, portal and login, the software RDP client and reconnection, the ordinary space check, the toolchains, and the Java and Blender batch checks. The render engine and physical audio measurements belong to the Lenovo. To repeat selected rows against the same payload, name the existing run directory in `RACH2_VISIT_BASE`, give the new output directory as the second argument, then name the rows.
+
+Use the installed desktop driver's `ssh`, `login`, `shot` and `keys` commands for a manual rehearsal. Set `RACH2_DESKTOP_DISK` to the rehearsal's `installed.disk`, `RACH2_DESKTOP_GRUB=1`, and `RACH2_DESKTOP` to a new state directory, then start the driver. Repeat the same menu changes and checks with the fixture's data device and without netconsole. Use QEMU's serial log for the unmount, reboot and panic checks. In the desktop row give `RACH2_TRIAL_RENDERER=llvmpipe`. For RDP the rehearsal requires the software encoder and the same reconnect and SSH evidence. For EEVEE use `eevee /run/eevee llvmpipe`. Give each QEMU boot an explicit reboot or poweroff and save the serial log before starting the next.
 
 The first WSL rehearsal used payload `1fda1b3dec`. Staging the disk took 328 s. The console checks passed, each of the eight trial boots returned to fallback, and the fixture's saved release kernel was restored to both slots and verified by digest. Every serial log of the trial shutdowns reported a clean root unmount. The first service reading caught Docker still activating, so the next run waits for systemd to settle and checks every unit individually.
 
