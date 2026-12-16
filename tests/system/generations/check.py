@@ -83,6 +83,9 @@ ZONE_SAID = "/etc/zoneinfo/Asia/Bishkek\n+0600"
 # A line that waits for the last unit to start and fails, naming the units
 # that failed, unless systemd says the system is running.
 RUNNING = "systemctl is-system-running --wait || { systemctl --failed --no-legend; false; }"
+# The red line of a unit that failed to start, stop or unmount, with or without
+# the colour around its word.
+UNIT_FAILED = r"FAILED(?:\x1b\[[0-9;]*m)?\] .*"
 
 # The features of the ext2 volumes this kernel writes (tools/image/mkext2.sh).
 PROFILE = (
@@ -632,16 +635,16 @@ def case_nocache(m):
 
 
 def case_memory(m):
-    """A root in memory starts every unit, forgets at each boot what the
-    configuration does not declare, and keeps what it declares and what it
-    asks to keep, the machine ID and the time zone among it, which both kinds
-    of root share."""
+    """A root in memory starts every unit and stops each at a restart, as the
+    root image does, forgets at each boot what the configuration does not
+    declare, and keeps what it declares and what it asks to keep, the machine
+    ID and the time zone among it, which both kinds of root share."""
     m.install()
     m.zone(ZONE_SAID)
     m.do("mkdir -p /var/lib/rach2-test; echo image > /var/lib/rach2-test/image")
     m.switch("g4")
     m.reboot()
-    m.expect("nix-init: root in memory, size=1G; the image is at /image")
+    m.expect("nix-init: root in memory, size=1G; the image is at /image", UNIT_FAILED)
     if m.up() != "g4":
         raise Failed("the candidate did not start")
     m.login()
@@ -662,7 +665,7 @@ def case_memory(m):
     if "Read-only" not in m.do("touch /nix/store/x 2>&1", None):
         raise Failed("the store is writable")
     m.reboot()
-    if m.up() != "g4":
+    if m.up(UNIT_FAILED) != "g4":
         raise Failed("g4 did not stay")
     m.login()
     m.checked()
@@ -675,7 +678,7 @@ def case_memory(m):
     m.zone("/etc/zoneinfo/Asia/Kolkata\n+0530")
     m.do("rach2-generation rollback")
     m.reboot()
-    if m.up() != "g1":
+    if m.up(UNIT_FAILED) != "g1":
         raise Failed("the rollback did not start g1")
     m.login()
     m.checked()
