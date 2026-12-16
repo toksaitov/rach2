@@ -1944,14 +1944,24 @@ $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
 # store on a guest's disk. They are the cases of tests/cases/host.virtiofs.json,
 # each a case of tests/system/virtiofs/run.sh, whose guests boot the RAM roots
 # made below.
-SOLE_INITS = cgroup2 cgroup2-limits containers devbpf fuse fuse-cache fuse-uring overlay virtiofs virtiofs-store \
-             virtiofs-write
+#
+# `tests/run ext2cut`: ext2's order of writes through power cuts that lose
+# what the disk had not flushed: a load of many directories with a small file
+# each, made and removed, some synced, and the same with temporary files made
+# and removed in turn beside it, on a volume whose writes and flushes QEMU
+# logs, cut before and after its flushes with the writes after the last flush
+# kept in part, and each cut judged by e2fsck -fn and the bytes of the synced
+# files. They are the cases of tests/cases/host.ext2cut.json, each a case of
+# tests/system/ext2cut/check.py, whose guest boots the RAM root made below.
+SOLE_INITS = cgroup2 cgroup2-limits containers devbpf ext2cut fuse fuse-cache fuse-uring overlay \
+             virtiofs virtiofs-store virtiofs-write
 SOLE_GUESTS = $(addprefix $(ARCH_BUILD)/utils/sbin/,$(SOLE_INITS:%=%-guest) containers-probe)
 $(ARCH_BUILD)/utils/sbin/cgroup2-guest: tests/cases/machine/cgroup2_guest.c
 $(ARCH_BUILD)/utils/sbin/cgroup2-limits-guest: tests/system/limits/check.c
 $(ARCH_BUILD)/utils/sbin/containers-guest: tests/system/containers/runtime/check.c
 $(ARCH_BUILD)/utils/sbin/containers-probe: tests/system/containers/runtime/probe.c
 $(ARCH_BUILD)/utils/sbin/devbpf-guest: tests/cases/machine/devbpf_guest.c
+$(ARCH_BUILD)/utils/sbin/ext2cut-guest: tests/system/ext2cut/load.c
 $(ARCH_BUILD)/utils/sbin/fuse-guest: $(addprefix tests/system/fuse/core/,check.c user.c check.h wire.h)
 $(ARCH_BUILD)/utils/sbin/fuse-cache-guest: \
     $(addprefix tests/system/fuse/cache/,check.c attrs.c cache.h) tests/system/fuse/core/wire.h
