@@ -2148,10 +2148,11 @@ $(IMAGES_DIR)/nix-init/%.disk: tests/system/nixinit_disk.sh $(NIXINIT_BIN) $(BUS
 # Russian and Kyrgyz text, the clipboard and sound, work kept through a lost
 # connection and the enrolment through a reboot; a private Xfce desktop beside
 # the local login window; two users at once, each closed to the other, with
-# their files and drives; and, with no machine, the capture's damage and the
-# encoders. They are the cases of tests/cases/host.installed-rdp.json, each a
-# case of tests/system/rdp/clients/check.py on what mk/nix-system.mk has Nix
-# build.
+# their files and drives; a remote desktop that outlives a screen's timer, its
+# output and its compositor's connections; and, with no machine, the capture's
+# damage and the encoders. They are the cases of
+# tests/cases/host.installed-rdp.json, each a case of
+# tests/system/rdp/clients/check.py on what mk/nix-system.mk has Nix build.
 build/tests/cases/host/nixcheck: tests/cases/host/nixcheck.c \
     tests/cases/host/native.c tests/cases/host/native.h \
     $(filter-out tests/cases/host/host.c tests/cases/host/sanitizer_tool.c tools/etude/json.c utils/sha256.c,$(ETUDE_HOSTCASE_SRC))

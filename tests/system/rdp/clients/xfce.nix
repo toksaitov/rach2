@@ -3,5 +3,12 @@
 {
   imports = [ ./memory.nix ];
   rach2.rdp.desktop = lib.mkForce "xfce";
-  environment.systemPackages = [ pkgs.wl-clipboard pkgs.pulseaudio ];
+  environment.systemPackages = [
+    pkgs.pulseaudio
+    pkgs.python3
+    pkgs.swayidle
+    pkgs.wl-clipboard
+    pkgs.wlopm
+    pkgs.wlrctl
+  ];
 }

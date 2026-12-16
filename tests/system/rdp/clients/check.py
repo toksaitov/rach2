@@ -6,9 +6,9 @@ Usage: python3 -I tests/system/rdp/clients/check.py [--patient] DIR [CASE ...]
 `memory` and `xfce` boot an overlay of the disk DIR/CASE.disk, which has the
 listener with the desktop of memory.nix or of xfce.nix, and connect DIR/rdp-probe
 to it through a private SSH forward. `sessions` boots xfce.disk too and serves
-two users at once. `graphics` boots nothing: it runs DIR/damage-case and
-DIR/encoder-case, the cases of ../graphics, on this host. All four run by
-default. Each prints `rdp-installed: CASE: pass` or
+two users at once, and `idle` boots it and lets a screen's timer run out.
+`graphics` boots nothing: it runs DIR/damage-case and DIR/encoder-case, the
+cases of ../graphics, on this host. All five run by default. Each prints `rdp-installed: CASE: pass` or
 `rdp-installed: CASE: fail: WHY`, and the status is 0 when all passed; a
 failure's journal, or the machine's log, goes to standard error. `--patient`,
 which the suite's runner gives every such script, changes nothing here.
@@ -524,11 +524,19 @@ def sessions(guest):
     both(guest)
 
 
+def idle(guest):
+    """Let screens' timers run out, as idle.py beside this file does."""
+    sys.path.insert(0, str(HERE))
+    from idle import both  # pylint: disable=import-outside-toplevel
+    both(guest)
+
+
 # The disk of each case that boots a machine, and its parts in order.
 CASES = {
     "memory": ("memory.disk", (accounts, desktop, fallback, reboot)),
     "xfce": ("xfce.disk", (accounts, xfce, keyboard, clipboard)),
     "sessions": ("xfce.disk", (sessions,)),
+    "idle": ("xfce.disk", (idle,)),
 }
 
 
@@ -564,7 +572,7 @@ def main(args):
     args = [a for a in args if a != "--patient"]
     names = (*CASES, "graphics")
     if not args or [a for a in args[1:] if a not in names]:
-        print("usage: check.py [--patient] DIR [memory | xfce | sessions | graphics ...]", file=sys.stderr)
+        print("usage: check.py [--patient] DIR [memory | xfce | sessions | idle | graphics ...]", file=sys.stderr)
         return 2
     top = Path(args[0]).resolve()
     signal.signal(signal.SIGHUP, stop_on_signal)
