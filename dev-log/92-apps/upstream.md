@@ -232,3 +232,14 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: nothing. The strip takes no keyboard, so no key is lost.
 * Status: unreported.
 * Next: trace the panel's enter and leave events against the maps, and measure what it costs in processor time before reporting it.
+
+## Prism Launcher's first start takes no language chosen in Quick Setup
+
+* Project: Prism Launcher 12.0.0, the portable release `PrismLauncher-Linux-Qt6-Portable-12.0.0.tar.gz`, SHA-256 `2a3e849fa41c1b19721c13d8b9a4058eb883ba75bcd8986982811fbb5b4390bb`.
+* Fails: with a fresh data directory, a language chosen in Quick Setup or in Settings is saved and its file downloaded, but the launcher stays in English until it starts again. `Language` is empty at the start, so `m_noLanguageSet` is still false when the index arrives (`launcher/translations/TranslationsModel.cpp:209`), and the change of the directory that the index's link raises comes after it and selects the empty language, which sets `m_noLanguageSet` for good (`:447`). From then on a change of the directory no longer reads it again (`:197`), so a downloaded `mmc_ru.qm` is never taken as the language's file and `selectLanguage` loads nothing. The order is Qt's: the poll after the link returns the inotify descriptor ready, and the queued success of the download is delivered first.
+* Found: 2026-12-16 on the testing host, in milestone 92 (task 92-33), on Rach2's installed desktop in QEMU, while recording Prism's languages.
+* Reproduction: start `prismlauncher --dir DIR` with DIR empty, choose русский on Quick Setup's first page, and finish it. The pages and the main window stay English; the log has `Got translation: "ru"` and no `Loading Application Language File`. Start it again with the same DIR and it is Russian.
+* Evidence: not kept in the tree. Under strace the index came by `openat(O_TMPFILE)` and `linkat`, then one `poll` returned the eventfd and the inotify descriptor both ready, and the log has `Got translations index!` before `Dir changed` and `Selected invalid language ""`.
+* Rach2: nothing. The Readme of `nix/apps/prism` says the language takes effect at the next start.
+* Status: unreported.
+* Next: check Prism's develop branch for a change to `indexReceived` or `translationDirChanged`, try the same steps on Linux, then report it with the order of events above.
