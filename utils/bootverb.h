@@ -20,7 +20,8 @@ enum bootverb {
     BOOTVERB_FSCK,
     BOOTVERB_IMAGE,
     BOOTVERB_GENERATION,
-    BOOTVERB_RETURN
+    BOOTVERB_RETURN,
+    BOOTVERB_CHECKED
 };
 
 /**
@@ -35,8 +36,9 @@ enum bootverb {
  * but the arguments handed to it.
  *
  * `env`, `image` and `generation` have operand counts that vary: with a value
- * last they write, and without it they read. Both are accepted and the caller
- * tells them apart by whether that operand is there.
+ * last they write, and without it they read. `checked` takes the volumes a
+ * check left, or none. Both are accepted and the caller tells them apart by
+ * whether that operand is there.
  *
  * @param out_arg  receives the first operand for a verb that takes one, else
  *                 NULL. May itself be NULL if the caller does not want it.

@@ -1772,13 +1772,15 @@ static int report_unseen(const char *list, unsigned long seen)
  * clean, 1 repaired, 2 repaired and a reboot wanted, 4 left with faults, 8 an
  * error (`run_e2fsck`). Returns 0 when every volume `only` names was found
  * and each check ended with a status below 4, and -1 otherwise, having said
- * which volume was not checked so.
+ * which volume was not checked so. `*left` gets a bit, by its place in
+ * `only`, for each volume whose check ended with another status.
  */
-static int check_ext2_partitions(const char *only)
+static int check_ext2_partitions(const char *only, unsigned long *left)
 {
     unsigned long seen = 0;
     int i, status, ok = 1;
 
+    *left = 0;
     if (access("/sbin/e2fsck", X_OK) != 0) {
         if (only) {
             fprintf(stderr, "init: e2fsck: this image has no /sbin/e2fsck\n");
@@ -1804,6 +1806,9 @@ static int check_ext2_partitions(const char *only)
         status = run_e2fsck(node);
         if (status < 0 || status >= 4) {
             ok = 0;
+            if (status >= 4 && place >= 0 && place < 32) {
+                *left |= 1ul << place;
+            }
         } else if (place >= 0 && place < 32) {
             seen |= 1ul << place;
         }
@@ -1890,25 +1895,135 @@ static int boot_line_value(const char *name, char *value, size_t size)
     return 0;
 }
 
+/* Where recovery mounts the data partition to check the root image on it. */
+#define IMAGE_MOUNT "/tmp/data"
+
 /**
- * Check the volumes the boot line names with `rach2.fsck=UUID,...` and
- * restart the machine once each has been checked to a status below 4, so
- * that its next boot takes the saved default.
+ * Run `e2fsck -p` on the root image `spec`, `UUID:/PATH`: the ext2 file
+ * system in the file PATH of the partition whose ext2 volume has that UUID,
+ * which a check has just left clean. The volume is mounted for it, and
+ * nothing else of it is touched. Returns 0, or -1 having said why the image
+ * was not checked or is left with faults; `uuid` then has the image's UUID,
+ * or is empty when the image could not be read.
+ */
+static int check_root_image(const char *spec, char uuid[37])
+{
+    unsigned char sb[512]; /* a raw window reads whole sectors */
+    char node[24], id[37], path[sizeof(IMAGE_MOUNT) + 128];
+    int i, status = -1;
+
+    uuid[0] = '\0';
+    for (i = 0; i < DISK_NODES * PART_NODES; i++) {
+        snprintf(node, sizeof(node), "/dev/disk%dp%d", i / PART_NODES, i % PART_NODES + 1);
+        if (ext2_superblock(node, sb)) {
+            ext2_uuid(sb, id);
+            if (strncmp(spec, id, 36) == 0 && spec[36] == ':') {
+                break;
+            }
+        }
+    }
+    if (i == DISK_NODES * PART_NODES ||
+        snprintf(path, sizeof(path), "%s%s", IMAGE_MOUNT, spec + 37) >= (int)sizeof(path)) {
+        fprintf(stderr, "init: e2fsck: %s: no such root image\n", spec);
+        return -1;
+    }
+    (void)mkdir(IMAGE_MOUNT, 0700);
+    if (mount(node, IMAGE_MOUNT, "ext2", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) != 0) {
+        fprintf(stderr, "init: e2fsck: %s: %s\n", node, strerror(errno));
+        return -1;
+    }
+    if (ext2_superblock(path, sb)) {
+        ext2_uuid(sb, uuid);
+        status = run_e2fsck(path);
+    } else {
+        fprintf(stderr, "init: e2fsck: %s: no ext2 file system\n", path);
+    }
+    if (umount(IMAGE_MOUNT) != 0) {
+        fprintf(stderr, "init: e2fsck: %s: %s\n", IMAGE_MOUNT, strerror(errno));
+    }
+    return status >= 0 && status < 4 ? 0 : -1;
+}
+
+/**
+ * Tell the boot partition that the check has ended, with `bootctl checked`,
+ * and which volumes it left with faults: the UUIDs of `list`, separated by
+ * commas, if any. init waits for it and says when it failed; the check may
+ * then be armed again, which bootctl bounds.
+ */
+static void record_check(char *list)
+{
+    char *argv[4];
+    int status = -1;
+    pid_t pid = fork();
+
+    if (pid == 0) {
+        argv[0] = (char *)"bootctl";
+        argv[1] = (char *)"checked";
+        argv[2] = list[0] != '\0' ? list : 0;
+        argv[3] = 0;
+        execve(BOOTCTL_PROGRAM, argv, environ);
+        _exit(127);
+    }
+    while (pid > 0 && waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    if (pid < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "init: e2fsck: bootctl checked failed (status 0x%x)\n", (unsigned)status);
+    }
+}
+
+/**
+ * Check the volumes the boot line names with `rach2.fsck=UUID,...`, then the
+ * root image it names with `rach2.fsckimage=UUID:/PATH`, and restart the
+ * machine, so that its next boot takes the saved default.
  *
- * `bootctl fsck` writes that line on a one-boot entry for the installed
- * system's init (`check_unclean_volumes`), whose kernel left the volumes
- * read-only for e2fsck. The restart is that system's way back. A volume not
- * found, or one e2fsck left with faults, keeps recovery up instead, with the
- * console saying so, since a person must look at it.
+ * `bootctl` writes that line on a one-boot entry of the installed system's
+ * menu. `bootctl fsck` does for volumes the kernel left read-only for
+ * e2fsck (`check_unclean_volumes`), and then a volume not found, or one
+ * e2fsck left with faults, keeps recovery up instead of the restart, with
+ * the console saying so, since a person must look at it. `bootctl booted`
+ * does, with `rach2.fsckreturn`, for volumes the kernel mounted writable
+ * with something kept for e2fsck. The system runs on those as they are, so
+ * that check restarts whatever it found, having recorded the volumes it left
+ * with faults, for which it is not run again (`record_check`). One that could
+ * not read what it was to check records nothing, and counts for `bootctl` as
+ * one that the power cut off.
  */
 static void check_named_volumes(void)
 {
-    char list[512];
+    char list[512], image[256], uuid[37], named[512 + 37];
+    unsigned long left;
+    const char *p;
+    size_t used = 0;
+    int i, ok;
 
     if (!boot_line_value("rach2.fsck", list, sizeof(list))) {
         return;
     }
-    if (check_ext2_partitions(list) != 0) {
+    fprintf(stderr, "init: e2fsck: %s: checking after an unclean stop, then restarting\n", list);
+    ok = check_ext2_partitions(list, &left) == 0;
+    named[0] = '\0';
+    for (p = list, i = 0; p != NULL && i < 32; p = strchr(p, ','), i++) {
+        p += *p == ',';
+        if (left & 1ul << i) {
+            used += (size_t)sprintf(named + used, "%s%.36s", used > 0 ? "," : "", p);
+        }
+    }
+    if (boot_line_value("rach2.fsckimage", image, sizeof(image)) && strlen(image) > 37 &&
+        uuid_place(named, image) < 0 && check_root_image(image, uuid) != 0) {
+        ok = 0;
+        sprintf(named + used, "%s%s", used > 0 && uuid[0] != '\0' ? "," : "", uuid);
+    }
+    if (boot_line_has("rach2.fsckreturn")) {
+        if (ok || named[0] != '\0') {
+            record_check(named);
+        }
+        if (!ok) {
+            fprintf(stderr, "init: e2fsck: %s: not every volume mended; restarting all the same\n",
+                    list);
+            shutdown_handler(SIGTERM);
+        }
+    }
+    if (!ok) {
         fprintf(stderr, "init: e2fsck: %s: not every volume checked; recovery stays up\n", list);
         return;
     }
@@ -3952,7 +4067,9 @@ static void apply_sysctl(void)
  * `rach2.slot=fallback`, does it, through `bootctl booted`, which writes
  * nothing when the flag is not set, and leaves it on the fallback of a
  * machine whose candidate boots a root image: that image's own system clears
- * it once it has come up. init waits for it and says when it failed.
+ * it once it has come up. `bootctl booted` also arms recovery's check for the
+ * next restart when this boot's mounts, which come before it, kept something
+ * for e2fsck. init waits for it and says when it failed.
  */
 static void clear_recordfail(void)
 {
@@ -4030,10 +4147,12 @@ static int ext2_needs_check(const char *node, const char *point, char uuid[37])
  * one boot of recovery's check, and init restarts the machine at once, before
  * anything has run from the volume. Recovery restarts it again when the
  * check is done, and the boot after it takes the saved default and mounts
- * the volume writable. `bootctl` refuses a second arming within the hour of
- * the first, so that a fault the check does not mend leaves the volume
- * read-only instead of restarting the machine for ever; init then says so
- * and goes on.
+ * the volume writable. A volume the kernel mounted writable with something
+ * kept for e2fsck needs no restart at once: `bootctl booted`
+ * (`clear_recordfail`) has the next one run the check. `bootctl` refuses a
+ * second arming within the hour of the first, so that a fault the check does
+ * not mend leaves the volume read-only instead of restarting the machine for
+ * ever; init then says so and goes on.
  *
  * Only a boot from a slot of a disk's menu, whose line has `rach2.slot=` of
  * the candidate, the fallback or a trial root, does this, since the menu
@@ -4229,7 +4348,9 @@ static void set_up(void)
 #endif
 #ifdef INIT_METAL
     if (boot_line_has("rach2.fsck")) {
-        (void)check_ext2_partitions(NULL);
+        unsigned long left;
+
+        (void)check_ext2_partitions(NULL, &left);
     }
 #endif
 #if defined(INIT_METAL) && !defined(INIT_RECOVERY)

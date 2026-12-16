@@ -25,7 +25,7 @@ static const struct {
              {"fallback", BOOTVERB_FALLBACK, 0, 0}, {"rootimage", BOOTVERB_ROOTIMAGE, 1, 1},
              {"booted", BOOTVERB_BOOTED, 0, 0},     {"fsck", BOOTVERB_FSCK, 1, 1},
              {"image", BOOTVERB_IMAGE, 0, 1},       {"generation", BOOTVERB_GENERATION, 0, 1},
-             {"return", BOOTVERB_RETURN, 0, 0}};
+             {"return", BOOTVERB_RETURN, 0, 0},     {"checked", BOOTVERB_CHECKED, 0, 1}};
 
 #define VERB_COUNT ((int)(sizeof(verbs) / sizeof(verbs[0])))
 

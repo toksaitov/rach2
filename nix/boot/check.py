@@ -482,6 +482,188 @@ def case_powercut_image(m):
     m.off()
 
 
+SAVED = "/home/alice/saved"
+KEPT = r"ext2: check: \d+ lost blocks, \d+ orphan inodes, kept for e2fsck"
+AGAIN = "the next restart runs recovery's e2fsck -p first"
+
+
+def hold(m, do, data, count=1):
+    """Save a file on the data partition, whose mount is `data`, and one on
+    the root, and hold open `count` removed files on each, all on the disk."""
+    do("for i in $(seq 2000); do echo \"line $i\"; done > %s%s; "
+       "cp %s%s /etc/saved; md5sum < /etc/saved" % (data, SAVED, data, SAVED))
+    do("for i in $(seq %d); do for d in %s/home /etc; do ( exec 7> $d/held$i; "
+       "dd if=/dev/zero bs=1k count=100 >&7 2> /dev/null; rm $d/held$i; exec sleep 100000 ) & "
+       "done; done; sleep 3; sync" % (count, data))
+
+
+def mended(m, wait, volumes):
+    """See recovery check `volumes` once, mend them and restart, and the
+    system, which `wait` waits for, start with no check."""
+    m.expect("init: e2fsck: .*: checking after an unclean stop, then restarting")
+    for v in volumes:
+        m.expect("init: e2fsck: %s: status 1\n" % v)
+    m.expect("bootctl: checked: every volume is mended")
+    m.expect("init: e2fsck: .*: checked; restarting")
+    wait()
+
+
+def whole(m, do, data):
+    """The saved files have their bytes, no check is armed, and nothing of the
+    last one is left in GRUB's block."""
+    said = do("cmp %s%s /etc/saved && wc -l < /etc/saved; bootctl status" % (data, SAVED))
+    if not re.search("(?m)^2000$", said):
+        raise Failed("the saved files changed: " + said)
+    if "rach2_fsck" in said:
+        raise Failed("the check is still armed: " + said)
+
+
+def fsck_clean(m, image=True):
+    """The data partition, and the root image in it, pass e2fsck."""
+    part = m.get_data()
+    run("e2fsck", "-fn", part)
+    if image:
+        out = os.path.join(m.work, "image")
+        run("debugfs", "-R", "dump %s %s" % (IMAGE, out), part)
+        run("e2fsck", "-fn", out)
+    os.remove(part)
+
+
+def kept_start(m, record="own", name="g1"):
+    """Switch on after a cut that left removed files on the data partition and
+    in the image, and see the system start with no detour and arm the check."""
+    m.start()
+    m.expect(KEPT, never="init: e2fsck")
+    m.expect(KEPT, never="init: e2fsck")
+    m.up(name, record, never="init: e2fsck")
+    if AGAIN not in m.do("tool healthy"):
+        raise Failed("the check was not armed")
+
+
+VOLUMES = ["/dev/disk0p5", "/tmp/data" + re.escape(IMAGE)]
+
+
+def case_kept(m):
+    """What a cut leaves for e2fsck is mended by the next restart, once."""
+    m.install()
+    hold(m, m.do, "/data")
+    m.cut()
+    kept_start(m)
+    # The restart takes the published generation, after the check.
+    m.do("tool publish " + GEN["g2"])
+    m.reboot()
+    mended(m, lambda: m.up("g2", "candidate", never="ext2: check"), VOLUMES)
+    if AGAIN in m.do("tool healthy"):
+        raise Failed("the check was armed for a mended volume")
+    whole(m, m.do, "/data")
+    m.reboot()
+    m.up("g2", never="ext2: check|init: e2fsck")
+    m.healthy("g2")
+    m.off()
+    fsck_clean(m)
+
+
+def shell(m, line):
+    """Type `line` at the metal root's prompt and return what it printed."""
+    begin = m.seen
+    m.type(line + "; echo DO''NE")
+    m.expect("(?m)^DONE$")
+    return m.text[begin:m.seen]
+
+
+def case_kept_metal(m):
+    """The same on the installed metal root, whose init arms the check."""
+    m.start()
+    m.login()
+    shell(m, "bootctl commit")
+    hold(m, lambda line: shell(m, line), "/data")
+    m.cut()
+    m.start()
+    m.expect(KEPT, never="init: e2fsck")
+    m.expect(KEPT, never="init: e2fsck")
+    m.expect(AGAIN, never="init: e2fsck")
+    m.login()
+    m.type("reboot")
+    mended(m, lambda: m.expect("login: ", never="ext2: check"),
+           ["/dev/disk0p3", "/dev/disk0p5"])
+    m.type("root")
+    m.expect("assword: ")
+    with open(PASSWORD, encoding="ascii") as f:
+        m.type(f.read().strip())
+    m.expect("[#] ")
+    whole(m, lambda line: shell(m, line), "/data")
+    m.type("poweroff")
+    m.qemu.wait()
+    fsck_clean(m, image=False)
+
+
+def case_kept_cut(m):
+    """A repair that the power cuts off is armed again, three times at most."""
+    m.install()
+    hold(m, m.do, "/data", 40)
+    m.cut()
+    kept_start(m)
+    for at in ("checking after an unclean stop", "FIXED"):
+        m.reboot()
+        m.expect(at)
+        m.cut()
+        m.start()
+        m.up("g1", never="init: e2fsck")
+        if AGAIN not in m.do("tool healthy"):
+            raise Failed("the check was not armed again")
+    m.reboot()
+    mended(m, lambda: m.up("g1", never="ext2: check"), ["/dev/disk0p5"])
+    m.healthy("g1")
+    whole(m, m.do, "/data")
+    hold(m, m.do, "/data", 40)
+    m.cut()
+    kept_start(m)
+    for n in (1, 2, 3):
+        m.reboot()
+        m.expect("checking after an unclean stop")
+        m.cut()
+        m.start()
+        m.up("g1", never="init: e2fsck")
+        said = m.do("tool healthy")
+        if (AGAIN in said) != (n < 3):
+            raise Failed("after %d cuts healthy said: %s" % (n, said))
+    m.reboot()
+    m.up("g1", never="init: e2fsck")
+    m.off()
+
+
+def case_kept_refused(m):
+    """A volume e2fsck -p refuses costs one run, and the machine starts."""
+    m.install()
+    hold(m, m.do, "/data")
+    m.cut()
+    part = m.get_data()
+    # Only a person may have e2fsck make the resize inode again.
+    run("debugfs", "-w", "-R", "clri <7>", part)
+    m.put_data(part)
+    kept_start(m)
+    m.reboot()
+    m.expect("init: e2fsck: /dev/disk0p5: status 4")
+    m.expect("bootctl: checked: e2fsck -p left faults on ")
+    m.expect("not every volume mended; restarting all the same")
+    for _ in range(2):
+        m.up("g1", never="init: e2fsck")
+        said = m.do("tool healthy")
+        if AGAIN in said or "recovery's check left faults on it" not in said:
+            raise Failed("healthy said: " + said)
+        m.reboot()
+    m.up("g1", never="init: e2fsck")
+    m.off()
+    part = m.get_data()
+    subprocess.run(["e2fsck", "-fy", part], check=False, stdout=subprocess.DEVNULL)
+    m.put_data(part)
+    m.start()
+    m.up("g1")
+    m.do("tool healthy")
+    whole(m, m.do, "/data")
+    m.off()
+
+
 def cuts(m, command, outcomes, least):
     """Cut the power before each step of `command` in turn, until it runs to its
     end, and after each cut see a generation of `outcomes` come up, pass and
