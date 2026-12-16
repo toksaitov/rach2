@@ -1,4 +1,4 @@
-.Dd November 10, 2026
+.Dd December 16, 2026
 .Dt NETLINK 7
 .Os
 .Sh NAME
@@ -450,6 +450,35 @@ but clears
 Administrative down or lost carrier reports down (2), and a carrier loss
 revokes the authorization in mode 1.
 Loopback does not accept these policy attributes.
+.Pp
+With
+.Dv IFLA_NET_NS_PID ,
+a process's ID, or
+.Dv IFLA_NET_NS_FD ,
+a descriptor of a network namespace's file such as
+.Pa /proc/ Ns Ar PID Ns Pa /ns/net ,
+the request first moves the interface into that process's or file's
+network namespace, as
+.Ql ip link set NAME netns PID
+asks.
+The interface goes down and loses its addresses, routes and neighbours,
+keeps its name and its index unless the namespace has an interface of the
+index, and is found only in its new namespace; a TUN or TAP stays
+attached to its descriptor.
+Moving
+.Ql lo ,
+or into a file not of a network namespace, is
+.Er EINVAL ;
+a name the namespace has is
+.Er EEXIST ,
+no such process
+.Er ESRCH ,
+a descriptor not open
+.Er EBADF ,
+and a caller without
+.Dv CAP_NET_ADMIN
+in the user namespace that owns the namespace
+.Er EPERM .
 .It Dv RTM_NEWLINK No with Dv NLM_F_CREATE , Dv RTM_DELLINK
 Make an interface of the kind its
 .Dv IFLA_LINKINFO
@@ -670,19 +699,28 @@ sends one for each.
 .Pp
 A caller without privilege is refused each with
 .Er EPERM .
-In a network namespace other than the first, whose one interface is its own
-.Ql lo
-of index 1, privilege in the user namespace that owns it is enough, a dump
-lists that
-.Ql lo
-alone, and a change is to it alone:
+Each request is about the caller's network namespace: its interfaces,
+addresses, neighbours, routes, rules and tables, which another namespace
+does not see.
+In a namespace other than the first, privilege in the user namespace that
+owns it is enough, and its own
+.Ql lo ,
+of index 1, is listed after the interfaces made in it or moved into it.
 .Dv RTM_NEWLINK
-takes it up, giving it 127.0.0.1/8 when it has no address, or down, and
+takes that
+.Ql lo
+up, giving it 127.0.0.1/8 when it has no address, or down, and
 .Dv RTM_NEWADDR
 and
 .Dv RTM_DELADDR
-add and take away 127.0.0.1/8, its only address; any other change is
+add and take away 127.0.0.1/8, its only address; another address of it is
 .Er EOPNOTSUPP .
+A namespace starts with Linux's rules and no route but those of its
+.Ql lo ,
+and when it ends, the interfaces a kind or
+.Xr tap 4
+made in it are removed, and the others go back to the first namespace,
+renamed as a new card is named when their name is taken there.
 A request of a type the kernel does not know is answered with an
 .Dv NLMSG_ERROR
 of
@@ -771,9 +809,8 @@ heard within a tenth of a second, and one undone within that time is not
 heard.
 Neighbours are not announced.
 Only sockets of the first network namespace are sent these, and they are
-about its interfaces alone: a change to another namespace's
-.Ql lo
-is not announced.
+about its interfaces, addresses and routes alone: a change in another
+namespace is not announced.
 A socket with 64 KiB of notifications queued misses the next, and its next
 receive fails with
 .Er ENOBUFS ,

@@ -1,4 +1,4 @@
-.Dd November 2, 2026
+.Dd December 16, 2026
 .Dt NL80211 7
 .Os
 .Sh NAME
@@ -40,8 +40,9 @@ A request that names neither fails with
 .Er EINVAL ;
 one that names an interface or wiphy not present fails with
 .Er ENODEV .
-The radios belong to the first network namespace: from another, a request
-that names one fails with
+The radios belong to the first network namespace, and their interfaces
+cannot be moved out of it: from another, a request that names one fails
+with
 .Er ENODEV
 and a dump lists none.
 Commands that change the station need network administration privilege and
