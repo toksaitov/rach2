@@ -30,7 +30,10 @@ change had not begun, which the size at the note before the change bounds,
 since the guest waits for the host's answer there. A synced file that moves,
 by rename or by the removal of its other names, must be there under its old
 name until its move begins, and from then on under that name or the new one,
-until it changes. The tree's load and `moves` name a file by its path; ops.c
+until it changes. A rename of a directory that no later sync has covered at
+the cut may be on the disk or not, in any order with the others, so each such
+path may also be under another name of a directory above it, and the
+directory itself under both its names. The tree's load and `moves` name a file by its path; ops.c
 by the first part of its name, which each record of its bytes, of its target
 and of its attributes repeats. A file of `saves`, synced and then saved by
 renames over it, must be there from its first sync on and hold one of its
@@ -47,6 +50,7 @@ The last line is `replay: pass: ...` or `replay: fail: ...`, and the status 0
 or 1.
 """
 
+import bisect
 import mmap
 import multiprocessing
 import os
@@ -108,6 +112,33 @@ def moved_to(i):
     """Its path after the move."""
     way = i % 6
     return "/new/%d%s%s" % (i, "" if way in (0, 2) else "/a/b", "/d/f" if way == 5 else "/f")
+
+
+def aliases(paths, back, forth):
+    """`paths` and each of them under the other names the directories above
+    it may have on the disk: with each rename of `back`, from the newest to
+    the oldest, undone, and then each of `forth`, from the oldest to the
+    newest, made. A rename is the pair of a directory's paths before and
+    after it. Two renames in two directories with no sync between reach the
+    disk in either order, so a rename below a directory may land under the
+    directory's old name, and a directory renamed after a file left it may
+    take the file along while the file's own move is not on the disk. Each
+    rename is used once on each path, so the set is finite."""
+    out = set(paths)
+    for old, new in reversed(back):
+        out |= {old + p[len(new):] for p in out if p.startswith(new + "/")}
+    for old, new in forth:
+        out |= {new + p[len(old):] for p in out if p.startswith(old + "/")}
+    return out
+
+
+def ops_process(path):
+    """The letter of the process of ops.c that named the thing at `path`,
+    and every directory of ours above it, which that process alone renames
+    and syncs, or None for a path of another load."""
+    if not re.fullmatch(OPS_DIRS + "/" + OPS_NAME.pattern, path):
+        return None
+    return path.rsplit("/", 1)[1][0]
 
 
 def pattern(kind, r, i):
@@ -605,7 +636,7 @@ def judge_fsck(output, moved=frozenset(), lost=None):
     parent, whose count the rmdir lowered, so the parent's count may be below
     e2fsck's by as many such directories. A file's size may be behind its
     blocks, and its i_blocks on either side of them, as the check of
-    ext2.Readme.md keeps such a file. A directory whose rename began before
+    ext2.Readme.md keeps such a file. A directory whose rename is live at
     the cut, by any of the paths in `moved`, may have both names and a `..`
     naming the parent it left, as ext2.Readme.md lets a stop leave: e2fsck
     then counts the second name of the directory, and the `..` as a name of
@@ -706,34 +737,41 @@ class Run:
             self.notes = [tuple(line.split()) for line in f]
         self.synced = self.windows()
         self.saved = self.saved_from()
-        self.dirmoves = self.dir_moves()
+        self.renames = self.dir_renames()
+        self.begins = [r[3] for r in self.renames]
+        self.covers = sorted({r[4] for r in self.renames})
+        self.moved_cache = {}
         self.named = self.named_dirs()
 
     def windows(self):
-        """Each synced file's kind, paths, size and digest, and the cuts C,
-        from `need` to `until`, at which it must be there so under one of the
-        paths: the path it was synced at until it changes or moves, and from
-        the start of a move the paths it had since and the new one."""
+        """Each synced file's kind, paths, the note from which it had each,
+        size and digest, and the cuts C, from `need` to `until`, at which it
+        must be there so under one of the paths: the path it was synced at
+        until it changes or moves, and from the start of a move the paths it
+        had since and the new one, or one of the others the renames of the
+        directories above them may give them at C (`names_at`)."""
         out = []
         open_ = {}
-        for note in self.notes:
+        for i, note in enumerate(self.notes):
             if note[0] == "synced":
                 _, kind, path, size, crc, at = note
                 open_.setdefault(path, []).append(len(out))
-                out.append([kind, (path,), int(size), int(crc, 16),
+                out.append([kind, (path,), (i,), int(size), int(crc, 16),
                             prefix(self.entries, int(at)), len(self.entries)])
             elif note[0] == "change":
                 _, path, at = note
                 for n in open_.pop(path, []):
-                    out[n][5] = prefix(self.entries, int(at))
+                    out[n][6] = prefix(self.entries, int(at))
             elif note[0] == "move":
                 _, path, to, at = note
                 at = prefix(self.entries, int(at))
                 for n in open_.pop(path, []):
-                    out[n][5] = at
+                    out[n][6] = at
                     open_.setdefault(to, []).append(len(out))
-                    names = out[n][1] + ((to,) if to not in out[n][1] else ())
-                    out.append([out[n][0], names, out[n][2], out[n][3], at + 1,
+                    names, times = out[n][1], out[n][2]
+                    if to not in names:
+                        names, times = names + (to,), times + (i,)
+                    out.append([out[n][0], names, times, out[n][3], out[n][4], at + 1,
                                 len(self.entries)])
         return [tuple(w) for w in out]
 
@@ -748,19 +786,42 @@ class Run:
                     out.setdefault(note[2], prefix(self.entries, int(note[5])))
         return out
 
-    def dir_moves(self):
-        """For each directory's rename, in order, the entry its note was read
-        at and the paths each directory renamed so far may have: both names of
-        each rename, and the paths below a directory renamed later under its
-        new name."""
+    def dir_renames(self):
+        """Each directory's rename, in order, as (I, old, new, B, S): the
+        index I of its note, the directory's paths before and after it, the
+        first cut B at which it may be on the disk, the entry its note was
+        read at, and the first cut S at which a sync covers it. The sync is
+        that of the first file the same process of ops.c names synced after
+        it, whose directories' fsync or whose sync wrote the whole device once
+        the rename was done (ext2.Readme.md); from S on the rename is on the
+        disk whole. A rename of another load is covered by none."""
         out = []
-        names = set()
-        for note in self.notes:
+        waiting = {}
+        for i, note in enumerate(self.notes):
             if note[0] == "dirmove":
                 _, old, new, at = note
-                names |= {old, new}
-                names |= {new + n[len(old):] for n in names if n.startswith(old + "/")}
-                out.append((prefix(self.entries, int(at)), frozenset(names)))
+                waiting.setdefault(ops_process(new), []).append(len(out))
+                out.append([i, old, new, prefix(self.entries, int(at)), len(self.entries) + 1])
+            elif note[0] == "synced" and ops_process(note[2]):
+                for n in waiting.pop(ops_process(note[2]), []):
+                    out[n][4] = prefix(self.entries, int(note[5]))
+        return [tuple(r) for r in out]
+
+    def live(self, cut):
+        """The renames that may be on the disk or not at cut `cut`: begun
+        before it, and covered by no sync before it."""
+        return [r for r in self.renames if r[3] <= cut < r[4]]
+
+    def names_at(self, names, times, cut):
+        """The paths a synced file may have at cut `cut` whose paths were
+        `names`, each from the note `times` gives on: each under the names
+        the directories above it may have by the renames live at the cut
+        (`aliases`), those before its note undone and those after it made."""
+        live = self.live(cut)
+        out = set()
+        for name, t in zip(names, times):
+            out |= aliases({name}, [(r[1], r[2]) for r in live if r[0] < t],
+                           [(r[1], r[2]) for r in live if r[0] > t])
         return out
 
     def named_dirs(self):
@@ -797,12 +858,18 @@ class Run:
         return first
 
     def moved_at(self, cut):
-        """The paths of the directories whose rename began before cut `cut`."""
-        moved = frozenset()
-        for at, names in self.dirmoves:
-            if at > cut:
-                break
-            moved = names
+        """The paths the directories whose rename is live at cut `cut` may
+        have: both names of each such rename, under the names the directories
+        above it may have by the other live renames (`aliases`)."""
+        key = (bisect.bisect_right(self.begins, cut), bisect.bisect_right(self.covers, cut))
+        moved = self.moved_cache.get(key)
+        if moved is None:
+            live = self.live(cut)
+            names = set()
+            for r in live:
+                names |= aliases({r[1], r[2]}, [(q[1], q[2]) for q in live if q[0] < r[0]],
+                                 [(q[1], q[2]) for q in live if q[0] > r[0]])
+            moved = self.moved_cache[key] = frozenset(names)
         return moved
 
     def cuts(self, kills=False):
@@ -878,7 +945,8 @@ class Image:
         try:
             faults, synced = judge_image(self.path, self.map, self.run.synced,
                                          self.run.moved_at(cut), cut, self.run.named,
-                                         self.at, self.run.group, self.run.saved)
+                                         self.at, self.run.group, self.run.saved,
+                                         self.run.names_at)
             self.synced += synced
             return faults
         finally:
@@ -891,16 +959,19 @@ class Image:
         os.unlink(self.path)
 
 
-def judge_image(path, img, synced, moved, cut, named=None, flush=-1, group=GROUP, saved=None):
+def judge_image(path, img, synced, moved, cut, named=None, flush=-1, group=GROUP, saved=None,
+                names_at=None):
     """The faults of the volume at `path`, `img` its bytes, at cut `cut`,
-    `moved` the paths of the directories whose rename began before it:
+    `moved` the paths of the directories whose rename is live at it:
     e2fsck's lines a stop may not leave, the files that hold other bytes, the
     synced files not there with their bytes, and the files of `saves` not
     there whole from the cut `saved` gives each on; and how many synced files
     the cut had to keep. `named` maps the directories a flush named, by
     inode and generation, to the first such flush, and the image holds every
     write before entry `flush`; the tree's load has `group` directories to a
-    directory."""
+    directory. `names_at(names, times, cut)` gives the other paths a synced
+    file may have at the cut, which are looked for only when it is not
+    found whole under its own."""
     env = dict(os.environ, LC_ALL="C", E2FSCK_CONFIG="/dev/null")
     p = subprocess.run(["e2fsck", "-fn", path], stdin=subprocess.DEVNULL,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, check=False)
@@ -931,10 +1002,13 @@ def judge_image(path, img, synced, moved, cut, named=None, flush=-1, group=GROUP
         faults.append("e2fsck -fn exits %d" % p.returncode)
     faults += read
     kept = 0
-    for kind, names, size, crc, need, until in synced:
+    for kind, names, times, size, crc, need, until in synced:
         if need <= cut <= until:
             kept += 1
             there = [name for name in names if name in found]
+            if names_at and not any(found[name][1:] == (size, crc, True) for name in there):
+                there += sorted(name for name in names_at(names, times, cut) - set(names)
+                                if name in found)
             if not there:
                 faults.append("%s, synced, is not there" % " or ".join(names))
                 continue

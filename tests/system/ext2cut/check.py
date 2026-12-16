@@ -125,6 +125,7 @@ when not.
 import lzma
 import os
 import re
+import resource
 import select
 import shutil
 import signal
@@ -143,6 +144,9 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 # Each architecture's build directory and QEMU.
 ARCHES = {"i686": ("build", "qemu-system-i386"), "x86_64": ("build/x86_64", "qemu-system-x86_64")}
 SILENCE = 300
+# The most address space of each process of replay.py, in bytes: a judge that
+# grows past it fails at once and does not take the host's memory.
+JUDGE_MEMORY = 8 << 30
 # Where the guest mounts the volume, load.c's VOLUME.
 GUEST_MOUNT = "/v"
 VOLUME_MIB = 64
@@ -232,6 +236,12 @@ def accel():
     if named:
         return named
     return "kvm" if os.access("/dev/kvm", os.R_OK | os.W_OK) else "tcg"
+
+
+def hold_judge():
+    """Hold the process about to run replay.py, and the pool it forks, to
+    JUDGE_MEMORY of address space each."""
+    resource.setrlimit(resource.RLIMIT_AS, (JUDGE_MEMORY, JUDGE_MEMORY))
 
 
 def run(argv, **kw):
@@ -444,12 +454,13 @@ def run_case(name, work, kernel, seed, patient, more, changes, jobs, kills):
         raise Failed("e2fsck -fn exits %d on the volume unmounted: %s"
                      % (p.returncode, p.stdout.decode("latin-1").splitlines()[-1]))
     with open(os.path.join(work, "replay.out"), "w") as out:
-        # Its own group, so that an end of this script ends its pool too.
+        # Its own group, so that an end of this script ends its pool too, and
+        # each of its processes held to JUDGE_MEMORY.
         p = subprocess.Popen([sys.executable, "-B", "-I", os.path.join(HERE, "replay.py"),
                               "--seed", str(seed), "--jobs", str(jobs)]
                              + (["--kills"] if kills else []) + [work],
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                             start_new_session=True)
+                             start_new_session=True, preexec_fn=hold_judge)
         try:
             text = p.communicate()[0].decode("latin-1")
         finally:
