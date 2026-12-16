@@ -254,6 +254,8 @@ static int fuse_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags
         return -ENOMEM;
     }
     wait_queue_init(&fs->dirs);
+    wait_queue_init(&fs->wb_wait);
+    fs->mnt = mnt;
     fs->conn = fuse_device_conn((int)o.fd);
     if (!fs->conn) {
         kfree(fs);
@@ -308,6 +310,8 @@ int fuse_mount_conn(struct vfs_mount *mnt, struct fuse_conn *fc)
         return -ENOMEM;
     }
     wait_queue_init(&fs->dirs);
+    wait_queue_init(&fs->wb_wait);
+    fs->mnt = mnt;
     fs->conn = fc;
     fs->default_permissions = 1;
     fs->allow_other = 1;
@@ -401,10 +405,12 @@ static int fuse_statfs(struct vfs_mount *mnt, struct vfs_statfs *st)
     return 0;
 }
 
-/** Ask a daemon with SYNCFS for the volume's write-through barrier, on a
- * transport that asks for it. /dev/fuse does not, as on Linux, where only
- * virtiofs sets `sync_fs`: sync(2) of every user would otherwise wait for
- * any user's daemon. Writes reach the daemon before they return. */
+/** Write back the pages of the writeback cache, whose failures go to fsync
+ * and close and do not stop an unmount, then ask a daemon with SYNCFS for
+ * the volume's write-through barrier, on a transport that asks for it.
+ * /dev/fuse does not, as on Linux, where only virtiofs sets `sync_fs`:
+ * sync(2) of every user would otherwise wait for any user's daemon. Other
+ * writes reach the daemon before they return. */
 static int fuse_sync(struct vfs_mount *mnt)
 {
     struct fuse_fs *fs = mnt->priv;
@@ -412,6 +418,7 @@ static int fuse_sync(struct vfs_mount *mnt)
     struct fuse_args args = {0};
     int rc;
 
+    (void)fuse_writeback_all(fs);
     if (!fs->sync_fs || fuse_conn_minor(fs->conn) < 34) {
         return 0;
     }

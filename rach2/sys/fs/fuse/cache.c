@@ -11,9 +11,6 @@
 #include "../../mm/usercopy.h"
 #include "../../rtc.h"
 
-#define FUSE_PAGE      4096u
-#define FUSE_PAGE_MASK (FUSE_PAGE - 1u)
-
 /* The longest validity counted, in seconds, about 126 years; a longer one
  * never ends. It keeps a deadline in nanoseconds within 63 bits. */
 #define FUSE_VALID_MOST 4000000000ull
@@ -252,17 +249,29 @@ struct fuse_page {
     struct fuse_node *node;
     uint32_t index;
     uintptr_t phys;
+    int dirty; /* written here, with the writeback cache, and not yet sent */
 };
 
 static struct fuse_page **page_table;
 static struct fuse_page *page_oldest, *page_newest;
 static uint32_t page_total;
+static uint32_t page_dirty_total;
+/* Reclaim asked for frames that only dirty pages held: the writers write
+ * their pages back until none is left dirty (`fuse_cache_over`). */
+static int page_pressed;
 
 /** The most pages kept, an eighth of memory, which reclaim takes back the
  * least recently used first. */
 static uint32_t pages_most(void)
 {
     return (uint32_t)(frame_total_count() / 8u);
+}
+
+/** The most pages kept dirty, a 64th of memory, as Linux holds a FUSE
+ * mount's dirty pages to a strict share of its own. */
+static uint32_t pages_dirty_most(void)
+{
+    return (uint32_t)(frame_total_count() / 64u);
 }
 
 /** The bucket of page `index` of `n`. */
@@ -329,10 +338,37 @@ static void page_free(struct fuse_page *p)
         p->sibling->sibling_at = p->sibling_at;
     }
     page_unuse(p);
+    if (p->dirty) {
+        p->node->dirty_count--;
+        page_pressed = --page_dirty_total ? page_pressed : 0;
+    }
     p->node->page_count--;
     page_total--;
     free_frame(p->phys);
     kfree(p);
+}
+
+/** The least recently used page that is not dirty, or NULL. */
+static struct fuse_page *page_oldest_clean(void)
+{
+    struct fuse_page *p;
+
+    for (p = page_oldest; p && p->dirty; p = p->newer) {
+    }
+    return p;
+}
+
+/** Mark the page `p` dirty, or clean for `dirty` 0. */
+static void page_mark(struct fuse_page *p, int dirty)
+{
+    if (p->dirty != dirty) {
+        p->dirty = dirty;
+        p->node->dirty_count += dirty ? 1u : (uint32_t)-1;
+        page_dirty_total += dirty ? 1u : (uint32_t)-1;
+    }
+    if (!page_dirty_total) {
+        page_pressed = 0;
+    }
 }
 
 /** Copy `len` bytes from `src` into the frame `phys` at `at`, clearing the
@@ -351,10 +387,13 @@ static void frame_fill(uintptr_t phys, uint32_t at, const void *src, uint32_t le
 
 /**
  * Keep `len` bytes of `src` as page `index` of `n`, the rest of the page
- * zero, replacing a page kept already. Nothing is kept when memory or the
- * heap has no room: the cache only saves requests.
+ * zero, replacing a page kept already: the page, or NULL when memory or the
+ * heap has no room, since the cache of clean pages only saves requests. The
+ * least recently used clean page goes when the cache is full; a dirty one
+ * stays.
  */
-static void page_keep(struct fuse_node *n, uint32_t index, const void *src, uint32_t len)
+static struct fuse_page *page_keep(struct fuse_node *n, uint32_t index, const void *src,
+                                   uint32_t len)
 {
     struct fuse_page *p = page_find(n, index), **at;
     uintptr_t phys;
@@ -363,25 +402,25 @@ static void page_keep(struct fuse_node *n, uint32_t index, const void *src, uint
         page_unuse(p);
         page_use(p);
         frame_fill(p->phys, 0, src, len, 1);
-        return;
+        return p;
     }
     if (!page_table) {
         page_table = kzalloc(FUSE_PAGE_BUCKETS * sizeof(*page_table));
         if (!page_table) {
-            return;
+            return NULL;
         }
     }
-    if (page_total >= pages_most() && page_oldest) {
-        page_free(page_oldest);
+    if (page_total >= pages_most() && (p = page_oldest_clean()) != NULL) {
+        page_free(p);
     }
     phys = alloc_frame();
     if (!phys) {
-        return;
+        return NULL;
     }
     p = kzalloc(sizeof(*p));
     if (!p) {
         free_frame(phys);
-        return;
+        return NULL;
     }
     frame_fill(phys, 0, src, len, 1);
     p->node = n;
@@ -399,26 +438,108 @@ static void page_keep(struct fuse_node *n, uint32_t index, const void *src, uint
     page_use(p);
     n->page_count++;
     page_total++;
+    return p;
+}
+
+/** Drop the pages of `n` from page `first` to page `last`, the dirty ones
+ * too when `dirty` is set, and count a change of the pages. */
+static void pages_drop(struct fuse_node *n, uint64_t first, uint64_t last, int dirty)
+{
+    struct fuse_page *p, *sibling;
+
+    n->pages_epoch++;
+    for (p = n->pages; p && last >= first; p = sibling) {
+        sibling = p->sibling;
+        if (p->index >= first && p->index <= last && (dirty || !p->dirty)) {
+            page_free(p);
+        }
+    }
 }
 
 void fuse_cache_drop(struct fuse_node *n, uint64_t from, uint64_t to)
 {
-    uint64_t first = from / FUSE_PAGE, last = to ? (to - 1u) / FUSE_PAGE : ~0ull;
-    struct fuse_page *p, *sibling;
-
-    n->pages_epoch++;
-    if (!to || last >= first) {
-        for (p = n->pages; p; p = sibling) {
-            sibling = p->sibling;
-            if (p->index >= first && p->index <= last) {
-                page_free(p);
-            }
-        }
-    }
+    pages_drop(n, from / FUSE_PAGE, to ? (to - 1u) / FUSE_PAGE : ~0ull, 0);
     if (from == 0 && to == 0) {
         kfree(n->link_target);
         n->link_target = NULL;
     }
+}
+
+void fuse_cache_cut(struct fuse_node *n, uint64_t size)
+{
+    struct fuse_page *p;
+    uint32_t at = (uint32_t)size & FUSE_PAGE_MASK;
+
+    pages_drop(n, (size + FUSE_PAGE_MASK) / FUSE_PAGE, ~0ull, 1);
+    if (at && size / FUSE_PAGE <= 0xffffffffull &&
+        (p = page_find(n, (uint32_t)(size / FUSE_PAGE))) != NULL) {
+        frame_fill(p->phys, at, NULL, 0, 1);
+    }
+}
+
+void fuse_cache_free(struct fuse_node *n)
+{
+    pages_drop(n, 0, ~0ull, 1);
+    kfree(n->link_target);
+    n->link_target = NULL;
+}
+
+int fuse_cache_has(const struct fuse_node *n, uint32_t index)
+{
+    return page_find(n, index) != NULL;
+}
+
+int fuse_cache_dirty(struct fuse_node *n, uint32_t index, uint32_t at, const void *src,
+                     uint32_t len, const void *base)
+{
+    struct fuse_page *p = page_find(n, index);
+
+    n->pages_epoch++;
+    if (!p) {
+        p = page_keep(n, index, base, base ? FUSE_PAGE : 0u);
+        if (!p) {
+            return -ENOMEM;
+        }
+    } else {
+        page_unuse(p);
+        page_use(p);
+    }
+    frame_fill(p->phys, at, src, len, 0);
+    page_mark(p, 1);
+    return 0;
+}
+
+uint32_t fuse_cache_take(struct fuse_node *n, uint32_t most, char *buf, uint32_t *first)
+{
+    struct fuse_page *p, *low = NULL;
+    uint32_t k, flags;
+    char *va;
+
+    for (p = n->pages; p && n->dirty_count; p = p->sibling) {
+        if (p->dirty && (!low || p->index < low->index)) {
+            low = p;
+        }
+    }
+    if (!low) {
+        return 0;
+    }
+    *first = low->index;
+    for (k = 0, p = low; k < most && p && p->dirty; p = page_find(n, *first + ++k)) {
+        va = kmap_cpu(p->phys, &flags);
+        k_memcpy(buf + k * FUSE_PAGE, va, FUSE_PAGE);
+        kunmap_cpu(va, flags);
+        page_mark(p, 0);
+        if (*first + k == 0xffffffffu) {
+            k++;
+            break;
+        }
+    }
+    return k;
+}
+
+int fuse_cache_over(void)
+{
+    return page_pressed || page_dirty_total >= pages_dirty_most();
 }
 
 /**
@@ -568,7 +689,9 @@ int32_t fuse_direct_read(struct fuse_file *f, void *buf, uint32_t count, uint64_
  * errno; without heap for the pages, the caller's part is read past the
  * cache. Pages read while a change of the file was counted are not kept,
  * since the answer may predate the change, and a short answer shortens the
- * file's size unless its attributes changed meanwhile.
+ * file's size unless its attributes changed meanwhile; with the writeback
+ * cache, whose size the kernel keeps, a short answer is a hole before bytes
+ * not yet written back, and reads as zeros, as Linux's `fuse_short_read`.
  */
 static int32_t cache_fill(struct fuse_file *f, uint32_t first, uint32_t in, uint32_t want,
                           char *dst, int user)
@@ -605,7 +728,11 @@ static int32_t cache_fill(struct fuse_file *f, uint32_t first, uint32_t in, uint
         kfree(bounce);
         return got;
     }
-    if (short_read) {
+    if (short_read && fuse_wb_on(n)) {
+        k_memset(bounce + got, 0, pages * FUSE_PAGE - (uint32_t)got);
+        got = (int32_t)(pages * FUSE_PAGE);
+        short_read = 0;
+    } else if (short_read) {
         fuse_read_update_size(n, pos + (uint32_t)got, version);
     }
     if (epoch == n->pages_epoch) {
@@ -691,17 +818,27 @@ int32_t fuse_cache_read(struct fuse_file *f, void *buf, uint32_t count, uint64_t
     return (int32_t)done;
 }
 
-/** Give back up to `want` frames of the least recently used pages, for
- * reclaim. Does not sleep. */
+/** Give back up to `want` frames of the least recently used clean pages,
+ * for reclaim. A dirty page is never dropped; when clean ones do not give
+ * enough, the writers write theirs back (`fuse_cache_over`), since a write
+ * to the daemon from reclaim could wait on the daemon's own allocation.
+ * Does not sleep. */
 static uint32_t cache_shrink(struct mem_shrinker *s, uint32_t want, int may_sleep)
 {
+    struct fuse_page *p = page_oldest, *newer;
     uint32_t freed = 0;
 
     (void)s;
     (void)may_sleep;
-    while (freed < want && page_oldest) {
-        page_free(page_oldest);
-        freed++;
+    for (; freed < want && p; p = newer) {
+        newer = p->newer;
+        if (!p->dirty) {
+            page_free(p);
+            freed++;
+        }
+    }
+    if (freed < want && page_dirty_total) {
+        page_pressed = 1;
     }
     return freed;
 }

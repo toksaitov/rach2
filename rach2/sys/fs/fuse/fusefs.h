@@ -12,6 +12,10 @@
 #define FUSE_MODE_REG  0100000u
 #define FUSE_MODE_LINK 0120000u
 
+/* The size of the pages a regular file is kept in. */
+#define FUSE_PAGE      4096u
+#define FUSE_PAGE_MASK (FUSE_PAGE - 1u)
+
 /* The buckets of a mount's table of nodes by identity and of its cache of
  * names, and the most names the cache keeps, the least recently used going
  * first. Powers of two. */
@@ -54,6 +58,10 @@ struct fuse_fs {
     /* Where a lookup or a directory read waits for another in the same
      * directory, which a daemon without FUSE_PARALLEL_DIROPS asks. */
     wait_queue_t dirs;
+    /* Where a write-back or a truncation waits for another of the same
+     * file (writeback.c). */
+    wait_queue_t wb_wait;
+    struct vfs_mount *mnt; /* the base mount, which a write-back error is recorded on */
 };
 
 /* The open flags CREATE sends, O_RDWR, O_CREAT and O_EXCL in Linux's
@@ -95,6 +103,16 @@ struct fuse_node {
      * counts is 0 at all times (`fuse_file_io_open`). */
     struct fuse_backing *backing;
     uint32_t backing_opens, cached_opens;
+    /* With the writeback cache (writeback.c): the open handles that may
+     * write, through which a write-back goes; the pages kept dirty; a
+     * write-back or truncation under way; the first error of a write-back
+     * since close or fsync last reported one; and the times a write set
+     * here, which the daemon has yet to take. */
+    struct fuse_file *writers;
+    uint32_t dirty_count;
+    int wb_busy;
+    int wb_error;
+    int times_dirty;
     int dir_busy;    /* a lookup or a read of this directory is under way */
     int advise_plus; /* a lookup has missed here since the last READDIRPLUS */
     char name[VFS_NAME_MAX + 1];
@@ -115,6 +133,7 @@ struct fuse_file {
     struct fuse_backing *backing;
     void *backing_handle;
     int cached;
+    struct fuse_file *next_writer; /* the node's `writers`, while on it */
 };
 
 /* The open flag that asks for direct I/O, O_DIRECT in x86's numbering. */
@@ -323,7 +342,42 @@ int32_t fuse_cache_read(struct fuse_file *f, void *buf, uint32_t count, uint64_t
  * the daemon gave up to its first short answer, or a negative errno. */
 int32_t fuse_direct_read(struct fuse_file *f, void *buf, uint32_t count, uint64_t offset, int user);
 void fuse_cache_written(struct fuse_node *n, const void *buf, uint32_t len, uint64_t off);
+
+/** Drop the clean pages of `n` that hold any byte of [from, to), every one
+ * for `to` 0, with a link's target for both 0, and count a change of the
+ * pages. A dirty page stays, to be written back. */
 void fuse_cache_drop(struct fuse_node *n, uint64_t from, uint64_t to);
+
+/** Cut the pages of `n` at `size`, a truncation's: those past it go, dirty
+ * or not, and the rest of the page it falls in reads as zeros. */
+void fuse_cache_cut(struct fuse_node *n, uint64_t size);
+
+/** Drop every page of `n`, dirty or not, when the node goes. */
+void fuse_cache_free(struct fuse_node *n);
+
+/** Whether page `index` of `n` is kept. */
+int fuse_cache_has(const struct fuse_node *n, uint32_t index);
+
+/**
+ * Put the `len` bytes of the kernel buffer `src` at `at` of page `index` of
+ * `n`, kept already or made from `base`, a whole page, or zeros for `base`
+ * NULL, and mark the page dirty. 0, or -ENOMEM with nothing changed when no
+ * page could be made. Does not sleep.
+ */
+int fuse_cache_dirty(struct fuse_node *n, uint32_t index, uint32_t at, const void *src,
+                     uint32_t len, const void *base);
+
+/**
+ * Copy the dirty pages of `n` from the lowest one up, while they follow each
+ * other, at most `most` of them, into `buf`, and mark them clean: the count,
+ * with the first one's index in `*first`, or 0 when none is dirty. Does not
+ * sleep.
+ */
+uint32_t fuse_cache_take(struct fuse_node *n, uint32_t most, char *buf, uint32_t *first);
+
+/** Whether the writers should write their pages back: the dirty pages have
+ * reached their limit, or reclaim found nothing else to take. */
+int fuse_cache_over(void);
 
 /** Register the cache's shrinker, which gives pages back to reclaim. */
 void fuse_cache_register(void);
@@ -378,6 +432,70 @@ uint32_t fuse_stack_depth(const struct vfs_mount *mnt);
 
 /** Whether the base mount `base` is of the type fuse or fuseblk. */
 int fuse_mount_is(const struct vfs_mount *base);
+
+/**
+ * The writeback cache, writeback.c, as Linux's FUSE_WRITEBACK_CACHE asks:
+ * `fuse_wb_on` says whether `n` is a regular file of a connection whose
+ * daemon took it. A write through the cache goes into dirty pages
+ * (`fuse_wb_write`), and `fuse_writeback` sends them to the daemon in WRITEs
+ * flagged FUSE_WRITE_CACHE. The kernel keeps such a file's size and times,
+ * which it gives the daemon by its WRITEs, its truncations and a SETATTR of
+ * the times (`fuse_wb_times`).
+ */
+int fuse_wb_on(const struct fuse_node *n);
+
+/** Write `count` bytes of `buf`, a user or a kernel address, at `offset` of
+ * the regular file open as `f` into its pages, reading a page the write
+ * covers in part from the daemon first unless it begins at or past the end
+ * of the file; write back the node when the dirty pages are over their
+ * limit. The bytes written, or a negative errno when none was. May sleep. */
+int32_t fuse_wb_write(struct fuse_file *f, const void *buf, uint32_t count, uint64_t offset);
+
+/**
+ * Write back every page of `n` dirty when the call begins, through `f` when
+ * it may write and otherwise the first of the node's writers, after any
+ * other write-back or truncation of the node has ended. A failure goes in
+ * `n->wb_error` and the file's error sequence, which fsync reports to each
+ * description, and the pages it covered stay clean, as Linux leaves them.
+ * 0, the first failure, or -EINTR for a fatal signal while waiting. May
+ * sleep.
+ */
+int fuse_writeback(struct fuse_node *n, struct fuse_file *f);
+
+/** `fuse_writeback` of every node of `fs` with dirty pages. May sleep. */
+int fuse_writeback_all(struct fuse_fs *fs);
+
+/** Give the daemon the times writes set here, by SETATTR through a writable
+ * handle, as Linux's `fuse_flush_times`. 0, or SETATTR's error. May sleep. */
+int fuse_wb_times(struct fuse_node *n, struct fuse_file *f);
+
+/** The error of the write-backs of `n` since the last report, as close(2)
+ * reports it: ENOSPC, or EIO for any other, as Linux's
+ * `filemap_check_errors`; it is reported once. */
+int fuse_wb_report(struct fuse_node *n);
+
+/** Take the truncation lock of `n`, which keeps write-backs out, as Linux's
+ * `fuse_set_nowrite`: 0, or -EINTR for a fatal signal. `fuse_wb_unlock`
+ * gives it back. May sleep. */
+int fuse_wb_lock(struct fuse_node *n);
+void fuse_wb_unlock(struct fuse_node *n);
+
+/** Put the file `f`, just opened, among its node's writers when it may write
+ * a file of the writeback cache; `fuse_wb_release` writes the node back
+ * when it goes, and takes it off. */
+void fuse_wb_open(struct fuse_file *f);
+void fuse_wb_release(struct fuse_file *f);
+
+/** Send one WRITE of `size` bytes of `buf`, a user or kernel address, at
+ * `offset` of the file open as `f`, past the writeback cache: the bytes the
+ * daemon took or a negative errno. The pages kept take the bytes, or a
+ * direct write drops theirs, and the size grows to the write's end. */
+int fuse_write_through(struct fuse_file *f, const void *buf, uint32_t size, uint64_t offset);
+
+/** Send SETATTR of the times kept of `n`, the modification time and, from
+ * minor 23, the change time, through the open handle `f`, and take the
+ * reply's attributes. 0 or a negative errno. May sleep. */
+int fuse_times_send(struct fuse_node *n, struct fuse_file *f);
 
 /** Wait until no other lookup or read of the directory `n` is under way,
  * for a daemon without FUSE_PARALLEL_DIROPS, as Linux's `fuse_lock_inode`
