@@ -19,7 +19,7 @@
  * The rows: a device registered is taken and nothing is set on it; a first
  * open unblanks the console and takes the screen, /fb and the keyboard from
  * it; a master that sets its own mode and exits without dropping the role
- * gives them back at the device's last close, the console's buffer at the
+ * gives them back after the device's last close, the console's buffer at the
  * loader's size on the CRTC and the console drawing there, the keyboard
  * last, the blank's countdown started again first; DROP_MASTER gives
  * nothing back while the program holds the card and hands the role to
@@ -47,7 +47,10 @@
  * connector through the first's encoder is left out of the console's
  * placement, which lights the first, and a third whose encoder reaches
  * only the first CRTC moves the first to the second, so that both are lit;
- * and every allocation and reference is given back.
+ * the return waits CON_RETURN_MS after the last close, a hotplug meanwhile
+ * does not bring it sooner, and a master that comes meanwhile gets the
+ * screen with nothing of the console between; and every allocation and
+ * reference is given back.
  *
  * Returns 0 when every row passes, 1 otherwise.
  */
@@ -433,16 +436,30 @@ static void open_as_self(struct drm_file *file)
     drm_master_open(file);
 }
 
-/** Close `file` as drm.c's release does: its display objects, its share of
- * the master role, and the console told when it was the device's last
- * file. */
-static void file_close(struct drm_file *file)
+/** Release `file` as drm.c does: its display objects, its share of the
+ * master role, and the console told when it was the device's last file. */
+static void file_release(struct drm_file *file)
 {
     drm_mode_file_release(file);
     drm_master_release(file);
     if (--dev.open_count == 0) {
         drm_client_dev_lastclose(&dev);
     }
+}
+
+/** Let the console's return come: the model's clock past CON_RETURN_MS
+ * from now, and a run of the commit worker. */
+static void return_comes(void)
+{
+    model_now_ns += (int64_t)(CON_RETURN_MS + 10u) * 1000000ll;
+    (void)drm_atomic_commit_work();
+}
+
+/** Release `file`, then let the return its last close queued come. */
+static void file_close(struct drm_file *file)
+{
+    file_release(file);
+    return_comes();
 }
 
 /** The mode on the CRTC now, or NULL when it is off. */
@@ -985,12 +1002,51 @@ static void row_late_master(void)
     model_wait = lock_wait_master;
     dev.open_count--;
     drm_client_dev_lastclose(&dev);
+    return_comes();
     CHECK(dev.master == &fc && con.handed && !lock_other && !mutex_held(&dev.mode_lock),
           "the newcomer holds the screen");
     CHECK(plane_updates == p && dumb_creates == c && attaches == a,
           "the console neither commits nor draws over the newcomer");
     file_close(&fc);
     CHECK(!con.handed && attaches == a + 1, "the newcomer's exit gives it back");
+}
+
+/** The return waits CON_RETURN_MS after the last close, holding the
+ * device: until then neither the worker nor a hotplug gives the console
+ * the screen; a master that comes meanwhile, as the desktop after the
+ * login window, gets the screen with nothing of the console between, and
+ * calls the return off; and the screen comes back that long after the
+ * last close of its own. */
+static void row_return_waits(void)
+{
+    int a = attaches, k = kd_unholds, h = kd_holds, p = plane_updates;
+    uint32_t r = dev.refs;
+
+    CHECK(con.dev == &dev && !con.handed, "the console has the screen");
+    open_as_self(&fa);
+    CHECK(con.handed && kd_holds == h + 1, "a master takes the screen");
+    file_release(&fa);
+    CHECK(con.handed && con_return.queued && dev.refs == r + 1,
+          "the last close queues the return, which holds the device");
+    model_now_ns += (int64_t)(CON_RETURN_MS - 1u) * 1000000ll;
+    (void)drm_atomic_commit_work();
+    drm_client_dev_hotplug(&dev);
+    CHECK(con.handed && con_return.queued && attaches == a && kd_unholds == k && plane_updates == p,
+          "before its time neither the worker nor a hotplug gives the console the screen");
+    open_as_self(&fb_);
+    CHECK(dev.master == &fb_ && !con_return.queued && dev.refs == r && kd_holds == h + 1,
+          "a master that comes meanwhile keeps the screen handed over, and calls the return off");
+    return_comes();
+    CHECK(con.handed && attaches == a && kd_unholds == k && plane_updates == p,
+          "the return called off does not come");
+    file_release(&fb_);
+    model_now_ns += (int64_t)(CON_RETURN_MS - 1u) * 1000000ll;
+    (void)drm_atomic_commit_work();
+    CHECK(con.handed && attaches == a, "the master's last close starts the wait anew");
+    return_comes();
+    CHECK(!con.handed && !con_return.queued && dev.refs == r && attaches == a + 1 &&
+              kd_unholds == k + 1,
+          "the screen and the keyboard come back at its end");
 }
 
 /** The device leaves while the console's commit on the buffer it has
@@ -1083,6 +1139,7 @@ int main(void)
     row_firmware();
     row_screen_gone();
     row_late_master();
+    row_return_waits();
     row_leave_in_commit();
     row_shared_encoder();
     drm_mode_config_cleanup(&dev);
