@@ -893,10 +893,11 @@ static int32_t bind_inet(struct socket *sock, net_addr_t ip, uint16_t port)
 
 /** Whether `s` is a raw or packet socket of a network namespace other than
  * the first, which reaches nothing there: its namespace's `lo` carries only
- * TCP and UDP. */
+ * TCP and UDP. A netlink socket, which the kernel answers, is never cut
+ * off: nft's batch in a container's namespace comes by sendmsg. */
 static int cut_off(const struct socket *s)
 {
-    return socket_outside(s) &&
+    return socket_outside(s) && s->family != AF_NETLINK &&
            (s->type == SOCK_RAW || (s->family != AF_INET && s->family != AF_INET6));
 }
 
