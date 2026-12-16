@@ -6,14 +6,18 @@ struct yuv {
     unsigned y, u, v;
 };
 
-/** Convert one RGB pixel using the 8-bit BT.709 studio-range coefficients. */
+/**
+ * Convert one RGB pixel using the 8-bit BT.709 studio-range coefficients,
+ * those of each chroma rounded to sum to 0, so that grey has no colour and
+ * grey text leaves AVC444's chroma view as it was.
+ */
 static struct yuv pixel(const uint8_t *p, unsigned red)
 {
     int r = p[red], g = p[1], b = p[2 - red];
     struct yuv color;
 
     color.y = (16 * 256 + 47 * r + 157 * g + 16 * b + 128) / 256;
-    color.u = (128 * 256 - 26 * r - 87 * g + 112 * b + 128) / 256;
+    color.u = (128 * 256 - 26 * r - 86 * g + 112 * b + 128) / 256;
     color.v = (128 * 256 + 112 * r - 102 * g - 10 * b + 128) / 256;
     return color;
 }
