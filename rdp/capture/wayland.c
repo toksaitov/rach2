@@ -35,6 +35,7 @@ struct wayland_capture {
     size_t size;
     uint32_t want_output;
     uint32_t output_id;
+    uint32_t shm_format; /* of the buffer, as the compositor named it */
     uint32_t last_width, last_height, last_format;
     uint64_t serial;
     int overlay;
@@ -78,18 +79,36 @@ static void free_buffer(struct wayland_capture *w)
     w->fd = -1;
 }
 
-/** Allocate a writable buffer with the layout the compositor requested. */
-static int make_buffer(struct wayland_capture *w, uint32_t format, uint32_t width, uint32_t height,
-                       uint32_t stride)
+/** Name a wl_shm format as the frame's, or 0. A desktop's alpha is ignored. */
+static uint32_t frame_format(uint32_t shm_format)
 {
+    switch (shm_format) {
+    case WL_SHM_FORMAT_XRGB8888:
+        return RDP_FORMAT_XRGB8888;
+    case WL_SHM_FORMAT_ARGB8888:
+        return RDP_FORMAT_ARGB8888;
+    case WL_SHM_FORMAT_XBGR8888: /* what wlroots reads back from a GLES buffer */
+    case WL_SHM_FORMAT_ABGR8888:
+        return RDP_FORMAT_XBGR8888;
+    }
+    return 0;
+}
+
+/** Allocate a writable buffer with the layout the compositor requested. */
+static int make_buffer(struct wayland_capture *w, uint32_t shm_format, uint32_t width,
+                       uint32_t height, uint32_t stride)
+{
+    uint32_t format = frame_format(shm_format);
     struct wl_shm_pool *pool;
     size_t size = (size_t)stride * height;
 
+    if (!format)
+        return -ENOTSUP;
     if (!width || !height || width > 8192 || height > 8192 || stride < width * 4 ||
         (uint64_t)stride * height > INT32_MAX)
         return -EPROTO;
     if (w->buffer && w->frame.width == width && w->frame.height == height &&
-        w->frame.stride == stride && w->frame.format == format)
+        w->frame.stride == stride && w->shm_format == shm_format)
         return 0;
     free_buffer(w);
     w->fd = memfd_create("rdp-wayland", MFD_CLOEXEC);
@@ -104,12 +123,11 @@ static int make_buffer(struct wayland_capture *w, uint32_t format, uint32_t widt
     pool = wl_shm_create_pool(w->shm, w->fd, (int32_t)size);
     if (!pool)
         return -ENOMEM;
-    w->buffer = wl_shm_pool_create_buffer(pool, 0, width, height, stride,
-                                         format == RDP_FORMAT_XRGB8888 ? WL_SHM_FORMAT_XRGB8888 :
-                                                                        WL_SHM_FORMAT_ARGB8888);
+    w->buffer = wl_shm_pool_create_buffer(pool, 0, width, height, stride, shm_format);
     wl_shm_pool_destroy(pool);
     if (!w->buffer)
         return -ENOMEM;
+    w->shm_format = shm_format;
     w->frame = (struct rdp_frame){
         .kind = RDP_FRAME_MEMORY,
         .data = w->pixels,
@@ -128,23 +146,13 @@ static void on_buffer(void *data, struct zwlr_screencopy_frame_v1 *copy, uint32_
                       uint32_t width, uint32_t height, uint32_t stride)
 {
     struct wayland_capture *w = data;
-    uint32_t format;
-    int rc;
+    int rc = make_buffer(w, shm_format, width, height, stride);
 
-    if (shm_format == WL_SHM_FORMAT_XRGB8888)
-        format = RDP_FORMAT_XRGB8888;
-    else if (shm_format == WL_SHM_FORMAT_ARGB8888)
-        format = RDP_FORMAT_ARGB8888;
-    else {
-        w->failed = ENOTSUP;
-        return;
-    }
-    rc = make_buffer(w, format, width, height, stride);
     if (rc < 0) {
         w->failed = -rc;
         return;
     }
-    if (w->last_width != width || w->last_height != height || w->last_format != format)
+    if (w->last_width != width || w->last_height != height || w->last_format != w->frame.format)
         rdp_damage_full(&w->damage);
     w->waiting_damage = !w->damage.full;
     if (w->waiting_damage)
