@@ -18,8 +18,12 @@ write has a long way of blocks before it. The case `moves` moves synced files
 and directories into directories made a moment before, by rename and by link,
 with no sync between. The case `sizes` cuts synced files inside their block
 and makes them longer again, then syncs the file beside each, and takes two
-files past 2 GiB in two processes, on a volume without `large_file`. The
-cases of ops.c run four processes, each drawing operations from the seed:
+files past 2 GiB in two processes, on a volume without `large_file`. The case
+`saves` syncs 300 files and saves each three times as an editor does, written
+to a second name and renamed over the first, with an fsync before the rename
+in every other save and a directory's fsync now and then; each file must be
+there at every cut from its first sync on, with one of its generations whole.
+The cases of ops.c run four processes, each drawing operations from the seed:
 files written, grown, overwritten in place, truncated and replaced, with a
 block behind each level of pointer blocks; renames in a directory and between
 two, over a file and over an empty directory; hard links; short and long
@@ -188,6 +192,7 @@ CASES = {
     "moves": ("cut.moves=180", {}, False),
     "locks": ("cut.n=1000 cut.rounds=2 cut.every=50 cut.locks", {}, False),
     "sizes": ("cut.sizes=24", {"volume": "small"}, False),
+    "saves": ("cut.saves=300", {}, True),
     "ops": (OPS, {"volume": "data", "share": 4}, True),
     "ops-root": (OPS, {"queue": 4, "trap": 1}, True),
     "ops-pressure": (OPS + " cut.hog=40 cut.flusher",
