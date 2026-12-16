@@ -162,6 +162,7 @@ static void mount_clear(struct vfs_mount *m)
     m->covered_path = vfs_text_none;
     m->source = vfs_text_none;
     m->bind_root = vfs_text_none;
+    m->subtype = vfs_text_none;
 }
 
 /** Give back the strings of the record `m`. */
@@ -170,9 +171,11 @@ static void mount_texts_free(struct vfs_mount *m)
     vfs_text_free(m->covered_path);
     vfs_text_free(m->source);
     vfs_text_free(m->bind_root);
+    vfs_text_free(m->subtype);
     m->covered_path = vfs_text_none;
     m->source = vfs_text_none;
     m->bind_root = vfs_text_none;
+    m->subtype = vfs_text_none;
 }
 
 /** The record in slot `idx`, allocated if the slot is empty; NULL when the
@@ -622,6 +625,9 @@ int vfs_may_access(struct vfs_mount *mnt, void *node, const struct vfs_stat *st,
     uint32_t uid = use_real ? p->ruid : proc_fsuid(p);
     int rc;
 
+    if (mount_base(mnt)->permission) {
+        return mount_base(mnt)->permission(mount_base(mnt), node, want, use_real);
+    }
     if (uid != st->uid && (st->mode & 0070u) && mount_base(mnt)->sb_posixacl &&
         mnt->type->ops->check_acl) {
         rc = mnt->type->ops->check_acl(mount_base(mnt), node, want, use_real);
@@ -4977,6 +4983,23 @@ int vfs_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor, struct vf
     return mnt->type->ops->readdir(mount_base(mnt), handle, cursor, ent);
 }
 
+/**
+ * Begin the change of a name that a wrapper below makes through the type of
+ * `mnt`: before the type's call, `first`, on a type that changes its names
+ * itself, and after it on one whose names a process changes
+ * (`names_by_upcall`), whose walks wait while a change is under way. The
+ * change then brackets only the VFS's own records, which it updates after
+ * the call, and a walk that spans the call sees the sequence move. Each
+ * wrapper calls it once with `first` set and once without, and ends the
+ * change with `vfs_name_change_end`.
+ */
+static void name_change_at(struct vfs_mount *mnt, int first)
+{
+    if (!mount_base(mnt)->names_by_upcall == !!first) {
+        vfs_name_change_begin();
+    }
+}
+
 int vfs_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, void **node)
 {
     int rc;
@@ -4988,8 +5011,9 @@ int vfs_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
     if (mount_rdonly(mnt) || !mnt->type->ops->create) {
         return -EROFS;
     }
-    vfs_name_change_begin();
+    name_change_at(mnt, 1);
     rc = mnt->type->ops->create(mount_base(mnt), dir, name, mode, node);
+    name_change_at(mnt, 0);
     dcache_forget(mount_base(mnt), dir, name);
     vfs_name_change_end();
     if (rc == 0) {
@@ -5051,9 +5075,10 @@ int vfs_unlink_name(struct vfs_mount *mnt, void *dir, const char *name, int miss
     }
     watched = !missing && inotify_watches && watched_entry(mnt, dir, name, &was) == 0 &&
               watched_node(mnt, dir, &parent) == 0;
-    vfs_name_change_begin();
+    name_change_at(mnt, 1);
     dcache_forget(mount_base(mnt), dir, name);
     rc = mnt->type->ops->unlink(mount_base(mnt), dir, name);
+    name_change_at(mnt, 0);
     dcache_forget(mount_base(mnt), dir, name);
     if (rc == 0) {
         vfs_name_unlink(mnt, dir, name);
@@ -5076,8 +5101,9 @@ int vfs_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode)
     if (mount_rdonly(mnt) || !mnt->type->ops->mkdir) {
         return -EROFS;
     }
-    vfs_name_change_begin();
+    name_change_at(mnt, 1);
     rc = mnt->type->ops->mkdir(mount_base(mnt), dir, name, mode);
+    name_change_at(mnt, 0);
     dcache_forget(mount_base(mnt), dir, name);
     vfs_name_change_end();
     if (rc == 0) {
@@ -5105,9 +5131,10 @@ int vfs_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
     }
     watched = inotify_watches && watched_entry(mnt, dir, name, &was) == 0 &&
               watched_node(mnt, dir, &parent) == 0;
-    vfs_name_change_begin();
+    name_change_at(mnt, 1);
     victim = dcache_forget_victim(mount_base(mnt), dir, name);
     rc = mnt->type->ops->rmdir(mount_base(mnt), dir, name);
+    name_change_at(mnt, 0);
     dcache_forget(mount_base(mnt), dir, name);
     dcache_forget_dir(mount_base(mnt), victim);
     vfs_name_change_end();
@@ -5179,7 +5206,7 @@ static int rename_names(struct vfs_mount *mnt, void *olddir, const char *oldname
         had_target =
             watched_entry(mnt, newdir, newname, &replaced) == 0 && replaced.ino != moved.ino;
     }
-    vfs_name_change_begin();
+    name_change_at(mnt, 1);
     same = vfs_name_same(mnt, olddir, oldname, newdir, newname);
     dcache_forget(mount_base(mnt), olddir, oldname);
     if (swap) {
@@ -5193,6 +5220,7 @@ static int rename_names(struct vfs_mount *mnt, void *olddir, const char *oldname
     } else {
         rc = mnt->type->ops->rename(mount_base(mnt), olddir, oldname, newdir, newname);
     }
+    name_change_at(mnt, 0);
     dcache_forget(mount_base(mnt), olddir, oldname);
     dcache_forget(mount_base(mnt), newdir, newname);
     dcache_forget_dir(mount_base(mnt), victim);
@@ -5259,8 +5287,9 @@ int vfs_link(struct vfs_mount *mnt, void *dir, const char *name, void *node)
     if (guard_node(mnt, node) || (guard_node(mnt, dir) & VFS_FL_IMMUTABLE)) {
         return -EPERM; /* vfs_link's rule */
     }
-    vfs_name_change_begin();
+    name_change_at(mnt, 1);
     rc = mnt->type->ops->link(mount_base(mnt), dir, name, node);
+    name_change_at(mnt, 0);
     dcache_forget(mount_base(mnt), dir, name);
     vfs_name_change_end();
     if (rc == 0 && inotify_watches && watched_node(mnt, node, &st) == 0) {
@@ -5284,8 +5313,9 @@ int vfs_symlink(struct vfs_mount *mnt, void *dir, const char *name, const char *
     if (!mnt->type->ops->symlink) {
         return -EPERM;
     }
-    vfs_name_change_begin();
+    name_change_at(mnt, 1);
     rc = mnt->type->ops->symlink(mount_base(mnt), dir, name, target);
+    name_change_at(mnt, 0);
     dcache_forget(mount_base(mnt), dir, name);
     vfs_name_change_end();
     if (rc == 0) {
@@ -5309,8 +5339,9 @@ int vfs_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode,
     if (!mnt->type->ops->mknod) {
         return -EPERM;
     }
-    vfs_name_change_begin();
+    name_change_at(mnt, 1);
     rc = mnt->type->ops->mknod(mount_base(mnt), dir, name, mode, rdev, node);
+    name_change_at(mnt, 0);
     dcache_forget(mount_base(mnt), dir, name);
     vfs_name_change_end();
     if (rc == 0) {
@@ -7587,12 +7618,45 @@ static const struct vfs_type *type_named(const char *name)
     return 0;
 }
 
-/** The type mount(2) names `name`, or NULL. */
+/** The text after the first dot of the type name `name`, or NULL for a
+ * name with none. */
+static const char *type_subtype(const char *name)
+{
+    for (; *name; name++) {
+        if (*name == '.') {
+            return name + 1;
+        }
+    }
+    return NULL;
+}
+
+/**
+ * The type mount(2) names `name`, or NULL. A name with a dot names the type
+ * before it with the subtype after it, as "fuse.sshfs", when that type takes
+ * a subtype, which it shows by taking the option "subtype" (`option` of
+ * struct vfs_type), as Linux's `get_fs_type` takes such a name only for a
+ * type with FS_HAS_SUBTYPE and passes the rest as that option.
+ */
 static const struct vfs_type *mount_type_named(const char *name)
 {
-    return streq(name, "proc")       ? &vfs_procfs_type
-           : streq(name, "devtmpfs") ? &vfs_devfs_type
-                                     : type_named(name);
+    const char *sub = type_subtype(name);
+    const struct vfs_type *t;
+    char head[32];
+    uint32_t n;
+
+    if (!sub) {
+        return streq(name, "proc")       ? &vfs_procfs_type
+               : streq(name, "devtmpfs") ? &vfs_devfs_type
+                                         : type_named(name);
+    }
+    n = (uint32_t)(sub - 1 - name);
+    if (n == 0 || n >= sizeof(head) || sub[0] == '\0') {
+        return 0;
+    }
+    k_memcpy(head, name, n);
+    head[n] = '\0';
+    t = type_named(head);
+    return t && t->option && t->option("subtype", sub) == 0 ? t : 0;
 }
 
 const struct vfs_type *vfs_type_at(int idx)
@@ -8106,6 +8170,7 @@ struct mount_ask {
     const char *source;
     const char *target;
     const struct vfs_type *type;
+    const char *subtype; /* after the type's name and a dot, or NULL */
     const char *options;
     char *real;
     char *canon;
@@ -8127,6 +8192,14 @@ static int mount_sourced(const struct mount_ask *ask, struct vfs_mount *parent, 
         return rc;
     }
     m = mount_place(parent, covered, t, ask->canon, ask->source, *flags);
+    if (m && ask->subtype) {
+        m->subtype = vfs_text_copy(ask->subtype);
+        if (!m->subtype) {
+            m->subtype = vfs_text_none;
+            mount_unplace(m);
+            m = NULL;
+        }
+    }
     if (!m) {
         devfs_release_claim(claim);
         return -ENOMEM;
@@ -8285,6 +8358,7 @@ int vfs_do_mount(const char *source, const char *target, const char *type, uint3
     }
     ask.source = source;
     ask.target = target;
+    ask.subtype = type_subtype(type);
     ask.options = options;
     ask.real = pages;
     ask.canon = pages + VFS_PATH_MAX;
@@ -8319,6 +8393,7 @@ int vfs_fs_make(const char *type, const char *source, uint32_t flags, const char
     }
     ask.source = source;
     ask.target = NULL;
+    ask.subtype = type_subtype(type);
     ask.options = options;
     ask.real = NULL;
     ask.canon = top;

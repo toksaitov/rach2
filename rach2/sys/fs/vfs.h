@@ -763,6 +763,23 @@ struct vfs_mount {
     struct vfs_mount *twin;
     const char *place_next;
     int mark;
+    /* On a base mount, the subtype mount(2) named after the type and a dot,
+     * as "sshfs" of "fuse.sshfs", which the mount tables show the same way;
+     * vfs_text_none for none. A string of the record (vfs_tree.h). */
+    const char *subtype;
+    /* Set on a base mount by a type whose name changes are made by a
+     * process the type waits for, FUSE's daemon. Its create, unlink, mkdir,
+     * rmdir, rename, link, symlink and mknod then run before the change of
+     * what paths name begins (walkseq.h), which brackets only the VFS's own
+     * records: the process's own walks wait while a change is under way,
+     * so it could never answer. */
+    int names_by_upcall;
+    /* Optional, set on a base mount by its type: the judgement of the
+     * `want` bits of the held node `node` that `vfs_may_access` asks of a
+     * file of the mount in place of its mode, as FUSE without
+     * default_permissions leaves the decision to its daemon. `use_real`
+     * is access(2)'s real ids. 0 or a negative errno. */
+    int (*permission)(struct vfs_mount *mnt, void *node, int want, int use_real);
 };
 
 /* A held place: one node on one mount. Whoever receives one from the
@@ -2280,8 +2297,10 @@ struct vfs_mount *vfs_memfd_mount(void);
  * `generic_permission` answers: the owner by the owner bits, anyone else by
  * the node's POSIX access ACL where the type keeps one and the group bits
  * are not 0, else by the group or other bits; then the DAC capabilities for
- * a node whose ids are mapped. `use_real` judges by the real ids, for
- * access(2). 0, -EACCES, or the error of reading the ACL.
+ * a node whose ids are mapped. A mount whose type judges access itself
+ * (`permission` of struct vfs_mount) is asked in place of all of these.
+ * `use_real` judges by the real ids, for access(2). 0, -EACCES, or the
+ * error of reading the ACL or of the type's judgement.
  */
 int vfs_may_access(struct vfs_mount *mnt, void *node, const struct vfs_stat *st, int want,
                    int use_real);
