@@ -34,6 +34,7 @@
 //	                GET /approvals makes each login from then on wait for an
 //	                approval, and GET /approve?url=URL gives it to the machine
 //	                that was shown URL
+//	                GET /stop-relay closes DERP for the direct case
 package main
 
 import (
@@ -60,6 +61,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -175,6 +177,7 @@ type tailnet struct {
 	control  *testcontrol.Server
 	derpPort int
 	udpPort  uint16 // allowed's UDP port in the direct case, otherwise zero
+	relayOff atomic.Bool
 
 	mu      sync.Mutex
 	changed chan bool
@@ -294,7 +297,17 @@ func (t *tailnet) stream(ctx context.Context, w testcontrol.MapStreamWriter, req
 		}
 		now := time.Now().UTC()
 		res.ControlTime = &now
+		relayOff := t.relayOff.Load()
 		res.DERPMap = t.derpMap(res.Node)
+		if relayOff {
+			res.DERPMap = &tailcfg.DERPMap{
+				OmitDefaultRegions: true, Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{},
+			}
+			res.Node.HomeDERP = 0
+			for _, p := range res.Peers {
+				p.HomeDERP = 0
+			}
+		}
 		res.PacketFilter = t.policy(res.Node)
 		if t.udpPort != 0 {
 			t.directEndpoints(res.Peers)
@@ -443,6 +456,18 @@ func serve(dir string, ports []string) {
 	})
 	mux.HandleFunc("/peer", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintln(w, t.peer("allowed").Addresses[0].Addr())
+	})
+	mux.HandleFunc("/stop-relay", func(w http.ResponseWriter, r *http.Request) {
+		if t.udpPort == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		if err := derp.Close(); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		t.relayOff.Store(true)
+		t.announce()
 	})
 	mux.HandleFunc("/approvals", func(w http.ResponseWriter, r *http.Request) {
 		t.control.RequireAuth = true

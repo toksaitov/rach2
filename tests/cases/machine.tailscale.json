@@ -121,7 +121,7 @@
         {"step_id": "boot", "stage": "boot", "machine": "guest", "does": "boot the RAM system with the empty stick"},
         {"step_id": "stick", "stage": "execute", "machine": "guest", "does": "write the CA, an auth key and the control server's address on the stick, as its owner would, and start the node again"},
         {"step_id": "enrol", "stage": "execute", "machine": "guest", "does": "wait for the guest to log in and read the tailnet's nodes"},
-        {"step_id": "direct-before", "stage": "execute", "machine": "guest", "does": "reach the allowed peer by a direct Tailscale ping, open SSH and read the guest's data counters"},
+        {"step_id": "direct-before", "stage": "execute", "machine": "guest", "does": "open SSH, close the relay, reach the allowed peer by a direct Tailscale ping and read the guest's data counters"},
         {"step_id": "copy", "stage": "execute", "machine": "guest", "does": "copy 16 MiB of random bytes each way through the allowed peer, summed at each end"},
         {"step_id": "direct-after", "stage": "execute", "machine": "guest", "does": "read the peer's path and compare the guest's data counters with those before the copy"},
         {"step_id": "power-off", "stage": "execute", "machine": "guest", "does": "power the guest off"}
