@@ -332,6 +332,21 @@ int ip_loop_put_on(const uint8_t *dgram, uint32_t total_len, int ifindex);
 int ip_loop_put_parts(const uint8_t *hdr, uint32_t hlen, const uint8_t *payload, uint32_t plen,
                       int ifindex);
 
+/**
+ * Put the Ethernet frame of `len` bytes at `frame`, at most a header and
+ * ETH_MTU, on the loopback backlog for `ethernet_rx` to take on `to`, as
+ * Linux's veth_xmit hands a frame to its peer through netif_rx: a send
+ * never runs the receive of the frame inside itself. Returns 0, or -ENOBUFS
+ * when no memory holds it or more than `netdev_max_backlog` wait on the
+ * input queue, which counts as a receive drop of `to`. Called with
+ * interrupts off.
+ */
+int ip_loop_put_frame(struct netdev *to, const uint8_t *frame, uint32_t len);
+
+/** Drop the frames on the loopback backlog for `nd`, which is leaving its
+ * namespace or the stack. Called with interrupts off. */
+void ip_loop_dev_gone(const struct netdev *nd);
+
 /** `ip_loop_drain_from` for the tick, which calls it once a tick from the
  * timer interrupt. */
 void ip_loop_drain(void);

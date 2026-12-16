@@ -368,27 +368,103 @@ struct netdev {
     /* The kind of link that made the interface through RTM_NEWLINK, NULL
      * for a card's, `lo` and a TUN or TAP device. */
     const struct netdev_link_kind *link_kind;
+
+    /* The bridge the interface is a port of, as IFLA_MASTER sets it
+     * (`netdev_set_master`), or NULL. A frame a port receives goes to its
+     * bridge's kind (`port_rx`), not to ARP and IP. */
+    struct netdev *master;
+
+    /* Whether a program gave the interface its station address or its MTU,
+     * which a bridge then keeps instead of taking its ports'. A program's
+     * MTU comes through `netdev_set_mtu`, which sets `mtu_set`. */
+    uint8_t mac_set, mtu_set;
+};
+
+/*
+ * What RTM_NEWLINK asks of an interface it makes, read from the request or,
+ * for a veth's peer, from its VETH_INFO_PEER (`netlink_link_args`,
+ * netlink.h).
+ */
+struct netdev_link_args {
+    const char *name;   /* IFLA_IFNAME's bytes, NULL for the kind to choose */
+    uint32_t name_len;  /* a trailing NUL among them or not */
+    const uint8_t *mac; /* IFLA_ADDRESS, six bytes of a unicast address, or NULL */
+    uint32_t mtu;       /* IFLA_MTU, or 0 for NETDEV_ETH_MTU_MAX */
+    /* The namespace it is made in: IFLA_NET_NS_PID's or IFLA_NET_NS_FD's,
+     * else the caller's; NULL for the first. */
+    const struct netns *ns;
+    int master; /* IFLA_MASTER, the index of a bridge to join, or 0 */
+    /* The `ifinfomsg`'s ifi_flags and ifi_change, which bring it up as
+     * `netdev_link_args_up` says. */
+    uint32_t flags, change;
 };
 
 /*
  * A kind of link that `ip link add NAME type KIND` makes: a RTM_NEWLINK with
  * NLM_F_CREATE whose IFLA_LINKINFO names the kind in IFLA_INFO_KIND, as
- * Linux's rtnl_link_ops, "veth" and "bridge" among them. Both operations
- * run in process context with the caller's privilege checked and net_lock
- * not held.
+ * Linux's rtnl_link_ops, "veth" and "bridge" among them. The operations run
+ * in process context with the caller's privilege checked and net_lock not
+ * held, but for `port_rx` and `peer`.
  */
 struct netdev_link_kind {
     const char *kind; /* the IFLA_INFO_KIND string */
-    /* Make an interface of the kind, named by the `name_len` bytes at
-     * `name`, which the kind chooses when `name_len` is 0, from the
-     * `data_len` bytes of the request's IFLA_INFO_DATA at `data`, NULL when
-     * it has none; the interface's `link_kind` is set to this. Returns 0 or
-     * a negative errno. */
-    int (*newlink)(const char *name, uint32_t name_len, const uint8_t *data, uint32_t data_len);
+    /* Make an interface of the kind as `a` asks (`netdev_link_register`),
+     * from the `data_len` bytes of the request's IFLA_INFO_DATA at `data`,
+     * NULL when it has none, and set `*made` to it; the caller brings it up
+     * and joins it to its bridge. Returns 0 or a negative errno, having made
+     * nothing. */
+    int (*newlink)(const struct netdev_link_args *a, const uint8_t *data, uint32_t data_len,
+                   struct netdev **made);
     /* Remove `nd`, an interface the kind made (RTM_DELLINK); 0 or a negative
      * errno. NULL for a kind whose interfaces stay. */
     int (*dellink)(struct netdev *nd);
+    /* Take `port` as a port of `nd`, a bridge, or let it go; `port->master`
+     * is set before `enslave` and cleared after `release`. `enslave`
+     * returns 0 or a negative errno. NULL for a kind that takes no ports. */
+    int (*enslave)(struct netdev *nd, struct netdev *port);
+    void (*release)(struct netdev *nd, struct netdev *port);
+    /* Take the frame of `len` bytes at `frame`, header included, that
+     * `port`, a port of `nd`, received, as `ethernet_rx` hands it on with
+     * interrupts off. */
+    void (*port_rx)(struct netdev *nd, struct netdev *port, const uint8_t *frame, uint16_t len);
+    /* Tell `nd` that its port `port` changed its MTU, station address or
+     * state; NULL for none. */
+    void (*port_changed)(struct netdev *nd, struct netdev *port);
+    /* The interface `nd` is linked to, a veth's peer, which IFLA_LINK
+     * reports; NULL for a kind with none. */
+    struct netdev *(*peer)(const struct netdev *nd);
 };
+
+/**
+ * Give `nd`, a new interface of the kind `kind` whose `ops` and `dev` the
+ * caller set, what `a` asks: its name, or the first of the kind's name and
+ * a number free in its namespace, that namespace, its MTU and its station
+ * address, or a random one with the locally administered bit, as Linux's
+ * eth_hw_addr_random gives; then register it (`netdev_register`), down.
+ * Returns 0, -EINVAL for a name not a name, -EEXIST for one its namespace
+ * has, or `netdev_register`'s error. The caller holds no lock.
+ */
+int netdev_link_register(struct netdev *nd, const struct netdev_link_kind *kind,
+                         const struct netdev_link_args *a);
+
+/** Whether `a` asks for its interface up: IFF_UP in its flags and in its
+ * change mask, or in its flags with no mask, which Linux's
+ * rtnl_dev_combine_flags takes as all. */
+int netdev_link_args_up(const struct netdev_link_args *a);
+
+/**
+ * Make `port` a port of the bridge `master`, as IFLA_MASTER asks, or with
+ * `master` NULL leave its bridge, as Linux's do_set_master; a port of
+ * another bridge leaves that first. Returns 0; -EOPNOTSUPP for a `master`
+ * whose kind takes no ports; -ELOOP for `port` the bridge itself or a
+ * bridge; -EINVAL for `lo`, an interface of IP datagrams or one of another
+ * namespace; or the kind's error. The caller holds no lock.
+ */
+int netdev_set_master(struct netdev *port, struct netdev *master);
+
+/** Tell the bridge of `port`, if it has one, that `port` changed
+ * (`port_changed`). */
+void netdev_port_changed(struct netdev *port);
 
 /* The kinds of link that may be registered. */
 #define NETDEV_LINK_KINDS_MAX 8
@@ -436,8 +512,9 @@ int netdev_mtu_ok(const struct netdev *nd, uint32_t mtu);
  * Set `nd`'s MTU to `mtu`, as SIOCSIFMTU and netlink's IFLA_MTU ask, when
  * `netdev_mtu_ok` allows it. What leaves the interface afterwards obeys
  * it: IPv4 fragments and refuses by it, IPv6 takes it as the link's, and
- * TCP offers and sends segments that fit it. Returns 0, or -EINVAL for an
- * MTU out of range.
+ * TCP offers and sends segments that fit it. The MTU is the program's
+ * (`mtu_set`), and a bridge `nd` is a port of hears of it
+ * (`netdev_port_changed`). Returns 0, or -EINVAL for an MTU out of range.
  */
 int netdev_set_mtu(struct netdev *nd, uint32_t mtu);
 

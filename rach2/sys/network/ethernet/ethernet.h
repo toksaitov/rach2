@@ -42,7 +42,9 @@ struct netdev;
  * administrator has `nd` down; each counts as a receive drop. The rest count as
  * received. An ARP, IPv4 or IPv6 frame is offered whole to the packet sockets
  * (`packet_rx`) and its payload given to `arp_rx`, `ip_rx` or `ip6_rx`; a frame
- * of another EtherType is counted and goes nowhere. Called with interrupts off,
+ * of another EtherType is counted and goes nowhere. On a bridge's port the
+ * frame is offered to the packet sockets and given whole to the bridge
+ * (`port_rx`, netdev.h) instead. Called with interrupts off,
  * from a driver's interrupt handler or, for a card the tick pumps, from the
  * tick.
  */
@@ -75,6 +77,16 @@ void ethernet_rx(struct netdev *nd, const uint8_t *data, uint16_t len);
  */
 int ethernet_tx(struct netdev *out, const uint8_t *dst_mac, uint16_t ethertype,
                 const uint8_t *payload, uint16_t plen);
+
+/**
+ * Hand the whole frame of `len` bytes at `frame`, header included, to
+ * `out`'s driver as it stands, as a bridge forwards a frame it received or
+ * sends its own on a port: `ethernet_tx`'s checks and counts on the frame's
+ * own EtherType, and its answers, `NETDEV_TX_DROPPED` also for a frame
+ * shorter than the header. The frame is not copied, so it may be the
+ * buffer `ethernet_tx` builds in. Interrupts off.
+ */
+int ethernet_tx_frame(struct netdev *out, const uint8_t *frame, uint16_t len);
 
 /** Count a frame on `nd` that reached the card and that the card reports
  * an error on. */

@@ -353,9 +353,10 @@ void ip_hold_forget(struct netdev *nd)
     }
 }
 
-/* The loopback backlog: datagrams addressed to this machine, each copied
- * whole into a block of its own on the heap and delivered in the order sent
- * by `ip_loop_drain_from`, from the timer tick, the idle wait, or the return
+/* The loopback backlog: datagrams addressed to this machine, and frames a
+ * veth sends its peer (`ip_loop_put_frame`), each copied whole into a block
+ * of its own on the heap and delivered in the order sent by
+ * `ip_loop_drain_from`, from the timer tick, the idle wait, or the return
  * to user mode of a thread that put one there (WORK_LOOP). It is Linux's
  * backlog, the queues that loopback_xmit fills through __netif_rx
  * (net/core/dev.c, enqueue_to_backlog) and process_backlog empties, kept
@@ -370,6 +371,9 @@ void ip_hold_forget(struct netdev *nd)
  * it sends is judged by what waits behind it alone. */
 struct loop_dgram {
     struct loop_dgram *next;
+    /* For a frame (`ip_loop_put_frame`), the interface that receives it,
+     * which `ethernet_rx` is given it on; NULL for a datagram. */
+    struct netdev *dev;
     const struct netns *ns; /* the namespace it is delivered in, `ip_ns` when put */
     int ifindex;            /* IPv6: the card it is received as by, 0 for `lo` */
     uint32_t mark;          /* its packet mark, `ip_mark` when put, which its
@@ -475,6 +479,24 @@ int ip_loop_put_on(const uint8_t *dgram, uint32_t total_len, int ifindex)
     return ip_loop_put_parts(dgram, total_len, 0, 0, ifindex);
 }
 
+/** Put `d` at the end of the input queue and mark the current thread's
+ * work (WORK_LOOP), so that its return to user mode drains it. */
+static void loop_append(struct loop_dgram *d)
+{
+    d->next = 0;
+    if (loop_last) {
+        loop_last->next = d;
+    } else {
+        loop_first = d;
+    }
+    loop_last = d;
+    loop_qlen++;
+    proc_work_set(current_proc, WORK_LOOP);
+    if (loop_qlen + loop_proc > loop_peak) {
+        loop_peak = loop_qlen + loop_proc;
+    }
+}
+
 /** Count a datagram dropped on a full backlog, on this processor and as a
  * receive drop of `lo`, the interface it was sent on, as enqueue_to_backlog
  * counts it, and log the first. */
@@ -516,27 +538,50 @@ int ip_loop_put_parts(const uint8_t *hdr, uint32_t hlen, const uint8_t *payload,
     if (plen) {
         k_memcpy(at + hlen, payload, plen);
     }
-    d->next = 0;
+    d->dev = 0;
     d->ns = ip_ns;
     d->ifindex = ifindex;
     d->mark = ip_mark;
     d->len = total_len;
-    if (loop_last) {
-        loop_last->next = d;
-    } else {
-        loop_first = d;
-    }
-    loop_last = d;
-    loop_qlen++;
-    proc_work_set(current_proc, WORK_LOOP);
+    loop_append(d);
     if (lo) {
         lo->tx_packets++;
         lo->tx_bytes += total_len;
     }
-    if (loop_qlen + loop_proc > loop_peak) {
-        loop_peak = loop_qlen + loop_proc;
-    }
     return 0;
+}
+
+int ip_loop_put_frame(struct netdev *to, const uint8_t *frame, uint32_t len)
+{
+    struct loop_dgram *d;
+
+    if (loop_qlen > (uint32_t)netdev_max_backlog) {
+        loop_drop(to);
+        return -ENOBUFS;
+    }
+    d = kmalloc(sizeof(*d) + len);
+    if (!d) {
+        return -ENOBUFS;
+    }
+    k_memcpy(d + 1, frame, len);
+    d->dev = to;
+    d->ns = to->ns;
+    d->ifindex = 0;
+    d->mark = 0;
+    d->len = len;
+    loop_append(d);
+    return 0;
+}
+
+void ip_loop_dev_gone(const struct netdev *nd)
+{
+    struct loop_dgram *d;
+
+    for (d = loop_first; d; d = d->next) {
+        if (d->dev == nd) {
+            d->len = 0;
+        }
+    }
 }
 
 /** Put the datagram whose header is in `hdr` and whose `plen` bytes of
@@ -1234,13 +1279,15 @@ static void loop_deliver(unsigned cpu, int from)
     ip_rx_ifindex = 0;
     ip_ns = d->ns;
     ip_rx_mark = d->mark;
-    lo = d->len == 0 ? 0 : ip_ns ? ip_ns->lo : netdev_loopback();
+    lo = d->len == 0 || d->dev ? 0 : ip_ns ? ip_ns->lo : netdev_loopback();
     if (lo) {
         lo->rx_packets++;
         lo->rx_bytes += d->len;
     }
     if (d->len == 0) {
-        /* dropped when its namespace ended */
+        /* dropped when its namespace or its interface ended */
+    } else if (d->dev) {
+        ethernet_rx(d->dev, dg, (uint16_t)d->len);
     } else if ((dg[0] >> 4) == 6) {
         ip6_loop_rx(d->ifindex, dg, d->len);
     } else if (d->len <= 0xFFFFu) {

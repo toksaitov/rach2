@@ -4,6 +4,7 @@
 #include "../../lib/kint.h"
 
 struct socket;
+struct netdev_link_args;
 
 /*
  * netlink: AF_NETLINK sockets of the NETLINK_ROUTE protocol, the way a Linux
@@ -205,6 +206,24 @@ int32_t netlink_send_to(struct socket *sock, const uint8_t *buf, uint32_t len,
  * kobject uevents; a socket whose queue would pass its bound (netlink.c)
  * misses it, as a notification is missed. Takes net_lock. */
 void netlink_uevent(const uint8_t *msg, uint32_t len);
+
+/** The attribute `type` among the `len` bytes of attributes at `at`, its
+ * type's NLA_F_NESTED and NLA_F_NET_BYTEORDER bits aside, with its
+ * payload's length in `*alen`; NULL when there is none. */
+const uint8_t *netlink_attr(const uint8_t *at, uint32_t len, uint16_t type, uint16_t *alen);
+
+/**
+ * Read into `*a` what the `len` bytes at `ifi`, a `struct ifinfomsg` and
+ * its attributes, ask of an interface to be made (netdev.h): its flags,
+ * IFLA_IFNAME, IFLA_ADDRESS, IFLA_MTU, IFLA_MASTER, and the namespace of
+ * IFLA_NET_NS_PID or IFLA_NET_NS_FD, else the caller's. A RTM_NEWLINK's
+ * body is read so, and a veth's VETH_INFO_PEER. Returns 0; -EINVAL for a
+ * body shorter than the `ifinfomsg`, an address not six bytes long, an MTU
+ * not four bytes long or outside NETDEV_ETH_MTU_MIN to NETDEV_ETH_MTU_MAX,
+ * or an index or namespace attribute not four bytes long; -EADDRNOTAVAIL
+ * for a group's address or all zeros; or `net_ns_named`'s error.
+ */
+int netlink_link_args(const uint8_t *ifi, uint32_t len, struct netdev_link_args *a);
 
 /** The protocol `sock` was made with, NETLINK_ROUTE and the rest, which
  * SO_PROTOCOL reads. */
