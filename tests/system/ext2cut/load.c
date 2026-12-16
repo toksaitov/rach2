@@ -2,7 +2,8 @@
  * load.c: process 1 of the ext2cut cases, the load whose writes the host logs
  * and then cuts at points of: many directories with a small file each, made
  * and removed, some synced and named on the console, beside a loop of
- * temporary files made and removed in turn.
+ * temporary files made and removed in turn; or, with `cut.check`, the mount
+ * of a volume a cut left, which the kernel checks, and its fill.
  */
 
 #define _GNU_SOURCE
@@ -22,6 +23,7 @@
 #define VOLUME     "/v"
 #define FILE_BYTES 2500
 #define GROUP      250
+#define FILL_BYTES (1024 * 1024)
 
 static char cmdline[4096];
 
@@ -174,12 +176,104 @@ static void tree(long r, long n, long every)
     dprintf(1, "ext2cut: removed %ld\n", r);
 }
 
+/** Whether the volume is mounted read-only, by /proc/mounts. */
+static int read_only(void)
+{
+    char line[512], point[256], type[32], options[256];
+    FILE *f = fopen("/proc/mounts", "r");
+    int ro = -1;
+
+    if (f == NULL)
+        require(0, "/proc/mounts");
+    else {
+        while (fgets(line, sizeof(line), f) != NULL)
+            if (sscanf(line, "%*s %255s %31s %255s", point, type, options) == 3 &&
+                strcmp(point, VOLUME) == 0)
+                ro = strncmp(options, "ro", 2) == 0 && (options[2] == '\0' || options[2] == ',');
+        fclose(f);
+    }
+    require(ro >= 0, "the volume is not in /proc/mounts");
+    return ro;
+}
+
+/**
+ * Fill the volume: empty files fill.N in its root until no inode is left,
+ * then each file in turn with FILL_BYTES of its line, "fill N", repeated,
+ * until no block is. An inode or a block in use whose bit is clear is so
+ * given out a second time, which the host finds.
+ */
+static void fill(void)
+{
+    static char buf[FILL_BYTES];
+    char path[64], line[32];
+    long names, k, bytes = 0;
+    int fd, len, at, full = 0;
+
+    for (names = 0;; names++) {
+        snprintf(path, sizeof(path), VOLUME "/fill.%ld", names);
+        fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0644);
+        if (fd < 0) {
+            require(errno == ENOSPC, path);
+            break;
+        }
+        require(close(fd) == 0, path);
+    }
+    for (k = 0; k < names && !full; k++) {
+        snprintf(path, sizeof(path), VOLUME "/fill.%ld", k);
+        len = snprintf(line, sizeof(line), "fill %ld\n", k);
+        for (at = 0; at < FILL_BYTES; at++)
+            buf[at] = line[at % len];
+        fd = open(path, O_WRONLY);
+        require(fd >= 0, path);
+        for (at = 0; at < FILL_BYTES;) {
+            ssize_t n = write(fd, buf + at, FILL_BYTES - at < 65536 ? FILL_BYTES - at : 65536);
+
+            if (n < 0) {
+                require(errno == ENOSPC, path);
+                full = 1;
+                break;
+            }
+            at += (int)n;
+            bytes += n;
+        }
+        require(close(fd) == 0, path);
+    }
+    require(full, "the volume did not fill");
+    dprintf(1, "ext2cut: filled %ld names and %ld bytes\n", names, bytes);
+}
+
+/**
+ * The mount after a power cut: mount the volume writable, as the installed
+ * system mounts its volumes at boot, so that the kernel's check runs first,
+ * say whether the mount is writable, fill it when `cut.fill` is given, then
+ * unmount it and power off.
+ */
+static void check_mount(void)
+{
+    require(mkdir(VOLUME, 0755) == 0 && mount("/dev/disk0", VOLUME, "ext2", 0, NULL) == 0,
+            "mount the volume");
+    if (read_only()) {
+        dprintf(1, "ext2cut: mounted read-only\n");
+    } else {
+        dprintf(1, "ext2cut: mounted writable\n");
+        if (strstr(cmdline, "cut.fill") != NULL)
+            fill();
+    }
+    sync();
+    require(umount(VOLUME) == 0, "unmount the volume");
+    dprintf(1, "ext2cut: unmounted\n");
+    reboot(RB_POWER_OFF);
+    require(0, "power off");
+}
+
 /**
  * Mount the volume, the whole of the first disk, run the load that the
  * kernel's arguments name, `cut.n=` directories a round for `cut.rounds=`
  * rounds, with `cut.every=` between synced files and the temporary files
- * beside them when `cut.mix` is given, then unmount the volume and power off.
- * The console does not echo the host's answers, which would split its lines.
+ * beside them when `cut.mix` is given, then unmount the volume and power off;
+ * or, with `cut.check`, mount the volume as it is and no more
+ * (`check_mount`). The console does not echo the host's answers, which would
+ * split its lines.
  */
 int main(void)
 {
@@ -194,6 +288,8 @@ int main(void)
     fd = open("/proc/cmdline", O_RDONLY);
     require(fd >= 0 && read(fd, cmdline, sizeof(cmdline) - 1) >= 0 && close(fd) == 0,
             "/proc/cmdline");
+    if (strstr(cmdline, "cut.check") != NULL)
+        check_mount();
     n = opt("cut.n=", 1000);
     rounds = opt("cut.rounds=", 2);
     every = opt("cut.every=", 50);
