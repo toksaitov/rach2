@@ -171,6 +171,10 @@ musl/unixmusl
 # The IPv6 socket options, their control messages, raw ICMPv6's filter, and a
 # group joined on the card.
 musl/ip6optmusl
+# The socket options a remote desktop and Tailscale use, each carried out or
+# refused: IP_PKTINFO on the loopback, the card and a TUN, marks and their
+# privilege, Nagle and the cork.
+musl/sockoptmusl
 # ndwatch's router advertisements: the hop limit it requires, and its netlink
 # socket's overflow; and raw ICMPv6's checksum check.
 musl/ndwatchmusl

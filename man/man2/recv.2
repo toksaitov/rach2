@@ -1,4 +1,4 @@
-.Dd November 11, 2026
+.Dd December 16, 2026
 .Dt RECV 2
 .Os
 .Sh NAME
@@ -50,8 +50,16 @@ set.
 These nonblocking forms return
 .Er EAGAIN
 when no input is available and the stream has not ended.
+A wait lasts at most the socket's
+.Dv SO_RCVTIMEO
+when it has one
+.Pq Xr setsockopt 2 ,
+after which the receive fails with
+.Er EAGAIN ,
+or a stream's returns the bytes it took.
 A signal may interrupt a wait with
-.Er EINTR .
+.Er EINTR ,
+and one with a time limit is not restarted.
 .Pp
 .Dv MSG_PEEK
 copies what the receive would take and leaves it for the next receive:
@@ -87,7 +95,9 @@ A datagram socket queues what it receives within its receive budget,
 datagram that arrives with the budget spent is dropped, as Linux drops
 it, and counted in RcvbufErrors of
 .Pa /proc/net/snmp
-for UDP over IPv4.
+for UDP over IPv4 and in the socket's count that
+.Dv SO_RXQ_OVFL
+reports.
 A netlink socket's answers come in datagrams of at most 3776 bytes, or
 once it has read with a larger buffer, as large as that buffer and at most
 32448 bytes, as Linux packs a dump.
@@ -367,16 +377,43 @@ the x86-64 kernel;
 (63) and
 .Dv SO_TIMESTAMPNS_NEW
 (64) two 64-bit words in every ABI.
-.Pp
-An IPv4 raw or ICMP datagram socket that asked for it with
-.Dv IP_RECVTTL
-.Pq Xr setsockopt 2
-receives the datagram's TTL, an integer, at level
-.Dv IPPROTO_IP
+A UDP, raw or packet socket that asked for it with
+.Dv SO_RXQ_OVFL
+receives next, at level
+.Dv SOL_SOCKET
 and type
-.Dv IP_TTL .
-Any other IPv4 socket, and a packet socket, supplies no other ancillary
-data, and one that asked for none supplies none:
+.Dv SO_RXQ_OVFL ,
+a 32-bit count of the datagrams its queue had dropped for want of room
+when this one was queued, when that count is not 0.
+.Pp
+An AF_INET UDP, raw or ICMP datagram socket, or an AF_INET6 UDP one for
+an IPv4 datagram, that asked for them with
+.Dv IP_PKTINFO ,
+.Dv IP_RECVTTL
+or
+.Dv IP_RECVTOS
+.Pq Xr setsockopt 2
+receives, at level
+.Dv IPPROTO_IP
+and in this order,
+.Dv IP_PKTINFO ,
+a
+.Vt struct in_pktinfo
+of the index of the interface the datagram came in on, that of
+.Li lo
+for one this machine sent itself, the local address a reply goes from,
+and the datagram's destination;
+.Dv IP_TTL ,
+its TTL, an integer; and
+.Dv IP_TOS ,
+its type of service, a byte.
+The local address is the destination when it is this machine's, and for
+a broadcast the address of the interface it came in on, as Linux chooses
+it, so that a socket bound to the wildcard address can answer each
+datagram from the address it was sent to, a card's or a tailnet's
+.Pq Xr send 2 .
+A packet socket supplies none of them, and a socket that asked for no
+control message supplies none:
 the control buffer is unused and
 .Fa msg Ns ->msg_controllen
 is set to zero, and
@@ -406,7 +443,8 @@ its hop limit; and
 .Dv IPV6_TCLASS ,
 its traffic class, each an integer.
 An IPv4 datagram received on a dual-stack socket has its destination,
-mapped, and interface 0, and neither of the others.
+mapped, and the interface it came in on, and neither of the others; the
+IPv4 messages above follow it, as on Linux.
 The control buffer is checked before the datagram is taken.
 A message that does not fit whole is not written, nor is any after it,
 and
@@ -494,7 +532,10 @@ TCP connection before a read takes the whole message from that byte.
 .Sh ERRORS
 .Bl -tag -width ECONNREFUSED
 .It Er EAGAIN
-No message or stream data is available for a nonblocking receive.
+No message or stream data is available for a nonblocking receive, or
+none came before the socket's
+.Dv SO_RCVTIMEO
+ran out.
 .It Er EBADF
 .Fa fd
 is not an open descriptor.

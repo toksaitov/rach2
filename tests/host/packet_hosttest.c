@@ -344,10 +344,9 @@ uint64_t tick_div64(uint64_t n, uint64_t d, uint64_t *rem)
 }
 
 /** Record and count a UDP datagram received; return 0. */
-int udp_rx(uint32_t src, uint32_t dst, const uint8_t *data, uint16_t len)
+int udp_rx(const uint8_t *iph, const uint8_t *data, uint16_t len)
 {
-    (void)src;
-    (void)dst;
+    (void)iph;
     if (to_udp < UDP_SEEN_MAX) {
         udp_seen[to_udp].number = len >= 2 ? (uint16_t)((data[0] << 8) | data[1]) : 0;
         udp_seen[to_udp].len = len;

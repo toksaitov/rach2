@@ -123,8 +123,13 @@ struct net_mib {
      * yet ended, of a segment outside the receive window, of one to a
      * connection in TIME_WAIT and of a challenge held back by
      * TCP_INVALID_RATELIMIT, the keepalive probes sent, and
-     * the probes of a larger segment lost and taken. */
+     * the probes of a larger segment lost and taken; and the fast
+     * recoveries without SACK and with it, and the segments they sent
+     * again. */
     uint32_t tcp_delayed_ack_lost;
+    uint32_t tcp_reno_recovery;
+    uint32_t tcp_sack_recovery;
+    uint32_t tcp_fast_retrans;
     uint32_t tcp_timeouts;
     uint32_t tcp_abort_on_data;
     uint32_t tcp_abort_on_close;

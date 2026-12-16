@@ -226,6 +226,15 @@ enum etude_status net_ssh_input(struct net_case *u, char *const argv[], const ch
 enum etude_status net_ssh_download(struct net_case *u, char *const argv[], const char *output,
                                    struct net_run *r);
 
+/** Run the shell script SCRIPT on the declared channel-client Rach2
+ * machine with the SSH invocation ARGV, translated as net_ssh_input
+ * translates it, as its arguments, "$@", so that a pipeline there feeds the
+ * session or reads it and no bulk bytes cross the console channel. Standard
+ * output is evidence OUTPUT and standard error OUTPUT.err, given in R as
+ * net_host gives them. */
+enum etude_status net_ssh_shell(struct net_case *u, char *const argv[], const char *script,
+                                const char *output, struct net_run *r);
+
 /* Fetch an exact-size binary result through the declared raw input disk,
  * verify its reported digest after client exit, then restart the client. */
 enum etude_status net_ssh_download_disk(struct net_case *u, char *const argv[], const char *output,

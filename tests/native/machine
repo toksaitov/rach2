@@ -43,6 +43,7 @@ musl/kvmipimusl a load run by hand, many thousands of wakes of a halted vCPU, wh
 musl/punchmusl an empty disk the host formats before the boot and judges after it
 musl/pagecachemusl an empty disk the host formats before the boot, a machine of 1.5 GiB whose disk reads no other process moves, and a volume unmounted and written through a loop device
 musl/saltnoent a processor without RDSEED and RDRAND, by QEMU's -cpu qemu64
+musl/sockoptmusl fixed UDP and TCP ports, a TUN and rules that route by mark, which a running machine's other programs and its tailnet would share
 musl/sandboxmusl pivot_root, whose new root is a mount's root, as the test image's root is and a private root made by chroot is not
 musl/ndwatchmusl router advertisements sent on the card, eth0, and a second ndwatch on it, on a link of its own
 musl/vpnmusl routing rules and routes that take the traffic of the machine by its default route, and twenty TUNs, which a running machine's own connection would cross

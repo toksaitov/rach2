@@ -1,4 +1,4 @@
-.Dd November 19, 2026
+.Dd December 16, 2026
 .Dt TCP 7
 .Os
 .Sh NAME
@@ -149,6 +149,35 @@ a sixteenth of the largest window, is at least twice what the peer has, as
 Linux's
 .Fn tcp_cleanup_rbuf
 announces it.
+.Ss Sending
+A write is queued in the connection's send ring of 65536 bytes, or half
+of
+.Dv SO_SNDBUF
+once that is set, as Linux counts its queue against the doubled value,
+and leaves as the peer's window and the congestion window allow.
+A segment shorter than a full one waits while an earlier short one is
+unacknowledged, Nagle's algorithm in the form Minshall gave it, which
+Linux keeps: a program that writes a request in pieces sends the first
+at once and the rest together when it is acknowledged.
+.Dv TCP_NODELAY
+turns the wait off, so that each write leaves at once, as a remote shell
+or a remote desktop asks for its keystrokes and frames.
+.Dv TCP_CORK
+holds every short segment until a full one can go or the cork is taken
+off; with nothing in flight it holds them at most 200 milliseconds, or
+the retransmission timeout when that is longer.
+Neither holds the data before a FIN.
+.Pp
+A segment lost is sent again at the third duplicate acknowledgement, or
+once the peer's selective acknowledgements report more than two segments
+held past it, without waiting for the retransmission timeout.
+When the peer reported which ranges it holds, as SACK lets a peer that
+agreed to it in the handshake, the recovery sends again only the holes
+below the highest of them, as the congestion window leaves room, and new
+data after them (RFC 6675); without them it sends again one segment for
+each partial acknowledgement (RFC 6582).
+A timeout forgets the ranges, since the peer may drop what it reported,
+and sends again from the oldest unacknowledged byte.
 .Ss Keepalive
 A connection with
 .Dv SO_KEEPALIVE
@@ -333,10 +362,67 @@ the search at once.
 At level
 .Dv SOL_SOCKET ,
 .Dv SO_KEEPALIVE
-turns keepalive on with a nonzero integer and off with 0.
+turns keepalive on with a nonzero integer and off with 0;
+.Dv SO_SNDBUF
+and
+.Dv SO_RCVBUF
+bound the bytes queued and the window offered by half their values, as
+Linux counts them;
+.Dv SO_SNDTIMEO
+and
+.Dv SO_RCVTIMEO
+bound the waits of a send, a connect, a receive and an accept;
+.Dv SO_LINGER
+makes a close wait for the peer's acknowledgement of the data and the
+FIN, or with 0 seconds reset the connection;
+.Dv SO_MARK
+marks its segments for the route lookup and the packet hooks; and
+.Dv SO_BINDTODEVICE
+binds it to an interface.
+At level
+.Dv IPPROTO_IP ,
+.Dv IP_TOS
+sets the type of service of its IPv4 segments, the two ECN bits left as
+they are, and
+.Dv IP_TTL
+their TTL; at level
+.Dv IPPROTO_IPV6 ,
+.Dv IPV6_TCLASS
+and
+.Dv IPV6_UNICAST_HOPS
+do the same for IPv6.
+An accepted connection takes these from its listener.
+.Xr setsockopt 2
+describes them.
 At level
 .Dv IPPROTO_TCP :
 .Bl -tag -width TCP_USER_TIMEOUT
+.It Dv TCP_NODELAY
+1 sends each write at once, and sends what Nagle's algorithm held; 0,
+the default, holds short segments as
+.Sx Sending
+says.
+.It Dv TCP_CORK
+1 holds short segments until a full one can go; 0 sends what it held.
+.It Dv TCP_MAXSEG
+Reads the largest segment the connection sends, or 536 before it has
+one; setting it fails with
+.Er ENOPROTOOPT .
+.It Dv TCP_INFO
+Reads Linux 6.12's
+.Vt struct tcp_info ,
+248 bytes, cut to the caller's length: the state in Linux's numbering,
+the congestion state, the backoff and the probes, the options agreed and
+the window scales, the retransmission timeout and the delayed
+acknowledgement's, the segment sizes, the segments in flight, reported
+held and judged lost, the times since data last went and came and since
+the last acknowledgement, the path MTU, the round trip and its variance,
+the slow start threshold and the congestion window in segments, the
+segments and bytes sent, sent again, acknowledged and received, and the
+timeouts.
+A listener gives its queue and its backlog in place of the segments in
+flight.
+What the stack does not keep, the pacing rate among it, reads 0.
 .It Dv TCP_KEEPIDLE
 The idle seconds before the first probe, 1 to 32767.
 .It Dv TCP_KEEPINTVL
@@ -357,21 +443,24 @@ the mode is kept for the connection it opens.
 .It Dv TCP_USER_TIMEOUT
 The milliseconds of unacknowledged data after which the connection is given
 up, 0 for the default.
-.It Dv TCP_NODELAY
-Accepted with no effect, since segments are sent as soon as the windows
-allow.
 .El
 .Pp
-Each is an integer, and
+Each but
+.Dv TCP_INFO
+is an integer, and
 .Xr getsockopt 2
 reads the keepalive values as the socket set them or as the defaults it
 takes.
+Every other option of the level fails with
+.Er ENOPROTOOPT .
 .Ss Counters
 .Pa /proc/net/netstat
 counts in its
 .Ql TcpExt:
 line the segments of data received again whole, DelayedACKLost; the
-retransmission timeouts, TCPTimeouts; the connections ended by data no
+recoveries begun by duplicate acknowledgements without SACK ranges,
+TCPRenoRecovery, and with them, TCPSackRecovery, and the segments they
+sent again, TCPFastRetrans; the retransmission timeouts, TCPTimeouts; the connections ended by data no
 program will read, TCPAbortOnData, those a close with data unread ended,
 TCPAbortOnClose, and those a timeout ended, TCPAbortOnTimeout; the connections that skipped
 .Dv TIME_WAIT
@@ -391,7 +480,10 @@ counts the segments and the connections ended; see
 .Xr setsockopt 2
 fails with
 .Er EINVAL
-for a value shorter than an integer or out of the option's range.
+for a value shorter than an integer or out of the option's range, and
+with
+.Er ENOPROTOOPT
+for an option the connection does not carry out.
 A connection given up reports
 .Er ETIMEDOUT
 to a blocked call,
@@ -412,5 +504,8 @@ acknowledgement, as when its local address is gone.
 .Xr proc 5 ,
 .Xr ipv6 7
 .Sh STANDARDS
-RFC 9293, the protocol; RFC 1122, section 4.2.3.6, keepalive; RFC 4821,
-packetization layer path MTU discovery; RFC 5482, the user timeout.
+RFC 9293, the protocol; RFC 896 and RFC 1122, section 4.2.3.4, Nagle's
+algorithm; RFC 1122, section 4.2.3.6, keepalive; RFC 2018, selective
+acknowledgement; RFC 5681, congestion control; RFC 6582, NewReno; RFC
+6675, loss recovery with SACK; RFC 4821, packetization layer path MTU
+discovery; RFC 5482, the user timeout.

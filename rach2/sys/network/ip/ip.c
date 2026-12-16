@@ -193,8 +193,7 @@ void ip_deliver(const uint8_t *data, uint16_t total_len, int to_broadcast)
         break;
     case IP_PROTO_UDP:
         net_mib.ip_in_delivers++;
-        if (udp_rx(src_ip, dst_ip, data + hdr_len, (uint16_t)(total_len - hdr_len)) != 0 &&
-            !to_broadcast) {
+        if (udp_rx(data, data + hdr_len, (uint16_t)(total_len - hdr_len)) != 0 && !to_broadcast) {
             icmp_unreachable(data, total_len, ICMP_PORT_UNREACH);
         }
         break;
@@ -385,7 +384,7 @@ static struct {
     uint32_t squeezed;
 } loop_softnet[NR_CPUS];
 
-/* Each processor's namespace and mark (ip.h). */
+/* Each processor's namespace, mark and type of service (ip.h). */
 static struct ip_tx_context ip_tx_contexts[NR_CPUS];
 
 struct ip_tx_context *ip_tx_here(void)
@@ -539,13 +538,14 @@ int ip_tx_from(uint32_t src, uint32_t dst_ip, uint8_t proto, const uint8_t *payl
 }
 
 /** Write a 20-byte header into `buf`: a datagram of `total_len` bytes with
- * the identification `id`, the flags and offset field `frag`, the hop limit
- * `ttl` and protocol `proto`, from `src` to `dst`, and its checksum. */
+ * the sender's type of service (`ip_tos`), the identification `id`, the
+ * flags and offset field `frag`, the hop limit `ttl` and protocol `proto`,
+ * from `src` to `dst`, and its checksum. */
 static void ip_header(uint8_t *buf, uint16_t total_len, uint16_t id, uint16_t frag, uint8_t ttl,
                       uint8_t proto, uint32_t src, uint32_t dst)
 {
     buf[0] = 0x45; /* version 4, IHL 5 */
-    buf[1] = 0x00; /* DSCP/ECN */
+    buf[1] = ip_tos;
     write16be(buf + 2, total_len);
     write16be(buf + 4, id);
     write16be(buf + 6, frag);

@@ -5,6 +5,7 @@
  * host-deps: tests/host/compat/kheap_host.c
  * host-deps: rach2/sys/network/socket/address.c rach2/sys/network/ip6/addr6.c
  * host-deps: rach2/sys/network/socket/dgq.c
+ * host-deps: rach2/sys/network/socket/sockfilter.c
  *
  * A datagram of the protocol a socket registered is queued, whole, with its
  * source, on the socket's own queue, and wakes the socket for data alone, so
@@ -44,6 +45,12 @@ struct ip_tx_context *ip_tx_here(void)
     static struct ip_tx_context here;
 
     return &here;
+}
+
+/** The interface a datagram came in on: the model's one card, index 1. */
+uint32_t socket_rx_ifindex(void)
+{
+    return 1;
 }
 
 /** The wall clock `sock_dgq_put` stamps a datagram with: the epoch, since
