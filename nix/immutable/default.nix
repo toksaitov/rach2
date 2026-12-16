@@ -90,11 +90,12 @@ in
         } $out/rach2-root
       '';
       # /etc/rach2 is kept for the records, and the configuration puts files of
-      # its own there: what is neither goes, before /etc is set up.
+      # its own there: what is neither goes, before /etc is set up, but for the
+      # name of the release that installed the system (tools/flow/release.sh).
       system.activationScripts.rach2-records = ''
         if [ -d /etc/rach2 ]; then
           find /etc/rach2 -mindepth 1 -maxdepth 1 ! -name 'generation' \
-            ! -name 'generation.*' ! -name health -exec rm -rf {} +
+            ! -name 'generation.*' ! -name health ! -name release -exec rm -rf {} +
         fi
       '';
       system.activationScripts.etc.deps = [ "rach2-records" ];
