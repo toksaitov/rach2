@@ -1,8 +1,9 @@
 /*
  * load.c: process 1 of the ext2cut cases, which runs the load whose writes
  * the host logs and then cuts at points of: either many directories with a
- * small file each, made and removed, some synced and named on the console,
- * beside a loop of temporary files made and removed in turn; or files moved,
+ * small file each, made and removed, or many files each written behind a lock
+ * file as Nix writes its store, some synced and named on the console, beside
+ * a loop of temporary files made and removed in turn; or files moved,
  * or cut and made longer; or, with cut.load=ops, the operations of ops.c by
  * several processes; or, with `cut.check`, the mount of a volume a cut left,
  * which the kernel checks, and its fill.
@@ -346,6 +347,56 @@ static void tree(long r, long n, long every, long per, int back)
     say("ext2cut: removed %ld\n", r);
 }
 
+/**
+ * Round `r` of the lock files: `n` files, `per` to a directory, each made as
+ * Nix makes a store path, a lock file opened beside it, the file written and
+ * closed, the lock removed and then closed; every `every`th file synced with
+ * the directories above it. Then each file removed, from the last back when
+ * `back` is set, as a collection removes them. The console names each synced
+ * file after its sync and before its removal, as `tree` does.
+ */
+static void locks(long r, long n, long every, long per, int back)
+{
+    char top[64], group[96], path[128], lock[136];
+    long i, k;
+    int fd;
+
+    snprintf(top, sizeof(top), VOLUME "/t%ld", r);
+    require(mkdir(top, 0755) == 0, top);
+    for (i = 0; i < n; i++) {
+        int synced = i % every == every - 1;
+
+        snprintf(group, sizeof(group), "%s/%ld", top, i / per);
+        if (i % per == 0)
+            require(mkdir(group, 0755) == 0, group);
+        snprintf(path, sizeof(path), "%s/%ld", group, i);
+        snprintf(lock, sizeof(lock), "%s.lock", path);
+        fd = open(lock, O_CREAT | O_WRONLY, 0600);
+        require(fd >= 0, lock);
+        put(path, 'l', r, i, synced);
+        require(unlink(lock) == 0 && close(fd) == 0, lock);
+        if (synced) {
+            sync_dir(group);
+            sync_dir(top);
+            sync_dir(VOLUME);
+            note_synced(path);
+        }
+    }
+    say("ext2cut: made %ld\n", r);
+    for (k = 0; k < n; k++) {
+        i = back ? n - 1 - k : k;
+        snprintf(group, sizeof(group), "%s/%ld", top, i / per);
+        snprintf(path, sizeof(path), "%s/%ld", group, i);
+        if (i % every == every - 1)
+            change(path);
+        require(unlink(path) == 0, path);
+        if (back ? i % per == 0 : i % per == per - 1 || i == n - 1)
+            require(rmdir(group) == 0, group);
+    }
+    require(rmdir(top) == 0, top);
+    say("ext2cut: removed %ld\n", r);
+}
+
 /** Whether the volume is mounted read-only, by /proc/mounts. */
 static int read_only(void)
 {
@@ -607,8 +658,9 @@ static void large(void)
  * things; with `cut.sizes=` it is `tails` of that many files and `large`;
  * else `cut.n=` directories a round for `cut.rounds=` rounds, with
  * `cut.every=` between synced files, `cut.group=` directories to the
- * directory above, removed from the last back when `cut.back` is given, and
- * the temporary files beside them when `cut.mix` is. With `cut.check` it
+ * directory above, removed from the last back when `cut.back` is given, the
+ * files behind lock files in place of the directories when `cut.locks` is,
+ * and the temporary files beside them when `cut.mix` is. With `cut.check` it
  * mounts the volume as it is and no more (`check_mount`). The console does
  * not echo the host's answers, which would split its lines.
  */
@@ -660,8 +712,12 @@ int main(void)
             tails(sized);
             large();
         }
-        for (r = 0; moved == 0 && sized == 0 && r < rounds; r++)
-            tree(r, n, every, per, strstr(cmdline, "cut.back") != NULL);
+        for (r = 0; moved == 0 && sized == 0 && r < rounds; r++) {
+            if (strstr(cmdline, "cut.locks") != NULL)
+                locks(r, n, every, per, strstr(cmdline, "cut.back") != NULL);
+            else
+                tree(r, n, every, per, strstr(cmdline, "cut.back") != NULL);
+        }
         if (mix > 0)
             require(kill(mix, SIGKILL) == 0 && waitpid(mix, NULL, 0) == mix, "end the loop");
     }
