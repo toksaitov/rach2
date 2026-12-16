@@ -60,6 +60,12 @@ int posix_acl_short(uint32_t tag);
 /** POSIX_ACL_ACCESS or POSIX_ACL_DEFAULT for the ACL whose full attribute
  * name is `name`, or 0 for a name that is not an ACL's, or for NULL. */
 int posix_acl_index(const char *name);
+/** Decode the xattr form `v` of `size` bytes into `a` and check its order,
+ * as Linux's `posix_acl_from_xattr` and `posix_acl_valid`: 0, -EOPNOTSUPP
+ * for another version, -EINVAL for a malformed value, an id the caller's
+ * namespace does not map or an ACL out of order, or -ENOMEM, with `a` empty
+ * but for 0. */
+int posix_acl_from_xattr(const uint8_t *v, uint32_t size, struct posix_acl *a);
 /** Encode `a` in the xattr form into `out` of `size` bytes, as Linux's
  * `posix_acl_to_xattr`: its bytes, which `size` 0 only asks for, or
  * -ERANGE when they do not fit. */

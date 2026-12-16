@@ -189,6 +189,17 @@ static int acl_valid(const struct posix_acl *a)
     return state == 0 ? 0 : -EINVAL;
 }
 
+int posix_acl_from_xattr(const uint8_t *v, uint32_t size, struct posix_acl *a)
+{
+    int rc = acl_from_xattr(v, size, a);
+
+    if (!rc && a->count)
+        rc = acl_valid(a);
+    if (rc)
+        posix_acl_free(a);
+    return rc;
+}
+
 /**
  * The permission bits `a` gives the owner, the group class and the others,
  * into those of `*mode`, as Linux's `posix_acl_equiv_mode`: 1 when the mode
