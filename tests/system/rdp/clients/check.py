@@ -265,8 +265,9 @@ def tone(guest):
                        check=True)
 
 
-def xfce(guest):
-    """Check the headless desktop, its input, sound and reconnectable windows."""
+def xfce(guest, encoder="software"):
+    """Check the headless desktop, its input, sound and reconnectable windows,
+    whose pictures the encoder of that name must have coded."""
     text = "\u0420\u0443\u0441\u0441\u043a\u0438\u0439 \u04e9\u04a3\u04af"
     select = "chord 0x1d 0x1e"
     paste = "chord 0x1d 0x2f"
@@ -290,7 +291,7 @@ def xfce(guest):
     guest.client("frame", select, COPY, f"expect-clip {text}",
                  "clip copied from the client", "clip-read", select, paste, "frame", select, COPY,
                  "expect-clip copied from the client", options=options)
-    if guest.log("frames coded by software").count(f"started for {USER}") != 1:
+    if guest.log(f"frames coded by {encoder}").count(f"started for {USER}") != 1:
         raise RuntimeError("the client reconnected to a different session")
     guest.client("frame", options=("/gfx:progressive",))
     guest.log(", progressive")
