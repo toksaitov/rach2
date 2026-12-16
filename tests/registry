@@ -83,7 +83,7 @@ account|qemu|full
 large|qemu,mke2fs,e2fsck,mformat,hdiutil+newfs_exfat/mkfs.exfat+fsck.exfat|full||1536
 punch|qemu,mke2fs,debugfs,e2fsck|full||512
 ext2stop|qemu,mke2fs,e2fsck|full||256
-ext2cut|qemu,python3,mke2fs,e2fsck,debugfs|full||1024|x86_64
+ext2cut|qemu,python3,mke2fs,e2fsck,debugfs|full||1024
 usb|qemu|core
 keyboard|qemu|full
 raw|qemu|full

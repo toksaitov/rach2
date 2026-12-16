@@ -299,6 +299,60 @@
       ],
       "timing": [],
       "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ext2cut.rename-i686",
+      "behavior": "three volumes that a stop in the rename of a directory left with both its names, cut from the load of #6319 on the released kernel (090bd7d9e, seeds 1 and 4), renamed in its directory, between two with its .. naming the new and between two with its .. naming the old, and two with the new name alone and the .. of the old, cut from the same load on a kernel of #6317 (ded8e7ec0, seeds 1 and 3), one with the new name alone in a new directory whose own name, and its parent's, had not reached the disk, cut from #6319's load of directory moves on e3b3f5b8d (seed 1), one of nested mkdirs whose first directory holds the second while its own name had not reached the disk, a kill of the load narrowed to mkdir, create, movenew, fsync and sync on a kernel of #6317 (da86039c5, seed 1), and one of damage that no stop leaves but the check settles too, a directory named again below itself, each mount writable on i686 as the installed system mounts them, the check leaving each directory the root reaches one name and a .. that names its parent; a kill before each write of that mount leaves a volume that mounts so again; and two volumes of damage that the check does not settle, two directories that name each other with no path from the root and a directory named in two whose .. names a third, mount read-only",
+      "units": ["ext2", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_batch.c", "rach2/sys/fs/ext2_dir.c", "rach2/sys/fs/ext2_file.c", "tests/system/ext2cut/check.py", "tests/system/ext2cut/replay.py", "tests/system/ext2cut/load.c", "rach2/sys/fs/ext2_check.c", "tests/system/ext2cut/rename-1-3609.img.xz", "tests/system/ext2cut/rename-4-1812.img.xz", "tests/system/ext2cut/rename-4-5307.img.xz", "tests/system/ext2cut/oldparent-1-48.img.xz", "tests/system/ext2cut/oldparent-3-48.img.xz", "tests/system/ext2cut/movein-1.img.xz", "tests/system/ext2cut/nested-1-245.img.xz", "tests/system/ext2cut/damage-loop.img.xz", "tests/system/ext2cut/damage-dotdot.img.xz", "tests/system/ext2cut/damage-below.img.xz"],
+      "domain": "host",
+      "architectures": ["i686"],
+      "workload": {"arguments": ["ext2cut", "rename_i686"], "inputs": {"images": "tests/system/ext2cut/rename-*.img.xz, tests/system/ext2cut/oldparent-*.img.xz, tests/system/ext2cut/movein-*.img.xz, tests/system/ext2cut/nested-*.img.xz, tests/system/ext2cut/damage-*.img.xz"}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-i386", "python3", "mke2fs", "e2fsck"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its directory on every exit but a failure, whose directory the program keeps with each volume as the stop left it and as the mounts left it, the log of the first mount and the consoles"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: e2fsck -fn finds a directory with two names on each of the first three volumes and the eighth, a .. that does not name the directory of its one name on the fourth, the fifth and the sixth, and a directory no name reaches on the sixth and the seventh; after a boot that mounts one, the guest says the mount was writable, e2fsck -fn finds only what ext2.Readme.md lets a stop leave, every inode a name reached before is reached with the same mode, size, pointers and blocks, each directory the root reaches has one name, a .. that names the directory of that name and a link count of two and its subdirectories, and each other inode a count that matches its names; the same holds after a boot on the volume of a kill before each write that the first boot sent; and the guest says that each of the two volumes of damage that the check does not settle mounted read-only", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1800000000}, "gap": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1800000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 805306368, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ext2cut.rename-x86-64",
+      "behavior": "three volumes that a stop in the rename of a directory left with both its names, cut from the load of #6319 on the released kernel (090bd7d9e, seeds 1 and 4), renamed in its directory, between two with its .. naming the new and between two with its .. naming the old, and two with the new name alone and the .. of the old, cut from the same load on a kernel of #6317 (ded8e7ec0, seeds 1 and 3), one with the new name alone in a new directory whose own name, and its parent's, had not reached the disk, cut from #6319's load of directory moves on e3b3f5b8d (seed 1), one of nested mkdirs whose first directory holds the second while its own name had not reached the disk, a kill of the load narrowed to mkdir, create, movenew, fsync and sync on a kernel of #6317 (da86039c5, seed 1), and one of damage that no stop leaves but the check settles too, a directory named again below itself, each mount writable on x86_64 as the installed system mounts them, the check leaving each directory the root reaches one name and a .. that names its parent; a kill before each write of that mount leaves a volume that mounts so again; and two volumes of damage that the check does not settle, two directories that name each other with no path from the root and a directory named in two whose .. names a third, mount read-only",
+      "units": ["ext2", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_batch.c", "rach2/sys/fs/ext2_dir.c", "rach2/sys/fs/ext2_file.c", "tests/system/ext2cut/check.py", "tests/system/ext2cut/replay.py", "tests/system/ext2cut/load.c", "rach2/sys/fs/ext2_check.c", "tests/system/ext2cut/rename-1-3609.img.xz", "tests/system/ext2cut/rename-4-1812.img.xz", "tests/system/ext2cut/rename-4-5307.img.xz", "tests/system/ext2cut/oldparent-1-48.img.xz", "tests/system/ext2cut/oldparent-3-48.img.xz", "tests/system/ext2cut/movein-1.img.xz", "tests/system/ext2cut/nested-1-245.img.xz", "tests/system/ext2cut/damage-loop.img.xz", "tests/system/ext2cut/damage-dotdot.img.xz", "tests/system/ext2cut/damage-below.img.xz"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext2cut", "rename_x86_64"], "inputs": {"images": "tests/system/ext2cut/rename-*.img.xz, tests/system/ext2cut/oldparent-*.img.xz, tests/system/ext2cut/movein-*.img.xz, tests/system/ext2cut/nested-*.img.xz, tests/system/ext2cut/damage-*.img.xz"}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its directory on every exit but a failure, whose directory the program keeps with each volume as the stop left it and as the mounts left it, the log of the first mount and the consoles"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: e2fsck -fn finds a directory with two names on each of the first three volumes and the eighth, a .. that does not name the directory of its one name on the fourth, the fifth and the sixth, and a directory no name reaches on the sixth and the seventh; after a boot that mounts one, the guest says the mount was writable, e2fsck -fn finds only what ext2.Readme.md lets a stop leave, every inode a name reached before is reached with the same mode, size, pointers and blocks, each directory the root reaches has one name, a .. that names the directory of that name and a link count of two and its subdirectories, and each other inode a count that matches its names; the same holds after a boot on the volume of a kill before each write that the first boot sent; and the guest says that each of the two volumes of damage that the check does not settle mounted read-only", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1800000000}, "gap": {"floor_us": 1000000, "initial_us": 600000000, "ceiling_us": 1800000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 805306368, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
     }
   ]
 }
