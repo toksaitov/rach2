@@ -25,11 +25,13 @@
 #define FUSE_ATTR_CTIME   0x400u
 
 /* The nodes: "s", whose bytes are /b/s and move by splice; "p", which
- * passes through to /b/p or another backing file; and "w", whose pages
- * the writeback cache keeps, its bytes in `shared.wb`. */
+ * passes through to /b/p or another backing file; "w", whose pages the
+ * writeback cache keeps, its bytes in `shared.wb`; and "big", of which the
+ * daemon counts the bytes written and reads zeros. */
 #define NODE_S 2u
 #define NODE_P 3u
 #define NODE_W 4u
+#define NODE_B 5u
 
 #define MAX_PAGES 32u
 #define MAX_WRITE (MAX_PAGES * 4096u)
@@ -37,6 +39,7 @@
 #define S_SIZE    (300u * 1024u)
 #define P_SIZE    (64u * 1024u)
 #define W_SIZE    (256u * 1024u)
+#define B_SIZE    (8u << 20)
 
 /* Linux's FUSE_DEV_IOC_BACKING_OPEN and FUSE_DEV_IOC_BACKING_CLOSE. */
 struct backing_map {
@@ -77,18 +80,21 @@ struct shared {
     uint32_t splice_eio;    /* splices refused with EIO */
     uint32_t pass;          /* OPEN of "p" answers FOPEN_PASSTHROUGH */
     int32_t backing_id;     /* with the backing file of this identity */
+    uint32_t wb_offered;    /* INIT offered FUSE_WRITEBACK_CACHE */
     uint32_t wb_writes;     /* WRITEs of "w" that carry FUSE_WRITE_CACHE */
-    uint32_t wb_bytes;      /* the bytes those WRITEs carried */
+    uint32_t wb_plain;      /* WRITEs of "w" that do not */
     uint32_t wb_reads;      /* READs of "w" */
-    uint32_t wb_fail;       /* WRITEs of "w" to answer EIO */
-    uint32_t wb_hold;       /* hold WRITEs of "w" until it drops to 0 */
-    uint32_t wb_held;       /* WRITEs of "w" the daemon holds */
-    uint32_t wb_rdonly;     /* a WRITE came on a handle opened O_WRONLY */
+    uint32_t wb_fail;       /* answer WRITEs of "w" with EIO */
     uint32_t wb_size;       /* the size of "w" at the daemon */
+    uint32_t wb_end;        /* the furthest end of a WRITE of "w" */
     uint32_t wb_setsize;    /* SETATTRs of "w" that set the size */
-    uint32_t wb_settimes;   /* SETATTRs of "w" that set the times */
-    uint32_t wb_flush_open; /* FLUSHes that came before every WRITE */
+    uint32_t wb_settimes;   /* SETATTRs of "w" that set the modification time */
+    uint32_t wb_fsync_size; /* the size of "w" at the daemon when FSYNC came */
     uint64_t wb_mtime;      /* the modification time "w" has at the daemon */
+    uint32_t big_writes;    /* WRITEs of "big" that carry FUSE_WRITE_CACHE */
+    uint32_t big_reads;     /* READs of "big" */
+    uint64_t big_bytes;     /* the bytes those WRITEs carried */
+    uint64_t big_size;      /* the size of "big" at the daemon */
     unsigned char wb[W_SIZE];
 };
 
