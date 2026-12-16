@@ -1895,10 +1895,12 @@ $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
 # member, with its thread, after its manager has gone; a threaded process moved
 # between groups by a thread's ID; a subtree delegated to a user, who moves
 # processes inside it and can move none in or out; the population events that
-# an inotify watch of cgroup.events sees; and cgroup.kill, which ends the
-# service and spares its sibling. It is the case of
-# tests/cases/machine.cgroup2.json, and its RAM root is made below, whose
-# /sbin/init is tests/cases/machine/cgroup2_guest.c.
+# an inotify watch of cgroup.events sees; cgroup.kill, which ends the service
+# and spares its sibling; and, on a second machine, the pids, memory and cpu
+# controllers' limits and the freezer, by the counts their files give.
+# They are the cases of tests/cases/machine.cgroup2.json, and their RAM roots
+# are made below, whose /sbin/init are tests/cases/machine/cgroup2_guest.c and
+# tests/system/limits/check.c.
 
 # `tests/run devbpf`: the BPF programs of a cgroup, by bpf(2) from process 1 of
 # a machine of its own: unsafe programs refused by the checker, an array and
@@ -1909,18 +1911,48 @@ $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
 # process of the group, as root and after setuid and execve. It is the case of
 # tests/cases/machine.devbpf.json, with tests/cases/machine/devbpf_guest.c as
 # the /sbin/init of its RAM root.
-SOLE_INITS = cgroup2 devbpf
-$(SOLE_INITS:%=$(ARCH_BUILD)/utils/sbin/%-guest): \
-    $(ARCH_BUILD)/utils/sbin/%-guest: tests/cases/machine/%_guest.c $(LIBC_STAMP)
+
+# `tests/run fuse`: FUSE mounts served and used from process 1 of a machine of
+# its own: in one, the handshake, a device descriptor passed to the daemon, the
+# owner's gate, a pending read ended by each kind of abort, fuseblk's DESTROY,
+# and a passthrough file system that an ordinary user mounts with
+# default_permissions and without; in the other, the names, attributes, pages
+# and links the kernel keeps, by the daemon's counts of its requests, with the
+# notifications that drop them, READDIRPLUS, extended attributes and ACLs.
+# They are the cases of tests/cases/machine.fuse.json, with the check.c of
+# tests/system/fuse/core and of tests/system/fuse/cache as their /sbin/init.
+
+# `tests/run containers`: runc's containers on the kernel alone, from process 1
+# of a machine of its own with no daemon: for each part a container whose only
+# program checks from inside its user, capabilities, namespaces, mounts,
+# network, terminal, signals, exit status, seccomp policy, devices and what the
+# host refuses it, and nothing left of any at the end. It is the case of
+# tests/cases/machine.containers.json, with check.c of
+# tests/system/containers/runtime as the /sbin/init of its RAM root.
+SOLE_INITS = cgroup2 cgroup2-limits containers devbpf fuse fuse-cache
+SOLE_GUESTS = $(addprefix $(ARCH_BUILD)/utils/sbin/,$(SOLE_INITS:%=%-guest) containers-probe)
+$(ARCH_BUILD)/utils/sbin/cgroup2-guest: tests/cases/machine/cgroup2_guest.c
+$(ARCH_BUILD)/utils/sbin/cgroup2-limits-guest: tests/system/limits/check.c
+$(ARCH_BUILD)/utils/sbin/containers-guest: tests/system/containers/runtime/check.c
+$(ARCH_BUILD)/utils/sbin/containers-probe: tests/system/containers/runtime/probe.c
+$(ARCH_BUILD)/utils/sbin/devbpf-guest: tests/cases/machine/devbpf_guest.c
+$(ARCH_BUILD)/utils/sbin/fuse-guest: $(addprefix tests/system/fuse/core/,check.c user.c check.h wire.h)
+$(ARCH_BUILD)/utils/sbin/fuse-cache-guest: \
+    $(addprefix tests/system/fuse/cache/,check.c attrs.c cache.h) tests/system/fuse/core/wire.h
+$(SOLE_GUESTS): $(LIBC_STAMP)
 	@mkdir -p $(@D)
 	$(CROSS_PREFIX)gcc $(ARCH_CFLAGS) $(ARCH_LDFLAGS) -O2 -Wall -Wextra -Werror \
 	    -static -nostdlib -isystem $(ARCH_MUSL)/include -Wl,-z,noexecstack -o $@ \
-	    $(ARCH_MUSL)/lib/crt1.o $(ARCH_MUSL)/lib/crti.o $< $(LIBC_A) -lgcc $(ARCH_MUSL)/lib/crtn.o
+	    $(ARCH_MUSL)/lib/crt1.o $(ARCH_MUSL)/lib/crti.o $(filter %.c,$^) $(LIBC_A) -lgcc \
+	    $(ARCH_MUSL)/lib/crtn.o
 
+# Each image is 4 MiB but the containers', which holds runc.
+SOLE_MIB_containers = 16
+$(IMAGES_DIR)/containers-test.krffs: $(ARCH_BUILD)/utils/sbin/containers-probe $(RUNC_STAMP)
 $(SOLE_INITS:%=$(IMAGES_DIR)/%-test.krffs): \
     $(IMAGES_DIR)/%-test.krffs: krffs/manifests/%-test.manifest $(IMAGE_TOOLS) \
                                 $(ARCH_BUILD)/utils/sbin/%-guest | preflight krffs
-	$(MKIMAGE) $< $@ 4 1024
+	$(MKIMAGE) $< $@ $(or $(SOLE_MIB_$*),4) 1024
 
 # `tests/run nix-init`: nix-init, the first program of a NixOS root, started by
 # the kernel from a root image on a data partition: the generation that the
