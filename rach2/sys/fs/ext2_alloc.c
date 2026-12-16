@@ -846,9 +846,14 @@ int ext2_inode_bit_free(struct ext2_mount *em, uint32_t ino, int was_dir)
  * once, as Linux holds the block's buffer lock for it, and the bitmap is
  * written first when it holds a set bit not yet on the device, before the
  * lock is taken (`bit_lock`), since the free's cleared bit goes `after` the
- * zeroed inode (`block_free`); a block that cannot be read again for the
- * write of the count, which the write reported (READ_ATTR_FREE), is left as
- * it is. 0, or the -errno of a failed device.
+ * zeroed inode (`block_free`). On a mount that writes back the lowered count
+ * goes `after` that inode too, so that no stop leaves a count below the
+ * inodes that name the block. The last of them writes a count still in the
+ * cache before it frees the block, with no lock held, since the next owner
+ * of the block would find it dirty as an `after`, which no pointer to it
+ * waits for. A block that cannot be read again for the write of the count,
+ * which the write reported (READ_ATTR_FREE), is left as it is. 0, or the
+ * -errno of a failed device.
  */
 int ext2_attr_release(struct ext2_mount *em, uint32_t ino, uint32_t b)
 {
@@ -861,11 +866,22 @@ int ext2_attr_release(struct ext2_mount *em, uint32_t ino, uint32_t b)
         return 0;
     }
     g = (b - em->first_data) / em->bpg;
-    rc = bit_lock(em, g, EXT2_BLOCK_BITMAP, (b - em->first_data) % em->bpg, 0);
-    if (rc != 0) {
-        return rc;
+    for (;;) {
+        rc = bit_lock(em, g, EXT2_BLOCK_BITMAP, (b - em->first_data) % em->bpg, 0);
+        if (rc != 0) {
+            return rc;
+        }
+        rc = ext2_read_reclaim(em, READ_ATTR_FREE, ino, at, raw, sizeof(raw));
+        if (rc != 0 || ext2_le32(raw + 4) > 1 ||
+            bcache_order(em->dev, at >> BCACHE_BLOCK_SHIFT) != BCACHE_ORDER_AFTER) {
+            break;
+        }
+        ext2_group_unlock(em, g);
+        rc = bcache_sync_block(em->dev, at >> BCACHE_BLOCK_SHIFT);
+        if (rc != 0) {
+            return rc;
+        }
     }
-    rc = ext2_read_reclaim(em, READ_ATTR_FREE, ino, at, raw, sizeof(raw));
     if (rc == 1) {
         rc = 0;
     } else if (rc == 0 && (ext2_le32(raw) != EXT2_XATTR_MAGIC || ext2_le32(raw + 8) != 1)) {
@@ -875,7 +891,9 @@ int ext2_attr_release(struct ext2_mount *em, uint32_t ino, uint32_t b)
     } else if (rc == 0 && ext2_le32(raw + 4) > 1) {
         refs = ext2_le32(raw + 4);
         LE32_PUT(raw + 4, refs - 1);
-        rc = ext2_write_bytes(em, at + 4, raw + 4, 4, WRITE_THROUGH | WRITE_KIND(READ_ATTR_FREE));
+        rc = ext2_write_bytes(em, at + 4, raw + 4, 4,
+                              (ext2_em_strict(em) ? WRITE_THROUGH : WRITE_AFTER) |
+                                  WRITE_KIND(READ_ATTR_FREE));
         if (rc == -EIO && !ext2_failed(em)) {
             rc = 0;
         }
