@@ -1,4 +1,4 @@
-/* File handles, write-through I/O, sync and directory cookies for FUSE. */
+/* File handles, cached and direct I/O, sync and directory reads for FUSE. */
 
 #include "fusefs.h"
 
@@ -10,11 +10,22 @@
 #include "../../rtc.h"
 
 #define FUSE_OPEN_PATH_FLAGS (00100u | 00200u | 00400u | 01000u)
-#define FUSE_DIRENT_ROOM     288u
 
+/* The bytes of records one READDIR or READDIRPLUS asks for, a page, as
+ * Linux asks. */
+#define FUSE_DIR_BUFFER 4096u
+
+/* The positions a directory's open handle has given the VFS, and the
+ * records of its last read that the VFS has yet to take. */
 struct fuse_dir {
-    uint64_t *offsets;
+    uint64_t *offsets; /* the daemon's offset of each cursor less one */
     uint32_t count, cap;
+    char *buf;            /* the records of the last read */
+    uint32_t len;         /* the bytes of whole, valid records in `buf` */
+    uint32_t next;        /* where the next record to give begins */
+    uint64_t next_offset; /* the daemon's offset of that record */
+    int bad;              /* a malformed record follows the `len` bytes */
+    int plus;             /* the records are READDIRPLUS's */
 };
 
 /**
@@ -72,7 +83,10 @@ int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
     f->node = n;
     f->fh = out.fh;
     f->flags = in[0];
-    f->daemon_flags = out.flags;
+    f->daemon_flags = f->no_release ? FUSE_OPEN_KEEP_CACHE : out.flags;
+    if (!dir && !(f->daemon_flags & FUSE_OPEN_KEEP_CACHE)) {
+        fuse_cache_drop(n, 0, 0);
+    }
     fuse_hold(mnt, n);
     *handle = f;
     return 0;
@@ -151,44 +165,41 @@ static uint32_t io_input_size(struct fuse_conn *fc)
     return fuse_conn_minor(fc) < 9 ? FUSE_COMPAT_IO_SIZE : sizeof(struct fuse_io_in);
 }
 
+/** Whether the file open as `f` moves its bytes past the cache: opened
+ * with O_DIRECT, or answered FOPEN_DIRECT_IO by the daemon. */
+static int direct(const struct fuse_file *f)
+{
+    return (f->flags & FUSE_O_DIRECT) || (f->daemon_flags & FUSE_OPEN_DIRECT);
+}
+
+/** Read through the cache of pages, or straight from the daemon for a
+ * file that moves its bytes past it, as Linux's `fuse_file_read_iter`. */
 int32_t fuse_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count, uint64_t offset)
 {
     struct fuse_file *f = handle;
-    struct fuse_conn *fc = f->node->fs->conn;
-    uint32_t done = 0, limit = f->node->fs->max_read;
+    int user = user_span_ok((uintptr_t)buf, count);
 
     (void)mnt;
-    while (done < count) {
-        struct fuse_io_in in;
-        struct fuse_args args = {0};
-        uint32_t size = count - done;
-        int rc;
-
-        if (size > limit) {
-            size = limit;
-        }
-        io_input(&in, f, offset + done, size);
-        args.in = &in;
-        args.len = io_input_size(fc);
-        args.out = (char *)buf + done;
-        args.max = size;
-        args.out_user = user_span_ok((uintptr_t)args.out, size);
-        rc = fuse_call(fc, FUSE_READ, f->node->id, &args);
-        if (rc < 0) {
-            return done ? (int32_t)done : rc;
-        }
-        done += (uint32_t)rc;
-        if ((uint32_t)rc < size) {
-            break;
-        }
+    if (!count) {
+        return 0;
     }
-    return (int32_t)done;
+    if (direct(f) || f->node->type != FUSE_MODE_REG) {
+        return fuse_direct_read(f, buf, count, offset, user);
+    }
+    return fuse_cache_read(f, buf, count, offset, user);
 }
 
-/** Send one write with all payload bytes resident before queueing. */
+/**
+ * Send one write with all payload bytes resident before queueing. What the
+ * daemon took reaches the pages kept, or for a direct write drops theirs,
+ * and the file's size grows to its end; the node counts a change, so that
+ * attributes asked before it do not replace the size, as Linux's
+ * `fuse_write_update_attr` does.
+ */
 static int write_part(struct fuse_file *f, const void *buf, uint32_t size, uint64_t offset)
 {
-    struct fuse_conn *fc = f->node->fs->conn;
+    struct fuse_node *n = f->node;
+    struct fuse_conn *fc = n->fs->conn;
     struct fuse_io_in in;
     struct fuse_args args = {0};
     uint32_t out[2];
@@ -215,12 +226,23 @@ static int write_part(struct fuse_file *f, const void *buf, uint32_t size, uint6
     args.out = out;
     args.min = sizeof(out);
     args.max = sizeof(out);
-    rc = fuse_call(fc, FUSE_WRITE, f->node->id, &args);
-    kfree(copy);
-    if (rc < 0) {
-        return rc;
+    rc = fuse_call(fc, FUSE_WRITE, n->id, &args);
+    if (rc >= 0) {
+        rc = out[0] && out[0] <= size ? (int)out[0] : -EIO;
     }
-    return out[0] && out[0] <= size ? (int)out[0] : -EIO;
+    if (rc > 0 && n->type == FUSE_MODE_REG) {
+        if (direct(f)) {
+            fuse_cache_drop(n, offset, offset + (uint32_t)rc);
+        } else {
+            fuse_cache_written(n, buf, (uint32_t)rc, offset);
+        }
+        if (offset + (uint32_t)rc > n->attr.size) {
+            n->attr.size = offset + (uint32_t)rc;
+        }
+        fuse_attr_changed(n);
+    }
+    kfree(copy);
+    return rc;
 }
 
 int32_t fuse_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
@@ -353,28 +375,31 @@ void fuse_dir_free(struct fuse_file *f)
 {
     if (f->dir) {
         kfree(f->dir->offsets);
+        kfree(f->dir->buf);
         kfree(f->dir);
     }
 }
 
-/** Save the daemon's opaque cursor and return its 32-bit VFS index. Reuse
- * a previously returned position when the daemon gives the same cookie. */
+/**
+ * Save the daemon's opaque cursor `offset`, met after the VFS index `*cursor`,
+ * and return its own 32-bit VFS index there. A cookie given before at the
+ * same place, as a second read from the start meets them, or among the last
+ * few given keeps its index; any other is appended, so that a long directory
+ * costs no search of every position before.
+ */
 static int dir_position(struct fuse_file *f, uint64_t offset, uint32_t *cursor)
 {
     struct fuse_dir *dir = f->dir;
     uint64_t *offsets;
     uint32_t i, cap;
 
-    if (!dir) {
-        dir = kzalloc(sizeof(*dir));
-        if (!dir) {
-            return -ENOMEM;
-        }
-        f->dir = dir;
+    if (*cursor < dir->count && dir->offsets[*cursor] == offset) {
+        ++*cursor;
+        return 0;
     }
-    for (i = 0; i < dir->count; i++) {
-        if (dir->offsets[i] == offset) {
-            *cursor = i + 1;
+    for (i = dir->count; i > 0 && i + 16u > dir->count; i--) {
+        if (dir->offsets[i - 1] == offset) {
+            *cursor = i;
             return 0;
         }
     }
@@ -399,66 +424,198 @@ static int dir_position(struct fuse_file *f, uint64_t offset, uint32_t *cursor)
     return 0;
 }
 
-/** Validate the first directory record and return its name length. */
-static int dir_record(const struct fuse_dirent *de, uint32_t bytes, uint64_t offset)
+/** The bytes before a record's dirent: READDIRPLUS's entry, or none. */
+static uint32_t record_head(int plus)
 {
-    uint32_t i;
-    const char *name = (const char *)(de + 1);
+    return plus ? (uint32_t)sizeof(struct fuse_entry_out) : 0u;
+}
 
-    if (bytes < sizeof(*de) || !de->namelen || de->namelen > VFS_NAME_MAX ||
-        ((sizeof(*de) + de->namelen + 7u) & ~7u) > bytes || !de->offset || de->offset == offset ||
+/**
+ * Check the record at `at` of the `bytes` read from the directory offset
+ * `offset`, as Linux's `parse_dirfile` does, and with the dirent `*de` it
+ * holds return its length; 0 for a record cut off at the end of the
+ * buffer, which a later read gives whole; -EIO for a malformed one.
+ */
+static int dir_record(const char *buf, uint32_t at, uint32_t bytes, uint64_t offset, int plus,
+                      struct fuse_dirent *de)
+{
+    uint32_t head = record_head(plus) + (uint32_t)sizeof(*de), i, len;
+    const char *name;
+
+    if (bytes - at < head) {
+        return 0;
+    }
+    k_memcpy(de, buf + at + record_head(plus), sizeof(*de));
+    if (!de->namelen || de->namelen > VFS_NAME_MAX || !de->offset || de->offset == offset ||
         de->type > 15u) {
         return -EIO;
     }
+    len = (head + de->namelen + 7u) & ~7u;
+    if (len > bytes - at) {
+        return 0;
+    }
+    name = buf + at + head;
     for (i = 0; i < de->namelen; i++) {
         if (!name[i] || name[i] == '/') {
             return -EIO;
         }
     }
-    return (int)de->namelen;
+    return (int)len;
 }
 
-int fuse_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor, struct vfs_dirent *ent)
+/** Whether a record's name is "." or "..". */
+static int dot_record(const char *name, uint32_t len)
 {
-    struct fuse_file *f = handle;
-    struct fuse_conn *fc = f->node->fs->conn;
-    struct fuse_io_in in;
-    struct fuse_args args = {0};
-    union {
-        struct fuse_dirent de;
-        char bytes[FUSE_DIRENT_ROOM];
-    } out;
-    uint64_t offset = 0;
-    int rc, len;
+    return name[0] == '.' && (len == 1 || (len == 2 && name[1] == '.'));
+}
 
-    (void)mnt;
-    if (*cursor) {
-        if (!f->dir || *cursor > f->dir->count) {
-            return -EINVAL;
+/**
+ * Take each entry of READDIRPLUS's records into the node's cache of names,
+ * with a lookup reference each, as Linux's `fuse_direntplus_link` does: a
+ * node of 0, "." and ".." take none. A request sent at attribute count
+ * `version` and name count `epoch` gave them.
+ */
+static void plus_entries(struct vfs_mount *mnt, struct fuse_file *f, uint64_t version,
+                         uint32_t epoch)
+{
+    struct fuse_dir *dir = f->dir;
+    struct fuse_entry_out entry;
+    struct fuse_dirent de;
+    char name[VFS_NAME_MAX + 1];
+    uint32_t at = 0;
+    uint64_t offset = dir->next_offset;
+    void *child;
+    int len;
+
+    while (at < dir->len) {
+        len = dir_record(dir->buf, at, dir->len, offset, 1, &de);
+        if (len <= 0) {
+            break;
         }
-        offset = f->dir->offsets[*cursor - 1];
+        k_memcpy(&entry, dir->buf + at, sizeof(entry));
+        k_memcpy(name, dir->buf + at + record_head(1) + sizeof(de), de.namelen);
+        name[de.namelen] = '\0';
+        if (entry.nodeid && !dot_record(name, de.namelen) &&
+            fuse_take_entry(mnt, f->node, name, &entry, version, &child) == 0) {
+            fuse_name_keep(f->node, name, child,
+                           fuse_expiry(entry.entry_valid, entry.entry_valid_nsec), epoch);
+            fuse_put(mnt, child);
+        }
+        offset = de.offset;
+        at += (uint32_t)len;
     }
-    io_input(&in, f, offset, sizeof(out));
+}
+
+/**
+ * Read the records at the daemon's `offset` of the directory open as `f`,
+ * a page of them, with READDIRPLUS when the daemon took it and, under
+ * FUSE_READDIRPLUS_AUTO, at the start or after a lookup missed in the
+ * directory, as Linux's `fuse_use_readdirplus` chooses: 1 with records to
+ * give, 0 at the end, or a negative errno.
+ */
+static int dir_fill(struct vfs_mount *mnt, struct fuse_file *f, uint64_t offset)
+{
+    struct fuse_node *n = f->node;
+    struct fuse_conn *fc = n->fs->conn;
+    struct fuse_dir *dir = f->dir;
+    uint32_t flags = fuse_conn_flags(fc, 0), at = 0, epoch;
+    uint64_t version, from = offset;
+    struct fuse_args args = {0};
+    struct fuse_io_in in;
+    struct fuse_dirent de;
+    int plus = (flags & FUSE_DO_READDIRPLUS) &&
+               (!(flags & FUSE_READDIRPLUS_AUTO) || offset == 0 || n->advise_plus);
+    int rc, locked, len;
+
+    if (!dir->buf && !(dir->buf = kmalloc(FUSE_DIR_BUFFER))) {
+        return -ENOMEM;
+    }
+    if (plus) {
+        n->advise_plus = 0;
+    }
+    dir->len = 0;
+    dir->bad = 0;
+    locked = fuse_dir_lock(n);
+    if (locked < 0) {
+        return locked;
+    }
+    epoch = n->fs->names_epoch;
+    version = n->fs->attr_version;
+    io_input(&in, f, offset, FUSE_DIR_BUFFER);
     args.in = &in;
     args.len = io_input_size(fc);
-    args.out = &out;
-    args.max = sizeof(out);
-    rc = fuse_call(fc, FUSE_READDIR, f->node->id, &args);
+    args.out = dir->buf;
+    args.max = FUSE_DIR_BUFFER;
+    rc = fuse_call(fc, plus ? FUSE_READDIRPLUS : FUSE_READDIR, n->id, &args);
+    fuse_dir_unlock(n, locked);
     if (rc <= 0) {
         return rc;
     }
-    len = dir_record(&out.de, (uint32_t)rc, offset);
-    if (len < 0) {
-        return len;
+    while (at < (uint32_t)rc) {
+        len = dir_record(dir->buf, at, (uint32_t)rc, from, plus, &de);
+        if (len <= 0) {
+            dir->bad = len < 0;
+            break;
+        }
+        from = de.offset;
+        at += (uint32_t)len;
     }
-    rc = dir_position(f, out.de.offset, cursor);
+    dir->len = at;
+    dir->next = 0;
+    dir->next_offset = offset;
+    dir->plus = plus;
+    if (plus) {
+        plus_entries(mnt, f, version, epoch);
+    }
+    return at ? 1 : dir->bad ? -EIO : 0;
+}
+
+/** Give the VFS the entry at `*cursor`: from the records of the last read
+ * while the VFS reads on from where they left it, or from a new read. */
+int fuse_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor, struct vfs_dirent *ent)
+{
+    struct fuse_file *f = handle;
+    struct fuse_dir *dir = f->dir;
+    struct fuse_dirent de;
+    uint64_t offset = 0;
+    int rc, len;
+
+    if (!dir) {
+        dir = kzalloc(sizeof(*dir));
+        if (!dir) {
+            return -ENOMEM;
+        }
+        f->dir = dir;
+    }
+    if (*cursor) {
+        if (*cursor > dir->count) {
+            return -EINVAL;
+        }
+        offset = dir->offsets[*cursor - 1];
+    }
+    if (!dir->buf || dir->next_offset != offset || dir->next >= dir->len) {
+        if (dir->buf && dir->next_offset == offset && dir->next >= dir->len && dir->bad) {
+            return -EIO;
+        }
+        rc = dir_fill(mnt, f, offset);
+        if (rc <= 0) {
+            return rc;
+        }
+    }
+    len = dir_record(dir->buf, dir->next, dir->len, offset, dir->plus, &de);
+    if (len <= 0) {
+        return -EIO;
+    }
+    rc = dir_position(f, de.offset, cursor);
     if (rc != 0) {
         return rc;
     }
-    k_memcpy(ent->name, out.bytes + sizeof(out.de), (uint32_t)len);
-    ent->name[len] = '\0';
-    ent->type = (int)out.de.type;
-    ent->ino = out.de.ino;
+    k_memcpy(ent->name, dir->buf + dir->next + record_head(dir->plus) + sizeof(de), de.namelen);
+    ent->name[de.namelen] = '\0';
+    ent->type = (int)de.type;
+    ent->ino = de.ino;
     ent->is_dir = ent->type == VFS_DT_DIR;
+    dir->next += (uint32_t)len;
+    dir->next_offset = de.offset;
     return 1;
 }
