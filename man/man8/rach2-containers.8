@@ -66,7 +66,58 @@ A named volume holds data independently of its container.
 Use
 .Ql docker volume rm NAME
 only when its contents may be discarded.
+.Pp
+A load that runs out of room keeps the image's content, reports
+.Ql no space left on device
+and exits 0; the image unpacks at its first run once there is room.
+The images and volumes already there stay whole.
+.Sh RECOVERY
+When
+.Nm dockerd
+or
+.Nm containerd
+ended during a pull, a load or a build, or the store filled, start them
+again:
+.Dl systemctl restart containerd docker
+Images and named volumes that were whole before stay whole.
+What an interrupted load had written is kept for 8 hours under a lease of
+containerd's;
+.Ql docker image prune
+frees it at once.
+Then free space as
+.Sx DISK SPACE
+says, and load or pull the image again.
+.Sh REMOVAL
+Remove the containers with
+.Ql docker rm -f ,
+and the images, build cache and named volumes with
+.Ql docker system prune -a --volumes
+once their data may go.
+Take the Docker module out of the system's configuration and switch to it
+with
+.Ql nixos-rebuild switch ,
+which stops the daemons, and then delete
+.Pa /data/containers .
 .Sh SEE ALSO
 .Xr docker 1 ,
 .Xr containerd 8 ,
-.Xr dockerd 8
+.Xr dockerd 8 ,
+.Xr rach2-generation 8
+.Sh CAVEATS
+The kernel has no
+.Li cpuset
+or
+.Li io
+controller, which
+.Nm dockerd
+reports at its start, and the options that need them, such as
+.Fl -cpuset-cpus
+and
+.Fl -blkio-weight ,
+do not apply.
+.Pp
+A container reaches its networks by IPv4 alone.
+Its raw and packet sockets reach nothing:
+.Xr ping 1
+in a container fails with
+.Ql Network unreachable .
