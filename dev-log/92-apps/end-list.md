@@ -39,7 +39,7 @@ Card #6346 made this list at `a82fc0d78` on `milestone/92-apps` and brought it u
 
 * #6071, #6084 with #6091 and #6092: open, for the owner's sign-ins. By the plan they hold nothing and move to the milestone that ends with the final sitting, with the real tailnet, the phone's remote desktop, the programs' sign-ins and agreements, the Unity Editor, Minecraft's play and Counter-Strike 2 (`user-test.md`).
 * #6203: the remote desktop's comparison with Windows' targets waits for Windows' figures (#6071). `rdp/measure` was not tried on Windows or MAC.
-* #6348: open. It traces the 6,200 to 9,300 flushes of a change of the system, against Linux's 27. By its card it holds nothing, and a finding not ready goes to this list.
+* #6348: a change of the system still sends about 4,000 flushes, against Linux's 27. Some 720 are removals of Nix's lock files by unlink, which can share only with a proof for every block that the device never had the name, which the cache does not keep; some 830 are creates and mkdirs that grow a directory behind a pointer block, written at once, since a pointer block's rules do not wait for a directory's entries.
 * #6334: starting a container takes 5.4 s, waiting for containerd's and dockerd's own syncs at nearly three flushes each, and the first login takes 4.2 s.
 * #6340, #6341: a rename over a file takes 1.44 times the flushes it took before the power-cut repairs, and a save with fsync 1.18 times. Sharing them across renames needs orders the cache does not keep.
 * #6317: 2,000 package derivations take four flushes each where master takes two. A third slower on the installed system is reckoned from the count, not measured.
@@ -92,6 +92,7 @@ Card #6346 made this list at `a82fc0d78` on `milestone/92-apps` and brought it u
 * #6329: a power-off that QEMU outlasts is asked again every 10 s, 7240a80ca.
 * #6342: every case and machine that `etude` starts runs QEMU's main loop on epoll, 5b818203e, and no machine was left standing in 42,667 boots, where 6 of 25,903 were before.
 * #6343: an fsync shares its last flush with the end of the call, ff577a171, and a second order on a block takes the later count, c3faa3c58, without which a rename into a new directory lost the old name's removal at a cut. Its power-cut cases passed with both, and two host rows fail with either half of c3faa3c58 taken out.
+* #6348: a rename to a free name of the same directory, as update-mime-database's thousand in a change of the system, leaves the old name's removal in the cache when the device never had the old name, 103c6fb89, and a write that finds the devices' shared list of unflushed writes full takes an entry of the device that holds the most, b1c5662b3. m counted the change's flushes at 3,998 and 4,071, where they were 7,345 and 10,689. Its power-cut cases passed on both architectures.
 * #6315: `ext2cut` runs under KVM in WSL's full run, 70de4af35.
 * #6102: the TCP rows that rest on a small write going out at once set TCP_NODELAY, e28d69659. Run alone, they pass; without the option 11 of their checks fail.
 * #6196, #6238: guests of two accounts ran at once on one store and one tree, and the host refused each the other account's files, 1a279fefe.
