@@ -22,35 +22,44 @@ Each scenario below answers one or more of these, in the owner's words.
 
 The testers work as a user does, by keyboard, pointer and screen. A terminal is used where a user would open one, and it is the desktop's own.
 
-A command that this plan does not give is looked up where a user would look: the menu, then the manual page, then the Readme of the part, beginning with [nix/Readme.md](../../nix/Readme.md). This plan was written before some of them were. Nobody who wrote a feature is asked. What cannot be found so in two minutes is a fault of its own, "undocumented", and the tester then reads the source and goes on.
+A command that this plan does not give is looked up where a user would look: the menu, then the manual page, then the Readme of the part, beginning with [nix/Readme.md](../../nix/Readme.md). This plan was written before some of them were. Nobody who wrote a feature is asked. What cannot be found so in two minutes is a fault of its own, "undocumented", and the tester then reads the source and goes on. Its steps have been tried once in the NixOS reference guest (#6281, #6284, #6290), but for what only Rach2 or the Lenovo has.
 
 Three accounts are used: `desktop` sits at the machine, `second` is another ordinary user, and `test` is the development login, the only one that may use Docker. "As the administrator" means as root.
 
 ### QEMU on WSL (#6208)
 
 * The machine: the installed system of the branch's head on a disk of its own, as the suite of `tests/system/installed-desktop/` (#6194) makes it, under KVM, with 4 processors, 8 GiB of memory, `virtio-vga-gl`, sound, and user networking that reaches the outside and forwards host ports of 127.0.0.1 to the machine's 22, 3389 and 8080. It boots from its disk through GRUB, with no `-kernel`.
-* Its disk: once the programs are in, less than 5 GiB above the reserve is free, so that U2's last step asks for more than fits.
-* Keys and pointer go through QMP, the screen comes by `screendump`. `nix/reference/run.sh` does both, with its `keys`, `type`, `click` and `shot`, for any QEMU whose QMP socket is the file `qmp` in the directory that `RACH2_REFERENCE` names (#6110).
+* Its disk: once the programs are in, less than 4 GiB above the reserve is free, so that U2's last step asks for more than fits.
+* Keys and pointer go through QMP, the screen comes by `screendump`. `nix/reference/run.sh` does both, with its `keys`, `type`, `click` and `shot`, for any QEMU whose QMP socket is the file `qmp` in the directory that `RACH2_REFERENCE` names (#6110). `type` takes ASCII alone: Russian and Kyrgyz are typed by `keys`, after Alt+Shift. Look before typing: the menu opens some seconds after the desktop is drawn, and a program takes keys once its window is there. The first click on an icon at the edge of a file manager's window scrolls it, so bring it into full view before a double click.
 * The remote desktop's client runs on the host, as [rdp/measure](../../rdp/measure/Readme.md) describes under "A client to use by hand".
 
 ### The Lenovo (#6209)
 
 * The trial boot of the head's installed system, after the checks of its boot. The owner's data and the installed system stay as they are.
 * Announced on #6209 ten minutes before it starts, since it takes the screen and plays sound. The volume stays at `mixer vol 1`, and sound is judged by the stream's counters, not by ear.
-* Keys by `tests/native/deskprobe.py keys`, the pointer by wlr-virtual-pointer as `tests/graphics/zoom.py` drives it, the screen by wlr-screencopy, where the desktop lets them; otherwise by the way #6194 used, which the round names.
+* Keys by `tests/native/deskprobe.py keys`, the pointer by wlr-virtual-pointer as `tests/graphics/zoom.py` drives it, the screen by wlr-screencopy, where the desktop lets them; otherwise by the way #6194 used, which the round names. Blender's view and the player's eyes in Minecraft turn with the pointer's relative motion, and not when it is put at a place.
 * The remote desktop's client is Microsoft's Windows App on the Mac, as #6203 drove it. Where that needs a hand, `rdp-measure look`, `type` and `video`, built on the Mac by `make -C rdp/measure`, take its place, and the look of the Windows App goes to the owner's list.
 
 ### Before the hour
 
 The tester does this before the clock starts, and writes the commit, the kernel's digest, `df -h` and `free -m` at the head of the round.
 
-1. Install the half's programs, which #6207 leaves installed, and start none of them. QEMU: VS Code, LibreOffice, Java 8 and 25, Telegram, Slack, and `git`, `gcc` and `gnumake` in `desktop`'s profile. The Lenovo: IDEA, Rider, CLion and what they build with, VLC, Blender, Prism, Unity Hub with its editor, ChatGPT, Claude and Steam.
+1. Install the half's programs, which #6207 leaves installed, and start none of them. QEMU: VS Code, LibreOffice, Java 8 and 25, Telegram, Slack, and `git`, `gcc` and `gnumake` in `desktop`'s profile. Both: `sshfs` in `desktop`'s profile. The Lenovo: IDEA, Rider, CLion and what they build with, VLC, Blender, Prism, Unity Hub with its editor, ChatGPT, Claude and Steam.
 2. Make the test's files with [make.sh](../../tests/fixtures/user-test/Readme.md) and copy them to `~/user-test` of `desktop`, `container/` to `test`'s home, and `clip.mp4` to `second`'s.
-3. Add `system/accounts.nix` to the machine's configuration and switch. Give each of the three accounts a password made for this round, with `passwd` as the administrator, and `second` another one for the remote desktop. They go into a file of the tester's alone under `build/flow/`, never into a comment.
+3. Add `system/accounts.nix` to the `imports` of the machine's configuration and switch. Give each of the three accounts a password made for this round, with `passwd` as the administrator, and `second` another one for the remote desktop. They go into a file of the tester's alone under `build/flow/`, never into a comment. Q: U4's system takes its passwords from its configuration, so leave it their hashes, as the administrator, in `/root`, which lasts there:
+
+   ```sh
+   umask 077
+   mkdir -p /root/user-test
+   for u in desktop second test; do
+       getent shadow $u | cut -d: -f2 > /root/user-test/$u
+   done
+   ```
+
 4. Let `desktop` reach `second` over SSH: a key made by `ssh-keygen` for this round, in `second`'s `authorized_keys`.
 5. Fetch what the scenarios would download, so that none waits on the network:
-   * the two catalogues of U2, as `desktop`: `nix flake prefetch github:NixOS/nixpkgs/ac62194c3917d5f474c1a844b6fd6da2db95077d` and `nix flake prefetch nixpkgs`;
-   * U3's and U4's systems: switch to each but `broken.nix` once, build that one without switching, and return to the first;
+   * the two catalogues of U2, as `desktop`: `nix flake prefetch github:NixOS/nixpkgs/ac62194c3917d5f474c1a844b6fd6da2db95077d` and `nix flake prefetch nixpkgs`, and the second one as `second` too, since each account keeps its own;
+   * U3's and U4's systems: build each once without switching, the one with `system/mines.nix`, the one with `system/broken.nix` and the one with `system/memory.nix`;
    * QEMU: `docker pull busybox:1.37`, and Prism's AppImage, [12.0.0 for x86-64](https://github.com/PrismLauncher/PrismLauncher/releases/tag/12.0.0), 98,427,192 bytes, SHA-256 `272c0a3278a8035dd3fcee9dc124783cc27d4c8b9f820684704034b0786b6863`, in `~/user-test`;
    * the Lenovo: `docker pull busybox:1.37`, and the game's files, by an instance of Prism's that is started once in demo mode and deleted.
 6. Log everybody out and restart, so that the hour begins at the login window.
@@ -58,7 +67,7 @@ The tester does this before the clock starts, and writes the commit, the kernel'
 ### Order
 
 * QEMU: U1, U2, U10, U11, U12, U18, U5, U6, U9, U7, then U3 and U4, which restart the machine, and U8 last, at the login window of U4's last restart.
-* The Lenovo: U8 first, at the login window, then U1 and the rest by number. U5 comes before U13, so that the programs open in Russian.
+* The Lenovo: U8 first, at the login window, then U1 and the rest by number. U5 comes before U13, so that the programs open in Russian. Start Steam for U21 at the beginning of U19: its first start downloads some 990 MB, 5 minutes in the reference, and U19 and U20 fit into the wait.
 * While a program starts, indexes or downloads, the next one's window may be opened. A scenario that overruns its minutes by half is pictured where it stands, recorded and left.
 
 ### Pictures
@@ -70,7 +79,7 @@ Each scenario names its pictures. They are files `build/user-test/ROUND/HALF/NAM
 * A fault is what the owner would see as wrong: a feature that is missing, does not work, starts in a way a user would not expect, looks broken (garbage, a black or frozen picture, a window off the screen, text that cannot be read), loses the user's data or settings, shows one user's files or desktop to another, lets in somebody who gave a wrong password, or is so slow that a user would think it failed: no window and no sign of progress 30 s after a start, or input that visibly lags the keys.
 * A program that ends by itself, or a kernel message of an oops, is a fault even when the work was saved.
 * A slow start that ends well is recorded with its time, not filed.
-* A step that only a sign-in opens is not a fault. The picture of the sign-in window is the scenario's result, and the rest is on the owner's list below.
+* A step that only a sign-in, a licence or an agreement opens is not a fault. Nobody but the owner accepts one. The picture of its window is the scenario's result, and the rest is on the owner's list below.
 * Each fault becomes a card at once, at the top of the board, with its picture, and the test goes on to the end.
 
 ## Scenarios
@@ -114,48 +123,48 @@ Each scenario names its pictures. They are files `build/user-test/ROUND/HALF/NAM
 Q, as `desktop` in the desktop's terminal. The old catalogue stands for the one a user had half a year ago. Where the package manager's page gives a user other commands, use those and name them in the round.
 
 * Steps:
-  1. `nix registry add nixpkgs github:NixOS/nixpkgs/ac62194c3917d5f474c1a844b6fd6da2db95077d`, then `nix profile add nixpkgs#geany`. Start Geany from the menu and read Help, About.
-  2. With that window open, `nix registry remove nixpkgs` and `nix profile upgrade geany`. Type in the open window, then start Geany again from the menu and read About.
+  1. `nix registry add nixpkgs github:NixOS/nixpkgs/ac62194c3917d5f474c1a844b6fd6da2db95077d`, then `nix profile add nixpkgs#geany`. Start Geany from the menu and read Help, About; its first message at the bottom names the version too.
+  2. With that window open, `nix registry remove nixpkgs` and `nix profile upgrade geany`. Click into the open window's text and type, then start Geany again from the menu and read About.
   3. `nix profile rollback`, and read About in a new window.
   4. As `second`, over `ssh second@localhost`: `geany --version`, then `nix profile add nixpkgs#geany` and `geany --version`.
   5. As `desktop`, `nix profile remove geany`. As `second`, `geany --version` again.
-  6. As the administrator, collect what nobody uses any more, as the package manager's page says, with `df -h /nix` before and after.
-  7. As `desktop`, ask for `nixpkgs#texliveFull`, which takes 6 GiB, by the command the page gives for an installation within the space.
-* Sees: the installation shows its progress and ends without root's password. Geany is in the menu within seconds, with no new login, and is 2.0; after the update 2.1, while the old window goes on working; after the rollback 2.0. `second` has no Geany until that account installs it, at once and with nothing downloaded, and keeps it when `desktop` removes it. Collecting gives space back and breaks no program in use. The last request is refused before anything is downloaded, with the volume, what is needed and what is free.
+  6. As `desktop`, `nix profile wipe-history`, since the earlier versions of a profile keep their programs. As the administrator, collect what nobody uses any more, as the package manager's page says, with `df -h /nix` before and after: once with the first window still open, and once after closing it.
+  7. As `desktop`, ask for `nixpkgs#sage`, which takes 4.6 GiB, by the command the page gives for an installation within the space.
+* Sees: the installation shows its progress and ends without root's password. Geany is in the menu within seconds, with no new login, and is 2.0; after the update 2.1, while the old window goes on working; after the rollback 2.0. `second` has no Geany until that account installs it, in seconds and with nothing downloaded, and keeps it when `desktop` removes it. Collecting breaks no program in use: Geany 2.0 goes on while its window is open, and its space comes back once it is closed. The last request is refused within a minute and before anything is downloaded, with the volume, what is needed and what is free.
 * Time: each command.
 * Pictures: `u2-old`, `u2-updated` (both windows), `u2-refused`.
 
 ### U3: a new system, and back
 
-Q. The administrator's configuration file and the commands are in the installation's page.
+Q. The administrator's configuration file is in the installation's page, and the commands are in [nix/Readme.md](../../nix/Readme.md) under "On a machine". A change of the system goes into the file's `imports`.
 
 * Steps:
-  1. As the administrator, add `system/mines.nix` to the configuration and switch, with `desktop`'s session open and a text editor in it with an unsaved line. Open the menu as `desktop`.
+  1. As the administrator, add `system/mines.nix` to the configuration and `nixos-rebuild switch`, with `desktop`'s session open and a text editor in it with an unsaved line. Open the menu as `desktop`.
   2. Restart, log in, open Mines.
-  3. Return to the previous system by its command. Open the menu.
-  4. Add `system/broken.nix`, make that system the one for the next start without switching to it, restart, and touch nothing. Then take it out of the configuration again.
-* Sees: the switch says what it changes and ends in a plain success. Mines is in every user's menu, the open session and its unsaved line are untouched, and the choice holds over the restart. The return takes Mines out again and leaves the users' files and their own programs. The system that cannot be reached is given up without a hand at the keyboard: the machine is back at the login window of the system before it, and says somewhere a user would look that the new one failed.
+  3. Return to the previous system: `rach2-generation rollback && reboot`. Log in and open the menu.
+  4. In the configuration, put `system/broken.nix` in the place of `system/mines.nix`, `nixos-rebuild boot && reboot`, and touch nothing. At the login window log in and, as the administrator, read `rach2-generation status`. Then take `system/broken.nix` out of the configuration again.
+* Sees: the switch says what it changes and ends in a plain success. Mines is in every user's menu, the open session and its unsaved line are untouched, and the choice holds over the restart. The return takes Mines out again and leaves the users' files and their own programs. The system that cannot be reached is given up without a hand at the keyboard: the machine is back at the login window of the system before it, and `rach2-generation status` says that the new one failed.
 * Time: the switch; the return; the failed start to the old system's login window.
 * Pictures: `u3-mines`, `u3-returned`, `u3-after-failure`.
 
 ### U4: a system that forgets what it was not told
 
-Q. The option that rebuilds the root at each start is in the same page.
+Q. `rach2.root.inMemory` makes the root again at each start. `nix/Readme.md` says what lasts then, under "The root in memory". `system/memory.nix` turns it on and takes the passwords' hashes that were left before the hour.
 
-* Steps: turn the option on and restart. As the administrator, write a file in `/etc` and one in `/root`. As `desktop`, save a text file in the home directory and change the wallpaper. Restart. Look for each. Connect by SSH from the host. Turn the option off again and restart.
-* Sees: the two files are gone, and the system is what its configuration says. The home's file, the wallpaper, each user's programs, the accounts' passwords and the SSH host key are as they were, so that `ssh` gives no warning of a changed machine. An attempt to write into `/nix/store` is refused.
+* Steps: add `system/memory.nix` to the configuration, `nixos-rebuild boot && reboot`. As the administrator, write a file in `/etc`, one in `/var/lib` and one in `/root`. As `desktop`, save a text file in the home directory and change the wallpaper, which a search for `wallpaper` in the menu finds. Restart. Look for each, and connect by SSH from the host. As the administrator, `touch /nix/store/x`. Take `system/memory.nix` out again, `nixos-rebuild boot && reboot`, and log in.
+* Sees: the files in `/etc` and `/var/lib` are gone, and the system is what its configuration says. The file in `/root`, the home's file, the wallpaper, each user's programs and the SSH host key are as they were, so that `ssh` gives no warning of a changed machine. Each account's password is the same at every one of the starts. The write into `/nix/store` is refused, as a read-only file system.
 * Pictures: `u4-before`, `u4-after` (a terminal listing the places, both times).
 
 ### U5: Russian, Kyrgyz and the keyboards
 
 * Steps: as `desktop`, choose Russian in the menu's Language, log out, log in. Open the panel's menu and the file manager. Open a text editor, switch the keyboards with Alt+Shift, and type the two lines of `text.utf8`, Kyrgyz and Russian. Save under a Russian file name and open it again from the file manager. Q: then choose Kyrgyz and log in once more, and open LibreOffice and VS Code for a look at their menus. L: stay in Russian, in which U13 to U20 open.
-* Sees: the desktop's own menus in the chosen language after the new login, with Russian where Kyrgyz is missing, and no boxes in place of letters. The panel or the typing shows which keyboard is on. Both lines are right, the three letters that Kyrgyz adds among them. The file's name and text come back. Each program shows the languages that its page under `nix/apps/` records for it.
+* Sees: the desktop's own menus in the chosen language after the new login, with Russian where Kyrgyz is missing, and no boxes in place of letters. Of the desktop only GTK has Kyrgyz: a Kyrgyz session is Russian but for such words as the one for Name in a window that saves. The panel or the typing shows which keyboard is on. Both lines are right, the three letters that Kyrgyz adds among them. The file's name and text come back. Each program shows the languages that its page under `nix/apps/` records for it. LibreOffice follows a Russian session by itself; VS Code is English until the account installs the Russian extension that its page names.
 * Pictures: `u5-ru-menu`, `u5-ky-menu` (Q), `u5-typed`.
 
 ### U6: a directory of another account, mounted by a user
 
-* Steps: as `desktop`, in the terminal, `mkdir /tmp/second-files && sshfs second@localhost: /tmp/second-files`. Open the directory in the file manager, copy a file in, open it, rename it. As `second`, over `ssh second@localhost`, `ls -l` at home, then `ls /tmp/second-files`. As `desktop`, `fusermount3 -u /tmp/second-files`. Q: then make Prism's AppImage executable in the file manager's Properties and start it by a double click; close it.
-* Sees: the mount needs no root. The other account's files show in the file manager like any others, and the copy is there for `second` at home. `second` cannot look through `desktop`'s mount. After the unmount the directory is empty, and nothing hangs. The AppImage opens its window, and its mount goes when it closes.
+* Steps: as `desktop`, in the terminal, `mkdir /tmp/second-files && sshfs second@localhost: /tmp/second-files`. Open the directory in the file manager, copy a file in, open it, rename it. As `second`, over `ssh second@localhost`, `ls -l` at home, then `ls /tmp/second-files`. As `desktop`, `fusermount3 -u /tmp/second-files`. Q: then make Prism's AppImage executable in the file manager's Properties, Permissions, and start it by a double click. Close its setup window, and then the main window that follows it.
+* Sees: the mount needs no root. The other account's files show in the file manager like any others, and the copy is there for `second` at home. `second` cannot look through `desktop`'s mount. After the unmount the directory is empty, and nothing hangs. The AppImage opens its window in seconds, and `mount` shows its mount under `/tmp` until the last of its windows has closed.
 * Pictures: `u6-files`, `u6-appimage` (Q).
 
 ### U7: into the machine over Tailscale and SSH
@@ -215,29 +224,29 @@ Q.
 
 ### U12: Java 8 and Java 25
 
-Q, in a terminal. Java's page says how a project takes one of the two.
+Q, in a terminal. A project takes one of the two through `with-java8` or `with-java25`, as Java's page says. There is no plain `java`.
 
-* Steps: in `~/user-test/java-8`, with Java 8, `javac -d out src/Total.java && java -cp out Total`. The same in `java-25` with Java 25. Then each with the other Java. As `second`, `java -version`.
-* Sees: `Java 1.8.0_` and the build, `total: 42 som, 2A in hexadecimal`; `Java 25` and the build, `total: 42 som`. With the other Java neither compiles: `javax.xml.bind` does not exist in one, and `record` is not understood in the other. The choice in a project changes nothing for the other project or the other user.
+* Steps: in `~/user-test/java-8`, `mkdir -p out && with-java8 javac -d out src/Total.java && with-java8 java -cp out Total`. The same in `java-25` with `with-java25`. Then compile each with the other one. As `second`, `with-java25 java -version`.
+* Sees: `Java 1.8.0_` and the build, `total: 42 som, 2A in hexadecimal`; `Java 25` and the build, `total: 42 som`. With the other Java neither compiles: in one the package `javax.xml.bind` does not exist, and in the other `record` is a symbol that Java 8 cannot find. The choice in a project changes nothing for the other project or the other user.
 * Pictures: `u12-both`.
 
 ### U13: IntelliJ IDEA
 
 L.
 
-* Steps: start IDEA from the menu. Open `~/user-test/java-25`, trust it, and choose Java 25 if it asks for an SDK. Open `Total.java`, run it from the arrow beside `main`. Change 25 to 26, run again. Click beside `return sum;` for a breakpoint, debug, read `sum`, resume. Quit, start again.
-* Sees: a bar shows the indexing, which comes to its end, and the code then shows no false errors. The run prints `total: 42 som`, then 43. The debugger stops on the line and shows `sum = 43`. The second start opens the same project with its breakpoint. Where IDEA will not go on without a licence, its activation window is the result, and the rest goes to the owner's list.
+* Steps: start IDEA from the menu. Its first window is JetBrains' User Agreement: unless the owner has accepted it, take its picture, press Exit, start IDEA again and stop there. Otherwise open `~/user-test/java-25`, trust it, and choose Java 25 if it asks for an SDK. Open `Total.java`, run it from the arrow beside `main`. Change 25 to 26, run again. Click beside `return sum;` for a breakpoint, debug, read `sum`, resume. Quit, start again.
+* Sees: a bar shows the indexing, which comes to its end, and the code then shows no false errors. The run prints `total: 42 som`, then 43. The debugger stops on the line and shows `sum = 43`. The second start opens the same project with its breakpoint. Where IDEA will not go on without the agreement or a licence, that window is the result, whole and readable, and the same at the second start. The rest goes to the owner's list.
 * Time: menu to the project's window; to the end of indexing; to the first run's output.
-* Pictures: `u13-run`, `u13-debug`.
+* Pictures: `u13-run`, `u13-debug`, or `u13-agreement`.
 
 ### U14: Rider and CLion
 
 L.
 
-* Steps: start Rider, open `~/user-test/dotnet/Total.csproj`, run, set a breakpoint at `return sum;`, debug, read `sum`, quit. Start CLion, open `~/user-test/cmake`, accept the toolchain it finds, build, run, and do the same with the breakpoint. Start each again.
-* Sees: `C#: total: 42 som` and `C++: total: 42 som`; each debugger stops and shows 42; each comes back to its project. Where a licence is asked for, as in U13.
+* Steps: each begins with the agreement of U13, and the same holds for it. Start Rider, open `~/user-test/dotnet/Total.csproj`, run, set a breakpoint at `return sum;`, debug, read `sum`, quit. Start CLion, open `~/user-test/cmake`, accept the toolchain it finds, build, run, and do the same with the breakpoint. Start each again.
+* Sees: `C#: total: 42 som` and `C++: total: 42 som`; each debugger stops and shows 42; each comes back to its project. Where the agreement or a licence is asked for, as in U13.
 * Time: menu to window, and to the first output, for each.
-* Pictures: `u14-rider`, `u14-clion`.
+* Pictures: `u14-rider`, `u14-clion`, or `u14-rider-agreement`, `u14-clion-agreement`.
 
 ### U15: VLC
 
@@ -251,7 +260,7 @@ L.
 
 L.
 
-* Steps: start Blender, close its first window. Select the cube, `G`, `X`, `2`, Enter. Save as `~/user-test.blend`. Render with F12, and save the image. Quit, start again, open the file from File, Open Recent.
+* Steps: start Blender. Press Continue in its first window, and Escape in the one that follows. Turn the view. Select the cube, `G`, `X`, `2`, Enter. Save as `~/user-test.blend` with File, Save As. Render with F12, and save the picture with the render window's Image, Save As, pressing the button of the file window. Use the menus and not Alt+Shift+S, whose first two keys change the keyboard. Quit, start again, open the file from File, Open Recent.
 * Sees: the view turns smoothly with the pointer's middle button. The cube moves two units and is there after the reopening. The render shows the cube lit, in the place it was moved to, with its progress on the way. The round names the renderer and whether the GPU or the processor did it.
 * Time: menu to window; the render.
 * Pictures: `u16-scene`, `u16-render`.
@@ -260,8 +269,8 @@ L.
 
 L, with no account.
 
-* Steps: start Prism from the menu. Add an instance with the version it offers, launch it and choose the demo. In the game, Play Demo World. Walk with W, look around, break a block, put it back. Press F3 for the frame rate. Save and quit to the title, quit the game. Launch it again and return to the world.
-* Sees: the launcher shows the download's progress and needs no sign-in for the demo. The world draws without holes or wrong colours, follows the keys and the pointer, and its sound's stream runs. The broken block and the player's place are as they were left.
+* Steps: start Prism from the menu; if it offers to add a Microsoft account, press Finish without one. Add an instance with the version it offers, the newest. Open the arrow beside Launch, choose Launch Demo, answer No to the question of an account, and give the player a name. In the game, press Continue on its first page and then Play Demo World. Walk with W, look around, break a block and leave the hole. Press F3 for the frame rate and the place. Save and quit to the title, quit the game. Launch the demo again, Play Demo World, Continue Playing.
+* Sees: the launcher shows the download's progress and needs no sign-in for the demo. The world draws without holes or wrong colours, follows the keys and the pointer, and its sound's stream runs. The hole and the player's place, by F3, are as they were left.
 * Time: launch to the title; the frame rate after a minute of play.
 * Pictures: `u17-world`, `u17-returned`.
 
@@ -278,17 +287,17 @@ Q, to the sign-in window and no further.
 
 L, to the sign-in and no further.
 
-* Steps: start each from the menu, press its sign-in button, return from the browser, quit, start again.
-* Sees: each has a window of its own, not a browser's tab, with readable text, and hands the sign-in to the browser.
+* Steps: start each from the menu and press its sign-in button, which is Get started in Claude. Return from the browser that ChatGPT opens. Close the window, look at the panel's tray, open the window from there and quit with Ctrl+Q. Start each again.
+* Sees: each has a window of its own, not a browser's tab, with readable text. ChatGPT hands the sign-in to the browser; Claude shows its sign-in page in its own window. A closed window leaves its program in the tray, and Ctrl+Q ends it.
 * Time: menu to window, for each.
 * Pictures: `u19-chatgpt`, `u19-claude`.
 
 ### U20: Unity Hub
 
-L, to the sign-in and no further. The editor's terms leave its activation and its use to the owner.
+L, to the Hub's licence terms and no further. They come before any sign-in, and the owner accepts them. The editor's terms leave its activation and its use to the owner too.
 
-* Steps: start Unity Hub from the menu, look at what it offers without a sign-in, quit, start again.
-* Sees: the window is whole and readable, and asks for a sign-in. It does not download an editor again.
+* Steps: start Unity Hub from the menu, read what it shows, press Disagree, which ends it, and start it again.
+* Sees: the window is whole and readable, and shows the terms both times. If the owner has accepted them: it asks for a sign-in, and does not download an editor again.
 * Pictures: `u20-hub`.
 
 ### U21: Steam
@@ -296,9 +305,9 @@ L, to the sign-in and no further. The editor's terms leave its activation and it
 L.
 
 * Steps: start Steam from the menu. Let it update itself. Quit at its sign-in window, start again. If the owner has already signed in and Counter-Strike 2 is there, then instead: start the game from the library, a practice round against bots, play for three minutes, quit.
-* Sees: a window with the update's progress within seconds, then the sign-in window, its text readable. The second start is quick. In the game: the picture is whole, the player follows the keys and the pointer, sound's stream runs, and quitting returns to the desktop as it was.
+* Sees: a window with the update's progress within seconds, then the sign-in window, its text readable. The first start downloads 505 MB and then 483 MB, and a window shows how far each has come. The second start reaches the sign-in window in some 10 s. In the game: the picture is whole, the player follows the keys and the pointer, sound's stream runs, and quitting returns to the desktop as it was.
 * Time: menu to the first window; to the sign-in window; in the game, the frame rate by its own counter.
-* Pictures: `u21-steam`, taken before its code appears; `u21-cs2` if it was played.
+* Pictures: `u21-update`; `u21-steam`, with the code beside the sign-in covered; `u21-cs2` if it was played.
 
 ## For the owner
 
@@ -314,7 +323,7 @@ The chat sends the owner the pictures and these to try, in QEMU or on the Lenovo
 
 ### At the final sitting
 
-These need the owner's accounts or the owner's yes, and no agent does any of them. Each is prepared up to its sign-in window. They hold nothing; what fails becomes a card.
+These need the owner's accounts or the owner's yes, and no agent does any of them. Each is prepared up to its sign-in or its agreement. They hold nothing; what fails becomes a card.
 
 | What | The owner does | Then it should be so |
 |---|---|---|
@@ -323,8 +332,8 @@ These need the owner's accounts or the owner's yes, and no agent does any of the
 | Telegram | signs in, sends `note.txt` to Saved Messages | it arrives on the phone, and a restart asks for nothing |
 | Slack | signs in by the browser, sends a message to their own account | the browser returns to Slack by itself, and a restart asks for nothing |
 | ChatGPT, Claude | signs in to each, attaches `note.txt` and asks what it asks | the answer is 42 som, and the conversation is there after a restart |
-| Rider, CLion, and IDEA if it asks | activates each | U13 and U14 go to their ends |
-| Unity | signs in, takes the Personal licence, makes a project from the 3D template, moves an object, presses Play, saves | the object is where it was left after the project is opened again |
+| IDEA, Rider and CLion | accepts JetBrains' User Agreement in each, and activates Rider, CLion, and IDEA if it asks | U13 and U14 go to their ends |
+| Unity | accepts the Hub's terms, signs in, takes the Personal licence, makes a project from the 3D template, moves an object, presses Play, saves | the object is where it was left after the project is opened again |
 | Steam and Counter-Strike 2 | signs in; once the game is in, a round against bots, then an ordinary online match | the match is played to its end, with no removal from the server, at the frame rate that the game's own card measured |
 
 ## Not in this test

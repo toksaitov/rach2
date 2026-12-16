@@ -1,4 +1,4 @@
-.Dd December 10, 2026
+.Dd December 16, 2026
 .Dt RACH2-INSTALL 8
 .Os
 .Sh NAME
@@ -994,6 +994,81 @@ removes.
 When the two entries are in different sectors, as only other files in
 .Pa \eEFI\eBOOT
 can make them, the update stops with the old image in place.
+.Ss The NixOS system
+The NixOS system of
+.Pa nix/
+is installed beside the GNU root and not by
+.Nm :
+its root is an ext2 image on the data partition, which
+.Xr nix-init 8
+starts, and the GNU root on the root partition stays the fallback.
+From the GNU root, with Nix on its
+.Ev PATH ,
+the tree's
+.Pa nix/boot/stage.sh
+copies a generation's closure from the package cache into
+.Pa /data/nix ,
+makes it the first of the system profile, and builds the image
+.Pa /data/nixos/root.ext2
+that starts it, with the nix-init program that
+.Ql make ARCH=x86_64 nix-init
+builds:
+.Bd -literal -offset indent
+sh nix/boot/stage.sh nix-init GENERATION /data --from http://MAC:8093
+.Ed
+.Pp
+It refuses a data partition that has an image already, since the image keeps
+the system's
+.Pa /etc ,
+.Pa /var
+and
+.Pa /root
+once it has booted.
+Then the candidate is made to boot the image, with the GNU root's kernel as
+the fallback and the GNU root as the default until the image has proved
+itself:
+.Bd -literal -offset indent
+bootctl fallback
+bootctl env saved_entry fallback
+bootctl image SPEC:/nixos/root.ext2
+bootctl trial candidate
+reboot
+.Ed
+.Pp
+SPEC names the data partition, as
+.Xr bootctl 8
+describes.
+The image's first boot runs its checks
+.Pq Xr rach2-generation 8 ;
+once
+.Ql rach2-generation status
+says
+.Ql healthy
+for the running generation,
+.Ql rach2-bootctl commit
+makes the image the default.
+Until then every boot but the trial starts the GNU root, and so does the
+boot after a trial that did not pass.
+.Pp
+The accounts of the NixOS system are those its configuration declares, and
+their homes are on the data partition,
+.Pa /data/home ,
+which both systems see.
+An account moves from the GNU root by being declared in the configuration,
+and its home by
+.Ql cp -a /home/NAME /data/home/NAME
+on the GNU root and
+.Ql chown -R NAME: /home/NAME
+on the NixOS system, which numbers its accounts itself.
+.Pp
+The root is the image, which keeps what is changed on it, or, with
+.Va rach2.root.inMemory ,
+a tmpfs made again at each boot, into which the image gives only the records
+of generations and the paths that
+.Va rach2.root.keep
+names; the store and the homes are the data partition's either way.
+.Xr recovery 7
+says how to switch, roll back and mend the NixOS system.
 .Sh EXIT STATUS
 The exit status is 0 when the disk contains the installed system,
 for an update, when the new root is on disk and armed for a trial boot,
@@ -1042,5 +1117,7 @@ The RAM root has no room for the 1 GiB update image.
 .Xr e2fsck 8 ,
 .Xr growroot 8 ,
 .Xr mke2fs 8 ,
+.Xr nix-init 8 ,
+.Xr rach2-generation 8 ,
 .Xr reflash 8 ,
 .Xr resize2fs 8

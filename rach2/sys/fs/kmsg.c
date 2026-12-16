@@ -227,7 +227,8 @@ int32_t kmsg_writev(const struct kernel_iovec *iov, int count)
     if (!line) {
         return -ENOMEM;
     }
-    for (i = 0, len = 0; i < count; i++) {
+    len = 0;
+    for (i = 0; i < count; i++) {
         uint32_t n = (uint32_t)iov[i].iov_len;
 
         if (copy_from_user(line + len, (const void __user *)iov[i].iov_base, n) != 0) {
