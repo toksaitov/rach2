@@ -1555,7 +1555,7 @@ int procfs_hides(const struct synth_view *v, int pid, uint32_t least, int use_re
 }
 
 /** No model descriptor has a proc link inode. */
-uint32_t procfs_fd_link_ino(const struct vpath *vp, int id)
+uint64_t procfs_fd_link_ino(const struct vpath *vp, int id)
 {
     (void)vp;
     (void)id;
@@ -1665,7 +1665,7 @@ int procfs_readlink_exe(int pid, char *buf, int cap)
 }
 
 /** The inode number of a /proc/PID directory, which no row reads: 0. */
-uint32_t procfs_ino_node(const struct vpath *vp, int id)
+uint64_t procfs_ino_node(const struct vpath *vp, int id)
 {
     (void)vp;
     (void)id;
@@ -1813,7 +1813,7 @@ int procfs_fd_writable(struct fd_entry *e)
 }
 
 /** No row's descriptor is a /proc file: 0. */
-uint32_t procfs_fd_ino(struct fd_entry *e)
+uint64_t procfs_fd_ino(struct fd_entry *e)
 {
     (void)e;
     return 0;
