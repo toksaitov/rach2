@@ -276,17 +276,21 @@ icon themes again, whose directories' times do not change in a Nix store.
  static GtkWidget *
  garcon_gtk_menu_load_icon (const gchar *icon_name)
  {
-@@ -1147,6 +1166,14 @@
+@@ -1147,6 +1166,18 @@
      {
        menu->priv->menu = g_object_ref (garcon_menu);
        g_object_weak_ref (G_OBJECT (menu->priv->menu), garcon_gtk_menu_load_cancel, menu);
 +
 +      /* once for a GarconMenu and for as long as it lives, since it may
-+       * change while no GarconGtkMenu shows it */
++       * change while no GarconGtkMenu shows it; and now, for what changed
++       * before it was there */
 +      if (g_signal_handler_find (menu->priv->menu, G_SIGNAL_MATCH_FUNC, 0, 0, NULL,
 +                                 garcon_gtk_menu_refresh_icons, NULL) == 0)
-+        g_signal_connect (menu->priv->menu, "reload-required",
-+                          G_CALLBACK (garcon_gtk_menu_refresh_icons), NULL);
++        {
++          g_signal_connect (menu->priv->menu, "reload-required",
++                            G_CALLBACK (garcon_gtk_menu_refresh_icons), NULL);
++          garcon_gtk_menu_refresh_icons (menu->priv->menu);
++        }
 +
        g_signal_connect_object (menu->priv->menu, "reload-required",
                                 G_CALLBACK (garcon_gtk_menu_reload), menu, G_CONNECT_SWAPPED);
