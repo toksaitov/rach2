@@ -4294,6 +4294,7 @@ static int32_t synth_open(const struct vpath *vp, int flags)
     case VNODE_PROC_AUDIO:
     case VNODE_PROC_USB:
     case VNODE_PROC_FILESYSTEMS:
+    case VNODE_PROC_DEVICES:
     case VNODE_PROC_IRQ_FILE:
     case VNODE_PROC_INTERRUPTS:
     case VNODE_PROC_CONSOLE:
@@ -11576,6 +11577,8 @@ static int32_t synth_stat_node(const struct vpath *vp, struct kstat *kst, int fo
         return synth_proc_stat(kst, procfs_ino_loop());
     case VNODE_PROC_FILESYSTEMS:
         return synth_proc_stat(kst, procfs_ino_filesystems());
+    case VNODE_PROC_DEVICES:
+        return synth_proc_stat(kst, procfs_ino_devices());
     case VNODE_PROC_INTERRUPTS:
         return synth_proc_stat(kst, procfs_ino_interrupts());
     case VNODE_PROC_CONSOLE:
@@ -23180,7 +23183,8 @@ static const struct {
                           {"console", procfs_ino_console, DT_REG},
                           {"audio", procfs_ino_audio, DT_REG},
                           {"interrupts", procfs_ino_interrupts, DT_REG},
-                          {"filesystems", procfs_ino_filesystems, DT_REG}};
+                          {"filesystems", procfs_ino_filesystems, DT_REG},
+                          {"devices", procfs_ino_devices, DT_REG}};
 
 /**
  * List /proc/asound, `card` -1, whose cards file is there always and a

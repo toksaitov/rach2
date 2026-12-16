@@ -2284,6 +2284,11 @@ uint32_t procfs_ino_console(void)
 }
 
 /** The inode number of /proc/filesystems, which no row reads: 0. */
+uint32_t procfs_ino_devices(void)
+{
+    return 0;
+}
+
 uint32_t procfs_ino_filesystems(void)
 {
     return 0;
