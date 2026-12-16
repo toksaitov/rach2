@@ -133,7 +133,8 @@ def check(machine, work):
     machine.do("curl -fsS http://allowed.tailnet.test/ | grep -Fx 'hello from the tailnet'")
     if machine.direct:
         transport = machine.do("tailscale ping --c=20 --until-direct=true allowed.tailnet.test")
-        require("via 10.0.2.2:" in transport, transport)
+        endpoint = rf" via (?:\[[^\]]+\]|[0-9.]+):{machine.udp_port}\b"
+        require(re.search(endpoint, transport), transport)
         output(TAILNET, "ask", str(admin), "/stop-relay")
         print("tailscale-installed: relay closed", flush=True)
     else:
@@ -247,10 +248,12 @@ def main():
             disk = generations.build_disk(work, gens, "installed")
         print("tailscale-installed: prepared disk", flush=True)
         command = [TAILNET, "serve", work, "0", "0", "0", "0", "0"]
+        udp_port = 0
         if direct:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
                 udp.bind(("127.0.0.1", 0))
-                command.append(str(udp.getsockname()[1]))
+                udp_port = udp.getsockname()[1]
+                command.append(str(udp_port))
         with (work / "tailnet.log").open("w+") as log:
             fixture = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=log, text=True,
                                        env=dict(os.environ, RACH2_TAILNET_MAGICDNS="1"))
@@ -260,6 +263,7 @@ def main():
                 machine = Machine(work, disk, gens, None)
                 machine.ports = [int(port) for port in (work / "ports").read_text().split()]
                 machine.direct = direct
+                machine.udp_port = udp_port
                 machine.gnu = case == "gnu"
                 if machine.gnu:
                     check_gnu(machine, work)
