@@ -126,26 +126,57 @@ static void close_ring(struct ring *r)
 }
 
 /** Check that an entry refused before it runs ends its batch, counted, on
- * a ring without IORING_SETUP_SUBMIT_ALL, and ends none on a ring with it. */
+ * a ring without IORING_SETUP_SUBMIT_ALL, and ends none on a ring with it:
+ * an unknown operation, and a sync and a poll of an open file each with a
+ * field its operation does not take. */
 static void refused_entries(void)
 {
+    static const struct {
+        const char *what;
+        uint8_t opcode;
+        uint64_t addr;
+        uint32_t len, op_flags;
+        int result;
+    } bad[] = {
+        {"unknown operation", 255, 0, 0, 0, -EOPNOTSUPP},
+        {"sync with an address", URING_OP_FSYNC, 1, 0, 0, -EINVAL},
+        {"poll with a length", URING_OP_POLL_ADD, 0, 1, POLLIN, -EINVAL},
+    };
+    struct uring_sqe sqe;
     struct ring r;
+    char what[96];
+    unsigned i;
+    int file = open("/refused", O_CREAT | O_TRUNC | O_RDWR, 0600);
 
-    open_ring(&r, 4);
-    put(&r, 255, 18);
-    put(&r, 0, 19);
-    require(enter(&r, 2, 0) == 1 && *r.sq_head == 1, "refused entry ends the batch");
-    get(&r, 18, -EOPNOTSUPP);
-    require(enter(&r, 1, 0) == 1 && *r.sq_head == 2, "submit after a refused entry");
-    get(&r, 19, 0);
-    close_ring(&r);
-    open_ring_with(&r, 4, URING_SETUP_SUBMIT_ALL);
-    put(&r, 255, 20);
-    put(&r, 0, 21);
-    require(enter(&r, 2, 0) == 2 && *r.sq_head == 2, "submit all past a refused entry");
-    get(&r, 20, -EOPNOTSUPP);
-    get(&r, 21, 0);
-    close_ring(&r);
+    require(file >= 0, "open a file for refused entries");
+    for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        memset(&sqe, 0, sizeof(sqe));
+        sqe.opcode = bad[i].opcode;
+        sqe.fd = file;
+        sqe.addr = bad[i].addr;
+        sqe.len = bad[i].len;
+        sqe.op_flags = bad[i].op_flags;
+        sqe.user_data = 18;
+        open_ring(&r, 4);
+        push(&r, &sqe, 0);
+        put(&r, 0, 19);
+        snprintf(what, sizeof(what), "%s ends the batch", bad[i].what);
+        require(enter(&r, 2, 0) == 1 && *r.sq_head == 1, what);
+        get(&r, 18, bad[i].result);
+        require(enter(&r, 1, 0) == 1 && *r.sq_head == 2, "submit after a refused entry");
+        get(&r, 19, 0);
+        close_ring(&r);
+        open_ring_with(&r, 4, URING_SETUP_SUBMIT_ALL);
+        sqe.user_data = 20;
+        push(&r, &sqe, 0);
+        put(&r, 0, 21);
+        snprintf(what, sizeof(what), "%s ends no batch with SUBMIT_ALL", bad[i].what);
+        require(enter(&r, 2, 0) == 2 && *r.sq_head == 2, what);
+        get(&r, 20, bad[i].result);
+        get(&r, 21, 0);
+        close_ring(&r);
+    }
+    require(close(file) == 0 && unlink("/refused") == 0, "remove the file of refused entries");
 }
 
 /** Check ABI layout, validation, back pressure and ring wraparound. */
