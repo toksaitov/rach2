@@ -1,0 +1,79 @@
+#!/usr/bin/python3
+# Give the desktop the wallpaper settings that Xfce's Desktop settings save.
+# In xfdesktop 4.20.1 the settings window saves them under the name of the
+# monitor's model and the desktop draws from those under the name of its
+# connector, so a choice changes nothing on the screen. This copies each
+# change from the first name to the second until the session ends; the
+# session's autostart runs it.
+"""rach2-wallpaper-sync: carry the wallpaper chosen to the monitor's connector."""
+
+import re
+import sys
+import warnings
+
+import gi
+
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, Gio, GLib  # noqa: E402
+
+XFCONF = ("org.xfce.Xfconf", "/org/xfce/Xfconf", "org.xfce.Xfconf")
+CHANNEL = "xfce4-desktop"
+SETTING = re.compile(r"/backdrop/screen0/monitor(.+)/(workspace\d+/.+)")
+
+
+def monitors(display):
+    """Return, for each monitor, the name the settings window saves under,
+    its model without blanks or its number when it has none, and the name of
+    its connector."""
+    found = []
+    for i in range(display.get_n_monitors()):
+        model = display.get_monitor(i).get_model()
+        saved = str(i) if model is None else re.sub(r"[ \t]", "", model)
+        # GTK 3 gives the connector by this deprecated call alone.
+        found.append((saved, display.get_default_screen().get_monitor_plug_name(i)))
+    return found
+
+
+def changed(bus, _sender, _path, _interface, _signal, args, display):
+    """Copy a setting saved under a model to each monitor of that model,
+    since the settings window saves two alike under one name."""
+    setting = SETTING.fullmatch(args.get_child_value(1).get_string())
+    if setting is None:
+        return
+    known = monitors(display)
+    if setting[1] in [connector for _saved, connector in known]:
+        return
+    for saved, connector in known:
+        if saved == setting[1] and connector:
+            name = GLib.Variant("s", "/backdrop/screen0/monitor%s/%s" % (connector, setting[2]))
+            bus.call(*XFCONF, "SetProperty",
+                     GLib.Variant.new_tuple(args.get_child_value(0), name, args.get_child_value(2)),
+                     None, Gio.DBusCallFlags.NONE, -1, None, answered)
+
+
+def answered(bus, result):
+    """Report a setting that xfconfd refused."""
+    try:
+        bus.call_finish(result)
+    except GLib.Error as e:
+        print("rach2-wallpaper-sync: xfconf: %s" % e.message, file=sys.stderr, flush=True)
+
+
+def main():
+    """Follow the settings until the session ends."""
+    warnings.simplefilter("ignore", DeprecationWarning)
+    Gdk.set_allowed_backends("wayland")
+    Gdk.init_check([])
+    display = Gdk.Display.get_default()
+    if display is None:
+        print("rach2-wallpaper-sync: no Wayland display", file=sys.stderr)
+        return 1
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    bus.signal_subscribe(XFCONF[0], XFCONF[2], "PropertyChanged", XFCONF[1], CHANNEL,
+                         Gio.DBusSignalFlags.NONE, changed, display)
+    GLib.MainLoop().run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
