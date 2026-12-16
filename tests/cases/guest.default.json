@@ -5,7 +5,7 @@
   "cases": [
     {
       "case_id": "guest.default.conntrackprobe",
-      "behavior": "IPv4 and IPv6 UDP exchanges and an IPv4 TCP handshake create connections with replies. Deletion takes a tuple and ID, and each network namespace sees its own records.",
+      "behavior": "IPv4 and IPv6 UDP exchanges and an IPv4 TCP handshake create connections with replies. Deletion takes a tuple and any ID given with it, and each network namespace sees its own records.",
       "units": ["default", "conntrackprobe"],
       "domain": "guest",
       "architectures": ["i686", "x86_64"],
@@ -45,8 +45,8 @@
         {"assertion_id": "create", "checks": "A successful batch creates a table visible in a dump.", "source": "program"},
         {"assertion_id": "rollback", "checks": "Deletion followed by a second deletion in one batch preserves the table and generation.", "source": "program"},
         {"assertion_id": "policy", "checks": "An IPv4 input chain drops loopback datagrams under policy drop and delivers them under policy accept.", "source": "program"},
-        {"assertion_id": "rule", "checks": "A rule to drop packets to 127.0.0.1 is echoed and dumped with a handle, takes effect, and stops matching after deletion.", "source": "program"},
-        {"assertion_id": "delete", "checks": "A committed deletion removes the table and advances the generation.", "source": "program"}
+        {"assertion_id": "rule", "checks": "A rule to drop packets to 127.0.0.1 is echoed and dumped with a handle, drops them while a datagram to 127.0.0.2 arrives, and stops matching after deletion.", "source": "program"},
+        {"assertion_id": "delete", "checks": "A committed deletion removes the table and advances the generation read just before it.", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},
@@ -72,8 +72,38 @@
       "requirements": {"host_api": "c", "tools": [], "features": {}, "qemu": {"kernel": "kernel", "initrd": "test-image", "disks": [], "cpu": "max", "processors": 1, "memory_bytes": 134217728, "firmware": "direct", "devices": ["virtio-net-pci"], "boot_options": []}},
       "execution": {"program": "nftprobe", "stdin": null, "role": "ordinary", "privileges": "root", "isolation": [], "children": "none", "cleanup": "remove the test table and close its socket"},
       "assertions": [
-        {"assertion_id": "udp-translation", "checks": "An output NAT rule redirects a UDP port, masquerade chooses the source address, and the reply binding restores both endpoints even after the rules are removed.", "source": "program"},
+        {"assertion_id": "udp-translation", "checks": "An output NAT rule redirects a UDP port and leaves another port alone, masquerade chooses the source address, and the reply binding restores both endpoints even after the rules are removed.", "source": "program"},
         {"assertion_id": "icmp-quote", "checks": "An ICMP port-unreachable error returns to the original sender and quotes the original source address and destination port.", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 120000000, "ceiling_us": 600000000}, "stages": {"boot": {"floor_us": 1000000, "initial_us": 60000000, "ceiling_us": 300000000}}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 268435456, "disk_bytes": 0, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nftprobe", "node": "tests/nftprobe", "per_architecture": true},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "etude-guest", "node": "tools/etude/guest/etude-guest", "per_architecture": true},
+        {"name": "test-image", "node": "images/test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "none", "class": "network", "reason": "the probe needs a fresh ruleset without another firewall manager"}
+    },
+    {
+      "case_id": "guest.default.nftprobe-sets",
+      "behavior": "A request about a chain, set, element or map reaches the one it names, or is refused without changing another.",
+      "units": ["default", "nftprobe-sets"],
+      "domain": "guest",
+      "architectures": ["i686", "x86_64"],
+      "workload": {"arguments": ["sets"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}, "qemu": {"kernel": "kernel", "initrd": "test-image", "disks": [], "cpu": "max", "processors": 1, "memory_bytes": 134217728, "firmware": "direct", "devices": ["virtio-net-pci"], "boot_options": []}},
+      "execution": {"program": "nftprobe", "stdin": null, "role": "ordinary", "privileges": "root", "isolation": [], "children": "none", "cleanup": "remove the test table and close its socket"},
+      "assertions": [
+        {"assertion_id": "chain-name", "checks": "A rule deletion whose chain name lacks its NUL is EINVAL, and one that names its rule by a batch ID alone is EOPNOTSUPP; the chain keeps its rule after both.", "source": "program"},
+        {"assertion_id": "set-id", "checks": "Two sets of one ID in a batch are EEXIST and neither is made. An element that names one set and carries the ID of another goes to the set it names.", "source": "program"},
+        {"assertion_id": "element-get", "checks": "A request for one element of a set of two is answered with that element alone, and for an absent key with ENOENT.", "source": "program"},
+        {"assertion_id": "map-jump", "checks": "Deleting a chain to which an unused verdict map jumps is ENOENT, and succeeds in a batch that also removes the element.", "source": "program"},
+        {"assertion_id": "set-size", "checks": "The largest set definition the kernel accepts, 1408 bytes of attributes without flags or key type, is listed.", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},
