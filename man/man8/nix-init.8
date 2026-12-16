@@ -156,6 +156,8 @@ or
 part.
 The file has less than 8192 bytes, and every line is judged before anything
 is mounted.
+The configuration that asks for the root in memory is refused when it would
+make a longer file or name a path that cannot be kept.
 .Pp
 .Nm
 mounts a tmpfs of that size, makes it the root with

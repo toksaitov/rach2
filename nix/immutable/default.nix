@@ -13,8 +13,23 @@
 }:
 let
   cfg = config.rach2.root;
-  plain = p: lib.hasPrefix "/" p && builtins.match "(/[A-Za-z0-9_+=,:@%-][A-Za-z0-9._+=,:@%-]*)+" p != null;
-  kept = lib.unique (cfg.keep.directories ++ cfg.keep.files);
+  plain =
+    p: lib.hasPrefix "/" p && builtins.match "(/[A-Za-z0-9_+=,:@%-][A-Za-z0-9._+=,:@%-]*)+" p != null;
+  directories = lib.unique cfg.keep.directories;
+  files = lib.unique cfg.keep.files;
+  kept = lib.unique (directories ++ files);
+  records = [ "/etc/rach2" ]; # kept without being named
+  # The mounts that nix-init makes before it binds what is kept.
+  mounts = [
+    "/proc"
+    "/sys"
+    "/dev"
+    "/image"
+  ];
+  within = p: top: lib.hasPrefix (top + "/") (p + "/");
+  rootFile = lib.concatMapStrings (l: l + "\n") (
+    [ "size=${cfg.size}" ] ++ map (p: "dir " + p) directories ++ map (p: "file " + p) files
+  );
 in
 {
   options.rach2.root = {
@@ -79,15 +94,7 @@ in
     })
     (lib.mkIf cfg.inMemory {
       system.systemBuilderCommands = ''
-        cp ${
-          builtins.toFile "rach2-root" (
-            lib.concatMapStrings (l: l + "\n") (
-              [ "size=${cfg.size}" ]
-              ++ map (p: "dir " + p) (lib.unique cfg.keep.directories)
-              ++ map (p: "file " + p) (lib.unique cfg.keep.files)
-            )
-          )
-        } $out/rach2-root
+        cp ${builtins.toFile "rach2-root" rootFile} $out/rach2-root
       '';
       # /etc/rach2 is kept for the records, and the configuration puts files of
       # its own there: what is neither goes, before /etc is set up, but for the
@@ -167,6 +174,23 @@ in
         {
           assertion = lib.all plain kept && lib.all (p: lib.stringLength p < 256) kept;
           message = "rach2.root.keep takes absolute paths of letters, digits and ._+=,:@%-";
+        }
+        # What nix-init would stop at, with a restart, at every boot: its
+        # ROOT_FILE_MAX, a file where it makes a directory or the reverse, and
+        # a path in a mount that it makes itself (utils/nix-init/nix-init.c).
+        {
+          assertion = lib.stringLength rootFile < 8192;
+          message = "rach2.root.keep names too many paths: nix-init takes 8191 bytes of them, with a word and a newline for each, and these are ${toString (lib.stringLength rootFile)}";
+        }
+        {
+          assertion = lib.all (
+            f: !lib.any (p: within p f) (records ++ directories ++ lib.remove f files)
+          ) files;
+          message = "rach2.root.keep.files names a path that is also a directory to keep, or has one to keep below it";
+        }
+        {
+          assertion = !lib.any (p: p == "/data" || lib.any (within p) mounts) kept;
+          message = "rach2.root.keep takes no path in /proc, /sys, /dev or /image, and not /data, which nix-init mounts";
         }
       ];
     })
