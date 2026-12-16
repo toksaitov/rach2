@@ -548,7 +548,75 @@ static const char *find_font(void)
     return "/usr/share/term/unifont.font";
 }
 
-/** Serve connections until the user logs out or a signal ends it. */
+/** Handle one signal and return its RDP_BYE_* reason, or zero to keep serving. */
+static int session_signal(struct session *s, int sfd)
+{
+    struct signalfd_siginfo sig;
+
+    if (read(sfd, &sig, sizeof(sig)) != sizeof(sig))
+        return 0;
+    if (sig.ssi_signo != SIGCHLD)
+        return RDP_BYE_CLOSED;
+    rdp_files_reap(&s->files);
+    return s->desktop ? s->desktop->ops->children(s->desktop) : 0;
+}
+
+/**
+ * Get the launcher status after Wayland closes. The compositor closes its
+ * clients before it exits, and the session bus still has to pass on its
+ * status. A Wayland failure may also leave the compositor running.
+ */
+static int wait_desktop(struct session *s, int sfd)
+{
+    struct itimerspec limit = {.it_value.tv_sec = 1};
+    struct pollfd p[2] = {{.fd = sfd, .events = POLLIN}, {.events = POLLIN}};
+    int reason = s->desktop->ops->children(s->desktop);
+    int ready;
+
+    if (reason)
+        return reason;
+    p[1].fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);
+    if (p[1].fd < 0)
+        return RDP_BYE_ERROR;
+    if (timerfd_settime(p[1].fd, 0, &limit, NULL) == 0) {
+        for (;;) {
+            ready = poll(p, 2, -1);
+            if (ready < 0 && errno == EINTR)
+                continue;
+            if (ready <= 0)
+                break;
+            if (p[0].revents & POLLIN)
+                reason = session_signal(s, sfd);
+            if (reason || p[1].revents || !(p[0].revents & POLLIN))
+                break;
+        }
+    }
+    close(p[1].fd);
+    return reason ? reason : RDP_BYE_ERROR;
+}
+
+/** Dispatch capture events and return the RDP_BYE_* reason on failure. */
+static int capture_io(struct session *s, int sfd)
+{
+    int bits = s->cap->ops->dispatch(s->cap);
+
+    if (bits < 0) {
+        int reason = RDP_BYE_ERROR;
+
+        if (s->desktop && (bits == -EPIPE || bits == -ECONNRESET))
+            reason = wait_desktop(s, sfd);
+        if (reason == RDP_BYE_ERROR)
+            fprintf(stderr, "rdp-session: capture: %s\n", strerror(-bits));
+        return reason;
+    }
+    if (bits & RDP_CAPTURE_CURSOR)
+        send_cursor(s);
+    if (bits & RDP_CAPTURE_FRAME)
+        send_frame(s);
+    return 0;
+}
+
+/** Serve connections and return the RDP_BYE_* reason the session ends. */
 static int serve(struct session *s, int sfd)
 {
     for (;;) {
@@ -571,18 +639,13 @@ static int serve(struct session *s, int sfd)
         if (poll(p, (nfds_t)(s->conn >= 0 ? n : n - 1), s->clip_out ? 1000 : -1) < 0) {
             if (errno == EINTR)
                 continue;
-            return 1;
+            return RDP_BYE_ERROR;
         }
         if (p[3].revents) {
-            struct signalfd_siginfo sig;
+            int reason = session_signal(s, sfd);
 
-            if (read(sfd, &sig, sizeof(sig)) == sizeof(sig)) {
-                if (sig.ssi_signo != SIGCHLD)
-                    return 0;
-                rdp_files_reap(&s->files);
-                if (s->desktop && s->desktop->ops->children(s->desktop))
-                    return 0;
-            }
+            if (reason)
+                return reason;
         }
         if (s->conn >= 0 && p[5].revents) {
             /* Input first, then frames: the pointer and keys are served at once. */
@@ -597,8 +660,7 @@ static int serve(struct session *s, int sfd)
                 }
                 if (conn_message(s, &msg)) {
                     rdp_msg_close_fds(&msg);
-                    drop_conn(s, RDP_BYE_LOGOUT);
-                    return 0;
+                    return RDP_BYE_LOGOUT;
                 }
                 rdp_msg_close_fds(&msg);
                 if (!(poll(&p[5], 1, 0) > 0 && (p[5].revents & POLLIN)))
@@ -606,16 +668,10 @@ static int serve(struct session *s, int sfd)
             }
         }
         if (p[1].revents) {
-            int bits = s->cap->ops->dispatch(s->cap);
+            int reason = capture_io(s, sfd);
 
-            if (bits < 0) {
-                fprintf(stderr, "rdp-session: capture: %s\n", strerror(-bits));
-                return 1;
-            }
-            if (bits & RDP_CAPTURE_CURSOR)
-                send_cursor(s);
-            if (bits & RDP_CAPTURE_FRAME)
-                send_frame(s);
+            if (reason)
+                return reason;
         }
         if (p[2].revents)
             send_audio(s);
@@ -624,8 +680,12 @@ static int serve(struct session *s, int sfd)
             if (s->desk)
                 update_audio(s);
         }
-        if (s->desktop && desktop_io(s) < 0)
-            return 1;
+        if (s->desktop) {
+            int err = desktop_io(s);
+
+            if (err < 0)
+                return err == -EPIPE ? wait_desktop(s, sfd) : RDP_BYE_ERROR;
+        }
     }
 }
 
@@ -637,7 +697,7 @@ int main(int argc, char **argv)
     struct passwd *pw = getpwuid(getuid());
     char size[32];
     sigset_t mask;
-    int o, sfd, rc;
+    int o, sfd, rc, reason;
 
     while ((o = getopt(argc, argv, "d:")) != -1) {
         if (o == 'd')
@@ -680,9 +740,9 @@ int main(int argc, char **argv)
             return 1;
     }
     fprintf(stderr, "rdp-session: the desktop of %s is up\n", pw ? pw->pw_name : "?");
-    rc = serve(&s, sfd);
+    reason = serve(&s, sfd);
     fprintf(stderr, "rdp-session: the desktop of %s ends\n", pw ? pw->pw_name : "?");
-    drop_conn(&s, rc ? RDP_BYE_ERROR : RDP_BYE_LOGOUT);
+    drop_conn(&s, reason);
     rdp_files_stop(&s.files);
     if (s.desktop) {
         s.desktop->ops->close(s.desktop);
@@ -690,5 +750,5 @@ int main(int argc, char **argv)
         memdesk_free(s.desk);
         s.cap->ops->close(s.cap);
     }
-    return rc;
+    return reason == RDP_BYE_ERROR;
 }

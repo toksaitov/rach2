@@ -15,6 +15,7 @@ struct rdp_desktop;
 struct rdp_desktop_ops {
     void (*close)(struct rdp_desktop *);
     int (*dispatch)(struct rdp_desktop *);
+    /* Service child exits and return the launcher's RDP_BYE_* reason, or zero while it runs. */
     int (*children)(struct rdp_desktop *);
     void (*layout)(struct rdp_desktop *, const char *);
     void (*key)(struct rdp_desktop *, unsigned, int);
