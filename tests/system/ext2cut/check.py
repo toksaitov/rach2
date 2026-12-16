@@ -27,7 +27,7 @@ the cuts.
 
 Usage: python3 -I tests/system/ext2cut/check.py --list
        python3 -I tests/system/ext2cut/check.py [--keep] [--patient]
-           [--kernel FILE] [--seed S] [--jobs N] [--words WORDS]
+           [--kernel FILE] [--seed S] [--jobs N] [--kills] [--words WORDS]
            [--shape KEY=VALUE] CASE ...
 
 The cases run in order; `--list` names them. Each prints `ext2cut: CASE:
@@ -36,7 +36,8 @@ failed case's directory is kept, with the console, the log, the volume before
 and after, the notes and the case's words and shape, from which `replay.py
 --seed S DIR` cuts again; `--keep` keeps the others too. `--kernel` boots
 another kernel than the build's. `--seed` draws the load's operations and the
-cuts, 6315 unless given; `--jobs` is the replay's processes, 4 unless given.
+cuts, 6315 unless given; `--jobs` is the replay's processes, 4 unless given;
+`--kills` adds a cut after each write that keeps every write before it.
 `--words` adds the kernel's arguments of the load, which take the place of the
 case's own, and `--shape` changes one key of the shape, as `--shape queue=4`
 or `--shape bus=ahci`. A machine that says nothing for SILENCE seconds fails
@@ -229,7 +230,7 @@ def boot(work, kernel, words, shape, patient):
                     notes.write("synced %s %s %s %s %d\n"
                                 % (word[2], inside(word[3]), word[4], word[5], size))
                     notes.flush()
-                elif word[1] in ("change", "move") and len(word) in (3, 4):
+                elif word[1] in ("change", "move", "dirmove") and len(word) in (3, 4):
                     size = os.stat(log).st_size
                     notes.write("%s %s %d\n"
                                 % (word[1], " ".join(inside(w) for w in word[2:]), size))
@@ -250,7 +251,7 @@ def boot(work, kernel, words, shape, patient):
     return said
 
 
-def run_case(name, work, kernel, seed, patient, more, changes, jobs):
+def run_case(name, work, kernel, seed, patient, more, changes, jobs, kills):
     """Run case `name` in the directory `work`, with the kernel's arguments
     `more` added and the shape's `changes` made; raise Failed on a fault."""
     words, own = CASES[name]
@@ -274,7 +275,8 @@ def run_case(name, work, kernel, seed, patient, more, changes, jobs):
     with open(os.path.join(work, "replay.out"), "w") as out:
         # Its own group, so that an end of this script ends its pool too.
         p = subprocess.Popen([sys.executable, "-B", "-I", os.path.join(HERE, "replay.py"),
-                              "--seed", str(seed), "--jobs", str(jobs), work],
+                              "--seed", str(seed), "--jobs", str(jobs)]
+                             + (["--kills"] if kills else []) + [work],
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              start_new_session=True)
         try:
@@ -371,6 +373,7 @@ def main(argv):
     more = ""
     changes = {}
     jobs = 4
+    kills = False
     args = list(argv)
     while args and args[0].startswith("--"):
         opt = args.pop(0)
@@ -389,6 +392,8 @@ def main(argv):
             more += " " + args.pop(0)
         elif opt == "--jobs":
             jobs = int(args.pop(0))
+        elif opt == "--kills":
+            kills = True
         elif opt == "--shape":
             key, _, value = args.pop(0).partition("=")
             if key not in SHAPE:
@@ -400,7 +405,8 @@ def main(argv):
             break
     if not args or any(a not in CASES for a in args):
         print("usage: check.py [--keep] [--patient] [--kernel FILE] [--seed S] [--jobs N]\n"
-              "           [--words WORDS] [--shape KEY=VALUE] CASE ...", file=sys.stderr)
+              "           [--kills] [--words WORDS] [--shape KEY=VALUE] CASE ...",
+              file=sys.stderr)
         return 2
     for path in (kernel, ROOT):
         if not os.path.isfile(path):
@@ -412,7 +418,7 @@ def main(argv):
     for name in args:
         work = tempfile.mkdtemp(prefix="rach2-ext2cut-%s." % name, dir=scratch)
         try:
-            run_case(name, work, kernel, seed, patient, more, changes, jobs)
+            run_case(name, work, kernel, seed, patient, more, changes, jobs, kills)
         except (Failed, OSError, subprocess.CalledProcessError) as why:
             print("ext2cut: %s: kept %s" % (name, work))
             print("ext2cut: %s: fail: %s" % (name, why), flush=True)
