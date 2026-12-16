@@ -81,7 +81,7 @@ Each line begins `measure: WORKLOAD:`. A time is given as its median, its 95th a
 
 ## Building
 
-`nix-build rdp/measure -o build/rdp-measure` builds it on the pinned nixpkgs, with its FreeRDP 3.34.0, for Linux or the Mac; it was built and tried on Linux. `make -C rdp/measure` builds it into `build/rdp/measure/` where `pkg-config` finds FreeRDP 3.
+`nix-build rdp/measure -o build/rdp-measure` builds it on the pinned nixpkgs, with its FreeRDP 3.34.0, for Linux or the Mac; it was built and tried on Linux. The Mac's condition variables cannot wait by the monotonic clock, so there `view.c` waits for the time that is left. `make -C rdp/measure` builds it into `build/rdp/measure/` where `pkg-config` finds FreeRDP 3.
 
 ## Limits
 
