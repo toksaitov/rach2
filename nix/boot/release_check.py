@@ -18,11 +18,11 @@ and native-deploy.
 With --real the cases run the same step with what a release gives a machine:
 the GNU root of `make machine`, on an AHCI disk, the NixOS system of the
 modules that tools/flow/machines names, as it is or with one of those in
-release/ beside this file, the commands, the units and the native cases that
-it names, and their deployment. testing.sh then runs the release's own build
-command in this tree, the copy of the system comes from this host's
-/nix/store, and only GitHub and the steps up to the GNU root's commit are made
-up. A system is built once for all cases.
+release/ beside this file, the commands, the units, the native cases and the
+workloads that it names, and the cases' deployment. testing.sh then runs the
+release's own build command in this tree, the copy of the system comes from
+this host's /nix/store, and only GitHub and the steps up to the GNU root's
+commit are made up. A system is built once for all cases.
 
 Usage: python3 -I nix/boot/release_check.py [--real] [--keep] [--patient] [CASE ...]
 
