@@ -72,20 +72,29 @@ struct graphics {
     /* Flow control. Frame ids go up by one a frame. */
     uint32_t frame_id;  /* the last sent */
     uint32_t acked_id;  /* the last the client acknowledged */
-    int acks_suspended; /* the client said it will acknowledge nothing */
+    int acks_suspended; /* the client said it will acknowledge nothing, and
+                           the transport's own figures stand in */
     int ever_acked;
     uint32_t in_flight_max; /* the limit now, CONN_MIN_IN_FLIGHT to CONN_MAX_IN_FLIGHT */
     uint64_t sent_ns[64];   /* when frame id % 64 went out */
     uint8_t sent_alone[64]; /* whether it went out with no other frame in flight */
     uint32_t sent_bytes[64]; /* its coded size */
-    uint64_t rtt_ns;        /* smoothed time from a frame to its acknowledgement */
-    uint64_t rtt_min_ns;    /* the least of frames sent alone, the link's best */
+    uint64_t rtt_ns;        /* smoothed time from a frame to its acknowledgement,
+                               or the transport's round trip while they are
+                               suspended */
+    uint64_t rtt_min_ns;    /* the least of frames sent alone, or of the
+                               transport's when idle, the link's best */
     uint64_t rtt_min_at;    /* when rtt_min_ns was measured; it ages out */
     uint64_t last_sent_ns;
     uint64_t last_ack_ns;
     uint64_t delay_ns; /* from frames to their answers, summed since the last report */
     uint32_t delays;   /* the frames in that sum, */
     uint32_t late;     /* and those far behind the link's best */
+    uint32_t retrans;  /* TCP's count of segments sent again, when last read */
+    uint64_t wait_ns;  /* since when bytes written to TCP wait unsent, 0 if none */
+    uint64_t wait_pos; /* the bytes TCP had been given by then */
+    uint64_t blocked_seen_ns; /* the tunnel's link.blocked_total_ns when last read */
+    int followed;      /* 1 + whether the tunnel's figures were read last, 0 before */
     uint32_t bitrate;    /* what H.264 aims for, bits a second */
     uint64_t bytes_sent; /* of frames, for the log */
     uint64_t frames_sent;
@@ -217,6 +226,7 @@ struct link {
     uint64_t since_ns;
     uint64_t blocked_ns; /* the time the line held as much as it should */
     uint64_t ticked_ns;
+    uint64_t blocked_total_ns; /* the same since the connection began */
     int was_blocked;
 };
 

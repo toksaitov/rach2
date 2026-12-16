@@ -319,6 +319,11 @@ The encoder that supplied a frame to the graphics pipeline.
 .It rdp-connection: Ar pid user : No frames: Ar figures
 The frames sent and given back unsent, the bytes, the smoothed round trip,
 the most frames in flight and the H.264 rate, every minute and at the end.
+.It rdp-connection: Ar pid user : No the client suspends its frame acknowledgements, at Ar rate No kbit/s
+.It rdp-connection: Ar pid user : No the client acknowledges its frames again, at Ar rate No kbit/s
+Until the client acknowledges its frames again, the rate follows the
+transport: TCP's round trip, retransmissions and unsent bytes, or the UDP
+tunnel's round trip and blocking.
 .It rdpd: connection Ar pid : No UDP offered: Ar reason
 .It rdpd: connection Ar pid : No TCP alone: Ar reason
 The choice for this connection, and what it rests on.
