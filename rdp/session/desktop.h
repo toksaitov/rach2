@@ -24,6 +24,7 @@ struct rdp_desktop_ops {
     void (*resize)(struct rdp_desktop *, unsigned, unsigned);
     void (*reset_input)(struct rdp_desktop *);
     const char *(*clipboard)(struct rdp_desktop *, size_t *);
+    void (*clip_offer)(struct rdp_desktop *);
     void (*paste)(struct rdp_desktop *, const char *, size_t);
     ssize_t (*audio)(struct rdp_desktop *, void *, size_t);
 };
