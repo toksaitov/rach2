@@ -309,14 +309,17 @@ static void desktop_resize(struct rdp_desktop *base, unsigned width, unsigned he
     }
 }
 
-/** Reap a resize helper and apply any request that replaced its size. */
+/** Report the launcher's RDP_BYE_* reason, or service resize helpers and return zero. */
 static int desktop_children(struct rdp_desktop *base)
 {
     struct desktop *d = (struct desktop *)base;
     siginfo_t info = {0};
 
-    if (waitid(P_PID, base->launcher, &info, WEXITED | WNOHANG | WNOWAIT) == 0 && info.si_pid)
-        return 1;
+    /* Keep the launcher for desktop_close(), which signals its process group. */
+    if (waitid(P_PID, base->launcher, &info, WEXITED | WNOHANG | WNOWAIT) < 0)
+        return RDP_BYE_ERROR;
+    if (info.si_pid)
+        return info.si_code == CLD_EXITED && info.si_status == 0 ? RDP_BYE_LOGOUT : RDP_BYE_ERROR;
     if (d->resizer > 0 && waitpid(d->resizer, NULL, WNOHANG) == d->resizer) {
         d->resizer = 0;
         if (d->width)

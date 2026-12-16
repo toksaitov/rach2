@@ -48,7 +48,8 @@ a client that loses its connection, or whose process is killed, finds the
 same desktop when it connects again, with the same unsaved work.
 A second connection of the same user takes the desktop, and the first ends
 with the reason that another connection took it.
-The session ends when the user logs out of the desktop.
+The session ends when the user logs out of the desktop, and the client
+receives the reason for the logoff.
 .Pp
 With
 .Fl S

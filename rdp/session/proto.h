@@ -249,7 +249,7 @@ struct rdp_msg_cursor {
 
 /* rdp_msg_bye.reason */
 enum rdp_bye_reason {
-    RDP_BYE_CLOSED = 1, /* the client went away */
+    RDP_BYE_CLOSED = 1, /* either side closed the connection */
     RDP_BYE_REPLACED,   /* another connection took the session */
     RDP_BYE_LOGOUT,     /* the user logged out of the desktop */
     RDP_BYE_ERROR,      /* something failed; see the log */
