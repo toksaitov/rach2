@@ -486,15 +486,10 @@ static int cg2_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags,
     if (opt && !cgroup_private_root(current_proc)) {
         nsdelegate = 1;
     }
+    /* The root's hold, which the unmount gives back through `put`. */
     cgroup_get(group);
     mnt->root = group->nodes;
     return 0;
-}
-
-/** Drop the mounted group's reference. */
-static void cg2_unmount(struct vfs_mount *mnt)
-{
-    cg2_put(mnt, mnt->root);
 }
 
 /** Change namespace delegation only from the initial namespace. */
@@ -657,7 +652,6 @@ void cgroup2_start(void)
     cg2_ops.statfs = cg2_statfs;
     cg2_ops.path = cg2_path;
     cg2_ops.remount = cg2_remount;
-    cg2_ops.unmount = cg2_unmount;
     cg2_ops.map = cg2_map;
     if (vfs_register_type(&cg2_type)) {
         k_panic("cgroup2: cannot register file system");
