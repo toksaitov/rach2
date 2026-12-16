@@ -7,13 +7,40 @@
 
 #include "capture.h"
 
+#ifdef RDP_HAVE_PIPEWIRE
+extern const struct rdp_capture_ops rdp_capture_pipewire;
+#endif
+
+#ifdef RDP_HAVE_WAYLAND
+extern const struct rdp_capture_ops rdp_capture_wayland;
+#endif
+
 /* The sources, by name. */
 static const struct rdp_capture_ops *const sources[] = {
     &rdp_capture_memory,
+#ifdef RDP_HAVE_PIPEWIRE
+    &rdp_capture_pipewire,
+#endif
+#ifdef RDP_HAVE_WAYLAND
+    &rdp_capture_wayland,
+#endif
     NULL,
 };
 
+#ifdef RDP_HAVE_ENCODERS
+extern const struct rdp_encoder_ops rdp_encoder_va_prime;
+extern const struct rdp_encoder_ops rdp_encoder_va_egl;
+extern const struct rdp_encoder_ops rdp_encoder_va_upload;
+extern const struct rdp_encoder_ops rdp_encoder_software;
+#endif
+
 const struct rdp_encoder_ops *const rdp_encoders[] = {
+#ifdef RDP_HAVE_ENCODERS
+    &rdp_encoder_va_prime,
+    &rdp_encoder_va_egl,
+    &rdp_encoder_va_upload,
+    &rdp_encoder_software,
+#endif
     NULL,
 };
 
