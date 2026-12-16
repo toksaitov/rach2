@@ -1,0 +1,1098 @@
+/*
+ * ops.c: the ext2cut load of every operation whose writes ext2 orders, run by
+ * several processes at once from a seed the console prints: files made,
+ * grown, overwritten, truncated and removed, with a pointer block at each
+ * level; renames in a directory and between two, over a file and over an
+ * empty directory; hard links; short and long symbolic links; extended
+ * attributes, among them a block shared by several files; O_TMPFILE files
+ * named later or never; files removed while open; with fsync, fdatasync, a
+ * directory's fsync and sync between, and, when asked, a nearly full volume
+ * and memory pressure that makes the cache write back by itself.
+ */
+
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/wait.h>
+#include <sys/xattr.h>
+#include <unistd.h>
+
+#include "cut.h"
+
+/* A file's bytes are records of RECORD bytes, each naming the file, the
+ * generation of its write and its own offset, as replay.py reads them. */
+#define RECORD   32
+/* A file's bytes lie below FLAT, or in the chunks of SLOT. */
+#define FLAT     65536
+#define NSLOT    3
+#define MAXOBJ   96
+#define MAXHELD  3
+#define MAXFILL  2048
+#define MAXSHARE 8
+#define NAREA    3
+
+/* The first chunk behind the single, the double and the triple indirect
+ * block, with blocks of 4 KiB. */
+static const long long SLOT[NSLOT] = {12, 12 + 1024, 12 + 1024 + 1024 * 1024};
+
+struct obj {
+    char kind;      /* 0 free, 'f' file, 'h' hard link, 'l' symlink, 'd' directory */
+    char name[40];  /* its name in its parent */
+    int parent;     /* the index of its 'd' parent, or -1 - its area */
+    unsigned id;    /* the number its name and its bytes carry */
+    unsigned gen;   /* the generation of its last write */
+    long long size; /* a file's size after its last change */
+    unsigned far;   /* the slots a file was written at, a bit each */
+    int target;     /* a hard link's file */
+    int synced;     /* the host holds its path to its synced state */
+};
+
+static struct obj obj[MAXOBJ];
+static char area[NAREA][32];
+static int held[MAXHELD] = {-1, -1, -1};
+static unsigned long long rng;
+static unsigned next_id = 1;
+static char who;
+static long procs, me, nfill[2], nshare;
+static unsigned char filled[2][MAXFILL];
+
+/** The next number of the process's generator, xorshift64*. */
+static unsigned long long draw(void)
+{
+    rng ^= rng >> 12;
+    rng ^= rng << 25;
+    rng ^= rng >> 27;
+    return rng * 2685821657736338717ULL;
+}
+
+/** A number from 0 to `n` - 1. */
+static long pick(long n)
+{
+    return n > 0 ? (long)(draw() % (unsigned long long)n) : 0;
+}
+
+/** Go on past `rc` < 0 when it is ENOSPC, the answer of a volume that is
+ * full or out of inodes, or one of `also`, 0 for none; fail on another.
+ * Return whether the call succeeded. */
+static int done(long rc, int also, const char *what)
+{
+    if (rc >= 0)
+        return 1;
+    require(errno == ENOSPC || (also && errno == also), what);
+    return 0;
+}
+
+/** The path of object `k`. */
+static void path(int k, char *buf, size_t size)
+{
+    if (obj[k].parent < 0) {
+        snprintf(buf, size, "%s/%s", area[-1 - obj[k].parent], obj[k].name);
+    } else {
+        char up[160];
+
+        path(obj[k].parent, up, sizeof(up));
+        snprintf(buf, size, "%s/%s", up, obj[k].name);
+    }
+}
+
+/** A free slot of the table, or -1. */
+static int fresh(void)
+{
+    int k;
+
+    for (k = 0; k < MAXOBJ; k++)
+        if (!obj[k].kind)
+            return k;
+    return -1;
+}
+
+/** A random object of kind `kind` for which `ok` holds, or -1. */
+static int any(char kind, int (*ok)(int))
+{
+    int k, n = 0, chosen = -1;
+
+    for (k = 0; k < MAXOBJ; k++)
+        if (obj[k].kind == kind && (!ok || ok(k)) && pick(++n) == 0)
+            chosen = k;
+    return chosen;
+}
+
+/** A parent for a new name: an area, or now and then a directory of ours. */
+static int place(void)
+{
+    int d = pick(4) == 0 ? any('d', NULL) : -1;
+
+    return d >= 0 ? d : -1 - (int)pick(NAREA);
+}
+
+/** Fill `buf` with the records of a write of `len` bytes at `at` of the file
+ * numbered `id`, generation `gen`. */
+static void records(char *buf, unsigned id, unsigned gen, long long at, long len)
+{
+    long k;
+
+    for (k = 0; k < len; k += RECORD) {
+        char line[RECORD + 8];
+        int n = snprintf(line, sizeof(line), "%c.%06x %04x %012llx", who, id & 0xFFFFFF,
+                         gen & 0xFFFF, at + k);
+
+        memset(buf + k, ' ', RECORD);
+        memcpy(buf + k, line, n);
+        buf[k + RECORD - 1] = '\n';
+    }
+}
+
+/** Write `len` bytes of records at `at` of the open file `fd`; return
+ * whether all went, ENOSPC answering no. */
+static int put_records(int fd, unsigned id, unsigned gen, long long at, long len)
+{
+    static char buf[FLAT];
+    long rc;
+
+    records(buf, id, gen, at, len);
+    rc = pwrite(fd, buf, len, at);
+    if (rc == len)
+        return 1;
+    require(rc >= 0 || errno == ENOSPC, "write records");
+    return 0;
+}
+
+/** Note the size of file `k` from its open `fd`, cut to whole records when a
+ * write stopped part way. */
+static void resize(int k, int fd)
+{
+    struct stat st;
+
+    require(fstat(fd, &st) == 0, "fstat");
+    if (st.st_size % RECORD) {
+        require(ftruncate(fd, st.st_size - st.st_size % RECORD) == 0, "cut a part record");
+        st.st_size -= st.st_size % RECORD;
+    }
+    obj[k].size = st.st_size;
+}
+
+/** A length of records, mostly short, now and then past the direct
+ * blocks. */
+static long length(void)
+{
+    switch (pick(4)) {
+    case 0:
+        return RECORD * (1 + pick(16));
+    case 1:
+        return RECORD * (1 + pick(128));
+    case 2:
+        return RECORD * (1 + pick(1024));
+    default:
+        return RECORD * (1 + pick(FLAT / RECORD));
+    }
+}
+
+/** The digest of file `k` from its open `fd`, over the chunks it may hold
+ * bytes in. */
+static unsigned long file_digest(int k, int fd)
+{
+    long long chunks[FLAT / CHUNK + NSLOT];
+    int n = 0, s;
+
+    for (n = 0; n < FLAT / CHUNK; n++)
+        chunks[n] = n;
+    for (s = 0; s < NSLOT; s++)
+        if (obj[k].far & (1u << s))
+            chunks[n++] = SLOT[s];
+    return digest(fd, obj[k].size, chunks, n);
+}
+
+/** fsync the directory `p`. */
+static void sync_path(const char *p)
+{
+    int fd = open(p, O_RDONLY | O_DIRECTORY);
+
+    require(fd >= 0 && fsync(fd) == 0 && close(fd) == 0, p);
+}
+
+/** fsync the directories above object `k`, its parent's first. */
+static void sync_up(int k)
+{
+    char p[192];
+    int d = obj[k].parent;
+
+    for (; d >= 0; d = obj[d].parent) {
+        path(d, p, sizeof(p));
+        sync_path(p);
+    }
+    sync_path(area[-1 - d]);
+}
+
+/** Tell the host that file or symlink `k` is synced, as it reads now. */
+static void note(int k)
+{
+    char p[192], target[4096];
+    int fd;
+    long n;
+
+    path(k, p, sizeof(p));
+    if (obj[k].kind == 'l') {
+        n = readlink(p, target, sizeof(target));
+        require(n > 0, p);
+        say("ext2cut: synced l %s %ld %08lx\n", p, n, crc32(0, target, (unsigned long)n));
+    } else {
+        fd = open(p, O_RDONLY);
+        require(fd >= 0, p);
+        say("ext2cut: synced f %s %lld %08lx\n", p, obj[k].size, file_digest(k, fd));
+        require(close(fd) == 0, p);
+    }
+    obj[k].synced = 1;
+}
+
+/** Before object `k` changes or goes, end what the host holds for it, and
+ * for the files below it when it is a directory. */
+static void unsync(int k)
+{
+    char p[192];
+    int j;
+
+    if (obj[k].kind == 'd') {
+        for (j = 0; j < MAXOBJ; j++)
+            if (obj[j].kind && obj[j].parent == k)
+                unsync(j);
+        return;
+    }
+    if (obj[k].synced) {
+        path(k, p, sizeof(p));
+        change(p);
+        obj[k].synced = 0;
+    }
+}
+
+/** Whether object `k` is a file with no hard link to it. */
+static int unlinked(int k)
+{
+    int j;
+
+    for (j = 0; j < MAXOBJ; j++)
+        if (obj[j].kind == 'h' && obj[j].target == k)
+            return 0;
+    return 1;
+}
+
+/** Whether directory `k` holds nothing. */
+static int empty(int k)
+{
+    int j;
+
+    for (j = 0; j < MAXOBJ; j++)
+        if (obj[j].kind && obj[j].parent == k)
+            return 0;
+    return 1;
+}
+
+/** Whether object `k` is a file whose bytes lie below FLAT alone. */
+static int flat(int k)
+{
+    return obj[k].far == 0 && obj[k].size <= FLAT;
+}
+
+/** Whether object `k` has a size. */
+static int sized(int k)
+{
+    return obj[k].size > 0;
+}
+
+/** Make a file of records, synced now and then. */
+static void op_create(void)
+{
+    char p[192];
+    int k = fresh(), fd, ok;
+    long len = length();
+
+    if (k < 0)
+        return;
+    obj[k] = (struct obj){'f', "", place(), next_id++, 1, 0, 0, -1, 0};
+    snprintf(obj[k].name, sizeof(obj[k].name), "%c.%x", who, obj[k].id);
+    path(k, p, sizeof(p));
+    fd = open(p, O_CREAT | O_EXCL | O_WRONLY, 0644);
+    if (!done(fd, 0, p)) {
+        obj[k].kind = 0;
+        return;
+    }
+    ok = put_records(fd, obj[k].id, obj[k].gen, 0, len);
+    resize(k, fd);
+    if (ok && pick(3) == 0) {
+        require(fsync(fd) == 0, p);
+        sync_up(k);
+        require(close(fd) == 0, p);
+        note(k);
+        return;
+    }
+    require(close(fd) == 0, p);
+}
+
+/** Make a file with a block at offset 0 and behind some of the pointer
+ * blocks, the triple indirect among them now and then. */
+static void op_sparse(void)
+{
+    char p[192];
+    int k = fresh(), fd, s;
+
+    if (k < 0)
+        return;
+    obj[k] = (struct obj){'f', "", place(), next_id++, 1, 0, 0, -1, 0};
+    snprintf(obj[k].name, sizeof(obj[k].name), "%c.%x", who, obj[k].id);
+    path(k, p, sizeof(p));
+    fd = open(p, O_CREAT | O_EXCL | O_WRONLY, 0644);
+    if (!done(fd, 0, p)) {
+        obj[k].kind = 0;
+        return;
+    }
+    put_records(fd, obj[k].id, obj[k].gen, 0, RECORD * (1 + pick(128)));
+    for (s = 0; s < NSLOT; s++)
+        if (pick(3) != 0 && put_records(fd, obj[k].id, obj[k].gen, SLOT[s] * CHUNK, CHUNK))
+            obj[k].far |= 1u << s;
+    resize(k, fd);
+    if (pick(3) == 0) {
+        require(fdatasync(fd) == 0, p);
+        sync_up(k);
+        require(close(fd) == 0, p);
+        note(k);
+        return;
+    }
+    require(close(fd) == 0, p);
+}
+
+/** Append records to a file whose bytes lie below FLAT. */
+static void op_append(void)
+{
+    char p[192];
+    int k = any('f', flat), fd;
+    long len = length();
+
+    if (k < 0 || obj[k].size + len > FLAT)
+        return;
+    unsync(k);
+    path(k, p, sizeof(p));
+    fd = open(p, O_WRONLY | O_APPEND);
+    require(fd >= 0, p);
+    obj[k].gen++;
+    put_records(fd, obj[k].id, obj[k].gen, obj[k].size, len);
+    resize(k, fd);
+    require(close(fd) == 0, p);
+}
+
+/** Overwrite records in place, below FLAT or a slot written before. */
+static void op_overwrite(void)
+{
+    char p[192];
+    int k = any('f', sized), fd, s = (int)pick(NSLOT);
+    long long at;
+    long len;
+
+    if (k < 0)
+        return;
+    if ((obj[k].far & (1u << s)) && SLOT[s] * CHUNK < obj[k].size && pick(2)) {
+        at = SLOT[s] * CHUNK;
+        len = CHUNK;
+    } else {
+        long long top = obj[k].size < FLAT ? obj[k].size : FLAT;
+
+        at = RECORD * pick((long)(top / RECORD));
+        len = RECORD * (1 + pick((long)((top - at) / RECORD)));
+    }
+    unsync(k);
+    path(k, p, sizeof(p));
+    fd = open(p, O_WRONLY);
+    require(fd >= 0, p);
+    obj[k].gen++;
+    put_records(fd, obj[k].id, obj[k].gen, at, len);
+    if (pick(4) == 0) {
+        require(fdatasync(fd) == 0, p);
+        sync_up(k);
+        require(close(fd) == 0, p);
+        note(k);
+        return;
+    }
+    require(close(fd) == 0, p);
+}
+
+/** Truncate a file shorter: to nothing, inside its first blocks, or below
+ * one of its slots, which frees the pointer blocks of that level. */
+static void op_shorten(void)
+{
+    char p[192];
+    int k = any('f', sized), s;
+    long long to;
+
+    if (k < 0)
+        return;
+    s = (int)pick(NSLOT);
+    if ((obj[k].far & (1u << s)) && pick(2))
+        to = SLOT[s] * CHUNK - RECORD * pick(4);
+    else if (pick(4) == 0)
+        to = 0;
+    else
+        to = RECORD * pick((long)((obj[k].size < FLAT ? obj[k].size : FLAT) / RECORD));
+    if (to >= obj[k].size)
+        return;
+    unsync(k);
+    path(k, p, sizeof(p));
+    require(truncate(p, to) == 0, p);
+    obj[k].size = to;
+    for (s = 0; s < NSLOT; s++)
+        if (SLOT[s] * CHUNK >= to)
+            obj[k].far &= ~(1u << s);
+}
+
+/** Truncate a file longer, a hole at its end. */
+static void op_lengthen(void)
+{
+    char p[192];
+    int k = any('f', NULL);
+    long long to;
+
+    if (k < 0)
+        return;
+    to = obj[k].size + RECORD * (1 + pick(4096));
+    if (pick(4) == 0)
+        to = SLOT[pick(NSLOT)] * CHUNK + RECORD * pick(128);
+    if (to <= obj[k].size)
+        return;
+    unsync(k);
+    path(k, p, sizeof(p));
+    if (!done(truncate(p, to), 0, p))
+        return;
+    obj[k].size = to;
+}
+
+/** Write a file's next generation under a second name and rename it over
+ * the first, synced before now and then, as an editor saves. */
+static void op_replace(void)
+{
+    char p[192], q[200];
+    int k = any('f', NULL), fd, ok;
+    long len = length();
+
+    if (k < 0)
+        return;
+    path(k, p, sizeof(p));
+    snprintf(q, sizeof(q), "%s.n", p);
+    fd = open(q, O_CREAT | O_EXCL | O_WRONLY, 0644);
+    if (!done(fd, 0, q))
+        return;
+    ok = put_records(fd, obj[k].id, obj[k].gen + 1, 0, len);
+    if (!ok) {
+        require(close(fd) == 0 && unlink(q) == 0, q);
+        return;
+    }
+    if (pick(2))
+        require(fsync(fd) == 0, q);
+    unsync(k);
+    require(close(fd) == 0, q);
+    require(rename(q, p) == 0, q);
+    obj[k].gen++;
+    obj[k].size = len;
+    obj[k].far = 0;
+    if (pick(3) == 0) {
+        sync_up(k);
+        note(k);
+    }
+}
+
+/** Rename a file, a symlink or a directory in its directory, or into
+ * another. */
+static void op_rename(void)
+{
+    static const char kinds[] = "ffld";
+    char p[192], q[192];
+    struct obj was;
+    int k = any(kinds[pick(4)], NULL);
+    size_t at;
+
+    if (k < 0)
+        return;
+    path(k, p, sizeof(p));
+    unsync(k);
+    was = obj[k];
+    if (pick(2))
+        obj[k].parent = obj[k].kind == 'd' ? -1 - (int)pick(NAREA) : place();
+    at = (size_t)snprintf(obj[k].name, sizeof(obj[k].name), "%c.%x", who, obj[k].id);
+    if (pick(2))
+        snprintf(obj[k].name + at, sizeof(obj[k].name) - at, ".r%lx", pick(256));
+    path(k, q, sizeof(q));
+    if (strcmp(p, q) == 0 || access(q, F_OK) == 0 || !done(rename(p, q), 0, q))
+        obj[k] = was;
+}
+
+/** Rename a directory, with what it holds, over an empty one. */
+static void op_rename_over_dir(void)
+{
+    char p[192], q[192];
+    int e = any('d', empty), m = any('d', NULL);
+
+    if (e < 0 || m < 0 || e == m)
+        return;
+    path(m, p, sizeof(p));
+    path(e, q, sizeof(q));
+    unsync(m);
+    if (!done(rename(p, q), 0, q))
+        return;
+    obj[m].parent = obj[e].parent;
+    memcpy(obj[m].name, obj[e].name, sizeof(obj[m].name));
+    obj[e].kind = 0;
+}
+
+/** Give a file another name, in its directory or another. */
+static void op_link(void)
+{
+    char p[192], q[192];
+    int f = any('f', NULL), k = fresh();
+
+    if (f < 0 || k < 0)
+        return;
+    obj[k] = (struct obj){'h', "", place(), obj[f].id, 0, 0, 0, f, 0};
+    snprintf(obj[k].name, sizeof(obj[k].name), "%c.%x.l%x", who, obj[f].id, next_id++);
+    path(f, p, sizeof(p));
+    path(k, q, sizeof(q));
+    if (!done(link(p, q), EMLINK, q))
+        obj[k].kind = 0;
+}
+
+/** Remove a file's name, or every name of it but one, which then stands
+ * for it. */
+static void op_unlink(void)
+{
+    char p[192];
+    int f = any('f', NULL), j, last = -1, all = pick(2);
+
+    if (f < 0)
+        return;
+    for (j = 0; j < MAXOBJ; j++) {
+        if (obj[j].kind != 'h' || obj[j].target != f)
+            continue;
+        if (last >= 0 || !all) {
+            path(j, p, sizeof(p));
+            require(unlink(p) == 0, p);
+            obj[j].kind = 0;
+        }
+        if (all && last < 0)
+            last = j;
+    }
+    if (!all && pick(2))
+        return;
+    unsync(f);
+    path(f, p, sizeof(p));
+    require(unlink(p) == 0, p);
+    if (last >= 0) {
+        obj[f].parent = obj[last].parent;
+        memcpy(obj[f].name, obj[last].name, sizeof(obj[f].name));
+        obj[last].kind = 0;
+    } else {
+        obj[f].kind = 0;
+    }
+}
+
+/** Remove a hard link alone. */
+static void op_unlink_link(void)
+{
+    char p[192];
+    int k = any('h', NULL);
+
+    if (k < 0)
+        return;
+    path(k, p, sizeof(p));
+    require(unlink(p) == 0, p);
+    obj[k].kind = 0;
+}
+
+/** The target of the symbolic link numbered `id`, `len` bytes: its name
+ * and a colon, repeated. */
+static void target_of(char *buf, unsigned id, long len)
+{
+    char unit[24];
+    int n = snprintf(unit, sizeof(unit), "%c.%x:", who, id);
+    long k;
+
+    for (k = 0; k < len; k++)
+        buf[k] = unit[k % n];
+    buf[len] = 0;
+}
+
+/** Make a symbolic link, short enough for its inode or long enough for a
+ * block, synced now and then. */
+static void op_symlink(void)
+{
+    static char target[4096];
+    char p[192];
+    int k = fresh();
+    long len = pick(2) ? 1 + pick(56) : 64 + pick(3000);
+
+    if (k < 0)
+        return;
+    obj[k] = (struct obj){'l', "", place(), next_id++, 0, len, 0, -1, 0};
+    snprintf(obj[k].name, sizeof(obj[k].name), "%c.%x", who, obj[k].id);
+    target_of(target, obj[k].id, len);
+    path(k, p, sizeof(p));
+    if (!done(symlink(target, p), 0, p)) {
+        obj[k].kind = 0;
+        return;
+    }
+    if (pick(3) == 0) {
+        sync_up(k);
+        note(k);
+    }
+}
+
+/** Remove a symbolic link. */
+static void op_unlink_symlink(void)
+{
+    char p[192];
+    int k = any('l', NULL);
+
+    if (k < 0)
+        return;
+    unsync(k);
+    path(k, p, sizeof(p));
+    require(unlink(p) == 0, p);
+    obj[k].kind = 0;
+}
+
+/** Set, replace or remove an attribute of one of our files. */
+static void op_xattr(void)
+{
+    char p[192], key[16], value[1024];
+    int k = any('f', NULL);
+    long len = 8 + pick(900), j;
+    char unit[24];
+    int n;
+
+    if (k < 0)
+        return;
+    path(k, p, sizeof(p));
+    snprintf(key, sizeof(key), "user.k%ld", pick(4));
+    if (pick(3) == 0) {
+        require(removexattr(p, key) == 0 || errno == ENODATA, p);
+        return;
+    }
+    n = snprintf(unit, sizeof(unit), "own %c.%06x ", who, obj[k].id & 0xFFFFFF);
+    for (j = 0; j < len; j++)
+        value[j] = unit[j % n];
+    done(setxattr(p, key, value, (size_t)len, 0), 0, p);
+}
+
+/** Change or remove the attribute of a file whose block the host made
+ * shared, which takes the file's reference off the block. */
+static void op_xattr_shared(void)
+{
+    char p[64], value[256];
+    long k = pick(nshare), j;
+    char unit[24];
+    int n;
+
+    if (nshare == 0 || k % procs != me)
+        return;
+    snprintf(p, sizeof(p), VOLUME "/x/x.%lx", k);
+    if (pick(2)) {
+        require(removexattr(p, "user.s") == 0 || errno == ENODATA, p);
+        return;
+    }
+    n = snprintf(unit, sizeof(unit), "own x.%06lx ", k);
+    for (j = 0; j < 200; j++)
+        value[j] = unit[j % n];
+    done(setxattr(p, "user.s", value, 200, 0), 0, p);
+}
+
+/** Make a file with no name, write it, and name it, or close it so that
+ * it goes. */
+static void op_tmpfile(void)
+{
+    char p[192], dir[160];
+    int k = fresh(), fd;
+    long len = length();
+
+    if (k < 0)
+        return;
+    obj[k] = (struct obj){'f', "", place(), next_id++, 1, 0, 0, -1, 0};
+    snprintf(obj[k].name, sizeof(obj[k].name), "%c.%x", who, obj[k].id);
+    if (obj[k].parent >= 0)
+        path(obj[k].parent, dir, sizeof(dir));
+    else
+        snprintf(dir, sizeof(dir), "%s", area[-1 - obj[k].parent]);
+    fd = open(dir, O_TMPFILE | O_RDWR, 0644);
+    if (!done(fd, 0, dir)) {
+        obj[k].kind = 0;
+        return;
+    }
+    if (!put_records(fd, obj[k].id, obj[k].gen, 0, len) || pick(3) == 0) {
+        if (pick(2))
+            require(fsync(fd) == 0, "fsync O_TMPFILE");
+        require(close(fd) == 0, dir);
+        obj[k].kind = 0;
+        return;
+    }
+    resize(k, fd);
+    if (pick(2))
+        require(fsync(fd) == 0, "fsync O_TMPFILE");
+    path(k, p, sizeof(p));
+    if (!done(linkat(fd, "", AT_FDCWD, p, AT_EMPTY_PATH), 0, p)) {
+        require(close(fd) == 0, dir);
+        obj[k].kind = 0;
+        return;
+    }
+    if (pick(3) == 0) {
+        require(fsync(fd) == 0, p);
+        sync_up(k);
+        require(close(fd) == 0, p);
+        note(k);
+        return;
+    }
+    require(close(fd) == 0, p);
+}
+
+/** Close a file removed while open. */
+static void drop_held(int h)
+{
+    if (held[h] >= 0) {
+        require(close(held[h]) == 0, "close a removed file");
+        held[h] = -1;
+    }
+}
+
+/** Remove a file with no other name while it is open, and write it on; it
+ * goes at its last close, some operations later. */
+static void op_remove_open(void)
+{
+    char p[192];
+    int k = any('f', unlinked), h = (int)pick(MAXHELD), fd;
+
+    if (k < 0)
+        return;
+    drop_held(h);
+    unsync(k);
+    path(k, p, sizeof(p));
+    fd = open(p, O_RDWR);
+    require(fd >= 0, p);
+    require(unlink(p) == 0, p);
+    obj[k].kind = 0;
+    if (obj[k].size + 4096 <= FLAT)
+        put_records(fd, obj[k].id, obj[k].gen + 1, obj[k].size, RECORD * (1 + pick(128)));
+    if (pick(3) == 0)
+        require(fsync(fd) == 0, "fsync a removed file");
+    held[h] = fd;
+}
+
+/** Make a directory in an area. */
+static void op_mkdir(void)
+{
+    char p[192];
+    int k = fresh();
+
+    if (k < 0)
+        return;
+    obj[k] = (struct obj){'d', "", -1 - (int)pick(NAREA), next_id++, 0, 0, 0, -1, 0};
+    snprintf(obj[k].name, sizeof(obj[k].name), "%c.%x", who, obj[k].id);
+    path(k, p, sizeof(p));
+    if (!done(mkdir(p, 0755), 0, p))
+        obj[k].kind = 0;
+}
+
+/** Remove an empty directory. */
+static void op_rmdir(void)
+{
+    char p[192];
+    int k = any('d', empty);
+
+    if (k < 0)
+        return;
+    path(k, p, sizeof(p));
+    require(rmdir(p) == 0, p);
+    obj[k].kind = 0;
+}
+
+/** Sync a file and the directories above it, and name it synced. */
+static void op_fsync(void)
+{
+    char p[192];
+    int k = any(pick(4) ? 'f' : 'l', NULL), fd;
+
+    if (k < 0)
+        return;
+    if (obj[k].kind == 'f') {
+        path(k, p, sizeof(p));
+        fd = open(p, O_RDONLY);
+        require(fd >= 0, p);
+        require((pick(2) ? fsync(fd) : fdatasync(fd)) == 0, p);
+        require(close(fd) == 0, p);
+    }
+    sync_up(k);
+    note(k);
+}
+
+/** Sync a directory alone, or the whole system, which names a few of our
+ * files synced. */
+static void op_sync(void)
+{
+    int j, k;
+
+    if (pick(3)) {
+        sync_path(area[pick(NAREA)]);
+        return;
+    }
+    sync();
+    for (j = 0; j < 3; j++) {
+        k = any(pick(4) ? 'f' : 'l', NULL);
+        if (k >= 0)
+            note(k);
+    }
+}
+
+/** Remove one of the names that fill the shared areas, a hole in a full
+ * directory block. */
+static void op_unfill(void)
+{
+    char p[64];
+    int a = (int)pick(2);
+    long i;
+
+    if (nfill[a] == 0)
+        return;
+    i = pick(nfill[a]);
+    if (i % procs != me || filled[a][i])
+        return;
+    snprintf(p, sizeof(p), "%s/fill.%04ld", area[a], i);
+    require(unlink(p) == 0, p);
+    filled[a][i] = 1;
+}
+
+/* The operations, by the name cut.only= takes, with their weight in the
+ * draw. */
+static struct {
+    const char *name;
+    int weight;
+    void (*run)(void);
+} OPS[] = {
+    {"create", 10, op_create},
+    {"sparse", 2, op_sparse},
+    {"append", 6, op_append},
+    {"overwrite", 6, op_overwrite},
+    {"shorten", 4, op_shorten},
+    {"lengthen", 3, op_lengthen},
+    {"replace", 5, op_replace},
+    {"rename", 8, op_rename},
+    {"overdir", 2, op_rename_over_dir},
+    {"link", 4, op_link},
+    {"unlink", 5, op_unlink},
+    {"unlinklink", 3, op_unlink_link},
+    {"symlink", 5, op_symlink},
+    {"unsymlink", 3, op_unlink_symlink},
+    {"xattr", 5, op_xattr},
+    {"shared", 2, op_xattr_shared},
+    {"tmpfile", 5, op_tmpfile},
+    {"removeopen", 3, op_remove_open},
+    {"mkdir", 3, op_mkdir},
+    {"rmdir", 2, op_rmdir},
+    {"fsync", 5, op_fsync},
+    {"sync", 3, op_sync},
+    {"unfill", 1, op_unfill},
+};
+
+#define NOPS ((int)(sizeof(OPS) / sizeof(OPS[0])))
+
+/** Leave in the draw only the operations that `cut.only=`, a list joined
+ * by commas, names, when the kernel's arguments give it. */
+static void only(void)
+{
+    char *list = strstr(cmdline, "cut.only="), name[16];
+    int i, n;
+
+    if (list == NULL)
+        return;
+    list += strlen("cut.only=");
+    for (i = 0; i < NOPS; i++) {
+        const char *at = list;
+        int named = 0;
+
+        while (*at && *at != ' ' && *at != '\n') {
+            for (n = 0; *at && *at != ',' && *at != ' ' && *at != '\n' && n < 15; at++)
+                name[n++] = *at;
+            name[n] = 0;
+            named |= strcmp(name, OPS[i].name) == 0;
+            if (*at == ',')
+                at++;
+        }
+        if (!named)
+            OPS[i].weight = 0;
+    }
+}
+
+/** Process `p` of the load: `n` operations drawn from the seed. */
+static void worker(long seed, long p, long n)
+{
+    int total = 0, i, w;
+    long k;
+
+    me = p;
+    who = (char)('a' + p);
+    rng = (unsigned long long)seed * 0x9E3779B97F4A7C15ULL + (unsigned long long)p + 1;
+    snprintf(area[0], sizeof(area[0]), VOLUME "/s0");
+    snprintf(area[1], sizeof(area[1]), VOLUME "/s1");
+    snprintf(area[2], sizeof(area[2]), VOLUME "/p%ld", p);
+    only();
+    for (i = 0; i < NOPS; i++)
+        total += OPS[i].weight;
+    require(total > 0, "cut.only= names no operation");
+    for (k = 0; k < n; k++) {
+        w = (int)pick(total);
+        for (i = 0; w >= OPS[i].weight; i++)
+            w -= OPS[i].weight;
+        OPS[i].run();
+    }
+    for (i = 0; i < MAXHELD; i++)
+        drop_held(i);
+    _exit(0);
+}
+
+/** Touch `mib` MiB of memory, let it go and take it again, until killed,
+ * so that the cache gives buffers back and writes dirty ones to do so. */
+static void hog(long mib)
+{
+    size_t size = (size_t)mib << 20, at;
+    char *p;
+
+    for (;;) {
+        p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p != MAP_FAILED) {
+            for (at = 0; at < size; at += 4096)
+                p[at] = 1;
+            munmap(p, size);
+        }
+        usleep(20000);
+    }
+}
+
+/** Write `value` to the file of /proc/sys `p`. */
+static void sysctl(const char *p, const char *value)
+{
+    int fd = open(p, O_WRONLY);
+
+    require(fd >= 0 && write(fd, value, strlen(value)) == (ssize_t)strlen(value) && close(fd) == 0,
+            p);
+}
+
+/** Fill the volume with one file until `leave` KiB stay free. */
+static void ballast(long leave)
+{
+    static char buf[1 << 20];
+    struct statvfs sv;
+    long long want;
+    int fd;
+    long rc;
+
+    require(statvfs(VOLUME, &sv) == 0, "statvfs");
+    want = (long long)sv.f_bfree * (long long)sv.f_frsize - (long long)leave * 1024;
+    fd = open(VOLUME "/ballast", O_CREAT | O_WRONLY, 0644);
+    require(fd >= 0, "ballast");
+    memset(buf, 'b', sizeof(buf));
+    while (want > 0) {
+        rc = write(fd, buf, want < (long long)sizeof(buf) ? (size_t)want : sizeof(buf));
+        if (rc < 0 && errno == ENOSPC)
+            break;
+        require(rc > 0, "write the ballast");
+        want -= rc;
+    }
+    require(fsync(fd) == 0 && close(fd) == 0, "sync the ballast");
+}
+
+/** Count the files of the attribute block the host shared, /v/x/x.N with N
+ * in hex. */
+static long count_shared(void)
+{
+    char p[64];
+    long n;
+
+    for (n = 0; n < MAXSHARE; n++) {
+        snprintf(p, sizeof(p), VOLUME "/x/x.%lx", n);
+        if (access(p, F_OK) != 0)
+            break;
+    }
+    return n;
+}
+
+/**
+ * The load of cut.load=ops: `cut.procs=` processes of `cut.ops=` operations
+ * each, drawn from `cut.seed=`, on two shared directories, /v/s0 and /v/s1,
+ * filled first with `cut.fill0=` and `cut.fill1=` names of one file so that
+ * each spans blocks, and one directory each. `cut.leave=` KiB leaves the
+ * volume nearly full; `cut.hog=` MiB of memory taken and given back without
+ * end, and `cut.flusher`, which has the flusher write back every 50 ms,
+ * make the cache write by itself. `cut.only=` narrows the operations to
+ * those it names.
+ */
+void ops_load(void)
+{
+    long seed = opt("cut.seed=", 6315), n = opt("cut.ops=", 300), hogmib = opt("cut.hog=", 0);
+    long leave = opt("cut.leave=", -1), p, a, i;
+    pid_t hogger = -1, pid;
+    char q[64];
+    int status;
+
+    procs = opt("cut.procs=", 4);
+    nfill[0] = opt("cut.fill0=", 0);
+    nfill[1] = opt("cut.fill1=", 0);
+    require(procs > 0 && procs <= 8 && n > 0 && nfill[0] <= MAXFILL && nfill[1] <= MAXFILL,
+            "the load's arguments");
+    say("ext2cut: seed %ld, %ld processes of %ld operations\n", seed, procs, n);
+    require(mkdir(VOLUME "/s0", 0755) == 0 && mkdir(VOLUME "/s1", 0755) == 0, "mkdir");
+    for (p = 0; p < procs; p++) {
+        snprintf(q, sizeof(q), VOLUME "/p%ld", p);
+        require(mkdir(q, 0755) == 0, q);
+    }
+    if (nfill[0] || nfill[1]) {
+        int fd = open(VOLUME "/fill", O_CREAT | O_EXCL | O_WRONLY, 0644);
+
+        require(fd >= 0 && close(fd) == 0, "fill");
+    }
+    for (a = 0; a < 2; a++)
+        for (i = 0; i < nfill[a]; i++) {
+            snprintf(q, sizeof(q), VOLUME "/s%ld/fill.%04ld", a, i);
+            require(link(VOLUME "/fill", q) == 0, q);
+        }
+    nshare = count_shared();
+    if (leave >= 0)
+        ballast(leave);
+    if (strstr(cmdline, "cut.flusher") != NULL) {
+        sysctl("/proc/sys/vm/dirty_writeback_centisecs", "5");
+        sysctl("/proc/sys/vm/dirty_expire_centisecs", "5");
+    }
+    sync();
+    say("ext2cut: ready\n");
+    if (hogmib > 0) {
+        hogger = fork();
+        require(hogger >= 0, "fork");
+        if (hogger == 0)
+            hog(hogmib);
+    }
+    for (p = 0; p < procs; p++) {
+        pid = fork();
+        require(pid >= 0, "fork");
+        if (pid == 0)
+            worker(seed, p, n);
+    }
+    for (p = 0; p < procs; p++) {
+        pid = wait(&status);
+        require(pid > 0, "wait");
+        if (pid == hogger) {
+            p--;
+            continue;
+        }
+        require(WIFEXITED(status) && WEXITSTATUS(status) == 0, "a process of the load");
+    }
+    if (hogger > 0)
+        require(kill(hogger, SIGKILL) == 0 && waitpid(hogger, NULL, 0) == hogger, "end the hog");
+    say("ext2cut: ops done\n");
+}
