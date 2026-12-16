@@ -121,21 +121,19 @@ start()
     echo "desktop: started: ssh on 127.0.0.1 port $(cat port), the rest in $state"
 }
 
-# login NAME PASSWORD: the window keeps the last name that logged in, and then
-# its cursor is at the password. A window that has just come up can miss the
-# first keys, so a password that starts no session within ten seconds is
-# typed again in place of what the field holds.
+# login NAME PASSWORD: fill in the window's two fields, each found by a click,
+# since the step before the name by Shift+Tab is the Shut Down button. A window
+# that has just come up can miss the first keys, so a password that starts no
+# session within ten seconds is typed again in place of what the fields hold.
 login()
 {
-    last=$(screen ssh 'systemctl is-active -q desktop-greeter || exit 1
-        cat ~greeter/.cache/rach2-greeter/last 2> /dev/null || :' < /dev/null) ||
+    screen ssh 'systemctl is-active -q desktop-greeter' < /dev/null ||
         fail "the login window does not run"
     for _ in 1 2 3 4 5; do
-        if [ "$last" != "$1" ]; then
-            screen keys shift+tab ctrl+a
-            screen type "$1"
-            screen keys ret
-        fi
+        screen click 683 365
+        screen keys ctrl+a
+        screen type "$1"
+        screen click 683 413
         screen keys ctrl+a
         screen type "$2"
         screen keys ret
@@ -143,8 +141,7 @@ login()
                 systemctl show -P ActiveState 'desktop-session@$1' | grep -q '^act' && exit; sleep 1
             done; exit 1" < /dev/null; then
             echo "$1" > "$state/account"
-            screen ssh "until pgrep -u '$1' -x xfce4-panel > /dev/null ||
-                pgrep -u '$1' -f '[b]in/xfce4-panel' > /dev/null; do
+            screen ssh "until pgrep -u '$1' xfce4-panel > /dev/null; do
                 systemctl is-active -q 'desktop-session@$1' || exit 1; sleep 1; done" < /dev/null ||
                 fail "the desktop of $1 ended before it was drawn"
             return
