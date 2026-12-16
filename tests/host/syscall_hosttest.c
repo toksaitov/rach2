@@ -2519,6 +2519,14 @@ int net_addr_source(net_addr_t bound, net_addr_t dst, int ifindex, net_addr_t *s
     return 0;
 }
 
+/** Choose a source as `net_addr_source` does; the model has one namespace. */
+int net_addr_source_in(const struct netns *ns, net_addr_t bound, net_addr_t dst, int ifindex,
+                       net_addr_t *src)
+{
+    (void)ns;
+    return net_addr_source(bound, dst, ifindex, src);
+}
+
 /** The syscall fixture has no interfaces or IPv6 link-scoped endpoints. */
 struct netdev *netdev_at(int n)
 {

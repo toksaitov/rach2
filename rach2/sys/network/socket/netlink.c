@@ -1279,7 +1279,7 @@ static void fdb_dump(struct nl_build *b, const uint8_t *req, uint32_t body)
     int ndm = body == 12 || body == 20;
     uint32_t hdr = ndm ? 12u : 16u, port = body >= 8 ? get32(msg + 4) : 0, br = 0;
     const uint8_t *at;
-    uint16_t len;
+    uint16_t len = 0;
     int i, k, m, n = netdev_seen_count();
 
     at = body > hdr ? netlink_attr(msg + hdr, body - hdr, ndm ? NDA_MASTER : IFLA_MASTER, &len) : 0;
@@ -2534,7 +2534,7 @@ static int mac_unicast(const uint8_t *mac)
 static int32_t link_mac_asked(const uint8_t *req, uint32_t body, const struct netdev *nd,
                               const uint8_t **mac)
 {
-    uint16_t len;
+    uint16_t len = 0;
 
     *mac = nd->link_kind ? req_attr(req, body, 16, IFLA_ADDRESS, &len) : 0;
     if (*mac && len != 6) {

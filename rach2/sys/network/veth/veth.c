@@ -116,7 +116,7 @@ static void veth_remove(struct veth *v)
  * own in the caller's namespace. Returns 0 or the reader's error. */
 static int veth_peer_args(const uint8_t *data, uint32_t len, struct netdev_link_args *pa)
 {
-    uint16_t plen;
+    uint16_t plen = 0;
     const uint8_t *peer = data ? netlink_attr(data, len, VETH_INFO_PEER, &plen) : 0;
 
     if (peer) {

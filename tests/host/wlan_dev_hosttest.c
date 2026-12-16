@@ -239,6 +239,21 @@ void ip6_forget_dev(struct netdev *nd)
     CHECK(netdev_by_index(nd->index) == nd);
     ip6_forgets++;
 }
+/** The model keeps no frame on the loopback backlog. */
+void ip_loop_dev_gone(const struct netdev *nd)
+{
+    (void)nd;
+}
+/** Fill `buf` with a fixed pattern; the model makes no random address. */
+void krandom_bytes(void *buf, uint32_t n)
+{
+    uint8_t *b = (uint8_t *)buf;
+    uint32_t i;
+
+    for (i = 0; i < n; i++) {
+        b[i] = (uint8_t)(0x42 + i);
+    }
+}
 
 /** IPv6 is represented by the control-port assertions. */
 void ip6_rx(struct netdev *nd, const uint8_t *data, uint16_t len)
