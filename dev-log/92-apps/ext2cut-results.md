@@ -1,6 +1,20 @@
 # Ext2 power cuts on i686 and on a loop device
 
-Task [#6327](https://github.com/toksaitov/rach2/issues/6327) used candidate `e3b3f5b8d5` on the testing host under QEMU with KVM.
+Task [#6327](https://github.com/toksaitov/rach2/issues/6327) ran on QEMU with KVM on the testing host, with at most six replay workers. The i686 and x86-64 kernels were built from candidate `e3b3f5b8d5`. The five original loads came from that tree.
+
+Each run logged writes and flushes at the physical disk. The power-cut replay draws the writes the disk keeps after its last flush. The plain-kill replay keeps the whole prefix ending at each write. The five original loads use the seed only in the replay, so each recorded history gives three power-cut samples and one set of plain kills. The judge runs `e2fsck -fn` and checks the bytes and paths of synced files.
+
+## i686
+
+All five original cases passed. The power-cut counts are listed by seed; plain kills cover each write of the shared history once.
+
+| Case | Power cuts, seed 6315 | Seed 1 | Seed 2 | Plain kills |
+| --- | ---: | ---: | ---: | ---: |
+| `tree` | 2,058 | 2,058 | 2,058 | 12,601 |
+| `mix` | 7,998 | 7,998 | 7,998 | 16,895 |
+| `names` | 672 | 672 | 672 | 11,457 |
+| `names-mix` | 7,998 | 7,998 | 7,998 | 21,646 |
+| `moves` | 7,782 | 7,782 | 7,782 | 3,041 |
 
 ## Small volumes
 
