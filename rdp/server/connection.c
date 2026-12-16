@@ -812,6 +812,9 @@ static DWORD loop_timeout(struct conn *c, uint64_t blocked_since)
         wait = 10000000ULL;
     if (c->frame.lent && c->next_frame_ns > now && c->next_frame_ns - now < wait)
         wait = c->next_frame_ns - now;
+    /* pump_frames() kept it for a deadline that has come since. */
+    if (c->frame.lent && c->activated && !c->suppressed && c->next_frame_ns <= now)
+        wait = 0;
     if (c->activated && !c->requested && !c->frame.lent && !c->suppressed) {
         uint64_t g = video_wait_ns(c);
 
