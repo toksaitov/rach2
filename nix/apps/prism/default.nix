@@ -14,6 +14,7 @@ in
   rach2.apps.prismlauncher = {
     package = launcher;
     program = "bin/start-prism";
+    pages = [ ../../../man/man1/prismlauncher.1 ];
     libraries = p: [ p.zlib ];
     desktop = {
       desktopName = "Prism Launcher";

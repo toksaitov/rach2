@@ -19,6 +19,7 @@ in
   rach2.apps.slack = {
     inherit package;
     program = "usr/lib/slack/slack";
+    pages = [ ../../../man/man1/slack.1 ];
     libraries = p: [ p.stdenv.cc.cc.lib ];
     desktop = {
       desktopName = "Slack";

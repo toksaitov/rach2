@@ -16,6 +16,7 @@ in
   rach2.apps.clion = {
     inherit package;
     program = "bin/clion";
+    pages = [ ../../../man/man1/clion.1 ];
     fhs = true;
     libraries = p: (import ../jetbrains/libraries.nix p) ++ [
       p.icu

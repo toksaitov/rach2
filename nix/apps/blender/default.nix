@@ -7,6 +7,7 @@ in
   rach2.apps.blender = {
     inherit package;
     program = "blender";
+    pages = [ ../../../man/man1/blender.1 ];
     arguments = [ "--gpu-backend" "opengl" ];
     libraries = p: [ p.libdecor p.stdenv.cc.cc.lib p.libice p.libsm p.libxinerama p.libxxf86vm p.tbb ];
     desktop = {

@@ -17,6 +17,7 @@ in
   rach2.apps.idea = {
     inherit package;
     program = "bin/idea";
+    pages = [ ../../../man/man1/idea.1 ];
     fhs = true;
     environment.JAVA_HOME = "${java25}";
     libraries = import ../jetbrains/libraries.nix;

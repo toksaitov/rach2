@@ -11,6 +11,7 @@ in
   rach2.apps.unityhub = {
     inherit package;
     program = "usr/lib/unityhub/unityhub";
+    pages = [ ../../../man/man1/unityhub.1 ];
     libraries = p: with p; [
       stdenv.cc.cc.lib
       git

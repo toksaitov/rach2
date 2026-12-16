@@ -20,6 +20,7 @@ in
   rach2.apps.code = {
     inherit package;
     program = "usr/share/code/bin/code";
+    pages = [ ../../../man/man1/code.1 ];
     libraries = p: [ p.curl p.stdenv.cc.cc.lib ];
     desktop = {
       desktopName = "Visual Studio Code";

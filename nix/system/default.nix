@@ -16,9 +16,25 @@ let
       (lib.fileset.maybeMissing ../../krffs/authorized_keys)
       (lib.fileset.maybeMissing ../../krffs/shadow)
       (lib.fileset.maybeMissing ../../krffs/test_authorized_keys)
+      ../../man/man1/blender.1
+      ../../man/man1/chatgpt.1
+      ../../man/man1/claude-desktop.1
+      ../../man/man1/clion.1
+      ../../man/man1/code.1
+      ../../man/man1/idea.1
+      ../../man/man1/libreoffice.1
+      ../../man/man1/prism-appimage.1
+      ../../man/man1/prismlauncher.1
       ../../man/man1/rach2-language.1
       ../../man/man1/rach2-profile.1
+      ../../man/man1/rider.1
+      ../../man/man1/slack.1
       ../../man/man1/tailscale.1
+      ../../man/man1/telegram-desktop.1
+      ../../man/man1/unityhub.1
+      ../../man/man1/vlc.1
+      ../../man/man1/with-java25.1
+      ../../man/man1/with-java8.1
       ../../man/man7/packages.7
       ../../man/man8/bootctl.8
       ../../man/man8/nix-init.8
