@@ -46,7 +46,8 @@ if ! json=$(nix build --dry-run --json --no-link "$@" 2> "$said"); then
     cat "$said" >&2
     exit 2
 fi
-mapfile -t paths < <(jq -r '.[].outputs[]' <<< "$json")
+# A store path comes as a string, a derivation as its outputs.
+mapfile -t paths < <(jq -r '.[] | if type == "string" then . else .outputs[] | strings end' <<< "$json")
 [ ${#paths[@]} -gt 0 ] || {
     echo "rach2-profile: $*: no store paths" >&2
     exit 2
