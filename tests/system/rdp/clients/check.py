@@ -1,8 +1,19 @@
 #!/usr/bin/env python3
-"""Boot the installed RDP listener in QEMU and exercise one desktop.
+"""check.py: serve a remote desktop from the installed system in QEMU and judge it.
 
-Build the disk with memory.nix or xfce.nix, pass rdp-probe as the first
-argument, and add xfce for the latter. The boot and the SSH forward are private.
+Usage: python3 -I tests/system/rdp/clients/check.py [--patient] DIR [CASE ...]
+
+`memory` and `xfce` boot an overlay of the disk DIR/CASE.disk, which has the
+listener with the desktop of memory.nix or of xfce.nix, and connect DIR/rdp-probe
+to it through a private SSH forward. `graphics` boots nothing: it runs
+DIR/damage-case and DIR/encoder-case, the cases of ../graphics, on this host.
+All three run by default. Each prints `rdp-installed: CASE: pass` or
+`rdp-installed: CASE: fail: WHY`, and the status is 0 when all passed; a
+failure's journal, or the machine's log, goes to standard error. `--patient`,
+which the suite's runner gives every such script, changes nothing here.
+
+`make ARCH=x86_64 nix-rdp-check` has Nix make DIR and runs the cases. Needs
+what ../../installed-desktop/run.sh needs.
 """
 
 import json
@@ -36,10 +47,12 @@ def spare_port():
 class Guest:
     """The guest, its SSH connection and the RDP test credentials."""
 
-    def __init__(self, probe, state):
+    def __init__(self, probe, state, disk=None):
         self.probe = probe
         self.state = state
-        self.env = dict(os.environ, RACH2_DESKTOP=str(state))
+        self.env = dict(os.environ, RACH2_DESKTOP=str(state), RACH2_DESKTOP_MEMORY="4G")
+        if disk is not None:
+            self.env["RACH2_DESKTOP_DISK"] = str(disk)
         self.master = None
         self.ssh = []
         self.port = spare_port()
@@ -90,10 +103,15 @@ class Guest:
     def shutdown(self):
         """Wait for QEMU's monitor to close even if a subreaper owns its PID."""
         with socket.socket(socket.AF_UNIX) as monitor:
+            # The socket is named from a descriptor of its directory, since its
+            # whole path may be too long for one.
+            here = os.open(self.state, os.O_RDONLY)
             try:
-                monitor.connect(str(self.state / "qmp"))
+                monitor.connect(f"/proc/self/fd/{here}/qmp")
             except (FileNotFoundError, ConnectionRefusedError):
                 return
+            finally:
+                os.close(here)
             with monitor.makefile("rwb") as qmp:
                 if not qmp.readline():
                     return
@@ -287,35 +305,33 @@ def stop_on_signal(signum, _frame):
     sys.exit(128 + signum)
 
 
-def main():
-    """Run the installed listener's case and shut down its guest on exit."""
-    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] != "xfce"):
-        sys.exit(f"usage: {sys.argv[0]} RDP-PROBE [xfce]")
-    probe = Path(sys.argv[1]).resolve()
-    if not os.access(probe, os.X_OK):
-        sys.exit(f"rdp-installed: cannot execute {probe}")
-    signal.signal(signal.SIGHUP, stop_on_signal)
-    signal.signal(signal.SIGTERM, stop_on_signal)
-    scratch = ROOT / "build/tmp"
+def graphics(top):
+    """Check the capture's damage and the encoders on this host."""
+    for name in ("damage-case", "encoder-case"):
+        subprocess.run([top / name], stdin=subprocess.DEVNULL, check=True)
+
+
+# The parts of each case that boots a machine, in order.
+CASES = {"memory": (accounts, desktop, fallback, reboot), "xfce": (accounts, xfce)}
+
+
+def machine(top, name):
+    """Run the parts of the case `name` on a machine of its own, and shut it
+    down on every exit."""
+    scratch = Path(os.environ.get("TMPDIR") or ROOT / "build/tmp")
     scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="rdp-installed.", dir=scratch) as directory:
-        guest = Guest(probe, Path(directory))
+        guest = Guest(top / "rdp-probe", Path(directory), top / f"{name}.disk")
         try:
             guest.start()
-            accounts(guest)
-            if len(sys.argv) == 3:
-                xfce(guest)
-            else:
-                desktop(guest)
-                fallback(guest)
-                reboot(guest)
+            for part in CASES[name]:
+                part(guest)
         except (OSError, RuntimeError, subprocess.CalledProcessError):
             if guest.master is not None and guest.ssh:
                 print(guest.command("journalctl -b -u rdpd --no-pager -o cat"),
                       file=sys.stderr)
             else:
-                for name in ("qemu.log", "serial.log"):
-                    log = guest.state / name
+                for log in (guest.state / "qemu.log", guest.state / "serial.log"):
                     if log.is_file():
                         print(log.read_text(errors="replace"), file=sys.stderr)
             raise
@@ -323,5 +339,30 @@ def main():
             guest.stop()
 
 
+def main(args):
+    """Run the cases `args` names; returns the exit status."""
+    args = [a for a in args if a != "--patient"]
+    names = (*CASES, "graphics")
+    if not args or [a for a in args[1:] if a not in names]:
+        print("usage: check.py [--patient] DIR [memory | xfce | graphics ...]", file=sys.stderr)
+        return 2
+    top = Path(args[0]).resolve()
+    signal.signal(signal.SIGHUP, stop_on_signal)
+    signal.signal(signal.SIGTERM, stop_on_signal)
+    status = 0
+    for name in args[1:] or names:
+        try:
+            if name == "graphics":
+                graphics(top)
+            else:
+                machine(top, name)
+        except (OSError, RuntimeError, subprocess.CalledProcessError) as why:
+            print(f"rdp-installed: {name}: fail: {why}", flush=True)
+            status = 1
+        else:
+            print(f"rdp-installed: {name}: pass", flush=True)
+    return status
+
+
 if __name__ == "__main__":
-    main()
+    sys.exit(main(sys.argv[1:]))

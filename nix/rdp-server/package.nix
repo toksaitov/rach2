@@ -47,7 +47,7 @@ stdenv.mkDerivation {
   enableParallelBuilding = true;
   buildPhase = ''
     runHook preBuild
-    make -j"$NIX_BUILD_CORES" -C rdp CC="$CC" FREERDP_DIR=${freerdp} FREERDP_STAMP= server probe
+    make -j"$NIX_BUILD_CORES" -C rdp CC="$CC" FREERDP_DIR=${freerdp} FREERDP_STAMP= server probe headless-cases
     "$CC" -O2 -o build/mkunifont tools/font/mkunifont.c term/unifont.c
     gzip -dc vendor/unifont/unifont_all-18.0.01.hex.gz > build/unifont.hex
     build/mkunifont build/unifont.hex build/unifont.font
@@ -62,7 +62,7 @@ stdenv.mkDerivation {
     ln -s ../libexec/rdpd "$out/bin/rdpd"
     install -Dm644 build/unifont.font "$out/unifont/unifont.font"
     install -Dm644 -t "$out/share/man/man8" man/man8/{rdpd,rdp-cred}.8
-    install -Dm755 -t "$tools/bin" build/rdp/{rdp-probe,rdp-relay}
+    install -Dm755 -t "$tools/bin" build/rdp/{rdp-probe,rdp-relay,damage-case,encoder-case}
     runHook postInstall
   '';
 }

@@ -145,9 +145,12 @@ PROGRAMS = $(BUILD)/rdpd $(BUILD)/rdp-cred $(BUILD)/rdp-session $(BUILD)/rdp-con
 
 GRAPHICS_CASES = ../tests/system/rdp/graphics
 
-.PHONY: graphics-cases
+# The two of them that need no desktop are the suite installed-rdp's.
+.PHONY: graphics-cases headless-cases
 
-graphics-cases: $(BUILD)/damage-case $(BUILD)/encoder-case $(BUILD)/desktop-case
+graphics-cases: headless-cases $(BUILD)/desktop-case
+
+headless-cases: $(BUILD)/damage-case $(BUILD)/encoder-case
 
 $(BUILD)/damage-case: $(GRAPHICS_CASES)/damage.c $(CAPTURE_LIB)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
