@@ -115,6 +115,7 @@ let
     "vlc.desktop"
     "mpv.desktop"
   ];
+  editor = "org.xfce.mousepad.desktop";
 
   # What pam_systemd reads to make a graphical session on seat0, with no
   # virtual terminal.
@@ -243,20 +244,36 @@ in
 
         # What a double click opens where more than one program names the type,
         # since the choice then falls to the order of their entries' names, or
-        # where none does, as for a PDF, whose Firefox says nothing of it. Every
-        # type that descends from text/plain comes to the text editor unless a
-        # program names that type itself, as LibreOffice names CSV.
+        # where none does, as for a PDF, whose Firefox says nothing of it. NixOS
+        # writes a line for each type that a pattern matches in shared-mime-info.
+        # Every type that descends from text/plain comes to the text editor
+        # unless a program names that type itself, as LibreOffice names CSV; the
+        # scripts below descend from application/x-executable alone. Every type
+        # that descends from application/zip comes to File Roller unless a
+        # program names it, as LibreOffice names its documents.
         xdg.mime = {
           defaultApplications = {
             "application/mxf" = players;
             "application/ogg" = players;
             "application/pdf" = "firefox.desktop";
+            # Media that mpv names outside audio/ and video/: playlists, cue
+            # sheets, streams and Matroska's generic type.
+            "application/sdp" = players;
+            "application/smil+xml" = players;
+            "application/vnd.apple.mpegurl" = players;
             "application/vnd.ms-asf" = players;
             "application/vnd.rn-realmedia" = players;
+            "application/x-cue" = players;
+            "application/x-matroska" = players;
+            "application/x-shorten" = players;
             "application/zip" = "org.gnome.FileRoller.desktop";
             "audio/*" = players;
             "inode/directory" = "thunar.desktop";
-            "text/plain" = "org.xfce.mousepad.desktop";
+            "text/plain" = editor;
+            "text/x-*awk" = editor;
+            "text/x-csh" = editor;
+            "text/x-sed" = editor;
+            "text/x-shellscript" = editor;
             "video/*" = players;
           };
           # Firefox among the programs that Open With recommends.
@@ -294,6 +311,12 @@ in
           '';
           "xdg/rach2-xfce/xfce4/helpers.rc".source = gnuDesktop + "/etc/xdg/rach2-desktop/xfce4/helpers.rc";
           "xdg/xdg-desktop-portal-wlr/XFCE".source = gnuXfce + "/root/etc/xdg/xdg-desktop-portal-wlr/XFCE";
+          # mpv refuses a renderer in software, Mesa's llvmpipe and lavapipe,
+          # unless told, and then shows a black picture on a machine with no
+          # GPU, as the reference and a QEMU guest are.
+          "mpv/mpv.conf".text = ''
+            gpu-sw=yes
+          '';
         };
         # The GNU root's Xfce defaults name the wallpaper by this path.
         systemd.tmpfiles.settings.rach2-desktop."/usr/share/backgrounds/rach2"."L+".argument =
