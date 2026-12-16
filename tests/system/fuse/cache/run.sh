@@ -28,6 +28,7 @@ work=$(mktemp -d "$TMPDIR/rach2-fuse-cache.XXXXXX")
 "${ARCH}-elf-gcc" -O2 -Wall -Wextra -Werror -static -nostdlib -nostartfiles \
     -isystem "$prefix/include" -Wl,-z,noexecstack -Wl,-z,max-page-size=0x1000 \
     "$prefix/lib/crt1.o" "$prefix/lib/crti.o" tests/system/fuse/cache/check.c \
+    tests/system/fuse/cache/attrs.c \
     "$prefix/lib/libc.a" -lgcc "$prefix/lib/crtn.o" -o "$work/init"
 printf 'file 0755 /sbin/init %s/init\n' "$work" > "$work/image.manifest"
 dd if=/dev/zero of="$work/root.krffs" bs=1048576 count=4 2>/dev/null
