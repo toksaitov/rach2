@@ -92,7 +92,7 @@ static int send_list(struct conn *c, uint32_t id, const FILEDESCRIPTORW *d, UINT
         int64_t mtime = d[i].dwFlags & FD_WRITESTIME
                             ? files_time((uint64_t)d[i].ftLastWriteTime.dwHighDateTime << 32 |
                                          d[i].ftLastWriteTime.dwLowDateTime)
-                            : 0;
+                            : INT64_MIN;
         int dir = (d[i].dwFlags & FD_ATTRIBUTES) &&
                   (d[i].dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
         size_t took;

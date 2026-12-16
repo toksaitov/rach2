@@ -93,8 +93,8 @@ struct rdp_file_reply {
 
 /** A file or directory, then `len` bytes of its path, which has slashes. */
 struct rdp_file_entry {
-    uint64_t size; /* UINT64_MAX when the client did not say */
-    int64_t mtime_ns;
+    uint64_t size;    /* UINT64_MAX when the client did not say */
+    int64_t mtime_ns; /* from the epoch; INT64_MIN when the client did not say */
     uint32_t dir;
     uint32_t readonly;
     uint32_t len;

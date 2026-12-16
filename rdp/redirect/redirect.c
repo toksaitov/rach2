@@ -51,18 +51,19 @@ struct drive_ask {
 };
 
 /**
- * Nanoseconds since 1970 of a Windows file time, or 0 for none and for one
- * that nanoseconds since 1970 cannot hold, before 1678 or after 2262.
+ * Nanoseconds since 1970 of a Windows file time, or INT64_MIN for none and for
+ * one that nanoseconds since 1970 cannot hold, before 1678 or after 2262. The
+ * file time of 1970 itself is 0.
  */
 int64_t files_time(uint64_t filetime)
 {
     int64_t since;
 
     if (!filetime || filetime > (uint64_t)INT64_MAX)
-        return 0;
+        return INT64_MIN;
     since = (int64_t)filetime - EPOCH_100NS;
     if (since > INT64_MAX / 100 || since < INT64_MIN / 100)
-        return 0;
+        return INT64_MIN;
     return since * 100;
 }
 
