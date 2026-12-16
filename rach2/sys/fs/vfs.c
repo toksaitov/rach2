@@ -6745,8 +6745,9 @@ static int synth_place(struct vfs_mount *mnt, const char *inner, char *out, uint
 /**
  * Whether the place `inner` within the synthetic file system of `mnt`, as
  * `synth_place` takes it, is classified as the node `node` of that file
- * system is. The walk's record of a place reached through a link to an
- * object, such as /proc/PID/root, names some other place.
+ * system is, an entry made under /dev as the lookup takes it (`synth_made`).
+ * The walk's record of a place reached through a link to an object, such as
+ * /proc/PID/root, names some other place.
  */
 static int synth_names(struct vfs_mount *mnt, const void *node, const char *inner)
 {
@@ -6758,6 +6759,7 @@ static int synth_names(struct vfs_mount *mnt, const void *node, const char *inne
         return 0;
     }
     synth_at(vfs_synth_view(mnt), path, &b);
+    synth_made(path, &b);
     return a->kind == b.kind && a->pid == b.pid && a->tid == b.tid && a->procfd == b.procfd &&
            a->procfile == b.procfile && a->pts_index == b.pts_index && a->sysent == b.sysent &&
            a->syskey == b.syskey && streq(a->name, b.name);
