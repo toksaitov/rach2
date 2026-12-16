@@ -10,6 +10,8 @@ Open Slack from Internet. Sign In to Slack opens the browser, and the `slack:` l
 
 On the Linux reference Slack opened its English sign-in window from Internet, opened Slack's email sign-in in Firefox and accepted a local `slack:` link from Firefox.
 
+On Rach2, on the installed system's desktop in QEMU, the script passed: the English sign-in window, Slack's email sign-in in Firefox, the `slack:` link back to the app, and the app opened again from the menu.
+
 ## Tests
 
 In a disposable desktop session, run `sh nix/apps/slack/prove.sh slack`. Start the app from the menu, open the browser sign-in, and follow a local `slack:` link back to the app. Quit from File and reopen it. The authenticated callback, attachment chooser, sending a private message and reading it after reopening wait for the owner's sign-in.
