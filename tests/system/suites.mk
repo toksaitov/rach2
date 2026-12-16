@@ -1929,7 +1929,7 @@ $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
 # host refuses it, and nothing left of any at the end. It is the case of
 # tests/cases/machine.containers.json, with check.c of
 # tests/system/containers/runtime as the /sbin/init of its RAM root.
-SOLE_INITS = cgroup2 cgroup2-limits containers devbpf fuse fuse-cache
+SOLE_INITS = cgroup2 cgroup2-limits containers devbpf fuse fuse-cache virtiofs virtiofs-store
 SOLE_GUESTS = $(addprefix $(ARCH_BUILD)/utils/sbin/,$(SOLE_INITS:%=%-guest) containers-probe)
 $(ARCH_BUILD)/utils/sbin/cgroup2-guest: tests/cases/machine/cgroup2_guest.c
 $(ARCH_BUILD)/utils/sbin/cgroup2-limits-guest: tests/system/limits/check.c
@@ -1939,6 +1939,8 @@ $(ARCH_BUILD)/utils/sbin/devbpf-guest: tests/cases/machine/devbpf_guest.c
 $(ARCH_BUILD)/utils/sbin/fuse-guest: $(addprefix tests/system/fuse/core/,check.c user.c check.h wire.h)
 $(ARCH_BUILD)/utils/sbin/fuse-cache-guest: \
     $(addprefix tests/system/fuse/cache/,check.c attrs.c cache.h) tests/system/fuse/core/wire.h
+$(ARCH_BUILD)/utils/sbin/virtiofs-guest: tests/system/virtiofs/check.c
+$(ARCH_BUILD)/utils/sbin/virtiofs-store-guest: tests/system/virtiofs/store.c
 $(SOLE_GUESTS): $(LIBC_STAMP)
 	@mkdir -p $(@D)
 	$(CROSS_PREFIX)gcc $(ARCH_CFLAGS) $(ARCH_LDFLAGS) -O2 -Wall -Wextra -Werror \

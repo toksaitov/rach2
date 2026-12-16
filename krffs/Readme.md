@@ -103,6 +103,7 @@ The images are written under `build/images/`, or `build/x86_64/images/` for x86-
 | `cgroup2-test`, `cgroup2-limits-test` | the RAM roots of `cgroup2` | `cgroup2-guest` or `cgroup2-limits-guest` as `/sbin/init` |
 | `devbpf-test` | the RAM root of `devbpf` | `devbpf-guest` as `/sbin/init` |
 | `fuse-test`, `fuse-cache-test` | the RAM roots of `fuse` | `fuse-guest` or `fuse-cache-guest` as `/sbin/init` |
+| `virtiofs-test`, `virtiofs-store-test` | the RAM roots of `virtiofs` | `virtiofs-guest` or `virtiofs-store-guest` as `/sbin/init` |
 | `containers-test` | the RAM root of `containers` | `containers-guest` as `/sbin/init`, runc, and the containers' root with `containers-probe` |
 | `oom-test` | the RAM root of `machine.memory.oom-two-users` | `oompressure-guest` as `/sbin/init` and as the accounts' shell, and Dropbear |
 | `login-test-strict`, `login-test-shell` | the two RAM roots of `login` | one system, with `init-login` or `init-shell`, and no `/bin/login` |
