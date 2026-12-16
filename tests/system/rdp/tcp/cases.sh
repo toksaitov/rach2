@@ -131,12 +131,13 @@ else
 fi
 PASS_A=rdp-test-$$-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
 
-# slow_link DELAY KBITS: put a relay with that delay each way and that rate
-# between the clients and rdpd, until the case ends; PORT is then its port.
-# What is written to LINK changes the link, as rdp-relay.c lists.
+# slow_link DELAY KBITS [HOLD]: put a relay with that delay each way and that
+# rate between the clients and rdpd, until the case ends, holding no more
+# than HOLD bytes of TCP when given; PORT is then its port. What is written
+# to LINK changes the link, as rdp-relay.c lists.
 slow_link() {
     LINK=$C/link
-    "$BIN/rdp-relay" "$PORT" "$1" "$2" "$LINK" 2>"$C/relay.log" &
+    "$BIN/rdp-relay" "$PORT" "$1" "$2" "$LINK" ${3:+"$3"} 2>"$C/relay.log" &
     RELAY=$!
     i=0
     while ! grep -q '^rdp-relay: listening' "$C/relay.log"; do
@@ -458,6 +459,85 @@ case_skipped_frames() {
             return 1
         top=$((top + 320))
     done
+}
+
+# rate N suspended|end: the Nth connection's H.264 rate, in kbit/s, when its
+# client suspended its acknowledgements, or at its end; empty when it did
+# not log one.
+rate() {
+    pid=$(connections | sed -n "$1p")
+    case $2 in
+    suspended) what='the client suspends its frame acknowledgements, at \([0-9]*\) kbit\/s' ;;
+    *) what='frames: .* \([0-9]*\) kbit\/s' ;;
+    esac
+    [ -n "$pid" ] && sed -n "s/^rdp-connection: $pid [^:]*: $what\$/\1/p" "$C/rdpd.log"
+}
+
+# ended N: wait until N connections have ended.
+ended() {
+    i=0
+    while [ "$(grep -c ': the connection ends$' "$C/rdpd.log")" -lt "$1" ]; do
+        kill -0 "$RDPD" 2>/dev/null && tick 300 || return 1
+    done
+}
+
+# A client that suspends its frame acknowledgements, as Windows App does a
+# few seconds into a connection, still has the rate follow the link, from
+# what TCP says of it: the rate rises over the loopback while frames go, as
+# it does for a client that acknowledges them, and falls over a line of
+# 100 kbit/s whose small buffer leaves what it cannot carry unsent in the
+# server's socket, where the picture still follows the input. The server
+# logs each suspension once.
+case_suspended_acks() {
+    serve || return 1
+    server_port=$PORT
+    set -- -e "frame 60000"
+    for x in $(seq 40 20 800); do
+        set -- "$@" -e "click $x 300" -e "wait 200"
+    done
+    probe suspended.log /gfx:AVC444,frame-ack:off "$@" -e "pixel 800 300 e03030 60000" ||
+        why "the picture did not follow over the loopback; see suspended.log" || return 1
+    ended 1 || why "the connection did not end" || return 1
+    start=$(rate 1 suspended)
+    end=$(rate 1 end)
+    [ -n "$start" ] && [ -n "$end" ] ||
+        why "the server logged no suspension or no figures" || return 1
+    [ "$end" -gt "$start" ] ||
+        why "over the loopback the rate went from $start to $end kbit/s" || return 1
+    set -- -e "frame 60000"
+    for x in $(seq 40 20 800); do
+        set -- "$@" -e "click $x 340" -e "wait 200"
+    done
+    probe acked.log /gfx:AVC444 "$@" -e "pixel 800 340 e03030 60000" ||
+        why "the picture did not follow an acknowledging client; see acked.log" || return 1
+    ended 2 || why "the connection did not end" || return 1
+    end=$(rate 2 end)
+    [ -z "$(rate 2 suspended)" ] && [ -n "$end" ] && [ "$end" -gt "$start" ] ||
+        why "an acknowledging client's rate went from $start to ${end:-none} kbit/s" || return 1
+    slow_link 20 100 8192 || return 1
+    block=$(seq -s ' ' 1000 1199)
+    set -- -e "frame 60000"
+    for y in 420 460 500 540 580; do
+        set -- "$@" -e "clip $block" -e "wait 200" -e "$CTRL_V"
+        for x in 100 300 500 700 900; do
+            set -- "$@" -e "wait 200" -e "click $x $y"
+        done
+    done
+    probe slow.log /gfx:AVC444,frame-ack:off "$@" -e "pixel 900 580 e03030 120000"
+    rc=$?
+    PORT=$server_port
+    [ "$rc" -eq 0 ] || why "the picture did not follow over the slow line; see slow.log" ||
+        return 1
+    ended 3 || why "the connection did not end" || return 1
+    start=$(rate 3 suspended)
+    end=$(rate 3 end)
+    [ -n "$start" ] && [ -n "$end" ] && [ "$end" -lt "$start" ] ||
+        why "over the slow line the rate went from ${start:-none} to ${end:-none} kbit/s" ||
+        return 1
+    if [ "$(grep -c 'suspends its frame acknowledgements' "$C/rdpd.log")" -ne 2 ] ||
+        logged "acknowledges its frames again"; then
+        why "the server did not log each suspension once"
+    fi
 }
 
 case_reconnect_automatic() {
@@ -859,7 +939,7 @@ case_account_nologin() {
 }
 
 ALL="login keyboard_pointer unicode layouts clipboard clipboard_ways sound microphone resize codecs widths backlog \
-slow_link skipped_frames reconnect_automatic reconnect_ordinary replaced logout connection_killed wrong_password \
+slow_link skipped_frames suspended_acks reconnect_automatic reconnect_ordinary replaced logout connection_killed wrong_password \
 unknown_user revoked account_made_again credentials_open certificate_refused \
 certificate_trusted screen_permission udp_transports udp_declined udp_refused udp_lost_before \
 udp_lost_after udp_path_change udp_loss udp_avc_declined udp_idle udp_choice udp_mtu account_locked account_expired account_nologin"
