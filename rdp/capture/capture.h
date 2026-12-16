@@ -91,7 +91,8 @@ struct rdp_frame {
     uint32_t stride;
     int memfd;
     uint64_t mem_offset;
-    /* A prepared AVC420 view, with both strides padded to a macroblock. */
+    /* A prepared AVC420 view or NULL: padded luma followed by interleaved
+     * chroma. Both strides and the luma height are multiples of 16. */
     const uint8_t *nv12;
 
     /* RDP_FRAME_DMABUF: the buffer's planes and layout. `fence_fd` is a
