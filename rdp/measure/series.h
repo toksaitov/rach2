@@ -51,12 +51,13 @@ struct motion {
  * is at least `least` away from the last new one. The first place counts as
  * the position before the motion. With `until` 0 the motion is watched from
  * its first new picture to its last, since the wait before the first is the
- * input's delay. Otherwise it is watched from the first place to the time
- * `until`, and the times with no new picture before the first and after the
- * last count as freezes too; neither is an interval between two pictures.
- * The rate of new pictures is steps / span.
+ * input's delay, and `from` is not used. Otherwise it is watched from the time
+ * `from`, at or before the first place, to the time `until`, and the times
+ * with no new picture before the first and after the last count as freezes
+ * too; neither is an interval between two pictures. With no place at all the
+ * whole of that time is one. The rate of new pictures is steps / span.
  */
 void motion_add(struct motion *m, const struct place *places, size_t count, long least,
-                int64_t until);
+                int64_t from, int64_t until);
 
 #endif

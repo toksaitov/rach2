@@ -238,7 +238,7 @@ static int scroll_read(const struct shot *shots, size_t count, int rested, int64
     if (i < seen) {
         r->answered++;
         series_add(&r->answer, ms(sent, places[i].t));
-        motion_add(&r->motion, places, seen, MOVED, 0);
+        motion_add(&r->motion, places, seen, MOVED, 0, 0);
         for (stop = seen - 1; stop > 0 && labs(places[stop - 1].at - places[seen - 1].at) < MOVED;)
             stop--;
         for (i = 0; i < count; i++) {
@@ -342,7 +342,7 @@ static int drag_read(const struct shot *shots, size_t count, int rested, const s
         }
         seen++;
     }
-    motion_add(&r->motion, places, seen, MOVED, 0);
+    motion_add(&r->motion, places, seen, MOVED, 0, 0);
     if (seen && labs(places[seen - 1].at - end) > r->miss)
         r->miss = (int)labs(places[seen - 1].at - end);
     free(places);
@@ -429,7 +429,8 @@ static int clip_number(const struct plane *p, int cell)
 
 /**
  * Read the frames of the clip from the shots of its two markers, watched
- * until the time `until`.
+ * from the first shot until the time `until`. Shots whose markers cannot be
+ * read count as time with no new frame.
  */
 static int video_read(const struct shot *shots, size_t count, int cell, int64_t until,
                       struct result *r)
@@ -464,7 +465,7 @@ static int video_read(const struct shot *shots, size_t count, int cell, int64_t 
         places[seen].at = top;
         seen++;
     }
-    motion_add(&r->motion, places, seen, 1, until);
+    motion_add(&r->motion, places, seen, 1, count ? shots[0].t : until, until);
     free(places);
     return 0;
 }
