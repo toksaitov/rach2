@@ -143,12 +143,14 @@ static void check_pictures(uint8_t *a, uint8_t *b, uint8_t *c)
 
 /**
  * Check the quantiles of a series and the frames, freezes and stops of a
- * motion.
+ * motion, watched from its first new picture and over a whole time.
  */
 static void check_times(void)
 {
     /* Frames 40 ms apart, then gaps of 300 ms and of 1200 ms. */
     static const int at_ms[] = {0, 100, 140, 180, 480, 520, 1720, 1760};
+    /* A picture that stands for 3 s before the frames come. */
+    static const int late_ms[] = {0, 3000, 3040, 3080};
     struct place places[8];
     struct motion m;
     struct series s;
@@ -166,7 +168,7 @@ static void check_times(void)
         places[i].at = i * 10;
     }
     motion_add(&m, places, 8, 2, 0);
-    check(m.frames == 7 && m.interval.count == 6 && fabs(m.span - 1660.0) < 1e-6,
+    check(m.frames == 7 && m.steps == 6 && m.interval.count == 6 && fabs(m.span - 1660.0) < 1e-6,
           "frames and the time they span");
     check(m.freezes == 1 && m.stops == 1, "a freeze and a stop");
     series_free(&m.interval);
@@ -176,7 +178,21 @@ static void check_times(void)
     motion_add(&m, places, 8, 2, 0);
     check(m.frames == 0, "a pixel's wavering is no motion");
     motion_add(&m, places, 8, 1, INT64_C(5000000000));
-    check(m.stops == 2 && fabs(m.span - 4900.0) < 1e-6, "a stop that lasts to the end");
+    check(m.stops == 2 && m.freezes == 1 && fabs(m.span - 5000.0) < 1e-6,
+          "a stop that lasts to the end");
+    check(m.frames == 7 && m.steps == 7 && m.interval.count == 6,
+          "a stop at the end is no frame and no interval");
+    series_free(&m.interval);
+    memset(&m, 0, sizeof(m));
+    for (i = 0; i < 4; i++) {
+        places[i].t = late_ms[i] * INT64_C(1000000);
+        places[i].at = i;
+    }
+    motion_add(&m, places, 4, 1, INT64_C(3100000000));
+    check(m.stops == 1 && m.freezes == 0 && fabs(m.span - 3100.0) < 1e-6,
+          "a stop before the first new picture");
+    check(m.frames == 3 && m.steps == 3 && m.interval.count == 2,
+          "a stop before the first is no interval");
     series_free(&m.interval);
     series_free(&s);
 }

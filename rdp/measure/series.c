@@ -64,16 +64,15 @@ void series_free(struct series *s)
     memset(s, 0, sizeof(*s));
 }
 
-/** Add the time from one frame to the next, and what it counts as. */
-static void gap_add(struct motion *m, int64_t from, int64_t to)
+/** Add a time with no new picture to the span, and count it as a freeze. */
+static void still_add(struct motion *m, int64_t from, int64_t to)
 {
-    double gap = (double)(to - from) / 1e6;
+    double still = (double)(to - from) / 1e6;
 
-    series_add(&m->interval, gap);
-    m->span += gap;
-    if (gap > STOP)
+    m->span += still;
+    if (still > STOP)
         m->stops++;
-    else if (gap > FREEZE)
+    else if (still > FREEZE)
         m->freezes++;
 }
 
@@ -93,12 +92,15 @@ void motion_add(struct motion *m, const struct place *places, size_t count, long
         if (labs(places[i].at - at) < least)
             continue;
         if (seen)
-            gap_add(m, last, places[i].t);
+            series_add(&m->interval, (double)(places[i].t - last) / 1e6);
+        if (seen || until)
+            still_add(m, last, places[i].t);
         at = places[i].at;
         last = places[i].t;
         seen++;
     }
     m->frames += seen;
-    if ((double)(until - last) / 1e6 > FREEZE)
-        gap_add(m, last, until);
+    m->steps += until ? seen : seen ? seen - 1 : 0;
+    if (until > last)
+        still_add(m, last, until);
 }
