@@ -9363,11 +9363,7 @@ static int bind_refs(struct vfs_ref *sref, struct vfs_ref *tref, int rec,
         vfs_tree_abort(m);
         return rc;
     }
-    rc = vfs_tree_attach(m);
-    if (rc == 0) {
-        klog(KLOG_INFO, "vfs", "bound: %s on %s", log_path(bp->full), log_path(bp->canon));
-    }
-    return rc;
+    return vfs_tree_attach(m);
 }
 
 /**
@@ -9647,7 +9643,7 @@ int vfs_do_move(const struct vfs_place *source, const struct vfs_place *target)
             if (rc == 0) {
                 rc = move_refs(&sref, &tref, pages, &st, pages + VFS_PATH_MAX);
             }
-            if (rc == 0) {
+            if (rc == 0 && !sref.mnt->bind_of) {
                 klog(KLOG_INFO, "vfs", "moved: %s", log_path(sref.mnt->covered_path));
             }
             vfs_ref_release(&sref);
@@ -10340,7 +10336,10 @@ void vfs_pivot_done(void)
  * The end of a bind's unmount, after its operations drained and nothing
  * holds it: its root and covered node are put back and its parent, if any,
  * and base let go; the file system it showed is not written, since its base
- * still shows it. A namespace's copy of its root has no parent.
+ * still shows it. A namespace's copy of its root has no parent. The log has
+ * a record of it only when its opens and releases differ: a bind is made,
+ * moved and unmounted with no record, as on Linux, since a sandbox of Nix
+ * makes one for each path its build depends on, over a thousand.
  */
 static int unmount_bind(struct vfs_mount *m)
 {
@@ -10353,8 +10352,10 @@ static int unmount_bind(struct vfs_mount *m)
     inotify_unmount(m);
     vfs_ns_unlock(m);
     bind_let_go(m);
-    klog(KLOG_INFO, "vfs", "unmounted %s: %d opens, %d releases", log_path(m->covered_path),
-         (int)m->opens, (int)m->releases);
+    if (m->opens != m->releases) {
+        klog(KLOG_INFO, "vfs", "unmounted %s: %d opens, %d releases", log_path(m->covered_path),
+             (int)m->opens, (int)m->releases);
+    }
     cov.mnt = m->parent;
     cov.node = m->covered;
     if (cov.node) {
