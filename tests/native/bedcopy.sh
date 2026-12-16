@@ -8,13 +8,15 @@
 # machine at ADDRESS, whose SSH server listens on PORT, 22 by default. The
 # files and their digests are those of tests/kvm/ref/lenovo-bed.sha256, or of
 # BED_SUMS, and go to /var/native/bed. A file there whose digest is right is
-# kept. The others must fit in what the partition has free, with the room of
-# the wrong copies they replace, before any file there is removed or written,
-# and leave RESERVE free: each is written a MiB at a time under a name of its
-# own, a MiB of zeros left as a hole, checked by its digest as the partition
-# gives it back, and then renamed, so that a copy cut short leaves no file
-# that a case would take. The machine has GNU dd, whose conv=sparse BusyBox's
-# lacks; this computer has perl, which counts the MiB that dd will write.
+# kept. The others must fit, with RESERVE left free, in what the partition has
+# free and the blocks of the wrong copies they replace that have no other name,
+# before any file there is removed, and in what it has free once those are
+# removed, before any is written. Each is written a MiB at a time under a name
+# of its own, a MiB of zeros left as a hole, checked by its digest as the
+# partition gives it back, and then renamed, so that a copy cut short leaves no
+# file that a case would take. The machine has GNU dd, whose conv=sparse
+# BusyBox's lacks; this computer has perl, which counts the MiB that dd will
+# write.
 #
 # It prints `bedcopy: NAME: kept` or `bedcopy: NAME: copied` for each file and
 # ends 0 when every file is in place. A failure is named on stderr as
@@ -77,9 +79,11 @@ machine "[ -d /var/native ] || mkdir -m 0711 /var/native; mkdir -p -m 0755 $to &
     < /dev/null || refuse "$to could not be made on the machine"
 
 # What is there already, by its digest, what the others need in KiB, and the
-# room of the wrong copies that they replace. A written MiB takes 1024 KiB and
-# at most 8 more of the file system's indirect blocks of every level, with
-# blocks of 1 KiB or 4 KiB alike, and a file 1 MiB more for its own.
+# KiB that removing the wrong copies they replace gives back: the blocks of
+# each that has no other name, since a file with another gives back none. A
+# written MiB takes 1024 KiB and at most 8 more of the file system's indirect
+# blocks of every level, with blocks of 1 KiB or 4 KiB alike, and a file 1 MiB
+# more for its own.
 missing='' need=0 old=0
 for name in $names; do
     want=$(sed -n "s/^\([0-9a-f]*\)  $name\$/\1/p" "$sums")
@@ -91,7 +95,8 @@ for name in $names; do
     fi
     [ -f "$dir/$name" ] || refuse "$dir has no $name"
     count=$(written "$dir/$name") || refuse "$dir/$name could not be read"
-    room=$(machine "[ ! -f $to/$name ] || du -k $to/$name | cut -f 1" < /dev/null) ||
+    room=$(machine "[ ! -f $to/$name ] || stat -c '%h %b %B' $to/$name |
+        awk '\$1 == 1 { print int(\$2 * \$3 / 1024) }'" < /dev/null) ||
         refuse "the machine does not answer"
     missing="$missing $name"
     need=$((need + count * 1032 + 1024))
@@ -103,10 +108,14 @@ free=$(machine "df -k $to | awk 'NR == 2 { print \$4 }'" < /dev/null)
 [ "$((${free:-0} + old))" -gt "$((need + RESERVE))" ] ||
     refuse "the root partition has ${free:-0} KiB free and $old in wrong copies, and the files take up to $need with $RESERVE kept free"
 
-# A file there with a wrong digest gives its room back first.
+# A file there with a wrong digest gives its room back first. A process that
+# holds one open keeps its blocks, so the space is read again.
 for name in $missing; do
     machine "rm -f $to/$name" < /dev/null || refuse "the old $name could not be removed"
 done
+free=$(machine "df -k $to | awk 'NR == 2 { print \$4 }'" < /dev/null)
+[ "${free:-0}" -gt "$((need + RESERVE))" ] ||
+    refuse "the root partition has ${free:-0} KiB free once the wrong copies are removed, and the files take up to $need with $RESERVE kept free"
 
 for name in $missing; do
     want=$(sed -n "s/^\([0-9a-f]*\)  $name\$/\1/p" "$sums")
