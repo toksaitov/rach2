@@ -1,6 +1,6 @@
 # The package manager
 
-The installed system's packages come from Nix's daemon, which keeps one store under `/nix` for every account and installs into it from the package cache on the Mac and from NixOS's. Each account installs, updates, returns and removes its own programs in its own profile, without root's password, and never sees another account's profile change. Root collects what nobody uses. This directory has the daemon's settings, [../space](../space/default.nix) the command that refuses an installation which would not fit, and [tests/system/nix](../../tests/system/nix/check.py) the cases that run them on Rach2.
+The installed system's packages come from Nix's daemon, which keeps one store under `/nix` for every account and installs into it from the package cache on the Mac and from NixOS's. Each account installs, updates, returns and removes its own programs in its own profile, without root's password, and never sees another account's profile change. Root collects what nobody uses. This directory has the daemon's settings, [../space](../space/default.nix) the command that refuses an installation or an update which would not fit, and [tests/system/nix](../../tests/system/nix/check.py) the cases that run them on Rach2.
 
 ## Use
 
@@ -12,6 +12,7 @@ nix profile upgrade geany          # to the version the catalogue has now
 nix profile rollback               # back to the profile before
 nix profile remove geany
 rach2-profile add nixpkgs#sage     # install only if it fits
+rach2-profile upgrade --all        # update only if it fits
 nix-collect-garbage                # as root: what no profile and no program uses
 ```
 
@@ -71,7 +72,9 @@ A collection by an account other than root goes through the daemon, which reads 
 
 ### Space
 
-[rach2-profile(1)](../../man/man1/rach2-profile.1) has Nix name the store paths of what it is to install, without fetching them, and runs [space.sh](../../tools/nix/space.sh) on them with the caches the system names. That script adds up what the paths not yet installed take unpacked, from each cache's listing of their files, and refuses an installation that would leave the volume less than its reserve, before anything is downloaded. Then it runs `nix profile add`, while it holds a lock, so that two installs do not count the same space.
+[rach2-profile(1)](../../man/man1/rach2-profile.1) has Nix name the store paths of what it is to install, without fetching them, and runs [space.sh](../../tools/nix/space.sh) on them with the caches the system names. That script adds up what the paths not yet installed take unpacked, from each cache's listing of their files, and refuses an installation that would leave the volume less than its reserve, before anything is downloaded. The paths that were counted are then fetched by name, under a lock, so that two installs do not count the same space, and `nix profile` changes the profile with no cache and no builder to ask. Nix evaluates the installable again at that point, so a file or a registry that changed in between would otherwise bring in a package nobody counted; now the change fails, and what it wants is counted in its turn. An update takes the same way, with the installables that the profile's elements came from.
+
+`rach2-profile system`, for root, evaluates `/etc/nixos/system.nix` once, counts what Nix says it would fetch for it, builds it, checks the reserve again, since what is built here has no size beforehand, and gives the result to `nixos-rebuild`.
 
 ### Timeouts
 
@@ -84,7 +87,7 @@ A collection by an account other than root goes through the daemon, which reads 
 ## Limits
 
 * `rach2-profile` knows the size of a package that a cache has. One that would be built on the machine is refused with the path that no cache has; install it with `nix profile add`, after `df -h /nix`.
-* `nix profile upgrade` is not checked for space.
+* `nix profile` and `nixos-rebuild` run by themselves check no space, and neither do pip, `docker pull` and `docker build`.
 * The first evaluation of `nixpkgs` writes into the store the derivations of the package and of the whole bootstrap of the standard environment, some 780 files, each with a lock file made and removed beside it in `/nix/store`. The first `nix eval nixpkgs#hello.outPath` took 33 s under KVM, the second 5 s, and a second account's first 7 s.
 * The private part of the Mac's cache needs `/etc/nix/netrc`, which only root reads, so `rach2-profile` run by an account cannot count a vendor's program; the system's configuration installs those.
 * `auto-allocate-uids` and `cgroups` are experimental features of Nix 2.35.

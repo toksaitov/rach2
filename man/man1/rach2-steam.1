@@ -44,6 +44,10 @@ is a directory of the user's own that no one else may write, in a
 .Pa /data/steam
 that only root may write, since the client the user runs is in it;
 .It
+that the Steam directory there, and the directories in it that the client
+downloads and installs to, are on the data partition when their links are
+followed;
+.It
 that the data partition has 6144 MiB free, the reserve, before the
 client's first start; an installed client may start with less, so that
 its user can remove games, and
@@ -59,9 +63,17 @@ A Steam directory it finds at
 .Pa ~/.local/share/Steam ,
 as a start of
 .Pa /usr/bin/steam
-from a terminal leaves it, or at the place an earlier link named, is
+from a terminal leaves it, or at the place an earlier link leads to, is
 moved there first, when the data partition has room for it beside the
 reserve.
+What a link leads to is moved only when it is the user's own and holds
+Steam's
+.Pa steam.sh
+and
+.Pa ubuntu12_32 ;
+anything else stays as it is, and
+.Nm
+says so.
 A move across file systems copies the directory to
 .Pa .Steam.moving
 beside its new place and renames it whole, so that a move cut short

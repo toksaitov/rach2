@@ -1,9 +1,9 @@
-.Dd December 16, 2026
+.Dd December 17, 2026
 .Dt RACH2-PROFILE 1
 .Os
 .Sh NAME
 .Nm rach2-profile
-.Nd install packages into a Nix profile only when they fit
+.Nd install and update packages and the system only when they fit
 .Sh SYNOPSIS
 .Nm
 .Op Fl r Ar MIB
@@ -13,12 +13,19 @@
 .Op Fl r Ar MIB
 .Cm check
 .Ar INSTALLABLE ...
+.Nm
+.Op Fl r Ar MIB
+.Cm upgrade
+.Fl -all | Ar NAME ...
+.Nm
+.Op Fl r Ar MIB
+.Cm system
+.Cm build | boot | switch
 .Sh DESCRIPTION
 .Nm
-asks the caches that the system's Nix names what the packages
-.Ar INSTALLABLE
-would take on the store's volume, and refuses them before anything is
-downloaded when they would leave less free than the reserve.
+asks the caches that the system's Nix names what packages would take on the
+store's volume, and refuses them before anything is downloaded when they
+would leave less free than the reserve.
 An
 .Ar INSTALLABLE
 is what
@@ -32,19 +39,53 @@ them.
 The check follows their references through the caches' records to the paths
 the store lacks, and adds up what each takes unpacked from the cache's
 listing of its files: blocks, inodes, and the rows of Nix's database.
-A path whose listing a cache lacks is estimated from its size.
+A path whose listing a cache lacks, or has only in part, counts for the most
+files and blocks that an archive of its size can hold.
+When Nix cannot say what the store has, or the volume's free space or inodes
+cannot be read, nothing is installed.
 .Pp
 The commands are:
 .Bl -tag -width Ds
 .It Cm add
-Check, then run
-.Ql nix profile add Ar INSTALLABLE ... ,
-while holding a lock that keeps a second
+Check, fetch the store paths that were counted while holding a lock that
+keeps a second
 .Nm
-from counting the same space.
+from counting the same space, then run
+.Ql nix profile add Ar INSTALLABLE ... .
 .It Cm check
 Check, and install nothing.
+.It Cm upgrade
+The same for
+.Ql nix profile upgrade :
+the programs
+.Ar NAME ,
+as
+.Ql nix profile list
+names them, or every program of the profile.
+.It Cm system
+As root, build the system of
+.Pa /etc/nixos/system.nix
+when what it fetches fits.
+.Cm build
+leaves a link to it,
+.Pa result ,
+in the current directory.
+.Cm boot
+and
+.Cm switch
+check the reserve again, since what is built on the machine has no size
+beforehand, and run
+.Ql nixos-rebuild boot
+or
+.Ql nixos-rebuild switch
+with that system.
 .El
+.Pp
+Nix evaluates an installable again when it changes the profile, and a file
+or a registry may have changed since the count.
+So the profile is changed with no cache and no builder to ask.
+When it wants other paths than those counted, they are counted and fetched
+in their turn, three times at most.
 .Pp
 The options are:
 .Bl -tag -width Ds
@@ -55,13 +96,17 @@ MiB free.
 Without it the reserve is 5% of the volume, and at least 1 GiB.
 .El
 .Sh EXIT STATUS
-0 when the check passed, or the status of
-.Ql nix profile add ;
+0 when the check passed, or the status of Nix or of
+.Ql nixos-rebuild ;
 1 when the space does not suffice; and 2 for a fault, such as a path that no
 cache has.
 .Sh EXAMPLES
 Install Sage, which takes 4.6 GiB, only if the volume holds it:
 .Dl rach2-profile add nixpkgs#sage
+Update every program of the account, if the volume holds the new versions:
+.Dl rach2-profile upgrade --all
+As root, try an edited configuration at the next boot:
+.Dl rach2-profile system boot && reboot
 .Sh DIAGNOSTICS
 Progress and diagnostics go to standard error.
 .Bl -diag
@@ -81,12 +126,22 @@ after them when it cannot hold the packages.
 .It space: no cache has NAME
 A path that would be built on this machine, whose size is not known before
 it is built.
-.It space: no listing of N paths, the first NAME; their files are estimated
+.It space: no listing of N paths, the first NAME; they count for the most their size allows
+.It space: cannot ask Nix what is installed
+.It space: cannot read the inodes of the volume of DIR
+Nothing was installed.
+.It space: the packages changed while they were fetched: counting again
 .El
 .Sh SEE ALSO
-.Xr packages 7
+.Xr packages 7 ,
+.Xr rach2-generation 8
 .Sh CAVEATS
 An account cannot read the password of the private part of the Mac's cache,
 so a vendor's program there counts as a path that no cache has.
-.Ql nix profile upgrade
-is not checked.
+.Ql nix profile
+and
+.Ql nixos-rebuild
+run by themselves check nothing.
+What
+.Cm system
+builds on the machine is seen only once it is built.

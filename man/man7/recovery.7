@@ -286,8 +286,9 @@ then run
 .Ql bootctl commit .
 .It NixOS system
 On the NixOS system,
-.Ql nixos-rebuild boot
-builds a generation and has the next boot try it once.
+.Ql rach2-profile system boot
+builds a generation, when the store's volume holds it, and has the next boot
+try it once.
 One built elsewhere is fetched from the package cache and published the
 same way:
 .Bd -literal -offset indent
