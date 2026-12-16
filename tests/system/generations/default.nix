@@ -5,7 +5,8 @@
 #   g1  what the disk is installed with
 #   g2  g1 with more packages, so that a switch to it fetches store paths
 #   g3  g2 whose checks never pass, so that its boot is marked as failed,
-#       with a login window, and somebody signed in when a case says so
+#       with a login window, and, when a case says so, somebody signed in, a
+#       check that never ends or no logind
 #   g4  g1 with its root in memory, made again at each boot
 #   l1  g1 for a trial on the Lenovo, which goes back to the GNU root by
 #       itself once its checks have passed
@@ -88,7 +89,7 @@ let
     args:
     (more args)
     // {
-      rach2.health.checks.broken = "false";
+      rach2.health.checks.broken = "[ ! -e /var/lib/rach2-test/hang ] || sleep infinity; false";
       rach2.health.timeout = args.lib.mkForce 30;
     };
   # The sessions that wait when the checks of g3 fail: the desktop's login
@@ -123,6 +124,7 @@ let
       systemd.services.rach2-test-person = session "test" "user" // {
         unitConfig.ConditionPathExists = "/var/lib/rach2-test/signed-in";
       };
+      systemd.services.systemd-logind.unitConfig.ConditionPathExists = "!/var/lib/rach2-test/no-logind";
       systemd.services.rach2-health.serviceConfig.StandardError = "journal+console";
     };
 in

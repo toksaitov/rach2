@@ -46,7 +46,11 @@ from pathlib import Path
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__)))))
+# Nix copies nix/ into each generation, so nothing is compiled into it.
+sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(REPO, "tools/nix"))
+sys.path.append(os.path.join(REPO, "nix/boot"))  # last, since it has a check.py too
+import powercut  # noqa: E402  pylint: disable=wrong-import-position
 import server  # noqa: E402  pylint: disable=wrong-import-position
 
 BUILD = os.path.join(REPO, "build/x86_64")
@@ -95,15 +99,16 @@ PROFILE = (
 
 # Typed once at a root shell: `cut N COMMAND...` runs COMMAND with the machine
 # stopped before the N-th step that reaches the disk, a sync or a call of
-# bootctl. Its functions of those names, exported, take the place of the
-# programs in rach2-generation, a bash script, whose own PATH comes after them.
+# bootctl, which it names. Its functions of those names, exported, take the
+# place of the programs in rach2-generation, a bash script, whose own PATH
+# comes after them.
 # A COMMAND that ends says UNCUT, and its status is cut's.
 CUT = (
     "cut() { ( export STOP=$1; shift; rm -f /run/steps;"
     " step() { echo x >> /run/steps; [ \"$(wc -l < /run/steps)\" -ne \"$STOP\" ] ||"
-    " { echo CUT > /dev/tty; sleep 1000; }; };"
-    " sync() { step; command sync \"$@\"; };"
-    " rach2-bootctl() { step; command rach2-bootctl \"$@\"; };"
+    " { echo \"CUT $*\" > /dev/tty; sleep 1000; }; };"
+    " sync() { step sync \"$@\"; command sync \"$@\"; };"
+    " rach2-bootctl() { step bootctl \"$@\"; command rach2-bootctl \"$@\"; };"
     " export -f step sync rach2-bootctl; \"$@\" ); set -- $?; echo UNCUT; return $1; }"
 )
 
@@ -390,6 +395,9 @@ class Machine:
         the default."""
         self.start()
         self.metal()
+        said = self.do_metal("readlink /data/nix/var/nix/gcroots/rach2/running")
+        if self.gens["g1"] + "\n" not in said:
+            raise Failed("the generation that stage.sh put there is not pinned: " + said)
         self.type("bootctl fallback; bootctl env saved_entry fallback; "
                   "bootctl image %s:%s; bootctl trial candidate; bootctl status" % (SPEC, IMAGE))
         self.expect("root image: %s; the candidate boots it" % re.escape(SPEC + ":" + IMAGE))
@@ -461,48 +469,60 @@ class Machine:
         self.whole()
         return name
 
-    def running(self):
-        """Return the name of the generation the image's record names."""
-        said = self.do("cat /etc/rach2/generation").strip()
-        if said not in self.by_path:
-            raise Failed("the record names " + said)
-        return self.by_path[said]
+    def look(self):
+        """Return the record this boot took and the records and pins it has."""
+        return powercut.look(self.do(powercut.LOOK), self.by_path)
 
-    def cuts(self, command, prepare, least):
-        """Cut the power before each step of `command` in turn, until it runs
-        to its end, with g1 running and `prepare` done before each. After each
-        cut, g1 or g2 must come up, pass its checks and stay at the boot after
-        it, with the store and the user's file whole; g1 is then made the
-        running one again. Fewer than `least` cuts is a failure."""
-        steps = 0
-        while True:
-            steps += 1
-            prepare()
-            self.type("cut %d %s; echo \"DONE $?\"" % (steps, command))
-            if self.expect("(?m)^(CUT|UNCUT)$").group() == "UNCUT":
+    def cuts(self, command, plan, prepare=None):
+        """Cut the power before each step of `command`, whose steps are `plan`,
+        and once more after the last, with g1 running and `prepare` done before
+        each. After each cut the boot must take the generation, and find the
+        records and pins, that the plan allows there. Its checks, held back
+        until it has been looked at, must pass, with the store and the user's
+        file whole, and the boot after it must start the same generation; g1 is
+        then made the running one again."""
+        for step in range(1, len(plan) + 2):
+            if prepare:
+                prepare()
+            self.do("mkdir -p /var/lib/rach2-test; touch /var/lib/rach2-test/hold; sync")
+            before = self.look()[1]
+            self.type("cut %d %s; echo \"DONE $?\"" % (step, command))
+            at = self.expect(r"(?m)^(?:CUT (.*)|UNCUT)\n").group(1)
+            want = plan[step - 1][0] if step <= len(plan) else None
+            if at != want:
+                raise Failed("step %d of '%s' is '%s' and not '%s'" % (step, command, at, want))
+            if at is None:
                 self.expect(r"(?m)^DONE 0$", never=r"(?m)^DONE [1-9]")
-                break
             self.cut()
-            first = self.back(("g1", "g2"))
+            self.start()
+            # A record armed before it is there ends in a restart, which
+            # hides it.
+            name = self.up(never="; restarting")
+            self.login()
+            taken, found = self.look()
+            why = powercut.judge(before, plan, step, name, taken, found)
+            if not why:
+                self.do("rm -f /var/lib/rach2-test/hold")
+                self.checked()
+                self.whole()
+                why = powercut.settled(before, name, self.look()[1])
+            if why:
+                raise Failed("'%s' cut at step %d, '%s': %s" % (command, step, at, why))
             self.reboot()
             again = self.up()
             self.login()
             self.checked()
-            if again != first:
-                raise Failed("step %d: %s passed, and then %s started" % (steps, first, again))
-            if again != self.running():
-                raise Failed("step %d: %s started, and the record names another" % (steps, again))
-            print("generations:   cut at step %d: %s, then %s" % (steps, first, again), flush=True)
-            if again != "g1":
+            if again != name:
+                raise Failed("step %d: %s passed, and then %s started" % (step, name, again))
+            print("generations:   cut at step %d, %s: %s" % (step, at or "its end", name),
+                  flush=True)
+            if name != "g1":
                 self.do("rach2-generation publish " + self.gens["g1"])
                 self.reboot()
                 if self.up() != "g1":
-                    raise Failed("step %d: g1 did not come back" % steps)
+                    raise Failed("step %d: g1 did not come back" % step)
                 self.login()
                 self.checked()
-            self.status(running="g1", candidate="none")
-        if steps - 1 < least:
-            raise Failed("only %d steps were cut" % (steps - 1))
 
 
 def case_switch(m):
@@ -578,6 +598,56 @@ def case_signedin(m):
     said = m.checked()
     if "failed " + m.gens["g3"] not in said:
         raise Failed("the health record does not name g3: " + said)
+    m.status(running="g1", candidate="none", fallback="none")
+    m.whole()
+    m.off()
+
+
+def case_hungcheck(m):
+    """A generation with a check that never ends fails once the checks' time
+    is over, and the machine goes back to the one before."""
+    m.install()
+    m.do("mkdir -p /var/lib/rach2-test && touch /var/lib/rach2-test/hang")
+    m.switch("g3")
+    m.reboot()
+    if m.up() != "g3":
+        raise Failed("the candidate did not start")
+    m.expect("rach2-health: extra_broken: did not end before the time was over\n")
+    # The check after it has no time left.
+    m.expect("rach2-health: this boot stays marked as failed: extra_broken extra_held\n")
+    m.expect("rach2-health: nobody is signed in; restarting", "the machine stays up")
+    if m.up() != "g1":
+        raise Failed("the machine did not go back to g1")
+    m.login()
+    if "failed " + m.gens["g3"] not in m.checked():
+        raise Failed("the health record does not name g3")
+    m.status(running="g1", candidate="none", fallback="none")
+    m.whole()
+    m.off()
+
+
+def case_nologind(m):
+    """A generation that fails its checks with no logind to say who is signed
+    in stays up, and the next boot goes back to the one before."""
+    m.install()
+    m.do("mkdir -p /var/lib/rach2-test && touch /var/lib/rach2-test/no-logind")
+    m.switch("g3")
+    m.reboot()
+    if m.up() != "g3":
+        raise Failed("the candidate did not start")
+    m.expect("rach2-health: services: systemd-logind.service is not active\n")
+    m.expect("rach2-health: who is signed in is not known, so the machine stays up: ",
+             "nobody is signed in")
+    # The login prompt may have come before what the checks said.
+    m.type("")
+    m.login()
+    m.status(running="g1", candidate="g3", booted="candidate", next_boot="running")
+    m.reboot()
+    if m.up() != "g1":
+        raise Failed("the next boot did not go back to g1")
+    m.login()
+    if "failed " + m.gens["g3"] not in m.checked():
+        raise Failed("the health record does not name g3")
     m.status(running="g1", candidate="none", fallback="none")
     m.whole()
     m.off()
@@ -691,7 +761,8 @@ def case_memory(m):
     m.do("timedatectl set-timezone Asia/Kolkata;"
          " until readlink /image/etc/localtime | grep Kolkata; do sleep 1; done")
     m.do("echo a > /etc/undeclared; mkdir /opt; echo b > /opt/b; rm /etc/rach2-test;"
-         " echo kept > /var/lib/rach2-test/kept")
+         " echo kept > /var/lib/rach2-test/kept;"
+         " echo c > /etc/rach2/generation.old; mkdir /etc/rach2/generation.d")
     if "Read-only" not in m.do("touch /nix/store/x 2>&1", None):
         raise Failed("the store is writable")
     m.reboot()
@@ -701,8 +772,10 @@ def case_memory(m):
     m.checked()
     m.do(RUNNING)
     root("tmpfs", "g4 again")
-    said = m.do("ls /etc/undeclared /opt 2>&1", 2)
-    for want in ("'/etc/undeclared': No such", "'/opt': No such"):
+    m.status(running="g4", fallback="g1")
+    gone = ("/etc/undeclared", "/opt", "/etc/rach2/generation.old", "/etc/rach2/generation.d")
+    said = m.do("ls %s 2>&1" % " ".join(gone), 2)
+    for want in ("'%s': No such" % path for path in gone):
         if want not in said:
             raise Failed("no '%s' in: %s" % (want, said))
     holds("/etc/rach2-test", "g4", "g4 again")
@@ -760,10 +833,11 @@ def case_cut_transfer(m):
 
 
 def case_cut_publish(m):
-    """Power lost before each step of publishing a generation."""
+    """Power lost before each step of publishing a generation, which starts
+    only when the last one, that arms it, has ended."""
     m.install()
     m.fetch("g2")
-    m.cuts("rach2-generation publish " + m.gens["g2"], lambda: None, 6)
+    m.cuts("rach2-generation publish " + m.gens["g2"], powercut.publish("g2"))
     m.off()
 
 
@@ -810,9 +884,9 @@ def case_cut_healthy(m):
         if m.up() != "g2":
             raise Failed("the candidate did not start")
         m.login()
-        m.do("systemctl stop rach2-health; rm /var/lib/rach2-test/hold")
+        m.do("systemctl stop rach2-health")
 
-    m.cuts("rach2-generation healthy", prepare, 10)
+    m.cuts("rach2-generation healthy", powercut.healthy("g2", "g1", "candidate"), prepare)
     m.off()
 
 
