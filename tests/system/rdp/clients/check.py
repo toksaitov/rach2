@@ -304,10 +304,11 @@ def xfce(guest, encoder="software"):
 def keyboard(guest):
     """Type by scan codes in each of the system's keyboards, which Alt+Shift
     and a click on the panel's mark switch, and require the file the mark
-    reads to name the one in use: after a client's lock sync, which keeps
-    it, after a reconnection, and for clients of each layout, one of which
-    the system lacks and the keymap adds. Each connection leaves its text
-    selected, and the next types over it."""
+    reads to name the one in use, and the mark to show EN, RU and KG: after
+    a client's lock sync, which keeps the layout, after a reconnection, and
+    for clients of each layout, one of which the system lacks and the keymap
+    adds. Each connection leaves its text selected, and the next types over
+    it."""
     select = "chord 0x1d 0x1e"
     switch = "chord 0x38 0x2a"
 
@@ -321,8 +322,12 @@ def keyboard(guest):
         """Connect a client of the Windows layout `layout` and run `commands`."""
         guest.client("frame", *commands, options=("/size:1366x768", f"/kbd:layout:{layout}"))
 
-    # The mark, between the volume and the clock, left of the user's name.
+    # The mark lies between the volume and the clock, left of the user's
+    # name. Each word lights a pixel of it at 1366x768 that the others leave
+    # dark: the foot of EN's E, the bowl of RU's R and the arm of KG's K.
     panel_mark = "click 1231 13"
+    shows = {"us": "pixel 1226 17 d4d8d9", "ru": "pixel 1229 11 c8cccd",
+             "kg": "pixel 1228 11 a4a8a9"}
     # qwe, then Russian and Kyrgyz after Alt+Shift and Shift+Alt, with Caps
     # Lock on from the client for one key, then the next after a click.
     client("0x0409", "pixel 550 375 ffffff", "click 550 375", select,
@@ -330,12 +335,12 @@ def keyboard(guest):
            "locks caps", "key 0x10", "locks", mark("ru"), "chord 0x2a 0x38", mark("kg"),
            "key 0x0c 0x0d 0x2b", switch, mark("us"), "key 0x10", select, COPY,
            "expect-clip qwe\u0439\u0446\u0443\u0419\u04e9\u04a3\u04afq",
-           panel_mark, mark("ru"))
+           shows["us"], panel_mark, mark("ru"), shows["ru"])
     print("rdp-installed: Alt+Shift and the panel's mark switch the keyboards, a lock sync not")
     # A client of the same layout finds Russian in use, and one of another
     # layout begins on its own, the keymap adding German.
-    client("0x0409", mark("ru"), "key 0x10", switch, mark("kg"), switch, mark("us"),
-           select, COPY, "expect-clip \u0439")
+    client("0x0409", mark("ru"), shows["ru"], "key 0x10", switch, mark("kg"), shows["kg"],
+           switch, mark("us"), select, COPY, "expect-clip \u0439")
     client("0x0407", mark("de"), "key 0x15", switch, mark("us"), "key 0x15", select, COPY,
            "expect-clip zy")
     client("0x0440", mark("kg"), "key 0x0c", switch, mark("us"), select, COPY,
