@@ -2257,6 +2257,23 @@ int32_t fifo_attach(struct fd_entry *e, const void *mnt, uint64_t ino, int flags
     return -ENXIO;
 }
 
+/** No row's descriptor is an end of a pipe that pipe(2) made: 0. */
+int pipe_anonymous(const struct fd_entry *e)
+{
+    (void)e;
+    return 0;
+}
+
+/** Open a pipe again through its descriptor's link, which no row does:
+ * -ENXIO. */
+int32_t pipe_reopen(struct fd_entry *e, const struct fd_entry *src, int flags)
+{
+    (void)e;
+    (void)src;
+    (void)flags;
+    return -ENXIO;
+}
+
 /** No row names a device: NULL. */
 const char *devfs_name_of(int block, uint32_t rdev)
 {
