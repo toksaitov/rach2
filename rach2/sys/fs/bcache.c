@@ -1803,6 +1803,41 @@ static int flush_owed(block_device_t *dev, struct bbuf *const *run, int n)
     return 0;
 }
 
+/** Whether `order_flush` flushes `dev` before the `n` buffers of `run`: on a
+ * disk that keeps a cache, unless they are `after` blocks that follow only
+ * firsts on the medium already, or need no write a flush has yet to cover
+ * (`flush_owed`). `wb_lock` is held. */
+static int flush_due(block_device_t *dev, struct bbuf *const *run, int n)
+{
+    uint32_t lf;
+    int due;
+
+    if (!keeps_cache(dev)) {
+        return 0;
+    }
+    lf = cache_lock();
+    due = !(firsts_only(run, n) && dev->firsts_unflushed == dev->firsts_flushed) &&
+          flush_owed(dev, run, n);
+    cache_unlock(lf);
+    return due;
+}
+
+/** Flush `dev`, a disk that keeps a cache, with `wb_lock` given up for the
+ * flush, and record a failure as a failed write's. 0, or -errno. */
+static int cache_flush(block_device_t *dev)
+{
+    int held = wb_out();
+    int rc = flush_firsts(dev);
+
+    wb_back(held);
+    if (rc != 0) {
+        klog(KLOG_WARN, "bcache", "write: flush failed (%d)", rc);
+        write_failed_mark(dev, 0);
+        device_failed(dev, 0, rc);
+    }
+    return rc;
+}
+
 /** Put what a disk under `dev` holds in its cache on the medium
  * (`keeps_cache`), before the `n` buffers of `run`, one of which must
  * follow what went before it; a write-through disk with nothing unflushed
@@ -1814,28 +1849,7 @@ static int flush_owed(block_device_t *dev, struct bbuf *const *run, int n)
  * write's. 0, or -errno. */
 static int order_flush(block_device_t *dev, struct bbuf *const *run, int n)
 {
-    uint32_t lf;
-    int rc, held, done;
-
-    if (!keeps_cache(dev)) {
-        return 0;
-    }
-    lf = cache_lock();
-    done = (firsts_only(run, n) && dev->firsts_unflushed == dev->firsts_flushed) ||
-           !flush_owed(dev, run, n);
-    cache_unlock(lf);
-    if (done) {
-        return 0;
-    }
-    held = wb_out();
-    rc = flush_firsts(dev);
-    wb_back(held);
-    if (rc != 0) {
-        klog(KLOG_WARN, "bcache", "write: flush failed (%d)", rc);
-        write_failed_mark(dev, 0);
-        device_failed(dev, 0, rc);
-    }
-    return rc;
+    return flush_due(dev, run, n) ? cache_flush(dev) : 0;
 }
 
 /** Let go of `b`, held by the caller, and wake whoever waits for it. */
@@ -1900,6 +1914,173 @@ static int met_wait(struct buffer_wait *wait, struct buffer_wait *met)
     return 1;
 }
 
+/** The count of `dev`'s writes the last flush the cache made covers. */
+static uint64_t writes_covered(const block_device_t *dev)
+{
+    uint32_t lf = cache_lock();
+    uint64_t n = dev->writes_flushed;
+
+    cache_unlock(lf);
+    return n;
+}
+
+/* The most blocks one look along a block's way gathers (`way_level`), and
+ * the most blocks it keeps to read the waits of. */
+#define WAY_LEVEL 64
+#define WAY_STACK 128
+
+/* The blocks a look has yet to read the waits of, and the look's number,
+ * which each block it meets keeps in `seen`. A look runs under `wb_lock`
+ * and does not sleep, so one look at a time uses them. */
+static struct bbuf *way_stack[WAY_STACK];
+static uint32_t way_look;
+
+/**
+ * Meet `p`, a dirty block or image on the way to the block of the present
+ * look, once: one that waits for nothing, which for an image means the
+ * oldest of its block, puts its block into `out`, of `*n` blocks, when it
+ * may be written with the request `flags` without a flush of the disk
+ * before it and nobody holds it; one that waits is kept to read its waits
+ * in turn, while `way_stack` has room.
+ */
+static void way_meet(struct bbuf *p, uint32_t flags, uint64_t *out, int *n, int *sp)
+{
+    if (!p || p->seen == way_look) {
+        return;
+    }
+    p->seen = way_look;
+    if (first_before(p)) {
+        if (*sp < WAY_STACK) {
+            way_stack[(*sp)++] = p;
+        }
+        return;
+    }
+    if (*n < WAY_LEVEL && p->holder == -1 &&
+        !(follows(p) && flush_before(p, flags) && flush_due(p->dev, &p, 1))) {
+        out[(*n)++] = p->blk;
+    }
+}
+
+/**
+ * Gather into `out` the blocks on the way to the dirty block `b`, at any
+ * depth, that wait for nothing and may be written with the request `flags`
+ * without a flush of the disk before them (`way_meet`): every image and
+ * order of `b` and of the blocks it waits for, and every block the rules of
+ * the classes put before them (`must_precede`). An order leads to the
+ * oldest image of the block it names (`wait_way`), and every image met
+ * leads to the newer ones too, since their waits come next: a directory
+ * that took many names keeps an image of its parent's inode table block
+ * for each, which waits for that name's own block. The lists of the
+ * classes are read for the keyed buffer of a block alone, whose last mark
+ * is the latest of its images', so that a block of a thousand images costs
+ * one walk of them. Returns how many, at most WAY_LEVEL. `wb_lock` is
+ * held.
+ */
+static int way_level(struct bbuf *b, uint32_t flags, uint64_t *out)
+{
+    int n = 0, sp = 0;
+
+    way_look++;
+    b->seen = way_look;
+    way_stack[sp++] = b;
+    while (sp > 0) {
+        struct bbuf *w = way_stack[--sp];
+        struct bbuf *d;
+        uint32_t i;
+        int last;
+
+        way_meet(w->older, flags, out, &n, &sp);
+        way_meet(w->version ? w->newer : 0, flags, out, &n, &sp);
+        for (i = 0; w->waits && i < w->waits->n; i++) {
+            way_meet(wait_way(&w->waits->w[i]), flags, out, &n, &sp);
+        }
+        if (!follows_classes(w) || w->version) {
+            continue;
+        }
+        last = block_last(w);
+        for (d = firsts.tail; d && d->dirtied <= w->touched; d = d->dirty_prev) {
+            stat_visits++;
+            if (must_precede(d, w, last)) {
+                way_meet(d, flags, out, &n, &sp);
+            }
+        }
+        for (d = names_blocks(w) ? dirties.tail : 0; d && d->dirtied <= w->touched;
+             d = d->dirty_prev) {
+            stat_visits++;
+            if (must_precede(d, w, last)) {
+                way_meet(d, flags, out, &n, &sp);
+            }
+        }
+    }
+    return n;
+}
+
+/**
+ * Write, with the request `flags`, every block on the way to `b` that waits
+ * for nothing and needs no flush of the disk before it (`way_level`), so
+ * that the flush the next of them needs serves them all: a flush of each
+ * would cost one for each block a directory's entries wait for. A block
+ * met by its oldest image has its images written in turn, the oldest
+ * first, as long as the next needs no flush: an image after an image of
+ * its own block needs none. Each block, `b`'s own among them, is looked up
+ * again and checked after every sleep, since a `b` the caller does not
+ * hold may be written meanwhile, and an image of it freed. `any` and
+ * `busy` are those of `write_follower`.
+ *
+ * @return 0; 1 when a write met a buffer another process holds, given in
+ *         `busy` (`held_met`); or the -errno of a failed write.
+ */
+static int way_sweep(struct bbuf *b, uint32_t flags, const struct sync_scope *any,
+                     struct buffer_wait *busy)
+{
+    block_device_t *dev = b->dev;
+    uint64_t root = b->blk, blk[WAY_LEVEL];
+    uint32_t lf;
+    int n, i, wrote, image;
+
+    for (;;) {
+        n = way_level(b, flags, blk);
+        wrote = 0;
+        image = 0;
+        for (i = 0; i < n; i += !image) {
+            struct bbuf *c;
+            uint64_t end;
+            int rc, ready;
+
+            lf = cache_lock();
+            c = index_find(dev, blk[i]);
+            while (c && c->older) {
+                c = c->older;
+            }
+            ready = c && c->dirty && c->holder == -1;
+            cache_unlock(lf);
+            if (!ready || (follows(c) &&
+                           (way_to(c) || (flush_before(c, flags) && flush_due(c->dev, &c, 1))))) {
+                image = 0;
+                continue;
+            }
+            image = c->version;
+            busy->buf = 0;
+            busy->releases = 0;
+            rc = follows(c) ? write_one_met(c, flags, busy)
+                            : write_run_met(c, &end, flags, any, busy);
+            if (rc != 0) {
+                return rc;
+            }
+            wrote++;
+        }
+        if (n < WAY_LEVEL || wrote == 0) {
+            return 0;
+        }
+        lf = cache_lock();
+        b = index_find(dev, root);
+        cache_unlock(lf);
+        if (!b || !b->dirty) {
+            return 0;
+        }
+    }
+}
+
 /**
  * Write the unheld dirty buffer `b`, which `follows`, after what it waits
  * for, with the request `flags`.
@@ -1907,11 +2088,18 @@ static int met_wait(struct buffer_wait *wait, struct buffer_wait *met)
  * `b` is held from the first look until its write ends, so that nothing is
  * stored in it meanwhile and what it waits for cannot grow. The blocks are
  * written the earliest dirtied first (`way_to`), each in a run of its
- * neighbours when it waits for nothing itself; then, on a disk that keeps
- * a cache, the flush; then `b`. With `WRITE_ORDER_ONLY` in
- * `flags`, each of them and `b` is written without the disk's flush, in
- * the same order, each request answered before the next is sent, and the
- * flush comes only before an `after` and a block that waits by orders
+ * neighbours when it waits for nothing itself, and each without the disk's
+ * flush, a `first` too; then, on a disk that keeps a cache, the flush, when
+ * `b` needs one of them on the medium (`order_flush`); then `b`. A block on
+ * the way that needs a flush before it waits until the rest of the way that
+ * needs none is written (`way_sweep`), once for each flush, so that one
+ * flush serves a level of the way, as ext4's commit flushes once for the
+ * blocks it orders: the firsts an `after` waits for cost one flush however
+ * many they are, and so do the new entries' blocks and the images of their
+ * parents' inodes that a directory's block waits for. With
+ * `WRITE_ORDER_ONLY` in `flags`, `b` too is written without the disk's
+ * flush, each request answered before the next is sent, and the flush comes
+ * only before an `after` and a block that waits by orders
  * (`flush_before`). One of them held by another
  * process lets `b` go for the wait, since that holder may be waiting for
  * `b`, and the caller looks again; so does a `b` that a reader took since
@@ -1935,8 +2123,8 @@ static int write_follower(struct bbuf *b, uint32_t flags, struct buffer_wait *me
     struct sync_scope any;
     struct bbuf *d;
     struct buffer_wait busy;
-    uint64_t end;
-    uint32_t quiet = flags & WRITE_ORDER_ONLY;
+    uint64_t end, swept = ~(uint64_t)0;
+    uint32_t way = (flags & WRITE_ORDER_ONLY) | unflushed_flags(b->dev);
     int rc = 0;
 
     k_memset(&any, 0, sizeof(any));
@@ -1964,15 +2152,14 @@ static int write_follower(struct bbuf *b, uint32_t flags, struct buffer_wait *me
         busy.releases = 0;
         if (holder != -1) {
             rc = -EIO;
+        } else if (follows(d) && flush_before(d, way) && flush_due(b->dev, &d, 1) &&
+                   writes_covered(b->dev) != swept) {
+            swept = writes_covered(b->dev);
+            rc = way_sweep(b, way, &any, &busy);
         } else if (follows(d)) {
-            rc = write_one_met(
-                d, quiet || d->order != BCACHE_ORDER_FIRST ? quiet | unflushed_flags(b->dev) : 0,
-                &busy);
+            rc = write_one_met(d, way, &busy);
         } else {
-            rc = write_run_met(
-                d, &end,
-                quiet || d->order != BCACHE_ORDER_FIRST ? quiet | unflushed_flags(b->dev) : 0, &any,
-                &busy);
+            rc = write_run_met(d, &end, way, &any, &busy);
         }
         if (rc == 1) {
             let_go(b);
@@ -3642,24 +3829,170 @@ static void check_sync_holds(const struct bbuf *b, block_device_t *dev)
     }
 }
 
+/* `write_ready`'s answer for a block left for the next scan of its pass. */
+#define WRITE_LATER 2
+
+/**
+ * Write the dirty buffer `b`, which a pass of a sync wants, with the request
+ * `flags`, as far as the writes need no flush of the disk before them: the
+ * blocks on its way (`way_to`) one at a time, each in a run of its
+ * neighbours and without the disk's flush, and then `b` in a run of its own
+ * (`write_run`). A block of them that needs a flush first (`flush_before`,
+ * `flush_due`) leaves `b` dirty for the pass's next scan, which comes after
+ * one flush for every block so left (`sync_batches`); one another process
+ * holds is waited for, as the pass waits for `b`. `*last` receives the last
+ * block of `b`'s run, and `*wrote` is raised for each request. `wb_lock` is
+ * held.
+ *
+ * @return 0 with `b` written; WRITE_LATER with `b` dirty; 1 after a wait;
+ *         or the -errno of a failed write, or -EIO for a block on the way
+ *         that the caller holds itself.
+ */
+static int write_ready(struct bbuf *b, uint64_t *last, uint32_t flags,
+                       const struct sync_scope *scope, uint32_t *wrote)
+{
+    struct sync_scope any;
+    uint32_t way = unflushed_flags(b->dev);
+
+    k_memset(&any, 0, sizeof(any));
+    for (;;) {
+        struct bbuf *d = follows(b) ? way_to(b) : 0;
+        struct bbuf *t = d ? d : b;
+        uint32_t lf = cache_lock();
+        uint64_t end;
+        int rc;
+
+        if (d && d->holder != -1) {
+            if (d->holder == caller_pid()) {
+                cache_unlock(lf);
+                return -EIO;
+            }
+            wait_unheld(d, lf);
+            return 1;
+        }
+        cache_unlock(lf);
+        if (flush_before(t, d ? way : flags) && flush_due(t->dev, &t, 1)) {
+            return WRITE_LATER;
+        }
+        rc = d ? write_run(d, &end, way, &any) : write_run(b, last, flags, scope);
+        if (rc != 0 || !d) {
+            *wrote += rc == 0;
+            return rc;
+        }
+        (*wrote)++;
+    }
+}
+
+/**
+ * Flush `dev`, a disk that keeps a cache, at the end of a scan of a sync's
+ * pass that left blocks for the next (`write_ready`), when the disk answered
+ * a write without its flush that no flush begun since covers. `*flushed`
+ * says whether it flushed. 0, or the -errno of a failed flush, recorded as
+ * a failed write's.
+ */
+static int level_flush(block_device_t *dev, int *flushed)
+{
+    uint32_t lf;
+    int owed;
+
+    *flushed = 0;
+    if (!keeps_cache(dev)) {
+        return 0;
+    }
+    lf = cache_lock();
+    owed = dev->writes_unflushed > dev->writes_flushed || dev->writes_lost > dev->writes_flushed;
+    cache_unlock(lf);
+    if (!owed) {
+        return 0;
+    }
+    *flushed = 1;
+    return cache_flush(dev);
+}
+
+/* The scans of a pass of a sync (`sync_batches`): the requests the present
+ * scan made and the blocks it left for the next (`write_ready`), whether the
+ * pass still goes a level a scan, and the scans in a row that wrote
+ * nothing. */
+struct sync_levels {
+    uint32_t wrote;
+    uint32_t later;
+    int on;
+    int idle;
+};
+
+/** End a scan of a pass: flush the disk once when the scan left blocks for
+ * the next (`level_flush`), and end the levels after a scan that wrote
+ * nothing and needed no flush, or after two such scans in a row. 0, or the
+ * -errno of a failed flush. */
+static int scan_end(block_device_t *dev, struct sync_levels *lv)
+{
+    int flushed, rc = 0;
+
+    if (lv->later != 0) {
+        rc = level_flush(dev, &flushed);
+        lv->idle = lv->wrote != 0 ? 0 : lv->idle + 1;
+        lv->on = lv->wrote != 0 || (flushed && lv->idle < 2);
+    }
+    lv->wrote = lv->later = 0;
+    return rc;
+}
+
+/** The buffer a pass writes next for block `blk` of `dev`: its oldest image
+ * not yet written that the pass wants (`sync_wants`), else its keyed
+ * buffer, or NULL for a block gone from the cache; `*image` says whether it
+ * is an image. `cache_spin` is held. */
+static struct bbuf *sync_next(block_device_t *dev, uint64_t blk, int pass,
+                              const struct sync_scope *scope, int *image)
+{
+    struct bbuf *next = index_find(dev, blk), *v = next;
+
+    *image = 0;
+    if (!next) {
+        return 0;
+    }
+    while (v->older) {
+        v = v->older;
+    }
+    while (v != next && !sync_wants(v, pass, scope)) {
+        v = v->newer;
+    }
+    *image = v != next;
+    return v;
+}
+
 /**
  * The writes of one pass of a sync, from batches of `cap` blocks in `batch`,
  * as `sync_pass` describes.
+ *
+ * The pass is a series of scans of its blocks in ascending order, each a
+ * level of the order: a scan writes every block that needs no flush of the
+ * disk before it, with the blocks on its way, and leaves the rest
+ * (`write_ready`); the next scan comes after one flush. So a pass costs a
+ * flush for each level of the waits among its blocks and not one for each
+ * block that waits, as ext4's commit flushes once for the blocks it orders.
+ * A block left costs a look along its way and no request, so the scan
+ * gives `wb_lock` up after each, as the sort does, and a writer's ordered
+ * write does not wait for a scan of hundreds of them.
+ * A scan that writes nothing ends the levels when it needed no flush, as
+ * when what a block waits for is held, and when the scan before it wrote
+ * nothing either, as when other writers keep adding what the blocks left
+ * wait for: the rest of the pass writes each block after what it waits
+ * for, with the flushes between (`write_run`).
  *
  * The batch is gathered again from the start when a scan past the last
  * block written finds nothing, for what a wait passed over. After a wait
  * the batch goes on from the same block, since a gather reads every dirty
  * buffer. A block written, emptied or keyed again
- * while the batch's writes slept is skipped. A block that waits for others
- * goes after them (`write_run`). A sync that holds the last blocks leaves
- * the afters too while any `first` is dirty, since their firsts may be
- * among the last blocks, and gathers again after a wait to see them. Each
- * block owed is written once, and one dirtied again since is not owed, so
- * the pass ends whatever other writers do.
+ * while the batch's writes slept is skipped. A sync that holds the last
+ * blocks leaves the afters too while any `first` is dirty, since their
+ * firsts may be among the last blocks, and gathers again after a wait to
+ * see them. Each block owed is written once, and one dirtied again since is
+ * not owed, so the pass ends whatever other writers do.
  */
 static int sync_batches(block_device_t *dev, int pass, struct sync_scope *scope, uint64_t *batch,
                         int cap)
 {
+    struct sync_levels lv = {0, 0, 1, 0};
     uint64_t from = 0;
 
     for (;;) {
@@ -3673,30 +4006,21 @@ static int sync_batches(block_device_t *dev, int pass, struct sync_scope *scope,
             continue;
         }
         if (n == 0) {
-            if (from == 0) {
-                return 0;
+            int rc = from == 0 ? 0 : scan_end(dev, &lv);
+
+            if (from == 0 || rc != 0) {
+                return rc;
             }
             from = 0;
             continue;
         }
         for (i = 0; i < n; i++) {
             uint32_t flags = cache_lock();
-            struct bbuf *next = index_find(dev, batch[i]);
             uint64_t last = 0;
-            int rc, image = 0;
+            uint32_t how;
+            int rc, image;
+            struct bbuf *next = sync_next(dev, batch[i], pass, scope, &image);
 
-            if (next) {
-                struct bbuf *v = next;
-
-                while (v->older) {
-                    v = v->older;
-                }
-                while (v != next && !sync_wants(v, pass, scope)) {
-                    v = v->newer;
-                }
-                image = v != next;
-                next = v;
-            }
             if (!next || !sync_wants(next, pass, scope) || next->blk < from) {
                 cache_unlock(flags);
                 continue;
@@ -3707,9 +4031,18 @@ static int sync_batches(block_device_t *dev, int pass, struct sync_scope *scope,
             } else {
                 cache_unlock(flags);
                 check_sync_holds(next, dev);
-                rc = write_run(
-                    next, &last,
-                    next->order == BCACHE_ORDER_FIRST ? scope->first_flags : scope->flags, scope);
+                how = next->order == BCACHE_ORDER_FIRST ? scope->first_flags : scope->flags;
+                rc = lv.on ? write_ready(next, &last, how, scope, &lv.wrote)
+                           : write_run(next, &last, how, scope);
+            }
+            if (rc == WRITE_LATER) {
+                int held = wb_out();
+
+                lv.later++;
+                from = batch[i] + 1;
+                sched_service_point();
+                wb_back(held);
+                continue;
             }
             if (rc < 0) {
                 return rc;

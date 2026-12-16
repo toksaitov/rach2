@@ -43,6 +43,12 @@ The
 .Nm
 command manages the boot partition's kernel slots, menu, and saved and
 trial boot entries.
+On the NixOS system it is named
+.Ql rach2-bootctl ,
+since
+.Ql bootctl
+there is systemd's, and its messages still begin with
+.Ql bootctl: .
 It normally uses
 .Pa /dev/bootpart ,
 which only root may open.

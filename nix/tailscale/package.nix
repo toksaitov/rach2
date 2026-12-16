@@ -12,6 +12,8 @@ stdenvNoCC.mkDerivation rec {
     runHook preInstall
     install -Dm755 tailscale "$out/bin/tailscale"
     install -Dm755 tailscaled "$out/bin/tailscaled"
+    install -Dm644 ${../../man/man1/tailscale.1} "$out/share/man/man1/tailscale.1"
+    install -Dm644 ${../../man/man8/tailscaled.8} "$out/share/man/man8/tailscaled.8"
     install -Dm644 ${../../vendor/tailscale/LICENSE} "$out/share/tailscale/LICENSE"
     install -Dm644 ${../../vendor/tailscale/PATENTS} "$out/share/tailscale/PATENTS"
     install -Dm644 ${../../vendor/tailscale/third-party.txt} "$out/share/tailscale/third-party.txt"

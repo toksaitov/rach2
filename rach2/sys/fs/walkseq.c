@@ -9,6 +9,7 @@
 #include "../lib/spinlock.h"
 #include "../mm/usercopy.h"
 #include "../proc/process.h"
+#include "../proc/smp.h"
 #include "../proc/wait_queue.h"
 
 /* The sequence and the count of changes under way, under `seq_lock`; the
@@ -50,6 +51,25 @@ void vfs_seq_begin(void)
     }
 }
 
+/** Run the write-back a file system put off to the end of the calling
+ * thread's changes (`fs_writeback` in process.h), with the big lock let go
+ * when the thread holds it, since a write-back sleeps for the disk and a
+ * walk of a path waits for no lock of its own. May sleep. */
+static void seq_writeback(void)
+{
+    block_device_t *dev = (block_device_t *)current_proc->fs_writeback;
+    int big = bkl_held();
+
+    current_proc->fs_writeback = NULL;
+    if (big) {
+        bkl_exit();
+    }
+    (void)bcache_writeback(dev, bcache_marks());
+    if (big) {
+        bkl_enter();
+    }
+}
+
 void vfs_seq_end(void)
 {
     if (current_proc && current_proc->walk_tokens > 0) {
@@ -57,6 +77,9 @@ void vfs_seq_end(void)
         current_proc->walk_moves++;
     }
     seq_end();
+    if (current_proc && current_proc->fs_writeback && current_proc->walk_tokens == 0) {
+        seq_writeback();
+    }
 }
 
 int vfs_seq_mine(void)

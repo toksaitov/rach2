@@ -96,7 +96,7 @@ bootctl trial candidate
 reboot
 ```
 
-The new system checks itself at each boot (`rach2-health.service`). When `rach2-generation status` says `healthy` for the running generation, `rach2-bootctl commit` makes it the default. Until then each other boot starts the GNU root. `bootctl` is named `rach2-bootctl` in this system, since systemd has a `bootctl` of its own.
+The new system checks itself at each boot (`rach2-health.service`). When `rach2-generation status` says `healthy` for the running generation, `rach2-bootctl commit` makes it the default. Until then each other boot starts the GNU root. `bootctl` is named `rach2-bootctl` in this system, and its page rach2-bootctl(8), since systemd has a `bootctl` of its own.
 
 The first boot puts `system.nix` and `configuration.nix` in `/etc/nixos`. `system.nix` gives `nixos-rebuild` the pinned system definition that was installed. Edit `configuration.nix` to change the machine. Its `imports` list includes the modules it was built with. To add a module, write it in `/etc/nixos` and add its path, such as `./local.nix`, to that list. Both kinds of root keep the directory and its edits through a reboot or a switch.
 
@@ -120,6 +120,10 @@ timedatectl set-timezone Europe/Berlin
 ```
 
 and it lasts, with either kind of root and through a switch of generations. The panel's clock follows within a minute; another program that runs already may show the old zone until it is started again. `time.timeZone = "Europe/Berlin"` in the configuration sets it for every machine that runs the generation, and `timedatectl` then refuses to change it. The GNU root, the fallback, keeps a zone of its own.
+
+### Programs of one account
+
+Each account installs, updates, returns and removes its own programs with Nix, without root's password, and root collects what nobody uses: [the package manager](profiles/Readme.md) and [packages(7)](../man/man7/packages.7).
 
 ### Services
 
@@ -167,11 +171,15 @@ Passwords are the configuration's then: `users.mutableUsers` is off, and one set
 | `compat/` | nix-ld with the libraries of desktop programs, Mesa's 32-bit drivers, keymaps under `/usr/share`, `fusermount` and `fusermount3` in `/usr/bin`, and `rach2.apps` |
 | `devices/` | what the Lenovo's hardware adds: its VA-API driver |
 | `rdp-server/` | RDP over TCP, with `rach2.rdp.enable`, certificate and key paths, a listen address, a port, `openFirewall`, and a choice of desktop and render node |
+| `profiles/` | the package manager: Nix's daemon, who may ask it what, its builds, and the catalogue ([Readme](profiles/Readme.md)) |
+| `space/` | `rach2-profile`, which refuses an install that would not leave the store's volume its reserve |
 | `reference/session.nix` | the reference's account in the session: `desktop`, logged in at boot, with sudo |
 | `reference/hide-vt.nix` | NixOS's kernel with its virtual terminals hidden |
 | `reference/kernel-novt.nix` | that kernel built without them |
 | `reference/default.nix` | the guests `vm` and `vm-novt`, with `modules` to add to them |
 | `apps/steam/` | nixpkgs' Steam, which refuses a first start with its directory off the data partition or less than 6144 MiB free there |
+
+A module that installs a program of Rach2's installs its page from `man/` beside it, so that `man` and `systemctl help` find it: `boot/` those of `rach2-bootctl`, `rach2-generation` and nix-init, `locales/` that of `rach2-language`, `tailscale/` those of `tailscale` and `tailscaled`, `containers/` rach2-containers(8), `rdp-server/` those of `rdpd` and `rdp-cred`, `profiles/` packages(7) and `space/` rach2-profile(1).
 
 `system.build.installBootLoader` is the program that a switch of generations runs to choose what boots next. On Rach2 it is `rach2-generation publish`; the reference, which QEMU boots by itself, has none.
 
@@ -182,8 +190,6 @@ The desktop's launcher, `desktop/rach2-xfce`, sources each file of `/etc/rach2/s
 NixOS has an option for a system in a container, which also has no kernel, but it turns udev and the hardware's services off too. `rach2.nix` sets the parts one by one, so that udev, Bluetooth or sound are chosen by their ordinary options.
 
 The guest reads the host's `/nix/store` through virtiofs and lays a writable directory of its own disk over it, so that nothing is copied to start it and what it installs stays on its disk. Every package it names is in NixOS's signed cache at the pin. A start that compiles one has left the pin or changed the package.
-
-`auto-optimise-store` stays off. It keeps a link to each file of the store in one directory, over 100,000 entries, and ext2 reads a directory from its start.
 
 ### Generations
 
@@ -215,6 +221,8 @@ The display managers NixOS offers for Wayland need a virtual terminal: greetd's 
 The desktop takes the GNU root's defaults as they are, from `vendor/gnu/desktops/xfce` and `vendor/gnu/desktop`: labwc's configuration, the panel less its Wi-Fi button, the Whisker Menu's favourites, the wallpaper and the hidden Mail Reader, the preferred terminal and browser, and the theme Rach2, which the GNU root's `install.sh` makes from Greybird in a tree laid out as that root. Four differ: the icon theme is Rach2, which inherits Adwaita and AdwaitaLegacy, since NixOS's Adwaita inherits only hicolor, which lacks the full-colour icons of the menu's categories, and which holds itself AdwaitaLegacy's icon of each name that Adwaita has only as a symbolic icon, such as Language's and Recent's, since GTK takes Adwaita's symbolic icon first and the menu and Thunar's side pane draw it dark on the dark theme; the menu leaves out the entries that open nothing in this session, Xfce's Keyboard, Mouse and Touchpad and Accessibility, which work on X11 alone, and foot's client and server, by entries of their names marked hidden at the head of the session's `XDG_DATA_DIRS` and, for the Settings Manager, whose wrapper puts xfce4-settings' own entries first, by its menu in `/etc/xdg/rach2-xfce/menus`, and the user menu leaves out Switch User; Lock Screen runs swaylock; and the session sets `org.gnome.desktop.interface color-scheme` to `prefer-dark` for an account that keeps a dark theme and has no scheme of its own, since Appearance sets it only for a theme named `*-dark`, and the portals give programs no preference without it. xfdesktop's own selector changes the backdrop at once here, so the Lenovo's `rach2-wallpaper-sync` is not needed.
 
 Xfce's panel is NixOS's with one change, [`desktop/panel-keyboard.patch`](desktop/panel-keyboard.patch). labwc gives the keyboard to an on-demand layer surface of the top layer as it maps, and the dock hides while a maximized window is active and maps again when another window becomes active, so that NixOS's panel takes the keys from a program, a dialog or a slide show that opens over a maximized window. The patched panel maps with no keyboard, asks for it on demand once the pointer is on it, so that a click gives a plugin's entry the keys, and gives that up when it hides. Its package, `rach2-xfce4-panel`, takes the place of NixOS's `xfce4-panel`, so that the programs built against that one, such as Thunar and the panel's plugins, are not built again; the plugins run in the patched panel on its copy of the panel's library.
+
+A program installed or removed while a session is open, in the user's profile or by a switch of the system, is in the menu or gone from it the next time the menu opens, and so it is in the menu of the desktop's background. A change of a profile moves a link to another directory of the store and leaves the old one as it is, so that NixOS's garcon, the library that reads the menus' entries and watches the directories the links led to, sees nothing; [`desktop/garcon-links.patch`](desktop/garcon-links.patch) has it watch the links too. GTK reads an icon theme again when the time of its directory changes, which in the store never does, so that patch and [`desktop/whisker-icons.patch`](desktop/whisker-icons.patch) have it read them before a menu is loaded. The panel, the Whisker Menu and xfdesktop are built against the patched library, as `rach2-` packages of their own; the panel's launcher and the Whisker Menu run in one process, which loads the library once.
 
 ### Languages and keyboards
 
@@ -254,3 +262,5 @@ On the reference, `compat/example.nix` works: Debian's xterm 398-1 for amd64, st
 `ARCH=x86_64 tests/run installed-desktop` uses the desktop in QEMU, once for each case of [check.py](../tests/system/installed-desktop/check.py), the cases of [`host.installed-desktop.json`](../tests/cases/host.installed-desktop.json), and `make ARCH=x86_64 nix-desktop-check` runs them by hand. The disk is the desktop's with `compat/example.nix` and [check.nix](../tests/system/installed-desktop/check.nix) added, and [run.sh](../tests/system/installed-desktop/run.sh) works its keyboard and pointer. `session` logs in, out and in again, with a secret kept in the keyring; `sound` plays a tone, which it finds in what the sound card played, moves the panel's slider and records; `programs` uses files and settings through the portals and starts Debian's programs from the menu; `languages` picks Kyrgyz and Russian and types on the three keyboards into a file with a Kyrgyz name; `accounts` has two accounts in a session each, with the devices and the keys going to the one in front; `recovery` refuses a password and has sessions fail, with the login window back after each; `console` boots with `rach2.desktop=console`; and `bare` boots a machine with no graphics, sound, keyboard or pointer. `--keep` in `NIX_CASES` keeps each case's directory.
 
 `ARCH=x86_64 tests/run nix-generations` runs cases like `nix-boot`'s with the real system, systemd as process 1, the cases of [`host.nix-generations.json`](../tests/cases/host.nix-generations.json). Its preparation, [check.py](../tests/system/generations/check.py) with `--prepare`, has Nix build the generations of [its default.nix](../tests/system/generations/default.nix), stages the first on a copy of the installer's test disk with `boot/stage.sh` and puts the others in a binary cache, all in `build/nix/generations`, and makes them again only when a generation changes. A case serves the cache through `tools/nix/server.py`, and installs, fetches, switches, rolls back and cuts the power at the console. `--list` names its cases: a switch and a rollback, a generation that fails its checks, a candidate damaged on the disk and mended from the cache, a cache out of reach and a full disk, the root in memory and its time zone, and power cuts in a transfer, before each step of publishing and of recording a boot that passed, and at points of a candidate's first boot, and `trial`, the Lenovo's trial as its step runs it, with the fallback the default and nothing committed. `make ARCH=x86_64 nix-generations-check` runs the cases by hand. Under TCG a case takes three to five minutes, one that cuts the power six to twelve, and `cut_healthy` half an hour.
+
+`make ARCH=x86_64 nix-packages-check` runs the package manager's cases, which [profiles/Readme.md](profiles/Readme.md#tests) describes.

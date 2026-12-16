@@ -90,6 +90,17 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Status: unreported.
 * Next: reproduce with the matching Qt on Ubuntu and check a newer VideoLAN build before reporting the generated QML fault.
 
+## VLC's Wayland shared-memory output leaves the window transparent beside the picture
+
+* Project: VideoLAN's Ubuntu 26.04 VLC 4.0.0 RC1, revision r113292. The source tarball has SHA-256 `ec097f83b6c9c699bd522b0ac2abd4ef04efc38b90f2409c6d88173bebd9996a`.
+* Fails: `modules/video_output/wayland/shm.c:174` sizes the Wayland viewport to the fitted picture and leaves the rest of the window's video area undrawn. It also discards the placement's offsets. The Qt interface's transparent surface puts the controls over whatever is behind the window in that area.
+* Found: 2026-12-16 in the milestone 92 user test on the Linux reference guest in QEMU. Reproduced on the installed Rach2 desktop in QEMU.
+* Reproduction: open the user test's `clip.mp4` in VLC with `--vout=wl_shm`, then resize the window to a different aspect ratio. A 4:3 picture exposes the same area in full screen on a widescreen display.
+* Evidence: [issue #6303](https://github.com/toksaitov/rach2/issues/6303) records the first window, the maximized window and reopening the clip. The file manager and Firefox showed through the borders.
+* Rach2: `nix/apps/vlc/letterbox.c` adds a video output that fills the whole window with the fitted picture and black borders, using the vendor's VLC binaries as supplied.
+* Status: unreported.
+* Next: check the current Wayland output before sending a report to VideoLAN.
+
 ## pam_systemd treats an empty default ambient set as none given
 
 * Project: systemd 262.2, nixpkgs' source at `39b5f66b5e5b`, SHA-256 `BNL7ah1mtw4G94Sbuj9RL7/XDliI3lZFi0XBeQcMtqg=` in base64.
@@ -276,3 +287,25 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: `nix/system/sound.nix` has PipeWire keep time by its own timers, and asks for 16 periods, which the kernel grants.
 * Status: unreported.
 * Next: check the project's master, try it on Linux's `snd-pcm-oss`, then report it.
+
+## garcon does not see a directory of entries change when a link on its path is replaced
+
+* Project: garcon 4.20.0, nixpkgs' source at `39b5f66b5e5b`, SHA-256 `MeZkDb2QgGMaloO6Nwlj9JmZByepd6ERqpAWqrVv1xw=` in base64.
+* Fails: a menu does not load again when a directory of programs' entries becomes another directory. garcon watches each one with `g_file_monitor()` (`garcon/garcon-menu.c:1998`), which follows the links of the path to the directory they lead to at that moment. A change of a Nix profile or of a NixOS system replaces a link, `~/.local/state/nix/profiles/profile` or `/run/current-system`, and leaves the old directory as it is, so no event comes. The first program of an account does show, since its directory was not there before.
+* Found: 2026-12-16 on the testing host, in milestone 92, by task 6300's user test on the Linux reference, and traced in task 6304.
+* Reproduction: `sh nix/reference/run.sh start` without `garcon-links.patch`; as `desktop`, `nix profile add` one program with a menu entry, open the menu, add a second one and look for it in the menu. As task 6300's tester reports it, the second and the third were missing until the next login, and a removed one stayed.
+* Evidence: `nix/desktop/garcon-links.patch`. The pictures of the check are not kept in the tree.
+* Rach2: garcon watches each link on the path too, and when one is replaced it empties its cache of entries and asks for the menu to be loaded again, by `nix/desktop/garcon-links.patch` in the commit that adds it. With it, in an open session on the reference, a second and a third program came into the menu 5 s after the installation, the first went when it was removed, one that a switch of the system added came and went with it, an entry with the same name and other contents showed the new ones, and an account whose profile was there at its login saw the same.
+* Status: unreported.
+* Next: check garcon's master for a change to the monitors, then send the patch. nixpkgs has a patch of the same purpose for GLib, `glib-appinfo-watch.patch`, which names the profiles' directories; garcon's names none.
+
+## GTK keeps an icon theme when a link leads to another directory of the same time
+
+* Project: GTK 3.24.52.
+* Fails: an icon that a newly installed program brings is not found by a program that is running. GTK looks every five seconds at most whether a theme's directory has changed, and compares only its modification time (`gtk/gtkicontheme.c:2768`). Every directory of a Nix store has the same time, so a profile's `share/icons/hicolor` that a link now leads to elsewhere passes for the old one.
+* Found: 2026-12-16 on the testing host, in milestone 92, by task 6304 on the Linux reference.
+* Reproduction: in the reference, with a program in the account's profile that has an icon, log in, `nix profile add` Geany, and open the menu of the desktop's background for the first time, with xfdesktop built on a garcon that does not refresh the icons then. Geany's entry had a blank icon.
+* Evidence: `nix/desktop/garcon-links.patch` and `nix/desktop/whisker-icons.patch`. The picture is not kept in the tree.
+* Rach2: garcon-gtk and the Whisker Menu set the icon theme's search path to what it is before a menu is loaded, which has GTK read the themes again, by the two patches in the commits that add them. Geany, Mines, Chess and Sudoku then had their icons in the Whisker Menu, and Geany and Sudoku in the desktop's.
+* Status: unreported.
+* Next: check the `gtk-3-24` branch, and propose that it compare the directory's device and inode with its time.

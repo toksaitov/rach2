@@ -16,11 +16,20 @@ let
       (lib.fileset.maybeMissing ../../krffs/authorized_keys)
       (lib.fileset.maybeMissing ../../krffs/shadow)
       (lib.fileset.maybeMissing ../../krffs/test_authorized_keys)
+      ../../man/man1/rach2-language.1
+      ../../man/man1/rach2-profile.1
+      ../../man/man1/tailscale.1
+      ../../man/man7/packages.7
+      ../../man/man8/bootctl.8
+      ../../man/man8/nix-init.8
       ../../man/man8/rach2-containers.8
+      ../../man/man8/rach2-generation.8
+      ../../man/man8/tailscaled.8
       ../../tests/fixtures/user-test
       ../../tests/system/rdp/clients/memory.nix
       ../../tests/system/rdp/clients/xfce.nix
       ../../tests/system/installed-desktop/everyday.nix
+      ../../tools/nix/space.sh
       ../../utils
       ../../vendor/gnu/desktop
       ../../vendor/gnu/desktops/xfce

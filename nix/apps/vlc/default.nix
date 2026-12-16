@@ -2,9 +2,10 @@
 { lib, pkgs, ... }:
 let
   version = "4.0.0~rc1~~git20261214+r113292+449~ubuntu26.04.1";
+  ppa = "https://ppa.launchpadcontent.net/videolan/master-daily/ubuntu/pool/main/v/vlc";
   fetchDeb = name: arch: sha256: pkgs.fetchurl {
     name = "${name}-4.0.0-rc1-r113292-${arch}.deb";
-    url = "https://ppa.launchpadcontent.net/videolan/master-daily/ubuntu/pool/main/v/vlc/${name}_${version}_${arch}.deb";
+    url = "${ppa}/${name}_${version}_${arch}.deb";
     inherit sha256;
   };
   amd64 = name: fetchDeb name "amd64";
@@ -49,18 +50,39 @@ let
     ln -s usr/share "$out/share"
     test -x "$out/usr/bin/vlc"
   '';
+  letterbox = pkgs.runCommandCC "vlc-wayland-letterbox-r113292" {
+    nativeBuildInputs = [ pkgs.pkg-config ];
+    buildInputs = [ pkgs.wayland ];
+    src = pkgs.fetchurl {
+      url = "${ppa}/vlc_${version}.tar.xz";
+      sha256 = "ec097f83b6c9c699bd522b0ac2abd4ef04efc38b90f2409c6d88173bebd9996a";
+    };
+  } ''
+    mkdir source
+    tar -xf "$src" -C source --strip-components=1
+    wayland=source/modules/video_output/wayland
+    plugins="$out/lib/vlc/plugins"
+    mkdir -p "$plugins"
+    $CC -std=gnu11 -D_GNU_SOURCE -DVLC_DYNAMIC_PLUGIN -DMODULE_NAME=rach2_wl_shm \
+      -fPIC -fvisibility=hidden -shared -Wl,-z,defs \
+      -Isource/include -I"$wayland" $(pkg-config --cflags wayland-client) \
+      ${./letterbox.c} "$wayland/registry.c" \
+      -L${package}/lib -l:libvlccore.so.9 $(pkg-config --libs wayland-client) \
+      -o "$plugins/librach2_wl_shm_plugin.so"
+  '';
 in
 {
   rach2.apps.vlc = {
     inherit package;
     program = "usr/bin/vlc";
     arguments = [
-      # The reference guest needs shared-memory video output without a GPU.
-      "--vout=wl_shm,any"
+      # Paint the whole window even on the reference guest without a GPU.
+      "--vout=rach2_wl_shm,wl_shm,any"
       # Resizing to the video's dimensions can move the controls off screen.
       "--no-qt-video-autoresize"
     ];
     environment = {
+      VLC_PLUGIN_PATH = "${letterbox}/lib/vlc/plugins";
       VLC_LIB_PATH = "${package}/lib/vlc";
       VLC_DATA_PATH = "${package}/share/vlc";
       LD_LIBRARY_PATH = "${package}/lib/vlc:${qtLib}";

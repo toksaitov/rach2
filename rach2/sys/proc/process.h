@@ -955,10 +955,13 @@ struct process {
      * holds, a node's and a mount's allocator lock, under which the buffer
      * cache and the name cache must not enter a file system (fs/vfs.h's
      * `vfs_ns_held_by_caller`); and the bytes it has written to ext2 files
-     * since it last had to write the cache back (`em_balance`). */
+     * since it last had to write the cache back (`em_balance`), and the
+     * block device of a write-back it owes once the changes of what a path
+     * names it is inside end, or NULL (fs/walkseq.h, `vfs_seq_end`). */
     uint32_t disk_waits;
     int file_locks;
     uint32_t fs_written;
+    void *fs_writeback;
     /* The ext2 mount whose allocator this thread plans for, or NULL: a read
      * of a block the cache lacks then answers -EAGAIN and leaves the block
      * in `fs_missed`, for the thread to fetch with its locks let go

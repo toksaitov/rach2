@@ -109,6 +109,8 @@ struct bbuf {
     uint64_t need;              /* the latest mark an order waits for in this
                                  * buffer's bytes, or 0 (`bcache_change`) */
     struct bcache_waits *waits; /* the orders it waits for, or NULL */
+    uint32_t seen;              /* the last look along a block's way that met
+                                 * it (bcache.c, `way_level`) */
     wait_queue_t wq;            /* who waits for the hold to end */
     struct bbuf *hold_next;     /* the next buffer its holder holds */
     struct bbuf *lru_prev;      /* the keyed buffers in release order, oldest first */
@@ -398,9 +400,11 @@ int bcache_sync_owned(block_device_t *dev, uint64_t owner);
  * whoever dirtied them, which a file's sync needs before a shared bitmap or
  * descriptor, and a block the device writes last after the blocks it may
  * name (`bcache_sync_last`), with the flush between on a write-through
- * disk, which an `after` needs only as `bcache_dirty_ordered` says. A
- * holder of the block is waited for, and the caller's holds are bound as
- * for `bcache_sync`.
+ * disk, which an `after` needs only as `bcache_dirty_ordered` says. What
+ * the block waits for goes without the flush, a `first` too, and one flush
+ * serves each level of it: before a flush, every block on the way that
+ * needs none is written. A holder of the block is waited for, and the
+ * caller's holds are bound as for `bcache_sync`.
  *
  * @return 0, also for a block that is clean or gone from the cache, or the
  *         first failure's -errno with its buffer still dirty.

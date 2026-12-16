@@ -1,0 +1,84 @@
+.Dd December 16, 2026
+.Dt RACH2-PROFILE 1
+.Os
+.Sh NAME
+.Nm rach2-profile
+.Nd install packages into a Nix profile only when they fit
+.Sh SYNOPSIS
+.Nm
+.Op Fl r Ar MIB
+.Cm add
+.Ar INSTALLABLE ...
+.Nm
+.Op Fl r Ar MIB
+.Cm check
+.Ar INSTALLABLE ...
+.Sh DESCRIPTION
+.Nm
+asks the caches that the system's Nix names what the packages
+.Ar INSTALLABLE
+would take on the store's volume, and refuses them before anything is
+downloaded when they would leave less free than the reserve.
+An
+.Ar INSTALLABLE
+is what
+.Ql nix profile add
+takes, such as
+.Ql nixpkgs#geany
+or a store path.
+.Pp
+Nix evaluates the installables and names their store paths without fetching
+them.
+The check follows their references through the caches' records to the paths
+the store lacks, and adds up what each takes unpacked from the cache's
+listing of its files: blocks, inodes, and the rows of Nix's database.
+A path whose listing a cache lacks is estimated from its size.
+.Pp
+The commands are:
+.Bl -tag -width Ds
+.It Cm add
+Check, then run
+.Ql nix profile add Ar INSTALLABLE ... ,
+while holding a lock that keeps a second
+.Nm
+from counting the same space.
+.It Cm check
+Check, and install nothing.
+.El
+.Pp
+The options are:
+.Bl -tag -width Ds
+.It Fl r Ar MIB
+Keep
+.Ar MIB
+MiB free.
+Without it the reserve is 5% of the volume, and at least 1 GiB.
+.El
+.Sh EXIT STATUS
+0 when the check passed, or the status of
+.Ql nix profile add ;
+1 when the space does not suffice; and 2 for a fault, such as a path that no
+cache has.
+.Sh EXAMPLES
+Install Sage, which takes 4.6 GiB, only if the volume holds it:
+.Dl rach2-profile add nixpkgs#sage
+.Sh DIAGNOSTICS
+.Bl -diag
+.It space: N paths to install, M MiB to download
+What the store lacks of the packages.
+.It space: VOLUME: needs N MiB and a reserve of R, F MiB free; P files, Q free
+The volume's figures, and
+.Ql : refused
+after them when it cannot hold the packages.
+.It space: no cache has NAME
+A path that would be built on this machine, whose size is not known before
+it is built.
+.It space: no listing of N paths, the first NAME; their files are estimated
+.El
+.Sh SEE ALSO
+.Xr packages 7
+.Sh CAVEATS
+An account cannot read the password of the private part of the Mac's cache,
+so a vendor's program there counts as a path that no cache has.
+.Ql nix profile upgrade
+is not checked.

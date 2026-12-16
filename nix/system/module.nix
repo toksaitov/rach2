@@ -2,10 +2,7 @@
 # adds its kernel and its root: rach2.nix here, ../reference/module.nix there.
 # A part of the installed system that both run, such as the desktop or Docker,
 # is imported here.
-{ config, lib, ... }:
-let
-  pin = (builtins.fromJSON (builtins.readFile ../lock/flake.lock)).nodes.nixpkgs.locked;
-in
+{ lib, ... }:
 {
   imports = [
     ../compat
@@ -13,6 +10,7 @@ in
     ../desktop/logins.nix
     ../devices
     ../locales
+    ../profiles
     ../rdp-server
     ../tailscale
   ];
@@ -25,25 +23,6 @@ in
   system.nixos-init.enable = false;
   systemd.sysusers.enable = false;
   services.userborn.enable = false;
-
-  nix = {
-    settings = {
-      experimental-features = [
-        "nix-command"
-        "flakes"
-      ];
-      # It would keep a link to each file of the store in one directory, over
-      # 100,000 entries, and ext2 searches a directory from its start.
-      auto-optimise-store = false;
-    };
-    optimise.automatic = false;
-    # `nix shell nixpkgs#git` takes the same revision as the system.
-    channel.enable = false;
-    registry.nixpkgs.to = {
-      type = "github";
-      inherit (pin) owner repo rev;
-    };
-  };
 
   services.openssh = {
     enable = true;
