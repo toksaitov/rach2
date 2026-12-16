@@ -59,13 +59,14 @@ boot, so that the kernel's check runs first. The cut is one of a kernel that
 wrote inode tables before the bitmaps that mark their inodes and blocks
 (28bb37f6e, the load of `cut.n=1000 cut.rounds=2 cut.every=1002`, 500
 directories to a directory, removed from the last back, on a queue of 4,
-seed 6315, the cut at entry 2255): new directories whose names had not
-reached the disk have their inodes and blocks in use with their bits clear.
-The check must mount the volume writable with every file there with its
-bytes and leave only what a stop may leave, such inodes among them; then the
-guest fills the volume's inodes and blocks, which would give out again any
-the check left clear, and the volume is judged again, with the same inodes
-that no name reaches.
+seed 6315, the cut at entry 2255): five files of 2500 bytes that no name
+reaches have their inodes and blocks in use with their bits clear. The check
+must mount the volume writable with every file there with its bytes and leave
+only what a stop may leave, those five kept with their bytes and with their
+bits and those of their blocks set; then the guest fills the volume's inodes
+and blocks until statfs counts none free, which would give out again any the
+check left clear, and the volume is judged again, with the same inodes that
+no name reaches and those five kept as before.
 
 The cases `rename_i686` and `rename_x86_64` boot, on each architecture,
 volumes that a stop in the rename of a directory left with both its names,
@@ -527,6 +528,11 @@ def run_image_case(name, work, kernel, patient, arch="x86_64"):
     before, faults = files(disk, group)
     if faults:
         raise Failed("the image: %s" % faults[0])
+    # The live inodes no name reaches whose bits, or those of their blocks,
+    # are clear, which the check must keep with their bytes and mark used.
+    lost = {ino: was for ino, was in unnamed(disk).items() if not was[3] or was[5]}
+    if not lost:
+        raise Failed("the image has no live inode that no name reaches with a bit clear")
     kept = None
     for words in ("cut.check", "cut.check cut.fill"):
         console = os.path.join(work, "console")
@@ -547,6 +553,9 @@ def run_image_case(name, work, kernel, patient, arch="x86_64"):
             raise Failed("%s: the inodes no name reaches were %s, and are now %s"
                          % (words, sorted(kept), sorted(orphans)))
         kept = orphans
+        bad = judge_unnamed(lost, unnamed(disk))
+        if bad:
+            raise Failed("%s: %s" % (words, bad[0]))
         after, faults = files(disk, group)
         if faults:
             raise Failed("%s: %s" % (words, faults[0]))
@@ -555,13 +564,15 @@ def run_image_case(name, work, kernel, patient, arch="x86_64"):
                 raise Failed("%s: %s, inode %d of %d bytes, is now %s"
                              % (words, path, was[0], was[1], after.get(path)))
         filled = "".join("; " + x[len("ext2cut: "):] for x in said if "filled" in x)
-        print("  %s: %d files there with their bytes, %d inodes no name reaches%s"
-              % (words, len(before), len(orphans), filled))
+        print("  %s: %d files there with their bytes, %d inodes no name reaches, the %d the "
+              "cut left with bits clear kept%s" % (words, len(before), len(orphans), len(lost),
+                                                    filled))
 
 
-def blocks_of(reader, ptrs, size):
+def blocks_of(reader, ptrs, size, pointers=None):
     """The blocks that an inode's pointers `ptrs` name below `size` bytes,
-    by number in the file, through every level of pointer blocks."""
+    by number in the file, through every level of pointer blocks, which
+    go into the set `pointers` when one is given."""
     per = reader.vol.bsize // 4
     need = (size + reader.vol.bsize - 1) // reader.vol.bsize
     out = {}
@@ -572,6 +583,8 @@ def blocks_of(reader, ptrs, size):
         if level == 0:
             out[first] = b
             return
+        if pointers is not None:
+            pointers.add(b)
         span = per ** (level - 1)
         for n, child in enumerate(struct.unpack_from("<%dI" % per, reader.block(b), 0)):
             walk(child, level - 1, first + n * span)
@@ -617,17 +630,77 @@ def names(path):
                 at += rec
     for ino in seen:
         mode, size, links, ptrs = reader.inode(ino)[:4]
-        crc = 0
-        if mode & 0xF000 != 0x4000:
-            crc = zlib.crc32(struct.pack("<Q15I", size, *ptrs))
-            try:
-                for n, b in sorted(blocks_of(reader, ptrs, size).items()):
-                    crc = zlib.crc32(struct.pack("<Q", n) + reader.block(b), crc)
-            except ValueError:
-                # A file not synced may name a block past the volume.
-                crc = -crc - 1
-        nodes[ino] = (mode, links, crc)
+        nodes[ino] = (mode, links, content(reader, mode, size, ptrs))
     return named, dotdot, nodes
+
+
+def content(reader, mode, size, ptrs):
+    """The CRC of an inode's size, pointers and blocks, or 0 for a
+    directory, whose entries a check may set."""
+    if mode & 0xF000 == 0x4000:
+        return 0
+    crc = zlib.crc32(struct.pack("<Q15I", size, *ptrs))
+    try:
+        for n, b in sorted(blocks_of(reader, ptrs, size).items()):
+            crc = zlib.crc32(struct.pack("<Q", n) + reader.block(b), crc)
+    except ValueError:
+        # A file not synced may name a block past the volume.
+        crc = -crc - 1
+    return crc
+
+
+def bit(img, vol, block, n):
+    """Bit `n` of the bitmap in block `block` of the volume `img`, whose
+    geometry is `vol`."""
+    return img[block * vol.bsize + n // 8] >> (n % 8) & 1
+
+
+def unnamed(path):
+    """The live inodes of the volume at `path` that no path from the root
+    reaches, each with its mode, link count, content (`content`), whether
+    its bit is set and the blocks it names, data and pointer blocks, whose
+    bits are clear."""
+    with open(path, "rb") as f:
+        img = f.read()
+    vol = replay.Volume(img)
+    reader = replay.Reader(img, vol)
+    first = struct.unpack_from("<I", img, 1024 + 84)[0]
+    reached = names(path)[2]
+    out = {}
+    for ino in range(first, vol.inodes + 1):
+        node = reader.inode(ino)
+        if ino in reached or node[0] == 0 or node[2] == 0:
+            continue
+        mode, size, links, ptrs = node[:4]
+        pointers = set()
+        blocks = set(blocks_of(reader, ptrs, size, pointers).values()) | pointers
+        g, k = divmod(ino - 1, vol.ipg)
+        clear = sorted(b for b in blocks
+                       if not bit(img, vol, vol.groups[(b - vol.first) // vol.bpg][0],
+                                  (b - vol.first) % vol.bpg))
+        out[ino] = (mode, links if mode & 0xF000 != 0x4000 else None,
+                    content(reader, mode, size, ptrs), bit(img, vol, vol.groups[g][1], k),
+                    sorted(blocks), clear)
+    return out
+
+
+def judge_unnamed(before, after):
+    """What is wrong with the inodes `before` that no path reached on a volume
+    a cut left, by `unnamed`, after a mount, `after`: each must still be
+    there with its mode, link count but for a directory's, and content, its
+    bit set and every block it names with its bit set."""
+    bad = []
+    for ino, (mode, links, crc, _, blocks, _) in sorted(before.items()):
+        now = after.get(ino)
+        if now is None:
+            bad.append("inode %d, which no name reached, is no live inode no name reaches"
+                       % ino)
+        elif (now[0], now[1], now[2], now[4]) != (mode, links, crc, blocks):
+            bad.append("inode %d, which no name reached, has changed" % ino)
+        elif not now[3] or now[5]:
+            bad.append("inode %d, which no name reached, has its bit clear, or that of "
+                       "blocks %s" % (ino, now[5]))
+    return bad
 
 
 def judge_names(before, after):
