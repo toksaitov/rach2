@@ -1,6 +1,16 @@
 # Run one private labwc output, D-Bus and audio server for the enrolled user.
-{ writeShellScript, coreutils, dbus, gnused, labwc, pulseaudio }:
+{ writeShellScript, writeTextDir, coreutils, dbus, gnused, labwc, pulseaudio }:
 let
+  # What a remote desktop has otherwise than one at the machine: no power
+  # manager. Its timers switch an idle desktop's output off and put the machine
+  # to sleep, and it acts on the lid and the power button, which belong to
+  # whoever is at the machine.
+  remote = writeTextDir "autostart/xfce4-power-manager.desktop" ''
+    [Desktop Entry]
+    Type=Application
+    Name=Power Manager
+    Hidden=true
+  '';
   session = writeShellScript "rdp-xfce-session" ''
     ${dbus}/bin/dbus-update-activation-environment WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP
     # Programs learn from the portals of this bus that the theme is dark, as
@@ -22,7 +32,7 @@ writeShellScript "rdp-xfce" ''
     done
     export XDG_CONFIG_HOME="$HOME/.config/rdp-xfce"
     export XDG_CACHE_HOME="$HOME/.cache/rdp-xfce"
-    export XDG_CONFIG_DIRS="/etc/xdg/rach2-xfce:$XDG_CONFIG_DIRS"
+    export XDG_CONFIG_DIRS="${remote}:/etc/xdg/rach2-xfce:$XDG_CONFIG_DIRS"
     export XDG_CURRENT_DESKTOP=XFCE XDG_MENU_PREFIX=xfce- DESKTOP_SESSION=xfce
     export GDK_BACKEND=wayland,x11 QT_QPA_PLATFORM=wayland
     export PULSE_SERVER="unix:$XDG_RUNTIME_DIR/rdp-pulse" PULSE_RUNTIME_PATH="$XDG_RUNTIME_DIR"
