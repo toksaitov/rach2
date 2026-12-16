@@ -158,6 +158,21 @@ void icmp_time_exceeded(const uint8_t *dgram, uint16_t len, uint8_t code)
     (void)code;
 }
 
+/** Send no ICMP fragmentation needed. */
+void icmp_frag_needed(const uint8_t *dgram, uint16_t len, uint32_t mtu)
+{
+    (void)dgram;
+    (void)len;
+    (void)mtu;
+}
+
+/** The model forwards on no interface. */
+int netconf4_forwarding(const struct netdev *nd)
+{
+    (void)nd;
+    return 0;
+}
+
 /* The first two bytes and the length of each UDP payload, in the order they
  * were delivered; the loopback row writes a datagram's number in those
  * bytes. */
@@ -486,6 +501,15 @@ struct netdev *netdev_route_lookup_mark(uint32_t dst, int ifindex, uint32_t mark
 {
     (void)mark;
     return netdev_route_lookup(dst, ifindex, r);
+}
+
+/** The model routes a received datagram as one it sends. */
+struct netdev *netdev_route_input(uint32_t dst, uint32_t src, int iif, uint32_t mark,
+                                  struct netdev_rt *best)
+{
+    (void)src;
+    (void)iif;
+    return netdev_route_lookup_mark(dst, 0, mark, best);
 }
 
 /** The model has address-generated broadcasts only. */

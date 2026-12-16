@@ -11191,7 +11191,7 @@ static int sysctl_ulong_text(struct procfs_text *t, int entry)
 static int sysctl_ipv4_text(struct procfs_text *t, int entry, int *rc)
 {
     const char *dir;
-    int32_t v;
+    int32_t v = 0;
     int key, which;
 
     if (entry == SYNTH_SYS_IP_FORWARD) {
