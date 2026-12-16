@@ -146,6 +146,7 @@ int32_t cgroup2_read_control(struct cgroup_node *node, void *buf, uint32_t count
         break;
     case CG2_EVENTS:
         text_put(&out, group->populated ? "populated 1\n" : "populated 0\n");
+        text_put(&out, group->frozen ? "frozen 1\n" : "frozen 0\n");
         break;
     case CG2_STAT:
         text_put(&out, "nr_descendants ");
