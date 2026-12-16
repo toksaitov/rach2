@@ -56,6 +56,32 @@
       "native": {"plan": "host"}
     },
     {
+      "case_id": "host.nix-generations.signedin",
+      "behavior": "a generation that fails its checks while somebody is signed in stays up for them, and the next boot gives way to the one before",
+      "units": ["nix/activation/rach2-generation.sh", "nix/boot", "nix-init", "bootctl", "tests/system/generations/check.py"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["nix-generations", "signedin"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its overlay of the disk, both of which the program keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "the checks say who is signed in and the machine stays up, booted from the candidate with the old generation next; the next boot starts the old generation, whose health record names the failed one, and no candidate is left", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "gap": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 4563402752, "disk_bytes": 4294967296, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "generations", "node": "nix/generations/generations.json", "per_architecture": false},
+        {"name": "installed-disk", "node": "nix/generations/g1.disk", "per_architecture": false},
+        {"name": "trial-disk", "node": "nix/generations/l1.disk", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
       "case_id": "host.nix-generations.damaged",
       "behavior": "a candidate damaged on the disk does not start, and Nix mends it from the cache",
       "units": ["nix/activation/rach2-generation.sh", "nix/boot", "nix-init", "bootctl", "tests/system/generations/check.py"],

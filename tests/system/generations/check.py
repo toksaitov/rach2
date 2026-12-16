@@ -523,9 +523,38 @@ def case_badgeneration(m):
     m.reboot()
     if m.up() != "g3":
         raise Failed("the candidate did not start")
-    # Nobody signs in, so the failed checks restart the machine.
+    # Nobody signs in, and the login window's session is nobody, so the
+    # failed checks restart the machine.
+    m.expect("rach2-health: nobody is signed in; restarting", "is signed in; the machine stays up")
     if m.up() != "g1":
         raise Failed("the machine did not go back to g1")
+    m.login()
+    said = m.checked()
+    if "failed " + m.gens["g3"] not in said:
+        raise Failed("the health record does not name g3: " + said)
+    m.status(running="g1", candidate="none", fallback="none")
+    m.whole()
+    m.off()
+
+
+def case_signedin(m):
+    """A generation that fails its checks while somebody is signed in stays
+    up for them, marked as failed, and the next boot goes back to the one
+    before."""
+    m.install()
+    m.do("mkdir -p /var/lib/rach2-test && touch /var/lib/rach2-test/signed-in")
+    m.switch("g3")
+    m.reboot()
+    if m.up() != "g3":
+        raise Failed("the candidate did not start")
+    m.expect("rach2-health: test is signed in; the machine stays up", "nobody is signed in")
+    # The login prompt may have come before what the checks said.
+    m.type("")
+    m.login()
+    m.status(running="g1", candidate="g3", booted="candidate", next_boot="running")
+    m.reboot()
+    if m.up() != "g1":
+        raise Failed("the next boot did not go back to g1")
     m.login()
     said = m.checked()
     if "failed " + m.gens["g3"] not in said:
