@@ -91,6 +91,7 @@ static int proc_is_kthread(const struct process *p);
 static void reparent_children(uint32_t dead_pid);
 static void proc_set_comm(struct process *p, const char *path);
 static void setup_process_stack(struct process *proc, void (*entry_point)(void));
+static struct process *kthread_create(const char *name, void (*entry)(void));
 static void proc_child_info(const struct process *child, const struct process *receiver,
                             struct k_siginfo *info);
 #include "proc/process.c"

@@ -26,7 +26,13 @@
  * dup2 or growth can act as that sharer just before or just after the
  * exchange that sets or clears a hold (`race_before`, `race_after`). The
  * grace periods are the real ones of rach2/sys/lib/rcu.c, run by `grace`.
+ *
+ * No row makes a kernel thread, so the functions of process.c that do are
+ * private here, for the compiler to discard.
  */
+struct process;
+static void setup_process_stack(struct process *proc, void (*entry_point)(void));
+static struct process *kthread_create(const char *name, void (*entry)(void));
 #include "fs/vfs.h"
 #include "compat/waketime_none.h"
 #include "lib/kerrno.h"
