@@ -21,5 +21,5 @@ Maps, helpers, links, BTF, pinning and every other program type answer `EINVAL`.
 
 ## Tests
 
-* Run the standalone case from the top of the tree with `ARCH=i686 sh tests/system/devbpf/run.sh` and `ARCH=x86_64 sh tests/system/devbpf/run.sh`, and with `ARCH=x86_64 CHECK_ARCH=i686` for a 32-bit program on the x86-64 kernel. It boots a disposable RAM system in QEMU and powers it off after judging the result.
+* `tests/run devbpf` boots [the check](../../../../tests/cases/machine/devbpf_guest.c) as process 1 of a RAM root in QEMU, on either architecture, and with `RACH2_KERNEL=ia32` as a 32-bit program on the x86-64 kernel. It is the case of [`machine.devbpf.json`](../../../../tests/cases/machine.devbpf.json).
 * The case has the checker refuse a dozen unsafe programs, then loads runc's program for one device rule, attaches it, replaces it with another as runc does on an update, adds a child group's own program and detaches each as systemd does. After each step a probe moved into the group opens `/dev/null` and `/dev/zero`, as root, and after `setuid` and `execve`; the case also checks the replacement probe, the ids, the information and the refusals to an unprivileged caller.

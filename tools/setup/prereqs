@@ -72,6 +72,10 @@ need mke2fs debugfs e2fsck
 probe @TOOL@ -V
 admin apt-get install -y e2fsprogs
 
+need sfdisk
+probe sfdisk --version
+admin apt-get install -y fdisk
+
 need mandoc
 probe printf '' | mandoc -T ascii
 admin apt-get install -y mandoc

@@ -912,7 +912,6 @@ LIFECYCLE_SCENARIOS = build/tests/cases/machine/acpi_scenario \
                       build/tests/cases/machine/bootline_scenario \
                       build/tests/cases/machine/bootorder_scenario \
                       build/tests/cases/machine/bus_scenario \
-                      build/tests/cases/machine/cgroup2_scenario \
                       build/tests/cases/machine/clock_scenario \
                       build/tests/cases/machine/conload_scenario \
                       build/tests/cases/machine/console_scenario \
@@ -944,6 +943,7 @@ LIFECYCLE_SCENARIOS = build/tests/cases/machine/acpi_scenario \
                       build/tests/cases/machine/selfbuild_scenario \
                       build/tests/cases/machine/servicelog_scenario \
                       build/tests/cases/machine/shutdown_scenario \
+                      build/tests/cases/machine/soleinit_scenario \
                       build/tests/cases/machine/vblk_scenario \
                       build/tests/cases/machine/watchdog_scenario \
                       build/tests/cases/machine/smp_scenario
@@ -2026,6 +2026,7 @@ COLLECTION_TOOLS = build/tests/cases/host/host_checks_scenario \
     build/tests/cases/host/style build/tests/cases/host/usbchecks \
     build/tests/cases/host/krffscheck build/tests/cases/host/pure64check \
     build/tests/cases/host/esctest2 build/tests/cases/host/rdptcp \
+    build/tests/cases/host/nixboot \
     build/tests/cases/machine/agent_server \
     build/tests/cases/gnu/sntpserver build/tests/system/fakeapi_test \
     build/tests/cases/netguest/nettput-host \

@@ -1895,17 +1895,29 @@ $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
 # processes inside it and can move none in or out; the population events that
 # an inotify watch of cgroup.events sees; and cgroup.kill, which ends the
 # service and spares its sibling. It is the case of
-# tests/cases/machine.cgroup2.json, and this is its RAM root, whose /sbin/init
-# is tests/cases/machine/cgroup2_guest.c.
-$(ARCH_BUILD)/utils/sbin/cgroup2-guest: tests/cases/machine/cgroup2_guest.c $(LIBC_STAMP)
+# tests/cases/machine.cgroup2.json, and its RAM root is made below, whose
+# /sbin/init is tests/cases/machine/cgroup2_guest.c.
+
+# `tests/run devbpf`: the device programs of a cgroup, by bpf(2) from process 1
+# of a machine of its own: unsafe programs refused by the checker, the rule
+# runc writes for a device attached to a group, replaced as runc does on an
+# update, joined by a child group's own program and detached as systemd does,
+# with /dev/null and /dev/zero opened after each step by a process of the
+# group, as root and after setuid and execve. It is the case of
+# tests/cases/machine.devbpf.json, with tests/cases/machine/devbpf_guest.c as
+# the /sbin/init of its RAM root.
+SOLE_INITS = cgroup2 devbpf
+$(SOLE_INITS:%=$(ARCH_BUILD)/utils/sbin/%-guest): \
+    $(ARCH_BUILD)/utils/sbin/%-guest: tests/cases/machine/%_guest.c $(LIBC_STAMP)
 	@mkdir -p $(@D)
 	$(CROSS_PREFIX)gcc $(ARCH_CFLAGS) $(ARCH_LDFLAGS) -O2 -Wall -Wextra -Werror \
 	    -static -nostdlib -isystem $(ARCH_MUSL)/include -Wl,-z,noexecstack -o $@ \
 	    $(ARCH_MUSL)/lib/crt1.o $(ARCH_MUSL)/lib/crti.o $< $(LIBC_A) -lgcc $(ARCH_MUSL)/lib/crtn.o
 
-$(IMAGES_DIR)/cgroup2-test.krffs: krffs/manifests/cgroup2-test.manifest $(IMAGE_TOOLS) \
-                                 $(ARCH_BUILD)/utils/sbin/cgroup2-guest | preflight krffs
-	$(MKIMAGE) krffs/manifests/cgroup2-test.manifest $@ 4 1024
+$(SOLE_INITS:%=$(IMAGES_DIR)/%-test.krffs): \
+    $(IMAGES_DIR)/%-test.krffs: krffs/manifests/%-test.manifest $(IMAGE_TOOLS) \
+                                $(ARCH_BUILD)/utils/sbin/%-guest | preflight krffs
+	$(MKIMAGE) $< $@ 4 1024
 
 # `tests/run nix-init`: nix-init, the first program of a NixOS root, started by
 # the kernel from a root image on a data partition: the generation that the
@@ -1918,6 +1930,21 @@ $(IMAGES_DIR)/cgroup2-test.krffs: krffs/manifests/cgroup2-test.manifest $(IMAGE_
 $(IMAGES_DIR)/nix-init/%.disk: tests/system/nixinit_disk.sh $(NIXINIT_BIN) $(BUSYBOX_BIN) $(MKMBR)
 	@mkdir -p $(@D)
 	TMPDIR=$(CURDIR)/build/tmp sh tests/system/nixinit_disk.sh $* $(NIXINIT_BIN) $(BUSYBOX_BIN) $(MKMBR) $@
+
+# `tests/run nix-boot`: a made-up NixOS on a copy of the installer's disk,
+# booted through GRUB as an installed machine starts: a generation published,
+# tried once, kept and rolled back; bootctl's commands and the text entry with
+# a root image named; a candidate and a running generation that do not come
+# up; power cut with the data partition or the root image left unfit, and
+# before each step of a publication and of a health record; and a root in
+# memory. They are the cases of tests/cases/host.nix-boot.json, each a case of
+# nix/boot/check.py.
+build/tests/cases/host/nixboot: tests/cases/host/nixboot.c \
+    tests/cases/host/native.c tests/cases/host/native.h \
+    $(filter-out tests/cases/host/host.c tests/cases/host/sanitizer_tool.c tools/etude/json.c utils/sha256.c,$(ETUDE_HOSTCASE_SRC))
+	@mkdir -p $(@D)
+	$(ETUDE_LINK) -std=c99 -D_DEFAULT_SOURCE -Itools/etude/include -Itools/etude \
+	    $(ETUDE_PLATFORM_FLAGS) $(ETUDE_PLATFORM_LIBS)
 
 # The disk of the dhcp family's `disk` case (tests/cases/machine.dhcp.json): a
 # disk of os-real, of which the case boots one private copy twice.
