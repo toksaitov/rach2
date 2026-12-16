@@ -82,6 +82,58 @@
       "native": {"plan": "host"}
     },
     {
+      "case_id": "host.nix-generations.hungcheck",
+      "behavior": "a generation with a check that never ends gives way to the one before",
+      "units": ["nix/activation/default.nix", "nix/activation/rach2-generation.sh", "nix/boot", "nix-init", "bootctl", "tests/system/generations/check.py"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["nix-generations", "hungcheck"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its overlay of the disk, both of which the program keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "the check is ended when the time of all of them is over and counts as failed, as does the one after it; nobody is signed in, so the machine restarts by itself into the old generation, whose health record names the failed one", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "gap": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 4563402752, "disk_bytes": 4294967296, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "generations", "node": "nix/generations/generations.json", "per_architecture": false},
+        {"name": "installed-disk", "node": "nix/generations/g1.disk", "per_architecture": false},
+        {"name": "trial-disk", "node": "nix/generations/l1.disk", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.nix-generations.nologind",
+      "behavior": "a generation that fails its checks with no logind to say who is signed in stays up, and the next boot gives way to the one before",
+      "units": ["nix/activation/default.nix", "nix/activation/rach2-generation.sh", "nix/boot", "nix-init", "bootctl", "tests/system/generations/check.py"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["nix-generations", "nologind"], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its overlay of the disk, both of which the program keeps after a failure"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "the checks say that who is signed in is not known and the machine stays up, booted from the candidate with the old generation next; the next boot starts the old generation, whose health record names the failed one, and no candidate is left", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "gap": {"floor_us": 1000000, "initial_us": 1800000000, "ceiling_us": 5400000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 4563402752, "disk_bytes": 4294967296, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "generations", "node": "nix/generations/generations.json", "per_architecture": false},
+        {"name": "installed-disk", "node": "nix/generations/g1.disk", "per_architecture": false},
+        {"name": "trial-disk", "node": "nix/generations/l1.disk", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
       "case_id": "host.nix-generations.damaged",
       "behavior": "a candidate damaged on the disk does not start, and Nix mends it from the cache",
       "units": ["nix/activation/rach2-generation.sh", "nix/boot", "nix-init", "bootctl", "tests/system/generations/check.py"],
@@ -143,7 +195,7 @@
       "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3"], "features": {}},
       "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its overlay of the disk, both of which the program keeps after a failure"},
       "assertions": [
-        {"assertion_id": "passed", "checks": "the root is a tmpfs over a read-only store; files made outside the configuration are gone at the next boot, and the machine's identity, the kept directory and the time zone stay, also after a rollback to a root on the image", "source": "program"}
+        {"assertion_id": "passed", "checks": "the root is a tmpfs over a read-only store; files made outside the configuration are gone at the next boot, those beside the records of generations among them, and the records, the machine's identity, the kept directory and the time zone stay, the last three also after a rollback to a root on the image", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},
@@ -195,7 +247,7 @@
       "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3"], "features": {}},
       "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its overlay of the disk, both of which the program keeps after a failure"},
       "assertions": [
-        {"assertion_id": "passed", "checks": "after a cut before each of the steps that reach the disk, the old or the new generation starts and passes its checks, the same one starts at the boot after it, with the store and the user's file whole", "source": "program"}
+        {"assertion_id": "passed", "checks": "the steps that reach the disk are those of the plan, in its order; after a cut before any of them the old generation starts, and after the last the new one, as the candidate; each boot finds the records and pins that the plan allows there, passes its checks with the store and the user's file whole, and starts again at the boot after it", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},
@@ -247,7 +299,7 @@
       "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "qemu-img", "python3"], "features": {}},
       "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and removes its overlay of the disk, both of which the program keeps after a failure"},
       "assertions": [
-        {"assertion_id": "passed", "checks": "after a cut before each of the steps that reach the disk, the old or the new generation starts and passes its checks, the same one starts at the boot after it, with the store and the user's file whole", "source": "program"}
+        {"assertion_id": "passed", "checks": "the steps that reach the disk are those of the plan, in its order; after a cut before or after any of them the generation that the running record names there starts, and both generations are recorded and pinned as the plan says; it passes its checks with the store and the user's file whole, and starts again at the boot after it", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},

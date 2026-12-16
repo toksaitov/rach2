@@ -2057,11 +2057,11 @@ $(IMAGES_DIR)/nix-init/%.disk: tests/system/nixinit_disk.sh $(NIXINIT_BIN) $(BUS
 # a root image named; a candidate, a fallback and a running generation that do
 # not come up; power cut with the data partition, the root image or both left
 # unfit, with removed files held open, which the next restart mends through
-# recovery, and before each step of a publication and of a health record; the
-# hour between two checks and the volumes a check left; a record that is not
-# written and a boot line that does not read; and a root in memory. They are
-# the cases of tests/cases/host.nix-boot.json, each a case of
-# nix/boot/check.py.
+# recovery, and before each step of a publication, a rollback and a health
+# record, with what may then start and stand on the disk; the hour between two
+# checks and the volumes a check left; a record that is not written and a boot
+# line that does not read; and a root in memory. They are the cases of
+# tests/cases/host.nix-boot.json, each a case of nix/boot/check.py.
 
 # `tests/run nix-release`: the step of a release that installs the NixOS
 # system beside the GNU root, tools/flow/release.sh run whole against a
@@ -2088,11 +2088,12 @@ $(IMAGES_DIR)/nix-init/%.disk: tests/system/nixinit_disk.sh $(NIXINIT_BIN) $(BUS
 # `tests/run nix-generations`: the real NixOS on a copy of the installer's
 # disk, installed from its metal root: a generation fetched from a cache on
 # this host, switched to, kept and rolled back; one that fails its checks
-# while the login window waits, and while somebody is signed in; one damaged
-# on the disk, a cache out of reach and a full disk; a root in memory; the
-# power cut in a transfer, before each step of a publication and of a health
-# record and at points of a first boot; and the Lenovo's trial. They are the
-# cases of tests/cases/host.nix-generations.json, each a case of
+# while the login window waits, while somebody is signed in, with no logind to
+# say who is, and by a check that never ends; one damaged on the disk, a cache
+# out of reach and a full disk; a root in memory; the power cut in a transfer,
+# before each step of a publication and of a health record and at points of a
+# first boot; and the Lenovo's trial. They are the cases of
+# tests/cases/host.nix-generations.json, each a case of
 # tests/system/generations/check.py on what mk/nix-system.mk has it prepare.
 
 # `tests/run nix-packages`: Nix's daemon for two accounts of a NixOS with a
