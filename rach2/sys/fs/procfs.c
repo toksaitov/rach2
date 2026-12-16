@@ -5690,24 +5690,28 @@ uint32_t procfs_mount_id(const struct vfs_mount *m)
     return (uint32_t)(vfs_mount_index(m) + 1);
 }
 
+/** Whether the files of the synthetic mount `m` are of device `dev`. */
+static int synth_mount_of(const struct vfs_mount *m, uint64_t dev)
+{
+    if (m->type == &vfs_devpts_type) {
+        return pts_dev(vfs_synth_view(m)->pts) == dev;
+    }
+    return (m->type == &vfs_devfs_type && dev == DEVFS_FSID) ||
+           (m->type == &vfs_procfs_type && dev == PROCFS_FSID) ||
+           (m->type == &vfs_sysfs_type && dev == SYSFS_FSID);
+}
+
 uint32_t procfs_synth_mount_id(uint64_t dev, const struct vfs_mount *hint)
 {
-    const struct vfs_type *type = dev == DEVFS_FSID    ? &vfs_devfs_type
-                                  : dev == PROCFS_FSID ? &vfs_procfs_type
-                                  : dev == SYSFS_FSID  ? &vfs_sysfs_type
-                                                       : NULL;
     int j;
 
-    if (!type) {
-        return 0;
-    }
-    if (hint && hint->type == type) {
+    if (hint && synth_mount_of(hint, dev)) {
         return procfs_mount_id(hint);
     }
     for (j = 0; j < vfs_mount_slots(); j++) {
         const struct vfs_mount *m = vfs_mount_at(j);
 
-        if (m && m->type == type && vfs_mount_seen(m)) {
+        if (m && synth_mount_of(m, dev) && vfs_mount_seen(m)) {
             return (uint32_t)j + 1u;
         }
     }
