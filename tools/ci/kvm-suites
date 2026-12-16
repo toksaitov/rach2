@@ -45,6 +45,11 @@
 # The ext2cut suite logs a guest's writes and judges its volume cut at some
 # thousands of places; five of its fifteen cases took 567 s under TCG, and the
 # loads were proved under KVM on both architectures (issues 6317, 6319, 6327).
+# The other suites of milestone 92 that boot Rach2 in QEMU, cgroup2, devbpf,
+# fuse, containers, overlay, uring, virtiofs, nix-init and tailscale, run
+# under KVM as its plan says (dev-log/92-apps/plan-final-2026-12-16.md, The
+# end); none was timed under TCG. Its host suite rdp boots no guest and stays
+# in the site's run.
 # The netguest suite boots its FreeBSD and Debian gateways under Rach2's KVM
 # inside a guest its Readme gives KVM; with Rach2 under TCG the FreeBSD
 # guest is emulated twice and its cases lost the guest in the release's run
@@ -186,6 +191,15 @@ installed-tailscale
 installed-desktop
 installed-rdp
 ext2cut
+cgroup2
+devbpf
+fuse
+containers
+overlay
+uring
+virtiofs
+nix-init
+tailscale
 host
 etudeexec
 ext2stop
