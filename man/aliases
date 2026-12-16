@@ -327,6 +327,7 @@ qemu-system-amd64 1 qemu-system
 qemu-system-i386 1 qemu-system
 qemu-system-x86_64 1 qemu-system
 qemu-system-x86_64-microvm 1 qemu-system
+rach2-bootctl 8 bootctl
 rdate 1 busybox-util-linux
 rdev 1 busybox-util-linux
 rdp-connection 8 rdpd
