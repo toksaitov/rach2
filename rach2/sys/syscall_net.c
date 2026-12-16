@@ -4818,7 +4818,8 @@ static uint32_t stream_copy(struct socket *sock, const struct kernel_iovec *iov,
  * buffer is queued and `target` bytes are taken: one, or the vector's whole
  * length with MSG_WAITALL (net/ipv4/tcp.c:2628). With nothing taken, the
  * wait, the end of input and -EAGAIN come first; with some taken, the call
- * returns them where it would wait without MSG_WAITALL, and with it on a
+ * returns them where it would wait without MSG_WAITALL, and with it once
+ * SO_RCVTIMEO's time, taken once for the whole call, has passed, on a
  * nonblocking socket, at the end of input, an error or a signal
  * (:2673-2712). The destination of each buffer, as much of it as the vector
  * takes, is checked and brought in for writing, which may sleep, and the
@@ -4838,6 +4839,7 @@ static int32_t stream_readv_locked(struct socket *sock, const struct kernel_iove
 {
     uint32_t i, n, want = 0, copied = 0, target;
     int peek = (flags & MSG_PEEK) != 0;
+    uint64_t deadline = socket_deadline(sock, 0);
     int32_t r;
 
     for (i = 0; i < iovlen; i++) {
@@ -4851,7 +4853,7 @@ static int32_t stream_readv_locked(struct socket *sock, const struct kernel_iove
                 break;
             }
             sleep_lock_give(&sock->recv_lock);
-            r = socket_tcp_wait_more(sock, peek ? copied : 0);
+            r = socket_tcp_wait_more(sock, peek ? copied : 0, deadline);
             sleep_lock_take(&sock->recv_lock);
             if (r <= 0) {
                 break;
@@ -4862,7 +4864,7 @@ static int32_t stream_readv_locked(struct socket *sock, const struct kernel_iove
             r = socket_tcp_try_recv(sock, (uint8_t *)0, 0, 1);
             if (r == SOCK_EAGAIN && !nonblock) {
                 sleep_lock_give(&sock->recv_lock);
-                r = socket_tcp_recv(sock, (uint8_t *)0, 0, 1);
+                r = socket_tcp_recv(sock, (uint8_t *)0, 0, 1, deadline);
                 sleep_lock_take(&sock->recv_lock);
                 if (r >= 0) {
                     continue;

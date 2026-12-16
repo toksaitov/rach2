@@ -57,6 +57,9 @@ when it has one
 after which the receive fails with
 .Er EAGAIN ,
 or a stream's returns the bytes it took.
+The limit is the whole call's, so the waits of one receive with
+.Dv MSG_WAITALL
+share it.
 A signal may interrupt a wait with
 .Er EINTR ,
 and one with a time limit is not restarted.

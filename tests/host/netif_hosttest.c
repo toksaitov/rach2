@@ -358,8 +358,9 @@ int socket_try_recv(struct socket *s, uint8_t *buf, int len, net_addr_t *src_ip,
 
 /** Receive one byte of a stream and count the receive unless it is a peek;
  * with `stream` on, report the stream's queued bytes as ready. */
-int socket_tcp_recv(struct socket *s, uint8_t *buf, int len, int peek)
+int socket_tcp_recv(struct socket *s, uint8_t *buf, int len, int peek, uint64_t deadline)
 {
+    (void)deadline;
     (void)s;
     (void)buf;
     (void)len;
@@ -379,7 +380,7 @@ int socket_tcp_try_recv(struct socket *s, uint8_t *buf, int len, int peek)
     uint32_t n;
 
     if (!stream.on) {
-        return socket_tcp_recv(s, buf, len, peek);
+        return socket_tcp_recv(s, buf, len, peek, 0);
     }
     if (stream.head == stream.tail) {
         return SOCK_EAGAIN;
@@ -420,8 +421,9 @@ uint32_t socket_tcp_buffer(struct socket *s, uint32_t off)
 }
 
 /** Report the input ended, so that a receive returns what it took. */
-int socket_tcp_wait_more(struct socket *s, uint32_t have)
+int socket_tcp_wait_more(struct socket *s, uint32_t have, uint64_t deadline)
 {
+    (void)deadline;
     (void)s;
     (void)have;
     return 0;
