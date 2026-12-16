@@ -72,7 +72,10 @@ With
 the kernel judges each access by the mode bits the daemon reports, as on
 any other file system.
 Without it the kernel checks no mode bits and the daemon judges each
-request by the caller's identity it carries.
+request by the caller's identity it carries, unless the daemon takes
+.Dv FUSE_POSIX_ACL ,
+which has the kernel judge as with
+.Cm default_permissions .
 .Ss The daemon's side
 A read or
 .Xr readv 2
@@ -166,6 +169,38 @@ and node 0.
 Without
 .Dv FUSE_PARALLEL_DIROPS
 the lookups and reads of one directory go to the daemon one at a time.
+.Ss Attributes and files
+Extended attributes go to the daemon.
+The POSIX ACLs
+.Ql system.posix_acl_access
+and
+.Ql system.posix_acl_default
+are
+.Er EOPNOTSUPP
+unless the daemon takes
+.Dv FUSE_POSIX_ACL ;
+then the kernel checks a change of one as on any file system, sends it with
+the ids of the connection's user namespace, and judges access by the mode
+bits and the access ACL the daemon keeps.
+A creation's mode goes less the caller's umask, and the umask goes with it.
+.Xr fallocate 2
+goes to the daemon with
+.Dv FALLOC_FL_KEEP_SIZE ,
+.Dv FALLOC_FL_PUNCH_HOLE
+and
+.Dv FALLOC_FL_ZERO_RANGE ,
+any other mode being
+.Er EOPNOTSUPP ,
+and
+.Dv O_TMPFILE
+asks
+.Dv FUSE_TMPFILE
+of a daemon of minor 37 or later.
+.Er ENOSYS
+from any of these requests makes its calls
+.Er EOPNOTSUPP
+for the rest of the mount.
+File locks are kept by the kernel among the mount's clients.
 .Ss The end of a connection
 The close of the last description, a write to
 .Pa abort
