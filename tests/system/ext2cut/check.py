@@ -13,6 +13,20 @@ how far the log had come, so that replay.py knows when each file must be on
 the disk. The guest unmounts the volume and powers off; e2fsck -fn must then
 find the volume clean, and replay.py judges the cuts.
 
+The case `mount` boots instead a volume one such cut left, kept beside this
+script, and mounts it writable, as the installed system mounts its volumes at
+boot, so that the kernel's check runs first. The cut is one of a kernel that
+wrote inode tables before the bitmaps that mark their inodes and blocks
+(28bb37f6e, the load of `cut.n=1000 cut.rounds=2 cut.every=1002`, 500
+directories to a directory, removed from the last back, on a queue of 4,
+seed 6315, the cut at entry 2255): new directories whose names had not
+reached the disk have their inodes and blocks in use with their bits clear.
+The check must mount the volume writable with every file there with its
+bytes and leave only what a stop may leave, such inodes among them; then the
+guest fills the volume's inodes and blocks, which would give out again any
+the check left clear, and the volume is judged again, with the same inodes
+that no name reaches.
+
 Usage: python3 -I tests/system/ext2cut/check.py --list
        python3 -I tests/system/ext2cut/check.py [--keep] [--patient]
            [--kernel FILE] [--seed S] CASE ...
@@ -20,7 +34,8 @@ Usage: python3 -I tests/system/ext2cut/check.py --list
 The cases run in order; `--list` names them. Each prints `ext2cut: CASE:
 pass` or `ext2cut: CASE: fail: WHY`, and the status is 0 when all passed. A
 failed case's directory is kept, with the console, the log, the volume before
-and after and the notes, from which `replay.py --seed S DIR` cuts again;
+and after and the notes, from which `replay.py --seed S DIR` cuts again, or
+for `mount` the console and the volume as the cut left it and as it is now;
 `--keep` keeps the others too. `--kernel` boots another kernel than the
 build's. A machine that says nothing for SILENCE seconds fails its case,
 unless `--patient` leaves the end of a stuck machine to whoever runs the
@@ -31,7 +46,9 @@ qemu-system-x86_64, mke2fs and e2fsck. QEMU's accelerator is the one
 RACH2_QEMU_ACCEL names, or else KVM when /dev/kvm is there and TCG when not.
 """
 
+import lzma
 import os
+import re
 import select
 import shutil
 import signal
@@ -40,6 +57,10 @@ import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.dont_write_bytecode = True
+sys.path.insert(0, HERE)
+import replay  # noqa: E402  pylint: disable=wrong-import-position
+
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 BUILD = os.path.join(REPO, "build/x86_64")
 KERNEL = os.path.join(BUILD, "rach2/kernel")
@@ -56,6 +77,12 @@ UUID = "6315e2c0-7000-4000-8000-000000006315"
 CASES = {
     "tree": ("cut.n=1000 cut.rounds=2 cut.every=50", 256, 2),
     "mix": ("cut.n=600 cut.rounds=2 cut.every=40 cut.mix", 256, 2),
+}
+
+# Each case of a volume a cut left: its image beside this script, compressed
+# by xz, and the directories to a directory of the load that made it.
+IMAGES = {
+    "mount": ("cut-6315-2255.img.xz", 500),
 }
 
 
@@ -79,24 +106,29 @@ def make_volume(path):
                    env=env, check=True, stdin=subprocess.DEVNULL)
 
 
-def boot(work, kernel, words, memory, cpus, patient):
+def boot(work, kernel, words, memory, cpus, patient, logged=True):
     """Boot the load on the volume of `work` and keep its notes, each line
     of the guest's that names a file with the size the log had when it was
-    read. Raise Failed when the load does not end with the volume
+    read, and its writes in the log unless `logged` is false. Return the
+    guest's lines. Raise Failed when the load does not end with the volume
     unmounted."""
+    disk = os.path.join(work, "disk.img")
     log = os.path.join(work, "log")
-    open(log, "wb").close()
+    if logged:
+        open(log, "wb").close()
+        drive = ["-blockdev", "driver=file,filename=%s,node-name=disk" % disk,
+                 "-blockdev", "driver=file,filename=%s,node-name=log" % log,
+                 "-blockdev", "driver=blklogwrites,file=disk,log=log,log-sector-size=512,"
+                              "node-name=cut"]
+    else:
+        drive = ["-blockdev", "driver=file,filename=%s,node-name=cut" % disk]
     argv = ["qemu-system-x86_64", "-accel", accel(), "-cpu", "max", "-m", str(memory),
             "-smp", str(cpus), "-nodefaults", "-display", "none", "-no-reboot",
             "-serial", "stdio", "-monitor", "none", "-kernel", kernel, "-initrd", ROOT,
-            "-append", "console=ttyS0 panic=-1 " + words,
-            "-blockdev", "driver=file,filename=%s,node-name=disk" % os.path.join(work, "disk.img"),
-            "-blockdev", "driver=file,filename=%s,node-name=log" % log,
-            "-blockdev", "driver=blklogwrites,file=disk,log=log,log-sector-size=512,"
-                         "node-name=cut",
-            "-device", "virtio-blk-pci,drive=cut"]
-    console = open(os.path.join(work, "console"), "wb")
-    notes = open(os.path.join(work, "notes"), "w")
+            "-append", "console=ttyS0 panic=-1 " + words] + drive + \
+        ["-device", "virtio-blk-pci,drive=cut"]
+    console = open(os.path.join(work, "console"), "ab")
+    notes = open(os.path.join(work, "notes"), "a")
     qemu = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT)
     said = []
@@ -136,6 +168,7 @@ def boot(work, kernel, words, memory, cpus, patient):
             raise Failed(line[len("ext2cut: "):])
     if "ext2cut: unmounted" not in said:
         raise Failed("the load did not unmount the volume; QEMU exits %d" % qemu.returncode)
+    return said
 
 
 def run_case(name, work, kernel, seed, patient):
@@ -164,6 +197,78 @@ def run_case(name, work, kernel, seed, patient):
         raise Failed(last[len("replay: fail: "):] if last.startswith("replay: fail: ") else last)
 
 
+def fsck(path):
+    """The lines of e2fsck -fn on the volume at `path` that a stop may not
+    leave, as replay.py judges them, and the inodes it finds no name
+    reaches."""
+    p = subprocess.run(["e2fsck", "-fn", path], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False,
+                       env=dict(os.environ, LC_ALL="C", E2FSCK_CONFIG="/dev/null"))
+    output = p.stdout.decode("latin-1")
+    orphans = re.findall(r"^Unattached (?:zero-length )?inode (\d+)|"
+                         r"^Unconnected directory inode (\d+)", output, re.M)
+    return replay.judge_fsck(output), {int(a or b) for a, b in orphans}
+
+
+def files(path, group):
+    """The files of the volume at `path`, by path, each with its inode, size
+    and whether it holds its own bytes, and what is wrong with them."""
+    with open(path, "rb") as f:
+        img = f.read()
+    reader = replay.Reader(img, replay.Volume(img), group)
+    try:
+        return reader.walk(), reader.faults
+    except (ValueError, IndexError) as why:
+        return {}, ["the volume cannot be read: %s" % why]
+
+
+def run_image_case(name, work, kernel, patient):
+    """Run the case `name` of IMAGES in the directory `work`: mount the
+    volume once, as the installed system does at boot, and then once to fill
+    it, each time judging it; raise Failed on a fault."""
+    image, group = IMAGES[name]
+    disk = os.path.join(work, "disk.img")
+    with lzma.open(os.path.join(HERE, image)) as src, open(disk, "wb") as dst:
+        shutil.copyfileobj(src, dst)
+    shutil.copyfile(disk, os.path.join(work, "cut.img"))
+    bad, _ = fsck(disk)
+    if not any(re.match(r"(Block|Inode) bitmap differences: .*\+", line) for line in bad):
+        raise Failed("e2fsck -fn finds no bit clear in use on the image: %s" % bad)
+    before, faults = files(disk, group)
+    if faults:
+        raise Failed("the image: %s" % faults[0])
+    kept = None
+    for words in ("cut.check", "cut.check cut.fill"):
+        console = os.path.join(work, "console")
+        start = os.path.getsize(console) if os.path.exists(console) else 0
+        said = boot(work, kernel, words, 256, 2, patient, logged=False)
+        with open(console, "rb") as f:
+            f.seek(start)
+            for line in f.read().decode("latin-1").splitlines():
+                if "ext2: check" in line:
+                    print("  %s: %s" % (words, line.strip()))
+        if "ext2cut: mounted writable" not in said:
+            raise Failed("%s: the volume mounted read-only" % words)
+        bad, orphans = fsck(disk)
+        if bad:
+            raise Failed("%s: e2fsck -fn: %s" % (words, bad[0]))
+        # An inode or a block the check left clear goes to the fill.
+        if kept is not None and orphans != kept:
+            raise Failed("%s: the inodes no name reaches were %s, and are now %s"
+                         % (words, sorted(kept), sorted(orphans)))
+        kept = orphans
+        after, faults = files(disk, group)
+        if faults:
+            raise Failed("%s: %s" % (words, faults[0]))
+        for path, was in sorted(before.items()):
+            if after.get(path) != was:
+                raise Failed("%s: %s, inode %d of %d bytes, is now %s"
+                             % (words, path, was[0], was[1], after.get(path)))
+        filled = "".join("; " + x[len("ext2cut: "):] for x in said if "filled" in x)
+        print("  %s: %d files there with their bytes, %d inodes no name reaches%s"
+              % (words, len(before), len(orphans), filled))
+
+
 def main(argv):
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     signal.signal(signal.SIGHUP, lambda *_: sys.exit(129))
@@ -174,7 +279,7 @@ def main(argv):
     while args and args[0].startswith("--"):
         opt = args.pop(0)
         if opt == "--list":
-            print("\n".join(CASES))
+            print("\n".join(list(CASES) + list(IMAGES)))
             return 0
         if opt == "--keep":
             keep = True
@@ -187,7 +292,7 @@ def main(argv):
         else:
             args = []
             break
-    if not args or any(a not in CASES for a in args):
+    if not args or any(a not in CASES and a not in IMAGES for a in args):
         print("usage: check.py [--keep] [--patient] [--kernel FILE] [--seed S] CASE ...",
               file=sys.stderr)
         return 2
@@ -201,7 +306,10 @@ def main(argv):
     for name in args:
         work = tempfile.mkdtemp(prefix="rach2-ext2cut-%s." % name, dir=scratch)
         try:
-            run_case(name, work, kernel, seed, patient)
+            if name in IMAGES:
+                run_image_case(name, work, kernel, patient)
+            else:
+                run_case(name, work, kernel, seed, patient)
         except (Failed, OSError, subprocess.CalledProcessError) as why:
             print("ext2cut: %s: kept %s" % (name, work))
             print("ext2cut: %s: fail: %s" % (name, why), flush=True)

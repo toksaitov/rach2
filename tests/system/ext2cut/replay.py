@@ -55,6 +55,9 @@ WRITE_LOG_MAGIC = 0x6A736677736872
 FILE_BYTES = 2500
 MIX_BYTES = b"mix\n"
 GROUP = 250
+# The most bytes of a file of load.c's fill, whose name and line are fill.N.
+FILL_BYTES = 1024 * 1024
+FILL = re.compile(r"/fill\.(\d+)")
 # The cuts of each kind between two flushes, and the most cuts of a run: a
 # run with more flushes than that allows is cut between flushes drawn by the
 # seed.
@@ -173,9 +176,10 @@ class Reader:
     """Reads the names and files of the volume `img`, a bytes-like image, as
     the load made them, and lists what is wrong with them."""
 
-    def __init__(self, img, vol):
+    def __init__(self, img, vol, group=GROUP):
         self.img = img
         self.vol = vol
+        self.group = group
         self.faults = []
         self.seen = set()
 
@@ -235,15 +239,20 @@ class Reader:
 
     def expect(self, path):
         """The bytes the load writes to the file at `path`, or None when the
-        load makes no file there."""
+        load makes no file there; for a file of the fill, the most it
+        writes, of which the file holds the first."""
         m = re.fullmatch(r"/t(\d+)/(\d+)/(\d+)/f", path)
-        if m and int(m.group(3)) // GROUP == int(m.group(2)):
+        if m and int(m.group(3)) // self.group == int(m.group(2)):
             return pattern("t", int(m.group(1)), int(m.group(3)))
         m = re.fullmatch(r"/keep/(\d+)\.(\d+)", path)
         if m:
             return pattern("k", int(m.group(1)), int(m.group(2)))
         if path == "/mix/x.tmp":
             return MIX_BYTES
+        m = FILL.fullmatch(path)
+        if m:
+            line = ("fill %s\n" % m.group(1)).encode()
+            return (line * (FILL_BYTES // len(line) + 1))[:FILL_BYTES]
         return None
 
     def walk(self, ino=2, path=""):
@@ -277,6 +286,8 @@ class Reader:
                     self.faults.append("%s is a file the load makes nowhere" % p)
                     continue
                 got = self.data(ptrs, size)
+                if FILL.fullmatch(p):
+                    want = want[:size]
                 if size != 0 and got != want:
                     self.faults.append("%s, inode %d, holds %d bytes that are not its own: %r"
                                        % (p, child, size, got[:24]))

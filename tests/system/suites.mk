@@ -1974,8 +1974,10 @@ $(IMAGES_DIR)/oom-test.krffs: krffs/manifests/oom-test.manifest $(IMAGE_TOOLS) \
 # and removed in turn beside it, on a volume whose writes and flushes QEMU
 # logs, cut before and after its flushes with the writes after the last flush
 # kept in part, and each cut judged by e2fsck -fn and the bytes of the synced
-# files. They are the cases of tests/cases/host.ext2cut.json, each a case of
-# tests/system/ext2cut/check.py, whose guest boots the RAM root made below.
+# files; and the next mount and a fill of a volume one such cut left, which the
+# kernel's check must repair. They are the cases of
+# tests/cases/host.ext2cut.json, each a case of tests/system/ext2cut/check.py,
+# whose guest boots the RAM root made below.
 SOLE_INITS = cgroup2 cgroup2-limits containers devbpf ext2cut fuse fuse-cache fuse-io fuse-uring \
              overlay uring virtiofs virtiofs-store virtiofs-write
 SOLE_GUESTS = $(addprefix $(ARCH_BUILD)/utils/sbin/,$(SOLE_INITS:%=%-guest) containers-probe)
