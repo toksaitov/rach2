@@ -1,6 +1,7 @@
 # The system's languages: English, Russian and Kyrgyz, their UTF-8 locales,
-# fonts with every Cyrillic letter the two need, the three keyboards, and the
-# choice of a user's language, which their next login shows.
+# fonts with every Cyrillic letter the two need, the three keyboards, the
+# choice of a user's language, which their next login shows, and Firefox in
+# that language.
 {
   config,
   lib,
@@ -24,6 +25,16 @@ let
     }:$PATH' $out/bin/rach2-language
     cp ${./rach2-language.desktop} $out/share/applications/rach2-language.desktop
   '';
+
+  # Mozilla's Russian language pack for this Firefox; Mozilla makes none in
+  # Kyrgyz. A pack serves one release alone, so its name holds the version:
+  # another Firefox fetches its own pack, which this hash then refuses.
+  firefox = pkgs.firefox;
+  russian = pkgs.fetchurl {
+    name = "firefox-${firefox.version}-ru.xpi";
+    url = "https://releases.mozilla.org/pub/firefox/releases/${firefox.version}/linux-x86_64/xpi/ru.xpi";
+    hash = "sha256-0z/zcZmxU94IRutISFBLoLumXbzZ7znTz1UB5niGoNo=";
+  };
 in
 {
   i18n = {
@@ -66,6 +77,28 @@ in
   # it; a user sets their own through it without a password.
   services.accounts-daemon.enable = true;
   environment.systemPackages = [ language ];
+
+  # Firefox in the session's language, which firefox.js asks for. As it
+  # starts, before its first window, Firefox copies into the profile, new or
+  # old, a pack it finds in distribution/extensions/locale-LANG of its own
+  # directory, once LANG is among the languages asked for. nixpkgs' Firefox,
+  # built without sideloading, skips a pack put among its own extensions,
+  # and installs one that a policy names, as programs.firefox.languagePacks
+  # does, as the window opens, without waiting for it.
+  programs.firefox = {
+    package = firefox.overrideAttrs (old: {
+      buildCommand = old.buildCommand + ''
+        install -D -m 444 ${russian} \
+            "$out/lib/firefox/distribution/extensions/locale-ru/langpack-ru@firefox.mozilla.org.xpi"
+      '';
+    });
+    autoConfig = builtins.readFile ./firefox.js;
+    # The pack changes with Firefox, by Nix. Firefox would otherwise fetch
+    # the newest pack of its version from Mozilla a minute after it starts
+    # and swap it in under the open windows, which leaves its welcome page
+    # in English.
+    policies.ExtensionSettings."langpack-ru@firefox.mozilla.org".updates_disabled = true;
+  };
 
   # Sourced by the desktop's launcher before the compositor starts, so that
   # the compositor, every program and the user's services take the language

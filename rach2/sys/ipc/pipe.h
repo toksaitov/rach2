@@ -167,6 +167,20 @@ struct fd_entry;
  */
 int32_t fifo_attach(struct fd_entry *e, const void *mnt, uint64_t ino, int flags);
 
+/** Whether the descriptor `e` is an end of a pipe that pipe(2) made, not of
+ * a FIFO's. */
+int pipe_anonymous(const struct fd_entry *e);
+
+/**
+ * Make the fresh descriptor `e` a new end of the pipe whose end `src` is,
+ * one of pipe(2)'s, as an open of /proc/PID/fd/N opens it on Linux: a new
+ * description, for reading, writing or both as `flags` asks, whatever end
+ * `src` is, with O_NONBLOCK and O_CLOEXEC as `flags` ask, and with no wait
+ * for the other end. The caller holds `src`'s description, which keeps the
+ * pipe. Returns 0, or -EINVAL for the access mode 3 with `e` as it was.
+ */
+int32_t pipe_reopen(struct fd_entry *e, const struct fd_entry *src, int flags);
+
 /* The operations splice(2), tee(2) and sendfile(2) use on a pipe end, in
  * pipe.c. */
 
