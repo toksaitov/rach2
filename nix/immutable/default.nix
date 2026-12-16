@@ -98,6 +98,20 @@ in
         fi
       '';
       system.activationScripts.etc.deps = [ "rach2-records" ];
+      # journald writes the kept journal until systemd's last stage stops it,
+      # as it does on the image when the image is the root, so the bind is
+      # left out of umount.target. There it would be busy: the flush unit,
+      # whose stop moves journald to /run, requires the mount by its
+      # RequiresMountsFor= only when the mount has a unit file
+      # (`unit_add_mount_dependencies` in systemd's src/core/unit.c), and this
+      # one has none, so its stop does not stop the flush unit.
+      systemd.units."var-log-journal.mount" = lib.mkIf (lib.elem "/var/log/journal" kept) {
+        overrideStrategy = "asDropin";
+        text = ''
+          [Unit]
+          DefaultDependencies=no
+        '';
+      };
       # The time zone is the link /etc/localtime of the image, which both kinds
       # of root share. timedatectl replaces that link by another, which a bind
       # does not allow, so it is copied here as the machine boots and copied
