@@ -1,4 +1,4 @@
-.Dd December 16, 2026
+.Dd December 17, 2026
 .Dt RACH2-STEAM 1
 .Os
 .Sh NAME
@@ -66,18 +66,25 @@ as a start of
 from a terminal leaves it, or at the place an earlier link leads to, is
 moved there first, when the data partition has room for it beside the
 reserve.
-What a link leads to is moved only when it is the user's own and holds
+What a link leads to is moved only when it is the user's own, holds
 Steam's
 .Pa steam.sh
 and
-.Pa ubuntu12_32 ;
+.Pa ubuntu12_32 ,
+and holds neither the home nor the user's directory;
 anything else stays as it is, and
 .Nm
 says so.
-A move across file systems copies the directory to
-.Pa .Steam.moving
-beside its new place and renames it whole, so that a move cut short
-leaves the old directory as it was and is begun again at the next start.
+A move across file systems copies the directory to a directory of its
+own,
+.Pa .Steam.moving. Ns Ar XXXXXX
+beside its new place, and renames the copy whole, so that a move cut short
+leaves the old directory as it was; the next start removes such a
+directory, unless the old one is in it, and begins the move again.
+A moved directory must meet the third requirement above at its new place,
+where a relative link in it may lead elsewhere; one that does not is put
+back, and the refusal changes nothing.
+One start at a time moves the directory; another waits for it.
 When
 .Pa ~/.steam/steam ,
 which Valve's script starts from, names another directory,
