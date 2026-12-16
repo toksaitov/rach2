@@ -191,11 +191,13 @@ cred() {
 }
 
 # start_server: rdpd on the loopback, or at HOST in the network namespace
-# SERVER_NS, at a port the kernel chooses, with UDP as the case wants it.
+# SERVER_NS, at a port the kernel chooses, with UDP and the clipboard's ways
+# as the case wants them.
 start_server() {
     # shellcheck disable=SC2086
     ${SERVER_NS:+ip netns exec $SERVER_NS} env -u HOME "$BIN/rdpd" -c "$W/cert.pem" \
         -k "$W/key.pem" -a "$HOST" -p 0 -f "$C/creds" -r "$C/run" -P "$C/rdpd.pid" -U "$UDP" \
+        -C "$CLIPBOARD" \
         $CONN_USER 2>"$C/rdpd.log" &
     RDPD=$!
     i=0
@@ -282,6 +284,26 @@ case_clipboard() {
         -e "clip from the client" -e "wait 300" -e "$CTRL_V" -e "$CTRL_C" \
         -e "expect-clip hifrom the client" -e "clip $long" -e "wait 300" -e "$CTRL_V" \
         -e "$CTRL_C" -e "expect-clip hifrom the client$long" || why "the clipboard went wrong; see clip.log"
+}
+
+# case_clipboard_ways: a clipboard that goes one way only, or neither. What
+# the desktop types after its own copy shows whose text it then pastes.
+case_clipboard_ways() {
+    enrol "$PUSER" "$PPASS" || why "rdp-cred cannot enrol $PUSER" || return 1
+    for CLIPBOARD in in out off; do
+        start_server || return 1
+        set -- -e "frame" -e "key 0x23 0x17" -e "$CTRL_C"
+        case $CLIPBOARD in
+        in) set -- "$@" -e "wait 1000" -e "expect-offer none" -e "clip from the client" -e "clip-read" ;;
+        out)
+            set -- "$@" -e "expect-clip hi" -e "clip from the client" -e "wait 1000" \
+                -e "$CTRL_V" -e "$CTRL_C" -e "expect-clip hihi"
+            ;;
+        off) set -- "$@" -e "wait 1000" -e "expect-offer none" ;;
+        esac
+        probe "$CLIPBOARD.log" "" "$@" || why "the way $CLIPBOARD went wrong; see $CLIPBOARD.log" || return 1
+        stop_server
+    done
 }
 
 case_sound() {
@@ -802,7 +824,7 @@ case_account_nologin() {
     kept_out "the account's shell refuses logins"
 }
 
-ALL="login keyboard_pointer unicode layouts clipboard sound microphone resize codecs widths backlog \
+ALL="login keyboard_pointer unicode layouts clipboard clipboard_ways sound microphone resize codecs widths backlog \
 slow_link skipped_frames reconnect_automatic reconnect_ordinary replaced logout connection_killed wrong_password \
 unknown_user revoked account_made_again credentials_open certificate_refused \
 certificate_trusted screen_permission udp_transports udp_declined udp_refused udp_lost_before \
@@ -827,6 +849,7 @@ for name in "$@"; do
     CERT=/cert:ignore
     HOST=127.0.0.1
     UDP=off
+    CLIPBOARD=both
     SERVER_NS=
     CLIENT_NS=
     REASON=

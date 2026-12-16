@@ -171,6 +171,7 @@ Passwords are the configuration's then: `users.mutableUsers` is off, and one set
 | `compat/` | nix-ld with the libraries of desktop programs, Mesa's 32-bit drivers, keymaps under `/usr/share`, `fusermount` and `fusermount3` in `/usr/bin`, and `rach2.apps` |
 | `devices/` | what the Lenovo's hardware adds: its VA-API driver |
 | `rdp-server/` | RDP over TCP, with `rach2.rdp.enable`, certificate and key paths, a listen address, a port, `openFirewall`, and a choice of desktop and render node |
+| `rdp-sessions/` | a login session for each remote desktop, FUSE for the files and drives of its client, and `rach2.rdp.clipboard`, the way its clipboard goes |
 | `profiles/` | the package manager: Nix's daemon, who may ask it what, its builds, and the catalogue ([Readme](profiles/Readme.md)) |
 | `space/` | `rach2-profile`, which refuses an install that would not leave the store's volume its reserve |
 | `reference/session.nix` | the reference's account in the session: `desktop`, logged in at boot, with sudo |

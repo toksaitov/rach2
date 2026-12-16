@@ -5,7 +5,8 @@
 #
 # `capture` builds the capture interface's library, librdpcapture.a, and
 # rdp-capdump, with the installed capture libraries. `server` builds rdpd,
-# rdp-cred, rdp-session, rdp-connection and rdp-udp; rdpd and rdp-cred link the
+# rdp-cred, rdp-session, rdp-connection and rdp-udp, with rdp-files where the
+# host has libfuse 3 and rdp-login where it has PAM; rdpd and rdp-cred link the
 # host's OpenSSL, and rdp-connection the pinned FreeRDP that
 # vendor/freerdp/build_freerdp.sh stages under build/vendor/freerdp/.
 # `probe` builds rdp-probe and rdp-relay, the client and the slow link of

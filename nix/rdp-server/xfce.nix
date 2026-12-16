@@ -1,5 +1,5 @@
 # Run one private labwc output, D-Bus and audio server for the enrolled user.
-{ writeShellScript, coreutils, dbus, labwc, pulseaudio }:
+{ writeShellScript, coreutils, dbus, gnused, labwc, pulseaudio }:
 let
   session = writeShellScript "rdp-xfce-session" ''
     ${dbus}/bin/dbus-update-activation-environment WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP
@@ -21,6 +21,14 @@ writeShellScript "rdp-xfce" ''
     export XDG_CURRENT_DESKTOP=XFCE XDG_MENU_PREFIX=xfce- DESKTOP_SESSION=xfce
     export GDK_BACKEND=wayland,x11 QT_QPA_PLATFORM=wayland
     export PULSE_SERVER="unix:$XDG_RUNTIME_DIR/rdp-pulse" PULSE_RUNTIME_PATH="$XDG_RUNTIME_DIR"
+    # The file manager shows the client's files beside the home directory.
+    bookmarks=$XDG_CONFIG_HOME/gtk-3.0/bookmarks
+    {
+      ${coreutils}/bin/mkdir -p "''${bookmarks%/*}" &&
+        ${coreutils}/bin/touch "$bookmarks" &&
+        ${gnused}/bin/sed -i '\,/rdp-[0-9]*/client Client$,d' "$bookmarks" &&
+        echo "file://$XDG_RUNTIME_DIR/client Client" >> "$bookmarks"
+    } || echo 'rdp-xfce: no bookmark of the client' >&2
     exec ${dbus}/bin/dbus-run-session -- "$0" session
   fi
   export WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=pixman

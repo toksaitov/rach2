@@ -21,7 +21,7 @@
 .Op Fl p Ar pidfile
 .Cm allow | deny
 .Ar user
-.Cm microphone | screen
+.Cm microphone | screen | files | drives
 .Nm
 .Op Fl f Ar file
 .Cm list
@@ -68,6 +68,13 @@ user finds it again.
 Let the user's connections open the client's microphone, or stop them.
 .It Cm allow | deny Ar user Cm screen
 Let the user ask for the machine's own screen, or stop them.
+.It Cm allow | deny Ar user Cm files
+Let the user copy files between the client and the desktop, or leave the
+clipboard to text and pictures.
+.It Cm allow | deny Ar user Cm drives
+Mount in the user's desktop the drives that the client shares, or stop it.
+A permission that is denied ends the connections that were given it, and
+the next connection is without it.
 .It Cm list
 Print each enrolled user, with the permissions after it.
 .El

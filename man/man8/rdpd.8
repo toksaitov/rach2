@@ -18,6 +18,8 @@
 .Op Fl P Ar pidfile
 .Op Fl F Ar fps
 .Op Fl U Cm off | auto | on
+.Op Fl C Cm both | in | out | off
+.Op Fl S Ar service
 .Sh DESCRIPTION
 .Nm
 listens for RDP clients over TCP, and for their datagrams over UDP where
@@ -48,6 +50,21 @@ A second connection of the same user takes the desktop, and the first ends
 with the reason that another connection took it.
 The session ends when the user logs out of the desktop.
 .Pp
+With
+.Fl S
+each session is a login session of its own, which
+.Nm rdp-login
+opens through PAM, so that
+.Xr loginctl 1
+shows it as a remote session of the user beside any other.
+It has a runtime directory of its own in the user's, and its processes are
+in the session's scope: a stop of
+.Nm
+leaves them alone, and the session's end kills those that are left, undoes
+the session's mounts and removes the directory.
+Several users have their desktops at the same time, and none can reach
+another's sockets, files or clipboard.
+.Pp
 An RDP credential is not the account's password: it is enrolled with
 .Xr rdp-cred 8 ,
 since NTLMv2 needs a verifier that the account's password hash does not
@@ -58,10 +75,14 @@ refuses a user whose account is locked, has expired, has a login shell of
 or
 .Pa false ,
 or was made again under another user ID since the enrolment.
-A credential may carry two permissions:
+A credential may carry four permissions:
 .Cm microphone ,
 with which the connection opens the client's microphone for the desktop,
-and
+.Cm files ,
+with which files are copied between the client and the desktop and not text
+and pictures alone,
+.Cm drives ,
+with which the drives the client shares are mounted in the session, and
 .Cm screen ,
 with which a client may ask for the machine's own screen by naming
 .Cm screen
@@ -95,8 +116,22 @@ finds its desktop, over TCP.
 Keys and the pointer are served before frames.
 Keys follow the layout the client names: US English, Russian or Kyrgyz,
 and characters an input method types arrive as they are.
-The desktop has sound, a text clipboard in both directions and the
-client's size, which follows a window the client resizes.
+The desktop has sound and the client's size, which follows a window the
+client resizes.
+.Pp
+The clipboard carries text of up to 1 MiB, pictures of up to 32 MiB as PNG
+and, with the permission
+.Cm files ,
+up to 10000 files and directories of any size.
+A picture or a file crosses only when a program pastes it.
+What the client copied is a directory of its own under
+.Pa client/clipboard
+in the session's runtime directory, and what it shares is under
+.Pa client/drives ,
+both mounted through FUSE by the user's own process
+.Nm rdp-files ,
+and seen by that user alone.
+They are there while the connection is.
 .Pp
 Run as root,
 .Nm
@@ -110,6 +145,9 @@ The options are:
 .It Fl a Ar address
 Listen on this numeric address only; by default on every address of both
 families.
+.It Fl C Cm both | in | out | off
+Which way the clipboard goes: both ways, which is the default, only from
+the client into the desktop, only out of it, or not at all.
 .It Fl c Ar cert
 The server's certificate, in PEM.
 Clients check it, by a chain they trust or by its fingerprint.
@@ -134,7 +172,9 @@ The certificate's private key, in PEM.
 .It Fl L Ar libexec
 The directory of
 .Nm rdp-connection ,
-.Nm rdp-session
+.Nm rdp-session ,
+.Nm rdp-files ,
+.Nm rdp-login
 and
 .Nm rdp-udp ;
 by default the directory of
@@ -151,6 +191,10 @@ Write the process ID here, for
 .It Fl r Ar rundir
 The run directory, by default
 .Pa /run/rdp .
+.It Fl S Ar service
+Open a login session for each desktop through this PAM service, of which
+only the account and the session parts are used.
+It needs root, and without it a session is a plain process of the user.
 .It Fl U Cm off | auto | on
 Offer clients UDP never, which is the default, always, or as the path's
 earlier connections speak for it.
@@ -174,7 +218,7 @@ runs as root, by default
 makes
 .Nm
 read the credentials again and end the connections of users who no longer
-have one.
+have one, or who lost a permission that the connection was given.
 .Dv SIGTERM
 and
 .Dv SIGINT
@@ -191,10 +235,12 @@ writes.
 The socket of a user's session, in a directory only
 .Nm
 may enter.
-.It Pa /run/user/ Ns Ar uid
-A session's runtime directory, or
-.Pa /run/rdp/runtime- Ns Ar uid
-when the user has none.
+.It Pa /run/user/ Ns Ar uid Ns Pa /rdp- Ns Ar pid
+The runtime directory of a login session.
+Without
+.Fl S
+it is
+.Pa /run/rdp/runtime- Ns Ar uid .
 .El
 .Sh EXIT STATUS
 .Nm
@@ -219,6 +265,11 @@ and its connections log to standard error, one line an event:
 .It rdpd: connection Ar pid : Ar user No proved their password
 .It rdpd: connection Ar pid : No denied Ar user No from Ar address : Ar reason
 .It rdpd: session Ar pid : No started for Ar user
+.It rdp-login: session Ar number No of Ar user No opens
+.It rdp-login: session of Ar user No closes
+The session's number is
+.Xr loginctl 1 Ns 's .
+.It rdp-connection: Ar pid user : No the client shares the drive Ar name
 .It rdp-connection: Ar pid user : No graphics pipeline Ar version , Ar codec
 .It rdp-connection: Ar pid user : No frames coded by Ar encoder
 The encoder that supplied a frame to the graphics pipeline.
@@ -243,10 +294,12 @@ many came late, how long the line was held back, and both round trips.
 The datagrams each way and the largest of them.
 .El
 .Sh SEE ALSO
+.Xr loginctl 1 ,
 .Xr rdp-cred 8
 .Sh STANDARDS
 [MS-RDPBCGR], [MS-CSSP], [MS-NLMP], [MS-RDPEGFX], [MS-RDPEA],
-[MS-RDPEAI], [MS-RDPECLIP], [MS-RDPEDISP], [MS-RDPECI], [MS-RDPEMT],
-[MS-RDPEUDP] and [MS-RDPEUDP2], Microsoft's open specifications of the
-protocol, its security, graphics, sound, microphone, clipboard, display
-control, input channel and UDP transport.
+[MS-RDPEAI], [MS-RDPECLIP], [MS-RDPEFS], [MS-RDPEDISP], [MS-RDPECI],
+[MS-RDPEMT], [MS-RDPEUDP] and [MS-RDPEUDP2], Microsoft's open
+specifications of the protocol, its security, graphics, sound, microphone,
+clipboard, shared drives, display control, input channel and UDP
+transport.

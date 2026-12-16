@@ -12,6 +12,7 @@
     ../locales
     ../profiles
     ../rdp-server
+    ../rdp-sessions
     ../tailscale
   ];
 
