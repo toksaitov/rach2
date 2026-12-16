@@ -2872,9 +2872,12 @@ int ext2_em_sync(struct ext2_mount *em)
  * EXT2_BALANCE_SHARE bytes since it last did so pays, as Linux throttles
  * each task by its own rate: a drain runs on whoever comes next, and a
  * program that exits or logs a line would otherwise write what others
- * dirtied, for seconds. The operation that called it is done in the cache,
- * so a failed write is not its failure; the cache records it against the
- * device, as it records an eviction's. */
+ * dirtied, for seconds. Inside a change of names (`vfs_seq_mine`) the
+ * write-back is put off to the change's end (`vfs_name_change_end`), since
+ * every walk of a path waits while one is under way, and a stat of another
+ * process waited seconds. The operation that called it is done in the
+ * cache, so a failed write is not its failure; the cache records it against
+ * the device, as it records an eviction's. */
 void ext2_em_balance(struct ext2_mount *em)
 {
     if (ext2_em_strict(em) || !current_proc) {
@@ -2884,7 +2887,11 @@ void ext2_em_balance(struct ext2_mount *em)
         current_proc->fs_written = 0;
     } else if (current_proc->fs_written >= EXT2_BALANCE_SHARE) {
         current_proc->fs_written = 0;
-        (void)bcache_writeback(em->dev, bcache_marks());
+        if (vfs_seq_mine()) {
+            current_proc->fs_writeback = em->dev;
+        } else {
+            (void)bcache_writeback(em->dev, bcache_marks());
+        }
     }
 }
 

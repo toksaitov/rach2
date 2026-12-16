@@ -1,11 +1,14 @@
 /* A held name identifies one directory entry, not every link to an inode. */
 #include "name.h"
+#include "bcache.h"
 #include "vfs.h"
 #include "walkseq.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
 #include "../lib/spinlock.h"
 #include "../mm/kheap.h"
+#include "../proc/process.h"
+#include "../proc/smp.h"
 
 struct vfs_name {
     struct vfs_name *next;
@@ -118,7 +121,23 @@ void vfs_name_change_begin(void)
 
 void vfs_name_change_end(void)
 {
+    block_device_t *dev;
+    int big;
+
     vfs_seq_end();
+    if (!current_proc || !current_proc->fs_writeback || vfs_seq_mine()) {
+        return;
+    }
+    dev = (block_device_t *)current_proc->fs_writeback;
+    current_proc->fs_writeback = 0;
+    big = bkl_held();
+    if (big) {
+        bkl_exit();
+    }
+    (void)bcache_writeback(dev, bcache_marks());
+    if (big) {
+        bkl_enter();
+    }
 }
 
 struct vfs_name *vfs_name_ref(struct vfs_name *name)
