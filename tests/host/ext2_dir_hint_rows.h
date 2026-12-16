@@ -124,16 +124,19 @@ static void hint_failed_write(struct ext2_node *d)
           "lookup and listing find the new name left in the cache after a failed write");
 }
 
-/** Mount the large directory read-only with a damaged entry, fill the
- * summaries, then let a writable remount's check clear the entry. */
+/** Mount read-only with an unused entry and a duplicate directory name.
+ * Warm the summaries and the name cache before the writable remount. */
 static void hint_repair(uint64_t bytes)
 {
     const char *gone = "a_manual_page_of_some_length_700.3.gz";
     const char *kept = "a_manual_page_of_some_length_701.3.gz";
-    void *d;
+    char name[16];
+    void *d, *shadow, *node = 0;
     uint64_t ino;
+    int rc;
 
-    if (!debugfs_script(wimg, "ssv state 0\nclri /large/a_manual_page_of_some_length_700.3.gz\n"
+    if (!debugfs_script(wimg, "ssv state 0\nmkdir /shadow\nln /large/durable /shadow/stale\n"
+                              "clri /large/a_manual_page_of_some_length_700.3.gz\n"
                               "freei /large/a_manual_page_of_some_length_700.3.gz\n")) {
         check(0, "the damaged entry for the remount is made");
         return;
@@ -145,11 +148,31 @@ static void hint_repair(uint64_t bytes)
     }
     ino = names_ino(d, kept);
     check(ino && names_gone(d, "absent"), "a negative lookup warms the read-only directory");
+    shadow = names_find(mnt.root, "shadow");
+    rc = shadow ? dcache_lookup(&mnt, shadow, "stale", &node) : -ENOENT;
+    check(rc == 0 && dcache_name_of(&mnt, shadow, node, name, sizeof(name)) == 5 &&
+              streq(name, "stale"),
+          "the duplicate name is cached while the volume is read-only");
     check_log[0] = 0;
     check(OPS->remount(&mnt, 0, NULL) == 0 &&
               strstr(check_log, ": unused, its entry in directory ") && names_gone(d, gone) &&
               names_ino(d, kept) == ino,
           "the remount's check clears one name and the next lookup finds its neighbour");
+    if (node) {
+        void *found = 0;
+
+        check(dcache_lookup(&mnt, shadow, "stale", &found) == -ENOENT &&
+                  dcache_name_of(&mnt, shadow, node, name, sizeof(name)) == -ENOENT,
+              "the remount forgets the duplicate name in both cache directions");
+        if (found) {
+            OPS->put(&mnt, found);
+        }
+        OPS->put(&mnt, node);
+    }
+    dcache_forget_mount(&mnt);
+    if (shadow) {
+        OPS->put(&mnt, shadow);
+    }
     OPS->put(&mnt, d);
     check(unmount_rw() == 0 && e2fsck_clean(wimg), "the remount's repairs leave a clean volume");
 }
@@ -173,6 +196,7 @@ static void dir_hint_rows(void)
         return;
     }
     hint_changes(d);
+    check(OPS->mkdir(&mnt, d, "durable", 0755) == 0, "make the directory the duplicate names");
     ino = names_ino(d, "a_manual_page_of_some_length_799.3.gz");
     names_end_volume(d, 0, "the directory unmounts cleanly after renames and unlinks");
     hint_repair(bytes);

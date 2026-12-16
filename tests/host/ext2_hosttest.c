@@ -3,7 +3,7 @@
  * cache, on volumes the host's mke2fs makes.
  *
  * host-tools: setidcheck mke2fs debugfs dumpe2fs e2fsck
- * host-deps: tests/host/compat/vfs_name_none.c tests/host/compat/dcache_none.c
+ * host-deps: tests/host/compat/vfs_name_none.c rach2/sys/fs/dcache.c
  * host-deps: tests/host/compat/ext2_fixture.c tests/host/compat/command_host.c
  * host-deps: tools/etude/capture.c tools/etude/posix/exec.c
  * host-deps: tools/etude/posix/keeper.c tools/etude/posix/process.c
@@ -45,6 +45,7 @@
 #include "../../rach2/sys/fs/ext2.h"
 #include "../../rach2/sys/fs/ext2xattr.h"
 #include "../../rach2/sys/fs/bcache.h"
+#include "../../rach2/sys/fs/dcache.h"
 #include "../../rach2/sys/fs/sleeplock.h"
 #include "../../rach2/sys/lib/kerrno.h"
 #include "../../rach2/sys/proc/process.h"
@@ -1028,6 +1029,13 @@ static int mount_image(void)
 static int mount_ro(void)
 {
     return mount_flags(VFS_MS_RDONLY);
+}
+
+/** The model never holds a different mount's namespace lock. */
+int vfs_ns_held_other(const struct vfs_mount *m)
+{
+    (void)m;
+    return 0;
 }
 
 /** Drop the root and unmount, when a mount is up. */
