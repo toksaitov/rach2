@@ -997,16 +997,20 @@ int vfs_node_path(struct vfs_mount *mnt, void *node, char *out, uint32_t cap)
         r = krffs_node_path((krffs_node_t *)node, out, cap);
         return r == 0 ? 0 : r == -EIO ? -EIO : -ENAMETOOLONG;
     }
-    if ((!root_krffs && !mnt->type->ops->path) || mnt == vfs_memfd_mount()) {
+    if (mnt == vfs_memfd_mount()) {
         return -ENOENT;
     }
     if (node == mnt->root && mnt != mounts[0]) {
-        /* A mount's root, a file's among them, is its place. */
+        /* A mount's root, a file's among them, is its place, for a type
+         * that names no other node of its own as well. */
         if (ml + 1 > cap) {
             return -ENAMETOOLONG;
         }
         k_memcpy(out, mnt->covered_path, ml + 1);
         return 0;
+    }
+    if (!root_krffs && !mnt->type->ops->path) {
+        return -ENOENT;
     }
     if (ml <= 1) {
         ml = 0;
