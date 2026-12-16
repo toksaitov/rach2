@@ -55,8 +55,16 @@ shift $((OPTIND - 1))
 [ $# -gt 0 ] || usage
 
 # The outer half of -t: the far relay, which reaches the service, and this
-# script again in a user namespace, where LINE_SOCKET and LINE_PORT tell it
-# of the socket and the port.
+# script again in a user namespace, where LINE_DIR and LINE_PORT tell it
+# where the socket is and the port to relay.
+relay_cleanup() {
+    if [ -n "$relay" ]; then
+        kill "$relay" 2> /dev/null || true
+        wait "$relay" || true
+    fi
+    [ -z "$work" ] || rm -rf "$work"
+}
+
 if [ -n "$SERVICE" ]; then
     case $SERVICE in
     *:*[!0-9]* | *: | :*) usage ;;
@@ -67,18 +75,19 @@ if [ -n "$SERVICE" ]; then
         echo "line.sh: socat: not found; -t relays the service with it" >&2
         exit 1
     }
-    work=$(mktemp -d)
+    work=
     relay=
-    trap '[ -z "$relay" ] || kill "$relay" 2> /dev/null || true; rm -rf "$work"' EXIT
+    trap relay_cleanup EXIT
     trap 'exit 130' HUP INT TERM
-    socat -d0 "UNIX-LISTEN:$work/line,fork" "TCP:$SERVICE,nodelay,rcvbuf=65536" &
+    work=$(mktemp -d)
+    (cd "$work" && exec socat -d0 UNIX-LISTEN:line,fork "TCP:$SERVICE,nodelay,rcvbuf=65536") &
     relay=$!
     until [ -S "$work/line" ]; do
         kill -0 "$relay" || exit 1
         sleep 0.05
     done
     status=0
-    LINE_SOCKET=$work/line LINE_PORT=${SERVICE##*:} unshare -cnm --keep-caps \
+    LINE_DIR=$work LINE_PORT=${SERVICE##*:} unshare -cnm --keep-caps \
         sh "$0" -d "$DELAY" -j "$JITTER" -l "$LOSS" -r "$RATE" "$@" || status=$?
     exit "$status"
 fi
@@ -184,9 +193,9 @@ if [ -n "$BEYOND" ]; then
 fi
 
 # The inner half of -t: the near relay.
-if [ -n "${LINE_SOCKET-}" ]; then
-    socat -d0 "TCP-LISTEN:$LINE_PORT,bind=10.92.0.1,reuseaddr,fork,nodelay,sndbuf=131072" \
-        "UNIX-CONNECT:$LINE_SOCKET" &
+if [ -n "${LINE_DIR-}" ]; then
+    (cd "$LINE_DIR" && exec socat -d0 \
+        "TCP-LISTEN:$LINE_PORT,bind=10.92.0.1,reuseaddr,fork,nodelay,sndbuf=131072" UNIX-CONNECT:line) &
     RELAY=$!
     until ss -ltn "sport = :$LINE_PORT" | grep -q LISTEN; do
         kill -0 "$RELAY" || exit 1
