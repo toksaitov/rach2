@@ -642,7 +642,7 @@ static int connect_desktop(struct desktop *d)
     const struct rdp_capture_ops *capture = rdp_capture_find("wayland");
     unsigned i;
 
-    if (!capture || setenv("WAYLAND_DISPLAY", "rdp-wayland", 1) < 0)
+    if (!capture || setenv("WAYLAND_DISPLAY", "wayland-0", 1) < 0)
         return -ENOTSUP;
     for (i = 0; i < 200; i++) {
         if (desktop_children(&d->base))

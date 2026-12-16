@@ -62,7 +62,11 @@ in
       after = [ "network.target" ];
       documentation = [ "man:rdpd(8)" ];
       unitConfig.ConditionPathExists = [ cfg.certificate cfg.key ];
-      environment.RDP_RENDER_NODE = if cfg.renderNode == null then "/dev/null" else cfg.renderNode;
+      environment = {
+        RDP_RENDER_NODE = if cfg.renderNode == null then "/dev/null" else cfg.renderNode;
+      } // lib.optionalAttrs (cfg.renderNode != null) {
+        LIBVA_DRIVERS_PATH = "/run/opengl-driver/lib/dri";
+      };
       serviceConfig = {
         StateDirectory = "rdp";
         StateDirectoryMode = "0700";
